@@ -1,0 +1,874 @@
+;;; tests/ml/rt_aln/cpu/test_cpu_sparse_csr.aln -- CPU sparse CSR, COO, and BSR verb tests
+;;;
+;;; The kernels get checked against a dense oracle that works on plain lists and shares no code
+;;; with the module under test. Every fixture value is a small dyadic rational, so f64 and f32
+;;; arithmetic on them is exact under any summation order, and the comparisons below can demand
+;;; exact equality instead of hiding behind a tolerance. Sparse test data covers an empty row,
+;;; trailing empty columns, rectangular shapes, duplicate and unsorted COO entries, ragged BSR
+;;; blocks with poisoned padding, and the BLAS zero-scalar rules with NaNs in the dead operand.
+;;;
+;;; Build and run from the repository root:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln
+;;;     --file tests/ml/rt_aln/cpu/test_cpu_sparse_csr.aln --link-exe /tmp/test_cpu_sparse_csr
+;;;     --link-lib dl --link-lib pthread --link-lib m && /tmp/test_cpu_sparse_csr
+
+(import cpu.rt_iface :as rt)
+(import cpu.sparse_csr :as sp)
+
+;; One CSR triple of slots, so suites can pass a matrix around without unwrapping handles twice.
+(struct Triple
+  (ip rt/TensorSlot)
+  (ix rt/TensorSlot)
+  (v rt/TensorSlot))
+
+;; ---------------------------------------------------------------------------
+;; Assertion and tensor helpers
+;; ---------------------------------------------------------------------------
+
+;; Fail the whole run with a named message unless ok holds.
+(def check ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL: " name))))
+
+;; Unwrap a contract result, reporting the runtime's own code and message on failure.
+(def unwrap ((r (pair sym any)) (name str)) -> any
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat "FAIL: " name " returned " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Dispatch one verb through the registry, exactly as a wire caller would.
+(def call ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch reg st verb args))
+
+;; Require an error result with an exact contract code.
+(def expect-err ((name str) (r (pair sym any)) (code str)) -> i64
+  (progn
+    (check (cat name " is rejected") (eq (car r) 'err))
+    (check (cat name " code is " code) (equal (rt/rterr-code (cdr r)) code))))
+
+;; A short dtype label for assertion names.
+(def dt-name ((dt i64)) -> str
+  (if (fx= dt (rt/DT-F32)) "f32" "f64"))
+
+;; Allocate a tensor or fail the run.
+(def alloc-t! ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (unwrap (rt/rt-tensor-alloc! st dt shape nil) "tensor alloc"))
+
+;; Write a list of floats into an f32 or f64 tensor, starting at i.
+(def fill-f! ((dt i64) (ptr i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn
+      (if (fx= dt (rt/DT-F32))
+        (ffi-write-f32 ptr (fx* i 4) (car xs))
+        (ffi-write-f64 ptr (fx* i 8) (car xs)))
+      (fill-f! dt ptr (cdr xs) (fx+ i 1)))))
+
+;; Write a list of integers into an i64 tensor, starting at i.
+(def fill-i! ((ptr i64) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn
+      (ffi-write-i64 ptr (fx* i 8) (car xs))
+      (fill-i! ptr (cdr xs) (fx+ i 1)))))
+
+;; Build a float tensor from a flat list whose length must match the shape.
+(def f-tensor ((st rt/RtState) (dt i64) (shape (list i64)) (xs (list f64))) -> rt/TensorSlot !ffi
+  (let ((slot (alloc-t! st dt shape)))
+    (check "f-tensor fixture length" (fx= (length xs) (rt/tensorslot-numel slot)))
+    (fill-f! dt (rt/tensorslot-host-ptr slot) xs 0)
+    slot))
+
+;; Build a 1-D i64 tensor from a list.
+(def i-tensor ((st rt/RtState) (xs (list i64))) -> rt/TensorSlot !ffi
+  (let ((slot (alloc-t! st (rt/DT-I64) (list (length xs)))))
+    (fill-i! (rt/tensorslot-host-ptr slot) xs 0)
+    slot))
+
+;; A slot's handle in the string form verbs take.
+(def hs ((slot rt/TensorSlot)) -> str
+  (str (rt/tensorslot-handle slot)))
+
+;; Look a handle from a verb result back up in the tensor table.
+(def slot-of ((st rt/RtState) (h any)) -> rt/TensorSlot !ffi
+  (unwrap (rt/rt-tensor-get st h) "tensor get"))
+
+;; Turn a three-handle verb result into a Triple of slots.
+(def triple-of ((st rt/RtState) (handles any)) -> Triple !ffi
+  (make-triple (slot-of st (car handles)) (slot-of st (car (cdr handles)))
+               (slot-of st (car (cdr (cdr handles))))))
+
+;; Read element i of a float tensor.
+(def f-at ((slot rt/TensorSlot) (i i64)) -> f64 !ffi
+  (if (fx= (rt/tensorslot-dtype slot) (rt/DT-F32))
+    (ffi-read-f32 (rt/tensorslot-host-ptr slot) (fx* i 4))
+    (ffi-read-f64 (rt/tensorslot-host-ptr slot) (fx* i 8))))
+
+;; Compare a float tensor against an expected flat list, exactly and element by element.
+(def check-f-loop ((name str) (slot rt/TensorSlot) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn
+      (check (cat name " [" (str i) "] expected " (str (car xs)) " got " (str (f-at slot i)))
+             (f64= (f-at slot i) (car xs)))
+      (check-f-loop name slot (cdr xs) (fx+ i 1)))))
+
+;; Require an exact length and exact contents for a float tensor.
+(def check-f ((name str) (slot rt/TensorSlot) (xs (list f64))) -> i64 !ffi
+  (progn
+    (check (cat name " length") (fx= (rt/tensorslot-numel slot) (length xs)))
+    (check-f-loop name slot xs 0)))
+
+;; Compare an i64 tensor against an expected list, element by element.
+(def check-i-loop ((name str) (ptr i64) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn
+      (check (cat name " [" (str i) "] expected " (str (car xs)) " got " (str (ffi-read-i64-fx ptr (fx* i 8))))
+             (fx= (ffi-read-i64-fx ptr (fx* i 8)) (car xs)))
+      (check-i-loop name ptr (cdr xs) (fx+ i 1)))))
+
+;; Require an exact length and exact contents for an i64 tensor.
+(def check-i ((name str) (slot rt/TensorSlot) (xs (list i64))) -> i64 !ffi
+  (progn
+    (check (cat name " length") (fx= (rt/tensorslot-numel slot) (length xs)))
+    (check-i-loop name (rt/tensorslot-host-ptr slot) xs 0)))
+
+;; Require an exact shape.
+(def check-shape ((name str) (slot rt/TensorSlot) (shape (list i64))) -> i64
+  (check (cat name " shape") (equal (rt/tensorslot-shape slot) shape)))
+
+;; Check a whole CSR triple against its canonical arrays.
+(def check-csr ((name str) (a Triple) (ip (list i64)) (ix (list i64)) (v (list f64))) -> i64 !ffi
+  (progn
+    (check-i (cat name " indptr") (triple-ip a) ip)
+    (check-i (cat name " indices") (triple-ix a) ix)
+    (check-f (cat name " values") (triple-v a) v)))
+
+;; Build a CSR triple directly from arrays, for suites that aren't testing the conversion.
+(def csr-direct ((st rt/RtState) (dt i64) (ip (list i64)) (ix (list i64)) (v (list f64))) -> Triple !ffi
+  (make-triple (i-tensor st ip) (i-tensor st ix) (f-tensor st dt (list (length v)) v)))
+
+;; ---------------------------------------------------------------------------
+;; The dense oracle: plain lists, no shared code with the kernels
+;; ---------------------------------------------------------------------------
+
+;; The i-th element of a float list.
+(def nth-f ((xs (list f64)) (i i64)) -> f64
+  (if (fx= i 0) (car xs) (nth-f (cdr xs) (fx- i 1))))
+
+;; One entry of a dense product, summing the shared dimension in order.
+(def mm-entry ((a (list f64)) (k i64) (b (list f64)) (n i64) (r i64) (j i64) (t i64) (acc f64)) -> f64
+  (if (fx>= t k)
+    acc
+    (mm-entry a k b n r j (fx+ t 1)
+              (f64+ acc (f64* (nth-f a (fx+ (fx* r k) t)) (nth-f b (fx+ (fx* t n) j)))))))
+
+;; Walk a dense product's entries in row-major order, accumulating them reversed.
+(def mm-loop ((a (list f64)) (k i64) (b (list f64)) (n i64) (e i64) (total i64) (acc (list f64)))
+  -> (list f64)
+  (if (fx>= e total)
+    (reverse acc)
+    (mm-loop a k b n (fx+ e 1) total
+             (cons (mm-entry a k b n (fx/ e n) (fxmod e n) 0 0.0) acc))))
+
+;; The full dense product of a (rows x k) and b (k x n) as a flat row-major list.
+(def dense-mm ((a (list f64)) (rows i64) (k i64) (b (list f64)) (n i64)) -> (list f64)
+  (mm-loop a k b n 0 (fx* rows n) (list)))
+
+;; One entry of Q * K^T, where both operands store their shared depth across rows.
+(def kt-entry ((q (list f64)) (d i64) (k (list f64)) (r i64) (c i64) (t i64) (acc f64)) -> f64
+  (if (fx>= t d)
+    acc
+    (kt-entry q d k r c (fx+ t 1)
+              (f64+ acc (f64* (nth-f q (fx+ (fx* r d) t)) (nth-f k (fx+ (fx* c d) t)))))))
+
+;; Walk the full Q * K^T product, including every position the pattern doesn't store.
+(def kt-loop ((q (list f64)) (d i64) (k (list f64)) (cols i64) (e i64) (total i64) (acc (list f64)))
+  -> (list f64)
+  (if (fx>= e total)
+    (reverse acc)
+    (kt-loop q d k cols (fx+ e 1) total
+             (cons (kt-entry q d k (fx/ e cols) (fxmod e cols) 0 0.0) acc))))
+
+;; Apply alpha and beta to a finished product and the caller's original output.
+(def affine-loop ((prod (list f64)) (old (list f64)) (alpha f64) (beta f64) (acc (list f64))) -> (list f64)
+  (if (null prod)
+    (reverse acc)
+    (affine-loop (cdr prod) (cdr old) alpha beta
+                 (cons (f64+ (f64* alpha (car prod)) (f64* beta (car old))) acc))))
+
+;; Alpha times a product plus beta times the original output, entry by entry.
+(def affine ((prod (list f64)) (old (list f64)) (alpha f64) (beta f64)) -> (list f64)
+  (affine-loop prod old alpha beta (list)))
+
+;; Pick flat positions out of a full dense product, as SDDMM's pattern does.
+(def pick-loop ((xs (list f64)) (ps (list i64)) (acc (list f64))) -> (list f64)
+  (if (null ps)
+    (reverse acc)
+    (pick-loop xs (cdr ps) (cons (nth-f xs (car ps)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Shared fixtures
+;; ---------------------------------------------------------------------------
+
+;; The main test matrix: 4 x 5 with an empty row and a column holding two entries.
+(def a-vals () -> (list f64)
+  (list 1.0 0.0 2.0 0.0 0.0
+        0.0 0.0 0.0 0.0 0.0
+        0.0 -3.0 0.0 4.0 0.5
+        0.0 0.0 0.0 0.0 1.5))
+
+;; The dense right operand for SpMM: 5 x 3.
+(def b-vals () -> (list f64)
+  (list 1.0 0.0 2.0
+        0.0 3.0 -1.0
+        2.0 1.0 0.0
+        -1.0 0.5 3.0
+        4.0 0.0 -2.0))
+
+;; Convert the main fixture through the verb under test and return its triple.
+(def make-a ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> Triple (!ffi !dyn)
+  (let ((dense (f-tensor st dt (list 4 5) (a-vals))))
+    (triple-of st (unwrap (call reg st "SPARSE_DENSE_TO_CSR" (list (hs dense))) "dense to csr"))))
+
+;; The leading indptr, indices, values, cols arguments for the main fixture.
+(def csr-args ((a Triple) (cols str) (rest (list str))) -> (list str)
+  (cons (hs (triple-ip a)) (cons (hs (triple-ix a)) (cons (hs (triple-v a)) (cons cols rest)))))
+
+;; ---------------------------------------------------------------------------
+;; Conversion suites
+;; ---------------------------------------------------------------------------
+
+;; Dense to CSR must emit the canonical triple, and the trip back must reproduce the input.
+(def test-roundtrip ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> i64 (!ffi !dyn)
+  (let* ((a (make-a reg st dt))
+         (name (dt-name dt)))
+    (check-csr (cat name " dense-to-csr") a (list 0 2 2 5 6) (list 0 2 1 3 4 4)
+               (list 1.0 2.0 -3.0 4.0 0.5 1.5))
+    (check (cat name " values dtype") (fx= (rt/tensorslot-dtype (triple-v a)) dt))
+    (let ((back (slot-of st (unwrap (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "5" (list)))
+                                    "csr to dense"))))
+      (check-shape (cat name " round-trip") back (list 4 5))
+      (check-f (cat name " round-trip") back (a-vals)))
+    ;; Trailing empty columns survive only through the explicit column count.
+    (let ((wide (slot-of st (unwrap (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "7" (list)))
+                                    "csr to wide dense"))))
+      (check-shape (cat name " wide round-trip") wide (list 4 7))
+      (check-f (cat name " wide round-trip") wide
+               (list 1.0 0.0 2.0 0.0 0.0 0.0 0.0
+                     0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                     0.0 -3.0 0.0 4.0 0.5 0.0 0.0
+                     0.0 0.0 0.0 0.0 1.5 0.0 0.0)))
+    ;; Duplicate CSR columns sum, so the dense form keeps the same linear operator.
+    (let* ((dup (csr-direct st dt (list 0 3 3) (list 2 0 2) (list 1.0 5.0 0.5)))
+           (dense (slot-of st (unwrap (call reg st "SPARSE_CSR_TO_DENSE" (csr-args dup "3" (list)))
+                                      "duplicate csr to dense"))))
+      (check-f (cat name " duplicates summed") dense (list 5.0 0.0 1.5 0.0 0.0 0.0)))
+    0))
+
+;; Empty and degenerate shapes keep their dimensions and their zero nnz.
+(def test-degenerate ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> i64 (!ffi !dyn)
+  (let ((name (dt-name dt)))
+    (let* ((zeros (f-tensor st dt (list 3 4)
+                            (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+           (a (triple-of st (unwrap (call reg st "SPARSE_DENSE_TO_CSR" (list (hs zeros))) "all zero")))
+           (back (slot-of st (unwrap (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "4" (list)))
+                                     "all zero back"))))
+      (check-csr (cat name " all-zero") a (list 0 0 0 0) (list) (list))
+      (check-shape (cat name " all-zero back") back (list 3 4))
+      (check-f (cat name " all-zero back") back
+               (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+    (let* ((tall (alloc-t! st dt (list 0 3)))
+           (a (triple-of st (unwrap (call reg st "SPARSE_DENSE_TO_CSR" (list (hs tall))) "zero rows")))
+           (back (slot-of st (unwrap (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "3" (list)))
+                                     "zero rows back"))))
+      (check-csr (cat name " zero rows") a (list 0) (list) (list))
+      (check-shape (cat name " zero rows back") back (list 0 3)))
+    (let* ((flat (alloc-t! st dt (list 3 0)))
+           (a (triple-of st (unwrap (call reg st "SPARSE_DENSE_TO_CSR" (list (hs flat))) "zero cols")))
+           (back (slot-of st (unwrap (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "0" (list)))
+                                     "zero cols back"))))
+      (check-csr (cat name " zero cols") a (list 0 0 0 0) (list) (list))
+      (check-shape (cat name " zero cols back") back (list 3 0)))
+    ;; A zero tolerance drops -0.0 and keeps NaN and infinity, since neither equals 0.0.
+    (let* ((special (f-tensor st dt (list 1 4) (list -0.0 (f64 "nan") (f64 "inf") 2.0)))
+           (a (triple-of st (unwrap (call reg st "SPARSE_DENSE_TO_CSR" (list (hs special))) "specials"))))
+      (check-i (cat name " specials indptr") (triple-ip a) (list 0 3))
+      (check-i (cat name " specials indices") (triple-ix a) (list 1 2 3))
+      (check (cat name " specials keeps NaN") (not (f64= (f-at (triple-v a) 0) (f-at (triple-v a) 0))))
+      (check (cat name " specials keeps inf") (f64> (f-at (triple-v a) 1) 1.0e308))
+      (check (cat name " specials keeps finite") (f64= (f-at (triple-v a) 2) 2.0)))
+    0))
+
+;; COO conversion sorts columns per row, sums duplicates, and keeps explicit zeros.
+(def test-coo ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> i64 (!ffi !dyn)
+  (let* ((name (dt-name dt))
+         (rows (i-tensor st (list 2 0 2 0 1 2 0 1 1)))
+         (cols (i-tensor st (list 3 2 0 2 1 3 0 1 3)))
+         (vals (f-tensor st dt (list 9) (list 1.0 2.0 4.0 3.0 5.0 -1.0 -2.0 0.5 0.0)))
+         (a (triple-of st (unwrap (call reg st "SPARSE_COO_TO_CSR"
+                                        (list (hs rows) (hs cols) (hs vals) "4" "4"))
+                                  "coo to csr"))))
+    ;; (2,3) cancels to zero and (1,3) arrives as zero; both stay explicit, row 3 stays empty.
+    (check-csr (cat name " coo coalesced") a (list 0 2 4 6 6) (list 0 2 1 3 0 3)
+               (list -2.0 5.0 5.5 0.0 4.0 0.0))
+    (let ((dense (slot-of st (unwrap (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "4" (list)))
+                                     "coo back to dense"))))
+      (check-f (cat name " coo dense") dense
+               (list -2.0 0.0 5.0 0.0
+                     0.0 5.5 0.0 0.0
+                     4.0 0.0 0.0 0.0
+                     0.0 0.0 0.0 0.0)))
+    (let* ((empty-r (i-tensor st (list)))
+           (empty-c (i-tensor st (list)))
+           (empty-v (f-tensor st dt (list 0) (list)))
+           (e (triple-of st (unwrap (call reg st "SPARSE_COO_TO_CSR"
+                                          (list (hs empty-r) (hs empty-c) (hs empty-v) "2" "3"))
+                                    "empty coo"))))
+      (check-csr (cat name " empty coo") e (list 0 0 0) (list) (list)))
+    ;; A dense row arriving fully reversed exercises the sort beyond one merge level.
+    (let* ((r (i-tensor st (list 0 0 0 0 0 0 0 0 0)))
+           (c (i-tensor st (list 8 7 6 5 4 3 2 1 0)))
+           (v (f-tensor st dt (list 9) (list 9.0 8.0 7.0 6.0 5.0 4.0 3.0 2.0 1.0)))
+           (s (triple-of st (unwrap (call reg st "SPARSE_COO_TO_CSR"
+                                          (list (hs r) (hs c) (hs v) "1" "9"))
+                                    "reversed coo"))))
+      (check-csr (cat name " reversed coo") s (list 0 9) (list 0 1 2 3 4 5 6 7 8)
+                 (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0)))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Operator suites against the dense oracle
+;; ---------------------------------------------------------------------------
+
+;; SpMV matches the dense product, including the zero-scalar cases with NaNs in the dead operand.
+(def test-spmv ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> i64 (!ffi !dyn)
+  (let* ((name (dt-name dt))
+         (a (make-a reg st dt))
+         (x-vals (list 1.0 2.0 -1.0 0.5 4.0))
+         (y0 (list 10.0 -2.0 3.0 1.0))
+         (x (f-tensor st dt (list 5) x-vals))
+         (y (f-tensor st dt (list 4) y0))
+         (prod (dense-mm (a-vals) 4 5 x-vals 1)))
+    (unwrap (call reg st "SPARSE_CSR_SPMV" (csr-args a "5" (list (hs x) (hs y) "2" "-0.5"))) "spmv")
+    (check-f (cat name " spmv oracle") y (affine prod y0 2.0 -0.5))
+    ;; A zero beta must not read y, so NaNs sitting there can't leak into the result.
+    (let ((yn (f-tensor st dt (list 4) (list (f64 "nan") (f64 "nan") (f64 "nan") (f64 "nan")))))
+      (unwrap (call reg st "SPARSE_CSR_SPMV" (csr-args a "5" (list (hs x) (hs yn) "1" "0"))) "spmv beta 0")
+      (check-f (cat name " spmv beta zero ignores NaN") yn prod))
+    ;; A zero alpha must not let a NaN product reach y, and two zero scalars write plain zeros.
+    (let* ((poison (csr-direct st dt (list 0 1 2) (list 0 1) (list (f64 "nan") (f64 "inf"))))
+           (px (f-tensor st dt (list 2) (list 3.0 4.0)))
+           (py (f-tensor st dt (list 2) (list 2.0 -6.0))))
+      (unwrap (call reg st "SPARSE_CSR_SPMV"
+                    (csr-args poison "2" (list (hs px) (hs py) "0" "2"))) "spmv alpha 0")
+      (check-f (cat name " spmv alpha zero ignores NaN") py (list 4.0 -12.0))
+      (unwrap (call reg st "SPARSE_CSR_SPMV"
+                    (csr-args poison "2" (list (hs px) (hs py) "0" "0"))) "spmv both 0")
+      (check-f (cat name " spmv both scalars zero") py (list 0.0 0.0)))
+    0))
+
+;; SpMM matches the dense product for a scaled update and for a fresh output under a zero beta.
+(def test-spmm ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> i64 (!ffi !dyn)
+  (let* ((name (dt-name dt))
+         (a (make-a reg st dt))
+         (c0 (list 1.0 -1.0 2.0 0.0 4.0 -2.0 3.0 1.0 -1.0 2.0 0.5 -4.0))
+         (b (f-tensor st dt (list 5 3) (b-vals)))
+         (c (f-tensor st dt (list 4 3) c0))
+         (prod (dense-mm (a-vals) 4 5 (b-vals) 3)))
+    (unwrap (call reg st "SPARSE_CSR_SPMM" (csr-args a "5" (list (hs b) (hs c) "1.5" "2"))) "spmm")
+    (check-f (cat name " spmm oracle") c (affine prod c0 1.5 2.0))
+    (let ((cn (f-tensor st dt (list 4 3)
+                        (list (f64 "nan") (f64 "nan") (f64 "nan") (f64 "nan") (f64 "nan") (f64 "nan")
+                              (f64 "nan") (f64 "nan") (f64 "nan") (f64 "nan") (f64 "nan") (f64 "nan")))))
+      (unwrap (call reg st "SPARSE_CSR_SPMM" (csr-args a "5" (list (hs b) (hs cn) "1" "0")))
+              "spmm beta 0")
+      (check-f (cat name " spmm beta zero ignores NaN") cn prod))
+    ;; A zero-width output is a legal no-op, not a scratch allocation.
+    (let* ((b0 (alloc-t! st dt (list 5 0)))
+           (c0t (alloc-t! st dt (list 4 0))))
+      (unwrap (call reg st "SPARSE_CSR_SPMM" (csr-args a "5" (list (hs b0) (hs c0t) "1" "1")))
+              "spmm zero width")
+      (check-shape (cat name " spmm zero width") c0t (list 4 0)))
+    0))
+
+;; The transpose is canonical, its dense form matches A^T, and transposing twice is the identity.
+(def test-transpose ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> i64 (!ffi !dyn)
+  (let* ((name (dt-name dt))
+         (a (make-a reg st dt))
+         (t1 (triple-of st (unwrap (call reg st "SPARSE_CSR_TRANSPOSE" (csr-args a "5" (list)))
+                                   "transpose"))))
+    (check-csr (cat name " transpose") t1 (list 0 1 2 3 4 6) (list 0 2 0 2 2 3)
+               (list 1.0 -3.0 2.0 4.0 0.5 1.5))
+    (let ((dense (slot-of st (unwrap (call reg st "SPARSE_CSR_TO_DENSE" (csr-args t1 "4" (list)))
+                                     "transpose dense"))))
+      (check-shape (cat name " transpose dense") dense (list 5 4))
+      (check-f (cat name " transpose dense") dense
+               (list 1.0 0.0 0.0 0.0
+                     0.0 0.0 -3.0 0.0
+                     2.0 0.0 0.0 0.0
+                     0.0 0.0 4.0 0.0
+                     0.0 0.0 0.5 1.5)))
+    (let ((t2 (triple-of st (unwrap (call reg st "SPARSE_CSR_TRANSPOSE" (csr-args t1 "4" (list)))
+                                    "double transpose"))))
+      (check-csr (cat name " double transpose identity") t2 (list 0 2 2 5 6) (list 0 2 1 3 4 4)
+                 (list 1.0 2.0 -3.0 4.0 0.5 1.5)))
+    ;; An unsorted input still transposes into sorted rows, so the second transpose canonicalizes it.
+    (let* ((raw (csr-direct st dt (list 0 2 3) (list 2 0 0) (list 7.0 1.0 3.0)))
+           (u1 (triple-of st (unwrap (call reg st "SPARSE_CSR_TRANSPOSE" (csr-args raw "3" (list)))
+                                     "unsorted transpose")))
+           (u2 (triple-of st (unwrap (call reg st "SPARSE_CSR_TRANSPOSE" (csr-args u1 "2" (list)))
+                                     "unsorted double transpose"))))
+      (check-csr (cat name " unsorted transpose") u1 (list 0 2 2 3) (list 0 1 0) (list 1.0 3.0 7.0))
+      (check-csr (cat name " unsorted canonicalized") u2 (list 0 2 3) (list 0 2 0) (list 1.0 7.0 3.0)))
+    ;; Duplicate positions sum on transpose, so no row stores a position
+    ;; twice even when an input row repeats a column around another one.
+    (let* ((raw (csr-direct st dt (list 0 3 5) (list 1 0 1 1 1) (list 1.0 2.0 4.0 8.0 16.0)))
+           (d1 (triple-of st (unwrap (call reg st "SPARSE_CSR_TRANSPOSE" (csr-args raw "2" (list)))
+                                     "duplicate transpose"))))
+      (check-csr (cat name " duplicate transpose canonical") d1 (list 0 1 3) (list 0 0 1)
+                 (list 2.0 5.0 24.0)))
+    ;; Empty trailing columns become empty rows, and an all-zero matrix transposes cleanly.
+    (let* ((z (csr-direct st dt (list 0 1 1) (list 0) (list 2.0)))
+           (zt (triple-of st (unwrap (call reg st "SPARSE_CSR_TRANSPOSE" (csr-args z "4" (list)))
+                                     "sparse transpose"))))
+      (check-csr (cat name " trailing columns") zt (list 0 1 1 1 1) (list 0) (list 2.0)))
+    0))
+
+;; SDDMM must reproduce the full Q * K^T product sampled at exactly the stored positions.
+(def test-sddmm ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> i64 (!ffi !dyn)
+  (let* ((name (dt-name dt))
+         (a (make-a reg st dt))
+         (q-vals (list 1.0 2.0 0.0
+                       0.0 -1.0 3.0
+                       2.0 0.5 -1.0
+                       4.0 0.0 1.0))
+         (k-vals (list 1.0 0.0 2.0
+                       -1.0 3.0 0.0
+                       0.0 2.0 -2.0
+                       3.0 -1.0 1.0
+                       0.5 4.0 -3.0))
+         (q (f-tensor st dt (list 4 3) q-vals))
+         (k (f-tensor st dt (list 5 3) k-vals))
+         (full (kt-loop q-vals 3 k-vals 5 0 20 (list)))
+         ;; Flat positions of A's nonzeros in the 4 x 5 product, in CSR order.
+         (sampled (pick-loop full (list 0 2 11 13 14 19) (list))))
+    (unwrap (call reg st "SPARSE_CSR_SDDMM" (csr-args a "5" (list (hs q) (hs k) "2" "0.5"))) "sddmm")
+    (check-f (cat name " sddmm oracle") (triple-v a)
+             (affine sampled (list 1.0 2.0 -3.0 4.0 0.5 1.5) 2.0 0.5))
+    (check-i (cat name " sddmm keeps indptr") (triple-ip a) (list 0 2 2 5 6))
+    (check-i (cat name " sddmm keeps indices") (triple-ix a) (list 0 2 1 3 4 4))
+    ;; A zero beta drops the old values outright, leaving the pure sampled product.
+    (let ((fresh (make-a reg st dt)))
+      (unwrap (call reg st "SPARSE_CSR_SDDMM" (csr-args fresh "5" (list (hs q) (hs k) "1" "0")))
+              "sddmm beta 0")
+      (check-f (cat name " sddmm pure sample") (triple-v fresh) sampled))
+    0))
+
+;; BSR SpMM matches the dense product, and ragged edge padding never reaches the output.
+(def test-bsr ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> i64 (!ffi !dyn)
+  (let* ((name (dt-name dt))
+         (ip (i-tensor st (list 0 2 3 4)))
+         (ix (i-tensor st (list 0 2 1 1)))
+         ;; Blocks (0,0), (0,2), (1,1), (2,1) of a 5 x 5 matrix with 2 x 2 blocks. The 99s
+         ;; sit in padding past the right and bottom edges, where a careless kernel would read them.
+         (v (f-tensor st dt (list 4 2 2)
+                      (list 1.0 2.0 0.0 3.0
+                            4.0 99.0 -1.0 99.0
+                            2.0 0.0 1.0 -2.0
+                            3.0 0.5 99.0 99.0)))
+         (dense-a (list 1.0 2.0 0.0 0.0 4.0
+                        0.0 3.0 0.0 0.0 -1.0
+                        0.0 0.0 2.0 0.0 0.0
+                        0.0 0.0 1.0 -2.0 0.0
+                        0.0 0.0 3.0 0.5 0.0))
+         (c0 (list 1.0 0.0 -1.0 2.0 0.0 1.0 -2.0 3.0 1.0 -1.0 2.0 0.5 -4.0 1.0 0.0))
+         (b (f-tensor st dt (list 5 3) (b-vals)))
+         (c (f-tensor st dt (list 5 3) c0)))
+    (unwrap (call reg st "SPARSE_BSR_SPMM"
+                  (list (hs ip) (hs ix) (hs v) "5" "5" "2" "2" (hs b) (hs c) "1.5" "-1"))
+            "bsr spmm")
+    (check-f (cat name " bsr spmm oracle") c (affine (dense-mm dense-a 5 5 (b-vals) 3) c0 1.5 -1.0))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Rejection suites
+;; ---------------------------------------------------------------------------
+
+;; Malformed CSR structure gets rejected before any output exists or changes.
+(def test-malformed ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let ((dt (rt/DT-F64)))
+    (let ((a (csr-direct st dt (list 0 2 1 3) (list 0 1 2) (list 1.0 2.0 3.0))))
+      (expect-err "non-monotonic indptr"
+                  (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "3" (list))) "ERR_INVALID_ARG"))
+    (let ((a (csr-direct st dt (list 1 2 3) (list 0 1 2) (list 1.0 2.0 3.0))))
+      (expect-err "indptr[0] nonzero"
+                  (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "3" (list))) "ERR_INVALID_ARG"))
+    (let ((a (csr-direct st dt (list 0 1 1) (list 0 1) (list 1.0 2.0))))
+      (expect-err "indptr tail below nnz"
+                  (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "3" (list))) "ERR_INVALID_ARG"))
+    (let ((a (csr-direct st dt (list 0 3 3) (list 0 1) (list 1.0 2.0))))
+      (expect-err "indptr past nnz"
+                  (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "3" (list))) "ERR_INVALID_ARG"))
+    (let ((a (csr-direct st dt (list 0 1) (list 3) (list 1.0))))
+      (expect-err "column index at cols"
+                  (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "3" (list))) "ERR_INVALID_ARG"))
+    (let ((a (csr-direct st dt (list 0 1) (list -1) (list 1.0))))
+      (expect-err "negative column index"
+                  (call reg st "SPARSE_CSR_TRANSPOSE" (csr-args a "3" (list))) "ERR_INVALID_ARG"))
+    (let ((a (csr-direct st dt (list) (list) (list))))
+      (expect-err "empty indptr"
+                  (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "3" (list))) "ERR_SHAPE"))
+    (let ((a (csr-direct st dt (list 0 2) (list 0 1) (list 1.0))))
+      (expect-err "indices and values length mismatch"
+                  (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "3" (list))) "ERR_SHAPE"))
+    ;; A rejected in-place call leaves its output exactly as it found it.
+    (let* ((a (csr-direct st dt (list 0 2 1) (list 0 1) (list 1.0 2.0)))
+           (x (f-tensor st dt (list 2) (list 1.0 1.0)))
+           (y (f-tensor st dt (list 2) (list 7.0 8.0))))
+      (expect-err "malformed spmv"
+                  (call reg st "SPARSE_CSR_SPMV" (csr-args a "2" (list (hs x) (hs y) "1" "0")))
+                  "ERR_INVALID_ARG")
+      (check-f "rejected spmv leaves y alone" y (list 7.0 8.0)))
+    0))
+
+;; Dtypes, shapes, aliasing, arity, and the COO and BSR bounds all fail closed.
+(def test-contracts ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((dt (rt/DT-F64))
+         (a (make-a reg st dt)))
+    (let* ((x (f-tensor st (rt/DT-F32) (list 5) (list 1.0 1.0 1.0 1.0 1.0)))
+           (y (alloc-t! st dt (list 4))))
+      (expect-err "x dtype mismatch"
+                  (call reg st "SPARSE_CSR_SPMV" (csr-args a "5" (list (hs x) (hs y) "1" "0")))
+                  "ERR_DTYPE"))
+    (let* ((x (f-tensor st dt (list 4) (list 1.0 1.0 1.0 1.0)))
+           (y (alloc-t! st dt (list 4))))
+      (expect-err "x length mismatch"
+                  (call reg st "SPARSE_CSR_SPMV" (csr-args a "5" (list (hs x) (hs y) "1" "0")))
+                  "ERR_SHAPE"))
+    (let* ((b (f-tensor st dt (list 5 3) (b-vals)))
+           (c (alloc-t! st dt (list 4 2))))
+      (expect-err "c width mismatch"
+                  (call reg st "SPARSE_CSR_SPMM" (csr-args a "5" (list (hs b) (hs c) "1" "0")))
+                  "ERR_SHAPE"))
+    (let* ((q (alloc-t! st dt (list 4 3)))
+           (k (alloc-t! st dt (list 5 2))))
+      (expect-err "sddmm depth mismatch"
+                  (call reg st "SPARSE_CSR_SDDMM" (csr-args a "5" (list (hs q) (hs k) "1" "0")))
+                  "ERR_SHAPE"))
+    ;; Aliasing y onto x would corrupt entries that later rows still need.
+    (let* ((sq (csr-direct st dt (list 0 1 2) (list 1 0) (list 1.0 1.0)))
+           (x (f-tensor st dt (list 2) (list 1.0 2.0))))
+      (expect-err "y aliases x"
+                  (call reg st "SPARSE_CSR_SPMV" (csr-args sq "2" (list (hs x) (hs x) "1" "0")))
+                  "ERR_INVALID_ARG")
+      (check-f "rejected alias leaves x alone" x (list 1.0 2.0)))
+    (let ((ip32 (alloc-t! st (rt/DT-I32) (list 5))))
+      (expect-err "i32 indptr"
+                  (call reg st "SPARSE_CSR_TO_DENSE"
+                        (list (hs ip32) (hs (triple-ix a)) (hs (triple-v a)) "5"))
+                  "ERR_DTYPE"))
+    (let ((vec (f-tensor st dt (list 3) (list 1.0 0.0 2.0))))
+      (expect-err "1-D dense input"
+                  (call reg st "SPARSE_DENSE_TO_CSR" (list (hs vec))) "ERR_SHAPE"))
+    (expect-err "missing args" (call reg st "SPARSE_CSR_SPMV" (csr-args a "5" (list)))
+                "ERR_INVALID_ARG")
+    (expect-err "extra args" (call reg st "SPARSE_CSR_TRANSPOSE" (csr-args a "5" (list "9")))
+                "ERR_INVALID_ARG")
+    (expect-err "negative cols" (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "-5" (list)))
+                "ERR_INVALID_ARG")
+    (expect-err "unknown handle" (call reg st "SPARSE_DENSE_TO_CSR" (list "999999")) "ERR_NOT_FOUND")
+    (let* ((r (i-tensor st (list 4)))
+           (c (i-tensor st (list 0)))
+           (v (f-tensor st dt (list 1) (list 1.0))))
+      (expect-err "coo row out of bounds"
+                  (call reg st "SPARSE_COO_TO_CSR" (list (hs r) (hs c) (hs v) "4" "4"))
+                  "ERR_INVALID_ARG"))
+    (let* ((r (i-tensor st (list 0)))
+           (c (i-tensor st (list -2)))
+           (v (f-tensor st dt (list 1) (list 1.0))))
+      (expect-err "coo column out of bounds"
+                  (call reg st "SPARSE_COO_TO_CSR" (list (hs r) (hs c) (hs v) "4" "4"))
+                  "ERR_INVALID_ARG"))
+    (let* ((ip (i-tensor st (list 0 1 1 1)))
+           (ix (i-tensor st (list 3)))
+           (v (f-tensor st dt (list 1 2 2) (list 1.0 2.0 3.0 4.0)))
+           (b (alloc-t! st dt (list 5 1)))
+           (c (alloc-t! st dt (list 5 1))))
+      (expect-err "bsr block column out of bounds"
+                  (call reg st "SPARSE_BSR_SPMM"
+                        (list (hs ip) (hs ix) (hs v) "5" "5" "2" "2" (hs b) (hs c) "1" "0"))
+                  "ERR_INVALID_ARG")
+      (expect-err "bsr zero block height"
+                  (call reg st "SPARSE_BSR_SPMM"
+                        (list (hs ip) (hs ix) (hs v) "5" "5" "0" "2" (hs b) (hs c) "1" "0"))
+                  "ERR_INVALID_ARG"))
+    0))
+
+;; Hostile scalars, index bytes, borrowed aliasing, huge dimensions, and a
+;; poisoned session. Each case pins the exact error, and the rejected
+;; in-place calls leave their outputs alone.
+(def bad-scalars ((reg rt/VerbRegistry) (st rt/RtState) (a Triple) (x rt/TensorSlot)
+                  (y rt/TensorSlot) (toks (list str))) -> i64 (!ffi !dyn)
+  (if (null toks)
+    0
+    (progn
+      (expect-err (cat "spmv alpha " (car toks))
+                  (call reg st "SPARSE_CSR_SPMV"
+                        (csr-args a "2" (list (hs x) (hs y) (car toks) "1")))
+                  "ERR_INVALID_ARG")
+      (expect-err (cat "spmv beta " (car toks))
+                  (call reg st "SPARSE_CSR_SPMV"
+                        (csr-args a "2" (list (hs x) (hs y) "1" (car toks))))
+                  "ERR_INVALID_ARG")
+      (bad-scalars reg st a x y (cdr toks)))))
+
+;; The hostile-input suite described above.
+(def test-hostile ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let ((dt (rt/DT-F64)))
+    ;; One complete finite token or nothing, for alpha and beta alike.
+    (let* ((a (csr-direct st dt (list 0 1 2) (list 0 1) (list 1.0 1.0)))
+           (x (f-tensor st dt (list 2) (list 3.0 4.0)))
+           (y (f-tensor st dt (list 2) (list 7.0 8.0))))
+      (bad-scalars reg st a x y
+                   (list "garbage" "1junk" "nan" "inf" "-inf" "1e999" "" "1.2.3" "0x"))
+      (check-f "rejected scalars leave y alone" y (list 7.0 8.0))
+      (let* ((b (alloc-t! st dt (list 2 1)))
+             (c (alloc-t! st dt (list 2 1)))
+             (q (alloc-t! st dt (list 2 1)))
+             (k (alloc-t! st dt (list 2 1))))
+        (expect-err "spmm garbage alpha"
+                    (call reg st "SPARSE_CSR_SPMM"
+                          (csr-args a "2" (list (hs b) (hs c) "garbage" "0"))) "ERR_INVALID_ARG")
+        (expect-err "sddmm nan beta"
+                    (call reg st "SPARSE_CSR_SDDMM"
+                          (csr-args a "2" (list (hs q) (hs k) "1" "nan"))) "ERR_INVALID_ARG"))
+      (let* ((ip (i-tensor st (list 0 1)))
+             (ix (i-tensor st (list 0)))
+             (v (alloc-t! st dt (list 1 1 1)))
+             (b (alloc-t! st dt (list 1 1)))
+             (c (alloc-t! st dt (list 1 1))))
+        (expect-err "bsr trailing junk beta"
+                    (call reg st "SPARSE_BSR_SPMM"
+                          (list (hs ip) (hs ix) (hs v) "1" "1" "1" "1" (hs b) (hs c)
+                                "1" "1junk"))
+                    "ERR_INVALID_ARG"))
+      ;; A borrowed tensor over x's buffer is still x, whatever its handle says.
+      (let ((yb (unwrap (rt/rt-tensor-alloc-borrowed! st dt (list 2)
+                                                      (rt/tensorslot-host-ptr x))
+                        "borrowed y")))
+        (expect-err "borrowed y aliases x"
+                    (call reg st "SPARSE_CSR_SPMV"
+                          (csr-args a "2" (list (hs x) (hs yb) "1" "0"))) "ERR_INVALID_ARG")
+        (check-f "rejected borrowed alias leaves x alone" x (list 3.0 4.0))
+        (rt/rt-tensor-free! st (rt/tensorslot-handle yb))))
+    ;; SDDMM writes values, so values may not sit on the pattern it rereads.
+    (let* ((ip (i-tensor st (list 0 1 2)))
+           (ix (i-tensor st (list 0 1)))
+           (v (unwrap (rt/rt-tensor-alloc-borrowed! st dt (list 2)
+                                                   (rt/tensorslot-host-ptr ip))
+                      "borrowed values"))
+           (q (alloc-t! st dt (list 2 1)))
+           (k (alloc-t! st dt (list 2 1))))
+      (expect-err "sddmm values alias indptr"
+                  (call reg st "SPARSE_CSR_SDDMM"
+                        (list (hs ip) (hs ix) (hs v) "2" (hs q) (hs k) "1" "0"))
+                  "ERR_INVALID_ARG")
+      (rt/rt-tensor-free! st (rt/tensorslot-handle v)))
+    ;; Index bytes at 2^62 aren't fixnums, and they get a typed error.
+    (let ((a (csr-direct st dt (list 0 1) (list 0) (list 1.0))))
+      (ffi-write-u8 (rt/tensorslot-host-ptr (triple-ix a)) 7 64)
+      (expect-err "column index past fixnum range"
+                  (call reg st "SPARSE_CSR_TO_DENSE" (csr-args a "3" (list)))
+                  "ERR_INVALID_ARG"))
+    ;; A transpose of 2^60 - 1 columns can't overflow its indptr length.
+    (let ((a (csr-direct st dt (list 0) (list) (list))))
+      (expect-err "huge transpose columns"
+                  (call reg st "SPARSE_CSR_TRANSPOSE"
+                        (csr-args a "1152921504606846975" (list))) "ERR_OOM"))
+    ;; Duplicate f32 entries sum in f64, so the small middle term survives.
+    (let* ((a (csr-direct st (rt/DT-F32) (list 0 3) (list 0 0 0)
+                          (list 100000000.0 1.0 -100000000.0)))
+           (d (slot-of st (unwrap (call reg st "SPARSE_CSR_TO_DENSE"
+                                        (csr-args a "1" (list))) "duplicate dense"))))
+      (check-f "f32 duplicates round once" d (list 1.0)))
+    ;; An empty tensor can claim 10^11 rows; the row limit has to refuse it
+    ;; before the count loop walks them, while a legitimate zero-width
+    ;; matrix still converts.
+    (let ((huge (alloc-t! st dt (list 100000000000 0))))
+      (expect-err "dense to csr huge empty rows"
+                  (call reg st "SPARSE_DENSE_TO_CSR" (list (hs huge))) "ERR_OOM"))
+    (let* ((wide (alloc-t! st dt (list 1000000 0)))
+           (a (triple-of st (unwrap (call reg st "SPARSE_DENSE_TO_CSR" (list (hs wide)))
+                                    "zero width million"))))
+      (check "zero width indptr length" (fx= (rt/tensorslot-numel (triple-ip a)) 1000001))
+      (check "zero width has no entries" (fx= (rt/tensorslot-numel (triple-ix a)) 0)))
+    ;; Duplicate f32 entries sum in f64 on transpose too.
+    (let* ((a (csr-direct st (rt/DT-F32) (list 0 3) (list 0 0 0)
+                          (list 100000000.0 1.0 -100000000.0)))
+           (t1 (triple-of st (unwrap (call reg st "SPARSE_CSR_TRANSPOSE" (csr-args a "1" (list)))
+                                     "f32 duplicate transpose"))))
+      (check-csr "f32 duplicate transpose rounds once" t1 (list 0 1) (list 0) (list 1.0)))
+    ;; A borrowed tensor can't be a write target even over storage no
+    ;; operand uses, because it may name a read-only mapping.
+    (let* ((a (csr-direct st dt (list 0 1 2) (list 0 1) (list 1.0 1.0)))
+           (x (f-tensor st dt (list 2) (list 3.0 4.0)))
+           (z (f-tensor st dt (list 2) (list 5.0 6.0)))
+           (yb (unwrap (rt/rt-tensor-alloc-borrowed! st dt (list 2)
+                                                     (rt/tensorslot-host-ptr z))
+                       "borrowed write y")))
+      (expect-err "borrowed y write refused"
+                  (call reg st "SPARSE_CSR_SPMV"
+                        (csr-args a "2" (list (hs x) (hs yb) "1" "0"))) "ERR_INVALID_ARG")
+      (check-f "rejected borrowed write leaves storage alone" z (list 5.0 6.0))
+      (rt/rt-tensor-free! st (rt/tensorslot-handle yb)))
+    ;; Overlap is about byte ranges, not handles or whole buffers: an input
+    ;; borrowed one lane into the output still aliases it.
+    (let* ((a (csr-direct st dt (list 0 1 2 3) (list 0 1 2) (list 1.0 1.0 1.0)))
+           (y (f-tensor st dt (list 3) (list 7.0 8.0 9.0)))
+           (x (unwrap (rt/rt-tensor-alloc-borrowed! st dt (list 3)
+                                                    (fx+ (rt/tensorslot-host-ptr y) 8))
+                      "partially overlapping x")))
+      (expect-err "partial byte range overlap refused"
+                  (call reg st "SPARSE_CSR_SPMV"
+                        (csr-args a "3" (list (hs x) (hs y) "1" "0"))) "ERR_INVALID_ARG")
+      (check-f "rejected overlap leaves y alone" y (list 7.0 8.0 9.0))
+      (rt/rt-tensor-free! st (rt/tensorslot-handle x)))
+    ;; A handle at 2^60 is stale, while junk after the digits stays a parse error.
+    (expect-err "handle at 2^60 is stale"
+                (call reg st "SPARSE_DENSE_TO_CSR" (list "1152921504606846976"))
+                "ERR_STALE_HANDLE")
+    (expect-err "huge handle with junk is malformed"
+                (call reg st "SPARSE_DENSE_TO_CSR" (list "1152921504606846976junk"))
+                "ERR_INVALID_ARG")
+    ;; A poisoned session refuses every sparse verb with the exact code.
+    (let ((st2 (rt/rt-state-new 1)))
+      (rt/rt-set-poisoned! st2)
+      (expect-err "poisoned sparse verb"
+                  (call reg st2 "SPARSE_CSR_TO_DENSE" (list "1" "2" "3" "4"))
+                  "ERR_SESSION_POISONED")
+      ;; Poison wins before the handler parses anything, so garbage
+      ;; arguments can't turn it into a different error.
+      (expect-err "poisoned sparse verb with garbage args"
+                  (call reg st2 "SPARSE_CSR_SPMV" (list "junk"))
+                  "ERR_SESSION_POISONED")
+      (rt/rt-state-destroy! st2))
+    0))
+
+
+;; alpha scales a finished product, never the entries on their way into
+;; it, and SDDMM's K can't sit on the values it's about to rewrite. The
+;; cancelling rows are the mutation check: folding alpha = 2 into
+;; [1e308, -1e308] gives Inf - Inf, while the product itself is zero.
+(def test-scaling-order ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let ((dt (rt/DT-F64)))
+    (let* ((a (csr-direct st dt (list 0 2 4) (list 0 1 0 1)
+                          (list 1.0e308 -1.0e308 1.0e308 -1.0e308)))
+           (b (f-tensor st dt (list 2 1) (list 1.0 1.0)))
+           (c (f-tensor st dt (list 2 1) (list 9.0 9.0))))
+      (unwrap (call reg st "SPARSE_CSR_SPMM" (csr-args a "2" (list (hs b) (hs c) "2" "0")))
+              "spmm cancelling row")
+      (check-f "spmm cancels before alpha scales" c (list 0.0 0.0))
+      ;; beta joins the same finished row, so it can't disturb the
+      ;; cancellation either.
+      (let ((c2 (f-tensor st dt (list 2 1) (list 5.0 -2.0))))
+        (unwrap (call reg st "SPARSE_CSR_SPMM" (csr-args a "2" (list (hs b) (hs c2) "2" "3")))
+                "spmm cancelling row with beta")
+        (check-f "spmm beta joins after the product" c2 (list 15.0 -6.0))))
+    ;; The same cancellation across two BSR blocks of one block row.
+    (let* ((ip (i-tensor st (list 0 2)))
+           (ix (i-tensor st (list 0 1)))
+           (v (f-tensor st dt (list 2 1 1) (list 1.0e308 -1.0e308)))
+           (b (f-tensor st dt (list 2 1) (list 1.0 1.0)))
+           (c (f-tensor st dt (list 1 1) (list 9.0))))
+      (unwrap (call reg st "SPARSE_BSR_SPMM"
+                    (list (hs ip) (hs ix) (hs v) "1" "2" "1" "1" (hs b) (hs c) "2" "0"))
+              "bsr cancelling blocks")
+      (check-f "bsr cancels before alpha scales" c (list 0.0))
+      (let ((c2 (f-tensor st dt (list 1 1) (list 5.0))))
+        (unwrap (call reg st "SPARSE_BSR_SPMM"
+                      (list (hs ip) (hs ix) (hs v) "1" "2" "1" "1" (hs b) (hs c2) "2" "3"))
+                "bsr cancelling blocks with beta")
+        (check-f "bsr beta joins after the product" c2 (list 15.0))))
+    ;; A zero alpha still never reads the product, now that the store is
+    ;; where alpha meets it.
+    (let* ((a (csr-direct st dt (list 0 1 2) (list 0 1) (list (f64 "nan") (f64 "inf"))))
+           (b (f-tensor st dt (list 2 1) (list 3.0 4.0)))
+           (c (f-tensor st dt (list 2 1) (list 2.0 -6.0))))
+      (unwrap (call reg st "SPARSE_CSR_SPMM" (csr-args a "2" (list (hs b) (hs c) "0" "2")))
+              "spmm alpha 0")
+      (check-f "spmm alpha zero ignores NaN" c (list 4.0 -12.0)))
+    ;; K borrowed over the values output aliases it, whatever handle it
+    ;; wears. Q is separate storage here, so only the K check can fire,
+    ;; and the rejected call leaves the values alone.
+    (let* ((a (csr-direct st dt (list 0 1 2) (list 0 1) (list 7.0 8.0)))
+           (q (f-tensor st dt (list 2 1) (list 1.0 2.0)))
+           (k (unwrap (rt/rt-tensor-alloc-borrowed! st dt (list 2 1)
+                                                    (rt/tensorslot-host-ptr (triple-v a)))
+                      "borrowed k over values")))
+      (expect-err "sddmm k aliases values"
+                  (call reg st "SPARSE_CSR_SDDMM"
+                        (csr-args a "2" (list (hs q) (hs k) "1" "0")))
+                  "ERR_INVALID_ARG")
+      (check-f "rejected sddmm k alias leaves values alone" (triple-v a) (list 7.0 8.0))
+      (rt/rt-tensor-free! st (rt/tensorslot-handle k)))
+    0))
+
+;; True when a name appears in the registry's verb list.
+(def listed? ((names (list str)) (name str)) -> bool
+  (cond
+    ((null names) nil)
+    ((equal (car names) name) t)
+    (t (listed? (cdr names) name))))
+
+;; Registration publishes exactly the eight SPARSE_* verbs, each under its contract name.
+(def test-registration ((reg rt/VerbRegistry)) -> i64
+  (let ((names (rt/verb-names reg)))
+    (check "eight sparse verbs" (fx= (length names) 8))
+    (check "SPARSE_DENSE_TO_CSR listed" (listed? names "SPARSE_DENSE_TO_CSR"))
+    (check "SPARSE_CSR_TO_DENSE listed" (listed? names "SPARSE_CSR_TO_DENSE"))
+    (check "SPARSE_COO_TO_CSR listed" (listed? names "SPARSE_COO_TO_CSR"))
+    (check "SPARSE_CSR_SPMV listed" (listed? names "SPARSE_CSR_SPMV"))
+    (check "SPARSE_CSR_SPMM listed" (listed? names "SPARSE_CSR_SPMM"))
+    (check "SPARSE_CSR_TRANSPOSE listed" (listed? names "SPARSE_CSR_TRANSPOSE"))
+    (check "SPARSE_CSR_SDDMM listed" (listed? names "SPARSE_CSR_SDDMM"))
+    (check "SPARSE_BSR_SPMM listed" (listed? names "SPARSE_BSR_SPMM"))))
+
+;; Run every dtype-parameterized suite for one dtype.
+(def run-dtype ((reg rt/VerbRegistry) (st rt/RtState) (dt i64)) -> i64 (!ffi !dyn)
+  (progn
+    (test-roundtrip reg st dt)
+    (test-degenerate reg st dt)
+    (test-coo reg st dt)
+    (test-spmv reg st dt)
+    (test-spmm reg st dt)
+    (test-transpose reg st dt)
+    (test-sddmm reg st dt)
+    (test-bsr reg st dt)
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Build a fresh state and registry, run both dtypes plus the rejection suites, then clean up.
+(def main () -> i64 (!io !ffi !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (sp/register-sparse-csr-verbs! (rt/verb-registry-new))))
+    (test-registration reg)
+    (print "sparse: registration ok")
+    (run-dtype reg st (rt/DT-F64))
+    (print "sparse: f64 conversions and operators ok")
+    (run-dtype reg st (rt/DT-F32))
+    (print "sparse: f32 conversions and operators ok")
+    (test-malformed reg st)
+    (print "sparse: malformed CSR rejection ok")
+    (test-contracts reg st)
+    (print "sparse: contract rejection ok")
+    (test-hostile reg st)
+    (print "sparse: hostile scalars, bytes, and aliasing ok")
+    (test-scaling-order reg st)
+    (print "sparse: alpha scaling order and sddmm k aliasing ok")
+    (rt/rt-state-destroy! st)
+    (print "test_cpu_sparse_csr: PASS")
+    0))

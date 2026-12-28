@@ -1,0 +1,1956 @@
+;;; ext/ml/rt_aln/cpu/ann_pq.aln -- Pure-Alien CPU IVF-PQ and filtered ANN search
+;;;
+;;; This module closes the two ANN coverage gaps that flat, graph, and inverted-list
+;;; search don't reach: product quantization for indexes too large to keep as raw
+;;; floats, and metadata filtering that guarantees only passing ids can appear in a
+;;; result. Everything is ordinary Alien values and functions. An IVF-PQ index stores
+;;; one byte per subspace for each vector, in a packed u8-vec, and it never keeps the
+;;; raw rows, so its per-vector cost is the code plus an id, an assignment, and an
+;;; alive flag. A flat index keeps raw rows instead and gives filtered search an exact
+;;; oracle to measure against.
+;;;
+;;; Quantization and asymmetric distances
+;;;   - Training clusters in squared-error geometry whichever metric the index
+;;;     searches with, because that is the error quantization actually introduces.
+;;;     Seeded k-means++ chooses the starting centroids with probability proportional
+;;;     to squared distance, then Lloyd iterations refine them. The coarse quantizer
+;;;     produces nlist centroids, and each of the M sub-quantizers learns ksub
+;;;     centroids of width d/M from the residuals against the coarse centroids.
+;;;   - Adding a vector assigns it to a coarse centroid under the index metric, then
+;;;     encodes its residual as M 8-bit codes (ksub <= 256). Residual coding is what
+;;;     keeps the approximation close: the codebooks only have to describe how a
+;;;     vector differs from its cluster, not where the cluster sits.
+;;;   - Search precomputes an asymmetric distance lookup table for the query against
+;;;     each probed list, with one entry per (subspace, code) pair. For L2 the entry
+;;;     is the squared distance from the query residual to a codebook centroid. For
+;;;     inner product and cosine it's the negated dot product with that centroid, and
+;;;     the list contributes the negated dot product with its coarse centroid as a
+;;;     base score, so both metrics reconstruct the full reconstructed-vector score
+;;;     exactly from M table lookups and an addition.
+;;;   - Cosine normalizes rows and queries before anything else. Scores accumulate in
+;;;     f64 in dimension order, and results order by (score, user id, position), so
+;;;     ties don't depend on scan order, list order, or insertion history.
+;;;
+;;; Filtered search
+;;;   - The filter runs during the scan, before a candidate can enter the bounded
+;;;     heap, rather than trimming a finished top-k. A filtered IVF-PQ search
+;;;     therefore fills k slots whenever the probed lists hold k passing live
+;;;     vectors, and a disallowed id has no path into the result at all.
+;;;   - allow=h:<i64> is an allowlist of user ids, bitmap=h:<u8> is a packed
+;;;     least-significant-bit-first bitmap indexed by user id, and mask=h:<u8> is one
+;;;     byte per stored position, which is the form metadata columns usually arrive
+;;;     in. A bare h: token means an allowlist for i64 and a bitmap for u8.
+;;;
+;;; Verbs (arguments follow the verb; tensor tokens accept a bare handle or h:<h>)
+;;;   ANN_PQ_CREATE <ivf_pq|ivfpq|pq|flat> <l2|ip|cosine> <d> [nlist= m= pq_m=
+;;;     ksub= nbits= nprobe= seed= iters= pq_iters=] -> index handle. M defaults to
+;;;     the largest divisor of d up to 8, and ksub defaults to 256. An IVF-PQ index
+;;;     needs d divisible by M, nprobe <= nlist, and ksub consistent with nbits.
+;;;   ANN_PQ_TRAIN <idx> <f32 n*d> <n> -> n. Training a flat index validates the batch
+;;;     and otherwise does nothing, and an untrained IVF-PQ index instead trains on
+;;;     its first ANN_PQ_ADD batch. Fewer training rows than ksub simply shrink the
+;;;     effective codebook, so small indexes don't need a special configuration.
+;;;   ANN_PQ_ADD <idx> <f32 n*d> <n> [h:<i64 ids>|none] -> ntotal
+;;;   ANN_PQ_SEARCH <idx> <f32 nq*d> <nq> <k> [nprobe=] -> "<dist_h> <label_h>".
+;;;     Distances are f32 and labels i64, both nq by k. Fewer than k hits pad with
+;;;     -1 labels and +inf (l2) or -inf (ip and cosine) distances.
+;;;   ANN_PQ_SEARCH_FILTERED <idx> <f32 nq*d> <nq> <k> <filter> [nprobe=] takes the
+;;;     same search on either index kind, with a filter in one of the forms above.
+;;;   ANN_PQ_COUNT <idx> -> live count
+;;;   ANN_PQ_DELETE <idx> deletes the index. ANN_PQ_DELETE <idx> <id>... and
+;;;     ANN_PQ_DELETE <idx> h:<i64 ids> tombstone vectors and return the live count.
+;;;   ANN_PQ_SAVE <idx> <path> -> file bytes; ANN_PQ_LOAD <path> -> index handle.
+;;;     Paths go through the shared IO path guard, which owns the allowed
+;;;     roots, reserved names, and the descriptor walk that refuses a symlink
+;;;     at every component. Files are capped at 64 MiB, the string limit both
+;;;     directions pass through, and oversized indexes or files fail with a
+;;;     typed error before anything allocates. ANN_PQ_FREE <idx> releases the
+;;;     index.
+;;;
+;;; A session's indexes share one ledger behind a single FFI handle in word 360
+;;; of the state header, capped at 128 indexes. Freeing the last index releases
+;;; that handle and zeroes the word at once, so a session that frees its indexes
+;;; closes cleanly through io-teardown-all! and rt-state-destroy! alone.
+;;; Callers who leave indexes unfreed at session end must call ann-pq-teardown!
+;;; before rt-state-destroy!, until rt-state-destroy! wires word 360 itself --
+;;; otherwise the ledger stays in the thread's bounded handle table. The index
+;;; names the raw runtime state that created it, which is what lets ann-pq-call
+;;; dispatch every verb with direct calls and !ffi alone. register-ann-pq-verbs!
+;;; installs the same handlers in a verb registry for callers that go through
+;;; the registry instead.
+
+(module cpu.ann_pq
+  (import cpu.rt_iface :as rt)
+  (import io.path_guard :as pg)
+  (export register-ann-pq-verbs! ann-pq-call ann-pq-teardown!)
+
+  ;; The file boundary uses the same thin foreign-function surface as the runtime interface. All
+  ;; format logic, validation, and checksums remain in Alien below.
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+
+  ;; Kinds and metrics are small integers because the binary header stores them
+  ;; directly. Kind 0 is flat and 1 is IVF-PQ; metric 0 is l2, 1 is ip, 2 is cosine.
+  ;; An IVF-PQ index leaves vecs empty and a flat index leaves codes, centroids, and
+  ;; codebooks empty, so neither kind pays for the other's storage. The owner is
+  ;; the raw RtState pointer, as in gguf, so a fresh wrapper over the same state
+  ;; is still the same session rather than a stale-handle error.
+  (struct PqIndex
+    (owner int)
+    (kind i64)
+    (metric i64)
+    (d i64)
+    (nlist i64)
+    (m i64)
+    (ksub i64)
+    (ksub-eff i64)
+    (nprobe i64)
+    (seed i64)
+    (iters i64)
+    (pq-iters i64)
+    (trained bool)
+    (live i64)
+    (ids i64-vec)
+    (alive i64-vec)
+    (assign i64-vec)
+    (vecs f32-vec)
+    (codes u8-vec)
+    (cents f32-vec)
+    (codebooks f32-vec)
+    (lists (pvec (list i64))))
+
+  ;; One scored position. The user id travels with the score because every heap in the
+  ;; engine orders by (score, id, position), never by position alone.
+  (struct Cand
+    (score f64)
+    (pos i64)
+    (id i64))
+
+  ;; A binary heap over a persistent vector. The logical length is separate because
+  ;; popping keeps the backing storage for the next push.
+  (struct Heap
+    (n i64)
+    (v (pvec Cand)))
+
+  ;; Parsed key=value options. Creation and search share the shape, with m, ksub, and
+  ;; nbits carrying sentinels until the creator resolves them against the dimension.
+  (struct Cfg
+    (nlist i64)
+    (m i64)
+    (ksub i64)
+    (nbits i64)
+    (nprobe i64)
+    (seed i64)
+    (iters i64)
+    (pq-iters i64)
+    (bad bool))
+
+  ;; A search filter: 0 passes everything, 1 is an id allowlist, 2 is a packed bitmap
+  ;; indexed by user id, and 3 is one byte per stored position.
+  (struct Filter
+    (mode i64)
+    (allow (map i64 bool))
+    (bytes i64-vec))
+
+  ;; One Lloyd assignment pass. The per-point errors let empty clusters restart on
+  ;; distinct worst-served points instead of all collapsing onto the same one.
+  (struct KAssign
+    (sums f64-vec)
+    (counts i64-vec)
+    (errs f64-vec))
+
+  ;; Every index one session holds, behind a single FFI handle anchored in
+  ;; the session header. One handle per index would let a few dozen indexes
+  ;; exhaust the thread's 62 handle slots for every other module.
+  (struct AnnLedger
+    (indexes (list (pair i64 PqIndex))))
+
+  ;; The packed-vector lane caps. Anything larger raises inside the vector
+  ;; constructor, so the verbs check their sizes against these first and
+  ;; return a typed error instead.
+  (def- max-floats () -> i64 134217724)
+  (def- max-lanes () -> i64 33554432)
+  (def- max-codes () -> i64 268435456)
+  ;; The string limit, which bounds a saved file because encoding and
+  ;; decoding both pass through one string.
+  (def- max-file-bytes () -> i64 67108864)
+
+  ;; --- Small list, string, and numeric helpers ---
+
+  ;; Returns xs without its first n elements, or the empty list at the end.
+  (def- drop ((xs (list str)) (n i64)) -> (list str)
+    (cond
+      ((fx<= n 0) xs)
+      ((null xs) xs)
+      (t (drop (cdr xs) (fx- n 1)))))
+
+  ;; Finds the first occurrence of byte c in s at or after i, or -1.
+  (def- find-byte ((s str) (c i64) (i i64)) -> i64
+    (cond
+      ((fx>= i (len s)) -1)
+      ((fx= (byte s i) c) i)
+      (t (find-byte s c (fx+ i 1)))))
+
+  ;; True when s starts with the given prefix; callers keep prefixes short.
+  (def- starts-with-loop ((s str) (p str) (i i64)) -> bool
+    (cond
+      ((fx>= i (len p)) t)
+      ((fx= (byte s i) (byte p i)) (starts-with-loop s p (fx+ i 1)))
+      (t nil)))
+
+  ;; True when s starts with p.
+  (def- starts-with ((s str) (p str)) -> bool
+    (and (fx>= (len s) (len p)) (starts-with-loop s p 0)))
+
+  ;; Parses a strict integer token, returning (ok . n) or an rt error pair.
+  (def- parse-int ((s str)) -> (pair sym any)
+    (rt/arg-i64 (list s) 0 "integer"))
+
+  ;; True for a finite float; NaN fails the self-comparison and infinities the bound.
+  (def- finite-f64 ((x f64)) -> bool
+    (and (f64= x x) (f64< (if (f64< x 0.0) (f64- 0.0 x) x) 1.0e300)))
+
+  ;; The larger of two integers.
+  (def- imax ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; The smaller of two integers.
+  (def- imin ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; One MINSTD step. The modulus keeps every product well inside fixnum range, and a
+  ;; zero state restarts at one so a seed of zero still produces a usable stream.
+  (def- minstd ((s i64)) -> i64
+    (let ((s1 (fxmod (fx* (if (fx= s 0) 1 s) 48271) 2147483647)))
+      (if (fx= s1 0) 1 s1)))
+
+  ;; Advances a MINSTD state a fixed number of times to decorrelate nearby seeds.
+  (def- minstd-n ((s i64) (n i64)) -> i64
+    (if (fx<= n 0) s (minstd-n (minstd s) (fx- n 1))))
+
+  ;; A MINSTD state as a value in (0, 1), for the k-means++ weighted draw.
+  (def- state01 ((s i64)) -> f64
+    (f64/ (f64 s) 2147483647.0))
+
+  ;; --- Packed slabs ---
+
+  ;; True when every lane in v is finite, which inputs and loaded files must satisfy.
+  (def- finite-vec-loop ((v f32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((finite-f64 (f32-vec-ref v i)) (finite-vec-loop v (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when every lane in v is finite.
+  (def- finite-vec ((v f32-vec)) -> bool
+    (finite-vec-loop v 0 (f32-vec-len v)))
+
+  ;; Copies lanes [src-off, src-off+n) of src into dst at dst-off.
+  (def- copy-f32-loop ((dst !f32-vec) (src &f32-vec) (dst-off i64) (src-off i64) (i i64) (n i64))
+      -> !f32-vec
+    (if (fx>= i n)
+      dst
+      (copy-f32-loop (f32-vec-set dst (fx+ dst-off i) (f32-vec-ref src (fx+ src-off i)))
+                     src dst-off src-off (fx+ i 1) n)))
+
+  ;; Concatenates two f32 slabs; adding a flat batch rebuilds the slab exactly once.
+  (def- concat-f32 ((a f32-vec) (b f32-vec)) -> f32-vec
+    (let* ((na (f32-vec-len a))
+           (nb (f32-vec-len b))
+           ((out !f32-vec) (f32-vec-make (fx+ na nb) 0.0)))
+      (copy-f32-loop (copy-f32-loop out a 0 0 0 na) b na 0 0 nb)))
+
+  ;; Copies i64 lanes between slabs at the given offsets.
+  (def- copy-i64-loop ((dst !i64-vec) (src &i64-vec) (dst-off i64) (src-off i64) (i i64) (n i64))
+      -> !i64-vec
+    (if (fx>= i n)
+      dst
+      (copy-i64-loop (i64-vec-set dst (fx+ dst-off i) (i64-vec-ref src (fx+ src-off i)))
+                     src dst-off src-off (fx+ i 1) n)))
+
+  ;; Extends an i64 slab by n lanes filled with fill, keeping the old lanes first.
+  (def- extend-i64 ((a i64-vec) (n i64) (fill i64)) -> !i64-vec
+    (copy-i64-loop (i64-vec-make (fx+ (i64-vec-len a) n) fill) a 0 0 0 (i64-vec-len a)))
+
+  ;; Copies code bytes into a fresh code slab, which stays affine while it's filled.
+  (def- copy-u8-loop ((dst !u8-vec) (src u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) dst (copy-u8-loop (u8-vec-set dst i (u8-vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Extracts one row of width d so distance code always takes a vector plus an offset.
+  (def- row-vec ((v f32-vec) (row i64) (d i64)) -> f32-vec
+    (copy-f32-loop (f32-vec-make d 0.0) v 0 (fx* row d) 0 d))
+
+  ;; Sums squares of one row in f64; normalization wants accuracy here.
+  (def- row-norm-loop ((v &f32-vec) (off i64) (j i64) (d i64) (acc f64)) -> f64
+    (if (fx>= j d)
+      acc
+      (let ((x (f32-vec-ref v (fx+ off j))))
+        (row-norm-loop v off (fx+ j 1) d (f64+ acc (f64* x x))))))
+
+  ;; Scales one row by a factor.
+  (def- scale-row-loop ((v !f32-vec) (off i64) (j i64) (d i64) (s f64)) -> !f32-vec
+    (if (fx>= j d)
+      v
+      (scale-row-loop (f32-vec-set v (fx+ off j) (f64* s (f32-vec-ref v (fx+ off j))))
+                      off (fx+ j 1) d s)))
+
+  ;; Normalizes rows for cosine. A zero row stays zero, so its similarity to every
+  ;; query is exactly zero instead of a NaN that would need special ranking.
+  (def- norm-rows ((v !f32-vec) (row i64) (n i64) (d i64)) -> !f32-vec
+    (if (fx>= row n)
+      v
+      (let* ((off (fx* row d))
+             (sq (row-norm-loop v off 0 d 0.0)))
+        (norm-rows (if (f64> sq 0.0) (scale-row-loop v off 0 d (f64/ 1.0 (f64sqrt sq))) v)
+                   (fx+ row 1) n d))))
+
+  ;; Normalizes a slab of n rows when the metric is cosine, and returns it otherwise.
+  (def- prep-rows ((metric i64) (v f32-vec) (n i64) (d i64)) -> f32-vec
+    (if (fx= metric 2)
+      ;; Normalizing writes every lane, so it runs on one fresh affine copy
+      ;; rather than copying the slab for each lane it scales.
+      (norm-rows (copy-f32-loop (f32-vec-make (f32-vec-len v) 0.0) v 0 0 0 (f32-vec-len v))
+                 0 n d)
+      v))
+
+  ;; Reads n f32 lanes from a tensor's host buffer into an owned slab.
+  (def- read-f32-loop ((ptr i64) (out !f32-vec) (i i64) (n i64)) -> !f32-vec !ffi
+    (if (fx>= i n)
+      out
+      (read-f32-loop ptr (f32-vec-set out i (ffi-read-f32 ptr (fx* i 4))) (fx+ i 1) n)))
+
+  ;; Reads n i64 lanes from a tensor's host buffer. A lane outside fixnum
+  ;; range reads as -2, which the id and filter checks reject, so tensor
+  ;; bytes at or past 2^60 return a typed error instead of trapping.
+  (def- read-i64-loop ((ptr i64) (out !i64-vec) (i i64) (n i64)) -> !i64-vec !ffi
+    (if (fx>= i n)
+      out
+      (let ((x (ffi-read-i64 ptr (fx* i 8))))
+        (read-i64-loop ptr (i64-vec-set out i (if (fixnump x) x -2)) (fx+ i 1) n))))
+
+  ;; Reads n u8 lanes from a tensor's host buffer into an i64 slab, for filters.
+  (def- read-u8-loop ((ptr i64) (out !i64-vec) (i i64) (n i64)) -> !i64-vec !ffi
+    (if (fx>= i n)
+      out
+      (read-u8-loop ptr (i64-vec-set out i (ffi-read-u8 ptr i)) (fx+ i 1) n)))
+
+  ;; True when every id is in [0, 2^60), the range that round-trips through fixnums.
+  (def- ids-ok-loop ((ids i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((id (i64-vec-ref ids i))) (and (fx>= id 0) (fx<= id 1152921504606846975)))
+       (ids-ok-loop ids (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when every id is in range.
+  (def- ids-ok ((ids i64-vec)) -> bool
+    (ids-ok-loop ids 0 (i64-vec-len ids)))
+
+  ;; Sequential ids starting at base, used when ANN_PQ_ADD gets no ids tensor.
+  (def- seq-ids-loop ((out !i64-vec) (base i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) out (seq-ids-loop (i64-vec-set out i (fx+ base i)) base (fx+ i 1) n)))
+
+  ;; Appends n empty inverted lists to a persistent vector.
+  (def- pvec-empties ((v (pvec (list i64))) (n i64)) -> (pvec (list i64))
+    (if (fx<= n 0) v (pvec-empties (pvec-push v (list)) (fx- n 1))))
+
+  ;; --- Scores, heaps, and the filter ---
+  ;;
+  ;; One minimized score serves every metric: squared L2, or the negated dot product
+  ;; for inner product and for cosine rows that arrive normalized. The bounded heap
+  ;; keeps the worst admitted candidate on top, so a scan admits a position only
+  ;; when it beats that candidate under the total (score, id, position) order.
+
+  ;; Squared distance between two slab spans, accumulated in f64 in dimension order.
+  (def- l2-loop ((a &f32-vec) (aoff i64) (b &f32-vec) (boff i64) (j i64) (d i64) (acc f64)) -> f64
+    (if (fx>= j d)
+      acc
+      (let ((diff (f64- (f32-vec-ref a (fx+ aoff j)) (f32-vec-ref b (fx+ boff j)))))
+        (l2-loop a aoff b boff (fx+ j 1) d (f64+ acc (f64* diff diff))))))
+
+  ;; Dot product of two slab spans, accumulated in f64 in dimension order.
+  (def- dot-loop ((a &f32-vec) (aoff i64) (b &f32-vec) (boff i64) (j i64) (d i64) (acc f64)) -> f64
+    (if (fx>= j d)
+      acc
+      (dot-loop a aoff b boff (fx+ j 1) d
+                (f64+ acc (f64* (f32-vec-ref a (fx+ aoff j)) (f32-vec-ref b (fx+ boff j)))))))
+
+  ;; The minimized score between two spans. A NaN ranks as a huge score, although
+  ;; finite-input checks mean only extreme overflow can get close to one.
+  (def- score-off ((metric i64) (a &f32-vec) (aoff i64) (b &f32-vec) (boff i64) (d i64)) -> f64
+    (let ((s (if (fx= metric 0)
+               (l2-loop a aoff b boff 0 d 0.0)
+               (f64- 0.0 (dot-loop a aoff b boff 0 d 0.0)))))
+      (if (f64= s s) s 1.0e300)))
+
+  ;; Total candidate order: score, then user id, then position. This is the one place
+  ;; tie-breaking lives, so flat, IVF-PQ, and filtered results all agree.
+  (def- cand-less ((a Cand) (b Cand)) -> bool
+    (cond
+      ((f64< (cand-score a) (cand-score b)) t)
+      ((f64> (cand-score a) (cand-score b)) nil)
+      ((fx< (cand-id a) (cand-id b)) t)
+      ((fx> (cand-id a) (cand-id b)) nil)
+      (t (fx< (cand-pos a) (cand-pos b)))))
+
+  ;; An empty heap.
+  (def- heap-new () -> Heap
+    (make-heap 0 (pvec-empty)))
+
+  ;; Swaps two heap lanes.
+  (def- heap-swap ((h Heap) (i i64) (j i64)) -> Heap
+    (let ((a (pvec-ref (heap-v h) i)) (b (pvec-ref (heap-v h) j)))
+      (heap-with-v h (pvec-set (pvec-set (heap-v h) i b) j a))))
+
+  ;; True when lane i should sit above lane j in this max-heap of admitted candidates.
+  (def- heap-above ((h Heap) (i i64) (j i64)) -> bool
+    (cand-less (pvec-ref (heap-v h) j) (pvec-ref (heap-v h) i)))
+
+  ;; Restores the heap property upward from lane i after a push.
+  (def- heap-sift-up ((h Heap) (i i64)) -> Heap
+    (if (fx= i 0)
+      h
+      (let ((p (fx/ (fx- i 1) 2)))
+        (if (heap-above h i p) (heap-sift-up (heap-swap h i p) p) h))))
+
+  ;; Restores the heap property downward from lane i after a pop or replacement.
+  (def- heap-sift-down ((h Heap) (i i64)) -> Heap
+    (let* ((l (fx+ (fx* i 2) 1))
+           (r (fx+ l 1))
+           (n (heap-n h))
+           (best (if (and (fx< l n) (heap-above h l i)) l i))
+           (best2 (if (and (fx< r n) (heap-above h r best)) r best)))
+      (if (fx= best2 i) h (heap-sift-down (heap-swap h i best2) best2))))
+
+  ;; Pushes a candidate onto the heap, reusing a lane a pop left behind when present.
+  (def- heap-push ((h Heap) (c Cand)) -> Heap
+    (let* ((n (heap-n h))
+           (v (if (fx< n (pvec-len (heap-v h))) (pvec-set (heap-v h) n c) (pvec-push (heap-v h) c))))
+      (heap-sift-up (make-heap (fx+ n 1) v) n)))
+
+  ;; Pops the worst candidate, returning it paired with the smaller heap.
+  (def- heap-pop ((h Heap)) -> (pair Cand Heap)
+    (let* ((top (pvec-ref (heap-v h) 0))
+           (n (fx- (heap-n h) 1)))
+      (cons top
+            (if (fx= n 0)
+              (heap-with-n h 0)
+              (heap-sift-down (make-heap n (pvec-set (heap-v h) 0 (pvec-ref (heap-v h) n))) 0)))))
+
+  ;; Offers a candidate to a heap bounded at cap entries. A full heap only admits a
+  ;; candidate that beats its worst entry, then evicts that entry in place.
+  (def- heap-offer ((h Heap) (cap i64) (c Cand)) -> Heap
+    (cond
+      ((fx<= cap 0) h)
+      ((fx< (heap-n h) cap) (heap-push h c))
+      ((cand-less c (pvec-ref (heap-v h) 0))
+       (heap-sift-down (heap-with-v h (pvec-set (heap-v h) 0 c)) 0))
+      (t h)))
+
+  ;; Drains the heap into ascending candidate order.
+  (def- heap-sorted-loop ((h Heap) (acc (list Cand))) -> (list Cand)
+    (if (fx= (heap-n h) 0)
+      acc
+      (let ((p (heap-pop h)))
+        (heap-sorted-loop (cdr p) (cons (car p) acc)))))
+
+  ;; The heap contents in ascending (score, id, position) order.
+  (def- heap-sorted ((h Heap)) -> (list Cand)
+    (heap-sorted-loop h (list)))
+
+  ;; The filter that passes everything, for unfiltered search.
+  (def- filter-none () -> Filter
+    (make-filter 0 (map) (i64-vec-make 0 0)))
+
+  ;; True when a position and its user id pass the filter. A bitmap id past the end of
+  ;; the bitmap doesn't pass, which is the only safe reading of a short bitmap.
+  (def- filter-pass ((f Filter) (pos i64) (id i64)) -> bool
+    (cond
+      ((fx= (filter-mode f) 1) (map-has (filter-allow f) id))
+      ((fx= (filter-mode f) 2)
+       (and (fx>= id 0) (fx< (fx/ id 8) (i64-vec-len (filter-bytes f)))
+            (fx= (fxand (fxshr (i64-vec-ref (filter-bytes f) (fx/ id 8)) (fxmod id 8)) 1) 1)))
+      ((fx= (filter-mode f) 3)
+       (and (fx< pos (i64-vec-len (filter-bytes f)))
+            (not (fx= (i64-vec-ref (filter-bytes f) pos) 0))))
+      (t t)))
+
+  ;; True when position pos is live and passes the filter. Every scan asks this one
+  ;; question before scoring, so tombstones and disallowed ids share the same gate.
+  (def- eligible ((ix PqIndex) (f Filter) (pos i64)) -> bool
+    (and (fx= (i64-vec-ref (pqindex-alive ix) pos) 1)
+         (filter-pass f pos (i64-vec-ref (pqindex-ids ix) pos))))
+
+  ;; The total stored positions, tombstones included.
+  (def- ntotal ((ix PqIndex)) -> i64
+    (i64-vec-len (pqindex-ids ix)))
+
+  ;; The subspace width of an index.
+  (def- dsub-of ((ix PqIndex)) -> i64
+    (fx/ (pqindex-d ix) (pqindex-m ix)))
+
+  ;; --- K-means with k-means++ seeding ---
+  ;;
+  ;; One generic implementation trains the coarse quantizer and every sub-quantizer,
+  ;; since they differ only in the slab, width, cluster count, and seed. K-means++
+  ;; keeps the nearest squared distance of every point as it adds centers, so each
+  ;; draw is proportional to how badly the current centers serve a point. Lloyd
+  ;; iterations then accumulate cluster sums in f64 in point order. An empty cluster
+  ;; restarts on a distinct point with large error, and every tie keeps the smaller
+  ;; index, so training is a pure function of its input and seed.
+
+  ;; The closest of k centroids at a slab offset, as (index . score). The scan is a
+  ;; direct argmin because a heap per point would dominate training time.
+  (def- argmin-loop ((metric i64) (v &f32-vec) (voff i64) (cents &f32-vec) (base i64)
+                     (c i64) (k i64) (d i64) (best i64) (best-score f64))
+      -> (pair i64 f64)
+    (if (fx>= c k)
+      (cons best best-score)
+      (let ((s (score-off metric v voff cents (fx+ base (fx* c d)) d)))
+        (if (f64< s best-score)
+          (argmin-loop metric v voff cents base (fx+ c 1) k d c s)
+          (argmin-loop metric v voff cents base (fx+ c 1) k d best best-score)))))
+
+  ;; The closest centroid to a span, paired with its score. Callers guarantee k >= 1.
+  (def- argmin-cent ((metric i64) (v &f32-vec) (voff i64) (cents &f32-vec) (base i64)
+                     (k i64) (d i64))
+      -> (pair i64 f64)
+    (argmin-loop metric v voff cents base 1 k d 0 (score-off metric v voff cents base d)))
+
+  ;; Folds a new center into every point's nearest squared distance.
+  (def- d2-update ((x &f32-vec) (cents &f32-vec) (coff i64) (i i64) (n i64) (d i64) (d2 !f64-vec))
+      -> !f64-vec
+    (if (fx>= i n)
+      d2
+      (let ((s (score-off 0 x (fx* i d) cents coff d)))
+        (d2-update x cents coff (fx+ i 1) n d
+                   (if (f64< s (f64-vec-ref d2 i)) (f64-vec-set d2 i s) d2)))))
+
+  ;; Sums an f64 slab in order, for the k-means++ draw.
+  (def- sum-f64 ((v &f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (sum-f64 v (fx+ i 1) n (f64+ acc (f64-vec-ref v i)))))
+
+  ;; Picks the point whose cumulative squared distance first passes the draw. The
+  ;; fallback is the last point with positive distance, for rounding at the very end.
+  (def- pick-weighted ((d2 &f64-vec) (i i64) (n i64) (u f64) (acc f64) (last i64)) -> i64
+    (cond
+      ((fx>= i n) last)
+      ((f64> (f64+ acc (f64-vec-ref d2 i)) u) i)
+      (t (pick-weighted d2 (fx+ i 1) n u (f64+ acc (f64-vec-ref d2 i))
+                        (if (f64> (f64-vec-ref d2 i) 0.0) i last)))))
+
+  ;; Adds centers [c, k) by the k-means++ rule. When every point already sits on a
+  ;; center the draw has no weight left, so the center cycles deterministically.
+  (def- plusplus-loop ((x f32-vec) (n i64) (d i64) (k i64) (c i64) (cents !f32-vec)
+                       (d2 !f64-vec) (state i64))
+      -> !f32-vec
+    (if (fx>= c k)
+      cents
+      (let* ((state1 (minstd state))
+             (total (sum-f64 d2 0 n 0.0))
+             (pick (if (f64> total 0.0)
+                     (pick-weighted d2 0 n (f64* (state01 state1) total) 0.0 0)
+                     (fxmod c n)))
+             ((cents1 !f32-vec) (copy-f32-loop cents x (fx* c d) (fx* pick d) 0 d))
+             ((d21 !f64-vec) (d2-update x cents1 (fx* c d) 0 n d d2)))
+        (plusplus-loop x n d k (fx+ c 1) cents1 d21 state1))))
+
+  ;; K-means++ starting centers: a seeded first point, then weighted draws.
+  (def- plusplus ((x f32-vec) (n i64) (d i64) (k i64) (seed i64)) -> f32-vec
+    (let* ((state (minstd-n (fx+ 1 (fxmod seed 2147483646)) 4))
+           (first (fxmod state n))
+           ((cents !f32-vec) (copy-f32-loop (f32-vec-make (fx* k d) 0.0) x 0 (fx* first d) 0 d))
+           ((d2 !f64-vec) (d2-update x cents 0 0 n d (f64-vec-make n 1.0e300))))
+      (plusplus-loop x n d k 1 cents d2 state)))
+
+  ;; Adds one training row into its cluster's f64 sum.
+  (def- add-row-sums ((sums !f64-vec) (x &f32-vec) (dst i64) (src i64) (j i64) (d i64)) -> !f64-vec
+    (if (fx>= j d)
+      sums
+      (add-row-sums (f64-vec-set sums (fx+ dst j)
+                                 (f64+ (f64-vec-ref sums (fx+ dst j)) (f32-vec-ref x (fx+ src j))))
+                    x dst src (fx+ j 1) d)))
+
+  ;; One Lloyd assignment pass, in squared-error geometry for every metric.
+  ;; The three slabs stay affine until the pass ends: packing them into a
+  ;; struct each point would make every lane write copy its whole slab, so
+  ;; a pass over n points would do O(n^2) copying for O(n) assignments.
+  (def- kmeans-assign ((x f32-vec) (cents f32-vec) (i i64) (n i64) (k i64) (d i64)
+                       (sums !f64-vec) (counts !i64-vec) (errs !f64-vec))
+      -> KAssign
+    (if (fx>= i n)
+      (make-kassign sums counts errs)
+      (let* ((b (argmin-cent 0 x (fx* i d) cents 0 k d))
+             (c (car b))
+             ((sums1 !f64-vec) (add-row-sums sums x (fx* c d) (fx* i d) 0 d))
+             (cnt (i64-vec-ref counts c)))
+        (kmeans-assign x cents (fx+ i 1) n k d sums1
+                       (i64-vec-set counts c (fx+ cnt 1))
+                       (f64-vec-set errs i (cdr b))))))
+
+  ;; The worst-served point that hasn't reseeded a cluster yet, ties by
+  ;; smaller index. Used points are flags in a slab, so checking one is
+  ;; O(1); a list here made refilling empty clusters O(n * k) list walks
+  ;; per cluster when many rows were equal.
+  (def- argmax-err ((errs f64-vec) (used &i64-vec) (i i64) (n i64) (best i64) (best-err f64))
+      -> i64
+    (cond
+      ((fx>= i n) best)
+      ((and (fx= (i64-vec-ref used i) 0) (f64> (f64-vec-ref errs i) best-err))
+       (argmax-err errs used (fx+ i 1) n i (f64-vec-ref errs i)))
+      (t (argmax-err errs used (fx+ i 1) n best best-err))))
+
+  ;; Writes one centroid as its cluster mean.
+  (def- cent-mean ((out !f32-vec) (sums f64-vec) (off i64) (j i64) (d i64) (cnt i64)) -> !f32-vec
+    (if (fx>= j d)
+      out
+      (cent-mean (f32-vec-set out (fx+ off j) (f64/ (f64-vec-ref sums (fx+ off j)) (f64 cnt)))
+                 sums off (fx+ j 1) d cnt)))
+
+  ;; Rebuilds every centroid from one assignment pass, reseeding empty clusters on
+  ;; distinct worst-served points so they don't collapse back into one another.
+  (def- kmeans-update ((x f32-vec) (a KAssign) (n i64) (c i64) (k i64) (d i64)
+                       (used !i64-vec) (out !f32-vec))
+      -> !f32-vec
+    (cond
+      ((fx>= c k) out)
+      ((fx= (i64-vec-ref (kassign-counts a) c) 0)
+       (let ((p (argmax-err (kassign-errs a) used 0 n 0 (f64- 0.0 1.0e300))))
+         (kmeans-update x a n (fx+ c 1) k d (i64-vec-set used p 1)
+                        (copy-f32-loop out x (fx* c d) (fx* p d) 0 d))))
+      (t
+       (kmeans-update x a n (fx+ c 1) k d used
+                      (cent-mean out (kassign-sums a) (fx* c d) 0 d
+                                 (i64-vec-ref (kassign-counts a) c))))))
+
+  ;; Runs the remaining Lloyd iterations.
+  (def- kmeans-loop ((x f32-vec) (cents f32-vec) (n i64) (k i64) (d i64) (iters i64)) -> f32-vec
+    (if (fx<= iters 0)
+      cents
+      (let ((a (kmeans-assign x cents 0 n k d
+                              (f64-vec-make (fx* k d) 0.0) (i64-vec-make k 0)
+                              (f64-vec-make n 0.0))))
+        (kmeans-loop x (kmeans-update x a n 0 k d (i64-vec-make n 0) (f32-vec-make (fx* k d) 0.0))
+                     n k d (fx- iters 1)))))
+
+  ;; Trains k centroids on n rows. Callers guarantee n >= k >= 1.
+  (def- kmeans ((x f32-vec) (n i64) (d i64) (k i64) (seed i64) (iters i64)) -> f32-vec
+    (kmeans-loop x (plusplus x n d k seed) n k d iters))
+
+  ;; --- Product quantization training and encoding ---
+  ;;
+  ;; The codebooks learn from residuals, so training first assigns every training row
+  ;; to a coarse centroid under the index metric -- the same assignment adding uses --
+  ;; and then clusters each subspace of the residual slab on its own. Sub-quantizers
+  ;; get decorrelated seeds, and the effective codebook shrinks to the training count
+  ;; when there aren't ksub rows to learn from.
+
+  ;; Writes one residual row: the row minus its coarse centroid.
+  (def- residual-row ((out !f32-vec) (x &f32-vec) (xoff i64) (cents &f32-vec) (coff i64)
+                      (j i64) (d i64))
+      -> !f32-vec
+    (if (fx>= j d)
+      out
+      (residual-row (f32-vec-set out j
+                                 (f64- (f32-vec-ref x (fx+ xoff j))
+                                       (f32-vec-ref cents (fx+ coff j))))
+                    x xoff cents coff (fx+ j 1) d)))
+
+  ;; The residual of one row against a centroid, as its own row.
+  (def- residual-of ((x f32-vec) (xoff i64) (cents f32-vec) (c i64) (d i64)) -> f32-vec
+    (residual-row (f32-vec-make d 0.0) x xoff cents (fx* c d) 0 d))
+
+  ;; Residuals of every training row, each against the centroid adding would choose.
+  (def- residuals-loop ((ix PqIndex) (x f32-vec) (cents f32-vec) (i i64) (n i64) (out !f32-vec))
+      -> !f32-vec
+    (if (fx>= i n)
+      out
+      (let* ((d (pqindex-d ix))
+             (c (car (argmin-cent (pqindex-metric ix) x (fx* i d) cents 0 (pqindex-nlist ix) d)))
+             (r (residual-of x (fx* i d) cents c d)))
+        (residuals-loop ix x cents (fx+ i 1) n (copy-f32-loop out r (fx* i d) 0 0 d)))))
+
+  ;; One subspace of a residual slab, gathered into rows of width dsub.
+  (def- sub-slab-loop ((res f32-vec) (n i64) (d i64) (off i64) (dsub i64) (i i64) (out !f32-vec))
+      -> !f32-vec
+    (if (fx>= i n)
+      out
+      (sub-slab-loop res n d off dsub (fx+ i 1)
+                     (copy-f32-loop out res (fx* i dsub) (fx+ (fx* i d) off) 0 dsub))))
+
+  ;; Trains codebooks for subspaces [mi, m) into one slab of m by eff by dsub.
+  (def- codebooks-loop ((ix PqIndex) (res f32-vec) (n i64) (eff i64) (mi i64) (out !f32-vec))
+      -> !f32-vec
+    (if (fx>= mi (pqindex-m ix))
+      out
+      (let* ((dsub (dsub-of ix))
+             (sub1 (sub-slab-loop res n (pqindex-d ix) (fx* mi dsub) dsub 0
+                                  (f32-vec-make (fx* n dsub) 0.0)))
+             (seed (fx+ (fxmod (pqindex-seed ix) 1000000000) (fx* (fx+ mi 1) 1009)))
+             (cb (kmeans sub1 n dsub eff seed (pqindex-pq-iters ix))))
+        (codebooks-loop ix res n eff (fx+ mi 1)
+                        (copy-f32-loop out cb (fx* (fx* mi eff) dsub) 0 0 (fx* eff dsub))))))
+
+  ;; Trains an IVF-PQ index on a prepared batch: coarse centroids, then codebooks.
+  (def- train-index ((ix PqIndex) (x f32-vec) (n i64)) -> PqIndex
+    (let* ((cents (kmeans x n (pqindex-d ix) (pqindex-nlist ix)
+                          (fxmod (pqindex-seed ix) 1000000000) (pqindex-iters ix)))
+           (eff (imin (pqindex-ksub ix) n))
+           (res (residuals-loop ix x cents 0 n (f32-vec-make (fx* n (pqindex-d ix)) 0.0)))
+           (ix1 (pqindex-with-ksub-eff (pqindex-with-cents ix cents) eff)))
+      (pqindex-with-trained
+        (pqindex-with-codebooks ix1 (codebooks-loop ix1 res n eff 0
+                                                    (f32-vec-make (fx* eff (pqindex-d ix)) 0.0)))
+        t)))
+
+  ;; Encodes subspaces [mi, m) of one residual into its code bytes.
+  (def- encode-subs ((ix PqIndex) (res f32-vec) (codes !u8-vec) (coff i64) (mi i64)) -> !u8-vec
+    (if (fx>= mi (pqindex-m ix))
+      codes
+      (let* ((dsub (dsub-of ix))
+             (code (car (argmin-cent 0 res (fx* mi dsub) (pqindex-codebooks ix)
+                                     (fx* (fx* mi (pqindex-ksub-eff ix)) dsub)
+                                     (pqindex-ksub-eff ix) dsub))))
+        (encode-subs ix res (u8-vec-set codes (fx+ coff mi) code) coff (fx+ mi 1)))))
+
+  ;; Encodes batch rows [row, n) into positions starting at base, recording each
+  ;; assignment and prepending the position to its inverted list. The assignment
+  ;; slab stays affine beside the index, since writing it through the struct
+  ;; would copy every stored position again for each row added.
+  (def- encode-rows ((ix PqIndex) (x f32-vec) (base i64) (row i64) (n i64)
+                     (assign !i64-vec) (codes !u8-vec))
+      -> (pair PqIndex u8-vec)
+    (if (fx>= row n)
+      (cons (pqindex-with-assign ix assign) codes)
+      (let* ((d (pqindex-d ix))
+             (pos (fx+ base row))
+             (c (car (argmin-cent (pqindex-metric ix) x (fx* row d) (pqindex-cents ix) 0
+                                  (pqindex-nlist ix) d)))
+             (ix1 (pqindex-with-lists ix (pvec-set (pqindex-lists ix) c
+                                                   (cons pos (pvec-ref (pqindex-lists ix) c)))))
+             (res (residual-of x (fx* row d) (pqindex-cents ix) c d)))
+        (encode-rows ix1 x base (fx+ row 1) n (i64-vec-set assign pos c)
+                     (encode-subs ix res codes (fx* pos (pqindex-m ix)) 0)))))
+
+  ;; Extends the id, alive, and assignment slabs by one batch. The old index value
+  ;; stays valid throughout, so a failed add leaves no partial state behind.
+  (def- prepare-batch ((ix PqIndex) (ids i64-vec) (n i64)) -> PqIndex
+    (let* ((base (ntotal ix))
+           (ix1 (pqindex-with-ids ix (copy-i64-loop (extend-i64 (pqindex-ids ix) n 0)
+                                                    ids base 0 0 n)))
+           (ix2 (pqindex-with-alive ix1 (extend-i64 (pqindex-alive ix1) n 1))))
+      (pqindex-with-assign ix2 (extend-i64 (pqindex-assign ix2) n -1))))
+
+  ;; Adds a prepared batch with the index's own storage, codes or raw rows.
+  (def- add-batch ((ix PqIndex) (x f32-vec) (ids i64-vec) (n i64)) -> PqIndex
+    (let* ((base (ntotal ix))
+           (ix1 (prepare-batch ix ids n)))
+      (if (fx= (pqindex-kind ix1) 0)
+        (pqindex-with-live (pqindex-with-vecs ix1 (concat-f32 (pqindex-vecs ix1) x))
+                           (fx+ (pqindex-live ix1) n))
+        (let* ((total (fx* (fx+ base n) (pqindex-m ix1)))
+               ((codes !u8-vec) (copy-u8-loop (u8-vec-make total 0) (pqindex-codes ix1) 0
+                                    (u8-vec-len (pqindex-codes ix1))))
+               (r (encode-rows ix1 x base 0 n
+                                 (copy-i64-loop (i64-vec-make (i64-vec-len (pqindex-assign ix1)) -1)
+                                                (pqindex-assign ix1) 0 0 0
+                                                (i64-vec-len (pqindex-assign ix1)))
+                                 codes)))
+          (pqindex-with-live (pqindex-with-codes (car r) (cdr r))
+                             (fx+ (pqindex-live (car r)) n))))))
+
+  ;; --- Search ---
+  ;;
+  ;; Flat search scores raw rows. IVF-PQ search ranks the coarse centroids, builds the
+  ;; asymmetric lookup table for each probed list, and scores a stored vector from M
+  ;; table entries plus the list's base score. Both scans ask eligible first, so the
+  ;; filter shapes the heap itself instead of trimming a finished answer.
+
+  ;; Exact scan of every eligible position into a bounded heap.
+  (def- flat-scan ((ix PqIndex) (f Filter) (q f32-vec) (pos i64) (n i64) (cap i64) (h Heap))
+      -> Heap
+    (cond
+      ((fx>= pos n) h)
+      ((eligible ix f pos)
+       (flat-scan ix f q (fx+ pos 1) n cap
+                  (heap-offer h cap
+                              (make-cand (score-off (pqindex-metric ix) q 0 (pqindex-vecs ix)
+                                                    (fx* pos (pqindex-d ix)) (pqindex-d ix))
+                                         pos (i64-vec-ref (pqindex-ids ix) pos)))))
+      (t (flat-scan ix f q (fx+ pos 1) n cap h))))
+
+  ;; Scores every coarse centroid against the query, with the index as the tie id.
+  (def- cent-cands ((ix PqIndex) (q f32-vec) (c i64) (cap i64) (h Heap)) -> Heap
+    (if (fx>= c (pqindex-nlist ix))
+      h
+      (cent-cands ix q (fx+ c 1) cap
+                  (heap-offer h cap
+                              (make-cand (score-off (pqindex-metric ix) q 0 (pqindex-cents ix)
+                                                    (fx* c (pqindex-d ix)) (pqindex-d ix))
+                                         c c)))))
+
+  ;; Fills lookup entries for codes [s, eff) of one subspace.
+  (def- lut-codes ((ix PqIndex) (v f32-vec) (mi i64) (s i64) (lut !f64-vec)) -> !f64-vec
+    (if (fx>= s (pqindex-ksub-eff ix))
+      lut
+      (let ((dsub (dsub-of ix)))
+        (lut-codes ix v mi (fx+ s 1)
+                   (f64-vec-set lut (fx+ (fx* mi (pqindex-ksub-eff ix)) s)
+                                (score-off (pqindex-metric ix) v (fx* mi dsub)
+                                           (pqindex-codebooks ix)
+                                           (fx* (fx+ (fx* mi (pqindex-ksub-eff ix)) s) dsub)
+                                           dsub))))))
+
+  ;; Fills the lookup table subspace by subspace.
+  (def- lut-loop ((ix PqIndex) (v f32-vec) (mi i64) (lut !f64-vec)) -> !f64-vec
+    (if (fx>= mi (pqindex-m ix))
+      lut
+      (lut-loop ix v (fx+ mi 1) (lut-codes ix v mi 0 lut))))
+
+  ;; The asymmetric lookup table for one probed list, paired with the list's base
+  ;; score. L2 tables describe the query residual and need no base, while inner
+  ;; product tables describe the query itself and the coarse centroid supplies the
+  ;; base, because the dot product with a reconstruction splits exactly that way.
+  (def- lut-of ((ix PqIndex) (q f32-vec) (c i64)) -> (pair f64-vec f64)
+    (let* ((l2 (fx= (pqindex-metric ix) 0))
+           (v (if l2 (residual-of q 0 (pqindex-cents ix) c (pqindex-d ix)) q))
+           (base (if l2
+                   0.0
+                   (score-off (pqindex-metric ix) q 0 (pqindex-cents ix)
+                              (fx* c (pqindex-d ix)) (pqindex-d ix)))))
+      (cons (lut-loop ix v 0 (f64-vec-make (fx* (pqindex-m ix) (pqindex-ksub-eff ix)) 0.0))
+            base)))
+
+  ;; Sums the lookup entries a position's codes select, in subspace order.
+  (def- code-score ((ix PqIndex) (lut f64-vec) (pos i64) (mi i64) (acc f64)) -> f64
+    (if (fx>= mi (pqindex-m ix))
+      acc
+      (code-score ix lut pos (fx+ mi 1)
+                  (f64+ acc (f64-vec-ref lut
+                                         (fx+ (fx* mi (pqindex-ksub-eff ix))
+                                              (u8-vec-ref (pqindex-codes ix)
+                                                          (fx+ (fx* pos (pqindex-m ix)) mi))))))))
+
+  ;; Scans one inverted list through its lookup table into the bounded heap.
+  (def- pq-scan-list ((ix PqIndex) (f Filter) (lut f64-vec) (base f64)
+                      (ps (list i64)) (cap i64) (h Heap))
+      -> Heap
+    (cond
+      ((null ps) h)
+      ((eligible ix f (car ps))
+       (pq-scan-list ix f lut base (cdr ps) cap
+                     (heap-offer h cap
+                                 (make-cand (code-score ix lut (car ps) 0 base)
+                                            (car ps)
+                                            (i64-vec-ref (pqindex-ids ix) (car ps))))))
+      (t (pq-scan-list ix f lut base (cdr ps) cap h))))
+
+  ;; Scans the probed lists, building each list's lookup table as it's reached.
+  (def- pq-scan ((ix PqIndex) (f Filter) (q f32-vec) (cs (list Cand)) (cap i64) (h Heap)) -> Heap
+    (if (null cs)
+      h
+      (let* ((c (cand-pos (car cs)))
+             (r (lut-of ix q c)))
+        (pq-scan ix f q (cdr cs) cap
+                 (pq-scan-list ix f (car r) (cdr r) (pvec-ref (pqindex-lists ix) c) cap h)))))
+
+  ;; One query on either kind: exact for flat, probed lookup tables for IVF-PQ.
+  (def- search-one ((ix PqIndex) (f Filter) (q f32-vec) (k i64) (nprobe i64)) -> (list Cand)
+    (heap-sorted
+      (if (fx= (pqindex-kind ix) 0)
+        (flat-scan ix f q 0 (ntotal ix) k (heap-new))
+        (pq-scan ix f q
+                 (heap-sorted (cent-cands ix q 0 (imin nprobe (pqindex-nlist ix)) (heap-new)))
+                 k (heap-new)))))
+
+  ;; --- Options, tensors, filters, and index handles ---
+
+  ;; True for an option key the given mode accepts: 0 for creation, 1 for search.
+  (def- opt-known ((mode i64) (k str)) -> bool
+    (if (fx= mode 1)
+      (equal k "nprobe")
+      (or (equal k "nlist") (equal k "m") (equal k "pq_m") (equal k "ksub")
+          (equal k "nbits") (equal k "nprobe") (equal k "seed") (equal k "iters")
+          (equal k "pq_iters"))))
+
+  ;; Applies one option. Aliases share a field, and a later token wins.
+  (def- opt-apply ((cfg Cfg) (k str) (v i64)) -> Cfg
+    (cond
+      ((equal k "nlist") (cfg-with-nlist cfg v))
+      ((or (equal k "m") (equal k "pq_m")) (cfg-with-m cfg v))
+      ((equal k "ksub") (cfg-with-ksub cfg v))
+      ((equal k "nbits") (cfg-with-nbits cfg v))
+      ((equal k "nprobe") (cfg-with-nprobe cfg v))
+      ((equal k "seed") (cfg-with-seed cfg v))
+      ((equal k "iters") (cfg-with-iters cfg v))
+      ((equal k "pq_iters") (cfg-with-pq-iters cfg v))
+      (t (cfg-with-bad cfg t))))
+
+  ;; True when an option value can't mean what it says. Zero and negative
+  ;; values here used to read as "not given" because they matched the
+  ;; sentinels, so they fail during parsing, before a later token could
+  ;; paper over them. nbits=0 stays legal: it asks for one centroid.
+  (def- opt-bad-value? ((k str) (v i64)) -> bool
+    (or (and (or (equal k "m") (equal k "pq_m") (equal k "ksub")) (fx<= v 0))
+        (and (equal k "nbits") (fx< v 0))))
+
+  ;; Parses key=value tokens, flagging anything malformed, unknown, or non-integer.
+  (def- parse-opts ((xs (list str)) (mode i64) (cfg Cfg)) -> Cfg
+    (cond
+      ((null xs) cfg)
+      ((cfg-bad cfg) cfg)
+      (t
+       (let* ((tok (car xs))
+              (eqi (find-byte tok 61 0)))
+         (if (fx<= eqi 0)
+           (cfg-with-bad cfg t)
+           (let* ((k (sub tok 0 eqi))
+                  (v (parse-int (sub tok (fx+ eqi 1) (len tok)))))
+             (if (or (not (opt-known mode k)) (eq (car v) 'err) (opt-bad-value? k (cdr v)))
+               (cfg-with-bad cfg t)
+               (parse-opts (cdr xs) mode (opt-apply cfg k (cdr v))))))))))
+
+  ;; Strips an h: prefix from a tensor token when one is present.
+  (def- handle-token ((s str)) -> str
+    (if (starts-with s "h:") (sub s 2 (len s)) s))
+
+  ;; True when a token is all digits and its value reaches 2^60. The scan
+  ;; saturates instead of overflowing a fixnum, and it keeps checking digits
+  ;; after saturation so trailing junk stays a parse error, not a stale handle.
+  (def- handle-huge-loop ((s str) (i i64) (acc i64) (over bool)) -> bool
+    (if (fx>= i (len s))
+      over
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          nil
+          (let ((next-over (or over (fx> acc (fx/ (fx- 1152921504606846975 (fx- c 48)) 10)))))
+            (handle-huge-loop s (fx+ i 1)
+                              (if next-over acc (fx+ (fx* acc 10) (fx- c 48)))
+                              next-over))))))
+
+  ;; True when a handle token names 2^60 or more, past every handle this
+  ;; runtime can issue.
+  (def- handle-huge? ((s str)) -> bool
+    (and (fx> (len s) 0) (handle-huge-loop s 0 0 nil)))
+
+  ;; Resolves a tensor token to its CPU slot, or the typed error to return instead.
+  (def- slot-arg ((st rt/RtState) (tok str) (what str)) -> (pair sym any) !ffi
+    (if (handle-huge? (handle-token tok))
+      (rt/err-val "ERR_STALE_HANDLE" (cat "stale tensor handle for " what))
+      (slot-arg-checked st tok what)))
+
+  ;; The slot lookup once the token is known to fit a handle.
+  (def- slot-arg-checked ((st rt/RtState) (tok str) (what str)) -> (pair sym any) !ffi
+    (let ((h (parse-int (handle-token tok))))
+      (if (eq (car h) 'err)
+        (rt/err-val "ERR_PARSE" (cat "bad tensor handle for " what))
+        (let ((r (rt/rt-tensor-get st (cdr h))))
+          (cond
+            ((eq (car r) 'err)
+             (rt/err-val "ERR_STALE_HANDLE" (cat "stale tensor handle for " what)))
+            ((rt/tensorslot-is-cuda (cdr r))
+             (rt/err-val "ERR_INVALID_ARG" (cat what " must be a cpu tensor")))
+            (t r))))))
+
+  ;; Resolves a tensor token and checks its dtype and, when numel is non-negative,
+  ;; its element count.
+  (def- tensor-arg ((st rt/RtState) (tok str) (dtype i64) (numel i64) (what str))
+      -> (pair sym any) !ffi
+    (let ((r (slot-arg st tok what)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (fx= (rt/tensorslot-dtype (cdr r)) dtype))
+         (rt/err-val "ERR_DTYPE" (cat "wrong dtype for " what)))
+        ((and (fx>= numel 0) (not (fx= (rt/tensorslot-numel (cdr r)) numel)))
+         (rt/err-val "ERR_INVALID_ARG" (cat "wrong element count for " what)))
+        (t r))))
+
+  ;; An allowlist map from an id slab; duplicates and unknown ids are harmless.
+  (def- allow-map ((ids i64-vec) (i i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= i (i64-vec-len ids))
+      acc
+      (allow-map ids (fx+ i 1) (map-put acc (i64-vec-ref ids i) t))))
+
+  ;; Builds a filter from a resolved slot and a requested mode, where -1 means the
+  ;; dtype decides. A per-position mask must cover exactly the stored positions.
+  (def- filter-of-slot ((ix PqIndex) (slot rt/TensorSlot) (want i64)) -> (pair sym any) !ffi
+    (let* ((dt (rt/tensorslot-dtype slot))
+           (numel (rt/tensorslot-numel slot))
+           (ptr (rt/tensorslot-host-ptr slot))
+           (mode (cond
+                   ((fx>= want 0) want)
+                   ((fx= dt (rt/DT-I64)) 1)
+                   ((fx= dt (rt/DT-U8)) 2)
+                   (t -1))))
+      (cond
+        ((fx> numel (max-lanes))
+         (rt/err-val "ERR_INVALID_ARG" "filter exceeds 33554432 entries"))
+        ((fx< mode 0) (rt/err-val "ERR_DTYPE" "filter must be an i64 allowlist or a u8 bitmap or mask"))
+        ((fx= mode 1)
+         (if (not (fx= dt (rt/DT-I64)))
+           (rt/err-val "ERR_DTYPE" "allow filter must be an i64 tensor")
+           (let ((ids (read-i64-loop ptr (i64-vec-make numel 0) 0 numel)))
+             (if (ids-ok ids)
+               (rt/ok-val (make-filter 1 (allow-map ids 0 (map)) (i64-vec-make 0 0)))
+               (rt/err-val "ERR_RANGE" "filter id out of range [0, 2^60)")))))
+        ((not (fx= dt (rt/DT-U8)))
+         (rt/err-val "ERR_DTYPE" "bitmap and mask filters must be u8 tensors"))
+        ((and (fx= mode 3) (not (fx= numel (ntotal ix))))
+         (rt/err-val "ERR_INVALID_ARG" "mask filter must have one byte per stored position"))
+        (t (rt/ok-val (make-filter mode (map) (read-u8-loop ptr (i64-vec-make numel 0) 0 numel)))))))
+
+  ;; Parses a filter token: allow=, bitmap=, or mask= before a tensor token, or a
+  ;; bare tensor token whose dtype decides between an allowlist and a bitmap.
+  (def- filter-arg ((st rt/RtState) (ix PqIndex) (tok str)) -> (pair sym any) !ffi
+    (let* ((eqi (find-byte tok 61 0))
+           (key (if (fx> eqi 0) (sub tok 0 eqi) ""))
+           (want (cond
+                   ((fx<= eqi 0) -1)
+                   ((equal key "allow") 1)
+                   ((equal key "bitmap") 2)
+                   ((equal key "mask") 3)
+                   (t -2))))
+      (if (fx= want -2)
+        (rt/err-val "ERR_INVALID_ARG" "filter must be allow=, bitmap=, mask=, or a tensor handle")
+        (let ((r (slot-arg st (if (fx> eqi 0) (sub tok (fx+ eqi 1) (len tok)) tok) "filter")))
+          (if (eq (car r) 'err) r (filter-of-slot ix (cdr r) want))))))
+
+  ;; Index handles sit far above the tensor handle namespace. The token
+  ;; below the base comes from the session's own handle block, so a handle
+  ;; never repeats across sessions, and the ledger lookup means a foreign
+  ;; or freed handle can't reach an index field.
+  (def- handle-base () -> i64 576460752303423488)
+
+  ;; The session ledger's word in the reserved RtState header region. The
+  ;; runtime owns 0..119; sibling modules hold 184, 192, 200, 336, 344,
+  ;; 352, and 504, so 360 is free and well inside the 512-byte header.
+  (def- ledger-word () -> i64 360)
+
+  ;; The most indexes one session may hold at once. A limit keeps a caller
+  ;; that leaks indexes from growing a session without bound, and freeing
+  ;; or tearing down is always the way back under it.
+  (def- max-indexes () -> i64 128)
+
+  ;; The session's ledger, or nil when the session hasn't made an index yet
+  ;; or the anchored handle isn't this thread's ledger.
+  (def- ledger-get ((st rt/RtState)) -> any !ffi
+    (let ((h (ffi-read-i64-fx (rt/rtstate-raw st) (ledger-word))))
+      (if (fx= h 0)
+        nil
+        (let ((v (ffi-handle-get h))) (if (annledger-p v) v nil)))))
+
+  ;; The session's ledger, created and anchored on first use.
+  (def- ledger-ensure! ((st rt/RtState)) -> (pair sym any) !ffi
+    (let ((l (ledger-get st)))
+      (cond
+        ((not (null l)) (rt/ok-val l))
+        ((not (fx= (ffi-read-i64-fx (rt/rtstate-raw st) (ledger-word)) 0))
+         (rt/err-val "ERR_INTERNAL" "ANN_PQ verbs of one state must run on one thread"))
+        (t
+         (let* ((fresh (make-annledger (list)))
+                (h (ffi-handle-new fresh)))
+           (if (fx= h 0)
+             (rt/err-val "ERR_OOM" "no free handle for the ANN_PQ session ledger")
+             (progn (ffi-write-i64 (rt/rtstate-raw st) (ledger-word) h) (rt/ok-val fresh))))))))
+
+  ;; Replaces the session's ledger, which must exist.
+  (def- ledger-set! ((st rt/RtState) (l AnnLedger)) -> i64 !ffi
+    (ffi-handle-set (ffi-read-i64-fx (rt/rtstate-raw st) (ledger-word)) l))
+
+  ;; The index behind a handle in a ledger list, or nil.
+  (def- ledger-find ((xs (list (pair i64 PqIndex))) (h i64)) -> any
+    (cond
+      ((null xs) nil)
+      ((fx= (car (car xs)) h) (cdr (car xs)))
+      (t (ledger-find (cdr xs) h))))
+
+  ;; A ledger list with one handle's index replaced.
+  (def- ledger-replace ((xs (list (pair i64 PqIndex))) (h i64) (ix PqIndex))
+      -> (list (pair i64 PqIndex))
+    (cond
+      ((null xs) xs)
+      ((fx= (car (car xs)) h) (cons (cons h ix) (cdr xs)))
+      (t (cons (car xs) (ledger-replace (cdr xs) h ix)))))
+
+  ;; A ledger list without one handle.
+  (def- ledger-remove ((xs (list (pair i64 PqIndex))) (h i64)) -> (list (pair i64 PqIndex))
+    (cond
+      ((null xs) xs)
+      ((fx= (car (car xs)) h) (cdr xs))
+      (t (cons (car xs) (ledger-remove (cdr xs) h)))))
+
+  ;; Resolves the index handle in the first argument through the session's
+  ;; ledger, so a stale, freed, foreign, or oversized handle all fail alike.
+  (def- index-arg ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((null args) (rt/err-val "ERR_PARSE" "ANN_PQ verb expects an index handle"))
+      ((handle-huge? (handle-token (car args)))
+       (rt/err-val "ERR_STALE_HANDLE" "stale ANN_PQ index handle"))
+      (t
+       (let ((h (parse-int (handle-token (car args)))))
+         (if (eq (car h) 'err)
+           (rt/err-val "ERR_PARSE" "bad ANN_PQ index handle")
+           (let* ((l (ledger-get st))
+                  (v (if (null l) nil (ledger-find (annledger-indexes l) (cdr h)))))
+             (if (and (pqindex-p v) (= (pqindex-owner v) (rt/rtstate-raw st)))
+               (rt/ok-val (cons (cdr h) v))
+               (rt/err-val "ERR_STALE_HANDLE" "stale ANN_PQ index handle"))))))))
+
+  ;; Publishes an updated index behind its handle in the session ledger.
+  (def- save-index ((st rt/RtState) (h i64) (ix PqIndex)) -> i64 !ffi
+    (let ((l (ledger-get st)))
+      (if (null l)
+        0
+        (ledger-set! st (make-annledger (ledger-replace (annledger-indexes l) h ix))))))
+
+  ;; Gives a fresh index a never-reused handle in its session's ledger,
+  ;; refusing once the session holds its limit.
+  (def- index-new ((st rt/RtState) (ix PqIndex)) -> (pair sym any) !ffi
+    (let ((r (ledger-ensure! st)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((fx>= (len (annledger-indexes (cdr r))) (max-indexes))
+         (rt/err-val "ERR_OOM" "ANN_PQ per-session index limit reached"))
+        (t
+         (let ((token (rt/rt-next-handle! st)))
+           (if (or (fx<= token 0) (fx>= token (handle-base)))
+             (rt/err-val "ERR_OOM" "ANN_PQ index handle limit reached")
+             (let ((h (fx+ (handle-base) token)))
+               (ledger-set! st (make-annledger (cons (cons h ix)
+                                                     (annledger-indexes (cdr r)))))
+               (rt/ok-val (str h)))))))))
+
+  ;; Releases the session's ledger handle and zeroes word 360, so the next
+  ;; index anchors a fresh ledger and a destroyed state leaves nothing in the
+  ;; thread's bounded handle table. A session with no ledger is fine.
+  (def- ledger-release! ((st rt/RtState)) -> i64 !ffi
+    (let* ((raw (rt/rtstate-raw st))
+           (h (ffi-read-i64-fx raw (ledger-word))))
+      (if (fx= h 0)
+        0
+        (progn (ffi-handle-free h) (ffi-write-i64 raw (ledger-word) 0) 0))))
+
+  ;; Drops every index a session holds and frees its ledger handle. Callers
+  ;; who leave indexes unfreed must call this before rt-state-destroy!,
+  ;; poisoned or not, until rt-state-destroy! wires word 360 itself: a
+  ;; session that ends with indexes standing would leave its ledger in the
+  ;; thread's bounded handle table, and a few dozen such sessions would
+  ;; exhaust the table for every module. Freeing the last index already
+  ;; releases the ledger, so tearing down twice, after the last free, or a
+  ;; session that never made an index is fine.
+  (def ann-pq-teardown! ((st rt/RtState)) -> (pair sym any) !ffi
+    (progn (ledger-release! st) (rt/ok-val 0)))
+
+  ;; The user-facing distance for a minimized score.
+  (def- output-dist ((metric i64) (score f64)) -> f64
+    (if (fx= metric 0) score (f64- 0.0 score)))
+
+  ;; Writes one query's k results, padding missing hits with -1 and an infinite
+  ;; distance in the direction that ranks last for the metric.
+  (def- write-results ((metric i64) (cs (list Cand)) (dptr i64) (lptr i64) (off i64)
+                       (i i64) (k i64))
+      -> i64 !ffi
+    (cond
+      ((fx>= i k) 0)
+      ((null cs)
+       (ffi-write-f32 dptr (fx* (fx+ off i) 4) (if (fx= metric 0) 1.0e300 (f64- 0.0 1.0e300)))
+       (ffi-write-i64 lptr (fx* (fx+ off i) 8) -1)
+       (write-results metric cs dptr lptr off (fx+ i 1) k))
+      (t
+       (ffi-write-f32 dptr (fx* (fx+ off i) 4) (output-dist metric (cand-score (car cs))))
+       (ffi-write-i64 lptr (fx* (fx+ off i) 8) (cand-id (car cs)))
+       (write-results metric (cdr cs) dptr lptr off (fx+ i 1) k))))
+
+  ;; Runs every query and lands the results in the output tensors.
+  (def- run-queries ((ix PqIndex) (f Filter) (qs f32-vec) (qi i64) (nq i64) (k i64)
+                     (nprobe i64) (dptr i64) (lptr i64))
+      -> i64 !ffi
+    (if (fx>= qi nq)
+      0
+      (progn
+        (write-results (pqindex-metric ix)
+                       (search-one ix f (row-vec qs qi (pqindex-d ix)) k nprobe)
+                       dptr lptr (fx* qi k) 0 k)
+        (run-queries ix f qs (fx+ qi 1) nq k nprobe dptr lptr))))
+
+  ;; Allocates the distance and label tensors, fills them, and returns both handles.
+  ;; A failed second allocation frees the first tensor rather than leaking a slot.
+  (def- emit-search ((st rt/RtState) (ix PqIndex) (f Filter) (qs f32-vec) (nq i64)
+                     (k i64) (nprobe i64))
+      -> (pair sym any) !ffi
+    (let ((rd (rt/rt-tensor-alloc! st (rt/DT-F32) (list nq k) nil)))
+      (if (eq (car rd) 'err)
+        rd
+        (let ((rl (rt/rt-tensor-alloc! st (rt/DT-I64) (list nq k) nil)))
+          (if (eq (car rl) 'err)
+            (progn (rt/rt-tensor-free! st (rt/tensorslot-handle (cdr rd))) rl)
+            (progn
+              (run-queries ix f qs 0 nq k nprobe
+                           (rt/tensorslot-host-ptr (cdr rd)) (rt/tensorslot-host-ptr (cdr rl)))
+              (rt/ok-val (cat (str (rt/tensorslot-handle (cdr rd))) " "
+                              (str (rt/tensorslot-handle (cdr rl)))))))))))
+
+  ;; Maps a type token to a kind, or -1 when the token isn't an index type here.
+  (def- kind-of ((s str)) -> i64
+    (cond
+      ((or (equal s "flat") (equal s "FLAT")) 0)
+      ((or (equal s "ivf_pq") (equal s "IVF_PQ") (equal s "ivfpq") (equal s "ivf-pq")
+           (equal s "pq") (equal s "PQ")) 1)
+      (t -1)))
+
+  ;; Maps a metric token to a metric, or -1.
+  (def- metric-of ((s str)) -> i64
+    (cond
+      ((or (equal s "l2") (equal s "L2")) 0)
+      ((or (equal s "ip") (equal s "IP")) 1)
+      ((or (equal s "cosine") (equal s "COSINE") (equal s "cos") (equal s "COS")) 2)
+      (t -1)))
+
+  ;; --- Binary persistence ---
+  ;;
+  ;; Layout, all little-endian: an 8-byte magic, u32 version, u32 reserved, then 15
+  ;; i64 header fields. Three i64 slabs follow (ids, alive, assign), then the raw
+  ;; vectors a flat index keeps, the coarse centroids, the codebooks, and finally the
+  ;; code bytes themselves. A 16-byte trailer carries the total length, a CRC32C over
+  ;; everything before it, and a closing magic. Loading checks size, both magics,
+  ;; version, total length, and the checksum before it trusts a single count, and
+  ;; then it requires the exact section length and validates every range, code, and
+  ;; float before building an index.
+
+  ;; Appends an i64 slab to a builder.
+  (def- push-i64s ((sb !strbuf) (v i64-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-i64s (strbuf-push-u64! sb (i64-vec-ref v i)) v (fx+ i 1) n)))
+
+  ;; Appends an f32 slab to a builder.
+  (def- push-f32s ((sb !strbuf) (v f32-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-f32s (strbuf-push-f32! sb (f32-vec-ref v i)) v (fx+ i 1) n)))
+
+  ;; Appends the code bytes to a builder, one byte per code as they live in memory.
+  (def- push-codes ((sb !strbuf) (v u8-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (push-codes (strbuf-push-byte! sb (u8-vec-ref v i)) v (fx+ i 1) n)))
+
+  ;; Serializes an index, trailer included. Unused capacity doesn't exist in this
+  ;; representation, so equal indexes always produce byte-identical files.
+  (def- encode-index ((ix PqIndex)) -> str
+    (let* ((n (ntotal ix))
+           (cents-n (fx/ (f32-vec-len (pqindex-cents ix)) (pqindex-d ix)))
+           ((sb !strbuf) (strbuf-new 1024))
+           ((sb !strbuf) (strbuf-push-str! sb "ALNPQ001"))
+           ((sb !strbuf) (strbuf-push-u32! sb 1))
+           ((sb !strbuf) (strbuf-push-u32! sb 0))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-kind ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-metric ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-d ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb n))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-nlist ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-m ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-ksub ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-ksub-eff ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-nprobe ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-seed ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-iters ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-pq-iters ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb (if (pqindex-trained ix) 1 0)))
+           ((sb !strbuf) (strbuf-push-u64! sb (pqindex-live ix)))
+           ((sb !strbuf) (strbuf-push-u64! sb cents-n))
+           ((sb !strbuf) (push-i64s sb (pqindex-ids ix) 0 n))
+           ((sb !strbuf) (push-i64s sb (pqindex-alive ix) 0 n))
+           ((sb !strbuf) (push-i64s sb (pqindex-assign ix) 0 n))
+           ((sb !strbuf) (push-f32s sb (pqindex-vecs ix) 0 (f32-vec-len (pqindex-vecs ix))))
+           ((sb !strbuf) (push-f32s sb (pqindex-cents ix) 0 (f32-vec-len (pqindex-cents ix))))
+           ((sb !strbuf) (push-f32s sb (pqindex-codebooks ix) 0
+                                    (f32-vec-len (pqindex-codebooks ix))))
+           ((sb !strbuf) (push-codes sb (pqindex-codes ix) 0 (u8-vec-len (pqindex-codes ix))))
+           (body (strbuf-to-str sb))
+           ((tb !strbuf) (strbuf-new 16))
+           ((tb !strbuf) (strbuf-push-u64! tb (fx+ (len body) 16)))
+           ((tb !strbuf) (strbuf-push-u32! tb (bytes-crc32c body 0 (len body))))
+           ((tb !strbuf) (strbuf-push-str! tb "AEND")))
+      (cat body (strbuf-to-str tb))))
+
+  ;; Reads header field i, where fields start after the 16-byte magic and version.
+  (def- hdr ((s str) (i i64)) -> i64
+    ;; A header field outside fixnum range reads as -1, and every field's
+    ;; range check refuses -1, so a crafted checksum-valid file can't trap
+    ;; a fixnum comparison on a BigInt.
+    (let ((x (bytes-i64-at s (fx+ 16 (fx* i 8)))))
+      (if (fixnump x) x -1)))
+
+  ;; Reads n i64 lanes from a byte offset.
+  (def- read-i64s ((s str) (off i64) (i i64) (n i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n)
+      out
+      (let ((x (bytes-i64-at s (fx+ off (fx* i 8)))))
+        ;; -2 fails the id, alive, and assignment ranges alike, unlike -1,
+        ;; which a flat index legitimately stores as its assignment.
+        (read-i64s s off (fx+ i 1) n (i64-vec-set out i (if (fixnump x) x -2))))))
+
+  ;; Reads n code bytes from a byte offset into a fresh code slab.
+  (def- read-codes ((s str) (off i64) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (read-codes s off (fx+ i 1) n (u8-vec-set out i (byte s (fx+ off i))))))
+
+  ;; True when every lane lies in [lo, hi].
+  (def- lanes-in ((v i64-vec) (i i64) (lo i64) (hi i64)) -> bool
+    (cond
+      ((fx>= i (i64-vec-len v)) t)
+      ((let ((x (i64-vec-ref v i))) (and (fx>= x lo) (fx<= x hi))) (lanes-in v (fx+ i 1) lo hi))
+      (t nil)))
+
+  ;; True when every code names a centroid the effective codebook actually has.
+  (def- codes-in ((v u8-vec) (i i64) (eff i64)) -> bool
+    (cond
+      ((fx>= i (u8-vec-len v)) t)
+      ((fx< (u8-vec-ref v i) eff) (codes-in v (fx+ i 1) eff))
+      (t nil)))
+
+  ;; Sums the alive flags, which the header live count must match.
+  (def- sum-i64s ((v i64-vec) (i i64) (acc i64)) -> i64
+    (if (fx>= i (i64-vec-len v)) acc (sum-i64s v (fx+ i 1) (fx+ acc (i64-vec-ref v i)))))
+
+  ;; Rebuilds inverted lists from the assignment slab after a load.
+  (def- lists-of-assign ((assign i64-vec) (pos i64) (n i64) (lists (pvec (list i64))))
+      -> (pvec (list i64))
+    (if (fx>= pos n)
+      lists
+      (let ((c (i64-vec-ref assign pos)))
+        (lists-of-assign assign (fx+ pos 1) n
+                         (pvec-set lists c (cons pos (pvec-ref lists c)))))))
+
+  ;; Validates header ranges whose products the decoder then trusts for offsets,
+  ;; including the cross-field shape each kind must have. The caps are the creation
+  ;; caps, so a file this engine wrote always passes.
+  (def- header-ok ((s str)) -> bool
+    (let ((kind (hdr s 0)) (metric (hdr s 1)) (d (hdr s 2)) (n (hdr s 3))
+          (nlist (hdr s 4)) (m (hdr s 5)) (ksub (hdr s 6)) (eff (hdr s 7))
+          (nprobe (hdr s 8)) (seed (hdr s 9)) (iters (hdr s 10)) (pq-iters (hdr s 11))
+          (trained (hdr s 12)) (live (hdr s 13)) (cents-n (hdr s 14)))
+      (and (or (fx= kind 0) (fx= kind 1)) (fx>= metric 0) (fx<= metric 2)
+           (fx>= d 1) (fx<= d 65536) (fx>= n 0) (fx<= n 33554432)
+           (fx>= nlist 1) (fx<= nlist 65536) (fx>= m 1) (fx<= m d)
+           (fx>= ksub 1) (fx<= ksub 256) (fx>= nprobe 1) (fx<= nprobe 65536)
+           (fx>= seed 0) (fx>= iters 0) (fx<= iters 1000)
+           (fx>= pq-iters 0) (fx<= pq-iters 1000)
+           (fx= trained 1) (fx>= live 0) (fx<= live n)
+           (if (fx= kind 0)
+             (and (fx= nlist 1) (fx= nprobe 1) (fx= eff 0) (fx= cents-n 0))
+             (and (fx= (fxmod d m) 0) (fx>= eff 1) (fx<= eff ksub)
+                  (fx= cents-n nlist) (fx<= nprobe nlist))))))
+
+  ;; Decodes and fully validates a saved index, returning (ok . index) or an error
+  ;; pair. Nothing allocates from a count until the exact length checks out.
+  (def- decode-index ((st rt/RtState) (s str)) -> (pair sym any)
+    (let ((total (len s)))
+      (cond
+        ((fx< total 152) (rt/err-val "ERR_IO" "ANN_PQ_LOAD file too small"))
+        ((not (equal (sub s 0 8) "ALNPQ001")) (rt/err-val "ERR_IO" "ANN_PQ_LOAD bad magic"))
+        ((not (fx= (bytes-u32-at s 8) 1))
+         (rt/err-val "ERR_IO" "ANN_PQ_LOAD unsupported version"))
+        ((not (equal (sub s (fx- total 4) total) "AEND"))
+         (rt/err-val "ERR_IO" "ANN_PQ_LOAD bad trailer"))
+        ((not (= (bytes-i64-at s (fx- total 16)) total))
+         (rt/err-val "ERR_IO" "ANN_PQ_LOAD length mismatch or truncated file"))
+        ((not (fx= (bytes-u32-at s (fx- total 8)) (bytes-crc32c s 0 (fx- total 16))))
+         (rt/err-val "ERR_IO" "ANN_PQ_LOAD checksum mismatch"))
+        ((not (header-ok s)) (rt/err-val "ERR_IO" "ANN_PQ_LOAD header field out of range"))
+        (t (decode-checked st s total)))))
+
+  ;; The checked half of decoding: counts are in range, so offset arithmetic can't
+  ;; wrap, and the file must be exactly as long as its sections say.
+  (def- decode-checked ((st rt/RtState) (s str) (total i64)) -> (pair sym any)
+    (let* ((kind (hdr s 0)) (d (hdr s 2)) (n (hdr s 3)) (nlist (hdr s 4)) (m (hdr s 5))
+           (eff (hdr s 7)) (cents-n (hdr s 14))
+           (vec-n (if (fx= kind 0) (fx* n d) 0))
+           (code-n (if (fx= kind 1) (fx* n m) 0))
+           (ids-off 136)
+           (vec-off (fx+ ids-off (fx* n 24)))
+           (cent-off (fx+ vec-off (fx* vec-n 4)))
+           (cb-off (fx+ cent-off (fx* (fx* cents-n d) 4)))
+           (codes-off (fx+ cb-off (fx* (fx* eff d) 4))))
+      (if (not (fx= (fx+ codes-off code-n) (fx- total 16)))
+        (rt/err-val "ERR_IO" "ANN_PQ_LOAD sections don't match file length")
+        (let* ((ids (read-i64s s ids-off 0 n (i64-vec-make n 0)))
+               (alive (read-i64s s (fx+ ids-off (fx* n 8)) 0 n (i64-vec-make n 0)))
+               (assign (read-i64s s (fx+ ids-off (fx* n 16)) 0 n (i64-vec-make n 0)))
+               (vecs (bytes-to-f32-vec s vec-off vec-n))
+               (cents (bytes-to-f32-vec s cent-off (fx* cents-n d)))
+               (codebooks (bytes-to-f32-vec s cb-off (fx* eff d)))
+               (codes (read-codes s codes-off 0 code-n (u8-vec-make code-n 0))))
+          (cond
+            ((not (ids-ok ids)) (rt/err-val "ERR_RANGE" "ANN_PQ_LOAD id out of range"))
+            ((not (lanes-in alive 0 0 1))
+             (rt/err-val "ERR_IO" "ANN_PQ_LOAD alive flag out of range"))
+            ((not (fx= (sum-i64s alive 0 0) (hdr s 13)))
+             (rt/err-val "ERR_IO" "ANN_PQ_LOAD live count mismatch"))
+            ((not (if (fx= kind 1)
+                    (lanes-in assign 0 0 (fx- nlist 1))
+                    (lanes-in assign 0 -1 -1)))
+             (rt/err-val "ERR_IO" "ANN_PQ_LOAD assignment out of range"))
+            ((not (codes-in codes 0 (imax eff 1)))
+             (rt/err-val "ERR_IO" "ANN_PQ_LOAD code out of range"))
+            ((or (not (finite-vec vecs)) (not (finite-vec cents))
+                 (not (finite-vec codebooks)))
+             (rt/err-val "ERR_IO" "ANN_PQ_LOAD non-finite float payload"))
+            (t
+             (rt/ok-val
+               (make-pqindex (rt/rtstate-raw st) kind (hdr s 1) d nlist m (hdr s 6) eff
+                             (hdr s 8) (hdr s 9)
+                             (hdr s 10) (hdr s 11) t (hdr s 13) ids alive assign vecs codes
+                             cents codebooks
+                             (if (fx= kind 1)
+                               (lists-of-assign assign 0 n (pvec-empties (pvec-empty) nlist))
+                               (pvec-empty))))))))))
+
+  ;; --- Confined file access ---
+  ;;
+  ;; io.path_guard owns the whole path policy: which roots a path may use,
+  ;; reserved and hidden names, and the descriptor walk that refuses a
+  ;; symlink at every component, the configured root included. This module
+  ;; only moves bytes through the descriptors the guard hands back. A load
+  ;; reads a pinned regular file, and a save stages through the guard's
+  ;; unpredictable 0600 temporary, which re-checks the destination before
+  ;; it renames and disappears on every failure.
+  ;;
+  ;; The file cap is the string limit, because both directions pass through
+  ;; one string. Sizes get checked before a buffer or an encoding exists,
+  ;; so an oversized file or index returns a typed error and leaves no
+  ;; descriptor or buffer behind.
+
+  ;; Reads until end of file into buf, whose capacity is one byte past the
+  ;; stat size so a file that grows mid-read shows up instead of truncating.
+  (def- read-loop ((fd i64) (buf i64) (done i64) (cap i64)) -> i64 !ffi
+    (if (fx>= done cap)
+      done
+      (let ((n (c-read fd (+ buf done) (fx- cap done))))
+        (cond
+          ((fx< n 0) -1)
+          ((fx= n 0) done)
+          (t (read-loop fd buf (fx+ done n) cap))))))
+
+  ;; Reads a guarded regular file whose size the guard has already trusted,
+  ;; closing the descriptor and freeing the buffer on every path out.
+  (def- read-guarded ((fd i64)) -> (pair sym any) !ffi
+    (let ((sz (pg/path-guard-fd-size fd)))
+      (cond
+        ((or (fx< sz 0) (fx> sz (max-file-bytes)))
+         (pg/path-guard-close-fd! fd)
+         (rt/err-val "ERR_IO" "ANN_PQ_LOAD needs a regular file of at most 64 MiB"))
+        (t
+         (let ((buf (ffi-alloc-buf (fx+ sz 1))))
+           (if (= buf 0)
+             (progn
+               (pg/path-guard-close-fd! fd)
+               (rt/err-val "ERR_OOM" "ANN_PQ_LOAD read buffer allocation failed"))
+             (let* ((got (read-loop fd buf 0 (fx+ sz 1)))
+                    (_c (pg/path-guard-close-fd! fd))
+                    (out (if (fx= got sz)
+                           (rt/ok-val (ffi-read-str buf sz))
+                           (rt/err-val "ERR_IO" "ANN_PQ_LOAD read failed"))))
+               (ffi-free-buf buf (fx+ sz 1))
+               out)))))))
+
+  ;; Reads a whole confined file as bytes through the shared path guard.
+  (def- read-file-bytes ((path str)) -> (pair sym any) !ffi
+    (let ((r (pg/path-guard-open-read path)))
+      (if (eq (car r) 'err) r (read-guarded (cdr r)))))
+
+  ;; Writes every byte, following short writes, or returns -1.
+  (def- write-loop ((fd i64) (buf i64) (done i64) (n i64)) -> i64 !ffi
+    (if (fx>= done n)
+      done
+      (let ((w (c-write fd (+ buf done) (fx- n done))))
+        (if (fx<= w 0) -1 (write-loop fd buf (fx+ done w) n)))))
+
+  ;; Writes the encoding into a guarded stage. The guard syncs, re-checks
+  ;; the destination, renames, and discards the stage when this fails.
+  (def- write-staged ((fd i64) (data str)) -> (pair sym any) !ffi
+    (let* ((n (len data))
+           (buf (ffi-alloc-buf (imax n 1))))
+      (if (= buf 0)
+        (rt/err-val "ERR_OOM" "ANN_PQ_SAVE write buffer allocation failed")
+        (let* ((_w (ffi-write-bytes buf n data))
+               (put (write-loop fd buf 0 n)))
+          (ffi-free-buf buf (imax n 1))
+          (if (fx= put n)
+            (rt/ok-val n)
+            (rt/err-val "ERR_IO" "ANN_PQ_SAVE write failed"))))))
+
+  ;; Saves through the shared path guard, refusing data a load couldn't
+  ;; read back. ANN_PQ_SAVE checks the encoded size before encoding; this
+  ;; is the second gate, on the string itself.
+  (def- write-file-bytes ((path str) (data str)) -> (pair sym any) !ffi
+    (if (fx> (len data) (max-file-bytes))
+      (rt/err-val "ERR_INVALID_ARG" "ANN_PQ_SAVE index exceeds the 64 MiB file limit")
+      (let ((r (pg/path-guard-open-write-tmp path)))
+        (if (eq (car r) 'err)
+          r
+          (pg/path-guard-finish-write! (cdr r)
+                                       (write-staged (pg/pathtemp-fd (cdr r)) data))))))
+
+  ;; The exact encoded size of an index: the 136-byte header, three i64
+  ;; slabs, the float slabs, the code bytes, and the 16-byte trailer. Every
+  ;; slab length is bounded by the constructors, so this can't overflow.
+  (def- encoded-size ((ix PqIndex)) -> i64
+    (fx+ 152
+         (fx+ (fx* (ntotal ix) 24)
+              (fx+ (fx* (fx+ (f32-vec-len (pqindex-vecs ix))
+                             (fx+ (f32-vec-len (pqindex-cents ix))
+                                  (f32-vec-len (pqindex-codebooks ix)))) 4)
+                   (u8-vec-len (pqindex-codes ix))))))
+
+  ;; --- Verb handlers ---
+  ;;
+  ;; Every handler takes the Frozen Contract v1 pair of runtime state and string
+  ;; arguments, and returns an rt ok or error pair whose success value is the wire
+  ;; payload. Validation runs before any handle write, so a rejected call leaves the
+  ;; index it named exactly as it found it.
+
+  ;; The largest divisor of d no greater than the starting candidate.
+  (def- default-m ((d i64) (c i64)) -> i64
+    (if (fx= (fxmod d c) 0) c (default-m d (fx- c 1))))
+
+  ;; Resolves ksub from ksub= and nbits=, requiring them to agree when both appear.
+  ;; Returns -1 for an inconsistent or out-of-range pair.
+  (def- resolve-ksub ((cfg Cfg)) -> i64
+    (let ((ksub (cfg-ksub cfg)) (nbits (cfg-nbits cfg)))
+      (cond
+        ((and (fx< ksub 0) (fx< nbits 0)) 256)
+        ((fx< nbits 0) ksub)
+        ((fx> nbits 8) -1)
+        ((fx< ksub 0) (fxshl 1 nbits))
+        ((fx= ksub (fxshl 1 nbits)) ksub)
+        (t -1))))
+
+  ;; ANN_PQ_CREATE: validates type, metric, dimension, and every option before the
+  ;; index exists, including that M divides d and codes fit in a byte.
+  (def- h-create ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((fx< (len args) 3)
+       (rt/err-val "ERR_PARSE" "ANN_PQ_CREATE expects type metric d [k=v...]"))
+      ((fx< (kind-of (car args)) 0) (rt/err-val "ERR_PARSE" "unknown ANN_PQ index type"))
+      ((fx< (metric-of (car (cdr args))) 0) (rt/err-val "ERR_PARSE" "unknown ANN_PQ metric"))
+      (t
+       (let* ((kind (kind-of (car args)))
+              (metric (metric-of (car (cdr args))))
+              (rd (parse-int (car (cdr (cdr args)))))
+              (cfg (parse-opts (drop args 3) 0 (make-cfg 16 0 -1 -1 1 1234 10 10 nil))))
+         (cond
+           ((eq (car rd) 'err) (rt/err-val "ERR_INVALID_ARG" "ANN_PQ d out of range"))
+           ((cfg-bad cfg) (rt/err-val "ERR_INVALID_ARG" "bad ANN_PQ_CREATE option"))
+           ((or (fx< (cdr rd) 1) (fx> (cdr rd) 65536))
+            (rt/err-val "ERR_INVALID_ARG" "ANN_PQ d out of range"))
+           (t
+            (let* ((d (cdr rd))
+                   (m (if (fx> (cfg-m cfg) 0) (cfg-m cfg) (default-m d (imin 8 d))))
+                   (ksub (resolve-ksub cfg)))
+              (cond
+                ((or (fx< (cfg-nlist cfg) 1) (fx> (cfg-nlist cfg) 65536)
+                     (fx< (cfg-m cfg) 0) (fx< m 1) (fx> m d)
+                     (fx< ksub 1) (fx> ksub 256)
+                     (fx< (cfg-nprobe cfg) 1) (fx> (cfg-nprobe cfg) 65536)
+                     (fx< (cfg-seed cfg) 0)
+                     (fx< (cfg-iters cfg) 0) (fx> (cfg-iters cfg) 1000)
+                     (fx< (cfg-pq-iters cfg) 0) (fx> (cfg-pq-iters cfg) 1000))
+                 (rt/err-val "ERR_INVALID_ARG" "ANN_PQ_CREATE option out of range"))
+                ((and (fx= kind 1) (not (fx= (fxmod d m) 0)))
+                 (rt/err-val "ERR_INVALID_ARG" "ANN_PQ d must be divisible by m"))
+                ((and (fx= kind 1) (fx> (cfg-nprobe cfg) (cfg-nlist cfg)))
+                 (rt/err-val "ERR_INVALID_ARG" "ANN_PQ nprobe must be <= nlist"))
+                (t
+                 (index-new st
+                   (make-pqindex (rt/rtstate-raw st) kind metric d
+                                 (if (fx= kind 1) (cfg-nlist cfg) 1)
+                                 m ksub 0
+                                 (if (fx= kind 1) (cfg-nprobe cfg) 1)
+                                 (cfg-seed cfg) (cfg-iters cfg) (cfg-pq-iters cfg)
+                                 (fx= kind 0) 0
+                                 (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0)
+                                 (f32-vec-make 0 0.0) (u8-vec-make 0 0)
+                                 (f32-vec-make 0 0.0) (f32-vec-make 0 0.0)
+                                 (if (fx= kind 1)
+                                   (pvec-empties (pvec-empty) (cfg-nlist cfg))
+                                   (pvec-empty)))))))))))))
+
+  ;; True when training this index would need a slab past the lane caps:
+  ;; the f64 cluster sums hold nlist * d lanes, and the per-point slabs
+  ;; hold n. Division comes before any multiplication.
+  (def- train-too-large? ((ix PqIndex) (n i64)) -> bool
+    (or (fx> n (max-lanes))
+        (fx> (pqindex-nlist ix) (fx/ (max-lanes) (pqindex-d ix)))))
+
+  ;; Trains an index and refuses a result a load would reject. Finite rows
+  ;; near the f32 limit can still produce a residual past it, and the
+  ;; codebook learned from that residual carries infinity, so saving such
+  ;; an index used to write a file no load would accept.
+  (def- train-checked ((ix PqIndex) (x f32-vec) (n i64)) -> (pair sym any)
+    (let ((ix1 (train-index ix x n)))
+      (if (and (finite-vec (pqindex-cents ix1)) (finite-vec (pqindex-codebooks ix1)))
+        (rt/ok-val ix1)
+        (rt/err-val "ERR_INVALID_ARG"
+                    "training produced non-finite centroids or codebooks"))))
+
+  ;; Reads and validates an f32 row tensor, returning (ok . slab) or the error.
+  ;; The lane cap comes before n * d and before the tensor lookup, so an
+  ;; oversized batch can't reach the vector constructor that would raise.
+  (def- rows-arg ((st rt/RtState) (tok str) (n i64) (d i64) (what str)) -> (pair sym any) !ffi
+    (if (fx> n (fx/ (max-floats) d))
+      (rt/err-val "ERR_INVALID_ARG" (cat what " exceeds 134217724 floats"))
+      (rows-arg-checked st tok n d what)))
+
+  ;; The row read once n * d is known to fit a slab.
+  (def- rows-arg-checked ((st rt/RtState) (tok str) (n i64) (d i64) (what str))
+      -> (pair sym any) !ffi
+    (let ((r (tensor-arg st tok (rt/DT-F32) (fx* n d) what)))
+      (if (eq (car r) 'err)
+        r
+        (let ((x (read-f32-loop (rt/tensorslot-host-ptr (cdr r))
+                                (f32-vec-make (fx* n d) 0.0) 0 (fx* n d))))
+          (if (finite-vec x)
+            (rt/ok-val x)
+            (rt/err-val "ERR_INVALID_ARG" (cat what " has non-finite values")))))))
+
+  ;; ANN_PQ_TRAIN: coarse and product quantization for IVF-PQ, and a validated no-op
+  ;; for flat. Retraining a populated index would orphan its codes, so it fails closed.
+  (def- h-train ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (index-arg st args)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (fx= (len args) 3)) (rt/err-val "ERR_PARSE" "ANN_PQ_TRAIN expects index x n"))
+        (t
+         (let* ((h (car (cdr r))) (ix (cdr (cdr r)))
+                (rn (parse-int (car (cdr (cdr args))))))
+           (cond
+             ((or (eq (car rn) 'err) (fx< (cdr rn) 1) (fx> (cdr rn) (max-lanes)))
+              (rt/err-val "ERR_PARSE" "ANN_PQ_TRAIN expects index x n>=1"))
+             ((and (fx= (pqindex-kind ix) 1) (fx> (ntotal ix) 0))
+              (rt/err-val "ERR_INVALID_ARG" "cannot retrain a non-empty IVF-PQ index"))
+             ((and (fx= (pqindex-kind ix) 1) (fx< (cdr rn) (pqindex-nlist ix)))
+              (rt/err-val "ERR_INVALID_ARG" "IVF-PQ training needs n >= nlist"))
+             ((and (fx= (pqindex-kind ix) 1) (train-too-large? ix (cdr rn)))
+              (rt/err-val "ERR_INVALID_ARG" "IVF-PQ training exceeds the slab size limit"))
+             (t
+              (let ((rx (rows-arg st (car (cdr args)) (cdr rn) (pqindex-d ix) "ANN_PQ_TRAIN x")))
+                (cond
+                  ((eq (car rx) 'err) rx)
+                  ((fx= (pqindex-kind ix) 0) (rt/ok-val (str (cdr rn))))
+                  (t
+                   (let ((rtrained (train-checked
+                                     ix (prep-rows (pqindex-metric ix) (cdr rx)
+                                                   (cdr rn) (pqindex-d ix))
+                                     (cdr rn))))
+                     (if (eq (car rtrained) 'err)
+                       rtrained
+                       (progn
+                         (save-index st h (cdr rtrained))
+                         (rt/ok-val (str (cdr rn))))))))))))))))
+
+  ;; Resolves the optional ids argument: none or absent means sequential ids.
+  (def- ids-arg ((st rt/RtState) (args (list str)) (base i64) (n i64)) -> (pair sym any) !ffi
+    (cond
+      ((or (fx< (len args) 4) (equal (car (drop args 3)) "none"))
+       (rt/ok-val (seq-ids-loop (i64-vec-make n 0) base 0 n)))
+      (t
+       (let ((r (tensor-arg st (car (drop args 3)) (rt/DT-I64) n "ANN_PQ_ADD ids")))
+         (if (eq (car r) 'err)
+           r
+           (let ((ids (read-i64-loop (rt/tensorslot-host-ptr (cdr r)) (i64-vec-make n 0) 0 n)))
+             (if (ids-ok ids)
+               (rt/ok-val ids)
+               (rt/err-val "ERR_RANGE" "ANN_PQ id out of range [0, 2^60)"))))))))
+
+  ;; ANN_PQ_ADD: appends a batch to either kind. An untrained IVF-PQ index trains on
+  ;; this first batch, which keeps the common create-add-search flow to three verbs.
+  (def- h-add ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (index-arg st args)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((or (fx< (len args) 3) (fx> (len args) 4))
+         (rt/err-val "ERR_PARSE" "ANN_PQ_ADD expects index x n [ids|none]"))
+        (t
+         (let* ((h (car (cdr r))) (ix (cdr (cdr r)))
+                (rn (parse-int (car (cdr (cdr args))))))
+           (cond
+             ((or (eq (car rn) 'err) (fx< (cdr rn) 1))
+              (rt/err-val "ERR_PARSE" "ANN_PQ_ADD expects index x n [ids|none]"))
+             ((and (fx= (pqindex-kind ix) 1) (not (pqindex-trained ix))
+                   (fx< (cdr rn) (pqindex-nlist ix)))
+              (rt/err-val "ERR_INVALID_ARG" "IVF-PQ training needs n >= nlist"))
+             ((fx> (cdr rn) (fx- (max-lanes) (ntotal ix)))
+              (rt/err-val "ERR_RANGE" "index would exceed max ntotal"))
+             ;; The stored slabs get checked on the new total, not just the
+             ;; batch: a flat index keeps (ntotal + n) * d floats and an
+             ;; IVF-PQ index keeps (ntotal + n) * m code bytes.
+             ((if (fx= (pqindex-kind ix) 0)
+                (fx> (fx+ (ntotal ix) (cdr rn)) (fx/ (max-floats) (pqindex-d ix)))
+                (fx> (fx+ (ntotal ix) (cdr rn)) (fx/ (max-codes) (pqindex-m ix))))
+              (rt/err-val "ERR_RANGE" "index would exceed the slab size limit"))
+             ((and (fx= (pqindex-kind ix) 1) (not (pqindex-trained ix))
+                   (train-too-large? ix (cdr rn)))
+              (rt/err-val "ERR_INVALID_ARG" "IVF-PQ training exceeds the slab size limit"))
+             (t
+              (let* ((rx (rows-arg st (car (cdr args)) (cdr rn) (pqindex-d ix) "ANN_PQ_ADD x"))
+                     (ri (if (eq (car rx) 'err) rx (ids-arg st args (ntotal ix) (cdr rn)))))
+                (cond
+                  ((eq (car rx) 'err) rx)
+                  ((eq (car ri) 'err) ri)
+                  (t
+                   (let* ((x (prep-rows (pqindex-metric ix) (cdr rx) (cdr rn) (pqindex-d ix)))
+                          (rtrained (if (pqindex-trained ix)
+                                      (rt/ok-val ix)
+                                      (train-checked ix x (cdr rn)))))
+                     (if (eq (car rtrained) 'err)
+                       rtrained
+                       (let ((ix2 (add-batch (cdr rtrained) x (cdr ri) (cdr rn))))
+                         (save-index st h ix2)
+                         (rt/ok-val (str (ntotal ix2))))))))))))))))
+
+  ;; Validates and runs a query batch, filtered or not. The k bound uses the live
+  ;; count, and a filter or a narrow probe that admits fewer hits pads the rest.
+  (def- search-args ((st rt/RtState) (ix PqIndex) (f Filter) (qtok str) (nq i64) (k i64)
+                     (opts (list str)))
+      -> (pair sym any) !ffi
+    (let ((cfg (parse-opts opts 1
+                           (make-cfg (pqindex-nlist ix) (pqindex-m ix) (pqindex-ksub ix) -1
+                                     (pqindex-nprobe ix) (pqindex-seed ix) (pqindex-iters ix)
+                                     (pqindex-pq-iters ix) nil))))
+      (cond
+        ((not (pqindex-trained ix)) (rt/err-val "ERR_INVALID_ARG" "index is not trained"))
+        ((or (fx< nq 1) (fx> nq 1000000) (fx< k 1) (fx> k 65536) (fx> k (pqindex-live ix)))
+         (rt/err-val "ERR_INVALID_ARG" "ANN_PQ_SEARCH needs 1 <= k <= min(live, 65536)"))
+        ((cfg-bad cfg) (rt/err-val "ERR_INVALID_ARG" "bad ANN_PQ_SEARCH option"))
+        ((or (fx< (cfg-nprobe cfg) 1) (fx> (cfg-nprobe cfg) 65536))
+         (rt/err-val "ERR_INVALID_ARG" "ANN_PQ_SEARCH option out of range"))
+        ((and (fx= (pqindex-kind ix) 1) (fx> (cfg-nprobe cfg) (pqindex-nlist ix)))
+         (rt/err-val "ERR_INVALID_ARG" "nprobe must be <= nlist"))
+        (t
+         (let ((rq (rows-arg st qtok nq (pqindex-d ix) "ANN_PQ_SEARCH q")))
+           (if (eq (car rq) 'err)
+             rq
+             (emit-search st ix f (prep-rows (pqindex-metric ix) (cdr rq) nq (pqindex-d ix))
+                          nq k (cfg-nprobe cfg))))))))
+
+  ;; ANN_PQ_SEARCH: the index's own exact or probed lookup-table search.
+  (def- h-search ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (index-arg st args)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((fx< (len args) 4)
+         (rt/err-val "ERR_PARSE" "ANN_PQ_SEARCH expects index q nq k [nprobe=]"))
+        (t
+         (let ((rnq (parse-int (car (drop args 2)))) (rk (parse-int (car (drop args 3)))))
+           (if (or (eq (car rnq) 'err) (eq (car rk) 'err))
+             (rt/err-val "ERR_PARSE" "ANN_PQ_SEARCH expects index q nq k [nprobe=]")
+             (search-args st (cdr (cdr r)) (filter-none) (car (cdr args))
+                          (cdr rnq) (cdr rk) (drop args 4))))))))
+
+  ;; ANN_PQ_SEARCH_FILTERED: the same search with a filter gating the scan itself, on
+  ;; exact flat rows and on IVF-PQ codes alike.
+  (def- h-search-filtered ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (index-arg st args)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((fx< (len args) 5)
+         (rt/err-val "ERR_PARSE"
+                     "ANN_PQ_SEARCH_FILTERED expects index q nq k filter [nprobe=]"))
+        (t
+         (let ((rnq (parse-int (car (drop args 2)))) (rk (parse-int (car (drop args 3)))))
+           (if (or (eq (car rnq) 'err) (eq (car rk) 'err))
+             (rt/err-val "ERR_PARSE"
+                         "ANN_PQ_SEARCH_FILTERED expects index q nq k filter [nprobe=]")
+             (let ((rf (filter-arg st (cdr (cdr r)) (car (drop args 4)))))
+               (if (eq (car rf) 'err)
+                 rf
+                 (search-args st (cdr (cdr r)) (cdr rf) (car (cdr args))
+                              (cdr rnq) (cdr rk) (drop args 5))))))))))
+
+  ;; ANN_PQ_COUNT: the live count, so tombstones don't inflate it.
+  (def- h-count ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (index-arg st args)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (fx= (len args) 1)) (rt/err-val "ERR_PARSE" "ANN_PQ_COUNT expects index"))
+        (t (rt/ok-val (str (pqindex-live (cdr (cdr r)))))))))
+
+  ;; Tombstones every live position whose user id is in the set, in one
+  ;; pass over the index however many ids a caller sent. The alive slab is
+  ;; an affine copy, so deleting many ids doesn't copy the whole slab per id.
+  (def- delete-set-loop ((ix PqIndex) (ids (map i64 bool)) (pos i64) (alive !i64-vec)
+                         (live i64))
+      -> PqIndex
+    (cond
+      ((fx>= pos (ntotal ix)) (pqindex-with-live (pqindex-with-alive ix alive) live))
+      ((and (fx= (i64-vec-ref alive pos) 1)
+            (map-has ids (i64-vec-ref (pqindex-ids ix) pos)))
+       (delete-set-loop ix ids (fx+ pos 1) (i64-vec-set alive pos 0) (fx- live 1)))
+      (t (delete-set-loop ix ids (fx+ pos 1) alive live))))
+
+  ;; Builds the delete set once, so duplicate ids cost nothing extra.
+  (def- id-set ((ids (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ids) acc (id-set (cdr ids) (map-put acc (car ids) t))))
+
+  ;; Tombstones a list of user ids.
+  (def- delete-ids ((ix PqIndex) (ids (list i64))) -> PqIndex
+    (delete-set-loop ix (id-set ids (map)) 0
+                     (copy-i64-loop (i64-vec-make (ntotal ix) 0) (pqindex-alive ix)
+                                    0 0 0 (ntotal ix))
+                     (pqindex-live ix)))
+
+  ;; Parses plain integer id arguments, flagging the first malformed one with -2.
+  (def- parse-id-list ((xs (list str)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      (t
+       (let ((r (parse-int (car xs))))
+         (if (or (eq (car r) 'err) (fx< (cdr r) 0))
+           (list -2)
+           (parse-id-list (cdr xs) (cons (cdr r) acc)))))))
+
+  ;; An i64 slab as a list, for tensor-form deletes.
+  (def- i64-list-loop ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i (i64-vec-len v))
+      (reverse acc)
+      (i64-list-loop v (fx+ i 1) (cons (i64-vec-ref v i) acc))))
+
+  ;; ANN_PQ_FREE: drops the index from the session ledger. Its handle came
+  ;; from the session's monotonic block, so it stays stale forever. Freeing
+  ;; the last index releases the ledger handle and zeroes word 360
+  ;; immediately, which is what lets the normal close -- io-teardown-all!
+  ;; then rt-state-destroy!, with no ann-pq-teardown! -- leave nothing in
+  ;; the thread's handle table however many sessions run.
+  (def- h-free ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (index-arg st args)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (fx= (len args) 1)) (rt/err-val "ERR_PARSE" "ANN_PQ_FREE expects index"))
+        (t
+         (let ((l (ledger-get st)))
+           (if (null l)
+             0
+             (let ((rest (ledger-remove (annledger-indexes l) (car (cdr r)))))
+               (if (null rest)
+                 (ledger-release! st)
+                 (ledger-set! st (make-annledger rest))))))
+         (rt/ok-val "")))))
+
+  ;; ANN_PQ_DELETE: alone it drops the index, while ids tombstone vectors instead.
+  ;; Inverted lists keep tombstoned positions and the scan gates on them, so no
+  ;; structure needs a rebuild to stay correct.
+  (def- h-delete ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (index-arg st args)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((fx= (len args) 1) (h-free st args))
+        (t
+         (let* ((h (car (cdr r))) (ix (cdr (cdr r))) (rest (cdr args))
+                (rids (if (and (fx= (len rest) 1) (starts-with (car rest) "h:"))
+                        (let ((rt1 (tensor-arg st (car rest) (rt/DT-I64) -1 "ANN_PQ_DELETE ids")))
+                          (cond
+                            ((eq (car rt1) 'err) rt1)
+                            ((fx> (rt/tensorslot-numel (cdr rt1)) (max-lanes))
+                             (rt/err-val "ERR_INVALID_ARG" "ANN_PQ_DELETE exceeds 33554432 ids"))
+                            (t
+                            (let ((ids (read-i64-loop (rt/tensorslot-host-ptr (cdr rt1))
+                                                      (i64-vec-make (rt/tensorslot-numel (cdr rt1)) 0)
+                                                      0 (rt/tensorslot-numel (cdr rt1)))))
+                              (if (ids-ok ids)
+                                (rt/ok-val (i64-list-loop ids 0 (list)))
+                                (rt/err-val "ERR_RANGE" "ANN_PQ_DELETE id out of range [0, 2^60)"))))))
+                        (let ((ids (parse-id-list rest (list))))
+                          (if (and (not (null ids)) (fx= (car ids) -2))
+                            (rt/err-val "ERR_PARSE" "ANN_PQ_DELETE ids must be non-negative integers")
+                            (rt/ok-val ids))))))
+           (if (eq (car rids) 'err)
+             rids
+             (let ((ix1 (delete-ids ix (cdr rids))))
+               (save-index st h ix1)
+               (rt/ok-val (str (pqindex-live ix1))))))))))
+
+  ;; ANN_PQ_SAVE: serializes a trained index and renames it into place atomically.
+  (def- h-save ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (index-arg st args)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((not (fx= (len args) 2)) (rt/err-val "ERR_PARSE" "ANN_PQ_SAVE expects index path"))
+        ((fx= (len (car (cdr args))) 0) (rt/err-val "ERR_INVALID_ARG" "ANN_PQ_SAVE path is empty"))
+        ((not (pqindex-trained (cdr (cdr r))))
+         (rt/err-val "ERR_INVALID_ARG" "cannot save an untrained index"))
+        ((fx> (encoded-size (cdr (cdr r))) (max-file-bytes))
+         (rt/err-val "ERR_INVALID_ARG" "ANN_PQ_SAVE index exceeds the 64 MiB file limit"))
+        (t
+         (let ((w (write-file-bytes (car (cdr args)) (encode-index (cdr (cdr r))))))
+           (if (eq (car w) 'err) w (rt/ok-val (str (cdr w)))))))))
+
+  ;; ANN_PQ_LOAD: validates the whole file before the index gets a handle, so a
+  ;; corrupt or truncated file can't leave a half-built index behind.
+  (def- h-load ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((or (fx< (len args) 1) (fx> (len args) 2))
+       (rt/err-val "ERR_PARSE" "ANN_PQ_LOAD expects path [mmap=0]"))
+      ((and (fx= (len args) 2) (not (equal (car (cdr args)) "mmap=0")))
+       (rt/err-val "ERR_INVALID_ARG" "bad ANN_PQ_LOAD option (this engine copies on load)"))
+      (t
+       (let ((r (read-file-bytes (car args))))
+         (if (eq (car r) 'err)
+           r
+           (let ((d (decode-index st (cdr r))))
+             (if (eq (car d) 'err) d (index-new st (cdr d)))))))))
+
+  ;; Runs one ANN_PQ verb with a direct call and !ffi alone. No handler is ever a
+  ;; value here, which is what lets the capability checker see every effect and lets
+  ;; static dispatchers call this module without taking on !dyn.
+  (def ann-pq-call ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ;; Poison wins over every verb name here, exactly as it does in
+      ;; verb-dispatch, where only SHUTDOWN survives a poisoned session.
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+      ((equal verb "ANN_PQ_CREATE") (h-create st args))
+      ((equal verb "ANN_PQ_TRAIN") (h-train st args))
+      ((equal verb "ANN_PQ_ADD") (h-add st args))
+      ((equal verb "ANN_PQ_SEARCH") (h-search st args))
+      ((equal verb "ANN_PQ_SEARCH_FILTERED") (h-search-filtered st args))
+      ((equal verb "ANN_PQ_COUNT") (h-count st args))
+      ((equal verb "ANN_PQ_DELETE") (h-delete st args))
+      ((equal verb "ANN_PQ_SAVE") (h-save st args))
+      ((equal verb "ANN_PQ_LOAD") (h-load st args))
+      ((equal verb "ANN_PQ_FREE") (h-free st args))
+      (t (rt/err-val "ERR_UNKNOWN_VERB" verb))))
+
+  ;; Registered handlers need the same session gates ann-pq-call applies, since
+  ;; the registry reaches them without going through the direct dispatcher and
+  ;; the exact poisoned result shouldn't depend on the entry point.
+  (defmacro cpu-only (name handler)
+    `(def- ,name ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+       (cond
+         ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+         ((rt/rt-is-cuda st)
+          (rt/err-val "ERR_UNSUPPORTED" "ANN_PQ verbs require the cpu backend"))
+         (t (,handler st args)))))
+
+  (cpu-only g-create h-create)
+  (cpu-only g-train h-train)
+  (cpu-only g-add h-add)
+  (cpu-only g-search h-search)
+  (cpu-only g-search-filtered h-search-filtered)
+  (cpu-only g-count h-count)
+  (cpu-only g-delete h-delete)
+  (cpu-only g-save h-save)
+  (cpu-only g-load h-load)
+  (cpu-only g-free h-free)
+
+  ;; Registers every ANN_PQ verb and returns the extended registry. Indexes live
+  ;; behind their own handles rather than in the registry, so a registry and the
+  ;; direct ann-pq-call path always see the same indexes.
+  (def register-ann-pq-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (rt/verb-register! reg "ANN_PQ_CREATE" g-create))
+           (reg (rt/verb-register! reg "ANN_PQ_TRAIN" g-train))
+           (reg (rt/verb-register! reg "ANN_PQ_ADD" g-add))
+           (reg (rt/verb-register! reg "ANN_PQ_SEARCH" g-search))
+           (reg (rt/verb-register! reg "ANN_PQ_SEARCH_FILTERED" g-search-filtered))
+           (reg (rt/verb-register! reg "ANN_PQ_COUNT" g-count))
+           (reg (rt/verb-register! reg "ANN_PQ_DELETE" g-delete))
+           (reg (rt/verb-register! reg "ANN_PQ_SAVE" g-save))
+           (reg (rt/verb-register! reg "ANN_PQ_LOAD" g-load)))
+      (rt/verb-register! reg "ANN_PQ_FREE" g-free)))
+)

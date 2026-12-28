@@ -1,0 +1,1293 @@
+;;; ext/ml/rt_aln/cpu/sparse_csr.aln -- Pure-Alien CPU sparse CSR, COO, and BSR verbs
+;;;
+;;; The module registers the SPARSE_* verbs of Frozen Contract v1 on cpu.rt_iface. It builds every
+;;; kernel directly on the runtime's tensor table, so it needs no C header, no generated C source,
+;;; and no helper leaf object.
+;;;
+;;; Representations
+;;;   A CSR matrix is three 1-D tensors: indptr (i64, rows + 1), indices (i64, nnz), and values
+;;;   (f32 or f64, nnz). The column count travels as an argument because indptr alone can't
+;;;   recover trailing empty columns. A COO matrix is row indices, column indices, and values,
+;;;   all 1-D and equally long, in any order and with duplicates allowed. A BSR matrix uses a
+;;;   block indptr, block column indices, and 3-D values shaped (nblocks, bh, bw); blocks on the
+;;;   right and bottom edges may be ragged, and the kernels ignore the padding inside them.
+;;;
+;;; Numeric contract
+;;;   Products accumulate in f64 and round once, when the kernel stores the result in the
+;;;   output's dtype. That choice keeps f32 results reproducible and makes duplicate COO and CSR
+;;;   entries sum in f64 before a single rounding. Every operator also
+;;;   finishes its product first and scales it by alpha only once, so
+;;;   entries that cancel can't overflow on the way. alpha and beta
+;;;   otherwise follow BLAS edge behavior: a zero beta never reads the old
+;;;   output, and a zero alpha never lets the sparse product
+;;;   (including a NaN inside it) reach the output. Dense-to-CSR conversion uses a zero
+;;;   tolerance, so it drops exactly the entries that compare equal to 0.0, including -0.0,
+;;;   and it keeps NaNs and infinities.
+;;;
+;;; Validation
+;;;   Every verb validates its whole input before it allocates an output or touches one, so a
+;;;   rejected call leaves the runtime exactly as it found it. The checks cover arity, CPU
+;;;   placement, dtypes, ranks, shapes, a monotonic indptr anchored at 0 and nnz, and index
+;;;   bounds. CSR inputs don't need sorted or unique columns; the linear operators sum
+;;;   duplicates, while the conversions and the transpose emit canonical, column-sorted rows.
+;;;   An output may not share storage with an input it still has to read -- the checks
+;;;   compare exact byte ranges, so a borrowed tensor over part of a buffer counts, not
+;;;   just a repeated handle -- apart from SDDMM's values tensor, which is the output by
+;;;   definition. A borrowed tensor can't be a write target at all, since the flag covers
+;;;   read-only mappings that would fault on a store. A handle token at or past 2^60 is
+;;;   stale rather than a parse error. Index bytes outside fixnum range, and any alpha or
+;;;   beta that isn't one complete finite token, fail with a typed error rather than a trap.
+;;;
+;;; Verb argument layouts (tensor handles and scalars, all as strings)
+;;;   SPARSE_DENSE_TO_CSR  dense
+;;;       -> ok (indptr indices values), canonical CSR with a zero tolerance
+;;;   SPARSE_CSR_TO_DENSE  indptr indices values cols
+;;;       -> ok dense, with duplicate entries summed
+;;;   SPARSE_COO_TO_CSR    row_indices col_indices values rows cols
+;;;       -> ok (indptr indices values), duplicates summed and columns sorted per row; an
+;;;          explicit entry that sums to zero stays explicit
+;;;   SPARSE_CSR_SPMV      indptr indices values cols x y alpha beta
+;;;       -> ok y, where y = alpha * A * x + beta * y
+;;;   SPARSE_CSR_SPMM      indptr indices values cols b c alpha beta
+;;;       -> ok c, where c = alpha * A * b + beta * c
+;;;   SPARSE_CSR_TRANSPOSE indptr indices values cols
+;;;       -> ok (indptr indices values) of A^T, in O(nnz + rows + cols), with duplicate
+;;;          entries summed so every row is canonical
+;;;   SPARSE_CSR_SDDMM     indptr indices values cols q k alpha beta
+;;;       -> ok values, where each stored entry becomes
+;;;          alpha * (q * k^T) at its own position plus beta times its old value. The kernel
+;;;          computes the dense product only at positions in the sparsity pattern.
+;;;   SPARSE_BSR_SPMM      indptr indices values rows cols bh bw b c alpha beta
+;;;       -> ok c, where c = alpha * A * b + beta * c for a block CSR matrix A
+
+(module cpu.sparse_csr
+  (import cpu.rt_iface :as rt)
+  (export register-sparse-csr-verbs!)
+
+  ;; The largest byte count the frozen contract lets a tensor claim; scratch sizes check against it.
+  (def- MAX-SAFE-I64 () -> i64 1152921504606846975)
+
+  ;; A validated CSR matrix: dtype, dimensions, the three host pointers, and the three handles.
+  ;; Handles ride along because the in-place verbs need them to reject aliasing.
+  (struct Csr
+    (dt i64)
+    (rows i64)
+    (cols i64)
+    (nnz i64)
+    (ip i64)
+    (ix i64)
+    (v i64)
+    (h-ip i64)
+    (h-ix i64)
+    (h-v i64)
+    (nb-ip i64)
+    (nb-ix i64)
+    (nb-v i64))
+
+  ;; A validated BSR matrix, mirroring Csr with the block shape and block row count added.
+  (struct Bsr
+    (dt i64)
+    (rows i64)
+    (cols i64)
+    (bh i64)
+    (bw i64)
+    (brows i64)
+    (nblocks i64)
+    (ip i64)
+    (ix i64)
+    (v i64)
+    (h-ip i64)
+    (h-ix i64)
+    (h-v i64)
+    (nb-ip i64)
+    (nb-ix i64)
+    (nb-v i64))
+
+  ;; Three freshly allocated output tensors, kept together so partial failures can free them all.
+  (struct Out3
+    (a rt/TensorSlot)
+    (b rt/TensorSlot)
+    (c rt/TensorSlot))
+
+  ;; One COO scratch array triple: parallel row, column, and f64 value pointers.
+  (struct Entries
+    (r i64)
+    (c i64)
+    (v i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Result and scalar memory helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when a contract result carries an error.
+  (def- err-r? ((r (pair sym any))) -> bool
+    (eq (car r) 'err))
+
+  ;; An ERR_INVALID_ARG result, the code the contract reserves for malformed inputs.
+  (def- bad-arg ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; An ERR_SHAPE result for a rank or dimension mismatch.
+  (def- bad-shape ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_SHAPE" msg))
+
+  ;; An ERR_DTYPE result for a tensor whose dtype the verb can't accept.
+  (def- bad-dtype ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_DTYPE" msg))
+
+  ;; True when a token is all digits and its value reaches 2^60. The scan
+  ;; saturates instead of overflowing a fixnum, and it keeps checking digits
+  ;; after saturation so trailing junk stays a parse error, not a stale handle.
+  (def- handle-huge-loop ((s str) (i i64) (acc i64) (over bool)) -> bool
+    (if (fx>= i (len s))
+      over
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          nil
+          (let ((next-over (or over (fx> acc (fx/ (fx- (MAX-SAFE-I64) (fx- c 48)) 10)))))
+            (handle-huge-loop s (fx+ i 1)
+                              (if next-over acc (fx+ (fx* acc 10) (fx- c 48)))
+                              next-over))))))
+
+  ;; True when a handle token names 2^60 or more, past every handle this
+  ;; runtime can issue.
+  (def- handle-huge? ((s str)) -> bool
+    (and (fx> (len s) 0) (handle-huge-loop s 0 0 nil)))
+
+  ;; Resolve a tensor argument, mapping a handle at or past 2^60 to
+  ;; ERR_STALE_HANDLE before the contract parser calls it a malformed i64.
+  (def- tensor-arg ((st rt/RtState) (args (list str)) (idx i64) (name str)) -> (pair sym any) !ffi
+    (let ((r (rt/arg-str args idx name)))
+      (if (and (not (err-r? r)) (handle-huge? (cdr r)))
+        (rt/err-val "ERR_STALE_HANDLE" (cat "stale tensor handle for " name))
+        (rt/arg-tensor st args idx name))))
+
+  ;; Reject a call whose argument count differs from the verb's layout.
+  (def- check-arity ((args (list str)) (n i64) (verb str)) -> (pair sym any)
+    (if (fx= (length args) n)
+      (rt/ok-val 0)
+      (bad-arg (cat verb " expects " (str n) " args, got " (str (length args))))))
+
+  ;; Read the i64 at element i of an index array. A value outside fixnum range
+  ;; reads as -1, which every structural check rejects, so hostile tensor bytes
+  ;; at or past 2^60 return a typed error instead of trapping the fixnum reader.
+  (def- i-read ((ptr i64) (i i64)) -> i64 !ffi
+    (let ((x (ffi-read-i64 ptr (fx* i 8))))
+      (if (fixnump x) x -1)))
+
+  ;; True when two non-empty byte ranges share storage. Borrowed tensors can
+  ;; alias across distinct handles, so in-place verbs compare ranges, not handles.
+  ;; Polymorphic arithmetic keeps pointer-plus-length exact at any address.
+  (def- ranges-overlap? ((p1 i64) (n1 i64) (p2 i64) (n2 i64)) -> bool
+    (and (fx> n1 0) (fx> n2 0) (< p1 (+ p2 n2)) (< p2 (+ p1 n1))))
+
+  ;; True when slot shares storage with the given byte range.
+  (def- slot-overlaps? ((slot rt/TensorSlot) (ptr i64) (nb i64)) -> bool
+    (ranges-overlap? (rt/tensorslot-host-ptr slot) (rt/tensorslot-nbytes slot) ptr nb))
+
+  ;; Store x as element i of an index array.
+  (def- i-write ((ptr i64) (i i64) (x i64)) -> i64 !ffi
+    (progn
+      (ffi-write-i64 ptr (fx* i 8) x)
+      0))
+
+  ;; Read element i of an f32 or f64 array, widening f32 exactly to f64.
+  (def- f-read ((dt i64) (ptr i64) (i i64)) -> f64 !ffi
+    (if (fx= dt (rt/DT-F32))
+      (ffi-read-f32 ptr (fx* i 4))
+      (ffi-read-f64 ptr (fx* i 8))))
+
+  ;; Store x as element i of an f32 or f64 array, rounding once for f32.
+  (def- f-write ((dt i64) (ptr i64) (i i64) (x f64)) -> i64 !ffi
+    (progn
+      (if (fx= dt (rt/DT-F32))
+        (ffi-write-f32 ptr (fx* i 4) x)
+        (ffi-write-f64 ptr (fx* i 8) x))
+      0))
+
+  ;; Combine a finished product with the old output, honoring the BLAS zero-scalar rules.
+  (def- combine ((alpha f64) (prod f64) (beta f64) (old f64)) -> f64
+    (cond
+      ((and (f64= alpha 0.0) (f64= beta 0.0)) 0.0)
+      ((f64= beta 0.0) (f64* alpha prod))
+      ((f64= alpha 0.0) (f64* beta old))
+      (t (f64+ (f64* alpha prod) (f64* beta old)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Slot and sparse structure validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; True for the two float dtypes these kernels compute in.
+  (def- float-dt? ((dt i64)) -> bool
+    (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64))))
+
+  ;; Check that a slot is a 1-D CPU tensor, which every sparse component must be.
+  (def- check-1d ((slot rt/TensorSlot) (name str)) -> (pair sym any)
+    (cond
+      ((rt/tensorslot-is-cuda slot) (bad-arg (cat name " must be a CPU tensor")))
+      ((not (fx= (length (rt/tensorslot-shape slot)) 1))
+       (bad-shape (cat name " must be 1-D")))
+      (t (rt/ok-val 0))))
+
+  ;; Check a dense vector operand: CPU placement, the sparse matrix's dtype, and an exact length.
+  (def- check-vec ((slot rt/TensorSlot) (dt i64) (n i64) (name str)) -> (pair sym any)
+    (cond
+      ((rt/tensorslot-is-cuda slot) (bad-arg (cat name " must be a CPU tensor")))
+      ((not (fx= (rt/tensorslot-dtype slot) dt))
+       (bad-dtype (cat name " dtype must match the sparse values")))
+      ((not (fx= (length (rt/tensorslot-shape slot)) 1))
+       (bad-shape (cat name " must be 1-D")))
+      ((not (fx= (car (rt/tensorslot-shape slot)) n))
+       (bad-shape (cat name " has the wrong length")))
+      (t (rt/ok-val 0))))
+
+  ;; Check a dense matrix operand's placement, dtype, and rank before anyone reads its dimensions.
+  (def- check-mat-head ((slot rt/TensorSlot) (dt i64) (name str)) -> (pair sym any)
+    (cond
+      ((rt/tensorslot-is-cuda slot) (bad-arg (cat name " must be a CPU tensor")))
+      ((not (fx= (rt/tensorslot-dtype slot) dt))
+       (bad-dtype (cat name " dtype must match the sparse values")))
+      ((not (fx= (length (rt/tensorslot-shape slot)) 2))
+       (bad-shape (cat name " must be 2-D")))
+      (t (rt/ok-val 0))))
+
+  ;; Check a dense matrix operand against exact dimensions, after check-mat-head has passed.
+  (def- check-mat ((slot rt/TensorSlot) (dt i64) (rows i64) (cols i64) (name str)) -> (pair sym any)
+    (let ((head (check-mat-head slot dt name)))
+      (cond
+        ((err-r? head) head)
+        ((not (fx= (car (rt/tensorslot-shape slot)) rows))
+         (bad-shape (cat name " has the wrong row count")))
+        ((not (fx= (car (cdr (rt/tensorslot-shape slot))) cols))
+         (bad-shape (cat name " has the wrong column count")))
+        (t (rt/ok-val 0)))))
+
+  ;; Walk indptr[1..rows], requiring monotonic growth that stays inside the entry arrays.
+  ;; The caller has already pinned indptr[0] to 0, and the walk ends by pinning the tail to nnz.
+  (def- indptr-loop ((ptr i64) (i i64) (rows i64) (nnz i64) (prev i64)) -> (pair sym any) !ffi
+    (if (fx> i rows)
+      (if (fx= prev nnz)
+        (rt/ok-val 0)
+        (bad-arg "indptr[rows] must equal nnz"))
+      (let ((cur (i-read ptr i)))
+        (cond
+          ((fx< cur prev) (bad-arg "indptr must be monotonic nondecreasing"))
+          ((fx> cur nnz) (bad-arg "indptr entry exceeds nnz"))
+          (t (indptr-loop ptr (fx+ i 1) rows nnz cur))))))
+
+  ;; Validate a whole indptr array: anchored at 0, monotonic, and ending exactly at nnz.
+  (def- validate-indptr ((ptr i64) (rows i64) (nnz i64)) -> (pair sym any) !ffi
+    (if (not (fx= (i-read ptr 0) 0))
+      (bad-arg "indptr[0] must be 0")
+      (indptr-loop ptr 1 rows nnz 0)))
+
+  ;; Require every index in ptr[0..n) to land in [0, limit).
+  (def- validate-indices ((ptr i64) (i i64) (n i64) (limit i64) (name str)) -> (pair sym any) !ffi
+    (if (fx>= i n)
+      (rt/ok-val 0)
+      (let ((x (i-read ptr i)))
+        (if (or (fx< x 0) (fx>= x limit))
+          (bad-arg (cat name " out of bounds at position " (str i)))
+          (validate-indices ptr (fx+ i 1) n limit name)))))
+
+  ;; Turn three slots and a column count into a validated Csr, or explain what's wrong with them.
+  (def- validate-csr ((ip rt/TensorSlot) (ix rt/TensorSlot) (v rt/TensorSlot) (cols i64))
+    -> (pair sym any) !ffi
+    (let* ((c1 (check-1d ip "indptr"))
+           (c2 (check-1d ix "indices"))
+           (c3 (check-1d v "values"))
+           (dt (rt/tensorslot-dtype v)))
+      (cond
+        ((err-r? c1) c1)
+        ((err-r? c2) c2)
+        ((err-r? c3) c3)
+        ((not (fx= (rt/tensorslot-dtype ip) (rt/DT-I64)))
+         (bad-dtype "indptr must be i64"))
+        ((not (fx= (rt/tensorslot-dtype ix) (rt/DT-I64)))
+         (bad-dtype "indices must be i64"))
+        ((not (float-dt? dt)) (bad-dtype "values must be f32 or f64"))
+        ((fx< (rt/tensorslot-numel ip) 1) (bad-shape "indptr must hold at least one entry"))
+        ((not (fx= (rt/tensorslot-numel ix) (rt/tensorslot-numel v)))
+         (bad-shape "indices and values must be equally long"))
+        (t
+         (let* ((rows (fx- (rt/tensorslot-numel ip) 1))
+                (nnz (rt/tensorslot-numel ix))
+                (vp (validate-indptr (rt/tensorslot-host-ptr ip) rows nnz))
+                (vx (if (err-r? vp)
+                      vp
+                      (validate-indices (rt/tensorslot-host-ptr ix) 0 nnz cols "column index"))))
+           (if (err-r? vx)
+             vx
+             (rt/ok-val
+              (make-csr dt rows cols nnz (rt/tensorslot-host-ptr ip) (rt/tensorslot-host-ptr ix)
+                        (rt/tensorslot-host-ptr v) (rt/tensorslot-handle ip) (rt/tensorslot-handle ix)
+                        (rt/tensorslot-handle v) (rt/tensorslot-nbytes ip)
+                        (rt/tensorslot-nbytes ix) (rt/tensorslot-nbytes v)))))))))
+
+  ;; Parse the leading indptr, indices, values, cols arguments that most CSR verbs share.
+  (def- parse-csr ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((a (tensor-arg st args 0 "indptr"))
+           (b (tensor-arg st args 1 "indices"))
+           (c (tensor-arg st args 2 "values"))
+           (d (rt/arg-u64 args 3 "cols")))
+      (cond
+        ((err-r? a) a)
+        ((err-r? b) b)
+        ((err-r? c) c)
+        ((err-r? d) d)
+        (t (validate-csr (cdr a) (cdr b) (cdr c) (cdr d))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Allocation, with cleanup when a later output fails
+  ;; ---------------------------------------------------------------------------
+
+  ;; Free one tensor the verb itself allocated; the return value is always 0 for sequencing.
+  (def- free-slot! ((st rt/RtState) (slot rt/TensorSlot)) -> i64 !ffi
+    (progn
+      (rt/rt-tensor-free! st (rt/tensorslot-handle slot))
+      0))
+
+  ;; True when a CSR output's indptr can't exist. The 64 GiB tensor cap
+  ;; admits at most 2^33 i64 lanes, so this also keeps rows + 1 inside fixnum
+  ;; range on a huge cols, rows, or transpose argument. Verbs ask before they
+  ;; walk rows, not just before they allocate.
+  (def- csr-rows-too-many? ((rows i64)) -> bool
+    (or (fx< rows 0) (fx> rows 8589934591)))
+
+  ;; The shared refusal for a row count past the tensor cap.
+  (def- csr-too-large () -> (pair sym any)
+    (rt/err-val "ERR_OOM" "sparse output exceeds the tensor size limit"))
+
+  ;; Allocate the three tensors of a CSR output, freeing earlier ones if a later allocation fails.
+  (def- alloc-csr! ((st rt/RtState) (dt i64) (rows i64) (nnz i64)) -> (pair sym any) !ffi
+    (if (or (csr-rows-too-many? rows) (fx< nnz 0))
+      (csr-too-large)
+      (alloc-csr-checked! st dt rows nnz)))
+
+  ;; Allocate the triple once alloc-csr! has bounded the row count.
+  (def- alloc-csr-checked! ((st rt/RtState) (dt i64) (rows i64) (nnz i64)) -> (pair sym any) !ffi
+    (let ((a (rt/rt-tensor-alloc! st (rt/DT-I64) (list (fx+ rows 1)) nil)))
+      (if (err-r? a)
+        a
+        (let ((b (rt/rt-tensor-alloc! st (rt/DT-I64) (list nnz) nil)))
+          (if (err-r? b)
+            (progn (free-slot! st (cdr a)) b)
+            (let ((c (rt/rt-tensor-alloc! st dt (list nnz) nil)))
+              (if (err-r? c)
+                (progn (free-slot! st (cdr a)) (free-slot! st (cdr b)) c)
+                (rt/ok-val (make-out3 (cdr a) (cdr b) (cdr c))))))))))
+
+  ;; Free all three tensors of an output the verb can't finish, say when scratch runs out.
+  (def- free-out3! ((st rt/RtState) (out Out3)) -> i64 !ffi
+    (progn
+      (free-slot! st (out3-a out))
+      (free-slot! st (out3-b out))
+      (free-slot! st (out3-c out))
+      0))
+
+  ;; Report an output triple as the handle list the contract hands back to callers.
+  (def- out3-result ((out Out3)) -> (pair sym any)
+    (rt/ok-val (list (rt/tensorslot-handle (out3-a out)) (rt/tensorslot-handle (out3-b out))
+                     (rt/tensorslot-handle (out3-c out)))))
+
+  ;; Allocate count scratch elements of per bytes each, refusing sizes that can't be addresses.
+  (def- alloc-scratch! ((st rt/RtState) (count i64) (per i64)) -> (pair sym any) !ffi
+    (if (or (fx< count 0) (and (fx> count 0) (fx> count (fx/ (MAX-SAFE-I64) per))))
+      (rt/err-val "ERR_OOM" "sparse scratch size overflow")
+      (rt/rt-host-alloc! st (fx* count per))))
+
+  ;; Release scratch and return 0 for sequencing.
+  (def- free-scratch! ((st rt/RtState) (ptr i64)) -> i64 !ffi
+    (progn
+      (rt/rt-host-free! st ptr)
+      0))
+
+  ;; Turn shifted per-row counts into an indptr array with one prefix sum over rows 1..n.
+  (def- prefix-sum! ((ptr i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx> i n)
+      0
+      (progn
+        (i-write ptr i (fx+ (i-read ptr i) (i-read ptr (fx- i 1))))
+        (prefix-sum! ptr (fx+ i 1) n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dense to CSR, and back
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count the entries in a dense row that a zero tolerance keeps.
+  (def- dense-row-nnz ((dt i64) (ptr i64) (base i64) (j i64) (cols i64) (acc i64)) -> i64 !ffi
+    (cond
+      ((fx>= j cols) acc)
+      ((f64= (f-read dt ptr (fx+ base j)) 0.0) (dense-row-nnz dt ptr base (fx+ j 1) cols acc))
+      (t (dense-row-nnz dt ptr base (fx+ j 1) cols (fx+ acc 1)))))
+
+  ;; Count every kept entry of a dense matrix, row by row.
+  (def- dense-nnz ((dt i64) (ptr i64) (r i64) (rows i64) (cols i64) (acc i64)) -> i64 !ffi
+    (if (fx>= r rows)
+      acc
+      (dense-nnz dt ptr (fx+ r 1) rows cols
+                 (fx+ acc (dense-row-nnz dt ptr (fx* r cols) 0 cols 0)))))
+
+  ;; Copy one dense row's kept entries into the CSR arrays at pos, returning the next free slot.
+  ;; Scanning columns in order is what makes the output canonical.
+  (def- dense-row-fill! ((dt i64) (ptr i64) (ix i64) (v i64) (base i64) (j i64) (cols i64) (pos i64))
+    -> i64 !ffi
+    (if (fx>= j cols)
+      pos
+      (let ((x (f-read dt ptr (fx+ base j))))
+        (if (f64= x 0.0)
+          (dense-row-fill! dt ptr ix v base (fx+ j 1) cols pos)
+          (progn
+            (i-write ix pos j)
+            (f-write dt v pos x)
+            (dense-row-fill! dt ptr ix v base (fx+ j 1) cols (fx+ pos 1)))))))
+
+  ;; Fill a whole CSR triple from a dense matrix, closing indptr as each row finishes.
+  (def- dense-fill! ((dt i64) (ptr i64) (out Out3) (r i64) (rows i64) (cols i64) (pos i64)) -> i64 !ffi
+    (if (fx>= r rows)
+      pos
+      (let ((next (dense-row-fill! dt ptr (rt/tensorslot-host-ptr (out3-b out))
+                                   (rt/tensorslot-host-ptr (out3-c out)) (fx* r cols) 0 cols pos)))
+        (i-write (rt/tensorslot-host-ptr (out3-a out)) (fx+ r 1) next)
+        (dense-fill! dt ptr out (fx+ r 1) rows cols next))))
+
+  ;; SPARSE_DENSE_TO_CSR: count first, then allocate once and fill, so no resizing ever happens.
+  (def- h-dense-to-csr ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((arity (check-arity args 1 "SPARSE_DENSE_TO_CSR"))
+           (a (tensor-arg st args 0 "dense")))
+      (cond
+        ((err-r? arity) arity)
+        ((err-r? a) a)
+        (t
+         (let* ((slot (cdr a))
+                (dt (rt/tensorslot-dtype slot)))
+           (cond
+             ((rt/tensorslot-is-cuda slot) (bad-arg "dense must be a CPU tensor"))
+             ((not (float-dt? dt)) (bad-dtype "dense must be f32 or f64"))
+             ((not (fx= (length (rt/tensorslot-shape slot)) 2)) (bad-shape "dense must be 2-D"))
+             ;; The row limit comes before any walk: an empty tensor can claim
+             ;; 10^11 rows of width 0, and counting them would take minutes to
+             ;; reach a refusal the allocator could give at once.
+             ((csr-rows-too-many? (car (rt/tensorslot-shape slot))) (csr-too-large))
+             (t
+              (let* ((rows (car (rt/tensorslot-shape slot)))
+                     (cols (car (cdr (rt/tensorslot-shape slot))))
+                     (ptr (rt/tensorslot-host-ptr slot))
+                     ;; Width 0 has no entries by definition, and the
+                     ;; zero-filled indptr is already the answer, so neither
+                     ;; the count nor the fill walks a single row.
+                     (nnz (if (fx= cols 0) 0 (dense-nnz dt ptr 0 rows cols 0)))
+                     (out-r (alloc-csr! st dt rows nnz)))
+                (if (err-r? out-r)
+                  out-r
+                  (progn
+                    (if (fx= cols 0) 0 (dense-fill! dt ptr (cdr out-r) 0 rows cols 0))
+                    (out3-result (cdr out-r))))))))))))
+
+  ;; Scatter one CSR row into an f64 accumulator, so duplicate columns sum in
+  ;; f64 and round exactly once when the row lands, even for f32 values.
+  (def- dense-row-scatter! ((a Csr) (acc i64) (p i64) (end i64)) -> i64 !ffi
+    (if (fx>= p end)
+      0
+      (let ((col (i-read (csr-ix a) p)))
+        (ffi-write-f64 acc (fx* col 8)
+                       (f64+ (ffi-read-f64 acc (fx* col 8)) (f-read (csr-dt a) (csr-v a) p)))
+        (dense-row-scatter! a acc (fx+ p 1) end))))
+
+  ;; Zero an f64 row accumulator before the next row reuses it.
+  (def- acc-zero! ((acc i64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx>= j n)
+      0
+      (progn (ffi-write-f64 acc (fx* j 8) 0.0) (acc-zero! acc (fx+ j 1) n))))
+
+  ;; Store one accumulated row, rounding each entry once.
+  (def- acc-store-row! ((dt i64) (ptr i64) (base i64) (acc i64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx>= j n)
+      0
+      (progn
+        (f-write dt ptr (fx+ base j) (ffi-read-f64 acc (fx* j 8)))
+        (acc-store-row! dt ptr base acc (fx+ j 1) n))))
+
+  ;; Scatter every CSR row into the dense output through one reused accumulator.
+  (def- dense-scatter! ((a Csr) (ptr i64) (acc i64) (r i64)) -> i64 !ffi
+    (if (fx>= r (csr-rows a))
+      0
+      (progn
+        (acc-zero! acc 0 (csr-cols a))
+        (dense-row-scatter! a acc (i-read (csr-ip a) r) (i-read (csr-ip a) (fx+ r 1)))
+        (acc-store-row! (csr-dt a) ptr (fx* r (csr-cols a)) acc 0 (csr-cols a))
+        (dense-scatter! a ptr acc (fx+ r 1)))))
+
+  ;; SPARSE_CSR_TO_DENSE: allocate the output first, since its size check
+  ;; bounds the row accumulator, and free it again if scratch runs out.
+  (def- h-csr-to-dense ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((arity (check-arity args 4 "SPARSE_CSR_TO_DENSE"))
+           (a-r (parse-csr st args)))
+      (cond
+        ((err-r? arity) arity)
+        ((err-r? a-r) a-r)
+        (t
+         (let* ((a (cdr a-r))
+                (out-r (rt/rt-tensor-alloc! st (csr-dt a) (list (csr-rows a) (csr-cols a)) nil)))
+           (cond
+             ((err-r? out-r) out-r)
+             ((or (fx= (csr-rows a) 0) (fx= (csr-cols a) 0))
+              (rt/ok-val (rt/tensorslot-handle (cdr out-r))))
+             (t
+              (let ((acc-r (alloc-scratch! st (csr-cols a) 8)))
+                (if (err-r? acc-r)
+                  (progn (free-slot! st (cdr out-r)) acc-r)
+                  (progn
+                    (dense-scatter! a (rt/tensorslot-host-ptr (cdr out-r)) (cdr acc-r) 0)
+                    (free-scratch! st (cdr acc-r))
+                    (rt/ok-val (rt/tensorslot-handle (cdr out-r)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; COO to CSR: a stable merge sort, then one coalescing pass
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copy the caller's COO arrays into scratch, widening values to f64 on the way.
+  (def- coo-copy! ((dt i64) (rp i64) (cp i64) (vp i64) (e Entries) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (i-write (entries-r e) i (i-read rp i))
+        (i-write (entries-c e) i (i-read cp i))
+        (ffi-write-f64 (entries-v e) (fx* i 8) (f-read dt vp i))
+        (coo-copy! dt rp cp vp e (fx+ i 1) n))))
+
+  ;; Copy one scratch entry between triples.
+  (def- entry-copy! ((src Entries) (i i64) (dst Entries) (j i64)) -> i64 !ffi
+    (progn
+      (i-write (entries-r dst) j (i-read (entries-r src) i))
+      (i-write (entries-c dst) j (i-read (entries-c src) i))
+      (ffi-write-f64 (entries-v dst) (fx* j 8) (ffi-read-f64 (entries-v src) (fx* i 8)))
+      0))
+
+  ;; Copy a range of scratch entries back over the range it came from.
+  (def- entries-copy! ((src Entries) (dst Entries) (i i64) (end i64)) -> i64 !ffi
+    (if (fx>= i end)
+      0
+      (progn
+        (entry-copy! src i dst i)
+        (entries-copy! src dst (fx+ i 1) end))))
+
+  ;; Lexicographic (row, col) order, with equality counting as ordered so the sort stays stable.
+  (def- entry-le? ((e Entries) (i i64) (j i64)) -> bool !ffi
+    (let ((ri (i-read (entries-r e) i))
+          (rj (i-read (entries-r e) j)))
+      (cond
+        ((fx< ri rj) t)
+        ((fx> ri rj) nil)
+        (t (fx<= (i-read (entries-c e) i) (i-read (entries-c e) j))))))
+
+  ;; Merge two sorted runs of e into aux at k, taking the left run first on ties.
+  (def- entries-merge! ((e Entries) (aux Entries) (i i64) (iend i64) (j i64) (jend i64) (k i64)) -> i64 !ffi
+    (cond
+      ((and (fx>= i iend) (fx>= j jend)) 0)
+      ((or (fx>= j jend) (and (fx< i iend) (entry-le? e i j)))
+       (progn
+         (entry-copy! e i aux k)
+         (entries-merge! e aux (fx+ i 1) iend j jend (fx+ k 1))))
+      (t
+       (progn
+         (entry-copy! e j aux k)
+         (entries-merge! e aux i iend (fx+ j 1) jend (fx+ k 1))))))
+
+  ;; Stable top-down merge sort over e[lo..hi). Depth stays logarithmic, and stability means
+  ;; duplicate entries keep their input order, which fixes the summation order for good.
+  (def- entries-sort! ((e Entries) (aux Entries) (lo i64) (hi i64)) -> i64 !ffi
+    (if (fx<= (fx- hi lo) 1)
+      0
+      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+        (entries-sort! e aux lo mid)
+        (entries-sort! e aux mid hi)
+        (entries-merge! e aux lo mid mid hi lo)
+        (entries-copy! aux e lo hi))))
+
+  ;; Sum the run of entries at i that share (row, col), returning the run's end and its total.
+  (def- coo-group ((e Entries) (i i64) (n i64) (row i64) (col i64) (acc f64)) -> (pair i64 f64) !ffi
+    (cond
+      ((fx>= i n) (cons i acc))
+      ((or (not (fx= (i-read (entries-r e) i) row)) (not (fx= (i-read (entries-c e) i) col)))
+       (cons i acc))
+      (t
+       (coo-group e (fx+ i 1) n row col (f64+ acc (ffi-read-f64 (entries-v e) (fx* i 8)))))))
+
+  ;; Count the distinct (row, col) positions in sorted scratch, which is the output's nnz.
+  (def- coo-unique ((e Entries) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n)
+      acc
+      (let ((g (coo-group e i n (i-read (entries-r e) i) (i-read (entries-c e) i) 0.0)))
+        (coo-unique e (car g) n (fx+ acc 1)))))
+
+  ;; Emit one coalesced entry per (row, col), counting rows into the shifted indptr as it goes.
+  (def- coo-fill! ((e Entries) (out Out3) (dt i64) (i i64) (n i64) (pos i64)) -> i64 !ffi
+    (if (fx>= i n)
+      pos
+      (let* ((row (i-read (entries-r e) i))
+             (col (i-read (entries-c e) i))
+             (g (coo-group e i n row col 0.0))
+             (ip (rt/tensorslot-host-ptr (out3-a out))))
+        (i-write (rt/tensorslot-host-ptr (out3-b out)) pos col)
+        (f-write dt (rt/tensorslot-host-ptr (out3-c out)) pos (cdr g))
+        (i-write ip (fx+ row 1) (fx+ (i-read ip (fx+ row 1)) 1))
+        (coo-fill! e out dt (car g) n (fx+ pos 1)))))
+
+  ;; Sort coalesced COO scratch and build the CSR triple, letting the caller free the scratch.
+  (def- coo-build! ((st rt/RtState) (dt i64) (e Entries) (aux Entries) (n i64) (rows i64))
+    -> (pair sym any) !ffi
+    (progn
+      (entries-sort! e aux 0 n)
+      (let ((out-r (alloc-csr! st dt rows (coo-unique e 0 n 0))))
+        (if (err-r? out-r)
+          out-r
+          (progn
+            (coo-fill! e (cdr out-r) dt 0 n 0)
+            (prefix-sum! (rt/tensorslot-host-ptr (out3-a (cdr out-r))) 1 rows)
+            (out3-result (cdr out-r)))))))
+
+  ;; Check the COO component slots before anyone reads an index out of them.
+  (def- check-coo-slots ((r rt/TensorSlot) (c rt/TensorSlot) (v rt/TensorSlot)) -> (pair sym any)
+    (let* ((c1 (check-1d r "row_indices"))
+           (c2 (check-1d c "col_indices"))
+           (c3 (check-1d v "values")))
+      (cond
+        ((err-r? c1) c1)
+        ((err-r? c2) c2)
+        ((err-r? c3) c3)
+        ((not (fx= (rt/tensorslot-dtype r) (rt/DT-I64))) (bad-dtype "row_indices must be i64"))
+        ((not (fx= (rt/tensorslot-dtype c) (rt/DT-I64))) (bad-dtype "col_indices must be i64"))
+        ((not (float-dt? (rt/tensorslot-dtype v))) (bad-dtype "values must be f32 or f64"))
+        ((or (not (fx= (rt/tensorslot-numel r) (rt/tensorslot-numel c)))
+             (not (fx= (rt/tensorslot-numel r) (rt/tensorslot-numel v))))
+         (bad-shape "COO row_indices, col_indices, and values must be equally long"))
+        (t (rt/ok-val 0)))))
+
+  ;; Run a validated COO conversion: one scratch block holds both entry triples, freed on every path.
+  (def- coo-convert! ((st rt/RtState) (r rt/TensorSlot) (c rt/TensorSlot) (v rt/TensorSlot)
+                      (rows i64) (n i64))
+    -> (pair sym any) !ffi
+    (let ((scratch-r (alloc-scratch! st n 48)))
+      (if (err-r? scratch-r)
+        scratch-r
+        (let* ((base (cdr scratch-r))
+               (step (fx* n 8))
+               (e (make-entries base (fx+ base step) (fx+ base (fx* step 2))))
+               (aux (make-entries (fx+ base (fx* step 3)) (fx+ base (fx* step 4))
+                                  (fx+ base (fx* step 5)))))
+          (coo-copy! (rt/tensorslot-dtype v) (rt/tensorslot-host-ptr r) (rt/tensorslot-host-ptr c)
+                     (rt/tensorslot-host-ptr v) e 0 n)
+          (let ((result (coo-build! st (rt/tensorslot-dtype v) e aux n rows)))
+            (free-scratch! st base)
+            result)))))
+
+  ;; SPARSE_COO_TO_CSR: validate bounds first, because the sort and the row counts trust them.
+  (def- h-coo-to-csr ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((arity (check-arity args 5 "SPARSE_COO_TO_CSR"))
+           (a (tensor-arg st args 0 "row_indices"))
+           (b (tensor-arg st args 1 "col_indices"))
+           (c (tensor-arg st args 2 "values"))
+           (d (rt/arg-u64 args 3 "rows"))
+           (e (rt/arg-u64 args 4 "cols")))
+      (cond
+        ((err-r? arity) arity)
+        ((err-r? a) a)
+        ((err-r? b) b)
+        ((err-r? c) c)
+        ((err-r? d) d)
+        ((err-r? e) e)
+        (t
+         (let ((slots (check-coo-slots (cdr a) (cdr b) (cdr c))))
+           (if (err-r? slots)
+             slots
+             (let* ((n (rt/tensorslot-numel (cdr a)))
+                    (vr (validate-indices (rt/tensorslot-host-ptr (cdr a)) 0 n (cdr d) "row index"))
+                    (vc (if (err-r? vr)
+                          vr
+                          (validate-indices (rt/tensorslot-host-ptr (cdr b)) 0 n (cdr e)
+                                            "column index"))))
+               (if (err-r? vc)
+                 vc
+                 (coo-convert! st (cdr a) (cdr b) (cdr c) (cdr d) n)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SpMV and SpMM
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when an in-place output shares storage with any CSR array the kernel
+  ;; still has to read, whether the sharing comes from one handle or from
+  ;; borrowed tensors over the same buffer.
+  (def- csr-alias? ((a Csr) (slot rt/TensorSlot)) -> bool
+    (or (slot-overlaps? slot (csr-ip a) (csr-nb-ip a))
+        (slot-overlaps? slot (csr-ix a) (csr-nb-ix a))
+        (slot-overlaps? slot (csr-v a) (csr-nb-v a))))
+
+  ;; True when two operand slots share any storage.
+  (def- slots-alias? ((a rt/TensorSlot) (b rt/TensorSlot)) -> bool
+    (slot-overlaps? a (rt/tensorslot-host-ptr b) (rt/tensorslot-nbytes b)))
+
+  ;; The f64 dot product of one CSR row with x.
+  (def- spmv-row ((a Csr) (x i64) (p i64) (end i64) (acc f64)) -> f64 !ffi
+    (if (fx>= p end)
+      acc
+      (spmv-row a x (fx+ p 1) end
+                (f64+ acc (f64* (f-read (csr-dt a) (csr-v a) p)
+                                (f-read (csr-dt a) x (i-read (csr-ix a) p)))))))
+
+  ;; Write every row of y = alpha * A * x + beta * y. Validation already ruled out x aliasing y.
+  (def- spmv-rows! ((a Csr) (x i64) (y i64) (alpha f64) (beta f64) (r i64)) -> i64 !ffi
+    (if (fx>= r (csr-rows a))
+      0
+      (let ((prod (if (f64= alpha 0.0)
+                     0.0
+                     (spmv-row a x (i-read (csr-ip a) r) (i-read (csr-ip a) (fx+ r 1)) 0.0))))
+        (f-write (csr-dt a) y r
+                 (combine alpha prod beta
+                          (if (f64= beta 0.0) 0.0 (f-read (csr-dt a) y r))))
+        (spmv-rows! a x y alpha beta (fx+ r 1)))))
+
+  ;; SPARSE_CSR_SPMV: reject aliasing outright, since y would overwrite x entries later rows need.
+  (def- h-csr-spmv ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((arity (check-arity args 8 "SPARSE_CSR_SPMV"))
+           (a-r (parse-csr st args))
+           (x (tensor-arg st args 4 "x"))
+           (y (tensor-arg st args 5 "y"))
+           (alpha (rt/arg-f64 args 6 "alpha"))
+           (beta (rt/arg-f64 args 7 "beta")))
+      (cond
+        ((err-r? arity) arity)
+        ((err-r? a-r) a-r)
+        ((err-r? x) x)
+        ((err-r? y) y)
+        ((err-r? alpha) alpha)
+        ((err-r? beta) beta)
+        (t
+         (let* ((a (cdr a-r))
+                (cx (check-vec (cdr x) (csr-dt a) (csr-cols a) "x"))
+                (cy (check-vec (cdr y) (csr-dt a) (csr-rows a) "y")))
+           (cond
+             ((err-r? cx) cx)
+             ((err-r? cy) cy)
+             ((rt/rt-tensor-borrowed? st (rt/tensorslot-handle (cdr y)))
+              (bad-arg "y must not be a borrowed tensor"))
+             ((or (csr-alias? a (cdr y)) (slots-alias? (cdr y) (cdr x)))
+              (bad-arg "y must not alias A or x"))
+             (t
+              (progn
+                (spmv-rows! a (rt/tensorslot-host-ptr (cdr x)) (rt/tensorslot-host-ptr (cdr y))
+                            (cdr alpha) (cdr beta) 0)
+                (rt/ok-val (rt/tensorslot-handle (cdr y)))))))))))
+
+  ;; Clear an f64 row accumulator. The old output stays unread until the
+  ;; finished product is stored, which is what lets beta join at the end
+  ;; instead of seeding the sum the entries accumulate into.
+  (def- row-clear! ((acc i64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx>= j n)
+      0
+      (progn (ffi-write-f64 acc (fx* j 8) 0.0) (row-clear! acc (fx+ j 1) n))))
+
+  ;; Add coeff times one dense row into the f64 accumulator, the inner loop both SpMM kernels share.
+  (def- row-axpy! ((dt i64) (ptr i64) (base i64) (acc i64) (coeff f64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx>= j n)
+      0
+      (progn
+        (ffi-write-f64 acc (fx* j 8)
+                       (f64+ (ffi-read-f64 acc (fx* j 8))
+                             (f64* coeff (f-read dt ptr (fx+ base j)))))
+        (row-axpy! dt ptr base acc coeff (fx+ j 1) n))))
+
+  ;; Store a finished row as alpha * product + beta * old, rounding each
+  ;; entry once. Scaling here, after the whole row has summed, is the
+  ;; order SpMV and SDDMM have always used. Folding alpha into each entry
+  ;; instead would turn a row like [1e308, -1e308] under alpha = 2 into
+  ;; Inf - Inf, even though the product itself cancels to zero.
+  (def- row-store! ((dt i64) (ptr i64) (base i64) (acc i64) (alpha f64) (beta f64)
+                    (j i64) (n i64)) -> i64 !ffi
+    (if (fx>= j n)
+      0
+      (progn
+        (f-write dt ptr (fx+ base j)
+                 (combine alpha (ffi-read-f64 acc (fx* j 8)) beta
+                          (if (f64= beta 0.0) 0.0 (f-read dt ptr (fx+ base j)))))
+        (row-store! dt ptr base acc alpha beta (fx+ j 1) n))))
+
+  ;; Fold one CSR row's entries into the accumulator at their own scale,
+  ;; walking B and the accumulator sequentially. alpha waits for the store.
+  (def- spmm-entries! ((a Csr) (b i64) (acc i64) (n i64) (p i64) (end i64)) -> i64 !ffi
+    (if (fx>= p end)
+      0
+      (progn
+        (row-axpy! (csr-dt a) b (fx* (i-read (csr-ix a) p) n) acc
+                   (f-read (csr-dt a) (csr-v a) p) 0 n)
+        (spmm-entries! a b acc n (fx+ p 1) end))))
+
+  ;; Write every row of C = alpha * A * B + beta * C through one reused f64 accumulator.
+  (def- spmm-rows! ((a Csr) (b i64) (out i64) (acc i64) (alpha f64) (beta f64) (n i64) (r i64)) -> i64 !ffi
+    (if (fx>= r (csr-rows a))
+      0
+      (progn
+        (row-clear! acc 0 n)
+        (if (f64= alpha 0.0)
+          0
+          (spmm-entries! a b acc n (i-read (csr-ip a) r) (i-read (csr-ip a) (fx+ r 1))))
+        (row-store! (csr-dt a) out (fx* r n) acc alpha beta 0 n)
+        (spmm-rows! a b out acc alpha beta n (fx+ r 1)))))
+
+  ;; Allocate the row accumulator and run CSR SpMM, skipping scratch entirely for an empty output.
+  (def- spmm-run! ((st rt/RtState) (a Csr) (b rt/TensorSlot) (out rt/TensorSlot)
+                   (alpha f64) (beta f64) (n i64))
+    -> (pair sym any) !ffi
+    (if (or (fx= (csr-rows a) 0) (fx= n 0))
+      (rt/ok-val (rt/tensorslot-handle out))
+      (let ((acc-r (alloc-scratch! st n 8)))
+        (if (err-r? acc-r)
+          acc-r
+          (progn
+            (spmm-rows! a (rt/tensorslot-host-ptr b) (rt/tensorslot-host-ptr out) (cdr acc-r)
+                        alpha beta n 0)
+            (free-scratch! st (cdr acc-r))
+            (rt/ok-val (rt/tensorslot-handle out)))))))
+
+  ;; SPARSE_CSR_SPMM: B fixes the output width, and C has to match it exactly.
+  (def- h-csr-spmm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((arity (check-arity args 8 "SPARSE_CSR_SPMM"))
+           (a-r (parse-csr st args))
+           (b (tensor-arg st args 4 "b"))
+           (c (tensor-arg st args 5 "c"))
+           (alpha (rt/arg-f64 args 6 "alpha"))
+           (beta (rt/arg-f64 args 7 "beta")))
+      (cond
+        ((err-r? arity) arity)
+        ((err-r? a-r) a-r)
+        ((err-r? b) b)
+        ((err-r? c) c)
+        ((err-r? alpha) alpha)
+        ((err-r? beta) beta)
+        (t
+         (let* ((a (cdr a-r))
+                (head (check-mat-head (cdr b) (csr-dt a) "b")))
+           (cond
+             ((err-r? head) head)
+             ((not (fx= (car (rt/tensorslot-shape (cdr b))) (csr-cols a)))
+              (bad-shape "b has the wrong row count"))
+             (t
+              (let* ((n (car (cdr (rt/tensorslot-shape (cdr b)))))
+                     (cc (check-mat (cdr c) (csr-dt a) (csr-rows a) n "c")))
+                (cond
+                  ((err-r? cc) cc)
+                  ((rt/rt-tensor-borrowed? st (rt/tensorslot-handle (cdr c)))
+                   (bad-arg "c must not be a borrowed tensor"))
+                  ((or (csr-alias? a (cdr c)) (slots-alias? (cdr c) (cdr b)))
+                   (bad-arg "c must not alias A or b"))
+                  (t (spmm-run! st a (cdr b) (cdr c) (cdr alpha) (cdr beta) n)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Transpose: one counting sort by column
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count entries per column into the shifted output indptr.
+  (def- transpose-count! ((a Csr) (ip i64) (p i64)) -> i64 !ffi
+    (if (fx>= p (csr-nnz a))
+      0
+      (let ((at (fx+ (i-read (csr-ix a) p) 1)))
+        (i-write ip at (fx+ (i-read ip at) 1))
+        (transpose-count! a ip (fx+ p 1)))))
+
+  ;; Scatter one input row into the transpose through the per-column cursors.
+  (def- transpose-row! ((a Csr) (out Out3) (cur i64) (r i64) (p i64) (end i64)) -> i64 !ffi
+    (if (fx>= p end)
+      0
+      (let* ((col (i-read (csr-ix a) p))
+             (dst (i-read cur col)))
+        (i-write (rt/tensorslot-host-ptr (out3-b out)) dst r)
+        (f-write (csr-dt a) (rt/tensorslot-host-ptr (out3-c out)) dst (f-read (csr-dt a) (csr-v a) p))
+        (i-write cur col (fx+ dst 1))
+        (transpose-row! a out cur r (fx+ p 1) end))))
+
+  ;; Scatter every input row in order, which is why each output row comes out sorted.
+  (def- transpose-rows! ((a Csr) (out Out3) (cur i64) (r i64)) -> i64 !ffi
+    (if (fx>= r (csr-rows a))
+      0
+      (progn
+        (transpose-row! a out cur r (i-read (csr-ip a) r) (i-read (csr-ip a) (fx+ r 1)))
+        (transpose-rows! a out cur (fx+ r 1)))))
+
+  ;; Copy the finished indptr's row starts into the cursor scratch.
+  (def- transpose-cursors! ((ip i64) (cur i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (i-write cur i (i-read ip i))
+        (transpose-cursors! ip cur (fx+ i 1) n))))
+
+  ;; Count the distinct indices in one scattered transpose row. The scatter
+  ;; visits input rows in order, so every duplicate of one position lands
+  ;; next to its twins and a single walk can tell positions from repeats.
+  (def- transpose-row-unique ((ix i64) (p i64) (end i64) (prev i64) (acc i64)) -> i64 !ffi
+    (if (fx>= p end)
+      acc
+      (let ((idx (i-read ix p)))
+        (transpose-row-unique ix (fx+ p 1) end idx
+                              (if (fx= idx prev) acc (fx+ acc 1))))))
+
+  ;; Count distinct positions over every scattered transpose row.
+  (def- transpose-unique ((tmp Out3) (r i64) (rows i64) (acc i64)) -> i64 !ffi
+    (if (fx>= r rows)
+      acc
+      (let ((ip (rt/tensorslot-host-ptr (out3-a tmp))))
+        (transpose-unique tmp (fx+ r 1) rows
+                          (transpose-row-unique (rt/tensorslot-host-ptr (out3-b tmp))
+                                                (i-read ip r) (i-read ip (fx+ r 1))
+                                                -1 acc)))))
+
+  ;; Sum the run of scattered entries at p that share an index, in f64, so
+  ;; the canonical output rounds a duplicate group exactly once.
+  (def- transpose-group ((dt i64) (tmp Out3) (p i64) (end i64) (idx i64) (acc f64))
+    -> (pair i64 f64) !ffi
+    (cond
+      ((fx>= p end) (cons p acc))
+      ((not (fx= (i-read (rt/tensorslot-host-ptr (out3-b tmp)) p) idx)) (cons p acc))
+      (t (transpose-group dt tmp (fx+ p 1) end idx
+                          (f64+ acc (f-read dt (rt/tensorslot-host-ptr (out3-c tmp)) p))))))
+
+  ;; Emit one coalesced entry per position of a scattered row.
+  (def- transpose-fill-row! ((dt i64) (tmp Out3) (out Out3) (p i64) (end i64) (pos i64))
+    -> i64 !ffi
+    (if (fx>= p end)
+      pos
+      (let* ((idx (i-read (rt/tensorslot-host-ptr (out3-b tmp)) p))
+             (g (transpose-group dt tmp p end idx 0.0)))
+        (i-write (rt/tensorslot-host-ptr (out3-b out)) pos idx)
+        (f-write dt (rt/tensorslot-host-ptr (out3-c out)) pos (cdr g))
+        (transpose-fill-row! dt tmp out (car g) end (fx+ pos 1)))))
+
+  ;; Coalesce every scattered row into the output, closing its indptr as
+  ;; each row finishes.
+  (def- transpose-coalesce! ((dt i64) (tmp Out3) (out Out3) (r i64) (rows i64) (pos i64))
+    -> i64 !ffi
+    (if (fx>= r rows)
+      pos
+      (let* ((ip (rt/tensorslot-host-ptr (out3-a tmp)))
+             (next (transpose-fill-row! dt tmp out (i-read ip r) (i-read ip (fx+ r 1)) pos)))
+        (i-write (rt/tensorslot-host-ptr (out3-a out)) (fx+ r 1) next)
+        (transpose-coalesce! dt tmp out (fx+ r 1) rows next))))
+
+  ;; SPARSE_CSR_TRANSPOSE: count, prefix-sum, scatter, then coalesce, for
+  ;; O(nnz + rows + cols) in all. The scatter triple allocates first, since its
+  ;; size check bounds the cursor scratch, and the canonical output that
+  ;; follows is exactly as large as the distinct positions need. Duplicate
+  ;; entries sum in f64, so the result is canonical in the strong sense:
+  ;; sorted rows with no position stored twice.
+  (def- h-csr-transpose ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((arity (check-arity args 4 "SPARSE_CSR_TRANSPOSE"))
+           (a-r (parse-csr st args)))
+      (cond
+        ((err-r? arity) arity)
+        ((err-r? a-r) a-r)
+        (t
+         (let* ((a (cdr a-r))
+                (out-r (alloc-csr! st (csr-dt a) (csr-cols a) (csr-nnz a))))
+           (if (err-r? out-r)
+             out-r
+             (let ((cur-r (alloc-scratch! st (csr-cols a) 8)))
+               (if (err-r? cur-r)
+                 (progn (free-out3! st (cdr out-r)) cur-r)
+                 (progn
+                   (transpose-count! a (rt/tensorslot-host-ptr (out3-a (cdr out-r))) 0)
+                   (prefix-sum! (rt/tensorslot-host-ptr (out3-a (cdr out-r))) 1 (csr-cols a))
+                   (transpose-cursors! (rt/tensorslot-host-ptr (out3-a (cdr out-r))) (cdr cur-r) 0
+                                       (csr-cols a))
+                   (transpose-rows! a (cdr out-r) (cdr cur-r) 0)
+                   (free-scratch! st (cdr cur-r))
+                   (let ((final-r (alloc-csr! st (csr-dt a) (csr-cols a)
+                                              (transpose-unique (cdr out-r) 0
+                                                                (csr-cols a) 0))))
+                     (if (err-r? final-r)
+                       (progn (free-out3! st (cdr out-r)) final-r)
+                       (progn
+                         (transpose-coalesce! (csr-dt a) (cdr out-r) (cdr final-r)
+                                              0 (csr-cols a) 0)
+                         (free-out3! st (cdr out-r))
+                         (out3-result (cdr final-r))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SDDMM: the dense product, sampled at the pattern
+  ;; ---------------------------------------------------------------------------
+
+  ;; The f64 dot product of Q's row r with K's row c, one sampled entry of Q * K^T.
+  (def- sddmm-dot ((dt i64) (q i64) (k i64) (qb i64) (kb i64) (j i64) (d i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j d)
+      acc
+      (sddmm-dot dt q k qb kb (fx+ j 1) d
+                 (f64+ acc (f64* (f-read dt q (fx+ qb j)) (f-read dt k (fx+ kb j)))))))
+
+  ;; Rewrite one pattern row's values from the sampled product and each entry's old value.
+  (def- sddmm-row! ((a Csr) (q i64) (k i64) (d i64) (alpha f64) (beta f64) (r i64) (p i64) (end i64))
+    -> i64 !ffi
+    (if (fx>= p end)
+      0
+      (let ((prod (if (f64= alpha 0.0)
+                     0.0
+                     (sddmm-dot (csr-dt a) q k (fx* r d) (fx* (i-read (csr-ix a) p) d) 0 d 0.0))))
+        (f-write (csr-dt a) (csr-v a) p
+                 (combine alpha prod beta
+                          (if (f64= beta 0.0) 0.0 (f-read (csr-dt a) (csr-v a) p))))
+        (sddmm-row! a q k d alpha beta r (fx+ p 1) end))))
+
+  ;; Walk the pattern row by row. Only stored positions ever reach the dot product.
+  (def- sddmm-rows! ((a Csr) (q i64) (k i64) (d i64) (alpha f64) (beta f64) (r i64)) -> i64 !ffi
+    (if (fx>= r (csr-rows a))
+      0
+      (progn
+        (sddmm-row! a q k d alpha beta r (i-read (csr-ip a) r) (i-read (csr-ip a) (fx+ r 1)))
+        (sddmm-rows! a q k d alpha beta (fx+ r 1)))))
+
+  ;; SPARSE_CSR_SDDMM: Q fixes the shared depth d, and K has to agree with it.
+  (def- h-csr-sddmm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((arity (check-arity args 8 "SPARSE_CSR_SDDMM"))
+           (a-r (parse-csr st args))
+           (q (tensor-arg st args 4 "q"))
+           (k (tensor-arg st args 5 "k"))
+           (alpha (rt/arg-f64 args 6 "alpha"))
+           (beta (rt/arg-f64 args 7 "beta")))
+      (cond
+        ((err-r? arity) arity)
+        ((err-r? a-r) a-r)
+        ((err-r? q) q)
+        ((err-r? k) k)
+        ((err-r? alpha) alpha)
+        ((err-r? beta) beta)
+        (t
+         (let* ((a (cdr a-r))
+                (head (check-mat-head (cdr q) (csr-dt a) "q")))
+           (cond
+             ((err-r? head) head)
+             ((not (fx= (car (rt/tensorslot-shape (cdr q))) (csr-rows a)))
+              (bad-shape "q has the wrong row count"))
+             (t
+              (let* ((d (car (cdr (rt/tensorslot-shape (cdr q)))))
+                     (ck (check-mat (cdr k) (csr-dt a) (csr-cols a) d "k")))
+                (cond
+                  ((err-r? ck) ck)
+                  ((rt/rt-tensor-borrowed? st (csr-h-v a))
+                   (bad-arg "values must not be a borrowed tensor"))
+                  ((or (ranges-overlap? (csr-v a) (csr-nb-v a) (csr-ip a) (csr-nb-ip a))
+                       (ranges-overlap? (csr-v a) (csr-nb-v a) (csr-ix a) (csr-nb-ix a))
+                       (slot-overlaps? (cdr q) (csr-v a) (csr-nb-v a))
+                       (slot-overlaps? (cdr k) (csr-v a) (csr-nb-v a)))
+                   (bad-arg "q, k, indptr, and indices must not alias the values output"))
+                  (t
+                   (progn
+                     (sddmm-rows! a (rt/tensorslot-host-ptr (cdr q)) (rt/tensorslot-host-ptr (cdr k))
+                                  d (cdr alpha) (cdr beta) 0)
+                     (rt/ok-val (csr-h-v a)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; BSR SpMM
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ceiling division for a nonnegative extent and a positive block size, without overflow.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (fx+ (fx/ a b) (if (fx= (fxmod a b) 0) 0 1)))
+
+  ;; Check BSR component ranks and dtypes before anyone reads a block index.
+  (def- check-bsr-slots ((ip rt/TensorSlot) (ix rt/TensorSlot) (v rt/TensorSlot)) -> (pair sym any)
+    (let* ((c1 (check-1d ip "indptr"))
+           (c2 (check-1d ix "indices")))
+      (cond
+        ((err-r? c1) c1)
+        ((err-r? c2) c2)
+        ((rt/tensorslot-is-cuda v) (bad-arg "values must be a CPU tensor"))
+        ((not (fx= (rt/tensorslot-dtype ip) (rt/DT-I64))) (bad-dtype "indptr must be i64"))
+        ((not (fx= (rt/tensorslot-dtype ix) (rt/DT-I64))) (bad-dtype "indices must be i64"))
+        ((not (float-dt? (rt/tensorslot-dtype v))) (bad-dtype "values must be f32 or f64"))
+        ((not (fx= (length (rt/tensorslot-shape v)) 3))
+         (bad-shape "BSR values must be 3-D (nblocks, bh, bw)"))
+        (t (rt/ok-val 0)))))
+
+  ;; Turn BSR slots and dimensions into a validated Bsr, reusing the CSR structure checks.
+  (def- validate-bsr ((ip rt/TensorSlot) (ix rt/TensorSlot) (v rt/TensorSlot)
+                      (rows i64) (cols i64) (bh i64) (bw i64))
+    -> (pair sym any) !ffi
+    (let ((slots (check-bsr-slots ip ix v)))
+      (cond
+        ((err-r? slots) slots)
+        ((or (fx<= bh 0) (fx<= bw 0)) (bad-arg "BSR block dimensions must be positive"))
+        (t
+         (let* ((brows (ceil-div rows bh))
+                (nblocks (rt/tensorslot-numel ix))
+                (shape (rt/tensorslot-shape v)))
+           (cond
+             ;; brows can be 2^60 - 1, where brows + 1 isn't a fixnum. An
+             ;; indptr tensor can't hold that many lanes anyway.
+             ((csr-rows-too-many? brows) (csr-too-large))
+             ((not (fx= (rt/tensorslot-numel ip) (fx+ brows 1)))
+              (bad-shape "indptr must hold one entry per block row, plus one"))
+             ((or (not (fx= (car shape) nblocks))
+                  (not (fx= (car (cdr shape)) bh))
+                  (not (fx= (car (cdr (cdr shape))) bw)))
+              (bad-shape "BSR values shape must be (nblocks, bh, bw)"))
+             (t
+              (let* ((vp (validate-indptr (rt/tensorslot-host-ptr ip) brows nblocks))
+                     (vx (if (err-r? vp)
+                           vp
+                           (validate-indices (rt/tensorslot-host-ptr ix) 0 nblocks
+                                             (ceil-div cols bw) "block column index"))))
+                (if (err-r? vx)
+                  vx
+                  (rt/ok-val
+                   (make-bsr (rt/tensorslot-dtype v) rows cols bh bw brows nblocks
+                             (rt/tensorslot-host-ptr ip) (rt/tensorslot-host-ptr ix)
+                             (rt/tensorslot-host-ptr v) (rt/tensorslot-handle ip)
+                             (rt/tensorslot-handle ix) (rt/tensorslot-handle v)
+                             (rt/tensorslot-nbytes ip) (rt/tensorslot-nbytes ix)
+                             (rt/tensorslot-nbytes v))))))))))))
+
+  ;; Fold one block's local row into the accumulator at its own scale,
+  ;; stopping where a ragged block meets the edge. alpha waits for the store.
+  (def- bsr-block-row! ((a Bsr) (b i64) (acc i64) (n i64) (block i64) (lr i64) (lc i64))
+    -> i64 !ffi
+    (let ((col (fx+ (fx* (i-read (bsr-ix a) block) (bsr-bw a)) lc)))
+      (if (or (fx>= lc (bsr-bw a)) (fx>= col (bsr-cols a)))
+        0
+        (progn
+          (row-axpy! (bsr-dt a) b (fx* col n) acc
+                     (f-read (bsr-dt a) (bsr-v a)
+                             (fx+ (fx* block (fx* (bsr-bh a) (bsr-bw a)))
+                                  (fx+ (fx* lr (bsr-bw a)) lc)))
+                     0 n)
+          (bsr-block-row! a b acc n block lr (fx+ lc 1))))))
+
+  ;; Fold every block in a block row into one output row's accumulator.
+  (def- bsr-blocks! ((a Bsr) (b i64) (acc i64) (n i64) (lr i64) (p i64) (end i64)) -> i64 !ffi
+    (if (fx>= p end)
+      0
+      (progn
+        (bsr-block-row! a b acc n p lr 0)
+        (bsr-blocks! a b acc n lr (fx+ p 1) end))))
+
+  ;; Write the live rows of one block row, skipping padding rows past the bottom edge.
+  (def- bsr-block-rows! ((a Bsr) (b i64) (out i64) (acc i64) (alpha f64) (beta f64) (n i64)
+                         (br i64) (lr i64))
+    -> i64 !ffi
+    (let ((r (fx+ (fx* br (bsr-bh a)) lr)))
+      (if (or (fx>= lr (bsr-bh a)) (fx>= r (bsr-rows a)))
+        0
+        (progn
+          (row-clear! acc 0 n)
+          (if (f64= alpha 0.0)
+            0
+            (bsr-blocks! a b acc n lr (i-read (bsr-ip a) br) (i-read (bsr-ip a) (fx+ br 1))))
+          (row-store! (bsr-dt a) out (fx* r n) acc alpha beta 0 n)
+          (bsr-block-rows! a b out acc alpha beta n br (fx+ lr 1))))))
+
+  ;; Write every block row of C = alpha * A * B + beta * C through one reused accumulator.
+  (def- bsr-rows! ((a Bsr) (b i64) (out i64) (acc i64) (alpha f64) (beta f64) (n i64) (br i64)) -> i64 !ffi
+    (if (fx>= br (bsr-brows a))
+      0
+      (progn
+        (bsr-block-rows! a b out acc alpha beta n br 0)
+        (bsr-rows! a b out acc alpha beta n (fx+ br 1)))))
+
+  ;; Allocate the row accumulator and run BSR SpMM, skipping scratch for an empty output.
+  (def- bsr-run! ((st rt/RtState) (a Bsr) (b rt/TensorSlot) (out rt/TensorSlot)
+                  (alpha f64) (beta f64) (n i64))
+    -> (pair sym any) !ffi
+    (if (or (fx= (bsr-rows a) 0) (fx= n 0))
+      (rt/ok-val (rt/tensorslot-handle out))
+      (let ((acc-r (alloc-scratch! st n 8)))
+        (if (err-r? acc-r)
+          acc-r
+          (progn
+            (bsr-rows! a (rt/tensorslot-host-ptr b) (rt/tensorslot-host-ptr out) (cdr acc-r)
+                       alpha beta n 0)
+            (free-scratch! st (cdr acc-r))
+            (rt/ok-val (rt/tensorslot-handle out)))))))
+
+  ;; SPARSE_BSR_SPMM: the CSR SpMM contract with an explicit shape, since blocks hide the edges.
+  (def- h-bsr-spmm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((arity (check-arity args 11 "SPARSE_BSR_SPMM"))
+           (ip (tensor-arg st args 0 "indptr"))
+           (ix (tensor-arg st args 1 "indices"))
+           (v (tensor-arg st args 2 "values"))
+           (rows (rt/arg-u64 args 3 "rows"))
+           (cols (rt/arg-u64 args 4 "cols"))
+           (bh (rt/arg-i64 args 5 "bh"))
+           (bw (rt/arg-i64 args 6 "bw"))
+           (b (tensor-arg st args 7 "b"))
+           (c (tensor-arg st args 8 "c"))
+           (alpha (rt/arg-f64 args 9 "alpha"))
+           (beta (rt/arg-f64 args 10 "beta")))
+      (cond
+        ((err-r? arity) arity)
+        ((err-r? ip) ip)
+        ((err-r? ix) ix)
+        ((err-r? v) v)
+        ((err-r? rows) rows)
+        ((err-r? cols) cols)
+        ((err-r? bh) bh)
+        ((err-r? bw) bw)
+        ((err-r? b) b)
+        ((err-r? c) c)
+        ((err-r? alpha) alpha)
+        ((err-r? beta) beta)
+        (t
+         (let ((a-r (validate-bsr (cdr ip) (cdr ix) (cdr v) (cdr rows) (cdr cols) (cdr bh) (cdr bw))))
+           (if (err-r? a-r)
+             a-r
+             (let* ((a (cdr a-r))
+                    (head (check-mat-head (cdr b) (bsr-dt a) "b")))
+               (cond
+                 ((err-r? head) head)
+                 ((not (fx= (car (rt/tensorslot-shape (cdr b))) (bsr-cols a)))
+                  (bad-shape "b has the wrong row count"))
+                 (t
+                  (let* ((n (car (cdr (rt/tensorslot-shape (cdr b)))))
+                         (cc (check-mat (cdr c) (bsr-dt a) (bsr-rows a) n "c")))
+                    (cond
+                      ((err-r? cc) cc)
+                      ((rt/rt-tensor-borrowed? st (rt/tensorslot-handle (cdr c)))
+                       (bad-arg "c must not be a borrowed tensor"))
+                      ((or (slot-overlaps? (cdr c) (bsr-ip a) (bsr-nb-ip a))
+                           (slot-overlaps? (cdr c) (bsr-ix a) (bsr-nb-ix a))
+                           (slot-overlaps? (cdr c) (bsr-v a) (bsr-nb-v a))
+                           (slots-alias? (cdr c) (cdr b)))
+                       (bad-arg "c must not alias A or b"))
+                      (t (bsr-run! st a (cdr b) (cdr c) (cdr alpha) (cdr beta) n)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Registration
+  ;; ---------------------------------------------------------------------------
+
+  ;; Every registered handler rechecks the session gates itself, so the exact
+  ;; ERR_SESSION_POISONED result doesn't depend on which dispatcher a caller
+  ;; used. verb-dispatch applies the same poison check first; this is the
+  ;; defense in depth behind it, and it also keeps CUDA sessions out.
+  (defmacro session-gate (name handler)
+    `(def- ,name ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+       (cond
+         ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+         ((rt/rt-is-cuda st) (rt/err-val "ERR_UNSUPPORTED" "SPARSE verbs require the cpu backend"))
+         (t (,handler st args)))))
+
+  (session-gate g-dense-to-csr h-dense-to-csr)
+  (session-gate g-csr-to-dense h-csr-to-dense)
+  (session-gate g-coo-to-csr h-coo-to-csr)
+  (session-gate g-csr-spmv h-csr-spmv)
+  (session-gate g-csr-spmm h-csr-spmm)
+  (session-gate g-csr-transpose h-csr-transpose)
+  (session-gate g-csr-sddmm h-csr-sddmm)
+  (session-gate g-bsr-spmm h-bsr-spmm)
+
+  ;; Register every SPARSE_* verb and return the updated registry. Each handler keeps the frozen
+  ;; contract's shape: state plus string arguments in, an ok or err pair out, under !ffi alone.
+  (def register-sparse-csr-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((r1 (rt/verb-register! reg "SPARSE_DENSE_TO_CSR" g-dense-to-csr))
+           (r2 (rt/verb-register! r1 "SPARSE_CSR_TO_DENSE" g-csr-to-dense))
+           (r3 (rt/verb-register! r2 "SPARSE_COO_TO_CSR" g-coo-to-csr))
+           (r4 (rt/verb-register! r3 "SPARSE_CSR_SPMV" g-csr-spmv))
+           (r5 (rt/verb-register! r4 "SPARSE_CSR_SPMM" g-csr-spmm))
+           (r6 (rt/verb-register! r5 "SPARSE_CSR_TRANSPOSE" g-csr-transpose))
+           (r7 (rt/verb-register! r6 "SPARSE_CSR_SDDMM" g-csr-sddmm)))
+      (rt/verb-register! r7 "SPARSE_BSR_SPMM" g-bsr-spmm))))

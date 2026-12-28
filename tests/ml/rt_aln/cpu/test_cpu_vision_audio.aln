@@ -1,0 +1,1168 @@
+;;; tests/ml/rt_aln/cpu/test_cpu_vision_audio.aln -- CPU vision and audio frontend checks
+;;;
+;;; The suite dispatches every operator through the real VerbRegistry. Small cases use
+;;; independently calculated values, including padded divisors, cubic overshoot, known
+;;; rotary angles, filterbank entries, and complete log-mel frames. Larger cases check
+;;; the properties those values cannot cover well, such as partition of unity, unit
+;;; variance, norm preservation, and sine peak placement.
+
+(import cpu.rt_iface :as rt)
+(import cpu.vision_audio :as va)
+(import ml.math_pure :as mp)
+(import str :as s)
+
+;; Absolute value for tolerance checks.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; True only for NaN, since every other f64 equals itself.
+(def- nan? ((x f64)) -> bool (not (f64= x x)))
+;; Ordered less-or-equal. The compiler has no f64<= builtin, and spelling it
+;; (not (f64> x y)) would accept NaN, so it stays the honest disjunction.
+(def- f64<= ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
+;; True when two values match exactly or differ by no more than tol. The
+;; exact arm lets +Inf match +Inf (and -Inf match -Inf) even at tol 0,
+;; while the NaN gate keeps NaN from ever passing: the plainer
+;; (not (f64> diff tol)) accepted NaN, because every NaN comparison is false.
+(def- close? ((a f64) (b f64) (tol f64)) -> bool
+  (or (and (not (nan? a)) (f64= a b)) (f64<= (fabs (f64- a b)) tol)))
+
+;; Name a failure before returning it, since a long boolean chain is painful to debug.
+(def- check ((name str) (ok bool)) -> bool !io
+  (if ok t (progn (print (cat "FAIL " name "\n")) nil)))
+
+;; Resolve a handle that a successful verb or allocation returned.
+(def- slot ((st rt/RtState) (h i64)) -> rt/TensorSlot !ffi
+  (cdr (rt/rt-tensor-get st h)))
+
+;; Read one float tensor element as f64.
+(def- at ((s rt/TensorSlot) (i i64)) -> f64 !ffi
+  (if (fx= (rt/tensorslot-dtype s) 0)
+    (ffi-read-f32 (rt/tensorslot-host-ptr s) (fx* i 4))
+    (ffi-read-f64 (rt/tensorslot-host-ptr s) (fx* i 8))))
+
+;; Write one float tensor element.
+(def- put! ((s rt/TensorSlot) (i i64) (v f64)) -> i64 !ffi
+  (progn
+    (if (fx= (rt/tensorslot-dtype s) 0)
+      (ffi-write-f32 (rt/tensorslot-host-ptr s) (fx* i 4) v)
+      (ffi-write-f64 (rt/tensorslot-host-ptr s) (fx* i 8) v))
+    0))
+
+;; Fill a tensor from a literal list.
+(def- fill-list ((s rt/TensorSlot) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0 (progn (put! s i (car xs)) (fill-list s (cdr xs) (fx+ i 1)))))
+
+;; Allocate a tensor and return its handle.
+(def- mk-empty ((st rt/RtState) (dt i64) (shape (list i64))) -> i64 !ffi
+  (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! st dt shape nil))))
+
+;; Allocate a tensor from literal values and return its handle.
+(def- mk ((st rt/RtState) (dt i64) (shape (list i64)) (xs (list f64))) -> i64 !ffi
+  (let ((h (mk-empty st dt shape)))
+    (fill-list (slot st h) xs 0)
+    h))
+
+;; Dispatch a verb that should succeed, reporting the contract error when it does not.
+(def- call ((st rt/RtState) (reg rt/VerbRegistry) (verb str) (args (list str))) -> i64 (!ffi !dyn !io)
+  (let ((r (rt/verb-dispatch reg st verb args)))
+    (if (eq (car r) 'err)
+      (progn
+        (print (cat "VERB-FAIL " verb " " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r)) "\n"))
+        -1)
+      (cdr r))))
+
+;; Dispatch a verb that should fail with one exact contract code.
+(def- err-is? ((st rt/RtState) (reg rt/VerbRegistry) (verb str) (args (list str))
+               (code str)) -> bool (!ffi !dyn)
+  (let ((r (rt/verb-dispatch reg st verb args)))
+    (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))
+
+;; Compare a whole tensor with expected values, rejecting a length mismatch too.
+(def- vals-ok? ((s rt/TensorSlot) (xs (list f64)) (i i64) (tol f64)) -> bool !ffi
+  (if (null xs)
+    (fx= i (rt/tensorslot-numel s))
+    (and (fx< i (rt/tensorslot-numel s)) (close? (at s i) (car xs) tol)
+         (vals-ok? s (cdr xs) (fx+ i 1) tol))))
+
+;; True when every remaining element is close to one value.
+(def- all-close? ((s rt/TensorSlot) (i i64) (v f64) (tol f64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel s))
+    t
+    (and (close? (at s i) v tol) (all-close? s (fx+ i 1) v tol))))
+
+;; True when two same-size tensors agree from i onward.
+(def- same? ((a rt/TensorSlot) (b rt/TensorSlot) (i i64) (tol f64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel a))
+    t
+    (and (close? (at a i) (at b i) tol) (same? a b (fx+ i 1) tol))))
+
+;; True when two tensors agree exactly on one half-open span.
+(def- same-span? ((a rt/TensorSlot) (b rt/TensorSlot) (i i64) (end i64)) -> bool !ffi
+  (if (fx>= i end) t (and (f64= (at a i) (at b i)) (same-span? a b (fx+ i 1) end))))
+
+;; Fill every element with one value.
+(def- fill-const ((s rt/TensorSlot) (i i64) (v f64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel s)) 0
+    (progn (put! s i v) (fill-const s (fx+ i 1) v))))
+
+;; Fill a deterministic pattern with no accidental spatial symmetry.
+(def- fill-pattern ((s rt/TensorSlot) (i i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel s))
+    0
+    (progn
+      (put! s i (f64+ (f64 (fx- (fxmod (fx* i 37) 17) 8)) (f64* 0.01 (f64 i))))
+      (fill-pattern s (fx+ i 1)))))
+
+;; Fill [1, 1, H, W] with 3y - 2x + 7, a plane bilinear and bicubic should reproduce.
+(def- fill-linear ((s rt/TensorSlot) (i i64) (w i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel s))
+    0
+    (progn
+      (put! s i (f64 (fx+ (fx- (fx* 3 (fx/ i w)) (fx* 2 (fxmod i w))) 7)))
+      (fill-linear s (fx+ i 1) w))))
+
+;; Fill a sine wave sampled at 16 kHz.
+(def- fill-sine ((s rt/TensorSlot) (i i64) (freq f64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel s))
+    0
+    (progn
+      (put! s i (mp/sin (f64/ (f64* (f64* 6.283185307179586 freq) (f64 i)) 16000.0)))
+      (fill-sine s (fx+ i 1) freq))))
+
+;; Fill a tensor with its flat index, which makes exact pooling blocks easy to state.
+(def- fill-index ((s rt/TensorSlot) (i i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel s)) 0
+    (progn (put! s i (f64 i)) (fill-index s (fx+ i 1)))))
+
+;; The mixed-sign 4x5 plane shared by the pooling cases.
+(def- x45 () -> (list f64)
+  (list 3.0 -1.0 4.0 1.0 5.0 -9.0 2.0 6.0 -5.0 3.0
+        5.0 8.0 -9.0 7.0 9.0 3.0 2.0 -3.0 8.0 4.0))
+
+;; Max pooling with padding, stride, dilation, ceil mode, batches, channels, and NaN.
+(def- test-max-pool ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((hx (mk st 1 (list 1 1 4 5) (x45)))
+         (padded (slot st (call st reg "CPU_MAX_POOL2D"
+                                (list (str hx) "2" "3" "2" "2" "1" "1" "1" "1" "0"))))
+         (dil (slot st (call st reg "CPU_MAX_POOL2D"
+                             (list (str hx) "2" "2" "1" "1" "0" "0" "2" "2" "0"))))
+         (h5 (mk st 1 (list 1 1 5 5)
+                 (list -6.0 -4.0 0.0 6.0 1.0 11.0 10.0 11.0 14.0 6.0 13.0 9.0 7.0
+                       7.0 9.0 13.0 19.0 14.0 24.0 23.0 24.0 27.0 19.0 26.0 22.0)))
+         (ceil (slot st (call st reg "CPU_MAX_POOL2D"
+                              (list (str h5) "2" "2" "2" "2" "0" "0" "1" "1" "1"))))
+         (floor (slot st (call st reg "CPU_MAX_POOL2D"
+                               (list (str h5) "2" "2" "2" "2" "0" "0" "1" "1" "0"))))
+         (hbc (mk st 0 (list 2 2 2 2)
+                  (list 1.0 9.0 3.0 4.0 -5.0 -2.0 -8.0 -3.0 10.0 0.0 0.0 1.0 4.0 4.0 12.0 2.0)))
+         (bc (slot st (call st reg "CPU_MAX_POOL2D"
+                            (list (str hbc) "2" "2" "2" "2" "0" "0" "1" "1" "0"))))
+         (hn (mk st 1 (list 1 1 2 2) (list 1.0 (f64 "nan") 3.0 4.0)))
+         (nan (slot st (call st reg "CPU_MAX_POOL2D"
+                             (list (str hn) "2" "2" "1" "1" "0" "0" "1" "1" "0")))))
+    (and (check "max padded shape" (equal (rt/tensorslot-shape padded) (list 1 1 3 3)))
+         (check "max padded stride odd dims"
+                (vals-ok? padded (list 3.0 4.0 5.0 8.0 8.0 9.0 3.0 8.0 8.0) 0 0.0))
+         (check "max dilation"
+                (vals-ok? dil (list 5.0 8.0 9.0 6.0 8.0 6.0) 0 0.0))
+         (check "max ceil shape" (equal (rt/tensorslot-shape ceil) (list 1 1 3 3)))
+         (check "max ceil values"
+                (vals-ok? ceil (list 11.0 14.0 6.0 19.0 24.0 23.0 27.0 26.0 22.0) 0 0.0))
+         (check "max floor values" (vals-ok? floor (list 11.0 14.0 19.0 24.0) 0 0.0))
+         (check "max batch channels f32"
+                (and (fx= (rt/tensorslot-dtype bc) 0)
+                     (vals-ok? bc (list 9.0 -2.0 10.0 12.0) 0 0.0)))
+         (check "max propagates nan" (not (f64= (at nan 0) (at nan 0)))))))
+
+;; Average pooling divisors, including the ceil window that extends past the padded edge.
+(def- test-avg-pool ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((hx (mk st 1 (list 1 1 4 5) (x45)))
+         (plain (slot st (call st reg "CPU_AVG_POOL2D"
+                               (list (str hx) "2" "3" "2" "2" "1" "1" "0" "0"))))
+         (cip (slot st (call st reg "CPU_AVG_POOL2D"
+                             (list (str hx) "2" "3" "2" "2" "1" "1" "0" "1"))))
+         (h5 (mk st 1 (list 1 1 5 1) (list 10.0 20.0 30.0 40.0 50.0)))
+         (ceil (slot st (call st reg "CPU_AVG_POOL2D"
+                              (list (str h5) "2" "1" "2" "1" "0" "0" "1" "1"))))
+         (hbig (mk st 0 (list 1 1 2 2) (list 100000000.0 1.0 -100000000.0 1.0)))
+         (big (slot st (call st reg "CPU_AVG_POOL2D"
+                             (list (str hbig) "2" "2" "1" "1" "0" "0" "0" "0")))))
+    (and (check "avg padded divisor"
+                (vals-ok? plain (list 1.0 1.3333333333333333 3.0 1.5 1.5 3.5 2.5
+                                      2.3333333333333335 6.0) 0 1.0e-12))
+         (check "avg count include pad"
+                (vals-ok? cip (list 0.3333333333333333 0.6666666666666666 1.0 1.0 1.5
+                                    2.3333333333333335 0.8333333333333334
+                                    1.1666666666666667 2.0) 0 1.0e-12))
+         (check "avg ceil clipped divisor"
+                (vals-ok? ceil (list 15.0 35.0 50.0) 0 0.0))
+         (check "avg accumulates in f64" (f64= (at big 0) 0.5)))))
+
+;; Adaptive cells for exact blocks, an odd overlapping split, and upsampling.
+(def- test-adaptive ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((h46 (mk-empty st 1 (list 1 1 4 6)))
+         (z46 (fill-index (slot st h46) 0))
+         (exact (slot st (call st reg "CPU_ADAPTIVE_AVG_POOL2D" (list (str h46) "2" "3"))))
+         (h5 (mk st 1 (list 1 1 5 5)
+                 (list -5.0 2.5 -1.0 6.5 3.0 -0.5 7.0 3.5 0.0 7.5 4.0 0.5 8.0 4.5
+                       12.0 8.5 5.0 12.5 9.0 5.5 13.0 9.5 6.0 13.5 10.0)))
+         (odd (slot st (call st reg "CPU_ADAPTIVE_AVG_POOL2D" (list (str h5) "3" "2"))))
+         (h2 (mk st 1 (list 1 1 2 2) (list 1.0 2.0 3.0 7.0)))
+         (up (slot st (call st reg "CPU_ADAPTIVE_AVG_POOL2D" (list (str h2) "4" "3")))))
+    (and (check "adaptive exact blocks"
+                (vals-ok? exact (list 3.5 5.5 7.5 15.5 17.5 19.5) 0 0.0))
+         (check "adaptive odd overlap"
+                (and (equal (rt/tensorslot-shape odd) (list 1 1 3 2))
+                     (vals-ok? odd (list 1.0833333333333333 3.25 5.388888888888889
+                                         6.944444444444445 9.083333333333334
+                                         9.416666666666666) 0 1.0e-12)))
+         (check "adaptive upsample"
+                (vals-ok? up (list 1.0 1.5 2.0 1.0 1.5 2.0 3.0 5.0 7.0 3.0 5.0 7.0)
+                          0 0.0)))))
+
+;; Sequential sum over a tensor span, for GroupNorm statistics in the test itself.
+(def- span-sum ((s rt/TensorSlot) (i i64) (end i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i end) acc (span-sum s (fx+ i 1) end (f64+ acc (at s i)))))
+
+;; Squared-deviation sum over a tensor span.
+(def- span-var-sum ((s rt/TensorSlot) (i i64) (end i64) (mean f64) (acc f64)) -> f64 !ffi
+  (if (fx>= i end)
+    acc
+    (let ((d (f64- (at s i) mean)))
+      (span-var-sum s (fx+ i 1) end mean (f64+ acc (f64* d d))))))
+
+;; True when every group has zero mean and unit population variance.
+(def- groups-unit? ((s rt/TensorSlot) (k i64) (total i64) (n i64)) -> bool !ffi
+  (if (fx>= k total)
+    t
+    (let* ((base (fx* k n))
+           (mean (f64/ (span-sum s base (fx+ base n) 0.0) (f64 n)))
+           (var (f64/ (span-var-sum s base (fx+ base n) mean 0.0) (f64 n))))
+      (and (close? mean 0.0 1.0e-12) (close? var 1.0 1.0e-12)
+           (groups-unit? s (fx+ k 1) total n)))))
+
+;; GroupNorm known values, affine and omitted affine tensors, constants, and statistics.
+(def- test-groupnorm ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((hx (mk st 1 (list 1 2 2) (list 1.0 3.0 10.0 20.0)))
+         (hw (mk st 1 (list 2) (list 2.0 -1.0)))
+         (hb (mk st 1 (list 2) (list 0.5 3.0)))
+         (plain (slot st (call st reg "CPU_GROUPNORM" (list (str hx) "1" "0" "0" "0"))))
+         (affine (slot st (call st reg "CPU_GROUPNORM"
+                                (list (str hx) "1" "0" (str hw) (str hb)))))
+         (wonly (slot st (call st reg "CPU_GROUPNORM" (list (str hx) "1" "0" (str hw) "0"))))
+         (hc (mk st 1 (list 1 2 2) (list 5.0 5.0 -3.0 -3.0)))
+         (hcb (mk st 1 (list 2) (list 1.5 -2.0)))
+         (const (slot st (call st reg "CPU_GROUPNORM"
+                               (list (str hc) "2" "0.001" "0" (str hcb)))))
+         (hp (mk-empty st 1 (list 2 4 2 3)))
+         (zp (fill-pattern (slot st hp) 0))
+         (big (slot st (call st reg "CPU_GROUPNORM" (list (str hp) "2" "0" "0" "0"))))
+         (h32 (mk st 0 (list 1 2 2) (list 1.0 3.0 10.0 20.0)))
+         (f32o (slot st (call st reg "CPU_GROUPNORM" (list (str h32) "1" "0" "0" "0")))))
+    (and (check "groupnorm known values"
+                (vals-ok? plain (list -1.0090091909944687 -0.7399400733959437
+                                      0.20180183819889375 1.5471474261915186) 0 1.0e-12))
+         (check "groupnorm affine"
+                (vals-ok? affine (list -1.5180183819889375 -0.9798801467918874
+                                       2.798198161801106 1.4528525738084814) 0 1.0e-12))
+         (check "groupnorm weight only"
+                (vals-ok? wonly (list -2.0180183819889374 -1.4798801467918874
+                                      -0.20180183819889375 -1.5471474261915186) 0 1.0e-12))
+         (check "groupnorm constant gives bias"
+                (vals-ok? const (list 1.5 1.5 -2.0 -2.0) 0 0.0))
+         (check "groupnorm unit statistics"
+                (and (equal (rt/tensorslot-shape big) (list 2 4 2 3))
+                     (groups-unit? big 0 4 12)))
+         (check "groupnorm f32"
+                (and (fx= (rt/tensorslot-dtype f32o) 0)
+                     (vals-ok? f32o (list -1.0090091909944687 -0.7399400733959437
+                                          0.20180183819889375 1.5471474261915186)
+                               0 2.0e-6))))))
+
+;; A bilinear aligned resize of a plane must equal the plane at half-integer coordinates.
+(def- bilinear-linear? ((s rt/TensorSlot) (i i64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel s))
+    t
+    (let* ((sy (f64* 0.5 (f64 (fx/ i 9))))
+           (sx (f64* 0.5 (f64 (fxmod i 9))))
+           (want (f64+ (f64- (f64* 3.0 sy) (f64* 2.0 sx)) 7.0)))
+      (and (close? (at s i) want 1.0e-12) (bilinear-linear? s (fx+ i 1))))))
+
+;; Bicubic reproduces a plane where all four taps lie inside, unlike at a clamped border.
+(def- bicubic-linear? ((s rt/TensorSlot) (i i64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel s))
+    t
+    (let* ((oy (fx/ i 11))
+           (ox (fxmod i 11))
+           (inside (and (fx>= oy 2) (fx<= oy 5) (fx>= ox 2) (fx<= ox 8)))
+           (want (f64+ (f64- (f64* 1.5 (f64 oy)) (f64 ox)) 7.0)))
+      (and (or (not inside) (close? (at s i) want 1.0e-12))
+           (bicubic-linear? s (fx+ i 1))))))
+
+;; Nearest, bilinear in both coordinate modes, bicubic overshoot, constants, and identity.
+(def- test-interpolate ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((h2 (mk st 1 (list 1 1 2 2) (list 1.0 2.0 3.0 7.0)))
+         (near (slot st (call st reg "CPU_INTERPOLATE_2D"
+                              (list (str h2) "4" "4" "nearest" "0"))))
+         (a1 (slot st (call st reg "CPU_INTERPOLATE_2D"
+                            (list (str h2) "3" "3" "bilinear" "1"))))
+         (a0 (slot st (call st reg "CPU_INTERPOLATE_2D"
+                            (list (str h2) "4" "4" "bilinear" "0"))))
+         (h4 (mk-empty st 1 (list 1 1 4 4)))
+         (z4 (fill-pattern (slot st h4) 0))
+         (down (slot st (call st reg "CPU_INTERPOLATE_2D"
+                              (list (str h4) "2" "2" "nearest" "0"))))
+         (hs (mk st 1 (list 1 1 1 4) (list 0.0 0.0 1.0 1.0)))
+         (step (slot st (call st reg "CPU_INTERPOLATE_2D"
+                              (list (str hs) "1" "7" "bicubic" "1"))))
+         (step0 (slot st (call st reg "CPU_INTERPOLATE_2D"
+                               (list (str hs) "1" "7" "bicubic" "0"))))
+         (hlin (mk-empty st 1 (list 1 1 4 5)))
+         (zlin (fill-linear (slot st hlin) 0 5))
+         (lin (slot st (call st reg "CPU_INTERPOLATE_2D"
+                             (list (str hlin) "7" "9" "bilinear" "1"))))
+         (h56 (mk-empty st 1 (list 1 1 5 6)))
+         (z56 (fill-linear (slot st h56) 0 6))
+         (blin (slot st (call st reg "CPU_INTERPOLATE_2D"
+                              (list (str h56) "9" "11" "bicubic" "1"))))
+         (hc (mk-empty st 1 (list 2 3 4 5)))
+         (zc (fill-const (slot st hc) 0 -3.7))
+         (cn (slot st (call st reg "CPU_INTERPOLATE_2D"
+                            (list (str hc) "7" "9" "nearest" "0"))))
+         (cb (slot st (call st reg "CPU_INTERPOLATE_2D"
+                            (list (str hc) "7" "9" "bilinear" "0"))))
+         (cc (slot st (call st reg "CPU_INTERPOLATE_2D"
+                            (list (str hc) "7" "9" "bicubic" "0"))))
+         (hi (mk-empty st 1 (list 1 2 4 5)))
+         (zi (fill-pattern (slot st hi) 0))
+         (ident (slot st (call st reg "CPU_INTERPOLATE_2D"
+                               (list (str hi) "4" "5" "bicubic" "0"))))
+         (ident1 (slot st (call st reg "CPU_INTERPOLATE_2D"
+                                (list (str hi) "4" "5" "bilinear" "1")))))
+    (and (check "nearest upsample"
+                (vals-ok? near (list 1.0 1.0 2.0 2.0 1.0 1.0 2.0 2.0 3.0 3.0 7.0 7.0
+                                     3.0 3.0 7.0 7.0) 0 0.0))
+         (check "bilinear align corners"
+                (vals-ok? a1 (list 1.0 1.5 2.0 2.0 3.25 4.5 3.0 5.0 7.0) 0 0.0))
+         (check "bilinear pixel centers"
+                (vals-ok? a0 (list 1.0 1.25 1.75 2.0 1.5 1.9375 2.8125 3.25 2.5 3.3125
+                                   4.9375 5.75 3.0 4.0 6.0 7.0) 0 1.0e-12))
+         (check "nearest downsample picks even taps"
+                (and (f64= (at down 0) (at (slot st h4) 0))
+                     (f64= (at down 1) (at (slot st h4) 2))
+                     (f64= (at down 2) (at (slot st h4) 8))
+                     (f64= (at down 3) (at (slot st h4) 10))))
+         (check "bicubic overshoot aligned"
+                (vals-ok? step (list 0.0 -0.09375 0.0 0.5 1.0 1.09375 1.0) 0 1.0e-12))
+         (check "bicubic overshoot pixel centers"
+                (vals-ok? step0 (list 0.0 -0.06149781341107996 -0.04619169096209941 0.5
+                                      1.046191690962101 1.06149781341108 1.0) 0 1.0e-12))
+         (check "bilinear preserves a plane" (bilinear-linear? lin 0))
+         (check "bicubic preserves a plane inside" (bicubic-linear? blin 0))
+         (check "interpolation preserves constants"
+                (and (equal (rt/tensorslot-shape cc) (list 2 3 7 9))
+                     (all-close? cn 0 -3.7 0.0) (all-close? cb 0 -3.7 0.0)
+                     (all-close? cc 0 -3.7 1.0e-12)))
+         (check "identity resize is exact"
+                (and (same? (slot st hi) ident 0 0.0)
+                     (same? (slot st hi) ident1 0 0.0))))))
+
+;; True when every interleaved pair keeps its squared norm.
+(def- pairs-norm? ((a rt/TensorSlot) (b rt/TensorSlot) (i i64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel a))
+    t
+    (let* ((na (f64+ (f64* (at a i) (at a i)) (f64* (at a (fx+ i 1)) (at a (fx+ i 1)))))
+           (nb (f64+ (f64* (at b i) (at b i)) (f64* (at b (fx+ i 1)) (at b (fx+ i 1))))))
+      (and (close? na nb 1.0e-10) (pairs-norm? a b (fx+ i 2))))))
+
+;; Axial RoPE known angles, axis separation, norms, and an exact inverse round trip.
+(def- test-rope ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((hk (mk-empty st 1 (list 1 2 1 8)))
+         (sk (slot st hk))
+         (z1 (put! sk 8 1.0))
+         (z2 (put! sk 10 1.0))
+         (known (slot st (call st reg "CPU_ROPE_2D" (list (str hk) "10000" "0"))))
+         (hp (mk-empty st 1 (list 2 3 4 8)))
+         (zp (fill-pattern (slot st hp) 0))
+         (hr (call st reg "CPU_ROPE_2D" (list (str hp) "10000" "0")))
+         (rot (slot st hr))
+         (back (slot st (call st reg "CPU_ROPE_2D" (list (str hr) "10000" "1"))))
+         (h32 (mk-empty st 0 (list 1 3 4 8)))
+         (z32 (fill-pattern (slot st h32) 0))
+         (hr32 (call st reg "CPU_ROPE_2D" (list (str h32) "10000" "0")))
+         (back32 (slot st (call st reg "CPU_ROPE_2D" (list (str hr32) "10000" "1")))))
+    (and (check "rope known angles"
+                (and (close? (at known 8) 0.5403023058681398 1.0e-12)
+                     (close? (at known 9) 0.8414709848078965 1.0e-12)
+                     (close? (at known 10) 0.9999500004166653 1.0e-12)
+                     (close? (at known 11) 0.009999833334166664 1.0e-12)))
+         (check "rope preserves pair norms" (pairs-norm? (slot st hp) rot 0))
+         (check "rope inverse round trip" (same? (slot st hp) back 0 1.0e-12))
+         (check "rope origin and axes"
+                (and (same-span? (slot st hp) rot 0 8)
+                     (same-span? (slot st hp) rot 8 12)
+                     (same-span? (slot st hp) rot 36 40)))
+         (check "rope f32 inverse"
+                (and (fx= (rt/tensorslot-dtype back32) 0)
+                     (same? (slot st h32) back32 0 1.0e-5))))))
+
+;; True when no remaining filterbank entry is negative.
+(def- nonneg? ((s rt/TensorSlot) (i i64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel s)) t
+    (and (not (f64< (at s i) 0.0)) (nonneg? s (fx+ i 1)))))
+
+;; Sum one frequency column over every mel row.
+(def- col-sum ((s rt/TensorSlot) (m i64) (n-mels i64) (bins i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx>= m n-mels) acc
+    (col-sum s (fx+ m 1) n-mels bins k (f64+ acc (at s (fx+ (fx* m bins) k))))))
+
+;; Interior bins lie between two centers, so unnormalized triangles must sum to one.
+(def- partition? ((s rt/TensorSlot) (k i64) (end i64)) -> bool !ffi
+  (if (fx>= k end) t
+    (and (close? (col-sum s 0 80 201 k 0.0) 1.0 1.0e-12) (partition? s (fx+ k 1) end))))
+
+;; Largest entry in one mel row.
+(def- row-max ((s rt/TensorSlot) (i i64) (end i64) (best f64)) -> f64 !ffi
+  (if (fx>= i end) best
+    (row-max s (fx+ i 1) end (if (f64> (at s i) best) (at s i) best))))
+
+;; True when every mel row has some live bin.
+(def- rows-live? ((s rt/TensorSlot) (m i64) (n-mels i64) (bins i64)) -> bool !ffi
+  (if (fx>= m n-mels)
+    t
+    (and (f64> (row-max s (fx* m bins) (fx* (fx+ m 1) bins) 0.0) 0.0)
+         (rows-live? s (fx+ m 1) n-mels bins))))
+
+;; Slaney and HTK filterbanks at known entries, plus their global shape properties.
+(def- test-filterbank ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((sl (slot st (call st reg "CPU_MEL_FILTERBANK"
+                            (list "f64" "400" "80" "16000" "0" "0" "slaney" "none"))))
+         (ht (slot st (call st reg "CPU_MEL_FILTERBANK"
+                            (list "f64" "512" "40" "16000" "20" "8000" "htk" "slaney"))))
+         (f32o (slot st (call st reg "CPU_MEL_FILTERBANK"
+                              (list "f32" "400" "80" "16000" "0" "8000" "slaney" "slaney")))))
+    (and (check "mel shape" (equal (rt/tensorslot-shape sl) (list 80 201)))
+         (check "mel slaney entries"
+                (and (close? (at sl 1) 0.9258633651090337 1.0e-12)
+                     (close? (at sl 2020) 0.7413663489096648 1.0e-12)
+                     (close? (at sl 16078) 0.13271101524709608 1.0e-12)))
+         (check "mel non-negative and live"
+                (and (nonneg? sl 0) (rows-live? sl 0 80 201)))
+         (check "mel partition of unity" (partition? sl 10 101))
+         (check "mel htk normalized entries"
+                (and (equal (rt/tensorslot-shape ht) (list 40 257))
+                     (close? (at ht 2) 0.020245545207711088 1.0e-12)
+                     (close? (at ht 5198) 0.003544749332391651 1.0e-12)
+                     (nonneg? ht 0) (rows-live? ht 0 40 257)))
+         (check "mel f32"
+                (and (fx= (rt/tensorslot-dtype f32o) 0)
+                     (close? (at f32o 1) 0.024862593984176087 1.0e-9))))))
+
+;; Mel row with the largest value in one spectrogram frame.
+(def- peak-row ((s rt/TensorSlot) (m i64) (n-mels i64) (frames i64) (frame i64)
+                (best f64) (bi i64)) -> i64 !ffi
+  (if (fx>= m n-mels)
+    bi
+    (let ((v (at s (fx+ (fx* m frames) frame))))
+      (if (f64> v best)
+        (peak-row s (fx+ m 1) n-mels frames frame v m)
+        (peak-row s (fx+ m 1) n-mels frames frame best bi)))))
+
+;; Complete small log-mel frames, silence, centering, and pure-sine peak placement.
+(def- test-log-mel ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((hw (mk st 1 (list 16)
+                 (list 0.3 1.267983108653334 -0.04652908922268162 -0.8171073559847304
+                       0.4853534944482215 0.6736430616593475 -0.921092802255916
+                       -0.9008038144376307 0.5596733821180699 0.1277130482303696
+                       -1.1574905781386404 -0.2411988868077246 1.0260425951745034
+                       0.0319184059660369 -0.7391286821907883 0.6471094400172781)))
+         (one (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                             (list (str hw) "16" "16" "4" "0" "16000" "0" "8000"
+                                   "1e-10" "slaney" "none" "ln"))))
+         (cen (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                             (list (str hw) "16" "8" "4" "1" "16000" "0" "8000"
+                                   "1e-10" "htk" "slaney" "log10"))))
+         (hz (mk-empty st 1 (list 256)))
+         (sil (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                             (list (str hz) "64" "32" "8" "0" "16000" "0" "0"
+                                   "1e-10" "slaney" "slaney" "log10"))))
+         (ho (mk-empty st 1 (list 100)))
+         (odd (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                             (list (str ho) "15" "10" "4" "1" "16000" "0" "0"
+                                   "1e-10" "slaney" "none" "ln"))))
+         (h1 (mk-empty st 1 (list 4096)))
+         (z1 (fill-sine (slot st h1) 0 1000.0))
+         (s1 (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                            (list (str h1) "512" "128" "40" "1" "16000" "0" "8000"
+                                  "1e-10" "slaney" "slaney" "log10"))))
+         (h4 (mk-empty st 1 (list 4096)))
+         (z4 (fill-sine (slot st h4) 0 4000.0))
+         (s4 (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                            (list (str h4) "512" "128" "40" "1" "16000" "0" "8000"
+                                  "1e-10" "slaney" "slaney" "log10")))))
+    (and (check "log-mel known frame"
+                (vals-ok? one (list -0.6792362908989149 -0.008461916430051966
+                                    1.1524520234682585 2.9672569578369368) 0 1.0e-9))
+         (check "log-mel centered reflection"
+                (and (equal (rt/tensorslot-shape cen) (list 4 3))
+                     (vals-ok? cen (list -2.6574814388873627 -3.194764855268408
+                                         -4.814238860466842 -2.319408916120665
+                                         -2.940512951940908 -3.7311227850400623
+                                         -2.3361441743185316 -2.5333091467236684
+                                         -2.719335182551003 -2.4149173458510855
+                                         -2.180851261109166 -2.3027274997853886)
+                               0 1.0e-9)))
+         (check "log-mel silence is the floor"
+                (and (equal (rt/tensorslot-shape sil) (list 8 7))
+                     (all-close? sil 0 -10.0 1.0e-12)))
+         (check "log-mel odd centered frames"
+                (equal (rt/tensorslot-shape odd) (list 4 10)))
+         (check "log-mel 1 kHz peak"
+                (and (equal (rt/tensorslot-shape s1) (list 40 33))
+                     (fx= (peak-row s1 0 40 33 16 -1000.0 -1) 13)
+                     (f64> (at s1 (fx+ (fx* 13 33) 16)) 2.0)
+                     (f64> (f64- (at s1 (fx+ (fx* 13 33) 16)) (at s1 16)) 5.0)))
+         (check "log-mel 4 kHz peak"
+                (fx= (peak-row s4 0 40 33 16 -1000.0 -1) 31)))))
+
+;; Error paths for every verb, each pinned to its contract code.
+(def- test-errors ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* (         (hfull (mk-empty st 1 (list 1 2 4 5)))
+         (h3 (mk-empty st 1 (list 1 2 3)))
+         (hi32 (mk-empty st 2 (list 1 1 2 2)))
+         (hbad-w (mk-empty st 1 (list 3)))
+         (hrope (mk-empty st 1 (list 1 2 2 6)))
+         (hrope-ok (mk-empty st 1 (list 1 2 2 8)))
+         (hw2 (mk-empty st 1 (list 2 128)))
+         (hshort (mk-empty st 1 (list 32))))
+    (and (check "err arity"
+                (err-is? st reg "CPU_MAX_POOL2D" (list (str hfull) "2") "ERR_INVALID_ARG"))
+         (check "err extra args"
+                (err-is? st reg "CPU_ROPE_2D" (list (str hfull) "10000" "0" "x")
+                         "ERR_INVALID_ARG"))
+         (check "err handle"
+                (err-is? st reg "CPU_MAX_POOL2D"
+                         (list "9999" "2" "2" "1" "1" "0" "0" "1" "1" "0") "ERR_NOT_FOUND"))
+         (check "err ndim"
+                (err-is? st reg "CPU_MAX_POOL2D"
+                         (list (str h3) "2" "2" "1" "1" "0" "0" "1" "1" "0") "ERR_SHAPE"))
+         (check "err dtype"
+                (err-is? st reg "CPU_MAX_POOL2D"
+                         (list (str hi32) "2" "2" "1" "1" "0" "0" "1" "1" "0") "ERR_DTYPE"))
+         (check "err stride zero"
+                (err-is? st reg "CPU_MAX_POOL2D"
+                         (list (str hfull) "2" "2" "0" "1" "0" "0" "1" "1" "0")
+                         "ERR_INVALID_ARG"))
+         (check "err padding span"
+                (err-is? st reg "CPU_AVG_POOL2D"
+                         (list (str hfull) "2" "2" "1" "1" "2" "0" "0" "0")
+                         "ERR_INVALID_ARG"))
+         (check "err flag"
+                (err-is? st reg "CPU_AVG_POOL2D"
+                         (list (str hfull) "2" "2" "1" "1" "0" "0" "0" "2")
+                         "ERR_INVALID_ARG"))
+         (check "err window too large"
+                (err-is? st reg "CPU_MAX_POOL2D"
+                         (list (str hfull) "10" "2" "1" "1" "0" "0" "1" "1" "0") "ERR_SHAPE"))
+         (check "err adaptive size"
+                (err-is? st reg "CPU_ADAPTIVE_AVG_POOL2D" (list (str hfull) "0" "2")
+                         "ERR_INVALID_ARG"))
+         (check "err groups"
+                (err-is? st reg "CPU_GROUPNORM" (list (str hfull) "3" "0.001" "0" "0")
+                         "ERR_INVALID_ARG"))
+         (check "err groups zero"
+                (err-is? st reg "CPU_GROUPNORM" (list (str hfull) "0" "0.001" "0" "0")
+                         "ERR_INVALID_ARG"))
+         (check "err eps"
+                (err-is? st reg "CPU_GROUPNORM" (list (str hfull) "2" "-1" "0" "0")
+                         "ERR_INVALID_ARG"))
+         (check "err malformed eps"
+                (err-is? st reg "CPU_GROUPNORM" (list (str hfull) "2" "1.2.3" "0" "0")
+                         "ERR_INVALID_ARG"))
+         (check "err affine shape"
+                (err-is? st reg "CPU_GROUPNORM"
+                         (list (str hfull) "2" "0.001" (str hbad-w) "0") "ERR_SHAPE"))
+         (check "err affine handle"
+                (err-is? st reg "CPU_GROUPNORM" (list (str hfull) "2" "0.001" "9999" "0")
+                         "ERR_NOT_FOUND"))
+         (check "err interp mode"
+                (err-is? st reg "CPU_INTERPOLATE_2D"
+                         (list (str hfull) "8" "8" "lanczos" "0") "ERR_INVALID_ARG"))
+         (check "err interp align"
+                (err-is? st reg "CPU_INTERPOLATE_2D"
+                         (list (str hfull) "8" "8" "bilinear" "2") "ERR_INVALID_ARG"))
+         (check "err interp size"
+                (err-is? st reg "CPU_INTERPOLATE_2D"
+                         (list (str hfull) "0" "8" "bilinear" "0") "ERR_INVALID_ARG"))
+         (check "err rope dim"
+                (err-is? st reg "CPU_ROPE_2D" (list (str hrope) "10000" "0") "ERR_SHAPE"))
+         (check "err rope theta"
+                (err-is? st reg "CPU_ROPE_2D" (list (str hrope-ok) "0" "0") "ERR_INVALID_ARG"))
+         (check "err mel dtype"
+                (err-is? st reg "CPU_MEL_FILTERBANK"
+                         (list "i32" "400" "80" "16000" "0" "0" "slaney" "none") "ERR_DTYPE"))
+         (check "err mel nyquist"
+                (err-is? st reg "CPU_MEL_FILTERBANK"
+                         (list "f32" "400" "80" "16000" "0" "9000" "slaney" "none")
+                         "ERR_INVALID_ARG"))
+         (check "err mel scale"
+                (err-is? st reg "CPU_MEL_FILTERBANK"
+                         (list "f32" "400" "80" "16000" "0" "0" "bark" "none")
+                         "ERR_INVALID_ARG"))
+         (check "err mel size"
+                (err-is? st reg "CPU_MEL_FILTERBANK"
+                         (list "f32" "1" "80" "16000" "0" "0" "slaney" "none")
+                         "ERR_INVALID_ARG"))
+         (check "err waveform ndim"
+                (err-is? st reg "CPU_LOG_MEL_SPEC"
+                         (list (str hw2) "64" "32" "8" "0" "16000" "0" "0" "1e-10"
+                               "slaney" "none" "ln") "ERR_SHAPE"))
+         (check "err waveform short"
+                (err-is? st reg "CPU_LOG_MEL_SPEC"
+                         (list (str hshort) "64" "32" "8" "0" "16000" "0" "0" "1e-10"
+                               "slaney" "none" "ln") "ERR_SHAPE"))
+         (check "err hop"
+                (err-is? st reg "CPU_LOG_MEL_SPEC"
+                         (list (str hshort) "16" "0" "8" "1" "16000" "0" "0" "1e-10"
+                               "slaney" "none" "ln") "ERR_INVALID_ARG"))
+         (check "err log floor"
+                (err-is? st reg "CPU_LOG_MEL_SPEC"
+                         (list (str hshort) "16" "8" "8" "1" "16000" "0" "0" "0"
+                               "slaney" "none" "ln") "ERR_INVALID_ARG"))
+         (check "err log base"
+                (err-is? st reg "CPU_LOG_MEL_SPEC"
+                         (list (str hshort) "16" "8" "8" "1" "16000" "0" "0" "1e-10"
+                               "slaney" "none" "log2") "ERR_INVALID_ARG")))))
+
+;; Every scalar verb shares the contract parser, a huge output shape fails in
+;; the allocator rather than in stride arithmetic, and a poisoned session
+;; refuses the whole family with the exact code.
+(def- bad-eps ((st rt/RtState) (reg rt/VerbRegistry) (h i64) (toks (list str))) -> bool (!ffi !dyn !io)
+  (if (null toks)
+    t
+    (and (check (cat "err eps " (car toks))
+                (err-is? st reg "CPU_GROUPNORM"
+                         (list (str h) "2" (car toks) "0" "0") "ERR_INVALID_ARG"))
+         (bad-eps st reg h (cdr toks)))))
+
+;; The hostile-input suite described above.
+(def- test-hostile ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((h (mk-empty st 1 (list 1 2 2 2)))
+         (hr (mk-empty st 1 (list 1 2 2 8)))
+         (st2 (rt/rt-state-new 1))
+         (_p (rt/rt-set-poisoned! st2))
+         (out (and (bad-eps st reg h
+                            (list "garbage" "1junk" "nan" "inf" "-inf" "1e999" "" "0x"))
+                   (check "err rope garbage theta"
+                          (err-is? st reg "CPU_ROPE_2D" (list (str hr) "garbage" "0")
+                                   "ERR_INVALID_ARG"))
+                   (check "err mel junk sample rate"
+                          (err-is? st reg "CPU_MEL_FILTERBANK"
+                                   (list "f32" "400" "80" "16000junk" "0" "0" "slaney" "none")
+                                   "ERR_INVALID_ARG"))
+                   ;; The contract accepts hex floats, so this module does too:
+                   ;; 0x1.8p3 is exactly 12.
+                   (check "hex theta accepted"
+                          (fx> (call st reg "CPU_ROPE_2D" (list (str hr) "0x1.8p3" "0")) 0))
+                   (check "err interpolation past cap"
+                          (err-is? st reg "CPU_INTERPOLATE_2D"
+                                   (list (str h) "1152921504606846975" "2" "bilinear" "0")
+                                   "ERR_INVALID_ARG"))
+                   (check "err log-mel hop past cap"
+                          (err-is? st reg "CPU_LOG_MEL_SPEC"
+                                   (list (str (mk-empty st 1 (list 32))) "16"
+                                         "1152921504606846975" "8" "1" "16000" "0" "0"
+                                         "1e-10" "slaney" "none" "ln")
+                                   "ERR_INVALID_ARG"))
+                   (check "poisoned vision verb"
+                          (err-is? st2 reg "CPU_MAX_POOL2D" (list "1") "ERR_SESSION_POISONED"))
+                   (check "poisoned filterbank"
+                          (err-is? st2 reg "CPU_MEL_FILTERBANK"
+                                   (list "f32" "400" "80" "16000" "0" "0" "slaney" "none")
+                                   "ERR_SESSION_POISONED")))))
+    (rt/rt-state-destroy! st2)
+    out))
+
+;; True when every element is exactly zero, which a NaN can't satisfy.
+(def- all-zero? ((s rt/TensorSlot) (i i64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel s)) t (and (f64= (at s i) 0.0) (all-zero? s (fx+ i 1)))))
+
+;; True when no element is NaN.
+(def- no-nan? ((s rt/TensorSlot) (i i64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel s)) t (and (not (nan? (at s i))) (no-nan? s (fx+ i 1)))))
+
+;; Regressions from review: unequal dilation, infinite pixels at identity
+;; size and under real interpolation, mel bands whose edges round together
+;; or stay subnormal, a comparator that can't accept NaN, and the session
+;; gates every CPU module shares.
+(def- test-regressions ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((hi (mk-empty st 1 (list 1 1 4 6)))
+         (zi (fill-index (slot st hi) 0))
+         ;; dh=2 and dw=3, with flat-index values, so swapping the dilations
+         ;; in either the wire parsing or the scan changes the answer.
+         (dil (slot st (call st reg "CPU_MAX_POOL2D"
+                             (list (str hi) "2" "2" "1" "1" "0" "0" "2" "3" "0"))))
+         (hp (mk st 1 (list 1 1 2 3)
+                 (list (f64 "inf") 1.0 2.0 3.0 4.0 (f64 "-inf"))))
+         (ident0 (slot st (call st reg "CPU_INTERPOLATE_2D"
+                                (list (str hp) "2" "3" "bilinear" "0"))))
+         (ident1 (slot st (call st reg "CPU_INTERPOLATE_2D"
+                                (list (str hp) "2" "3" "bilinear" "1"))))
+         ;; Every tap of a 1x1 +Inf image is +Inf, and interpolating equal
+         ;; infinities must stay +Inf rather than becoming Inf - Inf.
+         (hinf1 (mk st 1 (list 1 1 1 1) (list (f64 "inf"))))
+         (inf-up (slot st (call st reg "CPU_INTERPOLATE_2D"
+                                (list (str hinf1) "2" "2" "bilinear" "0"))))
+         ;; A row that reaches -Inf stays -Inf from the first interior
+         ;; sample on: no 0 * Inf and no -Inf - -Inf anywhere along it.
+         (hninf (mk st 1 (list 1 1 1 3) (list 0.0 (f64 "-inf") (f64 "-inf"))))
+         (ninf-row (slot st (call st reg "CPU_INTERPOLATE_2D"
+                                  (list (str hninf) "1" "6" "bilinear" "0"))))
+         ;; Bicubic at the same size gives the off-center taps zero weight,
+         ;; so the +Inf pixel can't turn its finite neighbours into NaN.
+         (hcub (mk st 1 (list 1 1 1 4) (list (f64 "inf") 1.0 2.0 3.0)))
+         (cub (slot st (call st reg "CPU_INTERPOLATE_2D"
+                             (list (str hcub) "1" "4" "bicubic" "0"))))
+         ;; 4,096 mels over a tenth of a microhertz: neighbouring edges round
+         ;; to the same f64, and Slaney normalization must not make NaN.
+         (mel (slot st (call st reg "CPU_MEL_FILTERBANK"
+                             (list "f64" "2" "4096" "16000" "1000" "1000.0000000001"
+                                   "slaney" "slaney"))))
+         ;; A subnormal f_max keeps distinct band edges, yet 2/(hi-lo)
+         ;; overflows to Inf, so zero triangles must not be scaled at all.
+         (mel-tiny (slot st (call st reg "CPU_MEL_FILTERBANK"
+                                  (list "f64" "16" "4" "16000" "0" "1e-315"
+                                        "slaney" "slaney"))))
+         (hx (mk st 1 (list 1 1 2 2) (list 1.0 2.0 3.0 4.0)))
+         (borrowed (rt/tensorslot-handle
+                     (cdr (rt/rt-tensor-alloc-borrowed!
+                            st 1 (list 1 1 2 2)
+                            (rt/tensorslot-host-ptr (slot st hx))))))
+         (pooled (call st reg "CPU_MAX_POOL2D"
+                       (list (str borrowed) "2" "2" "1" "1" "0" "0" "1" "1" "0")))
+         (st2 (rt/rt-state-new 1))
+         (_p (rt/rt-set-poisoned! st2))
+         (out (and (check "max unequal dilation shape"
+                          (equal (rt/tensorslot-shape dil) (list 1 1 2 3)))
+                   (check "max unequal dilation"
+                          (vals-ok? dil (list 15.0 16.0 17.0 21.0 22.0 23.0) 0 0.0))
+                   (check "bilinear identity keeps inf"
+                          (and (f64> (at ident0 0) 1.0e308) (f64= (at ident0 1) 1.0)
+                               (f64= (at ident0 3) 3.0) (f64< (at ident0 5) -1.0e308)))
+                   (check "bilinear aligned identity keeps inf"
+                          (and (f64> (at ident1 0) 1.0e308) (f64= (at ident1 4) 4.0)
+                               (f64< (at ident1 5) -1.0e308)))
+                   (check "close? never accepts nan"
+                          (and (not (close? (f64 "nan") 0.0 1.0e-3))
+                               (not (close? (f64 "nan") (f64 "nan") 1.0e-3))
+                               (not (close? 0.0 (f64 "nan") 1.0e-3))
+                               (close? (f64 "inf") (f64 "inf") 0.0)
+                               (close? (f64 "-inf") (f64 "-inf") 0.0)
+                               (not (close? (f64 "inf") (f64 "-inf") 1.0e-3))))
+                   (check "bilinear 1x1 inf to 2x2 stays inf"
+                          (and (equal (rt/tensorslot-shape inf-up) (list 1 1 2 2))
+                               (vals-ok? inf-up
+                                         (list (f64 "inf") (f64 "inf") (f64 "inf") (f64 "inf"))
+                                         0 0.0)))
+                   (check "bilinear row into -inf stays -inf"
+                          (vals-ok? ninf-row
+                                    (list 0.0 (f64 "-inf") (f64 "-inf") (f64 "-inf")
+                                          (f64 "-inf") (f64 "-inf"))
+                                    0 0.0))
+                   (check "bicubic same size keeps inf and neighbours"
+                          (vals-ok? cub (list (f64 "inf") 1.0 2.0 3.0) 0 0.0))
+                   (check "zero width mel bands are zero" (all-zero? mel 0))
+                   (check "subnormal mel f_max 1e-315 has no nan"
+                          (and (equal (rt/tensorslot-shape mel-tiny) (list 4 9))
+                               (fx= (rt/tensorslot-numel mel-tiny) 36)
+                               (no-nan? mel-tiny 0)))
+                   ;; Verbs write only fresh tensors, so a borrowed input is
+                   ;; read and left exactly as it was.
+                   (check "borrowed input pools into a fresh tensor"
+                          (and (f64= (at (slot st pooled) 0) 4.0)
+                               (not (rt/rt-tensor-borrowed? st pooled))
+                               (vals-ok? (slot st hx) (list 1.0 2.0 3.0 4.0) 0 0.0)))
+                   (check "handle at 2^60 is stale"
+                          (err-is? st reg "CPU_MAX_POOL2D"
+                                   (list "1152921504606846976" "2" "2" "1" "1" "0" "0"
+                                         "1" "1" "0")
+                                   "ERR_STALE_HANDLE"))
+                   (check "affine handle at 2^60 is stale"
+                          (err-is? st reg "CPU_GROUPNORM"
+                                   (list (str hx) "1" "1e-5" "1152921504606846976" "0")
+                                   "ERR_STALE_HANDLE"))
+                   ;; Poison wins before the handler parses anything.
+                   (check "poisoned vision verb with garbage args"
+                          (err-is? st2 reg "CPU_INTERPOLATE_2D" (list "junk")
+                                   "ERR_SESSION_POISONED")))))
+    (rt/rt-state-destroy! st2)
+    out))
+
+
+;; True when every element is finite, which neither NaN nor an infinity can satisfy.
+(def- all-finite? ((s rt/TensorSlot) (i i64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel s))
+    t
+    (and (f64= (at s i) (at s i)) (f64< (fabs (at s i)) (f64/ 1.0 0.0))
+         (all-finite? s (fx+ i 1)))))
+
+;; True when every element is NaN.
+(def- all-nan? ((s rt/TensorSlot) (i i64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel s)) t (and (nan? (at s i)) (all-nan? s (fx+ i 1)))))
+
+;; Signed ceiling of a / b for a positive b, the test-side copy of the
+;; formula pool-out follows. Negative numerators negate a truncating
+;; division, which is the true mathematical ceiling.
+(def- ceil-ref-div ((a i64) (b i64)) -> i64
+  (if (fx>= a 0)
+    (fx/ (fx+ a (fx- b 1)) b)
+    (fx- 0 (fx/ (fx- 0 a) b))))
+
+;; PyTorch ceil-mode output length at dilation 1, before last-window
+;; adjustment. Returns -1 when the exact formula gives a non-positive
+;; length, which the verb must answer with ERR_SHAPE.
+(def- ceil-ref-out ((in i64) (k i64) (stride i64) (pad i64)) -> i64
+  (let ((out (fx+ (ceil-ref-div (fx- (fx+ in (fx* 2 pad)) k) stride) 1)))
+    (cond
+      ((fx<= out 0) -1)
+      ((and (fx> out 1)
+            (fx>= (fx* (fx- out 1) stride) (fx+ in pad))) (fx- out 1))
+      (t out))))
+
+;; Largest padding the sweep tries for one kernel, min(k/2, 2) with integer
+;; division. That cap keeps every tried padding inside the pooling cap at
+;; dilation 1, so each case is a formula check rather than an argument
+;; check.
+(def- ceil-pad-cap ((k i64)) -> i64
+  (if (fx< (fx/ k 2) 2) (fx/ k 2) 2))
+
+;; One square ceil-mode max-pool case against the reference length. An
+;; error expectation uses err-is?, since call would print VERB-FAIL for an
+;; expected refusal.
+(def- ceil-check-one ((st rt/RtState) (reg rt/VerbRegistry) (in i64) (k i64)
+                      (s i64) (p i64)) -> bool (!ffi !dyn !io)
+  (let* ((h (mk-empty st 1 (list 1 1 in in)))
+         (_f (fill-index (slot st h) 0))
+         (exp (ceil-ref-out in k s p))
+         (args (list (str h) (str k) (str k) (str s) (str s)
+                     (str p) (str p) "1" "1" "1")))
+    (if (fx<= exp 0)
+      (check (cat "ceil sweep in=" (str in) " k=" (str k) " s=" (str s)
+                  " p=" (str p) " is ERR_SHAPE")
+             (err-is? st reg "CPU_MAX_POOL2D" args "ERR_SHAPE"))
+      (let ((out (slot st (call st reg "CPU_MAX_POOL2D" args))))
+        (check (cat "ceil sweep in=" (str in) " k=" (str k) " s=" (str s)
+                    " p=" (str p) " has reference length " (str exp))
+               (equal (rt/tensorslot-shape out) (list 1 1 exp exp)))))))
+
+;; Padding sweep for one size, kernel, and stride. The check runs before
+;; the recursion, so every case runs even after an earlier failure.
+(def- ceil-sweep-p ((st rt/RtState) (reg rt/VerbRegistry) (in i64) (k i64)
+                    (s i64) (p i64) (maxp i64) (acc bool)) -> bool (!ffi !dyn !io)
+  (if (fx> p maxp)
+    acc
+    (let ((ok (ceil-check-one st reg in k s p)))
+      (ceil-sweep-p st reg in k s (fx+ p 1) maxp (and acc ok)))))
+
+;; Stride sweep for one size and kernel.
+(def- ceil-sweep-s ((st rt/RtState) (reg rt/VerbRegistry) (in i64) (k i64)
+                    (s i64) (maxp i64) (acc bool)) -> bool (!ffi !dyn !io)
+  (if (fx> s 3)
+    acc
+    (let ((ok (ceil-sweep-p st reg in k s 0 maxp t)))
+      (ceil-sweep-s st reg in k (fx+ s 1) maxp (and acc ok)))))
+
+;; Kernel sweep for one size, setting each padding cap with its kernel.
+(def- ceil-sweep-k ((st rt/RtState) (reg rt/VerbRegistry) (in i64) (k i64)
+                    (acc bool)) -> bool (!ffi !dyn !io)
+  (if (fx> k 5)
+    acc
+    (let ((ok (ceil-sweep-s st reg in k 1 (ceil-pad-cap k) t)))
+      (ceil-sweep-k st reg in (fx+ k 1) (and acc ok)))))
+
+;; Size sweep over in 1..5, covering every in, kernel, stride, and padding
+;; the mission names. The outermost count is 165 formula cases.
+(def- ceil-sweep ((st rt/RtState) (reg rt/VerbRegistry) (in i64)
+                  (acc bool)) -> bool (!ffi !dyn !io)
+  (if (fx> in 5)
+    acc
+    (let ((ok (ceil-sweep-k st reg in 1 t)))
+      (ceil-sweep st reg (fx+ in 1) (and acc ok)))))
+
+;; Ceil-mode windows wider than the input, cubic and linear arithmetic at
+;; the top of the f64 range, and mel weights no output dtype can hold.
+;; Several cases pin a formula rather than a value that happens to come
+;; out right: a+t*(b-a) interpolation, an unguarded mel scale, and a
+;; missing last-window rule each fail at least one check here.
+(def- test-ceil-and-extremes ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io)
+  (let* ((h1 (mk st 1 (list 1 1 1 1) (list 7.0)))
+         (cmax (slot st (call st reg "CPU_MAX_POOL2D"
+                              (list (str h1) "2" "2" "2" "2" "0" "0" "1" "1" "1"))))
+         (cavg (slot st (call st reg "CPU_AVG_POOL2D"
+                              (list (str h1) "2" "2" "2" "2" "0" "0" "1" "0"))))
+         (cavg-pad (slot st (call st reg "CPU_AVG_POOL2D"
+                                  (list (str h1) "2" "2" "2" "2" "0" "0" "1" "1"))))
+         ;; The oversized kernels below are errors, not outputs: with
+         ;; in 1, kernel 3 stride 1 gives 1 + ceil(-2/1) = -1, and
+         ;; kernel 10 stride 1 gives 1 + ceil(-9/1) = -8. Both are
+         ;; ERR_SHAPE, while kernel 2 stride 2 still gives 1 + 0 = 1.
+         ;; ceil((5 + 2 - 3) / 3) + 1 is 3, but the third window would
+         ;; start at 6, which is in + pad, so the rule drops it.
+         (h5 (mk st 1 (list 1 1 1 5) (list 10.0 20.0 30.0 40.0 50.0)))
+         (lmax (slot st (call st reg "CPU_MAX_POOL2D"
+                              (list (str h5) "1" "3" "1" "3" "0" "1" "1" "1" "1"))))
+         (lavg (slot st (call st reg "CPU_AVG_POOL2D"
+                              (list (str h5) "1" "3" "1" "3" "0" "1" "1" "0"))))
+         (hh (mk st 1 (list 1 1 1 1) (list 1.7e308)))
+         (cub (slot st (call st reg "CPU_INTERPOLATE_2D"
+                             (list (str hh) "2" "2" "bicubic" "0"))))
+         (cub1 (slot st (call st reg "CPU_INTERPOLATE_2D"
+                              (list (str hh) "3" "5" "bicubic" "1"))))
+         (hn (mk st 1 (list 1 1 1 1) (list -1.7e308)))
+         (cubn (slot st (call st reg "CPU_INTERPOLATE_2D"
+                              (list (str hn) "2" "2" "bicubic" "0"))))
+         ;; No shortcut applies to a row of two different huge pixels, so
+         ;; this one only passes when the taps are really rescaled.
+         (h2 (mk st 1 (list 1 1 1 2) (list 1.7e308 1.6e308)))
+         (cub2 (slot st (call st reg "CPU_INTERPOLATE_2D"
+                              (list (str h2) "1" "3" "bicubic" "0"))))
+         ;; The midpoint of opposite extremes is zero. Writing the lerp
+         ;; as a + t*(b-a) forms b-a first and gets Inf here, and it gets
+         ;; NaN for the interior sample next to -Inf below.
+         (ho (mk st 1 (list 1 1 1 2) (list -1.7e308 1.7e308)))
+         (opp (slot st (call st reg "CPU_INTERPOLATE_2D"
+                             (list (str ho) "1" "3" "bilinear" "1"))))
+         (hi (mk st 1 (list 1 1 1 2) (list (f64 "-inf") 0.0)))
+         (infr (slot st (call st reg "CPU_INTERPOLATE_2D"
+                              (list (str hi) "1" "3" "bilinear" "1"))))
+         ;; Bins spaced by a 2e-315 sample rate really do land inside the
+         ;; bands, unlike the older subnormal case, so the infinite
+         ;; Slaney scale meets a nonzero triangle here.
+         (mel-sub (slot st (call st reg "CPU_MEL_FILTERBANK"
+                                 (list "f64" "16" "4" "2e-315" "0" "0" "slaney" "slaney"))))
+         (mel-f32 (slot st (call st reg "CPU_MEL_FILTERBANK"
+                                 (list "f32" "16" "4" "1e-40" "0" "0" "slaney" "slaney"))))
+         (mel-f64 (slot st (call st reg "CPU_MEL_FILTERBANK"
+                                 (list "f64" "16" "4" "1e-40" "0" "0" "slaney" "slaney")))))
+    (and (check "max ceil 1x1 kernel 2"
+                (and (equal (rt/tensorslot-shape cmax) (list 1 1 1 1))
+                     (vals-ok? cmax (list 7.0) 0 0.0)))
+         (check "avg ceil 1x1 kernel 2"
+                (and (equal (rt/tensorslot-shape cavg) (list 1 1 1 1))
+                     (vals-ok? cavg (list 7.0) 0 0.0)
+                     (vals-ok? cavg-pad (list 7.0) 0 0.0)))
+         (check "max ceil kernel 3 stride 1 is a shape error"
+                (err-is? st reg "CPU_MAX_POOL2D"
+                         (list (str h1) "3" "3" "1" "1" "0" "0" "1" "1" "1") "ERR_SHAPE"))
+         (check "max ceil kernel 10 stride 1 is a shape error"
+                (err-is? st reg "CPU_MAX_POOL2D"
+                         (list (str h1) "10" "10" "1" "1" "0" "0" "1" "1" "1") "ERR_SHAPE"))
+         (check "avg ceil kernel 3 stride 1 is a shape error"
+                (err-is? st reg "CPU_AVG_POOL2D"
+                         (list (str h1) "3" "3" "1" "1" "0" "0" "1" "0") "ERR_SHAPE"))
+         (check "avg ceil kernel 10 stride 1 is a shape error"
+                (err-is? st reg "CPU_AVG_POOL2D"
+                         (list (str h1) "10" "10" "1" "1" "0" "0" "1" "0") "ERR_SHAPE"))
+         (check "floor mode still refuses an oversized window"
+                (err-is? st reg "CPU_MAX_POOL2D"
+                         (list (str h1) "2" "2" "2" "2" "0" "0" "1" "1" "0") "ERR_SHAPE"))
+         (check "max ceil drops a window starting at in+pad"
+                (and (equal (rt/tensorslot-shape lmax) (list 1 1 1 2))
+                     (vals-ok? lmax (list 20.0 50.0) 0 0.0)))
+         (check "avg ceil drops a window starting at in+pad"
+                (and (equal (rt/tensorslot-shape lavg) (list 1 1 1 2))
+                     (vals-ok? lavg (list 15.0 40.0) 0 0.0)))
+         (check "bicubic 1x1 1.7e308 to 2x2 is exact"
+                (and (equal (rt/tensorslot-shape cub) (list 1 1 2 2))
+                     (vals-ok? cub (list 1.7e308 1.7e308 1.7e308 1.7e308) 0 0.0)
+                     (all-close? cub1 0 1.7e308 0.0)
+                     (all-close? cubn 0 -1.7e308 0.0)))
+         (check "bicubic rescales different huge taps"
+                (and (all-finite? cub2 0)
+                     (vals-ok? cub2
+                               (list 1.7086805555555546e308 1.6499999999999999e308
+                                     1.5913194444444437e308)
+                               0 1.0e294)))
+         (check "bilinear midpoint of opposite extremes"
+                (vals-ok? opp (list -1.7e308 0.0 1.7e308) 0 0.0))
+         (check "bilinear interior sample next to -inf"
+                (vals-ok? infr (list (f64 "-inf") (f64 "-inf") 0.0) 0 0.0))
+         (check "subnormal mel scale contributes nothing"
+                (and (equal (rt/tensorslot-shape mel-sub) (list 4 9))
+                     (all-finite? mel-sub 0) (all-zero? mel-sub 0)))
+         (check "f32 mel weights past the f32 range stay finite"
+                (and (fx= (rt/tensorslot-dtype mel-f32) 0)
+                     (all-finite? mel-f32 0) (all-zero? mel-f32 0)))
+         (check "the same mel weights survive in f64"
+                (and (all-finite? mel-f64 0) (f64> (at mel-f64 1) 1.0e40)))
+         (check "ceil sweep matches PyTorch formula"
+                (ceil-sweep st reg 1 t)))))
+
+;; A bounded waveform with energy in every band, built from two incommensurate
+;; modular patterns so no bin sits at an accidental zero.
+(def- fill-wave ((s rt/TensorSlot) (i i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel s))
+    0
+    (progn
+      (put! s i (f64+ (f64/ (f64 (fx- (fxmod (fx* i 37) 101) 50)) 50.0)
+                      (f64/ (f64 (fx- (fxmod (fx* i 91) 57) 28)) 100.0)))
+      (fill-wave s (fx+ i 1)))))
+
+;; Multiply every sample by one factor, for the scale-invariance check.
+(def- scale-tensor ((s rt/TensorSlot) (i i64) (f f64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel s))
+    0
+    (progn (put! s i (f64* (at s i) f)) (scale-tensor s (fx+ i 1) f))))
+
+;; True when scaling the waveform moved every row by the same log offset.
+(def- shifted? ((a rt/TensorSlot) (b rt/TensorSlot) (i i64) (off f64)) -> bool !ffi
+  (if (fx>= i (rt/tensorslot-numel a))
+    t
+    (and (close? (f64- (at b i) (at a i)) off 1.0e-9) (shifted? a b (fx+ i 1) off))))
+
+;; Best wall time of one log-mel call over reps tries, freeing each output.
+;; The best try is the one to judge, since a shared host can only add time.
+(def- time-log-mel ((st rt/RtState) (reg rt/VerbRegistry) (args (list str))
+                    (reps i64) (best i64)) -> i64 (!ffi !dyn !io)
+  (if (fx= reps 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (h (call st reg "CPU_LOG_MEL_SPEC" args))
+           (elapsed (fx- (sys-time-ns) t0))
+           (_f (rt/rt-tensor-free! st h)))
+      (time-log-mel st reg args (fx- reps 1) (if (fx< elapsed best) elapsed best)))))
+
+;; The FFT spectrogram against independently calculated frames, at a power
+;; of two and at an odd length Bluestein has to handle, plus its timing.
+;; The expected values come from a separate transform of the same waveform,
+;; and every mel row clears the floor by a wide margin, so the comparison
+;; really does see the spectrum.
+;; True under Valgrind Memcheck, by the tool's own mapping. A wall-time
+;; budget is only meaningful unemulated, so the timing check below is
+;; informational there and enforced everywhere else.
+(def- under-memcheck? () -> bool (!fs-ro)
+  (let ((maps (read-file "/proc/self/maps")))
+    (and (stringp maps) (s/contains maps "memcheck"))))
+
+(def- test-fft-log-mel ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn !io !fs-ro)
+  (let* ((h8 (mk-empty st 1 (list 8192)))
+         (z8 (fill-wave (slot st h8) 0))
+         (big (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                             (list (str h8) "8192" "8192" "16" "0" "16000" "0" "8000"
+                                   "1e-10" "slaney" "slaney" "ln"))))
+         (h9 (mk-empty st 1 (list 999)))
+         (z9 (fill-wave (slot st h9) 0))
+         (odd (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                             (list (str h9) "999" "999" "8" "0" "16000" "0" "8000"
+                                   "1e-10" "slaney" "slaney" "ln"))))
+         ;; An even non-power-of-two length takes the other library
+         ;; path, a half-size Bluestein transform of the packed samples.
+         (h10 (mk-empty st 1 (list 1000)))
+         (z10 (fill-wave (slot st h10) 0))
+         (even (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                              (list (str h10) "1000" "1000" "8" "0" "16000" "0" "8000"
+                                    "1e-10" "slaney" "slaney" "ln"))))
+         ;; Scaling by 1e150 would overflow the power spectrum, so the
+         ;; rows only keep their exact 2*ln(1e150) offset when the frame
+         ;; scale travels through the log domain.
+         (ha (mk-empty st 1 (list 256)))
+         (za (fill-wave (slot st ha) 0))
+         (hb (mk-empty st 1 (list 256)))
+         (zb (fill-wave (slot st hb) 0))
+         (zs (scale-tensor (slot st hb) 0 1.0e150))
+         (base (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                              (list (str ha) "256" "256" "8" "0" "16000" "0" "8000"
+                                    "1e-10" "slaney" "slaney" "ln"))))
+         (huge (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                              (list (str hb) "256" "256" "8" "0" "16000" "0" "8000"
+                                    "1e-10" "slaney" "slaney" "ln"))))
+         (hn (mk-empty st 1 (list 64)))
+         (zn (fill-wave (slot st hn) 0))
+         (zp (put! (slot st hn) 10 (f64 "inf")))
+         (ninf (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                              (list (str hn) "64" "64" "4" "0" "16000" "0" "8000"
+                                    "1e-10" "slaney" "slaney" "ln"))))
+         ;; One mel row at a 1e-307 sample rate has a Slaney peak near
+         ;; 4e307, and 64 samples at 1e-150 make the unscaled mel dot
+         ;; overflow before the log. Dividing each weight by the row peak
+         ;; and adding log(peak) keeps the exact log energy near 20.277.
+         (htiny (mk-empty st 1 (list 64)))
+         (ztiny (fill-const (slot st htiny) 0 1.0e-150))
+         (tiny (slot st (call st reg "CPU_LOG_MEL_SPEC"
+                              (list (str htiny) "64" "64" "1" "0" "1e-307" "0" "0"
+                                    "1e-10" "slaney" "slaney" "ln"))))
+         ;; 128 frames a call, so plan, window, and filterbank setup is
+         ;; amortized the way a real spectrogram amortizes it. A direct
+         ;; DFT took about 86 ms a frame here, and the budget is 5 ms
+         ;; with the transform, not the mel rows, as the thing on trial.
+         ;; Eight rows keep that true under Valgrind as well, where the
+         ;; whole suite runs some forty times slower.
+         (ht (mk-empty st 1 (list 138240)))
+         (zt (fill-wave (slot st ht) 0))
+         (targs (list (str ht) "8192" "1024" "8" "0" "16000" "0" "8000"
+                      "1e-10" "slaney" "slaney" "ln"))
+         (warm (time-log-mel st reg targs 1 1000000000000))
+         (best (time-log-mel st reg targs 3 1000000000000))
+         (shown (slot st (call st reg "CPU_LOG_MEL_SPEC" targs))))
+    (print (cat "log-mel n_fft=8192: " (str (fx/ best 128000))
+                " us per frame over 128 frames, best of 3" (if (under-memcheck?) " (under Valgrind Memcheck, timing informational)" "") "\n"))
+    (and (check "log-mel n_fft=8192 accuracy"
+                (and (equal (rt/tensorslot-shape big) (list 16 1))
+                     (vals-ok? big
+                               (list 3.7601295960925922 4.389015048130499
+                                     4.75251855905132 3.624349939615947
+                                     3.532088107510299 5.223106318230772
+                                     3.9722628019366146 6.796688323094118
+                                     5.03873046960912 4.076121993846746
+                                     5.567319019913072 5.514503732673961
+                                     6.142745095100654 6.185751895165286
+                                     7.566077795484701 6.76882456367056)
+                               0 1.0e-9)))
+         (check "log-mel n_fft=999 bluestein accuracy"
+                (and (equal (rt/tensorslot-shape odd) (list 8 1))
+                     (vals-ok? odd
+                               (list 0.1714808850706664 -0.055627518222134374
+                                     0.40350500909136444 1.9064272075844906
+                                     0.9992234902399658 1.180349891740915
+                                     1.9239133460595943 3.0421013601794984)
+                               0 1.0e-9)))
+         (check "log-mel n_fft=1000 packed bluestein accuracy"
+                (vals-ok? even
+                          (list 0.17351702242097827 -0.053638762499917655
+                                0.4050679980543046 1.9084367143720047
+                                1.0012519542597593 1.1823552262647272
+                                1.925935748949588 3.0440325807507542)
+                          0 1.0e-9))
+         (check "log-mel frame scale moves rows by 2 ln scale"
+                (and (all-finite? huge 0) (shifted? base huge 0 690.7755278982137)))
+         (check "log-mel non-finite sample makes the frame nan" (all-nan? ninf 0))
+         (check "log-mel 1e-150 at 1e-307 sample rate stays finite"
+                (and (equal (rt/tensorslot-shape tiny) (list 1 1))
+                     (all-finite? tiny 0)
+                     (vals-ok? tiny (list 20.27697873431805) 0 1.0e-6)))
+         (check "log-mel timed shape" (equal (rt/tensorslot-shape shown) (list 8 128)))
+         (check "log-mel n_fft=8192 under 5 ms per frame"
+                (or (under-memcheck?) (fx< best (fx* 128 5000000)))))))
+
+;; Run every suite against one state and registry, then report a single verdict.
+(def main () -> i64 (!ffi !dyn !io !fs-ro)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (va/register-vision-audio-verbs! (rt/verb-registry-new)))
+         (names (check "eight verbs registered" (fx= (length (rt/verb-names reg)) 8)))
+         (a (test-max-pool st reg))
+         (b (test-avg-pool st reg))
+         (c (test-adaptive st reg))
+         (d (test-groupnorm st reg))
+         (e (test-interpolate st reg))
+         (f (test-rope st reg))
+         (g (test-filterbank st reg))
+         (h (test-log-mel st reg))
+         (i (test-errors st reg))
+         (j (test-hostile st reg))
+         (k (test-regressions st reg))
+         (l (test-ceil-and-extremes st reg))
+         (m (test-fft-log-mel st reg))
+         (ok (and names a b c d e f g h i j k l m)))
+    (rt/rt-state-destroy! st)
+    (if ok
+      (progn (print "test_cpu_vision_audio: PASS\n") 0)
+      (progn (print "test_cpu_vision_audio: FAIL\n") 1))))

@@ -1,0 +1,1298 @@
+;;; ext/ml/rt_aln/cpu/vision_audio.aln -- Pure-Alien CPU vision and audio frontend verbs
+;;;
+;;; Reference-oracle operators for ViT, video, Whisper, and TTS frontends. Every verb follows
+;;; Frozen Contract v1: it takes string arguments, allocates a fresh CPU output tensor, and
+;;; returns (ok . handle) or (err . RtErr). Inputs keep their storage type, while accumulation
+;;; and coordinate work run in f64 before a single rounded store. Spatial tensors use NCHW
+;;; unless a verb says otherwise, and video callers can flatten time into the batch.
+;;; Transcendentals come from ml.math_pure and the spectrogram transform
+;;; from num.fft, so the file needs no C header or generated C.
+;;;
+;;; Verb arguments, in wire order:
+;;; - CPU_MAX_POOL2D in kh kw sh sw ph pw dh dw ceil_mode
+;;; - CPU_AVG_POOL2D in kh kw sh sw ph pw ceil_mode count_include_pad
+;;; - CPU_ADAPTIVE_AVG_POOL2D in out_h out_w
+;;; - CPU_GROUPNORM in groups eps weight bias, where 0 means an omitted affine tensor
+;;; - CPU_INTERPOLATE_2D in out_h out_w mode align_corners
+;;; - CPU_ROPE_2D in theta inverse, over [N, H, W, D] tokens with D divisible by 4
+;;; - CPU_MEL_FILTERBANK dtype n_fft n_mels sample_rate f_min f_max mel_scale norm
+;;; - CPU_LOG_MEL_SPEC in n_fft hop n_mels center sample_rate f_min f_max log_floor
+;;;   mel_scale norm log_base
+;;;
+;;; An f_max of 0 selects Nyquist. Mel scale is slaney or htk, mel norm is slaney or none,
+;;; interpolation mode is nearest, bilinear, or bicubic, and log_base is ln or log10.
+;;; Every verb writes only a freshly allocated output, so no caller tensor --
+;;; borrowed, aliased, or otherwise -- is ever a write target, and a handle
+;;; token at or past 2^60 is stale rather than a parse error.
+;;; Flags accept exactly 0 or 1. The handlers reject CUDA slots, non-float tensors, empty
+;;; dimensions, malformed numbers, extra arguments, and geometry outside the documented
+;;; safety caps in the validation helpers below. Those caps also settle the stride
+;;; arithmetic: an allocated tensor bounds every input dimension, the allocator
+;;; checks each output shape before a loop runs, and the widest product a loop then
+;;; forms (an interpolation coordinate) stays far inside fixnum range.
+
+(module cpu.vision_audio
+  (export register-vision-audio-verbs!)
+  (import cpu.rt_iface :as rt)
+  (import ml.math_pure :as mp)
+  (import num.fft :as fft)
+  (import result :as res)
+
+  ;; Geometry shared by the 4-D spatial loops, including the output plane.
+  (struct Geom (n i64) (c i64) (h i64) (w i64) (oh i64) (ow i64))
+
+  ;; One pooling recipe. Mode is 0 for max and 1 for average.
+  (struct PoolSpec
+    (mode i64) (kh i64) (kw i64) (sh i64) (sw i64) (ph i64) (pw i64)
+    (dh i64) (dw i64) (ceil-mode i64) (count-pad i64))
+
+  ;; Interpolation choices kept apart from tensor geometry.
+  (struct InterpSpec (mode i64) (align i64))
+
+  ;; Axial rotary geometry. Frequencies travel in a separate precomputed vector.
+  (struct RopeSpec (h i64) (w i64) (d i64) (inverse i64))
+
+  ;; A validated triangular mel filterbank recipe.
+  (struct MelSpec
+    (n-fft i64) (n-mels i64) (bins i64) (scale i64) (norm i64)
+    (sample-rate f64) (f-min f64) (f-max f64))
+
+  ;; Framing and log choices for one log-mel spectrogram.
+  (struct LogSpec
+    (n-fft i64) (n-mels i64) (bins i64) (hop i64) (center i64)
+    (frames i64) (log-code i64) (samples i64) (floor f64))
+
+  ;; The live taps of one bicubic sample: a representative value, their
+  ;; largest magnitude, and whether they are all one value or all finite.
+  (struct TapScan (first f64) (peak f64) (same i64) (finite i64) (seen i64))
+
+  ;; One frame's power spectrum, computed from samples divided by their
+  ;; peak magnitude, plus twice that peak's log to restore the scale later.
+  (struct FramePower (power f64-vec) (log-scale f64) (bad i64))
+
+  ;; Affine GroupNorm tensors encoded as pointers, with 0 for an omitted tensor.
+  (struct Affine (w-ptr i64) (w-dt i64) (b-ptr i64) (b-dt i64))
+
+  ;; The f64 closest to pi, used by the Hann window.
+  (def- pi () -> f64 3.141592653589793)
+  ;; The f64 closest to ln(10), used to turn a natural log into log10.
+  (def- ln10 () -> f64 2.302585092994046)
+  ;; Build an invalid-argument result without repeating the wire code.
+  (def- bad-arg ((msg str)) -> (pair sym any) (rt/err-val "ERR_INVALID_ARG" msg))
+  ;; Build a shape result without repeating the wire code.
+  (def- bad-shape ((msg str)) -> (pair sym any) (rt/err-val "ERR_SHAPE" msg))
+  ;; True when a contract result carries an error.
+  (def- err? ((r (pair sym any))) -> bool (eq (car r) 'err))
+  ;; Read a dimension whose index the caller has already bounded.
+  (def- dim ((xs (list i64)) (i i64)) -> i64 (if (fx= i 0) (car xs) (dim (cdr xs) (fx- i 1))))
+  ;; Clamp an integer into an inclusive range.
+  (def- clamp-i ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx< x lo) lo)
+      ((fx> x hi) hi)
+      (t x)))
+  ;; The smaller of two integers.
+  (def- min-i ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; The larger of two integers.
+  (def- max-i ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Absolute value for f64 work, preserving NaN through both branches.
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; The smaller f64 under the ordinary ordered comparison.
+  (def- f-min ((a f64) (b f64)) -> f64 (if (f64< b a) b a))
+  ;; The larger f64 under the ordinary ordered comparison.
+  (def- f-max ((a f64) (b f64)) -> f64 (if (f64> b a) b a))
+  ;; True only for NaN, since every other f64 equals itself.
+  (def- nan? ((x f64)) -> bool (not (f64= x x)))
+  ;; True for finite values, which scalar wire arguments must be.
+  (def- finite? ((x f64)) -> bool (and (f64= x x) (f64< (fabs x) (f64/ 1.0 0.0))))
+  ;; True when a wire flag is exactly 0 or 1.
+  (def- flag? ((x i64)) -> bool (or (fx= x 0) (fx= x 1)))
+  ;; True when x lies in an inclusive integer range.
+  (def- in-range? ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))
+
+  ;; Narrow an exact integer result that the bounded geometry keeps in fixnum range.
+  (def- f2i ((x f64)) -> i64
+    (let ((v (f64->int x))) (if (fixnump v) v 0)))
+
+  ;; Read one f32 or f64 tensor element as f64.
+  (def- rd ((p i64) (dt i64) (i i64)) -> f64 !ffi
+    (if (fx= dt 0) (ffi-read-f32 p (fx* i 4)) (ffi-read-f64 p (fx* i 8))))
+
+  ;; Store one f64 result in an f32 or f64 tensor, rounding only here.
+  (def- wr! ((p i64) (dt i64) (i i64) (v f64)) -> i64 !ffi
+    (progn
+      (if (fx= dt 0) (ffi-write-f32 p (fx* i 4) v) (ffi-write-f64 p (fx* i 8) v))
+      0))
+
+  ;; Flatten NCHW coordinates against explicit channel and plane sizes.
+  (def- idx4 ((n i64) (c i64) (y i64) (x i64) (cc i64) (h i64) (w i64)) -> i64
+    (fx+ (fx* (fx+ (fx* (fx+ (fx* n cc) c) h) y) w) x))
+
+  ;; Parse a contiguous block of i64 wire arguments, keeping the first parse error.
+  (def- arg-ints-loop ((args (list str)) (i i64) (end i64) (acc (list i64))) -> (pair sym any)
+    (if (fx>= i end)
+      (rt/ok-val (reverse acc))
+      (let ((r (rt/arg-i64 args i (cat "integer argument " (str i)))))
+        (if (err? r) r (arg-ints-loop args (fx+ i 1) end (cons (cdr r) acc))))))
+
+  ;; Parse count i64 arguments beginning at start.
+  (def- arg-ints ((args (list str)) (start i64) (count i64)) -> (pair sym any)
+    (arg-ints-loop args start (fx+ start count) (list)))
+
+  ;; Read one scalar float through the contract parser alone. arg-f64 demands
+  ;; one complete finite token, so garbage, trailing junk, nan, inf, and
+  ;; overflow all fail the same way in every module, and the hex floats the
+  ;; contract accepts don't get refused by a second, narrower grammar here.
+  (def- arg-num ((args (list str)) (i i64) (name str)) -> (pair sym any) !ffi
+    (rt/arg-f64 args i name))
+
+  ;; True when a token is all digits and its value reaches 2^60. The scan
+  ;; saturates instead of overflowing a fixnum, and it keeps checking digits
+  ;; after saturation so trailing junk stays a parse error, not a stale handle.
+  (def- handle-huge-loop ((s str) (i i64) (acc i64) (over bool)) -> bool
+    (if (fx>= i (len s))
+      over
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          nil
+          (let ((next-over (or over (fx> acc (fx/ (fx- 1152921504606846975 (fx- c 48)) 10)))))
+            (handle-huge-loop s (fx+ i 1)
+                              (if next-over acc (fx+ (fx* acc 10) (fx- c 48)))
+                              next-over))))))
+
+  ;; True when a handle token names 2^60 or more, past every handle this
+  ;; runtime can issue.
+  (def- handle-huge? ((s str)) -> bool
+    (and (fx> (len s) 0) (handle-huge-loop s 0 0 nil)))
+
+  ;; True when the argument at idx is a handle at or past 2^60.
+  (def- arg-handle-huge? ((args (list str)) (idx i64)) -> bool
+    (let ((r (rt/arg-str args idx "handle")))
+      (and (not (err? r)) (handle-huge? (cdr r)))))
+
+  ;; Resolve a tensor argument, mapping a handle at or past 2^60 to
+  ;; ERR_STALE_HANDLE before the contract parser calls it a malformed i64.
+  (def- tensor-arg ((st rt/RtState) (args (list str)) (idx i64) (name str)) -> (pair sym any) !ffi
+    (if (arg-handle-huge? args idx)
+      (rt/err-val "ERR_STALE_HANDLE" (cat "stale tensor handle for " name))
+      (rt/arg-tensor st args idx name)))
+
+  ;; True when every shape dimension is positive.
+  (def- dims-pos? ((xs (list i64))) -> bool
+    (if (null xs) t (and (fx> (car xs) 0) (dims-pos? (cdr xs)))))
+
+  ;; Validate a CPU float tensor. A positive ndim is exact, while 0 means at least two.
+  (def- input-err ((slot rt/TensorSlot) (ndim i64) (what str)) -> any
+    (let ((shape (rt/tensorslot-shape slot)))
+      (cond
+        ((rt/tensorslot-is-cuda slot) (rt/err-val "ERR_NO_CUDA" (cat what " needs a CPU tensor")))
+        ((not (or (fx= (rt/tensorslot-dtype slot) 0) (fx= (rt/tensorslot-dtype slot) 1)))
+         (rt/err-val "ERR_DTYPE" (cat what " needs an f32 or f64 tensor")))
+        ((and (fx> ndim 0) (not (fx= (length shape) ndim)))
+         (bad-shape (cat what " has the wrong number of dimensions")))
+        ((and (fx= ndim 0) (fx< (length shape) 2))
+         (bad-shape (cat what " needs at least two dimensions")))
+        ((not (dims-pos? shape)) (bad-shape (cat what " needs positive dimensions")))
+        ((= (rt/tensorslot-host-ptr slot) 0) (bad-shape (cat what " has no host storage")))
+        (t nil))))
+
+  ;; Allocate an output and return the contract result unchanged for the caller to inspect.
+  (def- alloc-out ((st rt/RtState) (dt i64) (shape (list i64))) -> (pair sym any) !ffi
+    (rt/rt-tensor-alloc! st dt shape nil))
+
+  ;; Scan one dilated row for a maximum, propagating NaN and ignoring padded taps.
+  (def- scan-max-x ((p i64) (dt i64) (g Geom) (n i64) (c i64) (y i64) (x0 i64)
+                    (kx i64) (kw i64) (dw i64) (best f64)) -> f64 !ffi
+    (if (fx>= kx kw)
+      best
+      (let* ((x (fx+ x0 (fx* kx dw)))
+             (live (and (fx>= y 0) (fx< y (geom-h g)) (fx>= x 0) (fx< x (geom-w g))))
+             (nb (if live
+                   (let ((v (rd p dt (idx4 n c y x (geom-c g) (geom-h g) (geom-w g)))))
+                     (if (or (nan? v) (f64> v best)) v best))
+                   best)))
+        (scan-max-x p dt g n c y x0 (fx+ kx 1) kw dw nb))))
+
+  ;; Scan every row of a dilated max-pooling window.
+  (def- scan-max-y ((p i64) (dt i64) (g Geom) (s PoolSpec) (n i64) (c i64)
+                    (y0 i64) (x0 i64) (ky i64) (best f64)) -> f64 !ffi
+    (if (fx>= ky (poolspec-kh s))
+      best
+      (scan-max-y p dt g s n c y0 x0 (fx+ ky 1)
+                  (scan-max-x p dt g n c (fx+ y0 (fx* ky (poolspec-dh s))) x0 0
+                              (poolspec-kw s) (poolspec-dw s) best))))
+
+  ;; Sum one contiguous row segment in f64, skipping taps outside the plane.
+  (def- scan-sum-x ((p i64) (dt i64) (g Geom) (n i64) (c i64) (y i64) (x0 i64)
+                    (kx i64) (kw i64) (acc f64)) -> f64 !ffi
+    (if (fx>= kx kw)
+      acc
+      (let* ((x (fx+ x0 kx))
+             (live (and (fx>= y 0) (fx< y (geom-h g)) (fx>= x 0) (fx< x (geom-w g))))
+             (na (if live
+                   (f64+ acc (rd p dt (idx4 n c y x (geom-c g) (geom-h g) (geom-w g))))
+                   acc)))
+        (scan-sum-x p dt g n c y x0 (fx+ kx 1) kw na))))
+
+  ;; Sum a contiguous rectangle, which average and adaptive pooling both need.
+  (def- scan-sum-y ((p i64) (dt i64) (g Geom) (n i64) (c i64) (y0 i64) (x0 i64)
+                    (ky i64) (kh i64) (kw i64) (acc f64)) -> f64 !ffi
+    (if (fx>= ky kh)
+      acc
+      (scan-sum-y p dt g n c y0 x0 (fx+ ky 1) kh kw
+                  (scan-sum-x p dt g n c (fx+ y0 ky) x0 0 kw acc))))
+
+  ;; Ceiling of a / b for a positive b. The ordinary (a + b - 1) / b only
+  ;; reads as a ceiling for nonnegative a, and ceil-mode pooling of a
+  ;; window wider than its input starts from exactly such a negative a,
+  ;; so the negative side negates a truncating division instead.
+  (def- ceil-div-signed ((a i64) (b i64)) -> i64
+    (if (fx>= a 0)
+      (fx/ (fx+ a (fx- b 1)) b)
+      (fx- 0 (fx/ (fx- 0 a) b))))
+
+  ;; Output length along one pooling axis, or -1 when no window fits. Floor
+  ;; mode is floor((in + 2*pad - eff) / stride) + 1 when the numerator is
+  ;; non-negative. Ceil mode matches PyTorch exactly: out is 1 + ceil((in
+  ;; + 2*pad - eff) / stride) with a true mathematical ceiling, then the
+  ;; last window is dropped when out > 1 and it would start at or past
+  ;; in + pad, since that window covers no input at all. A non-positive
+  ;; out is an error, so a window that cannot cover the input even at the
+  ;; first position yields -1 rather than a clamped size of 1. A 1x1 image
+  ;; with kernel 2 stride 2 still yields one output, while kernel 3
+  ;; stride 1 does not.
+  (def- pool-out ((in i64) (eff i64) (stride i64) (pad i64) (ceil-mode i64)) -> i64
+    (let ((num (fx- (fx+ in (fx* 2 pad)) eff)))
+      (cond
+        ((fx= ceil-mode 0) (if (fx< num 0) -1 (fx+ (fx/ num stride) 1)))
+        (t (let ((out (fx+ (ceil-div-signed num stride) 1)))
+             (cond
+               ((fx<= out 0) -1)
+               ((and (fx> out 1)
+                     (fx>= (fx* (fx- out 1) stride) (fx+ in pad))) (fx- out 1))
+               (t out)))))))
+
+  ;; Length of a window segment clipped to [lo, hi), used for average divisors.
+  (def- clipped-len ((start i64) (k i64) (lo i64) (hi i64)) -> i64
+    (max-i 0 (fx- (min-i (fx+ start k) hi) (max-i start lo))))
+
+  ;; Average one window. Padding counts only inside the padded extent, as in ceil mode.
+  (def- avg-window ((p i64) (dt i64) (g Geom) (s PoolSpec) (n i64) (c i64)
+                    (y0 i64) (x0 i64)) -> f64 !ffi
+    (let* ((rows (if (fx= (poolspec-count-pad s) 1)
+                   (clipped-len y0 (poolspec-kh s) (fx- 0 (poolspec-ph s))
+                                (fx+ (geom-h g) (poolspec-ph s)))
+                   (clipped-len y0 (poolspec-kh s) 0 (geom-h g))))
+           (cols (if (fx= (poolspec-count-pad s) 1)
+                   (clipped-len x0 (poolspec-kw s) (fx- 0 (poolspec-pw s))
+                                (fx+ (geom-w g) (poolspec-pw s)))
+                   (clipped-len x0 (poolspec-kw s) 0 (geom-w g))))
+           (sum (scan-sum-y p dt g n c y0 x0 0 (poolspec-kh s) (poolspec-kw s) 0.0)))
+      (f64/ sum (f64 (fx* rows cols)))))
+
+  ;; Fill a pooled output by flat index. An empty dilated max window yields -inf.
+  (def- pool-loop ((p i64) (dt i64) (out i64) (g Geom) (s PoolSpec) (i i64) (total i64)) -> i64 !ffi
+    (if (fx>= i total)
+      0
+      (let* ((ox (fxmod i (geom-ow g)))
+             (t1 (fx/ i (geom-ow g)))
+             (oy (fxmod t1 (geom-oh g)))
+             (t2 (fx/ t1 (geom-oh g)))
+             (c (fxmod t2 (geom-c g)))
+             (n (fx/ t2 (geom-c g)))
+             (y0 (fx- (fx* oy (poolspec-sh s)) (poolspec-ph s)))
+             (x0 (fx- (fx* ox (poolspec-sw s)) (poolspec-pw s)))
+             (v (if (fx= (poolspec-mode s) 0)
+                  (scan-max-y p dt g s n c y0 x0 0 (f64/ -1.0 0.0))
+                  (avg-window p dt g s n c y0 x0))))
+        (wr! out dt i v)
+        (pool-loop p dt out g s (fx+ i 1) total))))
+
+  ;; Check pooling caps and padding. Kernel and dilation caps keep scans and spans bounded.
+  (def- pool-ok? ((s PoolSpec)) -> bool
+    (and (in-range? (poolspec-kh s) 1 1024) (in-range? (poolspec-kw s) 1 1024)
+         (in-range? (poolspec-sh s) 1 65536) (in-range? (poolspec-sw s) 1 65536)
+         (in-range? (poolspec-ph s) 0 65536) (in-range? (poolspec-pw s) 0 65536)
+         (in-range? (poolspec-dh s) 1 1024) (in-range? (poolspec-dw s) 1 1024)
+         (flag? (poolspec-ceil-mode s)) (flag? (poolspec-count-pad s))
+         (fx<= (poolspec-ph s) (fx* (fx- (poolspec-kh s) 1) (poolspec-dh s)))
+         (fx<= (poolspec-pw s) (fx* (fx- (poolspec-kw s) 1) (poolspec-dw s)))))
+
+  ;; Allocate and fill one max or average pooled tensor from a validated recipe.
+  (def- run-pool ((st rt/RtState) (slot rt/TensorSlot) (s PoolSpec)) -> (pair sym any) !ffi
+    (if (not (pool-ok? s))
+      (bad-arg "pooling kernel, stride, padding, dilation, or flag out of range")
+      (let* ((shape (rt/tensorslot-shape slot))
+             (oh (pool-out (dim shape 2) (fx+ (fx* (fx- (poolspec-kh s) 1) (poolspec-dh s)) 1)
+                           (poolspec-sh s) (poolspec-ph s) (poolspec-ceil-mode s)))
+             (ow (pool-out (dim shape 3) (fx+ (fx* (fx- (poolspec-kw s) 1) (poolspec-dw s)) 1)
+                           (poolspec-sw s) (poolspec-pw s) (poolspec-ceil-mode s))))
+        (cond
+          ((or (fx<= oh 0) (fx<= ow 0))
+         (bad-shape "pooling window is larger than the padded input"))
+        (t (let ((r (alloc-out st (rt/tensorslot-dtype slot)
+                               (list (dim shape 0) (dim shape 1) oh ow))))
+             (if (err? r)
+               r
+               (let* ((out (cdr r))
+                      (g (make-geom (dim shape 0) (dim shape 1) (dim shape 2) (dim shape 3) oh ow)))
+                 (pool-loop (rt/tensorslot-host-ptr slot) (rt/tensorslot-dtype slot)
+                            (rt/tensorslot-host-ptr out) g s 0 (rt/tensorslot-numel out))
+                 (rt/ok-val (rt/tensorslot-handle out))))))))))
+
+  ;; Shared pooling entry after wire parsing, because input checks do not depend on mode.
+  (def- pool-checked ((st rt/RtState) (slot rt/TensorSlot) (s PoolSpec)) -> (pair sym any) !ffi
+    (let ((e (input-err slot 4 "pooling input")))
+      (if (null e) (run-pool st slot s) e)))
+
+  ;; CPU_MAX_POOL2D in kh kw sh sw ph pw dh dw ceil_mode. Padded taps never win.
+  (def- h-max-pool ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 10))
+      (bad-arg "CPU_MAX_POOL2D needs 10 arguments")
+      (let ((tr (tensor-arg st args 0 "input")))
+        (if (err? tr)
+          tr
+          (let ((pr (arg-ints args 1 9)))
+            (if (err? pr)
+              pr
+              (let ((ps (cdr pr)))
+                (pool-checked st (cdr tr)
+                              (make-poolspec 0 (dim ps 0) (dim ps 1) (dim ps 2) (dim ps 3)
+                                             (dim ps 4) (dim ps 5) (dim ps 6) (dim ps 7)
+                                             (dim ps 8) 0)))))))))
+
+  ;; CPU_AVG_POOL2D in kh kw sh sw ph pw ceil_mode count_include_pad, with f64 sums.
+  (def- h-avg-pool ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 9))
+      (bad-arg "CPU_AVG_POOL2D needs 9 arguments")
+      (let ((tr (tensor-arg st args 0 "input")))
+        (if (err? tr)
+          tr
+          (let ((pr (arg-ints args 1 8)))
+            (if (err? pr)
+              pr
+              (let ((ps (cdr pr)))
+                (pool-checked st (cdr tr)
+                              (make-poolspec 1 (dim ps 0) (dim ps 1) (dim ps 2) (dim ps 3)
+                                             (dim ps 4) (dim ps 5) 1 1 (dim ps 6)
+                                             (dim ps 7))))))))))
+
+  ;; Fill an adaptive average output. Each cell covers a floor-to-ceil input rectangle.
+  (def- adaptive-loop ((p i64) (dt i64) (out i64) (g Geom) (i i64) (total i64)) -> i64 !ffi
+    (if (fx>= i total)
+      0
+      (let* ((ox (fxmod i (geom-ow g)))
+             (t1 (fx/ i (geom-ow g)))
+             (oy (fxmod t1 (geom-oh g)))
+             (t2 (fx/ t1 (geom-oh g)))
+             (c (fxmod t2 (geom-c g)))
+             (n (fx/ t2 (geom-c g)))
+             (y0 (fx/ (fx* oy (geom-h g)) (geom-oh g)))
+             (y1 (fx/ (fx+ (fx* (fx+ oy 1) (geom-h g)) (fx- (geom-oh g) 1)) (geom-oh g)))
+             (x0 (fx/ (fx* ox (geom-w g)) (geom-ow g)))
+             (x1 (fx/ (fx+ (fx* (fx+ ox 1) (geom-w g)) (fx- (geom-ow g) 1)) (geom-ow g)))
+             (sum (scan-sum-y p dt g n c y0 x0 0 (fx- y1 y0) (fx- x1 x0) 0.0)))
+        (wr! out dt i (f64/ sum (f64 (fx* (fx- y1 y0) (fx- x1 x0)))))
+        (adaptive-loop p dt out g (fx+ i 1) total))))
+
+  ;; Validate and run adaptive pooling once its output size has parsed.
+  (def- adaptive-checked ((st rt/RtState) (slot rt/TensorSlot) (oh i64) (ow i64)) -> (pair sym any) !ffi
+    (let ((e (input-err slot 4 "adaptive pooling input")))
+      (cond
+        ((not (null e)) e)
+        ((not (and (in-range? oh 1 65536) (in-range? ow 1 65536)))
+         (bad-arg "adaptive output size out of range"))
+        (t (let* ((shape (rt/tensorslot-shape slot))
+                  (r (alloc-out st (rt/tensorslot-dtype slot)
+                                (list (dim shape 0) (dim shape 1) oh ow))))
+             (if (err? r)
+               r
+               (let ((out (cdr r)))
+                 (adaptive-loop (rt/tensorslot-host-ptr slot) (rt/tensorslot-dtype slot)
+                                (rt/tensorslot-host-ptr out)
+                                (make-geom (dim shape 0) (dim shape 1) (dim shape 2)
+                                           (dim shape 3) oh ow)
+                                0 (rt/tensorslot-numel out))
+                 (rt/ok-val (rt/tensorslot-handle out)))))))))
+
+  ;; CPU_ADAPTIVE_AVG_POOL2D in out_h out_w. Upsampling is allowed, as cells stay nonempty.
+  (def- h-adaptive ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 3))
+      (bad-arg "CPU_ADAPTIVE_AVG_POOL2D needs 3 arguments")
+      (let ((tr (tensor-arg st args 0 "input")))
+        (if (err? tr)
+          tr
+          (let ((pr (arg-ints args 1 2)))
+            (if (err? pr) pr (adaptive-checked st (cdr tr) (dim (cdr pr) 0) (dim (cdr pr) 1))))))))
+
+  ;; Sequential f64 sum over a contiguous tensor span, so results do not depend on threads.
+  (def- span-sum ((p i64) (dt i64) (i i64) (end i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i end) acc (span-sum p dt (fx+ i 1) end (f64+ acc (rd p dt i)))))
+
+  ;; Sequential f64 squared-deviation sum for the second GroupNorm pass.
+  (def- span-var-sum ((p i64) (dt i64) (i i64) (end i64) (mean f64) (acc f64)) -> f64 !ffi
+    (if (fx>= i end)
+      acc
+      (let ((d (f64- (rd p dt i) mean)))
+        (span-var-sum p dt (fx+ i 1) end mean (f64+ acc (f64* d d))))))
+
+  ;; Resolve an optional [C] affine tensor, returning (ok . nil) for handle 0.
+  (def- affine-slot ((st rt/RtState) (h i64) (c i64) (name str)) -> (pair sym any) !ffi
+    (if (fx= h 0)
+      (rt/ok-val nil)
+      (let ((r (rt/rt-tensor-get st h)))
+        (if (err? r)
+          r
+          (let* ((slot (cdr r))
+                 (e (input-err slot 1 name)))
+            (cond
+              ((not (null e)) e)
+              ((not (fx= (dim (rt/tensorslot-shape slot) 0) c))
+               (bad-shape (cat name " needs shape [C]")))
+              (t (rt/ok-val slot))))))))
+
+  ;; Per-channel scale, defaulting to 1 when no weight was supplied.
+  (def- affine-w ((a Affine) (c i64)) -> f64 !ffi
+    (if (= (affine-w-ptr a) 0) 1.0 (rd (affine-w-ptr a) (affine-w-dt a) c)))
+  ;; Per-channel shift, defaulting to 0 when no bias was supplied.
+  (def- affine-b ((a Affine) (c i64)) -> f64 !ffi
+    (if (= (affine-b-ptr a) 0) 0.0 (rd (affine-b-ptr a) (affine-b-dt a) c)))
+
+  ;; Normalize one contiguous group, recovering each element's channel for the affine step.
+  (def- group-write ((p i64) (dt i64) (out i64) (a Affine) (base i64) (j i64) (len i64)
+                     (spatial i64) (c0 i64) (mean f64) (rstd f64)) -> i64 !ffi
+    (if (fx>= j len)
+      0
+      (let* ((c (fx+ c0 (fx/ j spatial)))
+             (z (f64* (f64- (rd p dt (fx+ base j)) mean) rstd)))
+        (wr! out dt (fx+ base j) (f64+ (f64* z (affine-w a c)) (affine-b a c)))
+        (group-write p dt out a base (fx+ j 1) len spatial c0 mean rstd))))
+
+  ;; Walk every (batch, group) slice. Variance is the biased population variance.
+  (def- group-loop ((p i64) (dt i64) (out i64) (a Affine) (k i64) (total i64) (groups i64)
+                    (cpg i64) (spatial i64) (eps f64)) -> i64 !ffi
+    (if (fx>= k total)
+      0
+      (let* ((grp (fxmod k groups))
+             (len (fx* cpg spatial))
+             (base (fx* k len))
+             (mean (f64/ (span-sum p dt base (fx+ base len) 0.0) (f64 len)))
+             (var (f64/ (span-var-sum p dt base (fx+ base len) mean 0.0) (f64 len)))
+             (rstd (f64/ 1.0 (f64sqrt (f64+ var eps)))))
+        (group-write p dt out a base 0 len spatial (fx* grp cpg) mean rstd)
+        (group-loop p dt out a (fx+ k 1) total groups cpg spatial eps))))
+
+  ;; Encode resolved affine slots, then allocate and normalize the full tensor.
+  (def- group-run ((st rt/RtState) (slot rt/TensorSlot) (groups i64) (eps f64)
+                   (w any) (b any)) -> (pair sym any) !ffi
+    (let* ((shape (rt/tensorslot-shape slot))
+           (r (alloc-out st (rt/tensorslot-dtype slot) shape)))
+      (if (err? r)
+        r
+        (let* ((out (cdr r))
+               (a (make-affine (if (null w) 0 (rt/tensorslot-host-ptr w))
+                               (if (null w) 0 (rt/tensorslot-dtype w))
+                               (if (null b) 0 (rt/tensorslot-host-ptr b))
+                               (if (null b) 0 (rt/tensorslot-dtype b))))
+               (spatial (fx/ (rt/tensorslot-numel slot) (fx* (dim shape 0) (dim shape 1)))))
+          (group-loop (rt/tensorslot-host-ptr slot) (rt/tensorslot-dtype slot)
+                      (rt/tensorslot-host-ptr out) a 0 (fx* (dim shape 0) groups)
+                      groups (fx/ (dim shape 1) groups) spatial eps)
+          (rt/ok-val (rt/tensorslot-handle out))))))
+
+  ;; Check GroupNorm groups and epsilon, then resolve its optional affine tensors.
+  (def- group-checked ((st rt/RtState) (slot rt/TensorSlot) (groups i64) (eps f64)
+                       (wh i64) (bh i64)) -> (pair sym any) !ffi
+    (let ((e (input-err slot 0 "group norm input")))
+      (cond
+        ((not (null e)) e)
+        ((or (fx< groups 1) (fx> groups (dim (rt/tensorslot-shape slot) 1))
+             (not (fx= (fxmod (dim (rt/tensorslot-shape slot) 1) groups) 0)))
+         (bad-arg "groups must divide the channel count"))
+        ((or (not (finite? eps)) (f64< eps 0.0)) (bad-arg "eps must be finite and non-negative"))
+        (t (let ((wr (affine-slot st wh (dim (rt/tensorslot-shape slot) 1) "group norm weight")))
+             (if (err? wr)
+               wr
+               (let ((br (affine-slot st bh (dim (rt/tensorslot-shape slot) 1) "group norm bias")))
+                 (if (err? br) br (group-run st slot groups eps (cdr wr) (cdr br))))))))))
+
+  ;; CPU_GROUPNORM in groups eps weight bias over [N, C, ...], exact f64 in two passes.
+  (def- h-groupnorm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 5))
+      (bad-arg "CPU_GROUPNORM needs 5 arguments")
+      (let ((tr (tensor-arg st args 0 "input")))
+        (if (err? tr)
+          tr
+          (let ((gr (rt/arg-i64 args 1 "groups")))
+            (if (err? gr)
+              gr
+              (let ((er (arg-num args 2 "eps")))
+                (cond
+                  ((err? er) er)
+                  ((or (arg-handle-huge? args 3) (arg-handle-huge? args 4))
+                   (rt/err-val "ERR_STALE_HANDLE" "stale group norm affine handle"))
+                  (t
+                   (let ((hr (arg-ints args 3 2)))
+                   (if (err? hr)
+                     hr
+                     (group-checked st (cdr tr) (cdr gr) (cdr er)
+                                    (dim (cdr hr) 0) (dim (cdr hr) 1)))))))))))))
+
+  ;; Map an interpolation name to 0, 1, or 2, with -1 for anything else.
+  (def- interp-mode ((s str)) -> i64
+    (cond ((equal s "nearest") 0) ((equal s "bilinear") 1) ((equal s "bicubic") 2) (t -1)))
+
+  ;; Pixel-center source coordinate. Bicubic keeps negative coordinates for its border taps.
+  (def- src-coord ((dst i64) (in i64) (out i64) (align i64) (cubic i64)) -> f64
+    (if (fx= align 1)
+      (if (fx= out 1)
+        0.0
+        (f64/ (f64* (f64 dst) (f64 (fx- in 1))) (f64 (fx- out 1))))
+      (let ((s (f64- (f64/ (f64* (f64+ (f64 dst) 0.5) (f64 in)) (f64 out)) 0.5)))
+        (if (and (fx= cubic 0) (f64< s 0.0)) 0.0 s))))
+
+  ;; Read one spatial tap with both coordinates clamped to the border.
+  (def- tap ((p i64) (dt i64) (g Geom) (n i64) (c i64) (y i64) (x i64)) -> f64 !ffi
+    (rd p dt (idx4 n c (clamp-i y 0 (fx- (geom-h g) 1)) (clamp-i x 0 (fx- (geom-w g) 1))
+                   (geom-c g) (geom-h g) (geom-w g))))
+
+  ;; Keys cubic kernel with a = -0.75. Its four taps sum to 1 and reproduce linears inside.
+  (def- cubic-w ((x f64)) -> f64
+    (let* ((a (fabs x))
+           (a2 (f64* a a))
+           (a3 (f64* a2 a)))
+      (cond
+        ((f64< a 1.0) (f64+ (f64- (f64* 1.25 a3) (f64* 2.25 a2)) 1.0))
+        ((f64< a 2.0)
+         (f64+ (f64- (f64- (f64* 3.75 a2) (f64* 0.75 a3)) (f64* 6.0 a)) 3.0))
+        (t 0.0))))
+
+  ;; One bicubic row of four clamped taps, each divided by scale first. A
+  ;; tap whose kernel weight is exactly zero is skipped rather than
+  ;; multiplied in, because 0 * Inf is NaN: at the same size the three
+  ;; off-center weights are all zero, so an infinite pixel elsewhere in
+  ;; the row can't poison a finite output.
+  (def- bicubic-x ((p i64) (dt i64) (g Geom) (n i64) (c i64) (y i64) (x0 i64) (tx f64)
+                   (k i64) (acc f64) (scale f64)) -> f64 !ffi
+    (if (fx>= k 4)
+      acc
+      (let ((w (cubic-w (f64- (f64 (fx- k 1)) tx))))
+        (bicubic-x p dt g n c y x0 tx (fx+ k 1)
+                   (if (f64= w 0.0)
+                     acc
+                     (f64+ acc (f64* w (f64/ (tap p dt g n c y (fx+ (fx- x0 1) k)) scale))))
+                   scale))))
+
+  ;; Four bicubic rows combined by the vertical kernel, with the same
+  ;; zero-weight skip: a row the kernel doesn't reach isn't even sampled.
+  (def- bicubic-y ((p i64) (dt i64) (g Geom) (n i64) (c i64) (y0 i64) (x0 i64) (ty f64)
+                   (tx f64) (k i64) (acc f64) (scale f64)) -> f64 !ffi
+    (if (fx>= k 4)
+      acc
+      (let ((w (cubic-w (f64- (f64 (fx- k 1)) ty))))
+        (bicubic-y p dt g n c y0 x0 ty tx (fx+ k 1)
+                   (if (f64= w 0.0)
+                     acc
+                     (f64+ acc (f64* w (bicubic-x p dt g n c (fx+ (fx- y0 1) k)
+                                                  x0 tx 0 0.0 scale))))
+                   scale))))
+
+  ;; Fold one live tap into the scan that decides how a sample accumulates.
+  (def- tap-scan-add ((a TapScan) (v f64)) -> TapScan
+    (if (fx= (tapscan-seen a) 0)
+      (make-tapscan v (fabs v) 1 (if (finite? v) 1 0) 1)
+      (make-tapscan (tapscan-first a)
+                    (f-max (tapscan-peak a) (fabs v))
+                    (if (and (fx= (tapscan-same a) 1) (f64= v (tapscan-first a))) 1 0)
+                    (if (and (fx= (tapscan-finite a) 1) (finite? v)) 1 0)
+                    1)))
+
+  ;; Scan the live taps of one bicubic row, skipping zero-weight taps just
+  ;; as the accumulation does, so an infinity the kernel can't reach never
+  ;; pushes a finite sample onto the unscaled path.
+  (def- tap-scan-x ((p i64) (dt i64) (g Geom) (n i64) (c i64) (y i64) (x0 i64) (tx f64)
+                    (k i64) (a TapScan)) -> TapScan !ffi
+    (if (fx>= k 4)
+      a
+      (tap-scan-x p dt g n c y x0 tx (fx+ k 1)
+                  (if (f64= (cubic-w (f64- (f64 (fx- k 1)) tx)) 0.0)
+                    a
+                    (tap-scan-add a (tap p dt g n c y (fx+ (fx- x0 1) k)))))))
+
+  ;; Scan every live tap of one bicubic sample.
+  (def- tap-scan-y ((p i64) (dt i64) (g Geom) (n i64) (c i64) (y0 i64) (x0 i64) (ty f64)
+                    (tx f64) (k i64) (a TapScan)) -> TapScan !ffi
+    (if (fx>= k 4)
+      a
+      (tap-scan-y p dt g n c y0 x0 ty tx (fx+ k 1)
+                  (if (f64= (cubic-w (f64- (f64 (fx- k 1)) ty)) 0.0)
+                    a
+                    (tap-scan-x p dt g n c (fx+ (fx- y0 1) k) x0 tx 0 a)))))
+
+  ;; One bicubic sample, scaled so its arithmetic can't overflow on the
+  ;; way to a representable answer. The kernel's weights sum to one, but
+  ;; its two positive center taps can sum past the f64 range before the
+  ;; last negative tap arrives, so a
+  ;; constant 1.7e308 image used to overflow midway and land on NaN or
+  ;; Inf. Equal live taps return their value at once, which keeps
+  ;; constants exact at any magnitude. Otherwise the taps are divided by
+  ;; their peak magnitude before the weights combine them, and the result
+  ;; is multiplied back afterwards, so only a genuine overshoot past the
+  ;; f64 range can overflow. A sample with an infinity or NaN among its
+  ;; live taps keeps the unscaled arithmetic, because dividing by an
+  ;; infinite peak would turn every finite tap into NaN.
+  (def- bicubic-at ((p i64) (dt i64) (g Geom) (n i64) (c i64) (y0 i64) (x0 i64) (ty f64)
+                    (tx f64)) -> f64 !ffi
+    (let ((a (tap-scan-y p dt g n c y0 x0 ty tx 0 (make-tapscan 0.0 0.0 1 1 0))))
+      (cond
+        ((fx= (tapscan-same a) 1) (tapscan-first a))
+        ((fx= (tapscan-finite a) 0) (bicubic-y p dt g n c y0 x0 ty tx 0 0.0 1.0))
+        (t (f64* (bicubic-y p dt g n c y0 x0 ty tx 0 0.0 (tapscan-peak a))
+                 (tapscan-peak a))))))
+
+  ;; One linear interpolation that keeps infinities honest. Equal ends
+  ;; return at once, so interpolating +Inf with +Inf (every tap of a 1x1
+  ;; image, say) stays +Inf instead of becoming Inf - Inf, and a constant
+  ;; stays exact. Endpoints return at once too, so 0 * Inf never runs.
+  ;; Between them (1 - t) * a + t * b avoids the subtraction that turned
+  ;; an infinite end into NaN, and opposite infinities still meet at NaN.
+  (def- lerp ((a f64) (b f64) (t f64)) -> f64
+    (cond
+      ((f64= a b) a)
+      ((f64= t 0.0) a)
+      ((f64= t 1.0) b)
+      (t (f64+ (f64* (f64- 1.0 t) a) (f64* t b)))))
+
+  ;; Bilinear sample in lerp form, which keeps constants and identity resizes exact.
+  (def- bilinear-at ((p i64) (dt i64) (g Geom) (n i64) (c i64) (sy f64) (sx f64)) -> f64 !ffi
+    (let* ((y0 (f2i (f64-floor sy)))
+           (x0 (f2i (f64-floor sx)))
+           (ty (f64- sy (f64 y0)))
+           (tx (f64- sx (f64 x0)))
+           (top (lerp (tap p dt g n c y0 x0) (tap p dt g n c y0 (fx+ x0 1)) tx))
+           (bot (lerp (tap p dt g n c (fx+ y0 1) x0)
+                      (tap p dt g n c (fx+ y0 1) (fx+ x0 1)) tx)))
+      (lerp top bot ty)))
+
+  ;; Sample one output pixel. Nearest uses floor of the scaled index, ignoring align_corners.
+  (def- interp-at ((p i64) (dt i64) (g Geom) (s InterpSpec) (n i64) (c i64)
+                   (oy i64) (ox i64)) -> f64 !ffi
+    (cond
+      ((fx= (interpspec-mode s) 0)
+       (tap p dt g n c (fx/ (fx* oy (geom-h g)) (geom-oh g))
+            (fx/ (fx* ox (geom-w g)) (geom-ow g))))
+      ((fx= (interpspec-mode s) 1)
+       (bilinear-at p dt g n c (src-coord oy (geom-h g) (geom-oh g) (interpspec-align s) 0)
+                    (src-coord ox (geom-w g) (geom-ow g) (interpspec-align s) 0)))
+      (t (let* ((sy (src-coord oy (geom-h g) (geom-oh g) (interpspec-align s) 1))
+                (sx (src-coord ox (geom-w g) (geom-ow g) (interpspec-align s) 1))
+                (y0 (f2i (f64-floor sy)))
+                (x0 (f2i (f64-floor sx))))
+           (bicubic-at p dt g n c y0 x0 (f64- sy (f64 y0)) (f64- sx (f64 x0)))))))
+
+  ;; Fill an interpolated NCHW output by flat index.
+  (def- interp-loop ((p i64) (dt i64) (out i64) (g Geom) (s InterpSpec)
+                     (i i64) (total i64)) -> i64 !ffi
+    (if (fx>= i total)
+      0
+      (let* ((ox (fxmod i (geom-ow g)))
+             (t1 (fx/ i (geom-ow g)))
+             (oy (fxmod t1 (geom-oh g)))
+             (t2 (fx/ t1 (geom-oh g)))
+             (c (fxmod t2 (geom-c g)))
+             (n (fx/ t2 (geom-c g))))
+        (wr! out dt i (interp-at p dt g s n c oy ox))
+        (interp-loop p dt out g s (fx+ i 1) total))))
+
+  ;; Validate interpolation size, mode, and flag before allocating.
+  (def- interp-checked ((st rt/RtState) (slot rt/TensorSlot) (oh i64) (ow i64)
+                        (mode i64) (align i64)) -> (pair sym any) !ffi
+    (let ((e (input-err slot 4 "interpolation input")))
+      (cond
+        ((not (null e)) e)
+        ((not (and (in-range? oh 1 1048576) (in-range? ow 1 1048576)))
+         (bad-arg "interpolation output size out of range"))
+        ((fx< mode 0) (bad-arg "mode must be nearest, bilinear, or bicubic"))
+        ((not (flag? align)) (bad-arg "align_corners must be 0 or 1"))
+        (t (let* ((shape (rt/tensorslot-shape slot))
+                  (r (alloc-out st (rt/tensorslot-dtype slot)
+                                (list (dim shape 0) (dim shape 1) oh ow))))
+             (if (err? r)
+               r
+               (let ((out (cdr r)))
+                 (interp-loop (rt/tensorslot-host-ptr slot) (rt/tensorslot-dtype slot)
+                              (rt/tensorslot-host-ptr out)
+                              (make-geom (dim shape 0) (dim shape 1) (dim shape 2)
+                                         (dim shape 3) oh ow)
+                              (make-interpspec mode align) 0 (rt/tensorslot-numel out))
+                 (rt/ok-val (rt/tensorslot-handle out)))))))))
+
+  ;; CPU_INTERPOLATE_2D in out_h out_w mode align_corners. There is no antialiasing.
+  (def- h-interpolate ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 5))
+      (bad-arg "CPU_INTERPOLATE_2D needs 5 arguments")
+      (let ((tr (tensor-arg st args 0 "input")))
+        (if (err? tr)
+          tr
+          (let ((pr (arg-ints args 1 2)))
+            (if (err? pr)
+              pr
+              (let ((mr (rt/arg-str args 3 "mode")))
+                (if (err? mr)
+                  mr
+                  (let ((ar (rt/arg-i64 args 4 "align_corners")))
+                    (if (err? ar)
+                      ar
+                      (interp-checked st (cdr tr) (dim (cdr pr) 0) (dim (cdr pr) 1)
+                                      (interp-mode (cdr mr)) (cdr ar))))))))))))
+
+  ;; Frequencies theta^(-4i/D) for the D/4 pairs of either axis.
+  (def- fill-freqs ((v !f64-vec) (i i64) (count i64) (d i64) (theta f64)) -> !f64-vec
+    (if (fx>= i count)
+      v
+      (fill-freqs (f64-vec-set v i (mp/pow theta (f64- 0.0 (f64/ (f64 (fx* 4 i)) (f64 d)))))
+                  (fx+ i 1) count d theta)))
+
+  ;; Rotate every interleaved pair. Rows own the first half of D, columns own the rest.
+  (def- rope-loop ((p i64) (dt i64) (out i64) (s RopeSpec) (freqs f64-vec)
+                   (k i64) (pairs i64)) -> i64 !ffi
+    (if (fx>= k pairs)
+      0
+      (let* ((half (fx/ (ropespec-d s) 2))
+             (quarter (fx/ (ropespec-d s) 4))
+             (dp (fxmod k half))
+             (token (fx/ k half))
+             (x (fxmod token (ropespec-w s)))
+             (y (fxmod (fx/ token (ropespec-w s)) (ropespec-h s)))
+             (row (fx< dp quarter))
+             (angle0 (f64* (f64 (if row y x))
+                           (f64-vec-ref freqs (if row dp (fx- dp quarter)))))
+             (angle (if (fx= (ropespec-inverse s) 1) (f64- 0.0 angle0) angle0))
+             (cs (mp/cos angle))
+             (sn (mp/sin angle))
+             (base (fx+ (fx* token (ropespec-d s)) (fx* 2 dp)))
+             (a (rd p dt base))
+             (b (rd p dt (fx+ base 1))))
+        (wr! out dt base (f64- (f64* a cs) (f64* b sn)))
+        (wr! out dt (fx+ base 1) (f64+ (f64* a sn) (f64* b cs)))
+        (rope-loop p dt out s freqs (fx+ k 1) pairs))))
+
+  ;; Validate axial RoPE shape and theta, then rotate a same-shape copy.
+  (def- rope-checked ((st rt/RtState) (slot rt/TensorSlot) (theta f64)
+                      (inverse i64)) -> (pair sym any) !ffi
+    (let ((e (input-err slot 4 "2D RoPE input")))
+      (cond
+        ((not (null e)) e)
+        ((or (not (fx= (fxmod (dim (rt/tensorslot-shape slot) 3) 4) 0))
+             (fx> (dim (rt/tensorslot-shape slot) 3) 1048576))
+         (bad-shape "2D RoPE needs D divisible by 4 and no more than 1048576"))
+        ((or (not (finite? theta)) (not (f64> theta 0.0)))
+         (bad-arg "theta must be finite and positive"))
+        ((not (flag? inverse)) (bad-arg "inverse must be 0 or 1"))
+        (t (let* ((shape (rt/tensorslot-shape slot))
+                  (r (alloc-out st (rt/tensorslot-dtype slot) shape)))
+             (if (err? r)
+               r
+               (let ((out (cdr r)))
+                 (rope-loop (rt/tensorslot-host-ptr slot) (rt/tensorslot-dtype slot)
+                            (rt/tensorslot-host-ptr out)
+                            (make-ropespec (dim shape 1) (dim shape 2) (dim shape 3) inverse)
+                            (fill-freqs (f64-vec-make (fx/ (dim shape 3) 4) 0.0) 0
+                                        (fx/ (dim shape 3) 4) (dim shape 3) theta)
+                            0 (fx/ (rt/tensorslot-numel slot) 2))
+                 (rt/ok-val (rt/tensorslot-handle out)))))))))
+
+  ;; CPU_ROPE_2D in theta inverse over [N, H, W, D], flattening batch and heads into N.
+  (def- h-rope ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 3))
+      (bad-arg "CPU_ROPE_2D needs 3 arguments")
+      (let ((tr (tensor-arg st args 0 "input")))
+        (if (err? tr)
+          tr
+          (let ((th (arg-num args 1 "theta")))
+            (if (err? th)
+              th
+              (let ((ir (rt/arg-i64 args 2 "inverse")))
+                (if (err? ir) ir (rope-checked st (cdr tr) (cdr th) (cdr ir))))))))))
+
+  ;; Slaney or HTK hertz-to-mel conversion, selected by scale code 0 or 1.
+  (def- hz-to-mel ((f f64) (scale i64)) -> f64
+    (cond
+      ((fx= scale 1)
+       (f64* 2595.0 (f64/ (mp/log (f64+ 1.0 (f64/ f 700.0))) (ln10))))
+      ((f64< f 1000.0) (f64/ f (f64/ 200.0 3.0)))
+      (t (f64+ 15.0 (f64/ (mp/log (f64/ f 1000.0)) (f64/ (mp/log 6.4) 27.0))))))
+
+  ;; The exact inverse of hz-to-mel for either scale.
+  (def- mel-to-hz ((m f64) (scale i64)) -> f64
+    (cond
+      ((fx= scale 1)
+       (f64* 700.0 (f64- (mp/exp (f64* (ln10) (f64/ m 2595.0))) 1.0)))
+      ((f64< m 15.0) (f64* m (f64/ 200.0 3.0)))
+      (t (f64* 1000.0 (mp/exp (f64* (f64/ (mp/log 6.4) 27.0) (f64- m 15.0)))))))
+
+  ;; Map a mel scale name to a code, with -1 for anything else.
+  (def- mel-scale-code ((s str)) -> i64
+    (cond ((equal s "slaney") 0) ((equal s "htk") 1) (t -1)))
+  ;; Map a mel norm name to a code, with -1 for anything else.
+  (def- mel-norm-code ((s str)) -> i64
+    (cond ((equal s "none") 0) ((equal s "slaney") 1) (t -1)))
+  ;; Map a log base name to a code, with -1 for anything else.
+  (def- log-code ((s str)) -> i64
+    (cond ((equal s "ln") 0) ((equal s "log10") 1) (t -1)))
+
+  ;; Validate a mel recipe, including the f64-vec cap on the full matrix.
+  (def- mel-err ((n-fft i64) (n-mels i64) (sr f64) (f-min f64) (f-max f64)
+                 (scale i64) (norm i64)) -> any
+    (cond
+      ((not (and (in-range? n-fft 2 65536) (in-range? n-mels 1 4096)))
+       (bad-arg "n_fft or n_mels out of range"))
+      ((fx< scale 0) (bad-arg "mel_scale must be slaney or htk"))
+      ((fx< norm 0) (bad-arg "norm must be slaney or none"))
+      ((or (not (finite? sr)) (not (f64> sr 0.0)) (f64> sr 10000000.0))
+       (bad-arg "sample_rate must be finite, positive, and no more than 10 MHz"))
+      ((or (not (finite? f-min)) (not (finite? f-max)) (f64< f-min 0.0)
+           (not (f64< f-min f-max)) (f64> f-max (f64/ sr 2.0)))
+       (bad-arg "need 0 <= f_min < f_max <= sample_rate / 2"))
+      ((fx> n-mels (fx/ 33554432 (fx+ (fx/ n-fft 2) 1)))
+       (bad-arg "mel filterbank is too large"))
+      (t nil)))
+
+  ;; The n_mels+2 filter edges, evenly spaced in mel and converted back to hertz.
+  (def- fill-points ((v !f64-vec) (i i64) (count i64) (s MelSpec)
+                     (lo f64) (hi f64)) -> !f64-vec
+    (if (fx>= i count)
+      v
+      (fill-points (f64-vec-set v i
+                                (mel-to-hz (f64+ lo (f64/ (f64* (f64- hi lo) (f64 i))
+                                                          (f64 (fx- count 1))))
+                                           (melspec-scale s)))
+                   (fx+ i 1) count s lo hi)))
+
+  ;; One triangular weight, optionally scaled by Slaney area normalization
+  ;; 2/(hi-lo). A band whose edges rounded to the same f64 -- a very narrow
+  ;; frequency range cut into many mels does this -- has no width to divide
+  ;; by, and 0 * (2/0) would put NaN in the whole row. Such a band
+  ;; contributes nothing, which is what its zero area means. Subnormal
+  ;; widths need the same care one step later: a band a few times 1e-315
+  ;; wide keeps distinct edges, yet 2/(hi-lo) overflows to Inf, so a zero
+  ;; triangle returns at once and a scale that isn't finite contributes
+  ;; nothing either.
+  (def- mel-weight ((pts f64-vec) (m i64) (freq f64) (norm i64)) -> f64
+    (let ((lo (f64-vec-ref pts m))
+          (center (f64-vec-ref pts (fx+ m 1)))
+          (hi (f64-vec-ref pts (fx+ m 2))))
+      (if (or (not (f64> center lo)) (not (f64> hi center)))
+        0.0
+        (let ((tri (f-max 0.0 (f-min (f64/ (f64- freq lo) (f64- center lo))
+                                     (f64/ (f64- hi freq) (f64- hi center))))))
+          (cond
+            ((f64= tri 0.0) 0.0)
+            ((fx= norm 1)
+             (let ((scale (if (f64> hi lo) (f64/ 2.0 (f64- hi lo)) 0.0)))
+               (if (and (finite? scale) (f64> scale 0.0)) (f64* tri scale) 0.0)))
+            (t tri))))))
+
+  ;; Fill the row-major [n_mels, n_fft/2+1] matrix at FFT bin frequencies.
+  (def- fill-mel ((v !f64-vec) (i i64) (total i64) (s MelSpec) (pts f64-vec)) -> !f64-vec
+    (if (fx>= i total)
+      v
+      (let* ((m (fx/ i (melspec-bins s)))
+             (k (fxmod i (melspec-bins s)))
+             (freq (f64/ (f64* (f64 k) (melspec-sample-rate s)) (f64 (melspec-n-fft s)))))
+        (fill-mel (f64-vec-set v i (mel-weight pts m freq (melspec-norm s)))
+                  (fx+ i 1) total s pts))))
+
+  ;; Build a complete filterbank vector from a validated recipe.
+  (def- build-mel ((s MelSpec)) -> f64-vec
+    (let* ((count (fx+ (melspec-n-mels s) 2))
+           (pts (fill-points (f64-vec-make count 0.0) 0 count s
+                             (hz-to-mel (melspec-f-min s) (melspec-scale s))
+                             (hz-to-mel (melspec-f-max s) (melspec-scale s)))))
+      (fill-mel (f64-vec-make (fx* (melspec-n-mels s) (melspec-bins s)) 0.0) 0
+                (fx* (melspec-n-mels s) (melspec-bins s)) s pts)))
+
+  ;; The weight as the output dtype can hold it. mel-weight already drops
+  ;; a scale that isn't a finite f64, but a sample rate of 1e-40 leaves a
+  ;; perfectly finite f64 scale near 1e41, and storing that in f32 turns
+  ;; it into Inf. A weight past the f32 rounding threshold therefore
+  ;; contributes nothing, for the same reason an infinite scale does. The
+  ;; threshold is the midpoint between the largest f32 and 2^128, which
+  ;; is where rounding to f32 stops landing on a finite value.
+  (def- mel-stored ((dt i64) (v f64)) -> f64
+    (if (and (fx= dt 0) (not (f64< (fabs v) 3.4028235677973366e38))) 0.0 v))
+
+  ;; Copy a filterbank into a tensor, rounding once per element.
+  (def- vec-to-tensor ((v f64-vec) (out i64) (dt i64) (i i64) (total i64)) -> i64 !ffi
+    (if (fx>= i total)
+      0
+      (progn (wr! out dt i (mel-stored dt (f64-vec-ref v i)))
+             (vec-to-tensor v out dt (fx+ i 1) total))))
+
+  ;; Allocate and store a filterbank after resolving an f_max of 0 to Nyquist.
+  (def- filterbank-checked ((st rt/RtState) (dt i64) (n-fft i64) (n-mels i64) (sr f64)
+                            (f-min f64) (f-max0 f64) (scale i64) (norm i64)) -> (pair sym any) !ffi
+    (let* ((f-max (if (f64= f-max0 0.0) (f64/ sr 2.0) f-max0))
+           (e (mel-err n-fft n-mels sr f-min f-max scale norm)))
+      (cond
+        ((not (or (fx= dt 0) (fx= dt 1)))
+         (rt/err-val "ERR_DTYPE" "mel filterbank needs f32 or f64"))
+        ((not (null e)) e)
+        (t (let* ((s (make-melspec n-fft n-mels (fx+ (fx/ n-fft 2) 1) scale norm sr f-min f-max))
+                  (r (alloc-out st dt (list n-mels (melspec-bins s)))))
+             (if (err? r)
+               r
+               (let ((out (cdr r)))
+                 (vec-to-tensor (build-mel s) (rt/tensorslot-host-ptr out) dt 0
+                                (rt/tensorslot-numel out))
+                 (rt/ok-val (rt/tensorslot-handle out)))))))))
+
+  ;; Read the three audio floats and two names shared by the filterbank wire tail.
+  (def- h-filterbank ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 8))
+      (bad-arg "CPU_MEL_FILTERBANK needs 8 arguments")
+      (let ((dr (rt/arg-dtype args 0 "dtype")))
+        (if (err? dr)
+          dr
+          (let ((ir (arg-ints args 1 2)))
+            (if (err? ir)
+              ir
+              (let ((sr (arg-num args 3 "sample_rate")))
+                (if (err? sr)
+                  sr
+                  (let ((lo (arg-num args 4 "f_min")))
+                    (if (err? lo)
+                      lo
+                      (let ((hi (arg-num args 5 "f_max")))
+                        (if (err? hi)
+                          hi
+                          (let ((sc (rt/arg-str args 6 "mel_scale")))
+                            (if (err? sc)
+                              sc
+                              (let ((nrr (rt/arg-str args 7 "norm")))
+                                (if (err? nrr)
+                                  nrr
+                                  (filterbank-checked st (cdr dr) (dim (cdr ir) 0)
+                                                      (dim (cdr ir) 1) (cdr sr) (cdr lo)
+                                                      (cdr hi) (mel-scale-code (cdr sc))
+                                                      (mel-norm-code (cdr nrr)))))))))))))))))))
+
+  ;; Reflect an index without repeating either endpoint, periodically for short signals.
+  (def- reflect-idx ((i i64) (samples i64)) -> i64
+    (if (fx= samples 1)
+      0
+      (let* ((period (fx- (fx* 2 samples) 2))
+             (m (fxmod i period)))
+        (if (fx< m samples) m (fx- period m)))))
+
+  ;; Periodic Hann window, matching a DFT-length analysis window rather than a symmetric one.
+  (def- fill-window ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      v
+      (fill-window (f64-vec-set v i
+                                (f64- 0.5 (f64* 0.5 (mp/cos (f64/ (f64* (f64* 2.0 (pi)) (f64 i))
+                                                                   (f64 n))))))
+                   (fx+ i 1) n)))
+
+  ;; Gather and window one frame, reflecting only when centering asks for padded samples.
+  (def- fill-frame ((v !f64-vec) (p i64) (dt i64) (s LogSpec) (window f64-vec)
+                    (frame i64) (j i64)) -> !f64-vec !ffi
+    (if (fx>= j (logspec-n-fft s))
+      v
+      (let* ((raw (fx- (fx+ (fx* frame (logspec-hop s)) j)
+                       (if (fx= (logspec-center s) 1) (fx/ (logspec-n-fft s) 2) 0)))
+             (i (if (fx= (logspec-center s) 1) (reflect-idx raw (logspec-samples s)) raw)))
+        (fill-frame (f64-vec-set v j (f64* (rd p dt i) (f64-vec-ref window j)))
+                    p dt s window frame (fx+ j 1)))))
+
+  ;; Peak magnitude of one frame, or -1 when a sample isn't finite. The
+  ;; windowed frame is what this scans, so an infinity sitting under the
+  ;; Hann window's zero endpoint already reads as the NaN it became.
+  (def- frame-peak ((frame f64-vec) (j i64) (n i64) (peak f64)) -> f64
+    (if (fx>= j n)
+      peak
+      (let ((x (f64-vec-ref frame j)))
+        (if (finite? x)
+          (frame-peak frame (fx+ j 1) n (f-max peak (fabs x)))
+          -1.0))))
+
+  ;; Divide one frame by its peak. Division rather than a reciprocal,
+  ;; because the reciprocal of a subnormal peak is Inf, while each
+  ;; quotient still lands in [-1, 1]. A reciprocal is used once the peak
+  ;; is large enough that 1/peak is a finite, subnormal-free value, and
+  ;; the two forms differ by an ulp at most.
+  (def- scale-frame ((v !f64-vec) (frame f64-vec) (peak f64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n)
+      v
+      (scale-frame (f64-vec-set v j (f64/ (f64-vec-ref frame j) peak))
+                   frame peak (fx+ j 1) n)))
+
+  ;; The same, one multiply per lane instead of one division.
+  (def- scale-frame-recip ((v !f64-vec) (frame f64-vec) (inv f64) (j i64) (n i64)) -> !f64-vec
+    (if (fx>= j n)
+      v
+      (scale-frame-recip (f64-vec-set v j (f64* (f64-vec-ref frame j) inv))
+                         frame inv (fx+ j 1) n)))
+
+  ;; Power in every non-negative bin of a real FFT result.
+  (def- fill-power ((v !f64-vec) (re f64-vec) (im f64-vec) (k i64) (bins i64)) -> !f64-vec
+    (if (fx>= k bins)
+      v
+      (let ((a (f64-vec-ref re k)) (b (f64-vec-ref im k)))
+        (fill-power (f64-vec-set v k (f64+ (f64* a a) (f64* b b)))
+                    re im (fx+ k 1) bins))))
+
+  ;; One frame's power spectrum through num.fft, in O(n_fft log n_fft) per
+  ;; frame. The plan carries a radix-2/4 Cooley-Tukey transform for a
+  ;; power-of-two length and Bluestein's chirp-z transform for any other
+  ;; length, so no length falls back to a direct DFT. Three cases need
+  ;; care around the library, which rightly refuses non-finite inputs and
+  ;; spectra:
+  ;; - A non-finite sample makes the whole frame NaN, which is what the
+  ;;   direct DFT produced too. Its bin 0 always held NaN, and every mel
+  ;;   row dots against bin 0, so no row escaped.
+  ;; - Silence stays exact zeros, and the log floor decides its output.
+  ;; - Anything else is divided by its peak magnitude first. A coherent
+  ;;   frame near 1e308 would otherwise overflow inside the butterflies,
+  ;;   and a subnormal frame would lose most of its bits there. Twice the
+  ;;   peak's log travels with the spectrum, and log-power adds it back
+  ;;   after the mel projection, so the power itself never has to exist
+  ;;   at a magnitude f64 can't hold.
+  ;; A nil result means the library refused a scaled finite frame, which
+  ;; its contract rules out; the caller turns that into ERR_INTERNAL
+  ;; rather than inventing a spectrum.
+  (def- frame-power ((frame f64-vec) (plan fft/FftPlan) (bins i64)) -> any
+    (let* ((n (f64-vec-len frame))
+           (peak (frame-peak frame 0 n 0.0)))
+      (cond
+        ((f64< peak 0.0)
+         (make-framepower (f64-vec-make bins (f64/ 0.0 0.0)) 0.0 1))
+        ((f64= peak 0.0) (make-framepower (f64-vec-make bins 0.0) 0.0 0))
+        (t (match (fft/rfft-with-plan
+                   (if (f64> peak 1.0e-300)
+                   (scale-frame-recip (f64-vec-make n 0.0) frame (f64/ 1.0 peak) 0 n)
+                   (scale-frame (f64-vec-make n 0.0) frame peak 0 n)) plan)
+             ((res/Err _) nil)
+             ((res/Ok cv)
+              (make-framepower
+               (fill-power (f64-vec-make bins 0.0)
+                           (fft/complexvec-re cv) (fft/complexvec-im cv) 0 bins)
+               (f64* 2.0 (mp/log peak)) 0)))))))
+
+  ;; The plan length num.fft wants for a real transform: half the frame
+  ;; for an even length of at least four, where it packs the real samples
+  ;; into one half-size complex transform, and the frame itself otherwise.
+  (def- fft-plan-len ((n i64)) -> i64
+    (if (and (fx>= n 4) (fx= (fxmod n 2) 0)) (fx/ n 2) n))
+
+  ;; Peak weight of one mel row, or 0 for an empty or all-zero row. The
+  ;; projection divides each weight by this peak before the dot, so a row
+  ;; whose Slaney peak sits near the f64 range never forms w * power and
+  ;; overflows before the log can restore the scale.
+  (def- mel-peak ((mel f64-vec) (base i64) (k i64) (bins i64) (peak f64)) -> f64
+    (if (fx>= k bins)
+      peak
+      (mel-peak mel base (fx+ k 1) bins
+                (f-max peak (f64-vec-ref mel (fx+ base k))))))
+
+  ;; Dot one mel row with a power spectrum in f64, with each weight scaled by
+  ;; the row peak first: (w / peak) * power stays no larger than the power
+  ;; instead of forming w * power, which overflows when the peak is huge.
+  ;; The caller adds log(peak) back alongside 2 * log(frame_peak). Skipping
+  ;; a zero weight changes nothing, since adding 0.0 is exact and every term
+  ;; here is non-negative. The one case it would change is a NaN power,
+  ;; where 0 * NaN used to poison the row: write-mels never reaches this
+  ;; loop on that path, because frame-power marks it.
+  (def- mel-dot ((mel f64-vec) (base i64) (power f64-vec) (k i64) (bins i64)
+                 (peak f64) (acc f64)) -> f64
+    (if (fx>= k bins)
+      acc
+      (let ((w (f64-vec-ref mel (fx+ base k))))
+        (mel-dot mel base power (fx+ k 1) bins peak
+                 (if (f64= w 0.0)
+                   acc
+                   (f64+ acc (f64* (f64/ w peak) (f64-vec-ref power k))))))))
+
+  ;; Restore one mel row's scale and clamp it at the floor, both in the
+  ;; log domain. Clamping before the log would need the unscaled power,
+  ;; and that power is exactly what a huge frame couldn't represent. A
+  ;; row with no power at all takes the floor outright.
+  (def- log-power ((x f64) (log-scale f64) (s LogSpec)) -> f64
+    (let ((v (cond
+               ((nan? x) x)
+               ((not (f64> x 0.0)) (mp/log (logspec-floor s)))
+               (t (f-max (f64+ (mp/log x) log-scale) (mp/log (logspec-floor s)))))))
+      (if (fx= (logspec-log-code s) 1) (f64/ v (ln10)) v)))
+
+  ;; Write every mel row for one frame into the [n_mels, frames] output.
+  (def- write-mels ((out i64) (dt i64) (mel f64-vec) (fpow FramePower) (s LogSpec)
+                    (frame i64) (m i64)) -> i64 !ffi
+    (if (fx>= m (logspec-n-mels s))
+      0
+      (let* ((base (fx* m (logspec-bins s)))
+             (peak (mel-peak mel base 0 (logspec-bins s) 0.0))
+             (v (if (fx= (framepower-bad fpow) 1)
+                  (log-power (f64/ 0.0 0.0) 0.0 s)
+                  (log-power (if (f64> peak 0.0)
+                                 (mel-dot mel base (framepower-power fpow) 0
+                                            (logspec-bins s) peak 0.0)
+                                 0.0)
+                             (if (f64> peak 0.0)
+                               (f64+ (framepower-log-scale fpow) (mp/log peak))
+                               (framepower-log-scale fpow))
+                             s))))
+        (progn (wr! out dt (fx+ (fx* m (logspec-frames s)) frame) v)
+               (write-mels out dt mel fpow s frame (fx+ m 1))))))
+
+  ;; Run framing, windowing, FFT, mel projection, and the log clamp for
+  ;; every frame, answering false only when the FFT library refuses a
+  ;; frame it shouldn't. The mel projection costs O(n_mels * bins) a
+  ;; frame, which is what writing that many rows of bins costs at least.
+  (def- log-mel-loop ((p i64) (dt i64) (out i64) (s LogSpec) (mel f64-vec) (window f64-vec)
+                      (plan fft/FftPlan) (frame i64)) -> bool !ffi
+    (if (fx>= frame (logspec-frames s))
+      t
+      (let* ((fr (fill-frame (f64-vec-make (logspec-n-fft s) 0.0) p dt s window frame 0))
+             (fpow (frame-power fr plan (logspec-bins s))))
+        (if (null fpow)
+          nil
+          (progn
+            (write-mels out dt mel fpow s frame 0)
+            (log-mel-loop p dt out s mel window plan (fx+ frame 1)))))))
+
+  ;; Frame count for centered reflection or unpadded input, or -1 when no frame fits.
+  (def- frame-count ((samples i64) (n-fft i64) (hop i64) (center i64)) -> i64
+    (cond
+      ((fx= center 1)
+       (fx+ 1 (fx/ (fx- (fx+ samples (fx* 2 (fx/ n-fft 2))) n-fft) hop)))
+      ((fx< samples n-fft) -1)
+      (t (fx+ 1 (fx/ (fx- samples n-fft) hop)))))
+
+  ;; Build the reusable FFT plan, window, and filterbank once, then
+  ;; allocate and fill a spectrogram. The plan comes first, so a length
+  ;; the library won't plan never leaves an output tensor behind.
+  (def- log-mel-run ((st rt/RtState) (slot rt/TensorSlot) (s LogSpec)
+                     (mel-s MelSpec)) -> (pair sym any) !ffi
+    (match (fft/fft-plan-create (fft-plan-len (logspec-n-fft s)))
+      ((res/Err _) (rt/err-val "ERR_INTERNAL" "FFT plan creation failed"))
+      ((res/Ok plan)
+       (let ((r (alloc-out st (rt/tensorslot-dtype slot)
+                           (list (logspec-n-mels s) (logspec-frames s)))))
+         (if (err? r)
+           r
+           (let ((out (cdr r)))
+             (if (log-mel-loop (rt/tensorslot-host-ptr slot) (rt/tensorslot-dtype slot)
+                               (rt/tensorslot-host-ptr out) s (build-mel mel-s)
+                               (fill-window (f64-vec-make (logspec-n-fft s) 0.0) 0
+                                            (logspec-n-fft s))
+                               plan 0)
+               (rt/ok-val (rt/tensorslot-handle out))
+               (progn
+                 (rt/rt-tensor-free! st (rt/tensorslot-handle out))
+                 (rt/err-val "ERR_INTERNAL" "FFT refused a scaled frame")))))))))
+
+  ;; Validate a waveform and spectrogram recipe before any expensive table work.
+  (def- log-mel-checked ((st rt/RtState) (slot rt/TensorSlot) (ps (list i64)) (sr f64)
+                         (f-min f64) (f-max0 f64) (floor f64) (scale i64) (norm i64)
+                         (lg i64)) -> (pair sym any) !ffi
+    (let* ((e (input-err slot 1 "log-mel waveform"))
+           (n-fft (dim ps 0))
+           (hop (dim ps 1))
+           (n-mels (dim ps 2))
+           (center (dim ps 3))
+           (f-max (if (f64= f-max0 0.0) (f64/ sr 2.0) f-max0))
+           (me (mel-err n-fft n-mels sr f-min f-max scale norm)))
+      (cond
+        ((not (null e)) e)
+        ((not (null me)) me)
+        ((not (in-range? hop 1 16777216)) (bad-arg "hop out of range"))
+        ((not (flag? center)) (bad-arg "center must be 0 or 1"))
+        ((or (not (finite? floor)) (not (f64> floor 0.0)))
+         (bad-arg "log_floor must be finite and positive"))
+        ((fx< lg 0) (bad-arg "log_base must be ln or log10"))
+        (t (let* ((samples (dim (rt/tensorslot-shape slot) 0))
+                  (frames (frame-count samples n-fft hop center)))
+             (if (fx<= frames 0)
+               (bad-shape "waveform is shorter than one unpadded frame")
+               (log-mel-run st slot
+                            (make-logspec n-fft n-mels (fx+ (fx/ n-fft 2) 1) hop center
+                                          frames lg samples floor)
+                            (make-melspec n-fft n-mels (fx+ (fx/ n-fft 2) 1) scale norm
+                                          sr f-min f-max))))))))
+
+  ;; Parse the float and name tail of CPU_LOG_MEL_SPEC after its integer block.
+  (def- h-log-mel ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 12))
+      (bad-arg "CPU_LOG_MEL_SPEC needs 12 arguments")
+      (let ((tr (tensor-arg st args 0 "waveform")))
+        (if (err? tr)
+          tr
+          (let ((ir (arg-ints args 1 4)))
+            (if (err? ir)
+              ir
+              (let ((sr (arg-num args 5 "sample_rate")))
+                (if (err? sr)
+                  sr
+                  (let ((lo (arg-num args 6 "f_min")))
+                    (if (err? lo)
+                      lo
+                      (let ((hi (arg-num args 7 "f_max")))
+                        (if (err? hi)
+                          hi
+                          (let ((fl (arg-num args 8 "log_floor")))
+                            (if (err? fl)
+                              fl
+                              (let ((sc (rt/arg-str args 9 "mel_scale")))
+                                (if (err? sc)
+                                  sc
+                                  (let ((nrr (rt/arg-str args 10 "norm")))
+                                    (if (err? nrr)
+                                      nrr
+                                      (let ((lg (rt/arg-str args 11 "log_base")))
+                                        (if (err? lg)
+                                          lg
+                                          (log-mel-checked st (cdr tr) (cdr ir) (cdr sr)
+                                                           (cdr lo) (cdr hi) (cdr fl)
+                                                           (mel-scale-code (cdr sc))
+                                                           (mel-norm-code (cdr nrr))
+                                                           (log-code (cdr lg)))))))))))))))))))))))
+
+  ;; Every registered handler rechecks the session gates itself, so the exact
+  ;; ERR_SESSION_POISONED result doesn't depend on which dispatcher a caller
+  ;; used. verb-dispatch applies the same poison check first; this is the
+  ;; defense in depth behind it, and it also keeps CUDA sessions out of the
+  ;; one verb, the filterbank, that has no input tensor to check.
+  (defmacro session-gate (name handler)
+    `(def- ,name ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+       (cond
+         ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "session poisoned"))
+         ((rt/rt-is-cuda st)
+          (rt/err-val "ERR_UNSUPPORTED" "vision and audio verbs require the cpu backend"))
+         (t (,handler st args)))))
+
+  (session-gate g-max-pool h-max-pool)
+  (session-gate g-avg-pool h-avg-pool)
+  (session-gate g-adaptive h-adaptive)
+  (session-gate g-groupnorm h-groupnorm)
+  (session-gate g-interpolate h-interpolate)
+  (session-gate g-rope h-rope)
+  (session-gate g-filterbank h-filterbank)
+  (session-gate g-log-mel h-log-mel)
+
+  ;; Register all eight vision and audio verbs, returning the updated functional registry.
+  (def register-vision-audio-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (rt/verb-register!
+     (rt/verb-register!
+      (rt/verb-register!
+       (rt/verb-register!
+        (rt/verb-register!
+         (rt/verb-register!
+          (rt/verb-register!
+           (rt/verb-register! reg "CPU_MAX_POOL2D" g-max-pool)
+           "CPU_AVG_POOL2D" g-avg-pool)
+          "CPU_ADAPTIVE_AVG_POOL2D" g-adaptive)
+         "CPU_GROUPNORM" g-groupnorm)
+        "CPU_INTERPOLATE_2D" g-interpolate)
+       "CPU_ROPE_2D" g-rope)
+      "CPU_MEL_FILTERBANK" g-filterbank)
+     "CPU_LOG_MEL_SPEC" g-log-mel)))

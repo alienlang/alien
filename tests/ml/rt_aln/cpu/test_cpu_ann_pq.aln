@@ -1,0 +1,1171 @@
+;;; tests/ml/rt_aln/cpu/test_cpu_ann_pq.aln -- Pure-Alien IVF-PQ and filtered ANN tests
+;;;
+;;; The suite drives cpu.ann_pq only through its ANN_PQ verbs, so it covers the
+;;; protocol a runtime client sees rather than private structures. Almost every call
+;;; goes through ann-pq-call, which is the zero-!dyn direct dispatcher, and a small
+;;; registry section proves the registered handlers see the same indexes.
+;;;
+;;; The central case trains IVF-PQ on a clustered 1,000 by 32 slab with M=8, nlist=16,
+;;; and nprobe=4, then measures recall at 10 against exact flat search on the same
+;;; data. Filters get checked for compliance rather than trust: allowlists, bitmaps,
+;;; and per-position masks all have to return zero disallowed ids on both index kinds,
+;;; while still filling k slots from the probed lists. A degenerate codebook with one
+;;; centroid per training residual makes reconstruction exact, which pins the
+;;; asymmetric lookup-table arithmetic for L2 and inner product against the flat
+;;; oracle. Persistence cases require bit-identical files after a reload.
+;;;
+;;; Teardown frees every tracked index, removes every temporary file, and destroys
+;;; the runtime state, so a run leaves nothing behind.
+
+(import cpu.rt_iface :as rt)
+(import cpu.ann_pq :as pq)
+(import io.register :as io)
+
+(extern-c c-remove "remove" ((path c-str)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-symlink "symlink" ((target c-str) (link c-str)) -> i32)
+(extern-c c-mkdir "mkdir" ((path c-str) (mode i32)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-truncate "truncate" ((path c-str) (n i64)) -> i32)
+
+;; Test context: one runtime, one registry, a (checks . failures) log, and the list
+;; of index handles teardown has to free.
+(struct Ctx
+  (st rt/RtState)
+  (reg rt/VerbRegistry)
+  (log i64)
+  (indexes i64)
+  (pid i64))
+
+;; Records one check, naming it when it fails so the summary can list every failure.
+(def- check ((c Ctx) (name str) (ok bool)) -> i64 !ffi
+  (let ((s (ffi-handle-get (ctx-log c))))
+    (ffi-handle-set (ctx-log c)
+                    (cons (fx+ (car s) 1) (if ok (cdr s) (cons name (cdr s)))))))
+
+;; Calls one ANN_PQ verb through the direct dispatcher, with no dynamic capability.
+(def- call ((c Ctx) (verb str) (args (list str))) -> (pair sym any) !ffi
+  (pq/ann-pq-call (ctx-st c) verb args))
+
+;; Returns a call's payload, recording a failure when the call errors instead.
+(def- ok ((c Ctx) (name str) (r (pair sym any))) -> str !ffi
+  (progn
+    (check c (if (eq (car r) 'ok) name
+                 (cat name " [" (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r)) "]"))
+           (eq (car r) 'ok))
+    (if (eq (car r) 'ok) (cdr r) "")))
+
+;; Checks that a call failed with exactly the expected error code.
+(def- expect-err ((c Ctx) (name str) (r (pair sym any)) (code str)) -> i64 !ffi
+  (check c name (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))
+
+;; Remembers an index handle for teardown and returns it unchanged.
+(def- track ((c Ctx) (h str)) -> str !ffi
+  (progn
+    (if (fx> (len h) 0)
+      (ffi-handle-set (ctx-indexes c) (cons h (ffi-handle-get (ctx-indexes c))))
+      0)
+    h))
+
+;; Creates a tracked index through the direct dispatcher.
+(def- create ((c Ctx) (name str) (args (list str))) -> str !ffi
+  (track c (ok c name (call c "ANN_PQ_CREATE" args))))
+
+;; A per-process temporary path, so parallel suites never share a file.
+(def- path-of ((c Ctx) (suffix str)) -> str
+  (cat "/tmp/test_ann_pq_" (str (ctx-pid c)) "_" suffix ".bin"))
+
+;; True when two floats agree closely enough for a binary32 distance.
+(def- near ((a f64) (b f64)) -> bool
+  (let ((d (f64- a b)))
+    (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 0.001)))
+
+;; --- Tensor helpers ---
+
+;; Writes a float list into a tensor buffer.
+(def- write-f64s ((ptr i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-f32 ptr (fx* i 4) (car xs)) (write-f64s ptr (cdr xs) (fx+ i 1)))))
+
+;; Writes an f32 slab into a tensor buffer.
+(def- write-slab ((ptr i64) (v f32-vec) (i i64)) -> i64 !ffi
+  (if (fx>= i (f32-vec-len v))
+    0
+    (progn (ffi-write-f32 ptr (fx* i 4) (f32-vec-ref v i)) (write-slab ptr v (fx+ i 1)))))
+
+;; Makes a one-dimensional f32 tensor and returns its token.
+(def- f32-tensor ((c Ctx) (xs (list f64))) -> str !ffi
+  (let ((r (rt/rt-tensor-alloc! (ctx-st c) (rt/DT-F32) (list (len xs)) nil)))
+    (write-f64s (rt/tensorslot-host-ptr (cdr r)) xs 0)
+    (cat "h:" (str (rt/tensorslot-handle (cdr r))))))
+
+;; Makes an f32 tensor from a generated slab and returns its token.
+(def- slab-tensor ((c Ctx) (v f32-vec)) -> str !ffi
+  (let ((r (rt/rt-tensor-alloc! (ctx-st c) (rt/DT-F32) (list (f32-vec-len v)) nil)))
+    (write-slab (rt/tensorslot-host-ptr (cdr r)) v 0)
+    (cat "h:" (str (rt/tensorslot-handle (cdr r))))))
+
+;; Writes integer ids into a tensor buffer.
+(def- write-i64s ((ptr i64) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-i64 ptr (fx* i 8) (car xs)) (write-i64s ptr (cdr xs) (fx+ i 1)))))
+
+;; Writes bytes into a tensor buffer.
+(def- write-u8s ((ptr i64) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-u8 ptr i (car xs)) (write-u8s ptr (cdr xs) (fx+ i 1)))))
+
+;; Makes an i64 tensor and returns its token.
+(def- i64-tensor ((c Ctx) (xs (list i64))) -> str !ffi
+  (let ((r (rt/rt-tensor-alloc! (ctx-st c) (rt/DT-I64) (list (len xs)) nil)))
+    (write-i64s (rt/tensorslot-host-ptr (cdr r)) xs 0)
+    (cat "h:" (str (rt/tensorslot-handle (cdr r))))))
+
+;; Makes a u8 tensor and returns its token.
+(def- u8-tensor ((c Ctx) (xs (list i64))) -> str !ffi
+  (let ((r (rt/rt-tensor-alloc! (ctx-st c) (rt/DT-U8) (list (len xs)) nil)))
+    (write-u8s (rt/tensorslot-host-ptr (cdr r)) xs 0)
+    (cat "h:" (str (rt/tensorslot-handle (cdr r))))))
+
+;; Finds the first space in a payload.
+(def- find-space ((s str) (i i64)) -> i64
+  (cond
+    ((fx>= i (len s)) i)
+    ((fx= (byte s i) 32) i)
+    (t (find-space s (fx+ i 1)))))
+
+;; Splits a two-handle search payload at its space.
+(def- split2 ((s str)) -> (pair str str)
+  (let ((i (find-space s 0)))
+    (cons (sub s 0 i) (sub s (fx+ i 1) (len s)))))
+
+;; Parses a tensor handle or a plain count from a payload.
+(def- handle-of ((s str)) -> i64
+  (let ((r (rt/arg-i64 (list s) 0 "handle"))) (if (eq (car r) 'ok) (cdr r) -1)))
+
+;; Reads a label tensor back as a list.
+(def- labels-loop ((ptr i64) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i n)
+    (reverse acc)
+    (labels-loop ptr (fx+ i 1) n (cons (ffi-read-i64-fx ptr (fx* i 8)) acc))))
+
+;; Labels from a search payload.
+(def- labels ((c Ctx) (payload str)) -> (list i64) !ffi
+  (let ((r (rt/rt-tensor-get (ctx-st c) (handle-of (cdr (split2 payload))))))
+    (if (eq (car r) 'err)
+      (list)
+      (labels-loop (rt/tensorslot-host-ptr (cdr r)) 0 (rt/tensorslot-numel (cdr r)) (list)))))
+
+;; Reads a distance tensor back as a slab.
+(def- dists-loop ((ptr i64) (i i64) (n i64) (out f32-vec)) -> f32-vec !ffi
+  (if (fx>= i n)
+    out
+    (dists-loop ptr (fx+ i 1) n (f32-vec-set out i (ffi-read-f32 ptr (fx* i 4))))))
+
+;; Distances from a search payload.
+(def- dists ((c Ctx) (payload str)) -> f32-vec !ffi
+  (let ((r (rt/rt-tensor-get (ctx-st c) (handle-of (car (split2 payload))))))
+    (if (eq (car r) 'err)
+      (f32-vec-make 0 0.0)
+      (let ((n (rt/tensorslot-numel (cdr r))))
+        (dists-loop (rt/tensorslot-host-ptr (cdr r)) 0 n (f32-vec-make n 0.0))))))
+
+;; --- Generated data and result measures ---
+
+;; One MINSTD step for the clustered data generator.
+(def- minstd ((s i64)) -> i64
+  (let ((s1 (fxmod (fx* (if (fx= s 0) 1 s) 48271) 2147483647)))
+    (if (fx= s1 0) 1 s1)))
+
+;; A deterministic pseudo-random value in [0, 1) for one generator coordinate.
+(def- rand01 ((seed i64)) -> f64
+  (f64/ (f64 (minstd (minstd (minstd (fx+ 1 (fxmod seed 2147483646)))))) 2147483647.0))
+
+;; One clustered coordinate: a spread-out center plus bounded noise around it.
+(def- coord ((cluster i64) (point i64) (j i64)) -> f64
+  (f64+ (f64* (f64- (rand01 (fx+ (fx* cluster 131071) (fx* j 8191))) 0.5) 8.0)
+        (f64* (f64- (rand01 (fx+ (fx+ (fx* point 100003) (fx* j 4099)) 17)) 0.5) 1.5)))
+
+;; Fills a slab with clustered rows. Points cycle through clusters, and the point
+;; base shifts the noise stream so queries aren't copies of stored rows.
+(def- gen-loop ((out f32-vec) (i i64) (n i64) (d i64) (clusters i64) (base i64) (j i64)) -> f32-vec
+  (cond
+    ((fx>= i n) out)
+    ((fx>= j d) (gen-loop out (fx+ i 1) n d clusters base 0))
+    (t
+     (gen-loop (f32-vec-set out (fx+ (fx* i d) j) (coord (fxmod i clusters) (fx+ base i) j))
+               i n d clusters base (fx+ j 1)))))
+
+;; A clustered slab of n rows.
+(def- gen ((n i64) (d i64) (clusters i64) (base i64)) -> f32-vec
+  (gen-loop (f32-vec-make (fx* n d) 0.0) 0 n d clusters base 0))
+
+;; A contiguous slice of a generated slab, for incremental adds.
+(def- slice-loop ((v f32-vec) (off i64) (i i64) (n i64) (out f32-vec)) -> f32-vec
+  (if (fx>= i n) out (slice-loop v off (fx+ i 1) n (f32-vec-set out i (f32-vec-ref v (fx+ off i))))))
+
+;; Rows [row, row+n) of a slab with width d.
+(def- rows-of ((v f32-vec) (row i64) (n i64) (d i64)) -> f32-vec
+  (slice-loop v (fx* row d) 0 (fx* n d) (f32-vec-make (fx* n d) 0.0)))
+
+;; The first n elements of a label list.
+(def- take ((xs (list i64)) (n i64)) -> (list i64)
+  (cond
+    ((or (fx<= n 0) (null xs)) (list))
+    (t (cons (car xs) (take (cdr xs) (fx- n 1))))))
+
+;; Drops the first n elements of a label list.
+(def- skip ((xs (list i64)) (n i64)) -> (list i64)
+  (cond
+    ((or (fx<= n 0) (null xs)) xs)
+    (t (skip (cdr xs) (fx- n 1)))))
+
+;; True when a label appears in a list.
+(def- member ((x i64) (xs (list i64))) -> bool
+  (cond
+    ((null xs) nil)
+    ((fx= x (car xs)) t)
+    (t (member x (cdr xs)))))
+
+;; How many of one query's labels the oracle also returned for that query. Padding
+;; never counts, since -1 isn't a real id on either side.
+(def- hits ((got (list i64)) (want (list i64)) (acc i64)) -> i64
+  (cond
+    ((null got) acc)
+    ((and (fx>= (car got) 0) (member (car got) want)) (hits (cdr got) want (fx+ acc 1)))
+    (t (hits (cdr got) want acc))))
+
+;; Total recalled hits over nq queries of width k, compared query by query.
+(def- recall-loop ((got (list i64)) (want (list i64)) (q i64) (nq i64) (k i64) (acc i64)) -> i64
+  (if (fx>= q nq)
+    acc
+    (recall-loop got want (fx+ q 1) nq k
+                 (fx+ acc (hits (take (skip got (fx* q k)) k)
+                                (take (skip want (fx* q k)) k) 0)))))
+
+;; Recall of got against the exact want, as a ratio of all requested hits.
+(def- recall ((got (list i64)) (want (list i64)) (nq i64) (k i64)) -> f64
+  (f64/ (f64 (recall-loop got want 0 nq k 0)) (f64 (fx* nq k))))
+
+;; Ids in [0, n) with a given remainder, for allowlists.
+(def- ids-mod-loop ((i i64) (n i64) (mod i64) (rem i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((fx>= i n) (reverse acc))
+    ((fx= (fxmod i mod) rem) (ids-mod-loop (fx+ i 1) n mod rem (cons i acc)))
+    (t (ids-mod-loop (fx+ i 1) n mod rem acc))))
+
+;; Ids in [0, n) with a given remainder.
+(def- ids-mod ((n i64) (mod i64) (rem i64)) -> (list i64)
+  (ids-mod-loop 0 n mod rem (list)))
+
+;; One bitmap byte: bit b covers id 8*byte+b, least significant bit first.
+(def- bitmap-byte ((base i64) (b i64) (mod i64) (rem i64) (acc i64)) -> i64
+  (cond
+    ((fx>= b 8) acc)
+    ((fx= (fxmod (fx+ base b) mod) rem)
+     (bitmap-byte base (fx+ b 1) mod rem (fx+ acc (fxshl 1 b))))
+    (t (bitmap-byte base (fx+ b 1) mod rem acc))))
+
+;; Bitmap bytes covering ids below n with a given remainder.
+(def- bitmap-loop ((byte-i i64) (nbytes i64) (mod i64) (rem i64) (acc (list i64))) -> (list i64)
+  (if (fx>= byte-i nbytes)
+    (reverse acc)
+    (bitmap-loop (fx+ byte-i 1) nbytes mod rem
+                 (cons (bitmap-byte (fx* byte-i 8) 0 mod rem 0) acc))))
+
+;; A packed bitmap for ids below n with a given remainder.
+(def- bitmap-mod ((n i64) (mod i64) (rem i64)) -> (list i64)
+  (bitmap-loop 0 (fx/ (fx+ n 7) 8) mod rem (list)))
+
+;; One mask byte per position, nonzero exactly for a given remainder.
+(def- mask-loop ((i i64) (n i64) (mod i64) (rem i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (mask-loop (fx+ i 1) n mod rem (cons (if (fx= (fxmod i mod) rem) 1 0) acc))))
+
+;; True when every real label has the remainder a filter required.
+(def- labels-comply ((xs (list i64)) (mod i64) (rem i64)) -> bool
+  (cond
+    ((null xs) t)
+    ((fx= (car xs) -1) (labels-comply (cdr xs) mod rem))
+    ((fx= (fxmod (car xs) mod) rem) (labels-comply (cdr xs) mod rem))
+    (t nil)))
+
+;; How many labels are real hits rather than padding.
+(def- real-hits ((xs (list i64)) (acc i64)) -> i64
+  (cond
+    ((null xs) acc)
+    ((fx>= (car xs) 0) (real-hits (cdr xs) (fx+ acc 1)))
+    (t (real-hits (cdr xs) acc))))
+
+;; True when one query's distances run in the metric's ranking direction.
+(def- sorted-row ((ds f32-vec) (off i64) (i i64) (k i64) (ascending bool)) -> bool
+  (cond
+    ((fx>= (fx+ i 1) k) t)
+    ((if ascending
+       (not (f64< (f32-vec-ref ds (fx+ off (fx+ i 1))) (f32-vec-ref ds (fx+ off i))))
+       (not (f64< (f32-vec-ref ds (fx+ off i)) (f32-vec-ref ds (fx+ off (fx+ i 1))))))
+     (sorted-row ds off (fx+ i 1) k ascending))
+    (t nil)))
+
+;; True when every query row of a distance slab is ranked correctly.
+(def- sorted-dists ((ds f32-vec) (qi i64) (nq i64) (k i64) (ascending bool)) -> bool
+  (cond
+    ((fx>= qi nq) t)
+    ((sorted-row ds (fx* qi k) 0 k ascending) (sorted-dists ds (fx+ qi 1) nq k ascending))
+    (t nil)))
+
+;; True when two distance slabs match lane for lane, exactly.
+(def- dists-equal ((a f32-vec) (b f32-vec) (i i64)) -> bool
+  (cond
+    ((not (fx= (f32-vec-len a) (f32-vec-len b))) nil)
+    ((fx>= i (f32-vec-len a)) t)
+    ((f64= (f32-vec-ref a i) (f32-vec-ref b i)) (dists-equal a b (fx+ i 1)))
+    (t nil)))
+
+;; True when two distance slabs agree within f32 reconstruction rounding.
+(def- dists-near ((a f32-vec) (b f32-vec) (i i64)) -> bool
+  (cond
+    ((not (fx= (f32-vec-len a) (f32-vec-len b))) nil)
+    ((fx>= i (f32-vec-len a)) t)
+    ((near (f32-vec-ref a i) (f32-vec-ref b i)) (dists-near a b (fx+ i 1)))
+    (t nil)))
+
+;; True when a string appears in a list.
+(def- member-str ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (member-str x (cdr xs)))))
+
+;; True when every expected verb name is registered.
+(def- all-registered ((want (list str)) (got (list str))) -> bool
+  (cond
+    ((null want) t)
+    ((member-str (car want) got) (all-registered (cdr want) got))
+    (t nil)))
+
+;; --- Registry and exact flat behavior ---
+
+;; The registry holds all ten verbs, and its handlers see indexes the direct path made.
+(def- test-registry ((c Ctx)) -> i64 (!ffi !dyn)
+  (let ((names (rt/verb-names (ctx-reg c))))
+    (check c "ten ANN_PQ verbs registered"
+           (and (fx= (len names) 10)
+                (all-registered (list "ANN_PQ_CREATE" "ANN_PQ_TRAIN" "ANN_PQ_ADD"
+                                      "ANN_PQ_SEARCH" "ANN_PQ_SEARCH_FILTERED"
+                                      "ANN_PQ_COUNT" "ANN_PQ_DELETE" "ANN_PQ_SAVE"
+                                      "ANN_PQ_LOAD" "ANN_PQ_FREE")
+                                names)))
+    (let* ((ix (track c (ok c "registry create"
+                            (rt/verb-dispatch (ctx-reg c) (ctx-st c) "ANN_PQ_CREATE"
+                                              (list "flat" "l2" "2")))))
+           (x (f32-tensor c (list 0.0 0.0 1.0 0.0)))
+           (_a (ok c "direct add sees registry index" (call c "ANN_PQ_ADD" (list ix x "2" "none")))))
+      (check c "registry count sees direct add"
+             (equal (ok c "registry count"
+                        (rt/verb-dispatch (ctx-reg c) (ctx-st c) "ANN_PQ_COUNT" (list ix)))
+                    "2"))
+      (check c "direct search on registry index"
+             (equal (labels c (ok c "registry index search"
+                                  (call c "ANN_PQ_SEARCH" (list ix (f32-tensor c (list 0.0 0.0)) "1" "1"))))
+                    (list 0))))
+    (expect-err c "unknown verb rejected" (call c "ANN_PQ_NOPE" (list)) "ERR_UNKNOWN_VERB")))
+
+;; Exact flat distances, user-id tie breaking, and every filter form on rows whose
+;; ids deliberately don't match their positions.
+(def- test-flat-filters ((c Ctx)) -> i64 !ffi
+  (let* ((ix (create c "flat create" (list "flat" "l2" "2")))
+         (x (f32-tensor c (list 1.0 0.0 -1.0 0.0 0.0 1.0 0.0 -1.0 3.0 4.0)))
+         (ids (i64-tensor c (list 50 10 30 20 99)))
+         (_t (ok c "flat train is a validated no-op" (call c "ANN_PQ_TRAIN" (list ix x "5"))))
+         (_a (ok c "flat add" (call c "ANN_PQ_ADD" (list ix x "5" ids))))
+         (q (f32-tensor c (list 0.0 0.0))))
+    (check c "flat count" (equal (ok c "flat count call" (call c "ANN_PQ_COUNT" (list ix))) "5"))
+    (let ((s (ok c "flat search" (call c "ANN_PQ_SEARCH" (list ix q "1" "5")))))
+      (check c "flat l2 ties order by user id" (equal (labels c s) (list 10 20 30 50 99)))
+      (check c "flat l2 squared distances"
+             (and (near (f32-vec-ref (dists c s) 0) 1.0) (near (f32-vec-ref (dists c s) 4) 25.0))))
+    ;; The allowlist excludes the exact winners, so a scan-time filter has to reach
+    ;; past them; trimming a finished top-k couldn't produce three hits here.
+    (let* ((allow (i64-tensor c (list 99 50 20 20 12345)))
+           (s (ok c "flat allowlist search"
+                  (call c "ANN_PQ_SEARCH_FILTERED" (list ix q "1" "5" (cat "allow=" allow))))))
+      (check c "flat allowlist labels and padding"
+             (equal (labels c s) (list 20 50 99 -1 -1)))
+      (check c "flat l2 padding distance is +inf" (f64> (f32-vec-ref (dists c s) 4) 1.0e30)))
+    (check c "bare i64 token means allowlist"
+           (equal (labels c (ok c "flat bare allowlist"
+                                (call c "ANN_PQ_SEARCH_FILTERED"
+                                      (list ix q "1" "2" (i64-tensor c (list 30 10))))))
+                  (list 10 30)))
+    ;; Bitmap bits name user ids 10 and 99, which sit at positions 1 and 4.
+    (let* ((bytes (bitmap-loop 0 13 1000 1001 (list)))
+           (bm (u8-tensor c (patch-list (patch-list bytes 1 4) 12 8))))
+      (check c "flat bitmap names user ids"
+             (equal (labels c (ok c "flat bitmap search"
+                                  (call c "ANN_PQ_SEARCH_FILTERED"
+                                        (list ix q "1" "5" (cat "bitmap=" bm)))))
+                    (list 10 99 -1 -1 -1)))
+      (check c "bare u8 token means bitmap"
+             (equal (labels c (ok c "flat bare bitmap"
+                                  (call c "ANN_PQ_SEARCH_FILTERED" (list ix q "1" "2" bm))))
+                    (list 10 99))))
+    ;; A mask names positions instead: positions 0 and 2 carry ids 50 and 30.
+    (check c "flat mask names positions"
+           (equal (labels c (ok c "flat mask search"
+                                (call c "ANN_PQ_SEARCH_FILTERED"
+                                      (list ix q "1" "5"
+                                            (cat "mask=" (u8-tensor c (list 1 0 7 0 0)))))))
+                  (list 30 50 -1 -1 -1)))
+    (check c "empty allowlist pads everything"
+           (equal (labels c (ok c "flat empty filter"
+                                (call c "ANN_PQ_SEARCH_FILTERED"
+                                      (list ix q "1" "3" (cat "allow=" (i64-tensor c (list)))))))
+                  (list -1 -1 -1)))
+    ;; Inner product and cosine keep their own ranking and padding direction.
+    (let* ((ip (create c "flat ip create" (list "FLAT" "IP" "2")))
+           (_b (ok c "flat ip add"
+                   (call c "ANN_PQ_ADD" (list ip (f32-tensor c (list 2.0 0.0 1.0 5.0 2.0 9.0 -3.0 0.0))
+                                              "4" (i64-tensor c (list 40 7 15 1))))))
+           (s (ok c "flat ip search"
+                  (call c "ANN_PQ_SEARCH" (list ip (f32-tensor c (list 1.0 0.0)) "1" "4")))))
+      (check c "flat ip order and tie" (equal (labels c s) (list 15 40 7 1)))
+      (let ((f (ok c "flat ip filtered"
+                   (call c "ANN_PQ_SEARCH_FILTERED"
+                         (list ip (f32-tensor c (list 1.0 0.0)) "1" "4"
+                               (cat "allow=" (i64-tensor c (list 1))))))))
+        (check c "flat ip filter and padding" (equal (labels c f) (list 1 -1 -1 -1)))
+        (check c "flat ip padding distance is -inf" (f64< (f32-vec-ref (dists c f) 3) -1.0e30))))
+    (let* ((cs (create c "flat cosine create" (list "flat" "cosine" "2")))
+           (_d (ok c "flat cosine add"
+                   (call c "ANN_PQ_ADD"
+                         (list cs (f32-tensor c (list 10.0 0.0 100.0 100.0 0.0 5.0 -2.0 0.0 0.0 0.0))
+                               "5" (i64-tensor c (list 7 3 9 4 6))))))
+           (s (ok c "flat cosine search"
+                  (call c "ANN_PQ_SEARCH" (list cs (f32-tensor c (list 3.0 0.0)) "1" "5")))))
+      (check c "flat cosine order" (equal (labels c s) (list 7 3 6 9 4)))
+      (check c "flat cosine similarities"
+             (and (near (f32-vec-ref (dists c s) 0) 1.0)
+                  (near (f32-vec-ref (dists c s) 4) -1.0))))))
+
+;; Replaces one element of a generated byte list.
+(def- patch-list ((xs (list i64)) (i i64) (v i64)) -> (list i64)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (patch-list (cdr xs) (fx- i 1) v))))
+
+;; --- Exact lookup tables and the main IVF-PQ case ---
+
+;; A codebook with a centroid per training residual reconstructs vectors exactly, so
+;; IVF-PQ has to match the flat oracle label for label under both metrics. This is
+;; the case that would catch a missing coarse-centroid term in the lookup table.
+(def- test-exact-adc ((c Ctx)) -> i64 !ffi
+  (let* ((data (gen 32 4 4 0))
+         (queries (gen 6 4 4 20000))
+         (dx (slab-tensor c data))
+         (qx (slab-tensor c queries)))
+    (adc-metric c "l2" dx qx)
+    (adc-metric c "ip" dx qx)
+    (adc-metric c "cosine" dx qx)))
+
+;; One exact-reconstruction comparison for a metric, including a filtered search.
+(def- adc-metric ((c Ctx) (metric str) (dx str) (qx str)) -> i64 !ffi
+  (let* ((flat (create c (cat "adc flat " metric) (list "flat" metric "4")))
+         (_f (ok c (cat "adc flat add " metric) (call c "ANN_PQ_ADD" (list flat dx "32" "none"))))
+         (ix (create c (cat "adc pq " metric)
+                     (list "ivf_pq" metric "4" "nlist=2" "m=4" "ksub=256" "seed=9")))
+         (_a (ok c (cat "adc pq auto-train and add " metric)
+                 (call c "ANN_PQ_ADD" (list ix dx "32" "none"))))
+         (want (ok c (cat "adc oracle " metric) (call c "ANN_PQ_SEARCH" (list flat qx "6" "8"))))
+         (got (ok c (cat "adc pq search " metric)
+                  (call c "ANN_PQ_SEARCH" (list ix qx "6" "8" "nprobe=2"))))
+         (allow (cat "allow=" (i64-tensor c (ids-mod 32 3 1))))
+         (fwant (ok c (cat "adc filtered oracle " metric)
+                    (call c "ANN_PQ_SEARCH_FILTERED" (list flat qx "6" "8" allow))))
+         (fgot (ok c (cat "adc filtered pq " metric)
+                   (call c "ANN_PQ_SEARCH_FILTERED" (list ix qx "6" "8" allow "nprobe=2")))))
+    (check c (cat "exact codebook matches flat labels: " metric)
+           (equal (labels c got) (labels c want)))
+    (check c (cat "exact codebook matches flat distances: " metric)
+           (dists-near (dists c got) (dists c want) 0))
+    (check c (cat "exact filtered codebook matches flat: " metric)
+           (and (equal (labels c fgot) (labels c fwant))
+                (labels-comply (labels c fgot) 3 1)))))
+
+;; The headline case: recall, filter compliance, persistence, and deletes on one
+;; clustered 1,000 by 32 IVF-PQ index with M=8, nlist=16, and nprobe=4.
+(def- test-ivfpq ((c Ctx)) -> i64 (!io !fs !ffi)
+  (let* ((data (gen 1000 32 16 0))
+         (queries (gen 20 32 16 20000))
+         (dx (slab-tensor c data))
+         (qx (slab-tensor c queries))
+         (flat (create c "oracle create" (list "flat" "l2" "32")))
+         (_f (ok c "oracle add" (call c "ANN_PQ_ADD" (list flat dx "1000" "none"))))
+         (want (labels c (ok c "oracle search" (call c "ANN_PQ_SEARCH" (list flat qx "20" "10")))))
+         (ix (create c "ivf-pq create"
+                     (list "ivf_pq" "l2" "32" "nlist=16" "m=8" "ksub=256" "nprobe=4" "seed=4242")))
+         (_t (ok c "ivf-pq train" (call c "ANN_PQ_TRAIN" (list ix dx "1000"))))
+         (_1 (ok c "ivf-pq add 700"
+                 (call c "ANN_PQ_ADD" (list ix (slab-tensor c (rows-of data 0 700 32)) "700" "none"))))
+         (_2 (ok c "ivf-pq add 300"
+                 (call c "ANN_PQ_ADD" (list ix (slab-tensor c (rows-of data 700 300 32)) "300" "none"))))
+         (s (ok c "ivf-pq search" (call c "ANN_PQ_SEARCH" (list ix qx "20" "10"))))
+         (got (labels c s))
+         (r (recall got want 20 10)))
+    (print (cat "ivf-pq recall@10 (1000x32, M=8, nlist=16, nprobe=4, ksub=256) = " (str r)))
+    (print (cat "ivf-pq recall@10 at nprobe=16 = "
+                (str (recall (labels c (ok c "ivf-pq full probe"
+                                            (call c "ANN_PQ_SEARCH" (list ix qx "20" "10" "nprobe=16"))))
+                             want 20 10))))
+    (check c "ivf-pq recall@10 >= 0.85" (f64> r 0.8499))
+    (check c "ivf-pq count" (equal (ok c "ivf-pq count call" (call c "ANN_PQ_COUNT" (list ix))) "1000"))
+    (check c "ivf-pq fills every slot" (fx= (real-hits got 0) 200))
+    (check c "ivf-pq distances ranked ascending" (sorted-dists (dists c s) 0 20 10 t))
+    (check c "ivf-pq l2 distances are non-negative" (not (f64< (f32-vec-ref (dists c s) 0) 0.0)))
+    (filter-cases c ix flat qx)
+    (persistence-cases c ix flat qx s)))
+
+;; Every filter form on the headline index, plus filtered recall against the exact
+;; filtered oracle. Compliance is absolute here, since the scan gates on the filter.
+(def- filter-cases ((c Ctx) (ix str) (flat str) (qx str)) -> i64 (!io !ffi)
+  (let* ((allow (cat "allow=" (i64-tensor c (ids-mod 1000 2 0))))
+         (s (ok c "ivf-pq allowlist search"
+                (call c "ANN_PQ_SEARCH_FILTERED" (list ix qx "20" "10" allow))))
+         (got (labels c s))
+         (want (labels c (ok c "flat allowlist oracle"
+                             (call c "ANN_PQ_SEARCH_FILTERED" (list flat qx "20" "10" allow)))))
+         (r (recall got want 20 10)))
+    (print (cat "ivf-pq filtered recall@10 (even ids, nprobe=4) = " (str r)))
+    (check c "allowlist returns zero disallowed ids" (labels-comply got 2 0))
+    (check c "flat allowlist returns zero disallowed ids" (labels-comply want 2 0))
+    (check c "allowlist still fills k from probed lists" (fx= (real-hits got 0) 200))
+    (check c "filtered recall@10 >= 0.70" (f64> r 0.6999))
+    (let* ((bm (cat "bitmap=" (u8-tensor c (bitmap-mod 1000 3 0))))
+           (bs (labels c (ok c "ivf-pq bitmap search"
+                             (call c "ANN_PQ_SEARCH_FILTERED" (list ix qx "20" "10" bm)))))
+           (bf (labels c (ok c "flat bitmap search"
+                             (call c "ANN_PQ_SEARCH_FILTERED" (list flat qx "20" "10" bm))))))
+      (check c "bitmap returns zero disallowed ids"
+             (and (labels-comply bs 3 0) (labels-comply bf 3 0)))
+      (check c "bitmap still fills k" (and (fx= (real-hits bs 0) 200) (fx= (real-hits bf 0) 200))))
+    (let* ((mask (cat "mask=" (u8-tensor c (mask-loop 0 1000 5 1 (list)))))
+           (ms (labels c (ok c "ivf-pq mask search"
+                             (call c "ANN_PQ_SEARCH_FILTERED" (list ix qx "20" "10" mask))))))
+      (check c "mask returns zero disallowed ids" (labels-comply ms 5 1))
+      (check c "mask still fills k" (fx= (real-hits ms 0) 200)))
+    ;; A single allowed id can only appear when its list is probed, and it must never
+    ;; be joined by anything else.
+    (let ((one (labels c (ok c "ivf-pq single-id filter"
+                             (call c "ANN_PQ_SEARCH_FILTERED"
+                                   (list ix qx "20" "10" (cat "allow=" (i64-tensor c (list 17)))
+                                         "nprobe=16"))))))
+      (check c "single-id filter returns only that id"
+             (and (labels-comply one 1000 17) (fx= (real-hits one 0) 20))))))
+
+;; Save, reload, and resave the headline index, then delete from the loaded copy.
+(def- persistence-cases ((c Ctx) (ix str) (flat str) (qx str) (s str)) -> i64 (!io !fs !ffi)
+  (let* ((path (path-of c "ivfpq"))
+         (again (path-of c "ivfpq-again"))
+         (flat-path (path-of c "flat"))
+         (bytes (ok c "ivf-pq save" (call c "ANN_PQ_SAVE" (list ix path))))
+         (flat-bytes (ok c "flat save" (call c "ANN_PQ_SAVE" (list flat flat-path))))
+         (loaded (track c (ok c "ivf-pq load" (call c "ANN_PQ_LOAD" (list path "mmap=0")))))
+         (ls (ok c "loaded search" (call c "ANN_PQ_SEARCH" (list loaded qx "20" "10")))))
+    (print (cat "ivf-pq file bytes = " bytes ", flat file bytes = " flat-bytes))
+    (check c "save reports the file length"
+           (and (fx= (handle-of bytes) (len (read-file path))) (fx> (handle-of bytes) 1000)))
+    (check c "codes make the pq file smaller than raw rows"
+           (fx< (handle-of bytes) (handle-of flat-bytes)))
+    (check c "loaded count"
+           (equal (ok c "loaded count call" (call c "ANN_PQ_COUNT" (list loaded))) "1000"))
+    (check c "loaded labels identical" (equal (labels c ls) (labels c s)))
+    (check c "loaded distances identical" (dists-equal (dists c ls) (dists c s) 0))
+    (let ((allow (cat "allow=" (i64-tensor c (ids-mod 1000 2 0)))))
+      (check c "loaded filtered search identical"
+             (equal (labels c (ok c "loaded filtered"
+                                  (call c "ANN_PQ_SEARCH_FILTERED" (list loaded qx "20" "10" allow))))
+                    (labels c (ok c "original filtered"
+                                  (call c "ANN_PQ_SEARCH_FILTERED" (list ix qx "20" "10" allow)))))))
+    (ok c "loaded resave" (call c "ANN_PQ_SAVE" (list loaded again)))
+    (check c "reload saves bit-identical bytes" (equal (read-file path) (read-file again)))
+    (let ((flat-loaded (track c (ok c "flat load" (call c "ANN_PQ_LOAD" (list flat-path))))))
+      (check c "flat round-trip labels"
+             (equal (labels c (ok c "flat loaded search"
+                                  (call c "ANN_PQ_SEARCH" (list flat-loaded qx "20" "10"))))
+                    (labels c (ok c "flat original search"
+                                  (call c "ANN_PQ_SEARCH" (list flat qx "20" "10")))))))
+    ;; Deletes tombstone positions in place, by plain ids and by tensor, and neither
+    ;; search nor a filter can bring a deleted id back.
+    (check c "delete plain ids returns live count"
+           (equal (ok c "delete plain" (call c "ANN_PQ_DELETE" (list loaded "0" "2" "4" "999999")))
+                  "997"))
+    (check c "delete tensor ids returns live count"
+           (equal (ok c "delete tensor"
+                      (call c "ANN_PQ_DELETE" (list loaded (i64-tensor c (list 6 8 8)))))
+                  "995"))
+    (let* ((gone (cat "allow=" (i64-tensor c (list 0 2 4 6 8))))
+           (gs (labels c (ok c "deleted ids filtered search"
+                             (call c "ANN_PQ_SEARCH_FILTERED"
+                                   (list loaded qx "20" "10" gone "nprobe=16"))))))
+      (check c "deleted ids never return" (fx= (real-hits gs 0) 0)))
+    (let* ((more (gen 10 32 16 50000))
+           (_a (ok c "loaded accepts adds"
+                   (call c "ANN_PQ_ADD" (list loaded (slab-tensor c more) "10" "none")))))
+      (check c "count after delete and add"
+             (equal (ok c "count after add" (call c "ANN_PQ_COUNT" (list loaded))) "1005")))))
+
+;; Inner product and cosine recall on clustered data, where quantization has to work
+;; through the negated-dot lookup table and its coarse-centroid base score.
+(def- test-metrics ((c Ctx)) -> i64 (!io !ffi)
+  (let* ((data (gen 400 16 8 0))
+         (queries (gen 20 16 8 20000))
+         (dx (slab-tensor c data))
+         (qx (slab-tensor c queries)))
+    (metric-case c "ip" dx qx)
+    (metric-case c "cosine" dx qx)))
+
+;; One metric's recall and filter compliance against its flat oracle.
+(def- metric-case ((c Ctx) (metric str) (dx str) (qx str)) -> i64 (!io !ffi)
+  (let* ((flat (create c (cat "metric flat " metric) (list "flat" metric "16")))
+         (_f (ok c (cat "metric flat add " metric) (call c "ANN_PQ_ADD" (list flat dx "400" "none"))))
+         (want (labels c (ok c (cat "metric oracle " metric)
+                             (call c "ANN_PQ_SEARCH" (list flat qx "20" "10")))))
+         (ix (create c (cat "metric pq " metric)
+                     (list "ivf_pq" metric "16" "nlist=8" "m=4" "nbits=6" "nprobe=4" "seed=77")))
+         (_a (ok c (cat "metric pq add " metric) (call c "ANN_PQ_ADD" (list ix dx "400" "none"))))
+         (s (ok c (cat "metric pq search " metric) (call c "ANN_PQ_SEARCH" (list ix qx "20" "10"))))
+         (r (recall (labels c s) want 20 10)))
+    (print (cat "ivf-pq " metric " recall@10 (400x16, M=4, nlist=8, nprobe=4, ksub=64) = " (str r)))
+    (check c (cat metric " recall@10 >= 0.70") (f64> r 0.6999))
+    (check c (cat metric " distances ranked descending") (sorted-dists (dists c s) 0 20 10 nil))
+    (let ((fs (labels c (ok c (cat metric " filtered")
+                            (call c "ANN_PQ_SEARCH_FILTERED"
+                                  (list ix qx "20" "10" (cat "bitmap=" (u8-tensor c (bitmap-mod 400 2 1)))))))))
+      (check c (cat metric " bitmap returns zero disallowed ids") (labels-comply fs 2 1))
+      (check c (cat metric " bitmap still fills k") (fx= (real-hits fs 0) 200)))))
+
+;; --- Determinism, corruption, and errors ---
+
+;; Replaces one byte of a saved file, for corruption cases.
+(def- patch-byte ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+;; The same seed and data rebuild the same index down to the file bytes, a different
+;; seed doesn't, and corrupt files never produce a handle.
+(def- test-determinism ((c Ctx)) -> i64 (!fs !ffi)
+  (let* ((data (gen 200 16 8 0))
+         (dx (slab-tensor c data))
+         (build (lambda ((seed str))
+                  (let* ((ix (create c "determinism create"
+                                     (list "ivf_pq" "l2" "16" "nlist=8" "m=4" "ksub=64"
+                                           "nprobe=2" (cat "seed=" seed))))
+                         (_a (ok c "determinism add" (call c "ANN_PQ_ADD" (list ix dx "200" "none")))))
+                    ix)))
+         (a (build "777"))
+         (b (build "777"))
+         (other (build "778"))
+         (pa (path-of c "det-a"))
+         (pb (path-of c "det-b"))
+         (po (path-of c "det-other")))
+    (ok c "determinism save a" (call c "ANN_PQ_SAVE" (list a pa)))
+    (ok c "determinism save b" (call c "ANN_PQ_SAVE" (list b pb)))
+    (ok c "determinism save other" (call c "ANN_PQ_SAVE" (list other po)))
+    (check c "rebuild is byte-identical" (equal (read-file pa) (read-file pb)))
+    (check c "a different seed builds a different file"
+           (not (equal (read-file pa) (read-file po))))
+    (let ((raw (read-file pa)) (bad (path-of c "bad")))
+      (write-file bad (patch-byte raw 200 255))
+      (expect-err c "corrupt payload rejected" (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO")
+      (write-file bad (patch-byte raw (fx- (len raw) 20) 255))
+      (expect-err c "corrupt code rejected" (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO")
+      (write-file bad (sub raw 0 (fx- (len raw) 40)))
+      (expect-err c "truncated file rejected" (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO")
+      (write-file bad (patch-byte raw 0 88))
+      (expect-err c "bad magic rejected" (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO")
+      (write-file bad (cat raw "extra"))
+      (expect-err c "trailing bytes rejected" (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO")
+      (write-file bad "")
+      (expect-err c "empty file rejected" (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO"))
+    (expect-err c "missing file rejected"
+                (call c "ANN_PQ_LOAD" (list (path-of c "missing"))) "ERR_IO")
+    (expect-err c "mmap option rejected"
+                (call c "ANN_PQ_LOAD" (list pa "mmap=1")) "ERR_INVALID_ARG")))
+
+;; Validation fails closed and leaves indexes as it found them.
+(def- test-errors ((c Ctx)) -> i64 !ffi
+  (expect-err c "unknown type" (call c "ANN_PQ_CREATE" (list "hnsw" "l2" "8")) "ERR_PARSE")
+  (expect-err c "unknown metric" (call c "ANN_PQ_CREATE" (list "ivf_pq" "manhattan" "8")) "ERR_PARSE")
+  (expect-err c "d not divisible by m"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "30" "m=8")) "ERR_INVALID_ARG")
+  (expect-err c "ksub past a byte"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "8" "ksub=257")) "ERR_INVALID_ARG")
+  (expect-err c "nbits past a byte"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "8" "nbits=9")) "ERR_INVALID_ARG")
+  (expect-err c "ksub and nbits disagree"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "8" "ksub=100" "nbits=6")) "ERR_INVALID_ARG")
+  (expect-err c "nprobe past nlist at create"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "8" "nlist=4" "nprobe=5")) "ERR_INVALID_ARG")
+  (expect-err c "unknown create option"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "8" "ef=64")) "ERR_INVALID_ARG")
+  (expect-err c "zero dimension" (call c "ANN_PQ_CREATE" (list "flat" "l2" "0")) "ERR_INVALID_ARG")
+  (expect-err c "stale index handle" (call c "ANN_PQ_COUNT" (list "12345")) "ERR_STALE_HANDLE")
+  (let* ((ix (create c "error index"
+                     (list "ivf_pq" "l2" "8" "nlist=4" "m=2" "ksub=16" "nprobe=2")))
+         (q (f32-tensor c (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (small (slab-tensor c (gen 3 8 2 0)))
+         (data (gen 40 8 4 0))
+         (dx (slab-tensor c data)))
+    (expect-err c "search untrained" (call c "ANN_PQ_SEARCH" (list ix q "1" "1")) "ERR_INVALID_ARG")
+    (expect-err c "save untrained"
+                (call c "ANN_PQ_SAVE" (list ix "/tmp/test_ann_pq_untrained.bin")) "ERR_INVALID_ARG")
+    (expect-err c "training needs n >= nlist"
+                (call c "ANN_PQ_TRAIN" (list ix small "3")) "ERR_INVALID_ARG")
+    (expect-err c "first add needs n >= nlist"
+                (call c "ANN_PQ_ADD" (list ix small "3" "none")) "ERR_INVALID_ARG")
+    (expect-err c "rows wrong dtype"
+                (call c "ANN_PQ_TRAIN" (list ix (i64-tensor c (ids-mod 320 1 0)) "40")) "ERR_DTYPE")
+    (expect-err c "rows wrong count" (call c "ANN_PQ_TRAIN" (list ix dx "39")) "ERR_INVALID_ARG")
+    (ok c "error index add" (call c "ANN_PQ_ADD" (list ix dx "40" "none")))
+    (expect-err c "retrain non-empty" (call c "ANN_PQ_TRAIN" (list ix dx "40")) "ERR_INVALID_ARG")
+    (expect-err c "k past live" (call c "ANN_PQ_SEARCH" (list ix q "1" "41")) "ERR_INVALID_ARG")
+    (expect-err c "nprobe past nlist at search"
+                (call c "ANN_PQ_SEARCH" (list ix q "1" "4" "nprobe=5")) "ERR_INVALID_ARG")
+    (expect-err c "unknown search option"
+                (call c "ANN_PQ_SEARCH" (list ix q "1" "4" "ef=8")) "ERR_INVALID_ARG")
+    (expect-err c "non-finite rows"
+                (call c "ANN_PQ_ADD"
+                      (list ix (f32-tensor c (list 1.0e300 0.0 0.0 0.0 0.0 0.0 0.0 0.0)) "1" "none"))
+                "ERR_INVALID_ARG")
+    (expect-err c "id out of range"
+                (call c "ANN_PQ_ADD" (list ix (slab-tensor c (rows-of data 0 1 8)) "1"
+                                           (i64-tensor c (list -1))))
+                "ERR_RANGE")
+    (expect-err c "filter wrong dtype"
+                (call c "ANN_PQ_SEARCH_FILTERED" (list ix q "1" "4" q)) "ERR_DTYPE")
+    (expect-err c "allowlist wrong dtype"
+                (call c "ANN_PQ_SEARCH_FILTERED"
+                      (list ix q "1" "4" (cat "allow=" (u8-tensor c (list 1 2))))) "ERR_DTYPE")
+    (expect-err c "bitmap wrong dtype"
+                (call c "ANN_PQ_SEARCH_FILTERED"
+                      (list ix q "1" "4" (cat "bitmap=" (i64-tensor c (list 1 2))))) "ERR_DTYPE")
+    (expect-err c "mask wrong length"
+                (call c "ANN_PQ_SEARCH_FILTERED"
+                      (list ix q "1" "4" (cat "mask=" (u8-tensor c (list 1 1 1))))) "ERR_INVALID_ARG")
+    (expect-err c "unknown filter form"
+                (call c "ANN_PQ_SEARCH_FILTERED"
+                      (list ix q "1" "4" (cat "deny=" (i64-tensor c (list 1))))) "ERR_INVALID_ARG")
+    (expect-err c "filter id out of range"
+                (call c "ANN_PQ_SEARCH_FILTERED"
+                      (list ix q "1" "4" (cat "allow=" (i64-tensor c (list -3))))) "ERR_RANGE")
+    (expect-err c "stale filter handle"
+                (call c "ANN_PQ_SEARCH_FILTERED" (list ix q "1" "4" "allow=h:999999")) "ERR_STALE_HANDLE")
+    (expect-err c "count extra argument" (call c "ANN_PQ_COUNT" (list ix "x")) "ERR_PARSE")
+    (expect-err c "delete malformed id" (call c "ANN_PQ_DELETE" (list ix "-1")) "ERR_PARSE")
+    (check c "rejected calls left the index alone"
+           (equal (ok c "count after errors" (call c "ANN_PQ_COUNT" (list ix))) "40"))
+    ;; Deleting the index itself stales the handle for good.
+    (ok c "delete whole index" (call c "ANN_PQ_DELETE" (list ix)))
+    (expect-err c "deleted index is stale" (call c "ANN_PQ_COUNT" (list ix)) "ERR_STALE_HANDLE")
+    (expect-err c "freeing twice is stale" (call c "ANN_PQ_FREE" (list ix)) "ERR_STALE_HANDLE"))
+  ;; Fewer training rows than ksub shrink the codebook instead of failing.
+  (let* ((ix (create c "small codebook" (list "ivf_pq" "l2" "8" "nlist=2" "m=4" "ksub=256")))
+         (dx (slab-tensor c (gen 10 8 2 0)))
+         (_a (ok c "small codebook add" (call c "ANN_PQ_ADD" (list ix dx "10" "none"))))
+         (q (slab-tensor c (gen 2 8 2 20000))))
+    (check c "small codebook searches"
+           (fx= (real-hits (labels c (ok c "small codebook search"
+                                         (call c "ANN_PQ_SEARCH" (list ix q "2" "5" "nprobe=2")))) 0)
+                10)))
+  ;; Default M divides the dimension, so a bare create works on awkward widths.
+  (let* ((ix (create c "default m" (list "pq" "l2" "30" "nlist=2")))
+         (dx (slab-tensor c (gen 20 30 2 0)))
+         (_a (ok c "default m add" (call c "ANN_PQ_ADD" (list ix dx "20" "none")))))
+    (check c "default m searches"
+           (eq (car (call c "ANN_PQ_SEARCH"
+                          (list ix (slab-tensor c (gen 1 30 2 20000)) "1" "5" "nprobe=2"))) 'ok))))
+
+;; Re-seals a patched file with a valid checksum, which is how a hostile
+;; header reaches the range checks instead of dying on the CRC.
+(def- reseal ((s str)) -> str
+  (cat (sub s 0 (fx- (len s) 8))
+       (bytes-u32 (bytes-crc32c s 0 (fx- (len s) 16))) "AEND"))
+
+;; Writes the eight little-endian bytes of 2^62 at one offset.
+(def- patch-big ((s str) (i i64)) -> str
+  (cat (sub s 0 i)
+       (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+            (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 64))
+       (sub s (fx+ i 8) (len s))))
+
+;; Path confinement, checksum-valid hostile fields, oversized ids in tensor
+;; bytes, and a poisoned session, each pinned to its exact error code.
+(def- test-hostile ((c Ctx)) -> i64 (!fs !ffi !dyn)
+  (let* ((ix (create c "hostile index" (list "flat" "l2" "4")))
+         (dx (slab-tensor c (gen 8 4 2 0)))
+         (_a (ok c "hostile add" (call c "ANN_PQ_ADD" (list ix dx "8" "none"))))
+         (good (path-of c "hostile"))
+         (_s (ok c "hostile save" (call c "ANN_PQ_SAVE" (list ix good))))
+         (raw (read-file good))
+         (bad (path-of c "bad")))
+    ;; The dimension field sits at byte 32 and the first id at byte 136.
+    (write-file bad (reseal (patch-big raw 32)))
+    (expect-err c "header dimension past fixnum range"
+                (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO")
+    (write-file bad (reseal (patch-big raw 136)))
+    (expect-err c "stored id past fixnum range"
+                (call c "ANN_PQ_LOAD" (list bad)) "ERR_RANGE")
+    ;; Paths outside the allowed roots, or with a component that could climb
+    ;; or hide, never reach the filesystem at all.
+    (expect-err c "relative load path"
+                (call c "ANN_PQ_LOAD" (list "index.bin")) "ERR_INVALID_ARG")
+    (expect-err c "load outside allowed roots"
+                (call c "ANN_PQ_LOAD" (list "/etc/passwd")) "ERR_INVALID_ARG")
+    (expect-err c "traversal out of tmp"
+                (call c "ANN_PQ_LOAD" (list "/tmp/../etc/passwd")) "ERR_INVALID_ARG")
+    (expect-err c "sibling prefix is not tmp"
+                (call c "ANN_PQ_LOAD" (list "/tmp-evil/index.bin")) "ERR_INVALID_ARG")
+    (expect-err c "hidden component"
+                (call c "ANN_PQ_SAVE" (list ix "/tmp/.hidden-index.bin")) "ERR_INVALID_ARG")
+    (expect-err c "runtime-owned component"
+                (call c "ANN_PQ_SAVE" (list ix "/tmp/alien-ml-cache-x/index.bin"))
+                "ERR_INVALID_ARG")
+    (expect-err c "trailing slash"
+                (call c "ANN_PQ_LOAD" (list (cat good "/"))) "ERR_INVALID_ARG")
+    ;; A symlink leaf doesn't load, and a save won't replace one. A symlinked
+    ;; directory fails the descriptor walk the same way.
+    (let ((link (path-of c "link")) (dir (cat "/tmp/test_ann_pq_" (str (ctx-pid c)) "_dir"))
+          (dlink (cat "/tmp/test_ann_pq_" (str (ctx-pid c)) "_dlink")))
+      (c-remove link)
+      (c-symlink good link)
+      (expect-err c "symlink leaf load" (call c "ANN_PQ_LOAD" (list link)) "ERR_IO")
+      (expect-err c "symlink leaf save"
+                  (call c "ANN_PQ_SAVE" (list ix link)) "ERR_IO")
+      (check c "symlink target untouched" (equal (read-file good) raw))
+      (c-mkdir dir 448)
+      (c-remove dlink)
+      (c-symlink dir dlink)
+      (expect-err c "symlinked directory save"
+                  (call c "ANN_PQ_SAVE" (list ix (cat dlink "/index.bin"))) "ERR_IO")
+      (ok c "real directory save"
+          (call c "ANN_PQ_SAVE" (list ix (cat dir "/index.bin"))))
+      (c-remove (cat dir "/index.bin"))
+      (c-remove dlink)
+      (c-remove link)
+      (c-rmdir dir))
+    ;; Tensor bytes can carry an id past fixnum range; the verbs refuse it.
+    (let ((ids (i64-tensor c (list 1))))
+      (ffi-write-u8 (rt/tensorslot-host-ptr
+                      (cdr (rt/rt-tensor-get (ctx-st c) (handle-of (sub ids 2 (len ids))))))
+                    7 64)
+      (expect-err c "delete id past fixnum range"
+                  (call c "ANN_PQ_DELETE" (list ix ids)) "ERR_RANGE")
+      (expect-err c "add id past fixnum range"
+                  (call c "ANN_PQ_ADD"
+                        (list ix (slab-tensor c (gen 1 4 1 0)) "1" ids)) "ERR_RANGE"))
+    (check c "hostile calls left the index alone"
+           (equal (ok c "count after hostile" (call c "ANN_PQ_COUNT" (list ix))) "8"))
+    ;; A poisoned session refuses the direct dispatcher and the registry
+    ;; alike, including for a verb name that doesn't exist.
+    (let ((st2 (rt/rt-state-new 1)))
+      (rt/rt-set-poisoned! st2)
+      (expect-err c "poisoned direct call"
+                  (pq/ann-pq-call st2 "ANN_PQ_CREATE" (list "flat" "l2" "4"))
+                  "ERR_SESSION_POISONED")
+      (expect-err c "poisoned unknown verb"
+                  (pq/ann-pq-call st2 "ANN_PQ_NOPE" (list)) "ERR_SESSION_POISONED")
+      (expect-err c "poisoned registry call"
+                  (rt/verb-dispatch (ctx-reg c) st2 "ANN_PQ_CREATE" (list "flat" "l2" "4"))
+                  "ERR_SESSION_POISONED")
+      (rt/rt-state-destroy! st2))
+    0))
+
+;; --- Review regressions ---
+
+;; A zero-filled f32 tensor of n lanes, as a token.
+(def- empty-tensor ((c Ctx) (n i64)) -> str !ffi
+  (let ((r (rt/rt-tensor-alloc! (ctx-st c) (rt/DT-F32) (list n) nil)))
+    (cat "h:" (str (rt/tensorslot-handle (cdr r))))))
+
+;; Adds the same single row n times, reporting whether every add succeeded.
+(def- add-rows-loop ((c Ctx) (ix str) (row str) (i i64) (n i64) (ok bool)) -> bool !ffi
+  (if (fx>= i n)
+    ok
+    (add-rows-loop c ix row (fx+ i 1) n
+                   (and ok (eq (car (call c "ANN_PQ_ADD" (list ix row "1" "none"))) 'ok)))))
+
+;; Runs n whole sessions that each make an index and tear it down. The
+;; thread holds 62 FFI handles, so a ledger that survived its session
+;; would exhaust the table partway through.
+(def- sessions-loop ((i i64) (n i64) (ok bool)) -> bool !ffi
+  (if (fx>= i n)
+    ok
+    (let* ((st (rt/rt-state-new 1))
+           (made (eq (car (pq/ann-pq-call st "ANN_PQ_CREATE" (list "flat" "l2" "2"))) 'ok))
+           (down (eq (car (pq/ann-pq-teardown! st)) 'ok)))
+      (rt/rt-state-destroy! st)
+      (sessions-loop (fx+ i 1) n (and ok made down)))))
+
+;; Runs n whole sessions that free their only index and then close the
+;; normal way -- io-teardown-all! and rt-state-destroy!, without ever
+;; calling ann-pq-teardown!. The thread holds 62 FFI handles, so 80 of
+;; these prove that freeing the last index releases the ledger handle
+;; instead of leaking one handle per session.
+(def- normal-close-loop ((i i64) (n i64) (ok bool)) -> bool !ffi
+  (if (fx>= i n)
+    ok
+    (let* ((st (rt/rt-state-new 1))
+           (made (pq/ann-pq-call st "ANN_PQ_CREATE" (list "flat" "l2" "2")))
+           (freed (and (eq (car made) 'ok)
+                       (eq (car (pq/ann-pq-call st "ANN_PQ_FREE" (list (cdr made)))) 'ok)))
+           (down (eq (car (io/io-teardown-all! st)) 'ok)))
+      (rt/rt-state-destroy! st)
+      (normal-close-loop (fx+ i 1) n (and ok freed down)))))
+
+;; Creates n indexes in one session, reporting whether every create succeeded.
+(def- create-loop ((st rt/RtState) (i i64) (n i64) (ok bool)) -> bool !ffi
+  (if (fx>= i n)
+    ok
+    (create-loop st (fx+ i 1) n
+                 (and ok (eq (car (pq/ann-pq-call st "ANN_PQ_CREATE" (list "flat" "l2" "2")))
+                             'ok)))))
+
+;; The review findings, one case each: sentinel options, non-finite
+;; training, slab and file caps, checksum-valid bounds, equal rows, many
+;; single-row adds, the session ledger, and the shared gates.
+(def- test-review ((c Ctx)) -> i64 (!fs !ffi)
+  ;; Zero and negative options are values, not the "not given" sentinel.
+  (expect-err c "m=0 refused"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "8" "m=0")) "ERR_INVALID_ARG")
+  (expect-err c "pq_m=0 refused"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "8" "pq_m=0")) "ERR_INVALID_ARG")
+  (expect-err c "negative ksub refused"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "8" "ksub=-1")) "ERR_INVALID_ARG")
+  (expect-err c "negative nbits refused"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "8" "nbits=-1")) "ERR_INVALID_ARG")
+  (expect-err c "bad option not papered over"
+              (call c "ANN_PQ_CREATE" (list "ivf_pq" "l2" "8" "m=0" "m=2")) "ERR_INVALID_ARG")
+  ;; Finite rows near the f32 limit make a residual past it. Training
+  ;; refuses the infinite codebook instead of saving an unloadable file,
+  ;; and the index stays untrained and empty.
+  (let* ((ix (create c "overflow index" (list "ivf_pq" "l2" "1" "nlist=1" "m=1" "ksub=2")))
+         (dx (f32-tensor c (list 3.0e38 3.0e38 -3.0e38))))
+    (expect-err c "non-finite codebook refused at train"
+                (call c "ANN_PQ_TRAIN" (list ix dx "3")) "ERR_INVALID_ARG")
+    (expect-err c "non-finite codebook refused at first add"
+                (call c "ANN_PQ_ADD" (list ix dx "3" "none")) "ERR_INVALID_ARG")
+    (check c "overflow index stayed empty"
+           (equal (ok c "overflow count" (call c "ANN_PQ_COUNT" (list ix))) "0")))
+  ;; A batch past the packed-vector cap returns a typed error in every
+  ;; verb that reads rows, and the new stored total gets its own check.
+  (let* ((ix (create c "wide index" (list "flat" "l2" "65536")))
+         (small (empty-tensor c 65536))
+         (ptr (rt/tensorslot-host-ptr
+                (cdr (rt/rt-tensor-get (ctx-st c) (handle-of (sub small 2 (len small)))))))
+         (huge (cat "h:" (str (rt/tensorslot-handle
+                                (cdr (rt/rt-tensor-alloc-borrowed!
+                                       (ctx-st c) (rt/DT-F32) (list 134283264) ptr)))))))
+    (expect-err c "train past the float cap"
+                (call c "ANN_PQ_TRAIN" (list ix huge "2049")) "ERR_INVALID_ARG")
+    (expect-err c "add past the stored total"
+                (call c "ANN_PQ_ADD" (list ix huge "2049" "none")) "ERR_RANGE")
+    (ok c "wide add one row" (call c "ANN_PQ_ADD" (list ix small "1" "none")))
+    (expect-err c "search past the float cap"
+                (call c "ANN_PQ_SEARCH" (list ix huge "2049" "1")) "ERR_INVALID_ARG")
+    (expect-err c "add total checked against stored rows"
+                (call c "ANN_PQ_ADD" (list ix huge "2048" "none")) "ERR_RANGE"))
+  ;; The 64 MiB string limit bounds both directions, cleanly: a larger
+  ;; file never reaches a buffer, and a larger index never gets encoded.
+  (let ((big (path-of c "big")))
+    (write-file big "")
+    (c-truncate big 67108865)
+    (expect-err c "load past 64 MiB" (call c "ANN_PQ_LOAD" (list big)) "ERR_IO")
+    (c-remove big))
+  (let* ((ix (create c "unsavable index" (list "flat" "l2" "65536")))
+         (_a (ok c "unsavable add"
+                 (call c "ANN_PQ_ADD" (list ix (empty-tensor c 16842752) "257" "none"))))
+         (path (path-of c "unsavable")))
+    (c-remove path)
+    (expect-err c "save past 64 MiB"
+                (call c "ANN_PQ_SAVE" (list ix path)) "ERR_INVALID_ARG")
+    (expect-err c "refused save wrote nothing" (call c "ANN_PQ_LOAD" (list path)) "ERR_IO"))
+  ;; Checksum-valid files whose assignment or code names a centroid the
+  ;; index doesn't have. With 8 positions, nlist=2, m=2, and ksub=4, the
+  ;; assignments start at byte 264 and the codes at byte 424.
+  (let* ((ix (create c "bounds index"
+                     (list "ivf_pq" "l2" "4" "nlist=2" "m=2" "ksub=4" "seed=5")))
+         (_a (ok c "bounds add"
+                 (call c "ANN_PQ_ADD" (list ix (slab-tensor c (gen 8 4 2 0)) "8" "none"))))
+         (good (path-of c "bounds"))
+         (_s (ok c "bounds save" (call c "ANN_PQ_SAVE" (list ix good))))
+         (raw (read-file good))
+         (bad (path-of c "bad")))
+    (write-file bad (reseal (patch-byte raw 264 2)))
+    (expect-err c "assignment past nlist rejected"
+                (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO")
+    (write-file bad (reseal (patch-byte raw 424 4)))
+    (expect-err c "code past codebook rejected"
+                (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO")
+    ;; Reserved runtime names come from the shared path guard.
+    (expect-err c "reserved leaf refused"
+                (call c "ANN_PQ_SAVE" (list ix "/tmp/bulk-ann.bin")) "ERR_INVALID_ARG"))
+  ;; Equal rows leave almost every cluster empty, which is where the
+  ;; refill used to walk a list for every point of every cluster.
+  (let* ((ix (create c "equal rows index"
+                     (list "ivf_pq" "l2" "2" "nlist=256" "m=1" "ksub=2" "iters=2"
+                           "pq_iters=1")))
+         (_a (ok c "equal rows add"
+                 (call c "ANN_PQ_ADD" (list ix (empty-tensor c 1024) "512" "none")))))
+    (check c "equal rows count"
+           (equal (ok c "equal rows count call" (call c "ANN_PQ_COUNT" (list ix))) "512"))
+    (check c "equal rows search fills k"
+           (fx= (real-hits (labels c (ok c "equal rows search"
+                                         (call c "ANN_PQ_SEARCH"
+                                               (list ix (empty-tensor c 2) "1" "10"
+                                                     "nprobe=256")))) 0)
+                10)))
+  ;; Single-row adds stay linear in the slab they rebuild, because the
+  ;; slabs being written are affine.
+  (let* ((ix (create c "incremental index" (list "flat" "l2" "32")))
+         (row (slab-tensor c (gen 1 32 1 0))))
+    (check c "250 single-row adds" (add-rows-loop c ix row 0 250 t))
+    (check c "incremental count"
+           (equal (ok c "incremental count call" (call c "ANN_PQ_COUNT" (list ix))) "250")))
+  ;; Sessions share nothing: each ledger dies with its teardown, and a
+  ;; session that keeps making indexes meets its own limit.
+  (check c "80 sessions with teardown" (sessions-loop 0 80 t))
+  (check c "80 sessions freed then normal close, no ann teardown"
+         (normal-close-loop 0 80 t))
+  ;; A fresh wrapper over the same raw state is the same session, not a
+  ;; stale handle, and freeing the last index zeroes word 360 well enough
+  ;; that the next create anchors a fresh ledger in the same session.
+  (let* ((st (rt/rt-state-new 1))
+         (ix (ok c "wrapper index" (pq/ann-pq-call st "ANN_PQ_CREATE" (list "flat" "l2" "2"))))
+         (again (rt/make-rtstate (rt/rtstate-raw st))))
+    (check c "fresh wrapper over same raw state counts"
+           (equal (ok c "wrapper count call" (pq/ann-pq-call again "ANN_PQ_COUNT" (list ix)))
+                  "0"))
+    (ok c "fresh wrapper frees the last index"
+        (pq/ann-pq-call again "ANN_PQ_FREE" (list ix)))
+    (let ((ix2 (ok c "create after freeing the last index"
+                   (pq/ann-pq-call st "ANN_PQ_CREATE" (list "flat" "l2" "2")))))
+      (check c "recreated index counts"
+             (equal (ok c "recreated count call" (pq/ann-pq-call st "ANN_PQ_COUNT" (list ix2)))
+                    "0"))
+      (ok c "recreated index frees" (pq/ann-pq-call st "ANN_PQ_FREE" (list ix2))))
+    (rt/rt-state-destroy! st))
+  (let ((st (rt/rt-state-new 1)))
+    (check c "128 indexes in one session" (create-loop st 0 128 t))
+    (expect-err c "per-session index limit"
+                (pq/ann-pq-call st "ANN_PQ_CREATE" (list "flat" "l2" "2")) "ERR_OOM")
+    (pq/ann-pq-teardown! st)
+    (check c "teardown frees the limit"
+           (eq (car (pq/ann-pq-call st "ANN_PQ_CREATE" (list "flat" "l2" "2"))) 'ok))
+    (pq/ann-pq-teardown! st)
+    (pq/ann-pq-teardown! st)
+    (rt/rt-state-destroy! st))
+  ;; Handles at 2^60 are stale, poison wins over garbage, and a borrowed
+  ;; input is only ever read.
+  (expect-err c "index handle at 2^60 is stale"
+              (call c "ANN_PQ_COUNT" (list "1152921504606846976")) "ERR_STALE_HANDLE")
+  (let* ((ix (create c "borrowed index" (list "flat" "l2" "2")))
+         (dx (f32-tensor c (list 1.0 0.0 0.0 2.0)))
+         (ptr (rt/tensorslot-host-ptr
+                (cdr (rt/rt-tensor-get (ctx-st c) (handle-of (sub dx 2 (len dx)))))))
+         (borrowed (cat "h:" (str (rt/tensorslot-handle
+                                    (cdr (rt/rt-tensor-alloc-borrowed!
+                                           (ctx-st c) (rt/DT-F32) (list 4) ptr)))))))
+    (expect-err c "tensor handle at 2^60 is stale"
+                (call c "ANN_PQ_ADD" (list ix "h:1152921504606846976" "1" "none"))
+                "ERR_STALE_HANDLE")
+    (ok c "borrowed add" (call c "ANN_PQ_ADD" (list ix borrowed "2" "none")))
+    (check c "borrowed input untouched"
+           (and (f64= (ffi-read-f32 ptr 0) 1.0) (f64= (ffi-read-f32 ptr 12) 2.0)))
+    (let ((s (ok c "borrowed search"
+                 (call c "ANN_PQ_SEARCH" (list ix (f32-tensor c (list 0.0 0.0)) "1" "1")))))
+      (check c "search output is a fresh tensor"
+             (not (rt/rt-tensor-borrowed? (ctx-st c) (handle-of (car (split2 s))))))))
+  (let ((st2 (rt/rt-state-new 1)))
+    (rt/rt-set-poisoned! st2)
+    (expect-err c "poisoned verb with garbage args"
+                (pq/ann-pq-call st2 "ANN_PQ_ADD" (list "junk" "junk" "junk"))
+                "ERR_SESSION_POISONED")
+    ;; Teardown still works on a poisoned session.
+    (check c "poisoned teardown" (eq (car (pq/ann-pq-teardown! st2)) 'ok))
+    (rt/rt-state-destroy! st2))
+  0)
+
+
+;; A checksum-valid header whose m doesn't divide d never loads. The
+;; index holds no rows, which matters: with rows present, patching m
+;; from 2 to 3 would also change the code section's length, and the
+;; section check would reject the file whether or not the divisibility
+;; check existed. Here every section still matches, so only d % m can
+;; refuse it. The m field sits at byte 56.
+(def- test-load-shape ((c Ctx)) -> i64 (!fs !ffi)
+  (let* ((ix (create c "load shape index"
+                     (list "ivf_pq" "l2" "4" "nlist=2" "m=2" "ksub=4" "seed=5")))
+         (_t (ok c "load shape train"
+                 (call c "ANN_PQ_TRAIN" (list ix (slab-tensor c (gen 8 4 2 0)) "8"))))
+         (good (path-of c "bounds"))
+         (_s (ok c "load shape save" (call c "ANN_PQ_SAVE" (list ix good))))
+         (raw (read-file good))
+         (bad (path-of c "bad"))
+         (loaded (track c (ok c "trained empty index loads"
+                              (call c "ANN_PQ_LOAD" (list good))))))
+    (check c "trained empty index count"
+           (equal (ok c "trained empty count call" (call c "ANN_PQ_COUNT" (list loaded)))
+                  "0"))
+    (write-file bad (reseal (patch-byte raw 56 3)))
+    (expect-err c "load d not divisible by m"
+                (call c "ANN_PQ_LOAD" (list bad)) "ERR_IO")
+    0))
+
+;; --- Teardown and the suite ---
+
+;; Frees every tracked index; ones a case already deleted answer stale and that's fine.
+(def- free-indexes ((c Ctx) (hs (list str))) -> i64 !ffi
+  (if (null hs)
+    0
+    (progn (call c "ANN_PQ_FREE" (list (car hs))) (free-indexes c (cdr hs)))))
+
+;; Removes every temporary file the suite may have written.
+(def- remove-files ((c Ctx) (suffixes (list str))) -> i64 !ffi
+  (if (null suffixes)
+    0
+    (progn (c-remove (path-of c (car suffixes))) (remove-files c (cdr suffixes)))))
+
+;; Clean teardown: no index handles, no temporary files, and no runtime tensors left.
+(def- teardown ((c Ctx)) -> i64 !ffi
+  (let ((hs (ffi-handle-get (ctx-indexes c))))
+    (free-indexes c hs)
+    (check c "every tracked index is stale after teardown"
+           (if (null hs) t (eq (car (call c "ANN_PQ_COUNT" (list (car hs)))) 'err)))
+    (remove-files c (list "ivfpq" "ivfpq-again" "flat" "det-a" "det-b" "det-other"
+                          "bad" "missing" "hostile" "link" "big" "unsavable" "bounds"))
+    (check c "temporary files removed"
+           (eq (car (call c "ANN_PQ_LOAD" (list (path-of c "ivfpq")))) 'err))
+    (pq/ann-pq-teardown! (ctx-st c))
+    (rt/rt-state-destroy! (ctx-st c))))
+
+;; Runs the suite and exits non-zero when any named check failed.
+(def xa-cli-main () -> i64 (!io !fs !ffi !dyn)
+  (let* ((st (rt/rt-state-new 4))
+         (c (make-ctx st (pq/register-ann-pq-verbs! (rt/verb-registry-new))
+                      (ffi-handle-new (cons 0 (list))) (ffi-handle-new (list)) (c-getpid))))
+    (test-registry c)
+    (test-flat-filters c)
+    (test-exact-adc c)
+    (test-ivfpq c)
+    (test-metrics c)
+    (test-determinism c)
+    (test-errors c)
+    (test-hostile c)
+    (test-review c)
+    (test-load-shape c)
+    (teardown c)
+    (let* ((s (ffi-handle-get (ctx-log c)))
+           (fails (reverse (cdr s))))
+      (if (null fails)
+        (progn
+          (print (cat "test_cpu_ann_pq: PASS (" (str (car s)) " checks)"))
+          0)
+        (progn
+          (print (cat "test_cpu_ann_pq: FAIL " (str (len fails)) " of " (str (car s))
+                      " checks: " (str fails)))
+          1)))))
