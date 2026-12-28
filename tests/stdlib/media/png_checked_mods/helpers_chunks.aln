@@ -1,0 +1,48 @@
+;;; tests/stdlib/media/png_checked_mods/helpers_chunks.aln -- PNG signature, chunk framing, IHDR and whole-file builders for png_checked_test.
+
+(module png_checked_mods.helpers_chunks
+  (import png_checked :as png)
+  (import png_checked_mods.helpers_bytes :only (set-be32 copy-bytes))
+  (export make-ihdr-data mk-tag build-png)
+
+  ;; Write the 8-byte PNG signature at `out[p..p+8)`.
+  (def- write-sig ((out !u8-vec) (p i64)) -> !u8-vec
+    (set-be32 (set-be32 out p 2303741511) (fx+ p 4) 218765834))
+
+  ;; Append a complete framed PNG chunk `(tag, data)` with valid IEEE CRC-32 at `dst[p..)`.
+  (def- write-chunk ((dst !u8-vec) (p i64) (tag i64) (data u8-vec)) -> !u8-vec
+    (let* ((dlen (u8-vec-len data))
+           ((d0 !u8-vec) (set-be32 (set-be32 dst p dlen) (fx+ p 4) tag))
+           ((d1 !u8-vec) (copy-bytes d0 (fx+ p 8) data 0 dlen))
+           (crc (png/png-crc32 d1 (fx+ p 4) (fx+ 4 dlen))))
+      (set-be32 d1 (fx+ (fx+ p 8) dlen) crc)))
+
+  ;; Build a 13-byte IHDR payload vector.
+  (def make-ihdr-data ((w i64) (h i64) (bd i64) (ct i64) (cm i64) (fm i64) (im i64)) -> u8-vec
+    (let* (((d0 !u8-vec) (set-be32 (set-be32 (u8-vec-make 13 0) 0 w) 4 h)))
+      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set d0 8 bd) 9 ct) 10 cm) 11 fm) 12 im)))
+
+  ;; Build a 4-byte chunk tag from four ASCII characters.
+  (def mk-tag ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (fx+ (fx+ (fx* a 16777216) (fx* b 65536)) (fx+ (fx* c 256) d)))
+
+  ;; Compute total byte size of a list of `(tag . data)` chunks plus 8-byte signature.
+  (def- chunks-total-len ((cs (list (pair i64 u8-vec))) (acc i64)) -> i64
+    (if (null cs)
+      acc
+      (chunks-total-len (cdr cs) (fx+ acc (fx+ 12 (u8-vec-len (cdr (car cs))))))))
+
+  ;; Write list of `(tag . data)` chunks sequentially into `out` starting at `p`.
+  (def- write-chunks-loop ((out !u8-vec) (p i64) (cs (list (pair i64 u8-vec)))) -> !u8-vec
+    (if (null cs)
+      out
+      (let* ((ch (car cs))
+             (d (cdr ch))
+             ((o1 !u8-vec) (write-chunk out p (car ch) d)))
+        (write-chunks-loop o1 (fx+ p (fx+ 12 (u8-vec-len d))) (cdr cs)))))
+
+  ;; Assemble a complete valid-CRC PNG byte buffer from a list of `(tag . data)` chunks.
+  (def build-png ((cs (list (pair i64 u8-vec)))) -> u8-vec
+    (let* ((tot (chunks-total-len cs 8))
+           ((o0 !u8-vec) (write-sig (u8-vec-make tot 0) 0)))
+      (write-chunks-loop o0 8 cs))))

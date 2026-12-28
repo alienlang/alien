@@ -1,0 +1,68 @@
+;;; tests/stdlib/media/vision_hostile_mods/fuzz_trials.aln -- Trial dispatch over the 20 public vision operations and the counting loop.
+
+(module vision_hostile_mods.fuzz_trials
+  (import vision.vision :as vis)
+  (import media_stdlib_helpers :only (lcg))
+  (import vision_hostile_mods.support :only (is-ok?))
+  (import vision_hostile_mods.fuzz_values :only (fuzz-f64 fuzz-dim fuzz-rad fuzz-border fuzz-rmode))
+  (import vision_hostile_mods.fuzz_images :only (fuzz-gray fuzz-rgba))
+  (export fuzz-loop)
+
+  ;; Runs one mutated fuzz trial dispatching across all 20 public vision operations; returns 0=Ok, 1=Err, 2=Raise.
+  (def- run-one-trial ((i i64) (st i64) (lim vis/VisionLimits)) -> i64 !try
+    (let* ((s1 (lcg st)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3))
+           (op (fxmod i 20))
+           (g (fuzz-gray s1 s2 s3))
+           (sig (fuzz-f64 (fxmod s4 16) s4))
+           (rad (fuzz-rad (fxmod s3 10) s3))
+           (bm (fuzz-border (fxmod s2 3)))
+           (tr (xa-try
+                 (lambda () -> i64
+                   (cond
+                     ((fx= op 0) (if (is-ok? (vis/vision-gaussian-blur-opts g sig 0 bm lim)) 0 1))
+                     ((fx= op 1) (if (is-ok? (vis/vision-box-blur-opts g rad bm lim)) 0 1))
+                     ((fx= op 2) (if (is-ok? (vis/vision-sobel-opts g (fx= (fxand s4 1) 1) lim)) 0 1))
+                     ((fx= op 3) (if (is-ok? (vis/vision-canny-opts g sig (fuzz-f64 (fxmod s2 14) s2) (fuzz-f64 (fxmod s3 14) s3) lim)) 0 1))
+                     ((fx= op 4) (if (is-ok? (vis/vision-bilateral-opts g rad sig (fuzz-f64 (fxmod s2 14) s2) lim)) 0 1))
+                     ((fx= op 5) (if (is-ok? (vis/vision-median-opts g rad lim)) 0 1))
+                     ((fx= op 6) (if (is-ok? (vis/vision-resize-opts g (fuzz-dim (fxmod s3 14) s3) (fuzz-dim (fxmod s4 14) s4)
+                                               (fuzz-rmode (fxmod s2 5)) lim)) 0 1))
+                     ((fx= op 7)
+                      (let ((m (f64-vec-from-list (list (fuzz-f64 (fxmod s1 16) s1) (fuzz-f64 (fxmod s2 16) s2)
+                                                        (fuzz-f64 (fxmod s3 16) s3) (fuzz-f64 (fxmod s4 16) s4)
+                                                        (fuzz-f64 (fxmod (fx+ s1 3) 16) s1) (fuzz-f64 (fxmod (fx+ s2 5) 16) s2)))))
+                        (if (is-ok? (vis/vision-warp-affine-opts g m (fuzz-dim (fxmod s3 14) s3) (fuzz-dim (fxmod s4 14) s4) bm lim)) 0 1)))
+                     ((fx= op 8)
+                      (let ((hm (f64-vec-from-list (list (fuzz-f64 (fxmod s1 16) s1) (fuzz-f64 (fxmod s2 16) s2)
+                                                         (fuzz-f64 (fxmod s3 16) s3) (fuzz-f64 (fxmod s4 16) s4)
+                                                         (fuzz-f64 (fxmod (fx+ s1 2) 16) s2) (fuzz-f64 (fxmod (fx+ s2 3) 16) s3)
+                                                         (fuzz-f64 (fxmod (fx+ s3 4) 16) s4) (fuzz-f64 (fxmod (fx+ s4 5) 16) s1)
+                                                         (fuzz-f64 (fxmod (fx+ s1 6) 16) s3)))))
+                        (if (is-ok? (vis/vision-warp-perspective-opts g hm (fuzz-dim (fxmod s2 14) s2) (fuzz-dim (fxmod s3 14) s3) bm lim)) 0 1)))
+                     ((fx= op 9) (if (is-ok? (vis/vision-hist-eq g)) 0 1))
+                     ((fx= op 10) (if (is-ok? (vis/vision-otsu-threshold g)) 0 1))
+                     ((fx= op 11) (if (is-ok? (vis/vision-erode-opts g rad lim)) 0 1))
+                     ((fx= op 12) (if (is-ok? (vis/vision-dilate-opts g rad lim)) 0 1))
+                     ((fx= op 13) (if (is-ok? (vis/vision-open-opts g rad lim)) 0 1))
+                     ((fx= op 14) (if (is-ok? (vis/vision-close-opts g rad lim)) 0 1))
+                     ((fx= op 15) (if (is-ok? (vis/vision-connected-components-opts g (if (fx= (fxmod s4 4) 0) 6 (if (fx= (fxand s4 1) 0) 4 8)) lim)) 0 1))
+                     ((fx= op 16) (if (is-ok? (vis/vision-harris-corners-opts g sig (fuzz-f64 (fxmod s2 16) s2)
+                                                (fuzz-f64 (fxmod s3 16) s3) (fxmod s4 3) 50 lim)) 0 1))
+                     ((fx= op 17) (if (is-ok? (vis/vision-fast9-corners-opts g (fx- (fxmod s4 300) 20) (fx= (fxand s2 1) 1) 50 lim)) 0 1))
+                     ((fx= op 18) (if (is-ok? (vis/vision-match-template-opts g (fuzz-gray s2 s3 s4) lim)) 0 1))
+                     (t (let ((rg (fuzz-rgba s1 s2 s3)))
+                          (vis/vision-rgb-to-gray rg)
+                          (vis/vision-rgb-to-hsv rg)
+                          (if (is-ok? (vis/vision-rgb-to-lab rg)) 0 1))))))))
+      (if (eq (at tr 0) 'ok) (at tr 1) 2)))
+
+  ;; Runs n fuzz trials accumulating (tuple ok-cnt err-cnt raise-cnt) in tail position.
+  (def fuzz-loop ((i i64) (n i64) (st i64) (lim vis/VisionLimits)
+                   (oks i64) (errs i64) (raises i64)) -> (tuple i64 i64 i64) !try
+    (if (fx>= i n)
+      (vec oks errs raises)
+      (let ((r (run-one-trial i st lim)))
+        (cond
+          ((fx= r 0) (fuzz-loop (fx+ i 1) n (lcg st) lim (fx+ oks 1) errs raises))
+          ((fx= r 1) (fuzz-loop (fx+ i 1) n (lcg st) lim oks (fx+ errs 1) raises))
+          (t (fuzz-loop (fx+ i 1) n (lcg st) lim oks errs (fx+ raises 1))))))))

@@ -1,0 +1,29 @@
+;;; tests/stdlib/media/webp_checked_mods/errors_late_caps.aln -- Checked WebP bomb caps (-9), chunk storm (-10) and trailing data (-11) errors.
+
+(module webp_checked_mods.errors_late_caps
+  (import webp_checked :as webp)
+  (import webp_checked_mods.fixtures :only (u8-of u8-concat mk-chunk mk-riff mk-vp8-pay mk-vp8l-pay mk-vp8x-pay mk-anim-pay mk-anmf val-def))
+  (export test-caps-errors)
+
+  ;; Test bomb caps (-9), chunk storm (-10) and trailing bytes (-11).
+  (def test-caps-errors () -> bool
+    (let* (;; Multi-frame valid animation for -9 / -10 tests (2 frames of 4x4 = 32 total pixels, 5 chunks)
+           (anim2 (mk-riff (list (mk-chunk "VP8X" (mk-vp8x-pay 2 4 4))
+                                 (mk-chunk "ANIM" (mk-anim-pay))
+                                 (mk-anmf 0 0 4 4 0 (list (mk-chunk "VP8 " (mk-vp8-pay 4 4))))
+                                 (mk-anmf 0 0 4 4 1 (list (mk-chunk "VP8L" (mk-vp8l-pay 4 4 0)))))))
+           ;; -11 trailing bytes
+           (ok32 (webp/webp-encode-vp8l-1x1-into 1 2 3 255 (u8-vec-make 32 170) 0))
+           (trailing (u8-concat (list ok32 (u8-of (list 0 1 2))))))
+      (and ;; -9 bomb caps (dim, canvas pixels, max-frames, max-total-pixels)
+           (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 3 256 4 256 64) -9)
+           (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 16 15 4 256 64) -9)
+           (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 16 256 1 256 64) -9)
+           (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 16 256 4 31 64) -9)
+           (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 4 16 2 32 6) (u8-vec-len anim2))
+           ;; -10 chunk-count storm (anim2 has 6 chunks: VP8X + ANIM + ANMF + VP8 + ANMF + VP8L)
+           (fx= (webp/webp-validate anim2 0 (u8-vec-len anim2) 0 16 256 4 256 5) -10)
+           (fx= (webp/webp-validate ok32 0 32 0 16 256 4 256 0) -10)
+           ;; -11 trailing bytes
+           (fx= (val-def trailing 0) -11)
+           (fx= (val-def trailing 1) 32)))))

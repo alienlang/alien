@@ -1725,7 +1725,22 @@
       "tests/db_mobile/sync/sync_test_persist.aln"
       "tests/db_mobile/sync/sync_test_replicas.aln"
       "tests/db_mobile/sync/sync_test_requester.aln"
-      "tests/db_mobile/sync/sync_test_responder.aln"))
+      "tests/db_mobile/sync/sync_test_responder.aln"
+      "tests/stdlib/media/png_checked_mods/helpers_bytes.aln"
+      "tests/stdlib/media/png_checked_mods/helpers_checks.aln"
+      "tests/stdlib/media/png_checked_mods/helpers_chunks.aln"
+      "tests/stdlib/media/raster/fonts_svg_mods/sfnt_tables_cmap.aln"
+      "tests/stdlib/media/raster/fonts_svg_mods/sfnt_tables_container.aln"
+      "tests/stdlib/media/raster/fonts_svg_mods/sfnt_tables_glyphs.aln"
+      "tests/stdlib/media/raster/fonts_svg_mods/sfnt_tables_headers.aln"
+      "tests/stdlib/media/vision_hostile_mods/fuzz_images.aln"
+      "tests/stdlib/media/vision_hostile_mods/fuzz_trials.aln"
+      "tests/stdlib/media/vision_hostile_mods/fuzz_values.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_late_alph.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_late_anim.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_late_caps.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_late_encoder.aln"
+      "tests/stdlib/media/webp_checked_mods/errors_late_nested.aln"))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
   (def- xrt-fmt-check-test-files-13 () -> (list str)

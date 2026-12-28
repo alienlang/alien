@@ -1,0 +1,46 @@
+;;; tests/stdlib/media/vision_hostile_mods/fuzz_values.aln -- Mutated floats, dimensions, radii and mode selectors for the vision fuzzer.
+
+(module vision_hostile_mods.fuzz_values
+  (import vision.vision :as vis)
+  (import vision_hostile_mods.support :only (pos-inf neg-inf nan-val))
+  (export fuzz-f64 fuzz-dim fuzz-rad fuzz-border fuzz-rmode)
+
+  ;; Generates a hostile or valid f64 value from selector code sel.
+  (def fuzz-f64 ((sel i64) (s1 i64)) -> f64
+    (cond
+      ((fx= sel 0) (nan-val))
+      ((fx= sel 1) (pos-inf))
+      ((fx= sel 2) (neg-inf))
+      ((fx= sel 3) 0.0)
+      ((fx= sel 4) -0.0)
+      ((fx= sel 5) -3.5)
+      ((fx= sel 6) 1.0e300)
+      ((fx= sel 7) 1.0e-300)
+      (t (f64/ (f64 (fxmod s1 600)) 100.0))))
+
+  ;; Generates a hostile or valid dimension from selector code sel (70% valid 1..16, 30% hostile/edge).
+  (def fuzz-dim ((sel i64) (s1 i64)) -> i64
+    (cond
+      ((fx= sel 0) 0)
+      ((fx= sel 1) -7)
+      ((fx= sel 2) 1)
+      ((fx= sel 3) 65535)
+      ((fx= sel 4) 1000000)
+      (t (fx+ 1 (fxmod s1 16)))))
+
+  ;; Generates a hostile or valid kernel radius from selector code sel.
+  (def fuzz-rad ((sel i64) (s1 i64)) -> i64
+    (cond
+      ((fx= sel 0) -5)
+      ((fx= sel 1) 0)
+      ((fx= sel 2) 10000)
+      ((fx= sel 3) 1000000000)
+      (t (fxmod s1 5))))
+
+  ;; Generates a mutated BorderMode.
+  (def fuzz-border ((k i64)) -> vis/BorderMode
+    (cond ((fx= k 0) 'clamp) ((fx= k 1) 'reflect) (t 'zero)))
+
+  ;; Generates a mutated ResampleMode.
+  (def fuzz-rmode ((k i64)) -> vis/ResampleMode
+    (cond ((fx= k 0) 'nearest) ((fx= k 1) 'bilinear) ((fx= k 2) 'bicubic) ((fx= k 3) 'mitchell) (t 'lanczos3))))
