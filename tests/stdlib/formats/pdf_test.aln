@@ -638,10 +638,52 @@
 (def- swar-boundary-checks () -> (list (? str))
   (list (chk "pdf_obj 0..33B SWAR ws/comment/regular/literal/plain-end bounds" (pdf-swar-loop 0))))
 
+;; Checks literal bytes and the builder's exact size boundary on both sides of the short-title cache.
+(def- bookmark-literal-ok? ((title str)) -> bool
+  (let* ((lit (po/escape-literal (pe/encode-text-string title)))
+         ;; 38 bytes reserved for Producer, plus 200 bytes for the outline entry before its literal.
+         (cap (fx+ 238 (len lit)))
+         (lim (po/default-limits))
+         (at-limit (pw/new-writer-with (po/limits-with-max-output lim cap)))
+         (over-limit (pw/new-writer-with (po/limits-with-max-output lim (fx- cap 1))))
+         (pdf-bytes (okstr (pw/render (pw/bookmark title 0 50.0 (pw/new-writer))))))
+    (and (fx>= (string-find pdf-bytes (cat "/Title " lit " /Parent ") 0) 0)
+         (equal (pw/writer-error (pw/bookmark title 0 50.0 at-limit)) "")
+         (equal (pw/writer-error (pw/bookmark title 0 50.0 over-limit)) "pdf: output exceeds limit"))))
+
+;; The raw title fits, but escaping every parenthesis would overflow the output cap.
+(def- long-bookmark-preflight-ok? () -> bool
+  (let* ((title (rep "(" 1048576))
+         (lim (po/limits-with-max-output (po/default-limits) (fx+ 238 (len title)))))
+    (equal (pw/writer-error (pw/bookmark title 0 50.0 (pw/new-writer-with lim))) "pdf: output exceeds limit")))
+
+;; Byte-level probes for packed xref rows and image operators, including real rounding and a binary content stream.
+(def- writer-serialization-checks () -> (list (? str))
+  (let* ((title (cat (pe/utf8-of-cp 254) (pe/utf8-of-cp 255) "(\\)\n" (pe/utf8-of-cp 128512) (bytes-byte 255)))
+         (short (cat title (rep "a" (fx- 256 (len title)))))
+         (cmd "q -2.125 0 0 0 12345.4322 0 cm /Im1 Do Q\n")
+         (raw (cat cmd (rep "q Q\n" 2500) (bytes-byte 0)))
+         (doc (bind ((nm str) (w pw/Writer)) (pw/image-gray 1 1 "a" "" (pw/set-compress nil 0 (pw/new-writer)))
+                (okstr (pw/render (->> w (pw/draw-image nm 12345.43221 -0.00001 -2.125 (f64 "nan")) (pw/emit (sub raw (len cmd) (len raw)))
+                                      (pw/add-page 20.0 30.0) (pw/emit "q Q\n"))))))
+         (xo (string-find doc "xref\n" 0)))
+    (list (chk "bookmark literal and exact cap at cache boundary" (and (bookmark-literal-ok? short) (bookmark-literal-ok? (cat short "x"))))
+          (chk "long bookmark rejected before render" (long-bookmark-preflight-ok?))
+          (chk "image transform and stream length bytes" (fx>= (string-find doc (cat "/Length " (str (len raw)) " >>\nstream\n" raw "\nendstream\nendobj\n") 0) 0))
+          (chk "packed xref rows span five-digit offsets"
+               (and (fx> xo 10000) (xref-exact? doc xo 0 10)
+                    (string-eq-at doc xo "xref\n0 10\n0000000000 65535 f\r\n")
+                    (fx>= (string-find doc (cat "startxref\n" (str xo) "\n%%EOF\n") 0) 0)))
+          (chk "trailer repeats the first 16 digest bytes as hex"
+               (and (fx> xo 15)
+                    (let* ((digest (po/hex-encode (sha256 (cat (str xo) (sub doc 15 xo)))))
+                           (hex (sub digest 1 33)))
+                      (fx>= (string-find doc (cat "/ID [<" hex "> <" hex ">]") xo) 0)))))))
+
 ;; Entry point: every check must pass.
 (def main () -> str
   (let* ((all (append (lexer-checks) (filter-checks) (enc-checks) (writer-checks) (misc-checks) (roundtrip-checks) (text-checks) (review1-checks)
-                      (review1-text) (text-regress-checks) (swar-boundary-checks)))
+                      (review1-text) (text-regress-checks) (swar-boundary-checks) (writer-serialization-checks)))
          (bad (failures all nil)))
     (if (null bad) (cat "ALL_TESTS_PASSED checks=" (str (length all))) (cat "FAIL: " (string-join bad ", ")))))
 
