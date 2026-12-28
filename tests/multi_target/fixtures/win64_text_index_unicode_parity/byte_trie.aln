@@ -1,0 +1,82 @@
+;;; Direct coverage of packed trie topology, walks, and admission limits.
+;;; FST and Aho-Corasick callers and uncalled exports such as trie-shape are out of scope.
+(import result :as res)
+(import str :as s)
+(import text.automata_limits :as lim)
+(import text.automata_trie :as tr)
+(import text_index_check :as w)
+(import text_index_vectors :as v)
+
+;; Parameters not involved in the named limit stay non-binding.
+(def- limits ((text i64) (lanes i64) (total i64)) -> lim/AutomataLimits
+  (match (lim/automata-limits text lanes 1 total)
+    ((res/Ok caps) caps)
+    ((res/Err e) (error e))))
+
+;; Preserve exact error text or the actual accepted count.
+(def- count-case ((name str) (keys (vec (pair str i64))) (caps lim/AutomataLimits) (want any)) -> nil !io
+  (w/check name (match (tr/preflight-count keys caps) ((res/Ok n) n) ((res/Err e) e)) want))
+
+;; Convert Python byte vectors to the ordered dictionary under test.
+(def- dictionary ((rows (list (list i64))) (i i64)) -> (list (pair str i64))
+  (if (null rows) nil (cons (cons (w/raw (car rows)) i) (dictionary (cdr rows) (fx+ i 1)))))
+
+;; Observe every field at every BFS index, including empty child intervals.
+(def- rows ((trie tr/Trie) (i i64) (n i64)) -> (list (list i64))
+  (if (fx>= i n) nil
+    (cons (list (tr/parent trie i) (tr/label trie i) (tr/first-child trie i) (tr/end-child trie i)
+            (tr/lower trie i) (tr/upper trie i) (tr/terminal trie i))
+      (rows trie (fx+ i 1) n))))
+
+;; Each row specifies the start, byte offset, Python's destination, and key.
+(def- walks ((trie tr/Trie) (xs (list (list i64)))) -> nil !io
+  (if (null xs) nil
+    (let* ((r (car xs)) (key (w/raw (cdr (cdr (cdr r))))) (node (car r)) (offset (nth 1 r)))
+      (w/check (cat "trie walk " (str node) "/" (str offset) "/" (w/hex key))
+        (tr/walk trie node key offset) (nth 2 r))
+      (walks trie (cdr xs)))))
+
+;; BFS rows and walk destinations are checked against distinct reference views.
+(def- topology () -> nil !io
+  (match (tr/build (apply vec (dictionary (v/trie-keys) 0)) (limits 24 300 96))
+    ((res/Err e) (error (cat "trie topology build failed: " e)))
+    ((res/Ok trie)
+     (w/check "trie size and depth" (list (tr/node-count trie) (tr/trie-max-depth trie)) (v/trie-size))
+     (w/check "trie BFS rows" (rows trie 0 (tr/node-count trie)) (v/trie-rows))
+     (walks trie (v/trie-walks))
+     (w/check "trie child NUL" (tr/child trie 0 0) 1)
+     (w/check "trie child miss" (tr/child trie 0 128) 0)
+     (w/check "trie walk offset past end" (tr/walk trie 0 "" 1) -1))))
+
+;; For each refusal the companion differs in only the relevant limit or field.
+(def- boundaries () -> nil !io
+  (let ((wide (vec (cons (s/repeat "x" 51) 0)))
+        (ascending (vec (cons "a" 0) (cons "b" 1))))
+    (count-case "trie single-key exact bytes" (vec (cons "abcd" 0)) (limits 4 300 16) 5)
+    (count-case "trie single-key plus one byte" (vec (cons "abcde" 0)) (limits 4 300 16) "trie: key byte limit")
+    ;; Only the third key crosses the budget, and only with both prior keys counted.
+    (count-case "trie aggregate exact bytes" (vec (cons "ab" 0) (cons "cd" 1) (cons "ef" 2)) (limits 4 300 6) 7)
+    (count-case "trie aggregate plus one byte" (vec (cons "ab" 0) (cons "cd" 1) (cons "efg" 2)) (limits 4 300 6) "trie: key byte limit")
+    ;; Lanes are allocated in groups of five; vary the cap by one rather
+    ;; than changing the number of nodes by one (which costs five lanes).
+    (count-case "trie exactly 260 lanes" wide (limits 64 260 64) 52)
+    (count-case "trie one lane over" wide (limits 64 259 64) "trie: node limit")
+    (w/check "trie build at lane cap"
+      (match (tr/build wide (limits 64 260 64))
+        ((res/Ok trie) (list (tr/node-count trie) (tr/trie-max-depth trie)))
+        ((res/Err e) e))
+      (list 52 51))
+    (w/check "trie build propagates lane refusal"
+      (match (tr/build wide (limits 64 259 64)) ((res/Ok _) nil) ((res/Err e) (if (stringp e) e nil)))
+      "trie: node limit")
+    (count-case "trie distinct keys accepted" ascending (limits 4 300 16) 3)
+    (count-case "trie duplicate key" (vec (cons "a" 0) (cons "a" 1)) (limits 4 300 16) "trie: keys not strictly ascending")
+    (count-case "trie ascending keys accepted" ascending (limits 4 300 16) 3)
+    (count-case "trie descending key" (vec (cons "b" 0) (cons "a" 1)) (limits 4 300 16) "trie: keys not strictly ascending")))
+
+;; Keep the final sentinel separate from all computed observations.
+(def xa-cli-main () -> i64 !io
+  (topology)
+  (boundaries)
+  (print "complete")
+  0)

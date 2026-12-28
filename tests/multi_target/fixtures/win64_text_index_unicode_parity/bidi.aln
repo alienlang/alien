@@ -1,0 +1,75 @@
+;;; Cover strong-text levels, L2 run order, control stripping, and stack limits.
+;;; No level resolution for in-text embeddings, overrides, isolates, or digits
+;;; (digits are classified only). Stack cases do not cover normal isolate or
+;;; override handling or close-scope. Arabic shaping and other uncalled exports
+;;; such as float layout and soft-hyphen stripping are out of scope.
+(import browser.web_v18_bidi :as bi)
+(import str :as s)
+(import text_index_check :as w)
+(import text_index_vectors :as v)
+
+;; Check the exact class code against the Unicode character database.
+(def- classes ((xs (list (list i64)))) -> nil !io
+  (if (null xs) nil
+    (let* ((row (car xs)) (cp (car row)))
+      (w/check (cat "bidi class " (str cp)) (bi/v18-bidi-class cp) (nth 1 row))
+      (classes (cdr xs)))))
+
+;; Capture the reordered run boundaries in visual order.
+(def- ranges ((rs (list bi/BidiRun))) -> (list (list i64))
+  (if (null rs) nil
+    (let ((r (car rs))) (cons (list (bi/bidirun-start r) (bi/bidirun-end r)) (ranges (cdr rs))))))
+
+;; Odd-to-odd embeddings increment the level by two.
+(def- push-rtl ((st bi/BidiStack) (n i64)) -> bi/BidiStack
+  (if (fx= n 0) st (push-rtl (bi/v18-bidi-push-embed st t nil) (fx- n 1))))
+
+;; Output stack occupancy, top level, scope floor, and both overflow counters.
+(def- state ((st bi/BidiStack)) -> (list i64)
+  (let ((es (bi/bidistack-entries st)))
+    (list (len es) (bi/bidientry-level (car es)) (bi/bidistack-scope-floor st)
+      (bi/bidistack-eov st) (bi/bidistack-iov st))))
+
+;; At level 125, an LTR push requests 126. Each refusal occurs on a fresh,
+;; overflow-free copy of the state, differing only in the kind of push.
+(def- depth () -> nil !io
+  (let* ((full (push-rtl (bi/v18-bidi-stack-new t) 62))
+         (embed (bi/v18-bidi-push-embed full nil nil))
+         (isolate (bi/v18-bidi-push-isolate full nil)))
+    (w/check "bidi level 125 accepted" (state full) (list 63 125 1 0 0))
+    (w/check "bidi embedding level 126 refused" (state embed) (list 63 125 1 1 0))
+    (w/check "bidi isolate level 126 refused" (state isolate) (list 63 125 1 0 1))
+    (w/check "bidi pdf consumes overflow not stack" (state (bi/v18-bidi-pop-pdf embed)) (list 63 125 1 0 0))
+    (w/check "bidi pdi consumes overflow not stack" (state (bi/v18-bidi-pop-pdi isolate)) (list 63 125 1 0 0))
+    (w/check "bidi pdf cannot pop parent scope" (state (bi/v18-bidi-pop-pdf (bi/v18-bidi-enter-scope full)))
+      (list 63 125 63 0 0))))
+
+;; Compare every byte of the uniform prefix by equality, and print its
+;; computed length and verdict plus all remaining bytes in hex.
+(def- visual-edge ((name str) (prefix str) (tail str) (bytes i64) (want-tail str)) -> nil !io
+  (let* ((out (bi/v18-bidi-visual-text (cat prefix tail) nil)) (n (len out)) (p (len prefix))
+         (head (if (fx>= n p) (sub out 0 p) out)) (end (if (fx>= n p) (sub out p n) "")))
+    (w/check name (list n (equal head prefix) (w/hex end)) (list bytes t want-tail))))
+
+;; At exactly 16,384 scalars the Hebrew run is reversed; at 16,385 the
+;; bounded transform must refuse to reorder and preserve the whole input.
+(def- visual () -> nil !io
+  (let* ((tail (w/raw (v/bidi-suffix))) (sizes (v/bidi-lengths)))
+    (w/check "bidi mixed visual order" (w/hex (bi/v18-bidi-visual-text (cat "A" tail) nil))
+      (cat "41" (v/bidi-visual-tail)))
+    (visual-edge "bidi 16384 scalars reordered" (s/repeat "a" 16381) tail (car sizes) (v/bidi-visual-tail))
+    (visual-edge "bidi 16385 scalars unchanged" (s/repeat "a" 16382) tail (nth 1 sizes) (w/hex tail))))
+
+;; Controls are interleaved with text that must survive unchanged.
+(def xa-cli-main () -> i64 !io
+  (classes (v/bidi-classes))
+  (let ((strong (w/raw (v/bidi-strong))) (want (v/bidi-strong-levels)))
+    (w/check "bidi strong levels LTR" (bi/v18-bidi-resolve-levels strong nil) (apply vec (car want)))
+    (w/check "bidi strong levels RTL" (bi/v18-bidi-resolve-levels strong t) (apply vec (nth 1 want))))
+  (w/check "bidi L2 visual run order" (ranges (bi/v18-bidi-reorder-runs (apply vec (v/bidi-levels)))) (v/bidi-runs))
+  (w/check "bidi control strip preserves non-controls" (w/hex (bi/v18-strip-chrome-bidi (w/raw (v/bidi-control-input))))
+    (v/bidi-control-clean))
+  (depth)
+  (visual)
+  (print "complete")
+  0)

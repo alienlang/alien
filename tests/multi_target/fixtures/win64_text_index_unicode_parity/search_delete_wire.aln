@@ -1,0 +1,69 @@
+;;; ADMD v1 bytes are generated from the layout and CRC32C in Python,
+;;; not by round-tripping the Alien encoder through the same decoder.
+;;; Other search_seg exports, including ADMF segment IO and attachment, are not covered.
+(import db.types :as dbt)
+(import db_mobile.search :as sr)
+(import db_mobile.search_seg :as seg)
+(import result :as res)
+(import text_index_check :as w)
+(import text_index_vectors :as v)
+
+;; A single weighted field; the invalid definition differs only in weight.
+(def- schema ((weight f64)) -> sr/SearchDef
+  (sr/make-searchdef 17 13 (vec (sr/make-fieldspec 0 weight)) (sr/make-staticrankspec nil 0 nil)))
+
+;; Build a nine-doc segment with alpha at exactly ordinals 0 and 8.
+(def- fill ((idx sr/SearchIndex) (i i64)) -> sr/SearchIndex
+  (if (fx= i 9) (sr/search-flush-delta idx)
+    (let ((text (if (or (fx= i 0) (fx= i 8)) "alpha" "beta")))
+      (match (sr/search-put idx (fx+ 100 i) (vec (dbt/DbText text)) nil)
+        ((res/Ok next) (fill next (fx+ i 1)))
+        ((res/Err e) (error (cat "cannot build ADMD fixture row: " (str e))))))))
+
+;; Obtain stable ordinal deletions via primary keys after flushing.
+(def- segment ((sd sr/SearchDef)) -> sr/SearchSeg
+  (match (sr/search-index-new sd)
+    ((res/Err e) (error (cat "cannot create ADMD fixture index: " (str e))))
+    ((res/Ok idx)
+     (car (sr/search-index-segs (sr/search-delete (sr/search-delete (fill idx 0) 100) 108))))))
+
+;; Keep errors distinct from hex strings so a refusal cannot look like bytes.
+(def- encode ((sd sr/SearchDef) (sg sr/SearchSeg)) -> any
+  (match (seg/search-del-encode sd sg)
+    ((res/Ok bytes) (w/hex bytes))
+    ((res/Err e) (list (seg/search-seg-err-code e) (seg/search-seg-err-msg e)))))
+
+;; Preserve each decoded ordinal rather than only the deletion count.
+(def- deleted ((dr seg/SearchDelRec) (i i64) (n i64)) -> (list i64)
+  (cond ((fx>= i n) nil)
+    ((seg/search-del-is-deleted-p dr i) (cons i (deleted dr (fx+ i 1) n)))
+    (t (deleted dr (fx+ i 1) n))))
+
+;; Observe all header values, bitmap bytes, deleted ordinals, and dictionary.
+(def- decode ((bytes str)) -> any
+  (match (seg/search-del-decode bytes)
+    ((res/Err e) (list (seg/search-seg-err-code e) (seg/search-seg-err-msg e)))
+    ((res/Ok dr)
+     (let ((nd (seg/searchdelrec-doc-count dr)))
+       (list (seg/searchdelrec-tid dr) (seg/searchdelrec-def-version dr) (seg/searchdelrec-target-seg-id dr)
+         nd (seg/searchdelrec-deleted-count dr)
+         (list "count" (bytes-u32-at bytes 40)) (list "total" (bytes-u32-at bytes 44))
+         (w/hex (seg/searchdelrec-bitmap dr)) (deleted dr 0 nd)
+         (w/entries (seg/searchdelrec-term-del-adj dr)))))))
+
+;; The valid frame uses an adjustment at the deleted-count cap (2). The
+;; changed adjustment is 3; version and CRC negatives change only their rule.
+(def xa-cli-main () -> i64 !io
+  (let* ((sd (schema 1.0)) (sg (segment sd)))
+    (w/check "ADMD encodes canonical bytes" (encode sd sg) (v/deletion-good-hex))
+    (w/check "ADMD encoder rejects negative weight" (encode (schema -1.0) sg) (list 1 "admf/d: invalid argument")))
+  (w/check "ADMD decodes exact adjustment cap" (decode (w/raw (v/deletion-good)))
+    (list 17 13 1 9 2 (list "count" 1) (list "total" 61) (v/deletion-bitmap) (list 0 8) (list (list "alpha" 2))))
+  (w/check "ADMD adjustment one over" (decode (w/raw (v/deletion-bad-adj)))
+    (list 11 "admf/d: invalid deletion bitmap or term adjustments"))
+  (w/check "ADMD unsupported version" (decode (w/raw (v/deletion-bad-version)))
+    (list 4 "admf/d: unsupported version"))
+  (w/check "ADMD CRC mismatch" (decode (w/raw (v/deletion-bad-crc)))
+    (list 5 "admf/d: CRC32C mismatch"))
+  (print "complete")
+  0)

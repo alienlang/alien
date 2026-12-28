@@ -1,0 +1,55 @@
+;;; Direct tests of byte ordering, exact and prefix lookup, and UTF-8 prefix slicing.
+;;; Other search_util exports (including tokenization, ranking, and posting
+;;; helpers), malformed UTF-8, and the full search pipeline are out of scope.
+(import db_mobile.search_util :as su)
+(import text_index_check :as w)
+(import text_index_vectors :as v)
+
+;; Decode the sorted Python dictionary losslessly, without normalizing terms.
+(def- dictionary ((xs (list (list i64)))) -> (list str)
+  (if (null xs) nil (cons (w/raw (car xs)) (dictionary (cdr xs)))))
+
+;; Exercise the interval as two ordinals, not just a count of hits.
+(def- ranges ((terms (vec str)) (xs (list (list i64)))) -> nil !io
+  (if (null xs) nil
+    (let* ((r (car xs)) (lo (nth 0 r)) (hi (nth 1 r)) (p (w/raw (cdr (cdr (cdr (cdr r))))))
+           (got (su/find-prefix-range terms p lo hi)))
+      (w/check (cat "search range " (w/hex p) "/" (str lo) "/" (str hi))
+        (list (car got) (cdr got)) (list (nth 2 r) (nth 3 r)))
+      (ranges terms (cdr xs)))))
+
+;; Exact lookup must distinguish no match, a prefix, and a full term.
+(def- exact ((terms (vec str)) (xs (list (list i64)))) -> nil !io
+  (if (null xs) nil
+    (let* ((r (car xs)) (term (w/raw (cdr r))))
+      (w/check (cat "search exact " (w/hex term)) (su/find-exact-term terms term) (car r))
+      (exact terms (cdr xs)))))
+
+;; Preserve the distinction between a successful empty prefix and nil.
+(def- prefix-case ((name str) (s str) (width i64) (want (? str))) -> nil !io
+  (let ((p (su/prefix-cps s width)))
+    (w/check name (if (null p) nil (w/hex p)) want)))
+
+;; N=4 code points includes 1-, 2-, 3-, and 4-byte UTF-8. N+1 asks for
+;; another scalar on precisely the same valid input, not truncated text.
+(def- prefixes ((s str) (xs (list str)) (i i64)) -> nil !io
+  (if (null xs) (prefix-case "search prefix one scalar over" s i nil)
+    (progn (prefix-case (cat "search prefix " (str i) " scalars") s i (car xs))
+      (prefixes s (cdr xs) (fx+ i 1)))))
+
+;; Cover 4-byte and overlapping word scans, a first-word difference, and
+;; conflicting byte directions within a later word to distinguish byte order.
+(def- comparisons ((left (list (list i64))) (right (list (list i64))) (want (list i64)) (i i64)) -> nil !io
+  (if (null want) nil
+    (progn (w/check (cat "search byte order " (str i)) (su/str-cmp (w/raw (car left)) (w/raw (car right))) (car want))
+      (comparisons (cdr left) (cdr right) (cdr want) (fx+ i 1)))))
+
+;; Print exactly the observed ordinals, prefix bytes, and comparison signs.
+(def xa-cli-main () -> i64 !io
+  (let ((terms (apply vec (dictionary (v/search-dictionary)))))
+    (comparisons (v/search-compare-left) (v/search-compare-right) (v/search-compare-want) 0)
+    (ranges terms (v/search-ranges))
+    (exact terms (v/search-exact))
+    (prefixes (w/raw (v/search-mixed)) (v/search-prefixes) 0)
+    (print "complete")
+    0))
