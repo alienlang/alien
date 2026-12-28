@@ -212,13 +212,14 @@
 ;; Group 7: a request at and over the 16 MiB limit (its fixtures are dropped before group 8 builds its own).
 (def- g-request-size () -> bool
   (let* ((req-max (p/MvBytes (xs (fx- (p/ADMQ-MAX-BYTES) 25)))) (raw (q-raw (p/OP-WRITE) req-max)))
-    (and (fx= (len raw) (p/ADMQ-MAX-BYTES)) (dec-is raw (big) (p/OP-WRITE) req-max) (q-fails (cat raw "x") 1)
+    (and (fx= (len raw) 16777216) (fx= (p/ADMQ-MAX-BYTES) 16777216)
+         (dec-is raw (big) (p/OP-WRITE) req-max) (q-fails (cat raw "x") 1)
          (fails (p/admq-encode (p/OP-WRITE) (p/MvBytes (xs (fx- (p/ADMQ-MAX-BYTES) 24)))) 1))))
 
 ;; Group 8: a response at and over the 4 MiB limit, both directions.
 (def- g-response-size () -> bool
   (let* ((resp-max (p/MvBytes (xs (fx- (p/ADMR-MAX-BYTES) 25)))) (raw (ok-raw (p/admr-encode 0 resp-max))))
-    (and (fx= (len raw) (p/ADMR-MAX-BYTES)) (msg-is (p/admr-decode raw (big)) 0 resp-max)
+    (and (fx= (len raw) 4194304) (fx= (p/ADMR-MAX-BYTES) 4194304) (msg-is (p/admr-decode raw (big)) 0 resp-max)
          (fails (p/admr-decode (cat raw "x") (big)) 1)
          (fails (p/admr-encode 0 (p/MvBytes (xs (fx- (p/ADMR-MAX-BYTES) 24)))) 1))))
 
@@ -330,7 +331,15 @@
     (and (fx= (p/mv-heap-charge v 72) 72) (dec-is wire 72 (p/OP-WRITE) v) (fails (p/admq-decode wire 71) 14)
          (fails (p/admq-decode (sealed-q (unhex "070200000007020000000000" 0 "")) 224) 7))))
 
+;; Group 14: the smallest message has one body byte, and the metadata integers end at 0 and 2^60 - 1.
+(def- g-smallest-and-u60 () -> bool
+  (let ((top 1152921504606846975))
+    (and (q-fails (sealed-q "") 2) (dec-is (sealed-q (bytes-byte 0)) (big) (p/OP-WRITE) (p/MvNull))
+         (fx= (sl/DBM-U60-MAX) top) (fx= (sl/dbm-add-u60 top 0) top) (fx= (sl/dbm-add-u60 top 1) -1)
+         (all-of (list (cons -1 nil) (cons 0 t) (cons top t) (cons (sl/DBM-I61-MIN) nil))
+           (lambda (row) (eq (sl/dbm-u60-valid-p (car row)) (cdr row)))))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-golden g-roundtrip g-envelope g-damage g-values g-limits g-request-size g-response-size g-bits
-                    g-shared g-ceilings g-utf8-range g-blob-budget-and-sibling-reservation) 1))
+                    g-shared g-ceilings g-utf8-range g-blob-budget-and-sibling-reservation g-smallest-and-u60) 1))

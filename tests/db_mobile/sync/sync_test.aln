@@ -22,7 +22,7 @@
 (import sync_test_responder :only (g-binding g-receive-once g-limits g-wide-rows g-clock-and-resend
                                    g-budget-and-order))
 (import sync_test_passes :only (g-reconcile g-paused g-manager g-final-roots))
-(import sync_test_answers :only (g-malformed g-children g-slices g-depth-16))
+(import sync_test_answers :only (g-malformed g-children g-batch-limit g-slices g-depth-16))
 (import sync_test_persist :only (g-hardening))
 (import sync_test_merge :only (g-merge-changed-stamps g-cell-insert-and-join g-row-version-ties g-push-ack-order
                                g-cell-quarantine-sources g-at-skew-limit g-zero-accepted-stamp g-skew-limit-overflow))
@@ -43,7 +43,8 @@
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
   (if (and (g-binding) (g-receive-once) (g-reconcile) (g-limits) (g-malformed) (g-paused) (g-manager) (g-wide-rows)
-           (g-clock-and-resend) (g-budget-and-order) (g-children) (g-slices) (g-depth-16) (g-final-roots) (g-hardening)
+           (g-clock-and-resend) (g-budget-and-order) (g-children) (g-batch-limit) (g-slices) (g-depth-16)
+           (g-final-roots) (g-hardening)
            (f/chk "only changed column stamps may block a merge" (g-merge-changed-stamps))
            (f/chk "cell insert, partial join and replay" (g-cell-insert-and-join))
            (f/chk "whole-row version ties" (g-row-version-ties))

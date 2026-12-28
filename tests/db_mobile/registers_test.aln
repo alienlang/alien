@@ -124,7 +124,7 @@
     (and (fx= (rg/reg-err-code (rg/RegBadArg)) 1) (fx= (rg/reg-err-code (rg/RegBadStamp)) 2)
          (fx= (rg/reg-err-code (rg/RegClockExhausted)) 3) (fx= (rg/reg-err-code (rg/RegSchemaErr)) 4)
          (fx= (rg/reg-err-code (rg/RegInvalidRow)) 5) (fx> (len (rg/reg-err-msg (rg/RegClockExhausted))) 5)
-         (fx= (rg/HLC-CEILING-MS) 17523466567680)
+         (fx= (rg/HLC-CEILING-MS) 17523466567680) (fx= skew 86400000)
          (all-of (list (vec 2 1 1) (vec 1 2 -1) (vec 1 1 0))
            (lambda (row)
              (fx= (rg/regver-cmp (rg/make-regver 100 (at row 0)) (rg/make-regver 100 (at row 1))) (at row 2))))
@@ -413,5 +413,22 @@
                 (null (rg/row-gran-read-pk tbl -1 ra)) (null (rg/row-gran-read-pk tbl 99 ra))))
          (fx= (rg/mixedkey-hi31 mk42) 766491888) (fx= (rg/mixedkey-lo30 mk42) 63841826) (check-mix-list pks))))
 
+;; Group 6: the empty liveness register is alive, the newer version wins a liveness join from either side, a delete wins
+;; only at the same version, and digests differ when either half does.
+(def- g-live-join-and-digest () -> bool
+  (let* ((live (lambda ((hlc i64) (dead bool)) -> rg/LiveReg
+                 (rg/make-livereg (rg/make-regver hlc 1) (if dead (rg/LiveDeleted) (rg/LiveAlive)))))
+         (dead-p (lambda ((r rg/LiveReg)) -> bool
+                   (match (rg/livereg-state r) ((rg/LiveDeleted) t) ((rg/LiveAlive) nil))))
+         (digest (lambda ((hi i64) (lo i64)) -> bool (rg/digest-eq (rg/make-rowdigest 5 7) (rg/make-rowdigest hi lo)))))
+    (and (not (dead-p (rg/livereg-bottom)))
+         ;; One join per row: version and deleted flag of both sides, and whether the join is deleted.
+         (all-of (list (vec 9 0 8 1 0) (vec 8 1 9 0 0) (vec 9 1 8 0 1) (vec 8 0 9 1 1) (vec 9 0 9 1 1) (vec 9 1 9 0 1))
+           (lambda (row)
+             (let ((j (rg/live-reg-join (live (at row 0) (fx= (at row 1) 1)) (live (at row 2) (fx= (at row 3) 1)))))
+               (and (eq (dead-p j) (fx= (at row 4) 1)) (fx= (rg/regver-hlc (rg/livereg-ver j)) 9)))))
+         (digest 5 7) (not (digest 5 8)) (not (digest 5 6)) (not (digest 6 7)) (not (digest 4 7)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
-(def main () -> i64 (run-groups (list g-hlc g-cell-join-val g-join-one-sided-zero g-highest-hlc g-row-gran-and-mix) 1))
+(def main () -> i64 (run-groups (list g-hlc g-cell-join-val g-join-one-sided-zero g-highest-hlc g-row-gran-and-mix
+                                   g-live-join-and-digest) 1))

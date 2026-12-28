@@ -10,7 +10,7 @@
   (import sync_test_requester :only (start reply-status reply failed asks children-depth rejects sum empties roots
                                      wide-roots leaf leaf-of child mgr-start))
   (import sync_test_responder :only (key-in-nib))
-  (export g-malformed g-children g-slices g-depth-16)
+  (export g-malformed g-children g-batch-limit g-slices g-depth-16)
 
   ;; Group 3b: the requester refuses malformed root, key, slice and push answers, and descends when a leaf has too many keys.
   (def g-malformed () -> bool
@@ -60,6 +60,23 @@
                      (and (fx= (ft/prefix-depth pr) 1) (fx= (rg/mixedkey-cmp (ft/prefix-key pr) (ft/prefix-key c1)) 0)))
                     (_ nil)))
            (rejects "rows" n1 pull (list (cons "outside the prefix" (list (sy/AnsRows 1 c0 (list (cell n1 pk)) nil))))))))
+
+  ;; Local rows under the first n prefixes of depth 2, one each.
+  (def- put-depth-2 ((r sy/SyncReplica) (n i64)) -> sy/SyncReplica
+    (if (fx<= n 0) r
+      (put-depth-2 (put1 r (rg/unmix-pk (rg/make-mixedkey (fxshl (fx- n 1) 23) 0)) "x" 1.0 5000) (fx- n 1))))
+
+  ;; Group 6d: 17 subtrees of depth 2 differ, 16 under digit 0 and one under digit 1. One request asks for 16 of them.
+  (def g-batch-limit () -> bool
+    (let* ((r (put-depth-2 (peer 6003) 17)) (root (ft/prefix-root)) (large (sum 65 3 3))
+           (top (reply r (reply r (start r 10) (roots (sum 130 1 1)))
+                       (list (sy/AnsChildren 1 root (cons large (cons large (empties 14)))))))
+           (deep (reply r top (list (sy/AnsChildren 1 (child root 0)
+                                                    (f/tabulate 1 16 (lambda ((_i i64)) -> ft/FpSummary large)))
+                                    (sy/AnsChildren 1 (child root 1) (cons large (empties 15)))))))
+      (and (f/want "subtrees of depth 1 in one request" 2 (len (asks top)))
+           (f/want "depth of the next request" 2 (children-depth deep))
+           (f/want "16 of 17 subtrees in one request" 16 (len (asks deep))))))
 
   ;; Group 6c: a rows-for answer must fit the byte limit, name the keys in order, say `more` exactly when keys are left, and
   ;; match the push. A leaf that grew past 64 rows while its keys were on the way is asked for by children.
