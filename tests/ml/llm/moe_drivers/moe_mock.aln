@@ -1,0 +1,79 @@
+;;; The controls and counters of moe_cuda_mock.als and alloc_watch.als by name.
+
+(module moe_drivers.moe_mock
+  (export INIT MEMSET SYNC STREAM CTX-SYNC GET-CTX SET-CTX fail!
+          REFUSED SET-HITS STREAM-SYNCS CTX-SYNCS LIVE-DEV LIVE-HOST TENSOR-MAPS CARVEOUTS SM90 B1 SHARED QUANT PACK
+          GATE-UP-SPLITS SWIGLU-SPLITS DOWN-SPLITS DOWN-REDUCE-SPLITS seen
+          retains releases primary context bind! use! foreign tensor watch! race refuse-one! refusals)
+
+  (extern-c c-fail "moe_mock_fail" ((k i64) (v i64)) -> i64)
+  (extern-c c-count "moe_mock_count" ((k i64)) -> i64)
+  (extern-c c-retains "moe_mock_retains" ((d i64)) -> i64)
+  (extern-c c-releases "moe_mock_releases" ((d i64)) -> i64)
+  (extern-c c-primary "moe_mock_primary" ((d i64)) -> c-ptr)
+  (extern-c c-context "moe_mock_context" () -> c-ptr)
+  (extern-c c-bind "moe_mock_bind" ((c c-ptr) (d i64)) -> i64)
+  (extern-c c-foreign "moe_mock_foreign" () -> c-ptr)
+  (extern-c c-tensor "moe_mock_tensor" ((n i64)) -> c-ptr)
+  (extern-c c-watch "alloc_watch" ((on i64)) -> i64)
+  (extern-c c-race "alloc_watch_race" ((rounds i64)) -> i64)
+  (extern-c c-refuse-one "alloc_refuse_one" () -> i64)
+  (extern-c c-refusals "alloc_refusals" () -> i64)
+
+  ;; Failures. The first five stay on until they are set to 0. STREAM names the stream whose drain fails.
+  (def INIT () -> i64 0)
+  (def MEMSET () -> i64 1)
+  (def SYNC () -> i64 2)
+  (def STREAM () -> i64 3)
+  (def CTX-SYNC () -> i64 4)
+  ;; The next cuCtxGetCurrent fails, or the next cuCtxSetCurrent to one context.
+  (def GET-CTX () -> i64 5)
+  (def SET-CTX () -> i64 6)
+  ;; Sets failure k to v.
+  (def fail! ((k i64) (v int)) -> i64 !ffi (c-fail k v))
+
+  ;; Counters: calls the mock refused, failed cuCtxSetCurrent calls, drains, live blocks, encoded maps, kernels with a
+  ;; carveout of 100, launches of each family, and the split counts that the last launch of a kernel got.
+  (def REFUSED () -> i64 0)
+  (def SET-HITS () -> i64 1)
+  (def STREAM-SYNCS () -> i64 3)
+  (def CTX-SYNCS () -> i64 4)
+  (def LIVE-DEV () -> i64 5)
+  (def LIVE-HOST () -> i64 6)
+  (def TENSOR-MAPS () -> i64 7)
+  (def CARVEOUTS () -> i64 8)
+  (def SM90 () -> i64 9)
+  (def B1 () -> i64 10)
+  (def SHARED () -> i64 11)
+  (def QUANT () -> i64 12)
+  (def PACK () -> i64 13)
+  (def GATE-UP-SPLITS () -> i64 14)
+  (def SWIGLU-SPLITS () -> i64 15)
+  (def DOWN-SPLITS () -> i64 16)
+  (def DOWN-REDUCE-SPLITS () -> i64 17)
+  ;; Value of counter k.
+  (def seen ((k i64)) -> i64 !ffi (c-count k))
+
+  ;; Retains and releases of the primary context of device d.
+  (def retains ((d i64)) -> i64 !ffi (c-retains d))
+  (def releases ((d i64)) -> i64 !ffi (c-releases d))
+  ;; Primary context of device d.
+  (def primary ((d i64)) -> int !ffi (c-primary d))
+  ;; The current context.
+  (def context () -> int !ffi (c-context))
+  ;; Makes context c on device d current, behind the driver's back.
+  (def bind! ((c int) (d i64)) -> i64 !ffi (c-bind c d))
+  ;; Makes the primary context of device d current.
+  (def use! ((d i64)) -> i64 !ffi (c-bind (c-primary d) d))
+  ;; A stream of another context.
+  (def foreign () -> int !ffi (c-foreign))
+  ;; Address of a new tensor of n bytes on the device.
+  (def tensor ((n i64)) -> int !ffi (c-tensor n))
+
+  ;; Counts host allocations from now on when on is 1. Returns the count so far.
+  (def watch! ((on i64)) -> i64 !ffi (c-watch on))
+  ;; Allocates from four threads at once, 5 * rounds times each. Returns the count, or -1 if a call failed.
+  (def race ((rounds i64)) -> i64 !ffi (c-race rounds))
+  ;; Makes the first scratch cell of the next create call fail, and says how often that has happened.
+  (def refuse-one! () -> i64 !ffi (c-refuse-one))
+  (def refusals () -> i64 !ffi (c-refusals)))

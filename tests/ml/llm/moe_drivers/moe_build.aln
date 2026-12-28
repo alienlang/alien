@@ -1,0 +1,77 @@
+;;; Builds the CUDA mock and the ABI driver of this directory. The C compiler only links them.
+
+(module moe_drivers.moe_build
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (export build-mock! build-driver!)
+
+  ;; Runs one step and returns its output. Any status but 0 is an error.
+  (def- step! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-timeout 180 nil argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Compiles file name of this directory for the host, with the machine code verified. Returns the object.
+  (def- compile! ((alien str) (dir str) (name str) (flags (list str))) -> str !exec
+    (let ((obj (sh/path-join dir (cat name ".o"))))
+      (step! (cat "compile " name)
+        (append (list alien "--target" (ch/host-target) "-O2" "--verify-ir") flags
+                (list "--file" (cat "tests/ml/llm/moe_drivers/" name) "--out-obj" obj)))
+      obj))
+
+  ;; Linker flags that give each symbol of the pairs (new . old) its new name.
+  (def- renames ((names (list (pair str str)))) -> (list str)
+    (if (null names) nil (cons (cat "-Wl,--defsym=" (car (car names)) "=" (cdr (car names))) (renames (cdr names)))))
+
+  ;; Linker flags for the signature symbols that nm -u lists for a leaf object. No C function has one.
+  (def- signatures ((lines (list str))) -> (list str)
+    (cond ((null lines) nil)
+          ((s/contains (car lines) "xa_leafsig_")
+           (cons (cat "-Wl,--defsym=" (car (reverse (s/split-ws (car lines)))) "=0") (signatures (cdr lines))))
+          (t (signatures (cdr lines)))))
+
+  ;; Compiles the Typed Alien-S file name, which may call the functions imports. Returns the object and linker flags.
+  (def- compile-leaves! ((alien str) (dir str) (name str) (imports str)) -> (list str) !exec
+    (let ((obj (compile! alien dir name (list "--allow-static-mut" "--allow-extern-leaf" imports))))
+      (cons obj (signatures (s/split-lines (step! "nm" (list "nm" "-u" obj)))))))
+
+  ;; The driver functions of the mock by their C names. Alien lowers the case of a name.
+  (def- cuda-names () -> (list (pair str str))
+    (map-names (list "cuInit" "cuDriverGetVersion" "cuDeviceGetCount" "cuDeviceGet" "cuDeviceGetAttribute"
+                     "cuDevicePrimaryCtxRetain" "cuDevicePrimaryCtxRelease_v2" "cuCtxGetCurrent" "cuCtxSetCurrent"
+                     "cuCtxPushCurrent_v2" "cuCtxPopCurrent_v2" "cuCtxGetDevice" "cuCtxGetId" "cuCtxSynchronize"
+                     "cuStreamCreate" "cuStreamDestroy_v2" "cuStreamGetCtx" "cuStreamSynchronize" "cuStreamWaitEvent"
+                     "cuStreamIsCapturing" "cuEventCreate" "cuEventDestroy_v2" "cuEventRecord" "cuMemAlloc_v2"
+                     "cuMemFree_v2" "cuMemHostAlloc" "cuMemFreeHost" "cuMemsetD8Async" "cuMemcpyDtoHAsync_v2"
+                     "cuLibraryLoadData" "cuLibraryGetKernel" "cuKernelSetAttribute" "cuLaunchKernel"
+                     "cuTensorMapEncodeTiled")))
+  (def- map-names ((names (list str))) -> (list (pair str str))
+    (if (null names) nil (cons (cons (car names) (string-downcase (car names))) (map-names (cdr names)))))
+
+  ;; Builds the mock as dir/libcuda.so.1 and returns its path.
+  (def build-mock! ((alien str) (cc str) (dir str)) -> str !exec
+    (let ((so (sh/path-join dir "libcuda.so.1"))
+          (leaves (compile-leaves! alien dir "moe_cuda_mock.als" "write:3,strlen:1,aligned_alloc:2,free:1,memset:3,memcpy:3")))
+      (step! "link the mock libcuda"
+        (append (list cc "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack" "-Wl,-soname,libcuda.so.1") leaves (renames (cuda-names))
+                (list "-o" so)))
+      so))
+
+  ;; Links the driver with the engine library so and the mock. Returns the program.
+  (def build-driver! ((alien str) (cc str) (dir str) (so str) (mock str)) -> str !exec
+    (let* ((exe (sh/path-join dir "moe_abi_driver")) (leaves "tests/ml/runtime_leaves")
+           (obj (compile! alien dir "moe_abi_driver.aln" (list "--lib-dir" "lib" "--lib-dir" leaves "--lib-dir" "tests/ml/llm")))
+           (state (sh/path-join dir "driver_state.o"))
+           (watch (compile-leaves! alien dir "alloc_watch.als"
+                    (cat "glibc_malloc:1,glibc_calloc:2,glibc_realloc:2,glibc_memalign:2,moe_mock_count:1,"
+                         "free:1,sched_yield:0,pthread_create:4,pthread_join:2"))))
+      (step! "compile driver_state.als"
+        (list alien "--target" (ch/host-target) "-O2" "--verify-ir" "--allow-static-mut" "--file"
+              (sh/path-join leaves "w18_pure_drivers/driver_state.als") "--out-obj" state))
+      (step! "name the functions of glibc"
+        (list "objcopy" "--redefine-sym" "glibc_malloc=__libc_malloc" "--redefine-sym" "glibc_calloc=__libc_calloc"
+              "--redefine-sym" "glibc_realloc=__libc_realloc" "--redefine-sym" "glibc_memalign=__libc_memalign" (car watch)))
+      (step! "link the ABI driver"
+        (append (list cc obj state) watch
+                (list so mock (cat "-Wl,-rpath," dir) "-lpthread" "-ldl" "-lm" "-o" exe)))
+      exe)))
