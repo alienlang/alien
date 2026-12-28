@@ -1,0 +1,255 @@
+;;; tests/audio_rt/bridges/core_header_pins.aln -- pin what the Alien drivers of the CoreAudio and AAudio cores
+;;; assume about the public headers.
+;;;
+;;; The drivers name fields by offset, so every offset, size, constant and signature they rely on must be a fact
+;;; about the real C adapter. Layouts and signatures come from the debug info of the same object the driver links,
+;;; so GCC and Clang are read the same way. Constants come from the preprocessor. A fact is one line of text:
+;;;   adsp_aa_ctx 184 void * slab          a direct field, its offset and its declared type
+;;;   adsp_aa_ctx sizeof 264               a record's size
+;;;   adsp_aa_manager_stop: int (struct adsp_aa_manager *)     a function or typedef and its type
+;;;   ADSP_AA_STATE_OPEN = 2               a macro and its exact replacement text
+(module bridges.core_header_pins
+  (export record-pins kernel-pins check-pins check-leaf-layouts readelf-c)
+  (import sh :as sh)
+  (import str :as s)
+  (import bridges.c_header_layout :as layout)
+
+  ;; Render each element of a list to a string.
+  (def- (each a) ((f (fn (a) str)) (xs (list a))) -> (list str)
+    (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+
+  ;; Expected facts for one record: its size, then (declaration . offset) rows.
+  (def record-pins ((name str) (size i64) (rows (list (pair str i64)))) -> (list str)
+    (cons (cat name " sizeof " (str size))
+          (each (lambda ((row (pair str i64))) -> str (cat name " " (str (cdr row)) " " (car row))) rows)))
+
+  ;; The kernel table, gate and telemetry facts both adapter drivers build or read.
+  (def kernel-pins () -> (list (list str))
+    (list
+      (list "ADSP_ABI_VERSION_V1 = 1u" "ADSP_OK = 0" "ADSP_GATE_B = (1u << 0)" "ADSP_GATE_C = (1u << 1)"
+            "ADSP_GATE_GAP = (1u << 2)" "ADSP_PROD_ACTIVE = (1u << 0)"
+            "adsp_shim_stats_init: void (struct adsp_shim_stats *)" "adsp_gate_publish_ready: void (struct adsp_gate *)"
+            "adsp_gate_open: int (struct adsp_gate *)")
+      (record-pins "adsp_gate" 12 (list (cons "uint32_t word" 0)))
+      (record-pins "adsp_producer_gate" 4 (list (cons "uint32_t word" 0)))
+      (record-pins "adsp_kernel_vtable" 144
+        (list (cons "uint32_t (*)(void) abi_version" 0) (cons "uint64_t (*)(void) layout_hash" 8)
+              (cons "uint32_t (*)(void) slab_bytes" 16) (cons "uint32_t (*)(void) slab_align" 24)
+              (cons "uint32_t (*)(void) max_frames" 32) (cons "uint32_t (*)(void) channels_in" 40)
+              (cons "uint32_t (*)(void) channels_out" 48) (cons "uint32_t (*)(void) latency_frames" 56)
+              (cons "uint32_t (*)(void) ring_capacity" 64) (cons "int32_t (*)(void *, uint32_t) init" 72)
+              (cons "int32_t (*)(void *, uint32_t, double) param_set" 80)
+              (cons "int32_t (*)(void *, uint32_t, const float *, uint32_t) table_set" 88)
+              (cons "int32_t (*)(void *, uint32_t, const double *, uint32_t) bank_set" 96)
+              (cons "int32_t (*)(const void *) prefault" 104) (cons "int32_t (*)(const void *, uint32_t *) position" 112)
+              (cons "int32_t (*)(void *, const struct adsp_event *, uint32_t) ring_push_n" 120)
+              (cons "int32_t (*)(void *, const float *const *, float *const *, uint32_t) process" 128)
+              (cons "int32_t (*)(void *, const float *, float *, uint32_t) process_interleaved" 136)))
+      (record-pins "adsp_shim_stats" 96
+        (list (cons "uint64_t callbacks_admitted" 0) (cons "uint64_t callbacks_rejected_unready" 8)
+              (cons "uint64_t callbacks_rejected_closed" 16) (cons "uint64_t callbacks_rejected_held" 24)
+              (cons "uint64_t callbacks_oversized" 32) (cons "uint64_t callbacks_bad_buffers" 40)
+              (cons "uint64_t chunk_errors" 48) (cons "uint64_t ts_discontinuities" 56)
+              (cons "uint64_t frames_rendered" 72) (cons "uint64_t restarts" 80)
+              (cons "uint32_t min_callback_frames" 88)))))
+
+  ;; Collect the adsp macros of a preprocessor dump.
+  (def- macro-facts ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) acc)
+          ((s/contains (car lines) " ADSP_")
+           (let* ((def (sub (car lines) 8 (len (car lines)))) (gap (string-find def " " 0)))
+             (macro-facts (cdr lines)
+               (if (< gap 0) acc (cons (cat (sub def 0 gap) " = " (sub def (fx+ gap 1) (len def))) acc)))))
+          (t (macro-facts (cdr lines) acc))))
+
+  ;; One DWARF entry: depth, reference text such as "<0x2a", tag, and attribute texts.
+  (type die (tuple i64 str str (list (pair str str))))
+
+  ;; Drop the form that readelf prints before a value, such as "(strp) (offset: 0x2f): " or "(data1) ".
+  (def- attr-text ((line str)) -> str
+    (let* ((value (string-join (cdr (s/split-str line ": ")) ": ")) (named (s/split-str value "): ")))
+      (s/trim (cond ((not (null (cdr named))) (string-join (cdr named) "): "))
+                    ((s/starts-with value "(") (string-join (cdr (s/split-str value ") ")) ") "))
+                    (t value)))))
+
+  ;; Parse a header row such as " <1><2a>: Abbrev Number: 3 (DW_TAG_member)". The entry that ends a list has tag "0".
+  (def- die-head ((words (list str))) -> die
+    (let ((ids (s/split-str (car words) "><")))
+      (vec (or (s/parse-uint (sub (car ids) 1 (len (car ids)))) (error (cat "bad DWARF entry " (car words))))
+           (cat "<0x" (car (s/split-char (nth 1 ids) ">"))) (car (reverse words)) nil)))
+
+  ;; Parse readelf's .debug_info rows into entries in reverse file order.
+  (def- parse-dies ((lines (list str)) (acc (list die))) -> (list die)
+    (if (null lines) acc
+      (let ((words (s/split-ws (car lines))))
+        (parse-dies (cdr lines)
+          (cond ((s/contains (car lines) "Abbrev Number: ") (cons (die-head words) acc))
+                ((or (null acc) (not (s/contains (car lines) " DW_AT_"))) acc)
+                (t (let ((d (car acc)))
+                     (cons (vec (at d 0) (at d 1) (at d 2)
+                                (cons (cons (car (s/split-char (nth 1 words) ":")) (attr-text (car lines))) (at d 3)))
+                           (cdr acc)))))))))
+
+  ;; Map each reference to its entry and everything after it, so an entry's children follow it.
+  (def- index-dies ((rev (list die)) (after (list die)) (index (map str (list die)))) -> (map str (list die))
+    (if (null rev) index
+      (let ((dies (cons (car rev) after)))
+        (index-dies (cdr rev) dies (put index (at (car rev) 1) dies)))))
+
+  ;; Read one attribute's text, or "" when the entry doesn't have it.
+  (def- attr-of ((rows (list (pair str str))) (name str)) -> str
+    (cond ((null rows) "") ((equal (car (car rows)) name) (cdr (car rows))) (t (attr-of (cdr rows) name))))
+  (def- attr ((d die) (name str)) -> str (attr-of (at d 3) name))
+
+  ;; Take the direct children with one tag of the entry at `depth` that precedes `dies`.
+  (def- children ((dies (list die)) (depth i64) (tag str)) -> (list die)
+    (cond ((or (null dies) (<= (at (car dies) 0) depth)) nil)
+          ((and (= (at (car dies) 0) (fx+ depth 1)) (equal (at (car dies) 2) tag))
+           (cons (car dies) (children (cdr dies) depth tag)))
+          (t (children (cdr dies) depth tag))))
+
+  ;; Put a space between two parts of a declaration unless one is empty.
+  (def- spaced ((a str) (b str)) -> str (if (equal b "") a (cat a " " b)))
+
+  ;; Follow a DW_AT_type text such as "<0x60>, int" to its entry.
+  (def- type-dies ((index (map str (list die))) (ref str)) -> (list die)
+    (or (map-get-or index (car (s/split-char ref ">")) nil) (error (cat "dangling DWARF type " ref))))
+
+  ;; Render a type around its declarator, as C writes it. A tag that no pin uses stays in the text, so it never matches.
+  (def- type-text ((index (map str (list die))) (ref str) (decl str)) -> str
+    (if (equal ref "") (spaced "void" decl)
+      (let* ((dies (type-dies index ref)) (d (car dies)) (tag (at d 2)) (name (attr d "DW_AT_name")) (next (attr d "DW_AT_type")))
+        (cond ((or (equal tag "(DW_TAG_base_type)") (equal tag "(DW_TAG_typedef)")) (spaced name decl))
+              ((equal tag "(DW_TAG_structure_type)") (spaced (cat "struct " name) decl))
+              ((equal tag "(DW_TAG_pointer_type)") (type-text index next (cat "*" decl)))
+              ((equal tag "(DW_TAG_subroutine_type)") (function-text index dies decl))
+              ((equal tag "(DW_TAG_const_type)")
+               (let ((d2 (if (equal next "") d (car (type-dies index next)))))
+                 (if (equal (at d2 2) "(DW_TAG_pointer_type)")
+                   (type-text index (attr d2 "DW_AT_type") (spaced "*const" decl))
+                   (cat "const " (type-text index next decl)))))
+              (t (cat tag " " name " " (type-text index next decl)))))))
+
+  ;; Render a function's parameters after its declarator, then its result around both.
+  (def- function-text ((index (map str (list die))) (dies (list die)) (decl str)) -> str
+    (let* ((d (car dies))
+           (params (each (lambda ((p die)) -> str (type-text index (attr p "DW_AT_type") ""))
+                         (children (cdr dies) (at d 0) "(DW_TAG_formal_parameter)")))
+           (args (if (and (null params) (not (equal (attr d "DW_AT_prototyped") ""))) "void" (string-join params ", "))))
+      (type-text index (attr d "DW_AT_type")
+                 (cat (if (s/starts-with decl "*") (cat "(" decl ")") decl) "(" args ")"))))
+
+  ;; Render a size or offset, moved by `shift` to plant a wrong one.
+  (def- moved ((text str) (shift i64)) -> str
+    (let ((n (s/parse-uint text))) (if (null n) "?" (str (fx+ n shift)))))
+
+  ;; The facts of one file-scope entry: a record's size and direct fields, or the type of a function or typedef.
+  (def- die-facts ((index (map str (list die))) (dies (list die)) (shift i64)) -> (list str)
+    (let* ((d (car dies)) (tag (at d 2)) (name (attr d "DW_AT_name")))
+      (cond ((or (not (= (at d 0) 1)) (not (s/starts-with name "adsp_"))) nil)
+            ((equal tag "(DW_TAG_structure_type)")
+             (cons (cat name " sizeof " (moved (attr d "DW_AT_byte_size") shift))
+                   (each (lambda ((m die)) -> str
+                           (cat name " " (moved (attr m "DW_AT_data_member_location") shift) " "
+                                (type-text index (attr m "DW_AT_type") "") " " (attr m "DW_AT_name")))
+                         (children (cdr dies) 1 "(DW_TAG_member)"))))
+            ((equal tag "(DW_TAG_subprogram)") (list (cat name ": " (function-text index dies ""))))
+            ((equal tag "(DW_TAG_typedef)") (list (cat name ": " (type-text index (attr d "DW_AT_type") ""))))
+            (t nil))))
+
+  ;; Collect the facts of every entry.
+  (def- dwarf-facts ((index (map str (list die))) (dies (list die)) (shift i64) (acc (list str))) -> (list str)
+    (if (null dies) acc
+      (dwarf-facts index (cdr dies) shift (append (die-facts index dies shift) acc))))
+
+  ;; Collect the pins that aren't facts.
+  (def- drifted ((facts (list str)) (pins (list str)) (acc (list str))) -> (list str)
+    (if (null pins) (reverse acc)
+      (drifted facts (cdr pins) (if (null (member (car pins) facts)) (cons (car pins) acc) acc))))
+
+  ;; Join the pin groups, keeping either the macro pins or the ones that debug info answers.
+  (def- select ((groups (list (list str))) (macros bool)) -> (list str)
+    (cond ((null groups) nil)
+          ((null (car groups)) (select (cdr groups) macros))
+          (t (let ((rest (select (cons (cdr (car groups)) (cdr groups)) macros)))
+               (if (equal (s/contains (car (car groups)) " = ") macros) (cons (car (car groups)) rest) rest)))))
+
+  ;; Count the pins that hold a size or offset. Signatures and typedefs have a colon instead.
+  (def- layout-count ((pins (list str)) (n i64)) -> i64
+    (if (null pins) n (layout-count (cdr pins) (if (s/contains (car pins) ": ") n (fx+ n 1)))))
+
+  ;; Run readelf in the C locale, because its labels are translated and the callers parse them.
+  (def readelf-c ((readelf str) (args (list str))) -> (vec any) !exec
+    (sh/exec-cmd (append (list "/usr/bin/env" "LC_ALL=C" "LANGUAGE=C" readelf) args) ""))
+
+  ;; Compare the pins with the linked object's debug info, then require every shifted size and offset to be reported.
+  (def- check-dwarf ((readelf str) (obj str) (pins (list str))) -> bool (!exec !io)
+    (let* ((r (readelf-c readelf (list "-W" "--debug-dump=info" obj)))
+           (rev (parse-dies (s/split-lines (at r 1)) nil))
+           (index (index-dies rev nil (map)))
+           (bad (drifted (dwarf-facts index (reverse rev) 0 nil) pins nil)))
+      (cond ((not (= (at r 0) 0)) (print-err (cat "[FAIL] header pins readelf:\n" (at r 2))) nil)
+            ((not (null bad)) (print-err (cat "[FAIL] header pins drifted:\n" (string-join bad "\n"))) nil)
+            ((not (= (len (drifted (dwarf-facts index (reverse rev) 1 nil) pins nil)) (layout-count pins 0)))
+             (print-err "[FAIL] header pins: shifted offsets went unnoticed") nil)
+            (t (print (cat "[OK] header pins: " (str (len pins)) " layout and signature facts match the linked adapter, "
+                           (str (layout-count pins 0)) " shifted ones rejected"))
+               t))))
+
+  ;; Every pin must be a fact of the C adapter `src`, compiled with debug info into `obj`.
+  (def check-pins ((cc str) (src str) (obj str) (flags (list str)) (target str) (groups (list (list str))))
+      -> bool (!exec !io)
+    (let* ((r (sh/exec-cmd (append (cons cc flags) (list "-E" "-dM" src)) ""))
+           (pins (select groups t))
+           (bad (drifted (macro-facts (s/split-lines (at r 1)) nil) pins nil))
+           (readelf (sh/which "readelf")))
+      (cond ((not (= (at r 0) 0)) (print-err (cat "[FAIL] header pins preprocessor:\n" (at r 2))) nil)
+            ((not (null bad)) (print-err (cat "[FAIL] header constants drifted:\n" (string-join bad "\n"))) nil)
+            (t (print (cat "[OK] header constants: " (str (len pins)) " match the adapter"))
+               (cond ((not (s/contains target "-linux")) (print "[SKIP] header pins: the host adapter isn't ELF") t)
+                     ((null readelf) (print "[SKIP] header pins: readelf not found") t)
+                     (t (check-dwarf readelf obj (select groups nil))))))))
+
+  ;; The byte width of a field, or 0 for an array, which has no single C counterpart.
+  (def- field-width ((object any) (type str)) -> i64
+    (cond ((s/ends-with type "]") 0)
+          ((or (s/contains type "*") (s/contains type "long") (equal type "double")) 8)
+          ((s/starts-with type "struct ") (layout/struct-size (layout/record-layout object (sub type 7 (len type)))))
+          (t 4)))
+
+  ;; Collect the direct fields of a leaf record that sit elsewhere or have another width in the C record.
+  (def- moved-fields ((object any) (names (pair str str)) (fields (list any)) (acc (list str))) -> (list str)
+    (if (null fields) acc
+      (let* ((path (layout/field-path (car fields))) (width (field-width object (layout/field-type (car fields)))))
+        (moved-fields object names (cdr fields)
+          (if (or (= width 0) (s/contains path ".")) acc
+            (let ((c (find-field (layout/struct-fields (layout/record-layout object (cdr names))) path)))
+              (if (and (not (null c)) (= (layout/field-byte-offset (car fields)) (layout/field-byte-offset c))
+                       (= width (field-width object (layout/field-type c)))) acc
+                (cons (cat (car names) "." path) acc))))))))
+
+  ;; Find a field by name.
+  (def- find-field ((fields (list any)) (path str)) -> any
+    (cond ((null fields) nil)
+          ((equal (layout/field-path (car fields)) path) (car fields))
+          (t (find-field (cdr fields) path))))
+
+  ;; Compare each leaf record with its C record by size and field.
+  (def- layout-drift ((object any) (names (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null names) acc
+      (let* ((leaf (layout/record-layout object (car (car names))))
+             (size (layout/struct-size (layout/record-layout object (cdr (car names)))))
+             (sized (if (= (layout/struct-size leaf) size) acc (cons (cat (car (car names)) " size") acc))))
+        (layout-drift object (cdr names) (moved-fields object (car names) (layout/struct-fields leaf) sized)))))
+
+  ;; The adapter includes the leaf's generated structs, so its debug info holds both sides of every (leaf . C)
+  ;; pair. The first pair is also compared with the second pair's C record, which must be reported.
+  (def check-leaf-layouts ((obj str) (target str) (names (list (pair str str)))) -> bool (!exec !io)
+    (cond ((not (s/contains target "-linux")) (print "[SKIP] leaf layouts: the host adapter isn't ELF") t)
+          ((null (sh/which "readelf")) (print "[SKIP] leaf layouts: readelf not found") t)
+          (t (let* ((object (layout/read-layouts obj)) (bad (layout-drift object names nil))
+                    (wrong (cons (car (car names)) (cdr (nth 1 names)))))
+               (cond ((not (null bad)) (print-err (cat "[FAIL] leaf layouts drifted:\n" (string-join bad "\n"))) nil)
+                     ((null (layout-drift object (list wrong) nil))
+                      (print-err "[FAIL] leaf layouts: a wrong record went unnoticed") nil)
+                     (t (print (cat "[OK] leaf layouts: " (str (len names)) " records match the C structs field by field")) t)))))))

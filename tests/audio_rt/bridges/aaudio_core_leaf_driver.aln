@@ -1,0 +1,319 @@
+;;; Differential driver for the AAudio core leaves. Each reference below states what the C shell
+;;; did before the migration, and state cases compare whole struct images, so a leaf that touches
+;;; a neighboring field can't pass. The suite pins every offset used here to adsp_aaudio.h.
+;;;
+;;; One block holds everything: generator 0, manager 64, manager reference 384, context 704,
+;;; context reference 1024, stream info 1344, kernel table 1424, stats 1600, stats reference 1728,
+;;; zero info 1856, four-word edge output 1936, output 4096 and output reference 20544. Guard words
+;;; surround every object and reference, and each group of calls checks all of them.
+
+(import bridges.core_guard_words :only (arm-guards broken-guard guards-watch?))
+
+(extern-c alloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c compare "memcmp" ((a c-ptr) (b c-ptr) (size u64)) -> i32)
+(extern-c buf-samples "guard_adsp_s_aa_ctx_buf_samples" ((ctx c-ptr) (n i64) (i i64)) -> i64)
+(extern-c buf-swap "guard_adsp_s_aa_ctx_buf_swap" ((ctx c-ptr) (n i64) (i i64) (addr i64)) -> i64)
+(extern-c cb-frames "guard_adsp_s_aa_cb_frames" ((ve i64) (num i64)) -> i64)
+(extern-c cb-plan "guard_adsp_s_aa_cb_plan" ((act i64) (ve i64) (frames i64) (took i64)) -> i64)
+(extern-c cb-unready "guard_adsp_s_aa_cb_unready" ((st c-ptr) (n i64)) -> i64)
+(extern-c cb-invalid "guard_adsp_s_aa_cb_invalid" ((st c-ptr) (n i64) (ve i64)) -> i64)
+(extern-c cb-rendered "guard_adsp_s_aa_cb_rendered" ((st c-ptr) (n i64) (frames i64)) -> i64)
+(extern-c cb-render-plan "guard_adsp_s_aa_cb_render_plan" ((ctx c-ptr) (n i64) (in i64) (took i64)) -> i64)
+(extern-c cb-chunk "guard_adsp_s_aa_cb_chunk" ((frames i64) (off i64) (limit i64)) -> i64)
+(extern-c cb-direct-in "guard_adsp_s_aa_cb_direct_in" ((ci i64) (cap i64) (in i64) (zero i64) (off i64)) -> i64)
+(extern-c cb-chunk-error "guard_adsp_s_aa_cb_chunk_error"
+  ((st c-ptr) (n i64) (out c-ptr) (off i64) (frames i64) (spk i64)) -> i64)
+(extern-c info-reset "guard_adsp_s_aa_info_reset" ((info c-ptr) (n i64)) -> i64)
+(extern-c stop-begin "guard_adsp_s_aa_stop_begin" ((mgr c-ptr) (n i64) (stream i64)) -> i64)
+(extern-c stream-result "guard_adsp_s_aa_stream_result" ((kind i64) (rc i64)) -> i64)
+(extern-c retire-active "guard_adsp_s_aa_retire_active" ((mgr c-ptr) (n i64)) -> i64)
+(extern-c mgr-fail "guard_adsp_s_aa_mgr_fail" ((mgr c-ptr) (n i64) (rc i64)) -> i64)
+(extern-c clear-retired "guard_adsp_s_aa_clear_retired" ((mgr c-ptr) (n i64)) -> i64)
+(extern-c abort-plan "guard_adsp_s_aa_abort_plan" ((mgr c-ptr) (n i64) (stream i64) (unstarted i64)) -> i64)
+(extern-c abort-finish "guard_adsp_s_aa_abort_finish" ((mgr c-ptr) (n i64) (ctx c-ptr) (rc i64)) -> i64)
+(extern-c slab-plan "guard_adsp_s_aa_slab_plan" ((mgr c-ptr) (n i64) (reusable i64) (preserve i64)) -> i64)
+(extern-c slab-store "guard_adsp_s_aa_slab_store"
+  ((mgr c-ptr) (n i64) (slab i64) (bytes i64) (align i64) (locked i64)) -> i64)
+(extern-c mgr-failed "guard_adsp_s_aa_mgr_failed" ((mgr c-ptr) (n i64)) -> i64)
+(extern-c start-ready "guard_adsp_s_aa_start_ready" ((mgr c-ptr) (n i64) (vt-ok i64) (rate i64)) -> i64)
+(extern-c ctx-rate "guard_adsp_s_aa_ctx_rate" ((ctx c-ptr) (n i64) (info c-ptr) (m i64)) -> i64)
+(extern-c ctx-adopt "guard_adsp_s_aa_ctx_adopt"
+  ((ctx c-ptr) (n i64) (vt c-ptr) (m i64) (slab i64) (limit i64)) -> i64)
+(extern-c mgr-publish "guard_adsp_s_aa_mgr_publish"
+  ((mgr c-ptr) (n i64) (info c-ptr) (m i64) (ctx c-ptr) (stream i64) (had i64)) -> i64)
+(extern-c mgr-live "guard_adsp_s_aa_mgr_live" ((mgr c-ptr) (n i64)) -> i64)
+(extern-c poll-result "guard_adsp_s_aa_poll_result" ((rc i64)) -> i64)
+(extern-c can-free-slab "guard_adsp_s_aa_can_free_slab" ((mgr c-ptr) (n i64)) -> i64)
+
+;; Name the first check that fails. A planted fault must reach one of these lines.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (or ok (progn (print (cat "[FAIL] aaudio core leaf parity: " name)) nil)))
+
+;; Every object in the block, as guarded spans.
+(def- spans () -> (list (tuple str i64 i64))
+  (list (vec "manager" 64 288) (vec "manager reference" 384 288) (vec "context" 704 264)
+        (vec "context reference" 1024 264) (vec "stream info" 1344 36) (vec "kernel table" 1424 144)
+        (vec "stats" 1600 96) (vec "stats reference" 1728 96) (vec "zero info" 1856 36)
+        (vec "edge output" 1936 16) (vec "output" 4096 16384) (vec "output reference" 20544 16384)))
+
+;; Fail when a group of calls damaged any guard.
+(def- intact? ((g int) (name str)) -> bool (!ffi !io)
+  (let ((broken (broken-guard g (spans)))) (chk (cat broken " at " name) (equal broken ""))))
+
+;; Convert a predicate to the 0 or 1 a leaf returns.
+(def- flag ((b bool)) -> i64 (if b 1 0))
+
+;; Advance the 32-bit xorshift generator. Every bit varies, including the sign bit of an int32.
+(def- rnd ((g int)) -> i64 !ffi
+  (let* ((a (ffi-read-u32 g 0))
+         (b (fxxor a (fxand (fxshl a 13) 4294967295)))
+         (c (fxxor b (fxshr b 17)))
+         (d (fxxor c (fxand (fxshl c 5) 4294967295))))
+    (ffi-write-i32 g 0 d)
+    d))
+
+;; Draw below n, or draw one element of a table.
+(def- below ((g int) (n i64)) -> i64 !ffi (fxmod (rnd g) n))
+(def- pick ((g int) (options (vec i64))) -> i64 !ffi (at options (below g (len options))))
+
+;; Return p or NULL with equal odds. The leaves only store these addresses or test them for zero.
+(def- maybe ((g int) (p i64)) -> i64 !ffi (if (= (below g 2) 0) 0 p))
+
+;; Distinct fake addresses that no leaf may dereference. All six low bytes are nonzero, so a leaf
+;; that tests a pointer field one byte off sees its neighbor instead of the same zero or nonzero answer.
+(def- fake ((n i64)) -> i64 (* (+ n 1) 1103823438081))
+
+;; Fill n bytes from the generator.
+(def- scramble ((g int) (p int) (i i64) (n i64)) -> bool !ffi
+  (if (= i n) t (progn (ffi-write-u8 p i (fxand (fxshr (rnd g) 11) 255)) (scramble g p (fx+ i 1) n))))
+
+;; An object must equal its reference image byte for byte.
+(def- same? ((name str) (a int) (b int) (n i64)) -> bool (!ffi !io)
+  (chk (cat name " image") (= (compare a b n) 0)))
+
+;; Frame admission, callback plans and chunk arithmetic.
+(def- scalars? ((g int)) -> bool (!ffi !io)
+  (let* ((ci (pick g (vec 0 1 2 3 31 32)))
+         (num (- (below g 70000) 3)) (ve (below g 3))
+         (act (pick g (vec 0 1 2 7))) (took (below g 2))
+         (frames (if (= (below g 4) 0) 0 (+ 1 (below g 4096))))
+         (limit (+ 1 (below g 4096)))
+         (off (if (> frames 0) (below g frames) 0)) (rem (- frames off))
+         (in (pick g (vec 0 4294967296 4294967297 4294967298 4294967299 -4)))
+         (cap (flag (and (not (= in 0)) (= (fxand in 3) 0)))) (zero 8589934592)
+         (rc (pick g (vec 0 -895 -899 -1 1 -885))))
+    (and (chk "callback frames" (= (cb-frames ve num) (if (= ve 0) num 0)))
+         (chk "callback plan"
+              (= (cb-plan act ve frames took)
+                 (cond ((= act 1) 9) ((not (= act 0)) 8) ((not (= ve 0)) 7) ((= frames 0) (if (= took 1) 6 4)) (t 0))))
+         (chk "chunk length" (= (cb-chunk frames off limit) (if (> rem limit) limit rem)))
+         (chk "direct input"
+              (= (cb-direct-in ci cap in zero off)
+                 (cond ((= ci 0) 0) ((= cap 1) (+ in (* off ci 4))) (t zero))))
+         (chk "request-stop result" (= (stream-result 0 rc) (flag (= rc -895))))
+         (chk "wait result" (= (stream-result 1 rc) (cond ((= rc -899) 1) ((= rc 0) 0) (t -13))))
+         (chk "close result" (= (stream-result 2 rc) (if (= rc 0) 0 -14)))
+         (chk "poll result" (= (poll-result rc) (if (= rc 0) 1 rc))))))
+
+;; Scratch buffer i holds h samples per channel, and buffer 1 holds one validity channel. An input
+;; side without channels still gets one, and an index past the last buffer needs nothing.
+(def- samples? ((ctx int) (h i64) (ci i64) (co i64) (i i64)) -> bool (!ffi !io)
+  (or (= i 5)
+      (and (chk (cat "scratch samples " (str i))
+                (= (buf-samples ctx 264 i)
+                   (cond ((= i 1) h) ((= i 3) (* h co)) ((= i 4) 0) (t (* h (if (= ci 0) 1 ci))))))
+           (samples? ctx h ci co (+ i 1)))))
+
+;; Each swap returns the old buffer and changes only its own pointer.
+(def- swaps? ((g int) (ctx int) (cref int) (i i64)) -> bool (!ffi !io)
+  (or (= i 4)
+      (let ((slot (+ 200 (* i 8))) (new (if (= (below g 4) 0) 0 (fake (+ 21 i)))))
+        (and (chk "scratch swap" (= (buf-swap ctx 264 i new) (ffi-read-i64 cref slot)))
+             (progn (ffi-write-i64 cref slot new) (same? "scratch swap" ctx cref 264))
+             (swaps? g ctx cref (+ i 1))))))
+
+;; The render plan and the scratch buffers read a real context image.
+(def- context? ((g int) (ctx int) (cref int) (i i64)) -> bool (!ffi !io)
+  (ffi-memset ctx 90 264)
+  (let* ((h (if (< i 36) (at (vec 1 3 512 4096 65535 65536) (mod i 6)) (+ 1 (below g 65536))))
+         (chans (vec 0 1 2 3 31 32)) (spk (pick g chans)) (ci (pick g chans)) (co (pick g chans))
+         (has (pick g (vec 0 1 2 5))) (took (below g 2))
+         (in (pick g (vec 0 4294967296 4294967297 4294967298 4294967299 -4)))
+         (cap (flag (and (not (= in 0)) (= (fxand in 3) 0)))))
+    (ffi-write-i32 ctx 16 h) (ffi-write-i32 ctx 20 spk) (ffi-write-i32 ctx 24 ci) (ffi-write-i32 ctx 28 co)
+    (ffi-write-i32 ctx 32 has)
+    (ffi-write-i64 ctx 200 (fake 11)) (ffi-write-i64 ctx 208 (fake 12))
+    (ffi-write-i64 ctx 216 (fake 13)) (ffi-write-i64 ctx 224 (fake 14))
+    (ffi-memcpy cref ctx 264)
+    (let ((plan (cb-render-plan ctx 264 in took)))
+      (and (chk "render flags"
+                (= (fxand plan 4294967295) (fxor has (fxor (fxshl cap 1) (fxshl took 2)))))
+           (chk "render capture bit" (= (fxand (fxshr plan 32) 1) cap))
+           (chk "render gap bit" (= (fxand (fxshr plan 33) 1) (flag (and (not (= has 0)) (= cap 0)))))
+           (chk "render direct bit" (= (fxand (fxshr plan 34) 1) (flag (and (= has 0) (= co spk)))))
+           (samples? ctx h ci co 0) (swaps? g ctx cref 0)))))
+
+;; Lifecycle predicates over a manager with random operations, slab and active context.
+(def- manager? ((g int) (mgr int)) -> bool (!ffi !io)
+  (ffi-memset mgr 90 288)
+  (let* ((failed (pick g (vec 0 1 -1 7))) (active (maybe g (fake 10))) (slab (maybe g (fake 1)))
+         (get (maybe g (fake 11))) (stop (maybe g (fake 12))) (wait (maybe g (fake 13)))
+         (close (maybe g (fake 14))) (stream (if (= (below g 4) 0) 0 (fake 2)))
+         (unstarted (below g 2)) (reusable (below g 2)) (preserve (below g 2))
+         (vt-ok (below g 2)) (rate (if (= (below g 4) 0) 0 (+ 8000 (below g 184000)))))
+    (ffi-write-i32 mgr 280 failed) (ffi-write-i64 mgr 208 active) (ffi-write-i64 mgr 232 slab)
+    (ffi-write-i64 mgr 24 get) (ffi-write-i64 mgr 32 stop) (ffi-write-i64 mgr 40 wait)
+    (ffi-write-i64 mgr 48 close)
+    (and (chk "stop begin"
+              (= (stop-begin mgr 288 stream)
+                 (cond ((= stream 0) 0)
+                       ((and (not (= get 0)) (not (= stop 0)) (not (= wait 0))) 2)
+                       (t 1))))
+         (chk "abort plan"
+              (= (abort-plan mgr 288 stream unstarted)
+                 (cond ((= stream 0) 0) ((= unstarted 0) 2) ((not (= close 0)) 1) (t 0))))
+         (chk "slab plan"
+              (= (slab-plan mgr 288 reusable preserve)
+                 (cond ((= reusable 1) 0) ((= slab 0) 1) ((= preserve 1) 3) (t 2))))
+         (chk "manager failed" (= (mgr-failed mgr 288) (flag (not (= failed 0)))))
+         (chk "manager live" (= (mgr-live mgr 288) (flag (and (= failed 0) (not (= active 0))))))
+         (chk "slab release" (= (can-free-slab mgr 288) (flag (and (= failed 0) (not (= slab 0))))))
+         (chk "start readiness"
+              (= (start-ready mgr 288 vt-ok rate)
+                 (if (or (= vt-ok 0) (= rate 0)) -2 (flag (not (= active 0)))))))))
+
+;; Retire the active stream, then finish an abort whose close may have failed.
+(def- retire? ((g int) (mgr int) (ref int) (ctx int)) -> bool (!ffi !io)
+  (ffi-memset mgr 90 288)
+  (ffi-write-i32 mgr 280 (flag (= (below g 3) 0)))
+  (ffi-write-i64 mgr 152 (below g 100))
+  (ffi-write-ptr mgr 208 (if (= (below g 2) 0) 0 ctx))
+  (ffi-write-i64 mgr 216 (fake (below g 4)))
+  (ffi-write-i64 mgr 232 (maybe g (fake 3)))
+  (ffi-memcpy ref mgr 288)
+  (let ((had (not (= (ffi-read-i64 ref 208) 0))) (rc (pick g (vec 0 0 -14 1))))
+    (if had
+      (progn (ffi-write-ptr ref 224 ctx) (ffi-write-i64 ref 208 0) (ffi-write-i64 ref 216 0)))
+    (and (chk "retire active" (= (retire-active mgr 288) (flag had)))
+         (same? "retire" mgr ref 288)
+         (let ((resume (and (= (ffi-read-i32 ref 280) 0) (not (= (ffi-read-i64 ref 232) 0)))))
+           (if (not (= rc 0)) (progn (ffi-write-i32 ref 280 1) (ffi-write-ptr ref 224 ctx)))
+           (chk "abort finish"
+                (= (abort-finish mgr 288 ctx rc) (cond ((not (= rc 0)) 0) (resume 3) (t 1)))))
+         (same? "abort" mgr ref 288))))
+
+;; Store a slab, publish a stream, then fail the manager and clear its retired context.
+(def- publish? ((g int) (mgr int) (ref int) (ctx int) (info int)) -> bool (!ffi !io)
+  (let* ((slab (maybe g (fake 4))) (present (not (= slab 0)))
+         (bytes (if present (+ 128 (below g 100000)) 0)) (align (if present 128 0))
+         (locked (if present (below g 2) 0)) (had (below g 2)) (rc (- 0 (below g 20))))
+    (ffi-write-i64 ref 232 slab) (ffi-write-i32 ref 240 bytes) (ffi-write-i32 ref 244 align)
+    (ffi-write-i32 ref 248 locked)
+    (and (chk "slab store" (= (slab-store mgr 288 slab bytes align locked) 0))
+         (same? "slab store" mgr ref 288)
+         (progn (ffi-memcpy (+ ref 168) info 36)
+                (ffi-write-ptr ref 208 ctx) (ffi-write-i64 ref 216 (fake 5))
+                (ffi-write-i64 ref 152 (+ (ffi-read-i64 ref 152) had))
+                (chk "publish" (= (mgr-publish mgr 288 info 36 ctx (fake 5) had) 0)))
+         (same? "publish" mgr ref 288)
+         (progn (ffi-write-i32 ref 280 1) (chk "manager fail" (= (mgr-fail mgr 288 rc) rc)))
+         (same? "manager fail" mgr ref 288)
+         (progn (ffi-write-i64 ref 224 0) (chk "clear retired" (= (clear-retired mgr 288) 0)))
+         (same? "clear retired" mgr ref 288))))
+
+;; Adopt the negotiated rate, then the reselected kernel, slab and frame limit.
+(def- adopt? ((g int) (ctx int) (cref int) (info int) (vt int)) -> bool (!ffi !io)
+  (ffi-memset ctx 90 264) (ffi-memset cref 90 264)
+  (let ((rate (ffi-read-u32 info 4)) (slab (maybe g (fake 4))) (limit (+ 1 (below g 4096))))
+    (ffi-write-i32 cref 196 rate)
+    (and (chk "context rate" (= (ctx-rate ctx 264 info 36) rate))
+         (same? "context rate" ctx cref 264)
+         (progn (ffi-memcpy (+ cref 40) vt 144)
+                (ffi-write-i64 cref 184 slab) (ffi-write-i32 cref 192 limit)
+                (chk "context adopt" (= (ctx-adopt ctx 264 vt 144 slab limit) 0)))
+         (same? "context adopt" ctx cref 264))))
+
+;; Count each callback outcome, and silence the output from the failed chunk to the end.
+(def- telemetry? ((g int) (st int) (sref int) (out int) (oref int)) -> bool (!ffi !io)
+  (ffi-memset st 90 96)
+  (ffi-write-i64 st 8 3) (ffi-write-i64 st 32 4) (ffi-write-i64 st 40 5) (ffi-write-i64 st 72 6)
+  (ffi-write-i64 st 48 7)
+  (ffi-memcpy sref st 96)
+  (scramble g out 0 16384)
+  (ffi-memcpy oref out 16384)
+  (let* ((ve (below g 4)) (done (below g 4096)) (spk (+ 1 (below g 8)))
+         (frames (+ 1 (below g 256))) (off (below g (+ frames 1))))
+    (cb-unready st 96) (cb-invalid st 96 ve) (cb-rendered st 96 done)
+    (cb-chunk-error st 96 out off frames spk)
+    (ffi-write-i64 sref 8 4)
+    (cond ((= ve 0) nil) ((= ve 1) (ffi-write-i64 sref 32 5)) (t (ffi-write-i64 sref 40 6)))
+    (ffi-write-i64 sref 72 (+ 6 done)) (ffi-write-i64 sref 48 8)
+    (ffi-memset (+ oref (* off spk 4)) 0 (* (- frames off) spk 4))
+    (and (same? "telemetry" st sref 96) (same? "chunk error output" out oref 16384))))
+
+;; One state case walks every transition from fresh random images.
+(def- state? ((g int)) -> bool (!ffi !io)
+  (let ((mgr (+ g 64)) (ref (+ g 384)) (ctx (+ g 704)) (info (+ g 1344)) (vt (+ g 1424)))
+    (scramble g info 0 36) (scramble g vt 0 144)
+    (and (retire? g mgr ref ctx) (intact? g "retire") (publish? g mgr ref ctx info) (intact? g "publish")
+         (adopt? g ctx (+ g 1024) info vt) (intact? g "adopt")
+         (telemetry? g (+ g 1600) (+ g 1728) (+ g 4096) (+ g 20544)) (intact? g "telemetry")
+         (progn (ffi-memset info 165 36) (chk "info reset" (= (info-reset info 36) 0)))
+         (same? "info reset" info (+ g 1856) 36) (intact? g "info reset"))))
+
+;; Short slices and absent stats fail closed instead of touching memory.
+(def- edges? ((g int)) -> bool (!ffi !io)
+  (let ((mgr (+ g 64)) (ref (+ g 384)) (ctx (+ g 704)) (cref (+ g 1024)) (info (+ g 1344)) (out (+ g 1936)))
+    (ffi-memset mgr 90 288) (ffi-memset ref 90 288) (ffi-memset ctx 90 264) (ffi-memset cref 90 264)
+    (ffi-memset info 90 36)
+    (ffi-write-i32 out 0 1) (ffi-write-i32 out 4 2) (ffi-write-i32 out 8 3) (ffi-write-i32 out 12 4)
+    (and (chk "short context samples" (= (buf-samples ctx 263 0) 0))
+         (chk "negative scratch samples" (= (buf-samples ctx 264 -1) 0))
+         (chk "short context swap" (= (buf-swap ctx 263 0 1) 0))
+         (chk "swap past the last buffer" (= (buf-swap ctx 264 4 1) 0))
+         (chk "negative scratch swap" (= (buf-swap ctx 264 -1 1) 0))
+         (same? "refused swaps" ctx cref 264)
+         (chk "short render plan" (= (cb-render-plan ctx 263 4096 1) 0))
+         (chk "short stop begin" (= (stop-begin mgr 287 4096) 0))
+         (chk "short retire" (= (retire-active mgr 287) 0))
+         (chk "short manager fail" (= (mgr-fail mgr 287 -3) -3))
+         (chk "short abort finish" (= (abort-finish mgr 287 ctx -1) 0))
+         (chk "short slab store" (= (slab-store mgr 287 0 0 0 0) -1))
+         (chk "short manager failed" (= (mgr-failed mgr 287) 1))
+         (chk "short start readiness" (= (start-ready mgr 287 1 48000) -2))
+         (chk "short publish" (= (mgr-publish mgr 288 info 35 0 0 1) -1))
+         (chk "short context rate" (= (ctx-rate ctx 264 info 35) 0))
+         (chk "short context adopt" (= (ctx-adopt ctx 264 mgr 143 0 1) -1))
+         (chk "short info reset" (= (info-reset info 35) -1))
+         (same? "short slices" mgr ref 288)
+         (progn (cb-unready 0 0) (cb-invalid 0 0 1) (cb-rendered 0 0 10) (cb-chunk-error 0 0 out 1 2 2)
+                (chk "chunk error without stats"
+                     (and (= (ffi-read-u32 out 0) 1) (= (ffi-read-u32 out 4) 2)
+                          (= (ffi-read-u32 out 8) 0) (= (ffi-read-u32 out 12) 0))))
+         (intact? g "edges")
+         (progn (ffi-write-i32 ctx 16 65536) (ffi-write-i32 ctx 24 0) (ffi-write-i32 ctx 28 32)
+                (chk "largest input scratch" (= (buf-samples ctx 264 0) 65536)))
+         (chk "largest output scratch" (= (buf-samples ctx 264 3) 2097152))
+         (chk "smallest frame count" (= (cb-frames 0 -2147483648) -2147483648)))))
+
+;; Run n decision cases, then n state cases, stopping at the first mismatch.
+(def- decisions ((g int) (i i64)) -> bool (!ffi !io)
+  (or (= i 4096)
+      (and (scalars? g) (context? g (+ g 704) (+ g 1024) i) (manager? g (+ g 64)) (intact? g "decisions")
+           (decisions g (fx+ i 1)))))
+(def- states ((g int) (i i64)) -> bool (!ffi !io)
+  (or (= i 1024) (and (state? g) (states g (fx+ i 1)))))
+
+;; 4,096 decision cases, 1,024 state cases and 24 edge cases.
+(def main () -> i64 (!ffi !io)
+  (let ((g (alloc 1 36944)))
+    (if (= g 0)
+      (progn (print "aaudio core leaf driver: allocation failed") 2)
+      (progn
+        (ffi-write-i32 g 0 2654435769)
+        (arm-guards g (spans))
+        (let ((ok (and (chk "guard words notice every change" (guards-watch? g (spans)))
+                       (decisions g 0) (states g 0) (edges? g) (intact? g "exit"))))
+          (release g)
+          (if ok (progn (print "[OK] aaudio core leaf parity: 5144 cases") 0) 1))))))

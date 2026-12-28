@@ -4,6 +4,10 @@
 ;;; the real C shell linked and driven end to end, and leaf plus C adapter mutation kills.
 (import sh :as sh)
 (import str :as s)
+(import bridges.core_header_pins :only (record-pins kernel-pins check-pins check-leaf-layouts readelf-c))
+(import bridges.core_driver_boundary
+  :only (build-gate-inlines build-guards check-guard-faults
+         compile-driver compile-context-slot stray-writes))
 
 ;; Run one tool and print both diagnostics on failure.
 (def- run-ok ((cmd (list str))) -> bool (!exec !io)
@@ -70,8 +74,8 @@
   (let* ((re (or (find-tool "readelf") (find-tool "llvm-readelf")))
          (nm (find-tool "nm"))
          (r-re (if-some (p re)
-                 (let* ((h (sh/exec-cmd (list p "-h" obj) ""))
-                        (r (sh/exec-cmd (list p "-sW" obj) ""))
+                 (let* ((h (readelf-c p (list "-h" obj)))
+                        (r (readelf-c p (list "-sW" obj)))
                         (lines (s/split-lines (at r 1))))
                    (if (and (= (at h 0) 0) (= (at r 0) 0) (s/contains (at h 1) "ELF64")
                             (s/contains (at h 1) machine)
@@ -102,8 +106,8 @@
                     (built (run-ok (list cc "-shared" "-nostdlib" "-fPIC" obj "-o" so))))
                (if (not built) 1
                  (let* ((r-re (if-some (p re)
-                                (let ((r (sh/exec-cmd (list p "-rW" so) ""))
-                                      (d (sh/exec-cmd (list p "--dyn-syms" "-W" so) "")))
+                                (let ((r (readelf-c p (list "-rW" so)))
+                                      (d (readelf-c p (list "--dyn-syms" "-W" so))))
                                   (if (and (= (at r 0) 0) (= (at d 0) 0)
                                            (not (s/contains (at r 1) "JUMP_SLOT"))
                                            (not (s/contains (at d 1) "adsp_s_aa_"))) 0
@@ -129,543 +133,98 @@
       (progn (print "[OK] AAudio core C shell: Android NDK API-29 compile") 0) 1)
     (progn (print "[SKIP] AAudio core C shell: aarch64-linux-android29-clang not found") 0)))
 
-;; Harness source part 1, kept apart so no definition grows past the cap.
-(def- parity-source-1 () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <string.h>\n"
-    "#include \"android/adsp_aaudio.h\"\n"
-    "#include <adsp_aaudio_core_leaf_s.h>\n"
-    "static long cases;\n"
-    "/* The leaf's named layouts against the real structs, field by field. */\n"
-    "#define SAME(L, S, f) _Static_assert(offsetof(L, f) == offsetof(struct S, f) && \\\n"
-    "  sizeof(((L *)0)->f) == sizeof(((struct S *)0)->f), #L \".\" #f);\n"
-    "#define SIZE(L, S) _Static_assert(sizeof(L) == sizeof(struct S), #L);\n"
-    "#define ST(f) SAME(shim_stats, adsp_shim_stats, f)\n"
-    "#define IN(f) SAME(stream_info, adsp_aa_stream_info, f)\n"
-    "#define CX(f) SAME(aa_ctx, adsp_aa_ctx, f)\n"
-    "#define OP(f) SAME(platform_ops, adsp_aa_platform_ops, f)\n"
-    "#define MG(f) SAME(aa_manager, adsp_aa_manager, f)\n"
-    "SIZE(gate_words, adsp_gate) SIZE(kernel_vtable, adsp_kernel_vtable) SIZE(shim_stats, adsp_shim_stats)\n"
-    "SIZE(stream_info, adsp_aa_stream_info) SIZE(aa_ctx, adsp_aa_ctx) SIZE(platform_ops, adsp_aa_platform_ops)\n"
-    "SIZE(aa_manager, adsp_aa_manager)\n"
-    "ST(callbacks_admitted) ST(callbacks_rejected_unready) ST(callbacks_rejected_closed) ST(callbacks_rejected_held)\n"
-    "ST(callbacks_oversized) ST(callbacks_bad_buffers) ST(chunk_errors) ST(ts_discontinuities) ST(gap_frames_marked)\n"
-    "ST(frames_rendered) ST(restarts) ST(min_callback_frames) ST(max_callback_frames)\n"
-    "IN(format) IN(sample_rate) IN(channel_count) IN(performance_mode) IN(sharing_mode) IN(frames_per_burst)\n"
-    "IN(buffer_capacity) IN(buffer_size) IN(xrun_probe_result)\n"
-    "CX(gate) CX(teardown_req) CX(h_max) CX(speaker_chans) CX(input_chans) CX(output_chans) CX(has_validity_bus)\n"
-    "CX(vt) CX(slab) CX(max_frames) CX(sample_rate) CX(last_frame0_gap) CX(stats) CX(test_hook) CX(test_hook_user)\n"
-    "OP(user) OP(open_stream) OP(start_stream) OP(get_state) OP(request_stop) OP(wait_for_state_change)\n"
-    "OP(close_stream) OP(get_xrun_count)\n"
-    "MG(ops) MG(prod_gate) MG(stats) MG(last_info) MG(active_ctx) MG(active_stream) MG(retired_ctx) MG(slab)\n"
-    "MG(slab_bytes) MG(slab_align) MG(slab_mlocked) MG(h_max) MG(speaker_chans) MG(has_validity_bus)\n"
-    "MG(quiesce_timeout_ns) MG(stop_wait_timeout_ns) MG(failed)\n"
-    "#define BUF(i, f) _Static_assert(offsetof(aa_ctx, scratch) + 8 * (i) == offsetof(struct adsp_aa_ctx, f), #f);\n"
-    "BUF(0, zero_in_buf) BUF(1, validity_buf) BUF(2, planar_in_buf) BUF(3, planar_out_buf)\n"
-    "/* The shared shim leaf still uses these raw offsets. */\n"
-    "#define RAW(S, f, n) _Static_assert(offsetof(struct S, f) == (n), \"shim \" #S \".\" #f);\n"
-    "RAW(adsp_aa_ctx, teardown_req, 12) RAW(adsp_aa_ctx, h_max, 16) RAW(adsp_aa_ctx, speaker_chans, 20)\n"
-    "RAW(adsp_aa_ctx, input_chans, 24) RAW(adsp_aa_ctx, output_chans, 28)\n"
-    "RAW(adsp_aa_ctx, has_validity_bus, 32) RAW(adsp_aa_ctx, vt, 40) RAW(adsp_aa_ctx, slab, 184)\n"
-    "RAW(adsp_aa_ctx, max_frames, 192) RAW(adsp_aa_ctx, sample_rate, 196) RAW(adsp_aa_ctx, zero_in_buf, 200)\n"
-    "RAW(adsp_aa_ctx, validity_buf, 208) RAW(adsp_aa_ctx, planar_in_buf, 216)\n"
-    "RAW(adsp_aa_ctx, planar_out_buf, 224) RAW(adsp_aa_ctx, stats, 240) RAW(adsp_aa_manager, ops, 0)\n"
-    "RAW(adsp_aa_manager, h_max, 252) RAW(adsp_aa_manager, speaker_chans, 256)\n"
-    "RAW(adsp_aa_manager, has_validity_bus, 260) RAW(adsp_aa_manager, quiesce_timeout_ns, 264)\n"
-    "RAW(adsp_aa_manager, stop_wait_timeout_ns, 272) RAW(adsp_aa_stream_info, format, 0)\n"
-    "RAW(adsp_aa_stream_info, sample_rate, 4) RAW(adsp_aa_stream_info, channel_count, 8)\n"
-    "RAW(adsp_aa_stream_info, buffer_capacity, 24)\n"
-    "#define CHK(c) do { if (!(c)) { printf(\"[FAIL] aaudio core leaf parity line %d\\n\", __LINE__); return 1; } } while (0)\n"
-    "static uint64_t rng = 0x9e3779b97f4a7c15ull;\n"
-    "static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)(rng >> 32); }\n"
-    "static void *fake_ptr(uint64_t n) { void *p; uint64_t v = 0x100000000ull + n * 0x1000ull; memcpy(&p, &v, 8); return p; }\n"
-    "static int64_t addr(const void *p) { return (int64_t)(uintptr_t)p; }\n"
-    "static int32_t dummy_state(void *u, void *s) { (void)u; (void)s; return 0; }\n"
-    "static int32_t dummy_wait(void *u, void *s, int32_t i, int32_t *n, int64_t t) {\n"
-    "  (void)u; (void)s; (void)i; (void)n; (void)t; return 0;\n"
-    "}\n"
-    "/* One randomized decision case. Every reference below is the expression or branch\n"
-    " * the C core used before these leaves existed, evaluated on the real structs. */\n"
-    "static int decision_case(int i) {\n"
-    "  static const uint32_t hs[] = {1, 3, 512, 4096, 65535, 65536};\n"
-    "  static const uint32_t chans[] = {0, 1, 2, 3, 31, 32};\n"
-    "  static const int faileds[] = {0, 1, -1, 7};\n"
-    "  struct adsp_aa_ctx ctx; struct adsp_aa_manager mgr;\n"
-    "  memset(&ctx, 0x5a, sizeof(ctx)); memset(&mgr, 0x5a, sizeof(mgr));\n"
-    "  uint32_t r = rnd();\n"
-    "  uint32_t h = (i < 36) ? hs[i % 6] : 1 + r % 65536;\n"
-    "  uint32_t ci = chans[rnd() % 6], co = chans[rnd() % 6], spk = chans[rnd() % 6];\n"
-    "  ctx.speaker_chans = spk; ctx.input_chans = ci; ctx.output_chans = co;\n"
-    "  ctx.has_validity_bus = (uint32_t[]){0, 1, 2, 5}[rnd() % 4];\n"
-    "  ctx.h_max = h;\n"
-    "  uint32_t want_n[] = {h * (ci ? ci : 1), h, h * (ci ? ci : 1), h * co, 0};\n"
-    "  for (int b = 0; b < 5; b++) CHK(adsp_s_aa_ctx_buf_samples((uint8_t *)&ctx, sizeof(ctx), b) == want_n[b]);\n"
-    "  int32_t num = (int32_t)(rnd() % 70000) - 3;\n"
-    "  int ve = (int)(rnd() % 3);\n"
-    "  CHK(adsp_s_aa_cb_frames(ve, num) == (ve == 0 ? num : 0));\n"
-    "  int64_t act = (int64_t[]){0, 1, 2, 7}[rnd() % 4];\n"
-    "  uint32_t frames = (rnd() % 4 == 0) ? 0 : 1 + rnd() % 4096;\n"
-    "  int took = (int)(rnd() % 2);\n"
-    "  int want = act ? (act == 1 ? 8 | 1 : 8) : ve ? 4 | 2 | 1 : frames == 0 ? (took ? 4 | 2 : 4) : 0;\n"
-    "  CHK(adsp_s_aa_cb_plan(act, ve, frames, took) == want);\n"
-    "  int64_t in_addr = (int64_t[]){0, 0x100000000ll, 0x100000001ll, 0x100000002ll, 0x100000003ll, -4}[rnd() % 6];\n"
-    "  int cap = in_addr != 0 && (in_addr & 3) == 0;\n"
-    "  int64_t plan = adsp_s_aa_cb_render_plan((uint8_t *)&ctx, sizeof(ctx), in_addr, took);\n"
-    "  CHK((uint32_t)plan == (ctx.has_validity_bus | (uint32_t)(cap << 1) | (uint32_t)(took << 2)));\n"
-    "  CHK(((plan >> 32) & 1) == cap);\n"
-    "  CHK(((plan >> 33) & 1) == (ctx.has_validity_bus && !cap));\n"
-    "  CHK(((plan >> 34) & 1) == (!ctx.has_validity_bus && co == spk));\n"
-    "  uint32_t mf = 1 + rnd() % 4096, off = frames ? rnd() % frames : 0;\n"
-    "  uint32_t rem = frames - off;\n"
-    "  CHK(adsp_s_aa_cb_chunk(frames, off, mf) == (rem > mf ? mf : rem));\n"
-    "  int64_t zero = 0x200000000ll;\n"
-    "  int64_t want_in = ci == 0 ? 0 : cap ? in_addr + (int64_t)off * ci * 4 : zero;\n"
-    "  CHK(adsp_s_aa_cb_direct_in(ci, cap, in_addr, zero, off) == want_in);\n"
-    "  mgr.failed = faileds[rnd() % 4];\n"
-    "  mgr.active_ctx = (rnd() % 2) ? &ctx : NULL;\n"
-    "  mgr.slab = (rnd() % 2) ? fake_ptr(1) : NULL;\n"
-    "  mgr.ops.get_state = (rnd() % 2) ? dummy_state : NULL;\n"
-    "  mgr.ops.request_stop = (rnd() % 2) ? dummy_state : NULL;\n"
-    "  mgr.ops.wait_for_state_change = (rnd() % 2) ? dummy_wait : NULL;\n"
-    "  mgr.ops.close_stream = (rnd() % 2) ? dummy_state : NULL;\n"
-    "  void *stream = (rnd() % 4) ? fake_ptr(2) : NULL;\n"
-    "  int want_begin = !stream ? 0 : (mgr.ops.get_state && mgr.ops.request_stop && mgr.ops.wait_for_state_change) ? 2 : 1;\n"
-    "  CHK(adsp_s_aa_stop_begin((uint8_t *)&mgr, sizeof(mgr), addr(stream)) == want_begin);\n"
-    "  int unstarted = (int)(rnd() % 2);\n"
-    "  int want_abort = !stream ? 0 : !unstarted ? 2 : mgr.ops.close_stream ? 1 : 0;\n"
-    "  CHK(adsp_s_aa_abort_plan((uint8_t *)&mgr, sizeof(mgr), addr(stream), unstarted) == want_abort);\n"
-    "  int reusable = (int)(rnd() % 2), preserve = (int)(rnd() % 2);\n"
-    "  int want_slab = reusable ? 0 : !mgr.slab ? 1 : preserve ? 3 : 2;\n"
-    "  CHK(adsp_s_aa_slab_plan((uint8_t *)&mgr, sizeof(mgr), reusable, preserve) == want_slab);\n"
-    "  int32_t rc = (int32_t[]){0, -895, -899, -1, 1, -885}[rnd() % 6];\n"
-    "  CHK(adsp_s_aa_stream_result(0, rc) == (rc == ADSP_AA_ERR_INVALID_STATE));\n"
-    "  CHK(adsp_s_aa_stream_result(1, rc) == (rc == ADSP_AA_ERR_DISCONNECTED ? 1 : rc != 0 ? -13 : 0));\n"
-    "  CHK(adsp_s_aa_stream_result(2, rc) == (rc != 0 ? -14 : 0));\n"
-    "  CHK(adsp_s_aa_poll_result(rc) == (rc == 0 ? 1 : rc));\n"
-    "  CHK(adsp_s_aa_mgr_failed((uint8_t *)&mgr, sizeof(mgr)) == (mgr.failed != 0));\n"
-    "  CHK(adsp_s_aa_mgr_live((uint8_t *)&mgr, sizeof(mgr)) == (!mgr.failed && mgr.active_ctx != NULL));\n"))
+;; The public functions the adapter driver calls, each through a register guard.
+(def- adapter-calls () -> (list str)
+  (list "adsp_shim_stats_init" "adsp_aa_ctx_create" "adsp_aa_ctx_destroy" "adsp_aa_ctx_teardown_requested"
+        "adsp_aa_error_callback" "adsp_aa_data_callback" "adsp_aa_data_callback_ex" "adsp_aa_manager_init"
+        "adsp_aa_manager_start_or_restart" "adsp_aa_manager_poll_teardown" "adsp_aa_manager_stop"
+        "adsp_aa_manager_destroy"))
 
-;; Harness source part 2, kept apart so no definition grows past the cap.
-(def- parity-source-2 () -> str
-  (cat
-    "  CHK(adsp_s_aa_can_free_slab((uint8_t *)&mgr, sizeof(mgr)) == (!mgr.failed && mgr.slab != NULL));\n"
-    "  int vt_ok = (int)(rnd() % 2); uint32_t rate = (rnd() % 4) ? 8000 + rnd() % 184000 : 0;\n"
-    "  int64_t want_ready = (!vt_ok || rate == 0) ? -2 : mgr.active_ctx != NULL;\n"
-    "  CHK(adsp_s_aa_start_ready((uint8_t *)&mgr, sizeof(mgr), vt_ok, rate) == want_ready);\n"
-    "  /* Each swap returns the old buffer and changes only its own pointer. */\n"
-    "  ctx.zero_in_buf = fake_ptr(11); ctx.validity_buf = fake_ptr(12);\n"
-    "  ctx.planar_in_buf = fake_ptr(13); ctx.planar_out_buf = fake_ptr(14);\n"
-    "  for (int b = 0; b < 4; b++) {\n"
-    "    struct adsp_aa_ctx cref = ctx; void *nb = (rnd() % 4) ? fake_ptr(21 + b) : NULL;\n"
-    "    float **slot = b == 0 ? &cref.zero_in_buf : b == 1 ? &cref.validity_buf : b == 2 ? &cref.planar_in_buf : &cref.planar_out_buf;\n"
-    "    CHK(adsp_s_aa_ctx_buf_swap((uint8_t *)&ctx, sizeof(ctx), b, addr(nb)) == addr(*slot));\n"
-    "    *slot = nb; CHK(memcmp(&ctx, &cref, sizeof(ctx)) == 0);\n"
-    "  }\n"
-    "  cases++;\n"
-    "  return 0;\n"
-    "}\n"
-    "/* One randomized state case, checked as a whole struct image against the old\n"
-    " * assignments so a leaf that touches a neighbouring field cannot pass. */\n"
-    "static int state_case(void) {\n"
-    "  struct adsp_aa_manager mgr, ref; struct adsp_aa_ctx ctx, cref;\n"
-    "  struct adsp_aa_stream_info info; struct adsp_kernel_vtable vt;\n"
-    "  memset(&mgr, 0x5a, sizeof(mgr)); memset(&ctx, 0x5a, sizeof(ctx));\n"
-    "  for (int i = 0; i < 36; i++) ((uint8_t *)&info)[i] = (uint8_t)rnd();\n"
-    "  for (int i = 0; i < 144; i++) ((uint8_t *)&vt)[i] = (uint8_t)rnd();\n"
-    "  mgr.failed = (rnd() % 3 == 0); mgr.stats.restarts = rnd() % 100;\n"
-    "  mgr.active_ctx = (rnd() % 2) ? &ctx : NULL; mgr.active_stream = fake_ptr(rnd() % 4);\n"
-    "  mgr.slab = (rnd() % 2) ? fake_ptr(3) : NULL;\n"
-    "  ref = mgr;\n"
-    "  CHK(adsp_s_aa_retire_active((uint8_t *)&mgr, sizeof(mgr)) == (ref.active_ctx != NULL));\n"
-    "  if (ref.active_ctx) { ref.retired_ctx = ref.active_ctx; ref.active_ctx = NULL; ref.active_stream = NULL; }\n"
-    "  CHK(memcmp(&mgr, &ref, sizeof(mgr)) == 0);\n"
-    "  int64_t close_rc = (int64_t[]){0, 0, -14, 1}[rnd() % 4];\n"
-    "  int64_t act = adsp_s_aa_abort_finish((uint8_t *)&mgr, sizeof(mgr), addr(&ctx), close_rc);\n"
-    "  int want_act;\n"
-    "  if (close_rc) { ref.failed = 1; ref.retired_ctx = &ctx; want_act = 0; }\n"
-    "  else want_act = 1 | ((!ref.failed && ref.slab) ? 2 : 0);\n"
-    "  CHK(act == want_act && memcmp(&mgr, &ref, sizeof(mgr)) == 0);\n"
-    "  void *slab = (rnd() % 2) ? fake_ptr(4) : NULL;\n"
-    "  uint32_t nb = slab ? 128 + rnd() % 100000 : 0, na = slab ? 128 : 0; int ml = slab ? (int)(rnd() % 2) : 0;\n"
-    "  CHK(adsp_s_aa_slab_store((uint8_t *)&mgr, sizeof(mgr), addr(slab), nb, na, ml) == 0);\n"
-    "  ref.slab = slab; ref.slab_bytes = nb; ref.slab_align = na; ref.slab_mlocked = ml;\n"
-    "  CHK(memcmp(&mgr, &ref, sizeof(mgr)) == 0);\n"
-    "  int had = (int)(rnd() % 2); void *stream = fake_ptr(5);\n"
-    "  CHK(adsp_s_aa_mgr_publish((uint8_t *)&mgr, sizeof(mgr), (uint8_t *)&info, sizeof(info), addr(&ctx), addr(stream), had) == 0);\n"
-    "  ref.last_info = info; ref.active_ctx = &ctx; ref.active_stream = stream;\n"
-    "  if (had) ref.stats.restarts++;\n"
-    "  CHK(memcmp(&mgr, &ref, sizeof(mgr)) == 0);\n"
-    "  int rc = -(int)(rnd() % 20);\n"
-    "  CHK(adsp_s_aa_mgr_fail((uint8_t *)&mgr, sizeof(mgr), rc) == rc);\n"
-    "  ref.failed = 1; CHK(memcmp(&mgr, &ref, sizeof(mgr)) == 0);\n"
-    "  CHK(adsp_s_aa_clear_retired((uint8_t *)&mgr, sizeof(mgr)) == 0);\n"
-    "  ref.retired_ctx = NULL; CHK(memcmp(&mgr, &ref, sizeof(mgr)) == 0);\n"
-    "  cref = ctx;\n"
-    "  CHK(adsp_s_aa_ctx_rate((uint8_t *)&ctx, sizeof(ctx), (uint8_t *)&info, sizeof(info)) == (uint32_t)info.sample_rate);\n"
-    "  cref.sample_rate = (uint32_t)info.sample_rate;\n"
-    "  CHK(memcmp(&ctx, &cref, sizeof(ctx)) == 0);\n"
-    "  uint32_t mf = 1 + rnd() % 4096;\n"
-    "  CHK(adsp_s_aa_ctx_adopt((uint8_t *)&ctx, sizeof(ctx), (uint8_t *)&vt, sizeof(vt), addr(slab), mf) == 0);\n"
-    "  cref.vt = vt; cref.slab = slab; cref.max_frames = mf;\n"
-    "  CHK(memcmp(&ctx, &cref, sizeof(ctx)) == 0);\n"
-    "  struct adsp_shim_stats st, sref;\n"
-    "  memset(&st, 0x5a, sizeof(st)); st.callbacks_rejected_unready = 3; st.callbacks_oversized = 4;\n"
-    "  st.callbacks_bad_buffers = 5; st.frames_rendered = 6; st.chunk_errors = 7; sref = st;\n"
-    "  int ve = (int)(rnd() % 4); uint32_t rendered = rnd() % 4096;\n"
-    "  (void)adsp_s_aa_cb_unready((uint8_t *)&st, sizeof(st));\n"
-    "  (void)adsp_s_aa_cb_invalid((uint8_t *)&st, sizeof(st), ve);\n"
-    "  (void)adsp_s_aa_cb_rendered((uint8_t *)&st, sizeof(st), rendered);\n"
-    "  sref.callbacks_rejected_unready++;\n"
-    "  if (ve == 1) sref.callbacks_oversized++; else if (ve) sref.callbacks_bad_buffers++;\n"
-    "  sref.frames_rendered += rendered;\n"
-    "  uint32_t out[4096], oref[4096];\n"
-    "  uint32_t spk = 1 + rnd() % 8, frames = 1 + rnd() % 256, off = rnd() % (frames + 1);\n"
-    "  for (int i = 0; i < 4096; i++) out[i] = oref[i] = rnd();\n"
-    "  (void)adsp_s_aa_cb_chunk_error((uint8_t *)&st, sizeof(st), out, off, frames, spk);\n"
-    "  sref.chunk_errors++;\n"
-    "  memset(oref + off * spk, 0, (frames - off) * spk * 4);\n"
-    "  CHK(memcmp(&st, &sref, sizeof(st)) == 0 && memcmp(out, oref, sizeof(out)) == 0);\n"))
+;; Every offset, constant and signature the two drivers rely on, as facts about adsp_aaudio.h.
+(def- header-pins () -> (list (list str))
+  (cons
+    (list "ADSP_AA_CONTINUE = 0" "ADSP_AA_STOP = 1" "ADSP_AA_OK = 0" "ADSP_AA_ERR_DISCONNECTED = (-899)"
+          "ADSP_AA_ERR_INVALID_STATE = (-895)" "ADSP_AA_FORMAT_PCM_FLOAT = 2" "ADSP_AA_STATE_OPEN = 2"
+          "ADSP_AA_STATE_STARTED = 4" "ADSP_AA_STATE_STOPPING = 9" "ADSP_AA_STATE_STOPPED = 10"
+          "ADSP_AA_HOOK_AFTER_ADMIT = 1u" "ADSP_AA_HOOK_BEFORE_EXIT = 2u" "ADSP_AA_HOOK_AFTER_REJECT = 3u")
+    (cons (signature-pins) (append (layout-pins) (kernel-pins)))))
 
-;; Harness source part 3, kept apart so no definition grows past the cap.
-(def- parity-source-3 () -> str
-  (cat
-    "  struct adsp_aa_stream_info dirty, zero;\n"
-    "  memset(&dirty, 0xa5, sizeof(dirty)); memset(&zero, 0, sizeof(zero));\n"
-    "  CHK(adsp_s_aa_info_reset((uint8_t *)&dirty, sizeof(dirty)) == 0 && memcmp(&dirty, &zero, sizeof(dirty)) == 0);\n"
-    "  cases++;\n"
-    "  return 0;\n"
-    "}\n"
-    "/* Short slices and absent stats fail closed instead of touching memory. */\n"
-    "static int edges(void) {\n"
-    "  struct adsp_aa_manager mgr, ref; struct adsp_aa_ctx ctx; struct adsp_aa_stream_info info;\n"
-    "  memset(&mgr, 0x5a, sizeof(mgr)); memset(&ctx, 0x5a, sizeof(ctx)); memset(&info, 0x5a, sizeof(info));\n"
-    "  ref = mgr; struct adsp_aa_ctx cref = ctx;\n"
-    "  CHK(adsp_s_aa_ctx_buf_samples((uint8_t *)&ctx, 263, 0) == 0);\n"
-    "  CHK(adsp_s_aa_ctx_buf_samples((uint8_t *)&ctx, sizeof(ctx), -1) == 0);\n"
-    "  CHK(adsp_s_aa_ctx_buf_swap((uint8_t *)&ctx, 263, 0, 1) == 0);\n"
-    "  CHK(adsp_s_aa_ctx_buf_swap((uint8_t *)&ctx, sizeof(ctx), 4, 1) == 0);\n"
-    "  CHK(adsp_s_aa_ctx_buf_swap((uint8_t *)&ctx, sizeof(ctx), -1, 1) == 0);\n"
-    "  CHK(memcmp(&ctx, &cref, sizeof(ctx)) == 0);\n"
-    "  CHK(adsp_s_aa_cb_render_plan((uint8_t *)&ctx, 263, 0x1000, 1) == 0);\n"
-    "  CHK(adsp_s_aa_stop_begin((uint8_t *)&mgr, 287, 0x1000) == 0);\n"
-    "  CHK(adsp_s_aa_retire_active((uint8_t *)&mgr, 287) == 0);\n"
-    "  CHK(adsp_s_aa_mgr_fail((uint8_t *)&mgr, 287, -3) == -3);\n"
-    "  CHK(adsp_s_aa_abort_finish((uint8_t *)&mgr, 287, 0x1000, -1) == 0);\n"
-    "  CHK(adsp_s_aa_slab_store((uint8_t *)&mgr, 287, 0, 0, 0, 0) == -1);\n"
-    "  CHK(adsp_s_aa_mgr_failed((uint8_t *)&mgr, 287) == 1);\n"
-    "  CHK(adsp_s_aa_start_ready((uint8_t *)&mgr, 287, 1, 48000) == -2);\n"
-    "  CHK(adsp_s_aa_mgr_publish((uint8_t *)&mgr, sizeof(mgr), (uint8_t *)&info, 35, 0, 0, 1) == -1);\n"
-    "  CHK(adsp_s_aa_ctx_rate((uint8_t *)&ctx, sizeof(ctx), (uint8_t *)&info, 35) == 0);\n"
-    "  CHK(adsp_s_aa_ctx_adopt((uint8_t *)&ctx, sizeof(ctx), (uint8_t *)&mgr, 143, 0, 1) == -1);\n"
-    "  CHK(adsp_s_aa_info_reset((uint8_t *)&info, 35) == -1);\n"
-    "  CHK(memcmp(&mgr, &ref, sizeof(mgr)) == 0);\n"
-    "  (void)adsp_s_aa_cb_unready(NULL, 0);\n"
-    "  (void)adsp_s_aa_cb_invalid(NULL, 0, 1);\n"
-    "  (void)adsp_s_aa_cb_rendered(NULL, 0, 10);\n"
-    "  uint32_t out[4] = {1, 2, 3, 4};\n"
-    "  (void)adsp_s_aa_cb_chunk_error(NULL, 0, out, 1, 2, 2);\n"
-    "  CHK(out[0] == 1 && out[1] == 2 && out[2] == 0 && out[3] == 0);\n"
-    "  ctx.h_max = 65536; ctx.input_chans = 0; ctx.output_chans = 32;\n"
-    "  CHK(adsp_s_aa_ctx_buf_samples((uint8_t *)&ctx, sizeof(ctx), 0) == 65536);\n"
-    "  CHK(adsp_s_aa_ctx_buf_samples((uint8_t *)&ctx, sizeof(ctx), 3) == 2097152);\n"
-    "  CHK(adsp_s_aa_cb_frames(0, -2147483647 - 1) == -2147483647 - 1);\n"
-    "  cases += 24;\n"
-    "  return 0;\n"
-    "}\n"
-    "int main(void) {\n"
-    "  for (int i = 0; i < 4096; i++) if (decision_case(i)) return 1;\n"
-    "  for (int i = 0; i < 1024; i++) if (state_case()) return 1;\n"
-    "  if (edges()) return 1;\n"
-    "  printf(\"[OK] aaudio core leaf parity: %ld cases\\n\", cases);\n"
-    "  return 0;\n"
-    "}\n"))
+;; The records both drivers build or read by offset.
+(def- layout-pins () -> (list (list str))
+  (list
+    (record-pins "adsp_aa_ctx" 264
+      (list (cons "struct adsp_gate gate" 0) (cons "uint32_t teardown_req" 12) (cons "uint32_t h_max" 16)
+            (cons "struct adsp_shim_stats * stats" 240) (cons "uint32_t speaker_chans" 20) (cons "uint32_t input_chans" 24)
+            (cons "uint32_t output_chans" 28) (cons "uint32_t has_validity_bus" 32)
+            (cons "struct adsp_kernel_vtable vt" 40) (cons "void * slab" 184) (cons "uint32_t max_frames" 192)
+            (cons "uint32_t sample_rate" 196) (cons "float * zero_in_buf" 200) (cons "float * validity_buf" 208)
+            (cons "float * planar_in_buf" 216) (cons "float * planar_out_buf" 224) (cons "uint32_t last_frame0_gap" 232)
+            (cons "adsp_aa_test_hook_fn test_hook" 248)))
+    (record-pins "adsp_aa_manager" 288
+      (list (cons "struct adsp_aa_platform_ops ops" 0) (cons "struct adsp_producer_gate prod_gate" 64)
+            (cons "struct adsp_shim_stats stats" 72) (cons "struct adsp_aa_stream_info last_info" 168)
+            (cons "struct adsp_aa_ctx * active_ctx" 208) (cons "void * active_stream" 216)
+            (cons "struct adsp_aa_ctx * retired_ctx" 224) (cons "void * slab" 232) (cons "uint32_t slab_bytes" 240)
+            (cons "uint32_t slab_align" 244) (cons "int slab_mlocked" 248) (cons "uint32_t h_max" 252)
+            (cons "uint32_t speaker_chans" 256) (cons "uint32_t has_validity_bus" 260)
+            (cons "uint64_t quiesce_timeout_ns" 264) (cons "uint64_t stop_wait_timeout_ns" 272) (cons "int failed" 280)))
+    (record-pins "adsp_aa_stream_info" 36
+      (list (cons "int32_t format" 0) (cons "int32_t sample_rate" 4) (cons "int32_t channel_count" 8)
+            (cons "int32_t buffer_capacity" 24)))
+    (record-pins "adsp_aa_platform_ops" 64
+      (list (cons "void * user" 0)
+            (cons (cat "int (*)(void *, struct adsp_aa_ctx *, uint32_t, uint32_t, uint32_t, "
+                       "struct adsp_aa_stream_info *, void **) open_stream") 8)
+            (cons "int32_t (*)(void *, void *) start_stream" 16) (cons "int32_t (*)(void *, void *) get_state" 24)
+            (cons "int32_t (*)(void *, void *) request_stop" 32)
+            (cons "int32_t (*)(void *, void *, int32_t, int32_t *, int64_t) wait_for_state_change" 40)
+            (cons "int32_t (*)(void *, void *) close_stream" 48)))))
 
-;; The whole harness, assembled in order.
-(def- parity-source () -> str (cat (parity-source-1) (parity-source-2) (parity-source-3)))
-;; Harness source part 1, kept apart so no definition grows past the cap.
-(def- adapter-source-1 () -> str
-  (cat
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <string.h>\n"
-    "#include \"android/adsp_aaudio.h\"\n"
-    "#define CHK(c) do { if (!(c)) { printf(\"[FAIL] aaudio core adapter line %d\\n\", __LINE__); return 1; } } while (0)\n"
-    "static char logbuf[512];\n"
-    "static void logc(char c) { size_t n = strlen(logbuf); if (n < 500) { logbuf[n] = c; logbuf[n + 1] = 0; } }\n"
-    "struct kcfg { uint32_t ci, co, mf, slab; int init_rc, err_chunk, chunks, calls;\n"
-    "              uint32_t seen[16]; float val0, val1; uint32_t rate; };\n"
-    "static struct kcfg k1, k2;\n"
-    "#define KERNEL(N, K) \\\n"
-    "  static uint32_t N##_abi(void) { return 1; } static uint64_t N##_lh(void) { return 1; } \\\n"
-    "  static uint32_t N##_sb(void) { return K.slab; } static uint32_t N##_sa(void) { return 128; } \\\n"
-    "  static uint32_t N##_mf(void) { return K.mf; } static uint32_t N##_ci(void) { return K.ci; } \\\n"
-    "  static uint32_t N##_co(void) { return K.co; } static uint32_t N##_lat(void) { return 0; } \\\n"
-    "  static uint32_t N##_rc(void) { return 64; } \\\n"
-    "  static int32_t N##_init(void *s, uint32_t r) { (void)s; K.rate = r; logc('i'); return K.init_rc; } \\\n"
-    "  static int32_t N##_ps(void *s, uint32_t i, double v) { (void)s; (void)i; (void)v; return 0; } \\\n"
-    "  static int32_t N##_ts(void *s, uint32_t i, const float *d, uint32_t n) { (void)s;(void)i;(void)d;(void)n; return 0; } \\\n"
-    "  static int32_t N##_bs(void *s, uint32_t i, const double *d, uint32_t n) { (void)s;(void)i;(void)d;(void)n; return 0; } \\\n"
-    "  static int32_t N##_pf(const void *s) { (void)s; logc('p'); return 0; } \\\n"
-    "  static int32_t N##_pos(const void *s, uint32_t *p) { (void)s; *p = 0; return 0; } \\\n"
-    "  static int32_t N##_push(void *s, const struct adsp_event *e, uint32_t n) { (void)s;(void)e;(void)n; return 0; } \\\n"
-    "  static int32_t N##_proc(void *s, const float *const *in, float *const *out, uint32_t f) { \\\n"
-    "    (void)s; if (K.chunks < 16) K.seen[K.chunks] = f; \\\n"
-    "    if (in && K.ci) { K.val0 = in[K.ci - 1][0]; K.val1 = f > 1 ? in[K.ci - 1][1] : -1.0f; } \\\n"
-    "    int bad = K.err_chunk == K.chunks; K.chunks++; K.calls++; \\\n"
-    "    for (uint32_t c = 0; c < K.co; c++) for (uint32_t i = 0; i < f; i++) \\\n"
-    "      out[c][i] = (in && c < K.ci) ? in[c][i] + 1.0f : 7.0f + (float)c; \\\n"
-    "    return bad ? -2 : 0; } \\\n"
-    "  static int32_t N##_il(void *s, const float *in, float *out, uint32_t f) { \\\n"
-    "    (void)s; if (K.chunks < 16) K.seen[K.chunks] = f; \\\n"
-    "    int bad = K.err_chunk == K.chunks; K.chunks++; K.calls++; \\\n"
-    "    for (uint32_t i = 0; i < f * K.co; i++) out[i] = in ? in[i] + 1.0f : 7.0f; \\\n"
-    "    return bad ? -2 : 0; } \\\n"
-    "  static struct adsp_kernel_vtable N##_vt(void) { struct adsp_kernel_vtable v = { \\\n"
-    "    N##_abi, N##_lh, N##_sb, N##_sa, N##_mf, N##_ci, N##_co, N##_lat, N##_rc, N##_init, \\\n"
-    "    N##_ps, N##_ts, N##_bs, N##_pf, N##_pos, N##_push, N##_proc, N##_il }; return v; }\n"
-    "KERNEL(a, k1)\n"
-    "KERNEL(b, k2)\n"
-    "static void reset_k(struct kcfg *k, uint32_t ci, uint32_t co, uint32_t mf) {\n"
-    "  memset(k, 0, sizeof(*k)); k->ci = ci; k->co = co; k->mf = mf; k->slab = 4096; k->err_chunk = -1;\n"
-    "}\n"
-    "static uint32_t hooks[16]; static int nhooks;\n"
-    "static void hook(struct adsp_aa_ctx *c, void *u, uint32_t stage) {\n"
-    "  (void)c; (void)u; if (nhooks < 16) hooks[nhooks] = stage; nhooks++;\n"
-    "}\n"
-    "static struct adsp_aa_ctx *open_ctx(struct adsp_shim_stats *st, uint32_t spk, uint32_t val) {\n"
-    "  struct adsp_kernel_vtable vt = a_vt();\n"
-    "  static uint8_t slab[8192];\n"
-    "  struct adsp_aa_ctx *c = adsp_aa_ctx_create(&vt, slab, 48000, 64, spk, val, st);\n"
-    "  if (c) { c->test_hook = hook; adsp_gate_publish_ready(&c->gate); }\n"
-    "  return c;\n"
-    "}\n"
-    "static int callbacks(void) {\n"
-    "  struct adsp_shim_stats st; adsp_shim_stats_init(&st);\n"
-    "  float in[128], out[128];\n"
-    "  for (int i = 0; i < 128; i++) { in[i] = (float)i; out[i] = -1.0f; }\n"
-    "  CHK(adsp_aa_data_callback(NULL, out, 1) == ADSP_AA_STOP);\n"
-    "  reset_k(&k1, 2, 2, 16); nhooks = 0;\n"
-    "  struct adsp_aa_ctx *c = open_ctx(&st, 2, 0); CHK(c != NULL);\n"
-    "  /* Closed gate silences a valid block and continues, without rendering. */\n"
-    "  CHK(adsp_aa_data_callback_ex(c, in, out, 8) == ADSP_AA_CONTINUE);\n"
-    "  CHK(out[0] == 0 && out[15] == 0 && out[16] == -1.0f && st.callbacks_rejected_closed == 1 && k1.calls == 0);\n"
-    "  CHK(nhooks == 1 && hooks[0] == ADSP_AA_HOOK_AFTER_REJECT);\n"
-    "  CHK(adsp_gate_open(&c->gate) == 1);\n"
-    "  /* The empty callback takes the open gap and must put it back. */\n"
-    "  CHK(adsp_aa_data_callback_ex(c, in, NULL, 0) == ADSP_AA_CONTINUE);\n"
-    "  CHK((__atomic_load_n(&c->gate.word, __ATOMIC_ACQUIRE) & ADSP_GATE_GAP) != 0);\n"
-    "  nhooks = 0;\n"
-    "  CHK(adsp_aa_data_callback_ex(c, in, out, 40) == ADSP_AA_CONTINUE);\n"
-    "  CHK(k1.chunks == 3 && k1.seen[0] == 16 && k1.seen[1] == 16 && k1.seen[2] == 8);\n"
-    "  for (int i = 0; i < 80; i++) CHK(out[i] == in[i] + 1.0f);\n"
-    "  CHK(st.frames_rendered == 40 && st.callbacks_admitted == 2 && st.min_callback_frames == 40);\n"
-    "  CHK(nhooks == 2 && hooks[0] == ADSP_AA_HOOK_AFTER_ADMIT && hooks[1] == ADSP_AA_HOOK_BEFORE_EXIT);\n"))
+;; The leaf's generated records and the C structs they mirror.
+(def- leaf-records () -> (list (pair str str))
+  (list (cons "gate_words" "adsp_gate") (cons "kernel_vtable" "adsp_kernel_vtable") (cons "shim_stats" "adsp_shim_stats")
+        (cons "stream_info" "adsp_aa_stream_info") (cons "aa_ctx" "adsp_aa_ctx")
+        (cons "platform_ops" "adsp_aa_platform_ops") (cons "aa_manager" "adsp_aa_manager")))
 
-;; Harness source part 2, kept apart so no definition grows past the cap.
-(def- adapter-source-2 () -> str
-  (cat
-    "  /* Absent capture renders from zeros on the direct path. */\n"
-    "  CHK(adsp_aa_data_callback(c, out, 4) == ADSP_AA_CONTINUE && out[0] == 1.0f && out[7] == 1.0f);\n"
-    "  CHK(adsp_aa_data_callback_ex(c, in, out, 65) == ADSP_AA_STOP);\n"
-    "  CHK(st.callbacks_oversized == 1 && adsp_aa_ctx_teardown_requested(c));\n"
-    "  adsp_aa_ctx_destroy(c);\n"
-    "  /* A chunk error keeps the finished prefix, silences the tail and credits only the prefix. */\n"
-    "  reset_k(&k1, 2, 2, 16); k1.err_chunk = 1; adsp_shim_stats_init(&st);\n"
-    "  c = open_ctx(&st, 2, 0); CHK(c && adsp_gate_open(&c->gate));\n"
-    "  for (int i = 0; i < 128; i++) out[i] = -1.0f;\n"
-    "  CHK(adsp_aa_data_callback_ex(c, in, out, 40) == ADSP_AA_CONTINUE);\n"
-    "  for (int i = 0; i < 32; i++) CHK(out[i] == in[i] + 1.0f);\n"
-    "  for (int i = 32; i < 80; i++) CHK(out[i] == 0);\n"
-    "  CHK(st.chunk_errors == 1 && st.frames_rendered == 16);\n"
-    "  CHK((__atomic_load_n(&c->gate.word, __ATOMIC_ACQUIRE) & ADSP_GATE_GAP) != 0);\n"
-    "  CHK(adsp_aa_data_callback_ex(c, in, NULL, 4) == ADSP_AA_STOP && st.callbacks_bad_buffers == 1);\n"
-    "  adsp_aa_ctx_destroy(c);\n"
-    "  /* Planar validity: missing capture marks every frame, present capture only frame zero after a gap. */\n"
-    "  reset_k(&k1, 3, 2, 64); adsp_shim_stats_init(&st);\n"
-    "  c = open_ctx(&st, 2, 1); CHK(c && adsp_gate_open(&c->gate));\n"
-    "  CHK(adsp_aa_data_callback_ex(c, NULL, out, 8) == ADSP_AA_CONTINUE);\n"
-    "  CHK(k1.val0 == 0 && k1.val1 == 0 && c->last_frame0_gap == 1 && out[0] == 1.0f);\n"
-    "  CHK(adsp_aa_data_callback_ex(c, in, out, 8) == ADSP_AA_CONTINUE);\n"
-    "  CHK(k1.val0 == 0 && k1.val1 == 1.0f && out[0] == 1.0f && out[1] == 2.0f && out[2] == 3.0f);\n"
-    "  adsp_aa_ctx_destroy(c);\n"
-    "  /* Unready and held gates. */\n"
-    "  reset_k(&k1, 2, 2, 16); adsp_shim_stats_init(&st);\n"
-    "  struct adsp_kernel_vtable vt = a_vt(); static uint8_t slab[4096];\n"
-    "  c = adsp_aa_ctx_create(&vt, slab, 48000, 64, 2, 0, &st); CHK(c != NULL);\n"
-    "  CHK(adsp_aa_data_callback_ex(c, in, out, 4) == ADSP_AA_STOP);\n"
-    "  CHK(st.callbacks_rejected_unready == 1 && adsp_aa_ctx_teardown_requested(c));\n"
-    "  adsp_gate_publish_ready(&c->gate); CHK(adsp_gate_open(&c->gate));\n"
-    "  (void)__atomic_fetch_or(&c->gate.word, ADSP_GATE_B, __ATOMIC_ACQ_REL);\n"
-    "  CHK(adsp_aa_data_callback_ex(c, in, out, 4) == ADSP_AA_STOP && st.callbacks_rejected_held == 1);\n"
-    "  (void)__atomic_fetch_and(&c->gate.word, ~ADSP_GATE_B, __ATOMIC_RELEASE);\n"
-    "  adsp_aa_ctx_destroy(c);\n"
-    "  /* Invalid dimensions never allocate a context. */\n"
-    "  reset_k(&k1, 2, 2, 16); vt = a_vt();\n"
-    "  CHK(adsp_aa_ctx_create(&vt, slab, 0, 64, 2, 0, &st) == NULL);\n"
-    "  CHK(adsp_aa_ctx_create(&vt, NULL, 48000, 64, 2, 0, &st) == NULL);\n"
-    "  CHK(adsp_aa_ctx_create(&vt, slab, 48000, 64, 3, 0, &st) == NULL);\n"
-    "  return 0;\n"
-    "}\n"
-    "struct ocfg { int open_rc, start_rc, state, states[8], nstates, stop_rc, wait_rc[4], wait_next[4],\n"
-    "              nwaits, close_rc, opens, starts, gets, stops, waits, closes; uint32_t rate; int bad_info; };\n"
-    "static struct ocfg o; static int fake_stream;\n"
-    "static int op_open(void *u, struct adsp_aa_ctx *c, uint32_t r, uint32_t spk, uint32_t h,\n"
-    "                   struct adsp_aa_stream_info *info, void **stream) {\n"
-    "  (void)u; (void)c; (void)r; o.opens++; logc('o'); *stream = &fake_stream;\n"
-    "  info->format = o.bad_info ? 1 : ADSP_AA_FORMAT_PCM_FLOAT;\n"
-    "  info->sample_rate = (int32_t)o.rate; info->channel_count = (int32_t)spk;\n"
-    "  info->buffer_capacity = (int32_t)(h < 512 ? h : 512);\n"
-    "  return o.open_rc;\n"
-    "}\n"
-    "static int32_t op_start(void *u, void *s) { (void)u; (void)s; o.starts++; logc('s'); return o.start_rc; }\n"
-    "static int32_t op_state(void *u, void *s) {\n"
-    "  (void)u; (void)s; logc('g');\n"
-    "  return o.states[o.gets < o.nstates ? o.gets++ : o.nstates - 1];\n"
-    "}\n"
-    "static int32_t op_stop(void *u, void *s) { (void)u; (void)s; o.stops++; logc('r'); return o.stop_rc; }\n"
-    "static int32_t op_wait(void *u, void *s, int32_t cur, int32_t *next, int64_t t) {\n"
-    "  (void)u; (void)s; (void)cur; (void)t; logc('w');\n"
-    "  int i = o.waits < o.nwaits ? o.waits++ : o.nwaits - 1;\n"
-    "  *next = o.wait_next[i]; return o.wait_rc[i];\n"
-    "}\n"
-    "static int32_t op_close(void *u, void *s) { (void)u; (void)s; o.closes++; logc('c'); return o.close_rc; }\n"
-    "static void reset_o(void) {\n"
-    "  memset(&o, 0, sizeof(o)); o.rate = 44100; o.states[0] = ADSP_AA_STATE_STARTED; o.nstates = 1;\n"
-    "  o.wait_next[0] = ADSP_AA_STATE_STOPPED; o.nwaits = 1; logbuf[0] = 0;\n"
-    "}\n"
-    "static struct adsp_aa_platform_ops ops(void) {\n"
-    "  struct adsp_aa_platform_ops p; memset(&p, 0, sizeof(p));\n"
-    "  p.open_stream = op_open; p.start_stream = op_start; p.get_state = op_state;\n"
-    "  p.request_stop = op_stop; p.wait_for_state_change = op_wait; p.close_stream = op_close;\n"
-    "  return p;\n"
-    "}\n"))
+;; Every signature the adapter driver declares, and every callback type it implements.
+(def- signature-pins () -> (list str)
+  (let ((start (cat "int (struct adsp_aa_manager *, const struct adsp_kernel_vtable *, uint32_t, "
+                    "adsp_aa_select_kernel_fn, void *, adsp_aa_setup_replay_fn, void *)")))
+    (list (cat "adsp_aa_ctx_create: struct adsp_aa_ctx *(const struct adsp_kernel_vtable *, void *, uint32_t, "
+               "uint32_t, uint32_t, uint32_t, struct adsp_shim_stats *)")
+          "adsp_aa_ctx_destroy: void (struct adsp_aa_ctx *)"
+          "adsp_aa_ctx_teardown_requested: int (const struct adsp_aa_ctx *)"
+          "adsp_aa_error_callback: void (struct adsp_aa_ctx *, int32_t)"
+          "adsp_aa_data_callback: int32_t (struct adsp_aa_ctx *, void *, int32_t)"
+          "adsp_aa_data_callback_ex: int32_t (struct adsp_aa_ctx *, const float *, void *, int32_t)"
+          (cat "adsp_aa_manager_init: void (struct adsp_aa_manager *, const struct adsp_aa_platform_ops *, "
+               "uint32_t, uint32_t, uint32_t, uint64_t, uint64_t)")
+          (cat "adsp_aa_manager_start_or_restart: " start)
+          (cat "adsp_aa_manager_poll_teardown: " start)
+          "adsp_aa_manager_stop: int (struct adsp_aa_manager *)"
+          "adsp_aa_manager_destroy: void (struct adsp_aa_manager *)"
+          "adsp_aa_test_hook_fn: void (*)(struct adsp_aa_ctx *, void *, uint32_t)"
+          "adsp_aa_select_kernel_fn: int (*)(void *, uint32_t, struct adsp_kernel_vtable *)"
+          "adsp_aa_setup_replay_fn: int (*)(void *, const struct adsp_kernel_vtable *, void *, uint32_t)")))
 
-;; Harness source part 3, kept apart so no definition grows past the cap.
-(def- adapter-source-3 () -> str
-  (cat
-    "static int sel_b(void *u, uint32_t rate, struct adsp_kernel_vtable *out) {\n"
-    "  (void)u; (void)rate; *out = b_vt(); logc('k'); return 0;\n"
-    "}\n"
-    "static int replay_ok(void *u, const struct adsp_kernel_vtable *vt, void *s, uint32_t r) {\n"
-    "  (void)u; (void)vt; (void)s; (void)r; logc('y'); return 0;\n"
-    "}\n"
-    "static int lifecycle(void) {\n"
-    "  struct adsp_aa_manager m; struct adsp_kernel_vtable vt;\n"
-    "  float out[128];\n"
-    "  /* No platform at all: fallback info, restart counting, teardown polling and slab release. */\n"
-    "  reset_k(&k1, 2, 2, 16); vt = a_vt();\n"
-    "  adsp_aa_manager_init(&m, NULL, 64, 2, 0, 0, 0);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 0, NULL, NULL, NULL, NULL) == -2);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == 0);\n"
-    "  CHK(m.active_ctx && m.last_info.sample_rate == 48000 && m.stats.restarts == 0 && m.prod_gate.word == 0);\n"
-    "  CHK(adsp_aa_data_callback(m.active_ctx, out, 4) == ADSP_AA_CONTINUE && out[0] == 1.0f);\n"
-    "  CHK(adsp_aa_manager_poll_teardown(&m, &vt, 48000, NULL, NULL, NULL, NULL) == 0);\n"
-    "  adsp_aa_error_callback(m.active_ctx, ADSP_AA_ERR_DISCONNECTED);\n"
-    "  CHK(adsp_aa_manager_poll_teardown(&m, &vt, 48000, NULL, NULL, NULL, NULL) == 1);\n"
-    "  CHK(m.stats.restarts == 1);\n"
-    "  CHK(adsp_aa_manager_stop(&m) == 0 && m.active_ctx == NULL);\n"
-    "  adsp_aa_manager_destroy(&m); CHK(m.slab == NULL && !m.failed);\n"
-    "  /* Full platform order, a reselected kernel with its own slab and frame limit, and a\n"
-    "   * two-step stop wait, so an early break in the wait loop is visible. */\n"
-    "  reset_k(&k1, 2, 2, 16); reset_k(&k2, 2, 2, 8); k2.slab = 8192; reset_o();\n"
-    "  struct adsp_aa_platform_ops p = ops(); vt = a_vt();\n"
-    "  adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, sel_b, NULL, replay_ok, NULL) == 0);\n"
-    "  CHK(strcmp(logbuf, \"okipys\") == 0);\n"
-    "  CHK(m.active_ctx->sample_rate == 44100 && m.active_ctx->max_frames == 8 && m.slab_bytes == 8192);\n"
-    "  CHK(k2.rate == 44100 && m.last_info.sample_rate == 44100 && m.active_stream == &fake_stream);\n"
-    "  CHK(adsp_aa_data_callback(m.active_ctx, out, 20) == ADSP_AA_CONTINUE);\n"
-    "  CHK(k2.chunks == 3 && k2.seen[0] == 8 && k2.seen[2] == 4);\n"
-    "  o.states[0] = 4; o.states[1] = ADSP_AA_STATE_STOPPING; o.nstates = 2;\n"
-    "  o.wait_next[0] = ADSP_AA_STATE_STOPPING; o.wait_next[1] = ADSP_AA_STATE_STOPPED; o.nwaits = 2;\n"
-    "  CHK(adsp_aa_manager_stop(&m) == 0);\n"
-    "  CHK(o.stops == 1 && o.waits == 2 && o.closes == 1 && strcmp(logbuf + 6, \"grgwwc\") == 0);\n"
-    "  adsp_aa_manager_destroy(&m);\n"
-    "  /* Stop results: invalid state refreshes, disconnect ends the wait, errors latch. */\n"
-    "  reset_k(&k1, 2, 2, 16); reset_o(); adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == 0);\n"
-    "  o.stop_rc = ADSP_AA_ERR_INVALID_STATE;\n"
-    "  o.states[0] = 4; o.states[1] = ADSP_AA_STATE_STOPPED; o.nstates = 2;\n"
-    "  CHK(adsp_aa_manager_stop(&m) == 0 && o.waits == 0 && o.closes == 1);\n"
-    "  adsp_aa_manager_destroy(&m);\n"
-    "  reset_o(); adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == 0);\n"
-    "  o.states[0] = 4; o.states[1] = ADSP_AA_STATE_STOPPING; o.nstates = 2;\n"
-    "  o.wait_rc[0] = ADSP_AA_ERR_DISCONNECTED;\n"
-    "  CHK(adsp_aa_manager_stop(&m) == 0 && o.closes == 1 && !m.failed);\n"
-    "  adsp_aa_manager_destroy(&m);\n"
-    "  reset_o(); adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == 0);\n"
-    "  o.states[0] = 4; o.states[1] = ADSP_AA_STATE_STOPPING; o.nstates = 2; o.wait_rc[0] = -1;\n"
-    "  CHK(adsp_aa_manager_stop(&m) == -13 && m.failed == 1 && m.retired_ctx != NULL);\n"
-    "  CHK(adsp_aa_manager_stop(&m) == -1);\n"
-    "  adsp_aa_ctx_destroy(m.retired_ctx);\n"
-    "  /* Start failures and how much of the stream each one has to unwind. */\n"
-    "  reset_o(); o.open_rc = 1; adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == -6);\n"
-    "  CHK(o.closes == 1 && o.gets == 0 && !m.failed && m.slab != NULL && m.prod_gate.word == 0);\n"
-    "  adsp_aa_manager_destroy(&m);\n"
-    "  reset_o(); o.bad_info = 1; adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == -6 && o.closes == 1);\n"
-    "  adsp_aa_manager_destroy(&m);\n"
-    "  reset_o(); reset_k(&k2, 1, 2, 8); adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  o.states[0] = ADSP_AA_STATE_OPEN;\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, sel_b, NULL, NULL, NULL) == -7);\n"
-    "  CHK(o.closes == 1 && !m.failed);\n"
-    "  adsp_aa_manager_destroy(&m);\n"
-    "  reset_o(); reset_k(&k1, 2, 2, 16); k1.init_rc = -2; vt = a_vt();\n"
-    "  o.states[0] = ADSP_AA_STATE_OPEN; adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == -9 && o.closes == 1);\n"
-    "  adsp_aa_manager_destroy(&m);\n"
-    "  reset_o(); reset_k(&k1, 2, 2, 16); vt = a_vt(); o.start_rc = -1; o.states[0] = ADSP_AA_STATE_OPEN;\n"))
-
-;; Harness source part 4, kept apart so no definition grows past the cap.
-(def- adapter-source-4 () -> str
-  (cat
-    "  adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == -15 && o.closes == 1);\n"
-    "  adsp_aa_manager_destroy(&m);\n"
-    "  /* A close error keeps the context retired and latches failure. */\n"
-    "  reset_o(); o.open_rc = 1; o.close_rc = -1; adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == -6);\n"
-    "  CHK(m.failed == 1 && m.retired_ctx != NULL);\n"
-    "  adsp_aa_ctx_destroy(m.retired_ctx);\n"
-    "  reset_o(); adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == 0);\n"
-    "  o.states[0] = ADSP_AA_STATE_STOPPED; o.close_rc = -1;\n"
-    "  CHK(adsp_aa_manager_stop(&m) == -14 && m.failed == 1);\n"
-    "  adsp_aa_ctx_destroy(m.retired_ctx);\n"
-    "  /* Destruction stops a live stream and releases the slab; close-only platforms work too. */\n"
-    "  reset_o(); memset(&p, 0, sizeof(p)); p.open_stream = op_open; p.close_stream = op_close;\n"
-    "  adsp_aa_manager_init(&m, &p, 64, 2, 0, 100000000, 100000000);\n"
-    "  CHK(adsp_aa_manager_start_or_restart(&m, &vt, 48000, NULL, NULL, NULL, NULL) == 0);\n"
-    "  adsp_aa_manager_destroy(&m);\n"
-    "  CHK(o.closes == 1 && o.gets == 0 && m.slab == NULL && !m.failed);\n"
-    "  return 0;\n"
-    "}\n"
-    "int main(void) {\n"
-    "  if (callbacks() || lifecycle()) return 1;\n"
-    "  printf(\"[OK] aaudio core adapter\\n\");\n"
-    "  return 0;\n"
-    "}\n"))
-
-;; The whole harness, assembled in order.
-(def- adapter-source () -> str (cat (adapter-source-1) (adapter-source-2) (adapter-source-3) (adapter-source-4)))
 ;; Compile a support leaf and the header the real C shell includes.
 (def- compile-support ((build str) (target str) (src str) (obj str) (header str) (fp (list str))) -> bool (!exec !io)
   (run-ok (append (list (sh/path-join build "alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" target)
                   (append fp (list "--file" src "--out-obj" obj "--emit-header" header)))))
 
-;; Build the parity and adapter objects plus the real core and gate C. The adapter
+;; Use the same include paths when compiling the production adapter and its mutants.
+(def- core-flags ((root str) (dir str)) -> (list str)
+  (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+        (cat "-I" (sh/path-join root "ext/audio_rt"))
+        (cat "-I" (sh/path-join root "ext/audio_rt/android")) (cat "-I" dir)))
+
+;; Build both Alien drivers with their guards, plus the real core and gate C. The adapter
 ;; links the production shell, never a copy, until a mutant replaces it on purpose.
-(def- build-host ((root str) (build str) (target str) (dir str)) -> bool (!exec !io !fs)
-  (write-file (sh/path-join dir "parity.c") (parity-source))
-  (write-file (sh/path-join dir "adapter.c") (adapter-source))
-  (let ((inc (cat "-I" (sh/path-join root "ext/audio_rt")))
-        (android (cat "-I" (sh/path-join root "ext/audio_rt/android"))))
+(def- build-host ((root str) (build str) (target str) (dir str) (cc str)) -> bool (!exec !io)
+  (let* ((inc (cat "-I" (sh/path-join root "ext/audio_rt")))
+         (core (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c"))
+         (obj (sh/path-join dir "core.o"))
+         (flags (core-flags root dir)))
     (and (compile-support build target (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
                           (sh/path-join dir "shim.o") (sh/path-join dir "adsp_shim_leaf_s.h") (list "--allow-fp-simd"))
          (compile-support build target (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
@@ -673,29 +232,38 @@
          (compile-support build target (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln")
                           (sh/path-join dir "native-core.o") (sh/path-join dir "adsp_native_core_leaf_s.h")
                           (list "--allow-fp-simd"))
-         (run-ok (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" inc (cat "-I" dir)
-                       "-c" (sh/path-join dir "parity.c") "-o" (sh/path-join dir "parity.o")))
-         (run-ok (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" inc (cat "-I" dir)
-                       "-c" (sh/path-join dir "adapter.c") "-o" (sh/path-join dir "adapter.o")))
-         (run-ok (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" inc android (cat "-I" dir)
-                       "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
-                       "-o" (sh/path-join dir "core.o")))
-         (run-ok (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" inc (cat "-I" dir)
+         (compile-driver root target "aaudio_core_leaf_driver.aln" (sh/path-join dir "parity.o"))
+         (build-guards cc target (expected-syms) (sh/path-join dir "parity-guard.o"))
+         (compile-driver root target "aaudio_core_adapter_driver.aln" (sh/path-join dir "adapter.o"))
+         (build-guards cc target (adapter-calls) (sh/path-join dir "adapter-guard.o"))
+         (compile-context-slot root target (sh/path-join dir "slot.o"))
+         (build-gate-inlines cc inc (sh/path-join dir "gate-inlines.o"))
+         (run-ok (append (cons cc flags) (list "-g" "-fno-eliminate-unused-debug-types" "-c" core "-o" obj)))
+         (check-pins cc core obj flags target (header-pins))
+         (check-leaf-layouts obj target (leaf-records))
+         (run-ok (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" inc (cat "-I" dir)
                        "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        "-o" (sh/path-join dir "gate.o"))))))
 
+;; Everything the adapter links except its guards.
+(def- adapter-objects ((dir str) (core str) (leaf str)) -> (list str)
+  (list (sh/path-join dir "adapter.o") (sh/path-join dir "gate-inlines.o") (sh/path-join dir "slot.o") core
+        (sh/path-join dir "gate.o") (sh/path-join dir "shim.o") (sh/path-join dir "native.o")
+        (sh/path-join dir "native-core.o") leaf))
+
 ;; Link and run one harness. A mutant has to fail its own diagnostic, because a
-;; crash or a build error wouldn't prove the assertions caught the fault.
-(def- run-harness ((dir str) (kind str) (core str) (leaf str) (mutant bool)) -> bool (!exec !io)
+;; crash or a build error wouldn't prove the assertions caught the fault. A stray write
+;; also has to name the guard it damaged.
+(def- run-harness ((cc str) (dir str) (kind str) (core str) (leaf str) (mutant (? (list str)))) -> bool (!exec !io)
   (let* ((bin (sh/path-join dir (cat kind "-bin")))
          (objs (if (equal kind "parity")
-                 (list (sh/path-join dir "parity.o") leaf)
-                 (list (sh/path-join dir "adapter.o") core (sh/path-join dir "gate.o")
-                       (sh/path-join dir "shim.o") (sh/path-join dir "native.o") (sh/path-join dir "native-core.o") leaf)))
+                 (list (sh/path-join dir "parity.o") (sh/path-join dir "parity-guard.o") leaf)
+                 (cons (sh/path-join dir "adapter-guard.o") (adapter-objects dir core leaf))))
          (want (if (equal kind "parity")
                  "[OK] aaudio core leaf parity: 5144 cases" "[OK] aaudio core adapter"))
-         (bad (if (equal kind "parity") "[FAIL] aaudio core leaf parity" "[FAIL] aaudio core adapter")))
-    (and (run-ok (append (list "cc") (append objs (list "-o" bin))))
+         (bad (cat (if (equal kind "parity") "[FAIL] aaudio core leaf parity: " "[FAIL] aaudio core adapter: ")
+                   (if (= (len mutant) 4) (nth 3 mutant) ""))))
+    (and (run-ok (append (list cc) (append objs (list "-o" bin))))
          (let* ((r (sh/exec-cmd (list bin) "")) (out (s/trim (at r 1)))
                 (ok (if mutant
                       (and (= (at r 0) 1) (s/starts-with out bad))
@@ -728,7 +296,11 @@
               "(if (and (= (field-get aa_manager failed mgr 0) 0) (!= (field-get aa_manager slab mgr 0) 0)) 1 1)")
         (list "slab replacement frees the preserved slab first" "(if (= preserve_old 0) 2 3)" "(if (= preserve_old 0) 2 2)")
         (list "restart counted backwards" "(if (!= had_active 0)" "(if (= had_active 0)")
-        (list "close-only platform runs the wait path" "(offsetof aa_manager ops)) 0)) 2 1)" "(offsetof aa_manager ops)) 0)) 2 2)")))
+        (list "close-only platform runs the wait path" "(offsetof aa_manager ops)) 0)) 2 1)" "(offsetof aa_manager ops)) 0)) 2 2)")
+        (list "stray word after a four-word output" "(if (ptr-null? out) (return 0))"
+              "(if (ptr-null? out) (return 0)) (if (= (len st) 0) (ptr-put-u32! out 4 1))" "guard after edge output at ")
+        (list "stray word after the full output" "(if (ptr-null? out) (return 0))"
+              "(if (ptr-null? out) (return 0)) (if (> (len st) 0) (ptr-put-u32! out 4096 1))" "guard after output at ")))
 
 ;; Unique replacements in the live C shell, checked through the real adapter.
 (def- adapter-mutations () -> (list (list str))
@@ -752,6 +324,19 @@
               "if (adsp_s_aa_mgr_live(AA_SL(mgr))) (void)adsp_aa_manager_stop(mgr);" "(void)0;")
         (list "destruction keeps the slab" "if (adsp_s_aa_can_free_slab(AA_SL(mgr))) aa_slab_release(mgr);" "(void)0;")))
 
+;; A stray byte on each side of every object the driver hands to the C shell. The row after the platform
+;; table is the write that used to land in the close-only table next to it.
+(def- stray-mutations () -> (list (list str))
+  (append (stray-writes "struct adsp_aa_ctx *ctx = (struct adsp_aa_ctx *)calloc("
+            (list (vec "kernel a" "vt" 144) (vec "slab" "slab" 8192)))
+    (append (stray-writes "if (ctx->stats) adsp_shim_stats_record_frames(ctx->stats, frames);"
+              (list (vec "stats" "ctx->stats" 96) (vec "output" "audio_data" 512) (vec "input" "in_inter_opt" 512)))
+            (stray-writes "adsp_producer_gate_init(&mgr->prod_gate);"
+              (list (vec "platform table" "ops" 64) (vec "manager" "mgr" 288))))))
+
+;; Every fault for the C shell.
+(def- shell-faults () -> (list (list str)) (append (adapter-mutations) (stray-mutations)))
+
 ;; Replace one unique site and hand back the mutated source, or nil when the site
 ;; moved or stopped being unique.
 (def- mutate ((source str) (row (list str))) -> (? str) !io
@@ -761,7 +346,7 @@
       (s/replace-all source old (nth 2 row)))))
 
 ;; Kill each leaf fault with the parity harness it should trip.
-(def- kill-leaf-mutations ((build str) (target str) (dir str) (source str) (rows (list (list str))) (kills i64))
+(def- kill-leaf-mutations ((build str) (target str) (dir str) (cc str) (source str) (rows (list (list str))) (kills i64))
     -> i64 (!exec !io !fs)
   (if (null rows)
     (progn (print (cat "[OK] AAudio core leaf mutation kills: " (str kills) "/" (str (len (leaf-mutations))))) 0)
@@ -770,27 +355,25 @@
         (progn
           (write-file (sh/path-join dir "mutant.aln") mutated)
           (if (and (compile-checked build target (sh/path-join dir "mutant.aln") (sh/path-join dir "mutant.o") nil)
-                   (run-harness dir "parity" (sh/path-join dir "core.o") (sh/path-join dir "mutant.o") t))
+                   (run-harness cc dir "parity" (sh/path-join dir "core.o") (sh/path-join dir "mutant.o") (car rows)))
             (progn (print (cat "[OK] killed: " (car (car rows))))
-                   (kill-leaf-mutations build target dir source (cdr rows) (+ kills 1)))
+                   (kill-leaf-mutations build target dir cc source (cdr rows) (+ kills 1)))
             (progn (print-err (cat "[FAIL] leaf mutant survived: " (car (car rows)))) 1)))))))
 
 ;; Kill each C fault by recompiling the shell and relinking the adapter.
-(def- kill-adapter-mutations ((root str) (dir str) (leaf str) (source str) (rows (list (list str))) (kills i64))
+(def- kill-adapter-mutations ((root str) (dir str) (cc str) (leaf str) (source str) (rows (list (list str))) (kills i64))
     -> i64 (!exec !io !fs)
   (if (null rows)
-    (progn (print (cat "[OK] AAudio core C adapter mutation kills: " (str kills) "/" (str (len (adapter-mutations))))) 0)
+    (progn (print (cat "[OK] AAudio core C adapter mutation kills: " (str kills) "/" (str (len (shell-faults))))) 0)
     (let ((mutated (mutate source (car rows))))
       (if (null mutated) 1
         (progn
           (write-file (sh/path-join dir "mutant.c") mutated)
-          (if (and (run-ok (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                 (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                 (cat "-I" (sh/path-join root "ext/audio_rt/android")) (cat "-I" dir)
-                                 "-c" (sh/path-join dir "mutant.c") "-o" (sh/path-join dir "mutant-core.o")))
-                   (run-harness dir "adapter" (sh/path-join dir "mutant-core.o") leaf t))
+          (if (and (run-ok (append (cons cc (core-flags root dir))
+                                  (list "-c" (sh/path-join dir "mutant.c") "-o" (sh/path-join dir "mutant-core.o"))))
+                   (run-harness cc dir "adapter" (sh/path-join dir "mutant-core.o") leaf (car rows)))
             (progn (print (cat "[OK] killed: " (car (car rows))))
-                   (kill-adapter-mutations root dir leaf source (cdr rows) (+ kills 1)))
+                   (kill-adapter-mutations root dir cc leaf source (cdr rows) (+ kills 1)))
             (progn (print-err (cat "[FAIL] C adapter mutant survived: " (car (car rows)))) 1)))))))
 
 ;; Select the platform that can link and run the harnesses.
@@ -810,6 +393,7 @@
          (android (sh/path-join dir "android.o"))
          (host (cond ((equal target "x86-64-linux") x64) ((equal target "aarch64-linux") a64)
                      (t (sh/path-join dir "darwin.o"))))
+         (cc (find-tool "cc"))
          (built (and (compile-checked build "x86-64-linux" src x64 nil)
                      (compile-checked build "aarch64-linux" src a64 nil)
                      (compile-checked build "aarch64-linux-android" src android (list "--android-api" "29"))
@@ -826,15 +410,18 @@
           (cond ((not (= audits 0)) 1)
                 ((equal target "")
                  (progn (print "[SKIP] AAudio core parity, adapter and mutants: unsupported host target") 0))
-                ((null (find-tool "cc"))
+                ((null cc)
                  (progn (print "[SKIP] AAudio core parity, adapter and mutants: cc not found") 0))
                 ((and (or (equal host x64) (equal host a64) (compile-checked build target src host nil))
-                      (build-host root build target dir)
-                      (run-harness dir "parity" (sh/path-join dir "core.o") host nil)
-                      (run-harness dir "adapter" (sh/path-join dir "core.o") host nil))
+                      (build-host root build target dir cc)
+                      (run-harness cc dir "parity" (sh/path-join dir "core.o") host nil)
+                      (run-harness cc dir "adapter" (sh/path-join dir "core.o") host nil)
+                      (check-guard-faults cc target (expected-syms) (list (sh/path-join dir "parity.o") host) dir)
+                      (check-guard-faults cc target (adapter-calls)
+                                          (adapter-objects dir (sh/path-join dir "core.o") host) dir))
                  (+ (audit-dso dir host target)
-                    (+ (kill-leaf-mutations build target dir (read-file src) (leaf-mutations) 0)
-                       (kill-adapter-mutations root dir host (read-file core) (adapter-mutations) 0))))
+                    (+ (kill-leaf-mutations build target dir cc (read-file src) (leaf-mutations) 0)
+                       (kill-adapter-mutations root dir cc host (read-file core) (shell-faults) 0))))
                 (t 1)))))))
 
 ;; Run from the checkout root or through the audio suite's isolated job directory.

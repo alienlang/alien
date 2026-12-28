@@ -1,0 +1,434 @@
+;;; End-to-end driver for the real CoreAudio C shell. It supplies a recording kernel and mock unit
+;;; operations through C callbacks, then drives the public API. Call order is part of the contract,
+;;; so the kernel and unit calls append to one log. Every failed check prints, and the run continues.
+;;; The suite pins every offset used here to adsp_coreaudio.h, links the gate inlines straight from
+;;; adsp_gate.h, and routes each public call through a register guard.
+;;;
+;;; State block, published through the bridge context slot because kernel callbacks get no user
+;;; pointer: inputs 0, outputs 4, frame limit 8, slab bytes 12, process calls 16, failing call 20,
+;;; init result 24, create result 36, stop result 40, dispose result 44, unit present 48, effective
+;;; rate 52, effective slice 56, hook count 60 and stages 64..128, failures 128, log count 132 and
+;;; log 136..264. The objects that the shell receives follow, each inside its own guard words, and
+;;; every check also looks at all the guards. Their offsets are in the functions below.
+
+(import bridges.core_guard_words :only (arm-guards broken-guard guards-watch?))
+
+(extern-c alloc "aligned_alloc" ((align u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c c-exit "exit" ((rc i32)) -> void)
+(extern-c slot-get "ab_ctx_get" () -> c-ptr)
+(extern-c slot-set "ab_ctx_set" ((p c-ptr)) -> i64)
+(extern-c load-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
+(extern-c store-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
+(extern-c stats-init "guard_adsp_shim_stats_init" ((st c-ptr)) -> void)
+(extern-c gate-ready "adsp_gate_publish_ready" ((gate c-ptr)) -> void)
+(extern-c gate-open "adsp_gate_open" ((gate c-ptr)) -> i32)
+(extern-c ctx-create "guard_adsp_ca_ctx_create"
+  ((vt c-ptr) (slab c-ptr) (rate u32) (h u32) (spk u32) (val u32) (st c-ptr)) -> c-ptr)
+(extern-c ctx-destroy "guard_adsp_ca_ctx_destroy" ((ctx c-ptr)) -> void)
+(extern-c render "guard_adsp_ca_render_callback"
+  ((ctx c-ptr) (flags c-ptr) (ts c-ptr) (n u32) (in c-ptr) (out c-ptr)) -> i32)
+(extern-c mgr-init "guard_adsp_ca_manager_init"
+  ((m c-ptr) (ops c-ptr) (h u32) (spk u32) (val u32) (quiesce u64)) -> void)
+(extern-c mgr-start "guard_adsp_ca_manager_start_or_restart"
+  ((m c-ptr) (vt c-ptr) (rate u32) (replay c-ptr) (ru c-ptr)) -> i32)
+(extern-c mgr-stop "guard_adsp_ca_manager_stop" ((m c-ptr)) -> i32)
+(extern-c mgr-destroy "guard_adsp_ca_manager_destroy" ((m c-ptr)) -> void)
+
+;; The objects the shell receives.
+(def- kernel-p ((g int)) -> int (+ g 384))
+(def- ops-p ((g int)) -> int (+ g 576))
+(def- stats-p ((g int)) -> int (+ g 640))
+(def- mgr-p ((g int)) -> int (+ g 768))
+(def- input-p ((g int)) -> int (+ g 1024))
+(def- output-p ((g int) (ch i64)) -> int (+ g 1088 (* ch 64)))
+(def- in-list-p ((g int)) -> int (+ g 1216))
+(def- in-bufs-p ((g int)) -> int (+ g 1264))
+(def- out-list-p ((g int)) -> int (+ g 1312))
+(def- out-bufs-p ((g int)) -> int (+ g 1360))
+(def- time-p ((g int)) -> int (+ g 1424))
+(def- flags-p ((g int)) -> int (+ g 1472))
+(def- slab-p ((g int)) -> int (+ g 1536))
+
+;; The same objects as guarded spans.
+(def- spans () -> (list (tuple str i64 i64))
+  (list (vec "kernel table" 384 144) (vec "unit operations" 576 32) (vec "stats" 640 96) (vec "manager" 768 208)
+        (vec "input" 1024 32) (vec "output 0" 1088 32) (vec "output 1" 1152 32) (vec "input list" 1216 16)
+        (vec "input buffers" 1264 16) (vec "output list" 1312 16) (vec "output buffers" 1360 32)
+        (vec "timestamp" 1424 16) (vec "action flags" 1472 4) (vec "slab" 1536 128)))
+
+;; Print a failed check and count it. The process status comes from the count. A damaged guard ends the
+;; run, because later scenarios would use memory that the shell has already overwritten.
+(def- chk ((name str) (ok bool)) -> i64 (!ffi !io)
+  (let* ((g (slot-get)) (broken (broken-guard g (spans))))
+    (cond ((not (equal broken ""))
+           (print (cat "[FAIL] coreaudio core adapter: " broken " at " name)) (c-exit 1) 1)
+          (ok 0)
+          (t (print (cat "[FAIL] coreaudio core adapter: " name))
+             (ffi-write-i32 g 128 (+ (ffi-read-i32 g 128) 1))
+             1))))
+
+;; Read a signed field, or test a pointer field for NULL.
+(def- i32-at ((p int) (off i64)) -> i64 !ffi (ffi-read-i32 p off))
+(def- set-at? ((p int) (off i64)) -> bool !ffi (not (= (ffi-read-ptr p off) 0)))
+
+;; Append one event to the call log. The log empties before each scenario.
+(def- logc ((c i64)) -> i64 !ffi
+  (let* ((g (slot-get)) (n (ffi-read-i32 g 132)))
+    (if (< n 128) (progn (ffi-write-u8 g (+ 136 n) c) (ffi-write-i32 g 132 (+ n 1))))
+    0))
+(def- clear-log ((g int)) -> i64 !ffi (progn (ffi-write-i32 g 132 0) 0))
+
+;; The log as text, and whether it contains an ordered run of calls.
+(def- log-text ((g int)) -> str !ffi (ffi-read-str (+ g 136) (ffi-read-i32 g 132)))
+(def- logged? ((g int) (run str)) -> bool !ffi (>= (string-find (log-text g) run 0) 0))
+
+;; Kernel callbacks. Metadata comes from the block, so the one table can change shape.
+(def- k-one () -> i64 1)
+(def- k-hash () -> int 1)
+(def- k-zero () -> i64 0)
+(def- k-align () -> i64 128)
+(def- k-ci () -> i64 !ffi (ffi-read-u32 (slot-get) 0))
+(def- k-co () -> i64 !ffi (ffi-read-u32 (slot-get) 4))
+(def- k-mf () -> i64 !ffi (ffi-read-u32 (slot-get) 8))
+(def- k-sb () -> i64 !ffi (ffi-read-u32 (slot-get) 12))
+(def- k-param ((s int) (id i64) (v f64)) -> i64 0)
+(def- k-data ((s int) (id i64) (d int) (n i64)) -> i64 0)
+(def- k-push ((s int) (e int) (n i64)) -> i64 0)
+(def- k-interleaved ((s int) (in int) (out int) (n i64)) -> i64 0)
+(def- k-position ((s int) (p int)) -> i64 !ffi (progn (ffi-write-i32 p 0 0) 0))
+
+;; Init and prefault log their calls and refuse a missing slab.
+(def- k-init ((s int) (rate i64)) -> i64 !ffi
+  (logc 105) (if (= s 0) 9 (ffi-read-i32 (slot-get) 24)))
+(def- k-prefault ((s int)) -> i64 !ffi (progn (logc 112) (if (= s 0) 9 0)))
+
+;; Output 0 is input 0 plus the validity bus, and output 1 is twice input 0.
+(def- mix ((a int) (b int) (x int) (y int) (i i64) (n i64)) -> i64 !ffi
+  (if (= i n) 0
+    (let ((v (ffi-read-f32 a (* i 4))))
+      (ffi-write-f32 x (* i 4) (f64+ v (ffi-read-f32 b (* i 4))))
+      (ffi-write-f32 y (* i 4) (f64* v 2.0))
+      (mix a b x y (+ i 1) n))))
+
+;; Fail without inputs, or on the call planned to fail.
+(def- k-process ((s int) (in int) (out int) (n i64)) -> i64 !ffi
+  (let* ((g (slot-get)) (call (+ (ffi-read-i32 g 16) 1)))
+    (ffi-write-i32 g 16 call)
+    (if (or (= in 0) (= call (ffi-read-i32 g 20))) 7
+      (mix (ffi-read-ptr in 0) (ffi-read-ptr in 8) (ffi-read-ptr out 0) (ffi-read-ptr out 8) 0 n))))
+
+;; Build the kernel table in adsp_kernel_vtable order.
+(def- build-kernel ((g int)) -> i64 !ffi
+  (let ((v (kernel-p g)))
+    (ffi-write-ptr v 0 (ffi-callback k-one () -> u32))
+    (ffi-write-ptr v 8 (ffi-callback k-hash () -> u64))
+    (ffi-write-ptr v 16 (ffi-callback k-sb () -> u32))
+    (ffi-write-ptr v 24 (ffi-callback k-align () -> u32))
+    (ffi-write-ptr v 32 (ffi-callback k-mf () -> u32))
+    (ffi-write-ptr v 40 (ffi-callback k-ci () -> u32))
+    (ffi-write-ptr v 48 (ffi-callback k-co () -> u32))
+    (ffi-write-ptr v 56 (ffi-callback k-zero () -> u32))
+    (ffi-write-ptr v 64 (ffi-callback k-zero () -> u32))
+    (ffi-write-ptr v 72 (ffi-callback k-init ((s c-ptr) (r u32)) -> i32))
+    (ffi-write-ptr v 80 (ffi-callback k-param ((s c-ptr) (id u32) (x f64)) -> i32))
+    (ffi-write-ptr v 88 (ffi-callback k-data ((s c-ptr) (id u32) (d c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr v 96 (ffi-callback k-data ((s c-ptr) (id u32) (d c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr v 104 (ffi-callback k-prefault ((s c-ptr)) -> i32))
+    (ffi-write-ptr v 112 (ffi-callback k-position ((s c-ptr) (p c-ptr)) -> i32))
+    (ffi-write-ptr v 120 (ffi-callback k-push ((s c-ptr) (e c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr v 128 (ffi-callback k-process ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr v 136 (ffi-callback k-interleaved ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32))
+    0))
+
+;; Create reports the requested rate and slice unless the scenario overrides one.
+(def- op-create ((u int) (c int) (rate i64) (h i64) (eff-rate int) (eff-slice int) (unit int)) -> i64 !ffi
+  (let* ((g (slot-get)) (r (ffi-read-u32 g 52)) (n (ffi-read-u32 g 56)))
+    (logc 99)
+    (ffi-write-i32 eff-rate 0 (if (= r 0) rate r))
+    (ffi-write-i32 eff-slice 0 (if (= n 0) h n))
+    (ffi-write-ptr unit 0 (if (= (ffi-read-i32 g 48) 0) 0 (+ g 136)))
+    (ffi-read-i32 g 36)))
+(def- op-stop ((u int) (unit int)) -> i64 !ffi (progn (logc 115) (ffi-read-i32 (slot-get) 40)))
+(def- op-dispose ((u int) (unit int)) -> i64 !ffi (progn (logc 100) (ffi-read-i32 (slot-get) 44)))
+
+;; One replay succeeds and logs, the other fails.
+(def- replay-ok ((u int) (vt int) (s int) (rate i64)) -> i64 !ffi (logc 114))
+(def- replay-bad ((u int) (vt int) (s int) (rate i64)) -> i64 3)
+
+;; Record each hook stage.
+(def- on-hook ((c int) (u int) (stage i64)) -> i64 !ffi
+  (let* ((g (slot-get)) (n (ffi-read-i32 g 60)))
+    (if (< n 16) (ffi-write-i32 g (+ 64 (* n 4)) stage))
+    (ffi-write-i32 g 60 (+ n 1))
+    0))
+
+;; Write one mono buffer descriptor.
+(def- mono ((p int) (bytes i64) (data int)) -> i64 !ffi
+  (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 bytes) (ffi-write-ptr p 8 data) 0)
+
+;; Describe one input and two output channels of n frames each.
+(def- build-lists ((g int) (n i64)) -> i64 !ffi
+  (let ((in (in-list-p g)) (out (out-list-p g)) (bufs (out-bufs-p g)))
+    (ffi-write-i32 in 0 1) (ffi-write-ptr in 8 (in-bufs-p g)) (mono (in-bufs-p g) (* n 4) (input-p g))
+    (ffi-write-i32 out 0 2) (ffi-write-ptr out 8 bufs)
+    (mono bufs (* n 4) (output-p g 0)) (mono (+ bufs 16) (* n 4) (output-p g 1))))
+
+;; Input sample i is i plus one.
+(def- ramp ((g int) (i i64)) -> i64 !ffi
+  (if (= i 8) 0 (progn (ffi-write-f32 (input-p g) (* i 4) (f64 (+ i 1))) (ramp g (+ i 1)))))
+
+;; Set all eight samples of both outputs to nine, which no expected result uses for silence.
+(def- fill ((g int) (i i64)) -> i64 !ffi
+  (if (= i 8) 0
+    (progn (ffi-write-f32 (output-p g 0) (* i 4) 9.0) (ffi-write-f32 (output-p g 1) (* i 4) 9.0) (fill g (+ i 1)))))
+
+;; Read one output sample, or compare samples s..n of one channel with a value.
+(def- out? ((g int) (ch i64) (i i64) (v f64)) -> bool !ffi
+  (f64= (ffi-read-f32 (output-p g ch) (* i 4)) v))
+(def- all? ((g int) (ch i64) (s i64) (n i64) (v f64)) -> bool !ffi
+  (or (>= s n) (and (out? g ch s v) (all? g ch (+ s 1) n v))))
+
+;; Read one stats counter, or the silence bit of the action flags.
+(def- stat ((g int) (off i64)) -> int !ffi (ffi-read-i64 (stats-p g) off))
+(def- silent? ((g int)) -> bool !ffi (not (= (fxand (ffi-read-u32 (flags-p g) 0) 16) 0)))
+(def- set-flags ((g int) (v i64)) -> i64 !ffi (progn (ffi-write-i32 (flags-p g) 0 v) 0))
+
+;; Render n frames through the standard lists with an optional timestamp.
+(def- render-n ((g int) (c int) (ts int) (n i64)) -> i64 !ffi
+  (render c (flags-p g) ts n (in-list-p g) (out-list-p g)))
+
+;; Unready and closed gates, a bad channel count and an oversized block, all before the gate opens.
+(def- rejected-callbacks ((g int) (c int)) -> i64 (!ffi !io)
+  (fill g 0) (set-flags g 0)
+  (chk "unready status" (= (render-n g c 0 4) -10863))
+  (chk "unready leaves output alone" (and (= (stat g 8) 1) (= (i32-at g 60) 0) (all? g 0 0 8 9.0)))
+  (gate-ready c)
+  (chk "closed status" (= (render-n g c 0 4) 0))
+  (chk "closed silences its block" (and (all? g 0 0 4 0.0) (all? g 1 0 4 0.0) (all? g 0 4 8 9.0) (silent? g)))
+  (chk "closed telemetry" (and (= (stat g 16) 1) (= (i32-at g 60) 1) (= (i32-at g 64) 3)))
+  (fill g 0) (ffi-write-i32 (out-bufs-p g) 16 2) (set-flags g 0)
+  (chk "bad list status" (= (render-n g c 0 4) -50))
+  (chk "bad list silences valid channels"
+       (and (all? g 0 0 4 0.0) (all? g 1 0 8 9.0) (not (silent? g)) (= (stat g 40) 1)))
+  (ffi-write-i32 (out-bufs-p g) 16 1) (fill g 0)
+  (chk "oversized status" (= (render-n g c 0 9) -10874))
+  (chk "oversized leaves output alone" (and (all? g 0 0 8 9.0) (= (stat g 32) 1)))
+  (chk "gate opens" (= (gate-open c) 1)))
+
+;; Chunked rendering, timestamp continuity and empty callbacks.
+(def- rendered-callbacks ((g int) (c int)) -> i64 (!ffi !io)
+  (ffi-write-i32 g 16 0) (ffi-write-i32 g 20 0) (set-flags g 16) (ffi-write-i32 g 60 0)
+  (chk "render status" (= (render-n g c 0 8) 0))
+  (chk "render output"
+       (and (= (i32-at g 16) 4) (out? g 0 0 1.0) (out? g 0 1 3.0) (out? g 0 7 9.0) (out? g 1 7 16.0) (not (silent? g))))
+  (chk "render telemetry" (and (= (stat g 0) 1) (= (stat g 72) 8) (= (i32-at c 248) 1)))
+  (chk "render hooks"
+       (and (= (i32-at g 60) 2) (= (i32-at g 64) 1) (= (i32-at g 68) 2) (= (ffi-read-u32 (stats-p g) 88) 8)))
+  (ffi-write-f64 (time-p g) 0 100.0) (ffi-write-i32 (time-p g) 8 1)
+  (chk "first timestamp" (and (= (render-n g c (time-p g) 4) 0) (= (i32-at c 248) 0)))
+  (ffi-write-f64 (time-p g) 0 999.0)
+  (chk "timestamp jump status" (= (render-n g c (time-p g) 4) 0))
+  (chk "timestamp jump marks frame zero"
+       (and (= (stat g 56) 1) (= (i32-at c 248) 1) (out? g 0 0 1.0) (out? g 0 1 3.0)))
+  (chk "empty callback" (and (= (render-n g c 0 0) 0) (= (stat g 72) 16))))
+
+;; Bad buffers, oversized blocks and missing capture after the gate opens.
+(def- faulty-callbacks ((g int) (c int)) -> i64 (!ffi !io)
+  (fill g 0) (ffi-write-ptr (out-bufs-p g) 8 0)
+  (chk "null channel status" (= (render-n g c 0 4) -50))
+  (chk "null channel silences the other" (and (all? g 1 0 4 0.0) (= (stat g 40) 2)))
+  (ffi-write-ptr (out-bufs-p g) 8 (output-p g 0)) (fill g 0)
+  (chk "admitted oversized" (and (= (render-n g c 0 9) -10874) (all? g 0 0 8 9.0)))
+  (chk "admitted oversized telemetry" (= (stat g 32) 2))
+  (chk "missing capture status" (= (render c (flags-p g) 0 4 0 (out-list-p g)) 0))
+  (chk "missing capture output" (and (all? g 0 0 4 0.0) (all? g 1 0 4 0.0) (= (i32-at c 248) 1))))
+
+;; A failed chunk keeps the finished prefix. A failed first chunk reports silence.
+(def- failed-chunks ((g int) (c int)) -> i64 (!ffi !io)
+  (let ((before (stat g 72)))
+    (ffi-write-i32 g 16 0) (ffi-write-i32 g 20 2) (set-flags g 16) (fill g 0)
+    (chk "second chunk status" (= (render-n g c 0 8) 0))
+    (chk "second chunk output"
+         (and (not (out? g 0 0 0.0)) (all? g 0 2 8 0.0) (all? g 1 2 8 0.0) (not (silent? g))))
+    (chk "second chunk telemetry" (and (= (stat g 48) 1) (= (stat g 72) (+ before 2)) (= (i32-at c 248) 1)))
+    (ffi-write-i32 g 16 0) (ffi-write-i32 g 20 1) (set-flags g 0) (fill g 0)
+    (chk "first chunk status" (= (render-n g c 0 8) 0))
+    (chk "first chunk silence" (and (all? g 0 0 8 0.0) (silent? g) (= (stat g 72) (+ before 2))))
+    (ffi-write-i32 g 20 0)
+    (store-rel c 1) (fill g 0)
+    (chk "held gate" (and (= (render-n g c 0 4) -10863) (all? g 0 0 8 9.0)))
+    (chk "held gate telemetry" (= (stat g 24) 1))))
+
+;; Drive one context through every callback group.
+(def- callback-tests ((g int)) -> i64 (!ffi !io)
+  (stats-init (stats-p g)) (ramp g 0) (build-lists g 8)
+  (chk "null context" (= (render 0 0 0 4 (in-list-p g) (out-list-p g)) -10863))
+  (let ((c (ctx-create (kernel-p g) (slab-p g) 48000 8 2 1 (stats-p g))))
+    (chk "context scratch"
+         (and (not (= c 0)) (= (i32-at c 224) 0) (set-at? c 200) (set-at? c 208) (set-at? c 216)))
+    (ffi-write-ptr c 264 (ffi-callback on-hook ((c c-ptr) (u c-ptr) (s u32)) -> void))
+    (rejected-callbacks g c) (rendered-callbacks g c) (faulty-callbacks g c) (failed-chunks g c)
+    (ctx-destroy c)
+    0))
+
+;; An oversized callback must leave an unmapped list unread in every gate state.
+(def- invalid-oversized ((g int) (c int) (words (list i64)) (count i64)) -> i64 (!ffi !io)
+  (if (null words) 0
+    (progn
+      (store-rel c (car words))
+      (set-flags g 0)
+      (chk "oversized invalid list status" (and (= (render c (flags-p g) 0 9 0 4096) -10874)
+                                                (= (i32-at (flags-p g) 0) 0)))
+      (chk "oversized invalid list counted" (= (stat g 32) count))
+      (invalid-oversized g c (cdr words) (+ count 1)))))
+
+;; Clear the block, arm and prove the guards, then build a two-channel kernel with a two-frame limit.
+(def- set-up ((g int)) -> i64 (!ffi !io)
+  (ffi-memset g 0 1792)
+  (slot-set g) (arm-guards g (spans))
+  (chk "guard words notice every change" (guards-watch? g (spans)))
+  (build-kernel g)
+  (ffi-write-i32 g 0 2) (ffi-write-i32 g 4 2) (ffi-write-i32 g 8 2) (ffi-write-i32 g 12 128)
+  0)
+
+;; Keep invalid-pointer calls in a separate process from the ordinary adapter checks. The ready
+;; line says that setup and the unready call finished, so a crash after it came from an admitted list.
+(def- invalid-list-tests ((g int)) -> i64 (!ffi !io)
+  (set-up g)
+  (stats-init (stats-p g))
+  (let ((c (ctx-create (kernel-p g) (slab-p g) 48000 8 2 1 (stats-p g))))
+    (if (= c 0) 2
+      (progn
+        (chk "unready invalid list" (and (= (render c (flags-p g) 0 9 0 4096) -10863)
+                                        (= (i32-at (flags-p g) 0) 0) (= (stat g 8) 1) (= (stat g 32) 0)))
+        (if (= (i32-at g 128) 0) (print "[READY] coreaudio core adapter: invalid lists"))
+        (gate-ready c)
+        (invalid-oversized g c (list 2 0 1) 1)
+        (chk "oversized invalid list gate counts" (and (= (stat g 16) 1) (= (stat g 0) 1) (= (stat g 24) 1)))
+        (ctx-destroy c)
+        (chk "invalid list context destroyed" t)
+        (if (= (i32-at g 128) 0) (progn (print "[OK] coreaudio core adapter: 4 invalid lists left unread") 0) 1)))))
+
+;; Restore healthy unit operations and poison then initialize the manager, so a field the shell
+;; forgets to set can't read as zero.
+(def- fresh-mgr ((g int) (ops int) (spk i64)) -> int !ffi
+  (let ((m (mgr-p g)))
+    (ffi-memset (+ g 36) 0 24)
+    (ffi-write-i32 g 48 1) (ffi-write-i32 g 24 0) (ffi-write-i32 g 12 128) (ffi-write-i32 g 20 0)
+    (clear-log g)
+    (ffi-memset m 90 208)
+    (mgr-init m ops 8 spk 1 1000000)
+    m))
+
+;; Start or restart at a rate without a replay.
+(def- start ((g int) (rate i64)) -> i64 !ffi (mgr-start (mgr-p g) (kernel-p g) rate 0 0))
+
+;; Setup failures resume the producer. A restart with a larger slab tears down the old unit first.
+(def- lifecycle-test ((g int)) -> i64 (!ffi !io)
+  (let ((m (fresh-mgr g (ops-p g) 2)))
+    (chk "zero rate" (and (= (start g 0) -2) (= (i32-at m 200) 0) (not (set-at? m 160))))
+    (ffi-write-i32 g 24 4)
+    (chk "init failure" (and (= (start g 48000) -5) (set-at? m 160) (= (i32-at m 32) 0)))
+    (ffi-write-i32 g 24 0)
+    (chk "replay failure"
+         (and (= (mgr-start m (kernel-p g) 48000 (ffi-callback replay-bad ((u c-ptr) (v c-ptr) (s c-ptr) (r u32)) -> i32) 0) -6)
+              (= (i32-at m 32) 0)))
+    (let ((slab (ffi-read-ptr m 160)))
+      (clear-log g)
+      (chk "start"
+           (= (mgr-start m (kernel-p g) 48000 (ffi-callback replay-ok ((u c-ptr) (v c-ptr) (s c-ptr) (r u32)) -> i32) 0) 0))
+      (chk "start state"
+           (and (set-at? m 136) (set-at? m 144) (= (ffi-read-ptr m 160) slab) (= (i32-at m 32) 0) (equal (log-text g) "iprc"))))
+    (build-lists g 4) (fill g 0)
+    (chk "started render"
+         (and (= (render (ffi-read-ptr m 136) 0 0 4 (in-list-p g) (out-list-p g)) 0) (out? g 1 3 8.0)))
+    (ffi-write-i32 g 12 256) (clear-log g)
+    (chk "restart" (= (start g 44100) 0))
+    (chk "restart order"
+         (and (= (ffi-read-i64 m 120) 1) (= (i32-at m 168) 256) (equal (log-text g) "sdipc")))
+    (clear-log g)
+    (chk "stop" (and (= (mgr-stop m) 0) (not (set-at? m 136)) (not (set-at? m 152)) (equal (log-text g) "sd")))
+    (mgr-destroy m)
+    (chk "destroy" (and (not (set-at? m 160)) (= (i32-at m 168) 0) (= (i32-at m 172) 0) (= (i32-at m 200) 0)))))
+
+;; A rejected unit gets stopped then disposed: mode 0 fails create, 1 changes the rate, 2 grows the slice.
+(def- rejected-unit ((g int) (mode i64)) -> i64 (!ffi !io)
+  (let ((m (fresh-mgr g (ops-p g) 2)))
+    (cond ((= mode 0) (ffi-write-i32 g 36 -1))
+          ((= mode 1) (ffi-write-i32 g 52 44100))
+          (t (ffi-write-i32 g 56 9)))
+    (chk (cat "rejected unit " (str mode)) (= (start g 48000) -8))
+    (chk (cat "rejected unit cleanup " (str mode))
+         (and (= (i32-at m 200) 0) (not (set-at? m 136)) (not (set-at? m 152)) (= (i32-at m 32) 0) (logged? g "csd")))
+    (mgr-destroy m)
+    (chk (cat "rejected unit slab " (str mode)) (not (set-at? m 160)))))
+
+;; Uncertain cleanup latches failure and keeps the context and slab alive.
+(def- latched-units ((g int)) -> i64 (!ffi !io)
+  (let ((m (fresh-mgr g (ops-p g) 3)))
+    (chk "speaker mismatch" (and (= (start g 48000) -7) (= (i32-at m 32) 0)))
+    (mgr-destroy m)
+    (chk "speaker mismatch slab" (not (set-at? m 160)))
+    (rejected-unit g 0) (rejected-unit g 1) (rejected-unit g 2)
+    (fresh-mgr g (ops-p g) 2) (ffi-write-i32 g 36 -1) (ffi-write-i32 g 40 5)
+    (chk "failed cleanup" (= (start g 48000) -8))
+    (chk "failed cleanup keeps the context" (and (not (= (i32-at m 200) 0)) (set-at? m 152) (not (logged? g "d"))))
+    (let ((slab (ffi-read-ptr m 160)))
+      (mgr-destroy m)
+      (chk "failed manager keeps its slab" (and (= (ffi-read-ptr m 160) slab) (= (mgr-stop m) -1))))
+    (fresh-mgr g (ops-p g) 2) (ffi-write-i32 g 36 -100)
+    (chk "uncertain unit" (= (start g 48000) -8))
+    (chk "uncertain unit isn't stopped" (and (not (= (i32-at m 200) 0)) (set-at? m 152) (not (logged? g "s"))))))
+
+;; Teardown stops at its first failure: mode 0 fails stop, mode 1 fails dispose.
+(def- failed-teardown ((g int) (mode i64)) -> i64 (!ffi !io)
+  (let ((m (fresh-mgr g (ops-p g) 2)))
+    (chk (cat "start before failed teardown " (str mode)) (= (start g 48000) 0))
+    (if (= mode 0) (ffi-write-i32 g 40 5) (ffi-write-i32 g 44 6))
+    (clear-log g)
+    (chk (cat "failed teardown " (str mode)) (= (mgr-stop m) (if (= mode 0) -11 -12)))
+    (chk (cat "failed teardown state " (str mode))
+         (and (not (= (i32-at m 200) 0)) (set-at? m 152) (equal (log-text g) (if (= mode 0) "s" "sd"))))))
+
+;; A busy producer, a held callback gate, no unit operations and a null manager.
+(def- quiescence ((g int)) -> i64 (!ffi !io)
+  (let ((m (fresh-mgr g (ops-p g) 2)))
+    (store-rel (+ m 32) 1)
+    (chk "busy producer" (and (= (start g 48000) -3) (not (= (i32-at m 200) 0))))
+    (fresh-mgr g (ops-p g) 2)
+    (chk "start before a held stop" (= (start g 48000) 0))
+    (if (set-at? m 136) (let ((c (ffi-read-ptr m 136))) (store-rel c (fxor (load-acq c) 1))))
+    (chk "held stop" (and (= (mgr-stop m) -10) (not (= (i32-at m 200) 0)) (set-at? m 152)))
+    (fresh-mgr g 0 2)
+    (chk "start without unit operations"
+         (and (= (start g 48000) 0) (set-at? m 136) (not (set-at? m 144))))
+    (mgr-destroy m)
+    (chk "destroy without unit operations" (and (not (set-at? m 160)) (not (set-at? m 136))))
+    (chk "null manager" (= (mgr-stop 0) -1))))
+
+;; Build the tables and run every group. Return the number of failed checks.
+(def- run-all ((g int)) -> i64 (!ffi !io)
+  (set-up g)
+  (ffi-write-ptr (ops-p g) 8
+    (ffi-callback op-create ((u c-ptr) (c c-ptr) (r u32) (h u32) (er c-ptr) (es c-ptr) (o c-ptr)) -> i32))
+  (ffi-write-ptr (ops-p g) 16 (ffi-callback op-stop ((u c-ptr) (x c-ptr)) -> i32))
+  (ffi-write-ptr (ops-p g) 24 (ffi-callback op-dispose ((u c-ptr) (x c-ptr)) -> i32))
+  (callback-tests g) (lifecycle-test g) (latched-units g) (failed-teardown g 0) (failed-teardown g 1)
+  (quiescence g)
+  (ffi-read-i32 g 128))
+
+;; Status 1 means failed checks. Allocation failure exits 2, so it can't pass for a caught fault.
+(def main () -> i64 (!ffi !io)
+  (let ((g (alloc 128 1792)))
+    (if (= g 0)
+      (progn (print "coreaudio core adapter driver: allocation failed") 2)
+      (let ((rc
+              (cond
+                ((equal (cdr (sys-argv)) (list "invalid-lists"))
+                 (invalid-list-tests g))
+                ((= (run-all g) 0)
+                 (progn (print "[OK] coreaudio core adapter") 0))
+                (t 1))))
+        (release g)
+        rc))))

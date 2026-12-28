@@ -1,0 +1,44 @@
+;;; tests/audio_rt/bridges/core_guard_words.aln -- poisoned words around every object that the Alien drivers
+;;; of the CoreAudio and AAudio cores hand to the code under test.
+;;;
+;;; Each driver keeps its objects in one heap block, so a write just past one of them would otherwise land in
+;;; silence. A span is a name, an offset into that block and a size, and four words guard it on either side.
+;;; Neither sentinel contains a zero byte, and bits 2 and 4 of both are clear, so a stray gap mark or silence
+;;; flag changes them too.
+(module bridges.core_guard_words
+  (export arm-guards broken-guard guards-watch?)
+
+  ;; Words 0 to 3 end where the object starts, and words 4 to 7 start where it ends.
+  (def- word-at ((span (tuple str i64 i64)) (i i64)) -> i64
+    (+ (at span 1) (if (< i 4) (- (* i 4) 16) (+ (at span 2) (* (- i 4) 4)))))
+
+  ;; 0xD15EA5E1 comes before an object and 0xBADFACE3 after it.
+  (def- sentinel ((i i64)) -> i64 (if (< i 4) 3512640993 3135220963))
+
+  ;; Write the guards of every span.
+  (def arm-guards ((g int) (spans (list (tuple str i64 i64)))) -> i64 !ffi (arm g spans 0))
+  (def- arm ((g int) (spans (list (tuple str i64 i64))) (i i64)) -> i64 !ffi
+    (cond ((null spans) 0)
+          ((= i 8) (arm g (cdr spans) 0))
+          (t (ffi-write-i32 g (word-at (car spans) i) (sentinel i)) (arm g spans (+ i 1)))))
+
+  ;; Name the first damaged guard, such as "guard after stats", or return "".
+  (def broken-guard ((g int) (spans (list (tuple str i64 i64)))) -> str !ffi (scan g spans 0))
+  (def- scan ((g int) (spans (list (tuple str i64 i64))) (i i64)) -> str !ffi
+    (cond ((null spans) "")
+          ((= i 8) (scan g (cdr spans) 0))
+          ((= (ffi-read-u32 g (word-at (car spans) i)) (sentinel i)) (scan g spans (+ i 1)))
+          (t (guard-name (car spans) i))))
+  (def- guard-name ((span (tuple str i64 i64)) (i i64)) -> str
+    (cat (if (< i 4) "guard before " "guard after ") (at span 0)))
+
+  ;; Damage each word in turn and require its own name back. Guards that overlap another span's can't pass.
+  (def guards-watch? ((g int) (spans (list (tuple str i64 i64)))) -> bool !ffi (watch? g spans spans 0))
+  (def- watch? ((g int) (spans (list (tuple str i64 i64))) (left (list (tuple str i64 i64))) (i i64)) -> bool !ffi
+    (cond ((null left) (equal (broken-guard g spans) ""))
+          ((= i 8) (watch? g spans (cdr left) 0))
+          (t (let ((off (word-at (car left) i)))
+               (ffi-write-i32 g off 0)
+               (let ((seen (equal (broken-guard g spans) (guard-name (car left) i))))
+                 (ffi-write-i32 g off (sentinel i))
+                 (and seen (watch? g spans left (+ i 1)))))))))
