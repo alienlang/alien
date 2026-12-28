@@ -1,0 +1,54 @@
+;;; tests/stdlib/media/image_scale_mods/fixtures_checks.aln -- Size, Adler-32 and EXIF orientation checks for one PNG or JPEG fixture.
+
+(module image_scale_mods.fixtures_checks
+  (export img-adler check-png-file check-jpg-file check-jpg-exif)
+  (import result :as res)
+  (import png_zlib :as pz)
+  (import image :as img)
+  (import png :as png)
+  (import jpeg :as jpeg)
+
+  ;; Computes Adler-32 of an Image's pixel buffer.
+  (def img-adler ((im img/Image)) -> i64
+    (let ((bv (img/image-bytes im)))
+      (pz/adler32-update-u8 1 bv (u8-vec-len bv))))
+
+  ;; Verifies one vendored PNG fixture against exact libpng16 dimensions and Adler-32 checksum.
+  (def check-png-file ((fn str) (w i64) (h i64) (ch i64) (depth i64) (adler i64)) -> bool !fs-ro
+    (let ((raw (read-file (cat "tests/data/image/" fn))))
+      (match (png/png-decode raw)
+        ((res/Err _) nil)
+        ((res/Ok d)
+         (let ((im (png/pngdecoded-image d)))
+           (and (fx= (img/image-width im) w)
+                (fx= (img/image-height im) h)
+                (fx= (img/image-channels im) ch)
+                (fx= (img/image-depth im) depth)
+                (fx= (img-adler im) adler)))))))
+
+  ;; Verifies one vendored JPEG fixture against exact Pillow/libjpeg-turbo dimensions and Adler-32 checksum.
+  (def check-jpg-file ((fn str) (w i64) (h i64) (ch i64) (adler i64)) -> bool !fs-ro
+    (let ((raw (read-file (cat "tests/data/image/" fn))))
+      (match (jpeg/jpeg-decode raw)
+        ((res/Err _) nil)
+        ((res/Ok d)
+         (let ((im (jpeg/jpegdecoded-image d)))
+           (and (fx= (img/image-width im) w)
+                (fx= (img/image-height im) h)
+                (fx= (img/image-channels im) ch)
+                (fx= (img-adler im) adler)))))))
+
+  ;; Verifies an EXIF-oriented JPEG fixture for both report-only and apply-orientation modes.
+  (def check-jpg-exif ((fn str) (w i64) (h i64) (ad0 i64) (ori i64) (rw i64) (rh i64) (ad1 i64)) -> bool !fs-ro
+    (let ((raw (read-file (cat "tests/data/image/" fn))))
+      (match (jpeg/jpeg-decode raw)
+        ((res/Err _) nil)
+        ((res/Ok d0)
+         (match (jpeg/jpeg-decode-opts raw (jpeg/jpeg-opts (img/image-default-limits) t))
+           ((res/Err _) nil)
+           ((res/Ok d1)
+            (let ((im0 (jpeg/jpegdecoded-image d0))
+                  (im1 (jpeg/jpegdecoded-image d1)))
+              (and (fx= (jpeg/jpegdecoded-orientation d0) ori)
+                   (fx= (img/image-width im0) w) (fx= (img/image-height im0) h) (fx= (img-adler im0) ad0)
+                   (fx= (img/image-width im1) rw) (fx= (img/image-height im1) rh) (fx= (img-adler im1) ad1))))))))))

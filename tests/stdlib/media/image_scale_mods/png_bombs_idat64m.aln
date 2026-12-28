@@ -1,0 +1,77 @@
+;;; tests/stdlib/media/image_scale_mods/png_bombs_idat64m.aln -- Decodes generated PNG files with more than 64 MiB of single and split IDAT data.
+
+(module image_scale_mods.png_bombs_idat64m
+  (export append-rep crc-rep verify-ma-idat64m)
+  (import result :as res)
+  (import png_zlib :as pz)
+  (import image :as img)
+  (import png :as png)
+  (import media_stdlib_helpers :only (rep-str))
+  (import image_scale_mods.helpers :only (be32-s mk-chunk unhex))
+
+  ;; Appends chunk s to file path k times via append-file.
+  (def append-rep ((path str) (s str) (k i64)) -> bool !fs
+    (if (fx<= k 0)
+      t
+      (progn (append-file path s) (append-rep path s (fx- k 1)))))
+
+  ;; Updates running IEEE CRC-32 across k copies of s.
+  (def crc-rep ((crc i64) (s str) (k i64)) -> i64
+    (if (fx<= k 0) crc (crc-rep (pz/crc32-range crc s 0 (len s)) s (fx- k 1))))
+
+  ;; M-A regression: generates and decodes BOTH a >64 MiB single-IDAT PNG and a >64 MiB 71-chunk multi-IDAT PNG
+  ;; (4096x4097 RGBA uncompressed = 67,136,181 IDAT bytes > 64 MiB, with 1-byte header & trailer chunk splits).
+  (def verify-ma-idat64m ((dir str)) -> bool (!io !fs)
+    (let* ((sig (unhex "89504e470d0a1a0a"))
+           ;; IHDR: w=4096 (0x1000), h=4097 (0x1001), bd=8, ct=6 (RGBA), comp=0, filt=0, interlace=0
+           (ihdr (mk-chunk "IHDR" (unhex "00001000000010010806000000")))
+           (iend (mk-chunk "IEND" ""))
+           (row (cat (bytes-byte 0) (rep-str (unhex "0b1621ff") 4096)))
+           (blk3 (cat (unhex "0003c0fc3f") row row row))
+           (blk20 (rep-str blk3 20))
+           (blk5 (rep-str blk3 5))
+           (blk2 (cat (unhex "010280fd7f") row row))
+           (adler (unhex "7581e13b"))
+           (p-single (cat dir "/ma_single_64m.png"))
+           (p-multi (cat dir "/ma_multi_64m.png"))
+           ;; 1) Single >64 MiB IDAT (67,136,181 B)
+           (c0 (pz/crc32-range (pz/crc32-range 0 "IDAT" 0 4) (unhex "7801") 0 2))
+           (c1 (crc-rep c0 blk20 68))
+           (c2 (pz/crc32-range (pz/crc32-range (pz/crc32-range c1 blk5 0 (len blk5)) blk2 0 (len blk2)) adler 0 4))
+           (_w1 (write-file p-single (cat sig ihdr (be32-s 67136181) "IDAT" (unhex "7801"))))
+           (_w2 (append-rep p-single blk20 68))
+           (_w3 (append-file p-single (cat blk5 blk2 adler (be32-s c2) iend)))
+           (ok-single
+             (let ((r (png/png-decode (read-file p-single))))
+               (progn
+                 (sys-unlink p-single)
+                 (match r
+                   ((res/Err _) nil)
+                   ((res/Ok d)
+                    (let ((im (png/pngdecoded-image d)))
+                      (and (fx= (img/image-width im) 4096) (fx= (img/image-height im) 4097)
+                           (fx= (img/image-channels im) 4)
+                           (fx= (img/image-sample-at im 0 0 0) 11)
+                           (fx= (img/image-sample-at im 0 0 1) 22)
+                           (fx= (img/image-sample-at im 4095 4096 2) 33)
+                           (fx= (img/image-sample-at im 4095 4096 3) 255))))))))
+           ;; 2) Multi-IDAT >64 MiB (71 chunks with 1-byte zlib header and 1-byte Adler-32 trailer splits!)
+           (ck-blk20 (mk-chunk "IDAT" blk20))
+           (_m1 (write-file p-multi (cat sig ihdr (mk-chunk "IDAT" (unhex "78")) (mk-chunk "IDAT" (unhex "01")))))
+           (_m2 (append-rep p-multi ck-blk20 68))
+           (_m3 (append-file p-multi (cat (mk-chunk "IDAT" (cat blk5 blk2 (sub adler 0 3)))
+                                          (mk-chunk "IDAT" (sub adler 3 4)) iend)))
+           (ok-multi
+             (let ((r (png/png-decode (read-file p-multi))))
+               (progn
+                 (sys-unlink p-multi)
+                 (match r
+                   ((res/Err _) nil)
+                   ((res/Ok d)
+                    (let ((im (png/pngdecoded-image d)))
+                      (and (fx= (img/image-width im) 4096) (fx= (img/image-height im) 4097)
+                           (fx= (img/image-channels im) 4)
+                           (fx= (img/image-sample-at im 0 0 0) 11)
+                           (fx= (img/image-sample-at im 4095 4096 2) 33)
+                           (fx= (img/image-sample-at im 4095 4096 3) 255)))))))))
+      (and ok-single ok-multi))))

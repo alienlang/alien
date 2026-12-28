@@ -1258,6 +1258,14 @@
       "tests/media/w5_camera/cases_b_mods/lut_axis_interior.aln"
       "tests/media/w5_camera/cases_b_mods/lut_axis_tables.aln"
       "tests/media/w5_camera/cases_b_mods/lut_axis_validation.aln"
+      "tests/stdlib/media/image_scale_mods/fixtures_checks.aln"
+      "tests/stdlib/media/image_scale_mods/fixtures_tables.aln"
+      "tests/stdlib/media/image_scale_mods/png_bombs_build.aln"
+      "tests/stdlib/media/image_scale_mods/png_bombs_idat64m.aln"
+      "tests/stdlib/media/raster/parallel_mods/parallel_loops.aln"
+      "tests/stdlib/media/raster/parallel_mods/parallel_scenes.aln"
+      "tests/stdlib/media/vision_regress/parallel_mods/strip_halos_bounds.aln"
+      "tests/stdlib/media/vision_regress/parallel_mods/strip_halos_edge_dims.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
