@@ -1,0 +1,535 @@
+;;; Native regression for the Phase 3 build hook. Auto-discovered by run_ml_tests.aln rt_aln.
+;;; The Phase 1 daemon and bridge need not be present: isolated Alien fixtures exercise the real compiler and linker.
+
+(import builder.runtime_build_pure :as rb)
+(import sh :as sh)
+(import str :as s)
+
+;; Print one assertion result; a failed assertion aborts the native test.
+(def- check ((label str) (ok bool)) -> nil !io
+  (if ok (progn (print (cat "[PASS] " label)) nil) (error (cat "p3 runtime build: " label))))
+
+;; Fail immediately with tool diagnostics rather than checking output from a failed invocation.
+(def- run! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat (car argv) ": " (at r 1) (at r 2))))))
+
+;; Create or replace one fixture, making parent directories as needed.
+(def- put-file ((root str) (rel str) (content str)) -> str !fs
+  (let ((path (sh/path-join root rel)))
+    (if (sh/mkdir-p (sh/dirname path)) (progn (write-file path content) path)
+      (error (cat "cannot create fixture for " path)))))
+
+;; Hash fixture sources against tiny binary stamps, independently of installed toolchain size.
+(def- key ((root str)) -> str (!fs-ro !exec)
+  (rb/build-fingerprint root (sh/path-join root "driver") (sh/path-join root "compiler")))
+
+;; Reverse fixture creation order without changing names or bytes.
+(def- populate ((root str) (rows (list (pair str str)))) -> nil !fs
+  (if (null rows) nil
+    (progn (put-file root (caar rows) (cdar rows)) (populate root (cdr rows)))))
+
+;; Assign the same single-byte fixture to each input path.
+(def- initial-rows ((paths (list str))) -> (list (pair str str))
+  (if (null paths) nil (cons (cons (car paths) "a") (initial-rows (cdr paths)))))
+
+;; Change exactly one byte in each selected input, restoring before moving to the next row.
+(def- check-mutations ((root str) (base str) (paths (list str)) (changes bool)) -> nil (!io !fs !fs-ro !exec)
+  (if (null paths) nil
+    (progn
+      (put-file root (car paths) "b")
+      (check (cat "single-byte edit in " (car paths) (if changes " changes fingerprint" " is ignored"))
+        (equal changes (not (equal base (key root)))))
+      (put-file root (car paths) "a")
+      (check-mutations root base (cdr paths) changes))))
+
+;; The same tree hashes identically at different roots and the path is part of an input record.
+(def- fingerprint-test ((self str) (tmp str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((a (sh/path-join tmp "one")) (b (sh/path-join tmp "two"))
+         (yes (list "ext/ml/rt_aln/root.aln" "ext/ml/rt_aln/nested/deeper/two.als"
+                    "ext/ml/kernels/emit_root.aln" "ext/ml/kernels/topic/deeper/emit_nested.aln"
+                    "lib/TOPIC-FOLDERS" "lib/ptx_mods/ptx_emit_cabi.aln" "lib/ml/stdlib_leaves.als" "driver" "compiler"))
+         (no (list "ext/ml/alien_ml_rt.c" "ext/ml/rt_aln/nested/legacy.h" "ext/ml/rt_aln/nested/legacy.c"
+                   "ext/ml/rt_aln/nested/legacy_leaves.aln" "ext/ml/kernels/topic/emit_legacy_leaves.aln"
+                   "ext/ml/kernels/topic/non_emitter.aln" "ext/ml/kernels/emit_legacy.als" "lib/notes.txt"
+                   "lib/browser/unrelated.aln"))
+         (rows (initial-rows (append yes no))))
+    (populate a rows)
+    (populate b (reverse rows))
+    (let ((base (key a)))
+      (check "64-digit fingerprint stable across repeats, checkout roots, and creation order"
+        (and (fx= (len base) 64) (equal base (key a)) (equal base (key b))))
+      (check-mutations a base yes t)
+      (check-mutations a base no nil)
+      (let ((off (lse-key self a "0")) (on (lse-key self a "1")))
+        (check "ALIEN_A64_LSE changes the fingerprint with identical tools and source bytes"
+          (and (not (equal off on)) (equal on (lse-key self a "1")))))
+      (check "renaming an included file changes the fingerprint"
+        (and (sys-rename (sh/path-join a (car yes)) (sh/path-join a "ext/ml/rt_aln/moved.aln"))
+             (not (equal base (key a))))))))
+
+;; Run the same key function in a clean child environment rather than expecting x86 codegen to use LSE.
+(def- lse-key ((self str) (root str) (value str)) -> str !exec
+  (let ((r (sh/exec-env (list (cons "ALIEN_A64_LSE" value)) (list self "--call" "main" "--" "--key" root) "")))
+    (if (and (fx= (at r 0) 0) (fx= (len (s/trim (at r 1))) 64)) (at r 1)
+      (error (cat "fingerprint worker failed: " (at r 1) (at r 2))))))
+
+;; The test owns the ABI inventory separately from the builder so readelf can check the full set.
+(def- abi-names () -> (list str)
+  (s/split-ws (cat
+    "alien_ml_bridge_dispose alien_ml_ctx_pool_stats alien_ml_ctx_set_pool_cap_mb alien_ml_ctx_trim_pool "
+    "alien_ml_dlpack_abi_version alien_ml_dlpack_from_dlpack alien_ml_dlpack_get_stream alien_ml_dlpack_load_ptx "
+    "alien_ml_dlpack_plan_patch_stats alien_ml_dlpack_plan_run_ptrs alien_ml_dlpack_plan_stats alien_ml_dlpack_rebind_cuda "
+    "alien_ml_dlpack_set_stream alien_ml_dlpack_wrap_cuda alien_ml_ffi_abi_version alien_ml_ffi_adam_clippy_step "
+    "alien_ml_ffi_adam_clippy_v3_step alien_ml_ffi_cgraph_begin alien_ml_ffi_cgraph_end alien_ml_ffi_cgraph_free "
+    "alien_ml_ffi_cgraph_launch_ex alien_ml_ffi_cgraph_launch_fast alien_ml_ffi_create alien_ml_ffi_cuda_sync "
+    "alien_ml_ffi_destroy alien_ml_ffi_dlpack_export alien_ml_ffi_dlpack_stats alien_ml_ffi_download "
+    "alien_ml_ffi_download_async alien_ml_ffi_download_f32 alien_ml_ffi_download_f32_as_f64 alien_ml_ffi_download_multi "
+    "alien_ml_ffi_dw_close alien_ml_ffi_dw_next_batch alien_ml_ffi_dw_open alien_ml_ffi_exec_cmd alien_ml_ffi_ext_multi "
+    "alien_ml_ffi_fp8_lt_gemm_ex alien_ml_ffi_fp8_lt_prepare alien_ml_ffi_free alien_ml_ffi_gpu_create "
+    "alien_ml_ffi_gpu_is_cuda alien_ml_ffi_last_error alien_ml_ffi_live_state alien_ml_ffi_nccl_alltoall "
+    "alien_ml_ffi_nccl_alltoallv alien_ml_ffi_nccl_comm_sync alien_ml_ffi_nccl_comm_wait alien_ml_ffi_paged_attn_step "
+    "alien_ml_ffi_pinned_alloc alien_ml_ffi_pinned_free alien_ml_ffi_plan_run alien_ml_ffi_plan_run_handles "
+    "alien_ml_ffi_plan_run_repeat alien_ml_ffi_plan_sync_io alien_ml_ffi_qgemm_step alien_ml_ffi_quant_matmul "
+    "alien_ml_ffi_rowwise_adagrad_step alien_ml_ffi_rpc alien_ml_ffi_scratch_cas alien_ml_ffi_session_id "
+    "alien_ml_ffi_shampoo_create alien_ml_ffi_shampoo_destroy alien_ml_ffi_shampoo_step alien_ml_ffi_stats "
+    "alien_ml_ffi_swish_ln_bwd alien_ml_ffi_swish_ln_fwd alien_ml_ffi_swish_ln_prepare alien_ml_ffi_tensor_ptr "
+    "alien_ml_ffi_tensor_view alien_ml_ffi_upload alien_ml_ffi_upload_async alien_ml_ffi_upload_direct "
+    "alien_ml_ffi_upload_f32 alien_ml_ffi_upload_f32_from_f64 alien_ml_ffi_upload_multi alien_ml_ffi_upload_multi_into "
+    "alien_ml_ffi_wgmma_grouped_gemm alien_ml_ffi_wgmma_jagged_attn_fwd alien_ml_ffi_wgmma_prepare alien_ml_ffi_write "
+    "alien_ml_test_shampoo_reg_stats rt_dw_dense_ref rt_dw_hash_ref rt_dw_source_fd_open rt_dw_source_file_open "
+    "rt_dw_source_mem_open rt_dw_stream_acquire_gpu_batch rt_dw_stream_create rt_dw_stream_destroy "
+    "rt_dw_stream_release_gpu_batch rt_dw_stream_start rt_dw_uhm_ref")))
+
+;; Write bridge names the real compiler accepts; only the builder may supply the legacy aliases.
+(def- fixture-export-name ((name str)) -> str
+  (if (s/starts-with name "rt_dw_") (cat "alien_ml_" (sub name 3 (len name))) name))
+
+;; Most fixture exports are trivial; one links against the separate Typed Alien-S storage object.
+(def- bridge-export ((name str)) -> str
+  (cat "(export-c \"" (fixture-export-name name) "\" " (if (equal name "alien_ml_ffi_abi_version") "load () -> u32" "number () -> i64") ")\n"))
+
+;; Assemble a single fixture entry point without quadratic string concatenation.
+(def- bridge-source-lines ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc) (bridge-source-lines (cdr names) (cons (bridge-export (car names)) acc))))
+
+;; The rebuild differs by one byte in a lib dependency of a nested runtime module.
+(def- lib-version ((version str)) -> str
+  (cat "(module build_fixture_lib (export version) (def version () -> str \"" version "\"))\n"))
+
+;; Create byte-small Alien entry points for the linker faults and dash-path tests too.
+(def- build-fixtures ((root str)) -> nil (!fs !fs-ro)
+  (populate root
+    (list
+      (cons "lib/TOPIC-FOLDERS" (read-file "lib/TOPIC-FOLDERS"))
+      (cons "lib/ptx_mods/build_fixture_lib.aln" (lib-version "A"))
+      (cons "ext/ml/kernels/emit_core_mods/emit_fixture.aln"
+        "(module emit_fixture (export suffix) (def suffix () -> str \"!\"))\n")
+      (cons "ext/ml/rt_aln/submods/nested/rt_fixture.aln"
+        (cat "(module rt_fixture (import build_fixture_lib :as p) (import emit_fixture :as e) "
+             "(export text) (def text () -> str (cat (p/version) (e/suffix))))\n"))
+      (cons "ext/ml/rt_aln/wire/cli_entry.aln" "(import rt_fixture :as f) (def main () -> i64 !io (print (f/text)) 0)\n")
+      (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"
+        "(static-i64 cell 7 :atomic) (def fixture_load () -> i64 (return (static-atomic-load-acq cell)))\n")
+      (cons "ext/ml/rt_aln/bridge/libalien_ml_rt_exports.aln"
+        (cat "(extern-c load-cell \"fixture_load\" () -> i64) (def load () -> i64 !ffi (load-cell))\n"
+             "(def number () -> i64 42)\n" (string-join (bridge-source-lines (abi-names) nil) "")
+             (bridge-export "must_be_local") (bridge-export "alien_ml_internal_fixture")))
+      (cons "ext/ml/rt_aln/wire/legacy_leaves.aln" "(module legacy_leaves (export value) (def value () -> i64 0))\n"))))
+
+;; Build and run a production emitter with the checkout's real kernel and library modules.
+(def- production-fixtures ((root str)) -> nil (!fs !fs-ro !exec)
+  (run! (list "cp" "-R" "--" "lib" (sh/path-join root "lib")))
+  (run! (list "cp" "-R" "--" "ext/ml/kernels" "ext/ml/rt_aln" (sh/path-join root "ext/ml")))
+  (build-fixtures root)
+  (put-file root "ext/ml/kernels/emit_core_mods/emit_fixture.aln"
+    (cat "(module emit_fixture (import emit_paged_attn :as pa) (import str :as s) "
+         "(export suffix) (def suffix () -> str "
+         "(if (s/contains (pa/emit-paged-attn-ptx) \".entry alien_paged_kv_write\") \"!\" \"?\")))\n"))
+  nil)
+
+;; Extract the artifact path or raise its diagnostic.
+(def- path! ((r (pair sym str))) -> str
+  (if (eq (car r) 'ok) (cdr r) (error (cdr r))))
+
+;; Get the inode of a published file (not the symlink target) as an exact integer.
+(def- ino ((path str)) -> int !fs-ro
+  (let ((st (fd-fstatat -100 path 1)))
+    (if (vecp st) (at st 1) (error (cat "cannot stat " path)))))
+
+;; Run one build in an independent process and return the published inode.
+(def- worker ((root str) (shared bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (print "ready")
+  (print (str (ino (path! (if shared (rb/build-shared root) (rb/build-daemon root nil))))))
+  0)
+
+;; Each worker inherits the same tool overrides and must contend for the same publication key.
+(def- spawn-worker ((self str) (root str) (kind str) (hook str) (real str) (witness str)) -> i64 !exec
+  (proc-spawn (list "/usr/bin/env" (cat "ALIEN_BIN=" hook) (cat "RT_BUILD_TEST_ALIEN=" real)
+               (cat "RT_BUILD_TEST_WITNESS=" witness) self "--call" "main" "--gc-size" "65536" "--" "--worker" root kind)))
+
+;; Bounded waits keep a fixture failure from leaving a child parked indefinitely.
+(def- await-marker ((dir str) (name (? str)) (tries i64)) -> bool (!fs-ro !exec)
+  (cond
+    ((if name (sh/file-p (sh/path-join dir name)) (not (null (sys-readdir dir)))) t)
+    ((fx= tries 0) nil)
+    (t (run! (list "sleep" "0.05")) (await-marker dir name (fx- tries 1)))))
+
+;; Each compiler command leaves a unique marker even when multiple stages race for the same artifact.
+(def- slow-compiler ((args (list str))) -> i64 (!fs !fs-ro !exec)
+  (let* ((obj (linker-arg args "--out-obj")) (witness (sh/getenv-or "RT_BUILD_TEST_WITNESS" "")))
+    (if (not (stringp obj)) (error "fixture compiler: missing --out-obj") nil)
+    (put-file witness (cat (sh/basename (sh/dirname obj)) "-" (sh/basename obj)) "entered\n")
+    (if (not (await-marker witness "release" 600)) (error "fixture compiler: release timed out") nil)
+    (run! (cons (sh/getenv-or "RT_BUILD_TEST_ALIEN" "") args))
+    0))
+
+;; The paused compiler proves the builder itself holds the lock before it can publish anything.
+(def- held-by-builder? ((out str)) -> bool !fs
+  (let ((fd (fd-open (cat out ".pure.lock") 2 0)))
+    (if (fx< fd 0) (error "cannot open test lock")
+      (unwind-protect (fx= (fd-flock fd 6) -11) (fd-close fd)))))
+
+;; Reap a worker and retain its reported inode only on success.
+(def- join-worker ((proc i64)) -> (? str) !exec
+  (let* ((line (proc-read-line proc)) (rc (proc-wait proc))) (if (fx= rc 0) line nil)))
+
+;; Observe the first builder inside the gated compiler before starting the second builder.
+(def- contend ((self str) (root str) (out str) (kind str) (hook str) (real str) (witness str) (old-ino int))
+  -> (tuple bool bool (? str) (? str)) (!io !fs !fs-ro !exec)
+  (let* ((first (spawn-worker self root kind hook real witness))
+         (second (unwind-protect
+                   (progn
+                     (check (cat kind ": first builder reached the compiler hook")
+                       (and (equal (proc-read-line first) "ready") (await-marker witness nil 600)))
+                     (let* ((locked (held-by-builder? out)) (old-visible (equal (ino out) old-ino))
+                            (peer (spawn-worker self root kind hook real witness)))
+                       (vec locked (and (equal (proc-read-line peer) "ready") old-visible) peer)))
+                   (put-file witness "release" "go\n")))
+         (a (join-worker first)) (b (join-worker (at second 2))))
+    (vec (at second 0) (at second 1) a b)))
+
+;; A warm rebuild must produce one new publication while readers keep their original bytes.
+(def- rebuild-race ((self str) (root str) (out str) (kind str) (hook str) (real str) (witness str))
+  -> nil (!io !fs !fs-ro !exec)
+  (let* ((bytes (read-file out)) (old-ino (ino out)) (old-stamp (read-file (cat out ".pure.sha256")))
+         (fd (fd-open out 0 0)))
+    (unwind-protect
+      (progn
+        (sh/mkdir-p witness)
+        (let* ((race (contend self root out kind hook real witness old-ino)) (published (ino out)))
+          (check (cat kind ": builder holds the real exclusive lock during compilation") (at race 0))
+          (check (cat kind ": old artifact remains visible while the compiler is paused") (at race 1))
+          (check (cat kind ": two contenders reused one publication and one compile per object")
+            (and (equal (at race 2) (str published)) (equal (at race 3) (str published))
+                 (fx= (len (sys-readdir witness)) (if (equal kind "shared") 3 2))))
+          (check (cat kind ": rebuild changed the key and inode without rewriting pinned bytes")
+            (and (not (equal (sub old-stamp 0 64) (sub (read-file (cat out ".pure.sha256")) 0 64)))
+                 (not (equal old-ino published)) (fx= (fd-size fd) (len bytes))
+                 (equal (fd-pread fd (len bytes) 0) bytes)))))
+      (fd-close fd))))
+
+;; Pick only defined exported names out of the readelf dynamic symbol table.
+(def- defined-symbols ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (s/sort-strings acc)
+    (let ((cols (s/split-ws (car lines))))
+      (defined-symbols (cdr lines)
+        (if (and (fx= (len cols) 8) (s/ends-with (car cols) ":")
+                 (not (equal (car cols) "Num:")) (not (equal (nth 6 cols) "UND")))
+          (cons (nth 7 cols) acc) acc)))))
+
+;; Check real ELF metadata rather than trusting the build command line.
+(def- inspect-elf ((readelf str) (so str) (daemon str)) -> nil (!io !exec)
+  (let ((dynamic (run! (list readelf "-d" so))))
+    (check "DSO has NODELETE and the expected SONAME"
+      (and (s/contains dynamic "NODELETE") (s/contains dynamic "[libalien_ml_rt.so]"))))
+  (check "DSO exports the complete public ABI and no private or lifecycle symbols"
+    (equal (defined-symbols (s/split-lines (run! (list readelf "--wide" "--dyn-syms" so))) nil)
+      (s/sort-strings (abi-names))))
+  (check "both artifacts were stripped"
+    (and (not (s/contains (run! (list readelf "-S" daemon)) ".symtab"))
+         (not (s/contains (run! (list readelf "-S" so)) ".symtab")))))
+
+;; A legacy-only tree is refused, and a build failure cannot overwrite a previous good artifact or stamp.
+(def- check-rejected-build ((root str) (daemon str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((stamp (cat daemon ".pure.sha256")) (before (read-file stamp)) (di (ino daemon))
+         (src "ext/ml/rt_aln/wire/cli_entry.aln") (original (read-file (sh/path-join root src))))
+    (put-file root src "(import legacy_leaves :as legacy) (def main () -> i64 (legacy/value))\n")
+    (let ((r (rb/build-daemon root nil)))
+      (check "legacy wrapper imports fail without replacing the prior artifact or stamp"
+        (and (eq (car r) 'err) (s/contains (cdr r) "legacy_leaves")
+             (equal before (read-file stamp)) (equal di (ino daemon)) (equal (run! (list daemon)) "C!\n"))))
+    (put-file root src original)
+    nil))
+
+;; Refuse both a warm alias to valid outputs and a cold alias with nothing to reuse.
+(def- check-symlink-dir ((root str) (dir str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((warm (cat dir "-saved")) (cold (cat dir "-empty")) (entries (s/sort-strings (sys-readdir dir))))
+    (if (not (and (sys-rename dir warm) (sh/mkdir-p cold))) (error "cannot prepare symlink fixture") nil)
+    (unwind-protect
+      (progn
+        (run! (list "ln" "-s" "--" warm dir))
+        (let ((r (rb/build-shared root)))
+          (check "symlinked canonical build directory cannot reuse a valid cache pair"
+            (and (eq (car r) 'err) (s/contains (cdr r) "symlinked output directory")
+                 (equal entries (s/sort-strings (sys-readdir warm))))))
+        (sys-unlink dir)
+        (run! (list "ln" "-s" "--" cold dir))
+        (let ((r (rb/build-daemon root nil)))
+          (check "symlinked canonical build directory cannot write a lock or artifact"
+            (and (eq (car r) 'err) (s/contains (cdr r) "symlinked output directory")
+                 (null (sys-readdir cold))))))
+      (sys-unlink dir)
+      (sys-rename warm dir))))
+
+;; Resolve build overrides before running workers from a fixture working directory.
+(def- fixture-tool ((var str) (name str)) -> str (!fs-ro !exec)
+  (let* ((local (sh/path-join "build" name))
+         (path (sh/getenv-or var (if (sh/exec-p local) local (sh/which name))))
+         (abs (sh/realpath path)))
+    (if (stringp abs) abs (error (cat "cannot find fixture tool " name)))))
+
+;; Check cache invalidation without changing the toolchain, paths, or any other source.
+(def- check-lib-edit ((root str) (daemon str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let* ((di (ino daemon))
+         (stamp (cat daemon ".pure.sha256"))
+         (old-key (sub (read-file stamp) 0 64)))
+    (put-file root "lib/ptx_mods/build_fixture_lib.aln" (lib-version "B"))
+    (path! (rb/build-daemon root nil))
+    (check "lib-only edit changed the cache key and published a daemon with the new bytes"
+      (and (not (equal old-key (sub (read-file stamp) 0 64))) (not (equal di (ino daemon)))
+           (equal (run! (list daemon)) "B!\n")))))
+
+;; Check the public aliases and the separate Typed Alien-S storage through the system C ABI.
+(def- call-bridge ((root str) (so str)) -> nil (!io !fs !exec)
+  (let* ((src (put-file root "caller.c"
+                (cat "extern long long rt_dw_uhm_ref(void);\nextern unsigned alien_ml_ffi_abi_version(void);\n"
+                     "int main(void) { return !(rt_dw_uhm_ref() == 42 && alien_ml_ffi_abi_version() == 7); }\n")))
+         (bin (sh/path-join root "caller")))
+    (run! (list "cc" src so "-Xlinker" "-rpath" "-Xlinker" (sh/dirname so) "-o" bin))
+    (check "a native C caller reaches the legacy DW export and the bridge storage" (equal (run! (list bin)) ""))))
+
+;; Observe a warm build in isolation, with its inode and exact stamp unchanged.
+(def- cache-probe ((root str) (shared bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((out (sh/path-join root (if shared "ext/ml/build/libalien_ml_rt.so" "ext/ml/build/alien-ml-rt")))
+         (stamp (cat out ".pure.sha256")) (before (read-file stamp)) (id (ino out))
+         (start (sys-time-ns))
+         (result (path! (if shared (rb/build-shared root) (rb/build-daemon root nil))))
+         (ns (fx- (sys-time-ns) start)))
+    (if (and (equal result out) (equal id (ino out)) (equal before (read-file stamp))) (print (str ns))
+      (error "expected cache hit with unchanged stamp and inode"))
+    0))
+
+;; Changing selectors that still resolve to the same tools must not alter either publication key.
+(def- check-cache-env ((self str) (root str) (shared bool) (label str) (env (list (pair str str)))) -> nil (!io !exec)
+  (let* ((kind (if shared "shared" "daemon"))
+         (r (sh/exec-env env (list self "--call" "main" "--" "--cache" root kind) ""))
+         (ns (s/trim (at r 1))) (err (s/trim (at r 2))))
+    (check (cat kind ": cache hit " label " (" ns " ns)" (if (equal err "") "" (cat ": " err)))
+      (and (fx= (at r 0) 0) (integerp (s/parse-pos-int ns))))))
+
+;; Test actual cache hits with one changed environment variable at a time.
+(def- check-cache-envs ((self str) (root str) (shared bool)) -> nil (!io !fs !exec)
+  (let ((dir (sh/path-join root "empty-path-entry")))
+    (sh/mkdir-p dir)
+    (check-cache-env self root shared "with unrelated PATH entry"
+      (list (cons "PATH" (cat dir ":" (sh/getenv-or "PATH" "")))))
+    (check-cache-env self root shared "with unused CC" (list (cons "CC" "must-not-run")))
+    (check-cache-env self root shared "with empty ALIEN_CC" (list (cons "ALIEN_CC" "")))))
+
+;; Exercise both cold paths, both artifact locks, failure cleanup, and output-digest recovery.
+(def- integration-test ((self str) (root str) (readelf str)) -> nil (!io !fs !fs-ro !exec !try)
+  (sh/mkdir-p root)
+  (put-file root "ext/ml/alien_ml_rt.c" "legacy source must not be used\n")
+  (check "legacy-only tree is rejected with a missing entry-point diagnostic"
+    (let ((r (rb/build-daemon root nil))) (and (eq (car r) 'err) (s/contains (cdr r) "missing Pure Alien entry point"))))
+  (production-fixtures root)
+  (let* ((daemon (path! (rb/build-daemon root nil))) (so (path! (rb/build-shared root)))
+         (build-dir (sh/path-join root "ext/ml/build")))
+    (check "daemon executes production PagedAttention PTX emission with topic-folder imports"
+      (equal (run! (list daemon)) "A!\n"))
+    (check "daemon and shared outputs are canonical"
+      (and (equal daemon (sh/path-join build-dir "alien-ml-rt")) (equal so (sh/path-join build-dir "libalien_ml_rt.so"))))
+    (inspect-elf readelf so daemon)
+    (call-bridge root so)
+    (check-cache-envs self root nil)
+    (check-cache-envs self root t)
+    (append-file (sh/path-join root "lib/browser/a11y.aln") ";; unrelated edit\n")
+    (check-cache-env self root nil "after unrelated browser edit" nil)
+    (check-cache-env self root t "after unrelated browser edit" nil)
+    (let ((di (ino daemon)) (si (ino so)))
+      (put-file root "ext/ml/alien_ml_rt.c" "ignored legacy edit\n")
+      (path! (rb/build-daemon root nil))
+      (path! (rb/build-shared root))
+      (check "a legacy C edit leaves both cached artifacts in place"
+        (and (equal di (ino daemon)) (equal si (ino so)))))
+    (check-symlink-dir root build-dir)
+    (check-lib-edit root daemon)
+    (let ((hook (sh/path-join root "alien-hook")) (real (fixture-tool "ALIEN_BIN" "alien")))
+      (run! (list "cp" "--" self hook))
+      (put-file root "lib/ptx_mods/build_fixture_lib.aln" (lib-version "C"))
+      (rebuild-race self root daemon "daemon" hook real (sh/path-join root "daemon-witness"))
+      (rebuild-race self root so "shared" hook real (sh/path-join root "shared-witness"))
+      (check "new daemon executes the lib bytes from the contested rebuild" (equal (run! (list daemon)) "C!\n")))
+    (check-rejected-build root daemon)
+    ;; Restore the normal tool stamp before isolating output-digest recovery.
+    (path! (rb/build-shared root))
+    (let ((expected (read-file (cat so ".pure.sha256"))))
+      (write-file so "replaced by another build")
+      (check "stale stamp cannot hide an overwritten artifact"
+        (and (equal (path! (rb/build-shared root)) so)
+             (s/contains (run! (list readelf "-d" so)) "NODELETE")
+             (equal (read-file (cat so ".pure.sha256"))
+                    (cat (sub expected 0 65) (s/bytes-to-hex (sha256 (read-file so))) "\n")))))
+    (check "no staging paths remain after success or failure"
+      (equal (s/sort-strings (sys-readdir build-dir))
+        (list "alien-ml-rt" "alien-ml-rt.pure.lock" "alien-ml-rt.pure.sha256"
+              "libalien_ml_rt.so" "libalien_ml_rt.so.pure.lock" "libalien_ml_rt.so.pure.sha256")))))
+
+;; Build from a relative repo root and separately through the explicit daemon-output form.
+(def- dash-worker ((explicit bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((daemon (path! (rb/build-daemon (if explicit "-dash-out/daemon" "-dash") nil))))
+    (if (not explicit) (path! (rb/build-shared "-dash")) nil)
+    (print (run! (list (cat "./" daemon))))
+    0))
+
+;; A leading dash must reach neither compiler as an option, even after constructing staging paths.
+(def- check-dash-paths ((self str) (tmp str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp "-dash"))
+         (env (list (cons "ALIEN_BIN" (fixture-tool "ALIEN_BIN" "alien"))
+                    (cons "ALIEN_COMPILER" (fixture-tool "ALIEN_COMPILER" "alien-compiler"))))
+         (cmd (list self "--call" "main" "--" "--dash")))
+    (build-fixtures root)
+    (let ((r (sh/exec-in-dir tmp env cmd "")))
+      (check (cat "relative -dash repo root builds daemon and DSO: " (s/trim (at r 2)))
+        (and (fx= (at r 0) 0) (equal (at r 1) "A!\n\n")
+             (sh/file-p (sh/path-join root "ext/ml/build/libalien_ml_rt.so")))))
+    (let ((r (sh/exec-in-dir root env (append cmd (list "explicit")) "")))
+      (check (cat "explicit relative -dash-out daemon output builds: " (s/trim (at r 2)))
+        (and (fx= (at r 0) 0) (equal (at r 1) "A!\n\n")
+             (sh/exec-p (sh/path-join root "-dash-out/daemon")))))))
+
+;; Find the value of a linker option that takes its argument in the next argv entry.
+(def- linker-arg ((args (list str)) (flag str)) -> (? str)
+  (cond ((null args) nil) ((equal (car args) flag) (cadr args)) (t (linker-arg (cdr args) flag))))
+
+;; Drop the requested pinning flag without changing any other linker arguments.
+(def- unpin-args ((args (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null args) (reverse acc))
+    ((and (equal (car args) "-z") (equal (cadr args) "nodelete")) (unpin-args (cddr args) acc))
+    (t (unpin-args (cdr args) (cons (car args) acc)))))
+
+;; Invoked as ld through the native driver's COMPILER_PATH. Keep a separate witness from the real linker.
+(def- fault-linker ((args (list str))) -> i64 (!exec !fs !fs-ro)
+  (let ((script (linker-arg args "--version-script")) (output (linker-arg args "-o"))
+        (ld (sh/getenv-or "RT_BUILD_TEST_LD" "")) (fault (sh/getenv-or "RT_BUILD_TEST_FAULT" "")))
+    (if (and (stringp script) (stringp output))
+      (progn
+        (let ((original (read-file script)))
+          (cond
+            ((equal fault "leak")
+             (write-file script (s/replace-all original "local: *;" "alien_ml_internal_fixture; local: *;")))
+            ((equal fault "missing")
+             (write-file script (s/replace-all (s/replace-all original "alien_ml_bridge_dispose; " "")
+                                   "rt_dw_uhm_ref; " "")))
+            (t nil)))
+        (run! (cons ld (if (equal fault "unpin") (unpin-args args nil) args)))
+        (write-file (sh/getenv-or "RT_BUILD_TEST_WITNESS" "") (read-file output)))
+      (run! (cons ld args)))
+    0))
+
+;; Let the parent assert the public builder's result and its distinct audit diagnostic.
+(def- fault-worker ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((r (rb/build-shared root)))
+    (print (cat (str (car r)) ": " (cdr r)))
+    0))
+
+;; Omit exactly the two names masked by the missing-exports linker fault.
+(def- without-missing ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc
+    (let ((name (car names)))
+      (without-missing (cdr names)
+        (if (or (equal name "alien_ml_bridge_dispose") (equal name "rt_dw_uhm_ref")) acc (cons name acc))))))
+
+;; A successful native link must produce exactly the requested fault, and no cache or staging entry may survive.
+(def- check-link-fault ((self str) (tmp str) (readelf str) (ld str) (fault str)) -> nil (!io !fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp fault)) (ld-dir (sh/path-join tmp "linker"))
+         (witness (sh/path-join root "witness.so"))
+         (env (list (cons "COMPILER_PATH" ld-dir) (cons "RT_BUILD_TEST_LD" ld)
+                    (cons "RT_BUILD_TEST_FAULT" fault) (cons "RT_BUILD_TEST_WITNESS" witness))))
+    (build-fixtures root)
+    (let* ((r (sh/exec-env env (list self "--call" "main" "--" "--link-fault" root) ""))
+           (why (cond
+                  ((equal fault "leak") "unexpected defined dynamic symbol: alien_ml_internal_fixture")
+                  ((equal fault "missing") "missing required exports: alien_ml_bridge_dispose, rt_dw_uhm_ref")
+                  (t "missing NODELETE in FLAGS_1")))
+           (names (cond
+                    ((equal fault "leak") (cons "alien_ml_internal_fixture" (abi-names)))
+                    ((equal fault "missing") (without-missing (abi-names) nil))
+                    (t (abi-names)))))
+      (check (cat fault ": native linker produced the intended faulty shared object")
+        (and (sh/file-p witness)
+             (equal (not (equal fault "unpin")) (s/contains (run! (list readelf "-d" witness)) "NODELETE"))
+             (equal (defined-symbols (s/split-lines (run! (list readelf "--wide" "--dyn-syms" witness))) nil)
+               (s/sort-strings names))))
+      (check (cat fault ": builder refused the linked output: " (s/trim (cat (at r 1) (at r 2))))
+        (and (fx= (at r 0) 0) (equal (at r 1) (cat "err: runtime build: shared ELF audit: " why "\n"))))
+      (check (cat fault ": neither shared library nor cache stamp nor staging directory was left behind")
+        (equal (sys-readdir (sh/path-join root "ext/ml/build")) (list "libalien_ml_rt.so.pure.lock"))))))
+
+;; Redirect only the fault-injection child links, leaving normal builds on the installed driver and linker.
+(def- link-fault-tests ((self str) (tmp str) (readelf str) (ld str)) -> nil (!io !fs !fs-ro !exec)
+  (let ((dir (sh/path-join tmp "linker")))
+    (sh/mkdir-p dir)
+    (run! (list "ln" "-s" "--" (sh/realpath self) (sh/path-join dir "ld")))
+    (check-link-fault self tmp readelf ld "unpin")
+    (check-link-fault self tmp readelf ld "leak")
+    (check-link-fault self tmp readelf ld "missing")))
+
+;; Start with ALIEN_CC unset so the integration tests exercise the default, real C driver.
+(def- run-integration ((self str) (tmp str) (readelf str) (ld str)) -> nil (!io !exec)
+  (let ((r (sh/exec-cmd (list "/usr/bin/env" "-u" "ALIEN_CC" self "--call" "main" "--" "--integration" tmp readelf ld) "")))
+    (print (s/trim (at r 1)))
+    (if (fx= (at r 0) 0) nil (error (at r 2)))))
+
+;; Respect the runner's platform/tool skips; normal execution always runs the fingerprint checks.
+(def- test-main ((self str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "p3_ml_rt" (lambda ((tmp str))
+    (fingerprint-test self tmp)
+    (let* ((uname (sh/which "uname")) (host (if (stringp uname) (s/trim (run! (list uname "-sm"))) ""))
+           (cc (sh/which "cc")) (readelf (sh/which "readelf")) (ld (sh/which "ld")) (objcopy (sh/which "objcopy")))
+      (cond
+        ((not (or (equal host "Linux x86_64") (equal host "Linux aarch64")))
+         (print "[SKIP] build integration: requires x86-64 or AArch64 Linux"))
+        ((not (stringp cc)) (print "[SKIP] build integration: cc not found"))
+        ((null (sh/which "strip")) (print "[SKIP] build integration: strip not found"))
+        ((not (stringp readelf)) (print "[SKIP] build integration: readelf not found"))
+        ((not (stringp ld)) (print "[SKIP] build integration: ld not found"))
+        ((not (stringp objcopy)) (print "[SKIP] build integration: objcopy not found"))
+        (t (run-integration self tmp readelf ld)
+           (print "[PASS] P3_RUNTIME_BUILD_HOOK"))))
+    0)))
+
+;; Find worker arguments after the separator in both C-main and standalone native runs.
+(def- worker-args ((argv (list str))) -> (list str)
+  (cond ((null argv) nil) ((equal (car argv) "--") (cdr argv)) (t (worker-args (cdr argv)))))
+
+;; Re-enter the test binary as an independent worker when the parent asks.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((argv (sys-argv)) (args (worker-args (cdr argv))))
+    (cond
+      ((equal (sh/basename (car argv)) "ld") (fault-linker (cdr argv)))
+      ((equal (sh/basename (car argv)) "alien-hook") (slow-compiler (cdr argv)))
+      ((equal (car args) "--cache") (cache-probe (nth 1 args) (equal (nth 2 args) "shared")))
+      ((equal (car args) "--integration")
+       (let ((tmp (nth 1 args)) (readelf (nth 2 args)))
+         (integration-test (car argv) (sh/path-join tmp "checkout") readelf)
+         (check-dash-paths (car argv) tmp)
+         (link-fault-tests (car argv) tmp readelf (nth 3 args))
+         0))
+      ((equal (car args) "--key") (print (key (cadr args))) 0)
+      ((equal (car args) "--dash") (dash-worker (equal (cadr args) "explicit")))
+      ((equal (car args) "--worker") (worker (nth 1 args) (equal (nth 2 args) "shared")))
+      ((equal (car args) "--link-fault") (fault-worker (nth 1 args)))
+      (t (test-main (car argv))))))

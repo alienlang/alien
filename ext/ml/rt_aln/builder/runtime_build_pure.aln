@@ -1,0 +1,452 @@
+;;; Linux build hook for the Pure Alien ML daemon and ABI bridge.
+;;; The Phase 1 entry points must be present; there is no legacy fallback.
+;;; The repository, its stdlib, and the installed native link tools are trusted.
+
+(module builder.runtime_build_pure
+  (import binfmt_wire :as w)
+  (import elf :as elf)
+  (import result :as r)
+  (import sh :as sh)
+  (import str :as s)
+  (export build-daemon build-shared build-fingerprint)
+
+  (type BuildResult (pair sym str))
+  (type Toolchain (tuple str str))
+  (type NativeTools (tuple str str str str))
+
+  ;; Both native and Typed Alien-S modules can affect a build.
+  (def- alien-source-p ((name str)) -> bool
+    (or (s/ends-with name ".aln") (s/ends-with name ".als")))
+
+  ;; The legacy leaf exclusion applies to the runtime and emitters, not the stdlib.
+  (def- source-p ((name str) (scope sym)) -> bool
+    (if (eq scope 'lib) (alien-source-p name)
+      (and (alien-source-p name)
+           (not (or (s/ends-with name "_leaves.aln") (s/ends-with name "_leaves.als")))
+           (or (not (eq scope 'kernels))
+               (and (s/starts-with name "emit_") (s/ends-with name ".aln"))))))
+
+  ;; Stage top-level lib/ sources, TOPIC-FOLDERS, and the package/topic folders imported by rt_aln and the emitters.
+  ;; This does not cover every import of all flat stdlib modules; add folders here as staged imports grow.
+  (def- lib-entry-p ((name str)) -> bool
+    (or (alien-source-p name) (equal name "TOPIC-FOLDERS")
+        (member name '("ml" "gpu" "devtools" "acr_mods" "acr_tls_mods" "acr_web_mods"
+                       "algorithms_mods" "audit_mods" "binary_mods" "net_mods" "pki_mods"
+                       "ptx_mods" "secret_mods" "time_mods"))))
+
+  ;; Read entry metadata without following symlinks.
+  (def- mode-kind ((path str)) -> i64 !fs-ro
+    (let ((st (sys-lstat path))) (if (null st) 0 (fxand (nth 2 st) 61440))))
+
+  ;; Walk only real directories using a worklist; an unreadable directory or nonregular input is an error.
+  (def- walk ((root str) (todo (list str)) (scope sym) (acc (list str))) -> (list str) !fs-ro
+    (if (null todo) acc
+      (let* ((rel (car todo)) (path (sh/path-join root rel)) (kind (mode-kind path)))
+        (cond
+          ((equal rel "lib/TOPIC-FOLDERS")
+           (if (fx= kind 32768) (walk root (cdr todo) scope (cons rel acc))
+             (error (cat "runtime build: nonregular topic folder marker " path))))
+          ((fx= kind 16384)
+           (let ((entries (sys-readdir-result path)))
+             (if (integerp entries) (error (cat "runtime build: cannot list " path))
+               (walk root (queue-entries rel entries (cdr todo) (equal rel "lib")) scope acc))))
+          ((not (source-p (sh/basename rel) scope)) (walk root (cdr todo) scope acc))
+          ((fx= kind 32768) (walk root (cdr todo) scope (cons rel acc)))
+          (t (error (cat "runtime build: nonregular source " path)))))))
+
+  ;; Add one directory's children ahead of the remaining work without copying that worklist.
+  (def- queue-entries ((rel str) (entries (list str)) (todo (list str)) (lib-root bool)) -> (list str)
+    (if (null entries) todo
+      (queue-entries rel (cdr entries)
+        (if (or (not lib-root) (lib-entry-p (car entries))) (cons (sh/path-join rel (car entries)) todo) todo)
+        lib-root)))
+
+  ;; Root-relative names are globally sorted, independently of order on disk or checkout location.
+  (def- inputs ((root str)) -> (list str) !fs-ro
+    (let ((runtime "ext/ml/rt_aln") (kernels "ext/ml/kernels") (lib "lib"))
+      (if (not (and (fx= (mode-kind (sh/path-join root runtime)) 16384)
+                    (fx= (mode-kind (sh/path-join root kernels)) 16384)
+                    (fx= (mode-kind (sh/path-join root lib)) 16384)))
+        (error "runtime build: expected ext/ml/rt_aln, ext/ml/kernels and lib directories")
+        (s/sort-strings (walk root (list lib) 'lib (walk root (list kernels) 'kernels
+                          (walk root (list runtime) 'runtime nil)))))))
+
+  ;; Hash file bytes, not paths, mtimes, or version strings, for both compiler components and artifacts.
+  (def- digest ((path str)) -> str !fs-ro
+    (s/bytes-to-hex (sha256 (read-file path))))
+
+  ;; Frame the path by byte length so arbitrary filenames cannot alias manifest records.
+  (def- manifest-entry ((rel str) (hash str)) -> str
+    (cat (str (len rel)) ":" rel ":" hash "\n"))
+
+  ;; Visit and hash exactly the same bytes so a snapshot can be checked against the original key.
+  (def- (manifest !e) ((root str) (files (list str)) (visit (fn (str str) bool !e)) (acc (list str)))
+    -> (list str) (!fs-ro !e)
+    (if (null files) (reverse acc)
+      (let* ((rel (car files)) (src (sh/path-join root rel)))
+        (if (not (fx= (mode-kind src) 32768)) (error (cat "runtime build: source disappeared or changed type: " src))
+          (let* ((bytes (read-file src)) (hash (s/bytes-to-hex (sha256 bytes))))
+            (visit rel bytes)
+            (manifest root (cdr files) visit (cons (manifest-entry rel hash) acc)))))))
+
+  ;; Stage approved sources only. Neither legacy files nor their modules exist in the staged roots.
+  (def- stage-file ((stage str) (rel str) (bytes str)) -> bool !fs
+    (let ((out (sh/path-join stage rel)))
+      (if (sh/mkdir-p (sh/dirname out)) (progn (write-file out bytes) t)
+        (error (cat "runtime build: cannot stage " rel)))))
+
+  ;; Stamp codegen and native link settings. PATH and ALIEN_CC only select tools, whose bytes are stamped separately.
+  ;; CC is not used by this recipe.
+  (def- build-env-names () -> (list str)
+    '("ALIEN_A64_LSE" "COMPILER_PATH" "GCC_EXEC_PREFIX" "LIBRARY_PATH"
+      "LD_LIBRARY_PATH" "LD_PRELOAD" "LD_RUN_PATH" "LDEMULATION" "GNUTARGET" "SOURCE_DATE_EPOCH"))
+
+  ;; Distinguish unset from empty and hash values before framing so newlines cannot alias records.
+  (def- env-records ((names (list str)) (env (map str str)) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc)
+      (let* ((name (car names)) (value (get env name)))
+        (env-records (cdr names) env (cons (manifest-entry name
+          (if (stringp value) (s/bytes-to-hex (sha256 value)) "unset")) acc)))))
+
+  ;; Hash the large backend in parallel with source I/O, without trusting file metadata as a digest.
+  (def- start-compiler-digest ((compiler str)) -> (future str) !fs-ro
+    (let ((bytes (read-file compiler))) (future (sha256 bytes))))
+
+  ;; Version the recipe and stamp the compiler inputs shared by the public and on-disk keys.
+  (def- compiler-stamp ((tools Toolchain) (backend str) (env (map str str))) -> str !fs-ro
+    (cat "runtime-build-v3\n" (digest (at tools 0)) "\n" (s/bytes-to-hex backend) "\n"
+         (string-join (env-records (build-env-names) env nil) "")))
+
+  ;; Include the selected native tools, artifact kind and target in the publication key.
+  (def- build-stamp ((tools Toolchain) (backend str) (env (map str str)) (native NativeTools) (shared bool)) -> str !fs-ro
+    (let ((objcopy (at native 3)))
+      (cat (compiler-stamp tools backend env) (if shared "shared\n" "daemon\n") (at native 2) "\n"
+           (digest (at native 0)) "\n" (digest (at native 1)) "\n"
+           (if shared (cat (digest objcopy) "\n") ""))))
+
+  ;; Combine the compiler stamp with a canonical source manifest.
+  (def- fingerprint ((stamp str) (entries (list str))) -> str
+    (s/bytes-to-hex (sha256 (cat stamp (string-join entries "")))))
+
+  ;; Hash eligible runtime and library sources, kernel emitters, and the supplied Alien tools plus build settings.
+  (def build-fingerprint ((root str) (alien str) (compiler str)) -> str (!fs-ro !exec)
+    (let* ((backend (start-compiler-digest compiler))
+           (env (sh/getenv-many (build-env-names)))
+           (entries (manifest root (inputs root) (lambda (_rel _bytes) t) nil)))
+      (fingerprint (compiler-stamp (vec alien compiler) (force backend) env) entries)))
+
+  ;; Resolve the selected executable once so the invocation and stamp use the same file.
+  (def- executable ((path (? str))) -> (? str) (!fs-ro !exec)
+    (if (and (sh/file-p path) (sh/exec-p path)) (sh/realpath path) nil))
+
+  ;; Honor explicit toolchain overrides; otherwise use the checkout, local build, or PATH.
+  (def- select-tool ((override str) (name str) (dirs (list str))) -> (? str) (!fs-ro !exec)
+    (cond
+      ((not (equal override "")) (executable override))
+      ((null dirs) (executable (sh/which name)))
+      (t (or (executable (sh/path-join (car dirs) name)) (select-tool "" name (cdr dirs))))))
+
+  ;; Pass the backend explicitly so the CLI cannot discover an unstamped compiler.
+  (def- toolchain ((root str) (env (map str str))) -> Toolchain (!fs-ro !exec)
+    (let* ((dirs (list (sh/path-join root "build") "build"))
+           (alien (select-tool (get-or env "ALIEN_BIN" "") "alien" dirs))
+           (compiler (if (stringp alien)
+                       (select-tool (get-or env "ALIEN_COMPILER" "") "alien-compiler" (cons (sh/dirname alien) dirs)) nil)))
+      (if (and (stringp alien) (stringp compiler)) (vec alien compiler)
+        (error "runtime build: install alien and alien-compiler or set ALIEN_BIN and ALIEN_COMPILER"))))
+
+  ;; Preserve tool diagnostics without running a shell command string.
+  (def- run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "runtime build: " what ": " (at r 2) (at r 1))))))
+
+  ;; The publication recipe produces native ELF only; do not silently emit a foreign binary.
+  (def- host-target () -> str (!exec !fs-ro)
+    (let ((uname (require-tool "uname")))
+      (match (s/trim (run! "uname" (list uname "-sm")))
+        ("Linux x86_64" "x86-64-linux")
+        ("Linux aarch64" "aarch64-linux")
+        (_ (error "runtime build: requires x86-64 or AArch64 Linux")))))
+
+  ;; For fixed tool basenames, probe the same system directories as sh/which without spawning a shell.
+  (def- system-tool ((name str) (dirs (list str))) -> (? str) !fs-ro
+    (if (null dirs) nil
+      (let ((path (sh/path-join (car dirs) name)))
+        (if (and (sh/file-p path) (sys-eaccess-x path)) path (system-tool name (cdr dirs))))))
+
+  ;; Fail before compilation if a required native tool is missing.
+  (def- require-tool ((name str)) -> str (!fs-ro !exec)
+    (let ((tool (or (system-tool name '("/usr/bin" "/bin" "/usr/local/bin")) (sh/which name))))
+      (if (stringp tool) tool (error (cat "runtime build: " name " not found")))))
+
+  ;; Select a native driver by name or path, with an empty override treated like no override.
+  (def- native-tools ((override str) (shared bool)) -> NativeTools (!fs-ro !exec)
+    (let ((driver (cond ((equal override "") (require-tool "cc"))
+                        ((s/contains override "/") (absolute-path override))
+                        (t (sh/which override)))))
+      (if (and (stringp driver) (sh/file-p driver) (sys-eaccess-x driver))
+        (vec driver (require-tool "strip") (host-target) (if shared (require-tool "objcopy") ""))
+        (error (cat "runtime build: not an executable C driver: " override)))))
+
+  ;; These public artifact names are independent of staging paths and never reuse legacy sidecars.
+  (def- artifact-name ((shared bool)) -> str (if shared "libalien_ml_rt.so" "alien-ml-rt"))
+
+  ;; Match the Phase 1 wire and ABI bridge entry-point layout.
+  (def- entry-file ((shared bool)) -> str
+    (if shared "ext/ml/rt_aln/bridge/libalien_ml_rt_exports.aln" "ext/ml/rt_aln/wire/cli_entry.aln"))
+
+  ;; Include ancestors of staged modules: both unqualified and dotted imports can start there.
+  (def- add-import-dir ((dir str) (dirs (map str bool))) -> (map str bool)
+    (if (or (equal dir "ext/ml/kernels") (equal dir "ext/ml/rt_aln") (has dirs dir)) dirs
+      (add-import-dir (sh/dirname dir) (put dirs dir t))))
+
+  ;; Only staged ML inputs participate in the nested import roots. The stdlib has its own qualified layout.
+  (def- nested-import-dirs ((files (list str)) (dirs (map str bool))) -> (list str)
+    (if (null files) (s/sort-strings (map-keys dirs))
+      (let ((file (car files)))
+        (nested-import-dirs (cdr files)
+          (if (or (s/starts-with file "ext/ml/kernels/") (s/starts-with file "ext/ml/rt_aln/"))
+            (add-import-dir (sh/dirname file) dirs) dirs)))))
+
+  ;; Build --lib-dir pairs in lookup order, keeping top-level roots ahead of nested ones.
+  (def- import-flags ((stage str) (dirs (list str)) (acc (list str))) -> (list str)
+    (if (null dirs) (reverse acc)
+      (import-flags stage (cdr dirs) (cons (sh/path-join stage (car dirs)) (cons "--lib-dir" acc)))))
+
+  ;; Compile hosted objects from the snapshot and link only the runtime's system dependencies.
+  (def- compile! ((stage str) (files (list str)) (tools Toolchain) (native NativeTools) (shared bool) (tmp str)) -> str (!fs !fs-ro !exec)
+    (let* ((cc (at native 0))
+           (common (list (at tools 0) "--compiler" (at tools 1) "-Os" "--target" (at native 2)))
+           (dirs (append '("lib" "ext/ml/rt_aln" "ext/ml/kernels") (nested-import-dirs files (map))))
+           (base (append common (list "--caps" "all" "--no-stdlib-cache" "--no-macro-cache"
+                           "--file" (sh/path-join stage (entry-file shared))) (import-flags stage dirs nil)))
+           (obj (sh/path-join stage "runtime.o")))
+      (run! "compile" (append base (if shared (list "--lib" "--strict-c-abi") nil) (list "--out-obj" obj)))
+      (if shared (progn (rename-dw-exports! (at native 3) stage obj) (link-shared! cc common stage obj tmp))
+        (run! "link daemon" (list cc obj "-o" tmp "-pthread" "-ldl" "-lm")))
+      (run! "strip" (list (at native 1) "--strip-unneeded" "--" tmp))))
+
+  ;; The bridge uses alien_ml_dw_* because the compiler reserves the rt_ prefix. The public ABI keeps its old names.
+  (def- dw-export-suffixes () -> (list str)
+    '("dense_ref" "hash_ref" "source_fd_open" "source_file_open" "source_mem_open" "stream_acquire_gpu_batch"
+      "stream_create" "stream_destroy" "stream_release_gpu_batch" "stream_start" "uhm_ref"))
+
+  ;; Derive the ELF allowlist and objcopy map from the same DW names.
+  (def- dw-export-rows ((xs (list str)) (mapping bool) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let* ((x (car xs)) (name (cat "rt_dw_" x)))
+        (dw-export-rows (cdr xs) mapping (cons (if mapping (cat "alien_ml_dw_" x " " name "\n") name) acc)))))
+
+  ;; Rename the object symbols before linking, so both definitions and relocations keep the same target.
+  (def- rename-dw-exports! ((objcopy str) (stage str) (obj str)) -> str (!fs !exec)
+    (let ((renames (sh/path-join stage "dw-exports.map")))
+      (write-file renames (string-join (dw-export-rows (dw-export-suffixes) t nil) ""))
+      (run! "rename DW ABI exports" (list objcopy "--redefine-syms" renames obj))))
+
+  ;; The shared artifact must provide the full runtime C ABI and the Pure Alien disposal entry point.
+  (def- shared-exports () -> (list str)
+    (append '("alien_ml_bridge_dispose"
+      "alien_ml_ctx_pool_stats" "alien_ml_ctx_set_pool_cap_mb" "alien_ml_ctx_trim_pool"
+      "alien_ml_dlpack_abi_version" "alien_ml_dlpack_from_dlpack" "alien_ml_dlpack_get_stream"
+      "alien_ml_dlpack_load_ptx" "alien_ml_dlpack_plan_patch_stats" "alien_ml_dlpack_plan_run_ptrs"
+      "alien_ml_dlpack_plan_stats" "alien_ml_dlpack_rebind_cuda" "alien_ml_dlpack_set_stream"
+      "alien_ml_dlpack_wrap_cuda" "alien_ml_ffi_abi_version" "alien_ml_ffi_adam_clippy_step"
+      "alien_ml_ffi_adam_clippy_v3_step" "alien_ml_ffi_cgraph_begin" "alien_ml_ffi_cgraph_end"
+      "alien_ml_ffi_cgraph_free" "alien_ml_ffi_cgraph_launch_ex" "alien_ml_ffi_cgraph_launch_fast"
+      "alien_ml_ffi_create" "alien_ml_ffi_cuda_sync" "alien_ml_ffi_destroy" "alien_ml_ffi_dlpack_export"
+      "alien_ml_ffi_dlpack_stats" "alien_ml_ffi_download" "alien_ml_ffi_download_async"
+      "alien_ml_ffi_download_f32" "alien_ml_ffi_download_f32_as_f64" "alien_ml_ffi_download_multi"
+      "alien_ml_ffi_dw_close" "alien_ml_ffi_dw_next_batch" "alien_ml_ffi_dw_open" "alien_ml_ffi_exec_cmd"
+      "alien_ml_ffi_ext_multi" "alien_ml_ffi_fp8_lt_gemm_ex" "alien_ml_ffi_fp8_lt_prepare" "alien_ml_ffi_free"
+      "alien_ml_ffi_gpu_create" "alien_ml_ffi_gpu_is_cuda" "alien_ml_ffi_last_error" "alien_ml_ffi_live_state"
+      "alien_ml_ffi_nccl_alltoall" "alien_ml_ffi_nccl_alltoallv" "alien_ml_ffi_nccl_comm_sync"
+      "alien_ml_ffi_nccl_comm_wait" "alien_ml_ffi_paged_attn_step" "alien_ml_ffi_pinned_alloc"
+      "alien_ml_ffi_pinned_free" "alien_ml_ffi_plan_run" "alien_ml_ffi_plan_run_handles"
+      "alien_ml_ffi_plan_run_repeat" "alien_ml_ffi_plan_sync_io" "alien_ml_ffi_qgemm_step"
+      "alien_ml_ffi_quant_matmul" "alien_ml_ffi_rowwise_adagrad_step" "alien_ml_ffi_rpc"
+      "alien_ml_ffi_scratch_cas" "alien_ml_ffi_session_id" "alien_ml_ffi_shampoo_create"
+      "alien_ml_ffi_shampoo_destroy" "alien_ml_ffi_shampoo_step" "alien_ml_ffi_stats" "alien_ml_ffi_swish_ln_bwd"
+      "alien_ml_ffi_swish_ln_fwd" "alien_ml_ffi_swish_ln_prepare" "alien_ml_ffi_tensor_ptr"
+      "alien_ml_ffi_tensor_view" "alien_ml_ffi_upload" "alien_ml_ffi_upload_async" "alien_ml_ffi_upload_direct"
+      "alien_ml_ffi_upload_f32" "alien_ml_ffi_upload_f32_from_f64" "alien_ml_ffi_upload_multi"
+      "alien_ml_ffi_upload_multi_into" "alien_ml_ffi_wgmma_grouped_gemm" "alien_ml_ffi_wgmma_jagged_attn_fwd"
+      "alien_ml_ffi_wgmma_prepare" "alien_ml_ffi_write" "alien_ml_test_shampoo_reg_stats")
+      (dw-export-rows (dw-export-suffixes) nil nil)))
+
+  ;; Link the optional Phase 1 Typed Alien-S bridge storage into the DSO with a closed export surface.
+  (def- link-shared! ((cc str) (common (list str)) (stage str) (obj str) (tmp str)) -> str (!fs !fs-ro !exec)
+    (let* ((storage (sh/path-join stage "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"))
+           (storage-o (sh/path-join stage "bridge-storage.o"))
+           (extra (if (sh/file-p storage)
+                    (progn (run! "compile bridge storage" (append common (list "--alien-s" "--allow-static-mut" "--hidden"
+                             "--out-obj" storage-o "--file" storage))) (list storage-o)) nil))
+           (exports (sh/path-join stage "exports.map")))
+      (write-file exports (cat "{ global: " (string-join (shared-exports) "; ") "; local: *; };\n"))
+      (run! "link shared library"
+        (append (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" "-Wl,-soname,libalien_ml_rt.so"
+                      "-Wl,--undefined-version" "-Xlinker" "--version-script" "-Xlinker" exports obj)
+                extra (list "-o" tmp "-pthread" "-ldl" "-lm")))))
+
+  ;; Find the one PT_DYNAMIC segment; no segment or ambiguous segments cannot prove pinning.
+  (def- dynamic-segment ((ps (vec elf/ElfPhdr)) (i i64) (found (? elf/ElfPhdr))) -> (? elf/ElfPhdr)
+    (cond
+      ((fx>= i (len ps)) found)
+      ((not (fx= (elf/elfphdr-type (at ps i)) 2)) (dynamic-segment ps (fx+ i 1) found))
+      ((null found) (dynamic-segment ps (fx+ i 1) (at ps i)))
+      (t nil)))
+
+  ;; Require a terminated dynamic table with one DT_FLAGS_1 entry carrying DF_1_NODELETE (0x8).
+  (def- nodelete-p ((bytes str) (off i64) (end i64) (seen bool)) -> bool
+    (and (w/fits? off 16 end)
+         (let ((tag (w/u64-at bytes off nil)))
+           (cond
+             ((= tag 0) seen)
+             ((= tag 1879048187)
+              (and (not seen) (fx= (fxand (w/u32-at bytes (fx+ off 8) nil) 8) 8)
+                   (nodelete-p bytes (fx+ off 16) end t)))
+             (t (nodelete-p bytes (fx+ off 16) end seen))))))
+
+  ;; Use the loadable bytes, not an ELF section header that the dynamic loader ignores.
+  (def- pinned-p ((bytes str) (ps (vec elf/ElfPhdr))) -> bool
+    (let ((p (dynamic-segment ps 0 nil)))
+      (and (not (null p))
+           (let* ((va (elf/elfphdr-vaddr p)) (off (elf/elfphdr-offset p)) (n (elf/elfphdr-filesz p)))
+             (and (fx>= n 16) (w/fits? off n (len bytes))
+                  (fx= off (elf/elf-vaddr-to-offset ps va))
+                  (fx= (fx- (fx+ off n) 1) (elf/elf-vaddr-to-offset ps (+ va (fx- n 1))))
+                  (nodelete-p bytes off (fx+ off n) nil))))))
+
+  ;; Index the small ABI manifest once before walking the dynamic symbol tables.
+  (def- export-map ((names (list str)) (allowed (map str bool))) -> (map str bool)
+    (if (null names) allowed (export-map (cdr names) (put allowed (car names) t))))
+
+  ;; List all missing names in ABI order; a hidden, local or undefined symbol does not satisfy the ABI.
+  (def- missing-exports ((required (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null required) (reverse acc)
+      (missing-exports (cdr required) seen (if (has seen (car required)) acc (cons (car required) acc)))))
+
+  ;; Reject extras, and check completeness when walking the table used by the loader.
+  (def- export-error ((syms (vec elf/ElfSym)) (allowed (map str bool)) (required (list str))
+                     (i i64) (seen (map str bool))) -> (? str)
+    (if (fx>= i (len syms))
+      (let ((missing (missing-exports required seen nil)))
+        (if (null missing) nil (cat "missing required exports: " (string-join missing ", "))))
+      (let* ((sym (at syms i)) (name (elf/elfsym-name sym))
+             (vis (fxand (elf/elfsym-other sym) 3)))
+        (cond
+          ((fx= (elf/elfsym-shndx sym) 0) (export-error syms allowed required (fx+ i 1) seen))
+          ((not (has allowed name)) (cat "unexpected defined dynamic symbol: " name))
+          (t (export-error syms allowed required (fx+ i 1)
+               (if (and required (not (fx= (elf/elfsym-bind sym) 0)) (or (fx= vis 0) (fx= vis 3)))
+                 (put seen name t) seen)))))))
+
+  ;; Audit the final stripped DSO bytes, including the symbol table the loader will actually use.
+  (def- shared-elf-error ((bytes str)) -> (? str)
+    (match (elf/elf-parse bytes)
+      ((r/Err e) e)
+      ((r/Ok f)
+       (let ((h (elf/elffile-ehdr f)))
+         (cond
+           ((not (and (fx= (elf/elfehdr-class h) 2) (fx= (elf/elfehdr-data h) 1) (fx= (elf/elfehdr-type h) 3)))
+            "expected a little-endian ELF64 shared library")
+           ((not (pinned-p bytes (elf/elffile-phdrs f))) "missing NODELETE in FLAGS_1")
+           (t (match (elf/elf-loader-dynsym bytes f)
+                ((r/Err e) e)
+                ((r/Ok syms)
+                 (let* ((required (shared-exports)) (allowed (export-map required (map))))
+                   (or (export-error syms allowed required 0 (map))
+                       (export-error (elf/elffile-dynsym f) allowed nil 0 (map))))))))))))
+
+  ;; Reject and unlink a bad staged artifact before any write to the published artifact or its stamp.
+  (def- verify-shared! ((path str)) -> nil (!fs !fs-ro)
+    (let ((why (if (fx= (mode-kind path) 32768) (shared-elf-error (read-file path)) "not a regular file")))
+      (if (null why) nil
+        (progn (sys-unlink path) (error (cat "runtime build: shared ELF audit: " why))))))
+
+  ;; On a hit, verify the output bytes as well as the source stamp; legacy or tampered outputs are misses.
+  (def- stamp-text ((key str) (path str)) -> str !fs-ro (cat key ":" (digest path) "\n"))
+
+  ;; Incomplete pairs left by an interrupted publication never count as cache hits.
+  (def- cached-p ((out str) (stamp str) (key str) (shared bool)) -> bool !fs-ro
+    (and (fx= (mode-kind out) 32768) (or shared (sh/exec-p out)) (fx= (mode-kind stamp) 32768)
+         (let ((saved (read-file stamp)))
+           (and (s/starts-with saved (cat key ":")) (equal saved (stamp-text key out))))))
+
+  ;; Refuse nonregular destinations before replacing either half of an artifact/stamp pair.
+  (def- publishable-p ((path str)) -> bool !fs-ro
+    (let ((kind (mode-kind path))) (or (fx= kind 0) (fx= kind 32768))))
+
+  ;; Publish fully linked, stripped bytes by rename. The stamp is committed last under the same lock.
+  (def- rebuild ((root str) (stage str) (files (list str)) (tools Toolchain) (env (map str str)) (native NativeTools)
+                 (tool-stamp str) (key str) (out str) (stamp str) (shared bool)) -> BuildResult (!fs !fs-ro !exec)
+    (let* ((staged-key (fingerprint tool-stamp (manifest root files (lambda (rel bytes) (stage-file stage rel bytes)) nil)))
+           (tmp (sh/path-join stage (artifact-name shared))) (tmp-stamp (sh/path-join stage "stamp")))
+      (if (not (equal key staged-key)) (error "runtime build: sources changed while staging; retry") nil)
+      (if (not (and (sh/mkdir-p (sh/path-join stage "lib")) (sh/mkdir-p (sh/path-join stage "ext/ml/kernels"))))
+        (error "runtime build: cannot stage import directories") nil)
+      (compile! stage files tools native shared tmp)
+      (if shared (verify-shared! tmp) nil)
+      (if (not (equal tool-stamp (build-stamp tools (sha256 (read-file (at tools 1))) env native shared)))
+        (error "runtime build: toolchain changed during build; retry") nil)
+      (write-file tmp-stamp (stamp-text key tmp))
+      (if (and (sys-rename tmp out) (sys-rename tmp-stamp stamp)) (cons 'ok out)
+        (error (cat "runtime build: cannot publish " out)))))
+
+  ;; Recheck only after taking the lock so waiters reuse the winner's output instead of rebuilding.
+  (def- build-locked ((root str) (out str) (shared bool)) -> BuildResult (!fs !fs-ro !exec !try)
+    (let* ((env (sh/getenv-many (append '("ALIEN_BIN" "ALIEN_COMPILER" "ALIEN_CC") (build-env-names))))
+           (tools (toolchain root env)) (backend (start-compiler-digest (at tools 1)))
+           (native (native-tools (get-or env "ALIEN_CC" "") shared)) (files (inputs root)) (stamp (cat out ".pure.sha256"))
+           (entries (manifest root files (lambda (_rel _bytes) t) nil))
+           (tool-stamp (build-stamp tools (force backend) env native shared)) (key (fingerprint tool-stamp entries)))
+      (cond
+        ((not (and (publishable-p out) (publishable-p stamp)))
+         (cons 'err (cat "runtime build: nonregular output or stamp for " out)))
+        ((cached-p out stamp key shared) (cons 'ok out))
+        (t (sh/with-temp-dir-in (sh/dirname out) ".ml-rt-pure"
+             (lambda ((stage str)) (rebuild root stage files tools env native tool-stamp key out stamp shared)))))))
+
+  ;; Avoid leading-option paths without resolving away a symlink in the output directory chain.
+  (def- absolute-path ((path str)) -> str !fs-ro
+    (if (s/starts-with path "/") path
+      (let ((cwd (sh/cwd)))
+        (if (stringp cwd) (sh/path-join cwd path) (error "runtime build: cannot resolve working directory")))))
+
+  ;; Refuse symlink components before mkdir, opening the lock or consulting the cache.
+  (def- check-output-dir! ((dir str)) -> nil !fs-ro
+    (if (fx= (mode-kind dir) 40960) (error (cat "runtime build: symlinked output directory: " dir))
+      (let ((parent (sh/dirname dir)))
+        (if (equal parent dir) nil (check-output-dir! parent)))))
+
+  ;; Keep a persistent lock inode; closing the CLOEXEC descriptor also releases the lock on crashes.
+  (def- build-absolute ((root str) (out str) (shared bool)) -> BuildResult (!fs !fs-ro !exec !try)
+    (let ((dir (sh/dirname out)))
+      (check-output-dir! dir)
+      (if (not (fx= (mode-kind (sh/path-join root (entry-file shared))) 32768))
+        (error (cat "runtime build: missing Pure Alien entry point: " (entry-file shared))) nil)
+      (if (not (sh/mkdir-p dir)) (error (cat "runtime build: cannot create output directory for " out)) nil)
+      ;; RDWR | CREAT | NOFOLLOW | NONBLOCK | REGONLY, with implicit CLOEXEC.
+      (let ((fd (fd-open (cat out ".pure.lock") 454 384)))
+        (if (fx< fd 0) (error (cat "runtime build: cannot open lock for " out))
+          (unwind-protect
+            (if (fx= (fd-flock fd 2) 0) (build-locked root out shared)
+              (error (cat "runtime build: cannot lock " out)))
+            (fd-close fd))))))
+
+  ;; Keep the caller's path spelling in successful results while tools receive absolute argv paths.
+  (def- build ((root str) (out str) (shared bool)) -> BuildResult (!fs !fs-ro !exec !try)
+    (let ((r (xa-try (lambda () (build-absolute (absolute-path root) (absolute-path out) shared)))))
+      (if (eq (at r 0) 'ok)
+        (let ((result (at r 1))) (if (eq (car result) 'ok) (cons 'ok out) result))
+        (cons 'err (str (at r 1))))))
+
+  ;; Keep the legacy daemon call shape for plain builds, including explicit outputs relative to the checkout.
+  (def build-daemon ((out-or-repo str) (asan-p bool)) -> BuildResult (!fs !fs-ro !exec !try)
+    (cond
+      (asan-p (cons 'no-sanitizer "runtime build: the Pure Alien daemon does not use a C sanitizer build"))
+      ((sh/dir-p out-or-repo) (build out-or-repo (sh/path-join out-or-repo "ext/ml/build/alien-ml-rt") nil))
+      (t (build "." out-or-repo nil))))
+
+  ;; Build or reuse the shared ABI bridge at its canonical legacy-compatible output path.
+  (def build-shared ((repo-root str)) -> BuildResult (!fs !fs-ro !exec !try)
+    (build repo-root (sh/path-join repo-root "ext/ml/build/libalien_ml_rt.so") t)))
