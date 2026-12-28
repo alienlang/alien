@@ -277,14 +277,9 @@
   if(or(== suite 1)(== suite 2))(let((ctx ptr(alloca 112)))($x3 ctx 0 kp 8 np 16 ap 24 alen 32 ip 40 plen 48
   op 56 tagp 64 isdec 72 fl 80 12 88 cep 96 cmode 104 0)($x12(and fl 2)(if(== suite 1)(ret(call
   \"rt_aead_aes128_gcm_hw\"(ptr->i64 ctx)))(ret(call\"rt_aead_aes256_gcm_hw\"(ptr->i64 ctx))))(ret(call
-  \"rt_w1d_aes_gcm_sw\"ctx(if(== suite 1)10 14))))))($x12(and fl 68)(let((ctx ptr(alloca 88)))(call-void
-  \"rt_w1d_cc_ctx_init\"ctx kp np ap alen)(ret(call\"rt_w1d_cc_aead_hw\"ctx ip plen op isdec))))(let((otk
-  ptr(alloca 64))(ok i64 0))(call-void\"rt_w1d_chacha20_block_sw\"kp np 0 otk)($x13 isdec(progn(if(> plen 0)
-  (call-void\"rt_w1d_chacha20_xor_sw\"kp np 1 ip plen op))(call-void\"rt_w1d_poly1305_aead\"otk ap alen op
-  plen tagp)(set! ok 1))(let((tag ptr(alloca 16)))(call-void\"rt_w1d_poly1305_aead\"otk ap alen ip plen(
-  ptr->i64 tag))($x11(==(call\"rt_w1d_aead_tag_eq\"(ptr->i64 tag)tagp)1)(if(> plen 0)(call-void
-  \"rt_w1d_chacha20_xor_sw\"kp np 1 ip plen op))(set! ok 1))(call-void\"rt_w1d_aead_zero_buf\"tag 16)))(
-  call-void\"rt_w1d_aead_zero_buf\"otk 64)(ret ok)))")))
+  \"rt_w1d_aes_gcm_sw\"ctx(if(== suite 1)10 14))))))(let((ctx ptr(alloca 88)))(call-void
+  \"rt_w1d_cc_ctx_init\"ctx kp np ap alen)($x12(and fl 68)(ret(call\"rt_w1d_cc_aead_hw\"ctx ip plen op isdec
+  )))(ret(call\"rt_w1d_cc_aead_sw\"ctx ip plen op tagp isdec))))")))
 
 ;; Raw-pointer QUIC v1 packet seal executor (`rt_w1d_sslot_quic_seal_exec`).
 (def- xa-air-rt-w1d-sslot-quic-seal-exec ()
