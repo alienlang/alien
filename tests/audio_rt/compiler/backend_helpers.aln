@@ -1,7 +1,7 @@
 ;;; Shared profile checks for the audio runtime DSP suites.
 
 (module compiler.backend_helpers
-  (export check-backends emits-c11 check-wasm-and-a64)
+  (export check-backends emits-c11 audits-wasm check-wasm-and-a64)
 
   (import result :as res)
   (import audio_rt.sched :as sc)
@@ -15,9 +15,13 @@
   (def emits-c11 ((p sc/Program)) -> bool
     (match (c11/emit-c11 p) ((res/Ok _) t) (_ nil)))
 
+  ;; Require successful Wasm emission and a clean audit for this mode.
+  (def audits-wasm ((p sc/Program) (mode bool)) -> bool
+    (match (ew/emit-wasm p mode) ((res/Ok b) (null (wa/audit-wasm p mode b))) (_ nil)))
+
   ;; Audit unfused Wasm and require fused AArch64 ELF and macOS Mach-O emission.
   (def check-wasm-and-a64 ((pf sc/Program) (pu sc/Program)) -> bool
-    (and (match (ew/emit-wasm pu nil) ((res/Ok wb) (null (wa/audit-wasm pu nil wb))) (_ nil))
+    (and (audits-wasm pu nil)
          (match (ea/emit-a64-elf pf) ((res/Ok _) t) (_ nil))
          (match (ea/emit-a64-macho pf (om/PLAT-MACOS)) ((res/Ok _) t) (_ nil))))
 

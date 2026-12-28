@@ -12,8 +12,9 @@
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_rnnoise :as nrn)
 (import audio_rt.nodes_rnnoise_weights :as rnw)
-(import audio_rt_ref_helpers :only (lcg lcg-unit f64v region start out-chan))
+(import audio_rt_ref_helpers :only (lcg lcg-unit f64v region start out-chan mono))
 (import audio_rt_test_helpers :only (first-fail fabs))
+(import dsp.sample_helpers :only (ref-tanh ref-logistic))
 
 ;; ---- 1. Tables ----
 
@@ -41,8 +42,6 @@
 
 ;; First number of tensor i.
 (def- place ((i i64)) -> i64 (fx* 4 (car (nth i (rnw/RNNOISE-TENSOR-SLICES)))))
-(def- tanh ((x f64)) -> f64 (cond ((f64> x 18.0) 1.0) ((f64< x -18.0) -1.0) (t (let ((e (mp/exp (f64* 2.0 x)))) (f64/ (f64- e 1.0) (f64+ e 1.0))))))
-(def- logistic ((x f64)) -> f64 (f64+ 0.5 (f64* 0.5 (tanh (f64* 0.5 x)))))
 ;; Sum over j < n of x[j] * w[off + step j].
 (def- dot ((w f64-vec) (off i64) (step i64) (x f64-vec) (j i64) (n i64) (acc f64)) -> f64
   (if (fx>= j n) acc (dot w (fx+ off step) step x (fx+ j 1) n (f64+ acc (f64* (f64-vec-ref x j) (f64-vec-ref w off))))))
@@ -53,10 +52,10 @@
     (dot w (fx+ (gru-wr g) (fx+ (fx* blk (fx* 24 (gru-n g))) r)) 24 h 0 (gru-n g)
       (dot w (fx+ (gru-wi g) (fx+ (fx* blk (fx* 24 (gru-m g))) r)) 24 x 0 (gru-m g) (f64-vec-ref w (fx+ (gru-b g) (fx+ (fx* q (gru-n g)) o)))))))
 (def- reset ((g Gru) (w f64-vec) (x f64-vec) (h f64-vec) (o i64) (out !f64-vec)) -> f64-vec
-  (if (fx>= o (gru-n g)) out (reset g w x h (fx+ o 1) (f64-vec-set out o (f64* (f64-vec-ref h o) (logistic (gate g w 1 x h o)))))))
+  (if (fx>= o (gru-n g)) out (reset g w x h (fx+ o 1) (f64-vec-set out o (f64* (f64-vec-ref h o) (ref-logistic (gate g w 1 x h o)))))))
 (def- mix ((g Gru) (w f64-vec) (x f64-vec) (h f64-vec) (hr f64-vec) (o i64) (out !f64-vec)) -> f64-vec
   (if (fx>= o (gru-n g)) out
-    (let* ((z (logistic (gate g w 0 x h o))) (c0 (gate g w 2 x hr o)) (c (if (f64> c0 0.0) c0 0.0)))
+    (let* ((z (ref-logistic (gate g w 0 x h o))) (c0 (gate g w 2 x hr o)) (c (if (f64> c0 0.0) c0 0.0)))
       (mix g w x h hr (fx+ o 1) (f64-vec-set out o (f64+ (f64* z (f64-vec-ref h o)) (f64* (f64- 1.0 z) c)))))))
 ;; Next state of a layer.
 (def- advance ((g Gru) (w f64-vec) (x f64-vec) (h f64-vec)) -> f64-vec (mix g w x h (reset g w x h 0 (f64-vec-make (gru-n g) 0.0)) 0 (f64-vec-make (gru-n g) 0.0)))
@@ -64,11 +63,11 @@
 (def- join-into ((xs (list f64-vec)) (i i64) (at-out i64) (out !f64-vec)) -> f64-vec
   (cond ((null xs) out) ((fx>= i (f64-vec-len (car xs))) (join-into (cdr xs) 0 at-out out)) (t (join-into xs (fx+ i 1) (fx+ at-out 1) (f64-vec-set out at-out (f64-vec-ref (car xs) i))))))
 (def- dense ((w f64-vec) (x f64-vec) (o i64) (out !f64-vec)) -> f64-vec
-  (if (fx>= o 24) out (dense w x (fx+ o 1) (f64-vec-set out o (tanh (dot w (fx+ (place 0) o) 24 x 0 42 (f64-vec-ref w (fx+ (place 1) o))))))))
+  (if (fx>= o 24) out (dense w x (fx+ o 1) (f64-vec-set out o (ref-tanh (dot w (fx+ (place 0) o) 24 x 0 42 (f64-vec-ref w (fx+ (place 1) o))))))))
 ;; Gain o of 22: the first 20 outputs are stored in rows of 20, the last two as columns behind them.
 (def- gain ((w f64-vec) (h f64-vec) (o i64)) -> f64
   (let ((b (f64-vec-ref w (fx+ (place 11) o))) (p (place 10)))
-    (logistic (if (fx< o 20) (dot w (fx+ p o) 20 h 0 96 b) (dot w (fx+ p (fx+ 1920 (fx* 96 (fx- o 20)))) 1 h 0 96 b)))))
+    (ref-logistic (if (fx< o 20) (dot w (fx+ p o) 20 h 0 96 b) (dot w (fx+ p (fx+ 1920 (fx* 96 (fx- o 20)))) 1 h 0 96 b)))))
 
 ;; State of the reference network: speech, noise and denoise cells and the gains of the frame before.
 (struct Mem (vad f64-vec) (noise f64-vec) (den f64-vec) (last f64-vec))
@@ -85,7 +84,7 @@
 (def- frame ((w f64-vec) (tr f64-vec) (m Mem)) -> (? Mem)
   (let* ((x (slice tr 22 42 0 (f64-vec-make 42 0.0))) (d (dense w x 0 (f64-vec-make 24 0.0)))
          (hv (advance (make-gru 24 24 (place 2) (fx+ (place 2) 1728) (place 3)) w d (mem-vad m)))
-         (vad (logistic (dot w (place 4) 1 hv 0 24 (f64-vec-ref w (place 5)))))
+         (vad (ref-logistic (dot w (place 4) 1 hv 0 24 (f64-vec-ref w (place 5)))))
          (hn (advance (make-gru 90 48 (place 6) (fx+ (place 6) 12960) (place 7)) w (join-into (list d hv x) 0 0 (f64-vec-make 90 0.0)) (mem-noise m)))
          (hd (advance (make-gru 114 96 (place 8) (fx+ (place 8) 32832) (place 9)) w (join-into (list hv hn x) 0 0 (f64-vec-make 114 0.0)) (mem-den m)))
          (g (gains w hd (mem-last m) 0 (f64-vec-make 22 0.0))))
@@ -109,7 +108,7 @@
 
 ;; Generate and process the same seeded 480-frame block in the table and network checks.
 (def- voice-block ((prog sc/Program) (st sc/SchedState) (k i64)) -> sc/SchedOut
-  (sc/sched-process prog st (list (voice k 0 (fx+ 3 k) nil)) 480))
+  (mono prog st (voice k 0 (fx+ 3 k) nil) 480))
 ;; Runs n blocks. The trace of a block comes out during the next one, and its state is the one after it ran.
 (def- run ((prog sc/Program) (st sc/SchedState) (w f64-vec) (k i64) (n i64) (m Mem) (gf f64-vec) (seen i64)) -> bool
   (if (fx>= k n)

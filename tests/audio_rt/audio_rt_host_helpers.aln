@@ -6,10 +6,19 @@
   (export repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool host-alien-target expose-i64-inlines
           compile-driver-object compile-alien-s-obj compile-shim-bridge compile-sanitizer-main probe-sanitizer
           check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type
-          tok-at first-defined-dynsym compile-aa-duplex-leaf)
+          tok-at first-defined-dynsym compile-aa-duplex-leaf fmt-f32-line)
 
   (import sh :as sh)
   (import str :as s)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt_test_helpers :only (hex32))
+
+  ;; Format binary32 words for byte-for-byte comparison against the driver.
+  (def- fmt-words ((xs (list f64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (fmt-words (cdr xs) (cons (hex32 (fe/f32-bits (car xs))) acc))))
+  (def fmt-f32-line ((tag str) (xs (list f64))) -> str
+    (s/join-nonempty (cons tag (fmt-words xs nil)) " "))
 
   ;; Resolve repository root: `$ALIEN_AUDIO_RT_ROOT` when set, else the current directory.
   (def repo-root () -> str (!fs-ro !exec)

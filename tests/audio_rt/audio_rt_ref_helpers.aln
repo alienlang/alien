@@ -7,7 +7,8 @@
   (import audio_rt.check :as ck)
   (import audio_rt.bounds :as bn)
   (export poke poke-ints lcg lcg-below lcg-unit noise-list f64v region start run-block out-chan near-abs memory-safe setp collect played
-    put-all gap at0)
+    put-all gap at0 channel first-sample mono process-trace profile-cases apply-tables
+    repeat-block checked-state start-ok push-groups section-events)
 
   ;; Next state of a 31-bit linear congruential generator, a number below n from a state, and a number in [-1, 1).
   (def lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
@@ -37,11 +38,61 @@
   (def poke-ints ((st sc/SchedState) (name str) (i i64) (xs (list i64))) -> sc/SchedState (poke-vals st name i (vis xs)))
   ;; Fresh state at a sample rate.
   (def start ((p sc/Program) (rate i64)) -> sc/SchedState (cdr (sc/sched-init p (sc/sched-empty p) rate)))
+  ;; A single input channel, with the frame count kept explicit for invalid-input tests.
+  (def mono ((p sc/Program) (st sc/SchedState) (xs (list f64)) (n i64)) -> sc/SchedOut
+    (sc/sched-process p st (list xs) n))
+
+  ;; Read one output channel or just its first sample.
+  (def channel ((o sc/SchedOut) (c i64)) -> (list f64) (nth c (sc/schedout-outs o)))
+  (def first-sample ((o sc/SchedOut) (c i64)) -> f64 (car (channel o c)))
+
+  ;; Preserve each block's output channels in order while advancing a single scheduler state.
+  (def process-trace ((p sc/Program) (st sc/SchedState) (blocks (list (list (list f64)))) (n i64)
+                      (acc (list (list (list f64))))) -> (list (list (list f64)))
+    (if (null blocks) (reverse acc)
+      (let ((o (sc/sched-process p st (car blocks) n)))
+        (process-trace p (sc/schedout-state o) (cdr blocks) n (cons (sc/schedout-outs o) acc)))))
+
+  ;; Advance through count identical inputs, retaining only the last state.
+  (def repeat-block ((p sc/Program) (st sc/SchedState) (ins (list (list f64))) (n i64) (count i64)) -> sc/SchedState
+    (if (fx<= count 0) st
+      (repeat-block p (sc/schedout-state (sc/sched-process p st ins n)) ins n (fx- count 1))))
+
+  ;; Unwrap a scheduler operation that the fixture requires to succeed.
+  (def checked-state ((pr (pair i64 sc/SchedState))) -> sc/SchedState
+    (if (fx= (car pr) 0) (cdr pr) (error (cat "sched err " (str (car pr))))))
+  (def start-ok ((p sc/Program) (rate i64)) -> sc/SchedState
+    (checked-state (sc/sched-init p (sc/sched-empty p) rate)))
+
+  ;; Push each complete group separately and require every push to succeed.
+  (def push-groups ((p sc/Program) (st sc/SchedState) (groups (list (list sc/Event)))) -> sc/SchedState
+    (if (null groups) st
+      (push-groups p (checked-state (sc/sched-ring-push-n p st (car groups))) (cdr groups))))
+
+  ;; Emit consecutive bank coefficient events starting at coefficient id.
+  (def- coef-events ((id i64) (frame i64) (xs (list f64))) -> (list sc/Event)
+    (if (null xs) nil
+      (cons (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) id frame 0 (car xs))
+            (coef-events (fx+ id 1) frame (cdr xs)))))
+  (def section-events ((bank i64) (section i64) (frame i64) (xs (list f64))) -> (list sc/Event)
+    (cons (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) bank frame (fx+ 1 (len xs)) 0.0)
+          (coef-events (fx* section 5) frame xs)))
+
+  ;; Apply the same profile audit to each requested sample rate.
+  (def profile-cases ((rates (list i64)) (program (fn (i64 bool) sc/Program))
+                       (check (fn (sc/Program sc/Program) bool))) -> bool
+    (or (null rates)
+        (and (funcall check (funcall program (car rates) t) (funcall program (car rates) nil))
+             (profile-cases (cdr rates) program check))))
+
+  ;; Install table fixtures consecutively starting at id.
+  (def apply-tables ((p sc/Program) (st sc/SchedState) (id i64) (xs (list (list f64)))) -> sc/SchedState
+    (if (null xs) st (apply-tables p (cdr (sc/sched-table-set p st id (car xs))) (fx+ id 1) (cdr xs))))
   ;; Runs one block of n frames, or stops the suite when the program refuses it.
   (def run-block ((p sc/Program) (st sc/SchedState) (ins (list (list f64))) (n i64)) -> sc/SchedOut
     (let ((o (sc/sched-process p st ins n))) (if (fx= (sc/schedout-status o) 0) o (error (cat "audio_rt_ref_helpers: process returned " (str (sc/schedout-status o)))))))
   ;; Output channel c.
-  (def out-chan ((o sc/SchedOut) (c i64)) -> f64-vec (f64v (nth c (sc/schedout-outs o))))
+  (def out-chan ((o sc/SchedOut) (c i64)) -> f64-vec (f64v (channel o c)))
   ;; The compiler's own checks find every access of the program inside its region.
   (def memory-safe ((p sc/Program)) -> bool (and (null (ck/kernel-check-violations (sc/program-kernel p))) (null (bn/kernel-bounds-violations (sc/program-kernel p)))))
   ;; Parameter id gets the value v, for each pair in ps.

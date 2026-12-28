@@ -11,6 +11,7 @@
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import result :as res)
+(import dsp.sample_helpers :only (vec-samples vector-power fir-at))
 (import ml.math_pure :as mp)
 (import audio_rt.ir :as ir)
 (import audio_rt.fft_common :as fc)
@@ -26,19 +27,15 @@
 ;; Four directions of random responses of n taps: (left . right) for each.
 (def- responses ((k i64) (n i64) (s i64)) -> (list (pair f64-vec f64-vec))
   (if (fx= k 0) nil (let* ((l (noise-list n 0.1 s nil)) (r (noise-list n 0.1 (cdr l) nil))) (cons (cons (f64v (car l)) (f64v (car r))) (responses (fx- k 1) n (cdr r))))))
-;; Sum of h[j] x[t - j].
-(def- conv ((h f64-vec) (x f64-vec) (t0 i64) (j i64) (acc f64)) -> f64
-  (if (or (fx>= j (f64-vec-len h)) (fx< (fx- t0 j) 0)) acc (conv h x t0 (fx+ j 1) (f64+ acc (f64* (f64-vec-ref h j) (f64-vec-ref x (fx- t0 j)))))))
 ;; Frame i of block k is the old direction's sound plus i/128 of the way to the new one's.
 (def- blend-ok ((out f64-vec) (h0 f64-vec) (h1 f64-vec) (x f64-vec) (t0 i64) (i i64)) -> bool
   (or (fx>= i 128)
-    (let ((y0 (conv h0 x (fx+ t0 i) 0 0.0)) (y1 (conv h1 x (fx+ t0 i) 0 0.0)))
+    (let ((y0 (fir-at h0 x (fx+ t0 i) 0 0.0)) (y1 (fir-at h1 x (fx+ t0 i) 0 0.0)))
       (and (near-abs (f64-vec-ref out i) (f64+ y0 (f64* (f64/ (f64 i) 128.0) (f64- y1 y0))) 0.00002) (blend-ok out h0 h1 x t0 (fx+ i 1))))))
-(def- block-of ((x f64-vec) (i i64) (n i64)) -> (list f64) (if (fx= n 0) nil (cons (f64-vec-ref x i) (block-of x (fx+ i 1) (fx- n 1)))))
 ;; Runs blocks k..10. The sound of a block comes out with the next one.
 (def- hrtf-run ((p sc/Program) (st sc/SchedState) (hs (list (pair f64-vec f64-vec))) (x f64-vec) (dirs (list i64)) (k i64)) -> bool
   (or (fx>= k 10)
-    (let* ((o (run-block p (cdr (sc/sched-param-set p st 0 (f64 (nth k dirs)))) (list (block-of x (fx* 128 k) 128)) 128))
+    (let* ((o (run-block p (cdr (sc/sched-param-set p st 0 (f64 (nth k dirs)))) (list (vec-samples x (fx* 128 k) (fx+ (fx* 128 k) 128))) 128))
            (h0 (nth (if (fx< k 2) 0 (nth (fx- k 2) dirs)) hs)) (h1 (nth (if (fx< k 1) 0 (nth (fx- k 1) dirs)) hs)) (t0 (fx* 128 (fx- k 1))))
       (and (or (fx= k 0) (and (blend-ok (out-chan o 0) (car h0) (car h1) x t0 0) (blend-ok (out-chan o 1) (cdr h0) (cdr h1) x t0 0)))
            (hrtf-run p (sc/schedout-state o) hs x dirs (fx+ k 1))))))
@@ -178,10 +175,9 @@
 
 ;; A steady 250 Hz tone sits half in the low band and half in the middle one. It keeps its level only when both are equally late.
 (def- tone ((i i64) (n i64)) -> (list f64) (if (fx= n 0) nil (cons (f64* 0.2 (mp/sin (f64* 0.032724923474893676 (f64 i)))) (tone (fx+ i 1) (fx- n 1)))))
-(def- power ((v f64-vec) (i i64) (acc f64)) -> f64 (if (fx>= i (f64-vec-len v)) acc (power v (fx+ i 1) (f64+ acc (f64* (f64-vec-ref v i) (f64-vec-ref v i))))))
 ;; Blocks of 96 frames, half a period. The sum of squares over the last four is 0.2^2 / 2 * 384.
 (def- level ((p sc/Program) (st sc/SchedState) (k i64) (acc f64)) -> f64
-  (if (fx= k 90) acc (let* ((x (tone (fx* 96 k) 96)) (o (run-block p st (list x x) 96))) (level p (sc/schedout-state o) (fx+ k 1) (if (fx>= k 86) (power (out-chan o 1) 0 acc) acc)))))
+  (if (fx= k 90) acc (let* ((x (tone (fx* 96 k) 96)) (o (run-block p st (list x x) 96))) (level p (sc/schedout-state o) (fx+ k 1) (if (fx>= k 86) (vector-power (out-chan o 1) 0 acc) acc)))))
 (def- t-tone () -> bool (let ((p (nst/multiband-comp3-program 48000 t))) (near-abs (level p (sets p (start p 48000) 3 0) 0 0.0) 7.68 0.002)))
 
 ;; Entry point: 0 when every group passes.

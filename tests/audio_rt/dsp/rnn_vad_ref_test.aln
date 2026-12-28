@@ -14,6 +14,7 @@
 (import audio_rt.nodes_rnn_vad_weights :as rvw)
 (import audio_rt_ref_helpers :only (lcg lcg-unit noise-list f64v start out-chan))
 (import audio_rt_test_helpers :only (first-fail fabs))
+(import dsp.sample_helpers :only (ref-tanh ref-logistic))
 
 ;; ---- Numbers ----
 
@@ -23,10 +24,6 @@
 (def- vals ((xs (list ev/Val))) -> f64-vec (vals-loop xs (f64-vec-make (len xs) 0.0) 0))
 
 ;; ---- 1. Network ----
-
-;; tanh, and the logistic function in the form 1/2 + tanh(x/2)/2 that the network uses.
-(def- tanh ((x f64)) -> f64 (cond ((f64> x 18.0) 1.0) ((f64< x -18.0) -1.0) (t (let ((e (mp/exp (f64* 2.0 x)))) (f64/ (f64- e 1.0) (f64+ e 1.0))))))
-(def- logistic ((x f64)) -> f64 (f64+ 0.5 (f64* 0.5 (tanh (f64* 0.5 x)))))
 
 ;; Weights: input layer, its bias, gate inputs, gate states, gate bias and output layer.
 (struct Net (wi f64-vec) (bi f64-vec) (wg f64-vec) (ug f64-vec) (bg f64-vec) (wo f64-vec))
@@ -38,20 +35,20 @@
     (column w off n o x (fx+ i 1) (f64+ acc (f64* (f64-vec-ref x i) (f64-vec-ref w (fx+ (fxshl (fx+ off (fx+ (fx* (fxshr o 2) n) i)) 2) (fxand o 3))))))))
 ;; First layer.
 (def- dense ((p Net) (x f64-vec) (o i64) (out !f64-vec)) -> f64-vec
-  (if (fx>= o 24) out (dense p x (fx+ o 1) (f64-vec-set out o (tanh (column (net-wi p) 0 42 o x 0 (f64-vec-ref (net-bi p) o)))))))
+  (if (fx>= o 24) out (dense p x (fx+ o 1) (f64-vec-set out o (ref-tanh (column (net-wi p) 0 42 o x 0 (f64-vec-ref (net-bi p) o)))))))
 ;; Gate q (0 update, 1 reset, 2 candidate) of the recurrent layer for input u and state h, before its activation.
 (def- gate ((p Net) (q i64) (u f64-vec) (h f64-vec) (o i64)) -> f64
   (column (net-ug p) (fx* q 144) 24 o h 0 (column (net-wg p) (fx* q 144) 24 o u 0 (f64-vec-ref (net-bg p) (fx+ (fx* q 24) o)))))
 ;; State scaled by the reset gate.
 (def- scaled ((p Net) (u f64-vec) (h f64-vec) (o i64) (out !f64-vec)) -> f64-vec
-  (if (fx>= o 24) out (scaled p u h (fx+ o 1) (f64-vec-set out o (f64* (f64-vec-ref h o) (logistic (gate p 1 u h o)))))))
+  (if (fx>= o 24) out (scaled p u h (fx+ o 1) (f64-vec-set out o (f64* (f64-vec-ref h o) (ref-logistic (gate p 1 u h o)))))))
 ;; Next state.
 (def- advance ((p Net) (u f64-vec) (h f64-vec) (hr f64-vec) (o i64) (out !f64-vec)) -> f64-vec
   (if (fx>= o 24) out
-    (let* ((z (logistic (gate p 0 u h o))) (c0 (gate p 2 u hr o)) (c (if (f64> c0 0.0) c0 0.0)))
+    (let* ((z (ref-logistic (gate p 0 u h o))) (c0 (gate p 2 u hr o)) (c (if (f64> c0 0.0) c0 0.0)))
       (advance p u h hr (fx+ o 1) (f64-vec-set out o (f64+ (f64* z (f64-vec-ref h o)) (f64* (f64- 1.0 z) c)))))))
 ;; Probability from the state.
-(def- speech ((p Net) (h f64-vec) (o i64) (acc f64)) -> f64 (if (fx>= o 24) (logistic acc) (speech p h (fx+ o 1) (f64+ acc (f64* (f64-vec-ref h o) (f64-vec-ref (net-wo p) o))))))
+(def- speech ((p Net) (h f64-vec) (o i64) (acc f64)) -> f64 (if (fx>= o 24) (ref-logistic acc) (speech p h (fx+ o 1) (f64+ acc (f64* (f64-vec-ref h o) (f64-vec-ref (net-wo p) o))))))
 (def- zeros24 () -> f64-vec (f64-vec-make 24 0.0))
 
 ;; Advance the scalar network with the same dense and recurrent steps in both test groups.
