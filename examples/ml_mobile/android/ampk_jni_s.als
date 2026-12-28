@@ -71,3 +71,21 @@ stale or busy handle
     (slice-memcpy! err 0 AMPK_JNI_TEXTS from size)
     (put! err size 0)
     (return size)))
+
+;; Bound the runtime's NUL-terminated message, which may be absent, and always terminate the copy. Returns its length.
+(def ampk_jni_error ((dst (slice u8 mut)) (msg (ptr u8))) -> i64
+  (if (or (slice-null? dst) (<= (len dst) 0)) (return 0))
+  (let ((i i64 0))
+    (if (not (ptr-null? msg))
+      (while (and (>= i 0) (< i (- (len dst) 1)))
+        (let ((c i64 (ptr-load-u8 msg i)))
+          (if (= c 0) (break))
+          (put! dst i c))
+        (set! i (+ i 1))))
+    (if (and (>= i 0) (< i (len dst))) (put! dst i 0))
+    (return i)))
+
+;; Replace the thread's diagnostic. A negative text clears it. Otherwise the runtime's message wins over the bridge's.
+(def ampk_jni_report ((err (slice u8 mut)) (text i64) (msg (ptr u8))) -> i64
+  (if (or (< text 0) (ptr-null? msg)) (return (call-leaf ampk_jni_text err text)))
+  (return (call-leaf ampk_jni_error err msg)))
