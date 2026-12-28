@@ -1,0 +1,271 @@
+;;; Rows logged by synced writes and merges, write-item status precedence, and per-step metadata.
+;;; A sync-merge frame must hold exactly the rows that sync-extract-changed-rows finds by walking both replicas, in the
+;;; same order, although the step only looks at the keys that the request touched.
+
+(module step_cases.changed_rows
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.engine :as en)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.sync_codec :as syc)
+  (import db_mobile.sync_persist :as sp)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_core :as core)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (export test-changed-rows test-merged-rows test-write-item-status test-write-step-metadata test-partial-publish test-quarantine-gates)
+
+  ;; Shorthand for a list value.
+  (def- mvl ((xs (vec pr/Mv))) -> pr/Mv (pr/MvList xs))
+  ;; Free space that the host reports.
+  (def- FREE () -> i64 67108864)
+  ;; Column descriptor.
+  (def- col-mv ((cid i64) (nm str) (tag i64) (nullable bool) (mb i64)) -> pr/Mv
+    (mvl (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tag) (pr/MvBool nullable)
+              (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+  ;; Table (id, title, score) with sync mode gran: 0 local, 1 cell, 2 row.
+  (def- table-mv ((tid i64) (gran i64)) -> pr/Mv
+    (mvl (vec (pr/MvInt tid) (pr/MvStr (at (vec "t_a" "t_b" "t_c") (fx- tid 1))) (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
+              (mvl (vec (col-mv 1 "id" 0 nil 0) (col-mv 2 "title" 3 nil 256) (col-mv 3 "score" 0 t 0))))))
+  ;; Database with a cell table 1, a local table 2 and a row table 3, listed out of id order.
+  (def- three-tables ((rid i64)) -> core/CoreState
+    (let ((r (fx/c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (wire/request (pr/OP-CREATE)
+                        (mvl (vec (mvl (vec (table-mv 3 2) (table-mv 1 1) (table-mv 2 0))) (pr/MvInt 1)
+                                  (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-POWER)) (pr/MvInt 16777216)
+                                  (pr/MvInt 1048576) (pr/MvInt rid) (pr/MvBytes "saltC001") (pr/MvInt rid)))))))
+      (fx/chk "create three tables" (fx= (pr/msg-code (cdr r)) (sc/STATUS-OK)))
+      (car r)))
+
+  ;; Insert (k = 1) or upsert (k = 2) item.
+  (def- put-mv ((k i64) (tid i64) (pk i64) (title str)) -> pr/Mv
+    (mvl (vec (pr/MvInt k) (pr/MvInt tid) (wire/note-row-mv pk title pk))))
+  ;; Column update item that sets the score.
+  (def- upd-mv ((tid i64) (pk i64) (score i64)) -> pr/Mv
+    (mvl (vec (pr/MvInt 3) (pr/MvInt tid) (pr/MvInt pk) (mvl (vec (mvl (vec (pr/MvInt 2) (pr/MvInt score))))))))
+  ;; Delete item.
+  (def- del-mv ((tid i64) (pk i64)) -> pr/Mv (mvl (vec (pr/MvInt 4) (pr/MvInt tid) (pr/MvInt pk))))
+  ;; Run one write batch.
+  (def- write ((st core/CoreState) (ops (vec pr/Mv))) -> (pair core/CoreState pr/Msg)
+    (fx/c-call st (wire/timed-write ops 1000)))
+  ;; Report LSN lsn persisted and flushed.
+  (def- settle ((st core/CoreState) (lsn i64)) -> core/CoreState
+    (if (fx<= lsn 0) st
+      (let ((r (fx/c-call (car (fx/c-call st (wire/persisted lsn))) (wire/flushed lsn))))
+        (fx/chk "settled" (fx= (pr/msg-code (cdr r)) (sc/STATUS-OK)))
+        (car r))))
+  ;; Replica with every staged write.
+  (def- staged ((st core/CoreState)) -> sy/SyncReplica
+    (let ((r (ss/corestate-staged-sync-rep st))) (if (null r) (error "no replica") r)))
+
+  ;; Rows of the sync-merge frame fb, or nil for an empty or plain write frame.
+  (def- frame-rows ((fb str)) -> (list (pair i64 sy/SyncRow))
+    (if (or (equal fb "") (not (fx= (bytes-u32-at fb 4) (lg/ADML-OP-SYNC-MERGE)))) nil
+      (match (sp/adsm-decode (sub fb 20 (fx- (len fb) 4)))
+        ((res/Ok f) (sp/syncmergeframe-rows f))
+        ((res/Err _) (error "sync-merge payload")))))
+  ;; Wall clock in the sync-merge frame fb.
+  (def- frame-ms ((fb str)) -> i64
+    (match (sp/adsm-decode (sub fb 20 (fx- (len fb) 4))) ((res/Ok f) (sp/syncmergeframe-pt-ms f)) ((res/Err _) -1)))
+  ;; Encoded rows as a sync-merge payload ends with them; the bytes depend on their order.
+  (def- rows-image ((rows (list (pair i64 sy/SyncRow))) (rep sy/SyncReplica)) -> str
+    (match (sp/adsm-encode 0 "" rows (sy/syncreplica-schema-fp rep)) ((res/Ok b) (sub b 24 (len b))) ((res/Err _) (error "image"))))
+  ;; True iff frame fb logs exactly the n rows by which the staged replicas of a and b differ, in the same order.
+  (def- logs-changes-p ((a core/CoreState) (b core/CoreState) (fb str) (n i64)) -> bool
+    (let* ((want (sp/sync-extract-changed-rows (staged a) (staged b))) (img (rows-image want (staged b))) (end (fx- (len fb) 4)))
+      (and (fx= (len want) n) (fx= (len (frame-rows fb)) n)
+           (or (fx= n 0) (equal (sub fb (fx- end (len img)) end) img)))))
+
+  ;; Apply a batch, check its frame, and settle it.
+  (def- checked-write ((name str) (st core/CoreState) (n i64) (ops (vec pr/Mv))) -> core/CoreState
+    (let ((w (write st ops)))
+      (fx/chk (cat name ": status") (fx= (pr/msg-code (cdr w)) (sc/STATUS-OK)))
+      (fx/chk (cat name ": logged rows") (logs-changes-p st (car w) (fx/list-bytes (cdr w) 1) n))
+      (settle (car w) (fx/list-int (cdr w) 0))))
+
+  ;; Local batches: several tables, unsorted and repeated keys, extreme keys, every item kind, and rows left alone.
+  (def test-changed-rows () -> bool
+    (let* ((s0 (three-tables 7)) (lo (dbt/DB-I61-MIN)) (hi (fx- 0 (fx+ lo 1)))
+           (s1 (checked-write "first rows" s0 5
+                 (vec (put-mv 2 3 9 "c") (put-mv 2 1 hi "a") (put-mv 1 1 -4 "b") (put-mv 2 2 1 "local") (put-mv 2 1 lo "z") (put-mv 1 3 -9 "d"))))
+           (s2 (checked-write "local table only" s1 0 (vec (put-mv 2 2 5 "x") (del-mv 2 1))))
+           (s3 (checked-write "same key repeated" s2 1 (vec (put-mv 2 1 5 "1") (upd-mv 1 5 77) (del-mv 1 5) (put-mv 2 1 5 "2"))))
+           (s4 (checked-write "equal values still move the clock" s3 1 (vec (put-mv 2 1 5 "2"))))
+           (s5 (checked-write "update and delete" s4 3 (vec (del-mv 3 9) (upd-mv 1 -4 6) (del-mv 1 hi))))
+           (s6 (checked-write "tombstone rewritten" s5 2 (vec (put-mv 2 3 9 "back") (put-mv 2 1 hi "back"))))
+           ;; Two writes staged before either is published: the second frame holds only its own rows.
+           (w1 (write s6 (vec (put-mv 2 1 20 "p") (put-mv 2 1 21 "p"))))
+           (w2 (write (car w1) (vec (put-mv 2 1 21 "q"))))
+           (at-pt (lambda ((s core/CoreState) (pt i64)) -> (pair core/CoreState pr/Msg)
+                    (fx/c-call s (wire/request (pr/OP-WRITE) (mvl (vec (mvl (vec (put-mv 2 1 1 "t") (put-mv 2 1 2 "t") (put-mv 2 3 1 "t") (put-mv 2 1 3 "t"))) (pr/MvInt (FREE)) (pr/MvInt pt)))))))
+           (w3 (at-pt s6 7000)) (w4 (at-pt (car w3) 6000)))
+      (and (fx/chk "the frame clock is the wall clock, or the replica's when that is ahead"
+                   (and (fx= (frame-ms (fx/list-bytes (cdr w3) 1)) 7000) (fx= (frame-ms (fx/list-bytes (cdr w4) 1)) 7000)))
+           (fx/chk "table ids are reported once per run" (equal (sc/mv-at (or (sc/mv-as-list (pr/msg-body (cdr w3))) (vec)) 3) (mvl (vec (pr/MvInt 1) (pr/MvInt 3) (pr/MvInt 1)))))
+           (fx/chk "queued write" (logs-changes-p s6 (car w1) (fx/list-bytes (cdr w1) 1) 2))
+           (fx/chk "write behind it" (logs-changes-p (car w1) (car w2) (fx/list-bytes (cdr w2) 1) 1)))))
+
+  ;; Version of replica 9 at ms.
+  (def- ver ((ms i64)) -> rg/RegVer
+    (match (rg/hlc-pack (rg/make-hlc ms 0)) ((res/Ok h) (rg/make-regver h 9)) ((res/Err _) (error "clock"))))
+  ;; Remote cell row written at ms.
+  (def- cell ((pk i64) (ms i64) (title str)) -> sy/SyncRow
+    (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (ver ms) (rg/LiveAlive))
+      (put (put (map) 2 (rg/make-cellreg (ver ms) (rg/CellValVal (dbt/DbText title)))) 3 (rg/make-cellreg (ver ms) (rg/CellValVal (dbt/DbInt pk)))))))
+  ;; Remote whole row written at ms.
+  (def- whole ((pk i64) (ms i64) (title str)) -> sy/SyncRow
+    (sy/SyncRowGran (rg/make-rowgranrow pk (ver ms) (rg/RowRegAlive (vec (dbt/DbText title) (dbt/DbInt pk))))))
+  ;; Three tables bound to group 77 (rid 7 creates it).
+  (def- bound ((rid i64)) -> core/CoreState
+    (let ((g (fx/c-call (three-tables rid) (wire/request (if (fx= rid 7) (pr/OP-SYNC-CREATE-GROUP) (pr/OP-SYNC-JOIN)) (mvl (vec (pr/MvInt 77) (pr/MvInt (FREE))))))))
+      (fx/chk "group" (fx= (pr/msg-code (cdr g)) (sc/STATUS-OK)))
+      (settle (car g) (fx/list-int (cdr g) 1))))
+  ;; One sync step.
+  (def- step ((st core/CoreState) (role i64) (frame str)) -> (pair core/CoreState pr/Msg)
+    (fx/c-call st (wire/sync-step role "peer" frame 5000 100)))
+  ;; Answer a request with these items, check that exactly n rows are logged, and settle it.
+  (def- checked-push ((name str) (st core/CoreState) (n i64) (items (list sy/SyncReqItem))) -> core/CoreState
+    (match (syc/admc-encode-req (sy/make-syncreq (sy/make-syncmsghdr 1 77 (sy/syncreplica-schema-fp (staged st)) 5 1) items))
+      ((res/Err _) (error "request"))
+      ((res/Ok wire)
+       (let ((r (step st 0 wire)))
+         (fx/chk (cat name ": status") (fx= (pr/msg-code (cdr r)) (sc/STATUS-OK)))
+         (fx/chk (cat name ": logged rows") (logs-changes-p st (car r) (fx/list-bytes (cdr r) 4) n))
+         (settle (car r) (fx/list-int (cdr r) 3))))))
+  ;; Run a pass of a with b to its end, checking the log of every step; returns rows logged by a and by b, or (-1 . -1).
+  (def- drive ((a core/CoreState) (b core/CoreState) (kind i64) (wire str) (na i64) (nb i64) (left i64)) -> (pair i64 i64)
+    (cond
+      ((fx= kind 2) (cons na nb))
+      ((fx<= left 0) (cons -1 -1))
+      (t (let* ((rb (step b 0 wire)) (fb (fx/list-bytes (cdr rb) 4)) (cb (len (frame-rows fb)))
+                (ra (step a 1 (fx/list-bytes (cdr rb) 0))) (fa (fx/list-bytes (cdr ra) 4)) (ca (len (frame-rows fa))))
+           (fx/chk "pass step status" (and (fx= (pr/msg-code (cdr rb)) 0) (fx= (pr/msg-code (cdr ra)) 0)))
+           (fx/chk "pass: answering side logs its changes" (logs-changes-p b (car rb) fb cb))
+           (fx/chk "pass: asking side logs its changes" (logs-changes-p a (car ra) fa ca))
+           (drive (settle (car ra) (fx/list-int (cdr ra) 3)) (settle (car rb) (fx/list-int (cdr rb) 3)) (fx/list-int (cdr ra) 0)
+                  (fx/list-bytes (cdr ra) 1) (fx+ na ca) (fx+ nb cb) (fx- left 1))))))
+  ;; Upserts of keys lo..hi in table tid.
+  (def- puts ((tid i64) (lo i64) (hi i64) (title str)) -> (list pr/Mv)
+    (if (fx> lo hi) nil (cons (put-mv 2 tid lo title) (puts tid (fx+ lo 1) hi title))))
+  ;; Vector of xs.
+  (def- to-vec ((xs (list pr/Mv)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (null xs) out (to-vec (cdr xs) (fx+ i 1) (vec-set out i (car xs)))))
+  ;; Settled write of ops.
+  (def- wrote ((st core/CoreState) (ops (list pr/Mv))) -> core/CoreState
+    (let ((w (write st (to-vec ops 0 (vec-make (len ops) (pr/MvNull)))))) (settle (car w) (fx/list-int (cdr w) 0))))
+
+  ;; Merges: pushed rows that are new, newer, older or repeated, then whole passes that carry rows both ways.
+  (def test-merged-rows () -> bool
+    (let* ((s0 (wrote (bound 7) (append (puts 1 1 6 "mine") (puts 3 1 6 "mine"))))
+           (s1 (checked-push "new and newer rows" s0 5
+                 (list (sy/ReqPush 3 (list (whole 4 9000 "n") (whole -8 9000 "n"))) (sy/ReqPush 1 (list (cell 50 9000 "n") (cell 2 9000 "n") (cell -3 1 "n"))))))
+           (s2 (checked-push "older and equal rows" s1 0
+                 (list (sy/ReqPush 1 (list (cell 2 9000 "n") (cell 1 1 "old"))) (sy/ReqPush 3 (list (whole 5 1 "old"))))))
+           (s3 (checked-push "one of three changes" s2 1 (list (sy/ReqPush 1 (list (cell 2 9000 "n") (cell 3 9000 "n") (cell 1 1 "old"))))))
+           (_s4 (checked-push "one table in two items, one key twice" s3 2
+                  (list (sy/ReqPush 1 (list (cell 60 9000 "n") (cell 61 9000 "n"))) (sy/ReqPush 1 (list (cell 60 9100 "m"))))))
+           ;; Few keys on both sides go through rows-for answers, many keys on one side through row pages.
+           (b (wrote (bound 8) (append (puts 1 4 9 "theirs") (puts 3 200 330 "theirs"))))
+           (a (wrote (bound 7) (append (puts 1 1 6 "mine") (puts 2 1 3 "local"))))
+           (p (fx/c-call a (wire/request (pr/OP-SYNC-PASS) (mvl (vec (pr/MvStr "peer") (pr/MvInt 5) (pr/MvInt 100))))))
+           (n (drive (car p) b (fx/list-int (cdr p) 0) (fx/list-bytes (cdr p) 1) 0 0 60)))
+      (fx/chk (cat "pass logs " (str (car n)) " and " (str (cdr n)) " rows") (and (fx>= (car n) 134) (fx>= (cdr n) 3)))))
+
+  ;; Status of one write item on the database st, by the full decoder.
+  (def- item-status ((st core/CoreState) (item pr/Mv)) -> i64 (pr/msg-code (cdr (write st (vec item)))))
+  ;; Status of a batch of two items.
+  (def- pair-status ((st core/CoreState) (a pr/Mv) (b pr/Mv)) -> i64 (pr/msg-code (cdr (write st (vec a b)))))
+
+  ;; Item shapes and states that fail, and which status wins, on local, cell and row tables alike.
+  (def test-write-item-status () -> bool
+    (let ((st (wrote (three-tables 7) (list (put-mv 2 1 1 "a") (put-mv 2 2 1 "a") (put-mv 2 3 1 "a") (put-mv 2 1 2 "gone") (put-mv 2 3 2 "gone"))))
+          (bad (sc/STATUS-BAD-REQUEST)) (dup (sc/STATUS-DUPLICATE-KEY)) (none (sc/STATUS-NOT-FOUND)))
+      (let ((s (wrote st (list (del-mv 1 2) (del-mv 3 2)))) (row (wire/note-row-mv 8 "r" 8)) (one (pr/MvInt 1)) (ps (mvl (vec (mvl (vec (pr/MvInt 2) (pr/MvInt 3)))))))
+        (and (fx/chk "kinds outside 1..4" (and (fx= bad (item-status s (mvl (vec (pr/MvInt 0) one row)))) (fx= bad (item-status s (mvl (vec (pr/MvInt 5) one one))))
+                                               (fx= bad (item-status s (mvl (vec (pr/MvInt -1) one row)))) (fx= bad (item-status s (mvl (vec (pr/MvStr "2") one row))))))
+             (fx/chk "item lengths" (and (fx= bad (item-status s (mvl (vec)))) (fx= bad (item-status s (mvl (vec (pr/MvInt 2) one)))) (fx= bad (item-status s (mvl (vec (pr/MvInt 1) one row one))))
+                                         (fx= bad (item-status s (mvl (vec (pr/MvInt 3) one one)))) (fx= bad (item-status s (mvl (vec (pr/MvInt 4) one one ps))))))
+             (fx/chk "fields of the wrong type" (and (fx= bad (item-status s one)) (fx= bad (item-status s (mvl (vec (pr/MvInt 2) (pr/MvNull) row)))) (fx= bad (item-status s (mvl (vec (pr/MvInt 2) one one))))
+                                                     (fx= bad (item-status s (mvl (vec (pr/MvInt 4) one row)))) (fx= bad (item-status s (mvl (vec (pr/MvInt 3) one one one))))
+                                                     (fx= bad (item-status s (mvl (vec (pr/MvInt 3) one (pr/MvNull) ps))))))
+             (fx/chk "a malformed update of an absent row is malformed" (fx= bad (item-status s (mvl (vec (pr/MvInt 3) one (pr/MvInt 99) one)))))
+             (fx/chk "an update that does not apply" (and (fx= none (item-status s (mvl (vec (pr/MvInt 3) one (pr/MvInt 99) (mvl (vec (mvl (vec (pr/MvInt 9) one))))))))
+                                                          (fx= bad (item-status s (mvl (vec (pr/MvInt 3) one one (mvl (vec (mvl (vec (pr/MvInt 9) one))))))))))
+             (fx/chk "insert over a row or a tombstone" (and (fx= dup (item-status s (put-mv 1 1 1 "x"))) (fx= dup (item-status s (put-mv 1 2 1 "x"))) (fx= dup (item-status s (put-mv 1 3 1 "x")))
+                                                             (fx= dup (item-status s (put-mv 1 1 2 "x"))) (fx= dup (item-status s (put-mv 1 3 2 "x")))))
+             (fx/chk "absent rows" (and (fx= none (item-status s (upd-mv 1 2 5))) (fx= none (item-status s (upd-mv 2 9 5))) (fx= none (item-status s (del-mv 3 2))) (fx= none (item-status s (del-mv 1 9)))))
+             (fx/chk "absent table" (and (not (fx= 0 (item-status s (put-mv 1 9 1 "x")))) (fx= (sc/status-from-eng (en/EngNotFound)) (item-status s (put-mv 2 9 1 "x"))) (not (fx= 0 (item-status s (del-mv 9 1))))))
+             (fx/chk "earlier items of a batch count" (and (fx= dup (pair-status s (put-mv 2 1 30 "x") (put-mv 1 1 30 "y"))) (fx= none (pair-status s (del-mv 1 1) (upd-mv 1 1 3)))
+                                                           (fx= 0 (pair-status s (del-mv 2 1) (put-mv 1 2 1 "again"))) (fx= dup (pair-status s (del-mv 1 1) (put-mv 1 1 1 "again")))))
+             (fx/chk "the first failure wins" (and (fx= dup (pair-status s (put-mv 1 1 1 "x") one)) (fx= bad (pair-status s one (put-mv 1 1 1 "x")))))))))
+
+  ;; The staged metadata of a step that a raw write replaces on success and clears on failure.
+  (def test-write-step-metadata () -> bool
+    (let* ((s0 (car (fx/c-call (fx/core-state) (wire/fast-notes "saltM001"))))
+           (st (wrote (wrote s0 (list (put-mv 2 1 1 "a"))) (list (put-mv 2 1 1 "b"))))
+           (raw (lambda ((op pr/Mv) (free i64)) -> str (fx/encode (wire/request (pr/OP-WRITE) (mvl (vec (mvl (vec op)) (pr/MvInt free)))))))
+           (clear-p (lambda ((s core/CoreState)) -> bool
+                      (and (fx= (core/corestate-last-staged-lsn s) 0) (null (core/corestate-last-published-ops s)) (null (core/corestate-last-dropped-pks s)))))
+           (dup (core/core-step-raw st (raw (put-mv 1 1 1 "c") (FREE)))) (full (core/core-step-raw st (raw (put-mv 2 1 1 "c") 0)))
+           (good (core/core-step-raw st (raw (put-mv 2 1 1 "c") (FREE)))) (sg (core/stepout-state good)))
+      (bind (n1 c1 t1 _s1) (core/core-fast-stage-write st (raw (put-mv 1 1 1 "c") (FREE)))
+        (bind (n2 c2 t2 _s2) (core/core-fast-stage-write st (raw (put-mv 2 1 1 "c") 0))
+          (bind (n3 c3 t3 s3) (core/core-fast-stage-write st (raw (put-mv 2 1 1 "c") (FREE)))
+            (and (fx/chk "publish leaves metadata" (not (clear-p st)))
+                 (fx/chk "duplicate key clears it" (and (clear-p (core/stepout-state dup)) (fx= (pr/msg-code (fx/dec-resp (core/stepout-resp dup))) (sc/STATUS-DUPLICATE-KEY))))
+                 (fx/chk "refused staging clears it" (and (clear-p (core/stepout-state full)) (not (fx= (pr/msg-code (fx/dec-resp (core/stepout-resp full))) 0))))
+                 (fx/chk "success replaces it" (and (fx= (core/corestate-last-staged-lsn sg) 3) (null (core/corestate-last-published-ops sg)) (null (core/corestate-last-dropped-pks sg))))
+                 (fx/chk "direct staging reports failures without a state" (and (null n1) (null n2) (fx= c1 -1) (fx= c2 -1) (fx= t1 0) (fx= t2 0)))
+                 (fx/chk "direct staging matches the raw step"
+                         (and (not (null n3)) (not (null s3)) (fx= c3 0) (fx= t3 (len (core/stepout-resp good)))
+                              (equal (sc/emit-write-ok-spec s3) (core/stepout-resp good)) (fx= (core/corestate-last-staged-lsn n3) 3)))))))))
+
+  ;; Publishing one of three staged writes takes only its own tables, ops and drops, and every sync byte is released once.
+  (def test-partial-publish () -> bool
+    (let* ((s0 (wrote (three-tables 7) (list (put-mv 2 1 1 "a") (put-mv 2 3 1 "a"))))
+           (s1 (car (write s0 (vec (put-mv 2 1 1 "b"))))) (s2 (car (write s1 (vec (del-mv 3 1))))) (s3 (car (write s2 (vec (put-mv 2 1 5 "c")))))
+           (sync-bytes (lambda ((s core/CoreState)) -> i64
+                         (let ((e (core/corestate-eng s))) (if (null e) -1 (ad/heapledger-sync-bytes (en/engine-heap-ledger e))))))
+           (p1 (settle s3 2)) (p3 (settle (car (fx/c-call p1 (wire/persisted 3))) 4)))
+      (and (fx/chk "first publish drains one write" (and (equal (map-keys (core/corestate-staged-tids p1)) (list 3 4)) (equal (core/corestate-last-dropped-pks p1) (list (cons 1 1)))
+                                                         (fx= (len (core/corestate-last-published-ops p1)) 1)))
+           (fx/chk "its replica is published, the staged one kept" (and (equal (staged p1) (staged s3)) (equal (core/corestate-sync-rep p1) (ss/corestate-staged-sync-rep s1))))
+           (fx/chk "second publish drains the rest in order" (and (null (map-keys (core/corestate-staged-tids p3))) (equal (core/corestate-last-dropped-pks p3) (list (cons 3 1)))
+                                                                  (fx= (len (core/corestate-last-published-ops p3)) 2) (equal (core/corestate-sync-rep p3) (staged s3))))
+           (fx/chk "sync bytes are released once" (and (fx> (sync-bytes s3) (sync-bytes p1)) (fx> (sync-bytes p1) (sync-bytes p3))
+                                                       (fx= (sync-bytes p3) (sync-bytes (settle (car (write (settle (car (write (settle s1 2) (vec (del-mv 3 1)))) 3) (vec (put-mv 2 1 5 "c")))) 4))))))))
+
+  ;; Id of a segment opened for lazy verification.
+  (def- segment-id () -> vv/VerifiedSegId
+    (let ((hdr (sg/make-segheader (sg/SEG-KIND-ROWS) "00000000000000000000000000000000" 1 0 0 1 4 1)))
+      (match (sg/adms-encode-v2 hdr "rows")
+        ((res/Err _) (error "segment"))
+        ((res/Ok b)
+         (let ((eb (ext-bytes-from-str b)))
+           (match (sg/adms-v2-verify-footer-ext eb hdr)
+             ((res/Err _) (error "footer"))
+             ((res/Ok crc)
+              (match (vv/vv-open-lazy eb "seg-1-0.adms" crc (vv/vv-cache-new 1))
+                ((res/Err _) (error "lazy view"))
+                ((res/Ok pr) (let ((id (vv/vv-id (car (cdr pr))))) (if (null id) (error "no id") id)))))))))))
+
+  ;; After a corrupt block is found, every write and sync op but abort is refused, malformed or not, and reads still work.
+  (def test-quarantine-gates () -> bool
+    (let* ((s0 (wrote (bound 7) (list (put-mv 2 1 1 "a"))))
+           (st (ss/core-state-commit-vcache s0 (vv/vv-cache-new 1) nil (segment-id)))
+           (refused (lambda ((op i64) (body pr/Mv)) -> bool (fx= (pr/msg-code (cdr (fx/c-call st (wire/request op body)))) (sc/STATUS-CORRUPT))))
+           (closed (lambda ((op i64)) -> bool
+                     (fx= (sc/STATUS-NOT-OPEN) (pr/msg-code (cdr (fx/c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (wire/request op (pr/MvNull)))))))))
+      (and (fx/chk "quarantined" (core/core-state-quarantined-p st))
+           (fx/chk "writes and sync ops" (and (refused (pr/OP-WRITE) (pr/MvNull)) (refused (pr/OP-SYNC-PASS) (mvl (vec (pr/MvStr "peer") (pr/MvInt 5) (pr/MvInt 9))))
+                                              (refused (pr/OP-SYNC-STEP) (pr/MvNull)) (refused (pr/OP-SYNC-JOIN) (mvl (vec (pr/MvInt 77) (pr/MvInt (FREE)))))
+                                              (refused (pr/OP-SYNC-CREATE-GROUP) (pr/MvNull))))
+           (fx/chk "abort and reads" (and (fx= 0 (pr/msg-code (cdr (fx/c-call st (wire/request (pr/OP-SYNC-ABORT) (mvl (vec (pr/MvStr "peer"))))))))
+                                          (fx= 0 (pr/msg-code (cdr (fx/c-call st (wire/get-note 1)))))))
+           (fx/chk "a closed handle comes first" (and (closed (pr/OP-WRITE)) (closed (pr/OP-SYNC-PASS)) (closed (pr/OP-SYNC-STEP)) (closed (pr/OP-SYNC-JOIN))))))))

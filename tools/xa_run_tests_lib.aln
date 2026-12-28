@@ -661,6 +661,7 @@
       "tests/db_mobile/core_s_helpers/core_s_mutants.aln"
       "tests/db_mobile/core_s_helpers/runner.aln"
       "tests/db_mobile/core_s_helpers/shims.aln"
+      "tests/db_mobile/step_cases/changed_rows.aln"
       "tests/db_mobile/step_cases/fast_paths.aln"
       "tests/db_mobile/step_cases/fixtures.aln"
       "tests/db_mobile/step_cases/live_queries.aln"
