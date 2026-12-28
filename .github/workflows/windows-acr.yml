@@ -11,7 +11,8 @@
 # run with --require-cet is still needed. That notice is the only skip the workflow accepts for a case. The runner
 # prints the size of its own case table, so this file never needs the number of cases.
 #
-# --require-takeover makes the runner fail when SO_REUSEADDR cannot take over a plain listener. The port sharing case
+# --require-takeover makes the runner fail when SO_REUSEADDR cannot take over a listener that set it too, which is
+# the only exact-address takeover enhanced socket security allows. The port sharing case
 # may skip its takeover on Wine only, and the log check below refuses that skip as well.
 name: Windows ACR live suite
 

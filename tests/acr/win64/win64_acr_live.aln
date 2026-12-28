@@ -6,8 +6,8 @@
 ;;;   --no-skip       fail if any selected case or child check skips
 ;;;   --only <text>   run the cases whose name contains text and report the others as skipped
 ;;;   --require-cet   fail, instead of skipping, when strict hardware shadow stacks are unavailable
-;;;   --require-takeover   fail, instead of skipping, when SO_REUSEADDR cannot take over a plain listener. Without it
-;;;                   only Wine may skip that. Native runs must pass it
+;;;   --require-takeover   fail, instead of skipping, when SO_REUSEADDR cannot take over a listener that set it too.
+;;;                   Without it only Wine may skip that. Native runs must pass it
 ;;; The last line holds the cases that passed, failed and were skipped, and the size of the case table below, so
 ;;; nothing outside this file needs to know how many cases there are. Exit status 0 needs those three counts to add
 ;;; up to the table, and every case that was not filtered out and was not the strict shadow stack skip to have run.
@@ -535,14 +535,20 @@
           ((not (fx= named 0)) (port-failed "getsockname" (PortTry-port r) e2))
           (t (make-PortTry 'bound s port "")))))))
 
-;; Try to take a port over with SO_REUSEADDR from a plain listener, which set no option at all. Windows allows that,
-;; which is why Alien never sets the option. Wine refuses, and then a refused takeover proves nothing.
+;; Try to take a port over with SO_REUSEADDR from a listener that set SO_REUSEADDR too. That first option is the
+;; point: enhanced socket security (Windows Server 2003 and later) does not make a socket sharable by default, so a
+;; second SO_REUSEADDR bind of the exact address of a plain listener is refused with WSAEACCES, whatever account it
+;; runs under. Microsoft's table for SO_REUSEADDR and SO_EXCLUSIVEADDRUSE gives success only once the first socket
+;; opted into reuse, and a hosted Windows run confirmed the refusal for a plain victim. Wine refuses even the reuse
+;; pair, and then a refused takeover of an Alien listener proves nothing. Alien itself never sets the option and
+;; binds exclusively, which also covers a plain wildcard listener, whose specific addresses another socket of the
+;; same account could otherwise take.
 (def- takeover-control () -> PortTry !ffi
-  (with-bind (loopback-ip) 0 0
+  (with-bind (loopback-ip) 0 4
     (lambda ((bound PortTry))
       (let ((victim (port-listen bound)))
         (if (eq (PortTry-state victim) 'bound) (port-probe (loopback-ip) (PortTry-port victim) 4)
-          (make-PortTry 'failed -1 0 (cat "no port for the plain listener, " (PortTry-note victim))))))))
+          (make-PortTry 'failed -1 0 (cat "no port for the reuse listener, " (PortTry-note victim))))))))
 
 ;; Address of an ntdll function, or 0.
 (def- ntdll-export ((name str)) -> i64 !ffi
@@ -559,8 +565,8 @@
   (cond
     ((eq (PortTry-state control) 'bound) "yes")
     ((not (eq (PortTry-state control) 'refused)) (cat "blocked: takeover control: " (PortTry-note control)))
-    (required "blocked: SO_REUSEADDR did not take over a plain listener, which --require-takeover demands")
-    ((not wine) "blocked: SO_REUSEADDR did not take over a plain listener, and only Wine may refuse that")
+    (required "blocked: SO_REUSEADDR did not take over a reuse listener, which --require-takeover demands")
+    ((not wine) "blocked: SO_REUSEADDR did not take over a reuse listener, and only Wine may refuse that")
     (t "no")))
 
 ;; Why a case must fail without running, or an empty string.

@@ -1772,8 +1772,9 @@ call-void \"rt_acr_win_net_encode\" sa 23 port 0) (ret (call \"rt_acr_parse_ipv6
 sa) 0)) 23) (tailcall \"rt_acr_fmt_ipv6\" (+ sa 8))) (tailcall \"rt_acr_fmt_ipv4\" (+ sa 4)))") '$__0 (xa-acr-rn-sa-port 'sa)))
 
 ;; Listeners: a negative port binds every interface, otherwise loopback only, as on the other targets.
-;; Windows cannot share a port between listeners safely: SO_REUSEADDR lets any process take it over. The reuseport forms
-;; bind exclusively, so the first listener of a group works and every further one on its port fails with nil.
+;; Windows cannot share a port between listeners safely: a SO_REUSEADDR socket can be taken over at its exact address by
+;; another SO_REUSEADDR socket, and a plain wildcard listener still gives its specific addresses to the same account.
+;; The reuseport forms bind exclusively, so the first listener of a group works and every further one on its port fails with nil.
 (def- xa-acr-win-net-listen ()
   (xa-air-rt-tmpl-s1 (xa-std-parse-lisp
 "(routine \"rt_acr_win_net_listen\" ((port_val val) (af i64)) -> (val) (call-void \"rt_w1s_chk_cap\" 8) (

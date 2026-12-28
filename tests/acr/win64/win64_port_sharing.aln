@@ -1,8 +1,10 @@
 ;;; tests/acr/win64/win64_port_sharing.aln -- Nobody shares or takes over a listening port of the Windows ACR port.
 ;;; Usage: win64_port_sharing.exe -- <ports-file> <go-file> yes|no
-;;; Windows has no SO_REUSEPORT, and SO_REUSEADDR lets any process take over a port, so every listener is exclusive.
-;;; The runner attacks the published ports from its own process. The last argument says whether SO_REUSEADDR could take
-;;; over a plain listener here: the runner passes no on Wine alone, and only then is the skip below allowed. HTTP
+;;; Windows has no SO_REUSEPORT. A socket that sets SO_REUSEADDR can be taken over by another one that sets it too, and
+;;; a plain wildcard listener still gives its specific addresses to another socket of the same account, so every Alien
+;;; listener is exclusive. The runner attacks the published ports from its own process. The last argument says whether
+;;; its control could take over a reuse listener here: the runner passes no on Wine alone, and only then is the skip
+;;; below allowed. HTTP
 ;;; servers then ask for groups of listeners and for a port in use, and the runner counts the open handles of this
 ;;; process around many such refused starts. win64_winsock_reactor.aln covers a second listener in this process.
 

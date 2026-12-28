@@ -321,6 +321,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The compiler binary reserves 5.4% less `.bss` (357 KB). Runtime tables that only Windows and AlienOS builds read are
   now [packed at compile time](internals.md#init-prefix-and-static-quote-images) and rebuilt when one of those targets is
   selected. The objects it emits do not change.
+- **Three real-Windows results now match what NTFS and Winsock actually do.** An exclusive create of an existing
+  directory returns `-17` on Windows stock, as on Linux, where NTFS's access-denied answer used to become `-21`;
+  with a trailing separator after an ordinary name it stays `-21`, as on Linux, while a root (including a long-form
+  `\\?\` or `\\.\` drive root or a UNC share root) or a `.`/`..` tail still gives `-17`. Unlinking a file that the same process maps frees its name
+  on current NTFS, because the runtime already asks for a POSIX delete, while Wine refuses with `-13` and changes
+  nothing; the tests and guide now accept only those two whole answers on Windows and still require Linux to free
+  the name. The native port-sharing control also uses a listener that set `SO_REUSEADDR` itself, since enhanced
+  socket security won't share a plain listener's exact address with anyone. Alien listeners stay exclusive, and
+  Wine alone may skip that takeover control.
 - **ACR appends to streams on Windows:** an ACR program can now append through a link to a named pipe, a mailslot
   or NUL with a write-only `fd-open` or with `append-file`, and a disk append with truncation works for the first
   time. The dirty-I/O open used to refuse every handle that wasn't a disk file, because the append bit means
@@ -1321,9 +1330,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   stopped `alien-pkg` manifests and the write-ahead log. Links report `ELOOP`, and directories open for reading and
   report `EISDIR` for writing. `fd-flock`, `fd-mmap-ro` and `fd-fsync-dir` work too. Two cases stay `ENOSYS`:
   `O_NONBLOCK` on a named pipe, whatever the other flags, and a lock on a standard descriptor. An open that fails to
-  truncate keeps the contents. Unlike on Linux, an unlink of a file mapped by the same process fails with `EACCES`, also when another
-  thread in that process maps it at that moment (maps held only by another process still use `DeleteFileW`, which under
-  Wine returns success and keeps the name until that map ends). An unlink of a file open for reading via a stock
+  truncate keeps the contents. An unlink of a file mapped by the same process frees its name on current NTFS, as on Linux,
+  while Wine refuses with `EACCES` and changes nothing, also when another thread in that process maps it at that moment
+  (maps held only by another process still use `DeleteFileW`, which under Wine returns success and keeps the name until
+  that map ends). An unlink of a file open for reading via a stock
   program's own descriptor frees its name at once under Wine too, and positional I/O never reaches a new file of that
   name. An uncaught error in a
   Windows actor program now prints a `Backtrace:` as on Linux; its frames are recorded when the error is raised, since
@@ -1475,7 +1485,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   not yet on real Windows.
 - **Windows ACR port tests:** The Windows live suite now attacks the ports of `acr-tcp-listen-reuseport` listeners from
   a second process, and checks that a refused HTTP listener group leaves no port bound while a single listener serves.
-  The hosted run fails if that attack cannot take over even a plain listener, which only Wine may skip.
+  The hosted run fails if that attack cannot take over even a listener that set `SO_REUSEADDR` itself, which only
+  Wine may skip; a plain listener never shares its exact address under enhanced socket security.
   The [ACR guide](acr.md#6-native-windows-x64-x86-64-pc-windows-msvc) says what the reuseport calls do on Windows.
 - WebP photos of 12 and 48 megapixels now give thumbnails inside the default 16 MiB of working memory, native and
   Wasm. Lossy files keep three macroblock rows, lossless ones a ring of the last 1,048,456 pixels. All rows are still

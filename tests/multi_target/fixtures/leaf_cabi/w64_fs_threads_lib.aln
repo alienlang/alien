@@ -1,8 +1,13 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/w64_fs_threads_lib.aln -- descriptor calls for a threaded C host
 ;;; Built with --lib by win64_fs_parity_test.aln, which also holds the host. It calls these from several threads at once.
 
-;; File k of the working directory, or the pipe of the host.
-(def- path ((k i64)) -> str (cond ((fx= k 0) "victim") ((fx= k 1) "other") (t "\\\\.\\pipe\\alien-fs-threads")))
+;; File k of the working directory, or the pipe of the host. 3 and 4 name the directory with a trailing
+;; separator after an ordinary name; 5 to 10 name roots and dot tails, which keep -17 on exclusive create.
+;; 11 and 12 are the extended drive roots, 13 to 17 the UNC and volume roots, 18 a trailing separator past
+;; an extended root, and 19 and 20 dot tails past it. 21 is a UNC server with no share, 22 and 23 the same
+;; server-only name with forward slashes (two and three leading separators), all roots that keep -17 and
+;; not -21; 24 is the NT object manager drive root as C:\ and 25 an ordinary name past it.
+(def- path ((k i64)) -> str (cond ((fx= k 0) "victim") ((fx= k 1) "other") ((fx= k 3) "victim/") ((fx= k 4) "victim\\") ((fx= k 5) "./") ((fx= k 6) "victim/./") ((fx= k 7) "victim/../") ((fx= k 8) "/") ((fx= k 9) "C:\\") ((fx= k 10) "../") ((fx= k 11) "\\\\?\\C:\\") ((fx= k 12) "\\\\?\\C:\\\\") ((fx= k 13) "\\\\server\\share\\") ((fx= k 14) "//server/share/") ((fx= k 15) "\\\\?\\UNC\\server\\share\\") ((fx= k 16) "\\\\.\\C:\\") ((fx= k 17) "\\\\?\\Volume{9d4e2f1a-1234-4abc-9def-0123456789ab}\\") ((fx= k 18) "\\\\?\\C:\\victim\\") ((fx= k 19) "\\\\?\\C:\\.\\") ((fx= k 20) "\\\\?\\C:\\..\\") ((fx= k 21) "\\\\server\\") ((fx= k 22) "//a/") ((fx= k 23) "///a/") ((fx= k 24) "\\??\\C:\\") ((fx= k 25) "\\??\\C:\\victim\\") (t "\\\\.\\pipe\\alien-fs-threads")))
 
 (def t-open ((k i64) (flags i64)) -> i64 !fs (fd-open (path k) flags 420))
 (def t-close ((fd i64)) -> i64 !fs (fd-close fd))
