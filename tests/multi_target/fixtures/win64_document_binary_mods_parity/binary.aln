@@ -1,0 +1,320 @@
+;;; ELF64, Mach-O64 and COFF headers were independently packed with Python struct.
+;;; LEB128 bytes were computed with shift/mask loops, not the library encoders.
+;;; The Wasm function computes 3*x+6; DWARF2 rows follow its explicit line-state opcodes.
+(import w :as w)
+(import result :as r)
+(import binfmt_wire :as bw)
+(import binfmt :as bf)
+(import elf :as elf)
+(import macho :as mach)
+(import pe :as pe)
+(import android_so :as android)
+(import wasm :as vm)
+(import wasm_bin :as wb)
+(import wasm_num :as wn)
+(import dwarf_line :as dw)
+;; Verify each complete named reference row.
+(def- wire-vectors-0 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check (at row 3) (bw/read-uleb128 (w/bytes (at row 0)) (at row 1) (at row 2)) (at row 4))
+        (wire-vectors-0 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- wire-vectors-1 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check (at row 3) (bw/read-sleb128 (w/bytes (at row 0)) (at row 1) (at row 2)) (at row 4))
+        (wire-vectors-1 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- wire-vectors-2 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check (at row 3) (bw/read-uleb128-u32 (w/bytes (at row 0)) (at row 1) (at row 2)) (at row 4))
+        (wire-vectors-2 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- wire-vectors-3 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 3) (bw/fits? (at row 0) (at row 1) (at row 2)) (at row 4)) (wire-vectors-3 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- wire-vectors-4 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check (at row 4) (bw/table-fits? (at row 0) (at row 1) (at row 2) (at row 3)) (at row 5))
+        (wire-vectors-4 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- wire-vectors-5 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat (w/check (at row 3) (bw/align-up (at row 0) (at row 1) (at row 2)) (at row 4)) (wire-vectors-5 (cdr rows))))))
+;; Verify each complete named reference row.
+(def- wire-vectors-6 ((rows (list (vec any)))) -> str
+  (if
+    (null rows)
+    ""
+    (let
+      ((row (car rows)))
+      (cat
+        (w/check
+          (at row 5)
+          (bw/read-cstr (w/bytes (at row 0)) (at row 1) (at row 2) (at row 3) (at row 4))
+          (at row 6))
+        (wire-vectors-6 (cdr rows))))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- wire () -> str
+  (cat
+    (wire-vectors-0
+      (list
+        (vec "00" 0 1 "uleb.0" (r/Ok (cons 0 1)))
+        (vec "7f" 0 1 "uleb.127" (r/Ok (cons 127 1)))
+        (vec "8001" 0 2 "uleb.128" (r/Ok (cons 128 2)))
+        (vec "e58e26" 0 3 "uleb.624485" (r/Ok (cons 624485 3)))
+        (vec "ffffffff0f" 0 5 "uleb.4294967295" (r/Ok (cons 4294967295 5)))
+        (vec "8080808010" 0 5 "uleb.4294967296" (r/Ok (cons 4294967296 5)))
+        (vec "808080808080808001" 0 9 "uleb.72057594037927936" (r/Ok (cons 72057594037927936 9)))
+        (vec "ffffffffffffffffff01" 0 10 "uleb.18446744073709551615" (r/Ok (cons 18446744073709551615 10)))
+        (vec "80" 0 1 "uleb.truncated" (r/Err "binfmt: truncated uleb128"))
+        (vec "ffffffffffffffffff02" 0 10 "uleb.overflow" (r/Err "binfmt: uleb128 overflows u64"))))
+    (wire-vectors-1
+      (list
+        (vec "00" 0 1 "sleb.0" (r/Ok (cons 0 1)))
+        (vec "3f" 0 1 "sleb.63" (r/Ok (cons 63 1)))
+        (vec "c000" 0 2 "sleb.64" (r/Ok (cons 64 2)))
+        (vec "7f" 0 1 "sleb.-1" (r/Ok (cons -1 1)))
+        (vec "40" 0 1 "sleb.-64" (r/Ok (cons -64 1)))
+        (vec "bf7f" 0 2 "sleb.-65" (r/Ok (cons -65 2)))
+        (vec "9bf159" 0 3 "sleb.-624485" (r/Ok (cons -624485 3)))
+        (vec "ffffffffffffffffff00" 0 10 "sleb.9223372036854775807" (r/Ok (cons 9223372036854775807 10)))
+        (vec "8080808080808080807f" 0 10 "sleb.-9223372036854775808" (r/Ok (cons -9223372036854775808 10)))
+        (vec "80" 0 1 "sleb.truncated" (r/Err "binfmt: truncated sleb128"))
+        (vec "80808080808080808001" 0 10 "sleb.overflow" (r/Err "binfmt: sleb128 overflows i64"))))
+    (wire-vectors-2
+      (list
+        (vec "ffffffff0f" 0 5 "uleb.u32.N" (r/Ok (cons 4294967295 5)))
+        (vec "8080808010" 0 5 "uleb.u32.N1" (r/Err "binfmt: uleb128 exceeds u32"))))
+    (wire-vectors-3 (list (vec 5 3 8 "fits.N" t) (vec 5 4 8 "fits.N1" nil) (vec -1 1 8 "fits.negative" nil)))
+    (wire-vectors-4
+      (list
+        (vec 4 2 2 8 "table.N" t)
+        (vec 4 3 2 8 "table.N1" nil)
+        (vec 8 0 2 8 "table.empty" t)
+        (vec 0 0 0 8 "table.invalid" nil)))
+    (wire-vectors-5
+      (list
+        (vec 8 4 8 "align.exact" 8)
+        (vec 7 4 8 "align.round" 8)
+        (vec 9 4 8 "align.N1" -1)
+        (vec 7 3 8 "align.bad-power" -1)
+        (vec 7 4 7 "align.bad-pad" -1)))
+    (wire-vectors-6
+      (list
+        (vec "61626300" 0 4 0 3 "cstr.N" (r/Ok "abc"))
+        (vec "6162636400" 0 5 0 3 "cstr.N1" (r/Err "binfmt: unterminated or oversized string table entry"))))
+    (w/check "cstr.offset" (bw/read-cstr "abc" 0 3 3 3) (r/Err "binfmt: string table offset out of bounds"))
+    (w/check "endian.u32.False" (bw/u32-at (w/bytes "674523f1") 0 nil) 4045620583)
+    (w/check "endian.i32.False" (bw/i32-at (w/bytes "674523f1") 0 nil) -249346713)
+    (w/check "endian.u32.True" (bw/u32-at (w/bytes "f1234567") 0 t) 4045620583)
+    (w/check "endian.i32.True" (bw/i32-at (w/bytes "f1234567") 0 t) -249346713)))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- native () -> str
+  (let*
+    ((ef (w/must (elf/elf-parse (w/bytes "7f454c4602010100000000000000000002003e000100000000104000000000000000000000000000000000000000000000000000400038000000400000000000"))))
+      (mf (w/must (mach/macho-parse (w/bytes "cffaedfe07000001030000000200000000000000000000000000200000000000"))))
+      (pf (w/must (pe/pe-parse-coff-obj (w/bytes "648600007b000000000000000000000000000000")))))
+    (cat
+      (w/check "elf.header" (elf/elffile-ehdr ef) (elf/make-elfehdr 2 1 1 0 0 2 62 1 4198400 0 0 0 64 56 0 64 0 0))
+      (w/check
+        "elf.tables"
+        (list (elf/elffile-phdrs ef) (elf/elffile-shdrs ef) (elf/elffile-symtab ef) (elf/elffile-dynsym ef))
+        (list (vec) (vec) (vec) (vec)))
+      (w/check
+        "elf.bad-magic"
+        (elf/elf-parse-ehdr
+          (w/bytes
+            "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"))
+        (r/Err "elf: invalid magic"))
+      (w/check "elf.truncated" (elf/elf-parse "") (r/Err "elf: truncated identification header"))
+      (w/check
+        "macho.header"
+        (mach/machofile-header mf)
+        (mach/make-machoheader 4277009103 nil 16777223 3 2 0 0 2097152 0))
+      (w/check "macho.commands" (mach/machofile-load-cmds mf) (vec))
+      (w/check "macho.truncated" (mach/macho-parse "") (r/Err "macho: truncated 64-bit header"))
+      (w/check "coff.header" (pe/pefile-coff pf) (pe/make-pecoffheader 34404 0 123 0 0 0 0))
+      (w/check "coff.options" (pe/pefile-opt pf) (r/None))
+      (w/check "coff.sections" (pe/pefile-sections pf) (vec))
+      (w/check "coff.truncated" (pe/pe-parse-coff-obj "") (r/Err "pe: truncated COFF object header"))
+      (w/check
+        "binfmt.elf"
+        (bf/binfmt-detect
+          (w/bytes
+            "7f454c4602010100000000000000000002003e000100000000104000000000000000000000000000000000000000000000000000400038000000400000000000"))
+        (r/Some 'elf))
+      (w/check
+        "binfmt.macho"
+        (bf/binfmt-detect (w/bytes "cffaedfe07000001030000000200000000000000000000000000200000000000"))
+        (r/Some 'macho))
+      (w/check "binfmt.coff" (bf/binfmt-detect (w/bytes "648600007b000000000000000000000000000000")) (r/None))
+      (w/check "binfmt.unknown" (bf/binfmt-detect "nope") (r/None))
+      (w/check
+        "android.header"
+        (android/android-so-error
+          (w/bytes
+            "7f454c4602010100000000000000000002003e000100000000104000000000000000000000000000000000000000000000000000400038000000400000000000")
+          "Java_"
+          nil)
+        "is not a 64-bit little-endian arm64 ELF shared library")
+      (w/check
+        "android.truncated"
+        (android/android-so-error "" "Java_" nil)
+        "is not a readable ELF file: elf: truncated identification header"))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- wasm () -> str
+  (let*
+    ((mod (w/must (vm/wasm-compile (w/bytes "0061736d0100000001060160017f017f03020100070501016600000a0c010a00200041036c41066a0b"))))
+      (inst (w/must (vm/wasm-instantiate mod (map))))
+      (answer (w/must (vm/wasm-invoke inst "f" (list (vm/WI32 12))))))
+    (cat
+      (w/check "wasm.exports" (vm/wasm-export-names mod) ' ("f"))
+      (w/check "wasm.imports" (vm/wasm-import-names mod) nil)
+      (w/check "wasm.functions" (vm/wasm-func-count mod) 1)
+      (w/check "wasm.answer" (vm/wasmoutcome-vals answer) (list (vm/WI32 42)))
+      (w/check "wasm.no-memory" (vm/wasm-memory-size inst) -1)
+      (w/check "wasm.memory-error" (vm/wasm-memory-read inst 0 1) (r/Err "wasm: out of bounds memory access"))
+      (w/check "wasm.header.N" (wb/wasm-validate-envelope (w/bytes "0061736d01000000") nil) (r/Ok 8))
+      (w/check
+        "wasm.header.N1"
+        (wb/wasm-validate-envelope (w/bytes "0061736d010000") nil)
+        (r/Err "wasm-strict: truncated header (< 8 bytes)"))
+      (w/check
+        "wasm.header.bad"
+        (wb/wasm-validate-envelope (w/bytes "0161736d01000000") nil)
+        (r/Err "wasm-strict: invalid magic or binary version"))
+      (w/check
+        "wasm.section.bad"
+        (wb/wasm-validate-envelope (w/bytes "0061736d01000000010200") nil)
+        (r/Err "wasm-strict: malformed section envelope"))
+      (w/check "wasm.s32" (bind (v q) (wb/rd-s32 (w/bytes "7f") 0 1) (vec v q)) (vec 4294967295 1))
+      (w/check "wasm.u32.N" (bind (v q) (wb/rd-u32 (w/bytes "ffffffff0f") 0 5) (vec v q)) (vec 4294967295 5))
+      (w/check "wasm.u32.N1" (bind (v q) (wb/rd-u32 (w/bytes "8080808010") 0 5) (vec v q)) (vec 0 -3))
+      (w/check "wasm.u32.overlong" (bind (v q) (wb/rd-u32 (w/bytes "808080808000") 0 6) (vec v q)) (vec 0 -2))
+      (w/check "wasm.u32.truncated" (bind (v q) (wb/rd-u32 (w/bytes "80") 0 1) (vec v q)) (vec 0 -1))
+      (w/check
+        "wasm.error-text"
+        (wb/rd-err -3 "integer" 4)
+        "wasm: malformed: integer too large (integer at offset 4)")
+      (w/check "wasm.utf8.good" (wb/utf8-ok (w/bytes "41c2a2e282acf0908080") 0 10) t)
+      (w/check "wasm.utf8.overlong" (wb/utf8-ok (w/bytes "c080") 0 2) nil)
+      (w/check "wasm.utf8.surrogate" (wb/utf8-ok (w/bytes "eda080") 0 3) nil)
+      (w/check "wasm.utf8.too-high" (wb/utf8-ok (w/bytes "f4908080") 0 4) nil)
+      (w/check "wasm.signed-word" (wn/s32 4294967295) -1)
+      (w/check "wasm.slots" (wn/tl-slots (list 127 126 125 124 123 0) 0) 10)
+      (w/check "wasm.f32-bits" (wn/f32-bits 1.5) 1069547520))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- dwarf () -> str
+  (let*
+    ((bytes (w/bytes "3900000002001d0000000101fb0e0d0001010101000000010000010066696c652e63000000000000090200100000000000000102040301010204000101"))
+      (lim (bw/binfmt-default-limits))
+      (tbl (w/must (dw/dwarf-line-parse bytes nil 8 lim)))
+      ;; With base 13, range 14 and line-base -5, 0x12 emits (4096,1),
+      ;; and 0x4B advances address by 4 and line by 1 without standard opcodes.
+      (special (w/must (dw/dwarf-line-parse
+        (w/bytes "3500000002001d0000000101fb0e0d0001010101000000010000010066696c652e6300000000000009020010000000000000124b0204000101") nil 8 lim))))
+    (cat
+      (w/check
+        "dwarf.rows"
+        (dw/dwarflinetable-rows tbl)
+        (vec
+          (dw/make-dwarflineentry 4096 "file.c" "" 1 1 0 t nil nil nil 0 0)
+          (dw/make-dwarflineentry 4100 "file.c" "" 1 2 0 t nil nil nil 0 0)
+          (dw/make-dwarflineentry 4104 "file.c" "" 1 2 0 t t nil nil 0 0)))
+      (w/check "dwarf.special.rows" (dw/dwarflinetable-rows special)
+        (vec
+          (dw/make-dwarflineentry 4096 "file.c" "" 1 1 0 t nil nil nil 0 0)
+          (dw/make-dwarflineentry 4100 "file.c" "" 1 2 0 t nil nil nil 0 0)
+          (dw/make-dwarflineentry 4104 "file.c" "" 1 2 0 t t nil nil 0 0)))
+      (w/check "dwarf.special.ranges" (dw/dwarflinetable-ranges special)
+        (vec (dw/make-dwarflinerange 4096 4100 "file.c" 1 0 t) (dw/make-dwarflinerange 4100 4104 "file.c" 2 0 t)))
+      (w/check
+        "dwarf.ranges"
+        (dw/dwarflinetable-ranges tbl)
+        (vec (dw/make-dwarflinerange 4096 4100 "file.c" 1 0 t) (dw/make-dwarflinerange 4100 4104 "file.c" 2 0 t)))
+      (w/check "dwarf.tree" (dw/dwarflinetable-max-ends tbl) (vec -1 4104 4100 4104))
+      (w/check "dwarf.units" (dw/dwarflinetable-unit-count tbl) 1)
+      (w/check "dwarf.lookup.start" (dw/dwarf-addr2line tbl 4096) (r/Some (cons "file.c" 1)))
+      (w/check "dwarf.lookup.next" (dw/dwarf-addr2line tbl 4100) (r/Some (cons "file.c" 2)))
+      (w/check "dwarf.lookup.last" (dw/dwarf-addr2line tbl 4103) (r/Some (cons "file.c" 2)))
+      (w/check "dwarf.lookup.end" (dw/dwarf-addr2line tbl 4104) (r/None))
+      (w/check "dwarf.lookup.before" (dw/dwarf-addr2line tbl 4095) (r/None))
+      (w/check "dwarf.rows.N" (dw/dwarf-line-parse bytes nil 8 (bw/binfmtlimits-with-max-line-rows lim 3)) (r/Ok tbl))
+      (w/check
+        "dwarf.rows.N1"
+        (dw/dwarf-line-parse bytes nil 8 (bw/binfmtlimits-with-max-line-rows lim 2))
+        (r/Err "dwarf: line row limit exceeded")))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- primitive-branches () -> str
+  (cat
+    (w/check "uleb.empty" (bw/read-uleb128 "" 0 0) (r/Err "binfmt: truncated uleb128"))
+    (w/check "sleb.empty" (bw/read-sleb128 "" 0 0) (r/Err "binfmt: truncated sleb128"))
+    (w/check "uleb.wide.truncated" (bw/read-uleb128 (w/bytes "8080808080808080") 0 8) (r/Err "binfmt: truncated uleb128"))
+    (w/check "sleb.wide.truncated" (bw/read-sleb128 (w/bytes "8080808080808080") 0 8) (r/Err "binfmt: truncated sleb128"))
+    (w/check "uleb.u32.empty" (bw/read-uleb128-u32 "" 0 0) (r/Err "binfmt: truncated uleb128"))
+    (w/check "uleb.u32.one" (bw/read-uleb128-u32 (w/bytes "01") 0 1) (r/Ok (cons 1 1)))
+    (w/check "uleb.u32.two" (bw/read-uleb128-u32 (w/bytes "8001") 0 2) (r/Ok (cons 128 2)))
+    (w/check "uleb.u32.truncated" (bw/read-uleb128-u32 (w/bytes "80") 0 1) (r/Err "binfmt: truncated uleb128"))
+    (w/check "uleb.u32.long-truncated" (bw/read-uleb128-u32 (w/bytes "8080808080") 0 5) (r/Err "binfmt: truncated uleb128"))
+    (w/check "i64.limbs.positive" (bw/i64-from-limbs 3 0) 3)
+    (w/check "i64.limbs.negative" (bw/i64-from-limbs 3 4294967295) -4294967293)
+    (w/check "wasm.f32.nan" (wn/f32-bits (bits->f64 9221120237041090560)) 2143289344)
+    (w/check "wasm.s32.positive-multi" (bind (v q) (wb/rd-s32 (w/bytes "e58e26") 0 3) (vec v q)) (vec 624485 3))
+    (w/check "wasm.s32.full-positive" (bind (v q) (wb/rd-s32 (w/bytes "ffffffff07") 0 5) (vec v q)) (vec 2147483647 5))
+    (w/check "fits.bad-size" (bw/fits? 0 -1 8) nil)
+    (w/check "fits.bad-start" (bw/fits? 9 0 8) nil)
+    (w/check "table.bad-off" (bw/table-fits? -1 0 2 8) nil)
+    (w/check "table.bad-count" (bw/table-fits? 0 -1 2 8) nil)
+    (w/check "table.bad-end" (bw/table-fits? 9 0 2 8) nil)
+    (w/check "align.bad-n" (bw/align-up -1 4 8) -1)
+    (w/check "align.bad-a" (bw/align-up 1 0 8) -1)
+    (w/check "endian.i32.positive" (bw/i32-at (w/bytes "01000000") 0 nil) 1)
+    (w/check "wasm.u32.zero" (bind (v q) (wb/rd-u32 (w/bytes "00") 0 1) (vec v q)) (vec 0 1))
+    (w/check "wasm.u32.multibyte" (bind (v q) (wb/rd-u32 (w/bytes "e58e26") 0 3) (vec v q)) (vec 624485 3))
+    (w/check "wasm.u32.empty" (bind (v q) (wb/rd-u32 "" 0 0) (vec v q)) (vec 0 -1))
+    (w/check "wasm.s32.zero" (bind (v q) (wb/rd-s32 (w/bytes "00") 0 1) (vec v q)) (vec 0 1))
+    (w/check "wasm.s32.empty" (bind (v q) (wb/rd-s32 "" 0 0) (vec v q)) (vec 0 -1))
+    (w/check "wasm.s32.multibyte" (bind (v q) (wb/rd-s32 (w/bytes "9bf159") 0 3) (vec v q)) (vec 4294342811 3))
+    (w/check "wasm.s32.truncated" (bind (v q) (wb/rd-s32 (w/bytes "80") 0 1) (vec v q)) (vec 0 -1))
+    (w/check "wasm.s32.overlong" (bind (v q) (wb/rd-s32 (w/bytes "808080808000") 0 6) (vec v q)) (vec 0 -2))
+    (w/check "wasm.s32.overflow" (bind (v q) (wb/rd-s32 (w/bytes "8080808010") 0 5) (vec v q)) (vec 0 -3))
+    (w/check "wasm.s32.full" (bind (v q) (wb/rd-s32 (w/bytes "ffffffff7f") 0 5) (vec v q)) (vec 4294967295 5))
+    (w/check "wasm.utf8.ascii8" (wb/utf8-ok "abcdefgh" 0 8) t)
+    (w/check "wasm.utf8.ascii4" (wb/utf8-ok "abcd" 0 4) t)
+    (w/check "wasm.utf8.ascii1" (wb/utf8-ok "a" 0 1) t)
+    (w/check "wasm.utf8.bad-lead" (wb/utf8-ok (w/bytes "80") 0 1) nil)
+    (w/check "wasm.utf8.short2" (wb/utf8-ok (w/bytes "c2") 0 1) nil)
+    (w/check "wasm.utf8.short3" (wb/utf8-ok (w/bytes "e2a0") 0 2) nil)
+    (w/check "wasm.utf8.short4" (wb/utf8-ok (w/bytes "f0a080") 0 3) nil)
+    (w/check "wasm.utf8.bad-high" (wb/utf8-ok (w/bytes "f5a08080") 0 4) nil)))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (wire) (primitive-branches) (native) (dwarf) (wasm))))

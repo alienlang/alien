@@ -1,0 +1,142 @@
+;;; Golden HTML trees follow WHATWG implied tbody, adoption and foreign-name rules.
+;;; Selector counts and specificity are independent of arena handles.
+;;; SVG vectors use CSS 96 dpi units and independently computed affine multiplication.
+(import w :as w)
+(import result :as r)
+(import html5 :as h)
+(import html5_sanitize :as san)
+(import css_selector :as css)
+(import css_selector_parse :as cp)
+(import svg :as svg)
+(import svg_parse :as sp)
+(import raster_math :as m)
+(import raster_path :as p)
+(import raster_scan :as sc)
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- tree () -> str
+  (let*
+    ((src "<p id=x class='a b'>A&amp;B<br>C</p>")
+      (doc (w/must (h/html-parse src)))
+      (one (w/must (css/css-query-one doc "p#x.a")))
+      (out "<html><head></head><body><p id=\"x\" class=\"a b\">A&amp;B<br>C</p></body></html>"))
+    (cat
+      (w/check "html.tree" (h/html-serialize doc) (r/Ok out))
+      (w/check "html.text" (h/html-text-content doc one) "A&BC")
+      (w/check "html.attrs" (h/html-attrs doc one) (list (cons "id" "x") (cons "class" "a b")))
+      (w/check "html.kind" (h/html-node-kind doc one) 'element)
+      (w/check "html.tag" (h/html-tag-name doc one) "p")
+      (w/check "html.quirks" (h/htmldoc-quirks doc) 1)
+      (w/check
+        "html.input.N"
+        (h/html-serialize (w/must (h/html-parse-opts src (h/html-limits (len src) 512 100 2 1000))))
+        (r/Ok out))
+      (w/check
+        "html.input.N1"
+        (h/html-parse-opts (cat src " ") (h/html-limits (len src) 512 100 2 1000))
+        (r/Err "html5: input exceeds max-bytes"))
+      (w/check
+        "html.attrs.N1"
+        (h/html-parse-opts "<p a=1 b=2 c=3>x" (h/html-limits 1000 512 100 2 1000))
+        (r/Err "html5: element exceeds max-attrs"))
+      (w/check "html.output.N" (h/html-serialize-opts doc (h/html-limits 1000 512 100 10 (len out))) (r/Ok out))
+      (w/check
+        "html.output.N1"
+        (h/html-serialize-opts doc (h/html-limits 1000 512 100 10 (fx- (len out) 1)))
+        (r/Err "html5: output exceeds max-output bytes"))
+      (w/check "html.invalid-handle" (h/html-outer-html doc -1) (r/Err "html5: invalid node handle"))
+      (w/check
+        "html.table"
+        (h/html-serialize (w/must (h/html-parse "<table><tr><td>x</table>")))
+        (r/Ok "<html><head></head><body><table><tbody><tr><td>x</td></tr></tbody></table></body></html>"))
+      (w/check
+        "html.adoption"
+        (h/html-serialize (w/must (h/html-parse "<b><i>x</b>y</i>")))
+        (r/Ok "<html><head></head><body><b><i>x</i></b><i>y</i></body></html>"))
+      ;; A div above the formatting element forces adoption agency steps 4.10-4.19.
+      (w/check
+        "html.adoption.furthest-block"
+        (h/html-serialize (w/must (h/html-parse "<b>one<div>two</b>three</div>")))
+        (r/Ok "<html><head></head><body><b>one</b><div><b>two</b>three</div></body></html>"))
+      (w/check
+        "html.fragment"
+        (h/html-serialize (w/must (h/html-parse-fragment "&lt;&#65;&#x42;&quot;&apos;")))
+        (r/Ok "&lt;AB\"'"))
+      (w/check
+        "html.foreign"
+        (h/html-serialize (w/must (h/html-parse-fragment "<svg viewbox='0 0 1 1'><lineargradient/></svg>")))
+        (r/Ok "<svg viewBox=\"0 0 1 1\"><linearGradient></linearGradient></svg>")))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- selectors () -> str
+  (let
+    ((doc (w/must (h/html-parse
+      "<ul><li class=a>A<li class=b>B<li class=a>C</ul><a><span class=b>D</span></a><a><i><span class=b>N</span></i></a>"))))
+    (cat
+      (w/check "css.child" (len (w/must (css/css-query-all doc "a > .b"))) 1)
+      (w/check "css.descendant" (len (w/must (css/css-query-all doc "a .b"))) 2)
+      (w/check "css.list.child" (len (w/must (css/css-query-all doc "ul > li"))) 3)
+      (w/check "css.nth" (len (w/must (css/css-query-all doc "li:nth-child(2n+1)"))) 2)
+      (w/check "css.not" (len (w/must (css/css-query-all doc "li:not(.a)"))) 1)
+      (w/check "css.has" (len (w/must (css/css-query-all doc "a:has(> .b)"))) 1)
+      (w/check "css.has.descendant" (len (w/must (css/css-query-all doc "a:has(.b)"))) 2)
+      (w/check "css.none" (css/css-query-all doc ".absent") (r/Ok nil))
+      (w/check
+        "css.specificity"
+        (css/css-specificity "div#x.a, :where(#x), :is(.a,#x), li:nth-child(2n of #x)")
+        (r/Ok ' ((1 1 1) (0 0 0) (1 0 0) (1 1 1))))
+      (w/check "css.limit.N" (cp/cssselector-src (w/must (cp/css-parse-limited "div.a" 5))) "div.a")
+      (w/check "css.limit.N1" (cp/css-parse-limited "div.ab" 5) (r/Err "css: selector exceeds max-bytes"))
+      (w/check "css.invalid-type" (cp/css-parse-selector 1) (r/Err "css: selector must be a string")))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- sanitize () -> str
+  (cat
+    (w/check "sanitize.script" (san/html-sanitize "<p>A<script>alert(1)</script>B</p>") (r/Ok "<p>AB</p>"))
+    (w/check "sanitize.url" (san/html-sanitize "<a href='javascript:alert(1)' onclick='x'>X</a>") (r/Ok "<a>X</a>"))
+    (w/check "sanitize.allowed" (san/html-sanitize "<p><b>A&amp;B</b></p>") (r/Ok "<p><b>A&amp;B</b></p>"))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- vector-graphics () -> str
+  (let*
+    ((mat (svg/svg-parse-transform "translate(10 20) scale(2 3)"))
+      (path (w/must (svg/svg-parse-path-d "M1 2 l3 4 H8 V9 z" 5))))
+    (cat
+      (w/check
+        "svg.matrix"
+        (list (m/matrix-a mat) (m/matrix-b mat) (m/matrix-c mat) (m/matrix-d mat) (m/matrix-e mat) (m/matrix-f mat))
+        '
+        (2.0 0.0 0.0 3.0 10.0 20.0))
+      (w/near "svg.inches" (sp/svg-parse-length "2in" 200.0 -1.0) 192.0 1.0e-12)
+      (w/near "svg.percent" (sp/svg-parse-length "25%" 200.0 -1.0) 50.0 1.0e-12)
+      (w/near "svg.bad-unit" (sp/svg-parse-length "2qq" 200.0 -1.0) -1.0 0.0)
+      (w/check "svg.color" (svg/svg-parse-color "#123456") (sp/SvgPaintColor (sc/rgba 18 52 86 255)))
+      (w/check "svg.none" (svg/svg-parse-color "none") (sp/SvgPaintNone))
+      (w/check "svg.current" (svg/svg-parse-color "currentColor") (sp/SvgPaintCurrent))
+      (w/check "svg.url" (svg/svg-parse-color "url(#g)") (sp/SvgPaintUrl "g"))
+      (w/check "svg.invalid-color" (svg/svg-parse-color "#12xz56") nil)
+      (w/check
+        "svg.style"
+        (sp/svg-parse-style-attr "fill: red; stroke: blue; fill: green")
+        (map "fill" "green" "stroke" "blue"))
+      (w/check
+        "svg.path.N"
+        (p/path-cmds path)
+        (list (p/PMove 1.0 2.0) (p/PLine 4.0 6.0) (p/PLine 8.0 6.0) (p/PLine 8.0 9.0) (p/PClose)))
+      (w/check "svg.path.N1" (svg/svg-parse-path-d "M1 2 l3 4 H8 V9 z" 4) (r/Err "svg: path exceeds segment limit")))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def- structural-limits () -> str
+  (let*
+    ((src "<!DOCTYPE html><html><head></head><body><p>x</p></body></html>")
+      (out "<!DOCTYPE html><html><head></head><body><p>x</p></body></html>"))
+    (cat
+      (w/check "html.fast" (h/html-serialize (w/must (h/html-parse src))) (r/Ok out))
+      (w/check "html.type" (h/html-parse 1) (r/Err "html5: input must be a string"))
+      (w/check "html.fragment.type" (h/html-parse-fragment 1) (r/Err "html5: input must be a string"))
+      (w/check
+        "html.nodes.N"
+        (h/html-serialize (w/must (h/html-parse-opts "<p>x" (h/html-limits 100 512 6 10 100))))
+        (r/Ok "<html><head></head><body><p>x</p></body></html>"))
+      (w/check
+        "html.nodes.N1"
+        (h/html-parse-opts "<p>x<i>" (h/html-limits 100 512 6 10 100))
+        (r/Err "html5: document exceeds max-nodes")))))
+;; Assert deterministic values, exact errors and boundary behavior.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (tree) (selectors) (sanitize) (vector-graphics) (structural-limits))))

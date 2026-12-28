@@ -120,6 +120,7 @@
     "win64_rpc_obs_parity_test.aln"
     "phase2b_apple_test.aln"
     "win64_cli_flags_errors_parity_test.aln"
+    "win64_document_binary_mods_parity_test.aln"
     "win64_formats_parsers_parity_test.aln"
     "win64_checked_media_net_parity_test.aln"
     "android_ndk_test.aln"
