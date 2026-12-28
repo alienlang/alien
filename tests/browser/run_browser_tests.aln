@@ -23,7 +23,16 @@
 ;;;  18. AlienBrowser V17 Hygiene & Consolidation Gate (zero JS/os_browser/storage_wal/omnibox/reader/aml_parse/session/legacy_html imports in cold web-wasm, <=1,450 LOC Wave R0 cap on `lib/browser/*.aln`, zero paint/media imports in `browser_wasm_js.aln`, `smoke_v17.aln` AOT-only C11 + 0 VM/reload/tape symbols + AMBC mode)
 ;;;  19. AlienBrowser V15 Web Minifier, Mobile Wasm32 Ratchet & AlienOS Desktop Shell Non-Regression Gate
 ;;;  20. AlienBrowser V15 Sub-750 KiB Cold Wasm32 Ratchet, Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E Gate
-;;; Every build artifact goes to a private per-run sh/with-temp-dir directory, so concurrent runs never collide.
+;;; The suite builds each shared bundle once, then runs the independent gate jobs in parallel, so no gate pays for
+;;; a bundle another gate already built. `BROWSER_TEST_JOBS` sets the worker count outright. The default is
+;;; `min(4, nproc)`, capped further by the memory the host actually has at 6.5 GiB per worker for the largest -O2
+;;; compile, which means a 16 GiB CI runner runs two workers even though its four cores would fit more. Every build
+;;; artifact goes to a private per-run sh/with-temp-dir directory, with a directory of its own for each job and
+;;; read-only shared directories for the bundles, so concurrent jobs and runs never collide. Jobs without a
+;;; wall-clock budget run under `nice`, so the layout, hover and regression timing checks keep the core they had
+;;; when the suite was serial while compiles fill whatever is left. Jobs stay in the runner's own process group,
+;;; so an outer timeout or Ctrl-C reaches all of them at once. Results print in gate
+;;; order however the jobs finish, and a failed job never hides the checks that used to run after it.
 ;;; Without `lean` the two Lean gates print `[SKIP]`; with `--require-lean` a missing `lean` fails closed instead.
 ;;; Run: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln [--require-lean]
 ;;; Wave 12A only: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln -- --w12a-only
@@ -53,7 +62,7 @@
 
 ;; Run one shell gate, preserving child [SKIP] lines; returns (fails . skips).
 (def- run-cmd ((label str) (cmd str)) -> (pair i64 i64) (!io !exec)
-  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" cmd) "")))
+  (let ((r (sh/exec-cmd (shell-argv cmd nil (has-bin? "/usr/bin/setpriv")) "")))
     (if (= (at r 0) 0)
       (let* ((out-sk (print-skip-lines-go (s/split-lines (at r 1)) nil))
              (err-sk (print-skip-lines-go (s/split-lines (at r 2)) nil))
@@ -71,12 +80,234 @@
   (let ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "PATH=\"$HOME/.local/bin:$PATH\" command -v " name " >/dev/null 2>&1")) "")))
     (= (at r 0) 0)))
 
-;; A Lean gate: run cmd when lean exists; otherwise `[SKIP]` (counted skip), or failure under `--require-lean`.
-(def- lean-gate ((label str) (cmd str) (require-lean bool)) -> (pair i64 i64) (!io !exec)
+;; Argv for one shell command, kept in the runner's own process group so an outer `timeout`, Ctrl-C, SIGHUP or a
+;; kill to the group reaches every job immediately. Where the host has it, `/usr/bin/setpriv --pdeathsig KILL` also
+;; ends the job shell the moment the runner itself dies. A server a suite detaches into a group of its own can
+;; still outlive cancellation, exactly as it could when the suite ran serially, since the kernel clears the
+;; parent-death signal for children and this file launches no such server itself to prefix.
+(def- shell-argv ((cmd str) (nice? bool) (setpriv? bool)) -> (list str)
+  (let ((inner (if nice? (list "nice" "-n" "10" "/bin/sh" "-c" cmd) (list "/bin/sh" "-c" cmd))))
+    (if setpriv? (append (list "/usr/bin/setpriv" "--pdeathsig" "KILL") inner) inner)))
+
+;; One independently schedulable shell command: a scheduling priority, a name that also names its private
+;; directory, and the command itself. Priorities are rough seconds from a 4-vCPU profile, with the fixed waits of
+;; the Mac runner and the demo race boosted so their wall clock overlaps compile work. They only order the queue,
+;; so a stale estimate can cost a little tail time and nothing else.
+(type Job (tuple i64 str str bool))
+
+;; One reported gate: its label, a preset result line for a gate that runs nothing (a skip, or a missing required
+;; tool), that preset's failure and skip counts, the shared-bundle jobs that must finish before any gate runs, and
+;; the gate's own jobs.
+(type Gate (tuple str str i64 i64 (list Job) (list Job)))
+
+;; A job tagged with the index of the gate it reports under.
+(type Scheduled (tuple i64 Job))
+
+;; A finished job: gate index, job name, exit code, stdout and stderr.
+(type Done (tuple i64 str i64 str str))
+
+;; The sh/run-parallel spec and result shapes this runner submits and reads back.
+(type Spec (tuple i64 (list str) (? (list (pair str (? str)))) (? str) (? i64)))
+(type Res (tuple i64 i64 str str i64))
+
+;; What the gate builders share: the run's temp dir, and whether node, a C compiler and lean are present.
+(type Ctx (tuple str bool bool bool))
+
+;; The read-only directory holding the Wasm32 bundles every consumer gate shares.
+(def- shared-wasm ((c Ctx)) -> str (cat (at c 0) "/shared-wasm"))
+
+;; The read-only directory holding the mobile app builds gates 17 and 18 share.
+(def- shared-touch ((c Ctx)) -> str (cat (at c 0) "/shared-touch"))
+
+;; A job that builds its command from a private directory inside the run's temp dir, created before the command
+;; runs, so no two jobs can write the same path. Most jobs are compile work with no wall-clock budget, and those
+;; run under `nice`.
+(def- job-in ((tmp str) (prio i64) (name str) (mk (fn (str) str))) -> Job
+  (let ((dir (cat tmp "/" name)))
+    (vec prio name (cat "mkdir -p " dir " && " (mk dir)) nil)))
+
+;; The same, for a job carrying a wall-clock budget or a timeout: the demo race's layout and hover limits, the
+;; regression suites' millisecond guards, Wave 12A's timeouts, and the Mac runner's server waits. These keep full
+;; scheduler priority, because six workers without it were enough to push a 4k flex layout past its budget, and
+;; capping the pool at four workers only narrows that margin rather than removing the risk.
+(def- job-timed ((tmp str) (prio i64) (name str) (mk (fn (str) str))) -> Job
+  (let ((j (job-in tmp prio name mk)))
+    (vec (at j 0) (at j 1) (at j 2) t)))
+
+;; A gate whose jobs all run.
+(def- gate ((label str) (early (list Job)) (jobs (list Job))) -> Gate
+  (vec label "" 0 0 early jobs))
+
+;; A gate that runs nothing and reports the given line and counts as they stand.
+(def- preset-gate ((label str) (line str) (fails i64) (skips i64)) -> Gate
+  (vec label line fails skips nil nil))
+
+;; A Lean gate: its jobs when lean exists, otherwise `[SKIP]`, or a failure under `--require-lean`.
+(def- lean-gate ((label str) (jobs (list Job)) (lean? bool) (require-lean bool)) -> Gate
   (cond
-    ((has-bin? "lean") (run-cmd label cmd))
-    (require-lean (progn (print (cat "[FAIL] " label ": lean not on PATH (--require-lean)\n")) (cons 1 0)))
-    (t (progn (print (cat "[SKIP] " label " (lean not on PATH)\n")) (cons 0 1)))))
+    (lean? (gate label nil jobs))
+    (require-lean (preset-gate label (cat "[FAIL] " label ": lean not on PATH (--require-lean)\n") 1 0))
+    (t (preset-gate label (cat "[SKIP] " label " (lean not on PATH)\n") 0 1))))
+
+;; A Node gate: its jobs when node exists, otherwise the gate's own `[SKIP]` line.
+(def- node-gate ((label str) (skip-line str) (early (list Job)) (jobs (list Job)) (node? bool)) -> Gate
+  (if node? (gate label early jobs) (preset-gate label skip-line 0 1)))
+
+;; Tag jobs with their gate index, accumulating in reverse.
+(def- tag-jobs ((idx i64) (jobs (list Job)) (acc (list Scheduled))) -> (list Scheduled)
+  (if (null jobs)
+    acc
+    (tag-jobs idx (cdr jobs) (cons (vec idx (car jobs)) acc))))
+
+;; Collect one phase across every gate: the shared-bundle jobs when early?, and the gates' own jobs otherwise.
+(def- phase-jobs-go ((gates (list Gate)) (idx i64) (early? bool) (acc (list Scheduled))) -> (list Scheduled)
+  (if (null gates)
+    acc
+    (phase-jobs-go (cdr gates) (fx+ idx 1) early?
+                   (tag-jobs idx (if early? (at (car gates) 4) (at (car gates) 5)) acc))))
+
+;; Insert a job into a list ordered by falling priority, which is what keeps the tail short: a worker that frees
+;; up late should find small jobs left, not the largest compile in the suite.
+(def- insert-job ((x Scheduled) (xs (list Scheduled))) -> (list Scheduled)
+  (cond
+    ((null xs) (list x))
+    ((fx>= (at (at x 1) 0) (at (at (car xs) 1) 0)) (cons x xs))
+    (t (cons (car xs) (insert-job x (cdr xs))))))
+
+;; Sort jobs by falling priority. The suite has well under a hundred jobs, so insertion sort is plenty.
+(def- sort-jobs ((xs (list Scheduled)) (acc (list Scheduled))) -> (list Scheduled)
+  (if (null xs) acc (sort-jobs (cdr xs) (insert-job (car xs) acc))))
+
+;; Turn scheduled jobs into sh/run-parallel specs. No job gets a timeout here, because the serial runner had none
+;; either and a slow runner must fail a real check rather than a budget nobody chose. A host without `nice` runs
+;; every job at the same priority instead, which is the serial runner's behavior with less margin.
+(def- job-specs ((xs (list Scheduled)) (nice? bool) (setpriv? bool) (acc (list Spec))) -> (list Spec)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (job-specs (cdr xs) nice? setpriv?
+                 (cons (vec (at x 0) (shell-argv (at (at x 1) 2) (and nice? (not (at (at x 1) 3))) setpriv?) nil nil nil) acc)))))
+
+;; Pair results back with the jobs that produced them, which holds because run-parallel answers in submission
+;; order however the workers finished.
+(def- zip-done ((xs (list Scheduled)) (rs (list Res)) (acc (list Done))) -> (list Done)
+  (if (or (null xs) (null rs))
+    (reverse acc)
+    (let ((x (car xs)) (r (car rs)))
+      (zip-done (cdr xs) (cdr rs) (cons (vec (at x 0) (at (at x 1) 1) (at r 1) (at r 2) (at r 3)) acc)))))
+
+;; Run one phase across the worker pool and return every job's outcome.
+(def- run-phase ((workers i64) (gates (list Gate)) (early? bool)) -> (list Done) (!io !fs-ro !exec !actors !try)
+  (let ((xs (sort-jobs (phase-jobs-go gates 0 early? nil) nil)))
+    (if (null xs)
+      nil
+      (let (((rs (list Res)) (sh/run-parallel workers (job-specs xs (has-bin? "nice") (has-bin? "/usr/bin/setpriv") nil))))
+        (zip-done xs rs nil)))))
+
+;; The finished jobs that report under one gate.
+(def- done-for ((idx i64) (done (list Done)) (acc (list Done))) -> (list Done)
+  (cond
+    ((null done) (reverse acc))
+    ((fx= (at (car done) 0) idx) (done-for idx (cdr done) (cons (car done) acc)))
+    (t (done-for idx (cdr done) acc))))
+
+;; True when any job in the list exited nonzero.
+(def- any-failed? ((done (list Done))) -> bool
+  (and (not (null done)) (or (not (fx= (at (car done) 2) 0)) (any-failed? (cdr done)))))
+
+;; Print every child [SKIP] line a gate's passing jobs produced, so a skipped sub-check can't hide inside a
+;; parallel job or behind another job's failure. A failed job prints its whole output below, skips included. The
+;; result says whether there was one, which is what turns a passing gate's line into [PASS-WITH-SKIPS].
+(def- print-job-skips ((done (list Done))) -> bool !io
+  (if (null done)
+    nil
+    (let ((d (car done)))
+      (if (not (fx= (at d 2) 0))
+        (print-job-skips (cdr done))
+        (let* ((a (print-skip-lines-go (s/split-lines (at d 3)) nil))
+               (b (print-skip-lines-go (s/split-lines (at d 4)) nil))
+               (rest (print-job-skips (cdr done))))
+          (or a b rest))))))
+
+;; Print the output of each job that failed, under its name. The jobs that passed stay quiet, the way the whole
+;; gate used to stay quiet when it passed, so a failure doesn't arrive buried in a dozen successful compiles.
+(def- print-job-failures ((done (list Done))) -> nil !io
+  (if (null done)
+    nil
+    (let ((d (car done)))
+      (if (fx= (at d 2) 0)
+        (print-job-failures (cdr done))
+        (progn (print (cat "--- " (at d 1) " (exit " (str (at d 2)) "):\n" (at d 3) (at d 4) "\n"))
+               (print-job-failures (cdr done)))))))
+
+;; Report one gate in the words the serial runner used, and return its (fails . skips).
+(def- report-gate ((g Gate) (idx i64) (done (list Done))) -> (pair i64 i64) !io
+  (if (fx> (len (at g 1)) 0)
+    (progn (print (at g 1)) (cons (at g 2) (at g 3)))
+    (let ((mine (done-for idx done nil)))
+      (if (any-failed? mine)
+        (progn (print-job-skips mine)
+               (print (cat "[FAIL] " (at g 0) ":\n"))
+               (print-job-failures mine)
+               (cons 1 0))
+        (let ((sk (print-job-skips mine)))
+          (print (cat (if sk "[PASS-WITH-SKIPS] " "[PASS] ") (at g 0) "\n"))
+          (cons 0 (if sk 1 0)))))))
+
+;; Report every gate in order, however their jobs finished.
+(def- report-gates ((gates (list Gate)) (idx i64) (done (list Done))) -> (pair i64 i64) !io
+  (if (null gates)
+    (cons 0 0)
+    (let* ((r (report-gate (car gates) idx done))
+           (rest (report-gates (cdr gates) (fx+ idx 1) done)))
+      (add-res r rest))))
+
+;; The memory this process may use, in bytes: the smallest of the host's total memory and every cgroup limit on
+;; this process's actual path, checking cgroup v2 `memory.max` and v1 `memory.limit_in_bytes` at each ancestor.
+;; Taking the minimum of all of them matters in both directions, since a container on a large machine dies at its
+;; own ceiling while a generous limit above the host's memory promises nothing the host can't give. The textual
+;; `max` and the huge v1 sentinel aren't limits, and a host nobody can read returns nil.
+(def- memory-bytes () -> (? i64) !exec
+  (let* ((cmd (cat "best=''; consider() { case \"$1\" in ''|*[!0-9]*) ;; "
+                   "*) if [ -z \"$best\" ] || [ \"$1\" -lt \"$best\" ]; then best=$1; fi;; esac; }; "
+                   "if [ -r /proc/meminfo ]; then consider \"$(awk '/^MemTotal:/ {print $2 * 1024; exit}' /proc/meminfo)\"; "
+                   "else consider \"$(sysctl -n hw.memsize 2>/dev/null)\"; fi; "
+                   "cg=$(sed -n 's/^0:://p' /proc/self/cgroup 2>/dev/null); "
+                   "while :; do consider \"$(cat \"/sys/fs/cgroup$cg/memory.max\" 2>/dev/null)\"; "
+                   "[ -z \"$cg\" ] && break; cg=${cg%/*}; done; "
+                   "cg=$(sed -n 's/^[^:]*:[^:]*memory[^:]*://p' /proc/self/cgroup 2>/dev/null | head -n 1); "
+                   "while :; do v=$(cat \"/sys/fs/cgroup/memory$cg/memory.limit_in_bytes\" 2>/dev/null); "
+                   "case \"$v\" in ''|*[!0-9]*) ;; *) [ \"$v\" -lt 1099511627776 ] && consider \"$v\";; esac; "
+                   "[ -z \"$cg\" ] && break; cg=${cg%/*}; done; "
+                   "[ -n \"$best\" ] && echo \"$best\""))
+         (r (sh/exec-cmd (list "/bin/sh" "-c" cmd) "")))
+    (if (fx= (at r 0) 0) (s/parse-pos-int (s/trim (at r 1))) nil)))
+
+;; How many heavy compiles the memory can hold at once, at 6.5 GiB for the largest one this suite runs. A 16 GiB
+;; CI runner gets two, which keeps its worst case near 13 GiB rather than trusting the peaks not to line up, and a
+;; host whose memory can't be read gets two as well. At least one worker always runs, as the serial suite did.
+(def- jobs-for-memory ((bytes (? i64))) -> i64
+  (if (null bytes)
+    2
+    (let ((n (fx/ bytes 6979321856)))
+      (if (fx< n 1) 1 n))))
+
+;; The worker count: `BROWSER_TEST_JOBS` when the caller sets a positive integer, and otherwise `min(4, nproc)`
+;; capped by memory. An explicit value wins over both caps, because someone setting it knows their host. A value
+;; that isn't a positive integer fails closed, since silently running some other width would hide the typo in
+;; exactly the run someone set it for. sh/run-parallel clamps the pool to 16 workers on its own.
+(def- browser-test-jobs () -> i64 (!fs-ro !exec)
+  (let* ((raw (sh/getenv "BROWSER_TEST_JOBS"))
+         (cpus (sh/nproc))
+         (by-cpu (cond ((fx< cpus 1) 1) ((fx< cpus 4) cpus) (t 4)))
+         (by-mem (jobs-for-memory (memory-bytes)))
+         (fallback (if (fx< by-mem by-cpu) by-mem by-cpu)))
+    (if (or (null raw) (equal raw ""))
+      fallback
+      (let ((n (s/parse-pos-int raw)))
+        (if (null n)
+          (error (cat "BROWSER_TEST_JOBS must be a positive integer, got: " raw))
+          n)))))
 
 ;; Gate 6 JS checks (parameterized on Wasm exports `e` for BOTH Full `browser_wasm.aln` and V12 Lean Split `browser_wasm_web.aln`):
 ;; generation-scoped node handles, streaming partial->final render isolation, duplicate/spoof-id password isolation & V11
@@ -183,11 +414,10 @@
     "a.strictEqual(Number(e.browser_web_clear_subresources()),0);e.alien_wasm_free(v9jb,8192);"
     "})(" expr ");"))
 
+;; Verify the shared V16 Diet Wave 6 bundles, which the first phase built once for every gate that reads them.
 ;; Build shell command verifying the V16 Diet Wave 6 3-tier split zero-import Wasm32 Web (< 1.40 MB raw, < 512 KiB gz9) and lazy Media/Tools modules in Node.js.
 (def- gate6-wasm-split-cmd ((tmp str)) -> str
-  (cat "./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_web.aln --out-obj "
-       tmp "/ab_web.wasm && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_media.aln --out-obj "
-       tmp "/ab_media.wasm && node -e '"
+  (cat "node -e '"
        "const fs=require(\"fs\"),zlib=require(\"zlib\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
        "(async()=>{"
        "const wb=fs.readFileSync(\"" tmp "/ab_web.wasm\");a(wb.length<1400000,\"web wasm>=1.40MB: \"+wb.length);"
@@ -281,10 +511,7 @@
 
 ;; Build shell command verifying Full (66 Wasm fn exports (+ memory): 50 browser_* C-ABI + 16 runtime), Slim, and Core zero-import universal Wasm32 profiles.
 (def- gate6-wasm-full-cmd ((tmp str)) -> str
-  (cat "./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --gc-size 4194304 --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm.aln --out-obj "
-       tmp "/ab.wasm && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_slim.aln --out-obj "
-       tmp "/ab_slim.wasm && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_core.aln --out-obj "
-       tmp "/ab_core.wasm && node -e '"
+  (cat "node -e '"
        "const fs=require(\"fs\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
        "function cw(e,f,s,c,ex=null){const{memory:m,alien_wasm_alloc:al,alien_wasm_free:fr}=e,b=s!==null?TE.encode(s):null,ip=b?al(Math.max(1,b.length)):0;"
        "if(b&&b.length)new Uint8Array(m.buffer,ip,b.length).set(b);let cp=c,op=al(cp);try{"
@@ -385,9 +612,7 @@
 ;; Build shell command verifying the V17 Lazy JS zero-import universal Wasm32 worker (<=1.70 MB) in Node.js,
 ;; plus the `--wasm-no-tail-call` tall-image PNG encoder regression probe (`tests/browser/test_png_tall_wasm.aln`).
 (def- gate6-wasm-js-cmd ((tmp str)) -> str
-  (cat "./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --gc-size 4194304 --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_js.aln --out-obj "
-       tmp "/ab_js.wasm && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file tests/browser/test_png_tall_wasm.aln --out-obj "
-       tmp "/png_tall.wasm && node -e '"
+  (cat "node -e '"
        "const fs=require(\"fs\"),a=require(\"assert\");"
        "(async()=>{"
        "const jb=fs.readFileSync(\"" tmp "/ab_js.wasm\");a(jb.length<=1700000,\"js wasm>1700000: \"+jb.length);"
@@ -399,14 +624,15 @@
        "for(const k of [0n,1n,2n,3n])for(const h of [2000n,16000n,32000n]){const n=Number(pe.png_tall_encode(4n,h,k));a(n>57,\"tall wasm png failed k=\"+k+\" h=\"+h+\" n=\"+n);}"
        "})();'"))
 
-;; Gate 18: V17 hygiene, Wave R0 <=1450 LOC cap, import isolation and both native modes.
-(def- gate18-hygiene-cmd () -> str
+;; Gate 18: V17 hygiene, Wave R0 <=1450 LOC cap, import isolation and both native modes. The mobile app builds
+;; come from the shared directory gate 17 filled in the first phase, so the smoke doesn't build them a second time.
+(def- gate18-hygiene-cmd ((touch str)) -> str
   (cat "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|omnibox_search|reader|aml_parse|session|legacy_html|css_parse|paint\\b|web_native_v17|web_media_core|webauthn_v18|os_browser_v18|net_ws_sse)' examples/alien_browser/browser_wasm_web.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|web_native_v17|webauthn_v18|os_browser_v18|net_ws_sse)' lib/browser/web_legacy_mods/web_engine_core.aln lib/browser/web_legacy_mods/web_media_cold.aln lib/browser/web_legacy_mods/web_media_core.aln lib/browser/web_legacy_mods/web_media_scan.aln lib/browser/web_live_v17.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "(for d in lib/browser lib/browser/*_mods; do [ ! -e \"$d\" ] || ls \"$d\" > /dev/null || exit 1; done) && "
        "for f in lib/browser/*.aln lib/browser/*_mods/*.aln; do [ -f \"$f\" ] || continue; n=$(wc -l < \"$f\"); if [ \"$n\" -gt 1450 ]; then echo \"FAIL: $f has $n LOC (> 1450)\" >&2; exit 1; fi; done && "
        "(grep -qE '^[[:space:]]*\\(import[[:space:]]+.*(raster|ttf|paint|layout|jpeg|png|pdf)' examples/alien_browser/browser_wasm_js.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
-       "./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v17"))
+       (cat "ALIEN_BROWSER_TOUCH_APP=" touch " ./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v17")))
 
 ;; Build shell command for Gate 19: V15 web shell minifier, Wave 21C mobile Wasm32 ratchet, and AlienOS Desktop Shell non-regression.
 (def- gate19-v14-consolidation-cmd ((tmp str)) -> str
@@ -507,9 +733,7 @@
 ;; 0/34 exact section 12.3.3 banned cold modules parsed from Wasm name section + full non-custom section parity, 0 Wasm imports),
 ;; authoritative PresentedFrame monotonic frame_id + dev-px scroll/click/hover/close-realm-ingress & host-only JS Canvas 2D E2E.
 (def- gate22-v17-live-e2e-cmd ((tmp str)) -> str
-  (cat "./build/alien --target wasm32-web -O1 --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_web.aln --out-obj "
-       tmp "/ab_web.sym.wasm && "
-       "gz9=$(gzip -9 -c " tmp "/ab_web.wasm | wc -c) && test \"$gz9\" -lt 496640 && "
+  (cat "gz9=$(gzip -9 -c " tmp "/ab_web.wasm | wc -c) && test \"$gz9\" -lt 496640 && "
        "node -e '"
        "const fs=require(\"fs\"),zlib=require(\"zlib\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
        "(async()=>{"
@@ -586,14 +810,13 @@
 
 ;; Build shell command for Gate 23 (AlienBrowser V18):
 ;;   - Diet Wave 8 tight cold ratchet (<= 450,560 B / < 440 KiB GNU & Node gz9, <= 1,160,297 B raw)
-;;   - Dedicated 64 MiB `--wasm-max-pages 1024 --wasm-no-eh` `ab_imgdec.wasm` build + memory-limit + SVG->RGBA decode proof
+;;   - Dedicated 64 MiB `--wasm-max-pages 1024 --wasm-no-eh` `ab_imgdec.wasm`, built once in the first phase and
+;;     shared with gate 6, plus its memory-limit + SVG->RGBA decode proof
 ;;   - Cold `browser_web_bidi_strip` verification
 ;;   - Wave R0 `--caps none --strict-types` check across all pure V18 modules (incl. `webauthn_v18_autofill.aln`)
 ;;   - The native V18 smoke runs separately below so it does not depend on Node.
 (def- gate23-v18-e2e-cmd ((tmp str)) -> str
   (cat "gz9=$(gzip -9 -n -c " tmp "/ab_web.wasm | wc -c) && test -n \"$gz9\" && test \"$gz9\" -gt 0 && test \"$gz9\" -le 450560 && "
-       "./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 1024 --lib-dir lib --file examples/alien_browser/browser_wasm_imgdec.aln --out-obj "
-       tmp "/ab_imgdec.wasm && "
        "node -e '"
        "const fs=require(\"fs\"),zlib=require(\"zlib\"),a=require(\"assert\"),TE=new TextEncoder(),TD=new TextDecoder();"
        "(async()=>{"
@@ -669,182 +892,291 @@
        "--file tests/browser/layout/test_browser_w12a_float_bfc.aln --out-obj " tmp "/w12a.wasm"
        " && timeout 10s node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(process.argv[1])),{}).exports;const result=e.main();console.log(result);require(\"assert\").strictEqual(result,0)' " tmp "/w12a.wasm"))
 
-;; Build the Wave 10 part of Gate 4: security/net, media, AML, HTML5 and shell-logic suites natively, canvas natively and in Wasm32.
-(def- w10-checks-cmd ((tmp str)) -> str
+;; Compile and run one suite in both modes gate 4 has always used, -O2 and then -O1 with contracts, with the
+;; library directories and flags the suite needs. Every other split command below reuses the serial text as it was.
+(def- two-opt-cmd ((tmp str) (libs str) (flags str) (file str) (bin str)) -> str
+  (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib " libs "$o " flags "--file " file
+       " --bin " tmp "/" bin " && " (run-bin-zero (cat tmp "/" bin) "--call main") " || exit 1; done"))
+
+;; The Wave 10 security, network and storage suite in both modes.
+(def- w10-sec-cmd ((tmp str)) -> str
   (cat "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_sec_net_w10.aln --bin " tmp "/tw10c && "
        (run-bin-zero (cat tmp "/tw10c") "--call main") " && "
        "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_sec_net_w10.aln --bin " tmp "/tw10c_c && "
-       (run-bin-zero (cat tmp "/tw10c_c") "--call main") " && "
-       "f=tests/browser/test_browser_w10c_canvas.aln && for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file $f --bin " tmp "/tcv && " (run-bin-zero (cat tmp "/tcv") "--call main") " || exit 1; done && a=$(ALIEN_GC_STATS=1 " tmp "/tcv --call w10c-stroke-allocs 2>&1 | sed -n 's/.*ALLOC_BYTES=\\([0-9]*\\).*/\\1/p') && test \"${a:-262144}\" -lt 262144 && { cat $f; echo '(export-c \"w10c_failures\" w10c-failures () -> i64)'; } > " tmp "/tcv_w.aln && ./build/alien --lib-dir lib -O1 --target wasm32-web --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --file " tmp "/tcv_w.aln --out-obj " tmp "/tcv.wasm && node --stack-size=60 -e 'WebAssembly.instantiate(require(\"fs\").readFileSync(process.argv[1]),{}).then(r=>process.exit(Number(r.instance.exports.w10c_failures())),()=>process.exit(1))' " tmp "/tcv.wasm && "
+       (run-bin-zero (cat tmp "/tw10c_c") "--call main")))
+
+;; Canvas natively and in Wasm32, then the network and media suites.
+(def- w10-canvas-cmd ((tmp str)) -> str
+  (cat "f=tests/browser/test_browser_w10c_canvas.aln && for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file $f --bin " tmp "/tcv && " (run-bin-zero (cat tmp "/tcv") "--call main") " || exit 1; done && a=$(ALIEN_GC_STATS=1 " tmp "/tcv --call w10c-stroke-allocs 2>&1 | sed -n 's/.*ALLOC_BYTES=\\([0-9]*\\).*/\\1/p') && test \"${a:-262144}\" -lt 262144 && { cat $f; echo '(export-c \"w10c_failures\" w10c-failures () -> i64)'; } > " tmp "/tcv_w.aln && ./build/alien --lib-dir lib -O1 --target wasm32-web --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --file " tmp "/tcv_w.aln --out-obj " tmp "/tcv.wasm && node --stack-size=60 -e 'WebAssembly.instantiate(require(\"fs\").readFileSync(process.argv[1]),{}).then(r=>process.exit(Number(r.instance.exports.w10c_failures())),()=>process.exit(1))' " tmp "/tcv.wasm && "
        "./build/alien --lib-dir lib -O2 --caps none --file tests/browser/test_browser_w10e_net.aln --bin " tmp "/tw10e && " (run-bin-zero (cat tmp "/tw10e") "--call main") " && "
-       "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w10f_media.aln --bin " tmp "/tw10f && " (run-bin-zero (cat tmp "/tw10f") "--call main") " && "
-       "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10a_aml.aln --bin "
+       "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w10f_media.aln --bin " tmp "/tw10f && " (run-bin-zero (cat tmp "/tw10f") "--call main")))
+
+;; AML, HTML5, WPT size, burn-down and shell-logic suites.
+(def- w10-aml-cmd ((tmp str)) -> str
+  (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10a_aml.aln --bin "
        tmp "/tw10a && " (run-bin-zero (cat tmp "/tw10a") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10i_html5.aln --bin "
        tmp "/tw10i && " (run-bin-zero (cat tmp "/tw10i") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10h_wpt_size.aln --bin "
        tmp "/tw10h && " (run-bin-zero (cat tmp "/tw10h") "--call main") " || exit 1; done && "
        "./build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --caps none --file tests/browser/test_browser_w10d_burndown.aln --bin " tmp "/tw10d && " (run-bin-zero (cat tmp "/tw10d") "--call main") " && "
        "./build/alien --lib-dir lib --lib-dir examples/alien_browser -O1 --check-contracts --caps none --file tests/browser/test_browser_w10d_burndown.aln --bin " tmp "/tw10d_c && " (run-bin-zero (cat tmp "/tw10d_c") "--call main") " && "
        "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib --lib-dir examples/alien_browser $o --strict-types --caps none --file tests/browser/test_browser_shell_logic.aln --bin "
-       tmp "/tshl && " (run-bin-zero (cat tmp "/tshl") "--call main") " || exit 1; done && "
-       "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10j_color_sec.aln --bin "
-       tmp "/tw10j && " (run-bin-zero (cat tmp "/tw10j") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/html5/test_browser_w10l_html5_diet.aln --bin "
-       tmp "/tw10l && " (run-bin-zero (cat tmp "/tw10l") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10o_net_aml.aln --bin "
-       tmp "/tw10o && " (run-bin-zero (cat tmp "/tw10o") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/css/test_browser_w10k_web.aln --bin "
-       tmp "/tw10w && " (run-bin-zero (cat tmp "/tw10w") "--call main") " || exit 1; done && "
-       (w12a-native-cmd tmp) " && "
+       tmp "/tshl && " (run-bin-zero (cat tmp "/tshl") "--call main") " || exit 1; done"))
+
+;; Color and security, the HTML5 diet and the web suite. The network and AML suite runs as a job of its own
+;; below, because its two compiles together outweigh these three.
+(def- w10-color-cmd ((tmp str)) -> str
+  (cat (two-opt-cmd tmp "" "--strict-types " "tests/browser/test_browser_w10j_color_sec.aln" "tw10j") " && "
+       (two-opt-cmd tmp "" "--strict-types " "tests/browser/html5/test_browser_w10l_html5_diet.aln" "tw10l") " && "
+       (two-opt-cmd tmp "" "--strict-types " "tests/browser/css/test_browser_w10k_web.aln" "tw10w")))
+
+;; Wave 12A natively, then the full Wave 10 suite.
+(def- w10-full-cmd ((tmp str)) -> str
+  (cat (w12a-native-cmd tmp) " && "
        "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --file tests/browser/test_browser_w10k_full.aln --bin "
-       tmp "/tw10k && " (run-bin-zero (cat tmp "/tw10k") "--call main") " || exit 1; done && "
-       "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib --lib-dir bench/browser/render_quality $o --strict-types --file tests/browser/render/test_browser_w11a_render_bench.aln --bin "
-       tmp "/tw11a && " (run-bin-zero (cat tmp "/tw11a") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'W11A_RENDER_BENCH_OK' || exit 1; done && "
-       "out=$(./build/alien-run --lib-dir lib tests/browser/w10p/test_browser_w10p_aml_css.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'W10P_AML_CSS_OK'"))
+       tmp "/tw10k && " (run-bin-zero (cat tmp "/tw10k") "--call main") " || exit 1; done"))
 
-;; Run the golden differential suites, including Wave 12A, in compact Wasm32 on a 60 KiB Node stack.
-(def- w10-wasm-cmd ((tmp str)) -> str
-  (cat "for t in w10a_aml w10h_wpt_size w10i_html5 w10j_color_sec html5/w10l_html5_diet css/w10k_web shell_logic w10k_full w10o_net_aml; do ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib --lib-dir examples/alien_browser --file $(dirname tests/browser/$t)/test_browser_${t##*/}.aln --out-obj " tmp "/${t##*/}.wasm"
-       " && node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(process.argv[1])),{}).exports;process.exit(Number(e.main()))' " tmp "/${t##*/}.wasm || exit 1; done && "
-       (w12a-wasm-cmd tmp)))
+;; The render-quality benchmark checks in both modes.
+(def- w11-render-cmd ((tmp str)) -> str
+  (cat "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib --lib-dir bench/browser/render_quality $o --strict-types --file tests/browser/render/test_browser_w11a_render_bench.aln --bin "
+       tmp "/tw11a && " (run-bin-zero (cat tmp "/tw11a") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'W11A_RENDER_BENCH_OK' || exit 1; done"))
 
-;; Run all 23 V18 gates with build artifacts under the private temp dir tmp; returns (fails . skips).
-(def- run-gates ((tmp str) (require-lean bool)) -> (pair i64 i64) (!io !exec)
-  (let* ((r0 (run-cmd "1. verify-native (verify_sec.aln >= 81 + verify_sec_v18.aln >= 9 = 90 contracts)"
-               "out=$(./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*contracts=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 81 && out2=$(./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec_v18.aln) && printf '%s\\n' \"$out2\" && n2=$(printf '%s\\n' \"$out2\" | sed -n 's/.*contracts=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n2\" && test \"$n2\" -ge 9"))
-         (r1 (lean-gate "2. Lean 4 --verify (verify_sec.aln >= 81 + verify_sec_v18.aln >= 9 = 90 extracted theorems, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 81 && PATH=\"$HOME/.local/bin:$PATH\" out2=$(./build/alien --verify --lib-dir lib --file lib/browser/verify_sec_v18.aln) && printf '%s\\n' \"$out2\" && n2=$(printf '%s\\n' \"$out2\" | sed -n 's/.*theorems=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n2\" && test \"$n2\" -ge 9"
-               require-lean))
-         (r2 (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 760 public / 781 total => 850 public / 871 total, 0 sorry)"
-               "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file bench/verify/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 760"
-               require-lean))
-         (r3 (run-cmd (cat "4. Adversarial security V1..V18 suite (" (str (fx+ (TSEC-ASSERTIONS) (TSEC-V18-ASSERTIONS)))
-                           " assertions = 1,375 V1..V17 + 375 V18/R1, -O2 + -O1 --check-contracts) + regression guards")
-               (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
-                    (run-bin-zero (cat tmp "/tsec") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
-                    (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED' && "
-                    "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_security.aln --bin " tmp "/tsec_c && "
-                    (run-bin-zero (cat tmp "/tsec_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
-                    (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED' && "
-                    "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security_v18.aln --bin " tmp "/tsec18 && "
-                    (run-bin-zero (cat tmp "/tsec18") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
-                    (str (TSEC-V18-ASSERTIONS)) "/" (str (TSEC-V18-ASSERTIONS)) " V18 security assertions PASSED' && "
-                    "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_security_v18.aln --bin " tmp "/tsec18_c && "
-                    (run-bin-zero (cat tmp "/tsec18_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF '"
-                    (str (TSEC-V18-ASSERTIONS)) "/" (str (TSEC-V18-ASSERTIONS)) " V18 security assertions PASSED' && "
-                    (js-sel-checks-cmd tmp) " && "
-                    "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_render_math.aln --bin " tmp "/trm && "
-                    (run-bin-zero (cat tmp "/trm") "--call main") " && "
-                    (w10-checks-cmd tmp) " && "
-                    "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
-                    (run-bin-zero (cat tmp "/treg") "--call main") " && "
-                    "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_regress.aln --bin " tmp "/treg_c && "
-                    (run-bin-zero (cat tmp "/treg_c") "--call main") " && "
-                    "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_touch_bridge.aln --bin " tmp "/ttb && "
-                    (run-bin-zero (cat tmp "/ttb") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
-                    "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_touch_bridge.aln --bin " tmp "/ttb_c && "
-                    (run-bin-zero (cat tmp "/ttb_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED' && "
-                    "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin " tmp "/tr106 && "
-                    (run-bin-zero (cat tmp "/tr106") "--call main") " && "
-                    "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_modcap_data_regress.aln --bin " tmp "/tmodcap && "
-                    (run-bin-zero (cat tmp "/tmodcap") "--call main") " && "
-                    "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
-                    (run-bin-zero (cat tmp "/tnet") "--call main") " && "
-                    "out=$(./build/alien-run --lib-dir lib tests/browser/test_browser_media_shell.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'BROWSER_MEDIA_SHELL_OK 292/292'")))
-         (r4 (run-cmd "5. Deterministic 25,000,000-trial (25.0M = 24.8M core + 200k wasm_plugin) hostile + differential fuzz gate"
-               (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin " tmp "/tfuzz && "
-                    (run-bin-zero (cat tmp "/tfuzz") "--gc-size 67108864 --call main") " && "
-                    "printf '%s\\n' \"$out\" | grep -qF '24800000/24800000 hostile + differential trials clean' && "
-                    "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz_wasm.aln --bin " tmp "/tfuzz_w && "
-                    (run-bin-zero (cat tmp "/tfuzz_w") "--gc-size 67108864 --call main") " && "
-                    "printf '%s\\n' \"$out\" | grep -qF '200000/200000 wasm_plugin hostile trials clean'")))
-         (r5 (if (has-bin? "node")
-               (run-cmd "6. Live wasm32-web AlienBrowser 6 stripped profiles (Full + V16 Diet Wave 6 3-tier split: Sub-512 KiB gz9 Lean Web < 1.40 MB + Lazy JS <= 1.70 MB + Lazy Media <= 4.20 MB + Slim <= 1.05 MB + Core <= 490 KB, 0 imports) in Node.js"
-                 (cat (gate6-wasm-full-cmd tmp) " && " (gate6-wasm-split-cmd tmp) " && " (gate6-wasm-js-cmd tmp)
-                      " && " (w10-wasm-cmd tmp)
-                      " && ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 1024 --lib-dir lib --file examples/alien_browser/browser_wasm_imgdec.aln --out-obj " tmp "/ab_imgdec.wasm"
-                      " && ALIEN_FULL_WASM=" tmp "/ab.wasm ALIEN_WEB_WASM=" tmp "/ab_web.wasm ALIEN_IMGDEC_WASM=" tmp "/ab_imgdec.wasm ALIEN_JS_WASM=" tmp "/ab_js.wasm ALIEN_MEDIA_WASM=" tmp "/ab_media.wasm ./build/alien-run --lib-dir lib tests/browser/test_browser_demo_race.aln"))
-               (progn (print "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n") (cons 0 1))))
-         (r6 (run-cmd "7. Live --acr loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned net_live E2E"
-               (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/dual_serve_demo.aln --bin "
-                    tmp "/ab_dual && " (run-bin-zero (cat tmp "/ab_dual") "--call main"))))
-         (r7 (run-cmd "8. Live --acr AlienMVC + AlienWeb Dual-Serve + Partitioned Cache + 1P Cookies + SSE E2E"
-               (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_demo.aln --bin "
-                    tmp "/ab_mvc && " (run-bin-zero (cat tmp "/ab_mvc") "--call main"))))
-         (r8 (run-cmd "9. Live --acr loopback HTTP/2 (acr_h2) + Site-Partitioned Pool (acr_http_pool) E2E"
-               (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h2_pool_demo.aln --bin "
-                    tmp "/ab_h2 && " (run-bin-zero (cat tmp "/ab_h2") "--call main"))))
-         (r9 (run-cmd "10. 180-Page Real-World Offline Web & AML Corpus (V1..V19: Gradients/Shadows/Border-Radius/BiDi/ES6/EventLoop/Storage/Tiles/Calc/Grid/Canvas2D)"
-               (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_corpus.aln --bin "
-                    tmp "/tcorp && " (run-bin-zero (cat tmp "/tcorp") "--call main") " && "
-                    "printf '%s\\n' \"$out\" | grep -qF '180/180 real-world corpus pages PASSED'")))
-         (r10 (run-cmd "11. Responsive Browser SVGs --check + AlienOS Tier-1 app-browser + AlienTouch Bridge E2E"
-                (cat "./build/alien-run --lib-dir lib bench/browser/gen_browser_svgs.aln --check && "
-                     "./build/alien --lib-dir lib -O2 --file examples/alien_browser/os_shell_browser_demo.aln --bin "
-                     tmp "/ab_os && " (run-bin-zero (cat tmp "/ab_os") "--call main") " && "
-                     "./build/alien --lib-dir lib -O2 --file examples/alien_browser/touch_browser_demo.aln --bin "
-                     tmp "/ab_touch && " (cat "out=$(" tmp "/ab_touch) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF '[PASS] touch_browser_demo:'"))))
-         (r11 (run-cmd "12. Live --acr loopback HTTP/3 (QUIC) + WebSocket + CSP3 + Download Quarantine E2E"
-                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h3_ws_demo.aln --bin "
-                     tmp "/ab_h3ws && " (run-bin-zero (cat tmp "/ab_h3ws") "--call main"))))
-         (r12 (run-cmd "13. Live --acr loopback AlienWeb AMLP1 Streaming Live-Patch + Non-Escalation E2E"
-                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/amlp1_live_demo.aln --bin "
-                     tmp "/ab_amlp1 && " (run-bin-zero (cat tmp "/ab_amlp1") "--call main"))))
-         (r13 (run-cmd "14. Live Multi-Tab BrowserShell + AlienOS DRAIN_SLOT + VFS Partitioned Storage E2E"
-                (cat "./build/alien --lib-dir lib -O2 --file examples/alien_browser/multi_tab_shell_demo.aln --bin "
-                     tmp "/ab_shell && " (run-bin-zero (cat tmp "/ab_shell") "--call main"))))
-         (r14 (run-cmd "15. Live --acr loopback ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + W3C SRI + CORS/CORP + ETag/304 E2E"
-                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/https_cors_sri_demo.aln --bin "
-                     tmp "/ab_g15 && " (run-bin-zero (cat tmp "/ab_g15") "--call main"))))
-         (r15 (run-cmd "16. Live --acr loopback HTTP/3 (QUIC) + V8 Real-Web Engine + SIL OFL 1.1 TTF HiDPI + DevTools + Wasm Byte-Slice Sandbox E2E"
-                (cat "./build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/v8_e2e_demo.aln --bin "
-                     tmp "/ab_g16 && " (run-bin-zero (cat tmp "/ab_g16") "--call main"))))
-         (r16 (run-cmd "17. AlienBrowser V15 AlienNet anet-5 Mock Bridge + ADMC v1/v2 + BM25 Omnibox (>= 53 checks) + Wave 21C a11y-lint --strict & Demo"
-                (cat "out=$(./build/alien-run --lib-dir lib tests/browser/test_browser_anet5_mock.aln) && printf '%s\\n' \"$out\" && "
-                     "n=$(printf '%s\\n' \"$out\" | sed -n 's/.*total: \\([0-9][0-9]*\\) checks, 0 failed.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 53 && "
-                     "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln a11y-lint --strict examples/alien_browser/mobile/alien_browser_mobile.aln && "
-                     "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target ambc --out "
-                     tmp "/touch_a11y --release --a11y-strict && "
-                     (if (or (has-bin? "clang") (has-bin? "cc"))
-                       (cat "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target aot-c11 --out "
-                            tmp "/touch_aot --release --aot-only --a11y-strict && ")
-                       "printf '[SKIP] 17. AlienBrowser AOT C11 build (clang/cc not on PATH)\\n' && ")
-                     "./build/alien-run --lib-dir lib examples/alien_browser/touch_browser_demo.aln")))
-         (r17 (run-cmd "18. AlienBrowser V17 Hygiene & Consolidation (0 banned cold imports, <=1450 LOC lib/browser/*.aln, 0 paint/media in js-wasm, smoke_v17.aln AOT-only + shared web_v17 AOT engine + 0 VM symbols + AMBC)"
-                (gate18-hygiene-cmd)))
-         (r18 (run-cmd "19. AlienBrowser V17 Web Minifier, Mobile Wasm32 Ratchet, Rule 14 GIF --check & AlienOS Desktop Shell Non-Regression"
-                (gate19-v14-consolidation-cmd tmp)))
-         (r19 (if (has-bin? "node")
-                (run-cmd "20. AlienBrowser V15/V17 Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E"
-                  (gate20-v15-live-e2e-cmd tmp))
-                (progn (print "[SKIP] 20. V15 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1))))
-         (r20 (if (has-bin? "node")
-                (run-cmd "21. AlienBrowser V16/V17 Cold Wasm32 Ratchet, Opt-In v16_promises + rAF, Reset Fence, 10->12->11 Rollback Rejection, missing_canvases Recovery & scroll_at_rgba E2E"
-                  (gate21-v16-live-e2e-cmd tmp))
-                (progn (print "[SKIP] 21. V16 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1))))
-         (r21 (if (has-bin? "node")
-                (run-cmd "22. AlienBrowser V18 Diet Wave 8 (<440 KiB gz9, <=483,488 B GNU gz9 & <=484,921 B Node gz9, 0/54 banned cold modules + <=21 leaf verify_sec (<=4 KiB) + 0 poly rt fns + sym parity, 0 imports) + Live Dev-Px Scroll/Click/Hover/Close-Ingress & Canvas 2D E2E"
-                  (gate22-v17-live-e2e-cmd tmp))
-                (progn (print "[SKIP] 22. V17/V18 Live Wasm32 E2E (node not on PATH)\n") (cons 0 1))))
-         (r22 (add-res
-                (run-cmd "23. Mobile V18 AOT smoke_v18.aln (16 checks at -O1 and -O2)"
-                  "./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v18")
-                (add-res
-                  (run-cmd "23. V18 Mac Shootout & Mobile Safari Runner (HTTP server, 12-round schedule, PNG and request checks with stand-ins for the Mac programs)"
-                    (cat "./build/alien-run --lib-dir lib --lib-dir bench/browser/macos --lib-dir tests/browser "
-                         "tests/browser/run_macos_v18_test.aln"))
-                  (if (has-bin? "node")
-                    (run-cmd "23. AlienBrowser V18 64 MiB ImgDec Sandbox (max_pages=1024, no-eh, 0 imports), Chrome BiDi Strip, Pure V18 --caps none --strict-types"
-                      (gate23-v18-e2e-cmd tmp))
-                    (progn (print "[SKIP] 23. V18 ImgDec E2E (node not on PATH)\n") (cons 0 1))))))
-         (r23 (run-cmd "24. AlienBrowser Formal Extraction Zero-Drift SHA-256 Manifest, 0-Sorry/Axiom/Mathlib Audit & 9/9 V18 Production Caller Pinning"
-                "./build/alien-run --lib-dir lib tests/browser/check_browser_extraction.aln"))
-         (r24 (run-cmd "25. Industry-Standard Spec Conformance & Monotonic Layout Ratchet (69 Official WPT CSS Reftests across 14 suites + 24 html5lib-tests + Acid2 smoke + 191 Layout-Tree Box-Dump Snapshots & Invariants, -O2 + -O1 --check-contracts)"
-                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_wpt_reftests.aln --bin " tmp "/twpt && "
-                     (run-bin-zero (cat tmp "/twpt") "--call main")
-                     " && printf '%s\\n' \"$out\" | grep -qF '559/559 WPT/html5lib/Acid2/layout-snapshot checks PASSED' && "
-                     "./build/alien --lib-dir lib -O1 --check-contracts --file tests/browser/test_browser_wpt_reftests.aln --bin " tmp "/twpt_c && "
-                     (run-bin-zero (cat tmp "/twpt_c") "--call main")
-                     " && printf '%s\\n' \"$out\" | grep -qF '559/559 WPT/html5lib/Acid2/layout-snapshot checks PASSED'"))))
-    (add-res r0 (add-res r1 (add-res r2 (add-res r3 (add-res r4 (add-res r5 (add-res r6 (add-res r7
-      (add-res r8 (add-res r9 (add-res r10 (add-res r11 (add-res r12 (add-res r13 (add-res r14 (add-res r15
-        (add-res r16 (add-res r17 (add-res r18 (add-res r19 (add-res r20 (add-res r21 (add-res r22 (add-res r23 r24))))))))))))))))))))))))))
+;; The AML and CSS script suite, whose cold script compile is the slow part.
+(def- w10p-cmd ((tmp str)) -> str
+  (cat "out=$(./build/alien-run --lib-dir lib tests/browser/w10p/test_browser_w10p_aml_css.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'W10P_AML_CSS_OK'"))
+
+;; Run the named golden differential suites in compact Wasm32 on a 60 KiB Node stack. Jobs name a few suites each,
+;; which keeps the one slow Wasm32 compile from holding the rest of them behind it.
+(def- w10-wasm-cmd ((tmp str) (suites str)) -> str
+  (cat "for t in " suites "; do ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib --lib-dir examples/alien_browser --file $(dirname tests/browser/$t)/test_browser_${t##*/}.aln --out-obj " tmp "/${t##*/}.wasm"
+       " && node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(process.argv[1])),{}).exports;process.exit(Number(e.main()))' " tmp "/${t##*/}.wasm || exit 1; done"))
+
+;; Compile one program into the job's directory, run it, require a zero exit and a final "0", and grep the output
+;; for a marker when the gate has one. Most gate jobs are exactly this, in one mode or another.
+(def- bin-cmd ((d str) (flags str) (file str) (bin str) (args str) (want str)) -> str
+  (cat "./build/alien " flags "--file " file " --bin " d "/" bin " && " (run-bin-zero (cat d "/" bin) args)
+       (if (equal want "") "" (cat " && printf '%s\\n' \"$out\" | grep -qF '" want "'"))))
+
+;; Count the contracts or theorems one verifier run reports, and fail when there are fewer than the gate requires.
+(def- verify-cmd ((prefix str) (mode str) (file str) (key str) (want str)) -> str
+  (cat prefix "out=$(./build/alien " mode " --lib-dir lib --file " file ") && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*"
+       key "=\\([0-9][0-9]*\\).*/\\1/p') && test -n \"$n\" && test \"$n\" -ge " want))
+
+;; One shared Wasm32 bundle, built into the shared directory with exactly the flags its consumers have always
+;; read. A build whose flags differ is a different test, so the symbol-carrying web bundle stays its own job below
+;; rather than sharing the stripped one.
+(def- wasm-job ((shared str) (prio i64) (name str) (flags str) (file str) (out str)) -> Job
+  (vec prio name
+       (cat "mkdir -p " shared " && ./build/alien --target wasm32-web -O1 " flags
+            "--lib-dir lib --file " file " --out-obj " shared "/" out) nil))
+
+;; Gate 4's jobs. The gate was nearly half the serial suite on its own, mostly because each suite compiles in two
+;; modes one after another, so it splits by suite while every compile and every check stays where it was.
+(def- gate4-jobs ((tmp str)) -> (list Job)
+  (list
+    (job-in tmp 120 "g04-security-o2" (lambda ((d str)) -> str
+      (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_security.aln" "tsec" "--call main"
+               (cat (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED"))))
+    (job-in tmp 72 "g04-security-contracts" (lambda ((d str)) -> str
+      (bin-cmd d "--lib-dir lib -O1 --check-contracts " "tests/browser/test_browser_security.aln" "tsec_c" "--call main"
+               (cat (str (TSEC-ASSERTIONS)) "/" (str (TSEC-ASSERTIONS)) " security assertions PASSED"))))
+    (job-timed tmp 76 "g04-regress-o2" (lambda ((d str)) -> str
+      (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_regress.aln" "treg" "--call main" "")))
+    (job-timed tmp 46 "g04-regress-contracts" (lambda ((d str)) -> str
+      (bin-cmd d "--lib-dir lib -O1 --check-contracts " "tests/browser/test_browser_regress.aln" "treg_c" "--call main" "")))
+    (job-in tmp 54 "g04-w10-net-aml" (lambda ((d str)) -> str
+      (two-opt-cmd d "" "--strict-types " "tests/browser/test_browser_w10o_net_aml.aln" "tw10o")))
+    (job-in tmp 48 "g04-js-selectors" (lambda ((d str)) -> str (js-sel-checks-cmd d)))
+    (job-in tmp 46 "g04-w10-security" (lambda ((d str)) -> str (w10-sec-cmd d)))
+    (job-timed tmp 42 "g04-w10p" (lambda ((d str)) -> str (w10p-cmd d)))
+    (job-in tmp 38 "g04-w10-color" (lambda ((d str)) -> str (w10-color-cmd d)))
+    (job-timed tmp 34 "g04-w10-aml" (lambda ((d str)) -> str (w10-aml-cmd d)))
+    (job-timed tmp 34 "g04-render-bench" (lambda ((d str)) -> str (w11-render-cmd d)))
+    (job-in tmp 28 "g04-net-live" (lambda ((d str)) -> str
+      (bin-cmd d "--acr --lib-dir lib -O2 " "tests/browser/test_browser_net_live.aln" "tnet" "--call main" "")))
+    (job-in tmp 28 "g04-media-shell" (lambda ((d str)) -> str
+      "out=$(./build/alien-run --lib-dir lib tests/browser/test_browser_media_shell.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'BROWSER_MEDIA_SHELL_OK 292/292'"))
+    (job-in tmp 26 "g04-w10-canvas" (lambda ((d str)) -> str (w10-canvas-cmd d)))
+    (job-timed tmp 22 "g04-security-v18" (lambda ((d str)) -> str
+      (cat (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_security_v18.aln" "tsec18" "--call main"
+                    (cat (str (TSEC-V18-ASSERTIONS)) "/" (str (TSEC-V18-ASSERTIONS)) " V18 security assertions PASSED"))
+           " && "
+           (bin-cmd d "--lib-dir lib -O1 --check-contracts " "tests/browser/test_browser_security_v18.aln" "tsec18_c" "--call main"
+                    (cat (str (TSEC-V18-ASSERTIONS)) "/" (str (TSEC-V18-ASSERTIONS)) " V18 security assertions PASSED")))))
+    (job-in tmp 22 "g04-r106" (lambda ((d str)) -> str
+      (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_r106.aln" "tr106" "--call main" "")))
+    (job-in tmp 19 "g04-modcap" (lambda ((d str)) -> str
+      (bin-cmd d "--lib-dir lib -O2 --strict-types " "tests/browser/test_browser_modcap_data_regress.aln" "tmodcap" "--call main" "")))
+    (job-in tmp 9 "g04-touch-bridge" (lambda ((d str)) -> str
+      (cat (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_touch_bridge.aln" "ttb" "--call main" "ALL_TESTS_PASSED")
+           " && "
+           (bin-cmd d "--lib-dir lib -O1 --check-contracts " "tests/browser/test_browser_touch_bridge.aln" "ttb_c" "--call main" "ALL_TESTS_PASSED"))))
+    (job-in tmp 8 "g04-render-math" (lambda ((d str)) -> str
+      (bin-cmd d "--lib-dir lib -O2 --strict-types " "tests/browser/test_browser_render_math.aln" "trm" "--call main" "")))
+    (job-timed tmp 6 "g04-w12a-full" (lambda ((d str)) -> str (w10-full-cmd d)))))
+
+;; The Wasm32 bundles more than one gate reads, each built once in the first phase. The image decoder used to be
+;; built again, byte for byte, inside gate 23, and the demo race used to compile the shell bundle for itself part
+;; way through gate 6; both now read the shared directory like every other consumer.
+(def- gate6-early ((c Ctx)) -> (list Job)
+  (let ((w (shared-wasm c))
+        (strip "--wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call ")
+        (gc "--wasm-strip --wasm-compact --gc-size 4194304 --wasm-no-eh --wasm-no-tail-call "))
+    (list
+      (wasm-job w 24 "shared-wasm-full" gc "examples/alien_browser/browser_wasm.aln" "ab.wasm")
+      (wasm-job w 16 "shared-wasm-media" strip "examples/alien_browser/browser_wasm_media.aln" "ab_media.wasm")
+      (wasm-job w 7 "shared-wasm-symbols" "--wasm-compact --wasm-no-eh --wasm-no-tail-call "
+                "examples/alien_browser/browser_wasm_web.aln" "ab_web.sym.wasm")
+      (wasm-job w 6 "shared-wasm-web" strip "examples/alien_browser/browser_wasm_web.aln" "ab_web.wasm")
+      (wasm-job w 5 "shared-wasm-js" gc "examples/alien_browser/browser_wasm_js.aln" "ab_js.wasm")
+      (wasm-job w 4 "shared-wasm-imgdec" "--wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 1024 "
+                "examples/alien_browser/browser_wasm_imgdec.aln" "ab_imgdec.wasm")
+      (wasm-job w 2 "shared-wasm-slim" strip "examples/alien_browser/browser_wasm_slim.aln" "ab_slim.wasm")
+      (wasm-job w 1 "shared-wasm-core" strip "examples/alien_browser/browser_wasm_core.aln" "ab_core.wasm")
+      (wasm-job w 1 "shared-wasm-shell" strip "examples/alien_browser/browser_wasm_shell.aln" "ab_shell.wasm")
+      (wasm-job w 1 "shared-wasm-png-tall" strip "tests/browser/test_png_tall_wasm.aln" "png_tall.wasm"))))
+
+;; Gate 6's own jobs: the Node checks over the shared bundles, the differential suites in Wasm32, and the demo
+;; race, which starts early because its cold script compile is one of the longest single waits in the suite.
+(def- gate6-jobs ((c Ctx)) -> (list Job)
+  (let ((tmp (at c 0)) (w (shared-wasm c)))
+    (list
+      (job-timed tmp 112 "g06-demo-race" (lambda ((d str)) -> str
+        (cat "ALIEN_FULL_WASM=" w "/ab.wasm ALIEN_WEB_WASM=" w "/ab_web.wasm ALIEN_IMGDEC_WASM=" w
+             "/ab_imgdec.wasm ALIEN_JS_WASM=" w "/ab_js.wasm ALIEN_MEDIA_WASM=" w "/ab_media.wasm ALIEN_SHELL_WASM=" w
+             "/ab_shell.wasm ./build/alien-run --lib-dir lib tests/browser/test_browser_demo_race.aln")))
+      (job-in tmp 28 "g06-wasm-net-aml" (lambda ((d str)) -> str (w10-wasm-cmd d "w10o_net_aml")))
+      (job-in tmp 20 "g06-wasm-html5" (lambda ((d str)) -> str
+        (w10-wasm-cmd d "w10i_html5 w10j_color_sec html5/w10l_html5_diet")))
+      (job-timed tmp 18 "g06-wasm-web" (lambda ((d str)) -> str
+        (cat (w10-wasm-cmd d "css/w10k_web shell_logic w10k_full") " && " (w12a-wasm-cmd d))))
+      (job-timed tmp 16 "g06-wasm-aml" (lambda ((d str)) -> str (w10-wasm-cmd d "w10a_aml w10h_wpt_size")))
+      (job-timed tmp 4 "g06-node-full" (lambda ((d str)) -> str (gate6-wasm-full-cmd w)))
+      (job-timed tmp 4 "g06-node-split" (lambda ((d str)) -> str (gate6-wasm-split-cmd w)))
+      (job-in tmp 2 "g06-node-js" (lambda ((d str)) -> str (gate6-wasm-js-cmd w))))))
+
+;; One live demo gate, compiled and run in a directory of its own.
+(def- demo-gate ((c Ctx) (label str) (prio i64) (name str) (flags str) (file str) (bin str)) -> Gate
+  (gate label nil
+        (list (job-in (at c 0) prio name (lambda ((d str)) -> str (bin-cmd d flags file bin "--call main" ""))))))
+
+;; Gates 1 to 10, in reporting order.
+(def- gates-a ((c Ctx) (require-lean bool)) -> (list Gate)
+  (let ((tmp (at c 0)) (node? (at c 1)) (lean? (at c 3)))
+    (list
+      (gate "1. verify-native (verify_sec.aln >= 81 + verify_sec_v18.aln >= 9 = 90 contracts)" nil
+            (list (job-in tmp 52 "g01-verify-sec" (lambda ((d str)) -> str
+                    (verify-cmd "" "--verify-native" "lib/browser/verify_sec.aln" "contracts" "81")))
+                  (job-in tmp 28 "g01-verify-v18" (lambda ((d str)) -> str
+                    (verify-cmd "" "--verify-native" "lib/browser/verify_sec_v18.aln" "contracts" "9")))))
+      (lean-gate "2. Lean 4 --verify (verify_sec.aln >= 81 + verify_sec_v18.aln >= 9 = 90 extracted theorems, 0 sorry)"
+                 (list (job-in tmp 60 "g02-lean-sec" (lambda ((d str)) -> str
+                         (verify-cmd "PATH=\"$HOME/.local/bin:$PATH\" " "--verify" "lib/browser/verify_sec.aln" "theorems" "81")))
+                       (job-in tmp 30 "g02-lean-v18" (lambda ((d str)) -> str
+                         (verify-cmd "PATH=\"$HOME/.local/bin:$PATH\" " "--verify" "lib/browser/verify_sec_v18.aln" "theorems" "9"))))
+                 lean? require-lean)
+      (lean-gate "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 760 public / 781 total => 850 public / 871 total, 0 sorry)"
+                 (list (job-in tmp 60 "g03-lean-theorems" (lambda ((d str)) -> str
+                         "PATH=\"$HOME/.local/bin:$PATH\" out=$(./build/alien-run bench/verify/run_verify.aln --verify-acr-file bench/verify/browser/verify_sec_theorems.lean) && printf '%s\\n' \"$out\" && n=$(printf '%s\\n' \"$out\" | sed -n 's/.*: \\([0-9][0-9]*\\) public theorem.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 760")))
+                 lean? require-lean)
+      (gate (cat "4. Adversarial security V1..V18 suite (" (str (fx+ (TSEC-ASSERTIONS) (TSEC-V18-ASSERTIONS)))
+                 " assertions = 1,375 V1..V17 + 375 V18/R1, -O2 + -O1 --check-contracts) + regression guards")
+            nil (gate4-jobs tmp))
+      (gate "5. Deterministic 25,000,000-trial (25.0M = 24.8M core + 200k wasm_plugin) hostile + differential fuzz gate" nil
+            (list (job-in tmp 92 "g05-fuzz" (lambda ((d str)) -> str
+                    (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_fuzz.aln" "tfuzz" "--gc-size 67108864 --call main"
+                             "24800000/24800000 hostile + differential trials clean")))
+                  (job-in tmp 6 "g05-fuzz-wasm" (lambda ((d str)) -> str
+                    (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_fuzz_wasm.aln" "tfuzz_w" "--gc-size 67108864 --call main"
+                             "200000/200000 wasm_plugin hostile trials clean")))))
+      (node-gate "6. Live wasm32-web AlienBrowser 6 stripped profiles (Full + V16 Diet Wave 6 3-tier split: Sub-512 KiB gz9 Lean Web < 1.40 MB + Lazy JS <= 1.70 MB + Lazy Media <= 4.20 MB + Slim <= 1.05 MB + Core <= 490 KB, 0 imports) in Node.js"
+                 "[SKIP] 6. Live wasm32-web E2E (node not on PATH)\n" (gate6-early c) (gate6-jobs c) node?)
+      (demo-gate c "7. Live --acr loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned net_live E2E" 19 "g07-dual-serve" "--acr --lib-dir lib -O2 " "examples/alien_browser/dual_serve_demo.aln" "ab_dual")
+      (demo-gate c "8. Live --acr AlienMVC + AlienWeb Dual-Serve + Partitioned Cache + 1P Cookies + SSE E2E" 18 "g08-mvc" "--acr --lib-dir lib -O2 " "examples/alien_browser/mvc_browser_demo.aln" "ab_mvc")
+      (demo-gate c "9. Live --acr loopback HTTP/2 (acr_h2) + Site-Partitioned Pool (acr_http_pool) E2E" 21 "g09-h2-pool" "--acr --lib-dir lib -O2 " "examples/alien_browser/h2_pool_demo.aln" "ab_h2")
+      (gate "10. 180-Page Real-World Offline Web & AML Corpus (V1..V19: Gradients/Shadows/Border-Radius/BiDi/ES6/EventLoop/Storage/Tiles/Calc/Grid/Canvas2D)" nil
+            (list (job-in tmp 40 "g10-corpus" (lambda ((d str)) -> str
+                    (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_corpus.aln" "tcorp" "--call main"
+                             "180/180 real-world corpus pages PASSED"))))))))
+
+;; The mobile app builds gates 17 and 18 share, built once in the first phase with the flags both gates used. The
+;; AOT C11 build still needs a C compiler, and gate 17 still prints its skip line when there isn't one.
+(def- gate17-early ((c Ctx)) -> (list Job)
+  (let* ((t (shared-touch c))
+         (build "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln ")
+         (ambc (vec 2 "shared-touch-ambc"
+                    (cat "mkdir -p " t " && " build "--target ambc --out " t "/vm --release --a11y-strict") nil)))
+    (if (at c 2)
+      (list (vec 3 "shared-touch-aot"
+                 (cat "mkdir -p " t " && " build "--target aot-c11 --out " t "/aot --release --aot-only --a11y-strict") nil)
+            ambc)
+      (list ambc))))
+
+;; Gate 17's own checks over the shared mobile builds.
+(def- gate17-cmd ((c Ctx)) -> str
+  (cat "out=$(./build/alien-run --lib-dir lib tests/browser/test_browser_anet5_mock.aln) && printf '%s\\n' \"$out\" && "
+       "n=$(printf '%s\\n' \"$out\" | sed -n 's/.*total: \\([0-9][0-9]*\\) checks, 0 failed.*/\\1/p') && test -n \"$n\" && test \"$n\" -ge 53 && "
+       "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln a11y-lint --strict examples/alien_browser/mobile/alien_browser_mobile.aln && "
+       (if (at c 2) "" "printf '[SKIP] 17. AlienBrowser AOT C11 build (clang/cc not on PATH)\\n' && ")
+       "./build/alien-run --lib-dir lib examples/alien_browser/touch_browser_demo.aln"))
+
+;; Gates 11 to 25, in reporting order. The Mac runner waits a real minute for a page to appear and fans out its own
+;; cases internally, so it starts at the front of the queue and overlaps compile work instead of sitting at the end.
+;; Its timeouts run to tens of seconds, which leaves it room under contention; the browser's own millisecond
+;; budgets live in suites that each get a worker to themselves, the same core they had when the suite was serial.
+(def- gates-b ((c Ctx)) -> (list Gate)
+  (let ((tmp (at c 0)) (node? (at c 1)) (w (shared-wasm c)))
+    (list
+      (gate "11. Responsive Browser SVGs --check + AlienOS Tier-1 app-browser + AlienTouch Bridge E2E" nil
+            (list (job-in tmp 15 "g11-svg-touch" (lambda ((d str)) -> str
+                    (cat "./build/alien-run --lib-dir lib bench/browser/gen_browser_svgs.aln --check && "
+                         (bin-cmd d "--lib-dir lib -O2 " "examples/alien_browser/os_shell_browser_demo.aln" "ab_os" "--call main" "")
+                         " && ./build/alien --lib-dir lib -O2 --file examples/alien_browser/touch_browser_demo.aln --bin " d "/ab_touch && "
+                         "out=$(" d "/ab_touch) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF '[PASS] touch_browser_demo:'")))))
+      (demo-gate c "12. Live --acr loopback HTTP/3 (QUIC) + WebSocket + CSP3 + Download Quarantine E2E" 21 "g12-h3-ws" "--acr --lib-dir lib -O2 " "examples/alien_browser/h3_ws_demo.aln" "ab_h3ws")
+      (demo-gate c "13. Live --acr loopback AlienWeb AMLP1 Streaming Live-Patch + Non-Escalation E2E" 8 "g13-amlp1" "--acr --lib-dir lib -O2 " "examples/alien_browser/amlp1_live_demo.aln" "ab_amlp1")
+      (demo-gate c "14. Live Multi-Tab BrowserShell + AlienOS DRAIN_SLOT + VFS Partitioned Storage E2E" 12 "g14-multi-tab" "--lib-dir lib -O2 " "examples/alien_browser/multi_tab_shell_demo.aln" "ab_shell")
+      (demo-gate c "15. Live --acr loopback ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + W3C SRI + CORS/CORP + ETag/304 E2E" 21 "g15-https-cors" "--acr --lib-dir lib -O2 " "examples/alien_browser/https_cors_sri_demo.aln" "ab_g15")
+      (demo-gate c "16. Live --acr loopback HTTP/3 (QUIC) + V8 Real-Web Engine + SIL OFL 1.1 TTF HiDPI + DevTools + Wasm Byte-Slice Sandbox E2E" 54 "g16-v8" "--acr --lib-dir lib -O2 " "examples/alien_browser/v8_e2e_demo.aln" "ab_g16")
+      (gate "17. AlienBrowser V15 AlienNet anet-5 Mock Bridge + ADMC v1/v2 + BM25 Omnibox (>= 53 checks) + Wave 21C a11y-lint --strict & Demo" (gate17-early c)
+            (list (job-in tmp 10 "g17-anet-a11y" (lambda ((d str)) -> str (gate17-cmd c)))))
+      (gate "18. AlienBrowser V17 Hygiene & Consolidation (0 banned cold imports, <=1450 LOC lib/browser/*.aln, 0 paint/media in js-wasm, smoke_v17.aln AOT-only + shared web_v17 AOT engine + 0 VM symbols + AMBC)" nil
+            (list (job-in tmp 22 "g18-hygiene-mobile" (lambda ((d str)) -> str (gate18-hygiene-cmd (shared-touch c))))))
+      (gate "19. AlienBrowser V17 Web Minifier, Mobile Wasm32 Ratchet, Rule 14 GIF --check & AlienOS Desktop Shell Non-Regression" nil
+            (list (job-in tmp 19 "g19-minifier-desktop" (lambda ((d str)) -> str (gate19-v14-consolidation-cmd d)))))
+      (node-gate "20. AlienBrowser V15/V17 Live-Realm JS ABI, Pike VM ReDoS, AlienAudio PCM & ADMC v2 3-Table E2E" "[SKIP] 20. V15 Live Wasm32 E2E (node not on PATH)\n" nil
+                 (list (job-in tmp 2 "g20-live-abi" (lambda ((d str)) -> str (gate20-v15-live-e2e-cmd w)))) node?)
+      (node-gate "21. AlienBrowser V16/V17 Cold Wasm32 Ratchet, Opt-In v16_promises + rAF, Reset Fence, 10->12->11 Rollback Rejection, missing_canvases Recovery & scroll_at_rgba E2E" "[SKIP] 21. V16 Live Wasm32 E2E (node not on PATH)\n" nil
+                 (list (job-in tmp 2 "g21-cold-raf" (lambda ((d str)) -> str (gate21-v16-live-e2e-cmd w)))) node?)
+      (node-gate "22. AlienBrowser V18 Diet Wave 8 (<440 KiB gz9, <=483,488 B GNU gz9 & <=484,921 B Node gz9, 0/54 banned cold modules + <=21 leaf verify_sec (<=4 KiB) + 0 poly rt fns + sym parity, 0 imports) + Live Dev-Px Scroll/Click/Hover/Close-Ingress & Canvas 2D E2E" "[SKIP] 22. V17/V18 Live Wasm32 E2E (node not on PATH)\n" nil
+                 (list (job-in tmp 3 "g22-diet-canvas" (lambda ((d str)) -> str (gate22-v17-live-e2e-cmd w)))) node?)
+      (gate "23. Mobile V18 AOT smoke_v18.aln (16 checks at -O1 and -O2)" nil
+            (list (job-in tmp 5 "g23-mobile-v18" (lambda ((d str)) -> str
+                    "./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v18"))))
+      (gate "23. V18 Mac Shootout & Mobile Safari Runner (HTTP server, 12-round schedule, PNG and request checks with stand-ins for the Mac programs)" nil
+            (list (job-timed tmp 118 "g23-mac-runner" (lambda ((d str)) -> str
+                    "./build/alien-run --lib-dir lib --lib-dir bench/browser/macos --lib-dir tests/browser tests/browser/run_macos_v18_test.aln"))))
+      (node-gate "23. AlienBrowser V18 64 MiB ImgDec Sandbox (max_pages=1024, no-eh, 0 imports), Chrome BiDi Strip, Pure V18 --caps none --strict-types" "[SKIP] 23. V18 ImgDec E2E (node not on PATH)\n" nil
+                 (list (job-in tmp 19 "g23-imgdec-checks" (lambda ((d str)) -> str (gate23-v18-e2e-cmd w)))) node?)
+      (gate "24. AlienBrowser Formal Extraction Zero-Drift SHA-256 Manifest, 0-Sorry/Axiom/Mathlib Audit & 9/9 V18 Production Caller Pinning" nil
+            (list (job-in tmp 4 "g24-extraction" (lambda ((d str)) -> str
+                    "./build/alien-run --lib-dir lib tests/browser/check_browser_extraction.aln"))))
+      (gate "25. Industry-Standard Spec Conformance & Monotonic Layout Ratchet (69 Official WPT CSS Reftests across 14 suites + 24 html5lib-tests + Acid2 smoke + 191 Layout-Tree Box-Dump Snapshots & Invariants, -O2 + -O1 --check-contracts)" nil
+            (list (job-in tmp 42 "g25-wpt-o2" (lambda ((d str)) -> str
+                    (bin-cmd d "--lib-dir lib -O2 " "tests/browser/test_browser_wpt_reftests.aln" "twpt" "--call main"
+                             "559/559 WPT/html5lib/Acid2/layout-snapshot checks PASSED")))
+                  (job-in tmp 17 "g25-wpt-contracts" (lambda ((d str)) -> str
+                    (bin-cmd d "--lib-dir lib -O1 --check-contracts " "tests/browser/test_browser_wpt_reftests.aln" "twpt_c" "--call main"
+                             "559/559 WPT/html5lib/Acid2/layout-snapshot checks PASSED"))))))))
+
+;; Run all 25 gates in two phases inside the private temp dir tmp: the shared bundles first, because everything
+;; that reads them needs them finished, and then every gate job at once. Returns (fails . skips).
+(def- run-gates ((tmp str) (require-lean bool)) -> (pair i64 i64) (!io !fs-ro !exec !actors !try)
+  (let* ((c (vec tmp (has-bin? "node") (or (has-bin? "clang") (has-bin? "cc")) (has-bin? "lean")))
+         (gates (append (gates-a c require-lean) (gates-b c)))
+         (workers (browser-test-jobs))
+         (early (run-phase workers gates t))
+         (done (run-phase workers gates nil)))
+    (report-gates gates 0 (append early done))))
 
 ;; Focused Wave 12A runner uses the same gate snippets as the full browser matrix.
 (def- run-w12a ((tmp str)) -> (pair i64 i64) (!io !exec)
@@ -855,7 +1187,7 @@
     (add-res native wasm)))
 
 ;; Report the selected suite with all artifacts isolated in a temporary directory.
-(def main () -> i64 (!io !fs !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv))) (focused? (not (null (member "--w12a-only" args))))
          (require-lean (not (null (member "--require-lean" args))))
          (label (if focused? "WAVE 12A GATES" "ALL 25 ALIENBROWSER GATES"))
