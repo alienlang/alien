@@ -277,13 +277,10 @@
   (def lz-table () -> u8-vec
     (lz-fill (u8-vec-make 4096 12) 1))
 
-  ;; Fills entries i.. of the leading-zero table.
+  ;; Fills entries i.. with the hardware leading-zero count adjusted to a 12-bit window.
   (def- lz-fill ((tb !u8-vec) (i i64)) -> !u8-vec
-    (if (fx>= i 4096) tb (lz-fill (u8-vec-set tb i (lz-of i 11)) (fx+ i 1))))
-
-  ;; Leading zeros of a non-zero 12-bit value.
-  (def- lz-of ((v i64) (b i64)) -> i64
-    (if (or (fx< b 0) (fx= (fxand (fxshr v b) 1) 1)) (fx- 11 b) (lz-of v (fx- b 1))))
+    (if (fx>= i 4096) tb
+      (lz-fill (u8-vec-set tb i (fx- (i64-clz i) 52)) (fx+ i 1))))
 
   ;; Structural frame walk
 

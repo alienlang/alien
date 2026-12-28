@@ -54,14 +54,6 @@
   (def f64-pow2-table () -> f64-vec
     (pow2-fill (f64-vec-make 2049 0.0) 1 (bits->f64 1)))
 
-  ;; Exact value of an IEEE double from its low and high 32-bit words.
-  (def- f64-of ((lo i64) (hi i64) (tab f64-vec)) -> f64
-    (let* ((e (fxand (fxshr hi 20) 2047)) (m (fxor lo (fxshl (fxand hi 1048575) 32)))
-           (mag (cond ((fx= e 2047) (f64-vec-ref tab (if (fx= m 0) 2047 2048)))
-                      ((fx= e 0) (f64* (f64 m) (f64-vec-ref tab 0)))
-                      (t (f64* (f64 (fxor m 4503599627370496)) (f64-vec-ref tab e))))))
-      (if (fx< hi 2147483648) mag (f64* mag -1.0))))
-
   ;; The IEEE single pattern nearest to x (round to nearest even, overflow to infinity, quiet NaN for NaN).
   (def f32-bits-of ((x f64) (tab f64-vec)) -> i64
     (if (f64= x x) (f64->f32-bits x) 2143289344))
@@ -235,11 +227,14 @@
       (let ((v (f32-bits->f64 (bytes-u32-at s p))))
         (dec-f32 s (fx+ p 4) (f64-vec-set out i (if (f64= v v) v (bits->f64 9221120237041090560))) (fx+ i 1) n))))
 
-  ;; Decodes IEEE double samples into lanes [i, n).
+  ;; Loads doubles directly and canonicalizes NaN payloads before they reach floating-point operations.
   ;; @opt-hot
-  (def- dec-f64 ((s str) (p i64) (out !f64-vec) (i i64) (n i64) (tab f64-vec)) -> !f64-vec
+  (def- dec-f64 ((s str) (p i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) out
-      (let ((v (f64-of (bytes-u32-at s p) (bytes-u32-at s (fx+ p 4)) tab))) (dec-f64 s (fx+ p 8) (f64-vec-set out i v) (fx+ i 1) n tab))))
+      (let* ((w (bytes-u64-at s p))
+             (v (bits->f64 (if (u64> (u64-and w 9223372036854775807) 9218868437227405312)
+                             9221120237041090560 w))))
+        (dec-f64 s (fx+ p 8) (f64-vec-set out i v) (fx+ i 1) n))))
 
   ;; The unsigned little-endian container word of wb bytes at s[p].
   (def- word-at ((s str) (p i64) (wb i64)) -> i64
@@ -261,7 +256,7 @@
         (pcm/make-pcm (wavinfo-rate wi) ch cb cb (wavinfo-frames wi) t (pcm/empty-i64)
                       (if (fx= wb 4)
                         (dec-f32 s p (f64-vec-make n 0.0) 0 n)
-                        (dec-f64 s p (f64-vec-make n 0.0) 0 n (f64-pow2-table)))
+                        (dec-f64 s p (f64-vec-make n 0.0) 0 n))
                       (wavinfo-mask wi))
         (let* ((pad (fx- cb vb))
                (clean (or (fx= pad 0) (fx= (pad-or s p n wb (fx- (fxshl 1 pad) 1) 0) 0)))
