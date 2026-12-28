@@ -12,6 +12,7 @@
 (import ecc_qr_edge_mods.dual_copy :only (format-fallback? m1-format m1-version))
 (import ecc_qr_edge_mods.v40_layout :only (layout-and-mask-edges? v40-many-segments?))
 (import ecc_qr_edge_mods.fastpaths :only (fastpaths? png-row-edges?))
+(import ecc_qr_edge_mods.turned :only (decode-turns? full-damage-turns? wire-turns?))
 
 ;; Keeps the initial valid symbol and known RS parameters outside the hostile loop.
 (def main () -> str
@@ -24,6 +25,9 @@
       ((not (png-row-edges?)) "FAIL QR PNG row boundary")
       ((not (layout-and-mask-edges?)) "FAIL QR layout/mask hostile bounds")
       ((not (fastpaths?)) "FAIL QR word-wide fast paths")
+      ((not (wire-turns? '(1 2 6 7 14 21 40))) "FAIL QR codewords of turned symbols")
+      ((not (decode-turns? '(1 2 6 7 14 21 40))) "FAIL QR decode of turned symbols")
+      ((not (full-damage-turns? '(2 3))) "FAIL QR decode of turned symbols at full damage")
       ((not (v40-many-segments?)) "FAIL v40 many-segments O(1) stack")
       ((not (m1-format)) "FAIL dual-copy QR format recovery")
       ((not (format-fallback?)) "FAIL QR format candidate fallback")

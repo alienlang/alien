@@ -1,0 +1,72 @@
+;;; tests/stdlib/media/ecc_qr_edge_test.aln ecc_qr_edge_mods.turned -- topic module for ecc_qr_edge_test.aln.
+
+(module ecc_qr_edge_mods.turned
+  (export wire-turns? decode-turns? full-damage-turns?)
+  (import result :as r)
+  (import qr.qr :as qr)
+  (import qr.qr_layout :as q)
+  (import qr.qr_mask :as qm)
+  (import qr.qr_decode :as d)
+  (import ecc_qr_edge_mods.hostile :only (noise))
+
+  ;; Clockwise quarter turn of an n x n matrix, for i in [i, n * n).
+  (def- quarter-turn ((m u8-vec) (n i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i (len m)) out
+      (quarter-turn m n (fx+ i 1) (u8-vec-set out (fx+ (fx* (fxmod i n) n) (fx- (fx- n 1) (fx/ i n))) (u8-vec-ref m i)))))
+
+  ;; Reading m, turned r times, under rotation r gives the codewords of the upright matrix.
+  (def- turned-read? ((v i64) (m u8-vec) (r i64) (want str)) -> bool
+    (or (fx> r 3)
+        (let* ((n (fx+ 17 (fx* v 4))) (total (len want)))
+          (and (equal (qm/qr-read-wire-v v m n (fxand v 7) r total) want)
+               (turned-read? v (quarter-turn m n 0 (u8-vec-make (len m) 0)) (fx+ r 1) want)))))
+
+  ;; Checks every orientation of random 0/1 matrices, then sizes, masks, rotations and lengths that must read as empty.
+  (def wire-turns? ((vs (list i64))) -> bool
+    (if (null vs)
+      (let ((m (u8-vec-make 441 0)))
+        (and (fx= (len (qm/qr-read-wire-v 1 m 21 0 4 26)) 0) (fx= (len (qm/qr-read-wire-v 1 m 21 8 1 26)) 0)
+             (fx= (len (qm/qr-read-wire-v 1 m 21 0 2 0)) 0) (fx= (len (qm/qr-read-wire-v 2 m 21 0 3 26)) 0)
+             (fx= (len (qm/qr-read-upright 1 m 21 0 56)) 0) (fx= (len (qm/qr-read-upright 1 m 21 -1 26)) 0)
+             (fx= (len (qm/qr-read-upright 0 m 17 0 26)) 0) (fx= (len (qm/qr-read-upright 1 m 21 0 26)) 26)))
+      (let* ((v (car vs)) (n (fx+ 17 (fx* v 4))) (m (noise (fx+ v 99) 1 0 (u8-vec-make (fx* n n) 0))))
+        (and (turned-read? v m 0 (qm/qr-read-upright v m n (fxand v 7) (q/qrlayout-total (q/qr-layout v 0)))) (wire-turns? (cdr vs))))))
+
+  ;; The symbol m decodes to payload in the orientations left to try, each a quarter turn from the last.
+  (def- turned-decode? ((m u8-vec) (n i64) (r i64) (payload str)) -> bool
+    (or (fx> r 3)
+        (and (match (d/qr-decode-matrix n m) ((r/Ok p) (equal p payload)) ((r/Err _) nil))
+             (turned-decode? (quarter-turn m n 0 (u8-vec-make (len m) 0)) n (fx+ r 1) payload))))
+
+  ;; Flips the first module of each of the codewords [k, end) of m.
+  (def- hurt-words ((m !u8-vec) (route i32-vec) (k i64) (end i64)) -> u8-vec
+    (if (fx>= k end) m
+      (let ((p (i32-vec-ref route (fx* k 8)))) (hurt-words (u8-vec-set m p (fxxor (u8-vec-ref m p) 1)) route (fx+ k 1) end))))
+
+  ;; Decodes one-block symbols in every orientation with as many damaged parity codewords as can be corrected. Turning them
+  ;; may then not get a single module of another codeword wrong, which error correction would hide in an intact symbol.
+  (def full-damage-turns? ((vs (list i64))) -> bool
+    (or (null vs)
+        (let* ((v (car vs)) (lay (q/qr-layout v 1)) (n (q/qrlayout-size lay)) (total (q/qrlayout-total lay)) (sz (fx* n n)))
+          (match (qr/qr-options v 'M 'byte 3 (qr/qr-default-limits))
+            ((r/Err _) nil)
+            ((r/Ok o)
+             (match (qr/qr-encode-opts "FULL DAMAGE" o)
+               ((r/Err _) nil)
+               ((r/Ok c)
+                (let ((hurt (hurt-words (u8-vec-copy (u8-vec-make sz 0) 0 (qr/qrcode-modules c) 0 sz) (q/qr-route lay (q/qr-template v n))
+                              (fx- total (fx/ (q/qrlayout-ecc lay) 2)) total)))
+                  (and (fx= (q/qrlayout-blocks lay) 1) (turned-decode? hurt n 0 "FULL DAMAGE") (full-damage-turns? (cdr vs)))))))))))
+
+  ;; Encodes a payload of its own at each version, with a different mask from one to the next, and decodes it in every
+  ;; orientation. The versions reach symbols with and without version blocks and the smallest and largest sides.
+  (def decode-turns? ((vs (list i64))) -> bool
+    (or (null vs)
+        (let* ((v (car vs)) (payload (cat "TURN " (str (fx* v 7919)))))
+          (match (qr/qr-options v 'M 'byte (fxand v 7) (qr/qr-default-limits))
+            ((r/Err _) nil)
+            ((r/Ok o)
+             (match (qr/qr-encode-opts payload o)
+               ((r/Err _) nil)
+               ((r/Ok c) (and (turned-decode? (qr/qrcode-modules c) (qr/qrcode-size c) 0 payload) (decode-turns? (cdr vs))))))))))
+)

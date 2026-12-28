@@ -83,10 +83,30 @@
           ((res/Err e) (res/Err e))
           ((res/Ok data) (blocks lay codec s (fx+ b 1) (strbuf-push-str! o data) erasures))))))
 
-  ;; Separates metadata recovery from bounded layout and codeword allocations (zero-template analytic rot=0 read).
-  (def- read-symbol ((m u8-vec) (n i64) (rot i64) (v i64) (fmt i64) (budget i64)) -> (res/Result str str)
+  ;; Writes modules [p, end) of a turned matrix, end - p being one more than a multiple of four in every row. Column x of
+  ;; the row comes from m at s + x * dx, and each new row of n starts dy further on.
+  (def- turn-rows ((out !u8-vec) (m u8-vec) (n i64) (p i64) (end i64) (s i64) (dx i64) (row i64) (dy i64)) -> u8-vec
+    (cond
+      ((fx< (fx+ p 1) end)
+       (let* ((s1 (fx+ s dx)) (s2 (fx+ s1 dx)) (s3 (fx+ s2 dx)))
+         (turn-rows
+           (u8-vec-set-u32 out p
+             (fxor (fxor (u8-vec-ref m s) (fxshl (u8-vec-ref m s1) 8)) (fxor (fxshl (u8-vec-ref m s2) 16) (fxshl (u8-vec-ref m s3) 24))))
+           m n (fx+ p 4) end (fx+ s3 dx) dx row dy)))
+      ((fx>= end (len m)) (u8-vec-set out p (u8-vec-ref m s)))
+      (t (turn-rows (u8-vec-set out p (u8-vec-ref m s)) m n end (fx+ end n) (fx+ row dy) dx (fx+ row dy) dy))))
+
+  ;; Copies the view of m under rotation rot, so that the codewords of every orientation are read by the same fast path.
+  (def- upright ((m u8-vec) (n i64) (rot i64)) -> u8-vec
+    (if (fx= rot 0) m
+      (let* ((far (fx- n 1)) (s (case rot ((1) far) ((2) (fx- (len m) 1)) (else (fx* far n)))))
+        (turn-rows (u8-vec-make (len m) 0) m n 0 n s (case rot ((1) n) ((2) -1) (else (fx- 0 n))) s
+          (case rot ((1) -1) ((2) (fx- 0 n)) (else 1))))))
+
+  ;; Separates metadata recovery from bounded layout and codeword allocations. m is upright from here on.
+  (def- read-symbol ((m u8-vec) (n i64) (v i64) (fmt i64) (budget i64)) -> (res/Result str str)
     (let* ((lay (q/qr-layout v (fxshr fmt 3)))
-           (s (mask/qr-read-wire-v v m n (fxand fmt 7) rot (q/qrlayout-total lay))))
+           (s (mask/qr-read-upright v m n (fxand fmt 7) (q/qrlayout-total lay))))
       (match (rs/rs-qr-codec (q/qrlayout-ecc lay) (q/qrlayout-blocks lay))
         ((res/Err e) (res/Err e))
         ((res/Ok codec)
@@ -95,23 +115,23 @@
            ((res/Ok data) (seg/qr-segments data v budget)))))))
 
   ;; Tries the closer format copy first. A distinct second candidate gets one attempt on failure.
-  (def- read-candidates ((m u8-vec) (n i64) (rot i64) (v i64) (budget i64) (first i64) (second i64)) -> (res/Result str str)
+  (def- read-candidates ((m u8-vec) (n i64) (v i64) (budget i64) (first i64) (second i64)) -> (res/Result str str)
     (if (fx= first 128) (res/Err "qr: uncorrectable format metadata")
       (let* ((fmt (fxand first 31)) (other (fxand second 31))
-             (result (read-symbol m n rot v fmt budget)))
+             (result (read-symbol m n v fmt budget)))
         (match result
           ((res/Err _)
            (if (or (fx= second 128) (fx= other fmt)) result
-             (read-symbol m n rot v other budget)))
+             (read-symbol m n v other budget)))
           (_ result)))))
 
   ;; Ranks candidates by their BCH distance, using copy zero first on a tie.
-  (def- read-formats ((m u8-vec) (n i64) (rot i64) (v i64) (budget i64)) -> (res/Result str str)
+  (def- read-formats ((m u8-vec) (n i64) (v i64) (budget i64)) -> (res/Result str str)
     (let* ((inv (fx+ (fx/ 67108864 n) 1))
-           (a (format-match (metadata m n inv rot 0 14 nil 0) 0))
-           (b (format-match (metadata m n inv rot 1 14 nil 0) 0))
+           (a (format-match (metadata m n inv 0 0 14 nil 0) 0))
+           (b (format-match (metadata m n inv 0 1 14 nil 0) 0))
            (swap (fx> (fxshr a 5) (fxshr b 5))))
-      (read-candidates m n rot v budget (if swap b a) (if swap a b))))
+      (read-candidates m n v budget (if swap b a) (if swap a b))))
 
   ;; Rotates the coordinate view until a plausible pattern, metadata, and codeword stream are found.
   (def- orientations ((m u8-vec) (n i64) (r i64) (v i64) (budget i64) (err str)) -> (res/Result str str)
@@ -119,7 +139,7 @@
       ((fx= r 4) (res/Err err))
       ((not (plausible? m n r)) (orientations m n (fx+ r 1) v budget err))
       ((not (version-ok? m n r v)) (orientations m n (fx+ r 1) v budget "qr: uncorrectable version metadata"))
-      (t (match (read-formats m n r v budget)
+      (t (match (read-formats (upright m n r) n v budget)
            ((res/Ok value) (res/Ok value))
            ((res/Err e) (orientations m n (fx+ r 1) v budget e))))))
 

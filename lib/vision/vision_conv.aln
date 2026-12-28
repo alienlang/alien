@@ -808,58 +808,68 @@
   ;; ---------------------------------------------------------------------------
   ;; Sobel and Scharr 3x3 Gradients
   ;; ---------------------------------------------------------------------------
-  ;; Computes 3x3 Sobel (k1=1, k2=2) or Scharr (k1=3, k2=10) horizontal and vertical gradients at (x, y).
-  (def- grad3x3-at ((src u8-vec) (w i64) (h i64) (x i64) (y i64) (k1 i64) (k2 i64)) -> (values f64 f64)
-    (let* ((ym (c/max-i64 0 (fx- y 1))) (yp (c/min-i64 (fx- h 1) (fx+ y 1)))
-           (xm (c/max-i64 0 (fx- x 1))) (xp (c/min-i64 (fx- w 1) (fx+ x 1)))
-           (r0 (fx* ym w)) (r1 (fx* y w)) (r2 (fx* yp w))
-           (tl (u8-vec-ref src (fx+ r0 xm))) (tc (u8-vec-ref src (fx+ r0 x))) (tr (u8-vec-ref src (fx+ r0 xp)))
-           (ml (u8-vec-ref src (fx+ r1 xm))) (mr (u8-vec-ref src (fx+ r1 xp)))
-           (bl (u8-vec-ref src (fx+ r2 xm))) (bc (u8-vec-ref src (fx+ r2 x))) (br (u8-vec-ref src (fx+ r2 xp)))
-           (gx (fx+ (fx* k1 (fx+ (fx- tr tl) (fx- br bl))) (fx* k2 (fx- mr ml))))
-           (gy (fx+ (fx* k1 (fx+ (fx- bl tl) (fx- br tr))) (fx* k2 (fx- bc tc)))))
-      (values (f64 gx) (f64 gy))))
-  ;; Computes Sobel/Scharr strip [y0, y1) returning (tuple gx gy mag angle) f64-vec strips.
-  (def- sobel-strip-loop ((src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (x i64) (k1 i64) (k2 i64)
-                          (gx !f64-vec) (gy !f64-vec) (mg !f64-vec) (ang !f64-vec)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
-    (cond
-      ((fx>= y yend) (vec gx gy mg ang))
-      ((fx>= x w) (sobel-strip-loop src w h (fx+ y 1) yend ybase 0 k1 k2 gx gy mg ang))
-      (t (bind (vx vy) (grad3x3-at src w h x y k1 k2)
-           (let ((idx (fx+ (fx* (fx- y ybase) w) x)))
-             (sobel-strip-loop src w h y yend ybase (fx+ x 1) k1 k2
-               (f64-vec-set gx idx vx) (f64-vec-set gy idx vy)
-               (f64-vec-set mg idx (c/f64-hypot vx vy)) (f64-vec-set ang idx (c/f64-atan2 vy vx))))))))
-  ;; Runs sobel-strip-loop over rows [y0, y1).
-  (def- sobel-strip ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (k1 i64) (k2 i64)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
-    (let ((n (fx* (fx- y1 y0) w)))
-      (sobel-strip-loop src w h y0 y1 y0 0 k1 k2
-        (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
+  ;; Writes k1 * ((a1 - a0) + (b1 - b0)) + k2 * (c1 - c0) to dst[o ..) for n pixels, where a0 .. c1 are the six pixels of
+  ;; rows from those offsets on. Swapping rows for columns turns the horizontal 3x3 gradient into the vertical one.
+  (def- grad-row! ((dst !f64-vec) (o i64) (rows &f64-vec) (a0 i64) (a1 i64) (b0 i64) (b1 i64) (c0 i64) (c1 i64) (x i64) (n i64)
+                   (k1 f64) (k2 f64)) -> !f64-vec
+    (if (fx>= x n) dst
+      (grad-row!
+        (f64-vec-set dst (fx+ o x)
+          (f64+ (f64* k1 (f64+ (f64- (f64-vec-ref rows (fx+ a1 x)) (f64-vec-ref rows (fx+ a0 x)))
+                               (f64- (f64-vec-ref rows (fx+ b1 x)) (f64-vec-ref rows (fx+ b0 x)))))
+                (f64* k2 (f64- (f64-vec-ref rows (fx+ c1 x)) (f64-vec-ref rows (fx+ c0 x))))))
+        o rows a0 a1 b0 b1 c0 c1 (fx+ x 1) n k1 k2)))
+  ;; Unpacks pixels [i, w] of the w-wide line of src at o to rows[base + 1 + i ..), repeating the first and last one on
+  ;; either side from i = -1 on.
+  (def- grad-load! ((rows !f64-vec) (base i64) (src u8-vec) (o i64) (w i64) (i i64)) -> !f64-vec
+    (if (fx> i w) rows
+      (grad-load! (f64-vec-set rows (fx+ (fx+ base 1) i) (f64 (u8-vec-ref src (fx+ o (c/clamp-i64 i 0 (fx- w 1)))))) base src o w (fx+ i 1))))
+  ;; Computes 3x3 Sobel (k1=1, k2=2) or Scharr (k1=3, k2=10) gradients of rows [y, yend) from lane o on. rows is a ring of
+  ;; three edge-padded source rows, of which ly is the next to load. Magnitudes and angles follow for the lanes [s, o) once
+  ;; they add up to 256, because a call for each row of a narrow image would cost more than its pixels.
+  (def- sobel-rows! ((gx !f64-vec) (gy !f64-vec) (mg !f64-vec) (ang !f64-vec) (rows !f64-vec) (src u8-vec) (w i64) (h i64)
+                     (y i64) (yend i64) (ly i64) (s i64) (o i64) (k1 f64) (k2 f64)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
+    (let ((st (fx+ w 2)) (yd (c/min-i64 (fx+ y 1) (fx- h 1))))
+      (cond
+        ((or (fx>= (fx- o s) 256) (and (fx>= y yend) (fx< s o)))
+         (let* (((mg1 !f64-vec) (c/int-hypot-span! mg gx gy s o)) ((ang1 !f64-vec) (c/int-atan2-span! ang gy gx s o)))
+           (sobel-rows! gx gy mg1 ang1 rows src w h y yend ly o o k1 k2)))
+        ((fx>= y yend) (vec gx gy mg ang))
+        ((fx<= ly yd)
+         (sobel-rows! gx gy mg ang (grad-load! rows (fx* (fxmod ly 3) st) src (fx* ly w) w -1) src w h y yend (fx+ ly 1) s o k1 k2))
+        (t (let* ((u (fx* (fxmod (c/max-i64 (fx- y 1) 0) 3) st)) (m (fx* (fxmod y 3) st)) (d (fx* (fxmod yd 3) st))
+                  ((gx1 !f64-vec) (grad-row! gx o rows u (fx+ u 2) d (fx+ d 2) m (fx+ m 2) 0 w k1 k2))
+                  ((gy1 !f64-vec) (grad-row! gy o rows u d (fx+ u 2) (fx+ d 2) (fx+ u 1) (fx+ d 1) 0 w k1 k2)))
+             (sobel-rows! gx1 gy1 mg ang rows src w h (fx+ y 1) yend ly s (fx+ o w) k1 k2))))))
+  ;; Computes Sobel/Scharr strip [y0, y1) returning (tuple gx gy mag angle) f64-vec strips. An image one pixel wide has
+  ;; gx = 0 and is filtered down its column as a single line, because the setup for each row would cost more than its pixel.
+  ;; With no row left to filter, sobel-rows! then only adds the magnitudes and angles.
+  (def- sobel-strip ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (k1 f64) (k2 f64)) -> (tuple f64-vec f64-vec f64-vec f64-vec)
+    (let* ((n (fx* (fx- y1 y0) w)) (column? (fx= w 1)) (y2 (fx+ y0 2))
+           ((gx !f64-vec) (f64-vec-make n 0.0)) ((gy !f64-vec) (f64-vec-make n 0.0))
+           ((mg !f64-vec) (f64-vec-make n 0.0)) ((ang !f64-vec) (f64-vec-make n 0.0))
+           ((rows !f64-vec) (f64-vec-make (if column? (fx+ h 2) (fx* (fx+ w 2) 3)) 0.0)))
+      (if column?
+        (let* (((r1 !f64-vec) (grad-load! rows 0 src 0 h -1)) ((gy1 !f64-vec) (grad-row! gy 0 r1 y0 y2 y0 y2 y0 y2 0 n k1 k2)))
+          (sobel-rows! gx gy1 mg ang r1 src w h y1 y1 h 0 n k1 k2))
+        (sobel-rows! gx gy mg ang rows src w h y0 y1 (c/max-i64 (fx- y0 1) 0) 0 0 k1 k2))))
   ;; Computes 3x3 Sobel (scharr-p=nil) or Scharr (scharr-p=t) gradients under explicit limits.
   (def vision-sobel-opts ((g GrayImg) (scharr-p bool) (lim VisionLimits)) -> (res/Result SobelResult str)
     (match (c/vision-check-gray g lim)
       ((res/Err e) (res/Err e))
       ((res/Ok _)
        (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g))
-              (t4 (sobel-strip (c/grayimg-data g) w h 0 h (if scharr-p 3 1) (if scharr-p 10 2))))
+              (t4 (sobel-strip (c/grayimg-data g) w h 0 h (if scharr-p 3.0 1.0) (if scharr-p 10.0 2.0))))
          (res/Ok (make-sobelresult w h (vec-ref t4 0) (vec-ref t4 1) (vec-ref t4 2) (vec-ref t4 3)))))))
   ;; Computes 3x3 Sobel gradients (gx, gy, mag, angle) under default limits.
   (def vision-sobel ((g GrayImg)) -> (res/Result SobelResult str) (vision-sobel-opts g nil (c/vision-default-limits)))
   ;; Computes 3x3 Scharr gradients (gx, gy, mag, angle) under default limits.
   (def vision-scharr ((g GrayImg)) -> (res/Result SobelResult str) (vision-sobel-opts g t (c/vision-default-limits)))
-  ;; Computes Sobel strip [y0, y1) packed into one flat 4*n f64-vec [gx | gy | mag | angle] for parallel pmap-vec decode.
-  (def- sobel-packed-loop ((src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (x i64) (n i64)
-                            (k1 i64) (k2 i64) (out !f64-vec)) -> f64-vec
-    (cond
-      ((fx>= y yend) out)
-      ((fx>= x w) (sobel-packed-loop src w h (fx+ y 1) yend ybase 0 n k1 k2 out))
-      (t (bind (vx vy) (grad3x3-at src w h x y k1 k2)
-           (let* ((idx (fx+ (fx* (fx- y ybase) w) x))
-                  ((o1 !f64-vec) (f64-vec-set out idx vx))
-                  ((o2 !f64-vec) (f64-vec-set o1 (fx+ n idx) vy))
-                  ((o3 !f64-vec) (f64-vec-set o2 (fx+ (fxshl n 1) idx) (c/f64-hypot vx vy))))
-             (sobel-packed-loop src w h y yend ybase (fx+ x 1) n k1 k2
-               (f64-vec-set o3 (fx+ (fx* n 3) idx) (c/f64-atan2 vy vx))))))))
+  ;; Joins the four n-lane planes of a Sobel strip into one flat 4*n f64-vec [gx | gy | mag | angle] for parallel pmap-vec decode.
+  (def- pack-sobel ((planes (tuple f64-vec f64-vec f64-vec f64-vec)) (n i64)) -> f64-vec
+    (let* (((o1 !f64-vec) (c/copy-f64-span (f64-vec-make (fxshl n 2) 0.0) 0 (vec-ref planes 0) 0 n))
+           ((o2 !f64-vec) (c/copy-f64-span o1 n (vec-ref planes 1) 0 n)))
+      (c/copy-f64-span (c/copy-f64-span o2 (fxshl n 1) (vec-ref planes 2) 0 n) (fx* n 3) (vec-ref planes 3) 0 n)))
   ;; Unpacks plane p (0..3) from flat packed 4*n Sobel strips into contiguous f64-vec dst.
   (def- unpack-sobel-plane ((strips (vec f64-vec)) (plane i64) (i i64) (ns i64) (dst !f64-vec) (off i64)) -> f64-vec
     (if (fx>= i ns) dst
@@ -874,8 +884,7 @@
        (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (src (c/grayimg-data g)))
          (if (and (fx>= h 32) (fx>= px 32768))
            (let* ((strips (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec
-                                      (let* ((a (car rg)) (b (cdr rg)) (n (fx* (fx- b a) w)))
-                                        (sobel-packed-loop src w h a b a 0 n 1 2 (f64-vec-make (fxshl n 2) 0.0))))
+                                      (let ((a (car rg)) (b (cdr rg))) (pack-sobel (sobel-strip src w h a b 1.0 2.0) (fx* (fx- b a) w))))
                                     (c/make-strip-ranges h (c/choose-par-strips h px 16 524288))))
                   (ns (vec-len strips))
                   (gx (unpack-sobel-plane strips 0 0 ns (f64-vec-make px 0.0) 0))
@@ -1339,19 +1348,46 @@
                 (idx (fx+ (fx* (fx+ dy r) k) (fx+ dx r)))
                 (w (if (and (fx= dx 0) (fx= dy 0)) 1.0 (c/f64-exp (f64* d2 inv2ss2)))))
            (build-spatial-lut (f64-vec-set lut idx w) dy (fx+ dx 1) r k inv2ss2)))))
-  ;; Evaluates bilateral weighted average at pixel (x, y) using precomputed LUTs.
-  (def- bilateral-px-loop ((src u8-vec) (w i64) (h i64) (x i64) (y i64) (center i64) (r i64) (k i64) (dy i64) (dx i64) (slut f64-vec) (rlut f64-vec) (wsum f64) (vsum f64)) -> i64
-    (cond ((fx> dy r) (if (f64> wsum 0.0) (c/safe-round-u8 (f64/ vsum wsum)) center))
-          ((fx> dx r) (bilateral-px-loop src w h x y center r k (fx+ dy 1) (fx- 0 r) slut rlut wsum vsum))
-          (t (let* ((sy (c/clamp-i64 (fx+ y dy) 0 (fx- h 1))) (sx (c/clamp-i64 (fx+ x dx) 0 (fx- w 1))) (nv (u8-vec-ref src (fx+ (fx* sy w) sx)))
-                    (diff (let ((d (fx- nv center))) (if (fx< d 0) (fx- 0 d) d)))
-                    (wt (f64* (f64-vec-ref slut (fx+ (fx* (fx+ dy r) k) (fx+ dx r))) (f64-vec-ref rlut diff))))
-               (bilateral-px-loop src w h x y center r k dy (fx+ dx 1) slut rlut (f64+ wsum wt) (f64+ vsum (f64* wt (f64 nv))))))))
-  ;; Filters rows [y, yend) with bilateral LUT kernel.
-  (def- bilateral-strip-loop ((src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (x i64) (r i64) (k i64) (slut f64-vec) (rlut f64-vec) (dst !u8-vec)) -> u8-vec
-    (cond ((fx>= y yend) dst) ((fx>= x w) (bilateral-strip-loop src w h (fx+ y 1) yend ybase 0 r k slut rlut dst))
-          (t (let* ((c (u8-vec-ref src (fx+ (fx* y w) x))) (v (bilateral-px-loop src w h x y c r k (fx- 0 r) (fx- 0 r) slut rlut 0.0 0.0)))
-               (bilateral-strip-loop src w h y yend ybase (fx+ x 1) r k slut rlut (u8-vec-set dst (fx+ (fx* (fx- y ybase) w) x) v))))))
+  ;; Copies pixels [i, w + r) of the w-wide line of src at o to t[base + r + i ..), eight at a time, where a column beyond
+  ;; the line repeats its first or last pixel. i = -r pads both sides, and r = i = 0 is a plain copy. A loop here is a few
+  ;; hundred bytes, against several thousand for the runtime's copy and fill in a program that has no other use for them.
+  (def- pad-line! ((t1 !u8-vec) (base i64) (src &u8-vec) (o i64) (w i64) (r i64) (i i64)) -> !u8-vec
+    (let ((at1 (fx+ (fx+ base r) i)))
+      (cond
+        ((fx>= i (fx+ w r)) t1)
+        ((and (fx>= i 0) (fx<= (fx+ i 8) w))
+         (pad-line! (u8-vec-set-u64 t1 at1 (u8-vec-u64-at src (fx+ o i))) base src o w r (fx+ i 8)))
+        (t (pad-line! (u8-vec-set t1 at1 (u8-vec-ref src (fx+ o (c/clamp-i64 i 0 (fx- w 1))))) base src o w r (fx+ i 1))))))
+  ;; Pads the lines of rows [y, yend) from o on, with rows beyond the image repeating its first and last one.
+  (def- pad-lines! ((t1 !u8-vec) (o i64) (src u8-vec) (w i64) (h i64) (r i64) (y i64) (yend i64)) -> u8-vec
+    (if (fx>= y yend) t1
+      (pad-lines! (pad-line! t1 o src (fx* (c/clamp-i64 y 0 (fx- h 1)) w) w r (fx- 0 r)) (fx+ o (fx+ w (fxshl r 1))) src w h r (fx+ y 1) yend)))
+  ;; Weighted average over the window whose next padded pixel is p. i walks the spatial weights, iend ends their current
+  ;; row and skip moves p to the next one; c0 is the center pixel. neg is -1 for a darker pixel, which takes |d| without
+  ;; a branch.
+  (def- bilateral-px ((src u8-vec) (p i64) (slut f64-vec) (rlut f64-vec) (c0 i64) (i i64) (iend i64) (k i64) (skip i64)
+                      (wsum f64) (vsum f64)) -> i64
+    (cond
+      ((fx>= i (f64-vec-len slut))
+       (let ((v (f64/ vsum wsum))) (f64->int (f64+ (if (f64< v 255.0) v 255.0) 0.5))))
+      ((fx>= i iend) (bilateral-px src (fx+ p skip) slut rlut c0 i (fx+ iend k) k skip wsum vsum))
+      (t (let* ((v (u8-vec-ref src p)) (d (fx- v c0)) (neg (fxshr d 8)) (wt (f64* (f64-vec-ref slut i) (f64-vec-ref rlut (fx- (fxxor d neg) neg)))))
+           (bilateral-px src (fx+ p 1) slut rlut c0 (fx+ i 1) iend k skip (f64+ wsum wt) (f64+ vsum (f64* wt (f64 v))))))))
+  ;; Filters n pixels to dst[o ..). src is edge-padded, p is the window corner of the next pixel and x its column.
+  (def- bilateral-go ((dst !u8-vec) (src u8-vec) (o i64) (n i64) (p i64) (x i64) (w i64) (r i64) (slut f64-vec) (rlut f64-vec)) -> u8-vec
+    (let ((k (fx+ (fxshl r 1) 1)))
+      (cond
+        ((fx>= o n) dst)
+        ((fx>= x w) (bilateral-go dst src o n (fx+ p (fxshl r 1)) 0 w r slut rlut))
+        (t (let ((c0 (u8-vec-ref src (fx+ (fx+ p r) (fx* r (fx+ w (fxshl r 1)))))))
+             (bilateral-go (u8-vec-set dst o (bilateral-px src p slut rlut c0 0 k k (fx- w 1) 0.0 0.0))
+               src (fx+ o 1) n (fx+ p 1) (fx+ x 1) w r slut rlut))))))
+  ;; Filters rows [a, b) into a fresh strip.
+  (def- bilateral-strip ((src u8-vec) (w i64) (h i64) (a i64) (b i64) (r i64) (slut f64-vec) (rlut f64-vec)) -> u8-vec
+    (let* ((n (fx* (fx- b a) w)) (rows (fx+ (fx- b a) (fxshl r 1))))
+      (bilateral-go (u8-vec-make n 0)
+        (pad-lines! (u8-vec-make (fx* rows (fx+ w (fxshl r 1))) 0) 0 src w h r (fx- a r) (fx+ b r))
+        0 n 0 0 w r slut rlut)))
   ;; True for a finite positive sigma.
   (defmacro sigma-ok? (s) `(and (f64> ,s 0.0) (c/f64-finite? ,s)))
   ;; Error text for bad bilateral sigmas or a filter of px pixels and radius r past the 300M pixel-tap work budget, else "".
@@ -1362,7 +1398,7 @@
          ((not ,range-ok?) "vision: bilateral sigma-range must be finite and positive")
          ((fx< (c/checked-mul-max ,px (fx* k k) 300000000) 0) "vision: bilateral filter work exceeds budget (300,000,000 pixel-taps)")
          (t ""))))
-  ;; Spatial (2*r + 1)^2 and 256-entry range weight tables.
+  ;; Spatial (2*r + 1)^2 weight table.
   (defmacro spatial-lut (r sigma)
     `(let ((k (fx+ (fxshl ,r 1) 1)))
        (build-spatial-lut (f64-vec-make (fx* k k) 0.0) (fx- 0 ,r) (fx- 0 ,r) ,r k (f64/ -0.5 (f64* ,sigma ,sigma)))))
@@ -1378,7 +1414,7 @@
            ((fx= r 0) (res/Ok g))
            (t (let ((slut (spatial-lut r sigma-s)) (rlut (range-lut sigma-r)))
                 (res/Ok (c/make-grayimg w h
-                          (bilateral-strip-loop (c/grayimg-data g) w h 0 h 0 0 r (fx+ (fxshl r 1) 1) slut rlut (u8-vec-make px 0)))))))))))
+                          (bilateral-strip (c/grayimg-data g) w h 0 h r slut rlut))))))))))
   ;; Edge-preserving bilateral filter under explicit limits.
   (def vision-bilateral-opts ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64) (lim VisionLimits)) -> (res/Result GrayImg str)
     (bilateral-seq g radius sigma-s sigma-r lim))
@@ -1397,59 +1433,101 @@
            (t (let ((slut (spatial-lut r sigma-s)) (rlut (range-lut sigma-r)))
                 (res/Ok (c/make-grayimg w h
                           (par-rows u8-vec c/concat-u8-strips (or (fx< h 16) (fx< px 4096)) h px (c/choose-par-strips h px 16 65536)
-                            a b (bilateral-strip-loop src w h a b a 0 r (fx+ (fxshl r 1) 1) slut rlut (u8-vec-make (fx* (fx- b a) w) 0))))))))))))
+                            a b (bilateral-strip src w h a b r slut rlut)))))))))))
   ;; Parallel pmap-vec bilateral filter (bit-exact with vision-bilateral).
   (def vision-bilateral-par ((g GrayImg) (radius i64) (sigma-s f64) (sigma-r f64)) -> (res/Result GrayImg str)
     (bilateral-par g radius sigma-s sigma-r))
-  ;; Median Filter (19-compare 3x3 Sorting Network + O(r) Huang Sliding Histogram).
-  (def- sort2 ((a i64) (b i64)) -> (values i64 i64) (if (fx<= a b) (values a b) (values b a)))
-  (def- sort3 ((a i64) (b i64) (c i64)) -> (values i64 i64 i64) (bind (a1 b1) (sort2 a b) (bind (b2 c2) (sort2 b1 c) (bind (a3 b3) (sort2 a1 b2) (values a3 b3 c2)))))
-  (def- median9 ((p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64) (p7 i64) (p8 i64)) -> i64
-    (bind (a0 a1 a2) (sort3 p0 p1 p2) (bind (b0 b1 b2) (sort3 p3 p4 p5) (bind (c0 c1 c2) (sort3 p6 p7 p8)
-      (bind (_m0 mid _m2) (sort3 a1 b1 c1) (bind (_x0 ans _x2) (sort3 (c/max-i64 a0 (c/max-i64 b0 c0)) mid (c/min-i64 a2 (c/min-i64 b2 c2))) ans))))))
-  ;; Applies fast 3x3 median sorting network over rows [y, yend).
-  (def- median3-strip ((src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (x i64) (dst !u8-vec)) -> u8-vec
-    (cond ((fx>= y yend) dst) ((fx>= x w) (median3-strip src w h (fx+ y 1) yend ybase 0 dst))
-          (t (let* ((ym (c/max-i64 0 (fx- y 1))) (yp (c/min-i64 (fx- h 1) (fx+ y 1))) (xm (c/max-i64 0 (fx- x 1))) (xp (c/min-i64 (fx- w 1) (fx+ x 1)))
-                    (r0 (fx* ym w)) (r1 (fx* y w)) (r2 (fx* yp w))
-                    (v (median9 (u8-vec-ref src (fx+ r0 xm)) (u8-vec-ref src (fx+ r0 x)) (u8-vec-ref src (fx+ r0 xp))
-                                (u8-vec-ref src (fx+ r1 xm)) (u8-vec-ref src (fx+ r1 x)) (u8-vec-ref src (fx+ r1 xp))
-                                (u8-vec-ref src (fx+ r2 xm)) (u8-vec-ref src (fx+ r2 x)) (u8-vec-ref src (fx+ r2 xp)))))
-               (median3-strip src w h y yend ybase (fx+ x 1) (u8-vec-set dst (fx+ (fx* (fx- y ybase) w) x) v))))))
-  ;; Adds (+1) or removes (-1) one vertical column of height (2*r + 1) in the 256-bin Huang histogram.
-  (def- huang-col-delta ((src u8-vec) (w i64) (h i64) (sx i64) (y i64) (dy i64) (r i64) (delta i64) (hist !i32-vec)) -> !i32-vec
-    (if (fx> dy r) hist
-      (let* ((sy (c/clamp-i64 (fx+ y dy) 0 (fx- h 1))) (v (u8-vec-ref src (fx+ (fx* sy w) sx))))
-        (huang-col-delta src w h sx y (fx+ dy 1) r delta (i32-vec-set hist v (fx+ (i32-vec-ref hist v) delta))))))
-  ;; Initializes 256-bin histogram for (x=0, y) covering columns [-r .. +r].
-  (def- huang-row-init ((src u8-vec) (w i64) (h i64) (y i64) (dx i64) (r i64) (hist !i32-vec)) -> !i32-vec
-    (if (fx> dx r) hist (huang-row-init src w h y (fx+ dx 1) r (huang-col-delta src w h (c/clamp-i64 dx 0 (fx- w 1)) y (fx- 0 r) r 1 hist))))
-  ;; Finds median bin in affine hist without freezing it, then continues sliding across row y.
-  (def- huang-find-and-step ((src u8-vec) (w i64) (h i64) (y i64) (x i64) (r i64) (half i64) (b i64) (acc i64) (hist !i32-vec) (dst !u8-vec) (doff i64)) -> !u8-vec
+  ;; Median Filter (byte-parallel 3x3 sorting network + O(r) Huang histogram with 16 coarse bins).
+  ;; Binds lo and hi to the byte-wise smaller and larger lanes of a and b around body.
+  (defmacro with-sort8 (lo hi a b body)
+    `(let* ((a# ,a) (b# ,b) (d# (u64-xor a# b#)) (s# (u64-and d# (c/swar-ge8 a# b# d#))) (,lo (u64-xor a# s#)) (,hi (u64-xor b# s#))) ,body))
+  ;; Byte-wise median of three words.
+  (defmacro median8 (p q r)
+    `(with-sort8 lo# hi# ,p ,q (with-sort8 mn# mx# hi# ,r (with-sort8 l2# h2# lo# mn# h2#))))
+  ;; Sorts each column of the lines at a0, a1 and a2 into the three st-wide lines from o on, eight columns per step.
+  (def- median-sort! ((t1 !u8-vec) (a0 i64) (a1 i64) (a2 i64) (o i64) (st i64) (x i64) (end i64)) -> !u8-vec
+    (if (fx>= x end) t1
+      (with-sort8 p q (u8-vec-u64-at t1 (fx+ a0 x)) (u8-vec-u64-at t1 (fx+ a1 x))
+        (with-sort8 m hi q (u8-vec-u64-at t1 (fx+ a2 x))
+          (with-sort8 lo mid p m
+            (let* ((o0 (fx+ o x)) (o1 (fx+ o0 st)))
+              (median-sort! (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 t1 o0 lo) o1 mid) (fx+ o1 st) hi)
+                a0 a1 a2 o st (fx+ x 8) end)))))))
+  ;; Writes the 3x3 medians for the sorted lines at l, l + st and l + 2 * st to the next line: the median of the
+  ;; largest low, the middle mid and the smallest high.
+  (def- median-merge! ((t1 !u8-vec) (st i64) (l i64) (end i64)) -> !u8-vec
+    (if (fx>= l end) t1
+      (let* ((m (fx+ l st)) (h (fx+ m st)))
+        (with-sort8 l0 l1 (u8-vec-u64-at t1 l) (u8-vec-u64-at t1 (fx+ l 1))
+          (with-sort8 l2 lo l1 (u8-vec-u64-at t1 (fx+ l 2))
+            (with-sort8 h0 h1 (u8-vec-u64-at t1 h) (u8-vec-u64-at t1 (fx+ h 1))
+              (with-sort8 hi h2 h0 (u8-vec-u64-at t1 (fx+ h 2))
+                (let ((mid (median8 (u8-vec-u64-at t1 m) (u8-vec-u64-at t1 (fx+ m 1)) (u8-vec-u64-at t1 (fx+ m 2)))))
+                  (median-merge! (u8-vec-set-u64 t1 (fx+ h st) (median8 lo hi mid)) st (fx+ l 8) end)))))))))
+  ;; Applies the 3x3 median to rows [y, yend), writing at o. t holds edge-padded source rows ly - 3 .. ly - 1 in a ring
+  ;; of three lines, then three sorted lines and one result line.
+  (def- median3-rows! ((dst !u8-vec) (o i64) (src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ly i64) (t1 !u8-vec)) -> !u8-vec
+    (let* ((st (fx+ w 16)) (s0 (fx* st 3)) (y2 (c/min-i64 (fx+ y 1) (fx- h 1))))
+      (cond
+        ((fx>= y yend) dst)
+        ((fx<= ly y2)
+         (median3-rows! dst o src w h y yend (fx+ ly 1) (pad-line! t1 (fx* (fxmod ly 3) st) src (fx* ly w) w 1 -1)))
+        (t (let* (((t2 !u8-vec) (median-sort! t1 (fx* (fxmod (c/max-i64 (fx- y 1) 0) 3) st) (fx* (fxmod y 3) st)
+                                  (fx* (fxmod y2 3) st) s0 st 0 (fx+ w 2)))
+                  ((t3 !u8-vec) (median-merge! t2 st s0 (fx+ s0 w))))
+             (median3-rows! (pad-line! dst o t3 (fxshl s0 1) w 0 0) (fx+ o w) src w h (fx+ y 1) yend ly t3))))))
+  ;; Adds wt to the bins of the n pixels p, p + w, ...: 256 fine bins, then 16 coarse ones that each total 16 of them.
+  (def- huang-add! ((hist !i32-vec) (src u8-vec) (p i64) (w i64) (n i64) (wt i64)) -> !i32-vec
+    (if (fx<= n 0) hist
+      (let* ((v (u8-vec-ref src p)) (g (fx+ 256 (fxshr v 4)))
+             ((h1 !i32-vec) (i32-vec-set hist v (fx+ (i32-vec-ref hist v) wt))))
+        (huang-add! (i32-vec-set h1 g (fx+ (i32-vec-ref h1 g) wt)) src (fx+ p w) w (fx- n 1) wt))))
+  ;; Adds wt times the window column whose top image pixel is p. The n image rows count once, and the first and last of
+  ;; them top and bot times more, for the rows the window reaches past the image.
+  (def- huang-col! ((hist !i32-vec) (src u8-vec) (p i64) (w i64) (n i64) (top i64) (bot i64) (wt i64)) -> !i32-vec
+    (let* (((h1 !i32-vec) (huang-add! hist src p w n wt))
+           ((h2 !i32-vec) (if (fx> top 0) (huang-add! h1 src p w 1 (fx* wt top)) h1)))
+      (if (fx> bot 0) (huang-add! h2 src (fx+ p (fx* (fx- n 1) w)) w 1 (fx* wt bot)) h2)))
+  ;; First bin at or after b where the running count acc passes half, packed as (count below it) << 9 | bin.
+  (def- huang-find ((hist &i32-vec) (b i64) (acc i64) (half i64)) -> i64
     (let ((nacc (fx+ acc (i32-vec-ref hist b))))
-      (if (or (fx> nacc half) (fx>= b 255))
-        (let (((d1 !u8-vec) (u8-vec-set dst (fx+ doff x) b)))
-          (if (fx>= (fx+ x 1) w) d1
-            (let* (((h1 !i32-vec) (huang-col-delta src w h (c/clamp-i64 (fx- x r) 0 (fx- w 1)) y (fx- 0 r) r -1 hist))
-                   ((h2 !i32-vec) (huang-col-delta src w h (c/clamp-i64 (fx+ (fx+ x 1) r) 0 (fx- w 1)) y (fx- 0 r) r 1 h1)))
-              (huang-find-and-step src w h y (fx+ x 1) r half 0 0 h2 d1 doff))))
-        (huang-find-and-step src w h y x r half (fx+ b 1) nacc hist dst doff))))
-  ;; Applies Huang sliding-histogram median filter over rows [y, yend).
+      (if (fx> nacc half) (fxor (fxshl acc 9) b) (huang-find hist (fx+ b 1) nacc half))))
+  ;; Loads the window of pixel 0 from columns [dx, r], counting column 0 for every one left of the image too.
+  (def- huang-row-init! ((hist !i32-vec) (src u8-vec) (p i64) (w i64) (n i64) (top i64) (bot i64) (dx i64) (r i64)) -> !i32-vec
+    (if (fx> dx r) hist
+      (huang-row-init! (huang-col! hist src (fx+ p (c/min-i64 dx (fx- w 1))) w n top bot (if (fx= dx 0) (fx+ r 1) 1))
+        src p w n top bot (fx+ dx 1) r)))
+  ;; Writes the medians of pixels [x, w) of a row at doff, sliding hist along; p is the row's top window pixel.
+  (def- huang-row! ((dst !u8-vec) (hist !i32-vec) (src u8-vec) (p i64) (w i64) (n i64) (top i64) (bot i64)
+                    (x i64) (r i64) (half i64) (doff i64)) -> !u8-vec
+    (let* ((g (huang-find hist 256 0 half)) (b (huang-find hist (fxshl (fxand g 15) 4) (fxshr g 9) half))
+           ((d1 !u8-vec) (u8-vec-set dst (fx+ doff x) (fxand b 511))))
+      (if (fx>= (fx+ x 1) w) d1
+        (let (((h1 !i32-vec) (huang-col! hist src (fx+ p (c/max-i64 0 (fx- x r))) w n top bot -1)))
+          (huang-row! d1 (huang-col! h1 src (fx+ p (c/min-i64 (fx- w 1) (fx+ (fx+ x r) 1))) w n top bot 1)
+            src p w n top bot (fx+ x 1) r half doff)))))
+  ;; Applies the Huang sliding-histogram median filter over rows [y, yend).
   (def- huang-strip ((src u8-vec) (w i64) (h i64) (y i64) (yend i64) (ybase i64) (r i64) (half i64) (dst !u8-vec)) -> u8-vec
     (if (fx>= y yend) dst
-      (let* (((hist !i32-vec) (huang-row-init src w h y (fx- 0 r) r (i32-vec-make 256 0)))
-             ((d1 !u8-vec) (huang-find-and-step src w h y 0 r half 0 0 hist dst (fx* (fx- y ybase) w))))
+      (let* ((a (c/max-i64 0 (fx- y r))) (b (c/min-i64 (fx- h 1) (fx+ y r))) (n (fx+ (fx- b a) 1)) (p (fx* a w))
+             (top (fx- a (fx- y r))) (bot (fx- (fx+ y r) b))
+             ((d1 !u8-vec) (huang-row! dst (huang-row-init! (i32-vec-make 272 0) src p w n top bot 0 r)
+                             src p w n top bot 0 r half (fx* (fx- y ybase) w))))
         (huang-strip src w h (fx+ y 1) yend ybase r half d1))))
   ;; Filters rows [a, b) into a fresh strip: 3x3 sorting network for r = 1, else the Huang histogram.
   (defmacro median-rows (src w h r a b)
     `(let* ((k (fx+ (fxshl ,r 1) 1)) ((dst !u8-vec) (u8-vec-make (fx* (fx- ,b ,a) ,w) 0)))
-       (if (fx= ,r 1) (median3-strip ,src ,w ,h ,a ,b ,a 0 dst) (huang-strip ,src ,w ,h ,a ,b ,a ,r (fxshr (fx* k k) 1) dst))))
-  ;; Shared body of the sequential median filters.
+       (if (fx= ,r 1) (median3-rows! dst 0 ,src ,w ,h ,a ,b (c/max-i64 0 (fx- ,a 1)) (u8-vec-make (fx* (fx+ ,w 16) 7) 0)) (huang-strip ,src ,w ,h ,a ,b ,a ,r (fxshr (fx* k k) 1) dst))))
+  ;; Shared body of the sequential median filters. Images under four pixels wide are filtered on their side. Radius 0
+  ;; returns the image itself before any of that work.
   (def- median-seq ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
     (match (gray-radius g radius lim 128) ((res/Err e) (res/Err e))
       ((res/Ok r)
-       (let ((w (c/grayimg-w g)) (h (c/grayimg-h g)))
-         (res/Ok (if (fx= r 0) g (c/make-grayimg w h (median-rows (c/grayimg-data g) w h r 0 h))))))))
+       (if (fx= r 0) (res/Ok g)
+         (let* ((w (c/grayimg-w g)) (h (c/grayimg-h g)) (thin (and (fx< w 4) (fx< w h))) (w1 (if thin h w)) (h1 (if thin w h))
+                (src (if thin (c/flip-axes (u8-vec-make (fx* w h) 0) (c/grayimg-data g) w h 0 0 0) (c/grayimg-data g)))
+                (out (median-rows src w1 h1 r 0 h1)))
+           (res/Ok (c/make-grayimg w h (if thin (c/flip-axes (u8-vec-make (fx* w h) 0) out w1 h1 0 0 0) out))))))))
   ;; Median filter under explicit limits.
   (def vision-median-opts ((g GrayImg) (radius i64) (lim VisionLimits)) -> (res/Result GrayImg str)
     (median-seq g radius lim))

@@ -1,0 +1,110 @@
+;;; tests/stdlib/media/vision_regress_mods/colors.aln -- Vectorized Lab, gamma and HSV loops bit for bit against the scalar
+;;; functions, golden hashes of the scalar math, and the allocation probe of rgb-to-hsv-px.
+
+(module vision_regress_mods.colors
+  (export test-colors check-hsv-px-alloc)
+  (import vision.vision :as vis)
+  (import vision.vision_core :as vc0)
+  (import media_stdlib_helpers :only (lcg))
+  (import vision_regress.common :only (assert! ok-fv fp-hfv))
+  (import vision_regress_mods.gradients :only (ramp-f64))
+
+  ;; Lanes of the vectorized Lab transfer, and those of the sRGB power law inside (0.0031308, 1), have the bits of their
+  ;; scalar definitions.
+  (def- color-same? ((lab f64-vec) (gam f64-vec) (xs f64-vec) (i i64)) -> bool
+    (or (fx>= i (f64-vec-len xs))
+        (let ((x (f64-vec-ref xs i)))
+          (and (or (f64< x 0.0)
+                   (u64= (f64->bits (f64-vec-ref lab i))
+                         (f64->bits (if (f64> x 0.008856451679035631) (vc0/f64-cbrt x) (f64+ (f64* 7.787037037037037 x) 0.13793103448275862)))))
+               (or (not (f64> x 0.0031308)) (not (f64< x 1.0))
+                   (u64= (f64->bits (f64-vec-ref gam i)) (f64->bits (f64- (f64* 1.055 (vc0/f64-pow x 0.4166666666666667)) 0.055))))
+               (color-same? lab gam xs (fx+ i 1))))))
+
+  ;; Copy of v that a span function may overwrite.
+  (def- fresh ((v f64-vec)) -> !f64-vec (vc0/copy-f64-span (f64-vec-make (f64-vec-len v) 0.0) 0 v 0 (f64-vec-len v)))
+
+  ;; Color transfer checks over ramps across each branch point.
+  (def- test-color-spans ((lo f64) (step f64)) -> bool
+    (let* ((n 4001) (xs (ramp-f64 (f64-vec-make n 0.0) 0 lo step))
+           ((logs !f64-vec) (vc0/gamma-log-span! (f64-vec-make n 0.0) xs 0 n)))
+      (assert! (color-same? (vc0/lab-f-span! (fresh xs) 0 n) (vc0/gamma-exp-span! logs 0 n) xs 0) "color transfer bits")))
+
+  ;; Hash of exp, log, cbrt, pow, sin, cos and atan2 over pseudo-random bit patterns and exponents, subnormals included.
+  (def- math-hash ((i i64) (st i64) (h i64)) -> i64
+    (if (fx>= i 6000) h
+      (let* ((s1 (lcg st)) (s2 (lcg s1)) (e (if (fx= (fxand i 1) 0) (fxmod i 2047) (fx+ 1000 (fxmod i 40))))
+             (x (bits->f64 (u64-or (u64-shl e 52) (u64-or (u64-shl s1 21) (fxand s2 2097151))))) (z (f64- (f64/ (f64 s2) 1.5e+6) 700.0))
+             (v (f64-vec-from-list (list (vc0/f64-exp z) (vc0/f64-log x) (vc0/f64-cbrt x) (vc0/f64-cbrt (f64- 0.0 x)) (vc0/f64-pow x 0.3)
+                                         (vc0/f64-sin z) (vc0/f64-cos z) (vc0/f64-atan2 z x)))))
+        (math-hash (fx+ i 1) s2 (fp-hfv v 0 h)))))
+
+  ;; HSV triple of each 37th color and its round trip, with values recorded before the branch-free rewrite.
+  (def- hsv-hash ((c i64) (h i64)) -> i64
+    (if (fx> c 16777215) h
+      (let ((r (fxshr c 16)) (g (fxand (fxshr c 8) 255)) (b (fxand c 255)))
+        (bind (hu s v) (vis/rgb-to-hsv-px r g b)
+          (bind (r2 g2 b2) (vis/hsv-to-rgb-px hu s v)
+            (assert! (and (fx= r r2) (fx= g g2) (fx= b b2)) "HSV round trip")
+            (hsv-hash (fx+ c 3701) (fp-hfv (f64-vec-from-list (list hu s v)) 0 h)))))))
+
+  ;; Fills d with every step-th RGB color from c on, opaque.
+  (def- color-fill ((d !u8-vec) (i i64) (c i64) (step i64)) -> u8-vec
+    (if (fx>= i (u8-vec-len d)) d (color-fill (u8-vec-set-u32 d i (fxor c 4278190080)) (fx+ i 4) (fxand (fx+ c step) 16777215) step)))
+
+  ;; A channel value that clamps to byte v, past the end of the range for 0 and 255.
+  (def- past-end ((v i64)) -> i64 (cond ((fx= v 0) -7) ((fx= v 255) 900) (t v)))
+
+  ;; Triples [i, ..) of the whole-image conversion have the bits of rgb-to-hsv-px, also for channels past either end.
+  (def- hsv-same? ((d u8-vec) (v f64-vec) (i i64)) -> bool
+    (or (fx>= (fx* i 4) (u8-vec-len d))
+        (let* ((r (u8-vec-ref d (fx* i 4))) (g (u8-vec-ref d (fx+ (fx* i 4) 1))) (b (u8-vec-ref d (fx+ (fx* i 4) 2))) (o (fx* i 3)))
+          (bind (h s mx) (vis/rgb-to-hsv-px (past-end r) (past-end g) (past-end b))
+            (and (u64= (f64->bits h) (f64->bits (f64-vec-ref v o))) (u64= (f64->bits s) (f64->bits (f64-vec-ref v (fx+ o 1))))
+                 (u64= (f64->bits mx) (f64->bits (f64-vec-ref v (fx+ o 2)))) (hsv-same? d v (fx+ i 1)))))))
+
+  ;; Compares both HSV conversions on n colors step apart, starting at c.
+  (def- hsv-pair ((n i64) (c i64) (step i64)) -> bool
+    (let ((d (color-fill (u8-vec-make (fx* 4 n) 0) 0 c step)))
+      (assert! (hsv-same? d (ok-fv (vis/vision-rgb-to-hsv (vis/make-rgbaimg n 1 d)) "hsv") 0) "image and pixel HSV bits")))
+
+  ;; Grays v to 255, black and white included, have hue and saturation +0.0 and the value v / 255.
+  (def- test-gray-hsv ((v i64)) -> bool
+    (or (fx> v 255)
+        (bind (h s mx) (vis/rgb-to-hsv-px v v v)
+          (assert! (u64= (f64->bits h) 0) "gray hue is not 0")
+          (assert! (u64= (f64->bits s) 0) "gray saturation is not 0")
+          (assert! (u64= (f64->bits mx) (f64->bits (f64/ (f64 v) 255.0))) "gray value is not v / 255")
+          (test-gray-hsv (fx+ v 1)))))
+
+  ;; Runs the color ramps, the last of them in steps of 5e-11 across the branch point of the Lab transfer, the hashes
+  ;; recorded from the previous implementation, every gray, and both HSV conversions side by side.
+  (def test-colors () -> bool
+    (test-color-spans -0.01 0.000005)
+    (test-color-spans 0.0 0.00026)
+    (test-color-spans 0.1249 0.00000005)
+    (test-color-spans 0.0088564 0.00000000005)
+    (assert! (fx= (math-hash 0 77 2166136261) 3856266323) "scalar math golden")
+    (assert! (fx= (hsv-hash 0 2166136261) 914973885) "hsv golden")
+    (test-gray-hsv 0)
+    (hsv-pair 16000 0 1049)
+    (hsv-pair 16000 16711680 257))
+
+  ;; Counts the colors, out of the n that c steps through, whose value is over one half just when their largest channel is,
+  ;; and whose hue and saturation are in range. It only compares with constants, because a float computed here would be
+  ;; boxed and hide the allocation of the conversion.
+  (def- hsv-px-count ((n i64) (c i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc
+      (let* ((r (fxshr c 16)) (g (fxand (fxshr c 8) 255)) (b (fxand c 255)) (bright (fx> (vc0/max-i64 r (vc0/max-i64 g b)) 127)))
+        (bind (h s v) (vis/rgb-to-hsv-px r g b)
+          (hsv-px-count (fx- n 1) (fxand (fx+ c 1049) 16777215)
+            (if (and (if (f64> v 0.5) bright (not bright))
+                     (f64< h 360.0) (not (f64< h 0.0)) (not (f64< s 0.0)) (not (f64> s 1.0)))
+              (fx+ acc 1)
+              acc))))))
+
+  ;; Allocation probe: 100,000 single-pixel conversions. The runner keeps it below 64 B for each pixel at -O1, which three
+  ;; boxed floats (48 B) meet and a temporary three-element vector on top of them does not.
+  (def check-hsv-px-alloc () -> str
+    (assert! (fx= (hsv-px-count 100000 0 0) 100000) "rgb-to-hsv-px value, hue and saturation")
+    "HSV_PX_ALLOC_OK"))

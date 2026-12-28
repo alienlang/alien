@@ -1,7 +1,7 @@
 ;;; The eight QR masks and the four ISO/IEC 18004 mask-selection penalties.
 (module qr.qr_mask
   (export qr-mask-bit qr-masked qr-best-mask qr-best-mask-v qr-place-masked qr-place-masked-v
-          qr-place-unmasked-v qr-read-wire qr-read-wire-v QrMask qrmask-number qrmask-modules)
+          qr-place-unmasked-v qr-read-wire qr-read-wire-v qr-read-upright QrMask qrmask-number qrmask-modules)
   (import qr.qr_layout :as q)
   ;; Shared compile-time mask predicate helper used by qr-pair-mask-tab96, qr-row-p6-bits96, and qr-col-p12-bits48.
   (defmacro qr-mbit-fn ()
@@ -766,17 +766,22 @@
               ((o1 !u8-vec) (if done (u8-vec-set out (fxshr i 3) a1) out))
               (i1 (if w0 (fx+ i 1) i)) (a1r (if done 0 a1)))
          (read-serp-rot o1 tpl m n ma rot rx (fxxor sub 1) (if (fx= sub 0) y (fx+ y dy)) dy i1 end a1r)))))
-  ;; Extracts len bytes in zigzag order directly from matrix m using analytic geometry (zero template on rot=0).
+  ;; Extracts nbytes codewords in zigzag order from the upright version-v matrix m by analytic geometry, without a template.
+  (def qr-read-upright ((v i64) (m u8-vec) (n i64) (ma i64) (nbytes i64)) -> str
+    (if (or (fx< v 1) (fx> v 40) (not (fx= n (fx+ (fx* v 4) 17))) (not (fx= (len m) (fx* n n)))
+            (fx< ma 0) (fx> ma 7) (fx<= nbytes 0) (fx> nbytes (fxshr (fx* n n) 3)))
+      ""
+      (let* ((geom (pack-geom v n)) (nm1 (fx- n 1))
+             ((o1 !u8-vec) (read-walk! (u8-vec-make (fx+ nbytes 1) 0) m geom (col-mask48 ma nm1 t)
+                             (fxor 32768 (fxshl nbytes 3)) (next-col-meta geom (fx+ n 1) ma t 0 0))))
+        (bytes-from-tvec o1 0 nbytes))))
+  ;; Extracts nbytes codewords in zigzag order from matrix m seen under rotation rot.
   (def qr-read-wire-v ((v i64) (m u8-vec) (n i64) (ma i64) (rot i64) (nbytes i64)) -> str
     (cond
+      ((fx= rot 0) (qr-read-upright v m n ma nbytes))
       ((or (fx< v 1) (fx> v 40) (not (fx= n (fx+ (fx* v 4) 17))) (not (fx= (len m) (fx* n n)))
            (fx< ma 0) (fx> ma 7) (fx< rot 0) (fx> rot 3) (fx<= nbytes 0) (fx> nbytes (fxshr (fx* n n) 3)))
        "")
-      ((fx= rot 0)
-       (let* ((geom (pack-geom v n)) (nm1 (fx- n 1))
-              ((o1 !u8-vec) (read-walk! (u8-vec-make (fx+ nbytes 1) 0) m geom (col-mask48 ma nm1 t)
-                              (fxor 32768 (fxshl nbytes 3)) (next-col-meta geom (fx+ n 1) ma t 0 0))))
-         (bytes-from-tvec o1 0 nbytes)))
       (t
        (read-serp-rot (u8-vec-make nbytes 0) (q/qr-template v n) m n ma rot (fx- n 1) 0 (fx- n 1) -1 0 (fxshl nbytes 3) 0))))
   ;; Extracts len bytes in zigzag order directly from matrix m using caller-supplied template tpl.

@@ -1,0 +1,62 @@
+;;; tests/stdlib/media/vision_regress_mods/radius_zero.aln -- Radius-0 filters: unchanged pixels, fresh erosion and dilation
+;;; buffers, and the allocation probe.
+
+(module vision_regress_mods.radius_zero
+  (export test-radius-zero check-radius-zero-mem)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ok-g))
+  (import vision_regress_mods.patterns :only (kind-img px-at))
+
+  ;; True when a and b hold the very same pixel buffer, not just equal bytes.
+  (def- same-buffer? ((a vis/GrayImg) (b vis/GrayImg)) -> bool (eq (vis/grayimg-data a) (vis/grayimg-data b)))
+
+  ;; Inverts byte i of the result out and checks that the filtered image g still has the pixels of its twin.
+  (def- check-update ((g vis/GrayImg) (twin vis/GrayImg) (out vis/GrayImg) (i i64) (name str)) -> bool
+    (let ((d (u8-vec-set (vis/grayimg-data out) i (fxxor (u8-vec-ref (vis/grayimg-data out) i) 255))))
+      (assert! (fx= (u8-vec-ref d i) (fxxor (u8-vec-ref (vis/grayimg-data twin) i) 255)) (cat name " result takes an update"))
+      (assert! (vis/vision-gray-equal? g twin) (cat name " update leaves the input unchanged"))))
+
+  ;; A radius-0 erosion or dilation out of g equals g in a buffer of its own. The updates alone cannot show that, because
+  ;; u8-vec-set copies a buffer that is still shared, so the buffers are compared by identity first.
+  (def- check-fresh ((g vis/GrayImg) (twin vis/GrayImg) (out vis/GrayImg) (name str)) -> bool
+    (let ((n (u8-vec-len (vis/grayimg-data g))))
+      (assert! (not (same-buffer? g out)) (cat name " returns a fresh buffer"))
+      (assert! (vis/vision-gray-equal? out twin) (cat name " keeps every pixel"))
+      (check-update g twin out 0 name)
+      (check-update g twin out (fx/ n 2) name)
+      (check-update g twin out (fx- n 1) name)))
+
+  ;; Checks every radius-0 filter on one size. The medians return their image as it is, which also shows that same-buffer?
+  ;; recognizes a shared buffer.
+  (def- check-radius-zero ((w i64) (h i64)) -> bool
+    (let ((g (kind-img w h 0)) (twin (kind-img w h 0)) (size (cat " radius 0 " (cat (str w) (cat "x" (str h))))))
+      (assert! (not (same-buffer? g twin)) (cat "separate images" size))
+      (assert! (and (same-buffer? g (ok-g (vis/vision-median g 0) "r0")) (same-buffer? g (ok-g (vis/vision-median-par g 0) "r0")))
+               (cat "median returns its image," size))
+      (check-fresh g twin (ok-g (vis/vision-erode g 0) "r0") (cat "erode" size))
+      (check-fresh g twin (ok-g (vis/vision-erode-par g 0) "r0") (cat "erode-par" size))
+      (check-fresh g twin (ok-g (vis/vision-dilate g 0) "r0") (cat "dilate" size))
+      (check-fresh g twin (ok-g (vis/vision-dilate-par g 0) "r0") (cat "dilate-par" size))))
+
+  ;; Covers one pixel and images that larger radii filter on their side, by rows or in parallel strips.
+  (def test-radius-zero () -> bool
+    (check-radius-zero 1 1)
+    (check-radius-zero 1 50)
+    (check-radius-zero 3 16384)
+    (check-radius-zero 40 33)
+    (check-radius-zero 300 200))
+
+  ;; Sums one pixel of n radius-0 medians, erosions and dilations.
+  (def- radius-zero-loop ((g vis/GrayImg) (n i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc
+      (radius-zero-loop g (fx- n 1)
+        (fx+ acc (fx+ (px-at (ok-g (vis/vision-median g 0) "r0") 1 1)
+                      (fx+ (px-at (ok-g (vis/vision-erode g 0) "r0") 1 1) (px-at (ok-g (vis/vision-dilate g 0) "r0") 1 1)))))))
+
+  ;; Resource bound pin for radius 0, whose result does not show wasted work: a median must return its image and erosion and
+  ;; dilation copy it once, without turning a thin image on its side or filling a scratch plane.
+  (def check-radius-zero-mem () -> str
+    (let ((thin (kind-img 3 16384 0)) (wide (kind-img 200 100 0)))
+      (assert! (fx= (radius-zero-loop thin 200 0) (fx* 600 (px-at thin 1 1))) "radius 0 thin")
+      (assert! (fx= (radius-zero-loop wide 200 0) (fx* 600 (px-at wide 1 1))) "radius 0 wide")
+      "RADIUS_ZERO_MEM_OK")))
