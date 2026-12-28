@@ -42,31 +42,27 @@
       (64 6) (128 7) (256 8) (512 9) (1024 10) (2048 11) (4096 12)
       (else 0)))
 
-  ;; Reverse `ns` base-4 digits of `rem` into `acc`.
-  (def- rev4-loop ((rem i64) (ns i64) (acc i64)) -> i64
-    (if (fx<= ns 0)
-      acc
-      (rev4-loop (fxshr rem 2) (fx- ns 1) (fxor (fxshl acc 2) (fxand rem 3)))))
+  ;; Reverse the low `ns <= 8` base-4 digits of `x < 4^ns`.
+  (def- rev4 ((x i64) (ns i64)) -> i64
+    (let* ((a (fxor (fxshl (fxand x 13107) 2) (fxand (fxshr x 2) 13107)))
+           (b (fxor (fxshl (fxand a 3855) 4) (fxand (fxshr a 4) 3855))))
+      (fxshr (fxor (fxshl (fxand b 255) 8) (fxshr b 8)) (fx- 16 (fxshl ns 1)))))
 
   ;; Mixed-radix DIT digit-reversal index for `idx` in `0 .. 2^k - 1` (radix-2 first when `k` is odd).
   (def- perm-at ((idx i64) (k i64)) -> i64
-    (let* ((odd (fx= (fxand k 1) 1))
-           (ns (fxshr k 1))
-           (rem (if odd (fxshr idx 1) idx))
-           (lo (if odd (fxand idx 1) 0))
-           (r4 (rev4-loop rem ns 0)))
-      (if odd (fxor (fxshl lo (fx- k 1)) r4) r4)))
+    (let ((odd (fxand k 1)))
+      (fxor (fxshl (fxand idx odd) (fx- k 1)) (rev4 (fxshr idx odd) (fxshr k 1)))))
 
-  ;; Build `EI32` permutation table `[perm-at(0, k) .. perm-at(n-1, k)]` as `ev/Val` list.
-  (def- perm-vals-loop ((i i64) (n i64) (k i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= i n)
-      (reverse acc)
-      (perm-vals-loop (fx+ i 1) n k (cons (ev/VI (perm-at i k)) acc))))
+  ;; Prepend `EI32` permutation entries `[perm-at(0, k) .. perm-at(i, k)]` to `acc`.
+  (def- perm-vals-loop ((i i64) (k i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx< i 0)
+      acc
+      (perm-vals-loop (fx- i 1) k (cons (ev/VI (perm-at i k)) acc))))
 
   ;; Compile-time `KConst` digit-reversal permutation table for an N-point mixed-radix FFT (empty if N unsupported).
   (def fft-perm-values ((n i64)) -> (list ev/Val)
     (let ((k (fft-size-log2 n)))
-      (if (fx= k 0) nil (perm-vals-loop 0 n k nil))))
+      (if (fx= k 0) nil (perm-vals-loop (fx- n 1) k nil))))
 
   ;; Append all 6 twiddle vectors `(c1, s1, c2, s2, c3, s3)` for a radix-4 stage of quarter-stride `q`.
   (def- tw-stage-vals ((q i64) (acc (list ev/Val))) -> (list ev/Val)
@@ -109,15 +105,15 @@
     (list (sc/make-constinit (cat pfx "_perm") (fft-perm-values n))
           (sc/make-constinit (cat pfx "_tw") (fft-twiddle-values n))))
 
-  ;; Build `(n/4 + 1)`-entry quarter-wave `cos(2*pi*k/n)` table (exact `0.0` at `k = n/4`).
+  ;; Prepend entries `0 .. k` of the quarter-wave `cos(2*pi*k/n)` table (exact `0.0` at `k = q = n/4`) to `acc`.
   (def- qcos-loop ((k i64) (q i64) (n i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx> k q) (reverse acc)
+    (if (fx< k 0) acc
       (let ((v (if (fx= k q) 0.0 (fe/f32-round (mp/cos (f64/ (f64* (two-pi) (f64 k)) (f64 n)))))))
-        (qcos-loop (fx+ k 1) q n (cons (ev/VF v) acc)))))
+        (qcos-loop (fx- k 1) q n (cons (ev/VF v) acc)))))
 
   ;; Compile-time compact `(n/4 + 1)`-float quarter-wave cosine table reconstructing all twiddles for `n`.
   (def fft-qcos-values ((n i64)) -> (list ev/Val)
-    (if (fx= (fft-size-log2 n) 0) nil (qcos-loop 0 (fxshr n 2) n nil)))
+    (if (fx= (fft-size-log2 n) 0) nil (let ((q (fxshr n 2))) (qcos-loop q q n nil))))
 
   ;; Compact `KConst` region (`<pfx>_qcos`, `n/4 + 1` floats) for an N-point mixed-radix FFT.
   (def fft-compact-const-regions ((pfx str) (n i64)) -> (list ir/Region)

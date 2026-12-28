@@ -35,16 +35,21 @@
   ;; Decode one base-85 digit byte (`42 + d`, with `$` = 17 and `#` = 50); raises on any invalid byte.
   (def- b85-digit ((c i64)) -> i64
     (cond
+      ((and (fx>= c 42) (fx<= c 126) (not (fx= c 59)) (not (fx= c 92))) (fx- c 42))
       ((fx= c 35) 50)
       ((fx= c 36) 17)
-      ((and (fx>= c 42) (fx<= c 126) (not (fx= c 59)) (not (fx= c 92))) (fx- c 42))
       (t (error "b85-words: invalid base-85 digit"))))
 
-  ;; Append the base-85 digits `s[i .. e)` to the number `w`, rejecting invalid digits and > 32-bit overflow.
-  (def- b85-num ((s str) (i i64) (e i64) (w i64)) -> i64
-    (if (fx>= i e)
-      (if (fx> w 4294967295) (error "b85-words: 32-bit word overflow") w)
-      (b85-num s (fx+ i 1) e (fx+ (fx* w 85) (b85-digit (byte s i))))))
+  ;; The number of the four base-85 digits at `s[p]`, rejecting invalid digits.
+  (def- b85-quad ((s str) (p i64)) -> i64
+    (let* ((w (fx+ (fx* (b85-digit (byte s p)) 85) (b85-digit (byte s (fx+ p 1)))))
+           (w (fx+ (fx* w 85) (b85-digit (byte s (fx+ p 2))))))
+      (fx+ (fx* w 85) (b85-digit (byte s (fx+ p 3))))))
+
+  ;; The 32-bit word of the five base-85 digits at `s[p]`, rejecting invalid digits and overflow.
+  (def- b85-word ((s str) (p i64)) -> i64
+    (let ((w (fx+ (fx* (b85-quad s p) 85) (b85-digit (byte s (fx+ p 4))))))
+      (if (fx> w 4294967295) (error "b85-words: 32-bit word overflow") w)))
 
   ;; Prepend the signed 32-bit words of the base-85 text `s[0 .. i)` (5 digits per word; LF, CRLF, or lone CR separators skipped) to `acc`.
   (def b85-words ((s str) (i i64) (acc (list ev/Val))) -> (list ev/Val)
@@ -53,7 +58,7 @@
       ((fx= i 0) acc)
       ((or (fx= (byte s (fx- i 1)) 10) (fx= (byte s (fx- i 1)) 13)) (b85-words s (fx- i 1) acc))
       ((fx< i 5) (error "b85-words: truncated 5-digit group"))
-      (t (let ((u (b85-num s (fx- i 5) i 0)))
+      (t (let ((u (b85-word s (fx- i 5))))
            (b85-words s (fx- i 5) (cons (ev/VI (if (fx> u 2147483647) (fx- u 4294967296) u)) acc))))))
 
   ;; ---- Verbatim RNNoise `int8` weight tensors ----
@@ -155,7 +160,7 @@ G+Vx@AD4C|YzyyD_x.I1{hW`LSeZMXSe.r7z/d*fIhg5w1Q,aVmNUwVwc$cxQsv:QBi~_+AMctktg@x8
     (cond
       ((fx< g 0) acc)
       ((fx< i 0) (pack-tiles s base rows (fx- g 1) (fx- rows 1) acc))
-      (t (let* ((w (fx+ base (fx+ (fx* i 6) g))) (p (fx+ (fx* 5 w) (fx/ w 24))) (u (b85-num s p (fx+ p 5) 0)))
+      (t (let* ((w (fx+ base (fx+ (fx* i 6) g))) (p (fx+ (fx* 5 w) (fx/ w 24))) (u (b85-word s p)))
            (pack-tiles s base rows g (fx- i 1)
                        (cons (s8-val u 0) (cons (s8-val u 8) (cons (s8-val u 16) (cons (s8-val u 24) acc)))))))))
 
@@ -200,57 +205,51 @@ G+Vx@AD4C|YzyyD_x.I1{hW`LSeZMXSe.r7z/d*fIhg5w1Q,aVmNUwVwc$cxQsv:QBi~_+AMctktg@x8
       acc
       (let ((p (fx+ (fx* 4 k) (fx/ k 30))))
         (tansig-loop s (fx- k 1)
-                     (cons (ev/VF (fe/f32-round (f64/ (f64 (b85-num s p (fx+ p 4) 0)) 1000000.0))) acc)))))
+                     (cons (ev/VF (fe/f32-round (f64/ (f64 (b85-quad s p)) 1000000.0))) acc)))))
 
   ;; Exact 201-entry `TansigApproximated` LUT as `ev/Val` list.
   (def tansig-lut-vals () -> (list ev/Val) (tansig-loop (tansig-b85) 200 nil))
 
   ;; ---- 22x22 DCT table, half-Vorbis window, Opus 20-band ramp, sub-harmonic pitch tables ----
 
-  ;; Build `22x22` `ComputeDctTable()` entries (`cos((i+0.5)*j*pi/22)`, `j=0` scaled by `sqrt(0.5)`).
+  ;; Prepend `22x22` `ComputeDctTable()` entries up to `[i][j]` to `acc` (`cos((i+0.5)*j*pi/22)`, `j=0` scaled by `sqrt(0.5)`).
   (def- dct22-loop ((i i64) (j i64) (acc (list ev/Val))) -> (list ev/Val)
     (cond
-      ((fx>= i 22) (reverse acc))
-      ((fx>= j 22) (dct22-loop (fx+ i 1) 0 acc))
+      ((fx< i 0) acc)
+      ((fx< j 0) (dct22-loop (fx- i 1) 21 acc))
       (t (let* ((ang (f64/ (f64* (f64* (f64+ (f64 i) 0.5) (f64 j)) (k-pi)) 22.0))
                 (v0 (fe/f32-round (mp/cos ang)))
                 (v (if (fx= j 0) (fe/f32-round (f64* v0 0.7071067811865475244)) v0)))
-           (dct22-loop i (fx+ j 1) (cons (ev/VF v) acc))))))
+           (dct22-loop i (fx- j 1) (cons (ev/VF v) acc))))))
 
   ;; Exact `22x22` DCT table matching `spectral_features_internal.cc:ComputeDctTable`.
-  (def dct22-table-vals () -> (list ev/Val) (dct22-loop 0 0 nil))
+  (def dct22-table-vals () -> (list ev/Val) (dct22-loop 21 21 nil))
 
-  ;; 23-entry quarter-wave `cos(m * pi / 44)` table (`m = 0..22`, exact `0.0` at `m = 22`) for `rv_dct22` unpack.
-  (def- dct22-qcos-loop ((m i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx> m 22) (reverse acc)
-      (let ((v (if (fx= m 22) 0.0 (fe/f32-round (mp/cos (f64/ (f64* (f64 m) (k-pi)) 44.0))))))
-        (dct22-qcos-loop (fx+ m 1) (cons (ev/VF v) acc)))))
-
-  ;; Compact 23-float quarter-wave cosine table reconstructing all 484 `rv_dct22` entries.
-  (def dct22-qcos-vals () -> (list ev/Val) (dct22-qcos-loop 0 nil))
-
-  ;; Build `(n/4 + 1)`-entry quarter-wave `cos(2*pi*k/n)` table (exact `0.0` at `k = n/4`).
+  ;; Prepend entries `0 .. k` of the quarter-wave `cos(2*pi*k/n)` table (exact `0.0` at `k = q = n/4`) to `acc`.
   (def- qcos-loop ((k i64) (q i64) (n i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx> k q) (reverse acc)
+    (if (fx< k 0) acc
       (let ((v (if (fx= k q) 0.0
                  (fe/f32-round (mp/cos (f64/ (f64* 6.283185307179586476925286766559 (f64 k)) (f64 n)))))))
-        (qcos-loop (fx+ k 1) q n (cons (ev/VF v) acc)))))
+        (qcos-loop (fx- k 1) q n (cons (ev/VF v) acc)))))
 
   ;; Compact `(n/4 + 1)`-float quarter-wave cosine table reconstructing all FFT twiddles for `n`.
-  (def qcos-table-vals ((n i64)) -> (list ev/Val) (qcos-loop 0 (fxshr n 2) n nil))
+  (def qcos-table-vals ((n i64)) -> (list ev/Val) (let ((q (fxshr n 2))) (qcos-loop q q n nil)))
+
+  ;; Compact 23-float quarter-wave table `cos(m * pi / 44)` (exact `0.0` at `m = 22`) reconstructing all 484 `rv_dct22` entries.
+  (def dct22-qcos-vals () -> (list ev/Val) (qcos-table-vals 88))
 
   ;; Compact 19-entry `EI16` Opus band width list reconstructing both `rv_opus_w` and `rv_opus_b`.
   (def opus-widths-vals () -> (list ev/Val) (fc/vi-list (opus-band-widths) nil))
 
-  ;; Build 240-entry half-Vorbis window scaled by `1/480.0` matching `ComputeScaledHalfVorbisWindow(1/480)`.
+  ;; Prepend entries `0 .. i` of the 240-entry half-Vorbis window to `acc`, scaled by `1/480.0` matching `ComputeScaledHalfVorbisWindow(1/480)`.
   (def- vorbis-loop ((i i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= i 240) (reverse acc)
+    (if (fx< i 0) acc
       (let* ((s1 (mp/sin (f64/ (f64* (f64* 0.5 (k-pi)) (f64+ (f64 i) 0.5)) 240.0)))
              (w (f64/ (mp/sin (f64* (f64* 0.5 (k-pi)) (f64* s1 s1))) 480.0)))
-        (vorbis-loop (fx+ i 1) (cons (ev/VF (fe/f32-round w)) acc)))))
+        (vorbis-loop (fx- i 1) (cons (ev/VF (fe/f32-round w)) acc)))))
 
   ;; Exact 240-entry scaled half-Vorbis window.
-  (def half-vorbis-vals () -> (list ev/Val) (vorbis-loop 0 nil))
+  (def half-vorbis-vals () -> (list ev/Val) (vorbis-loop 239 nil))
 
   ;; Band bin widths for the 19 Opus segments covering bins `0..239`.
   (def- opus-band-widths () -> (list i64)
@@ -268,13 +267,13 @@ G+Vx@AD4C|YzyyD_x.I1{hW`LSeZMXSe.r7z/d*fIhg5w1Q,aVmNUwVwc$cxQsv:QBi~_+AMctktg@x8
   ;; 240-entry Opus triangular ramp weights `w[k] = j / N_i`.
   (def opus-ramp-vals () -> (list ev/Val) (opus-ramp-all (opus-band-widths) nil))
 
-  ;; Emit band index `bi` repeated `ni` times.
-  (def- opus-bidx-seg ((j i64) (ni i64) (bi i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= j ni) acc (opus-bidx-seg (fx+ j 1) ni bi (cons (ev/VI bi) acc))))
+  ;; Emit band index `bi` repeated `ni` times, sharing one value.
+  (def- opus-bidx-seg ((j i64) (ni i64) (bi ev/Val) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= j ni) acc (opus-bidx-seg (fx+ j 1) ni bi (cons bi acc))))
 
   ;; Walk all 19 Opus segments accumulating band index map `0..18`.
   (def- opus-bidx-all ((ws (list i64)) (bi i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (null ws) (reverse acc) (opus-bidx-all (cdr ws) (fx+ bi 1) (opus-bidx-seg 0 (car ws) bi acc))))
+    (if (null ws) (reverse acc) (opus-bidx-all (cdr ws) (fx+ bi 1) (opus-bidx-seg 0 (car ws) (ev/VI bi) acc))))
 
   ;; 240-entry Opus band index map (`bidx[k] in 0..18`).
   (def opus-bidx-vals () -> (list ev/Val) (opus-bidx-all (opus-band-widths) 0 nil))
@@ -299,37 +298,37 @@ G+Vx@AD4C|YzyyD_x.I1{hW`LSeZMXSe.r7z/d*fIhg5w1Q,aVmNUwVwc$cxQsv:QBi~_+AMctktg@x8
            (sc (if (f64= pre 0.0) ssf (f64/ (mp/sin (f64* ssf pre)) pre))))
       (fe/f32-round (f64* win sc))))
 
-  ;; Build one 32-tap Blackman-windowed sinc row at `off` for `ssf`.
+  ;; Prepend taps `0 .. i` of the Blackman-windowed sinc row at `off` for `ssf` to `acc`.
   (def- sinc-row-loop ((off i64) (i i64) (ssf f64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= i 32)
-      (reverse acc)
-      (sinc-row-loop off (fx+ i 1) ssf (cons (ev/VF (sinc-tap off i ssf)) acc))))
+    (if (fx< i 0)
+      acc
+      (sinc-row-loop off (fx- i 1) ssf (cons (ev/VF (sinc-tap off i ssf)) acc))))
 
-  ;; Build one pre-blended 32-tap sinc row `(1 - alpha) * row(off1) + alpha * row(off2)` in `f32`.
+  ;; Prepend taps `0 .. i` of the pre-blended sinc row `(1 - alpha) * row(off1) + alpha * row(off2)` in `f32` to `acc`.
   (def- sinc-blend-row-loop ((off1 i64) (off2 i64) (alpha f64) (i i64) (ssf f64) (acc (list ev/Val)))
       -> (list ev/Val)
-    (if (fx>= i 32)
-      (reverse acc)
+    (if (fx< i 0)
+      acc
       (let* ((k1 (sinc-tap off1 i ssf))
              (k2 (sinc-tap off2 i ssf))
              (v (fe/f32-add (fe/f32-mul (fe/f32-round (f64- 1.0 alpha)) k1)
                             (fe/f32-mul (fe/f32-round alpha) k2))))
-        (sinc-blend-row-loop off1 off2 alpha (fx+ i 1) ssf (cons (ev/VF v) acc)))))
+        (sinc-blend-row-loop off1 off2 alpha (fx- i 1) ssf (cons (ev/VF v) acc)))))
 
   ;; Trimmed `SincResampler` polyphase kernel (`32` floats at 48 kHz, `96` pre-blended floats at 16/32 kHz).
   (def sinc-kernel-vals ((sr i64)) -> (list ev/Val)
     (let* ((ratio (f64/ (f64 sr) 24000.0))
            (ssf (f64* (if (f64> ratio 1.0) (f64/ 1.0 ratio) 1.0) 0.9)))
       (case sr
-        (48000 (sinc-row-loop 0 0 ssf nil))
+        (48000 (sinc-row-loop 0 31 ssf nil))
         (16000
-          (append (sinc-row-loop 0 0 ssf nil)
-            (append (sinc-blend-row-loop 21 22 (f64/ 1.0 3.0) 0 ssf nil)
-                    (sinc-blend-row-loop 10 11 (f64/ 2.0 3.0) 0 ssf nil))))
+          (sinc-row-loop 0 31 ssf
+            (sinc-blend-row-loop 21 22 (f64/ 1.0 3.0) 31 ssf
+              (sinc-blend-row-loop 10 11 (f64/ 2.0 3.0) 31 ssf nil))))
         (32000
-          (append (sinc-row-loop 0 0 ssf nil)
-            (append (sinc-blend-row-loop 10 11 (f64/ 2.0 3.0) 0 ssf nil)
-                    (sinc-blend-row-loop 21 22 (f64/ 1.0 3.0) 0 ssf nil))))
+          (sinc-row-loop 0 31 ssf
+            (sinc-blend-row-loop 10 11 (f64/ 2.0 3.0) 31 ssf
+              (sinc-blend-row-loop 21 22 (f64/ 1.0 3.0) 31 ssf nil))))
         (else (error "audio_rt.nodes_rnn_vad_weights: sinc-kernel-vals sr must be 16000, 32000, or 48000")))))
 
   ;; Element count of trimmed `rv_sinc_k` for `sr`.

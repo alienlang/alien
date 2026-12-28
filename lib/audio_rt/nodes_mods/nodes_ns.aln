@@ -29,9 +29,9 @@
 
   (ir-builders)
 
-  ;; Repeat f64 `v` `n` times as `ev/Val` f32 list.
-  (def- vf-rep ((n i64) (v f64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx<= n 0) acc (vf-rep (fx- n 1) v (cons (ev/VF (fe/f32-round v)) acc))))
+  ;; Prepend `n` references to the one constant `v` to `acc`.
+  (def- vf-rep ((n i64) (v ev/Val) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx<= n 0) acc (vf-rep (fx- n 1) v (cons v acc))))
 
   ;; Exact 96-element `kBlocks160w256FirstHalf` hybrid window from `noise_suppressor.cc`.
   (def- ns-win96-vals () -> (list ev/Val)
@@ -106,16 +106,16 @@
   ;; Non-zero initial state images matching `NoiseSuppressor` constructor (padded 132 / 396 for aligned 4-wide SIMD).
   (def ns-resets () -> (list sc/ResetInit)
     (list
-      (sc/make-resetinit "ns_prev_asig" (vf-rep 132 1.0 nil))
-      (sc/make-resetinit "ns_q_dens" (vf-rep 396 0.3 nil))
-      (sc/make-resetinit "ns_q_lq" (vf-rep 396 8.0 nil))
+      (sc/make-resetinit "ns_prev_asig" (vf-rep 132 (ev/VF 1.0) nil))
+      (sc/make-resetinit "ns_q_dens" (vf-rep 396 (ev/VF (fe/f32-round 0.3)) nil))
+      (sc/make-resetinit "ns_q_lq" (vf-rep 396 (ev/VF 8.0) nil))
       (sc/make-resetinit "ns_q_cnt" (fc/vi-list (list 66 133 200 1) nil))
-      (sc/make-resetinit "ns_avg_lrt" (vf-rep 132 0.5 nil))
+      (sc/make-resetinit "ns_avg_lrt" (vf-rep 132 (ev/VF 0.5) nil))
       ;; `ns_sm`: `[lrt=0.5, flat=0.5, diff=0.5, diff_norm=0, sig_en_sum=0, prior_sp=0.5]`
       (sc/make-resetinit "ns_sm" (fc/vf-list (list 0.5 0.5 0.5 0.0 0.0 0.5 0.0 0.0) nil))
       ;; `ns_pm`: `[lrt=0.5, flat_thr=0.5, diff_thr=0.5, lrt_w=1.0, flat_w=0, diff_w=0]`
       (sc/make-resetinit "ns_pm" (fc/vf-list (list 0.5 0.5 0.5 1.0 0.0 0.0 0.0 0.0) nil))
-      (sc/make-resetinit "ns_wfilt" (vf-rep 132 1.0 nil))
+      (sc/make-resetinit "ns_wfilt" (vf-rep 132 (ev/VF 1.0) nil))
       ;; `ns_meta`: `[num_analyzed_frames=-1, hist_ctr=500, rd_idx=0, 0]` (matches `noise_suppressor.h`!)
       (sc/make-resetinit "ns_meta" (fc/vi-list (list -1 500 0 0) nil))))
 
