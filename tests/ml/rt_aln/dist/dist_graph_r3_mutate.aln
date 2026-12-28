@@ -1,0 +1,183 @@
+#!/usr/bin/env alien-run
+;;; R3 semantic mutations run against the unchanged production regression suite.
+;;; Each isolated snapshot must compile and fail its designated named assertion.
+
+(import sh :as sh)
+(import str :as s)
+
+;; A mutation binds one unique production anchor to its expected assertion family.
+(struct Mut (name str) (file str) (old str) (new str) (assertion str))
+;; All mutated modules remain private to a temporary directory.
+(def- modules () -> str "ext/ml/rt_aln/dist_graph")
+;; The same executable suite is used for control and every mutant.
+(def- suite () -> str "tests/ml/rt_aln/dist/dist_graph_test.aln")
+;; Terminal preflight ownership, bounded close, debt, zero packing and timing.
+(def- lifecycle () -> (list Mut)
+  (list
+    (make-Mut "H1-no-preflight-abort" "dg_replay.aln"
+      "(abort-groups x targets)" "x" "H1-")
+    (make-Mut "H1-keep-aborted-comm" "dg_replay.aln"
+      "(m/Group-with-comm (m/Group-with-aborted p t) 0)" "(m/Group-with-aborted p t)" "H1-group-marked")
+    (make-Mut "H1-do-not-mark-group" "dg_replay.aln"
+      "(m/Group-with-comm (m/Group-with-aborted p t) 0)" "(m/Group-with-comm p 0)" "H1-group-marked")
+    (make-Mut "H1-abort-clean-peer-refusal" "dg_replay.aln"
+      "((equal (m/Outcome-code x) \"ERR_DIST_PEER_REJECTED\") x)" "(nil x)" "H1-clean-peer-refusal")
+    (make-Mut "H2-refuse-poisoned-close" "dist_graph.aln"
+      "(idle (if poisoned (m/clear-error o)" "(idle (if poisoned (m/require-live o)" "H2-poisoned-close")
+    (make-Mut "H2-unbounded-context-sync" "dist_graph.aln"
+      "(r/close-drain x ms)" "(m/cu x 'ctx-sync (vec))" "H2-close-deadline")
+    (make-Mut "H2-destroy-after-failed-drain" "dist_graph.aln"
+      "(m/nc-release sync 'comm-abort (m/Group-comm p))" "(m/nc-release sync 'comm-destroy (m/Group-comm p))" "H2-")
+    (make-Mut "H2-drop-drain-deadline" "dg_replay.aln"
+      "(or (>= polls 100000) (>= (- (m/Outcome-value now) start) ms))"
+      "(>= polls 100000)" "H2-close-deadline")
+    (make-Mut "H2-uncapped-close-budget" "dg_replay.aln"
+      "(if (and (> n 0) (< n 5000)) n 5000)"
+      "(if (> n 0) n 5000)" "H2-close-budget-capped")
+    (make-Mut "H2-ignore-group-timeout" "dg_replay.aln"
+      "(if (and (> n 0) (< n 5000)) n 5000)"
+      "5000" "H2-")
+    (make-Mut "H2-skip-post-abort-drain" "dg_replay.aln"
+      "(if (or (not (= (m/Session-poison s) 0)) (m/Session-draining s)) o\n"
+      "(if t o\n" "H2-close-deadline")
+    (make-Mut "H2-undrained-session-stays-live" "dg_replay.aln"
+      "(m/first-error o (if (m/ok-p x) x (m/poisoned x)))"
+      "(m/first-error o x)" "H2-undrained")
+    (make-Mut "H2-hide-released-poisoned-close" "dg_wire.aln"
+      "(and (equal verb \"DIST_DESTROY\") (m/ok-p live))"
+      "nil" "H2-poisoned-close")
+    (make-Mut "M1-forget-implicit-END-debt" "dg_replay.aln"
+      "(try (and failed (< (m/Graph-pg g) 0)))"
+      "(try nil)" "M1-END")
+    (make-Mut "M1-verify-attempt-on-clean-END" "dg_replay.aln"
+      "(try (and failed (< (m/Graph-pg g) 0)))"
+      "(try (< (m/Graph-pg g) 0))" "M1-clean-END")
+    (make-Mut "M2-reverse-after-every-release" "dist_graph.aln"
+      "(dispose-list x g events rest)"
+      "(dispose-list x (if events (m/Graph-with-events g (reverse rest)) (m/Graph-with-workspaces g (reverse rest))) events rest)" "M2-")
+    (make-Mut "M2-lose-unreleased-tail" "dist_graph.aln"
+      "(m/Graph-with-events g (reverse hs))"
+      "(m/Graph-with-events g nil)" "dist_graph assertion: ")
+    (make-Mut "M3-forget-draining-BEGIN-debt" "dist_graph.aln"
+      "((not (m/ok-p o)) (begin-fail o pg gen))" "((not (m/ok-p o)) o)" "draining peer debt")
+    (make-Mut "M4-reject-null-empty" "dg_collective.aln"
+      "(and (> bytes 0) (or (not (m/span-p (m/Slot-ptr in) bytes)) (not (m/span-p (m/Slot-ptr out) bytes))))"
+      "(or (not (m/span-p (m/Slot-ptr in) bytes)) (not (m/span-p (m/Slot-ptr out) bytes)))" "M4-null-empty")
+    (make-Mut "M4-conflict-two-empty-destinations" "dg_collective.aln"
+      "(and (> bytes 0) (has (Pack-seen p) dest))"
+      "(or (and (= bytes 0) (> i 0)) (and (> bytes 0) (has (Pack-seen p) dest)))" "M4-shared-empty")
+    (make-Mut "M4-start-zero-byte-transport" "dg_collective.aln"
+      "(if (= bytes 0) (m/Outcome-with-value packed 0) (transport packed p 1 bytes dt meta flat flat))"
+      "(transport packed p 1 bytes dt meta flat flat)" "M4-zero-pack")
+    (make-Mut "M5-read-unrecorded-stop-time" "dg_replay.aln"
+      "(and (not (= stop 0)) (cdr result))" "(not (= stop 0))" "M5-failed-stop")
+    (make-Mut "R4-M1-aborted-mark-leaks-live-comm" "dist_graph.aln"
+      "(if (= (m/Group-comm p) 0) x" "(if (or (m/Group-aborted p) (= (m/Group-comm p) 0)) x" "M1-aborted-live-comm-close-must-abort-601")
+    (make-Mut "R4-L1-abort-state-clears-comm" "dg_replay.aln"
+      "(abort-state (m/set-group o id (m/Group-with-aborted p t))"
+      "(abort-state (m/set-group o id (m/Group-with-comm (m/Group-with-aborted p t) 0))" "L1-abort-state-retains-live-communicator")
+    (make-Mut "R4-L1-sparse-tail-never-expires" "dg_replay.aln"
+      "(expired (and (>= clock 0)" "(expired (and (not tail) (>= clock 0)" "L1-sparse-tail-must-expire")))
+;; Every named watchdog gap has a separate falsifying witness.
+(def- watchdogs () -> (list Mut)
+  (list
+    (make-Mut "M6-disable-NCCL-deadline" "dg_replay.aln"
+      "(expired (and (>= clock 0) (> limit 0) (>= (- now clock) limit) (not (= e 0))))"
+      "(expired nil)" "M6-tightest-before-loosest")
+    (make-Mut "M6-disable-one-shot-deadline" "dg_replay.aln"
+      "(and (not complete) (> en dn) (> lim 0) (>= (- now since) lim))" "nil" "M6-one-shot-time-limit")
+    (make-Mut "M6-pick-loosest-span-limit" "dg_replay.aln"
+      "(< n best)" "(> n best)" "M6-tightest-before-loosest")
+    (make-Mut "M6-ignore-later-tightest-group" "dg_replay.aln"
+      "(< n best)" "nil" "M6-loosest-before-tightest")
+    (make-Mut "M6-remove-close-poll-cap" "dg_replay.aln"
+      "(or (>= polls 100000) (>= (- (m/Outcome-value now) start) ms))"
+      "(>= (- (m/Outcome-value now) start) ms)" "M6-unbounded-close-poll")
+    (make-Mut "M6-invent-replay-poll-limit" "dg_replay.aln"
+      "((= (mod it 32) 31)"
+      "((>= it 1048576) (m/fail q \"ERR_DIST_TIMEOUT\"))\n        ((= (mod it 32) 31)" "M6-slow-replay-has-no-poll-limit")
+    (make-Mut "M6-remove-post-abort-drain-cap" "dg_replay.aln"
+      "(or (not (m/ok-p now)) (>= (- (m/Outcome-value now) start) 10000))"
+      "(not (m/ok-p now))" "M6-post-abort-drain-cap")
+    (make-Mut "M6-one-shot-poll-fault-ignored" "dg_replay.aln"
+      "(> err 0)" "nil" "M6-one-shot-fault-while-polling")
+    (make-Mut "M6-stream-poll-fault-unpoisoned" "dg_replay.aln"
+      "((not (m/ok-p q)) (m/poisoned q))\n        ((= (m/Outcome-raw q) 0) (car (os-sample"
+      "((not (m/ok-p q)) q)\n        ((= (m/Outcome-raw q) 0) (car (os-sample" "M6-nonsticky-stream-fault")
+    (make-Mut "M6-event-poll-fault-ignored" "dg_replay.aln"
+      "(q (if (= ev 0) o (m/cu o 'event-query (vec ev))))"
+      "(q (if (= ev 0) o (m/cu o 'event-query (vec ev)))) (q (if (m/ok-p q) q (m/clear-error q)))" "M6-event-fault")
+    (make-Mut "M6-failed-health-call-is-fatal" "dg_replay.aln"
+      "(x (m/clear-error x)))\n        (if (and bad (or expired (>= (- now since) 1000)))"
+      ")\n        (if (or (not (m/ok-p x)) (and bad (or expired (>= (- now since) 1000))))" "M6-failed-NCCL-health-call")
+    (make-Mut "M6-no-async-error-grace" "dg_replay.aln"
+      "(>= (- now since) 1000)"
+      "t" "M6-NCCL-async-error-grace")
+    (make-Mut "M6-async-error-never-decisive" "dg_replay.aln"
+      "(>= (- now since) 1000)"
+      "nil" "M6-NCCL-async-error-grace")
+    (make-Mut "M6-zero-timeout-override-lost" "dg_replay.aln"
+      "((>= n 0) n)" "((> n 0) n)" "M6-zero-timeout-override")))
+;; Exact slice bounds, stream ownership, membership, count and dead generations.
+(def- collective-gaps () -> (list Mut)
+  (list
+    (make-Mut "M6-ignore-slice-overlap" "dg_collective.aln"
+      "(and (> bytes 0) (not (= a b)) (< (- a b) bytes) (< (- b a) bytes))" "nil" "M6-slice-overlap")
+    (make-Mut "M6-ignore-source-slice-bound" "dg_collective.aln"
+      "(> (+ off n) (m/Slot-size src))" "nil" "M6-slice-source-offset")
+    (make-Mut "M6-ignore-destination-slice-bound" "dg_collective.aln"
+      "(> (+ off n) (m/Slot-size dst))" "nil" "M6-slice-destination-offset")
+    (make-Mut "M6-ignore-slice-offset" "dg_collective.aln"
+      "(skip (* off w))" "(skip 0)" "M6-slice-offset-applied")
+    (make-Mut "M6-allow-duplicate-destinations" "dg_collective.aln"
+      "(and (> bytes 0) (has (Pack-seen p) dest))" "nil" "M6-duplicate-destinations")
+    (make-Mut "M6-allow-513-tensors" "dg_collective.aln"
+      "(m/between-p 1 n 512)" "(m/between-p 1 n 513)" "M6-513-tensors")
+    (make-Mut "M6-fork-from-wrong-stream" "dist_graph.aln"
+      "(edge ev (m/Graph-stream g) stream e)"
+      "(edge ev (m/Graph-origin g) stream e)" "M6-fork-records-on-current-stream")
+    (make-Mut "M6-abort-without-auto-join" "dist_graph.aln"
+      "(joins (join-all o (m/Session-streams s)))" "(joins o)" "M6-abort-auto-joins")
+    (make-Mut "M6-admit-outsider-subgroup" "dg_collective.aln"
+      "(contained-p p v)" "t" "M6-subgroup-rank-outside")
+    (make-Mut "M6-END-admit-dead-subgroup" "dg_replay.aln"
+      "(not (m/Group-aborted p)) (not (= (m/Group-comm p) 0))" "(not (= (m/Group-comm p) 0))" "M6-END-with-dead-subgroup")))
+;; Build failures, timeouts and unrelated failures are never mutation kills.
+(def- ensure ((p bool) (detail str)) -> bool
+  (if p t (error (cat "dist_graph_mutate: " detail))))
+;; Mutate exactly once in the private source copy, leaving production untouched.
+(def- patch! ((dir str) (mut Mut)) -> bool (!fs !fs-ro)
+  (let* ((file (sh/path-join dir (Mut-file mut))) (text (read-file file)) (old (Mut-old mut)))
+    (if (ensure (and (>= (s/index-of text old) 0) (= (s/index-of text old) (s/last-index-of text old)))
+          (cat (Mut-name mut) " anchor must occur exactly once"))
+      (progn (write-file file (s/replace-all text old (Mut-new mut))) t) nil)))
+;; Native mutants run with a strict timeout inside a fresh PID namespace.
+(def- isolated ((exe str)) -> vec !exec
+  (sh/exec-cmd (list "timeout" "60" "unshare" "--user" "--map-current-user" "--pid" "--fork"
+    "--mount-proc" "--kill-child" "--" exe) ""))
+;; A kill requires a successfully compiled ELF and its designated assertion text.
+(def- run-one ((dir str) (mut Mut)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((src (sh/path-join dir "src")) (exe (sh/path-join dir "mutant")))
+    (if (and (ensure (sh/copy-tree (modules) src) "copying module directory") (patch! src mut))
+      (let ((built (sh/exec-cmd (list "timeout" "30" "./build/alien" "-O1" "--file" (suite)
+                    "--lib-dir" src "--lib-dir" "lib" "--out-elf" exe) "")))
+        (if (ensure (= (at built 0) 0) (cat (Mut-name mut) " did not compile: " (at built 2)))
+          (let* ((res (isolated exe)) (err (at res 2)))
+            (if (ensure (and (= (at res 0) 1) (s/contains err "dist_graph assertion: ")
+                          (s/contains err (Mut-assertion mut)))
+                  (cat (Mut-name mut) " did not fail its named assertion: " (str res)))
+              (progn (print (cat "[KILLED] " (Mut-name mut) ": " (car (s/split-lines err)))) 1) 0)) 0)) 0)))
+;; Each mutant gets an isolated source snapshot and executable, always cleaned up.
+(def- execute ((xs (list Mut)) (kills i64)) -> i64 (!fs !fs-ro !exec !io !try)
+  (if (null xs) kills
+    (let ((hit (sh/with-temp-dir "dist-graph-r3-mutant" (lambda ((d str)) (run-one d (car xs))))))
+      (execute (cdr xs) (+ kills hit)))))
+;; Establish a passing control and namespace preflight before counting any kills.
+(def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
+  (let* ((control (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" (modules) "--lib-dir" "lib" (suite)) ""))
+         (ok (ensure (and (= (at control 0) 0) (s/contains (at control 1) "[PASS] dist_graph:"))
+               (cat "unmutated control failed: " (str control)))) (probe (isolated "/bin/true")))
+    (if (and ok (ensure (= (at probe 0) 0) (cat "PID namespace unavailable: " (str probe))))
+      (let* ((mutants (append (lifecycle) (watchdogs) (collective-gaps))) (kills (execute mutants 0)))
+        (if (ensure (and (>= kills 25) (= kills (len mutants))) "not every required mutant was killed")
+          (progn (print (cat "[PASS] dist_graph: " (str kills) "/" (str (len mutants)) " compiled R3 mutants killed (100%)")) 0) 1)) 1)))

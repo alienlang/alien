@@ -1,0 +1,142 @@
+;;; Pure-Alien distributed CUDA graph capture/replay runtime core for Phase-3
+;;; router/native driver wiring. ext/ml/rt_dist_graph.h stays until daemon wiring.
+;;; These arguments are the C router's tokens after the verb and RPC framing.
+
+(module dg_wire
+  (import dg_model :as m)
+  (import dg_collective :as a)
+  (import dist_graph :as g)
+  (import dg_replay :as r)
+  (import str :as s)
+  (export dispatch)
+
+  ;; Accumulate no more than a uint64 even for long sequences of leading zeros.
+  (def- digits ((token str) (i i64) (n i64) (limit int) (acc int)) -> (? int)
+    (if (= i n) acc
+      (let* ((d (- (byte token i) 48)) (next (+ (* acc 10) d)))
+        (if (and (m/between-p 0 d 9) (<= next limit)) (digits token (+ i 1) n limit next) nil))))
+  ;; Parse the C decimal grammar: only ASCII digits and an optional minus on signed fields.
+  (def- number ((token str) (lo int) (hi int)) -> (? int)
+    (let* ((n (len token)) (neg (and (> n 0) (= (byte token 0) 45))) (i (if neg 1 0)))
+      (if (or (= i n) (and neg (>= lo 0))) nil
+        (let ((x (digits token i n (if neg (- 0 lo) hi) 0)))
+          (if x (let ((val (if neg (- 0 x) x))) (if (m/between-p lo val hi) val nil)) nil)))))
+  ;; C process group IDs, graph IDs and repeats are signed 32-bit tokens.
+  (def- i32 ((tkn str)) -> (? int) (number tkn -2147483648 2147483647))
+  ;; Collective sequences and signed element counts occupy one 64-bit field.
+  (def- i64-token ((tkn str)) -> (? int) (number tkn -9223372036854775808 9223372036854775807))
+  ;; Handle *tokens* parse uint64; handle table lookup applies the stricter cap.
+  (def- u64-token ((tkn str)) -> (? int) (number tkn 0 18446744073709551615))
+  ;; A missing output means allocate into a fresh slot.
+  (def- output-h ((args (vec str)) (i i64)) -> (? int)
+    (if (= i (len args)) 0 (u64-token (at args i))))
+  ;; Preserve the exact reduction op strings and broadcast-root syntax.
+  (def- (slot-call d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (op int) (args (vec str))) -> (m/Outcome d c) (!de !ce)
+    (let ((i (if (= op 2) 2 3)))
+      (if (not (m/between-p (+ i 1) (len args) (+ i 2))) (m/fail o "ERR_PARSE")
+        (let* ((pg (i32 (at args 0))) (seq (i64-token (at args 1)))
+               (meta (cond ((= op 2) 0) ((= op 4) (i32 (at args 2))) (t (a/redop (at args 2)))))
+               (hi (u64-token (at args i))) (ho (output-h args (+ i 1))))
+          (if (and pg seq meta hi ho) (a/capture-slot o pg op seq meta hi ho) (m/fail o "ERR_PARSE"))))))
+  ;; A CSV list must contain exactly the declared number of numerical handles.
+  (def- read-csv ((tokens (list str)) (i i64) (acc vec)) -> (? vec)
+    (cond
+      ((= i (len acc)) (if (null tokens) acc nil))
+      ((null tokens) nil)
+      (t (let ((h (u64-token (car tokens))))
+           (if h (read-csv (cdr tokens) (+ i 1) (vec-set acc i h)) nil)))))
+  ;; Return a fixnum length after the separate C integer range check.
+  (def- csv-size ((n int) (i i64)) -> i64
+    (if (= i n) i (csv-size n (+ i 1))))
+  ;; The packed all-reduce parser owns CSV shape; collective logic owns dtype.
+  (def- (multi-call d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (xs (vec str))) -> (m/Outcome d c) (!de !ce)
+    (if (not (m/between-p 5 (len xs) 6)) (m/fail o "ERR_PARSE")
+      (let ((pg (i32 (at xs 0))) (seq (i64-token (at xs 1))) (n (i32 (at xs 3))))
+        (cond
+          ((not (and pg seq n)) (m/fail o "ERR_PARSE"))
+          ((not (m/between-p 1 n 512)) (m/fail o "ERR_INVALID_ARG"))
+          (t (let ((ins (read-csv (s/split-char (at xs 4) 44) 0 (vec-make (csv-size n 1) 0)))
+                   (outs (if (= (len xs) 6) (read-csv (s/split-char (at xs 5) 44) 0 (vec-make (csv-size n 1) 0)) (vec))))
+               (if (and ins outs) (a/capture-multi o pg seq (a/redop (at xs 2)) n ins outs)
+                 (m/fail o "ERR_PARSE"))))))))
+  ;; Slice syntax has seven mandatory tokens; C parses nonnegative ranges first.
+  (def- (slice-call d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (xs (vec str))) -> (m/Outcome d c) (!de !ce)
+    (if (not (= (len xs) 7)) (m/fail o "ERR_PARSE")
+      (let ((pg (i32 (at xs 0))) (seq (i64-token (at xs 1))) (hi (u64-token (at xs 3))) (ho (u64-token (at xs 4)))
+            (off (i64-token (at xs 5))) (n (i64-token (at xs 6))))
+        (if (and pg seq hi ho off n (>= off 0) (>= n 0))
+          (a/capture-slice o pg seq (a/redop (at xs 2)) hi ho off n) (m/fail o "ERR_PARSE")))))
+  ;; CGRAPH_RUN_MANY uses the same arity as RUN without profiling.
+  (def- (run-call d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (xs (vec str)) (profile bool)) -> (m/Outcome d c) (!de !ce)
+    (let ((n (len xs)))
+      (if (not (m/between-p 1 n 3)) (m/fail o "ERR_PARSE")
+        (let ((id (i32 (at xs 0))) (sync (if (>= n 2) (number (at xs 1) 0 1) 1))
+              (repeat (if (= n 3) (i32 (at xs 2)) 1)))
+          (if (and id sync repeat) (g/run-graph o id (= sync 1) repeat profile) (m/fail o "ERR_PARSE"))))))
+  ;; Format the host-only DRAIN response without another adapter call.
+  (def- (drain-data d c) ((o (m/Outcome d c))) -> (m/Outcome d c)
+    (if (m/ok-p o) (m/Outcome-with-data o (cat "draining=" (str (m/Outcome-value o)))) o))
+  ;; Preserve the C parser's nonnegative i32 domain and 25 s clamp.
+  (def- (drain-call d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (xs (vec str))) -> (m/Outcome d c) !e
+    (cond
+      ((= (len xs) 0) (drain-data (r/drain o 0)))
+      ((not (= (len xs) 1)) (m/fail o "ERR_PARSE"))
+      (t (let ((ms (number (at xs 0) 0 2147483647)))
+           (if ms (drain-data (r/drain o (if (> ms 25000) 25000 ms))) (m/fail o "ERR_PARSE"))))))
+  ;; Dist graph option commands validate arity and numeric fields before liveness.
+  (def- (option-call d c) ((o (m/Outcome d c)) (xs (vec str)) (enable bool)) -> (m/Outcome d c)
+    (if (not (= (len xs) 2)) (m/fail o "ERR_PARSE")
+      (let ((pg (i32 (at xs 0))) (knob (i32 (at xs 1))))
+        (cond ((not (and pg knob)) (m/fail o "ERR_PARSE"))
+              (enable (let* ((x (g/set-enable o pg knob)) (d (m/Outcome-data x)))
+                        (if (m/ok-p x) (m/Outcome-with-data x (cat "graph_req=" (str (at d 0)) " graph_ok=" (str (at d 1)))) x)))
+              (t (let ((x (g/set-marks o pg knob)))
+                   (if (m/ok-p x) (m/Outcome-with-data x (cat "mark_stride=" (str (m/Outcome-value x)))) x)))))))
+  ;; Capture-specific verbs return nil when the outer router owns the operation.
+  (def- (route d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (verb str) (xs (vec str))) -> (? (m/Outcome d c)) (!de !ce)
+    (cond
+      ((equal verb "DIST_GRAPH_DRAIN") (drain-call o xs))
+      ((equal verb "DIST_GRAPH_MARKS") (option-call o xs nil))
+      ((equal verb "DIST_GRAPH_ENABLE") (option-call o xs t))
+      ((equal verb "CGRAPH_BEGIN")
+       (cond ((= (len xs) 0) (g/begin-capture o -1))
+             ((= (len xs) 1) (let ((pg (number (at xs 0) 0 2147483647)))
+                               (if pg (g/begin-capture o pg) (m/fail o "ERR_PARSE"))))
+             (t (m/fail o "ERR_PARSE"))))
+      ((equal verb "CGRAPH_END") (if (= (len xs) 0) (g/end-capture o) (m/fail o "ERR_PARSE")))
+      ((or (equal verb "CGRAPH_RUN") (equal verb "CGRAPH_RUN_MANY")) (run-call o xs (equal verb "CGRAPH_RUN")))
+      ((or (equal verb "CGRAPH_FREE") (equal verb "DIST_DESTROY"))
+       (let ((id (if (= (len xs) 1) (i32 (at xs 0)) nil)))
+         (cond ((null id) (m/fail o "ERR_PARSE"))
+               ((equal verb "CGRAPH_FREE") (g/free-graph o id))
+               (t (g/close-group o id)))))
+      ((g/pending-refuses-p (m/Outcome-session o) verb) (m/fail o "ERR_CAPTURE_ABORTED"))
+      ((null (m/Session-capture (m/Outcome-session o))) nil)
+      ((equal verb "DIST_ALLREDUCE") (slot-call o 1 xs))
+      ((equal verb "DIST_ALLGATHER") (slot-call o 2 xs))
+      ((equal verb "DIST_REDUCESCATTER") (slot-call o 3 xs))
+      ((equal verb "DIST_BROADCAST") (slot-call o 4 xs))
+      ((equal verb "DIST_ALLREDUCE_SLICE") (slice-call o xs))
+      ((equal verb "DIST_ALLREDUCE_MULTI") (multi-call o xs))
+      (t nil)))
+  ;; C's error sender aborts an active capture before reporting its first error.
+  ;; A driver 900 inside our capture only marks it failed, with no further call;
+  ;; END then discards it. A poisoned session never reports success, except that
+  ;; DIST_DESTROY reports a group it did release.
+  (def (dispatch d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (verb str) (xs (vec str))) -> (? (m/Outcome d c)) (!de !ce)
+    (let ((x (route o verb xs)))
+      (if x
+        (let* (((live (m/Outcome d c)) x) (cap (m/Session-capture (m/Outcome-session live))))
+          (if (and (equal verb "DIST_DESTROY") (m/ok-p live)) live
+            (m/promote
+            (cond ((or (m/ok-p live) (null cap)) live)
+                  ((and cap (= (m/Outcome-raw live) 900)) (m/set-capture live (m/Graph-with-error cap "ERR_CUDA")))
+                  (t (g/abort-capture live))))))
+        nil))))

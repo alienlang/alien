@@ -1,0 +1,388 @@
+;;; Pure-Alien distributed CUDA graph capture/replay runtime core for Phase-3
+;;; router/native driver wiring. ext/ml/rt_dist_graph.h remains until the daemon
+;;; uses this core. Capture records a schedule and never exchanges with peers.
+
+(module dg_collective
+  (import dg_model :as m)
+  (export capture-ptr capture-allreduce-ptr capture-allgather-ptr capture-slot capture-slice capture-multi pre-end new-events redop dtype-width)
+
+  ;; Alien's reduction metadata is distinct from the NCCL enum for mean.
+  (def redop ((name str)) -> int
+    (cond ((equal name "sum") 0) ((equal name "mean") 1) ((equal name "max") 2) (t -1)))
+  ;; Mirror rt_dtype_to_nccl; bool has no NCCL transport here.
+  (def- nccl-dtype ((dt int)) -> int
+    (cond ((= dt 0) 7) ((= dt 1) 8) ((m/between-p 2 dt 5) dt) ((= dt 7) 6) ((= dt 8) 9) ((= dt 9) 1) (t -1)))
+  ;; Element sizes are used for transport selection and checked byte extents.
+  (def dtype-width ((dt int)) -> int
+    (cond ((or (= dt 0) (= dt 2) (= dt 3)) 4) ((or (= dt 1) (= dt 4) (= dt 5)) 8)
+          ((or (= dt 7) (= dt 8)) 2) ((or (= dt 6) (= dt 9)) 1) (t 0)))
+  ;; A declared group supplies the membership against which subgroups are checked.
+  (def- ranks-in-p ((ranks (list int)) (members (map int bool))) -> bool
+    (or (null ranks) (and (has members (car ranks)) (ranks-in-p (cdr ranks) members))))
+  ;; Groups use rank identities from the negotiated membership snapshot.
+  (def- contained-p ((small m/Group) (large m/Group)) -> bool
+    (ranks-in-p (map-keys (m/Group-members small)) (m/Group-members large)))
+  ;; Negotiate and bound the record count before validating collective arguments.
+  (def- (prologue d c) ((o (m/Outcome d c)) (pg int)) -> (m/Outcome d c)
+    (let* ((o (m/require-live o)) (s (m/Outcome-session o)) (g (m/Session-capture s)) (p (m/group-at s pg))
+           (settings (m/Session-settings s)) (code (m/live-group-code p)))
+      (cond
+        ((not (m/ok-p o)) o)
+        ((null g) (m/fail o "ERR_INVALID_ARG"))
+        ((not (equal code "")) (m/fail o code))
+        ((null p) (m/fail o "ERR_INVALID_ARG"))
+        ((= (m/Group-comm p) 0) (m/fail o "ERR_INVALID_ARG"))
+        ((and (> (m/Group-world p) 1) (not (m/Settings-exchange settings))) (m/fail o "ERR_INVALID_ARG"))
+        ((not (and (m/Settings-external settings)
+                   (if (> (m/Group-world p) 1) (m/Group-negotiated p) (m/opt-in settings p))))
+         (m/fail o "ERR_INVALID_ARG"))
+        ((and (>= (m/Graph-pg g) 0) (not (= (m/Graph-pg g) pg))
+              ;; The pinned C containment predicate admits equality only. Enable
+              ;; distinct subgroup IDs only after the router negotiates global ranks.
+              (or (not (m/Graph-declared g)) (not (m/Settings-subgroups settings))
+                  (let ((v (m/group-at s (m/Graph-pg g)))) (not (and v (contained-p p v))))))
+         (m/fail o "ERR_INVALID_ARG"))
+        ((>= (pvec-len (m/Graph-records g)) 1048576) (m/fail o "ERR_INVALID_ARG"))
+        ((< (m/Graph-pg g) 0)
+         (m/set-capture o (m/Graph-with-try-gen (m/Graph-with-try-pg g pg) (m/Group-gen p))))
+        (t o))))
+  ;; Successful allocations acquire ownership before any next driver call.
+  (def- (new-event d c !e :where (m/Driver d !e)) ((o (m/Outcome d c))) -> (m/Outcome d c) !e
+    (let* ((next (m/cu o 'event-create (vec 2))) (e (m/Outcome-value next))
+           (g (m/Session-capture (m/Outcome-session next))))
+      (cond
+        ((and (not (= e 0)) g) (m/set-capture next (m/retain-event g e)))
+        ((not (m/ok-p next)) next)
+        ((not (m/handle-p e)) (m/fail next "ERR_CUDA"))
+        (g (m/set-capture next (m/retain-event g e)))
+        (t next))))
+  ;; Filter a released event in one tail pass without changing acquisition order.
+  (def- remove-event ((e int) (xs (list int)) (acc (list int))) -> (list int)
+    (if (null xs) (reverse acc)
+      (remove-event e (cdr xs) (if (= e (car xs)) acc (cons (car xs) acc)))))
+  ;; Drop only successfully destroyed events; retain failed partial allocations.
+  (def- (drop-pair d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (es (list int))) -> (m/Outcome d c) !e
+    (if (or (null es) (not (= (m/Session-poison (m/Outcome-session o)) 0))) o
+      (let* ((e (car es)) (cap (m/Session-capture (m/Outcome-session o)))
+             (x (if (= e 0) (m/clear-error o) (m/cu (m/clear-error o) 'event-destroy (vec e))))
+             (x (if (and cap (m/ok-p x))
+                  (m/set-capture x (m/Graph-with-events cap (remove-event e (m/Graph-events cap) nil))) x)))
+        (if (m/ok-p x) (drop-pair (m/first-error o x) (cdr es)) (m/first-error o x)))))
+  ;; CUDA's relaxed mode applies only to the host thread creating events. As in
+  ;; rt_dg_create_events_relaxed, a nonsticky mode error does not fail the pair.
+  (def (new-events d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (pair-p bool)) -> (m/Outcome d c) !e
+    (let* ((mode (m/Settings-mode (m/Session-settings (m/Outcome-session o))))
+           (enter (if mode (m/cu o 'capture-mode (vec 2)) o))
+           (relaxed (and mode (m/ok-p enter))) (old (m/Outcome-value enter))
+           (pre (new-event (m/clear-error enter)))
+           (a (m/Outcome-value pre))
+           (have-post (and pair-p (m/ok-p pre)))
+           (post (if have-post (new-event pre) pre))
+           (b (if have-post (m/Outcome-value post) 0))
+           (restore (if relaxed (m/cu (m/clear-error post) 'capture-mode (vec old)) post))
+           (done (if (and relaxed (= (m/Session-poison (m/Outcome-session restore)) 0))
+                   (m/first-error post (m/clear-error restore)) (m/first-error post restore)))
+           (done (if (m/ok-p done) done (drop-pair done (list a b)))))
+      (m/Outcome-with-data done (vec a b))))
+  ;; Only real mark events carry CU_EVENT_RECORD_EXTERNAL, never fork/join edges.
+  (def- (mark d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (event int) (stream int)) -> (m/Outcome d c) !e
+    (if (= event 0) o (m/cu o 'event-record (vec event stream 1))))
+  ;; Encode the exact 48-byte RtDgRec (two uint32 pairs, two int64s, aux).
+  (def- schedule-fold ((hash int) (pg int) (op int) (seq int) (n int) (dt int)
+                      (meta int) (kind int) (n-tensors int)) -> int
+    (m/fold-word
+      (m/fold-word
+        (m/fold-word
+          (m/fold-word
+            (m/fold-word (if (= hash 0) 1469598103934665603 hash) (+ pg (* op 4294967296)) 8)
+            seq 8) n 8)
+        (+ dt (* meta 4294967296)) 8)
+      (+ kind (* n-tensors 4294967296)) 8))
+  ;; Commit only successful enqueues. The post mark is not a prerequisite for
+  ;; ordinary one-shot work, which owns its own device watchdog.
+  (def- (commit d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (pg int) (p m/Group) (op int) (seq int) (n int) (dt int) (meta int)
+     (kind int) (n-tensors int) (aux int) (pre int) (post int) (sparse bool)) -> (m/Outcome d c) !e
+    (let* ((s (m/Outcome-session o)) (g (m/Session-capture s)) (cfg (m/Session-settings s)))
+      (if (null g) (m/fail o "ERR_INTERNAL")
+        (let* ((q (if (m/Settings-deps cfg) (m/cu o 'capture-deps (vec (m/Graph-stream g))) o))
+               (deps (m/Outcome-data q))
+               (snapshot (if (and (m/Settings-deps cfg) (m/ok-p q) (vecp deps) (m/between-p 1 (len deps) 64)) deps (vec)))
+               (v (if (< (m/Graph-pg g) 0) pg (m/Graph-pg g)))
+               (first (if (< (m/Graph-pg g) 0) (m/Graph-with-gen (m/Graph-with-pg g pg) (m/Group-gen p)) g))
+               (used (m/Graph-used first))
+               (owned (if (has used pg) first (m/Graph-with-used first (put used pg (m/Group-gen p)))))
+               (h (schedule-fold (m/Graph-hash owned) pg op seq n dt meta (if (= v pg) kind 0) n-tensors))
+               (h (m/fold-word h aux 8))
+               (records (m/Graph-with-records owned (pvec-push (m/Graph-records owned) (m/make-Mark pg pre post sparse kind))))
+               (records (if (> kind 0) (m/Graph-with-os-count records (+ 1 (m/Graph-os-count records))) records))
+               (records (if (not (= pre 0)) (m/Graph-with-marked records t) records))
+               (tail (cond
+                       (sparse (m/Graph-with-tail-pg (m/Graph-with-tail-mask records (m/mask-add (m/Graph-tail-mask records) pg)) pg))
+                       ((not (= pre 0)) (m/Graph-with-tail-mask records 0))
+                       (t records)))
+               (w (if (and sparse (= (m/Graph-sparse-lw tail) 0))
+                    (m/Graph-with-sparse-lw tail (m/Settings-launch-wait cfg)) tail))
+               (done (m/set-capture q (m/Graph-with-deps (m/Graph-with-hash w h) snapshot))))
+          (if (= (m/Session-poison (m/Outcome-session done)) 0) (m/clear-error done) done)))))
+  ;; Normalize CUDA failures on mark/collective enqueue to the C RPC error.
+  (def- (enqueue-status d c) ((o (m/Outcome d c)) (code str)) -> (m/Outcome d c)
+    (if (or (m/ok-p o) (not (= (m/Session-poison (m/Outcome-session o)) 0))) o (m/fail o code)))
+  ;; Select native one-shot transport only for all-reduce; 0/1/2 are NCCL/one-shot/two-shot.
+  ;; The transport adapter owns channel topology, which is negotiated outside capture.
+  (def- (transport d c !e :where (m/Comm c !e))
+    ((o (m/Outcome d c)) (p m/Group) (op int) (bytes int) (dt int) (meta int) (src int) (dst int)) -> (m/Outcome d c) !e
+    (if (and (= op 1) (not (= (m/Group-channel p) 0)))
+      (m/nc o 'transport (vec (m/Group-channel p) bytes dt meta src dst))
+      (m/Outcome-with-value o 0)))
+  ;; A zero count still has marks, but no collective call is enqueued.
+  (def- (submit d c !e :where (m/Comm c !e))
+    ((o (m/Outcome d c)) (p m/Group) (stream int) (op int) (src int) (dst int) (n int)
+     (dt int) (meta int) (kind int)) -> (m/Outcome d c) !e
+    (cond
+      ((= n 0) o)
+      ((> kind 0) (m/nc o 'oneshot (vec (m/Group-channel p) stream src dst
+                                     (if (= kind 2) (* n (dtype-width dt)) n) dt meta kind)))
+      (t (m/nc o (cond ((= op 1) 'allreduce) ((= op 2) 'allgather) ((= op 3) 'reducescatter) (t 'broadcast))
+           (vec (m/Group-comm p) stream src dst n (nccl-dtype dt) (if (and (or (= op 1) (= op 3)) (= meta 1)) 4 meta))))))
+  ;; Raw and handle paths converge after metadata, dtype and shape validation.
+  (def- (buffers d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (pg int) (op int) (seq int) (meta int) (src int) (dst int)
+     (n int) (count int) (dt int)) -> (m/Outcome d c) (!de !ce)
+    (let* ((s (m/Outcome-session o)) (g (m/Session-capture s)) (p (m/group-at s pg))
+           (cfg (m/Session-settings s)) (bytes (* count (dtype-width dt))))
+      (cond
+        ((or (null p) (null g)) (m/fail o "ERR_INTERNAL"))
+        ((or (< bytes 0) (> bytes 9223372036854775807)
+             (and (> count 0) (or (not (m/span-p src (* n (dtype-width dt))))
+                                 (not (m/span-p dst (* (if (= op 2) (* count (m/Group-world p)) count) (dtype-width dt))))))) (m/fail o "ERR_INVALID_ARG"))
+        (t
+         (let* ((choose (transport o p op bytes dt meta src dst)) (kind (m/Outcome-value choose))
+                (no-mark (and (> kind 0) (not (m/Settings-os-marks cfg))))
+                (stride (m/mark-stride cfg p))
+                (marked (and (not no-mark)
+                             (or (not (= op 1)) (= count 0) (= stride 1)
+                                 (= (mod (+ (pvec-len (m/Graph-records g)) 1) stride) 0))))
+                (evs (if (and marked (m/ok-p choose)) (new-events choose t) (m/Outcome-with-data choose (vec 0 0))))
+                (data (m/Outcome-data evs)) (pre (at data 0)) (post (at data 1))
+                (stream (m/Graph-stream g)))
+           (cond
+             ((not (m/ok-p choose)) choose)
+             ((not (m/ok-p evs)) (enqueue-status evs (if (= op 1) "ERR_OOM" "ERR_DIST_NCCL")))
+             ((and no-mark (= count 0)) (m/fail evs "ERR_DIST_NCCL"))
+             (t
+              (let* ((start (mark evs pre stream)) (sent (if (m/ok-p start) (submit start p stream op src dst count dt meta kind) start))
+                     (finish (if (m/ok-p sent) (mark sent post stream) sent)))
+                (if (m/ok-p finish)
+                  (let* ((cap (m/Session-capture (m/Outcome-session finish)))
+                         (cap (if cap (m/note-buffer (m/note-buffer cap src (* n (dtype-width dt)))
+                                dst (* (if (= op 2) (* count (m/Group-world p)) count) (dtype-width dt))) g)))
+                    (commit (m/set-capture finish cap) pg p op seq n dt meta kind 0 (if (= kind 2) (m/Settings-ts-cap cfg) 0)
+                      pre post (and (not marked) (= kind 0))))
+                  (enqueue-status finish "ERR_DIST_NCCL"))))))))))
+  ;; These entry points are called directly by CUDA engines with device pointers.
+  (def (capture-ptr d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (pg int) (op int) (seq int) (meta int) (src int) (dst int) (n int) (dt int))
+    -> (m/Outcome d c) (!de !ce)
+    (let ((x (prologue (m/require-live o) pg)))
+      (cond
+        ((not (m/ok-p x)) x)
+        ((or (< n 0) (not (m/pointer-p src)) (not (m/pointer-p dst)) (< (nccl-dtype dt) 0)
+             (not (or (and (= op 1) (m/between-p 0 meta 2)) (= op 2)))) (m/fail x "ERR_INVALID_ARG"))
+        (t (buffers x pg op seq meta src dst n n dt)))))
+  ;; Native LLM callers pass signed or unsigned CUdeviceptr bit patterns directly.
+  (def (capture-allreduce-ptr d c !de !ce :where (m/Driver d !de)
+                                                 (m/Comm c !ce))
+    ((o (m/Outcome d c)) (pg int) (seq int) (reduction int) (src int) (dst int) (n int) (dt int)) -> (m/Outcome d c) (!de !ce)
+    (capture-ptr o pg 1 seq reduction src dst n dt))
+  ;; Raw all-gather carries the per-rank send count and no reduction operation.
+  (def (capture-allgather-ptr d c !de !ce :where (m/Driver d !de)
+                                                 (m/Comm c !ce))
+    ((o (m/Outcome d c)) (pg int) (seq int) (src int) (dst int) (n int) (dt int)) -> (m/Outcome d c) (!de !ce)
+    (capture-ptr o pg 2 seq 0 src dst n dt))
+  ;; Validate the destination against the computed output shape, not count.
+  (def- output-ok ((out (? m/Slot)) (dt int) (want int)) -> bool
+    (and out (m/Slot-cuda out) (= (m/Slot-dtype out) dt) (= (m/Slot-size out) want)))
+  ;; On a failed auto-output enqueue, unlist the allocation before freeing it.
+  (def- (allocated d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (pg int) (op int) (seq int) (meta int) (input int) (src m/Slot) (want int) (count int))
+    -> (m/Outcome d c) (!de !ce)
+    (let* ((dt (m/Slot-dtype src)) (a (m/cu o 'slot-allocate (vec dt want)))
+           (h (m/Outcome-value a)) (raw (m/Outcome-data a)))
+      (cond
+        ((not (m/ok-p a)) (enqueue-status a "ERR_OOM"))
+        ((not (m/slot-handle-p h)) (m/fail a "ERR_OOM"))
+        ((has (m/Session-slots (m/Outcome-session a)) h) (m/fail a "ERR_INTERNAL"))
+        (t
+         (match raw
+           ((: dst m/Slot)
+            (if (not (and (output-ok dst dt want) (or (m/span-p (m/Slot-ptr dst) (* want (dtype-width dt))) (and (= want 0) (= (m/Slot-ptr dst) 0)))))
+              (m/first-error (m/fail a "ERR_OOM") (m/cu a 'slot-free (vec h)))
+              (let* ((s (m/Outcome-session a)) (slots (m/Session-slots s))
+                     (owned (m/Outcome-with-session a (m/Session-with-slots s (put slots h dst))))
+                     (sent (buffers owned pg op seq meta (m/Slot-ptr src) (m/Slot-ptr dst) (m/Slot-size src) count dt)))
+                (if (m/ok-p sent) (m/Outcome-with-value sent h)
+                  (let* ((ss (m/Outcome-session sent)) (clean (m/Outcome-with-session (m/clear-error sent) (m/Session-with-slots ss slots))))
+                    (m/first-error sent (m/cu clean 'slot-free (vec h))))))))
+           (_ (m/first-error (m/fail a "ERR_OOM") (m/cu a 'slot-free (vec h)))))))))
+  ;; The C slot path checks group, then op/root, input, shape, output, extent.
+  (def (capture-slot d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (pg int) (op int) (seq int) (meta int) (input int) (into int)) -> (m/Outcome d c) (!de !ce)
+    (let* ((x (prologue (m/require-live o) pg)) (s (m/Outcome-session x)) (p (m/group-at s pg)))
+      (cond
+        ((not (m/ok-p x)) x)
+        ((null p) (m/fail x "ERR_INTERNAL"))
+        ((or (not (m/between-p 1 op 4)) (< meta 0)
+             (and (or (= op 1) (= op 3)) (> meta 2)) (and (= op 4) (>= meta (m/Group-world p))))
+         (m/fail x "ERR_INVALID_ARG"))
+        (t
+         (let* ((in (get-or (m/Session-slots s) input nil)) (w (m/Group-world p)))
+           (cond
+             ((null in) (m/fail x "ERR_STALE_HANDLE"))
+             ((or (not (m/Slot-cuda in)) (< (nccl-dtype (m/Slot-dtype in)) 0)) (m/fail x "ERR_INVALID_ARG"))
+             (t
+              (let* ((n (m/Slot-size in)) (dt (m/Slot-dtype in))
+                     (want (cond ((= op 2) (* n w)) ((= op 3) (/ n w)) (t n)))
+                     (count (if (= op 3) want n)))
+                (cond
+                  ((or (< n 0) (> want 9223372036854775807) (and (= op 3) (not (= (mod n w) 0))))
+                   (m/fail x "ERR_INVALID_ARG"))
+                  ((= into 0) (allocated x pg op seq meta input in want count))
+                  (t (let ((out (get-or (m/Session-slots s) into nil)))
+                       (cond
+                         ((null out) (m/fail x "ERR_STALE_HANDLE"))
+                         ((not (output-ok out dt want)) (m/fail x "ERR_INVALID_ARG"))
+                         (t (let ((sent (buffers x pg op seq meta (m/Slot-ptr in) (m/Slot-ptr out) n count dt)))
+                              (if (m/ok-p sent) (m/Outcome-with-value sent into) sent)))))))))))))))
+
+  ;; Normalize alternate pointer encodings before testing overlapping ranges.
+  (def- u64 ((p int)) -> int (m/u64 p))
+  ;; Validate slots/slice bounds before entering the raw all-reduce hook.
+  (def (capture-slice d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (pg int) (seq int) (meta int) (hi int) (ho int) (off int) (n int))
+    -> (m/Outcome d c) (!de !ce)
+    (let* ((o (m/require-live o)) (s (m/Outcome-session o)) (slots (m/Session-slots s))
+           (src (get-or slots hi nil)) (dst (get-or slots ho nil)))
+      (cond
+        ((not (m/ok-p o)) o)
+        ((or (null src) (null dst) (not (m/between-p 0 meta 2)) (< off 0) (< n 0)) (m/fail o "ERR_INVALID_ARG"))
+        ((or (not (m/Slot-cuda src)) (not (m/Slot-cuda dst)) (not (= (m/Slot-dtype src) (m/Slot-dtype dst)))
+             (> (+ off n) (m/Slot-size src)) (> (+ off n) (m/Slot-size dst))
+             (= (m/Slot-ptr src) 0) (= (m/Slot-ptr dst) 0)) (m/fail o "ERR_INVALID_ARG"))
+        (t (let* ((dt (m/Slot-dtype src)) (w (dtype-width dt)) (skip (* off w)) (bytes (* n w))
+                  (a (+ (u64 (m/Slot-ptr src)) skip)) (b (+ (u64 (m/Slot-ptr dst)) skip)))
+             (if (or (> skip 9223372036854775807) (> bytes 9223372036854775807)
+                     (>= (+ a bytes) 18446744073709551616) (>= (+ b bytes) 18446744073709551616)
+                     (and (> bytes 0) (not (= a b)) (< (- a b) bytes) (< (- b a) bytes)))
+               (m/fail o "ERR_INVALID_ARG")
+               (capture-ptr o pg 1 seq meta a b n dt)))))))
+  ;; Ports the exact 16-byte packing and per-tensor-size hash from rt_nccl_opt.h.
+  (struct Pack (code str) (dt int) (bytes int) (hash int) (desc (list vec)) (seen (map int bool)))
+  ;; Build an O(n) capture descriptor plan without changing slot state on error.
+  (def- pack-plan ((s m/Session) (ins vec) (outs vec) (i i64) (p Pack)) -> Pack
+    (if (= i (len ins)) p
+      (let* ((hi (at ins i)) (ho (if (= (len outs) 0) hi (at outs i)))
+             (in (get-or (m/Session-slots s) hi nil)) (out (get-or (m/Session-slots s) ho nil)))
+        (cond
+          ((or (null in) (null out)) (Pack-with-code p "ERR_STALE_HANDLE"))
+          (t (let* ((dt (m/Slot-dtype in)) (n (m/Slot-size in)) (dest (u64 (m/Slot-ptr out)))
+                    (bytes (* (dtype-width dt) n)) (pad (* 16 (/ (+ bytes (- 15 (mod (+ bytes 15) 16))) 16))))
+               (cond
+                 ((or (not (m/Slot-cuda in)) (not (output-ok out dt n)) (< n 0) (< (nccl-dtype dt) 0)
+                      (and (> i 0) (not (= dt (Pack-dt p)))) (and (> bytes 0) (has (Pack-seen p) dest))
+                      (and (> bytes 0) (or (not (m/span-p (m/Slot-ptr in) bytes)) (not (m/span-p (m/Slot-ptr out) bytes))))
+                      (> (+ pad (Pack-bytes p)) 68719476736)) (Pack-with-code p "ERR_INVALID_ARG"))
+                 (t (pack-plan s ins outs (+ i 1)
+                      (make-Pack "" dt (+ pad (Pack-bytes p)) (m/fold-word (Pack-hash p) n 8)
+                        (cons (vec (m/Slot-ptr in) (m/Slot-ptr out) bytes (Pack-bytes p)) (Pack-desc p))
+                        (if (> bytes 0) (put (Pack-seen p) dest t) (Pack-seen p))))))))))))
+  ;; Register every packed tensor, not only the flat staging allocation.
+  (def- pack-buffers ((g m/Graph) (desc (list vec))) -> m/Graph
+    (if (null desc) g
+      (let ((d (car desc)))
+        (pack-buffers (m/note-buffer (m/note-buffer g (at d 0) (at d 2)) (at d 1) (at d 2)) (cdr desc)))))
+  ;; The adapter owns copying device ranges, while Alien owns pack/reduce/unpack order.
+  (def- (pack-submit d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (g m/Graph) (p m/Group) (pg int) (seq int) (meta int) (n int) (plan Pack))
+    -> (m/Outcome d c) (!de !ce)
+    (let* ((dt (Pack-dt plan)) (bytes (Pack-bytes plan)) (count (/ bytes (dtype-width dt)))
+           (s (m/Graph-stream g)) (a (if (= bytes 0) o (m/cu o 'pack-allocate (vec bytes))))
+           (flat (if (= bytes 0) 0 (m/Outcome-value a))))
+      (cond
+        ((not (m/ok-p a)) (enqueue-status a "ERR_OOM"))
+        ((and (> bytes 0) (not (m/pointer-p flat))) (m/fail a "ERR_OOM"))
+        (t (let* ((a (if (= bytes 0) a (m/set-capture a (m/Graph-with-workspaces (m/note-buffer g flat bytes) (cons flat (m/Graph-workspaces g))))))
+                  (ev (new-events a t)) (data (m/Outcome-data ev)) (pre (at data 0)) (post (at data 1))
+                  (desc (reverse (Pack-desc plan)))
+                  (start (if (m/ok-p ev) (mark ev pre s) ev))
+                  (packed (if (= bytes 0) start (m/cu start 'pack-copy (vec s flat desc 0))))
+                  (choose (if (= bytes 0) (m/Outcome-with-value packed 0) (transport packed p 1 bytes dt meta flat flat))) (kind (m/Outcome-value choose))
+                  (sent (submit choose p s 1 flat flat count dt meta kind))
+                  (unpacked (if (= bytes 0) sent (m/cu sent 'pack-copy (vec s flat desc 1))))
+                  (end (mark unpacked post s)) (hash (Pack-hash plan))
+                  (low (mod hash 536870912))
+                  (high (mod (/ (- hash low) 536870912) 536870912)))
+             (cond
+               ((not (m/ok-p ev)) (enqueue-status ev "ERR_OOM"))
+               ((not (m/ok-p end)) (enqueue-status end "ERR_DIST_NCCL"))
+               (t (let ((cap (m/Session-capture (m/Outcome-session end))))
+                    (commit (if cap (m/set-capture end (pack-buffers cap desc)) end)
+                      pg p 8 seq count dt (+ (* 4 (fxxor low high)) meta) kind n hash pre post nil)))))))))
+  ;; Packed captures have exactly one schedule record irrespective of tensor count.
+  (def (capture-multi d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (pg int) (seq int) (meta int) (n int) (ins vec) (outs vec)) -> (m/Outcome d c) (!de !ce)
+    (let* ((x (prologue (m/require-live o) pg)) (s (m/Outcome-session x))
+           (g (m/Session-capture s)) (p (m/group-at s pg)))
+      (cond
+        ((not (m/ok-p x)) x)
+        ((or (null g) (null p)) (m/fail x "ERR_INTERNAL"))
+        ((not (and (m/between-p 0 meta 2) (m/between-p 1 n 512) (= (len ins) n) (or (= (len outs) n) (= (len outs) 0))))
+         (m/fail x "ERR_INVALID_ARG"))
+        (t (let ((plan (pack-plan s ins outs 0 (make-Pack "" -1 0 1469598103934665603 nil (map)))))
+             (if (equal (Pack-code plan) "") (pack-submit x g p pg seq meta n plan) (m/fail x (Pack-code plan))))))))
+
+  ;; Append the tail operation only when no usable dependency snapshot exists.
+  (def- (anchor d c !de !ce :where (m/Driver d !de) (m/Comm c !ce)) ((o (m/Outcome d c)) (g m/Graph) (event int) (channel int)) -> (m/Outcome d c) (!de !ce)
+    (let* ((s (m/Graph-origin g))
+           (old (m/Graph-deps g))
+           (have (> (len old) 0))
+           (q (if have (m/cu o 'capture-deps (vec s)) o))
+           (tip (m/Outcome-data q))
+           (branch (and have (m/ok-p q) (vecp tip) (m/between-p 1 (len tip) 65)))
+           (ready (if branch (m/cu q 'capture-update (vec s old 1)) (m/clear-error q)))
+           (x (if (not (= event 0)) (mark ready event s) (m/nc ready 'oneshot (vec channel s 0 0 0 0 0 1)))))
+      (if (and branch (m/ok-p x))
+        (let* ((after (m/cu x 'capture-deps (vec s)))
+               (deps (m/Outcome-data after)))
+          (cond
+            ((and (m/ok-p after) (vecp deps) (= (len deps) 1))
+             (m/cu after 'capture-update (vec s (vec-push tip (at deps 0)) 1)))
+            ((m/ok-p after) (m/fail after "ERR_DIST_NCCL"))
+            (t after)))
+        x)))
+  ;; Seal sparse spans, then fold either a final one-shot barrier or a host commit.
+  (def (pre-end d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c))) -> (m/Outcome d c) (!de !ce)
+    (let ((g (m/Session-capture (m/Outcome-session o))))
+      (if (or (null g) (= (pvec-len (m/Graph-records g)) 0)) o
+        (let* ((tail (and (> (m/Graph-tail-mask g) 0) (= (m/Graph-tail-event g) 0)))
+               (ev (if tail (new-events o nil) o)) (data (m/Outcome-data ev))
+               (e (if tail (at data 0) 0))
+               (with-event (m/Session-capture (m/Outcome-session ev)))
+               (x (if (and tail (not (= e 0)) with-event (m/ok-p ev))
+                    (anchor (m/set-capture ev (m/Graph-with-tail-event with-event e)) g e 0) ev))
+               (next (m/Session-capture (m/Outcome-session x)))
+               (p (m/group-at (m/Outcome-session x) (m/Graph-pg g))))
+          (cond
+            ((not (m/ok-p x)) (enqueue-status x "ERR_DIST_NCCL"))
+            ((or (null next) (null p)) (m/fail x "ERR_INTERNAL"))
+            ((m/needs-commit next) x)
+            (t (let* ((channel (m/Group-channel p)) (barrier (not (= channel 0)))
+                      (h (m/fold-word (m/Graph-hash next) (if barrier 4294967305 10) 8))
+                      (ng (m/Graph-with-hash next h)))
+                 (if barrier
+                   (let ((r (anchor (m/set-capture x ng) ng 0 channel)))
+                     (if (m/ok-p r) (m/set-capture r (m/Graph-with-fin-barrier ng t))
+                       (enqueue-status r "ERR_DIST_NCCL")))
+                   (m/set-capture x (m/Graph-with-fin-commit ng t)))))))))))

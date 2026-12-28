@@ -1,0 +1,357 @@
+;;; Pure-Alien distributed CUDA graph capture/replay runtime core for Phase-3
+;;; router/native driver wiring. ext/ml/rt_dist_graph.h stays live until daemon
+;;; wiring. Control exchange, watchdogs and abort ordering are owned here.
+
+(module dg_replay
+  (import dg_model :as m)
+  (export replay verify-end join-pending drain abort-groups check-drain close-budget close-drain close-settle)
+
+  ;; Generation mismatch is never allowed to act on a replacement communicator.
+  (def- generation-live-p ((s m/Session) (id int) (gen int)) -> bool
+    (let ((p (m/group-at s id)))
+      (and p (= gen (m/Group-gen p)) (not (m/Group-aborted p)) (not (= (m/Group-comm p) 0)))))
+  ;; Check all captured generations separately from the verification group.
+  (def- used-live-p ((s m/Session) (ids (list int)) (used (map int int))) -> bool
+    (or (null ids) (and (generation-live-p s (car ids) (get-or used (car ids) -1)) (used-live-p s (cdr ids) used))))
+  ;; Exact C DistPreflight fields: pg/op/seq/hash63/-1/count. A rejected
+  ;; local request still submits op -1, retaining its original hash and count.
+  (def- (exchange d c !e :where (m/Comm c !e))
+    ((o (m/Outcome d c)) (pg int) (p m/Group) (op int) (hash int) (extra int) (n int)) -> (m/Outcome d c) !e
+    (let ((x (m/nc o 'preflight (vec (m/Group-comm p) pg op (m/Group-seq p) (m/preflight-hash hash extra) -1 n))))
+      (cond
+        ((m/ok-p x) (if (= op -1) x (m/set-group x pg (m/Group-with-seq p (+ 1 (m/Group-seq p))))))
+        ((equal (m/Outcome-code x) "ERR_DIST_PEER_REJECTED") x)
+        (t (let (((targets (map int int)) (map pg (m/Group-gen p)))) (abort-groups x targets))))))
+  ;; Declared empty graphs verify too. An implicit empty graph has no peers,
+  ;; unless its first collective failed: that attempt still owes a refusal.
+  (def (verify-end d c !e :where (m/Comm c !e))
+    ((o (m/Outcome d c)) (g m/Graph) (local-ok bool)) -> (m/Outcome d c) !e
+    (let* ((failed (not (and local-ok (m/ok-p o)))) (try (and failed (< (m/Graph-pg g) 0)))
+           (pg (if try (m/Graph-try-pg g) (m/Graph-pg g))) (gen (if try (m/Graph-try-gen g) (m/Graph-gen g)))
+           (n (pvec-len (m/Graph-records g))) (s (m/Outcome-session o)) (p (m/group-at s pg)))
+      (cond
+        ((< pg 0) o)
+        ((or (null p) (not (generation-live-p s pg gen))) (m/first-error o (m/fail o "ERR_DIST_GROUP_ABORTED")))
+        (t (let* ((used (m/Graph-used g)) (good (and local-ok (m/ok-p o) (used-live-p s (map-keys used) used)))
+                  (local (if good o (m/first-error o (m/fail o "ERR_DIST_GROUP_ABORTED"))))
+                  (x (exchange (m/clear-error o) pg p (if good 21 -1) (m/Graph-hash g) 0 n)))
+             (m/first-error local x))))))
+  ;; Consume a pending synthetic END once even when the communicator closed.
+  (def (join-pending d c !e :where (m/Comm c !e)) ((o (m/Outcome d c))) -> (m/Outcome d c) !e
+    (let* ((s (m/Outcome-session o)) (pending (m/Session-pending s))
+           (x (m/Outcome-with-session o (m/Session-with-pending s nil))))
+      (if (and pending (= (m/Session-poison s) 0) (m/Settings-reject-together (m/Session-settings s)))
+        (let* ((id (m/Pending-pg pending)) (p (m/group-at s id)))
+          (if (and p (generation-live-p s id (m/Pending-gen pending)))
+            (m/first-error x (exchange (m/clear-error x) id p -1 0 0 0)) x)) x)))
+  ;; Remove communicator ownership before abort, including when abort fails.
+  ;; Iterate by group ID, not unspecified map traversal order.
+  (def- (abort-next d c !e :where (m/Comm c !e))
+    ((o (m/Outcome d c)) (targets (map int int)) (id int)) -> (m/Outcome d c) !e
+    (if (= id 16) o
+      (let* ((s (m/Outcome-session o)) (p (m/group-at s id)))
+        (if (and p (has targets id) (= (m/Group-gen p) (get-or targets id -1)) (not (m/Group-aborted p)))
+          (let* ((comm (m/Group-comm p)) (dead (m/Group-with-comm (m/Group-with-aborted p t) 0))
+                 (x (m/set-group o id dead))
+                 (a (if (not (= comm 0)) (m/nc-release x 'comm-abort comm) x)))
+            (abort-next a targets (+ id 1)))
+          (abort-next o targets (+ id 1))))))
+  ;; A stuck capture and replay both converge on one ownership transition.
+  (def (abort-groups d c !e :where (m/Comm c !e))
+    ((o (m/Outcome d c)) (targets (map int int))) -> (m/Outcome d c) !e (abort-next o targets 0))
+  ;; After a stream fault no NCCL teardown can be trusted. Mark the captured
+  ;; groups aborted, as rt_dg_abort_state does, without a communicator call.
+  (def- (abort-state d c) ((o (m/Outcome d c)) (used (map int int)) (id int)) -> (m/Outcome d c)
+    (let ((p (m/group-at (m/Outcome-session o) id)))
+      (cond ((= id 16) o)
+            ((and p (has used id)) (abort-state (m/set-group o id (m/Group-with-aborted p t)) used (+ id 1)))
+            (t (abort-state o used (+ id 1))))))
+  ;; The verifier joins the abort set whenever a replay commits across groups.
+  (def- participants ((g m/Graph)) -> (map int int)
+    (let ((used (m/Graph-used g)))
+      (if (m/needs-commit g) (put used (m/Graph-pg g) (m/Graph-gen g)) used)))
+  ;; Host-only bounded drain status; 0 pending, 1 drained, -1 failed.
+  (def (drain d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (ms int)) -> (m/Outcome d c) !e
+    (let* ((o (m/require-live o)) (s (m/Outcome-session o)))
+      (cond
+        ((not (m/ok-p o)) o)
+        ((not (m/Session-draining s)) (m/Outcome-with-value o 0))
+        (t (let ((d (m/cu o 'drain-status (vec ms))))
+             (cond
+               ((or (not (m/ok-p d)) (< (m/Outcome-value d) 0))
+                (m/fail (m/Outcome-with-session d (m/poison (m/Outcome-session d) (m/Outcome-raw d))) "ERR_SESSION_POISONED"))
+               ((= (m/Outcome-value d) 0) (m/Outcome-with-value d 1))
+               (t (m/Outcome-with-value
+                    (m/Outcome-with-session d (m/Session-with-draining (m/Outcome-session d) nil)) 0))))))))
+  ;; Device work cannot race a bounded drain left by a previous request.
+  (def (check-drain d c !e :where (m/Driver d !e)) ((o (m/Outcome d c))) -> (m/Outcome d c) !e
+    (if (not (m/Session-draining (m/Outcome-session o))) (m/require-live o)
+      (let ((x (drain o 0)))
+        (if (and (m/ok-p x) (= (m/Outcome-value x) 1)) (m/fail x "ERR_DIST_DRAINING") x))))
+  ;; Set every device-side abort word before performing any NCCL abort.
+  (def- (raise-os d c !e :where (m/Comm c !e)) ((o (m/Outcome d c)) (targets (map int int)) (pg int))
+    -> (m/Outcome d c) !e
+    (if (= pg 16) o
+      (let ((p (m/group-at (m/Outcome-session o) pg)))
+        (if (and p (has targets pg) (not (= (m/Group-channel p) 0)))
+          (raise-os (m/nc-release o 'oneshot-abort (m/Group-channel p)) targets (+ pg 1))
+          (raise-os o targets (+ pg 1))))))
+  ;; Poll with a monotonic deadline after NCCL abort; never sync an un-aborted lane.
+  (def- (poll-drain d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (stream int) (start int)) -> (m/Outcome d c) !e
+    (let ((q (m/cu o 'stream-query (vec stream))))
+      (cond
+        ((not (m/ok-p q)) (m/poisoned q))
+        ((= (m/Outcome-raw q) 0) q)
+        (t (let ((now (m/cu q 'clock-ms (vec))))
+             (if (or (not (m/ok-p now)) (>= (- (m/Outcome-value now) start) 10000)) (m/poisoned now)
+               (poll-drain (m/cu now 'sleep-ns (vec 100000)) stream start)))))))
+  ;; A launch error is preserved unless draining reveals that the session is unsafe.
+  (def- (abort-replay d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (g m/Graph) (stream int) (drain-p bool) (raise-p bool)) -> (m/Outcome d c) (!de !ce)
+    (let* ((targets (participants g))
+           (p (if (and raise-p (or (> (m/Graph-os-count g) 0) (m/Graph-fin-barrier g))) (raise-os o targets 0) o))
+           (x (abort-groups p targets))
+           (s (m/Outcome-session x)) (cfg (m/Session-settings s)))
+      (cond
+        ((or (not drain-p) (not (= (m/Session-poison s) 0))) x)
+        ((m/Settings-async-drain cfg)
+         (let* ((a (m/cu (m/clear-error x) 'drain-start (vec stream 10000)))
+                (pending (and (m/ok-p a) (= (m/Outcome-value a) 1))))
+           (cond
+             (pending (m/first-error x (m/Outcome-with-session a (m/Session-with-draining (m/Outcome-session a) t))))
+             ((not (m/ok-p a)) (m/first-error x (m/poisoned a)))
+             (t (m/first-error x a)))))
+        ((m/Settings-poll cfg)
+         (let* ((a (m/cu (m/clear-error x) 'clock-ms (vec)))
+                (d (if (m/ok-p a) (poll-drain a stream (m/Outcome-value a)) (m/poisoned a))))
+           (m/first-error x d)))
+        (t (m/first-error x (m/sync-stream (m/clear-error x) stream))))))
+
+  ;; The span mask covers all sparse groups before the next visible pre mark.
+  (struct Watch (cur i64) (phase int) (clock int) (pre bool) (mask int) (since (map int int)) (progress (map int vec)))
+  ;; Read successive post marks once, restarting clocks on observed progress.
+  (def- (advance d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (marks (pvec m/Mark)) (w Watch) (now int)) -> (pair (m/Outcome d c) Watch) !e
+    (if (or (not (m/ok-p o)) (>= (Watch-cur w) (pvec-len marks))) (cons o w)
+      (let* ((mark (pvec-ref marks (Watch-cur w))) (ev (m/Mark-post mark))
+             (q (if (= ev 0) o (m/cu o 'event-query (vec ev))))
+             (mask (cond ((not (= ev 0)) 0) ((m/Mark-sparse mark) (m/mask-add (Watch-mask w) (m/Mark-pg mark)))
+                         (t (Watch-mask w)))))
+        (if (or (not (m/ok-p q)) (and (not (= ev 0)) (= (m/Outcome-raw q) 600))) (cons q w)
+          (advance q marks (make-Watch (+ (Watch-cur w) 1) now -1 nil mask (Watch-since w) (Watch-progress w)) now)))))
+  ;; Timeout honors a zero override, otherwise defaults an unset group to 5 s.
+  (def- timeout-of ((s m/Session) (p m/Group)) -> int
+    (let ((n (m/Settings-timeout (m/Session-settings s))))
+      (cond
+        ((>= n 0) n)
+        ((> (m/Group-timeout p) 0) (m/Group-timeout p))
+        (t 5000))))
+  ;; Poll each borrowed stream against one absolute deadline. The poll cap only
+  ;; matters for a stopped clock: 100000 sleeps already exceed the 5 s budget.
+  (def- (close-poll d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (ss (list int)) (start int) (ms int) (polls int)) -> (m/Outcome d c) !e
+    (if (null ss) o
+      (let ((q (m/cu o 'stream-query (vec (car ss)))))
+        (cond
+          ((not (m/ok-p q)) (m/poisoned q))
+          ((= (m/Outcome-raw q) 0) (close-poll q (cdr ss) start ms polls))
+          (t (let ((now (m/cu q 'clock-ms (vec))))
+               (cond
+                 ((not (m/ok-p now)) (m/poisoned now))
+                 ((or (>= polls 100000) (>= (- (m/Outcome-value now) start) ms)) (m/fail now "ERR_DIST_TIMEOUT"))
+                 (t (close-poll (m/cu now 'sleep-ns (vec 100000)) ss start ms (+ polls 1))))))))))
+  ;; Start one bounded pass over every borrowed stream.
+  (def- (close-pass d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (ms int)) -> (m/Outcome d c) !e
+    (let ((now (m/cu o 'clock-ms (vec))))
+      (if (m/ok-p now) (close-poll now (m/Session-streams (m/Outcome-session now)) (m/Outcome-value now) ms 0) (m/poisoned now))))
+  ;; C's teardown budget: the group timeout, never more than 5 s and never zero.
+  (def close-budget ((s m/Session) (p m/Group)) -> int
+    (let ((n (timeout-of s p))) (if (and (> n 0) (< n 5000)) n 5000)))
+  ;; Fence before close without an unbounded sync. A fault poisons; an expired
+  ;; budget is ERR_DIST_TIMEOUT, and the caller then aborts the communicator.
+  (def (close-drain d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (ms int)) -> (m/Outcome d c) !e
+    (let ((d (drain o ms)))
+      (cond ((not (m/ok-p d)) d)
+            ((= (m/Outcome-value d) 1) (m/fail d "ERR_DIST_TIMEOUT"))
+            (t (close-pass d ms)))))
+  ;; The abort should release stuck work. A stream still busy after a second
+  ;; bounded pass is unsafe to reuse. A pending async drain keeps its own gate.
+  (def (close-settle d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (ms int)) -> (m/Outcome d c) !e
+    (let ((s (m/Outcome-session o)))
+      (if (or (not (= (m/Session-poison s) 0)) (m/Session-draining s)) o
+        (let ((x (close-pass (m/clear-error o) ms)))
+          (m/promote (m/first-error o (if (m/ok-p x) x (m/poisoned x))))))))
+  ;; Watch the tightest positive group deadline in a sparse span.
+  (def- limit-of ((s m/Session) (mask int) (id int) (best int)) -> int
+    (if (= id 16) best
+      (let* ((p (m/group-at s id)) (n (if (and p (m/mask-has-p mask id)) (timeout-of s p) 0)))
+        (limit-of s mask (+ id 1) (if (and (> n 0) (or (= best 0) (< n best))) n best)))))
+  ;; C probes channel progress only for graphs that captured one-shot work.
+  (def- os-groups ((g m/Graph)) -> (map int int)
+    (if (or (> (m/Graph-os-count g) 0) (m/Graph-fin-barrier g)) (m/Graph-used g) (map)))
+  ;; NCCL async errors become decisive after a 1 s grace window, or on deadline.
+  (def- (async-sample d c !e :where (m/Comm c !e))
+    ((o (m/Outcome d c)) (w Watch) (mask int) (now int) (expired bool) (id int)) -> (pair (m/Outcome d c) Watch) !e
+    (if (or (= id 16) (not (m/ok-p o))) (cons o w)
+      (let* ((p (m/group-at (m/Outcome-session o) id))
+             (watch (and p (not (= (m/Group-comm p) 0)) (m/mask-has-p mask id)))
+             (x (if (and watch p) (m/nc o 'comm-async-error (vec (m/Group-comm p))) o))
+             (bad (and watch (m/ok-p x) (> (m/Outcome-value x) 0)))
+             (since (get-or (Watch-since w) id now))
+             (hist (if bad (put (Watch-since w) id since) (del (Watch-since w) id)))
+             (x (m/clear-error x)))
+        (if (and bad (or expired (>= (- now since) 1000))) (cons (m/fail x "ERR_DIST_NCCL") w)
+          (async-sample x (Watch-with-since w hist) mask now expired (+ id 1))))))
+  ;; One-shot channels expose entered/done counters and device errors independently
+  ;; of NCCL's async state. A stalled entered counter starts its own deadline.
+  (def- (os-sample d c !e :where (m/Comm c !e))
+    ((o (m/Outcome d c)) (w Watch) (used (map int int)) (now int) (complete bool) (id int))
+    -> (pair (m/Outcome d c) Watch) !e
+    (if (or (= id 16) (not (m/ok-p o))) (cons o w)
+      (let* ((s (m/Outcome-session o)) (p (m/group-at s id)))
+        (if (and p (has used id) (not (= (m/Group-channel p) 0)))
+          (let* ((x (m/nc o 'oneshot-progress (vec (m/Group-channel p)))) (d (m/Outcome-data x)))
+            (if (and (m/ok-p x) (vecp d) (= (len d) 3))
+              (let* ((en (at d 0)) (dn (at d 1)) (err (at d 2))
+                     (old (get-or (Watch-progress w) id (vec -1 0 0)))
+                     (since (if (or (<= en dn) (< (at old 0) 0) (not (= en (at old 1)))) now (at old 0)))
+                     (lim (timeout-of s p))
+                     (next (Watch-with-progress (if (= dn (at old 2)) w (Watch-with-phase w now))
+                            (put (Watch-progress w) id (vec (if (<= en dn) -1 since) en dn)))))
+                (if (or (> err 0) (and (not complete) (> en dn) (> lim 0) (>= (- now since) lim)))
+                  (cons (m/fail x "ERR_DIST_TIMEOUT") next)
+                  (os-sample x next used now complete (+ id 1))))
+              (cons (if (m/ok-p x) (m/fail x "ERR_INTERNAL") x) w)))
+          (os-sample o w used now complete (+ id 1))))))
+  ;; One pass of CUDA marks and NCCL health sampling at the current tick.
+  (def- (sample d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (g m/Graph) (w Watch) (now int)) -> (pair (m/Outcome d c) Watch) (!de !ce)
+    (let* ((marks (m/Graph-records g)) (a (advance o marks w now)) (o (car a)) (w (cdr a))
+           (os (os-sample o w (os-groups g) now nil 0)) (o (car os)) (w (cdr os))
+           (tail (>= (Watch-cur w) (pvec-len marks))) (s (m/Outcome-session o))
+           (lw (m/Settings-launch-wait (m/Session-settings s))) (lw (if (> lw 0) lw (m/Graph-sparse-lw g))))
+      (cond
+        ((not (m/ok-p o)) (cons o w))
+        ((and tail (or (<= lw 0) (= (m/Graph-tail-event g) 0))) (cons o w))
+        (t
+         (let* ((mark (pvec-ref marks (if tail (- (pvec-len marks) 1) (Watch-cur w))))
+                (e (if tail (m/Graph-tail-event g) (m/Mark-pre mark)))
+                (q (if (and (not (= e 0)) (or tail (not (Watch-pre w)))) (m/cu o 'event-query (vec e)) o))
+                (done (and (not (= e 0)) (= (m/Outcome-raw q) 0)))
+                (pre (or (Watch-pre w) (and (not tail) done)))
+                (clock (cond ((and pre (not (Watch-pre w))) now) ((>= (Watch-clock w) 0) (Watch-clock w))
+                             ((and (> lw 0) (>= (- now (Watch-phase w)) lw)) now) (t -1)))
+                (w (Watch-with-clock (Watch-with-pre w pre) clock))
+                (pg (m/Mark-pg mark))
+                (mask (cond (tail (m/Graph-tail-mask g)) (pre (m/group-bit pg)) (t (m/mask-add (Watch-mask w) pg))))
+                (limit (limit-of s mask 0 0))
+                (expired (and (>= clock 0) (> limit 0) (>= (- now clock) limit) (not (= e 0)))))
+           (cond
+             ((not (m/ok-p q)) (cons q w))
+             ((and tail done) (cons q w))
+             (t (let* ((poll (async-sample q w mask now expired 0)) (q (car poll)))
+                  (if (and (m/ok-p q) expired) (cons (m/fail q "ERR_DIST_TIMEOUT") (cdr poll)) poll)))))))))
+  ;; CUDA query fast path spins, then sleeps between the C cadence of 32 polls.
+  (def- (watch-loop d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (g m/Graph) (stream int) (w Watch) (it int)) -> (m/Outcome d c) (!de !ce)
+    (let ((q (m/cu o 'stream-query (vec stream))))
+      (cond
+        ((not (m/ok-p q)) (m/poisoned q))
+        ((= (m/Outcome-raw q) 0) (car (os-sample q w (os-groups g) (Watch-phase w) t 0)))
+        ((= (mod it 32) 31)
+         (let* ((now (m/cu q 'clock-ms (vec))) (step (sample now g w (m/Outcome-value now))))
+           (if (m/ok-p (car step)) (watch-loop (car step) g stream (cdr step) (+ it 1)) (car step))))
+        (t (watch-loop (if (> it 4096) (m/cu q 'sleep-ns (vec 20000)) q) g stream w (+ it 1))))))
+  ;; The adapter can omit query support, in which case C uses stream sync.
+  (def- (wait-replay d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (g m/Graph) (stream int)) -> (m/Outcome d c) (!de !ce)
+    (if (m/Settings-poll (m/Session-settings (m/Outcome-session o)))
+      (let* ((now (m/cu o 'clock-ms (vec))) (w (make-Watch 0 (m/Outcome-value now) -1 nil 0 (map) (map))))
+        (watch-loop now g stream w 0))
+      (let ((x (m/sync-stream o stream)))
+        (if (m/ok-p x) (car (os-sample x (make-Watch 0 0 -1 nil 0 (map) (map)) (os-groups g) 0 t 0)) x))))
+  ;; Legacy profiling uses non-external events outside capture. As in C, a
+  ;; nonsticky profiling failure only loses the timing. A sticky one still owes
+  ;; peers an abort, because they already hold a verified header.
+  (def- (profile-stop d c !e :where (m/Driver d !e)) ((o (m/Outcome d c)) (stream int) (event int)) -> (pair (m/Outcome d c) bool) !e
+    (if (= event 0) (cons o nil)
+      (let ((q (m/cu o 'event-record (vec event stream 0))))
+        (cons (if (= (m/Session-poison (m/Outcome-session q)) 0) (m/clear-error q) q) (m/ok-p q)))))
+  ;; Launch a chunk; a failing launch aborts before touching any stream again.
+  (def- (launches d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (g m/Graph) (s int) (first int) (i int) (end int) (repeat int) (stop int)) -> (pair (m/Outcome d c) bool) (!de !ce)
+    (if (= i end) (cons o nil)
+      (let ((x (m/cu o 'graph-launch (vec (m/Graph-exec g) s))))
+        (cond
+          ((not (m/ok-p x)) (cons (abort-replay x g s t (> i first)) nil))
+          ((= (+ 1 i) repeat)
+           (let* (((p (pair (m/Outcome d c) bool)) (profile-stop x s stop)) (y (car p)))
+             (if (m/ok-p y) p (cons (abort-replay y g s nil nil) nil))))
+          (t (launches x g s first (+ i 1) end repeat stop))))))
+  ;; Wait between launches unless a verified one-shot run can pipeline.
+  (def- (iterations d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (g m/Graph) (s int) (i int) (repeat int) (chunk int) (stop int) (timed bool)) -> (pair (m/Outcome d c) bool) (!de !ce)
+    (if (>= i repeat) (cons o timed)
+      (let* ((end (if (< repeat (+ i chunk)) repeat (+ i chunk))) ((p (pair (m/Outcome d c) bool)) (launches o g s i i end repeat stop)) (x (car p)))
+        (if (not (m/ok-p x)) p
+          (let ((w (wait-replay x g s)))
+            (cond ((m/ok-p w) (iterations w g s end repeat chunk stop (cdr p)))
+                  ((= (m/Session-poison (m/Outcome-session w)) 0) (cons (abort-replay w g s t t) nil))
+                  (t (cons (abort-state w (m/Graph-used g) 0) nil))))))))
+  ;; Run only after the verified exchange and commit again when policy requires it.
+  (def- (run-verified d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (g m/Graph) (repeat int) (profile bool)) -> (m/Outcome d c) (!de !ce)
+    (let* ((s (m/Outcome-session o)) (stream (m/Session-stream s)) (cfg (m/Session-settings s))
+           (marks (m/Graph-records g)) (n (pvec-len marks))
+           (want (and profile (m/handle-p (m/Settings-profile-start cfg)) (m/handle-p (m/Settings-profile-stop cfg))))
+           (rec (if want (m/cu o 'event-record (vec (m/Settings-profile-start cfg) stream 0)) o)) (timed (and want (m/ok-p rec)))
+           (begin (if (= (m/Session-poison (m/Outcome-session rec)) 0) (m/clear-error rec) (abort-replay rec g stream nil nil)))
+           (chunk (if (and (> repeat 1) (m/Settings-os-batch cfg) (not (m/Settings-os-marks cfg))
+                           (m/Graph-fin-barrier g) (not (m/needs-commit g)) (not (m/Graph-marked g)) (= (m/Graph-os-count g) n)) 32 1))
+           (stop (if timed (m/Settings-profile-stop cfg) 0))
+           ((result (pair (m/Outcome d c) bool)) (if (m/ok-p begin) (iterations begin g stream 0 repeat chunk stop nil) (cons begin nil))) (x (car result))
+           (pg (m/Graph-pg g)) (p (m/group-at (m/Outcome-session x) pg))
+           (commit (and (m/ok-p x) p (or (m/needs-commit g) (m/Graph-fin-commit g))))
+           (end (if (and commit p) (exchange x pg p 22 (m/Graph-hash g) repeat n) x)))
+      (cond
+        ((and commit (not (m/ok-p end))) (abort-replay end g stream nil nil))
+        ((not (m/ok-p end)) end)
+        (t (let* ((e (if (and (not (= stop 0)) (cdr result)) (m/cu end 'event-elapsed (vec (m/Settings-profile-start cfg) stop)) end))
+                  (e (if (= (m/Session-poison (m/Outcome-session e)) 0) (if (m/ok-p e) e (m/clear-error e)) e))
+                  (s (m/Outcome-session e)))
+             (m/Outcome-with-session e (m/Session-with-graph-colls
+               (m/Session-with-graph-runs s (+ (m/Session-graph-runs s) repeat)) (+ (m/Session-graph-colls s) (* repeat n)))))))))
+  ;; A failed local launch has unknown device state, so C poisons at once.
+  (def- (launch-local d c !e :where (m/Driver d !e))
+    ((o (m/Outcome d c)) (exec int) (stream int) (left int)) -> (m/Outcome d c) !e
+    (if (= left 0) o
+      (let ((x (m/cu o 'graph-launch (vec exec stream))))
+        (if (m/ok-p x) (launch-local x exec stream (- left 1)) (m/poisoned x)))))
+  ;; Distributed sync=0 and other local prechecks join poisoned; a stale V
+  ;; cannot exchange at all. Non-distributed replay never contacts NCCL.
+  (def (replay d c !de !ce :where (m/Driver d !de) (m/Comm c !ce))
+    ((o (m/Outcome d c)) (g m/Graph) (sync bool) (repeat int) (profile bool)) -> (m/Outcome d c) (!de !ce)
+    (let* ((o (check-drain o)) (s (m/Outcome-session o)) (pg (m/Graph-pg g)) (p (m/group-at s pg))
+           (n (pvec-len (m/Graph-records g))) (used (m/Graph-used g)) (stream (m/Session-stream s)))
+      (cond
+        ((not (m/ok-p o)) o)
+        ((or (m/Session-capture s) (not (m/handle-p (m/Graph-exec g)))) (m/fail o "ERR_INVALID_ARG"))
+        ((= n 0)
+         (cond
+           ((<= repeat 0) (m/fail o "ERR_INVALID_ARG"))
+           ((not (equal (m/Graph-error g) "")) (m/fail o "ERR_STALE_HANDLE"))
+           (t (let* ((idle (m/require-idle o (list stream) "ERR_INVALID_ARG"))
+                     (x (if (m/ok-p idle) (launch-local idle (m/Graph-exec g) stream repeat) idle)))
+                (if (and sync (m/ok-p x)) (m/sync-stream x stream) x)))))
+        ((m/Session-pending s) (m/fail o "ERR_CAPTURE_ABORTED"))
+        ((or (null p) (not (generation-live-p s pg (m/Graph-gen g)))) (m/fail o "ERR_DIST_GROUP_ABORTED"))
+        (t (let* ((local (cond ((or (<= repeat 0) (not sync) (> repeat 4096)) (m/fail o "ERR_INVALID_ARG"))
+                               ((not (equal (m/Graph-error g) "")) (m/fail o "ERR_STALE_HANDLE"))
+                               ((not (used-live-p s (map-keys used) used)) (m/fail o "ERR_DIST_GROUP_ABORTED"))
+                               (t (m/require-idle o (list stream) "ERR_INVALID_ARG"))))
+                  (r (if (< repeat 1) 1 repeat))
+                  (x (exchange (m/clear-error local) pg p (if (m/ok-p local) 20 -1) (m/Graph-hash g) r n)))
+             (cond ((not (m/ok-p local)) (m/first-error local x))
+                   ((not (m/ok-p x)) x)
+                   (t (run-verified x g r profile)))))))))

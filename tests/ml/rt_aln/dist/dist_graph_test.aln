@@ -1,0 +1,1221 @@
+#!/usr/bin/env alien-run
+;;; Oracle: ext/ml/rt_dist_graph.h (capture prologue, buffer enqueue, release,
+;;; end verification, wait, run and dispatch), ext/ml/rt_cuda_graph.h (native
+;;; lifecycle), ext/ml/rt_cuda_streams.h (side-stream ordering). Expected hashes
+;;; are FNV-1a of the C RtDgRec little-endian bytes and DistPreflight suffix.
+;;; No expected tape calls the implementation to generate its own expectations.
+
+(import dg_model :as m)
+(import dg_collective :as c)
+(import dg_replay :as r)
+(import dist_graph :as g)
+(import dg_wire :as w)
+
+;; A row binds one exact CUDA or NCCL call and its injected reply.
+(struct Row (domain sym) (op sym) (args vec) (reply m/Reply))
+;; Both effect adapters read the same oracle tape by the common call ordinal.
+(struct Tape (name str) (rows (vec Row)))
+;; Carry every executed check to the final count without a mutable counter.
+(struct Run (state m/Session) (checks i64))
+
+;; A failure is a named runtime assertion, never an ignored boolean.
+(def- ck ((name str) (pass bool)) -> i64
+  (if pass 1 (error (cat "dist_graph assertion: " name))))
+;; Fixture setup also fails at the exact invalid precondition.
+(def- (need a) ((x (? a)) (name str)) -> a
+  (if x x (error (cat "dist_graph assertion: fixture " name))))
+;; A native handle kind is disjoint from the others once bit 63 is dropped.
+(def- band ((x any) (lo int) (hi int)) -> bool
+  (and (integerp x) (m/between-p lo (cond ((< x 0) (+ x 9223372036854775808)) ((>= x 9223372036854775808) (- x 9223372036854775808)) (t x)) hi)))
+;; Validate handles independently of the tape comparison, including argument roles.
+(def- driver-kinds ((op sym) (xs vec)) -> bool
+  (cond
+    ((member op '(capture-begin capture-end capture-state capture-deps capture-update stream-sync stream-query drain-start))
+     (band (at xs 0) 100 199))
+    ((eq op 'event-record) (and (band (at xs 0) 200 399) (band (at xs 1) 100 199)))
+    ((eq op 'stream-wait-event) (and (band (at xs 0) 100 199) (band (at xs 1) 200 399)))
+    ((member op '(event-destroy event-query)) (band (at xs 0) 200 399))
+    ((eq op 'event-elapsed) (and (band (at xs 0) 200 399) (band (at xs 1) 200 399)))
+    ((member op '(graph-instantiate graph-destroy)) (band (at xs 0) 400 499))
+    ((eq op 'graph-launch) (and (band (at xs 0) 500 599) (band (at xs 1) 100 199)))
+    ((eq op 'exec-destroy) (band (at xs 0) 500 599))
+    ((eq op 'pack-copy) (and (band (at xs 0) 100 199) (m/pointer-p (at xs 1))))
+    ((eq op 'pack-free) (m/pointer-p (at xs 0)))
+    ((eq op 'slot-free) (m/handle-p (at xs 0)))
+    (t (not (null (member op '(ctx-sync capture-mode event-create slot-allocate pack-allocate clock-ms sleep-ns drain-status)))))))
+;; The Comm adapter can never consume a CUDA stream token as a communicator.
+(def- comm-kinds ((op sym) (xs vec)) -> bool
+  (cond
+    ((member op '(preflight comm-abort comm-destroy comm-async-error)) (band (at xs 0) 600 699))
+    ((member op '(allreduce allgather reducescatter broadcast))
+     (and (band (at xs 0) 600 699) (band (at xs 1) 100 199) (m/pointer-p (at xs 2)) (m/pointer-p (at xs 3))))
+    ((eq op 'oneshot) (and (band (at xs 0) 700 799) (band (at xs 1) 100 199)))
+    (t (and (not (null (member op '(transport oneshot-progress oneshot-abort)))) (band (at xs 0) 700 799)))))
+;; The combined tape rejects wrong order, extra calls, wrong handles and flags.
+(def- consume ((tape Tape) (i i64) (domain sym) (op sym) (xs vec)) -> (pair Tape m/Reply)
+  (let* ((rows (Tape-rows tape)) (name (Tape-name tape))
+         (where (cat name " call " (str i) " " (str domain) "/" (str op))))
+    (if (>= i (len rows)) (error (cat "dist_graph assertion: " where " unexpected " (str xs)))
+      (let ((row (at rows i)))
+        (if (and (eq domain (Row-domain row)) (eq op (Row-op row)) (equal xs (Row-args row))
+                 (if (eq domain 'cuda) (driver-kinds op xs) (comm-kinds op xs)))
+          (cons tape (Row-reply row))
+          (error (cat "dist_graph assertion: " where " got " (str xs) " expected "
+                      (str (Row-domain row)) "/" (str (Row-op row)) " " (str (Row-args row)))))))))
+;; Driver and NCCL use independent implementations with a single ordered oracle.
+(impl (m/Driver Tape)
+  (def driver-op ((tape Tape) (i i64) (op sym) (args vec)) -> (pair Tape m/Reply)
+    (consume tape i 'cuda op args)))
+(impl (m/Comm Tape)
+  (def comm-op ((tape Tape) (i i64) (op sym) (args vec)) -> (pair Tape m/Reply)
+    (consume tape i 'nccl op args)))
+
+;; Expected success/failure rows remain independent of the actual reply path.
+(def- dc ((op sym) (args vec) (rc int) (value int) (extra int) (data any)) -> Row
+  (make-Row 'cuda op args (m/make-Reply rc value extra data)))
+;; A CUDA success without result data.
+(def- cu ((op sym) (args vec)) -> Row (dc op args 0 0 0 nil))
+;; A CUDA success returning a token or other scalar.
+(def- cv ((op sym) (args vec) (value int)) -> Row (dc op args 0 value 0 nil))
+;; Explicitly distinguish NCCL from CUDA statuses in all rows.
+(def- nc ((op sym) (args vec) (rc int) (value int) (data any)) -> Row
+  (make-Row 'nccl op args (m/make-Reply rc value 0 data)))
+;; A preflight row pins the on-wire op, sequence, hash, dtype -1, and count.
+(def- pf ((comm int) (pg int) (op int) (seq int) (hash int) (n int)) -> Row
+  (nc 'preflight (vec comm pg op seq hash -1 n) 0 0 nil))
+;; Size the fixture vector once, then fill it in C call order.
+(def- row-vector ((rows (list Row)) (v (vec Row)) (i i64)) -> (vec Row)
+  (if (null rows) v (row-vector (cdr rows) (vec-set v i (car rows)) (+ i 1))))
+;; The C synchronization boundary requires an idle capture query for each stream.
+(def- idle-rows ((ss (list int))) -> (list Row)
+  (if (null ss) nil (cons (cv 'capture-state (vec (car ss)) 0) (idle-rows (cdr ss)))))
+;; Leading stream-sync rows form one fence: C drains them as a unit.
+(def- sync-run ((rows (list Row))) -> (list int)
+  (if (or (null rows) (not (eq (Row-op (car rows)) 'stream-sync))) nil
+    (cons (at (Row-args (car rows)) 0) (sync-run (cdr rows)))))
+;; Every fence must query all its streams first. A verified replay header (op 20)
+;; follows a query of the launch stream. Other rows are written out explicitly.
+(def- fenced ((rows (list Row)) (s m/Session) (in-run bool)) -> (list Row)
+  (if (null rows) nil
+    (let* ((row (car rows)) (op (Row-op row)) (sync (eq op 'stream-sync))
+           (ss (cond ((eq op 'ctx-sync) (m/Session-streams s)) ((and sync (not in-run)) (sync-run rows))
+                     ((and (eq op 'preflight) (= (at (Row-args row) 2) 20)) (list (m/Session-stream s))) (t nil))))
+      (append (idle-rows ss) (list row) (fenced (cdr rows) s sync)))))
+;; Requests cycle the session snapshot, not the adapter's previous tape cursor.
+(def- start ((run Run) (name str) (rows (list Row))) -> (m/Outcome Tape Tape)
+  (let* ((rows (fenced rows (Run-state run) nil))
+         ((v (vec Row)) (if (null rows) (vec) (row-vector rows (vec-make (len rows) (car rows)) 0)))
+         (tape (make-Tape name v)))
+    (m/request (Run-state run) tape tape)))
+;; Verify exact output and exhaust the whole combined tape before counting it.
+(def- verified ((run Run) (o (m/Outcome Tape Tape)) (code str) (value int) (raw int)) -> Run
+  (let* ((tape (m/Outcome-driver o)) (name (Tape-name tape)) (calls (m/Outcome-calls o))
+         (n (+ (ck (cat name " status got " (m/Outcome-code o) " instead of " code) (equal (m/Outcome-code o) code))
+               (ck (cat name " return value got " (str (m/Outcome-value o))) (or (< value 0) (= (m/Outcome-value o) value)))
+               (ck (cat name " raw status got " (str (m/Outcome-raw o))) (or (< raw 0) (= (m/Outcome-raw o) raw)))
+               (ck (cat name " missing tape calls after " (str calls)) (= calls (len (Tape-rows tape)))))))
+    (make-Run (m/Outcome-session o) (+ (Run-checks run) n calls))))
+;; Wire cases all use the normal public entry; nil is never accepted as success.
+(def- rpc ((run Run) (verb str) (args (vec str)) (name str) (rows (list Row)) (code str) (value int) (raw int)) -> Run
+  (verified run (need (w/dispatch (start run name rows) verb args) name) code value raw))
+;; Add a counted assertion over the session returned by the real core.
+(def- check-state ((run Run) (name str) (pass bool)) -> Run
+  (Run-with-checks run (+ (Run-checks run) (ck name pass))))
+;; Configure identical peers and optional native probes without any test FFI.
+(def- base ((cfg m/Settings) (channel int)) -> Run
+  (let* ((s (need (m/session-new cfg 101) "session"))
+         (s (need (g/attach-group s 0 601 (map 0 t 1 t 2 t 3 t) t 50 channel) "group 0")))
+    (make-Run s 0)))
+;; Most error cases do not have optional mark relaxation or dependency queries.
+(def- bare () -> m/Settings (m/Settings-with-mode (m/Settings-with-deps (m/default-settings) nil) nil))
+;; Successful multi-stream begin verifies the single CUDA capture ID.
+(def- begin ((run Run) (args (vec str)) (name str)) -> Run
+  (rpc run "CGRAPH_BEGIN" args name (list (cu 'stream-sync (vec 101)) (cu 'capture-begin (vec 101 1))) "" 0 0))
+;; The recorded event bit for each collective comes directly from rt_dg_mark.
+(def- marks ((pre int) (post int) (stream int) (body Row) (relaxed bool)) -> (list Row)
+  (append (if relaxed (list (cv 'capture-mode (vec 2) 1)) nil)
+    (list (cv 'event-create (vec 2) pre) (cv 'event-create (vec 2) post))
+    (if relaxed (list (cv 'capture-mode (vec 1) 2)) nil)
+    (list (cu 'event-record (vec pre stream 1)) body (cu 'event-record (vec post stream 1)))
+    (if relaxed (list (dc 'capture-deps (vec stream) 0 0 0 (vec 901))) nil)))
+;; Normal END instantiates with flags 0 and destroys the transient graph first.
+(def- normal-end ((preflight Row)) -> (list Row)
+  (list (cv 'capture-end (vec 101) 401) (cv 'graph-instantiate (vec 401 0) 501)
+        (cu 'graph-destroy (vec 401)) preflight))
+;; Single-rank graph tests also exercise request negotiation when configured.
+(def- add-slot ((run Run) (h int) (ptr int) (dt int) (n int) (cuda bool)) -> Run
+  (Run-with-state run (need (g/bind-slot (Run-state run) h ptr dt n cuda) "slot")))
+;; Close fences by bounded queries, never a potentially unbounded context sync.
+(def- query-rows ((ss (list int))) -> (list Row)
+  (if (null ss) nil (cons (cu 'stream-query (vec (car ss))) (query-rows (cdr ss)))))
+;; The shared deadline precedes queries for every borrowed stream.
+(def- close-rows ((ss (list int))) -> (list Row)
+  (append (idle-rows ss) (list (cv 'clock-ms (vec) 100)) (query-rows ss)))
+;; Existing explicit outputs and ARM64 high-bit pointers through all four ops.
+(def- happy-capture () -> Run
+  (let* ((b (base (m/Settings-with-deps (m/default-settings) t) 0))
+         (b (add-slot (add-slot (add-slot (add-slot b 10 -9223372036854775808 0 8 t)
+                    11 4096 0 8 t) 12 8192 0 32 t) 13 12288 0 2 t))
+         (b (Run-with-state b (need (g/adopt-stream (Run-state b) 102) "side stream")))
+         (b (rpc b "CGRAPH_BEGIN" (vec "0") "begin-thread-local-fences"
+              (list (cu 'stream-sync (vec 101)) (cu 'stream-sync (vec 102)) (cu 'capture-begin (vec 101 1))
+                    (dc 'capture-state (vec 101) 0 1 77 nil)) "" 0 0))
+         (x (g/capture-fork (start b "fork-internal-flag" (list (cv 'capture-mode (vec 2) 1) (cv 'event-create (vec 2) 201) (cv 'capture-mode (vec 1) 2)
+                  (cu 'event-record (vec 201 101 0)) (cu 'stream-wait-event (vec 102 201 0)))) 102))
+         (b (verified b x "" -1 0))
+         (x (g/select-stream (start b "reject-wrong-capture-ID" (list (dc 'capture-state (vec 102) 0 1 78 nil))) 102))
+         (b (verified b x "ERR_INVALID_ARG" -1 0))
+         (x (g/select-stream (start b "select-matching-capture-ID" (list (dc 'capture-state (vec 102) 0 1 77 nil))) 102))
+         (b (verified b x "" -1 0))
+         (x (c/capture-ptr (start b "external-mean-high-bit"
+               (marks 202 203 102 (nc 'allreduce (vec 601 102 -9223372036854775808 4096 8 7 4) 0 0 nil) t))
+              0 1 -7 1 -9223372036854775808 4096 8 0))
+         (b (verified b x "" -1 0))
+         (b (rpc b "DIST_ALLGATHER" (vec "0" "4" "10" "12") "allgather-send-count"
+              (marks 204 205 102 (nc 'allgather (vec 601 102 -9223372036854775808 8192 8 7 0) 0 0 nil) t) "" 12 0))
+         (b (rpc b "DIST_REDUCESCATTER" (vec "0" "5" "max" "10" "13") "reducescatter-shard-count"
+              (marks 206 207 102 (nc 'reducescatter (vec 601 102 -9223372036854775808 12288 2 7 2) 0 0 nil) t) "" 13 0))
+         (b (rpc b "DIST_BROADCAST" (vec "0" "6" "1" "10" "11") "broadcast-rank"
+              (marks 208 209 102 (nc 'broadcast (vec 601 102 -9223372036854775808 4096 8 7 1) 0 0 nil) t) "" 11 0))
+         (x (g/capture-join (start b "join-internal-flag-origin"
+               (list (cv 'capture-mode (vec 2) 1) (cv 'event-create (vec 2) 210) (cv 'capture-mode (vec 1) 2)
+                     (cu 'event-record (vec 210 102 0))
+                     (cu 'stream-wait-event (vec 101 210 0)))) 102))
+         (b (verified b x "" -1 0)))
+    (rpc b "CGRAPH_END" (vec) "end-instantiates-then-verifies"
+         (normal-end (pf 601 0 21 0 2285065386184624790 4)) "" 1 0)))
+;; A short ordered destruction fixture; each row is checked independently.
+(def- event-disposal ((evts (list int))) -> (list Row)
+  (if (null evts) nil (cons (cu 'event-destroy (vec (car evts))) (event-disposal (cdr evts)))))
+;; The verified replay carries both the exact repeat hash and the commit op.
+(def- happy () -> i64
+  (let* ((b (happy-capture))
+         (b (rpc b "CGRAPH_RUN" (vec "1" "0") "sync-zero-joins-poisoned"
+              (list (pf 601 0 -1 1 4517380793152214199 4)) "ERR_INVALID_ARG" -1 0))
+         (b (rpc b "CGRAPH_RUN" (vec "1" "1" "0") "zero-repeat-joins-poisoned"
+              (list (pf 601 0 -1 1 4517380793152214199 4)) "ERR_INVALID_ARG" -1 0))
+         (b (rpc b "CGRAPH_RUN" (vec "1" "1" "4097") "repeat-limit-joins-poisoned"
+              (list (pf 601 0 -1 1 7604676793391736583 4)) "ERR_INVALID_ARG" -1 0))
+         (b (rpc b "CGRAPH_RUN_MANY" (vec "1" "1" "2") "verified-replay-repeat-and-commit"
+              (list (pf 601 0 20 1 7043806609104221780 4)
+                    (cu 'graph-launch (vec 501 101)) (cu 'stream-sync (vec 101))
+                    (cu 'graph-launch (vec 501 101)) (cu 'stream-sync (vec 101))
+                    (pf 601 0 22 2 7043806609104221780 4)) "" -1 0))
+         (b (check-state b "replay-counters" (and (= 2 (m/Session-graph-runs (Run-state b))) (= 8 (m/Session-graph-colls (Run-state b))))))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "exec-before-ordered-event-free"
+              (append (list (cu 'stream-sync (vec 101)) (cu 'stream-sync (vec 102)) (cu 'exec-destroy (vec 501)))
+                (event-disposal '(201 202 203 204 205 206 207 208 209 210))) "" -1 0))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "unlisted-free-retry" nil "ERR_INVALID_ARG" 0 0))
+         (b (rpc b "DIST_DESTROY" (vec "0") "normal-close-sync-destroy"
+              (append (close-rows '(101 102)) (list (nc 'comm-destroy (vec 601) 0 0 nil))) "" 0 0)))
+    (Run-checks b)))
+
+;; Errors in prologue/metadata never reach event creation or slot allocation.
+(def- validation () -> i64
+  (let* ((b (base (bare) 0))
+         (b (rpc b "CGRAPH_BEGIN" (vec "-1") "begin-negative-declaration-parse" nil "ERR_PARSE" 0 0))
+         (b (rpc b "CGRAPH_BEGIN" (vec "16") "declared-group-before-driver" nil "ERR_INVALID_ARG" 0 0))
+         (b (rpc b "CGRAPH_BEGIN" (vec "1" "2") "begin-arity" nil "ERR_PARSE" 0 0))
+         (b (rpc b "CGRAPH_END" (vec "1") "end-arity" nil "ERR_PARSE" 0 0))
+         (b (rpc b "CGRAPH_RUN" (vec "2" "2") "run-sync-parse" nil "ERR_PARSE" 0 0))
+         (b (rpc b "CGRAPH_FREE" (vec) "free-arity" nil "ERR_PARSE" 0 0))
+         (b (rpc b "DIST_GRAPH_ENABLE" (vec "99" "2") "enable-flag-before-group" nil "ERR_PARSE" 0 0))
+         (b (rpc b "DIST_GRAPH_MARKS" (vec "99" "65537") "marks-cap-before-group" nil "ERR_PARSE" 0 0))
+         (b (rpc b "DIST_GRAPH_MARKS" (vec "0" "65536") "marks-cap-inclusive" nil "" 1 0))
+         (b (rpc b "DIST_GRAPH_MARKS" (vec "0" "0") "marks-lower-bound" nil "ERR_PARSE" 0 0))
+         (b (rpc b "DIST_GRAPH_DRAIN" (vec "-1") "drain-negative-parse" nil "ERR_PARSE" 0 0))
+         (b (rpc b "DIST_GRAPH_DRAIN" (vec "2147483648") "drain-i32-overflow" nil "ERR_PARSE" 0 0))
+         (b (begin b (vec) "implicit-begin"))
+         (b (add-slot (add-slot b 10 4096 0 7 t) 11 4096 6 8 t))
+         (b (Run-with-state b (m/Session-with-slots (Run-state b)
+              (put (m/Session-slots (Run-state b)) 12 (m/make-Slot 8192 0 9223372036854775807 t)))))
+         (x (c/capture-slot (start b "bad-op-before-stale-slot" nil) 0 1 0 -1 99 0))
+         (b (verified b x "ERR_INVALID_ARG" 0 0))
+         (x (c/capture-slot (start b "broadcast-root-before-stale-slot" nil) 0 4 0 4 99 0))
+         (b (verified b x "ERR_INVALID_ARG" 0 0))
+         (x (c/capture-slot (start b "bad-group-before-stale-slot" nil) 6 2 0 0 99 0))
+         (b (verified b x "ERR_INVALID_ARG" 0 0))
+         (x (c/capture-slot (start b "stale-input" nil) 0 2 0 0 99 0))
+         (b (verified b x "ERR_STALE_HANDLE" 0 0))
+         (x (c/capture-slot (start b "uneven-scatter-before-output" nil) 0 3 0 0 10 99))
+         (b (verified b x "ERR_INVALID_ARG" 0 0))
+         (x (c/capture-slot (start b "gather-overflow-before-output" nil) 0 2 0 0 12 99))
+         (b (verified b x "ERR_INVALID_ARG" 0 0))
+         (x (c/capture-slot (start b "unsupported-bool-dtype" nil) 0 1 0 0 11 99))
+         (b (verified b x "ERR_INVALID_ARG" 0 0))
+         (x (c/capture-ptr (start b "raw-extent-overflow" nil) 0 1 0 0 4096 8192 9223372036854775807 0))
+         (b (verified b x "ERR_INVALID_ARG" 0 0))
+         (x (c/capture-ptr (start b "raw-negative-numel" nil) 0 1 0 0 4096 8192 -1 0))
+         (b (verified b x "ERR_INVALID_ARG" 0 0))
+         (x (c/capture-ptr (start b "raw-null-even-if-empty" nil) 0 2 0 0 0 8192 0 0))
+         (b (verified b x "ERR_INVALID_ARG" 0 0)))
+    (+ (Run-checks b)
+       (ck "handle-zero-invalid" (not (m/handle-p 0)))
+       (ck "handle-high-exclusive" (not (m/slot-handle-p 1152921504606846976)))
+       (ck "handle-largest-valid" (m/slot-handle-p 1152921504606846975))
+       (ck "pointer-full-unsigned" (m/pointer-p 18446744073709551615))
+       (ck "pointer-sign-bound" (not (m/pointer-p -9223372036854775809)))
+       (ck "pointer-unsigned-bound" (not (m/pointer-p 18446744073709551616))))))
+
+;; The pinned containment leaf accepts equality, not an undeclared rank set.
+(def- pinned-containment () -> i64
+  (let* ((b (base (bare) 0))
+         (s (need (g/attach-group (Run-state b) 1 602 (map 0 t 1 t) t 50 0) "pinned group 1"))
+         (b (begin (Run-with-state b s) (vec "0") "begin-pinned-verifier"))
+         (x (c/capture-allreduce-ptr (start b "pinned-C-does-not-admit-other-group-ID" nil) 1 1 0 4096 8192 1 0)))
+    (Run-checks (verified b x "ERR_INVALID_ARG" 0 0))))
+;; With global rank identities enabled, exercise the coordinator's observable
+;; multi-group abort/commit semantics, also tested by the native C fixture.
+(def- subgraph () -> Run
+  (let* ((b (base (m/Settings-with-subgroups (bare) t) 0))
+         (s (need (g/attach-group (Run-state b) 1 602 (map 0 t 1 t) t 50 0) "group 1"))
+         (s (need (g/attach-group s 2 603 (map 2 t 3 t) t 50 0) "group 2"))
+         (b (begin (Run-with-state b s) (vec "0") "begin-verifier"))
+         (x (c/capture-ptr (start b "capture-subgroup-1"
+               (marks 201 202 101 (nc 'allreduce (vec 602 101 4096 8192 1 7 0) 0 0 nil) nil)) 1 1 1 0 4096 8192 1 0))
+         (b (verified b x "" 0 0))
+         (x (c/capture-ptr (start b "capture-subgroup-2"
+               (marks 203 204 101 (nc 'allreduce (vec 603 101 4096 8192 1 7 0) 0 0 nil) nil)) 2 1 2 0 4096 8192 1 0))
+         (b (verified b x "" 0 0)))
+    (rpc b "CGRAPH_END" (vec) "verify-subgroups-only-on-V"
+         (normal-end (pf 601 0 21 0 4392579838715363267 2)) "" 1 0)))
+;; A launch failure must abort verifier and all captured groups before drain.
+(def- abort-rows () -> (list Row)
+  (list (nc 'comm-abort (vec 601) 0 0 nil) (nc 'comm-abort (vec 602) 0 0 nil) (nc 'comm-abort (vec 603) 0 0 nil)))
+;; Test first error, terminal CUDA codes, group generation invalidation and retry.
+(def- multigroup () -> i64
+  (let* ((b (subgraph))
+         (x (rpc b "CGRAPH_RUN" (vec "1") "abort-all-before-sync"
+              (append (list (pf 601 0 20 1 2160264431747773858 2) (dc 'graph-launch (vec 501 101) 1 0 0 nil))
+                (abort-rows) (list (cu 'stream-sync (vec 101)))) "ERR_CUDA" 0 1))
+         (x (rpc x "DIST_DESTROY" (vec "1") "never-destroy-aborted-comm" (idle-rows '(101)) "" 0 0))
+         (x (rpc x "DIST_DESTROY" (vec "1") "closed-group-not-active" (idle-rows '(101)) "ERR_INVALID_ARG" 0 0))
+         (x (rpc x "CGRAPH_RUN" (vec "1") "aborted-verifier-no-exchange" nil "ERR_DIST_GROUP_ABORTED" 0 0))
+         (y (rpc x "CGRAPH_FREE" (vec "1") "failed-exec-destroy-first-error"
+              (list (cu 'stream-sync (vec 101)) (dc 'exec-destroy (vec 501) 6 0 0 nil)) "ERR_CUDA" 0 6))
+         (y (check-state y "failed-exec-retains-all-dependencies" (let ((q (need (m/graph-at (Run-state y) 1) "survivor")))
+                (and (= (m/Graph-exec q) 501) (= (len (m/Graph-events q)) 4)))))
+         (y (rpc y "CGRAPH_FREE" (vec "1") "retry-exec-then-event-survivors"
+              (list (cu 'stream-sync (vec 101)) (cu 'exec-destroy (vec 501))
+                    (dc 'event-destroy (vec 201) 10 0 0 nil)) "ERR_CUDA" 0 10))
+         (y (rpc y "CGRAPH_FREE" (vec "1") "retry-events-without-double-free-exec"
+              (cons (cu 'stream-sync (vec 101)) (event-disposal '(201 202 203 204))) "" 0 0))
+         (y (rpc y "CGRAPH_FREE" (vec "1") "fully-freed-graph-unlisted" nil "ERR_INVALID_ARG" 0 0))
+         (z (rpc b "DIST_DESTROY" (vec "1") "close-subgroup-generation"
+              (append (close-rows '(101)) (list (nc 'comm-destroy (vec 602) 0 0 nil))) "" 0 0))
+         (s (need (g/attach-group (Run-state z) 1 604 (map 0 t 1 t) t 50 0) "reopen subgroup"))
+         (z (rpc (Run-with-state z s) "CGRAPH_RUN" (vec "1") "replaced-subgroup-joins-poisoned"
+              (list (pf 601 0 -1 1 2160264431747773858 2)) "ERR_DIST_GROUP_ABORTED" 0 0))
+         (k (rpc b "CGRAPH_RUN" (vec "1") "sticky-702-no-CUDA-after-launch"
+              (append (list (pf 601 0 20 1 2160264431747773858 2) (dc 'graph-launch (vec 501 101) 702 0 0 nil))
+                (abort-rows)) "ERR_SESSION_POISONED" 0 702))
+         (k (rpc k "CGRAPH_FREE" (vec "1") "poison-refuses-free-with-zero-calls" nil "ERR_SESSION_POISONED" 0 702)))
+    (+ (Run-checks y) (- (Run-checks z) (Run-checks b)) (- (Run-checks k) (Run-checks b)))))
+
+;; Failed NCCL enqueue creates no post mark and never enters CUDA's sticky set.
+(def- capture-failure ((rc int)) -> i64
+  (let* ((b (begin (base (bare) 0) (vec) "begin-before-NCCL-failure"))
+         (b (add-slot (add-slot b 10 4096 0 8 t) 11 8192 0 8 t))
+         (b (rpc b "DIST_ALLREDUCE" (vec "0" "1" "sum" "10" "11") "NCCL-failure-preserves-status-and-aborts-capture"
+              (list (cv 'event-create (vec 2) 201) (cv 'event-create (vec 2) 202) (cu 'event-record (vec 201 101 1))
+                    (nc 'allreduce (vec 601 101 4096 8192 8 7 0) rc 0 nil)
+                    (dc 'capture-end (vec 101) 901 0 0 nil)
+                    (dc 'event-destroy (vec 201) 6 0 0 nil)) "ERR_DIST_NCCL" 0 rc))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "failed-abort-events-survive-for-retry"
+              (cons (cu 'stream-sync (vec 101)) (event-disposal '(201 202))) "" 0 0))
+         (b (check-state b "NCCL-status-never-sticky" (= (m/Session-poison (Run-state b)) 0)))
+         (b (rpc b "DIST_ALLREDUCE" (vec "0" "1" "sum" "10" "11") "pending-rejects-collective" nil "ERR_CAPTURE_ABORTED" 0 0))
+         (b (rpc b "CGRAPH_END" (vec) "pending-rejected-end-exactly-once" (list (pf 601 0 -1 0 0 0)) "ERR_INVALID_ARG" 0 0))
+         (b (rpc b "CGRAPH_END" (vec) "pending-end-is-consumed" nil "ERR_INVALID_ARG" 0 0)))
+    (Run-checks b)))
+;; Partial event-pair allocation is rolled back before entering the end path.
+(def- partial () -> i64
+  (let* ((b (begin (base (bare) 0) (vec "0") "declared-before-allocation-failure"))
+         (x (c/capture-ptr (start b "partial-mark-factory-unlists-first"
+               (list (cv 'event-create (vec 2) 201) (dc 'event-create (vec 2) 2 0 0 nil) (cu 'event-destroy (vec 201))))
+              0 1 1 0 4096 8192 1 0))
+         (b (verified b x "ERR_OOM" 0 2))
+         (b (rpc b "CGRAPH_END" (vec) "partial-instantiation-destroys-raw-first"
+              (list (cv 'capture-end (vec 101) 401) (dc 'graph-instantiate (vec 401 0) 2 501 0 nil)
+                    (cu 'graph-destroy (vec 401)) (cu 'exec-destroy (vec 501))) "ERR_CUDA" 0 2))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "partial-instantiation-stays-unlisted" nil "ERR_INVALID_ARG" 0 0)))
+    (Run-checks b)))
+
+;; Sparse capture uses the C anchor dependency detach/record/rejoin order.
+(def- sparse () -> i64
+  (let* ((b (base (m/Settings-with-poll (m/Settings-with-launch-wait (m/Settings-with-mode (m/Settings-with-deps (m/default-settings) t) nil) 15) t) 0))
+         (b (rpc b "DIST_GRAPH_MARKS" (vec "0" "3") "marks-launch-wait-keeps-stride" nil "" 3 0))
+         (b (rpc b "CGRAPH_BEGIN" (vec) "sparse-begin"
+              (list (cu 'stream-sync (vec 101)) (cu 'capture-begin (vec 101 1)) (dc 'capture-state (vec 101) 0 1 77 nil)) "" 0 0))
+         (x (c/capture-ptr (start b "stride-skips-first-marks"
+               (list (nc 'allreduce (vec 601 101 4096 8192 1 7 0) 0 0 nil) (dc 'capture-deps (vec 101) 0 0 0 (vec 901))))
+              0 1 1 0 4096 8192 1 0))
+         (b (verified b x "" 0 0))
+         (b (rpc b "CGRAPH_END" (vec) "sparse-anchor-ext-record-rejoin"
+              (append (list (cv 'event-create (vec 2) 201) (dc 'capture-deps (vec 101) 0 0 0 (vec 902 903))
+                    (cu 'capture-update (vec 101 (vec 901) 1)) (cu 'event-record (vec 201 101 1))
+                    (dc 'capture-deps (vec 101) 0 0 0 (vec 904)) (cu 'capture-update (vec 101 (vec 902 903 904) 1)))
+                    (normal-end (pf 601 0 21 0 631533580900140216 1))) "" 1 0))
+         (g (need (m/graph-at (Run-state b) 1) "sparse graph"))
+         (tick (list (dc 'event-query (vec 201) 600 0 0 nil) (nc 'comm-async-error (vec 601) 0 0 nil)))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "L1-sparse-tail-must-expire"
+              (append (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101)) (cv 'clock-ms (vec) 100))
+                (spins 32 nil) (list (cv 'clock-ms (vec) 110)) tick
+                (spins 32 nil) (list (cv 'clock-ms (vec) 125)) tick
+                (spins 32 nil) (list (cv 'clock-ms (vec) 175)) tick
+                (list (nc 'comm-abort (vec 601) 0 0 nil) (cv 'clock-ms (vec) 176) (cu 'stream-query (vec 101)))) "ERR_DIST_TIMEOUT" -1 0)))
+    (+ (Run-checks b) (ck "sparse-tail-retains-launch-wait" (= 15 (m/Graph-sparse-lw g))))))
+;; Fused capture folds padded sizes and retains the staging block until FREE.
+(def- packed () -> i64
+  (let* ((b (add-slot (add-slot (base (bare) 0) 10 4096 0 8 t) 11 8192 0 4 t))
+         (b (begin b (vec "0") "packed-begin"))
+         (descs (list (vec 4096 4096 32 0) (vec 8192 8192 16 32)))
+         (b (rpc b "DIST_ALLREDUCE_MULTI" (vec "0" "9" "mean" "2" "10,11") "packed-allocate-mark-pack-reduce-unpack"
+              (list (cv 'pack-allocate (vec 48) 16384) (cv 'event-create (vec 2) 201) (cv 'event-create (vec 2) 202)
+                    (cu 'event-record (vec 201 101 1)) (cu 'pack-copy (vec 101 16384 descs 0))
+                    (nc 'allreduce (vec 601 101 16384 16384 12 7 4) 0 0 nil)
+                    (cu 'pack-copy (vec 101 16384 descs 1)) (cu 'event-record (vec 202 101 1))) "" 0 0))
+         (b (rpc b "CGRAPH_END" (vec) "packed-record-hashes-size-vector"
+              (normal-end (pf 601 0 21 0 7734497751205413554 1)) "" 1 0))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "staging-freed-after-exec-and-marks"
+              (list (cu 'stream-sync (vec 101)) (cu 'exec-destroy (vec 501)) (cu 'event-destroy (vec 201))
+                    (cu 'event-destroy (vec 202)) (cu 'pack-free (vec 16384))) "" 0 0)))
+    (Run-checks b)))
+;; A reported 904 triggers capture-state cleanup on the origin and each side.
+(def- unjoined () -> i64
+  (let* ((b (base (bare) 0))
+         (b (Run-with-state b (need (g/adopt-stream (Run-state b) 102) "unjoined side")))
+         (b (rpc b "CGRAPH_BEGIN" (vec "0") "begin-unjoined-recovery"
+              (list (cu 'stream-sync (vec 101)) (cu 'stream-sync (vec 102)) (cu 'capture-begin (vec 101 1))) "" 0 0))
+         (b (rpc b "CGRAPH_END" (vec) "904-cleans-side-before-releasing-origin"
+              (list (dc 'capture-end (vec 101) 904 401 0 nil) (cv 'capture-state (vec 101) 0)
+                    (cv 'capture-state (vec 102) 2) (dc 'capture-end (vec 102) 901 402 0 nil)
+                    (cu 'graph-destroy (vec 402)) (cv 'capture-state (vec 102) 0) (cv 'capture-state (vec 101) 0)
+                    (cu 'graph-destroy (vec 401)) (pf 601 0 -1 0 0 0)) "ERR_CUDA" 0 904))
+         (b (check-state b "cleared-unjoined-capture-does-not-poison" (= (m/Session-poison (Run-state b)) 0)))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "unjoined-no-instantiation-or-free" nil "ERR_INVALID_ARG" 0 0)))
+    (Run-checks b)))
+;; A failed auto-output enqueue rolls back the returned handle before END.
+(def- slot-allocation () -> i64
+  (let* ((b (begin (add-slot (base (bare) 0) 10 4096 0 8 t) (vec) "start-output-allocation"))
+         (b (rpc b "DIST_ALLREDUCE" (vec "0" "1" "sum" "10") "allocation-NCCL-failure-unlists-slot"
+              (list (dc 'slot-allocate (vec 0 8) 0 11 0 (m/make-Slot 8192 0 8 t))
+                    (cv 'event-create (vec 2) 201) (cv 'event-create (vec 2) 202) (cu 'event-record (vec 201 101 1))
+                    (nc 'allreduce (vec 601 101 4096 8192 8 7 0) 4 0 nil) (cu 'slot-free (vec 11))
+                    (dc 'capture-end (vec 101) 901 0 0 nil) (cu 'event-destroy (vec 201)) (cu 'event-destroy (vec 202)))
+              "ERR_DIST_NCCL" 0 4))
+         (b (check-state b "failed-output-handle-is-stale" (not (has (m/Session-slots (Run-state b)) 11)))))
+    (Run-checks b)))
+;; CUDA returns NOT_READY for 31 fast spins and the sample on the 32nd poll.
+(def- spins ((left i64) (acc (list Row))) -> (list Row)
+  (if (= left 0) acc (spins (- left 1) (cons (dc 'stream-query (vec 101) 600 0 0 nil) acc))))
+;; A mark progresses from pre to overdue post; CUDA draining follows NCCL abort.
+(def- timeout-replay () -> i64
+  (let* ((b (begin (base (m/Settings-with-poll (bare) t) 0) (vec) "begin-timeout"))
+         (x (c/capture-allreduce-ptr (start b "capture-timeout-pair"
+               (marks 201 202 101 (nc 'allreduce (vec 601 101 4096 8192 1 7 0) 0 0 nil) nil)) 0 1 0 4096 8192 1 0))
+         (b (verified b x "" 0 0))
+         (b (rpc b "CGRAPH_END" (vec) "verify-timeout-graph" (normal-end (pf 601 0 21 0 631533580900140216 1)) "" 1 0))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "poll-pre-mark-timeout-abort-before-drain"
+              (append (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101)) (cv 'clock-ms (vec) 100))
+                (spins 32 nil)
+                (list (cv 'clock-ms (vec) 110) (dc 'event-query (vec 202) 600 0 0 nil) (cu 'event-query (vec 201))
+                      (nc 'comm-async-error (vec 601) 0 0 nil))
+                (spins 32 nil)
+                (list (cv 'clock-ms (vec) 160) (dc 'event-query (vec 202) 600 0 0 nil) (nc 'comm-async-error (vec 601) 0 0 nil)
+                      (nc 'comm-abort (vec 601) 0 0 nil) (cv 'clock-ms (vec) 161) (cu 'stream-query (vec 101))))
+              "ERR_DIST_TIMEOUT" 0 0))
+         (b (check-state b "successful-abort-drain-keeps-session-live" (= 0 (m/Session-poison (Run-state b))))))
+    (Run-checks b)))
+;; Pure one-shot capture folds the tiling cap and ends with a device barrier.
+(def- oneshot () -> i64
+  (let* ((b (begin (base (m/Settings-with-ts-cap (bare) 32) 701) (vec "0") "begin-one-shot"))
+         (x (c/capture-allreduce-ptr (start b "two-shot-extent-and-unmarked-enqueue"
+               (list (nc 'transport (vec 701 4 0 0 4096 8192) 0 2 nil)
+                     (nc 'oneshot (vec 701 101 4096 8192 4 0 0 2) 0 0 nil))) 0 1 0 4096 8192 1 0))
+         (b (verified b x "" 0 0))
+         (b (rpc b "CGRAPH_END" (vec) "one-shot-barrier-before-instantiate"
+              (cons (nc 'oneshot (vec 701 101 0 0 0 0 0 1) 0 0 nil) (normal-end (pf 601 0 21 0 2365472707569502120 1))) "" 1 0))
+         (b (rpc b "CGRAPH_RUN_MANY" (vec "1" "1" "2") "batch-one-shot-before-sync-no-host-commit"
+              (list (pf 601 0 20 1 6830103521504680938 1) (cu 'graph-launch (vec 501 101)) (cu 'graph-launch (vec 501 101))
+                    (cu 'stream-sync (vec 101)) (nc 'oneshot-progress (vec 701) 0 0 (vec 2 2 0))) "" 0 0))
+         (b (rpc b "CGRAPH_RUN_MANY" (vec "1") "one-shot-device-fault-aborts-device-then-comm"
+              (list (pf 601 0 20 2 4597788114537091529 1) (cu 'graph-launch (vec 501 101)) (cu 'stream-sync (vec 101))
+                    (nc 'oneshot-progress (vec 701) 0 0 (vec 1 0 2)) (nc 'oneshot-abort (vec 701) 0 0 nil)
+                    (nc 'comm-abort (vec 601) 0 0 nil) (cu 'stream-sync (vec 101))) "ERR_DIST_TIMEOUT" 0 0)))
+    (Run-checks b)))
+;; Host drain timeout/clamp and capture declaration negotiation need no GPU.
+(def- host-controls () -> i64
+  (let* ((b (base (bare) 0))
+         (s (m/Session-with-draining (Run-state b) t))
+         (b (rpc (Run-with-state b s) "DIST_GRAPH_DRAIN" (vec "2147483647") "drain-wait-clamped"
+              (list (cv 'drain-status (vec 25000) 0)) "" 1 0))
+         (b (rpc b "CGRAPH_BEGIN" (vec) "pending-drain-blocks-device-work"
+              (list (cv 'drain-status (vec 0) 0)) "ERR_DIST_DRAINING" 1 0))
+         (b (rpc b "DIST_GRAPH_DRAIN" (vec) "drain-status-clears-pending"
+              (list (cv 'drain-status (vec 0) 1)) "" 0 0))
+         (b (rpc b "DIST_GRAPH_DRAIN" (vec) "idle-drain-no-driver-call" nil "" 0 0))
+         (b (check-state b "initial-capable" (g/graph-capable-p (Run-state b) 0)))
+         (x (need (w/dispatch (start b "explicit-off" nil) "DIST_GRAPH_ENABLE" (vec "0" "0")) "enable"))
+         (b (verified b x "" 0 0))
+         (b (check-state b "explicit-off-keeps-consensus" (equal (m/Outcome-data x) "graph_req=0 graph_ok=1")))
+         (b (check-state b "explicit-off-disables-capability" (not (g/graph-capable-p (Run-state b) 0))))
+         (x (need (w/dispatch (start b "explicit-on" nil) "DIST_GRAPH_ENABLE" (vec "0" "1")) "enable"))
+         (b (verified b x "" 0 0))
+         (b (check-state b "explicit-on-advertises" (equal (m/Outcome-data x) "graph_req=1 graph_ok=1"))))
+    (Run-checks b)))
+;; An implicit empty capture has no peers, so END runs no preflight.
+(def- local-end ((raw int) (exec int)) -> (list Row)
+  (list (cv 'capture-end (vec 101) raw) (cv 'graph-instantiate (vec raw 0) exec) (cu 'graph-destroy (vec raw))))
+;; Publish one non-distributed graph under the next serial ID.
+(def- local-graph ((run Run) (raw int) (exec int)) -> Run
+  (rpc (begin run (vec) "begin-local-graph") "CGRAPH_END" (vec) "end-local-graph" (local-end raw exec) "" -1 0))
+;; Launch and fence one local graph; the query precedes both driver calls.
+(def- local-run ((exec int)) -> (list Row)
+  (list (cv 'capture-state (vec 101) 0) (cu 'graph-launch (vec exec 101)) (cu 'stream-sync (vec 101))))
+;; A public session transition must succeed before the test can continue.
+(def- with-state ((run Run) (s (? m/Session)) (name str)) -> Run
+  (Run-with-state run (need s name)))
+;; Return the poison reason for concise first-error checks.
+(def- why ((run Run)) -> int (m/Session-poison (Run-state run)))
+
+;; Once poisoned, every entry refuses with the first reason and an empty tape.
+(def- refuse-all ((b Run) (rc int)) -> Run
+  (let* ((bad "ERR_SESSION_POISONED")
+         (b (rpc b "CGRAPH_BEGIN" (vec) "poison-refuses-begin" nil bad 0 rc))
+         (b (rpc b "CGRAPH_BEGIN" (vec "0") "poison-refuses-declared-begin" nil bad 0 rc))
+         (b (rpc b "CGRAPH_END" (vec) "poison-refuses-end" nil bad 0 rc))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "poison-refuses-run" nil bad 0 rc))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "poison-refuses-free" nil bad 0 rc))
+         (b (rpc b "DIST_DESTROY" (vec "0") "poison-close-skips-CUDA" (list (nc 'comm-abort (vec 601) 0 0 nil)) "" 0 0))
+         (b (rpc b "DIST_GRAPH_DRAIN" (vec) "poison-refuses-drain" nil bad 0 rc))
+         (b (rpc b "DIST_GRAPH_MARKS" (vec "0" "2") "poison-refuses-marks" nil bad 0 rc))
+         (b (verified b (c/capture-ptr (start b "poison-refuses-raw-capture" nil) 0 1 1 0 4096 8192 1 0) bad 0 rc))
+         (b (verified b (c/capture-slot (start b "poison-refuses-slot-capture" nil) 0 1 1 0 10 0) bad 0 rc))
+         (b (verified b (c/capture-slice (start b "poison-refuses-slice" nil) 0 1 0 10 11 0 1) bad 0 rc))
+         (b (verified b (g/select-stream (start b "poison-refuses-select" nil) 101) bad 0 rc))
+         (b (check-state b "poison-refuses-bind" (null (g/bind-slot (Run-state b) 77 4096 0 1 t))))
+         (b (check-state b "poison-refuses-adopt" (null (g/adopt-stream (Run-state b) 150)))))
+    (check-state b "router-verbs-stay-with-router-when-poisoned"
+      (null (w/dispatch (start b "router-verb" nil) "MEM_INFO" (vec))))))
+;; Every sticky CUDA code poisons at the launch boundary with zero later calls.
+(def- sticky-launch ((base-run Run) (codes (list int)) (acc i64)) -> i64
+  (if (null codes) acc
+    (let* ((rc (car codes))
+           (b (rpc base-run "CGRAPH_RUN" (vec "1") (cat "sticky-launch-" (str rc))
+                (list (cv 'capture-state (vec 101) 0) (dc 'graph-launch (vec 501 101) rc 0 0 nil)) "ERR_SESSION_POISONED" 0 rc))
+           (b (refuse-all b rc)))
+      (sticky-launch base-run (cdr codes) (+ acc (- (Run-checks b) (Run-checks base-run)))))))
+;; C poisons a local launch failure even for a nonsticky code.
+(def- poison-tests () -> i64
+  (let* ((b (local-graph (base (bare) 0) 401 501))
+         (r (rpc b "CGRAPH_RUN" (vec "1") "capture-found-after-launch-poisons"
+              (list (cv 'capture-state (vec 101) 0) (cu 'graph-launch (vec 501 101)) (cv 'capture-state (vec 101) 1)) "ERR_SESSION_POISONED" -1 900))
+         (n (sticky-launch b '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999) 0))
+         (k (rpc b "CGRAPH_RUN" (vec "1" "1" "3") "local-launch-failure-poisons-without-retry"
+              (list (cv 'capture-state (vec 101) 0) (cu 'graph-launch (vec 501 101)) (dc 'graph-launch (vec 501 101) 1 0 0 nil))
+              "ERR_SESSION_POISONED" 0 1))
+         (j (rpc b "CGRAPH_RUN" (vec "1") "local-fence-failure-poisons"
+              (list (cv 'capture-state (vec 101) 0) (cu 'graph-launch (vec 501 101)) (dc 'stream-sync (vec 101) 1 0 0 nil))
+              "ERR_SESSION_POISONED" 0 1))
+         (s (m/poison (m/poison (Run-state b) 702) 700)))
+    (+ n (Run-checks k) (- (Run-checks j) (Run-checks b)) (- (Run-checks r) (Run-checks b)) (ck "first-fatal-reason-wins" (= 702 (m/Session-poison s))))))
+
+;; One refusal for each way CUDA reports a live capture, and none may fence.
+(def- refused ((b Run) (rows (list Row)) (name str)) -> Run
+  (let* ((b (rpc b "CGRAPH_BEGIN" (vec) (cat name "-begin") rows "ERR_DIST_TIMEOUT" -1 900))
+         (b (rpc b "CGRAPH_FREE" (vec "1") (cat name "-free") rows "ERR_DIST_TIMEOUT" -1 900))
+         (b (rpc b "DIST_DESTROY" (vec "0") (cat name "-destroy") rows "ERR_CAPTURE" -1 900)))
+    (check-state b (cat name "-keeps-everything")
+      (and (= (why b) 0) (not (null (m/graph-at (Run-state b) 1))) (not (null (m/group-at (Run-state b) 0))) (null (m/Session-capture (Run-state b)))))))
+;; External capture on any adopted stream refuses begin, free, close and run.
+(def- capture-refusal () -> i64
+  (let* ((b (local-graph (base (bare) 0) 401 501))
+         (one (list (cv 'capture-state (vec 101) 1)))
+         (b (refused b one "live-capture"))
+         (b (refused b (list (cv 'capture-state (vec 101) 2)) "invalidated-capture"))
+         (b (refused b (list (dc 'capture-state (vec 101) 906 0 0 nil)) "implicit-capture-906"))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "live-capture-run" one "ERR_INVALID_ARG" -1 900))
+         (b (rpc b "DIST_DESTROY" (vec "9") "capture-is-refused-before-group-lookup" one "ERR_CAPTURE" -1 900))
+         (side (with-state b (g/adopt-stream (Run-state b) 102) "side"))
+         (side (refused side (list (cv 'capture-state (vec 101) 0) (cv 'capture-state (vec 102) 1)) "side-stream-capture"))
+         (p (rpc b "CGRAPH_BEGIN" (vec "0") "refused-declared-begin-owes-peers" one "ERR_DIST_TIMEOUT" -1 900))
+         (p (rpc p "CGRAPH_END" (vec) "refused-begin-joins-once" (list (pf 601 0 -1 0 0 0)) "ERR_INVALID_ARG" -1 0))
+         (f (rpc b "CGRAPH_BEGIN" (vec) "query-fault-is-poison-999" (list (dc 'capture-state (vec 101) 1 0 0 nil))
+              "ERR_SESSION_POISONED" -1 999))
+         (h (rpc b "CGRAPH_BEGIN" (vec) "sticky-query-keeps-its-code" (list (dc 'capture-state (vec 101) 700 0 0 nil))
+              "ERR_SESSION_POISONED" -1 700))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "graph-survives-refusals" (local-run 501) "" -1 0))
+         (n (Run-checks b)))
+    (+ (Run-checks side) (Run-checks p) (Run-checks f) (Run-checks h) n
+       (ck "query-fault-reason" (= 999 (why f))) (ck "sticky-query-reason" (= 700 (why h))))))
+;; A distributed replay refused by live capture joins poisoned, then recovers.
+(def- dist-refusal () -> i64
+  (let* ((b (one-coll (base (bare) 0)))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "live-capture-joins-replay-poisoned"
+              (list (cv 'capture-state (vec 101) 1) (pf 601 0 -1 1 2863848987867729625 1)) "ERR_INVALID_ARG" -1 900))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "refused-replay-does-not-advance-sequence"
+              (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101)) (cu 'stream-sync (vec 101))
+                    (pf 601 0 22 2 2863848987867729625 1)) "" -1 0)))
+    (Run-checks b)))
+;; One marked sum of a single f32 on the verifier; hashes come from the C fold.
+(def- one-coll ((b Run)) -> Run
+  (let* ((b (begin b (vec) "begin-one-collective"))
+         (b (verified b (c/capture-ptr (start b "capture-one-collective"
+              (marks 201 202 101 (nc 'allreduce (vec 601 101 4096 8192 1 7 0) 0 0 nil) nil)) 0 1 1 0 4096 8192 1 0) "" -1 0)))
+    (rpc b "CGRAPH_END" (vec) "end-one-collective" (normal-end (pf 601 0 21 0 631533580900140216 1)) "" -1 0)))
+
+;; A driver 900 inside our own capture stops at once; END discards the capture.
+(def- driver-900 () -> i64
+  (let* ((b (begin (base (bare) 0) (vec "0") "begin-driver-900"))
+         (b (add-slot (add-slot b 10 4096 0 1 t) 11 8192 0 1 t))
+         (b (rpc b "DIST_ALLREDUCE" (vec "0" "1" "sum" "10" "11") "driver-900-makes-no-further-call"
+              (list (cv 'event-create (vec 2) 201) (cv 'event-create (vec 2) 202) (dc 'event-record (vec 201 101 1) 900 0 0 nil))
+              "ERR_DIST_NCCL" -1 900))
+         (b (check-state b "driver-900-keeps-capture-owned" (and (= (why b) 0) (not (null (m/Session-capture (Run-state b)))))))
+         (b (rpc b "CGRAPH_END" (vec) "failed-capture-is-never-published"
+              (append (list (cv 'capture-end (vec 101) 401) (cu 'graph-destroy (vec 401)) (pf 601 0 -1 0 0 0))
+                (event-disposal '(201 202))) "ERR_CUDA" -1 -1))
+         (b (check-state b "failed-capture-leaves-no-graph" (= 0 (len (m/Session-graphs (Run-state b)))))))
+    (Run-checks b)))
+;; Codes beside the sticky set abort the capture but leave the session usable.
+(def- nonsticky-driver ((codes (list int)) (acc i64)) -> i64
+  (if (null codes) acc
+    (let* ((rc (car codes)) (b (begin (add-slot (add-slot (base (bare) 0) 10 4096 0 1 t) 11 8192 0 1 t) (vec) "begin-nonsticky"))
+           (b (rpc b "DIST_ALLREDUCE" (vec "0" "1" "sum" "10" "11") (cat "nonsticky-driver-" (str rc))
+                (list (cv 'event-create (vec 2) 201) (cv 'event-create (vec 2) 202) (dc 'event-record (vec 201 101 1) rc 0 0 nil)
+                      (dc 'capture-end (vec 101) 901 0 0 nil) (cu 'event-destroy (vec 201)) (cu 'event-destroy (vec 202)))
+                "ERR_DIST_NCCL" -1 rc))
+           (b (check-state b (cat "nonsticky-keeps-session-" (str rc)) (and (= (why b) 0) (null (m/Session-capture (Run-state b)))))))
+      (nonsticky-driver (cdr codes) (+ acc (Run-checks b))))))
+;; END classification: 901 is clean, other codes and a null graph are terminal.
+(def- end-errors () -> i64
+  (let* ((b (begin (base (bare) 0) (vec "0") "begin-end-errors")) (join (pf 601 0 -1 0 0 0)) (n (Run-checks b))
+         (a (rpc b "CGRAPH_END" (vec) "end-901-is-recoverable"
+              (list (dc 'capture-end (vec 101) 901 0 0 nil) join) "ERR_CUDA" -1 901))
+         (c1 (rpc b "CGRAPH_END" (vec) "end-1-joins-then-poisons"
+              (list (dc 'capture-end (vec 101) 1 401 0 nil) (cv 'capture-state (vec 101) 0) (cu 'graph-destroy (vec 401)) join)
+              "ERR_SESSION_POISONED" -1 1))
+         (d (rpc b "CGRAPH_END" (vec) "end-null-graph-joins-then-poisons" (list (cv 'capture-end (vec 101) 0) join)
+              "ERR_SESSION_POISONED" -1 0))
+         (e (rpc b "CGRAPH_END" (vec) "stuck-capture-aborts-peers-only"
+              (list (dc 'capture-end (vec 101) 1 401 0 nil) (cv 'capture-state (vec 101) 1) (nc 'comm-abort (vec 601) 0 0 nil))
+              "ERR_SESSION_POISONED" -1 1))
+         (cap (m/Session-capture (Run-state e)))
+         (f (rpc b "CGRAPH_END" (vec) "sticky-end-makes-no-driver-call"
+              (list (dc 'capture-end (vec 101) 700 401 0 nil) (nc 'comm-abort (vec 601) 0 0 nil)) "ERR_SESSION_POISONED" -1 700))
+         (i (rpc b "CGRAPH_END" (vec) "sticky-instantiate-keeps-raw-graph"
+              (list (cv 'capture-end (vec 101) 401) (dc 'graph-instantiate (vec 401 0) 999 0 0 nil) (nc 'comm-abort (vec 601) 0 0 nil))
+              "ERR_SESSION_POISONED" -1 999))
+         (kept (need (m/graph-at (Run-state i) 1) "quarantined raw graph")))
+    (+ n (- (Run-checks a) n) (- (Run-checks c1) n) (- (Run-checks d) n) (- (Run-checks e) n) (- (Run-checks f) n) (- (Run-checks i) n)
+       (ck "end-901-session-live" (= (why a) 0)) (ck "end-1-session-poisoned" (= (why c1) 1))
+       (ck "end-null-session-poisoned" (= (why d) -1))
+       (ck "stuck-capture-stays-owned" (= 401 (m/Graph-raw (need cap "stuck capture"))))
+       (ck "stuck-comm-handle-cleared" (= 0 (m/Group-comm (need (m/group-at (Run-state e) 0) "group"))))
+       (ck "sticky-instantiate-raw-survives" (= (m/Graph-raw kept) 401)))))
+;; Aborts classify the end status too, but a null graph is clean there.
+(def- abort-ends () -> i64
+  (let* ((b (begin (base (bare) 0) (vec) "begin-abort-ends")) (n (Run-checks b))
+         (a (rpc b "DIST_DESTROY" (vec "0") "abort-with-null-graph-is-clean" (list (cv 'capture-end (vec 101) 0)) "ERR_CAPTURE" -1 0))
+         (d (rpc b "DIST_DESTROY" (vec "0") "abort-end-1-poisons-before-release"
+              (list (dc 'capture-end (vec 101) 1 401 0 nil) (cv 'capture-state (vec 101) 0)) "ERR_SESSION_POISONED" -1 -1)))
+    (+ n (- (Run-checks a) n) (- (Run-checks d) n) (ck "null-abort-session-live" (= (why a) 0)) (ck "abort-end-1-reason" (= (why d) 1))
+       (ck "abort-end-1-keeps-raw-graph" (= 401 (m/Graph-raw (need (m/graph-at (Run-state d) 1) "raw survivor")))))))
+;; A raw graph that will not die is still published, and FREE retries it.
+(def- raw-survivor () -> i64
+  (let* ((b (begin (base (bare) 0) (vec) "begin-raw-survivor"))
+         (b (rpc b "CGRAPH_END" (vec) "raw-destroy-status-does-not-fail-end"
+              (list (cv 'capture-end (vec 101) 401) (cv 'graph-instantiate (vec 401 0) 501) (dc 'graph-destroy (vec 401) 6 0 0 nil)) "" 1 -1))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "live-exec-blocks-raw-destroy"
+              (list (cu 'stream-sync (vec 101)) (dc 'exec-destroy (vec 501) 6 0 0 nil)) "ERR_CUDA" -1 6))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "live-exec-survivor-cannot-replay" nil "ERR_INVALID_ARG" -1 0))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "free-retries-raw-after-exec"
+              (list (cu 'stream-sync (vec 101)) (cu 'exec-destroy (vec 501)) (dc 'graph-destroy (vec 401) 6 0 0 nil)) "ERR_CUDA" -1 6))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "survivor-cannot-replay" nil "ERR_INVALID_ARG" -1 0))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "free-does-not-repeat-exec"
+              (list (cu 'stream-sync (vec 101)) (cu 'graph-destroy (vec 401))) "" -1 0))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "raw-survivor-gone" nil "ERR_INVALID_ARG" -1 0)))
+    (Run-checks b)))
+;; Freeing one graph inside another capture is relaxed, restored and fail-closed.
+(def- free-in-capture () -> i64
+  (let* ((b (base (m/Settings-with-mode (bare) t) 0)) (b (begin (local-graph b 401 501) (vec) "begin-second-capture"))
+         (n (Run-checks b)) (bad "ERR_SESSION_POISONED")
+         (a (rpc b "CGRAPH_FREE" (vec "1") "free-in-capture-restores-mode"
+              (list (cv 'capture-mode (vec 2) 1) (cu 'exec-destroy (vec 501)) (cv 'capture-mode (vec 1) 2)) "" -1 0))
+         (d (rpc b "CGRAPH_FREE" (vec "1") "free-mode-enter-failure-poisons" (list (dc 'capture-mode (vec 2) 1 0 0 nil)) bad -1 1))
+         (e (rpc b "CGRAPH_FREE" (vec "1") "free-mode-restore-failure-poisons"
+              (list (cv 'capture-mode (vec 2) 1) (cu 'exec-destroy (vec 501)) (dc 'capture-mode (vec 1) 1 0 0 nil)) bad -1 1)))
+    (+ n (- (Run-checks a) n) (- (Run-checks d) n) (- (Run-checks e) n)
+       (ck "enter-failure-keeps-graph" (= 501 (m/Graph-exec (need (m/graph-at (Run-state d) 1) "graph")))))))
+;; Mark creation tolerates nonsticky mode errors, as C's event factory does.
+(def- mode-errors () -> i64
+  (let* ((b (begin (base (m/Settings-with-mode (bare) t) 0) (vec) "begin-mode-errors")) (n (Run-checks b))
+         (body (list (cu 'event-record (vec 201 101 1)) (nc 'allreduce (vec 601 101 4096 8192 1 7 0) 0 0 nil) (cu 'event-record (vec 202 101 1))))
+         (pair (list (cv 'event-create (vec 2) 201) (cv 'event-create (vec 2) 202)))
+         (a (verified b (c/capture-ptr (start b "mode-enter-error-is-tolerated"
+              (append (list (dc 'capture-mode (vec 2) 1 0 0 nil)) pair body)) 0 1 1 0 4096 8192 1 0) "" -1 0))
+         (d (verified b (c/capture-ptr (start b "mode-restore-error-is-tolerated"
+              (append (list (cv 'capture-mode (vec 2) 1)) pair (list (dc 'capture-mode (vec 1) 1 0 0 nil)) body)) 0 1 1 0 4096 8192 1 0) "" -1 0))
+         (e (verified b (c/capture-ptr (start b "sticky-mode-restore-stops"
+              (append (list (cv 'capture-mode (vec 2) 1)) pair (list (dc 'capture-mode (vec 1) 700 0 0 nil)))) 0 1 1 0 4096 8192 1 0)
+              "ERR_SESSION_POISONED" -1 700)))
+    (+ n (- (Run-checks a) n) (- (Run-checks d) n) (- (Run-checks e) n)
+       (ck "sticky-restore-keeps-events" (= 2 (len (m/Graph-events (need (m/Session-capture (Run-state e)) "capture"))))))))
+
+;; Close and abort: a comm sees exactly one of abort or destroy, never both.
+(def- comm-order () -> i64
+  (let* ((b (base (bare) 0)) (bad "ERR_SESSION_POISONED")
+         (a (rpc b "DIST_DESTROY" (vec "0") "failed-fence-aborts-instead-of-destroy"
+              (append (idle-rows '(101)) (list (dc 'clock-ms (vec) 1 0 0 nil) (nc 'comm-abort (vec 601) 0 0 nil))) bad -1 1))
+         (d (rpc b "DIST_DESTROY" (vec "0") "failed-comm-destroy-is-not-retried"
+              (append (close-rows '(101)) (list (nc 'comm-destroy (vec 601) 3 0 nil))) "ERR_DIST_NCCL" -1 3))
+         (d (rpc d "DIST_DESTROY" (vec "0") "failed-comm-destroy-closed-group" (idle-rows '(101)) "ERR_INVALID_ARG" -1 0))
+         (d (check-state d "NCCL-3-from-destroy-is-not-CUDA-3" (= (why d) 0)))
+         (e (begin b (vec) "begin-before-destroy"))
+         (e (rpc e "DIST_DESTROY" (vec "0") "destroy-in-own-capture-aborts-capture"
+              (list (cv 'capture-end (vec 101) 401) (cu 'graph-destroy (vec 401))) "ERR_CAPTURE" -1 0))
+         (e (check-state e "refused-destroy-keeps-group" (not (null (m/group-at (Run-state e) 0)))))
+         (r (one-coll b))
+         (f (rpc r "CGRAPH_RUN" (vec "1") "failed-abort-status-is-ignored"
+              (list (pf 601 0 20 1 2863848987867729625 1) (dc 'graph-launch (vec 501 101) 1 0 0 nil)
+                    (nc 'comm-abort (vec 601) 4 0 nil) (cu 'stream-sync (vec 101))) "ERR_CUDA" -1 1))
+         (f (check-state f "NCCL-4-from-abort-is-not-CUDA-4" (= (why f) 0)))
+         (f (check-state f "aborted-handle-is-cleared" (= 0 (m/Group-comm (need (m/group-at (Run-state f) 0) "group")))))
+         (g1 (rpc r "CGRAPH_RUN" (vec "1") "failed-drain-after-abort-poisons"
+              (list (pf 601 0 20 1 2863848987867729625 1) (dc 'graph-launch (vec 501 101) 1 0 0 nil)
+                    (nc 'comm-abort (vec 601) 0 0 nil) (dc 'stream-sync (vec 101) 1 0 0 nil)) bad -1 1))
+         (h (rpc r "CGRAPH_RUN" (vec "1") "stream-fault-makes-no-NCCL-call"
+              (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101)) (dc 'stream-sync (vec 101) 1 0 0 nil)) bad -1 1))
+         (h (check-state h "stream-fault-marks-group-aborted" (m/Group-aborted (need (m/group-at (Run-state h) 0) "group"))))
+         (i (rpc r "CGRAPH_RUN" (vec "1") "M1-launch-succeeds-sync-700-marks-aborted"
+              (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101)) (dc 'stream-sync (vec 101) 700 0 0 nil)) bad -1 700))
+         (i (check-state i "L1-abort-state-retains-live-communicator-without-abort"
+              (let ((p (need (m/group-at (Run-state i) 0) "sync-700 group"))) (and (m/Group-aborted p) (= (m/Group-comm p) 601)))))
+         (i (rpc i "DIST_DESTROY" (vec "0") "M1-aborted-live-comm-close-must-abort-601"
+              (list (nc 'comm-abort (vec 601) 0 0 nil)) "" 0 0))
+         (i (check-state i "M1-abort-601-before-group-removal"
+              (and (null (m/group-at (Run-state i) 0)) (= 1 (get-or (m/Session-epochs (Run-state i)) 0 -1)))))
+         (k (rpc r "CGRAPH_RUN" (vec "1") "failed-commit-aborts-without-drain"
+              (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101)) (cu 'stream-sync (vec 101))
+                    (nc 'preflight (vec 601 0 22 2 2863848987867729625 -1 1) 1 0 "ERR_DIST_TIMEOUT")
+                    (nc 'comm-abort (vec 601) 0 0 nil)) "ERR_DIST_TIMEOUT" -1 1)))
+    (+ (Run-checks a) (Run-checks d) (Run-checks e) (Run-checks f) (Run-checks g1) (Run-checks h) (Run-checks i) (Run-checks k))))
+;; Profiling faults lose the timing only; sticky ones release waiting peers.
+(def- profile-errors () -> i64
+  (let* ((b (one-coll (base (m/make-Settings t t nil 0 nil 1 0 nil nil t t nil nil -1 211 212 nil) 0))) (n (Run-checks b))
+         (head (pf 601 0 20 1 2863848987867729625 1)) (done (pf 601 0 22 2 2863848987867729625 1))
+         (go (list (cu 'graph-launch (vec 501 101)))) (start-ok (cu 'event-record (vec 211 101 0))) (stop-ok (cu 'event-record (vec 212 101 0)))
+         (gone (nc 'comm-abort (vec 601) 0 0 nil)) (bad "ERR_SESSION_POISONED")
+         (a (rpc b "CGRAPH_RUN" (vec "1") "profile-reports-elapsed"
+              (append (list head start-ok) go (list stop-ok (cu 'stream-sync (vec 101)) done (cv 'event-elapsed (vec 211 212) 9))) "" 9 0))
+         (d (rpc b "CGRAPH_RUN" (vec "1") "profile-start-failure-disables-timing"
+              (append (list head (dc 'event-record (vec 211 101 0) 1 0 0 nil)) go (list (cu 'stream-sync (vec 101)) done)) "" -1 0))
+         (e (rpc b "CGRAPH_RUN" (vec "1") "profile-elapsed-failure-is-ignored"
+              (append (list head start-ok) go (list stop-ok (cu 'stream-sync (vec 101)) done (dc 'event-elapsed (vec 211 212) 600 0 0 nil))) "" -1 0))
+         (f (rpc b "CGRAPH_RUN" (vec "1") "sticky-profile-start-releases-peers"
+              (list head (dc 'event-record (vec 211 101 0) 700 0 0 nil) gone) bad -1 700))
+         (h (rpc b "CGRAPH_RUN" (vec "1") "sticky-profile-stop-releases-peers"
+              (append (list head start-ok) go (list (dc 'event-record (vec 212 101 0) 700 0 0 nil) gone)) bad -1 700)))
+    (+ n (- (Run-checks a) n) (- (Run-checks d) n) (- (Run-checks e) n) (- (Run-checks f) n) (- (Run-checks h) n))))
+;; A begin refused by our own capture still owes the declared group a rejection.
+(def- nested-begin () -> i64
+  (let* ((b (begin (base (bare) 0) (vec) "begin-outer"))
+         (b (rpc b "CGRAPH_BEGIN" (vec "0") "nested-begin-aborts-capture"
+              (list (cv 'capture-end (vec 101) 401) (cu 'graph-destroy (vec 401))) "ERR_INVALID_ARG" -1 0))
+         (b (rpc b "CGRAPH_END" (vec) "nested-begin-joins-declared-group" (list (pf 601 0 -1 0 0 0)) "ERR_INVALID_ARG" -1 0))
+         (x (rpc b "CGRAPH_BEGIN" (vec "0") "failed-native-begin-owes-peers"
+              (list (cu 'stream-sync (vec 101)) (dc 'capture-begin (vec 101 1) 1 0 0 nil)) "ERR_CUDA" -1 1))
+         (x (rpc x "CGRAPH_END" (vec) "failed-native-begin-joins-once" (list (pf 601 0 -1 0 0 0)) "ERR_INVALID_ARG" -1 0))
+         (y (rpc b "CGRAPH_BEGIN" (vec) "failed-begin-fence-poisons" (list (dc 'stream-sync (vec 101) 1 0 0 nil)) "ERR_SESSION_POISONED" -1 1)))
+    (+ (Run-checks x) (- (Run-checks y) (Run-checks b)))))
+;; One-shot abort words are raised only when an earlier launch may be waiting.
+(def- oneshot-abort-order () -> i64
+  (let* ((b (begin (base (m/Settings-with-ts-cap (bare) 32) 701) (vec "0") "begin-one-shot-order"))
+         (b (verified b (c/capture-ptr (start b "one-shot-order-capture"
+              (list (nc 'transport (vec 701 4 0 0 4096 8192) 0 2 nil) (nc 'oneshot (vec 701 101 4096 8192 4 0 0 2) 0 0 nil)))
+              0 1 1 0 4096 8192 1 0) "" -1 0))
+         (b (rpc b "CGRAPH_END" (vec) "one-shot-order-end"
+              (cons (nc 'oneshot (vec 701 101 0 0 0 0 0 1) 0 0 nil) (normal-end (pf 601 0 21 0 2365472707569502120 1))) "" 1 0))
+         (fail-row (dc 'graph-launch (vec 501 101) 1 0 0 nil)) (head (pf 601 0 20 1 6830103521504680938 1)) (n (Run-checks b))
+         (a (rpc b "CGRAPH_RUN_MANY" (vec "1" "1" "2") "first-launch-failure-has-no-kernel-to-stop"
+              (list head fail-row (nc 'comm-abort (vec 601) 0 0 nil) (cu 'stream-sync (vec 101))) "ERR_CUDA" -1 1))
+         (d (rpc b "CGRAPH_RUN_MANY" (vec "1" "1" "2") "later-launch-failure-stops-device-first"
+              (list head (cu 'graph-launch (vec 501 101)) fail-row (nc 'oneshot-abort (vec 701) 0 0 nil)
+                    (nc 'comm-abort (vec 601) 0 0 nil) (cu 'stream-sync (vec 101))) "ERR_CUDA" -1 1)))
+    (+ n (- (Run-checks a) n) (- (Run-checks d) n))))
+
+;; Check that a graph is stale or live from its next public replay.
+(def- expect-run ((b Run) (id int) (exec int) (live bool) (name str)) -> Run
+  (rpc b "CGRAPH_RUN" (vec (str id)) name (if live (local-run exec) nil) (if live "" "ERR_STALE_HANDLE") -1 0))
+;; C snapshots every live handle at END, so freeing any one stales every graph.
+(def- slot-invalidation () -> i64
+  (let* ((b (add-slot (add-slot (base (bare) 0) 10 4096 0 4 t) 11 8192 0 4 t))
+         (b (begin b (vec) "begin-snapshot-1"))
+         (b (Run-with-state b (g/unbind-slot (add-slot-state b 12 12288) 12)))
+         (b (rpc b "CGRAPH_END" (vec) "end-snapshot-1" (local-end 401 501) "" 1 0))
+         (b (local-graph b 402 502))
+         (b (expect-run b 1 501 t "handle-freed-during-capture-is-not-in-snapshot"))
+         (b (add-slot b 13 16384 0 4 t)) (b (Run-with-state b (g/unbind-slot (Run-state b) 13)))
+         (b (expect-run b 2 502 t "handle-created-after-END-is-not-in-snapshot"))
+         (z (with-state b (g/replace-slot (Run-state b) 10 4096 0 5 t) "resize in place"))
+         (z (expect-run z 1 501 nil "in-place-resize-stales-graph-1"))
+         (z (expect-run z 2 502 nil "in-place-resize-stales-graph-2"))
+         (z (check-state z "invalid-replacement-changes-nothing" (null (g/replace-slot (Run-state b) 10 0 0 5 t))))
+         (b (Run-with-state b (g/unbind-slot (Run-state b) 11)))
+         (b (expect-run b 1 501 nil "secondary-handle-free-stales-graph-1"))
+         (b (expect-run b 2 502 nil "secondary-handle-free-stales-graph-2"))
+         (b (add-slot b 11 8192 0 4 t))
+         (b (expect-run b 1 501 nil "rebinding-the-same-handle-does-not-revive-graph-1"))
+         (b (expect-run b 2 502 nil "rebinding-the-same-handle-does-not-revive-graph-2"))
+         (b (local-graph b 403 503))
+         (b (expect-run b 3 503 t "new-graph-uses-the-new-binding")))
+    (+ (Run-checks b) (Run-checks z))))
+;; Bind a slot and return the state for a create-then-free step.
+(def- add-slot-state ((b Run) (h int) (ptr int)) -> m/Session (Run-state (add-slot b h ptr 0 4 t)))
+;; Two graphs share a source but have different raw destinations.
+(def- raw-pair () -> Run
+  (let* ((b (begin (base (bare) 0) (vec) "begin-raw-1"))
+         (b (verified b (c/capture-ptr (start b "raw-graph-1"
+              (marks 201 202 101 (nc 'allreduce (vec 601 101 4096 -9223372036854775808 4 7 0) 0 0 nil) nil)) 0 1 1 0 4096 -9223372036854775808 4 0) "" -1 0))
+         (b (rpc b "CGRAPH_END" (vec) "end-raw-1" (normal-end (pf 601 0 21 0 8476897627392041085 1)) "" 1 0))
+         (b (begin b (vec) "begin-raw-2"))
+         (b (verified b (c/capture-ptr (start b "raw-graph-2"
+              (marks 203 204 101 (nc 'allgather (vec 601 101 4096 32768 4 7 0) 0 0 nil) nil)) 0 2 1 0 4096 32768 4 0) "" -1 0)))
+    (rpc b "CGRAPH_END" (vec) "end-raw-2"
+      (list (cv 'capture-end (vec 101) 402) (cv 'graph-instantiate (vec 402 0) 502) (cu 'graph-destroy (vec 402)) (pf 601 0 21 1 7714109324192437838 1)) "" 2 0)))
+;; Read staleness directly: raw spans are checked at exact byte boundaries.
+(def- stale ((s m/Session) (id int)) -> bool
+  (equal (m/Graph-error (need (m/graph-at s id) "raw graph")) "ERR_STALE_HANDLE"))
+;; Expected staleness of both raw graphs after releasing one span.
+(def- span-case ((b Run) (ptr int) (bytes int) (one bool) (two bool) (name str)) -> i64
+  (let ((s (g/invalidate-buffer (Run-state b) ptr bytes)))
+    (+ (ck (cat name " graph 1") (equal one (stale s 1))) (ck (cat name " graph 2") (equal two (stale s 2))))))
+;; Shared, secondary, interior, aliased and gathered spans are all covered.
+(def- raw-invalidation () -> i64
+  (let* ((b (raw-pair))
+         (d (Run-with-state b (g/invalidate-buffer (Run-state b) 4096 16)))
+         (d (rpc d "CGRAPH_RUN" (vec "2") "stale-raw-buffer-joins-replay-poisoned"
+              (list (pf 601 0 -1 2 723052694305251439 1)) "ERR_STALE_HANDLE" -1 0))
+         (e (Run-with-state b (g/invalidate-buffer (Run-state (begin b (vec) "begin-raw-3")) 4096 16)))
+         (f (begin b (vec) "begin-raw-4"))
+         (f (verified f (c/capture-ptr (start f "raw-capture-then-free"
+              (marks 205 206 101 (nc 'allreduce (vec 601 101 65536 69632 1 7 0) 0 0 nil) nil)) 0 1 1 0 65536 69632 1 0) "" -1 0))
+         (f (Run-with-state f (g/invalidate-buffer (Run-state f) 69632 4)))
+         (f (rpc f "CGRAPH_END" (vec) "buffer-released-in-capture-is-never-published"
+              (append (list (cv 'capture-end (vec 101) 403) (cu 'graph-destroy (vec 403)) (pf 601 0 -1 2 631533580900140216 1))
+                (event-disposal '(205 206))) "ERR_CUDA" -1 -1)))
+    (+ (Run-checks d) (Run-checks f)
+       (ck "unrelated-open-capture-stays-valid" (equal "" (m/Graph-error (need (m/Session-capture (Run-state e)) "capture"))))
+       (span-case b 4096 16 t t "shared source") (span-case b 4100 1 t t "interior byte") (span-case b 4000 96 nil nil "adjacent below")
+       (span-case b 4112 4 nil nil "adjacent above") (span-case b 4000 97 t t "one byte overlap below")
+       (span-case b -9223372036854775808 16 t nil "signed destination") (span-case b 9223372036854775808 16 t nil "unsigned alias")
+       (span-case b 32768 1 nil t "gather first shard") (span-case b 32831 1 nil t "gather last byte") (span-case b 32832 1 nil nil "past gather"))))
+
+;; A complete cycle where every driver and NCCL handle has bit 63 set.
+(def- bit-63 ((hi int)) -> i64
+  (let* ((st (+ hi 101)) (sd (+ hi 102)) (cm (+ hi 601)) (e1 (+ hi 201)) (e2 (+ hi 202)) (gr (+ hi 401)) (ex (+ hi 501))
+         (s (need (m/session-new (bare) st) "bit-63 session"))
+         (s (need (g/attach-group s 0 cm (map 0 t 1 t 2 t 3 t) t 50 0) "bit-63 comm"))
+         (s (need (g/adopt-stream s sd) "bit-63 side stream"))
+         (b (rpc (make-Run s 0) "CGRAPH_BEGIN" (vec) "bit-63-begin"
+              (list (cu 'stream-sync (vec st)) (cu 'stream-sync (vec sd)) (cu 'capture-begin (vec st 1))) "" -1 0))
+         (b (verified b (c/capture-ptr (start b "bit-63-capture"
+              (marks e1 e2 st (nc 'allreduce (vec cm st 4096 8192 1 7 0) 0 0 nil) nil)) 0 1 1 0 4096 8192 1 0) "" -1 0))
+         (b (rpc b "CGRAPH_END" (vec) "bit-63-end"
+              (list (cv 'capture-end (vec st) gr) (cv 'graph-instantiate (vec gr 0) ex) (cu 'graph-destroy (vec gr))
+                    (pf cm 0 21 0 631533580900140216 1)) "" 1 0))
+         (g1 (need (m/graph-at (Run-state b) 1) "bit-63 graph"))
+         (b (check-state b "bit-63-marks-count-as-marks" (m/Graph-marked g1)))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "bit-63-replay"
+              (list (pf cm 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec ex st)) (cu 'stream-sync (vec st))
+                    (pf cm 0 22 2 2863848987867729625 1)) "" -1 0))
+         (a (rpc b "CGRAPH_RUN" (vec "1") "bit-63-comm-is-aborted"
+              (list (pf cm 0 20 3 2863848987867729625 1) (dc 'graph-launch (vec ex st) 1 0 0 nil)
+                    (nc 'comm-abort (vec cm) 0 0 nil) (cu 'stream-sync (vec st))) "ERR_CUDA" -1 1))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "bit-63-free"
+              (append (list (cu 'stream-sync (vec st)) (cu 'stream-sync (vec sd)) (cu 'exec-destroy (vec ex))) (event-disposal (list e1 e2))) "" -1 0))
+         (b (rpc b "DIST_DESTROY" (vec "0") "bit-63-close" (append (close-rows (list st sd)) (list (nc 'comm-destroy (vec cm) 0 0 nil))) "" -1 0)))
+    (+ (Run-checks a) (Run-checks b))))
+;; Bit-63 marks and channels keep watchdog, barrier and progress behaviour.
+(def- bit-63-watch () -> i64
+  (let* ((hi -9223372036854775808) (e1 (+ hi 201)) (e2 (+ hi 202)) (ch (+ hi 701))
+         (b (begin (base (m/Settings-with-poll (bare) t) 0) (vec) "bit-63-watch-begin"))
+         (b (verified b (c/capture-ptr (start b "bit-63-watch-capture"
+              (marks e1 e2 101 (nc 'allreduce (vec 601 101 4096 8192 1 7 0) 0 0 nil) nil)) 0 1 1 0 4096 8192 1 0) "" -1 0))
+         (b (rpc b "CGRAPH_END" (vec) "bit-63-watch-end" (normal-end (pf 601 0 21 0 631533580900140216 1)) "" 1 0))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "bit-63-marks-are-watched"
+              (append (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101)) (cv 'clock-ms (vec) 100)) (spins 32 nil)
+                (list (cv 'clock-ms (vec) 110) (dc 'event-query (vec e2) 600 0 0 nil) (cu 'event-query (vec e1)) (nc 'comm-async-error (vec 601) 0 0 nil))
+                (spins 32 nil)
+                (list (cv 'clock-ms (vec) 160) (dc 'event-query (vec e2) 600 0 0 nil) (nc 'comm-async-error (vec 601) 0 0 nil)
+                      (nc 'comm-abort (vec 601) 0 0 nil) (cv 'clock-ms (vec) 161) (cu 'stream-query (vec 101)))) "ERR_DIST_TIMEOUT" -1 0))
+         (o (begin (base (m/Settings-with-ts-cap (bare) 32) ch) (vec "0") "bit-63-channel-begin"))
+         (o (verified o (c/capture-ptr (start o "bit-63-channel-capture"
+              (list (nc 'transport (vec ch 4 0 0 4096 8192) 0 2 nil) (nc 'oneshot (vec ch 101 4096 8192 4 0 0 2) 0 0 nil)))
+              0 1 1 0 4096 8192 1 0) "" -1 0))
+         (o (rpc o "CGRAPH_END" (vec) "bit-63-channel-barrier"
+              (cons (nc 'oneshot (vec ch 101 0 0 0 0 0 1) 0 0 nil) (normal-end (pf 601 0 21 0 2365472707569502120 1))) "" 1 0))
+         (o (rpc o "CGRAPH_RUN" (vec "1") "bit-63-channel-progress"
+              (list (pf 601 0 20 1 4597788114537091529 1) (cu 'graph-launch (vec 501 101)) (cu 'stream-sync (vec 101))
+                    (nc 'oneshot-progress (vec ch) 0 0 (vec 1 1 0))) "" -1 0)))
+    (+ (Run-checks b) (Run-checks o))))
+;; Spans may end exactly at 2^64. C's slice validator alone rejects that end.
+(def- span-tests () -> i64
+  (let* ((top 18446744073709551600) (b (base (bare) 0)) (s (Run-state b)) (b (begin (add-slot (add-slot b 20 top 0 4 t) 21 4096 0 4 t) (vec) "begin-spans"))
+         (a (verified b (c/capture-ptr (start b "raw-span-may-end-at-2-64"
+              (marks 201 202 101 (nc 'allreduce (vec 601 101 top 4096 4 7 0) 0 0 nil) nil)) 0 1 1 0 top 4096 4 0) "" -1 0))
+         (b (verified b (c/capture-ptr (start b "raw-source-span-past-2-64" nil) 0 1 1 0 top 4096 5 0) "ERR_INVALID_ARG" -1 0))
+         (b (verified b (c/capture-ptr (start b "raw-destination-span-past-2-64" nil) 0 1 1 0 4096 top 5 0) "ERR_INVALID_ARG" -1 0))
+         (b (verified b (c/capture-ptr (start b "gather-destination-counts-world" nil) 0 2 1 0 4096 top 2 0) "ERR_INVALID_ARG" -1 0))
+         (b (verified b (c/capture-slice (start b "slice-end-at-2-64-matches-C-rejection" nil) 0 1 0 20 21 0 4) "ERR_INVALID_ARG" -1 0)))
+    (+ (Run-checks a) (Run-checks b) (ck "slot-span-may-end-at-2-64" (not (null (g/bind-slot s 30 top 0 4 t)))) (ck "slot-span-past-2-64" (null (g/bind-slot s 30 top 0 5 t)))
+       (ck "slot-null-with-elements" (null (g/bind-slot s 30 0 0 1 t))) (ck "slot-null-when-empty" (not (null (g/bind-slot s 30 0 0 0 t))))
+       (ck "signed-top-address" (m/span-p -16 16)) (ck "signed-past-top" (not (m/span-p -16 17)))
+       (ck "stream-handle-negative" (m/handle-p -1)) (ck "stream-handle-2-63" (m/handle-p 9223372036854775808)) (ck "stream-handle-zero" (not (m/handle-p 0))))))
+;; Failed workspace and event releases keep the unreleased tail in order.
+(def- teardown-tail () -> i64
+  (let* ((b (one-coll (base (bare) 0)))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "second-event-survives"
+              (list (cu 'stream-sync (vec 101)) (cu 'exec-destroy (vec 501)) (cu 'event-destroy (vec 201)) (dc 'event-destroy (vec 202) 6 0 0 nil)) "ERR_CUDA" -1 6))
+         (kept (m/Graph-events (need (m/graph-at (Run-state b) 1) "event survivor")))
+         (b (check-state b "only-unreleased-event-is-kept" (equal kept '(202))))
+         (k (rpc b "CGRAPH_FREE" (vec "1") "sticky-teardown-keeps-survivor"
+              (list (cu 'stream-sync (vec 101)) (dc 'event-destroy (vec 202) 700 0 0 nil)) "ERR_SESSION_POISONED" -1 700))
+         (k (check-state k "sticky-survivor-still-owned" (equal '(202) (m/Graph-events (need (m/graph-at (Run-state k) 1) "sticky survivor")))))
+         (b (rpc b "CGRAPH_FREE" (vec "1") "retry-only-second-event" (list (cu 'stream-sync (vec 101)) (cu 'event-destroy (vec 202))) "" -1 0)))
+    (+ (Run-checks b) (Run-checks k))))
+;; Failed verification is terminal except for a clean peer refusal.
+(def- preflight-failure ((code str) (rc int)) -> i64
+  (let* ((b (one-coll (base (bare) 0)))
+         (b (rpc b "CGRAPH_RUN" (vec "1") (cat "H1-run-" code)
+              (list (nc 'preflight (vec 601 0 20 1 2863848987867729625 -1 1) rc 0 code)
+                    (nc 'comm-abort (vec 601) 0 0 nil)) code -1 rc))
+         (p (need (m/group-at (Run-state b) 0) "failed preflight group"))
+         (b (check-state b "H1-group-marked-and-comm-cleared" (and (m/Group-aborted p) (= (m/Group-comm p) 0))))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "H1-never-reuse-failed-comm" nil "ERR_DIST_GROUP_ABORTED" 0 0))
+         (b (rpc b "CGRAPH_BEGIN" (vec "0") "H1-begin-cannot-reuse-comm" nil "ERR_DIST_GROUP_ABORTED" 0 0)))
+    (Run-checks b)))
+;; END and synthetic END share the same terminal preflight ownership transition.
+(def- preflight-ends () -> i64
+  (let* ((b (begin (base (bare) 0) (vec "0") "H1-end-begin"))
+         (a (rpc b "CGRAPH_END" (vec) "H1-END-timeout-aborts"
+              (append (local-end 401 501)
+                (list (nc 'preflight (vec 601 0 21 0 0 -1 0) 6 0 "ERR_DIST_TIMEOUT")
+                      (nc 'comm-abort (vec 601) 0 0 nil) (cu 'exec-destroy (vec 501)))) "ERR_DIST_TIMEOUT" -1 6))
+         (a (rpc a "CGRAPH_BEGIN" (vec "0") "H1-END-no-reuse" nil "ERR_DIST_GROUP_ABORTED" 0 0))
+         (s (m/Session-with-pending (Run-state (base (bare) 0)) (m/make-Pending 0 0)))
+         (d (rpc (make-Run s 0) "CGRAPH_END" (vec) "H1-pending-exchange-failure"
+              (list (nc 'preflight (vec 601 0 -1 0 0 -1 0) 1 0 "ERR_DIST_NCCL")
+                    (nc 'comm-abort (vec 601) 0 0 nil)) "ERR_INVALID_ARG" -1 0))
+         (d (rpc d "CGRAPH_END" (vec) "H1-pending-failure-consumed" nil "ERR_INVALID_ARG" 0 0))
+         (b (one-coll (base (bare) 0)))
+         (e (rpc b "CGRAPH_RUN" (vec "1") "H1-clean-peer-refusal-no-abort"
+              (list (nc 'preflight (vec 601 0 20 1 2863848987867729625 -1 1) 1 0 "ERR_DIST_PEER_REJECTED")) "ERR_DIST_PEER_REJECTED" -1 1))
+         (e (check-state e "H1-clean-refusal-group-usable"
+              (let ((p (need (m/group-at (Run-state e) 0) "peer refused group")))
+                (and (not (m/Group-aborted p)) (= (m/Group-comm p) 601) (= (m/Group-seq p) 1)))))
+         (e (rpc e "CGRAPH_RUN" (vec "1") "H1-clean-refusal-retry"
+              (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101))
+                    (cu 'stream-sync (vec 101)) (pf 601 0 22 2 2863848987867729625 1)) "" -1 0)))
+    (+ (Run-checks a) (Run-checks d) (Run-checks e))))
+;; Poisoned close still consumes ownership; pending and ordinary drains are bounded.
+(def- close-deadlines () -> i64
+  (let* ((b (base (bare) 0))
+         (a (rpc (Run-with-state b (m/poison (Run-state b) 700)) "DIST_DESTROY" (vec "0") "H2-poisoned-close-aborts-without-drain"
+              (list (nc 'comm-abort (vec 601) 0 0 nil)) "" 0 0))
+         (a (check-state a "H2-poisoned-close-removes-group-and-advances-epoch"
+              (and (null (m/group-at (Run-state a) 0)) (= 1 (get-or (m/Session-epochs (Run-state a)) 0 -1)) (= (why a) 700))))
+         (late (list (cv 'clock-ms (vec) 100) (dc 'stream-query (vec 101) 600 0 0 nil) (cv 'clock-ms (vec) 149)
+                     (cu 'sleep-ns (vec 100000)) (dc 'stream-query (vec 101) 600 0 0 nil) (cv 'clock-ms (vec) 150)
+                     (nc 'comm-abort (vec 601) 0 0 nil) (cv 'clock-ms (vec) 150)))
+         (d (rpc b "DIST_DESTROY" (vec "0") "H2-close-deadline-aborts"
+              (append (idle-rows '(101)) late (list (cu 'stream-query (vec 101)))) "ERR_DIST_TIMEOUT" -1 0))
+         (d (check-state d "H2-timeout-group-closed-session-live" (and (null (m/group-at (Run-state d) 0)) (= (why d) 0))))
+         (k (rpc b "DIST_DESTROY" (vec "0") "H2-undrained-after-abort-poisons"
+              (append (idle-rows '(101)) late (list (dc 'stream-query (vec 101) 600 0 0 nil) (cv 'clock-ms (vec) 200)))
+              "ERR_SESSION_POISONED" -1 0))
+         (k (check-state k "H2-undrained-group-still-closed" (and (null (m/group-at (Run-state k) 0)) (not (= (why k) 0)))))
+         (e (rpc b "DIST_DESTROY" (vec "0") "H2-close-poll-fault-aborts"
+              (append (idle-rows '(101)) (list (cv 'clock-ms (vec) 100) (dc 'stream-query (vec 101) 1 0 0 nil)
+                      (nc 'comm-abort (vec 601) 0 0 nil))) "ERR_SESSION_POISONED" -1 1))
+         (s (m/Session-with-draining (Run-state b) t))
+         (f (rpc (Run-with-state b s) "DIST_DESTROY" (vec "0") "H2-pending-drain-timeout-aborts"
+              (append (idle-rows '(101)) (list (cv 'drain-status (vec 50) 0) (nc 'comm-abort (vec 601) 0 0 nil)))
+              "ERR_DIST_TIMEOUT" -1 0))
+         (big (need (g/attach-group (Run-state b) 1 602 (map 0 t 1 t) t 60000 0) "slow group"))
+         (p (need (m/group-at big 1) "slow group")))
+    (+ (Run-checks a) (Run-checks d) (Run-checks k) (Run-checks e) (Run-checks f)
+       (ck "H2-close-budget-capped-at-5s" (= (r/close-budget big p) 5000))
+       (ck "H2-close-budget-uses-group-timeout" (= (r/close-budget big (need (m/group-at big 0) "fast group")) 50)))))
+;; A failed query during a replay precheck cannot reach peers, so the comm goes.
+(def- precheck-fault () -> i64
+  (let* ((b (one-coll (base (bare) 0)))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "H1-precheck-fault-aborts-comm"
+              (list (dc 'capture-state (vec 101) 1 0 0 nil) (nc 'comm-abort (vec 601) 0 0 nil)) "ERR_SESSION_POISONED" -1 999)))
+    (Run-checks (check-state b "H1-precheck-fault-clears-comm" (= 0 (m/Group-comm (need (m/group-at (Run-state b) 0) "faulted group")))))))
+;; A first collective failing with 900 retains its implicit verification debt.
+(def- implicit-900 () -> i64
+  (let* ((b (begin (add-slot (add-slot (base (bare) 0) 10 4096 0 1 t) 11 8192 0 1 t) (vec) "M1-implicit-BEGIN"))
+         (b (rpc b "DIST_ALLREDUCE" (vec "0" "1" "sum" "10" "11") "M1-first-collective-900"
+              (list (cv 'event-create (vec 2) 201) (cv 'event-create (vec 2) 202) (dc 'event-record (vec 201 101 1) 900 0 0 nil))
+              "ERR_DIST_NCCL" -1 900))
+         (b (rpc b "CGRAPH_END" (vec) "M1-END-sends-refusal-for-implicit-900"
+              (append (list (cv 'capture-end (vec 101) 401) (cu 'graph-destroy (vec 401)) (pf 601 0 -1 0 0 0))
+                (event-disposal '(201 202))) "ERR_CUDA" -1 0)))
+    (Run-checks b)))
+;; An engine may drop a failed direct call. A clean END then has no peers.
+(def- attempted-only () -> i64
+  (let* ((b (begin (base (bare) 0) (vec) "M1-attempted-BEGIN"))
+         (b (verified b (c/capture-ptr (start b "M1-direct-call-fails-before-enqueue"
+              (list (dc 'event-create (vec 2) 2 0 0 nil))) 0 1 1 0 4096 8192 1 0) "ERR_OOM" -1 2))
+         (b (rpc b "CGRAPH_END" (vec) "M1-clean-END-does-not-verify-attempt" (local-end 401 501) "" 1 0)))
+    (Run-checks b)))
+;; Declared BEGIN refused by an outstanding drain must notify peers once.
+(def- draining-debt () -> i64
+  (let* ((b (base (bare) 0)) (b (Run-with-state b (m/Session-with-draining (Run-state b) t)))
+         (b (rpc b "CGRAPH_BEGIN" (vec "0") "M3-draining-BEGIN-records-debt"
+              (list (cv 'drain-status (vec 0) 0)) "ERR_DIST_DRAINING" -1 0))
+         (b (check-state b "M3-debt-generation" (let ((p (need (m/Session-pending (Run-state b)) "draining peer debt")))
+              (and (= (m/Pending-pg p) 0) (= (m/Pending-gen p) 0)))))
+         (b (rpc b "CGRAPH_END" (vec) "M3-draining-END-notifies-peers" (list (pf 601 0 -1 0 0 0)) "ERR_INVALID_ARG" -1 0))
+         (b (rpc b "CGRAPH_END" (vec) "M3-draining-debt-consumed" nil "ERR_INVALID_ARG" 0 0)))
+    (Run-checks b)))
+;; Size-zero tensors permit null and shared destinations and start no transport.
+(def- empty-multi ((ptr int) (channel int) (n int) (name str)) -> i64
+  (let* ((b (begin (add-slot (add-slot (base (bare) channel) 10 ptr 0 0 t) 11 ptr 0 0 t) (vec "0") name))
+         (b (rpc b "DIST_ALLREDUCE_MULTI" (vec "0" "1" "sum" (str n) (if (= n 1) "10" "10,11")) name
+              (list (cv 'event-create (vec 2) 201) (cv 'event-create (vec 2) 202)
+                    (cu 'event-record (vec 201 101 1)) (cu 'event-record (vec 202 101 1))) "" 0 0))
+         (cap (need (m/Session-capture (Run-state b)) "zero packed capture")))
+    (+ (Run-checks b) (ck (cat name " one-record-no-workspace")
+         (and (= (pvec-len (m/Graph-records cap)) 1) (null (m/Graph-workspaces cap)) (= (m/Graph-os-count cap) 0))))))
+;; Failed stop recording is not an elapsed-time event, even after successful RUN.
+(def- stop-failure () -> i64
+  (let* ((b (one-coll (base (m/make-Settings t t nil 0 nil 1 0 nil nil t t nil nil -1 211 212 nil) 0)))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "M5-failed-stop-skips-elapsed"
+              (list (pf 601 0 20 1 2863848987867729625 1) (cu 'event-record (vec 211 101 0))
+                    (cu 'graph-launch (vec 501 101)) (dc 'event-record (vec 212 101 0) 1 0 0 nil)
+                    (cu 'stream-sync (vec 101)) (pf 601 0 22 2 2863848987867729625 1)) "" -1 0)))
+    (Run-checks b)))
+;; Slice offsets are checked in bytes; partial aliases are rejected, not in-place.
+(def- slice-and-destinations () -> i64
+  (let* ((b (base (bare) 0))
+         (b (begin (add-slot (add-slot (add-slot (add-slot b 10 4096 0 8 t) 11 4100 0 8 t) 12 8192 0 8 t) 15 16384 0 16 t) (vec "0") "M6-slices-BEGIN"))
+         (a (verified b (c/capture-slice (start b "M6-slice-overlap-rejected" nil) 0 1 0 10 11 0 2) "ERR_INVALID_ARG" 0 0))
+         (a (verified a (c/capture-slice (start a "M6-slice-source-offset-out-of-bounds" nil) 0 1 0 10 15 7 2) "ERR_INVALID_ARG" 0 0))
+         (a (verified a (c/capture-slice (start a "M6-slice-destination-offset-out-of-bounds" nil) 0 1 0 15 12 7 2) "ERR_INVALID_ARG" 0 0))
+         (a (verified a (c/capture-slice (start a "M6-slice-offset-applied"
+              (marks 201 202 101 (nc 'allreduce (vec 601 101 4104 8200 2 7 0) 0 0 nil) nil)) 0 1 0 10 12 2 2) "" -1 0))
+         (d (add-slot (add-slot b 13 12288 0 8 t) 14 12288 0 8 t))
+         (d (verified d (c/capture-multi (start d "M6-duplicate-destinations-rejected" nil) 0 1 0 2 (vec 10 12) (vec 13 14)) "ERR_INVALID_ARG" 0 0))
+         (d (add-slot d 16 0 0 0 t))
+         (d (verified d (c/capture-multi (start d "M6-513-tensors-rejected" nil) 0 1 0 513 (vec-make 513 16) (vec)) "ERR_INVALID_ARG" 0 0)))
+    (+ (Run-checks a) (Run-checks d))))
+;; As in C, a fork starts from the current stream. Abort joins every branch.
+(def- fork-gaps () -> i64
+  (let* ((b (base (bare) 0)) (s (need (g/adopt-stream (Run-state b) 102) "fork side"))
+         (s (need (g/adopt-stream s 103) "second fork side"))
+         (b (rpc (Run-with-state b s) "CGRAPH_BEGIN" (vec "0") "M6-fork-BEGIN"
+              (list (cu 'stream-sync (vec 101)) (cu 'stream-sync (vec 102)) (cu 'stream-sync (vec 103)) (cu 'capture-begin (vec 101 1))) "" 0 0))
+         (cap (need (m/Session-capture (Run-state b)) "fork capture"))
+         (s (m/Outcome-session (m/set-capture (start b "fork fixture" nil) (m/Graph-with-stream cap 102))))
+         (d (verified (Run-with-state b s) (g/capture-fork (start (Run-with-state b s) "M6-fork-records-on-current-stream"
+              (list (cv 'event-create (vec 2) 201) (cu 'event-record (vec 201 102 0)) (cu 'stream-wait-event (vec 103 201 0)))) 103) "" -1 0))
+         (b (verified b (g/capture-fork (start b "M6-real-fork"
+              (list (cv 'event-create (vec 2) 201) (cu 'event-record (vec 201 101 0)) (cu 'stream-wait-event (vec 102 201 0)))) 102) "" -1 0))
+         (b (verified b (g/abort-capture (start b "M6-abort-auto-joins"
+              (list (cv 'event-create (vec 2) 202) (cu 'event-record (vec 202 102 0)) (cu 'stream-wait-event (vec 101 202 0))
+                    (cv 'capture-end (vec 101) 401) (cu 'graph-destroy (vec 401)) (cu 'event-destroy (vec 201)) (cu 'event-destroy (vec 202))))) "" -1 0))
+         (b (check-state b "M6-abort-unjoined-capture-cleared" (null (m/Session-capture (Run-state b))))))
+    (+ (Run-checks b) (Run-checks d))))
+;; Membership is a rank-set test, and END refuses a captured subgroup that died.
+(def- subgroup-gaps () -> i64
+  (let* ((b (base (m/Settings-with-subgroups (bare) t) 0))
+         (s (need (g/attach-group (Run-state b) 1 602 (map 0 t 4 t) t 50 0) "outside membership"))
+         (b (begin (Run-with-state b s) (vec "0") "M6-membership-BEGIN"))
+         (b (verified b (c/capture-ptr (start b "M6-subgroup-rank-outside-verifier" nil) 1 1 1 0 4096 8192 1 0) "ERR_INVALID_ARG" 0 0))
+         (d (subgraph))
+         (cap (need (m/graph-at (Run-state d) 1) "dead subgroup graph"))
+         (p (need (m/group-at (Run-state d) 1) "dead subgroup"))
+         (o (m/set-group (start d "M6-END-with-dead-subgroup" (list (pf 601 0 -1 1 4392579838715363267 2))) 1 (m/Group-with-aborted p t)))
+         (d (verified d (r/verify-end o cap t) "ERR_DIST_GROUP_ABORTED" -1 0)))
+    (+ (Run-checks b) (Run-checks d))))
+;; Build an unmarked one-shot graph for entry/done deadline tests.
+(def- shot-graph () -> Run
+  (let* ((b (begin (base (m/Settings-with-poll (m/Settings-with-ts-cap (bare) 32) t) 701) (vec "0") "M6-one-shot-BEGIN"))
+         (b (verified b (c/capture-ptr (start b "M6-one-shot-capture"
+              (list (nc 'transport (vec 701 4 0 0 4096 8192) 0 2 nil) (nc 'oneshot (vec 701 101 4096 8192 4 0 0 2) 0 0 nil)))
+              0 1 1 0 4096 8192 1 0) "" -1 0)))
+    (rpc b "CGRAPH_END" (vec) "M6-one-shot-END"
+      (cons (nc 'oneshot (vec 701 101 0 0 0 0 0 1) 0 0 nil) (normal-end (pf 601 0 21 0 2365472707569502120 1))) "" 1 0)))
+;; Both a stalled entered counter and a device fault must abort during polling.
+(def- shot-watch () -> i64
+  (let* ((b (shot-graph))
+         (head (list (pf 601 0 20 1 4597788114537091529 1) (cu 'graph-launch (vec 501 101)) (cv 'clock-ms (vec) 100)))
+         (gone (list (nc 'oneshot-abort (vec 701) 0 0 nil) (nc 'comm-abort (vec 601) 0 0 nil)
+                     (cv 'clock-ms (vec) 161) (cu 'stream-query (vec 101))))
+         (a (rpc b "CGRAPH_RUN" (vec "1") "M6-one-shot-time-limit"
+              (append head (spins 32 nil) (list (cv 'clock-ms (vec) 110) (nc 'oneshot-progress (vec 701) 0 0 (vec 1 0 0)))
+                (spins 32 nil) (list (cv 'clock-ms (vec) 160) (nc 'oneshot-progress (vec 701) 0 0 (vec 1 0 0))) gone)
+              "ERR_DIST_TIMEOUT" -1 0))
+         (d (rpc b "CGRAPH_RUN" (vec "1") "M6-one-shot-fault-while-polling"
+              (append head (spins 32 nil) (list (cv 'clock-ms (vec) 110) (nc 'oneshot-progress (vec 701) 0 0 (vec 1 0 2))) gone)
+              "ERR_DIST_TIMEOUT" -1 0)))
+    (+ (Run-checks a) (Run-checks d))))
+;; Set a group's timeout without changing its negotiated identity.
+(def- group-timeout ((p m/Group) (ms int)) -> m/Group
+  (m/make-Group (m/Group-comm p) (m/Group-gen p) (m/Group-members p) (m/Group-world p) (m/Group-negotiated p)
+    (m/Group-graph-req p) (m/Group-stride p) ms (m/Group-aborted p) (m/Group-channel p) (m/Group-seq p)))
+;; Sparse pre-launch spans must choose the tightest deadline in either ID order.
+(def- span-watch ((one int) (two int) (name str)) -> i64
+  (let* ((b (subgraph)) (s (Run-state b)) (cfg (m/Settings-with-launch-wait (m/Settings-with-poll (bare) t) 1))
+         (s (m/Session-with-groups s (put (put (m/Session-groups s) 1 (group-timeout (need (m/group-at s 1) "span 1") one))
+                2 (group-timeout (need (m/group-at s 2) "span 2") two))))
+         (cap (m/Graph-with-records (need (m/graph-at s 1) "span graph")
+                (pvec-push (pvec-push (pvec-empty) (m/make-Mark 1 0 0 t 0)) (m/make-Mark 2 203 204 nil 0))))
+         (s (m/Session-with-graphs (m/Session-with-groups (need (m/session-new cfg 101) "span settings") (m/Session-groups s))
+              (put (m/Session-graphs s) 1 cap)))
+         (tick (list (dc 'event-query (vec 204) 600 0 0 nil) (dc 'event-query (vec 203) 600 0 0 nil)
+                     (nc 'comm-async-error (vec 602) 0 0 nil) (nc 'comm-async-error (vec 603) 0 0 nil)))
+         (b (rpc (Run-with-state b s) "CGRAPH_RUN" (vec "1") name
+              (append (list (pf 601 0 20 1 2160264431747773858 2) (cu 'graph-launch (vec 501 101)) (cv 'clock-ms (vec) 100))
+                (spins 32 nil) (list (cv 'clock-ms (vec) 110)) tick (spins 32 nil) (list (cv 'clock-ms (vec) 111)) tick
+                (spins 32 nil) (list (cv 'clock-ms (vec) 116)) tick
+                (abort-rows) (list (cv 'clock-ms (vec) 117) (cu 'stream-query (vec 101)))) "ERR_DIST_TIMEOUT" -1 0)))
+    (Run-checks b)))
+;; Stream and event faults are decisive. C ignores a failed health call.
+(def- polling-faults () -> i64
+  (let* ((b (one-coll (base (m/Settings-with-poll (bare) t) 0)))
+         (head (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101)) (cv 'clock-ms (vec) 100)))
+         (gone (list (nc 'comm-abort (vec 601) 0 0 nil) (cv 'clock-ms (vec) 111) (cu 'stream-query (vec 101))))
+         (a (rpc b "CGRAPH_RUN" (vec "1") "M6-stream-fault-while-polling"
+              (append head (list (dc 'stream-query (vec 101) 700 0 0 nil))) "ERR_SESSION_POISONED" -1 700))
+         (f (rpc b "CGRAPH_RUN" (vec "1") "M6-nonsticky-stream-fault-while-polling"
+              (append head (list (dc 'stream-query (vec 101) 1 0 0 nil))) "ERR_SESSION_POISONED" -1 1))
+         (a (check-state a "M6-stream-poll-fault-marks-group" (m/Group-aborted (need (m/group-at (Run-state a) 0) "poll fault group"))))
+         (d (rpc b "CGRAPH_RUN" (vec "1") "M6-event-fault-while-polling"
+              (append head (spins 32 nil) (list (cv 'clock-ms (vec) 110) (dc 'event-query (vec 202) 1 0 0 nil)) gone) "ERR_CUDA" -1 1))
+         (e (rpc b "CGRAPH_RUN" (vec "1") "M6-failed-NCCL-health-call-is-ignored"
+              (append head (spins 32 nil) (list (cv 'clock-ms (vec) 110) (dc 'event-query (vec 202) 600 0 0 nil)
+                      (cu 'event-query (vec 201)) (nc 'comm-async-error (vec 601) 3 0 nil) (cu 'stream-query (vec 101))
+                      (pf 601 0 22 2 2863848987867729625 1))) "" -1 0)))
+    (+ (Run-checks a) (Run-checks d) (Run-checks e) (Run-checks f))))
+;; A zero operator timeout explicitly disables the group deadline.
+(def- zero-watch-limit () -> i64
+  (let* ((cfg (m/make-Settings t t nil 0 nil 1 0 t nil t t nil nil 0 0 0 nil))
+         (b (one-coll (base cfg 0)))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "M6-zero-timeout-override"
+              (append (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101)) (cv 'clock-ms (vec) 100))
+                (spins 32 nil) (list (cv 'clock-ms (vec) 110) (dc 'event-query (vec 202) 600 0 0 nil)
+                      (cu 'event-query (vec 201)) (nc 'comm-async-error (vec 601) 0 0 nil))
+                (spins 32 nil) (list (cv 'clock-ms (vec) 50000) (dc 'event-query (vec 202) 600 0 0 nil)
+                      (nc 'comm-async-error (vec 601) 0 0 nil) (cu 'stream-query (vec 101)) (pf 601 0 22 2 2863848987867729625 1))) "" -1 0)))
+    (Run-checks b)))
+;; A reported NCCL error is decisive after 1 s even with deadlines disabled.
+(def- async-grace () -> i64
+  (let* ((b (one-coll (base (m/make-Settings t t nil 0 nil 1 0 t nil t t nil nil 0 0 0 nil) 0)))
+         (tick (list (dc 'event-query (vec 202) 600 0 0 nil)))
+         (bad (list (nc 'comm-async-error (vec 601) 0 6 nil)))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "M6-NCCL-async-error-grace"
+              (append (list (pf 601 0 20 1 2863848987867729625 1) (cu 'graph-launch (vec 501 101)) (cv 'clock-ms (vec) 100))
+                (spins 32 nil) (list (cv 'clock-ms (vec) 110)) tick (list (cu 'event-query (vec 201))) bad
+                (spins 32 nil) (list (cv 'clock-ms (vec) 1109)) tick bad (spins 32 nil) (list (cv 'clock-ms (vec) 1110)) tick bad
+                (list (nc 'comm-abort (vec 601) 0 0 nil) (cv 'clock-ms (vec) 1111) (cu 'stream-query (vec 101)))) "ERR_DIST_NCCL" -1 0)))
+    (Run-checks b)))
+;; The drain after an abort stops at 10 s and then poisons.
+(def- drain-cap () -> i64
+  (let* ((b (one-coll (base (m/Settings-with-poll (bare) t) 0)))
+         (b (rpc b "CGRAPH_RUN" (vec "1") "M6-post-abort-drain-cap"
+              (list (pf 601 0 20 1 2863848987867729625 1) (dc 'graph-launch (vec 501 101) 1 0 0 nil) (nc 'comm-abort (vec 601) 0 0 nil)
+                    (cv 'clock-ms (vec) 100) (dc 'stream-query (vec 101) 600 0 0 nil) (cv 'clock-ms (vec) 10099)
+                    (cu 'sleep-ns (vec 100000)) (dc 'stream-query (vec 101) 600 0 0 nil) (cv 'clock-ms (vec) 10100))
+              "ERR_SESSION_POISONED" -1 1)))
+    (Run-checks b)))
+;; This adapter has a stopped clock and a stream busy for a set number of polls.
+;; Polling past the ceiling is a named assertion instead of a hang.
+(struct Busy (queries i64) (busy i64) (ceiling i64))
+;; Count stream queries; every other call used by RUN and close succeeds.
+(impl (m/Driver Busy)
+  (def driver-op ((p Busy) (ordinal i64) (op sym) (args vec)) -> (pair Busy m/Reply)
+    (cond
+      ((eq op 'stream-query)
+       (let ((n (+ 1 (Busy-queries p))))
+         (if (> n (Busy-ceiling p)) (error "dist_graph assertion: M6-unbounded-close-poll")
+           (cons (Busy-with-queries p n) (m/make-Reply (if (> n (Busy-busy p)) 0 600) 0 0 nil)))))
+      ((eq op 'event-query) (cons p (m/make-Reply 600 0 0 nil)))
+      ((member op '(capture-state graph-launch sleep-ns clock-ms)) (cons p (m/make-Reply 0 0 0 nil)))
+      (t (error (cat "dist_graph assertion: M6-busy-unexpected-" (str op)))))))
+;; The communicator stays healthy, so only the stream decides the outcome.
+(impl (m/Comm Busy)
+  (def comm-op ((p Busy) (ordinal i64) (op sym) (args vec)) -> (pair Busy m/Reply)
+    (if (member op '(preflight comm-async-error comm-abort)) (cons p (m/make-Reply 0 0 0 nil))
+      (error (cat "dist_graph assertion: M6-busy-unexpected-" (str op))))))
+;; Close must end with a stopped clock. A slow replay must not be cut short: C
+;; has no poll limit there, only group deadlines, which this clock never reaches.
+(def- poll-bounds () -> i64
+  (let* ((b (one-coll (base (m/Settings-with-poll (bare) t) 0)))
+         (stuck (make-Busy 0 9000000 200002)) (slow (make-Busy 0 1100000 1100001))
+         (x (g/close-group (m/request (Run-state b) stuck stuck) 0))
+         (y (g/run-graph (m/request (Run-state b) slow slow) 1 t 1 nil)))
+    (+ (Run-checks b) (ck "M6-stopped-clock-close-status" (equal (m/Outcome-code x) "ERR_SESSION_POISONED"))
+       (ck "M6-stopped-clock-close-two-passes" (= (Busy-queries (m/Outcome-driver x)) 200002))
+       (ck "M6-stopped-clock-group-closed" (null (m/group-at (m/Outcome-session x) 0)))
+       (ck "M6-slow-replay-has-no-poll-limit" (m/ok-p y)))))
+;; A bulk adapter checks acquisition-order disposal without an O(N) oracle tape.
+(struct Bulk (released i64))
+;; Every event is unique, and release must be in acquisition order.
+(impl (m/Driver Bulk)
+  (def driver-op ((p Bulk) (ordinal i64) (op sym) (args vec)) -> (pair Bulk m/Reply)
+    (cond
+      ((eq op 'event-destroy)
+       (if (= (at args 0) (+ 1000 (Bulk-released p)))
+         (cons (make-Bulk (+ 1 (Bulk-released p))) (m/make-Reply 0 0 0 nil))
+         (error "dist_graph assertion: M2-linear-disposal-order")))
+      ((member op '(capture-state stream-sync exec-destroy)) (cons p (m/make-Reply 0 0 0 nil)))
+      (t (error (cat "dist_graph assertion: M2-disposal-unexpected-" (str op)))))))
+;; Build two events per collective in reverse acquisition order, as capture does.
+(def- bulk-graph ((g m/Graph) (i i64) (n i64)) -> m/Graph
+  (if (= i n) g
+    (bulk-graph (m/Graph-with-records (m/Graph-with-events g
+      (cons (+ 1001 (* 2 i)) (cons (+ 1000 (* 2 i)) (m/Graph-events g))))
+      (pvec-push (m/Graph-records g) (m/make-Mark 0 0 0 nil 0))) (+ i 1) n)))
+;; Time only disposal, not graph construction or compilation.
+(def- disposal-sample ((n i64)) -> int !io
+  (let* ((s (Run-state (base (bare) 0))) (g (bulk-graph (m/Graph-with-exec (m/blank-graph 1 101 -1 0) 501) 0 n))
+         (s (m/Session-with-graphs s (map 1 g)))
+         (o (m/request s (make-Bulk 0) (make-Bulk 0))) (start (sys-time-ns))
+         (x (g/free-graph o 1)) (elapsed (- (sys-time-ns) start)))
+    (if (and (m/ok-p x) (= (Bulk-released (m/Outcome-driver x)) (* 2 n)) (null (m/graph-at (m/Outcome-session x) 1))) elapsed
+      (error "dist_graph assertion: M2-linear-disposal-complete"))))
+;; Fourfold growth must remain linear, and 32k collectives must finish below 0.5 s.
+(def disposal-measure () -> vec !io
+  (let* ((warm (disposal-sample 1024)) (small (disposal-sample 8192)) (large (disposal-sample 32768)))
+    (vec small large)))
+;; Timing is checked but not printed, preserving byte-identical mode outputs.
+(def- disposal-scaling () -> i64 !io
+  (let* ((v (disposal-measure)) (small (at v 0)) (large (at v 1)))
+    (+ (ck "M2-32k-disposal-under-half-second" (< large 500000000))
+       (ck "M2-fourfold-disposal-linear-scaling" (<= large (+ (* 8 small) 50000000))))))
+;; Check every specified CUDA sticky code and a control for nonsticky codes.
+(def- fatal-codes ((xs (list int)) (yes bool)) -> i64
+  (if (null xs) 0
+    (+ (ck (cat "CUDA-sticky-" (str (car xs))) (equal yes (m/cuda-fatal-p (car xs)))) (fatal-codes (cdr xs) yes))))
+;; This side-effect-only test entry exits nonzero on the first named failure.
+(def main () -> i64 !io
+  (let ((count (+ (preflight-failure "ERR_DIST_TIMEOUT" 6) (preflight-failure "ERR_DIST_SCHEDULE_MISMATCH" 1)
+                 (preflight-failure "ERR_DIST_NCCL" 3) (preflight-ends) (close-deadlines) (precheck-fault) (implicit-900) (attempted-only) (draining-debt)
+                 (empty-multi 0 0 1 "M4-null-empty-tensors") (empty-multi 4096 0 2 "M4-shared-empty-destinations")
+                 (empty-multi 4096 701 1 "M4-zero-pack-no-transport") (stop-failure) (slice-and-destinations) (fork-gaps) (subgroup-gaps)
+                 (shot-watch) (span-watch 5 50 "M6-tightest-before-loosest") (span-watch 50 5 "M6-loosest-before-tightest")
+                 (polling-faults) (zero-watch-limit) (async-grace) (drain-cap) (poll-bounds) (disposal-scaling) (happy) (validation) (pinned-containment) (multigroup) (capture-failure 3) (capture-failure 4) (partial)
+                 (sparse) (packed) (unjoined) (slot-allocation) (timeout-replay) (oneshot) (host-controls)
+                 (poison-tests) (capture-refusal) (dist-refusal) (driver-900) (nonsticky-driver '(1 2 400 704 713 720 901) 0) (end-errors) (abort-ends) (raw-survivor) (free-in-capture)
+                 (mode-errors) (comm-order) (profile-errors) (nested-begin) (oneshot-abort-order) (slot-invalidation) (raw-invalidation) (bit-63 -9223372036854775808)
+                 (bit-63 9223372036854775808) (bit-63-watch) (span-tests) (teardown-tail)
+                 (fatal-codes '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999) t)
+                 (fatal-codes '(0 1 2 5 600 701 703 704 708 711 713 720 901 904) nil))))
+    (print (cat "[PASS] dist_graph: " (str count) " C-oracle checks"))
+    0))
+;; alien-run and native ELF share the same entry, not separate test paths.
+(def xa-cli-main () -> i64 !io (main))

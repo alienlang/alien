@@ -1,0 +1,239 @@
+#!/usr/bin/env alien-run
+;;; Run from the repository root. Each mutation has its own source snapshot,
+;;; native ELF and PID namespace. Build failures do not count as kills.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Replace exactly one anchor in one production module; never change the suite.
+(struct Mut (name str) (file str) (old str) (new str))
+;; Paths are relative to the repo, except the isolated per-mutant work directory.
+(def- modules () -> str "ext/ml/rt_aln/dist_graph")
+;; Compile the same adversarial executable for every run.
+(def- suite () -> str "tests/ml/rt_aln/dist/dist_graph_test.aln")
+;; Name each individual sticky code deletion, including the contiguous range.
+(def- sticky ((codes (list i64))) -> (list Mut)
+  (if (null codes) nil
+    (let* ((rc (car codes)) (test (cat "(= rc " (str rc) ")"))
+           (name (cat "remove-CUDA-sticky-" (str rc))) (range "(and (>= rc 714) (<= rc 719))"))
+      (cons (if (and (>= rc 714) (<= rc 719))
+              (make-Mut name "dg_model.aln" range (cat "(and (not " test ") (>= rc 714) (<= rc 719))"))
+              (make-Mut name "dg_model.aln" test "nil"))
+        (sticky (cdr codes))))))
+;; Capture, validation, rollback, replay ordering and NCCL error domain variants.
+(def- changes () -> (list Mut)
+  (append (sticky '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999))
+    (list
+      (make-Mut "reject-negative-pointer-encoding" "dg_model.aln" "(>= x -9223372036854775808)" "(>= x 0)")
+      (make-Mut "reject-unsigned-high-bit" "dg_model.aln" "(< x 18446744073709551616)" "(< x 9223372036854775808)")
+      (make-Mut "treat-NCCL-3-as-CUDA-sticky" "dg_model.aln" "(let ((code (Reply-data r)))"
+        "(let* ((next (if (= (Reply-rc r) 3) (Outcome-with-session next (poison (Outcome-session next) 3)) next)) (code (Reply-data r)))")
+      (make-Mut "treat-NCCL-4-as-CUDA-sticky" "dg_model.aln" "(let ((code (Reply-data r)))"
+        "(let* ((next (if (= (Reply-rc r) 4) (Outcome-with-session next (poison (Outcome-session next) 4)) next)) (code (Reply-data r)))")
+      (make-Mut "overwrite-first-failure" "dg_model.aln" "(if (ok-p primary) cleanup" "(if t cleanup")
+      (make-Mut "internalize-replay-marks" "dg_collective.aln" "(vec event stream 1)" "(vec event stream 0)")
+      (make-Mut "record-post-mark-after-bad-NCCL" "dg_collective.aln" "(finish (if (m/ok-p sent) (mark sent post stream) sent))"
+        "(finish (mark (m/clear-error sent) post stream))")
+      (make-Mut "use-wrong-NCCL-average" "dg_collective.aln" "(= meta 1)) 4 meta)" "(= meta 1)) 1 meta)")
+      (make-Mut "ignore-configured-stride" "dg_collective.aln" "(stride (m/mark-stride cfg p))" "(stride 1)")
+      (make-Mut "ignore-capture-id-on-side-stream" "dist_graph.aln" "(= (m/Graph-capture-id g) (m/Outcome-extra q))" "t")
+      (make-Mut "externalize-fork-and-join" "dist_graph.aln" "(vec e source 0)" "(vec e source 1)")
+      (make-Mut "permit-repeat-4097" "dg_replay.aln" "(> repeat 4096)" "(> repeat 4097)")
+      (make-Mut "use-capture-op-for-replay" "dg_replay.aln" "(if (m/ok-p local) 20 -1)" "(if (m/ok-p local) 21 -1)")
+      (make-Mut "drop-drain-wait-clamp" "dg_wire.aln" "(if (> ms 25000) 25000 ms)" "ms"))))
+;; Handles, first-reason poison, capture refusal and buffer invalidation.
+(def- model-faults () -> (list Mut)
+  (list
+    (make-Mut "permit-zero-handles" "dg_model.aln" "(def handle-p ((x int)) -> bool (not (= x 0)))"
+      "(def handle-p ((x int)) -> bool t)")
+    (make-Mut "reject-bit-63-handles" "dg_model.aln" "(def handle-p ((x int)) -> bool (not (= x 0)))"
+      "(def handle-p ((x int)) -> bool (> x 0))")
+    (make-Mut "cap-unsigned-handles" "dg_model.aln" "(def handle-p ((x int)) -> bool (not (= x 0)))"
+      "(def handle-p ((x int)) -> bool (and (not (= x 0)) (< x 9223372036854775808)))")
+    (make-Mut "permit-wide-slot-handles" "dg_model.aln" "(< x 1152921504606846976)"
+      "(<= x 1152921504606846976)")
+    (make-Mut "reject-span-ending-at-2-64" "dg_model.aln" "(<= (+ (u64 addr) bytes) 18446744073709551616)"
+      "(< (+ (u64 addr) bytes) 18446744073709551616)")
+    (make-Mut "ignore-signed-address-alias" "dg_model.aln" "(let* ((p (u64 ptr)) (gs"
+      "(let* ((p ptr) (gs")
+    (make-Mut "last-fatal-reason-wins" "dg_model.aln" "(if (= (Session-poison s) 0) (Session-with-poison s (if (= why 0) -1 why)) s)"
+      "(Session-with-poison s (if (= why 0) -1 why))")
+    (make-Mut "call-driver-after-poison" "dg_model.aln" "  (def (cu d c !e :where (Driver d !e)) ((o (Outcome d c)) (op sym) (args vec)) -> (Outcome d c) !e\n    (let ((v (require-live o)))"
+      "  (def (cu d c !e :where (Driver d !e)) ((o (Outcome d c)) (op sym) (args vec)) -> (Outcome d c) !e\n    (let ((v o))")
+    (make-Mut "skip-live-capture-query" "dg_model.aln" "    (if (or (null ss) (not (ok-p o))) o\n      (let ((q (cu o 'capture-state"
+      "    (if t o\n      (let ((q (cu o 'capture-state")
+    (make-Mut "accept-invalidated-capture" "dg_model.aln" "(not (= (Outcome-value q) 0))"
+      "(= (Outcome-value q) 1)")
+    (make-Mut "treat-906-as-query-fault" "dg_model.aln" "(= (Outcome-raw q) 906)"
+      "(= (Outcome-raw q) 907)")
+    (make-Mut "report-wrong-refusal-status" "dg_model.aln" "(Outcome-with-raw (fail q code) 900)"
+      "(Outcome-with-raw (fail q code) 901)")
+    (make-Mut "treat-query-fault-as-recoverable" "dg_model.aln" "(t (poisoned (Outcome-with-raw q (if (= (Session-poison (Outcome-session q)) 0) 999 (Outcome-raw q)))))"
+      "(t q)")
+    (make-Mut "query-fault-overwrites-sticky-code" "dg_model.aln" "(if (= (Session-poison (Outcome-session q)) 0) 999 (Outcome-raw q))"
+      "999")
+    (make-Mut "failed-fence-is-recoverable" "dg_model.aln" "(if (ok-p x) x (poisoned x))"
+      "x")
+    (make-Mut "stale-only-first-slot-graph" "dg_model.aln" "(put gs (car ids) (Graph-with-error g \"ERR_STALE_HANDLE\")) gs) (cdr ids) h)"
+      "(put gs (car ids) (Graph-with-error g \"ERR_STALE_HANDLE\")) gs) nil h)")
+    (make-Mut "stale-only-first-raw-graph" "dg_model.aln" "(put gs (car ids) (Graph-with-error g \"ERR_STALE_HANDLE\")) gs) (cdr ids) p bytes)"
+      "(put gs (car ids) (Graph-with-error g \"ERR_STALE_HANDLE\")) gs) nil p bytes)")
+    (make-Mut "check-only-first-buffer" "dg_model.aln" "(touches-p refs (cdr ids) p bytes)"
+      "nil")
+    (make-Mut "match-only-exact-address" "dg_model.aln" "(or (= a p) (and (< a (+ p bytes)) (< p (+ a n))))"
+      "(= a p)")
+    (make-Mut "overlap-includes-adjacent-byte" "dg_model.aln" "(< p (+ a n))"
+      "(<= p (+ a n))")
+    (make-Mut "overlap-includes-adjacent-below" "dg_model.aln" "(< a (+ p bytes))"
+      "(<= a (+ p bytes))")
+    (make-Mut "ignore-release-inside-capture" "dg_model.aln" "(Session-with-capture s (Graph-with-error cap \"ERR_CUDA\"))"
+      "s")
+    (make-Mut "poison-from-abort-status" "dg_model.aln" "      (Outcome-with-calls (Outcome-with-comm o (car p)) (+ 1 (Outcome-calls o)))))"
+      "      (Outcome-with-calls (Outcome-with-comm (if (= (Reply-rc (cdr p)) 0) o (Outcome-with-session o (poison (Outcome-session o) (Reply-rc (cdr p))))) (car p)) (+ 1 (Outcome-calls o)))))")))
+;; Mark creation, span checks and buffer registration.
+(def- enqueue-faults () -> (list Mut)
+  (list
+    (make-Mut "omit-mark-allocation-rollback" "dg_collective.aln" "(drop-pair done (list a b))"
+      "done")
+    (make-Mut "mode-error-fails-marks" "dg_collective.aln" "(pre (new-event (m/clear-error enter)))"
+      "(pre (new-event enter))")
+    (make-Mut "leave-relaxed-mode-set" "dg_collective.aln" "(restore (if relaxed (m/cu"
+      "(restore (if nil (m/cu")
+    (make-Mut "forget-secondary-buffer" "dg_collective.aln" "(m/note-buffer (m/note-buffer cap src (* n (dtype-width dt)))"
+      "(m/note-buffer (m/note-buffer cap src 0)")
+    (make-Mut "gather-span-ignores-world" "dg_collective.aln" "(not (m/span-p dst (* (if (= op 2) (* count (m/Group-world p)) count) (dtype-width dt))))"
+      "(not (m/span-p dst (* count (dtype-width dt))))")
+    (make-Mut "skip-source-span-check" "dg_collective.aln" "(not (m/span-p src (* n (dtype-width dt))))"
+      "nil")
+    (make-Mut "permit-slice-ending-at-2-64" "dg_collective.aln" "(>= (+ a bytes) 18446744073709551616)"
+      "(> (+ a bytes) 18446744073709551616)")
+    (make-Mut "drop-bit-63-mark-flag" "dg_collective.aln" "(records (if (not (= pre 0))"
+      "(records (if (> pre 0)")
+    (make-Mut "drop-bit-63-channel" "dg_collective.aln" "(barrier (not (= channel 0)))"
+      "(barrier (> channel 0))")
+    (make-Mut "abort-capture-after-driver-900" "dg_wire.aln" "(= (m/Outcome-raw live) 900)"
+      "(= (m/Outcome-raw live) 9000)")
+    (make-Mut "forget-driver-900-failure" "dg_wire.aln" "(m/set-capture live (m/Graph-with-error cap \"ERR_CUDA\"))"
+      "live")
+    (make-Mut "keep-capture-after-error" "dg_wire.aln" "(t (g/abort-capture live))"
+      "(t live)")
+    (make-Mut "admit-unsigned-drain-overflow" "dg_wire.aln" "(number (at xs 0) 0 2147483647)))\n           (if ms"
+      "(number (at xs 0) 0 4294967295)))\n           (if ms")
+    (make-Mut "swap-gather-op" "dg_wire.aln" "(slot-call o 2 xs)"
+      "(slot-call o 3 xs)")))
+;; Begin, END, FREE, survivors and communicator close.
+(def- lifecycle-faults () -> (list Mut)
+  (list
+    (make-Mut "begin-outside-thread-local-mode" "dist_graph.aln" "'capture-begin (vec stream 1)"
+      "'capture-begin (vec stream 0)")
+    (make-Mut "map-begin-refusal-to-ERR_CUDA" "dist_graph.aln" "(m/require-idle o ss \"ERR_DIST_TIMEOUT\")"
+      "(m/require-idle o ss \"ERR_CUDA\")")
+    (make-Mut "begin-fence-failure-is-recoverable" "dist_graph.aln" "(if (m/ok-p x) (sync-each x (cdr ss)) (m/poisoned x))"
+      "(if (m/ok-p x) (sync-each x (cdr ss)) x)")
+    (make-Mut "forget-declared-begin-failure" "dist_graph.aln" "(if (= pg -1) o (remember-pending o pg gen))"
+      "o")
+    (make-Mut "drop-survivors" "dist_graph.aln" "(put (m/Session-graphs s) (m/Graph-id g) (m/Graph-with-error g \"ERR_INVALID_ARG\"))"
+      "(m/Session-graphs s)")
+    (make-Mut "replay-survivors" "dist_graph.aln" "(m/Graph-with-error g \"ERR_INVALID_ARG\")"
+      "g")
+    (make-Mut "repeat-exec-destroy-on-retry" "dist_graph.aln" "(next (if (m/ok-p ex) (m/Graph-with-exec g 0) g))"
+      "(next g)")
+    (make-Mut "lose-exec-of-graph-without-events" "dist_graph.aln" "(if (m/ok-p raw) (dispose-list" "(if t (dispose-list")
+    (make-Mut "retry-already-freed-event" "dist_graph.aln" "(m/Graph-with-events g (reverse hs))"
+      "(m/Graph-with-events g (m/Graph-events g))")
+    (make-Mut "destroy-exec-as-raw-graph" "dist_graph.aln" "'exec-destroy"
+      "'graph-destroy")
+    (make-Mut "skip-mode-restore-poison" "dist_graph.aln" "(if (m/ok-p r) r (m/poisoned r))"
+      "r")
+    (make-Mut "skip-mode-enter-poison" "dist_graph.aln" "(if (and cap (not (m/ok-p x))) (m/poisoned x) x)"
+      "x")
+    (make-Mut "end-error-never-poisons" "dist_graph.aln" "(m/Outcome-with-session o (m/poison (m/Outcome-session o) rc))"
+      "o")
+    (make-Mut "abort-null-graph-poisons" "dist_graph.aln" "(seal-end x (car end) nil)" "(seal-end x (car end) t)")
+    (make-Mut "abort-error-never-poisons" "dist_graph.aln" "(seal-end x (car end) nil)" "x")
+    (make-Mut "end-901-poisons" "dist_graph.aln" "(= rc 901) (= rc 904) (and"
+      "(= rc 904) (and")
+    (make-Mut "end-904-poisons" "dist_graph.aln" "(= rc 901) (= rc 904) (and"
+      "(= rc 901) (and")
+    (make-Mut "lose-stuck-capture" "dist_graph.aln" "(if (= (m/Session-poison (m/Outcome-session x)) 0) nil g)"
+      "nil")
+    (make-Mut "publish-failed-capture" "dist_graph.aln" "(or (not (equal (m/Graph-error g) \"\")) (not (m/ok-p joins))"
+      "(or (not (m/ok-p joins))")
+    (make-Mut "lose-raw-destroy-failure" "dist_graph.aln" "(m/Graph-with-exec (if (m/ok-p drop) (m/Graph-with-raw g 0) g) exec)"
+      "(m/Graph-with-exec (m/Graph-with-raw g 0) exec)")
+    (make-Mut "skip-handle-snapshot" "dist_graph.aln" "(m/Graph-with-refs g (m/Session-slots s))"
+      "g")
+    (make-Mut "destroy-comm-after-failed-fence" "dist_graph.aln" "(m/nc-release sync 'comm-abort"
+      "(m/nc-release sync 'comm-destroy")
+    (make-Mut "lookup-group-before-capture" "dist_graph.aln" "((and (not (m/ok-p idle)) (= (m/Outcome-raw idle) 900)) idle)\n               ((null p) (m/fail idle \"ERR_INVALID_ARG\"))"
+      "((null p) (m/fail idle \"ERR_INVALID_ARG\"))\n               ((and (not (m/ok-p idle)) (= (m/Outcome-raw idle) 900)) idle)")
+    (make-Mut "destroy-aborted-comm" "dist_graph.aln" "(if (= (m/Group-comm p) 0) x"
+      "(if nil x")))
+;; Abort order, stream faults and replay prechecks.
+(def- replay-faults () -> (list Mut)
+  (list
+    (make-Mut "keep-aborted-comm-handle" "dg_replay.aln" "(m/Group-with-comm (m/Group-with-aborted p t) 0)"
+      "(m/Group-with-aborted p t)")
+    (make-Mut "omit-multi-group-aborts" "dg_replay.aln" "(abort-next a targets (+ id 1))"
+      "a")
+    (make-Mut "call-NCCL-after-stream-fault" "dg_replay.aln" "(t (cons (abort-state w (m/Graph-used g) 0) nil))"
+      "(t (cons (abort-replay w g s t t) nil))")
+    (make-Mut "leave-group-live-after-stream-fault" "dg_replay.aln" "(t (cons (abort-state w (m/Graph-used g) 0) nil))"
+      "(t (cons w nil))")
+    (make-Mut "raise-device-abort-too-early" "dg_replay.aln" "(abort-replay x g s t (> i first))"
+      "(abort-replay x g s t t)")
+    (make-Mut "never-raise-device-abort" "dg_replay.aln" "(abort-replay x g s t (> i first))"
+      "(abort-replay x g s t nil)")
+    (make-Mut "drain-after-failed-commit" "dg_replay.aln" "(abort-replay end g stream nil nil)"
+      "(abort-replay end g stream t nil)")
+    (make-Mut "local-launch-failure-is-recoverable" "dg_replay.aln" "(launch-local x exec stream (- left 1)) (m/poisoned x)"
+      "(launch-local x exec stream (- left 1)) x")
+    (make-Mut "skip-local-stale-check" "dg_replay.aln" "           ((not (equal (m/Graph-error g) \"\")) (m/fail o \"ERR_STALE_HANDLE\"))\n           (t (let*"
+      "           (t (let*")
+    (make-Mut "skip-dist-capture-query" "dg_replay.aln" "(t (m/require-idle o (list stream) \"ERR_INVALID_ARG\"))"
+      "(t o)")
+    (make-Mut "profile-failure-fails-replay" "dg_replay.aln" "(if (m/ok-p e) e (m/clear-error e))"
+      "e")
+    (make-Mut "sticky-profile-strands-peers" "dg_replay.aln" "(if (m/ok-p y) p (cons (abort-replay y g s nil nil) nil))"
+      "p")
+    (make-Mut "skip-replay-commit" "dg_replay.aln" "(end (if (and commit p) (exchange x pg p 22"
+      "(end (if (and nil p) (exchange x pg p 22")))
+;; A compile or sandbox failure is a gate failure, not a useful killed mutant.
+(def- ensure ((p bool) (detail str)) -> bool
+  (if p t (error (cat "dist_graph_mutate: " detail))))
+;; Verify that the anchor is unambiguous and substitute it in the snapshot.
+(def- patch! ((dir str) (mut Mut)) -> bool (!fs !fs-ro)
+  (let* ((file (sh/path-join dir (Mut-file mut))) (text (read-file file)) (old (Mut-old mut)))
+    (if (ensure (and (>= (s/index-of text old) 0) (= (s/index-of text old) (s/last-index-of text old)))
+                (cat (Mut-name mut) " target must occur exactly once"))
+      (progn (write-file file (s/replace-all text old (Mut-new mut))) t) nil)))
+;; Execute only in a fresh PID namespace, bounded by an external timeout.
+(def- isolated ((exe str)) -> vec !exec
+  (sh/exec-cmd (list "timeout" "5" "unshare" "--user" "--map-current-user" "--pid" "--fork"
+                    "--mount-proc" "--kill-child" "--" exe) ""))
+;; Build failures, generic crashes, timeouts and surviving mutants fail closed.
+(def- run-one ((dir str) (mut Mut)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((src (sh/path-join dir "src")) (exe (sh/path-join dir "mutant")))
+    (if (and (ensure (sh/copy-tree (modules) src) "copying module directory") (patch! src mut))
+      (let ((built (sh/exec-cmd (list "timeout" "15" "./build/alien" "-O1" "--file" (suite)
+                                      "--lib-dir" src "--lib-dir" "lib" "--link-exe" exe) "")))
+        (if (ensure (= (at built 0) 0) (cat (Mut-name mut) " did not compile: " (at built 2)))
+          (let* ((res (isolated exe)) (err (at res 2)) (start (s/index-of err "dist_graph assertion: ")))
+            (if (ensure (and (= (at res 0) 1) (>= start 0))
+                        (cat (Mut-name mut) " was not killed by an assertion: " (str res)))
+              (progn (print (cat "[KILLED] " (Mut-name mut) ": " (car (s/split-lines err)))) 1) 0)) 0)) 0)))
+;; Only increment the count after an ELF fails a named runtime assertion.
+(def- execute ((xs (list Mut)) (kills i64)) -> i64 (!fs !fs-ro !exec !io !try)
+  (if (null xs) kills
+    (let* ((mut (car xs)) (hit (sh/with-temp-dir "dist-graph-mutant" (lambda ((d str)) (run-one d mut)))))
+      (execute (cdr xs) (+ kills hit)))))
+;; Establish the unmutated control before evaluating the named mutants.
+(def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
+  (let* ((control (sh/exec-cmd (list "./build/alien-run" "--no-cache" "--lib-dir" (modules) "--lib-dir" "lib" (suite)) ""))
+         (ok (ensure (and (= (at control 0) 0) (s/contains (at control 1) "[PASS] dist_graph:"))
+                     (cat "unmutated suite failed: " (str control))))
+         (probe (isolated "/bin/true")))
+    (if (and ok (ensure (= (at probe 0) 0) (cat "required PID namespace unavailable: " (str probe))))
+      (let* ((mutants (append (changes) (model-faults) (enqueue-faults) (lifecycle-faults) (replay-faults))) (kills (execute mutants 0)))
+        (if (ensure (and (>= kills 30) (= kills (len mutants))) "mutation gate below the required minimum")
+          (progn (print (cat "[PASS] dist_graph: " (str kills) " compiled runtime mutants killed")) 0) 1)) 1)))
