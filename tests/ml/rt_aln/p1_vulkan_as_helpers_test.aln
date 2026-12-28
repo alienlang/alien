@@ -1,0 +1,659 @@
+;;; The ML rt_aln runner discovers this suite by its _test.aln suffix.
+;;; Run the freestanding helpers without a GPU, a Vulkan loader, or a C fixture.
+(import sh :as sh)
+(import str :as s)
+(import emit_vulkan_spirv :as emit)
+
+(extern-c dl-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c dl-sym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c dl-close "dlclose" ((lib c-ptr)) -> i32)
+
+;; Runs an external build or audit tool and reports both streams on failure.
+(def- run! ((args (list str))) -> str !exec
+  (let ((r (sh/exec-cmd args "")))
+    (if (= (at r 0) 0) (at r 1)
+      (error (cat (string-join args " ") ": " (at r 1) "\n" (at r 2))))))
+
+;; Evaluates fixture rows in order.
+(def- (each a !e) ((f (fn (a) any !e)) (rows (list a))) -> any !e
+  (if (null rows) nil (progn (funcall f (car rows)) (each f (cdr rows)))))
+
+;; Compares status or exact output and counts successful assertions.
+(def- expect! ((checks int) (label str) (want any) (got any)) -> any (!io !ffi)
+  (if (equal want got)
+    (ffi-write-i64 checks 0 (+ (ffi-read-i64 checks 0) 1))
+    (error (cat label ": expected " (str want) ", got " (str got)))))
+
+;; All and only the symbols called by the retained Vulkan adapters.
+(def- exports () -> (list str)
+  '("spv_as_verify_flow" "spv_as_verify_interface" "spv_as_verify_layout"
+    "vkops_buf_size" "vkops_check_limits" "vkops_compute_family" "vkops_copy_err"
+    "vkops_dev_score" "vkops_embed_ids_ok" "vkops_format_vk_err" "vkops_has_ext"
+    "vkops_job_check" "vkops_pack_info" "vkops_pick_memory" "vkops_prepare_op"
+    "vkops_slot_commit" "vkops_slot_find" "vkops_slot_free" "vkops_slot_pop" "vkops_validate_xfer"))
+
+;; Drops load addresses and sizes from nm's portable format, keeping name and type.
+(def- symbol-rows ((rows (list str))) -> (list str)
+  (if (null rows) nil
+    (let ((fields (s/split-ws (car rows))))
+      (cons (cat (at fields 0) " " (at fields 1)) (symbol-rows (cdr rows))))))
+
+;; Adds the required global text symbol kind to each manifest entry.
+(def- export-rows ((names (list str))) -> (list str)
+  (if (null names) nil (cons (cat (car names) " T") (export-rows (cdr names)))))
+
+;; Compiles and verifies both target objects, then checks the native DSO's complete ABI.
+(def- build! ((checks int) (dir str) (arch str) (ld str) (nm str) (readelf str)) -> str (!io !exec !ffi)
+  (let ((so (sh/path-join dir "vulkan_as_helpers.so")))
+    (each (lambda ((cpu str))
+      (let* ((target (cat cpu "-linux")) (obj (sh/path-join dir (cat target ".o"))))
+        (run! (list "build/alien" "--alien-s" "--target" target "--verify-ir" "--file"
+                    "ext/ml/rt_aln/core/vulkan_as_helpers.als" "--out-obj" obj))
+        (expect! checks (cat target " object undefined symbols") "" (run! (list nm "-u" obj)))
+        (if (equal cpu arch) (run! (list ld "-shared" "--no-undefined" "-o" so obj)) nil)))
+      '("x86_64" "aarch64"))
+    (expect! checks "exact dynamic text exports"
+      (export-rows (exports))
+      (symbol-rows (s/split-lines (s/trim (run! (list nm "-D" "--defined-only" "-P" so))))))
+    (expect! checks "DSO undefined symbols" "" (run! (list nm "-D" "-u" so)))
+    (expect! checks "DSO has no library dependencies" nil (s/contains (run! (list readelf "-d" so)) "(NEEDED)"))
+    so))
+
+;; Writes C-ABI little-endian bytes without alignment assumptions.
+(def- put32! ((p int) (off i64) (v i64)) -> any !ffi
+  (ffi-write-u16 p off (fxand v 65535))
+  (ffi-write-u16 p (+ off 2) (fxshr v 16)))
+
+;; Copies fixture bytes to a raw output or input frame.
+(def- put-text! ((p int) (off i64) (text str) (i i64)) -> any !ffi
+  (if (>= i (len text)) nil
+    (progn (ffi-write-u8 p (+ off i) (byte text i)) (put-text! p off text (+ i 1)))))
+
+;; Writes consecutive u32 words, such as SPIR-V instructions or push constants.
+(def- put32s! ((p int) (off i64) (xs (list i64))) -> any !ffi
+  (if (null xs) nil
+    (progn (put32! p off (car xs)) (put32s! p (+ off 4) (cdr xs)))))
+
+;; Writes consecutive i64 ABI words (including unsigned bit patterns).
+(def- put64s! ((p int) (off i64) (xs (list int))) -> any !ffi
+  (if (null xs) nil
+    (progn (ffi-write-i64 p off (car xs)) (put64s! p (+ off 8) (cdr xs)))))
+
+;; Reads native output words into an exact comparison list.
+(def- read32s ((p int) (off i64) (n i64)) -> (list i64) !ffi
+  (if (= n 0) nil (cons (ffi-read-u32 p off) (read32s p (+ off 4) (- n 1)))))
+
+;; Reads an entire fixture frame including padding, reserved fields and canaries.
+(def- read64s ((p int) (off i64) (n i64)) -> (list int) !ffi
+  (if (= n 0) nil (cons (ffi-read-i64 p off) (read64s p (+ off 8) (- n 1)))))
+
+;; Checks signed VkResult formatting and bounded, NUL-terminated copies byte for byte.
+(def- text-cases! ((checks int) (lib int)) -> any (!io !ffi)
+  (let ((copy (dl-sym lib "vkops_copy_err")) (fmt (dl-sym lib "vkops_format_vk_err"))
+        (msg (ffi-alloc-buf 8)) (out (ffi-alloc-buf 40)))
+    (put-text! msg 0 "abc" 0)
+    (put-text! msg 4 "def" 0)
+    (each (lambda (r)
+      (let ((cap (at r 0)) (n (at r 1)) (expected (at r 2)))
+        (ffi-memset out 165 40)
+        (expect! checks (cat "copy length " (str r)) (len expected)
+          (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) copy out cap msg n))
+        (if (> cap 0)
+          (expect! checks "copy bytes and NUL" t
+            (and (ffi-span-eq out 0 expected) (= (ffi-read-u8 out (len expected)) 0))) nil)
+        (expect! checks "copy did not write beyond its NUL" 165 (ffi-read-u8 out (if (> cap 0) (+ (len expected) 1) 0)))))
+      '((0 7 "") (-1 7 "") (1 7 "") (3 7 "ab") (8 7 "abc") (8 -1 "") (8 2 "ab")))
+    (each (lambda (r)
+      (let ((rc (at r 0)) (full (at r 1)))
+        (each (lambda ((cap i64))
+          (let ((n (if (<= cap (len full)) (- cap 1) (len full))))
+            (ffi-memset out 165 40)
+            (expect! checks (cat "format length " (str rc) "/" (str cap)) n
+              (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) fmt out cap msg 7 rc))
+            (expect! checks "format bytes, NUL and sentinel" t
+              (and (ffi-span-eq out 0 (sub full 0 n)) (= (ffi-read-u8 out n) 0)
+                   (= (ffi-read-u8 out (+ n 1)) 165)))))
+          '(1 4 5 14 15 16 17 24 26 39))))
+      '((0 "abc") (-4 "abc (VkResult -4)") (2 "abc (VkResult 2)")
+        (-2147483648 "abc (VkResult -2147483648)") (2147483647 "abc (VkResult 2147483647)")
+        (4294967296 "abc")))
+    (ffi-free-buf msg 8)
+    (ffi-free-buf out 40)))
+
+;; Checks signed token kinds, unsigned vocabulary boundaries and exact byte spans.
+(def- id-cases! ((checks int) (lib int)) -> any (!io !ffi)
+  (let* ((f (dl-sym lib "vkops_embed_ids_ok")) (mem (ffi-alloc-buf 24)) (ids (+ mem 1)))
+    (put32s! ids 0 '(0 4 2147483648 4294967295))
+    (each (lambda (r)
+      (expect! checks (cat "embed ids " (str r)) (at r 4)
+        (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) f ids (at r 0) (at r 1) (at r 2) (at r 3))))
+      '((0 0 -1 3 1) (16 -1 5 0 0) (8 2 5 0 1) (7 2 5 0 0) (8 2 4 0 0)
+        (8 2 5 1 1) (16 3 4294967295 0 1) (16 3 4294967295 1 0)
+        (16 3 4294967295 9 1) (16 4 4294967295 0 0) (16 1 4294967296 0 0)
+        (16 1 0 0 0) (-1 1 5 0 0) (16 9223372036854775807 5 2 0)))
+    (put64s! ids 0 '(4 -1))
+    (each (lambda (r)
+      (expect! checks (cat "embed i64 " (str r)) (at r 3)
+        (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) f ids (at r 0) (at r 1) (at r 2) 2)))
+      '((8 1 5 1) (7 1 5 0) (8 1 4 0) (16 2 5 0)))
+    (ffi-free-buf mem 24)))
+
+;; Checks the dispatch adapter's early return and destination pre-seeding policy.
+(def- job-cases! ((checks int) (lib int)) -> any (!io !ffi)
+  (let ((check (dl-sym lib "vkops_job_check")))
+    (each (lambda (r)
+      (expect! checks (cat "job " (at r 0)) (at r 5)
+        (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) check (at r 1) (at r 2) (at r 3) (at r 4))))
+      '(("missing output before copy seed" 13 0 4 1 -2)
+        ("missing output with unsigned high bit" 11 0 -9223372036854775808 1 -2)
+        ("missing output for unknown op" 15 0 4 1 -2)
+        ("zero bytes before copy seed" 13 0 0 1 1)
+        ("zero bytes with a destination" 11 1 0 1 1)
+        ("zero bytes for unknown op" 15 0 0 0 1)
+        ("strided copy always seeds" 13 1 4 0 2)
+        ("strided copy with unsigned high bit" 13 1 -1 2 2)
+        ("ordinary op does not seed" 0 1 7 3 0)
+        ("unknown op reaches dispatch" 15 1 4 1 0)
+        ("present flag can be any nonzero word" 13 -1 4 0 2)
+        ("reverse cast does not seed" 12 1 7 3 0)
+        ("odd cast output below logical bytes" 11 1 5 3 0)
+        ("odd cast output exactly logical bytes" 11 1 6 3 0)
+        ("odd cast output has trailing bytes" 11 1 7 3 2)
+        ("odd cast output with unsigned high bit" 11 1 -9223372036854775808 3 2)
+        ("even cast never seeds" 11 1 9 4 0)
+        ("zero count never seeds" 11 1 1 0 0)
+        ("negative odd count never seeds" 11 1 1 -1 0)
+        ("largest u32 count exact fit" 11 1 8589934590 4294967295 0)
+        ("largest u32 count with trailing bytes" 11 1 8589934591 4294967295 2)
+        ("first odd count above u32 never seeds" 11 1 8589934595 4294967297 0)
+        ("signed max count never seeds" 11 1 -1 9223372036854775807 0)))))
+
+;; Checks score order and the allocation rounding/overflow/error precedence.
+(def- scalar-cases! ((checks int) (lib int)) -> any (!io !ffi)
+  (let ((score (dl-sym lib "vkops_dev_score")) (size (dl-sym lib "vkops_buf_size")))
+    (each (lambda (r)
+      (expect! checks (cat "device score " (str r)) (at r 4)
+        (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) score (at r 0) (at r 1) (at r 2) (at r 3))))
+      '((4198400 2 0 0 5) (4198400 1 63 31 4) (4198400 3 0 0 3) (4198400 4 0 0 2)
+        (4200000 99 0 0 1) (4198399 2 0 0 0) (4198400 2 4294967295 0 0) (4198400 2 0 4294967295 0)))
+    (each (lambda (r)
+      (expect! checks (cat "buffer size " (str r)) (at r 2)
+        (call-c-fn (c-fn (i64 i64) -> i64) size (at r 0) (at r 1))))
+      '((0 16 16) (0 15 -3) (15 16 16) (16 16 16) (17 32 32) (17 31 -3) (33 32 -3)
+        (33 64 48) (-1 -1 -3) (-1 4294967295 -7) (-15 4294967295 -7) (-16 4294967295 -3)
+        (4294967280 4294967295 4294967280) (4294967295 4294967295 -3)
+        (9223372036854775807 9223372036854775807 -3)))))
+
+;; Tests complete records, exact extension matching, and first compute-capable queue.
+(def- enum-cases! ((checks int) (lib int)) -> any (!io !ffi)
+  (let ((has (dl-sym lib "vkops_has_ext")) (queue (dl-sym lib "vkops_compute_family"))
+        (exts (ffi-alloc-buf 520)) (name (ffi-alloc-buf 257)) (q (ffi-alloc-buf 72)))
+    (put-text! exts 0 "VK_other" 0)
+    (put-text! exts 260 "VK_test" 0)
+    (put-text! name 0 "VK_test" 0)
+    (each (lambda (r)
+      (expect! checks (cat "extension " (str r)) (at r 3)
+        (call-c-fn (c-fn (c-ptr i64 i64 c-ptr i64) -> i64) has exts (at r 0) (at r 1) name (at r 2))))
+      '((520 2 7 1) (520 1 7 0) (519 9 7 0) (520 99 6 0) (520 99 257 1) (520 -1 7 0)))
+    (ffi-memset name 65 257)
+    (ffi-memset exts 65 256)
+    (each (lambda (r)
+      (expect! checks (cat "full extension name " (str r)) (at r 1)
+        (call-c-fn (c-fn (c-ptr i64 i64 c-ptr i64) -> i64) has exts 260 1 name (at r 0))))
+      '((255 0) (256 1) (257 0)))
+    (put32s! q 0 '(2 0))
+    (put32s! q 24 '(1 1))
+    (put32s! q 48 '(3 1))
+    (each (lambda (r)
+      (expect! checks (cat "queue " (str r)) (at r 2)
+        (call-c-fn (c-fn (c-ptr i64 i64) -> i64) queue q (at r 0) (at r 1))))
+      '((72 3 2) (72 999 2) (71 3 4294967295) (72 2 4294967295) (-1 3 4294967295)))
+    (ffi-free-buf exts 520) (ffi-free-buf name 257) (ffi-free-buf q 72)))
+
+;; Validates coherent/cached ranking and all five compute-limit thresholds independently.
+(def- limit-cases! ((checks int) (lib int)) -> any (!io !ffi)
+  (let ((pick (dl-sym lib "vkops_pick_memory")) (limits (dl-sym lib "vkops_check_limits"))
+        (mp (ffi-alloc-buf 268)) (lim (ffi-alloc-buf 244)) (out (ffi-alloc-buf 16)))
+    (put32s! mp 0 '(3 8 0 6 0 14))
+    (expect! checks "cached beats uncached" 2 (call-c-fn (c-fn (c-ptr i64) -> i64) pick mp 260))
+    (expect! checks "short memory properties" 4294967295 (call-c-fn (c-fn (c-ptr i64) -> i64) pick mp 259))
+    (put32! mp 0 2)
+    (expect! checks "uncached fallback" 1 (call-c-fn (c-fn (c-ptr i64) -> i64) pick mp 260))
+    (put32! mp 0 1)
+    (expect! checks "cached but not coherent/visible" 4294967295 (call-c-fn (c-fn (c-ptr i64) -> i64) pick mp 260))
+    (put32! mp 0 4294967295)
+    (put32! mp 20 0) (put32! mp 252 14) (put32! mp 260 14)
+    (expect! checks "last representable memory type" 31 (call-c-fn (c-fn (c-ptr i64) -> i64) pick mp 268))
+    (put32! mp 252 0)
+    (expect! checks "memory type 32 ignored" 1 (call-c-fn (c-fn (c-ptr i64) -> i64) pick mp 268))
+    (put32s! lim 32 '(40 17))
+    (put32s! lim 216 '(2048 0 65536 0 256 64 16))
+    (put32! out 12 165)
+    (expect! checks "inclusive compute minimums" 1 (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) limits lim 244 out 12))
+    (expect! checks "derived caps and sentinel" '(17 65535 65535 165) (read32s out 0 4))
+    (put32s! lim 220 '(4 8))
+    (each (lambda (r)
+      (let ((off (at r 0)) (min-val (at r 1)))
+        (put32! lim off (- min-val 1))
+        (expect! checks (cat "below compute minimum at " (str off)) 0
+          (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) limits lim 244 out 12))
+        (expect! checks "caps still written for ineligible device" '(17 4 8 165) (read32s out 0 4))
+        (put32! lim off min-val)))
+      '((32 40) (216 2048) (232 256) (236 64) (240 16)))
+    (ffi-memset out 0 16)
+    (expect! checks "short limits input" 0 (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) limits lim 243 out 12))
+    (expect! checks "short limits output" 0 (call-c-fn (c-fn (c-ptr i64 c-ptr i64) -> i64) limits lim 244 out 11))
+    (expect! checks "short caps call wrote nothing" '(0 0 0 0) (read32s out 0 4))
+    (ffi-free-buf mp 268) (ffi-free-buf lim 244) (ffi-free-buf out 16)))
+
+;; Seeds the physical fields populated by the adapter before a slot goes live.
+(def- slot! ((slots int) (idx i64) (gen int) (logical int) (allocated int) (flags i64)) -> any !ffi
+  (let ((off (* idx 64)))
+    (put64s! slots off (list (+ idx 1) 0 logical allocated gen))
+    (put32! slots (+ off 40) flags)))
+
+;; Exercises generation wrap, full/nonempty summaries, allocation limits and retired teardown.
+(def- slots-cases! ((checks int) (lib int) (slots int)) -> any (!io !ffi)
+  (let ((find (dl-sym lib "vkops_slot_find")) (commit (dl-sym lib "vkops_slot_commit"))
+        (free (dl-sym lib "vkops_slot_free")) (pop (dl-sym lib "vkops_slot_pop"))
+        (bmp (ffi-alloc-buf 536)) (meta (ffi-alloc-buf 168)))
+    (put64s! bmp 0 '(9223372036854775807)) ; first 63 occupied, highest bit free
+    (put64s! bmp 512 '(0 1 165))
+    (put64s! meta 128 '(63 1024 0))
+    (slot! slots 63 281474976710655 17 32 0)
+    (each (lambda (r)
+      (expect! checks (cat "find slot " (str r)) (at r 3)
+        (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) find bmp (at r 0) meta (at r 1) (at r 2))))
+      '((528 160 0 63) (528 160 65 63) (528 160 64 -1) (527 160 0 -2) (528 159 0 -2)))
+    (put32! meta 152 1)
+    (expect! checks "lost beats allocation cap" -5
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) find bmp 528 meta 160 1))
+    (put32! meta 152 0)
+    (each (lambda ((idx i64))
+      (expect! checks "reject invalid slot index" 0
+        (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) commit slots 262144 bmp 528 meta 160 idx)))
+      '(-1 4096))
+    (expect! checks "short slot array rejected" 0
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) commit slots 262143 bmp 528 meta 160 63))
+    (expect! checks "wrapped generation skips zero" 4159
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) commit slots 262144 bmp 528 meta 160 63))
+    (expect! checks "committed generation and flag" '(1 1) (read64s slots (+ (* 63 64) 32) 2))
+    (expect! checks "filled first bitmap word" -1 (ffi-read-i64 bmp 0))
+    (expect! checks "full/nonempty summaries" '(1 1 165) (read64s bmp 512 3))
+    (expect! checks "commit updates active and allocated bytes" '(64 1056) (read64s meta 128 2))
+    (expect! checks "next free word" 64 (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) find bmp 528 meta 160 0))
+    (put64s! bmp 512 '(-1))
+    (expect! checks "all words full" -2 (call-c-fn (c-fn (c-ptr i64 c-ptr i64 i64) -> i64) find bmp 528 meta 160 0))
+    (put64s! bmp 512 '(1))
+    (expect! checks "stale handle" -6
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) free slots 262144 bmp 528 meta 160 8255))
+    (expect! checks "normal free returns the adapter's index" 63
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) free slots 262144 bmp 528 meta 160 4159))
+    (expect! checks "free clears the full summary, not nonempty" '(0 1 165) (read64s bmp 512 3))
+    (expect! checks "free updates active and allocated bytes" '(63 1024) (read64s meta 128 2))
+    (expect! checks "adapter still owns slot resource release" 1 (ffi-read-u32 slots (+ (* 63 64) 40)))
+    (ffi-memset bmp 0 528)
+    (ffi-memset meta 0 160)
+    (slot! slots 4095 5 9 16 0)
+    (expect! checks "last slot handle" 28671
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) commit slots 262144 bmp 528 meta 160 4095))
+    (put32! meta 156 1)
+    (expect! checks "retire on failed wait" 4096
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) free slots 262144 bmp 528 meta 160 28671))
+    (expect! checks "retirement decrements only active count" '(0 16) (read64s meta 128 2))
+    (expect! checks "retired flag" 3 (ffi-read-u32 slots (+ (* 4095 64) 40)))
+    (expect! checks "retiring twice fails" -6
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) free slots 262144 bmp 528 meta 160 28671))
+    (put64s! bmp 0 '(4)) (put64s! bmp 520 '(-9223372036854775807))
+    (each (lambda (r)
+      (expect! checks "pop occupied slots in order" (at r 1)
+        (call-c-fn (c-fn (c-ptr i64) -> i64) pop bmp (at r 0))))
+      '((527 -1) (528 2) (528 4095) (528 -1)))
+    (expect! checks "pop cleared summaries and preserved sentinel" '(0 0 165) (read64s bmp 512 3))
+    (expect! checks "pop cleared highest bit" 0 (ffi-read-i64 bmp 504))
+    (ffi-free-buf bmp 536) (ffi-free-buf meta 168)))
+
+;; Covers handle generation, flags, and unsigned transfer bounds including no-op order.
+(def- xfer-cases! ((checks int) (lib int) (slots int)) -> any (!io !ffi)
+  (let ((xfer (dl-sym lib "vkops_validate_xfer")))
+    (each (lambda (r)
+      (expect! checks (cat "transfer " (str r)) (at r 4)
+        (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) xfer slots (at r 0) (at r 1) (at r 2) (at r 3))))
+      '((262144 4159 17 1 63) (262144 4159 18 1 -2) (262144 4159 1 0 -2)
+        (262144 4159 0 0 4096) (262144 4159 -1 1 -2) (262143 4159 1 1 -6)
+        (262144 8255 0 0 -6) (262144 0 0 0 -6) (262144 1152921504606851135 0 0 -6)
+        (262144 28671 0 0 -6)))
+    (slot! slots 4095 6 -2 -1 1)
+    (expect! checks "unsigned span inclusive" 4095
+      (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) xfer slots 262144 28671 -2 1))
+    (expect! checks "unsigned span rejects one above" -2
+      (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) xfer slots 262144 28671 -1 1))
+    (ffi-write-i64 slots (* 4095 64) 0)
+    (expect! checks "live flag alone does not resolve" -6
+      (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) xfer slots 262144 28671 0 1))))
+
+;; Compares the whole VulkanInfo frame, including truncation, zero padding and unsigned scalars.
+(def- info-cases! ((checks int) (lib int)) -> any (!io !ffi)
+  (let ((info (dl-sym lib "vkops_pack_info")) (out (ffi-alloc-buf 448)) (want (ffi-alloc-buf 448))
+        (props (ffi-alloc-buf 328)) (meta (ffi-alloc-buf 160)))
+    (put32s! props 0 '(4198400 77 4660 22136 2))
+    (put-text! props 20 "GPU" 0) (put-text! props 24 "not copied" 0)
+    (put32! props 324 4294967295)
+    (put-text! meta 0 "libvulkan.so" 0)
+    (put64s! meta 128 '(9 -9223372036854775808 17))
+    (ffi-memset out 165 440)
+    (put64s! out 440 '(165)) (put64s! want 440 '(165))
+    (each (lambda (r)
+      (expect! checks "short info span" -2
+        (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64) -> i64) info out (at r 0) props (at r 1) meta (at r 2))))
+      '((439 328 160) (440 327 160) (440 328 159)))
+    (expect! checks "short info span did not clear output" 165 (ffi-read-u8 out 0))
+    (put-text! want 0 "GPU" 0) (put-text! want 256 "libvulkan.so" 0)
+    (put32s! want 384 '(4198400 4660 22136 2))
+    (put64s! want 400 '(4294967295 1 9 -9223372036854775808 17))
+    (expect! checks "pack info" 0
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64) -> i64) info out 440 props 328 meta 160))
+    (expect! checks "exact info bytes including canary" (read64s want 0 56) (read64s out 0 56))
+    (put-text! props 20 (s/repeat "d" 256) 0) (put-text! meta 0 (s/repeat "l" 128) 0)
+    (put32! meta 152 1)
+    (put-text! want 0 (s/repeat "d" 255) 0) (put-text! want 256 (s/repeat "l" 127) 0)
+    (put64s! want 408 '(0))
+    (expect! checks "pack info for lost device" 0
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64) -> i64) info out 440 props 328 meta 160))
+    (expect! checks "lost flag and terminated full names" (read64s want 0 56) (read64s out 0 56))
+    (ffi-free-buf out 448) (ffi-free-buf want 448) (ffi-free-buf props 328) (ffi-free-buf meta 160)))
+
+;; Golden push words and dispatch shapes for all 15 kernels, plus planner error boundaries.
+;; Rows are (name kernel nbufs_opt params status push_words gx gy packed [handles]).
+(def- plan-rows () -> (list any)
+  '(("add, grid clamped" 0 3 (130) 0 (130) 2 1 201342977)
+    ("swiglu, rounds up grid" 1 3 (65) 0 (65) 2 1 201342977)
+    ("rmsnorm weighted" 2 515 (5 8 897988541) 0 (5 8 897988541 1) 2 1 201342977)
+    ("rmsnorm dummy" 2 515 (5 8 897988541) 0 (5 8 897988541 0) 2 1 234881025 (4097 0 4099 4100))
+    ("softmax" 3 2 (1 7) 0 (1 7) 1 1 16385)
+    ("rope backward" 4 4 (5 3 8 3) 0 (5 3 8 1) 1 1 2199224598529)
+    ("gemm, both grid caps" 5 3 (17 33 3 9 0) 0 (17 33 3 1 0) 2 1 201342977)
+    ("gemm k=0 still dispatches" 5 3 (2 3 0 0 1) 0 (2 3 0 0 1) 1 1 201342977)
+    ("gemv" 6 3 (5 3 1) 0 (5 3 1) 2 1 201342977)
+    ("q8 gemv" 7 4 (3 33) 0 (3 33) 2 1 2199224598529)
+    ("embed i64" 8 3 (4 8 9 2) 0 (4 8 9 2) 1 1 201342977)
+    ("q4 gemv" 9 4 (3 64 32) 0 (3 64 32) 2 1 2199224598529)
+    ("sdpa grouped heads" 10 4 (2 4 2 3 5 7 8 1056964608 2) 0 (24 4 2 2 3 5 7 8 1056964608 1) 2 1 2199224598529)
+    ("cast to half, odd length" 11 2 (129) 0 (129) 2 1 16385)
+    ("cast from half" 12 2 (127) 0 (127) 1 1 16385)
+    ("copy3d" 13 2 (2 3 4 1 32 7 2 40 8) 0 (2 3 4 1 32 7 2 40 8) 1 1 16385)
+    ("copy3d ignores strides for singleton axes" 13 2 (1 1 4 1 -1 -1 2 -1 -1) 0 (1 1 4 1 0 0 2 0 0) 1 1 16385)
+    ("q4 gemm" 14 4 (2 3 64 32) 0 (2 3 64 32) 2 1 2199224598529)
+    ("add in-place" 0 3 (1) 0 (1) 1 1 67125249 (4097 4098 4097 4100))
+    ("add no-op" 0 3 (0) 1 () 0 0 201342977)
+    ("resolve before no-op" 0 3 (0) -6 () 0 0 -1 (4097 8194 4099 4100))
+    ("add overflow" 0 3 (2147483648) -7 () 0 0 201342977)
+    ("add needs one byte beyond slot" 0 3 (3) -2 () 0 0 335560705 (4097 4098 4101 4100))
+    ("GEMM output aliases input" 5 3 (0 2 3) -2 () 0 0 67125249 (4097 4098 4097 4100))
+    ("GEMM output fits exactly" 5 3 (32 64 1) 0 (32 64 1 0 0) 2 1 201342977)
+    ("GEMM output is one byte short" 5 3 (1 3 1) -2 () 0 0 335560705 (4097 4098 4101 4100))
+    ("rope rejects odd width" 4 4 (1 2 3) -2 () 0 0 2199224598529)
+    ("embed bad kind precedes no-op" 8 3 (0 8 9 3) -2 () 0 0 201342977)
+    ("q4 group does not divide K" 9 4 (3 48 32) -2 () 0 0 2199224598529)
+    ("q4 zero N precedes invalid group" 9 4 (0 48 0) 1 () 0 0 2199224598529)
+    ("sdpa invalid head grouping" 10 4 (2 4 3 3 5 7 8) -2 () 0 0 2199224598529)
+    ("sdpa checks storage capacity" 10 4 (2 4 2 3 8 7 8) -2 () 0 0 2199224598529)
+    ("half packing needs fourth allocated byte" 11 2 (1) -2 () 0 0 40961 (4097 4101 4099 4100))
+    ("copy3d overlapping rows" 13 2 (2 3 4 1 32 7 2 40 3) -2 () 0 0 16385)
+    ("copy3d last indices fit exactly" 13 2 (2 3 4 1998 32 7 1988 40 8) 0 (2 3 4 1998 32 7 1988 40 8) 1 1 16385)
+    ("copy3d source index at bound" 13 2 (2 3 4 1999 32 7 1988 40 8) -2 () 0 0 16385)
+    ("copy3d destination index at bound" 13 2 (2 3 4 1998 32 7 1989 40 8) -2 () 0 0 16385)
+    ("copy3d last source index overflows" 13 2 (2 3 4 1 2147483647 7 2 40 8) -7 () 0 0 16385)
+    ("copy3d rejects null descriptor" 13 65538 () -2 () 0 0 -1)
+    ("invalid kernel" 15 2 () -2 () 0 0 16385)
+    ("invalid buffer count" 0 5 (1) -2 () 0 0 -1)))
+
+;; Pads the supplied push words to Vulkan's fixed 10-word output frame.
+(def- pad-push ((pc (list i64)) (n i64)) -> (list i64)
+  (cond
+    ((= n 0) nil)
+    ((null pc) (cons 0 (pad-push nil (- n 1))))
+    (t (cons (car pc) (pad-push (cdr pc) (- n 1))))))
+
+;; Compares all output words and guard bytes, and reads the resolved request span fields.
+(def- planner! ((checks int) (lib int) (slots int)) -> any (!io !ffi)
+  (let ((plan (dl-sym lib "vkops_prepare_op")) (req (ffi-alloc-buf 200)) (out (ffi-alloc-buf 64)))
+    (each (lambda ((i i64)) (slot! slots i 1 8192 8208 1)) '(1 2 3 4))
+    (slot! slots 5 1 11 3 1)
+    (each (lambda (r)
+      (let ((label (at r 0)) (opts (at r 2)) (rc (at r 4)) (packed (at r 8))
+            (hs (if (> (len r) 9) (at r 9) '(4097 4098 4099 4100))) (pc (at r 5)))
+        (ffi-memset req 0 192) (ffi-memset out 165 64)
+        (put64s! req 0 (cons (at r 1) hs))
+        (put64s! req 104 '(2 1))
+        (put64s! req 120 (at r 3))
+        (expect! checks label rc
+          (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) plan slots 262144 req 192 out 56 opts))
+        (expect! checks (cat label " output canary") -6510615555426900571 (ffi-read-i64 out 56))
+        (if (= packed -1)
+          (expect! checks (cat label " early exit leaves output alone")
+            '(2779096485 2779096485 2779096485 2779096485 2779096485 2779096485 2779096485
+              2779096485 2779096485 2779096485 2779096485 2779096485 2779096485 2779096485)
+            (read32s out 0 14))
+          (progn
+            (expect! checks (cat label " push words") (pad-push pc 10) (read32s out 0 10))
+            (expect! checks (cat label " workgroup grid") (list (at r 6) (at r 7)) (read32s out 40 2))
+            (expect! checks (cat label " packed indices") packed (ffi-read-i64 out 48))))))
+      (plan-rows))
+    (expect! checks "short slot table" -2
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) plan slots 262143 req 192 out 56 3))
+    (expect! checks "short request" -2
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) plan slots 262144 req 191 out 56 3))
+    (expect! checks "short response" -2
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) plan slots 262144 req 192 out 55 3))
+    (put64s! req 0 '(2 4097 0 4099 0))
+    (put64s! req 120 '(5 8 897988541))
+    (expect! checks "planner fills request from slots" 0
+      (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64 i64) -> i64) plan slots 262144 req 192 out 56 515))
+    (expect! checks "resolved logical and allocated request spans" '(8192 0 8192 0 8208 0 8208 0) (read64s req 40 8))
+    (ffi-free-buf req 200) (ffi-free-buf out 64)))
+
+;; Extracts a byte LUT directly from the adapter's generated overlay, without compiling a header.
+(def- lut-bytes ((header str) (tag str)) -> (list str)
+  (let* ((start (string-find header tag 0))
+         (open (string-find header "{" start))
+         (close (string-find header "}" open)))
+    (s/split-str (sub header (+ open 1) close) ",")))
+
+;; Copies decimal LUT bytes from the generated overlay into the native byte slice.
+(def- put-lut! ((lut int) (i i64) (values (list str))) -> any !ffi
+  (if (null values) nil
+    (let ((v (s/parse-int-strict (s/trim (car values)))))
+      (ffi-write-u8 lut i v)
+      (put-lut! lut (+ i 1) (cdr values)))))
+
+;; Loads the exact 256 metadata and 256 ID-mode bytes used by the adapter.
+(def- load-lut! ((checks int) (lut int)) -> any (!io !ffi)
+  (let* ((header (emit/emit-vulkan-spirv-header))
+         (meta (lut-bytes header "rt_spv_gen_op_meta[256]"))
+         (mode (lut-bytes header "rt_spv_gen_op_idmode[256]")))
+    (expect! checks "production SPIR-V LUT sizes" '(256 256) (list (len meta) (len mode)))
+    (put-lut! lut 0 meta)
+    (put-lut! lut 256 mode)))
+
+;; Dispatches one layout/flow pass through its flattened C ABI.
+(def- spv-pass! ((f int) (words int) (wbytes i64) (ids int) (ibytes i64) (lut int) (lbytes i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i64 c-ptr i64 c-ptr i64) -> i64) f words wbytes ids ibytes lut lbytes))
+
+;; Writes one SPIR-V instruction per row. An empty row emits an invalid zero word count.
+(def- insts! ((words int) (off i64) (rows (list any))) -> i64 !ffi
+  (if (null rows) off
+    (let ((inst (car rows)))
+      (if (null inst)
+        (progn (put32! words off 0) (insts! words (+ off 4) (cdr rows)))
+        (let ((n (len inst)))
+          (put32! words off (+ (* 65536 n) (car inst)))
+          (put32s! words (+ off 4) (cdr inst))
+          (insts! words (+ off (* 4 n)) (cdr rows)))))))
+
+;; Checks success and every layout error including its exact word offset.
+(def- layout-cases! ((checks int) (f int) (words int) (ids int) (lut int)) -> any (!io !ffi)
+  (let ((preamble '((17 1) (14 0 1) (15 5 1 0))))
+    (each (lambda (r)
+      (ffi-memset ids 0 256)
+      (let ((n (insts! words 20 (append (if (at r 3) preamble nil) (at r 4)))))
+        (expect! checks (at r 0) (+ (* (at r 1) 4294967296) (at r 2))
+          (spv-pass! f words n ids 256 lut 512))))
+      '(("simple layout" 0 0 t ())
+        ("layout zero word count" 1 5 nil (()))
+        ("layout unsupported opcode" 2 5 nil ((256)))
+        ("layout section order" 3 14 t ((17 1)))
+        ("layout body outside function" 4 14 t ((253)))
+        ("layout nested function" 5 19 t ((54 1 2 0 1) (54 1 3 0 1)))
+        ("layout excess end" 6 14 t ((56)))
+        ("layout missing result" 7 14 t ((19)))
+        ("layout id at bound" 8 14 t ((19 8)))
+        ("layout duplicate id" 9 16 t ((19 1) (19 1)))
+        ("layout pointer arity" 10 14 t ((32 1 12)))
+        ("layout variable storage missing" 11 14 t ((59 1 2)))
+        ("layout short decoration" 12 14 t ((71 1)))
+        ("layout decoration target zero" 13 14 t ((71 0 2)))
+        ("layout decoration target just below bound" 0 0 t ((71 7 2) (72 7 0 35 0)))
+        ("layout decoration target at bound" 13 14 t ((71 8 2)))
+        ("layout member decoration target at bound" 13 14 t ((72 8 0 35 0)))
+        ("layout missing function end" 14 19 t ((54 1 2 0 1)))
+        ("layout missing memory model" 15 5 nil ((17 1)))
+        ("layout missing entry point" 16 5 nil ((17 1) (14 0 1)))))
+    (each (lambda (row)
+      (expect! checks "layout short ABI span" 4294967296
+        (spv-pass! f words (at row 0) ids (at row 1) lut (at row 2))))
+      '((-1 256 512) (20 63 512) (20 256 511)))
+    (put32! words 20 196622)
+    (expect! checks "layout truncated instruction" 4294967301 (spv-pass! f words 24 ids 256 lut 512))
+    (ffi-memset ids 0 256)
+    (let ((n (insts! words 20 (append preamble
+                '((71 1 2) (72 1 0 35 0) (71 2 34 0) (71 2 33 0) (30 1 3) (59 3 2 12) (32 3 12 1))))))
+      (expect! checks "layout records forward decorations" 0 (spv-pass! f words n ids 256 lut 512))
+      (expect! checks "struct and member offsets" '(30 0 0 1 1 1 0 0) (read32s ids 32 8))
+      (expect! checks "storage variable metadata" '(59 12 3 6 0 0 0 0) (read32s ids 64 8))
+      (expect! checks "pointer storage and pointee" '(32 12 1 0 0 0 0 0) (read32s ids 96 8)))))
+
+;; Fills consecutive operand words while preserving the instruction header.
+(def- fill-operands! ((words int) (off i64) (end i64) (id i64)) -> any !ffi
+  (if (>= off end) nil
+    (progn (put32! words off id) (fill-operands! words (+ off 4) end id))))
+
+;; Tests flow errors on bounded fixtures with controlled pass-1 metadata.
+(def- flow-cases! ((checks int) (f int) (words int) (ids int) (lut int)) -> any (!io !ffi)
+  (each (lambda (r)
+    (ffi-memset ids 0 256)
+    (put32! ids 32 21) (put32! ids 60 1) ; id 1: seen type
+    (put32! ids 64 43) (put32! ids 92 1) ; id 2: seen value
+    (put32! ids 128 248) ; id 4: forward label
+    (put32! ids 160 43) ; id 5: defined but not yet seen
+    (let ((n (insts! words 20 (at r 3))))
+      (expect! checks (at r 0) (+ (* (at r 1) 4294967296) (at r 2))
+        (spv-pass! f words n ids 256 lut 512))))
+    '(("flow success" 0 0 ((54 1 3 0 1) (248 4) (128 1 6 2 2) (253) (56)))
+      ("flow zero word count" 1 5 (()))
+      ("flow out-of-bound operand" 18 5 ((128 1 3 8 2)))
+      ("flow undefined operand" 19 5 ((128 1 3 7 2)))
+      ("flow label as value" 20 5 ((128 1 3 4 2)))
+      ("flow forward value use" 21 5 ((128 1 3 5 2)))
+      ("flow label outside function" 22 5 ((248 4)))
+      ("flow open block at function end" 23 12 ((54 1 3 0 1) (248 4) (56)))
+      ("flow instruction outside block" 24 10 ((54 1 3 0 1) (253)))
+      ("flow merge needs branch" 25 15 ((54 1 3 0 1) (248 4) (247 4 0) (253)))
+      ("flow variable outside first block" 26 13 ((54 1 3 0 1) (248 4) (253) (59 1 6 7)))
+      ("flow local variable with wrong storage" 27 12 ((54 1 3 0 1) (248 4) (59 1 6 12)))))
+  (put32! words 20 (+ (* 65 65536) 17))
+  (expect! checks "flow instruction above 64-word mask" 73014444037 (spv-pass! f words 280 ids 256 lut 512))
+  (expect! checks "flow short id frame" 4294967296 (spv-pass! f words 20 ids 63 lut 512))
+  ;; A tagged fixture opcode with 63 reference operands exercises the top mask bit.
+  (ffi-write-u8 lut 200 8)
+  (ffi-write-u8 lut 456 0)
+  (put32! words 20 (+ (* 64 65536) 200))
+  (fill-operands! words 24 276 2)
+  (expect! checks "flow accepts all 63 seen operands" 0 (spv-pass! f words 276 ids 256 lut 512))
+  (put32! words 272 8)
+  (expect! checks "flow checks highest operand bit" 77309411333 (spv-pass! f words 276 ids 256 lut 512))
+  (ffi-write-u8 lut 200 15))
+
+;; Writes per-ID metadata in the layout-produced ABI: opcode, storage, pointee and decorations.
+(def- spv-id! ((ids int) (id i64) (fields (list i64))) -> any !ffi
+  (put32s! ids (* 32 id) fields))
+
+;; Exercises each interface result, including the full-width member offset mask.
+(def- interface-cases! ((checks int) (f int) (ids int)) -> any (!io !ffi)
+  (each (lambda (r)
+    (ffi-memset ids 0 256)
+    (spv-id! ids 1 (at r 3)) (spv-id! ids 2 (at r 4))
+    (spv-id! ids 3 (at r 5)) (spv-id! ids 4 (at r 6))
+    (expect! checks (at r 0) (+ (* (at r 1) 4294967296) (at r 2))
+      (call-c-fn (c-fn (c-ptr i64) -> i64) f ids 256)))
+    '(("interface storage buffer" 0 0 (59 12 2 6) (32 12 3) (30 0 0 1 1 1) (29 0 0 16))
+      ("interface pointer is invalid" 28 1 (59 12 3 6) () (30) ())
+      ("interface pointee at bound" 29 1 (59 12 2 6) (32 12 8) () ())
+      ("interface descriptor decoration missing" 30 1 (59 12 2 2) (32 12 3) (30 0 0 1 1 1) ())
+      ("interface block member offset missing" 31 1 (59 12 2 6) (32 12 3) (30 0 0 1 1 0) ())
+      ("interface push member mask incomplete" 32 1 (59 9 2) (32 9 3) (30 0 0 1 32 2147483647) ())
+      ("interface complete 32-member push block" 0 0 (59 9 2) (32 9 3) (30 0 0 1 32 4294967295) ())
+      ("interface input needs builtin" 33 1 (59 1 2) (32 1 3) (21) ())
+      ("interface input builtin" 0 0 (59 1 2 8) (32 1 3) (21) ())
+      ("interface unsupported storage" 34 1 (59 2 2) (32 2 3) (21) ())
+      ("interface local variables excluded" 0 0 (59 7 0 0 0 0 1) () () ())
+      ("interface runtime array needs stride" 35 4 () () () (29))
+      ("interface duplicate push blocks" 36 0 (59 9 2) (32 9 3) (30 0 0 1 1 1) (59 9 2))))
+  (expect! checks "short interface metadata" 120259084288 (call-c-fn (c-fn (c-ptr i64) -> i64) f ids 63)))
+
+;; Runs all three verifier passes on a real emitted shader or probe with a fresh ID table.
+(def- emitted-case! ((checks int) (label str) (module-words (list i64)) (lut int) (layout int) (flow int) (interface int))
+  -> any (!io !ffi)
+  (let* ((wn (* 4 (len module-words))) (in (* 32 (at module-words 3)))
+         (words (ffi-alloc-buf wn)) (ids (ffi-alloc-buf in)))
+    (put32s! words 0 module-words)
+    (expect! checks (cat label " layout") 0 (spv-pass! layout words wn ids in lut 512))
+    (expect! checks (cat label " flow") 0 (spv-pass! flow words wn ids in lut 512))
+    (expect! checks (cat label " interface") 0 (call-c-fn (c-fn (c-ptr i64) -> i64) interface ids in))
+    (ffi-free-buf words wn) (ffi-free-buf ids in)))
+
+;; Verifies all shipped emitter outputs and checks exact failures with compact golden inputs.
+(def- spirv! ((checks int) (lib int)) -> any (!io !ffi)
+  (let ((lut (ffi-alloc-buf 512)) (words (ffi-alloc-buf 512)) (ids (ffi-alloc-buf 256))
+        (layout (dl-sym lib "spv_as_verify_layout")) (flow (dl-sym lib "spv_as_verify_flow"))
+        (interface (dl-sym lib "spv_as_verify_interface")))
+    (load-lut! checks lut)
+    (layout-cases! checks layout words ids lut)
+    (flow-cases! checks flow words ids lut)
+    (interface-cases! checks interface ids)
+    (each (lambda ((k i64))
+      (emitted-case! checks (cat "kernel " (str k)) (emit/emit-spv-kernel k) lut layout flow interface))
+      '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14))
+    (each (lambda ((p i64))
+      (emitted-case! checks (cat "probe " (str p)) (emit/emit-spv-probe p) lut layout flow interface))
+      '(0 1 2 3))
+    (ffi-free-buf lut 512) (ffi-free-buf words 512) (ffi-free-buf ids 256)))
+
+;; Loads the standard-ABI DSO eagerly so any unintended runtime import also fails here.
+(def- exercise! ((checks int) (so str)) -> any (!io !ffi)
+  (let ((lib (dl-open so 2)) (slots (ffi-alloc-buf 262144)))
+    (if (= lib 0) (error (cat "dlopen failed: " so)) nil)
+    (text-cases! checks lib) (id-cases! checks lib) (scalar-cases! checks lib)
+    (job-cases! checks lib) (enum-cases! checks lib) (limit-cases! checks lib)
+    (slots-cases! checks lib slots) (xfer-cases! checks lib slots)
+    (info-cases! checks lib) (planner! checks lib slots) (spirv! checks lib)
+    (ffi-free-buf slots 262144)
+    (expect! checks "dlclose" 0 (dl-close lib))))
+
+;; Standard rt_aln runner entry point; the native ABI audit requires Linux ELF tooling.
+(def main () -> i64 (!io !ffi !fs-ro !exec !try)
+  (let* ((os (s/trim (run! '("uname" "-s")))) (arch (s/trim (run! '("uname" "-m"))))
+         (ld (sh/which "ld")) (nm (sh/which "nm")) (readelf (sh/which "readelf")))
+    (cond
+      ((or (not (equal os "Linux")) (not (or (equal arch "x86_64") (equal arch "aarch64"))))
+       (print "[SKIP-SUITE] Vulkan helpers: requires Linux on x86-64 or AArch64") 0)
+      ((or (null ld) (null nm) (null readelf))
+       (print "[SKIP-SUITE] Vulkan helpers: ld, nm, or readelf not found") 0)
+      (t (sh/with-temp-dir "vulkan-as-helpers"
+           (lambda ((dir str))
+             (let ((checks (ffi-alloc-buf 8)))
+               (exercise! checks (build! checks dir arch ld nm readelf))
+               (print (cat "[PASS] Vulkan helpers: " (str (ffi-read-i64 checks 0))
+                           " checks; " (str (len (exports))) " exports; 0 undefined symbols"))
+               (ffi-free-buf checks 8)
+               0)))))))
