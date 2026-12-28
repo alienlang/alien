@@ -1375,6 +1375,14 @@
       "tests/media/webp_anim_enc_mods/boundaries_refusals_refusals.aln"
       "tests/media/webp_vp8/golden_mods/budget_lpf_vp8_cases.aln"
       "tests/media/webp_vp8/golden_mods/budget_lpf_vp8_helpers.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/restart_huffman_bits.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/restart_huffman_tables.aln"
+      "tests/media/sdk_c_driver/full_profile_mods/spatial_decode.aln"
+      "tests/media/sdk_c_driver/full_profile_mods/spatial_probe.aln"
+      "tests/media/w5_camera/cases_b_mods/oracles_filter_reference.aln"
+      "tests/media/w5_camera/cases_b_mods/oracles_filter_run.aln"
+      "tests/media/wasm_parity/simd_mods/r4_builtins.aln"
+      "tests/media/wasm_parity/simd_mods/r4_edges.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

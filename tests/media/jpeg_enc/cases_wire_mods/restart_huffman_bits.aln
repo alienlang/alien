@@ -1,0 +1,46 @@
+;;; tests/media/jpeg_enc/cases_wire_mods/restart_huffman_bits.aln -- Entropy byte unstuffing and exact Huffman block bit counts.
+
+(module jpeg_enc.cases_wire_mods.restart_huffman_bits
+  (export unstuff-loop skip-huff-blk)
+
+  ;; Unstuffs entropy bytes s[p..end) into a u8-vec for exact interval-0 bit counting.
+  (def unstuff-loop ((s str) (p i64) (end i64) (out !u8-vec) (oi i64)) -> (values u8-vec i64)
+    (if (fx>= p end)
+      (values out oi)
+      (let ((b (byte s p)))
+        (if (fx= b 255)
+          (unstuff-loop s (fx+ p 2) end (u8-vec-set out oi 255) (fx+ oi 1))
+          (unstuff-loop s (fx+ p 1) end (u8-vec-set out oi b) (fx+ oi 1))))))
+
+  ;; Peeks 16 bits MSB-first from unstuffed buffer u[0..n) at bit position bit-pos.
+  (def- peek16 ((u u8-vec) (n i64) (bit-pos i64)) -> i64
+    (let* ((bi (fxshr bit-pos 3))
+           (bo (fxand bit-pos 7))
+           (b0 (if (fx< bi n) (u8-vec-ref u bi) 255))
+           (b1 (if (fx< (fx+ bi 1) n) (u8-vec-ref u (fx+ bi 1)) 255))
+           (b2 (if (fx< (fx+ bi 2) n) (u8-vec-ref u (fx+ bi 2)) 255))
+           (w (fxor (fxor (fxshl b0 16) (fxshl b1 8)) b2)))
+      (fxand (fxshr w (fx- 8 bo)) 65535)))
+
+  ;; Advances bit-pos through AC symbols of one Huffman-coded 8x8 block.
+  (def- skip-huff-ac ((u u8-vec) (n i64) (k i64) (p i64) (ac-lut i64-vec)) -> i64
+    (if (fx>= k 64)
+      p
+      (let* ((ae (i64-vec-ref ac-lut (peek16 u n p)))
+             (sym-v (fxshr ae 5))
+             (al (fxand ae 31))
+             (p1 (fx+ p al)))
+        (cond
+          ((fx= sym-v 0) p1)
+          ((fx= sym-v 240) (skip-huff-ac u n (fx+ k 16) p1 ac-lut))
+          (t (let ((r (fxshr sym-v 4))
+                   (sz (fxand sym-v 15)))
+               (skip-huff-ac u n (fx+ k (fx+ r 1)) (fx+ p1 sz) ac-lut)))))))
+
+  ;; Advances bit-pos through one Huffman-coded 8x8 block (DC + AC) and returns new bit-pos.
+  (def skip-huff-blk ((u u8-vec) (n i64) (bp i64) (dc-lut i64-vec) (ac-lut i64-vec)) -> i64
+    (let* ((de (i64-vec-ref dc-lut (peek16 u n bp)))
+           (dcat (fxshr de 5))
+           (dl (fxand de 31)))
+      (skip-huff-ac u n 1 (fx+ bp (fx+ dl dcat)) ac-lut)))
+)

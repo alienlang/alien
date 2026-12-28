@@ -1,0 +1,41 @@
+;;; tests/media/sdk_c_driver/full_profile_mods/spatial_probe.aln -- Full-profile amm_probe checks over PNG, JPEG, GIF, BMP and WebP headers.
+
+(module sdk_c_driver.full_profile_mods.spatial_probe
+  (export test-full-probe)
+  (import sdk_c_driver.support :only (chk zalloc free-all hex-buf hex-step u8@ u32@ probe-new))
+
+  (extern-c amm-probe "amm_probe" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
+
+  ;; One probe row (d n ok fmt w h ch bd prog first?): failures must leave struct_size intact and format 0.
+  (def- probe-row ((d int) (n int) (ok bool) (exp (list i64)) (first bool) (tag str)) -> i64 (!io !ffi)
+    (let* ((pr (probe-new)) (rc (amm-probe d n pr)))
+      (if (not ok)
+        (chk (and (not (= rc 0)) (= (u32@ pr 0) 24) (= (u32@ pr 4) 0)) (cat "probe reject " tag))
+        (progn
+          (chk (and (= rc 0) (= (u32@ pr 4) (at exp 0)) (= (u32@ pr 8) (at exp 1)) (= (u32@ pr 12) (at exp 2))
+                    (= (u8@ pr 16) (at exp 3)) (= (u8@ pr 19) (at exp 5))) (cat "probe " tag))
+          (if (fx> (at exp 4) 0) (chk (= (u8@ pr 17) (at exp 4)) (cat "probe bit_depth " tag)) 0)
+          (if first (chk (and (= (u8@ pr 18) 0) (= (u8@ pr 20) 1)) (cat "probe interlace/orient " tag)) 0)))
+      (free-all (list pr))))
+
+  ;; Probe fixtures: indexed PNG + tRNS, SOF2 / CMYK / 12-bit JPEG headers, GIF, BMP, and animated WebP (VP8X).
+  (def test-full-probe ((png int) (pn int) (w i64) (h i64)) -> i64 (!io !ffi)
+    (let ((idx (hex-buf (cat "89504e470d0a1a0a0000000d" "494844520000000200000003" "080300000000000000000000"
+                             "03504c544511223300000000" "0000000174524e5380000000" "00000000004944415400000000") 73))
+          (sof2 (hex-buf "ffd8ffc20011080006000a03011100021101031101ffd9" 23))
+          (cmyk (hex-buf "ffd8ffc00014080008000c04011100021101031101041100ffd9" 26))
+          (b12 (hex-buf "ffd8ffc100110c0006000a03011100021101031101ffd9" 23))
+          (gif (hex-buf "474946383961040003000000003b" 14))
+          (bmp (zalloc 54))
+          (anim (hex-buf (cat "52494646160000005745425056503858" "0a00000002000000040000030000") 30)))
+      (hex-step bmp (cat "424d36000000000000003600000028000000" "020000000200000001001800") 0 30)
+      (probe-row png pn t (list 1 w h 4 8 0) t "encoded png")
+      (probe-row idx 73 t (list 1 2 3 4 8 0) nil "indexed png")
+      (probe-row sof2 23 t (list 4 10 6 3 0 1) nil "sof2 jpeg")
+      (probe-row cmyk 26 t (list 4 12 8 4 0 0) nil "cmyk jpeg")
+      (probe-row b12 23 nil nil nil "12-bit jpeg")
+      (probe-row gif 14 t (list 5 4 3 4 0 0) nil "gif")
+      (probe-row bmp 54 t (list 6 2 2 3 0 0) nil "bmp")
+      (probe-row anim 30 t (list 7 5 4 4 0 0) nil "webp anim")
+      (free-all (list idx sof2 cmyk b12 gif bmp anim))))
+)
