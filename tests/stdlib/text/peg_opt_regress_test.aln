@@ -1055,10 +1055,100 @@
          (match (peg/peg-parse (must-compile cut-src) "k2") ((r/Err _) t) ((r/Ok _) nil))
          (peg/peg-match? (must-compile leaf-src) "a1b2c3d4e5f6")
          (small-canon? leaf-src "a1b2c3d4e5f6"))))
+;; Pins Pass 1 SCC histogram boundaries: a singleton-SCC left-recursive rule is eliminated to a
+;; FastPlan and parses left-deep inputs, while a mutually recursive pair shares one SCC and stays
+;; on the VM path (still parses, closing over both rules).
+(def- verify-scc-singletons? () -> bool
+  (let* ((src "Start <- A / 'z'\nA <- <a: A '-' N> / N\nN <- [0-9]+\n")
+         (g (must-compile src))
+         (fp (must-fastplan g))
+         (mut "Mut <- M / 'z'\nM <- <m: M '-' N> / M2\nM2 <- <n: M '-' N> / N\nN <- [0-9]+\n")
+         (mg (must-compile mut))
+         (mf (vm/peggrammar-fast mg)))
+    (and (not (null fp))
+         (match (peg/peg-parse g "1-2-3") ((r/Ok nd) (fx= (peg/pegnode-end nd) 5)) ((r/Err _) nil))
+         (match (peg/peg-parse g "1-2-3-4") ((r/Ok _) t) ((r/Err _) nil))
+         (null mf)
+         (match (peg/peg-parse mg "1-2-3") ((r/Ok _) t) ((r/Err _) nil))
+         (match (peg/peg-parse mg "1-2-3+4") ((r/Err _) t) ((r/Ok _) nil)))))
+
+;; Builds a one-rule ValidatedGrammar via the public constructor with forged SCC id scc.
+(def- mk-forged-1 ((scc i64) (expr syn/PegExpr)) -> syn/ValidatedGrammar
+  (syn/make-validatedgrammar (vec (syn/make-pegrule "S" expr)) (map "S" 0) 0
+    (i32-vec-make 1 0) (i32-vec-set (i32-vec-make 1 0) 0 scc) (i32-vec-make 8 0) nil))
+
+;; Builds a two-rule ValidatedGrammar (S <- 'a', T <- <b: T 'z'> / 'w') with forged id on rule T.
+(def- mk-forged-2 ((id i64)) -> syn/ValidatedGrammar
+  (syn/make-validatedgrammar
+    (vec (syn/make-pegrule "S" (syn/PLit "a"))
+         (syn/make-pegrule "T" (syn/PChoice (list (syn/PCap "b" (syn/PSeq (list (syn/PRef "T") (syn/PLit "z")))) (syn/PLit "w")))))
+    (map "S" 0 "T" 1) 0 (i32-vec-make 2 0)
+    (i32-vec-set (i32-vec-make 2 0) 1 id) (i32-vec-make 16 0) nil))
+
+;; Builds a two-rule ValidatedGrammar with LR-shaped S and PLit T, for co-location
+;; checks: a forged negative id in the same grammar as a valid top slot.
+(def- mk-forged-mix ((scc-a i64) (scc-b i64)) -> syn/ValidatedGrammar
+  (syn/make-validatedgrammar
+    (vec (syn/make-pegrule "S" (syn/PChoice (list (syn/PCap "a" (syn/PSeq (list (syn/PRef "S") (syn/PLit "x")))) (syn/PLit "y"))))
+         (syn/make-pegrule "T" (syn/PLit "t")))
+    (map "S" 0 "T" 1) 0 (i32-vec-make 2 0)
+    (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 scc-a) 1 scc-b) (i32-vec-make 16 0) nil))
+
+;; Verifies Pass 1 SCC histogram boundaries through the public constructor. The
+;; constructor is public, so a hand-built grammar can carry forged SCC ids; the
+;; histogram build skips any id outside [0, nr] (a negative id is never counted
+;; into another slot), and try-elim-direct-lr intentionally returns nil for such
+;; ids. A forge therefore compiles to nil (no FastPlan) and falls back to the
+;; general parse path, which is slower and uses more of the resource limits
+;; (steps and stack depth), so a tight limit can be hit where base succeeds
+;; and the resulting error can be reported in another place. When no limit
+;; is hit, parse results and errors are the same as base. A count-based base
+;; would instead count a single out-of-range entry as a singleton and could
+;; optimize it.
+;; text.peg never produces such ids. In-range cases behave normally: id 0 (no
+;; left recursion) still builds a FastPlan for a memo-free grammar, the top
+;; valid slot (n-1) still eliminates an LR singleton (a table one slot short
+;; would miss it and fail here), and a negative id beside that slot fails
+;; closed as nil without throwing.
+(def- verify-scc-boundaries? () -> bool
+  (let* ((lit (syn/PLit "a"))
+         (lr (syn/PChoice (list (syn/PCap "a" (syn/PSeq (list (syn/PRef "S") (syn/PLit "x")))) (syn/PLit "y"))))
+         (c1 (lambda ((g syn/ValidatedGrammar) (n i64)) -> bool
+               (not (null (opt/compile-fast-plan g 'leaf 65536 (i32-vec-make n 0))))))
+         ;; One-rule lit grammar: only valid id 0 builds a FastPlan; 1, 2, 99, -1, -3 fail closed.
+         (one-lit (and (c1 (mk-forged-1 0 lit) 1)
+                       (null (opt/compile-fast-plan (mk-forged-1 1 lit) 'leaf 65536 (i32-vec-make 1 0)))
+                       (null (opt/compile-fast-plan (mk-forged-1 2 lit) 'leaf 65536 (i32-vec-make 1 0)))
+                       (null (opt/compile-fast-plan (mk-forged-1 99 lit) 'leaf 65536 (i32-vec-make 1 0)))
+                       (null (opt/compile-fast-plan (mk-forged-1 -1 lit) 'leaf 65536 (i32-vec-make 1 0)))
+                       (null (opt/compile-fast-plan (mk-forged-1 -3 lit) 'leaf 65536 (i32-vec-make 1 0)))))
+         ;; One-rule LR grammar: only top slot 1 builds a plan; 0, 2, 99, -1, -3 fail closed.
+         (one-lr (and (c1 (mk-forged-1 1 lr) 1)
+                      (null (opt/compile-fast-plan (mk-forged-1 0 lr) 'leaf 65536 (i32-vec-make 1 0)))
+                      (null (opt/compile-fast-plan (mk-forged-1 2 lr) 'leaf 65536 (i32-vec-make 1 0)))
+                      (null (opt/compile-fast-plan (mk-forged-1 99 lr) 'leaf 65536 (i32-vec-make 1 0)))
+                      (null (opt/compile-fast-plan (mk-forged-1 -1 lr) 'leaf 65536 (i32-vec-make 1 0)))
+                      (null (opt/compile-fast-plan (mk-forged-1 -3 lr) 'leaf 65536 (i32-vec-make 1 0)))))
+         ;; Two-rule grammar: only top slot 2 (n-1 with n=3) builds a plan; 0, 3 (n), 99, -1, -3 fail closed.
+         (two (and (c1 (mk-forged-2 2) 2)
+                   (null (opt/compile-fast-plan (mk-forged-2 0) 'leaf 65536 (i32-vec-make 2 0)))
+                   (null (opt/compile-fast-plan (mk-forged-2 3) 'leaf 65536 (i32-vec-make 2 0)))
+                   (null (opt/compile-fast-plan (mk-forged-2 99) 'leaf 65536 (i32-vec-make 2 0)))
+                   (null (opt/compile-fast-plan (mk-forged-2 -1) 'leaf 65536 (i32-vec-make 2 0)))
+                   (null (opt/compile-fast-plan (mk-forged-2 -3) 'leaf 65536 (i32-vec-make 2 0)))))
+         ;; Co-located forge: valid top slot 2 beside a negative id still fails closed.
+         ;; Control (2, 0) builds a plan, so the nil results below come from the forge.
+         (mix (and (c1 (mk-forged-mix 2 0) 2)
+                   (null (opt/compile-fast-plan (mk-forged-mix 2 -1) 'leaf 65536 (i32-vec-make 2 0)))
+                   (null (opt/compile-fast-plan (mk-forged-mix 2 -3) 'leaf 65536 (i32-vec-make 2 0)))
+                   (null (opt/compile-fast-plan (mk-forged-mix -1 2) 'leaf 65536 (i32-vec-make 2 0))))))
+    (and one-lit one-lr two mix)))
 
 ;; Entry point returning pass marker when all FastPlan optimization and security checks succeed.
 (def main () -> str
   (cond
+    ((not (verify-scc-boundaries?)) "FAIL: scc-boundaries")
+    ((not (verify-scc-singletons?)) "FAIL: scc-singletons")
     ((not (verify-lr-stmt-cap-growth?)) "FAIL: lr-stmt-cap-growth")
     ((not (verify-budget-parity?)) "FAIL: budget-parity")
     ((not (verify-forged-plans?)) "FAIL: forged-plans")
