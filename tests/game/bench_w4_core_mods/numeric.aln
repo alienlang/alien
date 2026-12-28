@@ -1,80 +1,13 @@
 ;;; tests/game/bench_w4_core_mods/numeric.aln -- Exact binary64 rounding and linear-time selection checks for bench_w4_core_checks.aln.
 
 (module bench_w4_core_mods.numeric
-  (import bench_w4_core :as core)
-  (import bench_w4_core_mods.common :only (expect))
+  (import bench_w4_core_mods.numeric_rounding :as rnd)
+  (import bench_w4_core_mods.numeric_select :as sel)
   (export check-rounding check-select)
 
-  ;; ---- 2. Exact Binary64 Rounding & -0.0 Checks ----
-
   ;; Verifies exact binary64 JS toFixed rounding (no double-rounding), subnormals, large values, and -0.0 normalization.
-  (def check-rounding () -> bool
-    (let ((pos-inf (bits->f64 9218868437227405312))
-          (neg-inf (bits->f64 18442240474082181120))
-          (nan-val (bits->f64 9221120237041090560)))
-      (and
-        (expect (= (f64->bits (core/normalize-zero -0.0)) 0) "normalize-zero -0.0 -> +0.0")
-        (expect (= (f64->bits (core/normalize-zero 0.0)) 0) "normalize-zero +0.0 -> +0.0")
-        (expect (f64= (core/normalize-zero -1.5) -1.5) "normalize-zero preserves negative")
-        (expect (equal (core/fixed-js-text -0.0 3) "0.000") "fixed-js-text -0.0")
-        (expect (equal (core/fixed-js-text -1.0e-9 3) "-0.000") "fixed-js-text tiny negative")
-        (expect (= (f64->bits (core/round-js -1.0e-9 3)) 0) "round-js tiny negative -> +0.0")
-        (expect (= (f64->bits (core/round-js -0.0 4)) 0) "round-js -0.0 -> +0.0")
-        ;; Exact binary64 tie & near-tie mutant killers (kills naive f64*100 + 0.5 double-rounding!).
-        (expect (equal (core/fixed-js-text 0.125 2) "0.13") "0.125 @ 2 JS toFixed tie")
-        (expect (equal (core/fixed-js-text -0.125 2) "-0.13") "-0.125 @ 2 JS toFixed tie")
-        (expect (equal (core/fixed-js-text 1.125 2) "1.13") "1.125 @ 2 speedup tie")
-        (expect (equal (core/fixed-js-text 1.005 2) "1.00") "1.005 exact binary64 < 1.005")
-        (expect (equal (core/fixed-js-text 2.675 2) "2.67") "2.675 exact binary64 < 2.675")
-        (expect (equal (core/fixed-js-text 0.0005 3) "0.001") "0.0005 exact binary64 > 0.0005")
-        (expect (equal (core/fixed-js-text 0.0625 3) "0.063") "0.0625 @ 3 exact tie")
-        (expect (equal (core/fixed-js-text 6801931.069121755 4) "6801931.0691") "G1 checksum rounding")
-        (expect (equal (core/fixed-js-text 335502.04191720847 4) "335502.0419") "G2A checksum rounding")
-        (expect (equal (core/fixed-js-text 5.0e-324 4) "0.0000") "min subnormal")
-        (expect (equal (core/fixed-js-text 1.0e21 2) "1e+21") "1e21 scientific fallback")
-        (expect (equal (core/fixed-js-text -1.0e21 2) "-1e+21") "-1e21 scientific fallback")
-        (expect (equal (core/fixed-js-text 999999999999999900000.0 2) "999999999999999868928.00") "large < 1e21")
-        (expect (equal (core/fixed-js-text 2.55 1) "2.5") "2.55 exact binary64 < 2.55")
-        (expect (equal (core/fixed-js-text 2.25 1) "2.3") "2.25 @ 1 exact tie")
-        (expect (equal (core/fixed-js-text pos-inf 2) "Infinity") "+Inf")
-        (expect (equal (core/fixed-js-text neg-inf 2) "-Infinity") "-Inf")
-        (expect (equal (core/fixed-js-text nan-val 2) "NaN") "NaN"))))
-
-  ;; ---- 3. Linear-Time Selection & Extremes Checks ----
-
-  ;; Generates a deterministic n-element pseudo-shuffled list of values 1..n (or duplicates when modk > 0).
-  (def- gen-list ((i i64) (n i64) (modk i64) (acc core/Times)) -> core/Times
-    (if (fx>= i n)
-      acc
-      (let* ((v (fxmod (fx+ (fx* i 997) 13) n))
-             (x (f64 (if (fx> modk 0) (fxmod v modk) v))))
-        (gen-list (fx+ i 1) n modk (cons x acc)))))
+  (def check-rounding () -> bool (rnd/check-rounding))
 
   ;; Verifies linear-time select and extremes across small, duplicate, and 1500-element adversarial inputs.
-  (def check-select () -> bool
-    (let* ((xs7 (list 9.5 7.0 6.25 88.125 7.1 6.5 7.25))
-           (xs6 (list 12.0 3.0 8.0 5.0 1.0 9.0))
-           (big (gen-list 0 1500 0 nil))
-           (dups (gen-list 0 1000 5 nil))
-           (e7 (core/extremes (cdr xs7) (car xs7) (car xs7)))
-           (ebig (core/extremes (cdr big) (car big) (car big))))
-      (and
-        (expect (f64= (core/select (list 42.0) 1 0) 42.0) "select n=1")
-        (expect (f64= (core/select (list 9.0 2.0) 2 1) 9.0) "select n=2 k=1")
-        (expect (f64= (core/select (list 5.0 1.0 9.0 3.0 7.0) 5 2) 5.0) "select n=5 k=2")
-        (expect (f64= (core/select xs7 7 3) 7.1) "select odd median")
-        (expect (f64= (core/select xs6 6 3) 8.0) "select even upper-mid index n/2")
-        (expect (and (f64= (car e7) 6.25) (f64= (cdr e7) 88.125)) "extremes xs7")
-        ;; Permutation of 0..1499: rank k MUST equal exactly (f64 k).
-        (expect (f64= (core/select big 1500 0) 0.0) "select big k=0")
-        (expect (f64= (core/select big 1500 1) 1.0) "select big k=1")
-        (expect (f64= (core/select big 1500 750) 750.0) "select big k=750")
-        (expect (f64= (core/select big 1500 1499) 1499.0) "select big k=1499")
-        (expect (and (f64= (car ebig) 0.0) (f64= (cdr ebig) 1499.0)) "extremes big")
-        ;; 1000 items with 200 copies each of 0..4: ranks 199 -> 0, 200 -> 1, 599 -> 2, 600 -> 3, 999 -> 4.
-        (expect (f64= (core/select dups 1000 199) 0.0) "select dups boundary 199")
-        (expect (f64= (core/select dups 1000 200) 1.0) "select dups boundary 200")
-        (expect (f64= (core/select dups 1000 599) 2.0) "select dups boundary 599")
-        (expect (f64= (core/select dups 1000 600) 3.0) "select dups boundary 600")
-        (expect (f64= (core/select dups 1000 999) 4.0) "select dups boundary 999"))))
+  (def check-select () -> bool (sel/check-select))
 )

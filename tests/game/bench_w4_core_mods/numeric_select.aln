@@ -1,0 +1,45 @@
+;;; tests/game/bench_w4_core_mods/numeric_select.aln -- Linear-time selection and extremes checks across adversarial inputs.
+
+(module bench_w4_core_mods.numeric_select
+  (import bench_w4_core :as core)
+  (import bench_w4_core_mods.common :only (expect))
+  (export check-select)
+
+  ;; ---- 3. Linear-Time Selection & Extremes Checks ----
+
+  ;; Generates a deterministic n-element pseudo-shuffled list of values 1..n (or duplicates when modk > 0).
+  (def- gen-list ((i i64) (n i64) (modk i64) (acc core/Times)) -> core/Times
+    (if (fx>= i n)
+      acc
+      (let* ((v (fxmod (fx+ (fx* i 997) 13) n))
+             (x (f64 (if (fx> modk 0) (fxmod v modk) v))))
+        (gen-list (fx+ i 1) n modk (cons x acc)))))
+
+  ;; Verifies linear-time select and extremes across small, duplicate, and 1500-element adversarial inputs.
+  (def check-select () -> bool
+    (let* ((xs7 (list 9.5 7.0 6.25 88.125 7.1 6.5 7.25))
+           (xs6 (list 12.0 3.0 8.0 5.0 1.0 9.0))
+           (big (gen-list 0 1500 0 nil))
+           (dups (gen-list 0 1000 5 nil))
+           (e7 (core/extremes (cdr xs7) (car xs7) (car xs7)))
+           (ebig (core/extremes (cdr big) (car big) (car big))))
+      (and
+        (expect (f64= (core/select (list 42.0) 1 0) 42.0) "select n=1")
+        (expect (f64= (core/select (list 9.0 2.0) 2 1) 9.0) "select n=2 k=1")
+        (expect (f64= (core/select (list 5.0 1.0 9.0 3.0 7.0) 5 2) 5.0) "select n=5 k=2")
+        (expect (f64= (core/select xs7 7 3) 7.1) "select odd median")
+        (expect (f64= (core/select xs6 6 3) 8.0) "select even upper-mid index n/2")
+        (expect (and (f64= (car e7) 6.25) (f64= (cdr e7) 88.125)) "extremes xs7")
+        ;; Permutation of 0..1499: rank k MUST equal exactly (f64 k).
+        (expect (f64= (core/select big 1500 0) 0.0) "select big k=0")
+        (expect (f64= (core/select big 1500 1) 1.0) "select big k=1")
+        (expect (f64= (core/select big 1500 750) 750.0) "select big k=750")
+        (expect (f64= (core/select big 1500 1499) 1499.0) "select big k=1499")
+        (expect (and (f64= (car ebig) 0.0) (f64= (cdr ebig) 1499.0)) "extremes big")
+        ;; 1000 items with 200 copies each of 0..4: ranks 199 -> 0, 200 -> 1, 599 -> 2, 600 -> 3, 999 -> 4.
+        (expect (f64= (core/select dups 1000 199) 0.0) "select dups boundary 199")
+        (expect (f64= (core/select dups 1000 200) 1.0) "select dups boundary 200")
+        (expect (f64= (core/select dups 1000 599) 2.0) "select dups boundary 599")
+        (expect (f64= (core/select dups 1000 600) 3.0) "select dups boundary 600")
+        (expect (f64= (core/select dups 1000 999) 4.0) "select dups boundary 999"))))
+)
