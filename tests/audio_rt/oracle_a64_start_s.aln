@@ -1,10 +1,11 @@
 ;;; tests/audio_rt/oracle_a64_start_s.aln -- Freestanding Typed Alien-S AArch64 differential oracle
-;;; driver for audited C11 kernel objects under qemu-aarch64 (`--target aarch64-none --alien-s
+;;; driver for audited C11 kernel objects under qemu-aarch64 (`--target aarch64-linux --alien-s
 ;;; --hidden -O2 --verify-ir --allow-syscall --embed-blob a64_start_offs=<layout offsets>`).
-;;; This module also decides whether a hostile call kept its FPCR and FPSR, and it writes output
-;;; and exits through `a64-svc0`. The C trampoline only maps memory (six syscall arguments),
-;;; calls kernels indirectly, runs the C floating-point wrapper that's under test, and reports
-;;; raw observations in `cmd[8..11]`: actual and expected FPCR, then actual and expected FPSR.
+;;; This module also decides whether a hostile call kept its FPCR and FPSR, and it owns every
+;;; Linux syscall. The entry that c11_oracle_test.aln encodes with Alien's instruction encoders
+;;; only calls kernels indirectly, runs the real adsp_fp_a64.h wrapper that's under test, and
+;;; reports raw observations in `cmd[8..11]`: actual and expected FPCR, then actual and expected
+;;; FPSR.
 
 ;; Check 32-bit return code `got` against `want` (masked to low 32 bits).
 (def- rc_eq ((got i64) (want i64)) -> i64
@@ -479,11 +480,20 @@
 
 ;; Write `n` bytes at integer address `addr` to stdout, ignoring the result as the old harness did.
 (def- sys_write ((addr i64) (n i64)) -> i64
-  (return (a64-svc0 64 1 addr n 0)))
+  (return (linux-syscall 64 1 addr n)))
 
 ;; Exit the process with `code`. The kernel doesn't return from this call.
 (def- sys_exit ((code i64)) -> i64
-  (return (a64-svc0 94 code 0 0 0)))
+  (return (linux-syscall 94 code)))
+
+;; Anonymous read/write mapping. Zero denotes a Linux mmap error to the launcher.
+(def a64_start_mmap ((size i64)) -> i64
+  (let ((ret i64 (linux-syscall 222 0 size 3 34 -1 0)))
+    (return (if (and (< ret 0) (>= ret -4095)) 0 ret))))
+
+;; Exit on an invalid command or an unsuccessful workspace mapping.
+(def a64_start_exit ((code i64)) -> i64
+  (return (call-leaf sys_exit code)))
 
 ;; Turn a hostile call's raw register observations into its result in `cmd[7]`.
 ;; A changed FPCR means -90 and a changed FPSR means -91, which keeps the old checks and their order.
@@ -513,7 +523,7 @@
     (return (call-leaf step_w1b ws cmd st))))
 
 ;; Check the previous kernel call, then run states until the trampoline must map memory or call a kernel.
-;; Writes, failures and completion happen here, so the C loop only ever sees commands 2 through 5.
+;; Writes, failures and completion happen here, so the launcher only ever sees commands 2 through 5.
 ;; Kernel results arrive as their low 32 bits, which is all that `rc_eq` compares and all that a
 ;; slab size ever needs, so nothing here has to guess whether a result was signed.
 (def a64_start_step ((ws (slice u8 mut)) (slab (slice u8 mut)) (cmd (ptr u64 mut))) -> i64

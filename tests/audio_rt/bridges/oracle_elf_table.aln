@@ -1,0 +1,157 @@
+;;; tests/audio_rt/bridges/oracle_elf_table.aln -- the relocatable x86-64 kernel pointer table both oracles link.
+;;; Hidden kernel symbols still resolve from a relocatable reference, which is why this works where
+;;; dlsym couldn't, and referencing every slot also proves each object carries its full ABI. A typed
+;;; header audit in the calling suite supplies the signature check a pointer table can't make itself.
+;;; The C11 oracle needs only kernel rows. The direct x86-64 oracle adds a probe row, so callers may
+;;; also pass encoded probes: they follow `ox_vt_ptr` in .text and take the table slots after the symbols.
+;;; The table itself lives in a writable .data.rel.ro section, since its absolute R_X86_64_64 slots
+;;; become dynamic relocations in a position-independent executable. Putting them in .rodata would
+;;; force the loader to patch a read-only page, which is exactly what DT_TEXTREL reports.
+
+(module bridges.oracle_elf_table
+  (export kernel-table-object)
+
+  ;; A string table and each name's offset in it, starting with the empty name.
+  (def- strtab ((names (list str)) (sb !strbuf) (offs (map str i64))) -> (pair str (map str i64))
+    (if (null names) (cons (strbuf-to-str sb) offs)
+      (let ((off (strbuf-len sb)))
+        (strtab (cdr names) (strbuf-push-byte! (strbuf-push-str! sb (car names)) 0)
+                (map-put offs (car names) off)))))
+
+  ;; Append raw bytes.
+  (def- bytes! ((sb !strbuf) (bs (list i64))) -> !strbuf
+    (if (null bs) sb (bytes! (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+  ;; Append `n` zero bytes.
+  (def- zeros! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Append encoded probe bodies in order.
+  (def- probes! ((sb !strbuf) (probes (list str))) -> !strbuf
+    (if (null probes) sb (probes! (strbuf-push-str! sb (car probes)) (cdr probes))))
+
+  ;; The combined size of the encoded probe bodies.
+  (def- probes-size ((probes (list str)) (acc i64)) -> i64
+    (if (null probes) acc (probes-size (cdr probes) (fx+ acc (len (car probes))))))
+
+  ;; Round `x` up to a multiple of eight, the alignment every table offset here needs.
+  (def- align-8 ((x i64)) -> i64 (fx* (fx/ (fx+ x 7) 8) 8))
+
+  ;; Append one 64 B ELF section header.
+  (def- section! ((sb !strbuf) (name i64) (stype i64) (flags i64) (off i64) (size i64)
+                  (link i64) (info i64) (al i64) (entsize i64)) -> !strbuf
+    (strbuf-push-u64!
+      (strbuf-push-u64!
+        (strbuf-push-u32!
+          (strbuf-push-u32!
+            (strbuf-push-u64!
+              (strbuf-push-u64!
+                (strbuf-push-u64!
+                  (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! sb name) stype) flags) 0)
+                off)
+              size)
+            link)
+          info)
+        al)
+      entsize))
+
+  ;; Append one 24 B ELF symbol.
+  (def- sym! ((sb !strbuf) (name i64) (info i64) (shndx i64) (size i64)) -> !strbuf
+    (strbuf-push-u64!
+      (strbuf-push-u64!
+        (strbuf-push-u16!
+          (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! sb name) info) 0)
+          shndx)
+        0)
+      size))
+
+  ;; Append the undefined global function symbols for `names`.
+  (def- undef! ((sb !strbuf) (names (list str)) (offs (map str i64))) -> !strbuf
+    (if (null names) sb
+      (undef! (sym! sb (or (map-get offs (car names)) 0) 18 0 0) (cdr names) offs)))
+
+  ;; Append one relocation of `rtype` at `off` against symbol `sym`.
+  (def- rela! ((sb !strbuf) (off i64) (sym i64) (rtype i64) (addend i64)) -> !strbuf
+    (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb off) (+ (* sym 4294967296) rtype)) addend))
+
+  ;; Append an R_X86_64_64 relocation for each kernel slot from `i` on, against symbols 5 and up.
+  (def- slot-relas! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (slot-relas! (rela! sb (fx* 8 i) (fx+ 5 i) 1 0) (fx+ i 1) n)))
+
+  ;; Relocate the table slot at `slot` against the .text section symbol, then move to the next probe,
+  ;; so probes need no names of their own. `off` is the current probe's offset within .text.
+  (def- probe-relas! ((sb !strbuf) (probes (list str)) (slot i64) (off i64)) -> !strbuf
+    (if (null probes) sb
+      (probe-relas! (rela! sb (fx* 8 slot) 1 1 off) (cdr probes) (fx+ slot 1)
+                    (fx+ off (len (car probes))))))
+
+  ;; `ox_vt_ptr`: reject a row of `rows` or more, then return the table plus 144 B per row, since each
+  ;; row holds 18 pointers. The displacement at byte 18 carries the object's one R_X86_64_PC32.
+  (def- vt-code ((rows i64)) -> (list i64)
+    (list 131 255 rows 115 21 72 99 255 72 105 255 144 0 0 0 72 141 5 0 0 0 0 72 1 248 195 49 192 195))
+
+  ;; Emit the object holding `ox_vt_ptr`, any encoded `probes`, and a `rows` by 18 pointer table whose
+  ;; leading slots name `syms` kernel-major. Callers check their exact symbol count, since only they
+  ;; know how many kernels they mean to cover, while the shape the bytes assume gets checked here,
+  ;; before any buffer is sized from it. A row count that can't encode shouldn't get to allocate.
+  (def kernel-table-object ((syms (list str)) (rows i64) (probes (list str))) -> str
+    (let ((n (len syms)))
+      (cond
+        ;; `cmp edi, rows` encodes the row count as a signed byte, so a larger table can't use this code.
+        ((or (fx< rows 1) (fx> rows 127)) (error "kernel table row count doesn't fit the ox_vt_ptr bound"))
+        ((fx> (fx* 8 (fx+ n (len probes))) (fx* rows 144))
+         (error "kernel table slots don't fit the rows the caller asked for"))
+        ((not (fx= (fxmod n 18) 0)) (error "kernel table symbols don't fill whole 18-slot rows"))
+        (t (table-object-bytes syms n rows probes)))))
+
+  ;; Assemble one validated kernel table object. The table section carries flags 3, which
+  ;; is SHF_WRITE together with SHF_ALLOC, and the section name offsets below follow the
+  ;; order of the names in `shstr`.
+  (def- table-object-bytes ((syms (list str)) (n i64) (rows i64) (probes (list str))) -> str
+    (let* ((code (vt-code rows))
+           (names (cons "ox_vt" (cons "ox_vt_ptr" syms)))
+           (strs (strtab names (strbuf-push-byte! (strbuf-new 8192) 0) (map)))
+           (strtab-bytes (car strs)) (offs (cdr strs))
+           (shstr (car (strtab (list ".text" ".data.rel.ro" ".rela.text" ".rela.data.rel.ro" ".symtab" ".strtab"
+                                     ".shstrtab" ".note.GNU-stack")
+                               (strbuf-push-byte! (strbuf-new 128) 0) (map))))
+           (text-size (fx+ (len code) (probes-size probes 0)))
+           (text-off 64) (ro-off (fx+ text-off (align-8 text-size)))
+           (ro-size (fx* rows 144)) (rel-n (fx+ n (len probes)))
+           (relt-off (fx+ ro-off ro-size)) (relr-off (fx+ relt-off 24))
+           (sym-off (fx+ relr-off (fx* 24 rel-n))) (str-off (fx+ sym-off (fx* 24 (fx+ 5 n))))
+           (shstr-off (fx+ str-off (len strtab-bytes)))
+           (sh-off (align-8 (fx+ shstr-off (len shstr))))
+           ((sb0 !strbuf) (zeros! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                                     (strbuf-push-str! (strbuf-push-byte! (strbuf-new (fx+ sh-off 576)) 127)
+                                                       "ELF") 2) 1) 1) 9))
+           ((sb1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                                              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! sb0 1) 62) 1)
+                                              0) 0) sh-off))
+           ((sb2 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16!
+                                              (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! sb1 0) 64) 0)
+                                              0) 64) 9) 7))
+           ((sb3 !strbuf) (zeros! (probes! (bytes! sb2 code) probes)
+                                  (fx- ro-off (fx+ text-off text-size))))
+           ((sb4 !strbuf) (probe-relas!
+                            (slot-relas! (rela! (zeros! sb3 ro-size) 18 3 2 -4) 0 n)
+                            probes n (len code)))
+           ((sb5 !strbuf) (undef!
+                            (sym!
+                              (sym!
+                                (sym! (sym! (sym! sb4 0 0 0 0) 0 3 1 0) 0 3 2 0)
+                                (or (map-get offs "ox_vt") 0) 1 2 ro-size)
+                              (or (map-get offs "ox_vt_ptr") 0) 18 1 (len code))
+                            syms offs))
+           ((sb6 !strbuf) (zeros! (strbuf-push-str! (strbuf-push-str! sb5 strtab-bytes) shstr)
+                                  (fx- sh-off (fx+ shstr-off (len shstr)))))
+           ((sb7 !strbuf) (section! sb6 0 0 0 0 0 0 0 0 0))
+           ((sb8 !strbuf) (section! sb7 1 1 6 text-off text-size 0 0 16 0))
+           ((sb9 !strbuf) (section! sb8 7 1 3 ro-off ro-size 0 0 8 0))
+           ((sb10 !strbuf) (section! sb9 20 4 64 relt-off 24 5 1 8 24))
+           ((sb11 !strbuf) (section! sb10 31 4 64 relr-off (fx* 24 rel-n) 5 2 8 24))
+           ((sb12 !strbuf) (section! sb11 49 2 0 sym-off (fx* 24 (fx+ 5 n)) 6 4 8 24))
+           ((sb13 !strbuf) (section! sb12 57 3 0 str-off (len strtab-bytes) 0 0 1 0))
+           ((sb14 !strbuf) (section! sb13 65 3 0 shstr-off (len shstr) 0 0 1 0))
+           ((sb15 !strbuf) (section! sb14 75 1 0 sh-off 0 0 0 1 0)))
+      (strbuf-to-str sb15))))

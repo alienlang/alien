@@ -10,12 +10,15 @@
 ;;;   2. x86-64 differential oracle linking the exact audited release objects (SW-FMA and CPUID+XCR0-gated HW-FMA),
 ;;;      plus separate UBSan-trap, clang ASan+UBSan (or [SKIP]), and Valgrind builds, verifying bit-exact outputs,
 ;;;      full persistent slab state, split invariance, rejected-entry snapshots, and hostile MXCSR restoration.
-;;;   3. Live AArch64 differential oracle linking the exact audited freestanding aarch64-linux-gnu objects with
-;;;      oracle_a64_start.o (mmap slabs, hostile FPCR+FPSR) and executing under qemu-aarch64.
+;;;   3. Live AArch64 differential oracle linking the exact audited freestanding aarch64-linux-gnu objects
+;;;      behind an entry this suite encodes with Alien's instruction encoders (mmap slabs, hostile
+;;;      FPCR+FPSR through the real header wrapper) and executing under qemu-aarch64.
 ;;;   4. GCC gate, which needs no Clang: every kernel compiles under -Wall -Wextra -Werror; the unfused kernel stays
 ;;;      unfused under -ffp-contract=fast, with a control that must fuse once fp-contract=off is removed, and the fused
 ;;;      kernel still fuses; and freestanding AGC2 defines a real process entry, with no libc calls or `rep` string
 ;;;      loops, on x86-64 and AArch64.
+;;; Every kernel and wrapper declaration also gets an exact-type audit from the actual C API headers,
+;;; since the pointer tables that replace the old C harnesses can't check a signature themselves.
 
 (import result :as res)
 (import sh :as sh)
@@ -31,6 +34,8 @@
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w5 :as kw5)
 (import audio_rt.emit_c11 :as c11)
+(import audio_rt.a64_enc :as a64)
+(import bridges.oracle_elf_table :as elftab)
 
 ;; Build the comprehensive `adsp_ops` kernel exercising every IR operation, type, vector (incl. i16x8 wrapping
 ;; multiply), conversion (incl. CvtU and guarded BitsIF), 64-bit shifts, delay line (read-before-write and
@@ -319,7 +324,7 @@
          (ru (sc/sched-process pu su1 (list in0 in1 in2 in3) 4))
          (l-gmf (cat "GM_F" (fmt-pairs (nth 0 (sc/schedout-outs rf)) (nth 1 (sc/schedout-outs rf)) "")))
          (l-gmu (cat "GM_U" (fmt-pairs (nth 0 (sc/schedout-outs ru)) (nth 1 (sc/schedout-outs ru)) "")))
-         ;; Full-ops 2-call scenario (12 + 4 frames) matching oracle_x64_main.c and oracle_a64_start.c.
+         ;; Full-ops 2-call scenario (12 + 4 frames) matching both oracle drivers.
          (so0 (cdr (sc/sched-init po (sc/sched-empty po) 48000)))
          (so1 (cdr (sc/sched-table-set po (cdr (sc/sched-table-set po so0 0 (list 0.25 0.5 0.75 1.0))) 1 (make-t256 0 nil))))
          (so2 (cdr (sc/sched-bank-set po so1 0 (list 0.5 0.25 -0.125 0.1 -0.2))))
@@ -410,11 +415,16 @@
           (off-of (xf-fb-program) (sc/program-sched (xf-fb-program)))
           (off-of (kw1/w2-svf16 t) "st_svf16"))))
 
-;; Render the layout values as the Alien module that the x86-64 driver imports.
-(def- offsets-module ((xs (list i64))) -> str
-  (cat "(module oracle_x64_offsets\n  (export vals)\n"
+;; Render the layout values as the Alien module that the x86-64 driver imports. `fault` flips
+;; one bit in the MXCSR the driver observes, and a real build passes zero.
+(def- offsets-module ((xs (list i64)) (fault i64)) -> str
+  (cat "(module oracle_x64_offsets\n  (export vals fault mode)\n"
        "  ;; Certified layout values for this oracle build.\n"
-       "  (def vals () -> (list i64) (list" (vals-str xs "") ")))\n"))
+       "  (def vals () -> (list i64) (list" (vals-str xs "") "))\n"
+       "  ;; MXCSR bit a planted fault flips, or zero.\n"
+       "  (def fault () -> i64 " (str fault) ")\n"
+       "  ;; Zero selects the C11 oracle.\n"
+       "  (def mode () -> i64 0))\n"))
 
 ;; Join layout values with spaces for `offsets-module`.
 (def- vals-str ((xs (list i64)) (acc str)) -> str
@@ -469,6 +479,16 @@
 ;; Build full expected ABI symbol list with prefix `pre` (e.g. `"adsp_gm_f_"` or `"_adsp_gm_f_"`).
 (def- abi-sym-list ((pre str) (sufs (list str)) (acc (list str))) -> (list str)
   (if (null sufs) (reverse acc) (abi-sym-list pre (cdr sufs) (cons (cat pre (car sufs)) acc))))
+
+;; The nine kernels both oracles run, in the drivers' kernel index order.
+(def- oracle-kernels () -> (list str)
+  (list "adsp_gm_f" "adsp_gm_u" "adsp_ops" "adsp_w1_gain_mix" "adsp_w1_biquad8" "adsp_w2_svf16"
+        "adsp_w1_delay" "adsp_core_chain" "adsp_xf_fb"))
+
+;; Name each slot of `kernels` in kernel-major order.
+(def- oracle-symbols ((kernels (list str)) (slots (list str))) -> (list str)
+  (if (null kernels) nil
+    (append (abi-sym-list (cat (car kernels) "_") slots nil) (oracle-symbols (cdr kernels) slots))))
 
 ;; True when every symbol in `want` occurs in `got`.
 (def- all-syms-present ((want (list str)) (got (list str))) -> str
@@ -934,15 +954,192 @@
        ((res/Err m) (res/Err m))
        ((res/Ok img2) (apply-all-relas img2 (cdr ss) all pm gm))))))
 
-;; Link freestanding ELF64-AArch64 `.o` byte strings into a static executable starting at `entry-sym`.
-(def- link-a64-elf ((objs (list str)) (entry-sym str)) -> (res/Result str str)
+;; ---- Freestanding AArch64 entry, encoded with Alien's instruction encoders ----
+;; The launcher supplies address/length pairs to Typed Alien-S, calls the audited kernels
+;; indirectly, and runs the real adsp_fp_a64.h wrapper around hostile and wrapped calls. The
+;; typed driver owns syscalls, oracle state, output and every verdict about the raw observations.
+
+(data A64Fault (A64Clean) (A64Fpcr) (A64Fpsr))
+(data A64Part (A64Words (ops (list i64))) (A64Label (name str)) (A64Branch (encode (fn (i64) i64)) (target str)))
+
+;; Reserve one page in the static linker for the entry instructions and the kernel pointer table.
+(def- st-entry-size () -> i64 4096)
+
+;; Slots within each group of 8 command indices, matching oracle_a64_start_s.aln.
+(def- st-slots () -> (list str)
+  (list "slab_bytes" "init" "prefault" "param_set" "table_set" "bank_set" "ring_push_n" "process"))
+
+;; Register-to-register move, including SP.
+(def- st-mov ((rd i64) (rn i64)) -> i64 (a64/enc-add-imm 1 rd rn 0 0))
+
+;; Materialize a low 32-bit static image address. The two words keep branch layout constant.
+(def- st-addr ((rd i64) (value i64)) -> (list i64)
+  (if (or (fx< value 0) (fx> value 4294967295)) (error "AArch64 oracle address outside low 4 GiB")
+    (list (a64/enc-movz 1 rd (fxand value 65535) 0)
+          (a64/enc-movk 1 rd (fxshr value 16) 1))))
+
+;; BLR x9 (0xD63F0120). Only the test launcher needs an indirect branch, so the kernel encoder has no BLR API.
+(def- st-call-x9 () -> i64 3594453280)
+
+;; Look up an entry the launcher references, failing closed when the link doesn't define it.
+(def- st-symbol ((gm (map str i64)) (name str)) -> i64
+  (or (map-get gm name) (error (cat "AArch64 entry missing symbol: " name))))
+
+;; Call one linked symbol through x9.
+(def- st-call ((gm (map str i64)) (name str)) -> (list i64)
+  (append (st-addr 9 (st-symbol gm name)) (list (st-call-x9))))
+
+;; Zero all 12 command words, including the observations a hostile call hasn't made yet.
+(def- st-clear-cmd ((i i64)) -> (list i64)
+  (if (fx= i 12) nil
+    (cons (a64/enc-str-imm 1 (a64/REG-ZR) (a64/REG-SP) (fx* 8 i)) (st-clear-cmd (fx+ i 1)))))
+
+;; Compare the opcode in x23 with `n`, branching as `cc` says to `target`.
+(def- st-op-branch ((n i64) (cc i64) (target str)) -> (list A64Part)
+  (list (A64Words (list (a64/enc-subs-imm 1 (a64/REG-ZR) 23 n 0)))
+        (A64Branch (lambda ((d i64)) -> i64 (a64/enc-bcond cc d)) target)))
+
+;; Call the kernel that cmd[1] selects, with x0..x3 and d0 from cmd[2..6]. An index outside the
+;; 72-entry table exits rather than reading past it, which the old C loop left undefined.
+(def- st-kernel ((table i64)) -> (list A64Part)
+  (let ((sp (a64/REG-SP)))
+    (list (A64Words (list (a64/enc-ldr-imm 1 12 sp 8) (a64/enc-subs-imm 1 (a64/REG-ZR) 12 72 0)))
+          (A64Branch (lambda ((d i64)) -> i64 (a64/enc-bcond (a64/CC-CS) d)) "exit")
+          (A64Words (append (st-addr 9 table)
+                            (list (a64/enc-lsl-imm 1 12 12 3) (a64/enc-ldr-reg 1 9 9 12)
+                                  (a64/enc-ldp-off 0 1 sp 16) (a64/enc-ldp-off 2 3 sp 32)
+                                  (a64/enc-ldr-fp-imm 8 0 sp 48) (st-call-x9)))))))
+
+;; Keep a kernel result's low 32 bits in `rd`, which is all the driver compares.
+(def- st-result ((rd i64)) -> i64 (a64/enc-orr-reg 0 rd (a64/REG-ZR) 0))
+
+;; Enter the header wrapper. Its 24 B state returns through x8, into the frame above the command.
+(def- st-fp-enter ((gm (map str i64))) -> (list i64)
+  (cons (a64/enc-add-imm 1 8 (a64/REG-SP) 96 0) (st-call gm "adsp_a64_fp_enter")))
+
+;; Leave the header wrapper, passing its state by reference as AAPCS64 requires for 24 B.
+(def- st-fp-leave ((gm (map str i64))) -> (list i64)
+  (cons (a64/enc-add-imm 1 0 (a64/REG-SP) 96 0) (st-call gm "adsp_a64_fp_leave")))
+
+;; Save the caller's FPCR/FPSR in x24/x25, arm FZ | DN | RTZ with sticky IOC and OFC, record the
+;; exact words the driver expects back in cmd[9] and cmd[11], and enter the wrapper.
+(def- st-hostile-enter ((gm (map str i64))) -> (list i64)
+  (let ((sp (a64/REG-SP)))
+    (append (st-call gm "adsp_a64_read_fpcr") (list (st-mov 24 0))
+            (st-call gm "adsp_a64_read_fpsr") (list (st-mov 25 0) (a64/enc-movz 1 11 960 1)
+                                                    (a64/enc-orr-reg 1 0 24 11))
+            (st-call gm "adsp_a64_write_fpcr") (list (a64/enc-movz 1 0 17 0))
+            (st-call gm "adsp_a64_write_fpsr")
+            (st-call gm "adsp_a64_read_fpcr") (list (a64/enc-str-imm 1 0 sp 72))
+            (st-call gm "adsp_a64_read_fpsr") (list (a64/enc-str-imm 1 0 sp 88))
+            (st-fp-enter gm))))
+
+;; Flip bit 0 of x0 for a planted fault, or leave the observation alone.
+(def- st-flip ((bad bool)) -> (list i64)
+  (if bad (list (a64/enc-movz 1 11 1 0) (a64/enc-eor-reg 1 0 0 11)) nil))
+
+;; Leave the wrapper, record what it restored in cmd[8] and cmd[10], and restore the caller's state.
+(def- st-hostile-leave ((gm (map str i64)) (fault A64Fault)) -> (list i64)
+  (let ((sp (a64/REG-SP)))
+    (append (st-fp-leave gm)
+            (st-call gm "adsp_a64_read_fpcr") (st-flip (equal fault (A64Fpcr)))
+            (list (a64/enc-str-imm 1 0 sp 64))
+            (st-call gm "adsp_a64_read_fpsr") (st-flip (equal fault (A64Fpsr)))
+            (list (a64/enc-str-imm 1 0 sp 80) (st-mov 0 24))
+            (st-call gm "adsp_a64_write_fpcr") (list (st-mov 0 25))
+            (st-call gm "adsp_a64_write_fpsr") (list (st-mov 22 26)))))
+
+;; Loader entry. x19=workspace, x20=slab, x21=slab length, x22=last result, x23=opcode, and
+;; x26 holds a kernel result across the wrapper. Commands are 2 (mmap), 3 (raw kernel call),
+;; 4 (kernel call under a hostile FP state) and 5 (kernel call inside the wrapper alone).
+(def- st-launcher ((gm (map str i64)) (table i64) (fault A64Fault)) -> (list A64Part)
+  (let ((sp (a64/REG-SP)) (zr (a64/REG-ZR)))
+    (append
+      (list (A64Words (append (list (a64/enc-sub-imm 1 sp sp 128 0)) (st-clear-cmd 0)
+                              (list (a64/enc-movz 1 0 4 1)) (st-call gm "a64_start_mmap")))
+            (A64Branch (lambda ((d i64)) -> i64 (a64/enc-cbz 1 0 d)) "exit")
+            (A64Words (list (st-mov 19 0) (st-mov 20 0) (a64/enc-movz 1 21 4 1) (a64/enc-movz 1 22 0 0)))
+            (A64Label "step")
+            (A64Words (append (list (a64/enc-str-imm 1 19 sp 0) (a64/enc-str-imm 1 22 sp 56)
+                                    (st-mov 0 19) (a64/enc-movz 1 1 4 1) (st-mov 2 20)
+                                    (st-mov 3 21) (st-mov 4 sp))
+                              (st-call gm "a64_start_step") (list (st-mov 23 0)))))
+      (st-op-branch 2 (a64/CC-EQ) "allocate")
+      (st-op-branch 3 (a64/CC-EQ) "raw")
+      (st-op-branch 4 (a64/CC-EQ) "hostile")
+      (st-op-branch 5 (a64/CC-NE) "exit")
+      (list (A64Words (st-fp-enter gm)))
+      (st-kernel table)
+      (list (A64Words (append (list (st-result 26)) (st-fp-leave gm) (list (st-mov 22 26))))
+            (A64Branch a64/enc-b "step")
+            (A64Label "raw"))
+      (st-kernel table)
+      (list (A64Words (list (st-result 22)))
+            (A64Branch a64/enc-b "step")
+            (A64Label "hostile")
+            (A64Words (st-hostile-enter gm)))
+      (st-kernel table)
+      (list (A64Words (cons (st-result 26) (st-hostile-leave gm fault)))
+            (A64Branch a64/enc-b "step")
+            (A64Label "allocate")
+            (A64Words (append (list (a64/enc-ldr-imm 0 21 sp 8) (st-mov 0 21))
+                              (st-call gm "a64_start_mmap")
+                              (list (st-mov 20 0) (st-mov 22 0) (a64/enc-subs-imm 1 zr 0 0 0)
+                                    (a64/enc-csel 1 21 zr 21 (a64/CC-EQ)))))
+            (A64Branch a64/enc-b "step")
+            (A64Label "exit")
+            (A64Words (append (list (a64/enc-movz 1 0 1 0)) (st-call gm "a64_start_exit")))
+            (A64Branch a64/enc-b "exit")))))
+
+;; Collect local labels in instruction words for PC-relative branches.
+(def- st-labels ((parts (list A64Part)) (at-word i64) (found (map str i64))) -> (map str i64)
+  (if (null parts) found
+    (match (car parts)
+      ((A64Words ops) (st-labels (cdr parts) (fx+ at-word (len ops)) found))
+      ((A64Label name) (st-labels (cdr parts) at-word (map-put found name at-word)))
+      ((A64Branch _ _) (st-labels (cdr parts) (fx+ at-word 1) found)))))
+
+;; Encode the executable part, resolving each branch against the label map.
+(def- st-emit-code ((parts (list A64Part)) (at-word i64) (loc (map str i64)) (out !strbuf)) -> !strbuf
+  (if (null parts) out
+    (match (car parts)
+      ((A64Words ops) (st-emit-code (cdr parts) (fx+ at-word (len ops)) loc (a64/emit-insns! out ops)))
+      ((A64Label _) (st-emit-code (cdr parts) at-word loc out))
+      ((A64Branch encode target)
+       (let ((dest (map-get loc target)))
+         (if (null dest) (error (cat "unknown AArch64 entry label: " target))
+           (st-emit-code (cdr parts) (fx+ at-word 1) loc
+                         (a64/emit-u32! out (encode (fx- dest at-word))))))))))
+
+;; Resolve every kernel table slot in kernel-major order.
+(def- st-addresses ((gm (map str i64)) (names (list str))) -> (list int)
+  (if (null names) nil (cons (st-symbol gm (car names)) (st-addresses gm (cdr names)))))
+
+;; Append the table's 64-bit addresses.
+(def- st-emit-table ((words (list int)) (out !strbuf)) -> !strbuf
+  (if (null words) out (st-emit-table (cdr words) (strbuf-push-u64! out (car words)))))
+
+;; Place the instructions at the ELF entry address and the pointer table at the end of the page.
+(def- st-emit-entry ((base i64) (gm (map str i64)) (fault A64Fault)) -> (res/Result str str)
+  (let* ((fns (st-addresses gm (oracle-symbols (oracle-kernels) (st-slots))))
+         (table-off (fx- (st-entry-size) (fx* 8 (len fns))))
+         (parts (st-launcher gm (fx+ base table-off) fault))
+         ((code !strbuf) (st-emit-code parts 0 (st-labels parts 0 (map)) (strbuf-new (st-entry-size))))
+         (gap (fx- table-off (strbuf-len code))))
+    (if (fx< gap 0) (res/Err "AArch64 launcher overlaps its pointer table")
+      (res/Ok (strbuf-to-str (st-emit-table fns (push-zeros! code gap)))))))
+
+;; Link freestanding ELF64-AArch64 `.o` byte strings into a static executable behind the encoded entry.
+(def- link-a64-elf ((objs (list str)) (fault A64Fault)) -> (res/Result str str)
   (let* ((all (parse-all-objs objs 0 nil))
          (rx-secs (filter-bucket all 0 nil))
          (rw-secs (filter-bucket all 1 nil))
          (bss-secs (filter-bucket all 2 nil))
          (rx-base 4194304)
          (code-off 4096)
-         (p-rx (place-bucket rx-secs (fx+ rx-base code-off) code-off nil nil (map)))
+         (entry-va (fx+ rx-base code-off))
+         (obj-off (fx+ code-off (st-entry-size)))
+         (p-rx (place-bucket rx-secs (fx+ rx-base obj-off) obj-off nil nil (map)))
          (rx-end-va (car (car p-rx)))
          (rx-end-fo (cdr (car p-rx)))
          (rw-va (align-up rx-end-va 65536))
@@ -953,38 +1150,41 @@
          (p-bss (place-bucket bss-secs rw-end-va rw-end-fo t nil (cdr (cdr p-rw))))
          (bss-end-va (car (car p-bss)))
          (pm (cdr (cdr p-bss)))
-         (gm (collect-globals all all pm (map)))
-         (entry (map-get gm entry-sym)))
-    (if (null entry)
-      (res/Err (cat "entry symbol '" entry-sym "' not found"))
-      (let* ((rx-sz (fx- rx-end-va rx-base))
-             (rw-fsz (fx- rw-end-fo rw-fo))
-             (rw-msz (fx- bss-end-va rw-va))
-             (has-rw (fx> rw-msz 0))
-             (nph (if has-rw 2 1))
-             ((sb0 !strbuf) (strbuf-new (fx+ rw-end-fo 1024)))
-             ((sb1 !strbuf) (push-zeros! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-                              (strbuf-push-str! (strbuf-push-byte! sb0 127) "ELF") 2) 1) 1) 9))
-             ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! sb1 2) 183) 1)
-                              entry) 64) 0))
-             ((sb3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16!
-                              (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! sb2 0) 64) 56)
-                                                nph) 0) 0) 0))
-             ((sb4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                              (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! sb3 1) 5) 0)
-                                                rx-base) rx-base) rx-sz) rx-sz) 65536))
-             ((sb5 !strbuf)
-              (if has-rw
-                (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
-                  (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! sb4 1) 6) rw-fo)
-                                    rw-va) rw-va) rw-fsz) rw-msz) 65536)
-                sb4))
-             ((sb6 !strbuf) (emit-placed! sb5 (car (cdr p-rx))))
-             ((sb7 !strbuf) (emit-placed! sb6 (car (cdr p-rw))))
-             (cur7 (strbuf-len sb7))
-             ((sb8 !strbuf) (push-zeros! sb7 (fx- rw-end-fo cur7))))
-        (apply-all-relas (strbuf-to-str sb8) all all pm gm)))))
+         (gm (collect-globals all all pm (map))))
+    (match (st-emit-entry entry-va gm fault)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok launcher)
+       (let* ((rx-sz (fx- rx-end-va rx-base))
+              (rw-fsz (fx- rw-end-fo rw-fo))
+              (rw-msz (fx- bss-end-va rw-va))
+              (has-rw (fx> rw-msz 0))
+              (nph (if has-rw 2 1))
+              ((sb0 !strbuf) (strbuf-new (fx+ rw-end-fo 1024)))
+              ((sb1 !strbuf) (push-zeros! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                               (strbuf-push-str! (strbuf-push-byte! sb0 127) "ELF") 2) 1) 1) 9))
+              ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                               (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! sb1 2) 183) 1)
+                               entry-va) 64) 0))
+              ((sb3 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16!
+                               (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u32! sb2 0) 64) 56)
+                                                 nph) 0) 0) 0))
+              ((sb4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                               (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! sb3 1) 5) 0)
+                                                 rx-base) rx-base) rx-sz) rx-sz) 65536))
+              ((sb5 !strbuf)
+               (if has-rw
+                 (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64!
+                   (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! sb4 1) 6) rw-fo)
+                                     rw-va) rw-va) rw-fsz) rw-msz) 65536)
+                 sb4))
+              (padding (fx- code-off (strbuf-len sb5)))
+              ((padded !strbuf) (push-zeros! sb5 padding))
+              ((with-entry !strbuf) (strbuf-push-str! padded launcher))
+              ((sb6 !strbuf) (emit-placed! with-entry (car (cdr p-rx))))
+              ((sb7 !strbuf) (emit-placed! sb6 (car (cdr p-rw))))
+              (cur7 (strbuf-len sb7))
+              ((sb8 !strbuf) (push-zeros! sb7 (fx- rw-end-fo cur7))))
+         (apply-all-relas (strbuf-to-str sb8) all all pm gm))))))
 
 ;; Verify that stdout lines from an oracle binary match every expected line bit for bit.
 (def- check-oracle-lines ((label str) (out str) (expected (list str))) -> str
@@ -1015,7 +1215,9 @@
 (struct AuditTgt (tag str) (triple str) (extra (list str)) (is-elf bool) (is-a64 bool))
 
 ;; Build a valid 18-symbol stub C source for single-mutation negative controls; `alias-entry` retargets the planar
-;; `process` symbol to the interleaved body (the section 6.5 entry-binding fixture).
+;; `process` symbol to the interleaved body (the section 6.5 entry-binding fixture). Clang has to
+;; produce these, since the mutations are its own output: the frame-larger-than diagnostic, the
+;; alias, `brk` and `ldaxrb`, and the ELF and Mach-O symbol scopes the audit then rejects.
 (def- stub18-c ((extra-decls str) (process-vis str) (process-body str) (alias-entry bool)) -> str
   (cat "#include <stdint.h>\n" extra-decls
        "#define H __attribute__((visibility(\"hidden\")))\n"
@@ -1152,6 +1354,101 @@
               (e9 (if (equal e8 "") (audit-kernel-targets clang dir "adsp_xf_fb" targets tls) e8)))
          (if (not (equal e9 "")) e9 (run-audit-negatives clang dir tls)))))))
 
+;; ---- Generated C API header audit and the x86-64 kernel pointer table ----
+;; Clang checks the actual headers together, in the order a C caller included them, and the audit
+;; requires every declaration with its exact type. That keeps the signature check a typed table
+;; gave, without keeping a C file to hold the table.
+
+;; Preinclude one generated kernel header per kernel.
+(def- hdr-args ((dir str) (kernels (list str))) -> (list str)
+  (if (null kernels) nil
+    (cons "-include" (cons (sh/path-join dir (cat (car kernels) ".h"))
+                           (hdr-args dir (cdr kernels))))))
+
+;; The exact Clang AST type of each ABI suffix, in `abi-suffixes` order.
+(def- hdr-types () -> (list str)
+  (list "uint32_t (void)" "uint64_t (void)" "uint32_t (void)" "uint32_t (void)" "uint32_t (void)"
+        "uint32_t (void)" "uint32_t (void)" "uint32_t (void)" "uint32_t (void)"
+        "int32_t (void *, uint32_t)" "int32_t (void *, uint32_t, double)"
+        "int32_t (void *, uint32_t, const float *, uint32_t)"
+        "int32_t (void *, uint32_t, const double *, uint32_t)"
+        "int32_t (const void *)" "int32_t (const void *, uint32_t *)"
+        "int32_t (void *, const struct adsp_event *, uint32_t)"
+        "int32_t (void *, const float *const *, float *const *, uint32_t)"
+        "int32_t (void *, const float *, float *, uint32_t)"))
+
+;; Pair one kernel's symbols with their types, as the AST dump spells a declaration.
+(def- hdr-want-one ((kernel str) (sufs (list str)) (types (list str))) -> (list str)
+  (if (or (null sufs) (null types)) nil
+    (cons (cat " " kernel "_" (car sufs) " '" (car types) "'")
+          (hdr-want-one kernel (cdr sufs) (cdr types)))))
+
+;; Every kernel declaration the AST dump has to carry.
+(def- hdr-want ((kernels (list str))) -> (list str)
+  (if (null kernels) nil
+    (append (hdr-want-one (car kernels) (abi-suffixes) (hdr-types)) (hdr-want (cdr kernels)))))
+
+;; Return the first wanted declaration absent from `ast`, or "" when it carries them all.
+(def- hdr-missing ((ast str) (want (list str))) -> str
+  (cond ((null want) "")
+        ((s/contains ast (car want)) (hdr-missing ast (cdr want)))
+        (t (car want))))
+
+;; Syntax-check the C API headers for one triple and require each kernel and wrapper declaration.
+;; The wrapper header goes in after adsp_abi.h, whose static assertions Clang evaluates here too.
+(def- check-oracle-headers ((clang str) (root str) (dir str) (triple str) (wrapper str)
+                            (extra (list str))) -> str !exec
+  (let* ((r (sh/exec-cmd
+              (append (list clang (cat "--target=" triple) "-std=c11" "-ffreestanding" "-Wall" "-Wextra"
+                            "-Werror" "-fsyntax-only" "-Xclang" "-ast-dump"
+                            "-Xclang" "-ast-dump-filter" "-Xclang" "adsp_"
+                            (cat "-I" (sh/path-join root "ext/audio_rt"))
+                            "-include" "adsp_abi.h" "-include" wrapper)
+                      (append (hdr-args dir (oracle-kernels)) (list "-x" "c" "/dev/null"))) ""))
+         (missing (hdr-missing (at r 1) (append (hdr-want (oracle-kernels)) extra))))
+    (cond ((not (fx= (at r 0) 0)) (cat "clang exited " (str (at r 0)) " for " triple ": " (at r 2)))
+          ((not (equal missing "")) (cat "missing or mistyped declaration for" missing " on " triple))
+          (t ""))))
+
+;; Audit the headers on both targets that run them, since each wrapper only exists on its own.
+(def- check-all-headers ((clang str) (root str) (dir str)) -> str !exec
+  (let ((e1 (check-oracle-headers clang root dir "x86_64-linux-gnu" "adsp_oracle_x64.h"
+                                  (list " adsp_x64_has_usable_fma 'int (void)'"
+                                        " adsp_x64_has_usable_avx2_fma 'int (void)'"
+                                        " adsp_x64_get_mxcsr 'uint32_t (void)'"
+                                        " adsp_x64_set_mxcsr 'void (uint32_t)'"
+                                        " adsp_x64_fp_enter 'uint32_t (void)'"
+                                        " adsp_x64_fp_leave 'void (uint32_t)'"))))
+    (if (not (equal e1 "")) e1
+      (check-oracle-headers clang root dir "aarch64-linux-gnu" "adsp_fp_a64.h"
+                            (list " adsp_a64_read_fpcr 'uint64_t (void)'"
+                                  " adsp_a64_write_fpcr 'void (uint64_t)'"
+                                  " adsp_a64_read_fpsr 'uint64_t (void)'"
+                                  " adsp_a64_write_fpsr 'void (uint64_t)'"
+                                  " adsp_a64_fp_enter 'struct adsp_a64_fp_state (void)'"
+                                  " adsp_a64_fp_leave 'void (struct adsp_a64_fp_state)'")))))
+
+;; Compile the real x86-64 MXCSR wrapper out of line from adsp_oracle_x64.h itself. Defining
+;; `static` and `inline` away is what gives its functions external symbols, so the object carries
+;; the header's own code and there's no C source for the suite to keep or generate.
+(def- compile-x64-wrapper ((clang str) (root str) (dir str) (tag str) (san-flags (list str)))
+    -> str !exec
+  (let* ((obj (sh/path-join dir (cat "oracle_x64_fp_" tag ".o")))
+         (r (sh/exec-cmd
+              (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
+                            "-fno-fast-math" "-fno-math-errno" "-Dstatic=" "-Dinline="
+                            (cat "-I" (sh/path-join root "ext/audio_rt"))
+                            "-include" "adsp_oracle_x64.h")
+                      (append san-flags (list "-x" "c" "-c" "/dev/null" "-o" obj))) "")))
+    (if (fx= (at r 0) 0) "" (cat "compile adsp_oracle_x64.h (" tag ") failed: " (at r 2)))))
+
+;; Emit the relocatable object that holds the 9 by 18 kernel pointer table and `ox_vt_ptr`.
+;; The header audit above supplies the typed check the table can't make itself.
+(def- x64-vtable-object () -> str
+  (let ((syms (oracle-symbols (oracle-kernels) (abi-suffixes))))
+    (if (not (fx= (len syms) 162)) (error "x86-64 kernel table doesn't hold 9 kernels of 18 slots")
+      (elftab/kernel-table-object syms 9 nil))))
+
 ;; Compile Pure-Alien `oracle_x64_driver.aln` against one generated offsets module.
 (def- compile-x64-driver ((root str) (libdir str) (obj str)) -> str (!fs-ro !exec)
   (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
@@ -1162,22 +1459,24 @@
                               "--out-obj" obj) "")))
     (if (fx= (at r 0) 0) "" (cat "compile oracle_x64_driver.aln failed: " (at r 1) (at r 2)))))
 
-;; Link one driver and one copy of the vtable against the exact audited objects, then run the oracle.
-(def- link-run-x64 ((clang str) (root str) (dir str) (bin str) (driver str) (main-c str) (obj-tag str))
+;; Link one driver, the pointer table and the wrapper against the exact audited objects
+;; under `extra` compiler flags, then run it.
+(def- link-run-x64 ((clang str) (dir str) (bin str) (driver str) (obj-tag str) (extra (list str)))
     -> (tuple i64 str str) (!fs-ro !exec)
-  (let* ((args (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math"
-                     (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
-                     driver main-c
-                     (sh/path-join dir (cat "adsp_gm_f_" obj-tag ".o"))
-                     (sh/path-join dir (cat "adsp_gm_u_" obj-tag ".o"))
-                     (sh/path-join dir (cat "adsp_ops_" obj-tag ".o"))
-                     (sh/path-join dir (cat "adsp_w1_gain_mix_" obj-tag ".o"))
-                     (sh/path-join dir (cat "adsp_w1_biquad8_" obj-tag ".o"))
-                     (sh/path-join dir (cat "adsp_w2_svf16_" obj-tag ".o"))
-                     (sh/path-join dir (cat "adsp_w1_delay_" obj-tag ".o"))
-                     (sh/path-join dir (cat "adsp_core_chain_" obj-tag ".o"))
-                     (sh/path-join dir (cat "adsp_xf_fb_" obj-tag ".o"))
-                     "-lm" "-o" bin))
+  (let* ((args (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math")
+                       (append extra
+                               (list driver (sh/path-join dir "oracle_x64_vt.o")
+                                     (sh/path-join dir "oracle_x64_fp_plain.o")
+                                     (sh/path-join dir (cat "adsp_gm_f_" obj-tag ".o"))
+                                     (sh/path-join dir (cat "adsp_gm_u_" obj-tag ".o"))
+                                     (sh/path-join dir (cat "adsp_ops_" obj-tag ".o"))
+                                     (sh/path-join dir (cat "adsp_w1_gain_mix_" obj-tag ".o"))
+                                     (sh/path-join dir (cat "adsp_w1_biquad8_" obj-tag ".o"))
+                                     (sh/path-join dir (cat "adsp_w2_svf16_" obj-tag ".o"))
+                                     (sh/path-join dir (cat "adsp_w1_delay_" obj-tag ".o"))
+                                     (sh/path-join dir (cat "adsp_core_chain_" obj-tag ".o"))
+                                     (sh/path-join dir (cat "adsp_xf_fb_" obj-tag ".o"))
+                                     "-lpthread" "-lm" "-o" bin))))
          (br (sh/exec-cmd args "")))
     (if (not (fx= (at br 0) 0))
       (vec -1 "" (cat "x64 oracle link failed: " (at br 2)))
@@ -1186,9 +1485,8 @@
 ;; Link and run x86-64 oracle against the EXACT audited release objects (`dir/<name>_<obj-tag>.o`).
 (def- run-x64-audited ((clang str) (root str) (dir str) (tag str) (obj-tag str) (expected (list str)))
     -> (pair str str) (!fs-ro !exec)
-  (let ((rr (link-run-x64 clang root dir (sh/path-join dir (cat "oracle_x64_" tag))
-                          (sh/path-join dir "oracle_x64_driver.o")
-                          (sh/path-join root "tests/audio_rt/oracle_x64_main.c") obj-tag)))
+  (let ((rr (link-run-x64 clang dir (sh/path-join dir (cat "oracle_x64_" tag))
+                          (sh/path-join dir "oracle_x64_driver.o") obj-tag nil)))
     (if (not (fx= (at rr 0) 0))
       (cons (cat "x64 audited oracle (" tag ") exited " (str (at rr 0)) ": " (at rr 2)) (at rr 1))
       (cons (check-oracle-lines (cat "x64-" tag) (at rr 1) expected) (at rr 1)))))
@@ -1200,50 +1498,50 @@
     (cat "planted fault " label " wasn't killed as " want " (exit " (str (at rr 0)) "): "
          (at rr 1) (at rr 2))))
 
-;; Flip one MXCSR bit in a temporary copy and require the hostile-invariance failure.
-(def- x64-mxcsr-fault ((clang str) (root str) (dir str) (tag str) (replacement str))
+;; Compile a driver that flips one MXCSR bit in its observation, and require the hostile failure.
+(def- x64-mxcsr-fault ((clang str) (root str) (dir str) (vals (list i64)) (tag str) (fault i64))
     -> str (!fs !fs-ro !exec)
-  (let* ((bad-c (sh/path-join dir (cat tag ".c")))
-         (text (replace-once (read-file (sh/path-join root "tests/audio_rt/oracle_x64_main.c"))
-                             "return a;" replacement)))
-    (if (equal text "")
-      (cat "planted fault " tag " found no return a;")
-      (progn
-        (write-file bad-c text)
-        (expect-fault tag
-                      (link-run-x64 clang root dir (sh/path-join dir (cat "oracle_x64_" tag))
-                                    (sh/path-join dir "oracle_x64_driver.o") bad-c "x64_sw")
-                      "ORACLE_FAIL: gm hostile reject invariance")))))
+  (let* ((libdir (sh/path-join dir tag))
+         (_m (sh/mkdir-p libdir))
+         (_w (write-file (sh/path-join libdir "oracle_x64_offsets.aln") (offsets-module vals fault)))
+         (bad-o (sh/path-join libdir "driver.o"))
+         (e (compile-x64-driver root libdir bad-o)))
+    (if (not (equal e ""))
+      e
+      (expect-fault tag
+                    (link-run-x64 clang dir (sh/path-join dir (cat "oracle_x64_" tag)) bad-o "x64_sw" nil)
+                    "ORACLE_FAIL: gm hostile reject invariance"))))
 
 ;; Reject changed MXCSR sticky and control bits and a layout hash the kernels never had.
 (def- x64-faults ((clang str) (root str) (dir str) (vals (list i64))) -> str (!fs !fs-ro !exec)
-  (let* ((e-sticky (x64-mxcsr-fault clang root dir "bad_mxcsr" "return a ^ 0x20u;"))
+  (let* ((e-sticky (x64-mxcsr-fault clang root dir vals "bad_mxcsr" 32))
          (e1 (if (equal e-sticky "")
-               (x64-mxcsr-fault clang root dir "bad_mxcsr_control" "return a ^ 0x40u;")
+               (x64-mxcsr-fault clang root dir vals "bad_mxcsr_control" 64)
                e-sticky))
          (libdir (sh/path-join dir "bad_hash"))
          (_m (sh/mkdir-p libdir))
          (_w (write-file (sh/path-join libdir "oracle_x64_offsets.aln")
-                         (offsets-module (cons (fx+ (car vals) 1) (cdr vals)))))
+                         (offsets-module (cons (fx+ (car vals) 1) (cdr vals)) 0)))
          (bad-o (sh/path-join libdir "driver.o"))
          (e2 (if (equal e1 "") (compile-x64-driver root libdir bad-o) e1)))
     (if (not (equal e2 ""))
       e2
       (expect-fault "bad_hash"
-                    (link-run-x64 clang root dir (sh/path-join dir "oracle_x64_bad_hash") bad-o
-                                  (sh/path-join root "tests/audio_rt/oracle_x64_main.c") "x64_sw")
+                    (link-run-x64 clang dir (sh/path-join dir "oracle_x64_bad_hash") bad-o "x64_sw" nil)
                     "ORACLE_FAIL: gm_f meta"))))
 
 ;; Build and run sanitized x86-64 oracle from `.c` sources (separate test artifact per §7.2, never gcc).
 (def- run-x64-sanitized ((clang str) (root str) (dir str) (tag str) (san-flags (list str)) (expected (list str)))
     -> str (!fs-ro !exec)
   (let* ((bin (sh/path-join dir (cat "oracle_x64_" tag)))
+         (e-fp (compile-x64-wrapper clang root dir tag san-flags))
          (args (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
                              "-fno-fast-math" "-fno-math-errno"
                              (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
                        (append san-flags
                                (list (sh/path-join dir "oracle_x64_driver.o")
-                                     (sh/path-join root "tests/audio_rt/oracle_x64_main.c")
+                                     (sh/path-join dir "oracle_x64_vt.o")
+                                     (sh/path-join dir (cat "oracle_x64_fp_" tag ".o"))
                                      (sh/path-join dir "adsp_gm_f.c")
                                      (sh/path-join dir "adsp_gm_u.c")
                                      (sh/path-join dir "adsp_ops.c")
@@ -1253,8 +1551,8 @@
                                      (sh/path-join dir "adsp_w1_delay.c")
                                      (sh/path-join dir "adsp_core_chain.c")
                                      (sh/path-join dir "adsp_xf_fb.c")
-                                     "-lm" "-o" bin))))
-         (br (sh/exec-cmd args "")))
+                                     "-lpthread" "-lm" "-o" bin))))
+         (br (if (equal e-fp "") (sh/exec-cmd args "") (vec -1 "" e-fp))))
     (if (not (fx= (at br 0) 0))
       (cat "x64 sanitized build (" tag ") failed: " (at br 2))
       (let ((rr (sh/exec-timeout 60 nil (list bin) "")))
@@ -1262,16 +1560,27 @@
           (cat "x64 sanitized run (" tag ") exited " (str (at rr 0)) ": " (at rr 2))
           (check-oracle-lines (cat "x64-" tag) (at rr 1) expected))))))
 
-;; Probe whether `clang` itself links and runs `-fsanitize=address,undefined -fno-sanitize-recover=undefined`.
-(def- clang-asan-ok-p ((clang str) (dir str)) -> str (!fs !fs-ro !exec)
-  (let* ((src (sh/path-join dir "asan_probe.c"))
+;; Probe whether `clang` links and starts `-fsanitize=address,undefined
+;; -fno-sanitize-recover=undefined`, using a tiny Alien program that contains no driver,
+;; table, wrapper or kernel from the oracle under test. That independence is the whole point of the probe. A caller may skip the
+;; sanitized oracle only when this binary fails to link or to start, so a real sanitizer or leak
+;; report from the oracle itself always reaches the caller as a failure. Returns "" or the reason.
+(def- clang-asan-ok-p ((clang str) (root str) (dir str)) -> str (!fs !fs-ro !exec)
+  (let* ((src (sh/path-join dir "asan_probe.aln")) (obj (sh/path-join dir "asan_probe.o"))
          (bin (sh/path-join dir "asan_probe"))
-         (_w (write-file src "#include <stddef.h>\nint main(void) { volatile size_t z = 0; return (int)z; }\n"))
-         (br (sh/exec-cmd (list clang "-std=c11" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
-                                src "-o" bin) "")))
-    (if (not (fx= (at br 0) 0)) (s/trim (at br 2))
-      (let ((rr (sh/exec-timeout 30 nil (list bin) "")))
-        (if (fx= (at rr 0) 0) "" (cat "probe exited " (str (at rr 0))))))))
+         (_w (write-file src ";; Tiny independent sanitizer runtime probe.\n(def main () -> i64 0)\n"))
+         (cr (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                "-O2" "--strict-types" "--verify-ir" "--caps" "none"
+                                "--target" "x86-64-linux" "--file" src "--out-obj" obj) "")))
+    (if (not (fx= (at cr 0) 0))
+      (error (cat "compile asan_probe.aln failed: " (at cr 1) (at cr 2)))
+      (let ((br (sh/exec-cmd (list clang "-std=c11" "-fsanitize=address,undefined"
+                                   "-fno-sanitize-recover=undefined" obj "-lpthread" "-lm" "-o" bin) "")))
+        (if (not (fx= (at br 0) 0))
+          (cat "probe link exited " (str (at br 0)) ": " (s/trim (at br 2)))
+          (let ((rr (sh/exec-timeout 30 nil (list bin) "")))
+            (if (fx= (at rr 0) 0) ""
+              (cat "probe exited " (str (at rr 0)) ": " (s/trim (at rr 2))))))))))
 
 ;; Run Valgrind on the audited SW-FMA oracle binary when Valgrind is installed.
 (def- run-valgrind-check ((dir str)) -> str (!io !fs-ro !exec)
@@ -1294,10 +1603,11 @@
         (read-file (sh/path-join dir "adsp_core_chain_a64_gnu.o"))
         (read-file (sh/path-join dir "adsp_xf_fb_a64_gnu.o"))))
 
-;; Link one trampoline and the Alien oracle with the audited kernels, then run them under qemu.
-(def- link-run-start ((qemu str) (dir str) (tag str) (o-c str) (o-s str) (kernels (list str)))
+;; Link the wrapper and the Alien oracle with the audited kernels, then run them under qemu.
+(def- link-run-start ((qemu str) (dir str) (tag str) (o-fp str) (o-s str) (kernels (list str))
+                      (fault A64Fault))
     -> (tuple i64 str str) (!fs !fs-ro !exec)
-  (match (link-a64-elf (cons (read-file o-c) (cons (read-file o-s) kernels)) "_start")
+  (match (link-a64-elf (cons (read-file o-fp) (cons (read-file o-s) kernels)) fault)
     ((res/Err m) (vec -1 "" (cat "AArch64 static ELF link failed: " m)))
     ((res/Ok elf)
      (let* ((bin (sh/path-join dir (cat "oracle_a64_" tag)))
@@ -1307,42 +1617,33 @@
          (vec -1 "" (cat "chmod failed on " bin ": " (at ch 2)))
          (sh/exec-timeout 60 nil (list qemu bin) ""))))))
 
-;; Plant one fault in the trampoline's floating-point observations and require exit 19 from the oracle.
+;; Plant one fault in the entry's floating-point observations and require exit 19 from the oracle.
 ;; That's the state after the first hostile call, so a -90 or -91 that went missing would run on instead.
-(def- start-bad-c ((clang str) (qemu str) (root str) (dir str) (kernels (list str)) (o-s str)
-                   (tag str) (old str) (new str)) -> str (!fs !fs-ro !exec)
-  (let* ((src (sh/path-join dir (cat tag ".c")))
-         (obj (sh/path-join dir (cat tag ".o")))
-         (text (replace-once (read-file (sh/path-join root "tests/audio_rt/oracle_a64_start.c")) old new)))
-    (if (equal text "")
-      (cat "planted fault " tag " found no " old)
-      (progn
-        (write-file src text)
-        (let ((b (build-freestanding clang "aarch64-linux-gnu"
-                                     (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
-                                     src obj)))
-          (if (not (equal b ""))
-            (cat "planted fault " tag " didn't compile: " b)
-            (let ((rr (link-run-start qemu dir tag obj o-s kernels)))
-              (if (and (fx= (at rr 0) 19) (s/contains (at rr 1) "A64_FAIL"))
-                ""
-                (cat "planted fault " tag " wasn't killed at exit 19 (exit " (str (at rr 0)) "): "
-                     (at rr 1) (at rr 2))))))))))
+(def- start-fault ((qemu str) (dir str) (kernels (list str)) (o-fp str) (o-s str)
+                   (tag str) (fault A64Fault)) -> str (!fs !fs-ro !exec)
+  (let ((rr (link-run-start qemu dir tag o-fp o-s kernels fault)))
+    (if (and (fx= (at rr 0) 19) (s/contains (at rr 1) "A64_FAIL"))
+      ""
+      (cat "planted fault " tag " wasn't killed at exit 19 (exit " (str (at rr 0)) "): "
+           (at rr 1) (at rr 2)))))
 
-;; Link the EXACT audited freestanding `a64_gnu` kernel objects with `oracle_a64_start.o` and run
-;; under qemu-aarch64, then plant a changed FPCR and a changed FPSR in the trampoline.
+;; Link the EXACT audited freestanding `a64_gnu` kernel objects behind the encoded entry and run
+;; under qemu-aarch64, then plant a changed FPCR and a changed FPSR in its observations. The
+;; wrapper object is adsp_fp_a64.h itself, compiled out of line like the x86-64 one.
 (def- run-a64-qemu ((clang str) (root str) (dir str) (expected (list str))) -> str (!io !fs !fs-ro !exec)
   (let ((qemu (find-qemu)))
     (if (equal qemu "")
       (progn (print "[SKIP] AArch64 C11 live differential check: qemu-aarch64 not found") "")
-      (let* ((o-st (sh/path-join dir "q_start.o"))
+      (let* ((o-fp (sh/path-join dir "q_fp.o"))
              (o-st-s (sh/path-join dir "q_start_s.o"))
              (kernels (a64-kernels dir))
              (b4 (build-freestanding clang "aarch64-linux-gnu"
-                                     (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
-                                     (sh/path-join root "tests/audio_rt/oracle_a64_start.c") o-st))
+                                     (list "-ffixed-x18" "-Dstatic=" "-Dinline="
+                                           (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                           "-include" "adsp_fp_a64.h" "-x" "c")
+                                     "/dev/null" o-fp))
              (r4s (if (not (equal b4 "")) nil
-                    (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "aarch64-none" "--alien-s"
+                    (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "aarch64-linux" "--alien-s"
                                        "--hidden" "-O2" "--verify-ir" "--allow-syscall"
                                        "--embed-blob" (cat "a64_start_offs=" (sh/path-join dir "a64_start_offs.bin"))
                                        "--file" (sh/path-join root "tests/audio_rt/oracle_a64_start_s.aln")
@@ -1352,19 +1653,15 @@
                         (t ""))))
         (if (not (equal b4s ""))
           b4s
-          (let* ((rr (link-run-start qemu dir "bin" o-st o-st-s kernels))
+          (let* ((rr (link-run-start qemu dir "bin" o-fp o-st-s kernels (A64Clean)))
                  (e0 (if (not (fx= (at rr 0) 0))
                        (cat "qemu-aarch64 run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))
                        (check-oracle-lines "qemu-aarch64" (at rr 1) expected)))
                  (e1 (if (equal e0 "")
-                       (start-bad-c clang qemu root dir kernels o-st-s "bad_fpcr"
-                                    "cmd[8] = adsp_a64_read_fpcr();"
-                                    "cmd[8] = adsp_a64_read_fpcr() ^ 1ull;")
+                       (start-fault qemu dir kernels o-fp o-st-s "bad_fpcr" (A64Fpcr))
                        e0)))
             (if (equal e1 "")
-              (start-bad-c clang qemu root dir kernels o-st-s "bad_fpsr"
-                           "cmd[10] = adsp_a64_read_fpsr();"
-                           "cmd[10] = adsp_a64_read_fpsr() ^ 1ull;")
+              (start-fault qemu dir kernels o-fp o-st-s "bad_fpsr" (A64Fpsr))
               e1)))))))
 
 ;; True when GCC assembly text `s` holds a fused multiply-add of any x86-64 or AArch64 form.
@@ -1525,12 +1822,15 @@
                     (e-cc (emit-to-dir (core-chain-program) dir))
                     (e-xfb (emit-to-dir (xf-fb-program) dir))
                     (vals (layout-values pf po))
-                    (_oh (write-file (sh/path-join dir "oracle_x64_offsets.aln") (offsets-module vals)))
+                    (_oh (write-file (sh/path-join dir "oracle_x64_offsets.aln") (offsets-module vals 0)))
                     (_ob (write-file (sh/path-join dir "a64_start_offs.bin")
                                      (strbuf-to-str (pack-u64s (sub-vals vals 4 20) (strbuf-new 160)))))
                     (e-em (cat e-gmf e-gmu e-ops e-w1 e-w2 e-w3 e-w4 e-cc e-xfb))
+                    (_vt (write-file (sh/path-join dir "oracle_x64_vt.o") (x64-vtable-object)))
                     (e-aud (if (equal e-em "") (run-audit-suite clang dir) (cat "emit failed: " e-em)))
-                    (e-drv (if (equal e-aud "") (compile-x64-driver root dir (sh/path-join dir "oracle_x64_driver.o")) e-aud)))
+                    (e-hdr (if (equal e-aud "") (check-all-headers clang root dir) e-aud))
+                    (e-fp (if (equal e-hdr "") (compile-x64-wrapper clang root dir "plain" nil) e-hdr))
+                    (e-drv (if (equal e-fp "") (compile-x64-driver root dir (sh/path-join dir "oracle_x64_driver.o")) e-fp)))
                (if (not (equal e-drv ""))
                  (progn (print-err (cat "[FAIL] c11_oracle audit: " e-drv)) 1)
                  (let* ((r-sw (run-x64-audited clang root dir "swfma" "x64_sw" expected))
@@ -1543,7 +1843,7 @@
                                 (run-x64-sanitized clang root dir "ubtrap" (list "-fsanitize=undefined" "-fsanitize-trap=all") expected)
                                 ""))
                         (asan-why (if (and (equal (car r-sw) "") (equal (car r-hw) "") (equal e-ub ""))
-                                    (clang-asan-ok-p clang dir) "skipped"))
+                                    (clang-asan-ok-p clang root dir) "skipped"))
                         (e-san (cond
                                  ((or (not (equal (car r-sw) "")) (not (equal (car r-hw) "")) (not (equal e-ub ""))) "")
                                  ((equal asan-why "")
