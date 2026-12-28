@@ -1,0 +1,82 @@
+;;; Edge-value goldens (ties, overflow ratios, nested status, leap day) and their runner.
+
+(module bench_runner.reports_mods.goldens
+  (export Golden goldens check-goldens)
+  (import bench_runner.support :only (Ctx chk has-text pass swap swap-all swaps))
+  (import bench_runner.checkout :only (bun-json g4-json g4-partial go-json kernel node-json run-elf suite-json write-outputs))
+  (import bench_runner.reports_mods.digests :only (expect-golden full-digest g4-digest))
+
+  ;; ---- Edge values ----
+
+  ;; One run whose reports the JavaScript runner fixed: child outputs, both digests, and texts results.json must hold.
+  (struct Golden (label str) (node str) (bun str) (go str) (g4 str) (want str) (want-g4 str) (texts (list str)))
+
+  ;; Kernel record with checksum 1 whose runs all took ms.
+  (def- flat ((ms str)) -> str (kernel ms ms ms "1"))
+
+  ;; Go reply with checksum 1 whose samples are all g1 and all g2 ms.
+  (def- flat-go ((g1 str) (g2 str)) -> str
+    (let ((ones "[1, 1, 1, 1, 1, 1, 1]"))
+      (cat "{\"g1\": {\"samples\": " (swap-all ones "1" g1 0) ", \"checksums\": " ones "}, \"g2\": {\"samples\": "
+           (swap-all ones "1" g2 0) ", \"checksums\": " ones "}}\n")))
+
+  ;; Runs at the edges of the number range and of the rules. A median of 1e308 ms overflows us_per_tick, and one of 5e-324
+  ;; ms overflows the ratio to JavaScript. In binary, 0.29 of 100 edits is a little under 29, so the count needs rounding.
+  ;; The compile median may exceed p50_ms by the slack of 0.001 ms.
+  (def goldens () -> (list Golden)
+    (list
+      (make-golden "ties are not wins" (suite-json "Node v24.0.0" (flat "8.125") (flat "8.125") (flat "9") (flat "10"))
+                   (suite-json "Bun 1.3.0" (flat "8") (flat "9") (flat "9.5") (flat "9.5")) (flat-go "9" "9") (g4-json)
+                   "2327c9ee34aece985ac076d9f84784e611cb3eeb4b9f2c90d1cc2b4ce4ab4dee" (g4-digest)
+                   (list "\"compiler_ceiling_note\": \"1/4 #1 vs"))
+      (make-golden "median 1e308"
+                   (suite-json "Node v24.0.0" (flat "1e308") (flat "1e308") (flat "1e308") (flat "1.5e308"))
+                   (suite-json "Bun 1.3.0" (flat "1") (flat "1e308") (flat "2") (flat "3"))
+                   (flat-go "1e308" "7") (g4-json)
+                   "3134f76db864c72c59aad657cd00e44a0b397ecaceb78b5e30264b37d55311ba" (g4-digest)
+                   (list "\"us_per_tick\": null" "Node G2A 1e+308 ms (1.50x JS)"))
+      (make-golden "median 5e-324" (suite-json "Node v24.0.0" (flat "5e-324") (flat "2") (flat "5e-324") (flat "2"))
+                   (suite-json "Bun 1.3.0" (flat "5e-324") (flat "5e-324") (flat "5e-324") (flat "1e308"))
+                   (flat-go "1" "2") (g4-json)
+                   "49cc7b1eefbce07825476e24c500f23b9a29f777290a4cd728fe8a3fe86e5616" (g4-digest)
+                   (list "\"speedup_alien_vs_js\": null"
+                         "Node G2A 0.00 ms (Infinityx JS); Bun G2A 0.00 ms (Infinityx JS)."))
+      (make-golden "status inside records"
+                   (swap-all (node-json) "{\"ticks\"" "{\"status\": \"SKIP\", \"ticks\"" 0)
+                   (swap (bun-json) "{\"alien_wasm_o2\"" "{\"status\": \"FAIL\", \"alien_wasm_o2\"") (go-json)
+                   (swaps (g4-json) (list (cons "{\"opt\"" "{\"status\": \"SKIP\", \"opt\"")
+                                          (cons "{\"obs_window_ms\"" "{\"status\": \"FAIL\", \"obs_window_ms\"")))
+                   (full-digest) (g4-digest) nil)
+      (make-golden "leap day" (node-json) (bun-json) (go-json) (swap (g4-json) "2026-01-02T03" "2024-02-29T03")
+                   (full-digest) "e067c20cea13a6aba9f277cbe34a5d17c8d480e90e79c56a4a5c1058df7332e9" nil)
+      (make-golden "29 edits" (node-json) (bun-json) (go-json) (g4-partial "29" "71" "0.29" "4.5" "0.241")
+                   "28cf8bc32dce3c2063d3482247fe1466574d8df42c9b7fbadc0f38eca1511c9a"
+                   "0d4bc142e46a63d21c49a26e55dc4ddba450fc491cd0920ae81801d6046f08a5"
+                   (list "\"applied_fraction_16_67ms_all_submitted\": 0.29,"))
+      (make-golden "compile median within the slack" (node-json) (bun-json) (go-json)
+                   (swap (g4-json) "\"livec_compile_p50_ms\": 0.25" "\"livec_compile_p50_ms\": 1.501")
+                   "39c09f0657fd050ca177b2a2fbc205f1cbb526cf19b6573d12b1fb1ac9cb66a5"
+                   "994e9ef6cefb5ab9fe692aae5737cd2f6c637dafac56e6443382299d84a3e173"
+                   (list "\"livec_compile_p50_ms\": 1.501,"))))
+
+  ;; True when text has each of the needles.
+  (def- has-all ((text str) (needles (list str))) -> bool !io
+    (or (null needles)
+        (and (chk (has-text text (car needles)) (cat "results.json lacks " (car needles))) (has-all text (cdr needles)))))
+
+  ;; Run each fixture and compare its reports.
+  (def check-goldens ((ctx Ctx) (root str) (gs (list Golden)) (n i64)) -> bool (!io !fs !fs-ro !exec)
+    (if (null gs)
+      (progn
+        (write-outputs root)
+        (pass (cat "reports match for " (str n)
+                   " runs with ties, infinite ratios, nested status, a leap day, 29 edits and compile slack")))
+      (let ((g (car gs)) (games (cat root "/bench/games")))
+        (write-file (cat root "/node.json") (golden-node g))
+        (write-file (cat root "/bun.json") (golden-bun g))
+        (write-file (cat root "/go.json") (golden-go g))
+        (write-file (cat root "/g4.json") (golden-g4 g))
+        (and (expect-golden (golden-label g) (run-elf ctx root root nil nil) games (golden-want g) (golden-want-g4 g))
+             (has-all (read-file (cat games "/results.json")) (golden-texts g))
+             (check-goldens ctx root (cdr gs) (fx+ n 1))))))
+)

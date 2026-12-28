@@ -1,0 +1,62 @@
+;;; Golden digests, untimed reports text, golden expectation and the expected command log.
+
+(module bench_runner.reports_mods.digests
+  (export digest untimed expect-golden expected-log full-digest g4-digest)
+  (import sh :as sh)
+  (import bench_runner.support :only (chk Out))
+  (import bench_runner.checkout :only (payloads))
+
+  ;; ---- Digests ----
+
+  ;; SHA-256 of text.
+  (def digest ((text str)) -> str !exec
+    (let ((r (sh/exec-cmd (list "sha256sum") text))) (if (fx= (at r 0) 0) (sub (at r 1) 0 64)
+                                                         (error "sha256sum failed"))))
+
+  ;; results.json with its time replaced, after checking that time's shape.
+  (def untimed ((text str)) -> str
+    (let* ((key "\"timestamp_utc\": \"") (from (fx+ (string-find text key 0) (len key)))
+           (to (string-find text "\"" from)))
+      (if (and (fx= (fx- to from) 24) (string-eq-at text (fx- to 5) ".000Z") (string-eq-at text (fx+ from 10) "T"))
+        (cat (sub text 0 from) "TIME" (sub text to (len text)))
+        (error (cat "bad timestamp_utc: " (sub text from to))))))
+
+  ;; Require a passing run whose stdout and reports in dir have the digests the JavaScript runner gave.
+  (def expect-golden ((label str) (r Out) (dir str) (want str) (want-g4 str)) -> bool (!io !fs-ro !exec)
+    (and (chk (fx= (at r 0) 0) (cat label ": " (at r 2)))
+         (let* ((report (read-file (sh/path-join dir "results.json")))
+                (got (digest (untimed report)))
+                (got-g4 (digest (read-file (sh/path-join dir "results_g4.json")))))
+           (and (chk (equal (at r 1) report) (cat label ": stdout differs from results.json"))
+                (chk (equal got want) (cat label ": results.json is " got ", the JavaScript runner wrote " want "\n"
+                                           report))
+                (chk (equal got-g4 want-g4) (cat label ": results_g4.json is " got-g4 ", want " want-g4))))))
+
+  ;; Commands of a full run in order, as the JavaScript runner issued them, except that the bridge replaces node -e and
+  ;; bench_g4.aln replaces bench_g4.mjs. Each follows the arguments of its timeout command, which end with the
+  ;; limit in seconds.
+  (def expected-log ((root str)) -> str
+    (cat "-k 1 -- "
+         (string-join
+           (list "1800 alien-run tools/scripts/build-games-site.aln"
+                 (cat "600 alien --target wasm32-web -O2 --lib --strict-types --wasm-strip --wasm-no-eh "
+                      "--wasm-min-pages 16 --wasm-max-pages 512 --lib-dir lib --file bench/games/bench_kernels_wasm.aln "
+                      "--out-obj build/games/bench_kernels.wasm")
+                 "900 node bench/games/bench_w4.mjs"
+                 "900 bun bench/games/bench_w4.mjs"
+                 "60 go env GOROOT"
+                 "900 go build -o build/games/bench_go.wasm bench/games/g1_g2_go.go"
+                 (cat "900 node bench/games/games_v8_bridge.mjs go-wasm " root "/goroot/lib/wasm/wasm_exec.js "
+                      "build/games/bench_go.wasm 20 300 7")
+                 "900 alien-run --lib-dir lib bench/games/bench_g4.aln --no-write"
+                 (cat "900 node bench/games/games_v8_bridge.mjs sizes " (string-join (payloads) " "))
+                 "900 node bench/games/games_v8_bridge.mjs sizes build/games/bench_go.wasm")
+           "\n-k 1 -- ")
+         "\n"))
+
+  ;; Digest of results.json for node-json, bun-json, go-json and g4-json.
+  (def full-digest () -> str "34628f75cecd3eb35890919a20be818b79c9bffe7c3adf30d73af0a8d344c95b")
+
+  ;; Digest of results_g4.json for g4-json.
+  (def g4-digest () -> str "f8f263a73961a0c1d22fff1010221876fec8f6844373d11bb15bef35219f0bc0")
+)

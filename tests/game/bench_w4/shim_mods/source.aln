@@ -1,0 +1,32 @@
+;;; Source checks for bench_w4.mjs (line count, column cap, forbidden tokens); see the shim facade.
+
+(module bench_w4.shim_mods.source
+  (export count-lines check-max-cols check-lacks-all)
+  (import bench_w4.support :only (has-text require StrList))
+
+  ;; ---- Source checks ----
+
+  ;; Counts lines in text from pos.
+  (def count-lines ((text str) (pos i64) (acc i64)) -> i64
+    (let ((nl (string-find text "\n" pos)))
+      (if (fx< nl 0) acc (count-lines text (fx+ nl 1) (fx+ acc 1)))))
+
+  ;; Verifies every line of text is <= max-col characters and text ends with a newline.
+  (def check-max-cols ((text str) (pos i64) (max-col i64)) -> bool
+    (let ((nl (string-find text "\n" pos)))
+      (if (fx< nl 0)
+        (require (fx= pos (len text)) "bench_w4.mjs must end with a newline")
+        (progn
+          (require (fx<= (fx- nl pos) max-col)
+            (cat "bench_w4.mjs line exceeds " (str max-col) " cols: " (sub text pos nl)))
+          (check-max-cols text (fx+ nl 1) max-col)))))
+
+  ;; Verifies text contains none of the forbidden orchestration/report tokens.
+  (def check-lacks-all ((text str) (words StrList)) -> bool
+    (if (null words)
+      t
+      (progn
+        (require (not (has-text text (car words)))
+          (cat "bench_w4.mjs must leave '" (car words) "' to Alien"))
+        (check-lacks-all text (cdr words)))))
+)

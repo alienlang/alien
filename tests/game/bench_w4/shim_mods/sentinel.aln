@@ -1,0 +1,105 @@
+;;; Sentinel Wasm bytes, worker-mutant killers and signed-zero refusal; see the shim facade.
+
+(module bench_w4.shim_mods.sentinel
+  (export check-worker-mutants check-signed-zero)
+  (import sh :as sh)
+  (import bench_w4.support :only (Ctx ctx-node ctx-wasm ctx-worker has-text in-root invoke require))
+
+  ;; ---- Sentinel Wasm and worker mutants ----
+
+  ;; Decodes one ASCII hex nibble to 0..15.
+  (def- hex-nib ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t (fx- b 55))))
+
+  ;; Decodes a lowercase hex string into raw bytes.
+  (def- hex-decode-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((v (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))
+        (hex-decode-loop s (fx+ i 2) n (strbuf-push-byte! out v)))))
+
+  ;; 285-byte zero-import Wasm32 sentinel module exporting alien_lib_init(), bench_g1_swarm(t), bench_g2_collide(t):
+  ;; records first call's ticks argument (killing skipped-warmup mutants), runs a non-DCEable ticks*500k spin loop
+  ;; (~20 ms at ticks=40, killing out-of-timed-region mutants), and returns distinct tags 1000000+first*1000+t vs
+  ;; 2000000+first*1000+t (killing JS-arm-calling-Alien and G1/G2-swap mutants).
+  (def- sentinel-wasm-bytes () -> str
+    (let ((h (cat "0061736d0100000001090260000060017f017c030403000101061a057f0141000b7f0141000b7f0141000b7f0141000b"
+                  "7f0141000b0736030e616c69656e5f6c69625f696e697400000e62656e63685f67315f737761726d00011062656e6368"
+                  "5f67325f636f6c6c69646500020aad01030600410124000b5101027f230145044041012401200024020b200041a0c21e6c"
+                  "21010340200241036c20016a41dab401732102200141016b220141004a0d000b230041c0843d6c230241e8076c6a20006a"
+                  "20024101716ab70b5201027f230345044041012403200024040b200041a0c21e6c21010340200241036c20016a41dab4"
+                  "01732102200141016b220141004a0d000b2300418089fa006c230441e8076c6a20006a20024101716ab70b")))
+      (hex-decode-loop h 0 (len h) (strbuf-new (fx/ (len h) 2)))))
+
+  ;; Exercises sentinel.wasm against bench_w4.mjs --worker to deterministically kill all worker mutants:
+  ;; (1) both/either JS arm calling Alien, (2) skipping warmup or running warmup when w=0 on BOTH Wasm AND JS arms,
+  ;; (3) work moved outside timed region.
+  (def check-worker-mutants ((c Ctx) (sdir str)) -> bool (!fs !fs-ro !exec)
+    (let* ((swasm (cat sdir "/sentinel.wasm"))
+           (probe-mjs (cat sdir "/js_warmup_probe.mjs"))
+           (cnt-warm (cat sdir "/js_warm.json"))
+           (cnt-zero (cat sdir "/js_zero.json"))
+           (node (ctx-node c))
+           (shim (ctx-worker c))
+           (probe-src
+             (cat "import fs from 'node:fs';\n"
+                  "let n5000 = 0, n801 = 0, nTrunc = 0;\n"
+                  "const OrigF64 = globalThis.Float64Array;\n"
+                  "globalThis.Float64Array = new Proxy(OrigF64, { construct(t, args, nt) {\n"
+                  "  if (args[0] === 5000) n5000++; else if (args[0] === 801) n801++;\n"
+                  "  return Reflect.construct(t, args, nt); } });\n"
+                  "const origTrunc = Math.trunc;\n"
+                  "Math.trunc = (x) => { nTrunc++; return origTrunc(x); };\n"
+                  "process.on('exit', () => { if (process.env.W4_PROBE_OUT)\n"
+                  "  fs.writeFileSync(process.env.W4_PROBE_OUT, JSON.stringify({ n5000, n801, nTrunc })); });\n"))
+           (verify-js
+             (cat "const d = JSON.parse(require('fs').readFileSync(0, 'utf8'));\n"
+                  "const mode = process.argv[1];\n"
+                  "const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);\n"
+                  "if (mode === 'warm') {\n"
+                  "  if (!eq(d.alien_g1.checksums, [1007040, 1007040])) throw new Error('bad alien_g1: ' + JSON.stringify(d.alien_g1));\n"
+                  "  if (!eq(d.alien_g2.checksums, [2007040, 2007040])) throw new Error('bad alien_g2: ' + JSON.stringify(d.alien_g2));\n"
+                  "  if (d.js_g1.checksums[0] === 1007040 || d.js_g2.checksums[0] === 2007040) throw new Error('JS arm called Alien');\n"
+                  "  if (d.js_g1.checksums[0] !== d.js_g1.checksums[1] || d.js_g2.checksums[0] !== d.js_g2.checksums[1]) throw new Error('JS nondet');\n"
+                  "  if (!(d.js_g1.checksums[0] > 6000000 && d.js_g2.checksums[0] > 100000)) throw new Error('unexpected JS checksums');\n"
+                  "  for (const s of [...d.alien_g1.samples, ...d.alien_g2.samples]) if (!(s >= 2.5)) throw new Error('work outside timed region: ' + s);\n"
+                  "} else {\n"
+                  "  if (!eq(d.alien_g1.checksums, [1004004, 1004004])) throw new Error('warmup=0 ran warmup g1: ' + JSON.stringify(d.alien_g1));\n"
+                  "  if (!eq(d.alien_g2.checksums, [2004004, 2004004])) throw new Error('warmup=0 ran warmup g2: ' + JSON.stringify(d.alien_g2));\n"
+                  "}\n")))
+      (bytes-write-file (sentinel-wasm-bytes) swasm 420)
+      (write-file probe-mjs probe-src)
+      (let* ((rw (sh/exec-cmd (list "timeout" "-k" "2" "30" node shim "--worker" swasm "7" "40" "2") ""))
+             (vw (sh/exec-cmd (list "timeout" "-k" "2" "15" node "-e" verify-js "warm") (at rw 1)))
+             (r0 (sh/exec-cmd (list "timeout" "-k" "2" "30" node shim "--worker" swasm "0" "4" "2") ""))
+             (v0 (sh/exec-cmd (list "timeout" "-k" "2" "15" node "-e" verify-js "zero") (at r0 1)))
+             ;; Deterministic JS warmup mutant killer: w=7,t=1,r=2 invokes jsRunG1/G2 3x (n5000=6, n801=3, nTrunc=18);
+             ;; w=0,t=1,r=2 invokes jsRunG1/G2 2x (n5000=4, n801=2, nTrunc=4).
+             (rjw (sh/exec-in-dir sdir (list (cons "W4_PROBE_OUT" cnt-warm))
+                    (list "timeout" "-k" "2" "30" node (cat "--import=" probe-mjs) shim "--worker" swasm "7" "1" "2") ""))
+             (rj0 (sh/exec-in-dir sdir (list (cons "W4_PROBE_OUT" cnt-zero))
+                    (list "timeout" "-k" "2" "30" node (cat "--import=" probe-mjs) shim "--worker" swasm "0" "1" "2") "")))
+        (require (fx= (at rw 0) 0) (cat "sentinel worker warm failed: " (at rw 2)))
+        (require (fx= (at vw 0) 0) (cat "sentinel mutant check warm failed: " (at vw 2)))
+        (require (fx= (at r0 0) 0) (cat "sentinel worker zero-warmup failed: " (at r0 2)))
+        (require (fx= (at v0 0) 0) (cat "sentinel mutant check zero-warmup failed: " (at v0 2)))
+        (require (and (fx= (at rjw 0) 0) (equal (read-file cnt-warm) "{\"n5000\":6,\"n801\":3,\"nTrunc\":18}"))
+          (cat "JS warmup probe (w=7) mismatch: rc=" (str (at rjw 0)) " got=" (read-file cnt-warm) " err=" (at rjw 2)))
+        (require (and (fx= (at rj0 0) 0) (equal (read-file cnt-zero) "{\"n5000\":4,\"n801\":2,\"nTrunc\":4}"))
+          (cat "JS warmup probe (w=0) mismatch: rc=" (str (at rj0 0)) " got=" (read-file cnt-zero) " err=" (at rj0 2))))))
+
+  ;; Kernels that return +0 and then -0 are not deterministic. JSON.stringify alone would hide that from the core.
+  (def check-signed-zero ((c Ctx) (sdir str)) -> bool (!fs !exec)
+    (let ((stub (cat sdir "/signed_zero.mjs")))
+      (write-file stub
+        (cat "let n = 0;\n"
+             "WebAssembly.Instance = class { exports = { alien_lib_init() {}, bench_g1_swarm: () => (n++ % 2 ? -0 : 0),\n"
+             "  bench_g2_collide: () => 0 }; };\n"))
+      (let ((r (invoke c (in-root c "work")
+                 (list "--engine" (ctx-node c) (cat "--engine-arg=--import=" stub) "--wasm" (ctx-wasm c)
+                       "--worker-script" (ctx-worker c) "--warmup" "0" "--ticks" "1" "--runs" "2"))))
+        (require (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "non-deterministic checksum at run 1"))
+          (cat "+0 then -0 must be refused: rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2))))))
+)
