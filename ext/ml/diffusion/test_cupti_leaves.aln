@@ -1,0 +1,66 @@
+;;; ext/ml/diffusion/test_cupti_leaves.aln -- Host checks for the CUPTI classification leaves (ad_cupti_leaves.aln).
+;;; The test builds a table in the exact (domain class, callback id, family) u32 layout ad_cupti_gate.cpp
+;;; builds from the CUPTI header, including ids that collide across the two domains.
+
+(extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c cgl-arm "ad_cgl_arm" ((st c-ptr) (n i64)) -> i64)
+(extern-c cgl-armed "ad_cgl_armed" ((st c-ptr) (n i64)) -> i64)
+(extern-c cgl-disarm "ad_cgl_disarm" ((st c-ptr) (n i64)) -> i64)
+(extern-c cgl-hits "ad_cgl_hits" ((st c-ptr) (n i64) (f i64)) -> i64)
+(extern-c cgl-record "ad_cgl_record" ((st c-ptr) (n i64) (t c-ptr) (tn i64) (d i64) (id i64)) -> i64)
+
+;; Fails fast with a named diagnostic.
+(def- chk ((ok bool) (msg str)) -> i64
+  (if ok 1 (error (cat "[FAIL] test_cupti_leaves: " msg))))
+
+;; Writes one 12-byte table entry.
+(def- entry ((t int) (i i64) (d i64) (id i64) (f i64)) -> i64 !ffi
+  (progn (ffi-write-i32 t (fx* i 12) d) (ffi-write-i32 t (fx+ (fx* i 12) 4) id)
+         (ffi-write-i32 t (fx+ (fx* i 12) 8) f) 0))
+
+;; Adds one entry per family at slots 2..11, with id 1000+family and the family domain class.
+(def- families ((t int) (i i64)) -> i64 !ffi
+  (if (fx> i 11) 0
+    (progn (entry t i (if (fx< (fx- i 2) 6) 0 1) (fx+ 998 i) (fx- i 2)) (families t (fx+ i 1)))))
+
+;; Records one callback for every family and checks the returned family index.
+(def- record-families ((st int) (t int) (f i64)) -> i64 !ffi
+  (if (fx> f 9) 0
+    (let* ((rc (cgl-record st 88 t 144 (if (fx< f 6) 0 1) (fx+ 1000 f)))
+           (_ (chk (fx= rc f) "record-families returned exact family")))
+      (record-families st t (fx+ f 1)))))
+
+;; Checks the exact expected hit count for every family 0..9 (0 and 6 collided once extra).
+(def- check-all-families ((st int) (f i64)) -> i64 !ffi
+  (if (fx> f 9) 0
+    (let* ((want (if (or (fx= f 0) (fx= f 6)) 2 1))
+           (_ (chk (fx= (cgl-hits st 88 f) want) "exact per-family hit count")))
+      (check-all-families st (fx+ f 1)))))
+
+;; Sums the hits of families f..9.
+(def- hits ((st int) (f i64)) -> i64 !ffi
+  (if (fx> f 9) 0 (fx+ (cgl-hits st 88 f) (hits st (fx+ f 1)))))
+
+;; Runs every leaf check against a fresh state slice, colliding ids, and one entry per family.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((st (x-calloc 1 88))
+         (t (x-calloc 1 144))
+         (_ (entry t 0 0 100 0))
+         (_ (entry t 1 1 100 6))
+         (_ (families t 2))
+         (_ (chk (and (fx= (cgl-armed st 88) 0) (fx= (cgl-record st 88 t 144 0 100) -1)) "disarmed records nothing"))
+         (_ (cgl-arm st 88))
+         (_ (chk (and (fx= (cgl-record st 88 t 144 0 100) 0) (fx= (cgl-record st 88 t 144 1 100) 6))
+                 "colliding ids classify by domain"))
+         (_ (record-families st t 0))
+         (_ (check-all-families st 0))
+         (_ (chk (and (fx= (cgl-record st 88 t 144 0 999) -1) (fx= (hits st 0) 12)
+                      (fx= (cgl-hits st 88 10) 0) (fx= (cgl-hits st 88 -1) 0))
+                 "every family counted, unknown ids ignored"))
+         (_ (cgl-disarm st 88))
+         (_ (chk (and (fx= (cgl-record st 88 t 144 0 100) -1) (fx= (cgl-hits st 88 0) 2) (fx= (hits st 0) 12))
+                 "recording after disarm changes nothing"))
+         (_ (cgl-arm st 88))
+         (_ (chk (fx= (hits st 0) 0) "re-arm zeroes every family")))
+    (print "[OK] CUPTI leaves: domain-aware classification, all family counters, arm/disarm\n")
+    0))

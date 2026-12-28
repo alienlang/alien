@@ -1,4 +1,6 @@
-/* dw_gate_z_preload.c -- Gate Z Layer 1/2 interposer & -DDW_ABI18_SHIM_ONLY C11 ABI adapter. */
+/* dw_gate_z_preload.c -- Linker surface of the Gate Z interposer & the -DDW_ABI18_SHIM_ONLY C11 ABI adapter.
+ * The two 18-argument adapters stay C because export-c and Typed Alien-S both cap a signature at 16
+ * parameters, and the preload hooks stay C for RTLD_NEXT, thread-local re-entry, and callback signatures. */
 #ifdef DW_ABI18_SHIM_ONLY
 #include "alien_dw_gpu_cuda.h"
 #include <stdatomic.h>
@@ -30,44 +32,38 @@ int dw_vec_graph_load(DwEngine *e, uint32_t deg, uint32_t lm, uint32_t nu, uint3
 #define _GNU_SOURCE
 #endif
 #include <dlfcn.h>
-#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
 
-static _Atomic int g_gate_z_armed = 0;
-static _Atomic uint64_t g_host_allocs = 0, g_cuda_allocs = 0;
-static void* g_host_callers[8];
-static size_t g_host_sizes[8];
+/* All accounting lives in dw_gate_z_leaves.aln over this 256-byte state slice; the word indices are
+ * documented there ([1] host, [2] CUDA, [3] CUPTI on, [4] CUPTI ok, [5..7] callbacks/memory2/errors,
+ * [28..31] fault injection). This file keeps only the linker-facing surface. */
+#define HIDDEN __attribute__((visibility("hidden")))
+extern HIDDEN int64_t dw_gz_arm(void *, int64_t, int64_t); extern HIDDEN int64_t dw_gz_get(void *, int64_t, int64_t);
+extern HIDDEN int64_t dw_gz_set(void *, int64_t, int64_t, int64_t); extern HIDDEN int64_t dw_gz_caller(void *, int64_t, int64_t, int64_t);
+extern HIDDEN int64_t dw_gz_note_host(void *, int64_t, int64_t, int64_t, int64_t); extern HIDDEN int64_t dw_gz_note_cuda(void *, int64_t, int64_t);
+extern HIDDEN int64_t dw_gz_cbuf_req(void *, int64_t); extern HIDDEN int64_t dw_gz_cbuf_done(void *, int64_t, int64_t, int64_t);
+extern HIDDEN int64_t dw_gz_rec(void *, int64_t, const void *, int64_t); extern HIDDEN int64_t dw_gz_cb(void *, int64_t, int64_t, int64_t, int64_t);
+extern HIDDEN int64_t dw_gz_check_rc(void *, int64_t, int64_t, int64_t, int64_t); extern HIDDEN int64_t dw_gz_cupti_reset(void *, int64_t);
+extern HIDDEN int64_t dw_gz_inject(void *, int64_t, int64_t, int64_t, int64_t, int64_t);
+static _Alignas(8) uint64_t g_st[32];
 static __thread int t_in_hook = 0;
+#define L(f, ...) f(g_st, (int64_t)sizeof g_st, ##__VA_ARGS__)
 
-void ag_gatez_arm(int on) {
-  if (on) {
-    atomic_store_explicit(&g_host_allocs, 0, memory_order_release);
-    atomic_store_explicit(&g_cuda_allocs, 0, memory_order_release);
-  }
-  atomic_store_explicit(&g_gate_z_armed, on ? 1 : 0, memory_order_release);
-}
-uint64_t ag_gatez_host_allocs(void) { return atomic_load_explicit(&g_host_allocs, memory_order_acquire); }
-uint64_t ag_gatez_cuda_allocs(void) { return atomic_load_explicit(&g_cuda_allocs, memory_order_acquire); }
-void* ag_gatez_host_caller(int i) { return (i >= 0 && i < 8) ? g_host_callers[i] : NULL; }
-size_t ag_gatez_host_size(int i) { return (i >= 0 && i < 8) ? g_host_sizes[i] : 0; }
+void ag_gatez_arm(int on) { L(dw_gz_arm, on); }
+uint64_t ag_gatez_host_allocs(void) { return (uint64_t)L(dw_gz_get, 1); }
+uint64_t ag_gatez_cuda_allocs(void) { return (uint64_t)L(dw_gz_get, 2); }
+void* ag_gatez_host_caller(int i) { return (void*)(uintptr_t)L(dw_gz_caller, i, 0); }
+size_t ag_gatez_host_size(int i) { return (size_t)L(dw_gz_caller, i, 1); }
 const char* ag_gatez_host_caller_so(int i) {
-  if (i < 0 || i >= 8 || !g_host_callers[i]) return "?";
-  Dl_info info; t_in_hook = 1; int ok = dladdr(g_host_callers[i], &info); t_in_hook = 0;
+  void* ra = ag_gatez_host_caller(i);
+  if (!ra) return "?";
+  Dl_info info; t_in_hook = 1; int ok = dladdr(ra, &info); t_in_hook = 0;
   return (ok && info.dli_fname) ? info.dli_fname : "?";
 }
-
-static inline void note_host(void* ra, size_t sz) {
-  if (atomic_load_explicit(&g_gate_z_armed, memory_order_acquire) && !t_in_hook) {
-    uint64_t idx = atomic_fetch_add_explicit(&g_host_allocs, 1, memory_order_relaxed);
-    if (idx < 8) { g_host_callers[idx] = ra; g_host_sizes[idx] = sz; }
-  }
-}
-static inline void note_cuda(void) {
-  if (atomic_load_explicit(&g_gate_z_armed, memory_order_acquire) && !t_in_hook)
-    atomic_fetch_add_explicit(&g_cuda_allocs, 1, memory_order_relaxed);
-}
+static inline void note_host(void* ra, size_t sz) { L(dw_gz_note_host, (int64_t)(uintptr_t)ra, (int64_t)sz, t_in_hook); }
+static inline void note_cuda(void) { L(dw_gz_note_cuda, t_in_hook); }
 
 #define GZ_HOST(ret, name, sig, sz_expr, call) \
   ret name sig { \
@@ -132,43 +128,28 @@ typedef int (*cupti_next_fn)(uint8_t*, size_t, uint32_t**);
 typedef int (*cupti_flush_fn)(uint32_t);
 typedef int (*cupti_drop_fn)(void*, uint32_t, size_t*);
 
-static _Atomic int g_cupti_on = 0, g_cupti_ok = 0;
-static _Atomic uint64_t g_cupti_cbs = 0, g_cupti_mem2 = 0, g_cupti_errs = 0;
-static _Atomic int g_cbuf_used[4];
 static uint8_t g_cbufs[4][262144] __attribute__((aligned(16)));
 static cupti_next_fn g_fn_next = NULL;
 static cupti_flush_fn g_fn_flush = NULL;
 static cupti_drop_fn g_fn_drop = NULL;
 
 static void gz_cbuf_req(uint8_t** b, size_t* s, size_t* m) {
-  for (int i = 0; i < 4; ++i) {
-    int e = 0;
-    if (atomic_compare_exchange_strong(&g_cbuf_used[i], &e, 1)) { *b = g_cbufs[i]; *s = sizeof(g_cbufs[i]); *m = 0; return; }
-  }
-  atomic_fetch_add(&g_cupti_errs, 1); *b = NULL; *s = 0; *m = 0;
+  int64_t i = L(dw_gz_cbuf_req);
+  *b = i < 0 ? NULL : g_cbufs[i]; *s = i < 0 ? 0 : sizeof(g_cbufs[i]); *m = 0;
 }
 static void gz_cbuf_done(void* ctx, uint32_t sid, uint8_t* b, size_t sz, size_t vsz) {
   (void)ctx; (void)sid; (void)sz;
-  uint32_t* rec = NULL; int st = 0;
-  while (g_fn_next && (st = g_fn_next(b, vsz, &rec)) == 0) {
-    if (rec && rec[0] == 49u && rec[1] == 1u && atomic_load(&g_cupti_on)) atomic_fetch_add(&g_cupti_mem2, 1);
-  }
-  if (st != 12) atomic_fetch_add(&g_cupti_errs, 1);
-  for (int i = 0; i < 4; ++i) if (b == g_cbufs[i]) { atomic_store(&g_cbuf_used[i], 0); break; }
+  uint32_t* rec = NULL; int st = 0, idx = -1;
+  while (g_fn_next && (st = g_fn_next(b, vsz, &rec)) == 0) dw_gz_rec(g_st, sizeof g_st, rec, rec ? 8 : 0);
+  for (int i = 0; i < 4; ++i) if (b == g_cbufs[i]) idx = i;
+  L(dw_gz_cbuf_done, idx, st);
 }
 static void gz_cupti_cb(void* ud, unsigned dom, unsigned id, const void* data) {
   (void)ud;
-  if (!atomic_load(&g_cupti_on) || !data || *(const unsigned*)data != 0u) return;
-  if (dom == 1u && (id == 243u || id == 598u || id == 294u || id == 549u || id == 19u || id == 20u))
-    atomic_fetch_add(&g_cupti_cbs, 1);
-}
-static void gz_cupti_check_rc(int flush_rc, int drop_rc, size_t dropped) {
-  if (flush_rc != 0) atomic_fetch_add(&g_cupti_errs, 1);
-  if (drop_rc != 0) atomic_fetch_add(&g_cupti_errs, 1);
-  else if (dropped > 0) atomic_fetch_add(&g_cupti_errs, dropped);
+  if (data && L(dw_gz_get, 3)) L(dw_gz_cb, dom, id, *(const unsigned*)data);
 }
 int ag_gatez_cupti_init(void) {
-  if (atomic_load(&g_cupti_ok)) return 1;
+  if (L(dw_gz_get, 4)) return 1;
   t_in_hook = 1;
   void* h = dlopen("libcupti.so", RTLD_LAZY);
   if (!h) h = dlopen("libcupti.so.13", RTLD_LAZY);
@@ -186,25 +167,24 @@ int ag_gatez_cupti_init(void) {
             sub(&sh, gz_cupti_cb, NULL) == 0 && en(1, sh, 1) == 0 &&
             reg(gz_cbuf_req, gz_cbuf_done) == 0 && act(49) == 0);
   t_in_hook = 0;
-  if (ok) atomic_store(&g_cupti_ok, 1);
+  if (ok) L(dw_gz_set, 4, 1);
   return ok;
 }
-static int g_inj_on = 0, g_inj_fr = 0, g_inj_drc = 0; static size_t g_inj_dr = 0;
 void ag_gatez_cupti_arm(int on) {
-  int inj = g_inj_on; if (!atomic_load(&g_cupti_ok) && !inj) return;
+  int inj = (int)L(dw_gz_get, 28); if (!L(dw_gz_get, 4) && !inj) return;
   if (on) {
-    atomic_store(&g_cupti_cbs, 0); atomic_store(&g_cupti_mem2, 0); atomic_store(&g_cupti_errs, 0);
-    t_in_hook = 1; int fr = inj ? g_inj_fr : g_fn_flush(1); t_in_hook = 0;
-    if (fr != 0) atomic_fetch_add(&g_cupti_errs, 1);
-    atomic_store(&g_cupti_on, 1);
+    L(dw_gz_cupti_reset);
+    t_in_hook = 1; int fr = inj ? (int)L(dw_gz_get, 29) : g_fn_flush(1); t_in_hook = 0;
+    L(dw_gz_check_rc, fr, 0, 0);
+    L(dw_gz_set, 3, 1);
   } else {
-    t_in_hook = 1; size_t dr = inj ? g_inj_dr : 0;
-    int fr = inj ? g_inj_fr : g_fn_flush(1), drc = inj ? g_inj_drc : g_fn_drop(NULL, 0, &dr);
-    t_in_hook = 0; gz_cupti_check_rc(fr, drc, dr); atomic_store(&g_cupti_on, 0);
+    t_in_hook = 1; size_t dr = inj ? (size_t)L(dw_gz_get, 31) : 0;
+    int fr = inj ? (int)L(dw_gz_get, 29) : g_fn_flush(1), drc = inj ? (int)L(dw_gz_get, 30) : g_fn_drop(NULL, 0, &dr);
+    t_in_hook = 0; L(dw_gz_check_rc, fr, drc, (int64_t)dr); L(dw_gz_set, 3, 0);
   }
 }
-void ag_gatez_cupti_inject_rc(int on, int fr, int drc, uint64_t dr) { g_inj_on = on; g_inj_fr = fr; g_inj_drc = drc; g_inj_dr = (size_t)dr; }
-uint64_t ag_gatez_cupti_cbs(void) { return atomic_load(&g_cupti_cbs); }
-uint64_t ag_gatez_cupti_mem2(void) { return atomic_load(&g_cupti_mem2); }
-uint64_t ag_gatez_cupti_errs(void) { return atomic_load(&g_cupti_errs); }
+void ag_gatez_cupti_inject_rc(int on, int fr, int drc, uint64_t dr) { L(dw_gz_inject, on, fr, drc, (int64_t)dr); }
+uint64_t ag_gatez_cupti_cbs(void) { return (uint64_t)L(dw_gz_get, 5); }
+uint64_t ag_gatez_cupti_mem2(void) { return (uint64_t)L(dw_gz_get, 6); }
+uint64_t ag_gatez_cupti_errs(void) { return (uint64_t)L(dw_gz_get, 7); }
 #endif

@@ -103,4 +103,36 @@
                      (= (load-u8 path (+ b 7)) 105) (= (load-u8 path (+ b 8)) 46))
               (return 1))))
         (return 0)))
+
+    ;; Returns the offset of p inside a pool of pool bytes at base, or -1 when p points elsewhere.
+    ;; Addresses arrive as words, so the comparison has no cross-object pointer semantics to worry about.
+    (def ad_ia_pool_off ((base i64) (p i64) (pool i64)) -> i64
+      (if (and (u>= p base) (u< p (+ base pool)))
+        (return (- p base)))
+      (return -1))
+
+    ;; Returns n * sz for a bootstrap calloc, or -1 when the product would wrap (any product too large
+    ;; for the pool fails the same way in the caller).
+    (def ad_ia_calloc_bytes ((n i64) (sz i64)) -> i64
+      (if (and (!= n 0) (u> sz (udiv 0xffffffffffffffff n)))
+        (return -1))
+      (return (* n sz)))
+
+    ;; Copies a bootstrap realloc within the pool: at most sz bytes, and never past the new block when
+    ;; it follows the old one, nor past the pool end. Returns the byte count copied.
+    (def ad_ia_boot_copy ((pool (slice u8 mut)) (p i64) (np i64) (sz i64)) -> i64
+      (let* ((avail i64 (- (if (> np p) np (len pool)) p))
+             (n i64 (if (u< sz avail) sz avail)))
+        (slice-memmove! pool np pool p n)
+        (return n)))
+
+    ;; Copies a bootstrap block out to a real allocation, clamped unsigned to the pool end. The caller
+    ;; caps the destination slice at the pool size, so its length is always a valid non-negative bound.
+    (def ad_ia_pool_copy_out ((dst (slice u8 mut)) (pool (slice u8)) (p i64)) -> i64
+      (if (or (< p 0) (> p (len pool)))
+        (return 0))
+      (let* ((avail i64 (- (len pool) p))
+             (n i64 (if (u< (len dst) avail) (len dst) avail)))
+        (slice-memmove! dst 0 pool p n)
+        (return n)))
     ))

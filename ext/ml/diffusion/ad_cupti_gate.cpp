@@ -1,95 +1,60 @@
-/* Thin CUPTI/LD_PRELOAD shim for the Pure-Alien zero-allocation replay gate (ad_cupti_gate.aln). CUPTI callback ids
- * are header-defined enums and the subscriber callback runs on CUDA driver threads, so classification + counters stay
- * C++; all audit orchestration (11 families, positive controls, replays) lives in ad_cupti_gate.aln. CUDA families:
- * 0 rt_malloc 1 rt_free 2 rt_host_alloc 3 rt_host_free 4 rt_async_alloc 5 rt_async_free
- * 6 drv_alloc 7 drv_free 8 drv_async 9 drv_vmm. */
-#include <atomic>
+/* CUPTI subscribe surface for the Pure-Alien zero-allocation replay gate. The subscriber callback runs on
+ * CUDA driver threads and its signature, domains, and enum values come from the installed CUPTI header, so
+ * this file builds the callback-id table from those enums and hands every callback to the Typed Alien-S
+ * leaves in ad_cupti_leaves.aln, which own classification and the ten family counters. Audit orchestration
+ * (11 families, positive controls, replays) lives in ad_cupti_gate.aln. CUDA families: 0 rt_malloc 1 rt_free
+ * 2 rt_host_alloc 3 rt_host_free 4 rt_async_alloc 5 rt_async_free 6 drv_alloc 7 drv_free 8 drv_async
+ * 9 drv_vmm. */
 #include <cstdint>
 #include <cupti.h>
 #include <dlfcn.h>
 
+#define HIDDEN __attribute__((visibility("hidden")))
+extern "C" {
+extern HIDDEN int64_t ad_cgl_arm(void *, int64_t);
+extern HIDDEN int64_t ad_cgl_armed(void *, int64_t);
+extern HIDDEN int64_t ad_cgl_disarm(void *, int64_t);
+extern HIDDEN int64_t ad_cgl_hits(void *, int64_t, int64_t);
+extern HIDDEN int64_t ad_cgl_record(void *, int64_t, const void *, int64_t, int64_t, int64_t);
+}
+
 namespace {
 
-std::atomic<int32_t> g_armed{0};
-std::atomic<uint64_t> g_hits[10];
+alignas(8) uint64_t g_st[11];
 CUpti_SubscriberHandle g_sub = nullptr;
 void (*g_host_arm)() = nullptr;
 void (*g_host_disarm)() = nullptr;
 uint64_t (*g_host_hits)(int) = nullptr;
 
-int rt_fam(CUpti_CallbackId id) {
-    switch (id) {
-        case CUPTI_RUNTIME_TRACE_CBID_cudaMalloc_v3020:
-        case CUPTI_RUNTIME_TRACE_CBID_cudaMallocPitch_v3020:
-        case CUPTI_RUNTIME_TRACE_CBID_cudaMalloc3D_v3020:
-        case CUPTI_RUNTIME_TRACE_CBID_cudaMallocArray_v3020:
-        case CUPTI_RUNTIME_TRACE_CBID_cudaMalloc3DArray_v3020:
-        case CUPTI_RUNTIME_TRACE_CBID_cudaMallocMipmappedArray_v5000:
-        case CUPTI_RUNTIME_TRACE_CBID_cudaMallocManaged_v6000:
-            return 0;
-        case CUPTI_RUNTIME_TRACE_CBID_cudaFree_v3020:
-        case CUPTI_RUNTIME_TRACE_CBID_cudaFreeArray_v3020:
-        case CUPTI_RUNTIME_TRACE_CBID_cudaFreeMipmappedArray_v5000:
-            return 1;
-        case CUPTI_RUNTIME_TRACE_CBID_cudaHostAlloc_v3020:
-        case CUPTI_RUNTIME_TRACE_CBID_cudaMallocHost_v3020:
-            return 2;
-        case CUPTI_RUNTIME_TRACE_CBID_cudaFreeHost_v3020:
-            return 3;
-        case CUPTI_RUNTIME_TRACE_CBID_cudaMallocAsync_v11020:
-        case CUPTI_RUNTIME_TRACE_CBID_cudaMallocFromPoolAsync_v11020:
-            return 4;
-        case CUPTI_RUNTIME_TRACE_CBID_cudaFreeAsync_v11020:
-            return 5;
-        default:
-            return -1;
-    }
-}
-
-int drv_fam(CUpti_CallbackId id) {
-    switch (id) {
-        case CUPTI_DRIVER_TRACE_CBID_cuMemAlloc_v2:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemAllocPitch_v2:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemAllocManaged:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemAllocHost_v2:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemHostAlloc:
-        case CUPTI_DRIVER_TRACE_CBID_cuArrayCreate_v2:
-        case CUPTI_DRIVER_TRACE_CBID_cuArray3DCreate_v2:
-        case CUPTI_DRIVER_TRACE_CBID_cuMipmappedArrayCreate:
-            return 6;
-        case CUPTI_DRIVER_TRACE_CBID_cuMemFree_v2:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemFreeHost:
-        case CUPTI_DRIVER_TRACE_CBID_cuArrayDestroy:
-        case CUPTI_DRIVER_TRACE_CBID_cuMipmappedArrayDestroy:
-            return 7;
-        case CUPTI_DRIVER_TRACE_CBID_cuMemAllocAsync:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemAllocFromPoolAsync:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemFreeAsync:
-            return 8;
-        case CUPTI_DRIVER_TRACE_CBID_cuMemCreate:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemMap:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemAddressReserve:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemRelease:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemUnmap:
-        case CUPTI_DRIVER_TRACE_CBID_cuMemAddressFree:
-            return 9;
-        default:
-            return -1;
-    }
-}
+#define RT(id, fam) 0, CUPTI_RUNTIME_TRACE_CBID_##id, fam
+#define DR(id, fam) 1, CUPTI_DRIVER_TRACE_CBID_##id, fam
+/* Entries are (domain class, header-defined callback id, family); ad_cgl_record reads them as u32 words. */
+const uint32_t k_tab[] = {
+    RT(cudaMalloc_v3020, 0), RT(cudaMallocPitch_v3020, 0), RT(cudaMalloc3D_v3020, 0),
+    RT(cudaMallocArray_v3020, 0), RT(cudaMalloc3DArray_v3020, 0), RT(cudaMallocMipmappedArray_v5000, 0),
+    RT(cudaMallocManaged_v6000, 0), RT(cudaFree_v3020, 1), RT(cudaFreeArray_v3020, 1),
+    RT(cudaFreeMipmappedArray_v5000, 1), RT(cudaHostAlloc_v3020, 2), RT(cudaMallocHost_v3020, 2),
+    RT(cudaFreeHost_v3020, 3), RT(cudaMallocAsync_v11020, 4), RT(cudaMallocFromPoolAsync_v11020, 4),
+    RT(cudaFreeAsync_v11020, 5), DR(cuMemAlloc_v2, 6), DR(cuMemAllocPitch_v2, 6),
+    DR(cuMemAllocManaged, 6), DR(cuMemAllocHost_v2, 6), DR(cuMemHostAlloc, 6),
+    DR(cuArrayCreate_v2, 6), DR(cuArray3DCreate_v2, 6), DR(cuMipmappedArrayCreate, 6),
+    DR(cuMemFree_v2, 7), DR(cuMemFreeHost, 7), DR(cuArrayDestroy, 7),
+    DR(cuMipmappedArrayDestroy, 7), DR(cuMemAllocAsync, 8), DR(cuMemAllocFromPoolAsync, 8),
+    DR(cuMemFreeAsync, 8), DR(cuMemCreate, 9), DR(cuMemMap, 9),
+    DR(cuMemAddressReserve, 9), DR(cuMemRelease, 9), DR(cuMemUnmap, 9),
+    DR(cuMemAddressFree, 9),
+};
+#undef RT
+#undef DR
 
 void CUPTIAPI cupti_cb(void *, CUpti_CallbackDomain dom, CUpti_CallbackId id, const void *data) {
-    if (g_armed.load(std::memory_order_relaxed) == 0)
+    if (!ad_cgl_armed(g_st, sizeof g_st))
         return;
     if (static_cast<const CUpti_CallbackData *>(data)->callbackSite != CUPTI_API_ENTER)
         return;
-    int f = -1;
-    if (dom == CUPTI_CB_DOMAIN_RUNTIME_API)
-        f = rt_fam(id);
-    else if (dom == CUPTI_CB_DOMAIN_DRIVER_API)
-        f = drv_fam(id);
-    if (f >= 0)
-        g_hits[f].fetch_add(1ULL, std::memory_order_relaxed);
+    int64_t cls = dom == CUPTI_CB_DOMAIN_RUNTIME_API ? 0 : dom == CUPTI_CB_DOMAIN_DRIVER_API ? 1 : -1;
+    if (cls >= 0)
+        ad_cgl_record(g_st, sizeof g_st, k_tab, sizeof k_tab, cls, id);
 }
 
 }  // namespace
@@ -116,15 +81,11 @@ void ad_cg_unsubscribe(void) {
     g_sub = nullptr;
 }
 
-void ad_cg_arm(void) {
-    for (auto &h : g_hits)
-        h.store(0, std::memory_order_seq_cst);
-    g_armed.store(1, std::memory_order_seq_cst);
-}
+void ad_cg_arm(void) { ad_cgl_arm(g_st, sizeof g_st); }
 
-void ad_cg_disarm(void) { g_armed.store(0, std::memory_order_seq_cst); }
+void ad_cg_disarm(void) { ad_cgl_disarm(g_st, sizeof g_st); }
 
-uint64_t ad_cg_hits(int fam) { return fam >= 0 && fam < 10 ? g_hits[fam].load() : 0; }
+uint64_t ad_cg_hits(int fam) { return (uint64_t)ad_cgl_hits(g_st, sizeof g_st, fam); }
 
 /* Resolves the LD_PRELOAD interposer API; 0 iff all three entry points are present. */
 int32_t ad_cg_host_init(void) {

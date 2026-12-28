@@ -467,8 +467,15 @@
             (check! "zero libcudart required" (not (has? re-out "libcudart"))))))
       (write-file abi-c (cat (abi-test-c-head) (abi-test-c-tail)))
       (let* ((gz-so (sh/path-join dir "libdw_gate_z_preload.so"))
+             (gz-lv (sh/path-join dir "dw_gate_z_leaves.o"))
+             (r-lv (sh/exec-timeout 120 nil
+                     (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                           "--src" "ext/ml/dw_gpu/dw_gate_z_leaves.aln" "--quoted-def" "xa-dw-gate-z-leaves-src"
+                           "--out" gz-lv "--alien" (sh/path-join (sh/cwd) "build/alien")
+                           "--verifier" (sh/path-join (sh/cwd) "build/alien-ir-verify") "--visibility" "hidden") ""))
+             (_ (check! (cat "build gate-z leaves: " (at r-lv 2)) (fx= (at r-lv 0) 0)))
              (rgz (sh/exec-timeout 60 nil
-                    (list cc "-O2" "-shared" "-fPIC" "ext/ml/dw_gpu/dw_gate_z_preload.c" "-ldl" "-o" gz-so) ""))
+                    (list cc "-O2" "-shared" "-fPIC" "ext/ml/dw_gpu/dw_gate_z_preload.c" gz-lv "-ldl" "-o" gz-so) ""))
              (_ (check! (cat "build libdw_gate_z_preload.so: " (at rgz 2)) (fx= (at rgz 0) 0)))
              (rbn (sh/exec-timeout 60 nil
                     (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES" "-Iext/ml/dw_gpu"
