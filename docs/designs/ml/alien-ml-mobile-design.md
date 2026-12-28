@@ -76,7 +76,7 @@ included.
 
 ## 7. The Executor
 
-- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,run,pool,tok,audio,image,wasm,wasi}.c`, `ampk_tier_{neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
+- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{cpu,fenv,ops_text,run,pool,tok,wasm,wasi}.c`, `ampk_tier_{neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
   - Metal is opt-in at link time. `libampk.a` holds no Objective-C or Metal object, and its weak stubs report the
     backend as unsupported. `ext/ml_mobile/metal/build_metal.aln` builds `ampk_metal_s.o`, which holds the Metal qualification
     probes, the STEP scheduler and the shader emitted from `lib/ml_mobile/metal_kernels_gpu.aln`. It also builds the
@@ -88,10 +88,14 @@ included.
     - 8 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
       - `open_native_{fits,proc}.o` from `ext/ml_mobile/open/ampk_open_{layout,proc}_s.als`.
       - `ampk_open_s.o` decides every step of a native budget, open and close, including admission, cleanup after errors
-        and the Metal fallback. `open_native_proc.o` does the same for Linux headroom probing. `ampk_open.c` makes the
-        OS calls and C callbacks that they ask for, and holds the ledger and its lock.
+        and the Metal fallback. `open_native_proc.o` does the same for Linux headroom probing. `ampk_open_host_s.o` turns the
+        operations that they ask for into calls and has the messages, `ampk_open_os_s.o` has what differs between Linux
+        and Apple systems, and `ampk_open_api_s.o` holds the public open functions and the ledger with its lock. The compiler
+        cannot verify the IR of modules that take addresses of C functions, so these three only prepare calls. Alien-S has
+        no indirect call either, so `ampk_open_run` in `ampk_pool.c` calls the function that each step names.
       - `metal_meta_native.o` from `ext/ml_mobile/ampk_metal_meta_s.als`: qualification, eligibility, plan gate
-        and stats. `ampk_run.c` keeps the open and hook mutexes, the test hooks and the host probe.
+        and stats. `ampk_run.c` keeps the Metal open and hook mutexes, the Metal test hooks and the host probe.
+        `ampk_open_api_s.o` owns the mutex of the native open and its headroom hooks.
       - `metal_e3_native.o` from `ampk_metal_e3_s.als` and `host_e3_native.o` from `open/ampk_host_s.als`.
       - `ampk_validate_plan_s.o`, one module joined from three sources. `ext/ml_mobile/ampk_validate_plan_s.als` holds
         the C entry points of the validators (`ampk_validate_{prefix,tensors,plan,plan_ops,plan_full}`,

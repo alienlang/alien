@@ -24,7 +24,7 @@
   (extern-c x-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
 
 
-  ;; Loader steps shared with ampk_open.c. The two hx_ entries forward to static functions in ampk_rt_internal.h; they come from
+  ;; Loader steps that ampk_open_host_s.als also makes. The two hx_ entries forward to static functions in ampk_rt_internal.h; they come from
   ;; the "meta" probe of mlm_c_probes.aln.
   (extern-c x-validate-prefix "ampk_validate_prefix"
             ((pkg c-ptr) (n u64) (wasm32 i32) (pi c-ptr) (diag c-ptr)) -> i32)

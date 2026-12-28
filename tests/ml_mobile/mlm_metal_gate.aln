@@ -33,6 +33,12 @@
               (list "--format" "elf64"))
             obj)))
 
+  ;; Compile a copy of the calls of the native open for the host, as build_open_host.aln does.
+  (def- host-calls ((src str) (obj str)) -> str !exec
+    (checked (list "build/alien" "--alien-s" "-Os" "--hidden" "--emit-leaf-sigs" "--allow-static-mut" "--allow-extern-c" "--target" (tc/host-alien-target)
+                   "--file" src "--out-obj" obj))
+    obj)
+
   ;; Compile the oracle binary's Alien object, taking ml_mobile.metal_qual from the first library root that has it.
   (def- oracle-obj ((entry str) (roots (list str)) (obj str)) -> str (!io !exec)
     (checked (append (list "build/alien" "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
@@ -344,7 +350,7 @@
 
   ;; Mutants of the callers: the model fields behind the gates, the admission order, the hooks, and the init sequence.
   (def- c-mutations () -> (list (list str))
-    (let ((o "ext/ml_mobile/ampk_open.c") (r "ext/ml_mobile/ampk_run.c") (a "ext/ml_mobile/open/ampk_open_s.als"))
+    (let ((o "ext/ml_mobile/open/ampk_open_host_s.als") (r "ext/ml_mobile/ampk_run.c") (a "ext/ml_mobile/open/ampk_open_s.als"))
       (list (list r "idx, 32," "idx, 31,")
             (list r "m->pi.idx[AMPK_SEC_PLAN]].size" "m->pi.idx[AMPK_SEC_PLAN]].flags")
             (list r "AMPK_M_MODEL_KIND))) bad" "AMPK_M_MODEL_KIND) + 1)) bad")
@@ -359,7 +365,7 @@
             (list r "== AMPK_MTL_REJ_FOOTPRINT ? AMPK_ERR_MEMORY" "== AMPK_MTL_REJ_FOOTPRINT ? AMPK_ERR_UNSUPPORTED")
             (list r "ctrl && !ampk_metal_test_consume_cmd_err(target)" "ctrl")
             (list a "(+ (+ at 2280) (* 88 metal))" "(+ at 2280)")
-            (list o "o, sizeof(*o), (int64_t)b" "o, 0, (int64_t)b")
+            (list o "(field-put! Host f s 0 64)" "(field-put! Host f s 0 0)")
             (list a "(!= metal 0) (!= (field-get Run backend s 0) 3)" "(!= metal 0)")
             (list a "(if (!= (field-get Run metal s 0) 0)" "(if (= rc 1)")
             (list a "(field-put! Run reason s 0 7)" "(field-put! Run reason s 0 0)")
@@ -392,9 +398,10 @@
       (let* ((m (car ms)) (als (s/ends-with (nth 0 m) ".als")) (base (cat dir "/c_mut" (str n)))
              (src (cat base (if als ".als" ".c"))) (obj (cat base ".o"))
              (_ (write-file src (mutate (nth 0 m) (cons (nth 1 m) (nth 2 m)))))
-             (_ (if als (host-leaf src "" obj)
+             (calls (s/ends-with (nth 0 m) "/ampk_open_host_s.als"))
+             (_ (if als (if calls (host-calls src obj) (host-leaf src "" obj))
                   (checked (cons cc (append flags (list "-w" "-c" src "-o" obj)))))))
-        (kill-linked cc (nth 1 m) base objs (if als "/ampk_open_s.o" (cat "_" (sh/basename (nth 0 m)) ".o")) obj args)
+        (kill-linked cc (nth 1 m) base objs (if als (if calls "/ampk_open_host_s.o" "/ampk_open_s.o") (cat "_" (sh/basename (nth 0 m)) ".o")) obj args)
         (kill-c cc dir flags objs args (cdr ms) (fx+ n 1)))))
 
   ;; Kill each mutant of the shipped metadata source the same way, compiled with the shipping flags.

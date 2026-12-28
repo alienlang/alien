@@ -12,7 +12,7 @@
           build-runtime-bins check-runtime-constants check-tail-mirror check-state-hot-negatives
           check-alien-rt-negatives run-evidence-check run-rt-ffi-checks count-failed-runs extract-sig
           run-expect-marker run-expect-pass run-sealed-fd run-gqa5-native run-a64-e2e run-cgroup-evidence
-          run-e2e-parity-matrix run-opt-level-parity run-pool-host-probe)
+          run-e2e-parity-matrix run-opt-level-parity run-pool-host-probe run-open-apple)
 
   ;; The META section bytes of the package at path (section table slot of kind 1).
   (def- meta-bytes-of ((path str)) -> str !fs-ro
@@ -42,7 +42,7 @@
     (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"))
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"))
 
   ;; Freestanding C units for AArch64 static E2E build.
   (def- a64-c-units () -> (list str)
@@ -697,7 +697,8 @@
   (def- run-pool-variant ((cl str) (dir str) (tag str) (defs (list str)) (objs (list str)) (pool str)
                           (marker str) (args (list str))) -> (pair bool str) (!io !fs-ro !exec)
     (let* ((bin (cat dir "/pool-host-probe-" tag))
-           (link (list "-pthread" "-Wl,--wrap=ampk_pool_host"
+           ;; The probe opens no model, so it needs no steps for ampk_open_run.
+           (link (list "-pthread" "-Wl,--defsym=ampk_open_step=0" "-Wl,--wrap=ampk_pool_host"
                        "-Wl,--defsym=__wrap_ampk_pool_host=mlm_wrap_pool_host"
                        "-Wl,--defsym=mlm_real_pool_host=__real_ampk_pool_host"
                        "-Wl,--defsym=xa_leafsig_mlm_real_pool_host_975a923d94cd522e=xa_leafsig_ampk_pool_host_975a923d94cd522e"
@@ -727,6 +728,34 @@
                                           "[PASS] pool waits: POSIX condvar" (list "--posix-condvar"))
                         (progn (print-err (cat "[FAIL] POSIX condvar pool object: " (at b 2))) (cons nil "")))))
           (cons (and (car futex) (car posix)) (cat (cdr futex) "\n" (cdr posix)))))))
+
+  ;; Run the native open with the services of a physical iOS device in place of those of Linux, and with the C library
+  ;; calls whose words differ between the two.
+  (def run-open-apple ((cl str) (tgt str) (dir str) (main str) (services str) (pkg str)) -> (pair bool str) (!io !fs-ro !exec)
+    (let* ((obj (compile-alien-obj "open on iOS" "ffi,io,fs" main (cat dir "/rt_open_apple.o") tgt)) (os (cat dir "/open_ios_s.o"))
+           (b (sh/exec-cmd (list "build/alien" "--alien-s" "-Os" "--hidden" "--emit-leaf-sigs" "--allow-extern-c" "--target" tgt
+                                 "--file" "ext/ml_mobile/open/ampk_open_ios_s.als" "--out-obj" os) ""))
+           (bin (cat dir "/rt_open_apple"))
+           (r (if (fx= (at b 0) 0)
+                (sh/exec-cmd (cons cl (append (tc/prod-flags) (tc/host-isa nil) (runtime-c-units)
+                                              (list obj os (tc/leaf-obj services tgt dir (list "--allow-static-mut"))
+                                                    (cat dir "/adp_clang_o2.o") (cat dir "/ai8_clang_o2.o") (cat dir "/afenv_clang_o2.o"))
+                                              (drop-obj (tc/open-native-objs dir) "/ampk_open_os_s.o")
+                                              (wrap-flags (list "open" "fcntl" "fstat" "mmap"))
+                                              (tc/host-link-libs) (list "-o" bin))) "") b)))
+      (if (fx= (at r 0) 0)
+        (run-expect-marker "open on iOS" "[PASS] open on iOS:" (list bin pkg))
+        (progn (print-err (cat "[FAIL] open on iOS link: " (at r 2))) (cons nil "")))))
+
+  ;; Send calls of each function to mlm_wrap_<name>, because Alien-S reserves names that start with two underscores.
+  (def- wrap-flags ((names (list str))) -> (list str)
+    (if (null names) nil
+      (cons (cat "-Wl,--wrap=" (car names))
+            (cons (cat "-Wl,--defsym=__wrap_" (car names) "=mlm_wrap_" (car names)) (wrap-flags (cdr names))))))
+
+  ;; objs without the one that ends with suffix.
+  (def- drop-obj ((objs (list str)) (suffix str)) -> (list str)
+    (cond ((null objs) nil) ((s/ends-with (car objs) suffix) (cdr objs)) (t (cons (car objs) (drop-obj (cdr objs) suffix)))))
 
   ;; Build them all for `tgt`. A variant this host can't build has an empty path, and so has the allocation audit unless `audits`.
   (def build-runtime-bins ((open-native-src str) (metal-native-src str) (main-src str) (state-src str) (hot-src str)

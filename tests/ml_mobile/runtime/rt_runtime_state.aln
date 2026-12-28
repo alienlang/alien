@@ -23,7 +23,8 @@
 (extern-c c-verify-hash "ampk_verify_hash" ((rd c-ptr) (err c-ptr)) -> i32)
 (extern-c c-budget "ampk_budget" ((rd c-ptr) (opts c-ptr) (bi c-ptr) (err c-ptr)) -> i32)
 (extern-c c-open-path-raw "ampk_open_path_raw" ((path c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
-(extern-c c-open-fd "ampk_open_fd" ((fd i32) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+;; The descriptor is a C int. The i64 lets a test choose the upper half of its word, which a C caller leaves undefined.
+(extern-c c-open-fd "ampk_open_fd" ((fd i64) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
 (extern-c c-truncate "truncate" ((path c-ptr) (n i64)) -> i32)
 (extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
 (extern-c c-fread "fread" ((buf c-ptr) (sz u64) (nmemb u64) (fp c-ptr)) -> u64)
@@ -60,6 +61,7 @@
 (extern-c c-ledger-totals "ampk_test_ledger_totals" ((out-res c-ptr) (out-cg c-ptr)) -> void)
 (extern-c c-open-probe "ampk_open_probe"
   ((p c-ptr) (plen i64) (text c-ptr) (tn i64) (tail c-ptr) (tailn i64) (r i64)) -> i64)
+(extern-c c-open-step "ampk_open_step" ((s c-ptr) (n i64) (rc i64) (errno i64)) -> i64)
 (extern-c c-open-admit "ampk_open_admit"
   ((tab c-ptr) (tlen i64) (bi c-ptr) (blen i64) (opts c-ptr) (olen i64) (avail u64) (cgh u64) (flags i64)) -> i64)
 (extern-c c-open-ledger-set "ampk_open_ledger_set"
@@ -279,6 +281,19 @@
                   ((or (not (fx= r4 (err-format))) (not (= m4 0)))
                    (progn (print-err "[FAIL] seekable reader accepted stream longer than size()") nil))
                   (t t))))))))))
+
+;; ampk_open_fd reads only the low 32 bits of its descriptor: movl $-1, %edi leaves 0x00000000ffffffff, which is no
+;; descriptor, and a good one opens below any upper half.
+(def- check-fd-words ((path str) (opts int) (out-m int) (err int)) -> bool (!io !fs !ffi)
+  (let* ((bad "invalid fd or output pointer") (fd (fc/open-ro path)) (_ (fc/write-open-opts opts 0 1 268435456 1))
+         (ok (and (fx>= fd 0)
+                  (fc/err-is (c-open-fd 4294967295 opts out-m err) err (err-arg) bad)
+                  (fc/err-is (c-open-fd 1311768469162688511 opts out-m err) err (err-arg) bad)
+                  (= (ffi-read-ptr out-m 0) 0)
+                  (fx= (c-open-fd (+ -2401053092612145152 fd) opts out-m err) (err-ok)))))
+    (fc/close-if-open out-m)
+    (fc/fd-close fd)
+    (if ok t (progn (print-err (cat "[FAIL] upper half of a descriptor: " (fc/err-msg err))) nil))))
 
 ;; Verify non-regular FIFO rejection, post-prefix corrupt file rejection, and dotprod features=0 check.
 ;; Uses per-PID temp paths and always unlinks them on both pass and error paths.
@@ -586,6 +601,7 @@
                   ((and (check-force-tiers good-path tiers feat opts out-m err)
                         (check-stream-framing raw fsz sc rd opts out-m err)
                         (check-path-open-errors good-path raw fsz opts out-m err)
+                        (check-fd-words good-path opts out-m err)
                         (check-open-and-stubs good-path raw fsz sc rd opts out-m err sp)
                         (check-nan-poison nan-path opts out-m err sp))
                    (progn
@@ -643,7 +659,7 @@
 (def- long-name ((n i64)) -> str
   (if (fx= n 0) "" (cat "a" (long-name (fx- n 1)))))
 
-;; Drive the headroom probe in rec (192 B, then five 4 KiB buffers and 16 B) as ampk_open.c does, serving its opens and
+;; Drive the headroom probe in rec (192 B, then five 4 KiB buffers and 16 B) as ampk_open_host_s.als does, serving its opens and
 ;; reads from files, at most chunk bytes per read. cur is what is left of the open file, or nil when none is open, and
 ;; "EIO" at the end of a file fails the read that reaches it. Returns the final operation, -1 when the probe does not
 ;; finish, or -2 when it opens a second file, uses a closed or different one, or finishes with one open.
@@ -674,9 +690,17 @@
                       (or (fx= ok 0) (= (ffi-read-u64 rec 16) want)))))))
     (and (one 4096) (one 7))))
 
+;; Whether a probe about to open memory.max at offset cur of its path returns operation op with a in the first word.
+(def- probe-at ((rec int) (cur int) (op i64) (a int)) -> bool !ffi
+  (progn
+    (ffi-memset rec 165 20688)
+    (ffi-write-u64 rec 0 7)
+    (ffi-write-u64 rec 104 cur)
+    (and (fx= (c-open-probe rec 20688 (+ rec 8384) 8192 (+ rec 16576) 4112 0) op) (= (ffi-read-u64 rec 8) a))))
+
 ;; Verify the headroom probe end to end: a mountinfo entry across the 4096-byte read boundary, the tightest limit of
 ;; every level up to the mount root, unlimited and unreadable levels, exhausted groups, fail-closed truncation, and read
-;; errors at the start and in the middle of each file.
+;; errors at the start and in the middle of each file. A path offset without room for a file name finds nothing.
 (def- check-headroom-probe () -> bool (!io !ffi)
   (let* ((rec (fc/xalloc 20688)) (dummy "22 1 0:21 / /proc rw,nosuid - proc proc rw\n")
          (mounts (cons "/proc/self/mountinfo" (build-mountinfo-text dummy (fx/ 4070 (len dummy)) nil)))
@@ -688,6 +712,9 @@
          (cg (lambda ((path str) (files (list (pair str str))) (ok i64) (want i64)) -> bool
                (probe-is rec 1 (cons mounts (cons (self path) files)) ok want)))
          (ok (and (not (= rec 0))
+                  (probe-at rec 4072 1 (+ rec 16576))
+                  (probe-at rec 4073 0 0)
+                  (probe-at rec 18446744073709551615 0 0)
                   (probe-is rec 0 (list (cons "/proc/meminfo" "MemTotal: 9 kB\nMemAvailable:  2048 kB\n")) 1 2097152)
                   (probe-is rec 0 (list (cons "/proc/meminfo" "MemTotal: 9 kB\n")) 0 0)
                   (probe-is rec 0 nil 0 0)
@@ -713,6 +740,45 @@
                   (probe-is rec 1 (cons mounts top) 0 0))))
     (fc/xfree rec)
     (if ok t (progn (print-err "[FAIL] headroom probe over scripted /proc and cgroup v2 files failed") nil))))
+
+;; Whether case 18 turns the word rc into the int want for the step that asked for the call.
+(def- int-is ((rec int) (rc int) (want int)) -> bool !ffi
+  (progn
+    (ffi-write-u64 rec 8 18)
+    (and (fx= (c-open-step rec 23584 rc 0) 1) (= (ffi-read-u64 rec 8) 16) (= (ffi-read-i64 rec 64) want))))
+
+;; Check single calls that ampk_open_step names from its record: fn, the case that reads the result and the words a to j.
+;; An interrupted read repeats and any other failed one ends, an unknown operation is refused, and the argument of the
+;; variadic fcntl is both the third word and the ninth, which Apple arm64 passes on the stack. A callee that returns an
+;; int leaves the upper half of its word undefined, so case 18 extends the sign of the lower one.
+(def- check-open-steps () -> bool (!io !ffi)
+  (let* ((rec (fc/xalloc 23584)) (err (fc/xalloc 16))
+         (step (lambda ((case i64) (rc int) (errno i64)) -> i64
+                 (progn (ffi-write-u64 rec 0 1234) (ffi-write-u64 rec 8 case) (c-open-step rec 23584 rc errno))))
+         (linux (fc/is-linux-p))
+         (ok (and (not (= rec 0)) (not (= err 0))
+                  (progn (ffi-memset rec 0 23584) (ffi-write-ptr rec 112 err) t)
+                  ;; 0x00000000ffffffff, 0x12345678ffffffff, 0xdeadbeef00000000, 0x7fffffff and 0x80000000.
+                  (int-is rec 4294967295 -1) (int-is rec 1311768469162688511 -1) (int-is rec -2401053092612145152 0)
+                  (int-is rec 2147483647 2147483647) (int-is rec 2147483648 -2147483648)
+                  (fx= (step 17 -1 4) 1) (= (ffi-read-u64 rec 0) 1234) (= (ffi-read-u64 rec 8) 17)
+                  (fx= (step 18 -1 4) 1) (not (= (ffi-read-u64 rec 0) 1234))
+                  (fx= (step 17 -1 5) 1) (not (= (ffi-read-u64 rec 0) 1234)) (= (ffi-read-u64 rec 8) 16)
+                  (fx= (ffi-read-i32 rec 64) -1)
+                  (progn (ffi-write-u64 rec 336 7) (ffi-write-u64 rec 32 99) (ffi-write-u64 rec 80 99) t)
+                  (fx= (step 16 1 0) 1) (= (ffi-read-u64 rec 8) 18) (= (ffi-read-u64 rec 16) 7)
+                  ;; F_DUPFD_CLOEXEC, then O_CLOEXEC | O_NONBLOCK for a path, which F_SETFL clears.
+                  (= (ffi-read-u64 rec 24) (if linux 1030 67)) (= (ffi-read-u64 rec 32) 0) (= (ffi-read-u64 rec 80) 0)
+                  (progn (ffi-write-ptr rec 328 err) (ffi-write-u64 rec 32 99) t)
+                  (fx= (step 16 1 0) 1) (= (ffi-read-u64 rec 8) 20) (= (ffi-read-ptr rec 16) err)
+                  (= (ffi-read-u64 rec 24) (if linux 526336 16777220)) (= (ffi-read-u64 rec 32) 0)
+                  (fx= (step 20 -2401053092612145145 0) 1) (= (ffi-read-u64 rec 8) 19) (= (ffi-read-u64 rec 16) 7)
+                  (= (ffi-read-u64 rec 24) 4) (= (ffi-read-u64 rec 32) 0) (= (ffi-read-u64 rec 80) 0)
+                  (fx= (step 16 23 0) 0) (= (ffi-read-u64 rec 0) 8) (fx= (ffi-read-i32 err 0) 8)
+                  (equal (fc/err-msg err) "unknown open operation"))))
+    (fc/xfree err)
+    (fc/xfree rec)
+    (if ok t (progn (print-err "[FAIL] native open steps: retry, int result, command, refusal or variadic argument") nil))))
 
 ;; F_GETFD drops EBADF for the closed enumeration descriptor. Other errors invalidate the set.
 (def- open-fds ((names (list str)) (errno-p int) (acc (map str bool))) -> (map str bool) !ffi
@@ -886,7 +952,7 @@
     (ffi-write-u64 out-sz 0 (ffi-read-u64 ctx 24))
     0))
 
-;; Direct boundary tests for freestanding Typed Alien-S ampk_open_parse_u64 (shared by ampk_open.c and
+;; Direct boundary tests for freestanding Typed Alien-S ampk_open_parse_u64 (shared by ampk_open_proc_s.als and
 ;; ampk_pool.c read_cpu_sysfs_u64: accepts leading spaces/tabs and fails closed on u64 overflow) and
 ;; ampk_open_parse_meminfo.
 (def- check-open-num-bounds ((sb int) (ob int)) -> bool !ffi
@@ -1006,7 +1072,8 @@
     b1))
 
 ;; Verify Step 4 rechecks only avail-memory policy after custom reader callbacks (not backend/metal_profile_policy),
-;; and verify ampk_budget preserves late backend selection after reader callbacks (CPU <-> METAL_REQUIRED).
+;; and verify ampk_budget preserves late backend selection after reader callbacks (CPU <-> METAL_REQUIRED) and rejects
+;; an unknown late backend.
 (def- check-step4-callback-opts ((raw int) (fsz i64) (opts int) (out-m int) (bi int) (err int)) -> bool (!io !fs-ro !ffi)
   (let* ((mc (fc/xalloc 48)) (rd (fc/xalloc 32))
          (ok
@@ -1044,8 +1111,12 @@
                        (ffi-write-i32 mc 40 3)
                        (set-seq-lens mc fsz fsz)
                        (let ((rb-mc (c-budget rd opts bi err)))
+                         (fc/write-open-opts opts 0 1 0 0)
+                         (ffi-write-i32 mc 40 0)
+                         (set-seq-lens mc fsz fsz)
                          (and (fx= r0 (err-ok)) (fx= r1 (err-arg))
-                              (fx= rb-cm base-req) (fx= rb-mc (err-ok))))))))))))
+                              (fx= rb-cm base-req) (fx= rb-mc (err-ok))
+                              (fc/err-is (c-budget rd opts bi err) err (err-arg) "unknown backend option")))))))))))
     (fc/xfree rd) (fc/xfree mc)
     (if ok t (progn (print-err "[FAIL] Step 4 / ampk_budget callback option mutation parity failed") nil))))
 
@@ -1141,6 +1212,27 @@
     (fc/close-if-open out-m)
     (if ok t (progn (print-err (cat "[FAIL] hostile reader: \"" m1 "\", \"" m2 "\", \"" m3 "\"")) nil))))
 
+;; Whether a package with eight bytes 0xff at the start of its section of a kind is refused with this message.
+(def- section-refused ((raw int) (fsz i64) (kind i64) (msg str) (sc int) (rd int) (opts int) (out-m int) (err int)) -> bool !ffi
+  (let* ((e (+ raw (+ 128 (* 32 (section-slot raw kind 0))))) (at (+ raw (ffi-read-u64 e 8))) (old (ffi-read-bytes at 8))
+         (_ (ffi-memset at 255 8)) (_ (init-seek-reader sc rd raw fsz fsz)) (rc (c-open-reader rd opts out-m err)))
+    (ffi-write-bytes at 8 old)
+    (and (fx= rc (err-format)) (equal (fc/err-msg err) msg) (= (ffi-read-ptr out-m 0) 0))))
+
+;; The slot of a section kind in the table at 128, which every package has.
+(def- section-slot ((raw int) (kind i64) (i i64)) -> i64 !ffi
+  (if (or (fx= i 15) (fx= (ffi-read-u32 (+ raw (+ 128 (* 32 i))) 0) kind)) i (section-slot raw kind (fx+ i 1))))
+
+;; The open names the section validator that refused a package: TENSORS is kind 2 and PLAN 4.
+(def- check-section-messages ((raw int) (fsz i64) (opts int) (out-m int) (err int)) -> bool (!io !ffi)
+  (let* ((sc (fc/xalloc 32)) (rd (fc/xalloc 32)) (_ (fc/write-open-opts opts 0 1 268435456 1))
+         (_ (ffi-write-ptr out-m 0 (ffi-null-ptr)))
+         (ok (and (section-refused raw fsz 2 "TENSORS validation failed" sc rd opts out-m err)
+                  (section-refused raw fsz 4 "PLAN/MEMPLAN validation failed" sc rd opts out-m err))))
+    (fc/xfree rd)
+    (fc/xfree sc)
+    (if ok t (progn (print-err (cat "[FAIL] refused section: " (fc/err-msg err))) nil))))
+
 ;; Every way a file can disagree with its prefix, before or during the open, and what each failure must release.
 (def- check-hostile-files ((pkg str) (raw int) (fsz i64) (opts int) (out-m int) (bi int) (err int)) -> bool (!io !fs !ffi)
   (let* ((path (pid-scratch-path pkg ".hostile")) (path-p (fc/xalloc-cstr path)) (h (fc/xalloc 32)) (cg (fc/xalloc 16))
@@ -1234,7 +1326,7 @@
                                       (progn (print-err "[FAIL] ledger dirty after rejected open") 1))
                                      ((and (check-admission-hooks pkg tot-b mar-b b-cg map-tot map-mwb map-cg opts out-m1 out-m2 err)
                                            (check-mountinfo-cg2)
-                                           (check-headroom-probe)
+                                           (check-headroom-probe) (check-open-steps) (check-section-messages raw fsz opts out-m1 err)
                                            (check-hostile-files pkg raw fsz opts out-m1 bi err)
                                            (check-open-native-bounds)
                                            (check-step4-callback-opts raw fsz opts out-m1 bi err))

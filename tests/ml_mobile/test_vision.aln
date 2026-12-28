@@ -714,7 +714,7 @@
       "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
             "ext/ml_mobile/ampk_run.c"
-        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"))
+        "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"))
 
 ;; The DotProd, I8MM and FP-environment objects every hosted build links, compiled with cc, opt and extra flags:
 ;; (dp i8 fenv) or nil after printing the compiler error.

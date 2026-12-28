@@ -27,8 +27,10 @@
       (append
         (list (c "clang" cl "host" "ampk.h" jni) (c "clang" cl "host" "ampk_numerics.h" nil)
               (c "gcc" gc "host" "ampk.h" jni) (c "gcc" gc "host" "ampk_numerics.h" nil)
+              (c "clang" cl (car (tc/host-os-arch)) "os" nil) (c "gcc" gc (car (tc/host-os-arch)) "os" nil)
               (c "clang" cl "a64" "ampk.h" nil) (c "clang" cl "a64" "ampk_numerics.h" nil)
               (c "clang" wcl "wasm32" "ampk.h" nil) (c "clang" wcl "wasm32" "ampk_numerics.h" nil))
+        (if (equal (car (tc/host-os-arch)) "Darwin") (list (c "clang" (if (equal (ios-sdk) "") nil cl) "iOS" "os" nil)) nil)
         (if cxx
           (list (make-job "clang++" (sh/which "clang++") (ap/make-probe "host" "c++" "ampk.h" nil))
                 (make-job "g++" (real-gnu "g++") (ap/make-probe "host" "c++" "ampk.h" nil)))
@@ -48,11 +50,19 @@
       (progn (print "[PASS] abi pins: only this suite needs a C++ compiler") 0)
       (progn (print-err "[FAIL] abi pins: a harness suite needs a C++ compiler, or this suite skips one") 1)))
 
+  ;; The SDK of physical iOS devices, or "" without one.
+  (def- ios-sdk () -> str (!io !fs-ro !exec)
+    (let* ((xc (sh/sys-which "xcrun"))
+           (r (if (null xc) (vec 1 "" "") (sh/exec-cmd (list xc "--sdk" "iphoneos" "--show-sdk-path") ""))))
+      (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
   ;; Compiler flags that select a probe's target and language; jni-dir holds jni.h.
   (def- probe-flags ((p ap/Probe) (jni-dir str)) -> (list str) (!io !fs-ro !exec)
     (append
       (if (equal (ap/probe-lang p) "c++") (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include") (tc/base-flags))
       (cond
+        ((equal (ap/probe-target p) "iOS") (list "--target=arm64-apple-ios15.0" "-isysroot" (ios-sdk)))
+        ((equal (ap/probe-order p) "os") (list "-D_DEFAULT_SOURCE"))
         ((equal (ap/probe-target p) "a64")
          (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc"))
         ((equal (ap/probe-target p) "wasm32") (list "--target=wasm32-unknown-unknown" "-ffreestanding"))
@@ -372,6 +382,30 @@
                 ((not (equal miss "")) (print-err (cat "[FAIL] " label ": no pin for " miss)) 1)
                 (t (print (cat "[PASS] " label ": every field of Ten, TxTok and Model matches C (offset, size, pointer)")) 0))))))))
 
+  ;; Write the prototypes of each Alien-S module of the native open to a header in dir, up to the first error. Returns
+  ;; the headers.
+  (def- write-prototypes ((names (list str)) (dir str)) -> (list str) (!io !exec)
+    (if (null names) nil
+      (let* ((stem (cat dir "/" (car names)))
+             (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "-Os" "--target" "x86-64-none" "--file"
+                                   (cat "ext/ml_mobile/open/ampk_" (car names) ".als") "--emit-header" (cat stem ".h")
+                                   "--out-obj" (cat stem ".o")) "")))
+        (if (fx= (at r 0) 0) (cons (cat stem ".h") (write-prototypes (cdr names) dir))
+          (progn (print-err (cat (at r 1) (at r 2))) nil)))))
+
+  ;; Compare the step functions of the native open with their pins. The C declarations of ampk_rt_internal.h cannot
+  ;; notice a changed Alien-S definition, so this reads the prototypes that the compiler derives from the sources.
+  (def- check-open-steps ((dir str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((label "abi pins native open steps"))
+      (if (null cc) (tc/skip (cat label ": clang not found"))
+        (let* ((hs (write-prototypes (list "open_s" "open_proc_s" "open_layout_s") dir))
+               (r (if (fx= (len hs) 3)
+                    (sh/exec-cmd (cons cc (append (tc/base-flags) (list "-x" "c" "-fsyntax-only" "-"))) (ap/step-probe-text hs))
+                    (vec 1 "" "no prototypes"))))
+          (if (fx= (at r 0) 0)
+            (progn (print (cat "[PASS] " label ": the Alien-S definitions have the pinned types")) 0)
+            (progn (print-err (cat "[FAIL] " label ": " (at r 2))) 1))))))
+
   ;; Schedule probes in their report order, each with its own source and object paths.
   (def- probe-specs ((js (list Job)) (exe str) (root str) (jni-dir str) (i i64)) -> (list (vec any)) !fs
     (if (null js) nil
@@ -390,8 +424,9 @@
           (cons (h/worker-job exe root "text-host"
                   (list (or (tc/find-clang) "") "x86-64-none" "host") 1 1 "abi pins text leaf host:")
             (cons (h/worker-job exe root "text-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins text leaf wasm32:")
-              (cons (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite")
-                (probe-specs (jobs root t t) exe root jni-dir 0))))))))
+              (cons (h/worker-job exe root "open-steps" (list (or (tc/find-clang) "")) 1 1 "abi pins native open steps:")
+                (cons (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite")
+                  (probe-specs (jobs root t t) exe root jni-dir 0)))))))))
 
   ;; Resolve one model or header probe and publish its verdict after the compiler checks.
   (def run-check ((id str) (dir str) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
@@ -402,6 +437,8 @@
                 (check-run-leaves dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (member id (list "text-host" "text-wasm32")) (fx= (len args) 3))
                 (check-text-leaf dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
+               ((and (equal id "open-steps") (fx= (len args) 1))
+                (check-open-steps dir (if (equal (car args) "") nil (car args))))
                ((and (s/starts-with id "probe-") (fx= (len args) 7))
                 (let* ((cc (nth 2 args))
                        (probe (ap/make-probe (nth 3 args) (nth 4 args) (nth 5 args) (equal (nth 6 args) "jni"))))

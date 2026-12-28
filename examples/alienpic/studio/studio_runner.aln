@@ -517,6 +517,8 @@
              (bin (cat dir "/studio-ml-host"))
              (op-f (cat dir "/mlm_open_native_fits.o")) (op-p (cat dir "/mlm_open_native_proc.o"))
              (op-r (cat dir "/ampk_open_s.o"))
+             (op-api (cat dir "/ampk_open_api_s.o")) (op-host (cat dir "/ampk_open_host_s.o"))
+             (op-os (cat dir "/ampk_open_os_s.o"))
              (op-m (cat dir "/mlm_metal_meta_native.o")) (op-m3 (cat dir "/mlm_metal_e3_native.o"))
              (op-h3 (cat dir "/mlm_host_e3_native.o")) (ffi-state (cat dir "/ampk_ffi_state_s.o"))
              (view (cat dir "/ampk_validate_plan_s.o"))
@@ -550,18 +552,21 @@
                                   (list "ampk_fenv_s.o"
                                         (if (equal (host-e10-target) "x86-64-none") "ext/ml_mobile/runtime/ampk_fenv_x64_s.als"
                                           "ext/ml_mobile/runtime/ampk_fenv_a64_s.als") "" fenv))))
-                       (+ (build-mlm-run-leaves (host-e10-target) state)
+                       (+ (+ (run "Build ml_mobile native open API"
+                               (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/open/build_open_host.aln"
+                                     (host-e10-target) op-api op-host op-os))
+                             (build-mlm-run-leaves (host-e10-target) state))
                           (+ (studio-abi-gate clang) (build-studio-ml-host (cat dir "/studio_ml_host.o"))))))
              (ffi-rc (run "Build ml_mobile FFI state"
                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" (host-e10-target) ffi-state)))
              (srcs (append (touch-core-srcs)
                            (append (ios-adapter dir)
                                    (list "ext/ml_mobile/ampk_fenv.c"
-                                         "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_open.c"
+                                         "ext/ml_mobile/ampk_cpu.c"
                                          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
                                          "ext/ml_mobile/ampk_tok.c"
                                          "ext/ml_mobile/ampk_pool.c"
-                                         op-f op-p op-r op-m op-m3 op-h3 ffi-state view tok xxh state
+                                         op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok xxh state
                                          packed e10-ma e10-sm e10-tx fenv cpu pool
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_host.o")))))

@@ -11,7 +11,7 @@
           base-flags host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod
           host-i8mm native-tiers opt-list find-clang find-lld find-wasm-clang find-wasm-ld wasm-ld-has-flag-p
           wasm-ld-no-stack-first-flags wasm-compile-objs wasm-replay wasm-relaxed-p
-          build-open-native-pair build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx
+          build-open-host build-open-native-pair build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm archive-symbols-ok
           run-defs with-run-obj
           metal-objs build-metal-native-obj build-metal-e3-obj open-native-objs
@@ -107,6 +107,9 @@
 
   (def wasm-relaxed-p ((eng str) (drv str) (near str)) -> bool (!fs !exec)
     (wasm/wasm-relaxed-p eng drv near))
+
+  (def build-open-host ((tgt str) (objs (list str))) -> (vec any) !exec
+    (native/build-open-host tgt objs))
 
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (native/build-open-native-pair src msrc tgt dir))

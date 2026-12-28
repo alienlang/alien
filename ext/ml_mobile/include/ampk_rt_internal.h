@@ -260,12 +260,22 @@ int ampk_pool_run_dyn(void *pool, uint32_t total_items, ampk_par_task_fn fn, voi
 void ampk_pool_destroy(void *pool);
 void ampk_pool_record_sp(void *pool, uint32_t tid, uintptr_t leaf_addr);
 uint32_t ampk_pool_max_stack_used(const void *pool);
+/* The test hooks of ampk_open_api_s.als, the Apple query and the open steps. Alien-S calls or defines them with plain words,
+ * so mlm_abi_pins.aln pins these prototypes. */
 typedef uint64_t (*ampk_avail_hook_fn)(void *ctx, int *valid);
-/* Typed Alien-S leaves called by the native open and pool code. */
+void ampk_test_set_avail_hook(ampk_avail_hook_fn fn, void *ctx), ampk_test_set_cgroup_hook(ampk_avail_hook_fn fn, void *ctx);
+void ampk_test_ledger_totals(uint64_t *total, uint64_t *cgroup);
+uint32_t ampk_test_model_stack_bytes(const ampk_model *m);
+int ampk_apple_is_ios_on_mac(void);
 AMPK_INTERNAL int64_t
-    ampk_open_parse_u64(AMPK_RO, int64_t, int64_t, AMPK_RW), ampk_open_e6_scan_line(AMPK_RO, AMPK_RW, AMPK_RW),
-    ampk_open_admit(AMPK_RW, AMPK_RO, AMPK_RO, int64_t, int64_t, int64_t),
-    ampk_open_ledger_set(AMPK_RW, int64_t, int64_t, int64_t, int64_t), ampk_open_parse_cg2_mount(AMPK_RO, AMPK_RW, AMPK_RW),
+    ampk_open_next(uint8_t *s, int64_t s_len, const uint8_t *opts, int64_t opts_len, uint8_t *m, int64_t m_len, int64_t rc),
+    ampk_open_probe(uint8_t *p, int64_t p_len, uint8_t *text, int64_t text_len, uint8_t *tail, int64_t tail_len, int64_t rc),
+    ampk_open_admit(uint8_t *ledger, int64_t ledger_len, const uint8_t *budget, int64_t budget_len, const uint8_t *opts,
+        int64_t opts_len, int64_t avail, int64_t cgroup, int64_t checks),
+    ampk_open_ledger_set(uint8_t *ledger, int64_t ledger_len, int64_t slot, int64_t total, int64_t cgroup, int64_t used);
+/* Typed Alien-S leaves called by the native pool code. */
+AMPK_INTERNAL int64_t
+    ampk_open_parse_u64(AMPK_RO, int64_t, int64_t, AMPK_RW),
     ampk_pool_e3_fmt_sysfs(AMPK_RW, AMPK_RO, int64_t), ampk_pool_e3_collect_cpus(AMPK_RO, AMPK_RW, int64_t, int64_t),
     ampk_pool_e3_select_big_tiers(AMPK_RO, AMPK_RO, AMPK_RW, int64_t);
 #ifdef __cplusplus
