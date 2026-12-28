@@ -1,0 +1,105 @@
+;;; Pure-Alien CUDA pretraining fused-ops runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_pretrain.h stays in use until daemon wiring. No native closures are stored.
+(module pretrain_driver
+  (export PtDriver pt-cuda pt-blas pt-transport pt-get pt-put PtCuda LoadImage UnloadImage KernelLookup KernelAttribute
+    DeviceAlloc DeviceFree CopyAsync ReadDevice MemsetAsync Launch SyncStream SyncContext CaptureState
+    CreateStream DestroyStream CreateEvent DestroyEvent RecordEvent WaitEvent SyncEvent ElapsedEvent
+    PtBlas LtOpen LtClose LtPrepare LtRelease LtBind LtHeuristics LtMatmul LtTuneHot BlasStream
+    PtTransport Allreduce PtImage make-ptimage ptimage-id PtKernel make-ptkernel ptkernel-id
+    PtStream make-ptstream ptstream-id PtEvent make-ptevent ptevent-id PtContext make-ptcontext ptcontext-id
+    PtLt make-ptlt ptlt-id PtPlan make-ptplan ptplan-id PtAlgo make-ptalgo ptalgo-id PtGroup make-ptgroup ptgroup-id
+    PtReply make-ptreply ptreply-status ptreply-value PtCandidate make-ptcandidate ptcandidate-algo ptcandidate-size ptcandidate-status
+    PtResult make-ptresult ptresult-code ptresult-status ptresult-value good? ok reject refusal fatal? valid-id? device-address
+    le32 le64 args32 args64 float32 word32)
+
+  ;; Adapter-owned tokens, not machine addresses. ID 0 is an unset (CUDA null) default stream.
+  (struct PtImage (id int))
+  (struct PtKernel (id int))
+  (struct PtStream (id int))
+  (struct PtEvent (id int))
+  (struct PtContext (id int))
+  (struct PtLt (id int))
+  (struct PtPlan (id int))
+  (struct PtAlgo (id int))
+  (struct PtGroup (id int))
+
+  ;; Launch arguments are one little-endian byte string per parameter, in void** order, without padding.
+  (data PtCuda
+    (LoadImage (ptx str)) (UnloadImage (image PtImage)) (KernelLookup (image PtImage) (name str))
+    (KernelAttribute (kernel PtKernel) (attribute int) (value int))
+    (DeviceAlloc (bytes int)) (DeviceFree (address int))
+    (CopyAsync (dst int) (src int) (bytes int) (stream PtStream))
+    (ReadDevice (src int) (bytes int))
+    (MemsetAsync (dst int) (value int) (count int) (width int) (stream PtStream))
+    (Launch (kernel PtKernel) (stream PtStream) (grid (list int)) (block (list int)) (shared int) (params (list str)))
+    (SyncStream (stream PtStream)) (SyncContext (context PtContext)) (CaptureState (stream PtStream))
+    (CreateStream (flags int)) (DestroyStream (stream PtStream))
+    (CreateEvent (flags int)) (DestroyEvent (event PtEvent))
+    (RecordEvent (event PtEvent) (stream PtStream)) (WaitEvent (stream PtStream) (event PtEvent) (flags int))
+    (SyncEvent (event PtEvent)) (ElapsedEvent (start PtEvent) (stop PtEvent)))
+
+  ;; LtPrepare returns (plan candidate tuned?); plans own layouts and preference/descriptor objects.
+  ;; Native status is cuBLAS, not CUresult. Calls that perform CUDA themselves belong in PtCuda.
+  (data PtBlas
+    (LtOpen) (LtClose (lt PtLt))
+    (LtPrepare (lt PtLt) (key (list int)) (a int) (b int) (bias int) (aux int) (aux-ld int)
+      (workspace int) (stream PtStream) (heur-only bool))
+    (LtRelease (lt PtLt) (plan PtPlan)) (LtBind (lt PtLt) (plan PtPlan) (bias int) (aux int))
+    (LtHeuristics (lt PtLt) (plan PtPlan) (count int))
+    (LtTuneHot (lt PtLt) (plan PtPlan) (a int) (b int) (bias int) (aux int) (workspace int) (stream PtStream))
+    (LtMatmul (lt PtLt) (plan PtPlan) (b int) (a int) (c int) (d int) (alpha str) (beta str)
+      (algo PtAlgo) (workspace int) (size int) (stream PtStream))
+    (BlasStream (stream PtStream)))
+
+  ;; The shared router lane owns NCCL ordering and dependencies on other collective lanes.
+  (data PtTransport
+    (Allreduce (group PtGroup) (address int) (count int) (dtype int) (op sym) (wait int) (done int)
+      (join bool) (stream PtStream)))
+
+  ;; Session metadata operations are host-only: in particular cached capture and poison never query CUDA.
+  (trait (PtDriver d !e)
+    (pt-cuda ((driver d) (op PtCuda)) -> PtReply !e)
+    (pt-blas ((driver d) (op PtBlas)) -> PtReply !e)
+    (pt-transport ((driver d) (op PtTransport)) -> PtResult !e)
+    (pt-get ((driver d) (key sym)) -> any !e)
+    (pt-put ((driver d) (key sym) (value any)) -> any !e))
+
+  ;; Status code and operation-specific value. Handles returned by CUDA are numeric adapter IDs.
+  (struct PtReply (status int) (value any))
+  (struct PtCandidate (algo PtAlgo) (size int) (status int))
+  (struct PtResult (code str) (status int) (value any))
+
+  ;; Empty wire code denotes success; value is the verb's payload (or internal return value).
+  (def good? ((r PtResult)) -> bool (equal (ptresult-code r) ""))
+  (def ok ((v any)) -> PtResult (make-ptresult "" 0 v))
+  (def reject ((code str)) -> PtResult (make-ptresult code 0 nil))
+  (def refusal () -> PtResult (make-ptresult "ERR_CAPTURE" 900 nil))
+
+  ;; CUDA statuses that invalidate the entire context; never classify cuBLAS or NCCL statuses here.
+  (def fatal? ((rc int)) -> bool
+    (or (and (>= rc 714) (<= rc 719)) (case rc ((3 4 46 201 214 700 702 709 710 803 810 911 999) t) (else nil))))
+
+  ;; Validate adapter IDs independently of raw device addresses.
+  (def valid-id? ((v any)) -> bool (and (integerp v) (> v 0) (< v 1152921504606846976)))
+
+  ;; Canonicalize uint64 or signed i64 bits without truncating oversized values.
+  (def device-address ((v any)) -> any
+    (cond ((not (integerp v)) nil)
+      ((and (< v 0) (>= v -9223372036854775808)) (+ 18446744073709551616 v))
+      ((and (>= v 0) (< v 18446744073709551616)) v)
+      (t nil)))
+
+  ;; Append the low bytes, including the two's complement bits of a signed parameter.
+  (def- le ((v int) (n int)) -> str
+    (if (= n 0) "" (cat (bytes-byte (u64-and v 255)) (le (u64-shr v 8) (- n 1)))))
+  (def le32 ((v int)) -> str (le v 4))
+  (def le64 ((v int)) -> str (le v 8))
+  (def args32 ((xs (list int))) -> (list str)
+    (if (null xs) nil (cons (le32 (car xs)) (args32 (cdr xs)))))
+  (def args64 ((xs (list int))) -> (list str)
+    (if (null xs) nil (cons (le64 (car xs)) (args64 (cdr xs)))))
+  (def float32 ((x f64)) -> str (le32 (f64->f32-bits x)))
+
+  ;; Read an unsigned little-endian word from an already checked four-byte reply.
+  (def word32 ((s str)) -> int
+    (+ (byte s 0) (* 256 (byte s 1)) (* 65536 (byte s 2)) (* 16777216 (byte s 3)))))

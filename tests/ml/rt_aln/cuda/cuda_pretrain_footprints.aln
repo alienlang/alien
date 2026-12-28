@@ -1,0 +1,114 @@
+;;; Verify the runtime's launch ABI against the actual CabiKernel descriptors, then bound each
+;;; global read/write using the address arithmetic in the corresponding emitter's GIR body.
+(module cuda_pretrain_footprints
+  (import ptx_emit_cabi :as cg)
+  (import emit_pretrain_basic :as b)
+  (import emit_pretrain_norm :as n)
+  (import emit_pretrain_xent_rope :as x)
+  (import emit_pretrain_emb :as e)
+  (import pretrain_driver :as d)
+  (import pretrain_state :as s)
+  (export abi-map footprint-check)
+
+  ;; Use the original emitter descriptors, independently of the runtime's argument packers.
+  (def abi-map () -> any
+    (index (append (b/emit-pretrain-basic-kernels) (n/emit-pretrain-norm-k-kernels)
+              (x/emit-xent-and-reduce-kernels) (list (n/emit-rms-bwd-vec4-k24))
+              (x/emit-xent-smem-and-rope-kernels) (e/emit-pretrain-emb-kernels)) (map)))
+  (def- index ((ks (list any)) (out any)) -> any
+    (if (null ks) out (index (cdr ks) (put out (cg/cabikernel-name (car ks)) (car ks)))))
+  (def- assert! ((label str) (yes bool)) -> i64
+    (if yes 1 (error (cat "PT assertion: " label))))
+  (def- width ((p cg/CabiParam)) -> int
+    (case (cg/cabiparam-ty p) ((u64 s64 i64 f64 b64) 8) ((u32 s32 i32 f32 b32) 4) (else 0)))
+  (def- check-widths ((label str) (ps (list any)) (as (list str))) -> i64
+    (if (null ps) (assert! (cat label "/arity") (null as))
+      (+ (assert! (cat label "/arg-width/" (cg/cabiparam-name (car ps)))
+           (and as (= (width (car ps)) (len (car as)))))
+         (check-widths label (cdr ps) (cdr as)))))
+
+  ;; Decode the bytes observed at the launch boundary; do not consult source tensor tokens.
+  (def- word ((b str) (i i64) (n int)) -> int
+    (if (< i 0) n (word b (fx- i 1) (+ (* n 256) (byte b i)))))
+  (def- arg ((as (list str)) (i int)) -> int
+    (let ((b (s/pt-nth i as))) (word b (fx- (len b) 1) 0)))
+  (def- bit? ((f int) (b int)) -> bool (not (= (u64-and f b) 0)))
+  (def- span ((i int) (bytes int) (mode sym)) -> (list any) (list i bytes mode))
+  (def- bf-bytes ((f int) (bit int)) -> int (if (bit? f bit) 2 4))
+  (def- arg-extent ((label str) (as (list str)) (bounds any) (r (list any))) -> i64
+    (let* ((i (car r)) (n (nth 1 r)) (p (arg as i)))
+      (if (= p 0) 0 (assert! (cat label "/" (str (nth 2 r)) "/" (str i)) (fits? p n (map-keys bounds) bounds)))))
+  (def- fits? ((p int) (n int) (ks (list any)) (bounds any)) -> bool
+    (and ks (or (and (>= p (car ks)) (<= (+ (- p (car ks)) n) (get bounds (car ks))))
+              (fits? p n (cdr ks) bounds))))
+  (def- check-extents ((label str) (as (list str)) (bounds any) (spans (list any))) -> i64
+    (if (null spans) 0 (+ (arg-extent label as bounds (car spans)) (check-extents label as bounds (cdr spans)))))
+  (def footprint-check ((ks any) (label str) (name str) (gx int) (block (list int)) (args (list str)) (bounds any)) -> i64
+    (let* ((k (get ks name)) (entry (assert! (cat label "/emitter-entry") (cg/cabikernel-p k)))
+           (mx (cg/cabikernel-maxntid k)) (m (if (and (pairp mx) (eq (car mx) 'bounds)) (nth 1 mx) mx)))
+      (+ entry (check-widths label (cg/cabikernel-params k) args)
+         (assert! (cat label "/thread-bound")
+           (<= (* (car block) (nth 1 block) (nth 2 block)) (cond ((null m) 1024) ((pairp m) (car m)) (t m))))
+         (check-extents label args bounds (kernel-spans name gx args)))))
+
+  ;; Norm kernels write packed [block,D] dw rows, not [block,8192] rows. Only the arena reserves 8192.
+  (def- norm-spans ((a (list str)) (gx int) (ln bool)) -> (list any)
+    (let* ((w (if ln 6 7)) (m (arg a (+ w 1))) (d (arg a (+ w 2))) (f (arg a (+ w 4))) (md (* m d))
+           (dw-bytes (if (bit? f 4) (* 4 d (if (or (not ln) (bit? f 8)) gx 1)) 0)))
+      (append (list (span 0 (* md (bf-bytes f 1)) 'read) (span 1 (* md 4) 'read) (span 2 (* d (bf-bytes f 2)) 'read))
+        (if ln nil (list (span 3 (* m 4) 'read)))
+        (list (span (- w 3) (* md 4) 'read) (span (- w 2) (* md 4) 'write)
+              (span (- w 1) (* md 2) 'write) (span w dw-bytes 'rw)))))
+
+  ;; RoPE GQA writes Q/K/V by vector groups of four bf16 values; backwards reads packed f32 gradients.
+  (def- rope-spans ((a (list str)) (bwd bool)) -> (list any)
+    (let* ((m (arg a 6)) (d (arg a 10)) (q (* m d (arg a 8))) (kv (* m d (arg a 9)))
+           (qkv (+ q (* 2 kv))) (tab (* 2 d (arg a 7))))
+      (if bwd (list (span 0 (* 4 q) 'read) (span 1 (* 4 kv) 'read) (span 2 (* 4 kv) 'read)
+                (span 3 tab 'read) (span 4 tab 'read) (span 5 (* 2 qkv) 'write))
+        (list (span 0 (* 2 qkv) 'read) (span 1 tab 'read) (span 2 tab 'read)
+              (span 3 (* 2 q) 'write) (span 4 (* 2 kv) 'write) (span 5 (* 2 kv) 'write)))))
+
+  ;; Bound the data-dependent row/ID accesses of the embedding kernels by the dimensions they guard against.
+  (def- emb-spans ((name str) (a (list str))) -> (list any)
+    (cond
+      ((equal name "alien_pt_emb_hist_push") (list (span 0 16 'read) (span 1 (* 16 (arg a 3)) 'rw)))
+      ((equal name "alien_pt_emb_hist_rebase") (list (span 0 4 'read) (span 1 4 'rw)))
+      ((equal name "alien_pt_emb_dedup_clear") (list (span 0 (* 4 (s/ceil-div (arg a 3) 32)) 'rw) (span 1 (* 4 (+ 1 (arg a 2))) 'read)))
+      ((equal name "alien_pt_emb_dedup_mark") (list (span 0 (* 8 (arg a 3)) 'read)
+        (span 1 (* 4 (s/ceil-div (arg a 4) 32)) 'rw) (span 2 (* 4 (+ 1 (arg a 3))) 'rw)))
+      ((equal name "alien_pt_emb_lazy_catchup")
+       (let* ((v (arg a 10)) (bytes (* 4 v (arg a 9))))
+         (list (span 0 bytes 'rw) (span 1 bytes 'rw) (span 2 bytes 'rw) (span 3 (/ bytes 2) 'write)
+           (span 4 (* 4 (+ 1 (arg a 8))) 'read) (span 5 (* 4 v) 'rw) (span 6 16 'read) (span 7 (* 16 (arg a 14)) 'read))))
+      ((equal name "alien_pt_emb_lazy_step")
+       (let* ((v (arg a 10)) (bytes (* 4 v (arg a 9))))
+         (list (span 0 bytes 'rw) (span 1 bytes 'read) (span 2 bytes 'rw) (span 3 bytes 'rw) (span 4 (/ bytes 2) 'write)
+           (span 5 (* 4 (+ 1 (arg a 8))) 'read) (span 6 (* 4 v) 'write) (span 7 4 'read))))
+      ((equal name "alien_pt_emb_lazy_flush")
+       (let* ((v (arg a 8)) (bytes (* 4 v (arg a 7))))
+         (list (span 0 bytes 'rw) (span 1 bytes 'rw) (span 2 bytes 'rw) (span 3 (/ bytes 2) 'write)
+           (span 4 (* 4 v) 'rw) (span 5 16 'read) (span 6 (* 16 (arg a 12)) 'read))))
+      (t (error (cat "PT assertion: unknown footprint " name)))))
+
+  ;; Utility emitter loops are contiguous except init (ld stride) and dw_reduce (per-block rows).
+  (def- kernel-spans ((name str) (gx int) (a (list str))) -> (list any)
+    (cond
+      ((equal name "alien_pt_ln_bwd") (norm-spans a gx t))
+      ((or (string-eq-at name 0 "alien_pt_norm_bwd_") (equal name "alien_pt_rms_bwd_vec4_k24")) (norm-spans a gx nil))
+      ((equal name "alien_pt_dw_reduce") (list (span 0 (* 4 (arg a 1) (arg a 2)) 'read) (span 3 (* 4 (arg a 2)) 'rw)))
+      ((equal name "alien_pt_norm_export") (list (span 0 12 'rw) (span 1 16 'write)))
+      ((equal name "alien_pt_norm_dummy") (list (span 0 16 'read) (span 1 16 'read) (span 2 4 'write)))
+      ((equal name "alien_pt_sumsq") (list (span 0 (* (arg a 1) (bf-bytes (arg a 2) 1)) 'read) (span 3 16 'rw)))
+      ((equal name "alien_pt_sumsq_part")
+       (list (span 0 (* (arg a 1) (bf-bytes (arg a 2) 1)) 'read) (span 3 (* 8 gx) 'write) (span 4 (* 4 gx) 'write)))
+      ((equal name "alien_pt_sumsq_fin") (list (span 0 (* 8 (arg a 2)) 'read) (span 1 (* 4 (arg a 2)) 'read) (span 3 16 'rw)))
+      ((equal name "alien_pt_init") (list (span 0 (* (+ (* (- (arg a 1) 1) (arg a 3)) (arg a 2)) (bf-bytes (arg a 10) 1)) 'write)))
+      ((equal name "alien_pt_rope_table") (let ((n (* 4 (arg a 2) (arg a 3)))) (list (span 0 n 'write) (span 1 n 'write))))
+      ((or (equal name "alien_pt_xent") (equal name "alien_pt_xent_smem"))
+       (let* ((n (arg a 4)) (f (arg a 7)) (bytes (* n (arg a 5) (bf-bytes f 1))))
+         (list (span 0 bytes 'read) (span 1 (* n (if (bit? f 2) 4 8)) 'read) (span 2 bytes 'write) (span 3 (* n 4) 'write))))
+      ((equal name "alien_pt_xent_reduce") (list (span 0 (* 4 (arg a 2)) 'read) (span 1 4 'write)))
+      ((equal name "alien_pt_rope_gqa_fwd_v4") (rope-spans a nil))
+      ((equal name "alien_pt_rope_gqa_bwd_v4") (rope-spans a t))
+      (t (emb-spans name a)))))

@@ -1,0 +1,234 @@
+;;; Pure-Alien CUDA pretraining fused-ops runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_pretrain.h stays in use until daemon wiring.
+(module pretrain_lt
+  (import pretrain_driver)
+  (import pretrain_state)
+  (import pretrain_wire :only (imin))
+  (export lt-gemm! lt-open! lt-workspace! lt-stream-free! lt-reap! teardown-lt!)
+
+  ;; An LRU entry owns a driver plan, the current algorithm, and its zero-workspace alternative.
+  (struct Entry (key (list int)) (plan PtPlan) (algo PtCandidate) (fallback any) (tuned bool) (hits int) (used int))
+  (struct Matmul (stream PtStream) (ws int) (a int) (b int) (out int) (bias int) (aux int) (alpha str) (beta str))
+  (def- workspace-bytes () -> int 33554432)
+
+  ;; The epilogue encodes independent bias/aux read and write requirements.
+  (def- epilogue ((s str)) -> any
+    (cond ((equal s "none") '(1 nil nil nil nil)) ((equal s "bias") '(4 t nil nil nil))
+      ((equal s "gelu") '(32 nil nil nil nil)) ((equal s "gelu_aux") '(160 nil nil nil t))
+      ((equal s "dgelu") '(192 nil nil t nil)) ((equal s "gelu_bias") '(36 t nil nil nil))
+      ((equal s "gelu_aux_bias") '(164 t nil nil t)) ((equal s "dgelu_bgrad") '(208 nil t t nil)) (t nil)))
+  (def- forward? ((ep int)) -> bool (case ep ((1 4 32 36) t) (else nil)))
+  (def- dim ((s str)) -> int (bounded s 1 1073741824))
+
+  ;; Initialize only eagerly and give each stream its own workspace for split K and timing.
+  (def (lt-open! d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (catch-return
+      (let ((lt (pt-get drv 'pt-lt)))
+        (cond (lt (ok lt)) ((> (cap-seq drv) 0) (refusal))
+          (t (let ((id (take-result (blas! drv (LtOpen)))))
+               (require! (valid-id? id) "ERR_CUDA")
+               (let ((a (make-ptlt id))) (pt-put drv 'pt-lt a) (ok a))))))))
+  (def (lt-workspace! d !e :where (PtDriver d !e)) ((drv d) (stream PtStream)) -> PtResult !e
+    (catch-return
+      (let* ((tbl (state-map drv 'pt-lt-ws)) (sid (ptstream-id stream)) (hit (get tbl sid)))
+        (cond (hit (ok hit)) ((> (cap-seq drv) 0) (refusal)) ((>= (len (map-keys tbl)) 20) (reject "ERR_CUDA"))
+          (t (let ((p (device-address (take-result (cuda! drv (DeviceAlloc (workspace-bytes)) "ERR_CUDA")))))
+               (require! (and p (not (= p 0))) "ERR_CUDA")
+               (pt-put drv 'pt-lt-ws (put tbl sid p))
+               (ok p)))))))
+
+  ;; Mirrors rt_cublaslt_on_stream_free: unlist the stream first, so the table holds living streams only.
+  ;; A captured graph can replay into the workspace, so a live graph defers the free to lt-reap!.
+  (def (lt-stream-free! d !e :where (PtDriver d !e)) ((drv d) (stream PtStream)) -> any !e
+    (lt-reap! drv)
+    (let* ((tbl (state-map drv 'pt-lt-ws)) (sid (ptstream-id stream)) (p (get tbl sid)))
+      (cond ((null p) nil)
+        (t (pt-put drv 'pt-lt-ws (del tbl sid))
+           (if (graphs-live? drv) (pt-put drv 'pt-lt-retired (cons p (pt-get drv 'pt-lt-retired)))
+             (cuda! drv (DeviceFree p) "ERR_CUDA"))))))
+  (def- (graphs-live? d !e :where (PtDriver d !e)) ((drv d)) -> bool !e
+    (or (> (cap-seq drv) 0) (not (null (pt-get drv 'live-graphs)))))
+  ;; Frees retired workspaces once no graph is live. Like C, a failed free is not reported; poison still sticks.
+  (def (lt-reap! d !e :where (PtDriver d !e)) ((drv d)) -> any !e
+    (let ((ps (pt-get drv 'pt-lt-retired)))
+      (if (or (null ps) (graphs-live? drv)) nil
+        (progn (pt-put drv 'pt-lt-retired nil) (free-retired drv ps (ok nil))))))
+  (def- (free-retired d !e :where (PtDriver d !e)) ((drv d) (ps (list int)) (first PtResult)) -> PtResult !e
+    (if (or (null ps) (pt-get drv 'pt-poison)) first
+      (let ((r (cuda! drv (DeviceFree (car ps)) "ERR_CUDA")))
+        (free-retired drv (cdr ps) (if (good? first) r first)))))
+
+  ;; Parse operands before dimensions, reject nonphysical sessions before checking extents, then consult the LRU.
+  (def (lt-gemm! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (catch-return
+      (let ((ep (epilogue (car ts))))
+        (require! (not (null ep)) "ERR_PARSE")
+        (let* ((vs (take-result (xf-views drv (list (nth 1 ts) (nth 2 ts) (nth 3 ts) (nth 11 ts) (nth 12 ts)) 5)))
+               (m (dim (nth 4 ts))) (n (dim (nth 5 ts))) (k (dim (nth 6 ts)))
+               (ta (bounded (nth 7 ts) 0 1)) (tb (bounded (nth 8 ts) 0 1))
+               (alpha (scalar (nth 9 ts))) (beta (scalar (nth 10 ts)))
+               (dt (view-dtype (car vs))) (al (if (or (nth 3 ep) (nth 4 ep)) (* 8 (ceil-div n 8)) 0)))
+          (require! (and (f32-ok? alpha) (f32-ok? beta)) "ERR_PARSE")
+          (require! (and (pt-get drv 'loaded) (not (pt-get drv 'mock))) "ERR_UNSUPPORTED")
+          (take-result (validate vs ep m n k al beta))
+          (let* ((key (list m n k ta tb (if (= ta 0) k m) (if (= tb 0) n k) n dt (car ep) 0 0))
+                 (lt (take-result (lt-open! drv))) (tbl (state-map drv 'pt-lt-entries)) (hit (get tbl key))
+                 (stream (current-stream drv)))
+            (if (and (null hit) (> (cap-seq drv) 0)) (return-val (refusal)) nil)
+            (let* ((ws (take-result (lt-workspace! drv stream)))
+                   (job (make-matmul stream ws (view-address (car vs)) (view-address (nth 1 vs))
+                          (view-address (nth 2 vs)) (view-address (nth 3 vs)) (view-address (nth 4 vs))
+                          (float32 alpha) (float32 beta)))
+                   (old-clock (pt-get drv 'pt-lt-clock)) (tick (+ 1 (if old-clock old-clock 0)))
+                   (entry (if hit (hot! drv lt hit job tick) (new-entry! drv lt key job al tbl)))
+                   (reps (if (and (not (entry-tuned entry)) (= (cap-seq drv) 0) (forward? (car ep))
+                                  (pt-get drv 'batch-events) (not (pt-get drv 'no-stall)) (f64= beta 0.0))
+                           (let ((work (* m n k))) (cond ((>= work 100000000000) 6) ((>= work 100000000) 4) (t 0))) 0))
+                   (selected (if (> reps 0) (tune! drv lt entry job reps) entry)))
+              (pt-put drv 'pt-lt-clock tick)
+              (pt-put drv 'pt-lt-entries (put (state-map drv 'pt-lt-entries) key (entry-with-used selected tick)))
+              (take-result (bind! drv lt selected job))
+              (take-result (matmul! drv lt selected job (entry-algo selected) (matmul-beta job)))
+              (let ((calls (pt-get drv 'pt-lt-calls))) (pt-put drv 'pt-lt-calls (+ 1 (if calls calls 0))))
+              (ok nil)))))))
+
+  ;; Both output-only and read-only aux use rows of N rounded up to eight elements.
+  (def- validate ((vs (list View)) (ep (list any)) (m int) (n int) (k int) (al int) (beta f64)) -> PtResult
+    (catch-return
+      (let* ((a (car vs)) (dt (view-dtype a)) (mask (if (= dt 8) 2 1))
+             (bi (or (nth 1 ep) (nth 2 ep))) (ai (or (nth 3 ep) (nth 4 ep)))
+             (mk (* m k)) (kn (* k n)) (mn (* m n)) (aux (* m al)))
+        (require! (and (view-present? a) (or (= dt 0) (= dt 8))) "ERR_DTYPE")
+        (take-result (require-views vs (list (list t mask mk) (list t mask kn) (list t mask mn)
+                                          (list bi mask n) (list ai mask aux))))
+        (require! (and (or bi (not (view-present? (nth 3 vs)))) (or ai (not (view-present? (nth 4 vs))))
+                    (all-aligned? vs)) "ERR_INVALID_ARG")
+        (take-result (disjoint vs (list mk kn mn n aux)
+                       (append '(2) (if (nth 2 ep) '(3) nil) (if (nth 4 ep) '(4) nil)) nil))
+        (require! (or (f64= beta 0.0) (= (car ep) 1) (= (car ep) 4)) "ERR_INVALID_ARG")
+        (ok nil))))
+  (def- all-aligned? ((vs (list View))) -> bool
+    (or (null vs) (and (aligned? (car vs) 256) (all-aligned? (cdr vs)))))
+
+  ;; Unlist the LRU plan before releasing it. Cache hits preserve descriptor identity.
+  (def- oldest ((tbl any) (keys (list any)) (best any) (used int)) -> any
+    (if (null keys) best
+      (let ((u (entry-used (get tbl (car keys)))))
+        (if (< u used) (oldest tbl (cdr keys) (car keys) u) (oldest tbl (cdr keys) best used)))))
+  (def- candidate? ((c any)) -> bool
+    (and c (= (ptcandidate-status c) 0) (>= (ptcandidate-size c) 0) (<= (ptcandidate-size c) (workspace-bytes))
+      (valid-id? (ptalgo-id (ptcandidate-algo c)))))
+  (def- (min-hits d !e :where (PtDriver d !e)) ((drv d)) -> int !e
+    (let ((h (pt-get drv 'lt-min-hits))) (if h h 2)))
+  (def- (new-entry! d !e :where (PtDriver d !e)) ((drv d) (lt PtLt) (key (list int)) (job Matmul) (ld int) (tbl any)) -> Entry !e
+    (let* ((keys (map-keys tbl))
+           (heur (or (pt-get drv 'deterministic) (pt-get drv 'no-stall)
+                     (and (not (pt-get drv 'warmup-dry)) (> (min-hits drv) 1))))
+           (r (take-result (blas! drv (LtPrepare lt key (matmul-a job) (matmul-b job) (matmul-bias job)
+                           (matmul-aux job) ld (matmul-ws job) (matmul-stream job) heur))))
+           (plan (car r))
+           (c (nth 1 r))
+           (tuned (nth 2 r)))
+      (require! (and plan (valid-id? (ptplan-id plan))) "ERR_CUDA")
+      (if (not (candidate? c))
+        (progn (blas! drv (LtRelease lt plan)) (return-val (reject "ERR_UNSUPPORTED"))) nil)
+      ;; Evict only now: a failed preparation keeps every cached plan. Like C, a failed release is not reported,
+      ;; since returning here would leak the new plan.
+      (if (>= (len keys) 256)
+        (let* ((k (oldest tbl keys nil 18446744073709551616)) (e (get tbl k)))
+          (pt-put drv 'pt-lt-entries (del tbl k))
+          (blas! drv (LtRelease lt (entry-plan e)))) nil)
+      (make-entry key plan c nil tuned (if tuned 0 1) 0)))
+  (def- (bind! d !e :where (PtDriver d !e)) ((drv d) (lt PtLt) (e Entry) (j Matmul)) -> PtResult !e
+    (blas! drv (LtBind lt (entry-plan e) (matmul-bias j) (matmul-aux j))))
+  (def- (hot! d !e :where (PtDriver d !e))
+    ((drv d) (lt PtLt) (e Entry) (j Matmul) (tick int)) -> Entry !e
+    (cond ((or (entry-tuned e) (> (cap-seq drv) 0) (pt-get drv 'deterministic)) e)
+      ((pt-get drv 'no-stall) (entry-with-tuned e t))
+      (t (let* ((hits (if (<= (- tick (entry-used e)) 32) (imin (+ (entry-hits e) 1) 4294967295) 1))
+                (next (entry-with-hits e hits)))
+           (if (and (< hits (min-hits drv)) (not (pt-get drv 'warmup-dry))) next
+             (let* ((bound (bind! drv lt e j))
+                    (r (if (good? bound) (blas! drv (LtTuneHot lt (entry-plan e) (matmul-a j) (matmul-b j)
+                           (matmul-bias j) (matmul-aux j) (matmul-ws j) (matmul-stream j))) bound))
+                    (c (ptresult-value r)) (done (entry-with-tuned next t)))
+               (if (pt-get drv 'pt-poison) (return-val r) nil)
+               (if (and (good? r) (candidate? c)) (entry-with-algo done c) done)))))))
+
+  ;; Matmul uses the column-major equivalence: B first, A second, with C and D the same pointer.
+  (def- (matmul! d !e :where (PtDriver d !e))
+    ((drv d) (lt PtLt) (e Entry) (j Matmul) (c PtCandidate) (beta str)) -> PtResult !e
+    (blas! drv (LtMatmul lt (entry-plan e) (matmul-b j) (matmul-a j) (matmul-out j) (matmul-out j)
+      (matmul-alpha j) beta (ptcandidate-algo c) (matmul-ws j) (ptcandidate-size c) (matmul-stream j))))
+  (def- (repeat! d !e :where (PtDriver d !e))
+    ((drv d) (lt PtLt) (e Entry) (j Matmul) (c PtCandidate) (n int)) -> PtResult !e
+    (if (= n 0) (ok nil)
+      (let ((r (matmul! drv lt e j c (le32 0))))
+        (if (good? r) (repeat! drv lt e j c (- n 1)) r))))
+
+  ;; Two opposite timing passes after six warm-up matmuls; ignore failed and nonfinite timings.
+  (def- (tune! d !e :where (PtDriver d !e))
+    ((drv d) (lt PtLt) (e Entry) (j Matmul) (n int)) -> Entry !e
+    (let* ((done (entry-with-tuned e t)) (events (pt-get drv 'batch-events)) (saved (pt-get drv 'pt-aux-saved)))
+      (if saved (progn (tune-cuda! drv (SyncStream saved)) (tune-cuda! drv (SyncStream (pt-get drv 'pt-aux)))) nil)
+      (let* ((b (bind! drv lt e j)) (r (if (good? b) (blas! drv (LtHeuristics lt (entry-plan e) 32)) b))
+             (cs (ptresult-value r)))
+        (if (or (not (good? r)) (< (len cs) 2)) done
+          (let ((warm (first-candidate cs nil)))
+            (if warm (progn (repeat! drv lt e j warm 6) (tune-cuda! drv (SyncStream (matmul-stream j)))) nil)
+            (let* ((indexed (index-candidates cs 0)) (scores (score-pass! drv lt e j indexed n events nil (map)))
+                   (final (score-pass! drv lt e j (reverse indexed) n events t scores)) (best (best-candidate indexed final nil nil)))
+              (if best (entry-with-fallback (entry-with-algo done best) (first-candidate cs t)) done)))))))
+  (def- first-candidate ((cs (list PtCandidate)) (zero bool)) -> any
+    (cond ((null cs) nil) ((and (candidate? (car cs)) (or (not zero) (= (ptcandidate-size (car cs)) 0))) (car cs))
+      (t (first-candidate (cdr cs) zero))))
+  ;; Candidate position, not algorithm ID, distinguishes workspace/configuration variants.
+  (def- index-candidates ((cs (list PtCandidate)) (i int)) -> (list any)
+    (if (null cs) nil (cons (cons i (car cs)) (index-candidates (cdr cs) (+ i 1)))))
+  (def- best-candidate ((cs (list any)) (scores any) (best any) (score any)) -> any
+    (if (null cs) best
+      (let* ((c (cdr (car cs))) (v (get scores (car (car cs)))))
+        (if (and v (or (null score) (f64< v score))) (best-candidate (cdr cs) scores c v)
+          (best-candidate (cdr cs) scores best score)))))
+  (def- (tune-cuda! d !e :where (PtDriver d !e)) ((drv d) (op PtCuda)) -> PtResult !e
+    (let ((r (cuda! drv op "ERR_CUDA"))) (if (pt-get drv 'pt-poison) (return-val r) r)))
+  (def- (score-pass! d !e :where (PtDriver d !e))
+    ((drv d) (lt PtLt) (e Entry) (j Matmul) (cs (list any)) (n int) (events (list PtEvent))
+      (second bool) (scores any)) -> any !e
+    (if (null cs) scores
+      (let* ((c (cdr (car cs))) (id (car (car cs))) (old (get scores id))
+             (v (if (and (candidate? c) (or (not second) old)) (measure! drv lt e j c n events) nil))
+             (sum (if (and v second) (f32-bits->f64 (f64->f32-bits (f64+ old v))) v)))
+        (score-pass! drv lt e j (cdr cs) n events second
+          (if (and sum (f64= (f64- sum sum) 0.0)) (put scores id sum) (del scores id))))))
+  (def- (measure! d !e :where (PtDriver d !e))
+    ((drv d) (lt PtLt) (e Entry) (j Matmul) (c PtCandidate) (n int) (events (list PtEvent))) -> any !e
+    (let ((s (matmul-stream j)) (a (car events)) (b (nth 1 events)))
+      (if (and (good? (repeat! drv lt e j c 3)) (good? (tune-cuda! drv (RecordEvent a s)))
+            (good? (repeat! drv lt e j c n)) (good? (tune-cuda! drv (RecordEvent b s)))
+            (good? (tune-cuda! drv (SyncEvent b))))
+        (ptresult-value (tune-cuda! drv (ElapsedEvent a b))) nil)))
+
+  ;; Teardown is resumable at the session boundary and never repeats a release.
+  (def (teardown-lt! d !e :where (PtDriver d !e)) ((drv d) (first PtResult)) -> PtResult !e
+    (let ((lt (pt-get drv 'pt-lt)) (entries (state-map drv 'pt-lt-entries)) (ws (state-map drv 'pt-lt-ws))
+          (retired (pt-get drv 'pt-lt-retired)))
+      (pt-put drv 'pt-lt-retired nil)
+      (pt-put drv 'pt-lt nil)
+      (pt-put drv 'pt-lt-entries (map))
+      (pt-put drv 'pt-lt-ws (map))
+      (let* ((r (if lt (release-plans drv lt entries (map-keys entries) first) first))
+             (active (free-workspaces drv ws (map-keys ws) r))
+             (f (free-retired drv retired active)))
+        (if (and lt (not (pt-get drv 'pt-poison)))
+          (let ((close (blas! drv (LtClose lt)))) (if (good? f) close f)) f))))
+  (def- (release-plans d !e :where (PtDriver d !e))
+    ((drv d) (lt PtLt) (es any) (ks (list any)) (first PtResult)) -> PtResult !e
+    (if (or (null ks) (pt-get drv 'pt-poison)) first
+      (let ((r (blas! drv (LtRelease lt (entry-plan (get es (car ks)))))))
+        (release-plans drv lt es (cdr ks) (if (good? first) r first)))))
+  (def- (free-workspaces d !e :where (PtDriver d !e))
+    ((drv d) (ws any) (ks (list any)) (first PtResult)) -> PtResult !e
+    (if (or (null ks) (pt-get drv 'pt-poison)) first
+      (let ((r (cuda! drv (DeviceFree (get ws (car ks))) "ERR_CUDA")))
+        (free-workspaces drv ws (cdr ks) (if (good? first) r first))))))

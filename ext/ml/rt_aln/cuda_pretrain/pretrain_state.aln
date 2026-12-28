@@ -1,0 +1,306 @@
+;;; Pure-Alien CUDA pretraining fused-ops runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_pretrain.h stays in use until daemon wiring.
+(module pretrain_state
+  (import pretrain_driver)
+  (import pretrain_wire)
+  (import emit_pretrain :as ptx)
+  (export View make-view view-handle view-dtype view-address view-count dtype-size view-present? overlap? bytes-overlap?
+    require-views disjoint aligned? take-result require! xf-views slot-view raw-slot f32-ok? scalar bounded
+    cap-seq current-stream default-stream capacity prepare! scratch! launch! cuda! blas! cuda-reply cuda-result teardown-core!
+    ctx-sync! capture-query! kernel-names ceil-div pt-nth state-map)
+
+  ;; Router facts: loaded, mock, sms, deterministic, tf32, stream/default-stream, live-streams (IDs),
+  ;; cap-seq, capture-stuck, live-graphs (sequence IDs, including plan graphs), classic-blas, batch-events, no-stall and context.
+  ;; The router publishes live device views in 'slots and optimizer-only slots in 'optim-slots.
+  ;; An optimizer slot is eligible for raw lookup by PT_NORM_EXPORT, but not ordinary operands.
+  ;; All other keys prefixed by pt- below belong to this runtime, except pt-poison shared with the router.
+  (struct View (handle int) (dtype int) (address int) (count int))
+  (struct Partial (stream int) (eager int) (graph int) (first int) (last int))
+  (struct Retired (address int) (first int) (last int))
+
+  ;; Missing optional view has zero handle and zero device address.
+  (def view-present? ((v View)) -> bool (not (= (view-handle v) 0)))
+  (def dtype-size ((dt int)) -> int
+    (case dt ((0 2 3) 4) ((1 4 5) 8) ((6 9) 1) ((7 8) 2) (else 0)))
+  (def pt-nth ((i int) (xs (list any))) -> any
+    (if (= i 0) (car xs) (pt-nth (- i 1) (cdr xs))))
+  (def (state-map d !e :where (PtDriver d !e)) ((drv d) (key sym)) -> any !e
+    (let ((m (pt-get drv key))) (if m m (map))))
+  (def- dtype-mask ((dt int)) -> int
+    (case dt ((0) 1) ((8) 2) ((2) 4) ((4) 8) ((7) 16) (else 0)))
+
+  ;; Alias test uses differences, not potentially wrapping endpoint additions.
+  (def bytes-overlap? ((a int) (an int) (b int) (bn int)) -> bool
+    (and (not (= a 0)) (not (= b 0)) (> an 0) (> bn 0)
+      (if (<= a b) (< (- b a) an) (< (- a b) bn))))
+  (def overlap? ((a View) (an int) (b View) (bn int)) -> bool
+    (bytes-overlap? (view-address a) (* an (dtype-size (view-dtype a)))
+      (view-address b) (* bn (dtype-size (view-dtype b)))))
+  (def aligned? ((v View) (n int)) -> bool (= (mod (view-address v) n) 0))
+
+  ;; Validate operands in their original order. Each spec is (required? dtype-mask element-count).
+  (def require-views ((vs (list View)) (ss (list any))) -> PtResult
+    (if (null ss) (ok nil)
+      (let ((v (car vs)) (s (car ss)))
+        (cond ((not (view-present? v)) (if (car s) (reject "ERR_INVALID_ARG") (require-views (cdr vs) (cdr ss))))
+          ((= (u64-and (dtype-mask (view-dtype v)) (nth 1 s)) 0) (reject "ERR_DTYPE"))
+          ((< (view-count v) (nth 2 s)) (reject "ERR_INVALID_ARG"))
+          (t (require-views (cdr vs) (cdr ss)))))))
+
+  ;; Each writer must be disjoint from the other operands, except an explicitly allowed exact pointer pair.
+  (def disjoint ((vs (list View)) (ns (list int)) (writers (list int)) (exact (list int))) -> PtResult
+    (cond ((null writers) (ok nil))
+      ((writer-ok? (pt-nth (car writers) vs) (pt-nth (car writers) ns) (car writers) vs ns exact 0)
+        (disjoint vs ns (cdr writers) exact))
+      (t (reject "ERR_INVALID_ARG"))))
+  (def- writer-ok? ((a View) (n int) (i int) (vs (list View)) (ns (list int)) (exact (list int)) (j int)) -> bool
+    (or (null vs)
+      (and (or (= i j) (not (overlap? a n (car vs) (car ns)))
+             (and (equal exact (list i j)) (= (view-address a) (view-address (car vs)))))
+        (writer-ok? a n i (cdr vs) (cdr ns) exact (+ j 1)))))
+
+  ;; Return from the enclosing catch-return on the first failure.
+  (def take-result ((r PtResult)) -> any (if (good? r) (ptresult-value r) (return-val r)))
+  (def require! ((pass bool) (code str)) -> any (if pass nil (return-val (reject code))))
+  (def bounded ((token str) (lo int) (hi int)) -> any
+    (let ((v (parse-i64 token))) (if (and v (>= v lo) (<= v hi)) v (return-val (reject "ERR_PARSE")))))
+  (def scalar ((token str)) -> any
+    (let ((v (finite-float token))) (if v v (return-val (reject "ERR_PARSE")))))
+  (def f32-ok? ((v f64)) -> bool (u64< (u64-and (f64->bits v) 9223372036854775807) 5183643170835005440))
+  (def ceil-div ((n int) (d int)) -> int (/ (+ n (- d 1)) d))
+
+  ;; A raw slot token distinguishes parse errors from dead slots (optimizer state uses its own invalid-arg rule).
+  (def (raw-slot d !e :where (PtDriver d !e)) ((drv d) (h any)) -> any !e
+    (lookup-slot drv h t))
+  (def- (lookup-slot d !e :where (PtDriver d !e)) ((drv d) (h any) (include-optim bool)) -> any !e
+    (if (not (valid-id? h)) nil
+      (let* ((v (or (get (state-map drv 'slots) h) (and include-optim (get (state-map drv 'optim-slots) h))))
+             (p (if v (device-address (view-address v)) nil)))
+        (if (and p (not (= p 0)) (= (view-handle v) h) (> (dtype-size (view-dtype v)) 0)
+                 (>= (view-count v) 0) (<= (view-count v) 9223372036854775807))
+          (make-view h (view-dtype v) p (view-count v)) nil))))
+  (def (slot-view d !e :where (PtDriver d !e)) ((drv d) (token str) (dt int) (n int)) -> PtResult !e
+    (let* ((h (parse-u64 token)) (v (lookup-slot drv h nil)))
+      (cond ((null h) (reject "ERR_PARSE"))
+        ((or (null v) (not (= (view-dtype v) dt)) (< (view-count v) n)) (reject "ERR_INVALID_ARG"))
+        (t (ok v)))))
+
+  ;; Resolve '<handle>+<offset>' exactly once, validating the full-width pointer arithmetic.
+  (def- (xf-view d !e :where (PtDriver d !e)) ((drv d) (s str)) -> PtResult !e
+    (if (equal s "0") (ok (make-view 0 0 0 0))
+      (let* ((plus (find-char s 43)) (end (if (< plus 0) (len s) plus))
+             (h (if (< end 32) (parse-u64 (sub s 0 end)) nil))
+             (off (if (< plus 0) 0 (parse-i64 (sub s (+ plus 1) (len s)))))
+             (v (if (and h off (>= off 0)) (lookup-slot drv h nil) nil)))
+        (cond ((or (null h) (null off) (< off 0)) (reject "ERR_PARSE"))
+          ((or (null v) (> off (view-count v))) (reject "ERR_INVALID_ARG"))
+          (t (let ((p (+ (view-address v) (* off (dtype-size (view-dtype v))))))
+               (if (>= p 18446744073709551616) (reject "ERR_INVALID_ARG")
+                 (ok (make-view h (view-dtype v) p (- (view-count v) off))))))))))
+  (def (xf-views d !e :where (PtDriver d !e)) ((drv d) (tokens (list str)) (n int)) -> PtResult !e
+    (if (= n 0) (ok nil)
+      (let ((head (xf-view drv (car tokens))))
+        (if (not (good? head)) head
+          (let ((rest (xf-views drv (cdr tokens) (- n 1))))
+            (if (good? rest) (ok (cons (ptresult-value head) (ptresult-value rest))) rest))))))
+
+  ;; Capture is caller-owned host state, not a query to a possibly poisoned CUDA context.
+  (def (cap-seq d !e :where (PtDriver d !e)) ((drv d)) -> int !e
+    (let ((s (pt-get drv 'cap-seq))) (if s s 0)))
+  (def (current-stream d !e :where (PtDriver d !e)) ((drv d)) -> PtStream !e
+    (or (pt-get drv 'stream) (make-ptstream 0)))
+  ;; Without a stream registry, the session's current stream is its default.
+  (def (default-stream d !e :where (PtDriver d !e)) ((drv d)) -> PtStream !e
+    (or (pt-get drv 'default-stream) (current-stream drv)))
+  (def (cuda-reply d !e :where (PtDriver d !e)) ((drv d) (op PtCuda)) -> PtReply !e
+    (if (pt-get drv 'pt-poison) (make-ptreply (pt-get drv 'pt-poison) nil)
+      (let ((r (pt-cuda drv op)))
+        (if (fatal? (ptreply-status r)) (pt-put drv 'pt-poison (ptreply-status r)) nil)
+        r)))
+  (def cuda-result ((r PtReply) (code str)) -> PtResult
+    (cond ((= (ptreply-status r) 0) (ok (ptreply-value r)))
+      ((= (ptreply-status r) 900) (refusal))
+      (t (make-ptresult code (ptreply-status r) nil))))
+  (def (cuda! d !e :where (PtDriver d !e)) ((drv d) (op PtCuda) (code str)) -> PtResult !e
+    (if (pt-get drv 'pt-poison) (make-ptresult "ERR_SESSION_POISONED" (pt-get drv 'pt-poison) nil)
+      (cuda-result (cuda-reply drv op) code)))
+  (def (blas! d !e :where (PtDriver d !e)) ((drv d) (op PtBlas)) -> PtResult !e
+    (if (pt-get drv 'pt-poison) (make-ptresult "ERR_SESSION_POISONED" (pt-get drv 'pt-poison) nil)
+      (let ((r (pt-blas drv op)))
+        (if (= (ptreply-status r) 0) (ok (ptreply-value r)) (make-ptresult "ERR_CUDA" (ptreply-status r) nil)))))
+
+  ;; Rows for dw partials, count for both sumsq regions, and exact allocation bytes.
+  (def (capacity d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (let* ((cached (pt-get drv 'pt-limits)) (sms (pt-get drv 'sms)) (n (if (and sms (> sms 0)) sms 108)))
+      (cond (cached (ok cached)) ((> n 536870911) (reject "ERR_INVALID_ARG"))
+        (t (ok (list (* 2 n) (* 4 n) (* n 65584)))))))
+
+  ;; The C function lookup order is not the same as the emitter's kernel list order.
+  (def kernel-names () -> (list str)
+    '("alien_pt_ln_bwd" "alien_pt_norm_export" "alien_pt_norm_dummy" "alien_pt_sumsq" "alien_pt_sumsq_part"
+      "alien_pt_sumsq_fin" "alien_pt_init" "alien_pt_rope_table" "alien_pt_norm_bwd_k4" "alien_pt_norm_bwd_k8"
+      "alien_pt_norm_bwd_k16" "alien_pt_norm_bwd_k24" "alien_pt_norm_bwd_k32" "alien_pt_norm_bwd_k64"
+      "alien_pt_xent" "alien_pt_xent_reduce" "alien_pt_dw_reduce" "alien_pt_rms_bwd_vec4_k24" "alien_pt_xent_smem"
+      "alien_pt_rope_gqa_fwd_v4" "alien_pt_rope_gqa_bwd_v4" "alien_pt_emb_hist_push" "alien_pt_emb_hist_rebase"
+      "alien_pt_emb_dedup_clear" "alien_pt_emb_dedup_mark" "alien_pt_emb_lazy_catchup" "alien_pt_emb_lazy_step"
+      "alien_pt_emb_lazy_flush"))
+
+  ;; Caller owns pending image until every function and the default stream allocation are ready.
+  (def- (load-kernels d !e :where (PtDriver d !e)) ((drv d) (image PtImage)) -> PtResult !e
+    (catch-return (load-kernel-list drv image (kernel-names) (map))))
+  (def- (load-kernel-list d !e :where (PtDriver d !e))
+    ((drv d) (image PtImage) (names (list str)) (ks any)) -> PtResult !e
+    (if (null names) (ok ks)
+      (let* ((name (car names)) (id (take-result (cuda! drv (KernelLookup image name) "ERR_CUDA"))))
+        (require! (valid-id? id) "ERR_CUDA")
+        (load-kernel-list drv image (cdr names) (put ks name (make-ptkernel id))))))
+  (def- (allocate d !e :where (PtDriver d !e)) ((drv d) (bytes int)) -> PtResult !e
+    (catch-return
+      (let ((p (device-address (take-result (cuda! drv (DeviceAlloc bytes) "ERR_OOM")))))
+        (require! (and p (not (= p 0))) "ERR_OOM")
+        (ok p))))
+  (def- (warm-image d !e :where (PtDriver d !e)) ((drv d) (image PtImage)) -> PtResult !e
+    (catch-return
+      (let* ((ks (take-result (load-kernels drv image))) (k (get ks "alien_pt_xent_smem"))
+             (attr (if (pt-get drv 'no-kernel-attribute) (reject "ERR_CUDA")
+                     (cuda! drv (KernelAttribute k 8 131072) "ERR_CUDA"))))
+        (if (pt-get drv 'pt-poison) (return-val attr) nil)
+        (if (good? attr)
+          (let ((carveout (cuda! drv (KernelAttribute k 9 100) "ERR_CUDA")))
+            (if (pt-get drv 'pt-poison) (return-val carveout) nil)) nil)
+        (let* ((caps (take-result (capacity drv))) (p (take-result (allocate drv (nth 2 caps))))
+               (dflt (or (pt-get drv 'default-stream) (current-stream drv))))
+          (pt-put drv 'pt-parts (list (make-partial (ptstream-id dflt) p 0 0 0)))
+          (pt-put drv 'pt-limits caps)
+          (pt-put drv 'pt-xent-shared (good? attr))
+          (pt-put drv 'pt-kernels ks)
+          (pt-put drv 'pt-image image)
+          (ok t)))))
+  (def (prepare! d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (catch-return
+      (cond ((pt-get drv 'pt-image) (ok nil))
+        ((not (pt-get drv 'loaded)) (reject "ERR_NO_CUDA"))
+        ((> (cap-seq drv) 0) (refusal))
+        (t (let ((id (take-result (cuda! drv (LoadImage (ptx/emit-pretrain-ptx)) "ERR_CUDA"))))
+             (require! (valid-id? id) "ERR_CUDA")
+             (let* ((im (make-ptimage id)) (r (warm-image drv im)))
+               (if (and (not (good? r)) (not (pt-get drv 'pt-poison)))
+                 (cuda! drv (UnloadImage im) "ERR_CUDA") nil)
+               r))))))
+
+  ;; Capturing launch failures also invalidate the router's current graph.
+  (def (launch! d !e :where (PtDriver d !e)) ((drv d) (name str) (gx int) (bx int) (smem int) (args (list str))) -> PtResult !e
+    (let* ((k (get (pt-get drv 'pt-kernels) name))
+           (r (cuda! drv (Launch k (current-stream drv) (list gx 1 1) (list bx 1 1) smem args) "ERR_CUDA")))
+      (cond
+        ((good? r)
+         (let ((n (pt-get drv 'pt-launches))) (pt-put drv 'pt-launches (+ 1 (if n n 0)))))
+        ((> (cap-seq drv) 0) (pt-put drv 'capture-failed t))
+        (t nil))
+      r))
+
+  ;; Conservative first/last graph reference interval, as in RtGraphUses.
+  (def- graph-live? ((gs (list int)) (first int) (last int)) -> bool
+    (cond ((or (= first 0) (null gs)) nil) ((and (<= first (car gs)) (<= (car gs) last)) t) (t (graph-live? (cdr gs) first last))))
+  (def- has-id? ((x int) (xs (list int))) -> bool
+    (and xs (or (= x (car xs)) (has-id? x (cdr xs)))))
+  (def- replace-part ((xs (list Partial)) (i int) (p Partial)) -> (list Partial)
+    (if (= i 0) (if xs (cons p (cdr xs)) (list p)) (cons (car xs) (replace-part (cdr xs) (- i 1) p))))
+  (def- part-index ((parts (list Partial)) (sid int) (i int)) -> int
+    (cond ((null parts) -1)
+      ((and (= sid (partial-stream (car parts))) (or (> (partial-eager (car parts)) 0) (> (partial-graph (car parts)) 0))) i)
+      (t (part-index (cdr parts) sid (+ i 1)))))
+  (def- (reclaim! d !e :where (PtDriver d !e)) ((drv d) (gs (list int))) -> PtResult !e
+    (catch-return
+      (reclaim-retired! drv gs (pt-get drv 'pt-retired) 0)
+      (reclaim-parts! drv gs (pt-get drv 'pt-parts) 0)))
+  (def- (reclaim-retired! d !e :where (PtDriver d !e))
+    ((drv d) (gs (list int)) (rs (list Retired)) (i int)) -> any !e
+    (if (>= i (len rs)) nil
+      (let ((r (pt-nth i rs)))
+        (if (graph-live? gs (retired-first r) (retired-last r)) (reclaim-retired! drv gs rs (+ i 1))
+          (let ((remaining (swap-remove rs i)))
+            (pt-put drv 'pt-retired remaining)
+            ;; Match C: harmless old-scratch release errors do not block a new launch.
+            (cuda! drv (DeviceFree (retired-address r)) "ERR_CUDA")
+            (reclaim-retired! drv gs remaining i))))))
+  (def- (reclaim-parts! d !e :where (PtDriver d !e))
+    ((drv d) (gs (list int)) (xs (list Partial)) (i int)) -> PtResult !e
+    (if (>= i (len xs)) (ok nil)
+      (let* ((p (pt-nth i xs)) (ep (partial-eager p)) (gp (partial-graph p)))
+        (if (and (> gp 0) (not (graph-live? gs (partial-first p) (partial-last p))))
+          (let* ((q (make-partial (partial-stream p) (if (> ep 0) ep gp) 0 0 0)) (ys (replace-part xs i q)))
+            (pt-put drv 'pt-parts ys)
+            (if (> ep 0) (cuda! drv (DeviceFree gp) "ERR_CUDA") nil)
+            (reclaim-parts! drv gs ys (+ i 1)))
+          (reclaim-parts! drv gs xs (+ i 1))))))
+  ;; The C table removes by replacing with its last entry; preserve the resulting free order.
+  (def- swap-remove ((xs (list any)) (i int)) -> (list any)
+    (let ((rev (reverse xs)))
+      (if (= i (- (len xs) 1)) (reverse (cdr rev))
+        (replace-retired (reverse (cdr rev)) i (car rev)))))
+  (def- replace-retired ((xs (list any)) (i int) (r any)) -> (list any)
+    (if (= i 0) (cons r (cdr xs)) (cons (car xs) (replace-retired (cdr xs) (- i 1) r))))
+  (def- recycle-index ((xs (list Partial)) (live (list int)) (room bool) (i int)) -> int
+    (cond ((null xs) (if (< i 32) i -1))
+      ((or (and (= (partial-eager (car xs)) 0) (= (partial-graph (car xs)) 0))
+           (and (not (has-id? (partial-stream (car xs)) live)) (or room (= (partial-graph (car xs)) 0)))) i)
+      (t (recycle-index (cdr xs) live room (+ i 1)))))
+  (def- (capture-part! d !e :where (PtDriver d !e)) ((drv d) (sid int) (seq int)) -> PtResult !e
+    (let* ((xs (pt-get drv 'pt-parts)) (i (part-index xs sid 0)))
+      (if (< i 0) (refusal)
+        (let* ((p (pt-nth i xs)) (gp (partial-graph p)) (base (if (= gp 0) (partial-eager p) gp))
+               (q (make-partial sid (if (= gp 0) 0 (partial-eager p)) base
+                    (if (= (partial-first p) 0) seq (imin seq (partial-first p))) (imax seq (partial-last p)))))
+          (pt-put drv 'pt-parts (replace-part xs i q))
+          (ok base)))))
+  (def (scratch! d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (catch-return
+      (let ((sid (ptstream-id (current-stream drv))) (seq (cap-seq drv)))
+        (if (> seq 0) (capture-part! drv sid seq)
+          (progn (take-result (reclaim! drv (pt-get drv 'live-graphs)))
+            (let* ((xs (pt-get drv 'pt-parts)) (rs (pt-get drv 'pt-retired)) (i (part-index xs sid 0))
+                   (dflt (or (pt-get drv 'default-stream) (current-stream drv)))
+                   (live (cons sid (cons (ptstream-id dflt) (pt-get drv 'live-streams))))
+                   (j (if (>= i 0) i (recycle-index xs live (< (len rs) 32) 0)))
+                   (p (if (and (>= j 0) (< j (len xs))) (pt-nth j xs) (make-partial sid 0 0 0 0))))
+              (require! (>= j 0) "ERR_OOM")
+              (if (and (>= i 0) (> (partial-eager p) 0)) (ok (partial-eager p))
+                (let* ((q (if (< i 0) (make-partial sid (partial-eager p) 0 0 0) p))
+                       (ys (if (< i 0) (replace-part xs j q) xs)))
+                  (if (< i 0)
+                    (progn (if (> (partial-graph p) 0)
+                          (pt-put drv 'pt-retired (append rs (list (make-retired (partial-graph p) (partial-first p) (partial-last p))))) nil)
+                      (pt-put drv 'pt-parts ys)) nil)
+                  (if (> (partial-eager q) 0) (ok (partial-eager q))
+                    (let ((base (take-result (allocate drv (nth 2 (pt-get drv 'pt-limits))))))
+                      (pt-put drv 'pt-parts (replace-part ys j (partial-with-eager q base)))
+                      (ok base)))))))))))
+
+  ;; Unlist before attempting release. Continue on ordinary errors, stop calling CUDA on poison.
+  (def (teardown-core! d !e :where (PtDriver d !e)) ((drv d) (first PtResult)) -> PtResult !e
+    (let ((im (pt-get drv 'pt-image)) (xs (pt-get drv 'pt-parts)) (rs (pt-get drv 'pt-retired)))
+      (pt-put drv 'pt-image nil)
+      (pt-put drv 'pt-kernels nil)
+      (pt-put drv 'pt-limits nil)
+      (pt-put drv 'pt-parts nil)
+      (pt-put drv 'pt-retired nil)
+      (let* ((fr (free-parts drv xs first)) (r (free-retired drv rs fr)))
+        (if (and im (not (pt-get drv 'pt-poison)))
+          (let ((u (cuda! drv (UnloadImage im) "ERR_CUDA"))) (if (good? r) u r)) r))))
+  (def- (free-parts d !e :where (PtDriver d !e)) ((drv d) (xs (list Partial)) (r PtResult)) -> PtResult !e
+    (if (null xs) r
+      (let* ((p (car xs)) (e (free-one drv (partial-eager p) r)))
+        (free-parts drv (cdr xs) (free-one drv (partial-graph p) e)))))
+  (def- (free-retired d !e :where (PtDriver d !e)) ((drv d) (xs (list Retired)) (r PtResult)) -> PtResult !e
+    (if (null xs) r (free-retired drv (cdr xs) (free-one drv (retired-address (car xs)) r))))
+  (def- (free-one d !e :where (PtDriver d !e)) ((drv d) (p int) (r PtResult)) -> PtResult !e
+    (if (and (> p 0) (not (pt-get drv 'pt-poison)))
+      (let ((fr (cuda! drv (DeviceFree p) "ERR_CUDA"))) (if (good? r) fr r)) r))
+
+  ;; Explicit router operations; dispatch never probes CUDA to decide whether capture must be refused.
+  (def (ctx-sync! d !e :where (PtDriver d !e)) ((drv d) (ctx PtContext)) -> PtResult !e
+    (if (or (> (cap-seq drv) 0) (pt-get drv 'capture-stuck)) (refusal)
+      (cuda! drv (SyncContext ctx) "ERR_CUDA")))
+  (def (capture-query! d !e :where (PtDriver d !e)) ((drv d)) -> PtResult !e
+    (cuda! drv (CaptureState (current-stream drv)) "ERR_CUDA")))

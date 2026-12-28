@@ -1,0 +1,148 @@
+;;; Pure-Alien CUDA pretraining fused-ops runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_pretrain.h stays in use until daemon wiring.
+(module pretrain_wire
+  (export parse-u64 parse-i64 parse-int finite-float find-char imin imax)
+
+  ;; Exact bounds for wire parsing before any adapter work.
+  (def imin ((a int) (b int)) -> int (if (< a b) a b))
+  (def imax ((a int) (b int)) -> int (if (> a b) a b))
+
+  ;; True for an ASCII digit.
+  (def- digit-p ((b i64)) -> bool (and (>= b 48) (<= b 57)))
+  ;; Decimal digits s[i..n) added to v, or nil for another byte or a value above lim.
+  (def- digits ((s str) (i i64) (n i64) (v any) (lim any)) -> any
+    (cond ((>= i n) v)
+          ((not (digit-p (byte s i))) nil)
+          (t (let ((w (+ (* v 10) (- (byte s i) 48)))) (if (> w lim) nil (digits s (+ i 1) n w lim))))))
+  ;; Unsigned 64-bit decimal without sign or separators, or nil.
+  (def parse-u64 ((s any)) -> any
+    (if (or (null s) (= (len s) 0)) nil (digits s 0 (len s) 0 18446744073709551615)))
+  ;; Signed 64-bit decimal with an optional minus sign, or nil.
+  (def parse-i64 ((s any)) -> any
+    (let ((n (if (null s) 0 (len s))))
+      (cond ((= n 0) nil)
+            ((not (= (byte s 0) 45)) (digits s 0 n 0 9223372036854775807))
+            ((= n 1) nil)
+            (t (let ((v (digits s 1 n 0 9223372036854775808))) (if (null v) nil (- 0 v)))))))
+  ;; Signed decimal that fits a C int, or nil.
+  (def parse-int ((s any)) -> any
+    (let ((v (parse-i64 s))) (if (or (null v) (< v -2147483648) (> v 2147483647)) nil v)))
+  ;; First index from i on whose byte is not a digit of the base.
+  (def- skip-digits ((s str) (i i64) (n i64) (hex bool)) -> i64
+    (if (and (< i n) (>= (digit-value (byte s i) hex) 0)) (skip-digits s (+ i 1) n hex) i))
+  ;; Value of a decimal or hexadecimal digit, or -1.
+  (def- digit-value ((b i64) (hex bool)) -> i64
+    (cond ((digit-p b) (- b 48)) ((not hex) -1) ((and (>= b 97) (<= b 102)) (- b 87)) ((and (>= b 65) (<= b 70)) (- b 55)) (t -1)))
+  ;; True when s[i..n) is empty or a complete exponent after the letter e or, in a hexadecimal float, p.
+  (def- exponent-p ((s str) (i i64) (n i64) (hex bool)) -> bool
+    (cond ((= i n) t)
+          ((= (u64-or (byte s i) 32) (if hex 112 101))
+           (let* ((j (exponent-start s i n)) (k (skip-digits s j n nil))) (and (> k j) (= k n))))
+          (t nil)))
+  ;; Index of the first digit of the exponent whose letter is at i.
+  (def- exponent-start ((s str) (i i64) (n i64)) -> i64
+    (if (and (< (+ i 1) n) (or (= (byte s (+ i 1)) 43) (= (byte s (+ i 1)) 45))) (+ i 2) (+ i 1)))
+  ;; Parts of a float token of C: (negative hexadecimal first-digit point end-of-digits), or nil when it is malformed. point is
+  ;; the index of the point, or of the end of the digits without one.
+  (def- float-parts ((s str)) -> any
+    (let* ((n (len s)) (neg (and (> n 0) (= (byte s 0) 45))) (j (if (or neg (and (> n 0) (= (byte s 0) 43))) 1 0))
+           (hex (and (> n (+ j 2)) (= (byte s j) 48) (= (u64-or (byte s (+ j 1)) 32) 120))) (i0 (if hex (+ j 2) j))
+           (i1 (skip-digits s i0 n hex)) (dot (and (< i1 n) (= (byte s i1) 46))) (i2 (if dot (skip-digits s (+ i1 1) n hex) i1)))
+      (if (and (or (> i1 i0) (> i2 (+ i1 1))) (exponent-p s i2 n hex)) (list neg hex i0 i1 i2) nil)))
+  ;; Signed exponent of a token that float-parts accepted. Digits past 10^12 cannot change the value of any token that fits in
+  ;; memory, so they are not added.
+  (def- exponent-of ((s str) (i i64) (n i64)) -> int
+    (if (= i n) 0 (let ((v (exponent-digits s (exponent-start s i n) n 0))) (if (= (byte s (+ i 1)) 45) (- 0 v) v))))
+  ;; Decimal digits s[i..n) added to v while v stays below 10^12.
+  (def- exponent-digits ((s str) (i i64) (n i64) (v int)) -> int
+    (if (or (>= i n) (>= v 1000000000000)) v (exponent-digits s (+ i 1) n (+ (* v 10) (- (byte s i) 48)))))
+
+  ;; Significand m of a token and its scale e, as (m . e) for m * base^e, from the digits s[i..end) with the point at dot. It
+  ;; takes at most room digits after the leading zeros. A digit 1 behind them stands for a rest that is not zero, so the pass
+  ;; is linear and m keeps its place between any two borders of rounding.
+  (def- significand ((s str) (i i64) (dot i64) (end i64) (hex bool) (room int) (m int) (e int) (rest bool)) -> (pair int int)
+    (cond
+      ((>= i end) (if rest (cons (+ (* m (if hex 16 10)) 1) (- e 1)) (cons m e)))
+      ((= i dot) (significand s (+ i 1) dot end hex room m e rest))
+      (t (let ((d (digit-value (byte s i) hex)) (down (if (> i dot) 1 0)))
+           (cond ((and (= m 0) (= d 0)) (significand s (+ i 1) dot end hex room 0 (- e down) nil))
+                 ((> room 0) (significand s (+ i 1) dot end hex (- room 1) (+ (* m (if hex 16 10)) d) (- e down) nil))
+                 (t (significand s (+ i 1) dot end hex 0 m (+ e (- 1 down)) (or rest (not (= d 0))))))))))
+  ;; Bits of a positive integer.
+  (def- bit-count ((n int)) -> int
+    (if (< n 9007199254740992) (- (u64-shr (f64->bits (f64 n)) 52) 1022) (bit-count-from n 4096)))
+  ;; Bits of n, which is below 2^(2k). Halves k in each step.
+  (def- bit-count-from ((n int) (k int)) -> int
+    (cond ((< n 9007199254740992) (bit-count n))
+          ((>= n (pow 2 k)) (+ k (bit-count-from (/ n (pow 2 k)) k)))
+          (t (bit-count-from n (/ k 2)))))
+  ;; Integer power, for n >= 0.
+  (def- pow ((b any) (n any)) -> any
+    (cond ((= n 0) 1) ((= (mod n 2) 0) (pow (* b b) (/ n 2))) (t (* b (pow b (- n 1))))))
+  ;; Nearest integer to q / 2^r for r > 0, ties to even.
+  (def- shift-even ((q int) (r int)) -> int
+    (let* ((u (pow 2 r)) (n (/ q u)) (twice (* 2 (- q (* n u))))) (if (or (> twice u) (and (= twice u) (= (mod n 2) 1))) (+ n 1) n)))
+  ;; Exact n * 2^u for an integer n up to 2^53, when the result is a binary64.
+  (def- scaled ((n int) (u int)) -> f64
+    (f64* (f64 n) (bits->f64 (if (< u -1022) (pow 2 (+ u 1074)) (* (+ u 1023) 4503599627370496)))))
+  ;; Rounds num / den once to a format with p bits, smallest exponent emin and values below 2^top, as (value . lost). lost says
+  ;; that the result is inexact and below the normal range, where strtod reports ERANGE.
+  (def- round-ratio ((num int) (den int) (p int) (emin int) (top int)) -> (pair f64 bool)
+    (let* ((s (- (+ p 2) (- (bit-count num) (bit-count den)))) (a (* num (pow 2 (imax 0 s)))) (b (* den (pow 2 (imax 0 (- 0 s))))) (k (/ a b))
+           (q (+ (* 2 k) (if (= (* k b) a) 0 1))) (e (- -1 s)) (free (- (+ e (bit-count q)) p)) (u (imax free emin))
+           (n (shift-even q (- u e))))
+      (cons (if (>= n (pow 2 (imax 0 (- top u)))) (f64 "inf") (scaled n u))
+            (and (< free emin) (not (= (* n (pow 2 (- u e))) q)) (< (+ free (bit-count (shift-even q (- free e)))) (+ emin p))))))
+  ;; Value of a token that float-parts accepted, as round-ratio gives it. Magnitudes far outside binary64 end at once, so the
+  ;; integers stay below 2^8192. 800 digits are more than any border between two binary64 numbers has.
+  (def- rounded-token ((s str) (ps (list any)) (p int) (emin int) (top int)) -> (pair f64 bool)
+    (let* ((hex (nth 1 ps)) (m (significand s (nth 2 ps) (nth 3 ps) (nth 4 ps) hex (if hex 32 800) 0 0 nil)) (n (car m))
+           (x (exponent-of s (nth 4 ps) (len s))) (e (if hex (+ x (* 4 (cdr m))) (+ x (cdr m)))) (base (if hex 2 10))
+           (size (+ e (if hex (bit-count (imax n 1)) (/ (* 301 (bit-count (imax n 1))) 1000)))))
+      (cond ((= n 0) (cons 0.0 nil))
+            ((> size (if hex 1100 320)) (cons (f64 "inf") nil))
+            ((< size (if hex -1100 -340)) (cons 0.0 t))
+            (t (round-ratio (* n (pow base (imax 0 e))) (pow base (imax 0 (- 0 e))) p emin top)))))
+  ;; Value of a float token in a format, or nil. A decimal or hexadecimal number is rounded once; the other tokens are the
+  ;; spellings of infinity and NaN.
+  (def- parse-float ((s any) (p int) (emin int) (top int)) -> any
+    (let ((ps (if (null s) nil (float-parts s))))
+      (cond ((null s) nil)
+            ((null ps) (special-float s))
+            (t (let ((v (car (rounded-token s ps p emin top)))) (if (car ps) (f64* -1.0 v) v))))))
+  ;; Infinity or NaN for one of its C spellings in any case, or nil. nan may carry a payload of word characters in parentheses.
+  (def- special-float ((s str)) -> any
+    (let* ((n (len s)) (j (if (and (> n 0) (or (= (byte s 0) 43) (= (byte s 0) 45))) 1 0)) (low (lower s j (if (fx< n (fx+ j 9)) n (fx+ j 9)) "")))
+      (cond ((or (equal low "inf") (equal low "infinity")) (if (= (byte s 0) 45) (f64 "-inf") (f64 "inf")))
+            ((or (equal low "nan") (and (> n (+ j 4)) (equal (sub low 0 4) "nan(") (= (byte s (- n 1)) 41) (word-p s (+ j 4) (- n 1)))) (f64 "nan"))
+            (t nil))))
+  ;; Lowercase copy of s[i..end), for the short spellings above.
+  (def- lower ((s str) (i i64) (end i64) (acc str)) -> str
+    (if (>= i end)
+      acc
+      (let ((b (byte s i))) (lower s (+ i 1) end (cat acc (bytes-byte (if (and (>= b 65) (<= b 90)) (+ b 32) b)))))))
+  ;; True when s[i..end) holds only letters, digits and underscores.
+  (def- word-p ((s str) (i i64) (end i64)) -> bool
+    (or (>= i end)
+        (let ((b (byte s i)))
+          (and (or (digit-p b) (= b 95) (and (>= (u64-or b 32) 97) (<= (u64-or b 32) 122))) (word-p s (+ i 1) end)))))
+  ;; Binary64 value of a float token, as strtod gives it, or nil unless the token is a whole C float.
+  (def parse-f64 ((s any)) -> any (parse-float s 53 -1074 1024))
+  ;; True for a token that lost bits below the normal binary64 range, where strtod sets ERANGE. v is its value.
+  (def f64-underflow-p ((s str) (v f64)) -> bool
+    (let ((ps (if (f64< 2.2250738585072014e-308 (if (f64< v 0.0) (f64- 0.0 v) v)) nil (float-parts s))))
+      (if (null ps) nil (cdr (rounded-token s ps 53 -1074 1024)))))
+
+  ;; Index of a byte in a token, or -1.
+  (def find-char ((s str) (b i64)) -> i64 (find-from s b 0))
+  ;; Index of a byte from i on, or -1.
+  (def- find-from ((s str) (b i64) (i i64)) -> i64
+    (cond ((>= i (len s)) -1) ((= (byte s i) b) i) (t (find-from s b (+ i 1)))))
+  ;; C strtod accepts leading ASCII whitespace, but trailing bytes still invalidate the token.
+  (def- number-start ((s str) (i i64)) -> i64
+    (if (and (< i (len s)) (or (= (byte s i) 32) (and (>= (byte s i) 9) (<= (byte s i) 13))))
+      (number-start s (+ i 1)) i))
+  ;; Mirrors rt_xf_f64: strtod with no ERANGE and a finite result.
+  (def finite-float ((s str)) -> any
+    (let* ((token (sub s (number-start s 0) (len s))) (v (parse-f64 token)))
+      (if (and v (f64= (f64- v v) 0.0) (not (f64-underflow-p token v))) v nil))))

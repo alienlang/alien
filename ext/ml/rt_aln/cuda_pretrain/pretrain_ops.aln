@@ -1,0 +1,196 @@
+;;; Pure-Alien CUDA pretraining fused-ops runtime core, ready for Phase-3 router/native driver wiring.
+;;; ext/ml/rt_cuda_pretrain.h stays in use until daemon wiring.
+(module pretrain_ops
+  (import pretrain_driver)
+  (import pretrain_state)
+  (import pretrain_ready)
+  (import pretrain_wire)
+  (export backward! norm! sumsq! init! rope-table! copy! xent! rope-gqa! skip ptrs)
+
+  ;; Tokens after the operand prefix and their CUDA pointer arguments, respectively.
+  (def skip ((xs (list any)) (n int)) -> (list any) (if (= n 0) xs (skip (cdr xs) (- n 1))))
+  (def ptrs ((xs (list View))) -> (list str)
+    (if (null xs) nil (cons (le64 (view-address (car xs))) (ptrs (cdr xs)))))
+  (def- leading-ptrs ((xs (list View)) (n int)) -> (list str)
+    (if (= n 0) nil (cons (le64 (view-address (car xs))) (leading-ptrs (cdr xs) (- n 1)))))
+  (def- dim ((tok str)) -> int (bounded tok 1 1073741824))
+  (def- nonnegative ((tok str)) -> int (bounded tok 0 9223372036854775807))
+  (def- i64-token ((tok str)) -> int (bounded tok -9223372036854775808 9223372036854775807))
+  (def- bit-if ((p bool) (b int)) -> int (if p b 0))
+  (def- bf? ((a View)) -> bool (= (view-dtype a) 8))
+
+  ;; Flag selection, thread-block specialization and ordered dw scratch reduction.
+  (def (backward! d !e :where (PtDriver d !e)) ((drv d) (ts (list str)) (ln bool)) -> PtResult !e
+    (catch-return
+      (let* ((rms (and (not ln) (equal (car ts) "rms"))) (dw (if ln 6 7)) (rest (if ln ts (cdr ts))))
+        (require! (or ln rms (equal (car ts) "ln")) "ERR_PARSE")
+        (let* ((vs (take-result (xf-views drv rest (+ dw 1)))) (s (skip rest (+ dw 1)))
+               (m (dim (nth 0 s))) (cols (bounded (nth 1 s) 1 (if ln 8192 2048))) (eps (scalar (nth 2 s)))
+               (acc (bounded (nth 3 s) 0 1)) (caps (take-result (capacity drv))) (md (* m cols))
+               (dwp (view-present? (pt-nth dw vs))) (inv (and (not ln) (view-present? (nth 3 vs))))
+               (sizes (append (list md md cols) (if ln nil (list m)) (list md md md cols)))
+               (dx (- dw 2)))
+          (require! (and (or (f64> eps 0.0) (f64= eps 0.0)) (f32-ok? eps)) "ERR_PARSE")
+          (take-result (require-views vs (append (list (list t 3 md) (list t 1 md) (list t 3 cols))
+            (if ln nil (list (list nil 1 m))) (list (list nil 1 md) (list t 1 md) (list nil 2 md) (list nil 1 cols)))))
+          (require! (or (not inv) rms) "ERR_INVALID_ARG")
+          (take-result (disjoint vs sizes (list dx (+ dx 1) dw) (list dx (- dx 1))))
+          (take-result (prepare-runtime! drv))
+          (let* ((det (and ln dwp (pt-get drv 'deterministic))) (partial (or (not ln) det))
+                 (part (if partial (take-result (scratch! drv)) (view-address (pt-nth dw vs))))
+                 (gx (imin (car caps) (ceil-div m 8)))
+                 (flags (+ (bit-if (bf? (car vs)) 1) (bit-if (bf? (nth 2 vs)) 2) (bit-if dwp 4)
+                           (bit-if (or det rms) 8) (bit-if inv 16)))
+                 (vec (and rms inv (<= cols 768) (= (mod cols 4) 0) (aligned? (nth 1 vs) 16)
+                           (aligned? (nth 4 vs) 16) (aligned? (nth 5 vs) 16) (aligned? (nth 6 vs) 8)
+                           (aligned? (car vs) (if (bf? (car vs)) 8 16))))
+                 (smem (* cols (cond (ln (if dwp 4 0)) (vec 36) (t 8))))
+                 (name (cond (ln "alien_pt_ln_bwd") (vec "alien_pt_rms_bwd_vec4_k24") (t (norm-name cols)))))
+            (if (and dwp (= acc 0))
+              (let ((r (clear-dw! drv (view-address (pt-nth dw vs)) cols)))
+                (if (and (not (good? r)) (> (cap-seq drv) 0)) (pt-put drv 'capture-failed t) nil)
+                (take-result r)) nil)
+            (take-result (launch! drv name gx 256 smem
+              (append (leading-ptrs vs dw) (list (le64 part) (le32 m) (le32 cols) (float32 eps) (le32 flags)))))
+            (if (and partial dwp)
+              (launch! drv "alien_pt_dw_reduce" (ceil-div cols 256) 256 0
+                (list (le64 part) (le32 gx) (le32 cols) (le64 (view-address (pt-nth dw vs))))) (ok nil)))))))
+  ;; CUDA prefers D32; the generic xform helper falls back to D8 when the native symbol is absent.
+  (def- (clear-dw! d !e :where (PtDriver d !e)) ((drv d) (ptr int) (cols int)) -> PtResult !e
+    (cond ((not (pt-get drv 'no-memset-d32)) (cuda! drv (MemsetAsync ptr 0 cols 4 (current-stream drv)) "ERR_CUDA"))
+      ((not (pt-get drv 'no-memset-d8)) (cuda! drv (MemsetAsync ptr 0 (* cols 4) 1 (current-stream drv)) "ERR_CUDA"))
+      (t (reject "ERR_CUDA"))))
+  (def- norm-name ((n int)) -> str
+    (cond ((<= n 128) "alien_pt_norm_bwd_k4") ((<= n 256) "alien_pt_norm_bwd_k8")
+      ((<= n 512) "alien_pt_norm_bwd_k16") ((<= n 768) "alien_pt_norm_bwd_k24")
+      ((<= n 1024) "alien_pt_norm_bwd_k32") (t "alien_pt_norm_bwd_k64")))
+
+  ;; Export consumes the registered optimizer's NO_FINALIZE pending bit only after a successful launch.
+  ;; Graph maps use (capture-seq handle) keys. Pending is the graph-local override;
+  ;; required marks consumption of an eager pending round rather than graph-produced partials.
+  (def (norm! d !e :where (PtDriver d !e)) ((drv d) (ts (list str)) (dummy bool)) -> PtResult !e
+    (catch-return
+      (take-result (prepare-runtime! drv))
+      (if dummy (dummy! drv ts) (export! drv ts))))
+  (def- (dummy! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (let* ((a (view-address (take-result (slot-view drv (nth 0 ts) 1 2))))
+           (b (if (equal (nth 1 ts) "0") 0 (view-address (take-result (slot-view drv (nth 1 ts) 1 2)))))
+           (z (view-address (take-result (slot-view drv (nth 2 ts) 0 1)))))
+      (require! (not (or (bytes-overlap? z 4 a 16) (bytes-overlap? z 4 b 16))) "ERR_INVALID_ARG")
+      (launch! drv "alien_pt_norm_dummy" 1 32 0 (args64 (list a b z)))))
+  (def- (export! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (let* ((h (parse-u64 (car ts))) (a (raw-slot drv h)))
+      (require! (and a (= (view-dtype a) 0) (>= (view-count a) 64)) "ERR_INVALID_ARG")
+      (let* ((b (take-result (slot-view drv (nth 1 ts) 1 2))) (pa (view-address a)) (pb (view-address b))
+             (seq (cap-seq drv)) (reg (state-map drv 'optim-pending)) (g (state-map drv 'optim-graph-pending))
+             (k (list seq h)))
+        (require! (and (aligned? a 8) (not (bytes-overlap? pa 16 pb 16)) (has reg h)) "ERR_INVALID_ARG")
+        (let* ((track (and (> seq 0) (not (pt-get drv 'optim-untracked-capture))))
+               (local-pending (and track (has g k))))
+          (require! (if local-pending (get g k) (get reg h)) "ERR_INVALID_ARG")
+          (if (and track (not local-pending) (>= (graph-states (map-keys g) seq) 4)) (return-val (refusal)) nil)
+          (take-result (launch! drv "alien_pt_norm_export" 1 32 0 (args64 (list pa pb))))
+          (cond (track (pt-put drv 'optim-graph-pending (put g k nil))
+                   (if (not local-pending) (pt-put drv 'optim-graph-required
+                     (put (state-map drv 'optim-graph-required) k t)) nil))
+            ((= seq 0) (pt-put drv 'optim-pending (put reg h nil))
+                       (pt-put drv 'optim-adv-rounds (put (state-map drv 'optim-adv-rounds) h
+                         (get (state-map drv 'optim-norm-rounds) h))))))
+        (ok nil))))
+
+  ;; A captured norm graph tracks up to four optimizer state transitions.
+  (def- graph-states ((keys (list any)) (seq int)) -> int
+    (if (null keys) 0 (+ (if (= (car (car keys)) seq) 1 0) (graph-states (cdr keys) seq))))
+
+  ;; Deterministic sumsq reserves f64 sums followed by u32 flags after all dw rows.
+  (def (sumsq! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (catch-return
+      (let* ((vs (take-result (xf-views drv ts 1))) (x (car vs)) (n (nonnegative (nth 1 ts)))
+             (out (take-result (slot-view drv (nth 2 ts) 1 2))) (caps (take-result (capacity drv)))
+             (p (view-address x)) (z (view-address out)) (bf (if (bf? x) 1 0)))
+        (take-result (require-views vs (list (list t 3 n))))
+        (require! (not (overlap? x n out 2)) "ERR_INVALID_ARG")
+        (take-result (prepare-runtime! drv))
+        (if (= n 0) (ok nil)
+          (let ((gx (imin (nth 1 caps) (ceil-div n 256))))
+            (if (not (pt-get drv 'deterministic))
+              (launch! drv "alien_pt_sumsq" gx 256 0 (list (le64 p) (le64 n) (le32 bf) (le64 z)))
+              (let* ((base (take-result (scratch! drv))) (s (+ base (* (car caps) 32768))) (bad (+ s (* (nth 1 caps) 8))))
+                (require! (< (+ bad (* (nth 1 caps) 4)) 18446744073709551616) "ERR_INVALID_ARG")
+                (take-result (launch! drv "alien_pt_sumsq_part" gx 256 0 (list (le64 p) (le64 n) (le32 bf) (le64 s) (le64 bad))))
+                (launch! drv "alien_pt_sumsq_fin" 1 32 0 (list (le64 s) (le64 bad) (le32 gx) (le64 z))))))))))
+
+  ;; Validate the strided local extent and shard coordinates independently of the launch count.
+  (def (init! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (catch-return
+      (let* ((vs (take-result (xf-views drv ts 1))) (v (car vs))
+             (r (i64-token (nth 1 ts))) (c (i64-token (nth 2 ts))) (ld (i64-token (nth 3 ts)))
+             (ro (i64-token (nth 4 ts))) (co (i64-token (nth 5 ts))) (gc (i64-token (nth 6 ts)))
+             (seed (parse-u64 (nth 7 ts))) (scale (scalar (nth 8 ts))) (bias (scalar (nth 9 ts))))
+        (require! (and seed (>= r 0) (<= r 1073741824) (>= c 0) (>= ld c) (<= ld 1073741824)
+          (>= ro 0) (<= ro 1073741824) (>= co 0) (>= gc (+ co c)) (<= gc 1073741824) (f32-ok? scale) (f32-ok? bias)) "ERR_PARSE")
+        (let* ((extent (if (or (= r 0) (= c 0)) 0 (+ (* (- r 1) ld) c))) (sms (pt-get drv 'sms))
+               (gx (imin (ceil-div (* r c) 256) (* 8 (if (and sms (> sms 0)) sms 108)))))
+          (take-result (require-views vs (list (list t 3 extent))))
+          (take-result (prepare-runtime! drv))
+          (if (= extent 0) (ok nil)
+            (launch! drv "alien_pt_init" gx 256 0 (append (args64 (list (view-address v) r c ld ro co gc seed))
+              (list (float32 scale) (float32 bias) (le32 (if (bf? v) 1 0))))))))))
+
+  ;; The RoPE table dimensions get checked before either slot is resolved.
+  (def (rope-table! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (catch-return
+      (let* ((p (bounded (nth 2 ts) 1 1048576)) (h (bounded (nth 3 ts) 1 4096)) (theta (scalar (nth 4 ts))) (n (* p h)))
+        (require! (and (f64> theta 1.0) (f32-ok? theta)) "ERR_PARSE")
+        (require! (<= n 1073741824) "ERR_INVALID_ARG")
+        (let* ((c (take-result (slot-view drv (car ts) 0 n))) (s (take-result (slot-view drv (nth 1 ts) 0 n))))
+          (require! (not (overlap? c n s n)) "ERR_INVALID_ARG")
+          (take-result (prepare-runtime! drv))
+          (launch! drv "alien_pt_rope_table" (imin (ceil-div n 256) 1024) 256 0
+            (append (ptrs (list c s)) (list (le32 p) (le32 h) (float32 theta))))))))
+
+  ;; Copy is independent of the PTX module and rejects overlapping views, even exact aliases.
+  (def (copy! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (catch-return
+      (let* ((vs (take-result (xf-views drv ts 2))) (a (car vs)) (b (nth 1 vs)) (n (nonnegative (nth 2 ts)))
+             (bytes (* n (dtype-size (view-dtype a)))))
+        (require! (and (view-present? a) (view-present? b) (= (view-dtype a) (view-dtype b))
+          (>= (view-count a) n) (>= (view-count b) n) (not (overlap? a n b n)) (< bytes 18446744073709551616)) "ERR_INVALID_ARG")
+        (if (= n 0) (ok nil)
+          (cuda! drv (CopyAsync (view-address a) (view-address b) bytes (current-stream drv)) "ERR_CUDA")))))
+
+  ;; Exact in-place logits are legal, a shifted alias is not. Shared BF16 is optional.
+  (def (xent! d !e :where (PtDriver d !e)) ((drv d) (ts (list str))) -> PtResult !e
+    (catch-return
+      (let* ((vs (take-result (xf-views drv ts 5))) (n (dim (nth 5 ts))) (v (dim (nth 6 ts)))
+             (scale (scalar (nth 7 ts))) (nv (* n v)) (a (car vs)) (g (nth 2 vs)) (gp (view-present? g)))
+        (require! (f32-ok? scale) "ERR_PARSE")
+        (take-result (require-views vs (list (list t 3 nv) (list t 12 n) (list nil 3 nv) (list t 1 n) (list t 1 1))))
+        (require! (or (not gp) (= (view-dtype a) (view-dtype g))) "ERR_INVALID_ARG")
+        (take-result (disjoint vs (list nv n nv n 1) '(2 3 4) '(2 0)))
+        (take-result (prepare-runtime! drv))
+        (let* ((vec (and (bf? a) (= (mod v 8) 0) (aligned? a 16) (aligned? g 16)))
+               (shared (and vec (<= v 65536) (pt-get drv 'pt-xent-shared)))
+               (flags (+ (bit-if (bf? a) 1) (bit-if (= (view-dtype (nth 1 vs)) 2) 2) (bit-if gp 4) (bit-if vec 8))))
+          (take-result (launch! drv (if shared "alien_pt_xent_smem" "alien_pt_xent") n 512 (if shared (* v 2) 0)
+            (append (leading-ptrs vs 4) (list (le32 n) (le32 v) (float32 scale) (le32 flags)))))
+          (launch! drv "alien_pt_xent_reduce" 1 256 0 (append (ptrs (skip vs 3)) (list (le32 n))))))))
+
+  ;; Forward emits packed bf16 Q/K/V; backward emits packed bf16 dqkv from f32 gradients.
+  (def (rope-gqa! d !e :where (PtDriver d !e)) ((drv d) (ts (list str)) (bwd bool)) -> PtResult !e
+    (catch-return
+      (let* ((vs (take-result (xf-views drv ts 6))) (m (dim (nth 6 ts))) (s (dim (nth 7 ts)))
+             (hq (bounded (nth 8 ts) 1 256)) (hk (bounded (nth 9 ts) 1 hq)) (cols (bounded (nth 10 ts) 8 256))
+             (q (* m hq cols)) (kv (* m hk cols)) (qkv (+ q (* 2 kv))) (cs (* s (/ cols 2)))
+             (sizes (if bwd (list q kv kv cs cs qkv) (list qkv cs cs q kv kv))))
+        (require! (= (mod cols 8) 0) "ERR_PARSE")
+        (take-result (require-views vs (rope-spec sizes (if bwd '(1 1 1 1 1 2) '(2 1 1 2 2 2)))))
+        (take-result (disjoint vs sizes (if bwd '(5) '(3 4 5)) nil))
+        (require! (rope-aligned? vs (if bwd '(16 16 16 16 16 8) '(8 16 16 8 8 8))) "ERR_INVALID_ARG")
+        (take-result (prepare-runtime! drv))
+        (launch! drv (if bwd "alien_pt_rope_gqa_bwd_v4" "alien_pt_rope_gqa_fwd_v4") (ceil-div m 4) 256 0
+          (append (ptrs vs) (args32 (list m s hq hk cols)))))))
+  (def- rope-spec ((sizes (list int)) (masks (list int))) -> (list any)
+    (if (null sizes) nil (cons (list t (car masks) (car sizes)) (rope-spec (cdr sizes) (cdr masks)))))
+  (def- rope-aligned? ((vs (list View)) (widths (list int))) -> bool
+    (or (null vs) (and (aligned? (car vs) (car widths)) (rope-aligned? (cdr vs) (cdr widths))))))

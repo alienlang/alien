@@ -1,0 +1,943 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; Strict GPU-free execution of the production router against a typed CUDA/BLAS/NCCL tape.
+;;; Run with --lib-dir lib --lib-dir ext/ml/kernels --lib-dir ext/ml/kernels/emit_train_mods
+;;; and --lib-dir ext/ml/rt_aln/cuda_pretrain. The standard ML runner discovers those roots.
+;;; Compiled, named-assertion mutation proof is wired into cuda_pretrain_mutation_test.aln;
+;;; run it directly with ./build/alien-run tests/ml/rt_aln/cuda/cuda_pretrain_mutation_test.aln.
+(import pretrain_driver :as d)
+(import pretrain_state :as s)
+(import pretrain_embedding :as emb)
+(import pretrain_wire :as wire)
+(import cuda_pretrain :as p)
+(import cuda_pretrain_golden :as g)
+(import cuda_pretrain_footprints :as f)
+(import emit_pretrain :as ptx)
+
+;; The actor serializes state changes and the single, complete driver tape.
+(struct Mock (pid pid))
+(struct World (state any) (tape (list any)) (label str) (count int) (serial int) (kernels any) (bounds any))
+(struct Row (domain sym) (op any) (reply any))
+
+(def- check ((label str) (pass bool)) -> i64
+  (if pass 1 (error (cat "PT assertion: " label))))
+(def- same ((label str) (a any) (b any)) -> i64
+  (check (if (equal a b) label (cat label ": expected " (format-sexp b) ", got " (format-sexp a))) (equal a b)))
+(def- gpu ((op any) (rc int) (value any)) -> Row (make-row 'cuda op (d/make-ptreply rc value)))
+(def- launch-rows ((xs (list str))) -> (list Row)
+  (if (null xs) nil (cons (gpu (car xs) 0 nil) (launch-rows (cdr xs)))))
+(def- stream () -> d/PtStream (d/make-ptstream 101))
+(def- addr ((i int)) -> int (+ 9223372036855824384 (* i 1048576)))
+(def- partial () -> int 10376293541461622784)
+(def- signature-key-map ((xs (list str)) (i int) (m any)) -> any
+  (if (null xs) m (signature-key-map (cdr xs) (+ i 1) (put m i (car xs)))))
+
+;; Little-endian bytes observed by cuLaunchKernel, printed in the same form as the C oracle.
+(def- hex-digit ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+(def- hex-from ((b str) (i i64)) -> str
+  (if (fx>= i (len b)) ""
+    (let ((c (byte b i))) (cat (hex-digit (fxshr c 4)) (hex-digit (fxand c 15)) (hex-from b (fx+ i 1))))))
+(def- hex-args ((args (list str))) -> str
+  (if (null args) "" (cat " " (hex-from (car args) 0) (hex-args (cdr args)))))
+(def- words ((xs (list int))) -> str
+  (if (null xs) "" (cat " " (str (car xs)) (words (cdr xs)))))
+(def- cuda-log ((op d/PtCuda) (label str) (w World)) -> any
+  (match op
+    ((d/Launch kernel stream grid block shared args)
+     (let ((name (get (get (world-state w) 'mock-kernels) (d/ptkernel-id kernel))))
+       (cons (cat "L " name (words grid) (words block) " " (str shared) (hex-args args))
+         (+ (same (cat label "/stream") stream (or (get (world-state w) 'stream) (d/make-ptstream 0)))
+            (f/footprint-check (world-kernels w) label name (car grid) block args (world-bounds w))))))
+    ((d/CopyAsync dst src bytes stream)
+     (cons (cat "C " (str dst) " " (str src) " " (str bytes)) (same (cat label "/copy-stream") stream (or (get (world-state w) 'stream) (d/make-ptstream 0)))))
+    ((d/MemsetAsync dst v n width stream)
+     (cons (cat "M " (str dst) " " (str v) " " (str n) " " (str width))
+       (same (cat label "/memset-stream") stream (or (get (world-state w) 'stream) (d/make-ptstream 0)))))
+    (_ (error (cat "PT assertion: " label "/expected transfer or launch")))))
+
+;; A call can consume only the next expected row. Failed tape assertions are returned to the caller.
+(def- step ((w World) (domain sym) (op any)) -> any
+  (let* ((want (car (world-tape w))) (label (cat (world-label w) "/driver/" (str (world-serial w))))
+         (a (check (cat label "/unexpected") (not (null want))))
+         (b (same (cat label "/domain") domain (row-domain want)))
+         (e (row-op want)) (log (if (stringp e) (cuda-log op label w) (cons op 0)))
+         (c (same (cat label "/call") (car log) e)))
+    (cons (row-reply want)
+      (world-with-count (world-with-serial (world-with-tape w (cdr (world-tape w))) (+ 1 (world-serial w)))
+        (+ (world-count w) a b c (cdr log))))))
+(def- serve ((w World)) -> any (!actors !try)
+  (let* ((msg (recv)) (from (car msg)) (kind (nth 1 msg)) (k (nth 2 msg)))
+    (cond
+      ((eq kind 'get) (send from (list 'ok (get (world-state w) k))) (serve w))
+      ((eq kind 'put) (send from (list 'ok nil)) (serve (world-with-state w (put (world-state w) k (nth 3 msg)))))
+      ((eq kind 'tape) (send from (list 'ok nil)) (serve (world-with-serial (world-with-label (world-with-tape w (nth 3 msg)) k) 0)))
+      ((eq kind 'bounds) (send from (list 'ok nil)) (serve (world-with-bounds w k)))
+      ((eq kind 'finish) (send from (list 'ok (len (world-tape w)))) (serve w))
+      ((eq kind 'count) (send from (list 'ok (world-count w))) (serve w))
+      ((eq kind 'stop) (send from (list 'ok nil)))
+      (t (let* ((r (xa-try (lambda () -> any (step w kind k)))) (v (at r 1)))
+           (if (eq (at r 0) 'ok)
+             (progn (send from (list 'ok (car v))) (serve (cdr v)))
+             (progn (send from (list 'error (str v))) (serve w))))))))
+(def- ask ((m Mock) (msg (list any))) -> any !actors
+  (send (mock-pid m) (cons (self) msg))
+  (let ((r (recv))) (if (eq (car r) 'ok) (nth 1 r) (error (nth 1 r)))))
+(impl (d/PtDriver Mock !actors)
+  (def pt-cuda ((m Mock) (op d/PtCuda)) -> d/PtReply !actors (ask m (list 'cuda op)))
+  (def pt-blas ((m Mock) (op d/PtBlas)) -> d/PtReply !actors (ask m (list 'blas op)))
+  (def pt-transport ((m Mock) (op d/PtTransport)) -> d/PtResult !actors (ask m (list 'transport op)))
+  (def pt-get ((m Mock) (key sym)) -> any !actors (ask m (list 'get key)))
+  (def pt-put ((m Mock) (key sym) (v any)) -> any !actors (ask m (list 'put key v))))
+
+;; The slots store a negative i64 encoding; expected pointers and raw bytes came from unsigned C CUDA pointers.
+(def- slots ((i int) (out any)) -> any
+  (if (> i 24) out
+    (let* ((h (+ 32768 i)) (dt (cond ((and (>= i 2) (<= i 5)) 8) ((= i 6) 1) ((= i 8) 4)
+                                  ((or (= i 7) (and (>= i 20) (<= i 22))) 2) (t 0))) (n (if (= i 6) 2 32768)))
+      (slots (+ i 1) (put out h (s/make-view h dt (- (addr i) 18446744073709551616) n))))))
+(def- bounds ((i int) (out any) (ss any)) -> any
+  (if (> i 24) out
+    (let ((v (get ss (+ 32768 i))))
+      (bounds (+ i 1) (put out (addr i) (* (s/view-count v) (s/dtype-size (s/view-dtype v)))) ss))))
+(def- new-world () -> World
+  (let ((ss (slots 1 (map))))
+    (make-world (map 'loaded t 'mock t 'sms 2 'stream (stream) 'default-stream (stream) 'slots ss
+                  'optim-pending (map 32777 t) 'optim-norm-rounds (map 32777 41) 'mock-kernels (signature-key-map (g/oracle-kernels) 201 (map)))
+      nil "setup" 0 0 (f/abi-map) (bounds 1 (map (partial) (nth 2 (g/oracle-capacity))) ss))))
+(def- lookup-rows ((xs (list str)) (i int)) -> (list Row)
+  (if (null xs) nil (cons (gpu (d/KernelLookup (d/make-ptimage 71) (car xs)) 0 i) (lookup-rows (cdr xs) (+ i 1)))))
+(def- warm-rows ((arg-rc int)) -> (list Row)
+  (append (list (gpu (d/LoadImage (ptx/emit-pretrain-ptx)) 0 71)) (lookup-rows (g/oracle-kernels) 201)
+    (list (gpu (d/KernelAttribute (d/make-ptkernel 219) 8 131072) arg-rc nil))
+    (if (= arg-rc 0) (list (gpu (d/KernelAttribute (d/make-ptkernel 219) 9 100) 0 nil)) nil)
+    (list (gpu (d/DeviceAlloc (nth 2 (g/oracle-capacity))) 0 (- (partial) 18446744073709551616)))))
+
+;; Each case fails on a wrong result, missing driver call, or surplus call. Successful assertions are counted.
+(def- run-case ((m Mock) (name str) (verb str) (args (list str)) (result str) (status int) (rows (list Row))) -> i64 !actors
+  (ask m (list 'tape name rows))
+  (let ((r (p/pretrain-dispatch! m verb args)))
+    (+ (same (cat name "/wire-code") (if (d/good? r) "OK" (d/ptresult-code r)) result)
+       (same (cat name "/status") (d/ptresult-status r) status)
+       (same (cat name "/complete-tape") (ask m (list 'finish)) 0))))
+(def- oracle-loop ((m Mock) (cases (list any))) -> i64 !actors
+  (if (null cases) 0
+    (let* ((c (car cases)) (name (car c)))
+      (ask m (list 'put 'deterministic (or (equal name "sum-det") (equal name "ln-det"))))
+      (let* ((s0 (ask m (list 'get 'slots)))
+             (a (if (equal name "xent-global") (switch-attribute m) 0)))
+        (tight-golden! m name)
+        (let ((n (run-case m name (nth 1 c) (nth 2 c) (nth 3 c) 0 (launch-rows (nth 4 c)))))
+          (put-slots! m s0)
+          (+ a n (oracle-loop m (cdr cases))))))))
+(def- switch-attribute ((m Mock)) -> i64 !actors
+  (ask m (list 'tape "xent-fallback-reset" (list (gpu (d/DeviceFree (partial)) 0 nil) (gpu (d/UnloadImage (d/make-ptimage 71)) 0 nil))))
+  (let ((r (p/pretrain-teardown! m)))
+    (+ (check "xent-fallback-reset/result" (d/good? r)) (same "xent-fallback-reset/tape" (ask m (list 'finish)) 0)
+       (run-case m "prepare-attr-unavailable" "PT_PREPARE" nil "OK" 0 (warm-rows 1)))))
+
+;; Explicit router APIs have the same fail-closed tape semantics as wire verbs.
+(def- finish ((m Mock) (name str) (r d/PtResult) (code str) (rc int)) -> i64 !actors
+  (+ (same (cat name "/wire-code") (if (d/good? r) "OK" (d/ptresult-code r)) code)
+     (same (cat name "/status") (d/ptresult-status r) rc)
+     (same (cat name "/complete-tape") (ask m (list 'finish)) 0)))
+(def- teardown-case ((m Mock) (name str) (code str) (rc int) (rows (list Row))) -> i64 !actors
+  (ask m (list 'tape name rows))
+  (finish m name (p/pretrain-teardown! m) code rc))
+(def- put! ((m Mock) (key sym) (value any)) -> any !actors (ask m (list 'put key value)))
+(def- value-case ((m Mock) (name str) (verb str) (args (list str)) (value str)) -> i64 !actors
+  (ask m (list 'tape name nil))
+  (let ((r (p/pretrain-dispatch! m verb args)))
+    (+ (finish m name r "OK" 0) (same (cat name "/payload") (d/ptresult-value r) value))))
+(def- arities ((m Mock) (xs (list any))) -> int !actors
+  (if (null xs) 0
+    (let* ((v (car xs)) (name (car v)) (n (nth 2 v)))
+      (+ (run-case m (cat name "/too-many") name (zero-tokens (+ n 1)) "ERR_PARSE" 0 nil)
+         (if (> (nth 1 v) 0) (run-case m (cat name "/too-few") name nil "ERR_PARSE" 0 nil) 0)
+         (arities m (cdr xs))))))
+(def- zero-tokens ((n int)) -> (list str) (if (= n 0) nil (cons "0" (zero-tokens (- n 1)))))
+
+;; Capture refusals use host metadata, including cold per-stream scratch, not a CUDA query.
+(def- capture-cases ((m Mock)) -> int !actors
+  (put! m 'cap-seq 47)
+  (let ((n (+ (run-case m "cold-capture" "PT_PREPARE" nil "ERR_CAPTURE" 900 nil)
+             (run-case m "capture-parse-first" "PT_XENT" '("bad" "0" "0" "0" "0" "1" "1" "1") "ERR_PARSE" 0 nil)
+             (run-case m "capture-allreduce" "PT_AR_RANGE" '("bad" "bad" "-1" "bad" "3") "ERR_CAPTURE" 900 nil)
+             (teardown-case m "capture-teardown" "ERR_CAPTURE" 900 nil))))
+    (put! m 'cap-seq 0)
+    n))
+(def- scratch-cases ((m Mock)) -> int !actors
+  (put! m 'deterministic t)
+  (put! m 'stream (d/make-ptstream 102))
+  (put! m 'cap-seq 48)
+  (let ((n (run-case m "cold-capture-scratch" "PT_SUMSQ" '("32770" "17" "32774") "ERR_CAPTURE" 900 nil)))
+    (put! m 'stream (stream))
+    (put! m 'cap-seq 0)
+    (put! m 'deterministic nil)
+    n))
+
+;; A driver error is classified once. Poison is sticky across dispatch and teardown.
+(def- fatal-cases ((w World) (xs (list int))) -> int (!actors !try)
+  (if (null xs) 0
+    (let* ((rc (car xs)) (m (make-mock (spawn serve (list w)))) (name (cat "cuda-fatal/" (str rc)))
+           (args '("32769+2" "32778+1" "19")) (op (d/CopyAsync (+ (addr 1) 8) (+ (addr 10) 4) 76 (stream)))
+           (n (+ (run-case m name "PT_COPY" args "ERR_CUDA" rc (list (gpu op rc nil)))
+                 (run-case m (cat name "/sticky") "PT_COPY" args "ERR_SESSION_POISONED" rc nil)
+                 (teardown-case m (cat name "/teardown") "ERR_SESSION_POISONED" rc nil)
+                 (ask m (list 'count)))))
+      (ask m (list 'stop))
+      (+ n (fatal-cases w (cdr xs))))))
+(def- recoverable-cases ((m Mock)) -> int !actors
+  (let* ((a '("32769+2" "32778+1" "19")) (op (d/CopyAsync (+ (addr 1) 8) (+ (addr 10) 4) 76 (stream))))
+    (+ (run-case m "nonfatal-copy" "PT_COPY" a "ERR_CUDA" 701 (list (gpu op 701 nil)))
+       (run-case m "nonfatal-copy-retry" "PT_COPY" a "OK" 0 (list (gpu op 0 nil)))
+       (teardown-case m "teardown-first-failure" "ERR_CUDA" 701
+         (list (gpu (d/DeviceFree (partial)) 701 nil) (gpu (d/UnloadImage (d/make-ptimage 71)) 1 nil)))
+       (teardown-case m "teardown-unlisted-retry" "OK" 0 nil))))
+
+;; Exercise aux lifecycle, stream switching, cuBLAS rebinding and the host-only resources payload.
+(def- stream-cases ((m Mock)) -> int !actors
+  (put! m 'mock nil)
+  (put! m 'classic-blas t)
+  (let* ((aux (d/make-ptstream 102)) (fork (d/make-ptevent 401)) (join (d/make-ptevent 402))
+         (rows (list (gpu (d/CreateStream 1) 0 102) (gpu (d/CreateEvent 2) 0 401) (gpu (d/CreateEvent 2) 0 402)
+                     (gpu (d/RecordEvent fork (stream)) 0 nil) (gpu (d/WaitEvent aux fork 0) 0 nil)))
+         (n (+ (run-case m "stream-use-unforked" "PT_STREAM_USE" '("1") "ERR_INVALID_ARG" 0 nil)
+               (run-case m "stream-fork" "PT_STREAM_FORK" nil "OK" 0 rows)
+               (run-case m "stream-fork-duplicate" "PT_STREAM_FORK" nil "ERR_INVALID_ARG" 0 nil)
+               (run-case m "stream-use-aux" "PT_STREAM_USE" '("1") "OK" 0 (list (blas (d/BlasStream aux) 0 nil)))
+               (same "stream-aux-selected" (ask m (list 'get 'stream)) aux)
+               (run-case m "stream-join" "PT_STREAM_JOIN" nil "OK" 0
+                 (list (gpu (d/RecordEvent join aux) 0 nil) (gpu (d/WaitEvent (stream) join 0) 0 nil) (blas (d/BlasStream (stream)) 0 nil)))
+               (same "stream-primary-restored" (ask m (list 'get 'stream)) (stream)))))
+    (+ n (teardown-case m "stream-destroy" "OK" 0
+           (list (blas (d/BlasStream (stream)) 0 nil) (gpu (d/DestroyEvent join) 0 nil)
+             (gpu (d/DestroyEvent fork) 0 nil) (gpu (d/DestroyStream aux) 0 nil))))))
+(def- blas ((op any) (rc int) (v any)) -> Row (make-row 'blas op (d/make-ptreply rc v)))
+(def- transport ((op d/PtTransport)) -> Row (make-row 'transport op (d/ok nil)))
+(def- transport-cases ((m Mock)) -> int !actors
+  (let ((group (d/make-ptgroup 301)))
+    (put! m 'groups (map 0 (p/make-ptlane group t nil)))
+    (put! m 'live-group-count 1)
+    (put! m 'live-slot-count 24)
+    (+ (run-case m "ar-range-primary" "PT_AR_RANGE" '("0" "32770+3" "4" "mean" "0" "3" "4") "OK" 0
+         (list (transport (d/Allreduce group (+ (addr 2) 6) 4 8 'avg 3 4 t (stream)))))
+       (run-case m "ar-range-only-ordering" "PT_AR_RANGE" '("0" "32770" "0" "sum" "1" "3") "OK" 0
+         (list (transport (d/Allreduce group (addr 2) 0 8 'sum 3 0 nil (stream)))))
+       (run-case m "ar-range-empty" "PT_AR_RANGE" '("0" "32770" "0" "sum" "1") "OK" 0 nil)
+       (run-case m "ar-range-inactive" "PT_AR_RANGE" '("1" "32770" "7" "sum" "1") "ERR_INVALID_ARG" 0 nil)
+       (value-case m "resources" "PT_RESOURCES" nil "slots=24 graphs=0 events=0 lists=0 groups=1 epoch=0"))))
+
+;; Descriptor order, packed leading dimensions, separate workspaces, and cache reuse under capture.
+(def- lt-cases ((m Mock)) -> int !actors
+  (put! m 'mock nil)
+  (put! m 'deterministic t)
+  (let* ((a '("none" "32769" "32778" "32779" "4" "5" "6" "1" "0" "0.25" "0.5" "0" "0"))
+         (cold '("none" "32769" "32778" "32779" "5" "5" "6" "1" "0" "0.25" "0.5" "0" "0"))
+         (lt (d/make-ptlt 85)) (plan (d/make-ptplan 91)) (alg (d/make-ptalgo 96)) (ws 1048576)
+         (cand (d/make-ptcandidate alg 8192 0))
+         (calls (list (blas (d/LtBind lt plan 0 0) 0 nil)
+                   (blas (d/LtMatmul lt plan (addr 10) (addr 1) (addr 11) (addr 11)
+                           (d/float32 0.25) (d/float32 0.5) alg ws 8192 (stream)) 0 nil)))
+         (warm (append (list (blas (d/LtOpen) 0 85) (gpu (d/DeviceAlloc 33554432) 0 ws)
+                         (blas (d/LtPrepare lt '(4 5 6 1 0 4 5 5 0 1 0 0) (addr 1) (addr 10) 0 0 0 ws (stream) t)
+                           0 (list plan cand nil))) calls)))
+    (put! m 'cap-seq 77)
+    (let ((n (run-case m "lt-cold-capture" "PT_LT_GEMM" a "ERR_CAPTURE" 900 nil)))
+      (put! m 'cap-seq 0)
+      (let ((w (run-case m "lt-eager" "PT_LT_GEMM" a "OK" 0 warm)))
+        (put! m 'cap-seq 77)
+        (let ((h (+ (run-case m "lt-warm-capture" "PT_LT_GEMM" a "OK" 0 calls)
+                    (run-case m "lt-new-shape-capture" "PT_LT_GEMM" cold "ERR_CAPTURE" 900 nil))))
+          (put! m 'cap-seq 0)
+          (+ n w h (teardown-case m "lt-release" "OK" 0 (list (blas (d/LtRelease lt plan) 0 nil)
+                         (gpu (d/DeviceFree ws) 0 nil) (blas (d/LtClose lt) 0 nil)))))))))
+;; An eligible zero-beta forward shape warms six times, then times both candidate orders.
+(def- repeat-rows ((r Row) (n int)) -> (list Row)
+  (if (= n 0) nil (cons r (repeat-rows r (- n 1)))))
+(def- timed-rows ((r Row) (a d/PtEvent) (b d/PtEvent) (ms f64)) -> (list Row)
+  (append (repeat-rows r 3) (list (gpu (d/RecordEvent a (stream)) 0 nil)) (repeat-rows r 4)
+    (list (gpu (d/RecordEvent b (stream)) 0 nil) (gpu (d/SyncEvent b) 0 nil) (gpu (d/ElapsedEvent a b) 0 ms))))
+(def- tuned-matmul ((lt d/PtLt) (plan d/PtPlan) (ws int) (algo d/PtAlgo) (n int)) -> Row
+  (blas (d/LtMatmul lt plan (addr 10) (addr 1) (addr 11) (addr 11)
+          (d/float32 1.0) (d/float32 0.0) algo ws n (stream)) 0 nil))
+(def- lt-tune-cases ((m Mock)) -> int !actors
+  (put! m 'deterministic nil)
+  (let* ((a (d/make-ptevent 951)) (b (d/make-ptevent 952)) (lt (d/make-ptlt 85)) (plan (d/make-ptplan 91))
+         (alg (d/make-ptalgo 96)) (other (d/make-ptalgo 96)) (ws 1048576)
+         (c1 (d/make-ptcandidate alg 8192 0)) (c2 (d/make-ptcandidate other 0 0))
+         (m1 (tuned-matmul lt plan ws alg 8192)) (m2 (tuned-matmul lt plan ws other 0))
+         (bind-row (blas (d/LtBind lt plan 0 0) 0 nil))
+         (s0 (ask m (list 'get 'slots)))
+         (ss (put (put (put s0 32769 (s/make-view 32769 0 (addr 1) 200000))
+                    32778 (s/make-view 32778 0 (addr 10) 200000)) 32779 (s/make-view 32779 0 (addr 11) 250000)))
+         (ts '("none" "32769" "32778" "32779" "500" "500" "400" "0" "0" "1" "0" "0" "0"))
+         (first (list (blas (d/LtOpen) 0 85) (gpu (d/DeviceAlloc 33554432) 0 ws)
+                  (blas (d/LtPrepare lt '(500 500 400 0 0 400 500 500 0 1 0 0) (addr 1) (addr 10) 0 0 0 ws (stream) t)
+                    0 (list plan c1 nil))
+                  bind-row (blas (d/LtHeuristics lt plan 32) 0 (list c1 c2)))))
+    (put! m 'slots ss)
+    (put! m 'batch-events (list a b))
+    (let* ((n (run-case m "lt-two-pass" "PT_LT_GEMM" ts "OK" 0
+                (append first (repeat-rows m1 6) (list (gpu (d/SyncStream (stream)) 0 nil))
+                  (timed-rows m1 a b 1.0) (timed-rows m2 a b 3.0) (timed-rows m2 a b 0.5) (timed-rows m1 a b 5.0)
+                  (list bind-row m2))))
+           (hit (run-case m "lt-two-pass-cache" "PT_LT_GEMM" ts "OK" 0 (list bind-row m2)))
+           (close (teardown-case m "lt-two-pass-teardown" "OK" 0
+                    (list (blas (d/LtRelease lt plan) 0 nil) (gpu (d/DeviceFree ws) 0 nil) (blas (d/LtClose lt) 0 nil)))))
+      (put! m 'slots s0)
+      (put! m 'batch-events nil)
+      (+ n hit close))))
+
+(def- graph-norm-cases ((m Mock)) -> int !actors
+  (let* ((ts '("32777" "32774")) (expected (list (gpu "L alien_pt_norm_export 1 1 1 32 1 1 0 0000a00000000080 0000700000000080" 0 nil)))
+         (k '(73 32777)) (adv (get (ask m (list 'get 'optim-adv-rounds)) 32777)))
+    (put! m 'cap-seq 73)
+    (put! m 'optim-pending (map 32777 t))
+    (put! m 'optim-graph-pending (map '(73 1) nil '(73 2) t '(73 3) nil '(73 4) t))
+    (let ((full (run-case m "norm-graph-full" "PT_NORM_EXPORT" ts "ERR_CAPTURE" 900 nil)))
+      (put! m 'optim-graph-pending (map '(73 1) nil '(72 2) t))
+      (let* ((ok (run-case m "norm-graph-export" "PT_NORM_EXPORT" ts "OK" 0 expected))
+             (consumed (run-case m "norm-graph-consumed" "PT_NORM_EXPORT" ts "ERR_INVALID_ARG" 0 nil))
+             (req (same "norm-graph/replay-eager-precondition" (get (ask m (list 'get 'optim-graph-required)) k) t)))
+        (put! m 'optim-untracked-capture t)
+        (let* ((untracked (run-case m "norm-graph-untracked" "PT_NORM_EXPORT" ts "OK" 0 expected))
+               (eager (same "norm-untracked/eager-still-pending" (get (ask m (list 'get 'optim-pending)) 32777) t)))
+          (put! m 'optim-untracked-capture nil)
+          (put! m 'cap-seq 0)
+          (+ full ok consumed req untracked eager (same "norm-eager/adv-round" adv 41)))))))
+
+;; Eager history readback is ordered before the launch; overflow never reaches it.
+(def- history-cases ((m Mock)) -> int !actors
+  (put! m 'mock nil)
+  (let* ((a '("32777" "32778" "0.25" "0.5" "8"))
+         (prefix (list (gpu (d/SyncStream (stream)) 0 nil) (gpu (d/ReadDevice (addr 9) 4) 0 (d/float32 2.0))))
+         (n (+ (run-case m "hist-readback-overflow" "PT_EMB_HIST_PUSH" a "ERR_INVALID_ARG" 0
+                  (append prefix (list (gpu (d/ReadDevice (addr 10) 4) 0 (d/le32 2)))))
+               (run-case m "hist-readback-success" "PT_EMB_HIST_PUSH" a "OK" 0
+                  (append prefix (list (gpu (d/ReadDevice (addr 10) 4) 0 (d/le32 1))
+                    (gpu "L alien_pt_emb_hist_push 1 1 1 32 1 1 0 0000a00000000080 0000b00000000080 0000603f 08000000" 0 nil))))
+               (value-case m "hist-eager-steps" "PT_EMB_HIST_STEPS" '("32778") "1"))))
+    (put! m 'mock t)
+    n))
+(def- sync-cases ((m Mock)) -> int !actors
+  (let ((c (d/make-ptcontext 88)))
+    (ask m (list 'tape "ctx-sync" (list (gpu (d/SyncContext c) 0 nil))))
+    (let ((a (finish m "ctx-sync" (s/ctx-sync! m c) "OK" 0)))
+      (ask m (list 'tape "query-capture" (list (gpu (d/CaptureState (stream)) 0 'active))))
+      (let* ((r (s/capture-query! m)) (b (+ (finish m "query-capture" r "OK" 0)
+                                          (same "query-capture/value" (d/ptresult-value r) 'active))))
+        (put! m 'cap-seq 27)
+        (ask m (list 'tape "ctx-sync-capturing" nil))
+        (let ((n (finish m "ctx-sync-capturing" (s/ctx-sync! m c) "ERR_CAPTURE" 900)))
+          (put! m 'cap-seq 0)
+          (+ a b n))))))
+(def- poisoned-set () -> (list int) '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999))
+;; Independent tight storage fixtures. Each row is (handle dtype exact element count).
+;; Counts include token offsets and all indexed V*D elements, not just launched lanes.
+(def- fixture-specs ((name str)) -> (list any)
+  (cond
+    ((equal name "copy") '((32769 0 21) (32778 0 20)))
+    ((equal name "init") '((32770 8 30)))
+    ((equal name "init-extent") '((32769 0 65536)))
+    ((equal name "init-grid") '((32769 0 32768)))
+    ((equal name "rope") '((32769 0 1200) (32778 0 1200)))
+    ((equal name "export") '((32777 0 64) (32774 1 2)))
+    ((equal name "dummy") '((32774 1 2) (32769 0 1)))
+    ((equal name "sum") '((32770 8 780) (32774 1 2)))
+    ((equal name "sum-det") '((32769 0 1116) (32774 1 2)))
+    ((or (equal name "ln-det") (equal name "ln-atomic"))
+     '((32770 8 527) (32769 0 527) (32771 8 17) (32778 0 527) (32772 8 527) (32779 0 17)))
+    ((equal name "rms-vec")
+     '((32770 8 744) (32769 0 744) (32771 8 24) (32777 0 31) (32778 0 744) (32772 8 744) (32779 0 24)))
+    ((equal name "norm-k4") '((32770 8 105) (32769 0 105) (32771 8 15) (32778 0 105)))
+    ((equal name "norm-k8") '((32770 8 903) (32769 0 903) (32771 8 129) (32778 0 903)))
+    ((equal name "norm-k16") '((32770 8 1799) (32769 0 1799) (32771 8 257) (32778 0 1799)))
+    ((equal name "norm-k24") '((32770 8 3591) (32769 0 3591) (32771 8 513) (32778 0 3591)))
+    ((equal name "norm-k32") '((32770 8 5383) (32769 0 5383) (32771 8 769) (32778 0 5383)))
+    ((equal name "norm-k64") '((32770 8 7175) (32769 0 7175) (32771 8 1025) (32778 0 7175)))
+    ((equal name "xent-shared") '((32770 8 176) (32775 2 11) (32778 0 11) (32779 0 1)))
+    ((equal name "xent-global") '((32770 8 176) (32776 4 11) (32778 0 11) (32779 0 1)))
+    ((equal name "rope-fwd") '((32770 8 896) (32769 0 24) (32777 0 24) (32771 8 448) (32772 8 224) (32773 8 224)))
+    ((equal name "rope-bwd") '((32778 0 448) (32779 0 224) (32780 0 224) (32769 0 24) (32777 0 24) (32770 8 896)))
+    ((equal name "hist-push") '((32777 0 4) (32778 0 32)))
+    ((equal name "lazy-catchup") '((32769 0 72) (32779 0 72) (32780 0 72) (32770 8 72) (32776 4 5)
+                                    (32788 2 1) (32789 2 6) (32790 2 9) (32777 0 4) (32778 0 32)))
+    ((equal name "lazy-step") '((32769 0 72) (32781 0 72) (32779 0 72) (32780 0 72) (32770 8 72)
+                                 (32789 2 6) (32790 2 9) (32777 0 4)))
+    ((equal name "lazy-flush") '((32769 0 72) (32779 0 72) (32780 0 72) (32770 8 72) (32790 2 9) (32777 0 4) (32778 0 32)))
+    ((string-eq-at name 0 "lt-gelu_aux_bias") '((32769 0 24) (32778 0 30) (32779 0 20) (32780 0 5) (32781 0 32)))
+    ((string-eq-at name 0 "lt-dgelu_bgrad") '((32769 0 24) (32778 0 30) (32779 0 20) (32780 0 5) (32781 0 32)))
+    (t nil)))
+(def- apply-specs ((xs (list any)) (ss any)) -> any
+  (if (null xs) ss
+    (let* ((r (car xs)) (h (car r)) (i (- h 32768)))
+      (apply-specs (cdr xs) (put ss h (s/make-view h (nth 1 r) (addr i) (nth 2 r)))))))
+(def- put-slots! ((m Mock) (ss any)) -> any !actors
+  (put! m 'slots ss)
+  (ask m (list 'bounds (bounds 1 (map (partial) 131168) ss))))
+(def- tight-golden! ((m Mock) (name str)) -> any !actors
+  (put-slots! m (apply-specs (fixture-specs name) (ask m (list 'get 'slots)))))
+(def- golden ((name str) (xs (list any))) -> any
+  (cond ((null xs) (error (cat "Missing golden: " name))) ((equal name (car (car xs))) (car xs))
+    (t (golden name (cdr xs)))))
+
+;; Kill short allocations for every tensor and alias each writer with every other operand.
+;; Single-buffer, host-only and stream-control verbs have no cross-buffer overlap to reject.
+(def- storage-names () -> (list str)
+  '("copy" "init" "rope" "export" "dummy" "sum" "ln-det" "rms-vec" "xent-shared" "xent-global"
+     "rope-fwd" "rope-bwd" "hist-push" "lazy-catchup" "lazy-step" "lazy-flush"))
+(def- writer-handles ((name str)) -> (list int)
+  (cond ((equal name "copy") '(32769)) ((equal name "rope") '(32769 32778))
+    ((equal name "export") '(32777 32774)) ((equal name "dummy") '(32769)) ((equal name "sum") '(32774))
+    ((or (equal name "ln-det") (equal name "rms-vec")) '(32778 32772 32779))
+    ((equal name "xent-shared") '(32770 32778 32779)) ((equal name "xent-global") '(32778 32779)) ((equal name "rope-fwd") '(32771 32772 32773))
+    ((equal name "rope-bwd") '(32770)) ((equal name "hist-push") '(32778))
+    ((equal name "lazy-catchup") '(32769 32779 32780 32770 32788 32789 32790))
+    ((equal name "lazy-step") '(32769 32779 32780 32770 32790))
+    ((equal name "lazy-flush") '(32769 32779 32780 32770 32790 32778))
+    ((equal name "lt-gelu_aux_bias") '(32779 32781)) ((equal name "lt-dgelu_bgrad") '(32779 32780)) (t nil)))
+(def- short-loop ((m Mock) (c (list any)) (specs (list any)) (ss any)) -> int !actors
+  (if (null specs) 0
+    (let* ((r (car specs)) (h (car r)) (v (get ss h)) (name (cat (car c) "-bytes/" (str h))))
+      (put-slots! m (put ss h (s/make-view h (s/view-dtype v) (s/view-address v) (- (s/view-count v) 1))))
+      (+ (run-case m name (nth 1 c) (nth 2 c) "ERR_INVALID_ARG" 0 nil)
+         (short-loop m c (cdr specs) ss)))))
+;; Bytes from the start of a slot to its last aligned element, so a shifted alias still reaches it.
+(def- last-aligned ((v s/View) (align int)) -> int
+  (* align (/ (- (* (s/view-count v) (s/dtype-size (s/view-dtype v))) 1) align)))
+(def- place ((m Mock) (c (list any)) (name str) (h int) (at-addr int) (ss any)) -> int !actors
+  (let ((v (get ss h)))
+    (put-slots! m (put ss h (s/make-view h (s/view-dtype v) at-addr (s/view-count v))))
+    (run-case m name (nth 1 c) (nth 2 c) "ERR_INVALID_ARG" 0 nil)))
+;; Place a writer exactly on another operand, on its last bytes, and with only its own last bytes on it.
+;; The copy and export operands do not use their whole slot, so only the exact placement applies to them.
+(def- alias-readers ((m Mock) (c (list any)) (h int) (rs (list any)) (ss any)) -> int !actors
+  (if (null rs) 0
+    (let* ((other (car (car rs))) (a (get ss h)) (b (get ss other)) (base (s/view-address b))
+           (align (if (string-eq-at (car c) 0 "lt-") 256 16)) (name (cat (car c) "-overlap/" (str h) "/" (str other))))
+      (if (= h other) (alias-readers m c h (cdr rs) ss)
+        (+ (place m c name h base ss)
+           (if (or (equal (car c) "copy") (equal (car c) "export")) 0
+             (+ (place m c (cat name "/tail") h (+ base (last-aligned b align)) ss)
+                (place m c (cat name "/head") h (- base (last-aligned a align)) ss)))
+           (alias-readers m c h (cdr rs) ss))))))
+(def- alias-writers ((m Mock) (c (list any)) (ws (list int)) (specs (list any)) (ss any)) -> int !actors
+  (if (null ws) 0 (+ (alias-readers m c (car ws) specs ss) (alias-writers m c (cdr ws) specs ss))))
+(def- storage-loop ((m Mock) (names (list str))) -> int !actors
+  (if (null names) 0
+    (let* ((name (car names)) (c (golden name (g/oracle-cases))) (specs (fixture-specs name))
+           (s0 (ask m (list 'get 'slots))) (ss (apply-specs specs s0)))
+      (put! m 'optim-pending (map 32777 t))
+      (let ((n (+ (short-loop m c specs ss) (alias-writers m c (writer-handles name) specs ss))))
+        (put-slots! m s0)
+        (+ n (storage-loop m (cdr names)))))))
+
+;; A failed prepare must unload its unpublished image, including failures after function lookup.
+(def- failed-load-cases ((m Mock)) -> int !actors
+  (let ((im (d/make-ptimage 71)))
+    (+ (run-case m "load-failed-lookup" "PT_PREPARE" nil "ERR_CUDA" 701
+         (list (gpu (d/LoadImage (ptx/emit-pretrain-ptx)) 0 71)
+           (gpu (d/KernelLookup im "alien_pt_ln_bwd") 701 nil) (gpu (d/UnloadImage im) 0 nil)))
+       (same "load-failed/unpublished" (ask m (list 'get 'pt-image)) nil)
+       (run-case m "load-failed-allocation" "PT_PREPARE" nil "ERR_OOM" 701
+         (append (list (gpu (d/LoadImage (ptx/emit-pretrain-ptx)) 0 71)) (lookup-rows (g/oracle-kernels) 201)
+           (list (gpu (d/KernelAttribute (d/make-ptkernel 219) 8 131072) 0 nil)
+             (gpu (d/KernelAttribute (d/make-ptkernel 219) 9 100) 0 nil)
+             (gpu (d/DeviceAlloc 131168) 701 nil) (gpu (d/UnloadImage im) 0 nil)))))))
+
+;; Scratch of a freed stream stays allocated while a graph uses it, then goes even if its release reports an error.
+(def- scratch-still-live ((m Mock)) -> int !actors
+  (ask m (list 'tape "scratch-retire/still-live" nil))
+  (finish m "scratch-retire/still-live" (s/scratch! m) "OK" 0))
+(def- retired-scratch-cases ((m Mock)) -> int !actors
+  (put! m 'stream (d/make-ptstream 102))
+  (ask m (list 'tape "scratch-retire/warm" (list (gpu (d/DeviceAlloc 131168) 0 3145728))))
+  (let ((a (finish m "scratch-retire/warm" (s/scratch! m) "OK" 0)))
+    (put! m 'cap-seq 78)
+    (ask m (list 'tape "scratch-retire/capture" nil))
+    (let ((b (finish m "scratch-retire/capture" (s/scratch! m) "OK" 0)))
+      (put! m 'cap-seq 0)
+      (put! m 'live-graphs '(78))
+      (put! m 'stream (d/make-ptstream 103))
+      (ask m (list 'tape "scratch-retire/live" (list (gpu (d/DeviceAlloc 131168) 0 4194304))))
+      (let ((c (+ (finish m "scratch-retire/live" (s/scratch! m) "OK" 0) (scratch-still-live m))))
+        (put! m 'live-graphs nil)
+        (ask m (list 'tape "scratch-retire/free-error" (list (gpu (d/DeviceFree 3145728) 701 nil))))
+        (let ((e (finish m "scratch-retire/free-error" (s/scratch! m) "OK" 0)))
+          (put! m 'stream (stream))
+          (+ a b c e))))))
+;; A living graph keeps its scratch allocation even when eager work resumes on the same stream.
+(def- graph-scratch-cases ((m Mock)) -> int !actors
+  (put! m 'cap-seq 77)
+  (ask m (list 'tape "scratch-graph-capture" nil))
+  (let* ((r (s/scratch! m)) (a (+ (finish m "scratch-graph-capture" r "OK" 0)
+              (same "scratch-graph/address" (d/ptresult-value r) (partial)))))
+    (put! m 'cap-seq 0)
+    (put! m 'live-graphs '(77))
+    (ask m (list 'tape "scratch-graph-conflict" (list (gpu (d/DeviceAlloc 131168) 0 2097152))))
+    (let* ((r (s/scratch! m)) (b (+ (finish m "scratch-graph-conflict" r "OK" 0)
+                                   (same "scratch-graph/separate-eager" (d/ptresult-value r) 2097152))))
+      (put! m 'live-graphs nil)
+      (ask m (list 'tape "scratch-old-free-error" (list (gpu (d/DeviceFree (partial)) 701 nil))))
+      (let ((c (+ (finish m "scratch-old-free-error" (s/scratch! m) "OK" 0) (retired-scratch-cases m))))
+        (+ a b c (teardown-case m "scratch-clean" "OK" 0
+          (list (gpu (d/DeviceFree 2097152) 0 nil) (gpu (d/DeviceFree 4194304) 0 nil) (gpu (d/UnloadImage (d/make-ptimage 71)) 0 nil))))))))
+
+;; Only the default stream may fork.
+(def- secondary-fork ((m Mock)) -> int !actors
+  (put! m 'mock nil)
+  (put! m 'pt-aux (d/make-ptstream 104))
+  (put! m 'pt-fork-event (d/make-ptevent 401))
+  (put! m 'pt-join-event (d/make-ptevent 402))
+  (let ((n (run-case m "fork-secondary" "PT_STREAM_FORK" nil "ERR_INVALID_ARG" 0 nil)))
+    (put! m 'pt-aux nil)
+    (put! m 'pt-fork-event nil)
+    (put! m 'pt-join-event nil)
+    (put! m 'mock t)
+    n))
+;; Launch, copy and memset must follow the selected secondary stream, not the default.
+(def- secondary-cases ((m Mock)) -> int !actors
+  (put! m 'stream (d/make-ptstream 102))
+  (let* ((c (golden "init" (g/oracle-cases))) (e (golden "lazy-catchup" (g/oracle-cases)))
+         (n (+ (run-case m "secondary-launch" (nth 1 c) (nth 2 c) "OK" 0 (launch-rows (nth 4 c)))
+               (run-case m "secondary-copy" "PT_COPY" '("32769+2" "32778+1" "19") "OK" 0
+                 (list (gpu (d/CopyAsync (+ (addr 1) 8) (+ (addr 10) 4) 76 (d/make-ptstream 102)) 0 nil)))
+               (secondary-fork m)
+               (run-case m "secondary-memset" (nth 1 e) (nth 2 e) "OK" 0 (launch-rows (nth 4 e))))))
+    (put! m 'stream (stream))
+    n))
+(def- join-error-case ((w World) (wait bool) (rc int)) -> int (!actors !try)
+  (let* ((m (make-mock (spawn serve (list w)))) (aux (d/make-ptstream 102)) (e (d/make-ptevent 402))
+         (name (cat "join-poison/" (if wait "wait/" "record/") (str rc))))
+    (put! m 'mock nil)
+    (put! m 'pt-aux aux)
+    (put! m 'pt-join-event e)
+    (put! m 'pt-aux-saved (stream))
+    (put! m 'stream aux)
+    (let ((n (+ (run-case m name "PT_STREAM_JOIN" nil "ERR_SESSION_POISONED" rc
+                 (append (list (gpu (d/RecordEvent e aux) (if wait 0 rc) nil))
+                   (if wait (list (gpu (d/WaitEvent (stream) e 0) rc nil)) nil)))
+               (same (cat name "/restored") (ask m (list 'get 'stream)) (stream))
+               (same (cat name "/cleared") (ask m (list 'get 'pt-aux-saved)) nil)
+               (same (cat name "/poison") (ask m (list 'get 'pt-poison)) rc)
+               (run-case m (cat name "/sticky") "PT_RESOURCES" nil "ERR_SESSION_POISONED" rc nil)
+               (ask m (list 'count)))))
+      (ask m (list 'stop))
+      n)))
+;; An unset registry default follows current stream 101, and only falls back to 0 when current is also unset.
+(def- unset-stream-case ((w World) (current any)) -> int (!actors !try)
+  (let* ((m (make-mock (spawn serve (list w)))) (s (or current (d/make-ptstream 0))) (aux (d/make-ptstream 102))
+         (f (d/make-ptevent 401)) (j (d/make-ptevent 402)) (suffix (str (d/ptstream-id s))))
+    (put! m 'mock nil)
+    (put! m 'default-stream nil)
+    (put! m 'stream current)
+    (let ((n (+ (run-case m (cat "fork-unset-default/" suffix) "PT_STREAM_FORK" nil "OK" 0
+                 (list (gpu (d/CreateStream 1) 0 102) (gpu (d/CreateEvent 2) 0 401) (gpu (d/CreateEvent 2) 0 402)
+                   (gpu (d/RecordEvent f s) 0 nil) (gpu (d/WaitEvent aux f 0) 0 nil)))
+               (run-case m (cat "join-unset-default/" suffix) "PT_STREAM_JOIN" nil "OK" 0
+                 (list (gpu (d/RecordEvent j aux) 0 nil) (gpu (d/WaitEvent s j 0) 0 nil)))
+               (same (cat "unset-default/restored/" suffix) (ask m (list 'get 'stream)) s)
+               (ask m (list 'count)))))
+      (ask m (list 'stop)) n)))
+
+;; Physical prepare warms aux and Lt once; teardown rebinds cuBLAS to current 101, never legacy stream 0.
+(def- ready-unset-case ((w World)) -> int (!actors !try)
+  (let* ((m (make-mock (spawn serve (list w)))) (aux (d/make-ptstream 102))
+         (f (d/make-ptevent 401)) (j (d/make-ptevent 402)) (lt (d/make-ptlt 85)))
+    (put! m 'mock nil)
+    (put! m 'classic-blas t)
+    (put! m 'default-stream nil)
+    (let ((n (+ (run-case m "ready-unset/prepare" "PT_PREPARE" nil "OK" 0
+                 (append (warm-rows 0) (list (gpu (d/CreateStream 1) 0 102)
+                   (gpu (d/CreateEvent 2) 0 401) (gpu (d/CreateEvent 2) 0 402)
+                   (blas (d/LtOpen) 0 85) (gpu (d/DeviceAlloc 33554432) 0 33554432))))
+               (same "ready-unset/current" (ask m (list 'get 'stream)) (stream))
+               (run-case m "ready-unset/idempotent" "PT_PREPARE" nil "OK" 0 nil)
+               (teardown-case m "ready-unset/teardown" "OK" 0
+                 (list (gpu (d/DeviceFree (partial)) 0 nil) (gpu (d/UnloadImage (d/make-ptimage 71)) 0 nil)
+                   (gpu (d/DeviceFree 33554432) 0 nil) (blas (d/LtClose lt) 0 nil)
+                   (blas (d/BlasStream (stream)) 0 nil) (gpu (d/DestroyEvent j) 0 nil)
+                   (gpu (d/DestroyEvent f) 0 nil) (gpu (d/DestroyStream aux) 0 nil)))
+               (same "ready-unset/teardown-current" (ask m (list 'get 'stream)) (stream))
+               (teardown-case m "ready-unset/teardown-retry" "OK" 0 nil)
+               (ask m (list 'count)))))
+      (ask m (list 'stop)) n)))
+
+;; A nonfatal 701 during the drain after a real Lt dispatch is fatal to session ordering.
+(def- drain-poison-case ((w World)) -> int (!actors !try)
+  (let* ((m (make-mock (spawn serve (list w)))) (x (d/make-ptstream 300))
+         (lt (d/make-ptlt 85)) (plan (d/make-ptplan 91)) (ws 33554432))
+    (put! m 'mock nil)
+    (put! m 'deterministic t)
+    (put! m 'stream x)
+    (let ((a (run-case m "stream-free-drain/gemm" "PT_LT_GEMM" (lt-tokens) "OK" 0
+               (append (list (blas (d/LtOpen) 0 85) (gpu (d/DeviceAlloc 33554432) 0 ws)
+                 (blas (d/LtPrepare lt (lt-key 4) (addr 1) (addr 10) 0 0 0 ws x t)
+                   0 (list plan (d/make-ptcandidate (d/make-ptalgo 96) 8192 0) nil))) (lt-call-rows x ws)))))
+      (ask m (list 'tape "stream-free-drain" (list (gpu (d/SyncStream x) 701 nil))))
+      (let ((b (+ (finish m "stream-free-drain" (p/pretrain-stream-free! m x) "ERR_SESSION_POISONED" 701)
+                  (same "stream-free-drain/poison" (ask m (list 'get 'pt-poison)) 701)
+                  (same "stream-free-drain/kept" (ask m (list 'get 'pt-lt-ws)) (map 300 ws))
+                  (same "stream-free-drain/selected" (ask m (list 'get 'stream)) x)
+                  (run-case m "stream-free-drain/sticky" "PT_RESOURCES" nil "ERR_SESSION_POISONED" 701 nil)
+                  (teardown-case m "stream-free-drain/teardown" "ERR_SESSION_POISONED" 701 nil)
+                  (ask m (list 'count)))))
+        (ask m (list 'stop)) (+ a b)))))
+
+;; Non-square transposed B must use K, not N, as its leading dimension.
+(def- lt-transpose-case ((w World)) -> int (!actors !try)
+  (let* ((m (make-mock (spawn serve (list w)))) (lt (d/make-ptlt 85)) (plan (d/make-ptplan 91))
+         (ws 1048576) (alg (d/make-ptalgo 96)))
+    (put! m 'mock nil)
+    (put! m 'deterministic t)
+    (let ((n (+ (run-case m "lt-transposed-b" "PT_LT_GEMM"
+                 '("none" "32769" "32778" "32779" "4" "5" "6" "1" "1" "0.25" "0.5" "0" "0") "OK" 0
+                 (append (list (blas (d/LtOpen) 0 85) (gpu (d/DeviceAlloc 33554432) 0 ws)
+                   (blas (d/LtPrepare lt '(4 5 6 1 1 4 6 5 0 1 0 0) (addr 1) (addr 10) 0 0 0 ws (stream) t)
+                     0 (list plan (d/make-ptcandidate alg 8192 0) nil))) (lt-call-rows (stream) ws)))
+               (teardown-case m "lt-transposed-b/clean" "OK" 0
+                 (list (blas (d/LtRelease lt plan) 0 nil) (gpu (d/DeviceFree ws) 0 nil) (blas (d/LtClose lt) 0 nil)))
+               (ask m (list 'count)))))
+      (ask m (list 'stop)) n)))
+
+;; All 25 stream generations succeed and release exactly one 32 MiB allocation before destruction.
+(def- lt-tokens () -> (list str) '("none" "32769" "32778" "32779" "4" "5" "6" "1" "0" "0.25" "0.5" "0" "0"))
+(def- lt-key ((m int)) -> (list int) (list m 5 6 1 0 m 5 5 0 1 0 0))
+(def- lt-call-rows ((s d/PtStream) (ws int)) -> (list Row)
+  (list (blas (d/LtBind (d/make-ptlt 85) (d/make-ptplan 91) 0 0) 0 nil)
+    (blas (d/LtMatmul (d/make-ptlt 85) (d/make-ptplan 91) (addr 10) (addr 1) (addr 11) (addr 11)
+      (d/float32 0.25) (d/float32 0.5) (d/make-ptalgo 96) ws 8192 s) 0 nil)))
+(def- sequential-streams ((m Mock) (i int)) -> int !actors
+  (if (> i 25) 0
+    (let* ((sid (+ 500 i)) (stream (d/make-ptstream sid)) (ws (* i 33554432))
+           (name (cat "lt-stream-free/" (str i))))
+      (ask m (list 'tape (cat name "/create") (list (gpu (d/CreateStream 1) 0 sid))))
+      (let ((a (finish m (cat name "/create") (s/cuda! m (d/CreateStream 1) "ERR_CUDA") "OK" 0)))
+        (put! m 'stream stream)
+        (put! m 'live-streams (list sid))
+        (let ((b (run-case m name "PT_LT_GEMM" (lt-tokens) "OK" 0
+                  (append (if (= i 1) (list (blas (d/LtOpen) 0 85)) nil)
+                    (list (gpu (d/DeviceAlloc 33554432) 0 ws))
+                    (if (= i 1) (list (blas (d/LtPrepare (d/make-ptlt 85) (lt-key 4) (addr 1) (addr 10) 0 0 0 ws stream t)
+                      0 (list (d/make-ptplan 91) (d/make-ptcandidate (d/make-ptalgo 96) 8192 0) nil))) nil)
+                    (lt-call-rows stream ws)))))
+          (ask m (list 'tape (cat name "/free") (list (gpu (d/SyncStream stream) 0 nil) (gpu (d/DeviceFree ws) 0 nil)
+                                                 (gpu (d/DestroyStream stream) 0 nil))))
+          (let ((c (+ (finish m (cat name "/free") (p/pretrain-stream-free! m stream) "OK" 0)
+                       (same (cat name "/left-stream") (ask m (list 'get 'stream)) (d/make-ptstream 101))
+                       (same (cat name "/zero-occupancy") (len (map-keys (ask m (list 'get 'pt-lt-ws)))) 0))))
+            (+ a b c (sequential-streams m (+ i 1)))))))))
+(def- lt-lifecycle-cases ((m Mock)) -> int !actors
+  (put! m 'mock nil)
+  (put! m 'deterministic t)
+  (let ((n (sequential-streams m 1)))
+    (put! m 'stream (stream))
+    (put! m 'live-streams nil)
+    (+ n (teardown-case m "lt-25-streams-clean" "OK" 0
+      (list (blas (d/LtRelease (d/make-ptlt 85) (d/make-ptplan 91)) 0 nil) (blas (d/LtClose (d/make-ptlt 85)) 0 nil))))))
+(def- lt-graph-retirement ((m Mock)) -> int !actors
+  (put! m 'pt-lt-ws (map 102 33554432))
+  (put! m 'live-graphs '(77))
+  (ask m (list 'tape "lt-graph-retire" (list (gpu (d/SyncStream (d/make-ptstream 102)) 0 nil)
+                                         (gpu (d/DestroyStream (d/make-ptstream 102)) 0 nil))))
+  (let ((n (+ (finish m "lt-graph-retire" (p/pretrain-stream-free! m (d/make-ptstream 102)) "OK" 0)
+              (same "lt-graph-retire/occupancy" (map-keys (ask m (list 'get 'pt-lt-ws))) nil)
+              (same "lt-graph-retire/retained" (ask m (list 'get 'pt-lt-retired)) '(33554432)))))
+    (ask m (list 'tape "lt-graph-still-live" nil))
+    (p/pretrain-graph-freed! m)
+    (let ((a (same "lt-graph-still-live/retained" (ask m (list 'get 'pt-lt-retired)) '(33554432))))
+      (put! m 'live-graphs nil)
+      (ask m (list 'tape "lt-graph-freed" (list (gpu (d/DeviceFree 33554432) 701 nil))))
+      (p/pretrain-graph-freed! m)
+      (+ n a (same "lt-graph-freed/complete-tape" (ask m (list 'finish)) 0)
+         (same "lt-graph-freed/retained" (ask m (list 'get 'pt-lt-retired)) nil)
+         (teardown-case m "lt-graph-clean" "OK" 0 nil)))))
+;; A selected stream hands cuBLAS and later work to the default stream before it is destroyed. Capture and a
+;; failed drain leave it and its workspace alone and poison the session. Teardown also frees retired workspaces.
+(def- stream-free-cases ((m Mock)) -> int !actors
+  (let ((x (d/make-ptstream 102)))
+    (put! m 'classic-blas t)
+    (put! m 'stream x)
+    (put! m 'pt-lt-ws (map 102 33554432))
+    (put! m 'cap-seq 5)
+    (ask m (list 'tape "stream-free-capture" nil))
+    (let ((a (finish m "stream-free-capture" (p/pretrain-stream-free! m x) "ERR_CAPTURE" 900)))
+      (put! m 'cap-seq 0)
+      (ask m (list 'tape "stream-free-selected" (list (gpu (d/SyncStream x) 0 nil) (blas (d/BlasStream (stream)) 0 nil)
+                                                  (gpu (d/DeviceFree 33554432) 0 nil) (gpu (d/DestroyStream x) 0 nil))))
+      (let ((c (+ (finish m "stream-free-selected" (p/pretrain-stream-free! m x) "OK" 0)
+                  (same "stream-free-selected/default" (ask m (list 'get 'stream)) (stream)))))
+        (put! m 'pt-lt-retired '(67108864))
+        (put! m 'stream x)
+        (let ((e (+ (teardown-case m "teardown-retired" "OK" 0 (list (gpu (d/DeviceFree 67108864) 0 nil)))
+                    (same "teardown-retired/unlisted" (ask m (list 'get 'pt-lt-retired)) nil)
+                    (teardown-case m "teardown-retired/retry" "OK" 0 nil)
+                    (same "teardown-no-aux/stream-kept" (ask m (list 'get 'stream)) x))))
+          (put! m 'stream (stream))
+          (put! m 'classic-blas nil)
+          (+ a c e))))))
+
+;; STREAM_FREE reaps every retired workspace first, including after a harmless free error.
+(def- lt-retired-cleanup-cases ((m Mock)) -> int !actors
+  (put! m 'pt-lt-retired '(67108864 100663296))
+  (put! m 'pt-lt-ws (map 102 33554432))
+  (ask m (list 'tape "lt-retired-stream-free" (list (gpu (d/SyncStream (d/make-ptstream 102)) 0 nil)
+    (gpu (d/DeviceFree 67108864) 701 nil) (gpu (d/DeviceFree 100663296) 0 nil)
+    (gpu (d/DeviceFree 33554432) 0 nil) (gpu (d/DestroyStream (d/make-ptstream 102)) 0 nil))))
+  (let ((n (+ (finish m "lt-retired-stream-free" (p/pretrain-stream-free! m (d/make-ptstream 102)) "OK" 0)
+              (same "lt-retired-stream-free/unlisted" (ask m (list 'get 'pt-lt-retired)) nil))))
+    (+ n (teardown-case m "lt-retired-stream-free/retry" "OK" 0 nil))))
+
+;; Build all 256 plans via real dispatch. Failed prepares and no-algorithm replies preserve them all.
+(def- shape-tokens ((i int)) -> (list str)
+  (cons "none" (cons "32769" (cons "32778" (cons "32779" (cons (str i) '("5" "6" "1" "0" "0.25" "0.5" "0" "0")))))))
+(def- cache-fill ((m Mock) (i int)) -> int !actors
+  (if (> i 256) 0
+    (let* ((l (d/make-ptlt 85)) (p (d/make-ptplan (+ 1000 i))) (a (d/make-ptalgo 96)))
+      (+ (run-case m (cat "lt-cache-fill/" (str i)) "PT_LT_GEMM" (shape-tokens i) "OK" 0
+           (list (blas (d/LtPrepare l (lt-key i) (addr 1) (addr 10) 0 0 0 1048576 (stream) t)
+                   0 (list p (d/make-ptcandidate a 8192 0) nil))
+             (blas (d/LtBind l p 0 0) 0 nil)
+             (blas (d/LtMatmul l p (addr 10) (addr 1) (addr 11) (addr 11)
+               (d/float32 0.25) (d/float32 0.5) a 1048576 8192 (stream)) 0 nil)))
+         (cache-fill m (+ i 1))))))
+(def- plan-calls ((l d/PtLt) (p d/PtPlan)) -> (list Row)
+  (list (blas (d/LtBind l p 0 0) 0 nil)
+    (blas (d/LtMatmul l p (addr 10) (addr 1) (addr 11) (addr 11)
+      (d/float32 0.25) (d/float32 0.5) (d/make-ptalgo 96) 1048576 8192 (stream)) 0 nil)))
+(def- lt-cache-cases ((m Mock)) -> int !actors
+  (put! m 'pt-lt (d/make-ptlt 85))
+  (put! m 'pt-lt-ws (map 101 1048576))
+  (put! m 'pt-lt-clock 0)
+  (let* ((n (cache-fill m 1)) (before (ask m (list 'get 'pt-lt-entries))) (l (d/make-ptlt 85)) (p (d/make-ptplan 2000))
+         (prep (d/LtPrepare l (lt-key 257) (addr 1) (addr 10) 0 0 0 1048576 (stream) t))
+         (a (+ (run-case m "lt-cache-failed-prepare" "PT_LT_GEMM" (shape-tokens 257) "ERR_CUDA" 701 (list (blas prep 701 nil)))
+               (same "lt-cache-failed-prepare/preserved" (ask m (list 'get 'pt-lt-entries)) before)
+               (same "lt-cache-full" (len (map-keys before)) 256)
+               (run-case m "lt-no-algorithm" "PT_LT_GEMM" (shape-tokens 257) "ERR_UNSUPPORTED" 0
+                 (list (blas prep 0 (list p nil nil)) (blas (d/LtRelease l p) 0 nil)))
+               (same "lt-no-algorithm/preserved" (ask m (list 'get 'pt-lt-entries)) before)
+               (run-case m "lt-cache-prepare-then-evict" "PT_LT_GEMM" (shape-tokens 257) "OK" 0
+                 (append (list (blas prep 0 (list p (d/make-ptcandidate (d/make-ptalgo 96) 8192 0) nil))
+                           (blas (d/LtRelease l (d/make-ptplan 1001)) 701 nil)) (plan-calls l p)))))
+         (after (ask m (list 'get 'pt-lt-entries)))
+         (b (+ (same "lt-cache-evicted/size" (len (map-keys after)) 256)
+               (same "lt-cache-evicted/oldest" (has after (lt-key 1)) nil)
+               (same "lt-cache-evicted/second" (has after (lt-key 2)) t)
+               (run-case m "lt-cache-evicted/new-hit" "PT_LT_GEMM" (shape-tokens 257) "OK" 0 (plan-calls l p)))))
+    ;; This actor owns only simulated plans; clear its cache after verifying the release order.
+    (put! m 'pt-lt-entries (map))
+    (put! m 'pt-lt-ws (map))
+    (put! m 'pt-lt nil)
+    (+ n a b)))
+
+;; cuBLASLt operand alignment and epilogue presence/type/size/beta constraints fail before any call.
+(def- lt-invalid-cases ((m Mock)) -> int !actors
+  (let ((s0 (ask m (list 'get 'slots))))
+    (put! m 'mock nil)
+    (let ((n (+ (run-case m "lt-alignment" "PT_LT_GEMM"
+                   '("none" "32769+1" "32778" "32779" "4" "5" "6" "0" "0" "1" "0" "0" "0") "ERR_INVALID_ARG" 0 nil)
+                 (run-case m "lt-epilogue-extra-bias" "PT_LT_GEMM"
+                   '("none" "32769" "32778" "32779" "4" "5" "6" "0" "0" "1" "0" "32780" "0") "ERR_INVALID_ARG" 0 nil)
+                 (run-case m "lt-epilogue-extra-aux" "PT_LT_GEMM"
+                   '("none" "32769" "32778" "32779" "4" "5" "6" "0" "0" "1" "0" "0" "32780") "ERR_INVALID_ARG" 0 nil)
+                 (run-case m "lt-epilogue-missing-bias" "PT_LT_GEMM"
+                   '("bias" "32769" "32778" "32779" "4" "5" "6" "0" "0" "1" "0" "0" "0") "ERR_INVALID_ARG" 0 nil)
+                 (run-case m "lt-epilogue-missing-aux" "PT_LT_GEMM"
+                   '("gelu_aux" "32769" "32778" "32779" "4" "5" "6" "0" "0" "1" "0" "0" "0") "ERR_INVALID_ARG" 0 nil)
+                 (run-case m "lt-epilogue-beta" "PT_LT_GEMM"
+                   '("gelu" "32769" "32778" "32779" "4" "5" "6" "0" "0" "1" "1" "0" "0") "ERR_INVALID_ARG" 0 nil)
+                 (run-case m "lt-overlap" "PT_LT_GEMM"
+                   '("none" "32769" "32778" "32769" "4" "5" "6" "0" "0" "1" "0" "0" "0") "ERR_INVALID_ARG" 0 nil))))
+      (put-slots! m (put s0 32780 (s/make-view 32780 0 (addr 12) 31)))
+      (let ((a (run-case m "lt-aux-padded-bytes" "PT_LT_GEMM"
+                 '("gelu_aux" "32769" "32778" "32779" "4" "5" "6" "0" "0" "1" "0" "0" "32780") "ERR_INVALID_ARG" 0 nil)))
+        (put-slots! m s0) (+ n a)))))
+
+;; Exact-size operands are accepted with their own bias and aux pointers. One element less, a 128-byte
+;; address or an aliased output is refused before any driver call.
+(def- lt-epilogue-case ((name str)) -> (list any)
+  (list (cat "lt-" name) "PT_LT_GEMM" (list name "32769" "32778" "32779" "4" "5" "6" "0" "0" "1" "0" "32780" "32781")))
+(def- misaligned ((m Mock) (c (list any)) (specs (list any)) (ss any)) -> int !actors
+  (if (null specs) 0
+    (let ((h (car (car specs))))
+      (+ (place m c (cat (car c) "-misaligned/" (str h)) h (+ (s/view-address (get ss h)) 128) ss)
+         (misaligned m c (cdr specs) ss)))))
+(def- lt-storage ((m Mock) (name str) (ep int)) -> int !actors
+  (let* ((c (lt-epilogue-case name)) (specs (fixture-specs (car c))) (s0 (ask m (list 'get 'slots)))
+         (ss (apply-specs specs s0)) (l (d/make-ptlt 85)) (p (d/make-ptplan 91)) (a (d/make-ptalgo 96))
+         (rejected (+ (short-loop m c specs ss) (misaligned m c specs ss) (alias-writers m c (writer-handles (car c)) specs ss))))
+    (put-slots! m ss)
+    (let ((n (+ (run-case m (car c) (nth 1 c) (nth 2 c) "OK" 0
+                 (list (blas (d/LtOpen) 0 85) (gpu (d/DeviceAlloc 33554432) 0 1048576)
+                   (blas (d/LtPrepare l (list 4 5 6 0 0 6 5 5 0 ep 0 0) (addr 1) (addr 10) (addr 12) (addr 13) 8 1048576 (stream) t)
+                     0 (list p (d/make-ptcandidate a 0 0) t))
+                   (blas (d/LtBind l p (addr 12) (addr 13)) 0 nil)
+                   (blas (d/LtMatmul l p (addr 10) (addr 1) (addr 11) (addr 11)
+                     (d/float32 1.0) (d/float32 0.0) a 1048576 0 (stream)) 0 nil)))
+                (teardown-case m (cat (car c) "/clean") "OK" 0
+                  (list (blas (d/LtRelease l p) 0 nil) (gpu (d/DeviceFree 1048576) 0 nil) (blas (d/LtClose l) 0 nil))))))
+      (put-slots! m s0)
+      (+ rejected n))))
+(def- lt-storage-cases ((m Mock)) -> int !actors
+  (put! m 'mock nil)
+  (put! m 'deterministic t)
+  (+ (lt-storage m "gelu_aux_bias" 164) (lt-storage m "dgelu_bgrad" 208)))
+
+;; Failed captured launches and dw clears must invalidate capture before returning their original error.
+(def- capture-failure-cases ((m Mock)) -> int !actors
+  (put! m 'cap-seq 87)
+  (put! m 'capture-failed nil)
+  (let* ((c (golden "init" (g/oracle-cases)))
+         (a (+ (run-case m "capture-failed-launch" (nth 1 c) (nth 2 c) "ERR_CUDA" 701
+                 (list (gpu (car (nth 4 c)) 701 nil)))
+               (same "capture-failed-launch/recorded" (ask m (list 'get 'capture-failed)) t))))
+    (put! m 'capture-failed nil)
+    (let* ((c (golden "ln-atomic" (g/oracle-cases)))
+           (ts '("32770" "32769" "32771" "0" "32778" "0" "32779" "31" "17" "0.000125" "0"))
+           (b (+ (run-case m "capture-failed-memset" (nth 1 c) ts "ERR_CUDA" 701
+                   (list (gpu (d/MemsetAsync (addr 11) 0 17 4 (stream)) 701 nil)))
+                 (same "capture-failed-memset/recorded" (ask m (list 'get 'capture-failed)) t))))
+      (put! m 'cap-seq 0)
+      (put! m 'capture-failed nil)
+      (+ a b))))
+
+;; Boundary guards have otherwise valid storage, so removing a check cannot fall into an equivalent error.
+(def- guard-cases ((m Mock)) -> int !actors
+  (let ((s0 (ask m (list 'get 'slots))) (groups (ask m (list 'get 'groups))))
+    (put! m 'capture-stuck t)
+    (let ((a (run-case m "stuck-capture-refusal" "PT_RESOURCES" nil "ERR_CAPTURE" 900 nil)))
+      (put! m 'capture-stuck nil)
+      (put! m 'groups (map 0 (p/make-ptlane (d/make-ptgroup 301) t t)))
+      (let ((b (+ (run-case m "aborted-group" "PT_AR_RANGE" '("0" "32770" "1" "sum" "0") "ERR_DIST_GROUP_ABORTED" 0 nil)
+                  (run-case m "init-gcols" "PT_INIT" '("32769" "1" "7" "7" "0" "5" "11" "1" "1" "0") "ERR_PARSE" 0 nil)
+                  (run-case m "rope-cols-eight" "PT_ROPE_GQA_FWD"
+                    '("32770" "32769" "32777" "32771" "32772" "32773" "7" "3" "4" "2" "10") "ERR_PARSE" 0 nil)
+                  (run-case m "rope-backward-alignment" "PT_ROPE_GQA_BWD"
+                    '("32778+1" "32779" "32780" "32769" "32777" "32770" "7" "3" "4" "2" "16") "ERR_INVALID_ARG" 0 nil)
+                  (run-case m "lazy-history-alignment" "PT_EMB_LAZY_CATCHUP"
+                    '("32769" "32779" "32780" "32770" "32776" "32788" "32789" "32790" "32777" "32778+1"
+                      "5" "8" "9" "0.5" "0.75" "0.125" "8") "ERR_INVALID_ARG" 0 nil))))
+        (put! m 'optim-pending (map 32777 t))
+        (put-slots! m (put s0 32777 (s/make-view 32777 0 (+ (addr 9) 4) 64)))
+        (let ((c (run-case m "norm-export-alignment" "PT_NORM_EXPORT" '("32777" "32774") "ERR_INVALID_ARG" 0 nil)))
+          (put-slots! m (put (put s0 32769 (s/make-view 32769 0 1099511627776 1074790400))
+                                 32778 (s/make-view 32778 0 2199023255552 1074790400)))
+          (let ((d (run-case m "rope-table-size" "PT_ROPE_TABLE" '("32769" "32778" "1048576" "1025" "10000")
+                     "ERR_INVALID_ARG" 0 nil)))
+            (put-slots! m s0)
+            (put! m 'groups groups)
+            (+ a b c d)))))))
+
+;; Twenty living workspaces fit; the twenty-first is rejected before allocation.
+(def- workspace-fill ((m Mock) (i int)) -> int !actors
+  (if (> i 21) 0
+    (let ((name (cat "lt-workspace-cap/" (str i))))
+      (put! m 'stream (d/make-ptstream (+ 500 i)))
+      (+ (run-case m name "PT_LT_GEMM" (lt-tokens) (if (= i 21) "ERR_CUDA" "OK") 0
+           (if (= i 21) nil (append (list (gpu (d/DeviceAlloc 33554432) 0 (* i 33554432)))
+             (lt-call-rows (d/make-ptstream (+ 500 i)) (* i 33554432)))))
+         (workspace-fill m (+ i 1))))))
+;; Seed a real cached plan, then fill living workspaces without freeing any stream.
+(def- lt-workspace-limit-case ((w World)) -> int (!actors !try)
+  (let ((m (make-mock (spawn serve (list w)))))
+    (put! m 'mock nil)
+    (put! m 'deterministic t)
+    (put! m 'pt-lt (d/make-ptlt 85))
+    (put! m 'pt-lt-ws (map 101 1048576))
+    (let ((a (run-case m "lt-workspace-cap/seed" "PT_LT_GEMM" (lt-tokens) "OK" 0
+               (append (list (blas (d/LtPrepare (d/make-ptlt 85) (lt-key 4) (addr 1) (addr 10) 0 0 0 1048576 (stream) t)
+                 0 (list (d/make-ptplan 91) (d/make-ptcandidate (d/make-ptalgo 96) 8192 0) nil)))
+                 (lt-call-rows (stream) 1048576)))))
+      (put! m 'pt-lt-ws (map))
+      (let ((b (+ (workspace-fill m 1)
+                  (same "lt-workspace-cap/occupancy" (len (map-keys (ask m (list 'get 'pt-lt-ws)))) 20)
+                  (ask m (list 'count)))))
+        (ask m (list 'stop)) (+ a b)))))
+
+;; Exercise the hot-entry window, minimum count, and deterministic guard through real dispatch.
+(def- lt-hot-case ((w World) (name str) (gap int) (minimum int) (det bool) (tune bool)) -> int (!actors !try)
+  (let* ((m (make-mock (spawn serve (list w)))) (lt (d/make-ptlt 85)) (plan (d/make-ptplan 91))
+         (candidate (d/make-ptcandidate (d/make-ptalgo 96) 8192 0))
+         (calls (lt-call-rows (stream) 1048576))
+         (hot (list (blas (d/LtBind lt plan 0 0) 0 nil)
+                    (blas (d/LtTuneHot lt plan (addr 1) (addr 10) 0 0 1048576 (stream)) 0 candidate))))
+    (put! m 'mock nil)
+    (put! m 'lt-min-hits minimum)
+    (put! m 'pt-lt lt)
+    (put! m 'pt-lt-ws (map 101 1048576))
+    (let ((a (run-case m (cat name "/seed") "PT_LT_GEMM" (lt-tokens) "OK" 0
+               (append (list (blas (d/LtPrepare lt (lt-key 4) (addr 1) (addr 10) 0 0 0 1048576 (stream) t)
+                 0 (list plan candidate nil))) calls))))
+      (put! m 'pt-lt-clock gap)
+      (put! m 'deterministic det)
+      (let ((b (+ (run-case m name "PT_LT_GEMM" (lt-tokens) "OK" 0 (append (if tune hot nil) calls))
+                  (if (or det tune) 0 (run-case m (cat name "/threshold") "PT_LT_GEMM" (lt-tokens) "OK" 0 (append hot calls)))
+                  (ask m (list 'count)))))
+        (ask m (list 'stop)) (+ a b)))))
+
+;; Sixteen eager histories, mh-1 pushes, and one history/state pair per captured graph.
+(def- history-fill ((m Mock) (i int)) -> int !actors
+  (if (> i 17) 0
+    (let* ((h (+ 33000 i)) (name (cat "hist-table-limit/" (str i)))
+           (ts (list "32777" (str h) "0.25" "0.5" "8")))
+      (put! m 'slots (put (ask m (list 'get 'slots)) h (s/make-view h 0 (addr 10) 32)))
+      (+ (run-case m name "PT_EMB_HIST_PUSH" ts (if (= i 17) "ERR_OOM" "OK") 0
+           (if (= i 17) nil (launch-rows '("L alien_pt_emb_hist_push 1 1 1 32 1 1 0 0000a00000000080 0000b00000000080 0000603f 08000000"))))
+         (history-fill m (+ i 1))))))
+(def- history-limit-cases ((m Mock)) -> int !actors
+  (put! m 'mock t)
+  (put! m 'pt-history (map))
+  (let* ((s0 (ask m (list 'get 'slots))) (n (history-fill m 1)))
+    (put! m 'pt-history (map))
+    (put-slots! m s0)
+    (let ((a (+ (run-case m "hist-cap-first" "PT_EMB_HIST_PUSH" '("32777" "32778" "0" "0" "2") "OK" 0
+                  (launch-rows '("L alien_pt_emb_hist_push 1 1 1 32 1 1 0 0000a00000000080 0000b00000000080 0000803f 02000000")))
+                (run-case m "hist-cap-overflow" "PT_EMB_HIST_PUSH" '("32777" "32778" "0" "0" "2") "ERR_INVALID_ARG" 0 nil))))
+      (put! m 'cap-seq 77)
+      (let ((b (+ (run-case m "hist-graph-first" "PT_EMB_HIST_PUSH" '("32777" "32778" "0" "0" "8") "OK" 0
+                    (launch-rows '("L alien_pt_emb_hist_push 1 1 1 32 1 1 0 0000a00000000080 0000b00000000080 0000803f 08000000")))
+                  (run-case m "hist-graph-conflict" "PT_EMB_HIST_PUSH" '("32779" "32778" "0" "0" "8") "ERR_INVALID_ARG" 0 nil))))
+        (put! m 'cap-seq 0)
+        ;; One eager and one captured push: six replays fill seven of eight entries, a seventh is refused.
+        (ask m (list 'tape "hist-replay-limit" nil))
+        (+ n a b (finish m "hist-replay-last" (emb/hist-replay! m 77 6 nil) "OK" 0)
+           (finish m "hist-replay-overflow" (emb/hist-replay! m 77 7 nil) "ERR_INVALID_ARG" 0))))))
+(def- blocking-cases ((m Mock)) -> int (!actors !try)
+  (put! m 'mock t)
+  (put! m 'classic-blas nil)
+  (let* ((w (new-world))
+         (a (+ (unset-stream-case w (stream)) (unset-stream-case w nil) (ready-unset-case w)
+               (drain-poison-case w) (lt-transpose-case w)
+               (lt-hot-case w "lt-hot-deterministic" 1 2 t nil)
+               (lt-workspace-limit-case w) (lt-hot-case w "lt-hot-window/32" 32 2 nil t)
+               (lt-hot-case w "lt-hot-window/33" 33 2 nil nil)
+               (lt-hot-case w "lt-hot-min-count" 1 3 nil nil)
+               (join-error-case w nil 701) (join-error-case w t 701) (join-error-case w nil 700)
+               (failed-load-cases m) (run-case m "r2-prepare" "PT_PREPARE" nil "OK" 0 (warm-rows 0))
+               (storage-loop m (storage-names)) (capture-failure-cases m) (guard-cases m)
+               (secondary-cases m) (history-limit-cases m)
+               (graph-scratch-cases m) (lt-invalid-cases m) (lt-storage-cases m) (lt-lifecycle-cases m)
+               (lt-graph-retirement m) (lt-retired-cleanup-cases m) (stream-free-cases m) (lt-cache-cases m))))
+    (+ a (same "number-leading-whitespace" (wire/finite-float " \t\n0.25") 0.25)
+       (same "number-trailing-whitespace" (wire/finite-float "0.25 ") nil)
+       (same "number-only-whitespace" (wire/finite-float " ") nil)
+       ;; C parses integers without strtol, so there leading whitespace stays an error.
+       (same "integer-leading-whitespace" (wire/parse-i64 " 7") nil))))
+
+(def- main-checks () -> int (!actors !try)
+  (let* ((w (new-world)) (m (make-mock (spawn serve (list w))))
+         (n (+ (same "dispatcher/C-arity-table" (p/pretrain-verbs) (g/oracle-verbs))
+               (capture-cases m) (arities m (g/oracle-verbs))
+               (run-case m "prepare" "PT_PREPARE" nil "OK" 0 (warm-rows 0))
+               (run-case m "prepare-idempotent" "PT_PREPARE" nil "OK" 0 nil)
+               (oracle-loop m (g/oracle-cases)) (graph-norm-cases m)
+               (value-case m "history-steps-after-flush" "PT_EMB_HIST_STEPS" '("32778") "0")
+               (history-cases m) (scratch-cases m) (recoverable-cases m) (stream-cases m) (transport-cases m) (lt-cases m)
+               (lt-tune-cases m) (sync-cases m) (blocking-cases m)))
+         (c (ask m (list 'count))))
+    (ask m (list 'stop))
+    (+ n c (fatal-cases w (poisoned-set)))))
+(def xa-cli-main () -> i64 (!io !actors !try)
+  (print (cat "[PASS] CUDA pretrain: " (str (main-checks)) " checks"))
+  0)
