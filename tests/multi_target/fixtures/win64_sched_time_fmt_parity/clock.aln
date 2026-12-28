@@ -1,0 +1,53 @@
+;;; UTC arithmetic, drift ceilings and deterministic monotonic counter extension.
+(import os.time :as tm)
+(import os.hal_types :as ht)
+(import result :as res)
+(import w :as w)
+;; Clock transducer callbacks are inert data; no hardware is accessed by these tests.
+(def- source ((kind i64) (freq i64)) -> ht/ClockSource
+  (ht/make-clocksource kind freq 24 7 nil nil 0 100
+    (lambda () -> ht/DrvState (ht/make-drvstate 0 (vec) ""))
+    (lambda ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+      (ht/drv-continue st nil))))
+;; Refusal assertions inspect the actual error, not a bare Ok/Err tag.
+(def- mono-error ((r (res/Result tm/MonoClock str))) -> str
+  (match r ((res/Err e) e) ((res/Ok v) (cat "accepted " (str (tm/monoclock-mono-us v))))))
+
+;; Every check prints the actual computed value before the completion marker.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((host (w/must (tm/time-mono-init (source 5 1000000) 1000 0 0 0 0)))
+         (hardware (w/must (tm/time-mono-init (source 3 1000000) 1000 0 0 0 16777200)))
+         (wrapped (w/must (tm/time-mono-extend-counter hardware 16))))
+    (w/finish (cat
+    (w/check "UTC 1970-1-1" (tm/time-gregorian-to-unix-ms 1970 1 1 0 0 0) 0)
+    (w/check "UTC 2000-2-29" (tm/time-gregorian-to-unix-ms 2000 2 29 12 34 56) 951827696000)
+    (w/check "UTC 2099-12-31" (tm/time-gregorian-to-unix-ms 2099 12 31 23 59 59) 4102444799000)
+    (w/check "UTC 2024-2-29" (tm/time-gregorian-to-unix-ms 2024 2 29 0 0 0) 1709164800000)
+    (w/check "UTC year refused" (tm/time-gregorian-to-unix-ms 2100 1 1 0 0 0) -1)
+    (w/check "UTC month refused" (tm/time-gregorian-to-unix-ms 2000 13 1 0 0 0) -1)
+    (w/check "UTC day refused" (tm/time-gregorian-to-unix-ms 2000 2 30 0 0 0) -1)
+    (w/check "UTC hour refused" (tm/time-gregorian-to-unix-ms 2000 1 1 24 0 0) -1)
+    (w/check "UTC minute refused" (tm/time-gregorian-to-unix-ms 2000 1 1 0 60 0) -1)
+    (w/check "UTC second refused" (tm/time-gregorian-to-unix-ms 2000 1 1 0 0 60) -1)
+    (w/check "ppm 0" (tm/time-ppm-hi 0) 0)
+    (w/check "ppm 1" (tm/time-ppm-hi 1) 2)
+    (w/check "ppm 100" (tm/time-ppm-hi 100) 101)
+    (w/check "ppm 998" (tm/time-ppm-hi 998) 999)
+    (w/check "ppm 999" (tm/time-ppm-hi 999) 1000)
+    (w/check "ppm 1000" (tm/time-ppm-hi 1000) -1)
+    (w/check "ppm -1" (tm/time-ppm-hi -1) -1)
+    (w/check "coarse 0" (tm/time-mono-coarse-us 0) 0)
+    (w/check "coarse 999" (tm/time-mono-coarse-us 999) 0)
+    (w/check "coarse 1000" (tm/time-mono-coarse-us 1000) 1000)
+    (w/check "coarse 1001" (tm/time-mono-coarse-us 1001) 1000)
+    (w/check "coarse 4503599627370495" (tm/time-mono-coarse-us 4503599627370495) 4503599627370000)
+    (w/check "mono initialized" (list (tm/monoclock-mono-us host) (tm/monoclock-err-us host) (tm/monoclock-qualified host)) (list 1000 7 nil))
+    (w/check "mono advance" (tm/monoclock-mono-us (w/must (tm/time-mono-advance host 1001))) 1001)
+    (w/check "mono upper N" (tm/monoclock-mono-us (w/must (tm/time-mono-advance host 4503599627370495))) 4503599627370495)
+    (w/check "mono upper N+1 refused" (mono-error (tm/time-mono-advance host 4503599627370496)) "ERR_LIMIT")
+    (w/check "mono rollback refused" (mono-error (tm/time-mono-advance host 999)) "ERR_ROLLBACK")
+    (w/check "mono wrong source refused" (mono-error (tm/time-mono-advance hardware 1001)) "ERR_STATE")
+    (w/check "counter wrap" (list (tm/monoclock-mono-us wrapped) (tm/monoclock-last-raw wrapped) (tm/monoclock-rem-ticks wrapped)) (list 1032 16 0))
+    (w/check "counter raw N+1 refused" (mono-error (tm/time-mono-extend-counter hardware 16777216)) "ERR_ARG")
+    (w/check "counter host refused" (mono-error (tm/time-mono-extend-counter host 1001)) "ERR_STATE")
+    ))))

@@ -1,0 +1,74 @@
+;;; Pure scheduling, batch grammar, capacity and pass-through values.
+(import audio_rt.sched :as sc)
+(import audio_rt.ir :as ir)
+(import audio_rt.eval :as ev)
+(import w :as w)
+;; A valid single-parameter pass-through kernel isolates scheduling from DSP math.
+(def- program ((ps sc/ParamSpec)) -> sc/Program
+  (let ((k (ir/make-kernel "parity_sched" 4 1 1 (list 48000) 4 4 4 nil 1000000
+             (list (ir/make-region "param" (ir/EF64) 1 16 (ir/KParam) "")) nil)))
+    (sc/program-build k 0 (list ps) nil nil nil nil (list (sc/WireIn 0)) nil nil nil)))
+;; Repeated valid single events; target is the only changed rule in target-negative frames.
+(def- events ((n i64) (target i64)) -> (list sc/Event)
+  (if (fx= n 0) nil (cons (sc/make-event 1 0 target 0 0 0.5) (events (fx- n 1) target))))
+;; Four legal batches exactly fill the 16-slot ring.
+(def- fill-ring ((p sc/Program) (st sc/SchedState) (n i64)) -> sc/SchedState
+  (if (fx= n 0) st
+    (let ((r (sc/sched-ring-push-n p st (events 4 0))))
+      (if (fx= (car r) 0) (fill-ring p (cdr r) (fx- n 1)) (error "setup: ring push refused")))))
+
+;; Whole output lanes carry actual IEEE bits, including negative finite values.
+(def- bits ((xs (list f64))) -> (list int)
+  (if (null xs) nil (cons (f64->bits (car xs)) (bits (cdr xs)))))
+
+;; Read actual status, position, ring consumer and parameter IEEE bits after timed events.
+(def- timed-state ((out sc/SchedOut)) -> (list int)
+  (let* ((st (sc/schedout-state out)) (v (ev/slab-get (sc/schedstate-slab st) "param")))
+    (if (null v) (error "setup: missing parameter")
+      (match (at v 0)
+        ((ev/VF x) (list (sc/schedout-status out) (sc/schedstate-pos st) (sc/schedstate-cons st) (f64->bits x)))
+        (_ (error "setup: wrong parameter type"))))))
+
+;; Every check prints the actual computed value before the completion marker.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((ps (sc/make-paramspec 0 "gain" "param" 0 -1.0 1.0 0.25 nil 0.0))
+         (p (program ps)) (empty (sc/sched-empty p))
+         (init (sc/sched-init p empty 48000)) (st (cdr init))
+         (full (fill-ring p st 4))
+         (input (list (list 0.25 -0.5 0.0 1.0 0.75)))
+         (output (sc/sched-process p st input 4))
+         (rejected (sc/sched-process p st input 5))
+         (queued (sc/sched-ring-push-n p st
+                   (list (sc/make-event 1 0 0 1 0 0.5) (sc/make-event 1 0 0 4 0 -0.25))))
+         (first (sc/sched-process p (cdr queued) input 3))
+         (boundary (sc/sched-process p (sc/schedout-state first) input 1))
+         (next-call (sc/sched-process p (sc/schedout-state boundary) input 1)))
+    (w/finish (cat
+    (w/check "clamp -4.0" (f64->bits (sc/clamp-param ps -4.0)) 13830554455654793216)
+    (w/check "clamp -0.25" (f64->bits (sc/clamp-param ps -0.25)) 13821547256400052224)
+    (w/check "clamp 0.0" (f64->bits (sc/clamp-param ps 0.0)) 0)
+    (w/check "clamp 0.5" (f64->bits (sc/clamp-param ps 0.5)) 4602678819172646912)
+    (w/check "clamp 4.0" (f64->bits (sc/clamp-param ps 4.0)) 4607182418800017408)
+    (w/check "program validation" (sc/program-violations p) nil)
+    (w/check "init status" (car init) 0)
+    (w/check "init wrong rate refused" (let ((r (sc/sched-init p empty 48001))) (list (car r) (equal (cdr r) empty))) (list -2 t))
+    (w/check "batch N=4" (sc/validate-batch p (events 4 0)) t)
+    (w/check "batch N+1=5 refused" (sc/validate-batch p (events 5 0)) nil)
+    (w/check "batch empty refused" (sc/validate-batch p nil) nil)
+    (w/check "batch target refused" (sc/validate-batch p (events 1 1)) nil)
+    (w/check "batch standalone group refused" (sc/validate-batch p (list (sc/make-event 1 0 0 0 1 0.5))) nil)
+    (w/check "batch orphan member refused" (sc/validate-batch p (list (sc/make-event 1 2 0 0 0 0.5))) nil)
+    (w/check "group valid" (sc/validate-batch p (list (sc/make-event 2 1 0 7 2 0.0) (sc/make-event 1 2 0 7 0 0.5))) t)
+    (w/check "group timestamp refused" (sc/validate-batch p (list (sc/make-event 2 1 0 7 2 0.0) (sc/make-event 1 2 0 8 0 0.5))) nil)
+    (w/check "ring N=16" (list (sc/schedstate-prod full) (sc/schedstate-cons full)) (list 16 0))
+    (w/check "ring N+1=17 refused" (let ((r (sc/sched-ring-push-n p full (events 1 0)))) (list (car r) (equal (cdr r) full))) (list -3 t))
+    (w/check "ring malformed refused" (let ((r (sc/sched-ring-push-n p st (events 1 1)))) (list (car r) (equal (cdr r) st))) (list -4 t))
+    (w/check "process frames N=4" (list (sc/schedout-status output) (sc/sched-position (sc/schedout-state output))) (list 0 (cons 0 4)))
+    (w/check "process actual output bits" (bits (car (sc/schedout-outs output))) (list 4598175219545276416 13826050856027422720 0 4607182418800017408))
+    (w/check "process frames N+1=5 refused" (list (sc/schedout-status rejected) (sc/schedstate-pos (sc/schedout-state rejected)) (at (sc/schedstate-stats (sc/schedout-state rejected)) 0)) (list -2 0 1))
+    (w/check "process uninitialized refused" (sc/schedout-status (sc/sched-process p empty input 4)) -1)
+    (w/check "timed push status" (car queued) 0)
+    (w/check "timed first" (timed-state first) (list 0 3 1 4602678819172646912))
+    (w/check "timed exclusive boundary" (timed-state boundary) (list 0 4 1 4602678819172646912))
+    (w/check "timed inclusive next call" (timed-state next-call) (list 0 5 2 13821547256400052224))
+    ))))
