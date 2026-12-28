@@ -1,0 +1,57 @@
+;;; Sub-byte grayscale decode and malformed-filter cases.
+
+(module png.subbyte_mods.gray
+  (export test-subbyte-gray-fast-matrix)
+  (import result :as res)
+  (import deflate :as z)
+  (import png_geom :as pg)
+  (import png_filter :as pf)
+  (import image :as img)
+  (import png :as png)
+  (import png.common :only (err-eq? mk-chunk mk-ihdr png-sig))
+  (import png.subbyte_mods.scanlines :only (mk-sb-scanlines))
+
+  ;; Verifies one sub-byte grayscale PNG (bd in {1,2,4}, width w) via full decode, u8-vec, and str paths.
+  (def- check-sb-gray-case ((w i64) (bd i64)) -> bool
+    (let* ((h 11)
+           (scale (cond ((fx= bd 4) 17) ((fx= bd 2) 85) (t 255)))
+           (pr (mk-sb-scanlines w h bd (fxshl 1 bd) scale 0 (u8-vec-make 0 0)
+                                (strbuf-new (fx* h (fx+ 1 (pg/raw-row-bytes w 0 bd)))) (u8-vec-make (fx* w h) 0)))
+           (raw-s (car pr))
+           (want (cdr pr))
+           (raw-v (u8-vec-copy-str (u8-vec-make (len raw-s) 0) 0 raw-s))
+           (emp (u8-vec-make 0 0))
+           (sp (pf/make-pngspec w h bd 0 0 1 8 'gray emp 0 nil emp 0 0 0))
+           (png-b (cat (png-sig)
+                       (cat (mk-chunk "IHDR" (mk-ihdr w h bd 0 0))
+                            (cat (mk-chunk "IDAT" (z/zlib-compress-level raw-s 1)) (mk-chunk "IEND" "")))))
+           (tot (fx* w h))
+           (ok-dec (match (png/png-decode-image png-b)
+                     ((res/Ok im) (and (fx= (img/image-width im) w) (fx= (img/image-height im) h)
+                                       (u8-vec-eq-range (img/image-bytes im) 0 want 0 tot)))
+                     ((res/Err _) nil)))
+           (ok-u8 (match (pf/png-decode-pixels-u8 sp raw-v (len raw-s))
+                    ((res/Ok sto) (u8-vec-eq-range (vec-ref sto 0) 0 want 0 tot))
+                    ((res/Err _) nil)))
+           (ok-str (match (pf/png-decode-pixels-str sp raw-s)
+                     ((res/Ok sto) (u8-vec-eq-range (vec-ref sto 0) 0 want 0 tot))
+                     ((res/Err _) nil))))
+      (and ok-dec ok-u8 ok-str)))
+
+  ;; Runs check-sb-gray-case across a list of non-aligned and SIMD-boundary widths.
+  (def- check-sb-gray-widths ((ws (list i64)) (bd i64)) -> bool
+    (cond
+      ((null ws) t)
+      ((not (check-sb-gray-case (car ws) bd)) nil)
+      (t (check-sb-gray-widths (cdr ws) bd))))
+
+  ;; Tests sub-byte grayscale (bd=1,2,4) across odd widths w=1..33, all 5 filters, padding bits, and malformed filter.
+  (def test-subbyte-gray-fast-matrix () -> bool
+    (let* ((ws (list 1 2 3 5 7 9 13 17 32 33))
+           (bad-raw (u8-vec-set (u8-vec-make 6 0) 3 5))
+           (emp (u8-vec-make 0 0))
+           (sp-bad (pf/make-pngspec 9 2 1 0 0 1 8 'gray emp 0 nil emp 0 0 0)))
+      (and (check-sb-gray-widths ws 1)
+           (check-sb-gray-widths ws 2)
+           (check-sb-gray-widths ws 4)
+           (err-eq? (pf/png-decode-pixels-u8 sp-bad bad-raw 6) "png: invalid scanline filter type")))))

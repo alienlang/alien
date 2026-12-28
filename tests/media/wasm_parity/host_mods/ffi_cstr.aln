@@ -1,0 +1,57 @@
+;;; Wasm32 C string boundary checks on host engines.
+
+(module wasm_parity.host_mods.ffi_cstr
+  (export run-ffi-cstr-oob-check)
+  (import sh :as sh)
+  (import wasm_parity.transport :only (build-wasm any-engine-ok? run-on-engines finish-check))
+
+  ;; JS harness verifying Wasm32 ffi-read-cstr OOB bounds at top - 1 (non-NUL returns -2, NUL returns 0, valid returns len).
+  (def- ffi-cstr-oob-js-src () -> str
+    (cat
+      "const fs = require('fs');\n"
+      "const bytes = fs.readFileSync(process.argv[2]);\n"
+      "(async () => {\n"
+      "  const mod = await WebAssembly.compile(bytes);\n"
+      "  const inst = await WebAssembly.instantiate(mod, {});\n"
+      "  const ex = inst.exports;\n"
+      "  const mem = ex.memory;\n"
+      "  const p = ex.alien_wasm_alloc(8);\n"
+      "  const u8 = new Uint8Array(mem.buffer);\n"
+      "  u8[p] = 0x6f; u8[p + 1] = 0x6b; u8[p + 2] = 0;\n"
+      "  if (Number(ex.probe_cstr(p)) !== 2) { console.error('valid cstr failed'); process.exit(1); }\n"
+      "  const top = mem.buffer.byteLength;\n"
+      "  const saved = new Uint8Array(mem.buffer)[top - 1];\n"
+      "  new Uint8Array(mem.buffer)[top - 1] = 0x41;\n"
+      "  const rNonNul = Number(ex.probe_cstr(top - 1));\n"
+      "  if (rNonNul !== -2) { console.error('expected ffi-read-cstr non-NUL top-1 => -2, got:', rNonNul); process.exit(1); }\n"
+      "  new Uint8Array(mem.buffer)[top - 1] = 0;\n"
+      "  const rNul = Number(ex.probe_cstr(top - 1));\n"
+      "  new Uint8Array(mem.buffer)[top - 1] = saved;\n"
+      "  if (rNul !== 0) { console.error('expected ffi-read-cstr NUL top-1 => 0, got:', rNul); process.exit(1); }\n"
+      "  ex.alien_wasm_free(p, 8);\n"
+      "})().catch(e => { console.error(e); process.exit(1); });\n"))
+
+  ;; Builds and runs dedicated Wasm32 ffi-read-cstr OOB test at top - 1 on Node & Bun.
+  (def run-ffi-cstr-oob-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (sh/path-join tmp "ffi_cstr_oob.aln"))
+           (_ (write-file src
+                (cat "(def probe-cstr ((p int)) -> i64 (!ffi) (len (ffi-read-cstr p 64)))\n"
+                     "(export-c \"probe_cstr\" probe-cstr ((p c-ptr)) -> i64 :on-error -2)\n"
+                     "(def main () -> i64 0)\n")))
+           (js (sh/path-join tmp "run_ffi_cstr_oob.js"))
+           (_ (write-file js (ffi-cstr-oob-js-src)))
+           (w-simd (sh/path-join tmp "ffi_cstr_oob_simd.wasm"))
+           (w-nosimd (sh/path-join tmp "ffi_cstr_oob_nosimd.wasm"))
+           (b1 (build-wasm alien "wasm32-web" src w-simd (list "-O2" "--wasm-strip" "--strict-types" "--caps" "ffi")))
+           (b2 (build-wasm alien "wasm32-web" src w-nosimd
+                           (list "-O2" "--wasm-strip" "--wasm-no-simd" "--strict-types" "--caps" "ffi"))))
+      (cond
+        ((or (not (= (at b1 0) 0)) (not (= (at b2 0) 0)))
+         (progn (print (cat "[FAIL] ffi-read-cstr OOB build failed: " (at b1 2) (at b2 2))) 1))
+        ((not (any-engine-ok? node-st bun-st))
+         (progn (print "[SKIP] ffi-read-cstr OOB runtime check: no node/bun runtime found") 0))
+        (t
+         (finish-check
+           (+ (run-on-engines node-st bun-st (list js w-simd) "ffi-read-cstr OOB " " simd" t)
+              (run-on-engines node-st bun-st (list js w-nosimd) "ffi-read-cstr OOB " " nosimd" t))
+           "[PASS] Wasm32 ffi-read-cstr OOB check: non-NUL at top-1 => -2, NUL at top-1 => 0"))))))

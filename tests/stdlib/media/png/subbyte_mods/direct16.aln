@@ -1,0 +1,83 @@
+;;; Direct 16-bit PNG decode across color types and all scanline filters.
+
+(module png.subbyte_mods.direct16
+  (export test-direct16-all-filters-matrix)
+  (import result :as res)
+  (import deflate :as z)
+  (import png_filter :as pf)
+  (import image :as img)
+  (import png :as png)
+  (import png.common :only (err-eq? mk-chunk mk-ihdr png-sig))
+  (import png.subbyte_mods.scanlines :only (push-filtered-row))
+
+  ;; Fills a non-symmetric 16-bit big-endian raster (hi != lo) for exact 16-bit filter/endianness verification.
+  (def- fill-be16-row ((w i64) (ch i64) (y i64) (i i64) (n i64) (dst !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      dst
+      (let ((hi (fxand (fx+ (fx* i 19) (fx* y 41)) 255))
+            (lo (fxand (fx+ (fx* i 73) (fx+ (fx* y 13) 97)) 255)))
+        (fill-be16-row w ch y (fx+ i 2) n (u8-vec-set (u8-vec-set dst i hi) (fx+ i 1) lo)))))
+
+  ;; Generates filtered 16-bit scanlines across all 5 filters + None/Up->Avg/Paeth transitions and expected raster.
+  (def- mk-16bit-scanlines ((w i64) (h i64) (ch i64) (y i64) (prev u8-vec) (sb !strbuf)
+                            (exp !u8-vec)) -> (pair str u8-vec)
+    (if (fx>= y h)
+      (cons (strbuf-to-str sb) exp)
+      (let* ((bpp (fxshl ch 1))
+             (rb (fx* w bpp))
+             ;; Explicitly tests None->Paeth, Up->Avg, Up->Paeth, Sub->Up->Paeth, None->Up->None->Avg!
+             (ft (vec-ref #(0 4 2 3 2 4 1 2 4 0 2 0 3) (fxmod y 13)))
+             (cur (fill-be16-row w ch y 0 rb (u8-vec-make rb 0)))
+             ((e1 !u8-vec) (u8-vec-copy exp (fx* y rb) cur 0 rb))
+             ((sb1 !strbuf) (push-filtered-row cur prev (fx> y 0) rb bpp ft 0 (strbuf-push-byte! sb ft))))
+        (mk-16bit-scanlines w h ch (fx+ y 1) cur sb1 e1))))
+
+  ;; Verifies one 16-bit PNG (ct in {0,2,4,6}, width w) across full decode, u8-vec, and str paths.
+  (def- check-16bit-case ((w i64) (ct i64)) -> bool
+    (let* ((h 13)
+           (ch (cond ((fx= ct 0) 1) ((fx= ct 2) 3) ((fx= ct 4) 2) (t 4)))
+           (cs (cond ((fx= ct 0) 'gray) ((fx= ct 2) 'rgb) ((fx= ct 4) 'gray-alpha) (t 'rgba)))
+           (rb (fx* w (fxshl ch 1)))
+           (tot (fx* h rb))
+           (pr (mk-16bit-scanlines w h ch 0 (u8-vec-make 0 0) (strbuf-new (fx* h (fx+ rb 1))) (u8-vec-make tot 0)))
+           (raw-s (car pr))
+           (want (cdr pr))
+           (raw-v (u8-vec-copy-str (u8-vec-make (len raw-s) 0) 0 raw-s))
+           (emp (u8-vec-make 0 0))
+           (sp (pf/make-pngspec w h 16 ct 0 ch 16 cs emp 0 nil emp 0 0 0))
+           (png-b (cat (png-sig)
+                       (cat (mk-chunk "IHDR" (mk-ihdr w h 16 ct 0))
+                            (cat (mk-chunk "IDAT" (z/zlib-compress-level raw-s 1)) (mk-chunk "IEND" "")))))
+           (ok-dec (match (png/png-decode-image png-b)
+                     ((res/Ok im) (and (fx= (img/image-depth im) 16)
+                                       (u8-vec-eq-range (img/image-bytes im) 0 want 0 tot)))
+                     ((res/Err _) nil)))
+           (ok-u8 (match (pf/png-decode-pixels-u8 sp raw-v (len raw-s))
+                    ((res/Ok sto) (u8-vec-eq-range (vec-ref sto 0) 0 want 0 tot))
+                    ((res/Err _) nil)))
+           (ok-str (match (pf/png-decode-pixels-str sp raw-s)
+                     ((res/Ok sto) (u8-vec-eq-range (vec-ref sto 0) 0 want 0 tot))
+                     ((res/Err _) nil))))
+      (and ok-dec ok-u8 ok-str)))
+
+  ;; Runs check-16bit-case across a list of odd and SIMD-boundary widths.
+  (def- check-16bit-widths ((ws (list i64)) (ct i64)) -> bool
+    (cond
+      ((null ws) t)
+      ((not (check-16bit-case (car ws) ct)) nil)
+      (t (check-16bit-widths (cdr ws) ct))))
+
+  ;; Tests 16-bit ct=0,2,4,6 (bpp=2,4,6,8) across all 5 filters, mixed transitions, odd widths, and invalid filter reject.
+  (def test-direct16-all-filters-matrix () -> bool
+    (let* ((ws (list 1 2 3 5 7 13 17 33))
+           (bad6 (u8-vec-set (u8-vec-make 14 0) 7 6))
+           (bad8 (u8-vec-set (u8-vec-make 18 0) 9 255))
+           (emp (u8-vec-make 0 0))
+           (sp6 (pf/make-pngspec 1 2 16 2 0 3 16 'rgb emp 0 nil emp 0 0 0))
+           (sp8 (pf/make-pngspec 1 2 16 6 0 4 16 'rgba emp 0 nil emp 0 0 0)))
+      (and (check-16bit-widths ws 0)
+           (check-16bit-widths ws 2)
+           (check-16bit-widths ws 4)
+           (check-16bit-widths ws 6)
+           (err-eq? (pf/png-decode-pixels-u8 sp6 bad6 14) "png: invalid scanline filter type")
+           (err-eq? (pf/png-decode-pixels-u8 sp8 bad8 18) "png: invalid scanline filter type")))))
