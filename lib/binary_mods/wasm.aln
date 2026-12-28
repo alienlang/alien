@@ -73,9 +73,6 @@
   ;; byte range of its payload.
   (struct WData (mode i64) (mem i64) (offset i64) (start i64) (len i64))
 
-  ;; Function body byte range (local declarations included).
-  (struct WCode (start i64) (end i64))
-
   ;; Custom section name and payload byte range.
   (struct WCustom (name str) (start i64) (end i64))
 
@@ -89,11 +86,12 @@
     (gslot i64-vec) (ngslots i64) (tagslots i64-vec) (hid i64) (bfirst i64-vec) (bcount i64-vec) (bnd i64-vec)
     (hmap (? (map i64 i64))))
 
-  ;; Decoded module: binary, config, sections and (after wasm-validate) compiled code.
+  ;; Decoded module: binary, config, sections and (after wasm-validate) compiled code. codes holds the byte range of each
+  ;; function body (local declarations included) as interleaved start/end offsets; tags is nil without optional sections.
   (struct WasmModule (bytes str) (cfg WasmConfig) (types (vec FType)) (canon i64-vec) (imports (vec WImport))
     (ftypes i64-vec) (nfimp i64) (tables (vec WLimits)) (ntimp i64) (mems (vec WLimits)) (nmimp i64)
-    (globals (vec WGlobal)) (tags i64-vec) (exports (vec WExport)) (start i64) (elems (vec WElem))
-    (datas (vec WData)) (datacount i64) (codes (vec WCode)) (customs (vec WCustom)) (comp (? WComp)))
+    (globals (vec WGlobal)) (tags (? i64-vec)) (exports (vec WExport)) (start i64) (elems (vec WElem))
+    (datas (vec WData)) (datacount i64) (codes i64-vec) (customs (vec WCustom)) (comp (? WComp)))
 
   ;; Runtime context of an instance: compiled module, packed i32 code/frames/table-0 caches, export/leaf caches, hosts and limits.
   (struct Px (m WasmModule) (c WComp) (code i32-vec) (frames32 i32-vec) (tab0 i32-vec) (hosts (vec HostFn))
@@ -183,12 +181,17 @@
     (cond ((null ims) (reverse acc))
           ((fx= (wimport-kind (car ims)) kind) (imports-of (cdr ims) kind (cons (car ims) acc)))
           (t (imports-of (cdr ims) kind acc))))
-  ;; Type index of each imported function or tag.
-  (def- import-idxs ((ims (list WImport)) (acc (list i64))) -> (list i64)
-    (if (null ims) (reverse acc) (import-idxs (cdr ims) (cons (wimport-idx (car ims)) acc))))
+  ;; Type indices of the imported functions or tags ims followed by the defined ones ds (from j), written into dst from i.
+  (def- join-idxs ((dst !i64-vec) (i i64) (ims (list WImport)) (ds i64-vec) (j i64)) -> i64-vec
+    (cond ((pairp ims) (join-idxs (i64-vec-set dst i (wimport-idx (car ims))) (fx+ i 1) (cdr ims) ds j))
+          ((fx< j (len ds)) (join-idxs (i64-vec-set dst i (at ds j)) (fx+ i 1) ims ds (fx+ j 1)))
+          (t dst)))
   ;; Limits of each imported table or memory.
   (def- import-lims ((ims (list WImport)) (acc (list WLimits))) -> (list WLimits)
     (if (null ims) (reverse acc) (import-lims (cdr ims) (cons (wimport-lim (car ims)) acc))))
+  ;; Limits of the imported tables or memories ims followed by the defined ones (own, newest first).
+  (def- lims-vec ((ims (list WImport)) (own (list WLimits))) -> (vec WLimits)
+    (apply vec (append (import-lims ims nil) (reverse own))))
   ;; Global records of the imported globals.
   (def- import-globals ((ims (list WImport)) (acc (list WGlobal))) -> (list WGlobal)
     (if (null ims) (reverse acc)
@@ -240,13 +243,16 @@
   (def- dm-fail ((dm Dm) (msg str)) -> Dm
     (if (fx> (len (dm-err dm)) 0) dm (dm-with-err dm msg)))
 
+  ;; Diagnostic for the entries of section what ending at p instead of its declared end ("" when equal).
+  (def- end-err ((p i64) (end i64) (what str)) -> str
+    (if (fx= p end) "" (cat "wasm: malformed: section size mismatch (" what " section, offset " (str p) ")")))
   ;; Requires a section's entries to end exactly at its declared end.
   (def- dm-end ((dm Dm) (p i64) (end i64) (what str)) -> Dm
-    (if (fx= p end) dm (dm-fail dm (cat "wasm: malformed: section size mismatch (" what " section, offset " (str p) ")"))))
+    (if (fx= p end) dm (dm-fail dm (end-err p end what))))
 
   ;; Decodes every section keeping (types funcs exports codes) in registers and Dm lazy (0 Dm alloc on pure modules!).
-  (def- dec-loop ((s str) (cfg WasmConfig) (p i64) (n i64) (rank i64) (types (list FType)) (funcs (list i64))
-                  (exports (list WExport)) (codes (list WCode)) (dm (? Dm))) -> (r/Result WasmModule str)
+  (def- dec-loop ((s str) (cfg WasmConfig) (p i64) (n i64) (rank i64) (types (list FType)) (funcs (? i64-vec))
+                  (exports (list WExport)) (codes (? i64-vec)) (dm (? Dm))) -> (r/Result WasmModule str)
     (cond
       ((and (not (null dm)) (fx> (len (dm-err dm)) 0)) (r/Err (dm-err dm)))
       ((fx>= p n) (dm-finish s cfg types funcs exports codes dm))
@@ -255,19 +261,22 @@
              (cond
                ((fx< q 0) (r/Err (rd-err q "section size" (fx+ p 1))))
                ((fx> size (fx- n q)) (r/Err (cat "wasm: malformed: unexpected end (section " (str id) " at offset " (str p) ")")))
-               (t (let ((rk (sec-rank id (wasmconfig-mvp cfg))) (send (fx+ q size)))
+               (t (let ((rk (sec-rank id (wasmconfig-mvp cfg))) (send (fx+ q size))
+                        (lim (case id (1 (wasmconfig-max-types cfg)) ((3 10) (wasmconfig-max-funcs cfg)) (7 (wasmconfig-max-exports cfg)) (else nil))))
                     (cond
                       ((fx< rk 0) (r/Err (cat "wasm: malformed: malformed section id " (str id) " at offset " (str p))))
                       ((and (fx> rk 0) (fx<= rk rank))
                        (r/Err (cat "wasm: malformed: unexpected content after last section (section " (str id) " out of order or duplicated at offset " (str p) ")")))
-                      ((or (fx= id 1) (fx= id 3) (fx= id 7) (fx= id 10))
-                       (bind ((k i64) (q1 i64)) (sec-count s q send (sec-limit cfg id))
+                      ((not (null lim))
+                       (bind ((k i64) (q1 i64)) (sec-count s q send lim)
                          (if (fx< q1 0) (r/Err (rd-err q1 (cat "section " (str id) " count") q))
                            (case id
                              (1 (bind ((ts (list FType)) (e str)) (dec-types s cfg q1 send k nil) (if (fx> (len e) 0) (r/Err e) (dec-loop s cfg send n rk ts funcs exports codes dm))))
-                             (3 (bind ((fs (list i64)) (e str)) (dec-funcs s q1 send k nil) (if (fx> (len e) 0) (r/Err e) (dec-loop s cfg send n rk types fs exports codes dm))))
+                             (3 (bind ((fs i64-vec) (e str)) (dec-funcs s q1 send 0 (i64-vec-make (entry-cap k q1 send) 0)) (if (fx> (len e) 0) (r/Err e) (dec-loop s cfg send n rk types fs exports codes dm))))
                              (7 (bind ((es (list WExport)) (e str)) (dec-exports s cfg q1 send k nil) (if (fx> (len e) 0) (r/Err e) (dec-loop s cfg send n rk types funcs es codes dm))))
-                             (else (bind ((cs (list WCode)) (e str)) (dec-codes s cfg q1 send k nil) (if (fx> (len e) 0) (r/Err e) (dec-loop s cfg send n rk types funcs exports cs dm))))))))
+                             (else (bind ((cs i64-vec) (e0 str)) (dec-codes s q1 send 0 (i64-vec-make (fxshl (entry-cap k q1 send) 1) 0))
+                                     (let* ((mb (wasmconfig-max-body cfg)) (e (if (fx> size mb) (body-cap-err cs mb q1 0 e0) e0)))
+                                       (if (fx> (len e) 0) (r/Err e) (dec-loop s cfg send n rk types funcs exports cs dm)))))))))
                       (t (dec-loop s cfg send n (if (fx> rk 0) rk rank) types funcs exports codes
                            (dec-section s cfg id q send (if (null dm) (make-dm "" nil nil nil nil nil -1 nil -1 nil nil) dm)))))))))))))
 
@@ -282,15 +291,14 @@
              (13 (dec-tags s q end k nil dm)) (6 (dec-globals s cfg q end k nil dm)) (9 (dec-elems s cfg q end k dm))
              (else (dec-datas s cfg q end k dm)))))))
 
-  ;; Entry-count limit of a vector section.
+  ;; Entry-count limit of an optional vector section (dec-loop holds the limits of sections 1, 3, 7 and 10).
   (def- sec-limit ((cfg WasmConfig) (id i64)) -> i64
-    (case id (1 (wasmconfig-max-types cfg)) (2 (wasmconfig-max-imports cfg)) ((3 10) (wasmconfig-max-funcs cfg))
-      (6 (wasmconfig-max-globals cfg)) (7 (wasmconfig-max-exports cfg)) ((9 11) (wasmconfig-max-segments cfg)) (else 100000)))
+    (case id (2 (wasmconfig-max-imports cfg)) (6 (wasmconfig-max-globals cfg)) ((9 11) (wasmconfig-max-segments cfg)) (else 100000)))
 
   ;; Type section entries: 0x60 params results (zero Dm allocation).
   (def- dec-types ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (acc (list FType))) -> (values (list FType) str)
     (cond
-      ((fx= k 0) (if (fx= p end) (values acc "") (values nil (cat "wasm: malformed: section size mismatch (type section, offset " (str p) ")"))))
+      ((fx= k 0) (values acc (end-err p end "type")))
       ((fx>= p end) (values nil (rd-err -1 "type" p)))
       ((not (fx= (byte s p) 96))
        (let ((b (byte s p)))
@@ -351,12 +359,20 @@
                     (values q2 (dm-add-import dm (make-wimport mn fname 4 ti nolim 0 nil))))))))
         (else (values -1 (dm-fail dm (cat "wasm: malformed: malformed import kind " (str kind) " at offset " (str (fx- q 1)))))))))
 
-  ;; Function section entries: type indices (zero Dm allocation).
-  (def- dec-funcs ((s str) (p i64) (end i64) (k i64) (acc (list i64))) -> (values (list i64) str)
-    (if (fx= k 0)
-      (if (fx= p end) (values acc "") (values nil (cat "wasm: malformed: section size mismatch (function section, offset " (str p) ")")))
-      (bind ((ti i64) (q i64)) (rd-u32-fast s p end)
-        (if (fx< q 0) (values nil (rd-err q "function type index" p)) (dec-funcs s q end (fx- k 1) (cons ti acc))))))
+  ;; Entries to read of the k declared in [p, end). Each takes at least one byte, so one entry more than the bytes left
+  ;; reaches the same end-of-section error as a larger false count, without sizing a vector by that count.
+  (def- entry-cap ((k i64) (p i64) (end i64)) -> i64
+    (let ((n (fx+ (fx- end p) 1))) (if (fx< k n) k n)))
+
+  ;; Function section entries from i: type indices filling acc (1-byte indices inline, zero Dm allocation).
+  (def- dec-funcs ((s str) (p i64) (end i64) (i i64) (acc !i64-vec)) -> (values i64-vec str)
+    (if (fx>= i (len acc))
+      (values acc (end-err p end "function"))
+      (let ((b (if (fx< p end) (byte s p) 128)))
+        (if (fx< b 128) (dec-funcs s (fx+ p 1) end (fx+ i 1) (i64-vec-set acc i b))
+          (bind ((ti i64) (q i64)) (rd-u32 s p end)
+            (if (fx< q 0) (values acc (rd-err q "function type index" p))
+              (dec-funcs s q end (fx+ i 1) (i64-vec-set acc i ti))))))))
 
   ;; Table section entries (accumulates in acc to avoid per-entry Dm copies).
   (def- dec-tables ((s str) (p i64) (end i64) (k i64) (acc (list WLimits)) (dm Dm)) -> Dm
@@ -397,7 +413,7 @@
   ;; Export section entries: name, kind byte and index (zero Dm allocation).
   (def- dec-exports ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (acc (list WExport))) -> (values (list WExport) str)
     (if (fx= k 0)
-      (if (fx= p end) (values acc "") (values nil (cat "wasm: malformed: section size mismatch (export section, offset " (str p) ")")))
+      (values acc (end-err p end "export"))
       (bind ((nm str) (q i64)) (rd-name s p end)
         (cond
           ((fx< q 0) (values nil (rd-err q "export name" p)))
@@ -451,16 +467,23 @@
             (let ((mode (cond ((fx= (fxand fl 1) 0) 0) ((fx= (fxand fl 2) 0) 1) (t 2))))
               (values q2 (dm-with-elems dm (cons (make-welem mode tab off q n exprs) (dm-elems dm))))))))))
 
-  ;; Code section entries: size-prefixed bodies (zero Dm allocation).
-  (def- dec-codes ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (acc (list WCode))) -> (values (list WCode) str)
-    (if (fx= k 0)
-      (if (fx= p end) (values acc "") (values nil (cat "wasm: malformed: section size mismatch (code section, offset " (str p) ")")))
+  ;; Code section entries from slot j: byte ranges of the size-prefixed bodies filling acc (zero Dm allocation).
+  (def- dec-codes ((s str) (p i64) (end i64) (j i64) (acc !i64-vec)) -> (values i64-vec str)
+    (if (fx>= j (len acc))
+      (values acc (end-err p end "code"))
       (bind ((sz i64) (q i64)) (rd-u32-fast s p end)
         (cond
-          ((fx< q 0) (values nil (rd-err q "function body size" p)))
-          ((fx> sz (fx- end q)) (values nil (rd-err -1 "function body" q)))
-          ((fx> sz (wasmconfig-max-body cfg)) (values nil (cat "wasm: malformed: function body too large at offset " (str p))))
-          (t (dec-codes s cfg (fx+ q sz) end (fx- k 1) (cons (make-wcode q (fx+ q sz)) acc)))))))
+          ((fx< q 0) (values acc (rd-err q "function body size" p)))
+          ((fx> sz (fx- end q)) (values acc (rd-err -1 "function body" q)))
+          (t (let ((e (fx+ q sz)))
+               (dec-codes s e end (fx+ j 2) (i64-vec-set (i64-vec-set acc j q) (fx+ j 1) e))))))))
+
+  ;; Diagnostic for the first body range of cs from slot j over max-body bytes, else err, the first error of dec-codes (a
+  ;; slot it left 0 ends the scan, so the earlier entry wins). p is the offset of the size field of the entry at j.
+  (def- body-cap-err ((cs i64-vec) (max-body i64) (p i64) (j i64) (err str)) -> str
+    (cond ((or (fx>= j (i64-vec-len cs)) (fx= (i64-vec-ref cs j) 0)) err)
+          ((fx> (fx- (i64-vec-ref cs (fx+ j 1)) (i64-vec-ref cs j)) max-body) (cat "wasm: malformed: function body too large at offset " (str p)))
+          (t (body-cap-err cs max-body (i64-vec-ref cs (fx+ j 1)) (fx+ j 2) err))))
 
   ;; Data section entries (flags 0 active, 1 passive, 2 active with a memory index), strictly self-tail-recursive.
   (def- dec-datas ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
@@ -496,45 +519,36 @@
   (defmacro rev-vec (xs)
     `(let ((xs# ,xs)) (cond ((null xs#) (vec)) ((null (cdr xs#)) (vec (car xs#))) (t (apply vec (reverse xs#))))))
 
+  ;; Empty index vector.
+  (def- no-idxs () -> i64-vec (i64-vec-make 0 0))
+  ;; Type indices of the module's tags.
+  (def- mod-tags ((m WasmModule)) -> i64-vec
+    (let ((ts (wasmmodule-tags m))) (if (null ts) (no-idxs) ts)))
+
   ;; Assembles the decoded module after checking function/code and data-count consistency (0 Dm alloc when dm is nil!).
-  (def- dm-finish ((s str) (cfg WasmConfig) (rtypes (list FType)) (rfs (list i64)) (rexps (list WExport))
-                   (rcodes (list WCode)) (dm (? Dm))) -> (r/Result WasmModule str)
-    (cond
+  (def- dm-finish ((s str) (cfg WasmConfig) (rtypes (list FType)) (funcs (? i64-vec)) (rexps (list WExport))
+                   (bodies (? i64-vec)) (dm (? Dm))) -> (r/Result WasmModule str)
+    (let ((fs (if (null funcs) (no-idxs) funcs)) (codes (if (null bodies) (no-idxs) bodies)))
+     (cond
       ((and (not (null dm)) (fx> (len (dm-err dm)) 0)) (r/Err (dm-err dm)))
-      ((not (fx= (length rfs) (length rcodes)))
+      ((not (fx= (fxshl (len fs) 1) (len codes)))
        (r/Err "wasm: malformed: function and code section have inconsistent lengths"))
       ((and (not (null dm)) (fx>= (dm-datacount dm) 0) (not (fx= (dm-datacount dm) (length (dm-datas dm)))))
        (r/Err "wasm: malformed: data count and data section have inconsistent lengths"))
       (t
-       (let* ((ei64 (i64-vec-make 0 0))
-              (types (if (or (null rtypes) (null (cdr rtypes))) rtypes (reverse rtypes)))
+       (let* ((types (if (or (null rtypes) (null (cdr rtypes))) rtypes (reverse rtypes)))
               (tvec (cond ((null types) (vec)) ((null (cdr types)) (vec (car types))) (t (apply vec types))))
-              (can (cond ((null types) ei64) ((null (cdr types)) (i64-vec-make 1 0)) (t (canon-types types 0 (make-map) nil)))))
+              (can (cond ((null types) (no-idxs)) ((null (cdr types)) (if (and (fx= (len fs) 1) (fx= (at fs 0) 0)) fs (i64-vec-make 1 0))) (t (canon-types types 0 (make-map) nil))))
+              (exps (rev-vec rexps)))
          (if (null dm)
-           (r/Ok (make-wasmmodule s cfg tvec can (vec)
-                   (cond ((null rfs) ei64)
-                         ((null (cdr rfs)) (if (and (fx= (car rfs) 0) (fx= (i64-vec-len can) 1)) can (i64-vec-make 1 (car rfs))))
-                         (t (i64-vec-from-list (reverse rfs))))
-                   0 (vec) 0 (vec) 0 (vec) ei64 (rev-vec rexps) -1 (vec) (vec) -1 (rev-vec rcodes) (vec) nil))
-           (let* ((ims (if (null (dm-imports dm)) nil (reverse (dm-imports dm))))
-                  (fims (if (null ims) nil (imports-of ims 0 nil))) (tims (if (null ims) nil (imports-of ims 1 nil)))
-                  (mims (if (null ims) nil (imports-of ims 2 nil))) (gims (if (null ims) nil (imports-of ims 3 nil)))
-                  (xims (if (null ims) nil (imports-of ims 4 nil))))
-             (r/Ok (make-wasmmodule s cfg tvec can (if (null ims) (vec) (apply vec ims))
-                     (cond ((and (null fims) (null rfs)) ei64)
-                           ((and (null fims) (null (cdr rfs)))
-                            (if (and (fx= (car rfs) 0) (fx= (i64-vec-len can) 1)) can (i64-vec-make 1 (car rfs))))
-                           (t (i64-vec-from-list (if (null fims) (reverse rfs) (append (import-idxs fims nil) (reverse rfs))))))
-                     (if (null fims) 0 (length fims))
-                     (if (null tims) (rev-vec (dm-tables dm)) (apply vec (append (import-lims tims nil) (reverse (dm-tables dm)))))
-                     (if (null tims) 0 (length tims))
-                     (if (null mims) (rev-vec (dm-mems dm)) (apply vec (append (import-lims mims nil) (reverse (dm-mems dm)))))
-                     (if (null mims) 0 (length mims))
-                     (if (null gims) (rev-vec (dm-globals dm)) (apply vec (append (import-globals gims nil) (reverse (dm-globals dm)))))
-                     (if (and (null xims) (null (dm-tags dm))) ei64
-                       (i64-vec-from-list (if (null xims) (reverse (dm-tags dm)) (append (import-idxs xims nil) (reverse (dm-tags dm))))))
-                     (rev-vec rexps) (dm-start dm) (rev-vec (dm-elems dm))
-                     (rev-vec (dm-datas dm)) (dm-datacount dm) (rev-vec rcodes) (rev-vec (dm-customs dm)) nil))))))))
+           (r/Ok (make-wasmmodule s cfg tvec can (vec) fs 0 (vec) 0 (vec) 0 (vec) nil exps -1 (vec) (vec) -1 codes (vec) nil))
+           (let* ((ims (reverse (dm-imports dm))) (fims (imports-of ims 0 nil)) (tims (imports-of ims 1 nil)) (mims (imports-of ims 2 nil))
+                  (gims (imports-of ims 3 nil)) (xims (imports-of ims 4 nil)) (nf (length fims)) (tags (i64-vec-from-list (reverse (dm-tags dm)))))
+             (r/Ok (make-wasmmodule s cfg tvec can (apply vec ims) (if (null fims) fs (join-idxs (i64-vec-make (fx+ nf (len fs)) 0) 0 fims fs 0)) nf
+                     (lims-vec tims (dm-tables dm)) (length tims) (lims-vec mims (dm-mems dm)) (length mims)
+                     (apply vec (append (import-globals gims nil) (reverse (dm-globals dm))))
+                     (join-idxs (i64-vec-make (fx+ (length xims) (len tags)) 0) 0 xims tags 0) exps (dm-start dm) (rev-vec (dm-elems dm))
+                     (rev-vec (dm-datas dm)) (dm-datacount dm) codes (rev-vec (dm-customs dm)) nil)))))))))
 
   ;; Decodes a binary module with the default limits.
   (def wasm-decode ((bytes str)) -> (r/Result WasmModule str) (wasm-decode-with (wasm-default-config) bytes))
@@ -657,9 +671,9 @@
              (e (limits-err l 4294967295 "wasm: invalid: table size must be at most 4294967295 elements")))
         (cond ((fx> (len e) 0) e) ((fx> (wlimits-min l) 10000000) "wasm: invalid: table size must be at most 10000000 elements")
               (t (tables-err m (fx+ i 1)))))))
-  (def- check-tags ((m WasmModule) (i i64)) -> str
-    (if (fx>= i (len (wasmmodule-tags m))) ""
-      (let ((e (tag-type-err m (at (wasmmodule-tags m) i)))) (if (fx> (len e) 0) e (check-tags m (fx+ i 1))))))
+  (def- check-tags ((m WasmModule) (ts i64-vec) (i i64)) -> str
+    (if (fx>= i (len ts)) ""
+      (let ((e (tag-type-err m (at ts i)))) (if (fx> (len e) 0) e (check-tags m ts (fx+ i 1))))))
   (def- nglobal-imports ((m WasmModule) (i i64) (n i64)) -> i64
     (cond ((fx>= i (len (wasmmodule-globals m))) n)
           ((wglobal-imported (at (wasmmodule-globals m) i)) (nglobal-imports m (fx+ i 1) (fx+ n 1))) (t n)))
@@ -681,7 +695,7 @@
                  ((and (wasmconfig-mvp (wasmmodule-cfg m)) (wglobal-mut (at (wasmmodule-globals m) ix)))
                   "wasm: invalid: mutable global export")
                  (t "")))
-        (else (if (fx< ix (len (wasmmodule-tags m))) "" (cat "wasm: invalid: unknown tag " (str ix)))))))
+        (else (if (fx< ix (len (mod-tags m))) "" (cat "wasm: invalid: unknown tag " (str ix)))))))
 
   ;; Linear duplicate-name check for tiny export vectors (<= 8 exports) avoiding HAMT allocation during check-module.
   (def- export-seen-lt ((es (vec WExport)) (nm str) (j i64) (i i64)) -> bool
@@ -739,7 +753,7 @@
     (let* ((e (if (wasmconfig-mvp (wasmmodule-cfg m)) (check-types m 0) ""))
            (e (if (or (fx> (len e) 0) (fx= (len (wasmmodule-imports m)) 0)) e (check-imports m 0)))
            (e (if (fx> (len e) 0) e (check-funcs m 0))) (e (if (fx> (len e) 0) e (check-tabmem m)))
-           (e (if (or (fx> (len e) 0) (fx= (len (wasmmodule-tags m)) 0)) e (check-tags m 0)))
+           (e (if (or (fx> (len e) 0) (null (wasmmodule-tags m))) e (check-tags m (mod-tags m) 0)))
            (e (if (or (fx> (len e) 0) (fx= (len (wasmmodule-globals m)) 0)) e (check-globals m 0 (nglobal-imports m 0 0))))
            (es (wasmmodule-exports m))
            (e (cond ((fx> (len e) 0) e) ((fx= (len es) 0) "")
@@ -757,27 +771,21 @@
   (def- types-lists ((ts (vec FType)) (res? bool) (i i64) (acc (list (list i64)))) -> (vec (list i64))
     (if (fx>= i (len ts)) (apply vec (reverse acc))
       (types-lists ts res? (fx+ i 1) (cons (if res? (ftype-results (at ts i)) (ftype-params (at ts i))) acc))))
-  ;; Interleaved [start0, end0, ...] byte bounds of every code body in 1 i64-vec (halves allocations & passes).
-  (def- code-bounds-go ((dst !i64-vec) (cs (vec WCode)) (i i64) (n i64)) -> i64-vec
-    (if (fx>= i n) dst
-      (let ((wc (at cs i)) (j (fxshl i 1)))
-        (code-bounds-go (i64-vec-set (i64-vec-set dst (fx+ j 1) (wcode-end wc)) j (wcode-start wc)) cs (fx+ i 1) n))))
   ;; Validates and compiles all function bodies into one code vector with region and handler tables.
   (def- compile-module ((m WasmModule)) -> (r/Result WComp str)
-    (let* ((cfg (wasmmodule-cfg m)) (ts (wasmmodule-types m)) (gs (wasmmodule-globals m)) (cs (wasmmodule-codes m))
-           (nt (len ts)) (nc (len cs))
+    (let* ((cfg (wasmmodule-cfg m)) (ts (wasmmodule-types m)) (gs (wasmmodule-globals m)) (nt (len ts)) (tags (mod-tags m))
            (tps (cond ((fx= nt 0) (vec)) ((fx= nt 1) (vec (ftype-params (at ts 0)))) (t (types-lists ts nil 0 nil))))
            (trs (cond ((fx= nt 0) (vec)) ((fx= nt 1) (vec (ftype-results (at ts 0)))) (t (types-lists ts t 0 nil)))))
       (bind ((err str) (code i32-vec) (vs (vec i64-vec)) (ngslots i64) (hid i64) (hmap (? (map i64 i64))))
             (compile-module-raw (wasmmodule-bytes m) (wasmconfig-mvp cfg) (wasmconfig-max-locals cfg)
               (wasmconfig-max-br-table cfg) tps trs (wasmmodule-canon m) (wasmmodule-ftypes m) (wasmmodule-nfimp m)
               (if (fx= (len gs) 0) nil (global-fields gs nil 0 nil)) (if (fx= (len gs) 0) nil (global-fields gs t 0 nil))
-              (wasmmodule-tags m) (len (wasmmodule-mems m)) (len (wasmmodule-tables m)) (len (wasmmodule-datas m))
-              (wasmmodule-datacount m) (code-bounds-go (i64-vec-make (fxshl nc 1) 0) cs 0 nc))
+              tags (len (wasmmodule-mems m)) (len (wasmmodule-tables m)) (len (wasmmodule-datas m))
+              (wasmmodule-datacount m) (wasmmodule-codes m))
         (cond
           ((fx> (len err) 0) (r/Err err))
           ((fx= (len vs) 6)
-           (let ((z0 (if (fx= (len (wasmmodule-tags m)) 0) (wasmmodule-tags m) (i64-vec-make 0 0))) (zf (at vs 3)))
+           (let ((z0 (if (fx= (len tags) 0) tags (no-idxs))) (zf (at vs 3)))
              (r/Ok (make-wcomp code (at vs 0) (pack-frames32 (at vs 0)) (at vs 1) (at vs 2) zf zf z0 z0 z0 z0 z0 z0 z0 z0 z0
                      (at vs 4) ngslots (at vs 5) hid zf zf z0 nil))))
           (t (r/Ok (make-wcomp code (at vs 0) (pack-frames32 (at vs 0)) (at vs 1) (at vs 2) (at vs 3) (at vs 4) (at vs 5)
