@@ -1,0 +1,554 @@
+;;; Pure, checked RFC 3339 date-time wire validator and canonical emitter (`--caps none --strict-types`, ZERO imports,
+;;; 100% tail-recursive, Wasm32 `--wasm-no-tail-call` safe with `--wasm-compact`).
+;;; Grammar (strict): `YYYY-MM-DD('T'|'t'|' ')HH:MM:SS['.' 1*DIGIT]('Z'|'z'|('+'|'-')HH:MM)`.
+;;; Exact Gregorian leap-year calendar (`0000..9999`; leap iff `y%4==0 && (y%100!=0 || y%400==0)`), strict
+;;; hour `00..23`, minute `00..59`, second `00..59` (second `60` is rejected on every path: no leap seconds,
+;;; unlike `data/cbor` and `jsonschema_format`, which accept second `60`),
+;;; timezone offset `-23:59..+23:59` (`24:00`, `-00:60` and similar magnitudes are rejected), and a caller
+;;; supplied fractional-digit cap `0..1000000` (`max-frac`; any longer fractional part fails with `-9`).
+;;; Offset `-00:00` normalizes to `0` like `Z` (unlike `time_mods/datetime`, which rejects `-00:00`).
+;;; Fractional digits past the 9th are counted in `frac-len` but ignored for `nanosec`
+;;; (unlike `time_mods/datetime`, which requires `1..9` fractional digits and rejects longer fractions).
+;;; Error codes (all offsets are absolute in `buf`, even when `start > 0`):
+;;;   -1  bad args/bounds/cap (`max-frac` outside `0..1000000` or `check-bounds` fails) with err-off `start` clamped to `0` when `start < 0`, or undersized `< 13` slot meta with `rc = -1`, `err-off = -1`, and every slot `-1` (no valid offset)
+;;;   -2  truncated (span shorter than 20 bytes, missing timezone bytes, or an empty or short line; -2 names the end of the short line, err-off is `end`)
+;;;   -3  bad date or time separator (`-` at `4`/`7`, `T`/`t`/space at `10`, `:` at `13`/`16`; err-off is the bad byte)
+;;;   -4  non-digit where a digit is required (err-off is the start of the invalid digit field; a bare `.` with no digits reports the digit-field start, which equals `end` when the stamp ends right after `.`)
+;;;   -5  month `01..12` or day `01..days-in-month` invalid for the Gregorian year (err-off is the field start)
+;;;   -6  hour `00..23`, minute `00..59`, or second `00..59` invalid (err-off is the field start; second `60` fails here)
+;;;   -7  bad or out-of-range timezone designator (bad `Z`/sign byte, bad offset colon, offset hour `> 23` or minute `> 59`)
+;;;   -8  trailing bytes after a complete timestamp in an exact span (err-off is the first trailing byte; a carriage return in a CRLF line end is rejected at the CR)
+;;;   -9  fractional digit count exceeds `max-frac` (err-off is the first digit past the cap)
+;;; Flags: none. Emitter `-into` contract: `rfc3339-emit-into` validates via `rfc3339-emit-check` and returns `out` unchanged on error.
+;;; Emitter pre-check: `rfc3339-emit-into` already leaves `out` untouched on invalid fields, bad `off`, or undersized `out`, so callers needing an explicit error must call `rfc3339-emit-check` first (`rfc3339-fields-valid?` alone does not see `out`/`off` and never substitutes for the check); `rfc3339-wire-size` alone checks only `nanosec`/`tz-offset-mins` and never validates the calendar date, so it never substitutes for the field check.
+;;; Getters require `meta` slots holding validator-written values in range; hand-filled values outside that range are outside the contract and trap on `i64` overflow.
+;;; Meta `!i64-vec` layout (13 slots):
+;;;   [0]=rc (`0` ok, `< 0` error), [1]=err-off absolute (`-1` on ok), [2]=end absolute (`-1` on fail),
+;;;   [3]=year, [4]=month, [5]=day, [6]=hour, [7]=minute, [8]=second, [9]=nanosec,
+;;;   [10]=frac-len (`0` when absent), [11]=tz-offset-mins (`0` for `Z` and `-00:00`), [12]=lines (`1` exact-span, `N` newline-delimited timestamps).
+;;; On any failure with a full 13-slot `meta`, slots `2..12` are cleared to `-1`; on success all 13 slots are set.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module rfc3339_checked
+  (export rfc3339-meta-new rfc3339-meta-rc rfc3339-meta-err-off rfc3339-meta-end
+          rfc3339-meta-year rfc3339-meta-month rfc3339-meta-day rfc3339-meta-hour
+          rfc3339-meta-minute rfc3339-meta-second rfc3339-meta-nanosec
+          rfc3339-meta-frac-len rfc3339-meta-tz-mins rfc3339-meta-lines
+          rfc3339-validate-into rfc3339-validate rfc3339-valid?
+          rfc3339-validate-lines-into rfc3339-wire-size rfc3339-emit-check rfc3339-fields-valid?
+          rfc3339-emit-into rfc3339-err-msg)
+
+  ;; ==========================================================================
+  ;; 1. Bounds, Vector Access, and 13-Slot Metadata Helpers
+  ;; ==========================================================================
+
+  ;; True iff `0 <= pos <= end <= n` for buffer length `n`.
+  (def- check-bounds ((n i64) (pos i64) (end i64)) -> bool
+    (and (>= n 0) (>= pos 0) (<= pos end) (<= end n)))
+
+  ;; Total byte load from `buf` returning `0` when `i` is out of range.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Total byte store into affine `!u8-vec`, leaving `out` unchanged when out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255))
+      (u8-vec-set out wp b)
+      out))
+
+  ;; Total `i64-vec` load returning `-1` when `i` is out of range.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total `i64-vec` store leaving `m` unchanged when `i` is out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Tail-recursive helper clearing slots `i..len(meta)-1` of undersized `< 13` slot `meta` to `-1`.
+  (def- clear-short-meta-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) meta)
+      ((>= i (i64-vec-len meta)) meta)
+      (t (clear-short-meta-loop (put-i64 meta i -1) (+ i 1) (- rem 1)))))
+
+  ;; Clear every slot of undersized `meta` to `-1`.
+  (def- clear-short-meta ((meta !i64-vec)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (<= n 0) meta (clear-short-meta-loop meta 0 n))))
+
+  ;; Overwrite all 13 metadata slots in place (zero GC allocation).
+  (def- meta-write ((meta !i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)
+                    (s5 i64) (s6 i64) (s7 i64) (s8 i64) (s9 i64) (s10 i64) (s11 i64) (s12 i64)) -> !i64-vec
+    (if (< (i64-vec-len meta) 13)
+      (clear-short-meta meta)
+      (put-i64
+        (put-i64
+          (put-i64
+            (put-i64
+              (put-i64
+                (put-i64
+                  (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 (put-i64 meta 0 s0) 1 s1) 2 s2) 3 s3)
+                                               4 s4)
+                                      5 s5)
+                                    6 s6)
+                                  7 s7)
+                                8 s8)
+                              9 s9)
+                            10 s10)
+                          11 s11)
+                        12 s12)))
+
+  ;; Record negative error `err` with absolute offset `off`, clearing slots `2..12` to `-1`.
+  (def- meta-fail ((meta !i64-vec) (err i64) (off i64)) -> !i64-vec
+    (meta-write meta err off -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+
+  ;; Record success fields with `rc = 0`, `err-off = -1`, and `end` plus parsed fields.
+  (def- meta-ok ((meta !i64-vec) (end i64) (year i64) (month i64) (day i64) (hour i64)
+                 (minute i64) (second i64) (nanosec i64) (frac-len i64) (tz-mins i64) (lines i64)) -> !i64-vec
+    (meta-write meta 0 -1 end year month day hour minute second nanosec frac-len tz-mins lines))
+
+  ;; Allocate a fresh reusable 13-slot `!i64-vec` metadata buffer initialized to `-1`.
+  (def rfc3339-meta-new () -> !i64-vec
+    (i64-vec-make 13 -1))
+
+  ;; Read status from `meta[0]` without consuming `meta` (`-1` if `< 13` slots; `0` ok, negative error otherwise).
+  (def rfc3339-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 0)))
+
+  ;; Read absolute error offset from `meta[1]` (`-1` if `< 13` slots or on success).
+  (def rfc3339-meta-err-off ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 1)))
+
+  ;; Read absolute consumed end from `meta[2]` (`-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-end ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 2)))
+
+  ;; Read parsed year (`0000..9999`) from `meta[3]` (`-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-year ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 3)))
+
+  ;; Read parsed month (`1..12`) from `meta[4]` (`-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-month ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 4)))
+
+  ;; Read parsed day of month from `meta[5]` (`-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-day ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 5)))
+
+  ;; Read parsed hour (`0..23`) from `meta[6]` (`-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-hour ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 6)))
+
+  ;; Read parsed minute (`0..59`) from `meta[7]` (`-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-minute ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 7)))
+
+  ;; Read parsed second (`0..59`) from `meta[8]` (`-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-second ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 8)))
+
+  ;; Read parsed nanosecond `0..999999999` from `meta[9]` (`-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-nanosec ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 9)))
+
+  ;; Read fractional digit count from `meta[10]` (`0` when absent; `-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-frac-len ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 10)))
+
+  ;; Read signed timezone offset minutes (`-1439..1439`) from `meta[11]` (`-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-tz-mins ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 11)))
+
+  ;; Read line count from `meta[12]` (`1` for exact-span, `N` for batch; `-1` if `< 13` slots or on failure).
+  (def rfc3339-meta-lines ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 13) -1 (get-i64 meta 12)))
+
+  ;; ==========================================================================
+  ;; 2. Gregorian Calendar and Digit Helpers
+  ;; ==========================================================================
+
+  ;; True iff `y` is a Gregorian leap year (`y%4==0 && (y%100!=0 || y%400==0)`); year `0` is leap.
+  (def- leap? ((y i64)) -> bool
+    (and (= (mod y 4) 0) (or (not (= (mod y 100) 0)) (= (mod y 400) 0))))
+
+  ;; Exact days in month `m` (`1..12`) for year `y`, or `0` when `m` is out of range.
+  (def- days-in-month ((y i64) (m i64)) -> i64
+    (cond
+      ((= m 1) 31)
+      ((= m 2) (if (leap? y) 29 28))
+      ((= m 3) 31)
+      ((= m 4) 30)
+      ((= m 5) 31)
+      ((= m 6) 30)
+      ((= m 7) 31)
+      ((= m 8) 31)
+      ((= m 9) 30)
+      ((= m 10) 31)
+      ((= m 11) 30)
+      ((= m 12) 31)
+      (t 0)))
+
+  ;; Map one byte to its ASCII digit value (`0..9`), or `-1` when not a digit.
+  (def- digit-val ((b i64)) -> i64
+    (if (and (>= b 48) (<= b 57)) (- b 48) -1))
+
+  ;; True iff `b` is an ASCII digit.
+  (def- digit? ((b i64)) -> bool
+    (>= (digit-val b) 0))
+
+  ;; True iff `b` is the date-time separator (`'T'` `84`, `'t'` `116`, or space `32`).
+  (def- sep? ((b i64)) -> bool
+    (or (= b 84) (= b 116) (= b 32)))
+
+  ;; Scale a raw `flen`-digit integer (`flen <= 9`) into nanoseconds `0..999999999`.
+  (def- scale-nano ((raw i64) (flen i64)) -> i64
+    (case flen
+      (0 0)
+      (1 (* raw 100000000))
+      (2 (* raw 10000000))
+      (3 (* raw 1000000))
+      (4 (* raw 100000))
+      (5 (* raw 10000))
+      (6 (* raw 1000))
+      (7 (* raw 100))
+      (8 (* raw 10))
+      (else raw)))
+
+  ;; Read two ASCII digits at `buf[p..p+2)` as `0..99`, or `-1` when either byte is not a digit.
+  (def- parse-2 ((buf &u8-vec) (p i64)) -> i64
+    (let ((d0 (digit-val (get-u8 buf p)))
+          (d1 (digit-val (get-u8 buf (+ p 1)))))
+      (if (or (< d0 0) (< d1 0)) -1 (+ (* d0 10) d1))))
+
+  ;; Read four ASCII digits at `buf[p..p+4)` as `0..9999`, or `-1` when any byte is not a digit.
+  (def- parse-4 ((buf &u8-vec) (p i64)) -> i64
+    (let* ((d0 (digit-val (get-u8 buf p)))
+           (d1 (digit-val (get-u8 buf (+ p 1))))
+           (d2 (digit-val (get-u8 buf (+ p 2))))
+           (d3 (digit-val (get-u8 buf (+ p 3)))))
+      (if (or (< d0 0) (< d1 0) (< d2 0) (< d3 0))
+        -1
+        (+ (+ (* d0 1000) (* d1 100)) (+ (* d2 10) d3)))))
+
+  ;; Directly self-tail-recursive fractional digit counter from `p` to `end`.
+  (def- frac-count-loop ((buf &u8-vec) (p i64) (end i64) (flen i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= p end) flen)
+      ((<= rem 0) flen)
+      ((not (digit? (get-u8 buf p))) flen)
+      (t (frac-count-loop buf (+ p 1) end (+ flen 1) (- rem 1)))))
+
+  ;; Directly self-tail-recursive raw accumulator over the first `cnt` digits at `p` (`cnt <= 9`).
+  (def- nanosec-loop ((buf &u8-vec) (p i64) (idx i64) (cnt i64) (raw i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (or (>= idx cnt) (<= rem 0))
+      raw
+      (nanosec-loop buf p (+ idx 1) cnt (+ (* raw 10) (digit-val (get-u8 buf (+ p idx)))) (- rem 1))))
+
+  ;; Scale the first `flen` fractional digits starting at `p` into nanoseconds `0..999999999`.
+  ;; Only the first 9 digits matter; shorter fractions are right padded with zeros.
+  (def- parse-nanosec ((buf &u8-vec) (p i64) (flen i64)) -> i64
+    (let ((cnt (if (>= flen 9) 9 flen)))
+      (scale-nano (nanosec-loop buf p 0 cnt 0 cnt) flen)))
+
+  ;; ==========================================================================
+  ;; 5. Exact-Span Single-Timestamp Validator Core
+  ;; ==========================================================================
+
+  ;; Zero-alloc exact-span core: validate `buf[start..end)` as exactly one RFC 3339 timestamp.
+  ;; Writes all 13 metadata slots (`lines = 1` on success) and reports every failure with an absolute offset.
+  (def- parse-one ((buf &u8-vec) (start i64) (end i64) (max-frac i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 13) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) start end))
+           (< max-frac 0) (> max-frac 1000000))
+       (meta-fail meta -1 (if (>= start 0) start 0)))
+      ((< (- end start) 20) (meta-fail meta -2 end))
+      (t (parse-one-date buf start end max-frac meta))))
+
+  ;; Validate separators and date fields, then dispatch to time validation.
+  (def- parse-one-date ((buf &u8-vec) (start i64) (end i64) (max-frac i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((not (= (get-u8 buf (+ start 4)) 45)) (meta-fail meta -3 (+ start 4)))
+      ((not (= (get-u8 buf (+ start 7)) 45)) (meta-fail meta -3 (+ start 7)))
+      ((not (sep? (get-u8 buf (+ start 10)))) (meta-fail meta -3 (+ start 10)))
+      ((not (= (get-u8 buf (+ start 13)) 58)) (meta-fail meta -3 (+ start 13)))
+      ((not (= (get-u8 buf (+ start 16)) 58)) (meta-fail meta -3 (+ start 16)))
+      (t
+       (let ((y (parse-4 buf start)))
+         (if (< y 0)
+           (meta-fail meta -4 start)
+           (let ((mo (parse-2 buf (+ start 5))))
+             (cond
+               ((< mo 0) (meta-fail meta -4 (+ start 5)))
+               ((or (< mo 1) (> mo 12)) (meta-fail meta -5 (+ start 5)))
+               (t
+                (let ((dy (parse-2 buf (+ start 8))))
+                  (cond
+                    ((< dy 0) (meta-fail meta -4 (+ start 8)))
+                    ((or (< dy 1) (> dy (days-in-month y mo)))
+                     (meta-fail meta -5 (+ start 8)))
+                    (t (parse-one-time buf start end max-frac meta y mo dy))))))))))))
+
+  ;; Validate time fields and dispatch to the fractional and timezone tail.
+  (def- parse-one-time ((buf &u8-vec) (start i64) (end i64) (max-frac i64) (meta !i64-vec)
+                        (y i64) (mo i64) (dy i64)) -> !i64-vec
+    (let ((hh (parse-2 buf (+ start 11))))
+      (cond
+        ((< hh 0) (meta-fail meta -4 (+ start 11)))
+        ((> hh 23) (meta-fail meta -6 (+ start 11)))
+        (t
+         (let ((mm (parse-2 buf (+ start 14))))
+           (cond
+             ((< mm 0) (meta-fail meta -4 (+ start 14)))
+             ((> mm 59) (meta-fail meta -6 (+ start 14)))
+             (t
+              (let ((ss (parse-2 buf (+ start 17))))
+                (cond
+                  ((< ss 0) (meta-fail meta -4 (+ start 17)))
+                  ((> ss 59) (meta-fail meta -6 (+ start 17)))
+                  (t
+                   (parse-one-tail buf start end max-frac meta y mo dy hh mm ss)))))))))))
+
+  ;; Tail after fixed date-time fields: fractional part, timezone, and exact-consumption check.
+  (def- parse-one-tail ((buf &u8-vec) (start i64) (end i64) (max-frac i64) (meta !i64-vec)
+                        (y i64) (mo i64) (dy i64) (hh i64) (mm i64) (ss i64)) -> !i64-vec
+    (let* ((has-frac (= (get-u8 buf (+ start 19)) 46))
+           (flen (if has-frac (frac-count-loop buf (+ start 20) end 0 (- end (+ start 20))) 0))
+           (nano (if has-frac (parse-nanosec buf (+ start 20) flen) 0))
+           (tzpos (if has-frac (+ (+ start 20) flen) (+ start 19))))
+      (cond
+        ((and has-frac (= flen 0)) (meta-fail meta -4 (+ start 20)))
+        ((and has-frac (> flen max-frac)) (meta-fail meta -9 (+ start 20 max-frac)))
+        ((>= tzpos end) (meta-fail meta -2 end))
+        (t
+         (let ((b0 (get-u8 buf tzpos)))
+           (cond
+             ((or (= b0 90) (= b0 122))
+              (let ((cons (+ tzpos 1)))
+                (if (not (= cons end))
+                  (meta-fail meta -8 cons)
+                  (meta-ok meta end y mo dy hh mm ss nano flen 0 1))))
+             ((or (= b0 43) (= b0 45))
+              (if (> (+ tzpos 6) end)
+                (meta-fail meta -2 end)
+                (let* ((b1 (get-u8 buf (+ tzpos 1)))
+                       (b2 (get-u8 buf (+ tzpos 2)))
+                       (bc (get-u8 buf (+ tzpos 3)))
+                       (b3 (get-u8 buf (+ tzpos 4)))
+                       (b4 (get-u8 buf (+ tzpos 5))))
+                  (cond
+                    ((or (not (digit? b1)) (not (digit? b2))) (meta-fail meta -4 (+ tzpos 1)))
+                    ((not (= bc 58)) (meta-fail meta -7 (+ tzpos 3)))
+                    ((or (not (digit? b3)) (not (digit? b4))) (meta-fail meta -4 (+ tzpos 4)))
+                    (t
+                     (let* ((oh (+ (* (digit-val b1) 10) (digit-val b2)))
+                            (om (+ (* (digit-val b3) 10) (digit-val b4)))
+                            (mag (+ (* oh 60) om))
+                            (cons2 (+ tzpos 6)))
+                       (cond
+                         ((or (> oh 23) (> om 59)) (meta-fail meta -7 (+ tzpos 1)))
+                         ((not (= cons2 end)) (meta-fail meta -8 cons2))
+                         (t (meta-ok meta end y mo dy hh mm ss nano flen (if (= b0 45) (- 0 mag) mag) 1)))))))))
+             (t (meta-fail meta -7 tzpos))))))))
+
+  ;; Zero-alloc exact-span validator: `buf[start..end)` must hold exactly one RFC 3339 timestamp.
+  ;; `max-frac` is the fractional-digit cap (`0..1000000`); `meta` holds 13 slots (see header).
+  (def rfc3339-validate-into ((buf &u8-vec) (start i64) (end i64) (max-frac i64) (meta !i64-vec)) -> !i64-vec
+    (parse-one buf start end max-frac meta))
+
+  ;; Convenience validator returning `0` on success or exact negative error code `-1..-9`.
+  (def rfc3339-validate ((buf &u8-vec) (start i64) (end i64) (max-frac i64)) -> i64
+    (rfc3339-meta-rc (rfc3339-validate-into buf start end max-frac (rfc3339-meta-new))))
+
+  ;; Boolean convenience predicate returning true iff `buf[start..end)` is exactly one valid RFC 3339 timestamp.
+  (def rfc3339-valid? ((buf &u8-vec) (start i64) (end i64) (max-frac i64)) -> bool
+    (= (rfc3339-validate buf start end max-frac) 0))
+
+  ;; ==========================================================================
+  ;; 6. Newline-Delimited Timestamps Batch Validator (Direct Self-Tail-Recursive, O(1) Stack)
+  ;; ==========================================================================
+
+  ;; Directly self-tail-recursive search for newline (`10`) in `buf[p..end)`; returns index or `-1`.
+  (def- find-newline-loop ((buf &u8-vec) (p i64) (end i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) -1)
+      ((>= p end) -1)
+      ((= (get-u8 buf p) 10) p)
+      (t (find-newline-loop buf (+ p 1) end (- rem 1)))))
+
+  ;; Directly self-tail-recursive newline-delimited timestamps line loop over `buf[cur..end)`.
+  ;; Each line must be exactly one timestamp; one optional trailing newline is allowed; empty lines fail.
+  ;; `rem` is bounded by `rem = end - start` at entry and decrements once per line (each line consumes at least one byte), never expires before a valid input finishes, and is never indefinite; `check-bounds` ensures `0 <= start <= end`, so `rem` stays non-negative and cannot overflow `i64`.
+  (def- validate-lines-loop ((buf &u8-vec) (cur i64) (end i64) (max-frac i64) (meta !i64-vec) (lines i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((>= cur end)
+       (if (= lines 0)
+         (meta-fail meta -2 end)
+         (put-i64 (put-i64 meta 2 end) 12 lines)))
+      ((<= rem 0) (meta-fail meta -2 end))
+      (t
+       (let ((nl (find-newline-loop buf cur end (- end cur))))
+         (if (< nl 0)
+           (let (((m1 !i64-vec) (parse-one buf cur end max-frac meta)))
+             (if (not (= (get-i64 m1 0) 0))
+               m1
+               (put-i64 m1 12 (+ lines 1))))
+           (let (((m2 !i64-vec) (parse-one buf cur nl max-frac meta)))
+             (if (not (= (get-i64 m2 0) 0))
+               m2
+               (validate-lines-loop buf (+ nl 1) end max-frac m2 (+ lines 1) (- rem 1)))))))))
+
+  ;; Zero-alloc newline-delimited timestamps batch validator: `buf[start..end)` must hold one or more timestamps, one per line.
+  ;; Lines are separated by newline (`10`); a single trailing newline is optional. A carriage return (`13`) before the newline
+  ;; stays on the line and is rejected at the CR, so CRLF is not accepted. On success `meta` holds
+  ;; the last line's parsed fields with `lines` set to the line count; on failure `meta` holds the first
+  ;; failing line's absolute error and offset (later lines are never scanned).
+  (def rfc3339-validate-lines-into ((buf &u8-vec) (start i64) (end i64) (max-frac i64) (meta !i64-vec)) -> !i64-vec
+    (cond
+      ((< (i64-vec-len meta) 13) (clear-short-meta meta))
+      ((or (not (check-bounds (u8-vec-len buf) start end)) (< max-frac 0) (> max-frac 1000000))
+       (meta-fail meta -1 (if (>= start 0) start 0)))
+      (t (validate-lines-loop buf start end max-frac meta 0 (- end start)))))
+
+  ;; ==========================================================================
+  ;; 7. Canonical Emitter (O(1) Upfront Validation, Untouched `out` on Violation)
+  ;; ==========================================================================
+
+  ;; Exact canonical wire length for `nanosec`/`tz-offset-mins` (`-1` when either is out of range).
+  ;; Canonical form: `YYYY-MM-DDTHH:MM:SS[.9 digits](Z|+-HH:MM)` with 9-digit frac iff `nanosec != 0`.
+  ;; Checks only `nanosec`/`tz-offset-mins`; it never validates the calendar date, so callers must not treat size `>= 0` alone as valid for `rfc3339-emit-into`.
+  (def rfc3339-wire-size ((nanosec i64) (tz-offset-mins i64)) -> i64
+    (cond
+      ((or (< nanosec 0) (> nanosec 999999999) (< tz-offset-mins -1439) (> tz-offset-mins 1439)) -1)
+      ((= nanosec 0) (if (= tz-offset-mins 0) 20 25))
+      (t (if (= tz-offset-mins 0) 30 35))))
+
+  ;; True iff every emitter field is in range, including the exact Gregorian calendar and second `00..59`.
+  ;; Exported so callers can pre-check fields before `rfc3339-emit-into` without relying on `rfc3339-wire-size` alone.
+  (def rfc3339-fields-valid? ((year i64) (month i64) (day i64) (hour i64) (minute i64)
+                              (second i64) (nanosec i64) (tz-offset-mins i64)) -> bool
+    (and (>= year 0) (<= year 9999)
+         (>= month 1) (<= month 12)
+         (>= day 1) (<= day (days-in-month year month))
+         (>= hour 0) (<= hour 23)
+         (>= minute 0) (<= minute 59)
+         (>= second 0) (<= second 59)
+         (>= nanosec 0) (<= nanosec 999999999)
+         (>= tz-offset-mins -1439) (<= tz-offset-mins 1439)))
+
+  ;; Write two zero-padded digits (`00..99`) of `v` at `out[p..p+2)` starting from `d`.
+  (def- put-d2 ((d !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 d p (+ 48 (/ v 10))) (+ p 1) (+ 48 (mod v 10))))
+
+  ;; Write four zero-padded digits (`0000..9999`) of `v` at `out[p..p+4)` starting from `d`.
+  (def- put-d4 ((d !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (put-u8 (put-u8 (put-u8 (put-u8 d p (+ 48 (/ v 1000))) (+ p 1) (+ 48 (mod (/ v 100) 10)))
+                    (+ p 2) (+ 48 (mod (/ v 10) 10)))
+            (+ p 3) (+ 48 (mod v 10))))
+
+  ;; Write 9 zero-padded digits of `nanosec` (`0..999999999`) at `out[p..p+9)` starting from `d`.
+  (def- put-d9 ((d !u8-vec) (p i64) (nanosec i64)) -> !u8-vec
+    (put-u8
+      (put-u8
+        (put-u8
+          (put-u8
+            (put-u8
+              (put-u8
+                (put-u8
+                  (put-u8
+                    (put-u8 d p (+ 48 (mod (/ nanosec 100000000) 10)))
+                    (+ p 1) (+ 48 (mod (/ nanosec 10000000) 10)))
+                  (+ p 2) (+ 48 (mod (/ nanosec 1000000) 10)))
+                (+ p 3) (+ 48 (mod (/ nanosec 100000) 10)))
+              (+ p 4) (+ 48 (mod (/ nanosec 10000) 10)))
+            (+ p 5) (+ 48 (mod (/ nanosec 1000) 10)))
+          (+ p 6) (+ 48 (mod (/ nanosec 100) 10)))
+        (+ p 7) (+ 48 (mod (/ nanosec 10) 10)))
+      (+ p 8) (+ 48 (mod nanosec 10))))
+
+  ;; Pre-validate every canonical emitter field plus `off`/`out-len` capacity for `rfc3339-emit-into`.
+  ;; Returns `0` on valid or `< 0` (`-1`) on error (unlike the `jwt-encode-compact-check` / `snappy-encode-frame-check`
+  ;; siblings, which return the wire size on success).
+  ;; Callers must call this before `rfc3339-emit-into` when they need an explicit error (`rfc3339-fields-valid?` alone
+  ;; does not see `out`/`off`); `rfc3339-wire-size` alone never validates the date.
+  (def rfc3339-emit-check ((year i64) (month i64) (day i64) (hour i64) (minute i64)
+                           (second i64) (nanosec i64) (tz-offset-mins i64) (out-len i64) (off i64)) -> i64
+    (let ((size (rfc3339-wire-size nanosec tz-offset-mins)))
+      (if (or (not (rfc3339-fields-valid? year month day hour minute second nanosec tz-offset-mins))
+              (< size 0) (< out-len 0) (< off 0) (> off out-len) (> size (- out-len off)))
+        -1
+        0)))
+
+  ;; Zero-alloc canonical RFC 3339 emitter writing `out[off..off+size)` in O(1) time.
+  ;; Validates every field and output capacity upfront via `rfc3339-emit-check`; leaves `out` completely untouched on any violation.
+  ;; Canonical separator is `'T'`, canonical zero offset is `'Z'`, fractional part is 9 digits iff `nanosec != 0`.
+  ;; Call `rfc3339-emit-check` first when an explicit error (not just untouched `out`) is needed; e.g. writing invalid `2025-02-29` over a buffer holding `2024-02-29` leaves the old bytes unless the check fails first.
+  (def rfc3339-emit-into ((out !u8-vec) (off i64) (year i64) (month i64) (day i64) (hour i64)
+                          (minute i64) (second i64) (nanosec i64) (tz-offset-mins i64)) -> !u8-vec
+    (if (< (rfc3339-emit-check year month day hour minute second nanosec tz-offset-mins (u8-vec-len out) off) 0)
+      out
+      (let* ((abs-tz (if (< tz-offset-mins 0) (- 0 tz-offset-mins) tz-offset-mins))
+               (oh (/ abs-tz 60))
+               (om (mod abs-tz 60))
+               ((d0 !u8-vec) (put-d4 out off year))
+               ((d1 !u8-vec) (put-u8 d0 (+ off 4) 45))
+               ((d2 !u8-vec) (put-d2 d1 (+ off 5) month))
+               ((d3 !u8-vec) (put-u8 d2 (+ off 7) 45))
+               ((d4 !u8-vec) (put-d2 d3 (+ off 8) day))
+               ((d5 !u8-vec) (put-u8 d4 (+ off 10) 84))
+               ((d6 !u8-vec) (put-d2 d5 (+ off 11) hour))
+               ((d7 !u8-vec) (put-u8 d6 (+ off 13) 58))
+               ((d8 !u8-vec) (put-d2 d7 (+ off 14) minute))
+               ((d9 !u8-vec) (put-u8 d8 (+ off 16) 58))
+               ((d10 !u8-vec) (put-d2 d9 (+ off 17) second)))
+          (cond
+            ((= nanosec 0)
+             (if (= tz-offset-mins 0)
+               (put-u8 d10 (+ off 19) 90)
+               (put-u8
+                 (put-u8
+                   (put-u8
+                     (put-u8
+                       (put-u8 (put-u8 d10 (+ off 19) (if (< tz-offset-mins 0) 45 43))
+                               (+ off 20) (+ 48 (/ oh 10)))
+                       (+ off 21) (+ 48 (mod oh 10)))
+                     (+ off 22) 58)
+                   (+ off 23) (+ 48 (/ om 10)))
+                 (+ off 24) (+ 48 (mod om 10)))))
+            ((= tz-offset-mins 0)
+             (put-u8 (put-d9 (put-u8 d10 (+ off 19) 46) (+ off 20) nanosec) (+ off 29) 90))
+            (t
+             (put-u8
+               (put-u8
+                 (put-u8
+                   (put-u8
+                     (put-u8 (put-u8 (put-d9 (put-u8 d10 (+ off 19) 46) (+ off 20) nanosec) (+ off 29) (if (< tz-offset-mins 0) 45 43))
+                             (+ off 30) (+ 48 (/ oh 10)))
+                     (+ off 31) (+ 48 (mod oh 10)))
+                   (+ off 32) 58)
+                 (+ off 33) (+ 48 (/ om 10)))
+               (+ off 34) (+ 48 (mod om 10))))))))
+
+  ;; Human-readable diagnostic message for `rfc3339_checked` error codes `-1..-9`.
+  (def rfc3339-err-msg ((r i64)) -> str
+    (case r
+      (-1 "rfc3339: bad args, bounds, fractional cap, or undersized meta")
+      (-2 "rfc3339: truncated timestamp")
+      (-3 "rfc3339: bad date or time separator")
+      (-4 "rfc3339: non-digit where a digit is required")
+      (-5 "rfc3339: month or day out of range for the Gregorian calendar")
+      (-6 "rfc3339: hour, minute, or second out of range")
+      (-7 "rfc3339: bad or out-of-range timezone designator")
+      (-8 "rfc3339: trailing bytes after the timestamp")
+      (-9 "rfc3339: fractional digits exceed the configured cap")
+      (else "rfc3339: ok"))))
