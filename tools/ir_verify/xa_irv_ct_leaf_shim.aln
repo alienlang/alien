@@ -177,8 +177,9 @@
 (def xcl-shim-cs-init ((arch str) pol)
   (xcl-mapl (lambda (r) (cons r (xcl-cs-id r))) (xcl-shim-cs-regs arch pol)))
 
-;; Verify every callee-saved register still holds its exact incoming identity at exit (HW leaves and shims; the
-;; `pk 7..8` helpers also keep special pointer identities `x28`/`x29`/`x9`).
+;; Verify every callee-saved register holds its exact incoming identity at exit (`pk 7..8` also keep `x28`/`x29`/`x9`).
+;; AAPCS64 preserves only the low 64 bits of `v8..v15` (`d8..d15`, i.e. `v8.d[0]..v15.d[0]`), which exact `w == 8` slots
+;; cover. The upper halves are caller-saved; an unmodeled 16-byte `q8..q15` reload is never a restore (fails closed).
 (def xcl-shim-cs-check (cx (i i64) st)
   (let* ((pol (get cx "pol"))
          (pk (at pol 0))

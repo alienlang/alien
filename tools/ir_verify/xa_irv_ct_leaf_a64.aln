@@ -246,7 +246,7 @@
               10 (list (xcl-ins 4 0 ks nil (vec rn -1 0 32 1 1) -1 "ldp/stp")
                        (vec-set (xcl-ins 4 11 (list rn) (list rn) nil -1 "add") 9 (fx* (xcl-asx (xcl-ab w 15 7) 7) 16)))))
            ((or (fx= m 1) (fx= m 3) (fx= o2 3) (and (fx= v 0) (fx= o2 1)))
-            (xcl-bad 4 "unmodeled load/store pair (writeback)"))
+            (xcl-bad 4 (if (fx= (fxand m 1) 1) "unmodeled load/store pair (writeback)" "unmodeled load/store pair (ldpsw, stgp or unallocated)")))
            (t (let ((ins (xcl-ins 4 0 (if ld ks nil) (if ld nil ks)
                            (vec rn -1 (fx* (xcl-asx (xcl-ab w 15 7) 7) wd) (fx* 2 wd) (if ld 1 2) 1) -1 "ldp/stp")))
                 (if (fx= wd 8)
