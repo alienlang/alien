@@ -106,7 +106,7 @@
 ;;;   datetime datetime pure Gregorian calendar, RFC 3339/ISO 8601, durations, and bidirectional Vixie cron suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   markdown doc.markdown pure CommonMark + GFM parser, AST, XSS-safe HTML renderer, AArch64 -O2 under qemu-aarch64, linear-time ReDoS guard, list tightness / tight-item paragraph regressions (tests/stdlib/formats/markdown_tight_test.aln), unclosed-fence list item regressions (tests/stdlib/formats/markdown_open_fence_test.aln), block quote and list lazy continuation regressions (tests/stdlib/formats/markdown_lazy_test.aln, also on AArch64), and the 16 MB inline-syntax bound (tests/stdlib/formats/markdown_mem_test.aln).
 ;;;   semver   semver pure SemVer 2.0.0, Cargo/npm version ranges, and deterministic dependency resolver (--strict-types --caps none), also AArch64 -O2 under qemu-aarch64.
-;;;   http1    http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, the tiny-chunk and 500k-trailer format heap bounds (tests/stdlib/net/http1_mem_test.aln), and http1_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
+;;;   http1    http1 pure sans-I/O RFC 9110/9112 HTTP/1.1 parser, streaming chunk decoder, serializer, and anti-smuggling suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, the tiny-chunk, 500k-trailer format and over-long header name heap bounds (tests/stdlib/net/http1_mem_test.aln), and http1_checked conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
 ;;;   csv      csv pure RFC 4180 CSV/TSV parser, canonical writer, formula sanitizer, and columnar table suite (--strict-types --caps none), AArch64 -O2 under qemu-aarch64.
 ;;;   template text.template pure auto-escaping Mustache/Handlebars template compiler and renderer (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and bomb timing checks.
 ;;;   glob     text.glob pure anti-ReDoS glob and .gitignore pathspec engine (--strict-types --caps none), AArch64 -O2 under qemu-aarch64, and ReDoS/DoS timing checks.
@@ -5113,7 +5113,8 @@
     (rat run-pure-a64 "http1_w8c" "tests/stdlib/net/http1/http1_w8c_test.aln")
     (rat run-pure-wasm32-compact "http1_w8c" "tests/stdlib/net/http1/http1_w8c_test.aln")
     (rat run-peak-live-cases "http1_mem" "tests/stdlib/net/http1_mem_test.aln" ("--strict-types" "--caps" "fs-ro")
-      ("h1-chunk-1" "h1-chunk-16-trailers" (pair "h1-fmt-trailers" (mem 16777216 402653184 163840))) "H1_MEM_OK" (mem 100663296 402653184 163840)
+      ("h1-chunk-1" "h1-chunk-16-trailers" (pair "h1-fmt-trailers" (mem 16777216 402653184 163840))
+       (pair "h1-long-name" (mem 1048576 1048576 163840))) "H1_MEM_OK" (mem 100663296 402653184 163840)
       (o1 o2))
     (rat run-checked-codec "http1_checked" "tests/stdlib/net/http1_checked_test.aln" "HTTP1_CHECKED_OK ALL_TESTS_PASSED"))))
 
