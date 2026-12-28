@@ -397,7 +397,7 @@
          ;; Decoders that take the path for output over the size limit: the bad character must not show there either.
          (llib (cat root "/limlib")) (_l (run (list "mkdir" "-p" llib)))
          (_c (write-file (cat llib "/crypto.aln") (lib-with "lib/crypto.aln" "(fx<= n 134217728)" "(fx<= n 16)")))
-         (_b (write-file (cat llib "/base64.aln") (lib-with "lib/algorithms_mods/base64.aln" "(if (fx<= size 67108864)" "(if (fx<= size 8)")))
+         (_b (write-file (cat llib "/base64_ct.aln") (lib-with "lib/algorithms_mods/base64_ct.aln" "(if (fx<= size 67108864)" "(if (fx<= size 8)")))
          (bs (sh/run-parallel 4 (list (vec "o2" (build-argv "-O2" nil (cat root "/o2")) nil nil 600)
                                       (vec "os" (build-argv "-Os" nil (cat root "/os")) nil nil 600)
                                       (vec "mut" (build-argv "-O2" (list "--lib-dir" mlib) (cat root "/mut")) nil nil 600)

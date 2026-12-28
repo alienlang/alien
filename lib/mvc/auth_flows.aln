@@ -35,7 +35,7 @@
   (import acr_net :as net)
   (import crypto :as crypto)
   (import ct :as ct)
-  (import base64 :as b64)
+  (import base64_ct :as b64)
   (import json :as json)
   (import db.types :as dbt)
   (import db.store :as dbs)

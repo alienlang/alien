@@ -18,7 +18,7 @@
 
   (import result :as res)
   (import crypto :as crypto)
-  (import base64 :as b64)
+  (import base64_ct :as b64)
   (import json :as json)
   (import jwt_checked :as jwtc)
   (import webauth :as webauth)

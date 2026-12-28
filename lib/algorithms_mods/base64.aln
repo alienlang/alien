@@ -1,12 +1,13 @@
 ;;; lib/base64.aln -- Strict RFC 4648 Base64 and Base64url codecs (padded and unpadded)
 ;;;
-;;; 100% pure (`--caps none --strict-types`), zero external dependencies.
+;;; 100% pure (`--caps none --strict-types`), imports only result and base64_ct (the codecs for secrets, re-exported).
 ;;; Implements strict canonical RFC 4648 Section 4 (standard Base64) and Section 5 (Base64url, padded and unpadded)
 ;;; codecs using compact 64-byte alphabets and 4x512B ASCII decode LUTs for short inputs, with fast on-demand
 ;;; runtime 12-bit encode and 14-bit decode LUTs for large buffers and single-allocation zero-copy `!strbuf` freezing.
 
 (module base64
   (import result :as res)
+  (import base64_ct :as ct)
   (export base64-encode base64-decode base64url-encode base64url-decode
           base64url-nopad-encode base64url-nopad-decode
           base64-encode-pem-into! base64-decode-pem-into!
@@ -24,8 +25,13 @@
   ;; Look up one ASCII byte in a 128-byte biased inverse table, returning 0..63 or -16 on invalid bytes.
   (def- dec128-val ((tbl str) (c i64)) -> i64 (if (fx< c 128) (fx- (byte tbl c) 48) -16))
   ;; Build a single 2048-byte compile-time ASCII-only (4x128) u32 decode LUT (1 register, zero spills, bit 31 invalid).
+  ;; Each expansion runs in the macro interpreter: alpha is A-Z a-z 0-9 and two more characters, so no search is needed.
   (defmacro make-dec1-lut4 (alpha)
-    (let* ((find-idx (lambda (self a c j) (cond ((fx= j 64) -1) ((fx= (byte a j) c) j) (t (self self a c (fx+ j 1))))))
+    (let* ((c62 (byte alpha 62)) (c63 (byte alpha 63))
+           (sextet (lambda (c)
+                     (cond ((fx< c 43) -1) ((fx= c c62) 62) ((fx= c c63) 63)
+                           ((fx< c 48) -1) ((fx< c 58) (fx+ c 4)) ((fx< c 65) -1) ((fx< c 91) (fx- c 65))
+                           ((fx< c 97) -1) ((fx< c 123) (fx- c 71)) (t -1))))
            (u32 (lambda (v)
                   (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
                        (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255)))))
@@ -38,8 +44,7 @@
                           (t (u32 (fxshl v 16))))))
            (row (lambda (self pos c acc)
                   (if (fx= c 128) (bytes-concat (reverse acc))
-                    (let ((v (if (and (fx>= c 43) (fx<= c 122)) (find-idx find-idx alpha c 0) -1)))
-                      (self self pos (fx+ c 1) (cons (entry pos v) acc)))))))
+                    (self self pos (fx+ c 1) (cons (entry pos (sextet c)) acc))))))
       (bytes-concat (list (row row 0 0 nil) (row row 1 0 nil) (row row 2 0 nil) (row row 3 0 nil)))))
   ;; High-bit mask across 8 bytes (0x8080808080808080) for single-op ASCII validation.
   (defmacro hi8-mask () '(u64-or 2155905152 (u64-shl 2155905152 32)))
@@ -303,7 +308,7 @@
       (strbuf-push-byte! out (fxand (fxor (fxshl c 6) d) 255))))
   ;; Decode 8-byte verified-ASCII interior chunks on the final PEM line directly via 2 KiB dec1 LUT into out.
   (def- decode-pem-q8! ((s str) (p i64) (end i64) (out !strbuf)) -> (? str)
-    (let ((tb (make-dec1-lut4 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")))
+    (let ((tb (std-tab)))
       (cond
         ((and (fx>= p 0) (fx<= (fx+ p 8) end) (fx<= (fx+ p 8) (len s)))
          (let ((w (bytes-u64-at s p)))
@@ -342,7 +347,7 @@
   ;; Loop-versioned 65->48 PEM line decoder loop over [p..lim) where lim <= (len s) - 64 (each line pushes exactly 48 B).
   (def- decode-pem-lines! ((s str) (out !strbuf) (p i64) (lim i64)) -> !strbuf
     (if (fx>= p lim) out
-      (let ((tb (make-dec1-lut4 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")))
+      (let ((tb (std-tab)))
         (if (or (fx= (byte s p) 45) (not (fx= (byte s (fx+ p 64)) 10)) (fx= (byte s (fx+ p 63)) 61)) out
           (dec32-pem-step s tb out p out (dec32-pem-step s tb out (fx+ p 32) out (decode-pem-lines! s out (fx+ p 65) lim)))))))
   ;; Stream 64-col LF-terminated PEM Base64 lines directly into out using the 2 KiB dec1 LUT (nil on non-canonical).
@@ -391,290 +396,26 @@
                                          (dec-fill32 s tb (strbuf-new size) 0 lim))))
                     (if (fx< (strbuf-len out) (fxshr (fx* lim 3) 2)) (res/Err "base64: invalid base64 character")
                       (decode-loop s tb lim end pad out))))))))))
-  ;; ---------------------------------------------------------------------------------------------------------------
-  ;; Constant-time standard Base64 for secrets (private keys): no lookup table, no branch on a character. Input length,
-  ;; padding and the overall valid / invalid outcome are public. Slower than the table codecs above, so public data
-  ;; should keep using those.
-  ;; ---------------------------------------------------------------------------------------------------------------
+  ;; The codecs for secrets live in base64_ct, which has no tables. Re-exported here for callers that use both kinds.
 
-  ;; 0 when lo <= c <= hi, else -1.
-  (def- ct-out ((c i64) (lo i64) (hi i64)) -> i64 (fxshr (fxor (fx- c lo) (fx- hi c)) 60))
-
-  ;; Sextet of an alphabet byte, or -1: each range yields its value inside and -1 outside, so AND keeps the match.
-  (def- ct-val ((c i64)) -> i64
-    (fxand (fxand (fxor (ct-out c 65 90) (fx- c 65)) (fxor (ct-out c 97 122) (fx- c 71)))
-           (fxand (fxor (ct-out c 48 57) (fx+ c 4))
-                  (fxand (fxor (ct-out c 43 43) 62) (fxor (ct-out c 47 47) 63)))))
-
-  ;; 'A' for any alphabet byte, and c itself otherwise: what is left of a text once its data characters are replaced.
-  (def base64-ct-blank ((c i64)) -> i64
-    (fxxor 65 (fxand (fxxor c 65) (fxshr (ct-val c) 60))))
-
-  ;; Alphabet byte of a sextet: 65 + v, corrected at 26, 52, 62 and 63.
-  (def- ct-ch ((v i64)) -> i64
-    (fx+ (fx+ (fx+ v 65) (fxand (fxshr (fx- 25 v) 60) 6))
-         (fx- (fxand (fxshr (fx- 62 v) 60) 3)
-              (fx+ (fxand (fxshr (fx- 51 v) 60) 75) (fxand (fxshr (fx- 61 v) 60) 15)))))
-
-  ;; Append the four characters of the 24-bit group w.
-  (def- ct-push-chars ((out !strbuf) (w i64)) -> !strbuf
-    (strbuf-push-u32! out (fxor (fxor (ct-ch (fxshr w 18)) (fxshl (ct-ch (fxand (fxshr w 12) 63)) 8))
-                                (fxor (fxshl (ct-ch (fxand (fxshr w 6) 63)) 16) (fxshl (ct-ch (fxand w 63)) 24)))))
-
-  ;; Encode s[i..n) with padding.
-  (def- ct-enc-loop ((out !strbuf) (s str) (i i64) (n i64)) -> !strbuf
-    (let ((rem (fx- n i)))
-      (cond
-        ((fx>= rem 3)
-         (ct-enc-loop (ct-push-chars out (fxor (fxshl (byte s i) 16) (fxor (fxshl (byte s (fx+ i 1)) 8) (byte s (fx+ i 2)))))
-                      s (fx+ i 3) n))
-        ((fx= rem 0) out)
-        (t
-         (let* ((w (fxor (fxshl (byte s i) 16) (if (fx= rem 2) (fxshl (byte s (fx+ i 1)) 8) 0)))
-                ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! out (ct-ch (fxshr w 18))) (ct-ch (fxand (fxshr w 12) 63))))
-                ((o2 !strbuf) (strbuf-push-byte! o1 (if (fx= rem 2) (ct-ch (fxand (fxshr w 6) 63)) 61))))
-           (strbuf-push-byte! o2 61))))))
-
-  ;; Constant-time padded standard Base64 encoding of secret bytes.
-  (def base64-encode-ct ((data str)) -> str
-    (let ((n (len data)))
-      (if (fx> n 50331648) (limit-error)
-        (strbuf-to-str (ct-enc-loop (strbuf-new (fx* 4 (fx/ (fx+ n 2) 3))) data 0 n)))))
-
-  ;; Append s[i..n) to out as 64-column lines, 48 bytes each.
-  (def- ct-enc-lines ((out !strbuf) (s str) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) out
-      (let ((e (if (fx< (fx+ i 48) n) (fx+ i 48) n)))
-        (ct-enc-lines (strbuf-push-byte! (ct-enc-loop out s i e) 10) s e n))))
-
-  ;; Constant-time counterpart of base64-encode-pem-into!: 64-column lines, each ended by LF. Like it, without a limit.
-  (def base64-encode-pem-ct-into! ((s str) (out !strbuf)) -> !strbuf
-    (ct-enc-lines out s 0 (len s)))
-
-  ;; True when a PEM label marks secret bytes (any private key), so its characters need the constant-time codec.
-  (def pem-secret-label? ((label str)) -> bool
-    (let ((n (len label))) (and (fx>= n 11) (string-eq-at label (fx- n 11) "PRIVATE KEY"))))
-
-  ;; Public facts of a constant-time decoding: the verdict (true when bad is negative) and the number of padding
-  ;; characters that end s (n = its length, at least 4). The static CT check (crypto_ct_audit_test.aln) replaces these two
-  ;; functions and verifies the rest of the decoder.
-  (def- ct-bad? ((bad i64)) -> bool (fx< bad 0))
-  (def- ct-pad ((s str) (n i64)) -> i64
-    (if (fx= (byte s (fx- n 1)) 61) (if (fx= (byte s (fx- n 2)) 61) 2 1) 0))
-
-  ;; Decode the full groups s[i..end), or-ing invalid-character marks into bad, then the last group, which holds `pad`
-  ;; padding characters; nil when any character was invalid or the unused low bits are not zero.
-  (def- ct-dec-loop ((out !strbuf) (s str) (i i64) (end i64) (pad i64) (bad i64)) -> (? str)
-    (let* ((a (ct-val (byte s i))) (b (ct-val (byte s (fx+ i 1))))
-           (c (if (and (fx= i end) (fx= pad 2)) 0 (ct-val (byte s (fx+ i 2)))))
-           (d (if (and (fx= i end) (fx> pad 0)) 0 (ct-val (byte s (fx+ i 3)))))
-           (w (fxor (fxor (fxshl a 18) (fxshl b 12)) (fxor (fxshl c 6) d)))
-           (bad (fxor bad (fxor (fxor a b) (fxor c d)))))
-      (cond
-        ((fx< i end)
-         (ct-dec-loop (strbuf-push-byte! (strbuf-push-u16! out (fxor (fxand (fxshr w 16) 255) (fxand w 65280))) (fxand w 255))
-                      s (fx+ i 4) end pad bad))
-        ((fx= pad 0)
-         (let (((o !strbuf) (strbuf-push-byte! (strbuf-push-u16! out (fxor (fxand (fxshr w 16) 255) (fxand w 65280))) (fxand w 255))))
-           (if (ct-bad? bad) nil (strbuf-to-str o))))
-        ((fx= pad 1)
-         (let (((o !strbuf) (strbuf-push-u16! out (fxor (fxand (fxshr w 16) 255) (fxand w 65280)))))
-           (if (ct-bad? (fxor bad (fx- 0 (fxand w 255)))) nil (strbuf-to-str o))))
-        (t
-         (let (((o !strbuf) (strbuf-push-byte! out (fxand (fxshr w 16) 255))))
-           (if (ct-bad? (fxor bad (fx- 0 (fxand w 65535)))) nil (strbuf-to-str o)))))))
-
-  ;; Negative when a character of the groups s[i..end) is not in the alphabet.
-  (def- ct-scan ((s str) (i i64) (end i64) (bad i64)) -> i64
-    (if (fx>= i end) bad
-      (ct-scan s (fx+ i 4) end
-        (fxor bad (fxor (fxor (ct-val (byte s i)) (ct-val (byte s (fx+ i 1)))) (fxor (ct-val (byte s (fx+ i 2))) (ct-val (byte s (fx+ i 3)))))))))
-
-  ;; Constant-time strict decoding of padded standard Base64 (canonical, no whitespace); nil when invalid. Raises when
-  ;; valid input would give more than the 64 MiB string limit, as base64-decode does.
-  (def base64-decode-ct ((s str)) -> (? str)
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) "")
-        ((not (fx= (fxand n 3) 0)) nil)
-        (t (let* ((pad (ct-pad s n)) (size (fx- (fx* 3 (fxshr n 2)) pad)) (end (fx- n 4)))
-             (if (fx<= size 67108864) (ct-dec-loop (strbuf-new size) s 0 end pad 0)
-               ;; Scan everything before the one verdict, so its timing does not show where a bad character is.
-               (let ((last (ct-dec-loop (strbuf-new 3) s end end pad (ct-scan s 0 end 0))))
-                 (if (null last) nil (limit-error)))))))))
-
-  ;; ---------------------------------------------------------------------------------------------------------------
-  ;; Unpadded Base64url for short secrets (tokens, tags, session IDs). Written so that branches and memory addresses do
-  ;; not depend on the secret text. The static check in secret_text_ct_test.aln reads compiler dumps at -O1 and -O2 for
-  ;; x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same as the shipped code, and
-  ;; -Os is not covered. This is no guarantee about timing. Treated as public: the same as for the codec above. Works on
-  ;; one byte per lane: eight lanes of a u64, or four of a fixnum at the end of the text. No lane carries into the next.
-  ;; ---------------------------------------------------------------------------------------------------------------
-
-  ;; The byte k in eight lanes, and in four.
-  (defmacro x8 (k) `(u64* (u64 72340172838076673) (u64 ,k)))
-  (defmacro x4 (k) (fx* 16843009 k))
-  ;; 1 in every lane of w (0..127 each) above k, else 0.
-  (defmacro above8 (w k) `(u64-and (u64-shr (u64+ ,w (x8 ,(fx- 127 k))) 7) (u64 72340172838076673)))
-  (defmacro above4 (w k) `(fxand (fxshr (fx+ ,w (x4 ,(fx- 127 k))) 7) 16843009))
-
-  ;; The first six bytes of the word w as eight sextets, the first in the lowest lane: 48 bits are halved three times, and
-  ;; each time the upper half goes to the lower lanes.
-  (defmacro spread8 (w)
-    `(let* ((g# (u64-bswap ,w))
-            (g# (u64-or (u64-shr g# 40) (u64-shl (u64-and (u64-shr g# 16) (u64 16777215)) 32)))
-            (g# (u64-or (u64-and (u64-shr g# 12) (u64 17587891081215)) (u64-shl (u64-and g# (u64 17587891081215)) 16))))
-       (u64-or (u64-and (u64-shr g# 6) (u64 17733194119839807)) (u64-shl (u64-and g# (u64 17733194119839807)) 8))))
-
-  ;; Characters of eight sextets: 65 + v, corrected at 26, 52, 62 and 63.
-  (defmacro url-chars8 (v)
-    `(let* ((v# ,v))
-       (u64+ (u64- (u64- (u64+ (u64+ v# (x8 65)) (u64* (above8 v# 25) (u64 6))) (u64* (above8 v# 51) (u64 75)))
-                   (u64* (above8 v# 61) (u64 13)))
-             (u64* (above8 v# 62) (u64 49)))))
-
-  ;; The same for the four sextets of the 24-bit group w.
-  (def- url-chars4 ((w i64)) -> i64
-    (let ((v (fxor (fxor (fxshr w 18) (fxand (fxshr w 4) 16128)) (fxor (fxand (fxshl w 10) 4128768) (fxand (fxshl w 24) 1056964608)))))
-      (fx+ (fx- (fx- (fx+ (fx+ v (x4 65)) (fx* (above4 v 25) 6)) (fx* (above4 v 51) 75)) (fx* (above4 v 61) 13)) (fx* (above4 v 62) 49))))
-
-  ;; Encode s[i..n), at most a few bytes, and finish.
-  (def- url-enc-tail ((out !strbuf) (s str) (i i64) (n i64)) -> str
-    (let ((rem (fx- n i)))
-      (cond
-        ((fx>= rem 3)
-         (url-enc-tail (strbuf-push-u32! out (url-chars4 (fxor (fxshl (byte s i) 16) (fxor (fxshl (byte s (fx+ i 1)) 8) (byte s (fx+ i 2))))))
-                       s (fx+ i 3) n))
-        ((fx= rem 0) (strbuf-to-str out))
-        ((fx= rem 1) (strbuf-to-str (strbuf-push-u16! out (fxand (url-chars4 (fxshl (byte s i) 16)) 65535))))
-        (t (let ((c (url-chars4 (fxor (fxshl (byte s i) 16) (fxshl (byte s (fx+ i 1)) 8)))))
-             (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! out (fxand c 65535)) (fxand (fxshr c 16) 255))))))))
-
-  ;; Encode s[i..], six bytes at a time while eight can be read.
-  (def- url-enc-loop ((out !strbuf) (s str) (i i64)) -> str
-    (if (fx> (fx+ i 8) (len s)) (url-enc-tail out s i (len s))
-      (let ((c (url-chars8 (spread8 (bytes-u64-at s i)))))
-        (url-enc-loop (strbuf-push-u32! (strbuf-push-u32! out (cast (u64-and c 4294967295))) (cast (u64-and (u64-shr c 32) 4294967295)))
-                      s (fx+ i 6)))))
-
-  ;; base64url-nopad-encode for secrets, with its limit.
-  (def base64url-nopad-encode-ct ((data str)) -> str
-    (let ((size (fx/ (fx+ (fx* 4 (len data)) 2) 3)))
-      (if (fx> size 67108864) (limit-error) (url-enc-loop (strbuf-new size) data 0))))
-
-  ;; 1 in every lane of w (0..127 each) from lo to hi, else 0.
-  (defmacro within8 (w lo hi) `(u64- (above8 ,w ,(fx- lo 1)) (above8 ,w ,hi)))
-
-  ;; Run body with v = the sextets of the eight characters w, and bad = 0 in every lane inside the alphabet and 1..3 in the
-  ;; others: 1, and 2 more for a character above 127, less 1 when the low seven bits are in one of the five ranges.
-  (defmacro url-sextets8 (w v bad body)
-    `(let* ((w# ,w) (b# (u64-or (u64-and (u64-shr w# 6) (x8 2)) (x8 1))) (c# (u64-and w# (x8 127)))
-            (in# (within8 c# 65 90)) (b# (u64- b# in#)) (v# (u64- c# (u64* in# (u64 65))))
-            (in# (within8 c# 97 122)) (b# (u64- b# in#)) (v# (u64- v# (u64* in# (u64 71))))
-            (in# (within8 c# 48 57)) (b# (u64- b# in#)) (v# (u64+ v# (u64* in# (u64 4))))
-            (in# (within8 c# 45 45)) (b# (u64- b# in#)) (v# (u64+ v# (u64* in# (u64 17))))
-            (in# (within8 c# 95 95)) (,bad (u64- b# in#)) (,v (u64- v# (u64* in# (u64 32)))))
-       ,body))
-
-  ;; Not zero when a lane of bad (0..3 each) is not zero. The mask is a plain literal: the compiler then sees that the
-  ;; result is small, and does not box it at -O1.
-  (defmacro any-bad8 (bad) `(cast (u64-and (u64-or ,bad (u64-shr ,bad 32)) 50529027)))
-
-  ;; Eight sextets as the six bytes they encode, the first in the lowest lane.
-  (defmacro pack8 (v)
-    `(let* ((v# ,v) (odd# (u64* (u64 63) (u64 281479271743489))) (low# (u64-or (u64 4095) (u64-shl (u64 4095) 32)))
-            (p# (u64-or (u64-shl (u64-and v# odd#) 6) (u64-and (u64-shr v# 8) odd#)))
-            (q# (u64-or (u64-shl (u64-and p# low#) 12) (u64-and (u64-shr p# 16) low#))))
-       (u64-shr (u64-bswap (u64-or (u64-shl (u64-and q# (u64 16777215)) 24) (u64-shr q# 32))) 16)))
-
-  ;; The 24-bit group of the four characters w, with a bit above it set when one is outside the alphabet.
-  (def- url-group4 ((w i64)) -> i64
-    (let* ((c (fxand w (x4 127)))
-           (up (fx- (above4 c 64) (above4 c 90))) (low (fx- (above4 c 96) (above4 c 122))) (dig (fx- (above4 c 47) (above4 c 57)))
-           (dash (fx- (above4 c 44) (above4 c 45))) (line (fx- (above4 c 94) (above4 c 95)))
-           (bad (fxor (fxand (fxshr w 7) (x4 1)) (fxxor (x4 1) (fxor (fxor up low) (fxor dig (fxor dash line))))))
-           (v (fx+ (fx- (fx- (fx- c (fx* up 65)) (fx* low 71)) (fx* line 32)) (fx+ (fx* dig 4) (fx* dash 17)))))
-      (fxor (fxshl bad 24)
-            (fxand (fxor (fxor (fxshl (fxand v 63) 18) (fxshl (fxand v 16128) 4)) (fxor (fxand (fxshr v 10) 4032) (fxshr v 24))) 16777215))))
-
-  ;; Append the three bytes of the group w.
-  (def- push-group ((out !strbuf) (w i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-u16! out (fxor (fxand (fxshr w 16) 255) (fxand w 65280))) (fxand w 255)))
-
-  ;; The group of the last two or three characters s[i..], filled up with 'A' (six zero bits).
-  (def- url-last-group ((s str) (i i64) (rem i64)) -> i64
-    (url-group4 (if (fx= rem 2) (fxor (bytes-u16-at s i) 1094778880)
-                  (fxor (fxor (bytes-u16-at s i) (fxshl (byte s (fx+ i 2)) 16)) 1090519040))))
-
-  ;; Decode s[i..n), none, two or three characters, and finish; bad is not zero after a character outside the alphabet. The
-  ;; unused bits of a short last group must be zero.
-  (def- url-dec-last ((out !strbuf) (s str) (i i64) (n i64) (bad i64)) -> (? str)
-    (let ((rem (fx- n i)))
-      (cond
-        ((fx= rem 0) (if (ct-bad? (fx- 0 bad)) nil (strbuf-to-str out)))
-        ((fx= rem 2)
-         (let* ((w (url-last-group s i rem)) ((o !strbuf) (strbuf-push-byte! out (fxand (fxshr w 16) 255))))
-           (if (ct-bad? (fx- 0 (fxor bad (fxor (fxshr w 24) (fxand w 65535))))) nil (strbuf-to-str o))))
-        (t
-         (let* ((w (url-last-group s i rem))
-                ((o !strbuf) (strbuf-push-u16! out (fxor (fxand (fxshr w 16) 255) (fxand w 65280)))))
-           (if (ct-bad? (fx- 0 (fxor bad (fxor (fxshr w 24) (fxand w 255))))) nil (strbuf-to-str o)))))))
-
-  ;; Decode s[i..n), at most seven characters, and finish.
-  (def- url-dec-tail ((out !strbuf) (s str) (i i64) (n i64) (bad i64)) -> (? str)
-    (if (fx< (fx- n i) 4) (url-dec-last out s i n bad)
-      (let ((w (url-group4 (bytes-u32-at s i)))) (url-dec-last (push-group out w) s (fx+ i 4) n (fxor bad (fxshr w 24))))))
-
-  ;; Decode s[i..], eight characters at a time while they last.
-  (def- url-dec-loop ((out !strbuf) (s str) (i i64) (bad i64)) -> (? str)
-    (if (fx> (fx+ i 8) (len s)) (url-dec-tail out s i (len s) bad)
-      (url-sextets8 (bytes-u64-at s i) v b
-        (let ((p (pack8 v)))
-          (url-dec-loop (strbuf-push-u16! (strbuf-push-u32! out (cast (u64-and p 4294967295))) (cast (u64-and (u64-shr p 32) 65535)))
-                        s (fx+ i 8) (fxor bad (any-bad8 b)))))))
-
-  ;; Not zero when a character of the groups s[i..end) is outside the alphabet, or bad is not zero.
-  (def- url-scan ((s str) (i i64) (end i64) (bad i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 8) end) (url-sextets8 (bytes-u64-at s i) _v b (url-scan s (fx+ i 8) end (fxor bad (any-bad8 b)))))
-      ((fx< i end) (fxor bad (fxshr (url-group4 (bytes-u32-at s i)) 24)))
-      (t bad)))
-
-  ;; Why base64url-nopad-decode-ct refuses s, found without storing any output: 1 for the length, 2 for a character outside
-  ;; the alphabet in a full group of four, 3 for one in the shorter last group, 4 for unused bits that are not zero, and 0
-  ;; for valid text. The first that applies counts. This number is public, like the verdict. All characters are read before
-  ;; the first branch on it, so its timing does not show where a bad one is.
-  (def base64url-nopad-check-ct ((s str)) -> i64
-    (let* ((rem (fxand (len s) 3)) (end (fx- (len s) rem)))
-      (if (fx= rem 1) 1
-        (let* ((bad (url-scan s 0 end 0)) (w (if (fx= rem 0) 0 (url-last-group s end rem))))
-          (cond
-            ((ct-bad? (fx- 0 bad)) 2)
-            ((ct-bad? (fx- 0 (fxshr w 24))) 3)
-            ((ct-bad? (fx- 0 (fxand w (if (fx= rem 2) 65535 255)))) 4)
-            (t 0))))))
-
-  ;; base64url-nopad-decode for secrets, with its limit; nil when it gives an error. Text over the limit is only checked.
-  (def base64url-nopad-decode-ct ((s str)) -> (? str)
-    (let* ((n (len s)) (size (fx/ (fx* 3 n) 4)))
-      (cond
-        ((fx= (fxand n 3) 1) nil)
-        ((fx<= size 67108864) (url-dec-loop (strbuf-new size) s 0 0))
-        ((fx= (base64url-nopad-check-ct s) 0) (limit-error))
-        (t nil))))
-
-  ;; True when the characters s[i..16) are in the alphabet, eight at a time, and so are s[14..22), and the four unused bits
-  ;; of the last one are zero; bad is not zero after a character outside the alphabet.
-  (def- url-id16-loop ((s str) (i i64) (bad i64)) -> bool
-    (if (fx< i 16)
-      (url-sextets8 (bytes-u64-at s i) _v b
-        (url-id16-loop s (fx+ i 8) (fxor bad (any-bad8 b))))
-      (let ((g (url-group4 (bytes-u32-at s 14))) (h (url-group4 (bytes-u32-at s 18))))
-        (not (ct-bad? (fx- 0 (fxor bad (fxor (fxshr (fxor g h) 24) (fxand h 15)))))))))
-
-  ;; True when s is the unpadded Base64url text of 16 bytes (22 characters), checked without decoding.
-  (def base64url-id16-ct? ((s str)) -> bool
-    (and (fx= (len s) 22) (url-id16-loop s 0 0)))
+  ;; Padded standard Base64 of secret bytes (see base64_ct).
+  (def base64-encode-ct ((data str)) -> str (ct/base64-encode-ct data))
+  ;; Strict decoding of padded standard Base64 text that is secret; nil when invalid (see base64_ct).
+  (def base64-decode-ct ((s str)) -> (? str) (ct/base64-decode-ct s))
+  ;; Secret bytes as 64-column lines, each ended by LF, appended to out (see base64_ct).
+  (def base64-encode-pem-ct-into! ((s str) (out !strbuf)) -> !strbuf (ct/base64-encode-pem-ct-into! s out))
+  ;; 'A' for any standard alphabet byte, and c itself otherwise (see base64_ct).
+  (def base64-ct-blank ((c i64)) -> i64 (ct/base64-ct-blank c))
+  ;; True when a PEM label marks secret bytes (see base64_ct).
+  (def pem-secret-label? ((label str)) -> bool (ct/pem-secret-label? label))
+  ;; Unpadded Base64url of secret bytes (see base64_ct).
+  (def base64url-nopad-encode-ct ((data str)) -> str (ct/base64url-nopad-encode-ct data))
+  ;; Strict decoding of unpadded Base64url text that is secret; nil when invalid (see base64_ct).
+  (def base64url-nopad-decode-ct ((s str)) -> (? str) (ct/base64url-nopad-decode-ct s))
+  ;; Why base64url-nopad-decode-ct refuses s, 0 to 4 (see base64_ct).
+  (def base64url-nopad-check-ct ((s str)) -> i64 (ct/base64url-nopad-check-ct s))
+  ;; True when s is the unpadded Base64url text of 16 bytes (see base64_ct).
+  (def base64url-id16-ct? ((s str)) -> bool (ct/base64url-id16-ct? s))
 
   ;; Encode raw bytes as canonical padded RFC 4648 Section 4 Base64.
   (def base64-encode ((data str)) -> str (encode-with data (std-alpha) t))

@@ -27,7 +27,7 @@
   (import web.html :as html)
   (import web.mw :as mw)
   (import crypto :as crypto)
-  (import base64 :as b64)
+  (import base64_ct :as b64)
 
   ;; == 1. Entropy, flash, session & user ==
   ;; Raw SID bytes whose base64url encoding is needed only when starting or rotating a session.

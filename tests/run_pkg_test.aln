@@ -4709,11 +4709,12 @@
       (rat run-pure-a64 "semver" "tests/stdlib/text/semver_test.aln")))
     (http1-section-row)
     ;; Section base64: standalone RFC 4648 Base64/Base64url and Base32 codecs across all optimization and GC modes.
-    (sec "base64" '((rat run-pdf-compiles ("base64" "base32"))
+    (sec "base64" '((rat run-pdf-compiles ("base64" "base64_ct" "base32"))
       (ra run-modes "base32 --strict-types --caps none" "tests/stdlib/codec/base32_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "base32" "tests/stdlib/codec/base32_test.aln")
       (ra run-modes "base64 --strict-types --caps none" "tests/stdlib/codec/base64_test.aln" strict "ALL_TESTS_PASSED" all)
       (ra run-opt-fallback-dual "base64" "lib/algorithms_mods/base64.aln")
+      (ra run-opt-fallback-dual "base64_ct" "lib/algorithms_mods/base64_ct.aln")
       (rat run-pure-a64 "base64" "tests/stdlib/codec/base64_test.aln")))
     ;; Section csv: strict codec and table conformance across backends, plus native parser throughput.
     (sec "csv" '((rat run-pdf-compiles ("data.csv" "data.csv_par"))

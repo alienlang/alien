@@ -4,7 +4,7 @@
   (import result :as res)
   (import base32 :as b32)
   (import crypto :as crypto)
-  (import base64 :as b64)
+  (import base64_ct :as b64)
   (import x509_crypto :as xc)
   (import webauth_jwks :as jwks)
   (import json :as json)
