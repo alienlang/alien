@@ -217,10 +217,8 @@
        (let ((f (fx- m 4503599627370496)))
          (values 27 (fxor (fxshl sg 31) (fxor (fxshl (fx+ e 1023) 20) (fxshr f 32))) (fxand f 4294967295))))
       (t (let ((k (fxshr m (fx- -1022 e)))) (values 27 (fxor (fxshl sg 31) (fxshr k 32)) (fxand k 4294967295))))))
-  ;; Reinterprets a dynamic value only after checking its runtime representation.
-  (def- (narrow a b) ((v a)) -> b (let ((y (if (eq 0 1) 0 v))) y))
-  ;; Extracts a fixnum IEEE-754 bit pattern from a scaled float whose biased exponent is < 256.
-  (def- f64-fix-bits ((x f64)) -> i64 (narrow (f64->bits x)))
+  ;; Extracts a fixnum IEEE-754 bit pattern from a scaled float whose biased exponent is < 256 (checked, never assumed).
+  (def- f64-fix-bits ((x f64)) -> i64 (match (f64->bits x) ((: b i64) b) (_ (error "cbor: float bits exceed the fixnum range"))))
   ;; Scales a positive float with biased exponent in [0..1024] into [0..255] and adds base to its exponent.
   (def- f64-parts-low ((ax f64) (base i64)) -> (values i64 i64)
     (let* ((sc (cond ((f64< ax 1.2882297539194267e-231) 1.0) ((f64< ax 7.458340731200207e-155) 1.727233711018889e-77)
