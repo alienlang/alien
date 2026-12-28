@@ -1,0 +1,233 @@
+;;; Requests for the four dispatchers. Each names the trace row, the verb, the parameter kinds of the launches
+;;; it makes ("p" for 8 bytes, "i" for 4, segments split by semicolons) and the words after the verb.
+
+(module w28_pure_drivers.frame_trace_cases
+  (import w28_pure_drivers.frame_trace_core :as c)
+  (export c1d! wh! om! ot! force-tile! max-smem! cpu-cases! c1d-cases! c1d-reject-cases! wh-cases!
+          wh-reject-cases! om-cases! ot-cases!)
+
+  ;; One request to each dispatcher.
+  (def c1d! ((x c/TraceCtx) (name str) (verb str) (kinds str) (args str)) -> bool !ffi
+    (c/run! x name 0 verb kinds args))
+  (def wh! ((x c/TraceCtx) (name str) (verb str) (kinds str) (args str)) -> bool !ffi
+    (c/run! x name 1 verb kinds args))
+  (def om! ((x c/TraceCtx) (name str) (verb str) (kinds str) (args str)) -> bool !ffi
+    (c/run! x name 2 verb kinds args))
+  (def ot! ((x c/TraceCtx) (name str) (verb str) (kinds str) (args str)) -> bool !ffi
+    (c/run! x name 3 verb kinds args))
+
+  ;; CPU sessions refuse every verb the same way.
+  (def cpu-cases! ((x c/TraceCtx)) -> bool !ffi
+    (c1d! x "cpu-c1d-arity" "C1D_CONV" "" "1")
+    (c1d! x "cpu-c1d-prep" "C1D_PREPARE" "" "")
+    (c1d! x "cpu-c1d-nope" "C1D_NOPE" "" "")
+    (wh! x "cpu-wh-nope" "WHISPER_NOPE" "" "")
+    (wh! x "cpu-wh-arity" "WHISPER_DFT_POWER" "" "1")
+    (wh! x "cpu-wh-zero-arity" "WHISPER_ZERO" "" "1 2")
+    (om! x "cpu-om-nope" "OMNI_NOPE" "" "")
+    (om! x "cpu-om-prep" "OMNI_PREPARE" "" "")
+    (ot! x "cpu-ot-prep" "OT_PREPARE" "" "")
+    (ot! x "cpu-ot-nope" "OT_NOPE" "" "")
+    (c1d! x "cpu-other" "ZZZ" "" ""))
+
+  ;; Parameter kinds of the convolution and split-K convolution kernels.
+  (def- c1dw () -> str "pppppppppppiiiiiiiiipipppp")
+  (def- c1dsw () -> str "pipppppppiiii")
+
+  ;; Pin the tile choice, or let the planner choose with -1.
+  (def force-tile! ((x c/TraceCtx) (tile i64)) -> bool !ffi
+    (c/put-num! x (c/tracectx-st x) "RtState.cu.c1d_force_tile" tile))
+
+  ;; Set the shared-memory limit that the planner respects.
+  (def max-smem! ((x c/TraceCtx) (bytes i64)) -> bool !ffi
+    (c/put-num! x (c/tracectx-st x) "RtState.cu.c1d_max_smem" bytes))
+
+  ;; Every tile in both modes, the 32-channel stages, and split-K.
+  (def- tile-cases! ((x c/TraceCtx) (tile i64)) -> bool !ffi
+    (if (fx= tile 4) nil
+      (let ((name (cat "c1d-conv-t" (str tile))))
+        (force-tile! x tile)
+        (c1d! x (cat name "-x3") "C1D_CONV" (c1dw) "$f0 $f1 0 0 0 0 0 0 0 $f9 0 0 256 200 64 192 1 1 0 0 0 3")
+        (c1d! x (cat name "-x1") "C1D_CONV" (c1dw) "$f0 $f1 0 0 0 0 0 0 0 $f9 0 0 256 200 64 192 1 1 0 0 1 1")
+        (if (fx< tile 3)
+          (c1d! x (cat name "-k32") "C1D_CONV" (c1dw)
+                "$f0 $f1 $f2 $f3 $f4 $f5 $f6 $f7 $f8 $f9 $f10 0 256 200 64 192 5 1 2 48 0 3")
+          nil)
+        (tile-cases! x (fx+ tile 1)))))
+
+  ;; Convolution verbs that reach the device.
+  (def c1d-cases! ((x c/TraceCtx)) -> bool !ffi
+    (tile-cases! x 0)
+    (force-tile! x -1)
+    (c1d! x "c1d-conv-one" "C1D_CONV" (c1dw) "$f0 $f1 0 0 0 0 0 0 0 $f9 0 0 1 1 16 8 1 1 0 0 0 3")
+    (c1d! x "c1d-conv-bias" "C1D_CONV" (c1dw) "$f0 $f1 $f2 0 0 0 0 0 0 $f9 0 0 64 56 32 96 5 2 4 0 1 3")
+    (c1d! x "c1d-conv-res" "C1D_CONV" (c1dw) "$f0 $f1 0 $f3 0 0 0 0 0 $f9 0 0 64 56 32 96 5 2 4 0 1 3")
+    (c1d! x "c1d-conv-inplace" "C1D_CONV" (c1dw) "$f0 $f1 0 $f9 $f4 0 0 0 0 $f9 0 0 64 56 32 96 5 2 4 0 1 3")
+    (c1d! x "c1d-conv-snake-in" "C1D_CONV" (c1dw) "$f0 $f1 0 0 0 $f5 $f6 0 0 $f9 0 0 64 56 32 96 5 2 4 0 1 3")
+    (c1d! x "c1d-conv-snake-out" "C1D_CONV" (c1dw) "$f0 $f1 0 0 0 0 0 $f7 $f8 $f9 0 0 64 56 32 96 5 2 4 48 1 3")
+    (c1d! x "c1d-conv-y2" "C1D_CONV" (c1dw) "$f0 $f1 0 0 0 0 0 $f7 $f8 $f9 $f10 0 64 56 32 96 5 2 4 48 1 3")
+    (force-tile! x 1)
+    (c1d! x "c1d-conv-split" "C1D_CONV" (cat (c1dw) ";" (c1dsw))
+          "$f0 $f1 $f2 $f3 $f4 0 0 $f7 $f8 $f9 $f10 $f11 128 120 1024 64 5 1 2 32 0 3")
+    (c/arm! x (c/W-FAIL-LAUNCH) 2)
+    (c1d! x "c1d-conv-split-fail2" "C1D_CONV" (cat (c1dw) ";" (c1dsw))
+          "$f0 $f1 $f2 $f3 $f4 0 0 $f7 $f8 $f9 $f10 $f11 128 120 1024 64 5 1 2 32 0 3")
+    (c/arm! x (c/W-FAIL-LAUNCH) 1)
+    (c1d! x "c1d-conv-fail1" "C1D_CONV" (c1dw) "$f0 $f1 0 0 0 0 0 0 0 $f9 0 0 64 56 32 96 1 1 0 0 0 3")
+    (force-tile! x -1)
+    (c1d! x "c1d-final" "C1D_FINAL" "ppiipp" "$f0 $f1 100 48 $f2 $f3")
+    (c1d! x "c1d-final-one" "C1D_FINAL" "ppiipp" "$f0 $f1 1 1 $f2 $f3")
+    (c/arm! x (c/W-FAIL-LAUNCH) 1)
+    (c1d! x "c1d-final-fail" "C1D_FINAL" "ppiipp" "$f0 $f1 100 48 $f2 $f3")
+    (c1d! x "c1d-wattn" "C1D_WATTN" "ppiiii" "$f0 $f1 32 4 16 0.125")
+    (c1d! x "c1d-wattn-one" "C1D_WATTN" "ppiiii" "$f0 $f1 1 1 1 1")
+    (c1d! x "c1d-res" "C1D_RES" (c1dw) "$f0 $f1 $f2 $f3 $f4 $f5 $f6 $f7 $f8 $f9 $f10 129 96 7 3 18")
+    (c1d! x "c1d-res-plain" "C1D_RES" (c1dw) "$f0 $f1 $f2 $f3 $f4 $f5 $f6 $f7 0 0 0 1 96 1 1 0")
+    (c1d! x "c1d-res-na" "C1D_RES" (c1dw) "$f0 $f1 $f2 $f3 $f4 $f5 $f6 $f7 $f8 $f9 0 64 96 3 1 2")
+    (c/arm! x (c/W-FAIL-LAUNCH) 1)
+    (c1d! x "c1d-res-fail" "C1D_RES" (c1dw) "$f0 $f1 $f2 $f3 $f4 $f5 $f6 $f7 $f8 $f9 $f10 129 96 7 3 18")
+    (c/capture! x t)
+    (c1d! x "c1d-capture" "C1D_CONV" (cat (c1dw) ";" (c1dsw))
+          "$f0 $f1 $f2 $f3 $f4 $f5 $f6 $f7 $f8 $f9 $f10 $f11 256 200 64 192 5 1 2 48 0 3")
+    (c/capture! x nil))
+
+  ;; Rejected convolution requests, then the prepare verb.
+  (def c1d-reject-cases! ((x c/TraceCtx)) -> bool !ffi
+    ;; Rejections keep the parent's precedence: dims before slots, parse before lookup.
+    (c1d! x "c1d-bad-dims" "C1D_CONV" "" "999999 $f1 0 0 0 0 0 0 0 $f9 0 0 0 256 64 192 3 1 2 64 1 3")
+    (c1d! x "c1d-bad-slot" "C1D_CONV" "" "999999 $f1 0 0 0 0 0 0 0 $f9 0 0 256 200 64 192 5 1 2 48 0 3")
+    (c1d! x "c1d-bad-last" "C1D_CONV" "" "$f0 $f1 0 0 0 0 0 0 0 $f9 0 0 256 200 64 192 3 1 2 64 1 x")
+    (c1d! x "c1d-bad-epi" "C1D_CONV" "" "$f0 $f1 0 0 0 0 0 0 0 $f9 0 0 256 200 64 192 3 1 2 64 2 3")
+    (c1d! x "c1d-alias" "C1D_CONV" "" "$f0 $f1 0 0 0 0 0 0 0 $f0 0 0 64 56 32 96 1 1 0 0 0 3")
+    (c1d! x "c1d-wattn-badfloat" "C1D_WATTN" "" "$f0 $f1 32 4 16 1e999")
+    (c1d! x "c1d-wattn-neg" "C1D_WATTN" "" "$f0 $f1 32 4 16 -1")
+    (c1d! x "c1d-final-bad" "C1D_FINAL" "" "$f0 $f0 100 48 $f2 $f3")
+    (c1d! x "c1d-res-bad" "C1D_RES" "" "$f0 $f1 $f2 $f3 $f4 $f5 $f6 $f7 $f8 0 $f10 129 96 7 3 18")
+    (max-smem! x 64)
+    (c1d! x "c1d-smem" "C1D_CONV" "" "$f0 $f1 0 0 0 0 0 0 0 $f9 0 0 256 200 64 192 5 1 2 48 0 3")
+    (c1d! x "c1d-res-smem" "C1D_RES" "" "$f0 $f1 $f2 $f3 $f4 $f5 $f6 $f7 0 0 0 64 96 3 1 2")
+    (max-smem! x 163840)
+    (c1d! x "c1d-prep" "C1D_PREPARE" "" ""))
+
+  ;; Whisper verbs that reach the device.
+  (def wh-cases! ((x c/TraceCtx)) -> bool !ffi
+    (wh! x "wh-frame" "WHISPER_AUDIO_FRAME" "ppiii" "$f0 $f1 2 480 3")
+    (wh! x "wh-frame-one" "WHISPER_AUDIO_FRAME" "ppiii" "$f0 $f1 1 400 1")
+    (wh! x "wh-dft" "WHISPER_DFT_POWER" "ppp" "$f0 $f1 7")
+    (wh! x "wh-mel" "WHISPER_LOG_MEL_NORM" "ppiiii" "$f0 $h1 2 8 4")
+    (wh! x "wh-mel-clip" "WHISPER_LOG_MEL_NORM" "ppiiii" "$f0 $f1 2 8 4 3")
+    (wh! x "wh-wprep" "WHISPER_CONV1D_WPREP" "ppiii" "$h0 $h1 4 8 3")
+    (wh! x "wh-im2col" "WHISPER_IM2COL_CONV1" "ppiii" "$h0 $h1 2 8 4")
+    (wh! x "wh-gelu-im" "WHISPER_GELU_IM2COL_S2" "ppiii" "$h0 $h1 2 8 16")
+    (wh! x "wh-gelu" "WHISPER_GELU_EXACT" "ppp" "$h0 $h1 1024")
+    (wh! x "wh-gelu-one" "WHISPER_GELU_EXACT" "ppp" "$h0 $h0 8")
+    (wh! x "wh-gelu-pos" "WHISPER_GELU_ADD_POS" "pppiii" "$h0 $h1 $h2 3 5 56")
+    ;; Each optional layernorm operand on its own, then together.
+    (wh! x "wh-ln" "WHISPER_LAYERNORM_F16" "pppppppiii" "$h0 0 0 $h3 $h4 0 $h6 4 64 0.001")
+    (wh! x "wh-ln-res" "WHISPER_LAYERNORM_F16" "pppppppiii" "$h0 $h1 0 $h3 $h4 0 $h6 4 64 0.001")
+    (wh! x "wh-ln-rb" "WHISPER_LAYERNORM_F16" "pppppppiii" "$h0 0 $h2 $h3 $h4 0 $h6 4 64 0.001")
+    (wh! x "wh-ln-xs" "WHISPER_LAYERNORM_F16" "pppppppiii" "$h0 0 0 $h3 $h4 $h5 $h6 1 8 0")
+    (wh! x "wh-ln-all" "WHISPER_LAYERNORM_F16" "pppppppiii" "$h0 $h1 $h2 $h3 $h4 $h5 $h6 4 64 0.001")
+    (wh! x "wh-qkv" "WHISPER_SPLIT_QKV_BHSD" "ppppiiii" "$h0 $h1 $h2 $h3 3 5 7 88")
+    (wh! x "wh-kv" "WHISPER_SPLIT_KV_BHSD" "pppiiii" "$h0 $h1 $h2 3 5 7 88")
+    (wh! x "wh-bhsd" "WHISPER_BHSD_TO_BSD" "ppiiii" "$h0 $h1 3 5 7 88")
+    (wh! x "wh-enc" "WHISPER_ENC_ATTN_F16" "ppppiii" "$h0 $h1 $h2 $h3 2 4 128 64 0.125")
+    (wh! x "wh-enc-one" "WHISPER_ENC_ATTN_F16" "ppppiii" "$h0 $h1 $h2 $h3 1 1 1 64 0.125")
+    (wh! x "wh-embed" "WHISPER_DEC_EMBED_LN" "ppppppppiiiii" "$ii0 $ii1 $h2 $h3 $h4 $h5 $h6 $h7 2 64 128 16 0.001")
+    (wh! x "wh-self" "WHISPER_SELF_ATTN_DECODE" "pppppiiii" "$h0 $h1 $h2 $h3 $ii4 2 4 16 64 0.125")
+    (wh! x "wh-cross1" "WHISPER_CROSS_ATTN_DECODE" "pppppiiiii" "$h0 $h1 $h2 $h3 0 2 4 16 64 1 0.125")
+    (wh! x "wh-cross2" "WHISPER_CROSS_ATTN_DECODE" "pppppiiiii;ppii" "$h0 $h1 $h2 $h3 $f4 2 4 16 64 3 0.125")
+    (c/arm! x (c/W-FAIL-LAUNCH) 2)
+    (wh! x "wh-cross-fail2" "WHISPER_CROSS_ATTN_DECODE" "pppppiiiii;ppii" "$h0 $h1 $h2 $h3 $f4 2 4 16 64 3 0.125")
+    ;; M=1 selects the GEMV, which takes one parameter fewer.
+    (wh! x "wh-smallm1" "WHISPER_F16_GEMM_SMALLM" "ppppiii" "$h0 $h1 $h2 $h3 1 80 64 1")
+    (wh! x "wh-smallm1-nobias" "WHISPER_F16_GEMM_SMALLM" "ppppiii" "$h0 $h1 0 $h3 1 80 64 0")
+    (wh! x "wh-smallm4" "WHISPER_F16_GEMM_SMALLM" "ppppiiii" "$h0 $h1 $h2 $h3 4 96 64 1")
+    (wh! x "wh-argmax" "WHISPER_ARGMAX_STEP" "ppppiiiiii" "$h0 $ii1 0 0 2 64 80 4 0")
+    (wh! x "wh-argmax-ho" "WHISPER_ARGMAX_STEP" "ppppiiiiii" "$h0 $ii1 $ii2 0 2 64 80 4 1")
+    (wh! x "wh-argmax-pp" "WHISPER_ARGMAX_STEP" "ppppiiiiii" "$f0 $ii1 0 $ii3 1 8 16 2 0")
+    (wh! x "wh-cast" "WHISPER_CAST_F16_TO_F32" "ppp" "$h0 $f1 1")
+    (wh! x "wh-pos" "WHISPER_POS_SET" "pi" "$ii0 7")
+    (wh! x "wh-pos-neg" "WHISPER_POS_SET" "pi" "$ii0 -3")
+    (wh! x "wh-adv" "WHISPER_POS_ADVANCE" "pi" "$ii0 1")
+    (wh! x "wh-tables" "WHISPER_MEL_TABLES" "" "$f0 $f1")
+    (c/arm! x (c/W-FAIL-H2D) 1)
+    (wh! x "wh-tables-fail" "WHISPER_MEL_TABLES" "" "$f0 $f1"))
+
+  ;; A two-launch Whisper capture, then rejected requests.
+  (def wh-reject-cases! ((x c/TraceCtx)) -> bool !ffi
+    (c/capture! x t)
+    (wh! x "wh-capture" "WHISPER_CROSS_ATTN_DECODE" "pppppiiiii;ppii" "$h0 $h1 $h2 $h3 $f4 2 4 16 64 3 0.125")
+    (c/capture! x nil)
+    (wh! x "wh-bad-last" "WHISPER_ENC_ATTN_F16" "" "$h0 $h1 $h2 $h3 2 4 128 64 x")
+    (wh! x "wh-bad-float" "WHISPER_LAYERNORM_F16" "" "$h0 0 0 $h3 $h4 0 $h6 4 64 -0.001")
+    (wh! x "wh-bad-slot" "WHISPER_DFT_POWER" "" "999999 $f1 7")
+    (wh! x "wh-bad-dims" "WHISPER_DFT_POWER" "" "$f0 $f1 0")
+    (wh! x "wh-bad-int" "WHISPER_DFT_POWER" "" "$f0 $f1 2147483648")
+    (wh! x "wh-nope" "WHISPER_NOPE" "" "")
+    (wh! x "wh-prep" "WHISPER_PREPARE" "" ""))
+
+  ;; Omni verbs, captures and rejections.
+  (def om-cases! ((x c/TraceCtx)) -> bool !ffi
+    (om! x "om-mel" "OMNI_MEL" "pippii;pip" "$f0 $f1 $f2 $b3 480 3 128")
+    (c/arm! x (c/W-FAIL-LAUNCH) 2)
+    (om! x "om-mel-fail2" "OMNI_MEL" "pippii;pip" "$f0 $f1 $f2 $b3 480 3 128")
+    (om! x "om-conv1" "OMNI_AUDIO_CONV1" "piiiipppiii" "$b0 $b1 $b2 $b3 100 128 64 48")
+    (om! x "om-conv1-one" "OMNI_AUDIO_CONV1" "piiiipppiii" "$b0 $b1 $b2 $b3 1 3 8 1")
+    (om! x "om-im2col" "OMNI_IM2COL_S2" "ppiiiiii" "$b0 $b1 2 8 12 64 1")
+    (om! x "om-feat" "OMNI_FEAT_CF" "ppiii" "$b0 $b1 2 8 12 64")
+    (om! x "om-pos" "OMNI_AUDIO_POS" "piiii" "$b0 7 128 100")
+    (om! x "om-pos-one" "OMNI_AUDIO_POS" "piiii" "$b0 1 4 1")
+    (om! x "om-win" "OMNI_WIN_ATTN" "ppppiiii" "$b0 $b1 $b2 $b3 104 2 128 52")
+    (om! x "om-group" "OMNI_MOE_GROUP" "pppii" "$ii0 $ii1 $ii2 12 8 2")
+    (om! x "om-group-one" "OMNI_MOE_GROUP" "pppii" "$ii0 $ii1 $ii2 1 1 1")
+    (om! x "om-gu" "OMNI_MOE_W4_GU" "ppppppiiii" "$b0 $uu1 $f2 $ii3 $ii4 $b5 8 256 128 6 2")
+    (om! x "om-down" "OMNI_MOE_W4_DOWN" "pppppppiii;ppii" "$b0 $uu1 $f2 $f3 $ii4 $ii5 $f6 $b7 8 256 128 6 2")
+    (c/arm! x (c/W-FAIL-LAUNCH) 2)
+    (om! x "om-down-fail2" "OMNI_MOE_W4_DOWN" "pppppppiii;ppii" "$b0 $uu1 $f2 $f3 $ii4 $ii5 $f6 $b7 8 256 128 6 2")
+    (om! x "om-vit" "OMNI_VIT_POS" "ppiiiii" "$b0 $b1 6 4 2 8 64")
+    (om! x "om-filters" "OMNI_MEL_FILTERS" "" "$f0 400 128 16000 8000")
+    (c/capture! x t)
+    (om! x "om-capture" "OMNI_MOE_W4_DOWN" "pppppppiii;ppii" "$b0 $uu1 $f2 $f3 $ii4 $ii5 $f6 $b7 8 256 128 6 2")
+    (om! x "om-capture-filters" "OMNI_MEL_FILTERS" "" "$f0 400 128 16000 8000")
+    (c/capture! x nil)
+    (om! x "om-bad-last" "OMNI_VIT_POS" "" "$b0 $b1 4 4 2 8 x")
+    (om! x "om-bad-slot" "OMNI_VIT_POS" "" "$b0 999999 6 4 2 8 64")
+    (om! x "om-bad-dims" "OMNI_VIT_POS" "" "$b0 $b1 0 4 2 8 64")
+    (om! x "om-alias" "OMNI_MEL" "" "$f0 $f1 $f0 $b3 480 3 128")
+    (om! x "om-loadw4-nofile" "OMNI_LOAD_W4" "" "1 $uu0 $f1 name")
+    (om! x "om-prep" "OMNI_PREPARE" "" ""))
+
+  ;; Omni talker verbs, captures and rejections.
+  (def ot-cases! ((x c/TraceCtx)) -> bool !ffi
+    (ot! x "ot-attn" "OT_ATTN_DEC" "ppppppppppiiiiiip"
+          "$b0 $b1 $b2 $b3 $b4 $b5 $b6 $b7 $ii8 $ii9 2 1 16 8 0.001 0.125 $ii10")
+    (ot! x "ot-attn-noctl" "OT_ATTN_DEC" "ppppppppppiiiiiip"
+          "$b0 $b1 $b2 $b3 $b4 $b5 $b6 $b7 $ii8 $ii9 1 1 16 1 0.001 0.125 0")
+    (ot! x "ot-route" "OT_MOE_ROUTE" "ppppiiiipppp" "$b0 $b1 $b2 $b3 8 64 2 0.001 $ii4 $f5 $f6 $ii7")
+    (ot! x "ot-dec-gu" "OT_MOE_DEC_GU" "pppppiiiiip" "$b0 $ii1 $b2 $b3 $b4 128 64 96 2 6 $ii5")
+    (ot! x "ot-dec-down" "OT_MOE_DEC_DOWN" "pppppppiiiiip" "$b0 $ii1 $f2 $f3 $b4 $b5 $b6 128 64 96 2 6 $ii7")
+    (ot! x "ot-rows" "OT_ROUTE_ROWS" "piiipppi" "$b0 20 8 2 $ii1 $f2 $f3 4")
+    (ot! x "ot-rows-one" "OT_ROUTE_ROWS" "piiipppi" "$b0 16 8 1 $ii1 $f2 $f3 1")
+    (ot! x "ot-gu" "OT_MOE_GU" "pppppiiii" "$b0 $b1 $uu2 $uu3 $b4 4 32 128 8 2")
+    (ot! x "ot-down" "OT_MOE_DOWN" "ppppppiii" "$b0 $b1 $f2 $uu3 $uu4 $f5 4 64 128 8 2")
+    (ot! x "ot-combine" "OT_MOE_COMBINE" "pppppii" "$f0 $ii1 $b2 $f3 $b4 3 64 2")
+    (ot! x "ot-cp" "OT_CP_INPUT" "pppipipiip" "$b0 $b1 $b2 16 $b3 8 $ii4 0 64 $ii5")
+    (ot! x "ot-frame" "OT_FRAME_EMBED" "ppipippippipip" "$ii0 $b1 16 $b2 8 $b3 $ii4 4 $b5 $b6 64 $ii7 2 $ii8")
+    (ot! x "ot-sample" "OT_SAMPLE" "piiiiiiiiipiiipp" "$b0 64 5 0.9 1.25 123 1 2 0 1.5 0 3 9 7 $ii2 16 $ii3")
+    (ot! x "ot-sample-seen" "OT_SAMPLE" "piiiiiiiiipiiipp"
+          "$b0 64 5 0.9 1.25 4294967295 0 2 1 1.5 $ii1 3 9 7 $ii2 16 $ii3")
+    (ot! x "ot-c2w" "OT_C2W_EMBED" "piipiipi" "$ii0 20 3 $f1 12 9 $f2 5 63")
+    (c/arm! x (c/W-FAIL-LAUNCH) 1)
+    (ot! x "ot-fail" "OT_ROUTE_ROWS" "piiipppi" "$b0 20 8 2 $ii1 $f2 $f3 4")
+    (c/capture! x t)
+    (ot! x "ot-capture" "OT_ATTN_DEC" "ppppppppppiiiiiip"
+          "$b0 $b1 $b2 $b3 $b4 $b5 $b6 $b7 $ii8 $ii9 2 1 16 8 0.001 0.125 $ii10")
+    (c/capture! x nil)
+    ;; A bad float must be refused before any slot is looked up, which the stamped list shows.
+    (ot! x "ot-bad-float" "OT_MOE_ROUTE" "" "$b0 $b1 $b2 $b3 8 64 2 0 $ii4 $f5 $f6 $ii7")
+    (ot! x "ot-bad-last" "OT_ROUTE_ROWS" "" "$b0 20 8 2 $ii1 $f2 $f3 x")
+    (ot! x "ot-bad-slot" "OT_ROUTE_ROWS" "" "999999 20 8 2 $ii1 $f2 $f3 4")
+    (ot! x "ot-bad-dims" "OT_ROUTE_ROWS" "" "$b0 20 8 2 $ii1 $f2 $f2 4")
+    (ot! x "ot-sample-bad-seed" "OT_SAMPLE" "" "$b0 64 4 0.9 1 4294967296 0 0 0 1 0 0 0 1 $ii2 16 $ii3")
+    (ot! x "ot-prep" "OT_PREPARE" "" "")))

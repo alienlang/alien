@@ -1,619 +1,143 @@
-;;; Fake-driver trace for the conv1d, whisper, omni and omni-talker dispatchers. The runner
-;;; supplies the runtime include, and the body pins launches, parameters, errors and state.
+;;; Build and run the fake-driver trace of the conv1d, whisper, omni and omni-talker dispatchers, plus the
+;;; span checks of their call-frame leaves. The drivers are Alien programs under w28_pure_drivers/. They
+;;; link with the unmodified runtime translation unit, whose trapping UBSan still covers all of its C code.
+;;; The Alien drivers themselves carry no sanitizer.
+
 (module m18_c8b_frame_trace_fixtures
-  (export frame-trace-body)
+  (export run-frame-trace! run-frame-guards!)
 
-  ;; Trace source section 1 of 6, kept short enough for the function cap.
-  (def- trace-1 () -> str
-    (string-join
-      (list
-        "#include <assert.h>"
-        "#include <fenv.h>"
-        "#include <sys/mman.h>"
-        "/* Fake CUDA driver that records every call the real dispatchers make, in order, with the exact"
-        " * bytes of each kernel parameter. The trace also covers the return code, error text, payload,"
-        " * errno, floating-point flags, stamped slots and graph-capture handles, so a frame that drops a"
-        " * launch, swaps a parameter or checks something in a different order changes the digest. */"
-        "static char g_tr[1 << 20];"
-        "static size_t g_trn;"
-        "static int g_launch_n, g_fail_launch, g_fail_h2d, g_h2d_n, g_fail_alloc, g_alloc_n, g_load_mode, g_fail_fn, g_null_fn, g_fn_n;"
-        "static const char *g_widths[16];"
-        "static uint8_t g_seen[700];"
-        "static void tr(const char *fmt, ...) {"
-        "    va_list ap; va_start(ap, fmt);"
-        "    int n = vsnprintf(g_tr + g_trn, sizeof(g_tr) - g_trn, fmt, ap);"
-        "    va_end(ap);"
-        "    assert(n > 0 && g_trn + (size_t)n < sizeof(g_tr));"
-        "    g_trn += (size_t)n;"
-        "}"
-        "static CUresult fk_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,"
-        "                          unsigned bz, unsigned smem, CUstream s, void **p, void **x) {"
-        "    if ((uintptr_t)f < 700) g_seen[(uintptr_t)f] = 1;"
-        "    const char *w = g_launch_n < 16 ? g_widths[g_launch_n] : \"\";"
-        "    tr(\" launch fn=%d g=%u,%u,%u b=%u,%u,%u smem=%u s=%d x=%d p=\", (int)(uintptr_t)f, gx, gy, gz, bx, by, bz,"
-        "       smem, s != NULL, x != NULL);"
-        "    for (int i = 0; w && w[i]; ++i) {"
-        "        if (w[i] == 'p') { uint64_t v; memcpy(&v, p[i], 8); tr(\"%016llx,\", (unsigned long long)v); }"
-        "        else { uint32_t v; memcpy(&v, p[i], 4); tr(\"%08x,\", v); }"
-        "    }"
-        "    g_launch_n++;"
-        "    return g_fail_launch == g_launch_n ? (CUresult)719 : CUDA_SUCCESS;"
-        "}"
-        "static CUresult fk_h2d(CUdeviceptr d, const void *s, size_t n) {"
-        "    uint64_t h = 14695981039346656037ULL;"
-        "    for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t *)s)[i]) * 1099511628211ULL;"
-        "    tr(\" h2d=%016llx/%zu/%016llx\", (unsigned long long)d, n, (unsigned long long)h);"
-        "    return g_fail_h2d == ++g_h2d_n ? (CUresult)718 : CUDA_SUCCESS;"
-        "}"
-        "static CUresult fk_d2h_async(void *d, CUdeviceptr s, size_t n, CUstream st) {"
-        "    (void)st; memset(d, 0, n); tr(\" d2h=%016llx/%zu\", (unsigned long long)s, n); return CUDA_SUCCESS;"
-        "}"
-        "static CUresult fk_memset8(CUdeviceptr d, unsigned char v, size_t n, CUstream s) {"
-        "    (void)s; tr(\" memset8=%016llx/%u/%zu\", (unsigned long long)d, v, n); return CUDA_SUCCESS;"
-        "}"
-        "static CUresult fk_memset32(CUdeviceptr d, unsigned v, size_t n, CUstream s) {"
-        "    (void)s; tr(\" memset32=%016llx/%u/%zu\", (unsigned long long)d, v, n); return CUDA_SUCCESS;"
-        "}"
-        "static CUresult fk_sync(CUstream s) { (void)s; tr(\" sync\"); return CUDA_SUCCESS; }"
-        "static int g_load_n, g_unload_n;"
-        "static CUresult fk_unload(CUmodule m) { ++g_unload_n; tr(\" unload=%d\", (int)(uintptr_t)m); return CUDA_SUCCESS; }"
-        "static CUresult fk_alloc(CUdeviceptr *p, size_t n) {"
-        "    static uint64_t a = 0x700000000000ULL;"
-        "    if (g_fail_alloc == ++g_alloc_n) { tr(\" alloc-fail=%zu\", n); return (CUresult)2; }"
-        "    *p = a; a += (n + 4095) & ~4095ULL; tr(\" alloc=%016llx/%zu\", (unsigned long long)*p, n); return CUDA_SUCCESS;"
-        "}"
-        "static CUresult fk_free(CUdeviceptr p) { tr(\" free=%016llx\", (unsigned long long)p); return CUDA_SUCCESS; }"
-        "static CUresult fk_h2d_async(CUdeviceptr d, const void *s, size_t n, CUstream x) { (void)x; return fk_h2d(d, s, n); }"
-        "static CUresult fk_load(CUmodule *m, const void *img, unsigned n, CUjit_option *o, void **v) {"
-        "    uint64_t h = 14695981039346656037ULL; const uint8_t *b = (const uint8_t *)img;"
-        "    for (size_t i = 0; b[i]; ++i) h = (h ^ b[i]) * 1099511628211ULL;"
-        "    ++g_load_n; tr(\" load=%016llx/%zu/%u/%d/%d\", (unsigned long long)h, strlen((const char *)img), n, o != NULL, v != NULL);"
-        "    *m = g_load_mode == 2 ? NULL : (CUmodule)(uintptr_t)77;"
-        "    return g_load_mode == 1 ? (CUresult)200 : CUDA_SUCCESS;"
-        "}"
-        "static CUresult fk_getfn(CUfunction *f, CUmodule m, const char *name) {"
-        "    int k = ++g_fn_n; tr(\" getfn=%d/%s\", (int)(uintptr_t)m, name);"
-        "    *f = g_null_fn == k ? NULL : (CUfunction)(uintptr_t)(2000 + k);"
-        "    return g_fail_fn == k ? (CUresult)500 : CUDA_SUCCESS;"
-        "}"
-        "static CUresult fk_attr(int *v, int a, CUdevice d) { tr(\" attr=%d/%d\", a, (int)d); *v = a == 97 ? 163840 : 108; return CUDA_SUCCESS; }"
-        "static RtState *st;"
-        "static char ec[64], eb[512], pl[256];"
-        "static int g_ns, g_epoch;"
-        "static char *H(RtDtype dt, int64_t n) {"
-        "    static char tok[256][32];"
-        "    const int k = ++g_ns; assert(k < 256);"
-        "    RtSlot *s = &st->slots[k]; memset(s, 0, sizeof(*s));"
-        "    s->in_use = true; s->gen = 1; s->is_cuda = true; s->dtype = dt; s->numel = n;"
-        "    s->nbytes = (size_t)n * rt_dtype_size(dt); s->alloc_bytes = s->nbytes;"
-        "    s->dev_ptr = (CUdeviceptr)(0x7f0000000000ULL + ((uint64_t)k << 32));"
-        "    snprintf(tok[k], sizeof(tok[k]), \"%llu\", (unsigned long long)rt_make_handle(k, 1));"
-        "    return tok[k];"
-        "}"
-        "typedef int (*Disp)(RtState *, const char *, char **, int, char *, size_t, char *, char *, size_t);"
-        "static int run_once(const char *name, Disp d, const char *verb, const char *widths, char **a, int na) {"
-        "    char *t[40] = {\"1\", \"EXT\", (char *)verb};"
-        "    static char wbuf[16][40];"
-        "    assert(na <= 36);"
-        "    for (int i = 0; i < na; ++i) t[3 + i] = a[i];"
-        "    for (int i = 0; i < 16; ++i) { g_widths[i] = \"\"; wbuf[i][0] = 0; }"
-        "    if (widths) {"
-        )
-      "\n"))
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (import w28_pure_drivers.dwarf_layout :as dl)
 
-  ;; Trace source section 2 of 6, kept short enough for the function cap.
-  (def- trace-2 () -> str
-    (string-join
-      (list
-        "        int k = 0; const char *p = widths;"
-        "        while (*p && k < 16) {"
-        "            const char *e = strchr(p, ';'); size_t n = e ? (size_t)(e - p) : strlen(p);"
-        "            assert(n < sizeof(wbuf[0])); memcpy(wbuf[k], p, n); wbuf[k][n] = 0; g_widths[k] = wbuf[k]; ++k;"
-        "            if (!e) break;"
-        "            p = e + 1;"
-        "        }"
-        "    }"
-        "    memset(ec, 0, sizeof(ec)); memset(eb, 0, sizeof(eb)); strcpy(pl, \"SENTINEL\");"
-        "    g_launch_n = 0; g_h2d_n = 0; g_alloc_n = 0; g_fn_n = 0;"
-        "    st->comp_epoch = (uint64_t)(++g_epoch) + 1000;"
-        "    uint64_t before = st->cuda_launches;"
-        "    tr(\"%s:\", name);"
-        "    errno = 42; feclearexcept(FE_ALL_EXCEPT);"
-        "    int rc = d(st, verb, t, 3 + na, pl, sizeof(pl), ec, eb, sizeof(eb));"
-        "    int en = errno, fp = fetestexcept(FE_ALL_EXCEPT);"
-        "    /* The staged-upload helper times a failed copy with floating-point division, and whether"
-        "     * that division is inexact depends on the compiler. The dispatch behavior doesn't. */"
-        "    if (strcmp(name, \"om-loadw4-fail-upload\") == 0) fp = 0;"
-        "    tr(\" rc=%d ec=[%s] eb=[%s] pl=[%s] errno=%d fp=%d launches=%llu poisoned=%d stamped=\", rc, ec, eb, pl, en, fp,"
-        "       (unsigned long long)(st->cuda_launches - before), st->poisoned);"
-        "    for (int i = 1; i <= g_ns; ++i) if (st->slots[i].last_use_epoch == st->comp_epoch) tr(\"%d,\", i);"
-        "    if (st->cu.is_capturing) {"
-        "        RtCudaGraph *g = &st->cgraphs[st->cu.capturing_gid];"
-        "        tr(\" capture=\");"
-        "        for (size_t i = 0; i < g->n_flash_handles; ++i) tr(\"%llu,\", (unsigned long long)g->flash_handles[i]);"
-        "    }"
-        "    tr(\"\\n\");"
-        "    g_fail_launch = 0; g_fail_h2d = 0; g_fail_alloc = 0; g_load_mode = 0; g_fail_fn = 0; g_null_fn = 0;"
-        "    return rc == 1 && st->cuda_launches > before;"
-        "}"
-        "static void capture_on(void); static void capture_off(void);"
-        "/* Repeat every successful device command under capture, so the parent digest pins each"
-        " * verb's capture count and handles rather than one example per family. */"
-        "static void run(const char *name, Disp d, const char *verb, const char *widths, char **a, int na) {"
-        "    if (run_once(name, d, verb, widths, a, na) && !st->cu.is_capturing) {"
-        "        char nm[80]; snprintf(nm, sizeof(nm), \"%s-capture\", name);"
-        "        capture_on(); (void)run_once(nm, d, verb, widths, a, na); capture_off();"
-        "    }"
-        "}"
-        "#define C1D rt_cuda_conv1d_try_dispatch"
-        "#define WH rt_cuda_whisper_try_dispatch"
-        "#define OMNI rt_cuda_omni_try_dispatch"
-        "#define OT rt_cuda_omni_talker_try_dispatch"
-        "#define A(...) (char *[]){__VA_ARGS__}, (int)(sizeof((char *[]){__VA_ARGS__}) / sizeof(char *))"
-        "#define NONE NULL, 0"
-        "static char *f[14], *b[14], *h[14], *ii[14], *uu[14];"
-        "static void capture_on(void) {"
-        "    st->cu.is_capturing = true; st->cu.capturing_gid = 1;"
-        "    free(st->cgraphs[1].flash_handles); memset(&st->cgraphs[1], 0, sizeof(st->cgraphs[1]));"
-        "}"
-        "static void capture_off(void) { st->cu.is_capturing = false; }"
-        "static void test_cpu(void) {"
-        "    run(\"cpu-c1d-arity\", C1D, \"C1D_CONV\", \"\", A(\"1\"));"
-        "    run(\"cpu-c1d-prep\", C1D, \"C1D_PREPARE\", \"\", NONE);"
-        "    run(\"cpu-c1d-nope\", C1D, \"C1D_NOPE\", \"\", NONE);"
-        "    run(\"cpu-wh-nope\", WH, \"WHISPER_NOPE\", \"\", NONE);"
-        "    run(\"cpu-wh-arity\", WH, \"WHISPER_DFT_POWER\", \"\", A(\"1\"));"
-        "    run(\"cpu-wh-zero-arity\", WH, \"WHISPER_ZERO\", \"\", A(\"1\", \"2\"));"
-        "    run(\"cpu-om-nope\", OMNI, \"OMNI_NOPE\", \"\", NONE);"
-        "    run(\"cpu-om-prep\", OMNI, \"OMNI_PREPARE\", \"\", NONE);"
-        "    run(\"cpu-ot-prep\", OT, \"OT_PREPARE\", \"\", NONE);"
-        "    run(\"cpu-ot-nope\", OT, \"OT_NOPE\", \"\", NONE);"
-        "    run(\"cpu-other\", C1D, \"ZZZ\", \"\", NONE);"
-        "}"
-        "#define C1DW \"pppppppppppiiiiiiiiipipppp\""
-        "#define C1DSW \"pipppppppiiii\""
-        "static void test_c1d(void) {"
-        "    /* Every tile in both modes, the 32-channel stages, and split-K. */"
-        "    for (int tile = 0; tile < 4; ++tile) {"
-        "        st->cu.c1d_force_tile = tile;"
-        "        char nm[32];"
-        "        snprintf(nm, sizeof(nm), \"c1d-conv-t%d-x3\", tile);"
-        "        run(nm, C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"256\",\"200\",\"64\",\"192\",\"1\",\"1\",\"0\",\"0\",\"0\",\"3\"));"
-        "        snprintf(nm, sizeof(nm), \"c1d-conv-t%d-x1\", tile);"
-        "        run(nm, C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"256\",\"200\",\"64\",\"192\",\"1\",\"1\",\"0\",\"0\",\"1\",\"1\"));"
-        "        if (tile < 3) {"
-        "            snprintf(nm, sizeof(nm), \"c1d-conv-t%d-k32\", tile);"
-        "            run(nm, C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],\"0\",\"256\",\"200\",\"64\",\"192\",\"5\",\"1\",\"2\",\"48\",\"0\",\"3\"));"
-        "        }"
-        "    }"
-        "    st->cu.c1d_force_tile = -1;"
-        "    run(\"c1d-conv-one\", C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"1\",\"1\",\"16\",\"8\",\"1\",\"1\",\"0\",\"0\",\"0\",\"3\"));"
-        "    run(\"c1d-conv-bias\", C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],f[2],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"64\",\"56\",\"32\",\"96\",\"5\",\"2\",\"4\",\"0\",\"1\",\"3\"));"
-        "    run(\"c1d-conv-res\", C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],\"0\",f[3],\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"64\",\"56\",\"32\",\"96\",\"5\",\"2\",\"4\",\"0\",\"1\",\"3\"));"
-        "    run(\"c1d-conv-inplace\", C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],\"0\",f[9],f[4],\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"64\",\"56\",\"32\",\"96\",\"5\",\"2\",\"4\",\"0\",\"1\",\"3\"));"
-        "    run(\"c1d-conv-snake-in\", C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],\"0\",\"0\",\"0\",f[5],f[6],\"0\",\"0\",f[9],\"0\",\"0\",\"64\",\"56\",\"32\",\"96\",\"5\",\"2\",\"4\",\"0\",\"1\",\"3\"));"
-        "    run(\"c1d-conv-snake-out\", C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],\"0\",\"0\",\"0\",\"0\",\"0\",f[7],f[8],f[9],\"0\",\"0\",\"64\",\"56\",\"32\",\"96\",\"5\",\"2\",\"4\",\"48\",\"1\",\"3\"));"
-        "    run(\"c1d-conv-y2\", C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],\"0\",\"0\",\"0\",\"0\",\"0\",f[7],f[8],f[9],f[10],\"0\",\"64\",\"56\",\"32\",\"96\",\"5\",\"2\",\"4\",\"48\",\"1\",\"3\"));"
-        "    st->cu.c1d_force_tile = 1;"
-        "    run(\"c1d-conv-split\", C1D, \"C1D_CONV\", C1DW \";\" C1DSW, A(f[0],f[1],f[2],f[3],f[4],\"0\",\"0\",f[7],f[8],f[9],f[10],f[11],\"128\",\"120\",\"1024\",\"64\",\"5\",\"1\",\"2\",\"32\",\"0\",\"3\"));"
-        "    g_fail_launch = 2;"
-        "    run(\"c1d-conv-split-fail2\", C1D, \"C1D_CONV\", C1DW \";\" C1DSW, A(f[0],f[1],f[2],f[3],f[4],\"0\",\"0\",f[7],f[8],f[9],f[10],f[11],\"128\",\"120\",\"1024\",\"64\",\"5\",\"1\",\"2\",\"32\",\"0\",\"3\"));"
-        "    g_fail_launch = 1;"
-        "    run(\"c1d-conv-fail1\", C1D, \"C1D_CONV\", C1DW, A(f[0],f[1],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"64\",\"56\",\"32\",\"96\",\"1\",\"1\",\"0\",\"0\",\"0\",\"3\"));"
-        "    st->cu.c1d_force_tile = -1;"
-        "    run(\"c1d-final\", C1D, \"C1D_FINAL\", \"ppiipp\", A(f[0],f[1],\"100\",\"48\",f[2],f[3]));"
-        "    run(\"c1d-final-one\", C1D, \"C1D_FINAL\", \"ppiipp\", A(f[0],f[1],\"1\",\"1\",f[2],f[3]));"
-        "    g_fail_launch = 1;"
-        "    run(\"c1d-final-fail\", C1D, \"C1D_FINAL\", \"ppiipp\", A(f[0],f[1],\"100\",\"48\",f[2],f[3]));"
-        )
-      "\n"))
+  ;; Directory of this suite and its drivers.
+  (def- root () -> str "tests/ml/ffi/host_leaves")
 
-  ;; Trace source section 3 of 6, kept short enough for the function cap.
-  (def- trace-3 () -> str
-    (string-join
-      (list
-        "    run(\"c1d-wattn\", C1D, \"C1D_WATTN\", \"ppiiii\", A(f[0],f[1],\"32\",\"4\",\"16\",\"0.125\"));"
-        "    run(\"c1d-wattn-one\", C1D, \"C1D_WATTN\", \"ppiiii\", A(f[0],f[1],\"1\",\"1\",\"1\",\"1\"));"
-        "    run(\"c1d-res\", C1D, \"C1D_RES\", C1DW, A(f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],\"129\",\"96\",\"7\",\"3\",\"18\"));"
-        "    run(\"c1d-res-plain\", C1D, \"C1D_RES\", C1DW, A(f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],\"0\",\"0\",\"0\",\"1\",\"96\",\"1\",\"1\",\"0\"));"
-        "    run(\"c1d-res-na\", C1D, \"C1D_RES\", C1DW, A(f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],\"0\",\"64\",\"96\",\"3\",\"1\",\"2\"));"
-        "    g_fail_launch = 1;"
-        "    run(\"c1d-res-fail\", C1D, \"C1D_RES\", C1DW, A(f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],\"129\",\"96\",\"7\",\"3\",\"18\"));"
-        "    capture_on();"
-        "    run(\"c1d-capture\", C1D, \"C1D_CONV\", C1DW \";\" C1DSW, A(f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],f[9],f[10],f[11],\"256\",\"200\",\"64\",\"192\",\"5\",\"1\",\"2\",\"48\",\"0\",\"3\"));"
-        "    capture_off();"
-        "    /* Rejections keep the parent's precedence: dims before slots, parse before lookup. */"
-        "    run(\"c1d-bad-dims\", C1D, \"C1D_CONV\", \"\", A(\"999999\",f[1],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"0\",\"256\",\"64\",\"192\",\"3\",\"1\",\"2\",\"64\",\"1\",\"3\"));"
-        "    run(\"c1d-bad-slot\", C1D, \"C1D_CONV\", \"\", A(\"999999\",f[1],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"256\",\"200\",\"64\",\"192\",\"5\",\"1\",\"2\",\"48\",\"0\",\"3\"));"
-        "    run(\"c1d-bad-last\", C1D, \"C1D_CONV\", \"\", A(f[0],f[1],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"256\",\"200\",\"64\",\"192\",\"3\",\"1\",\"2\",\"64\",\"1\",\"x\"));"
-        "    run(\"c1d-bad-epi\", C1D, \"C1D_CONV\", \"\", A(f[0],f[1],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"256\",\"200\",\"64\",\"192\",\"3\",\"1\",\"2\",\"64\",\"2\",\"3\"));"
-        "    run(\"c1d-alias\", C1D, \"C1D_CONV\", \"\", A(f[0],f[1],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[0],\"0\",\"0\",\"64\",\"56\",\"32\",\"96\",\"1\",\"1\",\"0\",\"0\",\"0\",\"3\"));"
-        "    run(\"c1d-wattn-badfloat\", C1D, \"C1D_WATTN\", \"\", A(f[0],f[1],\"32\",\"4\",\"16\",\"1e999\"));"
-        "    run(\"c1d-wattn-neg\", C1D, \"C1D_WATTN\", \"\", A(f[0],f[1],\"32\",\"4\",\"16\",\"-1\"));"
-        "    run(\"c1d-final-bad\", C1D, \"C1D_FINAL\", \"\", A(f[0],f[0],\"100\",\"48\",f[2],f[3]));"
-        "    run(\"c1d-res-bad\", C1D, \"C1D_RES\", \"\", A(f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],f[8],\"0\",f[10],\"129\",\"96\",\"7\",\"3\",\"18\"));"
-        "    st->cu.c1d_max_smem = 64;"
-        "    run(\"c1d-smem\", C1D, \"C1D_CONV\", \"\", A(f[0],f[1],\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",\"0\",f[9],\"0\",\"0\",\"256\",\"200\",\"64\",\"192\",\"5\",\"1\",\"2\",\"48\",\"0\",\"3\"));"
-        "    run(\"c1d-res-smem\", C1D, \"C1D_RES\", \"\", A(f[0],f[1],f[2],f[3],f[4],f[5],f[6],f[7],\"0\",\"0\",\"0\",\"64\",\"96\",\"3\",\"1\",\"2\"));"
-        "    st->cu.c1d_max_smem = 163840;"
-        "    run(\"c1d-prep\", C1D, \"C1D_PREPARE\", \"\", NONE);"
-        "}"
-        "static void test_wh(void) {"
-        "    run(\"wh-frame\", WH, \"WHISPER_AUDIO_FRAME\", \"ppiii\", A(f[0],f[1],\"2\",\"480\",\"3\"));"
-        "    run(\"wh-frame-one\", WH, \"WHISPER_AUDIO_FRAME\", \"ppiii\", A(f[0],f[1],\"1\",\"400\",\"1\"));"
-        "    run(\"wh-dft\", WH, \"WHISPER_DFT_POWER\", \"ppp\", A(f[0],f[1],\"7\"));"
-        "    run(\"wh-mel\", WH, \"WHISPER_LOG_MEL_NORM\", \"ppiiii\", A(f[0],h[1],\"2\",\"8\",\"4\"));"
-        "    run(\"wh-mel-clip\", WH, \"WHISPER_LOG_MEL_NORM\", \"ppiiii\", A(f[0],f[1],\"2\",\"8\",\"4\",\"3\"));"
-        "    run(\"wh-wprep\", WH, \"WHISPER_CONV1D_WPREP\", \"ppiii\", A(h[0],h[1],\"4\",\"8\",\"3\"));"
-        "    run(\"wh-im2col\", WH, \"WHISPER_IM2COL_CONV1\", \"ppiii\", A(h[0],h[1],\"2\",\"8\",\"4\"));"
-        "    run(\"wh-gelu-im\", WH, \"WHISPER_GELU_IM2COL_S2\", \"ppiii\", A(h[0],h[1],\"2\",\"8\",\"16\"));"
-        "    run(\"wh-gelu\", WH, \"WHISPER_GELU_EXACT\", \"ppp\", A(h[0],h[1],\"1024\"));"
-        "    run(\"wh-gelu-one\", WH, \"WHISPER_GELU_EXACT\", \"ppp\", A(h[0],h[0],\"8\"));"
-        "    run(\"wh-gelu-pos\", WH, \"WHISPER_GELU_ADD_POS\", \"pppiii\", A(h[0],h[1],h[2],\"3\",\"5\",\"56\"));"
-        "    /* Each optional layernorm operand on its own, then together. */"
-        "    run(\"wh-ln\", WH, \"WHISPER_LAYERNORM_F16\", \"pppppppiii\", A(h[0],\"0\",\"0\",h[3],h[4],\"0\",h[6],\"4\",\"64\",\"0.001\"));"
-        "    run(\"wh-ln-res\", WH, \"WHISPER_LAYERNORM_F16\", \"pppppppiii\", A(h[0],h[1],\"0\",h[3],h[4],\"0\",h[6],\"4\",\"64\",\"0.001\"));"
-        "    run(\"wh-ln-rb\", WH, \"WHISPER_LAYERNORM_F16\", \"pppppppiii\", A(h[0],\"0\",h[2],h[3],h[4],\"0\",h[6],\"4\",\"64\",\"0.001\"));"
-        "    run(\"wh-ln-xs\", WH, \"WHISPER_LAYERNORM_F16\", \"pppppppiii\", A(h[0],\"0\",\"0\",h[3],h[4],h[5],h[6],\"1\",\"8\",\"0\"));"
-        "    run(\"wh-ln-all\", WH, \"WHISPER_LAYERNORM_F16\", \"pppppppiii\", A(h[0],h[1],h[2],h[3],h[4],h[5],h[6],\"4\",\"64\",\"0.001\"));"
-        "    run(\"wh-qkv\", WH, \"WHISPER_SPLIT_QKV_BHSD\", \"ppppiiii\", A(h[0],h[1],h[2],h[3],\"3\",\"5\",\"7\",\"88\"));"
-        "    run(\"wh-kv\", WH, \"WHISPER_SPLIT_KV_BHSD\", \"pppiiii\", A(h[0],h[1],h[2],\"3\",\"5\",\"7\",\"88\"));"
-        "    run(\"wh-bhsd\", WH, \"WHISPER_BHSD_TO_BSD\", \"ppiiii\", A(h[0],h[1],\"3\",\"5\",\"7\",\"88\"));"
-        "    run(\"wh-enc\", WH, \"WHISPER_ENC_ATTN_F16\", \"ppppiii\", A(h[0],h[1],h[2],h[3],\"2\",\"4\",\"128\",\"64\",\"0.125\"));"
-        "    run(\"wh-enc-one\", WH, \"WHISPER_ENC_ATTN_F16\", \"ppppiii\", A(h[0],h[1],h[2],h[3],\"1\",\"1\",\"1\",\"64\",\"0.125\"));"
-        "    run(\"wh-embed\", WH, \"WHISPER_DEC_EMBED_LN\", \"ppppppppiiiii\", A(ii[0],ii[1],h[2],h[3],h[4],h[5],h[6],h[7],\"2\",\"64\",\"128\",\"16\",\"0.001\"));"
-        "    run(\"wh-self\", WH, \"WHISPER_SELF_ATTN_DECODE\", \"pppppiiii\", A(h[0],h[1],h[2],h[3],ii[4],\"2\",\"4\",\"16\",\"64\",\"0.125\"));"
-        "    run(\"wh-cross1\", WH, \"WHISPER_CROSS_ATTN_DECODE\", \"pppppiiiii\", A(h[0],h[1],h[2],h[3],\"0\",\"2\",\"4\",\"16\",\"64\",\"1\",\"0.125\"));"
-        "    run(\"wh-cross2\", WH, \"WHISPER_CROSS_ATTN_DECODE\", \"pppppiiiii;ppii\", A(h[0],h[1],h[2],h[3],f[4],\"2\",\"4\",\"16\",\"64\",\"3\",\"0.125\"));"
-        "    g_fail_launch = 2;"
-        "    run(\"wh-cross-fail2\", WH, \"WHISPER_CROSS_ATTN_DECODE\", \"pppppiiiii;ppii\", A(h[0],h[1],h[2],h[3],f[4],\"2\",\"4\",\"16\",\"64\",\"3\",\"0.125\"));"
-        "    /* M=1 selects the GEMV, which takes one parameter fewer. */"
-        "    run(\"wh-smallm1\", WH, \"WHISPER_F16_GEMM_SMALLM\", \"ppppiii\", A(h[0],h[1],h[2],h[3],\"1\",\"80\",\"64\",\"1\"));"
-        "    run(\"wh-smallm1-nobias\", WH, \"WHISPER_F16_GEMM_SMALLM\", \"ppppiii\", A(h[0],h[1],\"0\",h[3],\"1\",\"80\",\"64\",\"0\"));"
-        "    run(\"wh-smallm4\", WH, \"WHISPER_F16_GEMM_SMALLM\", \"ppppiiii\", A(h[0],h[1],h[2],h[3],\"4\",\"96\",\"64\",\"1\"));"
-        "    run(\"wh-argmax\", WH, \"WHISPER_ARGMAX_STEP\", \"ppppiiiiii\", A(h[0],ii[1],\"0\",\"0\",\"2\",\"64\",\"80\",\"4\",\"0\"));"
-        "    run(\"wh-argmax-ho\", WH, \"WHISPER_ARGMAX_STEP\", \"ppppiiiiii\", A(h[0],ii[1],ii[2],\"0\",\"2\",\"64\",\"80\",\"4\",\"1\"));"
-        "    run(\"wh-argmax-pp\", WH, \"WHISPER_ARGMAX_STEP\", \"ppppiiiiii\", A(f[0],ii[1],\"0\",ii[3],\"1\",\"8\",\"16\",\"2\",\"0\"));"
-        "    run(\"wh-cast\", WH, \"WHISPER_CAST_F16_TO_F32\", \"ppp\", A(h[0],f[1],\"1\"));"
-        "    run(\"wh-pos\", WH, \"WHISPER_POS_SET\", \"pi\", A(ii[0],\"7\"));"
-        "    run(\"wh-pos-neg\", WH, \"WHISPER_POS_SET\", \"pi\", A(ii[0],\"-3\"));"
-        "    run(\"wh-adv\", WH, \"WHISPER_POS_ADVANCE\", \"pi\", A(ii[0],\"1\"));"
-        "    run(\"wh-tables\", WH, \"WHISPER_MEL_TABLES\", \"\", A(f[0],f[1]));"
-        "    g_fail_h2d = 1;"
-        "    run(\"wh-tables-fail\", WH, \"WHISPER_MEL_TABLES\", \"\", A(f[0],f[1]));"
-        "    capture_on();"
-        "    run(\"wh-capture\", WH, \"WHISPER_CROSS_ATTN_DECODE\", \"pppppiiiii;ppii\", A(h[0],h[1],h[2],h[3],f[4],\"2\",\"4\",\"16\",\"64\",\"3\",\"0.125\"));"
-        "    capture_off();"
-        "    run(\"wh-bad-last\", WH, \"WHISPER_ENC_ATTN_F16\", \"\", A(h[0],h[1],h[2],h[3],\"2\",\"4\",\"128\",\"64\",\"x\"));"
-        "    run(\"wh-bad-float\", WH, \"WHISPER_LAYERNORM_F16\", \"\", A(h[0],\"0\",\"0\",h[3],h[4],\"0\",h[6],\"4\",\"64\",\"-0.001\"));"
-        "    run(\"wh-bad-slot\", WH, \"WHISPER_DFT_POWER\", \"\", A(\"999999\",f[1],\"7\"));"
-        "    run(\"wh-bad-dims\", WH, \"WHISPER_DFT_POWER\", \"\", A(f[0],f[1],\"0\"));"
-        "    run(\"wh-bad-int\", WH, \"WHISPER_DFT_POWER\", \"\", A(f[0],f[1],\"2147483648\"));"
-        "    run(\"wh-nope\", WH, \"WHISPER_NOPE\", \"\", NONE);"
-        "    run(\"wh-prep\", WH, \"WHISPER_PREPARE\", \"\", NONE);"
-        "}"
-        "static void test_om(void) {"
-        "    run(\"om-mel\", OMNI, \"OMNI_MEL\", \"pippii;pip\", A(f[0],f[1],f[2],b[3],\"480\",\"3\",\"128\"));"
-        "    g_fail_launch = 2;"
-        "    run(\"om-mel-fail2\", OMNI, \"OMNI_MEL\", \"pippii;pip\", A(f[0],f[1],f[2],b[3],\"480\",\"3\",\"128\"));"
-        "    run(\"om-conv1\", OMNI, \"OMNI_AUDIO_CONV1\", \"piiiipppiii\", A(b[0],b[1],b[2],b[3],\"100\",\"128\",\"64\",\"48\"));"
-        "    run(\"om-conv1-one\", OMNI, \"OMNI_AUDIO_CONV1\", \"piiiipppiii\", A(b[0],b[1],b[2],b[3],\"1\",\"3\",\"8\",\"1\"));"
-        "    run(\"om-im2col\", OMNI, \"OMNI_IM2COL_S2\", \"ppiiiiii\", A(b[0],b[1],\"2\",\"8\",\"12\",\"64\",\"1\"));"
-        "    run(\"om-feat\", OMNI, \"OMNI_FEAT_CF\", \"ppiii\", A(b[0],b[1],\"2\",\"8\",\"12\",\"64\"));"
-        "    run(\"om-pos\", OMNI, \"OMNI_AUDIO_POS\", \"piiii\", A(b[0],\"7\",\"128\",\"100\"));"
-        "    run(\"om-pos-one\", OMNI, \"OMNI_AUDIO_POS\", \"piiii\", A(b[0],\"1\",\"4\",\"1\"));"
-        )
-      "\n"))
+  ;; Static functions and data of the runtime that the driver reaches by name.
+  (def- private-syms () -> (list str)
+    (list "rt_cuda_conv1d_try_dispatch" "rt_cuda_whisper_try_dispatch" "rt_cuda_omni_try_dispatch"
+          "rt_cuda_omni_talker_try_dispatch" "rt_wh_shutdown" "rt_omni_shutdown" "rt_ot_shutdown" "rt_st_state"
+          "rt_st_dtypes"))
 
-  ;; Trace source section 4 of 6, kept short enough for the function cap.
-  (def- trace-4 () -> str
-    (string-join
-      (list
-        "    run(\"om-win\", OMNI, \"OMNI_WIN_ATTN\", \"ppppiiii\", A(b[0],b[1],b[2],b[3],\"104\",\"2\",\"128\",\"52\"));"
-        "    run(\"om-group\", OMNI, \"OMNI_MOE_GROUP\", \"pppii\", A(ii[0],ii[1],ii[2],\"12\",\"8\",\"2\"));"
-        "    run(\"om-group-one\", OMNI, \"OMNI_MOE_GROUP\", \"pppii\", A(ii[0],ii[1],ii[2],\"1\",\"1\",\"1\"));"
-        "    run(\"om-gu\", OMNI, \"OMNI_MOE_W4_GU\", \"ppppppiiii\", A(b[0],uu[1],f[2],ii[3],ii[4],b[5],\"8\",\"256\",\"128\",\"6\",\"2\"));"
-        "    run(\"om-down\", OMNI, \"OMNI_MOE_W4_DOWN\", \"pppppppiii;ppii\", A(b[0],uu[1],f[2],f[3],ii[4],ii[5],f[6],b[7],\"8\",\"256\",\"128\",\"6\",\"2\"));"
-        "    g_fail_launch = 2;"
-        "    run(\"om-down-fail2\", OMNI, \"OMNI_MOE_W4_DOWN\", \"pppppppiii;ppii\", A(b[0],uu[1],f[2],f[3],ii[4],ii[5],f[6],b[7],\"8\",\"256\",\"128\",\"6\",\"2\"));"
-        "    run(\"om-vit\", OMNI, \"OMNI_VIT_POS\", \"ppiiiii\", A(b[0],b[1],\"6\",\"4\",\"2\",\"8\",\"64\"));"
-        "    run(\"om-filters\", OMNI, \"OMNI_MEL_FILTERS\", \"\", A(f[0],\"400\",\"128\",\"16000\",\"8000\"));"
-        "    capture_on();"
-        "    run(\"om-capture\", OMNI, \"OMNI_MOE_W4_DOWN\", \"pppppppiii;ppii\", A(b[0],uu[1],f[2],f[3],ii[4],ii[5],f[6],b[7],\"8\",\"256\",\"128\",\"6\",\"2\"));"
-        "    run(\"om-capture-filters\", OMNI, \"OMNI_MEL_FILTERS\", \"\", A(f[0],\"400\",\"128\",\"16000\",\"8000\"));"
-        "    capture_off();"
-        "    run(\"om-bad-last\", OMNI, \"OMNI_VIT_POS\", \"\", A(b[0],b[1],\"4\",\"4\",\"2\",\"8\",\"x\"));"
-        "    run(\"om-bad-slot\", OMNI, \"OMNI_VIT_POS\", \"\", A(b[0],\"999999\",\"6\",\"4\",\"2\",\"8\",\"64\"));"
-        "    run(\"om-bad-dims\", OMNI, \"OMNI_VIT_POS\", \"\", A(b[0],b[1],\"0\",\"4\",\"2\",\"8\",\"64\"));"
-        "    run(\"om-alias\", OMNI, \"OMNI_MEL\", \"\", A(f[0],f[1],f[0],b[3],\"480\",\"3\",\"128\"));"
-        "    run(\"om-loadw4-nofile\", OMNI, \"OMNI_LOAD_W4\", \"\", A(\"1\",uu[0],f[1],\"name\"));"
-        "    run(\"om-prep\", OMNI, \"OMNI_PREPARE\", \"\", NONE);"
-        "}"
-        "static void test_ot(void) {"
-        "    run(\"ot-attn\", OT, \"OT_ATTN_DEC\", \"ppppppppppiiiiiip\", A(b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],ii[8],ii[9],\"2\",\"1\",\"16\",\"8\",\"0.001\",\"0.125\",ii[10]));"
-        "    run(\"ot-attn-noctl\", OT, \"OT_ATTN_DEC\", \"ppppppppppiiiiiip\", A(b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],ii[8],ii[9],\"1\",\"1\",\"16\",\"1\",\"0.001\",\"0.125\",\"0\"));"
-        "    run(\"ot-route\", OT, \"OT_MOE_ROUTE\", \"ppppiiiipppp\", A(b[0],b[1],b[2],b[3],\"8\",\"64\",\"2\",\"0.001\",ii[4],f[5],f[6],ii[7]));"
-        "    run(\"ot-dec-gu\", OT, \"OT_MOE_DEC_GU\", \"pppppiiiiip\", A(b[0],ii[1],b[2],b[3],b[4],\"128\",\"64\",\"96\",\"2\",\"6\",ii[5]));"
-        "    run(\"ot-dec-down\", OT, \"OT_MOE_DEC_DOWN\", \"pppppppiiiiip\", A(b[0],ii[1],f[2],f[3],b[4],b[5],b[6],\"128\",\"64\",\"96\",\"2\",\"6\",ii[7]));"
-        "    run(\"ot-rows\", OT, \"OT_ROUTE_ROWS\", \"piiipppi\", A(b[0],\"20\",\"8\",\"2\",ii[1],f[2],f[3],\"4\"));"
-        "    run(\"ot-rows-one\", OT, \"OT_ROUTE_ROWS\", \"piiipppi\", A(b[0],\"16\",\"8\",\"1\",ii[1],f[2],f[3],\"1\"));"
-        "    run(\"ot-gu\", OT, \"OT_MOE_GU\", \"pppppiiii\", A(b[0],b[1],uu[2],uu[3],b[4],\"4\",\"32\",\"128\",\"8\",\"2\"));"
-        "    run(\"ot-down\", OT, \"OT_MOE_DOWN\", \"ppppppiii\", A(b[0],b[1],f[2],uu[3],uu[4],f[5],\"4\",\"64\",\"128\",\"8\",\"2\"));"
-        "    run(\"ot-combine\", OT, \"OT_MOE_COMBINE\", \"pppppii\", A(f[0],ii[1],b[2],f[3],b[4],\"3\",\"64\",\"2\"));"
-        "    run(\"ot-cp\", OT, \"OT_CP_INPUT\", \"pppipipiip\", A(b[0],b[1],b[2],\"16\",b[3],\"8\",ii[4],\"0\",\"64\",ii[5]));"
-        "    run(\"ot-frame\", OT, \"OT_FRAME_EMBED\", \"ppipippippipip\", A(ii[0],b[1],\"16\",b[2],\"8\",b[3],ii[4],\"4\",b[5],b[6],\"64\",ii[7],\"2\",ii[8]));"
-        "    run(\"ot-sample\", OT, \"OT_SAMPLE\", \"piiiiiiiiipiiipp\", A(b[0],\"64\",\"5\",\"0.9\",\"1.25\",\"123\",\"1\",\"2\",\"0\",\"1.5\",\"0\",\"3\",\"9\",\"7\",ii[2],\"16\",ii[3]));"
-        "    run(\"ot-sample-seen\", OT, \"OT_SAMPLE\", \"piiiiiiiiipiiipp\", A(b[0],\"64\",\"5\",\"0.9\",\"1.25\",\"4294967295\",\"0\",\"2\",\"1\",\"1.5\",ii[1],\"3\",\"9\",\"7\",ii[2],\"16\",ii[3]));"
-        "    run(\"ot-c2w\", OT, \"OT_C2W_EMBED\", \"piipiipi\", A(ii[0],\"20\",\"3\",f[1],\"12\",\"9\",f[2],\"5\",\"63\"));"
-        "    g_fail_launch = 1;"
-        "    run(\"ot-fail\", OT, \"OT_ROUTE_ROWS\", \"piiipppi\", A(b[0],\"20\",\"8\",\"2\",ii[1],f[2],f[3],\"4\"));"
-        "    capture_on();"
-        "    run(\"ot-capture\", OT, \"OT_ATTN_DEC\", \"ppppppppppiiiiiip\", A(b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7],ii[8],ii[9],\"2\",\"1\",\"16\",\"8\",\"0.001\",\"0.125\",ii[10]));"
-        "    capture_off();"
-        "    /* A bad float must be refused before any slot is looked up, which the stamped list shows. */"
-        "    run(\"ot-bad-float\", OT, \"OT_MOE_ROUTE\", \"\", A(b[0],b[1],b[2],b[3],\"8\",\"64\",\"2\",\"0\",ii[4],f[5],f[6],ii[7]));"
-        "    run(\"ot-bad-last\", OT, \"OT_ROUTE_ROWS\", \"\", A(b[0],\"20\",\"8\",\"2\",ii[1],f[2],f[3],\"x\"));"
-        "    run(\"ot-bad-slot\", OT, \"OT_ROUTE_ROWS\", \"\", A(\"999999\",\"20\",\"8\",\"2\",ii[1],f[2],f[3],\"4\"));"
-        "    run(\"ot-bad-dims\", OT, \"OT_ROUTE_ROWS\", \"\", A(b[0],\"20\",\"8\",\"2\",ii[1],f[2],f[2],\"4\"));"
-        "    run(\"ot-sample-bad-seed\", OT, \"OT_SAMPLE\", \"\", A(b[0],\"64\",\"4\",\"0.9\",\"1\",\"4294967296\",\"0\",\"0\",\"0\",\"1\",\"0\",\"0\",\"0\",\"1\",ii[2],\"16\",ii[3]));"
-        "    run(\"ot-prep\", OT, \"OT_PREPARE\", \"\", NONE);"
-        "}"
-        ""
-        "static void test_omni_loads(void) {"
-        "    /* A fake safetensors file with two experts and one extra matrix. Tensor bytes differ by"
-        "     * position, so the upload digest catches a wrong tensor, offset or order. */"
-        "    static RtStTensor t[7]; static uint32_t by[7]; static char pool[1024]; static RtStShard sh;"
-        "    static uint8_t map[1 << 20];"
-        "    const char *names[7] = {"
-        "        \"thinker.model.layers.3.mlp.experts.0.gate_proj.weight\","
-        "        \"thinker.model.layers.3.mlp.experts.0.up_proj.weight\","
-        "        \"thinker.model.layers.3.mlp.experts.0.down_proj.weight\","
-        "        \"thinker.model.layers.3.mlp.experts.1.gate_proj.weight\","
-        "        \"thinker.model.layers.3.mlp.experts.1.up_proj.weight\","
-        "        \"thinker.model.layers.3.mlp.experts.1.down_proj.weight\", \"zz_extra\"};"
-        "    const uint64_t shapes[7][2] = {{128,256},{128,256},{256,128},{128,256},{128,256},{256,128},{64,256}};"
-        "    for (size_t i = 0; i < sizeof(map); ++i) map[i] = (uint8_t)(i * 37u + (i >> 8) * 11u + (i >> 16) * 29u + 5u);"
-        "    FILE *fp = tmpfile(); assert(fp); assert(ftruncate(fileno(fp), (off_t)sizeof(map)) == 0);"
-        "    sh.fd = fileno(fp); sh.map = map; sh.map_len = sizeof(map); sh.data_off = 0; sh.data_len = sizeof(map);"
-        "    int f32 = 0; while (strcmp(rt_st_dtypes[f32].name, \"F32\") != 0) ++f32;"
-        "    size_t pool_n = 0; uint64_t off = 0;"
-        "    for (int i = 0; i < 7; ++i) {"
-        "        size_t n = strlen(names[i]);"
-        "        t[i].name = pool + pool_n; memcpy(pool + pool_n, names[i], n + 1); pool_n += n + 1;"
-        "        t[i].name_len = (uint32_t)n; t[i].rank = 2; t[i].dtype = (uint8_t)f32;"
-        "        t[i].shape[0] = shapes[i][0]; t[i].shape[1] = shapes[i][1];"
-        "        t[i].numel = shapes[i][0] * shapes[i][1]; t[i].begin = off; off += t[i].numel * 4; t[i].end = off;"
-        "    }"
-        "    const uint32_t order[7] = {2, 0, 1, 5, 3, 4, 6}; memcpy(by, order, sizeof(by));"
-        "    RtStState *ss = rt_st_state(st); assert(ss);"
-        "    ss->files[0].in_use = true; ss->files[0].shards = &sh; ss->files[0].nshards = 1;"
-        "    ss->files[0].tensors = t; ss->files[0].n = 7; ss->files[0].by_name = by;"
-        "    ss->files[0].name_pool = pool; ss->files[0].name_pool_len = pool_n; ss->mod = (CUmodule)(uintptr_t)32;"
-        "    st->cu.w4t_mod = (CUmodule)(uintptr_t)32; st->cu.fn_w4t_pack = (CUfunction)(uintptr_t)600;"
-        "    char *packed = H(DT_U32, 6144), *scales = H(DT_F32, 384);"
-        "#define QW \"pippiiip\""
-        "#define PW \"ppiii\""
-        "    run(\"om-loadw4\", OMNI, \"OMNI_LOAD_W4\", QW \";\" QW \";\" PW, A(\"1\", packed, scales, \"#0\", \"#6\"));"
-        "    g_fail_launch = 2;"
-        "    run(\"om-loadw4-fail-launch\", OMNI, \"OMNI_LOAD_W4\", QW \";\" QW \";\" PW, A(\"1\", packed, scales, \"#0\", \"#6\"));"
-        "    g_fail_h2d = 1;"
-        "    run(\"om-loadw4-fail-upload\", OMNI, \"OMNI_LOAD_W4\", QW \";\" QW \";\" PW, A(\"1\", packed, scales, \"#0\", \"#6\"));"
-        "    run(\"om-load-moe\", OMNI, \"OMNI_LOAD_MOE_LAYER_W4\","
-        )
-      "\n"))
+  ;; Members that the driver sets or records.
+  (def- layout-queries () -> (list str)
+    (append
+      (list "RtDtype:DT_F32" "RtDtype:DT_BF16" "RtDtype:DT_F16" "RtDtype:DT_I32" "RtDtype:DT_U32" "RtState"
+            "RtState.is_cuda" "RtState.poisoned" "RtState.sm_arch" "RtState.cuda_launches" "RtState.comp_epoch"
+            "RtState.slots" "RtState.cgraphs" "RtState.tts_state" "RtState.wh_state" "RtState.omni_state"
+            "RtState.ot_state" "RtSlot" "RtSlot.in_use" "RtSlot.gen" "RtSlot.is_cuda" "RtSlot.dtype" "RtSlot.numel"
+            "RtSlot.nbytes" "RtSlot.alloc_bytes" "RtSlot.dev_ptr" "RtSlot.last_use_epoch" "RtCudaGraph"
+            "RtCudaGraph.flash_handles" "RtCudaGraph.n_flash_handles")
+      (list "RtStDtypeInfo" "RtStDtypeInfo.name" "RtStTensor" "RtStTensor.name" "RtStTensor.name_len"
+            "RtStTensor.rank" "RtStTensor.dtype" "RtStTensor.shape" "RtStTensor.numel" "RtStTensor.begin"
+            "RtStTensor.end" "RtStShard" "RtStShard.fd" "RtStShard.map" "RtStShard.map_len" "RtStShard.data_len"
+            "RtStFile.in_use" "RtStFile.shards" "RtStFile.nshards" "RtStFile.tensors" "RtStFile.n"
+            "RtStFile.by_name" "RtStFile.name_pool" "RtStFile.name_pool_len" "RtStState.files" "RtStState.mod"
+            "RtStState.tensors_loaded" "RtStState.bytes_loaded")
+      (family-queries (list "RtTtsState" "RtWhisperState" "RtOmniState" "RtOtState"))
+      (cuda-queries (list "loaded" "ctx" "is_capturing" "capturing_gid" "w4t_mod" "fn_w4t_pack" "c1d_mod" "c1d_fn"
+                          "c1d_max_smem" "c1d_sms" "c1d_force_tile" "cuMemcpyHtoD_v2" "cuLaunchKernel"
+                          "cuMemcpyDtoHAsync_v2" "cuMemsetD8Async" "cuMemsetD32Async" "cuStreamSynchronize"
+                          "cuModuleUnload" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemcpyHtoDAsync_v2"
+                          "cuModuleLoadDataEx" "cuModuleGetFunction" "cuDeviceGetAttribute"))))
 
-  ;; Trace source section 5 of 6, kept short enough for the function cap.
-  (def- trace-5 () -> str
-    (string-join
-      (list
-        "        QW \";\" QW \";\" PW \";\" QW \";\" PW \";\" QW \";\" QW \";\" PW \";\" QW \";\" PW,"
-        "        A(\"1\",\"0\",\"3\",\"2\",\"128\",\"256\",uu[0],f[1],uu[2],f[3]));"
-        "    g_fail_launch = 5;"
-        "    run(\"om-load-moe-fail-launch\", OMNI, \"OMNI_LOAD_MOE_LAYER_W4\","
-        "        QW \";\" QW \";\" PW \";\" QW \";\" PW \";\" QW \";\" QW \";\" PW \";\" QW \";\" PW,"
-        "        A(\"1\",\"0\",\"3\",\"2\",\"128\",\"256\",uu[0],f[1],uu[2],f[3]));"
-        "    run(\"om-load-moe-missing\", OMNI, \"OMNI_LOAD_MOE_LAYER_W4\", QW \";\" QW \";\" PW \";\" QW \";\" PW \";\" QW \";\" QW \";\" PW \";\" QW \";\" PW,"
-        "        A(\"1\",\"0\",\"3\",\"3\",\"128\",\"256\",uu[0],f[1],uu[2],f[3]));"
-        "#undef QW"
-        "#undef PW"
-        "    tr(\"load-state: tensors=%llu bytes=%llu poisoned=%d\\n\", (unsigned long long)ss->tensors_loaded,"
-        "       (unsigned long long)ss->bytes_loaded, st->poisoned);"
-        "    fclose(fp);"
-        "}"
-        "static void test_special(void) {"
-        "    char *one = H(DT_F16, 1), *zero = H(DT_F32, 0), *small = H(DT_F32, 4);"
-        "    run(\"wh-randn-one\", WH, \"WHISPER_RANDN_F16\", \"ppiii\", A(one,\"7\",\"0\",\"1\"));"
-        "    run(\"wh-zero-empty\", WH, \"WHISPER_ZERO\", \"\", A(zero));"
-        "    run(\"wh-zero\", WH, \"WHISPER_ZERO\", \"\", A(small));"
-        "    capture_on();"
-        "    run(\"wh-zero-capture\", WH, \"WHISPER_ZERO\", \"\", A(small));"
-        "    capture_off();"
-        "    run(\"wh-wav-bad-dst\", WH, \"WHISPER_WAV_LOAD_F32\", \"\", A(\"x.wav\",small,\"2\",\"4\"));"
-        "    run(\"wh-wav-bad-path\", WH, \"WHISPER_WAV_LOAD_F32\", \"\", A(\"/nope/x.wav\",f[0],\"1\",\"4\"));"
-        "    run(\"wh-wav-bad-int\", WH, \"WHISPER_WAV_LOAD_F32\", \"\", A(\"x.wav\",f[0],\"x\",\"4\"));"
-        "    run(\"om-wav-bad-dst\", OMNI, \"OMNI_WAV_LOAD\", \"\", A(\"x.wav\",b[0]));"
-        "    run(\"om-wav-bad-path\", OMNI, \"OMNI_WAV_LOAD\", \"\", A(\"/nope/x.wav\",f[0]));"
-        "    /* Unterminated verbs ending at an inaccessible page. */"
-        "    const size_t pg = (size_t)sysconf(_SC_PAGESIZE);"
-        "    char *m = (char *)mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);"
-        "    assert(m != MAP_FAILED && mprotect(m + pg, pg, PROT_NONE) == 0);"
-        "    static const struct { Disp d; const char *pfx, *nm; } v[] = {"
-        "        {C1D,\"C1D_\",\"c1d-guard\"},{WH,\"WHISPER_\",\"wh-guard\"},{OMNI,\"OMNI_\",\"om-guard\"},{OT,\"OT_\",\"ot-guard\"}};"
-        "    for (size_t i = 0; i < 4; ++i) {"
-        "        char *verb = m + pg - 32; memset(verb, 'A', 32); memcpy(verb, v[i].pfx, strlen(v[i].pfx));"
-        "        run(v[i].nm, v[i].d, verb, \"\", NONE);"
-        "    }"
-        "    munmap(m, 2 * pg);"
-        "}"
-        ""
-        "static void test_leaf_guards(void) {"
-        "    const size_t pg = (size_t)sysconf(_SC_PAGESIZE);"
-        "    uint8_t *m = (uint8_t *)mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);"
-        "    assert(m != MAP_FAILED && mprotect(m + pg, pg, PROT_NONE) == 0);"
-        "    uint8_t *z = m; /* zeroed buffers; short ones end exactly at the guard page */"
-        "    uint8_t *s575 = m + pg - 575, *s319 = m + pg - 319, *s127 = m + pg - 127, *s95 = m + pg - 95;"
-        "    uint8_t spec[64] = {0}, req[320] = {0};"
-        "    assert(c8b_c1d_plan_conv_dims(64,56,32,96,5,2,4,0,3,108,163840,-1,NULL,576,z,64) < 0);"
-        "    assert(c8b_c1d_plan_conv_dims(64,56,32,96,5,2,4,0,3,108,163840,-1,z,576,NULL,64) < 0);"
-        "    assert(c8b_c1d_plan_conv_dims(64,56,32,96,5,2,4,0,3,108,163840,-1,s575,575,z,64) < 0);"
-        "    assert(c8b_c1d_plan_conv_dims(64,56,32,96,5,2,4,0,3,108,163840,-1,z,576,m+pg-63,63) < 0);"
-        "    assert(c8b_c1d_frame_conv(NULL,40,z,64,z,576,z,384) < 0 && c8b_c1d_frame_conv(z,40,NULL,64,z,576,z,384) < 0);"
-        "    assert(c8b_c1d_frame_conv(z,40,z,64,NULL,576,z,384) < 0 && c8b_c1d_frame_conv(z,40,z,64,z,576,NULL,384) < 0);"
-        "    assert(c8b_c1d_frame_conv(m+pg-39,39,z,64,z,576,z,384) < 0 && c8b_c1d_frame_conv(z,40,m+pg-63,63,z,576,z,384) < 0);"
-        "    assert(c8b_c1d_frame_conv(z,40,z,64,s575,575,z,384) < 0 && c8b_c1d_frame_conv(z,40,z,64,z,576,m+pg-383,383) < 0);"
-        "    assert(c8b_c1d_frame_res(NULL,20,z,16,z,528,z,248) < 0 && c8b_c1d_frame_res(z,20,NULL,16,z,528,z,248) < 0);"
-        "    assert(c8b_c1d_frame_res(z,20,z,16,NULL,528,z,248) < 0 && c8b_c1d_frame_res(z,20,z,16,z,528,NULL,248) < 0);"
-        "    assert(c8b_c1d_frame_res(m+pg-19,19,z,16,z,528,z,248) < 0 && c8b_c1d_frame_res(z,20,m+pg-15,15,z,528,z,248) < 0);"
-        "    assert(c8b_c1d_frame_res(z,20,z,16,m+pg-527,527,z,248) < 0 && c8b_c1d_frame_res(z,20,z,16,z,528,m+pg-247,247) < 0);"
-        "    spec[0] = 10; req[0] = 8;"
-        "    assert(w4c_om_frame(spec,32,req,128,z,256,z,184) < 0); /* mismatched op */"
-        "    spec[0] = 7; req[0] = 7; assert(w4c_om_frame(spec,32,req,128,z,256,z,184) < 0);"
-        "    spec[0] = 10; req[0] = 10;"
-        "    assert(w4c_om_frame(NULL,32,req,128,z,256,z,184) < 0 && w4c_om_frame(spec,32,NULL,128,z,256,z,184) < 0);"
-        "    assert(w4c_om_frame(spec,32,req,128,NULL,256,z,184) < 0 && w4c_om_frame(spec,32,req,128,z,256,NULL,184) < 0);"
-        "    assert(w4c_om_frame(m+pg-31,31,req,128,z,256,z,184) < 0 && w4c_om_frame(spec,32,s127,127,z,256,z,184) < 0);"
-        "    assert(w4c_om_frame(spec,32,req,128,m+pg-255,255,z,184) < 0 && w4c_om_frame(spec,32,req,128,z,256,m+pg-183,183) < 0);"
-        "    spec[0] = 3; req[0] = 4; assert(w4b_wh_frame(spec,32,req,320,z,8,z,192) < 0);"
-        "    spec[0] = 22; req[0] = 22; assert(w4b_wh_frame(spec,32,req,320,z,8,z,192) < 0);"
-        "    spec[0] = 3; req[0] = 3;"
-        "    assert(w4b_wh_frame(NULL,32,req,320,z,8,z,192) < 0 && w4b_wh_frame(spec,32,NULL,320,z,8,z,192) < 0);"
-        "    assert(w4b_wh_frame(spec,32,req,320,NULL,8,z,192) < 0 && w4b_wh_frame(spec,32,req,320,z,8,NULL,192) < 0);"
-        "    assert(w4b_wh_frame(m+pg-31,31,req,320,z,8,z,192) < 0 && w4b_wh_frame(spec,32,s319,319,z,8,z,192) < 0);"
-        "    assert(w4b_wh_frame(spec,32,req,320,m+pg-7,7,z,192) < 0 && w4b_wh_frame(spec,32,req,320,z,8,m+pg-191,191) < 0);"
-        "    req[0] = 3; assert(w4b_wh_wav_out(req,320,z,48) < 0); req[0] = 22;"
-        "    assert(w4b_wh_wav_out(NULL,320,z,48) < 0 && w4b_wh_wav_out(req,320,NULL,48) < 0);"
-        "    assert(w4b_wh_wav_out(s319,319,z,48) < 0 && w4b_wh_wav_out(req,320,m+pg-47,47) < 0);"
-        "    spec[0] = 3; req[0] = 4; assert(w4e_as_ot_frame(spec,64,req,96,z,440,z,36,z,12,0,z,176) < 0);"
-        "    spec[0] = 12; req[0] = 12; assert(w4e_as_ot_frame(spec,64,req,96,z,440,z,36,z,12,0,z,176) < 0);"
-        "    spec[0] = 3; req[0] = 3;"
-        "    assert(w4e_as_ot_frame(NULL,64,req,96,z,440,z,36,z,12,0,z,176) < 0 && w4e_as_ot_frame(spec,64,NULL,96,z,440,z,36,z,12,0,z,176) < 0);"
-        "    assert(w4e_as_ot_frame(spec,64,req,96,NULL,440,z,36,z,12,0,z,176) < 0 && w4e_as_ot_frame(spec,64,req,96,z,440,NULL,36,z,12,0,z,176) < 0);"
-        "    assert(w4e_as_ot_frame(spec,64,req,96,z,440,z,36,NULL,12,0,z,176) < 0 && w4e_as_ot_frame(spec,64,req,96,z,440,z,36,z,12,0,NULL,176) < 0);"
-        "    assert(w4e_as_ot_frame(m+pg-63,63,req,96,z,440,z,36,z,12,0,z,176) < 0 && w4e_as_ot_frame(spec,64,s95,95,z,440,z,36,z,12,0,z,176) < 0);"
-        "    assert(w4e_as_ot_frame(spec,64,req,96,m+pg-439,439,z,36,z,12,0,z,176) < 0 && w4e_as_ot_frame(spec,64,req,96,z,440,m+pg-35,35,z,12,0,z,176) < 0);"
-        "    assert(w4e_as_ot_frame(spec,64,req,96,z,440,z,36,m+pg-11,11,0,z,176) < 0 && w4e_as_ot_frame(spec,64,req,96,z,440,z,36,z,12,0,m+pg-175,175) < 0);"
-        "    { uint64_t pl[8] = {1,2,3,1,4,5,6,0}; uint8_t out[384];"
-        "      for (int i = 0; i < 8; ++i) for (int j = 0; j < 2; ++j) { uint64_t save = pl[i];"
-        "        pl[i] = j ? 4294967296ULL : UINT64_MAX; memset(out, 0xa5, sizeof(out));"
-        "        assert(c8b_c1d_frame_conv(z,40,(uint8_t *)pl,64,z,576,out,384) < 0);"
-        "        for (size_t k = 0; k < sizeof(out); ++k) assert(out[k] == 0xa5);"
-        "        pl[i] = save; }"
-        "      uint64_t rp[2] = {7,8};"
-        "      for (int i = 0; i < 2; ++i) for (int j = 0; j < 2; ++j) { uint64_t save = rp[i];"
-        "        rp[i] = j ? 4294967296ULL : UINT64_MAX; memset(out, 0xa5, sizeof(out));"
-        "        assert(c8b_c1d_frame_res(z,20,(uint8_t *)rp,16,z,528,out,248) < 0);"
-        "        for (size_t k = 0; k < 248; ++k) assert(out[k] == 0xa5);"
-        "        rp[i] = save; }"
-        "      static const int bad_ops[] = {0, 7, 12, 13, 255};"
-        "      for (size_t i = 0; i < sizeof(bad_ops) / sizeof(bad_ops[0]); ++i)"
-        "        for (int j = 0; j < 2; ++j) { spec[0] = req[0] = (uint8_t)bad_ops[i]; memset(out, 0xa5, 184);"
-        "          assert(w4c_om_frame(spec,32,req,128,z,j ? 256 : 0,out,184) == -1);"
-        "          for (size_t k = 0; k < 184; ++k) assert(out[k] == 0xa5);"
-        "        } }"
-        "    munmap(m, 2 * pg);"
-        "}"
-        "static int family_mod(int i) {"
-        "    return i == 0 ? st->cu.c1d_mod != NULL : i == 1 ? st->wh_state && ((RtWhisperState *)st->wh_state)->mod != NULL"
-        "         : i == 2 ? st->omni_state && ((RtOmniState *)st->omni_state)->mod != NULL"
-        "                  : st->ot_state && ((RtOtState *)st->ot_state)->mod != NULL;"
-        "}"
-        "static int check_loads(int loads, int fns, int unloads) {"
-        "#ifdef ALIEN_ML_HAVE_GENERATED_PTX"
-        "    assert(g_load_n == loads && g_fn_n == fns && g_unload_n == unloads);"
-        "#else"
-        "    (void)(loads + fns + unloads + g_load_n + g_unload_n);"
-        "#endif"
-        "    g_load_n = g_unload_n = 0;"
-        "#ifdef ALIEN_ML_HAVE_GENERATED_PTX"
-        "    return 1;"
-        "#else"
-        "    return 0;"
-        "#endif"
-        "}"
-        "static void test_first_use(void) {"
-        "    void *ws = st->wh_state, *os = st->omni_state, *ot = st->ot_state;"
-        "    CUmodule c1d = st->cu.c1d_mod;"
-        "    static const struct { Disp d; const char *verb, *tag; int nf; } fam[4] = {"
-        "        {C1D,\"C1D_PREPARE\",\"c1d\",15},{WH,\"WHISPER_PREPARE\",\"wh\",24},{OMNI,\"OMNI_PREPARE\",\"om\",13},{OT,\"OT_PREPARE\",\"ot\",12}};"
-        "    for (int i = 0; i < 4; ++i) {"
-        "        char nm[48];"
-        "        st->cu.c1d_mod = NULL; st->wh_state = st->omni_state = st->ot_state = NULL; g_load_n = g_unload_n = 0;"
-        "        capture_on(); snprintf(nm, sizeof(nm), \"%s-first-capture\", fam[i].tag);"
-        "        run(nm, fam[i].d, fam[i].verb, \"\", NONE); capture_off(); check_loads(0,0,0); assert(!family_mod(i));"
-        "        g_load_mode = 1; snprintf(nm, sizeof(nm), \"%s-first-load-fail\", fam[i].tag);"
-        "        run(nm, fam[i].d, fam[i].verb, \"\", NONE); assert(check_loads(1,0,0) ? family_mod(i) == (i != 0) : !family_mod(i));"
-        "        g_load_mode = 2; snprintf(nm, sizeof(nm), \"%s-first-null-module\", fam[i].tag);"
-        "        run(nm, fam[i].d, fam[i].verb, \"\", NONE); check_loads(1,0,i != 0); assert(!family_mod(i));"
-        "        g_fail_fn = 3; snprintf(nm, sizeof(nm), \"%s-first-fn-fail\", fam[i].tag);"
-        "        run(nm, fam[i].d, fam[i].verb, \"\", NONE); check_loads(1,3,1); assert(!family_mod(i));"
-        "        g_null_fn = 2; snprintf(nm, sizeof(nm), \"%s-first-null-fn\", fam[i].tag);"
-        "        run(nm, fam[i].d, fam[i].verb, \"\", NONE); check_loads(1,2,1); assert(!family_mod(i));"
-        "        snprintf(nm, sizeof(nm), \"%s-first\", fam[i].tag);"
-        "        run(nm, fam[i].d, fam[i].verb, \"\", NONE); assert(check_loads(1,fam[i].nf,0) ? family_mod(i) : !family_mod(i));"
-        "        tr(\"%s-first-state: c1d=%d wh=%d om=%d ot=%d smem=%d sms=%d tile=%d\\n\", fam[i].tag,"
-        "           st->cu.c1d_mod != NULL, st->wh_state && ((RtWhisperState *)st->wh_state)->mod != NULL,"
-        "           st->omni_state && ((RtOmniState *)st->omni_state)->mod != NULL,"
-        "           st->ot_state && ((RtOtState *)st->ot_state)->mod != NULL,"
-        "           st->cu.c1d_max_smem, st->cu.c1d_sms, st->cu.c1d_force_tile);"
-        "        rt_wh_shutdown(st); rt_omni_shutdown(st); rt_ot_shutdown(st);"
-        "        tr(\"%s-teardown-state: wh=%d om=%d ot=%d\\n\", fam[i].tag, st->wh_state != NULL,"
-        "           st->omni_state != NULL, st->ot_state != NULL);"
-        "    }"
-        "    st->cu.c1d_mod = c1d; st->wh_state = ws; st->omni_state = os; st->ot_state = ot;"
-        "    st->cu.c1d_max_smem = 163840; st->cu.c1d_sms = 108; st->cu.c1d_force_tile = -1;"
-        "}"
-        "int main(int argc, char **argv) {"
-        "    st = (RtState *)calloc(1, sizeof(RtState)); assert(st);"
-        "    test_cpu();"
-        "    st->is_cuda = true; st->cu.loaded = true; st->cu.ctx = (CUcontext)(uintptr_t)16; strcpy(st->sm_arch, \"sm_80\");"
-        "    st->cu.cuMemcpyHtoD_v2 = fk_h2d; st->cu.cuLaunchKernel = fk_launch;"
-        "    st->cu.cuMemcpyDtoHAsync_v2 = fk_d2h_async; st->cu.cuMemsetD8Async = fk_memset8;"
-        "    st->cu.cuMemsetD32Async = fk_memset32; st->cu.cuStreamSynchronize = fk_sync;"
-        "    st->cu.cuModuleUnload = fk_unload; st->cu.cuMemAlloc_v2 = fk_alloc; st->cu.cuMemFree_v2 = fk_free; st->cu.cuMemcpyHtoDAsync_v2 = fk_h2d_async; st->cu.cuModuleLoadDataEx = fk_load; st->cu.cuModuleGetFunction = fk_getfn; st->cu.cuDeviceGetAttribute = fk_attr;"
-        "    RtTtsState *ts = (RtTtsState *)calloc(1, sizeof(*ts));"
-        "    RtWhisperState *ws = (RtWhisperState *)calloc(1, sizeof(*ws));"
-        "    RtOmniState *os = (RtOmniState *)calloc(1, sizeof(*os));"
-        "    RtOtState *ot = (RtOtState *)calloc(1, sizeof(*ot)); assert(ts && ws && os && ot);"
-        "    ts->owner_ctx = ws->owner_ctx = os->owner_ctx = ot->owner_ctx = st->cu.ctx;"
-        "    ts->mod = ws->mod = os->mod = ot->mod = st->cu.c1d_mod = (CUmodule)(uintptr_t)32;"
-        "#define FNS(arr, base) for (size_t i = 0; i < sizeof(arr) / sizeof((arr)[0]); ++i) (arr)[i] = (CUfunction)(uintptr_t)(base + i)"
-        "    FNS(ts->fn, 500); FNS(ws->fn, 100); FNS(os->fn, 200); FNS(ot->fn, 300); FNS(st->cu.c1d_fn, 400);"
-        )
-      "\n"))
+  ;; State blocks of the model families share the names of the members that the driver sets.
+  (def- family-queries ((types (list str))) -> (list str)
+    (if (null types) nil
+      (let ((ty (car types)))
+        (append (list ty (cat ty ".owner_ctx") (cat ty ".mod") (cat ty ".fn")) (family-queries (cdr types))))))
 
-  ;; Trace source section 6 of 6, kept short enough for the function cap.
-  (def- trace-6 () -> str
-    (string-join
-      (list
-        "    st->tts_state = ts; st->wh_state = ws; st->omni_state = os; st->ot_state = ot;"
-        "    st->cu.c1d_max_smem = 163840; st->cu.c1d_sms = 108; st->cu.c1d_force_tile = -1;"
-        "    for (int i = 0; i < 14; ++i) { f[i] = H(DT_F32, 1 << 22); b[i] = H(DT_BF16, 1 << 22); }"
-        "    for (int i = 0; i < 14; ++i) { h[i] = H(DT_F16, 1 << 22); ii[i] = H(DT_I32, 1 << 22); uu[i] = H(DT_U32, 1 << 22); }"
-        "    test_c1d(); test_wh(); test_om(); test_ot(); test_omni_loads(); test_special(); test_leaf_guards(); test_first_use();"
-        "    uint64_t hash = 14695981039346656037ULL;"
-        "    for (size_t i = 0; i < g_trn; ++i) hash = (hash ^ (uint8_t)g_tr[i]) * 1099511628211ULL;"
-        "    /* Every device kernel in the four families launches at least once, as does the W4 packer"
-        "     * that the two omni load verbs call after quantizing. */"
-        "    static const int k_fns[][2] = {{100,24},{200,13},{300,12},{400,15},{600,1}};"
-        "    for (size_t i = 0; i < sizeof(k_fns) / sizeof(k_fns[0]); ++i)"
-        "        for (int j = 0; j < k_fns[i][1]; ++j) assert(g_seen[k_fns[i][0] + j]);"
-        "    if (argc > 1 && strcmp(argv[1], \"trace\") == 0) fwrite(g_tr, 1, g_trn, stdout);"
-        "    printf(\"TRACE %zu %016llx\\n\", g_trn, (unsigned long long)hash);"
-        "#if defined(__linux__) && !defined(ALIEN_ML_HAVE_GENERATED_PTX)"
-        "    /* The digest of the parent trace. A PTX build records module loads too, and its image"
-        "     * digests move whenever an emitter changes, so only this build pins the value. */"
-        "    if (argc == 1 && (g_trn != 86790 || hash != 0x361f2770d07fc883ULL)) {"
-        "        fprintf(stderr, \"frame trace changed: %zu %016llx\\n\", g_trn, (unsigned long long)hash);"
-        "        fwrite(g_tr, 1, g_trn, stderr);"
-        "        return 1;"
-        "    }"
-        "#endif"
-        "    printf(\"C8B_FRAME_TRACE_OK\\n\");"
-        "    return 0;"
-        "}"
-        )
-      "\n"))
+  ;; Members of the CUDA table inside the runtime state.
+  (def- cuda-queries ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "RtState.cu." (car names)) (cuda-queries (cdr names)))))
 
-  ;; Assemble the trace body for inclusion after the daemon dispatchers.
-  (def frame-trace-body () -> str
-    (string-join (list (trace-1) (trace-2) (trace-3) (trace-4) (trace-5) (trace-6)) "\n")))
+  ;; Run one step and include its output in the failure.
+  (def- step! ((label str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-env (list (cons "DEBUGINFOD_URLS" "")) argv "")))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat label " failed (exit " (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Split leaf flags into -D defines or link inputs, in order.
+  (def- defines ((xs (list str)) (want bool)) -> (list str)
+    (cond ((null xs) nil)
+          ((eq (s/starts-with (car xs) "-D") want) (cons (car xs) (defines (cdr xs) want)))
+          (t (defines (cdr xs) want))))
+
+  ;; Compile one hosted driver for this machine.
+  (def- build-driver! ((alien str) (name str) (obj str)) -> str !exec
+    (step! (cat "compile " name)
+           (list alien "-O2" "--verify-ir" "--target" (ch/host-target) "--lib-dir" "lib"
+                 "--lib-dir" (root) "--file" (cat (root) "/w28_pure_drivers/" name ".aln") "--out-obj" obj))
+    obj)
+
+  ;; Compile the callback state cell as freestanding leaves.
+  (def- build-cell! ((alien str) (verifier str) (obj str)) -> str !exec
+    (step! "compile trace_cell"
+           (list alien "-O2" "--allow-static-mut" "--verify-ir" "--ir-verify-bin" verifier "--target" (ch/host-target)
+                 "--file" (cat (root) "/w28_pure_drivers/trace_cell.als") "--out-obj" obj))
+    obj)
+
+  ;; Assembler lines that give each private name a global alias with a w28_ prefix, since Alien imports may
+  ;; not start with rt_. C names carry a leading underscore on macOS.
+  (def- aliases ((names (list str)) (under str)) -> str
+    (if (null names) ""
+      (let ((new (cat under "w28_" (car names))))
+        (cat "\t.globl " new "\n\t.set " new ", " under (car names) "\n" (aliases (cdr names) under)))))
+
+  ;; Compile the runtime under trapping UBSan and give its private entry points external linkage. Inlining
+  ;; stays off, or the single-caller shutdown functions would have no body of their own.
+  (def- build-runtime! ((ub (pair str (list str))) (obj str) (flags (list str)) (macho bool)) -> str !exec
+    (let ((asm (cat obj ".s")))
+      (step! "compile the runtime"
+             (append (list (car ub) "-std=c11" "-O1" "-g" "-fno-inline" "-ffp-contract=off" "-fno-fast-math"
+                           "-Wall" "-Wextra" "-Werror")
+                     (cdr ub) flags
+                     (list "-Dmain=rt_daemon_main" "-I." "-Iext/ml" "-S" "ext/ml/alien_ml_rt.c" "-o" asm)))
+      ;; The assembly text can be larger than an Alien string.
+      (step! "append aliases"
+             (list "sh" "-c" "printf %s \"$1\" >> \"$2\"" "sh" (aliases (private-syms) (if macho "_" "")) asm))
+      (step! "assemble the runtime" (list (car ub) "-c" asm "-o" obj))
+      obj))
+
+  ;; Trace one build of the runtime. `ptx` holds the preprocessor flags of the generated kernels, or nil for
+  ;; the plain build, whose digest is pinned on Linux. The offsets come from the same object that is linked.
+  ;; `metal` holds the extra sources of a macOS link and is nil elsewhere.
+  (def run-frame-trace! ((ub (pair str (list str))) (alien str) (verifier str) (tmp str) (rflags (list str))
+                         (metal (list str)) (ptx (list str)) (tag str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((at-tmp (lambda ((ext str)) -> str (sh/path-join tmp (cat tag ext))))
+           (macho (not (null metal)))
+           (rt (build-runtime! ub (at-tmp "_rt.o") (append ptx (defines rflags t)) macho))
+           (layout (at-tmp ".layout"))
+           (_layout (write-file layout (dl/layout-rows (dl/dwarf-text rt (at-tmp ".dwarf") macho) (layout-queries))))
+           (cell (build-cell! alien verifier (at-tmp "_cell.o")))
+           (drv (build-driver! alien "frame_trace_driver" (at-tmp "_drv.o")))
+           (exe (at-tmp ""))
+           (_link (step! (cat "link " tag)
+                         (append (list (car ub)) (cdr ub) (list drv cell rt)
+                                 (if (null metal) nil
+                                   (append (list "-std=c11" "-I." "-Iext/ml") ptx (defines rflags t) metal))
+                                 (defines rflags nil)
+                                 (list (if macho "-Wl,-export_dynamic" "-Wl,--export-dynamic") "-o" exe "-pthread" "-ldl"
+                                       "-lm"))))
+           (out (step! tag (list exe layout (if (null ptx) "plain" "ptx") (if (and (null ptx) (not macho)) "pin" "nopin")))))
+      (sh/rm-rf (at-tmp ".dwarf"))
+      (if (s/ends-with (s/trim out) "C8B_FRAME_TRACE_OK") t (error (cat tag " printed no verdict: " out)))))
+
+  ;; Check the call-frame leaves alone, natively and under Memcheck. Each span has its own exact-size block.
+  (def run-frame-guards! ((cc str) (alien str) (tmp str) (rflags (list str))) -> bool (!io !fs-ro !exec)
+    (let* ((obj (build-driver! alien "frame_guard_driver" (sh/path-join tmp "c8b_frame_guards.o")))
+           (exe (sh/path-join tmp "c8b_frame_guards"))
+           (vg (sh/which "valgrind"))
+           (marker "C8B_FRAME_GUARDS_OK\n")
+           (_link (step! "link frame guards" (append (list cc obj) (defines rflags nil) (list "-o" exe))))
+           (native (step! "frame guards" (list exe))))
+      (if (equal native marker) t (error (cat "frame guards printed no verdict: " native)))
+      (cond
+        ((null vg) (print "[SKIP] frame guard Memcheck: valgrind not found"))
+        ((equal (step! "frame guards under Memcheck"
+                       (list (str vg) "-q" "--error-exitcode=99" "--leak-check=full"
+                             "--errors-for-leak-kinds=definite,possible" exe)) marker)
+         t)
+        (t (error "frame guards printed no verdict under Memcheck")))
+      t)))

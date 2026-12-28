@@ -1,0 +1,184 @@
+;;; Reject NULL, short and malformed spans in the call-frame leaves of the conv1d, whisper, omni and talker
+;;; dispatchers. Short spans end at an inaccessible page, so reading or writing one byte too many faults.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((count u64) (width u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-pagesize "getpagesize" () -> i32)
+(extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (n u64)) -> i32)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+
+(extern-c plan-conv "c8b_c1d_plan_conv_dims"
+  ((tv i64) (lv i64) (ci i64) (nv i64) (kv i64) (dil i64) (pad i64) (oc i64) (mode i64) (sms i64) (max-smem i64)
+   (force i64) (slots c-ptr) (slen i64) (out c-ptr) (olen i64)) -> i64)
+(extern-c frame-conv "c8b_c1d_frame_conv"
+  ((a c-ptr) (al i64) (b c-ptr) (bl i64) (c c-ptr) (cl i64) (out c-ptr) (ol i64)) -> i64)
+(extern-c frame-res "c8b_c1d_frame_res"
+  ((a c-ptr) (al i64) (b c-ptr) (bl i64) (c c-ptr) (cl i64) (out c-ptr) (ol i64)) -> i64)
+(extern-c om-frame "w4c_om_frame"
+  ((a c-ptr) (al i64) (b c-ptr) (bl i64) (c c-ptr) (cl i64) (out c-ptr) (ol i64)) -> i64)
+(extern-c wh-frame "w4b_wh_frame"
+  ((a c-ptr) (al i64) (b c-ptr) (bl i64) (c c-ptr) (cl i64) (out c-ptr) (ol i64)) -> i64)
+(extern-c wav-out "w4b_wh_wav_out" ((a c-ptr) (al i64) (out c-ptr) (ol i64)) -> i64)
+(extern-c ot-frame "w4e_as_ot_frame"
+  ((a c-ptr) (al i64) (b c-ptr) (bl i64) (c c-ptr) (cl i64) (d c-ptr) (dl i64) (e c-ptr) (el i64) (word i64)
+   (out c-ptr) (ol i64)) -> i64)
+
+;; A native span and the length that the leaf hears.
+(struct Span (ptr int) (len i64))
+
+;; A leaf under test: its name, the exact size of each span with the output last, the operation bytes to
+;; store at the start of the first spans, and the result for zeroed full-size spans. That result is -1 for
+;; leaves whose planner refuses a zeroed request.
+(struct Leaf (name str) (id i64) (sizes (list i64)) (ops (list i64)) (full i64))
+
+;; Fail the driver on a broken assertion.
+(def- check! ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "frame guard: " label))))
+
+;; Pointer and length of span k.
+(def- p ((xs (list Span)) (k i64)) -> int (span-ptr (nth k xs)))
+(def- n ((xs (list Span)) (k i64)) -> i64 (span-len (nth k xs)))
+
+;; Call a leaf with the given spans. The convolution planner also takes a valid shape.
+(def- call ((id i64) (xs (list Span))) -> i64 !ffi
+  (cond
+    ((fx= id 0) (plan-conv 64 56 32 96 5 2 4 0 3 108 163840 -1 (p xs 0) (n xs 0) (p xs 1) (n xs 1)))
+    ((fx= id 1) (frame-conv (p xs 0) (n xs 0) (p xs 1) (n xs 1) (p xs 2) (n xs 2) (p xs 3) (n xs 3)))
+    ((fx= id 2) (frame-res (p xs 0) (n xs 0) (p xs 1) (n xs 1) (p xs 2) (n xs 2) (p xs 3) (n xs 3)))
+    ((fx= id 3) (om-frame (p xs 0) (n xs 0) (p xs 1) (n xs 1) (p xs 2) (n xs 2) (p xs 3) (n xs 3)))
+    ((fx= id 4) (wh-frame (p xs 0) (n xs 0) (p xs 1) (n xs 1) (p xs 2) (n xs 2) (p xs 3) (n xs 3)))
+    ((fx= id 5) (wav-out (p xs 0) (n xs 0) (p xs 1) (n xs 1)))
+    (t (ot-frame (p xs 0) (n xs 0) (p xs 1) (n xs 1) (p xs 2) (n xs 2) (p xs 3) (n xs 3) (p xs 4) (n xs 4) 0
+                 (p xs 5) (n xs 5)))))
+
+;; Spans of a valid call, each in its own exact-size block. Inputs start as zeros and the output, which is
+;; last, stays undefined. `ops` fills the first byte of the leading spans.
+(def- open-spans ((sizes (list i64)) (ops (list i64))) -> (list Span) !ffi
+  (if (null sizes) nil
+    (let* ((size (car sizes)) (out (null (cdr sizes))) (q (if out (c-malloc size) (c-calloc 1 size))))
+      (check! (not (= q 0)) "allocation failed")
+      (if (null ops) nil (ffi-write-u8 q 0 (car ops)))
+      (cons (make-span q size) (open-spans (cdr sizes) (cdr ops))))))
+
+;; Free every span.
+(def- close-spans! ((xs (list Span))) -> bool !ffi
+  (if (null xs) nil (progn (c-free (span-ptr (car xs))) (close-spans! (cdr xs)))))
+
+;; Replace span k.
+(def- with-span ((xs (list Span)) (k i64) (x Span)) -> (list Span)
+  (if (fx= k 0) (cons x (cdr xs)) (cons (car xs) (with-span (cdr xs) (fx- k 1) x))))
+
+;; The first operation byte of span k, or 0.
+(def- op-at ((ops (list i64)) (k i64)) -> i64
+  (cond ((null ops) 0) ((fx= k 0) (car ops)) (t (op-at (cdr ops) (fx- k 1)))))
+
+;; Pass span k one byte short. Its last byte is the last one before an inaccessible page.
+(def- reject-short! ((leaf Leaf) (xs (list Span)) (k i64)) -> bool !ffi
+  (let* ((size (fx- (n xs k) 1)) (pg (c-pagesize)) (cell (c-calloc 1 8)) (rc (c-memalign cell pg (* 2 pg)))
+         (m (ffi-read-ptr cell 0)) (q (+ m (- pg size))))
+    (check! (and (fx= rc 0) (fx= (c-mprotect (+ m pg) pg 0) 0)) "guard page setup")
+    (ffi-memset q 0 size)
+    (ffi-write-u8 q 0 (op-at (leaf-ops leaf) k))
+    (check! (fx= (call (leaf-id leaf) (with-span xs k (make-span q size))) -1)
+            (cat (leaf-name leaf) " gave the wrong result for a short span " (str k)))
+    (check! (fx= (c-mprotect (+ m pg) pg 3) 0) "guard page release")
+    (c-free m)
+    (c-free cell)))
+
+;; Pass each span as NULL with its full length, then one byte short.
+(def- reject-each! ((leaf Leaf) (xs (list Span)) (k i64)) -> bool !ffi
+  (if (fx= k (length xs)) nil
+    (progn
+      (check! (fx= (call (leaf-id leaf) (with-span xs k (make-span 0 (n xs k)))) -1)
+              (cat (leaf-name leaf) " gave the wrong result for NULL span " (str k)))
+      (reject-short! leaf xs k)
+      (reject-each! leaf xs (fx+ k 1)))))
+
+;; Reject each bad span, then require the documented result for the same spans at full size.
+(def- reject-spans! ((leaf Leaf)) -> bool !ffi
+  (let ((xs (open-spans (leaf-sizes leaf) (leaf-ops leaf))))
+    (reject-each! leaf xs 0)
+    (check! (fx= (call (leaf-id leaf) xs) (leaf-full leaf)) (cat (leaf-name leaf) " changed its full-size result"))
+    (close-spans! xs)))
+
+;; Full-size spans with operation bytes that the leaf must refuse.
+(def- reject-ops! ((leaf Leaf) (ops (list i64))) -> bool !ffi
+  (let ((xs (open-spans (leaf-sizes leaf) ops)))
+    (check! (fx< (call (leaf-id leaf) xs) 0) (cat (leaf-name leaf) " accepted bad operations"))
+    (close-spans! xs)))
+
+;; Whether every output byte still has the canary value.
+(def- untouched? ((q int) (i i64) (size i64)) -> bool !ffi
+  (or (fx= i size) (and (= (ffi-read-u8 q i) 165) (untouched? q (fx+ i 1) size))))
+
+;; A refused call must leave its whole output alone.
+(def- reject-clean! ((leaf Leaf) (xs (list Span)) (out i64) (label str)) -> i64 !ffi
+  (let ((q (p xs out)) (size (n xs out)))
+    (ffi-memset q 165 size)
+    (let ((rc (call (leaf-id leaf) xs)))
+      (check! (fx< rc 0) (cat (leaf-name leaf) " accepted " label))
+      (check! (untouched? q 0 size) (cat (leaf-name leaf) " wrote output after refusing " label))
+      rc)))
+
+;; Store 64-bit payload words.
+(def- store-words! ((q int) (vs (list int)) (i i64)) -> bool !ffi
+  (if (null vs) nil (progn (ffi-write-u64 q (fx* i 8) (car vs)) (store-words! q (cdr vs) (fx+ i 1)))))
+
+;; Replace each launch word in turn with a value that does not fit in 32 bits, small enough and then
+;; large enough to look negative.
+(def- reject-words! ((leaf Leaf) (xs (list Span)) (words (list int)) (i i64)) -> bool !ffi
+  (if (fx= i (length words)) nil
+    (let ((q (p xs 1)))
+      (store-words! q words 0)
+      (ffi-write-u64 q (fx* i 8) 18446744073709551615)
+      (reject-clean! leaf xs 3 (cat "word " (str i) " of all ones"))
+      (ffi-write-u64 q (fx* i 8) 4294967296)
+      (reject-clean! leaf xs 3 (cat "word " (str i) " of 2^32"))
+      (reject-words! leaf xs words (fx+ i 1)))))
+
+;; Refuse out-of-range launch words in one convolution frame leaf.
+(def- word-cases! ((leaf Leaf) (words (list int))) -> bool !ffi
+  (let ((xs (open-spans (leaf-sizes leaf) nil)))
+    (reject-words! leaf xs words 0)
+    (store-words! (p xs 1) words 0)
+    (check! (fx>= (call (leaf-id leaf) xs) 0) (cat (leaf-name leaf) " refused valid words"))
+    (close-spans! xs)))
+
+;; Unknown omni operations return exactly -1, with and without room for the slots.
+(def- unknown-ops! ((leaf Leaf) (ops (list i64))) -> bool !ffi
+  (if (null ops) nil
+    (let ((xs (open-spans (leaf-sizes leaf) (list (car ops) (car ops)))))
+      (check! (fx= (reject-clean! leaf (with-span xs 2 (make-span (p xs 2) 0)) 3 "an unknown operation without slots") -1)
+              "wrong code for an unknown omni operation")
+      (check! (fx= (reject-clean! leaf xs 3 "an unknown operation") -1) "wrong code for an unknown omni operation")
+      (close-spans! xs)
+      (unknown-ops! leaf (cdr ops)))))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi)
+  (let ((conv (make-leaf "c8b_c1d_frame_conv" 1 (list 40 64 576 384) nil 0))
+        (res (make-leaf "c8b_c1d_frame_res" 2 (list 20 16 528 248) nil 0))
+        (om (make-leaf "w4c_om_frame" 3 (list 32 128 256 184) (list 10 10) -1))
+        (wh (make-leaf "w4b_wh_frame" 4 (list 32 320 8 192) (list 3 3) -1))
+        (wav (make-leaf "w4b_wh_wav_out" 5 (list 320 48) (list 22) -1))
+        (ot (make-leaf "w4e_as_ot_frame" 6 (list 64 96 440 36 12 176) (list 3 3) -1)))
+    (reject-spans! (make-leaf "c8b_c1d_plan_conv_dims" 0 (list 576 64) nil -3))
+    (reject-spans! conv)
+    (reject-spans! res)
+    (reject-ops! om (list 10 8))
+    (reject-ops! om (list 7 7))
+    (reject-spans! om)
+    (reject-ops! wh (list 3 4))
+    (reject-ops! wh (list 22 22))
+    (reject-spans! wh)
+    (reject-ops! wav (list 3))
+    (reject-spans! wav)
+    (reject-ops! ot (list 3 4))
+    (reject-ops! ot (list 12 12))
+    (reject-spans! ot)
+    (word-cases! conv (list 1 2 3 1 4 5 6 0))
+    (word-cases! res (list 7 8))
+    (unknown-ops! om (list 0 7 12 13 255))
+    (print "C8B_FRAME_GUARDS_OK")
+    0))

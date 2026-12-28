@@ -1,0 +1,209 @@
+;;; Session, tensor, kernel and plan helpers over the C ABI of libalien_ml_rt.so. A failed check prints the
+;;; runtime's message and counts, so one run reports every broken case.
+
+(module w28_pure_drivers.dcn_tc_rt
+  (export Session session-st session-pdir open-session close-session! failures chk!
+          buffer zeros native-free cell-u64 c-text F32 BF16 F16
+          upload! uploaded download! free-tensor! exec-ok? load-ptx! create-plan! free-plan! run-plan!
+          fixed sci)
+
+  (import str :as s)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((count u64) (width u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c ffi-error "alien_ml_ffi_last_error" () -> c-ptr)
+  (extern-c rt-create "alien_ml_ffi_create" ((backend c-str) (threads i32)) -> c-ptr)
+  (extern-c rt-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+  (extern-c rt-upload "alien_ml_ffi_upload" ((st c-ptr) (dtype i32) (src c-ptr) (n i64) (out c-ptr)) -> i32)
+  (extern-c rt-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (got c-ptr)) -> i32)
+  (extern-c rt-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+  (extern-c rt-exec "alien_ml_ffi_exec_cmd" ((st c-ptr) (cmd c-ptr) (n u64) (resp c-ptr) (cap u64)) -> i64)
+  (extern-c rt-run-plan "alien_ml_ffi_plan_run_handles"
+    ((st c-ptr) (plan i32) (ins c-ptr) (n-in i32) (outs c-ptr) (max-out i32) (n-out c-ptr) (flags u32)) -> i32)
+  (extern-c rt-load-ptx "alien_ml_dlpack_load_ptx"
+    ((st c-ptr) (name c-str) (bx u32) (by u32) (bz u32) (smem u32) (ptx c-ptr) (n u64) (out c-ptr)) -> i32)
+
+  ;; A live runtime, the directory of its kernels, and a native failure counter.
+  (struct Session (st int) (pdir str) (fails int))
+
+  ;; Dtype codes of the C ABI.
+  (def F32 () -> i64 0)
+  (def F16 () -> i64 7)
+  (def BF16 () -> i64 8)
+
+  ;; ---- Native memory: one exact-size block per buffer ----
+
+  ;; Bytes that stay undefined until the runtime or a fill writes them.
+  (def buffer ((n int)) -> int !ffi
+    (let ((p (c-malloc n))) (if (= p 0) (error "malloc failed") p)))
+
+  ;; Zeroed elements.
+  (def zeros ((count int) (width int)) -> int !ffi
+    (let ((p (c-calloc count width))) (if (= p 0) (error "calloc failed") p)))
+
+  ;; Release one block.
+  (def native-free ((p int)) -> bool !ffi (c-free p) t)
+
+  ;; One 64-bit word that holds v.
+  (def cell-u64 ((v int)) -> int !ffi (let ((p (buffer 8))) (ffi-write-u64 p 0 v) p))
+
+  ;; Copy of a string with its terminator.
+  (def c-text ((text str)) -> int !ffi
+    (let ((p (buffer (+ (len text) 1))))
+      (ffi-write-bytes p (len text) text)
+      (ffi-write-u8 p (len text) 0)
+      p))
+
+  ;; ---- Session ----
+
+  ;; Open the CUDA runtime, or return nil when there is no device.
+  (def open-session ((pdir str)) -> (? Session) !ffi
+    (let ((st (rt-create "cuda" 0))) (if (= st 0) nil (make-session st pdir (cell-u64 0)))))
+
+  ;; Close the runtime and release the failure counter.
+  (def close-session! ((ss Session)) -> bool !ffi (rt-destroy (session-st ss)) (native-free (session-fails ss)))
+
+  ;; Failed checks so far.
+  (def failures ((ss Session)) -> int !ffi (ffi-read-u64 (session-fails ss) 0))
+
+  ;; Count and report a failed check.
+  (def chk! ((ss Session) (ok bool) (label str)) -> bool (!io !ffi)
+    (if ok t
+      (progn
+        (print-err (cat "[FAIL] " label " (err=" (or (ffi-read-cstr (ffi-error) 4096) "") ")"))
+        (ffi-write-u64 (session-fails ss) 0 (+ (failures ss) 1))
+        nil)))
+
+  ;; ---- Tensors ----
+
+  ;; Upload n numbers and return the handle.
+  (def upload! ((ss Session) (dtype i64) (src int) (n int) (label str)) -> int (!io !ffi)
+    (let ((out (buffer 8)))
+      (chk! ss (fx= (rt-upload (session-st ss) dtype src n out) 0) label)
+      (let ((h (ffi-read-u64 out 0)))
+        (c-free out)
+        h)))
+
+  ;; Upload a host buffer, then release it.
+  (def uploaded ((ss Session) (dtype i64) (src int) (n int) (label str)) -> int (!io !ffi)
+    (let ((h (upload! ss dtype src n label)))
+      (c-free src)
+      h))
+
+  ;; Copy a tensor of n bytes into its own exact-size block. A short copy fails.
+  (def download! ((ss Session) (h int) (n int) (label str)) -> int (!io !ffi)
+    (let* ((dst (buffer n)) (got (cell-u64 0)) (rc (rt-download (session-st ss) h dst n got)))
+      (chk! ss (and (fx= rc 0) (= (ffi-read-u64 got 0) n)) label)
+      (c-free got)
+      dst))
+
+  ;; Drop tensor handles.
+  (def free-tensor! ((ss Session) (h int)) -> bool !ffi (rt-free (session-st ss) h) t)
+
+  ;; ---- Commands, kernels and plans ----
+
+  ;; Run a command. Returns its reply if that starts with "OK ", else nil.
+  (def exec-ok? ((ss Session) (cmd str) (cap i64)) -> (? str) !ffi
+    (let* ((c (c-text cmd)) (resp (buffer (fx- cap 1)))
+           (n (rt-exec (session-st ss) c (len cmd) resp (fx- cap 1)))
+           (reply (if (> n 0) (ffi-read-str resp n) "")))
+      (c-free c)
+      (c-free resp)
+      (if (s/starts-with reply "OK ") reply nil)))
+
+  ;; Load a kernel from the PTX directory with the given block width, and return its number.
+  (def load-ptx! ((ss Session) (name str) (block i64)) -> i64 (!io !fs-ro !ffi)
+    (let* ((text (read-file (cat (session-pdir ss) "/" name ".ptx"))) (ptx (c-text text)) (out (zeros 1 4)))
+      (chk! ss (fx= (rt-load-ptx (session-st ss) name block 1 1 0 ptx (len text) out) 0) name)
+      (let ((kid (ffi-read-i32 out 0)))
+        (c-free ptx)
+        (c-free out)
+        kid)))
+
+  ;; Load the kernels of "<placeholder> <name> <block>" lines, and map each placeholder to its number.
+  (def- load-kernels! ((ss Session) (lines (list str)) (n i64) (acc (map str i64))) -> (map str i64) (!io !fs-ro !ffi)
+    (if (fx= n 0) acc
+      (let ((ws (s/split-ws (car lines))))
+        (load-kernels! ss (cdr lines) (fx- n 1)
+                       (put acc (car ws) (load-ptx! ss (nth 1 ws) (s/parse-uint (nth 2 ws))))))))
+
+  ;; Put the loaded kernel number into a launch line.
+  (def- bind-line ((line str) (kids (map str i64))) -> str
+    (if (not (s/starts-with line "KERNEL_LAUNCH ")) line
+      (let* ((e (string-find line " " 14)) (id (sub line 14 (if (fx< e 0) (len line) e))) (kid (map-get-or kids id nil)))
+        (cat "KERNEL_LAUNCH " (if (null kid) id (str kid)) (if (fx< e 0) "" (sub line e (len line)))))))
+
+  ;; Bind every nonempty plan line.
+  (def- bind-lines ((lines (list str)) (kids (map str i64))) -> (list str)
+    (cond ((null lines) nil)
+          ((equal (car lines) "") (bind-lines (cdr lines) kids))
+          (t (cons (bind-line (car lines) kids) (bind-lines (cdr lines) kids)))))
+
+  ;; Decimal number at the start of a reply's payload.
+  (def- leading-int ((text str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len text)) acc
+      (let ((d (fx- (byte text i) 48)))
+        (if (and (fx>= d 0) (fx<= d 9)) (leading-int text (fx+ i 1) (fx+ (fx* acc 10) d)) acc))))
+
+  ;; Lines after the first n.
+  (def- drop-lines ((lines (list str)) (n i64)) -> (list str) (if (fx= n 0) lines (drop-lines (cdr lines) (fx- n 1))))
+
+  ;; Compile a plan manifest: input, output and operation counts, the kernel table, then the plan lines.
+  (def create-plan! ((ss Session) (path str)) -> i64 (!io !fs-ro !ffi)
+    (let* ((lines (s/split-lines (read-file path))) (nk (s/parse-uint (nth 1 (s/split-ws (nth 3 lines)))))
+           (rest (drop-lines lines 4)) (kids (load-kernels! ss rest nk (map))) (body (drop-lines rest nk)))
+      (chk! ss (equal (car body) "LINES") "LINES")
+      (let ((reply (exec-ok? ss (cat "PLAN_CREATE_INLINE "
+                                     (string-join (append (list (car lines) (nth 1 lines) (nth 2 lines))
+                                                          (bind-lines (cdr body) kids)) ";"))
+                             4096)))
+        (chk! ss (not (null reply)) path)
+        (if (null reply) -1 (leading-int reply 5 0)))))
+
+  ;; Release a plan.
+  (def free-plan! ((ss Session) (plan i64)) -> bool !ffi
+    (exec-ok? ss (cat "PLAN_FREE " (str plan)) 256)
+    t)
+
+  ;; Store handles as 64-bit words.
+  (def- store-words! ((p int) (vs (list int)) (i i64)) -> bool !ffi
+    (if (null vs) t (progn (ffi-write-u64 p (fx* i 8) (car vs)) (store-words! p (cdr vs) (fx+ i 1)))))
+
+  ;; Read n handles from i on.
+  (def- load-words ((p int) (i i64) (n i64)) -> (list int) !ffi
+    (if (fx= i n) nil (cons (ffi-read-u64 p (fx* i 8)) (load-words p (fx+ i 1) n))))
+
+  ;; Run a plan on input handles and return its output handles, at most `room` of them. With exact set, the
+  ;; plan must fill the whole room.
+  (def run-plan! ((ss Session) (plan i64) (ins (list int)) (room i64) (exact bool) (label str)) -> (list int) (!io !ffi)
+    (let* ((n (length ins)) (in-p (buffer (fx* n 8))) (out-p (buffer (fx* room 8))) (count (zeros 1 4)))
+      (store-words! in-p ins 0)
+      (let* ((rc (rt-run-plan (session-st ss) plan in-p n out-p room count 0)) (got (ffi-read-i32 count 0)))
+        (chk! ss (and (fx= rc 0) (or (not exact) (fx= got room))) label)
+        (let ((outs (load-words out-p 0 (if (fx= rc 0) got 0))))
+          (c-free in-p)
+          (c-free out-p)
+          (c-free count)
+          outs))))
+
+  ;; ---- Numbers in reports ----
+
+  ;; x with n decimal places. Bad values print as they are.
+  (def fixed ((x f64) (n i64)) -> str
+    (if (not (f64< x 1.0e12)) (str x)
+      (let* ((unit (expt10 n)) (v (f64->int (+ (* x (f64 unit)) 0.5))) (frac (str (mod v unit))))
+        (cat (str (/ v unit)) "." (s/pad-left frac n "0")))))
+
+  ;; 10 to the n.
+  (def- expt10 ((n i64)) -> i64 (if (fx= n 0) 1 (fx* 10 (expt10 (fx- n 1)))))
+
+  ;; Nonnegative x in scientific notation with two decimals.
+  (def sci ((x f64)) -> str
+    (cond ((f64= x 0.0) "0.00e+00") ((not (f64< x 1.0e300)) (str x)) (t (sci-scale x 0))))
+
+  ;; Move one decimal digit in front of the point.
+  (def- sci-scale ((x f64) (e i64)) -> str
+    (cond ((not (f64< x 9.995)) (sci-scale (/ x 10.0) (fx+ e 1)))
+          ((f64< x 0.9995) (sci-scale (* x 10.0) (fx- e 1)))
+          (t (cat (fixed x 2) "e" (if (fx< e 0) "-" "+") (s/pad-left (str (if (fx< e 0) (fx- 0 e) e)) 2 "0"))))))

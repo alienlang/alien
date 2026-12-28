@@ -1,0 +1,160 @@
+;;; Launch the backward-prep kernels with one bad argument each. A valid control launch comes first, and the
+;;; bad one must fail in the kernel's guard. Every case runs in its own process, because a trap ends the
+;;; CUDA context.
+
+(module w28_pure_drivers.dcn_tc_traps
+  (export runtime-trap! align-trap! nodx0-trap!)
+
+  (import w28_pure_drivers.dcn_tc_rt :as r)
+
+  (extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+
+  ;; Print a reason and return exit code 1.
+  (def- fail! ((text str)) -> i64 !io (print-err text) 1)
+
+  ;; ---- Through the runtime ----
+
+  ;; Upload n zeros of a kind.
+  (def- zero-tensor! ((ss r/Session) (dtype i64) (n int) (width i64) (label str)) -> int (!io !ffi)
+    (r/uploaded ss dtype (r/zeros n width) n label))
+
+  ;; Launch prep8w over m rows and dim columns on gx blocks. Returns whether the runtime accepted it.
+  (def- prep-launch? ((ss r/Session) (kid i64) (gx i64) (args str) (m i64) (dim i64)) -> bool !ffi
+    (not (null (r/exec-ok? ss (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " 1 1 256 1 1 0 8" args
+                                   " s:u32:" (str m) " s:u32:" (str dim)) 512))))
+
+  ;; Tensor operands of prep8w: gradient, x0 and yb in, dy, dx0 and db out.
+  (def- prep-args ((hs (list int)) (hdb int)) -> str
+    (cat " r:bf16:" (str (nth 0 hs)) " r:bf16:" (str (nth 1 hs)) " r:bf16:" (str (nth 2 hs)) " w:bf16:" (str (nth 3 hs))
+         " w:bf16:" (str (nth 4 hs)) " w:f32:" (str hdb)))
+
+  ;; Copy the dy tensor back into a throwaway block. A trapped launch surfaces here at the latest.
+  (def- readable? ((ss r/Session) (h int) (n int)) -> bool !ffi
+    (let* ((dst (r/buffer n)) (got (r/cell-u64 0)) (rc (rt-download (r/session-st ss) h dst n got)))
+      (r/native-free dst)
+      (r/native-free got)
+      (fx= rc 0)))
+  (extern-c rt-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (got c-ptr)) -> i32)
+
+  ;; With grid set, give 512 columns one block instead of two. Otherwise claim 32 rows for tensors of 16.
+  (def runtime-trap! ((ss r/Session) (grid bool)) -> i64 (!io !fs-ro !ffi)
+    (let* ((n (if grid 512 256)) (dim (if grid 512 16)) (m (if grid 1 16)) (b16 (r/BF16))
+           (h0 (zero-tensor! ss b16 n 2 "u0")) (h1 (zero-tensor! ss b16 n 2 "u1")) (h2 (zero-tensor! ss b16 n 2 "u2"))
+           (h3 (zero-tensor! ss b16 n 2 "u3")) (h4 (zero-tensor! ss b16 n 2 "u4"))
+           (hdb (zero-tensor! ss (r/F32) dim 4 "udb")) (args (prep-args (list h0 h1 h2 h3 h4) hdb))
+           (kid (r/load-ptx! ss "alien_dcn_tc_dyn_bwd_prep8w_bf16_set" 256)))
+      (if (not (and (prep-launch? ss kid (if grid 2 1) args m dim) (readable? ss h3 (* n 2)))) 1
+        (let* ((ran (prep-launch? ss kid 1 args (if grid 1 32) dim)) (read (readable? ss h3 (* n 2))))
+          (if (and ran read) (fail! (cat "[FAIL] prep8w trap (" (if grid "grid.x" "len") ") did not fire"))
+            (progn
+              (print (cat "[OK] fail_closed_trap (prep8w " (if grid "undersized grid.x" "M-length")
+                          "): control OK, invalid launch trapped (719 / ERR_SESSION_POISONED)"))
+              0))))))
+
+  ;; ---- Through the CUDA driver ----
+
+  ;; A loaded kernel and the driver calls that launch it.
+  (struct Entry (kernel int) (alloc int) (launch int) (sync int))
+
+  ;; Value that a driver call writes through its first argument, or nil if the call failed.
+  (def- out-ptr ((cell int) (rc i64)) -> (? int) !ffi
+    (let ((v (ffi-read-u64 cell 0)))
+      (r/native-free cell)
+      (if (fx= rc 0) v nil)))
+
+  ;; Current context of device 0, or nil.
+  (def- open-context! ((lib int)) -> (? int) !ffi
+    (if (not (fx= (call-c-fn (c-fn (u32) -> i32) (c-dlsym lib "cuInit") 0) 0)) nil
+      (let* ((cell (r/cell-u64 0))
+             (ctx (out-ptr cell (call-c-fn (c-fn (c-ptr i32) -> i32) (c-dlsym lib "cuDevicePrimaryCtxRetain") cell 0))))
+        (if (or (null ctx) (not (fx= (call-c-fn (c-fn (c-ptr) -> i32) (c-dlsym lib "cuCtxSetCurrent") ctx) 0))) nil
+          ctx))))
+
+  ;; Load a kernel from the PTX directory with the driver alone.
+  (def- open-entry! ((pdir str) (name str)) -> (? Entry) (!io !fs-ro !ffi)
+    (let ((lib (c-dlopen "libcuda.so.1" 1)))
+      (cond
+        ((= lib 0) (print-err "dlopen libcuda failed") nil)
+        ((null (open-context! lib)) (print-err "cuCtx init failed") nil)
+        (t
+         (let* ((ptx (r/c-text (read-file (cat pdir "/" name ".ptx")))) (mc (r/cell-u64 0)) (fc (r/cell-u64 0)) (nm (r/c-text name))
+                (rc (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (c-dlsym lib "cuModuleLoadData") mc ptx)) (mod (out-ptr mc rc))
+                (kernel (if (null mod) nil
+                          (out-ptr fc (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (c-dlsym lib "cuModuleGetFunction") fc mod nm)))))
+           (r/native-free ptx)
+           (r/native-free nm)
+           (if (null kernel) (progn (print-err (cat "cuLoad=" (str rc) " (" name ")")) nil)
+             (make-entry kernel (c-dlsym lib "cuMemAlloc_v2") (c-dlsym lib "cuLaunchKernel")
+                         (c-dlsym lib "cuCtxSynchronize"))))))))
+
+  ;; Allocate device blocks of the given sizes. Returns nil if one allocation failed.
+  (def- device-blocks! ((e Entry) (sizes (list i64))) -> (list int) !ffi
+    (if (null sizes) nil
+      (let* ((cell (r/cell-u64 0))
+             (p (out-ptr cell (call-c-fn (c-fn (c-ptr u64) -> i32) (entry-alloc e) cell (car sizes)))))
+        (if (null p) nil (cons p (device-blocks! e (cdr sizes)))))))
+
+  ;; One native cell per kernel argument. Addresses and lengths take 64 bits, and the driver reads only the
+  ;; low 32 of the two trailing dimensions.
+  (def- arg-cells ((vs (list int))) -> (list int) !ffi
+    (if (null vs) nil (cons (r/cell-u64 (car vs)) (arg-cells (cdr vs)))))
+
+  ;; Store cell addresses in the parameter array, or release the cells.
+  (def- store-args! ((p int) (cells (list int)) (i i64)) -> bool !ffi
+    (if (null cells) t (progn (ffi-write-ptr p (fx* i 8) (car cells)) (store-args! p (cdr cells) (fx+ i 1)))))
+  (def- free-cells! ((cells (list int))) -> bool !ffi
+    (if (null cells) t (progn (r/native-free (car cells)) (free-cells! (cdr cells)))))
+
+  ;; Launch on gx blocks of bx threads and wait. Returns the launch and synchronization codes.
+  (def- launch! ((e Entry) (gx i64) (bx i64) (args (list int))) -> (pair i64 i64) !ffi
+    (let* ((cells (arg-cells args)) (p (r/buffer (fx* (length args) 8))))
+      (store-args! p cells 0)
+      (let* ((rc (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (entry-launch e)
+                            (entry-kernel e) gx 1 1 bx 1 1 0 0 p 0))
+             (src (call-c-fn (c-fn () -> i32) (entry-sync e))))
+        (free-cells! cells)
+        (r/native-free p)
+        (cons rc src))))
+
+  ;; Whether both codes are 0.
+  (def- clean? ((codes (pair i64 i64))) -> bool (and (fx= (car codes) 0) (fx= (cdr codes) 0)))
+
+  ;; The launch itself must succeed and the synchronization must report the trap, CUDA error 719.
+  (def- judge-trap! ((codes (pair i64 i64)) (label str) (kernel str)) -> i64 !io
+    (if (and (fx= (car codes) 0) (fx= (cdr codes) 719))
+      (progn (print (cat "[OK] fail_closed_trap (" kernel "): control OK, invalid launch trapped (rc=0, src=719)")) 0)
+      (fail! (cat "[FAIL] " label " expected rc=0 src=719, got rc=" (str (car codes)) " src=" (str (cdr codes))))))
+
+  ;; Move the gradient pointer by one byte, or the bias-gradient pointer by two when db is set.
+  (def align-trap! ((pdir str) (db bool)) -> i64 (!io !fs-ro !ffi)
+    (let ((e (open-entry! pdir "alien_dcn_tc_dyn_bwd_prep8w_bf16_set")))
+      (if (null e) 1
+        (let ((ps (device-blocks! e (list 1024 1024 1024 1024 1024 256))))
+          (if (fx< (length ps) 6) (fail! "cuAlloc failed")
+            (let* ((p0 (nth 0 ps)) (pdb (nth 5 ps)) (what (if db "p_db+2B" "p_dout+1B"))
+                   (mid (list 256 (nth 1 ps) 256 (nth 2 ps) 256 (nth 3 ps) 256 (nth 4 ps) 256)))
+              (if (not (clean? (launch! e 1 256 (cons p0 (append mid (list pdb 16 16 16)))))) (fail! "align control failed")
+                (judge-trap! (launch! e 1 256 (cons (if db p0 (+ p0 1)) (append mid (list (if db (+ pdb 2) pdb) 16 16 16))))
+                             (cat "align trap (" what ")") (cat "prep8w misaligned " what)))))))))
+
+  ;; Labels of the nodx0 cases, in mode order.
+  (def- nodx0-labels () -> (list str) (list "short_len" "short_db" "odd_ptr" "align_db" "grid_x" "ntid_x_128" "m_zero"))
+
+  ;; Break one argument of the kernel that computes no x0 gradient. Modes: 0 short gradient length, 1 short bias
+  ;; length, 2 odd gradient pointer, 3 misaligned bias pointer, 4 too few blocks, 5 128 threads, 6 no rows.
+  (def nodx0-trap! ((pdir str) (f16 bool) (mode i64)) -> i64 (!io !fs-ro !ffi)
+    (let* ((dt (if f16 "f16" "bf16")) (label (cat dt " " (nth mode (nodx0-labels))))
+           (e (open-entry! pdir (cat "alien_dcn_tc_dyn_bwd_prep8w_" dt "_nodx0"))))
+      (if (null e) 1
+        (let ((ps (device-blocks! e (list 2048 2048 2048 2048))))
+          (if (fx< (length ps) 4) (fail! "cuAlloc failed")
+            (let* ((wide (fx= mode 4)) (m (if wide 1 16)) (dim (if wide 512 16)) (n (fx* m dim)) (gx (if wide 2 1))
+                   (p0 (nth 0 ps)) (p1 (nth 1 ps)) (p3 (nth 2 ps)) (pdb (nth 3 ps)))
+              (if (not (clean? (launch! e gx 256 (list p0 n p1 n p3 n pdb dim m dim))))
+                (fail! (cat "nodx0 control failed (" label ")"))
+                (judge-trap! (launch! e (if wide 1 gx) (if (fx= mode 5) 128 256)
+                                      (list (if (fx= mode 2) (+ p0 1) p0) (if (fx= mode 0) (fx- n 1) n) p1 n p3 n
+                                            (if (fx= mode 3) (+ pdb 2) pdb) (if (fx= mode 1) (fx- dim 1) dim)
+                                            (if (fx= mode 6) 0 m) dim))
+                             (cat "nodx0 trap (" label ")") (cat "prep8w_nodx0 " label))))))))))

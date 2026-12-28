@@ -1,0 +1,162 @@
+;;; Run the live-GPU checks of the DCN tensor-core kernels through libalien_ml_rt.so.
+;;; Usage: dcn_tc_driver <ptx-dir> <plan-dir> [--sanitize | --trap-<case>]
+;;; Prints [SKIP] and exits 0 without a CUDA device. A trap case exits 0 only if the kernel trapped.
+
+(import str :as s)
+(import w28_pure_drivers.dcn_tc_rt :as r)
+(import w28_pure_drivers.dcn_tc_parity :as p)
+(import w28_pure_drivers.dcn_tc_traps :as traps)
+
+;; Number kinds of the kernels.
+(def- BF () -> i64 1)
+(def- HF () -> i64 2)
+
+;; ---- Full run ----
+
+;; Forward kernels over inner sizes on both sides of every epilogue split.
+(def- k-sweep! ((ss r/Session) (kbf i64) (kf16 i64) (ks (list i64))) -> bool (!io !ffi)
+  (if (null ks) t
+    (progn
+      (p/check-fwd-k! ss kbf (BF) 33 136 (car ks))
+      (p/check-fwd-k! ss kf16 (HF) 33 136 (car ks))
+      (k-sweep! ss kbf kf16 (cdr ks)))))
+
+;; Path of a plan manifest.
+(def- plan ((dir str) (name str)) -> str (cat dir "/" name ".plan"))
+
+;; Train, replay and compare one full plan.
+(def- replay! ((ss r/Session) (dir str) (name str) (tag str) (sh p/Shape)) -> bool (!io !fs-ro !ffi)
+  (p/run-replay! ss (plan dir name) tag sh (s/ends-with name "_det")))
+
+;; Compare the parameters-only plan po_<name> with the full plan fl_<name>.
+(def- params-only! ((ss r/Session) (dir str) (name str) (tag str) (sh p/Shape)) -> bool (!io !fs-ro !ffi)
+  (p/run-params-only! ss (plan dir (cat "po_" name)) (plan dir (cat "fl_" name)) tag sh))
+
+;; Every parity case. A shape lists its kind, transposed weights, half biases, rows, width and layers.
+(def- run-full! ((ss r/Session) (dir str)) -> bool (!io !fs-ro !ffi)
+  (let ((kbf (r/load-ptx! ss "alien_dcn_tc_dyn_fwd_bf16_nk_bf32" 128))
+        (kf16 (r/load-ptx! ss "alien_dcn_tc_dyn_fwd_f16_nk_bf32" 128)))
+    (k-sweep! ss kbf kf16 (list 64 360 520 1032 4096))
+    (print "[OK] cr16_k_sweep (bf16+f16 1-pass epilogue, K in {64,360,520,1032,4096}): FP64 parity OK")
+    (replay! ss dir "tr_bf16_300_520" "bf16 tb=1 B=300 D=520 L=3" (p/make-shape (BF) t nil 300 520 3))
+    (replay! ss dir "tr_f16_257_1024" "f16 tb=0 b16 B=257 D=1024 L=3" (p/make-shape (HF) nil t 257 1024 3))
+    (replay! ss dir "tr_f16_257_1024_det" "f16 tb=0 b16 B=257 D=1024 L=3 det-dx" (p/make-shape (HF) nil t 257 1024 3))
+    (replay! ss dir "tr_bf16_129_1032" "bf16 tb=0 B=129 D=1032 L=2" (p/make-shape (BF) nil nil 129 1032 2))
+    (replay! ss dir "tr_f16_600_512" "f16 tb=1 B=600 D=512 L=3" (p/make-shape (HF) t nil 600 512 3))
+    (replay! ss dir "tr_bf16_5_2048" "bf16 tb=1 B=5 D=2048 L=2" (p/make-shape (BF) t nil 5 2048 2))
+    (params-only! ss dir "bf16_37_100_L1" "bf16 odd B=37 D=100 L=1" (p/make-shape (BF) t nil 37 100 1))
+    (params-only! ss dir "f16_37_100_L2" "f16 odd B=37 D=100 L=2" (p/make-shape (HF) nil t 37 100 2))
+    (params-only! ss dir "bf16_250_1030_L2" "bf16 odd B=250 D=1030 L=2" (p/make-shape (BF) t nil 250 1030 2))
+    (params-only! ss dir "f16_250_1030_L1" "f16 odd B=250 D=1030 L=1" (p/make-shape (HF) nil nil 250 1030 1))
+    (params-only! ss dir "f16_129_520_L4" "f16 aligned B=129 D=520 L=4" (p/make-shape (HF) t nil 129 520 4))
+    (params-only! ss dir "bf16_257_512_L4" "bf16 aligned B=257 D=512 L=4" (p/make-shape (BF) nil t 257 512 4))))
+
+;; ---- Sanitizer run ----
+
+;; Weight and bias handles of the remaining layers, last layer first. All values are zero.
+(def- zero-layers! ((ss r/Session) (dt i64) (d i64) (left i64) (acc (list int))) -> (list int) (!io !ffi)
+  (if (fx= left 0) acc
+    (let* ((hw (r/uploaded ss dt (r/zeros (fx* d d) 2) (fx* d d) "san upW"))
+           (hb (r/uploaded ss (r/F32) (r/zeros d 4) d "san upB")))
+      (zero-layers! ss dt d (fx- left 1) (cons hb (cons hw acc))))))
+
+;; Drop a list of handles.
+(def- drop-all! ((ss r/Session) (hs (list int))) -> bool !ffi
+  (if (null hs) t (progn (r/free-tensor! ss (car hs)) (drop-all! ss (cdr hs)))))
+
+;; Run one plan on zeros. The sanitizer judges the kernels, so only the runtime's status counts here.
+(def- san-train! ((ss r/Session) (path str) (tag str) (kind i64) (b i64) (d i64) (layers i64)) -> bool (!io !fs-ro !ffi)
+  (let* ((id (r/create-plan! ss path)) (n (fx* b d)) (dt (p/half-dtype kind))
+         (hx (r/uploaded ss dt (r/zeros n 2) n "san upx0")) (hg (r/uploaded ss dt (r/zeros n 2) n "san upg0"))
+         (ins (reverse (zero-layers! ss dt d layers (list hg hx))))
+         (outs (r/run-plan! ss id ins (fx+ 2 (fx* layers 2)) nil "san plan run"))
+         (o (r/download! ss (car outs) (fx* n 2) "san dlo")))
+    (r/native-free o)
+    (drop-all! ss outs)
+    (r/free-plan! ss id)
+    (drop-all! ss ins)
+    (print (cat "[OK] cr16_san (" tag ")"))
+    t))
+
+;; Grid height of the backward-prep kernels: up to 16 row stripes of 64 for wide inputs.
+(def- grid-y ((m i64) (n i64) (narrow i64)) -> i64
+  (if (fx< n 2048) narrow (let ((g (fx/ (fx+ m 63) 64))) (cond ((fx> g 16) 16) ((fx< g 1) 1) (t g)))))
+
+;; Operand text of one zeroed tensor and its handle.
+(def- zero-operand! ((ss r/Session) (mode str) (n int) (label str)) -> (pair str int) (!io !ffi)
+  (let ((h (r/uploaded ss (r/BF16) (r/zeros n 2) n label))) (cons (cat " " mode ":bf16:" (str h)) h)))
+
+;; Operands of a backward-prep kernel: `ins` inputs, then `outs` outputs.
+(def- zero-operands! ((ss r/Session) (ins i64) (outs i64) (n int)) -> (list (pair str int)) (!io !ffi)
+  (cond ((fx> ins 0) (let ((o (zero-operand! ss "r" n "sp in"))) (cons o (zero-operands! ss (fx- ins 1) outs n))))
+        ((fx> outs 0) (let ((o (zero-operand! ss "w" n "sp out"))) (cons o (zero-operands! ss 0 (fx- outs 1) n))))
+        (t nil)))
+
+;; Join the operand texts, or drop the operand handles.
+(def- operand-text ((os (list (pair str int)))) -> str (if (null os) "" (cat (car (car os)) (operand-text (cdr os)))))
+(def- drop-operands! ((ss r/Session) (os (list (pair str int)))) -> bool !ffi
+  (if (null os) t (progn (r/free-tensor! ss (cdr (car os))) (drop-operands! ss (cdr os)))))
+
+;; Launch one backward-prep kernel over m rows and n columns of zeros.
+(def- san-prep! ((ss r/Session) (name str) (ins i64) (outs i64) (m i64) (n i64) (gy i64)) -> bool (!io !fs-ro !ffi)
+  (let* ((os (zero-operands! ss ins outs (fx* m n))) (hdb (r/uploaded ss (r/F32) (r/zeros n 4) n "spdb"))
+         (kid (r/load-ptx! ss (cat "alien_dcn_tc_dyn_bwd_" name) 256)) (gx (fx/ (fx+ n 255) 256))
+         (cmd (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " " (str gy) " 1 256 1 1 0 " (str (fx+ (fx+ ins outs) 3))
+                   (operand-text os) " w:f32:" (str hdb) " s:u32:" (str m) " s:u32:" (str n))))
+    (r/chk! ss (not (null (r/exec-ok? ss cmd 256))) (cat "san " name))
+    (r/native-free (r/download! ss hdb (fx* n 4) (cat "san " name " dl")))
+    (drop-operands! ss os)
+    (r/free-tensor! ss hdb)
+    (print (cat "[OK] cr16_san (" name " M=" (str m) " N=" (str n) " gx=" (str gx) " gy=" (str gy) ")"))
+    t))
+
+;; Small versions of every kernel, for memcheck, racecheck and initcheck.
+(def- run-sanitize! ((ss r/Session) (dir str)) -> bool (!io !fs-ro !ffi)
+  (let ((kbf (r/load-ptx! ss "alien_dcn_tc_dyn_fwd_bf16_nk_bf32" 128)))
+    (p/check-fwd-k! ss kbf (BF) 129 136 64)
+    (p/check-fwd-k! ss kbf (BF) 129 136 360)
+    (replay! ss dir "tr_bf16_520" "san_bf16_520" (p/make-shape (BF) t nil 19 520 2))
+    (replay! ss dir "tr_f16_520" "san_f16_520" (p/make-shape (HF) t nil 19 520 2))
+    (san-train! ss (plan dir "tr_bf16_256_520") "san_bf16_256_520_epfast" (BF) 256 520 1)
+    (san-train! ss (plan dir "po_bf16_19_520_L2") "san_po_bf16_19_520_L2" (BF) 19 520 2)
+    (san-train! ss (plan dir "po_f16_256_520_L1") "san_po_f16_256_520_L1" (HF) 256 520 1)
+    (san-train! ss (plan dir "po_bf16_37_100_L2") "san_po_bf16_37_100_L2" (BF) 37 100 2)
+    (san-prep! ss "prep8w_bf16_acc" 3 2 1665 2048 (grid-y 1665 2048 14))
+    (san-prep! ss "prep8w_bf16_nodx0" 2 1 1665 2048 (grid-y 1665 2048 16))
+    (san-prep! ss "prep8w_bf16_nodx0" 2 1 37 100 (grid-y 37 100 16))))
+
+;; ---- Modes ----
+
+;; Position of a name in a list, or -1.
+(def- position ((name str) (xs (list str)) (i i64)) -> i64
+  (cond ((null xs) -1) ((equal (car xs) name) i) (t (position name (cdr xs) (fx+ i 1)))))
+
+;; Trap one nodx0 case, given as "[f16-]<case>".
+(def- nodx0-mode! ((pdir str) (mode str) (sub-name str)) -> i64 (!io !fs-ro !ffi)
+  (let* ((f16 (s/starts-with sub-name "f16-")) (name (if f16 (sub sub-name 4 (len sub-name)) sub-name))
+         (i (position name (list "len" "db" "align" "align-db" "grid" "ntid" "m0") 0)))
+    (if (fx< i 0) (progn (print-err (cat "unknown nodx0 trap mode: " mode)) 2)
+      (traps/nodx0-trap! pdir f16 i))))
+
+;; Run a mode that needs the runtime.
+(def- session-mode! ((ss r/Session) (dir str) (mode str)) -> i64 (!io !fs-ro !ffi)
+  (cond
+    ((equal mode "--trap-prep8w-len") (traps/runtime-trap! ss nil))
+    ((equal mode "--trap-prep8w-grid") (traps/runtime-trap! ss t))
+    (t (if (equal mode "--sanitize") (run-sanitize! ss dir) (run-full! ss dir))
+       (if (> (r/failures ss) 0) 1 0))))
+
+;; Entry point.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (n (length args)) (mode (if (fx< n 3) "full" (nth 2 args))))
+    (cond
+      ((fx< n 2) 2)
+      ((equal mode "--trap-prep8w-align") (traps/align-trap! (car args) nil))
+      ((equal mode "--trap-prep8w-align-db") (traps/align-trap! (car args) t))
+      ((s/starts-with mode "--trap-nodx0-") (nodx0-mode! (car args) mode (sub mode 13 (len mode))))
+      (t (let ((ss (r/open-session (car args))))
+           (if (null ss) (progn (print "[SKIP] gpu_cr16_dcn: no CUDA GPU available") 0)
+             (let ((rc (session-mode! ss (nth 1 args) mode)))
+               (r/close-session! ss)
+               (if (and (fx= rc 0) (not (s/starts-with mode "--trap-"))) (print "GPU_CR16_DCN_OK") nil)
+               rc)))))))
