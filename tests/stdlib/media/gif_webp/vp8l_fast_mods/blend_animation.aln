@@ -1,0 +1,38 @@
+;;; tests/stdlib/media/gif_webp/vp8l_fast_mods/blend_animation.aln -- Three-frame animated WebP blend and overwrite parity.
+
+(module gif_webp.vp8l_fast_mods.blend_animation
+  (export m2h-check-anim-blend)
+  (import result :as res)
+  (import image :as img)
+  (import webp :as wa)
+  (import gif_webp.common :only (m2h-anmf rgba32 webp-anim when-ok))
+  (import gif_webp.vp8l_fast_mods.blend_chunks :only (m2h-vp8l-chunk))
+  (import gif_webp.vp8l_fast_mods.blend_pixels :only (m2h-check-blend-parity?))
+
+  ;; Fills a (w x h) RGBA pair exercising da in {0, 1, 127, 254, 255} and sa across 0..255 (opaque & semi runs).
+  (def- m2h-fill-pair! ((f0 !u8-vec) (f1 !u8-vec) (w i64) (i i64) (n i64)) -> (pair u8-vec u8-vec)
+    (if (fx>= i n) (cons f0 f1)
+      (let* ((y (fx/ i w)) (x (fx- i (fx* y w))) (o (fxshl i 2)) (ym (fxmod y 5))
+             (da (cond ((fx= ym 0) 255) ((fx= ym 1) 0) ((fx= ym 2) 127) ((fx= ym 3) 254) (t 1)))
+             (sa (cond ((fx< x 6) 0) ((fx< x 12) 255) ((fx= x 12) 120) ((fx= x 13) 255)
+                       (t (fxand (fx+ x (fx* y 17)) 255))))
+             (dpx (rgba32 (fxand (fx* x 13) 255) (fxand (fx* y 23) 255) (fxand (fx+ x y) 255) da))
+             (spx (rgba32 (fxand (fx+ (fx* x 19) 5) 255) (fxand (fx+ (fx* y 31) 11) 255)
+                          (fxand (fx+ (fx* x 7) (fx* y 3)) 255) sa)))
+        (m2h-fill-pair! (u8-vec-set-u32 f0 o dpx) (u8-vec-set-u32 f1 o spx) w (fx+ i 1) n))))
+
+  ;; Verifies a 3-frame animation (blend=1/disp=0, blend=0/disp=1, full overwrite) against m2h-ref-blend.
+  (def m2h-check-anim-blend ((cw i64) (ch i64) (fx i64) (fy i64) (fw i64) (fh i64)) -> bool
+    (let* ((n (fx* fw fh))
+           (pr (m2h-fill-pair! (u8-vec-make (fxshl n 2) 0) (u8-vec-make (fxshl n 2) 0) fw 0 n))
+           (f0 (car pr)) (f1 (cdr pr))
+           (wb (webp-anim cw ch
+                 (m2h-anmf fx fy fw fh 40 1 0 (m2h-vp8l-chunk fw fh f0 nil))
+                 (m2h-anmf fx fy fw fh 40 0 1 (m2h-vp8l-chunk fw fh f1 nil))
+                 (m2h-anmf 0 0 cw ch 40 1 0 (m2h-vp8l-chunk cw ch (u8-vec-make (fxshl (fx* cw ch) 2) 255) t)))))
+      (when-ok (an (wa/webp-decode-anim wb (wa/webp-anim-default-limits)))
+        (let ((frs (wa/webpanimation-frames an)))
+          (and (fx= (len frs) 3)
+               (m2h-check-blend-parity? (img/image-bytes (wa/webpframe-image (nth 1 frs))) f0 f1 cw fx fy fw 0 n)
+               (fx= (u8-vec-u32-at (img/image-bytes (wa/webpframe-image (nth 2 frs))) 0) 4294967295))))))
+)

@@ -1383,6 +1383,16 @@
       "tests/media/w5_camera/cases_b_mods/oracles_filter_run.aln"
       "tests/media/wasm_parity/simd_mods/r4_builtins.aln"
       "tests/media/wasm_parity/simd_mods/r4_edges.aln"
+      "tests/stdlib/media/gif_webp/vp8l_enc_mods/fixtures_noise.aln"
+      "tests/stdlib/media/gif_webp/vp8l_enc_mods/fixtures_patterns.aln"
+      "tests/stdlib/media/gif_webp/vp8l_enc_mods/fixtures_pixels.aln"
+      "tests/stdlib/media/gif_webp/vp8l_fast_mods/blend_animation.aln"
+      "tests/stdlib/media/gif_webp/vp8l_fast_mods/blend_chunks.aln"
+      "tests/stdlib/media/gif_webp/vp8l_fast_mods/blend_pixels.aln"
+      "tests/stdlib/media/raster_hostile/extreme_gradients_parameters.aln"
+      "tests/stdlib/media/raster_hostile/extreme_gradients_sweep.aln"
+      "tests/stdlib/media/vision_regress/review_mods/budgets_corners.aln"
+      "tests/stdlib/media/vision_regress/review_mods/budgets_filters.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

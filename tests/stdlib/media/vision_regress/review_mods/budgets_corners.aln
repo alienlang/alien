@@ -1,0 +1,45 @@
+;;; tests/stdlib/media/vision_regress/review_mods/budgets_corners.aln -- Bounded top-K corner selection and ordering regressions.
+
+(module vision_regress.review_mods.budgets_corners
+  (export test-m3)
+  (import vision.vision :as vis)
+  (import media_stdlib_helpers :only (is-err?))
+  (import vision_regress.common :only (assert! ok-cs fill-lcg cs-eq-loop))
+
+  ;; Verifies Corner vector is strictly sorted by (response desc, y asc, x asc).
+  (def- corners-sorted? ((cs (vec vis/Corner)) (i i64) (n i64)) -> bool
+    (if (fx>= (fx+ i 1) n)
+      t
+      (let* ((a (vec-ref cs i)) (b (vec-ref cs (fx+ i 1)))
+             (ra (vis/corner-response a)) (rb (vis/corner-response b))
+             (ok (or (f64> ra rb)
+                     (and (f64= ra rb)
+                          (or (fx< (vis/corner-y a) (vis/corner-y b))
+                              (and (fx= (vis/corner-y a) (vis/corner-y b))
+                                   (fx< (vis/corner-x a) (vis/corner-x b))))))))
+        (and ok (corners-sorted? cs (fx+ i 1) n)))))
+
+  ;; Runs M3 regressions: bounded top-K heap exact ordering, tie-breaking, truncation parity, and max-corners cap.
+  (def test-m3 () -> bool
+    (let* ((g (vis/make-grayimg 80 80 (fill-lcg (u8-vec-make 6400 0) 0 6400 555)))
+           (lim (vis/vision-default-limits))
+           (h-all (ok-cs (vis/vision-harris-corners-opts g 1.0 0.04 0.0 0 10000 lim) "h-all"))
+           (h-top (ok-cs (vis/vision-harris-corners-opts g 1.0 0.04 0.0 0 37 lim) "h-top"))
+           (f-all (ok-cs (vis/vision-fast9-corners-opts g 0 nil 10000 lim) "f-all"))
+           (f-top (ok-cs (vis/vision-fast9-corners-opts g 0 nil 41 lim) "f-top"))
+           (fn-all (ok-cs (vis/vision-fast9-corners-opts g 10 t 10000 lim) "fn-all"))
+           (fn-top (ok-cs (vis/vision-fast9-corners-opts g 10 t 19 lim) "fn-top")))
+      (assert! (is-err? (vis/vision-harris-corners-opts g 1.0 0.04 0.0 1 100001 lim)) "M3 harris max-corners > 100k Err")
+      (assert! (is-err? (vis/vision-fast9-corners-opts g 10 t 100001 lim)) "M3 fast9 max-corners > 100k Err")
+      (assert! (fx= (vec-len h-top) 37) "M3 harris top-37 exact count")
+      (assert! (fx= (vec-len f-top) 41) "M3 fast9 no-nms top-41 exact count")
+      (assert! (fx= (vec-len fn-top) 19) "M3 fast9 nms top-19 exact count")
+      (assert! (corners-sorted? h-all 0 (vec-len h-all)) "M3 harris sorted order")
+      (assert! (corners-sorted? h-top 0 (vec-len h-top)) "M3 harris top-37 sorted order")
+      (assert! (corners-sorted? f-all 0 (vec-len f-all)) "M3 fast9 no-nms sorted order")
+      (assert! (corners-sorted? f-top 0 (vec-len f-top)) "M3 fast9 no-nms top-41 sorted order")
+      (assert! (cs-eq-loop h-all h-top 0 37) "M3 harris heap top-37 == prefix of full result")
+      (assert! (cs-eq-loop f-all f-top 0 41) "M3 fast9 no-nms heap top-41 == prefix of full result")
+      (assert! (cs-eq-loop fn-all fn-top 0 19) "M3 fast9 nms heap top-19 == prefix of full result")
+      t))
+)

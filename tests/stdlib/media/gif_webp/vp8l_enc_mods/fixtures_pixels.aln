@@ -1,0 +1,19 @@
+;;; tests/stdlib/media/gif_webp/vp8l_enc_mods/fixtures_pixels.aln -- Alpha normalization and pixel copying for VP8L fixtures.
+
+(module gif_webp.vp8l_enc_mods.fixtures_pixels
+  (export w9-zero-alpha-rgb w9-copy-px!)
+
+  ;; Alpha-zero-normalizes an RGBA8 byte buffer (zeros R, G, B wherever A == 0) for exact=nil verification.
+  (def w9-zero-alpha-rgb ((src u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((v (u8-vec-u32-at src (fxshl i 2)))
+             (nv (if (fx= (fxand v 4278190080) 0) 0 v)))
+        (w9-zero-alpha-rgb src (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) nv)))))
+
+  ;; Copies k u32 pixels from src-off to dst-off inside an affine !u8-vec.
+  (def w9-copy-px! ((u !u8-vec) (src-px i64) (dst-px i64) (k i64)) -> !u8-vec
+    (if (fx<= k 0) u
+      (let ((v (u8-vec-u32-at u (fxshl src-px 2))))
+        (w9-copy-px! (u8-vec-set-u32 u (fxshl dst-px 2) v) (fx+ src-px 1) (fx+ dst-px 1) (fx- k 1)))))
+)

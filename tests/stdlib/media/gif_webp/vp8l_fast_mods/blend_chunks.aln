@@ -1,0 +1,26 @@
+;;; tests/stdlib/media/gif_webp/vp8l_fast_mods/blend_chunks.aln -- VP8L chunk encoding and solid-color frame construction.
+
+(module gif_webp.vp8l_fast_mods.blend_chunks
+  (export m2h-enc-vp8l-body m2h-vp8l-chunk m2h-fill-solid! m2h-solid-vp8l)
+  (import image_codec :as c)
+  (import webp_lossless :as webp)
+  (import gif_webp.common :only (m2h-chunk mk-img ok))
+
+  ;; Encodes raw RGBA u8-vec as a VP8L chunk body (without 20-byte RIFF/VP8L header).
+  (def m2h-enc-vp8l-body ((w i64) (h i64) (rgba u8-vec) (pal bool)) -> str
+    (let ((wb (ok (webp/webp-lossless-encode-with-opts (mk-img w h rgba)
+                    (webp/webp-encode-opts 0 pal t 0 0) (c/codec-default-limits)))))
+      (sub wb 20 (fx+ 20 (c/u32le wb 16)))))
+
+  ;; Wraps an encoded VP8L RGBA buffer in a RIFF "VP8L" chunk.
+  (def m2h-vp8l-chunk ((w i64) (h i64) (rgba u8-vec) (pal bool)) -> str
+    (m2h-chunk "VP8L" (m2h-enc-vp8l-body w h rgba pal)))
+
+  ;; Fills a solid packed RGBA u32 buffer of length n pixels.
+  (def m2h-fill-solid! ((i i64) (n i64) (px i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out (m2h-fill-solid! (fx+ i 1) n px (u8-vec-set-u32 out (fxshl i 2) px))))
+
+  ;; Encodes a solid w x h RGBA color as a RIFF "VP8L" chunk.
+  (def m2h-solid-vp8l ((w i64) (h i64) (px i64) (pal bool)) -> str
+    (let ((n (fx* w h))) (m2h-vp8l-chunk w h (m2h-fill-solid! 0 n px (u8-vec-make (fxshl n 2) 0)) pal)))
+)

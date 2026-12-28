@@ -2,89 +2,12 @@
 
 (module raster_hostile.extreme_gradients
   (export test-extreme-fills test-huge-gradient-parameters)
-  (import raster_path :as rp)
-  (import raster_scan :as rs)
-  (import raster_hostile.fixtures :only (assert!))
-  (import raster_hostile.fuzz :only (rng-next rng-mod))
+  (import raster_hostile.extreme_gradients_sweep :as sweep)
+  (import raster_hostile.extreme_gradients_parameters :as parameters)
 
-  ;; Gradient and edge magnitude i of 20: non-finite, overflowing, underflowing and odd integers past 2^52, else in range.
-  (def- extreme-f64 ((i i64)) -> f64
-    (let ((big (vec 1.0e200 -1.0e160 1.0e154 1.0e78 1.0e-300 1.0e-13 -0.0 -1.0e-20 4503599627370497.0 -4503599627370499.0
-                    9007199254740994.0 6.0e17 16.0 16.5 3.25)))
-      (cond
-        ((fx< i 15) (vec-ref big i))
-        ((fx= i 15) (f64/ 1.0 0.0))
-        ((fx= i 16) (f64/ -1.0 0.0))
-        ((fx= i 17) (f64- (f64/ 1.0 0.0) (f64/ 1.0 0.0)))
-        (t (f64 i)))))
+  ;; Checks hand-derived pixels for extreme reflect and focal parameters.
+  (def test-huge-gradient-parameters () -> bool (parameters/test-huge-gradient-parameters))
 
-  ;; Coordinate drawn from rng: extreme one time in four, else a multiple of 1/8 in [-4, 28).
-  (def- extreme-coord ((rng i64)) -> f64
-    (if (fx= (rng-mod rng 4) 0)
-      (extreme-f64 (rng-mod (rng-next rng) 20))
-      (f64- (f64/ (f64 (rng-mod (rng-next rng) 256)) 8.0) 4.0)))
-
-  ;; Fills v[i .. n) with coordinates; edges built from them need not be closed.
-  (def- extreme-coords ((v !f64-vec) (i i64) (n i64) (rng i64)) -> !f64-vec
-    (if (fx>= i n) v
-      (extreme-coords (f64-vec-set v i (extreme-coord rng)) (fx+ i 1) n (rng-next (rng-next (rng-next rng))))))
-
-  ;; LUT whose words include negative values and values past 32 bits when wild is set.
-  (def- extreme-lut ((v !i64-vec) (i i64) (rng i64) (wild bool)) -> i64-vec
-    (if (fx>= i 256) v
-      (extreme-lut (i64-vec-set v i (cond ((not wild) (fxand rng 4294967295)) ((fx= (fxand i 3) 0) (fx- 0 rng))
-                                          ((fx= (fxand i 3) 1) (fx* rng 32)) (t rng)))
-                   (fx+ i 1) (rng-next rng) wild)))
-
-  ;; Hashes n fills with extreme gradient geometry, edges, spreads and LUT words on clear, translucent and opaque pixels.
-  (def- extreme-fills ((i i64) (n i64) (rng i64) (acc !strbuf)) -> str !try
-    (if (fx>= i n)
-      (sha256 (strbuf-to-str acc))
-      (let* ((c (extreme-coords (f64-vec-make 6 0.0) 0 6 rng))
-             (e (extreme-coords (f64-vec-make 29 0.0) 5 29 (fx+ rng 17)))
-             (sp (cond ((fx= (fxmod i 3) 0) 'pad) ((fx= (fxmod i 3) 1) 'repeat) (t 'reflect)))
-             (lut (extreme-lut (i64-vec-make 256 0) 0 rng (fx= (fxmod i 7) 0)))
-             (same (fx= (fxand i 4) 0))
-             (x (f64-vec-ref c 0)) (y (f64-vec-ref c 1)) (r (f64-vec-ref c 2))
-             (pt (if (fx= (fxand i 1) 0)
-                   (rs/paint-linear-lut x y (f64-vec-ref c 3) (f64-vec-ref c 4) lut sp)
-                   (rs/paint-radial-lut x y r (if same x (f64-vec-ref c 3)) (if same y (f64-vec-ref c 4)) lut sp)))
-             (bg (cond ((fx= (fxmod i 5) 0) 0) ((fx= (fxmod i 5) 1) 90) (t 255)))
-             (op (rs/make-fillop (rp/make-edges e 6 -4.0 -4.0 28.0 28.0) (if (fx= (fxand i 2) 0) 'evenodd 'nonzero) pt
-                                 (rs/clip-full 24 9)))
-             (rv (xa-try (lambda () -> str
-                   (rs/px32-to-rgba-str (rs/px32-fill-ops (rs/px32-make 24 9 (rs/rgba 9 99 199 bg)) 24 9 (list op)))))))
-        (extreme-fills (fx+ i 1) n (rng-next (fx+ rng 5))
-                       (strbuf-push-str! acc (if (eq (vec-ref rv 0) 'ok) (vec-ref rv 1) (str (vec-ref rv 1))))))))
-
-  ;; First 56 bits of digest d as an integer.
-  (def- digest-56 ((d str) (i i64) (acc i64)) -> i64
-    (if (fx>= i 7) acc (digest-56 d (fx+ i 1) (fx+ (fxshl acc 8) (byte d i)))))
-
-  ;; Even-odd fill of a 4x1 canvas with pt.
-  (def- fill-4x1 ((pt rs/Paint)) -> i32-vec
-    (let ((e (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 13 0.0) 8 1.0) 9 4.0) 10 1.0) 11 4.0)))
-      (rs/px32-fill-ops (rs/px32-make 4 1 (rs/rgba 0 0 0 0)) 4 1
-        (list (rs/make-fillop (rp/make-edges e 2 0.0 0.0 4.0 1.0) 'evenodd pt (rs/clip-full 4 1))))))
-
-  ;; Reflect keeps the parity of a gradient parameter past 2^52 (here 2^52 + 2, 3, 4, 5), and an infinite one takes the first
-  ;; stop even when padding. A focal gradient whose discriminant rounds below zero takes the last stop (c), and a pixel
-  ;; within 1e-9 of the focus the first (d).
-  (def test-huge-gradient-parameters () -> bool
-    (let* ((c0 (rs/rgb 10 20 30)) (c1 (rs/rgb 200 100 50)) (w0 (rs/color-pack-i32 c0)) (w1 (rs/color-pack-i32 c1))
-           (st (list (rs/grad-stop 0.0 c0) (rs/grad-stop 1.0 c1)))
-           (a (fill-4x1 (rs/paint-linear -4503599627370497.0 0.0 -4503599627370496.0 0.0 st 'reflect)))
-           (b (fill-4x1 (rs/paint-radial 1.0e300 0.0 1.0e-11 1.0e300 0.0 st 'pad)))
-           (c (fill-4x1 (rs/paint-radial 9007199254740992.0 9007199254740992.0 2.65
-                                         9007199254740994.0 9007199254740990.0 st 'pad)))
-           (d (fill-4x1 (rs/paint-radial 0.5 0.5 1.0e-10 0.6 0.5 st 'pad))))
-      (and (assert! (and (fx= (i32-vec-ref a 0) w0) (fx= (i32-vec-ref a 1) w1) (fx= (i32-vec-ref a 2) w0)
-                         (fx= (i32-vec-ref a 3) w1)) "reflect parity past 2^52")
-           (assert! (and (fx= (i32-vec-ref b 0) w0) (fx= (i32-vec-ref b 3) w0)) "infinite radial parameter")
-           (assert! (fx= (i32-vec-ref c 0) w1) "negative focal discriminant takes the last stop")
-           (assert! (fx= (i32-vec-ref d 0) w0) "pixel at the focus takes the first stop"))))
-
-  ;; Pins those fills to the pixels and errors of the per-pixel sweeps that the run-based ones replaced.
-  (def test-extreme-fills () -> bool !try
-    (let ((d (extreme-fills 0 3000 20261228 (strbuf-new 65536))))
-      (assert! (fx= (digest-56 d 0 0) 29620946385795466) "extreme gradient fills match the pinned pixels"))))
+  ;; Checks seeded extreme-gradient fills against the pinned digest.
+  (def test-extreme-fills () -> bool !try (sweep/test-extreme-fills))
+)
