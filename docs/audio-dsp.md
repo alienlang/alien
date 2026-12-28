@@ -194,6 +194,26 @@
     - Measured in 1,568 switches decoded with `libopus` 1.4: compared with the worse of the same two settings without a switch, the
       largest error within 40 ms was 0.5 dB lower in the median and at most 5 dB higher. In a silent pause a switch to hybrid
       leaves noise below -65 dBFS from 16 kbit/s on, and up to -54 dBFS at 6 kbit/s in stereo.
+  - **Attacks:** the CELT encoder compares each 2.5 ms block with the mean of the blocks before it and with a peak that fades over about
+    15 ms. A sound that starts and stays loud therefore counts as an attack, while the pulses of a low voice don't. Sound below -71 dBFS
+    or 30 dB below the other channel doesn't count either. When the bits allow it, an attack uses short blocks, keeps them apart in time
+    with the TF flag, and sets the anti-collapse bit.
+    - Packets with few bits have no short blocks, because an attack would come out far too loud. Attacks spread over the frame there.
+      With CELT each channel needs 60 bits for each 2.5 ms block, so over 24 kbit/s in mono and 48 in stereo. Hybrid needs 20 for each
+      block and 120 more, of the bits that the voice part leaves. An attack that is only a tone in band 13 or higher (4 kHz or higher,
+      with under 1/40 of the energy below that band) always stays in a long block, because a tone needs pulses in every block and
+      the packets just above twice the bit floor still don't have enough of them.
+    - Short blocks don't change how the encoder shares bits between bands. Ordinary chords, a 9.6 kHz tone on a band border, and a voice
+      with a 9.6 kHz beep keep the signal-to-noise ratio they had before short blocks worked. The tests pin those cases, because a
+      large boost for a high band made the chords 2.8 to 3.5 dB worse and turned the 9.6 kHz cases into noise.
+    - Two known limits come with the tone check. Its shape check (`tone-shape-p`, threshold 0.65; raising it to 0.85 restores the base
+      values) misses repeated mid-band alert tones over speech even though 4.35 kHz lies in band 13 already, so they can still trigger
+      short blocks: speech with a short 4.35 kHz beep every 62.5 ms in stereo CELT at 160 kbit/s measures 28.45 dB, against 31.75
+      before short blocks worked, and 5.2 kHz beeps in mono at 48.4 kbit/s raise a peak from 0.683 to 0.885 on an input peak of 0.602
+      (the committed test cases are milder synthetic signals: 28.0 dB and a 0.72 peak). A quiet steady high-band tone can also suppress
+      short blocks on a simultaneous transient: a percussion hit over a 12.1 kHz tone at amplitude 0.025 in mono at 96 kbit/s keeps its
+      pre-echo near the old encoder, at -32.2 dB against -33.8, instead of about -60 dB (the committed test uses a decaying noise hit
+      and pins its 240-sample early pre-echo window at -29.0 dB against today's -30.5 dB).
 - **Spectral and Reverb ([`nodes_fft.aln`](../lib/audio_rt/nodes_mods/nodes_fft.aln), [`nodes_spectral.aln`](../lib/audio_rt/nodes_mods/nodes_spectral.aln), [`nodes_reverb.aln`](../lib/audio_rt/nodes_mods/nodes_reverb.aln), [`kernels_w4.aln`](../lib/audio_rt/kernels_w4.aln))**:
   - Mixed-radix SIMD128 FFT/IFFT for all power-of-two lengths `64..4096` (radix-4 stages plus at most one radix-2 stage, precomputed `KConst` twiddles and permutations, verified against [`lib/num/fft.aln`](../lib/num/fft.aln) in `f64`).
   - 50% overlap-add periodic sqrt-Hann STFT (`< 1e-5` COLA reconstruction error).
