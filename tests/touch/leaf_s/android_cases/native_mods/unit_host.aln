@@ -1,0 +1,268 @@
+;;; Unit C text for the LongTable rehash, host event admission and vectors, JSON and URI grammars, and main.
+
+(module android_cases.native_mods.unit_host
+  (import android_cases.common :only (def-text!))
+  (export unit-c-part9-text unit-c-part10-text unit-c-part11-text unit-c-part3-text)
+
+  ;; Unit C part 9: LongTable rehash kernel vs a C port of the pre-port Java rehash loop (home slot, layout, slot map),
+  ;; fail-closed rejects with untouched outputs, and a 20,000-table fuzz with tombstones, duplicates and full tables.
+  (def-text! unit-c-part9
+    "#define TE INT64_MIN\n#define TD (INT64_MIN + 1)\nstatic int64_t ref_home(int64_t k, int64_t m) {"
+    "  uint64_t x = (uint64_t)k * 0x9E3779B97F4A7C15ull;\n  return (int64_t)(int32_t)(uint32_t)(x ^ (x >> 32)) & m;"
+    "}\n/* The removed AmProtocol Long*Map / LongSet rehash loop: live keys in old slot order, linear probing. */"
+    "static int64_t ref_tbl(const int64_t *old, int64_t n, int64_t *nk, int64_t cap, int64_t *mp) {"
+    "  int64_t live = 0;\n  for (int64_t i = 0; i < cap; ++i) nk[i] = TE;\n  for (int64_t i = 0; i < n; ++i) {"
+    "    int64_t k = old[i], s;\n    if (k == TE || k == TD) { mp[i] = -1; continue; }"
+    "    for (s = ref_home(k, cap - 1); nk[s] != TE; s = (s + 1) & (cap - 1)) {}\n    nk[s] = k; mp[i] = s; ++live;"
+    "  }\n  return live;\n}\nstatic int same_fill(const void *p, size_t n, int b) {"
+    "  for (size_t i = 0; i < n; ++i) if (((const uint8_t *)p)[i] != (uint8_t)b) return 0;\n  return 1;\n}"
+    "static int test_tbl(void) {\n  static int64_t old[256], nk[512], mp[256], rk[512], rm[256];"
+    "  const int64_t hk[6] = {0, 1, -1, INT64_MAX, TD + 1, 0x123456789ALL};\n  for (int i = 0; i < 6; ++i)"
+    (:join "    CHK(am_and_s_tbl_home(hk[i], 7) == ref_home(hk[i], 7) && "
+           "am_and_s_tbl_home(hk[i], 1023) == ref_home(hk[i], 1023), 400);")
+    "  for (int i = 0; i < 16; ++i) old[i] = i * 7 + 1;"
+    "  memset(nk, 0x5A, sizeof(nk)); memset(mp, 0x5A, sizeof(mp));"
+    "  const uint8_t *o8 = (const uint8_t *)old; uint8_t *k8 = (uint8_t *)nk, *m8 = (uint8_t *)mp;"
+    (:chk-fn "am_and_s_tbl" "" ""
+      (401 (o8 128 k8 96 m8 128 -1) (o8 128 k8 32 m8 128 -1))
+      (401 (o8 128 k8 130 m8 128 -1) (o8 127 k8 256 m8 127 -1))
+      (401 (o8 128 k8 256 m8 120 -1) (o8 128 k8 128 m8 128 -1)))
+    (:join "  CHK(C(16, NULL, 128, k8, 256, m8, 128, 0, 0, 0, 0) == -1 && "
+           "C(16, o8, 128, NULL, 256, m8, 128, 0, 0, 0, 0) == -1, 401);")
+    (:chk-fn "am_and_s_tbl" "" ""
+      (401 ("NULL" 128 k8 256 m8 128 -1) (o8 128 "NULL" 256 m8 128 -1) :br (o8 128 k8 256 "NULL" 128 -1))
+      ((:bk 401) (o8 -8 k8 256 m8 -8 -1) (o8 "INT64_MIN" k8 256 m8 "INT64_MIN" -1))
+      (401 (o8 128 k8 -8 m8 128 -1) (o8 128 k8 "INT64_MIN" m8 128 -1) :br (o8 128 k8 256 m8 -8 -1)
+        (o8 128 k8 256 m8 "INT64_MIN" -1)))
+    "  CHK(same_fill(nk, sizeof(nk), 0x5A) && same_fill(mp, sizeof(mp), 0x5A), 402);"
+    (:join "  CHK(am_and_s_tbl(NULL, 0, k8, 64, NULL, 0) == 0 && nk[0] "
+           "== TE && nk[7] == TE && nk[8] == 0x5A5A5A5A5A5A5A5ALL, 403);")
+    "  CHK(C(16, o8, 128, k8, 512, m8, 128, 0, 0, 0, 0) == 16 && ref_tbl(old, 16, rk, 64, rm) == 16, 404);"
+    "  CHK(memcmp(nk, rk, 512) == 0 && memcmp(mp, rm, 128) == 0, 404);"
+    "  /* Overlapping operands (no JNI caller can pass them): mp == nk turns slots 0..7 into -1 before the live"
+    "   * key at old slot 8 probes, so only the cap-step backstop ends that probe; old == nk must also return. */"
+    "  for (int i = 0; i < 16; ++i) rk[i] = i < 8 ? TD : i == 8 ? 42 : TE;"
+    "  CHK(am_and_s_tbl((const uint8_t *)rk, 128, (uint8_t *)rk, 64, (uint8_t *)rk, 128) == -1, 408);"
+    "  for (int i = 0; i < 8; ++i) rk[i] = i < 4 ? i + 1 : TD;"
+    "  int64_t ra = am_and_s_tbl((const uint8_t *)rk, 64, (uint8_t *)rk, 64, m8, 64);"
+    "  CHK(ra >= -1 && ra < 8, 408);"
+    "  /* A 60-key same-home run interleaved with tombstones and other keys keeps the exact reference layout. */"
+    "  for (int64_t k = 1, j = 0; j < 60; ++k)"
+    "    if (ref_home(k, 127) == ref_home(1, 127)) old[2 * j] = k, old[2 * j + 1] = j % 3 ? (int64_t)nx() : TD, ++j;"
+    "  CHK(am_and_s_tbl(o8, 960, k8, 1024, m8, 960) == ref_tbl(old, 120, rk, 128, rm), 409);"
+    "  CHK(memcmp(nk, rk, 1024) == 0 && memcmp(mp, rm, 960) == 0, 409);"
+    "  /* Interleaved alternating homes (0, 1, 0, 1, ...) stay O(N) via [rlo..rhi] jump with exact layout. */"
+    "  for (int64_t k = 1, j = 0; j < 60; ++k)\n    if (ref_home(k, 127) == (j & 1)) old[j++] = k;"
+    "  CHK(am_and_s_tbl(o8, 480, k8, 1024, m8, 480) == ref_tbl(old, 60, rk, 128, rm), 409);"
+    "  CHK(memcmp(nk, rk, 1024) == 0 && memcmp(mp, rm, 480) == 0, 409);\n  for (int it = 0; it < 20000; ++it) {"
+    "    int64_t n = (int64_t)8 << (nx() % 6), cap = (int64_t)8 << (nx() % 7), live = 0;"
+    "    int64_t pool = 1 + (int64_t)(nx() % 300);\n    for (int64_t i = 0; i < n; ++i) {"
+    "      uint64_t z = nx() % 8;"
+    "      old[i] = z < 3 ? TE : z == 3 ? TD : z == 4 ? (int64_t)nx() : (int64_t)(nx() % (uint64_t)pool) - pool / 2;"
+    "      live += old[i] != TE && old[i] != TD;\n    }"
+    "    memset(nk, 0x5A, sizeof(nk)); memset(mp, 0x5A, sizeof(mp));"
+    "    int64_t r = am_and_s_tbl(o8, 8 * n, k8, 8 * cap, m8, 8 * n);\n    if (live >= cap) {"
+    "      CHK(r == -1 && same_fill(nk, sizeof(nk), 0x5A) && same_fill(mp, sizeof(mp), 0x5A), 405);\n      continue;"
+    "    }\n    CHK(r == live && ref_tbl(old, n, rk, cap, rm) == live, 406);"
+    "    CHK(memcmp(nk, rk, (size_t)(8 * cap)) == 0 && memcmp(mp, rm, (size_t)(8 * n)) == 0, 407);\n  }\n  return 0;"
+    "}")
+
+  ;; Unit C part 10: C port of the pre-port AlienTouchHost.send* admission gates and AMEV argument packing, plus the
+  ;; boundary-biased random host event generator shared by the op 17 differential fuzz.
+  (def-text! unit-c-part10
+    "/* C port of the pre-port AlienTouchHost.send* admission checks and AMEV argument packing (Java int casts). */"
+    "static int ref_bound(const int64_t *e, int need) {"
+    "  return e[2] > 0 && e[3] == e[2] && e[6] >= 0 && e[5] != 0 && (!need || (e[6] & 256)) && e[7] != 0"
+    "         && e[7] == e[5];\n}\nstatic int64_t ref_ev(const int64_t *e, int64_t *o) {"
+    "  int64_t k = e[0], ce = e[2], og = e[3], h = e[5], st = e[6], ts = 0, a0 = 0;\n  const int64_t *x = e + 9;"
+    "  int nk = st < 0 ? -1 : (int)(st & 255), w3 = e[1] == 1, scr = nk == 8 || nk == 9;"
+    "  int32_t a1 = 0, a2 = 0, a4 = 0;\n  switch (k) {\n  case 2: case 3:"
+    "    if (!ref_bound(e, k == 3 || w3)) return -102;\n    break;\n  case 4:"
+    "    if (!ref_bound(e, 0) || nk != 6) return -102;\n    if (x[0] >= 0xFFFFFF00LL) return 1;"
+    "    if (e[14] & 2) return -1;\n    a1 = (int32_t)x[0];\n    break;\n  case 5:"
+    "    if (!ref_bound(e, w3) || nk != 10) return -102;\n    a1 = (int32_t)x[0];\n    break;\n  case 6:"
+    "    if (og != ce || !scr || x[3] != e[8] || (h != 0 && e[7] != h)"
+    "        || (x[4] != 0 && e[15] != 0 && x[4] != e[15])) return 2;"
+    "    a0 = x[0]; a1 = (int32_t)x[1]; a2 = (int32_t)x[2]; a4 = (int32_t)x[3];\n    break;\n  case 7:"
+    "    if (ce <= 0 || og != ce) return -102;\n    a1 = (int32_t)x[0];\n    break;\n  case 10:"
+    "    if (ce <= 0 || og != ce || nk != 6 || (e[7] == 0 && h == 0)) return -102;\n    break;\n  case 9:"
+    "    if (e[14] & 2) return -1;\n    a1 = (int32_t)x[0]; a2 = (int32_t)x[1];\n    break;\n  case 11:"
+    "    if (!S(10, x[0], x[1], x[2], x[3])) return -1;\n    if (!ref_bound(e, 1)) return -102;"
+    "    a0 = x[0]; a1 = (int32_t)x[2]; a2 = (int32_t)x[1]; a4 = (int32_t)x[3];\n    break;\n  case 12:"
+    "    if (x[0] < 1024 || x[0] > 536870911) return -1;"
+    "    if (!ref_bound(e, 1) || (st & 512) || !scr) return -102;\n    if (e[14] & 1) return -21;\n    a0 = x[0];"
+    "    break;\n  case 14:\n    if (ce <= 0) return -1;\n    break;\n  case 15: case 16: case 17: case 18:"
+    "    if (og != ce) return -102;\n    if (k == 18 && (e[14] & 2)) return -1;\n    a0 = x[0];"
+    "    a1 = k == 16 ? ((x[4] == 0 || x[4] == 3) ? 0 : (int32_t)(((uint32_t)(x[2] & 0xFFFF) << 16)"
+    "                                                         | (uint32_t)(x[3] & 0xFFFF)))"
+    "       : k == 17 ? 0 : (int32_t)x[1];\n    a2 = (int32_t)(k == 15 || k == 18 ? x[2] : x[1]);"
+    "    a4 = (int32_t)(k == 15 ? x[3] : k == 16 ? x[4] : 0);\n    break;\n  case 19:"
+    "    if (x[0] < 0 || x[0] > 4 || ce <= 0) return -1;\n    ts = x[1]; a0 = x[0];\n    break;\n  default:"
+    "    return -1;\n  }"
+    "  o[0] = e[4]; o[1] = h; o[2] = ts; o[3] = a0; o[4] = a1; o[5] = a2; o[6] = (int32_t)og; o[7] = a4; o[8] = 0;"
+    "  return 0;\n}\nstatic const int64_t ev_kinds[16] = {2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19};"
+    "static const int64_t ev_edge[12] = {0, 1, -1, 3, 1023, 1024, 536870911, 536870912, 0xFFFFFEFELL,"
+    "                                    0xFFFFFF00LL, INT64_MIN, INT64_MAX};"
+    "static int64_t ev_pick(void) { return (nx() & 1) ? ev_edge[nx() % 12] : (int64_t)(nx() % 9) - 2; }"
+    "/* One random host event biased toward the admission boundaries (live / stale epochs, bindings, kinds). */"
+    "static void ev_rand(int64_t *e) {\n  int64_t ce = (nx() & 3) ? 1 + (int64_t)(nx() % 3) : ev_pick();"
+    "  e[0] = (nx() % 16) ? ev_kinds[nx() % 16] : ev_pick();\n  e[1] = (int64_t)(nx() % 4);\n  e[2] = ce;"
+    "  e[3] = (nx() % 5) ? ce : ev_pick();\n  e[4] = (int64_t)(nx() % 50);"
+    "  e[5] = (nx() % 5) ? 1 + (int64_t)(nx() % 3) : ev_pick();"
+    "  e[6] = (nx() % 7) ? ((int64_t)(nx() % 13) | (int64_t)(nx() & 3) << 8) : -1 - (int64_t)(nx() % 2);"
+    "  e[7] = (nx() % 4) ? e[5] : ev_pick();\n  e[8] = (int64_t)(nx() % 3);"
+    "  for (int i = 9; i < 14; ++i) e[i] = (nx() & 1) ? ev_pick() : (int64_t)nx();\n  if (nx() & 1) e[12] = e[8];"
+    "  e[14] = (int64_t)(nx() % 4);\n  e[15] = (nx() & 1) ? e[13] : ev_pick();\n  if (e[0] == 11 && (nx() & 1)) {"
+    "    int64_t m = 768 + (int64_t)(nx() % 2000), s = (nx() % 400) - 200;"
+    "    int vert = (int)(nx() & 1), neg = (int)(nx() & 1);"
+    "    e[9] = vert ? s : (neg ? -m : m); e[10] = vert ? (neg ? -m : m) : s;"
+    "    e[11] = (nx() % 8) ? S(9, e[9], e[10], 0, 0) : (int64_t)(nx() % 6);"
+    "    e[12] = (nx() % 8) ? 1 + (int64_t)(nx() % 500) : ev_pick();\n  }\n  if (e[0] == 12 && (nx() & 1)) {"
+    "    e[9] = 1024 + (int64_t)(nx() % 100000);"
+    "    e[6] = (8 + (int64_t)(nx() % 2)) | 256 | ((nx() % 4) ? 0 : 512);\n  }\n}")
+
+  ;; Unit C part 11: host event leaf vectors (tap / pan / text rollover), fail-closed rejects with out untouched, the
+  ;; e / out alias order and a 1,000,000-event differential against the pre-port reference (`unit ev` runs only it).
+  (def-text! unit-c-part11
+    "#define EV(p, n, q, m) am_and_s_ev((const uint8_t *)(p), (n), (uint8_t *)(q), (m))\nstatic int test_ev(void) {"
+    "  int64_t e[16], o[9], r[9], g[18];\n  memset(e, 0, sizeof e);"
+    "  e[0] = 2; e[1] = 1; e[2] = 5; e[3] = 5; e[4] = 9; e[5] = 7; e[6] = 5 | 256; e[7] = 7;"
+    "  CHK(EV(e, 128, o, 72) == 0 && o[0] == 9 && o[1] == 7 && o[6] == 5, 460);\n  e[6] = 5;"
+    "  CHK(EV(e, 128, o, 72) == -102, 460);\n  e[1] = 0;\n  CHK(EV(e, 128, o, 72) == 0, 460);"
+    "  /* PAN: (int) origin epoch, vx << 16 | vy velocity packing (Java int wrap), phase in arg4. */"
+    "  e[0] = 16; e[9] = -3; e[10] = 4; e[11] = -1; e[12] = 2; e[13] = 1; e[3] = 0x1FFFFFFFFLL; e[2] = e[3];"
+    "  int64_t pr = EV(e, 128, o, 72);"
+    "  CHK(pr == 0 && o[3] == -3 && o[4] == (int32_t)0xFFFF0002u && o[5] == 4 && o[6] == -1 && o[7] == 1, 466);"
+    "  /* TEXT_CHANGE: rev rollover at 0xFFFFFF00 (reset turn), then the AMEV cap, then the (int) rev. */"
+    "  e[0] = 4; e[3] = 5; e[2] = 5; e[6] = 6; e[9] = 0xFFFFFF00LL;\n  CHK(EV(e, 128, o, 72) == 1, 467);"
+    "  e[9] = 0xFFFFFEFELL; e[14] = 2;\n  CHK(EV(e, 128, o, 72) == -1, 467);\n  e[14] = 0;"
+    "  CHK(EV(e, 128, o, 72) == 0 && o[4] == (int32_t)0xFFFFFEFEu, 467);"
+    "  /* Bad operands (NULL / negative / short / long regions, unknown kinds) fail closed with out untouched. */"
+    "  memset(o, 0x5A, sizeof o);"
+    (:chk-fn "EV" "" ""
+      (461 ("NULL" 128 o 72 -1) (e 128 "NULL" 72 -1) (e 120 o 72 -1))
+      (461 (e 136 o 72 -1) (e 128 o 64 -1) (e -128 o 72 -1))
+      (461 (e "INT64_MIN" o 72 -1) (e 128 o "INT64_MIN" -1) (e 128 o 80 -1)))
+    "  CHK(am_and_s_ev_gate(NULL, 128) == -1 && am_and_s_ev_args((const uint8_t *)e, 128, NULL, 72) == -1, 461);"
+    "  CHK(am_and_s_ev_bound(NULL, 128, 0) == 0 && am_and_s_ev_bound((const uint8_t *)e, 64, 0) == 0, 461);"
+    "  CHK(same_fill(o, sizeof o, 0x5A), 461);"
+    (:join "  CHK(C(17, e, 128, o, 72, NULL, 0, 0, 0, 0, 0) == 0 && "
+           "C(17, e, 128, NULL, 72, NULL, 0, 0, 0, 0, 0) == -1, 461);")
+    "  memset(o, 0x5A, sizeof o);\n  e[0] = 8;\n  CHK(EV(e, 128, o, 72) == -1 && same_fill(o, sizeof o, 0x5A), 461);"
+    "  /* e aliasing out (no JNI caller can pass it): every input word is read before any write. */"
+    "  memcpy(g, e, sizeof e);\n  g[0] = 15; g[9] = 11; g[10] = 12; g[11] = 13; g[12] = 14;"
+    "  CHK(EV(g, 128, g, 72) == 0 && g[0] == 9 && g[3] == 11 && g[4] == 12 && g[5] == 13 && g[7] == 14, 462);"
+    "  for (int it = 0; it < 1000000; ++it) {\n    ev_rand(e);\n    memset(o, 0x5A, sizeof o);"
+    "    int64_t want = ref_ev(e, r);\n    CHK(EV(e, 128, o, 72) == want, 463);"
+    "    CHK(want == 0 ? memcmp(o, r, sizeof o) == 0 : same_fill(o, sizeof o, 0x5A), 464);"
+    "    CHK(am_and_s_ev_gate((const uint8_t *)e, 128) == want, 465);\n  }\n  return 0;\n}")
+
+  ;; Unit C source part 3: native-service flat JSON, https_url and Wave 3 URI grammars, fuzz loop and main.
+  (def-text! unit-c-part3
+    "static int64_t J(const char *body, int64_t svc, uint8_t *dst, int64_t *o) {"
+    "  return C(5, body, (int64_t)strlen(body), dst, 512, o, 48, svc, 0, 0, 0);\n}"
+    (:join "static int64_t U(const char *s, int64_t mode) { return C(7, "
+           "s, (int64_t)strlen(s), NULL, 0, NULL, 0, mode, 0, 0, 0); }")
+    "static int64_t L(const char *s) { return C(6, s, (int64_t)strlen(s), NULL, 0, NULL, 0, 0, 0, 0, 0); }"
+    "/* 1 iff streaming p through am_and_s_path_step in two chunks split at every index matches am_and_s_path_ok. */"
+    "static int split_eq(const char *p, int64_t dots) {\n  const uint8_t *b = (const uint8_t *)p;"
+    "  int64_t n = (int64_t)strlen(p), want = am_and_s_path_ok(b, n, 0, n, dots);"
+    "  for (int64_t k = 0; k <= n; ++k) {\n    int64_t st = am_and_s_path_step(b, k, 0, dots);"
+    "    if (st >= 0) st = am_and_s_path_step(b + k, n - k, st, dots);"
+    "    if ((st < 0 ? 0 : am_and_s_path_end(st, dots)) != want) return 0;\n  }\n  return 1;\n}"
+    "static int test_json_uri(void) {\n  uint8_t d[512]; int64_t o[6];"
+    (:join "  CHK(J(\"{\\\"title\\\":\\\"T\\\\u00e9\\\","
+           "\\\"text\\\":\\\"x\\\\uD83D\\\\uDC7D\\\",\\\"url\\\":\\\"https://a.example/p\\\"}\", 1, d, o) == 0, 80);")
+    (:join "  CHK(o[1] == 3 && memcmp(d + o[0], \"T\\xC3\\xA9\", 3) == 0 && o[3] "
+           "== 5 && memcmp(d + o[2], \"x\\xF0\\x9F\\x91\\xBD\", 5) == 0, 81);")
+    "  CHK(o[5] == 19 && memcmp(d + o[4], \"https://a.example/p\", 19) == 0, 82);"
+    (:chk-str "J" "" ", d, o"
+      (83 ("{\\\"text\\\":\\\"a\\\",\\\"text\\\":\\\"b\\\"}" 1 -26)
+        ("{\\\"title\\\":\\\"a\\\",\\\"text\\\":\\\"b\\\"}" 2 -26))
+      (84 ("{}" 1 -26) ("{\\\"text\\\":\\\"\\\"}" 2 -26) ("{\\\"url\\\":\\\"http://x.com/\\\"}" 3 -26))
+      (85 ("{\\\"text\\\":\\\"\\\\u0000\\\"}" 1 -26) ("{\\\"text\\\":\\\"\\\\uDC00\\\"}" 1 -26))
+      (86 ("{\\\"text\\\":\\\"a\\\"} x" 1 -26) (" { \\\"url\\\" : \\\"https://ab.cd/\\\" } " 3 0) (:raw "o[0] == -1"))
+      (87 ("{\\\"t\\\\u0065xt\\\":\\\"\\\\n\\\\\\\"\\\"}" 2 0) (:raw "o[3] == 2") (:raw "d[o[2]] == 10")
+        (:raw "d[o[2] + 1] == 34"))
+      (88 ("{\\\"text\\\":\\\"a\\\"}" 4 -26) ("{\\\"text\\\":\\\"a\\x01\\\"}" 1 -26)))
+    (:chk-str "L" "" ""
+      (89 ("https://a.example/p" 1) ("https://Example.com/" 0) ("https://a.b" 1) ("https://1.2/" 0))
+      (90 ("https://ex.com/%zz" 0) ("https://ex.com/%2F" 1) ("https://u@ex.com/" 0) ("http://ex.com/" 0)))
+    (:chk-str "U" "" ""
+      (91 ("abc_1" 0 1) ("ABC" 0 0) ("bundle://abc" 1 1) ("bundle://" 1 0))
+      (92 ("cdn.example" 2 1) ("-a.com" 2 0) ("/a/b.png" 3 1) ("/a/../b" 3 0) ("/a/" 3 0))
+      (93 ("/a/b" 4 1) ("/a.b" 4 0) ("https://cdn.example/a.png" 5 19) ("https://cdn.example/a.png" 6 0))
+      (93 ("https://cdn.example/ab" 6 19) ("https://cdn.example/ab" 7 0) ("https://cdn.example/ab" -1 0)))
+    "  char ids[70]; memset(ids, 'a', 65); ids[65] = 0; CHK(U(ids, 0) == 0 && U(ids + 1, 0) == 1, 94);"
+    "  const char *ps[] = {\"/\", \"/a/b.png\", \"/a/../b\", \"/a/\", \"/.\", \"/..\", \"/...\", \"/a/./b\", \"//\","
+    "                      \"\", \"a/b\", \"/a.b\", \"/.a/..b\", \"/A-z_9\", \"/a//b\", \"/a/b/\", \"/a?\"};"
+    "  for (size_t i = 0; i < sizeof(ps) / sizeof(ps[0]); ++i)"
+    "    CHK(split_eq(ps[i], 1) && split_eq(ps[i], 0), 95);\n  const uint8_t *sl = (const uint8_t *)\"/\";"
+    "  CHK(am_and_s_path_step(NULL, 1, 0, 1) == -1 && am_and_s_path_step(sl, 1, -1, 1) == -1, 96);"
+    (:join "  CHK(am_and_s_path_step(sl, 1, 32, 1) == -1 && "
+           "am_and_s_path_end(0, 1) == 0 && am_and_s_path_end(32, 1) == 0, 96);")
+    "  return 0;\n}"
+    "static int test_bad_slices(void) {"
+    "  const uint8_t *z = NULL, *abc = (const uint8_t *)\"abc\"; uint8_t d[128]; int64_t f[13] = {0}, t[64], o[6];"
+    "  const uint8_t *fb = (const uint8_t *)f;"
+    (:chk-pfx "am_and_s_"
+      (110 (ok (z 0) 1) (ok (z 1) 0) (ok (abc -1) 0) (ok (abc 3) 1))
+      (111 (utf8_ok (z 4) 0) (utf8_ok (abc -1) 0) (utf8_ok (z 0) 1))
+      (112 (ascii_id (z 3 64) 0) (ascii_id (abc -3 64) 0))
+      (113 (amev ("NULL" 128 z 0 fb "sizeof(f)" 0) -1) (amev (d -5 z 0 fb "sizeof(f)" 0) -1))
+      (114 (amev (d 128 z 4 fb "sizeof(f)" 1) -1) (amev (d 128 abc -2 fb "sizeof(f)" 1) -1))
+      (115 (amev (d 128 z 0 "NULL" 104 0) -1) (amev (d 128 z 0 fb -104 0) -1))
+      (116 (amev_rec ("NULL" 44 0 1 0 0 0 0 0 0 0 0 0 0) -1))
+      (117 (amef (z 16 "(uint8_t *)o" 48) -1) (amef (abc -3 "(uint8_t *)o" 48) -1))
+      (117 (amef (abc 3 "NULL" 48) -1))
+      (118 (ambp_hdr (z 20 "(uint8_t *)t" 512 20 16 0 0) -2) (ambp_hdr (abc -20 "(uint8_t *)t" 512 20 16 0 0) -2))
+      (118 (ambp_hdr (abc 3 "NULL" 32 20 16 0 0) -2) (ambp (z 20 "(uint8_t *)t" 512 0 16 0 0) -2))
+      (119 (ambp_tree (z 9 "(uint8_t *)t" 512 0 4 1 0) -10) (ambp_prop (z 9 "(uint8_t *)t" 512 0 4 8 0) -10))
+      (119 (ambp_geom (abc -1 "(uint8_t *)t" 512 0 4 12 0 16) -10))
+      (120 (within (z 32 0 0 128) 0) (gesture (z 64 "(uint8_t *)o" 48 1 2 3 0 0 0) -1))
+      (120 (gesture (fb -32 "(uint8_t *)o" 48 1 2 3 0 0 0) -1) (gesture (fb 32 "NULL" 48 1 2 3 0 0 0) -1))
+      (121 (ammq (z 24 d 128 "(uint8_t *)t" 512 0 0 0 0) -1) (ammq (abc 3 d -1 "(uint8_t *)t" 512 0 0 0 0) -1))
+      (122 (hex4 (z 4 0) -1) (put_utf8 ("NULL" 4 0 65) -1) (ws (z 3 0) -1))
+      (122 (json_str (z 3 d 8 0 0) -1) (json_str (abc 3 "NULL" 8 0 0) -1))
+      (123 (url_ok (z 20) 0) (key_id (z 5 0 5) 0) (uri (z 12 5) 0))
+      (123 (path_ok (z 1 0 1 0) 0) (host_ok (z 5 0 5) 0) (asset_ok (z 3 0 3) 0))
+      (124 (svc_json (z 2 d 128 "(uint8_t *)o" 48 1) -26) (svc_json (abc 3 d -1 "(uint8_t *)o" 48 1) -26)))
+    (:join "  CHK(C(0, NULL, 5, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1 && "
+           "C(0, abc, -1, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1, 125);")
+    "  CHK(C(1, abc, 3, NULL, 8, NULL, 0, 0, 0, 0, 0) == -1 && C(4, abc, 3, d, 64, NULL, 24, 0, 0, 0, 0) == -1, 125);"
+    "  return 0;\n}"
+    "static uint64_t rng = 0x9E3779B97F4A7C15ull;"
+    "static uint64_t nx(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }"
+    "static int fuzz(void) {\n  uint8_t buf[320], dst[320], r[6400]; int64_t tape[176], o[520], rec[1536];"
+    "  for (int it = 0; it < 20000; ++it) {\n    int64_t n = (int64_t)(nx() % 321);"
+    "    for (int64_t i = 0; i < n; ++i) buf[i] = (uint8_t)((nx() & 3) ? (nx() % 16) : nx());"
+    (:join "    if (n >= 20 && (it & 1)) { memcpy(buf, \"AMBP\", 4); w16(buf "
+           "+ 4, 1); w16(buf + 6, 1); w32(buf + 8, 1); w32(buf + 12, 1);")
+    "      w32(buf + 16, (uint32_t)(nx() % (uint64_t)((n - 20) / 2 + 1))); }"
+    (:join "    int64_t a = C(2, buf, n, tape, sizeof(tape), NULL, 0, "
+           "(int64_t)(nx() % 3), 16 + (int64_t)(nx() % 113), 0, 0);")
+    "    CHK(a >= -((int64_t)26 | ((int64_t)65536 << 8)) && a <= 65536, 100);"
+    (:join "    if (n >= 16 && (it & 2)) { memcpy(buf, \"AMEF\", 4); w16(buf + "
+           "4, 1); w16(buf + 6, 0); w32(buf + 12, (uint32_t)(nx() % 4)); }")
+    "    CHK(C(1, buf, n, o, sizeof(o), NULL, 0, 0, 0, 0, 0) >= -9, 101);"
+    (:join "    if (n >= 24 && (it & 4)) { memcpy(buf, \"AMMQ\", 4); w16(buf + 4, 1); "
+           "w64(buf + 8, 7); w32(buf + 16, 1); w32(buf + 20, (uint32_t)(nx() % 4)); }")
+    "    CHK(C(4, buf, n, r, sizeof(r), rec, sizeof(rec), 7, buf[6] | (n > 7 ? buf[7] << 8 : 0), 1, 1) >= -11, 102);"
+    "    if (n >= 1 && (it & 8)) buf[0] = '{';"
+    "    CHK(C(5, buf, n, dst, n, o, 48, 1 + (int64_t)(nx() % 3), 0, 0, 0) >= -26, 103);"
+    (:join "    CHK(C(7, buf, n, NULL, 0, NULL, 0, (int64_t)(nx() % 7), 0, 0, "
+           "0) >= 0 && C(6, buf, n, NULL, 0, NULL, 0, 0, 0, 0, 0) >= 0, 104);")
+    "    CHK(C(3, buf, n & ~(int64_t)31, o, 48, NULL, 0, 1, 2, 3, (int64_t)(nx() % 3)) >= 0, 105);"
+    "    CHK(C(0, buf, n, NULL, 0, NULL, 0, 0, 0, 0, 0) >= 0, 106);\n  }\n  return 0;\n}")
+
+  ;; Public accessor for the private def-text! fixture unit-c-part9.
+  (def unit-c-part9-text () -> str (unit-c-part9))
+
+  ;; Public accessor for the private def-text! fixture unit-c-part10.
+  (def unit-c-part10-text () -> str (unit-c-part10))
+
+  ;; Public accessor for the private def-text! fixture unit-c-part11.
+  (def unit-c-part11-text () -> str (unit-c-part11))
+
+  ;; Public accessor for the private def-text! fixture unit-c-part3.
+  (def unit-c-part3-text () -> str (unit-c-part3)))

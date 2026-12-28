@@ -1,0 +1,289 @@
+;;; ELF64 target audits, the generated JNI wrapper and header checks, and the AArch64 register audit.
+
+(module android_cases.native_mods.elf_wrapper
+  (import sh :as sh)
+  (import str :as s)
+  (import android_leaf_s_helpers :as alh)
+  (import android_cases.common)
+  (export count-leaf-defs run-wrapper-checks run-targets audit-a64 check-header-parity)
+
+  ;; Count `(def am_and_s_` leaf definitions in the module source text.
+  (def count-leaf-defs ((text str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find text "(def am_and_s_" pos)))
+      (if (< i 0) acc (count-leaf-defs text (+ i 1) (+ acc 1)))))
+
+  ;; Audit `readelf -sW` lines: 0 named UND symbols and every am_and_s_* symbol GLOBAL + HIDDEN; returns leaf count or -1.
+  (def- audit-sym-lines ((ls (list str)) (acc i64)) -> i64
+    (if (null ls)
+      acc
+      (let* ((ln (car ls))
+             (toks (s/split-ws ln))
+             (nm (if (>= (len toks) 8) (at toks 7) "")))
+        (cond
+          ((and (s/contains ln " UND ") (not (equal nm ""))) -1)
+          ((s/starts-with nm "am_and_s_")
+           (if (and (s/contains ln " GLOBAL ") (s/contains ln " HIDDEN ")) (audit-sym-lines (cdr ls) (+ acc 1)) -1))
+          (t (audit-sym-lines (cdr ls) acc))))))
+
+  ;; Compile every `(tgt extra)` spec with --verify-ir and audit its symbol table; returns -1 on failure, else 0.
+  (def run-targets ((alien str) (src str) (wd str) (re str) (want i64) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
+    (if (null xs)
+      0
+      (let* ((sp (car xs))
+             (tgt (at sp 0))
+             (obj (sh/path-join wd (cat "am_android_leaf_s_" tgt ".o")))
+             (rc (sh/exec-cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+                                      (append (at sp 1) (list "--file" src "--out-obj" obj))) ""))
+             (rs (if (= (at rc 0) 0) (sh/exec-cmd (list re "-sW" obj) "") (list 1 "" (at rc 2))))
+             (n (if (= (at rs 0) 0) (audit-sym-lines (s/split-lines (at rs 1)) 0) -1)))
+        (if (= n want)
+          (progn
+            (log-ok (cat "target " tgt " (" (str (len (read-file obj))) " B, 0 UND, " (str n) " hidden)"))
+            (run-targets alien src wd re want (cdr xs)))
+          (log-fail (cat "test_android_leaf_s target " tgt ": leaves=" (str n) " want=" (str want) "\n"
+                         (at rc 2) (at rs 2)))))))
+
+  ;; Collapse runs of whitespace to single spaces and drop the hidden-visibility macro.
+  (def- norm-proto ((p str)) -> str
+    (s/join-nonempty (s/split-ws (s/replace-all p "AM_AND_LEAF_HIDDEN " "")) " "))
+
+  ;; Collect hidden prototypes from the generated host wrapper or the private bridge header.
+  (def- header-protos ((ls (list str)) (cur str) (acc (list str))) -> (list str)
+    (if (null ls)
+      (reverse acc)
+      (let* ((ln (car ls))
+             (in (or (not (equal cur "")) (s/starts-with ln "AM_AND_LEAF_HIDDEN int64_t")))
+             (nxt (if in (cat cur " " ln) "")))
+        (cond
+          ((not in) (header-protos (cdr ls) "" acc))
+          ((s/ends-with (s/trim ln) ";") (header-protos (cdr ls) "" (cons (norm-proto nxt) acc)))
+          (t (header-protos (cdr ls) nxt acc))))))
+
+  ;; Substring needle audits for forbidden and strictly ordered occurrences.
+  (def- has-all? ((hay str) (xs (list str))) -> bool (null (missing-needles hay xs)))
+  (def- first-present ((hay str) (xs (list str))) -> str
+    (cond ((null xs) "") ((s/contains hay (car xs)) (car xs)) (t (first-present hay (cdr xs)))))
+  (def- has-none? ((hay str) (xs (list str))) -> bool (equal (first-present hay xs) ""))
+  (def- in-order? ((hay str) (xs (list str)) (pos i64)) -> bool
+    (if (null xs) t (let ((i (string-find hay (car xs) 0))) (and (> i pos) (in-order? hay (cdr xs) i)))))
+
+  ;; 0 iff every wrapper prototype appears verbatim (whitespace-normalized) in the --emit-header output.
+  (def check-header-parity ((priv str) (emitted str)) -> i64 (!io !fs-ro)
+    (let* ((text (s/replace-all (read-file priv) "AM_JNI_LEAF_HIDDEN " "AM_AND_LEAF_HIDDEN "))
+           (ps (header-protos (s/split-lines text) "" nil))
+           (em (norm-proto (s/replace-all (read-file emitted) "\n" " ")))
+           (missing (missing-needles em ps)))
+      (cond
+        ((< (len ps) 3) (log-fail "test_android_leaf_s: wrapper C has < 3 prototypes"))
+        ((null missing) (log-ok* (cat "--emit-header parity: " (str (len ps)) " protos")))
+        (t (log-fail (cat "test_android_leaf_s header drift: " (car missing)))))))
+
+  ;; Generated C text of the function starting at sig, up to its closing "\n}\n" ("" when absent).
+  (def- c-fn-body ((src str) (sig str)) -> str
+    (let ((i (string-find src sig 0)))
+      (if (< i 0) "" (let ((j (string-find src "\n}\n" i))) (if (< j 0) "" (sub src i j))))))
+
+  ;; Index of the first pin or region read in generated function text body (-1 if none).
+  (def- first-pin ((body str)) -> i64
+    (let* ((p (string-find body "leaf_pin(" 0))
+           (r (string-find body "leaf_run(env, op," 0))
+           (g (string-find body "leaf_stage(env, op," 0))
+           (pr (if (or (< p 0) (and (>= r 0) (< r p))) r p)))
+      (if (or (< pr 0) (and (>= g 0) (< g pr))) g pr)))
+
+  ;; op 8 (AMBP header gate) must be a column 4 op sized by the leaf's am_and_s_plan alone: the generated C carries no
+  ;; op 8 branch or AMBP header / tape size, and leaf_stage runs a header-only op on its GetByteArrayRegion header copy
+  ;; (never pinning the packet); aliased arrays must reject before any pin; returns 0 ok, -1 on failure.
+  (def- check-op8-region ((jc str)) -> i64 (!io !fs-ro)
+    (let* ((c (read-file jc))
+           (stage (c-fn-body c "static int64_t leaf_stage("))
+           (call (c-fn-body c "AM_LEAF_FN(jlong, nativeLeafCall)("))
+           (al (string-find call "(b && c && (*env)->IsSameObject(env, b, c))" 0)))
+      (gate! (and (s/contains c "{1, 2, 0, 1, 1}, /* 8 ambp header */")
+                  (has-all? stage (list "GetByteArrayRegion(env, (jbyteArray)a, aoff, nh, (jbyte *)hdr);"
+                                        "uint8_t *const in = ext[2] <= nh ? hdr : NULL;"))
+                  (has-none? c (list "op == 8" "leaf_ambp_hdr" "tape["))
+                  (> al 0) (> (first-pin call) al))
+             "(op 8 AMBP header: plan-staged header copy, 0 op branches / pins)"
+             "test_android_leaf_s: op 8 must stage only its header via am_and_s_plan")))
+
+  ;; nativeLeafAmev must check the mode, the 65,535-byte payload cap and the destination size (-need, also for a
+  ;; dst == str alias) before its alias guard and first array transfer and move bytes only via Get/SetByteArrayRegion
+  ;; (0 GetPrimitiveArrayCritical); returns 0 ok, -1 failure.
+  (def- check-amev-region ((jc str)) -> i64 (!io !fs-ro)
+    (let ((body (c-fn-body (read-file jc) "AM_LEAF_FN(jint, nativeLeafAmev)(")))
+      (gate! (and (in-order? body (list "sl > 65535) return -1;" "if (dl < need) return -need;"
+                                        "IsSameObject(env, dst, str)" "GetByteArrayRegion") 0)
+                  (s/contains body "SetByteArrayRegion")
+                  (has-none? body (list "GetPrimitiveArrayCritical" "leaf_pin")))
+             "(AMEV: cap + destination checks before transfer, 0 critical regions)"
+             "test_android_leaf_s: AMEV must bounds-check before Get/SetByteArrayRegion")))
+
+  ;; (calls . unchecked) over JNI array/string region copies in ls; unchecked when next line lacks ExceptionCheck.
+  (def- region-stats ((ls (list str)) (calls i64) (bad i64)) -> (pair i64 i64)
+    (if (null ls) (cons calls bad)
+      (let* ((ln (car ls))
+             (hit (or (s/contains ln "ArrayRegion(env") (s/contains ln "StringRegion(env")))
+             (ok (and (not (null (cdr ls))) (s/contains (car (cdr ls)) "ExceptionCheck(env)"))))
+        (region-stats (cdr ls) (if hit (+ calls 1) calls) (if (and hit (not ok)) (+ bad 1) bad)))))
+
+  ;; First nativeLeaf* entry point of ns lacking an unconditional trailing `return (*env)->ExceptionCheck(env) ? ...`.
+  (def- no-trailing-check ((c str) (ns (list str))) -> str
+    (if (null ns) ""
+      (let* ((ls (s/split-lines (c-fn-body c (cat ", " (car ns) ")("))))
+             (last (if (null ls) "" (s/trim (car (reverse ls))))))
+        (if (s/starts-with last "return (*env)->ExceptionCheck(env) ?") (no-trailing-check c (cdr ns)) (car ns)))))
+
+  ;; First of xs absent from hay before index lim ("" when every one occurs earlier).
+  (def- first-late ((hay str) (xs (list str)) (lim i64)) -> str
+    (cond ((null xs) "")
+          ((let ((i (string-find hay (car xs) 0))) (and (>= i 0) (< i lim))) (first-late hay (cdr xs) lim))
+          (t (car xs))))
+
+  ;; First column 4 staging violation of generated wrapper text c ("" when none): leaf_stage returns the leaf's
+  ;; am_and_s_plan reject before any NewLongArray or staged run, stages on a 20 KiB jlong[] (C11 effective type) or a
+  ;; heap stage held via GetLongArrayElements (never a critical region) and reads a plan input extent inside its header
+  ;; copy from that copy; leaf_staged copies b / c in with leaf_xfer before pinning only a and back only on success;
+  ;; leaf_xfer moves exactly k = extent elements; nativeLeafCall routes column 4 ops through leaf_stage.
+  (def- staging-diag ((c str)) -> str
+    (let* ((body (c-fn-body c "AM_LEAF_FN(jlong, nativeLeafCall)("))
+           (plan (c-fn-body c "static int64_t leaf_stage("))
+           (stg (c-fn-body c "static int64_t leaf_staged("))
+           (xfer (c-fn-body c "static bool leaf_xfer("))
+           (rj (string-find plan "return pl < 0 ? pl : -1;" 0))
+           (cin (string-find stg "!leaf_xfer(env, c, esz[2], sc, ext[1], false) ||" 0))
+           (pa (string-find stg "(!in && !leaf_pin(env, a, aoff, alen, esz[0], &pa)))" 0)))
+      (first-diag!
+        ((or (< rj 0) (< (string-find plan "NewLongArray(" 0) rj) (< (string-find plan "leaf_staged(" 0) rj)
+             (not (s/contains plan "am_and_s_plan(op, hdr, nh, alen, bc, cc,")))
+         "leaf_stage: am_and_s_plan reject not returned before staging")
+        ((or (not (s/contains plan "(*env)->GetLongArrayElements(env, big, NULL)"))
+             (not (has-none? plan (list "leaf_pin(" "Critical("))))
+         "leaf_stage: heap stage not held via GetLongArrayElements")
+        ((or (not (s/contains plan "  jlong small[2560];\n")) (s/contains plan "uint8_t small["))
+         "leaf_stage: stack stage not a 20 KiB jlong[] (C11 effective type)")
+        ((or (not (has-all? plan (list "(ext[2] != alen && (ext[2] < 0 || ext[2] > nh)))\n    return pl < 0 ? pl : -1;"
+                                       "uint8_t *const in = ext[2] <= nh ? hdr : NULL;")))
+             (not (s/contains stg "AmLeafPin pa = {NULL, NULL, in, ext[2]};")))
+         "leaf_stage: plan input extent not read from the header copy")
+        ((or (< cin 0) (< pa cin)
+             (not (has-all? stg (list "!leaf_xfer(env, b, esz[1], stg, ext[0], false) ||"
+                                      "  if (r >= 0 && !(leaf_xfer(env, b, esz[1], stg, ext[0], true) &&")))
+             (not (= (string-find stg "leaf_pin(" 0) (+ pa 9))) (>= (string-find stg "leaf_pin(" (+ pa 10)) 0))
+         "leaf_staged: outputs not staged with bounded region copies (in, then back only on success)")
+        ((or (not (has-all? xfer (list "const jsize k = (jsize)(esz == 1 ? n : n / 8);"
+                                       "SetByteArrayRegion(env, (jbyteArray)arr, 0, k,"
+                                       "GetByteArrayRegion(env, (jbyteArray)arr, 0, k,"
+                                       "SetLongArrayRegion(env, (jlongArray)arr, 0, k,"
+                                       "GetLongArrayRegion(env, (jlongArray)arr, 0, k,")))
+             (s/contains xfer "Critical("))
+         "leaf_xfer: region copy not bounded to the extent")
+        ((not (s/contains body "? leaf_stage(env, op, a, aoff, alen, b, c, esz, (int64_t)bl * eb, (int64_t)cl * ec, s)"))
+         "nativeLeafCall: column 4 ops not routed through leaf_stage"))))
+
+  ;; First JNI hardening violation of generated wrapper text c ("" when none): 8 region copies each followed by an
+  ;; ExceptionCheck, a trailing ExceptionCheck ending every nativeLeaf* entry point, jint-contract results range-checked
+  ;; before any write-back (leaf_res in leaf_run / leaf_staged), column 4 staging (staging-diag), no op-specific
+  ;; branch or hand-written AMBP / AMMQ / AMEF header or sizing rule, all 3 IsSameObject alias pairs rejected before
+  ;; nativeLeafCall's first pin or region read, and the nativeLeafAmev alias guard before its first region read.
+  (def- jni-hardening-diag ((c str)) -> str
+    (let* ((rs (region-stats (s/split-lines c) 0 0))
+           (body (c-fn-body c "AM_LEAF_FN(jlong, nativeLeafCall)("))
+           (run (c-fn-body c "static int64_t leaf_run("))
+           (stg (c-fn-body c "static int64_t leaf_staged("))
+           (amev (c-fn-body c "AM_LEAF_FN(jint, nativeLeafAmev)("))
+           (res (s/contains (c-fn-body c "static int64_t leaf_res(")
+                            "return (leaf_kinds[op][3] && (r < INT32_MIN || r > INT32_MAX)) ? -1 : r;"))
+           (sd (staging-diag c))
+           (rule (first-present c (list "0x50424d41" "0x514d4d41" "0x46454d41" "0x50424D41" "0x514D4D41" "0x46454D41"
+                                        "op == 1" "op == 2" "op == 4" "op == 5" "op == 8" "op == 9" "leaf_extent"
+                                        "leaf_ambp_hdr" "op ==")))
+           (late (first-late body (list "(a && b && (*env)->IsSameObject(env, a, b))"
+                                        "(a && c && (*env)->IsSameObject(env, a, c))"
+                                        "(b && c && (*env)->IsSameObject(env, b, c))")
+                             (first-pin body)))
+           (aa (string-find amev "if (dst && str && (*env)->IsSameObject(env, dst, str)) return -1;" 0))
+           (miss (no-trailing-check c (list "nativeLeafScalar" "nativeLeafAmev" "nativeLeafCall" "nativeLeafUri"))))
+      (first-diag!
+        ((or (not (= (car rs) 8)) (not (= (cdr rs) 0)))
+         (cat "unchecked array/string region copy (" (str (cdr rs)) " of " (str (car rs)) ")"))
+        ((not (equal miss "")) (cat miss ": no trailing ExceptionCheck"))
+        ((or (not res)
+             (not (in-order? run (list "      leaf_res(op, am_and_s_call(op, pa.p, pa.n, pb.p, pb.n, pc.p, pc.n,"
+                                       "leaf_unpin(env, &pc, r >= 0 ? 0 : JNI_ABORT);") -1))
+             (not (in-order? stg (list "  int64_t r = leaf_res(op, am_and_s_call(op, pa.p, pa.n, stg, ext[0], sc, ext[1],"
+                                       "leaf_xfer(env, b, esz[1], stg, ext[0], true)") -1)))
+         "leaf_run / leaf_staged: no jint range check before write-back")
+        ((not (equal sd "")) sd)
+        ((not (equal rule "")) (cat "hand-written AMBP / AMMQ / AMEF header or sizing rule in C: " rule))
+        ((not (equal late "")) "nativeLeafCall: IsSameObject alias check missing or after the first pin")
+        ((or (< aa 0) (< (string-find amev "ArrayRegion(env" 0) aa))
+         "nativeLeafAmev: IsSameObject alias check missing or after the first region read"))))
+
+  ;; Every JNI mutant [label needle replacement diag] must match exactly once in c and be killed by jni-hardening-diag
+  ;; with exactly diag; returns the number of surviving or drifted mutants.
+  (def- jni-mutants ((c str) (ms (list (vec str))) (bad i64)) -> i64 !io
+    (if (null ms) bad
+      (let* ((m (car ms)) (i (string-find c (at m 1) 0))
+             (once (and (>= i 0) (< (string-find c (at m 1) (+ i 1)) 0)))
+             (d (if once (jni-hardening-diag (cat (sub c 0 i) (at m 2) (sub c (+ i (len (at m 1))) (len c)))) "")))
+        (if (and once (equal d (at m 3)))
+          (progn (log-ok (cat "JNI mutant killed: " (at m 0) " (" d ")")) (jni-mutants c (cdr ms) bad))
+          (progn (log-fail (cat "test_android_leaf_s JNI mutant survived: " (at m 0) " -> '" d "'"))
+                 (jni-mutants c (cdr ms) (+ bad 1)))))))
+
+  ;; JNI hardening gate over the generated wrappers jc plus 16 exact-diagnostic mutants; returns 0 ok, -1 failure.
+  (def- check-jni-hardening ((jc str)) -> i64 (!io !fs-ro)
+    (let* ((c (read-file jc)) (d (jni-hardening-diag c)))
+      (if (not (equal d ""))
+        (log-fail (cat "test_android_leaf_s JNI hardening: " d))
+        (progn
+          (log-ok* (cat "JNI hardening: 8/8 region copies exception-checked, 4/4 trailing ExceptionCheck, jint range"
+                        " before write-back, column 4 outputs staged by bounded region copies after the leaf's"
+                        " am_and_s_plan rejects (0 op branches / header / sizing rules), 3 IsSameObject alias pairs"
+                        " before the first pin + nativeLeafAmev alias guard before its first region read"))
+          (if (= (jni-mutants c (append (alh/jni-base-mutants) (alh/jni-staging-mutants)) 0) 0) 0 -1)))))
+
+  ;; Compile the generated JNI wrapper C with -Wall -Wextra -Werror against real jni.h (when a JDK is found) and the
+  ;; off-NDK shim; returns 0 ok, 1 when no C compiler is available, -1 on failure.
+  (def- check-wrapper-compiles ((root str) (wd str) (jc str)) -> i64 (!io !exec !fs-ro)
+    (let* ((cc (or (alh/find-tool "clang") (alh/find-tool "gcc")))
+           (jh (alh/java-home))
+           (base (list "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-c"
+                       (cat "-I" root "/ext/touch/android") (cat "-I" (sh/path-join root "ext/touch/core"))))
+           (shim (if (null cc) nil
+                   (sh/exec-cmd (append (cons cc base) (list "-DALIEN_TOUCH_ANDROID_SHIM" jc "-o"
+                                                             (sh/path-join wd "jni_shim.o"))) "")))
+           (real (if (or (null cc) (equal jh "")) nil
+                   (sh/exec-cmd (append (cons cc base)
+                                        (list (cat "-I" jh "/include") (cat "-I" jh "/include/linux") jc "-o"
+                                              (sh/path-join wd "jni_real.o"))) ""))))
+      (cond
+        ((null cc) (log-skip "(wrapper compile): no C compiler found"))
+        ((not (= (at shim 0) 0)) (log-fail (cat "wrapper shim compile:\n" (at shim 2))))
+        ((null real) (log-skip "(wrapper jni.h compile): no JDK jni.h found"))
+        ((not (= (at real 0) 0)) (log-fail (cat "wrapper jni.h compile:\n" (at real 2))))
+        (t (log-ok* "generated JNI wrappers: jni.h + off-NDK shim, -Werror")))))
+
+  ;; Audit the emitted header and wrapper text before compiling the wrapper with both JNI headers.
+  (def run-wrapper-checks ((root str) (wd str) (jc str) (hdr str)) -> i64 (!io !exec !fs-ro)
+    (if (= (chain-zero! (check-header-parity jc hdr) (check-op8-region jc)
+                         (check-amev-region jc) (check-jni-hardening jc)) 0)
+      (check-wrapper-compiles root wd jc) -1))
+
+  ;; Plain `objdump` when its BFD build lists an aarch64 target, else nil.
+  (def- find-gnu-a64-objdump () -> (? str) !exec
+    (let ((od (alh/find-tool "objdump")))
+      (if (null od) nil
+        (let ((ir (sh/exec-cmd (list od "--info") "")))
+          (if (and (= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil)))))
+
+  ;; Audit AArch64 disassembly for 0 x18/x28 register tokens; returns 0 ok, 1 skip, -1 fail.
+  (def audit-a64 ((wd str)) -> i64 (!io !exec)
+    (let ((od (or (alh/find-tool "llvm-objdump") (alh/find-tool "aarch64-linux-gnu-objdump") (find-gnu-a64-objdump))))
+      (if (null od) (log-skip "(AArch64 disasm): no AArch64-capable objdump found")
+        (let* ((r (sh/exec-cmd (list od "-d" (sh/path-join wd "am_android_leaf_s_aarch64-linux.o")) ""))
+               (txt (at r 1)))
+          (gate! (and (= (at r 0) 0) (has-none? txt (list " x18" ",x18" " w18" " x28" ",x28" " w28")))
+                 "(AArch64 disasm: 0 x18/x28)"
+                 "test_android_leaf_s: AArch64 disassembly touches x18/x28"))))))

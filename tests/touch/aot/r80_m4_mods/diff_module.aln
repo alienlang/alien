@@ -1,0 +1,352 @@
+;;; tests/touch/aot/r80_m4_mods/diff_module.aln -- The shared M5/M7 differential module: error exits,
+;;; leaf and compact-lowering ops, and the dispatch module both lowerings are emitted from.
+
+(module r80_m4_mods.diff_module
+  (import touch.aot_arm64_enc :as enc)
+  (import touch.aot_arm64_mir :as mir)
+  (import touch.fe :as fe)
+  (import touch.proto_ids :as p)
+  (import result :as res)
+  (import r80_m4_mods.support)
+  (export check-error-exits m7-copy-ops compact-ops m5-module)
+
+  ;; ---------------------------------------------------------------------------
+  ;; M5/M7 differential: emitted AArch64 ELF vs C11 from the same MIR
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pair with distinguishable fields, used both as a constructor and as long-body padding.
+  (def- m5-pair () -> fe/MirExpr
+    (fe/MEPrim "cons" (list (fe/MEVar "x") (fe/MEInt -7))))
+
+  ;; Repeat a MIR node without incurring non-tail recursion in the fixture builder.
+  (def- repeat-expr ((n i64) (e fe/MirExpr) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
+    (if (= n 0) acc (repeat-expr (- n 1) e (cons e acc))))
+
+  ;; An early allocation must branch to the error epilogue past >8192 words of cold-in-test code.
+  (def- long-m5-body ((n i64)) -> fe/MirExpr
+    (fe/MEProgn (list (m5-pair)
+                 (fe/MEIf (fe/MEVar "x") (fe/MEProgn (repeat-expr n (m5-pair) nil)) (fe/MEInt 7)))))
+
+  ;; Collect the word distance of every ADR x21 (0x10000015 | imm19 << 5) in .text.
+  (def- exit-adrs ((text str) (off i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (>= off (len text)) (reverse acc)
+      (let ((w (fxor (at text off) (fxor (fxshl (at text (+ off 1)) 8)
+                 (fxor (fxshl (at text (+ off 2)) 16) (fxshl (at text (+ off 3)) 24))))))
+        (exit-adrs text (+ off 4)
+          (if (= (fxand w 4278190111) 268435477)
+            (cons (cons (/ off 4) (fxand (fxshr w 5) 524287)) acc)
+            acc)))))
+
+  ;; True when every exit restores x21 before it leaves: LDP x21,.. or LDR x21 from the stack.
+  (def- exits-restore? ((text str) (as (list (pair i64 i64)))) -> bool
+    (if (null as) t
+      (let* ((off (* 4 (+ (car (car as)) (cdr (car as)))))
+             (restores (and (= (fxand (at text off) 31) 21) (= (fxand (at text (+ off 2)) 64) 64)
+                            (= (fxand (at text (+ off 1)) 3) 3)
+                            (or (= (at text (+ off 3)) 169) (= (at text (+ off 3)) 249)))))
+        ;; A root function with calls lowers ctx->depth first: LDR w9, [x19, #84].
+        (if (or restores (= (string-find (sub text off 4) (u32-le (enc/ins-ldr-w 9 19 21)) 0) 0))
+          (exits-restore? text (cdr as))
+          nil))))
+
+  ;; Every function points x21 at its own exit, also from more than 8192 words away, and no
+  ;; call site tests a status.
+  (def check-error-exits ((n i64) (min-text i64)) -> i64 (!io)
+    (match (mir/compile-mir-to-arm64 (wrap-mir (i59-view-fn (long-m5-body n))))
+      ((res/Err e) (progn (print (cat "[FAIL] error exits: " (cdr e))) 1))
+      ((res/Ok m)
+       (let* ((text (mir/compiledmodule-text m))
+              (as (exit-adrs text 0 nil)))
+         (if (and (>= (len text) min-text) (= (len as) 3) (exits-restore? text as)
+                  (not (contains-insn? text (enc/ins-ldr-w 9 20 0))))
+           0
+           (progn (print (cat "[FAIL] error exits: text=" (str (len text)) " exits=" (str (len as)))) 1))))))
+
+  ;; Build a balanced O(log N)-depth binary decision tree for n >= 1 ops at indices i..i+n-1
+  ;; in one O(N) pass, returning (tree . remaining-ops) with zero list re-scans or copies.
+  (def- m5-dispatch-tree ((ops (list fe/MirExpr)) (i i64) (n i64))
+      -> (pair fe/MirExpr (list fe/MirExpr))
+    (if (<= n 1)
+      (cons (car ops) (cdr ops))
+      (let* ((half (/ n 2))
+             (mid (+ i (- half 1)))
+             (lt (m5-dispatch-tree ops i half))
+             (rt (m5-dispatch-tree (cdr lt) (+ i half) (- n half))))
+        (cons (fe/MEIf (fe/MEBinOp "<=" (fe/MEVar "y") (fe/MEInt mid))
+                (car lt) (car rt))
+              (cdr rt)))))
+
+  ;; Dispatch with a balanced tree of unmetered integer comparisons (O(log N) nesting depth)
+  ;; so the 71-op oracle stays well within aot_arm64 (<= 20) and aot_c11 (<= 32) depth guards.
+  (def- m5-dispatch ((ops (list fe/MirExpr)) (i i64)) -> fe/MirExpr
+    (let ((n (len ops)))
+      (if (= n 0) (fe/MENil)
+        (fe/MEIf (fe/MEBinOp "<=" (fe/MEVar "y") (fe/MEInt (+ i (- n 1))))
+          (car (m5-dispatch-tree ops i n))
+          (fe/MENil)))))
+
+  ;; Use distinct elements and alternate between stack and rodata source vectors.
+  (def m7-copy-ops ((n i64)) -> (list fe/MirExpr)
+    (if (> n 17) nil
+      (let* ((xs (int-args n 0 nil))
+             (args (if (= (fxand n 1) 1) (cons (fe/MEVar "x") (cdr xs)) xs)))
+        (cons (fe/MEPrim "vec-push" (list (fe/MEPrim "vec" args) (fe/MEInt -55)))
+              (m7-copy-ops (+ n 1))))))
+
+  ;; Use the frontend's canonical op spellings for the C11 differential oracle.
+  (def- m7-divmod-ops ((ds (list i64))) -> (list fe/MirExpr)
+    (if (null ds) nil
+      (let ((x (fe/MEVar "x")) (d (fe/MEInt (car ds))))
+        (cons (fe/MEBinOp "/" x d)
+              (cons (fe/MEBinOp "%" x d) (m7-divmod-ops (cdr ds)))))))
+
+  ;; The leaves include lexical shadowing and an allocation with a visible work cost.
+  (def- m7-leaves () -> (list fe/MirFn)
+    (let* ((a (fe/MEBinOp "+" (fe/MEVar "a0") (fe/MEVar "a1")))
+           (ret (fe/MEPrim "cons" (list (fe/MEVar "a0") (fe/MEVar "a1"))))
+           (body (fe/MELet (list (fe/make-mirbind "a0" a)) ret)))
+      (list (helper-fn "leaf" 4 2 body)
+            (helper-fn "inner" 5 1 (fe/MEBinOp "-" (fe/MEVar "a0") (fe/MEInt 4)))
+            (helper-fn "ordered" 6 2 body))))
+
+  ;; Exercise inlined entry guards on the self-tail backedge and on the terminal branch.
+  (def- m7-tail-fns () -> (list fe/MirFn)
+    (let* ((n (fe/MEVar "a0"))
+           (dec (fe/MECall "dec" 8 (list n) nil nil))
+           (loop (fe/MEIf (fe/MEBinOp "<=" n (fe/MEInt 0)) dec
+                            (fe/MECall "loop" 7 (list dec) t t))))
+      (list (helper-fn "loop" 7 1 loop)
+            (helper-fn "dec" 8 1 (fe/MEBinOp "-" n (fe/MEInt 1))))))
+
+  ;; Cases 15..18 probe nested arguments, laziness, ordering and sticky exits.
+  (def- m7-leaf-ops () -> (list fe/MirExpr)
+    (let* ((x (fe/MEVar "x"))
+           (inner (fe/MECall "inner" 5 (list x) nil nil))
+           (arg (fe/MEProgn (list (m5-pair) inner)))
+           (ordered (fe/MEProgn (list (m5-pair) (fe/METrap (p/AM-ERR-INVALID))))))
+      (list (fe/MECall "leaf" 4 (list arg x) t nil)
+            (fe/MEIf x (fe/MECall "leaf" 4 (list x x) t nil) (fe/MEInt 55))
+            (fe/MECall "ordered" 6 (list ordered (fe/METrap (p/AM-ERR-OVERFLOW))) t nil)
+            (fe/MEProgn (list (fe/MECall "ordered" 6 (list x x) nil nil) (m5-pair))))))
+
+  ;; A branch to a join inside an inlined leaf must not land in the caller's else arm.
+  (def- m7-branch-leaf () -> fe/MirFn
+    (helper-fn "branching" 9 1
+      (fe/MEIf (fe/MEVar "a0") (fe/MEInt 7) (fe/METrap (p/AM-ERR-INVALID)))))
+
+  ;; Exercise the successful join and trap branch in separate call sites.
+  (def- m7-branch-ops ((x fe/MirExpr)) -> (list fe/MirExpr)
+    (let ((call (fe/MECall "branching" 9 (list x) t nil)))
+      (list (fe/MEIf x call (fe/MEInt 9)) call)))
+
+  ;; Wave 25A ops (57..68): STUB-MK-STRUCT5/6 + CMN negative immediate cmp/eq/case/add/sub.
+  (def- w25a-ops ((x fe/MirExpr)) -> (list fe/MirExpr)
+    (list
+      ;; 57: STUB-MK-STRUCT5 (5 non-const args, work=6, alloc=56B)
+      (fe/MEMkStruct 7 1 (list x (fe/MEInt 11) (fe/MEInt -22) (fe/MEBool t) (fe/MENil)))
+      ;; 58: STUB-MK-STRUCT6 (6 non-const args, work=7, alloc=64B)
+      (fe/MEMkStruct 9 2 (list x (fe/MEInt 1) (fe/MEInt 2) (fe/MEInt 3) (fe/MEInt -4) (fe/MEBool nil)))
+      ;; 59: branch CMN (< x -1)
+      (fe/MEIf (fe/MEBinOp "<" x (fe/MEInt -1)) (fe/MEInt 101) (fe/MEInt 202))
+      ;; 60: branch CMN swapped (<= -511 x)
+      (fe/MEIf (fe/MEBinOp "<=" (fe/MEInt -511) x) (fe/MEInt 103) (fe/MEInt 204))
+      ;; 61: branch CMN eq (= x -1)
+      (fe/MEIf (fe/MEBinOp "=" x (fe/MEInt -1)) (fe/MEInt 105) (fe/MEInt 206))
+      ;; 62: value-pos CMN (> x -511)
+      (fe/MEBinOp ">" x (fe/MEInt -511))
+      ;; 63: value-pos CMN swapped (>= -1 x)
+      (fe/MEBinOp ">=" (fe/MEInt -1) x)
+      ;; 64: value-pos CMN eq (= x -511)
+      (fe/MEBinOp "=" x (fe/MEInt -511))
+      ;; 65: (+ x -1) (maps to SUBS #8)
+      (fe/MEBinOp "+" x (fe/MEInt -1))
+      ;; 66: (- x -511) (maps to ADDS #4088)
+      (fe/MEBinOp "-" x (fe/MEInt -511))
+      ;; 67: (+ -511 x) (commuted negative imm)
+      (fe/MEBinOp "+" (fe/MEInt -511) x)
+      ;; 68: case with negative & positive CMN/CMP keys
+      (fe/MECase x (list (fe/make-mircasearm (list -511 -1) (fe/MEInt 301))
+                         (fe/make-mircasearm (list 0 511) (fe/MEInt 302)))
+                 (fe/MEInt 303))
+      ;; 69: value-pos CMN eq with const LHS (= -511 x)
+      (fe/MEBinOp "=" (fe/MEInt -511) x)
+      ;; 70: branch CMN eq with const LHS (= -1 x)
+      (fe/MEIf (fe/MEBinOp "=" (fe/MEInt -1) x) (fe/MEInt 107) (fe/MEInt 208))))
+
+  ;; Compact-lowering ops (71..): operands in registers, reused tag proofs, fused branches,
+  ;; paid test chains, literal clamps, staged arguments and every stub with a new entry contract.
+  (def compact-ops ((x fe/MirExpr)) -> (list fe/MirExpr)
+    (let* ((i (lambda ((n i64)) -> fe/MirExpr (fe/MEInt n)))
+           (b (lambda ((o str) (l fe/MirExpr) (r fe/MirExpr)) -> fe/MirExpr (fe/MEBinOp o l r)))
+           (pr (lambda ((o str) (xs (list fe/MirExpr))) -> fe/MirExpr (fe/MEPrim o xs)))
+           (pick (lambda ((c fe/MirExpr)) -> fe/MirExpr (fe/MEIf c (fe/MEInt 41) (fe/MEInt 42))))
+           (lt9 (funcall b "<" x (funcall i 9))) (eq1 (funcall b "=" x (funcall i 1)))
+           (eq2 (funcall b "=" x (funcall i 2))) (gt0 (funcall b ">" x (funcall i 0)))
+           (inc (funcall b "+" x (funcall i 1)))
+           (str (fe/MEStrOp "from-int" (list x))))
+      (append
+        (list
+          ;; Copying updates of x itself: PUSH_OP and SET_OP in the native fixture.
+          (funcall pr "vec-push" (list x (funcall i 1))) (funcall pr "vec-set" (list x (funcall i 0) (fe/MEBool t)))
+          ;; Checked arithmetic on tagged operands.
+          (funcall b "*" x x) (funcall b "*" x (funcall i -7)) (funcall b "*" x (funcall i 4096))
+          (funcall b "*" x (funcall i 32767)) (funcall b "*" (funcall i 100000) x)
+          (funcall b "/" x (funcall b "-" x (funcall i 5))) (funcall b "%" x (funcall b "-" x (funcall i 5)))
+          (funcall b "/" (funcall i -288230376151711744) x) (funcall b "%" x (funcall i 8)) (funcall b "+" x x)
+          (funcall b "-" (funcall i 288230376151711743) x) (funcall b "+" inc (funcall b "*" x (funcall i 2)))
+          (funcall b "shl" x (funcall i 5)) (funcall b "shl" x (funcall i 58)) (funcall b "shr-a" x (funcall i 3))
+          (funcall b "shr-l" x (funcall i 7)) (funcall b "shr-l" x (funcall i 58)) (funcall b "bit-xor" x (funcall i -1))
+          (funcall pr "mob-abs" (list x)) (funcall pr "mob-min" (list x (funcall i 3))) (funcall pr "mob-max" (list inc x))
+          (funcall pr "mob-clamp" (list x (funcall i 0) (funcall i 100))) (funcall pr "mob-clamp" (list x (funcall i -5) (funcall i 0)))
+          (funcall pr "mob-clamp" (list x (funcall i 9) (funcall i 3))) (funcall pr "mob-clamp" (list (funcall i 7) x inc))
+          ;; A computed left operand keeps its side next to a variable or a literal on the right.
+          (funcall b "-" inc x) (funcall b "<" inc x) (funcall b "-" (funcall b "*" x (funcall i 2)) (funcall i 100000)) (funcall pick (funcall b ">" inc x))
+          ;; Counts outside [0, 58], or known only at run time, take am_rt_i59_op and its AM_ERR_SHIFT.
+          (funcall b "shl" x (funcall i 59)) (funcall b "shl" x (funcall i -1)) (funcall b "shr-a" x (funcall i 59))
+          (funcall b "shr-l" x (funcall i 64)) (funcall b "shr-l" x (funcall i -1)) (funcall b "shl" x inc)
+          (funcall b "shr-a" inc x) (funcall b "shr-l" x x) (funcall b "shl" (funcall i 3) x)
+          ;; A runtime helper that fails must leave before the next allocation is paid.
+          (funcall pr "cons" (list (funcall b "shl" x (funcall i 59)) x)) (funcall pr "cons" (list (fe/MEStrOp "codepoints" (list inc)) x))
+          ;; Two unproved operands share one tag test: only the right one, or only the left one, is wrong.
+          (funcall b "-" (funcall pr "car" (list (funcall pr "cons" (list (funcall i 4) x)))) x)
+          (funcall b "-" x (funcall pr "car" (list (funcall pr "cons" (list (funcall i 4) x)))))
+          ;; Fused conditions in both directions, including empty chains.
+          (funcall pick (fe/MENot lt9)) (funcall pick (fe/MEOr (list eq1 eq2 (fe/MENot gt0))))
+          (funcall pick (fe/MEAnd (list gt0 lt9 (fe/MENot eq2)))) (funcall pick (fe/MENot (fe/MEAnd (list gt0 (fe/MEOr (list eq1 eq2))))))
+          (funcall pick (fe/MEAnd nil)) (funcall pick (fe/MEOr nil)) (funcall pick (fe/MENot (fe/MEOr nil)))
+          (funcall pick (funcall b "=" x (fe/MEBool nil))) (funcall pick (fe/MENot x))
+          (fe/MEAnd (list x eq1)) (fe/MEOr (list x eq1)) (fe/MENot lt9) (fe/MENot x)
+          ;; A proof made on one path must not remove a check on another, or outlive its home.
+          (fe/MEProgn (list (fe/MEIf (funcall b "=" x (fe/MEBool nil)) (funcall i 0) inc) (funcall b "+" x (funcall i 2))))
+          (fe/MEProgn (list (fe/MEOr (list (fe/MEBool t) lt9)) (funcall b "-" x (funcall i 2))))
+          (fe/MEProgn (list (funcall pick (fe/MEOr (list (funcall b "=" x (fe/MEBool nil)) lt9))) (funcall b "+" x (funcall i 2))))
+          (fe/MECase (fe/MEIf (funcall b "=" x (fe/MEBool nil)) (funcall i 1) (funcall i 0))
+                     (list (fe/make-mircasearm (list 1) (funcall b "+" x (funcall i 1)))) (funcall b "+" x (funcall i 2)))
+          (fe/MEProgn (list (fe/MECase x (list (fe/make-mircasearm (list 3) inc)) (funcall i 0)) (funcall b "*" x (funcall i 3))))
+          (fe/MEProgn (list (fe/MELet (list (fe/make-mirbind "p" inc)) (fe/MEVar "p"))
+                            (fe/MELet (list (fe/make-mirbind "q" (funcall pr "cons" (list x x)))) (funcall b "+" (fe/MEVar "q") (funcall i 1)))))
+          ;; Paid chains: immediates, rotated and materialized keys, constructor offsets, a wildcard.
+          (fe/MECase x (list (fe/make-mircasearm (list 0 1 3) (funcall i 61)) (fe/make-mircasearm (list 2) x)) (funcall i 62))
+          (fe/MECase x (list (fe/make-mircasearm (list 4 5 1 2) (funcall i 63)) (fe/make-mircasearm (list 31 32 -3) (funcall i 64))
+                             (fe/make-mircasearm (list 100000 9) (funcall i 65))) (funcall i 66)))
+        (append (compact-match-ops x)
+          (list
+            ;; Stubs that check and untag their own arguments.
+            str (fe/MEStrOp "cat" (list str (fe/MEStr "-tail"))) (fe/MEStrOp "cat" (list (fe/MEStr "") str))
+            (fe/MEStrOp "cat" (list (fe/MEStr "") (fe/MEStr ""))) (fe/MEStrOp "cat" (list x (fe/MEStr "a"))) (fe/MEStrOp "cat" (list x x))
+            (fe/MEStrOp "eq" (list str (fe/MEStr "11"))) (funcall pick (fe/MEStrOp "eq" (list (fe/MEStr "123456789") str)))
+            (fe/MEStrOp "eq" (list x (fe/MEStr "a"))) (fe/MEStrOp "byte-len" (list str)) (fe/MEStrOp "byte-len" (list x))
+            (fe/MEStrOp "slice" (list (fe/MEStr "abcdefghij") x (funcall b "+" x (funcall i 2)))) (fe/MEStrOp "codepoints" (list str))
+            (fe/MEStrOp "starts-with" (list str (fe/MEStr "1"))) (funcall pick (fe/MEStrOp "starts-with" (list (fe/MEStr "123456789") str)))
+            (fe/MEStrOp "starts-with" (list x (fe/MEStr "a"))) (fe/MENot (fe/MEStrOp "starts-with" (list (fe/MEStrOp "cat" (list str str)) str)))
+            (fe/MEStrOp "slice-floor" (list (fe/MEStr "abcdefghij") x (funcall b "+" x (funcall i 2)))) (fe/MEStrOp "slice-floor" (list str (funcall i 0) x))
+            (funcall pr "vec-set" (list (funcall pr "vec" (list x (funcall i 1) (funcall i 2) inc)) x (fe/MEBool t)))
+            (funcall pr "vec-set" (list (funcall pr "vec" (list (funcall i 5) (funcall i 6) (funcall i 7))) x (fe/MEBool t)))
+            (funcall pr "vec-slice" (list (funcall pr "vec" (list x (funcall i 1) (funcall i 2))) x (funcall i 3)))
+            (funcall pr "vec-get" (list (funcall pr "vec" (list inc x (funcall i 2))) x))
+            (funcall pr "make-effect" (list x (fe/MEStr "p"))) (funcall pr "freeze" (list (funcall pr "vec" (list x x))))
+            (funcall b "=" (funcall pr "vec" (list x)) (funcall pr "vec" (list (funcall i 11))))
+            (funcall pick (funcall b "=" (funcall pr "cons" (list x x)) (funcall pr "cons" (list x inc))))
+            (funcall pick (funcall pr "nilp" (list x))) (funcall pick (funcall pr "intp" (list x))) (funcall pick (funcall pr "vecp" (list x)))
+            (funcall pick (fe/MENot (funcall pr "structp" (list x)))) (funcall pr "pairp" (list x)) (funcall pr "strp" (list str)) (funcall pr "intp" (list x))
+            (fe/MEStructPred x 2 0) (fe/MEStructPred (fe/MEMkStruct 2 0 (list x)) 2 -1) (fe/MEStructPred (fe/MEMkStruct 2 1 (list x)) 2 0)
+            (fe/MEStructGet (fe/MEMkStruct 2 1 (list x inc)) 255 0) (fe/MEStructGet (fe/MEMkStruct 2 1 (list x inc)) 1 0)
+            ;; Arguments staged through x0, slots and home registers; an ABI entry as a callee.
+            (fe/MECall "five" 10 (list inc x (funcall pr "cons" (list x (funcall i 3))) (funcall i 3) (funcall b "-" x (funcall i 2))) nil nil)
+            (fe/MECall "five" 10 (list (funcall i 1) (fe/MEBool t) x inc (fe/MENil)) nil nil)
+            (fe/MEProgn (list (fe/MECall "view" 2 (list x) nil nil) (m5-pair)))
+            (fe/MECall "nest" 11 (list x) nil nil)
+            (fe/MECall "wide" 13 (list x (fe/MEBool t)) nil nil)
+            (funcall pr "cons" (list (fe/MECall "skew" 14 (list x (funcall i 9) (funcall i 8)) nil nil) x))
+            ;; Array-form constructors, and vnodes on and off the fast path (kinds 6 and 9 need arguments).
+            (fe/MEMkStruct 5 1 (list x inc x (funcall i 4) x (funcall i 6) x)) (fe/MEMkStruct 5 2 (list (funcall i 1) (fe/MENil) (funcall i 3)))
+            ;; VNODE_OP in the native fixture is the first of them, five ops from the end.
+            (compact-vnode 0 x (fe/MENil)) (compact-vnode 6 x (fe/MENil)) (compact-vnode 9 x (fe/MENil)) (compact-vnode 0 (funcall i 1) x)
+            (compact-no-match x))))))
+
+  ;; A vnode with only a kind, a key and an optional extra argument.
+  (def- compact-vnode ((kind i64) (key fe/MirExpr) (extra fe/MirExpr)) -> fe/MirExpr
+    (fe/MEMkVNode kind key (fe/MENil) (fe/MENil) (fe/MENil) (fe/MENil) extra))
+
+  ;; No constructor matches: INVALID after all payments. Kept last because C11 AOT then returns
+  ;; an older sticky trap where the direct emitter returns the new error.
+  (def- compact-no-match ((x fe/MirExpr)) -> fe/MirExpr
+    (fe/MEMatch (fe/MEMkStruct 4 1 (list x))
+      (list (fe/make-mirmatcharm "c" 2 0 nil (fe/MEInt 1)) (fe/make-mirmatcharm "c" 2 1 nil (fe/MEInt 2)))))
+
+  ;; Constructor matches with one type, two types, a far constructor and a wildcard.
+  (def- compact-match-ops ((x fe/MirExpr)) -> (list fe/MirExpr)
+    (let* ((arm (lambda ((tid i64) (cid i64) (vars (list str)) (body fe/MirExpr)) -> fe/MirMatchArm
+                  (fe/make-mirmatcharm "c" tid cid vars body)))
+           (arms (list (funcall arm 2 0 (list "u") (fe/MEVar "u")) (funcall arm 2 1 nil (fe/MEInt 71))
+                       (funcall arm 3 1 nil (fe/MEInt 72)) (funcall arm 3 40 nil (fe/MEInt 73)) (funcall arm 3 5000 nil (fe/MEInt 74))))
+           (wild (append (list (car arms) (cadr arms)) (list (funcall arm -1 0 (list "w") (fe/MEPrim "structp" (list (fe/MEVar "w")))))))
+           (mk (lambda ((tid i64) (cid i64)) -> fe/MirExpr (fe/MEMkStruct tid cid (list x)))))
+      (list (fe/MEMatch (funcall mk 2 0) arms) (fe/MEMatch (funcall mk 2 1) arms) (fe/MEMatch (funcall mk 3 1) arms)
+            (fe/MEMatch (funcall mk 3 40) arms) (fe/MEMatch (funcall mk 3 5000) arms)
+            (fe/MEMatch (funcall mk 2 1) wild) (fe/MEMatch (funcall mk 9 9) wild) (fe/MEMatch x wild)
+            (fe/MEMatch (funcall mk 2 0) (list (car arms))))))
+
+  ;; Callees that are too large to inline: five staged arguments, and an error that has to
+  ;; unwind two frames whose homes the callers still use.
+  (def- compact-fns () -> (list fe/MirFn)
+    (let* ((v (lambda ((n str)) -> fe/MirExpr (fe/MEVar n)))
+           (five (fe/MEPrim "vec" (list (funcall v "a4") (funcall v "a0") (funcall v "a3") (funcall v "a1") (funcall v "a2") (fe/MENil) (funcall v "a0"))))
+           (sum (fe/MEBinOp "+" (fe/MECall "nest2" 12 (list (funcall v "a0")) nil nil) (fe/MECall "nest2" 12 (list (fe/MEInt 6)) nil nil)))
+           (nest (fe/MELet (list (fe/make-mirbind "k" (fe/MEPrim "cons" (list (funcall v "a0") (funcall v "a0")))))
+                   (fe/MEPrim "cons" (list (fe/MEVar "k") sum))))
+           (nest2 (fe/MELet (list (fe/make-mirbind "h" (fe/MEPrim "vec" (list (funcall v "a0")))))
+                    (fe/MEBinOp "*" (fe/MEPrim "vec-len" (list (fe/MEVar "h"))) (fe/MEBinOp "-" (funcall v "a0") (fe/MEInt 6))))))
+      (list (helper-fn "five" 10 5 five) (helper-fn "nest" 11 1 nest) (helper-fn "nest2" 12 1 nest2)
+            (helper-fn "wide" 13 2 (compact-wide))
+            ;; a1 is never read, but the self-tail call still stores its home register.
+            (helper-fn "skew" 14 3
+              (fe/MEIf (fe/MEBinOp "<=" (funcall v "a0") (fe/MEInt 0)) (fe/MEPrim "vec" (list (funcall v "a2")))
+                (fe/MECall "skew" 14 (list (fe/MEInt 0) (fe/MEInt 77) (funcall v "a0")) t t))))))
+
+  ;; A row renderer with calls, a large callee frame, an allocation and a division that can trap.
+  (def- compact-render () -> fe/MirFn
+    (fe/make-mirfn "render_row" 15 nil
+      (list (fe/make-mirparam "s" (fe/MTI59)) (fe/make-mirparam "lid" (fe/MTI59)) (fe/make-mirparam "row" (fe/MTI59)))
+      (fe/MTI59)
+      (fe/MEPrim "cons" (list (fe/MECall "wide" 13 (list (fe/MEVar "s") (fe/MEVar "lid")) nil nil)
+                              (fe/MEBinOp "/" (fe/MEVar "lid") (fe/MEVar "row"))))))
+
+  ;; 70 stack slots put the frame past the pair offset range, with homes live across a call.
+  (def- compact-wide () -> fe/MirExpr
+    (let ((a (fe/MEVar "a0")))
+      (fe/MELet (list (fe/make-mirbind "k" (fe/MEPrim "cons" (list a (fe/MEVar "a1"))))
+                      (fe/make-mirbind "s" (fe/MECall "nest2" 12 (list a) nil nil)))
+        (fe/MEPrim "vec-push" (list (fe/MEPrim "vec" (repeat-expr 68 (fe/MEInt 5) (list (fe/MEVar "s") a))) (fe/MEVar "k"))))))
+
+  ;; Build the oracle's dispatch module, including 4095/4096-element vecs with distinct ends.
+  (def m5-module () -> fe/MirMod
+    (let* ((x (fe/MEVar "x"))
+           (big (repeat-expr 4093 (fe/MEInt 17) (list (fe/MEInt -3))))
+           (ops (list (m5-pair)
+                      (fe/MEPrim "vec" nil)
+                      (fe/MEPrim "vec" (cons (fe/MEInt 8) big))
+                      (fe/MEPrim "vec" (cons (fe/MEInt 8) (cons (fe/MEBool t) big)))
+                      (fe/MEPrim "car" (list x))
+                      (fe/MEPrim "cdr" (list x))
+                      (fe/MEPrim "vec-len" (list x))
+                      (fe/MEPrim "vec-get" (list x (fe/MEInt 0)))
+                      (fe/MEPrim "vec-get" (list x (fe/MEInt -1)))
+                      (fe/MEPrim "vec-get" (list x (fe/MEBool t)))
+                      (fe/MEStructGet x 0 0)
+                      (fe/MEBinOp "/" x (fe/MEInt 0))
+                      (fe/MECall "long" 3 (list x) nil nil)
+                      (fe/MEPrim "vec-get" (list x (fe/MEInt 1)))
+                      (fe/METrap (p/AM-ERR-FUEL))))
+           (ps (list (fe/make-mirparam "y" (fe/MTI59)) (fe/make-mirparam "x" (fe/MTI59))))
+           (update (fe/make-mirfn "update" 1 nil ps (fe/MTI59)
+                     (m5-dispatch (append ops (append (m7-leaf-ops)
+                       (append (m7-divmod-ops '(3 5 7 10 100 999 9999 10000))
+                         (append (m7-copy-ops 0) (cons (fe/MECall "loop" 7 (list x) t nil)
+                           (append (m7-branch-ops x) (cons (fe/MEStr "fresh") (append (w25a-ops x) (compact-ops x))))))))) 0)))
+           (long (fe/make-mirfn "long" 3 nil (cdr ps) (fe/MTI59) (long-m5-body 3000))))
+      (fe/make-mirmod 0 nil (fe/MTNil) "" "12345678"
+        (append (list (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+                      update (i59-view-fn (fe/MENil)) long (m7-branch-leaf))
+                (append (m7-leaves) (append (m7-tail-fns) (cons (compact-render) (compact-fns)))))
+        0 1 2 65535 15))))

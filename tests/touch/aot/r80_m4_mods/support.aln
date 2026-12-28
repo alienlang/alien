@@ -1,0 +1,165 @@
+;;; tests/touch/aot/r80_m4_mods/support.aln -- Synthetic MIR builders, ARM64 opcode matching and the
+;;; dual-target fuzz driver shared by the R80 Milestone 4 ARM64 fuzz suite.
+
+(module r80_m4_mods.support
+  (import touch.aot_arm64 :as aa)
+  (import touch.fe :as fe)
+  (export i59-view-fn wrap-mir wrap-mir-upd2 wrap-mir-rrow3 wrap-mir-with-fns helper-fn int-args u32-le contains-insn? count-insn emit-pair fuzz-one sum-fails)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Synthetic MIR-Mob builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Standard 2-parameter (x, y) signature for valid ABI-compliant update entrypoints.
+  (def- i59-upd-params () -> (list fe/MirParam)
+    (list (fe/make-mirparam "x" (fe/MTI59))
+          (fe/make-mirparam "y" (fe/MTI59))))
+
+  ;; Wrap a view-body expression into a 1-parameter (x i64) view at fn-idx=2.
+  (def i59-view-fn ((body fe/MirExpr)) -> fe/MirFn
+    (fe/make-mirfn "view" 2 nil
+      (list (fe/make-mirparam "x" (fe/MTI59)))
+      (fe/MTI59) body))
+
+  ;; Build a complete MirMod around a single 1-parameter view function at fn-idx=2.
+  (def wrap-mir ((view-fn fe/MirFn)) -> fe/MirMod
+    (fe/make-mirmod
+      0 nil (fe/MTNil) "" ""
+      (list
+        (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+        (fe/make-mirfn "update" 1 nil (i59-upd-params) (fe/MTNil) (fe/MENil))
+        view-fn)
+      0 1 2 65535 65535))
+
+  ;; Build a complete MirMod around a 2-parameter (x, y) update body at fn-idx=1.
+  (def wrap-mir-upd2 ((body fe/MirExpr)) -> fe/MirMod
+    (fe/make-mirmod
+      0 nil (fe/MTNil) "" ""
+      (list
+        (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+        (fe/make-mirfn "update" 1 nil (i59-upd-params) (fe/MTI59) body)
+        (i59-view-fn (fe/MENil)))
+      0 1 2 65535 65535))
+
+  ;; Build a complete MirMod around a 3-parameter (x, y, z) render-row body at fn-idx=3.
+  (def wrap-mir-rrow3 ((body fe/MirExpr)) -> fe/MirMod
+    (fe/make-mirmod
+      0 nil (fe/MTNil) "" ""
+      (list
+        (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+        (fe/make-mirfn "update" 1 nil (i59-upd-params) (fe/MTNil) (fe/MENil))
+        (i59-view-fn (fe/MENil))
+        (fe/make-mirfn "render_row" 3 nil
+          (list (fe/make-mirparam "x" (fe/MTI59))
+                (fe/make-mirparam "y" (fe/MTI59))
+                (fe/make-mirparam "z" (fe/MTI59)))
+          (fe/MTI59) body))
+      0 1 2 65535 3))
+
+  ;; Build a MirMod with helper fns at indices >= 3 and a view calling them.
+  (def wrap-mir-with-fns ((view-fn fe/MirFn) (helpers (list fe/MirFn))) -> fe/MirMod
+    (fe/make-mirmod
+      0 nil (fe/MTNil) "" ""
+      (append
+        (list
+          (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+          (fe/make-mirfn "update" 1 nil (i59-upd-params) (fe/MTNil) (fe/MENil))
+          view-fn)
+        helpers)
+      0 1 2 65535 65535))
+
+  ;; Build a parameter list a0..a(n-1).
+  (def- param-list ((n i64) (i i64) (acc (list fe/MirParam))) -> (list fe/MirParam)
+    (if (>= i n)
+      (reverse acc)
+      (param-list n (+ i 1)
+                  (cons (fe/make-mirparam (cat "a" (str i)) (fe/MTI59)) acc))))
+
+  ;; Build a helper MirFn of arity nparams at slot fidx.
+  (def helper-fn ((name str) (fidx i64) (nparams i64) (body fe/MirExpr)) -> fe/MirFn
+    (fe/make-mirfn name fidx nil (param-list nparams 0 nil) (fe/MTI59) body))
+
+  ;; Build constant int arguments 0..n-1.
+  (def int-args ((n i64) (i i64) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
+    (if (>= i n) (reverse acc) (int-args n (+ i 1) (cons (fe/MEInt i) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Opcode matching, hex formatting & dual-target deterministic fuzz driver
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pack one u32 ARM64 opcode into its 4-byte little-endian needle string.
+  (def u32-le ((w i64)) -> str
+    (cat (bytes-byte (fxand w 255))
+         (cat (bytes-byte (fxand (fxshr w 8) 255))
+              (cat (bytes-byte (fxand (fxshr w 16) 255))
+                   (bytes-byte (fxand (fxshr w 24) 255))))))
+
+  ;; Format a 4-bit nibble as a lowercase hex character.
+  (def- hex-nib ((n i64)) -> str
+    (sub "0123456789abcdef" n (+ n 1)))
+
+  ;; Format an unsigned 32-bit opcode word as 8 hex digits for diagnostics.
+  (def- hex-u32 ((w i64)) -> str
+    (cat (hex-nib (fxand (fxshr w 28) 15))
+         (cat (hex-nib (fxand (fxshr w 24) 15))
+              (cat (hex-nib (fxand (fxshr w 20) 15))
+                   (cat (hex-nib (fxand (fxshr w 16) 15))
+                        (cat (hex-nib (fxand (fxshr w 12) 15))
+                             (cat (hex-nib (fxand (fxshr w 8) 15))
+                                  (cat (hex-nib (fxand (fxshr w 4) 15))
+                                       (hex-nib (fxand w 15))))))))))
+
+  ;; True iff bytes `bs` contains the encoded ARM64 word `w` anywhere.
+  (def contains-insn? ((bs str) (w i64)) -> bool
+    (fx>= (string-find bs (u32-le w) 0) 0))
+
+  ;; Count non-overlapping occurrences of encoded ARM64 word `w` in `bs`.
+  (def count-insn ((bs str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((hit (string-find bs needle pos)))
+      (if (< hit 0) acc (count-insn bs needle (+ hit 4) (+ acc 1)))))
+
+  ;; Emit for one target & profile, returning (code . bytes-or-msg).
+  (def emit-pair ((m fe/MirMod) (tgt aa/AotArm64Target) (prof i64)) -> (pair i64 str) (!io)
+    (let ((r (aa/aot-arm64-emit-obj m "r80_fuzz" tgt prof)))
+      (if (aa/aot-arm64-err? r)
+        (cons (aa/aot-arm64-err-code r) (aa/aot-arm64-err-msg r))
+        (cons 0 (aa/aot-arm64-ok-bytes r)))))
+
+  ;; True iff every opcode in ws appears in bs; prints the first missing one.
+  (def- all-opcodes-present? ((bs str) (ws (list i64)) (label str)) -> bool (!io)
+    (cond
+      ((null ws) t)
+      ((contains-insn? bs (car ws))
+       (all-opcodes-present? bs (cdr ws) label))
+      (t
+       (progn (print (cat "[FAIL] " label ": missing opcode 0x"
+                          (hex-u32 (car ws)))) nil))))
+
+  ;; Drive one fuzz case: compile for iOS + Android, assert byte-identical
+  ;; determinism, minimum size, and required ARM64 opcodes in .text.
+  (def fuzz-one ((label str) (m fe/MirMod)
+                  (must-opcodes (list i64)) (min-text-bytes i64)) -> i64 (!io)
+    (let* ((p1 (emit-pair m (aa/TgtIosArm64) 0))
+           (p2 (emit-pair m (aa/TgtIosArm64) 0))
+           (p3 (emit-pair m (aa/TgtAndroidArm64) 0))
+           (p4 (emit-pair m (aa/TgtAndroidArm64) 0))
+           (c1 (car p1))
+           (c3 (car p3)))
+      (cond
+        ((not (= c1 0))
+         (progn (print (cat "[FAIL] " label " ios: err code=" (str c1) " msg=" (cdr p1))) 1))
+        ((not (= c3 0))
+         (progn (print (cat "[FAIL] " label " android: err code=" (str c3) " msg=" (cdr p3))) 1))
+        ((not (equal (cdr p1) (cdr p2)))
+         (progn (print (cat "[FAIL] " label " ios: non-deterministic double emit")) 1))
+        ((not (equal (cdr p3) (cdr p4)))
+         (progn (print (cat "[FAIL] " label " android: non-deterministic double emit")) 1))
+        ((< (len (cdr p1)) min-text-bytes)
+         (progn (print (cat "[FAIL] " label " ios: bytes=" (str (len (cdr p1)))
+                            " < min " (str min-text-bytes))) 1))
+        ((not (all-opcodes-present? (cdr p1) must-opcodes label)) 1)
+        (t 0))))
+
+  ;; Sum failure counts across a list of check results.
+  (def sum-fails ((xs (list i64))) -> i64
+    (if (null xs) 0 (+ (car xs) (sum-fails (cdr xs))))))

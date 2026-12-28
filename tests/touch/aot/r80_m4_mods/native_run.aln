@@ -1,0 +1,169 @@
+;;; tests/touch/aot/r80_m4_mods/native_run.aln -- Syscall-only native fixture and the runner that links
+;;; the emitted AArch64 ELF and the C11 lowering against the freestanding runtime.
+
+(module r80_m4_mods.native_run
+  (import touch.aot_arm64 :as aa)
+  (import touch.aot_c11 :as c11)
+  (import touch.fe :as fe)
+  (import sh :as sh)
+  (import r80_m4_mods.diff_module)
+  (import r80_m4_mods.native_cases)
+  (export m5-tools)
+
+  ;; Syscall-only native fixture. Compare real return code, sticky trap, meters, output
+  ;; and every written byte with C11 AOT; both runs reuse the same arena addresses.
+  (def- m5-native-source () -> str
+    (cat "#include \"am_runtime.h\"
+extern const AmAotVTable *r80_arm_get_vtable(void);
+extern const AmAotVTable *r80_c11_get_vtable(void);
+#define COMPACT_OPS " (str (len (compact-ops (fe/MENil)))) "
+#define PUSH_OP 71
+#define SET_OP 72
+#define VNODE_OP (71 + COMPACT_OPS - 5)
+void *memset(void *d, int c, size_t n);
+void *memcpy(void *d, const void *s, size_t n);
+void *memset(void *d, int c, size_t n) {
+    volatile uint8_t *p = (volatile uint8_t *)d;
+    for (size_t i = 0; i < n; ++i) p[i] = (uint8_t)c;
+    return d;
+}
+void *memcpy(void *d, const void *s, size_t n) {
+    volatile uint8_t *dp = (volatile uint8_t *)d;
+    const uint8_t *sp = (const uint8_t *)s;
+    for (size_t i = 0; i < n; ++i) dp[i] = sp[i];
+    return d;
+}
+static _Alignas(8) uint8_t memory[33000], expected[33000], input[64], other[32];
+static AmArena alloc, obj, shadow, unrelated, no_base;
+/* When set, replaces the allocation arena after its bytes are prepared. */
+static const AmArena *odd_arena;
+static bool no_arena;
+static AmExecCtx reset(size_t cap, int64_t work, int trap, unsigned depth, int64_t fuel) {
+    am_arena_init(&alloc, memory, cap, 213);
+    for (size_t j = 0; j < (cap < sizeof(memory) - 64 ? cap + 64 : sizeof(memory)); ++j) memory[j] = 0xa5;
+    if (odd_arena) alloc = *odd_arena;
+    return (AmExecCtx){.arena = no_arena ? NULL : &alloc, .spaces = {NULL, &no_base, &unrelated, &alloc,
+                       NULL, NULL, &shadow, &obj}, .nspaces = 8, .depth = depth,
+                       .fuel = fuel, .work = work, .trap = trap, .cap_mask = 7U};
+}
+static int compare(int op, AmVal v, size_t cap, int64_t work, int trap, unsigned depth, int64_t fuel) {
+    AmExecCtx want = reset(cap, work, trap, depth, fuel);
+    AmVal wr = AM_TRUE, gr = AM_TRUE;
+    int rc = r80_c11_get_vtable()->fn_update(&want, am_val_from_i59(op), v, &wr);
+    size_t used = alloc.used;
+    size_t extent = cap < sizeof(memory) - 64 ? cap + 64 : sizeof(memory);
+    for (size_t j = 0; j < extent; ++j) expected[j] = memory[j];
+    AmExecCtx got = reset(cap, work, trap, depth, fuel);
+    int gc = r80_arm_get_vtable()->fn_update(&got, am_val_from_i59(op), v, &gr);
+    if (gc != rc || got.trap != want.trap || got.work != want.work || got.fuel != want.fuel ||
+        got.depth != want.depth || gr != wr || alloc.used != used) return 1;
+    for (size_t j = 0; j < extent; ++j) if (memory[j] != expected[j]) return 1;
+    return 0;
+}
+static int allocations(void) {
+    const int ops[] = {0, 1, 2, 3, 12};
+    const size_t sizes[] = {24, 8, 32768, 32776, 24};
+    const int units[] = {1, 1, 4096, 4097, 1};
+    for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+        for (int d = -1; d <= 1; ++d) {
+            if (compare(ops[i], AM_FALSE, sizes[i], units[i] + d, 0, 0, 10)) return 10 + (int)i;
+            if (compare(ops[i], AM_FALSE, sizes[i] + d, units[i], AM_ERR_UTF8, 0, 10)) return 20 + (int)i;
+        }
+    }
+    return 0;
+}
+static int arena_padding(void) {
+    for (uint32_t n = 0; n <= 17; ++n) for (unsigned full = 0; full < 2; ++full) {
+        size_t total = sizeof(AmObjHdr) + am_align8(n);
+        am_arena_init(&alloc, memory, total - 1, 240);
+        am_memset(memory, 0xa5, total + 1);
+        AmObjHdr *(*reserve)(AmArena *, uint8_t, uint32_t) = full ? am_arena_alloc_obj : am_arena_alloc_obj_uninit;
+        if (reserve(&alloc, AM_TAG_STR, n) || alloc.used || memory[0] != 0xa5) return 56;
+        alloc.cap = total;
+        AmObjHdr *h = reserve(&alloc, AM_TAG_STR, n);
+        if ((void *)h != memory || alloc.used != total || h->kind_tag != AM_TAG_STR || h->arena_id != 240 ||
+            h->flags || h->payload_len != n) return 57;
+        for (size_t i = sizeof(AmObjHdr); i < total; ++i)
+            if (memory[i] != (full || i >= sizeof(AmObjHdr) + n ? 0 : 0xa5)) return 58;
+        if (memory[total] != 0xa5) return 59;
+    }
+    return 0;
+}
+" (accessor-native-tests) (m7-native-tests) (arena-native-tests) (compact-native-tests) "static int test(void) {
+    int rc = allocations();
+    if (rc != 0) return rc;
+    rc = arena_padding();
+    if (rc != 0) return rc;
+    rc = accessors();
+    if (rc != 0) return rc;
+    if (compare(11, am_val_from_i59(3), 0, 0, 0, 0, 10)) return 50;
+    if (compare(11, am_val_from_i59(3), 0, 0, AM_ERR_UTF8, 0, 10)) return 51;
+    if (compare(12, AM_FALSE, 24, 1, 0, 0, 2)) return 52;
+    if (compare(12, AM_FALSE, 24, 1, 0, 255, 10)) return 53;
+    if (compare(14, AM_FALSE, 0, 0, 0, 0, 10)) return 54;
+    if (compare(14, AM_FALSE, 0, 0, AM_ERR_UTF8, 0, 10)) return 55;
+    if ((rc = m7_leaves()) != 0) return rc;
+    if ((rc = m7_divmod()) != 0) return rc;
+    if ((rc = m7_copies()) != 0) return rc;
+    if ((rc = m8_cstr_guard()) != 0) return rc;
+    if ((rc = w25a_tests()) != 0) return rc;
+    if ((rc = arena_faults()) != 0) return rc;
+    if ((rc = payload_limit()) != 0) return rc;
+    if ((rc = render_tests()) != 0) return rc;
+    if ((rc = saved_regs()) != 0) return rc;
+    return compact_tests();
+}
+__attribute__((noreturn)) void _start(void) {
+    register long status __asm__(\"x0\") = test();
+    register long nr __asm__(\"x8\") = 93;
+    __asm__ volatile (\"svc 0\" : : \"r\"(status), \"r\"(nr) : \"memory\");
+    __builtin_unreachable();
+}
+"))
+
+  ;; Run a preflighted build or emulator and surface diagnostics with the failing phase.
+  (def- m5-run ((label str) (argv (list str))) -> bool (!io !exec)
+    (let* ((r (sh/exec-cmd argv ""))
+           (rc (at r 0)))
+      (if (= rc 0) t
+        (progn (print (cat "[FAIL] M5/M7 " label " rc=" (str rc) ": " (at r 1) (at r 2))) nil))))
+
+  ;; Generate both lowerings in scratch and link against the real freestanding runtime.
+  (def- m5-native ((dir str) (cc str) (ld str) (qemu str) (limit str)) -> i64 (!io !fs !exec)
+    (let* ((m (m5-module))
+           (arm (aa/aot-arm64-emit-obj m "r80_arm" (aa/TgtAndroidArm64) 0))
+           (ref (c11/aot-emit-c11 m "r80_c11"))
+           (asm-obj (cat dir "/m5-arm.o"))
+           (c-src (cat dir "/m5-c11.c"))
+           (fixture (cat dir "/m5-fixture.c"))
+           (leaf (cat dir "/m5-core-leaf.o"))
+           (bin (cat dir "/m5-run")))
+      (cond
+        ((aa/aot-arm64-err? arm) (progn (print (aa/aot-arm64-err-msg arm)) 1))
+        ((c11/aot-err? ref) (progn (print (c11/aot-err-msg ref)) 1))
+        ((not (sh/mkdir-p dir)) (progn (print "[FAIL] M5 cannot create scratch directory") 1))
+        (t
+         (write-file asm-obj (aa/aot-arm64-ok-bytes arm))
+         (write-file c-src (c11/aot-ok-c ref))
+         (write-file fixture (m5-native-source))
+         (if (and (m5-run "core leaf" (list limit "90" "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-O2"
+                                           "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" leaf))
+                  (m5-run "link" (list limit "90" cc "--target=aarch64-linux-gnu" (cat "--ld-path=" ld)
+                                      "-ffreestanding" "-nostdlib" "-static" "-Wl,--gc-sections" "-O2"
+                                      "-ffunction-sections" "-fdata-sections" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                      "-Iext/touch/core" asm-obj c-src fixture leaf "ext/touch/core/am_vm.c" "ext/touch/core/am_runtime.c" "-o" bin))
+                  (m5-run "native/C11 parity" (list limit "30" qemu bin)))
+           (progn (print "[PASS] M5/M7 native/C11 parity: allocation, provenance, traps, meters, div/mod and vector bytes") 0)
+           1)))))
+
+  ;; Resolve optional cross-toolchain programs before starting any subprocesses.
+  (def m5-tools ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (sh/which "clang")) (ld (sh/which "ld.lld"))
+          (qemu (sh/which "qemu-aarch64")) (limit (sh/which "timeout")))
+      (cond
+        ((or (null cc) (null ld) (null qemu) (null limit))
+         (print (cat "[SKIP] M5/M7 native/C11 parity: "
+                     (cond ((null cc) "clang") ((null ld) "ld.lld") ((null qemu) "qemu-aarch64") (t "timeout"))
+                     " not found"))
+         0)
+        (t (m5-native dir cc ld qemu limit))))))
