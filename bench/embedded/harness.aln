@@ -1,0 +1,145 @@
+;;; Native x86-64 7-round rotated shootout: Alien (--lib --freestanding -O2) against Clang -O3
+;;; and Rust no_std -O3. This controller owns initialization, parity, statistics, and the JSON
+;;; report. The timed loops live in bench_loop.als, which the runner builds once per arm from one
+;;; source, so all three languages cross identical extern "C" boundaries in identical loop code.
+;;; Exits non-zero on any parity mismatch.
+
+(import str :as s)
+
+(extern-c dsp-init "dsp_alien_lib_init" () -> i32)
+(extern-c il-init "il_alien_lib_init" () -> i32)
+(extern-c crc-init "crc_alien_lib_init" () -> i32)
+(extern-c pw-init "pw_alien_lib_init" () -> i32)
+(extern-c c-alloc "malloc" ((bytes u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-format "strfromd" ((buf c-ptr) (size u64) (fmt c-str) (value f64)) -> i32)
+(extern-c a-dsp "a_bench_dsp" ((ts c-ptr)) -> i64)
+(extern-c a-interlock "a_bench_interlock" ((ts c-ptr)) -> i64)
+(extern-c a-crc "a_bench_crc" ((ts c-ptr)) -> i64)
+(extern-c a-power "a_bench_power" ((ts c-ptr)) -> i64)
+(extern-c c-dsp "c_bench_dsp" ((ts c-ptr)) -> i64)
+(extern-c c-interlock "c_bench_interlock" ((ts c-ptr)) -> i64)
+(extern-c c-crc "c_bench_crc" ((ts c-ptr)) -> i64)
+(extern-c c-power "c_bench_power" ((ts c-ptr)) -> i64)
+(extern-c rs-dsp "rs_bench_dsp" ((ts c-ptr)) -> i64)
+(extern-c rs-interlock "rs_bench_interlock" ((ts c-ptr)) -> i64)
+(extern-c rs-crc "rs_bench_crc" ((ts c-ptr)) -> i64)
+(extern-c rs-power "rs_bench_power" ((ts c-ptr)) -> i64)
+
+;; One timed sample: milliseconds measured in the native loop, and the loop checksum.
+(struct Sample (ms f64) (sum int))
+
+;; Scratch holds the timespec and checksum the loops use, then the formatting buffer.
+(def- scratch-size () -> i64 128)
+
+;; Run one kernel on one arm. Dispatch happens before the loop starts its clock, so it costs
+;; the sample nothing.
+(def- call-loop ((kernel i64) (arm i64) (ts int)) -> i64 !ffi
+  (cond
+    ((fx= kernel 0) (cond ((fx= arm 0) (a-dsp ts)) ((fx= arm 1) (c-dsp ts)) (t (rs-dsp ts))))
+    ((fx= kernel 1) (cond ((fx= arm 0) (a-interlock ts)) ((fx= arm 1) (c-interlock ts)) (t (rs-interlock ts))))
+    ((fx= kernel 2) (cond ((fx= arm 0) (a-crc ts)) ((fx= arm 1) (c-crc ts)) (t (rs-crc ts))))
+    (t (cond ((fx= arm 0) (a-power ts)) ((fx= arm 1) (c-power ts)) (t (rs-power ts))))))
+
+;; Take one sample, refusing to report a time the clock did not measure.
+(def- sample ((kernel i64) (arm i64) (ts int)) -> Sample !ffi
+  (let ((ns (call-loop kernel arm ts)))
+    (if (fx< ns 0)
+      (error "harness: clock_gettime failed")
+      (make-sample (f64/ (f64 ns) 1000000.0) (ffi-read-i64 ts 16)))))
+
+;; True when the three arms of one round agree on the checksum.
+(def- agree-p ((xs (vec Sample))) -> bool
+  (and (= (sample-sum (at xs 0)) (sample-sum (at xs 1)))
+       (= (sample-sum (at xs 0)) (sample-sum (at xs 2)))))
+
+;; Run the arms in the given order and store each sample under its own arm.
+(def- run-order ((kernel i64) (order (list i64)) (ts int) (xs (vec Sample))) -> (vec Sample) !ffi
+  (if (null order) xs
+    (run-order kernel (cdr order) ts (vec-set xs (car order) (sample kernel (car order) ts)))))
+
+;; Run one round in the order the rotation picks for it, so no arm always runs first.
+(def- run-round ((kernel i64) (r i64) (ts int)) -> (vec Sample) !ffi
+  (let ((order (cond ((fx= (fxmod r 3) 0) '(0 1 2)) ((fx= (fxmod r 3) 1) '(1 2 0)) (t '(2 0 1))))
+        (blank (make-sample 0.0 0)))
+    (run-order kernel order ts (vec blank blank blank))))
+
+;; Collect the seven rotated rounds, or nil as soon as one round disagrees.
+(def- collect ((kernel i64) (r i64) (ts int) (acc (vec (list f64))) (sum int))
+    -> (? (pair (vec (list f64)) int)) !ffi
+  (if (fx= r 7) (cons acc sum)
+    (let ((xs (run-round kernel r ts)))
+      (if (not (agree-p xs)) nil
+        (collect kernel (fx+ r 1) ts
+                 (vec (cons (sample-ms (at xs 0)) (at acc 0))
+                      (cons (sample-ms (at xs 1)) (at acc 1))
+                      (cons (sample-ms (at xs 2)) (at acc 2)))
+                 (sample-sum (at xs 0)))))))
+
+;; Sum of the samples.
+(def- total ((xs (list f64)) (acc f64)) -> f64
+  (if (null xs) acc (total (cdr xs) (f64+ acc (car xs)))))
+
+;; Sum of squared deviations from the mean.
+(def- squares ((xs (list f64)) (mean f64) (acc f64)) -> f64
+  (if (null xs) acc
+    (let ((d (f64- (car xs) mean))) (squares (cdr xs) mean (f64+ acc (f64* d d))))))
+
+;; Median and population coefficient of variation of seven samples. Samples arrive newest
+;; first, so restore round order before summing them.
+(def- stats ((newest-first (list f64))) -> (pair f64 f64)
+  (let* ((xs (reverse newest-first))
+         (mean (f64/ (total xs 0.0) 7.0))
+         (cv (if (f64> mean 0.0) (f64/ (f64sqrt (f64/ (squares xs mean 0.0) 7.0)) mean) 0.0)))
+    (cons (nth 3 (s/sort-f64s xs)) cv)))
+
+;; Format one number exactly as the stored JSON expects it.
+(def- fixed ((buf int) (fmt str) (x f64)) -> str !ffi
+  (let ((n (c-format buf 64 fmt x)))
+    (if (or (fx< n 0) (fx>= n 64))
+      (error "harness: cannot format a sample")
+      (or (ffi-read-cstr buf 64) (error "harness: missing formatted sample")))))
+
+;; Check parity once first, then time the seven rotated rounds and print the JSON row.
+;; Returns 1 on any mismatch, before printing a row for this kernel.
+(def- bench-one ((kernel i64) (name str) (ops str) (comma bool) (ts int)) -> i64 (!io !ffi)
+  (let ((first (run-round kernel 0 ts)))
+    (if (not (agree-p first))
+      (progn
+        (print-err (cat "PARITY MISMATCH " name ": alien=" (str (sample-sum (at first 0)))
+                        " clang=" (str (sample-sum (at first 1)))
+                        " rust=" (str (sample-sum (at first 2)))))
+        1)
+      (let ((got (collect kernel 0 ts (vec nil nil nil) 0)))
+        (if (null got) 1
+          (let* ((times (car got)) (buf (+ ts 32))
+                 (sa (stats (at times 0))) (sc (stats (at times 1))) (sr (stats (at times 2))))
+            (print (cat "    {\"id\":\"" name "\",\"ops\":\"" ops "\",\"checksum\":" (str (cdr got))
+                        ",\"alien_ms\":" (fixed buf "%.3f" (car sa))
+                        ",\"clang_ms\":" (fixed buf "%.3f" (car sc))
+                        ",\"rust_ms\":" (fixed buf "%.3f" (car sr))
+                        ",\"alien_cv\":" (fixed buf "%.4f" (cdr sa))
+                        ",\"clang_cv\":" (fixed buf "%.4f" (cdr sc))
+                        ",\"rust_cv\":" (fixed buf "%.4f" (cdr sr))
+                        ",\"vs_clang\":" (fixed buf "%.3f" (f64/ (car sc) (car sa)))
+                        ",\"vs_rust\":" (fixed buf "%.3f" (f64/ (car sr) (car sa))) "}"
+                        (if comma "," "")))
+            0))))))
+
+;; Benchmark the four kernels in report order, stopping at the first failure.
+(def- run-all ((ts int)) -> i64 (!io !ffi)
+  (cond
+    ((fx= (bench-one 0 "dsp_ring_fold" "2000 x 50k ring fold" t ts) 1) 1)
+    ((fx= (bench-one 1 "interlock_step" "20M FSM transitions" t ts) 1) 1)
+    ((fx= (bench-one 2 "crc8_pack_verify" "4M pack+verify pairs" t ts) 1) 1)
+    ((fx= (bench-one 3 "power_duty_admit" "10M duty+admit pairs" nil ts) 1) 1)
+    (t (progn (print "]") 0))))
+
+;; Initialize the freestanding Alien modules, then run the shootout.
+(def main () -> i64 (!io !ffi)
+  (if (or (not (fx= (dsp-init) 0)) (not (fx= (il-init) 0))
+          (not (fx= (crc-init) 0)) (not (fx= (pw-init) 0)))
+    (progn (print-err "freestanding init failed") 2)
+    (let ((ts (c-alloc (scratch-size))))
+      (if (= ts 0) (error "harness: malloc failed")
+        (progn (print "[") (let ((rc (run-all ts))) (c-free ts) rc))))))

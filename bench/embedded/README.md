@@ -42,6 +42,7 @@ Measured across 7 rotated rounds with bit-for-bit checksum parity verified on ev
 
 ## Reproduce
 
+- The native shootout runs in [`harness.aln`](harness.aln), which owns parity, statistics, and the JSON row, while [`bench_loop.als`](bench_loop.als) holds the timed loops and the clock. The runner builds that one loop source once per arm, changing only which kernel symbols it calls, so Alien, Clang, and Rust still cross identical `extern "C"` boundaries in identical loop code. Stored native numbers came from the earlier C harness, whose loop code carried slightly different common overhead, so compare arms within a run rather than treating old and new absolute times as one series.
 - Run the full native + Wasm32 benchmark suite and regenerate `bench/embedded/results.json` and the four Light/Dark SVGs:
   `./build/alien-run bench/embedded/run.aln`
 - Check and time the Wasm32 modules in `<work_dir>` alone, on Node, Bun or another engine binary (see [Wasm32 benchmark](#wasm32-benchmark)):

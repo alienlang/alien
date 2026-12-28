@@ -1,6 +1,6 @@
 /* Matched C baseline for examples/wasm_embedded/{dsp_signal,interlock_fsm,crc8_frame,power_budget}.aln.
  * Compiled natively with clang -O3 -fno-lto and to Wasm32 with clang --target=wasm32-unknown-unknown -O3/-Oz -nostdlib.
- * Algorithmically 100% identical to the Alien reference modules (verified bit-for-bit by harness.c and bench_wasm.mjs).
+ * Algorithmically 100% identical to the Alien reference modules (verified bit-for-bit by harness.aln and bench_wasm.mjs).
  */
 #include <stdint.h>
 
