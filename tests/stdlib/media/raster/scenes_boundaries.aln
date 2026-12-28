@@ -1,0 +1,159 @@
+;;; Deterministic scene and damage digests with SVG resource, scanner and trigonometry boundaries
+;;; for the raster suite.
+
+(module raster.scenes_boundaries
+  (export raster-scene-digest raster-damage-digest test-svg-resource-boundaries test-scanner-boundaries
+            test-trig-reduction-bits)
+  (import result :as res)
+  (import raster_math :as m)
+  (import raster_path :as rp)
+  (import raster :as r)
+  (import svg_parse :as sp)
+  (import svg :as svg)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (ok-cv ok-path bytes-hex-loop canvas-sha256-hex))
+
+  ;; Advances the deterministic scene generator.
+  (def- raster-prng ((seed i64)) -> i64
+    (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+
+  ;; Hashes direct strokes and filled stroke outlines for varied paths, widths and joins.
+  (def- stroke-scene-digests ((cv r/Canvas) (i i64) (seed i64) (acc !strbuf)) -> str
+    (if (fx= i 96)
+      (let ((digest (sha256 (strbuf-to-str acc))))
+        (bytes-hex-loop digest 0 (len digest) (strbuf-new 64)))
+      (let* ((s1 (raster-prng seed)) (s2 (raster-prng s1)) (s3 (raster-prng s2))
+             (x (f64/ (f64 (fxand (fxshr s1 12) 127)) 8.0))
+             (y (f64/ (f64 (fxand (fxshr s2 12) 127)) 8.0))
+             (dx (f64+ x 8.0))
+             (dy (f64+ y 9.0))
+             (p (rp/path-move-to (rp/path-empty) x y))
+             (p (rp/path-line-to p x y))
+             (p (case (fxmod i 4)
+                  (0 (rp/path-line-to p dx dy))
+                  (1 (rp/path-quad-to p x dy dx y))
+                  (2 (rp/path-cubic-to p dx y x dy dx dy))
+                  (else (rp/path-arc-to p 4.0 7.0 33.0 (fx= (fxand s3 256) 0) t dx dy))))
+             (p (rp/path-line-to p (f64+ x 3.0) dy))
+             (p (if (fx= (fxmod i 7) 0) (rp/path-close p) p))
+             (p (if (fx= (fxmod i 19) 0)
+                  (rp/path-append p (rp/path-line (rp/path-empty) -1.0e19 8.5 10.0 8.5))
+                  (rp/path-transform p (m/make-matrix 0.75 -0.25 0.125 1.5 2.0 3.0))))
+             (width (case (fxmod i 5) (0 1.0e-7) (1 0.125) (2 1.0) (3 3.0) (else 9.0)))
+             (cap (case (fxmod i 3) (0 'round) (1 'butt) (else 'square)))
+             (join (case (fxmod (fx/ i 3) 3) (0 'miter) (1 'round) (else 'bevel)))
+             (dashes (if (and (fx= (fxmod i 7) 0) (fx> (fxmod i 19) 0)) (list 2.0 0.0 3.0) nil))
+             (style (r/stroke-style width cap join (if (fx= (fxmod i 2) 0) 1.0 4.0) dashes -2.0))
+             (paint (r/paint-solid (r/rgba 20 (fxand s3 255) 210 171)))
+             (direct (ok-cv (r/canvas-stroke-path cv p style paint) "direct stroke"))
+             (outline (ok-path (r/stroke-path p style (r/canvas-limits cv)) "stroke outline"))
+             (filled (ok-cv (r/canvas-fill-path cv outline 'nonzero paint) "filled stroke outline"))
+             ((acc !strbuf) (strbuf-push-str! acc (canvas-sha256-hex direct))))
+        (stroke-scene-digests cv (fx+ i 1) s3 (strbuf-push-str! acc (canvas-sha256-hex filled))))))
+
+  ;; Hashes the same deterministic set on each backend so changed pixels fail the suite.
+  (def raster-scene-digest () -> str
+    (let ((cv (r/canvas-clear (ok-cv (r/canvas-new 32 32) "stroke scene") (r/rgba 128 61 13 207))))
+      (stroke-scene-digests cv 0 12345 (strbuf-new 12288))))
+
+  ;; Captures every result, including the full error with its location.
+  (def- svg-result-text ((src str) (lim svg/SvgLimits)) -> str
+    (match (svg/svg-render-opts src 0 0 lim nil)
+      ((res/Ok cv) (canvas-sha256-hex cv))
+      ((res/Err msg) msg)))
+
+  ;; Hashes the exact outputs after truncation or single-byte damage at each position.
+  (def- svg-damage-digest ((src str) (i i64) (n i64) (lim svg/SvgLimits) (acc !strbuf)) -> str
+    (if (fx= i n)
+      (let ((digest (sha256 (strbuf-to-str acc))))
+        (bytes-hex-loop digest 0 (len digest) (strbuf-new 64)))
+      (let* ((short (sub src 0 i))
+             (damaged (cat short (cat "?" (sub src (fx+ i 1) n))))
+             ((acc !strbuf) (strbuf-push-str! acc (cat (svg-result-text short lim) "\n")))
+             ((acc !strbuf) (strbuf-push-str! acc (cat (svg-result-text damaged lim) "\n"))))
+        (svg-damage-digest src (fx+ i 1) n lim acc))))
+
+  ;; Includes line breaks and multibyte text to exercise parser error locations.
+  (def raster-damage-digest () -> str
+    (let ((src "<svg width='16' height='16'>\n<g transform='skewX(20)'>\n<path d='M 2 3 L 9 6 Q 10 2 8 8 Z'/>\n<!-- \xc3\xa9 -->\n</g>\n</svg>"))
+      (svg-damage-digest src 0 (len src) (svg/svg-default-limits) (strbuf-new 8192))))
+
+  ;; Exercises exact and exceeded byte, node, and line-command limits.
+  (def test-svg-resource-boundaries () -> bool
+    (let* ((d "M 2 3 L 9 6 12 8 Z")
+           (src (cat "<svg width='16' height='16'>\n<path d='" (cat d "'/>\n</svg>")))
+           (n (len src))
+           (exact (svg-result-text src (svg/svg-limits n 4 7 16 16 256 4 16 8)))
+           (bytes (svg-result-text src (svg/svg-limits (fx- n 1) 4 7 16 16 256 4 16 8)))
+           (nodes (svg-result-text src (svg/svg-limits n 4 6 16 16 256 4 16 8))))
+      (assert! (equal exact "a2df82ef8ceb924c4c32ae8118ba5a360d279bf9d25941f9a28f0d96f6c45995")
+               "SVG renders at the exact byte and node caps")
+      (assert! (equal bytes "svg: input XML exceeds max-xml-bytes limit") "SVG byte limit error")
+      (assert! (equal nodes "svg: xml: input exceeds max-nodes") "SVG node limit error")
+      (assert! (match (sp/svg-parse-path-d d 4)
+                 ((res/Ok p) (fx= (rp/path-count p) 4)) (_ nil))
+               "implicit line fits exactly at the segment cap")
+      (assert! (match (sp/svg-parse-path-d d 3)
+                 ((res/Err e) (equal e "svg: path exceeds segment limit")) (_ nil))
+               "implicit line counts toward the exact segment limit error")))
+
+  ;; Compares both the bit pattern and the byte where the scanner stopped.
+  (def- scan-is? ((s str) (pos i64) (end i64) (ok bool) (want f64) (stop i64)) -> bool
+    (bind (got v next) (m/parse-f64-scan s pos end)
+      (and (eq got ok) (fx= next stop) (u64= (f64->bits want) (f64->bits v)))))
+
+  ;; Covers mantissa stop positions, fallback limits and exact fractional rounding.
+  (def test-scanner-boundaries () -> bool
+    (assert! (and (scan-is? "x-.00000000000001.9" 1 99 t -1.0e-14 17)
+                  (scan-is? "x-12.34e+9" 1 9 t -12.34 7)
+                  (scan-is? "-0.E+" 0 5 t -0.0 3)
+                  (scan-is? "805.3" 0 5 t 805.3 5)
+                  (scan-is? ".E+1" 0 4 nil 0.0 0)
+                  (scan-is? "2.5E-1!" 0 7 t 0.25 6)
+                  (scan-is? "-1e-324" 0 8 t -0.0 7)
+                  (scan-is? "5e-324" 0 6 t (bits->f64 1) 6)
+                  (scan-is? "1e309!" 0 6 nil 0.0 5)
+                  (scan-is? (cat "0" (bytes-byte 255)) 0 2 t 0.0 1)
+                  (scan-is? (cat "0" (bytes-byte 176)) 0 2 t 0.0 1)
+                  (scan-is? (cat "0" (bytes-byte 185)) 0 2 t 0.0 1)
+                  (scan-is? (cat "1" (bytes-byte 197) "1") 0 3 t 1.0 1)
+                  (scan-is? (cat "1" (bytes-byte 229) "1") 0 3 t 1.0 1)
+                  (scan-is? "1.2" 0 3 t 1.2 3)
+                  (scan-is? "1.23" 0 4 t 1.23 4)
+                  (scan-is? "1.234" 0 5 t 1.234 5)
+                  (scan-is? "1.2345" 0 6 t 1.2345 6)
+                  (scan-is? "1.23456" 0 7 t 1.23456 7)
+                  (scan-is? "1.234567" 0 8 t 1.234567 8)
+                  (scan-is? "1.2345678" 0 9 t 1.2345678 9)
+                  (scan-is? "1.23456789" 0 10 t 1.23456789 10)
+                  (scan-is? "1.234567891" 0 11 t 1.234567891 11)
+                  (scan-is? "1.2345678912" 0 12 t 1.2345678912 12)
+                  (scan-is? "1.23456789123" 0 13 t 1.23456789123 13)
+                  (scan-is? "1.234567891234" 0 14 t 1.234567891234 14)
+                  (scan-is? "1.2345678912345" 0 15 t 1.2345678912345 15)
+                  (scan-is? "0.12345678912345" 0 16 t 0.12345678912345 16)
+                  (scan-is? "1" -1 1 nil 0.0 -1))
+             "decimal single-pass rounding, exponent rollback and scanner bounds"))
+
+  ;; Checks that shared reduction keeps the old quadrant, residual and signed-zero bits.
+  (def test-trig-reduction-bits () -> bool
+    (let* ((x (bits->f64 4726483295884279809)) ;; First f64 above 1e8.
+           (z (bits->f64 9223372036854775809))
+           (rot (m/mat-rotate x))
+           (large (m/mat-rotate 4503599627370496.0))
+           (inf (m/mat-rotate (bits->f64 9218868437227405312))))
+      (assert! (and (u64= (f64->bits (m/f64-sin x)) 4606566677826440347)
+                    (u64= (f64->bits (m/matrix-b rot)) 4606566677826440347)
+                    (u64= (f64->bits (m/matrix-a rot)) 13823589820941137011)
+                    (u64= (f64->bits (m/f64-tan x)) 13836327572157165135)
+                    (u64= (f64->bits (m/f64-sin -100000000.00000001)) 13829938714668227340)
+                    (u64= (f64->bits (m/f64-sin -0.0)) 0)
+                    (u64= (f64->bits (m/f64-tan z)) 9223372036854775809)
+                    (u64= (f64->bits (m/f64-tan -1.5707963267948966)) 0)
+                    (u64= (f64->bits (m/matrix-c large)) 0)
+                    (u64= (f64->bits (m/matrix-a inf)) 4607182418800017408)
+                    (u64= (f64->bits (m/matrix-b inf)) 0)
+                    (u64= (f64->bits (m/f64-tan (bits->f64 9218868437227405312))) 0)
+                    (u64= (f64->bits (m/f64-tan (bits->f64 9221120237041090560))) 0)
+                    (u64= (f64->bits (m/matrix-a (m/mat-rotate (bits->f64 9221120237041090560)))) 4607182418800017408))
+               "shared trig reduction keeps threshold, quadrant and IEEE-754 bits"))))

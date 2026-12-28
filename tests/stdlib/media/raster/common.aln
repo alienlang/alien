@@ -1,0 +1,70 @@
+;;; Shared Result unwraps, canvas area and pixel-digest helpers for the raster suite.
+
+(module raster.common
+  (export ok-cv ok-str ok-font ok-path canvas-area near? inear? bytes-hex-loop canvas-sha256-hex)
+  (import result :as res)
+  (import raster_math :as m)
+  (import raster :as r)
+  (import ttf :as ttf)
+
+  ;; Unwraps Ok Canvas or raises with context label.
+  (def ok-cv ((x (res/Result r/Canvas str)) (tag str)) -> r/Canvas
+    (match x ((res/Ok c) c) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps Ok str or raises with context label.
+  (def ok-str ((x (res/Result str str)) (tag str)) -> str
+    (match x ((res/Ok s) s) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps Ok TtfFont or raises with context label.
+  (def ok-font ((x (res/Result ttf/TtfFont str)) (tag str)) -> ttf/TtfFont
+    (match x ((res/Ok f) f) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Unwraps Ok Path or raises with context label.
+  (def ok-path ((x (res/Result r/Path str)) (tag str)) -> r/Path
+    (match x ((res/Ok p) p) ((res/Err e) (error (cat tag ": " e)))))
+
+  ;; Sums alpha/255.0 across all pixels of cv to measure exact rasterized area.
+  (def- sum-alpha-loop ((px u8-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (sum-alpha-loop px (fx+ i 4) n (f64+ acc (f64/ (f64 (u8-vec-ref px (fx+ i 3))) 255.0)))))
+
+  ;; Returns total alpha coverage area of cv in pixels.
+  (def canvas-area ((cv r/Canvas)) -> f64
+    (let ((px (r/canvas-pixels cv)))
+      (sum-alpha-loop px 0 (u8-vec-len px) 0.0)))
+
+  ;; True iff |a - b| <= tol.
+  (def near? ((a f64) (b f64) (tol f64)) -> bool
+    (m/f64-le (m/f64-abs (f64- a b)) tol))
+
+  ;; True iff |a - b| <= tol for integers.
+  (def inear? ((a i64) (b i64) (tol i64)) -> bool
+    (let ((d (fx- a b)))
+      (and (fx>= d (fx- 0 tol)) (fx<= d tol))))
+
+  ;; Converts a u8-vec into a str for SHA-256 hashing.
+  (def- u8vec-to-str-loop ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (u8vec-to-str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+  ;; Lowercase hex digit byte for nibble 0..15.
+  (def- hex-ch ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Formats raw binary digest bytes as lowercase hex string.
+  (def bytes-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-ch (fxshr b 4)))))
+        (bytes-hex-loop s (fx+ i 1) n (strbuf-push-byte! s1 (hex-ch (fxand b 15)))))))
+
+  ;; Computes lowercase SHA-256 hex digest of cv's raw RGBA pixels.
+  (def canvas-sha256-hex ((cv r/Canvas)) -> str
+    (let* ((px (r/canvas-pixels cv))
+           (n (u8-vec-len px))
+           (raw (u8vec-to-str-loop px 0 n (strbuf-new n)))
+           (dig (sha256 raw)))
+      (bytes-hex-loop dig 0 (len dig) (strbuf-new 64)))))

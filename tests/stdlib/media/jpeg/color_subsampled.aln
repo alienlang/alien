@@ -1,0 +1,212 @@
+;;; CMYK APP14 inversion, reduced-IDCT subsampled goldens and the AArch64 media regressions for the
+;;; JPEG suite.
+
+(module jpeg.color_subsampled
+  (export test-cmyk-app14-inversion test-subsampled-422-440-411 test-swing375-arm64-media-regressions)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpeg)
+  (import jpeg_thumb :as jth)
+  (import jpeg.fixtures :only (unhex ok-jdec fx-cmyk fx-ycck-prog rep-s ok-img fx-base-422-33 fx-base-440-33
+          fx-base-411-33 fx-prog-440-33 fx-prog-411-33 fx-dri-422-33 fx-dri-440-33 fx-dri-411-33 hex32-loop))
+
+  ;; Checks that every byte of u8-vec a equals (255 - b[i]) when inv? is true, or equals b[i] when inv? is false.
+  (def- bytes-match-inv? ((a u8-vec) (b u8-vec) (i i64) (n i64) (inv? bool)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((va (u8-vec-ref a i)) (vb (u8-vec-ref b i)))
+        (if (fx= va (if inv? (fx- 255 vb) vb))
+          (bytes-match-inv? a b (fx+ i 1) n inv?)
+          nil))))
+
+  ;; Strips the 16-byte APP14 Adobe marker immediately after SOI (bytes 2..18) from fx-cmyk / fx-ycck-prog.
+  (def- strip-app14 ((raw str)) -> str
+    (cat (sub raw 0 2) (sub raw 18 (len raw))))
+
+  ;; Replaces the 16-byte APP14 Adobe marker after SOI with a non-Adobe APP14 ("Other") or an Adobe transform=tval marker.
+  (def- patch-app14 ((raw str) (adobe? bool) (tval i64)) -> str
+    (let ((seg (if adobe?
+                 (cat (unhex "ffee000e41646f6265006400000000") (bytes-byte tval))
+                 (unhex "ffee000e4f7468657200640000000000"))))
+      (cat (sub raw 0 2) seg (sub raw 18 (len raw)))))
+
+  ;; Tests Gap #1B: 4-channel CMYK inversion runs ONLY when APP14 Adobe marker is present (both full & scaled, base & prog).
+  (def test-cmyk-app14-inversion () -> bool
+    (let* ((lim (img/image-default-limits))
+           (c-adobe (fx-cmyk))
+           (c-plain (strip-app14 c-adobe))
+           (c-other (patch-app14 c-adobe nil 0))
+           (p-ycck (fx-ycck-prog))
+           (p-plain (strip-app14 p-ycck))
+           (p-adobe0 (patch-app14 p-ycck t 0))
+           (d-adobe (ok-jdec (jpeg/jpeg-decode c-adobe) "cmyk-adobe"))
+           (d-plain (ok-jdec (jpeg/jpeg-decode c-plain) "cmyk-plain"))
+           (d-other (ok-jdec (jpeg/jpeg-decode c-other) "cmyk-other"))
+           (dp-plain (ok-jdec (jpeg/jpeg-decode p-plain) "prog-cmyk-plain"))
+           (dp-adobe0 (ok-jdec (jpeg/jpeg-decode p-adobe0) "prog-cmyk-adobe0"))
+           (b-adobe (img/image-bytes (jpeg/jpegdecoded-image d-adobe)))
+           (b-plain (img/image-bytes (jpeg/jpegdecoded-image d-plain)))
+           (b-other (img/image-bytes (jpeg/jpegdecoded-image d-other)))
+           (bp-plain (img/image-bytes (jpeg/jpegdecoded-image dp-plain)))
+           (bp-adobe0 (img/image-bytes (jpeg/jpegdecoded-image dp-adobe0)))
+           (s-adobe (ok-img (jth/jpeg-decode-scaled c-adobe 4 lim) "s-cmyk-adobe"))
+           (s-plain (ok-img (jth/jpeg-decode-scaled c-plain 4 lim) "s-cmyk-plain"))
+           (sl-plain (ok-img (jth/jpeg-decode-scaled-lenient c-plain 4 lim) "sl-cmyk-plain"))
+           (sp-plain (ok-img (jth/jpeg-decode-scaled p-plain 2 lim) "sp-cmyk-plain"))
+           (sp-adobe0 (ok-img (jth/jpeg-decode-scaled p-adobe0 2 lim) "sp-cmyk-adobe0"))
+           (n4 (u8-vec-len b-adobe)))
+      (and (fx= n4 (fx* 17 (fx* 19 4)))
+           (fx= (jpeg/jpegdecoded-adobe-transform d-adobe) 0)
+           (fx= (jpeg/jpegdecoded-adobe-transform d-plain) -1)
+           (fx= (jpeg/jpegdecoded-adobe-transform d-other) -1)
+           (eq (img/image-colorspace (jpeg/jpegdecoded-image d-adobe)) 'cmyk)
+           (eq (img/image-colorspace (jpeg/jpegdecoded-image d-plain)) 'cmyk)
+           (eq (img/image-colorspace (jpeg/jpegdecoded-image d-other)) 'cmyk)
+           (bytes-match-inv? b-adobe b-plain 0 n4 t)
+           (bytes-match-inv? b-other b-plain 0 n4 nil)
+           (not (bytes-match-inv? b-adobe b-plain 0 n4 nil))
+           (fx= (jpeg/jpegdecoded-adobe-transform dp-plain) -1)
+           (fx= (jpeg/jpegdecoded-adobe-transform dp-adobe0) 0)
+           (bytes-match-inv? bp-adobe0 bp-plain 0 n4 t)
+           ;; Scaled decode (strict & lenient) matches full decode on both WITH and WITHOUT APP14 CMYK.
+           (bytes-match-inv? (img/image-bytes s-adobe) b-adobe 0 n4 nil)
+           (bytes-match-inv? (img/image-bytes s-plain) b-plain 0 n4 nil)
+           (bytes-match-inv? (img/image-bytes sl-plain) b-plain 0 n4 nil)
+           (bytes-match-inv? (img/image-bytes sp-plain) bp-plain 0 n4 nil)
+           (bytes-match-inv? (img/image-bytes sp-adobe0) bp-adobe0 0 n4 nil)
+           (bytes-match-inv? (img/image-bytes s-adobe) (img/image-bytes s-plain) 0 n4 t))))
+
+  ;; Checks one 33x29 JPEG across native 1/2, 1/4, 1/8 (strict, lenient missing-EOI, and truncated fail-closed).
+  (def- check-sub-33x29 ((raw str) (h2 str) (h4 str) (h8 str)) -> bool
+    (let* ((lim (img/image-default-limits))
+           (no-eoi (sub raw 0 (fx- (len raw) 2)))
+           (trunc (sub raw 0 (fx- (len raw) 30)))
+           (i2 (ok-img (jth/jpeg-decode-scaled raw 2 lim) "s2"))
+           (i4 (ok-img (jth/jpeg-decode-scaled raw 4 lim) "s4"))
+           (i8 (ok-img (jth/jpeg-decode-scaled raw 8 lim) "s8"))
+           (il (ok-img (jth/jpeg-decode-scaled-lenient no-eoi 4 lim) "lenient s4"))
+           (sh (lambda ((im img/Image)) -> str
+                 (let ((bv (img/image-bytes im)))
+                   (hex32-loop (sha256 (bytes-from-tvec bv 0 (u8-vec-len bv))) 0 (strbuf-new 64))))))
+      (and (fx= (img/image-width i2) 17) (fx= (img/image-height i2) 15) (equal (funcall sh i2) h2)
+           (fx= (img/image-width i4) 9) (fx= (img/image-height i4) 8) (equal (funcall sh i4) h4)
+           (fx= (img/image-width i8) 5) (fx= (img/image-height i8) 4) (equal (funcall sh i8) h8)
+           (equal (funcall sh il) h4)
+           (match (jth/jpeg-decode-scaled-lenient trunc 2 lim) ((res/Err _) t) ((res/Ok _) nil))
+           (match (jth/jpeg-decode-scaled-lenient trunc 4 lim) ((res/Err _) t) ((res/Ok _) nil))
+           (match (jth/jpeg-decode-scaled-lenient trunc 8 lim) ((res/Err _) t) ((res/Ok _) nil)))))
+
+  ;; Tests Gap #1A: native reduced-IDCT 1/2, 1/4, 1/8 for 4:2:2, 4:4:0, 4:1:1 (baseline, progressive, DRI=2, odd dims, lenient).
+  (def test-subsampled-422-440-411 () -> bool
+    (let ((h422-2 "ddf737fd89a7c23ef9ecb771a56af01930a4612307c9f88c9e47b27a999c1512")
+          (h422-4 "069afea810979d278bd04da9a8fb130c7352dd782cc26d9746de02105d1a0be3")
+          (h422-8 "f4c40c5f27ed2efcc9e9cf0be71fd26ce881e938462ec4371a5541922010a4f6")
+          (h440-2 "7c43fd554c01e1f3d1484bb7a495129e99a24da7fb653a73e8610151d02eb7a1")
+          (h440-4 "6454b72511b9977ef9f72cbdac7b2ff80072d3565e7fc61da57d99905e1d90e3")
+          (h440-8 "1f7a19a851b31306ddb81bfd34748fa90a08ee8ee2f91c7db25c93d37d032b61")
+          (h411-2 "512be8a1b79af8fe801fb2f8e948fae8ec8d51ece4f0aa4992007db4b48e403f")
+          (h411-4 "e1d99788dd61eba15a676af8a6257e7e75ef87de7de0ac7490ee321b9e92de4d")
+          (h411-8 "8f3eba398d1f8c91ce0df3664047b91601a74842145c423131998e5ae1fb3875"))
+      (and (check-sub-33x29 (fx-base-422-33) h422-2 h422-4 h422-8)
+           (check-sub-33x29 (fx-base-440-33) h440-2 h440-4 h440-8)
+           (check-sub-33x29 (fx-base-411-33) h411-2 h411-4 h411-8)
+           (check-sub-33x29 (fx-prog-440-33) h440-2 h440-4 h440-8)
+           (check-sub-33x29 (fx-prog-411-33) h411-2 h411-4 h411-8)
+           (check-sub-33x29 (fx-dri-422-33) h422-2 h422-4 h422-8)
+           (check-sub-33x29 (fx-dri-440-33) h440-2 h440-4 h440-8)
+           (check-sub-33x29 (fx-dri-411-33) h411-2 h411-4 h411-8))))
+
+  ;; Builds a 16-bit big-endian 2-byte string.
+  (def- u16be-s ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Builds a baseline 3-component DC-ramp JPEG (640x480, hv0 in {0x21, 0x41, 0x12}, q=255) that enters blk32 and overflows i32 if unclamped.
+  ;; DC table: cat=11 -> 1b '0' (plus 11b 0x7FF = +2047 => 12 bits 0x7FF); cat=0 -> 2b '10'. AC table: EOB -> 1b '0'; rs=0x01 -> 2b '10' (+1b '1' => +1).
+  ;; One Y block (DC +2047, AC[1]=+1, EOB) = 16 bits = 0x7F 0xFD (no 0xFF!). One C block (DC 0, EOB) = 3 bits '100'.
+  (def- mk-dc-ramp-jpeg ((hv0 i64) (ny i64) (mcus i64)) -> str
+    (let* ((dqt (cat (unhex "ffdb004300") (rep-s (unhex "ff") 64)))
+           (sof (cat (unhex "ffc0001108") (u16be-s 480) (u16be-s 640) (unhex "0301") (bytes-byte hv0) (unhex "00021100031100")))
+           (dht-dc (unhex "ffc4001500010100000000000000000000000000000b00"))
+           (dht-ac (unhex "ffc4001510010100000000000000000000000000000001"))
+           (sos (unhex "ffda000c03010002000300003f00"))
+           ;; One block (DC +2047 = 0 + 11x'1', AC[1]=+1 = 10 + '1', EOB = '0') = 0111_1111_1111_1010 = 0x7F 0xFA (no 0xFF!).
+           (mcu-bytes (rep-s (unhex "7ffa") (fx+ ny 2))))
+      (cat (unhex "ffd8") dqt sof dht-dc dht-ac sos (rep-s mcu-bytes mcus) (unhex "ffd9"))))
+
+  ;; Builds a valid 64x32 Baseline 4:2:0 JPEG with optional row-aligned DRI (dri=0 or dri=4) using trivial 1-bit DC=0/AC=EOB tables.
+  ;; With DC=0 -> '0', AC=EOB -> '0': 1 4:2:0 MCU = 6 blocks * 2 bits = 12 bits; 4 MCUs (1 row) = 48 bits = 6 bytes of 0x00!
+  (def- mk-base420-dri-jpeg ((dri i64)) -> str
+    (let* ((dqt (cat (unhex "ffdb004300") (rep-s (unhex "08") 64)))
+           (sof (cat (unhex "ffc0001108") (u16be-s 32) (u16be-s 64) (unhex "03012200021100031100")))
+           (dht-dc (unhex "ffc40014000100000000000000000000000000000000"))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+           (dri-seg (if (fx> dri 0) (cat (unhex "ffdd0004") (u16be-s dri)) ""))
+           (sos (unhex "ffda000c03010002000300003f00"))
+           (row6 (rep-s (unhex "00") 6))
+           (scan (if (fx> dri 0) (cat row6 (unhex "ffd0") row6) (cat row6 row6))))
+      (cat (unhex "ffd8") dqt sof dht-dc dht-ac dri-seg sos scan (unhex "ffd9"))))
+
+  ;; Builds a valid 32x32 Progressive 4:2:0 JPEG with optional DRI=2, optional DC tables td=2/3, and optional bad RST marker.
+  (def- mk-prog420-dri-jpeg ((dri i64) (td-hi bool) (bad-rst bool)) -> str
+    (let* ((dqt (cat (unhex "ffdb004300") (rep-s (unhex "08") 64)))
+           (sof (cat (unhex "ffc2001108") (u16be-s 32) (u16be-s 32) (unhex "03012200021100031100")))
+           (td0 (if td-hi 2 0)) (td1 (if td-hi 3 0))
+           (dht-dc0 (cat (unhex "ffc40014") (bytes-byte td0) (unhex "0100000000000000000000000000000000")))
+           (dht-dc1 (if td-hi (cat (unhex "ffc40014") (bytes-byte td1) (unhex "0100000000000000000000000000000000")) ""))
+           (dht-ac (unhex "ffc40014100100000000000000000000000000000000"))
+           (dri-seg (if (fx> dri 0) (cat (unhex "ffdd0004") (u16be-s dri)) ""))
+           (sos-dc (cat (unhex "ffda000c0301") (bytes-byte (fxshl td0 4)) (unhex "02") (bytes-byte (fxshl td1 4))
+                        (unhex "03") (bytes-byte (fxshl td1 4)) (unhex "000000")))
+           ;; 2x2 MCUs = 4 MCUs; 6 blocks/MCU * 1 bit ('0') = 6 bits/MCU -> 2 MCUs = 12 bits (2 bytes 0x00, pad 1s -> 0x00 0x0F).
+           (dc-body (if (fx> dri 0) (cat (unhex "000f") (unhex "ffd0") (unhex "000f")) (unhex "000000")))
+           ;; AC scan on Y (16 blocks, 1-bit EOB='0'): with dri=2 => 8 intervals of 2 bits (1 byte 0x3F each) separated by RST0..RST6!
+           (sos-y (unhex "ffda0008010100013f00"))
+           (y-ac (if (fx> dri 0)
+                   (cat (unhex "3fffd03fffd13fffd23f") (if bad-rst (unhex "ffd7") (unhex "ffd3"))
+                        (unhex "3fffd43fffd53fffd63f"))
+                   (unhex "0000")))
+           (sos-cb (unhex "ffda0008010200013f00"))
+           (sos-cr (unhex "ffda0008010300013f00"))
+           (c-ac (if (fx> dri 0) (unhex "3fffd03f") (unhex "0f"))))
+      (cat (unhex "ffd8") dqt sof dht-dc0 dht-dc1 dht-ac dri-seg sos-dc dc-body sos-y y-ac sos-cb c-ac sos-cr c-ac (unhex "ffd9"))))
+
+  ;; Regressions for swing375: DC-ramp i32 overflow seal, row-aligned baseline 4:2:0 DRI, progressive DRI+td2/3+1/8 bad-RST.
+  (def test-swing375-arm64-media-regressions () -> bool
+    (let* ((lim (img/image-default-limits))
+           (sh (lambda ((im img/Image)) -> str
+                 (let ((bv (img/image-bytes im)))
+                   (hex32-loop (sha256 (bytes-from-tvec bv 0 (u8-vec-len bv))) 0 (strbuf-new 64)))))
+           ;; 1. DC-ramp overflow seal across 4:2:2 (640x480=2400 MCUs), 4:1:1 (1200 MCUs), 4:4:0 (2400 MCUs) at 1/2, 1/4, 1/8.
+           (r422 (mk-dc-ramp-jpeg 33 2 2400))
+           (r411 (mk-dc-ramp-jpeg 65 4 1200))
+           (r440 (mk-dc-ramp-jpeg 18 2 2400))
+           (ramp-ok
+             (and (match (jth/jpeg-decode-scaled r422 2 lim) ((res/Ok im) (fx= (img/image-width im) 320)) ((res/Err _) nil))
+                  (match (jth/jpeg-decode-scaled r422 4 lim) ((res/Ok im) (fx= (img/image-width im) 160)) ((res/Err _) nil))
+                  (match (jth/jpeg-decode-scaled r422 8 lim) ((res/Ok im) (fx= (img/image-width im) 80)) ((res/Err _) nil))
+                  (match (jth/jpeg-decode-scaled r411 2 lim) ((res/Ok im) (fx= (img/image-width im) 320)) ((res/Err _) nil))
+                  (match (jth/jpeg-decode-scaled r411 4 lim) ((res/Ok im) (fx= (img/image-width im) 160)) ((res/Err _) nil))
+                  (match (jth/jpeg-decode-scaled r440 2 lim) ((res/Ok im) (fx= (img/image-width im) 320)) ((res/Err _) nil))
+                  (match (jth/jpeg-decode-scaled r440 4 lim) ((res/Ok im) (fx= (img/image-width im) 160)) ((res/Err _) nil))))
+           ;; 2. Baseline 4:2:0 row-aligned DRI=4 matches DRI=0 bit-for-bit.
+           (b0 (ok-img (jpeg/jpeg-decode-image (mk-base420-dri-jpeg 0)) "b420 dri0"))
+           (b4 (ok-img (jpeg/jpeg-decode-image (mk-base420-dri-jpeg 4)) "b420 dri4"))
+           (base-dri-ok (equal (funcall sh b0) (funcall sh b4)))
+           ;; 3. Progressive 4:2:0 DRI=2 + td=2/3 matches DRI=0 at 1/1, 1/2, 1/4, 1/8; misplaced RST fails closed at ALL scales.
+           (p0 (mk-prog420-dri-jpeg 0 nil nil))
+           (p2 (mk-prog420-dri-jpeg 2 t nil))
+           (pbad (mk-prog420-dri-jpeg 2 nil t))
+           (prog-dri-ok
+             (and (equal (funcall sh (ok-img (jpeg/jpeg-decode-image p0) "p0"))
+                         (funcall sh (ok-img (jpeg/jpeg-decode-image p2) "p2")))
+                  (equal (funcall sh (ok-img (jth/jpeg-decode-scaled p0 2 lim) "p0 s2"))
+                         (funcall sh (ok-img (jth/jpeg-decode-scaled p2 2 lim) "p2 s2")))
+                  (equal (funcall sh (ok-img (jth/jpeg-decode-scaled p0 4 lim) "p0 s4"))
+                         (funcall sh (ok-img (jth/jpeg-decode-scaled p2 4 lim) "p2 s4")))
+                  (equal (funcall sh (ok-img (jth/jpeg-decode-scaled p0 8 lim) "p0 s8"))
+                         (funcall sh (ok-img (jth/jpeg-decode-scaled p2 8 lim) "p2 s8")))
+                  (match (jpeg/jpeg-decode-image pbad) ((res/Err _) t) ((res/Ok _) nil))
+                  (match (jth/jpeg-decode-scaled pbad 2 lim) ((res/Err _) t) ((res/Ok _) nil))
+                  (match (jth/jpeg-decode-scaled pbad 4 lim) ((res/Err _) t) ((res/Ok _) nil))
+                  (match (jth/jpeg-decode-scaled pbad 8 lim) ((res/Err _) t) ((res/Ok _) nil)))))
+      (and ramp-ok base-dri-ok prog-dri-ok))))
