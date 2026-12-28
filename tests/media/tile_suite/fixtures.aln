@@ -1,0 +1,159 @@
+;;; Shared fixtures and oracles for the media tile suite: byte builders, the full-frame region oracle, and synthetic JPEG entropy.
+
+(module tile_suite.fixtures
+  (export u16be u24le jpg-seg verify-roi-vs-image tiny-dht-payload flat-dqt build-custom-jpeg
+          make-sharp-boundary-entropy)
+  (import image :as img)
+  (import media_frame :as mf)
+  (import media_image :as mimg)
+  (import media_tile :as mt)
+  (import tile.helpers :only (check repeat-byte unwrap-ok))
+
+  ;; Big-endian 16-bit string.
+  (def u16be ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+
+  ;; Little-endian 24-bit string.
+  (def u24le ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+                        (bytes-byte (fxand (fxshr v 16) 255)))))
+
+  ;; Builds a JPEG marker segment FF mk + length + payload.
+  (def jpg-seg ((mk i64) (payload str)) -> str
+    (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ (len payload) 2)) payload))
+
+  ;; Copies ROI rows 0..rh-1 from full frame buffer buf into dst.
+  (def- oracle-slice-rows ((buf u8-vec) (rs i64) (bpp i64) (rx i64) (ry i64) (rw i64) (rh i64)
+                           (y i64) (d !u8-vec)) -> u8-vec
+    (if (fx>= y rh)
+      d
+      (let ((soff (fx+ (fx* (fx+ ry y) rs) (fx* rx bpp)))
+            (doff (fx* y (fx* rw bpp))))
+        (oracle-slice-rows buf rs bpp rx ry rw rh (fx+ y 1) (u8-vec-copy d doff buf soff (fx* rw bpp))))))
+
+  ;; Chunk-aware ROI slice from full-frame img/Image converted to mf/Frame (oracle for bit-exactness).
+  (def- oracle-slice-image ((im img/Image) (rx i64) (ry i64) (rw i64) (rh i64)) -> mf/Frame (!io)
+    (let* ((full-fr (unwrap-ok (mimg/image-to-frame im (mf/frame-default-limits)) "oracle image-to-frame"))
+           (pl (mf/frame-plane full-fr 0))
+           (buf (mf/frame-buffer full-fr 0))
+           (bpp (mf/plane-pixel-stride pl))
+           (rs (mf/plane-row-stride pl))
+           (out-nb (fx* (fx* rw rh) bpp))
+           (dst (oracle-slice-rows buf rs bpp rx ry rw rh 0 (u8-vec-make out-nb 0))))
+      (unwrap-ok (mf/frame-make-packed rw rh (mf/frame-format full-fr) dst
+                                       (mf/frame-limits rw rh (fx* rw rh) out-nb))
+                 "oracle frame-make-packed")))
+
+  ;; Verifies media-decode-region matches full-frame oracle byte-for-byte.
+  (def verify-roi-vs-image ((data str) (im img/Image) (rx i64) (ry i64) (rw i64) (rh i64)
+                             (lim mt/TileLimits) (label str)) -> i64 (!io)
+    (let ((got (unwrap-ok (mt/media-decode-region data rx ry rw rh lim) (cat label " region")))
+          (want (oracle-slice-image im rx ry rw rh)))
+      (check (mf/frame-equal? got want) (cat label " pixel mismatch"))))
+
+  ;; Synthetic JPEG fixtures
+
+  ;; Minimal 1-bit Huffman table: code 0 (len 1) -> sym 0, code 10 (len 2) -> sym 1, code 110 (len 3) -> sym 2.
+  (def tiny-dht-payload ((tc i64) (th i64)) -> str
+    (cat (bytes-byte (fxor (fxshl tc 4) th))
+         (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (repeat-byte 0 13)
+         (bytes-byte 0) (bytes-byte 1) (bytes-byte 2)))
+
+  ;; Builds a 64-entry all-16 DQT payload for table id tq.
+  (def flat-dqt ((tq i64) (qval i64)) -> str
+    (cat (bytes-byte tq) (repeat-byte qval 64)))
+
+  ;; Serializes SOF component descriptors into a flat string.
+  (def- enc-sof-comps ((cs (list (vec i64))) (acc (list str))) -> str
+    (if (null cs)
+      (bytes-concat (reverse acc))
+      (let ((c (car cs)))
+        (enc-sof-comps (cdr cs)
+                       (cons (cat (bytes-byte (vec-ref c 0))
+                                  (bytes-byte (fxor (fxshl (vec-ref c 1) 4) (vec-ref c 2)))
+                                  (bytes-byte (vec-ref c 3)))
+                             acc)))))
+
+  ;; Serializes SOS component selectors (table 0/0) into a flat string.
+  (def- enc-sos-comps ((cs (list (vec i64))) (acc (list str))) -> str
+    (if (null cs)
+      (bytes-concat (reverse acc))
+      (enc-sos-comps (cdr cs) (cons (cat (bytes-byte (vec-ref (car cs) 0)) (bytes-byte 0)) acc))))
+
+  ;; Builds a complete minimal JPEG with custom SOF marker, comps ((id h v qt)...), DRI, Adobe APP14, and entropy bytes.
+  (def build-custom-jpeg ((sof-mk i64) (w i64) (h i64) (comps (list (vec i64)))
+                           (dri i64) (dht-before-sof bool) (adobe-tf i64) (entropy str)
+                           (trailing str)) -> str
+    (let* ((dqt (jpg-seg 219 (flat-dqt 0 8)))
+           (dht (jpg-seg 196 (cat (tiny-dht-payload 0 0) (tiny-dht-payload 1 0))))
+           (nf (length comps))
+           (sof-comps (enc-sof-comps comps nil))
+           (sof (jpg-seg sof-mk (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-byte nf) sof-comps)))
+           (dri-seg (if (fx> dri 0) (jpg-seg 221 (u16be dri)) ""))
+           (app14 (if (fx>= adobe-tf 0)
+                    (jpg-seg 238 (cat "Adobe" (u16be 100) (u16be 0) (u16be 0) (bytes-byte adobe-tf)))
+                    ""))
+           (sos-comps (enc-sos-comps comps nil))
+           (sos (jpg-seg 218 (cat (bytes-byte nf) sos-comps (bytes-byte 0) (bytes-byte 63) (bytes-byte 0)))))
+      (cat (bytes-byte 255) (bytes-byte 216)
+           app14 dqt
+           (if dht-before-sof (cat dht sof) (cat sof dht))
+           dri-seg sos entropy trailing)))
+
+  ;; Tail-recursive bit packer for stuffed JPEG entropy bytes.
+  (def- pack-jpeg-bits-go ((bs (list i64)) (cur i64) (cnt i64) (sb !strbuf)) -> str
+    (if (null bs)
+      (if (fx> cnt 0)
+        (let* ((b (fxor (fxshl cur (fx- 8 cnt)) (fx- (fxshl 1 (fx- 8 cnt)) 1)))
+               ((sb1 !strbuf) (strbuf-push-byte! sb b))
+               ((sb2 !strbuf) (if (fx= b 255) (strbuf-push-byte! sb1 0) sb1)))
+          (strbuf-to-str sb2))
+        (strbuf-to-str sb))
+      (let ((cur1 (fxor (fxshl cur 1) (car bs))) (cnt1 (fx+ cnt 1)))
+        (if (fx= cnt1 8)
+          (let* (((sb1 !strbuf) (strbuf-push-byte! sb cur1))
+                 ((sb2 !strbuf) (if (fx= cur1 255) (strbuf-push-byte! sb1 0) sb1)))
+            (pack-jpeg-bits-go (cdr bs) 0 0 sb2))
+          (pack-jpeg-bits-go (cdr bs) cur1 cnt1 sb)))))
+
+  ;; Encodes a sequence of bits (MSB-first) into stuffed JPEG entropy bytes (padding trailing bits with 1s).
+  (def- pack-jpeg-bits ((bits (list i64))) -> str
+    (pack-jpeg-bits-go bits 0 0 (strbuf-new 256)))
+
+  ;; Emits bits for a DC-only block with diff in {-3, -2, -1, 0, 1, 2, 3} under tiny-dht-payload.
+  (def- dc-only-bits ((diff i64)) -> (list i64)
+    (cond
+      ((fx= diff 0) (list 0 0))
+      ((fx= diff 1) (list 1 0 1 0))
+      ((fx= diff -1) (list 1 0 0 0))
+      ((fx= diff 2) (list 1 1 0 1 0 0))
+      ((fx= diff 3) (list 1 1 0 1 1 0))
+      ((fx= diff -2) (list 1 1 0 0 1 0))
+      (t (list 1 1 0 0 0 0))))
+
+  ;; Appends blks-per-mcu DC-only blocks to reversed bit list acc (first block gets diff, rest 0).
+  (def- append-mcu-bits ((b i64) (blks i64) (diff i64) (acc (list i64))) -> (list i64)
+    (if (fx>= b blks)
+      acc
+      (append-mcu-bits (fx+ b 1) blks diff (append (reverse (dc-only-bits (if (fx= b 0) diff 0))) acc))))
+
+  ;; Tail-recursive entropy builder for sharp MCU-row-0 vs MCU-row-1 boundary test.
+  (def- sharp-ent-go ((m i64) (tot i64) (mcu-cols i64) (blks i64) (dri i64) (rleft i64) (ridx i64)
+                      (bits (list i64)) (segs (list str))) -> str
+    (if (fx>= m tot)
+      (bytes-concat (reverse (cons (pack-jpeg-bits (reverse bits)) segs)))
+      (let* ((my (fx/ m mcu-cols))
+             (mx (fxmod m mcu-cols))
+             (diff (cond ((and (fx= my 0) (fx= mx 0)) 3)
+                         ((and (fx= my 1) (fx= mx 0)) -3)
+                         (t 0)))
+             (mbits (append-mcu-bits 0 blks diff bits))
+             (nm (fx+ m 1)))
+        (if (and (fx> dri 0) (fx= rleft 1) (fx< nm tot))
+          (let ((chunk (cat (pack-jpeg-bits (reverse mbits)) (bytes-byte 255) (bytes-byte (fx+ 208 (fxand ridx 7))))))
+            (sharp-ent-go nm tot mcu-cols blks dri dri (fxand (fx+ ridx 1) 7) nil (cons chunk segs)))
+          (sharp-ent-go nm tot mcu-cols blks dri (if (fx> dri 0) (fx- rleft 1) 0) ridx mbits segs)))))
+
+  ;; Generates entropy bytes for a custom JPEG where MCU row 0 has DC +3 and MCU row 1 has DC -3 (sharp boundary!).
+  (def make-sharp-boundary-entropy ((mcu-cols i64) (mcu-rows i64) (blks-per-mcu i64) (dri i64)) -> str
+    (sharp-ent-go 0 (fx* mcu-cols mcu-rows) mcu-cols blks-per-mcu dri dri 0 nil nil)))

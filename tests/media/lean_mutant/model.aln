@@ -1,0 +1,177 @@
+;;; Suite, case, context, and evidence records, plus the pure validation of suites and proof scripts for the Lean mutant harness.
+
+(module lean_mutant.model
+  (export Case make-Case Case-id Case-file Case-thm Case-def-name Case-needle Case-repl Case-helpers Case-witness
+          Control make-Control Control-edit Control-preserve Slot make-Slot Suite make-Suite Suite-tag Suite-dir
+          Suite-ext-mod Suite-proof-mod Suite-contract Suite-extract-flag Suite-prefix Suite-modules Suite-mutants
+          Suite-slots Suite-cases Suite-control Ctx make-Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-lean Ctx-jobs
+          Ctx-sources Ctx-ext Ctx-proof Ctx-spans Ctx-contract Ctx-sigs Evidence make-Evidence Evidence-stale
+          Evidence-regen Evidence-olean Evidence-proof Evidence-refute Evidence-old-def Evidence-new-def
+          Evidence-drift JobResult Results each keep-if join-path lean-dir ext-rel proof-rel out-of control-case
+          all-cases first-text brief dirty? slot-keys slot-files mentions script-error source-of effect-error
+          extract-error suite-error)
+  (import str :as s)
+  (import verify_mutants :as vm)
+
+  ;; One production edit: the generated definition it must change, private lemmas of the target proof in which the
+  ;; failure may surface, and a tactic script closing `False` from `h : TargetClaim`.
+  (struct Case (id str) (file str) (thm str) (def-name str) (needle str) (repl str) (helpers (list str)) (witness str))
+  ;; Behavior-preserving edit plus a proof that the frozen claim still holds on its extraction.
+  (struct Control (edit Case) (preserve str))
+  ;; Reviewed coverage: one extracted production module and the generated definitions its mutants must change.
+  (struct Slot (file str) (defs (list str)))
+  ;; Frozen Lean files, extraction flag, claim binder prefix and reviewed case set of one package.
+  (struct Suite (tag str) (dir str) (ext-mod str) (proof-mod str) (contract str) (extract-flag str) (prefix str)
+                (modules i64) (mutants i64) (slots (list Slot)) (cases (list Case)) (control Control))
+  ;; Resolved tools and frozen inputs shared by every stage.
+  (struct Ctx (suite Suite) (root str) (tmp str) (lean str) (jobs i64) (sources (list (pair str str))) (ext str)
+              (proof (list str)) (spans (map str vm/ThmSpan)) (contract (list str)) (sigs (map str str)))
+  ;; Everything a verdict depends on, so classification stays pure and self-checkable.
+  (struct Evidence (stale JobResult) (regen JobResult) (olean JobResult) (proof JobResult) (refute JobResult)
+                   (old-def str) (new-def str) (drift (list str)))
+
+  ;; `sh/run-parallel` result: id, exit status, stdout, stderr, milliseconds.
+  (type JobResult (tuple str i64 str str i64))
+  (type Results (map str JobResult))
+
+  ;; ---- Pure helpers ----
+
+  ;; Apply f to every element, in order.
+  (def (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b) (each-loop f xs nil))
+  (def- (each-loop a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+    (if (null xs) (reverse acc) (each-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+  ;; Elements satisfying f, in order.
+  (def (keep-if a) ((f (fn (a) bool)) (xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) (reverse acc) (keep-if f (cdr xs) (if (funcall f (car xs)) (cons (car xs) acc) acc))))
+
+  (def join-path ((parts (list str))) -> str (string-join parts "/"))
+  (def lean-dir ((su Suite)) -> str (cat "bench/verify/" (Suite-dir su)))
+  (def ext-rel ((su Suite)) -> str (cat (lean-dir su) "/" (Suite-ext-mod su) ".lean"))
+  (def proof-rel ((su Suite)) -> str (cat (lean-dir su) "/" (Suite-proof-mod su) ".lean"))
+  (def out-of ((r JobResult)) -> str (cat (at r 2) "\n" (at r 3)))
+  (def control-case ((su Suite)) -> Case (Control-edit (Suite-control su)))
+  (def all-cases ((su Suite)) -> (list Case) (append (Suite-cases su) (list (control-case su))))
+
+  ;; First nonempty diagnostic, or "".
+  (def first-text ((xs (list str))) -> str
+    (cond ((null xs) "") ((equal (car xs) "") (first-text (cdr xs))) (t (car xs))))
+
+  ;; Start of child output, enough to diagnose a failure without flooding the report.
+  (def brief ((r JobResult)) -> str
+    (cat "exit " (str (at r 1)) ": " (s/trunc (s/trim (out-of r)) 600 "...")))
+
+  ;; True iff Lean output carries a warning or any sorry marker.
+  (def dirty? ((out str)) -> bool
+    (or (s/contains out ": warning:") (s/contains out "sorry")))
+
+  ;; First string that occurs twice, or "".
+  (def- first-dup ((xs (list str)) (seen (map str bool))) -> str
+    (cond ((null xs) "") ((has seen (car xs)) (car xs)) (t (first-dup (cdr xs) (put seen (car xs) t)))))
+
+  ;; Members of xs missing from ys.
+  (def- missing-from ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc))
+          ((member (car xs) ys) (missing-from (cdr xs) ys acc))
+          (t (missing-from (cdr xs) ys (cons (car xs) acc)))))
+
+  ;; `file:definition` keys of the reviewed inventory.
+  (def slot-keys ((slots (list Slot))) -> (list str)
+    (if (null slots) nil
+      (append (each (lambda ((d str)) (cat (Slot-file (car slots)) ":" d)) (Slot-defs (car slots))) (slot-keys (cdr slots)))))
+
+  (def- case-key ((c Case)) -> str (cat (Case-file c) ":" (Case-def-name c)))
+  (def- case-ids ((cs (list Case))) -> (list str) (each (lambda ((c Case)) (Case-id c)) cs))
+  (def slot-files ((su Suite)) -> (list str) (each (lambda ((sl Slot)) (Slot-file sl)) (Suite-slots su)))
+
+  ;; True iff c is an ASCII letter, digit, underscore or prime.
+  (def- word-byte? ((c i64)) -> bool
+    (or (fx= c 95) (fx= c 39) (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; Words of txt that are keys of `known`.
+  (def (mentions a) ((txt str) (i i64) (start i64) (known (map str a)) (acc (list str))) -> (list str)
+    (let* ((n (len txt)) (word (and (fx< i n) (word-byte? (byte txt i)))))
+      (cond (word (mentions txt (fx+ i 1) (if (fx< start 0) i start) known acc))
+            (t (let* ((w (if (fx< start 0) "" (sub txt start i))) (acc2 (if (has known w) (cons w acc) acc)))
+                 (if (fx>= i n) acc2 (mentions txt (fx+ i 1) -1 known acc2)))))))
+
+  ;; Words a proof script may not use: commands, options, metaprograms and proofs the kernel does not check.
+  (def- banned-words () -> (map str bool)
+    (list->set (s/split-ws (cat
+      "macro macro_rules syntax notation infix infixl infixr prefix postfix elab elab_rules declare_syntax_cat axiom opaque theorem "
+      "lemma example def abbrev instance inductive coinductive structure class mutual namespace section end open export import variable "
+      "universe attribute set_option initialize builtin_initialize local scoped private protected public meta unsafe partial noncomputable "
+      "deriving run_cmd run_tac run_elab run_meta by_elab eval native native_decide skipKernelTC sorry sorryAx admit ofReduceBool "
+      "ofReduceNat trustCompiler")) (make-map)))
+  (def- list->set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (list->set (cdr xs) (put acc (car xs) t))))
+
+  ;; Structural fault in proof script w, or "". A script is printable ASCII with indented continuation lines, nested brackets
+  ;; and no literal, quotation, comment, attribute or # command. `open` holds the closing brackets still due.
+  (def- shape-fault ((w str) (i i64) (open (list i64))) -> str
+    (if (fx>= i (len w)) (if (null open) "" "unbalanced brackets")
+      (let ((c (byte w i)) (d (if (fx< (fx+ i 1) (len w)) (byte w (fx+ i 1)) 0)))
+        (cond ((fx= c 10) (if (fx= d 32) (shape-fault w (fx+ i 1) open) "unindented line"))
+              ((or (fx< c 32) (fx> c 126)) "byte outside printable ASCII")
+              ((or (fx= c 34) (fx= c 35) (fx= c 39) (fx= c 96)) "literal, quotation or # command")
+              ((or (and (fx= c 45) (fx= d 45)) (and (fx= c 47) (fx= d 45)) (and (fx= c 64) (fx= d 91))) "comment or attribute")
+              ((fx= c 40) (shape-fault w (fx+ i 1) (cons 41 open)))
+              ((or (fx= c 91) (fx= c 123)) (shape-fault w (fx+ i 1) (cons (fx+ c 2) open)))
+              ((or (fx= c 41) (fx= c 93) (fx= c 125))
+               (if (and (pairp open) (fx= (car open) c)) (shape-fault w (fx+ i 1) (cdr open)) "unbalanced brackets"))
+              (t (shape-fault w (fx+ i 1) open))))))
+
+  ;; Reason proof script w is not a plain tactic block, or "".
+  (def script-error ((w str)) -> str
+    (let ((fault (shape-fault w 0 nil)) (bad (mentions w 0 -1 (banned-words) nil)))
+      (cond ((equal (s/trim w) "") "empty script") ((not (equal fault "")) fault) ((pairp bad) (cat "forbidden word " (car bad))) (t ""))))
+
+  ;; First case whose proof script is refused, or "".
+  (def- scripts-error ((cs (list Case))) -> str
+    (if (null cs) ""
+      (let ((why (script-error (Case-witness (car cs)))))
+        (if (equal why "") (scripts-error (cdr cs)) (cat "[INVALID] " (Case-id (car cs)) ": proof script refused: " why)))))
+
+  ;; Text of source `file`, or "".
+  (def source-of ((srcs (list (pair str str))) (file str)) -> str
+    (cond ((null srcs) "") ((equal (car (car srcs)) file) (cdr (car srcs))) (t (source-of (cdr srcs) file))))
+
+  ;; Two cases that write the same production file are one mutation, however their edits are spelled. `seen` maps each
+  ;; edited file to the case that wrote it. Returns "" or a diagnostic. Edits that differ only in blanks or comments pass
+  ;; here and are caught by `extract-error` once they are extracted.
+  (def effect-error ((cs (list Case)) (srcs (list (pair str str))) (seen (map str str))) -> str
+    (if (null cs) ""
+      (let ((c (car cs)))
+        (bind ((ok bool) (text str)) (vm/replace-unique (source-of srcs (Case-file c)) (Case-needle c) (Case-repl c))
+          (let ((key (cat (Case-file c) "\n" text)))
+            (cond ((not ok) (cat (Case-id c) ": edit is not unique in " (Case-file c)))
+                  ((has seen key) (cat "duplicate effective mutation: " (get seen key) " and " (Case-id c) " write the same " (Case-file c)))
+                  (t (effect-error (cdr cs) srcs (put seen key (Case-id c))))))))))
+
+  ;; Two cases that extract the same Lean file are one mutation, even when their sources differ. `exts` pairs each case id
+  ;; with its extraction; `seen` maps each extraction to its first owner. Returns "" or a diagnostic naming both and `rel`.
+  (def extract-error ((exts (list (pair str str))) (rel str) (seen (map str str))) -> str
+    (if (null exts) ""
+      (let ((id (car (car exts))) (text (cdr (car exts))))
+        (if (has seen text) (cat "duplicate extracted mutation: " (get seen text) " and " id " extract the same " rel)
+          (extract-error (cdr exts) rel (put seen text id))))))
+
+  ;; Reject an empty suite, duplicate identifiers or mutations, refused scripts, and any difference from the reviewed inventory.
+  (def suite-error ((su Suite) (srcs (list (pair str str)))) -> str
+    (let* ((cs (Suite-cases su)) (keys (slot-keys (Suite-slots su))) (probed (each case-key cs))
+           (dup-id (first-dup (cons (Case-id (control-case su)) (case-ids cs)) (make-map)))
+           (ctl-bad (script-error (Control-preserve (Suite-control su))))
+           (bad (first-text (list (scripts-error (all-cases su)) (effect-error (all-cases su) srcs (make-map)))))
+           (dup-slot (first-dup (append (slot-files su) keys) (make-map)))
+           (unprobed (missing-from keys probed nil)) (unlisted (missing-from probed keys nil)))
+      (cond ((null cs) "the suite has no mutants")
+            ((not (equal dup-id "")) (cat "duplicate mutant id: " dup-id))
+            ((not (equal ctl-bad "")) (cat "control proof script refused: " ctl-bad))
+            ((not (equal bad "")) bad)
+            ((not (equal dup-slot "")) (cat "duplicate inventory entry: " dup-slot))
+            ((not (null unprobed)) (cat "inventory definitions without a mutant: " (string-join unprobed ", ")))
+            ((not (null unlisted)) (cat "mutants outside the reviewed inventory: " (string-join unlisted ", ")))
+            ((pairp (keep-if (lambda ((sl Slot)) (null (Slot-defs sl))) (Suite-slots su) nil)) "a module has no probed definition")
+            ((not (fx= (len (Suite-slots su)) (Suite-modules su))) "module count differs from the reviewed count")
+            ((not (fx= (len cs) (Suite-mutants su))) "mutant count differs from the reviewed count")
+            (t "")))))

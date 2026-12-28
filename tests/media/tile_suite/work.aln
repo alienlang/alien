@@ -1,0 +1,202 @@
+;;; Large crops, scratch limits, adversarial work budgets, and tail validation for the media tile suite.
+
+(module tile_suite.work
+  (export test-48mp-and-scratch-caps test-adversarial-work test-validate-tail)
+  (import deflate :as defl)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import tile.helpers :only (adler32-zeros check check-err empty-dyn-block-bits err-text least-work make-raw-png
+                              pack-lsb-bits png-chunk repeat-bits repeat-byte repeat-str u16le u32be unwrap-ok
+                              work-lim))
+  (import tile_suite.fixtures :only (u16be jpg-seg tiny-dht-payload flat-dqt build-custom-jpeg
+                              make-sharp-boundary-entropy))
+
+  ;; Large crops and scratch limits
+
+  ;; Flushes remaining bits in fixed-Huffman zero-zlib stream and appends Adler-32.
+  (def- zero-zlib-flush ((n i64) (b i64) (c i64) (sb !strbuf)) -> str
+    (if (fx<= c 0)
+      (cat (strbuf-to-str sb) (u32be (adler32-zeros n)))
+      (zero-zlib-flush n (fxshr b 8) (fx- c 8) (strbuf-push-byte! sb (fxand b 255)))))
+
+  ;; Drains full bytes from (b, c) into sb and continues zero-zlib-go.
+  (def- zero-zlib-drain ((n i64) (rem i64) (b i64) (c i64) (sb !strbuf)) -> str
+    (if (fx< c 8)
+      (zero-zlib-go n rem b c sb)
+      (zero-zlib-drain n rem (fxshr b 8) (fx- c 8) (strbuf-push-byte! sb (fxand b 255)))))
+
+  ;; Emits fixed-Huffman distance-1 len-258 matches / literal-0 bytes for rem remaining zeros.
+  (def- zero-zlib-go ((n i64) (rem i64) (b i64) (c i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= rem 0) (zero-zlib-flush n b (fx+ c 7) sb))
+      ((fx>= rem 258) (zero-zlib-drain n (fx- rem 258) (fxor b (fxshl 163 c)) (fx+ c 13) sb))
+      (t (zero-zlib-drain n (fx- rem 1) (fxor b (fxshl 12 c)) (fx+ c 8) sb))))
+
+  ;; Emits a minimal valid fixed-Huffman zlib stream decompressing to n zero bytes (uses distance-1 len-258 matches).
+  (def- make-zero-zlib ((n i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 65536))
+           ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb0 120) 156)))
+      (zero-zlib-go n (fx- n 1) (fxor 3 (fxshl 12 3)) 11 sb1)))
+
+  ;; Prepends k copies of chunk s onto acc.
+  (def- prepend-n ((s str) (k i64) (acc (list str))) -> (list str)
+    (if (fx<= k 0) acc (prepend-n s (fx- k 1) (cons s acc))))
+
+  ;; Tests 48MP (8000x6000) 512x512 crop for BOTH Baseline JPEG and PNG under 16 MiB scratch + near-cap/1-under + 16,384 IDATs.
+  (def test-48mp-and-scratch-caps () -> i64 (!io)
+    (let ((lim16 (mt/tile-default-limits)))
+      ;; 1. 48MP (8000x6000) Baseline 4:2:0 JPEG: 500x375 = 187,500 MCUs, 6 blocks/MCU, 12 zero bits/MCU = 281,250 B!
+      (let* ((ent48 (repeat-byte 0 281250))
+             (jpg48 (build-custom-jpeg 192 8000 6000 (list (vec 1 2 2 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                       0 nil -1 ent48 (cat (bytes-byte 255) (bytes-byte 217))))
+             (fr (unwrap-ok (mt/media-decode-region jpg48 3744 2744 512 512 lim16) "48MP JPEG 512x512"))
+             (exact-cap (mt/tile-jpeg-scratch-bytes 8000 2))
+             (lim-exact (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 exact-cap 536870912 nil))
+             (lim-under (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (fx- exact-cap 1) 536870912 nil)))
+        (check (and (fx= (mf/frame-width fr) 512) (fx= (mf/frame-height fr) 512)
+                    (eq (mf/frame-format fr) 'rgb8)) "48MP JPEG dims/fmt")
+        (check (fx<= exact-cap 16777216) "48MP JPEG scratch <= 16 MiB")
+        (unwrap-ok (mt/media-decode-region jpg48 3744 2744 512 512 lim-exact) "48MP JPEG exact cap")
+        (check-err (mt/media-decode-region jpg48 3744 2744 512 512 lim-under) "48MP JPEG 1-under cap"))
+      ;; 2. 48MP (8000x6000) Gray8 PNG: 6000 * 8001 = 48,006,000 filtered zero bytes!
+      (let* ((z48 (make-zero-zlib 48006000))
+             (png48 (make-raw-png 8000 6000 8 0 0 (list (png-chunk "IDAT" z48))))
+             (fr (unwrap-ok (mt/media-decode-region png48 3744 2744 512 512 lim16) "48MP PNG 512x512"))
+             (exact-cap (mt/tile-png-scratch-bytes 8000 1 1))
+             (lim-exact (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 exact-cap 536870912 nil))
+             (lim-under (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (fx- exact-cap 1) 536870912 nil)))
+        (check (and (fx= (mf/frame-width fr) 512) (fx= (mf/frame-height fr) 512)
+                    (eq (mf/frame-format fr) 'gray8)) "48MP PNG dims/fmt")
+        (check (fx= (u8-vec-ref (mf/frame-buffer fr 0) 0) 0) "48MP PNG pixel 0")
+        (check (fx<= exact-cap 16777216) "48MP PNG scratch <= 16 MiB")
+        (unwrap-ok (mt/media-decode-region png48 3744 2744 512 512 lim-exact) "48MP PNG exact cap")
+        (check-err (mt/media-decode-region png48 3744 2744 512 512 lim-under) "48MP PNG 1-under cap"))
+      ;; 3. 16,384-span fragmented IDAT near-cap acceptance, 1-under refusal, and 16,385-span refusal
+      (let* ((z1 (defl/zlib-compress-level (cat (bytes-byte 0) (bytes-byte 42)) 1))
+             (empty-idat (png-chunk "IDAT" ""))
+             (idats-16384 (cons (png-chunk "IDAT" z1) (prepend-n empty-idat 16383 nil)))
+             (p-16384 (make-raw-png 1 1 8 0 0 idats-16384))
+             (p-16385 (make-raw-png 1 1 8 0 0 (cons empty-idat idats-16384)))
+             (sc-cap (mt/tile-png-scratch-bytes 1 1 16384))
+             (lim-ok (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 sc-cap 536870912 nil))
+             (lim-bad (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 (fx- sc-cap 1) 536870912 nil)))
+        (unwrap-ok (mt/media-decode-region p-16384 0 0 1 1 lim-ok) "16384 IDAT exact cap")
+        (check-err (mt/media-decode-region p-16384 0 0 1 1 lim-bad) "16384 IDAT 1-under cap")
+        (check-err (mt/media-decode-region p-16385 0 0 1 1 lim16) "16385 IDAT rejected")))
+    0)
+
+  ;; Adversarial work budgets and tail validation
+
+  ;; Builds a valid 1x1 Gray8 PNG whose zlib stream starts with k empty dynamic DEFLATE blocks.
+  (def- make-empty-dyn-png ((k i64)) -> str
+    (let* ((dyn-bits (repeat-bits (empty-dyn-block-bits) k nil))
+           ;; Final fixed block emitting 2 zero bytes (0x00 filter, 0x00 pixel) + EOB
+           (fin-bits (list 1 1 0                          ;; bfinal=1, btype=01
+                           0 0 1 1 0 0 0 0                ;; lit 0 (rev of 0x30 = 0x0C: 0,0,1,1,0,0,0,0)
+                           0 0 1 1 0 0 0 0                ;; lit 0
+                           0 0 0 0 0 0 0))                ;; EOB
+           (body (pack-lsb-bits (append dyn-bits fin-bits) 0 0 (strbuf-new 1024)))
+           (z (cat (bytes-byte 120) (bytes-byte 156) body (u32be (adler32-zeros 2)))))
+      (make-raw-png 1 1 8 0 0 (list (png-chunk "IDAT" z)))))
+
+  ;; Tests JPEG DHT-flood, header 0xFF-fill flood, in-scan 0xFF-fill-before-RSTm, PNG empty-block & wide-row work refusals.
+  (def test-adversarial-work () -> i64 (!io)
+    ;; 1. JPEG DHT-flood (> 64 DHT tables)
+    (let* ((dqt (jpg-seg 219 (flat-dqt 0 8)))
+           (one-dht (jpg-seg 196 (tiny-dht-payload 0 0)))
+           (dhts-65 (repeat-str one-dht 65))
+           (sof (jpg-seg 192 (cat (bytes-byte 8) (u16be 8) (u16be 8) (bytes-byte 1) (bytes-byte 1) (bytes-byte 17) (bytes-byte 0))))
+           (sos (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+           (jb-flood (cat (bytes-byte 255) (bytes-byte 216) dqt dhts-65 sof sos (bytes-byte 0) (bytes-byte 255) (bytes-byte 217))))
+      (check-err (mt/media-decode-region jb-flood 0 0 8 8 (mt/tile-default-limits)) "DHT flood >64 rejected"))
+    ;; 2. JPEG header 0xFF-fill-flood under tight work budget
+    (let* ((ff-fill (repeat-byte 255 4000))
+           (jb-ff (cat (bytes-byte 255) (bytes-byte 216) ff-fill (bytes-byte 217)))
+           (lim-tight (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 1000 nil)))
+      (check-err (mt/media-decode-region jb-ff 0 0 1 1 lim-tight) "header 0xFF fill flood rejected"))
+    ;; 3. JPEG in-scan 0xFF-fill-before-RST0 under tight work budget
+    (let* ((ent-ff (cat (bytes-byte 0) (repeat-byte 255 5000) (bytes-byte 208) (bytes-byte 0)))
+           (jb-rst-ff (build-custom-jpeg 192 16 8 (list (vec 1 1 1 0)) 1 nil -1 ent-ff
+                                         (cat (bytes-byte 255) (bytes-byte 217))))
+           (lim-ok (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 50000 nil))
+           (lim-tight (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 6500 nil)))
+      (unwrap-ok (mt/media-decode-region jb-rst-ff 0 0 16 8 lim-ok) "in-scan 0xFF before RST0 passes with budget")
+      (check-err (mt/media-decode-region jb-rst-ff 0 0 16 8 lim-tight) "in-scan 0xFF before RST0 rejected when tight"))
+    ;; 4. PNG refusal when max-work cannot pay the 2,048 units of a dynamic block
+    (let* ((p1 (make-empty-dyn-png 1))
+           (lim-low (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 2000 nil)))
+      (check-err (mt/media-decode-region p1 0 0 1 1 lim-low) "PNG dynamic block charge rejected"))
+    ;; 5. PNG wide-row row-work refusal (row_bytes = 8000, tight rem_work right after block reserve)
+    (let* ((z1 (make-zero-zlib 8001))
+           (pw (make-raw-png 8000 1 8 0 0 (list (png-chunk "IDAT" z1))))
+           ;; Header=33 + IDAT=12 + IEND=12 = 57; 2,048 for the first fixed block, then its input and 8,001 output; the row needs
+           ;; 8,000 more. Five input bytes stay uncharged: four were read when the stream opened, one is not needed for the row.
+           (wide (fx+ (fx+ 57 2048) (fx+ (fx- (len z1) 5) 16001)))
+           (lim-no-row (work-lim (fx- wide 1) nil))
+           (lim-with-row (work-lim wide nil)))
+      (check (equal (err-text (mt/media-decode-region pw 0 0 16 1 lim-no-row)) "tile: work budget exceeded") "PNG wide-row row-work refused")
+      (unwrap-ok (mt/media-decode-region pw 0 0 16 1 lim-with-row) "PNG wide-row passes with budget")
+      ;; The same row in a stored block: 512, the 8,004 bytes left of its header and data after the four read on opening, 8,001 of
+      ;; output and 8,000 for the row.
+      (let* ((zs (cat (bytes-byte 120) (bytes-byte 156) (bytes-byte 1) (u16le 8001) (u16le 57534) (repeat-byte 0 8001) (u32be (adler32-zeros 8001))))
+             (ps (make-raw-png 8000 1 8 0 0 (list (png-chunk "IDAT" zs))))
+             (run (lambda ((k i64)) -> str (err-text (mt/media-decode-region ps 0 0 16 1 (work-lim k nil)))))
+             (k (least-work (lambda ((k i64)) -> bool (equal (funcall run k) "")) 0 100000)))
+        (check (fx= k (fx+ (fx+ 57 512) (fx+ 8004 16001))) (cat "PNG stored row work " (str k)))))
+    ;; 6. PNG empty dynamic blocks: a few pass, also past the former cap of 64; each is charged before it is built
+    (let ((p-2dyn (make-empty-dyn-png 2))
+          (p-65dyn (make-empty-dyn-png 65)))
+      (unwrap-ok (mt/media-decode-region p-2dyn 0 0 1 1 (mt/tile-default-limits)) "PNG 2 empty dynamic blocks pass")
+      (unwrap-ok (mt/media-decode-region p-65dyn 0 0 1 1 (mt/tile-default-limits)) "PNG 65 empty dynamic blocks pass")
+      (check-err (mt/media-decode-region p-65dyn 0 0 1 1 (work-lim 130000 nil)) "PNG 65 empty dynamic blocks charged"))
+    ;; 7. JPEG halo work accounting: ry=15 requires bottom halo MCU row mr=1 (more work than ry=0)
+    (let* ((ent (make-sharp-boundary-entropy 4 2 6 0))
+           (jb (build-custom-jpeg 192 64 32 (list (vec 1 2 2 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                  0 nil -1 ent (cat (bytes-byte 255) (bytes-byte 217))))
+           ;; Header ~5200 work + 1 MCU row (4*400=1600) + 1 rendered row (192) ~= 7000; 2 MCU rows needs +1600 more!
+           (lim-1row (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 7400 nil)))
+      (unwrap-ok (mt/media-decode-region jb 0 0 1 1 lim-1row) "JPEG ry=0 fits in 1-MCU-row budget")
+      (check-err (mt/media-decode-region jb 0 15 1 1 lim-1row) "JPEG ry=15 needs bottom halo MCU row mr=1"))
+    0)
+
+  ;; Tests validate-tail=false vs validate-tail=true on PNG (bad tail filter/palette/Adler) and JPEG (SOS+SOS, EOI prefetch, trunc).
+  (def test-validate-tail () -> i64 (!io)
+    (let ((lim-fast (mt/tile-default-limits))
+          (lim-val (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 536870912 t)))
+      ;; 1. PNG: valid zlib, row 0 valid, row 1 has invalid filter byte 99
+      (let* ((raw-bad-ft (cat (bytes-byte 0) (bytes-byte 10) (bytes-byte 20)
+                              (bytes-byte 99) (bytes-byte 30) (bytes-byte 40)))
+             (p-bad-ft (make-raw-png 2 2 8 0 0 (list (png-chunk "IDAT" (defl/zlib-compress-level raw-bad-ft 1))))))
+        (unwrap-ok (mt/media-decode-region p-bad-ft 0 0 2 1 lim-fast) "PNG bad tail filter ignored in fast mode")
+        (check-err (mt/media-decode-region p-bad-ft 0 0 2 1 lim-val) "PNG bad tail filter caught in validate-tail"))
+      ;; 2. PNG: valid zlib, row 0 valid palette index 0, row 1 has invalid palette index 5 (>= plte-n=2)
+      (let* ((plte (cat (bytes-byte 10) (bytes-byte 20) (bytes-byte 30)
+                        (bytes-byte 40) (bytes-byte 50) (bytes-byte 60)))
+             (raw-bad-pal (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)
+                               (bytes-byte 0) (bytes-byte 0) (bytes-byte 5)))
+             (p-bad-pal (make-raw-png 2 2 8 3 0 (list (png-chunk "PLTE" plte)
+                                                      (png-chunk "IDAT" (defl/zlib-compress-level raw-bad-pal 1))))))
+        (unwrap-ok (mt/media-decode-region p-bad-pal 0 0 2 1 lim-fast) "PNG bad tail pal ignored in fast mode")
+        (check-err (mt/media-decode-region p-bad-pal 0 0 2 1 lim-val) "PNG bad tail pal caught in validate-tail"))
+      ;; 3. PNG: corrupt Adler-32 in zlib tail
+      (let* ((z-good (defl/zlib-compress-level (cat (bytes-byte 0) (bytes-byte 7) (bytes-byte 0) (bytes-byte 8)) 1))
+             (z-bad (cat (sub z-good 0 (fx- (len z-good) 1)) (bytes-byte (fxxor (byte z-good (fx- (len z-good) 1)) 255))))
+             (p-bad-ad (make-raw-png 1 2 8 0 0 (list (png-chunk "IDAT" z-bad)))))
+        (unwrap-ok (mt/media-decode-region p-bad-ad 0 0 1 1 lim-fast) "PNG bad Adler ignored in fast mode")
+        (check-err (mt/media-decode-region p-bad-ad 0 0 1 1 lim-val) "PNG bad Adler caught in validate-tail"))
+      ;; 4. JPEG: SOS(Y,Cb,Cr) + second SOS(Y) + EOI
+      (let* ((ent (make-sharp-boundary-entropy 1 1 3 0))
+             (sos2 (jpg-seg 218 (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 63) (bytes-byte 0))))
+             (jb-2sos (build-custom-jpeg 192 8 8 (list (vec 1 1 1 0) (vec 2 1 1 0) (vec 3 1 1 0))
+                                         0 nil -1 ent (cat sos2 (bytes-byte 0) (bytes-byte 255) (bytes-byte 217)))))
+        (unwrap-ok (mt/media-decode-region jb-2sos 0 0 8 8 lim-fast) "JPEG 2nd SOS ignored in fast mode")
+        (check-err (mt/media-decode-region jb-2sos 0 0 8 8 lim-val) "JPEG 2nd SOS rejected in validate-tail"))
+      ;; 5. JPEG: EOI-prefetch lookahead during final MCU bits (1-byte entropy directly before FF D9)
+      (let* ((jb-eoi (build-custom-jpeg 192 8 8 (list (vec 1 1 1 0)) 0 nil -1
+                                        (bytes-byte 0) (cat (bytes-byte 255) (bytes-byte 217)))))
+        (unwrap-ok (mt/media-decode-region jb-eoi 0 0 8 8 lim-val) "JPEG EOI prefetch pending-mk handoff"))
+      ;; 6. JPEG: truncated post-ROI entropy (only 1 MCU row present in 2-MCU-row image)
+      (let* ((jb-trunc (build-custom-jpeg 192 8 16 (list (vec 1 1 1 0)) 0 nil -1 (bytes-byte 0) "")))
+        (unwrap-ok (mt/media-decode-region jb-trunc 0 0 8 8 lim-fast) "JPEG truncated tail ignored in fast mode")
+        (check-err (mt/media-decode-region jb-trunc 0 0 8 8 lim-val) "JPEG truncated tail caught in validate-tail")))
+    0))
