@@ -14,9 +14,8 @@
 ;; Run one planar f32 workload against the scheduler, emitted native objects, and a real Wasm engine.
 (module studio.studio_trace
   (export Block make-Block block-frames block-inputs
-          trace-ref trace-native trace-wasm build-driver native-kernel trace-outputs)
+          trace-ref trace-native trace-wasm build-driver prebuild-kernels native-kernel trace-outputs)
   (import audio_rt.emit_a64 :as ea)
-  (import audio_rt.emit_c11 :as c11)
   (import audio_rt.emit_wasm :as ew)
   (import audio_rt.emit_x64 :as ex)
   (import audio_rt.f32_exact :as fe)
@@ -24,6 +23,7 @@
   (import audio_rt.sched :as sc)
   (import audio_rt_host_helpers :only (repo-root))
   (import audio_rt_ref_helpers :only (setp))
+  (import dsp.spectral_oracle_test :as oracle)
   (import result :as res)
   (import sh :as sh)
   (import str :as s)
@@ -197,23 +197,31 @@
       (checked (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file" src "--target" target "--out-obj" obj "-O2") "")
       obj))
 
-  ;; Build and link a real DSP kernel. The C11 backend streams only the production emitter's output to clang.
+  ;; Host C compiler for the studio kernels, or nil.
+  (def- host-cc () -> (? str) (!fs-ro !exec) (or (sh/which "clang") (sh/which "gcc")))
+
+  ;; Hosted C11 flags of the studio kernels, whose floating-point flags the suites observe.
+  (def- c11-flags () -> (list str)
+    (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-ftrapping-math"))
+
+  ;; Compile the C11 kernels of `ps` in one bounded pool before `native-kernel` links them.
+  (def prebuild-kernels ((dir str) (ps (list sc/Program))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (oracle/prebuild-c11 dir (host-cc) (c11-flags) ps))
+
+  ;; Build and link a real DSP kernel. The C11 backend compiles only the production emitter's output.
   (def native-kernel ((dir str) (driver str) (backend str) (p sc/Program)) -> str (!fs !fs-ro !exec)
     (let* ((k (sc/program-kernel p)) (name (ir/kernel-name k))
-           (obj (sh/path-join dir "kernel.o")) (bin (sh/path-join dir (cat name "-" backend)))
-           (arm (equal backend "a64"))
-           (host (or (sh/which "clang") (sh/which "gcc") (error "studio: clang or gcc required")))
+           (bin (sh/path-join dir (cat name "-" backend))) (arm (equal backend "a64")) (c11 (not (or arm (equal backend "x64"))))
+           (host (or (host-cc) (error "studio: clang or gcc required")))
+           (obj (if c11 (oracle/c11-object dir host (c11-flags) p) (sh/path-join dir "kernel.o")))
            (link (if arm (or (sh/which "aarch64-linux-gnu-gcc")
                              (error "studio: AArch64 QEMU needs aarch64-linux-gnu-gcc and its static libc")) host))
            (alias (lambda ((s str)) -> str (cat "-Wl,--defsym,studio_" s "=" name "_" s)))
            (symbols (list (funcall alias "init") (funcall alias "table_set") (funcall alias "param_set") (funcall alias "process"))))
       (cond
         (arm (write-file obj (res/ok-val (ea/emit-a64-elf p))))
-        ((equal backend "x64") (write-file obj (res/ok-val (ex/emit-x64-elf p))))
-        (t (checked (append (list host "-x" "c" "-" "-c" "-std=c11" "-O2"
-                                "-ffp-contract=off" "-fno-fast-math" "-ftrapping-math" "-o" obj)
-                          (if (ir/kernel-fused k) (list "-mfma") nil))
-                    (res/ok-val (c11/emit-c11 p)))))
+        ((not c11) (write-file obj (res/ok-val (ex/emit-x64-elf p))))
+        (t nil))
       (checked (append (list link driver obj "-lm" "-ldl" "-pthread" "-o" bin)
                        (append (if arm (list "-static") nil) symbols)) "")
       bin))
@@ -318,6 +326,7 @@
     (tr/trace-wasm dir engine p rate table trials)))
 
 (import studio.studio_trace :as trace)
+(import dsp.spectral_oracle_test :as oracle)
 (import audio_rt_host_helpers :only (find-qemu-with-cross-gcc))
 (import result :as res)
 (import sh :as sh)
@@ -704,11 +713,29 @@
   (list (cons 256 6) (cons 256 2) (cons 256 0) (cons 256 0) (cons 256 0) (cons 1 0) (cons 255 0) (cons 256 1) (cons 128 1) (cons 128 0) (cons 256 5) (cons 256 0) (cons 256 4) (cons 256 0)
         (cons 256 2) (cons 256 3) (cons 256 0) (cons 256 1)))
 
-;; Fail unless the fused and unfused programs hash to the pinned values.
-(def- pin ((label str) (pf sc/Program) (pu sc/Program) (chans i64) (tbl i64) (r Run) (want-f str) (want-u str)) -> i64 !io
-  (let ((hf (hex64 (hash-of pf chans tbl r))) (hu (hex64 (hash-of pu chans tbl r))))
-    (need (and (equal hf want-f) (equal hu want-u)) (cat label " output bits changed: fused " hf " (want " want-f "), unfused " hu " (want " want-u ")"))
-    0))
+;; One pinned node: its program per profile, the run that drives it, that run's cost in tenths of a second, and the wanted hashes.
+(struct Pin (label str) (make (fn (bool) sc/Program !pure)) (chans i64) (tbl i64) (run Run) (cost i64) (want-f str) (want-u str))
+
+;; Output hash of one profile of a pin.
+(def- pin-hash ((p Pin) (fused bool)) -> str
+  (hex64 (hash-of (funcall (pin-make p) fused) (pin-chans p) (pin-tbl p) (pin-run p))))
+
+;; Hash tasks of every pin, fused then unfused. Each task owns its scheduler state, so they may run in parallel.
+(def- pin-tasks ((ps (list Pin))) -> (list (pair i64 (fn () str !pure)))
+  (if (null ps) nil
+    (let* ((p (car ps)) (cost (pin-cost p)))
+      (cons (cons cost (lambda () -> str (pin-hash p t)))
+            (cons (cons cost (lambda () -> str (pin-hash p nil))) (pin-tasks (cdr ps)))))))
+
+;; Fail unless the fused and unfused programs of every pin hash to the pinned values.
+(def- check-pins ((ps (list Pin)) (hs (list str))) -> i64
+  (cond
+    ((and (null ps) (null hs)) 0)
+    ((or (null ps) (null hs) (null (cdr hs))) (error "spatial_studio_test: pins and hashes differ in number"))
+    (t (let ((p (car ps)) (hf (car hs)) (hu (cadr hs)))
+         (need (and (equal hf (pin-want-f p)) (equal hu (pin-want-u p)))
+               (cat (pin-label p) " output bits changed: fused " hf " (want " (pin-want-f p) "), unfused " hu " (want " (pin-want-u p) ")"))
+         (check-pins (cdr ps) (cdr (cdr hs)))))))
 
 ;; Frame kernel exposing `eval-sincos-approx` of its input.
 (def- sincos-program ((fused bool)) -> sc/Program
@@ -724,21 +751,23 @@
         (fb 1078530011) (fb 1078530010) (fb 1078530012) (fb 3226013659) (fb 3226013658) (fb 3226013660) 7.0 -7.0 100.0 0.25 -2.5 3.0))
 
 ;; Every spatial and studio node must reproduce the output bits recorded from its scalar form.
-(def- test-pinned-bits () -> i64 !io
+(def- test-pinned-bits ((width i64)) -> i64 !io
   (let* ((pitch (make-Run (plan-256) (list (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 1.37) (cons 0 0.61) (cons 0 0.61) (cons 0 1.0) (cons 0 2.0) (cons 0 0.5))))
          (hrtf (make-Run (plan-128) (list (cons 0 0.0) (cons 0 2.0) (cons 0 2.0) (cons 0 1.0) (cons 0 3.0))))
          ;; Long enough at ~10 Hz for the LFO phase to pass pi and wrap.
          (md (make-Run (append (plan-128) (append (plan-128) (plan-128))) (list (cons 0 9.7) (cons 1 1.9) (cons 3 -0.8) (cons 2 7.3) (cons 4 0.7) (cons 2 0.4) (cons 3 0.9))))
          (mb (make-Run (append (plan-128) (plan-128)) (list (cons 0 0.05) (cons 5 0.11) (cons 10 0.02) (cons 1 8.0) (cons 6 1.0) (cons 11 90.0) (cons 9 3.5) (cons 15 0.4) (cons 3 0.2))))
          (sn (lambda ((f bool)) -> str (hex64 (fnv-chans 14695981039346656037 (sc/schedout-outs (sc/sched-process (sincos-program f)
-                 (st-ok (sc/sched-init (sincos-program f) (sc/sched-empty (sincos-program f)) 48000)) (list (edge-angles)) 20)))))))
-    (pin "pitch_shift stereo" (nsp/pitch-shift-program 48000 2 t) (nsp/pitch-shift-program 48000 2 nil) 2 0 pitch "67415abb0c519606" "1a35d3f4288a181f")
-    (pin "pitch_shift anti-phase" (nsp/pitch-shift-program 48000 2 t) (nsp/pitch-shift-program 48000 2 nil) -2 0 pitch "3706a01b0e6bc1a3" "f69984c88a3df5cb")
-    (pin "pitch_shift mono" (nsp/pitch-shift-program 48000 1 t) (nsp/pitch-shift-program 48000 1 nil) 1 0 pitch "76266407e2057b70" "371959d39e9a750f")
-    (pin "binaural_hrtf" (nsp/binaural-hrtf-program 48000 4 2 t) (nsp/binaural-hrtf-program 48000 4 2 nil) 1 4224 hrtf "3e901050bf9a129c" "dfd1604804a71180")
-    (pin "chorus" (nst/chorus-program 48000 t) (nst/chorus-program 48000 nil) 2 0 md "241ad57ab4859262" "fcf509d9075d427b")
-    (pin "flanger" (nst/flanger-program 48000 t) (nst/flanger-program 48000 nil) 2 0 md "e9c65966b28a605e" "23d09d595fdbe678")
-    (pin "multiband_comp3" (nst/multiband-comp3-program 48000 t) (nst/multiband-comp3-program 48000 nil) 2 0 mb "66c8ca6102a9bf16" "812c40fdbb0b3e09")
+                 (st-ok (sc/sched-init (sincos-program f) (sc/sched-empty (sincos-program f)) 48000)) (list (edge-angles)) 20))))))
+         (pins (list
+           (make-pin "pitch_shift stereo" (lambda ((f bool)) -> sc/Program (nsp/pitch-shift-program 48000 2 f)) 2 0 pitch 17 "67415abb0c519606" "1a35d3f4288a181f")
+           (make-pin "pitch_shift anti-phase" (lambda ((f bool)) -> sc/Program (nsp/pitch-shift-program 48000 2 f)) -2 0 pitch 17 "3706a01b0e6bc1a3" "f69984c88a3df5cb")
+           (make-pin "pitch_shift mono" (lambda ((f bool)) -> sc/Program (nsp/pitch-shift-program 48000 1 f)) 1 0 pitch 13 "76266407e2057b70" "371959d39e9a750f")
+           (make-pin "binaural_hrtf" (lambda ((f bool)) -> sc/Program (nsp/binaural-hrtf-program 48000 4 2 f)) 1 4224 hrtf 1 "3e901050bf9a129c" "dfd1604804a71180")
+           (make-pin "chorus" (lambda ((f bool)) -> sc/Program (nst/chorus-program 48000 f)) 2 0 md 2 "241ad57ab4859262" "fcf509d9075d427b")
+           (make-pin "flanger" (lambda ((f bool)) -> sc/Program (nst/flanger-program 48000 f)) 2 0 md 2 "e9c65966b28a605e" "23d09d595fdbe678")
+           (make-pin "multiband_comp3" (lambda ((f bool)) -> sc/Program (nst/multiband-comp3-program 48000 f)) 2 0 mb 2 "66c8ca6102a9bf16" "812c40fdbb0b3e09"))))
+    (check-pins pins (oracle/run-tasks width (pin-tasks pins)))
     (need (and (equal (sn t) "6b248977a6453635") (equal (sn nil) "50df241250792e3b")) (cat "eval-sincos-approx output bits changed: " (sn t) " " (sn nil)))
     (print "  [OK] pinned output bits: pitch shift (mono, stereo), binaural HRTF, chorus, flanger, multiband comp3, sincos (fused + unfused)")
     0))
@@ -1170,7 +1199,7 @@
   (if (null table) nil (tone-f32 0 (len table) 0.3 1.7)))
 
 ;; Run the studio quality, host fenv, and 0-ULP checks across the original kernel matrix.
-(def- test-studio-backends ((dir str) (f (list sc/Program)) (u (list sc/Program))) -> i64 (!io !fs !fs-ro !exec)
+(def- test-studio-backends ((dir str) (f (list sc/Program)) (u (list sc/Program))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((driver (trace/build-driver dir "x86-64-linux"))
          (qemu (find-qemu-with-cross-gcc "spatial_studio_test"))
          (arm (if (null qemu) nil (trace/build-driver dir "aarch64-linux")))
@@ -1184,7 +1213,10 @@
          (st (series 4 (lambda ((i i64)) -> trace/Block (trace/make-Block 128 nil loop-in)) nil))
          (fp (list (make-FpCase 0 0.0 5.0 nil) (make-FpCase 0 1.0 1.37 t) (make-FpCase 0 0.8 9.0 nil)
                    (make-FpCase 3 0.5 -0.9 nil) (make-FpCase 1 2.0 90.0 nil) nil))
-         (parity (list (car h) pv st st st st)))
+         (parity (list (car h) pv st st st st))
+         (mono-f (nsp/pitch-shift-program 48000 1 t)) (mono-u (nsp/pitch-shift-program 48000 1 nil))
+         (comp-f (kw2/w6-comp-lim t)) (comp-u (kw2/w6-comp-lim nil)))
+    (trace/prebuild-kernels dir (append f u (list mono-f mono-u comp-f comp-u)))
     (map-list
       (lambda ((i i64)) -> i64
         (run-studio-case dir driver arm qemu node
@@ -1192,10 +1224,10 @@
             (nth i parity) (nth i fp) (nth i '(1 2 3 3 4 5)))))
       '(0 1 2 3 4 5))
     (run-studio-case dir driver nil nil nil
-      (make-StudioCase (nsp/pitch-shift-program 48000 1 t) (nsp/pitch-shift-program 48000 1 nil)
+      (make-StudioCase mono-f mono-u
         48000 nil nil (make-FpCase 0 1.0 0.7 nil) 0))
     (run-studio-case dir driver nil nil nil
-      (make-StudioCase (kw2/w6-comp-lim t) (kw2/w6-comp-lim nil) 48000 nil nil (make-FpCase 1 4.0 20.0 nil) 0))
+      (make-StudioCase comp-f comp-u 48000 nil nil (make-FpCase 1 4.0 20.0 nil) 0))
     (print "  [OK] HRTF direction ties/impulse/seam, PV unity/ratios/purity/reversal/reset, LR4 flatness and studio effect stability")
     (print "  [OK] C11 floating-point flags checked for seven kernels, both profiles")
     (if (null node) (print "  [SKIP] spatial_studio_test (wasm32): node not found")
@@ -1218,13 +1250,13 @@
         "PV core must refuse channel counts other than 1 and 2"))
 
 ;; Main test entrypoint.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_m (test-spatial-math-ir))
          (_pc (test-pv-core-chans))
          (_h (test-hrir-and-game-bridge))
          (_a (test-atan2-edge-cases))
          (_f (test-freeverb-allpass-overflow-guard))
-         (_p (test-pinned-bits))
+         (_p (test-pinned-bits (oracle/suite-jobs)))
          (_c3 (test-comp3-equivalence))
          (_s (test-silent-lanes))
          (p-hrtf-f (nsp/binaural-hrtf-program 48000 24 1 t))

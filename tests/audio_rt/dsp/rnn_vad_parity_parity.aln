@@ -49,11 +49,20 @@
   ;; Choose the program factory in a backend row.
   (def- backend-program ((kind sym) (sr i64) (fused bool)) -> sc/Program
     (if (eq kind 'w10b) (nrv/w10b-full-program sr fused) (nrv/w7-rnn-vad-program sr fused)))
+  ;; Input and scheduler reference of one profile of a row.
+  (def- profile-data ((r BackendRow) (fused bool)) -> (pair str str)
+    (let* ((sr (backendrow-sr r)) (p (backend-program (backendrow-kind r) sr fused)))
+      (parity-data p (host/sched-start p sr nil) (fx/ sr 100) 0 (if (backendrow-voice r) 16 4) (strbuf-new 16384))))
+  ;; Reference tasks of every row, fused then unfused, whose cost grows with the rate and is higher for the voice chain.
+  (def- row-tasks ((rows (list BackendRow))) -> (list (pair i64 (fn () (pair str str) !pure)))
+    (if (null rows) nil
+      (let* ((r (car rows)) (cost (fx* (backendrow-sr r) (if (backendrow-voice r) 2 1))))
+        (cons (cons cost (lambda () -> (pair str str) (profile-data r t)))
+              (cons (cons cost (lambda () -> (pair str str) (profile-data r nil))) (row-tasks (cdr rows)))))))
   ;; Run one profile of a row, using fused native legs or unfused Wasm and C11 as requested.
-  (def- parity-profile ((h host/Hosts) (dir str) (name str) (kind sym) (sr i64) (voice bool) (fused bool)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((n (fx/ sr 100)) (audio-n (if voice 16 4)) (p (backend-program kind sr fused))
-           (disp (cat name (if fused " fused" " unfused")))
-           (data (parity-data p (host/sched-start p sr nil) n 0 audio-n (strbuf-new 16384)))
+  (def- parity-profile ((h host/Hosts) (dir str) (r BackendRow) (fused bool) (data (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((sr (backendrow-sr r)) (n (fx/ sr 100)) (voice (backendrow-voice r)) (p (backend-program (backendrow-kind r) sr fused))
+           (disp (cat (backendrow-name r) (if fused " fused" " unfused")))
            (bs (host/backend-verdicts h dir p sr n 8 (car data) nil 262144 (if fused "cxa" "cn") disp
                  (lambda ((got str)) -> bool (equal (parity-prefix got n voice) (cdr data))))))
       (if (host/all-verdicts bs)
@@ -87,27 +96,32 @@
   (def- check-splits-native ((h host/Hosts) (dir str)) -> i64 (!io !fs !fs-ro !exec)
     (if (or (host/hosts-native h) (host/hosts-qemu h)) (check-splits h dir nil)
       (progn (print "[SKIP] rnn_vad_parity_test (irregular splits): native host unavailable") 0)))
+  ;; Both profiles of every row, whose C11 is compiled in one pool.
+  (def- row-programs ((rows (list BackendRow))) -> (list sc/Program)
+    (if (null rows) nil
+      (let* ((r (car rows)) (kind (backendrow-kind r)) (sr (backendrow-sr r)))
+        (cons (backend-program kind sr t) (cons (backend-program kind sr nil) (row-programs (cdr rows)))))))
   ;; Run every fused and unfused backend profile in row order.
-  (def check-backends ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (def check-backends ((dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((h (host/hosts "rnn_vad_parity_test" "node"))
            (rows (list (make-backendrow "w7_16.wasm" 'w7 16000 nil)
                        (make-backendrow "w7_24.wasm" 'w7 24000 nil)
                        (make-backendrow "w7_48.wasm" 'w7 48000 nil)
                        (make-backendrow "w10b_16.wasm" 'w10b 16000 t)
                        (make-backendrow "w10b_48.wasm" 'w10b 48000 t))))
+      (host/prebuild-c11 dir (host/hosts-cc h) (host/parity-flags) (row-programs rows))
       (fx+ (check-rows h dir rows)
            (fx+ (if (host/hosts-cc h) (check-splits h dir t) 0) (check-splits-native h dir)))))
-  ;; The row runner lives beside its row table so all five profiles share one call chain.
-  (def- check-rows-all ((h host/Hosts) (dir str) (rows (list BackendRow))) -> i64 (!io !fs !fs-ro !exec)
-    (if (null rows) 0
-      (let ((r (car rows)))
-        (fx+ (fx+ (parity-profile h dir (backendrow-name r) (backendrow-kind r) (backendrow-sr r) (backendrow-voice r) t)
-                 (parity-profile h dir (backendrow-name r) (backendrow-kind r) (backendrow-sr r) (backendrow-voice r) nil))
-             (check-rows-all h dir (cdr rows))))))
+  ;; Run both profiles of every row against its two references; a missing reference fails.
+  (def- check-rows-all ((h host/Hosts) (dir str) (rows (list BackendRow)) (refs (list (pair str str)))) -> i64 (!io !fs !fs-ro !exec)
+    (cond ((and (null rows) (null refs)) 0)
+          ((or (null rows) (null refs) (null (cdr refs))) (error "rnn_vad_parity: rows and references differ in number"))
+          (t (fx+ (fx+ (parity-profile h dir (car rows) t (car refs)) (parity-profile h dir (car rows) nil (cadr refs)))
+                  (check-rows-all h dir (cdr rows) (cdr (cdr refs)))))))
   ;; Refuse an empty backend case table instead of passing without running anything.
   (def- check-rows ((h host/Hosts) (dir str) (rows (list BackendRow))) -> i64 (!io !fs !fs-ro !exec)
     (if (null rows) (error "rnn_vad_parity: empty backend case table")
-      (check-rows-all h dir rows)))
+      (check-rows-all h dir rows (host/run-tasks (host/suite-jobs) (row-tasks rows)))))
   ;; Build only the C11 objects that the genuine external comparator links.
   (def check-upstream ((dir str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (sh/which "clang")) (cxx (sh/which "clang++")) (web (find-webrtc-src)))

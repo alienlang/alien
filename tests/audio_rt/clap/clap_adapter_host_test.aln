@@ -8,51 +8,83 @@
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root))
 (import bridges.clap_host_layout :only (check-clap-layout))
-(import bridges.leaf_suite_helpers :only (host-target cmd-ok alien-s-cmd driver-cmd c-cmd in-dir plant-once kill-count bad))
+(import bridges.leaf_suite_helpers :only (host-target alien-s-cmd driver-cmd c-cmd in-dir plant-once map-l count-p bad))
 
-;; Run one command and report its output when it fails, since a build failure isn't a test result.
-(def- ok ((cmd (list str)) (what str)) -> bool (!io !exec)
-  (cmd-ok (cat "[FAIL] clap_adapter_host_test (" what "):\n") cmd))
+;; The number in 1..n that `v` spells, or 0 for any other text.
+(def- width-of ((v str) (n i64)) -> i64
+  (if (or (fx= n 0) (equal v (str n))) n (width-of v (fx- n 1))))
+
+;; Pool width: AUDIO_RT_SUB_JOBS in 1..16, else at most 2 when the package runner runs this suite beside others
+;; (ALIEN_AUDIO_RT_JOBS above 1), else at most 4. Importing the same rule from dsp.spectral_oracle_test would compile
+;; every audio backend into this small suite.
+(def- suite-jobs () -> i64 (!fs-ro !exec)
+  (let* ((forced (width-of (or (sh/getenv "AUDIO_RT_SUB_JOBS") "") 16))
+         (cap (if (fx> (width-of (or (sh/getenv "ALIEN_AUDIO_RT_JOBS") "") 16) 1) 2 4)) (cores (sh/nproc)))
+    (cond ((fx> forced 0) forced) ((fx< cores 1) 1) ((fx< cores cap) cores) (t cap))))
+
+;; A labeled command, its form for sh/run-parallel, and the outcome the pool returns.
+(type Job (pair str (list str)))
+(type Spec (tuple str (list str) (? (list (pair str str))) (? str) (? i64)))
+(type Outcome (tuple str i64 str str i64))
+
+;; Run independent jobs in one bounded pool, returning exactly one outcome per job in submission order.
+(def- run-jobs ((jobs (list Job))) -> (list Outcome) (!io !fs-ro !exec !actors !try)
+  (let (((rs (list Outcome)) (sh/run-parallel (suite-jobs)
+                               (map-l (lambda ((j Job)) -> Spec (vec (car j) (cdr j) nil nil nil)) jobs))))
+    (if (fx= (len rs) (len jobs)) rs (error "clap_adapter_host_test: the pool lost a result"))))
+
+;; True when every job succeeds. Each failure is reported with its output, since a build failure isn't a test result.
+(def- all-ok ((jobs (list Job))) -> bool (!io !fs-ro !exec !actors !try)
+  (fx= 0 (count-p (lambda ((r Outcome)) -> bool
+                    (if (fx= (at r 1) 0) nil
+                      (progn (print-err (cat "[FAIL] clap_adapter_host_test (" (at r 0) "):\n" (at r 2) (at r 3))) t)))
+                  (run-jobs jobs))))
 
 ;; Compile one leaf module under the verifier, generating the header the adapter includes.
-(def- compile-leaf ((root str) (dir str) (tgt str) (src str) (name str) (fp bool)) -> bool (!io !exec)
-  (ok (alien-s-cmd root (append (list "--hidden") (if fp (list "--allow-fp-simd") nil) (list "-O2" "--verify-ir"))
-                   tgt (sh/path-join root src) (sh/path-join dir (cat name ".o"))
-                   (list "--emit-header" (sh/path-join dir (cat name ".h"))))
-      (cat "compile " name)))
+(def- leaf-job ((root str) (dir str) (tgt str) (src str) (name str) (fp bool)) -> Job
+  (cons (cat "compile " name)
+        (alien-s-cmd root (append (list "--hidden") (if fp (list "--allow-fp-simd") nil) (list "-O2" "--verify-ir"))
+                     tgt (sh/path-join root src) (sh/path-join dir (cat name ".o"))
+                     (list "--emit-header" (sh/path-join dir (cat name ".h"))))))
 
-;; Compile the recording host and the context slot its callbacks share. Every binary below links these objects.
-(def- compile-host ((root str) (dir str) (tgt str)) -> bool (!io !exec)
+;; Compile the recording host, the context slot its callbacks share, and the four leaves. Every binary below links these.
+(def- object-jobs ((root str) (dir str) (tgt str)) -> (list Job)
   (let ((src (sh/path-join root "tests/audio_rt/bridges")))
-    (and (ok (driver-cmd root (list "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi")
-                         tgt (sh/path-join src "clap_adapter_host_driver.aln") (sh/path-join dir "host.o")) "compile host")
-         (ok (alien-s-cmd root (list "--hidden" "-O2" "--allow-static-mut" "--verify-ir") tgt
-                          (sh/path-join src "audio_bridge_atomic_s.aln") (sh/path-join dir "slot.o") nil)
-             "compile context slot"))))
+    (list (cons "compile host"
+                (driver-cmd root (list "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--verify-ir" "--caps" "ffi")
+                            tgt (sh/path-join src "clap_adapter_host_driver.aln") (sh/path-join dir "host.o")))
+          (cons "compile context slot"
+                (alien-s-cmd root (list "--hidden" "-O2" "--allow-static-mut" "--verify-ir") tgt
+                             (sh/path-join src "audio_bridge_atomic_s.aln") (sh/path-join dir "slot.o") nil))
+          (leaf-job root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
+          (leaf-job root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "adsp_native_core_leaf_s" t)
+          (leaf-job root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "adsp_plugin_leaf_s" t)
+          (leaf-job root dir tgt "ext/audio_rt/clap/adsp_clap_leaf_s.aln" "adsp_clap_leaf_s" nil))))
 
 ;; The adapter's own directory stays on the include path for the private fault copies.
-(def- compile-adapter ((cc str) (root str) (dir str) (adapter str) (obj str)) -> bool (!io !exec)
-  (ok (c-cmd cc (list "-O2" "-g" "-fno-eliminate-unused-debug-types" "-I" (sh/path-join root "ext/audio_rt/clap")
-                      "-I" dir "-c" adapter "-o" obj)) (cat "compile adapter " adapter)))
+(def- adapter-job ((cc str) (root str) (dir str) (adapter str) (obj str)) -> Job
+  (cons (cat "compile adapter " adapter)
+        (c-cmd cc (list "-O2" "-g" "-fno-eliminate-unused-debug-types" "-I" (sh/path-join root "ext/audio_rt/clap")
+                        "-I" dir "-c" adapter "-o" obj))))
 
 ;; Link the same object whose layout was checked, or a compiled private fault copy.
-(def- link-host ((cc str) (root str) (dir str) (obj str) (bin str)) -> bool (!io !exec)
-  (ok (append (list cc "-I" dir obj (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
-              (in-dir dir (list "host.o" "slot.o" "adsp_native_leaf_s.o" "adsp_native_core_leaf_s.o"
-                                "adsp_plugin_leaf_s.o" "adsp_clap_leaf_s.o"))
-              (list "-lm" "-pthread" "-o" bin)) (cat "link host " bin)))
+(def- link-job ((cc str) (root str) (dir str) (obj str) (bin str)) -> Job
+  (cons (cat "link host " bin)
+        (append (list cc "-I" dir obj (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
+                (in-dir dir (list "host.o" "slot.o" "adsp_native_leaf_s.o" "adsp_native_core_leaf_s.o"
+                                  "adsp_plugin_leaf_s.o" "adsp_clap_leaf_s.o"))
+                (list "-lm" "-pthread" "-o" bin))))
 
-;; Run the host, where a fault counts only when the host names a failed check, never on a crash.
-(def- check-run ((bin str) (name str)) -> bool (!io !exec)
-  (let* ((r (sh/exec-cmd (list bin) ""))
-         (out (s/trim (at r 1)))
+;; Judge one host run, where a fault counts only when the host names a failed check, never on a crash.
+(def- run-good ((r Outcome)) -> bool !io
+  (let* ((name (at r 0)) (out (s/trim (at r 2)))
          (good (if (equal name "")
-                 (and (fx= (at r 0) 0) (equal out "clap adapter host cases passed"))
-                 (and (fx= (at r 0) 1) (s/starts-with out "MISMATCH ")))))
+                 (and (fx= (at r 1) 0) (equal out "clap adapter host cases passed"))
+                 (and (fx= (at r 1) 1) (s/starts-with out "MISMATCH ")))))
     (if good
       t
       (progn (print-err (cat "[FAIL] clap_adapter_host_test (" (if (equal name "") "live adapter" name)
-                             ") exit " (str (at r 0)) ":\n" (at r 1) (at r 2))) nil))))
+                             ") exit " (str (at r 1)) ":\n" (at r 2) (at r 3))) nil))))
 
 ;; One fault per C line the host covers, from the shadow replay to the offset a short stream read advances by.
 (def- mutants () -> (list (list str))
@@ -102,29 +134,30 @@
         (list "write-offset" "os->write(os, p + off, sz - off)" "os->write(os, p, sz - off)")
         (list "read-offset" "is->read(is, p + off, sz - off)" "is->read(is, p, sz - off)")))
 
-;; Build and run each fault in turn.
-(def- run-mutants ((cc str) (root str) (dir str) (src str) (ms (list (list str)))) -> i64 (!io !fs !exec)
-  (kill-count
-    (lambda ((m (list str))) -> bool
-      (let ((path (sh/path-join dir "mutant.c")) (obj (sh/path-join dir "mutant.o")) (bin (sh/path-join dir "mutant")))
-        (if-some (changed (plant-once src (at m 1) (at m 2)))
-          (progn (write-file path changed)
-                 (and (compile-adapter cc root dir path obj) (link-host cc root dir obj bin) (check-run bin (at m 0))))
-          (bad (cat "[FAIL] clap_adapter_host_test: fault " (at m 0) " doesn't name one place"))))) ms))
+;; Write the private adapter copy with one fault, or report an anchor that doesn't name one place.
+(def- plant ((dir str) (src str) (m (list str))) -> bool (!io !fs)
+  (if-some (changed (plant-once src (at m 1) (at m 2)))
+    (progn (write-file (sh/path-join dir (cat "mutant-" (at m 0) ".c")) changed) t)
+    (bad (cat "[FAIL] clap_adapter_host_test: fault " (at m 0) " doesn't name one place"))))
+
+;; Build every fault from its own files, then run them all, returning how many the host killed.
+(def- run-mutants ((cc str) (root str) (dir str) (src str) (ms (list (list str)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((path (lambda ((m (list str)) (ext str)) -> str (sh/path-join dir (cat "mutant-" (at m 0) ext)))))
+    (if (and (fx= (count-p (lambda ((m (list str))) -> bool (plant dir src m)) ms) (len ms))
+             (all-ok (map-l (lambda ((m (list str))) -> Job (adapter-job cc root dir (path m ".c") (path m ".o"))) ms))
+             (all-ok (map-l (lambda ((m (list str))) -> Job (link-job cc root dir (path m ".o") (path m ""))) ms)))
+      (count-p run-good (run-jobs (map-l (lambda ((m (list str))) -> Job (list (at m 0) (path m ""))) ms)))
+      -1)))
 
 ;; Check the layouts, compile the host and the four leaves, run the live adapter, then the faults.
-(def- run-in ((root str) (dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-in ((root str) (dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((adapter (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c"))
-        (obj (sh/path-join dir "adapter.o")))
-    (if (and (compile-host root dir tgt)
-             (compile-leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
-             (compile-leaf root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "adsp_native_core_leaf_s" t)
-             (compile-leaf root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "adsp_plugin_leaf_s" t)
-             (compile-leaf root dir tgt "ext/audio_rt/clap/adsp_clap_leaf_s.aln" "adsp_clap_leaf_s" nil)
-             (compile-adapter cc root dir adapter obj)
+        (obj (sh/path-join dir "adapter.o")) (bin (sh/path-join dir "host")))
+    (if (and (all-ok (object-jobs root dir tgt))
+             (all-ok (list (adapter-job cc root dir adapter obj)))
              (check-clap-layout cc root tgt obj)
-             (link-host cc root dir obj (sh/path-join dir "host"))
-             (check-run (sh/path-join dir "host") ""))
+             (all-ok (list (link-job cc root dir obj bin)))
+             (run-good (car (run-jobs (list (list "" bin))))))
       (let* ((ms (mutants)) (killed (run-mutants cc root dir (read-file adapter) ms)))
         (if (fx= killed (len ms))
           (progn (print (cat "[PASS] clap_adapter_host_test (live adapter through a recording host, "
@@ -133,7 +166,7 @@
       1)))
 
 ;; Entry point: 0 on pass, and the runner reads that as the suite's result.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((tgt (host-target t)) (cc (or (find-tool "cc") (find-tool "clang"))))
     (if (or (equal tgt "") (null cc))
       (progn (print "[SKIP] clap_adapter_host_test: no host C compiler or target") 0)

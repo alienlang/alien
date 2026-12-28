@@ -3,7 +3,7 @@
 (import sh :as sh)
 (import dsp.rnn_vad_parity_parity :only (check-backends check-upstream run-profile-lean-certs))
 ;; Run upstream comparison, backend parity and Lean certificates independently.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "adsp_rv_par"
     (lambda ((dir str))
       (let ((backends (check-backends dir)) (upstream (check-upstream dir))

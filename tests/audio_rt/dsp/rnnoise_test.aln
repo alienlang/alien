@@ -87,9 +87,9 @@
            (tr (car (cdr (sc/schedout-outs o)))))
       (if (fx= n 1) (cons prev-tr tr)
         (run-sil-frames pt (sc/schedout-state o) z480 (fx- n 1) tr)))))
-;; 2+3+4. Verify known-sinusoid `Ex` scale, silence/voiced/silence state trace, sharp spectral drop,
-;; NaN/`+/-Inf` resilience, and `_init` reset repeatability via `sched`.
-(def- test-semantics-and-trace () -> i64 !io
+;; 2+3. Verify known-sinusoid `Ex` scale, silence/voiced/silence state trace and sharp spectral drop via `sched`,
+;; returning a diagnostic (or "") and `Ex[5]`.
+(def- semantic-trace () -> (pair str str)
   (let* ((pt (rnn/rnnoise-trace-program t))
          (st0 (cdr (sc/sched-init pt (sc/sched-empty pt) 48000)))
          (z480 (rep-f 480 0.0 nil))
@@ -123,10 +123,18 @@
          (ok-freeze (and (f64= (nth-f-sample tr-last 87) 1.0)
                          (f64= (nth-f-sample tr-last 86) 0.0)
                          (f64= (nth-f-sample tr-last 88) (nth-f-sample tr-prev 88))
-                         (slice-zero-p tr-last 22 42)))
-         ;; NaN/`+/-Inf` resilience on `w8b`
-         (pw (rnn/w8b-neural-ns-program t))
+                         (slice-zero-p tr-last 22 42))))
+    (cons (cond ((not ok-sil1) "[FAIL] initial silence state-trace failed")
+                ((not ok-sin) (cat "[FAIL] 1kHz Ex scale failed: Ex[5]=" (str ex5)))
+                ((not ok-freeze) "[FAIL] silence freeze state-trace failed")
+                (t ""))
+          (str ex5))))
+;; 4a. NaN/`+/-Inf` resilience on `w8b`: the poisoned frame and the two after it stay finite and bounded.
+(def- nan-trace () -> (pair str str)
+  (let* ((pw (rnn/w8b-neural-ns-program t))
          (sw0 (cdr (sc/sched-init pw (sc/sched-empty pw) 48000)))
+         (sin0 (sine-frame-samples 1000.0 0.25 0))
+         (sin1 (sine-frame-samples 1000.0 0.25 480))
          (nanv (f64/ 0.0 0.0))
          (infv (f64/ 1.0 0.0))
          (bad (cons nanv (cons infv (cons (f64- 0.0 infv) (rep-f 477 0.1 nil)))))
@@ -135,8 +143,14 @@
          (w3 (sc/sched-process pw (sc/schedout-state w2) (list sin1) 480))
          (ok-nan (and (all-bounded-p (car (sc/schedout-outs w1)) 480 4.0)
                       (all-bounded-p (car (sc/schedout-outs w2)) 480 4.0)
-                      (all-bounded-p (car (sc/schedout-outs w3)) 480 4.0)))
-         ;; `_init` reset 0-ULP repeatability
+                      (all-bounded-p (car (sc/schedout-outs w3)) 480 4.0))))
+    (cons (if ok-nan "" "[FAIL] NaN/Inf resilience failed") "")))
+;; 4b. `_init` reset 0-ULP repeatability on `w8b`.
+(def- reset-trace () -> (pair str str)
+  (let* ((pw (rnn/w8b-neural-ns-program t))
+         (sw0 (cdr (sc/sched-init pw (sc/sched-empty pw) 48000)))
+         (sin0 (sine-frame-samples 1000.0 0.25 0))
+         (sin1 (sine-frame-samples 1000.0 0.25 480))
          (r1 (sc/sched-process pw sw0 (list sin0) 480))
          (r2 (sc/sched-process pw (sc/schedout-state r1) (list sin1) 480))
          (sw-rst (cdr (sc/sched-init pw (sc/schedout-state r2) 48000)))
@@ -144,13 +158,13 @@
          (r2b (sc/sched-process pw (sc/schedout-state r1b) (list sin1) 480))
          (ok-rst (fx= (fnv-f32-list (car (sc/schedout-outs r2)) 2166136261)
                       (fnv-f32-list (car (sc/schedout-outs r2b)) 2166136261))))
-    (cond
-      ((not ok-sil1) (progn (print-err "[FAIL] initial silence state-trace failed") 1))
-      ((not ok-sin) (progn (print-err (cat "[FAIL] 1kHz Ex scale failed: Ex[5]=" (str ex5))) 1))
-      ((not ok-freeze) (progn (print-err "[FAIL] silence freeze state-trace failed") 1))
-      ((not ok-nan) (progn (print-err "[FAIL] NaN/Inf resilience failed") 1))
-      ((not ok-rst) (progn (print-err "[FAIL] _init reset repeatability failed") 1))
-      (t (progn (print (cat "[OK] semantics & trace: Ex[5]=" (str ex5) " (1kHz peak), silence freeze, NaN/Inf, _init reset PASS")) 0)))))
+    (cons (if ok-rst "" "[FAIL] _init reset repeatability failed") "")))
+;; Report the first failed trace, or the pass line with the measured `Ex[5]`.
+(def- test-semantics-and-trace ((traces (list (pair str str))) (ex5 str)) -> i64 !io
+  (cond
+    ((null traces) (progn (print (cat "[OK] semantics & trace: Ex[5]=" ex5 " (1kHz peak), silence freeze, NaN/Inf, _init reset PASS")) 0))
+    ((equal (car (car traces)) "") (test-semantics-and-trace (cdr traces) ex5))
+    (t (progn (print-err (car (car traces))) 1))))
 ;; An emitter's bytes, or its diagnostic as the stopping error.
 (def- emitted ((r (res/Result str str)) (what str)) -> str
   (match r ((res/Ok b) b) ((res/Err m) (error (cat what ": " m)))))
@@ -208,28 +222,54 @@
            (o (host/sched-block p st (list fr) 480)))
       (parity-data p (sc/schedout-state o) (fx+ f 1)
                    (host/pack-frame input fr) (host/pack-block output (sc/schedout-outs o))))))
+;; Program of one parity row, and the backend legs that run it.
+(struct Row (name str) (make (fn (bool) sc/Program !pure)) (fused bool) (legs str))
+;; Fused kernels run native; unfused kernels run Wasm, and C11 covers both profiles.
+(def- parity-rows () -> (list Row)
+  (list (make-row "W8b fused" rnn/w8b-neural-ns-program t "cxa") (make-row "W10c fused" rnn/w10c-neural-voice-program t "cxa")
+        (make-row "W8b unfused" rnn/w8b-neural-ns-program nil "cnb") (make-row "W10c unfused" rnn/w10c-neural-voice-program nil "cnb")))
+;; Build the program of a row.
+(def- row-program ((r Row)) -> sc/Program (funcall (row-make r) (row-fused r)))
+;; Six-frame scheduler reference of a row.
+(def- row-data ((r Row)) -> (pair str str)
+  (let ((p (row-program r)))
+    (parity-data p (host/sched-start p 48000 nil) 0 (strbuf-new 8192) (strbuf-new 8192))))
+;; Every scheduler trace with its rough cost in seconds: three semantic traces, then one per parity row.
+(def- traces ((rows (list Row))) -> (list (pair i64 (fn () (pair str str) !pure)))
+  (cons (cons 12 semantic-trace) (cons (cons 4 nan-trace) (cons (cons 6 reset-trace) (row-tasks rows)))))
+;; One six-frame task per parity row.
+(def- row-tasks ((rows (list Row))) -> (list (pair i64 (fn () (pair str str) !pure)))
+  (if (null rows) nil
+    (let ((r (car rows))) (cons (cons 5 (lambda () -> (pair str str) (row-data r))) (row-tasks (cdr rows))))))
+;; Programs of the parity rows, whose C11 is compiled in one pool.
+(def- row-programs ((rows (list Row))) -> (list sc/Program)
+  (if (null rows) nil (cons (row-program (car rows)) (row-programs (cdr rows)))))
 ;; Compare the legs of `legs` against every scheduler output word.
-(def- parity-case ((h host/Hosts) (dir str) (name str) (p sc/Program) (legs str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((data (parity-data p (host/sched-start p 48000 nil) 0 (strbuf-new 8192) (strbuf-new 8192)))
+(def- parity-case ((h host/Hosts) (dir str) (r Row) (data (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((name (row-name r)) (p (row-program r)) (legs (row-legs r))
          (bs (host/backend-verdicts h dir p 48000 480 6 (car data) nil 524288 legs ""
                (lambda ((got str)) -> bool (equal got (cdr data))))))
     (if (host/all-verdicts bs)
       (progn (print (cat "[OK] " name " 0-ULP vs sched" (if (host/hosts-cc h) " (including C11)" ""))) 0)
       (progn (print-err (cat "[FAIL] " name " parity (C11/x64/a64/node/bun): " (format-sexp bs))) 1))))
-;; Fused kernels run native; unfused kernels run Wasm, and C11 covers both profiles.
-(def- test-0ulp-backends ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+;; Run every parity row against its reference; a missing reference fails.
+(def- parity-cases ((h host/Hosts) (dir str) (rows (list Row)) (refs (list (pair str str)))) -> i64 (!io !fs !fs-ro !exec)
+  (cond ((and (null rows) (null refs)) 0)
+        ((or (null rows) (null refs)) (error "rnnoise_test: parity rows and references differ in number"))
+        (t (fx+ (parity-case h dir (car rows) (car refs)) (parity-cases h dir (cdr rows) (cdr refs))))))
+;; Compile the C11 kernels together, then check each row on its compiled backends.
+(def- test-0ulp-backends ((dir str) (rows (list Row)) (refs (list (pair str str)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((h (host/hosts "rnnoise_test" "bun")))
-    (fx+ (fx+ (parity-case h dir "W8b fused" (rnn/w8b-neural-ns-program t) "cxa")
-              (parity-case h dir "W10c fused" (rnn/w10c-neural-voice-program t) "cxa"))
-         (fx+ (parity-case h dir "W8b unfused" (rnn/w8b-neural-ns-program nil) "cnb")
-              (parity-case h dir "W10c unfused" (rnn/w10c-neural-voice-program nil) "cnb")))))
+    (host/prebuild-c11 dir (host/hosts-cc h) (host/parity-flags) (row-programs rows))
+    (parity-cases h dir rows refs)))
 ;; Entry point: returns 0 on full pass.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "adsp_rnnoise_t"
     (lambda ((tdir str))
-      (let* ((f1 (test-fft960-roundtrip))
-             (f2 (test-semantics-and-trace))
+      (let* ((rows (parity-rows)) (refs (host/run-tasks (host/suite-jobs) (traces rows)))
+             (f1 (test-fft960-roundtrip))
+             (f2 (test-semantics-and-trace (list (nth 0 refs) (nth 1 refs) (nth 2 refs)) (cdr (nth 0 refs))))
              (f3 (audit-4be "w8b_neural_ns" (rnn/w8b-neural-ns-program t) (rnn/w8b-neural-ns-program nil) tdir t))
              (f4 (audit-4be "w10c_neural_voice" (rnn/w10c-neural-voice-program t) (rnn/w10c-neural-voice-program nil) tdir nil))
-             (f5 (test-0ulp-backends tdir)))
+             (f5 (test-0ulp-backends tdir rows (cdr (cdr (cdr refs))))))
         (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))))

@@ -385,11 +385,13 @@
                (dh/emit-rate-kernels (lambda ((sr i64)) -> sc/Program (kw5/agc2-standalone sr t))
                  (list 16000 32000 48000) (dh/under dir "a16.c a32.c a48.c") ""))))))
 ;; The upstream compiler and checkout gate only the real AGC2 comparison.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "adsp_v2_par"
     (lambda ((dir str))
       (let* ((h (host/hosts "voice2_parity_test" ""))
              (native (or (host/hosts-native h) (not (null (host/hosts-qemu h))))))
+        (host/prebuild-c11 dir (host/hosts-cc h) (host/parity-flags)
+          (list (kw5/agc2-standalone 16000 t) (kw5/w9-aec 16000 t) (kw5/w9-aec 48000 t) (kw5/w10b-voice-chain 16000 t)))
         (fx+ (fx+ (check-upstream dir) (check-v2-parity h dir))
              (fx+ (if (host/hosts-cc h) (run-quality h dir t) 0)
                   (if native (run-quality h dir nil)
