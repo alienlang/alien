@@ -1,7 +1,7 @@
 ;;; Freestanding Typed Alien-S leaves for the Linux LD_PRELOAD RT-safety interposer
 ;;; (`ext/audio_rt/native/adsp_interpose_s.aln`; zero GC, zero libc, zero UND, zero __atomic_*). Compiled via
 ;;; `--alien-s --hidden -O2 --verify-ir --emit-header adsp_interpose_s.h`, which generates the only C
-;;; declaration of these leaves. Builds without the object use the copies in `adsp_rt_interpose.c` itself.
+;;; declaration of these leaves. `adsp_rt_interpose.c` has no copies of them, so every build links the object.
 
 ;; One arena block at its smallest: the recorded size, then a 16-byte-aligned payload that is never empty.
 (struct-layout adsp_ip_block_t (size i64) (payload (array u8 16) :align 16))

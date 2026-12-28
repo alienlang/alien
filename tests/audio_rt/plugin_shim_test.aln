@@ -108,18 +108,19 @@
                      flags)))
 
 ;; Everything that builds from checked-in sources alone: the driver and the plugin FP leaf driver, the Pure-Alien bridge
-;; library, the RT interposer, the bytes-and-views leaves of the AUv3 callback bridge, the leaves behind the WASAPI shim
-;; (both with the headers their C includes) and the bridge's Typed Alien-S atomics.
-(def- source-jobs ((clang str) (root str) (tmp str) (target str)) -> (list Job)
+;; library, the RT interposer's two leaves, the bytes-and-views leaves of the AUv3 callback bridge, the leaves behind the
+;; WASAPI shim (all with the headers their C includes) and the bridge's Typed Alien-S atomics.
+(def- source-jobs ((root str) (tmp str) (target str)) -> (list Job)
   (let* ((libs (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt") "--strict-types"))
          (driver (append libs (list "--caps" "ffi,io"))))
     (list
       (alien-job "compile plugin_shim_driver" root tmp target "tests/audio_rt/plugin_shim_driver.aln" "plugin_shim_driver.o" driver)
       (alien-job "compile plugin_shim_bridge" root tmp target "tests/audio_rt/bridges/plugin_shim_bridge.aln" "psb_bridge.o"
                  (append libs (list "--lib" "--lib-prefix" "psb_" "--caps" "ffi")))
-      (cons "interposer compile"
-            (list clang "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
-                  "-ldl" "-pthread" "-o" (sh/path-join tmp "libadsp_rt_interpose.so")))
+      (alien-job "compile interposer arena leaf" root tmp target "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o"
+                 (list "--alien-s" "--hidden" "--emit-header" (sh/path-join tmp "adsp_interpose_s.h")))
+      (alien-job "compile interposer dispatch leaf" root tmp target "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s.o"
+                 (list "--alien-s" "--hidden" "--emit-header" (sh/path-join tmp "adsp_rt_interpose_leaf_s.h")))
       (alien-job "compile plugin_fp_leaf_driver" root tmp target "tests/audio_rt/bridges/plugin_fp_leaf_driver.aln" "plg_fp_leaf.o" driver)
       (alien-job "compile AUv3 render leaf" root tmp target "ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln" "adsp_auv3_render_leaf_s.o"
                  (list "--alien-s" "--hidden" "--allow-fp-simd" "--emit-struct-defs"
@@ -128,6 +129,14 @@
                  (list "--hidden" "--emit-header" (sh/path-join tmp "adsp_wasapi_leaf_s.h")))
       (alien-job "compile bridge atomics" root tmp target "tests/audio_rt/bridges/audio_bridge_atomic_s.aln" "audio_bridge_atomic.o"
                  (list "--alien-s" "--hidden" "--allow-static-mut")))))
+
+;; Link the RT interposer from its C source and leaves, or report why it can't be built.
+(def- build-interposer ((clang str) (root str) (tmp str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list clang "-shared" "-fPIC" "-O2" "-Wall" "-Wextra" (cat "-I" tmp)
+                              (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
+                              (sh/path-join tmp "adsp_interpose_s.o") (sh/path-join tmp "adsp_rt_interpose_leaf_s.o")
+                              "-ldl" "-pthread" "-o" (sh/path-join tmp "libadsp_rt_interpose.so")) "")))
+    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] interposer compile:\n" (at r 2))) nil))))
 
 ;; Audit the undefined symbols of the compiled `adsp_auv3_render_c.c` (`nm -u`).
 (def- audit-auv3-render-symbols ((obj str)) -> i64 (!io !exec)
@@ -307,8 +316,9 @@
   (let* ((leaf (native/compile-leaf-s-obj root tmp)) (plg (native/compile-plugin-leaf-s-obj root tmp))
          (clap (native/compile-clap-leaf-s-obj root tmp))
          (w32-ok (write-win32-fallback clang root (sh/path-join tmp "plg_leaf_win32.i")))
-         (jobs (source-jobs clang root tmp target)) (built (all-passed (pool jobs) jobs)))
-    (if (or (null leaf) (null plg) (null clap) (null bundle) (not w32-ok) (not built) (not (check-plugin-fp-header clang tmp))) nil
+         (jobs (source-jobs root tmp target)) (built (all-passed (pool jobs) jobs)))
+    (if (or (null leaf) (null plg) (null clap) (null bundle) (not w32-ok) (not built) (not (build-interposer clang root tmp))
+            (not (check-plugin-fp-header clang tmp))) nil
       (let* ((both (append (list leaf plg clap (sh/path-join tmp "adsp_native_core_leaf_s.o")
                                  (sh/path-join tmp "adsp_w1_biquad8.c") (sh/path-join tmp "adsp_w3_synth64.c")
                                  (sh/path-join tmp "adsp_w5_freeverb.c"))

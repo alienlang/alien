@@ -1,11 +1,11 @@
 ;;; tests/audio_rt/linux/rt_interpose_leaf_s_test.aln -- differential parity and mutation kills for the
 ;;; interposer dispatch leaves. The suite verifies the leaves for the host and AArch64, audits hidden and
-;;; undefined symbols where binutils exists, runs the same Alien oracle against the leaf object and the
-;;; standalone C dispatch, and catches leaf mutants plus C wrapper faults in each preload mode.
+;;; undefined symbols where binutils exists, runs an Alien oracle against the leaf object, and catches
+;;; leaf mutants plus C wrapper faults in the preload library.
 
 (import sh :as sh)
 (import str :as s)
-(import bridges.leaf_suite_helpers :only (host-target count-text first-missing alien-s-cmd plant! kill-count need! count-p all-p map-l c-cmd each))
+(import bridges.leaf_suite_helpers :only (host-target count-text first-missing alien-s-cmd plant! kill-count need! count-p all-p c-cmd each))
 
 ;; Assert a boolean condition, returning 0 so callers can sequence checks.
 (def- assert-true ((ok bool) (msg str)) -> i64 (need! ok (cat "[FAIL] rt_interpose_leaf_s_test: " msg)))
@@ -113,31 +113,6 @@
                        (cat "mutant " (at row 0) " must fail with rc=" (at row 3) ", got rc=" (str (at rr 0))))
           t))) (mutants)))
 
-;; Expose the ten dispatch functions from the original C bodies, changing binding without changing code.
-(def- run-standalone-mode ((cc str) (objcopy str) (src str) (tdir str) (driver str) (tag str)
-                           (flags (list str))) -> i64 !exec
-  (let* ((obj (sh/path-join tdir (cat tag ".o")))
-         (base (c-cmd cc (list "-O2" "-fPIC" "-Dinline=__attribute__((used))")))
-         (r (sh/exec-cmd (append base flags (list "-c" src "-o" obj)) "")))
-    (check-run r (cat "compile " tag))
-    (check-run (sh/exec-cmd (append (list objcopy) (map-l (lambda ((n str)) -> str (cat "--globalize-symbol=" n)) (leaf-syms))
-                                    (list obj)) "") (cat "expose " tag " dispatch symbols"))
-    (let ((out (run-oracle-obj cc tdir driver tag obj)))
-      (assert-true (and (fx= (at out 0) 0) (equal (at out 1) "cases=14124\n"))
-                   (cat tag " dispatch parity failed rc=" (str (at out 0)) ":\n" (at out 1) (at out 2))))))
-
-;; The original C unit must pass the full sweep plain and fortified, skipping only without objcopy.
-(def- run-standalone ((root str) (cc str) (tdir str) (driver str)) -> i64 (!io !exec)
-  (let ((objcopy (or (sh/which "objcopy") (sh/which "llvm-objcopy")))
-        (src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")))
-    (if (null objcopy)
-      (progn (print "[SKIP] rt_interpose_leaf_s_test (standalone dispatch sweeps): objcopy not found") 0)
-      (progn
-        (run-standalone-mode cc objcopy src tdir driver "oracle_standalone" nil)
-        (run-standalone-mode cc objcopy src tdir driver "oracle_standalone_fortified"
-                             (list "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_STANDALONE=1"))
-        1))))
-
 ;; Mutate C call sites only. Each row names its probe and exact exit status.
 (def- wrapper-faults () -> (list (vec str))
   (list
@@ -154,7 +129,7 @@
     (vec "clock-errno" "adsp_rt_ip_clock_nanosleep_result(r, errno, ENOSYS)"
          "adsp_rt_ip_clock_nanosleep_result(r, ENOSYS, errno)" "routes" "47")))
 
-;; Build the preload library with the selected production leaf mode and the wrapped lookup.
+;; Build the preload library with both leaf objects and the wrapped lookup.
 (def- build-preload ((base (list str)) (tdir str) (tag str) (src str)) -> str !exec
   (let* ((so (sh/path-join tdir (cat tag ".so")))
          (r (sh/exec-cmd (append base (list src (sh/path-join tdir "lookup.o")
@@ -172,29 +147,29 @@
                       ", got exit " (str (at r 0)) ":\n" (at r 1) (at r 2)))))
 
 ;; Run one fault per library build, so a compile failure or another crash cannot count as a kill.
-(def- run-wrapper-faults ((base (list str)) (tdir str) (bin str) (body str) (mode str)) -> i64 (!fs !fs-ro !exec)
+(def- run-wrapper-faults ((base (list str)) (tdir str) (bin str) (body str)) -> i64 (!fs !fs-ro !exec)
   (kill-count
     (lambda ((row (vec str))) -> bool
-      (let ((tag (cat mode "_" (at row 0))) (mut (sh/path-join tdir (cat mode "_" (at row 0) ".c"))))
+      (let ((tag (cat "wrapper_" (at row 0))) (mut (sh/path-join tdir (cat "wrapper_" (at row 0) ".c"))))
         (write-file mut (plant! (cat "[FAIL] rt_interpose_leaf_s_test: " tag " anchor must match once")
                                 body (at row 1) (at row 2)))
         (check-wrapper bin (build-preload base tdir tag mut) (at row 3) t (at row 4) "")
         t)) (wrapper-faults)))
 
-;; Build one preload mode and replay its probes against each fault, keeping exported calls in the PLT.
-(def- check-wrapper-mode ((cc str) (tdir str) (src str) (mode str) (leaf-args (list str))) -> i64 (!fs !fs-ro !exec)
+;; Build the preload library and replay its probes against each fault, keeping exported calls in the PLT.
+(def- check-preload ((cc str) (tdir str) (src str) (leaf-args (list str))) -> i64 (!fs !fs-ro !exec)
   (let* ((bin (sh/path-join tdir "wrapper_probe"))
          (base (append (c-cmd cc (list "-O2" "-fPIC"
                              "-fsemantic-interposition" "-shared"
                              "-D_FORTIFY_SOURCE=2" "-Wl,-z,defs" "-Wl,--wrap=dlsym" "-Wl,--defsym,__wrap_dlsym=ip_probe_lookup" (cat "-I" (sh/dirname src))))
                        leaf-args))
-         (so (build-preload base tdir mode src)))
+         (so (build-preload base tdir "preload" src)))
     (progn
       (check-wrapper bin so "read" nil "0" "OK read=4\n")
       (check-wrapper bin so "read" t "0" "OK read=4\n")
       (check-wrapper bin so "bounds" t "0" "")
       (check-wrapper bin so "routes" t "0" "")
-      (run-wrapper-faults base tdir bin (read-file src) mode))))
+      (run-wrapper-faults base tdir bin (read-file src)))))
 
 ;; The only layout constants the generated arena header may carry, since each one gets pinned in C.
 (def- arena-layout () -> (list str)
@@ -216,11 +191,9 @@
                    "generated arena header doesn't match the pinned block, cursor, gate and report layouts"))
     (check-run (sh/exec-cmd (list cc "-rdynamic" "-Wl,--defsym,fread_unlocked=ip_probe_unlocked" driver leaf "-ldl" "-o" bin) "")
                "link wrapper probe")
-    (let ((linked (check-wrapper-mode cc tdir src "linked" (list "-DADSP_INTERPOSE_USE_S=1" (cat "-I" tdir) arena leaf)))
-          (standalone (check-wrapper-mode cc tdir src "standalone" (list "-DADSP_INTERPOSE_STANDALONE=1"))))
-      (assert-true (and (fx= linked 6) (fx= standalone 6)) "expected all twelve wrapper faults")
-      (print (cat "[OK] rt_interpose_leaf_s_test: preload regression exited 0 with OK read=4 in both modes; "
-                  (str linked) " linked and " (str standalone) " standalone C wrapper faults killed"))
+    (let ((killed (check-preload cc tdir src (list (cat "-I" tdir) arena leaf))))
+      (assert-true (fx= killed 6) "expected all six wrapper faults")
+      (print (cat "[OK] rt_interpose_leaf_s_test: preload regression exited 0 with OK read=4; " (str killed) " C wrapper faults killed"))
       0)))
 
 ;; Compile and audit both targets, then run parity and the mutants inside temp directory tdir.
@@ -245,16 +218,11 @@
              (rr (run-oracle-obj cc tdir driver "oracle_leaf" obj)))
         (assert-true (and (fx= (at rr 0) 0) (equal (at rr 1) "cases=14124\n"))
                      (cat "dispatch leaf parity failed rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
-        (let* ((standalone (run-standalone root cc tdir driver))
-               (killed (run-mutants root cc tdir target driver (read-file src))))
+        (let ((killed (run-mutants root cc tdir target driver (read-file src))))
           (assert-true (fx= killed 10) "expected all ten dispatch leaf mutants")
           (check-wrappers root cc tdir target obj driver)
           (print (cat "[OK] rt_interpose_leaf_s_test: 10 dispatch leaves verified on x86-64 and AArch64 "
-                      "(--verify-ir, header 10/10), " (s/trim (at rr 1)) " differential cases green on "
-                      (if (fx= standalone 1)
-                        "each of the linked, plain standalone and fortified standalone builds"
-                        "the linked build (standalone sweeps skipped)")
-                      ", " (str killed) " mutants killed"))
+                      "(--verify-ir, header 10/10), " (s/trim (at rr 1)) " differential cases green, " (str killed) " mutants killed"))
           0)))))
 
 ;; Suite entry point: skips cleanly off Linux or without a C compiler, and otherwise runs everything.
