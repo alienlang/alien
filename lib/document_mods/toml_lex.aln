@@ -16,7 +16,7 @@
           scan-bare-borrow scan-key-eq scan-basic-short scan-dt-end fast-eol
           slice-eq-fast? hash-slice-512 hash-slice-256 parse-simple-f64-fast parse-exp-f64-fast
           push-datetime-fields! push-valid-datetime-sb! datetime-valid-fields? expect-eol parse-hdr-line
-          push-key-eq-sb fmt-hdr-sb ensure-pre fmt-err!)
+          push-key-eq-sb push-key-str-sb push-nl! fmt-hdr-sb ensure-pre fmt-err!)
 
   (import result :as res)
   (import json_scan :as jscan)
@@ -1052,36 +1052,42 @@
       (skip-hi-bytes s (fx+ i 1) n)
       i))
 
-  ;; Single-pass UTF-8-validating TOML basic-string escaper starting at first special j (exact UTF-8 > size error precedence).
-  (def- esc-loop-sb ((s str) (i i64) (j i64) (n i64) (max-out i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= j n)
-      (let ((seg (fx- n i)))
-        (if (fx> (fx+ seg 1) (fx- max-out (strbuf-len sb)))
-          (fmt-err! sb 1)
-          (strbuf-push-byte! (if (fx> seg 0) (strbuf-push-slice! sb s i n) sb) 34)))
-      (let ((b (byte s j)))
-        (if (fx>= b 128)
-          (let ((ulen (jscan/utf8-len s j n)))
-            (if (fx= ulen 0)
-              (fmt-err! sb 2)
-              (let ((nxt (fx+ j ulen)))
-                (esc-loop-sb s i (scan-basic-spec-del s nxt n) n max-out sb))))
-          (let* ((seg (fx- j i)) (nxt (fx+ j 1)) (lo (fxand b 15))
-                 (w (cond ((fx= b 34) 8796) ((fx= b 92) 23644) ((fx= b 10) 28252) ((fx= b 9) 29788)
-                          ((fx= b 13) 29276) ((fx= b 8) 25180) ((fx= b 12) 26204) (t 0))))
-            (if (fx> (fx+ seg (if (fx= w 0) 7 3)) (fx- max-out (strbuf-len sb)))
-              (fmt-err! sb (if (utf8-valid? s) 1 2))
-              (let (((sb1 !strbuf) (if (fx> seg 0) (strbuf-push-slice! sb s i j) sb)))
-                (esc-loop-sb s nxt (scan-basic-spec-del s nxt n) n max-out
-                             (if (fx= w 0)
-                               (strbuf-push-u16! (strbuf-push-u32! sb1 808482140)
-                                                 (fxor (fx+ 48 (fxshr b 4)) (fxshl (fx+ lo (if (fx< lo 10) 48 55)) 8)))
-                               (strbuf-push-u16! sb1 w))))))))))
-
-  ;; Escapes s directly into sb as a TOML basic string "..." using inline overlapping 8B/4B carry-free SWAR.
-  (def- push-basic-str-sb ((sb !strbuf) (max-out i64) (s str)) -> !strbuf
+  ;; TOML basic-string escaper starting at first special j; invalid UTF-8 is reported before any size error. The first byte
+  ;; >= 128 validates the rest of s once, and utf8? then lets the scan pass over such bytes.
+  (def- esc-loop-sb ((sb !strbuf) (s str) (i i64) (j i64) (max-out i64) (utf8? bool)) -> !strbuf
     (let ((n (len s)))
-      (if (fx> (fx+ n 2) (fx- max-out (strbuf-len sb))) (fmt-err! sb (if (utf8-valid? s) 1 2))
+      (if (fx>= j n)
+        (let ((seg (fx- n i)))
+          (if (fx> (fx+ seg 1) (fx- max-out (strbuf-len sb)))
+            (fmt-err! sb 1)
+            (strbuf-push-byte! (if (fx> seg 0) (strbuf-push-slice! sb s i n) sb) 34)))
+        (let ((b (byte s j)))
+          (if (fx>= b 128)
+            (if (fx< (jscan/scan-utf8 s j n) n) (fmt-err! sb 2)
+              (esc-loop-sb sb s i (scan-basic-del-utf8 s j n) max-out t))
+            (let* ((seg (fx- j i)) (nxt (fx+ j 1)) (lo (fxand b 15))
+                   (w (cond ((fx= b 34) 8796) ((fx= b 92) 23644) ((fx= b 10) 28252) ((fx= b 9) 29788)
+                            ((fx= b 13) 29276) ((fx= b 8) 25180) ((fx= b 12) 26204) (t 0))))
+              (if (fx> (fx+ seg (if (fx= w 0) 7 3)) (fx- max-out (strbuf-len sb)))
+                (fmt-err! sb (if (utf8-valid? s) 1 2))
+                (let (((sb1 !strbuf) (if (fx> seg 0) (strbuf-push-slice! sb s i j) sb)))
+                  (esc-loop-sb (if (fx= w 0)
+                                 (strbuf-push-u16! (strbuf-push-u32! sb1 808482140)
+                                                   (fxor (fx+ 48 (fxshr b 4)) (fxshl (fx+ lo (if (fx< lo 10) 48 55)) 8)))
+                                 (strbuf-push-u16! sb1 w))
+                               s nxt (if utf8? (scan-basic-del-utf8 s nxt n) (scan-basic-spec-del s nxt n)) max-out utf8?)))))))))
+
+  ;; Appends the newline that ends a `key = value` line, unless mode bit 3 marks an inline table; passes on and emits 1-byte
+  ;; sentinels on error.
+  (def- push-nl! ((sb !strbuf) (max-out i64) (mode i64)) -> !strbuf
+    (let ((n (strbuf-len sb)))
+      (cond ((or (not (fx= (fxand mode 8) 0)) (fx= n 1)) sb) ((fx>= n max-out) (fmt-err! sb 1)) (t (strbuf-push-byte! sb 10)))))
+
+  ;; Escapes s directly into sb as a TOML basic string "..." using inline overlapping 8B/4B carry-free SWAR. mode bit 0 is set
+  ;; when the caller already emitted the opening quote, and bit 3 clear when a newline follows the closing one.
+  (def- push-basic-str-sb ((sb !strbuf) (max-out i64) (s str) (mode i64)) -> !strbuf
+    (let* ((n (len s)) (room (fx- (fx- max-out (strbuf-len sb)) (fx- 2 (fxand mode 1)))))
+      (if (fx> n room) (fmt-err! sb (if (utf8-valid? s) 1 2))
         (let ((j (cond
                    ((and (fx>= n 8) (fx<= n 16)
                          (u64= (u64-or (basic-spec-del-u64 (bytes-u64-at s 0))
@@ -1090,10 +1096,12 @@
                          (fx= (fxor (basic-spec-del-u32 (bytes-u32-at s 0))
                                     (basic-spec-del-u32 (bytes-u32-at s (fx- n 4)))) 0)) n)
                    (t (scan-basic-spec-del s 0 n))))
-              ((sb1 !strbuf) (strbuf-push-byte! sb 34)))
-          (if (fx>= j n)
-            (strbuf-push-byte! (strbuf-push-str! sb1 s) 34)
-            (esc-loop-sb s 0 j n max-out sb1))))))
+              ((sb1 !strbuf) (if (fx= (fxand mode 1) 0) (strbuf-push-byte! sb 34) sb)))
+          (cond
+            ((fx< j n) (push-nl! (esc-loop-sb sb1 s 0 j max-out nil) max-out mode))
+            ((not (fx= (fxand mode 8) 0)) (strbuf-push-byte! (strbuf-push-str! sb1 s) 34))
+            ((fx= n room) (fmt-err! sb1 1))
+            (t (strbuf-push-u16! (strbuf-push-str! sb1 s) 2594)))))))
 
   ;; Returns t when k can be emitted unquoted as a TOML bare key using inline overlapping 8B/4B carry-free SWAR.
   (def- bare-key? ((k str)) -> bool
@@ -1584,19 +1592,32 @@
   (def- push-key-sb ((sb !strbuf) (max-out i64) (k str)) -> !strbuf
     (if (bare-key? k)
       (if (fx> (len k) (fx- max-out (strbuf-len sb))) (fmt-err! sb 1) (strbuf-push-str! sb k))
-      (push-basic-str-sb sb max-out k)))
+      (push-basic-str-sb sb max-out k 8)))
 
-  ;; Emits a TOML key segment followed by " = " into sb in one fused fast check; emits sentinel on error.
-  (def- push-key-eq-sb ((sb !strbuf) (max-out i64) (k str)) -> !strbuf
-    (if (bare-key? k)
-      (if (fx> (fx+ (len k) 3) (fx- max-out (strbuf-len sb)))
-        (fmt-err! sb 1)
-        (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-str! sb k) 15648) 32))
-      (let (((sb1 !strbuf) (push-basic-str-sb sb max-out k)))
-        (cond
-          ((fx= (strbuf-len sb1) 1) sb1)
-          ((fx> 3 (fx- max-out (strbuf-len sb1))) (fmt-err! sb1 1))
-          (t (strbuf-push-byte! (strbuf-push-u16! sb1 15648) 32))))))
+  ;; Emits a TOML key segment and " = " into sb; emits sentinel on error. mode bit 0 is set when ", " comes first, bit 2 when
+  ;; k is not known to be a bare key, and bit 3 inside an inline table.
+  (def- push-key-eq-sb ((sb !strbuf) (max-out i64) (k str) (mode i64)) -> !strbuf
+    (cond
+      ((fx= (fxand mode 1) 0)
+       (if (or (fx= (fxand mode 4) 0) (bare-key? k))
+         (if (fx> (fx+ (len k) 3) (fx- max-out (strbuf-len sb))) (fmt-err! sb 1)
+           (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-str! sb k) 15648) 32))
+         (let (((s1 !strbuf) (push-basic-str-sb sb max-out k 8)))
+           (cond
+             ((fx= (strbuf-len s1) 1) s1)
+             ((fx> 3 (fx- max-out (strbuf-len s1))) (fmt-err! s1 1))
+             (t (strbuf-push-byte! (strbuf-push-u16! s1 15648) 32))))))
+      ((fx> 2 (fx- max-out (strbuf-len sb))) (fmt-err! sb 1))
+      (t
+       (push-key-eq-sb (strbuf-push-u16! sb 8236) max-out k (fxand mode -2)))))
+  ;; Emits what push-key-eq-sb does, then the basic string s and the end of its line. A known bare key outside inline tables
+  ;; shares one append between " = " and the opening quote.
+  (def- push-key-str-sb ((sb !strbuf) (max-out i64) (k str) (mode i64) (s str)) -> !strbuf
+    (if (fx= (fxand mode 13) 0)
+      (if (fx> (fx+ (len k) 3) (fx- max-out (strbuf-len sb))) (fmt-err! sb 1)
+        (push-basic-str-sb (strbuf-push-u32! (strbuf-push-str! sb k) 572538144) max-out s 1))
+      (let (((s1 !strbuf) (push-key-eq-sb sb max-out k mode)))
+        (if (fx= (strbuf-len s1) 1) s1 (push-basic-str-sb s1 max-out s (fxand mode 8))))))
 
   ;; Joins path keys ks (outermost first) into one dotted prefix k1.k2... using leading '.' sentinel; returns 1B err code on failure.
   (def- fmt-prefix-sb ((ks (list str)) (lim i64) (first? bool) (sb !strbuf)) -> str

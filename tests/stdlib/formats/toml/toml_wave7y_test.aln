@@ -1010,6 +1010,162 @@
       (ck-err-w "open-reuse bare CR before bad UTF-8" "bare carriage return" (toml/toml-parse (cat "a = 1\r" (bytes-byte 255) "\n")))
       (ck-err-w "open-reuse valid UTF-8 then bare CR then bad UTF-8" "bare carriage return" (toml/toml-parse (cat "a = \"" e1 "\"\r" (bytes-byte 255) "\n"))))))
 
+;; Returns t when formatting v succeeds with exactly want at a cap of its length or more, and fails for size at every lower cap.
+(def- fmt-caps-ok? ((v toml/TomlVal) (want str) (cap i64)) -> bool
+  (if (fx< cap 0) t
+    (and (equal (toml/toml-format-opts v cap)
+                (if (fx>= cap (len want)) (res/Ok want) (res/Err "toml: formatted output exceeds size limit")))
+         (fmt-caps-ok? v want (fx- cap 1)))))
+
+;; Checks the text of v and every output cap up to it.
+(def- ck-fmt-caps ((label str) (v toml/TomlVal) (want str) (fails (list str))) -> (list str)
+  (->> fails (ck label (equal (toml/toml-format v) (res/Ok want))) (ck (cat label " caps") (fmt-caps-ok? v want (fx+ (len want) 2)))))
+
+;; Prepends n tables <pre>_t1..<pre>_t<n>, each holding `<pre><index> = <index>` lines from 0 to w-1, onto acc.
+(def- shape-tabs ((pre str) (n i64) (w i64) (acc (list (pair str toml/TomlVal)))) -> (list (pair str toml/TomlVal))
+  (if (fx<= n 0) acc (shape-tabs pre (fx- n 1) w (cons (cons (cat pre "_t" (str n)) (toml/toml-table (shape-kvs pre w nil))) acc))))
+
+;; Builds w entries `<pre><index> = <index>` in order.
+(def- shape-kvs ((pre str) (w i64) (acc (list (pair str toml/TomlVal)))) -> (list (pair str toml/TomlVal))
+  (if (fx<= w 0) acc (shape-kvs pre (fx- w 1) (cons (cons (cat pre (str (fx- w 1))) (toml/toml-int (fx- w 1))) acc))))
+
+;; Prepends n one-key tables t1..t<n> whose key is `<index>x`, so every table has its own shape, onto acc.
+(def- odd-tabs ((n i64) (acc (list (pair str toml/TomlVal)))) -> (list (pair str toml/TomlVal))
+  (if (fx<= n 0) acc
+    (odd-tabs (fx- n 1) (cons (cons (cat "t" (str n)) (toml/toml-table (list (cons (cat (str n) "x") (toml/toml-int n))))) acc))))
+
+;; Prepends n copies of v onto acc.
+(def- rep-val ((v toml/TomlVal) (n i64) (acc (list toml/TomlVal))) -> (list toml/TomlVal)
+  (if (fx<= n 0) acc (rep-val v (fx- n 1) (cons v acc))))
+
+;; Wraps v in d nested one-key tables.
+(def- make-deep-tab ((d i64) (v toml/TomlVal)) -> toml/TomlVal
+  (if (fx<= d 0) v (make-deep-tab (fx- d 1) (toml/toml-table (list (cons "k" v))))))
+
+;; Text of the tables that odd-tabs builds.
+(def- odd-text ((i i64) (n i64) (acc str)) -> str
+  (if (fx> i n) acc (odd-text (fx+ i 1) n (cat acc (if (fx= i 1) "" "\n") "[t" (str i) "]\n" (str i) "x = " (str i) "\n"))))
+
+;; Text of the entries that shape-kvs builds for prefix k.
+(def- kv-lines ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (kv-lines (fx+ i 1) n (cat acc "k" (str i) " = " (str i) "\n"))))
+
+;; Returns t when doc fails to parse with exactly the duplicate key error.
+(def- dup-doc? ((doc str)) -> bool
+  (match (toml/toml-parse doc) ((res/Err e) (equal e "toml: duplicate key")) (_ nil)))
+
+;; Returns t when repeating any one of keys k0..k<n-1> after all n of them is a duplicate key error in a section, an inline
+;; table and the serializer.
+(def- every-dup? ((i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (let ((d (cat "k" (str i) " = 2")))
+        (and (dup-doc? (cat (num-lines "k" " = 1\n" 0 n "") d "\n"))
+             (dup-doc? (cat "a = { " (num-lines "k" " = 1, " 0 n "") d " }\n"))
+             (equal (toml/toml-format (toml/toml-table (append (shape-kvs "k" n nil) (list (cons (cat "k" (str i)) (toml/toml-int 2))))))
+                    (res/Err "toml: duplicate key in table"))
+             (every-dup? (fx+ i 1) n)))))
+
+;; Tests the serializer's shared table shapes, fused line ends, UTF-8 escaping and nested values, and duplicate keys that
+;; the parser finds through its key map.
+(def- test-format-shapes ((fails (list str))) -> (list str)
+  (let* ((one (toml/toml-int 1)) (tru (toml/toml-bool t)) (sx (toml/toml-str "x")) (dup-err (res/Err "toml: duplicate key in table"))
+         (ab (toml/toml-table (list (cons "a" one) (cons "b" sx))))
+         (ab2 (toml/toml-table (list (cons "a" sx) (cons "b" (toml/toml-table (list (cons "c" one)))))))
+         (ab3 (toml/toml-table (list (cons "a" ab) (cons "b" (toml/toml-array (list ab ab))))))
+         (aa (toml/toml-table (list (cons "a" one) (cons "a" sx))))
+         (abb (toml/toml-table (list (cons "a" one) (cons "b" sx) (cons "b" sx))))
+         (q1 (toml/toml-table (list (cons "a b" one) (cons "c" sx)))) (q2 (toml/toml-table (list (cons "a b" sx) (cons "c" one))))
+         (none (toml/toml-table nil)) (e1 (cat (bytes-byte 195) (bytes-byte 169))) (ja (cat (bytes-byte 230) (bytes-byte 151) (bytes-byte 165)))
+         (wide (shape-kvs "k" 30 nil)) (wide-dup (cons (cons "k29" one) wide))
+         (inner9 (make-deep-arr 9 (toml/toml-table (list (cons "p" one) (cons "q r" (toml/toml-array (list ab none (toml/toml-array nil)))))))))
+    (->> fails
+      (ck-fmt-caps "shapes siblings" (toml/toml-table (list (cons "s" ab) (cons "t" ab) (cons "u" ab)))
+                   "[s]\na = 1\nb = \"x\"\n\n[t]\na = 1\nb = \"x\"\n\n[u]\na = 1\nb = \"x\"\n")
+      (ck-fmt-caps "shapes same keys, other kinds" (toml/toml-table (list (cons "s" ab) (cons "t" ab2) (cons "u" ab3) (cons "v" ab)))
+                   (cat "[s]\na = 1\nb = \"x\"\n\n[t]\na = \"x\"\n\n[t.b]\nc = 1\n\n[u.a]\na = 1\nb = \"x\"\n\n[[u.b]]\na = 1\nb = \"x\"\n\n"
+                        "[[u.b]]\na = 1\nb = \"x\"\n\n[v]\na = 1\nb = \"x\"\n"))
+      (ck-fmt-caps "shapes quoted keys" (toml/toml-table (list (cons "s" q1) (cons "t" ab) (cons "u" q2)))
+                   "[s]\n\"a b\" = 1\nc = \"x\"\n\n[t]\na = 1\nb = \"x\"\n\n[u]\n\"a b\" = \"x\"\nc = 1\n")
+      (ck-fmt-caps "shapes quoted header key turns direct" (toml/toml-table (list (cons "s" (toml/toml-table (list (cons "a b" ab) (cons "c" one)))) (cons "t" q1) (cons "u" none)))
+                   "[s]\nc = 1\n\n[s.\"a b\"]\na = 1\nb = \"x\"\n\n[t]\n\"a b\" = 1\nc = \"x\"\n\n[u]\n")
+      (ck-fmt-caps "inline quoted keys of containers" (toml/toml-table (list (cons "r" (toml/toml-array (list one (toml/toml-table (list (cons "a b" ab) (cons "c d" (toml/toml-array (list q1))))))))))
+                   "r = [1, { \"a b\" = { a = 1, b = \"x\" }, \"c d\" = [{ \"a b\" = 1, c = \"x\" }] }]\n")
+      (ck-fmt-caps "shapes empty tables" (toml/toml-table (list (cons "s" none) (cons "t" none) (cons "u" (toml/toml-table (list (cons "v" none) (cons "w" none))))))
+                   "[s]\n\n[t]\n\n[u.v]\n\n[u.w]\n")
+      (ck-fmt-caps "shapes inline rows" (toml/toml-table (list (cons "r" (toml/toml-array (list one ab ab none q1 q2 ab)))))
+                   "r = [1, { a = 1, b = \"x\" }, { a = 1, b = \"x\" }, {}, { \"a b\" = 1, c = \"x\" }, { \"a b\" = \"x\", c = 1 }, { a = 1, b = \"x\" }]\n")
+      (ck-fmt-caps "values past native nesting" (toml/toml-table (list (cons "d" inner9) (cons "e" tru)))
+                   "d = [[[[[[[[[{ p = 1, \"q r\" = [{ a = 1, b = \"x\" }, {}, []] }]]]]]]]]]\ne = true\n")
+      (ck-fmt-caps "line ends" (toml/toml-table (list (cons "a" sx) (cons "b" (toml/toml-str "")) (cons "c" (toml/toml-str "tab\there")) (cons "d" (toml/toml-array nil)) (cons "s" none)
+                                                      (cons "e" (toml/toml-float 1.5)) (cons "f" (toml/toml-datetime (toml/toml-local-date 2026 1 2))) (cons "g h" sx)))
+                   "a = \"x\"\nb = \"\"\nc = \"tab\\there\"\nd = []\ne = 1.5\nf = 2026-01-02\n\"g h\" = \"x\"\n\n[s]\n")
+      (ck-fmt-caps "UTF-8 and escapes" (toml/toml-table (list (cons "a" (toml/toml-str (cat e1 "\"" ja "\\" e1))) (cons "b" (toml/toml-str (cat "x\"" ja (bytes-byte 127) e1 "\n")))
+                                                              (cons e1 (toml/toml-str (cat "long ascii prefix " ja ja ja ja)))))
+                   (cat "a = \"" e1 "\\\"" ja "\\\\" e1 "\"\nb = \"x\\\"" ja "\\u007F" e1 "\\n\"\n\"" e1 "\" = \"long ascii prefix " ja ja ja ja "\"\n"))
+      (ck "UTF-8 error after valid text and escape"
+          (equal (toml/toml-format (toml/toml-table (list (cons "a" (toml/toml-str (cat e1 "\"" ja "abc" (bytes-byte 195)))))))
+                 (res/Err "toml: invalid UTF-8 in string")))
+      (ck "UTF-8 error wins over size"
+          (equal (toml/toml-format-opts (toml/toml-table (list (cons "a" (toml/toml-str (cat "\"" e1 "\"" (bytes-byte 255)))))) 6)
+                 (res/Err "toml: invalid UTF-8 in string")))
+      (ck "shapes dup after known shape" (equal (toml/toml-format (toml/toml-table (list (cons "s" ab) (cons "t" aa)))) dup-err))
+      (ck "shapes dup after full match" (equal (toml/toml-format (toml/toml-table (list (cons "s" ab) (cons "t" abb)))) dup-err))
+      (ck "shapes dup in array of tables" (equal (toml/toml-format (toml/toml-table (list (cons "s" (toml/toml-array (list ab ab abb)))))) dup-err))
+      (ck "shapes dup in inline row" (equal (toml/toml-format (toml/toml-table (list (cons "s" (toml/toml-array (list one ab abb)))))) dup-err))
+      (ck "shapes dup in 31-key row" (equal (toml/toml-format (toml/toml-table (list (cons "s" (toml/toml-array (list one (toml/toml-table wide) (toml/toml-table wide-dup))))))) dup-err))
+      (ck "shapes 20 different, then a duplicate"
+          (and (equal (toml/toml-format (toml/toml-table (odd-tabs 20 nil))) (res/Ok (odd-text 1 20 "")))
+               (equal (toml/toml-format (toml/toml-table (odd-tabs 20 (list (cons "z" aa))))) dup-err)))
+      (ck "shapes quoted keys after 16 others"
+          (equal (toml/toml-format (toml/toml-table (odd-tabs 16 (list (cons "y" q1) (cons "z" q2)))))
+                 (res/Ok (cat (odd-text 1 16 "") "\n[y]\n\"a b\" = 1\nc = \"x\"\n\n[z]\n\"a b\" = \"x\"\nc = 1\n"))))
+      (ck "2,200 containers in a row past native nesting"
+          (match (toml/toml-format (toml/toml-table (list (cons "a" (make-deep-arr 10 (toml/toml-array (rep-val (toml/toml-array (list one)) 1100 (rep-val ab 1100 nil))))))))
+            ((res/Ok x) (fx= (len x) 27525)) (_ nil)))
+      (ck "table depth limit comes before a duplicate below it"
+          (equal (toml/toml-format (make-deep-tab 1026 aa)) (res/Err "toml: formatting exceeds max depth")))
+      (ck "duplicate at the depth limit" (equal (toml/toml-format (make-deep-tab 1024 aa)) dup-err))
+      (ck "shapes wide siblings round-trip"
+          (let ((v (toml/toml-table (shape-tabs "k" 5 30 (shape-tabs "field_1" 5 24 nil)))))
+            (match (toml/toml-format (toml/toml-table (list (cons "a" v) (cons "b" (toml/toml-array (list one v v))))))
+              ((res/Ok x) (match (toml/toml-parse x) ((res/Ok w) (toml/toml-equal? w (toml/toml-table (list (cons "b" (toml/toml-array (list one v v))) (cons "a" v))))) (_ nil)))
+              (_ nil))))
+      (ck "wide table quotes a late key after a sub-table"
+          (equal (toml/toml-format (toml/toml-table (cons (cons "s" none) (append (shape-kvs "k" 26 nil) (list (cons "a b" one))))))
+                 (res/Ok (cat (kv-lines 0 26 "") "\"a b\" = 1\n\n[s]\n"))))
+      (ck "every key of 16 repeated" (every-dup? 0 16)) (ck "every key of 17 repeated" (every-dup? 0 17)) (ck "every key of 24 repeated" (every-dup? 0 24))
+      (ck "every key of 26 repeated" (every-dup? 0 26))
+      (ck-err-w "parse 26th inline key duplicate" "duplicate key" (toml/toml-parse (cat "a = { " (num-lines "k" " = 1, " 0 25 "") "k24 = 2, z = 1 }\n")))
+      (ck-err-w "parse last inline key duplicate" "duplicate key" (toml/toml-parse (cat "a = { " (num-lines "k" " = 1, " 0 25 "") "k3 = 2 }\n")))
+      (ck-err-w "parse 24th inline key duplicate" "duplicate key" (toml/toml-parse (cat "a = { " (num-lines "k" " = 1, " 0 23 "") "k22 = 2 }\n")))
+      (ck-err-w "parse 40th key duplicate" "duplicate key" (toml/toml-parse (cat (num-lines "key_" " = 1\n" 0 39 "") "key_38 = 2\n"))))))
+
+;; Checks depth accounting across formatter frames and duplicate keys in the small and wide table paths.
+(def- test-depth-and-duplicate-boundaries ((fails (list str))) -> (list str)
+  (let* ((one (toml/toml-int 1))
+         (depth-err (res/Err "toml: formatting exceeds max depth"))
+         (empty-dup (toml/toml-table (list (cons "" one) (cons "" (toml/toml-int 2)))))
+         (kvs (make-n-kvs 0 25 nil))
+         (wide-dup (toml/toml-table (cons (cons "k_0" (toml/toml-int 0)) kvs)))
+         (wide-unique (toml/toml-table (cons (cons "extra" one) kvs)))
+         ;; Once on the explicit stack, the first sibling's ten array opens must balance its closes.
+         (row (toml/toml-array (list (make-deep-arr 10 one) (make-deep-tab 1025 one))))
+         (deep-inline (toml/toml-table (list (cons "a" (make-deep-arr 8 row)))))
+         (aot (toml/toml-array (list (toml/toml-empty-table))))
+         (aot-with-child (toml/toml-array (list (make-deep-tab 1 (toml/toml-empty-table))))))
+    (->> fails
+      (ck "fmt-deep rejects 1025 nested inline tables after array sibling"
+          (equal (toml/toml-format deep-inline) depth-err))
+      (ck "parse rejects duplicate basic and literal empty keys" (dup-doc? "\"\" = 1\n'' = 2\n"))
+      (ck "format rejects duplicate empty keys" (equal (toml/toml-format empty-dup) (res/Err "toml: duplicate key in table")))
+      ;; Reordering forces the map path; all left-hand values still match on the right.
+      (ck "equal rejects a repeated key among 26 entries"
+          (and (not (toml/toml-equal? wide-dup wide-dup)) (not (toml/toml-equal? wide-dup wide-unique))))
+      (ck "fmt-subs counts both AoT levels before its child table"
+          (equal (toml/toml-format (make-deep-tab 1023 aot-with-child)) depth-err))
+      (ck "fmt-subs rejects an AoT below 1023 tables"
+          (equal (toml/toml-format (make-deep-tab 1024 aot)) depth-err)))))
+
 ;; Runs all Wave-7Y TOML tests.
 (def main () -> str
   (let ((fails (->> nil
@@ -1027,7 +1183,9 @@
                  (test-lane7-clinger-and-bounds)
                  (test-lane7-tables-containers-dos)
                  (test-lane7-aot-switch-hdr)
-                 (test-open-table-reuse))))
+                 (test-open-table-reuse)
+                 (test-format-shapes)
+                 (test-depth-and-duplicate-boundaries))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "toml_wave7y_test failed: " (car fails))))))
