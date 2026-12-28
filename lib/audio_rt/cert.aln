@@ -320,9 +320,9 @@
       (let ((w (car words)) (rest (helper-token-policy (cdr words))))
         (if (or (equal w "open") (equal w "section") (equal w "variable")) rest (cons w rest)))))
 
-  ;; Characters no certificate source may contain in its code: string literals (which could hide comment markers from the scans), guillemet identifiers, attributes, commands, and quotations.
+  ;; Characters no certificate source may contain in its code: string literals (which could hide comment markers from the scans), guillemet identifiers (U+00AB/U+00BB), attributes, commands, and quotations.
   (def- forbidden-chars () -> (list str)
-    (list "\"" "«" "»" "@[" "#" "`"))
+    (list "\"" (cat (bytes-byte 194) (bytes-byte 171)) (cat (bytes-byte 194) (bytes-byte 187)) "@[" "#" "`"))
 
   ;; The forbidden words that occur in scanned code tokens, as violation messages.
   (def- token-violations ((code-toks (list str)) (toks (list str)) (acc (list str))) -> (list str)
@@ -457,6 +457,13 @@
     (let ((n (len text)))
       (squash-from text 0 n nil nil (strbuf-new n))))
 
+  ;; True when text[i..i+3) matches the 3-byte UTF-8 sequence (b0, b1, b2) within length n.
+  (def- utf8-3-eq-at-p ((text str) (i i64) (n i64) (b0 i64) (b1 i64) (b2 i64)) -> bool
+    (and (fx<= (fx+ i 3) n)
+         (fx= (byte text i) b0)
+         (fx= (byte text (fx+ i 1)) b1)
+         (fx= (byte text (fx+ i 2)) b2)))
+
   ;; Scan for the theorem body-introducing `:=` at bracket depth 0, skipping Lean char literals (`')'`, `'('`, etc.) and matching inner `let`/`have` `:=` bindings after `:` so statements with char literals or `let x :=` never truncate.
   (def- assign-at-depth0-scan ((text str) (i i64) (n i64) (depth i64) (seen-colon bool) (pending-let i64)) -> i64
     (if (fx>= i n)
@@ -477,9 +484,13 @@
            (assign-at-depth0-scan text (fx+ i 1) n (fx+ depth 1) seen-colon pending-let))
           ((or (fx= c 41) (fx= c 93) (fx= c 125))
            (assign-at-depth0-scan text (fx+ i 1) n (if (fx> depth 0) (fx- depth 1) 0) seen-colon pending-let))
-          ((or (string-eq-at text i "⟨") (string-eq-at text i "⦃"))
+          ;; U+27E8 (E2 9F A8) and U+2983 (E2 A6 83)
+          ((or (utf8-3-eq-at-p text i n 226 159 168)
+               (utf8-3-eq-at-p text i n 226 166 131))
            (assign-at-depth0-scan text (fx+ i 3) n (fx+ depth 1) seen-colon pending-let))
-          ((or (string-eq-at text i "⟩") (string-eq-at text i "⦄"))
+          ;; U+27E9 (E2 9F A9) and U+2984 (E2 A6 84)
+          ((or (utf8-3-eq-at-p text i n 226 159 169)
+               (utf8-3-eq-at-p text i n 226 166 132))
            (assign-at-depth0-scan text (fx+ i 3) n (if (fx> depth 0) (fx- depth 1) 0) seen-colon pending-let))
           ((ident-start-p c)
            (let* ((e (scan-ident-cont text (fx+ i 1) n))

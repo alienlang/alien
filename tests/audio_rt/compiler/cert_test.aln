@@ -4,16 +4,24 @@
 (import audio_rt_test_helpers :only (first-fail))
 (import compiler.check_helpers :only (check-cases))
 
+;; Construct a 2-byte UTF-8 string from numeric byte values (keeps source strictly ASCII).
+(def- utf8-2 ((b0 i64) (b1 i64)) -> str (cat (bytes-byte b0) (bytes-byte b1)))
+
+;; Construct a 3-byte UTF-8 string from numeric byte values (keeps source strictly ASCII).
+(def- utf8-3 ((b0 i64) (b1 i64) (b2 i64)) -> str (cat (bytes-byte b0) (bytes-byte b1) (bytes-byte b2)))
+
 ;; A small certificate source that follows every rule.
 (def- clean-model () -> str
   (cat "/- model -/\n\nnamespace AdspCertificates\n\n"
        "theorem one_eq : 1 = 1 := rfl\n\n"
        "/-- An admitted event, documented. -/\n"
-       "theorem two_le (n : Nat) : n ≤ n + 2 := by omega\n\n"
+       "theorem two_le (n : Nat) : n " (utf8-3 226 137 164) " n + 2 := by omega\n\n"
        "end AdspCertificates\n"))
 
 ;; A kernel section that follows every rule.
-(def- clean-section () -> str "namespace AdspCertificates\n\ntheorem k_layout_ok : 2 ≤ 3 := by decide\n\nend AdspCertificates\n")
+(def- clean-section () -> str
+  (cat "namespace AdspCertificates\n\ntheorem k_layout_ok : 2 " (utf8-3 226 137 164)
+       " 3 := by decide\n\nend AdspCertificates\n"))
 
 ;; Group 1: theorem names are the line-initial `theorem` declarations, in order.
 (def- t-names () -> bool
@@ -92,15 +100,18 @@
            "theorem p : True := by\n  exact (fun (_ : Nat) => trivial) 0x1theorem hidden_hex_thm : True := trivial\n"
            "theorem p : True := by\n  exact (fun (_ : Float) => trivial) 1e2def hidden_sci_def (n : Nat) : Nat := n\n"
            "theorem p : True := by\n  omega/- -/def hidden_cmt_def (n : Nat) : Nat := n\n"
-           "theorem p : True := by\n  have _hs : Type := { z : Int //-z = 0 }\n  trivial\ninstance hiddenInst : Inhabited Nat := ⟨7⟩\n-- -/\n"
-           "theorem p : True := by\n  have _h : Prop := True \\/-False\n  trivial\ninstance hiddenOr : Inhabited Nat := ⟨7⟩\n-- -/\n"
+           (cat "theorem p : True := by\n  have _hs : Type := { z : Int //-z = 0 }\n  trivial\n"
+                "instance hiddenInst : Inhabited Nat := " (utf8-3 226 159 168) "7" (utf8-3 226 159 169) "\n-- -/\n")
+           (cat "theorem p : True := by\n  have _h : Prop := True \\/-False\n  trivial\n"
+                "instance hiddenOr : Inhabited Nat := " (utf8-3 226 159 168) "7" (utf8-3 226 159 169) "\n-- -/\n")
            "theorem p : True := by\n  let _ : Nat := 0 <-- sorry\n  trivial\n"
            "theorem p : True := by\n  exact sorryAx _ false\n" "/-- doc -/ tactic_extension simp\n"
            "theorem p : True := by\n  trivial register_try?_tactic foo\n"))
          (violations-n (inside m "/- a -/-- trailing comment\n/- b -//- c -/\n") 0)
          (violations-n (inside m "/--/\ntheorem fake : True := by\n  trivial -/\ntheorem real : True := trivial\n") 0)
          (rejects-inside m (list "/- an unterminated comment\n" "theorem  spaced : True := trivial\n"
-           "def «odd» : Nat := 1\n" "  local notation \"x\" => 1\n"))
+           (cat "def " (utf8-2 194 171) "odd" (utf8-2 194 187) " : Nat := 1\n")
+           "  local notation \"x\" => 1\n"))
          (rejects-after m (list "theorem late : True := trivial\n"))
          (rejects-before m (list "theorem early : True := trivial\n"))
          (clean-after m (list "-- importance and axiomatic words are fine\n"
@@ -149,23 +160,28 @@
 
 ;; A model with a definition and theorems whose statements span lines.
 (def- spec-model () -> str
-  (cat "namespace AdspCertificates\n\n/-- A doc. -/\ndef Covers : Nat → Prop\n  | 0 => True\n  | _ => False\n\n"
-       "theorem a (n : Nat) :\n    n ≤ n + 1 := by\n  omega\n\n"
-       "theorem b : True := trivial\n\nend AdspCertificates\n"))
+  (let ((arrow (utf8-3 226 134 146))
+        (le (utf8-3 226 137 164)))
+    (cat "namespace AdspCertificates\n\n/-- A doc. -/\ndef Covers : Nat " arrow
+         " Prop\n  | 0 => True\n  | _ => False\n\n"
+         "theorem a (n : Nat) :\n    n " le " n + 1 := by\n  omega\n\n"
+         "theorem b : True := trivial\n\nend AdspCertificates\n")))
 
 ;; Group 6: the statement contract holds every definition and theorem statement, and only those.
 (def- t-spec () -> bool
-  (let* ((m (spec-model))
+  (let* ((arrow (utf8-3 226 134 146))
+         (le (utf8-3 226 137 164))
+         (m (spec-model))
          (sp (cert/cert-spec m))
          (rec (cat m "structure Rg where\n  a : Nat\n  b : Nat\n\n"
                    "theorem upd (r : Rg) : { r with a := r.a + 1 }.b = r.b := rfl\n"))
          (rsp (cert/cert-spec rec)))
-    (and (equal sp (cat "def Covers : Nat → Prop | 0 => True | _ => False\n"
-                        "theorem a (n : Nat) : n ≤ n + 1\ntheorem b : True\n"))
+    (and (equal sp (cat "def Covers : Nat " arrow " Prop | 0 => True | _ => False\n"
+                        "theorem a (n : Nat) : n " le " n + 1\ntheorem b : True\n"))
          (equal (cert/cert-spec (cat m "\n")) sp)
          (equal (cert/cert-spec (cat m "-- a closing remark\n")) sp)
          (equal (cert/cert-spec (s-replace m "  omega\n" "  simp\n")) sp)
-         (not (equal (cert/cert-spec (s-replace m "n ≤ n + 1" "n ≤ n + 2")) sp))
+         (not (equal (cert/cert-spec (s-replace m (cat "n " le " n + 1") (cat "n " le " n + 2"))) sp))
          (not (equal (cert/cert-spec (s-replace m "| _ => False" "| _ => True")) sp))
          (not (equal (cert/cert-spec (s-replace m "theorem b : True := trivial\n\n" "")) sp))
          (equal rsp (cat sp "structure Rg where a : Nat b : Nat\n"
@@ -192,6 +208,45 @@
          (sp (cert/cert-spec many)))
     (equal sp "theorem ok : True\n")))
 
+;; Group 8: exact UTF-8 byte checks for U+00AB/U+00BB forbidden chars and U+27E8/U+27E9/U+2983/U+2984 bracket depth.
+(def- t-utf8-bytes () -> bool
+  (let* ((m (clean-model))
+         (gl (utf8-2 194 171))
+         (gr (utf8-2 194 187))
+         (la (utf8-3 226 159 168))
+         (ra (utf8-3 226 159 169))
+         (lb (utf8-3 226 166 131))
+         (rb (utf8-3 226 166 132))
+         (trunc (utf8-2 226 159))
+         ;; Single-char forbidden violations in code, none in comments.
+         (ok-gl-code (equal (cert/cert-source-violations (inside m (cat "theorem g : True := " gl "\n")))
+                            (list (cat "forbidden character '" gl "'"))))
+         (ok-gl-cmt (and (violations-n (inside m (cat "-- " gl "\n")) 0)
+                         (violations-n (inside m (cat "/- " gl " -/\n")) 0)))
+         (ok-gr-code (equal (cert/cert-source-violations (inside m (cat "theorem g : True := " gr "\n")))
+                            (list (cat "forbidden character '" gr "'"))))
+         (ok-gr-cmt (and (violations-n (inside m (cat "-- " gr "\n")) 0)
+                         (violations-n (inside m (cat "/- " gr " -/\n")) 0)))
+         ;; Statements whose spec changes on any single-byte mutation of opener or closer.
+         (sa (cat "theorem t_angle (h : " la "x := 1" ra ") : True := trivial\n"))
+         (ok-angle (equal (cert/cert-spec sa) (cat "theorem t_angle (h : " la "x := 1" ra ") : True\n")))
+         (sb (cat "theorem t_brace (h : " lb "y := 2" rb ") : True := trivial\n"))
+         (ok-brace (equal (cert/cert-spec sb) (cat "theorem t_brace (h : " lb "y := 2" rb ") : True\n")))
+         ;; Unmatched closing brackets must not underflow bracket depth.
+         (ua (cat "theorem t_unm_a " ra " " la "x := 1" ra " : True := trivial\n"))
+         (ok-unm-a (equal (cert/cert-spec ua)
+                          (cat "theorem t_unm_a " ra " " la "x := 1" ra " : True\n")))
+         (ub (cat "theorem t_unm_b " rb " " lb "y := 2" rb " : True := trivial\n"))
+         (ok-unm-b (equal (cert/cert-spec ub)
+                          (cat "theorem t_unm_b " rb " " lb "y := 2" rb " : True\n")))
+         ;; Truncated 2-byte UTF-8 prefix (0xE2 0x9F) at the very end of input (no trailing newline or body).
+         (tr (cat "theorem t_trunc " trunc))
+         (ok-trunc (and (equal (cert/cert-spec tr) "")
+                        (equal (cert/cert-spec (cat tr "\nend AdspCertificates\n"))
+                               (cat "theorem t_trunc " trunc "\n")))))
+    (and ok-gl-code ok-gl-cmt ok-gr-code ok-gr-cmt ok-angle ok-brace ok-unm-a ok-unm-b ok-trunc)))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-names) (t-violations) (t-axioms) (t-render) (t-paths) (t-spec) (t-linear-code-scan)) 1))
+  (first-fail (list (t-names) (t-violations) (t-axioms) (t-render) (t-paths) (t-spec)
+                    (t-linear-code-scan) (t-utf8-bytes)) 1))
