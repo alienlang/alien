@@ -103,7 +103,7 @@
             (p3# (f32-round (f64+ (f32-bits->f64 1051372203) (f32-round (f64* t2# (f32-round (f64+ (f32-bits->f64 1045220557) (f32-round (f64* t2# p1#)))))))))
             (lnf# (f32-round (f64* (f32-round (f64* 2.0 tv#)) (f32-round (f64+ 1.0 (f32-round (f64* t2# p3#))))))) (ef# (f32-round (f64 e#))))
        (f32-round (f64+ (f32-round (f64+ (f32-round (f64* ef# (f32-bits->f64 1060205056))) lnf#)) (f32-round (f64* ef# (f32-bits->f64 901758606)))))))
-  ;; Binary32 natural logarithm matching ext/ml_mobile/include/ampk_speech_abi.h AMPK_LOG_* constants bit for bit (0 cons on normals!).
+  ;; Binary32 natural logarithm matching ext/ml_mobile/ampk_math_e10_s.als hex-bit coefficients bit for bit (0 cons on normals!).
   (def log32 ((x0 f64)) -> f64
     (let* ((x (rn/r32 x0)) (u (f64->f32-bits x)))
       (cond ((fx= (fxand u 2147483647) 0) (ninf32))
@@ -111,7 +111,7 @@
             ((fx= u 2139095040) (pinf32))
             (t (let ((re (fxand (fxshr u 23) 255)) (rm (fxand u 8388607)))
                  (if (fx= re 0) (let ((me (norm-subnormal rm -126))) (log32-me-body (car me) (cdr me))) (log32-me-body (fxor rm 8388608) (fx- re 127))))))))
-  ;; Binary32 base-10 logarithm: ln(x) * log10_e using AMPK_LOG10_E_BITS (0x3EDE5BD9).
+  ;; Binary32 base-10 logarithm: ln(x) * log10_e using 0x3EDE5BD9 (matching ext/ml_mobile/ampk_math_e10_s.als).
   (def log10-32 ((x f64)) -> f64 (f32-round (f64* (log32 x) (f32-bits->f64 1054759897))))
 
   ;; ---- Precomputed Whisper 400-pt Hann window and Stockham FFT twiddles (binary64 -> single RNE f32) ----

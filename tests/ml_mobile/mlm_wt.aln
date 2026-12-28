@@ -403,8 +403,9 @@
   ;; Count the Wasm32 traps of a disassembly. Address guards and unreachable ends are both included.
   (def- wasm-traps ((dis str)) -> i64 (fx- (len (s/split-str dis "\tunreachable")) 1))
 
-  ;; The shipped FP Whisper object has exactly this many unreachable instructions. Lower it when guards are removed.
-  (def- wasm-trap-cap () -> i64 77)
+  ;; The shipped FP Whisper object has exactly this many unreachable instructions after 8c33e7dd shared cold trap paths.
+  ;; Lower it when guards are removed.
+  (def- wasm-trap-cap () -> i64 34)
 
   ;; A missing count means the disassembly was not decoded, so it fails as well.
   (def- wasm-traps-ok ((dis str)) -> bool

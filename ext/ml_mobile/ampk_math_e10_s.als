@@ -1,6 +1,6 @@
 ;;; Freestanding binary32 math for AMPK and its Metal parity probes.
 
-;; Binary32 natural log (exact hex-bit coefficients from ampk_speech_abi.h).
+;; Binary32 natural log (hex-bit coefficients matching lib/ml_mobile/ref_speech.aln).
 (def ampk_math_e10_log_f32 ((x f32)) -> f32
   (let ((ux i64 (f32->bits x)))
     (if (= (bit-and ux 0x7FFFFFFF) 0) (return (bits->f32 0xFF800000)))
