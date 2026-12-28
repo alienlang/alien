@@ -1,0 +1,1171 @@
+;;; ext/ml/rt_aln/engines/engine_serve.aln -- LLM serving engine: a static device arena, a paged KV pool with a
+;;; refcounted prefix cache, and a continuous-batching scheduler that plans one step at a time.
+;;;
+;;; The constants, slot lifecycle, KV budget, prefix cap, preemption rule and status codes are those of
+;;; ext/ml/serve/alien_serve.aln and its header. State is an immutable ServeEngine that every call takes and returns.
+;;;
+;;; The GPU driver is a parameter of serve-step, never stored: any function from a ServeStep to a ServeResult, whose
+;;; effect serve-step takes on. A driver applies the step's block deltas first, copying a block whose src is not -1
+;;; before any kernel writes, runs the step, and returns only when the device is done with it. Its rc is 0 for success,
+;;; -1..-299 or an ordinary CUresult for a step that failed and drained, and -300 or below or a sticky CUresult when the
+;;; device state is unknown. That last kind, and a malformed answer, poison the engine: every later call answers -301
+;;; without reaching the driver, and destroying it only drops its records.
+;;;
+;;; A ServeRt numbers the engines it creates, so no two of them, alive or gone, answer to the same handle. Keep one per
+;;; process and pass on the one each call returns.
+;;;
+;;; Status codes: -1 bad argument, -2 no KV block fits, -3 destroyed, -4 request too long, -5 queue or slots full, -6 no
+;;; such request, -7 a step that broke a limit, -301 poisoned. Beam search is refused rather than approximated. Weight
+;;; loading, tokenizing, HTTP and structured output live elsewhere.
+
+(module engine_serve
+  (import emit_paged_attn :as pa)
+  (import macros :only (->))
+  (export ServeRt serve-rt ServeCreated servecreated-rc servecreated-rt servecreated-engine ServeToken
+          servetoken-with-pos servetoken-with-kv-slot servetoken-rid servetoken-pos servetoken-seq-slot servetoken-tok
+          servetoken-kv-slot ServeRow serverow-rid serverow-seq-slot serverow-tok-off serverow-tok-len serverow-kv-len
+          ServeLogits servelogits-rid servelogits-tok-idx servelogits-temp-milli servelogits-top-p-milli
+          servelogits-top-k servelogits-seed servelogits-abs-pos servelogits-with-tok-idx ServeDelta
+          servedelta-seq-slot servedelta-logical servedelta-physical servedelta-src ServeStep servestep-slot
+          servestep-step-id servestep-pure-decode servestep-tokens servestep-decode servestep-prefill servestep-logits
+          servestep-deltas servestep-drafts servestep-with-tokens servestep-with-decode servestep-with-logits
+          servestep-with-deltas servestep-with-drafts make-servedelta ServeResult make-serveresult
+          serveresult-with-accepted ServeDone servedone-output servedone-reason servedone-cached-tokens
+          servedone-prompt-tokens ServeEngine Submitted submitted-rc submitted-engine submitted-rid Stepped stepped-rc
+          stepped-engine stepped-step ArenaRegion arenaregion-name arenaregion-offset arenaregion-bytes Arena
+          arena-regions arena-bytes arena-padding AS_MAX_BATCH AS_MAX_TOKENS AS_BLOCK_SIZE AS_MAX_BLOCKS_PER_SEQ
+          AS_MAX_BLOCK_DELTAS AS_SPEC_MAX_K AS_QUEUE_MAX ERR_POISONED serve-align256 serve-plan-arena
+          serve-kv-block-bytes serve-kv-budget-blocks serve-create serve-destroy serve-recycle serve-handle
+          serve-handle-live? serve-submit serve-cancel serve-fork serve-step serve-run serve-sync serve-finished
+          serve-take ServeSeat serveseat-rid serveseat-seq-slot serveseat-blocks serve-seats serve-arena serve-health
+          serve-metrics serve-model-info serve-kv-stats serve-spec-drafts serve-mixed-prefill-cap ServeParam
+          make-serveparam serveparam-name serveparam-type serveparam-value ServeLaunch make-servelaunch
+          servelaunch-kernel servelaunch-grid servelaunch-block servelaunch-params servelaunch-with-params
+          servelaunch-with-kernel serve-kernel-ptx serve-kv-write-launch serve-slot-bytes)
+
+  ;;; ---- Step descriptor ----
+
+  ;; One token of a step: its request, position, sequence slot, id, and KV slot (physical block * 16 + offset).
+  (struct ServeToken (rid int) (pos i64) (seq-slot i64) (tok i64) (kv-slot i64))
+  ;; One request's row: tokens tok-off..tok-off+tok-len of the step, after which kv-len tokens are cached.
+  (struct ServeRow (rid int) (seq-slot i64) (tok-off i64) (tok-len i64) (kv-len i64))
+  ;; A row to sample from the logits of token tok-idx, at absolute position abs-pos. Scales are in thousandths.
+  (struct ServeLogits (rid int) (tok-idx i64) (temp-milli i64) (top-p-milli i64) (top-k i64) (seed int) (abs-pos i64))
+  ;; Logical block of a sequence slot now lives in a physical block. src is a block to copy into it first, or -1.
+  (struct ServeDelta (seq-slot i64) (logical i64) (physical i64) (src i64))
+  ;; One step of work on pipeline slot 0 or 1. drafts are tokens guessed to follow the single decode row, at the
+  ;; positions after it; its blocks already cover them.
+  (struct ServeStep (slot i64) (step-id i64) (pure-decode bool) (tokens (list ServeToken)) (decode (list ServeRow))
+          (prefill (list ServeRow)) (logits (list ServeLogits)) (deltas (list ServeDelta)) (drafts (list i64)))
+  ;; What the driver answers: its code, one sampled token per logits row, and for a step with drafts the accepted run:
+  ;; the drafts it kept and then one token of its own. accepted may be nil to fall back on the sampled token.
+  (struct ServeResult (rc i64) (sampled (list i64)) (accepted (list i64)))
+
+  ;; Limits shared with the kernels. 2560 blocks of 16 tokens are a 40,960-token context.
+  (def AS_MAX_BATCH () -> i64 256)
+  (def AS_MAX_TOKENS () -> i64 4096)
+  (def AS_BLOCK_SIZE () -> i64 16)
+  (def AS_MAX_BLOCKS_PER_SEQ () -> i64 2560)
+  (def AS_MAX_BLOCK_DELTAS () -> i64 8192)
+  (def AS_SPEC_MAX_K () -> i64 8)
+  (def AS_QUEUE_MAX () -> i64 1024)
+  (def ERR_POISONED () -> i64 -301)
+
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  (def- in-range ((v i64) (lo i64) (hi i64)) -> bool (and (fx>= v lo) (fx<= v hi)))
+  ;; Blocks that n tokens occupy.
+  (def- blocks-for ((n i64)) -> i64 (if (fx<= n 0) 0 (fx/ (fx+ n 15) 16)))
+  ;; True for a CUresult that leaves the CUDA context unusable.
+  (def- sticky-p ((rc i64)) -> bool
+    (or (fx= rc 3) (fx= rc 4) (fx= rc 201) (fx= rc 214) (fx= rc 700) (fx= rc 702) (fx= rc 709) (fx= rc 710)
+        (in-range rc 714 719) (fx= rc 999)))
+
+  ;;; ---- Arena ----
+
+  ;; A region of the device allocation, and all of them back to back with the bytes lost to alignment. Sizes are exact
+  ;; integers of any width.
+  (struct ArenaRegion (name str) (offset int) (bytes int))
+  (struct Arena (regions (list ArenaRegion)) (bytes int) (padding int))
+
+  ;; Rounds a byte count up to 256; an empty region stays empty.
+  (def serve-align256 ((n int)) -> int (if (<= n 0) 0 (* (/ (+ n 255) 256) 256)))
+  ;; Lays regions (name . bytes) out from offset 0, or gives nil when a size is negative.
+  (def serve-plan-arena ((rs (list (pair str int)))) -> (? Arena) (plan-go rs 0 0 nil))
+  (def- plan-go ((rs (list (pair str int))) (off int) (pad int) (acc (list ArenaRegion))) -> (? Arena)
+    (if (null rs)
+        (make-arena (reverse acc) off pad)
+        (let* ((n (cdr (car rs))) (up (serve-align256 n)))
+          (if (< n 0)
+              nil
+              (plan-go (cdr rs) (+ off up) (+ pad (- up n)) (cons (make-arenaregion (car (car rs)) off n) acc))))))
+  (def- region ((rs (list ArenaRegion)) (name str)) -> ArenaRegion
+    (cond ((null rs) (make-arenaregion name 0 0)) ((equal (arenaregion-name (car rs)) name) (car rs))
+          (t (region (cdr rs) name))))
+
+  ;; Bytes of one 16-token block on one rank: K and V in BF16 for nl layers and its share of nkv 128-wide heads. 0 when
+  ;; an argument is not positive or the ranks cannot share the heads evenly.
+  (def serve-kv-block-bytes ((nl i64) (nkv i64) (tp i64)) -> int
+    (if (and (fx> nl 0) (fx> nkv 0) (fx> tp 0) (fx= (fxmod nkv tp) 0)) (* (* nl (fx/ nkv tp)) 8192) 0))
+
+  ;; KV blocks that fit free of total device bytes when util thousandths of the device may be used and 512 MiB stay
+  ;; spare. A positive cap limits the count, and 0 does not. -2 when no block fits or an argument is out of range.
+  (def serve-kv-budget-blocks ((free int) (total int) (util i64) (cap i64) (block int)) -> i64
+    (if (or (<= block 0) (< total 0) (fx< cap 0) (not (in-range util 0 1000)))
+      -2
+      (let* ((room (- free (+ (/ (* (fx- 1000 util) total) 1000) 536870912))) (n (if (> room 0) (/ room block) 0))
+             (n (if (> n 134217727) 134217727 n)) (n (if (and (fx> cap 0) (> n cap)) cap n)))
+        (if (and (fixnump n) (fx>= n 1)) n -2))))
+
+  ;;; ---- KV pool ----
+
+  ;; The 56-bit mixer of the shipped prefix cache, bit for bit.
+  (def- mix59 ((x i64)) -> i64
+    (let* ((lo (fxand x 268435455)) (hi (fxand (fxshr x 28) 268435455))
+           (a (fxand (fx* (fxxor lo (fxshr hi 7)) 2654435761) 268435455))
+           (b (fxand (fx* (fxxor hi (fxshr a 9)) 2246822519) 268435455))
+           (c (fxand (fx* (fxxor a (fxshr b 11)) 3266489917) 268435455)))
+      (fxor c (fxshl b 28))))
+  ;; Hash of block bi of a prompt, chained to the hash of the block before it, so equal hashes mean equal prefixes.
+  (def- hash-block ((key i64) (parent i64) (toks (vec i64)) (bi i64)) -> i64
+    (hash-go (mix59 (fxxor parent key)) toks (fx* bi 16) (fx+ (fx* bi 16) 16)))
+  (def- hash-go ((acc i64) (toks (vec i64)) (i i64) (end i64)) -> i64
+    (if (fx>= i end) acc (hash-go (mix59 (fxxor acc (fx+ (at toks i) (fx* (fx+ i 1) 2654435761)))) toks (fx+ i 1) end)))
+
+  ;; A cached prefix block: its physical block and tokens, which every hit compares because hashes can collide.
+  (struct Cached (pb i64) (toks (list i64)))
+  ;; The pool. Each block is free, held privately with a reference count, cached (referenced or not), or retired until
+  ;; the step that last used it completes. pins counts the references a step being planned keeps on each block it
+  ;; copies from: until that step ends nobody can free, evict or write one. home gives a cached block's hash.
+  ;; Unreferenced cached blocks queue for eviction, oldest first, as (hash . stamp) in front then reversed back; an
+  ;; entry counts only while its stamp is the newest.
+  (struct Kv
+    (total i64) (free (list i64)) (refs (map i64 i64)) (cache (map i64 Cached)) (home (map i64 i64))
+    (front (list (pair i64 i64))) (back (list (pair i64 i64))) (queued i64) (stamps (map i64 i64)) (clock i64)
+    (retired (list (pair i64 i64))) (pins (map i64 i64)) (hits i64) (evictions i64) (cow i64) (key i64) (enabled bool))
+
+  (def- count-down ((i i64) (acc (list i64))) -> (list i64) (if (fx< i 0) acc (count-down (fx- i 1) (cons i acc))))
+  (def- kv-new ((n i64) (seed int) (enabled bool)) -> Kv
+    (let ((s (if (fixnump seed) seed (mod seed 72057594037927936))))
+      (make-kv n (count-down (fx- n 1) nil) (map) (map) (map) nil nil 0 (map) 0 nil (map) 0 0 0
+               (mix59 (if (fixnump s) s 0))
+               enabled)))
+
+  (def- ref-of ((kv Kv) (pb i64)) -> i64 (get-or (kv-refs kv) pb 0))
+  (def- add-ref ((kv Kv) (pb i64) (d i64)) -> Kv
+    (let ((n (fx+ (ref-of kv pb) d))) (kv-with-refs kv (if (fx<= n 0) (del (kv-refs kv) pb) (put (kv-refs kv) pb n)))))
+
+  ;; True for a queue entry that names an unreferenced cached block and is its latest.
+  (def- live-entry ((kv Kv) (q (pair i64 i64))) -> bool
+    (let ((c (get (kv-cache kv) (car q))))
+      (and (not (null c)) (fx= (get-or (kv-stamps kv) (car q) -1) (cdr q)) (fx= (ref-of kv (cached-pb c)) 0))))
+  (def- live-entries ((kv Kv) (qs (list (pair i64 i64))) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null qs) (reverse acc) (live-entries kv (cdr qs) (if (live-entry kv (car qs)) (cons (car qs) acc) acc))))
+  ;; Queues a cached hash for eviction. Dead entries are swept once they outnumber the cache, which keeps the queue
+  ;; bounded at constant amortized cost.
+  (def- evict-push ((kv Kv) (h i64)) -> Kv
+    (let* ((c (fx+ (kv-clock kv) 1))
+           (kv (-> kv (kv-with-clock c) (kv-with-stamps (put (kv-stamps kv) h c))
+                   (kv-with-back (cons (cons h c) (kv-back kv))) (kv-with-queued (fx+ (kv-queued kv) 1)))))
+      (if (fx<= (kv-queued kv) (fx+ 64 (fx* 2 (len (kv-cache kv)))))
+          kv
+          (let ((qs (live-entries kv (append (kv-front kv) (reverse (kv-back kv))) nil)))
+            (-> kv (kv-with-front qs) (kv-with-back nil) (kv-with-queued (len qs)))))))
+  ;; Forgets the cached block of hash h, which stays wherever it is otherwise accounted.
+  (def- uncache ((kv Kv) (h i64) (pb i64)) -> Kv
+    (-> kv (kv-with-cache (del (kv-cache kv) h)) (kv-with-home (del (kv-home kv) pb))
+        (kv-with-stamps (del (kv-stamps kv) h))))
+
+  ;; Drops dead entries from the head of the eviction queue. A live one is then in front, or no block can be evicted.
+  (def- settle ((kv Kv)) -> Kv
+    (cond
+      ((not (null (kv-front kv)))
+       (if (live-entry kv (car (kv-front kv)))
+           kv
+           (settle (-> kv (kv-with-front (cdr (kv-front kv))) (kv-with-queued (fx- (kv-queued kv) 1))))))
+      ((null (kv-back kv)) kv) (t (settle (-> kv (kv-with-front (reverse (kv-back kv))) (kv-with-back nil))))))
+  ;; Takes the oldest unreferenced cached block out of the cache, or gives -1.
+  (def- evict-one ((kv0 Kv)) -> (pair i64 Kv)
+    (let ((kv (settle kv0)))
+      (if (null (kv-front kv))
+          (cons -1 kv)
+          (let* ((q (car (kv-front kv))) (c (get (kv-cache kv) (car q))))
+            (if (null c)
+                (cons -1 kv)
+                (cons (cached-pb c)
+                      (-> (uncache kv (car q) (cached-pb c)) (kv-with-front (cdr (kv-front kv)))
+                          (kv-with-queued (fx- (kv-queued kv) 1)) (kv-with-evictions (fx+ (kv-evictions kv) 1)))))))))
+  ;; Takes one block with a reference count of one, evicting if the free list is empty, or gives -1.
+  (def- alloc ((kv Kv)) -> (pair i64 Kv)
+    (if (not (null (kv-free kv)))
+      (let ((pb (car (kv-free kv)))) (cons pb (add-ref (kv-with-free kv (cdr (kv-free kv))) pb 1)))
+      (let ((r (evict-one kv))) (if (fx< (car r) 0) r (cons (car r) (add-ref (cdr r) (car r) 1))))))
+
+  ;; Drops one reference. At zero a cached block queues for eviction, and a private one waits for step fence to
+  ;; complete.
+  (def- unref ((kv Kv) (pb i64) (fence i64)) -> Kv
+    (let ((kv (add-ref kv pb -1)) (h (get (kv-home kv) pb)))
+      (cond ((fx> (ref-of kv pb) 0) kv) ((null h) (kv-with-retired kv (cons (cons pb fence) (kv-retired kv))))
+            (t (evict-push kv h)))))
+  ;; Keeps the reference a request gives up on a block that this step copies from.
+  (def- pin ((kv Kv) (pb i64)) -> Kv (kv-with-pins kv (put (kv-pins kv) pb (fx+ (get-or (kv-pins kv) pb 0) 1))))
+  ;; Drops the pins of step fence, which has ended.
+  (def- unpin ((kv Kv) (fence i64)) -> Kv
+    (if (fx= (len (kv-pins kv)) 0)
+        kv
+        (unpin-go (kv-with-pins kv (map)) (map-keys (kv-pins kv)) (kv-pins kv) fence)))
+  (def- unpin-go ((kv Kv) (pbs (list i64)) (pins (map i64 i64)) (fence i64)) -> Kv
+    (if (null pbs)
+        kv
+        (unpin-go (unref (add-ref kv (car pbs) (fx- 1 (get-or pins (car pbs) 1))) (car pbs) fence) (cdr pbs) pins
+                  fence)))
+  ;; Frees retired blocks whose step has completed.
+  (def- sweep ((kv Kv) (completed i64)) -> Kv
+    (if (null (kv-retired kv)) kv (sweep-go kv (kv-retired kv) completed nil (kv-free kv))))
+  (def- sweep-go ((kv Kv) (xs (list (pair i64 i64))) (completed i64) (keep (list (pair i64 i64))) (fr (list i64))) -> Kv
+    (cond ((null xs) (-> kv (kv-with-retired keep) (kv-with-free fr)))
+      ((fx<= (cdr (car xs)) completed) (sweep-go kv (cdr xs) completed keep (cons (car (car xs)) fr)))
+      (t (sweep-go kv (cdr xs) completed (cons (car xs) keep) fr))))
+
+  (def- block-toks ((toks (vec i64)) (i i64) (end i64)) -> (list i64) (block-go toks i (fx- end 1) nil))
+  (def- block-go ((toks (vec i64)) (i i64) (j i64) (acc (list i64))) -> (list i64)
+    (if (fx< j i) acc (block-go toks i (fx- j 1) (cons (at toks j) acc))))
+  (def- toks-of ((toks (vec i64)) (bi i64)) -> (list i64) (block-toks toks (fx* bi 16) (fx+ (fx* bi 16) 16)))
+
+  ;; The longest cached prefix of a prompt, with a reference taken on each of its blocks. At least one token is always
+  ;; left to run, because sampling needs its logits.
+  (struct Match (blocks (pvec i64)) (hashes (pvec i64)) (kv Kv))
+  (def- match-prefix ((kv Kv) (toks (vec i64))) -> Match
+    (if (kv-enabled kv)
+        (match-go kv toks 0 (fx/ (fx- (len toks) 1) 16) 0 (pvec-empty) (pvec-empty))
+        (make-match (pvec-empty) (pvec-empty) kv)))
+  (def- match-go ((kv Kv) (toks (vec i64)) (bi i64) (cap i64) (parent i64) (pbs (pvec i64)) (hs (pvec i64))) -> Match
+    (if (fx>= bi cap)
+        (make-match pbs hs kv)
+        (let* ((h (hash-block (kv-key kv) parent toks bi)) (c (get (kv-cache kv) h)))
+          (if (or (null c) (not (equal (cached-toks c) (toks-of toks bi))))
+              (make-match pbs hs kv)
+              (match-go (kv-with-hits (add-ref kv (cached-pb c) 1) (fx+ (kv-hits kv) 1)) toks (fx+ bi 1) cap h
+                        (pvec-push pbs (cached-pb c)) (pvec-push hs h))))))
+  ;; Offers block bi of a prompt, held in pb, to the cache. Gives its hash, or -1 when another block already has it.
+  (def- promote ((kv Kv) (parent i64) (pb i64) (toks (vec i64)) (bi i64)) -> (pair i64 Kv)
+    (let* ((h (hash-block (kv-key kv) parent toks bi)) (c (get (kv-cache kv) h)))
+      (cond ((not (kv-enabled kv)) (cons -1 kv)) ((not (null c)) (cons (if (fx= (cached-pb c) pb) h -1) kv))
+            (t (cons h
+                     (-> kv (kv-with-cache (put (kv-cache kv) h (make-cached pb (toks-of toks bi))))
+                         (kv-with-home (put (kv-home kv) pb h))))))))
+
+  ;;; ---- Engine ----
+
+  ;; Checked configuration. kv-heads counts all ranks; util is in thousandths.
+  (struct Config
+    (id int) (arch i64) (quant i64) (hidden i64) (layers i64) (kv-heads i64) (vocab i64) (max-pos i64) (eos (list i64))
+    (tp i64) (graphs i64) (max-seqs i64) (budget i64) (max-mixed i64) (spec-k i64) (prefix-cache bool) (seed int))
+
+  ;; A request. prompt is what must be prefilled, which after a preemption includes the first in-prompt output tokens;
+  ;; plen is its length as submitted. out holds nout output tokens, newest first. pos counts prefilled tokens. blocks
+  ;; and hashes are its block table, with hash -1 for a private block, and the device knows the first mapped entries of
+  ;; it. last-step is the last step that used it, and turn orders its last row among all rows. cached counts the prompt
+  ;; tokens its first admission found in the cache, -1 before that. seat is its place in the line it stands in, and priv
+  ;; the number of its private blocks.
+  (struct Req (rid int) (prompt (vec i64)) (plen i64) (max-tokens i64) (stops (list i64)) (temp i64) (top-p i64)
+          (top-k i64) (seed int) (ignore-eos bool) (out (list i64)) (nout i64) (in-prompt i64) (pos i64) (slot i64)
+          (blocks (pvec i64)) (hashes (pvec i64)) (mapped i64) (last-step i64) (turn i64) (cached i64) (seat i64)
+          (priv i64))
+  ;; A finished request: output, reason (stop, eos or length), tokens served from the cache, and prompt length.
+  (struct ServeDone (output (list i64)) (reason sym) (cached-tokens i64) (prompt-tokens i64))
+
+  ;; A first-in first-out line of requests as (id . seat), front oldest first and back newest first, size entries in
+  ;; all. The requests are in a map beside it, and leaving that map is all it takes to leave the line: an entry counts
+  ;; only while the map has its id with its seat.
+  (struct Line (front (list (pair int i64))) (back (list (pair int i64))) (size i64))
+
+  ;; An engine. waiting holds at most 1024 submitted and 256 preempted requests, in the order of queue, and running the
+  ;; others, in the order of order. seats numbers the places in both lines, so a request that ran longer has the lower
+  ;; seat. slots are the free sequence slots. aborted is the pipeline slot a poisoned step held, or -1.
+  (struct ServeEngine
+    (cfg Config) (gen int) (destroyed bool) (poison-rc i64) (aborted i64) (arena Arena) (blocks i64) (kv Kv)
+    (waiting (map int Req)) (queue Line) (running (map int Req)) (order Line) (seats i64) (slots (list i64))
+    (finished (map int ServeDone))
+    (next-rid int) (step-id i64) (completed i64) (m (map sym i64)))
+
+  ;; Integer option k of a caller's map within lo..hi, or nil. A missing option takes its default.
+  (def- opt ((m (map sym any)) (k sym) (dflt i64) (lo i64) (hi i64)) -> (? i64)
+    (let ((v (get-or m k dflt))) (if (and (fixnump v) (in-range v lo hi)) v nil)))
+  ;; Integer option of any width, or nil when it is negative or no integer.
+  (def- wide ((m (map sym any)) (k sym) (dflt int)) -> (? int)
+    (let ((v (get-or m k dflt))) (if (and (integerp v) (>= v 0)) v nil)))
+  ;; A flag as 1 or 0, given as t, 1, "1" or "true", or as nil, 0, "0" or "false". -1 for anything else.
+  (def- flag ((m (map sym any)) (k sym) (dflt bool)) -> i64
+    (let ((v (get-or m k dflt)))
+      (cond ((or (null v) (equal v 0) (equal v "0") (equal v "false")) 0)
+            ((or (eq v t) (equal v 1) (equal v "1") (equal v "true")) 1) (t -1))))
+  ;; True for a list of integers in 0..top-1.
+  (def- ids-ok ((v any) (top i64)) -> bool
+    (or (null v) (and (pairp v) (fixnump (car v)) (in-range (car v) 0 (fx- top 1)) (ids-ok (cdr v) top))))
+
+  ;; The configuration a caller's map asks for, or nil when the kernels cannot run it. max-pos is bounded by the block
+  ;; table, and head-dim must be 128 because the block size assumes it. The smallest max-pos is 2: one prompt token and
+  ;; one output token.
+  (def- parse-config ((m (map sym any))) -> (? Config)
+    (let ((id (wide m 'id 1)) (arch (opt m 'arch 0 0 1)) (quant (opt m 'quant 0 0 1))
+          (hidden (opt m 'hidden 4096 1 1048576)) (layers (opt m 'layers 32 1 1024)) (nkv (opt m 'kv-heads 8 1 1024))
+          (hd (opt m 'head-dim 128 128 128)) (vocab (opt m 'vocab 128256 1 2147483647))
+          (max-pos (opt m 'max-pos 40960 2 40960)) (tp (opt m 'tp 1 1 2)) (graphs (opt m 'graphs 0 0 2))
+          (seqs (opt m 'max-seqs 256 1 (AS_MAX_BATCH))) (budget (opt m 'budget 4096 1 (AS_MAX_TOKENS)))
+          (mixed (opt m 'max-mixed-prefill 512 1 1152921504606846975)) (spec (opt m 'spec-k 0 0 (AS_SPEC_MAX_K)))
+          (reuse (flag m 'prefix-cache t))
+          (seed (get-or m 'seed 4242)) (eos (get-or m 'eos nil)))
+      (cond ((or (null id) (null arch) (null quant) (null hidden) (null layers) (null nkv) (null hd) (null vocab)
+                 (null max-pos) (null tp))
+             nil)
+            ((or (null graphs) (null seqs) (null budget) (null mixed) (null spec) (fx< reuse 0) (not (integerp seed))
+                 (not (ids-ok eos vocab)))
+             nil)
+            ((or (not (fx= (fxmod nkv tp) 0)) (and (fx> spec 0) (fx= tp 2))) nil)
+            (t (make-config id arch quant hidden layers nkv vocab max-pos eos tp graphs seqs budget mixed spec
+                            (fx= reuse 1) seed)))))
+
+  ;; Bytes of the largest step's new K or V rows, for one layer on one rank.
+  (def- row-bytes ((c Config)) -> int
+    (serve-align256 (* (* (config-budget c) (fx/ (config-kv-heads c) (config-tp c))) 256)))
+  ;; Bytes of the control region: two step descriptors with their results, and the block table, at their largest. All
+  ;; values are i32 but the seeds. A descriptor has a header, four arrays of tokens (KV slot, id, position, sequence
+  ;; slot), two of decode rows, four of prefill rows, five of logits rows (token, temperature, top-p, top-k, position)
+  ;; with a u64 seed, and four of block deltas. A result has the sampled tokens and the accepted run.
+  (def- control-bytes () -> int
+    (let* ((rows (fx+ (fx* 4 11) 8))
+           (step (fx+ (fx* 4 (fx+ 64 (fx+ (fx* 4 (AS_MAX_TOKENS)) (fx* 4 (AS_MAX_BLOCK_DELTAS)))))
+                      (fx* rows (AS_MAX_BATCH))))
+           (result (fx* 4 (fx+ (AS_MAX_BATCH) 16))))
+      (fx+ (fx* 2 (fx+ step result)) (fx* 4 (fx* (AS_MAX_BATCH) (AS_MAX_BLOCKS_PER_SEQ))))))
+
+  (def- new-metrics () -> (map sym i64)
+    (map 'submitted 0 'finished 0 'cancelled 0 'preemptions 0 'steps 0 'failed-steps 0 'prefill-tokens 0
+         'decode-tokens 0 'cached-tokens 0 'spec-steps 0 'spec-draft-tokens 0 'spec-accepted-tokens 0 'forks 0))
+  (def- m+ ((e ServeEngine) (k sym) (d i64)) -> ServeEngine
+    (serveengine-with-m e (put (serveengine-m e) k (fx+ (get-or (serveengine-m e) k 0) d))))
+  (def- fresh ((c Config) (gen int) (a Arena) (n i64)) -> ServeEngine
+    (make-serveengine c gen nil 0 -1 a n (kv-new n (config-seed c) (config-prefix-cache c)) (map)
+                      (make-line nil nil 0) (map) (make-line nil nil 0) 0 (count-down 255 nil) (map) 1 0 -1
+                      (new-metrics)))
+
+  ;; Numbers engines: next is the generation of the next one.
+  (struct ServeRt (next int))
+  (def serve-rt () -> ServeRt (make-servert 1))
+  ;; Outcome of a create or recycle: code, the numbering to go on with, and the engine, or nil when a create failed.
+  (struct ServeCreated (rc i64) (rt ServeRt) (engine (? ServeEngine)))
+  ;; A new engine under the next number.
+  (def- created ((rt ServeRt) (c Config) (a Arena) (n i64)) -> ServeCreated
+    (make-servecreated 0 (make-servert (+ (servert-next rt) 1)) (fresh c (servert-next rt) a n)))
+
+  ;; Creates an engine from a map of options: id arch quant hidden layers kv-heads head-dim vocab max-pos eos tp graphs
+  ;; util-milli max-kv-blocks free-bytes total-bytes weight-bytes scratch-bytes max-seqs budget max-mixed-prefill
+  ;; spec-k prefix-cache seed. With total-bytes the pool gets what the device has free once every other region is taken
+  ;; off, else it takes max-kv-blocks. Gives code -1 for a bad option, -2 when no block fits beside the other regions
+  ;; or the arena exceeds a given free-bytes, or 0 and the engine.
+  (def serve-create ((rt ServeRt) (m (map sym any))) -> ServeCreated
+    (let ((c (parse-config m)) (cap (opt m 'max-kv-blocks 0 0 1152921504606846975))
+          (util (opt m 'util-milli 900 1 1000)) (free (wide m 'free-bytes 0)) (total (wide m 'total-bytes 0))
+          (weights (wide m 'weight-bytes 0)) (scratch (wide m 'scratch-bytes 0)))
+      (if (or (null c) (null cap) (null util) (null free) (null total) (null weights) (null scratch))
+          (make-servecreated -1 rt nil)
+          (let* ((bpb (serve-kv-block-bytes (config-layers c) (config-kv-heads c) (config-tp c)))
+                 (rows (* 2 (row-bytes c))) (control (control-bytes))
+                 (other (+ (+ (serve-align256 weights) (serve-align256 scratch)) (+ rows (serve-align256 control))))
+                 ;; The write kernel indexes blocks times heads in 32 bits.
+                 (most (fx/ 134217727 (fx/ (config-kv-heads c) (config-tp c))))
+                 (n (cond ((> total 0)
+                           (serve-kv-budget-blocks (- free other) total util
+                                                   (if (or (fx= cap 0) (fx> cap most)) most cap) bpb))
+                          ((fx= cap 0) -2) (t (min2 cap most))))
+                 (a (if (fx< n 1)
+                        nil
+                        (serve-plan-arena (list (cons "weights" weights) (cons "kv" (* n bpb))
+                                                (cons "scratch" scratch) (cons "rows" rows)
+                                                (cons "control" control))))))
+            (if (or (null a) (and (has m 'free-bytes) (> (arena-bytes a) free)))
+                (make-servecreated -2 rt nil)
+                (created rt c a n))))))
+
+  ;; The caller's name for an engine: its id and generation. No other engine of the same ServeRt has it, whatever its
+  ;; id, and destroying or recycling the engine makes it stale.
+  (def serve-handle ((e ServeEngine)) -> (list int) (list (config-id (serveengine-cfg e)) (serveengine-gen e)))
+  (def serve-handle-live? ((e ServeEngine) (h (list int))) -> bool
+    (and (not (serveengine-destroyed e)) (equal h (serve-handle e))))
+  (def- poisoned ((e ServeEngine)) -> bool (not (fx= (serveengine-poison-rc e) 0)))
+  ;; 0 for an engine that serves, else the code every call gets.
+  (def- gate ((e ServeEngine)) -> i64 (cond ((serveengine-destroyed e) -3) ((poisoned e) (ERR_POISONED)) (t 0)))
+
+  ;; Destroys an engine, poisoned or not: its records go, its counters stay readable, and the caller frees the arena.
+  (def serve-destroy ((e ServeEngine)) -> ServeEngine
+    (-> (fresh (serveengine-cfg e) (serveengine-gen e) (serveengine-arena e) (serveengine-blocks e))
+        (serveengine-with-destroyed t) (serveengine-with-poison-rc (serveengine-poison-rc e))
+        (serveengine-with-m (serveengine-m e))))
+  ;; Starts over on the same arena under a new generation. This is the only way out of a poisoned engine, for a caller
+  ;; that has reset the device. A destroyed engine has no arena left and stays destroyed.
+  (def serve-recycle ((rt ServeRt) (e ServeEngine)) -> ServeCreated
+    (if (serveengine-destroyed e)
+        (make-servecreated -3 rt e)
+        (created rt (serveengine-cfg e) (serveengine-arena e) (serveengine-blocks e))))
+
+  ;;; ---- Requests ----
+
+  ;; Outcome of a submit or fork: code, engine and the new request's id, or -1.
+  (struct Submitted (rc i64) (engine ServeEngine) (rid int))
+
+  ;; True for an entry that counts.
+  (def- seated ((m (map int Req)) (x (pair int i64))) -> bool
+    (let ((q (get m (car x)))) (and (not (null q)) (fx= (req-seat q) (cdr x)))))
+  ;; Moves the entries that count onto acc one by one, which reverses them.
+  (def- seated-onto ((m (map int Req)) (xs (list (pair int i64))) (acc (list (pair int i64)))) -> (list (pair int i64))
+    (if (null xs) acc (seated-onto m (cdr xs) (if (seated m (car xs)) (cons (car xs) acc) acc))))
+  ;; Every entry of a line that counts, oldest first.
+  (def- in-line ((m (map int Req)) (l Line)) -> (list (pair int i64))
+    (seated-onto m (reverse (line-front l)) (seated-onto m (line-back l) nil)))
+  (def- rids-of ((xs (list (pair int i64))) (acc (list int))) -> (list int)
+    (if (null xs) (reverse acc) (rids-of (cdr xs) (cons (car (car xs)) acc))))
+  ;; Ids of the running requests, oldest first.
+  (def- running-rids ((e ServeEngine)) -> (list int)
+    (rids-of (in-line (serveengine-running e) (serveengine-order e)) nil))
+  ;; Puts a request of map m at the end of its line. Dead entries are swept once they outnumber the live ones, which
+  ;; keeps the line bounded at constant amortized cost.
+  (def- line-push ((m (map int Req)) (l Line) (rid int) (seat i64)) -> Line
+    (let ((l (make-line (line-front l) (cons (cons rid seat) (line-back l)) (fx+ (line-size l) 1))))
+      (if (fx<= (line-size l) (fx+ 64 (fx* 2 (len m))))
+          l
+          (let ((xs (in-line m l))) (make-line xs nil (len xs))))))
+  ;; The request at the head of a line, or nil, and the line behind it. Amortized constant.
+  (def- line-pop ((m (map int Req)) (l Line)) -> (pair (? Req) Line)
+    (cond
+      ((not (null (line-front l)))
+       (let* ((x (car (line-front l))) (l (make-line (cdr (line-front l)) (line-back l) (fx- (line-size l) 1))))
+         (if (seated m x) (cons (get m (car x)) l) (line-pop m l))))
+      ((null (line-back l)) (cons nil l)) (t (line-pop m (make-line (reverse (line-back l)) nil (line-size l))))))
+  ;; Puts a request at the end of the queue.
+  (def- enqueue ((e ServeEngine) (q Req)) -> ServeEngine
+    (let* ((n (serveengine-seats e)) (w (put (serveengine-waiting e) (req-rid q) (req-with-seat q n))))
+      (-> e (serveengine-with-waiting w) (serveengine-with-seats (fx+ n 1))
+          (serveengine-with-queue (line-push w (serveengine-queue e) (req-rid q) n)))))
+  ;; Makes a request the newest of those running.
+  (def- start ((e ServeEngine) (q Req)) -> ServeEngine
+    (let* ((n (serveengine-seats e)) (run (put (serveengine-running e) (req-rid q) (req-with-seat q n))))
+      (-> e (serveengine-with-running run) (serveengine-with-seats (fx+ n 1))
+          (serveengine-with-order (line-push run (serveengine-order e) (req-rid q) n)))))
+  (def- known ((e ServeEngine) (rid int)) -> bool
+    (or (has (serveengine-running e) rid) (has (serveengine-finished e) rid) (has (serveengine-waiting e) rid)))
+
+  ;; Queues a request, given as a map: prompt max-tokens stops temp-milli top-p-milli top-k seed ignore-eos beam rid.
+  ;; One that could never fit is refused now rather than preempted forever. Prompt and output together may fill max-pos
+  ;; and the pool exactly, but not pass them, although the last token is returned and never run: 16 tokens and 1 more
+  ;; are too long for a max-pos of 16. The shipped engine keeps a position spare too, and refuses even an exact fill.
+  (def serve-submit ((e ServeEngine) (r (map sym any))) -> Submitted
+    (let* ((c (serveengine-cfg e)) (no (lambda ((rc i64)) -> Submitted (make-submitted rc e -1)))
+           (prompt (get-or r 'prompt nil)) (maxt (opt r 'max-tokens 16 1 1152921504606846975))
+           (temp (opt r 'temp-milli 0 0 1000000)) (top-p (opt r 'top-p-milli 1000 1 1000))
+           (top-k (opt r 'top-k 0 0 2147483647)) (beam (opt r 'beam 1 1 1))
+           (rid (wide r 'rid (serveengine-next-rid e))) (stops (get-or r 'stops nil)) (seed (get-or r 'seed rid))
+           (on (flag r 'ignore-eos nil)))
+      (cond ((not (fx= (gate e) 0)) (no (gate e)))
+            ((or (null maxt) (null temp) (null top-p) (null top-k) (null beam) (null rid) (fx< on 0)) (no -1))
+            ((not (and (integerp seed) (pairp prompt) (ids-ok prompt (config-vocab c))
+                       (ids-ok stops (config-vocab c))))
+             (no -1))
+            ((known e rid) (no -1))
+            (t (let* ((toks (apply vec prompt)) (n (len toks)))
+                 (cond ((or (fx> maxt (fx- (config-max-pos c) n))
+                            (fx> (blocks-for (fx+ n maxt)) (serveengine-blocks e)))
+                        (no -4))
+                       ((fx>= (len (serveengine-waiting e)) (AS_QUEUE_MAX)) (no -5))
+                       (t (let ((q (make-req rid toks n maxt stops temp top-p top-k seed (fx= on 1) nil
+                                             0 0 0 -1 (pvec-empty) (pvec-empty) 0 -1 0 -1 0 0)))
+                            (make-submitted 0
+                                            (-> (enqueue (m+ e 'submitted 1) q)
+                                                (serveengine-with-next-rid (if (< rid (serveengine-next-rid e))
+                                                                               (serveengine-next-rid e)
+                                                                               (+ rid 1))))
+                                            rid)))))))))
+
+  (def- unref-all ((kv Kv) (bs (pvec i64)) (i i64) (fence i64)) -> Kv
+    (if (fx>= i (pvec-len bs)) kv (unref-all (unref kv (pvec-ref bs i) fence) bs (fx+ i 1) fence)))
+  ;; Takes a running request out, giving back its slot and its hold on every block.
+  (def- release ((e ServeEngine) (q Req)) -> ServeEngine
+    (-> e (serveengine-with-kv (unref-all (serveengine-kv e) (req-blocks q) 0 (req-last-step q)))
+        (serveengine-with-running (del (serveengine-running e) (req-rid q)))
+        (serveengine-with-slots (cons (req-slot q) (serveengine-slots e)))))
+
+  ;; Drops a waiting or running request. -6 when it is unknown or already finished.
+  (def serve-cancel ((e ServeEngine) (rid int)) -> (pair i64 ServeEngine)
+    (let ((q (get (serveengine-running e) rid)))
+      (cond ((not (fx= (gate e) 0)) (cons (gate e) e)) ((not (null q)) (cons 0 (m+ (release e q) 'cancelled 1)))
+        ((not (has (serveengine-waiting e) rid)) (cons -6 e))
+        (t (cons 0 (m+ (serveengine-with-waiting e (del (serveengine-waiting e) rid)) 'cancelled 1))))))
+
+  (def- ref-all ((kv Kv) (bs (pvec i64)) (i i64)) -> Kv
+    (if (fx>= i (pvec-len bs)) kv (ref-all (add-ref kv (pvec-ref bs i) 1) bs (fx+ i 1))))
+  ;; Duplicates a running request under a new id. Both share every block until one writes to a shared one, which copies
+  ;; it.
+  (def serve-fork ((e ServeEngine) (rid int)) -> Submitted
+    (let ((q (get (serveengine-running e) rid)) (slots (serveengine-slots e)) (n (serveengine-next-rid e)))
+      (cond ((not (fx= (gate e) 0)) (make-submitted (gate e) e -1)) ((null q) (make-submitted -6 e -1))
+            ((or (null slots) (fx>= (len (serveengine-running e)) (config-max-seqs (serveengine-cfg e))))
+             (make-submitted -5 e -1))
+            (t (make-submitted 0
+                               (-> (start (m+ e 'forks 1)
+                                          (-> q (req-with-rid n) (req-with-slot (car slots)) (req-with-mapped 0)))
+                                   (serveengine-with-kv (ref-all (serveengine-kv e) (req-blocks q) 0))
+                                   (serveengine-with-slots (cdr slots))
+                                   (serveengine-with-next-rid (+ n 1)))
+                               n)))))
+
+  ;;; ---- Scheduling ----
+
+  ;; Prompt tokens a step may add beside n decode rows: half the limit, but at least 128, once 64 streams are decoding.
+  (def serve-mixed-prefill-cap ((limit i64) (n i64)) -> i64 (if (fx< n 64) limit (min2 limit (max2 128 (fx/ limit 2)))))
+
+  ;; Moves waiting requests into free sequence slots, attaching the prefix each finds in the cache. What a preempted
+  ;; request finds is partly its own output, so only the first admission counts as cached prompt tokens.
+  (def- admit ((e ServeEngine)) -> ServeEngine
+    (if (or (null (serveengine-slots e)) (fx>= (len (serveengine-running e)) (config-max-seqs (serveengine-cfg e))))
+        e
+        (let* ((r (line-pop (serveengine-waiting e) (serveengine-queue e))) (q (car r))
+               (e (serveengine-with-queue e (cdr r))))
+          (if (null q)
+              e
+              (let* ((m (match-prefix (serveengine-kv e) (req-prompt q))) (n (fx* 16 (pvec-len (match-blocks m))))
+                     (first (fx< (req-cached q) 0))
+                     (q (-> q (req-with-blocks (match-blocks m)) (req-with-hashes (match-hashes m)) (req-with-pos n)
+                            (req-with-cached (if first n (req-cached q)))
+                            (req-with-slot (car (serveengine-slots e))))))
+                (admit (start (-> (m+ e 'cached-tokens (if first n 0)) (serveengine-with-kv (match-kv m))
+                                  (serveengine-with-waiting (del (serveengine-waiting e) (req-rid q)))
+                                  (serveengine-with-slots (cdr (serveengine-slots e))))
+                              q)))))))
+
+  (def- first-n ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= n 0) (null xs)) acc (first-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Sends a running request back to the end of the queue to be recomputed. Its new output joins the prompt, so nothing
+  ;; it already produced is sampled again.
+  (def- preempt ((e ServeEngine) (q Req)) -> ServeEngine
+    (let* ((new (first-n (req-out q) (fx- (req-nout q) (req-in-prompt q)) nil)) (e (release e q))
+           (q (-> q (req-with-prompt (if (null new) (req-prompt q) (vec-append (req-prompt q) (apply vec new))))
+                  (req-with-in-prompt (req-nout q)) (req-with-pos 0) (req-with-mapped 0) (req-with-slot -1)
+                  (req-with-blocks (pvec-empty)) (req-with-hashes (pvec-empty)) (req-with-priv 0))))
+      (enqueue (-> (m+ e 'preemptions 1) (serveengine-with-kv (sweep (serveengine-kv e) (serveengine-completed e))))
+               q)))
+
+  ;; A step being planned, every list newest first: the engine so far, rows, deltas and ntok tokens. owners and
+  ;; holders are the requests that may still be preempted, for a private block or for any.
+  (struct Plan
+    (e ServeEngine) (step i64) (ntok i64) (tokens (list ServeToken)) (decode (list ServeRow)) (prefill (list ServeRow))
+    (logits (list ServeLogits)) (deltas (list ServeDelta)) (ndeltas i64) (owners (list (pair int i64)))
+    (holders (list (pair int i64))))
+  ;; A request while its blocks grow: the pool, the request, and the blocks it had to copy as (logical . source).
+  (struct Grown (kv Kv) (q Req) (moves (list (pair i64 i64))))
+
+  ;; True when nobody but its one holder can read a block, so the holder may write it.
+  (def- exclusive ((kv Kv) (pb i64)) -> bool (and (fx<= (ref-of kv pb) 1) (not (has (kv-home kv) pb))))
+  ;; Gives the request its own copy of every block from bi up to end that a fork or the cache shares, or nil when the
+  ;; pool is dry. The step reads the old block, so the request's reference to it becomes a pin. If the step fails, the
+  ;; request gets that block back as it was. Whoever shares a block that is not full writes to it next, so in this step
+  ;; they all copy it, and none maps or writes it.
+  (def- unshare ((g Grown) (bi i64) (end i64)) -> (? Grown)
+    (let* ((kv (grown-kv g)) (q (grown-q g)) (bs (req-blocks q)) (hs (req-hashes q)))
+      (cond
+        ((or (fx>= bi end) (fx>= bi (pvec-len bs))) g)
+        ((exclusive kv (pvec-ref bs bi)) (unshare g (fx+ bi 1) end))
+        (t (let* ((old (pvec-ref bs bi)) (r (alloc kv)) (pb (car r)))
+             (if (fx< pb 0)
+                 nil
+                 (unshare (make-grown (kv-with-cow (pin (cdr r) old) (fx+ (kv-cow kv) 1))
+                                      (-> q (req-with-blocks (pvec-set bs bi pb))
+                                          (req-with-priv (fx+ (req-priv q) (if (fx< (pvec-ref hs bi) 0) 0 1)))
+                                          (req-with-hashes (pvec-set hs bi -1)))
+                                      (cons (cons bi old) (grown-moves g)))
+                          (fx+ bi 1) end)))))))
+  ;; Adds private blocks until the request has need of them or the pool is dry.
+  (def- grow ((g Grown) (need i64)) -> Grown
+    (let* ((q (grown-q g)) (have (pvec-len (req-blocks q))))
+      (if (fx>= have need)
+          g
+          (let ((r (alloc (grown-kv g))))
+            (if (fx< (car r) 0)
+                (grown-with-kv g (cdr r))
+                (grow (-> (grown-with-kv g (cdr r))
+                          (grown-with-q (-> q (req-with-blocks (pvec-push (req-blocks q) (car r)))
+                                            (req-with-hashes (pvec-push (req-hashes q) -1))
+                                            (req-with-priv (fx+ (req-priv q) 1)))))
+                      need))))))
+  ;; Blocks for request q to write from pos up to need blocks, as far as the pool goes; nil when it cannot write at pos.
+  (def- grow-from ((p Plan) (q Req) (pos i64) (need i64)) -> (? Grown)
+    (let ((g (unshare (make-grown (serveengine-kv (plan-e p)) q nil) (fx/ pos 16) need)))
+      (if (null g) nil (grow g need))))
+  ;; n plus how many blocks from bi up to end are not the request's own.
+  (def- shared-count ((kv Kv) (bs (pvec i64)) (bi i64) (end i64) (n i64)) -> i64
+    (if (or (fx>= bi end) (fx>= bi (pvec-len bs)))
+        n
+        (shared-count kv bs (fx+ bi 1) end (if (exclusive kv (pvec-ref bs bi)) n (fx+ n 1)))))
+  ;; True when this step's delta list has room for all that grow-from may have to tell the device. A row without room
+  ;; waits for the next step: that is no shortage of blocks, and nobody is preempted for it. An empty list always has
+  ;; room.
+  (def- deltas-fit ((p Plan) (q Req) (pos i64) (need i64)) -> bool
+    (fx<= (fx+ (plan-ndeltas p)
+               (shared-count (serveengine-kv (plan-e p)) (req-blocks q) (fx/ pos 16) need
+                             (max2 0 (fx- need (req-mapped q)))))
+          (AS_MAX_BLOCK_DELTAS)))
+
+  (def- decoding ((q Req)) -> bool (fx>= (req-pos q) (len (req-prompt q))))
+  (def- kv-slot ((q Req) (pos i64)) -> i64 (fx+ (fx* 16 (pvec-ref (req-blocks q) (fx/ pos 16))) (fxand pos 15)))
+  (def- logits-of ((q Req) (idx i64) (pos i64)) -> ServeLogits
+    (make-servelogits (req-rid q) idx (req-temp q) (req-top-p q) (req-top-k q) (req-seed q) pos))
+  ;; True when logical block i is among the copies.
+  (def- moved ((ms (list (pair i64 i64))) (i i64)) -> bool
+    (and (not (null ms)) (or (fx= (car (car ms)) i) (moved (cdr ms) i))))
+  ;; Table entries i on of a request, onto acc newest first, but for those copied.
+  (def- entries ((q Req) (i i64) (ms (list (pair i64 i64))) (acc (list ServeDelta))) -> (list ServeDelta)
+    (if (fx>= i (pvec-len (req-blocks q)))
+        acc
+        (entries q (fx+ i 1) ms
+                 (if (moved ms i) acc (cons (make-servedelta (req-slot q) i (pvec-ref (req-blocks q) i) -1) acc)))))
+  ;; The copies of a grown request as deltas, onto acc.
+  (def- copies ((q Req) (ms (list (pair i64 i64))) (acc (list ServeDelta))) -> (list ServeDelta)
+    (if (null ms)
+        acc
+        (let ((i (car (car ms))))
+          (copies q (cdr ms) (cons (make-servedelta (req-slot q) i (pvec-ref (req-blocks q) i) (cdr (car ms))) acc)))))
+  ;; How many copies are of entries the device knows, which come on top of the new entries.
+  (def- known-moves ((ms (list (pair i64 i64))) (k i64) (n i64)) -> i64
+    (if (null ms) n (known-moves (cdr ms) k (if (fx< (car (car ms)) k) (fx+ n 1) n))))
+  ;; Stores a grown request in the plan as used by this step, with the table entries the device does not know yet.
+  (def- keep ((p Plan) (g Grown) (q Req)) -> Plan
+    (let* ((e (serveengine-with-kv (plan-e p) (grown-kv g))) (ms (grown-moves g)) (n (pvec-len (req-blocks q)))
+           (k (req-mapped q))
+           (q2 (-> q (req-with-last-step (plan-step p)) (req-with-turn (fx+ (fx* 4096 (plan-step p)) (plan-ntok p)))
+                   (req-with-mapped n))))
+      (-> p (plan-with-e (serveengine-with-running e (put (serveengine-running e) (req-rid q) q2)))
+          (plan-with-deltas (entries q k ms (copies q (reverse ms) (plan-deltas p))))
+          (plan-with-ndeltas (fx+ (plan-ndeltas p) (fx+ (fx- n k) (known-moves ms k 0)))))))
+
+  ;; Drops requests from the head of a newest-first list until one can be preempted: it runs, has no row in this step
+  ;; and holds blocks, private ones unless any is set. What rules a request out lasts as long as the step.
+  (def- skip-to ((run (map int Req)) (xs (list (pair int i64))) (step i64) (any-p bool)) -> (list (pair int i64))
+    (if (null xs)
+        nil
+        (let ((q (get run (car (car xs)))))
+          (if (or (null q) (fx= (req-last-step q) step) (fx= (pvec-len (req-blocks q)) 0)
+                  (not (or any-p (fx> (req-priv q) 0))))
+              (skip-to run (cdr xs) step any-p)
+              xs))))
+  ;; The request at the head of such a list if it is newer than q. No request gives way to a newer one, so the oldest
+  ;; always gets to finish.
+  (def- newer ((run (map int Req)) (xs (list (pair int i64))) (q Req)) -> (? Req)
+    (if (or (null xs) (fx<= (cdr (car xs)) (req-seat q))) nil (get run (car (car xs)))))
+  ;; Preempts the newest request there is after q, so that q can get blocks, and tells whether there was one. Preempting
+  ;; a private block's owner frees it at once; a request that lives on cached blocks only makes them evictable, so it
+  ;; comes second. Each request leaves the two lists once, so all the calls for a step take linear time together.
+  (def- give-way ((p Plan) (q Req)) -> (pair bool Plan)
+    (let* ((run (serveengine-running (plan-e p))) (step (plan-step p)) (owners (skip-to run (plan-owners p) step nil))
+           (p (plan-with-owners p owners)) (v (newer run owners q)))
+      (if (null v)
+          (let* ((holders (skip-to run (plan-holders p) step t)) (p (plan-with-holders p holders))
+                 (v (newer run holders q)))
+            (if (null v) (cons nil p) (cons t (plan-with-e p (preempt (plan-e p) v)))))
+          (cons t (plan-with-e p (preempt (plan-e p) v))))))
+  ;; Position of the token a decoding request runs next, and of the first one a running request writes.
+  (def- decode-pos ((q Req)) -> i64 (fx- (fx+ (len (req-prompt q)) (fx- (req-nout q) (req-in-prompt q))) 1))
+  (def- write-pos ((q Req)) -> i64 (if (decoding q) (decode-pos q) (req-pos q)))
+  ;; True when a request could write now: its next block is its own, or a block is to be had.
+  (def- can-write ((kv Kv) (q Req)) -> bool
+    (let ((bi (fx/ (write-pos q) 16)))
+      (or (not (null (kv-free kv))) (not (null (kv-front kv)))
+          (and (fx< bi (pvec-len (req-blocks q))) (exclusive kv (pvec-ref (req-blocks q) bi))))))
+  ;; Drops the dead entries in front of the eviction queue, so that rows that find the pool dry do not each pass them.
+  (def- settled ((p Plan)) -> Plan
+    (plan-with-e p (serveengine-with-kv (plan-e p) (settle (serveengine-kv (plan-e p))))))
+  ;; Preempts requests until q could write, and tells whether any was.
+  (def- make-room ((p Plan) (q Req) (any-p bool)) -> (pair bool Plan)
+    (let* ((r (give-way p q)) (p (settled (cdr r))))
+      (cond ((not (car r)) (cons any-p p)) ((can-write (serveengine-kv (plan-e p)) q) (cons t p))
+            (t (make-room p q t)))))
+  ;; True when the block at pos is one this step copies from. Its last reader can write it in the next step, so that is
+  ;; no reason to preempt anyone.
+  (def- waits-for-pin ((p Plan) (q Req) (pos i64)) -> bool
+    (let ((bi (fx/ pos 16)) (pins (kv-pins (serveengine-kv (plan-e p)))))
+      (and (fx< bi (pvec-len (req-blocks q))) (has pins (pvec-ref (req-blocks q) bi)))))
+
+  ;; One decode row per request of rids that has its prompt cached and no row yet, while there is room. A row that
+  ;; finds no block preempts the newest request after it without a row in this step, and sits the step out when there
+  ;; is none.
+  (def- add-decodes ((p Plan) (rids (list int)) (room i64)) -> Plan
+    (if (or (null rids) (fx<= room 0))
+        p
+        (let ((q (get (serveengine-running (plan-e p)) (car rids))))
+          (if (or (null q) (not (decoding q)) (fx= (req-last-step q) (plan-step p)))
+              (add-decodes p (cdr rids) room)
+              (let* ((pos (decode-pos q))
+                     (need (blocks-for (fx+ pos 1))) (fits (deltas-fit p q pos need))
+                     (g (if fits (grow-from p q pos need) nil)))
+                (if (or (null g) (fx< (pvec-len (req-blocks (grown-q g))) need))
+                    (let* ((p (settled p))
+                           (r (if (and fits (not (waits-for-pin p q pos))) (give-way p q) (cons nil p))))
+                      (add-decodes (cdr r) (if (car r) rids (cdr rids)) room))
+                    (let* ((q (grown-q g)) (p (keep p g q)) (i (plan-ntok p))
+                           (tok (make-servetoken (req-rid q) pos (req-slot q) (car (req-out q)) (kv-slot q pos))))
+                      (add-decodes (-> p (plan-with-ntok (fx+ i 1)) (plan-with-tokens (cons tok (plan-tokens p)))
+                                       (plan-with-decode (cons (make-serverow (req-rid q) (req-slot q) i 1
+                                                                              (fx+ pos 1))
+                                                               (plan-decode p)))
+                                       (plan-with-logits (cons (logits-of q i pos) (plan-logits p))))
+                                   (cdr rids) (fx- room 1)))))))))
+
+  (def- prompt-toks ((q Req) (i i64) (end i64) (acc (list ServeToken))) -> (list ServeToken)
+    (if (fx>= i end)
+        acc
+        (prompt-toks q (fx+ i 1) end
+                     (cons (make-servetoken (req-rid q) i (req-slot q) (at (req-prompt q) i) (kv-slot q i)) acc))))
+  ;; Fills the room left with prompt chunks, oldest request first. A chunk ends with the room, the prompt or the blocks
+  ;; the pool can give, and the rest of the prompt waits for the next step. So does a chunk whose deltas do not fit.
+  (def- add-prefills ((p Plan) (rids (list int)) (room i64)) -> Plan
+    (if (or (null rids) (fx<= room 0))
+        p
+        (let ((q (get (serveengine-running (plan-e p)) (car rids))))
+          (if (or (null q) (decoding q))
+              (add-prefills p (cdr rids) room)
+              (let* ((pos (req-pos q)) (n (len (req-prompt q))) (want (min2 room (fx- n pos)))
+                     (need (blocks-for (fx+ pos want)))
+                     (g (if (deltas-fit p q pos need) (grow-from p q pos need) nil))
+                     (m (if (null g) 0 (min2 want (fx- (fx* 16 (pvec-len (req-blocks (grown-q g)))) pos)))))
+                (if (or (null g) (fx<= m 0))
+                    (add-prefills (settled p) (cdr rids) room)
+                    (let* ((end (fx+ pos m)) (q (req-with-pos (grown-q g) end)) (p (keep p g q)) (i (plan-ntok p)))
+                      (add-prefills (-> p (plan-with-ntok (fx+ i m))
+                                        (plan-with-tokens (prompt-toks q pos end (plan-tokens p)))
+                                        (plan-with-prefill (cons (make-serverow (req-rid q) (req-slot q) i m end)
+                                                                 (plan-prefill p)))
+                                        (plan-with-logits (if (fx= end n)
+                                                              (cons (logits-of q (fx- (fx+ i m) 1) (fx- end 1))
+                                                                    (plan-logits p))
+                                                              (plan-logits p))))
+                                    (cdr rids) (fx- room m)))))))))
+
+  ;; Running requests that decode, in the order of their last rows. When a step cannot hold them all this rotates
+  ;; through them, and a row that was put off is the first of the next step. A fork takes its turn right after its
+  ;; origin.
+  (def- turns ((run (map int Req)) (rids (list int)) (by-turn (map i64 (list int)))) -> (list int)
+    (if (null rids)
+        (flatten (reverse (map-keys by-turn)) by-turn nil)
+        (let ((q (get run (car rids))))
+          (turns run (cdr rids)
+                 (if (or (null q) (not (decoding q)))
+                     by-turn
+                     (put by-turn (req-turn q) (cons (car rids) (get-or by-turn (req-turn q) nil))))))))
+  ;; The groups of keys ks, last key first, in front of acc.
+  (def- flatten ((ks (list i64)) (by-turn (map i64 (list int))) (acc (list int))) -> (list int)
+    (if (null ks) acc (flatten (cdr ks) by-turn (onto (get-or by-turn (car ks) nil) acc))))
+  ;; Moves xs onto acc one by one, which reverses it.
+  (def- onto ((xs (list int)) (acc (list int))) -> (list int)
+    (if (null xs) acc (onto (cdr xs) (cons (car xs) acc))))
+  ;; True when a running request still has prompt to run.
+  (def- prefilling ((run (map int Req)) (rids (list int))) -> bool
+    (and (not (null rids))
+         (let ((q (get run (car rids)))) (or (and (not (null q)) (not (decoding q))) (prefilling run (cdr rids))))))
+  ;; Decode rows a step may have while prompts wait: all but the mixed prefill limit, and at least half of the budget,
+  ;; as in the shipped engine. A budget of one token has no half, so there decodes and prompts take turns.
+  (def- decode-cap ((c Config) (step i64)) -> i64
+    (let* ((b (config-budget c)) (half (fx/ b 2)))
+      (cond ((fx= b 1) (fxand step 1))
+            ((fx> b (config-max-mixed c)) (max2 half (min2 (config-max-seqs c) (fx- b (config-max-mixed c)))))
+            (t half))))
+
+  ;; Decode rows, then prompts in the room kept for them, which goes to more decode rows when no prompt could use it.
+  ;; When nothing could run although requests hold blocks, they are starving one another: the newest gives way until
+  ;; the oldest fits, which submit made sure it can. rids are the running requests, oldest first.
+  (def- plan-rows ((p Plan) (rids (list int))) -> Plan
+    (let* ((c (serveengine-cfg (plan-e p))) (b (config-budget c)) (run (serveengine-running (plan-e p)))
+           (ready (turns run rids (map)))
+           (p (add-decodes p ready (if (prefilling run rids) (decode-cap c (plan-step p)) b))) (n (plan-ntok p))
+           (room (if (fx= n 0) b (min2 (fx- b n) (serve-mixed-prefill-cap (config-max-mixed c) n))))
+           (p (add-prefills p rids room)) (p (if (null (plan-prefill p)) (add-decodes p ready (fx- b n)) p))
+           (oldest (if (null rids) nil (get (serveengine-running (plan-e p)) (car rids)))))
+      (if (or (fx> (plan-ntok p) 0) (null oldest))
+          p
+          (let ((r (make-room p oldest nil))) (if (car r) (plan-rows (cdr r) rids) (cdr r))))))
+  ;; The plan of the engine's next step. The line of running requests is swept here, once.
+  (def- plan-step-of ((e0 ServeEngine)) -> Plan
+    (let* ((e (admit e0)) (xs (in-line (serveengine-running e) (serveengine-order e))) (back (reverse xs)))
+      (plan-rows (make-plan (serveengine-with-order e (make-line xs nil (len xs))) (serveengine-step-id e) 0 nil nil nil
+                            nil nil 0 back back)
+                 (rids-of xs nil))))
+
+  ;;; ---- Speculation ----
+
+  ;; Up to k tokens that followed the latest earlier occurrence of the history's last two. A guess costs nothing but its
+  ;; check, so deterministic drafts stay lossless. Linear in the history, on a constant stack.
+  (def serve-spec-drafts ((history (list i64)) (k i64)) -> (list i64) (drafts-of (apply vec history) k))
+  (def- drafts-of ((h (vec i64)) (k i64)) -> (list i64)
+    (let* ((n (len h)) (i (if (fx< n 4) -1 (find-pair h (at h (fx- n 2)) (at h (fx- n 1)) (fx- n 3)))))
+      (if (or (fx< i 0) (fx<= k 0)) nil (block-toks h (fx+ i 2) (min2 n (fx+ i (fx+ 2 (min2 k n))))))))
+  (def- find-pair ((h (vec i64)) (a i64) (b i64) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((and (fx= (at h i) a) (fx= (at h (fx+ i 1)) b)) i) (t (find-pair h a b (fx- i 1)))))
+
+  ;; Drafts for a step whose only row decodes one request that samples greedily or without filters, and the plan with
+  ;; the blocks they need, each its own even where a fork shares them. The count is limited by the request's remaining
+  ;; output and context, and by the blocks there are.
+  (def- speculate ((p Plan)) -> (pair Plan (list i64))
+    (let* ((e (plan-e p)) (c (serveengine-cfg e)) (rows (plan-decode p)))
+      (if (or (fx= (config-spec-k c) 0) (null rows) (not (null (cdr rows))) (not (null (plan-prefill p))))
+          (cons p nil)
+          (let ((q (get (serveengine-running e) (serverow-rid (car rows)))) (n (serverow-kv-len (car rows))))
+            (if (or (null q) (and (fx> (req-temp q) 0) (or (fx> (req-top-k q) 0) (fx< (req-top-p q) 1000))))
+                (cons p nil)
+                (let* ((k (min2 (config-spec-k c)
+                                (min2 (fx- (fx- (req-max-tokens q) (req-nout q)) 1) (fx- (config-max-pos c) n))))
+                       (new (first-n (req-out q) (fx- (req-nout q) (req-in-prompt q)) nil))
+                       (ds (drafts-of (vec-append (req-prompt q) (apply vec new)) k)))
+                  (if (null ds)
+                      (cons p nil)
+                      (let* ((need (blocks-for (fx+ n (len ds))))
+                             (g (if (deltas-fit p q n need) (grow-from p q n need) nil))
+                             (fit (if (null g) 0 (fx- (fx* 16 (pvec-len (req-blocks (grown-q g)))) n))))
+                        (if (or (null g) (fx<= fit 0))
+                            (cons p nil)
+                            (cons (keep p g (grown-q g)) (reverse (first-n ds (min2 fit (len ds)) nil))))))))))))
+
+  ;;; ---- Running a step ----
+
+  (def- logits-ok ((xs (list ServeLogits)) (n i64)) -> bool
+    (or (null xs) (and (in-range (servelogits-tok-idx (car xs)) 0 (fx- n 1)) (logits-ok (cdr xs) n))))
+  (def- deltas-ok ((xs (list ServeDelta)) (n i64)) -> bool
+    (or (null xs)
+        (and (in-range (servedelta-seq-slot (car xs)) 0 255)
+             (in-range (servedelta-logical (car xs)) 0 (fx- (AS_MAX_BLOCKS_PER_SEQ) 1))
+             (in-range (servedelta-physical (car xs)) 0 (fx- n 1)) (in-range (servedelta-src (car xs)) -1 (fx- n 1))
+             (deltas-ok (cdr xs) n))))
+  ;; The blocks a step copies from.
+  (def- sources ((xs (list ServeDelta)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null xs)
+        acc
+        (sources (cdr xs) (if (fx< (servedelta-src (car xs)) 0) acc (put acc (servedelta-src (car xs)) t)))))
+  (def- maps-any ((xs (list ServeDelta)) (src (map i64 bool))) -> bool
+    (and (not (null xs)) (or (has src (servedelta-physical (car xs))) (maps-any (cdr xs) src))))
+  (def- writes-any ((ts (list ServeToken)) (src (map i64 bool))) -> bool
+    (and (not (null ts)) (or (has src (fxshr (servetoken-kv-slot (car ts)) 4)) (writes-any (cdr ts) src))))
+  (def- blocks-any ((bs (pvec i64)) (bi i64) (end i64) (src (map i64 bool))) -> bool
+    (and (fx< bi end) (or (has src (pvec-ref bs bi)) (blocks-any bs (fx+ bi 1) end src))))
+  ;; True when the drafts of a step, which follow its first token, reach a block of src.
+  (def- drafts-any ((run (map int Req)) (s ServeStep) (src (map i64 bool))) -> bool
+    (if (or (null (servestep-drafts s)) (null (servestep-tokens s)))
+        nil
+        (let* ((x (car (servestep-tokens s))) (q (get run (servetoken-rid x))) (pos (servetoken-pos x)))
+          (and (not (null q))
+               (blocks-any (req-blocks q) (fx/ pos 16)
+                           (min2 (pvec-len (req-blocks q)) (blocks-for (fx+ (fx+ pos 1) (len (servestep-drafts s)))))
+                           src)))))
+  ;; True when a block the step copies from is also one that a delta, a token or a draft of it targets.
+  (def- overlaps ((planned ServeEngine) (s ServeStep)) -> bool
+    (let ((src (sources (servestep-deltas s) (map))))
+      (and (fx> (len src) 0)
+           (or (maps-any (servestep-deltas s) src) (writes-any (servestep-tokens s) src)
+               (drafts-any (serveengine-running planned) s src)))))
+  ;; True when a step respects every limit its kernels, descriptor and rows region have and writes to no block it copies
+  ;; from, checked before the driver sees it.
+  (def- step-ok ((e ServeEngine) (planned ServeEngine) (s ServeStep)) -> bool
+    (and (fx<= (len (servestep-tokens s)) (config-budget (serveengine-cfg e)))
+         (fx<= (fx+ (len (servestep-decode s)) (len (servestep-prefill s))) (AS_MAX_BATCH))
+         (fx<= (len (servestep-logits s)) (AS_MAX_BATCH)) (fx<= (len (servestep-deltas s)) (AS_MAX_BLOCK_DELTAS))
+         (fx<= (len (servestep-drafts s)) (AS_SPEC_MAX_K))
+         (logits-ok (servestep-logits s) (len (servestep-tokens s)))
+         (deltas-ok (servestep-deltas s) (serveengine-blocks e)) (not (overlaps planned s))))
+
+  ;; What is wrong with a successful answer: 0, -302 for the wrong number of samples, -303 for an accepted run that does
+  ;; not follow the drafts, or -304 for a token outside the vocabulary.
+  (def- answer-fault ((s ServeStep) (r ServeResult) (vocab i64)) -> i64
+    (let ((acc (serveresult-accepted r)) (ds (servestep-drafts s)))
+      (cond ((not (fx= (len (serveresult-sampled r)) (len (servestep-logits s)))) -302)
+            ((and (not (null acc)) (or (null ds) (not (follows acc ds)))) -303)
+            ((not (and (ids-ok (serveresult-sampled r) vocab) (ids-ok acc vocab))) -304) (t 0))))
+  (def- follows ((acc (list i64)) (ds (list i64))) -> bool
+    (cond ((null (cdr acc)) t) ((null ds) nil) (t (and (fx= (car acc) (car ds)) (follows (cdr acc) (cdr ds))))))
+
+  ;; Has every running request send its block table again.
+  (def- unmap-all ((run (map int Req)) (rids (list int))) -> (map int Req)
+    (if (null rids)
+        run
+        (let ((q (get run (car rids))))
+          (unmap-all (if (null q) run (put run (car rids) (req-with-mapped q 0))) (cdr rids)))))
+  ;; Undoes a step that failed. The engine is the one before the step, but the device may have run part of it: a cached
+  ;; block the step evicted is forgotten, a request it preempted is preempted here too, and block tables are sent again.
+  ;; The pins go with the plan: every block the step copied from is back with its readers, and nothing wrote to it.
+  (def- undo ((e ServeEngine) (planned ServeEngine) (ds (list ServeDelta)) (rids (list int))) -> ServeEngine
+    (cond ((not (null rids))
+           (let ((q (get (serveengine-running e) (car rids))))
+             (undo (if (or (null q) (has (serveengine-running planned) (car rids))) e (preempt e q)) planned ds
+                   (cdr rids))))
+          ((null ds) (serveengine-with-running e (unmap-all (serveengine-running e) (running-rids e))))
+          (t (let* ((kv (serveengine-kv e)) (pb (servedelta-physical (car ds))) (h (get (kv-home kv) pb)))
+               (undo (if (or (null h) (fx> (ref-of kv pb) 0))
+                         e
+                         (serveengine-with-kv e (-> (uncache kv h pb) (kv-with-free (cons pb (kv-free kv))))))
+                     planned (cdr ds) nil)))))
+
+  ;; Outcome of a step: code, engine, and the step that ran, or nil when a gate refused.
+  (struct Stepped (rc i64) (engine ServeEngine) (step (? ServeStep)))
+
+  ;; Plans one step, runs it through the driver and applies the answer. A step without tokens means nothing is left to
+  ;; do, and the driver is not called. A failed step changes no request, and may be retried.
+  (def (serve-step !e) ((e ServeEngine) (driver (fn (ServeStep) ServeResult !e))) -> Stepped !e
+    (if (not (fx= (gate e) 0))
+        (make-stepped (gate e) e nil)
+        (let* ((e0 (serveengine-with-kv e (sweep (serveengine-kv e) (serveengine-completed e))))
+               (x (speculate (plan-step-of e0))) (p (car x))
+               (s (make-servestep (fxand (plan-step p) 1) (plan-step p)
+                                  (and (not (null (plan-decode p))) (null (plan-prefill p))) (reverse (plan-tokens p))
+                                  (reverse (plan-decode p)) (reverse (plan-prefill p)) (reverse (plan-logits p))
+                                  (reverse (plan-deltas p)) (cdr x))))
+          (if (null (servestep-tokens s)) (make-stepped 0 e0 s) (serve-run e0 (plan-e p) s driver)))))
+  ;; Runs step s, which turned engine e into planned, and applies the answer. serve-step calls it; it is public so that
+  ;; the limits can be tested with steps the planner never makes. A step that breaks one fails with -7 before the driver
+  ;; sees it.
+  (def (serve-run !e) ((e ServeEngine) (planned ServeEngine) (s ServeStep) (driver (fn (ServeStep) ServeResult !e))) ->
+      Stepped !e
+    (cond
+      ((not (fx= (gate e) 0)) (make-stepped (gate e) e nil))
+      ((not (step-ok e planned s)) (make-stepped -7 (m+ e 'failed-steps 1) s))
+      (t (let* ((r (driver s)) (rc (serveresult-rc r))
+                (bad (if (fx= rc 0) (answer-fault s r (config-vocab (serveengine-cfg e))) rc)))
+           (cond ((fx= bad 0) (make-stepped 0 (harvest planned s r) s))
+                 ((or (fx<= bad -300) (sticky-p bad))
+                  (make-stepped bad
+                                (-> (m+ planned 'failed-steps 1) (serveengine-with-poison-rc bad)
+                                    (serveengine-with-aborted (servestep-slot s)))
+                                s))
+                 (t (make-stepped bad
+                                  (m+ (undo e planned (servestep-deltas s) (running-rids e)) 'failed-steps 1)
+                                  s)))))))
+
+  (def- row-tokens ((rows (list ServeRow)) (n i64)) -> i64
+    (if (null rows) n (row-tokens (cdr rows) (fx+ n (serverow-tok-len (car rows))))))
+  ;; The first n elements.
+  (def- pvec-first ((xs (pvec i64)) (i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
+    (if (fx>= i n) acc (pvec-first xs (fx+ i 1) n (pvec-push acc (pvec-ref xs i)))))
+  ;; acc plus how many hashes from i up to n are of private blocks.
+  (def- privates ((hs (pvec i64)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (privates hs (fx+ i 1) n (if (fx< (pvec-ref hs i) 0) (fx+ acc 1) acc))))
+  ;; Gives back the blocks past a request's cached tokens, which step id took for drafts that were refused. A fork made
+  ;; later must not share them.
+  (def- trim ((e ServeEngine) (rid int) (id i64)) -> ServeEngine
+    (let ((q (get (serveengine-running e) rid)))
+      (if (null q)
+          e
+          (let ((n (blocks-for (decode-pos q)))
+                (bs (req-blocks q)))
+            (if (fx>= n (pvec-len bs))
+                e
+                (-> e (serveengine-with-kv (unref-all (serveengine-kv e) bs n id))
+                    (serveengine-with-running (put (serveengine-running e) rid
+                                                   (-> q (req-with-blocks (pvec-first bs 0 n (pvec-empty)))
+                                                       (req-with-hashes (pvec-first (req-hashes q) 0 n (pvec-empty)))
+                                                       (req-with-priv (privates (req-hashes q) 0 n 0))
+                                                       (req-with-mapped (min2 n (req-mapped q))))))))))))
+  ;; Output tokens of a request, running or finished.
+  (def- out-count ((e ServeEngine) (rid int)) -> i64
+    (let ((q (get (serveengine-running e) rid)) (d (get (serveengine-finished e) rid)))
+      (cond ((not (null q)) (req-nout q)) ((not (null d)) (len (servedone-output d))) (t 0))))
+  ;; Applies a successful step: caches finished prompts, appends tokens, returns what refused drafts leave, drops the
+  ;; pins and advances the clock. Of an accepted run only the drafts that went into the output count as accepted: a run
+  ;; can end early on a stop token, and its last token is the model's own.
+  (def- harvest ((e ServeEngine) (s ServeStep) (r ServeResult)) -> ServeEngine
+    (let* ((acc (serveresult-accepted r)) (nd (len (servestep-drafts s))) (id (servestep-step-id s))
+           (e (promote-all e (servestep-prefill s)))
+           (had (if (null acc) 0 (out-count e (servelogits-rid (car (servestep-logits s))))))
+           (e (if (null acc)
+                  (append-rows e (servestep-logits s) (serveresult-sampled r))
+                  (append-toks e (servelogits-rid (car (servestep-logits s))) acc)))
+           (used (if (null acc)
+                     0
+                     (min2 (fx- (len acc) 1) (fx- (out-count e (servelogits-rid (car (servestep-logits s)))) had))))
+           (e (if (fx= nd 0) e (trim e (servelogits-rid (car (servestep-logits s))) id)))
+           (e (-> e (serveengine-with-completed id) (serveengine-with-step-id (fx+ id 1))
+                  (serveengine-with-kv (sweep (unpin (serveengine-kv e) id) id)) (m+ 'steps 1)
+                  (m+ 'decode-tokens (len (servestep-decode s)))
+                  (m+ 'prefill-tokens (row-tokens (servestep-prefill s) 0)))))
+      (if (fx= nd 0)
+          e
+          (-> e (m+ 'spec-steps 1) (m+ 'spec-draft-tokens nd)
+              (m+ 'spec-accepted-tokens used)))))
+
+  ;; Offers the full blocks of every prompt that finished in this step to the cache.
+  (def- promote-all ((e ServeEngine) (rows (list ServeRow))) -> ServeEngine
+    (if (null rows)
+        e
+        (let ((q (get (serveengine-running e) (serverow-rid (car rows)))))
+          (promote-all (if (or (null q) (not (decoding q))) e (promote-req e q 0 0)) (cdr rows)))))
+  ;; Blocks bi on, in chain order, ending at the first that stays private.
+  (def- promote-req ((e ServeEngine) (q Req) (bi i64) (parent i64)) -> ServeEngine
+    (let ((h (if (fx< bi (fx/ (len (req-prompt q)) 16)) (pvec-ref (req-hashes q) bi) -2)))
+      (cond ((fx= h -2) (serveengine-with-running e (put (serveengine-running e) (req-rid q) q)))
+            ((fx>= h 0) (promote-req e q (fx+ bi 1) h))
+            (t (let* ((r (promote (serveengine-kv e) parent (pvec-ref (req-blocks q) bi) (req-prompt q) bi))
+                      (e (serveengine-with-kv e (cdr r))))
+                 (if (fx< (car r) 0)
+                     (serveengine-with-running e (put (serveengine-running e) (req-rid q) q))
+                     (promote-req e
+                                  (-> q (req-with-hashes (pvec-set (req-hashes q) bi (car r)))
+                                      (req-with-priv (fx- (req-priv q) 1)))
+                                  (fx+ bi 1) (car r))))))))
+
+  (def- append-rows ((e ServeEngine) (rows (list ServeLogits)) (toks (list i64))) -> ServeEngine
+    (if (or (null rows) (null toks))
+        e
+        (append-rows (append-toks e (servelogits-rid (car rows)) (list (car toks))) (cdr rows) (cdr toks))))
+  ;; Appends tokens to a request until one ends it.
+  (def- append-toks ((e ServeEngine) (rid int) (toks (list i64))) -> ServeEngine
+    (let ((q (get (serveengine-running e) rid)))
+      (if (or (null q) (null toks))
+          e
+          (let* ((q (-> q (req-with-out (cons (car toks) (req-out q))) (req-with-nout (fx+ (req-nout q) 1))))
+                 (why (ending (serveengine-cfg e) q (car toks))))
+            (if (eq why 'more)
+                (append-toks (serveengine-with-running e (put (serveengine-running e) rid q)) rid (cdr toks))
+                (let ((e (release e q)))
+                  (m+ (serveengine-with-finished e
+                                                 (put (serveengine-finished e) rid
+                                                      (make-servedone (reverse (req-out q)) why (req-cached q)
+                                                                      (req-plen q))))
+                      'finished 1)))))))
+  (def- member ((x i64) (xs (list i64))) -> bool (and (not (null xs)) (or (fx= x (car xs)) (member x (cdr xs)))))
+  ;; Why a token ends its request, or more. A stop outranks an end token, and that the length.
+  (def- ending ((c Config) (q Req) (tok i64)) -> sym
+    (cond ((member tok (req-stops q)) 'stop) ((and (not (req-ignore-eos q)) (member tok (config-eos c))) 'eos)
+      ((fx>= (req-nout q) (req-max-tokens q)) 'length) (t 'more)))
+
+  ;; Frees blocks whose last step has completed. Steps are synchronous, so there is nothing to wait for.
+  (def serve-sync ((e ServeEngine)) -> (pair i64 ServeEngine)
+    (if (fx= (gate e) 0)
+        (cons 0 (serveengine-with-kv e (sweep (serveengine-kv e) (serveengine-completed e))))
+        (cons (gate e) e)))
+  ;; A finished request's result, or nil. serve-take also forgets it, which frees its id and memory.
+  (def serve-finished ((e ServeEngine) (rid int)) -> (? ServeDone) (get (serveengine-finished e) rid))
+  (def serve-take ((e ServeEngine) (rid int)) -> (pair (? ServeDone) ServeEngine)
+    (cons (serve-finished e rid) (serveengine-with-finished e (del (serveengine-finished e) rid))))
+
+  ;;; ---- Reports ----
+
+  ;; A running request, its sequence slot and its physical blocks in logical order, as the engine has them.
+  (struct ServeSeat (rid int) (seq-slot i64) (blocks (pvec i64)))
+  ;; Every running request, oldest first.
+  (def serve-seats ((e ServeEngine)) -> (list ServeSeat) (seats-of (serveengine-running e) (running-rids e) nil))
+  (def- seats-of ((run (map int Req)) (rids (list int)) (acc (list ServeSeat))) -> (list ServeSeat)
+    (if (null rids)
+        (reverse acc)
+        (let ((q (get run (car rids))))
+          (seats-of run (cdr rids)
+                    (if (null q) acc (cons (make-serveseat (req-rid q) (req-slot q) (req-blocks q)) acc))))))
+
+  (def serve-arena ((e ServeEngine)) -> Arena (serveengine-arena e))
+  ;; Engine state for a health endpoint. poison-rc is the code that poisoned it, or 0, and aborted-slot the slot of that
+  ;; step. line-entries counts what both lines hold, dead entries included.
+  (def serve-health ((e ServeEngine)) -> (map sym any)
+    (map 'ok (fx= (gate e) 0) 'poisoned (poisoned e) 'poison-rc (serveengine-poison-rc e) 'destroyed
+         (serveengine-destroyed e) 'waiting (len (serveengine-waiting e)) 'running (len (serveengine-running e))
+         'aborted-slot (serveengine-aborted e) 'step-id (serveengine-step-id e) 'completed (serveengine-completed e)
+         'gen (serveengine-gen e) 'line-entries
+         (fx+ (line-size (serveengine-queue e)) (line-size (serveengine-order e)))))
+  (def- mark-private ((run (map int Req)) (rids (list int)) (home (map i64 i64)) (seen (map i64 bool))) ->
+      (map i64 bool)
+    (if (null rids)
+        seen
+        (let ((q (get run (car rids))))
+          (mark-private run (cdr rids) home (if (null q) seen (mark-blocks (req-blocks q) 0 home seen))))))
+  (def- mark-blocks ((bs (pvec i64)) (i i64) (home (map i64 i64)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (fx>= i (pvec-len bs))
+        seen
+        (mark-blocks bs (fx+ i 1) home (if (has home (pvec-ref bs i)) seen (put seen (pvec-ref bs i) t)))))
+  (def- mark-pins ((pbs (list i64)) (home (map i64 i64)) (seen (map i64 bool))) -> (map i64 bool)
+    (if (null pbs) seen (mark-pins (cdr pbs) home (if (has home (car pbs)) seen (put seen (car pbs) t)))))
+  ;; How many requests have another number of private blocks than they keep count of.
+  (def- miscounted ((run (map int Req)) (rids (list int)) (n i64)) -> i64
+    (if (null rids)
+        n
+        (let ((q (get run (car rids))))
+          (miscounted run (cdr rids)
+                      (if (or (null q) (fx= (req-priv q) (privates (req-hashes q) 0 (pvec-len (req-hashes q)) 0)))
+                          n
+                          (fx+ n 1))))))
+  ;; Where every block is. private is counted from the block tables rather than kept, so accounted differs from total
+  ;; as soon as a block leaks or is held twice. It includes what a poisoned step still pins. miscounted is 0 unless a
+  ;; request's own count of its private blocks is off.
+  (def serve-kv-stats ((e ServeEngine)) -> (map sym i64)
+    (let* ((kv (serveengine-kv e)) (free (len (kv-free kv))) (cached (len (kv-cache kv)))
+           (retired (len (kv-retired kv)))
+           (private (len (mark-private (serveengine-running e) (running-rids e) (kv-home kv)
+                                       (mark-pins (map-keys (kv-pins kv)) (kv-home kv) (map))))))
+      (map 'total (kv-total kv) 'free free 'cached cached 'private private 'retired retired 'accounted
+           (fx+ (fx+ free cached) (fx+ private retired)) 'hits (kv-hits kv) 'evictions (kv-evictions kv) 'cow
+           (kv-cow kv) 'queued (kv-queued kv) 'miscounted
+           (miscounted (serveengine-running e) (running-rids e) 0))))
+  ;; The counters, with the pool's beside them.
+  (def serve-metrics ((e ServeEngine)) -> (map sym i64)
+    (let ((kv (serveengine-kv e)))
+      (-> (serveengine-m e) (put 'kv-free (len (kv-free kv))) (put 'kv-hits (kv-hits kv))
+          (put 'kv-evictions (kv-evictions kv)))))
+  ;; The model's shape and memory, as the shipped engine reports them.
+  (def serve-model-info ((e ServeEngine)) -> (map sym any)
+    (let* ((c (serveengine-cfg e)) (rs (arena-regions (serveengine-arena e)))
+           (size (lambda ((n str)) -> int (arenaregion-bytes (region rs n)))))
+      (map 'arch (config-arch c) 'quant (config-quant c) 'hidden (config-hidden c) 'layers (config-layers c) 'kv-heads
+           (config-kv-heads c) 'head-dim 128 'vocab (config-vocab c) 'max-pos (config-max-pos c) 'eos (config-eos c)
+           'tp (config-tp c) 'graphs (config-graphs c) 'kv-blocks (serveengine-blocks e) 'kv-capacity-tokens
+           (fx* 16 (serveengine-blocks e)) 'weight-bytes (size "weights") 'kv-cache-bytes (size "kv") 'scratch-bytes
+           (size "scratch") 'arena-bytes (arena-bytes (serveengine-arena e)) 'padding-bytes
+           (arena-padding (serveengine-arena e)))))
+
+  ;;; ---- Kernel launches ----
+
+  ;; One kernel parameter: its PTX name without the p_ prefix, PTX type and value. And a launch on a grid of blocks.
+  (struct ServeParam (name str) (type str) (value int))
+  (struct ServeLaunch (kernel str) (grid (list i64)) (block (list i64)) (params (list ServeParam)))
+
+  ;; PTX of the paged-attention kernels, from the emitter.
+  (def serve-kernel-ptx () -> str (pa/emit-paged-attn-ptx))
+
+  ;; The launch that writes a step's new K and V rows of one layer into the pool, on a device with sms processors and
+  ;; the arena at address base. The rows region holds the K rows and then the V rows, budget tokens each; the control
+  ;; region starts with one i32 KV slot per token, as serve-slot-bytes gives them. The pool holds K of every layer,
+  ;; then V. nil when there is nothing to write, more tokens than the rows region holds, no such layer, a base that is
+  ;; not aligned to 16 bytes or whose arena would end past 2^64, or the engine does not serve.
+  (def serve-kv-write-launch ((e ServeEngine) (s ServeStep) (base int) (sms i64) (layer i64)) -> (? ServeLaunch)
+    (let* ((c (serveengine-cfg e)) (rs (arena-regions (serveengine-arena e)))
+           (at-r (lambda ((n str)) -> int (+ base (arenaregion-offset (region rs n)))))
+           (heads (fx/ (config-kv-heads c) (config-tp c))) (n (len (servestep-tokens s)))
+           (one (* (* (serveengine-blocks e) heads) 4096)) (kc (+ (at-r "kv") (* layer one)))
+           (blocks (fx/ (fx+ (fx* (fx* n heads) 16) 255) 256)))
+      (if (or (not (fx= (gate e) 0)) (<= base 0) (not (= (mod base 16) 0))
+              (> (+ base (arena-bytes (serveengine-arena e))) 18446744073709551616) (fx<= sms 0) (fx= n 0)
+              (fx> n (config-budget c))
+              (not (in-range layer 0 (fx- (config-layers c) 1))))
+          nil
+          (let ((x (make-servelaunch "alien_paged_kv_write" (list (min2 blocks (fx* 32 (min2 sms 2047))) 1 1)
+                                     (list 256 1 1)
+                                     (list (make-serveparam "kn" "u64" (at-r "rows"))
+                                           (make-serveparam "vn" "u64" (+ (at-r "rows") (row-bytes c)))
+                                           (make-serveparam "kc" "u64" kc)
+                                           (make-serveparam "vc" "u64" (+ kc (* (config-layers c) one)))
+                                           (make-serveparam "slot" "u64" (at-r "control"))
+                                           (make-serveparam "ntok" "u32" n) (make-serveparam "hkv" "u32" heads)
+                                           (make-serveparam "cpr" "u32" 16) (make-serveparam "bs" "u32" 16)
+                                           (make-serveparam "nslots" "u32" (fx* 16 (serveengine-blocks e)))))))
+            (if (values-fit (servelaunch-params x)) x nil)))))
+  ;; The step's KV slots as i32 bytes, in token order.
+  (def serve-slot-bytes ((s ServeStep)) -> str (slots-go (servestep-tokens s) (strbuf-new 64)))
+  (def- slots-go ((ts (list ServeToken)) (out !strbuf)) -> str
+    (if (null ts) (strbuf-to-str out) (slots-go (cdr ts) (strbuf-push-u32! out (servetoken-kv-slot (car ts))))))
+
+  ;; True when every value of a launch fits its declared type.
+  (def- values-fit ((ps (list ServeParam))) -> bool
+    (or (null ps)
+        (let ((v (serveparam-value (car ps))))
+          (and (>= v 0)
+               (case (serveparam-type (car ps))
+                 ("u64" (< v 18446744073709551616)) ("u32" (< v 4294967296)) (else nil))
+               (values-fit (cdr ps)))))))
