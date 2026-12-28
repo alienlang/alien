@@ -1,0 +1,108 @@
+;;; Hostile signals, limits and Ok-payload validators for dsp_hostile_mods.fuzz.
+
+(module dsp_hostile_mods.fuzz_mods.signals
+  (export fin all-fin okv okf oks okx okd okw okk pick rates freqs counts levels signal signal-kinds hostile-limits)
+  (import result :as res)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import media_stdlib_helpers :only (assert! lcg))
+
+  ;; t iff x is finite.
+  (def fin ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; t iff every lane of v is finite.
+  (def all-fin ((v f64-vec) (i i64)) -> bool
+    (cond ((fx>= i (f64-vec-len v)) t) ((fin (f64-vec-ref v i)) (all-fin v (fx+ i 1))) (t nil)))
+
+  ;; 1 for a finite Ok vector, 0 for Err; raises on a non-finite Ok.
+  (def okv ((x (res/Result f64-vec str))) -> i64
+    (match x ((res/Ok v) (progn (assert! (all-fin v 0) "non-finite Ok vector") 1)) ((res/Err _) 0)))
+
+  ;; 1 for finite Ok frames, 0 for Err; raises on a non-finite or misshapen Ok.
+  (def okf ((x (res/Result dsp/DspFrames str))) -> i64
+    (match x
+      ((res/Ok f) (progn (assert! (and (all-fin (dsp/dsp-frames-data f) 0)
+                                       (fx= (f64-vec-len (dsp/dsp-frames-data f)) (fx* (dsp/dsp-frames-rows f) (dsp/dsp-frames-cols f))))
+                                  "non-finite or misshapen Ok frames")
+                         1))
+      ((res/Err _) 0)))
+
+  ;; 1 for an Ok cascade with finite coefficients, 0 for Err.
+  (def oks ((x (res/Result dsp/Sos str))) -> i64
+    (match x ((res/Ok s) (progn (assert! (all-fin (dsp/dsp-sos-coefs s) 0) "non-finite Ok cascade") 1)) ((res/Err _) 0)))
+
+  ;; 1 for a finite Ok scalar, 0 for Err.
+  (def okx ((x (res/Result f64 str))) -> i64
+    (match x ((res/Ok v) (progn (assert! (fin v) (cat "non-finite Ok scalar " (f64->str v))) 1)) ((res/Err _) 0)))
+
+  ;; 1 for an Ok scalar that is not NaN (+-inf allowed: silence or identical signals), 0 for Err.
+  (def okd ((x (res/Result f64 str))) -> i64
+    (match x ((res/Ok v) (progn (assert! (f64= v v) "NaN Ok scalar") 1)) ((res/Err _) 0)))
+
+  ;; 1 for Ok bytes, 0 for Err.
+  (def- okb ((x (res/Result str str))) -> i64 (match x ((res/Ok _) 1) ((res/Err _) 0)))
+
+  ;; 1 for a decoded (rate . finite samples), 0 for Err.
+  (def okw ((x (res/Result (pair i64 f64-vec) str))) -> i64
+    (match x ((res/Ok p) (progn (assert! (all-fin (cdr p) 0) "non-finite decoded samples") 1)) ((res/Err _) 0)))
+
+  ;; 1 for a finite (numtaps . beta), 0 for Err.
+  (def okk ((x (res/Result (pair i64 f64) str))) -> i64
+    (match x ((res/Ok p) (progn (assert! (and (fin (cdr p)) (fx> (car p) 0)) "bad kaiserord result") 1)) ((res/Err _) 0)))
+
+  ;; A value in [0, n) from state s.
+  (def pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 7) n))
+
+  ;; Hostile sample rates.
+  (def rates () -> (vec f64)
+    (vec 0.0 -1.0 (f64 "nan") (f64 "inf") (f64 "-inf") 1.0e-300 1.0 2.0 8000.0 16000.0 44100.0 48000.0 96000.0 1.0e9 2.0e9 1.0e300))
+
+  ;; Hostile frequencies (Hz, also used for times and gains).
+  (def freqs () -> (vec f64)
+    (vec 0.0 -5.0 (f64 "nan") (f64 "inf") (f64 "-inf") 1.0e-300 1.0e-9 0.5 1.0 20.0 100.0 440.0 997.0 1000.0 4000.0 11025.0
+         22049.999 22050.0 23999.999 24000.0 48000.0 1.0e6 1.0e300 -0.0))
+
+  ;; Hostile counts (lengths, orders, taps, factors, threads).
+  (def counts () -> (vec i64)
+    (vec -1000000000 -1 0 1 2 3 4 5 7 8 15 16 17 63 64 128 129 147 160 999 1023 1024 1025 4096 65536 1000000000))
+
+  ;; Hostile scalar levels.
+  (def levels () -> (vec f64)
+    (vec 0.0 -0.0 1.0 -1.0 0.5 1.0e-310 -1.0e-310 1.0e300 -1.0e300 1.0e308 (f64 "nan") (f64 "inf") (f64 "-inf") 3.0 -80.0 200.0 -200.0 1.0e6))
+
+  ;; Fills dst with LCG noise scaled by amp.
+  (def- noise-loop ((dst !f64-vec) (i i64) (n i64) (s i64) (amp f64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let ((s1 (lcg s)))
+        (noise-loop (f64-vec-set dst i (f64* amp (f64- (f64/ (f64 (fxmod s1 20000)) 10000.0) 1.0))) (fx+ i 1) n s1 amp))))
+
+  ;; A hostile signal of kind k from state s: empty, tiny, noisy, constant, huge, subnormal, alternating or poisoned.
+  (def signal ((k i64) (s i64)) -> f64-vec
+    (let ((n (fx+ 1 (pick s 3000))))
+      (cond
+        ((fx= k 0) (f64-vec-make 0 0.0))
+        ((fx= k 1) (f64-vec-make 1 0.25))
+        ((fx= k 2) (f64-vec-make 2 -1.0))
+        ((fx= k 3) (noise-loop (f64-vec-make n 0.0) 0 n s 1.0))
+        ((fx= k 4) (f64-vec-make n 0.0))
+        ((fx= k 5) (f64-vec-make n 1.0e300))
+        ((fx= k 6) (f64-vec-make n 1.0e-310))
+        ((fx= k 7) (noise-loop (f64-vec-make n 0.0) 0 n s 1.0e308))
+        ((fx= k 8) (f64-vec-set (noise-loop (f64-vec-make n 0.0) 0 n s 1.0) (pick (lcg s) n) (f64 "nan")))
+        ((fx= k 9) (f64-vec-set (noise-loop (f64-vec-make n 0.0) 0 n s 1.0) (pick (lcg s) n) (f64 "inf")))
+        ((fx= k 10) (f64-vec-set (noise-loop (f64-vec-make n 0.0) 0 n s 1.0) (pick (lcg s) n) (f64 "-inf")))
+        ((fx= k 11) (f64-vec-make n -0.0))
+        ((fx= k 12) (noise-loop (f64-vec-make (fx+ n 20000) 0.0) 0 (fx+ n 20000) s 0.5))
+        ((fx= k 13) (noise-loop (f64-vec-make n 0.0) 0 n s 1.0e200))
+        ((fx= k 14) (noise-loop (f64-vec-make n 0.0) 0 n s 1.0e-315))
+        (t (noise-loop (f64-vec-make 7 0.0) 0 7 s 1.0e-3)))))
+
+  ;; Number of signal kinds.
+  (def signal-kinds () -> i64 16)
+
+  ;; Hostile DspLimits from state s, clamped like a caller would (dsp-limits-clamp).
+  (def hostile-limits ((s i64)) -> dc/DspLimits
+    (let ((cs (counts)))
+      (dc/dsp-limits-clamp (dc/make-dsplimits (vec-ref cs (pick s 26)) (vec-ref cs (pick (lcg s) 26)) (vec-ref cs (pick (lcg (lcg s)) 26))
+                                              (vec-ref cs (pick (lcg (lcg (lcg s))) 26)) (fx* 1000 (vec-ref cs (pick (fx+ s 77) 26))))))))

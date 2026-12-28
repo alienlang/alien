@@ -1,0 +1,102 @@
+;;; Hostile API call dispatch table (ids 0..43) for dsp_hostile_mods.fuzz.
+
+(module dsp_hostile_mods.fuzz_mods.call_ops
+  (export call-op n-ops)
+  (import result :as res)
+  (import num.dsp :as dsp)
+  (import num.dsp_filter :as df)
+  (import media_stdlib_helpers :only (assert! lcg))
+  (import dsp_hostile_mods.fuzz_mods.signals :only (counts fin freqs hostile-limits levels okd okf okk oks okv okw
+          okx pick rates signal signal-kinds))
+  (import dsp_hostile_mods.fuzz_mods.call_helpers :only (call-core call-dct call-frames call-scalars call-zi))
+
+  ;; One hostile call of api id op with parameters drawn from s; returns the number of Ok results.
+  (def call-op ((op i64) (s i64)) -> i64
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2)) (s4 (lcg s3)) (s5 (lcg s4)) (s6 (lcg s5))
+           (x (signal (pick s1 (signal-kinds)) s2))
+           (fs (vec-ref (rates) (pick s3 16)))
+           (f (vec-ref (freqs) (pick s4 24)))
+           (g (vec-ref (freqs) (pick s6 24)))
+           (c (vec-ref (counts) (pick s5 26)))
+           (c2 (vec-ref (counts) (pick s6 26)))
+           (lv (vec-ref (levels) (pick s5 18)))
+           (kinds (vec 'lowpass 'highpass 'bandpass 'notch 'allpass 'peaking 'lowshelf 'highshelf 'bogus))
+           (kind (vec-ref kinds (pick s2 9))))
+      (cond
+        ((fx< op 12) (call-filter op x fs f g c c2 lv kind s3))
+        ((fx< op 30) (call-spectral op x fs f g c c2 lv s4))
+        (t (call-extra op x fs f g c c2 lv s4)))))
+
+  ;; Filter-side api ids 0..11.
+  (def- call-filter ((op i64) (x f64-vec) (fs f64) (f f64) (g f64) (c i64) (c2 i64) (lv f64) (kind sym) (s i64)) -> i64
+    (cond
+      ((fx= op 0) (okv (dsp/dsp-biquad-coeffs kind fs f g lv)))
+      ((fx= op 1) (match (dsp/dsp-biquad-coeffs kind fs f (f64* 0.0 g) lv) ((res/Ok b) (okv (dsp/dsp-biquad-filter b x))) ((res/Err _) 0)))
+      ((fx= op 2) (match (dsp/dsp-butter-sos c f fs (if (fx= (fxand s 1) 0) 'lowpass 'highpass))
+                    ((res/Ok so) (progn (assert! (dsp/dsp-sos-stable-p so) "unstable Ok butterworth")
+                                        (fx+ (okv (dsp/dsp-sos-filter so x)) (okv (dsp/dsp-sos-filtfilt so x)))))
+                    ((res/Err _) 0)))
+      ((fx= op 3) (oks (dsp/dsp-sos-new (f64-vec-from-list (list lv f g 1.0 (f64* lv 1.0e-3) (f64* g 1.0e-3))))))
+      ((fx= op 4) (match (dsp/dsp-sos-new (f64-vec-from-list (list 1.0 0.0 0.0 1.0 -2.5 1.5)))
+                    ((res/Ok so) (fx+ (okv (dsp/dsp-sos-filter so x)) (okv (dsp/dsp-sos-filtfilt so x))))
+                    ((res/Err _) 0)))
+      ((fx= op 5) (okv (dsp/dsp-firwin c (list f) fs (vec-ref (vec 'hann 'hamming 'blackman 'kaiser 'boxcar 'bad) (pick s 6)) lv (fx= (fxand s 2) 0))))
+      ((fx= op 6) (okv (dsp/dsp-firwin c (list f g) fs 'kaiser lv nil)))
+      ((fx= op 7) (okv (dsp/dsp-fir-filter (f64-vec-make (if (and (fx> c 0) (fx< c 4097)) c 3) lv) x)))
+      ((fx= op 8) (okv (dsp/dsp-resample-poly x c c2)))
+      ((fx= op 9) (okv (dsp/dsp-resample-poly-scipy x c c2)))
+      ((fx= op 10) (okv (dsp/dsp-resample-poly-kaiser x c c2 (fxmod (fxshr s 3) 70) lv)))
+      (t (fx+ (okv (dsp/dsp-window (vec-ref (vec 'hann 'hamming 'blackman 'kaiser 'boxcar 'bogus) (pick s 6)) c lv))
+              (okk (dsp/dsp-kaiserord lv f fs))))))
+
+  ;; Spectral, synthesis, dynamics and metering api ids 12..29.
+  (def- call-spectral ((op i64) (x f64-vec) (fs f64) (f f64) (g f64) (c i64) (c2 i64) (lv f64) (s i64)) -> i64
+    (cond
+      ((fx= op 12) (okv (dsp/dsp-fft-convolve x (signal (pick s (signal-kinds)) (lcg s)))))
+      ((fx= op 13) (okv (dsp/dsp-fft-convolve-mode x (signal 3 s) (vec-ref (vec 'full 'same 'valid 'odd) (pick s 4)))))
+      ((fx= op 14) (okv (dsp/dsp-convolve-direct x (signal (pick s (signal-kinds)) (lcg s)))))
+      ((fx= op 15) (okf (dsp/dsp-mel-filterbank fs c c2 f g (fx= (fxand s 1) 0) (fx= (fxand s 2) 0))))
+      ((fx= op 16) (okf (dsp/dsp-mel-spectrogram x fs c c2 (fxmod (fxshr s 4) 200) f g (fx= (fxand s 1) 0))))
+      ((fx= op 17) (okf (dsp/dsp-mfcc x fs (fxmod (fxshr s 3) 50) c c2 (fxmod (fxshr s 5) 200))))
+      ((fx= op 18) (okf (dsp/dsp-stft-power x c c2)))
+      ((fx= op 19) (okx (dsp/dsp-yin-pitch x fs f g lv)))
+      ((fx= op 20) (okv (dsp/dsp-yin-track x fs c c2 f g 0.1)))
+      ((fx= op 21) (fx+ (okv (dsp/dsp-osc-sine f fs c lv)) (okv (dsp/dsp-osc-blep-saw f fs c))))
+      ((fx= op 22) (okv (dsp/dsp-osc-blep-square f fs c lv)))
+      ((fx= op 23) (okv (dsp/dsp-adsr f g lv (f64* 0.001 f) fs c c2)))
+      ((fx= op 24) (okv (dsp/dsp-compress x fs lv g f (f64* 0.5 f) (f64* 0.1 g) lv (if (fx= (fxand s 1) 0) 'peak 'rms))))
+      ((fx= op 25) (okv (dsp/dsp-limit x fs lv f g)))
+      ((fx= op 26) (fx+ (fx+ (okx (dsp/dsp-rms x)) (okd (dsp/dsp-peak-dbfs x))) (okd (dsp/dsp-snr-db x (signal (pick s (signal-kinds)) (lcg s))))))
+      ((fx= op 27) (okx (dsp/dsp-thd x fs f c)))
+      ((fx= op 28) (okd (dsp/dsp-lufs x fs)))
+      (t (match (dsp/dsp-wav-encode x (if (f64= fs fs) (if (and (f64> fs 0.0) (f64< fs 4.0e9)) (f64->int fs) -1) -1) c)
+           ((res/Ok b) (fx+ 1 (okw (dsp/dsp-wav-decode-mono b))))
+           ((res/Err _) (okw (dsp/dsp-wav-decode-mono (cat "RIFF" (str c)))))))))
+
+  ;; The remaining public entry points, api ids 30..43.
+  (def- call-extra ((op i64) (x f64-vec) (fs f64) (f f64) (g f64) (c i64) (c2 i64) (lv f64) (s i64)) -> i64
+    (cond
+      ((fx= op 30) (call-zi x fs f c lv s))
+      ((fx= op 31) (oks (df/dsp-butter-sos-lim c f fs (if (fx= (fxand s 1) 0) 'lowpass 'highpass) (hostile-limits s))))
+      ((fx= op 32) (let ((lim (hostile-limits s)))
+                     (fx+ (fx+ (okv (df/dsp-firwin-lim c (list f) fs 'hamming lv t lim))
+                               (okv (df/dsp-fir-filter-lim (signal 3 s) x lim)))
+                          (okv (df/dsp-resample-poly-lim x c c2 lim)))))
+      ((fx= op 33) (okv (dsp/dsp-firwin-kaiser c (list f) fs g (fx= (fxand s 1) 0))))
+      ((fx= op 34) (okv (dsp/dsp-resample-poly-par x c c2 (vec-ref (counts) (pick s 26)))))
+      ((fx= op 35) (okv (dsp/dsp-fft-convolve-par x (signal (pick s (signal-kinds)) (lcg s)) (vec-ref (counts) (pick s 26)))))
+      ((fx= op 36) (okf (dsp/dsp-mel-spectrogram-par x fs c c2 (fxmod (fxshr s 4) 200) f g (fx= (fxand s 1) 0) (vec-ref (counts) (pick s 26)))))
+      ((fx= op 37) (call-frames x c c2 lv f g s))
+      ((fx= op 38) (call-dct (pick s 4) c2))
+      ((fx= op 39) (match (dsp/dsp-k-weighting fs)
+                     ((res/Ok so) (progn (assert! (dsp/dsp-sos-stable-p so) "unstable k-weighting")
+                                         (fx+ (if (fin (dsp/dsp-sos-gain-at so f fs)) 1 0) (okv (dsp/dsp-sos-filter so x)))))
+                     ((res/Err _) 0)))
+      ((fx= op 40) (fx+ (if (fin (dsp/dsp-sos-gain-at (match (dsp/dsp-butter-sos 4 1000.0 48000.0 'lowpass) ((res/Ok so) so) ((res/Err e) (error e))) f fs)) 1 0)
+                        (okd (dsp/dsp-rms-dbfs x))))
+      ((fx= op 41) (call-scalars f lv c))
+      ((fx= op 42) (call-core x c c2 lv))
+      (t (fx+ (okx (dsp/dsp-peak x)) (okd (dsp/dsp-snr-db x x))))))
+
+  ;; Number of api ids.
+  (def n-ops () -> i64 44))

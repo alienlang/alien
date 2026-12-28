@@ -1,0 +1,30 @@
+;;; Guarded mutation fuzz loop and crafted sweep driver for dsp_hostile_mods.fuzz.
+
+(module dsp_hostile_mods.fuzz_mods.driver
+  (export fuzz sweep)
+  (import media_stdlib_helpers :only (lcg))
+  (import dsp_hostile_mods.fuzz_mods.signals :only (pick))
+  (import dsp_hostile_mods.fuzz_mods.call_ops :only (call-op n-ops))
+
+  ;; Runs one call under xa-try, raising with its coordinates when the library raised or returned non-finite Ok.
+  (def- guarded ((op i64) (s i64)) -> i64 !try
+    (let ((r (xa-try (lambda () -> i64 (call-op op s)))))
+      (if (eq (at r 0) 'ok) (at r 1) (error (cat "UNEXPECTED RAISE op=" (str op) " seed=" (str s) ": " (str (at r 1)))))))
+
+  ;; Fuzz loop: i calls left, state s; returns (ok-count . max-ns).
+  (def fuzz ((i i64) (n i64) (s i64) (oks i64) (worst i64)) -> (pair i64 i64) (!io !try)
+    (if (fx>= i n)
+      (cons oks worst)
+      (let* ((s1 (lcg (fx+ s i)))
+             (op (pick s1 (n-ops)))
+             (t0 (sys-time-ns))
+             (k (guarded op s1))
+             (dt (fx- (sys-time-ns) t0)))
+        (fuzz (fx+ i 1) n s1 (fx+ oks k) (if (fx> dt worst) dt worst)))))
+
+  ;; Crafted sweep: every api id against kk fixed seeds (64 in the full run, covering every signal kind).
+  (def sweep ((op i64) (k i64) (kk i64) (acc i64)) -> i64 !try
+    (cond
+      ((fx>= op (n-ops)) acc)
+      ((fx>= k kk) (sweep (fx+ op 1) 0 kk acc))
+      (t (sweep op (fx+ k 1) kk (fx+ acc (guarded op (fx+ (fx* 7919 k) (fx* 104729 op)))))))))

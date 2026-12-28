@@ -1,0 +1,118 @@
+;;; Start directories, commands and TMPDIR checks for bench_g4.places.
+
+(module bench_g4.places_mods.dirs
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx EnvPairs Out chk ctx-dir ctx-elf ctx-fake fake has-text pass shell skip
+                                  swap-all work))
+  (import bench_g4.checkout :only (clean-p expect-early expect-pass expected-log out-of run-argv run-elf
+                                   run-unpriv-elf))
+  (export check-commands check-places check-tmpdir in-checkout-p)
+
+  ;; A foreign locale changes nothing, and the commands are those of the former program.
+  (def check-commands ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* (((locale EnvPairs) (list (cons "LC_ALL" "en_DK.utf8") (cons "LANGUAGE" "da")))
+           (r (run-elf c (ctx-fake c) locale nil))
+           (log (read-file (fake c "log")))
+           (out (out-of log)))
+      (and (expect-pass c "LC_ALL=en_DK.utf8" r t)
+           (chk (string-eq-at out 0 (fake c "tmp/alien-g4.")) (cat "compiler output outside TMPDIR: " out))
+           (chk (equal (swap-all log out "OUT" 0) (expected-log c)) (cat "commands differ:\n" log))
+           (expect-pass c "--no-write" (run-elf c (ctx-fake c) nil (list "--no-write")) nil)
+           (pass "commands, calls and report are those of the former program, in any locale"))))
+
+  ;; Run a shell program that makes its working directory $1 unusable, then runs the benchmark $2 with the PATH $tools.
+  (def- from-bad-dir ((c Ctx) (inside str) (program str)) -> Out (!fs !exec)
+    (run-argv c (ctx-dir c) nil (list "/bin/sh" "-c" (cat "tools=$PATH; PATH=/usr/bin:/bin; " program) "_"
+                                   (work c "bad-dir") inside)))
+
+  ;; The benchmark finds the checkout from each start directory, and from none it reports that.
+  (def check-places ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let ((root (ctx-fake c)) (inside (fake c "build/bench_g4")) (own (fake c "bench/games/bench_g4.aln"))
+          (path (lambda ((p str)) -> EnvPairs (list (cons "ALIEN_SCRIPT_PATH" p)))))
+      (and (chk (sh/cp-file (ctx-elf c) inside) "copy into the checkout")
+           (shell "cd \"$1\" && mkdir loops && ln -s bench loops/bench && ln -s bench_g4.aln loops/bench_g4.aln"
+                  (list (ctx-dir c)))
+           (expect-pass c "subdirectory" (run-elf c (fake c "bench/games/deep") nil nil) t)
+           (shell (cat "cd \"$1\" && mkdir -p other/bench/games other/tools && : >other/bench/games/bench_g4.aln && "
+                       ": >other/bench/games/bench_g4.mjs && : >other/tools/other.aln")
+                  (list (ctx-dir c)))
+           (expect-pass c "script path of another program in another checkout"
+                        (run-elf c root (funcall path (work c "other/tools/other.aln")) nil) t)
+           (expect-pass c "script path, started in /" (run-elf c "/" (funcall path own) nil) t)
+           (expect-pass c "script path is a loop"
+                        (run-elf c root (funcall path (work c "loops/bench_g4.aln")) nil) t)
+           (expect-pass c "program inside the checkout, started in /" (run-argv c "/" nil (list inside)) t)
+           (expect-pass c "loop of links in the working directory" (run-argv c (work c "loops") nil (list inside)) t)
+           (expect-pass c "deleted working directory"
+                        (from-bad-dir c inside "mkdir \"$1\" && cd \"$1\" && rmdir \"$1\" && PATH=$tools \"$2\"") t)
+           (expect-pass c "working directory out of reach"
+                        (from-bad-dir c inside (cat "mkdir -p \"$1/sub\" && cd \"$1/sub\" && chmod 0 \"$1\" && "
+                                                    "PATH=$tools \"$2\"; rc=$?; "
+                                                    "cd / && chmod 700 \"$1\" && rm -r \"$1\"; exit $rc"))
+                        t)
+           (chk (sys-unlink inside) "remove the copy")
+           (expect-early c "outside any checkout" (run-elf c "/" nil nil)
+                         "no Alien checkout around the working directory")
+           (let ((nested (sh/exec-in-dir (ctx-fake c)
+                           (list (cons "TMPDIR" (fake c "tmp")) (cons "ALIEN_SCRIPT_PATH" nil))
+                           (list "timeout" "-k" "5" "--" "60" (work c "suite")) "")))
+             (and (chk (and (fx= (at nested 0) 1) (equal (at nested 1) "")
+                            (has-text (at nested 2) "TMPDIR must be outside any Alien checkout:"))
+                       (cat "suite with TMPDIR inside checkout: rc=" (str (at nested 0)) " "
+                            (at nested 1) (at nested 2)))
+                  (chk (equal (read-file (fake c "bench/games/results_g4.json")) "old")
+                       "suite with TMPDIR inside checkout touched results_g4.json")
+                  (clean-p c "suite with TMPDIR inside checkout")))
+           (pass "the compiled program finds its checkout from every start directory"))))
+
+  ;; True when dir or a directory above it is an Alien checkout.
+  (def in-checkout-p ((dir str)) -> bool !fs-ro
+    (cond
+      ((sh/exists-p (sh/path-join dir "bench/games/bench_g4.aln")) t)
+      ((equal (sh/dirname dir) dir) nil)
+      (t (in-checkout-p (sh/dirname dir)))))
+
+  ;; ---- TMPDIR ----
+
+  ;; Refuse a TMPDIR before any command.
+  (def- tmpdir-refused ((c Ctx) (label str) (value str) (want str)) -> bool (!io !fs !fs-ro !exec)
+    (expect-early c label (run-elf c (ctx-fake c) (list (cons "TMPDIR" value)) nil) want))
+
+  ;; Refuse a TMPDIR before any command, running without root capabilities when uid is 0.
+  (def- tmpdir-refused-unpriv ((c Ctx) (label str) (value str) (want str)) -> bool (!io !fs !fs-ro !exec)
+    (expect-early c label (run-unpriv-elf c (ctx-fake c) (list (cons "TMPDIR" value)) nil) want))
+
+  ;; Directories with unusual names are used and left empty. Anything that cannot hold the scratch directory is refused.
+  (def check-tmpdir ((c Ctx) (unpriv-ok bool)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((base (work c "tmps")) (odd (sh/path-join base "it's a \"dir\" $HOME")) (nl (cat base "/line\nbreak")))
+      (and (shell (cat "mkdir \"$1\" && cd \"$1\" && mkdir \"$2\" \"$3\" cwd locked locked/sub plain && : >file && "
+                       "mkfifo fifo && ln -s loop loop && ln -s nowhere dangling && chmod 0 locked && chmod 500 plain")
+                  (list base odd nl))
+           (expect-pass c "TMPDIR with spaces and quotes" (run-elf c (ctx-fake c) (list (cons "TMPDIR" odd)) nil) t)
+           (chk (string-eq-at (out-of (read-file (fake c "log"))) 0 (cat odd "/alien-g4.")) "TMPDIR was not used")
+           (expect-pass c "relative TMPDIR"
+                        (run-elf c (sh/path-join base "cwd")
+                                 (list (cons "TMPDIR" "../it's a \"dir\" $HOME")
+                                       (cons "ALIEN_SCRIPT_PATH" (fake c "bench/games/bench_g4.aln"))) nil) t)
+           (chk (and (null (sys-readdir odd)) (null (sys-readdir (sh/path-join base "cwd")))
+                     (fx= (len (sys-readdir base)) 9))
+                (cat "stray files around TMPDIR: " (string-join (sys-readdir base) ", ")))
+           (tmpdir-refused c "TMPDIR with a line break" nl "the path of TMPDIR contains a line break")
+           (tmpdir-refused c "TMPDIR that ends in a line break" (cat odd "\n") "the path of TMPDIR contains a line break")
+           (expect-early c "relative TMPDIR below a directory with a line break"
+                         (run-elf c nl
+                                  (list (cons "TMPDIR" "../plain")
+                                        (cons "ALIEN_SCRIPT_PATH" (fake c "bench/games/bench_g4.aln"))) nil)
+                         "the path of TMPDIR contains a line break")
+           (tmpdir-refused c "TMPDIR is a loop" (cat base "/loop") "TMPDIR is out of reach: ")
+           (tmpdir-refused c "TMPDIR is a dangling link" (cat base "/dangling") "TMPDIR is not a directory: ")
+           (tmpdir-refused c "TMPDIR is absent" (cat base "/absent") "TMPDIR is not a directory: ")
+           (tmpdir-refused c "TMPDIR is a file" (cat base "/file") "TMPDIR is not a directory: ")
+           (tmpdir-refused c "TMPDIR is a FIFO" (cat base "/fifo") "TMPDIR is not a directory: ")
+           (if unpriv-ok
+             (and (tmpdir-refused-unpriv c "TMPDIR out of reach" (cat base "/locked/sub") "TMPDIR is out of reach: ")
+                  (tmpdir-refused-unpriv c "TMPDIR is read-only" (cat base "/plain")
+                                         "cannot create a scratch directory in TMPDIR"))
+             (skip "locked/read-only TMPDIR permission checks: running as root without setpriv"))
+           (shell "chmod 700 \"$1/locked\" \"$1/plain\"" (list base))
+           (pass "unusual TMPDIR names work, unusable ones are refused before any command")))))

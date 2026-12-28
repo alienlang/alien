@@ -1,0 +1,55 @@
+;;; Specialized DSP call helpers (zi, frames, DCT, scalars, core) for dsp_hostile_mods.fuzz.
+
+(module dsp_hostile_mods.fuzz_mods.call_helpers
+  (export call-zi call-frames call-dct call-scalars call-core)
+  (import result :as res)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import num.dsp_filter :as df)
+  (import num.dsp_spectral :as dsx)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp_hostile_mods.fuzz_mods.signals :only (all-fin counts fin okf okv pick))
+
+  ;; Initial-state filtering, the steady-state zi and padded zero-phase filtering of a Butterworth cascade.
+  (def call-zi ((x f64-vec) (fs f64) (f f64) (c i64) (lv f64) (s i64)) -> i64
+    (match (dsp/dsp-butter-sos (fx+ 1 (fxmod (fxshr s 3) 8)) (if (fin f) (dc/dsp-fabs f) 1000.0) (if (fin fs) fs 48000.0) 'lowpass)
+      ((res/Ok so)
+       (let ((zi (dsp/dsp-sos-zi so)))
+         (assert! (all-fin zi 0) "non-finite sos zi")
+         (fx+ (okv (df/dsp-sos-filter-zi so x (if (fx= (fxand s 1) 0) zi (f64-vec-scale zi lv))))
+              (fx+ (okv (df/dsp-sos-filter-zi so x (f64-vec-make (fxmod (fxshr s 6) 13) lv)))
+                   (okv (df/dsp-sos-filtfilt-pad so x c))))))
+      ((res/Err _) 0)))
+
+  ;; STFT power frames, then power_to_db, MFCCs from dB and the orthonormal DCT on them.
+  (def call-frames ((x f64-vec) (c i64) (c2 i64) (lv f64) (f f64) (g f64) (s i64)) -> i64
+    (match (dsp/dsp-stft-power x c (if (fx> c2 0) c2 512))
+      ((res/Ok st)
+       (fx+ (fx+ (okf (dsp/dsp-power-to-db st lv f g)) (okf (dsx/dsp-dct2-ortho st c2)))
+            (match (dsp/dsp-power-to-db st 1.0 1.0e-10 80.0)
+              ((res/Ok db) (okf (dsx/dsp-mfcc-from-db db (vec-ref (counts) (pick s 26)))))
+              ((res/Err _) 0))))
+      ((res/Err _) (okf (dsp/dsp-power-to-db (match (dsp/dsp-mel-filterbank 48000.0 512 40 0.0 24000.0 nil t) ((res/Ok b) b) ((res/Err e) (error e))) lv f g)))))
+
+  ;; The DCT basis-size boundary: a one-frame STFT with n_fft of 4,096..32,768 and n-out from the hostile counts.
+  (def call-dct ((k i64) (n-out i64)) -> i64
+    (match (dsp/dsp-stft-power (f64-vec-make 1 1.0) (fxshl 4096 k) (fxshl 4096 k))
+      ((res/Ok st) (fx+ (okf (dsx/dsp-dct2-ortho st n-out)) (okf (dsx/dsp-mfcc-from-db st (fx+ 1 (fxshr (dsp/dsp-frames-cols st) 1))))))
+      ((res/Err _) 0)))
+
+  ;; Scalar helpers: no raises (NaN in, NaN out is allowed for these pure conversions).
+  (def call-scalars ((f f64) (lv f64) (c i64)) -> i64
+    (let* ((a (dsp/dsp-hz-to-mel f (fx= (fxand c 1) 0))) (b (dsp/dsp-mel-to-hz lv (fx= (fxand c 2) 0)))
+           (d (dsp/dsp-db-to-amp lv)) (e (dsp/dsp-amp-to-db f)) (i0 (dsp/dsp-bessel-i0 lv))
+           (kb (dc/dsp-kaiser-beta lv)) (ka (dc/dsp-kaiser-atten c f)))
+      (if (and (f64= a a) (f64= b b) (f64= d d) (f64= e e) (f64= i0 i0) (f64= kb kb) (f64= ka ka)) 1 0)))
+
+  ;; num.dsp_core vector helpers with out-of-range offsets and counts.
+  (def call-core ((x f64-vec) (c i64) (c2 i64) (lv f64)) -> i64
+    (let* ((a (dc/dsp-copy-range x c c2)) (b (dc/dsp-zeros (if (fx> c 4096) (fx- 0 c) c))) (r (dc/dsp-reverse x))
+           (d (dc/dsp-copy-into x c (f64-vec-make 8 lv) c2 0 (fxand c2 15)))
+           (gd (dc/dsp-gcd c c2)) (m (dc/dsp-mul-cap c c2 (dc/dsp-max-lanes))) (p2 (dc/dsp-pow2-norm lv)))
+      (assert! (and (fx>= gd 0) (fx<= (f64-vec-len a) (f64-vec-len x)) (fx= (f64-vec-len r) (f64-vec-len x)) (fx= (f64-vec-len d) 8)
+                    (fin p2) (f64> p2 0.0))
+               "core helper contract")
+      (if (and (fx>= m 0) (fx<= (f64-vec-len b) 4096)) 1 0))))
