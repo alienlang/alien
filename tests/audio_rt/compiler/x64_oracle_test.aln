@@ -5,7 +5,7 @@
 ;;; W9 (`aec_16k`), and `adsp_x64_ops` (exhaustive `FPmin`/`FPmax` NaN/`+/-0`, `CvtFI32`, `CvtU(2^64-1)`,
 ;;; `IAddSatS`/`ISubSatS`, `IMulhi`/`IMul64`, `IDivS`/`IRemS`, `IClz`, shift-by-33, `XHadd` including
 ;;; `TI16x8` all `-1 -> -8`, `TMask8`, mixed-width `XSelect TF64 (XFCmp LT TF32 ...)`, `BitsFI`/`BitsIF`,
-;;; NaN branches), links them directly with a tiny C driver (zero C11 kernel code!), and verifies:
+;;; NaN branches), links them with the Pure-Alien oracle_x64_driver.aln in mode 1, and verifies:
 ;;; - 0-ULP bit-exact parity vs `audio_rt.sched` (`fused`) on planar & interleaved entries
 ;;; - 64-bit `_layout_hash`, `_position` & null/misaligned rejection, 4B-aligned I/O, dirty upper u32 args
 ;;; - hostile MXCSR (both sticky-only and trap-enabled `#XM` isolation) and callee-save preservation
@@ -44,8 +44,9 @@
 (import audio_rt_test_helpers :only (hex32 hex64 take-n))
 (import audio_rt_host_helpers :only (repo-root))
 (import audio_rt_oracle_programs :only (r1-sound-program xf-safe-program))
+(import bridges.oracle_elf_table :as elftab)
 
-;; Deterministic rational signal matching `fill_sig` in the C driver.
+;; Deterministic rational signal matching `xv-fill-sig-at` in the Alien driver.
 (def- gen-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
   (if (fx>= i n) (reverse acc)
     (let* ((m (fx- (fx* 2 (mod (fx+ (fx* (fx+ i off) 5) 1) 16)) 15))
@@ -836,367 +837,161 @@
       ((res/Err m) (error (cat "emit-x64-elf failed for " nm ": " m)))
       ((res/Ok bs) (write-file path bs) path))))
 
-;; Emit C11 parity checker for F1-sensitive RNN-VAD / W10b-full / features-trace direct x86-64 objects (0-ULP bit-exact!).
-(def- c-drv-rnn-parity () -> str
-  (cat
-    "ADSP_DECLARE_KERNEL(adsp_w7_rnn_vad_16k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_c11_w7_rnn_vad_16k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w10b_full_16k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_c11_w10b_full_16k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_rv_trace_f);\n"
-    "ADSP_DECLARE_KERNEL(adsp_c11_rv_trace_f);\n"
-    "static int check_rnn_c11_parity(void){\n"
-    "  uint32_t rng = 0x13579BDFu;\n"
-    "  float in1[240], xo0[240], xo1[240], co0[240], co1[240], xi[480], ci[480];\n"
-    "  const float *pin1[1] = {in1};\n"
-    "  float *qx1[1] = {xo0}, *qc1[1] = {co0}, *qx2[2] = {xo0, xo1}, *qc2[2] = {co0, co1};\n"
-    "  void *sx7 = mk_slab(adsp_w7_rnn_vad_16k_slab_align(), adsp_w7_rnn_vad_16k_slab_bytes());\n"
-    "  void *sc7 = mk_slab(adsp_c11_w7_rnn_vad_16k_slab_align(), adsp_c11_w7_rnn_vad_16k_slab_bytes());\n"
-    "  void *sxi7 = mk_slab(adsp_w7_rnn_vad_16k_slab_align(), adsp_w7_rnn_vad_16k_slab_bytes());\n"
-    "  void *sx10 = mk_slab(adsp_w10b_full_16k_slab_align(), adsp_w10b_full_16k_slab_bytes());\n"
-    "  void *sc10 = mk_slab(adsp_c11_w10b_full_16k_slab_align(), adsp_c11_w10b_full_16k_slab_bytes());\n"
-    "  void *sxi10 = mk_slab(adsp_w10b_full_16k_slab_align(), adsp_w10b_full_16k_slab_bytes());\n"
-    "  void *sxtr = mk_slab(adsp_rv_trace_f_slab_align(), adsp_rv_trace_f_slab_bytes());\n"
-    "  void *sctr = mk_slab(adsp_c11_rv_trace_f_slab_align(), adsp_c11_rv_trace_f_slab_bytes());\n"
-    "  if(adsp_w7_rnn_vad_16k_init(sx7,16000u)||adsp_c11_w7_rnn_vad_16k_init(sc7,16000u)||adsp_w7_rnn_vad_16k_init(sxi7,16000u)) return 41;\n"
-    "  if(adsp_w10b_full_16k_init(sx10,16000u)||adsp_c11_w10b_full_16k_init(sc10,16000u)||adsp_w10b_full_16k_init(sxi10,16000u)) return 42;\n"
-    "  if(adsp_rv_trace_f_init(sxtr,24000u)||adsp_c11_rv_trace_f_init(sctr,24000u)) return 43;\n"
-    "  for(int blk=0; blk<16; blk++){\n"
-    "    for(int i=0; i<240; i++){ rng ^= rng<<13; rng ^= rng>>17; rng ^= rng<<5; in1[i] = ((float)(int32_t)(rng&0xFFFFu)-32768.0f)*(1.0f/40000.0f); }\n"
-    "    if(adsp_w7_rnn_vad_16k_process(sx7,pin1,qx1,160u)||adsp_c11_w7_rnn_vad_16k_process(sc7,pin1,qc1,160u)||adsp_w7_rnn_vad_16k_process_interleaved(sxi7,in1,xi,160u)) return 44;\n"
-    "    for(int i=0; i<160; i++) if(f32u(xo0[i])!=f32u(co0[i])||f32u(xi[i])!=f32u(co0[i])){ fprintf(stderr,\"RNN_W7_DIFF blk=%d i=%d x=%08x c=%08x\\n\",blk,i,f32u(xo0[i]),f32u(co0[i])); return 45; }\n"
-    "    if(adsp_w10b_full_16k_process(sx10,pin1,qx2,160u)||adsp_c11_w10b_full_16k_process(sc10,pin1,qc2,160u)||adsp_w10b_full_16k_process_interleaved(sxi10,in1,ci,160u)) return 46;\n"
-    "    for(int i=0; i<160; i++) if(f32u(xo0[i])!=f32u(co0[i])||f32u(xo1[i])!=f32u(co1[i])||f32u(ci[2*i])!=f32u(co0[i])||f32u(ci[2*i+1])!=f32u(co1[i])){ fprintf(stderr,\"RNN_W10BF_DIFF blk=%d i=%d\\n\",blk,i); return 47; }\n"
-    "    for(int i=0; i<240; i++) in1[i] *= 32768.0f;\n"
-    "    if(adsp_rv_trace_f_process(sxtr,pin1,qx1,240u)||adsp_c11_rv_trace_f_process(sctr,pin1,qc1,240u)) return 48;\n"
-    "    for(int i=0; i<240; i++) if(f32u(xo0[i])!=f32u(co0[i])){ fprintf(stderr,\"RNN_TRACE_DIFF blk=%d i=%d x=%08x c=%08x\\n\",blk,i,f32u(xo0[i]),f32u(co0[i])); return 49; }\n"
-    "  }\n"
-    "  free(sx7); free(sc7); free(sxi7); free(sx10); free(sc10); free(sxi10); free(sxtr); free(sctr);\n"
-    "  return 0;\n"
-    "}\n"))
-
-;; Emit C driver source verifying 0-ULP parity, 64-bit hash, `_position`, 4B-aligned I/O, dirty upper u32 args,
 ;; Extract byte offset of named region `rn` from `p`'s slab layout (or 0 if absent).
 (def- region-off ((p sc/Program) (rn str)) -> i64
   (if-some (pl (lay/layout-find (sc/program-layout p) rn))
     (lay/placed-offset pl)
     0))
 
-;; C driver snippet exercising `adsp_gowners_ev` frame and `SKControl` (`r15`) witnesses.
-(def- c-drv-gowners-ev ((p-go sc/Program)) -> str
-  (let ((o0 (str (region-off p-go "gc0"))) (o1 (str (region-off p-go "gc1")))
-        (o2 (str (region-off p-go "gc2"))) (o3 (str (region-off p-go "gc3"))))
-    (cat
-      "  { void *sgo = mk_slab(adsp_gowners_ev_slab_align(), adsp_gowners_ev_slab_bytes());\n"
-      "    adsp_gowners_ev_init(sgo, 48000u);\n"
-      "    float gi[4]={1.0f, 2.0f, 3.0f, 4.0f}, go0[4]={0}, go1[4]={0}, go2[4]={0}, go3[4]={0}, go4[4]={0}, go5[4]={0};\n"
-      "    const float *pgi[1]={gi}; float *pgo[6]={go0, go1, go2, go3, go4, go5};\n"
-      "    if(adsp_gowners_ev_process(sgo, pgi, pgo, 4u) != 0) return 43;\n"
-      "    dump_f32(\"GO_EV0\", go0, 4); dump_f32(\"GO_EV1\", go1, 4);\n"
-      "    dump_f32(\"GO_EV2\", go2, 4); dump_f32(\"GO_EV3\", go3, 4);\n"
-      "    dump_f32(\"GO_EV4\", go4, 4); dump_f32(\"GO_EV5\", go5, 4);\n"
-      "    const uint8_t *gb = (const uint8_t*)sgo; uint32_t c0=0,c1=0,c2=0,c3=0;\n"
-      "    memcpy(&c0,gb+" o0 ",4); memcpy(&c1,gb+" o1 ",4); memcpy(&c2,gb+" o2 ",4); memcpy(&c3,gb+" o3 ",4);\n"
-      "    printf(\"REG_gc0 %08x\\nREG_gc1 %08x\\nREG_gc2 %08x\\nREG_gc3 %08x\\n\", c0, c1, c2, c3);\n"
-      "    free(sgo); }\n")))
+;; ---- The Alien driver, its kernel pointer table, and the encoded probes ----
+;; The driver itself is tests/audio_rt/oracle_x64_driver.aln in mode 1, and
+;; bridges/oracle_elf_table.aln emits the relocatable object it links against: 18 slots for each of the 31
+;; kernels, plus a probe row. Hidden kernel symbols still resolve from a
+;; relocatable reference, and the table referencing every slot also proves each
+;; object carries its full ABI, which the old C declarations couldn't. The two
+;; probes come from Alien's own x86-64 encoders, since no Alien call can install
+;; callee-save sentinels or be a pthread start routine.
 
-;; C driver declarations, helpers, callee-save probe, and MXCSR harness.
-(def- c-drv-decls () -> str
-  (cat
-    "#define _POSIX_C_SOURCE 200809L\n"
-    "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <time.h>\n"
-    "#include \"adsp_abi.h\"\n#include \"adsp_oracle_x64.h\"\n"
-    "ADSP_DECLARE_KERNEL(adsp_w1_biquad8);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w2_svf16);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w3_synth64);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w5_freeverb);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w6_comp_lim);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w7_vad_16k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w8_ns_16k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w9_aec_16k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w7_rnn_vad_16k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w10b_full_16k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_binaural_hrtf_48k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_pitch_shift_s_48k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_multiband_comp3_48k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_chorus_48k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_flanger_48k);\n"
-    "ADSP_DECLARE_KERNEL(adsp_x64_ops);\n"
-    "ADSP_DECLARE_KERNEL(adsp_x64_bif);\n"
-    "ADSP_DECLARE_KERNEL(adsp_x64_m1);\n"
-    "ADSP_DECLARE_KERNEL(adsp_x64_r1b);\n"
-    "ADSP_DECLARE_KERNEL(adsp_x64_r1b_sec);\n"
-    "ADSP_DECLARE_KERNEL(adsp_x64_r1c);\n"
-    "ADSP_DECLARE_KERNEL(adsp_r1_sound);\n"
-    "ADSP_DECLARE_KERNEL(adsp_xf_safe);\n"
-    "ADSP_DECLARE_KERNEL(adsp_gowners_ev);\n"
-    "ADSP_DECLARE_KERNEL(adsp_w1_gain_mix);\n"
-    "ADSP_DECLARE_KERNEL(adsp_disp_gm);\n"
-    "ADSP_DECLARE_KERNEL(adsp_c11_biquad8);\n"
-    "static uint32_t f32u(float f){uint32_t u=0;memcpy(&u,&f,4);return u;}\n"
-    "static void fill_sig(float *dst, int n, int off){for(int i=0;i<n;i++){int m=2*(((i+off)*5+1)%16)-15;dst[i]=(float)((double)m*0.05);}}\n"
-    "static void *mk_slab(uint32_t al, uint32_t sz){void *p=aligned_alloc(al,sz);memset(p,0xA5,sz);return p;}\n"
-    "static void dump_f32(const char *tag, const float *p, int n){printf(\"%s\",tag);for(int i=0;i<n;i++)printf(\" %08x\",f32u(p[i]));printf(\"\\n\");}\n"
-    (c-drv-rnn-parity)
-    "struct disp_thr_arg { int *ready; int *go; const float *in[4]; float out0[64]; float out1[64]; int rc; };\n"
-    "static void *disp_race_worker(void *vp){\n"
-    "  struct disp_thr_arg *a = (struct disp_thr_arg*)vp;\n"
-    "  void *sl = mk_slab(adsp_disp_gm_slab_align(), adsp_disp_gm_slab_bytes());\n"
-    "  a->rc = adsp_disp_gm_init(sl, 48000u);\n"
-    "  __atomic_add_fetch(a->ready, 1, __ATOMIC_ACQ_REL);\n"
-    "  while(!__atomic_load_n(a->go, __ATOMIC_ACQUIRE)) {}\n"
-    "  float *q[2] = {a->out0, a->out1};\n"
-    "  if(a->rc == 0) a->rc = adsp_disp_gm_process(sl, a->in, q, 64u);\n"
-    "  free(sl); return NULL;\n"
-    "}\n"
-    "/* Verify callee-saves (rbx,r12..r15) and dirty upper u32 bits in ecx using RIP-safe static slots! */\n"
-    "volatile uint64_t g_fn, g_s, g_in, g_out, g_fr, g_ok;\n"
-    "static int32_t call_proc_checked(int32_t(*fn)(void*,const float*const*,float*const*,uint32_t), void *s, const float*const*in, float*const*out, uint32_t fr){\n"
-    "  g_fn=(uint64_t)(uintptr_t)fn; g_s=(uint64_t)(uintptr_t)s; g_in=(uint64_t)(uintptr_t)in; g_out=(uint64_t)(uintptr_t)out;\n"
-    "  g_fr=(0xDEADBEEFull << 32) | (uint64_t)fr; g_ok=1;\n"
-    "  int32_t rc=0;\n"
-    "  __asm__ volatile(\n"
-    "    \"push %%rbx; push %%r12; push %%r13; push %%r14; push %%r15; sub $8, %%rsp\\n\"\n"
-    "    \"movabs $0x1111222233334444, %%rbx; movabs $0x5555666677778888, %%r12;\"\n"
-    "    \"movabs $0x9999aaaabbbbcccc, %%r13; movabs $0xddddeeeeffff1234, %%r14; movabs $0x4321fedcba987654, %%r15\\n\"\n"
-    "    \"mov g_s(%%rip), %%rdi; mov g_in(%%rip), %%rsi; mov g_out(%%rip), %%rdx; mov g_fr(%%rip), %%rcx\\n\"\n"
-    "    \"call *g_fn(%%rip)\\n\"\n"
-    "    \"movabs $0x1111222233334444, %%r8; cmp %%r8, %%rbx; jne 1f\\n\"\n"
-    "    \"movabs $0x5555666677778888, %%r8; cmp %%r8, %%r12; jne 1f\\n\"\n"
-    "    \"movabs $0x9999aaaabbbbcccc, %%r8; cmp %%r8, %%r13; jne 1f\\n\"\n"
-    "    \"movabs $0xddddeeeeffff1234, %%r8; cmp %%r8, %%r14; jne 1f\\n\"\n"
-    "    \"movabs $0x4321fedcba987654, %%r8; cmp %%r8, %%r15; jne 1f; jmp 2f\\n\"\n"
-    "    \"1: movq $0, g_ok(%%rip)\\n\"\n"
-    "    \"2: add $8, %%rsp; pop %%r15; pop %%r14; pop %%r13; pop %%r12; pop %%rbx\\n\"\n"
-    "    : \"=a\"(rc) : : \"rdi\",\"rsi\",\"rdx\",\"rcx\",\"r8\",\"r9\",\"r10\",\"r11\",\"cc\",\"memory\",\n"
-    "      \"xmm0\",\"xmm1\",\"xmm2\",\"xmm3\",\"xmm4\",\"xmm5\",\"xmm6\",\"xmm7\",\"xmm8\",\"xmm9\",\"xmm10\",\"xmm11\",\"xmm12\",\"xmm13\",\"xmm14\",\"xmm15\");\n"
-    "  if(!g_ok){fprintf(stderr,\"CALLEE_SAVE_CLOBBER\\n\");exit(11);}\n"
-    "  return rc;\n"
-    "}\n"
-    "/* Run under hostile MXCSR (both sticky-only and trap-enabled!) and verify exact restore. */\n"
-    "static int32_t run_hostile_mxcsr(int32_t(*fn)(void*,const float*const*,float*const*,uint32_t), void *s, const float*const*in, float*const*out, uint32_t fr, uint32_t hostile){\n"
-    "  uint32_t orig = adsp_x64_get_mxcsr();\n"
-    "  adsp_x64_set_mxcsr(hostile);\n"
-    "  int32_t rc = call_proc_checked(fn, s, in, out, fr);\n"
-    "  uint32_t after = adsp_x64_get_mxcsr();\n"
-    "  adsp_x64_set_mxcsr(orig);\n"
-    "  if(after != hostile){fprintf(stderr,\"MXCSR_MISMATCH got=%08x want=%08x\\n\",after,hostile);exit(12);}\n"
-    "  return rc;\n"
-    "}\n"))
+;; Kernels in the driver's row order, direct objects and C11 comparators alike.
+(def- drv-kernels () -> (list str)
+  (list "adsp_w1_biquad8" "adsp_w2_svf16" "adsp_w3_synth64" "adsp_w5_freeverb"
+        "adsp_w6_comp_lim" "adsp_w7_vad_16k" "adsp_w8_ns_16k" "adsp_w9_aec_16k"
+        "adsp_w7_rnn_vad_16k" "adsp_w10b_full_16k" "adsp_binaural_hrtf_48k"
+        "adsp_pitch_shift_s_48k" "adsp_multiband_comp3_48k" "adsp_chorus_48k"
+        "adsp_flanger_48k" "adsp_x64_ops" "adsp_x64_bif" "adsp_x64_m1"
+        "adsp_x64_r1b" "adsp_x64_r1b_sec" "adsp_x64_r1c" "adsp_r1_sound"
+        "adsp_xf_safe" "adsp_gowners_ev" "adsp_w1_gain_mix" "adsp_disp_gm"
+        "adsp_c11_biquad8" "adsp_c11_w7_rnn_vad_16k" "adsp_c11_w10b_full_16k"
+        "adsp_rv_trace_f" "adsp_c11_rv_trace_f"))
 
-;; C driver `main` body part 1: ISA probe, W1..W9, and Phase 2 kernels.
-(def- c-drv-main-part1 ((h-bq str)) -> str
-  (cat
-    "int main(void){\n"
-    "  /* ISA probe positive + synthetic negative check (AVX|FMA|OSXSAVE set, AVX2 EBX[5] clear -> 0) */\n"
-    "  if(!adsp_x64_has_usable_avx2_fma()){fprintf(stderr,\"NO_AVX2_FMA\\n\");return 99;}\n"
-    "  { uint32_t syn_eax0=7u, syn_ecx1=(1u<<12)|(1u<<27)|(1u<<28), syn_xcr0=6u, syn_ebx7=0u;\n"
-    "    int syn_ok = (syn_eax0>=7u) && ((syn_ecx1 & syn_ecx1)==syn_ecx1) && ((syn_xcr0 & 6u)==6u) && ((syn_ebx7 & (1u<<5))!=0u);\n"
-    "    if(syn_ok != 0){fprintf(stderr,\"ISA_PROBE_NEG_FAIL\\n\");return 12;} }\n"
-    "  /* 64-bit layout_hash high-word + _position null/misaligned checks */\n"
-    "  if(adsp_w1_biquad8_layout_hash() != 0x" h-bq "ull){fprintf(stderr,\"BAD_HASH64\\n\");return 13;}\n"
-    "  void *sbq = mk_slab(adsp_w1_biquad8_slab_align(), adsp_w1_biquad8_slab_bytes());\n"
-    "  if(adsp_w1_biquad8_init(sbq, 48000u) != 0) return 14;\n"
-    "  if(adsp_w1_biquad8_prefault(sbq) != 0) return 14;\n"
-    "  uint32_t pos_buf[2]={0,0};\n"
-    "  if(adsp_w1_biquad8_position(sbq, NULL) != ADSP_ERR_ARG) return 15;\n"
-    "  if(adsp_w1_biquad8_position(sbq, (uint32_t*)((uint8_t*)pos_buf+1)) != ADSP_ERR_ARG) return 16;\n"
-    "  if(adsp_w1_biquad8_position(sbq, pos_buf) != 0 || pos_buf[0] != 0u) return 17;\n"
-    "  /* W1 biquad8 planar (4B-aligned buf+1!) + interleaved parity + hostile sticky MXCSR */\n"
-    "  float i0[132], i1[132], o0[132], o1[132]; fill_sig(i0+1,64,0); fill_sig(i1+1,64,7);\n"
-    "  const float *pin2[2]={i0+1,i1+1}; float *pout2[2]={o0+1,o1+1};\n"
-    "  if(run_hostile_mxcsr(adsp_w1_biquad8_process, sbq, pin2, pout2, 64u, 0xFFE1u) != 0) return 18;\n"
-    "  if(adsp_w1_biquad8_position(sbq, pos_buf) != 0 || pos_buf[0] != 64u) return 19;\n"
-    "  dump_f32(\"W1_L\", o0+1, 64); dump_f32(\"W1_R\", o1+1, 64);\n"
-    "  /* Interleaved parity check against planar on fresh slab */\n"
-    "  void *sbqi = mk_slab(adsp_w1_biquad8_slab_align(), adsp_w1_biquad8_slab_bytes());\n"
-    "  adsp_w1_biquad8_init(sbqi, 48000u);\n"
-    "  float il_in[128], il_out[128]; for(int i=0;i<64;i++){il_in[2*i]=i0[i+1]; il_in[2*i+1]=i1[i+1];}\n"
-    "  if(adsp_w1_biquad8_process_interleaved(sbqi, il_in, il_out, 64u) != 0) return 20;\n"
-    "  for(int i=0;i<64;i++){if(f32u(il_out[2*i])!=f32u(o0[i+1]) || f32u(il_out[2*i+1])!=f32u(o1[i+1])) return 21;}\n"
-    "  /* Push a live partial-bank EV_BANK update at frame 64 -> 64-frame dual-instance crossfade warm-up + retirement! */\n"
-    "  struct adsp_event bev[6]; memset(bev,0,sizeof(bev));\n"
-    "  bev[0].kind=ADSP_EV_BANK; bev[0].flags=ADSP_EV_FLAG_GROUP_HEAD; bev[0].target=0u; bev[0].when=64u; bev[0].group=6u;\n"
-    "  double new_sec[5]={0.06745527, 0.13491054, 0.06745527, -1.1429805, 0.4128016};\n"
-    "  for(int k=0;k<5;k++){bev[k+1].kind=ADSP_EV_BANK_COEF; bev[k+1].flags=ADSP_EV_FLAG_GROUP_MEMBER; bev[k+1].target=(uint32_t)k; bev[k+1].when=64u; bev[k+1].value=new_sec[k];}\n"
-    "  if(adsp_w1_biquad8_ring_push_n(sbq, bev, 6u) != 0) return 32;\n"
-    "  if(adsp_w1_biquad8_process(sbq, pin2, pout2, 64u) != 0) return 33;\n"
-    "  dump_f32(\"W1_XF\", o0+1, 16);\n"
-    "  /* W2 svf16 */\n"
-    "  void *ssv = mk_slab(adsp_w2_svf16_slab_align(), adsp_w2_svf16_slab_bytes());\n"
-    "  adsp_w2_svf16_init(ssv, 48000u); const float *p1[1]={i0+1}; float *q1[1]={o0+1};\n"
-    "  if(adsp_w2_svf16_param_set(ssv, 0u, 0.25) != 0) return 22;\n"
-    "  if(adsp_w2_svf16_process(ssv, p1, q1, 64u) != 0) return 22;\n"
-    "  dump_f32(\"W2_0\", o0+1, 64);\n"
-    "  /* W3 synth64 (SFor interchange!) */\n"
-    "  void *ssy = mk_slab(adsp_w3_synth64_slab_align(), adsp_w3_synth64_slab_bytes());\n"
-    "  adsp_w3_synth64_init(ssy, 48000u);\n"
-    "  if(adsp_w3_synth64_process(ssy, NULL, pout2, 64u) != 0) return 23;\n"
-    "  dump_f32(\"W3_L\", o0+1, 64); dump_f32(\"W3_R\", o1+1, 64);\n"
-    "  /* W5 freeverb */\n"
-    "  void *sfv = mk_slab(adsp_w5_freeverb_slab_align(), adsp_w5_freeverb_slab_bytes());\n"
-    "  adsp_w5_freeverb_init(sfv, 48000u);\n"
-    "  if(adsp_w5_freeverb_process(sfv, pin2, pout2, 64u) != 0) return 24;\n"
-    "  dump_f32(\"W5_L\", o0+1, 64);\n"
-    "  /* W6 comp_lim */\n"
-    "  void *scl = mk_slab(adsp_w6_comp_lim_slab_align(), adsp_w6_comp_lim_slab_bytes());\n"
-    "  adsp_w6_comp_lim_init(scl, 48000u);\n"
-    "  if(adsp_w6_comp_lim_process(scl, pin2, pout2, 64u) != 0) return 25;\n"
-    "  dump_f32(\"W6_L\", o0+1, 64);\n"
-    "  /* W7 vad_16k (160 fr) */\n"
-    "  void *sv7 = mk_slab(adsp_w7_vad_16k_slab_align(), adsp_w7_vad_16k_slab_bytes());\n"
-    "  adsp_w7_vad_16k_init(sv7, 16000u); float v7i[160], v7o[160]; fill_sig(v7i,160,3);\n"
-    "  const float *pv7[1]={v7i}; float *qv7[1]={v7o};\n"
-    "  if(adsp_w7_vad_16k_process(sv7, pv7, qv7, 160u) != 0) return 26;\n"
-    "  dump_f32(\"W7_0\", v7o, 16);\n"
-    "  /* W8 ns_16k (160 fr) */\n"
-    "  void *sv8 = mk_slab(adsp_w8_ns_16k_slab_align(), adsp_w8_ns_16k_slab_bytes());\n"
-    "  adsp_w8_ns_16k_init(sv8, 16000u); float v8o[160]; float *qv8[1]={v8o};\n"
-    "  if(adsp_w8_ns_16k_process(sv8, pv7, qv8, 160u) != 0) return 27;\n"
-    "  dump_f32(\"W8_0\", v8o, 16);\n"
-    "  /* W9 aec_16k (128 fr, 3 in -> 2 out) */\n"
-    "  void *sv9 = mk_slab(adsp_w9_aec_16k_slab_align(), adsp_w9_aec_16k_slab_bytes());\n"
-    "  adsp_w9_aec_16k_init(sv9, 16000u); float a0[128], a1[128], a2[128], ao0[128], ao1[128];\n"
-    "  fill_sig(a0,128,1); fill_sig(a1,128,5); for(int i=0;i<128;i++) a2[i]=1.0f;\n"
-    "  const float *pa9[3]={a0,a1,a2}; float *qa9[2]={ao0,ao1};\n"
-    "  if(adsp_w9_aec_16k_process(sv9, pa9, qa9, 128u) != 0) return 28;\n"
-    "  dump_f32(\"W9_S\", ao1, 16);\n"
-    "  /* Phase 2 kernels: RNN-VAD, W10b full, Binaural HRTF, Pitch-Shift, Multiband-Comp3, Chorus, Flanger */\n"
-    "  { void *sr7 = mk_slab(adsp_w7_rnn_vad_16k_slab_align(), adsp_w7_rnn_vad_16k_slab_bytes());\n"
-    "    adsp_w7_rnn_vad_16k_init(sr7, 16000u); float r7o[160]; float *qr7[1]={r7o};\n"
-    "    if(adsp_w7_rnn_vad_16k_process(sr7, pv7, qr7, 160u) != 0) return 40;\n"
-    "    dump_f32(\"P2_RNNVAD\", r7o, 16); free(sr7); }\n"
-    "  { void *s10 = mk_slab(adsp_w10b_full_16k_slab_align(), adsp_w10b_full_16k_slab_bytes());\n"
-    "    adsp_w10b_full_16k_init(s10, 16000u); float f0[160], f1[160]; float *qf[2]={f0,f1};\n"
-    "    if(adsp_w10b_full_16k_process(s10, pv7, qf, 160u) != 0) return 41;\n"
-    "    dump_f32(\"P2_W10B_0\", f0, 16); dump_f32(\"P2_W10B_1\", f1, 16); free(s10); }\n"
-    "  { float b0[128], b1[128], bo0[128], bo1[128]; fill_sig(b0,128,2); fill_sig(b1,128,9);\n"
-    "    const float *pb1[1]={b0}; const float *pb2[2]={b0,b1}; float *qb2[2]={bo0,bo1};\n"
-    "    void *sh = mk_slab(adsp_binaural_hrtf_48k_slab_align(), adsp_binaural_hrtf_48k_slab_bytes());\n"
-    "    adsp_binaural_hrtf_48k_init(sh, 48000u);\n"
-    "    if(adsp_binaural_hrtf_48k_process(sh, pb1, qb2, 128u) != 0) return 42;\n"
-    "    dump_f32(\"P2_HRTF_L\", bo0, 16); dump_f32(\"P2_HRTF_R\", bo1, 16); free(sh);\n"
-    "    void *smb = mk_slab(adsp_multiband_comp3_48k_slab_align(), adsp_multiband_comp3_48k_slab_bytes());\n"
-    "    adsp_multiband_comp3_48k_init(smb, 48000u);\n"
-    "    if(adsp_multiband_comp3_48k_process(smb, pb2, qb2, 128u) != 0) return 43;\n"
-    "    dump_f32(\"P2_MB3_L\", bo0, 16); dump_f32(\"P2_MB3_R\", bo1, 16); free(smb);\n"
-    "    void *sch = mk_slab(adsp_chorus_48k_slab_align(), adsp_chorus_48k_slab_bytes());\n"
-    "    adsp_chorus_48k_init(sch, 48000u);\n"
-    "    if(adsp_chorus_48k_process(sch, pb2, qb2, 128u) != 0) return 44;\n"
-    "    dump_f32(\"P2_CH_L\", bo0, 16); dump_f32(\"P2_CH_R\", bo1, 16); free(sch);\n"
-    "    void *sfl = mk_slab(adsp_flanger_48k_slab_align(), adsp_flanger_48k_slab_bytes());\n"
-    "    adsp_flanger_48k_init(sfl, 48000u);\n"
-    "    if(adsp_flanger_48k_process(sfl, pb2, qb2, 128u) != 0) return 45;\n"
-    "    dump_f32(\"P2_FL_L\", bo0, 16); dump_f32(\"P2_FL_R\", bo1, 16); free(sfl); }\n"
-    "  { float pi0[256], pi1[256], po0[256], po1[256]; fill_sig(pi0,256,2); fill_sig(pi1,256,9);\n"
-    "    const float *pp2[2]={pi0,pi1}; float *qp2[2]={po0,po1};\n"
-    "    void *spv = mk_slab(adsp_pitch_shift_s_48k_slab_align(), adsp_pitch_shift_s_48k_slab_bytes());\n"
-    "    adsp_pitch_shift_s_48k_init(spv, 48000u);\n"
-    "    if(adsp_pitch_shift_s_48k_process(spv, pp2, qp2, 256u) != 0) return 46;\n"
-    "    dump_f32(\"P2_PV_L\", po0, 16); dump_f32(\"P2_PV_R\", po1, 16); free(spv); }\n"))
+;; The 18 ABI suffixes, in slot order.
+(def- drv-suffixes () -> (list str)
+  (list "abi_version" "layout_hash" "slab_bytes" "slab_align" "max_frames" "channels_in"
+        "channels_out" "latency_frames" "ring_capacity" "init" "param_set" "table_set"
+        "bank_set" "prefault" "position" "ring_push_n" "process" "process_interleaved"))
 
-;; C driver `main` body part 2: op probes, R1/crossfade/gowners witnesses, race, RNN parity, timing.
-(def- c-drv-main-part2 ((p-ops sc/Program) (p-go sc/Program)) -> str
-  (let ((o32-off (region-off p-ops "o32")) (o64-off (region-off p-ops "o64"))
-        (d0-off (region-off p-ops "d0")) (d1-off (region-off p-ops "d1"))
-        (d2-off (region-off p-ops "d2")) (d3-off (region-off p-ops "d3"))
-        (bs-off (region-off p-ops "b_snan")) (bn-off (region-off p-ops "b_nanop")))
-    (cat
-      "  /* adsp_x64_ops under TRAP-ENABLED hostile MXCSR (0x8040: ALL 6 FP exceptions UNMASKED + FTZ|DAZ!) */\n"
-      "  void *sops = mk_slab(adsp_x64_ops_slab_align(), adsp_x64_ops_slab_bytes());\n"
-      "  adsp_x64_ops_init(sops, 48000u);\n"
-      "  float opo[8][4]; float *qops[8]={opo[0],opo[1],opo[2],opo[3],opo[4],opo[5],opo[6],opo[7]};\n"
-      "  if(run_hostile_mxcsr(adsp_x64_ops_process, sops, p1, qops, 1u, 0x8040u) != 0) return 29;\n"
-      "  printf(\"OPS_OUT\"); for(int c=0;c<8;c++) printf(\" %08x\", f32u(opo[c][0])); printf(\"\\n\");\n"
-      "  void *sbif = mk_slab(adsp_x64_bif_slab_align(), adsp_x64_bif_slab_bytes());\n"
-      "  adsp_x64_bif_init(sbif, 48000u);\n"
-      "  if(adsp_x64_bif_process(sbif, NULL, pout2, 1u) != 0) return 31;\n"
-      "  dump_f32(\"OPS_BIF\", o0+1, 1); dump_f32(\"OPS_BIF64\", o1+1, 1);\n"
-      "  void *sm1 = mk_slab(adsp_x64_m1_slab_align(), adsp_x64_m1_slab_bytes());\n"
-      "  adsp_x64_m1_init(sm1, 48000u);\n"
-      "  if(adsp_x64_m1_process(sm1, NULL, pout2, 2u) != 0) return 32;\n"
-      "  dump_f32(\"OPS_M1A\", o0+1, 2); dump_f32(\"OPS_M1B\", o1+1, 2);\n"
-      "  free(sm1);\n"
-      "  { void *sr1b = mk_slab(adsp_x64_r1b_slab_align(), adsp_x64_r1b_slab_bytes());\n"
-      "    adsp_x64_r1b_init(sr1b, 48000u);\n"
-      "    float ri[3]; uint32_t qn = 0x7fc00000u; memcpy(&ri[0], &qn, 4); ri[1] = 1.25f; ri[2] = 10.0f;\n"
-      "    const float *pri[1] = { ri };\n"
-      "    if(adsp_x64_r1b_process(sr1b, pri, pout2, 3u) != 0) return 33;\n"
-      "    dump_f32(\"OPS_R1BA\", o0+1, 3); dump_f32(\"OPS_R1BB\", o1+1, 3);\n"
-      "    free(sr1b); }\n"
-      "  { void *ssec = mk_slab(adsp_x64_r1b_sec_slab_align(), adsp_x64_r1b_sec_slab_bytes());\n"
-      "    adsp_x64_r1b_sec_init(ssec, 48000u);\n"
-      "    float so[4][4]; float *pso[4]={so[0],so[1],so[2],so[3]};\n"
-      "    if(adsp_x64_r1b_sec_process(ssec, NULL, pso, 1u) != 0) return 37;\n"
-      "    printf(\"OPS_R1B_SEC\"); for(int c=0;c<4;c++) printf(\" %08x\", f32u(so[c][0])); printf(\"\\n\");\n"
-      "    free(ssec); }\n"
-      "  { void *sr1c = mk_slab(adsp_x64_r1c_slab_align(), adsp_x64_r1c_slab_bytes());\n"
-      "    adsp_x64_r1c_init(sr1c, 48000u);\n"
-      "    float co[9][4]; float *pco[9]={co[0],co[1],co[2],co[3],co[4],co[5],co[6],co[7],co[8]};\n"
-      "    if(adsp_x64_r1c_process(sr1c, NULL, pco, 1u) != 0) return 38;\n"
-      "    printf(\"OPS_R1C\"); for(int c=0;c<9;c++) printf(\" %08x\", f32u(co[c][0])); printf(\"\\n\");\n"
-      "    free(sr1c); }\n"
-      "  { void *sr1s = mk_slab(adsp_r1_sound_slab_align(), adsp_r1_sound_slab_bytes());\n"
-      "    adsp_r1_sound_init(sr1s, 48000u);\n"
-      "    uint32_t b1[6]={0x7FC00000u,0x80000000u,0x00000000u,0xFF800000u,0x7F800000u,0x3F000000u};\n"
-      "    uint32_t b2[6]={0xBF000000u,0x00000001u,0x3F800000u,0xBF800000u,0x3E800000u,0xBE800000u};\n"
-      "    float x1[6], x2[6], ro[16][6]; memcpy(x1,b1,24); memcpy(x2,b2,24);\n"
-      "    const float *pi1[1]={x1}, *pi2[1]={x2};\n"
-      "    float *po[16]={ro[0],ro[1],ro[2],ro[3],ro[4],ro[5],ro[6],ro[7],ro[8],ro[9],ro[10],ro[11],ro[12],ro[13],ro[14],ro[15]};\n"
-      "    if(adsp_r1_sound_process(sr1s, pi1, po, 6u) != 0) return 39;\n"
-      "    for(int c=0;c<16;c++){char tg[16]; snprintf(tg,sizeof(tg),\"R1A_%d\",c); dump_f32(tg,ro[c],6);}\n"
-      "    if(adsp_r1_sound_process(sr1s, pi2, po, 6u) != 0) return 40;\n"
-      "    for(int c=0;c<16;c++){char tg[16]; snprintf(tg,sizeof(tg),\"R1B_%d\",c); dump_f32(tg,ro[c],6);}\n"
-      "    free(sr1s); }\n"
-      "  { void *sxfs = mk_slab(adsp_xf_safe_slab_align(), adsp_xf_safe_slab_bytes());\n"
-      "    adsp_xf_safe_init(sxfs, 48000u);\n"
-      "    struct adsp_event xev[2]; memset(xev,0,sizeof(xev));\n"
-      "    xev[0].kind=ADSP_EV_BANK; xev[0].flags=ADSP_EV_FLAG_GROUP_HEAD; xev[0].target=0u; xev[0].when=2u; xev[0].group=2u;\n"
-      "    xev[1].kind=ADSP_EV_BANK_COEF; xev[1].flags=ADSP_EV_FLAG_GROUP_MEMBER; xev[1].target=0u; xev[1].when=2u; xev[1].value=0.0;\n"
-      "    if(adsp_xf_safe_ring_push_n(sxfs, xev, 2u) != 0) return 41;\n"
-      "    float xi[6]={0}, xo[6]={0}; const float *pxi[1]={xi}; float *pxo[1]={xo};\n"
-      "    if(adsp_xf_safe_process(sxfs, pxi, pxo, 6u) != 0) return 42;\n"
-      "    dump_f32(\"XF_SAFE\", xo, 6); free(sxfs); }\n"
-      (c-drv-gowners-ev p-go)
-      "  const uint8_t *opb = (const uint8_t*)sops;\n"
-      "  printf(\"REG_o32\"); for(int i=0;i<26;i++){uint32_t v;memcpy(&v,opb+" (str o32-off) "+i*4,4);printf(\" %08x\",v);} printf(\"\\n\");\n"
-      "  printf(\"REG_o64\"); for(int i=0;i<4;i++){uint64_t v;memcpy(&v,opb+" (str o64-off) "+i*8,8);printf(\" %016llx\",(unsigned long long)v);} printf(\"\\n\");\n"
-      "  {uint64_t a,b,c,d; uint32_t e,f; memcpy(&a,opb+" (str d0-off) ",8); memcpy(&b,opb+" (str d1-off) ",8); memcpy(&c,opb+" (str d2-off) ",8); memcpy(&d,opb+" (str d3-off) ",8); memcpy(&e,opb+" (str bs-off) ",4); memcpy(&f,opb+" (str bn-off) ",4);\n"
-      "   printf(\"REG_d %016llx %016llx %016llx %016llx %08x %08x\\n\",(unsigned long long)a,(unsigned long long)b,(unsigned long long)c,(unsigned long long)d,e,f);}\n"
-      "  /* Wrapped baseline-SSE2 fallback path under trap-enabled hostile MXCSR! */\n"
-      "  void *sgm = mk_slab(adsp_w1_gain_mix_slab_align(), adsp_w1_gain_mix_slab_bytes());\n"
-      "  adsp_w1_gain_mix_init(sgm, 48000u); const float *p4[4]={i0+1,i1+1,i0+1,i1+1};\n"
-      "  if(run_hostile_mxcsr(adsp_w1_gain_mix_process, sgm, p4, pout2, 64u, 0x8040u) != 0) return 30;\n"
-      "  dump_f32(\"GM_WRAP\", o0+1, 16);\n"
-      "  /* 2-thread first-entry cached-dispatcher stress test (both threads race on cold adsp_x64_isa_state == 0!) */\n"
-      "  { int rdy=0, go=0; struct disp_thr_arg ta[2]; pthread_t th[2];\n"
-      "    for(int t=0;t<2;t++){ta[t].ready=&rdy; ta[t].go=&go; for(int c=0;c<4;c++) ta[t].in[c]=p4[c]; ta[t].rc=-99;\n"
-      "      if(pthread_create(&th[t], NULL, disp_race_worker, &ta[t]) != 0) return 34;}\n"
-      "    while(__atomic_load_n(&rdy, __ATOMIC_ACQUIRE) < 2) {}\n"
-      "    __atomic_store_n(&go, 1, __ATOMIC_RELEASE);\n"
-      "    for(int t=0;t<2;t++) pthread_join(th[t], NULL);\n"
-      "    if(ta[0].rc != 0 || ta[1].rc != 0) return 35;\n"
-      "    for(int i=0;i<64;i++){if(f32u(ta[0].out0[i])!=f32u(o0[i+1]) || f32u(ta[1].out0[i])!=f32u(o0[i+1])) return 36;} }\n"
-      "  /* Multi-block 0-ULP C11 parity for F1-sensitive W7 RNN-VAD 16k, W10b full-voice 16k, and features-trace! */\n"
-      "  { int rrc = check_rnn_c11_parity(); if(rrc != 0) return rrc; }\n"
-      "  /* Timing comparison: direct x86-64 AVX2/FMA vs C11 -O2 -march=x86-64-v3 on W1 biquad8 (2000 x 128 fr) */\n"
-      "  void *sc11 = mk_slab(adsp_c11_biquad8_slab_align(), adsp_c11_biquad8_slab_bytes());\n"
-      "  adsp_c11_biquad8_init(sc11, 48000u); adsp_w1_biquad8_init(sbq, 48000u);\n"
-      "  struct timespec t0, t1, t2;\n"
-      "  clock_gettime(CLOCK_MONOTONIC, &t0);\n"
-      "  for(int it=0;it<2000;it++) adsp_w1_biquad8_process(sbq, pin2, pout2, 128u);\n"
-      "  clock_gettime(CLOCK_MONOTONIC, &t1);\n"
-      "  for(int it=0;it<2000;it++) adsp_c11_biquad8_process(sc11, pin2, pout2, 128u);\n"
-      "  clock_gettime(CLOCK_MONOTONIC, &t2);\n"
-      "  double ns_x64 = ((t1.tv_sec-t0.tv_sec)*1e9 + (t1.tv_nsec-t0.tv_nsec))/2000.0;\n"
-      "  double ns_c11 = ((t2.tv_sec-t1.tv_sec)*1e9 + (t2.tv_nsec-t1.tv_nsec))/2000.0;\n"
-      "  fprintf(stderr, \"TIMING_W1_BIQUAD8_128FR: direct_x64=%.1fns c11_avx2=%.1fns ratio=%.2fx\\n\", ns_x64, ns_c11, ns_c11/ns_x64);\n"
-      "  return 0;\n}\n")))
+;; Every kernel symbol, kernel-major.
+(def- drv-symbols ((ks (list str))) -> (list str)
+  (if (null ks) nil
+    (append (drv-sym-one (car ks) (drv-suffixes)) (drv-symbols (cdr ks)))))
 
-;; hostile sticky & trap-enabled MXCSR, callee-save preservation, ISA probe, and timing vs C11.
-(def- build-c-driver ((p-bq sc/Program) (p-ops sc/Program) (p-go sc/Program) (dir str)) -> str
-  (let ((h-bq (hex64 (lay/layout-hash (sc/program-layout p-bq)))))
-    (cat (c-drv-decls) (c-drv-main-part1 h-bq) (c-drv-main-part2 p-ops p-go))))
+;; One kernel's symbols, in slot order.
+(def- drv-sym-one ((k str) (sufs (list str))) -> (list str)
+  (if (null sufs) nil (cons (cat k "_" (car sufs)) (drv-sym-one k (cdr sufs)))))
+
+;; Compare callee-save `r` against its sentinel and branch to `fail` on a clobber.
+(def- drv-check-sentinel ((b enc/X64Buf) (r i64) (lo i64) (hi i64) (fail i64)) -> enc/X64Buf
+  (enc/x-jcc (enc/x-alu-rr (enc/x-movabs b (enc/R8) lo hi) 7 1 r (enc/R8)) (enc/CC-NE) fail))
+
+;; Encode the checked-call probe over the driver's 64-byte block: the function,
+;; slab, channel arrays, the dirtied frame count, the ok flag and hostile MXCSR,
+;; then room for the original and observed MXCSR. Installing the hostile state
+;; here keeps even a trap-enabled MXCSR away from any Alien floating point.
+(def- drv-checked-code () -> str
+  (let* ((b0 (enc/x-alu-ri (enc/x-push (enc/x-push (enc/x-push (enc/x-push
+              (enc/x-push (enc/x-push (enc/buf-new) (enc/RBX)) (enc/R12)) (enc/R13))
+              (enc/R14)) (enc/R15)) (enc/RDI)) 5 1 (enc/RSP) 8))
+         (lf (enc/buf-new-lbl b0)) (fail (car lf)) (b1 (cdr lf))
+         (ld (enc/buf-new-lbl b1)) (done (car ld)) (b2 (cdr ld))
+         (b3 (enc/x-mov-rm b2 1 (enc/R10) (enc/RSP) 8))
+         (b4 (enc/x-sse-ldmxcsr-m (enc/x-sse-stmxcsr-m b3 (enc/R10) 48) (enc/R10) 44))
+         (b5 (enc/x-movabs (enc/x-movabs (enc/x-movabs (enc/x-movabs
+              (enc/x-movabs b4 (enc/RBX) 858997828 286335522) (enc/R12) 2004322440 1431660134)
+              (enc/R13) 3149647052 2576984746) (enc/R14) 4294906420 3722309358)
+              (enc/R15) 3130553940 1126301404))
+         (b6 (enc/x-mov-rm (enc/x-mov-rm (enc/x-mov-rm (enc/x-mov-rm
+              (enc/x-mov-rm b5 1 (enc/RDI) (enc/R10) 8) 1 (enc/RSI) (enc/R10) 16)
+              1 (enc/RDX) (enc/R10) 24) 1 (enc/RCX) (enc/R10) 32) 1 (enc/R11) (enc/R10) 0))
+         (b7 (enc/buf-emit-bytes b6 (list 65 255 211)))
+         (b8 (enc/x-mov-rm b7 1 (enc/R10) (enc/RSP) 8))
+         (b9 (enc/x-sse-ldmxcsr-m (enc/x-sse-stmxcsr-m b8 (enc/R10) 52) (enc/R10) 48))
+         (b10 (drv-check-sentinel b9 (enc/RBX) 858997828 286335522 fail))
+         (b11 (drv-check-sentinel b10 (enc/R12) 2004322440 1431660134 fail))
+         (b12 (drv-check-sentinel b11 (enc/R13) 3149647052 2576984746 fail))
+         (b13 (drv-check-sentinel b12 (enc/R14) 4294906420 3722309358 fail))
+         (b14 (drv-check-sentinel b13 (enc/R15) 3130553940 1126301404 fail))
+         (b15 (enc/x-mov-mr (enc/x-alu-rr (enc/buf-def-lbl (enc/x-jmp b14 done) fail)
+                            6 0 (enc/R8) (enc/R8)) 0 (enc/R10) 40 (enc/R8)))
+         (b16 (enc/x-alu-ri (enc/buf-def-lbl b15 done) 0 1 (enc/RSP) 8))
+         (b17 (enc/x-pop (enc/x-pop (enc/x-pop (enc/x-pop (enc/x-pop
+              (enc/x-pop b16 (enc/R10)) (enc/R15)) (enc/R14)) (enc/R13)) (enc/R12)) (enc/RBX))))
+    (car (enc/buf-finish (enc/x-ret b17) 0))))
+
+;; Encode the dispatcher-race worker over the driver's argument block: atomically
+;; count this thread ready, spin on the shared go flag, and only then call the
+;; dispatcher's init and process 64 frames. Init has to wait for the flag too, not
+;; just process, because init is a dispatcher entry in its own right and would
+;; otherwise settle the cached probe before the other thread is even released.
+(def- drv-worker-code () -> str
+  (let* ((b0 (enc/x-mov-rr (enc/x-push (enc/buf-new) (enc/RBX)) 1 (enc/RBX) (enc/RDI)))
+         (ls (enc/buf-new-lbl b0)) (spin (car ls)) (b1 (cdr ls))
+         (ld (enc/buf-new-lbl b1)) (done (car ld)) (b2 (cdr ld))
+         (b3 (enc/buf-emit-bytes (enc/x-mov-rm b2 1 (enc/RAX) (enc/RBX) 0) (list 240 255 0)))
+         (b4 (enc/x-mov-rm (enc/buf-def-lbl b3 spin) 1 (enc/RAX) (enc/RBX) 8))
+         (b5 (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm b4 0 (enc/RAX) (enc/RAX) 0)
+                         0 (enc/RAX) (enc/RAX)) (enc/CC-E) spin))
+         (b6 (enc/x-mov-rm (enc/x-mov-ri32 (enc/x-mov-rm b5 1 (enc/RDI) (enc/RBX) 32)
+                            0 (enc/RSI) 48000) 1 (enc/R11) (enc/RBX) 16))
+         (b7 (enc/x-mov-mr (enc/buf-emit-bytes b6 (list 65 255 211)) 0 (enc/RBX) 56 (enc/RAX)))
+         (b8 (enc/x-jcc (enc/x-test-rr (enc/x-mov-rm b7 0 (enc/RAX) (enc/RBX) 56)
+                         0 (enc/RAX) (enc/RAX)) (enc/CC-NE) done))
+         (b9 (enc/x-mov-rm (enc/x-mov-ri32 (enc/x-mov-rm (enc/x-mov-rm
+              (enc/x-mov-rm b8 1 (enc/RDI) (enc/RBX) 32) 1 (enc/RSI) (enc/RBX) 40)
+              1 (enc/RDX) (enc/RBX) 48) 0 (enc/RCX) 64) 1 (enc/R11) (enc/RBX) 24))
+         (b10 (enc/x-mov-mr (enc/buf-emit-bytes b9 (list 65 255 211)) 0 (enc/RBX) 56 (enc/RAX)))
+         (b11 (enc/x-pop (enc/x-alu-rr (enc/buf-def-lbl b10 done) 6 0 (enc/RAX) (enc/RAX))
+                         (enc/RBX))))
+    (car (enc/buf-finish (enc/x-ret b11) 0))))
+
+;; Emit the object holding `ox_vt_ptr`, both probes, and the 32 by 18 table. The probes take
+;; the first two slots of the last row, so the driver reaches them like any kernel entry.
+(def- drv-table-object () -> str
+  (let ((syms (drv-symbols (drv-kernels))))
+    (if (not (fx= (len syms) 558)) (error "x86-64 kernel table doesn't hold 31 kernels of 18 slots")
+      (elftab/kernel-table-object syms 32 (list (drv-checked-code) (drv-worker-code))))))
+
+;; Join layout values with spaces for the offsets module.
+(def- drv-vals-str ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (drv-vals-str (cdr xs) (cat acc " " (str (car xs))))))
+
+;; Build the Alien driver object, the table, and the real MXCSR and ISA-probe
+;; wrapper compiled out of line from adsp_oracle_x64.h itself, after adsp_abi.h
+;; so the compiler still evaluates its layout assertions. Defining `static` and
+;; `inline` away is what gives the header's functions external symbols.
+(def- build-x64-driver ((p-bq sc/Program) (p-ops sc/Program) (p-go sc/Program)
+                        (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec)
+  (let* ((vals (list (lay/layout-hash (sc/program-layout p-bq))
+                     (region-off p-ops "o32") (region-off p-ops "o64") (region-off p-ops "d0")
+                     (region-off p-ops "d1") (region-off p-ops "d2") (region-off p-ops "d3")
+                     (region-off p-ops "b_snan") (region-off p-ops "b_nanop")
+                     (region-off p-go "gc0") (region-off p-go "gc1")
+                     (region-off p-go "gc2") (region-off p-go "gc3")))
+         (drv-o (cat dir "/driver.o")) (vt-o (cat dir "/driver_vt.o")) (fp-o (cat dir "/driver_fp.o"))
+         (_m (write-file (cat dir "/oracle_x64_offsets.aln")
+                         (cat "(module oracle_x64_offsets\n  (export vals fault mode)\n"
+                              "  ;; Certified layout values for this oracle build.\n"
+                              "  (def vals () -> (list i64) (list" (drv-vals-str vals "") "))\n"
+                              "  ;; MXCSR bit a planted fault flips, or zero.\n"
+                              "  (def fault () -> i64 0)\n"
+                              "  ;; One selects the direct x86-64 oracle.\n"
+                              "  (def mode () -> i64 1))\n")))
+         (_t (write-file vt-o (drv-table-object)))
+         (r-drv (sh/exec-cmd (list (cat root "/build/alien") "--lib-dir" (cat root "/lib")
+                                   "--lib-dir" dir "-O2" "--strict-types" "--verify-ir"
+                                   "--caps" "ffi,io" "--target" "x86-64-linux"
+                                   "--file" (cat root "/tests/audio_rt/oracle_x64_driver.aln")
+                                   "--out-obj" drv-o) ""))
+         (r-fp (sh/exec-cmd (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                  "-ffp-contract=off" "-fno-fast-math" "-fno-math-errno"
+                                  "-Dstatic=" "-Dinline=" (cat "-I" root "/ext/audio_rt")
+                                  "-include" "adsp_abi.h" "-include" "adsp_oracle_x64.h"
+                                  "-x" "c" "-c" "/dev/null" "-o" fp-o) "")))
+    (cond
+      ((not (fx= (at r-drv 0) 0))
+       (progn (print (cat "DRIVER_COMPILE_FAIL: " (at r-drv 1) (at r-drv 2))) nil))
+      ((not (fx= (at r-fp 0) 0))
+       (progn (print (cat "WRAPPER_COMPILE_FAIL: " (at r-fp 2))) nil))
+      (t (list drv-o vt-o fp-o)))))
 
 ;; Rename kernel name of `p` (for emitting `adsp_w1_gain_mix_c11` / `adsp_c11_biquad8` C11 comparators).
 (def- rename-prog ((p sc/Program) (new-nm str)) -> sc/Program
@@ -1530,7 +1325,10 @@
             (if (fx>= (string-find raw want 0) 0) t
               (progn (print "AS_BYTES_MISMATCH") nil))))))))
 
-;; Check `readelf` on linked binary for non-exec `PT_GNU_STACK` and zero `DT_TEXTREL` (`[SKIP]` if absent).
+;; Check `readelf` on the linked binary for a non-exec `PT_GNU_STACK` and zero `DT_TEXTREL`
+;; (`[SKIP]` if readelf is absent). The link below asks for `-fPIE -pie` on purpose, because a
+;; non-position-independent link resolves the pointer table's absolute slots at link time and
+;; would let a read-only table pass this check without proving anything.
 (def- check-readelf ((bin str)) -> bool (!io !fs-ro !exec)
   (let ((re (sh/which "readelf")))
     (if (null re)
@@ -1541,7 +1339,7 @@
              (out-d (at rd 1))
              (has-rwe (fx>= (string-find out-l "RWE" 0) 0))
              (has-tr (fx>= (string-find out-d "TEXTREL" 0) 0)))
-        (and (fx= (at rp 0) 0) (not has-rwe) (not has-tr))))))
+        (and (fx= (at rp 0) 0) (fx= (at rd 0) 0) (not has-rwe) (not has-tr))))))
 
 ;; Compare actual output lines against expected reference lines, printing the first mismatch.
 (def- check-lines ((want (list str)) (got (list str))) -> bool (!io)
@@ -1623,13 +1421,14 @@
                   o-wrap))
               o-wrap)))))))
 
-;; Compile one C11 fused reference `.o` for `p` under renamed symbol prefix `cnm`.
+;; Compile one C11 fused reference `.o` for `p` under renamed symbol prefix `cnm`, with
+;; `-fPIE` so its constant tables don't keep the final link from asking for a PIE.
 (def- emit-rnn-c11-obj ((p sc/Program) (cnm str) (tag str) (dir str) (cc str) (root str)) -> (? str) (!io !fs !exec)
   (let* ((pc (rename-prog p cnm))
          (cp (cat dir "/" tag ".c"))
          (op (cat dir "/" tag ".o"))
          (_ (write-file cp (match (c11/emit-c11 pc) ((res/Ok s) s) ((res/Err m) (error m)))))
-         (r (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2"
+         (r (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2" "-fPIE"
                                "-fno-fast-math" "-fno-math-errno" "-ffp-contract=off"
                                (cat "-I" root "/ext/audio_rt") cp "-o" op) "")))
     (if (fx= (at r 0) 0) op (progn (print (cat "RNN_C11_FAIL " tag ": " (at r 2))) nil))))
@@ -1733,21 +1532,24 @@
            ((or (null o-wrap) (null o-race) (null o-rnn)) 2)
            ((not (check-emit-a64-parity (list p-bq p-sv p-sy p-cl p-ops p-bif))) 8)
            (t
-            ;; Compile C11 AVX2 biquad8 comparator strictly for timing comparison!
+            ;; Compile the C11 AVX2 biquad8 comparator strictly for timing comparison, with
+            ;; `-fPIE` for the same reason as the RNN comparators above.
             (let* ((p-cbq (rename-prog p-bq "adsp_c11_biquad8"))
                    (cbq-c (cat dir "/cbq.c"))
                    (cbq-o (cat dir "/cbq.o"))
                    (_ (write-file cbq-c (match (c11/emit-c11 p-cbq) ((res/Ok x) x) ((res/Err m) (error m)))))
-                   (r-cbq (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2"
+                   (r-cbq (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2" "-fPIE"
                                              (cat "-I" root "/ext/audio_rt") cbq-c "-o" cbq-o) ""))
-                   (drv-c (cat dir "/driver.c"))
+                   (drv-objs (build-x64-driver p-bq p-ops p-go dir cc root))
                    (drv-bin (cat dir "/oracle_bin"))
-                   (_ (write-file drv-c (build-c-driver p-bq p-ops p-go dir)))
-                   (r-lnk (sh/exec-cmd (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                                     (cat "-I" root "/ext/audio_rt")
-                                                     drv-c o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif o-m1 o-r1b o-sec o-r1c o-r1s o-xfs o-go
-                                                     o-wrap (cat dir "/gm_c11.o") cbq-o)
-                                               (append o-p2 (append o-race (append o-rnn (list "-lpthread" "-lm" "-o" drv-bin))))) "")))
+                   (r-lnk (if (null drv-objs)
+                            (vec -1 "" "Alien driver build failed")
+                            (sh/exec-cmd (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIE" "-pie"
+                                                       (cat "-I" root "/ext/audio_rt")
+                                                       o-bq o-sv o-sy o-fv o-cl o-v7 o-v8 o-v9 o-ops o-bif o-m1 o-r1b o-sec o-r1c o-r1s o-xfs o-go
+                                                       o-wrap (cat dir "/gm_c11.o") cbq-o)
+                                                 (append drv-objs
+                                                         (append o-p2 (append o-race (append o-rnn (list "-lpthread" "-lm" "-o" drv-bin)))))) ""))))
               (cond
                 ((not (fx= (at r-cbq 0) 0)) (progn (print (at r-cbq 2)) 3))
                 ((not (fx= (at r-lnk 0) 0)) (progn (print (cat "LINK_FAIL: " (at r-lnk 2))) 4))

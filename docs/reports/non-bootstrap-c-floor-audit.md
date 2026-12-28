@@ -395,8 +395,8 @@ SECTION 3: IRREDUCIBLE EXEMPT C FILES (44 FILES, 19,648 LOC)
      123 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/host_w4b_r15_only.c
      120 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/w4a3_cs_x64.S
      100 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/leaf_cabi/cabi_x64_stub.c
-      90 LOC | exempt:tests_interop_oracle    | tests/audio_rt/oracle_a64_start.c
-      87 LOC | exempt:tests_interop_oracle    | tests/audio_rt/oracle_x64_main.c
+      90 LOC | exempt:tests_interop_oracle    | tests/audio_rt/oracle_a64_start.c (deleted after this inventory; the entry is now encoded in tests/audio_rt/oracle_a64_start_s.aln and tests/audio_rt/compiler/c11_oracle_test.aln)
+      87 LOC | exempt:tests_interop_oracle    | tests/audio_rt/oracle_x64_main.c (deleted after this inventory; see tests/audio_rt/oracle_x64_driver.aln and tests/audio_rt/bridges/oracle_elf_table.aln)
       85 LOC | exempt:tests_interop_oracle    | tests/multi_target/acr_lib_mobile/fail_host.c
       71 LOC | exempt:tests_interop_oracle    | tests/multi_target/android/lib_host.c
       66 LOC | exempt:tests_interop_oracle    | tests/multi_target/fixtures/p10_vulkan_shim.c
