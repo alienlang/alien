@@ -1,0 +1,16 @@
+;;; tests/game/replay_mods/verify_sim_cursor.aln -- Span-at-a-time playback against a stepped GhostCursor.
+
+(module replay_mods.verify_sim_cursor
+  (import game.replay :as rpl)
+  (import replay_mods.verify_sim_model :only (make-toysim toysim-score sim-and-hash header accepts?))
+  (export test-run-matches-cursor)
+
+  ;; The span-at-a-time verifier visits the same frames and ticks as stepping a GhostCursor, across short and full spans.
+  (def test-run-matches-cursor () -> bool
+    (let* ((spans (vec (rpl/make-rlespan 1 1 0 65535) (rpl/make-rlespan 255 3 2200 3500) (rpl/make-rlespan 1 0 1800 5000)
+                       (rpl/make-rlespan 1 2 65535 0) (rpl/make-rlespan 254 255 9 8) (rpl/make-rlespan 2 128 7 6)))
+           (pr (sim-and-hash (make-toysim 1800 4800 0) (rpl/ghost-cursor-new spans) 0)))
+      (and (accepts? spans (header 514 (toysim-score (car pr)) (cdr pr)))
+           (not (accepts? spans (header 514 (toysim-score (car pr)) (fxxor (cdr pr) 1))))
+           (not (accepts? spans (header 513 (toysim-score (car pr)) (cdr pr)))))))
+)

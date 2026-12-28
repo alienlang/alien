@@ -1,0 +1,20 @@
+;;; tests/game/jni_lifecycle_mods/agdl_records_sizes.aln -- Command record sizes for fixed opcodes and text records.
+
+(module jni_lifecycle_mods.agdl_records_sizes
+  (export verify-fixed-sizes verify-text-sizes)
+
+  (extern-c c-agdl-cmd-bytes "ag_agdl_cmd_bytes" ((hdr i64)) -> i64)
+
+  ;; Check the selected fixed opcodes against the v1 record sizes.
+  (def verify-fixed-sizes ((ops (list i64)) (sizes (list i64))) -> bool !ffi
+    (or (null ops)
+        (and (fx= (c-agdl-cmd-bytes (car ops)) (car sizes))
+             (verify-fixed-sizes (cdr ops) (cdr sizes)))))
+
+  ;; Check every possible length field for text records.
+  (def verify-text-sizes ((n i64)) -> bool !ffi
+    (or (fx> n 65535)
+        (and (fx= (c-agdl-cmd-bytes (fx+ 6 (fxshl n 16)))
+                  (if (fx> n 128) 0 (fx+ 24 (fxand (fx+ n 3) -4))))
+             (verify-text-sizes (fx+ n 1)))))
+)

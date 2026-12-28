@@ -1,0 +1,38 @@
+;;; tests/game/native_host/native_host_mods/mutants_faults.aln -- Plant each fault in a copy of its source and run the driver that must catch it.
+
+(module native_host_mods.mutants_faults
+  (import native_host_mods.env :only (Env Env-bare))
+  (import native_host_mods.build :only (leaf-step w))
+  (import native_host_mods.drivers :only (pin c-files swap under link objects run-last clip))
+  (import nh_mutants :as mu)
+  (import sh :as sh)
+  (import str :as s)
+  (export patch-once mutant-dies mutants-alive)
+
+  ;; Replace one unique piece of text, or return nil when it is missing or repeated.
+  (def patch-once ((src str) (old str) (new str)) -> (? str)
+    (let* ((i (string-find src old 0)) (end (fx+ i (len old))))
+      (if (or (fx< i 0) (fx>= (string-find src old end) 0)) nil (cat (sub src 0 i) new (sub src end (len src))))))
+
+  ;; Build one mutant and run its driver. A mutant that does not build, or that reaches the pin, is a failure.
+  (def mutant-dies ((e Env) (m mu/Mutant) (changed str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((file (mu/Mutant-file m)) (drv (mu/Mutant-drv m)) (leaf (s/ends-with file ".aln"))
+           (stem (if leaf (sub (sh/basename file) 0 (fx- (len (sh/basename file)) 4)) ""))
+           (path (w e (cat "mutant" (if leaf ".aln" ".c")))))
+      (write-file path changed)
+      (and (if leaf (leaf-step e path (Env-bare e) "-O2" "mutant") t)
+           (link e drv "mutant_bin" (if leaf (under "." (c-files drv)) (swap (under "." (c-files drv)) (cat "./" file) path))
+                 (objects e drv stem "mutant") nil)
+           (let ((got (run-last e "mutant_bin" 10)))
+             (if (equal got (pin drv)) (progn (print (cat "[FAIL] planted fault survived: " (mu/Mutant-name m))) nil)
+               (progn (print (cat "[KILLED] " (mu/Mutant-name m) ": " (clip got 90))) t))))))
+
+  ;; Run every planted fault. Returns the number that survived or could not be built.
+  (def mutants-alive ((e Env) (ms (list mu/Mutant)) (alive i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ms) alive
+      (let* ((m (car ms)) (changed (patch-once (read-file (mu/Mutant-file m)) (mu/Mutant-old m) (mu/Mutant-new m))))
+        (mutants-alive e (cdr ms)
+          (if (if (null changed) (progn (print (cat "[FAIL] mutation site is missing or repeated: " (mu/Mutant-name m))) nil)
+                (mutant-dies e m changed))
+            alive (fx+ alive 1))))))
+)

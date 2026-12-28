@@ -1,0 +1,27 @@
+;;; tests/game/replay_mods/verify_sim_invalid.aln -- Malformed spans, headers and input frames.
+
+(module replay_mods.verify_sim_invalid
+  (import result :as res)
+  (import game.replay :as rpl)
+  (import replay_mods.verify_sim_model :only (header accepts?))
+  (export test-invalid)
+
+  ;; Invalid vectors must never alias an empty replay with a matching sentinel count.
+  (def test-invalid () -> bool
+    (let ((bad (vec (rpl/make-rlespan 0 0 0 0))))
+      (and (accepts? (vec) (header 0 0 0))
+           (not (accepts? bad (header -1 0 0)))
+           (not (accepts? bad (header 0 0 0)))
+           (rpl/ghostcursor-done (rpl/ghost-cursor-new bad))
+           (res/err-p (rpl/replay-verify-checksum (header -1 0 0)))
+           (res/err-p (rpl/replay-verify-checksum (header (fx+ (rpl/REPLAY-MAX-TICKS) 1) 0 0)))
+           (res/err-p (rpl/replay-verify-checksum (header 0 0 -1)))
+           (res/err-p (rpl/replay-encode-bytes bad))
+           (res/err-p (rpl/replay-encode-hex (vec (rpl/make-rlespan 256 0 0 0))))
+           (res/err-p (rpl/replay-encode-bytes (vec (rpl/make-rlespan 1 0 0 0) (rpl/make-rlespan 0 1 2 3))))
+           (res/err-p (rpl/replay-encode-hex (vec (rpl/make-rlespan 1 0 0 0) (rpl/make-rlespan 0 1 2 3))))
+           (not (rpl/rle-span-valid? (rpl/make-rlespan 1 -1 0 0)))
+           (not (rpl/rle-span-valid? (rpl/make-rlespan 1 256 0 0)))
+           (not (rpl/input-frame-valid? (rpl/make-inputframe 0 65536 0)))
+           (not (rpl/input-frame-valid? (rpl/make-inputframe 0 0 -1))))))
+)

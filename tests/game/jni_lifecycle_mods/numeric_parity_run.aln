@@ -1,0 +1,32 @@
+;;; tests/game/jni_lifecycle_mods/numeric_parity_run.aln -- Every color, geometry, light and PCM check in order, on one buffer.
+
+(module jni_lifecycle_mods.numeric_parity_run
+  (import jni_lifecycle_mods.assertions :only (chk))
+  (import jni_lifecycle_mods.pcm :only (verify-pcm-sr))
+  (import jni_lifecycle_mods.numeric_parity_bytes :only (verify-u8-f32-all256))
+  (import jni_lifecycle_mods.numeric_parity_shapes :only (check-shapes))
+  (import jni_lifecycle_mods.numeric_parity_lines :only (check-lines))
+  (import jni_lifecycle_mods.numeric_parity_lights :only (check-lights))
+  (export verify-m1-and-m2)
+
+  (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Verify [M1]+[M5]+[L1]+[M2/M8]: all-256 bit-exact u8->f32, huge coords, halo cull, disc closure,
+  ;; line <0.001 cutoff, unclipped >16384 line width, unsaturated f32 light ranking, and full 16k PCM.
+  (def verify-m1-and-m2 ((env int) (glh int)) -> i64 (!io !ffi)
+    (let* ((buf (c-calloc 256 1))
+           (vp (ffi-read-ptr glh 56))
+           (av-off (fx* 49152 28))
+           ;; [L1] Bit-exact 0-ULP u8_to_f32 across ALL 256 bytes 0..255
+           (ok-256 (verify-u8-f32-all256 glh buf 0))
+           ;; The sections share one buffer, in this order.
+           (ok-shapes (check-shapes glh buf vp av-off))
+           (ok-lines (check-lines glh buf vp av-off))
+           (ok-lt (check-lights glh buf))
+           ;; [M8] Full 16,384-sample FM SFX parity vs exact float reference at 8000, 44100, and 48000 Hz
+           (ok-pcm (and (verify-pcm-sr env 7 8000) (verify-pcm-sr env 7 44100) (verify-pcm-sr env 3 48000))))
+      (c-free buf)
+      (chk (and ok-256 ok-shapes ok-lines ok-lt ok-pcm)
+           "L1 all-256 u8->f32 + M1/M5/R6 C-binary32 0.001 cutoff + wide-line/light-rank + M8 3x16k PCM parity")))
+)

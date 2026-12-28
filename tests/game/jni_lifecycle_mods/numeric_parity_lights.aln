@@ -1,0 +1,20 @@
+;;; tests/game/jni_lifecycle_mods/numeric_parity_lights.aln -- The larger of two huge point lights gives the light color.
+
+(module jni_lifecycle_mods.numeric_parity_lights
+  (import jni_lifecycle_mods.agdl_records_header :only (wr-hdr))
+  (export check-lights)
+
+  (extern-c c-parse-agdl "ag_gles3_parse_agdl" ((ren c-ptr) (dl c-ptr) (n u32)) -> i32)
+
+  ;; Check that the larger of two point lights is kept when both radii are huge.
+  (def check-lights ((glh int) (buf int)) -> bool !ffi
+    ;; [M5c] Two point lights: r=65536 (red #FF0000FF = -16776961) vs r=100000 (blue #0000FFFF = 65535) -> picks blue!
+    (let* ((_ (wr-hdr buf 2 96 360 640))
+           (_ (ffi-write-i32 buf 40 8)) (_ (ffi-write-i32 buf 44 1127481344)) (_ (ffi-write-i32 buf 48 1134559232))
+           (_ (ffi-write-i32 buf 52 1082130432)) (_ (ffi-write-i32 buf 56 1199570944)) (_ (ffi-write-i32 buf 60 -16776961))
+           (_ (ffi-write-i32 buf 68 8)) (_ (ffi-write-i32 buf 72 1127481344)) (_ (ffi-write-i32 buf 76 1134559232))
+           (_ (ffi-write-i32 buf 80 1082130432)) (_ (ffi-write-i32 buf 84 1203982336)) (_ (ffi-write-i32 buf 88 65535))
+           (rlt (c-parse-agdl glh buf 96))
+           (ok-lt (and (fx>= rlt 0) (fx= (ffi-read-u32 glh 8) 0) (fx= (ffi-read-u32 glh 16) 1065353216))))
+      ok-lt))
+)
