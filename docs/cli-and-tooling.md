@@ -1677,7 +1677,7 @@ make check        # full gate: test + examples + verify
 
 `make` itself ([`Makefile`](../Makefile)) is optional. Once `build/alien-compiler` exists, build each native tool with the command its Makefile rule runs: `build/alien-compiler --call <entry> --aln-file-arg tools/<source>.aln --out-elf build/<tool>`, where `<entry>` is the packed-ELF compiler entry named in that rule (`build/alien-eval` uses its own evaluator entry).
 
-The CLI builds `build/alien-runner` from [`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln), which imports [`tools/xa_run_tests_lib.aln`](../tools/xa_run_tests_lib.aln) for the library suite manifests. Every gate runs through `build/alien-runner` (or [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `build/alien-run`):
+The CLI builds `build/alien-runner` from [`tools/xa_run_tests.aln`](../tools/xa_run_tests.aln), which imports [`tools/xa_run_tests_lib.aln`](../tools/xa_run_tests_lib.aln) for the library suite manifests. Its step `alien-fmt --check` finds every `.aln` and `.als` file below `tests/` and `ext/db_mobile/core` itself, so a new test needs no entry in a formatter list. Names that start with a dot are skipped, and a symlink is an error. Of `lib/game` it checks only `replay.aln`. Test files that must stay unformatted are named in `xrt-fmt-exceptions`. Every gate runs through `build/alien-runner` (or [`./tools/xa_run_tests.aln`](../tools/xa_run_tests.aln) via `build/alien-run`):
 
 ```sh
 # Build alien-runner (importing lib/*)
