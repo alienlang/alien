@@ -20,15 +20,20 @@
   ;; Cold decode context (source, selectors, canonical fallback table, cap) touched only on refill/switch/slow/growth.
   (struct PayCtx (src str) (sel str) (tab i32-vec) (cap i64))
 
-  ;; Expands the two-level alphabet bitmap, where v holds the current 16-bit group mask or -1 between groups.
-  (def- bitmap ((s str) (p i64) (mask i64) (v i64) (i i64) (out !strbuf)) -> out/Emit
-    (cond ((fx= i 256) (out/Decoded (strbuf-to-str out) p))
-          ((fx>= v 0)
-           (bitmap s p mask (if (fx= (fxand i 15) 15) -1 v) (fx+ i 1)
-             (if (fx= (fxand v (fxshr 32768 (fxand i 15))) 0) out (strbuf-push-byte! out i))))
-          ((fx= (fxand mask (fxshr 32768 (fxshr i 4))) 0) (bitmap s p mask -1 (fx+ i 16) out))
-          (t (let ((w (bits/read-bits s p 16)))
-               (if (fx< w 0) (out/Invalid "bzip2: truncated alphabet") (bitmap s (fx+ p 16) mask w i out))))))
+  ;; Emits the set bits in a bitmap group in ascending byte order.
+  (def- bitmap-used ((v i64) (base i64) (out !strbuf)) -> !strbuf
+    (if (fx= v 0) out
+      (let ((i (fx- 63 (i64-clz v))))
+        (bitmap-used (fxxor v (fxshl 1 i)) base (strbuf-push-byte! out (fx- base i))))))
+
+  ;; Reads exactly the present groups of the two-level alphabet bitmap.
+  (def- bitmap ((s str) (p i64) (mask i64) (out !strbuf)) -> out/Emit
+    (if (fx= mask 0) (out/Decoded (strbuf-to-str out) p)
+      (let ((v (bits/read-bits s p 16))
+            (i (fx- 63 (i64-clz mask))))
+        (if (fx< v 0) (out/Invalid "bzip2: truncated alphabet")
+          (bitmap s (fx+ p 16) (fxxor mask (fxshl 1 i))
+                  (bitmap-used v (fx- 255 (fxshl i 4)) out))))))
 
   ;; Unary selectors never scan further than the configured number of tables.
   (def- unary ((s str) (p i64) (i i64) (n i64)) -> i64
@@ -326,7 +331,7 @@
     (let ((rand (bits/read-bits s p 1)) (orig (bits/read-bits s (fx+ p 1) 24))
           (mask (bits/read-bits s (fx+ p 25) 16)))
       (if (or (fx< mask 0) (fx>= orig bwt-cap)) (mark-sym-err reuse 4)
-        (match (bitmap s (fx+ p 41) mask -1 0 (strbuf-new 0))
+        (match (bitmap s (fx+ p 41) mask (strbuf-new 0))
           ((out/Invalid _) (mark-sym-err reuse 5))
           ((out/Decoded alpha q)
            (let* ((g (bits/read-bits s q 3)) (n (bits/read-bits s (fx+ q 3) 15)) (q1 (fx+ q 18))

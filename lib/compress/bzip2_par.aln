@@ -33,7 +33,7 @@
   (def- run-start ((s str) (p i64) (q i64)) -> i64
     (if (and (fx> q p) (fx= (byte s (fx- q 1)) (byte s q))) (run-start s p (fx- q 1)) q))
 
-  ;; Zero-allocation boundary scanner matching compress.bzip2_rle/pack-bounded byte-for-byte: each step takes the
+  ;; Zero-allocation boundary scanner matching the RLE1 encoder's block boundaries: each step takes the
   ;; literals that surely fit, then one whole run.
   (def- scan-rle-end ((s str) (p i64) (end i64) (olen i64) (rle-cap i64)) -> i64
     (if (fx= p end) p

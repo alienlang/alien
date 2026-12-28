@@ -505,6 +505,30 @@
          (not (w/zeros? zs 3 1))
          (w/zeros? zs 0 4))))
 
+;; Pins the byte-exact 255-byte split, the count byte and the offset at a full RLE1 budget.
+(def- bzip-rle-encode-boundaries () -> bool
+  (let* ((s (cat "!" (b/repeat-byte 255 256) "Q?"))
+         (ff (bytes-byte 255))
+         (run (cat (b/repeat-byte 255 4) (bytes-byte 251)))
+         (packed (cat run ff "Q")))
+    (and (equal (brle/encode-bounded s 1 258 5) (cons run 256))
+         (equal (brle/encode-bounded s 1 258 6) (cons (cat run ff) 257))
+         (equal (brle/encode-bounded s 1 258 7) (cons packed 258))
+         (equal (brle/encode s 1 258) packed)
+         (equal (brle/encode "abcdefghZZZZx" 0 13) (cat "abcdefghZZZZ" (bytes-byte 0) "x"))
+         (equal (brle/encode-bounded "abcdefghZZZZx" 0 13 12) (cons "abcdefgh" 8)))))
+
+;; Four-byte runs expand by one count byte each, even when there are no literals between runs.
+(def- bzip-rle-expansion-budget () -> bool
+  (let ((zero (bytes-byte 0)))
+    (equal (brle/encode "aaaabbbbccccddddeeeeffffgggghhhh" 0 32)
+           (cat "aaaa" zero "bbbb" zero "cccc" zero "dddd" zero
+                "eeee" zero "ffff" zero "gggg" zero "hhhh" zero))))
+
+;; Six bytes of output room cannot accommodate a seven-byte literal store.
+(def- bzip-rle-literal-budget () -> bool
+  (equal (brle/encode-bounded "abcdefgh" 0 8 6) (cons "abcdef" 6)))
+
 ;; Verifies forged RLE bounds/cap, forged BWT orig/counts, and forged LZMA Props fail closed without crashing.
 (def bzip-lzma-forged-edges () -> bool
   (let* ((rle-neg (match (brle/decode "aaaa\x05" nil -1) ((res/Err _) t) (_ nil)))
@@ -801,6 +825,9 @@
         ((not (bzip-bits-wrap)) "Bzip2 read-bits 61-bit wraparound regression")
         ((not (lzma-range-wrap)) "LZMA range 61-bit wraparound regression")
         ((not (bzip-rle-dual-edges)) "Bzip2 RLE1/dual-BWT edge failure")
+        ((not (bzip-rle-expansion-budget)) "Bzip2 unbounded RLE1 expansion budget regression")
+        ((not (bzip-rle-literal-budget)) "Bzip2 bounded RLE1 literal budget regression")
+        ((not (bzip-rle-encode-boundaries)) "Bzip2 bounded RLE1 run split regression")
         ((not (bzip-lzma-forged-edges)) "Bzip2 RLE/BWT or LZMA forged-props edge failure")
         ((not (bzip-oversized-block)) "Bzip2 oversized packed-SA block regression")
         ((not (bzip-range-cap-and-empty)) "Bzip2 direct range cap or empty block regression")
