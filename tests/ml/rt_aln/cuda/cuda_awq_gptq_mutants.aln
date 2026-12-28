@@ -1,0 +1,144 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/rt_aln/cuda/cuda_awq_gptq_mutants.aln -- Shows that cuda_awq_gptq_test fails for wrong runtimes.
+;;;
+;;; Each mutant is one source edit of a copy of ext/ml/rt_aln/cuda_awq_gptq. The script compiles the suite against the copy
+;;; and runs it. A mutant is killed when the suite exits with an error that names a failed check. A mutant that does not
+;;; compile, that fails in another way or that survives makes this script fail. The unchanged copy must pass first.
+;;;
+;;; Run from the repository root, with a part of a mutant name to select some:
+;;;   build/alien-run --lib-dir lib tests/ml/rt_aln/cuda/cuda_awq_gptq_mutants.aln [name]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Mutants of the driver gate, waits and buffer ownership: name, module, original text and replacement.
+(def driver-mutants () -> (list any)
+  '(("sticky-set-loses-719" "driver" "716 717 718 719 803" "716 717 718 803")
+    ("sticky-set-loses-999" "driver" "810 911 999)" "810 911)")
+    ("sticky-set-gains-1" "driver" "'(3 4 46" "'(3 4 1 46")
+    ("failed-wait-stays-healthy" "driver" "(or (sticky? rc) (eq op 'stream-sync) (eq op 'ctx-sync) (eq op 'event-sync))" "(sticky? rc)")
+    ("refusal-is-forgotten" "driver" "((= rc 900) (session-with-halted s t))" "((= rc 900) s)")
+    ("poison-does-not-stop-calls" "driver" "((session-poison s) (make-step r 999 nil))\n        ((session-halted s) (make-step r 900 nil))\n        (t (let* ((x (issue " "((session-halted s) (make-step r 900 nil))\n        (t (let* ((x (issue ")
+    ("poison-loses-its-status" "driver" "(session-with-status (session-with-poison s t) rc))\n      (t s)" "(session-with-poison s t))\n      (t s)")
+    ("handles-up-to-2^61" "driver" "(< v 1152921504606846976)" "(< v 2305843009213693952)")
+    ("driver-addresses-are-trusted" "driver" "(if (m/range-ok? p nbytes) p 'bad)" "p")
+    ("registration-skips-the-range" "driver" "(>= nbytes 0) (m/range-ok? p nbytes))" "(>= nbytes 0) (> p 0))")
+    ("caller-capture-is-ignored" "driver" "(= (step-val x) 1) (not (and graph-ok" "(= (step-val x) 2) (not (and graph-ok")
+    ("wait-inside-a-capture" "driver" "((= (step-val x) 1) (make-step (step-rt (refuse r1 \"\" \"\")) 900 nil))" "((= (step-val x) 2) (make-step (step-rt (refuse r1 \"\" \"\")) 900 nil))")
+    ("join-skips-forked-streams" "driver" "(session-default-stream s) (session-extra s))" "(session-default-stream s) nil)")
+    ("scratch-of-equal-size-regrows" "driver" "(>= (cdr b) need)" "(> (cdr b) need)")
+    ("scratch-grows-without-a-drain" "driver" "(t (let* ((x (sync! r)) (r1 (step-rt x)))\n             (cond\n               ((session-poison (rt-s r1)) (fail-poison r1 verb))" "(t (let* ((x (ok r nil)) (r1 (step-rt x)))\n             (cond\n               ((session-poison (rt-s r1)) (fail-poison r1 verb))")
+    ("unreleased-objects-are-lost" "driver" "(if (null (step-err x)) (step-rt x) (orphan! (step-rt x) kind addr))" "(step-rt x)")
+    ("trim-ignores-orphans" "driver" "(null (session-orphans (rt-s r1)))) (ok r1 \"\")" "t) (ok r1 \"\")")
+    ("close-skips-the-drain" "driver" "(cu r1 'ctx-sync nil)" "(ok r1 nil)")
+    ("launch-is-not-counted" "driver" "(+ (session-launches s) 1)" "(session-launches s)")))
+;; Mutants of the exact arithmetic and the 4-bit layouts.
+(def math-mutants () -> (list any)
+  '(("range-ends-below-2^64" "math" "(<= (+ addr nbytes) 18446744073709551616)" "(< (+ addr nbytes) 18446744073709551616)")
+    ("negative-address-is-null" "math" "(+ v 18446744073709551616))" "0)")
+    ("size-classes-end-at-4-KiB" "math" "(<= n 1048576)" "(<= n 4096)")
+    ("awq-rows-in-gptq-order" "math" "(fxor (fx* 16 (fxand n 1)) (fx* 4 (fxshr (fxand n 7) 1)))" "(fx* 4 (fxand n 7))")
+    ("packed-pairs-swapped" "math" "(fxor (fxshl lo (fx* 4 p)) (fxshl hi (fx+ 16 (fx* 4 p))))" "(fxor (fxshl hi (fx* 4 p)) (fxshl lo (fx+ 16 (fx* 4 p))))")
+    ("zero-bias-dropped" "math" "(if gptq (fx+ z bias) z)" "z")
+    ("subnormal-half-exponent" "math" "(subnormal-bits s 113 m)" "(subnormal-bits s 112 m)")
+    ("bf16-rounds-half-up" "math" "(fx+ 32767 (fxand (fxshr b 16) 1))" "32768")
+    ("residual-dropped" "math" "(if (fx= (len res) 0) v (f64+ v (load-f res 8 i)))" "v")))
+;; Mutants of validation and launch planning.
+(def plan-mutants () -> (list any)
+  '(("split-policy-at-64-rows" "plan" "((or (= m 1) (> m 64)) 1)" "((or (= m 1) (> m 63)) 1)")
+    ("default-split-target" "plan" "(let ((target (/ (* 7 sms) 4)))\n      (cond" "(let ((target (/ (* 6 sms) 4)))\n      (cond")
+    ("split-cap-of-few-rows" "plan" "(>= groups 16)) (/ groups 4)" "(>= groups 16)) (/ groups 2)")
+    ("repack-ignores-the-stride" "plan" "(last (+ (* (- g 1) total) end))" "(last (* g end))")
+    ("repack-allows-aliasing" "plan" "(not (outputs-meet? outs ins))" "t")
+    ("packed-alignment-of-8" "plan" "(low0? (addr (car dst)) 15)" "(low0? (addr (car dst)) 7)")
+    ("activation-alignment-of-8" "plan" "(many 15) (t 7)" "(many 7) (t 7)")
+    ("shifted-residual-may-overlap" "plan" "(or (= (gemmplan-out32 p) 1) (not (= pr po)))" "(= (gemmplan-out32 p) 1)")
+    ("group-sums-are-optional" "plan" "(or in32 (and (fits? (nth 9 s) 0 (* m g)) (low0? (addr (nth 9 s)) 3)))" "t")
+    ("optional-grid-is-unchecked" "plan" "(if (null (nth 4 s)) 4294967295 2147483647)" "18446744073709551615")
+    ("dequant-grid-rounds-down" "plan" "(list (if (= (dt out) 0) 1 0) (m/ceil-div (* (/ n 8) g) 8))" "(list (if (= (dt out) 0) 1 0) (/ (* (/ n 8) g) 8))")
+    ("kv-grid-counts-queries-only" "plan" "(m/ceil-div (* b heads) 4)" "(m/ceil-div (* b hq) 4)")
+    ("negative-epsilon" "plan" "(and (f64< 0.0 eps) (< (f64->bits eps)" "(and (f64< -1.0 eps) (< (u64-and (f64->bits eps) 9223372036854775807)")
+    ("fused-rows-restart" "plan" "(batch-rows (cdr ps) gptq g (+ off n))" "(batch-rows (cdr ps) gptq g off)")
+    ("slice-row-alignment" "plan" "(not (= (mod r0 8) 0))" "nil")
+    ("slice-column-offset" "plan" "(* (/ c0 cd) stride)" "0")
+    ("staging-chunk-is-halved" "plan" "(min2 33554432 (- n done))" "(min2 16777216 (- n done))")
+    ("overfull-group" "plan" "(if (fx>= c 128) -2" "(if (fx>= c 256) -2")
+    ("fused-permutations-differ" "plan" "(and (fx= (m/le-u32 gi (i64-vec-ref perm i)) (fxshr i 7)) (perm-groups-match? perm gi (fx+ i 1)))" "(perm-groups-match? perm gi (fx+ i 1))")
+    ("header-size-is-unchecked" "plan" "(and (<= rank 2) (not (=" "(and (<= rank 0) (not (=")))
+;; Mutants of staging, permutations and loaders.
+(def load-mutants () -> (list any)
+  '(("staged-copy-is-not-tracked" "load" "((null e) (d/ok (set-pending r1 b t) nil))" "((null e) (d/ok r1 nil))")
+    ("refused-event-is-trusted" "load" "(if sent (set-pending r1 b s) r1)" "(if sent (set-pending r1 b t) r1)")
+    ("failed-event-stays-healthy" "load" "(d/fail-rc (d/poison! r1 e) \"ERR_CUDA\"" "(d/fail-rc r1 \"ERR_CUDA\"")
+    ("pipeline-stays-on-one-buffer" "load" "(d/pins-with-turn (pins-of r2) (fx- 1 b))" "(d/pins-with-turn (pins-of r2) b)")
+    ("truncated-shard-is-read" "load" "(>= (d/step-val x) (p/shard-maplen sh))" "(>= (d/step-val x) 0)")
+    ("permutation-upload-without-drain" "load" "(y (if (null (d/step-err x)) (d/sync! (d/step-rt x)) x)) (e (d/step-err y)) (r2 (d/host-unstage! (d/step-rt y) host))" "(y x) (e (d/step-err y)) (r2 (d/host-unstage! (d/step-rt y) host))")
+    ("temporary-freed-under-kernels" "load" "(let ((r1 (d/step-rt (d/sync! r)))) (if" "(let ((r1 r)) (if")
+    ("identity-selects-the-lookup" "load" "(cons (if (car b) 0 (d/slot-addr pout)) 0)" "(cons (d/slot-addr pout) 0)")
+    ("gptq-grid-has-group-rows" "load" "(list gx1 (if gptq 1 g) 1)" "(list gx1 g 1)")
+    ("scale-code-and-bias-swapped" "load" "(cons (d/u32-arg (nth 6 job)) tail)" "(cons (d/u32-arg (nth 5 job)) tail)")
+    ("side-load-skips-the-join" "load" "(if side (d/join! r verb) (d/ok r nil))" "(d/ok r nil)")
+    ("failed-load-skips-the-drain" "load" "(y (if queued (d/sync! r) (d/ok r nil)))" "(y (if good (d/sync! r) (d/ok r nil)))")
+    ("lost-tensors-stay-counted" "load" "(d/session-with-tensors s tensors)" "s")
+    ("asymmetric-zero-points-pass" "load" "(if (fx< w 0) (check-zeros!" "(if (fx< w 999999999) (check-zeros!")
+    ("infinite-half-scale-passes" "load" "(fxand (m/le-u16 row i) 32767) 31744)" "(fxand (m/le-u16 row i) 32767) 31745)")
+    ("permuted-symmetric-gidx-passes" "load" "(if (identity-codes? gi c0 0)" "(if (identity-codes? \"\" c0 0)")
+    ("half-loaded-module-is-kept" "load" "(d/release! (d/step-rt x) 'module mod)" "(d/step-rt x)")))
+;; Mutants of the verbs.
+(def verb-mutants () -> (list any)
+  '(("poisoned-session-runs-verbs" "gptq" "((d/session-poison (d/rt-s r)) (d/fail-poison r verb))\n" "")
+    ("late-poison-reports-success" "gptq" "(t (settle (run-verb! r verb (nth 1 row) toks) verb))" "(t (run-verb! r verb (nth 1 row) toks))")
+    ("capture-uses-session-scratch" "gptq" "(if (d/session-capturing s)\n" "(if nil\n")
+    ("side-gemm-skips-the-drain" "gptq" "(or (d/session-capturing q) (not (d/side-stream? q)))" "t")
+    ("unsplit-gemm-names-the-workspace" "gptq" "(if split (nth 7 s) nil)" "(nth 7 s)")
+    ("semaphores-are-not-cleared" "gptq" "(if (= (p/gemmplan-cells pl) 0) (d/ok r1 nil)" "(if (>= (p/gemmplan-cells pl) 0) (d/ok r1 nil)")
+    ("epsilon-goes-out-as-an-integer" "gptq" "(f64->f32-bits eps)" "1")
+    ("permuted-gemm-reads-the-original" "gptq" "(gemm-kernels! r2 s pl dst m n k)" "(gemm-kernels! r2 s pl (p/gemmplan-px pl) m n k)")
+    ("stale-offset-is-accepted" "gptq" "(> off (d/slot-numel x))" "nil")))
+
+;; Module files of the runtime.
+(def modules () -> (list str) '("driver" "math" "plan" "load" "gptq"))
+;; Directory of the runtime.
+(def runtime-dir () -> str "ext/ml/rt_aln/cuda_awq_gptq")
+;; Path of a module in a directory.
+(def module-path ((dir str) (name str)) -> str (cat dir "/cuda_awq_" name ".aln"))
+;; Copies every module, with the text of one replaced.
+(def copy-modules! ((dir str) (names (list str)) (changed str) (text str)) -> i64 (!fs !fs-ro)
+  (if (null names) 0
+    (let () (write-file (module-path dir (car names)) (if (equal (car names) changed) text (read-file (module-path (runtime-dir) (car names)))))
+      (copy-modules! dir (cdr names) changed text))))
+;; --lib-dir flags for the directories in names under base.
+(def dir-flags ((base str) (names (list str))) -> (list str) !fs-ro
+  (cond ((null names) nil) ((and (not (s/starts-with (car names) ".")) (sh/dir-p (cat base "/" (car names)))) (cons "--lib-dir" (cons (cat base "/" (car names)) (dir-flags base (cdr names)))))
+        (t (dir-flags base (cdr names)))))
+;; Compiles the suite against the runtime in dir and runs it. Returns (phase status output).
+(def run-suite! ((dir str)) -> (list any) (!exec !fs-ro)
+  (let* ((bin (cat dir "/suite")) (kernels (sys-readdir-result "ext/ml/kernels"))
+         (flags (append (list "--lib-dir" "lib" "--lib-dir" dir "--lib-dir" "tests/ml/rt_aln/cuda" "--lib-dir" "ext/ml/kernels") (if (integerp kernels) nil (dir-flags "ext/ml/kernels" kernels))))
+         (built (sh/exec-cmd (cons "build/alien" (cons "-O1" (append flags (list "--file" "tests/ml/rt_aln/cuda/cuda_awq_gptq_test.aln" "--out-elf" bin)))) "")))
+    (if (not (fx= (at built 0) 0)) (list 'build (at built 0) (cat (at built 1) (at built 2)))
+      (let ((r (sh/exec-cmd (list bin) ""))) (list 'run (at r 0) (cat (at r 1) (at r 2)))))))
+;; First line of text from i on.
+(def line-at ((text str) (i i64)) -> str (let ((e (string-find text "\n" i))) (sub text i (if (fx< e 0) (len text) e))))
+;; Runs one mutant and prints the check that killed it. Returns 1, or raises an error.
+(def kill! ((dir str) (mu (list any))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((name (car mu)) (src (read-file (module-path (runtime-dir) (nth 1 mu)))) (old (nth 2 mu)) (i (string-find src old 0)))
+    (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0)) (error (cat "mutant " name ": its original text does not occur exactly once")))
+    (copy-modules! dir (modules) (nth 1 mu) (cat (sub src 0 i) (nth 3 mu) (sub src (fx+ i (len old)) (len src))))
+    (let* ((r (run-suite! dir)) (out (nth 2 r)) (at (string-find out "[FAIL] " 0)))
+      (cond
+        ((eq (car r) 'build) (error (cat "mutant " name " does not compile: " (line-at out 0))))
+        ((fx= (nth 1 r) 0) (error (cat "mutant " name " survived")))
+        ((fx< at 0) (error (cat "mutant " name " failed without a named check: " (line-at out 0))))
+        (t (let () (print (cat "killed " name " by: " (line-at out (fx+ at 7)))) 1))))))
+;; Runs the mutants whose name contains part.
+(def kill-all! ((dir str) (ms (list any)) (part str) (n i64)) -> i64 (!io !fs !fs-ro !exec)
+  (cond ((null ms) n) ((fx< (string-find (car (car ms)) part 0) 0) (kill-all! dir (cdr ms) part n)) (t (kill-all! dir (cdr ms) part (fx+ n (kill! dir (car ms)))))))
+;; Checks the unchanged runtime, then kills every selected mutant.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv))) (part (if (null args) "" (car args))) (dir (str (sh/mktemp-dir "cuda_awq_gptq_mutants_"))) (_c (copy-modules! dir (modules) "" "")) (base (run-suite! dir)))
+    (if (not (and (eq (car base) 'run) (fx= (nth 1 base) 0))) (error (cat "the unchanged runtime fails: " (nth 2 base))))
+    (let ((n (kill-all! dir (append (driver-mutants) (append (math-mutants) (append (plan-mutants) (append (load-mutants) (verb-mutants))))) part 0)))
+      (sh/rm-rf dir)
+      (print (cat "[PASS] cuda_awq_gptq_mutants: " (str n) " compiled mutants killed, 0 survived"))
+      0)))

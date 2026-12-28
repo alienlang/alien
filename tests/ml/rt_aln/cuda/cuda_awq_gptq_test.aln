@@ -1,0 +1,430 @@
+#!/usr/bin/env alien-run
+;;; Runner: alien-run
+;;; tests/ml/rt_aln/cuda/cuda_awq_gptq_test.aln -- Suite of the Pure-Alien AWQ/GPTQ CUDA runtime core.
+;;;
+;;; 1. Goldens: replies, error texts, driver tapes and memory digests that a C oracle recorded from ext/ml/rt_cuda_awq_gptq.h.
+;;; 2. Fault matrix: each driver call of each verb fails with each fatal status, with a refusal and with a recoverable
+;;;    status. The mock raises on any later call, on a free before a drain and on reuse of a busy staging buffer.
+;;; 3. Contracts beyond the C code: address and handle ranges, lying drivers, orphans, close, and an effectful driver.
+;;; 4. Limits of validation and launch planning, each with the last accepted and the first refused value.
+;;;
+;;; The mock runs a host model of the kernels. That the model agrees with the real kernels rests on the C-oracle goldens in
+;;; cuda_awq_gptq_goldens.aln, whose memory digests come from the emitted PTX.
+;;;
+;;; Each check raises an error with its name on a failure. The printed count is the number of checks that ran.
+;;; tests/ml/rt_aln/cuda/cuda_awq_gptq_mutants.aln shows that the suite fails for wrong runtimes.
+
+(import cuda_awq_gptq_mock :as mk)
+(import cuda_awq_gptq_goldens :as gold)
+(import cuda_awq_gptq :as g)
+(import cuda_awq_driver :as d)
+(import cuda_awq_load :as l)
+(import cuda_awq_math :as m)
+(import cuda_awq_plan :as p)
+(import emit_awq_gptq :as ptx)
+(import str :as s)
+
+;; Raises an error with the name of a failed check, else counts it.
+(def check! ((name str) (good bool)) -> i64 (if good 1 (error (cat "[FAIL] " name))))
+;; Checks that two values are equal and shows both when they are not.
+(def same! ((name str) (got any) (want any)) -> i64
+  (if (equal got want) 1 (error (cat "[FAIL] " name ": got " (str got) ", want " (str want)))))
+
+;; ---- goldens ----
+
+;; Splits packed golden lines and expands the module load.
+(def unpack ((chunks (list str))) -> (list str) (if (null chunks) nil (expand (s/split-char (car chunks) 59) (unpack (cdr chunks)))))
+;; Prepends lines to rest.
+(def expand ((xs (list str)) (rest (list str))) -> (list str)
+  (cond ((null xs) rest) ((equal (car xs) "load*") (cons "load" (lookups (l/kernel-names) (expand (cdr xs) rest)))) (t (cons (car xs) (expand (cdr xs) rest)))))
+;; One lookup line for each kernel.
+(def lookups ((names (list str)) (rest (list str))) -> (list str) (if (null names) rest (cons (cat "fn " (car names)) (lookups (cdr names) rest))))
+;; Compares lines and counts one check for each finished verb or memory digest.
+(def compare! ((name str) (got (list str)) (want (list str)) (n i64)) -> i64
+  (cond
+    ((and (null got) (null want)) n)
+    ((or (null got) (null want) (not (equal (car got) (car want))))
+     (error (cat "[FAIL] golden " name ": got " (if (null got) "nothing" (car got)) ", want " (if (null want) "nothing" (car want)))))
+    (t (compare! name (cdr got) (cdr want) (if (or (s/starts-with (car want) "st p") (s/starts-with (car want) "mem ")) (fx+ n 1) n)))))
+;; Runs all golden cases.
+(def golden-checks ((cases (list any)) (n i64)) -> i64
+  (if (null cases) n
+    (let* ((c (car cases)) (got (mk/run-text (string-join (unpack (nth 1 c)) "\n"))))
+      (golden-checks (cdr cases) (fx+ n (compare! (car c) got (unpack (nth 2 c)) 0))))))
+
+;; ---- tables ----
+
+;; Digest of the words that f gives for each element: here binary16 widening.
+(def f16-digest ((i i64) (h int)) -> int
+  (if (fx= i 65536) h (f16-digest (fx+ i 1) (mk/fnv (m/i64s->le32 (i64-vec-make 1 (m/f16->f32-bits i))) 0 h))))
+;; Rows N, columns K and SM counts of the split table.
+(def split-ns () -> (list int) '(8 128 1024 4096 8192 8200 12000 16896 17000 20000 33000 34000 40000 60000 100000))
+(def split-ks () -> (list int) '(128 256 1024 2048 3968 4096 5888 6144 16256 16384 40960))
+(def split-sms () -> (list int) '(1 8 64 108 132 144))
+;; Digest of default splits over all shapes, nested as M, N, K, SMs. An empty inner list moves on to the next outer value.
+(def splits-digest ((ms (list int)) (ns (list int)) (ks (list int)) (sms (list int)) (h int)) -> int
+  (cond
+    ((null ms) h)
+    ((null ns) (splits-digest (cdr ms) (split-ns) (split-ks) (split-sms) h))
+    ((null ks) (splits-digest ms (cdr ns) (split-ks) (split-sms) h))
+    ((null sms) (splits-digest ms ns (cdr ks) (split-sms) h))
+    (t (splits-digest ms ns ks (cdr sms)
+                      (mk/fnv (m/i64s->le32 (i64-vec-make 1 (m/fx (p/default-splits (car ms) (car ns) (car ks) (car sms))))) 0 h)))))
+;; Size class of each value.
+(def classes ((xs (list int))) -> (list int) (if (null xs) nil (cons (m/align-alloc (car xs)) (classes (cdr xs)))))
+;; Tables that the oracle hashed through the C leaves, and numbers with one right answer.
+(def table-checks () -> i64
+  (fx+ (same! "f16 widening of all 65536 inputs" (f16-digest 0 14695981039346656037) 12710733099726876997)
+    (fx+ (same! "default splits of 7920 shapes" (splits-digest '(2 8 9 16 17 32 33 64) (split-ns) (split-ks) (split-sms) 14695981039346656037) 15417149595015565285)
+      (fx+ (same! "allocation size classes" (classes '(0 1 255 256 257 1000 4096 4097 1048575 1048576 1048577 33554433))
+                  '(256 256 256 256 512 1024 4096 8192 1048576 1048576 1048832 33554688))
+        (fx+ (same! "bf16 rounds to nearest even" (list (m/f32->bf16-bits 1065385984) (m/f32->bf16-bits 1065451520) (m/f32->bf16-bits 1065385985) (m/f32->bf16-bits 2143289344))
+                    '(16256 16258 16257 32767))
+          (same! "AWQ nibble order" (list (m/awq-shift 0) (m/awq-shift 1) (m/awq-shift 2) (m/awq-shift 3) (m/awq-shift 6) (m/awq-shift 7)) '(0 16 4 20 12 28)))))))
+
+;; ---- fault matrix ----
+
+;; Fatal statuses of the contract.
+(def fatal-codes () -> (list int) '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999))
+;; Operations that the mock can fail.
+(def fault-ops () -> (list str)
+  '("cap" "alloc" "free" "h2d" "d2h" "evrec" "evsync" "evnew" "evdel" "sync" "memset" "load" "fn" "unload" "launch" "pin" "heap" "hostfree" "gws" "peer" "read"))
+;; Prepared scenarios: name, set-up lines and the verb under test. Together they reach every operation above.
+(def matrix-cases () -> (list any)
+  (let ((ckpt "shard 6568 40 6568;tensor m.qweight I32 2 256 2 0 0 2048 r1;tensor m.qzeros U32 2 2 2 0 2048 2064 w77777777;tensor m.scales F16 2 2 16 0 2064 2128 h2;slot 1 3 1024 4096 1099511627776;slot 2 0 64 256 1099511640064;slot 3 9 64 64 1099511648256;slot 4 2 256 1024 1099511656448")
+        (gptq "shard 6568 40 6568;tensor m.qweight I32 2 32 16 0 0 2048 r1;tensor m.qzeros U32 2 2 2 0 2048 2064 w77777777;tensor m.scales F16 2 2 16 0 2064 2128 h2;tensor m.g_idx I32 1 256 0 0 2128 3152 i;slot 1 3 1024 4096 1099511627776;slot 2 0 64 256 1099511640064;slot 3 9 64 64 1099511648256;slot 4 2 256 1024 1099511656448")
+        (gemm "slot 1 8 5120 10240 1099511627776;slot 2 3 512 2048 1099511640064;slot 3 0 16 64 1099511648256;slot 4 9 16 16 1099511656448;slot 5 2 256 1024 1099511664640;slot 6 8 160 320 1099511672832;slot 7 0 40 160 1099511681024;slot 8 0 320 1280 1099511689216;slot 9 3 1 4 1099511697408"))
+    (list
+      (list "repack-gptq" "exec;slot 1 2 512 2048 1099511627776;slot 2 3 4 16 1099511640064;slot 3 0 32 128 1099511648256;slot 4 3 512 2048 1099511656448;slot 5 0 32 128 1099511668736;slot 6 9 32 32 1099511676928;slot 7 2 256 1024 1099511685120 g3;verb AWQ_PREPARE" "verb AWQ_REPACK_GPTQ $1 $2 $3 $7 $4 $5 $6 0 16 256 128 1 0")
+      (list "gemm-growth" (cat gemm ";verb AWQ_PREPARE;verb AWQ_W4_GEMM $1 $2 $3 $4 $5 0 $6 0 0 $7 4 8 256 0") "verb AWQ_W4_GEMM $1 $2 $3 $4 $5 0 $6 $8 $9 $7 20 8 256 2")
+      (list "gemm-side" (cat gemm ";verb AWQ_PREPARE;aux 9 11") "verb AWQ_W4_GEMM $1 $2 $3 $4 $5 0 $6 0 0 $7 20 8 256 0")
+      (list "gemm-capture" (cat gemm ";verb AWQ_PREPARE;graph 3") "verb AWQ_W4_GEMM $1 $2 $3 $4 $5 0 $6 $8 $9 $7 20 8 256 2")
+      (list "load-awq" (cat ckpt ";verb AWQ_PREPARE") "verb AWQ_LOAD_SAFETENSORS_AWQ %f $1 $2 $3 128 m m")
+      (list "load-awq-side" (cat ckpt ";verb AWQ_LOAD_SAFETENSORS_AWQ %f $1 $2 $3 128 m;aux 9 11") "verb AWQ_LOAD_SAFETENSORS_AWQ %f $1 $2 $3 128 m")
+      (list "load-gptq" (cat gptq ";verb AWQ_PREPARE") "verb AWQ_LOAD_SAFETENSORS_GPTQ %f $1 $2 $3 $4 128 1 m m")
+      (list "load-sliced" (cat ckpt ";verb AWQ_PREPARE") "verb AWQ_LOAD_SAFETENSORS_AWQ_SLICED %f $1 $2 $3 128 m@8:8:0:256 m")
+      (list "load-heap" (cat ckpt ";fault pin 1 2;verb AWQ_LOAD_SAFETENSORS_AWQ_SLICED %f $1 $2 $3 128 m") "verb AWQ_LOAD_SAFETENSORS_AWQ_SLICED %f $1 $2 $3 128 m@8:8:0:256")
+      (list "load-symmetric" (cat gptq ";verb AWQ_PREPARE") "verb AWQ_LOAD_SYMGPTQ_W4 %f $1 $2 m@0:16:0:128 m@0:16:128:128")
+      (list "trim" (cat ckpt ";verb AWQ_LOAD_SAFETENSORS_AWQ %f $1 $2 $3 128 m;aux 9 11") "verb AWQ_TRIM_SCRATCH"))))
+;; World after set-up lines, with faults cleared and no output.
+(def settled ((lines str)) -> mk/World (quiet (mk/run-lines (mk/new-world) (s/split-char lines 59)) nil))
+;; World with new faults, fresh counts and no output.
+(def quiet ((w mk/World) (faults (list any))) -> mk/World
+  (let ((r (mk/world-rt w))) (mk/world-with-out (mk/world-with-rt w (d/make-rt (mk/with-faults (d/rt-drv r) faults) (d/rt-s r))) nil)))
+;; Driver state of a world.
+(def drv-of ((w mk/World)) -> mk/Mock (d/rt-drv (mk/world-rt w)))
+;; Session of a world.
+(def session-of ((w mk/World)) -> d/Session (d/rt-s (mk/world-rt w)))
+;; First output line of the last verb.
+(def reply-of ((w mk/World)) -> str (last-line (mk/world-out w)))
+;; Last element, which is the first line because output is collected in reverse.
+(def last-line ((xs (list str))) -> str (if (null (cdr xs)) (car xs) (last-line (cdr xs))))
+;; Closes the session of a healthy world after its captures and side streams end. Returns the closed runtime.
+(def closed! ((name str) (w mk/World)) -> (d/Rt mk/Mock)
+  (let* ((r (mk/world-rt (quiet w nil))) (s (d/session-with-extra (d/session-with-capturing (d/rt-s r) nil) nil)) (x (d/close! (d/with-session r s))))
+    (if (null (d/step-err x)) (d/step-rt x) (error (cat "[FAIL] " name ": close failed: " (d/rterr-msg (d/step-err x)))))))
+;; Checks that a closed runtime owns nothing: no device buffer, staging buffer or event.
+(def nothing-left! ((name str) (w mk/World)) -> i64
+  (let ((x (d/rt-drv (closed! name w))))
+    (same! (cat name ": close releases everything") (list (mk/mock-live x) (mk/mock-hosts x) (mk/mock-events x)) '(nil nil nil))))
+;; Number of replies that name a poisoned session.
+(def refused-lines ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (refused-lines (cdr xs) (if (s/starts-with (car xs) "err ERR_SESSION_POISONED") (fx+ n 1) n))))
+;; One fatal status: the session is poisoned by it, the verb fails, and the next verbs make no driver call.
+(def fatal! ((name str) (w0 mk/World) (verb str) (op str) (n i64) (code int)) -> i64
+  (let* ((w (mk/run-lines (quiet w0 (list (list op n code))) (list verb))) (s (session-of w)) (tag (cat name " " op "#" (str n) "=" (str code)))
+         (w2 (mk/run-lines (mk/world-with-out w nil) (list verb "verb AWQ_TRIM_SCRATCH" "verb AWQ_PLAN 1 8 128"))))
+    (fx+ (check! (cat tag ": poisons the session") (d/session-poison s))
+      (fx+ (same! (cat tag ": first fatal status is kept") (d/session-status s) code)
+        (fx+ (check! (cat tag ": the verb fails") (s/starts-with (reply-of w) "err "))
+          (fx+ (check! (cat tag ": later verbs are refused without a call") (and (fx= (len (mk/world-out w2)) 6) (fx= (refused-lines (mk/world-out w2) 0) 3)))
+            (check! (cat tag ": close is refused") (not (null (d/step-err (d/close! (mk/world-rt w2))))))))))))
+;; Each fatal status in turn.
+(def fatals! ((name str) (w mk/World) (verb str) (op str) (n i64) (codes (list int)) (acc i64)) -> i64
+  (if (null codes) acc (fatals! name w verb op n (cdr codes) (fx+ acc (fatal! name w verb op n (car codes))))))
+;; A status that is not fatal: the session stays healthy unless a wait failed, and nothing leaks.
+(def survivable! ((name str) (w0 mk/World) (verb str) (op str) (n i64) (code int)) -> i64
+  (let* ((w (mk/run-lines (quiet w0 (list (list op n code))) (list verb))) (tag (cat name " " op "#" (str n) "=" (str code)))
+         (wait (and (not (= code 900)) (not (null (member op '("sync" "evsync" "cap")))))) (bad (d/session-poison (session-of w))))
+    (fx+ (same! (cat tag ": only a failed wait poisons") bad (or wait (and (not (= code 900)) (in-pair? name op))))
+      (if bad 0
+        (let ((again (mk/run-lines (quiet w nil) (list verb))))
+          (fx+ (same! (cat tag ": the verb works again") (reply-of again) "ok") (nothing-left! tag again)))))))
+;; True when a failed copy or event record leaves a pinned buffer in use, which also poisons.
+(def in-pair? ((name str) (op str)) -> bool
+  (and (or (equal op "h2d") (equal op "evrec")) (not (equal name "repack-gptq")) (not (equal name "load-heap"))))
+;; Calls n to count of one operation under all statuses.
+(def calls! ((name str) (w mk/World) (verb str) (op str) (n i64) (count i64) (acc i64)) -> i64
+  (if (fx> n count) acc
+    (let* ((a (if (equal op "read") 0 (fatals! name w verb op n (fatal-codes) 0)))
+           (b (if (equal op "read") 0 (survivable! name w verb op n 900))) (c (if (skip-recoverable? name op n) 0 (survivable! name w verb op n 1))))
+      (calls! name w verb op (fx+ n 1) count (fx+ acc (fx+ a (fx+ b c)))))))
+;; Copies of a load that go through the heap do not poison: the permutation of a GPTQ load and the scales of a symmetric one.
+(def skip-recoverable? ((name str) (op str) (n i64)) -> bool
+  (and (equal op "h2d") (or (and (equal name "load-gptq") (fx= n 1)) (and (equal name "load-symmetric") (fx= n 3)))))
+;; All operations that a verb calls.
+(def ops! ((name str) (w mk/World) (verb str) (counts (map str i64)) (ops (list str)) (acc i64)) -> i64
+  (if (null ops) acc (ops! name w verb counts (cdr ops) (fx+ acc (calls! name w verb (car ops) 1 (get-or counts (car ops) 0) 0)))))
+;; Runs the matrix of each prepared case. seen collects the operations that some case reaches.
+(def matrix-checks ((cases (list any)) (seen (map str i64)) (acc i64)) -> i64
+  (if (null cases) (fx+ acc (all-seen! (fault-ops) seen 0))
+    (let* ((c (car cases)) (name (car c)) (verb (nth 2 c)) (w (settled (nth 1 c))) (dry (mk/run-lines w (list verb))) (counts (mk/mock-counts (drv-of dry))))
+      (matrix-checks (cdr cases) (merge seen counts (fault-ops))
+        (fx+ acc (fx+ (same! (cat name ": works without a fault") (reply-of dry) "ok")
+                   (fx+ (nothing-left! name dry) (ops! name w verb counts (fault-ops) 0))))))))
+;; Adds counts of ops to seen.
+(def merge ((seen (map str i64)) (counts (map str i64)) (ops (list str))) -> (map str i64)
+  (if (null ops) seen (merge (put seen (car ops) (fx+ (get-or seen (car ops) 0) (get-or counts (car ops) 0))) counts (cdr ops))))
+;; Checks that the matrix reached each operation. Module loads, peers and pin cleanup have their own checks.
+(def all-seen! ((ops (list str)) (seen (map str i64)) (acc i64)) -> i64
+  (cond ((null ops) acc) ((member (car ops) '("load" "fn" "unload" "peer" "evdel")) (all-seen! (cdr ops) seen acc))
+        (t (all-seen! (cdr ops) seen (fx+ acc (check! (cat "matrix reaches " (car ops)) (fx> (get-or seen (car ops) 0) 0)))))))
+;; Module loading under a few statuses, because each run emits the module again.
+(def prepare-checks ((ops (list any)) (acc i64)) -> i64
+  (if (null ops) acc
+    (let* ((w (mk/new-world)) (verb "verb AWQ_PREPARE") (op (car (car ops))) (n (nth 1 (car ops))))
+      (prepare-checks (cdr ops)
+        (fx+ acc (fx+ (fatal! "prepare" w verb op n 719) (fx+ (survivable! "prepare" w verb op n 900) (survivable! "prepare" w verb op n 1))))))))
+
+;; ---- contracts ----
+
+;; Runtime of a new world.
+(def fresh () -> (d/Rt mk/Mock) (mk/world-rt (mk/new-world)))
+;; True when a tensor registration is accepted.
+(def slot-ok? ((h int) (numel int) (nbytes int) (addr int)) -> bool (null (d/step-err (d/register-slot (fresh) h 0 numel nbytes addr))))
+;; Address and handle ranges of the driver boundary.
+(def range-checks () -> i64
+  (let* ((x (d/step-rt (d/register-slot (fresh) 5 0 4 16 -9223372036854775808))) (slot (d/find-slot (d/rt-s x) 5)))
+    (fx+ (same! "a negative i64 address is the same unsigned address" (d/slot-addr slot) 9223372036854775808)
+      (fx+ (check! "address -1 is 2^64 - 1 and holds one byte" (and (slot-ok? 5 0 1 -1) (not (slot-ok? 5 0 2 -1))))
+        (fx+ (check! "a tensor may end at 2^64" (and (slot-ok? 5 4 16 18446744073709551600) (not (slot-ok? 5 4 17 18446744073709551600))))
+          (fx+ (check! "null and oversized addresses are refused" (not (or (slot-ok? 5 4 16 0) (slot-ok? 5 4 16 18446744073709551616) (slot-ok? 5 4 16 -9223372036854775809))))
+            (fx+ (check! "handles are positive and below 2^60"
+                         (and (slot-ok? 1 4 16 4096) (slot-ok? 1152921504606846975 4 16 4096)
+                              (not (or (slot-ok? 0 4 16 4096) (slot-ok? -1 4 16 4096) (slot-ok? 1152921504606846976 4 16 4096)))))
+              (fx+ (check! "negative sizes are refused" (not (or (slot-ok? 5 -1 16 4096) (slot-ok? 5 4 -1 4096))))
+                (let ((b (str (d/ptr-arg 18446744073709486081))))
+                  (same! "pointer bytes are unsigned and little-endian"
+                         (list (len b) (m/le-u32 b 0) (m/le-u32 b 1) (d/u32-arg 4294967296) (d/ptr-arg -1) (d/ptr-arg 18446744073709551616)) '(8 4294901761 4294967295 nil nil nil)))))))))))
+;; One lie of the driver: a success with an unusable value fails the verb and poisons the session.
+(def lie! ((lines str) (verb str) (op str) (value int)) -> i64
+  (let* ((w0 (settled lines)) (w (mk/run-lines (quiet w0 (list (list (cat op "=") 1 value))) (list verb))))
+    (check! (cat "driver lies about " op " with " (str value)) (and (s/starts-with (reply-of w) "err ") (d/session-poison (session-of w)) (= (d/session-status (session-of w)) 999)))))
+;; Lies about each kind of returned value.
+(def lie-checks () -> i64
+  (let ((gemm (nth 1 (nth 1 (matrix-cases)))) (gverb (nth 2 (nth 1 (matrix-cases)))) (load (nth 1 (nth 4 (matrix-cases)))) (lverb (nth 2 (nth 4 (matrix-cases)))) (cap (nth 1 (nth 3 (matrix-cases)))))
+    (fx+ (fx+ (lie! gemm gverb "alloc" 424242) (lie! gemm gverb "alloc" 18446744073709551615))
+      (fx+ (fx+ (lie! gemm gverb "alloc" 18446744073709551616) (lie! load lverb "evnew" 1152921504606846976))
+        (fx+ (fx+ (lie! load lverb "pin" 424242) (lie! cap gverb "gws" 424242))
+          (fx+ (lie! "case x" "verb AWQ_PREPARE" "load" 424242) (lie! "case x" "verb AWQ_PREPARE" "fn" 1152921504606846976)))))))
+;; A refused drain keeps the temporary permutation and its staging buffer, and the next join frees both.
+(def orphan-checks () -> i64
+  (let* ((c (car (matrix-cases))) (w (mk/run-lines (quiet (settled (nth 1 c)) '(("sync" 3 900))) (list (nth 2 c)))) (s (session-of w))
+         (w2 (mk/run-lines (quiet w nil) '("verb AWQ_TRIM_SCRATCH"))) (h (mk/run-lines (quiet (settled (nth 1 c)) '(("sync" 2 900))) (list (nth 2 c)))))
+    (fx+ (same! "a refused last drain keeps the temporary buffer" (list (reply-of w) (len (d/session-orphans s)) (len (mk/mock-live (drv-of w)))) '("ok" 1 1))
+      (fx+ (same! "the next join frees the orphan" (list (len (d/session-orphans (session-of w2))) (len (mk/mock-live (drv-of w2)))) '(0 0))
+        (fx+ (same! "a refused upload drain keeps staging and temporary" (len (d/session-orphans (session-of h))) 2)
+          (same! "a refusal is status 900" (let ((x (g/dispatch! (d/with-session (fresh) (d/session-with-capturing (d/rt-s (fresh)) t)) "AWQ_REPACK_AWQ" '("1" "1" "1" "1" "1" "1" "8" "128" "128" "0"))))
+                                             (list (d/rterr-code (d/step-err x)) (d/rterr-status (d/step-err x)) (mk/mock-log (d/rt-drv (d/step-rt x))))) '("ERR_CAPTURE" 900 nil)))))))
+;; Close order and its second call.
+(def close-checks () -> i64
+  (let* ((c (nth 4 (matrix-cases))) (w (mk/run-lines (settled (nth 1 c)) (list (nth 2 c)))) (r (closed! "close" w)) (again (d/close! r)) (log (reverse (mk/mock-log (d/rt-drv r))))
+         (stuck (d/close! (mk/world-rt (quiet w '(("free" 2 1)))))) (retry (d/close! (d/step-rt stuck))))
+    (fx+ (same! "close drains the context, then frees everything" (tail log 10)
+                '("cap s7" "ctxsync" "free @4294967296" "free @4294975488" "free @4294983680" "unpin pin0" "unpin pin1" "evdel e701" "evdel e702" "unload"))
+      (fx+ (same! "a second close has nothing to free" (list (null (d/step-err again)) (len (mk/mock-log (d/rt-drv (d/step-rt again))))) (list t (fx+ (len log) 2)))
+        (fx+ (same! "a failed free makes close fail" (d/rterr-msg (d/step-err stuck)) "AWQ_CLOSE: some objects were not released")
+          (same! "and the next close frees it" (list (null (d/step-err retry)) (mk/mock-live (d/rt-drv (d/step-rt retry)))) '(t nil)))))))
+;; Last n elements.
+(def tail ((xs (list str)) (n i64)) -> (list str) (if (fx<= (len xs) n) xs (tail (cdr xs) n)))
+;; Reads that fail behind the size check.
+(def read-checks () -> i64
+  (let* ((awq (nth 4 (matrix-cases))) (gptq (nth 6 (matrix-cases))) (sliced (nth 7 (matrix-cases))) (sym (nth 9 (matrix-cases)))
+         (run (lambda ((c any) (n i64)) -> str (reply-of (mk/run-lines (quiet (settled (nth 1 c)) (list (list "read" n 5))) (list (nth 2 c)))))))
+    (fx+ (same! "pipelined read fails" (run awq 1) "err ERR_IO safetensors file read failed during load")
+      (fx+ (same! "g_idx read fails" (run gptq 1) "err ERR_IO safetensors file was truncated or unreadable during load")
+        (fx+ (same! "sliced read fails" (run sliced 1) "err ERR_IO safetensors file pages vanished during load (truncated?)")
+          (fx+ (same! "zero-point row read fails" (run sym 1) "err ERR_IO SYMGPTQ: qzeros read failed")
+            (fx+ (same! "symmetric g_idx read fails" (run sym 2) "err ERR_IO SYMGPTQ: g_idx read failed")
+              (same! "scale row read fails" (run sym 3) "err ERR_IO SYMGPTQ: scales read failed"))))))))
+;; True when a header with one tensor is accepted by a shard of 100 bytes with data at 20.
+(def header-ok? ((e (list any))) -> bool (null (d/step-err (l/register-file (fresh) 1 (list (p/make-shard 40 100 20)) (list e)))))
+;; Headers that later planning may trust.
+(def header-checks () -> i64
+  (fx+ (check! "a consistent header opens" (header-ok? '("a" "F32" 2 4 5 0 0 80)))
+    (fx+ (check! "a tensor behind its shard is refused" (not (header-ok? '("a" "F32" 2 4 5 0 4 84))))
+      (fx+ (check! "a size that is not the shape is refused" (not (or (header-ok? '("a" "F32" 2 4 5 0 0 76)) (header-ok? '("a" "F32" 1 4 0 0 0 20)))))
+        (fx+ (check! "unknown dtypes and shards are refused" (not (or (header-ok? '("a" "Q4" 1 4 0 0 0 16)) (header-ok? '("a" "F32" 1 4 0 1 0 16)))))
+          (check! "repeated names are refused"
+                  (not (null (d/step-err (l/register-file (fresh) 1 (list (p/make-shard 40 100 20)) '(("a" "U8" 1 4 0 0 0 4) ("a" "U8" 1 4 0 0 4 8))))))))))))
+;; Wire grammar at its edges.
+(def token-checks () -> i64
+  (fx+ (same! "projection tokens" (list (p/parse-projection "a@b@8:16:0:128") (p/parse-projection "a%2fb") (p/parse-projection "a@1:2:3") (p/parse-projection "a@1:2:3:4:5")
+                                        (p/parse-projection "a%0") (p/parse-projection "") (p/parse-projection "@1:2:3:4") (p/parse-projection "a@0:18446744073709551610:0:1"))
+              '(("a@b" t 8 16 0 128) ("a/b" nil 0 0 0 0) nil nil nil nil nil nil))
+    (fx+ (same! "slot tokens" (list (p/parse-slot-token "7") (p/parse-slot-token "7+0") (p/parse-slot-token "0+1") (p/parse-slot-token "7+") (p/parse-slot-token "+7") (p/parse-slot-token "7+1+1"))
+                '((7 0 nil) (7 0 t) nil nil nil nil))
+      (fx+ (same! "integer tokens" (list (p/arg-i32 "-2147483648") (p/arg-i32 "2147483648") (p/arg-i32 "-") (p/arg-i32 "+1") (p/arg-u64 "18446744073709551615") (p/arg-u64 "18446744073709551616"))
+                  '(-2147483648 nil nil nil 18446744073709551615 nil))
+        (same! "epsilon tokens" (list (p/parse-eps "1e-6") (p/parse-eps "-.5") (p/parse-eps "1e") (p/parse-eps ".") (p/parse-eps "1.2.3") (p/parse-eps "nan")) (list 0.000001 -0.5 nil nil nil nil))))))
+;; The emitted module and the kernel table agree.
+(def module-checks () -> i64
+  (let ((r (ptx/emit-awq-gptq-ptx-result)))
+    (fx+ (same! "the emitter verifies its module" (car r) 'ok)
+      (same! "launch arguments that do not fit are refused"
+             (let ((x (d/launch! (fresh) 0 "k" '(1 1 1) 256 (list nil)))) (list (d/rterr-code (d/step-err x)) (mk/mock-log (d/rt-drv (d/step-rt x))))) '("ERR_INVALID_ARG" nil)))))
+
+;; ---- limits ----
+
+;; Operand number i with n elements of a dtype and its exact byte size. Operands lie 2^46 bytes apart.
+(def operand ((dtype int) (n int) (i int)) -> any
+  (let* ((size (cond ((< dtype 4) 4) ((= dtype 9) 1) (t 2))) (addr (* 70368744177664 (+ i 1))) (r (d/register-slot (fresh) 1 dtype n (* n size) addr)))
+    (d/find-slot (d/rt-s (d/step-rt r)) 1)))
+;; True when a GEMM of m rows, N = 8 and K = 128 is planned for activations with xn elements from xoff on, a permutation of
+;; dtype perm or none for -1, a residual at element roff or none for 0, and an output at element ooff.
+(def gemm-ok? ((dtype int) (m int) (xn int) (xoff int) (perm int) (roff int) (ooff int)) -> bool
+  (let ((res (if (= roff 0) nil (operand 8 (+ (* m 8) roff) 4))))
+    (not (null (p/plan-gemm (list (operand dtype xn 0) (operand 3 256 1) (operand 0 8 2) (operand 9 8 3) (if (< perm 0) nil (operand perm 128 7)) res
+                                  (operand dtype (+ (* m 8) ooff) 5) nil nil (operand 0 m 6))
+                            (list xoff 0 0 0 0 roff ooff 0 0 0) m 8 128 0 1)))))
+;; True when a dequantization with N = 8 and K = 128 takes a permutation of this dtype.
+(def dequant-ok? ((dtype int)) -> bool
+  (not (null (p/plan-dequant (list (operand 3 256 0) (operand 0 8 1) (operand 9 8 2) (operand dtype 128 3) (operand 0 1024 4)) 8 128))))
+;; True when a KV write of one row, one query head and one KV head of size 64 takes caches with these element counts.
+(def qknorm-ok? ((bs int) (cache int) (scales int)) -> bool
+  (not (null (p/plan-qknorm (list (operand 8 192 0) (operand 8 64 1) (operand 8 64 2) (operand 0 32 3) (operand 0 32 4) (operand 2 1 5) (operand 8 64 6)
+                                  (operand 9 cache 7) (operand 9 cache 8) (operand 7 scales 9) (operand 7 scales 10)) (list 1 1 1 64 bs) 0.000001))))
+;; Destinations of i by d experts: gate/up packed, gate/up scales, down packed and down scales.
+(def expert-slots ((i int) (d int)) -> (list any)
+  (list (operand 3 (m/packed-words (* 2 i) d) 0) (operand 0 (* 2 i (/ d 128)) 1) (operand 3 (m/packed-words d i) 2) (operand 0 (* d (/ i 128)) 3)))
+;; Kind of the plan for one expert e0 with i by d matrices: ok, refused or grid.
+(def expert-plan ((e0 int) (i int) (d int)) -> any
+  (let ((pl (p/plan-moe (expert-slots i d) (list 0 1 e0 i 0 i d)))) (cond ((null pl) 'refused) ((eq pl 'grid) 'grid) (t 'ok))))
+;; Destinations that hold n by k weights: packed, scales and zeros.
+(def batch-slots ((n int) (k int)) -> (list any)
+  (list (operand 3 (m/packed-words n k) 0) (operand 0 (* n (/ k 128)) 1) (operand 9 (* n (/ k 128)) 2) nil))
+;; Launch grids of a batch of equal n by k projections that has room, or the error of its plan.
+(def batch-grids ((mode i64) (count int) (n int) (k int) (dst (list any))) -> any
+  (let ((b (p/plan-batch (if (= count 1) (list (list n k 0 0 0)) (list (list n k 0 0 0) (list n k 0 0 0))) mode dst)))
+    (if (symbolp b) b (let ((row (car (p/batchplan-rows b)))) (list (nth 1 row) (nth 2 row))))))
+;; Limits of the pure planners.
+(def plan-limit-checks () -> i64
+  (fx+ (same! "an f32 GEMM takes up to 65535 rows" (list (gemm-ok? 0 65535 8388480 0 -1 0 0) (gemm-ok? 0 65536 8388608 0 -1 0 0)) '(t nil))
+    (fx+ (same! "the activation range starts at its offset" (list (gemm-ok? 8 1 136 8 -1 0 0) (gemm-ok? 8 1 136 16 -1 0 0)) '(t nil))
+      (fx+ (same! "a residual of several rows is aligned to 4 bytes" (list (gemm-ok? 8 1 128 0 -1 1 0) (gemm-ok? 8 2 256 0 -1 2 0) (gemm-ok? 8 2 256 0 -1 1 0)) '(t t nil))
+        (fx+ (same! "an output of several rows is aligned to 4 bytes" (list (gemm-ok? 8 1 128 0 -1 0 1) (gemm-ok? 8 2 256 0 -1 0 2) (gemm-ok? 8 2 256 0 -1 0 1)) '(t t nil))
+          (fx+ (same! "a permutation is i32" (list (gemm-ok? 8 1 128 0 2 0 0) (gemm-ok? 8 1 128 0 3 0 0) (dequant-ok? 2) (dequant-ok? 3)) '(t nil t nil))
+            (fx+ (same! "a KV cache holds whole blocks" (list (qknorm-ok? 2 128 2) (qknorm-ok? 2 192 2)) '(t nil))
+              (fx+ (same! "KV slots end at 2^31 - 1" (list (qknorm-ok? 1 137438953408 2147483647) (qknorm-ok? 1 137438953472 2147483648)) '(t nil))
+                (same! "the first expert is at most 4096" (list (expert-plan 4096 128 128) (expert-plan 4097 128 128)) '(ok refused))))))))))
+;; Reply of the only verb of a scenario.
+(def only-reply ((lines str)) -> str (reply-of (mk/run-lines (mk/new-world) (s/split-char lines 59))))
+;; Reply of a symmetric load whose scales all have the given bits.
+(def scale-reply ((dtype str) (bits str)) -> str
+  (only-reply (cat "shard 2128 0 2128;tensor m.qweight I32 2 32 16 0 0 2048;tensor m.qzeros U32 2 2 2 0 2048 2064 w77777777;tensor m.scales " dtype
+                   " 2 2 16 0 2064 2128 w" bits bits ";slot 1 3 512 2048 1099511627776;slot 2 0 32 128 1099511640064;verb AWQ_LOAD_SYMGPTQ_W4 %f $1 $2 m")))
+;; Reply of a load whose prefix has n bytes and names no tensor.
+(def prefix-reply ((n i64)) -> str
+  (only-reply (cat "shard 16 0 16;tensor m U32 1 4 0 0 0 16;slot 1 3 1024 4096 1099511627776;slot 2 0 64 256 1099511640064;slot 3 9 64 64 1099511648256;verb AWQ_LOAD_SAFETENSORS_AWQ %f $1 $2 $3 128 "
+                   (s/repeat "a" n))))
+;; Limits of the loaders.
+(def load-limit-checks () -> i64
+  (let ((bad "err ERR_INVALID_ARG SYMGPTQ: non-finite scale"))
+    (fx+ (same! "bf16 and f16 scales have their own infinity"
+                (list (scale-reply "F16" "7bff") (scale-reply "F16" "7c00") (scale-reply "BF16" "7c00") (scale-reply "BF16" "7f7f") (scale-reply "BF16" "7f80")) (list "ok" bad "ok" "ok" bad))
+      (same! "a tensor prefix is shorter than 552 bytes" (list (prefix-reply 551) (prefix-reply 552))
+             (list (cat "err ERR_NOT_FOUND AWQ_LOAD: missing qweight/qzeros/scales for " (s/repeat "a" 200)) "err ERR_INVALID_ARG AWQ_LOAD: tensor prefix too long")))))
+;; Launch grids and the scale count of a batch. The largest grids are exactly 2^31 - 1.
+(def grid-limit-checks () -> i64
+  (let ((small (batch-slots 16 128)))
+    (fx+ (same! "a GPTQ weight grid ends at 2^31 - 1" (list (batch-grids 1 1 2116888 8310400 (batch-slots 2116888 8310400)) (batch-grids 1 1 3145704 5592448 (batch-slots 3145704 5592448)))
+                '((2147483647 536870912) geometry))
+      (fx+ (same! "a scale grid ends at 2^31 - 1" (list (batch-grids 0 1 1043179912 67456 (batch-slots 1043179912 67456)) (batch-grids 0 1 2147483648 32768 (batch-slots 2147483648 32768)))
+                  '((16299687 2147483647) geometry))
+        (fx+ (same! "GPTQ 8388608 x 4194304 needs grid 2^32" (batch-grids 1 1 8388608 4194304 (batch-slots 8388608 4194304)) 'geometry)
+          (fx+ (same! "symmetric 4194304 x 4194304 needs grid 2^31" (list (batch-grids 2 1 4194288 4194304 (batch-slots 4194288 4194304)) (batch-grids 2 1 4194304 4194304 (batch-slots 4194304 4194304)))
+                      '((2147475456 536868864) geometry))
+            (fx+ (same! "a small buffer is reported before a large grid, as in C" (batch-grids 1 1 8388608 4194304 small) 'room)
+              (fx+ (same! "sliced 4294967280 x 16512 has too many scales" (list (batch-grids 3 1 4294967280 16384 small) (batch-grids 3 1 4294967280 16512 small)) '(room geometry))
+                (fx+ (same! "only sliced loads bound the scales of a batch"
+                            (list (batch-grids 0 2 1073741824 32768 (batch-slots 2147483648 32768)) (batch-grids 3 2 1073741824 32768 (batch-slots 2147483648 32768))) '((16777216 1073741824) geometry))
+                  (same! "experts take grids below 2^31 and up to 65535 groups"
+                         (list (expert-plan 0 4194304 4194176) (expert-plan 0 4194304 4194304) (expert-plan 0 128 8388480) (expert-plan 0 128 8388608)) '(ok grid ok grid)))))))))))
+;; Error text of a loader and the driver calls that it made. The kernels are loaded, and every allocation would fail.
+(def refusal ((r0 (d/Rt mk/Mock)) (run (fn ((d/Rt mk/Mock)) (d/Step mk/Mock)))) -> (list any)
+  (let* ((r (d/make-rt (mk/with-faults (d/rt-drv r0) '(("alloc" 0 1) ("heap" 0 1))) (d/rt-s r0))) (x (run r)))
+    (list (if (null (d/step-err x)) "ok" (d/rterr-msg (d/step-err x))) (fx- (len (mk/mock-log (d/rt-drv (d/step-rt x)))) (len (mk/mock-log (d/rt-drv r)))))))
+;; Runtime with kernels and a checkpoint of one n by k GPTQ projection m with f16 scales.
+(def gptq-file ((n int) (k int)) -> (d/Rt mk/Mock)
+  (let* ((g (/ k 128)) (w (/ (* n k) 2)) (z (/ (* n g) 2)) (end (+ w z (* 2 n g))))
+    (d/step-rt (l/register-file (mk/world-rt (settled "verb AWQ_PREPARE")) 1 (list (p/make-shard 40 end 0))
+                 (list (list "m.qweight" "I32" 2 (/ k 8) n 0 0 w) (list "m.qzeros" "U32" 2 g (/ n 8) 0 w (+ w z)) (list "m.scales" "F16" 2 g n 0 (+ w z) end))))))
+;; Loads whose repack no launch grid can hold are refused before the first driver call.
+(def refusal-checks () -> i64
+  (let* ((big "AWQ_LOAD: output geometry or launch grid overflow") (gptq (gptq-file 8388608 4194304)) (sym (gptq-file 4194304 4194304)))
+    (fx+ (same! "GPTQ 8388608 x 4194304 makes no driver call"
+                (refusal gptq (lambda ((r (d/Rt mk/Mock))) -> (d/Step mk/Mock) (l/load-safetensors! r 1 (l/find-file (d/rt-s r) "1") '("m") 128 0 (batch-slots 8388608 4194304)))) (list big 0))
+      (fx+ (same! "symmetric 4194304 x 4194304 makes no driver call"
+                  (refusal sym (lambda ((r (d/Rt mk/Mock))) -> (d/Step mk/Mock) (l/load-symmetric! r (l/find-file (d/rt-s r) "1") '("m") (list (operand 3 (m/packed-words 4194304 4194304) 0) (operand 0 137438953472 1))))) (list big 0))
+        (same! "experts of 4194304 x 4194304 make no driver call"
+               (refusal sym (lambda ((r (d/Rt mk/Mock))) -> (d/Step mk/Mock) (l/load-experts! r (l/find-file (d/rt-s r) "1") '(0 1 0 4194304 0 4194304 4194304) (expert-slots 4194304 4194304)))) '("SYMGPTQ: qweight slice size/grid overflow" 0))))))
+
+;; ---- an effectful driver ----
+
+;; Driver that prints nothing but may, so its methods have the effect !io. It proves that the runtime compiles for a driver
+;; with effects next to the PTX emitters, as a native driver needs.
+(struct Tap (inner mk/Mock))
+;; Wraps the result of the inner mock.
+(def tapped ((r (tuple mk/Mock int any))) -> (tuple Tap int any) !io (let () (if (= (at r 1) 424243) (print "unreachable") nil) (vec (make-tap (at r 0)) (at r 1) (at r 2))))
+(impl (d/CudaDriver Tap !io)
+  (def capture-state ((x Tap) (stream int)) -> (tuple Tap int any) !io (tapped (d/capture-state (tap-inner x) stream)))
+  (def stream-sync ((x Tap) (stream int)) -> (tuple Tap int any) !io (tapped (d/stream-sync (tap-inner x) stream)))
+  (def ctx-sync ((x Tap)) -> (tuple Tap int any) !io (tapped (d/ctx-sync (tap-inner x))))
+  (def mem-alloc ((x Tap) (nbytes int)) -> (tuple Tap int any) !io (tapped (d/mem-alloc (tap-inner x) nbytes)))
+  (def mem-free ((x Tap) (addr int)) -> (tuple Tap int any) !io (tapped (d/mem-free (tap-inner x) addr)))
+  (def host-alloc ((x Tap) (nbytes int) (pinned bool)) -> (tuple Tap int any) !io (tapped (d/host-alloc (tap-inner x) nbytes pinned)))
+  (def host-free ((x Tap) (host int) (pinned bool)) -> (tuple Tap int any) !io (tapped (d/host-free (tap-inner x) host pinned)))
+  (def memcpy-h2d ((x Tap) (dst int) (host int) (nbytes int) (stream int)) -> (tuple Tap int any) !io (tapped (d/memcpy-h2d (tap-inner x) dst host nbytes stream)))
+  (def memcpy-d2h ((x Tap) (host int) (src int) (nbytes int) (stream int)) -> (tuple Tap int any) !io (tapped (d/memcpy-d2h (tap-inner x) host src nbytes stream)))
+  (def memset-d32 ((x Tap) (dst int) (value int) (count int) (stream int)) -> (tuple Tap int any) !io (tapped (d/memset-d32 (tap-inner x) dst value count stream)))
+  (def event-create ((x Tap)) -> (tuple Tap int any) !io (tapped (d/event-create (tap-inner x))))
+  (def event-record ((x Tap) (event int) (stream int)) -> (tuple Tap int any) !io (tapped (d/event-record (tap-inner x) event stream)))
+  (def event-sync ((x Tap) (event int)) -> (tuple Tap int any) !io (tapped (d/event-sync (tap-inner x) event)))
+  (def event-destroy ((x Tap) (event int)) -> (tuple Tap int any) !io (tapped (d/event-destroy (tap-inner x) event)))
+  (def module-load ((x Tap) (ptx str)) -> (tuple Tap int any) !io (tapped (d/module-load (tap-inner x) ptx)))
+  (def module-function ((x Tap) (mod int) (name str)) -> (tuple Tap int any) !io (tapped (d/module-function (tap-inner x) mod name)))
+  (def module-unload ((x Tap) (mod int)) -> (tuple Tap int any) !io (tapped (d/module-unload (tap-inner x) mod)))
+  (def launch-kernel ((x Tap) (fn int) (grid (list int)) (block (list int)) (shared int) (stream int) (args (list str))) -> (tuple Tap int any) !io
+    (tapped (d/launch-kernel (tap-inner x) fn grid block shared stream args)))
+  (def graph-scratch ((x Tap) (graph int) (stream int) (nbytes int)) -> (tuple Tap int any) !io (tapped (d/graph-scratch (tap-inner x) graph stream nbytes)))
+  (def prepare-peer ((x Tap) (family str)) -> (tuple Tap int any) !io (tapped (d/prepare-peer (tap-inner x) family))))
+(impl (d/AwqHost Tap !io)
+  (def host-read ((x Tap) (host int) (nbytes int)) -> (tuple Tap int any) !io (tapped (d/host-read (tap-inner x) host nbytes)))
+  (def host-write ((x Tap) (host int) (data str)) -> (tuple Tap int any) !io (tapped (d/host-write (tap-inner x) host data)))
+  (def shard-size ((x Tap) (fd int)) -> (tuple Tap int any) !io (tapped (d/shard-size (tap-inner x) fd)))
+  (def shard-parts ((x Tap) (fd int) (host int) (parts (list any))) -> (tuple Tap int any) !io (tapped (d/shard-parts (tap-inner x) fd host parts)))
+  (def shard-rows ((x Tap) (fd int) (host int) (off int) (stride int) (nbytes int) (rows int)) -> (tuple Tap int any) !io (tapped (d/shard-rows (tap-inner x) fd host off stride nbytes rows)))
+  (def shard-bytes ((x Tap) (fd int) (off int) (nbytes int)) -> (tuple Tap int any) !io (tapped (d/shard-bytes (tap-inner x) fd off nbytes))))
+;; The same verb makes the same calls through the pure and the effectful driver.
+(def effect-checks ((cases (list any)) (acc i64)) -> i64 !io
+  (if (null cases) acc
+    (let* ((c (car cases)) (w (mk/run-lines (quiet (settled (nth 1 c)) nil) nil)) (toks (tokens (s/split-char (nth 2 c) 32)))
+           (r (mk/world-rt w)) (a (g/dispatch! r (car toks) (cdr toks))) (b (g/dispatch! (d/make-rt (make-tap (d/rt-drv r)) (d/rt-s r)) (car toks) (cdr toks))))
+      (effect-checks (cdr cases)
+        (fx+ acc (same! (cat (car c) ": an effectful driver sees the same calls") (mk/mock-log (tap-inner (d/rt-drv (d/step-rt b)))) (mk/mock-log (d/rt-drv (d/step-rt a)))))))))
+;; Verb and wire tokens of a scenario line.
+(def tokens ((xs (list str))) -> (list str) (wire-tokens (cdr xs)))
+;; Wire form of each token.
+(def wire-tokens ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (cond ((equal (car xs) "%f") "1") ((fx= (byte (car xs) 0) 36) (sub (car xs) 1 (len (car xs)))) (t (car xs))) (wire-tokens (cdr xs)))))
+
+;; Runs all groups and prints the number of checks of each.
+(def xa-cli-main () -> i64 !io
+  (let* ((gold (golden-checks (gold/golden-cases) 0)) (tables (table-checks)) (matrix (matrix-checks (matrix-cases) (map) 0))
+         (prep (prepare-checks '(("load" 1) ("fn" 1) ("fn" 13) ("peer" 2)) 0))
+         (rules (fx+ (range-checks) (fx+ (lie-checks) (fx+ (orphan-checks) (fx+ (close-checks) (fx+ (read-checks) (fx+ (header-checks) (fx+ (token-checks) (module-checks)))))))))
+         (limits (fx+ (plan-limit-checks) (fx+ (load-limit-checks) (fx+ (grid-limit-checks) (refusal-checks)))))
+         (effects (effect-checks (matrix-cases) 0)) (total (fx+ gold (fx+ tables (fx+ matrix (fx+ prep (fx+ rules (fx+ limits effects))))))))
+    (print (cat "cuda_awq_gptq: goldens " (str gold) ", tables " (str tables) ", fault matrix " (str (fx+ matrix prep)) ", contracts " (str rules) ", limits " (str limits) ", effectful driver " (str effects)))
+    (print (cat "[PASS] cuda_awq_gptq_test: " (str total) " checks passed"))
+    0))

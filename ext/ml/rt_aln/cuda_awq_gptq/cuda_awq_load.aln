@@ -1,0 +1,501 @@
+;;; ext/ml/rt_aln/cuda_awq_gptq/cuda_awq_load.aln -- Checkpoint side of the Pure-Alien AWQ/GPTQ CUDA runtime core, which is
+;;; ready for Phase-3 router and native driver wiring: kernel module, staged uploads, GPTQ permutations, repacking and the
+;;; safetensors loaders.
+;;;
+;;; Uploads go through two pinned 32 MiB buffers, each guarded by an event, or through one heap buffer that is drained after
+;;; every copy when pinned memory is not available. Upload scratch is session-wide, so a load on a side stream first joins
+;;; earlier users and drains its own work at the end. Loads on the default stream stay pipelined, except the sliced and
+;;; symmetric ones, which count tensors only after a successful drain.
+
+(module cuda_awq_load
+  (import cuda_awq_math :as m)
+  (import cuda_awq_plan :as p)
+  (import cuda_awq_driver :as d)
+  (import cuda_awq_driver :only (step-let))
+  (import emit_awq_gptq :as ptx)
+  (export kernel-names ensure-module! kernel! prepare-perm! repack-pair! release-perm! register-file find-file
+          enter-load! load-safetensors! load-symmetric! load-experts!)
+
+  ;; ---- kernels ----
+
+  ;; Entries of the emit_awq_gptq module in kernel index order.
+  (def kernel-names () -> (list str)
+    '("awq_repack_qweight" "awq_repack_scales_zeros" "gptq_repack_qweight" "gptq_repack_scales_zeros" "awq_permute_x"
+      "awq_w4_dequant" "awq_x_gsum_bf16" "awq_w4_gemv_m1" "awq_w4_gemm_m16" "awq_w4_gemm_m32" "awq_w4_gemm_m64"
+      "awq_w4_gemm_f32" "awq_qknorm_rope_kv_write_fp8"))
+  ;; Resolves each name. A missing entry unloads the module, so no half-loaded module stays behind.
+  (def- (resolve! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (mod int) (names (list str)) (acc (list int))) -> (d/Step d) !e
+    (if (null names)
+      (d/ok (d/with-session r (d/session-with-fns (d/session-with-module (d/rt-s r) mod) (reverse acc))) nil)
+      (let ((x (d/cu! r (cat "AWQ kernel " (car names) " lookup failed (") ")" 'module-function (list mod (car names)))))
+        (if (null (d/step-err x)) (resolve! (d/step-rt x) mod (cdr names) (cons (d/step-val x) acc))
+          (d/make-step (d/release! (d/step-rt x) 'module mod) (d/step-err x) nil)))))
+  ;; Loads the emitted PTX once for the session. A capture must not load kernels, so AWQ_PREPARE runs before it.
+  (def (ensure-module! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d))) -> (d/Step d) !e
+    (cond
+      ((not (null (d/session-fns (d/rt-s r)))) (d/ok r nil))
+      ((d/session-capturing (d/rt-s r))
+       (d/refuse r "ERR_CAPTURE" "AWQ kernels must be loaded before CUDA Graph capture (call AWQ_PREPARE)"))
+      (t (step-let r1 mod (d/cu! r "AWQ module load failed (cuModuleLoadDataEx=" ")" 'module-load (list (ptx/emit-awq-gptq-ptx)))
+           (resolve! r1 mod (kernel-names) nil)))))
+  ;; Launches kernel idx on an x by y by z grid of bx threads.
+  (def (kernel! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (idx i64) (grid (list int)) (bx int) (args (list any))) -> (d/Step d) !e
+    (d/launch! r idx (nth idx (kernel-names)) grid bx args))
+
+  ;; ---- pinned staging ----
+
+  ;; Bytes of one staging buffer.
+  (def- chunk-bytes () -> int 33554432)
+  ;; Pinned staging state of the session.
+  (def- (pins-of d) ((r (d/Rt d))) -> d/Pins (d/session-pins (d/rt-s r)))
+  ;; Replaces the pinned staging state.
+  (def- (set-pins d) ((r (d/Rt d)) (p d/Pins)) -> (d/Rt d) (d/with-session r (d/session-with-pins (d/rt-s r) p)))
+  ;; Marks buffer b as free (nil), guarded by its event (t), or guarded only by a drain of the stream v.
+  (def- (set-pending d) ((r (d/Rt d)) (b i64) (v any)) -> (d/Rt d)
+    (let* ((p (pins-of r)) (q (d/pins-pending p)))
+      (set-pins r (d/pins-with-pending p (if (fx= b 0) (list v (nth 1 q)) (list (car q) v))))))
+  ;; Value of a call, or 0 when it failed.
+  (def- (value-or-0 d) ((x (d/Step d))) -> int (if (null (d/step-err x)) (d/step-val x) 0))
+  ;; Frees what is not 0 of one buffer and one event.
+  (def- (drop-pin! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (buf int) (ev int)) -> (d/Rt d) !e
+    (let ((r1 (if (= buf 0) r (d/release! r 'pinned buf)))) (if (= ev 0) r1 (d/release! r1 'event ev))))
+  ;; Creates both buffers and events on first use. A session that gets only a part gives it back and stages on the heap.
+  (def- (pins! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d))) -> (d/Rt d) !e
+    (if (d/pins-tried (pins-of r)) r
+      (let* ((b0 (d/cu r 'host-alloc (list (chunk-bytes) t))) (e0 (d/cu (d/step-rt b0) 'event-create nil))
+             (b1 (d/cu (d/step-rt e0) 'host-alloc (list (chunk-bytes) t))) (e1 (d/cu (d/step-rt b1) 'event-create nil))
+             (bufs (list (value-or-0 b0) (value-or-0 b1))) (evs (list (value-or-0 e0) (value-or-0 e1))) (r1 (d/step-rt e1)))
+        (if (not (or (member 0 bufs) (member 0 evs)))
+          (set-pins r1 (d/make-pins t bufs evs '(nil nil) 0))
+          (let ((r2 (drop-pin! (drop-pin! r1 (car bufs) (car evs)) (nth 1 bufs) (nth 1 evs))))
+            (set-pins r2 (d/make-pins t nil nil '(nil nil) 0)))))))
+  ;; Waits until the copy from buffer b is done. A failed wait poisons the session.
+  (def- (wait-pin! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (b i64)) -> (d/Step d) !e
+    (let ((v (nth b (d/pins-pending (pins-of r)))))
+      (if (null v) (d/ok r nil)
+        (let ((x (if (integerp v) (d/cu r 'stream-sync (list v)) (d/cu r 'event-sync (list (nth b (d/pins-events (pins-of r))))))))
+          (if (equal (d/step-err x) 900) x (d/make-step (set-pending (d/step-rt x) b nil) (d/step-err x) nil))))))
+  ;; Copies n bytes from pinned buffer b to dst and records its event. If either call fails the buffer may stay in use, so
+  ;; the session is poisoned. A refused event leaves a queued copy without its guard, so the buffer then waits for the stream.
+  (def- (send-pin! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (b i64) (dst int) (n int) (what str)) -> (d/Step d) !e
+    (let* ((s (d/session-stream (d/rt-s r))) (p (pins-of r)) (x (d/cu r 'memcpy-h2d (list dst (nth b (d/pins-bufs p)) n s))) (sent (null (d/step-err x)))
+           (y (if sent (d/cu (d/step-rt x) 'event-record (list (nth b (d/pins-events p)) s)) x)) (e (d/step-err y)) (r1 (d/step-rt y)))
+      (cond
+        ((null e) (d/ok (set-pending r1 b t) nil))
+        ((= e 900) (d/fail-rc (if sent (set-pending r1 b s) r1) "ERR_CUDA" (cat what (str e)) e))
+        (t (d/fail-rc (d/poison! r1 e) "ERR_CUDA" (cat what (str e)) e)))))
+
+  ;; ---- uploads ----
+
+  ;; Fails when the shard file is now shorter than the map, which a read of the map would fault on.
+  (def- (check-size! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (sh p/Shard)) -> (d/Step d) !e
+    (let ((x (d/io r 'shard-size (list (p/shard-fd sh)))))
+      (if (and (null (d/step-err x)) (integerp (d/step-val x)) (>= (d/step-val x) (p/shard-maplen sh))) (d/ok (d/step-rt x) nil)
+        (d/fail (d/step-rt x) "ERR_IO" "safetensors file was truncated after it was opened"))))
+  ;; Counts uploaded bytes.
+  (def- (add-bytes d) ((r (d/Rt d)) (n int)) -> (d/Step d)
+    (let ((s (d/rt-s r))) (d/ok (d/with-session r (d/session-with-bytes s (+ (d/session-bytes s) n))) nil)))
+  ;; Fills a host buffer with units at to at + n of a plan: bytes of whole rows, or dense rows of a slice.
+  (def- (fill! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (fd int) (host int) (st p/StoragePlan) (at int) (n int)) -> (d/Step d) !e
+    (if (p/storageplan-whole st) (d/io r 'shard-parts (list fd host (p/read-parts (+ (p/storageplan-off st) at) n)))
+      (d/io r 'shard-rows (list fd host (+ (p/storageplan-off st) (p/storageplan-col st) (* at (p/storageplan-stride st)))
+                                (p/storageplan-stride st) (p/storageplan-bytes st) n))))
+  ;; Error of a read behind the checked size.
+  (def- (vanished d) ((r (d/Rt d))) -> (d/Step d)
+    (d/fail r "ERR_IO" "safetensors file pages vanished during load (truncated?)"))
+  ;; Streams units at to total through the pinned buffers in turn. unit is the device size of one unit.
+  (def- (stage-pinned! d !e :where (d/AwqHost d !e))
+      ((r (d/Rt d)) (fd int) (st p/StoragePlan) (dst int) (at int) (total int) (step int) (unit int) (b i64)) -> (d/Step d) !e
+    (if (>= at total) (d/ok r nil)
+      (let* ((n (if (< (- total at) step) (- total at) step)) (w (wait-pin! r b)))
+        (if (not (null (d/step-err w)))
+          (d/fail-rc (d/step-rt w) "ERR_SESSION_POISONED" "staging event sync failed" (d/step-err w))
+          (let ((x (fill! (d/step-rt w) fd (nth b (d/pins-bufs (pins-of r))) st at n)))
+            (if (not (null (d/step-err x))) (vanished (d/step-rt x))
+              (step-let r2 _ (send-pin! (d/step-rt x) b (+ dst (* at unit)) (* n unit) "staged upload failed: ")
+                (stage-pinned! r2 fd st dst (+ at n) total step unit (fx- 1 b)))))))))
+  ;; Streams units through one heap buffer, which each copy releases by a drain.
+  (def- (stage-heap! d !e :where (d/AwqHost d !e))
+      ((r (d/Rt d)) (fd int) (host int) (st p/StoragePlan) (dst int) (at int) (total int) (step int) (unit int)) -> (d/Step d) !e
+    (if (>= at total) (d/ok r nil)
+      (let* ((n (if (< (- total at) step) (- total at) step)) (x (fill! r fd host st at n)))
+        (if (not (null (d/step-err x))) (vanished (d/step-rt x))
+          (step-let r1 _ (d/cu! (d/step-rt x) "staged upload failed" nil 'memcpy-h2d
+                                (list (+ dst (* at unit)) host (* n unit) (d/session-stream (d/rt-s r))))
+            (let ((y (d/sync! r1)))
+              (if (not (null (d/step-err y))) (d/fail-rc (d/step-rt y) "ERR_CUDA" "staged upload failed" (d/step-err y))
+                (stage-heap! (d/step-rt y) fd host st dst (+ at n) total step unit))))))))
+  ;; Uploads the bytes or rows of a storage plan to dst.
+  (def- (upload! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (sh p/Shard) (st p/StoragePlan) (dst int)) -> (d/Step d) !e
+    (step-let r0 _ (check-size! r sh)
+      (let* ((whole (p/storageplan-whole st)) (size (* (p/storageplan-rows st) (p/storageplan-bytes st)))
+             (step (cond (whole (if (> (+ (p/storageplan-off st) size) (p/shard-maplen sh)) 'outside (chunk-bytes)))
+                         (t (p/strided-step st (p/shard-maplen sh)))))
+             (total (if whole size (p/storageplan-rows st))) (unit (if whole 1 (p/storageplan-bytes st))))
+        (cond
+          ((eq step 'wide) (d/fail r0 "ERR_INVALID_ARG" "strided row exceeds staging chunk"))
+          ((eq step 'outside)
+           (d/fail r0 "ERR_INVALID_ARG" (if whole "tensor range outside the mapping" "strided tensor slice outside the mapping")))
+          (t (let ((r1 (pins! r0)))
+               (cond
+                 ((d/session-poison (d/rt-s r1)) (d/fail-poison r1 "staged upload"))
+                 ((not (null (d/pins-bufs (pins-of r1))))
+                  (step-let r2 _ (stage-pinned! r1 (p/shard-fd sh) st dst 0 total step unit 0) (add-bytes r2 size)))
+                 (t (step-let r2 host (d/host-stage! r1 (chunk-bytes) "staging buffer allocation failed")
+                      (let* ((x (stage-heap! r2 (p/shard-fd sh) host st dst 0 total step unit)) (r3 (d/host-unstage! (d/step-rt x) host)))
+                        (if (null (d/step-err x)) (add-bytes r3 size) (d/make-step r3 (d/step-err x) nil))))))))))))
+  ;; Whole byte range of a tensor as a storage plan of one row.
+  (def- whole-plan ((x p/Tensor) (sh p/Shard)) -> p/StoragePlan
+    (let ((n (- (p/tensor-end x) (p/tensor-begin x))))
+      (p/make-storageplan n n 0 (+ (p/shard-dataoff sh) (p/tensor-begin x)) 1 t)))
+  ;; Pipelined upload of bytes at to n: the buffer turn continues across tensors, so copies of one tensor overlap the reads
+  ;; of the next.
+  (def- (pipe-loop! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (fd int) (off int) (n int) (dst int) (at int)) -> (d/Step d) !e
+    (if (>= at n) (add-bytes r n)
+      (let* ((b (d/pins-turn (pins-of r))) (size (p/next-chunk n at)) (w (wait-pin! r b)))
+        (if (not (null (d/step-err w)))
+          (d/fail-rc (d/step-rt w) "ERR_SESSION_POISONED" "staged upload event sync failed" (d/step-err w))
+          (let ((x (d/io (d/step-rt w) 'shard-parts (list fd (nth b (d/pins-bufs (pins-of r))) (p/read-parts (+ off at) size)))))
+            (if (not (null (d/step-err x))) (d/fail (d/step-rt x) "ERR_IO" "safetensors file read failed during load")
+              (step-let r2 _ (send-pin! (d/step-rt x) b (+ dst at) size "pipelined upload failed: ")
+                (pipe-loop! (set-pins r2 (d/pins-with-turn (pins-of r2) (fx- 1 b))) fd off n dst (+ at size)))))))))
+  ;; Uploads a whole tensor through the pipeline.
+  (def- (pipe-upload! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (x p/Tensor) (sh p/Shard) (dst int)) -> (d/Step d) !e
+    (step-let r0 _ (check-size! r sh)
+      (let ((st (whole-plan x sh)))
+        (if (= (p/storageplan-bytes st) 0) (d/ok r0 nil)
+          (let ((r1 (pins! r0)))
+            (cond
+              ((d/session-poison (d/rt-s r1)) (d/fail-poison r1 "staged upload"))
+              ((null (d/pins-bufs (pins-of r1))) (upload! r1 sh st dst))
+              (t (pipe-loop! r1 (p/shard-fd sh) (p/storageplan-off st) (p/storageplan-bytes st) dst 0))))))))
+  ;; Uploads bytes that the host built, and drains when drain is set. The buffer goes back only when no copy may read it.
+  (def- (send-bytes! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (dst int) (host int) (data str) (msg str)) -> (d/Step d) !e
+    (let ((w (d/io r 'host-write (list host data))))
+      (if (not (null (d/step-err w))) (d/fail (d/step-rt w) "ERR_IO" msg)
+        (d/cu! (d/step-rt w) msg nil 'memcpy-h2d (list dst host (len data) (d/session-stream (d/rt-s r)))))))
+
+  ;; ---- GPTQ permutations ----
+
+  ;; Group indices of a device tensor: queues the copy, drains, then reads the staging buffer.
+  (def- (read-device! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (src int) (n int)) -> (d/Step d) !e
+    (step-let r1 host (d/host-stage! r n "GPTQ perm alloc")
+      (let* ((msg "GPTQ g_idx readback failed") (x (d/cu! r1 msg nil 'memcpy-d2h (list host src n (d/session-stream (d/rt-s r1)))))
+             (y (if (null (d/step-err x)) (d/sync! (d/step-rt x)) x))
+             (z (if (null (d/step-err y)) (d/io (d/step-rt y) 'host-read (list host n)) y))
+             (e (d/step-err z)) (r2 (d/host-unstage! (d/step-rt z) host)))
+        (cond ((null e) (d/ok r2 (d/step-val z))) ((integerp e) (d/fail-rc r2 "ERR_CUDA" msg e)) (t (d/make-step r2 e nil))))))
+  ;; Group indices of a checkpoint tensor.
+  (def- (read-shard! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (x p/Tensor) (sh p/Shard)) -> (d/Step d) !e
+    (step-let r1 _ (check-size! r sh)
+      (let* ((n (- (p/tensor-end x) (p/tensor-begin x)))
+             (y (d/io r1 'shard-bytes (list (p/shard-fd sh) (+ (p/shard-dataoff sh) (p/tensor-begin x)) n))))
+        (if (null (d/step-err y)) (step-let r2 _ (add-bytes (d/step-rt y) n) (d/ok r2 (d/step-val y)))
+          (d/fail (d/step-rt y) "ERR_IO" "safetensors file was truncated or unreadable during load")))))
+  ;; Reads one source: nil for none, a device address, or a checkpoint tensor with its shard.
+  (def- (read-codes! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (src any) (k int)) -> (d/Step d) !e
+    (cond ((null src) (d/ok r nil)) ((integerp src) (read-device! r src (* 4 k))) (t (read-shard! r (car src) (cdr src)))))
+  ;; One permutation (identity? . perm) for all sources. A fused batch shares it, so each later source must put every
+  ;; permuted column into the same group. A source without g_idx means the identity.
+  (def- (batch-perm! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (srcs (list any)) (k int) (acc any)) -> (d/Step d) !e
+    (if (null srcs) (d/ok r acc)
+      (step-let r1 gi (read-codes! r (car srcs) k)
+        (let ((b (cond ((not (null acc)) acc) ((null gi) (cons t (p/identity-perm (m/fx k)))) (t (p/build-perm gi)))))
+          (cond
+            ((integerp b) (d/fail r1 "ERR_INVALID_ARG" (cat "GPTQ g_idx invalid (" (str b) ")")))
+            ((or (null acc) (if (null gi) (car acc) (p/perm-groups-match? (cdr acc) gi 0))) (batch-perm! r1 (cdr srcs) k b))
+            (t (d/fail r1 "ERR_INVALID_ARG" "AWQ_LOAD_SAFETENSORS_GPTQ: inconsistent g_idx permutations")))))))
+  ;; Uploads a permutation to dst and drains, because the staging buffer is freed here.
+  (def- (send-perm! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (dst int) (perm i64-vec)) -> (d/Step d) !e
+    (step-let r1 host (d/host-stage! r (* 4 (len perm)) "GPTQ perm alloc")
+      (let* ((msg "GPTQ perm upload failed") (x (send-bytes! r1 dst host (m/i64s->le32 perm) msg))
+             (y (if (null (d/step-err x)) (d/sync! (d/step-rt x)) x)) (e (d/step-err y)) (r2 (d/host-unstage! (d/step-rt y) host)))
+        (cond ((null e) (d/ok r2 nil)) ((integerp e) (d/fail-rc r2 "ERR_CUDA" msg e)) (t (d/make-step r2 e nil))))))
+  ;; Frees the temporary permutation after its kernels are drained. A refused drain keeps it as an orphan, and a failed one
+  ;; abandons it with the poisoned session.
+  (def (release-perm! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (addr int)) -> (d/Rt d) !e
+    (if (= addr 0) r
+      (let ((r1 (d/step-rt (d/sync! r)))) (if (d/session-poison (d/rt-s r1)) r1 (d/release! r1 'dev addr)))))
+  ;; Builds, checks and publishes the permutation of a batch. Returns (kernel-address . temporary-address), where 0 is the
+  ;; identity and no temporary. An explicit output always gets the permutation, but the kernels skip an identity lookup.
+  (def (prepare-perm! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (srcs (list any)) (pout any) (k int) (temp-ok bool)) -> (d/Step d) !e
+    (if (and (null pout) (not (any-source? srcs))) (d/ok r '(0 . 0))
+      (step-let r1 b (batch-perm! r srcs k nil)
+        (cond
+          ((not (null pout))
+           (step-let r2 _ (send-perm! r1 (d/slot-addr pout) (cdr b)) (d/ok r2 (cons (if (car b) 0 (d/slot-addr pout)) 0))))
+          ((car b) (d/ok r1 '(0 . 0)))
+          ((not temp-ok) (d/fail r1 "ERR_INVALID_ARG" "AWQ_LOAD_SAFETENSORS_GPTQ: non-identity g_idx requires perm_out slot"))
+          (t (let* ((x (d/cu r1 'mem-alloc (list (m/align-alloc (* 4 k))))) (r2 (d/step-rt x)) (e (d/step-err x)))
+               (if (not (null e))
+                 (d/fail-rc r2 (if (d/session-poison (d/rt-s r2)) "ERR_SESSION_POISONED" "ERR_OOM") "GPTQ temp perm alloc failed" e)
+                 (let* ((tmp (d/step-val x)) (y (send-perm! r2 tmp (cdr b))) (r3 (d/step-rt y)))
+                   (if (null (d/step-err y)) (d/ok r3 (cons tmp tmp)) (d/make-step (d/release! r3 'dev tmp) (d/step-err y) nil))))))))))
+  ;; True when any source has a g_idx.
+  (def- any-source? ((srcs (list any))) -> bool (and (not (null srcs)) (or (not (null (car srcs))) (any-source? (cdr srcs)))))
+
+  ;; ---- repack ----
+
+  ;; Repacks weights, then scales and zeros. src is (qweight qzeros scales) and dst (packed scales zeros). job is (N K groups
+  ;; row-stride row-offset scale-code zero-bias grid-x1 grid-x2). GPTQ kernels take the permutation behind qweight and the
+  ;; zero bias behind the groups.
+  (def (repack-pair! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (gptq bool) (src (list int)) (perm int) (dst (list int)) (job (list int)))
+      -> (d/Step d) !e
+    (let* ((n (d/u32-arg (car job))) (k (d/u32-arg (nth 1 job))) (g (nth 2 job)) (total (d/u32-arg (nth 3 job))) (row (d/u32-arg (nth 4 job)))
+           (gx1 (nth 7 job)) (gx2 (nth 8 job)) (fn (if gptq 2 0)) (sizes (list n k row)) (tail (list total row))
+           (weights (cons (d/ptr-arg (car src)) (append (if gptq (list (d/ptr-arg perm)) nil) (cons (d/ptr-arg (car dst)) sizes))))
+           (scales (append (list (d/ptr-arg (nth 1 src)) (d/ptr-arg (nth 2 src)) (d/u32-arg (nth 5 job)) (d/ptr-arg (nth 1 dst))
+                                 (d/ptr-arg (nth 2 dst)) n (d/u32-arg g))
+                           (if gptq (cons (d/u32-arg (nth 6 job)) tail) tail))))
+      (if (or (< g 1) (> g (if gptq 33554431 65535)) (> gx1 2147483647) (> gx2 2147483647))
+        (d/fail r "ERR_INVALID_ARG" "AWQ repack: launch grid overflow")
+        (step-let r1 _ (kernel! r fn (list gx1 (if gptq 1 g) 1) 256 weights) (kernel! r1 (fx+ fn 1) (list gx2 1 1) 256 scales)))))
+
+  ;; ---- checkpoints ----
+
+  ;; Adds an open checkpoint under an id. entries are (name dtype rank s0 s1 shard begin end), one for each tensor.
+  (def (register-file d) ((r (d/Rt d)) (id int) (shards (list any)) (entries (list any))) -> (d/Step d)
+    (let ((f (p/build-file shards entries)) (s (d/rt-s r)))
+      (if (null f) (d/fail r "ERR_INVALID_ARG" "safetensors header does not match its shards")
+        (d/ok (d/with-session r (d/session-with-files s (put (d/session-files s) id f))) id))))
+  ;; Open checkpoint behind a wire id, or nil.
+  (def find-file ((s d/Session) (token str)) -> any
+    (let ((id (p/arg-u64 token))) (if (null id) nil (get-or (d/session-files s) id nil))))
+  ;; Shard of a tensor.
+  (def- shard-of ((f p/StFile) (x p/Tensor)) -> p/Shard (nth (p/tensor-shard x) (p/stfile-shards f)))
+  ;; First n characters of a name, as the wire messages cut it.
+  (def- cut ((s str) (n i64)) -> str (if (fx> (len s) n) (sub s 0 n) s))
+  ;; Entry gate of the loaders: no capture, a supported device and a healthy session.
+  (def (enter-load! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (verb str) (brief bool)) -> (d/Step d) !e
+    (let* ((s (d/rt-s r)) (dev (d/session-device s)))
+      (cond
+        ((d/session-capturing s)
+         (d/refuse r "ERR_CAPTURE" (cat verb (if brief " outside capture" " is not allowed during CUDA Graph capture"))))
+        ((not (and (d/device-cuda dev) (d/device-loaded dev) (not (d/device-mock dev)) (>= (d/device-arch dev) 80)))
+         (d/fail r "ERR_UNSUPPORTED" (cat verb (if brief " requires sm_80+ CUDA" " requires an sm_80+ CUDA device"))))
+        (t (d/ready! r nil verb)))))
+  ;; Tensors (qweight qzeros scales g_idx?) under a prefix.
+  (def- (find-triplet d) ((r (d/Rt d)) (f p/StFile) (prefix str) (want-gidx bool)) -> (d/Step d)
+    (let ((w (p/st-tensor f (cat prefix ".qweight"))) (z (p/st-tensor f (cat prefix ".qzeros"))) (s (p/st-tensor f (cat prefix ".scales"))))
+      (cond
+        ((fx>= (len prefix) 552) (d/fail r "ERR_INVALID_ARG" "AWQ_LOAD: tensor prefix too long"))
+        ((or (null w) (null z) (null s)) (d/fail r "ERR_NOT_FOUND" (cat "AWQ_LOAD: missing qweight/qzeros/scales for " (cut prefix 200))))
+        (t (d/ok r (list w z s (if want-gidx (p/st-tensor f (cat prefix ".g_idx")) nil)))))))
+  ;; Usage text of a loader by mode.
+  (def- usage ((mode i64)) -> str
+    (cond ((fx= mode 3) "AWQ_LOAD_SAFETENSORS_AWQ_SLICED expects fid pk so zo 128 tok1 [..tok8]")
+          ((fx= mode 1) "AWQ_LOAD_SAFETENSORS_GPTQ expects fid pk so zo perm|0 128 zbias(0|1) prefix...")
+          (t "AWQ_LOAD_SAFETENSORS_AWQ expects fid pk so zo 128 prefix...")))
+  ;; Resolves each token as (tensors window geometry), in order.
+  (def- (projections d) ((r (d/Rt d)) (mode i64) (f p/StFile) (toks (list str)) (acc (list any))) -> (d/Step d)
+    (if (null toks) (d/ok r (reverse acc))
+      (let ((tok (if (fx>= mode 2) (p/parse-projection (car toks)) (list (car toks) nil 0 0 0 0))))
+        (if (null tok) (d/fail r "ERR_INVALID_ARG" "AWQ_LOAD: invalid projection token")
+          (step-let r1 ts (find-triplet r f (car tok) (or (fx= mode 1) (fx= mode 2)))
+            (let ((g (p/plan-projection mode (car ts) (nth 1 ts) (nth 2 ts) (cdr tok))))
+              (if (null g) (d/fail r1 "ERR_INVALID_ARG" (cat "AWQ_LOAD: bad rank/dtype/shape/slice for " (cut (car tok) 160)))
+                (projections r1 mode f (cdr toks) (cons (list ts (window (cdr tok) g) g) acc)))))))))
+  ;; First row, rows, first column and columns of a projection.
+  (def- window ((win (list any)) (g (list int))) -> (list int)
+    (if (car win) (list (nth 1 win) (car g) (nth 3 win) (nth 1 g)) (list 0 (car g) 0 (nth 1 g))))
+  ;; Geometry of each projection.
+  (def- geometries ((ps (list any))) -> (list any) (if (null ps) nil (cons (nth 2 (car ps)) (geometries (cdr ps)))))
+  ;; True when each optional g_idx covers the columns of its projection.
+  (def- covered? ((ps (list any)) (whole bool)) -> bool
+    (or (null ps)
+        (let ((w (nth 1 (car ps)))) (and (p/gidx-covers? (nth 3 (car (car ps))) (nth 2 w) (nth 3 w) whole) (covered? (cdr ps) whole)))))
+  ;; Checks destinations, loads the kernels, then resolves and plans all projections. Returns (projections . batch).
+  (def- (prepare-load! d !e :where (d/CudaDriver d !e))
+      ((r (d/Rt d)) (mode i64) (f p/StFile) (toks (list str)) (group int) (bias int) (dst (list any))) -> (d/Step d) !e
+    (let ((bad (p/check-destinations dst mode group bias)))
+      (cond
+        ((eq bad 'usage) (d/fail r "ERR_INVALID_ARG" (usage mode)))
+        ((eq bad 'overlap) (d/fail r "ERR_INVALID_ARG" "AWQ_LOAD: overlapping or misaligned destination slots"))
+        (t (step-let r1 _ (ensure-module! r)
+             (step-let r2 ps (projections r1 mode f toks nil)
+               (let ((b (p/plan-batch (geometries ps) mode dst)))
+                 (cond
+                   ((eq b 'shape) (d/fail r2 "ERR_INVALID_ARG" "AWQ_LOAD: mismatched K or invalid projection dimensions"))
+                   ((eq b 'geometry) (d/fail r2 "ERR_INVALID_ARG" "AWQ_LOAD: output geometry or launch grid overflow"))
+                   ((eq b 'room) (d/fail r2 "ERR_INVALID_ARG" "AWQ_LOAD: destination buffer too small or wrong dtype"))
+                   ((not (covered? ps (fx= mode 1)))
+                    (d/fail r2 "ERR_INVALID_ARG" (if (fx= mode 1) "AWQ_LOAD_SAFETENSORS_GPTQ: bad g_idx shape/dtype" "SYMGPTQ: invalid g_idx tensor")))
+                   (t (d/ok r2 (cons ps b)))))))))))
+  ;; Claims upload scratch. A side stream joins earlier users, and a load that ends with a drain first retires staged copies
+  ;; of earlier loads, so a pending event at its end is its own.
+  (def- (begin-load! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (drains bool) (verb str)) -> (d/Step d) !e
+    (let ((side (d/side-stream? (d/rt-s r))))
+      (step-let r1 _ (if side (d/join! r verb) (d/ok r nil))
+        (if (not (or side drains)) (d/ok r1 nil)
+          (let* ((x (wait-pin! r1 0)) (y (if (null (d/step-err x)) (wait-pin! (d/step-rt x) 1) x)))
+            (if (null (d/step-err y)) (d/ok (d/step-rt y) nil)
+              (d/fail-rc (d/step-rt y) "ERR_SESSION_POISONED" (cat verb ": staged upload event sync failed") (d/step-err y))))))))
+  ;; Tail of a load: drains whatever it queued, also after an error, because upload scratch is session-wide. An error before
+  ;; the first copy or launch queues nothing. ERR_CUDA counts as queued, since a failed copy may leave no event.
+  (def- (finish-load! d !e :where (d/CudaDriver d !e)) ((x (d/Step d)) (launches int) (tensors int) (verb str)) -> (d/Step d) !e
+    (let* ((r (d/step-rt x)) (s (d/rt-s r)) (e (d/step-err x)) (good (null e))
+           (queued (or good (not (= (d/session-launches s) launches)) (not (equal (d/pins-pending (d/session-pins s)) '(nil nil)))
+                       (equal (d/rterr-code e) "ERR_CUDA")))
+           (y (if queued (d/sync! r) (d/ok r nil))) (r1 (d/step-rt y)))
+      (cond
+        ((not good) (d/make-step r1 e nil))
+        ((not (null (d/step-err y))) (d/fail-rc r1 "ERR_CUDA" (cat verb ": sync failed") (d/step-err y)))
+        (t (d/ok (add-tensors r1 tensors) "")))))
+  ;; Counts loaded tensors.
+  (def- (add-tensors d) ((r (d/Rt d)) (n int)) -> (d/Rt d)
+    (let ((s (d/rt-s r))) (d/with-session r (d/session-with-tensors s (+ (d/session-tensors s) n)))))
+  ;; Uploads the three tensors of one projection to the scratch buffers.
+  (def- (upload-triplet! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (f p/StFile) (sliced bool) (ts (list any)) (w (list int)) (dst (list int)) (kind i64))
+      -> (d/Step d) !e
+    (if (fx= kind 3) (d/ok r nil)
+      (let* ((x (car ts)) (sh (shard-of f x)))
+        (step-let r1 _ (if sliced
+                         (upload! r sh (p/storageplan-with-whole (p/plan-storage x sh kind nil (car w) (nth 1 w) (nth 2 w) (nth 3 w)) nil) (car dst))
+                         (pipe-upload! r x sh (car dst)))
+          (upload-triplet! r1 f sliced (cdr ts) w (cdr dst) (fx+ kind 1))))))
+  ;; Uploads and repacks each projection. Counts the tensors of finished ones. A sliced load counts at its end.
+  (def- (run-batch! d !e :where (d/AwqHost d !e))
+      ((r (d/Rt d)) (mode i64) (f p/StFile) (ps (list any)) (rows (list any)) (b p/BatchPlan) (src (list int)) (perm int) (dst (list int)) (bias int))
+      -> (d/Step d) !e
+    (if (null ps) (d/ok r "")
+      (let ((ts (car (car ps))) (row (car rows)))
+        (step-let r1 _ (upload-triplet! r f (fx= mode 3) ts (nth 1 (car ps)) src 0)
+          (step-let r2 _ (repack-pair! r1 (fx= mode 1) src perm dst
+                           (list (nth 3 row) (p/batchplan-k b) (p/batchplan-groups b) (p/batchplan-total b) (car row)
+                                 (p/scale-code (p/tensor-dtype (nth 2 ts))) bias (nth 1 row) (nth 2 row)))
+            (run-batch! (if (fx= mode 3) r2 (add-tensors r2 3)) mode f (cdr ps) (cdr rows) b src perm dst bias))))))
+  ;; Takes back the count of a load that poisoned the session, whose earlier tensors are lost too.
+  (def- (uncount d) ((x (d/Step d)) (tensors int)) -> (d/Step d)
+    (let ((s (d/rt-s (d/step-rt x))))
+      (if (or (null (d/step-err x)) (not (d/session-poison s))) x
+        (d/make-step (d/with-session (d/step-rt x) (d/session-with-tensors s tensors)) (d/step-err x) nil))))
+  ;; Sources of the batch permutation.
+  (def- gidx-sources ((f p/StFile) (ps (list any))) -> (list any)
+    (if (null ps) nil
+      (let ((g (nth 3 (car (car ps))))) (cons (if (null g) nil (cons g (shard-of f g))) (gidx-sources f (cdr ps))))))
+  ;; Loads 1 to 8 AWQ (mode 0), GPTQ (1) or sliced AWQ (3) projections into one packed matrix. dst is (packed scales zeros
+  ;; perm?) and toks names the projections in row order.
+  (def (load-safetensors! d !e :where (d/AwqHost d !e))
+      ((r (d/Rt d)) (mode i64) (f p/StFile) (toks (list str)) (group int) (bias int) (dst (list any))) -> (d/Step d) !e
+    (let ((verb (if (fx= mode 3) "AWQ_LOAD_SAFETENSORS_AWQ_SLICED" "AWQ_LOAD_SAFETENSORS")) (what "AWQ_LOAD_SAFETENSORS")
+          (launches (d/session-launches (d/rt-s r))) (pout (nth 3 dst)))
+      (step-let r1 pb (prepare-load! r mode f toks group bias dst)
+        (step-let r2 _ (begin-load! r1 (fx= mode 3) verb)
+          (step-let r3 qw (d/scratch! r2 "qw" (p/batchplan-qw (cdr pb)) what)
+            (step-let r4 qz (d/scratch! r3 "qz" (p/batchplan-qz (cdr pb)) what)
+              (step-let r5 sc (d/scratch! r4 "sc" (p/batchplan-sc (cdr pb)) what)
+                (step-let r6 perm (if (fx= mode 1) (prepare-perm! r5 (gidx-sources f (car pb)) pout (p/batchplan-k (cdr pb)) nil) (d/ok r5 '(0 . 0)))
+                  (let* ((x (run-batch! r6 mode f (car pb) (p/batchplan-rows (cdr pb)) (cdr pb) (list qw qz sc) (car perm)
+                                        (list (d/slot-addr (car dst)) (d/slot-addr (nth 1 dst)) (d/slot-addr (nth 2 dst))) bias))
+                         (s (d/rt-s (d/step-rt x))))
+                    (uncount (if (or (fx= mode 3) (d/side-stream? s)) (finish-load! x launches (if (fx= mode 3) (* 3 (len (car pb))) 0) verb) x)
+                             (d/session-tensors (d/rt-s r))))))))))))
+
+  ;; ---- symmetric GPTQ ----
+
+  ;; Reads the bytes of row g of a storage plan. what names the tensor in the error.
+  (def- (read-row! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (sh p/Shard) (st p/StoragePlan) (g int) (what str)) -> (d/Step d) !e
+    (let* ((off (p/row-offset st g (p/shard-maplen sh)))
+           (x (if (null off) (d/make-step r 1 nil) (d/io r 'shard-bytes (list (p/shard-fd sh) off (p/storageplan-bytes st))))))
+      (if (null (d/step-err x)) x (d/fail (d/step-rt x) "ERR_IO" (cat "SYMGPTQ: " what " read failed")))))
+  ;; First word from i on that is not eight zero points of 7, or -1. A stored 7 with the implied bias of 1 is z = 8.
+  (def- asymmetric-word ((row str) (i i64)) -> i64
+    (cond ((fx= (fx* i 4) (len row)) -1) ((fx= (m/le-u32 row i) 2004318071) (asymmetric-word row (fx+ i 1))) (t (m/le-u32 row i))))
+  ;; Eight lowercase hexadecimal digits.
+  (def- hex8 ((v i64) (n i64) (acc str)) -> str
+    (if (fx= n 0) acc (let ((c (fxand v 15))) (hex8 (fxshr v 4) (fx- n 1) (cat (sub "0123456789abcdef" c (fx+ c 1)) acc)))))
+  ;; Checks the zero points of groups g to n.
+  (def- (check-zeros! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (sh p/Shard) (st p/StoragePlan) (g int)) -> (d/Step d) !e
+    (if (= g (p/storageplan-rows st)) (d/ok r nil)
+      (step-let r1 row (read-row! r sh st g "qzeros")
+        (let ((w (asymmetric-word row 0)))
+          (if (fx< w 0) (check-zeros! r1 sh st (+ g 1))
+            (d/fail r1 "ERR_INVALID_ARG" (cat "SYMGPTQ: non-symmetric qzeros 0x" (hex8 w 8 "") " (expected 0x77777777)")))))))
+  ;; True when codes i on are the groups of columns c0 + i.
+  (def- identity-codes? ((gi str) (c0 int) (i i64)) -> bool
+    (or (fx= (fx* i 4) (len gi)) (and (= (m/le-u32 gi i) (/ (+ c0 i) 128)) (identity-codes? gi c0 (fx+ i 1)))))
+  ;; Checks that an optional g_idx is the identity on the slice.
+  (def- (check-gidx! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (f p/StFile) (x any) (c0 int) (nc int)) -> (d/Step d) !e
+    (if (null x) (d/ok r nil)
+      (let ((sh (shard-of f x)))
+        (step-let r1 _ (check-size! r sh)
+          (if (not (p/gidx-covers? x c0 nc nil)) (d/fail r1 "ERR_INVALID_ARG" "SYMGPTQ: invalid g_idx tensor")
+            (step-let r2 gi (read-row! r1 sh (p/make-storageplan 0 (* 4 nc) (* 4 c0) (+ (p/shard-dataoff sh) (p/tensor-begin x)) 1 nil) 0 "g_idx")
+              (if (identity-codes? gi c0 0) (d/ok r2 nil)
+                (d/fail r2 "ERR_INVALID_ARG" "SYMGPTQ: desc_act / non-identity g_idx not supported"))))))))
+  ;; True when scales i on are finite.
+  (def- finite-row? ((row str) (dt int) (i i64)) -> bool
+    (if (= dt 0) (or (fx= (fx* i 4) (len row)) (and (fx< (fxand (m/le-u32 row i) 2147483647) 2139095040) (finite-row? row dt (fx+ i 1))))
+      (or (fx= (fx* i 2) (len row))
+          (and (if (= dt 7) (fx< (fxand (m/le-u16 row i) 32767) 31744) (fx< (fxand (m/le-u16 row i) 32767) 32640)) (finite-row? row dt (fx+ i 1))))))
+  ;; Reads the scale rows of groups g on, last group first in the result.
+  (def- (read-scales! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (sh p/Shard) (st p/StoragePlan) (dt int) (g int) (acc (list any))) -> (d/Step d) !e
+    (if (= g (p/storageplan-rows st)) (d/ok r (reverse acc))
+      (step-let r1 row (read-row! r sh st g "scales")
+        (if (finite-row? row dt 0) (read-scales! r1 sh st dt (+ g 1) (cons row acc))
+          (d/fail r1 "ERR_INVALID_ARG" "SYMGPTQ: non-finite scale")))))
+  ;; Validates one symmetric projection on the host, uploads its weights and repacks them at packed row row. Zero points come
+  ;; first, then g_idx, then scales. Returns the scales as f32 bytes in [rows, groups] order.
+  (def- (symmetric! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (f p/StFile) (ts (list any)) (w (list int)) (packed int) (row int)) -> (d/Step d) !e
+    (let* ((r0 (car w)) (nr (nth 1 w)) (c0 (nth 2 w)) (nc (nth 3 w)) (qw (car ts)) (qz (nth 1 ts)) (sc (nth 2 ts)) (dt (p/tensor-dtype sc))
+           (shw (shard-of f qw)) (shz (shard-of f qz)) (shs (shard-of f sc)) (st (p/plan-storage qw shw 0 t r0 nr c0 nc)) (g (/ nc 128)))
+      (step-let r1 _ (check-size! r shz)
+        (step-let r2 _ (check-zeros! r1 shz (p/plan-storage qz shz 1 t r0 nr c0 nc) 0)
+          (step-let r3 _ (check-gidx! r2 f (nth 3 ts) c0 nc)
+            (step-let r4 _ (check-size! r3 shs)
+              (step-let r5 rows (read-scales! r4 shs (p/plan-storage sc shs 2 t r0 nr c0 nc) dt 0 nil)
+                (if (not (p/slice-grid? nr nc)) (d/fail r5 "ERR_INVALID_ARG" "SYMGPTQ: qweight slice size/grid overflow")
+                  (step-let r6 buf (d/scratch! r5 "qw" (* (p/storageplan-rows st) (p/storageplan-bytes st)) "SYMGPTQ")
+                    (step-let r7 _ (upload! r6 shw st buf)
+                      (step-let r8 _ (kernel! r7 2 (list (m/ceil-div (* (/ nr 8) g) 8) 1 1) 256
+                                       (list (d/ptr-arg buf) (d/ptr-arg 0) (d/ptr-arg packed) (d/u32-arg nr) (d/u32-arg nc) (d/u32-arg row)))
+                        (d/ok r8 (m/transpose-scales rows (m/fx dt) (m/fx nr))))))))))))))
+  ;; Runs each projection of a batch and returns the scale parts in row order.
+  (def- (symmetric-batch! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (f p/StFile) (ps (list any)) (rows (list any)) (packed int) (acc (list str))) -> (d/Step d) !e
+    (if (null ps) (d/ok r (reverse acc))
+      (step-let r1 part (symmetric! r f (car (car ps)) (nth 1 (car ps)) packed (car (car rows)))
+        (symmetric-batch! r1 f (cdr ps) (cdr rows) packed (cons part acc)))))
+  ;; AWQ_LOAD_SYMGPTQ_W4: 1 to 8 sliced symmetric GPTQ projections into packed weights and [rows, groups] f32 scales.
+  (def (load-symmetric! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (f p/StFile) (toks (list str)) (dst (list any))) -> (d/Step d) !e
+    (let ((verb "AWQ_LOAD_SYMGPTQ_W4") (launches (d/session-launches (d/rt-s r))))
+      (step-let r1 pb (prepare-load! r 2 f toks 128 0 dst)
+        (step-let r2 _ (begin-load! r1 t verb)
+          (step-let r3 host (d/host-stage! r2 (p/batchplan-scbytes (cdr pb)) (cat verb ": host scale buffer OOM"))
+            (let* ((x (symmetric-batch! r3 f (car pb) (p/batchplan-rows (cdr pb)) (d/slot-addr (car dst)) nil))
+                   (y (if (null (d/step-err x))
+                        (send-bytes! (d/step-rt x) (d/slot-addr (nth 1 dst)) host (string-join (d/step-val x) "") (cat verb ": scale upload failed")) x))
+                   (z (finish-load! y launches (* 3 (len (car pb))) verb)))
+              (d/make-step (d/host-unstage! (d/step-rt z) host) (d/step-err z) (d/step-val z))))))))
+
+  ;; Projections which to 2 of expert x. acc is (gate/up scale parts . down scale parts), last first.
+  (def- (expert! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (f p/StFile) (p (list int)) (pl p/MoePlan) (dst (list any)) (x int) (which i64) (acc any)) -> (d/Step d) !e
+    (if (fx= which 3) (d/ok r acc)
+      (let* ((j (p/moe-projection p pl x which)) (down (nth 10 j)) (packed (+ (d/slot-addr (nth (if down 2 0) dst)) (nth 8 j))))
+        (step-let r1 ts (find-triplet r f (car j) t)
+          (if (not (equal (p/plan-projection 2 (car ts) (nth 1 ts) (nth 2 ts) '(nil 0 0 0 0)) (list (nth 1 j) (nth 2 j) 0 0 0)))
+            (d/fail r1 "ERR_INVALID_ARG" (cat "SYMGPTQ: bad rank/dtype/shape for " (cut (car j) 200)))
+            (step-let r2 part (symmetric! r1 f ts (list (nth 3 j) (nth 4 j) (nth 5 j) (nth 6 j)) packed (nth 9 j))
+              (expert! r2 f p pl dst x (fx+ which 1) (if down (cons (car acc) (cons part (cdr acc))) (cons (cons part (car acc)) (cdr acc))))))))))
+  ;; Experts x to n.
+  (def- (experts! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (f p/StFile) (p (list int)) (pl p/MoePlan) (dst (list any)) (x int) (acc any)) -> (d/Step d) !e
+    (if (= x (nth 1 p)) (d/ok r acc)
+      (step-let r1 acc1 (expert! r f p pl dst x 0 acc) (experts! r1 f p pl dst (+ x 1) acc1))))
+  ;; AWQ_LOAD_SYMGPTQ_MOE_W4: all experts of one Qwen3-MoE layer. p is (layer E e0 I i0 I-full D) and dst (gate/up packed,
+  ;; gate/up scales, down packed, down scales).
+  (def (load-experts! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (f p/StFile) (p (list int)) (dst (list any))) -> (d/Step d) !e
+    (let* ((verb "AWQ_LOAD_SYMGPTQ_MOE_W4") (launches (d/session-launches (d/rt-s r))) (pl (p/plan-moe dst p))
+           (oom (cat verb ": host scale buffer OOM")) (bad (cat verb ": scale upload failed")))
+      (if (or (null pl) (eq pl 'grid))
+        (d/fail r "ERR_INVALID_ARG" (if (null pl) (cat verb ": geometry/buffer/alignment mismatch") "SYMGPTQ: qweight slice size/grid overflow"))
+        (step-let r1 _ (ensure-module! r)
+          (step-let r2 _ (begin-load! r1 t verb)
+            (step-let r3 hg (d/host-stage! r2 (p/moeplan-gbytes pl) oom)
+              (let ((hx (d/host-stage! r3 (p/moeplan-dbytes pl) oom)))
+                (if (not (null (d/step-err hx))) (d/make-step (d/host-unstage! (d/step-rt hx) hg) (d/step-err hx) nil)
+                  (let* ((hd (d/step-val hx)) (x (experts! (d/step-rt hx) f p pl dst 0 '(nil)))
+                         (y (step-let r4 acc x
+                              (step-let r5 _ (send-bytes! r4 (d/slot-addr (nth 1 dst)) hg (string-join (reverse (car acc)) "") bad)
+                                (send-bytes! r5 (d/slot-addr (nth 3 dst)) hd (string-join (reverse (cdr acc)) "") bad))))
+                         (z (finish-load! y launches (* 9 (nth 1 p)) verb))
+                         (r6 (d/host-unstage! (d/host-unstage! (d/step-rt z) hg) hd)))
+                    (d/make-step r6 (d/step-err z) (d/step-val z))))))))))))

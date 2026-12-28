@@ -1,0 +1,220 @@
+;;; ext/ml/rt_aln/cuda_awq_gptq/cuda_awq_math.aln -- Exact arithmetic of the Pure-Alien AWQ/GPTQ CUDA runtime core, which
+;;; is ready for Phase-3 router and native driver wiring: addresses, wire bytes, half floats and the 4-bit layouts.
+;;;
+;;; The layout functions compute on the host what each AWQ kernel computes on the device, so a mock device and a
+;;; certification run can check a launch by its result. Formats, with g = 128 columns in a group and G = K / 128:
+;;;   AWQ   qweight u32 [K, N/8], nibbles of rows 0 2 4 6 1 3 5 7, qzeros [G, N/8] in the same order, scales [G, N].
+;;;   GPTQ  qweight u32 [K/8, N], nibbles of columns 0..7, qzeros [G, N/8] of rows 0..7 plus an optional bias of 1,
+;;;         scales [G, N], and an optional g_idx [K] that names the group of each column.
+;;;   W4T   packed u32 [N/8, G, 32, 4]: lane 4 * (row mod 8) + c and word j hold columns 32 j + 8 p + 2 c (low half) and
+;;;         the next one (high half) for p = 0..3. A weight is (q - z) * s.
+
+(module cuda_awq_math
+  (export fx u64-max u64-addr range-ok? ov? align-alloc le-bytes le-u32 le-u16 f16->f32-bits f32->bf16-bits ceil-div
+          i64s->le32 awq-shift packed-words transpose-scales repack-weights repack-scales repack-zeros dequant-w4
+          permute-rows group-sums gemm-w4)
+
+  ;; Largest unsigned 64-bit value.
+  (def u64-max () -> int 18446744073709551615)
+  ;; Unsigned form of an address that may arrive as a negative i64. Anything that is not a 64-bit integer is 0.
+  (def u64-addr ((v any)) -> int
+    (cond
+      ((not (integerp v)) 0)
+      ((and (< v 0) (>= v -9223372036854775808)) (+ v 18446744073709551616))
+      ((or (< v 0) (> v (u64-max))) 0)
+      (t v)))
+  ;; True when nbytes from addr on lie inside the 64-bit address space. The end may be 2^64 itself.
+  (def range-ok? ((addr int) (nbytes int)) -> bool
+    (and (> addr 0) (<= addr (u64-max)) (>= nbytes 0) (<= (+ addr nbytes) 18446744073709551616)))
+  ;; True when two byte ranges intersect. An empty range meets nothing.
+  (def ov? ((a int) (an int) (b int) (bn int)) -> bool
+    (and (> an 0) (> bn 0) (< a (+ b bn)) (< b (+ a an))))
+  ;; Smallest power of two from p on that is at least n.
+  (def- pow2-from ((p int) (n int)) -> int (if (>= p n) p (pow2-from (* p 2) n)))
+  ;; Size class of a device allocation: 256 bytes, powers of two up to 1 MiB, then multiples of 256.
+  (def align-alloc ((n int)) -> int
+    (cond ((< n 256) 256) ((<= n 1048576) (pow2-from 256 n)) (t (* 256 (/ (+ n 255) 256)))))
+  ;; Ceiling division of n >= 0 by d > 0.
+  (def ceil-div ((n int) (d int)) -> int (/ (+ n (- d 1)) d))
+
+  ;; ---- bytes ----
+
+  ;; A nonnegative integer that the caller has bounded below 2^60.
+  (def fx ((v any)) -> i64 (if (fixnump v) v (error "cuda_awq_math: integer out of range")))
+  ;; v as width little-endian bytes, or nil when v is not an unsigned integer of that width.
+  (def le-bytes ((v any) (width i64)) -> any
+    (if (and (integerp v) (>= v 0) (< v (if (fx= width 8) 18446744073709551616 4294967296)))
+      (if (fx= width 8)
+        (strbuf-to-str (push32! (push32! (strbuf-new 8) (fx (u64-and v 4294967295))) (fx (u64-shr v 32))))
+        (strbuf-to-str (push32! (strbuf-new 8) (fx v))))
+      nil))
+  ;; Little-endian u16 element i of a byte string.
+  (def le-u16 ((s str) (i i64)) -> i64
+    (let ((o (fx* i 2))) (fx+ (byte s o) (fx* 256 (byte s (fx+ o 1))))))
+  ;; Little-endian u32 element i of a byte string.
+  (def le-u32 ((s str) (i i64)) -> i64
+    (let ((o (fx* i 2))) (fx+ (le-u16 s o) (fx* 65536 (le-u16 s (fx+ o 1))))))
+  ;; Appends elements i to n of v.
+  (def- push-words! ((b !strbuf) (v i64-vec) (i i64) (n i64)) -> !strbuf
+    (if (fx= i n) b (push-words! (push32! b (i64-vec-ref v i)) v (fx+ i 1) n)))
+  ;; Appends one unsigned 32-bit word.
+  (def- push32! ((b !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte! (strbuf-push-byte! b (fxand v 255)) (fxand (fxshr v 8) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 24) 255)))
+  ;; Appends one unsigned 16-bit word.
+  (def- push16! ((b !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-byte! b (fxand v 255)) (fxand (fxshr v 8) 255)))
+  ;; Unsigned 32-bit words as little-endian bytes.
+  (def i64s->le32 ((v i64-vec)) -> str
+    (strbuf-to-str (push-words! (strbuf-new (fx+ 16 (fx* 4 (len v)))) v 0 (len v))))
+
+  ;; ---- floats ----
+
+  ;; binary32 bits of binary16 bits, exact for every input. A NaN keeps its payload.
+  (def f16->f32-bits ((h i64)) -> i64
+    (let ((s (fx* 65536 (fxand h 32768))) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+      (cond
+        ((and (fx= e 0) (fx= m 0)) s)
+        ((fx= e 0) (subnormal-bits s 113 m))
+        ((fx= e 31) (fx+ s (fx+ 2139095040 (fx* m 8192))))
+        (t (fx+ s (fx+ (fx* (fx+ e 112) 8388608) (fx* m 8192)))))))
+  ;; Normalizes the mantissa of a binary16 subnormal.
+  (def- subnormal-bits ((s i64) (e i64) (m i64)) -> i64
+    (if (fx= (fxand m 1024) 0) (subnormal-bits s (fx- e 1) (fx* m 2))
+      (fx+ s (fx+ (fx* e 8388608) (fx* (fxand m 1023) 8192)))))
+  ;; binary32 bits of bf16 bits.
+  (def- bf16->f32-bits ((h i64)) -> i64 (fx* 65536 (fxand h 65535)))
+  ;; bf16 bits of binary32 bits, rounded to nearest even. A NaN becomes 0x7fff, as cvt.rn.bf16.f32 returns it.
+  (def f32->bf16-bits ((b i64)) -> i64
+    (if (fx> (fxand b 2147483647) 2139095040) 32767
+      (fxshr (fx+ b (fx+ 32767 (fxand (fxshr b 16) 1))) 16)))
+  ;; An f64 rounded to binary32.
+  (def- f32r ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+  ;; Element i of an f32 (dt 0), f16 (7) or bf16 (8) array.
+  (def- load-f ((s str) (dt i64) (i i64)) -> f64
+    (f32-bits->f64
+      (cond ((fx= dt 0) (le-u32 s i)) ((fx= dt 7) (f16->f32-bits (le-u16 s i))) (t (bf16->f32-bits (le-u16 s i))))))
+  ;; Appends v as f32 or bf16.
+  (def- push-f! ((b !strbuf) (f32p bool) (v f64)) -> !strbuf
+    (let ((w (f64->f32-bits v))) (if f32p (push32! b w) (push16! b (f32->bf16-bits w)))))
+
+  ;; ---- 4-bit layouts ----
+
+  ;; Bit position of row n in an AWQ word: rows 0 2 4 6 take the even nibbles of the low and high halves in turn.
+  (def awq-shift ((n i64)) -> i64
+    (fxor (fx* 16 (fxand n 1)) (fx* 4 (fxshr (fxand n 7) 1))))
+  ;; Words of a packed [n, k] matrix. Rows round up to the 16 of one tensor-core tile pair.
+  (def packed-words ((n int) (k int)) -> int (* 16 (/ (+ n 15) 16) (/ k 8)))
+  ;; Nibble of row n and column k in a checkpoint array of rows words. gptq selects the GPTQ order.
+  (def- source-nibble ((gptq bool) (qw str) (rows i64) (n i64) (k i64)) -> i64
+    (if gptq
+      (fxand (fxshr (le-u32 qw (fx+ (fx* (fxshr k 3) rows) n)) (fx* 4 (fxand k 7))) 15)
+      (fxand (fxshr (le-u32 qw (fx+ (fx* k (fxshr rows 3)) (fxshr n 3))) (awq-shift n)) 15)))
+  ;; Nibble of row n and permuted column k in a packed array with groups groups.
+  (def- packed-nibble ((pk str) (groups i64) (n i64) (k i64)) -> i64
+    (let* ((kk (fxand k 127)) (lane (fx+ (fx* 4 (fxand n 7)) (fxshr (fxand kk 7) 1)))
+           (cell (fx+ (fx* 32 (fx+ (fx* (fxshr n 3) groups) (fxshr k 7))) lane)))
+      (fxand (fxshr (le-u32 pk (fx+ (fx* 4 cell) (fxshr kk 5)))
+                    (fx+ (fx* 16 (fxand kk 1)) (fx* 4 (fxshr (fxand kk 31) 3)))) 15)))
+  ;; Column that permuted column k reads. An empty permutation is the identity.
+  (def- column ((perm str) (k i64)) -> i64 (if (fx= (len perm) 0) k (le-u32 perm k)))
+  ;; One packed word: p counts the four column pairs from k0 on.
+  (def- pack-word ((gptq bool) (qw str) (perm str) (rows i64) (n i64) (k0 i64) (p i64) (acc i64)) -> i64
+    (if (fx= p 4) acc
+      (let* ((k (fx+ k0 (fx* 8 p)))
+             (lo (source-nibble gptq qw rows n (column perm k))) (hi (source-nibble gptq qw rows n (column perm (fx+ k 1)))))
+        (pack-word gptq qw perm rows n k0 (fx+ p 1)
+                   (fxor acc (fxor (fxshl lo (fx* 4 p)) (fxshl hi (fx+ 16 (fx* 4 p)))))))))
+  ;; Packed words i to total in device order.
+  (def- pack-loop! ((b !strbuf) (gptq bool) (qw str) (perm str) (rows i64) (groups i64) (i i64) (total i64)) -> !strbuf
+    (if (fx= i total) b
+      (let* ((j (fxand i 3)) (lane (fxand (fxshr i 2) 31)) (tg (fxshr i 7)) (tile (/ tg groups)) (g (fx- tg (fx* tile groups)))
+             (n (fx+ (fx* 8 tile) (fxshr lane 2))) (k0 (fx+ (fx* 128 g) (fx+ (fx* 32 j) (fx* 2 (fxand lane 3))))))
+        (pack-loop! (push32! b (pack-word gptq qw perm rows n k0 0 0)) gptq qw perm rows groups (fx+ i 1) total))))
+  ;; Packed bytes of rows by k weights, what awq_repack_qweight and gptq_repack_qweight write from the row offset on.
+  (def repack-weights ((gptq bool) (qw str) (perm str) (rows i64) (k i64)) -> str
+    (let ((total (fx* rows (fxshr k 3))))
+      (strbuf-to-str (pack-loop! (strbuf-new (fx+ 16 (fx* 4 total))) gptq qw perm rows (fxshr k 7) 0 total))))
+  ;; Scales i to n as f32. dt is the element dtype.
+  (def- scales-loop! ((b !strbuf) (sc str) (dt i64) (i i64) (n i64)) -> !strbuf
+    (if (fx= i n) b (scales-loop! (push-f! b t (load-f sc dt i)) sc dt (fx+ i 1) n)))
+  ;; First n scales from element i on, as f32 bytes.
+  (def repack-scales ((sc str) (dt i64) (i i64) (n i64)) -> str
+    (strbuf-to-str (scales-loop! (strbuf-new (fx+ 16 (fx* 4 n))) sc dt i (fx+ i n))))
+  ;; Appends scale i of each group row.
+  (def- column-loop! ((b !strbuf) (rows (list str)) (dt i64) (i i64)) -> !strbuf
+    (if (null rows) b (column-loop! (push-f! b t (load-f (car rows) dt i)) (cdr rows) dt i)))
+  ;; Scales i to n of all groups.
+  (def- transpose-loop! ((b !strbuf) (rows (list str)) (dt i64) (i i64) (n i64)) -> !strbuf
+    (if (fx= i n) b (transpose-loop! (column-loop! b rows dt i) rows dt (fx+ i 1) n)))
+  ;; f32 bytes [n, groups] from one row of n scales for each group.
+  (def transpose-scales ((rows (list str)) (dt i64) (n i64)) -> str
+    (strbuf-to-str (transpose-loop! (strbuf-new (fx+ 16 (fx* 4 (fx* n (len rows))))) rows dt 0 n)))
+  ;; Zero points of rows n to rows in group g.
+  (def- zeros-loop! ((b !strbuf) (gptq bool) (qz str) (rows i64) (g i64) (n i64) (bias i64)) -> !strbuf
+    (if (fx= n rows) b
+      (let* ((w (le-u32 qz (fx+ (fx* g (fxshr rows 3)) (fxshr n 3))))
+             (z (fxand (fxshr w (if gptq (fx* 4 (fxand n 7)) (awq-shift n))) 15)))
+        (zeros-loop! (strbuf-push-byte! b (if gptq (fx+ z bias) z)) gptq qz rows g (fx+ n 1) bias))))
+  ;; Zero points of group g as bytes, one for each row.
+  (def repack-zeros ((gptq bool) (qz str) (rows i64) (g i64) (bias i64)) -> str
+    (strbuf-to-str (zeros-loop! (strbuf-new (fx+ rows 16)) gptq qz rows g 0 bias)))
+
+  ;; ---- products ----
+
+  ;; Weight of row n and permuted column k.
+  (def- weight ((pk str) (sc str) (zr str) (rows i64) (groups i64) (n i64) (k i64)) -> f64
+    (let ((sz (fx+ (fx* (fxshr k 7) rows) n)))
+      (f64* (f64 (fx- (packed-nibble pk groups n k) (byte zr sz))) (f32-bits->f64 (le-u32 sc sz)))))
+  ;; Writes the weights of row n into v by their original column.
+  (def- weight-row ((v !f64-vec) (pk str) (sc str) (zr str) (perm str) (rows i64) (kdim i64) (n i64) (k i64)) -> !f64-vec
+    (if (fx= k kdim) v
+      (weight-row (put v (column perm k) (weight pk sc zr rows (fxshr kdim 7) n k)) pk sc zr perm rows kdim n (fx+ k 1))))
+  ;; Appends v from i on.
+  (def- push-row! ((b !strbuf) (v f64-vec) (f32p bool) (i i64)) -> !strbuf
+    (if (fx= i (len v)) b (push-row! (push-f! b f32p (f64-vec-ref v i)) v f32p (fx+ i 1))))
+  ;; Rows n to rows of the dequantized matrix.
+  (def- dequant-loop! ((b !strbuf) (pk str) (sc str) (zr str) (perm str) (rows i64) (kdim i64) (f32p bool) (n i64)) -> !strbuf
+    (if (fx= n rows) b
+      (dequant-loop! (push-row! b (weight-row (f64-vec-make kdim 0.0) pk sc zr perm rows kdim n 0) f32p 0)
+                     pk sc zr perm rows kdim f32p (fx+ n 1))))
+  ;; Dequantized [rows, kdim] weights in original column order, what awq_w4_dequant writes.
+  (def dequant-w4 ((pk str) (sc str) (zr str) (perm str) (rows i64) (kdim i64) (f32p bool)) -> str
+    (strbuf-to-str (dequant-loop! (strbuf-new (fx+ 16 (fx* 4 (fx* rows kdim)))) pk sc zr perm rows kdim f32p 0)))
+  ;; Elements i to n of the permuted activations.
+  (def- permute-loop! ((b !strbuf) (x str) (perm str) (kdim i64) (width i64) (i i64) (n i64)) -> !strbuf
+    (if (fx= i n) b
+      (let* ((m (/ i kdim)) (s (fx* width (fx+ (fx* m kdim) (le-u32 perm (fx- i (fx* m kdim)))))))
+        (permute-loop! (strbuf-push-str! b (sub x s (fx+ s width))) x perm kdim width (fx+ i 1) n))))
+  ;; Activations [m, kdim] with permuted columns, what awq_permute_x writes. width is the element size.
+  (def permute-rows ((x str) (perm str) (m i64) (kdim i64) (width i64)) -> str
+    (strbuf-to-str (permute-loop! (strbuf-new (fx+ 16 (len x))) x perm kdim width 0 (fx* m kdim))))
+  ;; Sum of the activations i to n.
+  (def- sum-x ((x str) (dt i64) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc (sum-x x dt (fx+ i 1) n (f64+ acc (load-f x dt i)))))
+  ;; Group sums i to n in [G, M] order.
+  (def- gsum-loop! ((b !strbuf) (x str) (m i64) (kdim i64) (i i64) (n i64)) -> !strbuf
+    (if (fx= i n) b
+      (let* ((g (/ i m)) (from (fx+ (fx* (fx- i (fx* g m)) kdim) (fx* 128 g))))
+        (gsum-loop! (push-f! b t (sum-x x 8 from (fx+ from 128) 0.0)) x m kdim (fx+ i 1) n))))
+  ;; Sum of each group of 128 bf16 activations, what awq_x_gsum_bf16 writes.
+  (def group-sums ((x str) (m i64) (kdim i64)) -> str
+    (let ((n (fx* m (fxshr kdim 7)))) (strbuf-to-str (gsum-loop! (strbuf-new (fx+ 16 (fx* 4 n))) x m kdim 0 n))))
+  ;; Dot product of activation row mi with weight row n.
+  (def- dot ((x str) (dt i64) (pk str) (sc str) (zr str) (rows i64) (kdim i64) (mi i64) (n i64) (k i64) (acc f64)) -> f64
+    (if (fx= k kdim) acc
+      (dot x dt pk sc zr rows kdim mi n (fx+ k 1)
+           (f64+ acc (f64* (load-f x dt (fx+ (fx* mi kdim) k)) (weight pk sc zr rows (fxshr kdim 7) n k))))))
+  ;; Outputs i to total. The residual is bf16 and an empty string means that there is none.
+  (def- gemm-loop! ((b !strbuf) (x str) (dt i64) (pk str) (sc str) (zr str) (res str) (rows i64) (kdim i64) (f32p bool)
+                    (i i64) (total i64)) -> !strbuf
+    (if (fx= i total) b
+      (let* ((mi (/ i rows)) (v (f32r (dot x dt pk sc zr rows kdim mi (fx- i (fx* mi rows)) 0 0.0))))
+        (gemm-loop! (push-f! b f32p (if (fx= (len res) 0) v (f64+ v (load-f res 8 i))))
+                    x dt pk sc zr res rows kdim f32p (fx+ i 1) total))))
+  ;; out[m, rows] = x W^T + residual, what the GEMV and GEMM kernels write. It is exact whenever the partial sums fit f32.
+  (def gemm-w4 ((x str) (dt i64) (pk str) (sc str) (zr str) (res str) (m i64) (rows i64) (kdim i64) (f32p bool)) -> str
+    (let ((n (fx* m rows))) (strbuf-to-str (gemm-loop! (strbuf-new (fx+ 16 (fx* 4 n))) x dt pk sc zr res rows kdim f32p 0 n)))))

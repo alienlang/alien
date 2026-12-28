@@ -1,0 +1,237 @@
+;;; ext/ml/rt_aln/cuda_awq_gptq/cuda_awq_gptq.aln -- Verbs of the Pure-Alien AWQ/GPTQ CUDA runtime core, which is ready for
+;;; Phase-3 router and native driver wiring. dispatch! takes a verb with its wire tokens and runs it on a session.
+;;;
+;;; It replaces rt_cuda_awq_try_dispatch of ext/ml/rt_cuda_awq_gptq.h and keeps its verbs, replies, error codes and messages.
+;;; It differs from the C code only in these places:
+;;;   - A fatal CUDA status poisons the session at once, whichever call returned it. A poisoned session makes no further
+;;;     driver call, not even a drain, refuses every verb, and never reports success.
+;;;   - After a refusal (status 900) the verb makes no further call. The C code went on to drain and free.
+;;;   - A buffer that the driver fails to free stays with the session and is tried again. The C code forgot it.
+;;;   - A launch grid that CUDA cannot represent is an argument error instead of a truncated grid.
+;;;   - A range may end at 2^64 itself, which the C arithmetic could not express.
+;;;   - The epsilon of the KV writer is a decimal number. strtod also took hexadecimal floats.
+;;;   - The device pool, communication streams and asynchronous plans belong to the router, so a join covers the streams that
+;;;     the session lists. The Llama-3 semaphore flag that the C code saved and restored has no reader and is gone.
+
+(module cuda_awq_gptq
+  (import cuda_awq_math :as m)
+  (import cuda_awq_plan :as p)
+  (import cuda_awq_driver :as d)
+  (import cuda_awq_driver :only (step-let))
+  (import cuda_awq_load :as l)
+  (export dispatch!)
+
+  ;; ---- operands ----
+
+  ;; Wire tensor token: the tensor, nil for an allowed 0, or 'bad.
+  (def- slot-arg ((s d/Session) (tok str) (optional bool)) -> any
+    (let ((h (p/arg-u64 tok)))
+      (cond ((null h) 'bad) ((= h 0) (if optional nil 'bad)) (t (let ((x (d/find-slot s h))) (if (null x) 'bad x))))))
+  ;; Tensors of the first n tokens, or nil. Bit i of optional allows 0 for tensor i.
+  (def- slot-args ((s d/Session) (toks (list str)) (n i64) (optional i64) (acc (list any))) -> any
+    (if (fx= n 0) (reverse acc)
+      (let ((x (slot-arg s (car toks) (fx= (fxand optional 1) 1))))
+        (if (eq x 'bad) nil (slot-args s (cdr toks) (fx- n 1) (fxshr optional 1) (cons x acc))))))
+  ;; Tokens behind the first n.
+  (def- after ((xs (list str)) (n i64)) -> (list str) (if (fx= n 0) xs (after (cdr xs) (fx- n 1))))
+  ;; Pointer argument of an optional tensor.
+  (def- slot-ptr ((x any)) -> any (d/ptr-arg (if (null x) 0 (d/slot-addr x))))
+  ;; Pointer arguments of tensors.
+  (def- slot-ptrs ((xs (list any))) -> (list any) (if (null xs) nil (cons (slot-ptr (car xs)) (slot-ptrs (cdr xs)))))
+  ;; Four-byte arguments of integers.
+  (def- u32-args ((xs (list int))) -> (list any) (if (null xs) nil (cons (d/u32-arg (car xs)) (u32-args (cdr xs)))))
+  ;; ERR_INVALID_ARG.
+  (def- (invalid d) ((r (d/Rt d)) (msg str)) -> (d/Step d) (d/fail r "ERR_INVALID_ARG" msg))
+
+  ;; ---- plan and repack ----
+
+  ;; AWQ_PLAN M N K: splits, workspace elements, semaphores and group sums that a GEMM of this shape needs.
+  (def- (run-plan d) ((r (d/Rt d)) (toks (list str))) -> (d/Step d)
+    (let* ((v (p/ints-of toks 3)) (policy (if (null v) -1 (p/split-policy (car v) (nth 1 v) (nth 2 v) 0))))
+      (if (= policy -1) (invalid r "AWQ_PLAN expects M>=1 N(%8) K(%128)")
+        (let* ((m (car v)) (n (nth 1 v)) (k (nth 2 v))
+               (sp (if (= policy 1) 1 (p/default-splits m n k (d/device-sms (d/session-device (d/rt-s r)))))) (z (p/plan-sizes m n k sp)))
+          (if (null z) (invalid r "AWQ_PLAN workspace overflow")
+            (d/ok r (cat (str sp) " " (str (car z)) " " (str (nth 1 z)) " " (str (nth 2 z)))))))))
+  ;; Launches of a validated repack. The temporary permutation goes back only behind a drain of its kernels.
+  (def- (repack-planned! d !e :where (d/AwqHost d !e))
+      ((r (d/Rt d)) (gptq bool) (verb str) (ins (list any)) (outs (list any)) (v (list int)) (pl p/RepackPlan)) -> (d/Step d) !e
+    (step-let r1 _ (l/ensure-module! r)
+      (let ((gi (nth 3 ins)))
+        (step-let r2 perm (if gptq (l/prepare-perm! r1 (list (if (null gi) nil (d/slot-addr gi))) (nth 3 outs) (nth 1 v) t) (d/ok r1 '(0 . 0)))
+          (let* ((x (l/repack-pair! r2 gptq (list (d/slot-addr (car ins)) (d/slot-addr (nth 1 ins)) (d/slot-addr (nth 2 ins))) (car perm)
+                      (list (d/slot-addr (car outs)) (d/slot-addr (nth 1 outs)) (d/slot-addr (nth 2 outs)))
+                      (list (car v) (nth 1 v) (p/repackplan-groups pl) (p/repackplan-total pl) (nth 4 v) (p/repackplan-sdt pl) (nth 3 v)
+                            (p/repackplan-gx1 pl) (p/repackplan-gx2 pl))))
+                 (r3 (l/release-perm! (d/step-rt x) (cdr perm))))
+            (cond
+              ((not (null (d/step-err x))) (d/make-step r3 (d/step-err x) nil))
+              ((d/session-poison (d/rt-s r3)) (d/fail r3 "ERR_SESSION_POISONED" (cat verb ": temporary permutation release failed")))
+              (t (d/ok r3 ""))))))))
+  ;; AWQ_REPACK_AWQ qw qz sc packed scales zeros N K g row-offset, and AWQ_REPACK_GPTQ qw qz sc g_idx|0 packed scales zeros
+  ;; perm|0 N K g zero-bias row-offset.
+  (def- (run-repack! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (gptq bool) (verb str) (toks (list str))) -> (d/Step d) !e
+    (if (d/session-capturing (d/rt-s r)) (d/refuse r "ERR_CAPTURE" (cat verb " is not allowed during CUDA Graph capture"))
+      (step-let r1 _ (d/ready! r nil verb)
+        (let* ((n (if gptq 8 6)) (v0 (p/ints-of (after toks n) (if gptq 5 4))) (s (slot-args (d/rt-s r1) toks n (if gptq 136 0) nil)))
+          (if (or (null v0) (null s))
+            (invalid r1 (if gptq "AWQ_REPACK_GPTQ expects qw qz sc g_idx|0 packed sc_out z_out perm_out|0 N(%8) K(%128) g(128) zbias(0|1) row_off(%8)"
+                          "AWQ_REPACK_AWQ expects qw qz sc packed sc_out z_out N(%8) K(%128) g(128) row_off(%8)"))
+            (let* ((v (if gptq v0 (list (car v0) (nth 1 v0) (nth 2 v0) 0 (nth 3 v0)))) (k (if gptq 4 3))
+                   (ins (list (car s) (nth 1 s) (nth 2 s) (if gptq (nth 3 s) nil)))
+                   (outs (list (nth k s) (nth (fx+ k 1) s) (nth (fx+ k 2) s) (if gptq (nth 7 s) nil))) (pl (p/plan-repack gptq ins outs v)))
+              (if (null pl) (invalid r1 (cat verb ": invalid shape/dtype/alignment/aliasing"))
+                (repack-planned! r1 gptq verb ins outs v pl))))))))
+
+  ;; ---- loads ----
+
+  ;; Shared front of the three asymmetric loaders: AWQ (mode 0) and sliced AWQ (3) take fid packed scales zeros 128 token..,
+  ;; GPTQ (1) takes fid packed scales zeros perm|0 128 zero-bias token...
+  (def- (run-load! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (mode i64) (toks (list str))) -> (d/Step d) !e
+    (step-let r1 _ (l/enter-load! r (if (fx= mode 3) "AWQ_LOAD_SAFETENSORS_AWQ_SLICED" "AWQ_LOAD_SAFETENSORS") (fx= mode 3))
+      (let* ((first (if (fx= mode 1) 7 5)) (np (fx- (len toks) first)) (s (d/rt-s r1)) (f (if (fx< np 1) nil (l/find-file s (car toks))))
+             (dst (if (or (null f) (fx> np 8)) nil (slot-args s (cdr toks) 3 0 nil)))
+             (perm (if (or (null dst) (not (fx= mode 1))) nil (slot-arg s (nth 4 toks) t)))
+             (v (cond ((or (null dst) (eq perm 'bad)) nil) ((fx= mode 1) (p/ints-of (after toks 5) 2)) (t (p/ints-of (after toks 4) 1)))))
+        (cond
+          ((and (null dst) (not (fx= mode 3))) (invalid r1 "AWQ_LOAD_SAFETENSORS: invalid fid/destinations/prefix count"))
+          ((null v)
+           (invalid r1 (cond ((fx= mode 3) "AWQ_LOAD_SAFETENSORS_AWQ_SLICED expects fid pk so zo 128 tok1 [..tok8]")
+                             ((fx= mode 1) "AWQ_LOAD_SAFETENSORS_GPTQ expects fid pk so zo perm|0 128 zbias(0|1) prefix...")
+                             (t "AWQ_LOAD_SAFETENSORS_AWQ expects fid pk so zo 128 prefix..."))))
+          (t (l/load-safetensors! r1 mode f (after toks first) (car v) (if (fx= mode 1) (nth 1 v) 0) (append dst (list perm))))))))
+  ;; AWQ_LOAD_SYMGPTQ_W4 fid packed scales token..
+  (def- (run-symmetric! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (toks (list str))) -> (d/Step d) !e
+    (step-let r1 _ (l/enter-load! r "AWQ_LOAD_SYMGPTQ_W4" t)
+      (let* ((np (fx- (len toks) 3)) (s (d/rt-s r1)) (f (if (or (fx< np 1) (fx> np 8)) nil (l/find-file s (car toks))))
+             (dst (if (null f) nil (slot-args s (cdr toks) 2 0 nil))))
+        (if (null dst) (invalid r1 "AWQ_LOAD_SYMGPTQ_W4 expects fid packed scales tok1 [..tok8]")
+          (l/load-symmetric! r1 f (after toks 3) dst)))))
+  ;; AWQ_LOAD_SYMGPTQ_MOE_W4 fid layer E e0 I i0 I-full D gate/up-packed gate/up-scales down-packed down-scales.
+  (def- (run-experts! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (toks (list str))) -> (d/Step d) !e
+    (step-let r1 _ (l/enter-load! r "AWQ_LOAD_SYMGPTQ_MOE_W4" t)
+      (let* ((s (d/rt-s r1)) (f (l/find-file s (car toks))) (v (p/ints-of (cdr toks) 7)) (dst (slot-args s (after toks 8) 4 0 nil)))
+        (if (or (null f) (null v) (null dst)) (invalid r1 "AWQ_LOAD_SYMGPTQ_MOE_W4 expects fid layer E e0 I i0 If D pgu sgu pdn sdn")
+          (l/load-experts! r1 f v dst)))))
+
+  ;; ---- GEMM ----
+
+  ;; Tensors and element offsets of the ten GEMM operands as (tensors . offsets), or nil. x, residual and out may carry an
+  ;; offset for a zero-copy micro-batch.
+  (def- gemm-operands ((s d/Session) (toks (list str)) (i i64) (xs (list any)) (offs (list int))) -> any
+    (if (fx= i 10) (cons (reverse xs) (reverse offs))
+      (let* ((bit (fxshl 1 i)) (tok (car toks)) (off-ok (not (fx= (fxand 97 bit) 0)))
+             (q (if off-ok (p/parse-slot-token tok) nil))
+             (x (cond ((and off-ok (null q)) 'bad) ((and off-ok (nth 2 q)) (slot-arg s (str (car q)) nil))
+                      (t (slot-arg s tok (not (fx= (fxand 944 bit) 0)))))) (off (if (null q) 0 (nth 1 q))))
+        (if (or (eq x 'bad) (and (> off 0) (> off (d/slot-numel x)))) nil
+          (gemm-operands s (cdr toks) (fx+ i 1) (cons x xs) (cons off offs))))))
+  ;; Address for the permuted activations. While this runtime captures, it is scratch of the graph, never an eager buffer
+  ;; that a trim could free under the graph. Eager calls share session scratch, which a side stream joins first.
+  (def- (permute-target! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (nbytes int)) -> (d/Step d) !e
+    (step-let r1 _ (d/ready! r t "AWQ_W4_GEMM")
+      (let ((s (d/rt-s r1)))
+        (if (d/session-capturing s)
+          (let ((x (d/cu r1 'graph-scratch (list (d/session-graph s) (d/session-stream s) nbytes))))
+            (if (null (d/step-err x)) x
+              (d/fail-rc (d/step-rt x) (if (d/session-poison (d/rt-s (d/step-rt x))) "ERR_SESSION_POISONED" "ERR_OOM")
+                         "AWQ_W4_GEMM: graph scratch allocation failed" (d/step-err x))))
+          (step-let r2 _ (if (d/side-stream? s) (d/join! r1 "AWQ_W4_GEMM") (d/ok r1 nil)) (d/scratch! r2 "xperm" nbytes "AWQ_W4_GEMM"))))))
+  ;; Arguments of the main kernel on activations at x. The f32 and one-row kernels take no group sums and no split.
+  (def- gemm-args ((s (list any)) (pl p/GemmPlan) (x int) (m int) (n int) (k int)) -> (list any)
+    (let* ((fn (p/gemmplan-fn pl)) (split (> (p/gemmplan-splits pl) 1)) (o32 (p/gemmplan-out32 pl))
+           (head (cons (d/ptr-arg x) (slot-ptrs (list (nth 1 s) (nth 2 s) (nth 3 s))))) (ends (list (d/ptr-arg (p/gemmplan-pr pl)) (d/ptr-arg (p/gemmplan-po pl)))))
+      (cond
+        ((fx= fn 11) (append head (append ends (u32-args (list m n k o32)))))
+        ((fx= fn 7) (append head (append ends (u32-args (list n k o32)))))
+        (t (append head (append (cons (slot-ptr (nth 9 s)) ends)
+                                (append (slot-ptrs (list (if split (nth 7 s) nil) (if split (nth 8 s) nil))) (u32-args (list m n k o32 (p/gemmplan-splits pl))))))))))
+  ;; Group sums, split semaphores and the main kernel.
+  (def- (gemm-kernels! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (s (list any)) (pl p/GemmPlan) (x int) (m int) (n int) (k int)) -> (d/Step d) !e
+    (step-let r1 _ (if (= (p/gemmplan-gxsum pl) 0) (d/ok r nil)
+                     (l/kernel! r 6 (list (p/gemmplan-gxsum pl) 1 1) 256 (list (d/ptr-arg x) (slot-ptr (nth 9 s)) (d/u32-arg m) (d/u32-arg k))))
+      (step-let r2 _ (if (= (p/gemmplan-cells pl) 0) (d/ok r1 nil)
+                       (d/cu! r1 "AWQ_W4_GEMM: zeroing split-K semaphore failed" nil 'memset-d32
+                              (list (d/slot-addr (nth 8 s)) 0 (p/gemmplan-cells pl) (d/session-stream (d/rt-s r1)))))
+        (step-let r3 _ (l/kernel! r2 (p/gemmplan-fn pl) (p/gemmplan-grid pl) (p/gemmplan-block pl) (gemm-args s pl x m n k)) (d/ok r3 "")))))
+  ;; Runs a planned GEMM. A side stream drains after its launches, because the next user of the shared activation scratch may
+  ;; be on another stream.
+  (def- (gemm-planned! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (s (list any)) (pl p/GemmPlan) (m int) (n int) (k int)) -> (d/Step d) !e
+    (if (null (nth 4 s)) (gemm-kernels! r s pl (p/gemmplan-px pl) m n k)
+      (step-let r1 dst (permute-target! r (p/gemmplan-xbytes pl))
+        (step-let r2 _ (l/kernel! r1 4 (list (p/gemmplan-gxperm pl) 1 1) 256
+                         (cons (d/ptr-arg (p/gemmplan-px pl)) (cons (d/ptr-arg dst) (cons (slot-ptr (nth 4 s)) (u32-args (list m k (p/gemmplan-in32 pl)))))))
+          (let* ((x (gemm-kernels! r2 s pl dst m n k)) (r3 (d/step-rt x)) (q (d/rt-s r3)))
+            (if (or (d/session-capturing q) (not (d/side-stream? q))) x
+              (let ((y (d/sync! r3)))
+                (if (or (null (d/step-err y)) (not (null (d/step-err x)))) (d/make-step (d/step-rt y) (d/step-err x) (d/step-val x))
+                  (d/fail-rc (d/step-rt y) "ERR_CUDA" "AWQ_W4_GEMM: sync failed" (d/step-err y))))))))))
+  ;; AWQ_W4_GEMM x packed scales zeros perm|0 residual|0 out ws|0 sem|0 xgsum|0 M N K splits: out = x W^T + residual.
+  (def- (run-gemm! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (toks (list str))) -> (d/Step d) !e
+    (let* ((v (p/ints-of (after toks 10) 4)) (policy (if (null v) -1 (p/split-policy (car v) (nth 1 v) (nth 2 v) (nth 3 v)))))
+      (if (= policy -1) (invalid r "AWQ_W4_GEMM expects x pk sc zr perm|0 res|0 out ws|0 sem|0 xgsum|0 M N(%8) K(%128) splits")
+        (let* ((m (car v)) (n (nth 1 v)) (k (nth 2 v)) (s (d/rt-s r)) (xs (gemm-operands s toks 0 nil nil)))
+          (if (null xs) (d/fail r "ERR_STALE_HANDLE" "AWQ_W4_GEMM: invalid handle")
+            (let* ((default (if (= policy 1) 1 (p/default-splits m n k (d/device-sms (d/session-device s))))) (pl (p/plan-gemm (car xs) (cdr xs) m n k (nth 3 v) default)))
+              (if (null pl) (invalid r "AWQ_W4_GEMM: invalid shape/dtype/alignment/aliasing")
+                (step-let r1 _ (l/ensure-module! r)
+                  (if (p/gemmplan-gridok pl) (gemm-planned! r1 (car xs) pl m n k) (invalid r1 "AWQ_W4_GEMM: pointer/grid overflow"))))))))))
+
+  ;; ---- dequantization and KV write ----
+
+  ;; AWQ_W4_DEQUANT packed scales zeros perm|0 out N K.
+  (def- (run-dequant! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (toks (list str))) -> (d/Step d) !e
+    (let ((v (p/ints-of (after toks 5) 2)) (s (slot-args (d/rt-s r) toks 5 8 nil)))
+      (if (or (null v) (null s)) (invalid r "AWQ_W4_DEQUANT expects pk sc zr perm|0 out N(%8) K(%128)")
+        (let ((pl (p/plan-dequant s (car v) (nth 1 v))))
+          (if (null pl) (invalid r "AWQ_W4_DEQUANT: buffer shape/dtype/alignment/aliasing error")
+            (step-let r1 _ (l/ensure-module! r)
+              (step-let r2 _ (l/kernel! r1 5 (list (nth 1 pl) 1 1) 256 (append (slot-ptrs s) (u32-args (list (car v) (nth 1 v) (car pl))))) (d/ok r2 ""))))))))
+  ;; AWQ_QKNORM_ROPE_KV_WRITE_FP8 with eleven tensors, B Hq Hkv D bs and epsilon, which the kernel takes as f32.
+  (def- (run-qknorm! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (toks (list str))) -> (d/Step d) !e
+    (let ((v (p/ints-of (after toks 11) 5)) (eps (p/parse-eps (nth 16 toks))) (s (slot-args (d/rt-s r) toks 11 0 nil)))
+      (if (or (null v) (null eps) (null s)) (invalid r "AWQ_QKNORM_ROPE_KV_WRITE_FP8: bad args")
+        (let ((pl (p/plan-qknorm s v eps)))
+          (if (null pl) (invalid r "AWQ_QKNORM_ROPE_KV_WRITE_FP8: dtype/shape/aliasing mismatch")
+            (step-let r1 _ (l/ensure-module! r)
+              (step-let r2 _ (l/kernel! r1 12 (list (nth 2 pl) 1 1) 128 (append (slot-ptrs s) (append (u32-args v) (u32-args (list (car pl) (nth 1 pl) (f64->f32-bits eps))))))
+                (d/ok r2 ""))))))))
+
+  ;; ---- dispatch ----
+
+  ;; Loads the kernels of the families that a W4A16 model also launches.
+  (def- (prepare-peers! d !e :where (d/CudaDriver d !e)) ((r (d/Rt d)) (names (list str))) -> (d/Step d) !e
+    (if (null names) (d/ok r "")
+      (step-let r1 _ (d/cu! r (cat "peer " (car names) " failed") nil 'prepare-peer (list (car names))) (prepare-peers! r1 (cdr names)))))
+  ;; Runs one classified verb.
+  (def- (run-verb! d !e :where (d/AwqHost d !e)) ((r (d/Rt d)) (verb str) (id sym) (toks (list str))) -> (d/Step d) !e
+    (case id
+      ((prepare) (step-let r1 _ (l/ensure-module! r) (prepare-peers! r1 '("l3" "q3" "w4t"))))
+      ((plan) (run-plan r toks))
+      ((repack-awq) (run-repack! r nil verb toks))
+      ((repack-gptq) (run-repack! r t verb toks))
+      ((load-awq) (run-load! r 0 toks))
+      ((load-gptq) (run-load! r 1 toks))
+      ((load-sliced) (run-load! r 3 toks))
+      ((load-sym) (run-symmetric! r toks))
+      ((load-moe) (run-experts! r toks))
+      ((gemm) (run-gemm! r toks))
+      ((dequant) (run-dequant! r toks))
+      ((qknorm) (run-qknorm! r toks))
+      ((trim) (d/trim! r))
+      (else (error (cat "cuda_awq_gptq: unhandled verb id " (str id))))))
+  ;; Result of a verb. One that poisoned the session on its way never reports success.
+  (def- (settle d) ((x (d/Step d)) (verb str)) -> (d/Step d)
+    (if (and (null (d/step-err x)) (d/session-poison (d/rt-s (d/step-rt x)))) (d/fail-poison (d/step-rt x) verb) x))
+  ;; Runs one verb. The value is the reply text, or 'none when the verb belongs to another runtime. A verb of a poisoned
+  ;; session fails before any driver call.
+  (def (dispatch! d !e :where (d/AwqHost d !e)) ((r0 (d/Rt d)) (verb str) (toks (list str))) -> (d/Step d) !e
+    (let* ((r (d/begin-verb r0)) (dev (d/session-device (d/rt-s r))) (row (p/verb-row verb)))
+      (cond
+        ((or (fx< (len verb) 4) (not (string-eq-at verb 0 "AWQ_"))) (d/ok r 'none))
+        ((not (and (d/device-cuda dev) (d/device-loaded dev) (not (d/device-mock dev)) (>= (d/device-arch dev) 80)))
+         (d/fail r "ERR_UNSUPPORTED" "AWQ/GPTQ kernels require an sm_80+ NVIDIA CUDA device"))
+        ((null row) (d/fail r "ERR_PARSE" "unknown AWQ verb"))
+        ((and (fx>= (nth 2 row) 0) (not (fx= (nth 2 row) (len toks)))) (d/fail r "ERR_PARSE" (cat verb " expects " (str (nth 2 row)) " args")))
+        ((d/session-poison (d/rt-s r)) (d/fail-poison r verb))
+        (t (settle (run-verb! r verb (nth 1 row) toks) verb))))))
