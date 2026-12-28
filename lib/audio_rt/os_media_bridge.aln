@@ -34,7 +34,7 @@
   (import result :as res)
   (import os.media :as osm)
   (import audio_rt.ir :as ir)
-  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.fft_common :as fc)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_aec :as naec)
   (import audio_rt.nodes_ns :as nns)
@@ -295,24 +295,6 @@
 
   ;; ---- Audited `audio_rt` Kernels for AlienOS `os.media` ----
 
-  ;; Exact f32 constant expression.
-  (def- kf32 ((x f64)) -> ir/Expr (ir/XF32 (fe/f32-bits x)))
-
-  ;; Signed 32-bit integer constant expression.
-  (def- ki32 ((v i64)) -> ir/Expr (ir/XInt (ir/TI32) v))
-
-  ;; Guarded + denormal-flushed scalar f32 expression.
-  (def- safe-f ((u ir/Expr)) -> ir/Expr (ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) u (kf32 0.0))))
-
-  ;; Fused multiply-add when `fused`, else separate mul + add.
-  (def- mac-f ((fused bool) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
-    (if fused (ir/XFma (ir/TF32) a b c)
-      (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XFBin (ir/FMul) (ir/TF32) a b) c)))
-
-  ;; Clamp guarded f32 expression into `[lo, hi]` with NaN fallback `fb`.
-  (def- clamp-f ((u ir/Expr) (lo f64) (hi f64) (fb f64)) -> ir/Expr
-    (let ((f32 (ir/TF32)))
-      (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 u (kf32 fb)) (kf32 lo)) (kf32 hi))))
 
   ;; Build `os-media-mixer-program`: 48 kHz, `max_frames = 960`, `latency = 0`, 4-source stereo mixer with
   ;; zero-latency linked stereo peak limiter (`8` inputs = 4 stereo sources, `2` outputs = L/R).
@@ -321,42 +303,42 @@
            (ld-p (lambda ((idx i64)) -> ir/Expr (ir/XLoad f32 "g_params" (ir/IConst idx))))
            (body
              (list
-               (ir/SLet "g0" f32 (clamp-f (ld-p 0) 0.0 2.0 1.0))
-               (ir/SLet "g1" f32 (clamp-f (ld-p 1) 0.0 2.0 1.0))
-               (ir/SLet "g2" f32 (clamp-f (ld-p 2) 0.0 2.0 1.0))
-               (ir/SLet "g3" f32 (clamp-f (ld-p 3) 0.0 2.0 1.0))
-               (ir/SLet "gm" f32 (clamp-f (ld-p 4) 0.0 2.0 1.0))
-               (ir/SLet "ce" f32 (clamp-f (ld-p 5) 0.05 1.0 0.95))
-               (ir/SLet "rl" f32 (clamp-f (ld-p 6) 0.001 0.9999 0.9995))
-               (ir/SLet "sl0" f32 (ir/XFBin (ir/FMul) f32 (safe-f (ir/XIn 0)) (ir/XVar "g0")))
-               (ir/SLet "sl1" f32 (mac-f fused (safe-f (ir/XIn 2)) (ir/XVar "g1") (ir/XVar "sl0")))
-               (ir/SLet "sl2" f32 (mac-f fused (safe-f (ir/XIn 4)) (ir/XVar "g2") (ir/XVar "sl1")))
-               (ir/SLet "sl3" f32 (mac-f fused (safe-f (ir/XIn 6)) (ir/XVar "g3") (ir/XVar "sl2")))
-               (ir/SLet "sr0" f32 (ir/XFBin (ir/FMul) f32 (safe-f (ir/XIn 1)) (ir/XVar "g0")))
-               (ir/SLet "sr1" f32 (mac-f fused (safe-f (ir/XIn 3)) (ir/XVar "g1") (ir/XVar "sr0")))
-               (ir/SLet "sr2" f32 (mac-f fused (safe-f (ir/XIn 5)) (ir/XVar "g2") (ir/XVar "sr1")))
-               (ir/SLet "sr3" f32 (mac-f fused (safe-f (ir/XIn 7)) (ir/XVar "g3") (ir/XVar "sr2")))
-               (ir/SLet "ml" f32 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "sl3") (ir/XVar "gm"))))
-               (ir/SLet "mr" f32 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "sr3") (ir/XVar "gm"))))
+               (ir/SLet "g0" f32 (fc/clamp-guard-f (ld-p 0) 0.0 2.0 1.0))
+               (ir/SLet "g1" f32 (fc/clamp-guard-f (ld-p 1) 0.0 2.0 1.0))
+               (ir/SLet "g2" f32 (fc/clamp-guard-f (ld-p 2) 0.0 2.0 1.0))
+               (ir/SLet "g3" f32 (fc/clamp-guard-f (ld-p 3) 0.0 2.0 1.0))
+               (ir/SLet "gm" f32 (fc/clamp-guard-f (ld-p 4) 0.0 2.0 1.0))
+               (ir/SLet "ce" f32 (fc/clamp-guard-f (ld-p 5) 0.05 1.0 0.95))
+               (ir/SLet "rl" f32 (fc/clamp-guard-f (ld-p 6) 0.001 0.9999 0.9995))
+               (ir/SLet "sl0" f32 (ir/XFBin (ir/FMul) f32 (fc/safe-f (ir/XIn 0)) (ir/XVar "g0")))
+               (ir/SLet "sl1" f32 (fc/fmac-f32 fused (fc/safe-f (ir/XIn 2)) (ir/XVar "g1") (ir/XVar "sl0")))
+               (ir/SLet "sl2" f32 (fc/fmac-f32 fused (fc/safe-f (ir/XIn 4)) (ir/XVar "g2") (ir/XVar "sl1")))
+               (ir/SLet "sl3" f32 (fc/fmac-f32 fused (fc/safe-f (ir/XIn 6)) (ir/XVar "g3") (ir/XVar "sl2")))
+               (ir/SLet "sr0" f32 (ir/XFBin (ir/FMul) f32 (fc/safe-f (ir/XIn 1)) (ir/XVar "g0")))
+               (ir/SLet "sr1" f32 (fc/fmac-f32 fused (fc/safe-f (ir/XIn 3)) (ir/XVar "g1") (ir/XVar "sr0")))
+               (ir/SLet "sr2" f32 (fc/fmac-f32 fused (fc/safe-f (ir/XIn 5)) (ir/XVar "g2") (ir/XVar "sr1")))
+               (ir/SLet "sr3" f32 (fc/fmac-f32 fused (fc/safe-f (ir/XIn 7)) (ir/XVar "g3") (ir/XVar "sr2")))
+               (ir/SLet "ml" f32 (fc/safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "sl3") (ir/XVar "gm"))))
+               (ir/SLet "mr" f32 (fc/safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "sr3") (ir/XVar "gm"))))
                (ir/SLet "pk" f32 (ir/XFBin (ir/FPmax) f32
                                            (ir/XFUn (ir/FAbs) f32 (ir/XVar "ml"))
                                            (ir/XFUn (ir/FAbs) f32 (ir/XVar "mr"))))
                (ir/SLet "ep" f32 (ir/XFBin (ir/FPmax) f32
-                                           (ir/XGuard f32 (ir/XLoad f32 "mix_st" (ir/IConst 0)) (kf32 0.0))
-                                           (kf32 0.0)))
-               (ir/SLet "en" f32 (safe-f (ir/XFBin (ir/FPmax) f32 (ir/XVar "pk")
+                                           (ir/XGuard f32 (ir/XLoad f32 "mix_st" (ir/IConst 0)) (fc/kf32 0.0))
+                                           (fc/kf32 0.0)))
+               (ir/SLet "en" f32 (fc/safe-f (ir/XFBin (ir/FPmax) f32 (ir/XVar "pk")
                                                    (ir/XFBin (ir/FMul) f32 (ir/XVar "ep") (ir/XVar "rl")))))
                (ir/SStore f32 "mix_st" (ir/IConst 0) (ir/XVar "en"))
                (ir/SLet "lg" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "ce") (ir/XVar "en"))
                                              (ir/XFBin (ir/FDiv) f32 (ir/XVar "ce") (ir/XVar "en"))
-                                             (kf32 1.0)))
+                                             (fc/kf32 1.0)))
                (ir/SLet "nc" f32 (ir/XFUn (ir/FNeg) f32 (ir/XVar "ce")))
                (ir/SLet "ol" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32
-                                                                   (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "ml") (ir/XVar "lg")))
+                                                                   (fc/safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "ml") (ir/XVar "lg")))
                                                                    (ir/XVar "nc"))
                                            (ir/XVar "ce")))
                (ir/SLet "or" f32 (ir/XFBin (ir/FPmin) f32 (ir/XFBin (ir/FPmax) f32
-                                                                   (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "mr") (ir/XVar "lg")))
+                                                                   (fc/safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "mr") (ir/XVar "lg")))
                                                                    (ir/XVar "nc"))
                                            (ir/XVar "ce")))
                (ir/SOut 0 (ir/XVar "ol"))
@@ -398,25 +380,25 @@
            (aec-blk-st (nth 0 aec-steps))
            (aec-fr-st (nth 1 aec-steps))
            (lvl-e (ir/XCvt (ir/CvtFI32) f32 i32
-                           (clamp-f (ir/XLoad f32 "g_params" (ir/IConst 0)) 0.0 3.0 2.0)))
+                           (fc/clamp-guard-f (ir/XLoad f32 "g_params" (ir/IConst 0)) 0.0 3.0 2.0)))
            ;; Step 0: kernel-side ingress gate multiplying `capture` by `(capture_validity > 0.5) ? 1.0 : 0.0`.
            (gate-step
              (ir/make-step "gate" (ir/SKFrame) 3 3
                (list
-                 (ir/SLet "cv" f32 (ir/XGuard f32 (ir/XIn 2) (kf32 0.0)))
-                 (ir/SLet "gm" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (kf32 0.5) (ir/XVar "cv"))
-                                               (kf32 1.0) (kf32 0.0)))
-                 (ir/SOut 0 (safe-f (ir/XFBin (ir/FMul) f32 (safe-f (ir/XIn 0)) (ir/XVar "gm"))))
-                 (ir/SOut 1 (safe-f (ir/XIn 1)))
+                 (ir/SLet "cv" f32 (ir/XGuard f32 (ir/XIn 2) (fc/kf32 0.0)))
+                 (ir/SLet "gm" f32 (ir/XSelect f32 (ir/XFCmp (ir/FLt) f32 (fc/kf32 0.5) (ir/XVar "cv"))
+                                               (fc/kf32 1.0) (fc/kf32 0.0)))
+                 (ir/SOut 0 (fc/safe-f (ir/XFBin (ir/FMul) f32 (fc/safe-f (ir/XIn 0)) (ir/XVar "gm"))))
+                 (ir/SOut 1 (fc/safe-f (ir/XIn 1)))
                  (ir/SOut 2 (ir/XVar "gm")))))
            ;; Step 3: 480-frame 3-band 48 kHz NoiseSuppressor operating on AEC send output.
            (ns-blk-body
              (append
                (list (ir/SFor "i" 480
                        (list (ir/SStore f32 "vc_full" (ir/IVar "i")
-                                        (safe-f (ir/XFBin (ir/FMul) f32
-                                                          (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (kf32 0.0))
-                                                          (kf32 32768.0)))))))
+                                        (fc/safe-f (ir/XFBin (ir/FMul) f32
+                                                          (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (fc/kf32 0.0))
+                                                          (fc/kf32 32768.0)))))))
                (append
                  (nsb/emit-split-analysis-48k fused "vc_full" "ns_b0" "ns_b1" "ns_b2" "nsb")
                  (append
@@ -426,10 +408,10 @@
                      (list
                        (ir/SFor "i" 480
                          (list (ir/SStore f32 "vc_out" (ir/IVar "i")
-                                          (safe-f (ir/XFBin (ir/FMul) f32
+                                          (fc/safe-f (ir/XFBin (ir/FMul) f32
                                                             (ir/XLoad f32 "vc_full" (ir/IVar "i"))
-                                                            (kf32 (f64/ 1.0 32768.0)))))))
-                       (ir/SStore i32 "vc_meta" (ir/IConst 0) (ki32 0))))))))
+                                                            (fc/kf32 (f64/ 1.0 32768.0)))))))
+                       (ir/SStore i32 "vc_meta" (ir/IConst 0) (fc/ki32 0))))))))
            (ns-blk-st (ir/make-step "ns" (ir/SKBlock 480) 1 0 ns-blk-body))
            ;; Step 4: emit denoised `send` multiplied by `(capture_validity > 0.5) ? 1.0 : 0.0` (defense-in-depth).
            (ns-fr-st
@@ -437,11 +419,11 @@
                (list
                  (ir/SLet "ri" i32 (ir/XLoad i32 "vc_meta" (ir/IConst 0)))
                  (ir/SLet "ns_s" f32 (ir/XLoad f32 "vc_out" (ir/IClamp 0 479 (ir/IVar "ri"))))
-                 (ir/SOut 0 (safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "ns_s") (ir/XIn 0))))
-                 (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ki32 1)))
+                 (ir/SOut 0 (fc/safe-f (ir/XFBin (ir/FMul) f32 (ir/XVar "ns_s") (ir/XIn 0))))
+                 (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (fc/ki32 1)))
                  (ir/SStore i32 "vc_meta" (ir/IConst 0)
-                            (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (ki32 480))
-                                        (ir/XVar "rn") (ki32 0))))))
+                            (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (fc/ki32 480))
+                                        (ir/XVar "rn") (fc/ki32 0))))))
            (regs (append (cons (ir/make-region "g_params" (ir/EF32) 4 16 (ir/KParam) "") aec-regs)
                          (append (nns/ns-const-regions 48000)
                            (append (nns/ns-state-regions 48000 "ns")

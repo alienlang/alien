@@ -254,30 +254,17 @@
       ((ir/IAdd (ir/IConst d) b) (let ((m (mask-form b))) (if (fx= (cdr m) 0) (cons (car m) d) (cons 0 -1))))
       (_ (cons 0 -1))))
 
+  ;; Tail-recursive accumulator for the violations of the accesses in an expression (reversed in acc).
+  (def- expr-violations-acc ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (e ir/Expr) (acc (list str))) -> (list str)
+    (match e
+      ((ir/XLoad ty rn idx) (push-rev-strs (access-violations k env ctx ty rn idx) acc))
+      ((ir/XIdx idx) (push-rev-strs (match (iexpr-range env idx) ((res/Err m) (list (cat ctx ": index value: " m))) ((res/Ok _) nil)) acc))
+      ((ir/XBlockIn _ j) (push-rev-strs (block-in-violations env ctx blk j) acc))
+      (_ (ir/fold-sub (x acc) e (expr-violations-acc k env ctx blk x acc)))))
+
   ;; The violations of the accesses in an expression.
   (def- expr-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (e ir/Expr)) -> (list str)
-    (match e
-      ((ir/XLoad ty rn idx) (access-violations k env ctx ty rn idx))
-      ((ir/XIdx idx) (match (iexpr-range env idx) ((res/Err m) (list (cat ctx ": index value: " m))) ((res/Ok _) nil)))
-      ((ir/XBlockIn _ j) (block-in-violations env ctx blk j))
-      ((ir/XFBin _ _ a b) (append (expr-violations k env ctx blk a) (expr-violations k env ctx blk b)))
-      ((ir/XFUn _ _ a) (expr-violations k env ctx blk a))
-      ((ir/XFma _ a b c) (append (expr-violations k env ctx blk a)
-                                 (append (expr-violations k env ctx blk b) (expr-violations k env ctx blk c))))
-      ((ir/XFCmp _ _ a b) (append (expr-violations k env ctx blk a) (expr-violations k env ctx blk b)))
-      ((ir/XIBin _ _ a b) (append (expr-violations k env ctx blk a) (expr-violations k env ctx blk b)))
-      ((ir/XIUn _ _ a) (expr-violations k env ctx blk a))
-      ((ir/XICmp _ _ a b) (append (expr-violations k env ctx blk a) (expr-violations k env ctx blk b)))
-      ((ir/XSelect _ m a b) (append (expr-violations k env ctx blk m)
-                                    (append (expr-violations k env ctx blk a) (expr-violations k env ctx blk b))))
-      ((ir/XGuard _ a r) (append (expr-violations k env ctx blk a) (expr-violations k env ctx blk r)))
-      ((ir/XCvt _ _ _ a) (expr-violations k env ctx blk a))
-      ((ir/XSplat _ a) (expr-violations k env ctx blk a))
-      ((ir/XExtract _ _ a) (expr-violations k env ctx blk a))
-      ((ir/XInsert _ _ a v) (append (expr-violations k env ctx blk a) (expr-violations k env ctx blk v)))
-      ((ir/XHadd _ a) (expr-violations k env ctx blk a))
-      ((ir/XDelayRead _ d) (expr-violations k env ctx blk d))
-      (_ nil)))
+    (reverse (expr-violations-acc k env ctx blk e nil)))
 
   ;; The violations of a block-buffer read at index j: only in block steps (blk > 0 is the block size), with j inside [0, blk).
   (def- block-in-violations ((env (list VarInfo)) (ctx str) (blk i64) (j ir/IExpr)) -> (list str)

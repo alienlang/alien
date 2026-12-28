@@ -310,27 +310,16 @@
         (match idx ((ir/IConst c0) (lanes-covered-p (facts-writes f) rn c0 w)) (_ nil))
         (and (counters-only-p (ir/iexpr-vars idx) counters) (same-index-p (facts-writes f) rn idx w))))
 
-  ;; The undominated scratch reads in an expression, as messages.
-  (def- expr-reads ((c Ctx) (cs (list str)) (f Facts) (e ir/Expr)) -> (list str)
+  ;; Tail-recursive accumulator for the undominated scratch reads in an expression (reversed in acc).
+  (def- expr-reads-acc ((c Ctx) (cs (list str)) (f Facts) (e ir/Expr) (acc (list str))) -> (list str)
     (match e
       ((ir/XLoad ty rn idx) (if (and (scratch-p c rn) (not (dominated-p f cs rn idx (ir/ty-lanes ty))))
-                              (list (cat (ctx-label c) ": scratch '" rn "' is read before this invocation writes it")) nil))
-      ((ir/XFBin _ _ a b) (append (expr-reads c cs f a) (expr-reads c cs f b)))
-      ((ir/XFUn _ _ a) (expr-reads c cs f a))
-      ((ir/XFma _ a b d) (append (expr-reads c cs f a) (append (expr-reads c cs f b) (expr-reads c cs f d))))
-      ((ir/XFCmp _ _ a b) (append (expr-reads c cs f a) (expr-reads c cs f b)))
-      ((ir/XIBin _ _ a b) (append (expr-reads c cs f a) (expr-reads c cs f b)))
-      ((ir/XIUn _ _ a) (expr-reads c cs f a))
-      ((ir/XICmp _ _ a b) (append (expr-reads c cs f a) (expr-reads c cs f b)))
-      ((ir/XSelect _ m a b) (append (expr-reads c cs f m) (append (expr-reads c cs f a) (expr-reads c cs f b))))
-      ((ir/XGuard _ a r) (append (expr-reads c cs f a) (expr-reads c cs f r)))
-      ((ir/XCvt _ _ _ a) (expr-reads c cs f a))
-      ((ir/XSplat _ a) (expr-reads c cs f a))
-      ((ir/XExtract _ _ a) (expr-reads c cs f a))
-      ((ir/XInsert _ _ a v) (append (expr-reads c cs f a) (expr-reads c cs f v)))
-      ((ir/XHadd _ a) (expr-reads c cs f a))
-      ((ir/XDelayRead _ d) (expr-reads c cs f d))
-      (_ nil)))
+                              (cons (cat (ctx-label c) ": scratch '" rn "' is read before this invocation writes it") acc) acc))
+      (_ (ir/fold-sub (x acc) e (expr-reads-acc c cs f x acc)))))
+
+  ;; The undominated scratch reads in an expression, as messages.
+  (def- expr-reads ((c Ctx) (cs (list str)) (f Facts) (e ir/Expr)) -> (list str)
+    (reverse (expr-reads-acc c cs f e nil)))
 
   ;; The facts after a statement list and the undominated reads in it; cs are the loop counters in scope.
   (def- flow ((c Ctx) (cs (list str)) (f Facts) (ss (list ir/Stmt)) (acc (list str))) -> (pair Facts (list str))
