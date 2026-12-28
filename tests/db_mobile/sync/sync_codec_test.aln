@@ -87,7 +87,7 @@
                        (sy/ReqRowsFor 1 (list lo -1 0 hi))))))
          (back (to-req wire)))
     (and (f/chk "request: same bytes again" (equal wire (req-wire back)))
-         (f/want "request: items" 7 (len (sy/syncreq-items back)))
+         (f/want "request: items" 7 (len (sy/syncreq-items back))) (bool-cell nil 0) (bool-cell t 1)
          (f/chk "request: key and zero of the first row"
                 (match (car (sy/syncreq-items back))
                   ((sy/ReqPush _ (cons (sy/SyncRowCell cr) _))
@@ -96,6 +96,17 @@
                           (_ nil))))
                   (_ nil)))
          (cuts-refused "request" req-code (body-of wire) 0))))
+
+;; A boolean cell is written as its tag and one byte, 0 or 1, and reads back as the same value.
+(def- bool-cell ((b bool) (byte i64)) -> bool
+  (let* ((v (rg/make-regver 1 1)) (row (f/cell-row 1 v (rg/LiveAlive) (put (map) 1 (f/val-reg v (dbt/DbBool b)))))
+         (wire (req-wire (sy/make-syncreq (hdr) (list (sy/ReqPush 1 (list row)))))))
+    (and (f/chk (cat "bool " (str byte) ": bytes") (equal wire (push-cell 0 1 (cat (u8 1) (u8 byte)))))
+         (f/chk (cat "bool " (str byte) ": value")
+                (match (car (sy/syncreq-items (to-req wire)))
+                  ((sy/ReqPush _ (cons (sy/SyncRowCell cr) _))
+                   (match (rg/cellreg-val (get (rg/cellrow-cols cr) 1)) ((rg/CellValVal (dbt/DbBool x)) (eq x b)) (_ nil)))
+                  (_ nil))))))
 
 ;; Responses without items keep their status.
 (def- statuses-kept ((h sy/SyncMsgHdr) (sts (list sy/SyncRespStatus))) -> bool

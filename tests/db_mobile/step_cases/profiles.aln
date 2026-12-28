@@ -8,9 +8,11 @@
   (import db_mobile.step_codec :as sc)
   (import db_mobile.step_core :as core)
   (import db_mobile.step_search :as sstep)
+  (import db_mobile.step_full :as fstep)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
-  (export test-ffi-slot test-core-crud-query-live test-profile-gates-and-poison test-search-profile test-full-profile test-local-profile)
+  (export test-ffi-slot test-core-crud-query-live test-profile-gates-and-poison test-search-profile test-full-profile test-local-profile
+          test-core-write-item-guards test-vector-step-clears-meta)
   ;; Read the status or required size from an FFI read.
   (def- read-code ((tab (sl/FfiSlotTable i64)) (h int) (cap int)) -> i64 (car (sl/ffi-table-check-read tab h cap)))
   ;; Read the execution status without inspecting the payload.
@@ -233,6 +235,11 @@
     (wire/request (pr/OP-VECTOR-SEARCH)
       (pr/MvList (vec (pr/MvInt 2) values (pr/MvInt limit) (pr/MvInt 32) (pr/MvBool t) allow keys (pr/MvReal 60.0)))))
 
+  ;; Search the named sidecar with the specified key filters.
+  (def- vec-search-sid ((sid i64) (values pr/Mv) (limit i64) (allow pr/Mv) (keys pr/Mv)) -> wire/Request
+    (wire/request (pr/OP-VECTOR-SEARCH)
+      (pr/MvList (vec (pr/MvInt sid) values (pr/MvInt limit) (pr/MvInt 32) (pr/MvBool t) allow keys (pr/MvReal 60.0)))))
+
   ;; Verify step_full: row-existence check on vec-put, automatic vector drop on row delete (H6/Sol#9),
   ;; filtered/hybrid RRF search, ADMV encode/reopen, and UNINIT/RO phase gate.
   (def test-full-profile () -> bool
@@ -275,6 +282,73 @@
            (fx/chk "enc" (and (wire/ok (cdr enc)) (fx> (len admv) 16)))
            (fx/check-int "reop" (cdr reop) 0 2) (fx/check-count "survive-search-after-revec" (cdr vs-survive) 0 2)
            (fx/chk "noncanon-write-op" f-del-ok) (fx/check-count "auto-drop-vec" (cdr vs-after-del) 0 1))))
+
+  ;; A visible row alone makes an insert a duplicate: a local table has no sync registers that could also hold the key. Each
+  ;; batch starts with a patch, which only the general decoder takes. A null patch list is malformed before the row is
+  ;; looked up, so a missing row can't turn it into STATUS-NOT-FOUND.
+  (def test-core-write-item-guards () -> bool
+    (let* ((created (car (fx/c-call (fx/core-state) (wire/fast-notes "saltI001"))))
+           (staged (car (fx/c-call created (wire/write (vec (wire/note-insert 10 "a" 1) (wire/note-insert 11 "b" 2))))))
+           (st (fx/flush fx/c-call staged 1))
+           (after-patch (lambda ((s core/CoreState) (op pr/Mv)) -> pr/Msg
+                          (cdr (fx/c-call s (wire/write (vec (wire/note-score 11 3) op))))))
+           (same-batch (cdr (fx/c-call st (wire/write (vec (wire/note-score 11 3) (wire/note-insert 20 "x" 1)
+                                                          (wire/note-insert 20 "y" 2))))))
+           (null-patch (lambda ((pk i64)) -> pr/Msg
+                         (cdr (fx/c-call st (wire/write-op (pr/MvList (vec (pr/MvInt 3) (pr/MvInt 1) (pr/MvInt pk) (pr/MvNull)))))))))
+      (and (fx/check-statuses (sc/STATUS-DUPLICATE-KEY) (cons "insert over a published row" (after-patch st (wire/note-insert 10 "x" 1)))
+             (list (cons "insert over a staged row" (after-patch staged (wire/note-insert 10 "x" 1)))
+                   (cons "insert over a row of the same batch" same-batch)))
+           (fx/check-ok "insert of a new row" (after-patch st (wire/note-insert 12 "x" 1)))
+           (fx/check-statuses (sc/STATUS-BAD-REQUEST) (cons "null patch, missing row" (null-patch 99))
+             (list (cons "null patch, visible row" (null-patch 10)))))))
+
+  ;; The core metadata that one step leaves for the layers above it.
+  (def- step-meta ((st fstep/FullState)) -> (vec i64)
+    (let ((c (sstep/searchstate-core (fstep/fullstate-search st))))
+      (vec (core/corestate-last-staged-lsn c) (len (core/corestate-last-published-ops c)) (len (core/corestate-last-dropped-pks c)))))
+
+  ;; Vector operations never reach the core, so the full profile itself has to clear what the step before left: the LSN of
+  ;; a staged write, or the operations and dropped keys of a published one. A search takes the fast path without a key
+  ;; filter and the general one with it, and a search refused for an unknown sidecar still clears what was left. Each setup
+  ;; step is checked, and each search must return the vectors it put, so a registration or put that quietly failed cannot pass.
+  (def test-vector-step-clears-meta () -> bool
+    (let* ((v (wire/vector4 1.0 0.0 0.0 0.0)) (nul (pr/MvNull))
+           (c0 (fx/f-call (fx/full-state) (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 9 "saltF002" 45)))
+           (w0 (fx/f-call (car c0) (wire/write (vec (wire/note-insert 10 "a" 1) (wire/note-insert 20 "b" 2)))))
+           (p0 (fx/f-call (car w0) (wire/persisted 1)))
+           (reg (fx/f-call (car p0) (wire/maintain (list 20 2 2 4 4194304 1))))
+           (put1 (fx/f-call (car reg) (wire/put-vector 2 10 v 1)))
+           (put2 (fx/f-call (car put1) (wire/put-vector 2 20 v 1)))
+           (st (car put2)) (staged (car (fx/f-call st (wire/write-op (wire/note-delete 20)))))
+           (deleted (car (fx/f-call staged (wire/persisted 2))))
+           (inserted (car (fx/run-steps fx/f-call st (wire/write-op (wire/note-insert 30 "c" 3)) (list (wire/persisted 2)))))
+           (promote (fx/f-call st (wire/maintain (list 23 2))))
+           (fast (fx/f-call st (vec-search v 5 nul nul)))
+           (filt (fx/f-call st (vec-search v 5 (wire/one-int 10) nul)))
+           (cleared (lambda ((name str) (req wire/Request) (want i64)) -> bool
+                      (fx/cases (lambda ((from fstep/FullState)) -> bool
+                                  (let ((r (fx/f-call from req)))
+                                    (and (fx/check-status name (cdr r) want)
+                                         (fx/chk name (equal (step-meta (car r)) (vec 0 0 0))))))
+                                staged (list inserted deleted)))))
+      (and (fx/check-ok "vec-meta create" (cdr c0)) (fx/check-ok "vec-meta write" (cdr w0))
+           (fx/check-ok "vec-meta persisted" (cdr p0))
+           (fx/chk "vec register returns sidecar and dimension" (and (wire/ok (cdr reg))
+                     (fx= (fx/list-int (cdr reg) 0) 2) (fx= (fx/list-int (cdr reg) 1) 4)))
+           (fx/chk "vec put 10 returns one live vector" (and (wire/ok (cdr put1)) (fx= (fx/list-int (cdr put1) 0) 1)))
+           (fx/chk "vec put 20 returns two live vectors" (and (wire/ok (cdr put2)) (fx= (fx/list-int (cdr put2) 0) 2)))
+           (fx/check-count "unfiltered vector search returns both puts" (cdr fast) 0 2)
+           (fx/check-count "filtered vector search returns one put" (cdr filt) 0 1)
+           (fx/chk "a staged write leaves its LSN" (equal (step-meta staged) (vec 2 0 0)))
+           (fx/chk "a published insert leaves its operation" (equal (step-meta inserted) (vec 0 1 0)))
+           (fx/chk "a published delete leaves its operation and key" (equal (step-meta deleted) (vec 0 1 1)))
+           (fx/chk "vector promote returns shards and live vectors" (and (wire/ok (cdr promote))
+                     (fx= (fx/list-int (cdr promote) 1) 2)))
+           (cleared "vector maintenance clears step metadata" (wire/maintain (list 23 2)) (sc/STATUS-OK))
+           (cleared "fast vector search clears step metadata" (vec-search v 5 nul nul) (sc/STATUS-OK))
+           (cleared "filtered vector search clears step metadata" (vec-search v 5 (wire/one-int 10) nul) (sc/STATUS-OK))
+           (cleared "refused vector search clears step metadata" (vec-search-sid 3 v 5 nul nul) (sc/STATUS-INDEX-UNAVAILABLE)))))
 
   ;; Test 8: local-only profile CRUD, checkpoint, reopen, and fail-closed synced-schema/opcode isolation (H1/M1).
   (def test-local-profile () -> bool
