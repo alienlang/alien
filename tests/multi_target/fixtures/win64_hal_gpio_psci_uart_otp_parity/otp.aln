@@ -1,0 +1,214 @@
+;;; os.hal_otp: thermometer counters, anchor-slot rows and sticky locks. Note: the all-zero row also fails the stored-zero checksum, so verify-zero pins the known answer while the length guard is pinned by verify-sized-bad.
+(import os.hal_otp :as o)
+(import os.hal_types :as ht)
+(import result :as res)
+(import str :as s)
+(import w :as w)
+
+;; Join scalar words with commas.
+(def- words ((v (vec i64)) (i i64)) -> str
+  (if (fx>= i (len v)) "" (cat (str (at v i)) (if (fx>= (fx+ i 1) (len v)) "" (cat "," (words v (fx+ i 1)))))))
+
+;; Project a success value or none.
+(def- val ((v ht/DevValue)) -> str
+  (match v ((ht/DvNone) "none") ((ht/DvInt x) (cat "int:" (str x))) ((ht/DvBytes b) (cat "bytes:" (s/bytes-to-hex b))) ((ht/DvInterval lo hi) (cat "intv:" (str lo) "," (str hi)))))
+
+;; Project tag, error token, diagnostic and value.
+(def- oc ((o2 ht/DevOutcome)) -> str
+  (cat (str (ht/dev-outcome-tag o2)) ":" (ht/dev-outcome-token o2) ":" (str (ht/dev-outcome-diag o2)) ":" (val (ht/dev-outcome-value o2))))
+
+;; Render an Ok i64 or the full refusal.
+(def- oki ((r (res/Result i64 str))) -> str
+  (match r ((res/Err e) (cat "err:" e)) ((res/Ok x) (str x))))
+
+;; Render an Ok byte string as hex or the full refusal.
+(def- oks ((r (res/Result str str))) -> str
+  (match r ((res/Err e) (cat "err:" e)) ((res/Ok x) (s/bytes-to-hex x))))
+
+;; Render an Ok bank by its consumed bit or the full refusal.
+(def- okb ((r (res/Result o/OtpBank str))) -> str
+  (match r ((res/Err e) (cat "err:" e)) ((res/Ok b) (str (o/otpbank-uds-consumed b)))))
+
+;; Render an Ok (index, payload) pair as index plus payload hex.
+(def- okp ((r (res/Result (pair i64 str) str))) -> str
+  (match r ((res/Err e) (cat "err:" e)) ((res/Ok pr) (cat (str (car pr)) ":" (s/bytes-to-hex (cdr pr))))))
+
+;; Render an Ok next-fresh index as Some value or None.
+(def- okf ((r (res/Option i64))) -> str
+  (match r ((res/Some x) (str x)) ((res/None) "none")))
+
+;; Project a bank pair outcome with the counter value.
+(def- outc ((pr (pair o/OtpBank ht/DevOutcome)) (id i64)) -> str
+  (cat (oc (cdr pr)) "|v=" (str (get (o/otpbank-ctr-vals (car pr)) id))))
+
+;; Project a bank pair outcome with locked banks.
+(def- locks-of ((xs (list i64))) -> str
+  (if (null xs) "empty" (str (car xs))))
+
+;; Project a bank pair outcome with locked banks and UDS sticky bits.
+(def- outl ((pr (pair o/OtpBank ht/DevOutcome))) -> str
+  (cat (oc (cdr pr)) "|locks=" (locks-of (o/otpbank-locked-banks (car pr))) "|global=" (str (o/otpbank-global-locked (car pr))) "|uds-locked=" (str (o/otpbank-uds-locked (car pr))) "|kdf=" (str (o/otpbank-uds-kdf-disabled (car pr)))))
+
+;; Counter caps shared by the tests.
+(def- caps () -> (map i64 i64)
+  (put (put (map) 1 100) 5 200))
+
+;; Main bank with program lock, UDS and four 6-byte slots.
+(def- bank () -> o/OtpBank
+  (o/otp-bank-make t t t t (caps) 4 6 3))
+
+;; Bank geometry and clamps.
+(def- geometry () -> str
+  (let* ((b (bank))
+         (nl (o/otp-bank-make nil nil nil nil (put (map) 1 64) 2 8 2))
+         (small (o/otp-bank-make t nil nil nil (put (map) 1 64) 4 3 3))
+         (ret0 (o/otp-bank-make t nil nil nil (put (map) 1 64) 2 4 0))
+         (ret17 (o/otp-bank-make t nil nil nil (put (map) 1 64) 2 4 17))
+         (big (o/otp-bank-make t nil nil nil (put (map) 1 64) 4097 4 3)))
+    (cat
+      (w/check "bank-prog-lock" (str (o/otpbank-has-prog-lock b)) "t")
+      (w/check "bank-global" (str (o/otpbank-global-locked b)) "nil")
+      (w/check "bank-pbytes" (str (o/otpbank-slot-payload-bytes b)) "6")
+      (w/check "bank-slots-len" (str (len (o/otpbank-slots b))) "4")
+      (w/check "bank-retries" (str (o/otpbank-max-verify-retries b)) "3")
+      (w/check "bank-cap-1" (str (get (o/otpbank-ctr-caps b) 1)) "100")
+      (w/check "bank-cap-5" (str (get (o/otpbank-ctr-caps b) 5)) "200")
+      (w/check "bank-val-1" (str (get (o/otpbank-ctr-vals b) 1)) "0")
+      (w/check "bank-nolock-pbytes" (str (o/otpbank-slot-payload-bytes nl)) "0")
+      (w/check "bank-nolock-slots" (str (len (o/otpbank-slots nl))) "0")
+      (w/check "bank-small-pbytes" (str (o/otpbank-slot-payload-bytes small)) "0")
+      (w/check "bank-small-slots" (str (len (o/otpbank-slots small))) "0")
+      (w/check "bank-retries-low" (str (o/otpbank-max-verify-retries ret0)) "1")
+      (w/check "bank-retries-high" (str (o/otpbank-max-verify-retries ret17)) "16")
+      (w/check "bank-slotcnt-cap" (str (len (o/otpbank-slots big))) "4096")
+      (w/check "id-1" (str (o/otp-counter-id-valid-p 1)) "t")
+      (w/check "id-5" (str (o/otp-counter-id-valid-p 5)) "t")
+      (w/check "id-0" (str (o/otp-counter-id-valid-p 0)) "nil")
+      (w/check "id-6" (str (o/otp-counter-id-valid-p 6)) "nil"))))
+
+;; Sticky locks and one-shot UDS consumption.
+(def- locks () -> str
+  (let* ((b (bank))
+         (nolock (o/otp-bank-make nil nil nil nil (put (map) 1 64) 2 8 2))
+         (global (o/otp-bank-make t nil t t (put (put (map) 1 64) 5 32) 2 8 2))
+         (nouds (o/otp-bank-make t nil nil t (put (map) 1 64) 2 8 2))
+         (nounlock (o/otp-bank-make t nil t nil (put (map) 1 64) 2 8 2))
+         (once (o/otp-bank-consume-uds b))
+         (b1 (match once ((res/Ok bv) bv) ((res/Err _) b)))
+         (twice (o/otp-bank-consume-uds b1)))
+    (cat
+      (w/check "consume-ok" (okb once) "t")
+      (w/check "consume-twice" (okb twice) "err:ERR_RO")
+      (w/check "consume-no-uds" (okb (o/otp-bank-consume-uds nouds)) "err:ERR_NOSYS")
+      (w/check "consume-no-lock" (okb (o/otp-bank-consume-uds nounlock)) "err:ERR_NOSYS")
+      (w/check "lock-per-bank" (outl (o/otp-program-lock b 7)) "0::0:none|locks=7|global=nil|uds-locked=nil|kdf=nil")
+      (w/check "lock-per-bank-neg" (outl (o/otp-program-lock b -1)) "1:ERR_ARG:0:none|locks=empty|global=nil|uds-locked=nil|kdf=nil")
+      (w/check "lock-global" (outl (o/otp-program-lock global 0)) "0::0:none|locks=empty|global=t|uds-locked=nil|kdf=nil")
+      (w/check "lock-lockless" (outl (o/otp-program-lock nolock 0)) "1:ERR_NOSYS:0:none|locks=empty|global=nil|uds-locked=nil|kdf=nil")
+      (w/check "uds-lock-ok" (outl (o/otp-uds-lock b)) "0::0:none|locks=empty|global=nil|uds-locked=t|kdf=t")
+      (w/check "uds-lock-no-uds" (outl (o/otp-uds-lock nouds)) "1:ERR_NOSYS:0:none|locks=empty|global=nil|uds-locked=nil|kdf=nil")
+      (w/check "all-locked-empty" (str (o/otp-all-locked-p b)) "nil")
+      (w/check "all-locked-global" (str (o/otp-all-locked-p (car (o/otp-program-lock global 0)))) "t")
+      (w/check "owner-available" (str (o/otp-owner-counter-available-p b)) "t")
+      (w/check "owner-locked" (str (o/otp-owner-counter-available-p (car (o/otp-program-lock global 0)))) "nil")
+      (w/check "owner-global-before" (str (o/otp-owner-counter-available-p global)) "t")
+      (w/check "locked-fresh-0" (str (o/otp-bank-locked-p b 0)) "nil")
+      (w/check "locked-fresh-1" (str (o/otp-bank-locked-p b 1)) "nil")
+      (w/check "locked-per-7" (str (o/otp-bank-locked-p (car (o/otp-program-lock b 7)) 7)) "t")
+      (w/check "locked-per-8" (str (o/otp-bank-locked-p (car (o/otp-program-lock b 7)) 8)) "nil")
+      (w/check "locked-global-5" (str (o/otp-bank-locked-p (car (o/otp-program-lock global 0)) 5)) "t")
+      (w/check "locked-global-0" (str (o/otp-bank-locked-p (car (o/otp-program-lock global 0)) 0)) "t"))))
+
+;; Counter capacity, reads and monotone burns.
+(def- counters () -> str
+  (let* ((b (bank))
+         (capmax (o/otp-bank-make t nil nil nil (put (map) 1 65535) 0 4 3))
+         (capover (o/otp-bank-make t nil nil nil (put (map) 1 65536) 0 4 3))
+         (capzero (o/otp-bank-make t nil nil nil (put (map) 1 0) 0 4 3))
+         (lockbank (o/otp-bank-make t t nil nil (put (map) 1 100) 0 4 3))
+         (locked (o/otp-program-lock lockbank 1))
+         (opcap (o/otp-bank-make t nil nil nil (put (map) 6 64) 0 4 3))
+         (a10 (o/otp-counter-advance b 1 10))
+         (noop (o/otp-counter-advance (car a10) 1 10))
+         (under (o/otp-counter-advance (car a10) 1 9))
+         (over (o/otp-counter-advance b 1 101))
+         (atcap (o/otp-counter-advance b 1 100)))
+    (cat
+      (w/check "cap-100" (oki (o/otp-counter-capacity b 1)) "100")
+      (w/check "cap-max" (oki (o/otp-counter-capacity capmax 1)) "65535")
+      (w/check "cap-over" (oki (o/otp-counter-capacity capover 1)) "err:ERR_ARG")
+      (w/check "cap-zero" (oki (o/otp-counter-capacity capzero 1)) "err:ERR_ARG")
+      (w/check "cap-missing" (oki (o/otp-counter-capacity b 3)) "err:ERR_ARG")
+      (w/check "cap-bad-id" (oki (o/otp-counter-capacity opcap 6)) "err:ERR_ARG")
+      (w/check "read-0" (oki (o/otp-counter-read b 1)) "0")
+      (w/check "read-missing" (oki (o/otp-counter-read b 3)) "err:ERR_ARG")
+      (w/check "advance-10" (outc a10 1) "0::0:int:10|v=10")
+      (w/check "advance-noop" (outc noop 1) "0::0:int:10|v=10")
+      (w/check "advance-under" (outc under 1) "1:ERR_ARG:10:none|v=10")
+      (w/check "advance-over" (outc over 1) "1:ERR_LIMIT:100:none|v=0")
+      (w/check "advance-atcap" (outc atcap 1) "0::0:int:100|v=100")
+      (w/check "advance-locked" (outc (o/otp-counter-advance (car locked) 1 5) 1) "1:ERR_RO:1:none|v=0")
+      (w/check "advance-sim-ok" (outc (o/otp-counter-advance-sim b 1 10 -1 -1 0) 1) "0::0:int:10|v=10")
+      (w/check "advance-sim-cut" (outc (o/otp-counter-advance-sim b 1 10 5 -1 0) 1) "3:ERR_DEV_FAULT:5:none|v=5")
+      (w/check "advance-sim-weak" (outc (o/otp-counter-advance-sim b 1 10 -1 2 3) 1) "3:ERR_DEV_FAULT:2:none|v=2")
+      (w/check "advance-sim-weak-ok" (outc (o/otp-counter-advance-sim b 1 4 -1 2 2) 1) "0::0:int:4|v=4")
+      (w/check "read-10" (oki (o/otp-counter-read (car a10) 1)) "10"))))
+
+;; Slot rows, epoch order and fresh burns.
+(def- slots () -> str
+  (let* ((p6 (w/raw "01020304abcd"))
+         (p4 (w/raw "01000000"))
+         (row6 (o/otp-slot-encode p6))
+         (rows (vec (w/raw "0000000000000000") (w/raw "01020304abcd2100") (w/raw "0000000000000000") (w/raw "0000000000000000")))
+         (raw (o/otp-bank-with-raw-slots t (caps) 6 rows))
+         (empty (o/otp-bank-with-raw-slots t (caps) 6 (vec (w/raw "0000000000000000") (w/raw "0000000000000000"))))
+         (order (o/otp-bank-with-raw-slots t (caps) 6 (vec (w/raw "05060708090a2400") (w/raw "01020304abcd2100"))))
+         (equal-ep (o/otp-bank-with-raw-slots t (caps) 6 (vec (w/raw "01020304abcd2100") (w/raw "01020304abcd2100"))))
+         (sz8 (w/raw "05060708090a0b0c"))
+         (fresh (o/otp-bank-make t nil nil nil (caps) 4 6 3))
+         (burned (o/otp-slot-burn fresh 0 p6))
+         (lockburn (o/otp-bank-make t t nil nil (caps) 4 6 3))
+         (lockedburn (o/otp-program-lock lockburn 0))
+         (lowpay (w/raw "00000001abcd")))
+    (cat
+      (w/check "zero-bits" (str (o/otp-zero-bits p6)) "33")
+      (w/check "zero-bits-4" (str (o/otp-zero-bits p4)) "31")
+      (w/check "all-zero-t" (str (o/otp-all-zero-p (w/raw "0000"))) "t")
+      (w/check "all-zero-nil" (str (o/otp-all-zero-p (w/raw "0100"))) "nil")
+      (w/check "epoch-6" (str (o/otp-slot-epoch p6)) "16909060")
+      (w/check "epoch-8" (str (o/otp-slot-epoch sz8)) "84281096")
+      (w/check "epoch-short" (str (o/otp-slot-epoch (w/raw "010203"))) "-1")
+      (w/check "encode-6" (oks row6) "01020304abcd2100")
+      (w/check "encode-4" (oks (o/otp-slot-encode p4)) "010000001f00")
+      (w/check "encode-short" (oks (o/otp-slot-encode (w/raw "010203"))) "err:ERR_ARG")
+      (w/check "encode-epoch0" (oks (o/otp-slot-encode (w/raw "00000000010203"))) "err:ERR_ARG")
+      (w/check "verify-good" (str (o/otp-slot-verify (w/raw "01020304abcd2100"))) "t")
+      (w/check "verify-flip" (str (o/otp-slot-verify (w/raw "01020304abcd2000"))) "nil")
+      (w/check "verify-zero" (str (o/otp-slot-verify (w/raw "0000000000000000"))) "nil")
+      (w/check "verify-sized" (str (o/otp-slot-verify-sized (w/raw "01020304abcd2100") 6)) "t")
+      (w/check "verify-sized-bad" (str (o/otp-slot-verify-sized (w/raw "01020304abcd2100") 4)) "nil")
+      (w/check "slot-count" (str (o/otp-slot-count raw)) "4")
+      (w/check "slot-count-nolock" (str (o/otp-slot-count (o/otp-bank-with-raw-slots nil (caps) 6 (vec (w/raw "01020304abcd2100") (w/raw "05060708090a2400"))))) "0")
+      (w/check "slot-read-1" (oc (o/otp-slot-read raw 1)) "0::0:bytes:01020304abcd2100")
+      (w/check "slot-read-oob" (oc (o/otp-slot-read raw 4)) "1:ERR_ARG:4:none")
+      (w/check "slot-read-nolock" (oc (o/otp-slot-read (o/otp-bank-make nil nil nil nil (put (map) 1 64) 2 8 2) 0)) "1:ERR_NOSYS:0:none")
+      (w/check "select-active" (okp (o/otp-slot-select-active raw)) "1:01020304abcd")
+      (w/check "select-empty" (okp (o/otp-slot-select-active empty)) "err:ERR_NOT_FOUND")
+      (w/check "select-corrupt" (okp (o/otp-slot-select-active order)) "err:ERR_CORRUPT")
+      (w/check "next-fresh-0" (okf (o/otp-slot-next-fresh empty)) "0")
+      (w/check "next-fresh-2" (okf (o/otp-slot-next-fresh raw)) "2")
+      (w/check "next-fresh-none" (okf (o/otp-slot-next-fresh (o/otp-bank-with-raw-slots t (caps) 6 (vec (w/raw "01020304abcd2100"))))) "none")
+      (w/check "select-equal-epochs" (okp (o/otp-slot-select-active equal-ep)) "err:ERR_CORRUPT")
+      (w/check "burn-ok" (oc (cdr burned)) "0::0:int:0")
+      (w/check "burn-readback" (oc (o/otp-slot-read (car burned) 0)) "0::0:bytes:01020304abcd2100")
+      (w/check "burn-active" (okp (o/otp-slot-select-active (car burned))) "0:01020304abcd")
+      (w/check "burn-next-fresh" (okf (o/otp-slot-next-fresh (car burned))) "1")
+      (w/check "burn-sim-cut" (oc (cdr (o/otp-slot-burn-sim fresh 0 p6 10))) "3:ERR_DEV_FAULT:10:none")
+      (w/check "burn-sim-full" (oc (cdr (o/otp-slot-burn-sim fresh 0 p6 -1))) "0::0:int:0")
+      (w/check "burn-locked" (oc (cdr (o/otp-slot-burn (car lockedburn) 0 p6))) "1:ERR_RO:0:none")
+      (w/check "burn-sim-locked" (oc (cdr (o/otp-slot-burn-sim (car lockedburn) 0 p6 -1))) "1:ERR_RO:0:none")
+      (w/check "burn-stale-epoch" (oc (cdr (o/otp-slot-burn (car burned) 1 lowpay))) "1:ERR_ARG:1:none")
+      (w/check "burn-occupied" (oc (cdr (o/otp-slot-burn (car burned) 0 (w/raw "05060708090a")))) "1:ERR_STATE:0:none")
+      (w/check "burn-oob" (oc (cdr (o/otp-slot-burn fresh 4 p6))) "1:ERR_ARG:16909060:none"))))
+
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (geometry) (locks) (counters) (slots))))

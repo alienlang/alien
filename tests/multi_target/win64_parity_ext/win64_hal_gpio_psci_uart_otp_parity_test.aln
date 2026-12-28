@@ -1,0 +1,96 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Offline HAL GPIO, PSCI, UART and OTP parity against known answers at both optimization levels.
+;;; Scope: os.hal_gpio (cfg/grant predicates, frozen register tables, config/read/write begins
+;;;   and full config/read step chains); os.hal_psci (conduit/method, MPIDR/version/ret helpers,
+;;;   outcomes, CPU record, begins, version/features/CPU_ON/AFFINITY_INFO/CPU_OFF steps, PlatformOps wiring);
+;;;   os.hal_uart (cfg gates, frozen tables, RX-error latch, divisor begins, init/TX/RX polls);
+;;;   os.hal_otp (bank geometry/clamps, sticky locks, UDS consume, counter capacity/reads/burns,
+;;;   slot zero-bits/epoch/encode/verify, slot read/select/next-fresh).
+;;; Omitted exports: none of the four modules' exported functions is omitted; every exported
+;;;   non-constant helper, begin and step is exercised at least once. Pure constants are
+;;;   asserted through tables, begins, feature steps and the PlatformOps record (GPIO kinds/pins/offsets, PSCI FIDs, UART widths/caps).
+;;; Fixtures print actual computed values on every check and end with the completion marker.
+;;; Run at the repo root; --no-skip requires Wine and the Win64 linker. The harness sets a private WINEPREFIX per suite run and removes it on exit; unset WINEPREFIX when invoking the suite directly so this guard does not fire.
+
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Retain duplicate imports so the exact list cannot accidentally allow them.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; The harness has already checked AMD64 and ruled out delayed imports.
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (import-names (pe/pefile-imports f) 0 nil)))
+       (if (equal names (list "kernel32.dll" "ws2_32.dll")) t
+         (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Refuse any DLL beyond the two stock runtime imports before starting Wine.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Give every run distinct logs; serialize Wine runs within the private prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; A reference must pass its embedded known answers; every transcript must be exact and tamper-sensitive.
+(def- check-one ((st (list i64)) (b h/Build) (run h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b)) (got (at run 1))
+         (s1 (h/check-run st (cat tag " runs") run))
+         (quiet (equal (at run 2) ""))
+         (ok (and (fx= (at run 0) 0) quiet (h/same? want got)))
+         (s2 (tally3-check s1 (cat tag claim) ok)))
+    (if (and (fx= (at run 0) 0) (not quiet)) (print (cat "    unexpected stderr: " (at run 2))) nil)
+    (tally3-check s2 (cat tag " rejects all transcript tampering") (and ok (h/tampering-refused? got)))))
+
+;; Record Linux -O1 reference transcripts only after validating status and completeness.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (run (car rs)) (text (at run 1))
+           (next (check-one st b run text " gives complete known answers")))
+      (references next (cdr bs) (cdr rs) (if (fx= (nth 1 next) (nth 1 st)) (put out (h/title b) text) out)))))
+
+;; Compare each fixture with the validated Linux -O1 reference of the same title.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (compare (check-one st (car bs) (car rs) (get-or refs (h/title (car bs)) "") " gives byte-identical complete output")
+      (cdr bs) (cdr rs) refs)))
+
+;; Check linked images before executing either Win64 optimization level.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (compare linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Share compiler slots exactly as the other harness suites do under ALIEN_MT_JOBS.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (list "gpio" "psci" "uart" "otp")) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 l2 wins)) (fix "tests/multi_target/fixtures/win64_hal_gpio_psci_uart_otp_parity")
+         (built (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (compare (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Use the shared fail-closed interface and insist on a harness-owned Wine prefix.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_hal_gpio_psci_uart_otp_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_hal_gpio_psci_uart_otp_parity: unset WINEPREFIX for private Wine cleanup") 1)))

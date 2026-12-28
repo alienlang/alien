@@ -1,0 +1,198 @@
+;;; os.hal_psci: conduits, MPIDR/version helpers, CPU_ON ack and PlatformOps wiring. Note: both psci-platform-ops and hal_core hal-platform-ok-p cap cpu-count at 1..4096; this fixture checks that shared limit at 4096 (ok) and 4097/0 (ERR_ARG).
+(import os.hal_psci :as p)
+(import os.hal_types :as ht)
+(import result :as res)
+(import str :as s)
+(import w :as w)
+
+;; Join scalar words with commas.
+(def- words ((v (vec i64)) (i i64)) -> str
+  (if (fx>= i (len v)) "" (cat (str (at v i)) (if (fx>= (fx+ i 1) (len v)) "" (cat "," (words v (fx+ i 1)))))))
+
+;; Project DrvState phase, scalar words and accumulator bytes as hex.
+(def- st ((x ht/DrvState)) -> str
+  (cat (str (ht/drvstate-phase x)) "|" (words (ht/drvstate-words x) 0) "|" (s/bytes-to-hex (ht/drvstate-bytes x))))
+
+;; Project one BusOp with every field.
+(def- op ((o ht/BusOp)) -> str
+  (match o
+    ((ht/MmioRd win off wd tg) (cat "rd:" (str win) "," (str off) "," (str wd) "," (str tg)))
+    ((ht/MmioWr win off wd lo hi) (cat "wr:" (str win) "," (str off) "," (str wd) "," (str lo) "," (str hi)))
+    ((ht/Fence k) (cat "fence:" (str k)))
+    ((ht/WaitEvent k d) (cat "wait:" (str k) "," (str d)))
+    ((ht/DelayUs u) (cat "delay:" (str u)))
+    ((ht/DmaSync i l d) (cat "dma:" (str i) "," (str l) "," (str d)))
+    ((ht/FwCall c f a b x tg) (cat "fw:" (str c) "," (str f) "," (str a) "," (str b) "," (str x) "," (str tg)))))
+
+;; Project the op list in emitted order.
+(def- ops ((xs (list ht/BusOp)) (i i64)) -> str
+  (if (fx>= i (len xs)) "" (cat (op (at xs i)) (if (fx>= (fx+ i 1) (len xs)) "" (cat ";" (ops xs (fx+ i 1)))))))
+
+;; Project a success value or none.
+(def- val ((v ht/DevValue)) -> str
+  (match v ((ht/DvNone) "none") ((ht/DvInt x) (cat "int:" (str x))) ((ht/DvBytes b) (cat "bytes:" (s/bytes-to-hex b))) ((ht/DvInterval lo hi) (cat "intv:" (str lo) "," (str hi)))))
+
+;; Project tag, error token, diagnostic and value.
+(def- oc ((o ht/DevOutcome)) -> str
+  (cat (str (ht/dev-outcome-tag o)) ":" (ht/dev-outcome-token o) ":" (str (ht/dev-outcome-diag o)) ":" (val (ht/dev-outcome-value o))))
+
+;; Project the next state, emitted ops, done bit and outcome.
+(def- step ((x ht/DrvStep)) -> str
+  (cat (st (ht/drvstep-state x)) "||" (str (len (ht/drvstep-ops x))) ":" (ops (ht/drvstep-ops x) 0) "||" (str (ht/drvstep-done x)) "||" (oc (ht/drvstep-out x))))
+
+;; Render an Ok conduit or the full refusal.
+(def- okc ((r (res/Result i64 str))) -> str
+  (match r ((res/Err e) (cat "err:" e)) ((res/Ok x) (str x))))
+
+;; Render a platform-ops record with every wired field, the reset/off begin states, the legacy CPU_ON begin and the shared step.
+(def- okp ((r (res/Result ht/PlatformOps str))) -> str
+  (match r ((res/Err e) (cat "err:" e)) ((res/Ok po)
+    (cat (str (ht/platformops-arch po)) "," (str (ht/platformops-reset-methods po)) "," (str (ht/platformops-off-methods po)) "," (str (ht/platformops-psci-conduit po)) "," (str (ht/platformops-psci-version po)) "," (str (ht/platformops-slp-typa po)) "," (str (ht/platformops-slp-typb po)) "," (str (ht/platformops-dma-reset-qualified po)) "," (str (ht/platformops-cpu-count po)) "|R=" (st ((ht/platformops-reset-begin po) 1)) "|F=" (st ((ht/platformops-off-begin po) 1)) "|L=" (st ((ht/platformops-cpu-on-begin po) 77312841336 4096)) "|S=" (step ((ht/platformops-step po) (p/psci-version-begin 1) (ht/EvStart)))))))
+
+;; Render a bound platform-ops record with the base wiring and the ctx-id bound CPU_ON begin.
+(def- okb ((r (res/Result ht/PlatformOpsBound str))) -> str
+  (match r ((res/Err e) (cat "err:" e)) ((res/Ok pb)
+    (cat (okp (res/Ok (ht/platformopsbound-base pb))) "|B=" (st ((ht/platformopsbound-cpu-on-begin-bound pb) 77312841336 4096 77))))))
+
+;; Conduits, MPIDR normalization and PSCI version packing.
+(def- helpers () -> str
+  (cat
+    (w/check "conduit-hvc" (str (p/psci-conduit-valid-p 1)) "t")
+    (w/check "conduit-smc" (str (p/psci-conduit-valid-p 2)) "t")
+    (w/check "conduit-0" (str (p/psci-conduit-valid-p 0)) "nil")
+    (w/check "conduit-3" (str (p/psci-conduit-valid-p 3)) "nil")
+    (w/check "method-hvc" (okc (p/psci-conduit-from-method "hvc")) "1")
+    (w/check "method-smc" (okc (p/psci-conduit-from-method "smc")) "2")
+    (w/check "method-upper" (okc (p/psci-conduit-from-method "HVC")) "err:ERR_ARG")
+    (w/check "method-empty" (okc (p/psci-conduit-from-method "")) "err:ERR_ARG")
+    (w/check "method-suffix" (okc (p/psci-conduit-from-method "hvcx")) "err:ERR_ARG")
+    (w/check "mpidr-normal" (str (p/psci-normalize-mpidr 1176841246328)) "77312841336")
+    (w/check "mpidr-normal-max" (str (p/psci-normalize-mpidr 1095233437695)) "1095233437695")
+    (w/check "mpidr-canon" (str (p/psci-mpidr-canonical-p 77312841336)) "t")
+    (w/check "mpidr-canon-max" (str (p/psci-mpidr-canonical-p 1095233437695)) "t")
+    (w/check "mpidr-canon-over" (str (p/psci-mpidr-canonical-p 1095233437696)) "nil")
+    (w/check "mpidr-canon-bit40" (str (p/psci-mpidr-canonical-p 1176824469112)) "nil")
+    (w/check "mpidr-canon-bit24" (str (p/psci-mpidr-canonical-p 77329618552)) "nil")
+    (w/check "mpidr-canon-neg" (str (p/psci-mpidr-canonical-p -1)) "nil")
+    (w/check "version-major-2" (str (p/psci-version-major 131072)) "2")
+    (w/check "version-minor-2" (str (p/psci-version-minor 131074)) "2")
+    (w/check "version-pack-1-2" (str (p/psci-version-pack 1 2)) "65538")
+    (w/check "version-pack-max" (str (p/psci-version-pack 32767 65535)) "2147483647")
+    (w/check "version-pack-0-2" (str (p/psci-version-pack 0 2)) "2")
+    (w/check "version-ok-0.2" (str (p/psci-version-ok-p 2)) "t")
+    (w/check "version-ok-0.1" (str (p/psci-version-ok-p 1)) "nil")
+    (w/check "version-ok-1.0" (str (p/psci-version-ok-p 65536)) "t")
+    (w/check "version-ok-max" (str (p/psci-version-ok-p 2147483647)) "t")
+    (w/check "version-ok-over" (str (p/psci-version-ok-p 2147549184)) "nil")
+    (w/check "version-ok-neg" (str (p/psci-version-ok-p -1)) "nil")
+    (w/check "features-1.0" (str (p/psci-supports-features-p 65536)) "t")
+    (w/check "features-0.2" (str (p/psci-supports-features-p 2)) "nil")
+    (w/check "features-0.1" (str (p/psci-supports-features-p 1)) "nil")
+    (w/check "decode-minus1" (str (p/psci-decode-ret 4294967295)) "-1")
+    (w/check "decode-minus6" (str (p/psci-decode-ret 4294967290)) "-6")
+    (w/check "decode-zero" (str (p/psci-decode-ret 0)) "0")
+    (w/check "decode-intmin" (str (p/psci-decode-ret 2147483648)) "-2147483648")
+    (w/check "decode-intmax" (str (p/psci-decode-ret 2147483647)) "2147483647")
+    (w/check "encode-minus1" (str (p/psci-encode-ret -1)) "4294967295")
+    (w/check "encode-minus6" (str (p/psci-encode-ret -6)) "4294967290")
+    (w/check "encode-intmin" (str (p/psci-encode-ret -2147483648)) "2147483648")
+    (w/check "fid-version" (str (p/PSCI-FID-VERSION)) "2214592512")
+    (w/check "fid-cpu-on" (str (p/PSCI-FID-CPU-ON)) "3288334339")
+    (w/check "fid-affinity" (str (p/PSCI-FID-AFFINITY-INFO)) "3288334340")
+    (w/check "fid-sys-off" (str (p/PSCI-FID-SYSTEM-OFF)) "2214592520")
+    (w/check "fid-sys-reset" (str (p/PSCI-FID-SYSTEM-RESET)) "2214592521")
+    (w/check "fid-features" (str (p/PSCI-FID-FEATURES)) "2214592522")
+    (w/check "fid-cpu-off" (str (p/PSCI-FID-CPU-OFF)) "2214592514")))
+
+;; Outcome mapping and CPU-table acknowledgement.
+(def- outcomes () -> str
+  (let* ((canon 77312841336)
+         (done (ht/make-drvstep (ht/make-drvstate 4 (vec 3 1 canon 4096 77 1 64 100000 0 77) "") nil t (ht/DevOk (ht/DvInt canon) 0)))
+         (back (ht/make-drvstep (ht/make-drvstate 5 (vec 3 1 canon 4096 77 1 64 100000 0 77) "") nil t (ht/DevOk (ht/DvInt canon) 0)))
+         (stale (ht/make-drvstep (ht/make-drvstate 4 (vec 3 1 canon 4096 77 1 64 100000 0 88) "") nil t (ht/DevOk (ht/DvInt canon) 0))))
+    (cat
+      (w/check "ret-minus1" (oc (p/psci-ret-to-outcome -1)) "1:ERR_DEV_FAULT:-1:none")
+      (w/check "ret-minus4" (oc (p/psci-ret-to-outcome -4)) "1:ERR_DEV_FAULT:-4:none")
+      (w/check "ret-minus100" (oc (p/psci-ret-to-outcome -100)) "1:ERR_DEV_FAULT:-100:none")
+      (w/check "record-online" (str (get (p/psci-cpu-record-outcome (map) canon 77 done) canon)) "2")
+      (w/check "record-back" (str (get (p/psci-cpu-record-outcome (put (map) canon 2) canon 77 back) canon)) "2")
+      (w/check "record-back-off" (str (get (p/psci-cpu-record-outcome (put (map) canon 0) canon 77 back) canon)) "3")
+      (w/check "record-stale" (str (get (p/psci-cpu-record-outcome (put (map) canon 0) canon 77 stale) canon)) "0")
+      (w/check "schedulable-online" (str (p/psci-cpu-schedulable-p (put (map) canon 2) canon)) "t")
+      (w/check "schedulable-off" (str (p/psci-cpu-schedulable-p (put (map) canon 0) canon)) "nil")
+      (w/check "schedulable-absent" (str (p/psci-cpu-schedulable-p (map) canon)) "nil"))))
+
+;; Every begin state carries its op words.
+(def- begins () -> str
+  (cat
+    (w/check "begin-version" (st (p/psci-version-begin 1)) "0|1,1|")
+    (w/check "begin-features" (st (p/psci-features-begin 2 65536 3288334339)) "0|2,2,65536,3288334339|")
+    (w/check "begin-cpu-on" (st (p/psci-cpu-on-begin 1 77312841336 4096 77 1 64 100000 77)) "0|3,1,77312841336,4096,77,1,64,100000,0,77|")
+    (w/check "begin-cpu-off" (st (p/psci-cpu-off-begin 2)) "0|4,2|")
+    (w/check "begin-sys-off" (st (p/psci-system-off-begin 1)) "0|5,1|")
+    (w/check "begin-sys-reset" (st (p/psci-system-reset-begin 2)) "0|6,2|")
+    (w/check "begin-legacy" (st (p/psci-cpu-on-begin-legacy 77312841336 4096)) "0|7,0|")
+    (w/check "begin-reset-hvc" (st (p/psci-reset-begin-hvc 1)) "0|6,1|")
+    (w/check "begin-reset-hvc-bad" (st (p/psci-reset-begin-hvc 0)) "0|0,0|")
+    (w/check "begin-off-smc" (st (p/psci-off-begin-smc 1)) "0|5,2|")
+    (w/check "begin-cpu-on-hvc" (st (p/psci-cpu-on-begin-hvc 77312841336 4096 77)) "0|3,1,77312841336,4096,77,0,64,100000,0,77|")
+    (w/check "begin-reset-smc" (st (p/psci-reset-begin-smc 1)) "0|6,2|")
+    (w/check "begin-reset-smc-bad" (st (p/psci-reset-begin-smc 0)) "0|0,0|")
+    (w/check "begin-off-hvc" (st (p/psci-off-begin-hvc 1)) "0|5,1|")
+    (w/check "begin-off-hvc-bad" (st (p/psci-off-begin-hvc 0)) "0|0,0|")
+    (w/check "begin-cpu-on-smc" (st (p/psci-cpu-on-begin-smc 77312841336 4096 77)) "0|3,2,77312841336,4096,77,0,64,100000,0,77|")))
+
+;; Firmware-call chains for version, features and CPU_ON.
+(def- steps () -> str
+  (let* ((v0 (p/psci-version-begin 1))
+         (v1 (p/psci-step v0 (ht/EvStart)))
+         (v2 (p/psci-step (ht/drvstep-state v1) (ht/EvRead 1 131072 0)))
+         (v3 (p/psci-step (ht/drvstep-state v1) (ht/EvRead 1 1 0)))
+         (f0 (p/psci-features-begin 1 65536 3288334339))
+         (f1 (p/psci-step f0 (ht/EvStart)))
+         (c0 (p/psci-cpu-on-begin 1 1176841246328 4096 77 1 64 100000 77))
+         (c1 (p/psci-step c0 (ht/EvStart)))
+         (c2 (p/psci-step (ht/drvstep-state c1) (ht/EvRead 3 4294967292 0)))
+         (c3 (p/psci-step (ht/drvstep-state c1) (ht/EvRead 3 4294967293 0)))
+         (o0 (p/psci-cpu-off-begin 2))
+         (o1 (p/psci-step o0 (ht/EvStart)))
+         (o2 (p/psci-step (ht/drvstep-state o1) (ht/EvRead 5 0 0)))
+         (s0 (p/psci-system-off-begin 1))
+         (s1 (p/psci-step s0 (ht/EvStart)))
+         (s2 (p/psci-step (ht/drvstep-state s1) (ht/EvRead 6 0 0)))
+         (r0 (p/psci-system-reset-begin 1))
+         (r1 (p/psci-step r0 (ht/EvStart)))
+         (r2 (p/psci-step (ht/drvstep-state r1) (ht/EvRead 7 0 0)))
+         (a0 (p/psci-cpu-on-begin 1 1176841246328 4096 77 1 64 100000 77))
+         (a1 (p/psci-step a0 (ht/EvStart)))
+         (a2 (p/psci-step (ht/drvstep-state a1) (ht/EvRead 3 0 0)))
+         (a3 (p/psci-step (ht/drvstep-state a2) (ht/EvRead 4 0 0)))
+         (a4 (p/psci-step (ht/drvstep-state a3) (ht/EvComplete 77312841336 77))))
+    (cat
+      (w/check "step-version-start" (step v1) "1|1,1|||1:fw:1,2214592512,0,0,0,1||nil||0::0:none")
+      (w/check "step-version-ok" (step v2) "1|1,1|||0:||t||0::0:int:131072")
+      (w/check "step-version-bad" (step v3) "1|1,1|||0:||t||1:ERR_DEV_FAULT:1:none")
+      (w/check "step-features-start" (step f1) "1|2,1,65536,3288334339|||1:fw:1,2214592522,3288334339,0,0,2||nil||0::0:none")
+      (w/check "step-cpu-on-start" (step c1) "1|3,1,77312841336,4096,77,1,64,100000,0,77|||1:fw:1,3288334339,77312841336,4096,77,3||nil||0::0:none")
+      (w/check "step-cpu-on-already" (step c2) "5|3,1,77312841336,4096,77,1,64,100000,0,77|||0:||t||0::0:int:77312841336")
+      (w/check "step-cpu-on-denied" (step c3) "1|3,1,77312841336,4096,77,1,64,100000,0,77|||0:||t||1:ERR_DEV_FAULT:-3:none")
+      (w/check "step-cpu-off-start" (step o1) "1|4,2|||1:fw:2,2214592514,0,0,0,5||nil||0::0:none")
+      (w/check "step-cpu-off-read" (step o2) "1|4,2|||0:||t||3:ERR_DEV_FAULT:0:none")
+      (w/check "step-sys-off-start" (step s1) "1|5,1|||1:fw:1,2214592520,0,0,0,6||nil||0::0:none")
+      (w/check "step-sys-off-read" (step s2) "1|5,1|||0:||t||3:ERR_DEV_FAULT:0:none")
+      (w/check "step-sys-reset-start" (step r1) "1|6,1|||1:fw:1,2214592521,0,0,0,7||nil||0::0:none")
+      (w/check "step-sys-reset-read" (step r2) "1|6,1|||0:||t||3:ERR_DEV_FAULT:0:none")
+      (w/check "step-affinity-start" (step a2) "2|3,1,77312841336,4096,77,1,64,100000,0,77|||1:fw:1,3288334340,77312841336,0,0,4||nil||0::0:none")
+      (w/check "step-affinity-on" (step a3) "3|3,1,77312841336,4096,77,1,64,100000,0,77|||1:wait:2,100000||nil||0::0:none")
+      (w/check "step-cpu-on-done" (step a4) "4|3,1,77312841336,4096,77,1,64,100000,0,77|||0:||t||0::0:int:77312841336")
+      (w/check "platform-ok" (okp (p/psci-platform-ops 1 65536 t 4)) "2,1,1,1,65536,-1,-1,t,4|R=0|6,1||F=0|5,1||L=0|7,0||S=1|1,1|||1:fw:1,2214592512,0,0,0,1||nil||0::0:none")
+      (w/check "platform-ok-4096" (okp (p/psci-platform-ops 2 131072 nil 4096)) "2,1,1,2,131072,-1,-1,nil,4096|R=0|6,2||F=0|5,2||L=0|7,0||S=1|1,1|||1:fw:1,2214592512,0,0,0,1||nil||0::0:none")
+      (w/check "platform-conduit-0" (okp (p/psci-platform-ops 0 65536 t 4)) "err:ERR_ARG")
+      (w/check "platform-version-0.1" (okp (p/psci-platform-ops 1 1 t 4)) "err:ERR_ARG")
+      (w/check "platform-cpu-over" (okp (p/psci-platform-ops 1 65536 t 4097)) "err:ERR_ARG")
+      (w/check "platform-cpu-zero" (okp (p/psci-platform-ops 1 65536 t 0)) "err:ERR_ARG")
+      (w/check "platform-bound-ok" (okb (p/psci-platform-ops-bound 2 65536 t 4)) "2,1,1,2,65536,-1,-1,t,4|R=0|6,2||F=0|5,2||L=0|7,0||S=1|1,1|||1:fw:1,2214592512,0,0,0,1||nil||0::0:none|B=0|3,2,77312841336,4096,77,0,64,100000,0,77|")
+      (w/check "platform-bound-ok-hvc" (okb (p/psci-platform-ops-bound 1 65536 t 4)) "2,1,1,1,65536,-1,-1,t,4|R=0|6,1||F=0|5,1||L=0|7,0||S=1|1,1|||1:fw:1,2214592512,0,0,0,1||nil||0::0:none|B=0|3,1,77312841336,4096,77,0,64,100000,0,77|")
+      (w/check "platform-bound-bad" (okb (p/psci-platform-ops-bound 0 65536 t 4)) "err:ERR_ARG"))))
+
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (helpers) (outcomes) (begins) (steps))))
