@@ -184,6 +184,120 @@
         (expect-err "ERR_NOT_FOUND" (cdr (tcall (car closed) r st "TOK_VOCAB_SIZE" (list id))))
         (car closed)))))
 
+;; Build GPT-2's forward alphabet from the retained Latin-1 ranges. Missing bytes
+;; consume successive Unicode scalars from U+0100, independently of the decoder.
+(def- gpt2-vocab-rows ((b i64) (extra i64) (out !strbuf)) -> str
+  (if (= b 256)
+    (strbuf-to-str (strbuf-push-byte! out 125))
+    (let* ((kept (or (and (>= b 33) (<= b 126)) (and (>= b 161) (<= b 172)) (>= b 174)))
+           (cp (if kept b (+ 256 extra))) (hex "0123456789abcdef")
+           (field (cat (if (= b 0) "" ",") "\"\\u" (if (< cp 256) "00" "01")
+                       (bytes-byte (byte hex (fxand (fxshr cp 4) 15))) (bytes-byte (byte hex (fxand cp 15)))
+                       "\":" (str (- 255 b)))))
+      (gpt2-vocab-rows (+ b 1) (if kept extra (+ extra 1)) (strbuf-push-str! out field)))))
+
+;; Populate all dense IDs in order and build the exact expected binary decode.
+(def- dense-ids! ((ptr i64) (i i64) (out !strbuf)) -> str !ffi
+  (if (= i 256)
+    (strbuf-to-str out)
+    (progn
+      (ffi-write-i32 ptr (* i 4) i)
+      (dense-ids! ptr (+ i 1) (strbuf-push-byte! out (- 255 i))))))
+
+;; Exercise both ends of the dense inverse lookup, including NUL and non-UTF-8 output.
+(def- test-dense-bpe ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let ((vp (cat dir "/dense.json")) (mp (cat dir "/dense-merges.txt")))
+    (write-file vp (gpt2-vocab-rows 0 0 (strbuf-push-byte! (strbuf-new 4096) 123)))
+    (write-file mp "#version: 0.2\n")
+    (let* ((loaded (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp)))
+           (ctx (car loaded)) (id (str (value "load dense BPE" (cdr loaded))))
+           (dst (value "dense IDs" (rt/rt-tensor-alloc! st (rt/DT-I32) (list 256) nil)))
+           (ptr (rt/tensorslot-host-ptr dst)) (h (str (rt/tensorslot-handle dst)))
+           (expected (dense-ids! ptr 0 (strbuf-new 256))))
+      (check "dense vocab size" (= (value "dense size" (cdr (tcall ctx r st "TOK_VOCAB_SIZE" (list id)))) 256))
+      (check "dense decode all 256 GPT-2 bytes"
+             (equal (value "dense decode" (cdr (tcall ctx r st "TOK_DECODE" (list id h)))) expected))
+      (ffi-write-i32 ptr 0 -1)
+      (expect-err "ERR_TOKENIZER_OOV" (cdr (tcall ctx r st "TOK_DECODE" (list id h "1"))))
+      (ffi-write-i32 ptr 0 256)
+      (expect-err "ERR_TOKENIZER_OOV" (cdr (tcall ctx r st "TOK_DECODE" (list id h "1"))))
+      (value "close dense BPE" (cdr (tcall ctx r st "TOK_CLOSE" (list id))))
+      0)))
+
+;; U+0120 spells a space in GPT-2's alphabet. Merge through it and back into ASCII.
+(def- test-mixed-bpe ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let ((vp (cat dir "/mixed.json")) (mp (cat dir "/mixed-merges.txt"))
+        (space (cat (bytes-byte 196) (bytes-byte 160))))
+    (write-file vp "{\"a\":0,\"\\u0120\":1,\"b\":2,\"a\\u0120\":3,\"a\\u0120b\":4}")
+    (write-file mp (cat "a " space "\na" space " b\n"))
+    (let* ((loaded (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp)))
+           (ctx (car loaded)) (id (str (value "load mixed-spelling BPE" (cdr loaded))))
+           (enc (value "encode mixed-spelling BPE" (cdr (tcall ctx r st "TOK_ENCODE" (list id "i32" "a b")))))
+           (h (get enc "handle")) (buf (rt/tensorslot-host-ptr (slot st h))))
+      (check "mixed spelling merges to one token" (and (= (get enc "count") 1) (= (ffi-read-i32 buf 0) 4)))
+      (check "mixed spelling decodes to raw bytes"
+             (equal (value "decode mixed-spelling BPE" (cdr (tcall ctx r st "TOK_DECODE" (list id (str h))))) "a b"))
+      (value "close mixed-spelling BPE" (cdr (tcall ctx r st "TOK_CLOSE" (list id))))
+      0)))
+
+;; A max ID equal to the vocabulary size still leaves a hole in the inverse lookup.
+(def- test-bpe-id-gap ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let ((vp (cat dir "/gap.json")) (mp (cat dir "/gap-merges.txt")))
+    (write-file vp "{\"a\":0,\"b\":2}")
+    (write-file mp "")
+    (let* ((loaded (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp)))
+           (ctx (car loaded)) (id (str (value "load BPE with ID gap" (cdr loaded))))
+           (dst (value "ID gap decode slot" (rt/rt-tensor-alloc! st (rt/DT-I32) (list 1) nil)))
+           (ptr (rt/tensorslot-host-ptr dst)) (args (list id (str (rt/tensorslot-handle dst)))))
+      (check "ID gap vocab size" (= (value "ID gap size" (cdr (tcall ctx r st "TOK_VOCAB_SIZE" (list id)))) 2))
+      (ffi-write-i32 ptr 0 0)
+      (check "ID gap decode 0" (equal (value "decode ID 0" (cdr (tcall ctx r st "TOK_DECODE" args))) "a"))
+      (ffi-write-i32 ptr 0 2)
+      (check "ID gap decode 2" (equal (value "decode ID 2" (cdr (tcall ctx r st "TOK_DECODE" args))) "b"))
+      (ffi-write-i32 ptr 0 1)
+      (expect-err "ERR_TOKENIZER_OOV" (cdr (tcall ctx r st "TOK_DECODE" args)))
+      (value "close BPE with ID gap" (cdr (tcall ctx r st "TOK_CLOSE" (list id))))
+      0)))
+
+;; Require the vocabulary spelling error, not an unrelated file or syntax error.
+(def- reject-vocab-spelling! ((r rt/VerbRegistry) (st rt/RtState) (paths (list str)) (spelling str)) -> i64
+  (!ffi !dyn !fs !fs-ro !try)
+  (write-file (car paths) (cat "{\"" spelling "\":0}"))
+  (let ((reply (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" paths))))
+    (expect-err "ERR_TOKENIZER_FORMAT" reply)
+    (check (cat "invalid GPT-2 spelling " spelling)
+           (equal (rt/rterr-msg (cdr reply)) "invalid GPT-2 byte spelling or token ID"))))
+
+;; Reject codepoints outside the GPT-2 alphabet and a truncated raw merge spelling.
+(def- test-bpe-spelling-errors ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let* ((vp (cat dir "/invalid.json")) (mp (cat dir "/invalid-merges.txt")) (paths (list vp mp)))
+    (write-file mp "")
+    (reject-vocab-spelling! r st paths "\\u00a0")
+    (reject-vocab-spelling! r st paths "\\u00ad")
+    (reject-vocab-spelling! r st paths "\\u0144")
+    (write-file vp "{\"a\":0,\"b\":1,\"ab\":2}")
+    (write-file mp (cat "a" (bytes-byte 196) " b\n"))
+    (let ((reply (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" paths))))
+      (expect-err "ERR_TOKENIZER_FORMAT" reply)
+      (check "truncated GPT-2 spelling in a merge row"
+             (equal (rt/rterr-msg (cdr reply)) "invalid GPT-2 byte spelling in merge row")))))
+
+;; One packed key and two large-left-ID keys must stay distinct with the same right ID.
+;; The first two left IDs differ by 2^30; the third is exactly at the fallback boundary.
+(def- test-bpe-pair-keys ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let ((vp (cat dir "/pairs.json")) (mp (cat dir "/pairs.txt")))
+    (write-file vp "{\"a\":5,\"b\":7,\"c\":1073741829,\"d\":536870912,\"ab\":11,\"cb\":22,\"db\":33,\"ba\":44}")
+    (write-file mp "a b\nc b\nd b\nb a\n")
+    (let* ((loaded (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp)))
+           (ctx (car loaded)) (id (str (value "load distinct merge pairs" (cdr loaded))))
+           (enc (value "encode all four pairs" (cdr (tcall ctx r st "TOK_ENCODE" (list id "i32" "abcbdbba")))))
+           (buf (rt/tensorslot-host-ptr (slot st (get enc "handle")))))
+      (check "all four merge pairs preserve distinct IDs"
+             (and (= (get enc "count") 4) (= (ffi-read-i32 buf 0) 11) (= (ffi-read-i32 buf 4) 22)
+                  (= (ffi-read-i32 buf 8) 33) (= (ffi-read-i32 buf 12) 44)))
+      (value "close distinct merge pairs" (cdr (tcall ctx r st "TOK_CLOSE" (list id))))
+      0)))
+
 ;; The ranked fixture has sparse IDs, binary tokens and competing adjacent pairs.
 (def- test-ranked ((ctx tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
   (let ((path (cat dir "/vocab.tiktoken")))
@@ -211,6 +325,22 @@
       (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall next r st "TOK_LOAD_TIKTOKEN" (list path))))
       (value "close ranked" (cdr (tcall next r st "TOK_CLOSE" (list id))))
       0)))
+
+;; Leading zeros do not affect INT32_MAX; overflow and a sign on zero both fail.
+(def- test-rank-bounds ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let ((path (cat dir "/rank-bounds.tiktoken")) (ctx (tok/tokenizer-io-new)))
+    (write-file path "YQ== 0002147483647\n")
+    (let* ((loaded (tcall ctx r st "TOK_LOAD_TIKTOKEN" (list path)))
+           (next (car loaded)) (id (str (value "load max rank" (cdr loaded))))
+           (enc (value "encode max rank" (cdr (tcall next r st "TOK_ENCODE" (list id "i32" "a")))))
+           (h (get enc "handle")) (buf (rt/tensorslot-host-ptr (slot st h))))
+      (check "leading-zero max rank fits an i32 lane" (and (= (get enc "count") 1) (= (ffi-read-i32 buf 0) 2147483647)))
+      (check "decode max rank" (equal (value "decode rank" (cdr (tcall next r st "TOK_DECODE" (list id (str h))))) "a"))
+      (value "close max rank" (cdr (tcall next r st "TOK_CLOSE" (list id)))))
+    (write-file path "YQ== 2147483648\n")
+    (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall ctx r st "TOK_LOAD_TIKTOKEN" (list path))))
+    (write-file path "YQ== -0\n")
+    (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall ctx r st "TOK_LOAD_TIKTOKEN" (list path))))))
 
 ;; Call the executors without the registry gate and check for new or changed output.
 (def- test-poisoned ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
@@ -257,7 +387,13 @@
         (test-bulk-chunks r st dir)
         (test-checkpoint r st dir)
         (test-bulk-cap r st dir)
+        (test-dense-bpe r st dir)
+        (test-mixed-bpe r st dir)
+        (test-bpe-id-gap r st dir)
+        (test-bpe-spelling-errors r st dir)
+        (test-bpe-pair-keys r st dir)
         (test-ranked (test-bpe r st dir) r st dir)
+        (test-rank-bounds r st dir)
         (test-poisoned r st dir))
       (rt/rt-state-destroy! st))))
 

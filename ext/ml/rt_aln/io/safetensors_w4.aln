@@ -151,47 +151,71 @@
         ((or (overlap-p pk sc) (overlap-p pk cd) (overlap-p cd sc)) (bad "quantization destinations overlap"))
         (t (rt/ok-val dst)))))
 
-  ;; Widen a raw IEEE value directly from the input chunk, without building an F32 tensor.
-  (def- weight ((ptr i64) (i i64) (dt i64)) -> f64 !ffi
-    (cond
-      ((fx= dt (rt/DT-F32)) (ffi-read-f32 ptr (fx* i 4)))
-      ((fx= dt (rt/DT-BF16)) (f32-bits->f64 (fxshl (ffi-read-u16 ptr (fx* i 2)) 16)))
-      (t (f16-bits->f32 (ffi-read-u16 ptr (fx* i 2))))))
-
-  ;; Reduce a finite group's absolute maximum; return a negative sentinel on NaN or infinity.
-  (def- amax ((ptr i64) (dt i64) (i i64) (end i64) (best f64)) -> f64 !ffi
-    (if (fx= i end)
+  ;; The sign-cleared IEEE encodings sort by magnitude, including non-finite values.
+  (def- max-f32-bits ((src i64) (off i64) (end i64) (best i64)) -> i64 !ffi
+    (if (fx= off end)
       best
-      (let* (((w f64) (weight ptr i dt)) ((a f64) (if (f64< w 0.0) (f64- 0.0 w) w)))
-        (if (f64= (f64- w w) 0.0)
-          (amax ptr dt (fx+ i 1) end (if (f64> a best) a best))
-          -1.0))))
+      (let ((bits (fxand (ffi-read-i32 src off) 2147483647)))
+        (max-f32-bits src (fx+ off 4) end (if (fx> bits best) bits best)))))
 
-  ;; Divide in binary32, round to nearest even, clamp to signed INT4 and bias by 8.
+  ;; Both 16-bit formats share the sign position, but have different exponent masks.
+  (def- max-16-bits ((src i64) (off i64) (end i64) (best i64)) -> i64 !ffi
+    (if (fx= off end)
+      best
+      (let ((bits (fxand (ffi-read-u16 src off) 32767)))
+        (max-16-bits src (fx+ off 2) end (if (fx> bits best) bits best)))))
+
+  ;; Widen the same BF16 or F16 bit pattern used by the loader.
+  (def- widen-16 ((bits i64) (bf16 bool)) -> f64
+    (if bf16 (f32-bits->f64 (fxshl bits 16)) (f16-bits->f32 bits)))
+
+  ;; Convert only the maximum, or return the existing negative sentinel on NaN or infinity.
+  (def- amax ((src i64) (dt i64) (i i64) (end i64)) -> f64 !ffi
+    (if (fx= dt (rt/DT-F32))
+      (let ((bits (max-f32-bits src (fx* i 4) (fx* end 4) 0)))
+        (if (fx>= bits 2139095040) -1.0 (f32-bits->f64 bits)))
+      (let ((bits (max-16-bits src (fx* i 2) (fx* end 2) 0)) (bf16 (fx= dt (rt/DT-BF16))))
+        (if (fx>= bits (if bf16 32640 31744)) -1.0 (widen-16 bits bf16)))))
+
+  ;; Divide with the original F32 rounding, then round ties to even and bias by 8.
   (def- code ((w f64) (scale f64)) -> i64
-    (if (f64= scale 0.0)
-      8
-      (let (((q f64) (f32-round (f64/ w scale))))
-        (cond
-          ((not (f64> q -8.0)) 0)
-          ((not (f64< q 7.0)) 15)
-          (t (let* ((floor (f64->int (f64-floor q))) ((frac f64) (f64- q (f64 floor))))
-               (fx+ (fx+ 8 floor) (if (or (f64> frac 0.5) (and (f64= frac 0.5) (fx= (fxand floor 1) 1))) 1 0))))))))
+    (let (((q f64) (f32-round (f64/ w scale))))
+      (cond
+        ((not (f64> q -8.0)) 0)
+        ((not (f64< q 7.0)) 15)
+        (t (let* ((floor (f64->int (f64-floor q))) ((frac f64) (f64- q (f64 floor))))
+             (fx+ (fx+ 8 floor) (if (or (f64> frac 0.5) (and (f64= frac 0.5) (fx= (fxand floor 1) 1))) 1 0)))))))
 
-  ;; Emit pairs of codes with the even element in the low nibble.
-  (def- encode-group! ((src i64) (dt i64) (i i64) (end i64) (sc f64) (dst i64)) -> i64 !ffi
-    (if (fx= i end)
+  ;; F32 pairs use byte offsets and put the even code in the low nibble.
+  (def- encode-f32! ((src i64) (off i64) (end i64) (sc f64) (dst i64)) -> i64 !ffi
+    (if (fx= off end)
       0
-      (let ((lo (code (weight src i dt) sc)) (hi (code (weight src (fx+ i 1) dt) sc)))
+      (let ((lo (code (ffi-read-f32 src off) sc)) (hi (code (ffi-read-f32 src (fx+ off 4)) sc)))
         (ffi-write-u8 dst 0 (fxor lo (fxshl hi 4)))
-        (encode-group! src dt (fx+ i 2) end sc (fx+ dst 1)))))
+        (encode-f32! src (fx+ off 8) end sc (fx+ dst 1)))))
+
+  ;; F16 and BF16 have the same byte stride and nibble order.
+  (def- encode-16! ((src i64) (off i64) (end i64) (bf16 bool) (sc f64) (dst i64)) -> i64 !ffi
+    (if (fx= off end)
+      0
+      (let ((lo (code (widen-16 (ffi-read-u16 src off) bf16) sc))
+            (hi (code (widen-16 (ffi-read-u16 src (fx+ off 2)) bf16) sc)))
+        (ffi-write-u8 dst 0 (fxor lo (fxshl hi 4)))
+        (encode-16! src (fx+ off 4) end bf16 sc (fx+ dst 1)))))
+
+  ;; Check the rounded scale once, including nonzero input groups whose scale underflows.
+  (def- encode-group! ((src i64) (dt i64) (i i64) (end i64) (sc f64) (dst i64)) -> i64 !ffi
+    (cond
+      ((f64= sc 0.0) (rt/rt-memset dst 136 (fx/ (fx- end i) 2)))
+      ((fx= dt (rt/DT-F32)) (encode-f32! src (fx* i 4) (fx* end 4) sc dst))
+      (t (encode-16! src (fx* i 2) (fx* end 2) (fx= dt (rt/DT-BF16)) sc dst))))
 
   ;; Encode the tile one group at a time, scattering rows to their final row-major staging offsets.
   (def- quant-tile! ((src i64) (dt i64) (width i64) (n i64) (p Plan) (out Stage)
                      (base i64) (i i64) (j i64)) -> Res !ffi
     (if (fx= i n)
       (rt/ok-val "")
-      (let* ((g (plan-group p)) (end (fx+ i g)) ((mx f64) (amax src dt i end 0.0)))
+      (let* ((g (plan-group p)) (end (fx+ i g)) ((mx f64) (amax src dt i end)))
         (if (f64< mx 0.0)
           (bad "non-finite weights found while quantizing")
           (let* (((sc f64) (f32-round (f64/ mx 7.0))) (sz (stage-scale-size out))
@@ -243,32 +267,56 @@
       (m/let-ok ((_load (load-source! reg state fid (car xs) p out row)))
         (load-sources! reg state fid p out (cdr xs) (fx+ row (window-nr (source-win (car xs))))))))
 
-  ;; W4T interleaves four column pairs eight columns apart. Bits 0..15 hold the even columns,
-  ;; bits 16..31 the odd columns. Out-of-range columns and rows are padded with code 0.
-  (def- w4t-word ((src i64) (off i64) (stop i64) (i i64) (acc i64)) -> i64 !ffi
-    (if (or (fx= i 4) (fx>= off stop))
-      acc
-      (let* ((b (ffi-read-u8 src off)) (sh (fx* i 4))
-             (pair (fxor (fxand b 15) (fxshl (fxshr b 4) 16))))
-        (w4t-word src (fx+ off 4) stop (fx+ i 1) (fxor acc (fxshl pair sh))))))
+  ;; Spread one byte into the even (low) and odd (high) nibble lanes of a W4T word.
+  (def- split-nibbles ((b i64)) -> i64
+    (fxor (fxand b 15) (fxshl (fxand b 240) 12)))
 
-  ;; Write W4T words in [row/8, column/128, lane, word] order, including the padded area.
-  (def- pack-w4t! ((src i64) (dst i64) (rows i64) (cols i64) (tiles i64) (i i64) (end i64)) -> i64 !ffi
-    (if (fx= i end)
+  ;; One word interleaves four input bytes at stride four within a 16-byte block.
+  (def- w4t-word ((src i64) (off i64)) -> i64 !ffi
+    (fxor (fxor (split-nibbles (ffi-read-u8 src off))
+                (fxshl (split-nibbles (ffi-read-u8 src (fx+ off 4))) 4))
+          (fxor (fxshl (split-nibbles (ffi-read-u8 src (fx+ off 8))) 8)
+                (fxshl (split-nibbles (ffi-read-u8 src (fx+ off 12))) 12))))
+
+  ;; Each row contributes four lanes of four words. Group alignment makes right padding
+  ;; a whole 16-byte block of input (32 columns), so a word is all data or all zero.
+  (def- pack-w4t-row! ((src i64) (dst i64) (width i64) (i i64)) -> i64 !ffi
+    (if (fx= i 16)
       0
-      (let* ((tile (fxshr i 7)) (lane (fxand (fxshr i 2) 31))
-             (row (fx+ (fx* (fx/ tile tiles) 8) (fxshr lane 2)))
-             (col (fx+ (fx* (fxmod tile tiles) 64) (fx+ (fx* (fxand i 3) 16) (fxand lane 3))))
-             (start (fx* row cols))
-             (word (if (fx< row rows) (w4t-word src (fx+ start col) (fx+ start cols) 0 0) 0)))
-        (ffi-write-i32 dst (fx* i 4) word)
-        (pack-w4t! src dst rows cols tiles (fx+ i 1) end))))
+      (let* ((block (fxshl (fxand i 3) 4)) (off (fx+ block (fxshr i 2)))
+             (word (if (fx< block width) (w4t-word src off) 0)))
+        (ffi-write-i32 dst (fxshl i 2) word)
+        (pack-w4t-row! src dst width (fx+ i 1)))))
+
+  ;; Pack up to eight live rows, then zero the rest of this tile in one store span.
+  (def- pack-w4t-tile! ((src i64) (dst i64) (stride i64) (width i64) (rows i64) (r i64)) -> i64 !ffi
+    (if (fx= r rows)
+      (if (fx= r 8) 0 (rt/rt-memset dst 0 (fx* (fx- 8 r) 64)))
+      (progn
+        (pack-w4t-row! src dst width 0)
+        (pack-w4t-tile! (fx+ src stride) (fx+ dst 64) stride width rows (fx+ r 1)))))
+
+  ;; Fill one row band's column tiles, keeping the wire's [row/8, column/128] order.
+  (def- pack-w4t-band! ((src i64) (dst i64) (stride i64) (left i64) (rows i64)) -> i64 !ffi
+    (if (fx<= left 0)
+      0
+      (progn
+        (pack-w4t-tile! src dst stride left rows 0)
+        (pack-w4t-band! (fx+ src 64) (fx+ dst 512) stride (fx- left 64) rows))))
+
+  ;; W4T pads to a multiple of 16 rows even though a band holds eight rows.
+  (def- pack-w4t! ((src i64) (dst i64) (rows i64) (cols i64) (band-bytes i64) (r i64) (end i64)) -> i64 !ffi
+    (if (fx= r end)
+      0
+      (let ((live (cu/imin 8 (fx- rows r))))
+        (if (fx<= live 0) (rt/rt-memset dst 0 band-bytes) (pack-w4t-band! src dst cols cols live))
+        (pack-w4t! (fx+ src (fx* 8 cols)) (fx+ dst band-bytes) rows cols band-bytes (fx+ r 8) end))))
 
   ;; Commit only after every source has been read and checked; staging never holds expanded weights.
   (def- publish! ((dst Target) (p Plan) (out Stage)) -> Res !ffi
     (let ((pk (target-packed dst)) (cd (target-codes dst)) (sc (target-scales dst)))
       (if pk (pack-w4t! (stage-codes out) (rt/tensorslot-host-ptr pk) (plan-rows p) (fx/ (plan-cols p) 2)
-                        (fx/ (fx+ (plan-cols p) 127) 128) 0 (packed-words p)) 0)
+                        (fx* 512 (fx/ (fx+ (plan-cols p) 127) 128)) 0 (fxand (fx+ (plan-rows p) 15) -16)) 0)
       (if cd (rt/rt-memcpy (rt/tensorslot-host-ptr cd) (stage-codes out) (code-bytes p)) 0)
       (rt/rt-memcpy (rt/tensorslot-host-ptr sc) (stage-scales out) (rt/tensorslot-nbytes sc))
       (rt/ok-val "")))

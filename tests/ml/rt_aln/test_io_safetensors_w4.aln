@@ -55,9 +55,10 @@
 (def- amp ((row i64) (col i64)) -> i64
   (if (fx= row 1) 0 (fx* (fx+ row 1) (fx+ 1 (fx/ col 32)))))
 
-;; Values are binary fractions; the extrema fix the scale and the middle values exercise ties.
+;; Use exact fractions with ties. Shift the pattern in later bands to expose a stale row offset.
 (def- weight-ref ((row i64) (col i64)) -> f64
-  (let ((x (nth (fxand col 7) '(-7.0 7.0 -2.5 -1.5 -0.5 0.5 1.5 2.5))))
+  (let* ((shift (if (fx< row 8) 0 (fx- row 7)))
+         (x (nth (fxand (fx+ col shift) 7) '(-7.0 7.0 -2.5 -1.5 -0.5 0.5 1.5 2.5))))
     (f64* (f64 (amp row col)) x)))
 
 ;; Encode exact source values in little-endian safetensors order.
@@ -120,16 +121,17 @@
       (crop bs (fx+ r 1) (fx- nr 1) stride c nc (cons (sub bs i (fx+ i nc)) acc)))))
 
 ;; Full/slice parity, including the zero row, across all input dtypes, group sizes and scale widths.
-(def- quant-case! ((e Env) (f str) (name str) (g i64) (half bool)) -> bool (!ffi !dyn)
+(def- quant-case! ((e Env) (f str) (name str) (nr i64) (g i64) (half bool)) -> bool (!ffi !dyn)
   (let* ((dt (if half (rt/DT-F16) (rt/DT-F32))) (sz (rt/dtype-size dt)) (srow (fx* (fx/ 256 g) sz))
-         (pk (slot! e (rt/DT-U32) 512)) (sc (slot! e dt (fx/ 1024 g))) (cd (slot! e (rt/DT-U8) 512))
+         (pk (slot! e (rt/DT-U32) (fx* 512 (fx/ (fx+ nr 15) 16))))
+         (sc (slot! e dt (fx/ (fx* nr 256) g))) (cd (slot! e (rt/DT-U8) (fx* nr 128)))
          (ss (slot! e dt (fx/ 384 g))) (cs (slot! e (rt/DT-U32) 48)))
     (ack! e "SAFETENSORS_LOAD_QUANT_W4" (list f pk sc cd (str g) name))
     (ack! e "SAFETENSORS_LOAD_QUANT_W4_SLICE" (list f cs ss (str g) "1" "3" "128" "128" name))
     (let ((coded (bytes-of e cd)) (scales (bytes-of e sc)))
       (check-dequant! coded scales half g 0)
       (if (fx= g 32) (check! (equal (sub coded 0 4) (bytes-u32 2861065969)) "ties to even and nibble order") t)
-      (check-w4t! (bytes-of e pk) coded 4 256 0 256)
+      (check-w4t! (bytes-of e pk) coded nr 256 0 256)
       (check! (equal (bytes-of e cs) (crop coded 1 3 128 64 64 nil)) "slice codes equal full crop")
       (check! (equal (bytes-of e ss) (crop scales 1 3 srow (fx/ srow 2) (fx/ srow 2) nil)) "slice scales equal full crop"))))
 
@@ -138,8 +140,8 @@
   (cond
     ((null names) t)
     ((null groups) (matrix! e f (cdr names) (list 32 64 128)))
-    (t (quant-case! e f (car names) (car groups) nil)
-       (quant-case! e f (car names) (car groups) t)
+    (t (quant-case! e f (car names) 4 (car groups) nil)
+       (quant-case! e f (car names) 4 (car groups) t)
        (matrix! e f names (cdr groups)))))
 
 ;; Exercise a fused request over an index, both window syntaxes, and optional row-major output.
@@ -176,6 +178,40 @@
 ;; Create zero-filled source blocks without repeated string concatenation.
 (def- zero-words ((out !strbuf) (n i64)) -> !strbuf
   (if (fx= n 0) out (zero-words (strbuf-push-u32! out 0) (fx- n 1))))
+
+;; Put each non-finite value at the end of an otherwise finite 32-element group.
+(def- nonfinite16 ((name str) (dt str) (bits i64)) -> (list any)
+  (list name dt (list 1 32) (cat (s/repeat (bytes-byte 0) 62) (sub (bytes-u32 bits) 0 2))))
+
+;; Check each exponent mask separately, then verify a nonzero group whose F32 scale underflows.
+(def- group-edges! ((e Env) (f str)) -> bool (!ffi !dyn)
+  (let* ((verb "ST_LOAD_QUANT_W4") (pk (slot! e (rt/DT-U32) 256))
+         (sc (slot! e (rt/DT-F32) 1)) (cd (slot! e (rt/DT-U8) 16))
+         (args (list f pk sc cd "32")) (p0 (bytes-of e pk)) (s0 (bytes-of e sc)) (c0 (bytes-of e cd)))
+    (refuse! e verb (append args (list "bf16-inf")) "ERR_INVALID_ARG" "non-finite")
+    (refuse! e verb (append args (list "bf16-nan")) "ERR_INVALID_ARG" "non-finite")
+    (refuse! e verb (append args (list "f16-inf")) "ERR_INVALID_ARG" "non-finite")
+    (refuse! e verb (append args (list "f16-nan")) "ERR_INVALID_ARG" "non-finite")
+    (check! (and (equal (bytes-of e pk) p0) (equal (bytes-of e sc) s0) (equal (bytes-of e cd) c0))
+            "non-finite weights leave all destinations unchanged")
+    (ack! e verb (append args (list "tiny")))
+    (let ((codes (bytes-of e cd)))
+      (check! (equal (bytes-of e sc) (bytes-u32 0)) "underflowed F32 scale stores positive zero")
+      (check! (equal codes (s/repeat (bytes-byte 136) 16)) "underflowed group stores only biased zero codes")
+      (check-w4t! (bytes-of e pk) codes 1 32 0 128))))
+
+;; Eleven rows exercise a partial second W4T band and its padded rows across two column tiles.
+(def- extra-groups! ((e Env) (path str)) -> bool (!ffi !dyn !fs !try)
+  (let ((tiny (cat (bytes-u32 1) (bytes-u32 2147483649) (s/repeat (bytes-u32 0) 30))))
+    ;; Exact BF16 bits 0x7F80/0x7FC0 and F16 bits 0x7C00/0x7E00.
+    (fixture! path (list (list "band" "F32" (list 11 256) (raw-loop (strbuf-new 11264) "F32" 0 2816))
+                         (nonfinite16 "bf16-inf" "BF16" 32640) (nonfinite16 "bf16-nan" "BF16" 32704)
+                         (nonfinite16 "f16-inf" "F16" 31744) (nonfinite16 "f16-nan" "F16" 32256)
+                         (list "tiny" "F32" (list 1 32) tiny)))
+    (let ((f (open! e "ST_OPEN" path)))
+      (quant-case! e f "band" 11 32 nil)
+      (group-edges! e f)
+      (ack! e "ST_CLOSE" (list f)))))
 
 ;; Validate refusals and show that a late failure never commits any destination bytes.
 (def- errors! ((e Env) (f str) (path str)) -> bool (!ffi !dyn !fs !fs-ro !try)
@@ -228,6 +264,8 @@
       (ack! e "ST_CLOSE" (list f)))
     (wide! e (cat dir "/wide.safetensors"))
     (print "[PASS] fused W4T, padding, optional codes, sharded index and bounded wide slices")
+    (extra-groups! e (cat dir "/groups.safetensors"))
+    (print "[PASS] second W4T band, underflowed F32 scale and BF16/F16 non-finite rejection")
     (let ((f (open! e "ST_OPEN" path)))
       (errors! e f path)
       (ack! e "ST_CLOSE" (list f)))
