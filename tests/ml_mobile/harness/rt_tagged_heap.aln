@@ -1,0 +1,147 @@
+;;; AArch64 Linux TBI regression for Android's 0xb4 heap tag. Keep the original addresses for release.
+(import rt_io :as io)
+(import rt_f32_abi :as f32)
+
+(extern-c validate-prefix "ampk_validate_prefix" ((p c-ptr) (n u64) (wasm i64) (info c-ptr) (d c-ptr)) -> i64)
+(extern-c validate-tensors "ampk_validate_tensors" ((p c-ptr) (n u64) (info c-ptr) (d c-ptr)) -> i64)
+(extern-c validate-plan "ampk_validate_plan_full"
+  ((p c-ptr) (pn u64) (m c-ptr) (mn u64) (ts c-ptr) (tn u64) (info c-ptr) (work c-ptr) (wn u64) (d c-ptr)) -> i64)
+(extern-c open-layout "ampk_open_layout"
+  ((l c-ptr) (ln u64) (s c-ptr) (sn u64) (m c-ptr) (mn u64) (o c-ptr) (on u64) (b c-ptr) (bn u64)) -> i64)
+(extern-c grammar "ampk_whisper_grammar_state" ((wm c-ptr) (hist c-ptr) (n u64) (hdr c-ptr) (nots c-ptr)) -> u64)
+(extern-c xxh-init "ampk_xxh64_e11_init" ((s c-ptr) (n u64)) -> i64)
+(extern-c xxh-update "ampk_xxh64_e11_update" ((s c-ptr) (sn u64) (b c-ptr) (bn u64) (p c-ptr) (pn u64)) -> i64)
+(extern-c xxh-final "ampk_xxh64_e11_final" ((s c-ptr) (n u64)) -> u64)
+(extern-c sample "ampk_sample_e10_core"
+  ((x c-ptr) (xn u64) (m c-ptr) (mn u64) (h c-ptr) (hn u64) (s c-ptr) (sn u64) (p c-ptr) (pn u64) (pos i64)) -> i64)
+(extern-c token-span "ampk_tok_e9_token_span"
+  ((s c-ptr) (sn u64) (tab i64) (blob i64) (vocab i64) (token i64)) -> i64)
+(extern-c metal-match "ampk_mtl_match" ((a c-ptr) (b c-ptr) (prefix i64) (host i64)) -> i64)
+(extern-c metal-view "ampk_mtl_e3_resolve_buf_view"
+  ((v c-ptr) (vn u64) (m c-ptr) (mn u64) (out c-ptr) (on u64)) -> i64)
+(extern-c dot-scalar "ampk_dot_f32_scalar" ((x c-ptr) (y c-ptr) (n u64)) -> f64)
+(extern-c dot-neon "ampk_dot_f32_neon" ((x c-ptr) (y c-ptr) (n u64)) -> f64)
+
+;; Match the Android heap wrapper's top byte, retaining all low address bits.
+(def- tag ((p int)) -> int (+ p 12970366926827028480))
+
+;; Read a validated section-table field from the prefix info output.
+(def- section-field ((info int) (kind i64) (field i64)) -> i64 !ffi
+  (ffi-read-i64-fx info (fx+ field (fx* 32 (ffi-read-u32 info (fx+ 528 (fx* 4 kind)))))))
+
+;; Check successful validation, including the returned tagged META pointer and the aligned PLAN workspace.
+(def- validators-ok ((pkg int) (n i64) (info int)) -> bool !ffi
+  (let ((diag (ffi-ptr-add info 576)))
+    (and (fx= (validate-prefix pkg n 0 info diag) 0)
+         (= (ffi-read-ptr info 568) (ffi-ptr-add pkg 640))
+         (let ((ts (ffi-ptr-add pkg (section-field info 2 24))) (tn (section-field info 2 32))
+               (pl (ffi-ptr-add pkg (section-field info 4 24))) (pn (section-field info 4 32))
+               (mp (ffi-ptr-add pkg (section-field info 5 24))) (mn (section-field info 5 32)))
+           (and (fx= (validate-tensors ts tn info diag) 0)
+                (fx= (validate-plan pl pn mp mn ts tn info (ffi-ptr-add info 593) 7599 diag) 0)
+                (= (ffi-read-u64 diag 0) 0) (= (ffi-read-u64 diag 8) 0))))))
+
+;; COPY layout with one worker and one nonempty weight region.
+(def- layout-ok ((p int)) -> bool !ffi
+  (let ((s (ffi-ptr-add p 304)) (m (ffi-ptr-add p 416)) (o (ffi-ptr-add p 592)) (b (ffi-ptr-add p 640)))
+    (ffi-write-i64 s 16 64)
+    (ffi-write-i32 m 0 3)
+    (ffi-write-i32 m 172 1)
+    (and (fx= (open-layout p 296 s 104 m 176 o 44 b 88) 0)
+         (= (ffi-read-u64 p 104) 196608)
+         (= (ffi-read-u64 b 40) 196608)
+         (fx= (ffi-read-u32 p 292) 1))))
+
+;; Replay SOT followed by NO_TIMESTAMPS and check the exact grammar outputs.
+(def- whisper-ok ((p int)) -> bool !ffi
+  (let ((hist (ffi-ptr-add p 1104)) (hdr (ffi-ptr-add p 1112)) (nots (ffi-ptr-add p 1116)))
+    (ffi-write-i32 p 0 1)
+    (ffi-write-i32 p 4 32)
+    (ffi-write-i32 p 12 10)
+    (ffi-write-i32 p 16 11)
+    (ffi-write-i32 p 24 12)
+    (ffi-write-i32 p 32 16)
+    (ffi-write-i32 hist 0 11)
+    (ffi-write-i32 hist 4 12)
+    (and (= (grammar p hist 2 hdr nots) 5) (fx= (ffi-read-u32 hdr 0) 2) (fx= (ffi-read-u32 nots 0) 1))))
+
+;; The seed-zero XXH64 of "abc" with the input split over two updates.
+(def- xxh-ok ((p int)) -> bool !ffi
+  (let ((body (ffi-ptr-add p 32)) (data (ffi-ptr-add p 80)))
+    (ffi-write-i32 data 0 6513249)
+    (xxh-init p 80)
+    (xxh-update p 32 body 44 data 1)
+    (xxh-update p 32 body 44 (ffi-ptr-add data 1) 2)
+    (and (= (xxh-final p 80) 4952883123889572249) (= (ffi-read-u64 body 0) 3))))
+
+;; Greedy logits [3, 2, 1] with token 0 masked out and token 1 repetition-penalized to 0.5.
+(def- sampler-ok ((p int)) -> bool !ffi
+  (let ((mask (ffi-ptr-add p 16)) (hist (ffi-ptr-add p 24)) (cfg (ffi-ptr-add p 32)))
+    (ffi-write-i32 p 0 1077936128)
+    (ffi-write-i32 p 4 1073741824)
+    (ffi-write-i32 p 8 1065353216)
+    (ffi-write-u8 mask 0 6)
+    (ffi-write-i32 hist 0 1)
+    (ffi-write-i64 cfg 16 4607182418800017408)
+    (ffi-write-i64 cfg 32 4616189618054758400)
+    (fx= (sample p 3 mask 1 hist 4 (ffi-ptr-add p 80) 37 cfg 48 0) 2)))
+
+;; A one-token table returns the packed byte span (length 1, absolute offset 13).
+(def- tokenizer-ok ((p int)) -> bool !ffi
+  (ffi-write-i32 p 0 1)
+  (ffi-write-i32 p 4 1)
+  (ffi-write-u8 p 13 120)
+  (fx= (token-span p 16 0 12 1 0) 4294967309))
+
+;; Metal string equality with differently tagged allocations, plus an exact E3 buffer view resolution.
+(def- metal-ok ((p int) (plain int)) -> bool !ffi
+  (let ((m (ffi-ptr-add p 32)) (out (ffi-ptr-add p 80)))
+    (ffi-write-u8 p 0 120)
+    (ffi-write-u8 plain 0 120)
+    (and (fx= (metal-match p plain 0 0) 1) (fx= (metal-match plain p 0 0) 1)
+         (progn
+           (ffi-write-i32 p 0 0)
+           (ffi-write-i64 p 8 32)
+           (ffi-write-i32 p 16 64)
+           (ffi-write-u8 m 8 1)
+           (ffi-write-i64 m 24 128)
+           (ffi-write-i64 out 0 1024)
+           (and (fx= (metal-view p 32 m 48 out 24) 1)
+                (= (ffi-read-u64 out 0) 1184) (= (ffi-read-u64 out 8) 64))))))
+
+;; Dot products over two distinct heap allocations. Length 17 takes both the NEON vector loop and scalar tail.
+(def- dot-ok ((x int) (y int) (i i64)) -> bool !ffi
+  (if (fx= i 17)
+    (and (fx= (f32/word (dot-scalar x y 17)) 1107820544) (fx= (f32/word (dot-neon x y 17)) 1107820544))
+    (progn (ffi-write-i32 x (fx* i 4) 1065353216) (ffi-write-i32 y (fx* i 4) 1073741824)
+           (dot-ok x y (fx+ i 1)))))
+
+;; Disjoint zero-filled records within the tagged workspace and a separately allocated untagged control.
+(def- check-leaves ((pkg int) (n i64) (b int) (plain int)) -> str !ffi
+  (cond
+    ((not (validators-ok pkg n b)) "validators")
+    ((not (layout-ok (ffi-ptr-add b 8192))) "layout")
+    ((not (whisper-ok (ffi-ptr-add b 9216))) "Whisper")
+    ((not (xxh-ok (ffi-ptr-add b 10368))) "XXH64")
+    ((not (sampler-ok (ffi-ptr-add b 10464))) "sampler")
+    ((not (tokenizer-ok (ffi-ptr-add b 10592))) "tokenizer")
+    ((not (metal-ok (ffi-ptr-add b 10624) plain)) "Metal META/E3")
+    ((not (dot-ok (ffi-ptr-add b 10752) plain 0)) "scalar/NEON")
+    (t "")))
+
+;; Use untagged addresses for file I/O and allocation release. All tagged accesses are userspace loads or stores.
+(def main () -> i64 (!io !fs !ffi)
+  (let* ((b (io/x-buf-alloc 10880)) (plain (io/x-buf-alloc 128))
+         (n (if (= plain 0) -1 (io/x-read-file (cadr (sys-argv)) plain)))
+         (pkg (if (fx< n 0) 0 (ffi-read-ptr plain 0)))
+         (bad (cond
+                ((or (= b 0) (= pkg 0) (fx< n 1152)) "fixture setup")
+                ((or (not (= (/ (tag b) 72057594037927936) 180))
+                     (not (= (/ (tag pkg) 72057594037927936) 180))) "top byte")
+                (t (progn (ffi-write-i64 plain 0 0) (check-leaves (tag pkg) n (tag b) plain))))))
+    (io/x-file-free pkg n)
+    (io/x-buf-free plain 128)
+    (io/x-buf-free b 10880)
+    (if (equal bad "")
+      (progn (print "[PASS] AArch64 0xb4 tagged heap: validators, layout, Whisper, XXH64, sampler, tokenizer, Metal META/E3, scalar/NEON") 0)
+      (progn (print-err (cat "[FAIL] AArch64 0xb4 tagged heap: " bad)) 1))))
