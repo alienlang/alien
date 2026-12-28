@@ -690,8 +690,8 @@
         (if (fx= f 0) (cons 0 r3)
           (progn (print-err (cat "[FAIL] matmul bound dt=" (cat (str dt) (cat " ly=" (cat (str ly) (cat " M=" (str m))))))) (cons 1 r3))))))
 
-  ;; Verify all 20 bounded matmul configurations across Q4_0/Q8_0/Q4_K/Q6_K and layouts 0/1/2/3.
-  (def test-bounded-matmul ((rng i64)) -> (pair i64 i64) (!io !ffi)
+  ;; Verify bounded matmul across layouts 0/1/2/3. A negative dtype selects all 20 configurations.
+  (def test-bounded-matmul ((rng i64) (dtype i64)) -> (pair i64 i64) (!io !ffi)
     (let ((cfgs (vec (vec (mc/k-dt-q4-0) (mc/k-ly-gguf) 128 19 1) (vec (mc/k-dt-q4-0) (mc/k-ly-gguf) 128 19 5)
                      (vec (mc/k-dt-q4-0) (mc/k-ly-i4) 1056 19 1) (vec (mc/k-dt-q4-0) (mc/k-ly-i4) 128 19 7)
                      (vec (mc/k-dt-q4-0) (mc/k-ly-i8) 1056 37 1) (vec (mc/k-dt-q4-0) (mc/k-ly-i8) 128 37 13)
@@ -703,15 +703,18 @@
                      (vec (mc/k-dt-q6-k) (mc/k-ly-gguf) 2304 17 1) (vec (mc/k-dt-q6-k) (mc/k-ly-gguf) 512 17 5)
                      (vec (mc/k-dt-q6-k) (mc/k-ly-split) 2304 19 1) (vec (mc/k-dt-q6-k) (mc/k-ly-split) 512 35 9)))
           (oa (mc/c-calloc 144)))
-      (let ((res (chk-mm-loop cfgs oa 0 rng)))
+      (let ((res (chk-mm-loop cfgs oa 0 rng dtype)))
         (mc/c-free oa)
         res)))
 
-  ;; Loop over the 20 matmul configs.
-  (def- chk-mm-loop ((cfgs (vec (vec i64))) (oa int) (ci i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
+  ;; Run the selected configurations in order, threading the RNG through them.
+  (def- chk-mm-loop ((cfgs (vec (vec i64))) (oa int) (ci i64) (rng i64) (dtype i64)) -> (pair i64 i64) (!io !ffi)
     (if (fx>= ci (len cfgs)) (cons 0 rng)
-      (let ((r (chk-mm-one (at cfgs ci) oa rng)))
-        (if (fx= (car r) 0) (chk-mm-loop cfgs oa (fx+ ci 1) (cdr r)) r))))
+      (let ((cfg (at cfgs ci)))
+        (if (and (fx>= dtype 0) (not (fx= dtype (at cfg 0))))
+          (chk-mm-loop cfgs oa (fx+ ci 1) rng dtype)
+          (let ((r (chk-mm-one cfg oa rng)))
+            (if (fx= (car r) 0) (chk-mm-loop cfgs oa (fx+ ci 1) (cdr r) dtype) r))))))
 
   ;; Check rows 0..nrows-1 of adversarial matmul output against (yc, lim).
   (def- chk-adv-rows ((slab int) (nrows i64) (yc f64) (lim f64) (r i64)) -> i64 !ffi

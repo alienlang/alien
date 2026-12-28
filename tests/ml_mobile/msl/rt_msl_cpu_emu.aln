@@ -109,6 +109,12 @@
         0
         (progn (print-err "[FAIL] contraction/subnormal/probe6/7/8 failed") 1)))))
 
+;; IEEE-754 edges shared by the division matrix and the bounded sqrt run.
+(def- ieee-edges () -> (vec i64)
+  (vec 0 2147483648 1 2 3 8388607 8388608 8388609 1059760811 1065353215
+       1065353216 1065353217 1065353219 1073741824 1077936128 2139095039
+       2139095040 4286578688 2143289344 2147483649 3212836864 4194304 16777216 2130706431))
+
 ;; Edge-case 24x24 exact division check.
 (def- chk-div-edge-mat ((ev (vec i64)) (i i64) (j i64)) -> i64 (!io !ffi)
   (cond
@@ -120,22 +126,20 @@
            (chk-div-edge-mat ev i (fx+ j 1))
            (progn (print-err (cat "[FAIL] div edge " (cat (mc/hex32 a) (cat "/" (mc/hex32 b))))) 1))))))
 
-;; 200,000 random + subnormal-boundary exact division sweep; returns (rc . next-rng).
-(def- chk-div-rand-200k ((k i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
-  (if (fx>= k 200000) (cons 0 rng)
+;; Check random and subnormal-boundary divisions up to limit, returning (rc . next-rng).
+(def- chk-div-rand ((k i64) (rng i64) (limit i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx>= k limit) (cons 0 rng)
     (let* ((r1 (mc/xorshift32 rng)) (r2 (mc/xorshift32 r1))
            (ua (if (fx= (fxand k 3) 0) (fxand r1 2164260863) r1))
            (ub (if (fx= (fxand k 3) 0) (fxor 1056964608 (fxand r2 33554431)) r2))
            (rb (mc/c-div-strict ua ub)) (gb (x-emu-div ua ub)))
       (if (mc/div-bits-match? gb rb)
-        (chk-div-rand-200k (fx+ k 1) r2)
+        (chk-div-rand (fx+ k 1) r2 limit)
         (progn (print-err (cat "[FAIL] div rand #" (str k))) (cons 1 r2))))))
 
-;; Verify 24x24 edge matrix, hard subnormal batch probe, and 200k random exact divisions.
-(def- test-div-exact ((rng i64)) -> (pair i64 i64) (!io !ffi)
-  (let* ((ev (vec 0 2147483648 1 2 3 8388607 8388608 8388609 1059760811 1065353215
-                  1065353216 1065353217 1065353219 1073741824 1077936128 2139095039
-                  2139095040 4286578688 2143289344 2147483649 3212836864 4194304 16777216 2130706431))
+;; Verify the full division edge matrix and hard subnormal probe before sampling random divisions.
+(def- test-div-exact ((rng i64) (smoke bool)) -> (pair i64 i64) (!io !ffi)
+  (let* ((ev (ieee-edges))
          (f0 (chk-div-edge-mat ev 0 0)))
     (if (not (fx= f0 0)) (cons f0 rng)
       (let ((ctrl (mc/c-calloc 64)) (pairs (mc/c-calloc 16)) (ou (mc/c-calloc 8)) (pa (mc/c-calloc 32)))
@@ -145,19 +149,27 @@
         (msl/dispatch-probe ctrl pairs ou pa 1 32)
         (let ((ok-b (fx= (ffi-read-u32 ou 0) 1)))
           (mc/c-free ctrl) (mc/c-free pairs) (mc/c-free ou) (mc/c-free pa)
-          (if ok-b (chk-div-rand-200k 0 rng)
+          (if ok-b (chk-div-rand 0 rng (if smoke 8192 200000))
             (progn (print-err "[FAIL] div hard subnormal batch failed") (cons 1 rng))))))))
 
-;; 2,000,000-point fast sqrt sweep; returns (rc . next-rng).
-(def- chk-sqrt-fast-2m ((k i64) (rng i64)) -> (pair i64 i64) (!io !ffi)
-  (if (fx>= k 2000000) (cons 0 rng)
+;; Check both subnormal ranges followed by pseudorandom bit patterns, returning (rc . next-rng).
+(def- chk-sqrt-sweep ((k i64) (rng i64) (limit i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx>= k limit) (cons 0 rng)
     (let* ((p (cond ((fx< k 65536) (cons k rng))
                     ((fx< k 131072) (cons (fx+ 8323072 (fx- k 65536)) rng))
                     (t (let ((nr (mc/xorshift32 rng))) (cons nr nr)))))
            (ux (car p)))
       (if (fx= (x-emu-sqrt ux) (mc/c-sqrt-f32 ux))
-        (chk-sqrt-fast-2m (fx+ k 1) (cdr p))
+        (chk-sqrt-sweep (fx+ k 1) (cdr p) limit)
         (progn (print-err (cat "[FAIL] sqrt fast x=" (mc/hex32 ux))) (cons 1 (cdr p)))))))
+
+;; Check special values explicitly so the Memcheck sample does not rely on random hits.
+(def- chk-sqrt-edges ((ev (vec i64)) (i i64)) -> i64 (!io !ffi)
+  (if (fx>= i (len ev)) 0
+    (let ((ux (at ev i)))
+      (if (fx= (x-emu-sqrt ux) (mc/c-sqrt-f32 ux))
+        (chk-sqrt-edges ev (fx+ i 1))
+        (progn (print-err (cat "[FAIL] sqrt edge x=" (mc/hex32 ux))) 1)))))
 
 ;; Check 128-element SQRT_RANGE probe output.
 (def- chk-sqrt-range ((ou int) (base i64) (i i64)) -> i64 !ffi
@@ -194,15 +206,19 @@
           (scan-start scans (fx+ i 1))
           (progn (print-err (cat "[FAIL] sqrt sweep worker " (str i) " did not start: " (str rc))) 2))))))
 
-;; Verify 2^32 exhaustive (--full) or 2M fast (--fast) exact sqrt + SQRT_RANGE probe.
-(def- test-sqrt-exact ((full bool) (rng i64)) -> (pair i64 i64) (!io !ffi)
-  (let ((r1 (cond
-              ((not (fx= (x-emu-sqrt 2147483648) 2147483648))
-               (print-err "[FAIL] sqrt signed zero") (cons 1 rng))
-              (full (let* ((scans (mc/c-calloc 448)) (rc (scan-start scans 0)))
-                      (if (fx= rc 2) nil (mc/c-free scans))
-                      (cons rc rng)))
-              (t (chk-sqrt-fast-2m 0 rng)))))
+;; Check exact sqrt for the selected mode and always run the SQRT_RANGE probe.
+(def- test-sqrt-exact ((full bool) (smoke bool) (rng i64)) -> (pair i64 i64) (!io !ffi)
+  (let* ((limit (if smoke (fx+ 131072 8192) 2000000))
+         (r1 (cond
+             ((not (fx= (x-emu-sqrt 2147483648) 2147483648))
+              (print-err "[FAIL] sqrt signed zero") (cons 1 rng))
+             (full
+              (let* ((scans (mc/c-calloc 448)) (rc (scan-start scans 0)))
+                (if (fx= rc 2) nil (mc/c-free scans))
+                (cons rc rng)))
+             ((and smoke (not (fx= (chk-sqrt-edges (ieee-edges) 0) 0)))
+              (cons 1 rng))
+             (t (chk-sqrt-sweep 0 rng limit)))))
     (if (not (fx= (car r1) 0)) r1
       (let ((ctrl (mc/c-calloc 64)) (dum (mc/c-calloc 16)) (ou (mc/c-calloc 512)) (pa (mc/c-calloc 32)))
         (mc/set-probe-args pa (mc/k-probe-sqrt-range) 128 1065353152 0 0 0)
@@ -513,58 +529,80 @@
     (mc/c-free x) (mc/c-free a) (mc/c-free b)
     ok))
 
-;; Entrypoint: run all 12 strict IEEE-754 MSL emulator conformance suites.
-;; Valgrind smoke subset: contraction/subnormal probes plus argmax and malformed-op fault ordering (Memcheck
-;; observes every allocation, threadgroup launch, and rejected malformed dispatch).
-(def- run-smoke () -> i64 (!io !ffi)
+;; Run one named conformance check, returning the result and next RNG state.
+(def- run-emu-check ((name str) (full bool) (smoke bool) (rng i64)) -> (pair i64 i64) (!io !ffi)
   (cond
-    ((not (fx= (test-contraction-and-subnormals) 0)) 1)
-    ((not (fx= (test-argmax-and-fault-ordering) 0)) 1)
-    ((not (fx= (test-slice-quantizer) 0)) 1)
-    ((not (fx= (msl/divergences) 0)) (print-err (cat "[FAIL] unexpected barrier divergence count=" (str (msl/divergences)))) 1)
-    (t (print "AMPK_MSL_CPU_EMU_SMOKE_PASSED (contraction+subnormal+argmax+fault+quantizer)") 0)))
+    ((equal name "probes") (cons (test-contraction-and-subnormals) rng))
+    ((equal name "div") (test-div-exact rng smoke))
+    ((equal name "sqrt") (test-sqrt-exact full smoke rng))
+    ((equal name "embed-norm") (ops/test-exact-embed-and-norm rng))
+    ((equal name "elem-rope") (ops/test-exact-elem-and-rope rng))
+    ((equal name "kv-attn") (ops/test-exact-kv-and-attn rng))
+    ((equal name "attn-wide") (ops/test-attn-wide-and-subnorm rng))
+    ((equal name "matmul") (ops/test-bounded-matmul rng -1))
+    ((equal name "matmul-q4-0") (ops/test-bounded-matmul rng (mc/k-dt-q4-0)))
+    ((equal name "matmul-q8-0") (ops/test-bounded-matmul rng (mc/k-dt-q8-0)))
+    ((equal name "matmul-q4-k") (ops/test-bounded-matmul rng (mc/k-dt-q4-k)))
+    ((equal name "matmul-q6-k") (ops/test-bounded-matmul rng (mc/k-dt-q6-k)))
+    ((equal name "bounds") (cons (ops/test-adversarial-bounds) rng))
+    ((equal name "faults") (cons (test-argmax-and-fault-ordering) rng))
+    ((equal name "step") (cons (test-synthetic-step-e2e rng) rng))
+    ((equal name "qualification") (cons (test-qualification) rng))
+    ((equal name "quantizer") (cons (test-slice-quantizer) rng))
+    (t (cons -1 rng))))
 
-;; Entrypoint: [--fast|--full|--smoke]; any other argument is malformed input (usage, exit 2).
+;; Start each separate Memcheck process at its --fast suite's RNG state, so
+;; splitting the suite and bounding arithmetic retain the same shader fixtures.
+(def- smoke-seed ((name str)) -> i64
+  (cond
+    ((equal name "sqrt") 3727621127)
+    ((equal name "embed-norm") 1471752265)
+    ((equal name "elem-rope") 3633747728)
+    ((equal name "kv-attn") 2039352602)
+    ((equal name "attn-wide") 1038261419)
+    ((or (equal name "matmul") (equal name "matmul-q4-0")) 690491335)
+    ((equal name "matmul-q8-0") 1772486736)
+    ((equal name "matmul-q4-k") 1179712527)
+    ((equal name "matmul-q6-k") 2074409941)
+    ((equal name "step") 1479977703)
+    (t 305419896)))
+
+;; Thread the RNG through native checks and fail on the first conformance error.
+(def- run-emu-checks ((names (list str)) (full bool) (smoke bool) (rng i64)) -> i64 (!io !ffi)
+  (if (null names)
+    (if (fx= (msl/divergences) 0) 0
+      (progn (print-err (cat "[FAIL] unexpected barrier divergence count=" (str (msl/divergences)))) 1))
+    (let ((r (run-emu-check (car names) full smoke (if smoke (smoke-seed (car names)) rng))))
+      (if (fx= (car r) 0) (run-emu-checks (cdr names) full smoke (cdr r)) (car r)))))
+
+;; Print the success marker for the selected mode and suite.
+(def- report-emu-success ((full bool) (smoke bool) (name str)) -> i64 !io
+  (if smoke
+    (print (cat "AMPK_MSL_CPU_EMU_SMOKE_PASSED " (if (equal name "") "all" name)))
+    (print (cat "AMPK_MSL_CPU_EMU_PASSED (" (if full "full" "fast")
+                ": contraction+subnormal+div200k+sqrt(" (if full "exhaustive_2^32" "2M_fast")
+                ")+embed+norm+elem+rope+kv+attn+matmul+adv+argmax+fault+step_e2e+qualification+quantizer)")))
+  0)
+
+;; Use the full suite by default; Memcheck can run its checks in independent processes.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let* ((argv (sys-argv))
-         (a1 (if (fx> (len argv) 1) (at argv 1) "--fast"))
-         (full (equal a1 "--full")))
+         (argc (len argv))
+         (mode (if (fx> argc 1) (at argv 1) "--fast"))
+         (full (equal mode "--full"))
+         (smoke (equal mode "--smoke"))
+         (suites (list "probes" "div" "sqrt" "embed-norm" "elem-rope" "kv-attn"
+                       "attn-wide" "matmul" "bounds" "faults" "step" "qualification" "quantizer"))
+         (name (if (and smoke (fx= argc 3)) (at argv 2) ""))
+         (selected (if (fx= argc 3) (list name) suites))
+         (usage "usage: msl_cpu_emu [--fast|--full|--smoke [SUITE]]"))
     (cond
-      ((or (fx> (len argv) 2) (not (or full (equal a1 "--fast") (equal a1 "--smoke"))))
-       (print-err "usage: msl_cpu_emu [--fast|--full|--smoke]") 2)
-      ((equal a1 "--smoke") (run-smoke))
-      (t (run-emu-suite full)))))
-
-;; Full strict-emulator conformance suite (fast or exhaustive sqrt sweep).
-(def- run-emu-suite ((full bool)) -> i64 (!io !ffi)
-  (progn
-    (if (not (fx= (test-contraction-and-subnormals) 0)) 1
-      (let ((r1 (test-div-exact 305419896)))
-        (if (not (fx= (car r1) 0)) 1
-          (let ((r2 (test-sqrt-exact full (cdr r1))))
-            (if (not (fx= (car r2) 0)) 1
-              (let ((r3 (ops/test-exact-embed-and-norm (cdr r2))))
-                (if (not (fx= (car r3) 0)) 1
-                  (let ((r4 (ops/test-exact-elem-and-rope (cdr r3))))
-                    (if (not (fx= (car r4) 0)) 1
-                      (let ((r5 (ops/test-exact-kv-and-attn (cdr r4))))
-                        (if (not (fx= (car r5) 0)) 1
-                          (let ((r6 (ops/test-attn-wide-and-subnorm (cdr r5))))
-                            (if (not (fx= (car r6) 0)) 1
-                              (let ((r7 (ops/test-bounded-matmul (cdr r6))))
-                                (cond
-                                  ((not (fx= (car r7) 0)) 1)
-                                  ((not (fx= (ops/test-adversarial-bounds) 0)) 1)
-                                  ((not (fx= (test-argmax-and-fault-ordering) 0)) 1)
-                                  ((not (fx= (test-synthetic-step-e2e (cdr r7)) 0)) 1)
-                                  ((not (fx= (test-qualification) 0)) 1)
-                                  ((not (fx= (test-slice-quantizer) 0)) 1)
-                                  ((not (fx= (msl/divergences) 0))
-                                   (print-err (cat "[FAIL] unexpected barrier divergence count=" (str (msl/divergences)))) 1)
-                                  (t
-                                   (print (cat "AMPK_MSL_CPU_EMU_PASSED ("
-                                               (cat (if full "full" "fast")
-                                                    (cat ": contraction+subnormal+div200k+sqrt("
-                                                         (cat (if full "exhaustive_2^32" "2M_fast")
-                                                              ")+embed+norm+elem+rope+kv+attn+matmul+adv+argmax+fault+step_e2e+qualification+quantizer)")))))
-                                   0))))))))))))))))))
+      ((or (fx> argc 3) (not (or full smoke (equal mode "--fast")))
+           (and (fx= argc 3) (not smoke)))
+       (print-err usage) 2)
+      (t
+       (let ((rc (run-emu-checks selected full smoke 305419896)))
+         (cond
+           ((fx= rc -1) (print-err usage) 2)
+           ((not (fx= rc 0)) 1)
+           (t (report-emu-success full smoke name))))))))
