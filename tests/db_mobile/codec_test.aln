@@ -400,6 +400,23 @@
          (sc/dbm-utf8-range-p split 0 67)
          (not (sc/dbm-utf8-range-p split 0 68)))))
 
+;; Every possible top byte: only sign-extended i61 values may decode, including at unaligned offsets.
+(def- i61-high-bytes-ok ((hi i64) (lo i64) (tail str)) -> bool
+  (if (fx= hi 256)
+    t
+    (let* ((valid (or (fx< hi 16) (fx>= hi 240)))
+           (raw (cat "x" tail (bytes-byte hi) "suffix")))
+      (bind (n ok) (cd/read-i61 raw 1)
+        (and (equal valid ok)
+             (fx= n (if valid (fx+ lo (fx* (if (fx< hi 16) hi (fx- hi 256)) 72057594037927936)) 0))
+             (i61-high-bytes-ok (fx+ hi 1) lo tail))))))
+
+;; Check signed writes against an independent little-endian integer primitive.
+(def- i61-writes-ok ((xs (list i64))) -> bool
+  (or (null xs)
+      (and (equal (strbuf-to-str (cd/push-i61! (strbuf-new 8) (car xs))) (bytes-u64 (car xs)))
+           (i61-writes-ok (cdr xs)))))
+
 ;; Group 5: 61-bit fixnum wraparound and negative/OOB offset guards on codec and scalar range validators.
 (def- g-bounds-wrap-guards () -> bool
   (let ((fxmax 1152921504606846975))
@@ -416,6 +433,10 @@
          (ascii-spans-ok 0)
          (long-ascii-spans-ok)
          (sc/dbm-ascii-span-p "" 0 0)
+         (i61-high-bytes-ok 0 12345678901234567 (sub (bytes-u64 12345678901234567) 0 7))
+         (i61-writes-ok (list (dbt/DB-I61-MIN) -8589934593 -1 0 4294967297 fxmax))
+         (equal (strbuf-to-str (cd/push-u16! (strbuf-new 2) -258)) (sub (bytes-u64 -258) 0 2))
+         (fx= (cd/u16-at (bytes-u32 16909060) 1) 515)
          (bind (_ ok1) (cd/read-i61 "abc" 0) (not ok1))
          (bind (_ ok2) (cd/read-i61 "12345678" -1) (not ok2))
          (bind (_ ok3) (cd/read-i61 "12345678" 1) (not ok3))
