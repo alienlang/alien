@@ -983,9 +983,15 @@
     (let ((key (wa-narrow raw-key)))
       (and (stringp key) (fx>= (len key) 16) (fx<= (len key) (byte-limit)) (fx-in-p digits 6 8))))
 
-  ;; Map supported display widths to exact powers of ten.
-  (def- otp-modulus ((digits i64)) -> i64
-    (case digits (6 1000000) (7 10000000) (else 100000000)))
+  ;; Remainder of the 31-bit word w modulo 10^digits. The quotient comes from a multiplication by a rounded-up inverse of
+  ;; 5^digits, exact for this range, because w is derived from the key and the time of a division can depend on it. The
+  ;; static check of this function, otp-truncate and otp-string in tests/mvc/constant_time/mvc_mfa_ct_test.aln reads
+  ;; compiler dumps at -O1 and -O2 for x86-64 and AArch64. -Os is not covered, and this is no guarantee about timing.
+  (def- otp-reduce ((w i64) (digits i64)) -> i64
+    (case digits
+      (6 (fx- w (fx* 1000000 (fxshr (fx* (fxshr w 6) 18014398510) 48))))
+      (7 (fx- w (fx* 10000000 (fxshr (fx* (fxshr w 7) 3602879702) 48))))
+      (else (fx- w (fx* 100000000 (fxshr (fx* (fxshr w 8) 720575941) 48))))))
 
   ;; Turn fixnum equality into an all-ones mask without a secret-dependent branch.
   (def- equal-mask ((a i64) (b i64)) -> i64
@@ -1001,16 +1007,24 @@
              (word (fxor a (fxor b (fxor c (byte mac (fx+ i 3)))))))
         (otp-select mac offset (fx+ i 1) (fxor acc (fxand word (equal-mask i offset)))))))
 
-  ;; Apply RFC 4226 dynamic truncation using caller-specialized HMAC without cross-algorithm link edges.
-  (def- (otp-number a) ((key str) (counter a) (digits i64) (mac-fn (fn (str str) str !pure))) -> i64
-    (let* ((msg (counter-bytes counter))
-           (mac (funcall mac-fn key msg))
-           (offset (fxand (byte mac (fx- (len mac) 1)) 15)))
-      (fxmod (otp-select mac offset 0 0) (otp-modulus digits))))
+  ;; RFC 4226 dynamic truncation of a MAC to a number of the given decimal width.
+  (def- otp-truncate ((mac str) (digits i64)) -> i64
+    (otp-reduce (otp-select mac (fxand (byte mac (fx- (len mac) 1)) 15) 0 0) digits))
 
-  ;; Keep the leading zeroes required by the configured display width.
+  ;; Code number for one counter using caller-specialized HMAC without cross-algorithm link edges.
+  (def- (otp-number a) ((key str) (counter a) (digits i64) (mac-fn (fn (str str) str !pure))) -> i64
+    (otp-truncate (funcall mac-fn key (counter-bytes counter)) digits))
+
+  ;; Append the k low decimal digits of n < 10^8, most significant first. The inverse of ten is exact for this range.
+  (def- otp-digits ((out !strbuf) (n i64) (k i64)) -> !strbuf
+    (if (fx= k 0) out
+      (let ((q (fxshr (fx* n 429496730) 32)))
+        (strbuf-push-byte! (otp-digits out q (fx- k 1)) (fx+ 48 (fx- n (fx* 10 q)))))))
+
+  ;; Decimal text of n with the leading zeroes required by the configured width. It writes every digit in the same way,
+  ;; because the number of leading zeroes is secret.
   (def- otp-string ((n i64) (digits i64)) -> str
-    (let ((s (str n))) (cat (sub "00000000" 0 (fx- digits (len s))) s)))
+    (strbuf-to-str (otp-digits (strbuf-new digits) n digits)))
 
   ;; Check counter and key inputs before deriving an OTP with caller-specialized HMAC.
   (def- (hotp a b c) ((raw-key a) (counter b) (raw-digits c) (mac-fn (fn (str str) str !pure))) -> (res/Result str str)
