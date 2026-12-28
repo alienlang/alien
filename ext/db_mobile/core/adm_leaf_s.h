@@ -21,15 +21,10 @@
 extern "C" {
 #endif
 
-int64_t adm_s_cstr_eq(const uint8_t *buf_base, int64_t buf_len, int64_t off, int64_t cap, const uint8_t *s_base, int64_t s_len);
 int64_t adm_s_copy_cstr(uint8_t *dst_base, int64_t dst_len, int64_t off, int64_t max_ch, const uint8_t *src_base, int64_t src_len);
 int64_t adm_s_check_io_span(int64_t off, int64_t n);
-int64_t adm_s_rotate_err_is_fatal(int64_t st);
-int64_t adm_s_mmap_seg_max_bytes(int64_t seg_kind);
 int64_t adm_s_admq_write_hdr(uint8_t *dst_base, int64_t dst_len, int64_t total, int64_t op);
 int64_t adm_s_rd_span_into(const uint8_t *buf_base, int64_t buf_len, int64_t pos, int64_t tag, int64_t *out, int64_t idx);
-int64_t adm_s_rd_i64_into(const uint8_t *buf_base, int64_t buf_len, int64_t pos, int64_t *out, int64_t idx);
-int64_t adm_s_rd_bool_into(const uint8_t *buf_base, int64_t buf_len, int64_t pos, int64_t *out, int64_t idx);
 int64_t adm_s_rd_list_cnt(const uint8_t *buf_base, int64_t buf_len, int64_t pos);
 int64_t adm_s_mv_skip_one(const uint8_t *buf_base, int64_t buf_len, int64_t pos);
 int64_t adm_s_parse_create_resp(const uint8_t *body_base, int64_t body_len, int64_t *out);
@@ -49,7 +44,6 @@ int64_t adm_s_validate_adms_v2_footer(const uint8_t *footer_base, int64_t footer
 int64_t adm_s_adme_log_hdr_valid(const uint8_t *hdr_base, int64_t hdr_len, int64_t calc_crc);
 int64_t adm_s_admn_fast_pair_decide(const uint8_t *g_hdr_base, int64_t g_hdr_len, const uint8_t *o_hdr_base, int64_t o_hdr_len, int64_t has_other);
 int64_t adm_s_adrs_prefetch_targets(const uint8_t *hbuf_base, int64_t hbuf_len, int64_t file_sz, uint64_t *out_blocks);
-int64_t adm_s_fnv1a(const uint8_t *buf_base, int64_t buf_len, int64_t off, int64_t cap, int64_t stop_nul);
 int64_t adm_s_cstr64_ht_reindex(const uint8_t *items_base, int64_t items_len, int64_t cnt, int64_t stride, uint32_t *ht, int64_t ht_cap);
 int64_t adm_s_cstr64_ht_probe(const uint8_t *items_base, int64_t items_len, const uint32_t *ht, const uint8_t *name_base, int64_t name_len, int64_t cfg);
 int64_t adm_s_quar_mark(uint8_t *tab_base, int64_t tab_len, const uint8_t *enc_name_base, int64_t enc_name_len, const uint8_t *ed_id_base, int64_t ed_id_len);
