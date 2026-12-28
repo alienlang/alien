@@ -589,13 +589,13 @@
                     "\"'V\":32,\"'Ve\":33,\"'M\":34,\"l\":35,\"'l\":36,\"'lL\":37,\"'d\":38,\"\\u0120\":39,"
                     "\"\\u010b\\u0120\":40,\"\\u010c\\u0120\":41,\"\\u0120\\u010d\":42,"
                     "\"\\u0109\":43,\"!\\u0109\":44,\"\\u0109\\u0120\":45,"
-                    "\"\\u0108\":46,\"!\\u0108\":47,\"\\u010e\":48,\"!\\u010e\":49"
+                    "\"\\u0108\":46,\"!\\u0108\":47,\"\\u010e\":48,\"!\\u010e\":49,\"a\":50,\"'a\":51"
                     "},\"merges\":["
                     "\"S X\",\"t X\",\"E X\",\"e X\",\"M X\",\"L X\",\"d X\","
                     "\"! \\u010b\",\"! \\u010c\",\"\\u010d !\",\"\\u010a X\",\"\\u010d X\",\"' S\",\"' t\","
                     "\"' r\",\"'r E\",\"' V\",\"'V e\",\"' M\",\"' l\",\"'l L\","
                     "\"' d\",\"\\u010b \\u0120\",\"\\u010c \\u0120\",\"\\u0120 \\u010d\","
-                    "\"! \\u0109\",\"\\u0109 \\u0120\",\"! \\u0108\",\"! \\u010e\""
+                    "\"! \\u0109\",\"\\u0109 \\u0120\",\"! \\u0108\",\"! \\u010e\",\"' a\""
                     "]}}")))
          (tok (must "pretoken-bpe" (l3t/l3tok-load-hf path))))
     (check! "Llama BPE contraction boundaries"
@@ -606,6 +606,9 @@
                  (equal (l3t/l3tok-encode tok "'MX") (list 34 1))
                  (equal (l3t/l3tok-encode tok "'lLX") (list 37 1))
                  (equal (l3t/l3tok-encode tok "'dX") (list 38 1))))
+    (check! "Llama BPE merges a trailing non-contraction apostrophe and letter"
+            (and (equal (l3t/l3tok-encode tok "'a") (list 51))
+                 (equal (l3t/l3tok-encode tok "X'a") (list 1 51))))
     (check! "Llama BPE whitespace and line boundaries"
             (and (equal (l3t/l3tok-encode tok "!\t ") (list 15 45))
                  (equal (l3t/l3tok-encode tok (cat "!" (bytes-byte 11) " ")) (list 15 40))

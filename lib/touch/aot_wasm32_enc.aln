@@ -19,7 +19,7 @@
           OP-I64-ADD OP-I64-SUB OP-I64-MUL OP-I64-DIV-S OP-I64-DIV-U OP-I64-REM-S OP-I64-REM-U
           OP-I64-AND OP-I64-OR OP-I64-XOR OP-I64-SHL OP-I64-SHR-S OP-I64-SHR-U
           OP-I32-WRAP-I64 OP-I64-EXTEND-I32-S OP-I64-EXTEND-I32-U
-          u16-bytes u32-leb s32-leb s64-leb s64-fixnum-leb u64-bytes-leb
+          u32-leb s32-leb s64-leb s64-fixnum-leb u64-bytes-leb
           wasm-str wasm-vec wasm-sec wasm-header
           sb-u32! sb-s32! sb-s64! sb-fixnum! sb-bytes! sb-op! sb-op-u32! sb-op-s32!)
 
@@ -171,10 +171,6 @@
   (def u32-leb ((v i64)) -> str (strbuf-to-str (sb-u32! (strbuf-new 8) v)))
   (def s32-leb ((v i64)) -> str (strbuf-to-str (sb-s32! (strbuf-new 8) v)))
   (def s64-leb ((v i64)) -> str (strbuf-to-str (sb-s64! (strbuf-new 12) v)))
-
-  ;; Encode a compact little-endian rodata descriptor field.
-  (def u16-bytes ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
   (def s64-fixnum-leb ((v i64)) -> str (strbuf-to-str (sb-fixnum! (strbuf-new 12) v)))
 
   ;; Exact 64-bit signed LEB128 from an 8-byte little-endian unsigned hash byte string.
