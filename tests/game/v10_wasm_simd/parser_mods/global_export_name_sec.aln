@@ -15,7 +15,7 @@
           ((fx= op 67) (parse-global-init sec (skip-fixed p1 end 4) end saw))
           ((fx= op 68) (parse-global-init sec (skip-fixed p1 end 8) end saw))
           ((or (fx= op 35) (fx= op 210)) (parse-global-init sec (cdr (read-uleb sec p1 end)) end saw))
-          ((fx= op 208) (parse-global-init sec (skip-fixed p1 end 1) end saw))
+          ((fx= op 208) (parse-global-init sec (skip-sleb sec p1 end 33 nil) end saw))
           ((fx= op 253) (let ((rs (read-uleb sec p1 end)))
                           (if (fx= (car rs) 12) (parse-global-init sec (skip-fixed (cdr rs) end 16) end t)
                             (error (cat "Unsupported 0xfd global init sub-opcode " (str (car rs)))))))
