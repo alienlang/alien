@@ -1,6 +1,5 @@
 ;;; lib/ml/cuda_fp8_lt.aln -- Typed in-process FFI client for production cuBLASLt FP8 GEMM
-;;; + epilogues + tensorwise/rowwise scaling + amax over libalien_ml_rt.so
-;;; (ext/ml/rt_ffi_fp8_lt.h / ext/ml/rt_cublaslt_fp8.h).
+;;; + epilogues + tensorwise/rowwise scaling + amax over libalien_ml_rt.so.
 ;;; Kept separate from pure modules so pure callers never pull in transitive (extern-c ...)
 ;;; forms. All calls operate on opaque runtime session and tensor handles and are strictly
 ;;; CUDA-Graph capture safe once prepared via fp8-lt-prepare!.
@@ -29,7 +28,7 @@
           fp8-lt-prepare! fp8-lt-gemm-ex!)
   (import internal_util :as _iu)
 
-  ;; C ABI imports (ext/ml/rt_ffi_api.h + ext/ml/rt_ffi_fp8_lt.h)
+  ;; C ABI imports from libalien_ml_rt.so
 
   (extern-c c-fp8-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-fp8-free "free" ((p c-ptr)) -> void)

@@ -2,7 +2,7 @@
 ;;; Elastic World-Size Resharding (8 <-> 4), and Checkpointless Live SIGKILL In-Memory Hot-Recovery.
 ;;;
 ;;; Provides:
-;;;   1. Low-level RPC bindings for ext/ml/rt_cuda_async_ckpt.h:
+;;;   1. Low-level RPC bindings for the runtime async checkpoint and elastic recovery verbs:
 ;;;      - Non-blocking pinned-memory D2H + background POSIX writer (CKPT_ASYNC_*)
 ;;;      - Elastic slice shard loader (CKPT_LOAD_OPEN / SLICE / SLICE_MANY / VERIFY / CLOSE)
 ;;;      - Bounded-timeout fault watchdog & epoch teardown (DIST_SET_TIMEOUT / WATCHDOG_CHECK / ABORT_EPOCH)

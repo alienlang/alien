@@ -1,7 +1,7 @@
 ;;; lib/ml/runtime_ffi.aln -- In-process Alien-ML runtime client over the C ABI of
-;;; libalien_ml_rt.so (ext/ml/rt_ffi_api.h), with zero AF_UNIX / SHM IPC.
+;;; libalien_ml_rt.so, with zero AF_UNIX / SHM IPC.
 ;;;
-;;; The library is the daemon translation unit itself, so every call runs the same RtState,
+;;; The library shares the runtime execution core, so every call runs the same session state,
 ;;; V1 dispatcher, BATCH/PLAN executors and kernels as `alien-ml-rt`, in this process. The
 ;;; session lifecycle and op wrappers mirror lib/ml/runtime.aln (`rt-*` -> `rtf-*`), and
 ;;; every wrapper returns the same (ok . value) / (err . "ERR ...") results.
@@ -10,7 +10,8 @@
 ;;;   build/alien --lib-dir lib --file app.aln --link-exe app \
 ;;;     --link-lib alien_ml_rt --link-dir ext/ml/build
 ;;;   LD_LIBRARY_PATH=ext/ml/build ./app
-;;; See ext/ml/alien_ml_rt_lib.c for the library build command.
+;;; Build libalien_ml_rt.so before linking: `make ml-runtime`, or build-shared in
+;;; ext/ml/rt_aln/builder/runtime_build_pure.aln.
 
 (module ml.runtime_ffi
   (import str :as s)
@@ -34,7 +35,7 @@
           rtf-kv-pool-alloc! rtf-kv-pool-apply! rtf-paged-attn! rtf-paged-attn-step)
   (import internal_util :as _iu)
 
-  ;; C ABI imports (ext/ml/rt_ffi_api.h) and libc scratch allocation
+  ;; C ABI imports from libalien_ml_rt.so and libc scratch allocation
 
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)

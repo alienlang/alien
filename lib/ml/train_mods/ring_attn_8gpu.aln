@@ -1,7 +1,7 @@
 ;;; lib/ml/ring_attn_8gpu.aln -- 8-GPU Zig-Zag Ring FlashAttention-2 & N-Rank MoE EP Client
 ;;;
 ;;; Provides:
-;;;   * Wire RPC wrappers for ext/ml/rt_cuda_8gpu_scale.h:
+;;;   * Wire RPC wrappers for the runtime SCALE8_* / RING_ATTN_* / MOE_EP_* verbs:
 ;;;       - scale8-prepare!, ring-attn-merge!, ring-attn-lse-to-norm!,
 ;;;         scale8-add-inplace!, ring-attn-slice-seq!, nccl-ring-exchange-async!
 ;;;       - moe-ep-n-forward!, moe-ep-n-fwd-bwd! (general 1..16-GPU EP with 2-chunk async AllToAll overlap)
@@ -78,7 +78,7 @@
       (let ((p (car pairs)))
         (pairs-tokens (cdr pairs) (cons (str (cdr p)) (cons (str (car p)) acc))))))
 
-  ;; Runtime verb wrappers (ext/ml/rt_cuda_8gpu_scale.h)
+  ;; Runtime verb wrappers (SCALE8_* / RING_ATTN_* / MOE_EP_*)
 
   ;; Loads the built-in 8-GPU scale PTX module once per CUDA context.
   (def scale8-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)

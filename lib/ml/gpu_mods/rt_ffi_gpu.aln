@@ -43,7 +43,7 @@
           gpu-transport-close!)
   (import internal_util :as _iu)
 
-  ;; C ABI imports (ext/ml/rt_ffi_api.h)
+  ;; C ABI imports from libalien_ml_rt.so
 
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)

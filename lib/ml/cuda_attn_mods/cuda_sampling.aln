@@ -1,6 +1,6 @@
 ;;; lib/ml/cuda_sampling.aln -- On-GPU token sampling, logit processing, and fused dual-projection SwiGLU
 ;;;
-;;; Thin RPC client for the built-in PTX 7.0 sampling engine of alien-ml-rt (ext/ml/rt_cuda_sampling.h).
+;;; Thin RPC client for the built-in PTX 7.0 sampling engine of alien-ml-rt.
 ;;; Every op reads and writes VRAM handles only, is stream ordered, and is CUDA-Graph-capturable
 ;;; (wrap calls in cg-begin!/cg-end! from ml.cuda_graph after one eager warm-up call):
 ;;;   SAMPLE_ARGMAX       greedy decode [B, V] f32|bf16 logits -> [B] i32 token ids

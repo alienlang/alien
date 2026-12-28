@@ -16,8 +16,8 @@
 ;;;          4 residual up blocks (causal RMS-norm + SiLU -> implicit-GEMM causal 3x3x3 convs, causal (3,1,1)
 ;;;          temporal conv + 2x interleave, nearest 2x + per-frame 3x3 conv, DupUp3D shortcuts) -> RMS-norm + SiLU ->
 ;;;          conv_out -> 2x2 unpatchify + clamp + RGB8.
-;;; The whole video (prep + every step + decode) is one CUDA Graph replayed with a single RPC; kernels live in
-;;; ext/ml/rt_cuda_video_dit.h (VD_* verbs). Conditioning (UMT5 prompt / negative embeddings, initial noise z0,
+;;; The whole video (prep + every step + decode) is one CUDA Graph replayed with a single RPC over the
+;;; runtime VD_* verbs. Conditioning (UMT5 prompt / negative embeddings, initial noise z0,
 ;;; latent mean / std) is loaded from a safetensors file shared with the PyTorch baseline.
 
 (module ml.wan_video_serve

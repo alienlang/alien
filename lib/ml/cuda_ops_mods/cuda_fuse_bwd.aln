@@ -148,7 +148,7 @@
   (def- materialized-p ((n gr/MlNode)) -> bool
     (let ((k (gr/mlnode-kind n))) (or (eq k 'op) (eq k 'input) (eq k 'const))))
 
-  ;; The daemon reroutes a generic axis sum to its tiled column reduction (rt_cuda_colred.h rt_colred_try_route) for these extents; a fused serial loop would be slower and could round differently, so such sums stay rt-ops.
+  ;; The daemon reroutes a generic axis sum to its tiled column reduction for these extents; a fused serial loop would be slower and could round differently, so such sums stay rt-ops.
   (def- colred-routed-p ((outer i64) (alen i64) (inner i64)) -> bool
     (and (fx>= alen 8) (fx>= inner 2) (not (and (fx< inner 32) (fx< alen 64))) (fx<= outer 65535)))
 

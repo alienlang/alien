@@ -1,6 +1,6 @@
 ;;; lib/ml/cuda_jagged_attn.aln -- jagged (cu_seqlens) FlashAttention-2 + HSTU client
 ;;;
-;;; Client wrappers for the built-in zero-padding jagged attention engine (ext/ml/rt_cuda_jagged_attn.h):
+;;; Client wrappers for the built-in zero-padding jagged attention engine:
 ;;;   FLASH_ATTN_VARLEN_FWD/BWD  FlashAttention-2 over packed [total, H, D] sequences (f32/bf16, D 64|128,
 ;;;                              causal (bottom-right) or full, GQA), O(N) HBM, deterministic backward
 ;;;   HSTU_ATTN_FWD/BWD          HSTU pointwise SiLU attention with relative position / log time-bucket
@@ -10,7 +10,8 @@
 ;;; plus pure helpers for cu_seqlens offsets, HSTU defaults and deterministic Zipfian length batches.
 ;;; Options for the HSTU / LayerNorm verbs are (key . value) pairs rendered as key=value tokens.
 ;;;
-;;; The ja-tc-* API below uses the separate Tensor Core engine in rt_cuda_jagged_bmm_attn.h.
+;;; The ja-tc-* API below uses the separate jagged BMM Tensor Core engine (JBA_ATTN_FWD, JBA_ATTN_BWD
+;;; and JBA_DENSE_BMM verbs).
 ;;; Its eager-only V1 verbs support BF16 and explicitly tagged FP8 byte tensors.
 
 (module ml.cuda_jagged_attn

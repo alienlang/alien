@@ -2,7 +2,7 @@
 ;;;
 ;;; Pure-Alien Regex -> DFA and JSON-Schema -> DFA compiler, fast 128,256-token BPE vocabulary
 ;;; indexer with Jump-Forward deterministic token injection, multi-schema state-space packer,
-;;; and GPU-native CUDA-Graph constrained decoding drivers over ext/ml/rt_cuda_grammar.h.
+;;; and GPU-native CUDA-Graph constrained decoding drivers over the runtime GRAMMAR_* verbs.
 
 (module ml.structured_decode
   (import str :as s)

@@ -13,8 +13,8 @@
 ;;; Every global access is predicated on its row and k bounds (out-of-range operands read as zero and
 ;;; out-of-range outputs are never stored), so arbitrary unaligned M, N, K are safe. The epilogue adds
 ;;; bias[col] in FP32, applies ReLU (NaN propagating) or SiLU and rounds once to the output dtype.
-;;; sym-gemm-c-block renders the module as the generated region of ext/ml/rt_cuda_gemm_sym.h; the CR11
-;;; test checks the header bytes against it. sym-gemm-launch is the pure model of the runtime dispatch and
+;;; sym-gemm-c-block renders the module as a generated C string-literal block for PTX overlay emission;
+;;; sym-gemm-launch is the pure model of the runtime dispatch and
 ;;; sym-gemm-ref the f64 reference.
 
 (module ml.cuda_gemm_sym
@@ -512,7 +512,7 @@
   (def- quote-lines ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (quote-lines (cdr xs) (cons (c-quote (car xs)) acc))))
 
-  ;; The generated region of ext/ml/rt_cuda_gemm_sym.h, markers included (newline-terminated).
+  ;; The generated C string-literal PTX overlay block, markers included (newline-terminated).
   (def sym-gemm-c-block () -> str
     (cat "/* BEGIN GENERATED: lib/ml/cuda_gemm_sym.aln sym-gemm-c-block. Regenerate, never edit by hand. */\n"
          "static const char rt_sym_gemm_ptx[] =\n"

@@ -1365,7 +1365,7 @@
   ;; built locally over the composite's interior, and each hint input's complete cotangent
   ;; is annotated with the matching CPU_*_BWD verb so eager CPU lowering runs one fused
   ;; kernel instead of re-materializing the forward interior plus ~10-40 primitive ops.
-  ;; Nonfinite edges follow the kernels' documented semantics (ext/ml/rt_cpu_fused_verbs.h), as the
+  ;; Nonfinite edges follow the fused CPU kernels' documented semantics, as the
   ;; forward hints already do: e.g. CPU SDPA backward skips keys with P == 0, so a NaN dout entry does
   ;; not spread through 0 * NaN products the way it does in the portable graph.
 

@@ -1,5 +1,6 @@
 ;;; One-call multi-tensor transfers for CPU and CUDA daemons. The MLB1 format is
-;;; defined in ext/ml/rt_bulk_io.h. Small uploads use the SHM request tail;
+;;; defined by the runtime bulk I/O wire contract (mlb1-parse in
+;;; ext/ml/rt_aln/dist/dist_io_wire_fmt.aln). Small uploads use the SHM request tail;
 ;;; large frames use a reusable arena. Serialize each session through the entire
 ;;; handoff (including the readback), and stop the session after a transport timeout.
 ;;; Repeated large downloads should use a reusable DlBuf (rt-dl-buf-alloc and
@@ -235,7 +236,7 @@
              ((sb1 !strbuf) (strbuf-push-u32! sb (septet-word v))))
         (septet-loop x (fx+ i 7) n (strbuf-push-u32! sb1 (septet-word (fxshr v 28)))))))
 
-  ;; The septet spelling has no NUL, CR, LF, space or tab, so it is one V1 token (see rt_bulk_io.h).
+  ;; The septet spelling has no NUL, CR, LF, space or tab, so it is one V1 token.
   (def- septets ((frame str)) -> str
     (let* ((pad (fxmod (fx- 7 (fxmod (len frame) 7)) 7))
            (x (if (fx= pad 0) frame (cat frame (sub (word64 0) 0 pad)))))

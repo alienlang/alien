@@ -7,7 +7,7 @@
 ;;;   * S2 fused (residual +) RMSNorm / LayerNorm, RoPE + head permutes, embedding and one-kernel
 ;;;     cross-entropy (ml.cuda_xform_ops)
 ;;;   * S6 cuBLASLt fused-epilogue GEMM (GELU / dGELU aux epilogues) through PT_LT_GEMM, which
-;;;     addresses weights inside flat per-layer slots (ext/ml/rt_cuda_pretrain.h)
+;;;     addresses weights inside flat per-layer slots
 ;;;   * S14 dual-projection SwiGLU over one combined gate|up GEMM (ml.cuda_sampling)
 ;;;   * S9 multi-tensor AdamW + global L2 clip (ml.cuda_optim): 2 launches for all parameters
 ;;;     (f32 ADAM lists, or AMP lists: f32 master + bf16 grads + bf16 model copy)
@@ -115,7 +115,7 @@
   (def- concat-go ((xss (list any)) (acc (list any))) -> (list any)
     (if (null xss) acc (concat-go (cdr xss) (append (car xss) acc))))
 
-  ;; --- PT_* runtime verb client (ext/ml/rt_cuda_pretrain.h) ---
+  ;; --- PT_* runtime verb client ---
 
   ;; Loads the pretrain PTX module (call before any CUDA Graph capture).
   (def pt-rt-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try) (xf/xf-call! sess "PT_PREPARE" nil))

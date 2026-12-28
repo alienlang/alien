@@ -367,7 +367,7 @@
       (let ((nxt (fx+ cur (hstu-item-len (car items)))))
         (hstu-last-loop (cdr items) nxt (cons (fx- nxt 1) acc)))))
 
-  ;; SHM binary in-place update frame (daemon frame kind 0x03, see ext/ml/rt_shm.h)
+  ;; SHM binary in-place update frame (daemon XALNSHM1 frame kind 0x03)
 
   ;; Byte width of an MLB1 dtype code used by serving inputs (0 = f32, 4 = i64).
   (def- code-width ((code i64)) -> i64

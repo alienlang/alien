@@ -1,6 +1,6 @@
 ;;; lib/ml/cuda_paged_attn.aln -- PagedAttention decode + paged KV-cache client for LLM serving
 ;;;
-;;; Client wrappers for the built-in PTX 7.0 PagedAttention engine (ext/ml/rt_cuda_paged_attn.h):
+;;; Client wrappers for the built-in PTX 7.0 PagedAttention engine:
 ;;;   PAGED_KV_WRITE    fused scatter of K_new/V_new [T, H_kv, D] into the physical pools
 ;;;                     [num_blocks, H_kv, block_size, D] through slot_mapping[T] (i32, -1 = pad)
 ;;;   PAGED_ATTN_DECODE FlashDecoding split-KV paged attention decode (GQA, f32/bf16, D in {64,128},

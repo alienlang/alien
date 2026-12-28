@@ -1923,8 +1923,8 @@
                                     n-max greedy tok (if (null props) (list (last-i64 all-props) tok) (list tok))
                                     acc2 n2 (seen-inc seen tok) (fx+ accepted a) drafted rounds))))))))))))
 
-  ;; Plain-step backoff after z consecutive zero-accept rounds, mirroring rt_ls_backoff_skip in
-  ;; ext/ml/rt_cpu_fused_ops.h: a cumulative accept rate below 1/4 skips 16 steps, then stops drafting.
+  ;; Plain-step backoff after z consecutive zero-accept rounds, matching the runtime fused speculative
+  ;; decode policy: a cumulative accept rate below 1/4 skips 16 steps, then stops drafting.
   (def- spec-backoff-skip ((z i64) (accepted i64) (drafted i64) (n-max i64)) -> i64
     (cond ((fx< z 2) 0)
           ((fx< (fx* accepted 4) drafted) (if (fx= z 2) 16 n-max))

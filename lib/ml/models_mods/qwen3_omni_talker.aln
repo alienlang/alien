@@ -983,7 +983,7 @@
   (def- multi! ((sess rt/RtSession) (cmds (list str))) -> bool (!io !net !try)
     (let ((_r (tts/tts-call! sess (cat "EXT_MULTI " (string-join cmds " ; "))))) t))
 
-  ;; Direct conv command (C1D_CONV, rt_cuda_conv1d_direct.h): a = (x w bias res gamma sa sib oa oib y y2), d = (T L Ci N K dil
+  ;; Direct conv command (C1D_CONV): a = (x w bias res gamma sa sib oa oib y y2), d = (T L Ci N K dil
   ;; pad oc epi); split-K scratch "dws". Error-compensated 3xTF32 tensor cores (FP32 accuracy) unless the engine opted into
   ;; TF32. Linear layers are K = 1 convs.
   (def- c1d ((e OtEngine) (a (list i64)) (d (list i64))) -> str

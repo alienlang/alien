@@ -1,7 +1,7 @@
 ;;; lib/ml/w8a8_serve.aln -- Native W8A8 SmoothQuant INT8 Tensor Core Llama-3 serving engine
 ;;;
 ;;; Serves Llama-3 / Llama-3.1 checkpoints in native W8A8 SmoothQuant INT8 (and dense BF16 for
-;;; apples-to-apples comparison) on sm_80+ GPUs using ext/ml/rt_cuda_w8a8.h:
+;;; apples-to-apples comparison) on sm_80+ GPUs using the runtime W8A8_* verbs:
 ;;;   - On-GPU SmoothQuant calibration (alpha=0.5) folds migration scales into RMSNorm gains and
 ;;;     per-output-channel symmetric INT8 weights (zero runtime overhead on QKV and Gate+Up,
 ;;;     L2-cached inverse scales inside fused SiLU*mul->INT8 and attn->INT8 quantization).

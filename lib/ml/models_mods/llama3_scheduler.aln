@@ -1,7 +1,6 @@
 ;;; lib/ml/llama3_scheduler.aln -- Production Llama-3 serving runtime (Wave 4 stream 2)
 ;;;
-;;; A batch-invariant serving engine on top of the W3 W4A16 kernels and the SV_ verbs of
-;;; ext/ml/rt_cuda_serve_ext.h:
+;;; A batch-invariant serving engine on top of the W3 W4A16 kernels and the runtime SV_* verbs:
 ;;;   * one unified ragged forward step for any mix of prefill chunks, decode tokens and speculative
 ;;;     verification positions (SV_PREP metadata -> per layer: SV_RMSNORM, SV_W4_GEMM (fixed K split),
 ;;;     SV_ROPE_KV fused RoPE + paged KV write (bf16, or int8/fp8 through PAGED_KV_WRITE_INT8/_FP8),
@@ -15,7 +14,7 @@
 ;;;   * lossless speculative decoding: a draft engine proposes K tokens, the target verifies K+1 positions
 ;;;     in one forward, SV_SPEC_ACCEPT applies greedy matching or exact Leviathan/Chen rejection sampling and
 ;;;     rolls the KV state back on device; the whole round is one CUDA Graph.
-;;; Every kernel is batch invariant (see rt_cuda_serve_ext.h), so the logits of a token are bit-identical
+;;; Every kernel is batch invariant, so the logits of a token are bit-identical
 ;;; whether it is computed alone, inside a prefill chunk, after a cached prefix, in a continuous batch,
 ;;; or as a speculative verification position. Engines built with 'lora (ml.llama3_lora_serve) also serve
 ;;; per-request LoRA adapters (request field 8, -1 = base) in the same batch, with adapter-isolated radix roots.

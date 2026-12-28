@@ -1311,13 +1311,13 @@
                             dst-global-base dst-row-cnt dst-local-off (etbeengine-emb-dim e)
                             apply-dense (if apply-dense (etbe-engine-dense-state-handles e) nil)))
 
-  ;; Builds DCP checkpoint tensor specs for full async sharded save via rt_cuda_async_ckpt.h.
+  ;; Builds DCP checkpoint tensor specs for full async sharded save (CKPT_ASYNC_* verbs).
   (def- dense-ckpt-specs ((hs (list i64)) (i i64) (acc (list (list any)))) -> (list (list any))
     (if (null hs)
       (reverse acc)
       (dense-ckpt-specs (cdr hs) (fx+ i 1) (cons (list (cat "d_" (str i)) (car hs) 0 0) acc))))
 
-  ;; Saves full sharded TBE + dense checkpoint asynchronously through rt_cuda_async_ckpt.h (DCP format).
+  ;; Saves full sharded TBE + dense checkpoint asynchronously in DCP format (CKPT_ASYNC_* verbs).
   (def etbe-engine-dcp-save! ((e EtbeEngine) (path str) (step i64) (do-fsync bool)) -> i64 (!io !net !try)
     (let* ((sess (etbeengine-sess e))
            (d (etbeengine-emb-dim e))

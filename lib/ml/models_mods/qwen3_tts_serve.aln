@@ -1,6 +1,6 @@
 ;;; lib/ml/qwen3_tts_serve.aln -- Qwen3-TTS-12Hz-1.7B-CustomVoice text-to-speech GPU engine
 ;;;
-;;; Pure Alien-ML orchestration of the full Qwen3-TTS pipeline on the ext/ml/rt_cuda_tts.h kernels:
+;;; Pure Alien-ML orchestration of the full Qwen3-TTS pipeline on the runtime TTS_* kernels:
 ;;;   text   Qwen2 byte-level BPE -> CustomVoice prompt (speaker + language codec tags).
 ;;;   talker 28-layer BF16 Qwen3 decoder (QK-norm, GQA 16/8, RoPE 1e6) with cuBLASLt prefill.
 ;;;   frame  one CUDA Graph per 12.5 Hz frame: 16 code-predictor passes (5-layer Qwen3, codebooks
