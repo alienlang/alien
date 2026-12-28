@@ -1,0 +1,38 @@
+;;; SVG rendering parity for XML names and prefixed attributes.
+
+(module raster.parallel_mods.svg_names
+  (export test-svg-colon-names)
+  (import svg :as svg)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (ok-cv canvas-sha256-hex))
+
+  ;; Renders body inside a 24x24 <svg> and returns the canvas pixel digest.
+  (def- svg-body-sha ((body str)) -> str
+    (canvas-sha256-hex (ok-cv (svg/svg-render (cat "<svg width=\"24\" height=\"24\">" body "</svg>")) "colon-names")))
+
+  ;; Asserts that body a paints something and matches body b pixel for pixel.
+  (def- assert-same-svg! ((a str) (b str) (msg str)) -> bool
+    (let ((sa (svg-body-sha a)))
+      (assert! (not (equal sa (svg-body-sha ""))) (cat msg " paints"))
+      (assert! (equal sa (svg-body-sha b)) msg)))
+
+  ;; XML 1.0 names may start with ':': such element and attribute names keep their local meaning, and the first attribute
+  ;; with a given local name wins whatever its prefix.
+  (def test-svg-colon-names () -> bool
+    (let* ((_1 (assert-same-svg! "<:rect :x='2' :y='3' :width='9' :height='7' :rx='2' :ry='1' :fill='red'/>"
+                                 "<rect x='2' y='3' width='9' height='7' rx='2' ry='1' fill='red'/>" "colon rect"))
+           (_2 (assert-same-svg! "<:circle :cx='9' :cy='8' :r='5' :style='fill:blue'/>"
+                                 "<circle cx='9' cy='8' r='5' style='fill:blue'/>" "colon circle"))
+           (_3 (assert-same-svg! "<:ellipse :cx='9' :cy='8' :rx='6' :ry='3'/><:path :d='M2 2L9 2 9 9Z'/>"
+                                 "<ellipse cx='9' cy='8' rx='6' ry='3'/><path d='M2 2L9 2 9 9Z'/>" "colon ellipse path"))
+           (_4 (assert-same-svg! "<:line :x1='1' :y1='2' :x2='20' :y2='18' :stroke='red' :stroke-width='3'/>"
+                                 "<line x1='1' y1='2' x2='20' y2='18' stroke='red' stroke-width='3'/>" "colon line"))
+           (_5 (assert-same-svg! "<:g :transform='translate(4 5)' :color='lime'><rect width='5' height='6' fill='currentColor'/></:g>"
+                                 "<rect x='4' y='5' width='5' height='6' fill='lime'/>" "colon g"))
+           (_6 (assert-same-svg! "<:defs><rect width='9' height='9'/></:defs><rect x='12' width='5' height='5'/>"
+                                 "<rect x='12' width='5' height='5'/>" "colon defs hidden"))
+           (_7 (assert-same-svg! "<s:rect s:x='9' x='1' :x='2' y='2' s:y='7' width='5' :width='9' height='5' s:fill='red' fill='blue'/>"
+                                 "<rect x='9' y='2' width='5' height='5' fill='red'/>" "first prefixed duplicate wins"))
+           (_8 (assert-same-svg! "<circle xcx='1' cx='1e1' cy='.8e1' r='50e-1'/>"
+                                 "<circle cx='10' cy='8' r='5'/>" "exponent geometry")))
+      (assert-same-svg! "<:polygon :points='2,2 20,5 9,21'/>" "<polygon points='2,2 20,5 9,21'/>" "colon polygon"))))

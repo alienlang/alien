@@ -1,0 +1,97 @@
+;;; Exact CMYK rounding, gray conversion, and 16-bit normalization references.
+
+(module image_mods.ops_fast_paths_mods.cmyk_exact
+  (export f32-vec-bits-eq? check-cmyk-exact)
+  (import result :as res)
+  (import image_ops :as ops)
+
+  ;; Reference division-based CMYK channel formula for verifying division-free CMYK grayscale conversion.
+  (def- ref-cmyk ((c i64) (k i64) (maxv i64)) -> i64
+    (fx/ (fx+ (fx* (fx- maxv c) (fx- maxv k)) (fxshr maxv 1)) maxv))
+
+  ;; Checks exact bit-for-bit equality of two f32-vec buffers (including NaN/zero bit patterns).
+  (def f32-vec-bits-eq? ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (f64->f32-bits (f32-vec-ref a i)) (f64->f32-bits (f32-vec-ref b i)))
+       (f32-vec-bits-eq? a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; Verifies 8-bit and 16-bit CMYK-to-gray (all pixels + exact rounding boundaries), 16-bit RGB green offset,
+  ;; 8-bit gray-alpha step, and 16-bit HWC normalization against independent literal expected values.
+  (def check-cmyk-exact () -> bool
+    (let* ((pairs8 (list (cons 0 0) (cons 0 255) (cons 255 0) (cons 255 255)
+                         (cons 127 128) (cons 1 254) (cons 50 40) (cons 200 173)))
+           (np (length pairs8))
+           (b8 (fill-cmyk8-pairs (u8-vec-make (fxshl np 2) 0) pairs8 0))
+           (gr8 (at (ops/convert-to-gray np 1 4 8 'cmyk b8 (vec) 0) 0))
+           ;; Exact 8-bit CMYK rounding boundary: (1,1,1,128) -> exact 127 (+127 or +0 gives 126).
+           (gr8-rnd (at (ops/convert-to-gray 1 1 4 8 'cmyk (u8-vec-from-list (list 1 1 1 128)) (vec) 0) 0))
+           ;; 4 CMYK16 pixels: (0,65535,32767,0)->23330, (12345,54321,32768,54321)->4487,
+           ;; (65535,0,32768,65535)->0, and exact rounding boundary (32767,32767,32767,65534)->1 (+32767 or +0 gives 0).
+           (b16 (u8-vec-from-list (list 0 0 255 255 127 255 0 0
+                                        48 57 212 49 128 0 212 49
+                                        255 255 0 0 128 0 255 255
+                                        127 255 127 255 127 255 255 254)))
+           (gr16 (at (ops/convert-to-gray 4 1 4 16 'cmyk b16 (vec) 0) 0))
+           ;; 16-bit RGB -> gray16 literals checking green channel byte offset (+2): (0,65535,0)->38469, (10000,50000,20000)->34620.
+           (rgb16 (u8-vec-from-list (list 0 0 255 255 0 0  39 16 195 80 78 32)))
+           (rgb16-g (at (ops/convert-to-gray 2 1 3 16 'rgb rgb16 (vec) 0) 0))
+           ;; 8-bit gray-alpha -> gray8 literals checking pixel step 2: [(10,250),(20,240),(30,230)] -> [10,20,30].
+           (ga8 (u8-vec-from-list (list 10 250 20 240 30 230)))
+           (ga8-g (at (ops/convert-to-gray 3 1 2 8 'gray-alpha ga8 (vec) 0) 0))
+           ;; 16-bit HWC normalize literals (flat norm-u16-plane, 1-pixel and 2-pixel chunked norm-u16-ck):
+           ;; [(0,32768,65535),(16384,49152,8192)], mean=(0.5,0.25,0.0), std=(0.5,0.25,1.0).
+           (n16-p0 (u8-vec-from-list (list 0 0 128 0 255 255)))
+           (n16-p1 (u8-vec-from-list (list 64 0 192 0 32 0)))
+           (n16-buf (u8-vec-from-list (list 0 0 128 0 255 255  64 0 192 0 32 0)))
+           (m3 (list 0.5 0.25 0.0)) (s3 (list 0.5 0.25 1.0))
+           (nh16 (match (ops/normalize-to-f32 2 1 3 16 n16-buf (vec) 0 'hwc m3 s3)
+                   ((res/Ok v) v) ((res/Err e) (error e))))
+           (nh16-ck (match (ops/normalize-to-f32 1 2 3 16 (u8-vec-make 0 0) (vec n16-p0 n16-p1) 1 'hwc m3 s3)
+                      ((res/Ok v) v) ((res/Err e) (error e))))
+           (nh16-ck2 (match (ops/normalize-to-f32 2 1 3 16 (u8-vec-make 0 0) (vec n16-buf) 1 'hwc m3 s3)
+                       ((res/Ok v) v) ((res/Err e) (error e)))))
+      (and (verify-cmyk8-pairs pairs8 gr8 0)
+           (fx= (u8-vec-ref gr8-rnd 0) 127)
+           (fx= (ops/read-sample gr16 0 16) 23330)
+           (fx= (ops/read-sample gr16 2 16) 4487)
+           (fx= (ops/read-sample gr16 4 16) 0)
+           (fx= (ops/read-sample gr16 6 16) 1)
+           (fx= (ops/read-sample rgb16-g 0 16) 38469)
+           (fx= (ops/read-sample rgb16-g 2 16) 34620)
+           (fx= (u8-vec-ref ga8-g 0) 10)
+           (fx= (u8-vec-ref ga8-g 1) 20)
+           (fx= (u8-vec-ref ga8-g 2) 30)
+           (fx= (f64->f32-bits (f32-vec-ref nh16 0)) 3212836864)
+           (fx= (f64->f32-bits (f32-vec-ref nh16 1)) 1065353472)
+           (fx= (f64->f32-bits (f32-vec-ref nh16 2)) 1065353216)
+           (fx= (f64->f32-bits (f32-vec-ref nh16 3)) 3204448000)
+           (fx= (f64->f32-bits (f32-vec-ref nh16 4)) 1073742016)
+           (fx= (f64->f32-bits (f32-vec-ref nh16 5)) 1040187520)
+           (f32-vec-bits-eq? nh16 nh16-ck 0 6)
+           (f32-vec-bits-eq? nh16 nh16-ck2 0 6))))
+
+  ;; Packs (c . k) test pairs into 8-bit CMYK pixels (c, 255-c, c^85, k).
+  (def- fill-cmyk8-pairs ((dst !u8-vec) (ps (list (pair i64 i64))) (i i64)) -> u8-vec
+    (if (null ps)
+      dst
+      (let* ((c (car (car ps)))
+             (k (cdr (car ps)))
+             (p (fxshl i 2))
+             ((d1 !u8-vec) (u8-vec-set dst p c))
+             ((d2 !u8-vec) (u8-vec-set d1 (fx+ p 1) (fx- 255 c)))
+             ((d3 !u8-vec) (u8-vec-set d2 (fx+ p 2) (fxxor c 85))))
+        (fill-cmyk8-pairs (u8-vec-set d3 (fx+ p 3) k) (cdr ps) (fx+ i 1)))))
+
+  ;; Verifies 8-bit CMYK->Gray outputs against exact division reference.
+  (def- verify-cmyk8-pairs ((ps (list (pair i64 i64))) (gr u8-vec) (i i64)) -> bool
+    (if (null ps)
+      t
+      (let* ((c (car (car ps)))
+             (k (cdr (car ps)))
+             (r (ref-cmyk c k 255))
+             (g (ref-cmyk (fx- 255 c) k 255))
+             (b (ref-cmyk (fxxor c 85) k 255))
+             (lv (fxshr (fx+ (fx+ (fx* 77 r) (fx* 150 g)) (fx+ (fx* 29 b) 128)) 8)))
+        (if (fx= (u8-vec-ref gr i) lv) (verify-cmyk8-pairs (cdr ps) gr (fx+ i 1)) nil)))))

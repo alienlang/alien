@@ -1,0 +1,54 @@
+;;; Build and runtime checks for the Wasm32 camera demo and native reference.
+
+(module wasm_parity.host_mods.camera_demo
+  (export run-h4-demo-check)
+  (import sh :as sh)
+  (import str :as s)
+  (import wasm_parity.probes :only (probe-hex-prelude))
+  (import wasm_parity.transport :only (build-wasm-strict any-engine-ok? run-on-engines finish-check find-hex64))
+  (import wasm_parity.host_mods.camera_js :only (h4-demo-js-src))
+
+  ;; Builds and verifies H4 Wasm32 camera demo (stripped <= 512 KiB, 0 imports, OOB, composed budget, 20-frame 1080p soak).
+  (def run-h4-demo-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((h4-js (sh/path-join tmp "run_h4_demo.js"))
+           (_ (write-file h4-js (h4-demo-js-src)))
+           (w-simd (sh/path-join tmp "wasm_camera_demo_simd.wasm"))
+           (w-nosimd (sh/path-join tmp "wasm_camera_demo_nosimd.wasm"))
+           (b1 (build-wasm-strict alien "wasm32-web" "4096" "ffi" "examples/media/wasm_camera_demo.aln" w-simd
+                                  (list "-O2" "--wasm-strip")))
+           (b2 (build-wasm-strict alien "wasm32-web" "4096" "ffi" "examples/media/wasm_camera_demo.aln" w-nosimd
+                                  (list "-O2" "--wasm-strip" "--wasm-no-simd")))
+           ;; Native x86-64 reference digest for the exact synthetic 1080p NV21 -> 720p G5 frame in h4-demo-js-src
+           (nat-src (sh/path-join tmp "h4_nat_ref.aln"))
+           (_ (write-file nat-src
+                (cat "(import result :as res)\n(import media_frame :as mf)\n(import media_pipeline :as mp)\n"
+                     (probe-hex-prelude)
+                     "(def- fill-pat ((v !u8-vec) (i i64) (n i64) (mul i64) (add i64)) -> u8-vec\n"
+                     "  (if (fx>= i n) v (fill-pat (u8-vec-set v i (fxand (fx+ (fx* i mul) add) 255)) (fx+ i 1) n mul add)))\n"
+                     "(def main () -> i64 !io\n"
+                     "  (let* ((y (fill-pat (u8-vec-make 2073600 0) 0 2073600 13 7))\n"
+                     "         (uv (fill-pat (u8-vec-make 1036800 0) 0 1036800 7 19))\n"
+                     "         (fl (mf/frame-limits 4096 4096 16777216 67108864))\n"
+                     "         (pl (mf/pipeline-default-limits))\n"
+                     "         (ps (vec (mf/plane-make 0 0 1920 1 1920 1080 1) (mf/plane-make 1 0 1920 2 960 540 2)))\n"
+                     "         (bu (vec y uv)))\n"
+                     "    (match (mf/frame-make 1920 1080 'nv21 bu ps fl)\n"
+                     "      ((res/Err _) 1)\n"
+                     "      ((res/Ok f)\n"
+                     "       (match (mp/pipeline-run f (mp/pipe-spec-g5-static) fl pl)\n"
+                     "         ((res/Err _) 1)\n"
+                     "         ((res/Ok o) (progn (print (psha (bytes-from-tvec (mf/frame-buffer o 0) 0 3686400))) 0)))))))\n")))
+           (rn (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" nat-src "--run" "main") ""))
+           (want-hex (if (= (at rn 0) 0) (find-hex64 (s/split-lines (at rn 1))) "")))
+      (cond
+        ((or (not (= (at b1 0) 0)) (not (= (at b2 0) 0)))
+         (progn (print (cat "[FAIL] H4 wasm_camera_demo build failed: " (at b1 2) (at b2 2))) 1))
+        ((not (= (len want-hex) 64))
+         (progn (print (cat "[FAIL] H4 native reference failed: " (at rn 2) (at rn 1))) 1))
+        ((not (any-engine-ok? node-st bun-st))
+         (progn (print "[SKIP] H4 wasm_camera_demo runtime soak: no node/bun runtime found (build <= 512 KiB verified)") 0))
+        (t
+         (finish-check
+           (+ (run-on-engines node-st bun-st (list h4-js w-simd want-hex "20") "H4 " " simd" t)
+              (run-on-engines node-st bun-st (list h4-js w-nosimd want-hex "2") "H4 " " nosimd" t))
+           (cat "[PASS] H4 wasm_camera_demo: 0 imports, <=512 KiB, exact -1/-2/-3 OOB/budget/presets/20-frame 1080p soak sha256=" want-hex)))))))

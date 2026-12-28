@@ -1,0 +1,56 @@
+;;; Filtered row fixtures shared by the sub-byte and 16-bit matrices.
+
+(module png.subbyte_mods.scanlines
+  (export push-filtered-row mk-sb-scanlines)
+  (import png_geom :as pg)
+
+  ;; Applies PNG forward filter ft (0..4) to unfiltered row cur[0..rb) given prev[0..rb) and bpp, pushing [ft | filtered] to sb.
+  (def push-filtered-row ((cur u8-vec) (prev u8-vec) (has-prev bool) (rb i64) (bpp i64) (ft i64)
+                           (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i rb)
+      sb
+      (let* ((x (u8-vec-ref cur i))
+             (a (if (fx>= i bpp) (u8-vec-ref cur (fx- i bpp)) 0))
+             (b (if has-prev (u8-vec-ref prev i) 0))
+             (c (if (and has-prev (fx>= i bpp)) (u8-vec-ref prev (fx- i bpp)) 0))
+             (pr (cond ((fx= ft 0) 0) ((fx= ft 1) a) ((fx= ft 2) b) ((fx= ft 3) (fxshr (fx+ a b) 1))
+                       (t (pg/paeth a b c)))))
+        (push-filtered-row cur prev has-prev rb bpp ft (fx+ i 1) (strbuf-push-byte! sb (fxand (fx- x pr) 255))))))
+
+  ;; Builds a packed sub-byte row (with non-zero padding bits when w is non-aligned) for row y.
+  (def- mk-sb-packed-row ((w i64) (bd i64) (y i64) (modv i64) (rb i64) (x i64) (row !u8-vec)) -> u8-vec
+    (if (fx>= x w)
+      (let* ((ppb-sh (cond ((fx= bd 4) 1) ((fx= bd 2) 2) (t 3)))
+             (rem (fxand w (fx- (fxshl 1 ppb-sh) 1))))
+        ;; Fill unused trailing padding bits with 1s to verify padding bits are ignored by unpackers.
+        (if (fx> rem 0)
+          (let* ((li (fx- rb 1))
+                 (pad-mask (fx- (fxshl 1 (fx- 8 (fx* rem bd))) 1)))
+            (u8-vec-set row li (fxor (u8-vec-ref row li) pad-mask)))
+          row))
+      (let* ((v (fxmod (fx+ (fx* x 5) (fx+ (fx* y 7) 1)) modv))
+             (ppb-sh (cond ((fx= bd 4) 1) ((fx= bd 2) 2) (t 3)))
+             (bi (fxshr x ppb-sh))
+             (rem (fxand x (fx- (fxshl 1 ppb-sh) 1)))
+             (sh (fx- (fx- 8 bd) (fx* rem bd))))
+        (mk-sb-packed-row w bd y modv rb (fx+ x 1) (u8-vec-set row bi (fxor (u8-vec-ref row bi) (fxshl v sh)))))))
+
+  ;; Fills expected unpacked bytes for sub-byte row y into exp[eoff..eoff+w).
+  (def- fill-sb-exp-row ((w i64) (y i64) (modv i64) (scale i64) (x i64) (exp !u8-vec) (eoff i64)) -> !u8-vec
+    (if (fx>= x w)
+      exp
+      (let ((v (fxmod (fx+ (fx* x 5) (fx+ (fx* y 7) 1)) modv)))
+        (fill-sb-exp-row w y modv scale (fx+ x 1) (u8-vec-set exp (fx+ eoff x) (fx* v scale)) eoff))))
+
+  ;; Generates filtered sub-byte scanlines across tricky filter transitions and expected unpacked bytes (scale=255/85/17 or 1).
+  (def mk-sb-scanlines ((w i64) (h i64) (bd i64) (modv i64) (scale i64) (y i64) (prev u8-vec)
+                         (sb !strbuf) (exp !u8-vec)) -> (pair str u8-vec)
+    (if (fx>= y h)
+      (cons (strbuf-to-str sb) exp)
+      (let* ((rb (pg/raw-row-bytes w 0 bd))
+             ;; Filter sequence exercises None->Up, Up->Paeth, None->Paeth, Sub->Avg, Avg->None, etc.
+             (ft (vec-ref #(0 2 4 0 4 1 3 0 2 3 4) (fxmod y 11)))
+             (cur (mk-sb-packed-row w bd y modv rb 0 (u8-vec-make rb 0)))
+             ((e1 !u8-vec) (fill-sb-exp-row w y modv scale 0 exp (fx* y w)))
+             ((sb1 !strbuf) (push-filtered-row cur prev (fx> y 0) rb 1 ft 0 (strbuf-push-byte! sb ft))))
+        (mk-sb-scanlines w h bd modv scale (fx+ y 1) cur sb1 e1)))))

@@ -1,0 +1,46 @@
+;;; Canvas copy behavior and short backing-buffer rejection.
+
+(module raster.parallel_mods.canvas
+  (export check-canvas-copy test-short-canvas)
+  (import result :as res)
+  (import raster :as r)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (ok-cv))
+
+  ;; Fills the byte range with a pattern that distinguishes adjacent copy positions.
+  (def- patterned-rgba ((pixels !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx= i n)
+      pixels
+      (patterned-rgba (u8-vec-set pixels i (fxand (fx+ (fx* 37 i) 11) 255)) (fx+ i 1) n)))
+
+  ;; Checks source immutability and the handling of extra pixels and partial pixel words.
+  (def check-canvas-copy ((sizes (list i64)) (lim r/RasterLimits)) -> bool
+    (if (null sizes)
+      t
+      (let* ((n (car sizes))
+             (pixels (patterned-rgba (u8-vec-make n 0) 0 n))
+             (whole-pixels (fx/ n 4))
+             (w (if (fx> whole-pixels 1) (fx- whole-pixels 1) 1))
+             (size (fx* whole-pixels 4))
+             (cv (r/make-canvas-u8 w 1 pixels lim))
+             (dot (r/path-rect (r/path-empty) 0.0 0.0 1.0 1.0))
+             (paint (r/paint-solid (r/rgb 2 3 4)))
+             (blank (ok-cv (r/canvas-fill-path cv (r/path-empty) 'nonzero paint) "empty fill"))
+             (fill (ok-cv (r/canvas-fill-path cv dot 'nonzero paint) "single-pixel fill"))
+             ((expected !u8-vec) (u8-vec-make size 0))
+             ((expected !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set expected 0 2) 1 3) 2 4) 3 255))
+             (expected (patterned-rgba expected 4 size)))
+        (assert! (equal (r/canvas-pixels cv) (patterned-rgba (u8-vec-make n 0) 0 n)) "painting leaves source bytes intact")
+        (assert! (equal (r/canvas-pixels blank) (patterned-rgba (u8-vec-make size 0) 0 size))
+                 "empty fill preserves complete pixel words")
+        (assert! (equal (r/canvas-pixels fill) expected) "one-pixel fill keeps the unpainted bytes")
+        (check-canvas-copy (cdr sizes) lim))))
+
+  ;; Rejects an undersized backing buffer before path validation or painting.
+  (def test-short-canvas () -> bool
+    (let* ((cv (r/make-canvas-u8 2 1 (u8-vec-make 7 255) (r/raster-default-limits)))
+           (bad (r/path-move-to (r/path-empty) (f64/ 0.0 0.0) 0.0))
+           (paint (r/paint-solid (r/rgb 2 3 4))))
+      (assert! (match (r/canvas-fill-path cv bad 'nonzero paint)
+                 ((res/Err e) (equal e "raster: canvas buffer size mismatch")) (_ nil))
+               "short backing buffer takes precedence over non-finite path"))))

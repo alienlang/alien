@@ -1,0 +1,80 @@
+;;; Depth roundtrips, flat/chunked parity, and normalization error cases.
+
+(module image_mods.ops_fast_paths_mods.depth_and_chunks
+  (export test-ops-fast-paths)
+  (import result :as res)
+  (import image_ops :as ops)
+  (import image_mods.fixtures :only (is-f32-err? copy-sub fill-det-bytes))
+  (import image_mods.ops_fast_paths_mods.cmyk_exact :only (f32-vec-bits-eq? check-cmyk-exact))
+  (import image_mods.ops_fast_paths_mods.gray8 :only (check-gray8-parity))
+
+  ;; Checks depth 8->16->8 roundtrip and exact v*257 scaling across odd and even widths (u32 fast path + 1-sample exit).
+  (def- check-depth-widths ((ws (list i64)) (ch i64)) -> bool
+    (if (null ws)
+      t
+      (let* ((w (car ws))
+             (h 3)
+             (n (fx* (fx* w h) ch))
+             (src (fill-det-bytes (u8-vec-make n 0) 0 n))
+             (r16 (ops/convert-depth-8-to-16 w h ch 8 src (vec) 0))
+             (b16 (at r16 0))
+             (r8 (ops/convert-depth-16-to-8 w h ch 16 b16 (vec) 0))
+             (b8 (at r8 0))
+             (ok (and (fx= (u8-vec-len b16) (fxshl n 1))
+                      (u8-vec-eq-range src 0 b8 0 n)
+                      (or (fx= n 0)
+                          (and (fx= (ops/read-sample b16 0 16) (fx* (u8-vec-ref src 0) 257))
+                               (fx= (ops/read-sample b16 (fxshl (fx- n 1) 1) 16)
+                                    (fx* (u8-vec-ref src (fx- n 1)) 257)))))))
+        (if ok (check-depth-widths (cdr ws) ch) nil))))
+
+  ;; Verifies flat vs chunked parity across depth 8->16, to-gray (8-bit and 16-bit), and normalize fast paths.
+  (def- check-ops-chunked-parity () -> bool
+    (let* ((w 17) (h 13) (ch 4) (rb (fx* w ch))
+           (sb (fill-det-bytes (u8-vec-make (fx* h rb) 0) 0 (fx* h rb)))
+           (c0 (copy-sub sb 0 (u8-vec-make (fx* 7 rb) 0) 0 (fx* 7 rb)))
+           (c1 (copy-sub sb (fx* 7 rb) (u8-vec-make (fx* 6 rb) 0) 0 (fx* 6 rb)))
+           (cks (vec c0 c1)) (ec (vec)) (emp (u8-vec-make 0 0))
+           (rb16 (fxshl rb 1))
+           (sb16 (fill-det-bytes (u8-vec-make (fx* h rb16) 0) 0 (fx* h rb16)))
+           (c0-16 (copy-sub sb16 0 (u8-vec-make (fx* 7 rb16) 0) 0 (fx* 7 rb16)))
+           (c1-16 (copy-sub sb16 (fx* 7 rb16) (u8-vec-make (fx* 6 rb16) 0) 0 (fx* 6 rb16)))
+           (cks16 (vec c0-16 c1-16))
+           (m4 (list 0.485 0.456 0.406 0.5)) (s4 (list 0.229 0.224 0.225 0.25))
+           (d16-f (at (ops/convert-depth-8-to-16 w h ch 8 sb ec 0) 0))
+           (d16-c (at (ops/convert-depth-8-to-16 w h ch 8 emp cks 7) 0))
+           (g8-f (at (ops/convert-to-gray w h ch 8 'cmyk sb ec 0) 0))
+           (g8-c (at (ops/convert-to-gray w h ch 8 'cmyk emp cks 7) 0))
+           (g16-f (at (ops/convert-to-gray w h ch 16 'rgba sb16 ec 0) 0))
+           (g16-c (at (ops/convert-to-gray w h ch 16 'rgba emp cks16 7) 0))
+           (nh-f (match (ops/normalize-to-f32 w h ch 8 sb ec 0 'hwc m4 s4) ((res/Ok v) v) ((res/Err e) (error e))))
+           (nh-c (match (ops/normalize-to-f32 w h ch 8 emp cks 7 'hwc m4 s4) ((res/Ok v) v) ((res/Err e) (error e))))
+           (nc-f (match (ops/normalize-to-f32 w h ch 8 sb ec 0 'chw m4 s4) ((res/Ok v) v) ((res/Err e) (error e))))
+           (nc-c (match (ops/normalize-to-f32 w h ch 8 emp cks 7 'chw m4 s4) ((res/Ok v) v) ((res/Err e) (error e))))
+           (n16-f (match (ops/normalize-to-f32 w h ch 16 sb16 ec 0 'chw m4 s4) ((res/Ok v) v) ((res/Err e) (error e))))
+           (n16-c (match (ops/normalize-to-f32 w h ch 16 emp cks16 7 'chw m4 s4) ((res/Ok v) v) ((res/Err e) (error e)))))
+      (and (u8-vec-eq-range d16-f 0 d16-c 0 (u8-vec-len d16-f))
+           (u8-vec-eq-range g8-f 0 g8-c 0 (u8-vec-len g8-f))
+           (u8-vec-eq-range g16-f 0 g16-c 0 (u8-vec-len g16-f))
+           (f32-vec-bits-eq? nh-f nh-c 0 (f32-vec-len nh-f))
+           (f32-vec-bits-eq? nc-f nc-c 0 (f32-vec-len nc-f))
+           (f32-vec-bits-eq? n16-f n16-c 0 (f32-vec-len n16-f)))))
+
+  ;; Regression tests for depth 8->16, to-gray, and normalize-to-f32 fast paths and errors.
+  (def test-ops-fast-paths () -> bool
+    (let* ((ws (list 0 1 2 3 4 5 15 16 17 33))
+           (ec (vec))
+           ;; Normalize size-0 and NaN/Inf/cap error paths.
+           (n0 (match (ops/normalize-to-f32 0 4 3 8 (u8-vec-make 0 0) ec 0 'chw (list 0.0 0.0 0.0) (list 1.0 1.0 1.0))
+                 ((res/Ok v) (fx= (f32-vec-len v) 0)) ((res/Err _) nil)))
+           (n-nan (is-f32-err? (ops/normalize-to-f32 2 2 1 8 (u8-vec-make 4 0) ec 0 'hwc (list (f64/ 0.0 0.0)) (list 1.0))))
+           (n-inf (is-f32-err? (ops/normalize-to-f32 2 2 1 8 (u8-vec-make 4 0) ec 0 'chw (list 0.0) (list (f64/ 1.0 0.0)))))
+           (n-cap (is-f32-err? (ops/normalize-to-f32 100000 100000 3 8 (u8-vec-make 0 0) ec 0 'chw
+                                                     (list 0.0 0.0 0.0) (list 1.0 1.0 1.0)))))
+      (and (check-depth-widths ws 1)
+           (check-depth-widths ws 3)
+           (check-depth-widths ws 4)
+           (check-cmyk-exact)
+           (check-ops-chunked-parity)
+           (check-gray8-parity)
+           n0 n-nan n-inf n-cap))))
