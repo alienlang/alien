@@ -26,6 +26,7 @@
 (import bridges.a64_smoke_abi :as abi)
 (import bridges.a64_smoke_layout :as layout)
 (import audio_rt_host_helpers :only (find-qemu find-tool repo-root))
+(import audio_rt_test_helpers :only (hex32))
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.ir :as ir)
@@ -41,12 +42,6 @@
 (import audio_rt.a64_dec :as dec)
 (import audio_rt.a64_obj_dec :as od)
 (import audio_rt.obj_common :as oc)
-
-;; Format unsigned 32-bit int as 8-char lowercase hex.
-(def- hex32 ((u i64)) -> str
-  (let* ((hx "0123456789abcdef")
-         (dig (lambda ((sh i64)) -> str (let ((d (fxand (fxshr u sh) 15))) (sub hx d (fx+ d 1))))))
-    (cat (dig 28) (dig 24) (dig 20) (dig 16) (dig 12) (dig 8) (dig 4) (dig 0))))
 
 ;; Deterministic rational signal matching the benchmark and the platform smoke plan.
 (def- make-sig ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)

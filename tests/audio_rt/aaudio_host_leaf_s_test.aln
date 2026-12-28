@@ -1,73 +1,15 @@
 #!/usr/bin/env alien-run
 ;;; Check the shipped policy ABI against a scalar oracle and the NDK adapter against a fake SDK.
-;;; Both run through bridges/aaudio_host_leaf_driver.aln, linked with the shipped C adapter and leaf object.
 
 (import sh :as sh)
 (import str :as s)
+(import bridges.leaf_abi_build :as probe)
+(import bridges.aaudio_host_cases :only (cases answers))
 
-;; Enumerate one axis, carrying an input row assembled in reverse.
-(def- grid-axis ((values (list i64)) (axes (list (list i64))) (prefix (list i64)) (rows (list (list i64)))) -> (list (list i64))
-  (if (null values) rows
-    (grid-axis (cdr values) axes prefix (grid-rows axes (cons (car values) prefix) rows))))
-
-;; Generate the Cartesian product of independent boundary-value axes.
-(def- grid-rows ((axes (list (list i64))) (prefix (list i64)) (rows (list (list i64)))) -> (list (list i64))
-  (if (null axes) (cons (reverse prefix) rows)
-    (grid-axis (car axes) (cdr axes) prefix rows)))
-
-;; Keep the iteration order from the input lists for deterministic witnesses.
-(def- grid ((axes (list (list i64)))) -> (list (list i64))
-  (reverse (grid-rows axes nil nil)))
-
-;; Exercise unsigned builder fields and signed SDK returns, including their 32-bit limits.
-(def- cases () -> (list (list i64))
-  (let ((rates (list 0 1 8000 44100 48000 96000 192000 2147483646 2147483647 2147483648 4294967295))
-        (caps (list -2147483648 -2 -1 0 1 2 3 4 5 127 128 129 255 256 257 2147483647))
-        (statuses (list -899 -892 -1 0 1))
-        (bits (list 0 1)))
-    (append
-      (grid (list (list 0) bits rates (list 0 1 2 3 4 8 16 30 31 32 33 4294967295)
-                  (list 0 1 2 64 128 512 4096 2147483646 2147483647 2147483648 4294967295)))
-      (grid (list (list 1) statuses bits (list 0) (list 0)))
-      (grid (list (list 2) caps (append caps (list 1073741823 1073741824))
-                  (list 0 1 3 64 128 256 2147483647 4294967295) (list 0)))
-      (grid (list (list 3) caps (list 0) (list 0) (list 0)))
-      (grid (list (list 4) statuses bits
-                  (list -2147483648 -1 0 1 44100 48000 96000 2147483647)
-                  (list 1 44100 48000 96000 2147483647)))
-      (grid (list (list 5) (list 0 1 2 3) (list 0) (list 0) (list 0))))))
-
-;; Model the old host behavior with signed-range arithmetic and a lifecycle result table.
-(def- expected ((row (list i64))) -> i64
-  (let ((op (nth 0 row)) (a (nth 1 row)) (b (nth 2 row)) (c (nth 3 row)) (d (nth 4 row)))
-    (cond
-      ((fx= op 0)
-       (if (and (fx= a 1) (fx<= 1 b) (fx< b 2147483648)
-                (fx<= 1 c) (fx< c 33) (fx<= 1 d) (fx< d 2147483648)) 1 0))
-      ((fx= op 1) (if (fx= a 0) b 0))
-      ((fx= op 2)
-       (let ((two-bursts (fx* 2 b)))
-         (cond ((or (fx< a 1) (fx< c a)) -3)
-               ((or (fx< two-bursts 2) (fx< a two-bursts)) a)
-               (t two-bursts))))
-      ((fx= op 3) (if (fx< a 1) 0 1))
-      ((fx= op 4) (if (fx= a 0) (if (fx= c d) 0 b) 1))
-      (t (at #(0 -892 12 -1) a)))))
-
-;; Serialize the independent answers in the same order as the stimuli.
-(def- answers ((rows (list (list i64))) (acc (list str))) -> (list str)
-  (if (null rows) (reverse acc)
-    (answers (cdr rows) (cons (str (expected (car rows))) acc))))
-
-;; Marshal integer vectors to the driver with a fixed five-word row including the operation.
+;; Marshal integer vectors to the C caller with a fixed five-word row including the operation.
 (def- wire ((row (list i64))) -> str
   (cat (str (nth 0 row)) " " (str (nth 1 row)) " " (str (nth 2 row)) " "
        (str (nth 3 row)) " " (str (nth 4 row))))
-
-;; Marshal multiple rows in linear space.
-(def- stimuli ((rows (list (list i64))) (acc (list str))) -> (list str)
-  (if (null rows) (reverse acc)
-    (stimuli (cdr rows) (cons (wire (car rows)) acc))))
 
 (type mutant (tuple str str str))
 
@@ -84,9 +26,9 @@
         #("absent rate info" "(and (!= has_info 0)" "(and (= has_info 0)")
         #("null stream state" "(return 12)" "(return 10)")))
 
-;; Run a tool and require successful execution, retaining diagnostics on failure.
-(def- checked ((argv (list str)) (input str)) -> str (!io !exec)
-  (let ((r (sh/exec-cmd argv input)))
+;; Run a tool with empty stdin and require successful execution.
+(def- checked ((argv (list str))) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
     (if (fx= (at r 0) 0) (at r 1)
       (error (cat (string-join argv " ") "\n" (at r 1) (at r 2))))))
 
@@ -95,9 +37,61 @@
   (let ((obj (sh/path-join tmp "leaf.o")) (mir (sh/path-join tmp "leaf.mir"))
         (header (sh/path-join tmp "adsp_aaudio_host_leaf_s.h")))
     (checked (list alien "--alien-s" "--verify-ir" "--ir-verify-bin" verifier "--hidden" "-O2" "--target" target
-                   "--file" src "--out-obj" obj "--emit-mir" mir "--emit-header" header) "")
-    (checked (list verifier "--target" target "--strict-unpriv" "--air-file" mir "--obj-file" obj) "")
+                   "--file" src "--out-obj" obj "--emit-mir" mir "--emit-header" header))
+    (checked (list verifier "--target" target "--strict-unpriv" "--air-file" mir "--obj-file" obj))
     obj))
+
+;; Parse hex digits, or return nil at the first other character.
+(def- parse-hex ((s str) (i i64) (acc i64)) -> (? i64)
+  (if (fx= i (len s)) acc
+    (let ((d (s/index-of "0123456789abcdefABCDEF" (sub s i (fx+ i 1)))))
+      (if (fx< d 0) nil (parse-hex s (fx+ i 1) (fx+ (fx* acc 16) (if (fx< d 16) d (fx- d 6))))))))
+
+;; Remove at most one unsigned suffix.
+(def- drop-suffix ((s str) (suffixes (list str))) -> str
+  (cond ((null suffixes) s)
+        ((s/ends-with s (car suffixes)) (sub s 0 (fx- (len s) (len (car suffixes)))))
+        (t (drop-suffix s (cdr suffixes)))))
+
+;; Parse a whole C integer literal of at most 11 characters, or return nil. Octal is rejected, not misread.
+(def- parse-literal ((text str)) -> (? i64)
+  (let* ((s (drop-suffix text (list "ull" "ULL" "ul" "UL" "u" "U"))) (n (len s)))
+    (cond ((fx> n 11) nil)
+          ((or (s/starts-with s "0x") (s/starts-with s "0X")) (if (fx= n 2) nil (parse-hex s 2 0)))
+          ((and (fx> n 1) (s/starts-with s "0")) nil)
+          (t (s/parse-uint s)))))
+
+;; Find an object-like macro in a preprocessor dump and require its whole value to be one integer literal.
+(def- macro-value ((lines (list str)) (name str)) -> i64
+  (if (null lines) (error (cat name " is not defined"))
+    (let ((words (s/split-ws (car lines))))
+      (if (and (fx>= (len words) 2) (equal (nth 0 words) "#define") (equal (nth 1 words) name))
+        (let ((text (string-join (cdr (cdr words)) " ")))
+          (or (parse-literal text) (error (cat name " is not a plain integer literal: " text))))
+        (macro-value (cdr lines) name)))))
+
+;; Read the channel ceiling that the adapter passes to the leaf from the real header.
+(def- channel-limit ((cc str) (inc str) (tmp str)) -> str (!io !exec)
+  (let* ((args (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-x" "c"
+                     "-I" inc "-I" tmp "-include" "adsp_aaudio.h" "-include" "adsp_aaudio_host_leaf_s.h"))
+         (header (checked (append args (list "-E" "-dM" "/dev/null")))))
+    (checked (append args (list "-fsyntax-only" "/dev/null")))
+    (str (macro-value (s/split-lines header) "ADSP_AA_MAX_CHANS"))))
+
+;; Compile an Alien ABI driver once. Replays only rebuild and relink the objects under test.
+(def- compile-driver ((root str) (alien str) (host str) (tmp str) (name str) (extra (list str))) -> str (!io !exec)
+  (let ((driver (sh/path-join tmp (cat name ".o"))))
+    (checked (append (list alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" host
+                   "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                   "--file" (sh/path-join root (cat "tests/audio_rt/bridges/" name ".aln"))
+                   "--out-obj" driver) extra))
+    driver))
+
+;; Link the verified object and collect exactly one result per scalar case.
+(def- observe ((cc str) (inc str) (tmp str) (obj str) (driver (list str))) -> (list str) (!io !exec)
+  (let ((bin (sh/path-join tmp "check-leaf")) (limit (channel-limit cc inc tmp)))
+    (checked (append (list cc obj "-o" bin) driver))
+    (s/split-lines (checked (list bin limit)))))
 
 ;; The fake SDK's own types. The driver exports plain pointers and 32-bit integers.
 (def- sdk-types () -> str
@@ -121,13 +115,14 @@ typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, aaudio_result
 ;; Pointer parameters of the emitted prototypes, their exact NDK types and how often each occurs. With them,
 ;; cc -Werror rejects a wrong pointer in the adapter and checks the engine callbacks against adsp_aaudio.h.
 (def- sdk-pointers () -> (list (tuple str str i64))
-  (list #("void *out_builder" "AAudioStreamBuilder **out_builder" 1)
-        #("void *builder" "AAudioStreamBuilder *builder" 11)
-        #("void *out_stream" "AAudioStream **out_stream" 1)
+  (list #("Builder(void *out)" "Builder(AAudioStreamBuilder **out)" 1)
+        #("openStream(void *b, void *out)" "openStream(AAudioStreamBuilder *b, AAudioStream **out)" 1)
+        #("void *b," "AAudioStreamBuilder *b," 9)
+        #("delete(void *b)" "delete(AAudioStreamBuilder *b)" 1)
+        #("setDataCallback(AAudioStreamBuilder *b, void *cb," "setDataCallback(AAudioStreamBuilder *b, AAudioStream_dataCallback cb," 1)
+        #("setErrorCallback(AAudioStreamBuilder *b, void *cb," "setErrorCallback(AAudioStreamBuilder *b, AAudioStream_errorCallback cb," 1)
         #("void *stream" "AAudioStream *stream" 15)
-        #("void *data_cb" "AAudioStream_dataCallback data_cb" 1)
-        #("void *error_cb" "AAudioStream_errorCallback error_cb" 1)
-        #("void *out_state" "aaudio_stream_state_t *out_state" 1)
+        #("int32_t state, void *out," "int32_t state, aaudio_stream_state_t *out," 1)
         #("void *ctx" "struct adsp_aa_ctx *ctx" 2)))
 
 ;; Give every emitted pointer parameter its NDK type, failing if the driver's exports changed.
@@ -260,10 +255,6 @@ typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, aaudio_result
   (append (row-drift (pinned-rows (ops-fields) "64" shift) (record-rows dies dies "adsp_aa_platform_ops"))
           (row-drift (pinned-rows (info-fields) "36" shift) (record-rows dies dies "adsp_aa_stream_info"))))
 
-;; Pass checked offsets to the driver as one list.
-(def- offsets ((rows (list field))) -> str
-  (if (null rows) "" (cat (str (at (car rows) 1)) " " (offsets (cdr rows)))))
-
 ;; Declare each constant as an enumerator, as the NDK does.
 (def- enumerators ((rows (list (pair str i64)))) -> str
   (if (null rows) ""
@@ -273,82 +264,17 @@ typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, aaudio_result
 (def- sdk-header ((emitted str)) -> str
   (cat (sdk-types) (enumerators (sdk-constants)) (type-pointers emitted (sdk-pointers))))
 
-;; Compile the Pure-Alien driver and its state cell, and write the header emitted for its exports.
-(def- compile-driver ((root str) (alien str) (target str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((dir (sh/path-join tmp "aaudio")) (proto (sh/path-join tmp "driver.h"))
-        (bridges (sh/path-join root "tests/audio_rt/bridges")))
-    (checked (list alien "--strict-types" "-O2" "--verify-ir" "--caps" "ffi,io" "--target" target
-                   "--file" (sh/path-join bridges "aaudio_host_leaf_driver.aln")
-                   "--out-obj" (sh/path-join tmp "driver.o") "--emit-header" proto) "")
-    (checked (list alien "--alien-s" "--hidden" "-O2" "--allow-static-mut" "--verify-ir" "--target" target
-                   "--file" (sh/path-join bridges "audio_bridge_atomic_s.aln")
-                   "--out-obj" (sh/path-join tmp "state.o")) "")
-    (sh/mkdir-p dir)
-    (write-file (sh/path-join dir "AAudio.h") (sdk-header (read-file proto)))
-    0))
-
 ;; Compile the actual Android branch of an adapter source against the fake SDK header. -g records the struct
 ;; layouts in the same object that gets linked.
 (def- adapter-command ((cc str) (inc str) (tmp str) (src str)) -> (list str)
   (list cc "-std=c11" "-g" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__" "-I" tmp "-I" inc
         "-c" src "-o" (sh/path-join tmp "host.o")))
 
-;; Link an adapter source, the driver and one verified leaf object.
-(def- link-host ((cc str) (inc str) (tmp str) (src str) (obj str)) -> str (!io !exec)
-  (let ((bin (sh/path-join tmp "check-host")))
-    (checked (adapter-command cc inc tmp src) "")
-    (checked (list cc (sh/path-join tmp "driver.o") (sh/path-join tmp "state.o") (sh/path-join tmp "host.o") obj
-                   "-o" bin) "")
-    bin))
-
-;; Parse hex digits, or return nil at the first other character.
-(def- parse-hex ((s str) (i i64) (acc i64)) -> (? i64)
-  (if (fx= i (len s)) acc
-    (let ((d (s/index-of "0123456789abcdefABCDEF" (sub s i (fx+ i 1)))))
-      (if (fx< d 0) nil (parse-hex s (fx+ i 1) (fx+ (fx* acc 16) (if (fx< d 16) d (fx- d 6))))))))
-
-;; Remove at most one unsigned suffix.
-(def- drop-suffix ((s str) (suffixes (list str))) -> str
-  (cond ((null suffixes) s)
-        ((s/ends-with s (car suffixes)) (sub s 0 (fx- (len s) (len (car suffixes)))))
-        (t (drop-suffix s (cdr suffixes)))))
-
-;; Parse a whole C integer literal of at most 11 characters, or return nil. Octal is rejected, not misread.
-(def- parse-literal ((text str)) -> (? i64)
-  (let* ((s (drop-suffix text (list "ull" "ULL" "ul" "UL" "u" "U"))) (n (len s)))
-    (cond ((fx> n 11) nil)
-          ((or (s/starts-with s "0x") (s/starts-with s "0X")) (if (fx= n 2) nil (parse-hex s 2 0)))
-          ((and (fx> n 1) (s/starts-with s "0")) nil)
-          (t (s/parse-uint s)))))
-
-;; Find an object-like macro in a preprocessor dump and require its whole value to be one integer literal.
-(def- macro-value ((lines (list str)) (name str)) -> i64
-  (if (null lines) (error (cat name " is not defined"))
-    (let ((words (s/split-ws (car lines))))
-      (if (and (fx>= (len words) 2) (equal (nth 0 words) "#define") (equal (nth 1 words) name))
-        (let ((text (string-join (cdr (cdr words)) " ")))
-          (or (parse-literal text) (error (cat name " is not a plain integer literal: " text))))
-        (macro-value (cdr lines) name)))))
-
-;; Read the channel ceiling that the adapter passes to the leaf from the real header.
-(def- max-chans ((cc str) (inc str)) -> i64 (!io !exec)
-  (macro-value (s/split-lines (checked (list cc "-std=c11" "-E" "-dM" "-x" "c" (sh/path-join inc "adsp_aaudio.h")) ""))
-               "ADSP_AA_MAX_CHANS"))
-
-;; Link the shipped adapter and run every case against one verified leaf object.
-(def- observe ((cc str) (inc str) (tmp str) (obj str) (input str)) -> (list str) (!io !exec)
-  (let ((bin (link-host cc inc tmp (sh/path-join inc "adsp_aaudio_host.c") obj)))
-    (s/split-lines (checked (list bin "parity" (str (max-chans cc inc))) input))))
-
-;; Run one scenario with the offsets that the layout check pins.
-(def- run-scenario ((bin str) (name str)) -> str (!io !exec)
-  (checked (list bin "sdk" name (offsets (ops-fields)) (offsets (info-fields))) ""))
-
 ;; Compare the driver's records with the debug info of the adapter object that the scenarios link, then require
 ;; every shifted offset to be reported. The C locale keeps readelf's labels in English for the parser.
 (def- check-layout ((readelf str) (tmp str)) -> i64 (!io !exec)
   (let* ((dump (checked (list "/usr/bin/env" "LC_ALL=C" "LANGUAGE=C" readelf "-W" "--debug-dump=info"
-                              (sh/path-join tmp "host.o")) ""))
+                              (sh/path-join tmp "host.o"))))
          (dies (parse-dies (s/split-lines dump) nil))
          (drift (layout-drift dies 0))
          (count (fx+ (len (ops-fields)) (len (info-fields)))))
@@ -400,17 +326,24 @@ typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, aaudio_result
         #("drop data callback forwarding" "return adsp_aa_data_callback(userData, audioData, numFrames);"
           "(void)userData; (void)audioData; (void)numFrames; return AAUDIO_CALLBACK_RESULT_CONTINUE;" 0)))
 
+;; Compile the actual Android branch and link it against the fake SDK and the verified leaf.
+(def- link-sdk-host ((cc str) (inc str) (tmp str) (src str) (obj str) (driver (list str))) -> str (!io !exec)
+  (let ((bin (sh/path-join tmp "check-sdk-host")))
+    (checked (adapter-command cc inc tmp src))
+    (checked (append (list cc (sh/path-join tmp "host.o") obj "-o" bin) driver))
+    bin))
+
 ;; Check real execution of the shipping adapter against each scenario.
 (def- check-sdk-cases ((bin str) (rows (list sdk-case))) -> i64 (!io !exec)
   (if (null rows) 0
     (let* ((row (car rows))
-           (got (run-scenario bin (at row 0))))
+           (got (checked (list bin (at row 0)))))
       (if (not (equal got (at row 1)))
         (error (cat "AAudio fake SDK " (at row 0) "\nexpected " (at row 1) "got " got)))
       (check-sdk-cases bin (cdr rows)))))
 
 ;; Require each planted C fault to compile, run and produce a wrong trace or result.
-(def- check-sdk-mutants ((cc str) (inc str) (tmp str) (obj str) (source str)
+(def- check-sdk-mutants ((cc str) (inc str) (tmp str) (obj str) (driver (list str)) (source str)
                          (rows (list sdk-case)) (remaining (list sdk-mutant))) -> i64 (!io !fs !exec)
   (if (null remaining) 0
     (let* ((m (car remaining)) (parts (s/split-str source (at m 1)))
@@ -418,25 +351,33 @@ typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, aaudio_result
            (row (nth (at m 3) rows)))
       (if (not (fx= (len parts) 2)) (error (cat "expected one C mutation site for " (at m 0))))
       (write-file path (string-join parts (at m 2)))
-      (let* ((bin (link-host cc inc tmp path obj))
-             (got (run-scenario bin (at row 0))))
+      (let* ((bin (link-sdk-host cc inc tmp path obj driver))
+             (got (checked (list bin (at row 0)))))
         (if (equal got (at row 1)) (error (cat "surviving AAudio C mutant: " (at m 0))))
         (print (cat "[OK] killed AAudio C mutant: " (at m 0) " (" (at row 0) ")")))
-      (check-sdk-mutants cc inc tmp obj source rows (cdr remaining)))))
+      (check-sdk-mutants cc inc tmp obj driver source rows (cdr remaining)))))
 
-;; Check the linked adapter's layout, then run its baseline and mutation checks. The driver uses fixed offsets,
-;; so without readelf no scenario runs.
-(def- run-sdk-suite ((cc str) (inc str) (tmp str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join inc "adsp_aaudio_host.c")) (rows (sdk-cases)) (bin (link-host cc inc tmp src obj)))
-    (if-some (readelf (sh/which "readelf"))
-      (progn
+;; Check the adapter's recorded layout before the driver's fixed-offset reads.
+(def- run-sdk-suite ((root str) (alien str) (host str) (cc str) (inc str) (tmp str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (readelf (sh/which "readelf"))
+    (let* ((src (sh/path-join inc "adsp_aaudio_host.c"))
+           (dir (sh/path-join tmp "aaudio"))
+           (proto (sh/path-join tmp "sdk-driver.h"))
+           (driver (cons (compile-driver root alien host tmp "aaudio_host_sdk_driver" (list "--emit-header" proto))
+                         (probe/build-probe root tmp cc "aaudio_host_sdk"
+                           (list "adsp_aa_android_ops_init" "adsp_aa_android_ops_destroy"))))
+           (rows (sdk-cases)))
+      (sh/mkdir-p dir)
+      (write-file (sh/path-join dir "AAudio.h") (sdk-header (read-file proto)))
+      (let ((bin (link-sdk-host cc inc tmp src obj driver)))
         (check-layout readelf tmp)
         (check-sdk-cases bin rows)
-        (print (cat "[OK] AAudio fake SDK integration: " (str (len rows)) " scenarios"))
-        (check-sdk-mutants cc inc tmp obj (read-file src) rows (sdk-mutants)))
-      (progn
-        (print "[SKIP] adsp_aaudio.h layout: readelf not found")
-        (print "[SKIP] AAudio fake SDK integration: needs the layout check") 0))))
+        (probe/check-trap bin "aaudio_host_sdk"))
+      (print (cat "[OK] AAudio fake SDK integration: " (str (len rows)) " scenarios"))
+      (check-sdk-mutants cc inc tmp obj driver (read-file src) rows (sdk-mutants)))
+    (progn
+      (print "[SKIP] adsp_aaudio.h layout: readelf not found")
+      (print "[SKIP] AAudio fake SDK integration: needs the layout check") 0)))
 
 ;; Return the input index of the first unequal scalar or -1 on exact agreement.
 (def- first-diff ((want (list str)) (got (list str)) (index i64)) -> i64
@@ -458,45 +399,48 @@ typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, aaudio_result
          (src (sh/path-join inc "adsp_aaudio_host_leaf_s.aln"))
          (other (if (equal host "x86-64-linux") "aarch64-linux" "x86-64-linux"))
          (rows (cases))
-         (input (cat (string-join (stimuli rows nil) "\n") "\n"))
+         (driver (cons (compile-driver root alien host tmp "aaudio_host_leaf_driver" nil)
+                       (probe/build-probe root tmp cc "aaudio_host_leaf"
+                         (list "adsp_s_aa_host_request_ok" "adsp_s_aa_host_handle_ok" "adsp_s_aa_host_buffer_request"
+                               "adsp_s_aa_host_buffer_set_ok" "adsp_s_aa_host_retry_shared" "adsp_s_aa_host_no_stream"))))
          (want (answers rows nil))
          (text (read-file src))
          (m-path (sh/path-join tmp "mutant.aln")))
     (if (fx< (len rows) 2000) (error "AAudio parity corpus has fewer than 2000 cases"))
     (compile-leaf alien verifier other src tmp)
-    (compile-driver root alien host tmp)
     (let* ((obj (compile-leaf alien verifier host src tmp))
-           (got (observe cc inc tmp obj input))
+           (got (observe cc inc tmp obj driver))
            (diff (compare-rows want got)))
       (if (fx>= diff 0)
         (error (cat "AAudio parity failed for " (wire (nth diff rows))
                     " expected " (nth diff want) " got " (nth diff got))))
       (print (cat "[OK] AAudio strict IR verification for " host " and " other))
       (print (cat "[OK] AAudio host differential parity: " (str (len rows)) " cases"))
-      (run-sdk-suite cc inc tmp obj))
-    (run-mutants (mutants) alien verifier host cc inc tmp m-path text input rows want)))
+      (probe/check-trap (sh/path-join tmp "check-leaf") "aaudio_host_leaf")
+      (run-sdk-suite root alien host cc inc tmp obj))
+    (run-mutants (mutants) alien verifier host cc inc tmp m-path text driver rows want)))
 
 ;; Apply each source change in isolation and require a concrete wrong answer.
 (def- run-mutants ((remaining (list mutant)) (alien str) (verifier str)
                    (host str) (cc str) (inc str) (tmp str) (m-path str) (text str)
-                   (input str) (rows (list (list i64))) (want (list str))) -> i64 (!io !fs !exec)
+                   (driver (list str)) (rows (list (list i64))) (want (list str))) -> i64 (!io !fs !exec)
   (if (null remaining) 0
     (let* ((m (car remaining)) (parts (s/split-str text (at m 1))))
       (if (not (fx= (len parts) 2)) (error (cat "expected one mutation site for " (at m 0))))
       (write-file m-path (string-join parts (at m 2)))
       (let* ((obj (compile-leaf alien verifier host m-path tmp))
-             (got (observe cc inc tmp obj input))
+             (got (observe cc inc tmp obj driver))
              (diff (compare-rows want got)))
         (if (fx< diff 0) (error (cat "surviving AAudio mutant: " (at m 0))))
         (print (cat "[OK] killed " (at m 0) " on " (wire (nth diff rows))
                     " expected " (nth diff want) " got " (nth diff got))))
-      (run-mutants (cdr remaining) alien verifier host cc inc tmp m-path text input rows want))))
+      (run-mutants (cdr remaining) alien verifier host cc inc tmp m-path text driver rows want))))
 
 ;; Run standalone from the repository root or under the audio suite's isolated runner.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") (sh/cwd) "."))
-         (os (s/trim (checked (list "uname" "-s") "")))
-         (arch (s/trim (checked (list "uname" "-m") "")))
+         (os (s/trim (checked (list "uname" "-s"))))
+         (arch (s/trim (checked (list "uname" "-m"))))
          (host (cond ((equal arch "x86_64") "x86-64-linux") ((equal arch "aarch64") "aarch64-linux") (t ""))))
     (if (or (not (equal os "Linux")) (equal host ""))
       (progn (print "[SKIP] AAudio host differential parity: needs x86-64 or AArch64 Linux") 0)

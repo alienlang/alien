@@ -1,0 +1,50 @@
+;;; Typed calls through the native callee-saved register probe.
+
+(module bridges.leaf_abi
+  (export leaf call negative-request? check-negative)
+
+  (extern-c invoke-address "audio_probe_invoke_addr" () -> c-ptr)
+  (extern-c clobber-address "audio_probe_clobber_addr" () -> c-ptr)
+
+  ;; Keep native argument and return types, including c-str marshaling and narrow results.
+  ;; Pad the native frame to nine integer and two floating-point arguments.
+  (defmacro call (signature target &rest args)
+    (let* ((types (nth 1 signature))
+           (count-fp (lambda (self ts acc)
+                       (if (null ts) acc (self self (cdr ts) (+ acc (if (eq (car ts) 'f64) 1 0))))))
+           (pad (lambda (self n val)
+                  (if (<= n 0) nil (cons val (self self (- n 1) val)))))
+           (fp (count-fp count-fp types 0))
+           (gp (- (length types) fp)))
+      (if (or (> gp 9) (> fp 2) (member 'f32 types))
+        (error "unsupported audio ABI probe signature")
+        `(call-c-fn (c-fn (c-ptr ,@types ,@(pad pad (- 9 gp) 'i64) ,@(pad pad (- 2 fp) 'f64)) -> ,(nth 3 signature))
+                    (invoke-address) ,target ,@args ,@(pad pad (- 9 gp) 0) ,@(pad pad (- 2 fp) 0.0)))))
+
+  ;; Bind a linked leaf through its address getter, then use the same path as vtable calls.
+  (defmacro leaf (name symbol params arrow ret)
+    (let* ((address (sym (cat "probe-addr-" (str name))))
+          (alien-type (lambda (ty) (case ty ((c-ptr u64) 'int) ((i32 u32) 'i64) (c-str 'str) (t ty))))
+          (collect (lambda (self f ps)
+                     (if (null ps) nil (cons (f (car ps)) (self self f (cdr ps)))))))
+      `(progn
+         (extern-c ,address ,(cat "audio_probe_addr_" symbol) () -> c-ptr)
+         (def- ,name ,(collect collect (lambda (p) (list (car p) (if (eq (cadr p) 'i64) 'int (alien-type (cadr p))))) params)
+           ,arrow ,(if (eq ret 'void) 'i64 (alien-type ret)) !ffi
+           ,(let ((invoke `(call (c-fn ,(collect collect (lambda (p) (cadr p)) params) -> ,ret)
+                                 (,address) ,@(collect collect (lambda (p) (car p)) params))))
+              (if (eq ret 'void) `(progn ,invoke 0) invoke))))))
+
+  ;; Run the negative control in its own child, before the suite uses any fixtures.
+  (def negative-request? () -> bool !io
+    (let ((args (sys-argv)))
+      (and (= (len args) 2) (equal (nth 1 args) "--abi-negative"))))
+
+  ;; The same entry first returns normally, then clobbers two callee-saved registers.
+  (def check-negative () -> i64 (!io !ffi)
+    (if (= (call (c-fn (i64) -> i64) (clobber-address) 0) 42)
+      (progn
+        (print "[OK] ABI negative control returned before clobber")
+        (call (c-fn (i64) -> i64) (clobber-address) 1)
+        1)
+      2)))

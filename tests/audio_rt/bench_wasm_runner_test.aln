@@ -10,12 +10,12 @@
 ;;; largest counts. Needs Node and clang with a wasm32 target. Uses Bun when present.
 
 (import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_enc :as we)
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
 (import audio_rt.sched :as sc)
 (import audio_rt.wasm_enc :as we)
-(import crypto :only (hex-decode))
 (import result :as res)
 (import sh :as sh)
 (import sjson :as j)
@@ -492,11 +492,12 @@
     (write-file (work ctx "spec.json") (spec-text (cat (ctx-dir ctx) "/")))
     t))
 
-;; Compile C++ source to a wasm32 object with the flags of run_bench.aln.
-(def- compile-wasm ((source str) (object str)) -> Out (!fs-ro !exec)
+;; Compile a C++ translation unit to a wasm32 object with the flags of run_bench.aln.
+(def- compile-wasm ((inputs (list str)) (object str)) -> Out (!fs-ro !exec)
   (sh/exec-timeout 120 nil
-    (list (or (sh/which "clang++") "clang++") "--target=wasm32" "-msimd128" "-std=c++17" "-O3" "-ffp-contract=off"
-          "-fno-fast-math" "-DADSP_FUSED=0" "-fno-exceptions" "-fno-rtti" "-nostdlib" "-c" source "-o" object)
+    (append (list (or (sh/which "clang++") "clang++") "--target=wasm32" "-msimd128" "-std=c++17" "-O3" "-ffp-contract=off"
+                  "-fno-fast-math" "-DADSP_FUSED=0" "-fno-exceptions" "-fno-rtti" "-nostdlib" "-c" "-o" object)
+            inputs)
     ""))
 
 ;; Compile a SIMD128 intrinsic separately so comparator build failures still fail the suite.
@@ -510,7 +511,7 @@
 
 ;; Compile the C++ comparators, which must succeed.
 (def- compile-comparators ((ctx Ctx)) -> bool (!io !fs-ro !exec)
-  (let ((r (compile-wasm (src ctx "bench/audio_rt/cpp_matched.cc") (work ctx "cpp.o"))))
+  (let ((r (compile-wasm (list (src ctx "bench/audio_rt/cpp_matched.cc")) (work ctx "cpp.o"))))
     (chk (fx= (at r 0) 0) (cat "cpp_matched.cc for wasm32: " (at r 2)))))
 
 ;; Spec whose paths follow dir, which is empty for paths relative to the work directory.
@@ -731,35 +732,49 @@
          (pass "14 arms have their own code, engines get time limits and their notes are passed on"))))
 
 ;; Module in the Alien ABI whose process does nothing. Input is at 1024 and the output at 4096 stays zero.
-(def- idle-hex () -> str
-  (cat "0061736d01000000" "010501600001" "7f" "030403000000" "0503010001"
-       "073a05066d656d6f72790200" "04696e69740000" "0770726f636573730000" "0c696f5f696e5f6f66667365740001"
-       "0d696f5f6f75745f6f66667365740002" "0a120304004100" "0b" "05004180080b" "05004180200b"))
+(def- idle-kernel () -> str
+  (let ((constant (lambda ((value i64)) -> we/WasmFunc
+                    (we/make-wasmfunc 0 nil (strbuf-to-str (we/sb-i32-c! (strbuf-new 4) value)))))
+        (export-fn (lambda ((name str) (index i64)) -> we/WasmExport
+                     (we/make-wasmexport name (we/EXP-FUNC) index))))
+    (we/encode-module
+      (list (we/make-wasmtype nil (list (we/WT-I32))))
+      (list (constant 0) (constant 1024) (constant 4096)) 1 nil
+      (list (we/make-wasmexport "memory" (we/EXP-MEM) 0) (export-fn "init" 0) (export-fn "process" 0)
+            (export-fn "io_in_offset" 1) (export-fn "io_out_offset" 2)) nil)))
 
-;; Relocatable Wasm fixture with six defined function symbols and empty function bodies.
-(def- idle-symbols ((names (list str)) (i i64)) -> str
-  (if (null names) ""
-    (cat (sub (bytes-u32 0) 0 2) (we/u32-leb i) (we/wasm-name (car names)) (idle-symbols (cdr names) (fx+ i 1)))))
+;; Build linking symbol entries for the six relocation-free idle comparators.
+(def- idle-symbols ((names (list str)) (index i64) (acc (list str))) -> str
+  (if (null names) (bytes-concat (reverse acc))
+    (idle-symbols (cdr names) (fx+ index 1)
+      (cons (cat (bytes-byte 0) (bytes-byte 0) (we/u32-leb index) (we/wasm-name (car names))) acc))))
 
-;; Write the linking symbol table that the benchmark uses to expose the functions.
-(def- idle-object () -> str
+;; Repeat a binary fragment once per comparator.
+(def- idle-repeat ((names (list str)) (fragment str) (out !strbuf)) -> str
+  (if (null names) (strbuf-to-str out)
+    (idle-repeat (cdr names) fragment (strbuf-push-str! out fragment))))
+
+;; Emit a relocatable object so the benchmark still has to discover and export the comparator symbols.
+(def- idle-comparator-object () -> str
   (let* ((names (list "cpp_w1_biquad8_scalar" "cpp_w2_svf16_scalar" "cpp_w2_svf16_simd"
-                     "cpp_w3_synth64_scalar" "cpp_w3_synth64_simd" "cpp_w6_comp_lim_scalar"))
-         (symbols (cat (we/u32-leb (len names)) (idle-symbols names 0)))
-         (empty (res/ok-val (hex-decode "02000b"))))
-    (cat (res/ok-val (hex-decode "0061736d01000000"))
-         (we/wasm-sec 1 (res/ok-val (hex-decode "01600000")))
-         (we/wasm-sec 3 (res/ok-val (hex-decode "06000000000000")))
-         (we/wasm-sec 10 (cat (we/u32-leb (len names)) empty empty empty empty empty empty))
-         (we/wasm-sec 0 (cat (we/wasm-name "linking") (we/u32-leb 2) (we/wasm-sec 8 symbols))))))
+                      "cpp_w3_synth64_scalar" "cpp_w3_synth64_simd" "cpp_w6_comp_lim_scalar"))
+         (count (we/u32-leb (len names)))
+         (symbols (cat count (idle-symbols names 0 nil)))
+         ;; Each function has type () -> () and a body consisting of zero locals and end.
+         (type-section (we/wasm-sec (we/SEC-TYPE) (bytes-u32 24577)))
+         (imports (cat (bytes-byte 1) (we/wasm-name "env") (we/wasm-name "__linear_memory") (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 0))))
+         (functions (we/wasm-sec (we/SEC-FUNC) (cat count (idle-repeat names (bytes-byte 0) (strbuf-new 6)))))
+         (code (we/wasm-sec (we/SEC-CODE) (cat count (idle-repeat names (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 11)) (strbuf-new 18)))))
+         (linking (cat (we/wasm-name "linking") (bytes-byte 2) (we/wasm-sec 8 symbols))))
+    (cat (bytes-u64 6131245312) type-section (we/wasm-sec 2 imports) functions code (we/wasm-sec 0 linking))))
 
-;; Give each benchmark arm the same inert Wasm ABI.
-(def- write-idle-kernels ((ctx Ctx) (waves (list str)) (bytes str)) -> bool !fs
-  (if (null waves) t
-    (let ((prefix (cat "idle/w" (car waves))))
-      (write-file (work ctx (cat prefix "_u.wasm")) bytes)
-      (write-file (work ctx (cat prefix "_s.wasm")) bytes)
-      (write-idle-kernels ctx (cdr waves) bytes))))
+;; Use the same idle Alien-ABI kernel for both profiles of each benchmark work item.
+(def- write-idle-kernels ((dir str) (names (list str)) (module str)) -> i64 !fs
+  (if (null names) 0
+    (progn
+      (write-file (sh/path-join dir (cat (car names) "_u.wasm")) module)
+      (write-file (sh/path-join dir (cat (car names) "_s.wasm")) module)
+      (write-idle-kernels dir (cdr names) module))))
 
 ;; The largest counts, 10000000 iterations in 20 rounds, return 350 MB of times and pass. The kernels do nothing, the
 ;; engine makes one call per batch instead of 64 or 16, and each batch takes 0.5 ms on its clock.
@@ -767,10 +782,10 @@
   (let* ((dir (work ctx "idle")) (counts (list "10000000" "0" "20"))
          (_d (sh/mkdir-p dir))
          (_c (write-file (work ctx "even.cjs") "let now = 0;\nperformance.now = () => (now += 0.5);\n"))
-         (_i (write-file (work ctx "idle/cpp.o") (idle-object)))
+         (_i (write-file (work ctx "idle/cpp.o") (idle-comparator-object)))
          (_s (write-file (work ctx "idle/spec.json")
                (swap (spec-text (cat dir "/")) (j/encode (cat dir "/refs.txt")) "null")))
-         (_w (write-idle-kernels ctx (list "1" "2" "3" "6") (res/ok-val (hex-decode (idle-hex)))))
+         (_k (write-idle-kernels dir (list "w1" "w2" "w3" "w6") (idle-kernel)))
          (_e (script (work ctx "brief")
                      (cat "sed -i 's/\"calls\":[0-9]*,\"arms\"/\"calls\":1,\"arms\"/' job.json\nexec "
                           (quoted (ctx-node ctx)) " -r " (quoted (work ctx "even.cjs")) " \"$@\"")))

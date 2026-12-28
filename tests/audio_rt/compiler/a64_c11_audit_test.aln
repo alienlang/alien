@@ -78,7 +78,7 @@
                                (if (null errs) "<PASS>" (car errs))))
                1))))))))
 
-;; Require each live Clang mutation to trigger its specific ELF or Mach-O audit error.
+;; Require all 15 live Clang mutations to trigger their specific ELF or Mach-O audit errors.
 (def- run-c11-negatives ((clang str) (inc-dir str) (tmp str) (p sc/Program)) -> i64 (!io !fs !fs-ro !exec)
   (match (c11/emit-c11 p)
     ((res/Err _) 1)

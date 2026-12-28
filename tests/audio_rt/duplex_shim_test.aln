@@ -15,6 +15,7 @@
 (import audio_rt_host_helpers :only (find-root-at find-tool host-alien-target
            compile-driver-object compile-alien-s-obj compile-shim-bridge compile-aa-duplex-leaf compile-sanitizer-main probe-sanitizer
            check-clang-layouts check-clang-prototypes shim-common-layout-pins))
+(import bridges.shim_test_support :only (compile-gate-inlines))
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -242,24 +243,6 @@
                 (check-clang-prototypes (s/split-lines (at w 1)) w9-pins)
                 (check-header-macros (at m 1) w9-pins)))))))
 
-;; Export the real static inline gate from Clang's unoptimized IR. Changing only
-;; its linkage lets the native link call it directly and keeps C sanitizer instrumentation.
-(def- compile-gate-open ((clang str) (inc str) (tmp str) (tag str) (flags (list str))) -> (? str) (!io !exec)
-  (let* ((obj (sh/path-join tmp (cat "gate_open_" tag ".o")))
-         (r (sh/exec-cmd (append (list clang "-std=c11" "-O2" "-g" (cat "-I" inc)
-                                      "-include" "native/adsp_gate.h" "-Xclang" "-femit-all-decls"
-                                      "-Xclang" "-disable-llvm-passes")
-                               (append flags (list "-S" "-emit-llvm" "-x" "c" "/dev/null" "-o" "-"))) ""))
-         (ir (at r 1))
-         (gate "define internal i32 @adsp_gate_open("))
-    (if (and (fx= (at r 0) 0) (s/contains ir gate))
-      (let ((out (sh/exec-cmd (append (list clang "-O2") (append flags (list "-c" "-x" "ir" "-" "-o" obj)))
-                              (s/replace-all ir gate "define i32 @adsp_gate_open("))))
-        (if (fx= (at out 0) 0)
-          obj
-          (progn (print-err (cat "[FAIL] compile real adsp_gate_open:\n" (at out 2))) nil)))
-      (progn (print-err (cat "[FAIL] emit real adsp_gate_open:\n" (at r 2))) nil))))
-
 ;; Link the Alien driver and bridge with the real sanitizer-instrumented C adapters and Alien-S leaves.
 (def- build-and-run ((clang str) (cc str) (root str) (tmp str) (w9-source str) (drv-obj str) (leaf-obj str) (shim-obj str) (aa-leaf str) (cb-obj str) (xtra (list str))
                      (tag str) (extra-cc (list str)) (preload str) (vg (? str))) -> i64 (!io !exec)
@@ -268,7 +251,7 @@
     (progn (print (cat "[SKIP] duplex_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (let* ((bin (sh/path-join tmp (cat "dup_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
-           (gate (compile-gate-open clang inc tmp tag
+           (gate (compile-gate-inlines clang inc tmp tag
                      (if (equal preload "") extra-cc (list "-DADSP_USE_RT_INTERPOSE"))))
            (srcs (list drv-obj leaf-obj shim-obj aa-leaf cb-obj (sh/path-join tmp (if (equal tag "tsan") "adsp_native_core_leaf_s_tsan.o" "adsp_native_core_leaf_s.o")) (at xtra 0)
                        (if (equal tag "tsan") (at xtra 2) (at xtra 1))
