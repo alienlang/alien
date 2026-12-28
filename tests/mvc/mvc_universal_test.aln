@@ -284,6 +284,52 @@
       (chk "desktop refuses non-empty manifest-less dir fail-closed" (err-p partial-res))
       (chk "desktop skips pixels on fp hit while updating hit-bindings" desk-ok))))
 
+;; Delta seq of generation 1 on channel ch.
+(def- delta-at ((ch str) (seq i64)) -> sy/SyncDelta
+  (match (sy/sync-delta-make ch seq 1 "like" 'set-state 1 7 "{\"a\":1}") ((res/Ok d) d) ((res/Err e) (error e))))
+
+(def- publish-seqs ((b sb/SyncBroker) (ch str) (seqs (list i64))) -> bool !actors
+  (or (null seqs) (progn (sb/sync-publish b (delta-at ch (car seqs)) 1000) (publish-seqs b ch (cdr seqs)))))
+
+;; Attach the caller to ch after position after. The grant id is made of ch and after.
+(def- attach-after ((b sb/SyncBroker) (ch str) (after i64)) -> bool !actors
+  (let ((gid (cat "grant-0123456789-" ch "-" (str after))))
+    (and (sb/sync-grant-mint b (match (sb/sync-grant-make gid 5 1 "sid-a" ch 1 after 2000 1500) ((res/Ok g) g) ((res/Err e) (error e))) 1000)
+         (ok-p (sb/sync-attach b (sb/make-syncattachreq gid 5 1 "sid-a" ch 1000) (self))))))
+
+;; The queued events as text: d for a delta and r for a resync, each with its sequence number.
+(def- queued-events ((acc str)) -> str !actors
+  (recv-match
+    ((sb/SyncSubDelta d) (queued-events (cat acc "d" (str (sy/syncdelta-seq d)) " ")))
+    ((sb/SyncSubResync _ _ s) (queued-events (cat acc "r" (str s) " ")))
+    ((:after 0) acc)))
+
+;; Sequence and ring of ch, and the events since the last call. The broker answers after it has sent them.
+(def- seen ((b sb/SyncBroker) (ch str)) -> str (!actors !io)
+  (let ((i (sb/sync-broker-info b ch)))
+    (cat (str (sb/syncbrokerinfo-seq i)) " [" (str (sb/syncbrokerinfo-ring-oldest i)) ".."
+         (str (sb/syncbrokerinfo-ring-newest i)) "] " (queued-events ""))))
+
+(def- chk-seen ((b sb/SyncBroker) (ch str) (label str) (want str)) -> bool (!actors !io)
+  (let ((got (seen b ch))) (chk (cat "sync broker " label ": got " got ", want " want) (equal got want))))
+
+;; Which deltas a subscriber gets: contiguous ones once, none after a gap, none that it has already, and on attach
+;; exactly the rest of the ring or a resync.
+(def- test-sync-fanout () -> bool (!actors !io !try)
+  (let ((b (sb/sync-broker-start 16)))
+    (and (chk "attach dup" (attach-after b "dup" 0)) (publish-seqs b "dup" (list 1 2))
+         (chk-seen b "dup" "contiguous" "2 [1..2] d1 d2 ")
+         (publish-seqs b "dup" (list 2 1)) (chk-seen b "dup" "duplicates" "2 [1..2] ")
+         (chk "attach gap" (attach-after b "gap" 0)) (publish-seqs b "gap" (list 1 4)) (chk-seen b "gap" "gap" "4 [4..4] d1 r4 ")
+         (publish-seqs b "gap" (list 5 6)) (chk-seen b "gap" "after a gap" "6 [4..6] ")
+         (publish-seqs b "ahead" (list 1 2)) (chk "attach ahead" (attach-after b "ahead" 5))
+         (publish-seqs b "ahead" (list 3 4 5)) (chk-seen b "ahead" "subscriber ahead" "5 [1..5] ")
+         (publish-seqs b "ahead" (list 6)) (chk-seen b "ahead" "subscriber caught up with" "6 [1..6] d6 ")
+         (ok-p (sb/sync-broker-sweep-watermark b "ring" 1 1)) (publish-seqs b "ring" (list 2 3 4))
+         (chk "attach at the ring" (attach-after b "ring" 1)) (chk-seen b "ring" "whole ring" "4 [2..4] d2 d3 d4 ")
+         (chk "attach below the ring" (attach-after b "ring" 0)) (chk-seen b "ring" "below the ring" "4 [2..4] r4 ")
+         (sb/sync-broker-stop b))))
+
 ;; Regression: sync outbox purge wraparound, invalid resync cursor bricking, broker sweep bounds, and dead-broker RPCs.
 (def- test-sync-bounds-and-dead-broker () -> bool (!actors !io !try)
   (let* ((ob0 (sy/sync-outbox-new 1 1152921504606846975))
@@ -306,6 +352,6 @@
            (and (err-p dead-sw) (fx= (sb/syncbrokerinfo-gen dead-inf) 0))))))
 
 (def main () -> i64 (!actors !fs !fs-ro !io !try)
-  (if (and (test-universal) (test-sync-core) (test-sync-broker) (test-display-and-desktop) (test-sync-bounds-and-dead-broker))
+  (if (and (test-universal) (test-sync-core) (test-sync-broker) (test-sync-fanout) (test-display-and-desktop) (test-sync-bounds-and-dead-broker))
     (progn (print "ALL MVC UNIVERSAL TESTS PASSED!") 42)
     1))
