@@ -6,7 +6,7 @@
   (import raster :as r)
   (import media_stdlib_helpers :only (assert!))
   (import raster.fill_mods.edges :only (ok-edges))
-  (export test-fill-ops-parity test-fill-ops-deep-batch)
+  (export px32-eq? test-fill-ops-parity test-fill-ops-deep-batch)
 
   ;; Sequentially runs each FillOp via px32-fill-edges for exact pixel-by-pixel reference comparison.
   (def- run-ops-seq ((ops (list sc/FillOp)) (px !i32-vec) (w i64) (h i64)) -> !i32-vec
@@ -19,7 +19,7 @@
                      w h))))
 
   ;; Verifies exact pixel-by-pixel equality between two packed RGBA i32-vecs.
-  (def- px32-eq? ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
+  (def px32-eq? ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t)
           ((not (fx= (i32-vec-ref a i) (i32-vec-ref b i))) nil)
           (t (px32-eq? a b (fx+ i 1) n))))

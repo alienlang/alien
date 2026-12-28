@@ -1,8 +1,16 @@
 ;;; Deterministic byte and structure mutation fuzzing of SVG and TTF seeds under xa-try.
 
 (module raster_hostile.fuzz
-  (export run-fuzz-count)
+  (export rng-next rng-mod run-fuzz-count)
   (import raster_hostile.fuzz_mods.runner :as runner)
+
+  ;; Fast deterministic 53-bit PRNG step (LCG mod 2^48).
+  (def rng-next ((st i64)) -> i64
+    (fxand (fx+ (fx* st 25214903917) 11) 281474976710655))
+
+  ;; Extracts a bounded non-negative index in [0, bound).
+  (def rng-mod ((st i64) (bound i64)) -> i64
+    (if (fx<= bound 1) 0 (fxmod (fxshr st 16) bound)))
 
   ;; Runs half-n SVG mutants and half-n TTF mutants, returning summary string with ok/err hit stats.
   (def run-fuzz-count ((half-n i64)) -> str (!io !try) (runner/run-fuzz-count half-n)))
