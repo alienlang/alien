@@ -1,0 +1,109 @@
+;;; The C runtime by name: members of its structs, addresses of its static functions and variables, and requests to its
+;;; dispatchers. run_driver.aln writes a file of lines "NAME OFFSET SIZE" and "NAME ADDRESS", so nothing here knows an
+;;; offset by heart.
+
+(module w46_pure_drivers.c_runtime
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (export load-facts! size new item get put! address etbe ask refused! served! tensor! argv with-reply pick)
+
+  (extern-c c-strstr "strstr" ((text c-ptr) (what c-str)) -> c-ptr)
+  (extern-c c-strnlen "strnlen" ((text c-ptr) (n u64)) -> u64)
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; Keeps the facts of file path for the rest of the scope. Tally 63 holds their address, and tally 62 how far from
+  ;; its address in the file the program was loaded. The one symbol that the program exports for sure tells.
+  (def load-facts! ((path str)) -> bool (!ffi !fs-ro)
+    (k/tally! 63 (k/cstr (cat "\n" (read-file path))))
+    (let* ((self (c-dlopen 0 2)) (here (if (= self 0) 0 (c-dlsym self "w46_event_sync"))))
+      (k/tally! 62 (- here (fact "w46_event_sync" 1)))
+      (k/chk! "the program knows where it is" (and (not (= here 0)) (fx= (c-dlclose self) 0)))))
+
+  ;; Number i on the line of the fact nm.
+  (def- fact ((nm str) (i i64)) -> i64 !ffi
+    (let ((p (c-strstr (k/tally 63) (cat "\n" nm " "))))
+      (if (= p 0) (error (cat "c_runtime: no fact " nm))
+        (let ((v (s/parse-uint (nth i (s/split-ws (ffi-read-str (+ p 1) (- (c-strstr (+ p 1) "\n") p 1)))))))
+          (if (null v) (error (cat "c_runtime: bad fact " nm)) v)))))
+
+  ;; Address of a static function or variable of the runtime, or of w46_event_sync.
+  (def address ((nm str)) -> int !ffi (+ (k/tally 62) (fact nm 1)))
+  ;; Bytes of a type, of a member "Type.member", or of one element of a member that is an array.
+  (def size ((nm str)) -> i64 !ffi (fact nm 2))
+  ;; A zeroed block of exactly the size of a type.
+  (def new ((type str)) -> int !ffi (k/zbuf (size type)))
+  ;; Address of element i of member nm of the struct at p. A member that is no array has element 0.
+  (def item ((p int) (nm str) (i i64)) -> int !ffi (+ p (fact nm 1) (fx* i (size nm))))
+
+  ;; Member nm of the struct at p. A member of 32 bits is signed, and one of 64 is not.
+  (def get ((p int) (nm str)) -> int !ffi
+    (let ((q (item p nm 0)))
+      (case (size nm)
+        ((1) (ffi-read-u8 q 0))
+        ((4) (ffi-read-i32 q 0))
+        ((8) (ffi-read-u64 q 0))
+        (else (error (cat "c_runtime: no number " nm))))))
+
+  ;; Stores the values after each member name of xs in the struct of this type at p, and returns p.
+  (def put! ((p int) (type str) (xs (list any))) -> int !ffi
+    (if (null xs) p
+      (let* ((nm (cat type "." (car xs))) (q (item p nm 0)) (v (nth 1 xs)))
+        (case (size nm)
+          ((1) (ffi-write-u8 q 0 v))
+          ((4) (ffi-write-i32 q 0 v))
+          ((8) (a/word! q 0 v))
+          (else (error (cat "c_runtime: no number " nm))))
+        (put! p type (cdr (cdr xs))))))
+
+  ;; The dispatcher of the embedding table's verbs.
+  (def etbe () -> str "rt_cuda_etbe_try_dispatch")
+
+  ;; An array of pointers to the C strings words.
+  (def argv ((words (list str))) -> int !ffi
+    (k/i64s (k/listing (lambda ((i i64)) -> any (k/cstr (nth i words))) (len words))))
+  ;; The elements of xs with the numbers is, in that order.
+  (def pick ((xs (list any)) (is (list i64))) -> (list any)
+    (if (null is) nil (cons (nth (car is) xs) (pick xs (cdr is)))))
+
+  ;; The text at p, which must end within n bytes.
+  (def- text ((p int) (n i64)) -> str !ffi
+    (k/chk! "terminated text" (< (c-strnlen p n) n))
+    (k/cstr-at p n))
+  ;; Calls f with cleared buffers for a reply of 512 bytes, a code of 64 and a message of 256. Gives the result, the
+  ;; reply, the code and the message.
+  (def with-reply ((f (fn (int int int) any !ffi))) -> (list any) !ffi
+    (k/scope
+      (let* ((reply (k/zbuf 512)) (code (k/zbuf 64)) (msg (k/zbuf 256)) (r (f reply code msg)))
+        (list r (text reply 512) (text code 64) (text msg 256)))))
+
+  ;; Sends a line, "V1", a number and then words, to the dispatcher named fn, or straight to a handler of one verb.
+  (def ask ((fn str) (st int) (words (list str))) -> (list any) !ffi
+    (let ((line (append '("V1" "1") words)))
+      (with-reply
+        (lambda ((reply int) (code int) (msg int)) -> any
+          (if (s/ends-with fn "_try_dispatch")
+            (call-c-fn (c-fn (c-ptr c-str c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) (address fn)
+                       st (car words) (argv line) (len line) reply 512 code msg 256)
+            (call-c-fn (c-fn (c-ptr c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) (address fn)
+                       st (argv line) (len line) reply 512 code msg 256))))))
+
+  ;; The request must fail with this code and a message that has these words.
+  (def refused! ((fn str) (st int) (words (list str)) (code str) (part str)) -> bool !ffi
+    (let ((r (ask fn st words)))
+      (a/same! (cat "refusal of " (str words)) (pick r '(0 2)) (list -1 code))
+      (k/chk! (cat "message of " (car words) " has " part ": " (str (nth 3 r))) (s/contains (str (nth 3 r)) part))))
+  ;; The request must succeed without an error code. Returns the reply.
+  (def served! ((fn str) (st int) (words (list str))) -> str !ffi
+    (let ((r (ask fn st words)))
+      (a/same! (cat "answer to " (str words)) (pick r '(0 2 3)) '(1 "" ""))
+      (str (nth 1 r))))
+
+  ;; Puts a CUDA tensor of n elements of size bytes at device address p into slot i of the session, and returns its
+  ;; handle as text.
+  (def tensor! ((st int) (i i64) (dtype i64) (n i64) (size i64) (p int)) -> str !ffi
+    (put! (item st "RtState.slots" i) "RtSlot"
+      (list "in_use" 1 "is_cuda" 1 "dtype" dtype "numel" n "nbytes" (fx* n size) "dev_ptr" p "gen" 1))
+    (str (call-c-fn (c-fn (i32 u64) -> u64) (address "rt_make_handle") i 1))))

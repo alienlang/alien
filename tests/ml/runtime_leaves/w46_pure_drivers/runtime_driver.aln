@@ -1,0 +1,97 @@
+;;; Drives static functions of the real C runtime, ext/ml/alien_ml_rt.c, against the stand-in of fake_cuda.aln:
+;;; optimizer states on the CPU, the largest elements of a row, and the elastic embedding table.
+;;; m18_w7_postptx_cuda_fs_test.aln runs this program with the file of struct layouts and a scratch directory.
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import w46_pure_drivers.leaf_abi :as a)
+(import w46_pure_drivers.c_runtime :as c)
+(import w46_pure_drivers.fake_cuda :as cuda)
+(import w46_pure_drivers.fake_driver :as driver)
+(import w46_pure_drivers.etbe_checkpoints :as checkpoints)
+(import w46_pure_drivers.etbe_refusals :as refusals)
+(import w46_pure_drivers.etbe_kernels :as kernels)
+
+(def- optim () -> str "rt_cuda_optim_try_dispatch")
+
+;; A new state, dumped as 17 words and restored from them. Then one with words of any length: with and without 0x,
+;; and padded so that the line is longer than 512 bytes.
+(def- check-states ((st int)) -> bool !ffi
+  (let* ((h (c/served! (optim) st '("OPTIM_STATE_NEW" "65536" "2.0" "0.5" "2000")))
+         (words (s/split-ws (c/served! (optim) st (list "OPTIM_STATE_DUMP" h))))
+         (zero (cat "0x" (s/repeat "0" 75))) (one (cat "0x" (s/repeat "0" 67) "3f800000")))
+    (a/same! "words of a dump" (len words) 17)
+    (c/served! (optim) st (append (list "OPTIM_STATE_RESTORE" h) words))
+    (c/served! (optim) st
+      (list "OPTIM_STATE_RESTORE" h "0" "0x3ff0000000000000" "0x3ff0000000000000" one zero "0" "2000"
+            "0x4000000000000000" "0x3fe0000000000000" "0" zero zero "0" one zero "0" "0"))
+    t))
+
+;; A new tensor of n elements in host memory, as the address of its slot. out gets its handle.
+(def- host-tensor ((st int) (dtype i64) (n i64) (out int)) -> int !ffi
+  (let ((i (call-c-fn (c-fn (c-ptr i32 i64 bool c-ptr c-ptr u64) -> i32) (c/address "rt_alloc_slot_ex") st dtype n nil
+                      out (k/zbuf 256) 256)))
+    (k/chk! "new tensor" (fx>= i 0))
+    (c/item st "RtState.slots" i)))
+
+;; The check with nine arguments, and the largest three of a row with a NaN and equal elements.
+(def- check-top ((st int)) -> bool !ffi
+  (let* ((out (k/zbuf 8)) (x (host-tensor st 0 6 out)) (idx (host-tensor st 4 3 out))
+         (places (c/get idx "RtSlot.host_ptr")) (row (k/f32s (list 1.0 -0.0 (k/nan) 3.0 3.0 2.0))))
+    (k/copy! (c/get x "RtSlot.host_ptr") row 24)
+    (a/same! "checked arguments"
+             (c/with-reply
+               (lambda ((_reply int) (code int) (msg int)) -> any
+                 (call-c-fn (c-fn (c-ptr c-ptr i64 i64 i64 c-ptr c-ptr c-ptr u64) -> bool)
+                            (c/address "rt_topk_check") st x 1 6 3 idx code msg 256))) '(t "" "" ""))
+    (a/same! "largest elements"
+             (c/with-reply
+               (lambda ((_reply int) (code int) (msg int)) -> any
+                 (call-c-fn (c-fn (c-ptr c-ptr i64 i64 i64 c-ptr c-ptr c-ptr c-ptr u64) -> bool)
+                            (c/address "rt_op_topk_f32") st x 1 6 3 idx out code msg 256))) '(t "" "" ""))
+    (a/same! "their places" (a/words places 0 3) '(2 3 4))))
+
+;; Frees the memory of every tensor of the session.
+(def- free-tensors! ((st int) (n i64)) -> bool !ffi
+  (k/times (i 0 n)
+    (let ((p (c/get (c/item st "RtState.slots" i) "RtSlot.host_ptr"))) (if (= p 0) nil (k/take-back! p)))))
+
+;; Both, on a session that only needs to be zeros.
+(def- check-cpu-requests () -> bool !ffi
+  (k/scope
+    (let ((st (c/new "RtState")))
+      (k/scope (check-states st))
+      (k/scope (check-top st))
+      (free-tensors! st 16))))
+
+;; Nine operands with 64 KiB of addresses for each: rows, row state, offsets, ids, warp ids, output, weights, dirty ids
+;; and their count.
+(def- operands () -> (list (list i64))
+  '((8 19200 2) (0 300 4) (4 16 8) (2 16 4) (2 16 4) (8 1024 2) (0 1024 4) (2 16 4) (2 16 4)))
+
+;; The embedding table on a session with a CUDA device.
+(def- check-tables ((dir str)) -> bool !ffi
+  (let* ((st (c/new "RtState")) (_d (driver/install! st)) (p1 (cuda/handle "10000")) (p2 (cuda/handle "20000"))
+         (ps (k/listing (lambda ((i i64)) -> any (cuda/dev (fx+ 1048576 (fx* 65536 i)))) 9))
+         (h1 (c/tensor! st 1 0 16 4 (cuda/memory! p1 64))) (h2 (c/tensor! st 2 0 16 4 (cuda/memory! p2 64)))
+         (hs (k/listing (lambda ((i i64)) -> any
+                          (let* ((r (nth i (operands))) (n (nth 1 r)) (size (nth 2 r)))
+                            (c/tensor! st (fx+ 3 i) (car r) n size (cuda/memory! (nth i ps) (fx* n size))))) 9)))
+    (refusals/check-refusals st h1 h2 p1 p2)
+    (let ((es (kernels/load-tables! st (cuda/handle "33"))))
+      (kernels/check-kernels st es h1 h2 p1 p2 hs ps)
+      (checkpoints/check-checkpoints st es (driver/free-host) hs ps dir))
+    (k/take-back! (c/get st "RtState.cu.optim_ctx"))
+    t))
+
+;; Both sessions.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((av (sys-argv)))
+    (k/scope
+      (c/load-facts! (nth 1 av))
+      (check-cpu-requests)
+      (check-tables (nth 2 av)))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat (str (k/checks)) " checks"))
+    (print "W7_RUNTIME_OK")
+    0))

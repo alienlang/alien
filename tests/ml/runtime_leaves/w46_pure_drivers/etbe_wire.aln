@@ -1,0 +1,141 @@
+;;; Texts of the elastic embedding table's requests: verb names, number lists, arguments, life cycle flags, and the
+;;; ring schedule of an all-to-all.
+
+(module w46_pure_drivers.etbe_wire
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (export check-requests check-all-to-all)
+
+  (a/leaves "w7_etbe_" (verb-id b) (parse-csv biib) (lifecycle-plan iii) (parse-wire iipipibb) (plan-a2a iiibbbb))
+
+  ;; Parses text as want numbers of 32 bits, or of 64 when wide, into a block of size bytes. Returns the code and the
+  ;; numbers.
+  (def- numbers ((text str) (want i64) (wide bool) (size i64)) -> (list int) !ffi
+    (let* ((out (k/zbuf size)) (rc (parse-csv (k/bytes-of text) want (if wide 0 1) out)))
+      (cons rc (if (< rc 0) nil
+                 (k/listing (lambda ((i i64)) -> any (if wide (a/word out i) (k/w32 out i))) want)))))
+
+  ;; The texts toks in one block, and where each one starts and how long it is, as 32-bit pairs.
+  (def- token-block ((toks (list str))) -> (pair int int) !ffi
+    (cons (k/bytes-of (string-join toks "")) (k/u32s (spans toks 0))))
+  (def- spans ((toks (list str)) (at i64)) -> (list i64)
+    (if (null toks) nil (cons at (cons (len (car toks)) (spans (cdr toks) (fx+ at (len (car toks))))))))
+
+  ;; Parses the arguments toks of verb vid, whose line has n words, and checks the code and some of what it stored:
+  ;; handles as (index value ...) and then integers.
+  (def- wire! ((vid i64) (n i64) (toks (list str)) (code i64) (handles (list any)) (ints (list any))) -> bool !ffi
+    (k/scope
+      (let* ((b (if (null toks) (cons 0 0) (token-block toks))) (u (k/zbuf 72)) (iv (k/zbuf 56))
+             (what (cat "verb " (str vid) " " (str toks))))
+        (a/same! what (parse-wire vid n (car b) (k/size (car b)) (cdr b) (k/size (cdr b)) u iv) code)
+        (stored! (cat what " handle ") u handles)
+        (stored! (cat what " integer ") iv ints))))
+  (def- stored! ((what str) (p int) (want (list any))) -> bool !ffi
+    (or (null want)
+        (and (a/same! (cat what (str (car want))) (a/word p (car want)) (u64 (nth 1 want)))
+             (stored! what p (cdr (cdr want))))))
+
+  ;; Signs, limits, word counts, and arguments that the planner takes in another order.
+  (def- check-arguments () -> bool !ffi
+    (let ((a2a '("-1" "11" "22" "0" "0")))
+      (wire! 1 3 nil 0 '(0 0) nil)
+      (wire! 1 4 '("18446744073709551615") 0 (list 0 (k/u64max)) nil)
+      (wire! 1 4 '("18446744073709551616") -1 nil nil)
+      (wire! 1 4 '("+5") -1 nil nil)
+      (wire! 3 15 '("10" "20" "30" "40" "50" "60" "4" "2" "64" "3" "1" "-2147483648") 0 '(0 10 3 40 4 60 5 50)
+             '(5 -2147483648))
+      (wire! 4 22 '("1" "2" "3" "4" "5" "0" "7" "8" "0" "4" "2" "64" "3" "0" "1" "0") 0 '(4 5 5 7 6 0 7 8 8 0) nil)
+      (wire! 5 13 (append a2a '("16")) 0 nil '(0 -1 3 16))
+      (wire! 5 13 (append a2a '("17")) -1 nil nil)
+      (wire! 13 15 '("0" "2") 0 nil nil)
+      (wire! 13 14 '("0" "2") -1 nil nil)))
+
+  ;; Verb names, lists of numbers at their limits, and an output that is one byte short.
+  (def- check-texts () -> bool !ffi
+    (a/same! "verbs" (list (verb-id (k/bytes-of "ETBE_BWD_UPDATE")) (verb-id (k/bytes-of "ETBE_BWD_UPDATX"))) '(4 0))
+    (a/same! "32 bits" (numbers "0,42,4294967295" 3 nil 12) '(3 0 42 4294967295))
+    (a/same! "past 32 bits" (numbers "4294967296" 1 nil 16) '(-1))
+    (a/same! "short output" (numbers "1,2,3" 3 nil 11) '(-1))
+    (a/same! "64 bits" (numbers "1,18446744073709551615" 2 t 16) (list 2 1 (k/u64max)))
+    (a/same! "past 64 bits" (numbers "18446744073709551616" 1 t 32) '(-1)))
+
+  ;; Whether bit i of flags is set, as 0 or 1.
+  (def- flag ((flags i64) (i i64)) -> i64 (fxand (fxshr flags i) 1))
+  (def- flag? ((flags i64) (i i64)) -> bool (fx= (flag flags i) 1))
+
+  ;; Loading the module needs a live device. A loaded one stays unless it belongs to another context, and none is
+  ;; loaded during a capture.
+  (def- load-action ((fl i64)) -> i64
+    (cond ((not (flag? fl 0)) -1) ((flag? fl 1) (if (flag? fl 2) 0 -2)) ((flag? fl 3) -3) (t 1)))
+  ;; Checkpoints are set up once, on a live device that has the calls for it, and never during a capture.
+  (def- set-up-action ((fl i64)) -> i64
+    (cond ((flag? fl 0) -1) ((or (flag? fl 2) (not (flag? fl 1))) 0) ((flag? fl 3) 1) (t -2)))
+  ;; Teardown: whether the device may be called, whether a capture blocks it, and for a staging buffer whether to free
+  ;; it as host memory, as pinned memory, or later.
+  (def- teardown-actions ((fl i64)) -> i64
+    (let* ((blocked (fxand (flag fl 0) (fxor (flag fl 3) (flag fl 4)))) (pinned (flag fl 5))
+           (live (fxand (flag fl 1) (fxand (fx- 1 (flag fl 2)) (fx- 1 blocked)))))
+      (fx+ (fx+ live (fx* 2 blocked)) (fx+ (fx* 4 (fx- 1 pinned)) (fx+ (fx* 8 (fxand pinned (fxand live (flag fl 6))))
+                                                                       (fx* 16 (fxand pinned blocked)))))))
+
+  ;; Every combination of the flags of all three questions.
+  (def- check-life-cycle () -> bool !ffi
+    (k/times (fl 0 16)
+      (a/same! (cat "load " (str fl)) (lifecycle-plan 0 fl 0) (load-action fl))
+      (a/same! (cat "checkpoints " (str fl))
+               (list (lifecycle-plan 1 fl 4096) (lifecycle-plan 1 fl 0) (lifecycle-plan 1 fl 2147483649))
+               (list (set-up-action fl) -1 -1)))
+    (k/times (fl 0 128) (a/same! (cat "teardown " (str fl)) (lifecycle-plan 2 fl 0) (teardown-actions fl)))
+    (a/same! "no such question" (lifecycle-plan 3 0 1024) -1))
+
+  ;; All of the requests.
+  (def check-requests () -> bool !ffi
+    (k/scope (check-texts))
+    (check-life-cycle)
+    (check-arguments))
+
+  ;; The plan of rank 1 of 4: the code, the self copy, and the four operations.
+  (def- ring ((slots int) (lists int) (ok i64)) -> (list any) !ffi
+    (k/scope
+      (let* ((self (k/zbuf 32)) (ops (k/zbuf 1536)) (rc (plan-a2a 4 1 ok slots lists self ops)))
+        (cons rc (cons (a/words self 0 4) (k/listing (lambda ((i i64)) -> any (a/words ops (fx* 6 i) 5)) 4))))))
+
+  ;; Stores v in word i of lists, and checks the code of the plan.
+  (def- ring! ((slots int) (lists int) (i i64) (v int) (code i64)) -> int !ffi
+    (a/word! lists i v)
+    (a/same! (cat "list word " (str i) " of " (str v)) (car (ring slots lists 1)) code)
+    lists)
+
+  ;; Rank 1 of 4 sends counts at offsets and receives others: the self copy and the order of the ring, then a refusal
+  ;; for each bad slice. Words 0 to 15 of lists are the counts to send, then come their offsets, the counts to receive
+  ;; and their offsets.
+  (def check-all-to-all ((base int)) -> bool !ffi
+    (let* ((from (+ base 65536)) (to (+ base 131072)) (big (- (k/u64max) 3)) (bf16 2051) (lists (k/zbuf 512))
+           (slots (k/i64s (list bf16 64 from bf16 63 to))))
+      (k/each (r '((0 10 5 0 7) (16 0 10 15 15) (32 8 5 9 0) (48 0 8 13 22)))
+        (k/times (j 0 4) (a/word! lists (fx+ (car r) j) (nth (fx+ j 1) r))))
+      (a/same! "ring" (ring slots lists 1)
+               (list 4 (list 1 (+ to 16) (+ from 20) 10) (list 0 0 to 8 8) (list 3 1 (+ from 30) 7 8)
+                     (list 0 1 from 10 8) (list 2 0 (+ to 26) 9 8)))
+      (a/word! lists 2 5)
+      (ring! slots lists 18 big -3) ; the send offset of peer 2 wraps, then ends too late
+      (ring! slots lists 18 60 -3)
+      (a/word! lists 2 0)
+      (a/word! lists 18 15)
+      (ring! slots lists 50 big -3)
+      (ring! slots lists 50 55 -3)
+      (a/word! lists 50 13)
+      (a/same! "no slots" (car (ring slots lists 0)) -1000)
+      (a/word! slots 3 3)
+      (a/same! "other type" (car (ring slots lists 1)) -1000)
+      (a/word! slots 3 bf16)
+      (a/word! (ring! slots lists 19 58 -4) 19 15)
+      (a/word! (ring! slots lists 33 4 -100) 33 5)
+      (a/word! slots 1 (k/imax))
+      (a/word! slots 4 (k/imax))
+      (ring! slots lists 19 (- (a/bit 63) 8) 4)
+      (a/same! "an address that wraps" (nth 2 (nth 3 (ring slots lists 1))) (u64 (- from 16)))
+      (a/word! slots 0 3)
+      (a/word! slots 3 3)
+      (ring! slots lists 19 (a/bit 62) -102)
+      t)))

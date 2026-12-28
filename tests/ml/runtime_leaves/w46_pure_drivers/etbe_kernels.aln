@@ -1,0 +1,99 @@
+;;; Launch requests from the wire to the driver: each kernel with its grid, block size and parameters, what the driver
+;;; does around it, and which stage an error names.
+
+(module w46_pure_drivers.etbe_kernels
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w46_pure_drivers.fake_cuda :as cuda)
+  (import w46_pure_drivers.etbe_refusals :as r)
+  (export load-tables! check-kernels)
+
+  (def- bits ((x f64)) -> i64 (f64->f32-bits x))
+
+  ;; Arguments of a line without room for them are refused, whether the line is missing or short.
+  (def- parses? ((words int) (n i64)) -> bool !ffi
+    (call-c-fn (c-fn (i32 c-ptr i32 i32 c-ptr c-ptr) -> bool) (c/address "rt_etbe_parse_wire_args") 1 words n 1
+               (k/zbuf 72) (k/zbuf 56)))
+
+  ;; The session's table state with a loaded module and a handle for each of its 25 kernels.
+  (def load-tables! ((st int) (module int)) -> int !ffi
+    (a/same! "lines without arguments" (list (parses? 0 0) (parses? (c/argv '("V1" "1")) 2)) '(nil nil))
+    (let ((es (call-c-fn (c-fn (c-ptr bool) -> c-ptr) (c/address "rt_etbe_state") st t)))
+      (k/chk! "table state" (not (= es 0)))
+      (c/put! es "RtEtbeState" (list "loaded" 1 "mod" module "ctx" (c/get st "RtState.cu.ctx")))
+      (k/times (i 0 25) (a/word! (c/item es "RtEtbeState.fn" i) 0 (cuda/kernel i)))
+      es))
+
+  ;; Scale by 1.5, and a forward pass of 2 by 2 bags whose weights go in front of the output.
+  (def- check-forward ((st int) (h1 str) (p1 int) (hs (list str)) (ps (list int))) -> bool !ffi
+    (c/served! (c/etbe) st (list "ETBE_SCALE_INPLACE" h1 "1.5"))
+    (a/same! "scale" (cuda/calls!) (list (list 'launch 'scale-f32 1 256 p1 16 (bits 1.5))))
+    (c/served! (c/etbe) st (append '("ETBE_FWD") (c/pick hs '(0 2 3 4 6 5)) '("2" "2" "64" "4" "1" "1")))
+    (a/same! "forward" (cuda/calls!)
+             `((launch fwd-bf16 1 256 ,@(c/pick ps '(0 2 3 4 6 5)) 2 2 64 4 1 1 300 16 3))))
+
+  ;; One radix pass by 8 bits of 16 keys and values, and the fused update that follows two of them. s is the scratch
+  ;; memory: two buffers of keys, two of values, the runs and the histogram.
+  (def- radix-pass ((s int) (from i64) (to i64) (shift i64)) -> (list any)
+    (let ((counts (+ s 1280)))
+      (list (list 'launch 'rs-hist 1 256 (+ s from) counts 16 shift) (list 'launch 'rs-scan 1 256 counts 1)
+            (list 'launch 'rs-scatter 1 256 (+ s from) (+ s 512 from) (+ s to) (+ s 512 to) counts 16 shift))))
+  (def- backward-calls ((s int) (ps (list int))) -> (list any)
+    (let ((stream (cuda/handle "2")) (keys s) (vals (+ s 512)) (runs (+ s 1024)) (dirty (nth 8 ps)))
+      (append
+        `((alloc ,s 2560) (fill ,keys 4294967295 16 ,stream) (fill ,vals 0 32 ,stream) (fill ,dirty 0 1 ,stream)
+          (launch emit-pairs 1 256 ,@(c/pick ps '(2 3 4 6)) ,keys ,vals 2 2 4 1 1 300 16))
+        (radix-pass s 0 256 0)
+        (radix-pass s 256 0 8)
+        `((launch find-runs 1 256 ,keys ,runs ,(nth 7 ps) ,dirty 16 300)
+          (launch update-bf16 1 128 ,(nth 0 ps) ,(nth 1 ps) ,keys ,vals ,runs ,dirty ,(nth 5 ps) 16 64 1 ,(bits 0.05)
+                  ,(bits 0.001) ,(bits 0.01) 3)))))
+
+  ;; Backward pass of 2 by 2 bags. When a launch fails, the error names its stage.
+  (def- check-backward ((st int) (es int) (hs (list str)) (ps (list int))) -> bool !ffi
+    (let ((words (append '("ETBE_BWD_UPDATE") (c/pick hs '(0 1 2 3 4 6 5 7 8))
+                         '("2" "2" "64" "4" "1" "1" "1" "0.05" "0.001" "0.01"))))
+      (c/served! (c/etbe) st words)
+      (a/same! "backward" (cuda/calls!) (backward-calls (c/get es "RtEtbeState.scratch_ptr") ps))
+      (k/each ((r (list any)) '((2 "rs_hist") (8 "find_runs") (9 "bwd_update")))
+        (cuda/fail! 'launch (nth 0 r))
+        (c/refused! (c/etbe) st words "ERR_CUDA" (nth 1 r))
+        (a/same! "launches up to the failure" (len (cuda/calls!)) (fx+ 3 (nth 0 r))))
+      (cuda/fail! 'launch 0)
+      t))
+
+  ;; An all-to-all of 4 floats for each rank: the copy to itself, then one transfer each way. An offset that wraps is
+  ;; refused.
+  (def- check-all-to-all ((st int) (h1 str) (h2 str) (p1 int) (p2 int)) -> bool !ffi
+    (let ((g (r/open-group! st)) (words (list "ETBE_ALLTOALLV" "0" h1 h2 "0" "0" "2")))
+      (cuda/calls!)
+      (c/served! "rt_etbe_h_alltoallv" st (append words '("4,4" "2,6" "4,4" "6,2")))
+      (a/same! "all-to-all" (cuda/calls!)
+               `((copy ,(+ p2 24) ,(+ p1 8) 16 ,(cuda/handle "2")) (start) (send ,(+ p1 24) 4 1) (recv ,(+ p2 8) 4 1)
+                 (end)))
+      (c/refused! "rt_etbe_h_alltoallv" st (append words '("4,1" "0,18446744073709551615" "4,1" "0,0"))
+                  "ERR_INVALID_ARG" "ETBE_ALLTOALLV slice/self bounds error (")
+      (a/same! "no calls" (cuda/calls!) nil)
+      (r/close-group! st g)
+      t))
+
+  ;; Residual and layer norm of 4 rows of 64 in both directions. The backward one clears both gradients first.
+  (def- check-norm ((st int) (hs (list str)) (ps (list int))) -> bool !ffi
+    (let ((stream (cuda/handle "2")) (acts (nth 5 ps)) (weights (nth 6 ps)) (rows (nth 1 ps)) (x (nth 5 hs))
+          (w (nth 6 hs)) (r (nth 1 hs)))
+      (c/served! (c/etbe) st (list "ETBE_LN_RES_FWD" x x w w x x r r "4" "64" "1e-5"))
+      (a/same! "forward norm" (cuda/calls!)
+               `((launch ln-fwd-bf16 4 256 ,acts ,acts ,weights ,weights ,acts ,acts ,rows ,rows 4 64 ,(bits 1e-5))))
+      (c/served! (c/etbe) st (list "ETBE_LN_RES_BWD" x x w r r x w r "4" "64"))
+      (a/same! "backward norm" (cuda/calls!)
+               `((fill ,weights 0 64 ,stream) (fill ,rows 0 64 ,stream)
+                 (launch ln-bwd-bf16 4 256 ,acts ,acts ,weights ,rows ,rows ,acts ,weights ,rows 4 64 0)))))
+
+  ;; All launches. h1 and h2 are tensors of 16 floats at p1 and p2, and hs and ps nine operands.
+  (def check-kernels ((st int) (es int) (h1 str) (h2 str) (p1 int) (p2 int) (hs (list str)) (ps (list int)))
+      -> bool !ffi
+    (k/scope (check-forward st h1 p1 hs ps))
+    (k/scope (check-backward st es hs ps))
+    (k/scope (check-all-to-all st h1 h2 p1 p2))
+    (k/scope (check-norm st hs ps))))

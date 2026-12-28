@@ -1,0 +1,150 @@
+;;; Delta checkpoints of 1 to 3 dirty rows and one dense tensor: snapshot, file and apply, with every section of the
+;;; file and every header field damaged once.
+
+(module w46_pure_drivers.etbe_delta
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import w46_pure_drivers.etbe_frame :as f)
+  (export check-deltas)
+
+  (a/leaves "w7_etbe_" (plan-snap pib) (snap-xfer piipib) (snap-begin pipibb) (plan-write bbpiib) (apply-check pib)
+            (apply-hdr pipii) (apply-body pipipipi) (apply-xfer piipib))
+
+  ;; Frame bytes of the two checkpoint verbs.
+  (def- snap () -> i64 392)
+  (def- apply () -> i64 328)
+
+  ;; Table, row state, dirty rows and their count for a snapshot of step 99, with rows from 1000 on.
+  (def- snap-frame ((base int)) -> int !ffi
+    (f/set-words! (f/new-frame base `((bf16 1024 ,(a/hx "a000")) (f32 12 ,(a/hx "b000")) (i32 5 ,(a/hx "c000"))
+                                      (i32 1 ,(a/hx "d000"))))
+                  '(a0 99 a1 1000 i0 2 i1 7 i2 4 i3 64 i4 1)))
+
+  ;; Plans a snapshot of up to 4 rows: sizes, the gather launch and five copies. dn describes the dense tensor. Fills
+  ;; the file header hdr and the dense sizes.
+  (def- check-snapshot ((base int) (dn int) (hdr int) (sizes int)) -> bool !ffi
+    (let ((fr (snap-frame base)) (cp (k/buf 120)) (g (+ base (a/hx "40000"))))
+      (a/same! "snapshot" (plan-snap fr (snap) dn) 0)
+      (a/same! "rows, staging bytes and scratch" (list (a/word fr 33) (a/word fr 37) (a/word fr 38) (a/word fr 1))
+               '(12 576 4194304 1024))
+      (a/same! "copies" (snap-xfer fr (snap) g dn 24 cp) 5)
+      (f/queued! fr 0 1 0 0 44 1024)
+      (f/launch! fr 44 21 256 '(4 1 1) '(p0 p1 p2 p3 36 34 35 i2 i3 33))
+      (f/at-words! fr 34 (list g (+ g 256) (+ g 512)))
+      (a/same! "snapshot copies" (a/words cp 0 15)
+               (list 0 (+ base (a/hx "d000")) 4 16 (+ g 256) 16 32 g 16 48 (+ g 512) 512 560 (+ base (a/hx "8000")) 16))
+      (a/same! "snapshot header" (snap-begin fr (snap) dn 24 hdr sizes) 0)
+      (a/same! "header words" (list (a/word sizes 0) (a/word hdr 3) (a/word hdr 4))
+               (list 16 (+ 2 (* 7 (a/bit 32))) (* 64 (a/bit 32))))
+      (a/same! "no dense tensors" (list (snap-xfer fr (snap) 0 0 24 cp) (snap-begin fr (snap) 0 24 hdr sizes)) '(-1 -1))
+      (f/set-words! fr (list 'i0 (a/bit 32)))
+      (a/same! "rank past 32 bits" (snap-begin fr (snap) dn 24 hdr sizes) -1)
+      (f/set-words! fr '(i0 2 n1 -1))
+      (a/same! "negative row count" (plan-snap fr (snap) dn) -2)
+      (f/set-words! fr '(n1 12))
+      (a/same! "short snapshot frame" (plan-snap fr (fx- (snap) 1) dn) -1)))
+
+  ;; Writes the file of nd rows that a snapshot left in the staging buffer. Returns its address and the end of each of
+  ;; its six sections, the last one first.
+  (def- delta-file ((nd i64) (hdr int) (sizes int)) -> (pair int (list i64)) !ffi
+    (let ((pin (k/buf 4096)) (file (k/buf 4096)) (segs (k/buf 144)))
+      (k/times (i 0 4096) (ffi-write-u8 pin i (fxand (fx+ (fx+ (fx* i 29) (fx* nd 7)) 3) 255)))
+      (k/w32! pin 0 nd)
+      (a/same! "staging one byte short" (plan-write hdr sizes pin 575 4 segs) -1)
+      (a/same! "file sections" (plan-write hdr sizes pin 576 4 segs) 6)
+      (let* ((ends (sections! file (list hdr sizes pin) segs 0 '(0))) (n (car ends)))
+        (a/same! "file size" n (fx+ 104 (fx* nd 136)))
+        (cons (k/copy! (k/buf n) file n) ends))))
+  (def- sections! ((file int) (bases (list int)) (segs int) (i i64) (ends (list i64))) -> (list i64) !ffi
+    (if (fx= i 6) ends
+      (let ((from (nth (a/small segs (fx* 3 i)) bases)) (n (a/small segs (fx+ (fx* 3 i) 2))))
+        (k/copy! (+ file (car ends)) (+ from (a/word segs (fx+ (fx* 3 i) 1))) n)
+        (sections! file bases segs (fx+ i 1) (cons (fx+ (car ends) n) ends)))))
+
+  ;; The header h, changed as what says, doesn't belong to a file of size bytes for this frame.
+  (def- refused! ((fr int) (h int) (what str) (size int)) -> bool !ffi
+    (a/same! (cat "header with " what) (apply-hdr fr (apply) h 80 size) 0))
+
+  ;; Each header field is refused alone, with a file size n that fits the changed header: magic, version, type,
+  ;; columns, dense tensors and 2^31 more rows. Then an unknown type and no columns, which the frame also has.
+  (def- check-header ((fr int) (file int) (n i64)) -> bool !ffi
+    (let* ((h (k/copy! (k/buf 80) file 80)) (rows (k/w32 h 8)) (bare (fx- n (fx* 128 rows))))
+      (k/each (r (list (list 0 1 0) (list 1 1 0) (list 1 (a/bit 32) 0) (list 4 (a/bit 32) 0) (list 6 128 1024)
+                       (list 4 (a/bit 31) (* 136 (a/bit 31)))))
+        (a/word! h (nth 0 r) (+ (a/word h (nth 0 r)) (nth 1 r)))
+        (refused! fr h (str r) (+ n (nth 2 r)))
+        (a/word! h (nth 0 r) (- (a/word h (nth 0 r)) (nth 1 r))))
+      (a/word! h 1 (+ 1 (* 99 (a/bit 32))))
+      (f/set-words! fr (list 'm0 (fx+ 3 (fx* 256 99))))
+      (refused! fr h "an unknown type" bare)
+      (k/copy! h file 80)
+      (a/word! h 4 rows)
+      (f/set-words! fr '(m0 bf16 i0 0))
+      (refused! fr h "no columns" bare)
+      (f/set-words! fr '(i0 64))
+      t))
+
+  ;; Destination of 1001 rows from global row 11 on. The rows must not leave the table or wrap.
+  (def- check-destination ((base int) (dn int)) -> int !ffi
+    (let ((fr (f/set-words! (f/new-frame base `((bf16 1024 ,(a/hx "a000")) (f32 12 ,(a/hx "b000"))))
+                            '(a2 1001 a3 11 a4 1 i0 64 i1 1 i2 1))) (far (- (k/u64max) 10)))
+      (k/each (r `((0 ()) (-2 (a3 12)) (-2 (a3 11 a2 ,far)) (-2 (a2 1001 a4 ,far))))
+        (a/same! (cat "destination " (str (nth 1 r))) (apply-check (f/set-words! fr (nth 1 r)) (apply) dn) (nth 0 r)))
+      (f/set-words! fr '(a4 1))))
+
+  ;; The code for the body of a file of n bytes and one description of a dense tensor.
+  (def- verify ((fr int) (file int) (n i64) (dense int)) -> int !ffi
+    (apply-body fr (apply) file 80 (+ file 80) (fx- n 80) dense 24))
+
+  ;; Checks the body of a file of nd rows, then the body with one damaged byte in each section, dense tensors that
+  ;; differ, and section offsets that leave the body.
+  (def- check-body ((fr int) (file int) (ends (list i64)) (nd i64) (dn int)) -> bool !ffi
+    (let ((n (car ends)))
+      (a/same! "body" (list (verify fr file n dn) (a/word fr 1)) (list 0 (if (fx< nd 3) 768 1024)))
+      (a/same! "body one byte short" (verify fr file (fx- n 1) dn) -1)
+      (k/each (at (append (k/listing (lambda ((i i64)) -> any (fx+ (nth (fx- 5 i) ends) 1)) 5) (list (fx- n 1))))
+        (let ((v (ffi-read-u8 file at)))
+          (ffi-write-u8 file at (fxxor v 1))
+          (a/same! (cat "damaged byte " (str at)) (verify fr file n dn) -1)
+          (ffi-write-u8 file at v)))
+      (a/same! "other dense tensors" (list (verify fr file n (k/i64s (list 3 (a/word dn 1) 17))) (verify fr file n 0))
+               '(-100 -2))
+      (k/each (w '(27 34 35))
+        (k/each (add (list 8 -8 (a/bit 31) (a/bit 62) (a/bit 63) (- (a/bit 62) 8)))
+          (let ((v (a/word fr w)))
+            (a/word! fr w (+ v add))
+            (a/same! (cat "word " (str w) " plus " (str add)) (verify fr file n dn) -1)
+            (a/word! fr w v))))
+      (a/same! "body again" (verify fr file n dn) 0)))
+
+  ;; Copies and the scatter launch for nd rows, and only the dense copy when no row belongs here.
+  (def- check-apply ((base int) (fr int) (file int) (n i64) (nd i64) (dn int)) -> bool !ffi
+    (let ((g (+ base (a/hx "60000"))) (cp (k/buf 96)) (ids (fx* 4 nd)) (dense (fx+ 8 (fx* 136 nd))))
+      (a/same! "no dense tensors" (apply-xfer fr (apply) g 0 24 cp) -1)
+      (a/same! "three rows' copies and a dense one" (apply-xfer fr (apply) g dn 24 cp) 65539)
+      (a/same! "apply copies" (a/words cp 0 12)
+               (list 8 g ids (fx+ 8 ids) (+ g 256) ids (fx+ 8 (fx* 2 ids)) (+ g 512) (fx* 128 nd) dense
+                     (+ base (a/hx "8000")) 16))
+      (f/launch! fr 36 23 256 (list nd 1 1) '(p0 p1 31 33 32 27 i0 28 a2 a3 a4))
+      (f/at-words! fr 27 (list nd 1000 99))
+      (f/set-words! fr '(a3 0))
+      (a/same! "body for other rows" (verify fr file n dn) 0)
+      (f/idle! fr)
+      (a/same! "only a dense copy" (apply-xfer fr (apply) 0 dn 24 cp) 65536)))
+
+  ;; A checkpoint of nd rows from snapshot to apply, with device memory at base.
+  (def- check-delta ((base int) (nd i64)) -> bool !ffi
+    (let* ((dn (k/i64s (list 3 (+ base (a/hx "8000")) 16))) (hdr (k/buf 80)) (sizes (k/buf 8))
+           (_s (check-snapshot base dn hdr sizes)) (made (delta-file nd hdr sizes)) (file (car made))
+           (n (car (cdr made))) (fr (check-destination base dn)))
+      (check-header fr file n)
+      (a/same! "header" (apply-hdr fr (apply) file 80 n) 1)
+      (a/same! "header, one byte missing" (apply-hdr fr (apply) file 80 (fx- n 1)) 0)
+      (a/same! "short header" (apply-hdr fr (apply) file 79 n) 0)
+      (check-body fr file (cdr made) nd dn)
+      (check-apply base fr file n nd dn)
+      (a/same! "missing dense tensor" (apply-check (f/set-words! fr '(i2 2)) (apply) (k/i64s '(3 0 16 7 0 0))) -1)
+      (a/same! "dense tensor in host memory" (apply-check (f/set-words! fr '(i2 1)) (apply) (k/i64s '(1 0 7))) -3)))
+
+  ;; One, two and three rows.
+  (def check-deltas ((base int)) -> bool !ffi (k/times (nd 1 4) (k/scope (check-delta base nd)))))

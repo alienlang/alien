@@ -1,0 +1,113 @@
+;;; Entry points of the CUDA and NCCL stand-in. Each checks its handles, its memory ranges and what the runtime never
+;;; changes, adds itself to the list of calls in fake_cuda.aln, and returns a status.
+
+(module w46_pure_drivers.fake_driver
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.c_runtime :as c)
+  (import w46_pure_drivers.fake_cuda :as cuda)
+  (export install! free-host)
+
+  ;; The session's stream, and that of the staging copies.
+  (def- main () -> int (cuda/handle "2"))
+  (def- stream! ((s int)) -> bool !ffi (cuda/one-of! "stream" s (list (main) (cuda/handle "77"))))
+  (def- event! ((e int)) -> bool !ffi
+    (cuda/one-of! "event" e (list (cuda/handle "88") (cuda/handle "91") (cuda/handle "92"))))
+
+  (def- on-launch ((f int) (gx int) (gy int) (gz int) (bx int) (by int) (bz int) (shared int) (s int) (args int)
+                   (extra int)) -> i64 !ffi
+    (k/hook-chk! "launch geometry" (and (> gx 0) (= gy 1) (= gz 1) (= by 1) (= bz 1) (= shared 0) (= extra 0)))
+    (cuda/one-of! "launch stream" s (list (main)))
+    (cuda/launch! f gx bx args))
+
+  ;; Memory.
+  (def- on-alloc ((out int) (n int)) -> i64 !ffi
+    (let ((p (cuda/allocate! n))) (ffi-write-u64 out 0 p) (cuda/call! 'alloc (list p n))))
+  (def- on-free ((p int)) -> i64 !ffi (cuda/release! p) (cuda/call! 'free (list p)))
+  (def- on-free-host ((p int)) -> i64 !ffi (k/take-back! p) (cuda/call! 'free-host nil))
+  (def- on-fill ((p int) (v int) (n int) (s int)) -> i64 !ffi
+    (cuda/owned! "fill" p (* 4 n))
+    (cuda/call! 'fill (list p v n s)))
+  (def- on-copy ((to int) (from int) (n int) (s int)) -> i64 !ffi
+    (cuda/owned! "copy to" to n)
+    (cuda/owned! "copy from" from n)
+    (cuda/call! 'copy (list to from n s)))
+  ;; The first read since the last question is the number of dirty rows when it has 4 bytes, and that is 2.
+  (def- on-read ((to int) (from int) (n int) (s int)) -> i64 !ffi
+    (let ((i (cuda/reads!)))
+      (cuda/owned! "read" from n)
+      (if (and (fx= i 0) (= n 4)) (ffi-write-i32 to 0 2)
+        (k/times (j 0 (k/size-of n)) (ffi-write-u8 to j (cuda/pattern i j))))
+      (cuda/call! 'read (list from n s))))
+  ;; The last two values of a write are the last and the first 8 bytes of the data.
+  (def- on-write ((to int) (from int) (n int)) -> i64 !ffi
+    (cuda/owned! "write" to n)
+    (k/hook-chk! "write of whole words" (and (> n 7) (= (mod n 8) 0)))
+    (cuda/call! 'write (list to n (ffi-read-u64 (+ from n) -8) (ffi-read-u64 from 0))))
+
+  ;; Streams, events and the module.
+  (def- on-sync ((s int)) -> i64 !ffi (stream! s) (cuda/call! 'sync (list s)))
+  (def- on-record ((e int) (s int)) -> i64 !ffi (event! e) (stream! s) (cuda/call! 'record (list e s)))
+  (def- on-wait ((s int) (e int) (flags int)) -> i64 !ffi
+    (stream! s)
+    (event! e)
+    (k/hook-chk! "wait flags" (= flags 0))
+    (cuda/call! 'wait (list s e)))
+  (def- on-destroy-event ((e int)) -> i64 !ffi (event! e) (cuda/call! 'destroy-event (list e)))
+  (def- on-destroy-stream ((s int)) -> i64 !ffi
+    (cuda/one-of! "own stream" s (list (cuda/handle "77")))
+    (cuda/call! 'destroy-stream (list s)))
+  (def- on-unload ((m int)) -> i64 !ffi
+    (cuda/one-of! "module" m (list (cuda/handle "33") (cuda/handle "34")))
+    (cuda/call! 'unload (list m)))
+
+  ;; NCCL with one communicator. The other rank is 1, and transfers are of floats (type 7).
+  (def- communicator! ((comm int)) -> bool !ffi (cuda/one-of! "communicator" comm (list (cuda/handle "1"))))
+  (def- transfer! ((kind sym) (p int) (n int) (type int) (peer int) (comm int) (s int)) -> i64 !ffi
+    (communicator! comm)
+    (cuda/one-of! "transfer stream" s (list (main)))
+    (cuda/owned! "transfer" p (* 4 n))
+    (k/hook-chk! "transfer of floats to rank 1" (and (= type 7) (= peer 1)))
+    (cuda/call! kind (list p n peer)))
+  (def- on-start () -> i64 !ffi (cuda/call! 'start nil) (cuda/failure 'start))
+  (def- on-end () -> i64 !ffi (cuda/call! 'end nil))
+  (def- on-send ((p int) (n int) (type int) (peer int) (comm int) (s int)) -> i64 !ffi
+    (transfer! 'send p n type peer comm s)
+    (cuda/failure 'send))
+  (def- on-recv ((p int) (n int) (type int) (peer int) (comm int) (s int)) -> i64 !ffi
+    (transfer! 'recv p n type peer comm s))
+  (def- on-abort ((comm int)) -> i64 !ffi (communicator! comm) (cuda/call! 'abort nil))
+
+  ;; (hook f type ...): a C function pointer to f, whose parameters have these types and which returns a status.
+  (defmacro hook (f &rest types) (list 'ffi-callback f (named types '(a b c d e g h i j k l)) '-> 'i32))
+  (def- named ((types (list any)) (names (list any))) -> (list any)
+    (if (null types) nil (cons (list (car names) (car types)) (named (cdr types) (cdr names)))))
+
+  ;; cuMemFreeHost, which only the table state has.
+  (def free-host () -> int !ffi (hook on-free-host u64))
+
+  ;; Puts the driver into session st and into the NCCL tables. Only cuEventSynchronize is called on another thread, so
+  ;; it is not an Alien function.
+  (def install! ((st int)) -> int !ffi
+    (cuda/reset!)
+    (c/put! st "RtState"
+      (list "is_cuda" 1 "cu.loaded" 1 "cu.is_mock" 0 "cu.stream" (main)
+            "cu.cuLaunchKernel" (hook on-launch u64 u32 u32 u32 u32 u32 u32 u32 u64 u64 u64)
+            "cu.cuMemAlloc_v2" (hook on-alloc u64 u64)
+            "cu.cuMemFree_v2" (hook on-free u64)
+            "cu.cuMemsetD32Async" (hook on-fill u64 u32 u64 u64)
+            "cu.cuMemcpyDtoDAsync_v2" (hook on-copy u64 u64 u64 u64)
+            "cu.cuMemcpyDtoHAsync_v2" (hook on-read u64 u64 u64 u64)
+            "cu.cuMemcpyHtoD_v2" (hook on-write u64 u64 u64)
+            "cu.cuStreamSynchronize" (hook on-sync u64)
+            "cu.cuEventRecord" (hook on-record u64 u64)
+            "cu.cuStreamWaitEvent" (hook on-wait u64 u64 u32)
+            "cu.cuEventSynchronize" (c/address "w46_event_sync")
+            "cu.cuEventDestroy_v2" (hook on-destroy-event u64)
+            "cu.cuStreamDestroy_v2" (hook on-destroy-stream u64)
+            "cu.cuModuleUnload" (hook on-unload u64)))
+    (c/put! (c/address "g_nccl") "RtNcclApi" '("loaded" 1 "dl_handle" 0))
+    (c/put! (c/address "g_nccl_p2p") "RtNcclP2pApi"
+      (list "tried" 1 "ncclGroupStart" (hook on-start) "ncclGroupEnd" (hook on-end)
+            "ncclSend" (hook on-send u64 u64 i32 i32 u64 u64)
+            "ncclRecv" (hook on-recv u64 u64 i32 i32 u64 u64)
+            "ncclCommAbort" (hook on-abort u64)))))

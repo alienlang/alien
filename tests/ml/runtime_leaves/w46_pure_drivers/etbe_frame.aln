@@ -1,0 +1,82 @@
+;;; Call frames of the elastic embedding table's launch verbs, as rt_w7_etbe_leaves.aln lays them out: word 0 the
+;;; queue, 1 the scratch bytes, then the arguments and three words for each operand. A word has a name: a2 is integer
+;;; argument 2 of the handles, i2 of the integers, f2 of the doubles, and m2, n2 and p2 are the kind, length and
+;;; address of operand 2. The words after the operands depend on the verb and go by number.
+
+(module w46_pure_drivers.etbe_frame
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (export new-frame set-words! operand! operands! call-verb run! short! queued! idle! launch! at-words!)
+
+  (a/leaves "w7_etbe_" (run ipi))
+  ;; Runs verb number v on the first n bytes of a frame.
+  (def call-verb ((v i64) (fr int) (n i64)) -> int !ffi (run v fr n))
+
+  ;; Number and frame bytes of a verb.
+  (def- verb ((name sym)) -> (list i64)
+    (case name
+      ((init) '(2 192)) ((fwd) '(3 368)) ((bwd) '(4 1152)) ((scale) '(6 192)) ((ln-fwd) '(7 400)) ((ln-bwd) '(8 432))
+      ((pack) '(14 472)) ((unpack) '(15 472)) (else (error (cat "no verb " (str name))))))
+
+  ;; Number of the word with this name.
+  (def- index ((w any)) -> i64
+    (if (fixnump w) w
+      (let* ((nm (str w)) (i (string-to-number (sub nm 1 (len nm)))))
+        (case (byte nm 0)
+          ((97) (fx+ 2 i)) ((105) (fx+ 11 i)) ((102) (fx+ 18 i)) ((109) (fx+ 21 (fx* 3 i))) ((110) (fx+ 22 (fx* 3 i)))
+          ((112) (fx+ 23 (fx* 3 i))) (else (error (cat "no word " nm)))))))
+
+  ;; First word of the description of a CUDA tensor.
+  (def- kind ((type sym)) -> i64
+    (fx+ 3 (fx* 256 (case type ((f32) 0) ((i32) 2) ((i64) 4) ((bf16) 8) (else (error (cat "no type " (str type))))))))
+
+  ;; Stores the values after each word of ws. A double goes in with its bits.
+  (def set-words! ((fr int) (ws (list any))) -> int !ffi
+    (if (null ws) fr
+      (let ((v (nth 1 ws)))
+        (a/word! fr (index (car ws)) (cond ((f64p v) (f64->bits v)) ((symbolp v) (kind v)) (t v)))
+        (set-words! fr (cdr (cdr ws))))))
+
+  ;; Operand i: a type, a length and an address.
+  (def operand! ((fr int) (i i64) (type sym) (n int) (p int)) -> int !ffi
+    (let ((at (fx+ 21 (fx* 3 i)))) (set-words! fr (list at type (fx+ at 1) n (fx+ at 2) p))))
+  ;; Operands from 0 on, each as (type length address), with base added to the address.
+  (def operands! ((fr int) (base int) (rows (list (list any)))) -> int !ffi (put-operands! fr base rows 0))
+  (def- put-operands! ((fr int) (base int) (rows (list (list any))) (i i64)) -> int !ffi
+    (if (null rows) fr
+      (let ((r (car rows)))
+        (operand! fr i (car r) (nth 1 r) (+ base (nth 2 r)))
+        (put-operands! fr base (cdr rows) (fx+ i 1)))))
+  ;; A cleared frame of the largest size with these operands.
+  (def new-frame ((base int) (rows (list (list any)))) -> int !ffi (operands! (k/zbuf 1152) base rows))
+
+  ;; Stores ws and runs a verb, which must return code.
+  (def run! ((fr int) (name sym) (code i64) (ws (list any))) -> bool !ffi
+    (let ((v (verb name)))
+      (a/same! (cat (str name) " after " (str ws)) (run (car v) (set-words! fr ws) (nth 1 v)) code)))
+  ;; A frame one byte short is refused.
+  (def short! ((fr int) (name sym)) -> bool !ffi
+    (let ((v (verb name))) (a/same! (cat "short frame of " (str name)) (run (car v) fr (fx- (nth 1 v) 1)) -1)))
+
+  ;; The queue: fills, launches, words that are scratch offsets, first word of the fills and of the launches, and the
+  ;; scratch bytes.
+  (def queued! ((fr int) (fills i64) (steps i64) (offsets i64) (fill-at i64) (step-at i64) (scratch i64)) -> bool !ffi
+    (a/same! "queue"
+             (append (k/listing (lambda ((i i64)) -> any (ffi-read-u8 fr i)) 4) (list (k/w32 fr 1) (a/word fr 1)))
+             (list fills steps offsets fill-at step-at scratch)))
+  ;; Nothing is queued.
+  (def idle! ((fr int)) -> bool !ffi (a/same! "empty queue" (a/words fr 0 2) '(0 0)))
+  ;; The words from w on are want.
+  (def at-words! ((fr int) (w i64) (want (list int))) -> bool !ffi
+    (a/same! (cat "words from " (str w)) (a/words fr w (len want)) want))
+
+  ;; The launch at word w: kernel, block size, grid, and the words of its parameters, one byte each and then zeros.
+  (def launch! ((fr int) (w i64) (fn i64) (block i64) (grid (list int)) (params (list any))) -> bool !ffi
+    (a/same! (cat "launch at " (str w))
+             (append (k/listing (lambda ((i i64)) -> any (k/w32 fr (fx+ (fx* 2 w) i))) 4) (list (a/word fr (fx+ w 2)))
+                     (k/listing (lambda ((i i64)) -> any (named-byte fr (fx+ w 3) i)) 16))
+             (append (list fn block) grid
+                     (k/listing (lambda ((i i64)) -> any (if (fx< i (len params)) (index (nth i params)) 0)) 16))))
+  ;; Byte i of the two words from w on, each word from its top byte down.
+  (def- named-byte ((fr int) (w i64) (i i64)) -> i64 !ffi
+    (ffi-read-u8 fr (fx+ (fx* 8 w) (fx+ (fx- i (fxmod i 8)) (fx- 7 (fxmod i 8)))))))

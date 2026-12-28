@@ -1,0 +1,73 @@
+;;; Planner leaves: the largest elements of a row, batched copies, scratch of a fused product, and the sequence model's
+;;; backward pass.
+
+(module w46_pure_drivers.planops_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (export check-planner)
+
+  (a/leaves "w7_po_" (topk-row biibbb) (rwad-multi-build-blk bipib) (bcopy-step biibb) (plan-lt-gemm biiiiib)
+            (hstu-bwd-plan bib))
+
+  ;; A NaN is the largest element, then infinity. Equal elements and zeros of either sign keep their order.
+  (def- check-top () -> bool !ffi
+    (let ((row (k/f32s (list -0.0 1.5 (k/nan) 0.0 1.5 (f64- 0.0 (k/inf)) (k/inf) -1.0))) (idx (k/buf 40)))
+      (a/same! "top 5 of a row" (topk-row row 8 5 (k/buf 64) (k/buf 20) idx) 0)
+      (a/same! "their places" (a/words idx 0 5) '(2 6 1 4 0))))
+
+  ;; Steps through three copies to the end. Word 3 of st says what a step did: 0 nothing, 1 one large copy, 2 a batch
+  ;; of the two small ones, whose table must be zero past its rows. Returns the bytes of each large copy and the word
+  ;; batch, in order.
+  (def- steps ((copies int) (table int) (st int)) -> (list any) !ffi
+    (a/same! "copy step" (bcopy-step copies 3 1 table st) 0)
+    (case (a/small st 3)
+      ((0) nil)
+      ((1) (let ((n (a/word st 6))) (cons n (steps copies table st))))
+      (else (a/same! "batch" (a/words st 3 3) '(2 2 1))
+            (k/chk! "rest of the table is zero" (k/filled? table 0 48 3072))
+            (cons 'batch (steps copies table st)))))
+
+  ;; Counts that no list can have are refused. Copies of 64 bytes go together in one batch around a copy of 2 MiB, and
+  ;; one of no bytes is dropped.
+  (def- check-copies ((device int)) -> bool !ffi
+    (let* ((some (k/zbuf 128)) (table (k/dirty 3072 170))
+           (copies (lambda ((n0 i64) (n1 i64) (n2 i64)) -> int
+                     (k/i64s (list (+ device 4096) (+ device 8192) n0 (+ device 12288) (+ device 16384) n1
+                                   (+ device 20480) (+ device 24576) n2)))))
+      (a/same! "a table with 2^63 - 1 rows" (rwad-multi-build-blk some (k/imax) 0 0 (k/zbuf 8)) 0)
+      (a/same! "2^63 - 1 copies" (bcopy-step some (k/imax) 1 (k/buf 3072) (k/zbuf 56)) -1)
+      (a/same! "small copies around a large one" (steps (copies 64 2097152 64) table (k/zbuf 56)) '(2097152 batch))
+      (a/same! "a small copy, none and a large one" (steps (copies 64 0 2097152) table (k/zbuf 56)) '(2097152 64))))
+
+  ;; Classic scratch of a product with a bias, for 131072 columns of F16: 64 GiB is the most there may be. One more
+  ;; row, and the plan has no size but the flag 32.
+  (def- check-scratch ((device int)) -> bool !ffi
+    (let ((slots (k/zbuf 240)))
+      (k/each (r (list (list 0 131073 (+ device 1)) (list 6 131072 (+ device 2)) (list 12 131072 (+ device 3))))
+        (k/times (i 0 6) (a/word! slots (+ (car r) i) (nth i (list 3 7 (nth 1 r) 0 0 (nth 2 r))))))
+      (k/each (r '((131071 68719476736 0) (131072 0 32) (131073 0 32)))
+        (let ((out (k/zbuf 40)))
+          (a/same! (cat "product with " (str (car r)) " rows")
+                   (list (plan-lt-gemm slots 4 7 (car r) 131072 1 out) (a/word out 3) (u64-and (a/word out 2) 32))
+                   (cons 0 (cdr r)))))))
+
+  ;; The longest sequence must be from 0 to 2^30 - 1, and one of more than 2048 has no table of position biases.
+  (def- check-sequence () -> bool !ffi
+    (let ((geometry (k/zbuf 64)))
+      (k/w32! geometry 5 1024)
+      (k/w32! geometry 8 1)
+      (a/word! geometry 6 32)
+      (a/word! geometry 7 64)
+      (k/each (n (list (a/bit 61) -1 (a/bit 30)))
+        (a/same! (cat "sequence of " (str n)) (hstu-bwd-plan geometry n (k/zbuf 32)) -1))
+      (k/each (r '((2048 1 17408) (2049 0 1024)))
+        (let ((out (k/zbuf 32)))
+          (a/same! (cat "sequence of " (str (car r))) (cons (hstu-bwd-plan geometry (car r) out) (a/words out 2 2))
+                   (cons 0 (cdr r)))))))
+
+  ;; The whole planner, with device memory at device.
+  (def check-planner ((device int)) -> bool !ffi
+    (k/scope (check-top))
+    (k/scope (check-copies device))
+    (k/scope (check-scratch device))
+    (k/scope (check-sequence))))

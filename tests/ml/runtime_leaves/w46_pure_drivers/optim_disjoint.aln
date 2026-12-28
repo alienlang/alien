@@ -1,0 +1,114 @@
+;;; Whether the buffers of a training step overlap: the radix sort of w7_opt_train_disjoint against a comparison of all
+;;; pairs. A record of 224 bytes has six handles, six offsets and six addresses, then the length, kind of gradient and
+;;; row length. Tensors 1 (the gradient) and 5 (row flags) are only read.
+
+(module w46_pure_drivers.optim_disjoint
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (export check-disjoint)
+
+  (a/leaves "w7_opt_" (train-state-disjoint biii) (train-disjoint biiib))
+
+  ;; One buffer: its first address, the address after it, and whether the step writes it.
+  (struct Span (lo int) (hi int) (written bool))
+
+  ;; Bytes of tensor i of the record at r. Rows have one flag bit each, in words of 32. A row length of 0 has no size.
+  (def- bytes-of-tensor ((r int) (i i64)) -> int !ffi
+    (let ((n (a/word r 24)) (row (a/word r 26)))
+      (cond
+        ((not (fx= i 5)) (u64* n (width r i)))
+        ((= row 0) -1)
+        (t (* 4 (u64-shr (u64+ (/ n row) 31) 5))))))
+  (def- width ((r int) (i i64)) -> i64 !ffi (if (or (fx= i 4) (and (fx= i 1) (= (a/word r 25) 1))) 2 4))
+
+  ;; Adds the buffers of the record at r, from tensor i on, to acc. A buffer without a size or past the address space
+  ;; gives nil in front.
+  (def- record-spans ((r int) (i i64) (acc (list any))) -> (list any) !ffi
+    (if (fx= i 6) acc
+      (let* ((there (not (= (a/word r i) 0))) (n (if there (bytes-of-tensor r i) 0))
+             (lo (u64+ (a/word r (fx+ 12 i)) (u64* (a/word r (fx+ 6 i)) (width r i)))) (hi (u64+ lo (if (< n 0) 0 n))))
+        (cond
+          ((= n 0) (record-spans r (fx+ i 1) acc))
+          ((or (< n 0) (< hi lo)) (cons nil acc))
+          (t (record-spans r (fx+ i 1) (cons (make-span lo hi (not (or (fx= i 1) (fx= i 5)))) acc)))))))
+  (def- all-spans ((recs int) (n i64) (acc (list any))) -> (list any) !ffi
+    (if (fx= n 0) acc (all-spans (+ recs 224) (fx- n 1) (record-spans recs 0 acc))))
+
+  ;; Whether a and b overlap and at least one of them is written.
+  (def- clash? ((x Span) (y Span)) -> bool
+    (and (or (span-written x) (span-written y)) (< (span-lo x) (span-hi y)) (< (span-lo y) (span-hi x))))
+  (def- clashes? ((x Span) (more (list any))) -> bool
+    (and (pairp more) (or (clash? x (car more)) (clashes? x (cdr more)))))
+  (def- apart? ((spans (list any))) -> bool
+    (or (null spans) (and (not (clashes? (car spans) (cdr spans))) (apart? (cdr spans)))))
+
+  ;; The reference: 1 when n records and the state from lo to hi, which no written buffer may touch, are apart.
+  (def- reference ((recs int) (n i64) (lo int) (hi int)) -> i64 !ffi
+    (let ((spans (all-spans recs n nil)))
+      (if (and (not (< hi lo)) (not (member nil spans)) (apart? spans)
+               (not (and (< lo hi) (clashes? (make-span lo hi nil) spans))))
+        1 0)))
+
+  ;; The leaf's answer with exactly the scratch it asks for.
+  (def- sorted ((recs int) (n i64) (lo int) (hi int)) -> int !ffi
+    (k/scope (train-disjoint recs n lo hi (k/buf (fx+ (fx* 288 n) 1024)))))
+
+  ;; Stores the length, kind and row length of the record at r.
+  (def- shape! ((r int) (n int) (kind i64) (row i64)) -> i64 !ffi
+    (a/word! r 24 n)
+    (a/word! r 25 kind)
+    (a/word! r 26 row)
+    (ffi-write-u8 r 216 1)
+    0)
+
+  ;; Random records near high. Every eighth case packs the buffers so close that they often touch.
+  (def- random-record! ((r int) (x i64) (close bool) (high int)) -> any !ffi
+    (let* ((n (fx+ (a/below! 4) 1)) (kind (a/below! 3)) (row (fx+ (a/below! 3) 1)))
+      (shape! r n kind row)
+      (k/times (i 0 6)
+        (if (and (fx>= i 4) (fx= (a/below! 2) 1)) nil
+          (let* ((near (if close (fx* 8 (a/below! 32))
+                         (let ((far (u64-and (a/next!) (a/hx "ffffffff0000")))) (u64-xor far (fx* 16 (a/below! 128))))))
+                 (p (u64-or high near)))
+            (a/word! r i (fx+ (fx* 6 x) (fx+ i 1)))
+            (a/word! r (fx+ 12 i) (if (> p (- (k/u64max) 4096)) (- p 4096) p))
+            (a/word! r (fx+ 6 i) (a/below! 4)))))))
+
+  ;; Case c: 1 to 8 records at the middle, the top or the bottom of the address space. Every other one has a state.
+  (def- check-case ((c i64)) -> bool !ffi
+    (let* ((n (fx+ (a/below! 8) 1)) (recs (k/zbuf (fx* 224 n)))
+           (high (case (fxand c 3) ((0) (a/bit 63)) ((1) (a/hx "fffe000000000000")) (else 0))))
+      (k/times (x 0 n) (random-record! (+ recs (fx* 224 x)) x (fx= (fxand c 7) 0) high))
+      (let* ((state (fx= (fxand c 1) 1)) (lo (if state (u64-or high (fx* 8 (a/below! 64))) 0))
+             (hi (if state (+ lo 32) 0)))
+        (a/same! (cat "overlap case " (str c)) (sorted recs n lo hi) (reference recs n lo hi)))))
+
+  ;; n records of 16 elements in falling order, all apart, and then with one gradient that reaches into another tensor.
+  (def- check-many ((n i64)) -> bool !ffi
+    (let ((recs (k/zbuf (fx* 224 n))))
+      (k/times (x 0 n)
+        (let ((r (+ recs (fx* 224 x))) (base (if (fx= (fxand x 1) 1) (a/bit 63) (a/hx "100000000000"))))
+          (shape! r 16 2 4)
+          (k/times (i 0 6)
+            (a/word! r i (fx+ (fx* 6 x) (fx+ i 1)))
+            (a/word! r (fx+ 12 i) (+ base (fx* 128 (fx+ (fx* 6 (fx- (fx- n 1) x)) i)))))))
+      (a/same! "many records apart" (list (sorted recs n 0 0) (reference recs n 0 0)) '(1 1))
+      (a/word! recs 41 (+ (a/word recs 12) 60))
+      (a/same! "many records, two of which touch" (list (sorted recs n 0 0) (reference recs n 0 0)) '(0 0))))
+
+  ;; Lengths that wrap or are negative count as overlaps.
+  (def- check-lengths () -> bool !ffi
+    (let ((r (k/zbuf 224)) (top (* 5 (a/bit 60))))
+      (a/word! r 0 1)
+      (a/word! r 12 (a/bit 60))
+      (shape! r (* 3 (a/bit 60)) 0 0)
+      (a/same! "a length that wraps" (list (train-state-disjoint r 1 top (+ top 32)) (sorted r 1 top (+ top 32)))
+               '(0 0))
+      (a/word! r 24 -4)
+      (a/same! "a negative length" (list (train-state-disjoint r 1 4096 4128) (sorted r 1 4096 4128)) '(0 0))))
+
+  ;; cases random cases, and a large one of n records.
+  (def check-disjoint ((cases i64) (n i64)) -> bool !ffi
+    (k/scope (check-lengths))
+    (k/times (c 0 cases) (k/scope (check-case c)))
+    (k/scope (check-many n))))

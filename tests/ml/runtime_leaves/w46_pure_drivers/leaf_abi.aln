@@ -1,0 +1,91 @@
+;;; Calls of the freestanding leaves and checks of what they store. Words are read unsigned, so a device address may
+;;; have any top byte.
+
+(module w46_pure_drivers.leaf_abi
+  (import w18_pure_drivers.driver_kit :as k)
+  (export leaves hostile hx bit tag word words small word! same! next! below!)
+
+  (extern-c c-next "w46_next" () -> u64)
+
+  ;; Next word of the generator in fuzz_state.als, and the same modulo n.
+  (def next! () -> int !ffi (c-next))
+  (def below! ((n i64)) -> i64 !ffi (mod (c-next) n))
+
+  ;; (hx "a000"): the number with these hexadecimal digits.
+  (defmacro hx (digits) (hex-value digits 0 0))
+  (def- hex-value ((s str) (i i64) (acc int)) -> int
+    (if (fx>= i (len s)) acc
+      (let ((c (byte s i))) (hex-value s (fx+ i 1) (+ (* 16 acc) (fx- c (if (fx< c 58) 48 87)))))))
+
+  ;; 2^n.
+  (def bit ((n i64)) -> int (u64-shl 1 n))
+  ;; The top byte that AArch64 and Android put on pointers.
+  (def tag () -> int (hx "b400000000000000"))
+
+  ;; 64-bit word i of p, and n of them from word i on.
+  (def word ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* 8 i)))
+  (def words ((p int) (i i64) (n i64)) -> (list int) !ffi (k/listing (lambda ((j i64)) -> any (word p (fx+ i j))) n))
+  ;; Word i of p, which must be a small number.
+  (def small ((p int) (i i64)) -> i64 !ffi
+    (let ((v (word p i))) (if (fixnump v) v (error (cat "word " (str i) " is " (str v))))))
+  ;; Stores v, which may be negative or above 2^63, in word i of p.
+  (def word! ((p int) (i i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 p (fx* 8 i) (u64 v)) 0))
+
+  ;; Counts one check that got equals want, and stops the driver when it does not.
+  (def same! ((what str) (got any) (want any)) -> bool !ffi
+    (if (equal got want) (k/chk! what t) (k/chk! (cat what " gave " (str got) ", want " (str want)) nil)))
+
+  ;; (leaves "prefix_" (name sig) ...): declares each leaf prefix_name as a function name, or with a third element as a
+  ;; function of that name. In sig, i is an integer, p an address and b a block of driver_kit.aln, which the leaf gets
+  ;; as address and size.
+  (defmacro leaves (prefix &rest rows) (cons 'progn (declarations prefix rows)))
+  (def- declarations ((prefix str) (rows (list any))) -> (list any)
+    (if (null rows) nil
+      (let* ((leaf (car (car rows))) (sig (str (nth 1 (car rows)))) (nm (or (nth 2 (car rows)) leaf))
+             (c (joined "c-" nm)))
+        (cons (list 'extern-c c (cat prefix (underscored (str leaf) 0)) (c-params sig 0) '-> 'i64)
+              (cons (list 'def nm (params sig 0) '-> 'int '!ffi (cons c (args sig 0)))
+                    (declarations prefix (cdr rows)))))))
+  (def- joined ((a str) (b any)) -> sym (string-to-symbol (cat a (str b))))
+  (def- underscored ((s str) (i i64)) -> str
+    (if (fx>= i (len s)) "" (cat (if (fx= (byte s i) 45) "_" (sub s i (fx+ i 1))) (underscored s (fx+ i 1)))))
+  (def- c-params ((sig str) (i i64)) -> (list any)
+    (if (fx>= i (len sig)) nil
+      (let ((p (joined "p" i)) (more (c-params sig (fx+ i 1))))
+        (case (byte sig i)
+          ((105) (cons (list p 'i64) more))
+          ((112) (cons (list p 'c-ptr) more))
+          (else (cons (list p 'c-ptr) (cons (list (joined "n" i) 'i64) more)))))))
+  (def- params ((sig str) (i i64)) -> (list any)
+    (if (fx>= i (len sig)) nil (cons (list (joined "p" i) 'int) (params sig (fx+ i 1)))))
+  (def- args ((sig str) (i i64)) -> (list any)
+    (if (fx>= i (len sig)) nil
+      (let ((p (joined "p" i)) (more (args sig (fx+ i 1))))
+        (case (byte sig i)
+          ((105) (cons (list 'u64->i64 p) more))
+          ((112) (cons p more))
+          (else (cons p (cons (list 'k/size p) more)))))))
+
+  ;; (hostile name (buffers) (integers) "prefix_" (leaf argument ...) ...): a function name that calls every leaf in
+  ;; turn and ignores what it returns. It takes an address and a length for each buffer, then the integers.
+  (defmacro hostile (name buffers integers prefix &rest rows)
+    `(progn
+       (leaves ,prefix ,@(row-sigs buffers rows))
+       (def ,name ,(typed (with-lengths buffers buffers integers)) -> bool !ffi ,@(calls buffers rows) t)))
+  (def- typed ((xs (list any))) -> (list any) (if (null xs) nil (cons (list (car xs) 'int) (typed (cdr xs)))))
+  (def- row-sigs ((buffers (list any)) (rows (list any))) -> (list any)
+    (if (null rows) nil
+      (let ((leaf (car (car rows))))
+        (cons (list leaf (sig-of buffers (cdr (car rows))) (joined "any-" leaf)) (row-sigs buffers (cdr rows))))))
+  (def- sig-of ((buffers (list any)) (xs (list any))) -> str
+    (if (null xs) "" (cat (if (member (car xs) buffers) "pi" "i") (sig-of buffers (cdr xs)))))
+  (def- calls ((buffers (list any)) (rows (list any))) -> (list any)
+    (if (null rows) nil
+      (cons (cons (joined "any-" (car (car rows))) (with-lengths buffers (cdr (car rows)) nil))
+            (calls buffers (cdr rows)))))
+  ;; xs with the length n-B after each buffer B, and then more.
+  (def- with-lengths ((buffers (list any)) (xs (list any)) (more (list any))) -> (list any)
+    (cond
+      ((null xs) more)
+      ((member (car xs) buffers) (cons (car xs) (cons (joined "n-" (car xs)) (with-lengths buffers (cdr xs) more))))
+      (t (cons (car xs) (with-lengths buffers (cdr xs) more))))))
