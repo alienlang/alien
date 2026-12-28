@@ -1,0 +1,53 @@
+;;; tests/media/w5_camera/cases_b_mods/oracles_resize.aln -- Scalar bilinear and area resize oracles.
+
+(module w5_camera.cases_b_mods.oracles_resize
+  (import media_geom :as mg)
+  (export check-resize-oracle)
+
+  ;; Independent scalar bilinear pixel oracle for channel c at (dx, dy) in dw x dh from sw x sh packed src.
+  (def- ref-bilin-c ((src u8-vec) (sw i64) (sh i64) (dw i64) (dh i64) (ch i64) (dx i64) (dy i64) (c i64)) -> i64
+    (let* ((x0 (mg/bilinear-x0 dx sw dw)) (x1 (mg/bilinear-x1 dx sw dw))
+           (wx0 (mg/bilinear-w0 dx sw dw)) (wx1 (mg/bilinear-w1 dx sw dw))
+           (y0 (mg/bilinear-x0 dy sh dh)) (y1 (mg/bilinear-x1 dy sh dh))
+           (wy0 (mg/bilinear-w0 dy sh dh)) (wy1 (mg/bilinear-w1 dy sh dh))
+           (h0 (mg/bilinear-h-q8 wx0 (u8-vec-ref src (fx+ (fx* (fx+ (fx* y0 sw) x0) ch) c))
+                                 wx1 (u8-vec-ref src (fx+ (fx* (fx+ (fx* y0 sw) x1) ch) c))))
+           (h1 (mg/bilinear-h-q8 wx0 (u8-vec-ref src (fx+ (fx* (fx+ (fx* y1 sw) x0) ch) c))
+                                 wx1 (u8-vec-ref src (fx+ (fx* (fx+ (fx* y1 sw) x1) ch) c)))))
+      (mg/bilinear-v-u8 wy0 h0 wy1 h1)))
+
+  ;; Independent scalar horizontal area sum for source row sy, output x, channel c.
+  (def- ref-area-h-sum ((src u8-vec) (sw i64) (dw i64) (ch i64) (sy i64) (dx i64) (c i64) (ix i64) (ex i64) (acc i64)) -> i64
+    (if (fx> ix ex)
+      acc
+      (let ((ov (mg/area-overlap dx ix sw dw))
+            (v (u8-vec-ref src (fx+ (fx* (fx+ (fx* sy sw) ix) ch) c))))
+        (ref-area-h-sum src sw dw ch sy dx c (fx+ ix 1) ex (fx+ acc (fx* ov v))))))
+
+  ;; Independent scalar area pixel oracle for channel c at (dx, dy).
+  (def- ref-area-v-sum ((src u8-vec) (sw i64) (sh i64) (dw i64) (dh i64) (ch i64) (dx i64) (dy i64)
+                        (c i64) (iy i64) (ey i64) (acc i64)) -> i64
+    (if (fx> iy ey)
+      (mg/area-v-u8 acc sh)
+      (let* ((ov (mg/area-overlap dy iy sh dh))
+             (xs (mg/area-tap-start dx sw dw))
+             (xe (mg/area-tap-end dx sw dw))
+             (hq (mg/area-h-q8 (ref-area-h-sum src sw dw ch iy dx c xs xe 0) sw)))
+        (ref-area-v-sum src sw sh dw dh ch dx dy c (fx+ iy 1) ey (fx+ acc (fx* ov hq))))))
+
+  ;; Checks every byte of resized packed frame out against independent scalar oracle (is-area selects Area vs Bilinear).
+  (def check-resize-oracle ((src u8-vec) (sw i64) (sh i64) (out u8-vec) (dw i64) (dh i64)
+                             (ch i64) (is-area bool) (dy i64) (dx i64) (c i64)) -> bool
+    (cond
+      ((fx>= dy dh) t)
+      ((fx>= dx dw) (check-resize-oracle src sw sh out dw dh ch is-area (fx+ dy 1) 0 0))
+      ((fx>= c ch) (check-resize-oracle src sw sh out dw dh ch is-area dy (fx+ dx 1) 0))
+      (t (let* ((got (u8-vec-ref out (fx+ (fx* (fx+ (fx* dy dw) dx) ch) c)))
+                (want (if is-area
+                        (ref-area-v-sum src sw sh dw dh ch dx dy c
+                                        (mg/area-tap-start dy sh dh) (mg/area-tap-end dy sh dh) 0)
+                        (ref-bilin-c src sw sh dw dh ch dx dy c))))
+           (if (fx= got want)
+             (check-resize-oracle src sw sh out dw dh ch is-area dy dx (fx+ c 1))
+             nil)))))
+)

@@ -1,0 +1,72 @@
+;;; tests/media/exif/preview_mods/geometry_and_budgets_budgets.aln -- EXIF preview entropy and trailing DHT work budget checks.
+
+(module exif.preview_mods.geometry_and_budgets_budgets
+  (export preview-entropy-budget? preview-tail-dht-budget? preview-tail-work-boundary?)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_thumb :as jt)
+  (import media_tile :as mt)
+  (import exif.fixtures :only (rep-str unhex mk-jpeg-seg mk-exif-app1 mk-solid-jpeg))
+  (import exif.preview_mods.fixtures :only (preview-tiff replace-at expects-primary? expects-preview? solid-color-scans solid-color-scan test-ok))
+
+  ;; Builds consecutive byte-dense DHT segments with valid, repeated single-symbol tables.
+  (def- trailing-dht ((count i64) (segments i64)) -> str
+    (let* ((table (unhex "000100000000000000000000000000000000"))
+           (seg (mk-jpeg-seg 196 (rep-str table count (strbuf-new (fx* 18 count))))))
+      (rep-str seg segments (strbuf-new (fx* segments (len seg))))))
+
+  ;; Builds a fully decodable 12 MP JPEG with 4.5 MB of ordinary interleaved entropy.
+  (def- dense-entropy-jpeg ((app str)) -> str
+    (let* ((sos (mk-jpeg-seg 218 (unhex "03010002000300003f00")))
+           (hdr (solid-color-scans 4000 3000 3 app sos))
+           (dht (string-find hdr (unhex "ffc4001410") (fx+ 2 (len app))))
+           ;; Each block has DC category zero and 21 copies of AC code 00 with amplitude bit 1.
+           (hdr (replace-at hdr dht (unhex "ffc40014100001000000000000000000000000000021")))
+           (bits (rep-str (unhex "1249249249249249") 562500 (strbuf-new 4500000))))
+      (cat (sub hdr 0 (fx- (len hdr) 2)) bits (unhex "ffd9"))))
+
+  ;; Actual entropy bytes only cost a byte walk in the reserve.
+  (def preview-entropy-budget? ((lim mt/TileLimits)) -> bool
+    (let* ((preview (solid-color-scans 160 120 3 "" (solid-color-scan 160 120 1 3)))
+           (data (dense-entropy-jpeg (mk-exif-app1 (preview-tiff preview t 1 1)))))
+      (and (fx> (len data) 4000000)
+           (res/ok-p (mt/media-decode-thumbnail-meta data 120 90 nil lim))
+           (expects-preview? data preview 120 90 nil lim))))
+
+  ;; A scaled primary with trailing DHTs or many empty segments still fits 60M work. With a large trailer we cannot
+  ;; guarantee that preview verification and that original decode share the budget.
+  (def preview-tail-dht-budget? () -> bool
+    (let* ((preview (mk-solid-jpeg 160 120 "" ""))
+           (app (mk-exif-app1 (preview-tiff preview t 1 1)))
+           (quiet (mk-solid-jpeg 4000 3000 app ""))
+           (light (mk-solid-jpeg 4000 3000 app (trailing-dht 8 10)))
+           (heavy (mk-solid-jpeg 4000 3000 app (trailing-dht 1800 10)))
+           ;; Empty segments cost little to read, but each one is dispatched.
+           (many (mk-solid-jpeg 4000 3000 app (rep-str (unhex "fffe0002") 160000 (strbuf-new 640000))))
+           (lim (mt/make-tilelimits 1048576 4096 4096 65536 65536 6291456 60000000 nil))
+           (wide (mt/make-tilelimits 1048576 4096 4096 65536 65536 6291456 200000000 nil))
+           (ilim (img/image-limits-i64 4096 4096 67108864 6291456))
+           (normal (jt/jpeg-decode-scaled-work quiet 8 ilim 60000000))
+           (tables (jt/jpeg-decode-scaled-work heavy 8 ilim 60000000)))
+      (and (res/ok-p normal) (res/ok-p tables)
+           (fx>= (fx- (cdr (test-ok normal)) (cdr (test-ok tables))) 42048000)
+           (expects-preview? quiet preview 120 90 nil lim)
+           (expects-preview? light preview 120 90 nil lim)
+           (expects-primary? heavy 120 90 nil t lim)
+           (res/ok-p (mt/media-decode-thumbnail-meta many 120 90 nil lim))
+           (expects-primary? many 120 90 nil t lim)
+           (expects-preview? many preview 120 90 nil wide)
+           (expects-preview? heavy preview 120 90 nil wide))))
+
+  ;; The byte walk fits at both limits, so the parsed table charge decides preview selection.
+  (def preview-tail-work-boundary? () -> bool
+    (let* ((preview (mk-solid-jpeg 160 120 "" ""))
+           (app (mk-exif-app1 (preview-tiff preview t 1 1)))
+           (tail (trailing-dht 1800 30))
+           (data (mk-solid-jpeg 4000 3000 app tail))
+           (low (mt/make-tilelimits 2097152 4096 4096 65536 65536 6291456 164000000 nil))
+           (high (mt/make-tilelimits 2097152 4096 4096 65536 65536 6291456 165000000 nil)))
+      (and (fx= (len tail) 972120)
+           (res/ok-p (mt/media-decode-thumbnail-meta data 120 90 nil low))
+           (expects-primary? data 120 90 nil t low)
+           (expects-preview? data preview 120 90 nil high)))))

@@ -1,0 +1,42 @@
+;;; tests/media/webp_vp8_enc/primitives_mods/geom_transform_guards_entry.aln -- Encoder entry guard checks for webp_vp8_enc_test.aln.
+
+(module webp_vp8_enc.primitives_mods.geom_transform_guards_entry
+  (export test-vp8-enc-entry-guards)
+  (import webp_vp8_enc_bool :as be)
+  (import webp_vp8_enc :as enc)
+  (import webp_vp8_enc.images :only (chk))
+
+  ;; Verifies forged/short inputs to vp8-enc-ftransform-4x4 and vp8-bool-enc-* fail closed without OOB or hangs.
+  (def test-vp8-enc-entry-guards () -> i64
+    (let* ((ft-short (enc/vp8-enc-ftransform-4x4 (i64-vec-make 4 0)))
+           (f-ft (chk (and (fx= (i64-vec-len ft-short) 16) (fx= (i64-vec-ref ft-short 0) 0))))
+           ((sh0 !u8-vec) (u8-vec-make 4 0))
+           (f-sh-rd (chk (and (fx= (be/vp8-bool-enc-len sh0) 0)
+                              (fx= (be/vp8-bool-enc-err sh0) 2)
+                              (fx= (be/vp8-bool-enc-range sh0) 0)
+                              (fx= (be/vp8-bool-enc-bottom sh0) 0)
+                              (fx= (be/vp8-bool-enc-bit-count sh0) 0)
+                              (fx= (be/vp8-bool-enc-rem-budget sh0) 0))))
+           ((sh1 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-set-rem-budget! sh0 10) 300 1))
+           (f-sh-str (chk (equal (be/vp8-bool-enc-to-str sh1) "")))
+           ((w0 !u8-vec) (be/vp8-bool-enc-init 16 64 64))
+           ((w1 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! w0 300 1) -5 0))
+           ((w2 !u8-vec) (be/vp8-bool-enc-flush! (be/vp8-bool-enc-uint! w1 5 200)))
+           (f-clamped (chk (and (fx= (be/vp8-bool-enc-err w2) 0) (fx> (be/vp8-bool-enc-len w2) 0))))
+           ((dst0 !u8-vec) (u8-vec-make 2 0))
+           ((dst1 !u8-vec) (be/vp8-bool-enc-copy-to! dst0 -1 w2))
+           ((dst2 !u8-vec) (be/vp8-bool-enc-copy-to! dst1 1 w2))
+           (f-copy (chk (and (fx= (u8-vec-len dst2) 2) (fx= (u8-vec-ref dst2 0) 0))))
+           ((forged !u8-vec) (u8-vec-make 32 0))
+           ((forged1 !u8-vec) (be/vp8-bool-enc-bit! forged 128 1))
+           ((forged0 !u8-vec) (be/vp8-bool-enc-bit! (u8-vec-make 32 0) 128 0))
+           (f-forged (chk (and (fx= (be/vp8-bool-enc-err forged1) 2) (fx= (be/vp8-bool-enc-err forged0) 2))))
+           ;; Verify out-of-range prob=256 and prob=-1 clamp safely without hang or budget flood, and 0/1-shift fast paths preserve exact state.
+           ((wp1 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-init 16 16 4) 256 1))
+           ((wp2 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-init 16 16 4) -1 0))
+           ((wf0 !u8-vec) (be/vp8-bool-enc-bit! (be/vp8-bool-enc-bit! (be/vp8-bool-enc-init 32 1024 1024) 127 1) 128 0))
+           ((wf1 !u8-vec) (be/vp8-bool-enc-flush! (be/vp8-bool-enc-bit! wf0 200 1)))
+           (f-fast (chk (and (fx= (be/vp8-bool-enc-err wp1) 0) (fx<= (be/vp8-bool-enc-len wp1) 1)
+                             (fx= (be/vp8-bool-enc-err wp2) 0) (fx<= (be/vp8-bool-enc-len wp2) 1)
+                             (fx= (be/vp8-bool-enc-err wf1) 0) (fx> (be/vp8-bool-enc-len wf1) 0)))))
+      (fx+ (fx+ f-ft f-sh-rd) (fx+ (fx+ f-sh-str f-clamped) (fx+ f-copy (fx+ f-forged f-fast)))))))

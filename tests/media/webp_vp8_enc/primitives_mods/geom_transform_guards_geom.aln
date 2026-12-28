@@ -1,0 +1,58 @@
+;;; tests/media/webp_vp8_enc/primitives_mods/geom_transform_guards_geom.aln -- Geometry predicate checks for webp_vp8_enc_test.aln.
+
+(module webp_vp8_enc.primitives_mods.geom_transform_guards_geom
+  (export test-geom)
+  (import webp_vp8_enc_geom :as eg)
+  (import webp_vp8_enc.images :only (chk))
+
+  ;; Checks strict monotonicity of vp8-enc-quality-to-qindex across q = 0..100.
+  (def- check-q-mono ((q i64)) -> i64
+    (if (fx>= q 100)
+      0
+      (let ((q0 (eg/vp8-enc-quality-to-qindex q))
+            (q1 (eg/vp8-enc-quality-to-qindex (fx+ q 1))))
+        (fx+ (chk (and (fx>= q0 0) (fx<= q0 127) (fx>= q1 0) (fx<= q1 127) (fx>= q0 q1)))
+             (check-q-mono (fx+ q 1))))))
+
+  ;; Checks bool-step-range invariant 1 <= r1 <= rng - 1 across representative (rng, prob, bit).
+  (def- check-bool-step-grid ((rng i64)) -> i64
+    (if (fx> rng 255)
+      0
+      (let* ((f0 (chk (let ((r (eg/vp8-enc-bool-step-range rng 0 0))) (and (fx>= r 1) (fx< r rng)))))
+             (f1 (chk (let ((r (eg/vp8-enc-bool-step-range rng 0 1))) (and (fx>= r 1) (fx< r rng)))))
+             (f2 (chk (let ((r (eg/vp8-enc-bool-step-range rng 128 0))) (and (fx>= r 1) (fx< r rng)))))
+             (f3 (chk (let ((r (eg/vp8-enc-bool-step-range rng 128 1))) (and (fx>= r 1) (fx< r rng)))))
+             (f4 (chk (let ((r (eg/vp8-enc-bool-step-range rng 255 0))) (and (fx>= r 1) (fx< r rng)))))
+             (f5 (chk (let ((r (eg/vp8-enc-bool-step-range rng 255 1))) (and (fx>= r 1) (fx< r rng))))))
+        (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ f4 f5) (check-bool-step-grid (fx+ rng 17)))))))
+
+  ;; Verifies P16 scalar predicates in lib/webp_mods/webp_vp8_enc_geom.aln.
+  (def test-geom () -> i64
+    (let* ((f-dim (fx+ (chk (eg/vp8-enc-dims-ok 1 1))
+                       (fx+ (chk (eg/vp8-enc-dims-ok 16383 16383))
+                            (fx+ (chk (not (eg/vp8-enc-dims-ok 0 10)))
+                                 (fx+ (chk (not (eg/vp8-enc-dims-ok 10 0)))
+                                      (fx+ (chk (not (eg/vp8-enc-dims-ok 16384 10)))
+                                           (chk (not (eg/vp8-enc-dims-ok 10 16384)))))))))
+           (f-q (fx+ (chk (fx= (eg/vp8-enc-quality-to-qindex 100) 0))
+                     (fx+ (chk (fx= (eg/vp8-enc-quality-to-qindex 75) 32))
+                          (fx+ (chk (fx= (eg/vp8-enc-quality-to-qindex 50) 64))
+                               (fx+ (chk (fx= (eg/vp8-enc-quality-to-qindex 0) 127))
+                                    (check-q-mono 0))))))
+           (f-bs (check-bool-step-grid 128))
+           (f-pad (fx+ (chk (fx= (eg/vp8-enc-riff-padded-len 0) 0))
+                       (fx+ (chk (fx= (eg/vp8-enc-riff-padded-len 10) 10))
+                            (fx+ (chk (fx= (eg/vp8-enc-riff-padded-len 11) 12))
+                                 (chk (fx= (eg/vp8-enc-riff-padded-len -1) -1))))))
+           (f-cap (fx+ (chk (eg/vp8-enc-final-caps-ok 16 16 524287 0 67108864))
+                       (fx+ (chk (not (eg/vp8-enc-final-caps-ok 16 16 524288 0 67108864)))
+                            (fx+ (chk (eg/vp8-enc-final-caps-ok 16 16 400 594 1024))
+                                 (fx+ (chk (not (eg/vp8-enc-final-caps-ok 16 16 400 595 1024)))
+                                      (chk (not (eg/vp8-enc-final-caps-ok 16 16 10 10 1023))))))))
+           (pk (eg/vp8-enc-working-peak 1920 67108864))
+           (f-wk (fx+ (chk (eg/vp8-enc-working-bytes-ok 1920 1080 67108864 pk))
+                      (fx+ (chk (not (eg/vp8-enc-working-bytes-ok 1920 1080 67108864 (fx- pk 1))))
+                           (fx+ (chk (eg/vp8-enc-working-bytes-ok 16383 16383 67108864 268435456))
+                                (fx+ (chk (fx= (eg/vp8-enc-working-peak 96 16384) 85248))
+                                     (chk (fx= (eg/vp8-enc-working-peak 96 1048576) 3689728))))))))
+      (fx+ (fx+ f-dim f-q) (fx+ (fx+ f-bs f-pad) (fx+ f-cap f-wk))))))

@@ -1,0 +1,45 @@
+;;; tests/media/webp_vp8_enc/primitives_mods/geom_transform_guards_ftransform.aln -- Forward transform golden checks for webp_vp8_enc_test.aln.
+
+(module webp_vp8_enc.primitives_mods.geom_transform_guards_ftransform
+  (export test-ftransform-goldens)
+  (import webp_vp8_pred :as pred)
+  (import webp_vp8_enc :as enc)
+  (import webp_vp8_enc.images :only (chk))
+
+  ;; Compares two 16-entry i64-vecs element-by-element.
+  (def- eq-i64-16 ((a i64-vec) (b i64-vec) (i i64)) -> bool
+    (cond
+      ((fx>= i 16) t)
+      ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
+      (t (eq-i64-16 a b (fx+ i 1)))))
+
+  ;; Checks that all 16 reconstructed pixels in pl0 match 128 + ramp-in[i] within +/- 1.
+  (def- check-ramp-recon ((pl0 u8-vec) (ramp-in i64-vec) (i i64)) -> i64
+    (if (fx>= i 16)
+      0
+      (let* ((want (fx+ 128 (i64-vec-ref ramp-in i)))
+             (got (u8-vec-ref pl0 i))
+             (diff (fx- got want))
+             (ad (if (fx< diff 0) (fx- 0 diff) diff)))
+        (if (fx> ad 1) 1 (check-ramp-recon pl0 ramp-in (fx+ i 1))))))
+
+  ;; Independent reference FTransform_C on 16 residuals for cross-checking vp8-enc-ftransform-4x4.
+  (def test-ftransform-goldens () -> i64
+    (let* ((c10 (enc/vp8-enc-ftransform-4x4 (i64-vec-make 16 10)))
+           ;; Constant 10: row t1=(1812)>>9=3 -> col1 o0=(12+7)>>4=1; DC o0=(1280+7)>>4=80.
+           (e10 (i64-vec-set (i64-vec-set (i64-vec-make 16 0) 0 80) 1 1))
+           (f1 (chk (eq-i64-16 c10 e10 0)))
+           (cm17 (enc/vp8-enc-ftransform-4x4 (i64-vec-make 16 -17)))
+           (em17 (i64-vec-set (i64-vec-set (i64-vec-make 16 0) 0 -136) 1 1))
+           (f2 (chk (eq-i64-16 cm17 em17 0)))
+           ;; Impulse at (0,0) = 100 (exact libwebp FTransform_C with row biases 1812>>9=3 and 937>>9=1).
+           (imp-in (i64-vec-set (i64-vec-make 16 0) 0 100))
+           (imp-got (enc/vp8-enc-ftransform-4x4 imp-in))
+           (imp-exp (i64-vec-from-list (list 50 66 50 27 66 86 66 36 50 65 50 27 27 36 27 15)))
+           (f3 (chk (eq-i64-16 imp-got imp-exp 0)))
+           ;; Non-symmetric ramp d[i] = (i - 7) * 15, verify round-trip IDCT accuracy <= 1.
+           (ramp-in (i64-vec-from-list (list -105 -90 -75 -60 -45 -30 -15 0 15 30 45 60 75 90 105 120)))
+           (ramp-c (enc/vp8-enc-ftransform-4x4 ramp-in))
+           (pl0 (pred/vp8-idct-add-off! ramp-c 0 (u8-vec-make 16 128) 0 4))
+           (f4 (check-ramp-recon pl0 ramp-in 0)))
+      (fx+ (fx+ f1 f2) (fx+ f3 f4)))))

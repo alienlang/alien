@@ -1,0 +1,40 @@
+;;; tests/media/jpeg_enc/cases_wire_mods/records_and_shards_hufftbl.aln -- Client matches on the public HuffTbl record.
+
+(module jpeg_enc.cases_wire_mods.records_and_shards_hufftbl
+  (import result :as res)
+  (import jpeg_enc :as je)
+  (import jpeg_enc :only (HuffTbl))
+  (import jpeg_enc.common :as h)
+  (export test-hufftbl-match)
+
+  ;; Builds an i64-vec from a boxed integer vector.
+  (def- v->i64 ((src (vec i64)) (dst !i64-vec) (i i64)) -> i64-vec
+    (if (fx>= i (vec-len src)) dst (v->i64 src (i64-vec-set dst i (vec-ref src i)) (fx+ i 1))))
+
+  ;; True when the four vectors are those of the AC table with symbols 17 and 18 at length 3.
+  (def- fields-ok? ((bits i64-vec) (hv i64-vec) (codes i64-vec) (lens i64-vec)) -> bool
+    (and (fx= (i64-vec-len bits) 17) (fx= (i64-vec-ref bits 3) 2)
+         (fx= (i64-vec-len hv) 2) (fx= (i64-vec-ref hv 1) 18)
+         (fx= (i64-vec-len codes) 256) (fx= (i64-vec-ref codes 18) 1)
+         (fx= (i64-vec-len lens) 256) (fx= (i64-vec-ref lens 18) 3)))
+
+  ;; A client that names the record through its module alias.
+  (def- match-qualified ((ht je/HuffTbl)) -> bool
+    (match ht ((je/HuffTbl bits hv codes lens) (fields-ok? bits hv codes lens)) (_ nil)))
+
+  ;; A client that imports the record name with :only.
+  (def- match-unqualified ((ht HuffTbl)) -> bool
+    (match ht ((HuffTbl bits hv codes lens) (fields-ok? bits hv codes lens)) (_ nil)))
+
+  ;; Verifies that clients can match on HuffTbl with both spellings of its name, and that its predicate and accessors agree.
+  (def test-hufftbl-match () -> i64
+    (let ((bits (v->i64 (vec 0 0 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0) (i64-vec-make 17 0) 0))
+          (hv (v->i64 (vec 17 18) (i64-vec-make 2 0) 0)))
+      (match (je/jpeg-enc-validate-dht bits hv t)
+        ((res/Err e) (error (cat "HuffTbl fixture: " e)))
+        ((res/Ok ht)
+         (h/chk (match-qualified ht) "match je/HuffTbl")
+         (h/chk (match-unqualified ht) "match HuffTbl from :only")
+         (h/chk (and (je/hufftbl-p ht) (not (je/hufftbl-p bits)) (not (je/hufftbl-p 7))) "hufftbl-p")
+         (h/chk (fields-ok? (je/hufftbl-bits ht) (je/hufftbl-huffval ht) (je/hufftbl-codes ht) (je/hufftbl-lens ht))
+                "HuffTbl accessors"))))))
