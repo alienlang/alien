@@ -1,0 +1,138 @@
+;;; tests/touch/ios_host/tree_steps.aln -- Part A of the UIKit host, one operation after another, for the sweeps of fault_a.aln and
+;;; fault_a_ends.aln.
+;;;
+;;; - Nothing is checked but that the process goes on without a use of freed memory, whatever message or allocation fails, and wherever every
+;;;   node or the controller goes. tree_probe.aln checks the answers.
+;;; - A sweep can break a create or a mount, so each step looks its nodes up again.
+
+(module tree_steps
+  (import probe_kit :as k)
+  (import objc_rt :as o)
+  (import host_api :as h)
+  (export run!)
+
+  (extern-c c-block-release "_Block_release" ((b c-ptr)) -> void)
+  (extern-c c-block-retain "objc_retainBlock" ((b c-ptr)) -> c-ptr)
+  (extern-c c-autorelease "objc_autorelease" ((o c-ptr)) -> c-ptr)
+
+  ;; The controller in word 0 of the probe buffer, 0 once it was let go. The last emit block is in word 1.
+  (def- controller () -> int !ffi (ffi-read-ptr (k/area) 0))
+  (def- on-clear () -> bool !ffi (let ((s (h/of (controller)))) (if (= s 0) t (progn (h/clear s) t))))
+  ;; Destroys each node with the operation, as a turn of the app would, with whatever it had begun.
+  (def- on-ends () -> bool !ffi (end-from 15))
+  (def- end-from ((id i64)) -> bool !ffi (let ((s (h/of (controller)))) (if (or (fx= id 0) (= s 0)) t (progn (op-1 s 2 id) (end-from (fx- id 1))))))
+  (def- on-gone () -> bool !ffi (let ((c (controller))) (h/put! (k/area) 0) (k/release c)))
+  (def- step ((what (fn (int) i64 !ffi))) -> bool !ffi
+    (let* ((c (controller)) (s (h/of c)))
+      (if (= s 0) t (let* ((_h (k/retain c)) (pool (o/pool-push)) (_w (what s))) (o/pool-pop pool) (k/release c) (sound) t))))
+
+  (def- op ((s int) (i i64)) -> int !ffi (ffi-read-ptr (h/ops-calls s) (fx* 8 i)))
+  (def- op-1 ((s int) (i i64) (a i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32) -> i32) (op s i) s a))
+  (def- op-2 ((s int) (i i64) (a i64) (b i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (op s i) s a b))
+  (def- op-3 ((s int) (i i64) (a i64) (b i64) (c i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (op s i) s a b c))
+  (def- frame ((s int) (id i64) (x i64) (w i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 i32 i32 i32 i32) -> i32) (op s 7) s id x 0 w 800))
+  (def- on-event ((s int) (id i64) (event i64) (hd i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u8 u32 u32 u64 u32 u32) -> i32) (op s 13) s id event hd 0 1 2 3))
+
+  (def- string ((x str)) -> int !ffi (o/nsstr x))
+  ;; Writes an object field of a node, and then runs what follows a write.
+  (def- write! ((s int) (id i64) (field i64) (x str) (then (fn (int) i64 !ffi))) -> i64 !ffi
+    (let* ((new (string x)) (n (h/find s id)))
+      (if (= n 0) 0 (let* ((p (+ n (h/node-at field))) (was (ffi-read-ptr p 0))) (ffi-write-ptr p 0 (k/retain new)) (k/release was) (then n)))))
+  (def- label! ((s int) (id i64) (x str)) -> i64 !ffi
+    (write! s id 36 x (lambda ((n int)) -> i64 (progn (h/access-sync n) (let ((again (h/find s id))) (if (= again 0) 0 (h/name-hosted again (h/node-label again))))))))
+  (def- kind! ((s int) (id i64)) -> i64 !ffi (write! s id 29 "map" (lambda ((n int)) -> i64 (h/native-mount n))))
+  (def- config! ((s int) (id i64)) -> i64 !ffi (write! s id 30 "night" (lambda ((n int)) -> i64 (h/native-update n))))
+
+  ;; ---- Blocks of the app ----
+
+  (def- on-create ((b int) (kind int) (config int) (parent int) (emit int)) -> int !ffi
+    (progn (let-go!) (ffi-write-ptr (k/area) 8 (c-block-retain emit)) (c-autorelease (k/new "UIView"))))
+  (def- on-update ((b int) (v int) (config int)) -> bool !ffi (progn (k/send-1 v "setAccessibilityLabel:" (string "theirs")) t))
+  (def- on-destroy ((b int) (v int)) -> bool !ffi t)
+  (def- let-go! () -> bool !ffi (let ((b (ffi-read-ptr (k/area) 8))) (if (= b 0) t (progn (h/put! (+ (k/area) 8) 0) (c-block-release b) t))))
+  (def- block ((s int) (f int)) -> int !ffi (let* ((c (h/context-new s)) (b (h/block s f c))) (k/release c) b))
+  (def- register! ((s int)) -> i64 !ffi
+    (let ((a (block s (ffi-callback on-create ((b c-ptr) (k0 c-ptr) (f c-ptr) (p c-ptr) (e c-ptr)) -> c-ptr))) (u (block s (ffi-callback on-update ((b c-ptr) (v c-ptr) (f c-ptr)) -> void))) (d (block s (ffi-callback on-destroy ((b c-ptr) (v c-ptr)) -> void))))
+      (if (= a 0) 0 (progn (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr) -> void) (k/imp "registerNativeViewKind:create:update:destroy:") (controller) 0 (string "map") a u d) 0))
+      (c-block-release a) (c-block-release u) (c-block-release d) 0))
+  (def- emit! () -> i64 !ffi
+    (let ((b (ffi-read-ptr (k/area) 8)))
+      (if (= b 0) 0 (progn (c-block-retain b) (call-c-fn (c-fn (c-ptr u64 u64 u64 c-ptr) -> void) (ffi-read-ptr b 16) b 1 2 3 (string "x")) (c-block-release b) 0))))
+  ;; The same from a thread that is not the main one.
+  (def- emit-later! () -> i64 !ffi (let* ((p (+ (h/table) (h/host-at 48))) (was (ffi-read-ptr p 0))) (h/put! p 0) (emit!) (ffi-write-ptr p 0 was) 0))
+
+  ;; ---- What must hold after each step ----
+
+  ;; Ends the process: in a sweep only that counts.
+  (def- must ((ok bool)) -> i64 !ffi (if ok 0 (progn (ffi-read-i64 8 0) 1)))
+  ;; A pooled view waits once, for no node, out of the tree.
+  (def- pooled ((s int) (at0 i64) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i n)
+      (let ((v (ffi-read-ptr (+ (h/pool-views s) at0) (fx* 8 i))))
+        (and (not (= v 0)) (= (h/of-view s v) 0) (= (ffi-read-ptr (k/addr v) 64) 0) (once s at0 v (fx+ i 1) n) (pooled s at0 (fx+ i 1) n)))))
+  (def- once ((s int) (at0 i64) (v int) (i i64) (n i64)) -> bool !ffi (or (fx>= i n) (and (not (= (ffi-read-ptr (+ (h/pool-views s) at0) (fx* 8 i)) v)) (once s at0 v (fx+ i 1) n))))
+  (def- pools ((s int) (pool i64)) -> bool !ffi (or (fx= pool 4) (and (pooled s (fx* 512 (fx- pool 1)) 0 (ffi-read-i64-fx (h/pool-counts s) (fx* 8 pool))) (pools s (fx+ pool 1)))))
+  ;; A node knows the weights and z indexes of its children, and they know their parent. A hosted view sits in its node, or in
+  ;; none where the sweep left out addSubview:.
+  (def- kids ((n int) (i i64) (nested int) (zs int)) -> bool !ffi
+    (let ((c (h/kid n i)))
+      (if (= c 0) (and (= nested (h/node-nested n)) (= zs (h/node-z-count n)))
+        (and (= (h/node-parent c) n) (kids n (fx+ i 1) (+ nested (h/node-weight c)) (+ zs (if (fx= (h/prop c 9) 0) 0 1)))))))
+  (def- nodes ((s int) (id i64)) -> bool !ffi
+    (or (fx= id 0)
+      (let ((n (h/find s id)))
+        (and (or (= n 0) (and (kids n 0 0 0) (= (h/of-view s (h/node-view n)) n) (or (= (h/node-hosted n) 0) (= (ffi-read-ptr (k/addr (h/node-hosted n)) 64) 0) (= (ffi-read-ptr (k/addr (h/node-hosted n)) 64) (h/node-view n))))) (nodes s (fx- id 1))))))
+  (def- sound () -> i64 !ffi (let ((s (h/of (controller)))) (if (= s 0) 0 (progn (must (pools s 1)) (must (nodes s 15))))))
+
+  ;; ---- Steps ----
+
+  (def- create! ((from i64) (kinds (list i64))) -> bool !ffi
+    (if (null kinds) t (progn (step (lambda ((s int)) -> i64 (op-2 s 1 from (car kinds)))) (create! (fx+ from 1) (cdr kinds)))))
+  (def- all-steps () -> bool !ffi
+    (step (lambda ((s int)) -> i64 (register! s)))
+    ;; 1 and 2 boxes, 3 text, 4 button, 5 field, 6 image, 7 scroll view, 8 list, 9 switch, 10 and 11 views of the app.
+    (create! 1 (list 1 0 4 5 6 7 8 9 10 12 12))
+    (step (lambda ((s int)) -> i64 (kind! s 10)))
+    (step (lambda ((s int)) -> i64 (label! s 10 "mine")))
+    (step (lambda ((s int)) -> i64 (config! s 10)))
+    (step (lambda ((s int)) -> i64 (op-3 s 4 1 2 0)))
+    (step (lambda ((s int)) -> i64 (op-3 s 4 2 3 0)))
+    (step (lambda ((s int)) -> i64 (op-3 s 4 1 10 0)))
+    (step (lambda ((s int)) -> i64 (op-3 s 4 1 7 1)))
+    (step (lambda ((s int)) -> i64 (op-1 s 3 1)))
+    (step (lambda ((s int)) -> i64 (label! s 3 "name")))
+    (step (lambda ((s int)) -> i64 (frame s 10 16 1600)))
+    (step (lambda ((s int)) -> i64 (frame s 7 16 1600)))
+    (step (lambda ((s int)) -> i64 (on-event s 2 2 5)))
+    (step (lambda ((s int)) -> i64 (on-event s 2 17 5)))
+    (step (lambda ((s int)) -> i64 (on-event s 2 11 5)))
+    (step (lambda ((s int)) -> i64 (on-event s 2 3 5)))
+    (step (lambda ((s int)) -> i64 (on-event s 2 11 0)))
+    (step (lambda ((s int)) -> i64 (on-event s 4 2 5)))
+    (step (lambda ((s int)) -> i64 (on-event s 5 4 5)))
+    (step (lambda ((s int)) -> i64 (on-event s 7 12 5)))
+    (step (lambda ((s int)) -> i64 (on-event s 7 12 0)))
+    (step (lambda ((s int)) -> i64 (on-event s 8 12 5)))
+    (step (lambda ((s int)) -> i64 (on-event s 10 18 5)))
+    (step (lambda ((s int)) -> i64 (emit!))) (step (lambda ((s int)) -> i64 (emit-later!))) (k/drain)
+    (step (lambda ((s int)) -> i64 (op-3 s 6 1 7 0)))
+    (step (lambda ((s int)) -> i64 (op-2 s 5 1 2)))
+    ;; A text, a box with a text inside, an image, a list and a view of the app: pooled or not. Then views from the pools.
+    (step (lambda ((s int)) -> i64 (op-1 s 2 2))) (step (lambda ((s int)) -> i64 (op-1 s 2 3))) (step (lambda ((s int)) -> i64 (op-1 s 2 6))) (step (lambda ((s int)) -> i64 (op-1 s 2 8)))
+    (create! 12 (list 0 4 7))
+    (step (lambda ((s int)) -> i64 (kind! s 11)))
+    (step (lambda ((s int)) -> i64 (op-1 s 2 10)))
+    (step (lambda ((s int)) -> i64 (let ((n (h/find s 11))) (if (= n 0) 0 (progn (label! s 11 "kept") (let ((again (h/find s 11))) (if (= again 0) 0 (h/release-name again))))))))
+    (step (lambda ((s int)) -> i64 (emit-later!)))
+    (step (lambda ((s int)) -> i64 (call-c-fn (c-fn (c-ptr) -> i32) (op s 0) s)))
+    (create! 1 (list 12 4)) (step (lambda ((s int)) -> i64 (op-3 s 4 1 2 0))) (step (lambda ((s int)) -> i64 (kind! s 1)))
+    ;; The controller goes while an event is on its way.
+    (step (lambda ((s int)) -> i64 (emit-later!)))
+    (on-gone) (k/drain) (emit!) (let-go!))
+
+  ;; Runs the steps. ends says what the `clear` sweep does at its place: destroy each node, or forget them all.
+  (def run! ((ends bool)) -> i64 !ffi
+    (let* ((s (k/setup)) (_h (k/hooks (if ends (ffi-callback on-ends () -> void) (ffi-callback on-clear () -> void)) (ffi-callback on-gone () -> void))) (memory (k/memory)) (_c (ffi-write-ptr (k/area) 0 (h/controller s))) (_e (h/put! (+ (k/area) 8) 0))
+           (_f (ffi-write-ptr (+ s (h/host-at 15)) 0 (k/new "NSMutableDictionary"))) (_v (k/send-1 (h/controller s) "setView:" (k/new "UIView"))) (pool (o/pool-push)) (_a (all-steps)) (_p (o/pool-pop pool)))
+      (k/total (list (k/check "the state is gone" (= (controller) 0)) (k/check (cat "the host keeps " (str (- (k/memory) memory)) " blocks of memory") (= (k/memory) (- memory 1)))
+        (k/check (cat "copied blocks left: " (str (k/blocks))) (= (k/blocks) 0)))))))

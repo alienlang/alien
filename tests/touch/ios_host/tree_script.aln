@@ -1,0 +1,190 @@
+;;; tests/touch/ios_host/tree_script.aln -- The same random tree operations for this host and for the Objective-C one.
+;;;
+;;; - A step creates, destroys, shows, inserts, removes, moves, frames or binds nodes 1 to 24, changes what accessibility reads, or mounts,
+;;;   updates and resets views of the app. Ids, kinds, places and events are often wrong.
+;;; - After each step it folds the result, every node's fields, the order of the subviews, and the bounds, traits, label and element state of
+;;;   every view into one number. tree_parity.aln has the numbers of the Objective-C code (AMUIKitHost.m and its headers, built with
+;;;   this same double), so it needs no Objective-C compiler.
+;;; - It knows the host only by the table of operations and the p_script leaves. Two nodes never share a view of the app here, and no app
+;;;   code changes the tree: there the two hosts differ on purpose.
+
+(module tree_script
+  (import objc_rt :as o)
+  (export run! edges! row-cost!)
+
+  (extern-c ts-c-prop "p_script_prop" ((s c-ptr) (id i64) (p i64) (x i64)) -> i64)
+  (extern-c ts-c-text "p_script_text" ((s c-ptr) (id i64) (what i64) (x c-ptr)) -> i64)
+  (extern-c ts-c-sync "p_script_sync" ((s c-ptr) (id i64) (role i64) (icon i64)) -> i64)
+  (extern-c ts-c-view "p_script_view" ((s c-ptr) (id i64)) -> c-ptr)
+  (extern-c ts-c-state "p_script_state" ((s c-ptr) (id i64) (i i64)) -> i64)
+  (extern-c ts-d-word "double_word" ((o c-ptr) (k c-str)) -> c-ptr)
+  (extern-c ts-d-prop "double_prop" ((o c-ptr) (k c-str) (i i32)) -> f64)
+  (extern-c ts-d-new "double_new" ((c c-str)) -> c-ptr)
+  (extern-c ts-c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c ts-c-release "objc_release" ((o c-ptr)) -> void)
+  (extern-c ts-c-autorelease "objc_autorelease" ((o c-ptr)) -> c-ptr)
+  (extern-c ts-c-string "CFStringCreateWithCString" ((a c-ptr) (s c-str) (e u32)) -> c-ptr)
+  (extern-c ts-c-send4 "objc_msgSend" ((o c-ptr) (s c-ptr) (a u64) (b u64) (c u64) (d u64) (x f64) (y f64) (w f64) (h f64)) -> u64)
+
+  ;; Memory of the script: its random number at 0, the fold at 8, then parent and kind + 1 of each node.
+  (def- seed-at ((m int)) -> i64 !ffi (ffi-read-i64-fx m 0))
+  (def- roll ((m int) (n i64)) -> i64 !ffi (let ((x (mod (fx* (seed-at m) 48271) 2147483647))) (ffi-write-i64 m 0 x) (mod (fxshr x 4) n)))
+  (def- fold! ((m int) (x i64)) -> i64 !ffi
+    (let ((v (mod (fx+ (fx* (ffi-read-i64-fx m 8) 1000003) (fx+ (mod x 1000003) 7)) 2147483647))) (ffi-write-i64 m 8 v) v))
+  (def- parent ((m int) (id i64)) -> i64 !ffi (ffi-read-i64-fx m (fx+ 16 (fx* 8 id))))
+  (def- parent! ((m int) (id i64) (p i64)) -> bool !ffi (progn (ffi-write-i64 m (fx+ 16 (fx* 8 id)) p) t))
+  (def- kind ((m int) (id i64)) -> i64 !ffi (fx- (ffi-read-i64-fx m (fx+ 304 (fx* 8 id))) 1))
+  (def- kind! ((m int) (id i64) (k0 i64)) -> bool !ffi (progn (ffi-write-i64 m (fx+ 304 (fx* 8 id)) (fx+ k0 1)) t))
+  (def- orphan! ((m int) (p i64) (id i64)) -> bool !ffi (if (fx> id 24) t (progn (if (fx= (parent m id) p) (parent! m id 0) t) (orphan! m p (fx+ id 1)))))
+  (def- above ((m int) (id i64) (k0 i64)) -> bool !ffi (cond ((fx= id 0) nil) ((fx= id k0) t) (t (above m (parent m id) k0))))
+
+  ;; ---- What a step leaves ----
+
+  ;; The memory of an object, whose address may have a mark in bit 63.
+  (def- addr ((p int)) -> int (if (>= p 12970366926827028480) (- p 12970366926827028480) p))
+  (def- text ((o0 int)) -> str !ffi (if (= o0 0) "none" (or (ffi-read-cstr (ffi-read-ptr (addr o0) 48) 4096) "")))
+  (def- fold-text! ((m int) (x str) (i i64)) -> i64 !ffi (if (fx>= i (len x)) (fold! m i) (progn (fold! m (byte x i)) (fold-text! m x (fx+ i 1)))))
+  (def- fold-range! ((m int) (s int) (id i64) (i i64) (to i64)) -> i64 !ffi (if (fx= i to) i (progn (fold! m (ts-c-state s id i)) (fold-range! m s id (fx+ i 1) to))))
+  (def- fold-kids! ((m int) (s int) (id i64) (i i64)) -> i64 !ffi (let ((k0 (ts-c-state s id i))) (fold! m k0) (if (fx> k0 0) (fold-kids! m s id (fx+ i 1)) i)))
+  ;; The node of a view, 99 for a view of the app.
+  (def- id-of ((s int) (v int) (id i64)) -> i64 !ffi (cond ((fx> id 24) 99) ((= (ts-c-view s id) v) id) (t (id-of s v (fx+ id 1)))))
+  (def- fold-sub! ((m int) (s int) (v int) (i i64)) -> i64 !ffi
+    (if (fx>= i (ffi-read-i64-fx (addr v) 72)) (fold! m -5)
+      (let* ((sub (ffi-read-ptr (ffi-read-ptr (addr v) 80) (fx* 8 i))) (id (id-of s sub 1)))
+        (fold! m id)
+        (if (fx= id 99) (progn (fold-text! m (text (ts-d-word sub "accessibilityLabel")) 0) (fold! m (f64->int (ts-d-prop sub "frame" 2)))) 0)
+        (fold-sub! m s v (fx+ i 1)))))
+  (def- fold-doubles! ((m int) (v int) (name str) (i i64) (n i64)) -> i64 !ffi (if (fx= i n) i (progn (fold! m (f64->int (f64* 32.0 (ts-d-prop v name i)))) (fold-doubles! m v name (fx+ i 1) n))))
+  (def- fold-node! ((m int) (s int) (id i64)) -> i64 !ffi
+    (let ((v (ts-c-view s id)))
+      (if (= v 0) (fold! m -1)
+        (progn
+          (fold-range! m s id 0 13) (fold-range! m s id 32 51) (fold-range! m s id 64 73) (fold-kids! m s id 128) (fold-sub! m s v 0)
+          (fold! m (word v "accessibilityTraits")) (fold! m (fxand (word v "accessibilityElementsHidden") 255)) (fold! m (fxand (word v "isAccessibilityElement") 255))
+          (fold-text! m (text (ts-d-word v "accessibilityLabel")) 0) (fold! m (word v "userInteractionEnabled"))
+          (fold-doubles! m v "bounds" 0 4) (fold-doubles! m v "center" 0 2) (fold-doubles! m v "contentSize" 0 2)))))
+  (def- word ((v int) (name str)) -> i64 !ffi (f64->int (f64 (ts-d-word v name))))
+  (def- fold-all! ((m int) (s int) (root int) (id i64)) -> i64 !ffi (if (fx> id 24) (fold-sub! m s root 0) (progn (fold-node! m s id) (fold-all! m s root (fx+ id 1)))))
+
+  ;; ---- Views of the app ----
+
+  ;; A copied block without a context, as the double keeps it: its class, one reference, the function, and a descriptor with two functions
+  ;; that do nothing.
+  (def- nothing ((a int)) -> bool t)
+  (def- block ((f int)) -> int !ffi
+    (let ((b (ts-c-calloc 1 40)) (d (ts-c-calloc 1 32)) (none (ffi-callback nothing ((a c-ptr)) -> void)))
+      (ffi-write-i64 d 8 40) (ffi-write-ptr d 16 none) (ffi-write-ptr d 24 none) (ffi-write-i64 b 0 4243) (ffi-write-i64 b 8 1) (ffi-write-ptr b 16 f) (ffi-write-ptr b 24 d) b))
+  (def- string ((x str)) -> int !ffi (ts-c-autorelease (ts-c-string 0 x 134217984)))
+  (def- send ((v int) (name str) (a int)) -> int !ffi (ts-c-send4 v (o/sel name) a 0 0 0 0.0 0.0 0.0 0.0))
+  ;; Kind a: a new view, with a label of its own if its config has one letter. Kind b: none.
+  (def- on-create ((b int) (kind0 int) (config int) (parent0 int) (emit int)) -> int !ffi
+    (if (equal (text kind0) "b") 0
+      (let ((v (ts-c-autorelease (ts-d-new "UIView")))) (if (fx= (len (text config)) 1) (send v "setAccessibilityLabel:" (string "own")) 0) v)))
+  ;; Two letters set a label from inside the block.
+  (def- on-update ((b int) (v int) (config int)) -> bool !ffi (progn (if (fx= (len (text config)) 2) (send v "setAccessibilityLabel:" (string "new")) 0) t))
+  (def- on-destroy ((b int) (v int)) -> bool !ffi t)
+  ;; Move another node synchronously during a hosted update. Both hosts promise that operation is allowed.
+  (def- on-shift ((b int) (v int) (config int)) -> bool !ffi
+    (let ((m (ffi-read-ptr b 32)))
+      (fold! m (op-3 (ffi-read-ptr m 520) (ffi-read-ptr m 528) 6 1 2 1))
+      (send v "setAccessibilityLabel:" (string "app changed its name")) t))
+  (def- register! ((c int)) -> bool !ffi
+    (let ((a (block (ffi-callback on-create ((b c-ptr) (k0 c-ptr) (f c-ptr) (p c-ptr) (e c-ptr)) -> c-ptr))) (u (block (ffi-callback on-update ((b c-ptr) (v c-ptr) (f c-ptr)) -> void)))
+          (d (block (ffi-callback on-destroy ((b c-ptr) (v c-ptr)) -> void))) (s (o/sel "registerNativeViewKind:create:update:destroy:")))
+      (ts-c-send4 c s (string "a") a u d 0.0 0.0 0.0 0.0) (ts-c-send4 c s (string "b") a u d 0.0 0.0 0.0 0.0) t))
+
+  ;; ---- Steps ----
+
+  (def- op ((ops int) (i i64)) -> int !ffi (ffi-read-ptr ops (fx* 8 i)))
+  (def- op-1 ((s int) (ops int) (i i64) (a i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32) -> i32) (op ops i) s a))
+  (def- op-2 ((s int) (ops int) (i i64) (a i64) (b i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (op ops i) s a b))
+  (def- op-3 ((s int) (ops int) (i i64) (a i64) (b i64) (c i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (op ops i) s a b c))
+  (def- word-of ((i i64)) -> str (at (vec "" "x" "yz" "label" "own" "new") i))
+  (def- pick ((m int) (xs (vec i64))) -> i64 !ffi (at xs (roll m (len xs))))
+
+  ;; One step. The answer is the operation's result.
+  (def- step! ((m int) (s int) (ops int)) -> i64 !ffi
+    (let ((r (roll m 40))
+          (a (roll m 25))
+          (b (roll m 25)))
+      (cond
+        ((fx< r 8) (let* ((k0 (if (fx= (roll m 3) 0) (pick m (vec 4 12 12 0)) (roll m 15))) (rc (op-2 s ops 1 a k0))) (if (fx= rc 0) (progn (parent! m a 0) (kind! m a k0)) t) rc))
+        ((fx< r 10) (if (fx= (parent m a) 0) (let ((rc (op-1 s ops 2 a))) (orphan! m a 1) (if (fx= rc 0) (kind! m a -1) t) rc) 1))
+        ((fx< r 11) (if (fx= (parent m a) 0) (op-1 s ops 3 a) 1))
+        ((fx< r 19)
+          (if (or (not (fx= (parent m a) 0)) (above m b a) (fx= a 0) (fx= b 0)) 1
+            (progn (if (fx= (roll m 3) 0) (ts-c-prop s a 9 (fx- (roll m 5) 2)) 0)
+              (let ((rc (op-3 s ops 4 b a (roll m 4)))) (if (fx= rc 0) (parent! m a b) t) rc))))
+        ((fx< r 21) (let ((rc (op-2 s ops 5 (if (fx= (roll m 4) 0) b (parent m a)) a))) (if (fx= rc 0) (parent! m a 0) t) rc))
+        ((fx< r 23) (op-3 s ops 6 (if (fx= (roll m 4) 0) b (parent m a)) a (roll m 4)))
+        ((fx< r 26)
+          (let ((w (if (fx= (roll m 2) 0) 1600 (roll m 9000)))) (call-c-fn (c-fn (c-ptr u32 i32 i32 i32 i32) -> i32) (op ops 7) s a (fx- (roll m 90) 40) (roll m 90) w 800)))
+        ((fx< r 32)
+          (let ((event (if (fx= (roll m 4) 0) (roll m 24) (pick m (vec 2 3 4 6 11 12 15 16 17 18)))) (id (if (fx= (roll m 3) 0) 0 (fx+ 1 (roll m 9)))))
+            (if (fx= (roll m 6) 0) (ts-c-prop s a 20 (roll m 2)) 0)
+            (call-c-fn (c-fn (c-ptr u32 u8 u32 u32 u64 u32 u32) -> i32) (op ops 13) s a event id 0 (roll m 99) (roll m 99) (roll m 99))))
+        ((fx< r 34) (progn (ts-c-prop s a 22 (roll m 8)) (ts-c-sync s a -1 0)))
+        ((fx< r 35) (progn (ts-c-prop s a 11 (roll m 2)) (ts-c-sync s a -1 0)))
+        ((fx< r 37) (ts-c-text s a 0 (string (word-of (roll m 6)))))
+        ((fx< r 38)
+         (cond
+           ((fx= (roll m 2) 0)
+            (ts-c-sync s a (pick m (vec 0 0 1 3 7)) (roll m 2)))
+           ((fx= (kind m a) 4)
+            (progn (send (ts-c-view s a) "setText:" (string (word-of (roll m 6)))) (ts-c-sync s (parent m a) -1 0)))
+           (t 1)))
+        ((not (fx= (kind m a) 12)) (if (fx= (roll m 25) 0) (reset! m s ops) 1))
+        ((fx= (roll m 2) 0) (ts-c-text s a 1 (string (if (fx= (roll m 5) 0) "b" "a"))))
+        (t (ts-c-text s a 2 (string (word-of (roll m 6))))))))
+  (def- reset! ((m int) (s int) (ops int)) -> i64 !ffi
+    (let ((rc (call-c-fn (c-fn (c-ptr) -> i32) (op ops 0) s))) (ffi-memset (+ m 16) 0 496) rc))
+
+  (def- steps! ((m int) (s int) (ops int) (root int) (n i64)) -> i64 !ffi
+    (if (fx= n 0) (ffi-read-i64-fx m 8)
+      (let* ((pool (o/pool-push)) (rc (step! m s ops)))
+        (fold! m (if (fx= rc 0) 0 (if (fx< rc 0) rc 1))) (o/pool-pop pool)
+        (let ((after (o/pool-push))) (fold-all! m s root 1) (o/pool-pop after)) (steps! m s ops root (fx- n 1)))))
+  ;; Runs n steps on a fresh host: context and table of its operations, its controller, and the view that the controller has.
+  (def run! ((s int) (ops int) (controller int) (root int) (seed i64) (n i64)) -> i64 !ffi
+    (let ((m (ts-c-calloc 1 1024))) (ffi-write-i64 m 0 (fx+ 1 (fx* seed 7919))) (register! controller) (steps! m s ops root n)))
+
+  ;; Deterministic accessibility, delegate/refresh binding and reentrancy cases where the old host defines the result.
+  (def edges! ((s int) (ops int) (controller int) (root int)) -> i64 !ffi
+    (let* ((m (ts-c-calloc 1 1024)) (a (block (ffi-callback on-create ((b c-ptr) (k0 c-ptr) (f c-ptr) (p c-ptr) (e c-ptr)) -> c-ptr)))
+           (u (block (ffi-callback on-shift ((b c-ptr) (v c-ptr) (f c-ptr)) -> void))) (sel (o/sel "registerNativeViewKind:create:update:destroy:")))
+      (ffi-write-ptr m 520 s) (ffi-write-ptr m 528 ops) (ffi-write-ptr u 32 m)
+      (ts-c-send4 controller sel (string "shift") a u 0 0.0 0.0 0.0 0.0)
+      (fold! m (op-2 s ops 1 1 8)) (fold! m (op-2 s ops 1 2 4)) (fold! m (op-2 s ops 1 3 12)) (fold! m (op-2 s ops 1 4 6))
+      (fold! m (op-1 s ops 3 1)) (fold! m (op-3 s ops 4 1 2 0)) (fold! m (op-3 s ops 4 1 3 1))
+      (fold! m (row-bind s ops 1 12 1)) (fold! m (row-bind s ops 4 4 2))
+      (fold! m (ts-c-text s 2 0 (string "first"))) (fold! m (ts-c-text s 3 0 (string "host's name")))
+      (fold! m (ts-c-text s 3 1 (string "shift"))) (fold-all! m s root 1)
+      (fold! m (ts-c-text s 3 2 (string "trigger"))) (fold-all! m s root 1)
+      (fold! m (row-bind s ops 1 12 0)) (fold! m (op-1 s ops 2 4)) (fold-all! m s root 1)
+      (ffi-read-i64-fx m 8)))
+
+  (def- row-bind ((s int) (ops int) (id i64) (event i64) (hd i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32 u8 u32 u32 u64 u32 u32) -> i32) (op ops 13) s id event hd 0 0 0 0))
+  (def- row-frame ((s int) (ops int) (id i64) (y i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32 i32 i32 i32 i32) -> i32) (op ops 7) s id 0 y 3200 640))
+  ;; Record sends separately for create, frames, move and a label update. The work between spans is not charged to either host.
+  (def- meter ((m int) (at0 i64) (count (fn () i64 !ffi)) (work (fn () i64 !ffi))) -> i64 !ffi
+    (let* ((before (count)) (rc (work)) (n (fx- (count) before)))
+      (ffi-write-i64 m at0 (fx+ (ffi-read-i64-fx m at0) n))
+      (if (fx= rc 0) 0 (progn (ffi-write-i64 m 32 1) rc))))
+  (def- rows ((s int) (ops int) (id i64) (m int) (count (fn () i64 !ffi))) -> i64 !ffi
+    (if (fx> id 1001) (ffi-read-i64-fx m 32)
+      (let ((pool (o/pool-push)) (y (fx* id 640)))
+        (meter m 0 count (lambda () -> i64 (op-2 s ops 1 id 0)))
+        (op-3 s ops 4 1 id 0)
+        (meter m 8 count (lambda () -> i64 (fx+ (row-frame s ops id y) (fx+ (row-frame s ops id y) (row-frame s ops id (fx+ y 16))))))
+        (if (fx> id 2) (meter m 16 count (lambda () -> i64 (op-3 s ops 6 1 id 1))) 0)
+        (let ((label (string "row"))) (meter m 24 count (lambda () -> i64 (ts-c-text s id 0 label))))
+        (if (fx> id 25) (let ((old (fx- id 24))) (op-2 s ops 5 1 old) (op-1 s ops 2 old)) 0)
+        (o/pool-pop pool) (rows s ops (fx+ id 1) m count))))
+  ;; A 24-view moving window over 1,000 rows; the oldest row is removed and recycled as the window advances.
+  (def row-cost! ((s int) (ops int) (count (fn () i64 !ffi))) -> (vec i64) !ffi
+    (let ((m (ts-c-calloc 1 40)))
+      (op-2 s ops 1 1 8)
+      (let ((bad (rows s ops 2 m count)))
+        (vec (ffi-read-i64-fx m 0) (ffi-read-i64-fx m 8) (ffi-read-i64-fx m 16) (ffi-read-i64-fx m 24) bad)))))

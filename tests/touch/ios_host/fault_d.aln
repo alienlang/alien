@@ -1,0 +1,163 @@
+;;; tests/touch/ios_host/fault_d.aln -- The controller, effects, input, scrolling and reload, one step after another, for the sweeps.
+;;;
+;;; - fault_probe.aln explains the sweeps. The engine is the scripted one of part_d_kit.aln, so a turn can also call back into the host.
+;;; - A step finds the controller and its nodes again, since a fault can have ended either.
+
+(import probe_kit :as k)
+(import objc_rt :as o)
+(import objc_blocks :as ob)
+(import host_api :as h)
+(import part_d_kit :as d0)
+
+(extern-c c-attach "am_uikit_host_attach" ((optional c-ptr)) -> i64)
+(extern-c d-fp "double_fp_entry" () -> c-ptr)
+(extern-c d-hook "double_hook" ((i i64) (f c-ptr)) -> i64)
+(extern-c x-optional "x_optional" () -> c-ptr)
+(extern-c x-stack-block "x_stack_block" () -> c-ptr)
+(extern-c x-keyboard-key "x_keyboard_key" () -> c-ptr)
+(extern-c x-node "x_node" ((c c-ptr) (id i64) (kind i64) (view c-ptr)) -> c-ptr)
+(extern-c x-drop "x_drop" ((c c-ptr) (id i64)) -> i64)
+(extern-c x-handler "x_handler" ((c c-ptr) (id i64) (ev i64) (hd i64)) -> i64)
+(extern-c x-slot "x_slot" ((c c-ptr) (id i64) (i i64) (g c-ptr)) -> i64)
+(extern-c x-window "x_window" ((c c-ptr) (id i64) (w c-ptr)) -> i64)
+(extern-c x-scroll-to "x_scroll_to" ((c c-ptr) (id i64) (y i64) (jump i64) (inc i64)) -> i64)
+(extern-c x-measure "x_measure" ((c c-ptr) (size i64) (w i64) (lines i64) (p c-ptr) (n i64) (out c-ptr)) -> i64)
+
+;; ---- The controller and its nodes ----
+
+;; The controller is in cell 48, 0 once it was let go. The probe holds the views of its nodes, as UIKit does.
+(def- controller () -> int !ffi (d0/cell 48))
+(def- on-clear () -> bool !ffi (let ((s (h/of (controller)))) (if (= s 0) t (progn (h/clear s) t))))
+(def- on-gone () -> bool !ffi (let ((c (controller))) (d0/cell! 48 0) (k/release c)))
+(def- step ((what (fn (int) bool !ffi))) -> bool !ffi
+  (let ((c (controller))) (if (= (h/of c) 0) t (let* ((_h (k/retain c)) (ok (what c))) (k/release c) ok))))
+(def- fresh ((class str)) -> int !ffi (d0/auto (k/new class)))
+(def- text ((x str)) -> int !ffi (d0/string-of x))
+(def- node! ((c int) (id i64) (kind i64) (class str)) -> bool !ffi
+  (let ((v (fresh class))) (k/set-rect v "setBounds:" 0.0 0.0 390.0 640.0) (if (= (h/of c) 0) t (progn (x-node c id kind v) t))))
+(def- view-of ((c int) (id i64)) -> int !ffi
+  (let* ((s (h/of c)) (n (if (= s 0) 0 (h/find s id)))) (if (= n 0) 0 (d0/auto (k/retain (h/node-view n))))))
+(def- live-p ((c int) (id i64)) -> bool !ffi (not (= (view-of c id) 0)))
+(def- handles! ((c int) (id i64) (ev i64)) -> bool !ffi (if (live-p c id) (progn (x-handler c id ev 100) t) t))
+(def- post ((c int) (name str) (a int)) -> bool !ffi (progn (k/send-1 c name a) t))
+(def- show! ((c int)) -> bool !ffi
+  (let ((v (fresh "UIView")) (traits (fresh "NSObject")))
+    (k/set-rect v "setBounds:" 0.0 0.0 390.0 844.0) (k/set-prop traits "displayScale" 3.0) (post v "setTraitCollection:" traits) (post v "setWindow:" traits)
+    (post c "setView:" v) (post c "setViewIfLoaded:" v)))
+
+;; ---- App code ----
+
+;; Answers at once, keeps the completion block for later, or commits another batch.
+(def- on-handler ((b int) (id i64) (service int) (body int) (done int)) -> bool !ffi
+  (cond ((fx= id 2) (progn (k/release (d0/cell 51)) (d0/cell! 51 (ob/block-copy done))))
+        ((fx= id 3) (progn (d0/effects! 7 1 (d0/record 1 6 "app.echo\nnested")) (post (controller) "dispatchCommittedEffects" 0) (answer done))) (t (answer done))))
+(def- answer ((done int)) -> bool !ffi
+  (if (= done 0) t (progn (call-c-fn (c-fn (c-ptr u32 c-ptr) -> void) (ffi-read-ptr done 16) done 0 (text "fine")) t)))
+(def- register! ((c int)) -> bool !ffi
+  ;; Without an object in the block, whose helpers would keep it by a message.
+  (let ((b (ob/make-block (d0/cell 52) (x-stack-block) (ffi-callback on-handler ((b c-ptr) (id u32) (s0 c-ptr) (t0 c-ptr) (done c-ptr)) -> void) 0)))
+    (o/msg-2 c "registerNativeEffectService:handler:" (text "app.echo") b) (k/release b)))
+(def- batch! ((c int) (n int) (records str)) -> bool !ffi (progn (d0/effects! 7 n records) (post c "dispatchCommittedEffects" 0)))
+(def- finish! ((i i64) (shared bool)) -> bool !ffi
+  (let ((b (d0/cell i)))
+    (if (= b 0) t
+      (progn
+        (if shared (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr c-ptr) -> void) (ffi-read-ptr b 16) b 0 1 0 0) (call-c-fn (c-fn (c-ptr u64) -> void) (ffi-read-ptr b 16) b 1))
+        (d0/cell! i 0) (k/release b)))))
+
+;; ---- Steps ----
+
+(def- views! () -> bool !ffi
+  (step (lambda ((c int)) -> bool (show! c)))
+  (step (lambda ((c int)) -> bool (post c "viewDidLoad" 0)))
+  (step (lambda ((c int)) -> bool (post c "viewDidLayoutSubviews" 0)))
+  (step (lambda ((c int)) -> bool (post c "viewSafeAreaInsetsDidChange" 0)))
+  (step (lambda ((c int)) -> bool (post c "preferredStatusBarStyle" 0)))
+  (step (lambda ((c int)) -> bool (node! c 5 5 "UIButton")))
+  (step (lambda ((c int)) -> bool (node! c 6 9 "UIScrollView")))
+  (step (lambda ((c int)) -> bool (post c "contentSizeCategoryDidChange:" 0)))
+  (step (lambda ((c int)) -> bool
+    (let ((note (fresh "NSObject")) (info (fresh "NSMutableDictionary")) (value (fresh "NSValue")))
+      ;; The fault can also hit a message of this step.
+      (if (= value 0) 0 (o/msg-2 info "setObject:forKey:" value (x-keyboard-key))) (post note "setUserInfo:" info) (post c "keyboardWillChangeFrame:" note))))
+  (step (lambda ((c int)) -> bool (post c "keyboardWillHide:" 0)))
+  (step (lambda ((c int)) -> bool (post c "setAllowedDeepLinkHosts:" (d0/array-of (list "a.example")))))
+  (step (lambda ((c int)) -> bool (post c "setAllowedImageHosts:" (d0/array-of (list "a.example")))))
+  (step (lambda ((c int)) -> bool
+    (let ((u (fresh "NSURL"))) (post u "setAbsoluteString:" (text "https://a.example/x")) (post u "setHost:" (text "a.example")) (post c "handleDeepLinkURL:" u)))))
+
+(def- effects! () -> bool !ffi
+  (step register!)
+  (step (lambda ((c int)) -> bool (post c "registerStandardNativeEffects" 0)))
+  (step (lambda ((c int)) -> bool
+    (batch! c 6 (cat (d0/record 1 6 "app.echo\nx") (d0/record 2 6 "app.echo\nx") (d0/record 3 6 "app.echo\nx") (d0/record 4 1 "5") (d0/record 5 4 "GET") (d0/record 6 6 "app.none\nx")))))
+  (k/drain)
+  (answer (d0/cell 51)) (k/drain)
+  (step (lambda ((c int)) -> bool (progn (d0/plan! 6 (list -21 -5)) (batch! c 3 (cat (d0/record 7 6 "app.echo\nx") (d0/record 8 3 "heavy") (d0/record 9 3 "selection"))))))
+  (k/drain) (d0/plan! 6 nil)
+  (step (lambda ((c int)) -> bool (batch! c 1 (d0/record 10 6 "native.clipboard\n{\"text\":\"w\"}"))))
+  (step (lambda ((c int)) -> bool (batch! c 1 (d0/record 11 6 "native.open_url\n{\"url\":\"https://x.example/a\"}"))))
+  (finish! 40 nil)
+  (step (lambda ((c int)) -> bool (progn (d0/cell! 42 (fresh "NSObject")) (batch! c 1 (d0/record 12 6 "native.share\n{\"text\":\"w\",\"url\":\"https://x.example/a\"}")))))
+  (finish! 41 t) (k/drain) (d0/cell! 42 0))
+
+(def- touch! ((c int) (slot i64) (ev i64)) -> bool !ffi
+  (let ((v (view-of c 7)) (g (fresh "UIGestureRecognizer")))
+    (if (= v 0) t (progn (x-slot c 7 slot g) (x-handler c 7 ev 100) (post g "setView:" v) (k/send-1 g "setState:" 3) (post c "touchFired:" g)))))
+(def- input! () -> bool !ffi
+  (step (lambda ((c int)) -> bool (post c "buttonTouchDown:" (view-of c 5))))
+  (step (lambda ((c int)) -> bool (post c "buttonTouchUp:" (view-of c 5))))
+  (step (lambda ((c int)) -> bool (progn (handles! c 5 2) (post c "touchFired:" (view-of c 5)))))
+  (step (lambda ((c int)) -> bool (node! c 7 7 "UIImageView")))
+  (step (lambda ((c int)) -> bool (touch! c 0 2)))
+  (step (lambda ((c int)) -> bool (touch! c 2 15)))
+  (step (lambda ((c int)) -> bool (touch! c 3 16)))
+  (step (lambda ((c int)) -> bool (post c "touchFired:" (fresh "UIRefreshControl"))))
+  (step (lambda ((c int)) -> bool (node! c 8 10 "UISwitch")))
+  (step (lambda ((c int)) -> bool (progn (handles! c 8 5) (k/send-1 (view-of c 8) "setOn:" 1) (post c "controlChanged:" (view-of c 8)))))
+  (step (lambda ((c int)) -> bool (node! c 9 6 "UITextField")))
+  (step (lambda ((c int)) -> bool (progn (handles! c 9 4) (k/send-1 (view-of c 9) "setText:" (text "a")) (post c "controlChanged:" (view-of c 9)))))
+  (step (lambda ((c int)) -> bool (progn (d0/plan! 3 (list -5)) (k/send-1 (view-of c 9) "setText:" (text "b")) (post c "controlChanged:" (view-of c 9))))))
+
+;; Rows 0 to 60 of 1,000, each 64 points high.
+(def- window! ((c int) (base int)) -> bool !ffi
+  (let ((w (k/area)))
+    (ffi-write-i32 w 0 6) (ffi-write-i32 w 4 1000) (ffi-write-i32 w 8 0) (ffi-write-i32 w 12 60) (ffi-write-i32 w 16 1024) (ffi-write-i64 w 24 1024000) (ffi-write-i64 w 32 base)
+    (ffi-write-i64 w 40 0) (ffi-write-i64 w 48 base) (ffi-write-i64 w 56 0) (ffi-write-i64 w 64 7) (if (live-p c 6) (progn (x-window c 6 w) t) t)))
+(def- scroll! ((c int) (y f64)) -> bool !ffi (let ((v (view-of c 6))) (k/set-rect v "setContentOffset:" 0.0 y 0.0 0.0) (post c "scrollViewDidScroll:" v)))
+(def- scrolls! () -> bool !ffi
+  (step (lambda ((c int)) -> bool (window! c 0))) (k/drain)
+  (step (lambda ((c int)) -> bool (scroll! c 20.0)))
+  (step (lambda ((c int)) -> bool (progn (d0/plan! 2 (list -102)) (scroll! c 900.0))))
+  (d0/plan! 21 (list 1)) (step (lambda ((c int)) -> bool (window! c 1024))) (k/drain)
+  (step (lambda ((c int)) -> bool (if (live-p c 6) (progn (x-scroll-to c 6 4000 0 7) t) t)))
+  (step (lambda ((c int)) -> bool (post c "primaryScrollView" 0)))
+  (step (lambda ((c int)) -> bool (let ((x (text "word"))) (x-measure c 224 3200 0 (d0/word-at x 48) 4 (+ (k/area) 200)) t))))
+
+(def- reloads! () -> bool !ffi
+  (step (lambda ((c int)) -> bool (post c "hotReloadDiffWithBytecodeData:" (d0/data-of "x"))))
+  (step (lambda ((c int)) -> bool (progn (d0/plan! 14 (list -5)) (post c "hotReloadDiffWithBytecodeData:" (d0/data-of "x")))))
+  (step (lambda ((c int)) -> bool (let ((p (+ (k/area) 200))) (ffi-write-i64 p 0 0) (o/msg-4 c "hotReloadDeltaAmdp:baseAmbc:flags:outAmbc:" (d0/data-of "d") (d0/data-of "b") 0 p) t)))
+  (step (lambda ((c int)) -> bool (progn (d0/plan! 22 (list -5)) (d0/cell! 44 3) (o/msg-2 c "hotReloadReplayTapeWithBytecodeData:flags:" (d0/data-of "x") 0) (d0/cell! 44 0))))
+  (step (lambda ((c int)) -> bool (post c "loadBytecodeData:" (d0/data-of "x"))))
+  (step (lambda ((c int)) -> bool (post c "clearDevErrorHud" 0))))
+
+;; The controller goes with a timer, a list and an answer that still wait.
+(def- ends! () -> bool !ffi
+  (step (lambda ((c int)) -> bool (batch! c 2 (cat (d0/record 20 1 "5") (d0/record 2 6 "app.echo\nx")))))
+  (step (lambda ((c int)) -> bool (window! c 0)))
+  (on-gone) (answer (d0/cell 51)) (k/drain) (k/release (d0/cell 51)) (d0/cell! 51 0))
+
+(def- all-steps () -> bool !ffi
+  (d0/cell! 48 (k/send-1 (k/new "AMUIKitViewController") "initWithPolicyMask:" 5))
+  (views!) (effects!) (input!) (scrolls!) (reloads!) (ends!))
+
+(def- probe ((name int)) -> i64 !ffi
+  (let ((rc (c-attach (x-optional))))
+    (if (= rc 0) nil (error (cat "attach " (str rc))))
+    (ffi-write-ptr (h/table) 8 (d-fp)) (d0/cells-clear 0) (d0/cell! 61 (k/new "NSObject")) (d0/cell! 52 (ob/block-descriptor (k/alloc 32)))
+    (d-hook 0 (ffi-callback on-clear () -> void)) (d-hook 1 (ffi-callback on-gone () -> void))
+    (let* ((memory (k/memory)) (pool (o/pool-push)) (_a (all-steps)) (_p (o/pool-pop pool)))
+      (k/total (list (k/check "the controller is gone" (= (controller) 0)) (k/check (cat "the host keeps " (str (- (k/memory) memory)) " blocks of memory") (= (k/memory) memory))
+        (k/check "no copied block is left" (= (k/blocks) 0)))))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

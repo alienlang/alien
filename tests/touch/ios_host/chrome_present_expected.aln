@@ -1,0 +1,1532 @@
+;;; tests/touch/ios_host/chrome_present_expected.aln -- The text of chrome_present_cases.aln, printed by chrome_present_probe.aln with HOST_CASE=text.
+;;;
+;;; AMUIKitHost.m printed the same text on the same double, with the safe-area fix of its Back bar, except where the new host differs on purpose:
+;;; - Native sheets get the page's light or dark style, and their delegate is an AMUIKitContext.
+;;; - The lowest sheet's presenter takes all sheets down. The Objective-C host asked each sheet, and a sheet under another one stayed.
+;;; - A push without a transition does not lay out at once, and a refused stack changes nothing at all.
+;;; - Without a top inset, as in landscape, a page starts below the stock Back bar and scrolls. The bar used to cover its first 56 points.
+;;; Print it again only for a change that is wanted, and give the reason here.
+
+(module chrome_present_expected
+  (export text)
+  (def text () -> str "= chrome:root
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+rc 0 0 again 0
+UIView bounds= 0.0 0.0 300.0 48.0 clipsToBounds=0
+UIView backgroundColor='blackColor' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=0
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:nav
+rc 0 0 again 0
+UIView backgroundColor='clearColor' bounds= 0.0 0.0 300.0 48.0 clipsToBounds=0
+  UIVisualEffectView bounds= 0.0 0.0 300.0 48.0 effect='style 10' frame= 0.0 0.0 300.0 48.0 userInteractionEnabled=0
+UIView backgroundColor='clearColor' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=0
+  UIVisualEffectView bounds= 0.0 0.0 199.0 43.0 effect='style 10' frame= 5.0 6.0 199.0 43.0 userInteractionEnabled=0
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:tabbar
+rc 0 0 again 0
+UIView backgroundColor='clearColor' bounds= 0.0 0.0 300.0 48.0 clipsToBounds=0
+ layer shadowColor='blackColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.14000000059604645 shadowRadius= 14.0
+  UIVisualEffectView bounds= 0.0 0.0 276.0 40.0 clipsToBounds=1 effect='style 8' frame= 12.0 4.0 276.0 40.0 userInteractionEnabled=0
+   layer borderColor='separatorColor 0.35' borderWidth= 0.5 cornerCurve='constant 16' cornerRadius= 20.0
+UIView backgroundColor='clearColor' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=0
+ layer shadowColor='blackColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.14000000059604645 shadowRadius= 14.0
+  UIVisualEffectView bounds= 0.0 0.0 199.0 43.0 effect='style 8' frame= 5.0 6.0 199.0 43.0 userInteractionEnabled=0
+clear 0 0 again 0
+UIView backgroundColor='rgba 1 2 3 4' bounds= 0.0 0.0 300.0 48.0 clipsToBounds=0
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:glass_pill
+rc 0 0 again 0
+UIView backgroundColor='clearColor' bounds= 0.0 0.0 300.0 48.0
+ layer borderColor='whiteColor 0.26' borderWidth= 0.5
+  UIVisualEffectView bounds= 0.0 0.0 300.0 48.0 clipsToBounds=1 effect='style 16' frame= 0.0 0.0 300.0 48.0 userInteractionEnabled=0
+   layer cornerRadius= 0.0
+UIView backgroundColor='clearColor' bounds= 5.0 6.0 199.0 43.0
+ layer borderColor='whiteColor 0.26' borderWidth= 0.5
+  UIVisualEffectView bounds= 0.0 0.0 199.0 43.0 clipsToBounds=1 effect='style 16' frame= 5.0 6.0 199.0 43.0 userInteractionEnabled=0
+   layer cornerRadius= 0.0
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:tab_active
+rc 0 0 again 0
+UIView backgroundColor='systemBlueColor 0.15' bounds= 0.0 0.0 300.0 48.0
+ layer cornerCurve='constant 16' cornerRadius= 18.0
+UIView backgroundColor='systemBlueColor 0.15' bounds= 5.0 6.0 199.0 43.0
+ layer cornerCurve='constant 16' cornerRadius= 18.0
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:chip
+rc 0 0 again 0
+UIView backgroundColor='secondarySystemFillColor' bounds= 0.0 0.0 300.0 48.0
+ layer borderColor='separatorColor 0.22' borderWidth= 0.5 cornerCurve='constant 16'
+UIView backgroundColor='secondarySystemFillColor' bounds= 5.0 6.0 199.0 43.0
+ layer borderColor='separatorColor 0.22' borderWidth= 0.5 cornerCurve='constant 16'
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:chip_active
+rc 0 0 again 0
+UIView backgroundColor='systemBlueColor' bounds= 0.0 0.0 300.0 48.0
+ layer borderWidth= 0.0 cornerCurve='constant 16'
+UIView backgroundColor='systemBlueColor' bounds= 5.0 6.0 199.0 43.0
+ layer borderWidth= 0.0 cornerCurve='constant 16'
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:action_btn
+rc 0 0 again 0
+UIView backgroundColor='secondarySystemFillColor' bounds= 0.0 0.0 300.0 48.0
+ layer cornerCurve='constant 16'
+UIView backgroundColor='secondarySystemFillColor' bounds= 5.0 6.0 199.0 43.0
+ layer cornerCurve='constant 16'
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:fab
+rc 0 0 again 0
+UIView backgroundColor='systemBlueColor' bounds= 0.0 0.0 300.0 48.0
+ layer cornerCurve='constant 16' shadowColor='systemBlueColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.30000001192092896 shadowRadius= 10.0
+UIView backgroundColor='systemBlueColor' bounds= 5.0 6.0 199.0 43.0
+ layer cornerCurve='constant 16' shadowColor='systemBlueColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.30000001192092896 shadowRadius= 10.0
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:card
+rc 0 0 again 0
+UIView bounds= 0.0 0.0 300.0 48.0
+ layer borderColor='whiteColor 0.1' borderWidth= 0.5 cornerCurve='constant 16' shadowOpacity= 0.0
+UIView bounds= 5.0 6.0 199.0 43.0
+ layer borderColor='whiteColor 0.1' borderWidth= 0.5 cornerCurve='constant 16' shadowOpacity= 0.0
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:heart_burst
+rc 0 0 again 0
+UIView bounds= 0.0 0.0 300.0 48.0
+ layer shadowColor='blackColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.41999998688697815 shadowRadius= 10.0
+UIView bounds= 5.0 6.0 199.0 43.0
+ layer shadowColor='blackColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.41999998688697815 shadowRadius= 10.0
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= chrome:unknown
+rc 0 0 again 0
+UIView bounds= 0.0 0.0 300.0 48.0
+UIView bounds= 5.0 6.0 199.0 43.0
+clear 0 0 again 0
+UIView backgroundColor='rgba 17 34 51 68' bounds= 5.0 6.0 199.0 43.0 clipsToBounds=1
+ layer borderColor='rgba 85 102 119 136' borderWidth= 1.5 cornerCurve='constant 16' cornerRadius= 2.5 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= bars follow bounds and safe area
+UIView backgroundColor='clearColor' bounds= 0.0 0.0 390.0 56.0 clipsToBounds=0
+  UIVisualEffectView bounds= 0.0 0.0 390.0 103.0 effect='style 10' frame= 0.0 -47.0 390.0 103.0 userInteractionEnabled=0
+UIView backgroundColor='clearColor' bounds= 0.0 0.0 390.0 83.0 clipsToBounds=0
+ layer shadowColor='blackColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.14000000059604645 shadowRadius= 14.0
+  UIVisualEffectView bounds= 0.0 0.0 366.0 75.0 clipsToBounds=1 effect='style 8' frame= 12.0 4.0 366.0 75.0 userInteractionEnabled=0
+   layer borderColor='separatorColor 0.35' borderWidth= 0.5 cornerCurve='constant 16' cornerRadius= 26.0
+UIView backgroundColor='clearColor' bounds= 0.0 0.0 120.0 40.0
+ layer borderColor='whiteColor 0.26' borderWidth= 0.5 cornerRadius= 13.0
+  UIVisualEffectView bounds= 0.0 0.0 120.0 40.0 clipsToBounds=1 effect='style 16' frame= 0.0 0.0 120.0 40.0 userInteractionEnabled=0
+   layer cornerRadius= 13.0
+UIView backgroundColor='clearColor' bounds= 0.0 0.0 820.0 44.0 clipsToBounds=0
+  UIVisualEffectView bounds= 0.0 0.0 820.0 64.0 effect='style 10' frame= 0.0 -20.0 820.0 64.0 userInteractionEnabled=0
+UIView backgroundColor='clearColor' bounds= 0.0 0.0 199.0 83.0 clipsToBounds=0
+ layer shadowColor='blackColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.14000000059604645 shadowRadius= 14.0
+  UIVisualEffectView bounds= 0.0 0.0 199.0 104.0 clipsToBounds=1 effect='style 8' frame= 0.0 0.0 199.0 104.0 userInteractionEnabled=0
+   layer borderColor='separatorColor 0.35' borderWidth= 0.5 cornerCurve='constant 16' cornerRadius= 26.0
+UIView backgroundColor='clearColor' bounds= 0.0 0.0 60.0 20.0
+ layer borderColor='whiteColor 0.26' borderWidth= 0.5 cornerRadius= 13.0
+  UIVisualEffectView bounds= 0.0 0.0 60.0 20.0 clipsToBounds=1 effect='style 16' frame= 0.0 0.0 60.0 20.0 userInteractionEnabled=0
+   layer cornerRadius= 13.0
+UIView backgroundColor='clearColor' bounds= 0.0 0.0 820.0 44.0 clipsToBounds=0
+ layer borderColor='whiteColor 0.26' borderWidth= 0.5 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UIVisualEffectView bounds= 0.0 0.0 820.0 44.0 clipsToBounds=1 effect='style 16' frame= 0.0 0.0 820.0 44.0 userInteractionEnabled=0
+   layer cornerRadius= 0.0
+= a chip inside a tab
+UIView
+  UILabel
+  UIView backgroundColor='systemBlueColor'
+   layer borderWidth= 0.0 cornerCurve='constant 16'
+    UILabel textColor='whiteColor'
+  UIButton
+  UIImageView
+  UIImageView
+  UITextField
+  UIView
+    UIView
+      UIButton
+        UILabel
+      UILabel
+        UILabel
+      UIImageView
+= the tab tints all but the chip
+UIView backgroundColor='systemBlueColor 0.15'
+ layer cornerCurve='constant 16' cornerRadius= 18.0
+  UILabel textColor='systemBlueColor'
+  UIView backgroundColor='systemBlueColor'
+   layer borderWidth= 0.0 cornerCurve='constant 16'
+    UILabel textColor='whiteColor'
+  UIButton titleColor='systemBlueColor'
+  UIImageView tintColor='systemBlueColor'
+  UIImageView
+  UITextField
+  UIView
+    UIView
+      UIButton titleColor='systemBlueColor'
+        UILabel
+      UILabel textColor='systemBlueColor'
+        UILabel textColor='systemBlueColor'
+      UIImageView tintColor='systemBlueColor'
+= a new color of a node under a tint
+slots 2 1 4 0 3 2 0
+UIView backgroundColor='systemBlueColor 0.15'
+ layer cornerCurve='constant 16' cornerRadius= 18.0
+  UILabel textColor='systemBlueColor'
+  UIView backgroundColor='systemBlueColor'
+   layer borderWidth= 0.0 cornerCurve='constant 16'
+    UILabel textColor='whiteColor'
+  UIButton titleColor='systemBlueColor'
+  UIImageView tintColor='systemBlueColor'
+  UIImageView
+  UITextField textColor='rgba 128 128 128 255'
+  UIView
+    UIView
+      UIButton titleColor='systemBlueColor'
+        UILabel
+      UILabel textColor='systemBlueColor'
+        UILabel textColor='systemBlueColor'
+      UIImageView tintColor='systemBlueColor'
+= a frame tints once more
+UILabel textColor='systemBlueColor'
+UILabel textColor=nil
+UILabel textColor='systemBlueColor'
+= the chip inherits
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UILabel textColor='systemBlueColor'
+= own colors come back
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UILabel textColor='rgba 255 0 0 255'
+  UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+    UILabel textColor='labelColor'
+  UIButton titleColor='rgba 0 255 0 255'
+  UIImageView tintColor='rgba 0 0 255 255'
+  UIImageView tintColor=nil
+  UITextField textColor='rgba 128 128 128 255'
+  UIView
+    UIView
+      UIButton titleColor='systemBlueColor'
+        UILabel
+      UILabel textColor='systemBlueColor'
+        UILabel textColor='systemBlueColor'
+      UIImageView tintColor='systemBlueColor'
+  UILabel textColor='labelColor'
+slots 2 1 4 5 6 0
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UILabel textColor='rgba 255 0 0 255'
+  UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+    UILabel textColor='labelColor'
+  UIButton titleColor=nil
+  UIImageView tintColor=nil
+  UIImageView tintColor=nil
+  UITextField textColor='rgba 128 128 128 255'
+  UIView
+    UIView
+      UIButton titleColor='systemBlueColor'
+        UILabel
+      UILabel textColor='systemBlueColor'
+        UILabel textColor='systemBlueColor'
+      UIImageView tintColor='systemBlueColor'
+  UILabel textColor='labelColor'
+= a tint and a restore from outside
+UIImageView tintColor='rgba 0 0 0 9'
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UILabel textColor='rgba 255 0 0 255'
+  UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+    UILabel textColor='labelColor'
+  UIButton titleColor='rgba 0 255 0 255'
+  UIImageView tintColor='rgba 0 0 255 255'
+  UIImageView tintColor=nil
+  UITextField textColor='rgba 128 128 128 255'
+  UIView
+    UIView
+      UIButton titleColor='systemBlueColor'
+        UILabel
+      UILabel textColor='systemBlueColor'
+        UILabel textColor='systemBlueColor'
+      UIImageView tintColor='systemBlueColor'
+  UILabel textColor='labelColor'
+= tinted text, title and icon roots
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UILabel backgroundColor='systemBlueColor 0.15' textColor='systemBlueColor'
+   layer cornerCurve='constant 16' cornerRadius= 18.0
+  UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+    UILabel textColor='labelColor'
+  UIButton backgroundColor='systemBlueColor' titleColor='whiteColor'
+   layer borderWidth= 0.0 cornerCurve='constant 16'
+  UIImageView backgroundColor='systemBlueColor 0.15' tintColor='systemBlueColor'
+   layer cornerCurve='constant 16' cornerRadius= 18.0
+  UIImageView tintColor=nil
+  UITextField textColor='rgba 128 128 128 255'
+  UIView
+    UIView
+      UIButton titleColor='systemBlueColor'
+        UILabel
+      UILabel textColor='systemBlueColor'
+        UILabel textColor='systemBlueColor'
+      UIImageView tintColor='systemBlueColor'
+  UILabel textColor='labelColor'
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UILabel backgroundColor='rgba 1 2 3 4' clipsToBounds=0 textColor='rgba 255 0 0 255'
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+    UILabel textColor='labelColor'
+  UIButton backgroundColor='rgba 1 2 3 4' clipsToBounds=0 titleColor='rgba 0 255 0 255'
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UIImageView backgroundColor='rgba 1 2 3 4' clipsToBounds=0 tintColor='rgba 0 0 255 255'
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UIImageView tintColor=nil
+  UITextField textColor='rgba 128 128 128 255'
+  UIView
+    UIView
+      UIButton titleColor='systemBlueColor'
+        UILabel
+      UILabel textColor='systemBlueColor'
+        UILabel textColor='systemBlueColor'
+      UIImageView tintColor='systemBlueColor'
+  UILabel textColor='labelColor'
+= a restore under a tint, and text inside a button
+UIView backgroundColor='systemBlueColor 0.15' clipsToBounds=0
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='constant 16' cornerRadius= 18.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UILabel backgroundColor='rgba 1 2 3 4' clipsToBounds=0 textColor='rgba 255 0 0 255'
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+    UILabel textColor='labelColor'
+  UIButton backgroundColor='rgba 1 2 3 4' clipsToBounds=0 titleColor='rgba 0 255 0 255'
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+    UILabel textColor=nil
+  UIImageView backgroundColor='rgba 1 2 3 4' clipsToBounds=0 tintColor='rgba 0 0 255 255'
+   layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+  UIImageView tintColor=nil
+  UITextField textColor='rgba 128 128 128 255'
+  UIView
+    UIView
+      UIButton titleColor='systemBlueColor'
+        UILabel
+      UILabel textColor='systemBlueColor'
+        UILabel textColor='systemBlueColor'
+      UIImageView tintColor='systemBlueColor'
+  UILabel textColor='labelColor'
+= a role without a tint keeps the text, and lets a tint through
+UILabel backgroundColor='systemBlueColor' clipsToBounds=0 textColor='rgba 255 0 0 255'
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='constant 16' cornerRadius= 0.0 shadowColor='systemBlueColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.30000001192092896 shadowRadius= 10.0
+UILabel textColor='systemBlueColor'
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+AMUIKitViewController setNeedsStatusBarAppearanceUpdate
+AMUIKitViewController setNeedsStatusBarAppearanceUpdate
+= a card on a light page
+UIView
+ layer borderWidth= 0.0 cornerCurve='constant 16' shadowColor='blackColor' shadowOffset= 0.0 3.0 shadowOpacity= 0.05999999865889549 shadowRadius= 10.0
+= a dark page
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+rc 0
+held back 1
+AMUIKitViewController setNeedsStatusBarAppearanceUpdate
+ran 1
+held back 0
+AMUIKitViewController overrideUserInterfaceStyle=2
+  UIView backgroundColor='blackColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 20.0 0.0 21.0 0.0
+    UIView
+UIView backgroundColor='blackColor' clipsToBounds=0
+UIView
+ layer borderColor='whiteColor 0.1' borderWidth= 0.5 cornerCurve='constant 16' shadowColor='blackColor' shadowOffset= 0.0 3.0 shadowOpacity= 0.0 shadowRadius= 10.0
+UIView backgroundColor='rgba 0 0 0 5'
+ layer borderColor='separatorColor 0.22' borderWidth= 0.5 cornerCurve='constant 16'
+= the same page again
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+rc 0
+held back 0
+ran 0
+= a card on a dark page
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='whiteColor 0.1' borderWidth= 0.5 cornerCurve='constant 16' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= a light page
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+rc 0
+held back 1
+AMUIKitViewController setNeedsStatusBarAppearanceUpdate
+held back 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 20.0 0.0 21.0 0.0
+    UIView
+UIView backgroundColor='systemGroupedBackgroundColor' clipsToBounds=0
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='whiteColor 0.1' borderWidth= 0.0 cornerCurve='constant 16' cornerRadius= 0.0 shadowColor='blackColor' shadowOffset= 0.0 3.0 shadowOpacity= 0.05999999865889549 shadowRadius= 10.0
+UIView backgroundColor='rgba 0 0 0 5'
+ layer borderColor='separatorColor 0.22' borderWidth= 0.5 cornerCurve='constant 16'
+= a light page by its color
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+AMUIKitViewController setNeedsStatusBarAppearanceUpdate
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+AMUIKitViewController setNeedsStatusBarAppearanceUpdate
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 20.0 0.0 21.0 0.0
+    UIView
+UIView backgroundColor='rgba 1 2 3 4' clipsToBounds=0
+ layer borderColor='whiteColor 0.1' borderWidth= 0.0 cornerCurve='constant 16' cornerRadius= 0.0 shadowColor='blackColor' shadowOffset= 0.0 3.0 shadowOpacity= 0.05999999865889549 shadowRadius= 10.0
+dark cards 0
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+AMUIKitViewController setNeedsStatusBarAppearanceUpdate
+dark cards 40
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+AMUIKitViewController setNeedsStatusBarAppearanceUpdate
+= a page without a color
+ran 0
+= a burst covers an image
+UIImageView image='heart.fill'
+ layer shadowColor='blackColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.41999998688697815 shadowRadius= 10.0
+UIView
+ layer shadowColor='blackColor' shadowOffset= 0.0 4.0 shadowOpacity= 0.41999998688697815 shadowRadius= 10.0
+= the image comes back, not its clipping
+image source 1002 'photo-7'
+symbol gone yes
+rc 0 0 0
+UIImageView backgroundColor='rgba 1 2 3 4' clipsToBounds=0 image=nil
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+UIImageView backgroundColor='rgba 1 2 3 4' clipsToBounds=0 image=nil
+ layer borderColor='rgba 0 0 0 2' borderWidth= 0.0 cornerCurve='rgba 0 0 0 1' cornerRadius= 0.0 shadowColor='rgba 0 0 0 3' shadowOffset= 0.5 -3.0 shadowOpacity= 0.0 shadowRadius= 3.0
+= push a screen with a stock bar
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1121 epoch 19 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Inbox' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1121 target=AMUIKitViewController title='Back' titleColor=nil
+= its shadow goes
+settled 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Inbox' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1121 target=AMUIKitViewController title='Back' titleColor=nil
+= push a fade under an authored bar
+UIView layoutIfNeeded
+UIView setAlpha: 0.0
+animate 0.22 delay 0.0 options 131072
+UIView setAlpha: 1.0
+rc 0 entries 2 sheets 0 tag 1138 epoch 20 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=5 with 2
+    UIView accessibilityViewIsModal=1 alpha= 1.0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1
+      UIView
+        UIView
+        UIView backgroundColor='clearColor' clipsToBounds=0
+          UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+settled 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=5 with 2
+    UIView accessibilityViewIsModal=1 alpha= 1.0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1
+      UIView
+        UIView
+        UIView backgroundColor='clearColor' clipsToBounds=0
+          UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= push without a transition
+rc 0 entries 3 sheets 0 tag 1155 epoch 21 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=5 with 2
+    UIView accessibilityViewIsModal=0 alpha= 1.0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1 with 1
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1155 target=AMUIKitViewController title='Back' titleColor=nil
+= push a root that is a bar
+rc 0 entries 4 sheets 0 tag 4294967284 epoch 22 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=5 with 2
+    UIView accessibilityViewIsModal=0 alpha= 1.0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1 with 1
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+settled 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=5 with 2
+    UIView accessibilityViewIsModal=0 alpha= 1.0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1 with 1
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= pop a slide
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 3 sheets 0 tag 1155 epoch 21 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=5 with 2
+    UIView accessibilityViewIsModal=0 alpha= 1.0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1 with 1
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1155 target=AMUIKitViewController title='Back' titleColor=nil
+= the snapshot goes
+settled 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=5 with 2
+    UIView accessibilityViewIsModal=0 alpha= 1.0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1 with 1
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1155 target=AMUIKitViewController title='Back' titleColor=nil
+= pop without a transition
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 2 sheets 0 tag 1138 epoch 20 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=5 with 2
+    UIView accessibilityViewIsModal=1 alpha= 1.0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+      UIView
+        UIView
+        UIView backgroundColor='clearColor' clipsToBounds=0
+          UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= pop a fade
+snapshot 0
+spring 0.3 damping 0.94
+UISnapshotView setAlpha: 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1121 epoch 19 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=5 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 2
+    UISnapshotView accessibilityElementsHidden=1 alpha= 0.0 bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 userInteractionEnabled=0
+settled 1
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=5 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Inbox' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1121 target=AMUIKitViewController title='Back' titleColor=nil
+= a new transition of a screen with a stock bar
+UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+  UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0
+  UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+      UIView center= 0.0 -62.0
+    UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+     layer cornerRadius= 0.0
+      UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Inbox' textAlignment=1
+      UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1121 target=AMUIKitViewController title='Back' titleColor=nil
+= pop the last one with a parallax
+snapshot 0
+UIView setTransform: 1.0 0.0 0.0 1.0 -93.6 0.0
+spring 0.3 damping 0.94
+UISnapshotView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 0 sheets 0 tag 0 epoch 0 instance 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UISnapshotView accessibilityElementsHidden=1 bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 390.0 0.0 userInteractionEnabled=0
+settled 1
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0
+= a new stack animates its last screen only
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 3 sheets 0 tag 1155 epoch 27 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 with 2
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1 with 1
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1155 target=AMUIKitViewController title='Back' titleColor=nil
+settled 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 with 2
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1 with 1
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1155 target=AMUIKitViewController title='Back' titleColor=nil
+= another screen of the same depth
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 3 sheets 0 tag 1171 epoch 28 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 with 2
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1 with 1
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= a pop without a snapshot
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 2 sheets 0 tag 1138 epoch 28 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=1 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+      UIView
+        UIView
+        UIView backgroundColor='clearColor' clipsToBounds=0
+          UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= reduce motion
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1121 epoch 28 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Inbox' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1121 target=AMUIKitViewController title='Back' titleColor=nil
+rc 0 entries 2 sheets 0 tag 1138 epoch 31 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2
+      UIView
+        UIView
+        UIView backgroundColor='clearColor' clipsToBounds=0
+          UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+settled 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2
+      UIView
+        UIView
+        UIView backgroundColor='clearColor' clipsToBounds=0
+          UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+snapshot 0
+UIView setTransform: 1.0 0.0 0.0 1.0 -93.6 0.0
+spring 0.3 damping 0.94
+UISnapshotView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= a slide moves the screen below, too
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView layoutIfNeeded
+UIView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+spring 0.34 damping 0.92
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 -93.6 0.0
+rc 0 entries 1 sheets 0 tag 1121 epoch 32 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.3199999928474426 shadowRadius= 16.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+          UIView
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Inbox' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1121 target=AMUIKitViewController title='Back' titleColor=nil
+settled 1
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.0 shadowRadius= 16.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+          UIView
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Inbox' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1121 target=AMUIKitViewController title='Back' titleColor=nil
+UIView layoutIfNeeded
+UIView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+spring 0.34 damping 0.92
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 -93.6 0.0
+rc 0 entries 2 sheets 0 tag 1186 epoch 33 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.3199999928474426 shadowRadius= 16.0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+settled 1
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.0 shadowRadius= 16.0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+UIView layoutIfNeeded
+UIView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+spring 0.34 damping 0.92
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 -93.6 0.0
+rc 0 entries 3 sheets 0 tag 1155 epoch 34 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 1
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.3199999928474426 shadowRadius= 16.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Stock' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1155 target=AMUIKitViewController title='Back' titleColor=nil
+settled 1
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 1
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.0 shadowRadius= 16.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Stock' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1155 target=AMUIKitViewController title='Back' titleColor=nil
+= a pop puts the snapshot where the screen was
+snapshot 0
+UIView setTransform: 1.0 0.0 0.0 1.0 -93.6 0.0
+spring 0.3 damping 0.94
+UISnapshotView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 2 sheets 0 tag 1186 epoch 33 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 1
+    UISnapshotView accessibilityElementsHidden=1 bounds= 0.0 0.0 380.0 800.0 frame= 3.0 4.0 380.0 800.0 transform= 1.0 0.0 0.0 1.0 390.0 0.0 userInteractionEnabled=0
+settled 1
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.0 shadowRadius= 16.0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= a transition for an authored screen, and for a view that is none
+UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+  UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0
+  UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 -93.6 0.0
+   layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.0 shadowRadius= 16.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+      UIView center= 0.0 -62.0
+        UIView
+    UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+     layer cornerRadius= 0.0
+      UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Inbox' textAlignment=1
+      UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1121 target=AMUIKitViewController title='Back' titleColor=nil
+  UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=7 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+   layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.0 shadowRadius= 16.0
+    UIView backgroundColor='clearColor' clipsToBounds=0
+      UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= a pop leaves the tags of the kept screens
+snapshot 0
+spring 0.3 damping 0.94
+UISnapshotView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1121 epoch 32 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 2
+    UISnapshotView accessibilityElementsHidden=1 bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 390.0 0.0 userInteractionEnabled=0
+= a push reads them again
+UIView layoutIfNeeded
+UIView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+spring 0.34 damping 0.92
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 -93.6 0.0
+rc 0 entries 2 sheets 0 tag 1186 epoch 37 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=3 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UISnapshotView accessibilityElementsHidden=1 bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 390.0 0.0 userInteractionEnabled=0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=6 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.3199999928474426 shadowRadius= 16.0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+UIView layoutIfNeeded
+UIView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+spring 0.34 damping 0.92
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 -93.6 0.0
+rc 0 entries 3 sheets 0 tag 1155 epoch 38 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=3 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UISnapshotView accessibilityElementsHidden=1 bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 390.0 0.0 userInteractionEnabled=0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=8 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 1
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.3199999928474426 shadowRadius= 16.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Stock' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1155 target=AMUIKitViewController title='Back' titleColor=nil
+= a pop while the host is still
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 2 sheets 0 tag 1186 epoch 37 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=3 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UISnapshotView accessibilityElementsHidden=1 bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 390.0 0.0 userInteractionEnabled=0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=8 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.3199999928474426 shadowRadius= 16.0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+settled 3
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=3 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=8 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.0 shadowRadius= 16.0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+snapshot 0
+spring 0.3 damping 0.94
+UISnapshotView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= a new stack slides in over the root view
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView layoutIfNeeded
+UIView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+spring 0.34 damping 0.92
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 -93.6 0.0
+rc 0 entries 2 sheets 0 tag 1186 epoch 40 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=3 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=8 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.3199999928474426 shadowRadius= 16.0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+settled 1
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=3 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=8 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.0 shadowRadius= 16.0
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+snapshot 0
+spring 0.3 damping 0.94
+UISnapshotView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= bars before the phone turns
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 2 sheets 0 tag 1298 epoch 40 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIView
+        UIView backgroundColor='clearColor' clipsToBounds=0
+          UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= after
+UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 820.0 390.0 safeAreaInsets= 0.0 62.0 21.0 62.0
+  UIView bounds= 0.0 0.0 820.0 390.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+  UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 820.0 390.0 frame= 0.0 0.0 390.0 820.0 tag=0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 820.0 313.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 820.0 313.0 scrollEnabled=1 scrollsToTop=0
+      UIView center= 0.0 -62.0
+    UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 696.0 56.0 frame= 62.0 0.0 696.0 56.0
+     layer cornerRadius= 0.0
+      UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Turn' textAlignment=1
+      UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1281 target=AMUIKitViewController title='Back' titleColor=nil
+  UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 820.0 390.0 frame= 0.0 0.0 390.0 820.0 tag=0
+    UIView
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= and back
+UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+  UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+  UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+      UIView center= 0.0 -62.0
+    UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+     layer cornerRadius= 0.0
+      UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Turn' textAlignment=1
+      UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1281 target=AMUIKitViewController title='Back' titleColor=nil
+  UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+    UIView
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= no room between the insets
+UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 200.0 900.0 200.0
+  UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+  UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 0.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 0.0 scrollEnabled=1 scrollsToTop=0
+      UIView center= 0.0 -62.0
+    UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 0.0 56.0 frame= 200.0 62.0 0.0 56.0
+     layer cornerRadius= 0.0
+      UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Turn' textAlignment=1
+      UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1281 target=AMUIKitViewController title='Back' titleColor=nil
+  UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+    UIView
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= a little room, and a sliver of an inset
+UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 0.5 1.0 763.0 2.0
+  UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+  UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 0.5 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.5 390.0 0.5 scrollEnabled=1 scrollsToTop=0
+      UIView center= 0.0 -62.0
+    UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 387.0 56.0 frame= 1.0 0.5 387.0 56.0
+     layer cornerRadius= 0.0
+      UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Turn' textAlignment=1
+      UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1281 target=AMUIKitViewController title='Back' titleColor=nil
+  UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+    UIView
+      UIView backgroundColor='clearColor' clipsToBounds=0
+        UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+= three screens, two stock bars, moved bounds
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 2 sheets 0 tag 1330 epoch 43 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Second' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1330 target=AMUIKitViewController title='Back' titleColor=nil
+UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 10.0 11.0 12.0 13.0
+  UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+  UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 742.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 66.0 390.0 742.0 scrollEnabled=1 scrollsToTop=0
+      UIView center= 0.0 -62.0
+    UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 366.0 56.0 frame= 11.0 10.0 366.0 56.0
+     layer cornerRadius= 0.0
+      UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Turn' textAlignment=1
+      UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1281 target=AMUIKitViewController title='Back' titleColor=nil
+  UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 5.0 6.0 300.0 500.0 frame= 0.0 0.0 390.0 820.0 tag=0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 300.0 422.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 5.0 72.0 300.0 422.0 scrollEnabled=1 scrollsToTop=0
+      UIView center= 0.0 -62.0
+    UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 276.0 56.0 frame= 11.0 10.0 276.0 56.0
+     layer cornerRadius= 0.0
+      UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Second' textAlignment=1
+      UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1330 target=AMUIKitViewController title='Back' titleColor=nil
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 10.0 11.0 12.0 13.0
+  UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+  UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 742.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 66.0 390.0 742.0 scrollEnabled=1 scrollsToTop=0
+      UIView center= 0.0 -62.0
+    UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 366.0 56.0 frame= 11.0 10.0 366.0 56.0
+     layer cornerRadius= 0.0
+      UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Turn' textAlignment=1
+      UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1281 target=AMUIKitViewController title='Back' titleColor=nil
+= an alert has no bar
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1313 epoch 41 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='white 0.0 0.45' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1313 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=45 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 320.0 240.0 frame= 35.0 290.0 320.0 240.0
+       layer cornerRadius= 14.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 320.0 132.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 320.0 132.0 scrollsToTop=0
+          UIView center= 0.0 -62.0
+        UILabel autoresizingMask=0 bounds= 0.0 0.0 280.0 44.0 frame= 20.0 12.0 280.0 44.0 text='Alert' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 280.0 40.0 events=64 frame= 20.0 188.0 280.0 40.0 tag=1313 target=AMUIKitViewController title='Dismiss' titleColor=nil
+UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 0.0 0.0 0.0 0.0
+  UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+  UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='white 0.0 0.45' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+    UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1313 target=AMUIKitViewController title='' titleColor=nil
+    UIView autoresizingMask=45 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 320.0 240.0 frame= 35.0 290.0 320.0 240.0
+     layer cornerRadius= 14.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 320.0 132.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 320.0 132.0 scrollsToTop=0
+        UIView center= 0.0 -62.0
+      UILabel autoresizingMask=0 bounds= 0.0 0.0 280.0 44.0 frame= 20.0 12.0 280.0 44.0 text='Alert' textAlignment=1
+      UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 280.0 40.0 events=64 frame= 20.0 188.0 280.0 40.0 tag=1313 target=AMUIKitViewController title='Dismiss' titleColor=nil
+= a stock bar without a top inset
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1281 epoch 42 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 0.0 5.0 34.0 6.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 730.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 390.0 730.0 scrollEnabled=1 scrollsToTop=0
+        UIView center= 0.0 0.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 379.0 56.0 frame= 5.0 0.0 379.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 235.0 56.0 frame= 72.0 0.0 235.0 56.0 text='Turn' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1281 target=AMUIKitViewController title='Back' titleColor=nil
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= a sheet card
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView layoutIfNeeded
+UIView setAlpha: 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 820.0
+spring 0.34 damping 0.9
+UIView setAlpha: 1.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1441 epoch 50 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 alpha= 1.0 autoresizingMask=18 backgroundColor='white 0.0 0.35' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1441 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 350.0 724.0 frame= 20.0 48.0 350.0 724.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+       layer cornerRadius= 16.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 350.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 350.0 668.0 scrollsToTop=0
+          UIView center= 0.0 -62.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 250.0 44.0 frame= 20.0 8.0 250.0 44.0 text='Sheet'
+        UIButton action=dismissPresentation: autoresizingMask=1 bounds= 0.0 0.0 72.0 44.0 events=64 frame= 270.0 8.0 72.0 44.0 tag=1441 target=AMUIKitViewController title='Dismiss' titleColor=nil
+settled 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 alpha= 1.0 autoresizingMask=18 backgroundColor='white 0.0 0.35' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1441 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 350.0 724.0 frame= 20.0 48.0 350.0 724.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+       layer cornerRadius= 16.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 350.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 350.0 668.0 scrollsToTop=0
+          UIView center= 0.0 -62.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 250.0 44.0 frame= 20.0 8.0 250.0 44.0 text='Sheet'
+        UIButton action=dismissPresentation: autoresizingMask=1 bounds= 0.0 0.0 72.0 44.0 events=64 frame= 270.0 8.0 72.0 44.0 tag=1441 target=AMUIKitViewController title='Dismiss' titleColor=nil
+= an alert over it
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView layoutIfNeeded
+UIView setAlpha: 0.0
+UIView setTransform: 1.08 0.0 0.0 1.08 0.0 0.0
+spring 0.24 damping 0.86
+UIView setAlpha: 1.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 2 sheets 0 tag 1458 epoch 51 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='white 0.0 0.35' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 with 2
+    UIView accessibilityViewIsModal=1 alpha= 1.0 autoresizingMask=18 backgroundColor='white 0.0 0.45' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1458 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=45 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 320.0 240.0 frame= 35.0 290.0 320.0 240.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+       layer cornerRadius= 14.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 320.0 132.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 320.0 132.0 scrollsToTop=0
+          UIView center= 0.0 -62.0
+        UILabel autoresizingMask=0 bounds= 0.0 0.0 280.0 44.0 frame= 20.0 12.0 280.0 44.0 text='Over it' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 280.0 40.0 events=64 frame= 20.0 188.0 280.0 40.0 tag=1458 target=AMUIKitViewController title='Dismiss' titleColor=nil
+= the alert alone, with a bad title
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1457 epoch 52 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='white 0.0 0.45' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1457 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=45 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 320.0 240.0 frame= 35.0 290.0 320.0 240.0
+       layer cornerRadius= 14.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 320.0 132.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 320.0 132.0 scrollsToTop=0
+          UIView center= 0.0 -62.0
+        UILabel autoresizingMask=0 bounds= 0.0 0.0 280.0 44.0 frame= 20.0 12.0 280.0 44.0 text='' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 280.0 40.0 events=64 frame= 20.0 188.0 280.0 40.0 tag=1457 target=AMUIKitViewController title='Dismiss' titleColor=nil
+= cards without motion
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1441 epoch 53 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='white 0.0 0.35' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1441 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 350.0 724.0 frame= 20.0 48.0 350.0 724.0
+       layer cornerRadius= 16.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 350.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 350.0 668.0 scrollsToTop=0
+          UIView center= 0.0 -62.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 250.0 44.0 frame= 20.0 8.0 250.0 44.0 text=''
+        UIButton action=dismissPresentation: autoresizingMask=1 bounds= 0.0 0.0 72.0 44.0 events=64 frame= 270.0 8.0 72.0 44.0 tag=1441 target=AMUIKitViewController title='Dismiss' titleColor=nil
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= no motion while the host is still
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1457 epoch 54 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='white 0.0 0.45' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1457 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=45 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 320.0 240.0 frame= 35.0 290.0 320.0 240.0
+       layer cornerRadius= 14.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 320.0 132.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 320.0 132.0 scrollsToTop=0
+          UIView center= 0.0 -62.0
+        UILabel autoresizingMask=0 bounds= 0.0 0.0 280.0 44.0 frame= 20.0 12.0 280.0 44.0 text='Still' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 280.0 40.0 events=64 frame= 20.0 188.0 280.0 40.0 tag=1457 target=AMUIKitViewController title='Dismiss' titleColor=nil
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= a card whose content has a bar
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1457 epoch 54 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='white 0.0 0.45' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1457 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=45 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 320.0 240.0 frame= 35.0 290.0 320.0 240.0
+       layer cornerRadius= 14.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 320.0 132.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 320.0 132.0 scrollsToTop=0
+          UIView center= 0.0 -62.0
+            UIView backgroundColor='clearColor' clipsToBounds=0
+              UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+        UILabel autoresizingMask=0 bounds= 0.0 0.0 280.0 44.0 frame= 20.0 12.0 280.0 44.0 text='Bar' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 280.0 40.0 events=64 frame= 20.0 188.0 280.0 40.0 tag=1457 target=AMUIKitViewController title='Dismiss' titleColor=nil
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= cards on a tiny screen
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 2 sheets 0 tag 1458 epoch 55 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 3.0 4.0 39.0 90.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=0 autoresizingMask=18 backgroundColor='white 0.0 0.35' bounds= 0.0 0.0 39.0 90.0 frame= 3.0 4.0 39.0 90.0 with 2
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='white 0.0 0.45' bounds= 0.0 0.0 39.0 90.0 frame= 3.0 4.0 39.0 90.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 39.0 90.0 events=64 frame= 0.0 0.0 39.0 90.0 tag=1458 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=45 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 200.0 240.0 frame= -80.5 -75.0 200.0 240.0
+       layer cornerRadius= 14.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 200.0 132.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 frame= 0.0 56.0 200.0 132.0 scrollsToTop=0
+          UIView center= 0.0 -62.0
+            UIView backgroundColor='clearColor' clipsToBounds=0
+              UIVisualEffectView bounds= 0.0 0.0 0.0 62.0 effect='style 10' frame= 0.0 -62.0 0.0 62.0 userInteractionEnabled=0
+        UILabel autoresizingMask=0 bounds= 0.0 0.0 160.0 44.0 frame= 20.0 12.0 160.0 44.0 text='A' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 160.0 40.0 events=64 frame= 20.0 188.0 160.0 40.0 tag=1458 target=AMUIKitViewController title='Dismiss' titleColor=nil
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= no window, no native sheet
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView layoutIfNeeded
+UIView setAlpha: 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 820.0
+spring 0.34 damping 0.9
+UIView setAlpha: 1.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1521 epoch 60 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 alpha= 1.0 autoresizingMask=18 backgroundColor='white 0.0 0.35' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1521 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 350.0 724.0 frame= 20.0 48.0 350.0 724.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+       layer cornerRadius= 16.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 350.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 0.0 56.0 350.0 668.0 scrollsToTop=0
+          UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 250.0 44.0 frame= 20.0 8.0 250.0 44.0 text='First'
+        UIButton action=dismissPresentation: autoresizingMask=1 bounds= 0.0 0.0 72.0 44.0 events=64 frame= 270.0 8.0 72.0 44.0 tag=1521 target=AMUIKitViewController title='Dismiss' titleColor=nil
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= a native sheet
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+rc 0 entries 1 sheets 1 tag 1521 epoch 61 instance 0 sheet
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'mediumDetent' 'custom alien.sheet.large' 100.0 400.0 prefersGrabberVisible=1 selectedDetentIdentifier='constant 22'
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+= a sheet on a sheet
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+present animated 1
+rc 0 entries 2 sheets 2 tag 1538 epoch 62 instance 0 sheet
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'mediumDetent' 'custom alien.sheet.large' 100.0 400.0 prefersGrabberVisible=1 selectedDetentIdentifier='constant 22'
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'mediumDetent' prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 18.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 80.0 center= 0.0 -22.0
+= the lower one alone again
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+rc 0 entries 1 sheets 1 tag 1521 epoch 63 instance 0 sheet
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'mediumDetent' 'custom alien.sheet.large' 100.0 400.0 prefersGrabberVisible=1 selectedDetentIdentifier='constant 22'
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+= none
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 0 sheets 0 tag 0 epoch 0 instance 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+= two at once, an alert on them
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+present animated 1
+UIView layoutIfNeeded
+UIView setAlpha: 0.0
+UIView setTransform: 1.08 0.0 0.0 1.08 0.0 0.0
+spring 0.24 damping 0.86
+UIView setAlpha: 1.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 3 sheets 2 tag 1555 epoch 65 instance 0 overlay sheet
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 alpha= 1.0 autoresizingMask=18 backgroundColor='white 0.0 0.45' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1555 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=45 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 320.0 240.0 frame= 35.0 290.0 320.0 240.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+       layer cornerRadius= 14.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 320.0 132.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 59.0 frame= 0.0 56.0 320.0 132.0 scrollsToTop=0
+          UIView bounds= 0.0 0.0 0.0 121.0 center= 0.0 -1.5
+        UILabel autoresizingMask=0 bounds= 0.0 0.0 280.0 44.0 frame= 20.0 12.0 280.0 44.0 text='Alert' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 280.0 40.0 events=64 frame= 20.0 188.0 280.0 40.0 tag=1555 target=AMUIKitViewController title='Dismiss' titleColor=nil
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'custom alien.sheet.large' 100.0 400.0 prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'mediumDetent' prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 18.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 80.0 center= 0.0 -22.0
+= three sheets, and the page turns dark under them
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+present animated 1
+present animated 1
+rc 0 entries 3 sheets 3 tag 1555 epoch 65 instance 0 sheet
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'custom alien.sheet.large' 100.0 400.0 prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'mediumDetent' prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 18.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 80.0 center= 0.0 -22.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'custom alien.sheet.large' 100.0 121.0 prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 59.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 121.0 center= 0.0 -1.5
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+AMUIKitViewController setNeedsStatusBarAppearanceUpdate
+AMUIKitViewController overrideUserInterfaceStyle=2
+  UIView backgroundColor='blackColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=2
+ presentation delegate=AMUIKitContext detents= 'custom alien.sheet.large' 100.0 400.0 prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=2
+ presentation delegate=AMUIKitContext detents= 'mediumDetent' prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 18.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 80.0 center= 0.0 -22.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=2
+ presentation delegate=AMUIKitContext detents= 'custom alien.sheet.large' 100.0 121.0 prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 59.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 121.0 center= 0.0 -1.5
+CATransaction begin
+CATransaction setDisableActions: 1
+CATransaction commit
+AMUIKitViewController setNeedsStatusBarAppearanceUpdate
+= a screen instead
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1569 epoch 66 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Screen' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1569 target=AMUIKitViewController title='Back' titleColor=nil
+= a screen slides in over a sheet and the root view
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+UIView layoutIfNeeded
+UIView setTransform: 1.0 0.0 0.0 1.0 390.0 0.0
+spring 0.34 damping 0.92
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 -93.6 0.0
+rc 0 entries 2 sheets 1 tag 1570 epoch 66 instance 0 overlay sheet
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 -93.6 0.0 with 0
+    UIView accessibilityViewIsModal=1 autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0 tag=2 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+     layer shadowColor='blackColor' shadowOffset= -6.0 0.0 shadowOpacity= 0.3199999928474426 shadowRadius= 16.0
+      UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 18.0 frame= 0.0 118.0 390.0 668.0 scrollEnabled=1 scrollsToTop=0
+        UIView bounds= 0.0 0.0 0.0 80.0 center= 0.0 -22.0
+      UIView autoresizingMask=2 backgroundColor='secondarySystemBackgroundColor' bounds= 0.0 0.0 390.0 56.0 frame= 0.0 62.0 390.0 56.0
+       layer cornerRadius= 0.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 246.0 56.0 frame= 72.0 0.0 246.0 56.0 text='Screen' textAlignment=1
+        UIButton action=dismissPresentation: autoresizingMask=0 bounds= 0.0 0.0 64.0 40.0 events=64 frame= 8.0 8.0 64.0 40.0 tag=1570 target=AMUIKitViewController title='Back' titleColor=nil
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'custom alien.sheet.large' 100.0 400.0 prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= above what the app presents
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+rc 0 entries 1 sheets 1 tag 1521 epoch 67 instance 0 sheet
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+UIViewController
+UIViewController modalInPresentation=1 modalPresentationStyle=1 overrideUserInterfaceStyle=1
+ presentation delegate=AMUIKitContext detents= 'custom alien.sheet.large' 100.0 400.0 prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 0 sheets 0 tag 0 epoch 0 instance 0
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+UIViewController
+= a sheet of a page that has no color
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+rc 0 entries 1 sheets 1 tag 1521 epoch 69 instance 0 sheet
+AMUIKitViewController overrideUserInterfaceStyle=0
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+UIViewController modalInPresentation=1 modalPresentationStyle=1
+ presentation delegate=AMUIKitContext detents= 'custom alien.sheet.large' 100.0 400.0 prefersGrabberVisible=1
+  UIView backgroundColor='systemBackgroundColor' bounds= 1.0 2.0 390.0 700.0
+    UIScrollView autoresizingMask=18 bounds= 0.0 0.0 390.0 700.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 1.0 2.0 390.0 700.0 scrollsToTop=1
+      UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= without the system's custom heights
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView layoutIfNeeded
+UIView setAlpha: 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 820.0
+spring 0.34 damping 0.9
+UIView setAlpha: 1.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1521 epoch 69 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 alpha= 1.0 autoresizingMask=18 backgroundColor='white 0.0 0.35' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1521 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 350.0 724.0 frame= 20.0 48.0 350.0 724.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+       layer cornerRadius= 16.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 350.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 0.0 56.0 350.0 668.0 scrollsToTop=0
+          UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 250.0 44.0 frame= 20.0 8.0 250.0 44.0 text='First'
+        UIButton action=dismissPresentation: autoresizingMask=1 bounds= 0.0 0.0 72.0 44.0 events=64 frame= 270.0 8.0 72.0 44.0 tag=1521 target=AMUIKitViewController title='Dismiss' titleColor=nil
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= a legacy app
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView layoutIfNeeded
+UIView setAlpha: 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 820.0
+spring 0.34 damping 0.9
+UIView setAlpha: 1.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+rc 0 entries 1 sheets 0 tag 1521 epoch 70 instance 0 overlay
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=set
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0 with 0
+    UIView accessibilityViewIsModal=1 alpha= 1.0 autoresizingMask=18 backgroundColor='white 0.0 0.35' bounds= 0.0 0.0 390.0 820.0 frame= 0.0 0.0 390.0 820.0
+      UIButton action=dismissPresentation: autoresizingMask=18 bounds= 0.0 0.0 390.0 820.0 events=64 frame= 0.0 0.0 390.0 820.0 tag=1521 target=AMUIKitViewController title='' titleColor=nil
+      UIView autoresizingMask=18 backgroundColor='systemBackgroundColor' bounds= 0.0 0.0 350.0 724.0 frame= 20.0 48.0 350.0 724.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+       layer cornerRadius= 16.0
+        UIScrollView autoresizingMask=18 bounds= 0.0 0.0 350.0 668.0 clipsToBounds=1 contentInsetAdjustmentBehavior=2 contentSize= 0.0 338.0 frame= 0.0 56.0 350.0 668.0 scrollsToTop=0
+          UIView bounds= 0.0 0.0 0.0 400.0 center= 0.0 138.0
+        UILabel autoresizingMask=2 bounds= 0.0 0.0 250.0 44.0 frame= 20.0 8.0 250.0 44.0 text='First'
+        UIButton action=dismissPresentation: autoresizingMask=1 bounds= 0.0 0.0 72.0 44.0 events=64 frame= 270.0 8.0 72.0 44.0 tag=1521 target=AMUIKitViewController title='Dismiss' titleColor=nil
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= Back, twice, as the app keeps the screen
+pop to 1 at epoch 0
+pop to 1 at epoch 0
+= a refused pop
+pop to 1 at epoch 0
+= Back of the covered screen
+pop to 0 at epoch 0
+= a control of the app with the same tag
+= no sender, no tag
+= a tag of another screen
+= Back of a screen that is gone
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= an alert's backdrop and button
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+pop to 0 at epoch 0
+pop to 0 at epoch 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+= a swipe, twice, as the app keeps the sheet
+pop to 0 at epoch 85
+pop to 0 at epoch 85
+= a swipe of a sheet under an alert
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+pop to 0 at epoch 86
+= a swipe of a sheet on a sheet
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+present animated 1
+pop to 1 at epoch 86
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+present animated 1
+= other sheets and instances
+pop to 1 at epoch 86
+= a swipe after the sheet
+dismiss animated 0
+UIView setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+= refused stacks leave nothing
+-1
+-1
+-1
+-1
+AMUIKitViewController overrideUserInterfaceStyle=1
+  UIView backgroundColor='systemGroupedBackgroundColor' bounds= 0.0 0.0 390.0 820.0 safeAreaInsets= 62.0 0.0 34.0 0.0 window=0
+    UIView bounds= 0.0 0.0 390.0 820.0 transform= 1.0 0.0 0.0 1.0 0.0 0.0
+= end
+"))

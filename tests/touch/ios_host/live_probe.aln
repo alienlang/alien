@@ -1,0 +1,83 @@
+;;; tests/touch/ios_host/live_probe.aln -- A real app on the real engine, through the public methods of the UIKit host alone.
+;;;
+;;; - HOST_APP names an app's bytecode. A run loads it, shows it in a window, and then taps, scrolls, types, switches, turns the phone and goes
+;;;   back at random. After each step the double dumps every view. HOST_CASE=app-N prints the text of run N.
+;;; - test_ios_host.aln runs four apps. Each run must show the app, use no freed object and leave none. What the views look like depends on the app
+;;;   and the engine, so no text is kept: AMUIKitHost.m gave the same text for 600 runs of each app before it was deleted.
+
+(import objc_rt :as o)
+(import probe_kit :as k)
+(import joint_script :as j)
+(import joint_text :as t0)
+
+(extern-c c-open "open" ((path c-str) (flags i32) (mode i32)) -> i32)
+(extern-c c-read "read" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c d-data "double_b_data" ((p c-ptr) (n i64)) -> c-ptr)
+(extern-c d-recognizer "double_recognizer" ((i i64)) -> c-ptr)
+
+(def- app-path () -> str !ffi (let ((p (c-getenv "HOST_APP"))) (if (= p 0) "" (or (ffi-read-cstr p 4096) ""))))
+;; The app's bytecode as NSData, 0 without a file.
+(def- app-data () -> int !ffi
+  (let ((fd (c-open (app-path) 0 0)))
+    (if (fx< fd 0) 0 (let* ((p (k/alloc 1048576)) (n (c-read fd p 1048576)) (_c (c-close fd)) (data (d-data p n))) (k/free p) data))))
+
+;; ---- What a person does ----
+
+(def- roll ((m int) (n i64)) -> i64 !ffi (let ((x (mod (fx* (ffi-read-i64-fx m 0) 48271) 2147483647))) (ffi-write-i64 m 0 x) (mod (fxshr x 4) n)))
+(def- count-r ((i i64)) -> i64 !ffi (if (= (d-recognizer i) 0) i (count-r (fx+ i 1))))
+;; Every view under v of a class, as a list.
+(def- views ((v int) (class str) (acc (list int))) -> (list int) !ffi
+  (if (= v 0) acc (let ((xs (k/send v "subviews"))) (below xs 0 class (if (equal (class-name v) class) (cons v acc) acc)))))
+(def- below ((xs int) (i i64) (class str) (acc (list int))) -> (list int) !ffi
+  (if (>= i (k/send xs "count")) acc (below xs (fx+ i 1) class (views (k/send-1 xs "objectAtIndex:" i) class acc))))
+(def- class-name ((x int)) -> str !ffi (or (ffi-read-cstr (ffi-read-ptr (k/addr (ffi-read-ptr (k/addr x) 0)) 16) 128) ""))
+(def- one-of ((m int) (xs (list int))) -> int !ffi (if (null xs) 0 (nth-of xs (roll m (len xs)))))
+(def- nth-of ((xs (list int)) (i i64)) -> int (if (fx= i 0) (car xs) (nth-of (cdr xs) (fx- i 1))))
+(def- fire ((c int) (m int)) -> str !ffi
+  (let ((n (count-r 0)))
+    (if (fx= n 0) "no recognizer"
+      (let* ((i (roll m n)) (g0 (d-recognizer i)))
+        (k/set-prop g0 "location0" (f64 (roll m 300))) (k/set-prop g0 "location1" (f64 (roll m 300))) (k/set-prop g0 "translation0" 12.0) (k/set-prop g0 "velocity0" 250.0) (k/set-prop g0 "scale" 1.5)
+        (k/send-1 g0 "setState:" 3) (k/send-1 c "touchFired:" g0) (cat "recognizer " (str i) " of " (str n))))))
+(def- scroll ((c int) (m int)) -> str !ffi
+  (let ((v (one-of m (views (k/send c "view") "UIScrollView" nil))))
+    (if (= v 0) "no list" (let ((y (f64 (roll m 1200)))) (k/set-rect v "setContentOffset:" 0.0 y 0.0 0.0) (k/send-1 c "scrollViewDidScroll:" v) (cat "scroll to " (str y))))))
+(def- control ((c int) (m int) (class str)) -> str !ffi
+  (let ((v (one-of m (views (k/send c "view") class nil))))
+    (if (= v 0) (cat "no " class)
+      (progn (cond ((equal class "UISwitch") (k/send-1 v "setOn:" (roll m 2))) ((equal class "UITextField") (k/send-1 v "setText:" (o/nsstr (at (vec "a" "cats" "" "42") (roll m 4))))) (t 0))
+        (k/send-1 c (if (equal class "UIButton") (if (= (k/word v "tag") 0) "touchFired:" "dismissPresentation:") "controlChanged:") v) (cat "a " class)))))
+(def- turn ((c int) (m int)) -> str !ffi
+  (let ((wide (fx= (roll m 2) 0)) (v (k/send c "view")))
+    (k/set-rect v "setBounds:" 0.0 0.0 (if wide 820.0 390.0) (if wide 390.0 820.0)) (k/set-rect v "setSafeAreaInsets:" (if wide 20.0 47.0) (if wide 47.0 0.0) 21.0 (if wide 47.0 0.0))
+    (k/send c "viewDidLayoutSubviews") (if wide "wide" "high")))
+(def- act ((c int) (m int)) -> str !ffi
+  (let ((r (roll m 20)))
+    (cond ((fx< r 7) (fire c m)) ((fx< r 11) (scroll c m)) ((fx< r 15) (control c m "UIButton")) ((fx< r 16) (control c m "UISwitch")) ((fx< r 17) (control c m "UITextField"))
+          ((fx< r 18) (turn c m)) ((fx= r 18) (progn (k/send-1 c "contentSizeCategoryDidChange:" 0) "another text size")) (t (progn (k/send c "didReceiveMemoryWarning") "little memory")))))
+(def- acts ((c int) (m int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx> i n) 0
+    (let* ((pool (o/pool-push)) (what (act c m)) (left (j/settle))) (j/note (cat "= " (str i) " " what (if (fx= left 0) "" " left"))) (j/show-all c) (o/pool-pop pool) (acts c m (fx+ i 1) n))))
+
+;; The text of run i, and one line if the app does not load. A pool ends before the first step, so that no recognizer of a view that is gone
+;; still counts on either host.
+(def- run ((i i64)) -> str !ffi
+  (let* ((_t (j/text-now)) (p0 (o/pool-push)) (c (j/boot t)) (rc (o/i32-of (k/send-1 c "loadBytecodeData:" (app-data)))) (m (k/alloc 16)))
+    (j/note (cat "load " (str rc))) (ffi-write-i64 m 0 (fx+ 1 (fx* i 7919))) (k/send c "viewDidLoad") (k/send c "viewDidLayoutSubviews") (j/settle) (j/show-all c) (o/pool-pop p0)
+    (acts c m 1 40)
+    (let ((x (j/text-now)) (pool (o/pool-push))) (k/free m) (j/end! c) (o/pool-pop pool) (j/settle) (j/text-now) x)))
+
+(def- base ((x str) (i i64) (from i64)) -> str (cond ((fx>= i (len x)) (sub x from (len x))) ((fx= (byte x i) 47) (base x (fx+ i 1) (fx+ i 1))) (t (base x (fx+ i 1) from))))
+(def- has-label ((x str) (i i64)) -> bool (and (fx< i (len x)) (not (t0/starts-p x i "= 1 ")) (or (t0/starts-p x i "UILabel") (has-label x (fx+ i 1)))))
+(def- objects ((i i64)) -> int !ffi (progn (run i) (k/live)))
+;; The first runs warm the caches. Then the same run must end with the same number of objects and blocks.
+(def- check-runs ((app str)) -> i64 !ffi
+  (let* ((shown (has-label (run 1) 0)) (_w (warm 2)) (live (objects 1)) (blocks (k/blocks)) (again (objects 1)))
+    (k/total (list (k/check (cat app " shows nothing") shown) (k/check (cat app " leaves " (str (- again live)) " objects") (= again live)) (k/check (cat app " leaves blocks") (= (k/blocks) blocks))))))
+(def- warm ((i i64)) -> i64 !ffi (if (fx> i 3) 0 (progn (run i) (warm (fx+ i 1)))))
+(def- probe ((name int)) -> i64 !ffi
+  (let ((what (or (ffi-read-cstr name 16) "")))
+    (cond ((equal (app-path) "") 0) ((t0/starts-p what 0 "app-") (t0/print-lines (run (t0/digits what 4 0)) 0)) (t (check-runs (base (app-path) 0 0))))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

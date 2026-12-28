@@ -1,0 +1,5 @@
+;;; tests/touch/ios_host/fault_a.aln -- The steps of tree_steps.aln with one fault in each run: see fault_probe.aln.
+
+(import tree_steps :as steps)
+(def- probe ((name int)) -> i64 !ffi (steps/run! nil))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

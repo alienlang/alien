@@ -1,0 +1,12 @@
+;;; Concurrently exercises the shipped effect receipt's atomic claim, the taking of a kept invocation, and the start of the host from two threads, without invoking the single-threaded UIKit double on a worker.
+
+(import probe_kit :as k)
+(extern-c claim-race "x_claim_race" () -> i64)
+(extern-c start-race "x_start_race" () -> i64)
+(extern-c sync-depth "double_sync_depth" () -> i64)
+
+(def- probe ((name int)) -> i64 !ffi
+  (let* ((s (k/setup)) (race (start-race)) (free0 (fx= (sync-depth) 0)) (_f (k/finish s)))
+    (k/total (list (k/check "16,384 two-thread races each have exactly one winner of an answer, and one of an invocation" (= (claim-race) 0))
+      (k/check (cat "a second thread waits for the start, and finds the host: " (str race)) (fx= race 0)) (k/check "the start gives its lock back" free0)))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

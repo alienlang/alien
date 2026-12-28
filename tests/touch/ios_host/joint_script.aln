@@ -1,0 +1,209 @@
+;;; tests/touch/ios_host/joint_script.aln -- Whole pages through all parts of the UIKit host at once, as text that a second host can repeat.
+;;;
+;;; - A script knows the host only by its public methods, the table of operations and its context (joint_leaves.als). So the same file ran on
+;;;   AMUIKitHost.m, compiled for Linux. joint_expected.aln has the text, and says where the hosts differ on purpose.
+;;; - Each step names itself, does its work, and dumps every view, layer and controller that is left.
+
+(module joint_script
+  (import objc_rt :as o)
+  (import probe_kit :as k)
+  (export boot end! opening story! random! op create root insert remove move frame num text unset handle! measure present entry! note text-now step show-all settle)
+
+  (extern-c c-attach "am_uikit_host_attach" ((optional c-ptr)) -> i64)
+  (extern-c x-optional "x_optional" () -> c-ptr)
+  (extern-c c-fp "double_fp_entry" () -> c-ptr)
+  (extern-c c-table "p_table" () -> c-ptr)
+  (extern-c c-ops "x_ops" ((c c-ptr)) -> c-ptr)
+  (extern-c c-ctx "x_ctx" ((c c-ptr)) -> c-ptr)
+  (extern-c d-dump "double_dump" ((o c-ptr)) -> c-ptr)
+  (extern-c d-event "double_event" ((line c-str)) -> c-ptr)
+  (extern-c d-text "double_text" () -> c-ptr)
+  (extern-c d-files "double_b_files" ((names c-str)) -> i64)
+  (extern-c d-mark "double_b_mark" () -> i64)
+  (extern-c d-work "double_b_work" ((n i64)) -> i64)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; ---- Text ----
+
+  (def note ((line str)) -> bool !ffi (progn (d-event line) t))
+  (def text-now () -> str !ffi (or (ffi-read-cstr (d-text) 16777216) ""))
+  ;; The view of the controller in full, then the controllers that it presents.
+  (def show-all ((c int)) -> bool !ffi
+    (progn (d-dump (k/send c "view")) (let ((next (k/send c "presentedViewController"))) (if (= next 0) t (progn (d-dump next) t)))))
+  ;; In a sweep of fault_joint.aln word 112 of the probe buffer has the controller, and word 113 is 1. A step then holds it and dumps nothing, and once the sweep
+  ;; has let the controller go, no step does anything.
+  (def step ((c int) (name str) (body (fn () i64 !ffi))) -> bool !ffi
+    (let ((swept (ffi-read-ptr (k/area) 904)))
+      (cond ((= swept 0) (shown c name body)) ((= (ffi-read-ptr (k/area) 896) 0) t)
+            (t (let* ((_h (k/retain c)) (pool (o/pool-push))) (body) (o/pool-pop pool) (k/release c) t)))))
+  (def- shown ((c int) (name str) (body (fn () i64 !ffi))) -> bool !ffi
+    (let* ((pool (o/pool-push)) (_n (note (cat "= " name))) (rc (body))) (if (fx= rc 0) t (note (cat "rc " (str rc)))) (show-all c) (o/pool-pop pool) t))
+  ;; Runs workers and what waits for the main thread until nothing is left.
+  (def settle () -> i64 !ffi (let* ((a (d-work 1000)) (b (k/drain))) (if (and (fx= a 0) (fx= b 0)) 0 (settle))))
+
+  ;; ---- A controller ----
+
+  ;; A new controller of the full profile with a phone's view, in a window or not. The double does not own the view and its traits.
+  (def boot ((window bool)) -> int !ffi
+    (let ((rc (c-attach (x-optional)))) (if (= rc 0) nil (error (cat "attach " (str rc)))))
+    (ffi-write-ptr (c-table) 8 (c-fp)) (d-mark) (d-files " named:hero photo_1.jpg photo_2.jpg ")
+    (let* ((c (o/msg-4 (k/new "AMUIKitViewController") "initWithProfile:policyMask:slabConfig:" 2 63 0 0)) (v (k/new "UIView")) (traits (k/new "NSObject")))
+      (k/set-rect v "setBounds:" 0.0 0.0 390.0 820.0) (k/set-rect v "setSafeAreaInsets:" 47.0 0.0 34.0 0.0) (k/set-prop traits "displayScale" 3.0)
+      (k/send-1 v "setTraitCollection:" traits) (if window (k/send-1 v "setWindow:" traits) 0) (k/send-1 c "setView:" v) c))
+
+  ;; Lets go of the controller, and of what boot made and nobody owns.
+  (def end! ((c int)) -> bool !ffi
+    (let* ((v (k/send c "view")) (traits (k/send v "traitCollection"))) (k/release c) (k/release v) (k/release traits)))
+
+  ;; ---- Operations ----
+
+  (def op ((c int) (i i64)) -> int !ffi (ffi-read-ptr (c-ops c) (fx* 8 i)))
+  (def create ((c int) (id i64) (kind i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (op c 1) (c-ctx c) id kind))
+  (def- one ((c int) (i i64) (id i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32) -> i32) (op c i) (c-ctx c) id))
+  (def root ((c int) (id i64)) -> i64 !ffi (one c 3 id))
+  (def insert ((c int) (p i64) (id i64) (i i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (op c 4) (c-ctx c) p id i))
+  (def remove ((c int) (p i64) (id i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (op c 5) (c-ctx c) p id))
+  (def move ((c int) (p i64) (id i64) (i i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (op c 6) (c-ctx c) p id i))
+  (def frame ((c int) (id i64) (x i64) (y i64) (w i64) (h i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 i32 i32 i32 i32) -> i32) (op c 7) (c-ctx c) id x y w h))
+  (def num ((c int) (id i64) (p i64) (x i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u16 i32) -> i32) (op c 8) (c-ctx c) id p (if (fx> x 2147483647) (fx- x 4294967296) x)))
+  (def text ((c int) (id i64) (p i64) (x str)) -> i64 !ffi
+    (let* ((n (len x)) (b (c-calloc 1 (fx+ n 1))) (_w (if (fx> n 0) (ffi-write-bytes b n x) nil))
+           (rc (call-c-fn (c-fn (c-ptr u32 u16 c-ptr u16) -> i32) (op c 9) (c-ctx c) id p b n)))
+      (c-free b) rc))
+  (def unset ((c int) (id i64) (p i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u16) -> i32) (op c 10) (c-ctx c) id p))
+  (def handle! ((c int) (id i64) (event i64) (hd i64)) -> i64 !ffi
+    (call-c-fn (c-fn (c-ptr u32 u8 u32 u32 u64 u32 u32) -> i32) (op c 13) (c-ctx c) id event hd 0 1 2 3))
+  ;; The size of a text at 14 points in 200 points and two lines, as two i32 at out.
+  (def measure ((c int) (x str) (out int)) -> i64 !ffi
+    (let* ((n (len x)) (b (c-calloc 1 (fx+ n 1))) (_w (ffi-write-bytes b n x))
+           (rc (call-c-fn (c-fn (c-ptr u16 u16 i32 i32 u16 c-ptr u16 c-ptr c-ptr) -> i32) (op c 12) (c-ctx c) 0 400 224 3200 2 b n out (+ out 4))))
+      (c-free b) rc))
+  ;; Entry i of the stack: screen, root node, kind and title, in the 32 bytes of AmIosPresentation.
+  (def entry! ((i i64) (screen i64) (node i64) (kind i64) (title str)) -> i64 !ffi
+    (let ((e (+ (k/area) (fx* i 32))) (p (+ (k/area) (fx+ 320 (fx* i 32)))))
+      (ffi-memset e 0 32) (ffi-write-i64 e 0 (+ screen (* node 4294967296))) (ffi-write-i64 e 8 kind)
+      (if (fx= (len title) 0) 0 (progn (ffi-write-bytes p (len title) title) (ffi-write-ptr e 16 p) (ffi-write-i64 e 24 (len title)) 0))))
+  (def present ((c int) (n i64) (epoch i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr c-ptr u8 u32) -> i32) (op c 14) (c-ctx c) (k/area) n epoch))
+  ;; 0 if all are 0, else the place of the first that is not, from 1 on, and its answer.
+  (def- all ((xs (list i64))) -> i64 (first-bad xs 1))
+  (def- first-bad ((xs (list i64)) (i i64)) -> i64
+    (cond
+      ((null xs) 0)
+      ((fx= (car xs) 0) (first-bad (cdr xs) (fx+ i 1)))
+      (t (fx+ (fx* 1000 i) (car xs)))))
+  (def- viewport ((c int)) -> i64 !ffi (f64->int (f64 (o/i32-of (k/send-1 c "sendViewportRequestReset:" 0)))))
+
+  ;; ---- A story ----
+
+  ;; A page with one node of each kind under a colored root: title 2, button 3, picture 4, icon 5, field 6, switch 7, list 8, scroll view 9.
+  (def- page! ((c int)) -> i64 !ffi
+    (all (list (create c 1 0) (root c 1) (create c 2 4) (create c 3 5) (create c 4 7) (create c 5 7) (create c 6 6) (create c 7 10) (create c 8 9) (create c 9 8)
+           (num c 1 1 4294967295) (text c 1 104 "chrome:root") (frame c 1 0 0 6240 13120)
+           (insert c 1 2 0) (insert c 1 3 1) (insert c 1 4 2) (insert c 1 5 3) (insert c 1 6 4) (insert c 1 7 5) (insert c 1 8 6) (insert c 1 9 7)
+           (frame c 2 160 800 3200 400) (frame c 3 160 1280 1600 640) (frame c 4 0 2000 6240 4000) (frame c 5 5600 800 320 320) (frame c 6 160 6400 3200 560)
+           (frame c 7 5200 6400 800 480) (frame c 8 0 7200 6240 3200) (frame c 9 0 10400 6240 1600))))
+  (def- looks! ((c int)) -> i64 !ffi
+    (all (list (text c 2 100 "Photos") (num c 2 2 286331391) (num c 2 3 384) (num c 2 4 700) (num c 2 14 2) (num c 2 15 1) (text c 3 100 "Share") (num c 3 1 859045887)
+           (num c 3 5 128) (num c 3 6 16) (num c 3 7 1431655935) (num c 3 8 200) (text c 4 102 "photo_1") (num c 4 18 2) (num c 4 5 64) (num c 4 12 1) (text c 5 102 "icon:heart.fill")
+           (text c 6 101 "Search") (text c 6 100 "cats") (num c 6 13 1) (num c 6 30 3) (num c 6 31 3) (num c 7 10 1) (num c 7 11 0) (num c 8 17 16000) (num c 9 17 8000)
+           (text c 1 105 "page") (text c 3 103 "Share this photo") (text c 3 104 "button") (num c 2 22 1))))
+  (def- hosted ((c int)) -> i64 !ffi (all (list (create c 10 12) (insert c 1 10 8) (frame c 10 0 12000 6240 800) (text c 10 109 "{}") (text c 10 108 "map") (text c 10 103 "A map"))))
+  (def- binds! ((c int)) -> i64 !ffi
+    (all (list (handle! c 3 2 101) (handle! c 4 2 102) (handle! c 4 17 103) (handle! c 4 15 104) (handle! c 4 16 105) (handle! c 4 3 106) (handle! c 4 11 107) (handle! c 6 4 108) (handle! c 7 5 109) (handle! c 8 6 110) (handle! c 9 12 111))))
+  ;; A second screen as a stack entry's root, with a label.
+  (def- screen! ((c int) (id i64) (label str)) -> i64 !ffi (all (list (create c id 0) (create c (fx+ id 1) 4) (text c (fx+ id 1) 100 label) (insert c id (fx+ id 1) 0) (num c id 1 4042322175) (frame c id 0 0 6240 12000) (frame c (fx+ id 1) 160 160 3200 320))))
+  (def- all-numbers ((c int) (id i64) (p i64) (x i64)) -> i64 !ffi (if (fx> p 32) 0 (progn (num c id p x) (all-numbers c id (fx+ p 1) x))))
+  (def- all-unset ((c int) (id i64) (p i64)) -> i64 !ffi (if (fx> p 109) 0 (progn (unset c id p) (all-unset c id (if (fx= p 32) 100 (fx+ p 1))))))
+  (def- each-kind ((c int) (kind i64)) -> bool !ffi
+    (if (fx> kind 11) t
+      (let ((id (fx+ 40 kind)))
+
+        (step c (cat "kind " (str kind)) (lambda () -> i64 (all (list (create c id kind) (insert c 1 id 0) (frame c id 16 16 1600 800) (all-numbers c id 1 1) (text c id 100 "a") (text c id 101 "b") (text c id 102 "icon:home") (text c id 103 "c") (text c id 104 "header") (text c id 105 "e") (text c id 107 "photo_2") (settle)))))
+        (step c "its defaults" (lambda () -> i64 (all (list (all-unset c id 1) (settle)))))
+        (step c "taken out and used again" (lambda () -> i64 (all (list (remove c 1 id) (one c 2 id) (create c id kind) (insert c 1 id 1) (frame c id 0 0 1600 800)))))
+        (step c "gone" (lambda () -> i64 (all (list (remove c 1 id) (one c 2 id)))))
+        (each-kind c (fx+ kind 1)))))
+  (def opening ((c int)) -> bool !ffi
+    (step c "view loaded" (lambda () -> i64 (progn (k/send c "viewDidLoad") (viewport c))))
+    (step c "a page" (lambda () -> i64 (page! c))) (step c "its looks" (lambda () -> i64 (fx+ (looks! c) (settle)))) (step c "handlers" (lambda () -> i64 (binds! c)))
+    (step c "a hosted view without a factory" (lambda () -> i64 (hosted c)))
+    (step c "a dark page" (lambda () -> i64 (all (list (num c 1 1 255) (settle)))))
+    (step c "roles" (lambda () -> i64 (all (list (create c 20 1) (insert c 1 20 0) (frame c 20 0 0 6240 800) (text c 20 104 "chrome:tabbar") (create c 21 7) (insert c 20 21 0) (frame c 21 0 0 400 400) (text c 21 102 "icon:home") (text c 20 104 "chrome:tab_active") (create c 22 7) (insert c 20 22 1) (text c 22 107 "photo_2") (text c 22 104 "chrome:heart_burst") (text c 4 104 "chrome:heart_burst") (settle)))))
+    (step c "roles cleared" (lambda () -> i64 (all (list (text c 20 104 "") (text c 22 104 "") (text c 4 104 "") (settle)))))
+    (step c "order" (lambda () -> i64 (all (list (move c 1 5 0) (num c 2 9 3) (num c 3 9 -1) (move c 1 9 1)))))
+    (step c "motion" (lambda () -> i64 (all (list (num c 4 27 250) (num c 4 28 2) (num c 4 8 128) (num c 4 23 300) (num c 4 24 160) (num c 4 25 -160) (num c 4 26 720) (num c 3 27 100) (num c 3 1 65535) (settle)))))
+    (step c "the same values" (lambda () -> i64 (all (list (looks! c) (num c 4 8 128) (num c 4 23 300) (settle)))))
+    (step c "a screen slides in" (lambda () -> i64 (all (list (screen! c 60 "Second") (entry! 0 1 1 1 "") (entry! 1 2 60 1 "Second") (num c 60 21 2) (viewport c)))))
+    (step c "a stack" (lambda () -> i64 (progn (entry! 0 2 60 1 "Second") (present c 1 5)))) (step c "settled" (lambda () -> i64 (settle)))
+    (step c "a turn of the phone" (lambda () -> i64 (progn (k/set-rect (k/send c "view") "setBounds:" 0.0 0.0 820.0 390.0) (k/set-rect (k/send c "view") "setSafeAreaInsets:" 20.0 47.0 21.0 47.0) (viewport c) (settle))))
+    (step c "a new transition, then an alert" (lambda () -> i64 (all (list (num c 60 21 1) (screen! c 70 "Sure?") (progn (entry! 1 3 70 3 "Delete") (present c 2 6)) (settle)))))
+    (step c "one screen left" (lambda () -> i64 (all (list (present c 1 7) (settle))))) (step c "none" (lambda () -> i64 (all (list (present c 0 8) (settle)))))
+    t)
+  (def- ending ((c int)) -> bool !ffi
+    (step c "another text size" (lambda () -> i64 (progn (k/send-1 c "contentSizeCategoryDidChange:" 0) (settle))))
+    (step c "little memory" (lambda () -> i64 (progn (k/send c "didReceiveMemoryWarning") (settle))))
+    (step c "a reset" (lambda () -> i64 (call-c-fn (c-fn (c-ptr) -> i32) (op c 0) (c-ctx c)))) (step c "a page again" (lambda () -> i64 (all (list (page! c) (looks! c) (settle)))))
+    t)
+  (def story! ((c int)) -> bool !ffi (progn (opening c) (each-kind c 0) (ending c)))
+
+  ;; ---- Random pages ----
+
+  ;; Memory of a run: its random number, then parent and kind + 1 of nodes 1 to 16, and at 400 the node that is the root. Nodes 13 to 16 are
+  ;; roots of screens and have no parent. The engine never inserts the root, which the Objective-C host took and this one refuses.
+  (def- roll ((m int) (n i64)) -> i64 !ffi (let ((x (mod (fx* (ffi-read-i64-fx m 0) 48271) 2147483647))) (ffi-write-i64 m 0 x) (mod (fxshr x 4) n)))
+  (def- root-of ((m int)) -> i64 !ffi (ffi-read-i64-fx m 400))
+  (def- root! ((c int) (m int) (id i64)) -> i64 !ffi (let ((rc (root c id))) (ffi-write-i64 m 400 (if (fx= rc 0) id 0)) rc))
+  (def- pick ((m int) (xs (vec i64))) -> i64 !ffi (at xs (roll m (len xs))))
+  (def- parent ((m int) (id i64)) -> i64 !ffi (ffi-read-i64-fx m (fx+ 8 (fx* 8 id))))
+  (def- parent! ((m int) (id i64) (p i64)) -> i64 !ffi (progn (ffi-write-i64 m (fx+ 8 (fx* 8 id)) p) 0))
+  (def- kind-at ((m int) (id i64)) -> i64 !ffi (fx- (ffi-read-i64-fx m (fx+ 160 (fx* 8 id))) 1))
+  (def- kind! ((m int) (id i64) (kind i64)) -> i64 !ffi (progn (ffi-write-i64 m (fx+ 160 (fx* 8 id)) (fx+ kind 1)) 0))
+  (def- orphans! ((m int) (p i64) (id i64)) -> i64 !ffi (if (fx> id 16) 0 (progn (if (fx= (parent m id) p) (parent! m id 0) 0) (orphans! m p (fx+ id 1)))))
+  (def- above ((m int) (id i64) (k0 i64)) -> bool !ffi (cond ((fx= id 0) nil) ((fx= id k0) t) (t (above m (parent m id) k0))))
+  (def- words () -> (vec str)
+    (vec "" "a" "Some text" "icon:home" "icon:heart.fill" "photo_1" "photo_2" "hero" "missing" "button" "link" "header" "image"
+      "chrome:nav" "chrome:tabbar" "chrome:glass_pill" "chrome:tab_active" "chrome:chip" "chrome:chip_active" "chrome:action_btn" "chrome:fab" "chrome:card" "chrome:heart_burst" "chrome:root" "chrome:other" "caf\xc3\xa9" "\xff\xfe"))
+  ;; A value that fits property p, or sometimes any.
+  (def- value ((m int) (p i64)) -> i64 !ffi
+    (cond ((fx= (roll m 12) 0) (pick m (vec 0 1 -1 2147483647 -2147483648 255 65536)))
+          ((or (fx= p 1) (fx= p 2) (fx= p 7)) (pick m (vec 255 4294967295 286331391 0 4278190335 128)))
+          ((fx= p 3) (pick m (vec 224 160 384 0 65536))) ((fx= p 4) (pick m (vec 100 400 600 700 900 0))) ((or (fx= p 5) (fx= p 6)) (pick m (vec 0 16 128 -16)))
+          ((fx= p 8) (pick m (vec 255 0 128 300))) ((fx= p 9) (fx- (roll m 5) 2)) ((fx= p 23) (pick m (vec 256 128 0 300))) ((and (fx>= p 24) (fx<= p 26)) (pick m (vec 0 160 -160 1440)))
+          ((fx= p 27) (pick m (vec 0 0 250))) ((fx= p 17) (pick m (vec 0 1600 32000))) (t (roll m 6))))
+  (def- number! ((c int) (m int) (id i64)) -> i64 !ffi (let ((p (fx+ 1 (roll m 32)))) (num c id p (value m p))))
+  (def- text! ((c int) (m int) (id i64)) -> i64 !ffi (let ((p (if (fx= (kind-at m id) 7) (pick m (vec 102 102 102 103 104 107)) (fx+ 100 (roll m 8))))) (text c id p (at (words) (cond ((fx= p 104) (fx+ 9 (roll m 16))) ((or (fx= p 102) (fx= p 107)) (roll m 9)) (t (roll m 27)))))))
+  ;; The page turns light or dark, or gets or loses its role.
+  (def- theme! ((c int) (m int)) -> i64 !ffi
+    (let ((r (roll m 5))) (cond ((fx= r 0) (text c 1 104 "")) ((fx< r 3) (text c 1 104 "chrome:root")) (t (num c 1 1 (pick m (vec 255 4294967295 286331391)))))))
+  ;; Presents up to three screens. Only the last may be a native sheet, since stacked sheets close in another way than they did.
+  (def- entries! ((m int) (i i64) (n i64)) -> bool !ffi
+    (if (fx= i n) t (progn (entry! i (fx+ 1 i) (fx+ 13 i) (if (fx= (fx+ i 1) n) (pick m (vec 1 1 2 3)) 1) (if (fx= (roll m 2) 0) "" "Title")) (entries! m (fx+ i 1) n))))
+  (def- ready ((m int) (i i64)) -> i64 !ffi (if (or (fx= i 3) (fx< (kind-at m (fx+ 13 i)) 0)) i (ready m (fx+ i 1))))
+  ;; Pictures and texts have the most rules.
+  (def- any-kind ((m int)) -> i64 !ffi (pick m (vec 0 1 2 3 4 4 5 5 6 7 7 7 8 9 10 11)))
+  ;; The first node that is gone, or else id.
+  (def- gone ((m int) (i i64) (id i64)) -> i64 !ffi (cond ((fx> i 16) id) ((fx< (kind-at m i) 0) i) (t (gone m (fx+ i 1) id))))
+  (def- random-step ((c int) (m int) (sheets bool)) -> i64 !ffi
+    (let ((r (roll m 60)) (a (fx+ 1 (roll m 16))) (b (fx+ 1 (roll m 12))))
+      (cond
+        ((fx< r 8) (let* ((id (gone m 1 a)) (kind (if (fx> id 12) 0 (any-kind m))) (rc (create c id kind))) (if (fx= rc 0) (progn (parent! m id 0) (kind! m id kind)) 0) rc))
+        ((fx< r 9) (if (or (fx> a 12) (not (fx= (parent m a) 0))) 1 (let ((rc (one c 2 a))) (orphans! m a 1) (if (fx= rc 0) (kind! m a -1) 0) (if (fx= (root-of m) a) (ffi-write-i64 m 400 0) nil) rc)))
+        ((fx< r 10) (if (or (fx> a 12) (not (fx= (parent m a) 0))) 1 (root! c m a)))
+        ((fx< r 18) (if (or (fx> a 12) (not (fx= (parent m a) 0)) (above m b a)) 1 (let* ((i (roll m 4)) (rc (if (fx= (root-of m) a) -1 (insert c b a i)))) (if (fx= rc 0) (parent! m a b) 0) rc)))
+        ((fx< r 20) (let* ((p (parent m a)) (rc (remove c p a))) (if (fx= rc 0) (parent! m a 0) 0) rc)) ((fx< r 22) (move c (parent m a) a (roll m 4)))
+        ((fx< r 27) (frame c a (fx- (roll m 90) 40) (roll m 90) (fx* 160 (roll m 40)) (fx* 160 (roll m 20)))) ((fx< r 42) (number! c m a)) ((fx< r 52) (text! c m a))
+        ((fx< r 54) (unset c a (let ((p (fx+ 1 (roll m 40)))) (if (fx> p 32) (fx+ p 67) p)))) ((fx< r 56) (handle! c a (pick m (vec 2 3 4 5 6 11 12 15 16 17)) (roll m 3)))
+        ((fx< r 58) (if sheets (let ((n (roll m (fx+ 1 (ready m 0))))) (entries! m 0 n) (present c n (roll m 9))) 1))
+        ((and (fx= r 58) (fx> (roll m 5) 0)) (theme! c m))
+        ((fx= r 58) (if (fx= (roll m 3) 0) (progn (ffi-memset (+ m 8) 0 400) (call-c-fn (c-fn (c-ptr) -> i32) (op c 0) (c-ctx c))) 1))
+        (t (settle)))))
+  ;; n steps from a seed. After each one: its number and result, then the dump.
+  (def random! ((c int) (seed i64) (n i64) (sheets bool) (after (fn (i64) bool !ffi))) -> bool !ffi
+    (let ((m (c-calloc 1 512))) (ffi-write-i64 m 0 (fx+ 1 (fx* seed 7919))) (some-nodes c m 1) (steps c m sheets 1 n after) (c-free m) t))
+  ;; Every node at the start, so that most steps find theirs. Node 1 is the page.
+  (def- some-nodes ((c int) (m int) (id i64)) -> i64 !ffi
+    (if (fx> id 16) (root! c m 1) (let ((kind (cond ((fx= id 1) 0) ((fx> id 12) 0) (t (any-kind m))))) (if (fx= (create c id kind) 0) (kind! m id kind) 0) (some-nodes c m (fx+ id 1)))))
+  (def- steps ((c int) (m int) (sheets bool) (i i64) (n i64) (after (fn (i64) bool !ffi))) -> i64 !ffi
+    (if (fx> i n) 0
+      (let* ((pool (o/pool-push)) (rc (random-step c m sheets)) (_w (if (fx= (mod i 8) 0) (settle) 0))) (note (cat "= step " (str i) " rc " (str rc))) (show-all c) (o/pool-pop pool) (after i) (steps c m sheets (fx+ i 1) n after)))))

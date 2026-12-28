@@ -1,0 +1,612 @@
+;;; tests/touch/ios_host/tree_probe.aln -- Checks part A of the UIKit host, the view tree: create to reset, frames, accessibility, views of
+;;; the app, and bindings.
+;;;
+;;; - tree_parity.aln compares whole runs with the Objective-C code. The checks here are for single rules, for failures, and for the places
+;;;   where the port is stricter than that code.
+;;; - The calls that the double does not keep, such as addTarget:, come to on-call, which logs them.
+
+(import probe_kit :as k)
+(import objc_rt :as o)
+(import host_api :as h)
+
+(extern-c x-implement "double_implement" ((c c-str) (s c-str) (i c-ptr)) -> i64)
+(extern-c c-block-retain "objc_retainBlock" ((b c-ptr)) -> c-ptr)
+(extern-c c-block-release "_Block_release" ((b c-ptr)) -> void)
+(extern-c c-autorelease "objc_autorelease" ((o c-ptr)) -> c-ptr)
+(extern-c c-marked "objc_getAssociatedObject" ((o c-ptr) (key c-ptr)) -> c-ptr)
+(extern-c c-slab "am_sdk_s_slab" ((i i64)) -> i64)
+(extern-c c-create "am_ios_host_create_with_config_profile" ((profile u32) (mask u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
+(extern-c c-destroy "am_ios_host_destroy" ((h c-ptr)) -> void)
+
+;; ---- Operations by their C types ----
+
+(def- op ((s int) (i i64)) -> int !ffi (ffi-read-ptr (h/ops-calls s) (fx* 8 i)))
+(def- reset ((s int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (op s 0) s))
+(def- create ((s int) (id i64) (kind i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (op s 1) s id kind))
+(def- destroy ((s int) (id i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32) -> i32) (op s 2) s id))
+(def- root ((s int) (id i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32) -> i32) (op s 3) s id))
+(def- insert ((s int) (p i64) (id i64) (i i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (op s 4) s p id i))
+(def- remove ((s int) (p i64) (id i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (op s 5) s p id))
+(def- move ((s int) (p i64) (id i64) (i i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (op s 6) s p id i))
+(def- frame ((s int) (id i64) (x i64) (y i64) (w i64) (h0 i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 i32 i32 i32 i32) -> i32) (op s 7) s id x y w h0))
+(def- bind-list ((s int) (id i64) (event i64) (hd i64) (inc int) (gen i64) (jump i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u32 u8 u32 u32 u64 u32 u32) -> i32) (op s 13) s id event hd 0 inc gen jump))
+(def- on-event ((s int) (id i64) (event i64) (hd i64)) -> i64 !ffi (bind-list s id event hd 0 0 0))
+(def- tap ((s int) (id i64) (hd i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (op s 11) s id hd 0))
+
+;; A controller with a view of its own and an empty list of the app's views, as its init will leave it.
+(def- setup () -> int !ffi (let ((s (k/setup))) (k/send-1 (h/controller s) "setView:" (k/new "UIView")) (own! (+ s (h/host-at 15)) (k/new "NSMutableDictionary")) s))
+(def- own! ((p int) (o0 int)) -> bool !ffi (progn (ffi-write-ptr p 0 o0) t))
+(def- view ((s int) (id i64)) -> int !ffi (let ((n (h/find s id))) (if (= n 0) 0 (h/node-view n))))
+(def- up ((v int)) -> int !ffi (k/send v "superview"))
+(def- string ((x str)) -> int !ffi (o/nsstr x))
+(def- text ((x int)) -> str !ffi (if (= x 0) "none" (or (ffi-read-cstr (ffi-read-ptr (k/addr x) 48) 8192) "")))
+(def- label-of ((v int)) -> str !ffi (text (k/word v "accessibilityLabel")))
+;; The places of the views of nodes in the view of node p, as one number: 312 is node 3, then 1, then 2.
+(def- order ((s int) (p i64)) -> i64 !ffi (let ((v (k/addr (view s p)))) (order-from s (ffi-read-ptr v 80) (ffi-read-i64-fx v 72) 0 0)))
+(def- order-from ((s int) (a int) (n i64) (i i64) (acc i64)) -> i64 !ffi
+  (if (fx= i n) acc (let ((x (h/of-view s (ffi-read-ptr a (fx* 8 i))))) (order-from s a n (fx+ i 1) (fx+ (fx* 10 acc) (if (= x 0) 0 (f64->int (f64 (h/node-id x)))))))))
+(extern-c c-prop-state "am_uikit_s_prop_state" ((st c-ptr) (op i64) (p i64) (x i64)) -> i64)
+(def- props! ((n int) (p i64) (x i64)) -> i64 !ffi (c-prop-state (h/node-props-mask n) 0 p x))
+
+;; ---- The log of calls ----
+
+;; The state at 512 of the probe buffer, the log at 520 and its length at 528. An entry has the selector, the object and three arguments.
+(def- slot ((i i64)) -> int !ffi (+ (k/area) (fx+ 512 (fx* 8 i))))
+(def- val ((i i64)) -> int !ffi (ffi-read-ptr (slot i) 0))
+(def- slot! ((i i64) (v int)) -> bool !ffi (progn (ffi-write-ptr (slot i) 0 v) t))
+(def- on-call ((self int) (cmd int) (a int) (b int) (c int)) -> int !ffi
+  (let* ((n (ffi-read-i64-fx (slot 2) 0)) (e (+ (val 1) (fx* 40 (mod n 2000)))))
+    (if (= cmd (o/sel "resignFirstResponder")) (slot! 6 (h/pending-focus (val 0))) nil)
+    (ffi-write-ptr e 0 cmd) (ffi-write-ptr e 8 self) (ffi-write-ptr e 16 a) (ffi-write-ptr e 24 b) (ffi-write-ptr e 32 c) (ffi-write-i64 (slot 2) 0 (fx+ n 1)) 0))
+(def- log-names () -> (list str)
+  (list "addTarget:action:forControlEvents:" "removeTarget:action:forControlEvents:" "addGestureRecognizer:" "removeGestureRecognizer:" "requireGestureRecognizerToFail:"
+    "beginRefreshing" "endRefreshing" "resignFirstResponder" "setNeedsDisplay" "removeAllAnimations" "setTitleColor:forState:"))
+(def- log-all! ((names (list str)) (f int)) -> bool !ffi (if (null names) t (progn (x-implement "NSObject" (car names) f) (log-all! (cdr names) f))))
+(def- clear-log! () -> bool !ffi (progn (ffi-write-i64 (slot 2) 0 0) t))
+;; Word j of call i (from 0) of a name: 1 the object, 2 to 4 the arguments. -1 if there are fewer.
+(def- call ((name str) (i i64) (j i64)) -> int !ffi (call-from (o/sel name) i j 0))
+(def- call-from ((sel int) (i i64) (j i64) (at0 i64)) -> int !ffi
+  (cond ((fx>= at0 (ffi-read-i64-fx (slot 2) 0)) -1) ((not (= (ffi-read-ptr (val 1) (fx* 40 at0)) sel)) (call-from sel i j (fx+ at0 1)))
+        ((fx= i 0) (ffi-read-ptr (val 1) (fx+ (fx* 40 at0) (fx* 8 j)))) (t (call-from sel (fx- i 1) j (fx+ at0 1)))))
+(def- calls ((name str)) -> i64 !ffi (calls-from (o/sel name) 0 0))
+(def- calls-from ((sel int) (at0 i64) (n i64)) -> i64 !ffi
+  (if (fx>= at0 (ffi-read-i64-fx (slot 2) 0)) n (calls-from sel (fx+ at0 1) (if (= (ffi-read-ptr (val 1) (fx* 40 at0)) sel) (fx+ n 1) n))))
+;; True if call i of a name has this object and these arguments.
+(def- called ((name str) (i i64) (self int) (a int) (b int) (c int)) -> bool !ffi (and (= (call name i 1) self) (= (call name i 2) a) (= (call name i 3) b) (= (call name i 4) c)))
+
+;; ---- Create ----
+
+(def- made ((s int) (id i64) (kind i64) (class str) (intrinsic i64) (clips i64)) -> i64 !ffi
+  (let* ((rc (create s id kind)) (n (h/find s id)) (v (view s id)))
+    (k/check (cat "kind " (str kind))
+      (and (fx= rc 0) (= (ffi-read-ptr (k/addr v) 0) (o/cls class)) (= (h/node-kind n) kind) (= (h/node-intrinsic n) intrinsic) (= (h/node-clips n) clips) (= (h/of-view s v) n) (= (h/node-refs n) 1)
+        (fx= (h/prop n 8) 255) (fx= (h/prop n 23) 256) (= (ffi-read-i64 (h/node-list-parked n) 0) (if (fx= kind 9) 1 0)) (= (h/node-mount-gen n) (h/last-mount s))))))
+(def- creates ((s int)) -> i64 !ffi
+  (let* ((c (h/controller s)) (down (o/sel "buttonTouchDown:")) (up0 (o/sel "buttonTouchUp:")) (change (o/sel "controlChanged:")) (_c (clear-log!))
+         (all (k/total (list (made s 1 0 "UIView" 0 0) (made s 2 1 "UIView" 0 0) (made s 3 2 "UIView" 0 0) (made s 4 3 "UIView" 0 0) (made s 5 4 "UILabel" 2048 0) (made s 6 5 "UIButton" 0 0)
+                         (made s 7 6 "UITextField" 0 0) (made s 8 7 "UIImageView" 256 0) (made s 9 8 "UIScrollView" 0 0) (made s 10 9 "UIScrollView" 0 0) (made s 11 10 "UISwitch" 0 0)
+                         (made s 12 11 "UIView" 0 0) (made s 13 12 "UIView" 0 0) (made s 14 77 "UIView" 0 0))))
+         (count (h/node-count s)))
+    (k/total (list all
+      (k/check "an id of 0 or in use" (let ((sends (k/sends))) (and (fx= (create s 0 0) -1) (fx= (create s 3 0) -1) (= (h/node-count s) count) (= (k/sends) sends))))
+      (k/check "a label" (and (= (k/word (view s 5) "textAlignment") 4) (= (h/node-kind (h/find s 5)) 4)))
+      (k/check "a button has three targets" (and (called "addTarget:action:forControlEvents:" 0 (view s 6) c down 1) (called "addTarget:action:forControlEvents:" 1 (view s 6) c up0 448)
+        (= (call "setTitleColor:forState:" 0 3) 0) (= (call "setTitleColor:forState:" 1 3) 2)))
+      (k/check "a field starts off" (and (= (k/word (view s 7) "enabled") 0) (= (k/word (view s 7) "delegate") c) (called "addTarget:action:forControlEvents:" 2 (view s 7) c change 655360)))
+      (k/check "a switch" (and (called "addTarget:action:forControlEvents:" 3 (view s 11) c change 4096) (fx= (calls "addTarget:action:forControlEvents:") 4)))
+      (k/check "an image fits" (= (k/word (view s 8) "contentMode") 1))
+      (k/check "scroll views" (and (= (k/word (view s 9) "contentInsetAdjustmentBehavior") 2) (= (k/word (view s 9) "delegate") c) (= (k/word (view s 10) "delegate") c)))
+      (missing s)))))
+;; No class, no node: -7, and nothing changes.
+(def- without ((s int) (class i64) (what (fn () i64 !ffi))) -> i64 !ffi
+  (let* ((p (+ s (h/host-at class))) (was (ffi-read-ptr p 0))) (h/put! p 0) (let ((r (what))) (ffi-write-ptr p 0 was) r)))
+(def- missing ((s int)) -> i64 !ffi
+  (let* ((count (h/node-count s)) (view0 (without s 50 (lambda () -> i64 (create s 40 0)))) (label (without s 51 (lambda () -> i64 (create s 41 4)))) (_a (k/arm 2 1)) (node (create s 42 0)) (_b (k/arm 0 0)))
+    (k/check "no view or node without memory" (and (fx= view0 -7) (fx= label -7) (fx= node -7) (= (h/node-count s) count) (= (h/find s 40) 0)))))
+
+;; ---- Destroy, and views that are used again ----
+
+;; Values that a pooled view must lose, and what they are after that.
+(def- dirty ((v int)) -> bool !ffi
+  (let ((ly (k/send v "layer")) (x (k/new "UIImage")))
+    (dirty-words! v (list "hidden" "clipsToBounds" "tintColor" "tag" "autoresizingMask" "accessibilityViewIsModal" "accessibilityHint" "accessibilityValue" "accessibilityIdentifier" "image" "text" "gestureRecognizers" "opaque" "backgroundColor") x)
+    (dirty-words! ly (list "contents" "borderColor" "shadowColor" "shadowPath" "mask" "cornerCurve") x)
+    (k/set-rect v "setAlpha:" 0.5 0.0 0.0 0.0) (k/set-rect v "setFrame:" 1.0 2.0 3.0 4.0) (dirty-doubles! ly (list "cornerRadius" "borderWidth" "zPosition" "shadowRadius") 5.0)
+    (k/set-rect ly "setShadowOffset:" 7.0 8.0 0.0 0.0) (k/send-1 v "setUserInteractionEnabled:" 0) (k/release x)))
+(def- dirty-words! ((v int) (names (list str)) (x int)) -> bool !ffi
+  (if (null names) t (progn (k/send-1 v (setter (car names)) (if (or (equal (car names) "hidden") (equal (car names) "tag") (equal (car names) "clipsToBounds") (equal (car names) "opaque")) 1 x)) (dirty-words! v (cdr names) x))))
+(def- dirty-doubles! ((v int) (names (list str)) (x f64)) -> bool !ffi (if (null names) t (progn (k/set-rect v (setter (car names)) x 0.0 0.0 0.0) (dirty-doubles! v (cdr names) x))))
+(def- setter ((n str)) -> str (cat "set" (bytes-byte (- (byte n 0) 32)) (sub n 1 (len n)) ":"))
+(def- all-zero ((v int) (names (list str))) -> bool !ffi (or (null names) (and (= (k/word v (car names)) 0) (all-zero v (cdr names)))))
+(def- all-nought ((v int) (names (list str)) (i i64)) -> bool !ffi (or (null names) (and (f64= (k/prop v (car names) i) 0.0) (all-nought v (cdr names) i))))
+(def- clean ((v int) (kind i64)) -> bool !ffi
+  (let ((ly (k/send v "layer")))
+    (and (all-zero v (list "hidden" "clipsToBounds" "tintColor" "tag" "autoresizingMask" "accessibilityViewIsModal" "accessibilityHint" "accessibilityValue" "accessibilityIdentifier" "gestureRecognizers" "opaque" "backgroundColor"))
+      (or (not (fx= kind 7)) (all-zero v (list "image"))) (or (not (fx= kind 4)) (all-zero v (list "text")))
+      (all-zero ly (list "contents" "borderColor" "shadowColor" "shadowPath" "mask" "cornerCurve")) (all-nought ly (list "cornerRadius" "borderWidth" "zPosition" "shadowRadius" "shadowOffset") 0) (f64= (k/prop ly "shadowOffset" 1) 0.0)
+      (f64= (k/prop v "alpha" 0) 1.0) (f64= (k/prop v "frame" 2) 0.0) (f64= (k/prop v "transform" 0) 1.0) (f64= (k/prop v "transform" 3) 1.0) (f64= (k/prop v "transform" 4) 0.0) (= (k/word v "userInteractionEnabled") 1))))
+;; A destroyed view comes back for another id, without a trace of the first node.
+(def- reused ((s int) (kind i64)) -> i64 !ffi
+  (let* ((_a (create s 20 kind)) (v (view s 20)) (_t (on-event s 20 3 5)) (g (ffi-read-ptr (h/node-recognizers (h/find s 20)) 32)) (_h (h/put-handler (h/find s 20) 2 7)) (_d (dirty v)) (_i (h/set-transform s v 16 16 0 512))
+         (_l (clear-log!)) (rc (destroy s 20)) (gone (and (= (h/of-view s v) 0) (= (c-marked v (h/cells s)) 0))) (redraw (calls "setNeedsDisplay")) (stopped (calls "removeAllAnimations")) (clean0 (clean v kind)) (_b (create s 21 kind)) (n (h/find s 21)))
+    (k/total (list (k/check (cat "a view of kind " (str kind) " is used again") (and (fx= rc 0) (not (= g 0)) (= (h/node-view n) v))) (k/check (cat "a pooled view is as new, kind " (str kind)) clean0)
+      (k/check "no node while it waits" gone) (k/check "a box that had contents draws again" (fx= redraw (if (fx= kind 0) 1 0))) (k/check "its animations stop" (fx= stopped 1))
+      (k/check "no handler or recognizer of the first node" (and (fx= (h/handler n 2) 0) (fx= (h/handler n 3) 0) (= (ffi-read-ptr (h/node-recognizers n) 32) 0) (= (h/node-bindings n) 0) (= (h/of-view s v) n)))
+      (progn (destroy s 21) 0)))))
+(def- fill! ((s int) (from i64) (n i64)) -> bool !ffi (if (fx= n 0) t (progn (create s from 0) (fill! s (fx+ from 1) (fx- n 1)))))
+(def- drop! ((s int) (from i64) (n i64)) -> bool !ffi (if (fx= n 0) t (progn (destroy s from) (drop! s (fx+ from 1) (fx- n 1)))))
+(def- pool-count ((s int) (pool i64)) -> i64 !ffi (ffi-read-i64-fx (h/pool-counts s) (fx* 8 pool)))
+(def- destroys ((s int)) -> i64 !ffi
+  (let* ((_f (fill! s 100 70)) (_d (drop! s 100 70)) (full (pool-count s 3)) (_c (create s 30 5)) (_r (create s 31 0)) (_k (create s 32 4)) (_i (insert s 31 32 0)) (_o (root s 31)) (n31 (pool-count s 3))
+         (_x (destroy s 31)) (with-kids (fx= (pool-count s 3) n31)) (no-root (= (h/root-view s) 0)) (free (= (h/node-parent (h/find s 32)) 0)) (_y (destroy s 32))
+         (_a (create s 33 0)) (n33 (pool-count s 3)) (_role (own! (+ (h/find s 33) (h/node-at 32)) (k/retain (string "chrome:card")))) (_z (destroy s 33)) (with-role (fx= (pool-count s 3) n33)))
+    (create s 34 6) (h/put! (+ s (h/host-at 7)) (h/find s 34)) (k/send-1 (view s 34) "setFirstResponder:" 1) (clear-log!)
+    (let* ((v (k/retain (view s 34))) (_q (destroy s 34)) (focus (and (= (val 6) 0) (= (h/pending-focus s) 0) (fx= (calls "resignFirstResponder") 1) (= (k/word v "delegate") 0))) (_v (k/release v)))
+      (k/total (list (k/check (cat "a pool keeps 64 views, not " (str full)) (fx= full 64)) (k/check "a view with subviews is not kept" with-kids) (k/check "nor one with a chrome role" with-role)
+        (k/check "the root goes with its node" no-root) (k/check "a child outlives its parent" free) (k/check "a field lets go of focus and delegate" focus)
+        (k/check "an unknown node" (fx= (destroy s 99) -1)) (reused s 0) (reused s 4) (reused s 7) (stale-kid s) (refreshes s))))))
+;; Destroyed before it is removed, a child stays in its parent's list. The parent can still place others.
+(def- stale-kid ((s int)) -> i64 !ffi
+  (let* ((_a (create s 50 0)) (_b (create s 51 6)) (_c (create s 52 6)) (_i (insert s 50 51 0)) (_d (destroy s 51)) (count (h/node-kid-count (h/find s 50))) (rc (insert s 50 52 0)))
+    (destroy s 50) (k/total (list (k/check "a destroyed child stays with its parent" (and (= count 1) (fx= rc 0) (= (h/node-parent (h/find s 52)) 0))) (progn (destroy s 52) 0)))))
+(def- refreshes ((s int)) -> i64 !ffi
+  (let* ((_a (create s 53 8)) (_b (on-event s 53 12 4)) (rc (h/node-refresh (h/find s 53))) (blur (k/new "UIVisualEffectView")) (_s (k/send-1 (view s 53) "addSubview:" blur)) (_p (own! (+ (h/find s 53) (h/node-at 34)) blur)) (_k (k/retain blur)) (v (k/retain (view s 53))) (_l (clear-log!)) (_d (destroy s 53))
+         (ended (= (call "endRefreshing" 0 1) rc)) (out (= (up blur) 0)))
+    (k/release blur) (k/release v) (k/check "refresh ends and the blur goes" (and ended out (not (= rc 0))))))
+
+;; ---- Reset ----
+
+(def- resets ((s int)) -> i64 !ffi
+  (let* ((_a (create s 1 1)) (_b (create s 2 4)) (_i (insert s 1 2 0)) (_r (root s 1)) (_n (create s 3 0)) (_d (destroy s 3)) (_e (create s 4 9)) (list0 (k/retain (view s 4))) (_h (h/put! (+ s (h/host-at 5)) 1)) (v (k/retain (view s 1)))
+         (rc (reset s)) (empty (and (= (h/node-count s) 0) (= (h/find s 1) 0) (= (h/root-view s) 0) (fx= (pool-count s 1) 0) (fx= (pool-count s 3) 0) (= (ffi-read-ptr (h/pool-views s) 1024) 0)))
+         (out (and (= (up v) 0) (= (h/of-view s v) 0) (= (k/word list0 "delegate") 0))) (held (and (= (h/suppressed s) 1) (= (ffi-read-i64 (+ s (h/host-at 49)) 0) 0))) (_z (h/put! (+ s (h/host-at 5)) 0)) (rc2 (reset s)) (again (= (h/suppressed s) 0)))
+    (k/release v) (k/release list0)
+    (k/total (list (k/check "a reset empties the host" (and (fx= rc 0) empty)) (k/check "its views leave the screen" out) (k/check "callbacks stay held back if they were" (and held again (fx= rc2 0))) (resets-twice s)))))
+;; A view of the app makes and destroys nodes while the host is reset. Still every view leaves the screen. In a registry of 16 places the ids
+;; 1, 8 and 55 lie side by side, so the end of the first moves the last to a place that the walk has passed.
+(def- resets-twice ((s0 int)) -> i64 !ffi
+  (let* ((s (setup)) (_s (slot! 0 s)) (_r (register! s "map" 0)) (_a (create s 1 0)) (_n (native! s 8 0)) (_b (create s 55 0)) (holder (k/new "UIView")) (_h (k/send-1 holder "addSubview:" (view s 55))) (_w (h/put! (slot 4) 6)) (rc (reset s)) (_z (h/put! (slot 4) 0))
+         (left (ffi-read-i64 (k/addr holder) 72)) (count (h/node-count s)))
+    (k/finish s) (slot! 0 s0) (k/release holder) (k/check "app code may change the nodes during a reset" (and (fx= rc 0) (= left 0) (= count 0)))))
+
+;; ---- Children ----
+
+(def- trees ((s int)) -> i64 !ffi
+  (fill! s 1 6)
+  (let* ((bad-place (and (fx= (insert s 1 2 1) -1) (fx= (insert s 1 9 0) -1) (fx= (insert s 9 1 0) -1))) (self (fx= (insert s 1 1 0) -1)) (_a (insert s 1 2 0)) (cycle (fx= (insert s 2 1 0) -1)) (_b (insert s 1 3 1)) (_c (insert s 1 4 1))
+         (o1 (order s 1)) (_z (props! (h/find s 5) 9 -1)) (_d (insert s 1 5 3)) (o2 (order s 1)) (zs (h/node-z-count (h/find s 1))) (kids (= (h/kid (h/find s 1) 3) (h/find s 5)))
+         (m1 (move s 1 2 2)) (o3 (order s 1)) (sends (k/sends)) (m2 (move s 1 2 2)) (quiet (= (- (k/sends) sends) 1)) (bad-move (and (fx= (move s 1 6 0) -1) (fx= (move s 1 2 4) -1) (fx= (move s 1 9 0) -1)))
+         (kept (= (h/node-kid-count (h/find s 1)) 4)) (r1 (remove s 1 5)) (o4 (order s 1)) (zs2 (h/node-z-count (h/find s 1))) (loose (and (= (h/node-parent (h/find s 5)) 0) (= (up (view s 5)) 0) (= (h/node-refs (h/find s 5)) 1)))
+         (bad-remove (and (fx= (remove s 1 5) -1) (fx= (remove s 1 9) -1) (fx= (remove s 9 1) -1))))
+    (k/total (list (k/check "wrong places and ids are refused" bad-place) (k/check "a view can't be inside itself" (and self cycle)) (k/check (cat "order of insertion, " (str o1)) (fx= o1 243)) (k/check (cat "a low z index is behind, " (str o2)) (and (fx= o2 5243) kids (= zs 1)))
+      (k/check (cat "a move, " (str o3)) (and (fx= m1 0) (fx= o3 5432))) (k/check "a move to the same place sends 1 message" (and (fx= m2 0) quiet)) (k/check "a wrong move changes nothing" (and bad-move kept))
+      (k/check (cat "a removal, " (str o4)) (and (fx= r1 0) (fx= o4 432) (= zs2 0) loose)) (k/check "a wrong removal is refused" bad-remove) (roots s) (progn (reset s) 0)))))
+(def- roots ((s int)) -> i64 !ffi
+  (let* ((c (h/controller s))
+         (top (k/send c "view"))
+         (over (k/new "UIView"))
+         (_o (k/send-1 top "addSubview:" over))
+         (r1 (root s 1))
+         (first (= (ffi-read-ptr (ffi-read-ptr (k/addr top) 80) 0) (view s 1)))
+         (framed (= (h/node-framed (h/find s 1)) 1))
+         (r2 (root s 5))
+         (r3 (root s 6))
+         (swapped (and (= (up (view s 1)) 0) (= (up (view s 6)) top) (= (h/root-view s) (view s 6))))
+         (r4 (root s 99))
+         (none (and (= (h/root-view s) 0) (= (up (view s 6)) 0)))
+         (_y (root s 6))
+         (r5 (root s 0))
+         (clear (and (= (h/root-view s) 0) (= (up (view s 6)) 0))))
+    (k/send over "removeFromSuperview")
+    (k/release over)
+    (k/total (list (k/check "the root is the lowest view" (and (fx= r1 0) first framed)) (k/check "another root takes its place" (and (fx= r2 0) (fx= r3 0) swapped)) (k/check "an unknown root shows nothing" (and (fx= r4 -1) none)) (k/check "root 0" (and (fx= r5 0) clear))))))
+
+;; ---- Frames ----
+
+(def- cost ((name str) (want i64) (what (fn () i64 !ffi))) -> i64 !ffi
+  (let* ((before (k/sends)) (rc (what)) (sent (- (k/sends) before))) (k/check (cat name " sends " (str sent) ", not " (str want)) (and (fx= rc 0) (= sent want)))))
+(def- at-frame ((v int) (x f64) (y f64) (w f64) (h0 f64)) -> bool !ffi
+  (and (f64= (k/prop v "center" 0) x) (f64= (k/prop v "center" 1) y) (f64= (k/prop v "bounds" 2) w) (f64= (k/prop v "bounds" 3) h0)))
+(def- frames ((s int)) -> i64 !ffi
+  (create s 1 0) (create s 2 8) (create s 3 9) (create s 4 4) (create s 5 0)
+  (let* ((v (view s 1)) (costs (k/total (list (cost "a new frame" 6 (lambda () -> i64 (frame s 1 16 32 1600 800))) (cost "a repeated frame" 0 (lambda () -> i64 (frame s 1 16 32 1600 800))) (cost "a moved frame" 5 (lambda () -> i64 (frame s 1 32 32 1600 800)))
+           (cost "a child" 7 (lambda () -> i64 (insert s 1 4 0))) (cost "a removed child" 7 (lambda () -> i64 (remove s 1 4))) (cost "a binding" 5 (lambda () -> i64 (on-event s 1 6 3))))))
+         (set (at-frame v 52.0 27.0 100.0 50.0)) (_o (k/set-rect v "setBounds:" 9.0 0.0 100.0 50.0)) (_a (frame s 1 16 32 1600 800)) (origin (f64= (k/prop v "bounds" 0) 0.0))
+         (_s (k/set-rect (view s 2) "setContentSize:" 5.0 999.0 0.0 0.0)) (_b (frame s 2 0 0 640 640)) (wide (and (f64= (k/prop (view s 2) "contentSize" 0) 40.0) (f64= (k/prop (view s 2) "contentSize" 1) 999.0))) (_c (frame s 3 0 0 320 320)) (wide2 (f64= (k/prop (view s 3) "contentSize" 0) 20.0)))
+    (k/total (list costs (k/check "bounds and center" set) (k/check "a bounds origin goes back to 0" origin) (k/check "content is as wide as the scroll view" (and wide wide2)) (k/check "an unknown node" (fx= (frame s 99 0 0 0 0) -1)) (presented s) (held-back s) (progn (reset s) 0)))))
+;; A presented root sits below the safe top in its body, and the body scrolls as far as it reaches.
+(def- presented ((s int)) -> i64 !ffi
+  (let* ((n (h/find s 5)) (v (view s 5)) (body (k/new "UIScrollView")) (top (k/send (h/controller s) "view")) (_t (k/set-rect top "setSafeAreaInsets:" 20.0 0.0 0.0 0.0)) (_p (h/put-body n body)) (_f (frame s 5 0 1600 1600 800)) (elsewhere (at-frame v 50.0 125.0 100.0 50.0))
+         (_a (k/send-1 body "addSubview:" v)) (_g (frame s 5 0 1600 1600 800)) (inside (and (at-frame v 50.0 105.0 100.0 50.0) (f64= (k/prop body "contentSize" 0) 100.0) (f64= (k/prop body "contentSize" 1) 130.0)))
+         (_b (create s 6 0)) (_q (k/set-rect v "setCenter:" 0.0 0.0 0.0 0.0)) (rc (insert s 6 5 0)) (applied (at-frame v 50.0 125.0 100.0 50.0)) (_r (k/set-rect top "setSafeAreaInsets:" 0.0 0.0 0.0 0.0)) (held (k/refs body)))
+    (k/release body)
+    (k/total (list (k/check "a body that does not show the root" elsewhere) (k/check "a presented root" inside) (k/check "an inserted root gets its frame" (and (fx= rc 0) applied)) (k/check "the body is not kept" (= held 1))))))
+;; UIKit reports a scroll while the frame is written.
+(def- on-bounds ((self int) (cmd int) (x f64) (y f64) (w f64) (h0 f64)) -> int !ffi (progn (h/put! (slot 6) (h/suppressed (val 0))) 0))
+(def- held-back ((s int)) -> i64 !ffi
+  (x-implement "UIScrollView" "setBounds:" (ffi-callback on-bounds ((self c-ptr) (cmd c-ptr) (x f64) (y f64) (w f64) (h0 f64)) -> c-ptr))
+  (h/put! (slot 6) 7) (frame s 2 0 0 960 960) (k/check "callbacks are held back while a frame is written" (and (= (val 6) 1) (= (h/suppressed s) 0))))
+
+;; ---- Accessibility ----
+
+(def- said ((s int) (id i64) (element i64) (label str) (traits i64)) -> bool !ffi
+  (let ((v (view s id))) (and (= (k/word v "isAccessibilityElement") element) (equal (label-of v) label) (= (k/word v "accessibilityTraits") traits))))
+(def- label! ((s int) (id i64) (x str)) -> bool !ffi (let* ((n (h/find s id)) (p (+ n (h/node-at 36))) (was (h/node-label n))) (ffi-write-ptr p 0 (k/retain (string x))) (k/release was) (h/access-sync n) t))
+(def- access ((s int)) -> i64 !ffi
+  (create s 1 0) (create s 2 4) (create s 3 7) (create s 4 5) (create s 5 0) (create s 6 11)
+  (let* ((_t (k/send-1 (view s 2) "setText:" (string "Save"))) (_i (insert s 1 2 0)) (plain (and (said s 2 1 "none" 2048) (said s 1 0 "none" 0))) (_b (on-event s 1 2 9)) (button (said s 1 1 "Save" 128)) (_h (props! (h/find s 2) 22 4)) (_y (h/access-sync (h/find s 2))) (_y2 (h/access-sync (h/find s 1)))
+         (hidden (and (said s 1 0 "none" 128) (= (k/word (view s 2) "accessibilityElementsHidden") 1) (said s 2 0 "none" 2048))) (_u (props! (h/find s 2) 22 0)) (_y3 (h/access-sync (h/find s 2))) (_j (insert s 1 3 1)) (two (said s 1 0 "none" 128)) (_l (label! s 1 "Store")) (named (said s 1 1 "Store" 128))
+         (_k (insert s 1 4 2)) (inner (and (said s 1 0 "Store" 128) (= (h/node-weight (h/find s 1)) 1))) (_e (props! (h/find s 4) 11 0)) (_y4 (h/access-sync (h/find s 4))) (off (said s 4 1 "none" 16384)) (_e2 (props! (h/find s 4) 11 1)) (_e3 (k/send-1 (view s 4) "setEnabled:" 0)) (_y5 (h/access-sync (h/find s 4))) (off2 (said s 4 1 "none" 16384))
+         (_p (insert s 5 1 0)) (deep (= (h/node-nested (h/find s 5)) 1)) (_r (remove s 1 4)) (back (and (= (h/node-nested (h/find s 1)) 4294967296) (said s 1 1 "Store" 128) (= (h/node-nested (h/find s 5)) 1)))
+         (_q (h/put! (+ (h/find s 6) (h/node-at 13)) 3)) (_y6 (h/access-sync (h/find s 6))) (header (said s 6 1 "none" 512)) (_ic (h/put! (+ (h/find s 3) (h/node-at 17)) 1)) (_l3 (label! s 3 "star")) (icon (and (said s 3 1 "star" 256) (= (h/node-weight (h/find s 3)) 4294967296))) (_l4 (label! s 3 "")) (empty (said s 3 0 "" 256))
+         (_s (k/arm 0 0)) (before (k/sends)) (_y7 (h/access-sync (h/find s 2))) (alone (- (k/sends) before)))
+    (k/total (list (k/check "a text stops, its box does not" plain) (k/check "a tappable box reads its text" button) (k/check "but not a hidden one" hidden) (k/check "nor one of two" two) (k/check "a label wins" named) (k/check "a button inside is a stop of its own" inner)
+      (k/check "not enabled, by property or by UIKit" (and off off2)) (k/check "weights reach the ancestors" (and deep back)) (k/check "a role" header) (k/check "an icon is passive" icon) (k/check "an empty label" empty) (k/check (cat "no weight change stays at the node, " (str alone)) (= alone 5)) (captions s) (progn (reset s) 0)))))
+;; Only a text gives its box a name.
+(def- captions ((s int)) -> i64 !ffi
+  (create s 7 0) (create s 8 7) (k/send-1 (view s 8) "setText:" (string "no")) (insert s 7 8 0) (on-event s 7 2 1) (k/check "an image gives no name" (said s 7 0 "none" 128)))
+
+;; A box that the app hides is no stop, so it doesn't carry the caption of its text either. The roles have a trait of their own each.
+(def- role-of ((s int) (id i64) (role i64)) -> int !ffi (progn (h/put! (+ (h/find s id) (h/node-at 13)) role) (h/access-sync (h/find s id)) (k/word (view s id) "accessibilityTraits")))
+(def- roles ((s int) (i i64)) -> bool !ffi (or (fx= i 8) (and (= (role-of s 1 i) (at (vec 0 128 256 512 1024 2048 4096 8192) i)) (roles s (fx+ i 1)))))
+(def- hidden-boxes ((s int)) -> i64 !ffi
+  (create s 1 0) (create s 2 4) (k/send-1 (view s 2) "setText:" (string "Home")) (insert s 1 2 0) (on-event s 1 2 9)
+  (let* ((shown (said s 1 1 "Home" 128)) (_h (props! (h/find s 1) 22 4)) (_a (h/access-sync (h/find s 1))) (hidden (said s 1 0 "none" 128)) (_u (on-event s 1 2 0)) (_v (props! (h/find s 1) 22 0)) (all (roles s 0)))
+    (reset s) (k/total (list (k/check "a hidden box has no caption" (and shown hidden)) (k/check "a trait for each role" all)))))
+
+;; ---- The defaults of a class ----
+
+;; What a new view of a class has isn't zero in UIKit. A pooled view gets it back from an unused view of its class, while it waits. The first
+;; list are words of a view, the second of its layer.
+(def- view-words () -> (list str) (list "backgroundColor"))
+(def- layer-words () -> (list str) (list "borderColor" "shadowColor" "cornerCurve"))
+(def- same-words ((a int) (b int) (names (list str))) -> bool !ffi (or (null names) (and (= (k/word a (car names)) (k/word b (car names))) (same-words a b (cdr names)))))
+(def- defaults ((s int) (kind i64)) -> i64 !ffi
+  (create s 20 kind)
+  (let* ((v (k/retain (view s 20))) (ly (k/send v "layer")) (d (h/unused-like s v)) (dl (k/send d "layer")) (x (k/new "UIColor")) (y (k/new "UIColor")))
+    (dirty-words! d (view-words) x) (dirty-words! dl (layer-words) x) (k/send-1 d "setAccessibilityTraits:" 512) (k/send-1 d "setOpaque:" 1) (k/send-1 d "setUserInteractionEnabled:" 0) (k/set-rect dl "setShadowOffset:" 0.0 -3.0 0.0 0.0) (k/set-rect dl "setShadowRadius:" 3.0 0.0 0.0 0.0)
+    (dirty-words! v (list "accessibilityLabel" "accessibilityTraits" "backgroundColor") y) (dirty-words! ly (layer-words) y) (k/send-1 v "setAccessibilityElementsHidden:" 1) (k/send-1 v "setOpaque:" 0) (k/set-rect ly "setShadowRadius:" 9.0 0.0 0.0 0.0)
+    (destroy s 20)
+    (let* ((ok (and (same-words v d (view-words)) (= (k/word v "accessibilityTraits") 512) (same-words ly dl (layer-words)) (= (k/word v "opaque") 1) (= (k/word v "userInteractionEnabled") 0) (f64= (k/prop ly "shadowOffset" 1) -3.0) (f64= (k/prop ly "shadowRadius" 0) 3.0)))
+           (quiet (and (= (k/word v "accessibilityElementsHidden") 0) (= (k/word v "accessibilityLabel") 0))) (_c (create s 21 kind)) (own (and (= (view s 21) v) (or (not (fx= kind 0)) (= (h/node-intrinsic (h/find s 21)) 512)))))
+      (dirty-words! d (view-words) 0) (dirty-words! dl (layer-words) 0) (k/send-1 d "setAccessibilityTraits:" 0) (k/send-1 d "setOpaque:" 0) (k/send-1 d "setUserInteractionEnabled:" 1) (k/set-rect dl "setShadowOffset:" 0.0 0.0 0.0 0.0) (k/set-rect dl "setShadowRadius:" 0.0 0.0 0.0 0.0)
+      (destroy s 21) (k/release x) (k/release y) (k/release v)
+      (k/total (list (k/check (cat "a pooled view of kind " (str kind) " has the defaults of its class") ok) (k/check "it says nothing while it waits" quiet) (k/check "the next node starts from them" own))))))
+;; UIKit makes a layer opaque by the background that a view gets, and a frame says nothing while a view has a transform. So the order of the
+;; reset counts: opaque before the background, the transform before the frame. This is the last test, since the box then keeps none of the four.
+(def- order-of ((name str)) -> i64 !ffi (place-from (o/sel name) 0))
+(def- place-from ((sel int) (i i64)) -> i64 !ffi (cond ((fx>= i (ffi-read-i64-fx (slot 2) 0)) 1000000) ((= (ffi-read-ptr (val 1) (fx* 40 i)) sel) i) (t (place-from sel (fx+ i 1)))))
+(def- reset-order ((s int)) -> i64 !ffi
+  (create s 20 0) (o-implement "UIView" (list "setOpaque:" "setBackgroundColor:" "setTransform:" "setFrame:")) (clear-log!) (destroy s 20)
+  (k/check "the order of a pool's reset" (and (fx< (order-of "setOpaque:") (order-of "setBackgroundColor:")) (fx< (order-of "setTransform:") (order-of "setFrame:")) (fx< (order-of "setFrame:") 1000000))))
+(def- o-implement ((class str) (names (list str))) -> bool !ffi
+  (if (null names) t (progn (x-implement class (car names) (ffi-callback on-call ((self c-ptr) (cmd c-ptr) (a c-ptr) (b c-ptr) (c c-ptr)) -> c-ptr)) (o-implement class (cdr names)))))
+
+;; The first place of the registry is a place like any other: a node there also leaves the screen with a reset.
+(def- first-place ((s int) (id i64)) -> i64 !ffi
+  (create s id 0)
+  (if (and (fx< id 200) (not (fx= (h/next s 0) 0))) (progn (destroy s id) (first-place s (fx+ id 1)))
+    (let* ((holder (k/new "UIView")) (v (k/retain (view s id))) (_a (k/send-1 holder "addSubview:" v)) (_r (reset s)) (ok (and (fx< id 200) (= (up v) 0)))) (k/release v) (k/release holder) (k/check "a node in the first place" ok))))
+
+;; ---- Views of the app ----
+
+;; What the create block does, in slot 4: 0 a new view, 1 none, 2 the view of slot 5, 3 destroys the node first, 4 the node's own view, 5 resets
+;; the host, 7 removes the parent and destroys it, 8 a view that keeps its label itself, 9 destroys the
+;; node and answers the view of slot 5; 6 is for the destroy block, which then destroys node 1 and makes one. Slot 7 counts creates, 8 updates, 9 destroys. Slot 10 is the
+;; last emit block, 11 what the update block does, 12 what a new view's setFrame: does, 13 the config that came.
+(def- count! ((i i64)) -> bool !ffi (h/put! (slot i) (+ (val i) 1)))
+(def- on-create ((b int) (kind int) (config int) (parent int) (emit int)) -> int !ffi
+  (let* ((s (val 0)) (mode (val 4)) (v (if (or (= mode 1) (= mode 2) (= mode 9)) 0 (c-autorelease (k/new (if (= mode 8) "AppOwn" "AppView"))))))
+    (count! 7) (let-go!) (slot! 10 (c-block-retain emit)) (slot! 13 config) (slot! 14 parent)
+    (cond ((or (= mode 3) (= mode 9)) (destroy s 20) 0) ((= mode 5) (reset s) 0) ((= mode 7) (progn (remove s 1 20) (destroy s 1) 0)) (t 0))
+    (cond ((= mode 1) 0) ((or (= mode 2) (= mode 9)) (val 5)) ((= mode 4) (view s 20)) (t (slot! 5 v) v))))
+(def- on-update ((b int) (v int) (config int)) -> bool !ffi
+  (count! 8) (slot! 13 config) (slot! 15 (k/word v "accessibilityLabel"))
+  (cond ((= (val 11) 1) (k/send-1 v "setAccessibilityLabel:" (string "theirs"))) ((= (val 11) 2) (destroy (val 0) 20)) ((= (val 11) 4) (h/put! (+ (k/area) 872) 1)) (t 0)) t)
+(def- on-destroy ((b int) (v int)) -> bool !ffi
+  (count! 9) (slot! 15 (k/word v "accessibilityLabel")) (slot! 16 (up v))
+  (if (= (val 4) 6) (progn (destroy (val 0) 1) (create (val 0) 300 0) t) t))
+;; A new view's setFrame:, which keeps the width in slot 19. 1 destroys the node, 2 unmounts it. The next message to the view,
+;; setAutoresizingMask:, keeps the mask in slot 20 and does the same for 3 and 4.
+(def- on-frame ((self int) (cmd int) (x f64) (y f64) (w f64) (h0 f64)) -> int !ffi (progn (h/put! (slot 19) (f64->int w)) (frame-act (val 12)) 0))
+(def- on-mask ((self int) (cmd int) (mask int)) -> int !ffi (progn (h/put! (slot 20) mask) (frame-act (- (val 12) 2)) 0))
+;; A view that keeps its label in a place of its own. Its setter unmounts the node if slot 12 is 5.
+(def- on-own-label ((self int) (cmd int)) -> int !ffi (let ((x (k/word self "own"))) (if (= x 0) (string "default") x)))
+(def- on-own-set ((self int) (cmd int) (x int)) -> int !ffi
+  (k/retain x) (k/send-1 self "setOwn:" x)
+  (cond ((= (val 12) 5) (slot! 12 0) (h/native-unmount (h/find (val 0) 20)) 0)
+        ((= (val 12) 6) (slot! 12 0) (emit! (val 10) 23 0 0 0) 0)
+        (t 0)))
+(def- frame-act ((mode int)) -> bool !ffi (cond ((= mode 1) (fx= (destroy (val 0) 20) 0)) ((= mode 2) (fx= (h/native-unmount (h/find (val 0) 20)) 0)) (t t)))
+(def- block! ((s int) (f int)) -> int !ffi (let* ((c (h/context-new s)) (b (h/block s f c))) (k/release c) b))
+(def- register! ((s int) (name str) (throws i64)) -> bool !ffi
+  (let ((a (block! s (ffi-callback on-create ((b c-ptr) (k0 c-ptr) (f c-ptr) (p c-ptr) (e c-ptr)) -> c-ptr))) (u (block! s (ffi-callback on-update ((b c-ptr) (v c-ptr) (f c-ptr)) -> void))) (d (block! s (ffi-callback on-destroy ((b c-ptr) (v c-ptr)) -> void))))
+    ;; The double takes a block without a function for one that throws.
+    (cond ((fx= throws 1) (ffi-write-ptr a 16 0)) ((fx= throws 2) (ffi-write-ptr u 16 0)) ((fx= throws 3) (ffi-write-ptr d 16 0)) (t t))
+    (register s name a (if (fx= throws 4) 0 u) (if (fx= throws 4) 0 d)) (c-block-release a) (c-block-release u) (c-block-release d) t))
+(def- register ((s int) (name str) (a int) (u int) (d int)) -> bool !ffi
+  (progn (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr) -> void) (k/imp "registerNativeViewKind:create:update:destroy:") (h/controller s) 0 (string name) a u d) t))
+(def- kind! ((s int) (id i64) (name str)) -> i64 !ffi
+  (let* ((n (h/find s id)) (p (+ n (h/node-at 29))) (was (h/node-native-kind n))) (ffi-write-ptr p 0 (k/retain (string name))) (k/release was) (h/native-mount n)))
+(def- config! ((s int) (id i64) (x str)) -> i64 !ffi
+  (let* ((n (h/find s id)) (p (+ n (h/node-at 30))) (was (h/node-native-config n))) (ffi-write-ptr p 0 (k/retain (string x))) (k/release was) (h/native-update n)))
+(def- hosted ((s int) (id i64)) -> int !ffi (let ((n (h/find s id))) (if (= n 0) 0 (h/node-hosted n))))
+;; Lets go of the emit block of slot 10, and sets the counters and modes to 0.
+(def- fresh! () -> bool !ffi (progn (let-go!) (ffi-memset (slot 4) 0 112) t))
+(def- let-go! () -> bool !ffi (if (= (val 10) 0) t (progn (c-block-release (val 10)) (slot! 10 0))))
+;; A native node with a mounted view.
+(def- native! ((s int) (id i64) (mode i64)) -> i64 !ffi (progn (fresh!) (create s id 12) (h/put! (slot 4) mode) (kind! s id "map")))
+(def- counts ((a i64) (b i64) (c i64)) -> bool !ffi (and (= (val 7) a) (= (val 8) b) (= (val 9) c)))
+
+(def- mounts ((s int)) -> i64 !ffi
+  (let* ((_a (native! s 20 0)) (v (k/retain (hosted s 20))) (shown (and (= v (val 5)) (= (up v) (view s 20)) (counts 1 0 0) (equal (text (val 13)) "") (= (val 14) (h/controller s)) (= (k/refs (h/controller s)) 1)))
+         (_f (frame s 20 0 0 1600 800)) (sized (and (= (val 19) 100) (= (val 20) 18))) (_u (config! s 20 "night")) (updated (and (counts 1 1 0) (equal (text (val 13)) "night"))) (rc (kind! s 20 "map")) (once (and (fx= rc 0) (counts 1 1 0)))
+         (_d (destroy s 20)) (gone (and (counts 1 1 1) (= (up v) 0) (not (= (val 16) 0)))) (_v (k/release v)) (_c (create s 20 12)) (unknown (and (fx= (kind! s 20 "nothing") 0) (= (hosted s 20) 0))) (none (fx= (config! s 20 "x") 0)) (_e (destroy s 20))
+         (_g (create s 20 12)) (blank (and (fx= (kind! s 20 "") 0) (= (h/node-mounted (h/find s 20)) 0))) (_h (config! s 20 "first")) (_i (kind! s 20 "map")) (early (equal (text (val 13)) "first")) (_j (destroy s 20)))
+    (k/total (list (k/check "a hosted view moves in once" (and shown once)) (k/check "its config" (and updated early)) (k/check "the app hears of its end while it is in place" gone) (k/check "an unknown kind stays empty" (and unknown none blank)) (k/check "it fills the node, also after a new frame" sized) (bad-blocks s) (names s) (registrations s)))))
+;; A block that throws, answers nil, or answers a view that is in use.
+(def- bad-blocks ((s int)) -> i64 !ffi
+  (register! s "throws" 1) (register! s "update" 2) (register! s "end" 3) (register! s "bare" 4)
+  (let* ((_a (create s 20 12)) (_b (kind! s 20 "throws")) (threw (and (= (hosted s 20) 0) (= (h/node-mounted (h/find s 20)) 1) (fx= (h/native-mount (h/find s 20)) 0))) (_c (destroy s 20)) (_n (native! s 20 1)) (nothing (and (= (hosted s 20) 0) (counts 1 0 0))) (_m (kind! s 20 "map")) (asked (counts 1 0 0)) (_d (destroy s 20))
+         (_o (native! s 20 4)) (own (and (= (hosted s 20) 0) (counts 1 0 0))) (_e (destroy s 20))
+         (_f (fresh!)) (_g (create s 20 12)) (_h (kind! s 20 "update")) (v (k/retain (hosted s 20))) (gen (h/node-mount-gen (h/find s 20))) (_i (config! s 20 "x")) (dropped (and (not (= v 0)) (= (hosted s 20) 0) (= (up v) 0) (= (h/node-mounted (h/find s 20)) 0) (not (= gen (h/node-mount-gen (h/find s 20)))) (= (val 9) 1))) (_j (k/release v)) (_k (destroy s 20))
+         (_l (create s 20 12)) (_p (kind! s 20 "end")) (w (k/retain (hosted s 20))) (_q (destroy s 20)) (ended (and (not (= w 0)) (= (up w) 0))) (_r (k/release w)) (_s (create s 20 12)) (_t (kind! s 20 "bare")) (w2 (k/retain (hosted s 20))) (rc (config! s 20 "y")) (_u (destroy s 20)) (bare (and (fx= rc 0) (= (up w2) 0))) (_v (k/release w2)))
+    (k/total (list (borrowed s) (reused-inside s) (reset-before-create s) (k/check "a create block that throws is not asked again" threw) (k/check "nor one that answers nil" (and nothing asked)) (throw-label s) (k/check "a view can't hold itself" own) (k/check "an update block that throws ends the mount" dropped) (k/check "a destroy block that throws" ended) (k/check "update and destroy are optional" bare) (twice s) (reentrant s)))))
+;; Dictionary lookup can run app code. No create block should start once its node is gone.
+(def- native-reset-hook () -> bool !ffi (reset (val 0)) t)
+(def- reset-before-create ((s int)) -> i64 !ffi
+  (fresh!) (create s 20 12) (k/hooks (ffi-callback native-reset-hook () -> void) 0) (k/arm 3 2)
+  (let ((rc (kind! s 20 "map")))
+    (k/arm 0 0) (k/hooks 0 0)
+    (k/check "a reset during factory lookup stops create" (and (fx= rc 0) (= (h/find s 20) 0) (counts 0 0 0)))))
+;; The block succeeds, but the subclass's setter throws only when the host reapplies its label.
+(def- throw-label ((s int)) -> i64 !ffi
+  (native! s 20 0)
+  (let ((v (k/retain (hosted s 20))))
+    (k/send-1 v "setAccessibilityLabel:" (string "original")) (name! s 20 "node") (h/put! (slot 11) 4)
+    (let* ((rc (config! s 20 "raise")) (ok (and (fx= rc 0) (counts 1 1 1) (= (hosted s 20) 0) (= (up v) 0)
+      (equal (label-of v) "original") (= (ffi-read-i64 (+ (k/area) 872) 0) 0))))
+      (h/put! (+ (k/area) 872) 0) (destroy s 20) (k/release v) (k/check "a throwing label setter ends the mount just like a throwing update" ok))))
+;; The block destroys its node and answers a view that another node shows.
+(def- borrowed ((s int)) -> i64 !ffi
+  (native! s 21 0) (let* ((v (val 5)) (_a (create s 20 12)) (_m (h/put! (slot 4) 9)) (_k (kind! s 20 "map")) (ok (and (= (h/find s 20) 0) (= (hosted s 21) v) (= (up v) (view s 21))))) (destroy s 21) (k/check "a dead node takes no view from another" ok)))
+;; A nested destroy may reuse the id but may not take the view inside UIKit's detach.
+(def- on-blur-goes ((self int) (cmd int)) -> int !ffi
+  (if (= (val 4) 10) (let ((s (val 0))) (h/put! (slot 4) 0) (destroy s 1) (create s 1 0) (insert s 2 1 0) (k/send-1 (view s 1) "setTag:" 5) 0) 0))
+(def- reused-inside ((s int)) -> i64 !ffi
+  (x-implement "UIVisualEffectView" "removeFromSuperview" (ffi-callback on-blur-goes ((self c-ptr) (cmd c-ptr)) -> c-ptr))
+  (fresh!) (create s 1 0) (create s 2 0) (own! (+ (h/find s 1) (h/node-at 34)) (k/new "UIVisualEffectView"))
+  (let* ((v (k/retain (view s 1))) (_m (h/put! (slot 4) 10)) (rc (destroy s 1)) (next (view s 1))
+         (ok (and (fx= rc 0) (not (= next 0)) (not (= next v)) (= (up v) 0)
+                  (= (up next) (view s 2)) (= (k/word next "tag") 5) (= (h/of-view s next) (h/find s 1)))))
+    (k/release v) (destroy s 2) (destroy s 1) (k/check "recursive destroy retires the id without reusing an in-flight view" ok)))
+;; One view for two nodes belongs to the later one, with its own label. The first node's end leaves it alone.
+(def- twice ((s int)) -> i64 !ffi
+  (let* ((_a (native! s 20 0))
+         (v (k/retain (val 5)))
+         (_l (k/send-1 v "setAccessibilityLabel:" (string "own")))
+         (_n (name! s 20 "first"))
+         (named (equal (label-of v) "first"))
+         (_m (h/put! (slot 4) 2))
+         (_c (create s 21 12))
+         (_o (label! s 21 "second"))
+         (_d (kind! s 21 "map"))
+         (moved (and (= (hosted s 20) 0) (= (h/node-refs (h/find s 20)) 1) (= (hosted s 21) v) (= (up v) (view s 21)) (equal (label-of v) "second")))
+         (_n2 (name! s 20 "again"))
+         (_f (frame s 20 0 0 16 16))
+         (calm (equal (label-of v) "second"))
+         (_e (destroy s 20))
+         (stays (and (= (up v) (view s 21)) (= (val 9) 0)))
+         (_g (name! s 21 ""))
+         (own (equal (label-of v) "own"))
+         (_h (destroy s 21))
+         (out (and (= (up v) 0) (= (val 9) 1)))
+         ;; The same for a node of another controller.
+         (_i (native! s 20 0))
+         (w (k/retain (val 5)))
+         (s2 (setup))
+         (_q (h/reserve s2))
+         (x (k/view-node s2 5 0 "UIView"))
+         (_r (h/mark s2 (h/node-view x) 5))
+         (_s (k/send-1 (h/node-view x) "addSubview:" w))
+         (_t (destroy s 20))
+         (theirs (= (up w) (h/node-view x))))
+    (k/finish s2)
+    (k/release w)
+    (k/release v)
+    (k/total (list (k/check "the later node has the view" (and named moved)) (k/check "the first one leaves it alone" (and calm stays)) (k/check "and it goes with its own label" (and own out)) (k/check "a view in another controller's node stays there" theirs) (transfer s)))))
+
+;; Two real mounts, in different controllers. The old view's label and event token must not follow it.
+(def- transfer ((s int)) -> i64 !ffi
+  (native! s 20 0)
+  (let* ((v (k/retain (hosted s 20))) (s2 (setup)) (was (h/controller s)))
+    (k/send-1 v "setAccessibilityLabel:" (string "own")) (name! s 20 "first")
+    (register! s2 "map" 0) (slot! 0 s2) (create s2 21 12) (label! s2 21 "second") (h/put! (slot 4) 2) (kind! s2 21 "map")
+    (let ((moved (and (= (hosted s 20) 0) (= (up v) (view s2 21)) (= (k/refs was) 1) (equal (label-of v) "second"))))
+      (destroy s 20) (name! s2 21 "")
+      (let ((ok (and moved (= (val 9) 0) (equal (label-of v) "own"))))
+        (destroy s2 21) (fresh!) (k/finish s2) (slot! 0 s) (k/release v) (k/check "cached view crosses controllers without stale ownership" ok)))))
+(def- name! ((s int) (id i64) (x str)) -> bool !ffi
+  (let* ((n (h/find s id)) (p (+ n (h/node-at 36))) (was (h/node-label n)) (now (if (equal x "") 0 (k/retain (string x))))) (ffi-write-ptr p 0 now) (k/release was) (h/name-hosted n now) t))
+;; The app ends the node, its parent or everything from inside each of its blocks and methods.
+(def- ends ((s int) (name str) (create-mode i64) (frame-mode i64) (alive bool)) -> i64 !ffi
+  (create s 1 0) (create s 20 12) (insert s 1 20 0) (label! s 20 "named") (fresh!) (h/put! (slot 20) 0) (h/put! (slot 4) create-mode) (h/put! (slot 12) frame-mode) (kind! s 20 "map")
+  (let* ((v (val 5)) (n (h/find s 20)) (ok (and (= (up v) 0) (= (val 9) 1) (equal (label-of v) "none") (= (val 20) (if (fx< frame-mode 3) 0 18)) (if alive (and (not (= n 0)) (= (h/node-hosted n) 0) (= (h/node-refs n) 2)) (= n 0)))))
+    (reset s) (k/check name ok)))
+(def- reentrant ((s int)) -> i64 !ffi
+  (k/total (list (ends s "create destroys the node" 3 0 nil) (ends s "create resets the host" 5 0 nil) (ends s "setFrame: destroys the node" 0 1 nil) (ends s "setFrame: unmounts" 0 2 t) (ends s "the next message destroys the node" 0 3 nil) (ends s "the next message unmounts" 0 4 t)
+    (let* ((_a (native! s 20 0)) (v (k/retain (val 5))) (_m (h/put! (slot 11) 2)) (rc (config! s 20 "z")) (ok (and (fx= rc 0) (= (h/find s 20) 0) (= (up v) 0) (= (val 9) 1)))) (k/release v) (k/check "update destroys the node" ok))
+    (let* ((_a (create s 1 0)) (_b (create s 20 12)) (_c (insert s 1 20 0)) (_f (fresh!)) (_m (h/put! (slot 4) 7)) (rc (kind! s 20 "map")) (v (val 5)) (ok (and (fx= rc 0) (= (h/find s 1) 0) (= (hosted s 20) v) (= (up v) (view s 20)) (= (h/node-parent (h/find s 20)) 0)))) (reset s) (k/check "create destroys the parent" ok)))))
+
+;; The label of a hosted view: the node's while it has one, then the view's own again, unless the app has set another.
+(def- names ((s int)) -> i64 !ffi
+  (let* ((_a (native! s 20 0)) (n (h/find s 20)) (v (k/retain (val 5))) (_l (k/send-1 v "setAccessibilityLabel:" (string "own"))) (_b (name! s 20 "a")) (a (equal (label-of v) "a")) (_c (name! s 20 "b")) (b (and (equal (label-of v) "b") (equal (text (h/node-host-label n)) "own"))) (_d (name! s 20 "")) (own (and (equal (label-of v) "own") (= (h/node-applied-label n) 0) (= (h/node-host-label n) 0)))
+         (_e (name! s 20 "c")) (_f (k/send-1 v "setAccessibilityLabel:" (string "mine"))) (_g (name! s 20 "")) (mine (equal (label-of v) "mine")) (_h (name! s 20 "d")) (_i (h/put! (slot 11) 1)) (_j (config! s 20 "q")) (inside (equal (text (val 15)) "mine")) (after (and (equal (label-of v) "d") (equal (text (h/node-host-label n)) "theirs"))) (_k (destroy s 20)) (last (and (equal (label-of v) "theirs") (equal (text (val 15)) "theirs"))) (_r (k/release v)))
+    (k/total (list (k/check "the node's label" (and a b)) (k/check "then the view's own" own) (k/check "a label that the app set stays" mine) (k/check "an update sees and may change the view's own" (and inside after last)) (computed s) (own-labels s) (released s)))))
+;; A view whose getter answers a text of its own while no label is stored.
+(def- on-label ((self int) (cmd int)) -> int !ffi (let ((x (k/word self "accessibilityLabel"))) (if (= x 0) (string "computed") x)))
+(def- computed ((s int)) -> i64 !ffi
+  (x-implement "AppView" "accessibilityLabel" (ffi-callback on-label ((self c-ptr) (cmd c-ptr)) -> c-ptr))
+  (let* ((_a (native! s 20 0)) (n (h/find s 20)) (v (k/retain (val 5))) (_b (name! s 20 "a")) (a (and (equal (label-of v) "a") (= (h/node-host-label n) 0))) (_c (name! s 20 "")) (none (= (k/word v "accessibilityLabel") 0)) (_d (destroy s 20)))
+    (k/release v) (k/check "a computed label is not saved, and comes back" (and a none))))
+(def- own-labels ((s int)) -> i64 !ffi
+  (x-implement "AppOwn" "accessibilityLabel" (ffi-callback on-own-label ((self c-ptr) (cmd c-ptr)) -> c-ptr)) (x-implement "AppOwn" "setAccessibilityLabel:" (ffi-callback on-own-set ((self c-ptr) (cmd c-ptr) (x c-ptr)) -> c-ptr))
+  (let* ((_a (native! s 20 8)) (v (k/retain (val 5))) (own (lambda () -> str (text (k/word v "own")))) (_o (k/send-1 v "setAccessibilityLabel:" (string "own"))) (_b (name! s 20 "a")) (a (and (equal (own) "a") (equal (text (h/node-host-label (h/find s 20))) "own"))) (_c (name! s 20 "")) (back (equal (own) "own"))
+         (_d (h/put! (slot 12) 5)) (_e (name! s 20 "b")) (left (and (= (hosted s 20) 0) (= (up v) 0) (equal (own) "own"))) (_f (destroy s 20)))
+    (k/release v) (k/total (list (k/check "a label that the view keeps itself" (and a back)) (k/check "a setter that unmounts the view" left)))))
+;; The controller goes, on the main thread and on another, while the app keeps the view.
+(def- off-main ((what (fn () i64 !ffi))) -> i64 !ffi (let* ((p (+ (h/table) (h/host-at 48))) (was (ffi-read-ptr p 0))) (h/put! p 0) (let ((r (what))) (ffi-write-ptr p 0 was) r)))
+(def- released ((s int)) -> i64 !ffi
+  (let* ((_a (native! s 20 0)) (n (h/find s 20)) (v (k/retain (val 5))) (_l (k/send-1 v "setAccessibilityLabel:" (string "own"))) (_b (name! s 20 "a")) (rc (h/release-name n)) (now (equal (label-of v) "own")) (_c (h/release-name n)) (calm (equal (label-of v) "own")) (_y (k/send-1 v "setAccessibilityLabel:" (string "mine"))) (_x (h/release-name n)) (mine (equal (label-of v) "mine")) (_k (k/send-1 v "setAccessibilityLabel:" (string "a")))
+         (rc2 (off-main (lambda () -> i64 (h/release-name n)))) (waits (equal (label-of v) "a")) (_d (k/drain)) (later (equal (label-of v) "own")) (_e (k/arm 2 1)) (_k2 (k/send-1 v "setAccessibilityLabel:" (string "a"))) (_e2 (k/arm 2 1)) (rc3 (h/release-name n)) (_f (k/arm 0 0)) (_g (destroy s 20)))
+    (k/release v) (k/total (list (k/check "a kept view gets its label back" (and (fx= rc 0) now calm mine)) (k/check "on the main thread, if the controller goes on another" (and (fx= rc2 0) waits later)) (k/check "without memory it says so" (fx= rc3 -7))))))
+
+;; Registration: a kind and a create block are needed, and a later one replaces the first.
+(def- registrations ((s int)) -> i64 !ffi
+  (let* ((b (block! s (ffi-callback on-update ((b c-ptr) (v c-ptr) (f c-ptr)) -> void))) (_a (register s "" b 0 0)) (_c (register s "half" 0 b b)) (none (and (= (k/send-1 (h/factories s) "objectForKey:" (string "")) 0) (= (k/send-1 (h/factories s) "objectForKey:" (string "half")) 0)))
+         (_d (k/arm 2 1)) (_e (register s "poor" b b b)) (_f (k/arm 0 0)) (poor (= (k/send-1 (h/factories s) "objectForKey:" (string "poor")) 0)) (_g (register s "half" b 0 0)) (one (k/send-1 (h/factories s) "objectForKey:" (string "half"))) (kept (= (ffi-read-i64 b 8) 2)) (_h (register s "half" b b 0)) (two (k/send-1 (h/factories s) "objectForKey:" (string "half"))) (swapped (and (not (= one two)) (= (ffi-read-i64 b 8) 3))))
+    (k/send-1 (h/factories s) "touch" 0) (register! s "half" 0) (let ((free (= (ffi-read-i64 b 8) 1))) (c-block-release b)
+      (k/total (list (k/check "no kind or no create block" none) (k/check "no memory" poor) (uncopied-registration s) (k/check "a new registration lets go of the old blocks" (and (not (= one 0)) kept swapped free)) (mount-failures s))))))
+;; Stack blocks must be copied even when the factory context allocation succeeded.
+(def- uncopied-registration ((s int)) -> i64 !ffi
+  (let ((b (k/alloc 40)) (table (h/table)))
+    (ffi-write-ptr b 0 (ffi-read-ptr table 24)) (ffi-write-ptr b 24 (ffi-read-ptr table 32))
+    (ffi-write-ptr b 16 (ffi-callback on-create ((b c-ptr) (k0 c-ptr) (f c-ptr) (p c-ptr) (e c-ptr)) -> c-ptr))
+    (k/arm 2 2) (register s "uncopied" b 0 0) (k/arm 0 0) (k/free b)
+    (k/check "no registration if copying its create block failed" (= (k/send-1 (h/factories s) "objectForKey:" (string "uncopied")) 0))))
+;; Each allocation of a mount fails once: the next write of the kind tries again.
+(def- mount-failures ((s int)) -> i64 !ffi
+  (fresh!) (create s 20 12)
+  (let* ((try (lambda ((i i64)) -> bool (progn (k/arm 2 i) (let ((rc (kind! s 20 "map"))) (k/arm 0 0) (and (fx= rc -7) (= (hosted s 20) 0) (= (h/node-mounted (h/find s 20)) 0)))))) (a (try 1)) (b (try 2)) (c (try 3)) (rc (kind! s 20 "map")) (ok (not (= (hosted s 20) 0))))
+    ;; The config of an update that never had one.
+    (k/arm 2 1) (let ((rc2 (h/native-update (h/find s 20)))) (k/arm 0 0) (destroy s 20) (k/check "a mount without memory can be repeated" (and a b c (fx= rc 0) ok (fx= rc2 -7))))))
+
+;; ---- Events of hosted views ----
+
+(def- emit! ((b int) (code i64) (a i64) (z i64) (payload int)) -> bool !ffi
+  ;; The upper halves of the registers hold anything.
+  (progn (call-c-fn (c-fn (c-ptr u64 u64 u64 c-ptr) -> void) (ffi-read-ptr b 16) b (+ 77309411328 code) (+ 77309411328 a) (+ 77309411328 z) payload) t))
+(def- got ((i i64)) -> int !ffi (ffi-read-i64 (+ (k/area) 904) (fx* 8 i)))
+(def- got-text () -> str !ffi (or (ffi-read-cstr (ffi-read-ptr (+ (k/area) 904) 48) 8192) ""))
+(def- on-dispatch ((self int) (cmd int)) -> int !ffi (progn (count! 18) (if (= (val 11) 3) (progn (destroy (val 0) 20) 0) 0)))
+(def- repeat ((x str) (n i64)) -> str (if (fx= n 0) "" (let ((half (repeat x (/ n 2)))) (if (fx= (mod n 2) 0) (cat half half) (cat half half x)))))
+(def- events ((s int)) -> i64 !ffi
+  (x-implement "AMUIKitViewController" "dispatchCommittedEffects" (ffi-callback on-dispatch ((self c-ptr) (cmd c-ptr)) -> c-ptr)) (h/put! (+ (k/area) 960) 0)
+  (native! s 20 0)
+  (let* ((b (c-block-retain (val 10))) (n (h/find s 20)) (_a (emit! b 5 6 7 (string "x"))) (unbound (and (= (got 7) 0) (= (k/refs (h/controller s)) 1))) (_b (on-event s 20 18 44)) (_c (emit! b 4294967291 4000000000 4294967289 (string "hello"))) (main (and (= (got 7) 1) (= (got 0) 20) (= (got 1) 44) (= (got 2) -5) (= (got 3) 4000000000) (= (got 4) -7) (= (got 5) 5) (equal (got-text) "hello") (= (val 18) 1)))
+         (_d (emit! b 1 0 0 0)) (empty (and (= (got 7) 2) (= (got 5) 0))) (_e (emit! b 1 0 0 (string (repeat "a" 4096)))) (full (and (= (got 7) 3) (= (got 5) 4096))) (_f (emit! b 1 0 0 (string (repeat "a" 4097)))) (long (= (got 7) 3)) (_g (emit! b 1 0 0 (string (cat "a" (bytes-byte 255))))) (bad (= (got 7) 3))
+         (_h (off-main (lambda () -> i64 (progn (emit! b 9 0 0 (string "later")) 0)))) (waits (= (got 7) 3)) (_i (k/drain)) (later (and (= (got 7) 4) (= (got 2) 9) (equal (got-text) "later"))) (_j (off-main (lambda () -> i64 (progn (emit! b 9 0 0 0) 0)))) (_k (h/native-unmount n)) (_l (k/drain)) (stale (= (got 7) 4)) (_m (emit! b 1 0 0 0)) (stale2 (= (got 7) 4)) (_z (destroy s 20))
+         (_n (native! s 20 0)) (b2 (c-block-retain (val 10))) (_o (on-event s 20 18 45)) (_p (emit! b 1 0 0 0)) (reused (= (got 7) 4)) (_q (h/put! (slot 11) 3)) (_r (emit! b2 1 0 0 0)) (ended (and (= (got 7) 5) (= (got 1) 45) (= (h/find s 20) 0))) (_s (emit! b2 1 0 0 0)) (after (= (got 7) 5)))
+    (c-block-release b) (c-block-release b2)
+    (k/total (list (k/check "no event without a handler" unbound) (k/check "an event" main) (k/check "no payload is an empty one" empty) (k/check "4096 bytes and no more" (and full long)) (k/check "text that is not UTF-8" bad) (k/check "an event from another thread comes later" (and waits later)) (k/check "none after the mount has ended" (and stale stale2)) (k/check "none for another node with the same id" reused)
+      (k/check "the app may destroy the node" (and ended after)) (changed-payload s) (wraps s) (no-event-on-unmount s) (orphans)))))
+;; The label restore can call the old emit block before unmount clears the token. Its generation already changed.
+(def- no-event-on-unmount ((s int)) -> i64 !ffi
+  (native! s 20 8) (name! s 20 "owned") (on-event s 20 18 23) (h/put! (slot 12) 6)
+  (let ((count (got 7))) (destroy s 20) (k/check "no event from the accessibility setter during unmount" (= (got 7) count))))
+;; Force last_mount through 0, then recreate the same id with exactly the old generation.
+(def- wraps ((s int)) -> i64 !ffi
+  (let* ((counter (+ s (h/host-at 37))) (_w (ffi-write-i64 counter 0 -1)) (_a (native! s 20 0)) (old (c-block-retain (val 10)))
+         (zero (= (h/node-mount-gen (h/find s 20)) 0)) (_d (destroy s 20)) (_w2 (ffi-write-i64 counter 0 -1)) (_b (native! s 20 0))
+         (_j (on-event s 20 18 99)) (count (got 7)) (_e (emit! old 1 2 3 0)) (stale (= (got 7) count)) (_f (emit! (val 10) 1 2 3 0)))
+    (c-block-release old) (destroy s 20) (k/check "a full generation wrap cannot revive a stale emit" (and zero stale (= (got 7) (+ count 1))))))
+;; Another thread emits a text and changes it before the main thread sends it.
+(def- changed-payload ((s int)) -> i64 !ffi
+  (native! s 20 0) (on-event s 20 18 77)
+  (let* ((x (k/new "NSMutableString")) (word (+ (k/addr x) 48)) (_a (ffi-write-ptr word 0 (ffi-read-ptr (+ (k/addr (string "sent")) 48) 0))) (_e (off-main (lambda () -> i64 (progn (emit! (val 10) 1 0 0 x) 0))))
+         (_b (ffi-write-ptr word 0 (ffi-read-ptr (+ (k/addr (string "torn")) 48) 0))) (_d (k/drain)) (kept (equal (got-text) "sent")))
+    (k/release x) (destroy s 20) (k/check "an event keeps the text that it was given" kept)))
+;; An emit block outlives its controller, and an event is on its way when that goes.
+(def- orphans () -> i64 !ffi
+  (let* ((s0 (val 0)) (s (setup)) (_s (slot! 0 s)) (_r (register! s "map" 0)) (_n (native! s 20 0)) (b (c-block-retain (val 10))) (_b (on-event s 20 18 4)) (count (got 7)) (_a (off-main (lambda () -> i64 (progn (emit! b 1 0 0 0) 0)))) (_f (fresh!)) (_k (k/finish s)) (_e (k/drain)) (_g (emit! b 1 0 0 0)))
+    (slot! 0 s0) (c-block-release b) (k/check "no event without a controller" (= (got 7) count))))
+
+;; ---- Bindings ----
+
+;; AmIosHost keeps the events that am_profile_event_bindable takes, a word of 32 bits for each kind, from word W_BINDS (124) on.
+(def- engine-binds ((h0 int) (kind i64)) -> i64 !ffi (ffi-read-u32 h0 (fx+ 496 (fx* 4 kind))))
+(def- bindings ((s int)) -> i64 !ffi
+  (let* ((h0 (c-create 2 0 (h/ops-calls s) s (c-slab 1))) (bad (bind-kinds s h0 0 0)))
+    (c-destroy h0)
+    (k/total (list (k/check (cat "the engine and the host bind other events " (str bad) " times") (fx= bad 0)) (k/check "an unknown node or event" (and (fx= (on-event s 99 2 1) -1) (fx= (tap s 99 1) -1))) (gestures s) (controls s) (progn (reset s) 0)))))
+(def- bind-kinds ((s int) (h0 int) (kind i64) (bad i64)) -> i64 !ffi
+  (if (fx= kind 14) bad (progn (create s 1 kind) (let ((n (bind-events s h0 kind 0 0))) (destroy s 1) (bind-kinds s h0 (fx+ kind 1) (fx+ bad n))))))
+(def- bind-events ((s int) (h0 int) (kind i64) (event i64) (bad i64)) -> i64 !ffi
+  (if (fx= event 256) bad
+    (let ((want (and (fx< kind 13) (fx< event 19) (fx= (fxand (fxshr (engine-binds h0 kind) event) 1) 1))) (rc (on-event s 1 event 3)))
+      (bind-events s h0 kind (fx+ event 1) (if (fx= rc (if want 0 -1)) bad (fx+ bad 1))))))
+(def- place ((n int) (i i64)) -> int !ffi (ffi-read-ptr (h/node-recognizers n) (fx* 8 i)))
+(def- class-of ((x int)) -> int !ffi (if (= x 0) 0 (ffi-read-ptr (k/addr x) 0)))
+(def- gestures ((s int)) -> i64 !ffi
+  (create s 1 0) (clear-log!)
+  (let* ((n (h/find s 1)) (v (view s 1)) (_e (props! n 11 0)) (_a (on-event s 1 2 5)) (tap0 (place n 0)) (one (and (= (class-of tap0) (o/cls "UITapGestureRecognizer")) (= (k/word tap0 "numberOfTapsRequired") 1) (= (k/word v "userInteractionEnabled") 0) (called "addGestureRecognizer:" 0 v tap0 0 0) (= (h/node-bindings n) 4) (fx= (h/handler n 2) 5) (= (k/refs tap0) 1)))
+         (_e2 (props! n 11 1)) (_b (on-event s 1 17 6)) (two (place n 1)) (waits (and (= (k/word two "numberOfTapsRequired") 2) (called "requireGestureRecognizerToFail:" 0 tap0 two 0 0) (= (k/word v "userInteractionEnabled") 1))) (_c (on-event s 1 2 7)) (tap1 (place n 0)) (again (and (called "requireGestureRecognizerToFail:" 1 tap1 two 0 0) (= (call "removeGestureRecognizer:" 0 1) v) (fx= (h/handler n 2) 7)))
+         (_d (on-event s 1 15 1)) (_f (on-event s 1 16 1)) (_g (on-event s 1 3 1)) (_h (on-event s 1 11 1)) (pinch (= (class-of (place n 2)) (o/cls "UIPinchGestureRecognizer"))) (pan (= (class-of (place n 3)) (o/cls "UIPanGestureRecognizer"))) (press (and (= (class-of (place n 4)) (o/cls "UILongPressGestureRecognizer")) (f64= (k/prop (place n 4) "minimumPressDuration" 0) 0.5) (f64= (k/prop (place n 4) "allowableMovement" 0) 8.0)))
+         (swipes (and (= (k/word (place n 5) "direction") 2) (= (k/word (place n 6) "direction") 1) (= (k/word (place n 7) "direction") 4) (= (k/word (place n 8) "direction") 8) (= (class-of (place n 8)) (o/cls "UISwipeGestureRecognizer")))) (peers (fx= (calls "requireGestureRecognizerToFail:") 2)) (added (calls "addGestureRecognizer:"))
+         (old (place n 5)) (_m (k/retain old)) (poor (without s 52 (lambda () -> i64 (on-event s 1 11 9)))) (same (and (fx= poor -7) (= (place n 5) old) (fx= (h/handler n 11) 1))) (_x (k/release old)) (_i (clear-log!)) (rc (on-event s 1 11 0)) (off (and (fx= rc 0) (= (place n 5) 0) (= (place n 8) 0) (fx= (calls "removeGestureRecognizer:") 4) (fx= (calls "addGestureRecognizer:") 0) (fx= (h/handler n 11) 0))) (_j (on-event s 1 17 0)) (_k (tap s 1 8)) (alone (fx= (calls "requireGestureRecognizerToFail:") 0)) (bits (h/node-bindings n)))
+    (k/total (list (k/check "a tap" one) (k/check "a tap waits for a double tap" waits) (k/check "a new handler, a new recognizer" again) (k/check "pinch and pan" (and pinch pan)) (k/check "a long press" press) (k/check "four swipes" swipes) (k/check "only taps wait" (and peers (fx= added 10)))
+      (k/check "without memory a binding stays" same) (k/check "unbinding takes the recognizers off" (and off alone)) (k/check (cat "bindings, " (str bits)) (= bits 98316))))))
+(def- controls ((s int)) -> i64 !ffi
+  (create s 2 5) (create s 3 6) (create s 4 8) (create s 5 9) (create s 6 10) (clear-log!)
+  (let* ((c (h/controller s)) (fired (o/sel "touchFired:")) (_a (on-event s 2 2 5)) (button (and (called "removeTarget:action:forControlEvents:" 0 (view s 2) c fired 64) (called "addTarget:action:forControlEvents:" 0 (view s 2) c fired 64) (= (h/node-bindings (h/find s 2)) 4))) (_b (on-event s 2 2 0)) (off (and (fx= (calls "removeTarget:action:forControlEvents:") 2) (fx= (calls "addTarget:action:forControlEvents:") 1) (= (h/node-bindings (h/find s 2)) 0)))
+         (_c (on-event s 3 4 5)) (field (= (k/word (view s 3) "enabled") 1)) (_d (on-event s 3 4 0)) (field-off (= (k/word (view s 3) "enabled") 0)) (_e (props! (h/find s 3) 11 0)) (_f (on-event s 3 4 5)) (disabled (= (k/word (view s 3) "enabled") 0))
+         (_g (bind-list s 4 6 5 18446744073709551614 77 88)) (n (h/find s 4)) (scroll (and (= (ffi-read-i64 (h/node-list-parked n) 32) -2) (= (ffi-read-i64 (h/node-list-parked n) 40) 77) (= (ffi-read-i64 (h/node-list-parked n) 48) 88))) (_h (clear-log!)) (_i (on-event s 4 12 5)) (rc (h/node-refresh n)) (pull (and (not (= rc 0)) (= (k/word (view s 4) "refreshControl") rc) (called "addTarget:action:forControlEvents:" 0 rc c fired 4096) (fx= (calls "beginRefreshing") 0)))
+         (_j (on-event s 4 12 6)) (kept (and (= (h/node-refresh n) rc) (fx= (h/handler n 12) 6))) (_k (on-event s 4 12 0)) (gone (and (= (h/node-refresh n) 0) (= (k/word (view s 4) "refreshControl") 0) (fx= (calls "endRefreshing") 1))) (_l (props! (h/find s 5) 20 1)) (_m (on-event s 5 12 5)) (busy (fx= (calls "beginRefreshing") 1))
+         (poor (without s 53 (lambda () -> i64 (on-event s 4 12 7)))) (same (and (fx= poor -7) (fx= (h/handler n 12) 0) (= (h/node-refresh n) 0))) (_n (on-event s 6 5 5)) (toggle (fx= (h/handler (h/find s 6) 5) 5)))
+    (k/total (list (k/check "a tap on a button is touch up inside" (and button off)) (k/check "a field works with a handler" (and field field-off)) (k/check "unless it is disabled" disabled) (k/check "what a scroll event carries" scroll) (k/check "pull to refresh" (and pull kept gone)) (k/check "which can start refreshing" busy) (k/check "without memory there is none" same) (k/check "a switch" toggle)))))
+
+;; A controller that did a bit of everything leaves no object, no block of memory and no copied block.
+(def- everything () -> bool !ffi
+  (let* ((pool (o/pool-push)) (s (setup)) (top (k/send (h/controller s) "view")) (was (val 0)))
+    (slot! 0 s) (register! s "map" 0) (fill! s 1 20) (native! s 30 0) (name! s 30 "x") (label! s 30 "y") (create s 31 8) (create s 32 4) (insert s 1 30 0) (insert s 1 31 1) (insert s 31 32 0) (on-event s 31 12 3) (on-event s 1 11 3) (on-event s 1 11 4) (on-event s 30 18 5) (config! s 30 "z") (h/release-name (h/find s 30)) (root s 1) (frame s 30 1 2 300 400)
+    (off-main (lambda () -> i64 (progn (emit! (val 10) 1 0 0 (string "a")) 0))) (k/drain) (move s 1 31 0) (remove s 1 31) (destroy s 31) (destroy s 5) (create s 5 0) (fresh!) (k/finish s) (k/release top) (slot! 0 was) (o/pool-pop pool)))
+;; Compared with a controller that did nothing, since that is not freed itself until host_control has its dealloc.
+(def- nothing () -> bool !ffi (let* ((pool (o/pool-push)) (s (setup)) (top (k/send (h/controller s) "view"))) (k/finish s) (k/release top) (o/pool-pop pool)))
+(def- grown ((what (fn () bool !ffi))) -> (vec int) !ffi (let* ((live (k/live)) (memory (k/memory)) (_w (what))) (vec (- (k/live) live) (- (k/memory) memory))))
+(def- leaks () -> i64 !ffi
+  (let* ((_a (everything)) (a (grown (lambda () -> bool (nothing)))) (b (grown (lambda () -> bool (everything)))))
+    (k/check (cat "leaks " (str (- (at b 0) (at a 0))) " objects, " (str (at b 1)) " blocks") (and (= (at b 0) (at a 0)) (= (at b 1) 0)))))
+
+;; UIKit may ask for a new root while the old one is leaving, or run another bind while removing a target.
+(def- root-hook () -> bool !ffi (root (val 0) 3) t)
+(def- bind-hook () -> bool !ffi (on-event (val 0) 2 2 99) t)
+(def- other-bind-hook () -> bool !ffi (on-event (val 0) 2 3 88) t)
+(def- independent-binds ((s int)) -> i64 !ffi
+  (create s 2 5) (clear-log!)
+  (k/hooks (ffi-callback other-bind-hook () -> void) 0) (k/arm 3 1) (on-event s 2 2 11) (k/arm 0 0) (k/hooks 0 0)
+  (let ((ok (and (= (h/handler (h/find s 2) 2) 11) (= (h/handler (h/find s 2) 3) 88) (fx= (calls "addTarget:action:forControlEvents:") 1))))
+    (reset s) (k/check "nested binding of a different event leaves both installed" ok)))
+(def- insert-hook () -> bool !ffi (insert (val 0) 1 3 1) t)
+(def- nested-insert ((s int) (place0 i64)) -> i64 !ffi
+  (create s 1 0) (create s 2 0) (create s 3 0) (create s 4 0) (create s 5 0)
+  (insert s 1 4 0) (insert s 1 5 1)
+  (k/hooks (ffi-callback insert-hook () -> void) 0) (k/arm 3 place0) (insert s 1 2 1) (k/arm 0 0) (k/hooks 0 0)
+  (let ((ok (and (fx= (order s 1) 4325) (= (h/kid (h/find s 1) 1) (h/find s 3)) (= (h/kid (h/find s 1) 2) (h/find s 2)))))
+    (reset s) (k/check (if (fx= place0 1) "a nested insert does not lose the pending child" "a nested insert sees the sibling UIKit has just attached") ok)))
+;; A child that already has a parent, and the root on the screen, are refused. The trees stay as they are.
+(def- placed-once ((s int)) -> i64 !ffi
+  (create s 1 0) (create s 2 0) (create s 3 0) (insert s 1 2 0) (root s 1)
+  (let* ((rc (insert s 3 2 0)) (again (insert s 1 2 0)) (rc-root (insert s 3 1 0)) (_r (remove s 1 2)) (free (insert s 3 2 0))
+         (ok (and (fx= rc -1) (fx= again -1) (fx= rc-root -1) (= (h/node-kid-count (h/find s 1)) 0) (fx= free 0) (= (h/node-kid-count (h/find s 3)) 1) (= (up (view s 2)) (view s 3)))))
+    (reset s) (k/check "a view has one place at a time" ok)))
+(def- nested-operations ((s int)) -> i64 !ffi
+  (create s 1 0) (create s 2 5) (create s 3 0) (root s 1)
+  (k/hooks (ffi-callback root-hook () -> void) 0) (k/arm 3 1) (root s 2) (k/arm 0 0)
+  (let ((latest (and (= (h/root-view s) (view s 3)) (= (up (view s 2)) 0) (not (= (up (view s 3)) 0)))))
+    (clear-log!) (k/hooks (ffi-callback bind-hook () -> void) 0) (k/arm 3 1) (on-event s 2 2 77) (k/arm 0 0) (k/hooks 0 0)
+    (let ((binding (and (fx= (h/handler (h/find s 2) 2) 99) (fx= (calls "addTarget:action:forControlEvents:") 1))))
+      (reset s) (k/total (list (k/check "a nested root request wins" latest) (k/check "a nested bind does not add the superseded target" binding) (nested-insert s 1) (nested-insert s 5) (independent-binds s))))))
+
+(def- run ((s int) (what (fn (int) i64 !ffi))) -> i64 !ffi (let* ((pool (o/pool-push)) (bad (what s))) (o/pool-pop pool) bad))
+(def- probe ((name int)) -> i64 !ffi
+  (let* ((s (setup)) (_s (slot! 0 s)) (_l (slot! 1 (k/alloc 80000))) (_n (log-all! (log-names) (ffi-callback on-call ((self c-ptr) (cmd c-ptr) (a c-ptr) (b c-ptr) (c c-ptr)) -> c-ptr))))
+    (x-implement "AppView" "setFrame:" (ffi-callback on-frame ((self c-ptr) (cmd c-ptr) (x f64) (y f64) (w f64) (h0 f64)) -> c-ptr)) (x-implement "AppView" "setAutoresizingMask:" (ffi-callback on-mask ((self c-ptr) (cmd c-ptr) (mask c-ptr)) -> c-ptr))
+    (let ((one (k/total (list (run s (lambda ((s int)) -> i64 (creates s))) (run s (lambda ((s int)) -> i64 (reset s))) (run s (lambda ((s int)) -> i64 (destroys s)))
+                          (run s (lambda ((s int)) -> i64 (progn (register! s "map" 0) (reset s)))) (run s (lambda ((s int)) -> i64 (resets s))) (run s (lambda ((s int)) -> i64 (trees s))) (run s (lambda ((s int)) -> i64 (access s)))
+                          (run s (lambda ((s int)) -> i64 (mounts s))) (run s (lambda ((s int)) -> i64 (events s))) (run s (lambda ((s int)) -> i64 (bindings s))) (run s (lambda ((s int)) -> i64 (frames s))) (leaks)
+                          (run s (lambda ((s int)) -> i64 (progn (reset s) (hidden-boxes s)))) (run s (lambda ((s int)) -> i64 (k/total (list (defaults s 0) (defaults s 4) (defaults s 7) (first-place s 1)))))))))
+      (fresh!) (reset s)
+      (let ((extra (k/total (list (run s (lambda ((c int)) -> i64 (nested-operations c))) (run s (lambda ((c int)) -> i64 (placed-once c))) (run s (lambda ((c int)) -> i64 (reset-order c))) (progn (reset s) 0)))) (node-count (h/node-count s)))
+        (k/free (val 1)) (k/finish s) (k/total (list one extra (k/check (cat "copied blocks left: " (str (k/blocks))) (= (k/blocks) 0)) (k/check "no node is left" (= node-count 0))))))))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

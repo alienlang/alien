@@ -3,6 +3,7 @@
 ;;; - The engine am_anim_abi.als owns the physics. A tick asks it for the changed values and writes each to UIKit once, inside one
 ;;;   transaction without implicit animations. A tick allocates nothing.
 ;;; - The display link keeps a context, never the controller. A tick without a controller ends the link.
+;;; - The five physics methods are for the main thread. On another one a start gives no handle, and the others do nothing and answer 0.
 
 ;; Addresses go to these functions as i64: the engine is an opaque record of 7,192 bytes, and the leaves take several places of one record.
 (def- physics ((s (ptr Host))) -> i64 (return (+ (ptr-addr s) (offsetof Host anim_engine_words))))
@@ -49,9 +50,16 @@
 
 ;; ---- Tick ----
 
+;; 1 while n is a node of the host and view is its view. The caller holds n, which keeps the view.
+(def- anim-owns ((n (ptr Node)) (view i64)) -> i64 (return (if (= (field-get Node view n) view) (call-leaf tree-has n) 0)))
+(def- write-radius ((n (ptr Node)) (s0 i64) (view i64) (x f64)) -> i64
+  (let* ((s (ptr Host mut) (call-leaf to-host s0)) (layer i64 (call-leaf send view (field-get Host layer s))))
+    (if (= (call-leaf anim-owns n view) 1) (call-leaf send-f layer (field-get Host set_corner_radius s) x))
+    (return 0)))
 ;; Applies the geometry of a hero slot. In flight the engine has it. A settled slot is already free, so the last frame comes
 ;; from the rects kept at the start.
-(def- write-hero ((s (ptr Host mut)) (view i64) (slot i64) (progress f64)) -> i64
+(def- write-hero ((n (ptr Node mut)) (s0 i64) (view i64) (slot i64) (progress f64)) -> i64
+  (let ((s (ptr Host mut) (call-leaf to-host s0)))
   (if (u> slot 63) (return 0))
   (alloca-fixed rect (array f32 6)
     (alloca-fixed g (array f64 6)
@@ -59,17 +67,27 @@
         (e_anim_hero_eval (+ (+ (ptr-addr s) (offsetof Host hero_from)) (* slot 24)) 24 (+ (+ (ptr-addr s) (offsetof Host hero_to)) (* slot 24)) 24
           progress rect 24))
       (l_hero_geom rect g)
+      ;; Each of these can run app code that takes the node away, and its view may then be another node's.
       (call-leaf send-f4 view (field-get Host set_bounds s) 0.0 0.0 (ptr-load-f64 g 0) (ptr-load-f64 g 1))
+      (if (= (call-leaf anim-owns n view) 0) (return 0))
       (call-leaf send-f2 view (field-get Host set_center s) (ptr-load-f64 g 2) (ptr-load-f64 g 3))
-      (call-leaf send-f (call-leaf send view (field-get Host layer s)) (field-get Host set_corner_radius s) (ptr-load-f64 g 4))
+      (if (= (call-leaf anim-owns n view) 0) (return 0))
+      (call-leaf write-radius n (ptr-addr s) view (ptr-load-f64 g 4))
+      (if (= (call-leaf anim-owns n view) 0) (return 0))
       (call-leaf send-f view (field-get Host set_alpha s) (ptr-load-f64 g 5))
-      (return 0))))
+      (return 0)))))
 
+;; A record names its node by id only. An earlier write of the same tick can put a new node under that id, which the values are not for.
+(def- anim-serial ((s (ptr Host)) (i i64)) -> i64 (return (field-at Host anim_serials s i)))
+(def- anim-note ((s (ptr Host mut)) (i i64)) -> i64
+  (let* ((recs (ptr AnimOut) (ptr-field Host anim_outs s)) (n (ptr Node mut) (call-leaf find-node s (field-get AnimOut node_id recs i))))
+    (field-at-put! Host anim_serials s i (if (ptr-null? n) 0 (field-get Node serial n)))
+    (return 0)))
 ;; Applies one AmAnimOut. The leaf retires a settled slot, even for a node that is gone, and says what to write: 1 opacity,
 ;; 2 corner radius, 3 a transform property that it has stored in the node, 4 hero progress. Afterwards the property state
 ;; forgets what the animation overwrote, so the next property write is not taken for a repeat.
 (def- write-one ((s (ptr Host mut)) (i i64)) -> i64
-  (let* ((recs (ptr AnimOut mut) (ptr-field Host anim_outs s)) (n (ptr Node mut) (call-leaf find-node s (field-get AnimOut node_id recs i)))
+  (let* ((recs (ptr AnimOut mut) (ptr-field Host anim_outs s)) (n (ptr Node mut) (call-leaf find-serial s (field-get AnimOut node_id recs i) (call-leaf anim-serial s i)))
          (view i64 (if (ptr-null? n) 0 (field-get Node view n))) (slot i64 (field-get AnimOut slot recs i))
          (xf i64 (if (= view 0) (+ (ptr-addr s) (offsetof Host anim_unused)) (+ (ptr-addr n) (+ (offsetof Node props) 88)))))
     (alloca-fixed value (array f64 1)
@@ -79,9 +97,9 @@
         (call-leaf node-retain n)
         (cond
           ((= act 1) (call-leaf send-f view (field-get Host set_alpha s) (ptr-load-f64 value 0)))
-          ((= act 2) (call-leaf send-f (call-leaf send view (field-get Host layer s)) (field-get Host set_corner_radius s) (ptr-load-f64 value 0)))
+          ((= act 2) (call-leaf write-radius n (ptr-addr s) view (ptr-load-f64 value 0)))
           ((= act 3) (alloca-fixed six (array f64 6) (call-leaf node-xform n six) (call-leaf set-transform s view six)))
-          ((= act 4) (call-leaf write-hero s view slot (ptr-load-f64 value 0))))
+          ((= act 4) (call-leaf write-hero n (ptr-addr s) view slot (ptr-load-f64 value 0))))
         (l_prop_state (ptr-field Node props_mask n) 4 act 0)
         (return (call-leaf node-release n))))))
 
@@ -89,6 +107,8 @@
 (def- host_anim_tick ((s (ptr Host mut)) (link i64)) -> i64
   (let* ((us i64 (l_anim_dt_us (call-leaf get-f (ptr-addr s) link (field-get Host timestamp s)) (ptr-field Host anim_last s)))
          (count i64 (e_anim_tick (call-leaf physics s) 7192 us (ptr-field Host anim_outs s) (* 64 (sizeof AnimOut)))) (i i64 0))
+    (while (< i count) (call-leaf anim-note s i) (set! i (+ i 1)))
+    (set! i 0)
     (if (!= count 0)
       (let ((transaction i64 (field-get Host class_catransaction s)))
         (call-leaf send transaction (field-get Host begin s))
@@ -113,14 +133,17 @@
   (return (call-leaf physics s)))
 ;; Starts the clock for a new animation. AM_ANIM_INVALID_HANDLE, as a word 65535, if there is none: the animation is taken back.
 (def- run-handle ((s (ptr Host mut)) (h i64)) -> i64
-  (if (= (call-leaf start-link s) 0) (return h))
-  (e_anim_cancel (call-leaf physics s) 7192 h)
-  (call-leaf record-slot s h 3)
-  (return 65535))
+  (let* ((c i64 (call-leaf host-hold s)) (rc i64 (call-leaf start-link s)))
+    (if (!= rc 0) (progn (e_anim_cancel (call-leaf physics s) 7192 h) (call-leaf record-slot s h 3)))
+    (call-leaf let-go c)
+    (return (if (= rc 0) h 65535))))
 
+(def- physics-state ((self i64)) -> (ptr Host mut)
+  (if (= (call-leaf control-main) 0) (return (null-ptr (ptr Host mut))))
+  (return (call-leaf state-of self)))
 ;; A value format other than Q4 and Q8 starts nothing.
 (def- on-spring ((self i64) (cmd i64) (id i64) (prop0 i64) (format i64) (from f64) (velocity f64) (to f64) (stiffness f64) (damping f64)) -> i64
-  (let ((s (ptr Host mut) (call-leaf state-of self)) (f i64 (bit-and format 255)))
+  (let ((s (ptr Host mut) (call-leaf physics-state self)) (f i64 (bit-and format 255)))
     (if (or (ptr-null? s) (> f 1)) (return 65535))
     (alloca-fixed cfg (array f64 5)
       (ptr-put-f64! cfg 0 stiffness) (ptr-put-f64! cfg 1 damping) (ptr-put-f64! cfg 2 1.0) (ptr-put-f64! cfg 3 0.01) (ptr-put-f64! cfg 4 0.01)
@@ -137,7 +160,7 @@
 ;; An AmHeroRect argument arrives by address on arm64. The two rects stay in the state for the last frame. They are copied by
 ;; address, since the compiler can't tell the caller's rect from the record.
 (def- on-hero ((self i64) (cmd i64) (id i64) (from (ptr f32)) (to (ptr f32)) (stiffness f64) (damping f64)) -> i64
-  (let ((s (ptr Host mut) (call-leaf state-of self)))
+  (let ((s (ptr Host mut) (call-leaf physics-state self)))
     (if (or (ptr-null? s) (ptr-null? from) (ptr-null? to))
       (return 65535))
     ;; The engine gets copies: the compiler wants typed pointers of known origin here.
@@ -152,17 +175,18 @@
           (return (call-leaf run-handle s h)))))))
 
 (def- on-retarget ((self i64) (cmd i64) (handle i64) (to f64)) -> i64
-  (let ((s (ptr Host mut) (call-leaf state-of self)))
+  (let ((s (ptr Host mut) (call-leaf physics-state self)))
     (if (ptr-null? s) (return 0))
     (return (e_anim_retarget (call-leaf physics s) 7192 (bit-and handle 4294967295) to))))
 (def- on-cancel ((self i64) (cmd i64) (handle i64)) -> i64
-  (let ((s (ptr Host mut) (call-leaf state-of self)) (h i64 (bit-and handle 4294967295)))
+  (let ((s (ptr Host mut) (call-leaf physics-state self)) (h i64 (bit-and handle 4294967295)))
     (if (ptr-null? s) (return 0))
-    (if (!= (e_anim_cancel (call-leaf physics s) 7192 h) 0) (call-leaf record-slot s h 3))
-    (if (= (call-leaf active-count s) 0) (call-leaf host_anim_stop s))
-    (return 0)))
+    (let ((c i64 (call-leaf host-hold s)))
+      (if (!= (e_anim_cancel (call-leaf physics s) 7192 h) 0) (call-leaf record-slot s h 3))
+      (if (= (call-leaf active-count s) 0) (call-leaf host_anim_stop s))
+      (return (call-leaf let-go c)))))
 (def- on-active ((self i64) (cmd i64)) -> i64
-  (let ((s (ptr Host mut) (call-leaf state-of self)))
+  (let ((s (ptr Host mut) (call-leaf physics-state self)))
     (if (ptr-null? s) (return 0))
     (return (call-leaf active-count s))))
 
@@ -173,7 +197,10 @@
   (let ((s (ptr Host mut) (call-leaf state-of self))) (if (ptr-null? s) (return 0)) (return (field-get Host engine s))))
 (def- on-ambs ((self i64) (cmd i64) (chunk i64)) -> i64
   (let ((h (ptr Host mut) (call-leaf table)))
-    (return (e_apply_ambs (call-leaf engine-of self) (call-leaf send chunk (field-get Host bytes h)) (call-leaf send chunk (field-get Host length h)) 0))))
+    (let* ((c i64 (c_retain self)) (p i64 (call-leaf send chunk (field-get Host bytes h))) (n i64 (call-leaf send chunk (field-get Host length h)))
+           (rc i64 (e_apply_ambs (call-leaf engine-of self) p n 0)))
+      (call-leaf let-go c)
+      (return rc))))
 (def- on-list-init ((self i64) (cmd i64) (count i64) (height i64)) -> i64
   (return (e_varlist_init (call-leaf engine-of self) (bit-and count 4294967295) (sar (shl height 32) 32))))
 (def- on-list-height ((self i64) (cmd i64) (index i64) (height i64) (anchor i64) (scroll i64) (view_h i64) (delta i64) (new_scroll i64)) -> i64
@@ -192,7 +219,7 @@
 ;; ---- Attachment ----
 
 ;; An AmAnimHandle fills the low half of a register.
-(const-cstr anim-methods "startSpringForNodeId:propKind:valueFormat:from:velocity:to:stiffness:damping: {?=SS}@:ICCddddd startHeroForNodeId:from:to:stiffness:damping: {?=SS}@:I{?=ffffff}{?=ffffff}dd retargetSpring:to: B@:{?=SS}d cancelPhysicsAnimation: v@:{?=SS} activePhysicsAnimations I@: applyAmbsChunk: i@:@ varlistInitCount:defaultHeightQ4: i@:Ii varlistSetHeightAtIndex:heightQ4:anchorIndex:scrollYQ4:viewportHQ4:outDelta:outScrollQ4: i@:IiIqq^q^q varlistWindowForScrollYQ4:viewportHQ4:overscan:outWindow: i@:qqI^v stickyHeaderForSections:count:scrollYQ4:outPinned: i@:^vQq^v pullStepState:event:dragQ4: q@:qIq sheetStepState:event:yQ4:velocityQ4:viewportHQ4:keyboardQ4:peekQ4:topQ4:dismiss: q@:qIqqqqqqB swipeStepState:event:travelQ4:rowWidthQ4:actionWidthQ4: q@:qIqqq ")
+(const-cstr anim-methods "startSpringForNodeId:propKind:valueFormat:from:velocity:to:stiffness:damping: {?=SS}@:ICCddddd startHeroForNodeId:from:to:stiffness:damping: {?=SS}@:I{?=ffffff}{?=ffffff}dd retargetSpring:to: B@:{?=SS}d cancelPhysicsAnimation: v@:{?=SS} activePhysicsAnimations I@: applyAmbsChunk: i@:@ varlistInitCount:defaultHeightQ4: i@:Ii varlistSetHeightAtIndex:heightQ4:anchorIndex:scrollYQ4:viewportHQ4:outDelta:outScrollQ4: i@:IiIqq^q^q varlistWindowForScrollYQ4:viewportHQ4:overscan:outWindow: i@:qqI^{?=IIqqqq} stickyHeaderForSections:count:scrollYQ4:outPinned: i@:r^{?=qqq}Qq^{?=qq} pullStepState:event:dragQ4: q@:qiq sheetStepState:event:yQ4:velocityQ4:viewportHQ4:keyboardQ4:peekQ4:topQ4:dismiss: q@:qiqqqqqqB swipeStepState:event:travelQ4:rowWidthQ4:actionWidthQ4: q@:qiqqq ")
 (const-cstr anim-context-methods "onTick: v@:@ ")
 (struct-layout AnimCalls
   (spring (c-fn ((self i64) (cmd i64) (id i64) (prop i64) (format i64) (from f64) (velocity f64) (to f64) (k f64) (c f64)) -> i64))

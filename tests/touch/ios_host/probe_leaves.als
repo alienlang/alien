@@ -111,6 +111,9 @@
 
 ;; ---- Leaves ----
 
+;; What the shell does for its class, by the class's name.
+(const-cstr probe-class "AMUIKitViewController")
+(def am_uikit_host_attach ((optional i64)) -> i64 (return (call-leaf am_uikit_host_attach_class (c_class probe-class) optional -1)))
 (const-cstr probe-number-line "probe")
 (def p_table () -> i64 (return (ptr-addr (call-leaf table))))
 (def p_state_new ((c i64)) -> i64 (return (call-leaf state-new c)))

@@ -101,7 +101,7 @@
   (let ((c (block-of 64)) (d (st-get))) (p! c 0 1) (p! c 16 (dup n)) (p! c 24 super) (p! c 40 (g d 40)) (p! d 40 c) c))
 (def- super-of ((n str)) -> str
   (cond ((one-of " UILabel UIImageView UIScrollView UIControl UISnapshotView UIVisualEffectView " n) "UIView") ((one-of " UIButton UITextField UISwitch " n) "UIControl")
-        ((equal n "NSMutableArray") "NSArray") ((equal n "NSObject") "") (t "NSObject")))
+        ((equal n "NSMutableArray") "NSArray") ((equal n "NSMutableString") "NSString") ((equal n "NSObject") "") (t "NSObject")))
 ;; The context class exists only once the host has made it.
 (def- class-named ((n str)) -> int !ffi
   (let ((c (find-class (g (st-get) 40) n)))
@@ -149,9 +149,10 @@
         (t (clear-weak (g o 40)) (p! o 40 0)
            (let ((imp (lookup (g o 0) (sel-of "dealloc"))))
              (if (= imp 0) (finish o) (progn (call-c-fn (c-fn (c-ptr c-ptr) -> void) imp o (sel-of "dealloc")) 0))))))
+;; A controller's _alien is garbage afterwards, as the memory of a freed object is.
 (def- finish ((o int)) -> int (!ffi !io)
   (if (kind-p (g o 0) "UIView") (forget-recognizers (+ (st-get) 200) o 0) 0)
-  (drop-pairs (g o 32)) (drop-props (g o 16)) (if (kind-p (g o 0) "NSArray") (array-clear o) (drop-views o 0)) (p! o 0 0) (add! (st-get) 8 -1) 0)
+  (drop-pairs (g o 32)) (drop-props (g o 16)) (if (kind-p (g o 0) "NSArray") (array-clear o) (drop-views o 0)) (p! o 248 8) (p! o 0 0) (add! (st-get) 8 -1) 0)
 (def- drop-pairs ((n int)) -> int (!ffi !io)
   (if (= n 0) 0 (progn (if (= (g n 24) 0) 0 (drop (g n 16))) (drop-pairs (g n 0)))))
 (def- drop-props ((n int)) -> int (!ffi !io) (if (= n 0) 0 (progn (if (= (g n 16) 2) (drop (g n 24)) 0) (drop-props (g n 0)))))
@@ -322,7 +323,7 @@
           (t (note o n (if (equal n "setDisableActions:") (cat " " (str (mod a 256))) "")) 0))))
 (def- object-send ((o int) (n str) (a int) (b int) (c int) (x f64) (y f64)) -> int (!ffi !io)
   (cond
-    ((or (equal n "retain") (equal n "copy")) (keep o)) ((equal n "release") (drop o)) ((equal n "autorelease") (auto o)) ((equal n "init") o)
+    ((and (equal n "copy") (kind-p (g o 0) "NSMutableString")) (owned-string (cs (g o 48)))) ((or (equal n "retain") (equal n "copy")) (keep o)) ((equal n "release") (drop o)) ((equal n "autorelease") (auto o)) ((equal n "init") o)
     ((and (equal n "initWithBytes:length:encoding:") (or (not (= c 4)) (and (= a 0) (> b 0)))) (bad "string bytes"))
     ((and (equal n "initWithBytes:length:encoding:") (> b 0) (bad-byte a (f64->int (f64 b)) 0)) (drop o) 0)
     ((equal n "initWithBytes:length:encoding:") (p! o 48 (dup (if (= b 0) "" (ffi-read-str a (f64->int (f64 b)))))) (p! o 56 b) o)
@@ -332,7 +333,8 @@
     ((equal n "invokeWithTarget:")
      (if (= a 0) (bad "an invocation without a target") 0)
      (if (= (g (st-get) 176) 1) (count-ui a) t)
-     (p! o 88 a) 0)
+     ;; An app's getter runs now. The result is that of the last target, so an invocation that somebody uses meanwhile loses it.
+     (p! o 88 a) (let ((imp (lookup (g a 0) (g o 48)))) (if (= imp 0) 0 (progn (call-c-fn (c-fn (c-ptr c-ptr) -> void) imp a (g o 48)) 0))) 0)
     ((equal n "setArgument:atIndex:") (if (or (< b 2) (and (> b 5) (s/starts-with (cs (g o 48)) "boundingRect"))) (bad "no such argument") 0) (ffi-memcpy (+ (addr o) (fx+ 264 (fx* 40 (fx- (f64->int (f64 b)) 2)))) a (if (equal (cs (g o 48)) "convertRect:fromView:") (if (= b 2) 32 8) (if (and (= b 2) (s/starts-with (cs (g o 48)) "boundingRect")) 16 8))) (add! o 96 1) 0)
     ;; A method with arguments answers with its first one.
     ((and (equal n "getReturnValue:") (s/ends-with (cs (g o 48)) "InView:") (not (= (prop-of (g (g o 88) 16) (sel-of (point-key (cs (g o 48)) "0"))) 0)))
@@ -387,7 +389,11 @@
   (cond ((or (= o 0) (here 1 1)) 0.0) ((equal (cs sel) "scaledValueForValue:") (f64* x (if (= (b-word 0) 0) 1.0 2.0))) ((= (g o 0) 0) (f64 (bad "double getter of a freed object")))
         (t (let ((q (prop-of (g o 16) sel))) (cond ((not (= q 0)) (f q 24)) ((equal (cs sel) "alpha") 1.0) (t 0.0))))))
 (def- fp-entry () -> int !ffi (ffi-callback on-send-f ((o c-ptr) (sel c-ptr) (x f64)) -> f64))
+;; UIKit's own method can call the app too, which is a place for a fault that ends nodes or the controller.
 (def- on-super ((info int) (sel int) (a int) (b int) (c int) (e int)) -> int (!ffi !io)
+  (let ((r (super-answer info sel a b c e)))
+    (if (or (one-of " dealloc init " (cs sel)) (not (here 3 4))) r (progn (run-hook) r))))
+(def- super-answer ((info int) (sel int) (a int) (b int) (c int) (e int)) -> int (!ffi !io)
   (let ((imp (lookup (g info 8) sel)))
     (cond ((= (g (g info 0) 0) 0) (bad (cat "super " (cs sel) " of a freed object")))
           ((not (= imp 0)) (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64 u64) -> u64) imp (g info 0) sel a b c e))

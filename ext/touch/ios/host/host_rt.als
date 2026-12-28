@@ -58,7 +58,8 @@
     (return (call-fn-ptr (field-get WordsWork f (call-leaf to-words-work slot)) x y p n))))
 
 ;; Adds n methods. names holds a selector and its type encoding for each, with a space after each word, because a string literal
-;; has no escape for a zero byte. imps holds their addresses in the same order. 0, or -1 for a bad list or a refused method.
+;; has no escape for a zero byte. imps holds their addresses in the same order. 0, or -1 for a bad list. A method that the class already has
+;; stays, since a category of the app gave it, and a category wins.
 ;; The copy loop is here and not in a leaf of its own, since --verify-ir follows a stack buffer only within one leaf.
 (def- add-methods ((c i64) (imps (ptr i64)) (names (slice u8)) (n i64)) -> i64
   (if (= c 0) (return -1))
@@ -73,7 +74,7 @@
         (set! k (+ k 1))
         (if (= ch 0)
           (progn
-            (if (and (= second 1) (= (bit-and (c_add_method c (c_sel name) (ptr-load-i64 imps i) types) 255) 0)) (return -1))
+            (if (= second 1) (c_add_method c (c_sel name) (ptr-load-i64 imps i) types))
             (set! i (+ i second)) (set! second (- 1 second)) (set! k 0))))
       (set! at0 (+ at0 1)))
     (return -1)))

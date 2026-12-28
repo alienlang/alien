@@ -1,0 +1,451 @@
+;;; tests/touch/ios_host/part_b_trace_probe.aln -- Properties, text, images and measurement as AMUIKitHost.m does them.
+;;;
+;;; - part_b_trace.aln has what the Objective-C host told UIKit for the same steps, over the same double. A difference is a change of behavior: do
+;;;   not record it again from this host, but say in part_b_trace_kit.aln why it is meant.
+;;; - Three runs: `story` has steps by hand, with its full text. `table` sets every property to many values on every kind of node, and `random` mixes
+;;;   all that can happen. Of those two only a 32-bit hash is kept for each group of steps.
+;;; - HOST_CASE=story, table:0 or random:7 prints the text of a run, and strict:random:7 also the messages that change nothing. hash:random:0:99
+;;;   prints the hashes. Two of these texts can be compared line by line.
+;;; - Each run is a process of its own, since photos, symbols and colors are kept for all controllers.
+
+(import objc_rt :as o)
+(import probe_kit :as k)
+(import part_b_api :as b)
+(import part_b_trace_kit :as t)
+(import part_b_trace :as want)
+
+(extern-c c-attach "am_uikit_host_attach" ((optional c-ptr)) -> i64)
+(extern-c c-table "p_table" () -> c-ptr)
+(extern-c d-fp "double_fp_entry" () -> c-ptr)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((rc i32)) -> void)
+(extern-c c-alarm "alarm" ((s u32)) -> u32)
+
+(extern-c c-slab "am_sdk_s_slab" ((i i64)) -> i64)
+(extern-c c-create "am_ios_host_create_with_config_profile" ((profile u32) (mask u32) (ops c-ptr) (ctx c-ptr) (cfg c-ptr)) -> c-ptr)
+(extern-c y-setup "y_setup" ((c c-ptr)) -> i64)
+(extern-c y-node "y_node" ((c c-ptr) (id i64) (kind i64) (view c-ptr)) -> i64)
+(extern-c y-child "y_child" ((c c-ptr) (p i64) (id i64)) -> i64)
+(extern-c y-drop "y_drop" ((c c-ptr) (id i64)) -> i64)
+(extern-c y-put "y_put" ((c c-ptr) (id i64) (i i64) (x c-ptr)) -> i64)
+(extern-c y-get "y_get" ((c c-ptr) (id i64) (i i64)) -> i64)
+(extern-c y-object "y_object" ((c c-ptr) (id i64) (i i64)) -> c-ptr)
+(extern-c y-refresh "y_refresh" ((c c-ptr) (id i64) (x c-ptr)) -> i64)
+(extern-c y-flag "y_flag" ((c c-ptr) (i i64) (x i64)) -> i64)
+(extern-c y-hosts "y_hosts" ((c c-ptr) (x c-ptr)) -> i64)
+(extern-c y-modal "y_modal" ((c c-ptr) (x c-ptr)) -> i64)
+(extern-c y-engine "y_engine" ((c c-ptr) (e c-ptr)) -> i64)
+(extern-c y-uncover "y_uncover" ((c c-ptr) (id i64) (b c-ptr) (n i64)) -> i64)
+(extern-c y-session "y_session" ((c c-ptr)) -> c-ptr)
+(extern-c y-tint "y_tint" ((x c-ptr)) -> i64)
+(extern-c y-i32 "y_i32" ((c c-ptr) (id i64) (p i64) (x i64)) -> i64)
+(extern-c y-str "y_str" ((c c-ptr) (id i64) (p i64) (b c-ptr) (n i64)) -> i64)
+(extern-c y-unset "y_unset" ((c c-ptr) (id i64) (p i64)) -> i64)
+(extern-c y-measure "y_measure" ((c c-ptr) (fid i64) (weight i64) (size i64) (w i64) (lines i64) (b c-ptr) (n i64)) -> u64)
+(extern-c y-font "y_font" ((c c-ptr) (id i64)) -> i64)
+(extern-c y-cache "y_cache" ((c c-ptr) (i i64)) -> c-ptr)
+
+(def- c () -> int !ffi (t/cell 2))
+(def- say ((x str)) -> i64 !ffi (t/step x))
+(def- small ((v int)) -> i64 (f64->int (f64 v)))
+
+;; ---- Steps. Each begins with a line of its own. ----
+
+(def- ends ((rc i64)) -> i64 !ffi (if (fx= rc 0) 0 (say (cat "= " (str rc)))))
+(def- num ((id i64) (p i64) (x i64)) -> i64 !ffi (progn (say (cat (str id) "." (str p) " = " (str x))) (ends (y-i32 (c) id p x))))
+(def- unset ((id i64) (p i64)) -> i64 !ffi (progn (say (cat (str id) "." (str p) " unset")) (ends (y-unset (c) id p))))
+(def- text ((id i64) (p i64) (x str)) -> i64 !ffi
+  (let ((s (t/string-of x)))
+    (say (cat (str id) "." (str p) " = " (t/describe s))) (k/release s) (ends (b/raw x (lambda ((q int) (n i64)) -> i64 (y-str (c) id p q n))))))
+(def- put ((id i64) (i i64) (x int)) -> i64 !ffi (progn (say (cat (str id) " fact " (str i) " " (if (> x 1000000) "on" (str x)))) (y-put (c) id i x)))
+;; Flags 0 to 2 of the controller, then a bulk update and a full reset of the engine, which are words 87 and 88 of AmIosHost.
+(def- flag ((i i64) (x i64)) -> i64 !ffi
+  (progn (say (cat "flag " (str i) " " (str x))) (if (fx< i 3) (y-flag (c) i x) (progn (ffi-write-i32 (t/cell 79) (fx+ 336 (fx* 4 i)) x) 0))))
+;; A chrome role that covered an image ends.
+(def- uncover ((id i64)) -> i64 !ffi
+  (let ((v (view id)) (s (y-object (c) id 5)))
+    (say (cat (str id) " is uncovered " (t/describe s)))
+    (if (= v 0) 0 (progn (k/send-1 v "setImage:" 0) (k/send-1 (k/send v "layer") "setContents:" 0) (if (= s 0) 0 (ends (b/raw (b/text-of s) (lambda ((q int) (n i64)) -> i64 (y-uncover (c) id q n)))))))))
+(def- view ((id i64)) -> int !ffi (y-object (c) id 0))
+;; What the app or the user does to a view, without the host.
+(def- outside ((id i64) (name str) (x int)) -> i64 !ffi (let ((v (view id))) (say (cat (str id) " gets " name " " (str x))) (if (= v 0) 0 (progn (k/send-1 v name (cond ((= x 0) 0) ((equal name "setWindow:") (k/new "UIWindow")) ((equal name "setMarkedTextRange:") (k/new "UITextRange")) (t x))) 0))))
+(def- main-turn () -> i64 !ffi (progn (say "main") (k/drain) 0))
+(def- worker ((n i64)) -> i64 !ffi (progn (say (cat "work " (str n))) (b/work n) 0))
+;; n running animations on the layer of a node. One that never had a frame has none: there this host asks for no animation, unlike the other.
+;; The double does not own the list of their keys.
+(def- animate ((id i64) (n i64)) -> i64 !ffi
+  (let ((v (view id)))
+    (say (cat (str id) " runs " (str n) " animations"))
+    (if (= v 0) 0 (let ((l (k/send v "layer")) (keys (k/new "NSArray"))) (t/tagged l id) (k/send-1 keys "setCount:" n) (k/send-1 l "setAnimationKeys:" (if (fx= n 0) 0 keys)) 0))))
+(def- measure ((fid i64) (weight i64) (size i64) (w i64) (lines i64) (x str)) -> i64 !ffi
+  (b/raw x (lambda ((q int) (n i64)) -> i64
+    (progn (say (cat "measure" (nums (list fid weight size w lines)) " " (str n)))
+      (let ((r (y-measure (c) fid weight size w lines q n))) (say (cat "= " (str (/ r 4294967296)) " " (str (mod r 4294967296)))))))))
+(def- nums ((xs (list i64))) -> str (if (null xs) "" (cat " " (str (car xs)) (nums (cdr xs)))))
+;; A Dynamic Type change, as the controller handles it: both text caches go, and each font is made again.
+(def- type-size ((large i64)) -> i64 !ffi
+  (say (cat "text size " (str large))) (b/d-put 0 large) (k/send (y-cache (c) 2) "removeAllObjects") (k/send (y-cache (c) 3) "removeAllObjects") (fonts 1))
+(def- fonts ((id i64)) -> i64 !ffi (if (fx> id (last-id)) 0 (progn (if (= (view id) 0) 0 (y-font (c) id)) (fonts (fx+ id 1)))))
+(def- hosts ((xs (list str))) -> i64 !ffi
+  (let ((s (k/new "NSMutableSet"))) (say (cat "hosts " (str (len xs)))) (add-hosts s xs) (y-hosts (c) (if (null xs) 0 s)) (k/release s) 0))
+(def- add-hosts ((s int) (xs (list str))) -> i64 !ffi (if (null xs) 0 (let ((x (t/string-of (car xs)))) (k/send-1 s "addObject:" x) (k/release x) (add-hosts s (cdr xs)))))
+(def- files ((x str)) -> i64 !ffi (progn (say (cat "files" x "and no more")) (b/files x)))
+;; Later pictures have this size. Word 88: without a bitmap. Word 96: 1 cannot be prepared, 2 is an iOS before 15.
+(def- pictures ((w int) (h int) (none int) (prepare int)) -> i64 !ffi
+  (say (cat "pictures" (nums (list (small w) (small h) (small none) (small prepare))))) (b/d-put 72 w) (b/d-put 80 h) (b/d-put 88 none) (b/d-put 96 prepare))
+
+;; ---- Downloads ----
+
+(def- jpeg () -> str (cat (b/octets (list 255 216 255 224) "") "0123456789abcdef"))
+(def- png () -> str (b/octets (list 137 80 78 71 13 10 26 10 0 0 0 13 73 72 68 82 0 0 0 16 0 0 0 32 8 6 0 0 0 1 2 3 4) ""))
+(def- moving-png () -> str (cat (png) (b/octets (list 0 0 0 8 97 99 84 76 0 0 0 2 0 0 0 0 1 2 3 4) "") (idat)))
+(def- idat () -> str (b/octets (list 0 0 0 4 73 68 65 84 1 2 3 4 1 2 3 4) ""))
+(def- body-of ((how i64)) -> str
+  (cond ((fx= how 1) (cat (png) (idat))) ((fx= how 2) (moving-png)) ((fx= how 3) "GIF89a..........") ((fx= how 6) "") ((fx= how 13) "ab") (t (jpeg))))
+;; Ends download i, from 0. how: 0 JPEG, 1 PNG, 2 an animated PNG, 3 GIF, 4 not found, 5 an error, 6 empty, 7 a byte too long, 8 no HTTP, 9 too wide,
+;; 10 the largest, 11 no bitmap, 12 no data, 13 two bytes, 14 the longest, 15 too high, 16 too many pixels.
+(def- download ((i i64) (how i64)) -> i64 !ffi
+  (say (cat "download " (str (fx+ i 1)) " ends " (str how)))
+  (if (>= i (t/cell 7)) 0
+    (let* ((d (if (fx= how 12) 0 (b/data (body-of how)))) (r (k/new (if (fx= how 8) "NSURLResponse" "NSHTTPURLResponse"))) (e (if (fx= how 5) (k/new "NSError") 0)) (w (b/d-word 72)) (h (b/d-word 80)) (none (b/d-word 88)))
+      (k/send-1 r "setStatusCode:" (if (fx= how 4) 404 200))
+      (if (fx= how 7) (ffi-write-i64 (k/addr d) 56 4194305) nil) (if (fx= how 14) (ffi-write-i64 (k/addr d) 56 4194304) nil)
+      (b/d-put 72 (cond ((fx= how 9) 4097) ((or (fx= how 10) (fx= how 16)) 4096) (t 16))) (b/d-put 80 (cond ((fx= how 10) 4096) ((fx= how 15) 4097) ((fx= how 16) 4095) (t 32))) (b/d-put 88 (if (fx= how 11) 1 0))
+      (b/complete (t/cell (fx+ 8 i)) d r e)
+      (b/d-put 72 w) (b/d-put 80 h) (b/d-put 88 none) (k/release r) (k/release e) 0)))
+;; The session asks about a redirect. This host answers on the main thread, the Objective-C host at once: the answer is read after both.
+(def- answered ((block int) (request int)) -> i64 !ffi (progn (t/cell! 80 (if (= request 0) 1 2)) 0))
+(def- nothing ((x int)) -> i64 0)
+(def- redirect ((url str)) -> i64 !ffi
+  (let ((session (y-session (c))))
+    (say (cat "redirect to '" url "'"))
+    (if (= session 0) 0
+      (let* ((r (k/new "NSURLRequest")) (u (k/new "NSURL")) (_n (t/name! u url)) (block (k/alloc 40)) (desc (k/alloc 32)) (f (ffi-callback nothing ((x c-ptr)) -> i64)))
+        (ffi-write-i64 desc 8 32) (ffi-write-ptr desc 16 f) (ffi-write-ptr desc 24 f)
+        (ffi-write-i64 block 0 4243) (ffi-write-i64 block 8 1000) (ffi-write-ptr block 16 (ffi-callback answered ((block c-ptr) (request c-ptr)) -> i64)) (ffi-write-ptr block 24 desc)
+        (k/send-1 r "setURL:" (if (equal url "") 0 u)) (t/cell! 80 0)
+        (b/redirect (k/word session "delegate") r block) (k/drain)
+        (say (cat "= " (str (t/cell 80)))) (k/release r) (k/release u) 0))))
+
+;; ---- Nodes ----
+
+(def- last-id () -> i64 24)
+(def- class-of ((kind i64)) -> str
+  (cond ((fx= kind 4) "UILabel") ((fx= kind 5) "UIButton") ((fx= kind 6) "UITextField") ((fx= kind 7) "UIImageView") ((or (fx= kind 8) (fx= kind 9)) "UIScrollView") ((fx= kind 10) "UISwitch") (t "UIView")))
+(def- node ((id i64) (kind i64)) -> i64 !ffi
+  (let ((v (t/tagged (k/new (class-of kind)) id)))
+    (say (cat "node " (str id) " " (class-of kind) " " (str kind))) (y-node (c) id kind v)
+    (if (or (fx= kind 8) (fx= kind 9)) (k/set-rect v "setBounds:" 0.0 50.0 390.0 700.0) 0)
+    (if (fx= kind 9) (let ((r (t/tagged (k/new "UIRefreshControl") id))) (y-refresh (c) id r) (k/release r)) nil) (k/release v) 0))
+(def- drop ((id i64)) -> i64 !ffi (progn (say (cat "node " (str id) " goes")) (y-drop (c) id)))
+;; A real engine, whose operations nobody calls here.
+(def- engine () -> int !ffi (let ((ops (k/alloc 136))) (fill! ops 0 (c-table)) (c-create 2 0 ops ops (c-slab 1))))
+(def- fill! ((p int) (i i64) (x int)) -> bool !ffi (if (fx= i 17) t (progn (ffi-write-ptr p (fx* 8 i) x) (fill! p (fx+ i 1) x))))
+;; A controller with nothing in it.
+(def- start () -> i64 !ffi
+  (let ((x (k/new "AMUIKitViewController"))) (t/cell! 2 x) (y-setup x) (t/cell! 79 (engine)) (y-engine x (t/cell 79)) (add-hosts-quietly) (b/files (bundle)) 0))
+(def- add-hosts-quietly () -> i64 !ffi (let ((s (k/new "NSMutableSet"))) (add-hosts s (list "img.example" "cdn.example")) (y-hosts (c) s) (k/release s) 0))
+(def- bundle () -> str " photo_001.jpg photo_002.png bad:photo_003.jpg named:hero big.jpg plain.png both.jpg both.png named:both photo_010.jpg photo_011.jpg photo_998.png photo_1000.jpg photo_7.jpg ")
+
+;; What is left at the end: each node, its view and the caches.
+(def- objects ((id i64) (i i64)) -> str !ffi (if (fx> i 8) "" (cat ", " (t/describe (y-object (c) id i)) (objects id (fx+ i 1)))))
+(def- numbers ((id i64) (i i64)) -> str !ffi (if (fx> i 43) "" (cat " " (str (y-get (c) id i)) (numbers id (fx+ i 1)))))
+(def- state ((id i64)) -> i64 !ffi
+  (if (fx> id (last-id)) 0 (progn (if (= (view id) 0) 0 (progn (say (cat "node " (str id) (numbers id 0) (objects id 1))) (t/view-of (view id)))) (state (fx+ id 1)))))
+(def- look ((id i64)) -> i64 !ffi (say (cat "node " (str id) " has" (numbers id 0) (objects id 1) ", waiting " (str (y-state (c) 1)))))
+(def- finish () -> i64 !ffi
+  (say (cat "now " (str (y-state (c) 0)) " " (str (y-state (c) 1)) " " (str (b/d-word 8)) " " (str (b/d-word 200))))
+  (state 1) (t/cache-of "photos" (y-cache (c) 0)) (t/cache-of "symbols" (y-cache (c) 1)) (t/cache-of "fonts" (y-cache (c) 2)) (t/cache-of "sizes" (y-cache (c) 3)))
+(extern-c y-state "y_state" ((c c-ptr) (i i64)) -> i64)
+
+;; ---- The story ----
+
+(def- latin () -> str (b/octets (list 99 97 102 195 169) ""))
+(def- hebrew () -> str (b/octets (list 215 169 215 156 215 149 215 157 32 97 98 99 32 217 133 216 177 216 173 216 168 216 167) ""))
+(def- emoji () -> str (b/octets (list 240 159 145 169 226 128 141 240 159 145 167 32 204 129 101) ""))
+(def- mark () -> str (b/octets (list 239 187 191) ""))
+(def- broken () -> str (cat "a" (bytes-byte 255)))
+(def- many ((x str) (n i64)) -> str (if (fx= n 0) x (many (cat x x) (fx- n 1))))
+(def- long-text () -> str (sub (many "word and " 13) 0 65535))
+(def- all ((xs (list i64))) -> i64 0)
+(def- in-order ((id i64) (p i64) (xs (list i64))) -> i64 !ffi (if (null xs) 0 (progn (num id p (car xs)) (in-order id p (cdr xs)))))
+(def- texts ((id i64) (p i64) (xs (list str))) -> i64 !ffi (if (null xs) 0 (progn (text id p (car xs)) (texts id p (cdr xs)))))
+
+(def- looks () -> i64 !ffi
+  (node 1 0) (node 2 1) (node 3 0) (y-child (c) 2 1) (y-child (c) 2 3)
+  (all (list
+    (in-order 1 1 (list -16776961 -16776961 0 255)) (unset 1 1) (num 1 2 16711935) (unset 1 2)
+    (in-order 1 5 (list 0 128 128 -16 2147483647)) (unset 1 5) (num 1 5 64) (in-order 1 6 (list 8 8 -1)) (in-order 1 7 (list 65535 65535)) (unset 1 7)
+    (in-order 1 8 (list 128 128 0 300 -1)) (unset 1 8) (outside 1 "setAlpha:" 0) (num 1 8 255)
+    (in-order 1 9 (list 5 5 -3 0 0)) (num 3 9 1) (num 2 9 4) (in-order 1 11 (list 0 0 7)) (unset 1 11) (in-order 1 12 (list 1 1 0)) (unset 1 12)
+    (in-order 1 22 (list 4 1 0)) (in-order 1 23 (list 512 512 -256 0)) (unset 1 23) (in-order 1 24 (list 160 160)) (num 1 25 -8) (num 1 26 1440) (num 1 26 5760)
+    ;; Roles of the chrome that own a look.
+    (put 1 2 1) (in-order 1 1 (list 255 -1)) (put 1 2 256) (num 1 1 7) (put 1 2 512) (num 1 6 32) (num 1 7 9) (put 1 2 5) (num 1 5 32) (put 1 2 4) (num 1 5 48) (put 1 1 1) (num 1 5 49)
+    (put 1 5 (k/new "UIVisualEffectView")) (num 1 5 50) (put 1 1 0) (put 1 2 2048) (num 1 12 1) (put 1 2 0) (put 1 5 0) (num 1 5 51)
+    ;; Numbers of no property, and of another kind.
+    (in-order 1 0 (list 1)) (in-order 1 33 (list 1)) (in-order 1 65535 (list 1)) (in-order 1 100 (list 1)) (unset 1 0) (unset 1 33) (unset 1 110) (unset 1 65535) (num 99 1 1) (unset 99 1) (text 99 100 "x"))))
+(def- motion () -> i64 !ffi
+  (node 4 0)
+  (all (list
+    (num 4 27 300) (num 4 8 100) (num 4 24 16) (put 4 0 1) (num 4 8 128) (num 4 1 16777215) (num 4 28 2) (num 4 8 129) (num 4 24 32) (num 4 28 3) (num 4 25 32) (num 4 25 48) (look 4) (main-turn) (look 4)
+    (num 4 28 1) (num 4 26 160) (num 4 28 9) (num 4 23 300) (main-turn)
+    ;; Equal values while something runs.
+    (animate 4 2) (num 4 8 129) (num 4 1 16777215) (num 4 23 300) (num 4 27 0) (num 4 8 129) (num 4 23 300) (num 4 23 301) (num 4 24 32) (num 4 27 -5) (num 4 24 33) (main-turn)
+    ;; What holds animations back.
+    (num 4 27 200) (flag 1 1) (num 4 8 10) (num 4 24 34) (flag 1 0) (flag 2 1) (num 4 8 11) (num 4 24 35) (flag 2 0) (flag 3 1) (num 4 8 13) (flag 3 0) (flag 4 1) (num 4 8 14) (flag 4 0) (b/d-put 16 1) (say "less motion") (num 4 8 12) (num 4 24 36) (num 4 27 100) (num 4 1 5) (b/d-put 16 0) (num 4 24 37)
+    (drop 4) (main-turn) (node 4 0) (put 4 0 1) (num 4 27 2147483647) (num 4 24 1) (main-turn))))
+(def- labels () -> i64 !ffi
+  (node 5 1) (node 6 4) (y-child (c) 5 6) (node 7 5) (node 8 10)
+  (all (list
+    (texts 6 100 (list "one" "one" "" "" (latin) (hebrew) (emoji) (cat (mark) "two") "two" (mark) (broken) (long-text) (long-text))) (unset 6 100) (texts 7 100 (list "go" "go" (hebrew) "")) (unset 7 100) (texts 8 100 (list "x"))
+    (b/d-put 8 1) (say "UIKit is still") (text 7 100 "still") (b/d-put 8 0)
+    (in-order 6 3 (list 224 320 320 0 -16 16777216)) (in-order 6 4 (list 100 300 400 500 600 700 800 900 1000 -1 400)) (unset 6 3) (unset 6 4) (in-order 7 3 (list 224 400)) (num 7 4 700) (num 8 3 320) (num 5 4 700)
+    (type-size 1) (num 6 3 400) (num 6 3 224) (type-size 0)
+    (in-order 6 14 (list 0 1 2 65535 -1)) (unset 6 14) (num 7 14 2) (in-order 6 15 (list 0 1 2 3 4 -1)) (unset 6 15) (num 7 15 1) (in-order 8 10 (list 1 1 0 2)) (unset 8 10) (num 6 10 1) (num 8 11 0) (num 7 11 0) (num 7 11 1)
+    (texts 6 103 (list "name" "name" "" (broken))) (texts 6 104 (list "header" "chrome:nav")) (look 6) (texts 6 104 (list "button" "header" "chrome:nav" "" "chromex" "chrome:" "chrome" "Chrome:nav" (cat (mark) "chrome:chip") "progressbar" "nothing" (cat "chrome:nav" (bytes-byte 255))))
+    (texts 6 105 (list "id" "id" "")) (num 6 22 1) (node 9 4) (y-child (c) 5 9) (num 6 22 0) (text 6 100 "of two") (num 5 22 1) (texts 6 101 (list "x")) (texts 6 99 (list "x")) (texts 6 110 (list "x")))))
+(def- fields () -> i64 !ffi
+  (node 10 6) (node 11 6)
+  (all (list
+    (text 10 100 "first") (num 10 13 1) (num 10 13 1) (text 10 100 "second") (num 10 13 2) (outside 10 "setMarkedTextRange:" 1) (text 10 100 "marked") (look 10) (num 10 13 3) (look 10) (text 10 100 "marked more") (num 10 13 5)
+    (outside 10 "setMarkedTextRange:" 0) (num 10 13 5) (put 10 4 9) (text 10 100 "older") (num 10 13 7) (text 10 100 "newer") (num 10 13 10) (look 10) (text 10 100 "held") (flag 0 1) (num 10 13 11) (num 10 13 12) (text 10 100 "free") (num 10 12 1) (flag 0 0) (look 10) (num 10 13 -1) (text 10 100 "last") (num 10 13 0) (text 10 100 "")
+    (flag 0 1) (text 10 100 "held") (num 10 13 -1) (flag 0 0) (unset 10 100) (unset 10 13) (texts 10 101 (list "type" (hebrew) "")) (texts 11 107 (list "x"))
+    (in-order 10 30 (list 0 1 2 3 4 5 -1)) (unset 10 30) (in-order 10 31 (list 0 1 2 3 4 5)) (unset 10 31) (in-order 10 15 (list 1 2 0)) (in-order 10 3 (list 256)) (num 10 2 65535)
+    ;; Enabled needs a handler of text changes.
+    (num 10 11 1) (put 10 3 7) (num 10 11 1) (num 10 11 0) (outside 10 "setFirstResponder:" 1) (num 10 11 1) (outside 10 "setFirstResponder:" 0)
+    ;; Focus: not in a window, in one, refused, taken, given back, wanted by two.
+    (num 10 32 1) (look 10) (num 11 32 0) (look 10) (main-turn) (num 10 32 0) (outside 10 "setFirstResponder:" 1) (num 10 32 1) (look 10) (num 10 32 0) (num 10 32 1) (num 10 32 1) (outside 10 "setWindow:" 1) (say "appears") (appears) (main-turn) (num 10 32 0) (num 10 32 0) (num 10 32 1) (num 10 32 0) (outside 10 "setRefuses:" 1) (num 10 32 1) (main-turn) (main-turn) (outside 10 "setRefuses:" 0) (appears)
+    (put 11 3 1) (num 11 32 1) (num 11 11 1) (outside 11 "setWindow:" 1) (num 11 11 1) (main-turn) (num 11 32 0) (outside 11 "setWindow:" 0) (num 11 32 5) (begins) (outside 11 "setWindow:" 1) (main-turn) (appears) (unset 11 32)
+    (outside 11 "setWindow:" 0) (num 11 32 1) (drop 11) (main-turn) (appears) (num 6 32 1) (num 6 30 4) (num 6 31 1) (num 6 13 5))))
+(def- appears () -> i64 !ffi (progn (say "appears") (k/send-1 (c) "viewDidAppear:" 1) 0))
+(def- begins () -> i64 !ffi (progn (say "editing begins") (k/send-1 (c) "textFieldDidBeginEditing:" (view 11)) 0))
+(def- scrolling () -> i64 !ffi
+  (node 12 8) (node 13 9)
+  (let ((over (t/tagged (k/new "UIView") 90)))
+    (all (list
+      (in-order 12 17 (list 0 3200 3200 -16 2147483647)) (unset 12 17) (num 13 17 100) (in-order 13 20 (list 1 1 0)) (unset 13 20) (num 12 20 1)
+      (num 3 21 1) (k/send-1 over "addSubview:" (view 3)) (y-modal (c) over) (in-order 3 21 (list 1 3 256 -1)) (unset 3 21) (num 1 21 1) (in-order 1 16 (list 1)) (in-order 1 19 (list 1)) (in-order 1 29 (list 1))))
+    (t/view-of over)))
+;; Shows source x on nodes 20 and 21, one of which has a placeholder, and lets all work end.
+(def- shows ((p i64) (x str)) -> i64 !ffi (all (list (text 20 p x) (text 21 p x) (worker 99) (main-turn))))
+(def- sources ((p i64) (xs (list str))) -> i64 !ffi (if (null xs) 0 (progn (shows p (car xs)) (sources p (cdr xs)))))
+(def- images () -> i64 !ffi
+  (node 20 7) (node 21 7) (text 21 107 "plain")
+  (all (list
+    (worker 9) (main-turn)
+    (sources 102 (list "photo_001" "photo_001" "photo_002" "photo_003" "hero" "hero" "both" "missing" "" "big" "icon:heart" "icon:heart" "icon:heart.fill" "icon:" "icon:unknown" (cat "icon:" (many "x" 8)) "photo_7" "photo_998" "photo_1234567890" "photo_" "photo_1x" (broken) (cat (mark) "big") (cat (mark) "icon:heart") (cat (mark) "photo_010")))
+    (sources 106 (list "bundle://photo_010" "bundle://hero" "bundle://both" "bundle://" "bundle://missing" "" (cat (mark) "bundle://big") "http://img.example/a" "https://" "https://elsewhere.example/a.jpg" "data:x" (latin)))
+    ;; Fit, clipping and tint.
+    (in-order 20 18 (list 0 1 2 3 -1)) (text 20 102 "big") (unset 20 18) (text 20 102 "icon:star") (num 20 18 1) (num 20 2 65535) (text 20 102 "icon:star") (text 20 106 "") (text 20 106 "bundle://big") (text 20 102 "icon:star")
+    (y-tint (let ((x (t/name! (k/new "UIColor") "chrome tint"))) x)) (text 20 102 "icon:star") (text 20 102 "big") (y-tint 0) (put 20 2 2059) (text 20 102 "icon:heart") (put 20 2 0) (text 20 103 "a picture") (text 20 102 "icon:heart") (uncover 20) (text 21 102 "missing") (uncover 21) (text 21 102 "big") (worker 9) (main-turn) (uncover 21)
+    ;; A layer that lost its contents.
+    (lost 20) (text 20 102 "icon:heart") (text 20 102 "big") (lost 20) (text 20 102 "big") (lost 20) (text 20 107 "plain")
+    ;; Placeholders.
+    (text 20 107 "photo_010") (text 20 102 "missing") (text 20 107 "") (text 20 107 "big") (outside 20 "setImage:" 0) (texts 20 107 (list "photo_011" "photo_001" "hero" "missing" "")) (outside 20 "setImage:" 0) (text 20 107 "photo_1000") (text 20 107 "plain") (worker 1) (main-turn) (worker 9) (main-turn) (replaced) (texts 20 109 (list "x")) (texts 20 100 (list "x")))))
+(def- lost ((id i64)) -> i64 !ffi (progn (say "contents lost") (k/send-1 (k/send (view id) "layer") "setContents:" 0) 0))
+;; A source that another one replaces before, during and after its work.
+(def- replaced () -> i64 !ffi
+  (node 22 7) (files " a.jpg b.jpg c.jpg d.jpg e.jpg f.jpg p.jpg q.jpg r.jpg ")
+  (all (list (text 22 107 "p") (text 22 102 "a") (text 22 102 "b") (worker 99) (main-turn) (text 22 102 "c") (worker 1) (text 22 102 "a") (worker 99) (main-turn) (text 22 102 "d") (worker 9) (text 22 106 "https://img.example/x") (main-turn)
+    (text 22 102 "e") (drop 22) (worker 9) (main-turn) (node 22 7) (text 22 102 "f") (drop 22) (node 22 7) (worker 9) (main-turn) (text 22 102 "q") (text 22 102 "icon:heart") (worker 9) (main-turn) (text 22 107 "r") (worker 9) (main-turn)
+    (pictures 5000 5000 0 0) (files " wide.jpg empty.jpg old.jpg raw.jpg named:vector ") (text 22 102 "wide") (worker 9) (main-turn) (pictures 9 9 1 0) (text 22 102 "vector") (text 22 102 "empty") (worker 9) (main-turn) (pictures 0 0 0 1) (text 22 102 "raw") (worker 9) (main-turn) (pictures 0 0 0 2) (text 22 102 "old") (worker 9) (main-turn) (pictures 0 0 0 0))))
+(def- url ((i i64)) -> str (cat "https://img.example/" (str i)))
+(def- endings ((how i64)) -> i64 !ffi (if (fx> how 16) 0 (progn (text 23 106 (url how)) (download (fx- (small (t/cell 7)) 1) how) (main-turn) (endings (fx+ how 1)))))
+(def- downloads () -> i64 !ffi
+  (node 23 7) (node 24 7) (text 24 107 "p")
+  (let ((n (small (t/cell 7))))
+    (all (list (endings 0) (text 23 106 (url 0)) (text 23 106 (url 0)) (text 23 106 (url 100)) (text 23 106 (url 101)) (download (fx+ n 17) 0) (main-turn) (download (fx+ n 18) 0) (main-turn) (text 24 106 (url 102)) (drop 24) (download (fx+ n 19) 0) (main-turn)
+      (text 23 106 (url 103)) (hosts nil) (download (fx+ n 20) 0) (main-turn) (text 23 106 (url 103)) (text 23 106 (url 104)) (hosts (list "cdn.example")) (text 23 106 (url 105)) (text 23 106 "https://cdn.example/1") (text 23 102 "icon:heart") (text 23 106 "") (download (fx+ n 21) 0) (main-turn) (text 23 106 "https://cdn.example/1")
+      ;; A placeholder that comes while a download runs, and the end of both.
+      (files " late.jpg ") (node 24 7) (text 24 106 "https://cdn.example/3") (text 24 107 "late") (worker 9) (main-turn) (text 24 106 "https://cdn.example/4") (text 24 102 "p") (main-turn)
+      (redirect "https://cdn.example/2") (redirect "https://img.example/2") (redirect "http://cdn.example/2") (redirect "") (hosts nil) (redirect "https://cdn.example/2") (redirect "bundle://cdn.example/x")))))
+(def- sizes () -> i64 !ffi
+  (all (list
+    (measure 0 400 224 3200 0 "one line") (measure 0 400 224 3200 0 "one line") (measure 0 400 224 3200 1 "one line") (measure 0 400 224 3200 2 "one line") (measure 0 400 224 3201 0 "one line") (measure 0 700 224 3200 0 "one line") (measure 1 400 224 3200 0 "one line")
+    (measure 0 400 320 3200 7 "one line") (measure 0 400 224 0 0 "one line") (measure 0 400 224 15 0 "one line") (measure 0 400 224 -100 0 "one line") (measure 0 400 224 2147483647 0 "one line") (measure 0 400 0 3200 3 "x") (measure 0 400 -16 3200 3 "x") (measure 65535 65535 224 3200 65535 "x")
+    (measure 0 400 224 3200 0 "") (measure 0 400 224 3200 0 "") (measure 0 400 224 3200 0 (broken)) (measure 0 400 224 3200 0 (cat (mark) "one line")) (measure 0 400 224 3200 0 (hebrew)) (measure 0 400 224 3200 0 (emoji))
+    (measure 0 400 224 3200 0 (sub (long-text) 0 160)) (measure 0 400 224 3200 0 (sub (long-text) 0 160)) (measure 0 400 224 3200 0 (sub (long-text) 0 161)) (measure 0 400 224 3200 0 (sub (long-text) 0 161)) (measure 0 400 224 3200 4 (long-text))
+    (type-size 1) (measure 0 400 224 3200 0 "one line") (type-size 0) (measure 0 400 224 3200 0 "one line"))))
+;; UIKit calls the app in the middle, and the app changes the same node or lets it go.
+(def- app! ((on i64)) -> i64 !ffi (progn (t/cell! 77 1) (if (fx= on 1) (say "the app") (say "is done")) (t/cell! 77 on) 0))
+(def- again () -> i64 !ffi (progn (app! 1) (text 10 100 "from the app") (app! 0)))
+(def- go-10 () -> i64 !ffi (progn (app! 1) (drop 10) (app! 0)))
+(def- go-20 () -> i64 !ffi (progn (app! 1) (text 20 102 "photo_001") (app! 0)))
+(def- interrupted () -> i64 !ffi
+  (all (list (text 10 100 "a") (t/then! "setText:" (ffi-callback again () -> i64)) (num 10 13 -2) (num 10 13 -1) (outside 10 "setWindow:" 1) (t/then! "becomeFirstResponder" (ffi-callback go-10 () -> i64)) (num 10 32 0) (num 10 32 1) (main-turn)
+    (t/then! "setTintColor:" (ffi-callback go-20 () -> i64)) (text 20 102 "icon:star") (worker 9) (main-turn) (t/then! "setImage:" (ffi-callback go-20 () -> i64)) (text 20 102 "hero") (worker 9) (main-turn))) 0)
+(def- story () -> i64 !ffi (progn (all (list (start) (looks) (motion) (labels) (fields) (scrolling) (images) (downloads) (sizes) (interrupted))) (finish)))
+
+;; ---- The table: every number and text on every kind ----
+
+(def- amounts () -> (list i64) (list 0 1 2 3 4 5 -1 16 24 128 255 256 257 300 400 700 1000 65535 65536 -65536 16711680 2147483647 -2147483648))
+(def- each-value ((id i64) (p i64) (xs (list i64))) -> i64 !ffi (if (null xs) 0 (progn (num id p (car xs)) (num id p (car xs)) (each-value id p (cdr xs)))))
+(def- turned ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) acc (turned (cdr xs) (cons (car xs) acc))))
+;; Up, back to the default, down.
+(def- each-number ((id i64) (p i64)) -> i64 !ffi
+  (if (fx> p 34) 0
+    (progn (unset id p) (each-value id p (amounts)) (unset id p) (unset id p) (each-value id p (turned (amounts) nil)) (main-turn) (each-number id (fx+ p 1)))))
+(def- strings () -> (list str)
+  (list "" "a" "a" (latin) (hebrew) (emoji) (mark) (cat (mark) "b") (broken) "header" "chrome:tab_active" "icon:heart" "photo_001" "hero" "bundle://big" "https://img.example/z" "https://no.example/z" (many "long " 6)))
+(def- each-text ((id i64) (p i64)) -> i64 !ffi (if (fx> p 110) 0 (progn (texts id p (strings)) (worker 99) (unset id p) (texts id p (strings)) (main-turn) (worker 99) (main-turn) (each-text id (fx+ p 1)))))
+;; Group n: kind n / 4, unknown from 13 on, and one of four settings: new, framed with a duration, under a role, with an animation that runs.
+(def- table-groups () -> i64 60)
+(def- table ((n i64)) -> i64 !ffi
+  (let ((kind (fx/ n 4)) (how (mod n 4)))
+    (start) (node 1 1) (node 2 (if (fx= kind 14) 4294967295 kind)) (y-child (c) 1 2) (put 2 3 (if (fx= how 0) 0 3))
+    (if (fx= how 1) (all (list (put 2 0 1) (num 2 27 250) (num 2 28 2) (outside 2 "setWindow:" 1))) 0)
+    (if (fx= how 2) (all (list (put 2 2 (at (vec 1 5 11 1792) (mod kind 4))) (y-tint (t/name! (k/new "UIColor") "chrome tint")))) 0)
+    (if (fx= how 3) (all (list (put 2 0 1) (num 2 27 90) (animate 2 3))) 0)
+    (each-number 2 0) (each-text 2 99) (finish)))
+
+;; ---- Random runs ----
+
+;; A turn of the main thread ends with its pool, which can be what still holds a node.
+(def- turn ((work (fn () i64 !ffi))) -> i64 !ffi (let ((pool (o/pool-push)) (r (work))) (o/pool-pop pool) r))
+
+;; Ends a group of steps. Cell 76: 0 keeps the text, 1 prints its hash, 2 compares the hash with the expected ones, of which cell 75 is the next.
+(def- cut () -> i64 !ffi
+  (say "")
+  (if (= (t/cell 76) 0) 0
+    (let ((h (hex (t/hash-from 0) 8)) (i (small (t/cell 75))))
+      (t/reset!)
+      (if (= (t/cell 76) 1) (o/log h)
+        (progn (t/cell! 75 (fx+ i 1)) (if (equal h (word-of (if (= (t/cell 81) 0) (want/table) (want/random)) i)) nil (progn (t/cell! 82 (+ (t/cell 82) 1)) (if (= (t/cell 82) 1) (t/cell! 83 (fx+ i 1)) nil)))))
+      0)))
+(def- word-of ((x str) (i i64)) -> str (let ((a (fx* 9 i))) (if (fx> (fx+ a 8) (len x)) "" (sub x a (fx+ a 8)))))
+
+(def- rnd ((n i64)) -> i64 !ffi
+  (let ((x (mod (fx+ (fx* (small (t/cell 74)) 1103515245) 12345) 2147483648))) (t/cell! 74 x) (mod (fx/ x 65536) n)))
+(def- pick ((xs (vec i64))) -> i64 !ffi (at xs (rnd (len xs))))
+(def- some ((xs (vec str))) -> str !ffi (at xs (rnd (len xs))))
+(def- id! () -> i64 !ffi (fx+ 1 (rnd 21)))
+(def- kinds () -> (vec i64) (vec 1 3 2 12 0 4 5 6 7 8 9 10 4 11 6 7 7 4 0 13))
+(def- value! ((p i64)) -> i64 !ffi
+  (cond ((and (fx= p 27) (fx< (rnd 4) 3)) (pick (vec 0 0 100 150 151 300 300 1 -1))) ((and (fx= p 28) (fx< (rnd 4) 3)) (rnd 5)) ((and (fx= p 13) (fx< (rnd 6) 5)) (rnd 12))
+    ((and (fx> p 29) (fx< (rnd 5) 4)) (rnd 6)) ((and (or (fx= p 10) (fx= p 11) (fx= p 12) (fx= p 20) (fx= p 32)) (fx< (rnd 5) 4)) (rnd 2))
+    (t (let ((r (rnd 10))) (cond ((fx< r 4) (rnd 8)) ((fx< r 5) (fx- 0 (rnd 400))) ((fx< r 9) (pick (vec 0 1 2 16 32 128 224 255 256 257 320 400 600 700 65535 65536 -1 -65536 2147483647 -2147483648 -16777216 -16776961)))
+                             (t (fx- (fx+ (fx* (rnd 32768) 131072) (fx* (rnd 32768) 4)) 2147483648)))))))
+(def- number! () -> i64 !ffi (if (fx= (rnd 25) 0) (pick (vec 0 33 34 64 99 100 106 110 65535)) (fx+ 1 (rnd 32))))
+(def- words! () -> str !ffi
+  (some (vec "" "a" "b" "one" "Tap me" (latin) (hebrew) (emoji) (mark) (cat (mark) "a") (broken) (many "long " 6) "header" "button" "chrome:nav" "chrome:" "progressbar" "chrome:tab_active" "search")))
+(def- source! () -> str !ffi
+  (some (vec "" "photo_001" "photo_002" "photo_003" "photo_004" "photo_010" "photo_998" "photo_7" "hero" "big" "plain" "both" "missing" "icon:heart" "icon:heart.fill" "icon:star" "icon:unknown" "icon:" "bundle://photo_011" "bundle://hero" "bundle://both"
+    "bundle://" "bundle://missing" "https://img.example/a" "https://img.example/b" "https://cdn.example/c" "https://no.example/d" "http://img.example/e" "https://" (broken) (cat (mark) "big") (cat (mark) "icon:star") "photo_1000")))
+(def- image! () -> i64 !ffi (pick (vec 9 9 16 17 21)))
+(def- shown! () -> i64 !ffi (text (if (fx= (rnd 12) 0) (id!) (image!)) (pick (vec 102 102 106 106 107)) (source!)))
+;; Not the setters of an image view: if the app changes the source inside of one, the Objective-C host shows the older image in the end, and this
+;; host drops it.
+(def- names () -> (vec str)
+  (vec "setText:" "setFont:" "setTitle:forState:" "setBorderColor:" "setEnabled:" "setOn:animated:" "resignFirstResponder" "becomeFirstResponder" "setPlaceholder:"
+    "setContentSize:" "setNumberOfLines:" "setKeyboardType:" "resume" "startAnimation" "setTextAlignment:" "setAccessibilityIdentifier:" "setBackgroundColor:" "setAlpha:" "setTransform:"))
+;; What the app does inside a message: at most one operation, since it can be inside another one.
+(def- app-work () -> i64 !ffi
+  (app! 1)
+  (let ((r (rnd 10))) (cond ((fx< r 4) (let ((p (number!))) (num (id!) p (value! p)))) ((fx< r 6) (shown!)) ((fx< r 8) (text (id!) (fx+ 100 (rnd 10)) (words!))) ((fx< r 9) (unset (id!) (number!))) (t (drop (id!)))))
+  (app! 0))
+(def- renew ((id i64)) -> i64 !ffi
+  (all
+    (list (if (= (view id) 0) 0 (drop id))
+      (node id
+        (cond
+          ((fx= (rnd 3) 0) (rnd 14))
+          ((fx> id 20) 7)
+          (t (at (kinds) (fx- id 1)))))
+      (if (fx< (rnd 3) 2) (put id 0 1) 0)
+      (if (fx= (rnd 2) 0) (put id 3 5) 0)
+      (if (fx= (rnd 3) 0) (y-child (c) (fx+ 1 (rnd 3)) (if (fx< id 4) 5 id)) 0)))
+  0)
+(def- outside! ((id i64)) -> i64 !ffi
+  (let ((r (rnd 7)))
+    (cond ((fx= r 0) (outside id "setMarkedTextRange:" (rnd 2))) ((fx< r 3) (outside id "setWindow:" (rnd 2))) ((fx= r 3) (outside id "setRefuses:" (rnd 2))) ((fx= r 4) (outside id "setFirstResponder:" (rnd 2)))
+      ((fx= r 5) (outside id "setEnabled:" (rnd 2))) (t (if (= (view id) 0) 0 (progn (say "alpha from outside") (k/set-prop (view id) "alpha" 0.5) 0))))))
+(def- rare ((r i64)) -> i64 !ffi
+  (cond ((fx< r 5) (let ((id (id!))) (put id 0 1) (animate id (rnd 3)))) ((fx< r 9) (put (id!) 0 1))
+    ;; Not role 5, which keeps the layer's own corners: its end gives the layer the radius and the curve of the node, and is not here.
+    ((fx< r 13) (put (id!) 2 (pick (vec 0 0 1 4 11 256 512 1792 2059)))) ((fx< r 15) (put (id!) 1 (rnd 2))) ((fx< r 17) (put (pick (vec 8 15)) 3 (rnd 3)))
+    ((fx< r 20) (flag (rnd 5) (pick (vec 0 0 0 1)))) ((fx< r 27) (outside! (pick (vec 8 8 15 15 6 7 12)))) ((fx< r 29) (appears)) ((fx< r 30) (begins)) ((fx< r 34) (put (pick (vec 8 15)) 4 (rnd 14)))
+    ((fx< r 44) (renew (fx+ 5 (rnd 17)))) ((fx< r 48) (type-size (rnd 2))) ((fx< r 51) (hosts (at (vec (list "img.example" "cdn.example") (list "img.example" "cdn.example") (list "cdn.example") nil) (rnd 4))))
+    ((fx< r 54) (pictures (pick (vec 0 0 4096 5000)) (pick (vec 0 0 4096 5000)) (if (fx= (rnd 4) 0) 1 0) (pick (vec 0 0 1 2)))) ((fx< r 56) (files (if (fx= (rnd 3) 0) " photo_001.jpg named:hero plain.png " (bundle)))) ((fx< r 60) (if (= (view (image!)) 0) 0 (lost 9)))
+    ((fx< r 63) (progn (say "less motion or not") (b/d-put 16 (rnd 2)))) ((fx< r 66) (redirect (some (vec "https://img.example/a" "https://no.example/a" "http://img.example/a" "" "https://cdn.example/r"))))
+    ((fx< r 68) (progn (say "UIKit is still or not") (b/d-put 8 (rnd 2)))) ((fx< r 71) (progn (say "chrome tint or none") (y-tint (if (fx= (rnd 2) 0) 0 (t/name! (k/new "UIColor") "chrome tint")))))
+    ((fx< r 73) (uncover (image!))) ((fx< r 75) (let ((i (rnd 2))) (say (cat "cache " (str i) " is emptied")) (k/send (y-cache (c) i) "removeAllObjects") 0))
+    ;; The main thread goes on while a worker reads or decodes an image.
+    ((fx< r 80) (let ((n (some (vec "imageWithContentsOfFile:" "imageByPreparingForDisplay" "imageWithData:")))) (say (cat "meanwhile at " n)) (b/on-message n (ffi-callback app-work () -> i64)) 0))
+    (t (let ((n (some (names)))) (say (cat "the app waits for " n)) (t/then! n (ffi-callback app-work () -> i64)) 0))))
+(def- operation () -> i64 !ffi
+  (let ((r (rnd 100)))
+    (cond ((fx< r 40) (let ((p (number!))) (num (id!) p (value! p)))) ((fx< r 47) (unset (id!) (if (fx= (rnd 4) 0) (fx+ 99 (rnd 12)) (number!)))) ((fx< r 57) (text (id!) (fx+ 100 (rnd 10)) (words!))) ((fx< r 69) (shown!))
+      ((fx< r 73) (worker (fx+ 1 (rnd 4)))) ((fx< r 79) (main-turn)) ((fx< r 82) (let ((n (small (t/cell 7)))) (if (fx= n 0) (main-turn) (download (fx- n (fx+ 1 (rnd (if (fx< n 4) n 4)))) (pick (vec 0 0 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))))))
+      ((fx< r 85) (measure (rnd 2) (pick (vec 400 700 65535 0)) (pick (vec 224 320 0 -16)) (pick (vec 3200 1600 0 -5 15)) (rnd 4) (words!)))
+      (t (rare (rnd 95))))))
+(def- family ((i i64)) -> i64 !ffi
+  (if (fx> i 20)
+    0
+    (progn
+      (node i (at (kinds) (fx- i 1)))
+      (if (fx= (rnd 3) 0) 0 (put i 0 1))
+      (cond
+        ((and (fx> i 4) (fx< i 13)) (y-child (c) (if (fx< i 10) 1 2) i))
+        ((fx= i 13) (y-child (c) 3 i))
+        (t 0))
+      (family (fx+ i 1)))))
+(def- steps () -> i64 300)
+(def- chunk () -> i64 50)
+(def- mixed ((i i64)) -> i64 !ffi (if (fx= i (steps)) 0 (progn (turn (lambda () -> i64 (operation))) (if (fx= (mod (fx+ i 1) (chunk)) 0) (progn (finish) (cut)) 0) (mixed (fx+ i 1)))))
+(def- random ((seed i64)) -> i64 !ffi
+  (start) (t/cell! 74 (fx+ (fx* seed 7919) 1)) (family 1) (put 8 3 4) (put 15 3 4)
+  (mixed 0) (say "the end") (worker 99) (main-turn) (worker 99) (main-turn) (finish))
+
+;; ---- Runs in a process of their own ----
+
+(def- parts ((x str) (i i64) (from i64) (acc (list str))) -> (list str)
+  (cond ((fx= i (len x)) (rev (cons (sub x from i) acc) nil)) ((fx= (byte x i) 58) (parts x (fx+ i 1) (fx+ i 1) (cons (sub x from i) acc))) (t (parts x (fx+ i 1) from acc))))
+(def- rev ((xs (list str)) (acc (list str))) -> (list str) (if (null xs) acc (rev (cdr xs) (cons (car xs) acc))))
+(def- nth ((xs (list str)) (i i64)) -> str (cond ((null xs) "") ((fx= i 0) (car xs)) (t (nth (cdr xs) (fx- i 1)))))
+(def- digits ((x str) (i i64) (acc i64)) -> i64 (if (fx>= i (len x)) acc (digits x (fx+ i 1) (fx+ (fx* 10 acc) (fx- (byte x i) 48)))))
+(def- hex ((x i64) (n i64)) -> str (if (fx= n 0) "" (cat (hex (fx/ x 16) (fx- n 1)) (sub "0123456789abcdef" (mod x 16) (fx+ (mod x 16) 1)))))
+;; The body in a process of its own, for at most 60 seconds: 0, or 1 after a line that says what went wrong.
+(def- apart ((name str) (body (fn () i64 !ffi))) -> i64 !ffi
+  (let ((pid (c-fork)))
+    (if (fx= pid 0)
+      (let ((pool (o/pool-push)) (_a (c-alarm 60)) (rc (body))) (o/pool-pop pool) (c-exit (if (> (k/violations) 0) 3 rc)) 0)
+      (let* ((w (k/alloc 8)) (_w (c-waitpid pid w 0)) (status (ffi-read-u32 w 0))) (k/free w) (k/check (cat name ", status " (str status)) (fx= status 0))))))
+(def- run-of ((kind str) (n i64)) -> i64 !ffi (progn (cond ((equal kind "story") (story)) ((equal kind "table") (table n)) (t (random n))) (cut)))
+(def- show ((from i64)) -> i64 !ffi
+  (let ((x (t/kept from))) (lines x 0 0)))
+(def- lines ((x str) (i i64) (from i64)) -> i64 !ffi
+  (if (fx= i (len x)) 0 (progn (if (fx= (byte x i) 10) (o/log (cat "|" (sub x from i))) nil) (lines x (fx+ i 1) (if (fx= (byte x i) 10) (fx+ i 1) from)))))
+(def- range ((kind str) (n i64) (last i64)) -> i64 !ffi
+  (if (fx> n last) 0
+    (fx+ (apart (cat kind " " (str n)) (lambda () -> i64 (progn (o/log (cat "= " kind " " (str n))) (t/cell! 76 1) (run-of kind n) (o/log (cat "counts " (str (t/cell 5)) " " (str (t/cell 6)))) 0)))
+         (range kind (fx+ n 1) last))))
+;; The first line of a text that is not the expected one, with the step that it belongs to. Bytes from i on are not compared yet.
+(def- compare ((got str) (exp str) (i i64) (line i64) (step i64)) -> i64 !ffi
+  (let ((a (if (fx< i (len got)) (byte got i) 0)) (b (if (fx< i (len exp)) (byte exp i) 0)))
+    (cond ((not (fx= a b)) (k/check (cat "the story differs after `" (line-at got step) "`\n  is   " (line-at got line) "\n  was  " (line-at exp line)) nil)) ((fx= a 0) 0)
+      ((fx= a 10) (compare got exp (fx+ i 1) (fx+ i 1) (if (step-p got (fx+ i 1)) (fx+ i 1) step))) (t (compare got exp (fx+ i 1) line step)))))
+(def- step-p ((x str) (i i64)) -> bool (and (fx< i (len x)) (fx> (byte x i) 47) (fx< (byte x i) 58)))
+(def- line-at ((x str) (i i64)) -> str (if (fx>= i (len x)) "nothing" (sub x i (line-end x i))))
+(def- line-end ((x str) (i i64)) -> i64 (if (or (fx>= i (len x)) (fx= (byte x i) 10)) i (line-end x (fx+ i 1))))
+;; Groups n to last of a kind, each with its number of expected hashes.
+(def- groups ((kind str) (n i64) (last i64) (each i64)) -> i64 !ffi
+  (if (fx> n last) 0
+    (fx+ (apart (cat kind " " (str n))
+           (lambda () -> i64
+             (progn (t/cell! 76 2) (t/cell! 75 (fx* n each)) (t/cell! 81 (if (equal kind "table") 0 1)) (t/cell! 82 0) (run-of kind n)
+               (k/check (cat kind " " (str n) " differs from the Objective-C host in " (str (t/cell 82)) " of " (str each) " parts, first in part " (str (fx- (small (t/cell 83)) (fx* n each)))) (= (t/cell 82) 0)))))
+         (groups kind (fx+ n 1) last each))))
+(def- compared () -> i64 !ffi
+  (k/total (list (apart "story" (lambda () -> i64 (progn (run-of "story" 0) (compare (t/kept 0) (want/story) 0 0 0)))) (groups "table" 0 (fx- (table-groups) 1) 1) (groups "random" 0 (fx- (seeds) 1) 7))))
+(def- seeds () -> i64 40)
+(extern-c c-getenv "getenv" ((n c-str)) -> c-ptr)
+(def- case-of () -> (list str) !ffi (parts (let ((p (c-getenv "HOST_CASE"))) (if (= p 0) "" (or (ffi-read-cstr p 100) ""))) 0 0 nil))
+(export-c "host_probe" run ((name c-ptr)) -> i32 :on-error 99)
+(def- run ((name int)) -> i64 !ffi
+  (let* ((xs (case-of)) (strict (equal (nth xs 0) "strict")) (ys (if strict (cdr xs) xs)) (kind (nth ys 0)))
+    (if (fx= (c-attach 0) 0) nil (error "attach"))
+    (ffi-write-ptr (c-table) 8 (d-fp)) (b/mark) (t/listen! (c-table) strict)
+    (cond ((equal kind "hash") (range (nth ys 1) (digits (nth ys 2) 0 0) (digits (nth ys 3) 0 0)))
+      ((equal kind "all") (compared))
+      (t (run-of kind (digits (nth ys 1) 0 0)) (show 0)))))

@@ -1,0 +1,1247 @@
+;;; tests/touch/ios_host/part_d_trace.aln -- What the Objective-C host did for the steps of part_d_probe.aln.
+;;;
+;;; - AMUIKitHost.m wrote this, not the host under test. It was compiled for Linux with the Apple object format against declarations of
+;;;   UIKit, and ran over the same double, script and leaves. trace_text.aln made the common part of its output.
+;;; - So a difference is a change of behavior. Do not record it again from the Alien host: say in part_d_probe.aln why it is meant.
+
+(module part_d_trace
+  (export text)
+  (def text () -> str "log: == each initializer reaches the next
+log: engine create 0 5 slab
+log: NSNotificationCenter#1 observes constant 18 with contentSizeCategoryDidChange:
+log: NSNotificationCenter#1 observes constant 19 with keyboardWillChangeFrame:
+log: NSNotificationCenter#1 observes constant 20 with keyboardWillHide:
+log: engine create 0 6 empty slab
+log: NSNotificationCenter#1 observes constant 18 with contentSizeCategoryDidChange:
+log: NSNotificationCenter#1 observes constant 19 with keyboardWillChangeFrame:
+log: NSNotificationCenter#1 observes constant 20 with keyboardWillHide:
+log: engine create 2 7 slab
+log: NSNotificationCenter#1 observes constant 18 with contentSizeCategoryDidChange:
+log: NSNotificationCenter#1 observes constant 19 with keyboardWillChangeFrame:
+log: NSNotificationCenter#1 observes constant 20 with keyboardWillHide:
+log: a host yes
+log: == an engine that refuses leaves a controller
+log: engine create 0 9 slab
+log: NSNotificationCenter#1 observes constant 18 with contentSizeCategoryDidChange:
+log: NSNotificationCenter#1 observes constant 19 with keyboardWillChangeFrame:
+log: NSNotificationCenter#1 observes constant 20 with keyboardWillHide:
+log: a controller yes
+log: a host no
+log: viewport -1
+log: engine aot 77 without an engine
+log: aot 0
+log: engine load 'code'
+log: bytecode 0
+log: reload -1
+log: == every controller ends
+log: NSNotificationCenter#1 forgets AMUIKitViewController#2
+log: engine destroy
+log: NSNotificationCenter#1 forgets AMUIKitViewController#3
+log: engine destroy
+log: NSNotificationCenter#1 forgets AMUIKitViewController#4
+log: engine destroy
+log: NSNotificationCenter#1 forgets AMUIKitViewController#5
+log: engine destroy nothing
+log: engine create 0 31 slab
+log: NSNotificationCenter#1 observes constant 18 with contentSizeCategoryDidChange:
+log: NSNotificationCenter#1 observes constant 19 with keyboardWillChangeFrame:
+log: NSNotificationCenter#1 observes constant 20 with keyboardWillHide:
+log: == view loaded
+AMUIKitViewController#6 super viewDidLoad
+UIView#7 setBackgroundColor: UIColor#8
+log: == status bar
+log: light interface 3
+log: dark interface 1
+log: == layout
+AMUIKitViewController#6 super viewDidLayoutSubviews
+log: engine viewport 6240 13504 752 544 48
+AMUIKitViewController#6 super viewSafeAreaInsetsDidChange
+log: engine viewport 6240 13504 752 544 48
+log: == a layout that fails is logged
+AMUIKitViewController#6 super viewDidLayoutSubviews
+log: engine viewport 6240 13504 752 544 48
+log: Alien viewport: -5
+log: == an invalid one is not
+AMUIKitViewController#6 super viewDidLayoutSubviews
+log: engine viewport 6240 13504 752 544 48
+log: == viewport
+log: engine viewport 6240 13504 752 544 48
+log: viewport 0
+log: scale 48
+log: == with a reset
+log: engine viewport reset 6240 13504 752 544 48
+log: viewport 0
+log: engine viewport 6240 13504 752 544 48
+log: viewport 0
+log: == a result passes
+log: engine viewport 6240 13504 752 544 48
+log: viewport -21
+log: == scale limits
+log: engine viewport 6240 13504 752 544 16
+log: viewport 0
+log: engine viewport 6240 13504 752 544 16
+log: viewport 0
+log: engine viewport 6240 13504 752 544 42
+log: viewport 0
+log: == fractions and negative insets
+log: engine viewport 6240 13504 757 1 42
+log: viewport 0
+log: == no width
+log: viewport -1
+log: viewport -1
+log: == no window
+log: viewport -1
+log: == no view
+log: viewport -1
+log: == text size
+log: engine measures again
+log: engine viewport reset 6240 13504 752 544 48
+log: == the engine refuses
+log: engine measures again
+log: Alien Dynamic Type reset: -21
+log: == the viewport fails
+log: engine measures again
+log: engine viewport reset 6240 13504 752 544 48
+log: Alien Dynamic Type reset: -9
+log: == no list, no link
+log: link https://a.example/x no
+log: no address no
+NSMutableArray#9 setObject:forKey: 'a.example' 'a.example'
+NSMutableArray#9 setObject:forKey: 'b.example' 'b.example'
+NSMutableArray#9 setObject:forKey: '%C3%A9.example' '%C3%A9.example'
+NSMutableArray#9 setObject:forKey: 'A.example' 'A.example'
+log: == links
+log: engine link '/x/y'
+log: engine drain links
+log: link https://a.example/x/y yes
+log: engine link '/'
+log: engine drain links
+log: link https://b.example yes
+log: engine link '/'
+log: engine drain links
+log: link https://a.example/ yes
+log: == refused hosts
+log: link https://c.example/x no
+log: link https:///x no
+log: link https://a.example.evil/x no
+log: link https://a.example/x no
+log: == case, DNS spelling and IDN authority
+log: engine link '/x'
+log: engine drain links
+log: link https://A.example/x yes
+log: link https://a.example./x no
+NSMutableArray#10 setObject:forKey: 'a.example' 'a.example'
+NSMutableArray#10 setObject:forKey: 'a.example.' 'a.example.'
+NSMutableArray#10 setObject:forKey: 'xn--9ca.example' 'xn--9ca.example'
+NSMutableArray#10 setObject:forKey: '<195><169>.example' '<195><169>.example'
+log: engine link '/x'
+log: engine drain links
+log: link https://a.example./x yes
+log: link https://a.example./x no
+log: engine link '/x'
+log: engine drain links
+log: link https://xn--9ca.example/x yes
+log: link https://xn--9ca.example/x no
+log: engine link '/x'
+log: engine drain links
+log: link https://<195><169>.example/x yes
+log: link https://%%61.example/x no
+log: link https://u:p@a.example/x no
+log: link ftp://a.example/x no
+log: == refused parts
+log: link https://a.example/x?q=1 no
+log: link https://a.example/x#f no
+log: link https://a.example:443/x no
+log: link https://u@a.example/x no
+log: link https://a.example/%%2e%%2e/x no
+log: link https://a.example/caf%%C3%%A9 no
+log: link https://a.example/a\\b no
+log: link http://a.example/x no
+log: link HTTPS://a.example/x no
+log: link https://a.example/../x no
+log: link https://a.example//x no
+log: link https://a.example/x<255> no
+log: == limits
+log: converts 2065 bytes
+log: engine link '2048 bytes'
+log: engine drain links
+log: link 2065 bytes yes
+log: link 2066 bytes no
+log: link 9018 bytes no
+log: == the queue is full
+log: engine link '/x'
+log: link https://a.example/x no
+log: == it waits for code
+log: engine link '/x'
+log: engine drain links
+log: link https://a.example/x yes
+log: == no list again
+log: link https://a.example/x no
+log: == image hosts
+NSMutableArray#11 setObject:forKey: 'i.example' 'i.example'
+log: == app code
+log: engine aot 77
+log: aot 0
+log: engine aot 78
+log: aot -22
+log: engine load 'code'
+log: bytecode 0
+log: engine load ''
+log: bytecode -22
+NSMutableDictionary#12 setObject:forKey: a block 'app.echo'
+log: == one native effect
+log: engine ack
+log: handler 11 app.echo 'hello'
+log: engine result 11 0 7 'fine' 0
+log: waiting 0
+log: == nothing committed
+log: engine ack
+log: waiting 0
+log: == no batch
+log: engine ack
+log: waiting 0
+log: == the engine keeps a batch
+log: engine ack
+log: engine ack
+log: handler 12 app.echo 'x'
+log: engine result 12 0 7 'fine' 0
+log: == the engine refuses to read
+log: engine ack
+log: handler 13 app.echo 'x'
+log: engine result 13 0 7 'fine' 0
+log: == three in order
+log: engine ack
+log: handler 1 app.echo 'a'
+log: engine result 1 0 7 'fine' 0
+log: handler 2 app.echo 'b'
+log: engine result 2 0 7 'fine' 0
+log: handler 3 app.echo ''
+log: engine result 3 0 7 'fine' 0
+log: waiting 0
+log: == an unknown service
+log: engine ack
+log: engine result 14 -25 7 'unregistered service' 0
+log: waiting 0
+log: == a service without a body is not one
+log: engine ack
+log: waiting 0
+log: == an unknown kind is passed over
+log: engine ack
+log: handler 17 app.echo 'after'
+log: engine result 17 0 7 'fine' 0
+log: waiting 0
+log: == a torn record ends the batch
+log: engine ack
+log: handler 18 app.echo 'whole'
+log: engine result 18 0 7 'fine' 0
+log: waiting 0
+log: == more records than said
+log: engine ack
+log: handler 20 app.echo 'one'
+log: engine result 20 0 7 'fine' 0
+log: waiting 0
+log: == old code
+log: engine ack
+log: == new code in the middle
+log: engine ack
+log: handler 23 app.echo 'x'
+log: waiting 0
+log: == only the first answer counts
+log: engine ack
+log: handler 25 app.echo 'x'
+log: engine result 25 -5 7 'first' 0
+log: waiting 0
+log: == an answer without text
+log: engine ack
+log: handler 26 app.echo 'x'
+log: engine result 26 3 7 '' 0
+log: waiting 0
+log: == an answer that is not UTF-8
+log: engine ack
+log: handler 27 app.echo 'x'
+log: engine result 27 0 7 '' 0
+log: waiting 0
+log: == a long answer is cut between characters
+log: engine ack
+log: handler 28 app.echo 'x'
+log: converts 65537 bytes
+log: engine result 28 0 7 '65534 bytes' 0
+log: waiting 0
+log: == an answer of 70,000 characters
+log: engine ack
+log: handler 47 app.echo 'x'
+log: converts 70000 bytes
+log: engine result 47 0 7 '65535 bytes' 0
+log: waiting 0
+log: == a handler that replaces itself
+log: engine ack
+log: handler 29 app.echo 'x'
+NSMutableDictionary#12 setObject:forKey: a block 'app.echo'
+log: engine result 29 0 7 'replaced' 0
+log: waiting 0
+log: == a batch from inside a batch waits
+log: engine ack
+log: handler 30 app.echo 'x'
+log: engine ack
+log: handler goes on
+log: engine result 30 0 7 'outer' 0
+log: handler 31 app.echo 'y'
+log: engine result 31 0 7 'fine' 0
+log: waiting 1
+log: handler 90 app.echo 'nested'
+log: engine result 90 0 7 'fine' 0
+log: later 1
+log: waiting 0
+log: == an answer that comes later
+log: == asks
+log: engine ack
+log: handler 32 app.echo 'x'
+log: waiting 0
+log: engine result 32 0 7 'late' 0
+log: == from another thread
+log: == asks
+log: engine ack
+log: handler 33 app.echo 'x'
+log: waiting 0
+log: not yet
+log: engine result 33 -30 7 'background' 0
+log: later 1
+log: == a busy engine is asked again
+log: engine ack
+log: handler 40 app.echo 'x'
+log: engine result 40 0 7 'fine' 0
+log: waiting 0
+log: engine result 40 0 7 'fine' 0
+log: engine result 40 0 7 'fine' 0
+log: later 2
+log: == four times at most
+log: engine ack
+log: handler 41 app.echo 'x'
+log: engine result 41 0 7 'fine' 0
+log: waiting 0
+log: engine result 41 0 7 'fine' 0
+log: engine result 41 0 7 'fine' 0
+log: engine result 41 0 7 'fine' 0
+log: later 3
+log: == a turn that fails is quarantined
+log: engine ack
+log: handler 42 app.echo 'x'
+log: engine result 42 0 7 'fine' 0
+log: engine raw 65.77.69.86 1.0.2.0 3.0.0.0 9.0.0.0 1.0.0.0 9.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 42.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: waiting 0
+log: == a mutable answer snapshots once before a busy retry
+log: == asks
+log: engine ack
+log: handler 83 app.echo 'x'
+log: waiting 0
+log: engine result 83 0 7 'before' 0
+log: engine result 83 0 7 'before' 0
+log: later 1
+log: == only once
+log: engine ack
+log: handler 43 app.echo 'x'
+log: engine result 43 0 7 'fine' 0
+log: engine raw 65.77.69.86 1.0.2.0 3.0.0.0 9.0.0.0 1.0.0.0 9.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 43.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: waiting 0
+log: == a busy quarantine
+log: engine ack
+log: handler 44 app.echo 'x'
+log: engine result 44 0 7 'fine' 0
+log: engine raw 65.77.69.86 1.0.2.0 3.0.0.0 9.0.0.0 1.0.0.0 9.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 44.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: waiting 0
+log: engine raw 65.77.69.86 1.0.2.0 3.0.0.0 9.0.0.0 1.0.0.0 9.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 44.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: later 1
+log: == code that goes while it waits
+log: engine ack
+log: handler 45 app.echo 'x'
+log: engine result 45 0 7 'fine' 0
+log: waiting 0
+log: later 1
+log: == a turn that commits more effects
+log: engine ack
+log: handler 46 app.echo 'x'
+log: engine result 46 0 7 'fine' 0
+log: action 3
+log: engine ack
+log: waiting 1
+log: handler 91 app.echo 'more'
+log: engine result 91 0 7 'fine' 0
+log: later 1
+log: == timers
+log: engine ack
+log: waiting 0
+log: delay 250
+log: engine raw 65.77.69.86 1.0.0.0 3.0.0.0 9.0.0.0 1.0.0.0 8.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 50.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: engine raw 65.77.69.86 1.0.0.0 3.0.0.0 9.0.0.0 1.0.0.0 8.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 51.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: engine raw 65.77.69.86 1.0.0.0 3.0.0.0 9.0.0.0 1.0.0.0 8.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 52.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: later 3
+log: == a long timer
+log: engine ack
+log: waiting 0
+log: delay 86400000
+log: engine raw 65.77.69.86 1.0.0.0 3.0.0.0 9.0.0.0 1.0.0.0 8.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 53.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: later 1
+log: == a busy timer
+log: engine ack
+log: waiting 0
+log: engine raw 65.77.69.86 1.0.0.0 3.0.0.0 9.0.0.0 1.0.0.0 8.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 54.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: engine raw 65.77.69.86 1.0.0.0 3.0.0.0 9.0.0.0 1.0.0.0 8.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 54.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: later 2
+log: == a timer whose turn fails
+log: engine ack
+log: waiting 0
+log: engine raw 65.77.69.86 1.0.0.0 3.0.0.0 9.0.0.0 1.0.0.0 8.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 55.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: engine raw 65.77.69.86 1.0.2.0 3.0.0.0 9.0.0.0 1.0.0.0 8.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 0.0.0.0 55.0.0.0 0.0.0.0 7.0.0.0 0.0.0.0 0.0.0.0 
+log: later 1
+log: == HTTP and storage are refused
+log: engine ack
+log: waiting 0
+log: engine result 56 -25 7 '' 0
+log: engine result 57 -25 7 '' 0
+log: later 2
+log: == haptics
+log: engine ack
+log: UIImpactFeedbackGenerator#13 style 0
+UIImpactFeedbackGenerator#13 impactOccurred
+log: UIImpactFeedbackGenerator#14 style 1
+UIImpactFeedbackGenerator#14 impactOccurred
+log: UIImpactFeedbackGenerator#15 style 2
+UIImpactFeedbackGenerator#15 impactOccurred
+UISelectionFeedbackGenerator#16 selectionChanged
+log: UIImpactFeedbackGenerator#17 style 0
+UIImpactFeedbackGenerator#17 impactOccurred
+log: waiting 0
+NSMutableDictionary#12 setObject:forKey: a block 'native.clipboard'
+NSMutableDictionary#12 setObject:forKey: a block 'native.open_url'
+NSMutableDictionary#12 setObject:forKey: a block 'native.share'
+log: == clipboard
+log: engine ack
+log: UIPasteboard#18 holds 'caf<195><169>'
+log: engine result 70 0 7 '' 0
+log: waiting 0
+log: clipboard has caf<195><169>
+log: == a bad clipboard
+log: engine ack
+log: engine result 70 -26 7 'invalid clipboard payload' 0
+log: waiting 0
+log: == an empty link
+log: engine ack
+log: engine result 70 -26 7 'invalid url payload' 0
+log: waiting 0
+log: == a bad share
+log: engine ack
+log: engine result 70 -26 7 'invalid share payload' 0
+log: waiting 0
+log: == a body that is not UTF-8
+log: engine ack
+log: engine result 70 -26 7 'invalid share payload' 0
+log: waiting 0
+log: == open a link
+log: engine ack
+log: open https://x.example/a with NSDictionary#19
+log: waiting 0
+log: engine result 70 0 7 '' 0
+log: == open fails
+log: engine ack
+log: open https://x.example/a with NSDictionary#20
+log: waiting 0
+log: engine result 70 -31 7 '' 0
+log: == a link that UIKit refuses
+log: engine ack
+log: engine result 70 -26 7 'invalid url payload' 0
+log: waiting 0
+log: == open rejects user info
+log: engine ack
+log: engine result 70 -26 7 'invalid url payload' 0
+log: waiting 0
+log: == open rejects ports
+log: engine ack
+log: engine result 70 -26 7 'invalid url payload' 0
+log: waiting 0
+log: == open rejects uppercase
+log: engine ack
+log: engine result 70 -26 7 'invalid url payload' 0
+log: waiting 0
+log: == open rejects trailing dot
+log: engine ack
+log: engine result 70 -26 7 'invalid url payload' 0
+log: waiting 0
+log: == open rejects raw IDN
+log: engine ack
+log: engine result 70 -26 7 'invalid url payload' 0
+log: waiting 0
+log: == open rejects non-HTTPS
+log: engine ack
+log: engine result 70 -26 7 'invalid url payload' 0
+log: waiting 0
+log: == open accepts ASCII IDN and encoded path
+log: engine ack
+log: open https://xn--9ca.example/caf%%C3%%A9 with NSDictionary#21
+log: waiting 0
+log: engine result 70 0 7 '' 0
+log: == share text
+log: engine ack
+NSMutableArray#22 setObject:forKey: 'words' 'words'
+log: UIActivityViewController#23 shares from NSMutableArray#22 0
+log: UIActivityViewController#23 has a completion
+log: AMUIKitViewController#6 presents UIActivityViewController#23 1 0
+log: waiting 0
+log: engine result 70 0 7 '' 0
+log: == share a link, cancelled
+log: engine ack
+NSMutableArray#24 setObject:forKey: NSURL#25 NSURL#25
+log: UIActivityViewController#26 shares from NSMutableArray#24 0
+log: UIActivityViewController#26 has a completion
+log: AMUIKitViewController#6 presents UIActivityViewController#26 1 0
+log: waiting 0
+log: engine result 70 -30 7 '' 0
+log: == on an iPad
+log: == share both
+log: engine ack
+NSMutableArray#27 setObject:forKey: 'w' 'w'
+NSMutableArray#27 setObject:forKey: NSURL#28 NSURL#28
+log: UIActivityViewController#29 shares from NSMutableArray#27 0
+log: UIActivityViewController#29 has a completion
+log: NSObject#30 points at UIView#7
+log: popover at 205.0 442.0 1.0 1.0
+NSObject#30 setPermittedArrowDirections: 0
+log: AMUIKitViewController#6 presents UIActivityViewController#29 1 0
+log: waiting 0
+log: engine result 70 0 7 '' 0
+log: == press a button
+log: UIView curve 0.09 0.0 options 131074 0
+UIButton#31 setTransform: 0.96 0.0 0.0 0.96 0.0 0.0
+log: UIView spring 0.24 0.0 0.72 0.4 options 2 0
+UIButton#31 setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+log: == with reduced motion
+UIButton#31 setAlpha: 0.65
+UIButton#31 setAlpha: 1.0
+UIButton#31 setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+log: == and an alpha
+UIButton#31 setAlpha: 0.65
+UIButton#31 setAlpha: 1.0
+UIButton#31 setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+log: == motion and an alpha
+log: UIView curve 0.09 0.0 options 131074 0
+UIButton#31 setTransform: 0.96 0.0 0.0 0.96 0.0 0.0
+log: UIView spring 0.24 0.0 0.72 0.4 options 2 0
+UIButton#31 setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+log: == a button with an opacity
+log: UIView curve 0.09 0.0 options 131074 0
+UIButton#31 setTransform: 0.96 0.0 0.0 0.96 0.0 0.0
+log: UIView spring 0.24 0.0 0.72 0.4 options 2 0
+UIButton#31 setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+log: == while its transform moves
+log: == a button with a scale
+log: == a view without a node
+log: == a node that has gone
+log: == tap a box
+log: engine gesture 2 5 102 3: 0 0 0 0 0
+log: == tap a box that pops
+log: engine gesture 2 5 102 3: 0 0 0 0 0
+UIView#32 setTransform: 0.94 0.0 0.0 0.94 0.0 0.0
+log: UIView spring 0.24 0.0 0.65 0.5 options 2 0
+UIView#32 setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+log: == a tap that removes the box
+log: engine gesture 2 5 102 3: 0 0 0 0 0
+log: action 1
+log: == a recognizer of a box that has gone
+log: == tap an image
+log: engine gesture 2 5 102 3: 0 0 0 0 0
+UIImageView#33 setTransform: 0.94 0.0 0.0 0.94 0.0 0.0
+log: UIView spring 0.24 0.0 0.65 0.5 options 2 0
+UIImageView#33 setTransform: 1.0 0.0 0.0 1.0 0.0 0.0
+log: == a double tap does not pop it
+log: engine gesture 17 5 117 3: 200 0 484 0 0
+log: == a tap that replaces the image
+log: engine gesture 2 5 102 3: 0 0 0 0 0
+log: action 2
+log: == a stale recognizer
+log: == an event without a handler
+log: == a pinch without a handler keeps its start
+log: == double tap
+log: engine gesture 17 5 117 3: 200 0 484 0 0
+log: == pinch begins
+log: engine gesture 15 5 115 3: 256 200 484 0 0
+log: == pinch goes on
+log: engine gesture 15 5 115 3: 512 200 484 1 0
+log: == pinch ends
+log: engine gesture 15 5 115 3: 512 200 484 2 0
+log: == pinch is cancelled
+log: engine gesture 15 5 115 3: 512 200 484 3 0
+log: == pinch of nothing
+log: engine gesture 15 5 115 3: 256 200 484 0 0
+log: == pinch from nothing
+log: engine gesture 15 5 115 3: 256 200 484 1 0
+log: == pan begins
+log: moves in UIView#7
+log: engine gesture 16 5 116 3: 0 0 0 0 0
+log: == pan goes on
+log: moves in UIView#7
+log: engine gesture 16 5 116 3: 112 16416769 -152 1 0
+log: == pan ends
+log: moves in UIView#7
+log: engine gesture 16 5 116 3: 112 16416769 -152 2 0
+log: == pan fails
+log: moves in UIView#7
+log: engine gesture 16 5 116 3: 112 0 -152 3 0
+log: == pan inside a view
+log: moves in UIView#34
+log: engine gesture 16 5 116 3: 112 16416769 -152 1 0
+log: == long press begins
+log: engine gesture 3 5 103 3: 0 0 0 0 0
+log: == long press goes on
+log: == swipe left
+log: engine gesture 11 5 111 3: -1024 1 0 120 0
+log: == swipe right
+log: engine gesture 11 5 111 3: 1024 2 0 120 0
+log: == swipe up
+log: engine gesture 11 5 111 3: 0 3 -1024 120 0
+log: == swipe down
+log: engine gesture 11 5 111 3: 0 4 1024 120 0
+log: == a turn that fails
+log: engine gesture 17 5 117 3: 200 0 484 0 0
+log: == nothing
+log: == a pull without a handler ends
+UIRefreshControl#35 endRefreshing
+log: == a pull
+log: engine gesture 12 6 112 3: 1024 0 0 0 0
+log: == a stale pull ends
+UIRefreshControl#36 endRefreshing
+log: == a pull of no list ends
+UIRefreshControl#37 endRefreshing
+log: == a button without a handler
+log: == a button
+log: engine gesture 2 7 102 3: 0 0 0 0 0
+log: == a control that is no button
+log: == a switch without a handler goes back
+UISwitch#38 setOn: 0
+log: UISwitch#38 switched at once
+log: on 0
+log: == the app takes it
+log: engine toggle 5 105 3 1 0
+log: action 7
+log: on 1
+log: == the app refuses
+log: engine toggle 5 105 3 0 0
+UISwitch#38 setOn: 1
+log: UISwitch#38 switched at once
+log: on 1
+log: == a turn that fails
+log: engine toggle 5 105 3 0 0
+UISwitch#38 setOn: 1
+log: UISwitch#38 switched at once
+log: on 1
+log: == held back
+log: on 0
+log: == a switch that goes
+log: engine toggle 5 105 3 0 0
+log: action 1
+log: on 0
+log: == a control without a node
+log: == a field without a handler
+log: field a
+log: == typing
+log: engine text 5 104 3 2 'ab' 0
+log: field ab
+log: kept ab revision 2
+log: == more
+log: engine text 5 104 3 4 'abc' 0
+log: field abc
+log: kept abc revision 4
+log: == an empty field
+log: engine text 5 104 3 6 '' 0
+log: field nil
+log: kept  revision 6
+log: == after the app's revision 41
+log: engine text 5 104 3 42 'd' 0
+log: field d
+log: kept d revision 42
+log: == an input method composes
+log: field dn
+log: kept d revision 42
+log: == and commits
+log: engine text 5 104 3 44 'dn<226><130><172>' 0
+log: field dn<226><130><172>
+log: kept dn<226><130><172> revision 44
+log: == the engine refuses
+log: engine text 5 104 3 46 'no' 0
+UITextField#39 setText: 'dn<226><130><172>'
+log: field dn<226><130><172>
+log: kept dn<226><130><172> revision 44
+log: == text that is not UTF-8
+UITextField#39 setText: 'dn<226><130><172>'
+log: field dn<226><130><172>
+log: kept dn<226><130><172> revision 44
+log: == the longest text
+log: converts 65535 bytes
+log: engine text 5 104 3 46 '65535 bytes' 0
+log: field 65535
+log: kept 65535 revision 46
+log: == a longer one
+log: converts 65536 bytes
+UITextField#39 setText: 'yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy and more
+log: field 65535
+log: kept 65535 revision 46
+log: == the app changes the text
+log: engine text 5 104 3 48 'mine' 0
+log: action 4
+UITextField#39 setText: 'theirs'
+log: field theirs
+log: kept theirs revision 48
+log: == refused before any text was kept
+log: engine text 5 104 3 50 'new' 0
+UITextField#39 setText: ''
+log: field 
+log: == revisions run out
+UITextField#39 setText: ''
+log: engine viewport reset 6240 13504 752 544 48
+log: field 
+log: kept nil revision 48
+log: == and the viewport fails
+UITextField#39 setText: ''
+log: engine viewport reset 6240 13504 752 544 48
+log: Alien text revision reset: -9
+log: field 
+log: == the last revision
+log: engine text 5 104 3 4294967038 'still' 0
+log: field still
+log: == held back
+log: field quiet
+log: == a field that goes
+log: engine text 5 104 3 2 'bye' 0
+log: action 1
+log: field bye
+log: == a field that goes and fails
+log: engine text 5 104 3 2 'bye' 0
+log: action 1
+log: field bye
+log: == a scroll view without a handler
+log: engine scroll 5 0 3 0 0 0 1 160 11200 0 0
+log: engine scroll state 5
+log: offset 10.0 height 2000.0 committed 160 seq 1 y 160
+log: == with one
+log: engine scroll 5 106 3 0 0 0 2 328 11200 0 0
+log: engine scroll state 5
+log: offset 20.5 height 2000.0 committed 328 seq 2 y 328
+log: == past the top
+log: engine scroll 5 106 3 0 0 0 3 0 11200 0 0
+log: engine scroll state 5
+log: offset -30.0 height 2000.0 committed 0 seq 3 y 0
+log: == past the end
+log: engine scroll 5 106 3 0 0 0 4 20800 11200 0 0
+log: engine scroll state 5
+log: offset 1400.0 height 2000.0 committed 20800 seq 4 y 20800
+log: == the engine still waits
+log: engine scroll 5 106 3 0 0 0 5 640 11200 0 0
+log: engine scroll state 5
+log: offset 40.0 height 2000.0 committed 20800 seq 5 y 640
+log: == in the middle of a turn
+log: engine scroll 5 106 3 0 0 0 6 656 11200 0 0
+log: offset 41.0 height 2000.0 committed 20800 seq 6 y 656
+log: == refused, so it goes back
+log: engine scroll 5 106 3 0 0 0 7 14400 11200 0 0
+UIScrollView#40 stopScrollingAndZooming
+UIScrollView#40 setContentOffset:animated: 0.0 1300.0
+log: offset 1300.0 height 2000.0 committed 20800 seq 7 y 14400
+log: == refused before iOS 17.4
+log: engine scroll 5 106 3 0 0 0 8 14400 11200 0 0
+UIScrollView#40 setScrollEnabled: 0
+UIScrollView#40 setScrollEnabled: 1
+UIScrollView#40 setContentOffset:animated: 0.0 1300.0
+log: offset 1300.0 height 2000.0 committed 20800 seq 8 y 14400
+log: == and with scrolling off
+log: engine scroll 5 106 3 0 0 0 9 14400 11200 0 0
+UIScrollView#40 setContentOffset:animated: 0.0 1300.0
+log: offset 1300.0 height 2000.0 committed 20800 seq 9 y 14400
+log: == the app jumps in the turn
+log: engine scroll 5 106 3 0 0 0 10 960 11200 0 0
+log: action 5
+log: engine scroll state 5
+log: offset 50.0 height 2000.0 committed 800 seq 10 y 960
+log: == held back
+log: offset 70.0 height 2000.0 committed 800 seq 10 y 960
+log: == a new epoch counts again
+log: engine scroll 5 106 4 0 0 0 1 1280 11200 0 0
+log: engine scroll state 5
+log: offset 80.0 height 2000.0 committed 1280 seq 1 y 1280
+log: == samples run out
+log: engine viewport reset 6240 13504 752 544 48
+log: offset 90.0 height 2000.0 committed 1280 seq 4294967039 y 1280
+log: == a scroll view that goes
+log: engine scroll 5 106 3 0 0 0 1 1520 11200 0 0
+log: action 1
+log: == a view without a node
+log: == scroll to
+UIScrollView#41 stopScrollingAndZooming
+UIScrollView#41 setContentOffset:animated: 0.0 250.0
+log: scroll 0
+log: offset 250.0 height 2000.0 committed 4000 seq 1 y 1520
+log: == past the end
+UIScrollView#41 stopScrollingAndZooming
+UIScrollView#41 setContentOffset:animated: 0.0 1300.0
+log: scroll 0
+log: offset 1300.0 height 2000.0 committed 40000 seq 1 y 1520
+log: == above the top
+UIScrollView#41 stopScrollingAndZooming
+UIScrollView#41 setContentOffset:animated: 0.0 0.0
+log: scroll 0
+log: offset 0.0 height 2000.0 committed 18446744073709551576 seq 1 y 1520
+log: == not a scroll view
+log: scroll -1
+log: scroll -1
+log: window -1
+log: window -1
+log: == a list without a height
+log: offset 5.0 height -1000000000.0 committed 0 seq 1 y 1520
+log: == no window
+log: window -1
+log: == the first window
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentSize: 390.0 64000.0
+UIScrollView#42 setContentOffset:animated: 0.0 0.0
+log: window 0
+log: offset 0.0 height 64000.0 committed 0 seq 1 y 1520
+log: engine scroll state 6
+log: later 1
+log: == a drag
+log: engine scroll 6 0 3 77 4 0 2 1600 10240 0 0
+log: engine scroll state 6
+log: offset 100.0 height 64000.0 committed 1600 seq 2 y 1600
+log: == its momentum
+log: engine scroll 6 0 3 77 4 0 3 2880 10240 0 0
+log: engine scroll state 6
+log: offset 180.0 height 64000.0 committed 2880 seq 3 y 2880
+log: == a window that covers it leaves the momentum
+log: window 0
+log: offset 180.0 height 64000.0 committed 1600 seq 3 y 2880
+log: engine scroll state 6
+log: later 1
+log: == an offset that waits for its window
+log: later 0
+log: offset 180.0 height 64000.0 committed 1600 seq 3 y 2880
+log: == again
+log: window 0
+log: offset 180.0 height 64000.0 committed 1600 seq 3 y 2880
+log: engine scroll state 6
+log: engine scroll 6 0 3 77 4 0 4 3200 10240 0 0
+log: engine scroll state 6
+log: later 1
+log: offset 180.0 height 64000.0 committed 1600 seq 4 y 3200
+log: == far down
+log: engine scroll 6 0 3 77 4 0 5 40000 10240 0 0
+log: engine scroll state 6
+log: offset 2500.0 height 64000.0 committed 40000 seq 5 y 40000
+log: == rows above grew: the list is longer and starts lower
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentSize: 390.0 64640.0
+UIScrollView#42 setContentOffset:animated: 0.0 3140.0
+log: window 0
+log: offset 3140.0 height 64640.0 committed 50240 seq 5 y 40000
+log: engine scroll state 6
+log: later 1
+log: == another base
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentOffset:animated: 0.0 2116.0
+log: window 0
+log: offset 2116.0 height 64640.0 committed 50240 seq 5 y 40000
+log: engine scroll state 6
+log: later 1
+log: == scrolling on that base
+log: engine scroll 6 0 3 77 4 0 6 51584 10240 0 0
+log: engine scroll state 6
+log: offset 2200.0 height 64640.0 committed 51584 seq 6 y 51584
+log: == a jump
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentOffset:animated: 0.0 1250.0
+log: window 0
+log: offset 1250.0 height 64640.0 committed 520000 seq 6 y 51584
+log: engine scroll state 6
+log: later 1
+log: == the same jump again
+log: window 0
+log: offset 1250.0 height 64640.0 committed 520000 seq 6 y 51584
+log: engine scroll state 6
+log: later 1
+log: == a window that does not cover the view
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentOffset:animated: 0.0 1250.0
+log: window 0
+log: offset 1250.0 height 64640.0 committed 520000 seq 6 y 51584
+log: engine scroll state 6
+log: later 1
+log: == a list longer than one surface
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentSize: 390.0 1398101.25
+UIScrollView#42 setContentOffset:animated: 0.0 32500.0
+log: window 0
+log: offset 32500.0 height 1398101.25 committed 520000 seq 6 y 51584
+log: engine scroll state 6
+log: later 1
+log: == scroll to in a list
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentOffset:animated: 0.0 33125.0
+log: scroll 0
+log: offset 33125.0 height 1398101.25 committed 530000 seq 6 y 51584
+log: == a list in the list
+UIScrollView#43 stopScrollingAndZooming
+UIScrollView#43 setContentSize: 200.0 3200.0
+UIScrollView#43 setContentOffset:animated: 0.0 10.0
+log: window 0
+log: offset 10.0 height 3200.0 committed 160 seq 6 y 51584
+log: == the inner one scrolls
+log: engine scroll 7 0 3 77 4 0 7 480 5120 0 0
+log: engine scroll state 7
+log: offset 30.0 height 3200.0 committed 480 seq 7 y 480
+log: == the outer one scrolls
+log: engine scroll 6 0 3 77 4 3 8 496 10240 0 0
+log: engine scroll state 6
+log: offset 31.0 height 1398101.25 committed 496 seq 8 y 496
+log: engine scroll state 7
+log: later 1
+log: == a refused list goes back
+log: engine scroll 6 106 3 77 4 3 9 14400 10240 0 0
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentOffset:animated: 0.0 31.0
+log: offset 31.0 height 1398101.25 committed 496 seq 9 y 14400
+log: == no height
+log: offset 10.0 height 1398101.25 committed 496 seq 9 y 14400
+log: == scroll to without a height
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentOffset:animated: 0.0 0.0
+log: scroll 0
+log: offset 0.0 height 1398101.25 committed 7000 seq 9 y 14400
+log: == a parked list
+log: offset 20.0 height 1398101.25 committed 7000 seq 9 y 14400
+log: == a window without a height
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentSize: 390.0 64000.0
+UIScrollView#42 setContentOffset:animated: 0.0 0.0
+log: window 0
+log: offset 0.0 height 64000.0 committed 7000 seq 9 y 14400
+log: later 0
+log: == it gets its height
+UIScrollView#42 stopScrollingAndZooming
+UIScrollView#42 setContentOffset:animated: 0.0 437.5
+log: window 0
+log: offset 437.5 height 64000.0 committed 7000 seq 9 y 14400
+log: == a list that goes before its next turn
+log: later 1
+log: == and one that comes again
+log: window 0
+log: offset 30.0 height 3200.0 committed 160 seq 9 y 14400
+log: later 1
+log: == measure text
+log: measure 0
+log: a word 1600 by 3440
+log: measure 0
+log: the same 1600 by 3440
+log: measure 0
+log: another size 1600 by 3456
+log: measure 0
+log: another width 1616 by 3488
+log: measure 0
+log: a line limit 1600 by 448
+log: measure 0
+log: another limit 1600 by 672
+log: measure 0
+log: another word 1600 by 3520
+log: measure 0
+log: no text 1600 by 3536
+log: measure 0
+log: no text again 1600 by 3536
+log: measure 0
+log: a narrow box -16 by 368
+log: measure 0
+log: a box of one point 16 by 384
+log: measure 0
+log: a box of a point and a half 16 by 400
+log: measure 0
+log: 160 bytes 1600 by 3600
+log: measure 0
+log: again 1600 by 3600
+log: measure 0
+log: 161 bytes 1600 by 3616
+log: measure 0
+log: again 1600 by 3632
+log: measure 0
+log: a large size 1600 by 3648
+log: measure 0
+log: a small one 1600 by 3664
+log: measure 0
+log: text size changes 1600 by 3440
+log: == primary scroll view
+log: one no
+log: one no
+log: the list yes
+log: == reload by difference
+CATransaction begin
+CATransaction setDisableActions: 1
+log: engine diff 'code' 0 0
+CATransaction commit
+log: reload 0
+log: == that fails
+CATransaction begin
+CATransaction setDisableActions: 1
+log: engine diff 'code' 0 0
+CATransaction commit
+UILabel#44 setNumberOfLines: 3
+log: fixed font 11.0 0.4
+UILabel#44 setFont: UIFont#45
+UILabel#44 setTextColor: UIColor#46
+log: color 0.65 0.1 0.12 0.94
+UILabel#44 setBackgroundColor: UIColor#47
+CALayer#48 setCornerRadius: 10.0
+CALayer#48 setMasksToBounds: 1
+UILabel#44 setTextAlignment: 0
+UIView#7 addSubview: UILabel#44
+UILabel#44 setText: '  AlienTouch: reload failed (rc=-22)'
+UILabel#44 setFrame: 12.0 55.0 366.0 46.0
+UIView#7 bringSubviewToFront:
+log: reload -22
+log: == on the wrong thread
+CATransaction begin
+CATransaction setDisableActions: 1
+log: engine diff 'code' 0 0
+CATransaction commit
+log: reload -20
+log: == nothing to load
+log: reload -1
+log: == reload live
+CATransaction begin
+CATransaction setDisableActions: 1
+log: engine live 'code' 3 0
+CATransaction commit
+UILabel#44 removeFromSuperview
+log: reload 0
+log: == that fails, with the label shown
+CATransaction begin
+CATransaction setDisableActions: 1
+log: engine live 'code' 0 0
+CATransaction commit
+UILabel#49 setNumberOfLines: 3
+log: fixed font 11.0 0.4
+UILabel#49 setFont: UIFont#50
+UILabel#49 setTextColor: UIColor#51
+log: color 0.65 0.1 0.12 0.94
+UILabel#49 setBackgroundColor: UIColor#52
+CALayer#53 setCornerRadius: 10.0
+CALayer#53 setMasksToBounds: 1
+UILabel#49 setTextAlignment: 0
+UIView#7 addSubview: UILabel#49
+UILabel#49 setText: '  AlienTouch: reload failed (rc=-10)'
+UILabel#49 setFrame: 12.0 55.0 366.0 46.0
+UIView#7 bringSubviewToFront:
+log: reload -10
+log: == show
+UILabel#49 setText: '  AlienTouch: what'
+UILabel#49 setFrame: 12.0 55.0 366.0 46.0
+UIView#7 bringSubviewToFront:
+UILabel#49 setText: '  AlienTouch: compile error'
+UILabel#49 setFrame: 12.0 55.0 366.0 46.0
+UIView#7 bringSubviewToFront:
+log: == clear
+UILabel#49 removeFromSuperview
+log: == on a narrow view
+UILabel#54 setNumberOfLines: 3
+log: fixed font 11.0 0.4
+UILabel#54 setFont: UIFont#55
+UILabel#54 setTextColor: UIColor#56
+log: color 0.65 0.1 0.12 0.94
+UILabel#54 setBackgroundColor: UIColor#57
+CALayer#58 setCornerRadius: 10.0
+CALayer#58 setMasksToBounds: 1
+UILabel#54 setTextAlignment: 0
+UIView#7 addSubview: UILabel#54
+UILabel#54 setText: '  AlienTouch: narrow'
+UILabel#54 setFrame: 12.0 55.0 120.0 46.0
+UIView#7 bringSubviewToFront:
+UILabel#54 removeFromSuperview
+log: == reload a delta
+log: engine delta 'base' 'code' 4108
+CATransaction begin
+CATransaction setDisableActions: 1
+log: engine live 'patched' 2 0
+CATransaction commit
+log: reload 0
+log: result patched
+log: engine delta 'base' 'code' 4108
+CATransaction begin
+CATransaction setDisableActions: 1
+log: engine live 'patched' 2 0
+CATransaction commit
+log: without a result 0
+log: engine delta 'base' 'code' 4108
+log: a bad delta -28
+log: engine delta 'base' 'code' 4108
+CATransaction begin
+CATransaction setDisableActions: 1
+log: engine live 'patched' 2 0
+CATransaction commit
+UILabel#59 setNumberOfLines: 3
+log: fixed font 11.0 0.4
+UILabel#59 setFont: UIFont#60
+UILabel#59 setTextColor: UIColor#61
+log: color 0.65 0.1 0.12 0.94
+UILabel#59 setBackgroundColor: UIColor#62
+CALayer#63 setCornerRadius: 10.0
+CALayer#63 setMasksToBounds: 1
+UILabel#59 setTextAlignment: 0
+UIView#7 addSubview: UILabel#59
+UILabel#59 setText: '  AlienTouch: reload failed (rc=-22)'
+UILabel#59 setFrame: 12.0 55.0 366.0 46.0
+UIView#7 bringSubviewToFront:
+log: a bad result -22
+log: result nil
+log: no base -1
+log: no delta -1
+log: == tape
+log: engine tape start
+log: start 0
+log: engine tape count
+log: count 5
+log: engine tape stop
+log: == replay
+log: engine replay 'code' 3
+UILabel#59 removeFromSuperview
+log: reload 0
+log: == a replay that fails
+log: engine replay 'code' 0
+UILabel#64 setNumberOfLines: 3
+log: fixed font 11.0 0.4
+UILabel#64 setFont: UIFont#65
+UILabel#64 setTextColor: UIColor#66
+log: color 0.65 0.1 0.12 0.94
+UILabel#64 setBackgroundColor: UIColor#67
+CALayer#68 setCornerRadius: 10.0
+CALayer#68 setMasksToBounds: 1
+UILabel#64 setTextAlignment: 0
+UIView#7 addSubview: UILabel#64
+UILabel#64 setText: '  AlienTouch: reload failed (rc=-5)'
+UILabel#64 setFrame: 12.0 55.0 366.0 46.0
+UIView#7 bringSubviewToFront:
+log: reload -5
+log: == at turn 4
+log: engine replay 'code' 0
+UILabel#64 setText: '  AlienTouch: reload failed (rc=-5)'
+UILabel#64 setFrame: 12.0 55.0 366.0 46.0
+UIView#7 bringSubviewToFront:
+UILabel#64 setText: '  AlienTouch: gesture replay trapped at turn 4 (rc=-5)'
+UILabel#64 setFrame: 12.0 55.0 366.0 46.0
+UIView#7 bringSubviewToFront:
+log: reload -5
+log: == a good one with a turn
+log: engine replay 'code' 0
+UILabel#64 removeFromSuperview
+log: reload 0
+log: == nothing to replay
+log: reload -1
+log: == the controller goes while an answer waits
+log: == asks
+log: engine ack
+log: handler 80 app.echo 'x'
+log: waiting 0
+log: == and a timer
+log: engine ack
+log: waiting 0
+log: == a list
+UIScrollView#69 stopScrollingAndZooming
+UIScrollView#69 setContentSize: 390.0 64000.0
+UIScrollView#69 setContentOffset:animated: 0.0 0.0
+log: window 0
+log: offset 0.0 height 64000.0 committed 0 seq 9 y 14400
+log: NSNotificationCenter#1 forgets AMUIKitViewController#6
+log: engine destroy
+log: later 2
+log: engine create 1 31 slab
+log: NSNotificationCenter#1 observes constant 18 with contentSizeCategoryDidChange:
+log: NSNotificationCenter#1 observes constant 19 with keyboardWillChangeFrame:
+log: NSNotificationCenter#1 observes constant 20 with keyboardWillHide:
+log: == insets
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 0 0
+log: engine drain links
+log: viewport 0
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 1 0
+log: engine drain links
+log: viewport 0
+log: == a link that waits
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 0 0
+log: engine drain links
+log: viewport 0
+log: == no link after a failed viewport
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 0 0
+log: viewport -9
+log: == effects of a link
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 0 0
+log: engine drain links
+log: action 3
+log: engine ack
+log: engine result 91 -25 7 'unregistered service' 0
+log: viewport 0
+log: == effects of a viewport
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 0 0
+log: action 3
+log: engine ack
+log: engine result 91 -25 7 'unregistered service' 0
+log: engine drain links
+log: viewport 0
+NSMutableDictionary#70 setObject:forKey: NSValue#71 'constant 21'
+log: == docked keyboard
+log: engine viewport insets 6240 13504 752 544 48 80 5312 48 0 0
+log: engine drain links
+log: engine viewport insets 6240 13504 752 544 48 80 5312 48 0 0
+log: engine drain links
+log: viewport 0
+NSMutableDictionary#72 setObject:forKey: NSValue#73 'constant 21'
+log: == floating keyboard
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 0 0
+log: engine drain links
+NSMutableDictionary#74 setObject:forKey: NSValue#75 'constant 21'
+log: == a keyboard without a width
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 0 0
+log: engine drain links
+log: == a note without a frame
+NSMutableDictionary#76 setObject:forKey: NSValue#77 'constant 21'
+log: == docked again
+log: engine viewport insets 6240 13504 752 544 48 80 2232 48 0 0
+log: engine drain links
+log: == no window
+NSMutableDictionary#78 setObject:forKey: NSValue#79 'constant 21'
+log: == ignored
+log: engine viewport insets 6240 13504 752 544 48 80 2232 48 0 0
+log: engine drain links
+log: viewport 0
+log: == keyboard uses the controller's view, not viewIfLoaded, for geometry
+NSMutableDictionary#80 setObject:forKey: NSValue#81 'constant 21'
+log: == docked in the other view
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 0 0
+log: engine drain links
+NSMutableDictionary#82 setObject:forKey: NSValue#83 'constant 21'
+log: == docked before hiding
+log: engine viewport insets 6240 13504 752 544 48 80 2232 48 0 0
+log: engine drain links
+log: engine viewport insets 6240 13504 752 544 48 80 2232 48 0 0
+log: engine drain links
+log: viewport 0
+log: == keyboard hides
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 0 0
+log: engine drain links
+log: engine viewport insets 6240 13504 752 544 48 80 0 48 0 0
+log: engine drain links
+log: viewport 0
+log: NSNotificationCenter#1 forgets AMUIKitViewController#84
+log: engine destroy
+log: == an answer off main after dealloc
+log: engine create 0 31 slab
+log: NSNotificationCenter#1 observes constant 18 with contentSizeCategoryDidChange:
+log: NSNotificationCenter#1 observes constant 19 with keyboardWillChangeFrame:
+log: NSNotificationCenter#1 observes constant 20 with keyboardWillHide:
+NSMutableDictionary#85 setObject:forKey: a block 'app.echo'
+log: == asks
+log: engine ack
+log: handler 84 app.echo 'x'
+log: waiting 0
+log: NSNotificationCenter#1 forgets AMUIKitViewController#86
+log: engine destroy
+log: later 1
+"))

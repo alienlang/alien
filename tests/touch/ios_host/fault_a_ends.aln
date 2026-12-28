@@ -1,0 +1,6 @@
+;;; tests/touch/ios_host/fault_a_ends.aln -- The same steps. At each message, app code destroys every node with the operation, also the one
+;;; that the message is about, and its parent.
+
+(import tree_steps :as steps)
+(def- probe ((name int)) -> i64 !ffi (steps/run! t))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

@@ -1,0 +1,37 @@
+;;; tests/touch/ios_host/tree_stress.aln -- Steady-state ownership and counted UIKit operations on a scrolling row window.
+
+(import probe_kit :as k)
+(import host_api :as h)
+(import tree_script :as script)
+(import objc_rt :as o)
+
+(extern-c double-count "double_count" ((i i32)) -> i64)
+(extern-c ui-meter "double_ui_meter" ((on i64)) -> i64)
+
+(def- op ((s int) (i i64)) -> int !ffi (ffi-read-ptr (h/ops-calls s) (fx* 8 i)))
+(def- churn ((s int) (i i64)) -> i64 !ffi
+  (if (fx= i 0) 0
+    (let* ((pool (o/pool-push))
+           (a (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (op s 1) s 345 0))
+           (b (call-c-fn (c-fn (c-ptr u32) -> i32) (op s 2) s 345)))
+      (o/pool-pop pool)
+      (if (and (fx= a 0) (fx= b 0)) (churn s (fx- i 1)) 1))))
+
+(def- constant-memory () -> i64 !ffi
+  (let ((s (k/setup)))
+    (churn s 2)
+    (let* ((objs (k/live)) (allocs (k/memory)) (rc (churn s 10000))
+           (steady (and (fx= rc 0) (= (k/live) objs) (= (k/memory) allocs) (= (h/node-count s) 0))))
+      (k/finish s)
+      (k/check "10,000 create/destroy rounds keep constant live memory" steady))))
+
+(def- operations () -> i64 !ffi
+  (let* ((s (k/setup)) (_m (ui-meter 1)) (got (script/row-cost! s (h/ops-calls s) (lambda () -> i64 (double-count 168)))))
+    (ui-meter 0)
+    (o/log (cat "row UIKit messages (create frame move label status): " (str got)))
+    (k/finish s)
+    (k/check "1,000-row window never exceeds the Objective-C UIKit counts"
+      (and (fx= (at got 4) 0) (fx<= (at got 0) 17025) (fx<= (at got 1) 12025) (fx<= (at got 2) 1998) (fx<= (at got 3) 12000)))))
+
+(def- probe ((name int)) -> i64 !ffi (fx+ (operations) (constant-memory)))
+(export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)
