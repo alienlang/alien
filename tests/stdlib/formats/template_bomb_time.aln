@@ -1,4 +1,4 @@
-;;; Clock-only shell for the exponential partial expansion and truncate copy-budget regressions.
+;;; Outcome and latency checks for exponential partial expansion and truncate budget regressions.
 (import text.template :as tpl)
 (import result :as res)
 
@@ -24,32 +24,34 @@
 (def- outcome? ((r (res/Result str str)) (ok bool) (text str)) -> bool
   (match r ((res/Ok s) (and ok (equal s text))) ((res/Err e) (and (not ok) (equal e text)))))
 
-;; Measures best-of-seven wall time, rejecting any wrong outcome before reporting success.
+;; Measures best-of-seven wall time, returning nil if any render gives the wrong outcome.
 (def- best-ns ((p tpl/Template) (data tpl/TplVal) (ps (map str tpl/Template)) (ok bool) (text str)
-               (left i64) (best i64)) -> i64 !io
+               (left i64) (best i64)) -> (? i64) !io
   (if (fx= left 0) best
     (let* ((start (sys-time-ns)) (r (tpl/tpl-render-with-partials p data ps))
            (ns (fx- (sys-time-ns) start)))
-      (if (not (outcome? r ok text)) -1
+      (if (not (outcome? r ok text)) nil
         (best-ns p data ps ok text (fx- left 1) (if (or (fx< best 0) (fx< ns best)) ns best))))))
 
-;; Reports one case as label=ns, or as a FAIL line for a compile error, a wrong outcome (ns=-1) or a slow path.
+;; Reports compilation, outcome and timing failures independently.
 (def- timed ((label str) (src str) (opts tpl/TplOpts) (data tpl/TplVal) (ps (map str tpl/Template))
              (ok bool) (text str) (limit-ns i64)) -> str !io
   (match (tpl/tpl-compile-opts src opts)
     ((res/Err e) (cat "FAIL: " label " compile: " e))
     ((res/Ok p)
      (let ((ns (best-ns p data ps ok text 7 -1)))
-       (if (and (fx>= ns 0) (fx< ns limit-ns)) (cat label "=" (str ns) "ns")
-         (cat "FAIL: bad " label " outcome or time (ns=" (str ns) ", limit " (str limit-ns) ")"))))))
+       (cond
+         ((null ns) (cat "FAIL: " label " expected " (if ok "output: " "error: ") text))
+         ((fx>= ns limit-ns) (cat "FAIL: bad " label " time (ns=" (str ns) ", limit " (str limit-ns) ")"))
+         (t (cat label "=" (str ns) "ns")))))))
 
 ;; Keeps the failure lines in their original order.
 (def- fails ((xs (list str)) (out (list str))) -> (list str)
   (cond ((null xs) (reverse out)) ((string-eq-at (car xs) 0 "FAIL") (fails (cdr xs) (cons (car xs) out)))
         (t (fails (cdr xs) out))))
 
-;; Under default options, chained or shared truncates of a 4 MiB value copy at most about 32 MB before the step
-;; budget stops them (5 ms); the partial bomb fails in 1 ms, and short or no-op truncates stay fast and exact.
+;; Under default options, chained or shared truncates of a 4 MiB value hit the step budget in 5 ms.
+;; The partial bomb fails in 1 ms, and short or no-op truncates stay fast and exact.
 (def main () -> str !io
   (let* ((d (tpl/tpl-default-opts)) (data (tpl/TMap (map "b" (tpl/TStr (double "x" 22)))))
          (steps "template: render step budget exceeded")
