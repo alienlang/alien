@@ -1,0 +1,62 @@
+;;; Sends protocol lines to a CPU session of the runtime's shared library: refused arguments of the verbs whose
+;;; parsers are leaves, and an optimizer state that survives a dump, a restore with a number of 1,100 leading zeros,
+;;; and another dump.
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c ffi-create "alien_ml_ffi_create" ((backend c-str) (threads i32)) -> c-ptr)
+(extern-c ffi-rpc "alien_ml_ffi_rpc" ((st c-ptr) (line c-str) (n u64) (out c-ptr) (cap u64) (used c-ptr)) -> i32)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+
+;; The answer to a line, at most 511 bytes and without its line end.
+(def- ask ((st int) (line str)) -> str !ffi
+  (k/scope
+    (let ((out (k/buf 512)) (used (k/i64s '(0))))
+      (k/chk! (cat "status of " line) (fx= (ffi-rpc st line (len line) out 511 used) 0))
+      (k/chk! (cat "length of the answer to " line) (< (k/w used 0) 512))
+      (s/trim-right (ffi-read-str out (k/w used 0))))))
+
+;; Checks that the answer to a line has the text want.
+(def- expect! ((st int) (line str) (want str)) -> bool !ffi
+  (let ((got (ask st line))) (k/chk! (cat "[" line "] answered [" got "], want [" want "]") (s/contains got want))))
+
+;; The answer to a line without its head "OK ID ".
+(def- answer ((st int) (id str) (line str)) -> str !ffi
+  (let ((got (ask st (cat "V1 " id " " line))) (head (cat "OK " id " ")))
+    (k/chk! (cat "[" line "] answered " got) (s/starts-with got head))
+    (sub got (len head) (len got))))
+
+;; Verbs with arguments that must not get through, or that change nothing on a CPU.
+(def- check-verbs ((st int)) -> bool !ffi
+  (k/each (row '(("V1 1 DIST_GRAPH_DRAIN 0" "OK 1 draining=0") ("V1 2 DIST_TS_CAP 16" "OK 2 16")
+                 ("V1 3 DIST_TS_CAP 99" "ERR_PARSE")
+                 ("V1 4 ETBE_DELTA_CKPT_SNAP bad" "ERR_PARSE") ("V1 5 ETBE_DELTA_CKPT_APPLY bad" "ERR_PARSE")
+                 ("V1 6 ETBE_SHARD_PACK_VAR bad" "ERR_PARSE") ("V1 61 ETBE_LN_RES_FWD bad" "ERR_PARSE")
+                 ("V1 62 ETBE_LN_RES_BWD bad" "ERR_PARSE")
+                 ("V1 7 OPTIM_STATE_RESTORE 999 bad" "ERR_PARSE") ("V1 8 CGRAPH_BEGIN" "ERR_UNSUPPORTED")
+                 ("V1 9 LLAMA3_KV_SEND 0 1 0 1 0 bulk" "ERR_INVALID_ARG")))
+    (expect! st (str (nth 0 row)) (str (nth 1 row)))))
+
+;; Restores a dumped state after its field " 0 2000 " got many zeros in front, and dumps it again.
+(def- check-round-trip ((st int)) -> bool !ffi
+  (let* ((handle (car (s/split-ws (answer st "70" "OPTIM_STATE_NEW 1024 2.0 0.5 2000"))))
+         (dump (answer st "71" (cat "OPTIM_STATE_DUMP " handle)))
+         (at (s/index-of dump " 0 2000 ")))
+    (k/chk! (cat "optimizer handle " handle) (and (fixnump (s/parse-uint handle)) (not (equal handle "0"))))
+    (k/chk! (cat "dumped fields: " dump) (fx> at 0))
+    (expect! st (cat "V1 72 OPTIM_STATE_RESTORE " handle " " (sub dump 0 at) " " (s/repeat "0" 1100) "0 2000 "
+                     (sub dump (fx+ at 8) (len dump))) "OK 72")
+    (k/chk! "the restored state is the dumped one" (equal (answer st "73" (cat "OPTIM_STATE_DUMP " handle)) dump))))
+
+;; One session on two threads.
+(def main () -> i64 (!io !ffi)
+  (let ((st (ffi-create "cpu" 2)))
+    (k/chk! "a CPU session" (not (= st 0)))
+    (check-verbs st)
+    (check-round-trip st)
+    (k/chk! "the session ends" (fx= (ffi-destroy st) 0)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS ffi_rpc_driver")
+  0)

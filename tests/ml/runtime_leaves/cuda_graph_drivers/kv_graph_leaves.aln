@@ -1,0 +1,82 @@
+;;; Oracles for the 17 FP8, KV transfer and CUDA graph exports of rt_w11_fp8_kv_graph_leaves.aln.
+
+(module cuda_graph_drivers.kv_graph_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (export check-gates check-waits check-integers fuzz)
+
+  (extern-c tune-gate "w11_fk_fp8_tune_gate" ((sm i64) (text c-ptr) (n i64)) -> i64)
+  (extern-c err-code "w11_fk_fp8_err_code_id" ((rc i64)) -> i64)
+  (extern-c fp8-free "w11_fk_fp8_free_flags" ((state i64)) -> i64)
+  (extern-c entry-gate "w11_fk_fp8_entry_gate" ((caps i64) (text c-ptr) (n i64)) -> i64)
+  (extern-c bounded-len "w11_fk_kvx_bounded_len" ((text c-ptr) (cap i64)) -> i64)
+  (extern-c nblocks "w11_fk_kvx_nblocks" ((tokens i64) (block i64)) -> i64)
+  (extern-c wait-step "w11_fk_kvx_wait_step"
+    ((pending i64) (now i64) (limit i64) (poll i64) (since i64) (out c-ptr) (ol i64)) -> i64)
+  (extern-c header-ok "w11_fk_kvx_commit_hdr_ok" ((a i64) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c parse-ints "w11_fk_kvx_parse_int_batch"
+    ((text c-ptr) (tl i64) (spans c-ptr) (sl i64) (bounds c-ptr) (bl i64) (n i64) (out c-ptr) (ol i64)) -> i64)
+  (extern-c geom-err "w11_fk_kvx_geom_err_idx" ((rc i64)) -> i64)
+  (extern-c hdr-err "w11_fk_kvx_hdr_err_idx" ((rc i64)) -> i64)
+  (extern-c begin-gate "w11_fk_cg_begin_gate" ((caps i64) (poisoned i64) (capturing i64) (forked i64)) -> i64)
+  (extern-c end-gate "w11_fk_cg_end_gate" ((caps i64) (capturing i64) (forked i64)) -> i64)
+  (extern-c run-gate "w11_fk_cg_run_gate"
+    ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64)) -> i64)
+  (extern-c pin-budget "w11_fk_cg_pin_budget" ((a i64) (b i64)) -> i64)
+  (extern-c ws-fallback "w11_fk_cg_ws_fallback_ok" ((a i64) (need i64) (have i64)) -> i64)
+  (extern-c free-err "w11_fk_cg_free_err_idx" ((kind i64) (rc i64) (flag i64)) -> i64)
+
+  ;; Gates, error names and flags of the FP8 codec and of CUDA graphs.
+  (def check-gates () -> bool !ffi
+    (let ((one (k/bytes-of "1")) (zero (k/bytes-of "0")))
+      (x/want! ((tune-gate 249 one 1) 1) ((tune-gate 249 zero 1) 0) ((entry-gate 63 one 1) 1) ((entry-gate 63 zero 1) 0)
+               ((fxand (err-code 1) 3) 0) ((fxand (err-code 15) 3) 2) ((fxshr (err-code 99) 8) 8) ((fp8-free 17) 6)
+               ((fp8-free 21) 1)))
+    (x/want! ((begin-gate 1 0 0 0) 0) ((begin-gate 0 0 0 0) -1) ((begin-gate 1 1 0 0) -2) ((end-gate 1 1 0) 0)
+             ((end-gate 1 0 0) -1)
+             ((end-gate 1 1 1) -2) ((run-gate 1 1 1 0 0 2 1 1) 0) ((run-gate 1 1 1 0 0 2 1 0) -3)
+             ((pin-budget 10 20) 30)
+             ((pin-budget 2147483640 100) -1) ((ws-fallback 0 256 512) 1) ((ws-fallback 1 256 512) 0)
+             ((ws-fallback 0 512 512) 0)
+             ((free-err 0 -1 0) 0) ((free-err 0 -4 0) 3) ((free-err 1 901 1) 0) ((free-err 1 700 1) 1)))
+
+  ;; Lengths, waits and error indexes of a KV transfer. A wait step keeps when an error was first seen.
+  (def check-waits () -> bool !ffi
+    (let ((since (k/i64s '(-1))) (one (k/i64s '(1))) (text (k/bytes-of "abc-def")))
+      (ffi-write-u8 text 3 0)
+      (x/want! ((bounded-len text 7) 3) ((nblocks 17 16) 2) ((nblocks 0 16) -1)
+               ((wait-step 1 500 5000 5000 -1 since 8) 0) ((k/w since 0) 500)
+               ((wait-step 1 1600 5000 5000 500 since 8) 1)
+               ((wait-step 0 5000 5000 5000 (k/w since 0) since 8) 2) ((wait-step 1 (k/imin) 0 0 1 one 8) 0)
+               ((k/w one 0) 1)
+               ((header-ok 4 1 4 1) 1) ((header-ok 4 1 5 1) 0) ((geom-err -1) 0) ((geom-err -6) 5) ((geom-err -99) 6)
+               ((hdr-err -1) 0) ((hdr-err -5) 4) ((hdr-err -99) 5))))
+
+  ;; Parses the single number text with bounds lo and hi into out, a block of four bytes.
+  (def- parse-one ((text str) (lo int) (hi int) (out int)) -> i64 !ffi
+    (k/scope (parse-ints (k/bytes-of text) (len text) (k/u32s (list 0 (len text))) 8 (k/i64s (list lo hi)) 16 1 out 4)))
+
+  ;; Batches of decimal numbers: all of them or none is stored, a plus sign or an overflow is refused even when the bounds
+  ;; allow it, leading zeros are not, and the output may be the text itself.
+  (def check-integers () -> bool !ffi
+    (let ((text (k/bytes-of "12-345")) (spans (k/u32s '(0 2 2 4))) (bounds (k/i64s '(0 100 -500 0)))
+          (out (k/i32s '(99 99 99)))
+          (one (k/zbuf 4)) (kept (k/i32s '(77 88))) (lo -4000000000) (hi 4000000000))
+      (x/want! ((parse-ints text 6 spans 16 bounds 32 2 out 8) 1) ((k/i32-at out 0) 12) ((k/i32-at out 1) -345)
+               ((k/i32-at out 2) 99)
+               ((parse-one "+0" lo hi one) 0) ((parse-one "+5" lo hi one) 0) ((parse-one "2147483648" lo hi one) 0)
+               ((parse-one "-2147483648" lo hi one) 1) ((k/i32-at one 0) -2147483648)
+               ((parse-one "-2147483649" lo hi one) 0)
+               ((parse-one "0000000000000000000005" lo hi one) 1) ((k/i32-at one 0) 5)
+               ((parse-ints text 6 spans 16 (k/i64s '(0 100 0 10)) 32 2 kept 8) 0) ((k/i32-at kept 0) 77)
+               ((k/i32-at kept 1) 88))
+      (let ((shared (k/zbuf 16)))
+        (k/copy! shared text 6)
+        (x/want! ((parse-ints shared 6 spans 16 bounds 32 2 shared 8) 1) ((k/i32-at shared 0) 12)
+                 ((k/i32-at shared 1) -345)))))
+
+  ;; The budget is a sum, and the difference of a and b survives its decimal text, between two guard words.
+  (def fuzz ((a i64) (b i64)) -> bool !ffi
+    (let* ((text (str (fx- a b))) (out (k/i32s (list 305419896 0 1515870810))))
+      (x/want! ((pin-budget a b) (fx+ a b)) ((parse-one text -100000 100000 (+ out 4)) 1)
+               ((k/same-bytes? out (k/i32s (list 305419896 (fx- a b) 1515870810)) 12) t)))))

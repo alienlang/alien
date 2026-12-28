@@ -1,0 +1,73 @@
+;;; Checks that name themselves, and the float arithmetic of C for the expected values.
+
+(module cuda_graph_drivers.expect
+  (import w18_pure_drivers.driver_kit :as k)
+  (export same! want! hx s64 below-wrap single bits32 wide32 bf16-of fma32 sqrt32 near?
+          seed-star! next-star! star-below word64)
+
+  (extern-c c-fmaf "fmaf" ((a f32) (b f32) (c f32)) -> f32)
+  (extern-c c-sqrtf "sqrtf" ((a f32)) -> f32)
+
+  ;; Counts one check that got equals want, and stops the driver when it does not.
+  (def same! ((what str) (got any) (want any)) -> bool !ffi
+    (if (equal got want) (k/chk! what t) (k/chk! (cat what " gave " (str got) ", want " (str want)) nil)))
+
+  ;; (want! (form value) ...): checks each form against its value, in order. The form is the message.
+  (defmacro want! (row &rest rows)
+    `(progn (same! ,(str (car row)) ,(car row) ,(car (cdr row))) ,(if (null rows) t `(want! ,@rows))))
+
+  ;; The number that up to 15 lowercase hexadecimal digits spell.
+  (def hx ((digits str)) -> i64 (hex-from digits 0 0))
+
+  ;; Adds the digits from i on to acc.
+  (def- hex-from ((digits str) (i i64) (acc i64)) -> i64
+    (if (fx= i (len digits)) acc
+      (let ((c (byte digits i))) (hex-from digits (fx+ i 1) (fx+ (fx* 16 acc) (if (fx< c 58) (fx- c 48) (fx- c 87)))))))
+
+  ;; An unsigned 64-bit word as C's int64_t.
+  (def s64 ((v int)) -> int (if (< v 9223372036854775808) v (- v 18446744073709551616)))
+
+  ;; The unsigned address n below UINT64_MAX, as C's int64_t.
+  (def below-wrap ((n int)) -> int (- -1 n))
+
+  ;; x rounded to a float. A sum, product, quotient or root of floats needs no other rounding.
+  (def single ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; Bits of x as a float.
+  (def bits32 ((x f64)) -> i64 (f64->f32-bits x))
+
+  ;; The float with these hexadecimal bits.
+  (def wide32 ((digits str)) -> f64 (f32-bits->f64 (hx digits)))
+
+  ;; Bits of the float x rounded to BF16, to even.
+  (def bf16-of ((x f64)) -> i64
+    (let ((u (bits32 x))) (fxshr (fxand (fx+ (fx+ u 32767) (fxand (fxshr u 16) 1)) 4294967295) 16)))
+
+  ;; a times b plus c, rounded once.
+  (def fma32 ((a f64) (b f64) (c f64)) -> f64 !ffi (c-fmaf a b c))
+
+  ;; Square root of a float.
+  (def sqrt32 ((a f64)) -> f64 !ffi (c-sqrtf a))
+
+  ;; Seeds the xorshift64* generator, whose state is tally 62.
+  (def seed-star! ((v int)) -> int !ffi (k/tally! 62 (s64 v)))
+
+  ;; Next word of that generator, unsigned.
+  (def next-star! () -> int !ffi
+    (let* ((s (k/tally 62)) (x (if (< s 0) (+ s 18446744073709551616) s)) (a (xor64 x (/ x 4096)))
+           (b (xor64 a (mod (* a 33554432) 18446744073709551616))) (c (xor64 b (/ b 134217728))))
+      (k/tally! 62 (s64 c))
+      (mod (* c 2685821657736338717) 18446744073709551616)))
+
+  ;; The next word modulo n, moved down by off.
+  (def star-below ((n i64) (off i64)) -> int !ffi (- (mod (next-star!) n) off))
+
+  ;; The 64-bit word with these halves.
+  (def word64 ((hi int) (lo int)) -> int (+ (* 4294967296 hi) lo))
+
+  ;; Bitwise exclusive or of unsigned 64-bit words.
+  (def- xor64 ((a int) (b int)) -> int
+    (word64 (fxxor (k/low32 (/ a 4294967296)) (k/low32 (/ b 4294967296))) (fxxor (k/low32 a) (k/low32 b))))
+
+  ;; Whether a and b differ by less than eps.
+  (def near? ((a f64) (b f64) (eps f64)) -> bool (f64< (k/magnitude (f64- a b)) eps)))

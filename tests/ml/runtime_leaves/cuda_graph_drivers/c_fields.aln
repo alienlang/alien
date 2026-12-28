@@ -1,0 +1,77 @@
+;;; Members of C structs and the static variables of the runtime, by name. run_driver.aln reads the offsets and sizes that
+;;; the header of a driver lists from the debug information of the program itself, and writes them to a file of lines
+;;; "NAME OFFSET SIZE". Nothing here knows an offset by heart.
+
+(module cuda_graph_drivers.c_fields
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (export load-facts! const size new item addr elem get put! fields! put-all! global)
+
+  (extern-c c-strstr "strstr" ((text c-ptr) (what c-str)) -> c-ptr)
+  (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+  ;; Keeps the facts of file path for the rest of the scope. Tally 63 holds their address.
+  (def load-facts! ((path str)) -> int (!ffi !fs-ro) (k/tally! 63 (k/cstr (cat "\n" (read-file path)))))
+
+  ;; Number i, 1 or 2, on the line of the fact nm.
+  (def- fact ((nm str) (i i64)) -> i64 !ffi
+    (let ((p (c-strstr (k/tally 63) (cat "\n" nm " "))))
+      (if (= p 0) (error (cat "c_fields: no fact " nm))
+        (let ((v (s/parse-int-strict (nth i (s/split-ws (ffi-read-str (+ p 1) (- (c-strstr (+ p 1) "\n") p 1)))))))
+          (if (fixnump v) v (error (cat "c_fields: the value of " nm " does not fit a fixnum")))))))
+
+  ;; Value of the enumerator nm.
+  (def const ((nm str)) -> i64 !ffi (fact nm 1))
+
+  ;; Bytes of a type or a member.
+  (def size ((nm str)) -> i64 !ffi (fact nm 2))
+
+  ;; A zeroed block of exactly the size of a type.
+  (def new ((type str)) -> int !ffi (k/zbuf (size type)))
+
+  ;; Address of element i of the array of a type at p.
+  (def item ((p int) (type str) (i i64)) -> int !ffi (+ p (fx* i (size type))))
+
+  ;; Address of member nm of the struct at p.
+  (def addr ((p int) (nm str)) -> int !ffi (+ p (fact nm 1)))
+
+  ;; Address of element i of the array member nm of the struct at p. The header of the driver lists it as nm[0].
+  (def elem ((p int) (nm str) (i i64)) -> int !ffi
+    (let ((first (cat nm "[0]"))) (+ (addr p first) (fx* i (size first)))))
+
+  ;; Member nm of the struct at p. Members of 32 bits are signed, all others are not.
+  (def get ((p int) (nm str)) -> int !ffi
+    (let ((at (fact nm 1)))
+      (case (size nm)
+        ((1) (ffi-read-u8 p at))
+        ((2) (ffi-read-u16 p at))
+        ((4) (ffi-read-i32 p at))
+        ((8) (ffi-read-u64 p at))
+        (else (error (cat "c_fields: no number " nm))))))
+
+  ;; Stores the number v in member nm of the struct at p.
+  (def put! ((p int) (nm str) (v any)) -> i64 !ffi
+    (let ((at (fact nm 1)) (n (size nm)))
+      (cond
+        ((f64p v) (if (fx= n 4) (ffi-write-f32 p at v) (ffi-write-f64 p at v)))
+        ((fx= n 1) (ffi-write-u8 p at v))
+        ((fx= n 2) (ffi-write-u16 p at v))
+        ((fx= n 4) (ffi-write-i32 p at v))
+        ((fx= n 8) (k/w! (+ p at) 0 v))
+        (t (error (cat "c_fields: no number " nm))))
+      0))
+
+  ;; (fields! p "Type" ("member" value) ...): stores each value and returns p.
+  (defmacro fields! (p type &rest rows) `(let ((base# ,p)) (put-all! base# ,type ,@rows)))
+
+  ;; The same for a p that is a variable.
+  (defmacro put-all! (p type row &rest rows)
+    `(progn (put! ,p ,(cat type "." (car row)) ,(car (cdr row))) ,(if (null rows) p `(put-all! ,p ,type ,@rows))))
+
+  ;; Address of the static variable nm of the runtime, which the program exports as c_nm.
+  (def global ((nm str)) -> int !ffi
+    (let* ((self (c-dlopen 0 2)) (p (if (= self 0) 0 (c-dlsym self (cat "c_" nm)))))
+      (k/chk! (cat "the program exports c_" nm) (and (not (= p 0)) (fx= (c-dlclose self) 0)))
+      p)))

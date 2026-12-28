@@ -1,0 +1,306 @@
+;;; Transfers of KV blocks between Llama-3 sessions by ext/ml/rt_cuda_kv_xfer.h: which work a group waits for, refused
+;;; verbs with their exact messages, the order of packing and sending, an abort in the pipeline, and replies of a
+;;; receiver.
+
+(module cuda_graph_drivers.kv_transfer_runtime
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_graph_drivers.runtime_calls :as rc)
+  (export check-transfers)
+
+  (extern-c group-work "c_rt_kvx_group_work" ((st c-ptr) (pg c-ptr) (work c-ptr)) -> bool)
+  (extern-c parse-rpc "c_rt_kvx_parse_rpc"
+    ((id i32) (m c-ptr) (args c-ptr) (n i32) (out c-ptr) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c kv-dispatch "c_rt_kvx_try_dispatch"
+    ((st c-ptr) (verb c-str) (words c-ptr) (n i32) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+  (extern-c xfer-body "c_rt_kvx_xfer_body"
+    ((st c-ptr) (pg c-ptr) (m c-ptr) (peer i32) (blocks i32) (wire i32) (per-layer u32) (layered bool) (receive bool)
+     (geom c-ptr) (what c-str)
+     (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c prefill-pipe "c_rt_kvx_prefill_pipe"
+    ((st c-ptr) (m c-ptr) (args c-ptr) (n i32) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c kv-geom "c_rt_kvx_geom" ((m c-ptr) (seq i32) (blocks i32) (wire i32) (out c-ptr) (code c-ptr) (msg c-ptr)
+                                     (mn u64)) -> bool)
+  (extern-c receive "c_rt_kvx_recv_impl"
+    ((st c-ptr) (m c-ptr) (args c-ptr) (pipe bool) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+  (extern-c make-handle "c_rt_make_handle" ((slot i32) (gen u64)) -> u64)
+  (extern-c make-header "kv_as_kvx_make_hdr"
+    ((layers i64) (blocks i64) (tokens i64) (first i64) (wire i64) (heads i64) (dim i64) (out c-ptr) (n i64)) -> i64)
+  (extern-c make-footer "kv_as_kvx_make_ftr" ((first i64) (tokens i64) (flags i64) (out c-ptr) (n i64)) -> i64)
+
+  ;; Tallies 48 to 50 count transfers, launches and aborts. 51 is the digits 1 for a send, 2 for a receive and 3 for a
+  ;; launch, in order. The stream answers "not ready" 52 more times. 53 is the last communicator asked for its error.
+  ;; 54 to 57 are the addresses of 16 buffers that were transferred, of 16 that were packed, of the header and of the
+  ;; footer. 58 fails launches.
+  (def- count! ((i i64)) -> int !ffi (k/tally! i (+ 1 (k/tally i))))
+  (def- log! ((digit i64)) -> int !ffi (k/tally! 51 (+ (* 10 (k/tally 51)) digit)))
+  (def- note! ((table i64) (i int) (v int)) -> i64 !ffi (if (< i 16) (k/w! (+ (k/tally table) (* 8 i)) 0 v) 0))
+  (def- clear-log! () -> int !ffi (k/tally! 48 0) (k/tally! 49 0) (k/tally! 51 0))
+
+  ;; Handles of the transfer stream and of the kernel that copies segments, and device addresses.
+  (def- kv-stream () -> i64 37120)
+  (def- copy-kernel () -> i64 28673)
+  (def- stage () -> i64 1048576)
+  (def- header-at () -> i64 2293760)
+
+  (def- on-group () -> i64 0)
+  (def- on-async-error ((comm int) (out int)) -> i64 !ffi (k/tally! 53 comm) (ffi-write-i32 out 0 0) 0)
+  (def- transfer! ((digit i64) (buf int) (stream int)) -> i64 !ffi
+    (k/hook-chk! "transfer stream" (= stream (kv-stream)))
+    (note! 54 (k/tally 48) buf)
+    (count! 48)
+    (log! digit)
+    0)
+  (def- on-send ((buf int) (_n int) (_dtype int) (_peer int) (_comm int) (stream int)) -> i64 !ffi
+    (transfer! 1 buf stream))
+  (def- on-receive ((buf int) (_n int) (_dtype int) (_peer int) (_comm int) (stream int)) -> i64 !ffi
+    (transfer! 2 buf stream))
+  (def- on-abort-comm ((_comm int)) -> i64 !ffi (count! 50) 0)
+  (def- on-query ((_stream int)) -> i64 !ffi
+    (if (> (k/tally 52) 0) (progn (k/tally! 52 (- (k/tally 52) 1)) (rc/not-ready)) 0))
+  (def- on-event ((_e int)) -> i64 0)
+  (def- on-upload ((to int) (_from int) (n int)) -> i64 !ffi (k/hook-chk! "upload" (and (> to 65535) (> n 0))) 0)
+  (def- on-upload-async ((to int) (_from int) (n int) (stream int)) -> i64 !ffi
+    (k/hook-chk! "asynchronous upload" (and (> to 65535) (> n 0) (= stream (kv-stream))))
+    0)
+
+  ;; The header and the footer behind it come from the peer. All else reads as zeros.
+  (def- on-download ((to int) (from int) (n int)) -> i64 !ffi
+    (cond ((and (= from (header-at)) (= n 32)) (k/copy! to (k/tally 56) 32))
+          ((and (= from (fx+ (header-at) 32)) (= n 16)) (k/copy! to (k/tally 57) 16))
+          (t (ffi-memset to 0 n)))
+    0)
+
+  ;; A launch, which fails on demand whatever the kernel. Otherwise it must be the copy kernel, whose fourth argument
+  ;; is the address of the flat buffer and whose fifth counts segments. args is an array of pointers to the values.
+  (def- on-launch-copy ((f int) (gx int) (gy int) (gz int) (bx int) (by int) (bz int) (shared int) (stream int)
+                        (args int) (extra int)) -> i64 !ffi
+    (if (= (k/tally 58) 1) 1
+      (progn
+        (k/hook-chk! "copy kernel launch"
+          (and (= f (copy-kernel)) (> gy 0) (= gz 1) (> bx 0) (= by 1) (= bz 1) (= shared 0) (= stream (kv-stream))
+               (= extra 0)
+               (= (ffi-read-u32 (ffi-read-u64 args 32) 0) gx)))
+        (note! 55 (k/tally 49) (ffi-read-u64 (ffi-read-u64 args 24) 0))
+        (log! 3)
+        (count! 49)
+        0)))
+
+  ;; The transfer state, a member of it, and group pg.
+  (def- kvx () -> int !ffi (c/global "g_kvx"))
+  (def- group-at ((pg i64)) -> int !ffi (c/item (c/global "g_dist_groups") "RtDistGroup" pg))
+
+  ;; Which stream and event a group has to wait for: none, the stream for a pending or asynchronous transfer, or a
+  ;; tail event.
+  (def- check-work ((st int)) -> int !ffi
+    (let ((state (kvx)) (pg (c/fields! (c/new "RtDistGroup") "RtDistGroup" ("pg_id" 3) ("owner" st)))
+          (work (c/new "RtWork")))
+      (ffi-memset state 0 (c/size "RtKvXferState"))
+      (x/want! ((group-work st pg work) nil))
+      (c/fields! state "RtKvXferState" ("kv_stream" (kv-stream)) ("owner" st) ("pending_pg_mask" 8))
+      (x/want! ((group-work st pg work) t) ((c/get work "RtWork.stream") (kv-stream)) ((c/get work "RtWork.done") 0))
+      (c/fields! state "RtKvXferState" ("pending_pg_mask" 0) ("async_pending" 1) ("async_pg" 3))
+      (ffi-memset work 0 (c/size "RtWork"))
+      (x/want! ((group-work st pg work) t) ((c/get work "RtWork.stream") (kv-stream)) ((c/get work "RtWork.done") 0))
+      (c/put! state "RtKvXferState.async_pending" 0)
+      (k/w! (c/elem state "RtKvXferState.tail" 3) 0 37376)
+      (ffi-memset work 0 (c/size "RtWork"))
+      (x/want! ((group-work st pg work) t) ((c/get work "RtWork.stream") (kv-stream))
+               ((c/get work "RtWork.done") 37376))
+      (k/w! (c/elem state "RtKvXferState.tail" 3) 0 0)
+      (x/want! ((group-work st pg work) nil))
+      pg))
+
+  ;; Result and message of the argument parser for verb id with these words.
+  (def- parsed ((m int) (id i64) (words (list str))) -> (list any) !ffi
+    (k/scope
+      (let ((r (rc/call (lambda ((_reply int) (code int) (msg int)) -> any
+                          (parse-rpc id m (rc/argv words) (len words) (k/buf 20) code msg 256)) 1)))
+        (list (nth 0 r) (nth 3 r)))))
+
+  ;; Each verb has its own message while an asynchronous receive is pending, without one, and for bad arguments.
+  (def- check-messages ((m int)) -> bool !ffi
+    (let ((state (kvx)) (good '("0" "1" "0" "16" "7" "bulk")) (bad '("bad" "1" "0" "16" "7" "bulk"))
+          (four '("0" "1" "0" "16")) (four-bad '("bad" "1" "0" "16")))
+      (c/put! state "RtKvXferState.async_pending" 1)
+      (x/want! ((parsed m 4 good) '(nil "KV transfer cannot send while an async receive is pending"))
+               ((parsed m 5 '("0" "1" "0" "16" "7")) '(nil "KV transfer cannot recv while an async receive is pending"))
+               ((parsed m 6 four) '(nil "an async KV receive is already pending"))
+               ((parsed m 8 good) '(nil "cannot run pipelined prefill while async receive is pending"))
+               ((parsed m 9 four) '(nil "cannot run pipelined recv while async receive is pending")))
+      (c/put! state "RtKvXferState.async_pending" 0)
+      (x/want! ((parsed m 7 '("0" "1")) '(nil "no pending async KV receive to commit"))
+               ((parsed m 4 bad) '(nil "invalid LLAMA3_KV_SEND arguments"))
+               ((parsed m 5 '("bad" "1" "0" "16" "7")) '(nil "invalid LLAMA3_KV_RECV arguments"))
+               ((parsed m 6 four-bad) '(nil "invalid LLAMA3_KV_RECV_ASYNC arguments"))
+               ((parsed m 9 four-bad) '(nil "invalid LLAMA3_KV_RECV_PIPE arguments")))
+      (c/put! state "RtKvXferState.async_pending" 1)
+      (x/want! ((parsed m 7 '("bad" "1")) '(nil "invalid LLAMA3_KV_RECV_COMMIT arguments")))
+      (c/put! state "RtKvXferState.async_pending" 0)
+      (let ((r (parsed m 8 good)))
+        (x/want! ((nth 0 r) nil) ((s/contains (str (nth 1 r)) "LLAMA3_KV_PREFILL_PIPE requires B=1 or spec=R") t)))))
+
+  ;; Status and error code of a verb line, whose third word is the verb.
+  (def- verb ((st int) (line str)) -> (list any) !ffi
+    (k/scope
+      (let* ((words (s/split-ws line))
+             (r (rc/call (lambda ((reply int) (code int) (msg int)) -> any
+                           (kv-dispatch st (nth 2 words) (rc/argv words) (len words) reply 256 code msg 256)) 0)))
+        (list (nth 0 r) (nth 2 r)))))
+
+  ;; Who may use the engine, and when. Closing a session drains the group whose bit is pending, not group 0.
+  (def- check-dispatch ((st int) (other int) (m int)) -> bool !ffi
+    (let ((state (kvx)) (info "1 0 LLAMA3_KV_INFO") (send "1 0 LLAMA3_KV_SEND 0 1 0 16 7"))
+      (c/put! state "RtKvXferState.owner" other)
+      (x/want! ((verb st info) '(-1 "ERR_BUSY")))
+      (c/put! state "RtKvXferState.owner" st)
+      (x/same! "LLAMA3_KV_INFO of the owner" (nth 0 (verb st info)) 1)
+      (c/put! st "RtState.cu.is_capturing" 1)
+      (x/want! ((verb st info) '(-1 "ERR_INVALID_ARG")))
+      (c/put! st "RtState.cu.is_capturing" 0)
+      (x/want! ((verb st send) '(-1 "ERR_INVALID_ARG")))
+      (c/put! st "RtState.llama3_model" m)
+      (x/want! ((verb st send) '(-1 "ERR_INVALID_ARG")))
+      (c/fields! (c/global "g_nccl_p2p") "RtNcclP2pApi"
+        ("cuStreamQuery" (ffi-callback on-query ((stream c-ptr)) -> i32))
+        ("cuEventQuery" (ffi-callback on-event ((e c-ptr)) -> i32))
+        ("ncclCommGetAsyncError" (ffi-callback on-async-error ((comm c-ptr) (out c-ptr)) -> i32)))
+      (c/fields! st "RtState" ("is_cuda" 1) ("cu.loaded" 1)
+        ("cu.cuEventDestroy_v2" (ffi-callback on-event ((e c-ptr)) -> i32)))
+      (c/put! (group-at 0) "RtDistGroup.nccl_comm" 782064)
+      (c/put! (group-at 5) "RtDistGroup.nccl_comm" 782069)
+      (c/put! state "RtKvXferState.pending_pg_mask" 32)
+      (k/tally! 52 65)
+      (k/tally! 53 0)
+      (x/same! "LLAMA3_CLOSE goes on" (nth 0 (verb st "1 0 LLAMA3_CLOSE")) 0)
+      (x/want! ((c/get state "RtKvXferState.pending_pg_mask") 0) ((k/tally 53) 782069))
+      (c/put! (group-at 0) "RtDistGroup.nccl_comm" 0)
+      (c/put! (group-at 5) "RtDistGroup.nccl_comm" 0)
+      t))
+
+  ;; Moves six layers one by one, and checks the order of events and the four pipeline slots that the layers take in
+  ;; turn. The packing kernel and NCCL must get the same buffer.
+  (def- check-layers ((st int) (pg int) (m int) (receiving bool) (order int)) -> bool !ffi
+    (let ((geom (c/fields! (c/new "RtKvxGeomOut") "RtKvxGeomOut" ("layer_total_bytes" 4096) ("payload_bytes" 24576)
+                  ("pipe_bytes" 16384))))
+      (clear-log!)
+      (x/same! "layer by layer transfer"
+        (rc/call (lambda ((_reply int) (code int) (msg int)) -> any
+                   (xfer-body st pg m 1 1 (c/const "L3T_KV_BF16") 2 t receiving geom (if receiving "recv" "send") code
+                              msg 256)) 0) '(t "" ""))
+      (x/want! ((k/tally 48) 6) ((k/tally 49) 6) ((k/tally 51) order))
+      (k/times (i 0 6)
+        (x/same! (cat "slot of layer " (str i)) (ffi-read-u64 (k/tally 54) (fx* 8 i))
+                 (fx+ (stage) (fx* 4096 (fxmod i 4))))
+        (x/same! (cat "packed slot of layer " (str i)) (ffi-read-u64 (k/tally 55) (fx* 8 i))
+                 (fx+ (stage) (fx* 4096 (fxmod i 4)))))))
+
+  ;; A sender packs before it sends, and a receiver unpacks after it received.
+  (def- check-order ((st int) (pg int) (m int)) -> bool !ffi
+    (let ((start (ffi-callback on-group () -> i32)))
+      (c/fields! (c/global "g_nccl_p2p") "RtNcclP2pApi" ("ncclGroupStart" start) ("ncclGroupEnd" start) ("p2p_ok" 1)
+        ("ncclSend" (ffi-callback on-send ((buf c-ptr) (n u64) (dtype i32) (peer i32) (comm c-ptr) (stream c-ptr)) ->
+                                  i32))
+        ("ncclRecv" (ffi-callback on-receive ((buf c-ptr) (n u64) (dtype i32) (peer i32) (comm c-ptr) (stream c-ptr)) ->
+                                  i32)))
+      (c/put! st "RtState.cu.cuLaunchKernel"
+        (ffi-callback on-launch-copy ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32)
+                                      (stream c-ptr) (args c-ptr)
+                                      (extra c-ptr)) -> i32))
+      (c/fields! m "RtLlama3Model" ("shape.layers" 6) ("world" 4) ("shape.kv" 8) ("shape.dh" 128)
+        ("kv_dtype" (c/const "L3T_KV_BF16")))
+      (c/fields! (kvx) "RtKvXferState" ("stage_buf" (stage)) ("dev_ptrs" 2097152) ("dev_offs" 2162688)
+        ("dev_lens" 2228224) ("pending_pg_mask" 0)
+        ("fn_copy_segs" (copy-kernel)))
+      (check-layers st pg m nil 313131313131)
+      (check-layers st pg m t 232323232323)))
+
+  ;; A model of two layers on one rank with 16 blocks of cache, and its logits in slot 1.
+  (def- small-model! ((st int) (m int)) -> int !ffi
+    (c/fields! m "RtLlama3Model" ("pg_id" 0) ("world" 1) ("rank" 0) ("batch" 1) ("spec" 0) ("blocks" 16)
+      ("capacity" 256) ("shape.layers" 2)
+      ("shape.kv" 2) ("shape.dh" 64) ("shape.dim" 128) ("shape.vocab" 1024) ("tokens.dev_ptr" 7340032)
+      ("logits_handle" (make-handle 1 1)))
+    (k/times (i 0 2)
+      (c/fields! (c/elem m "RtLlama3Model.layer" i) "RtLlama3Layer" ("keys.nbytes" 1048576) ("values.nbytes" 1048576)
+        ("keys.dev_ptr" (fx+ 4194304 (fx* 65536 i))) ("values.dev_ptr" (fx+ 5242880 (fx* 65536 i)))))
+    (c/fields! (c/elem st "RtState.slots" 1) "RtSlot" ("in_use" 1) ("gen" 1) ("is_cuda" 1) ("dev_ptr" 6291456)))
+
+  ;; Prefill in a pipeline whose kernel launch fails: the group of the peer is aborted, once.
+  (def- check-pipe-abort ((st int) (m int)) -> bool !ffi
+    (let ((abort (ffi-callback on-abort-comm ((comm c-ptr)) -> i32)))
+      (k/times (pg 0 2)
+        (ffi-memset (group-at pg) 0 (c/size "RtDistGroup"))
+        (c/fields! (group-at pg) "RtDistGroup" ("active" 1) ("pg_id" pg) ("is_nccl" 1) ("world_size" (fx+ pg 1))
+          ("nccl_comm" (fx+ 40961 pg))))
+      (c/put! (c/global "g_nccl") "RtNcclApi.ncclCommAbort" abort)
+      (c/put! (c/global "g_nccl_p2p") "RtNcclP2pApi.ncclCommAbort" abort)
+      (c/fields! st "RtState" ("is_cuda" 1) ("cu.ctx" 49153)
+        ("cu.cuMemcpyHtoD_v2" (ffi-callback on-upload ((to u64) (from c-ptr) (n u64)) -> i32))
+        ("cu.cuMemcpyHtoDAsync_v2" (ffi-callback on-upload-async ((to u64) (from c-ptr) (n u64) (stream c-ptr)) ->
+                                                 i32)))
+      (c/fields! (kvx) "RtKvXferState" ("ready" 1) ("ctx" 49153) ("owner" st) ("stage_cap" 1048576)
+        ("dev_hdr" (header-at)) ("pending_pg_mask" 0))
+      (small-model! st m)
+      (k/tally! 50 0)
+      (k/tally! 58 1)
+      (x/same! "prefill with a failing kernel"
+        (nth 0 (rc/call (lambda ((reply int) (code int) (msg int)) -> any
+                          (prefill-pipe st m (rc/argv '("1" "1" "0" "0" "1" "42")) 6 reply 256 code msg 256)) 0)) nil)
+      (k/tally! 58 0)
+      (x/want! ((c/get (group-at 1) "RtDistGroup.aborted") 1) ((k/tally 50) 1))))
+
+  ;; Receives with these words. Gives the result, the five numbers of the reply and the error code and message.
+  (def- received ((st int) (m int) (words (list str)) (pipe bool)) -> (list any) !ffi
+    (k/scope (rc/call (lambda ((reply int) (code int) (msg int)) -> any
+                        (receive st m (rc/argv words) pipe reply 256 code msg 256)) 1)))
+
+  ;; Checks a reply "MICROSECONDS BYTES TOKENS FIRST WIRE", and that the model starts with the first token.
+  (def- check-reply ((m int) (r (list any)) (bytes int) (first i64)) -> bool !ffi
+    (let ((fields (s/split-ws (str (nth 1 r)))))
+      (x/want! ((nth 0 r) t) ((len fields) 5) ((fixnump (s/parse-uint (nth 0 fields))) t) ((nth 1 fields) (str bytes))
+               ((nth 2 fields) "16")
+               ((nth 3 fields) (str first)) ((nth 4 fields) "0")
+               ((k/i32-at (c/elem m "RtLlama3Model.input_tokens" 0) 0) first))))
+
+  ;; A pipelined receiver takes the first token from the footer and counts its bytes. A plain one takes it from the
+  ;; header. A footer with a token outside the vocabulary is refused.
+  (def- check-replies ((st int) (m int)) -> bool !ffi
+    (let* ((state (kvx)) (header (k/tally 56)) (footer (k/tally 57)) (bf16 (c/const "L3T_KV_BF16"))
+           (geom (k/buf (c/size "RtKvxGeomOut")))
+           (hs (c/size "RtKvXferHdr")) (fs (c/size "RtKvXferFtr")))
+      (c/fields! (group-at 1) "RtDistGroup" ("aborted" 0) ("nccl_comm" 40962))
+      (c/fields! st "RtState" ("poisoned" 0)
+        ("cu.cuMemcpyDtoH_v2" (ffi-callback on-download ((to c-ptr) (from u64) (n u64)) -> i32)))
+      (c/fields! state "RtKvXferState" ("total_bytes" 0) ("xfer_count" 0) ("pending_pg_mask" 0) ("async_pending" 0))
+      (x/want! ((make-header 2 1 16 0 bf16 2 64 header hs) 0) ((make-footer 777 16 0 footer fs) 0)
+               ((rc/call (lambda ((_reply int) (code int) (msg int)) -> any (kv-geom m 0 1 bf16 geom code msg 256)) 0)
+                '(t "" "")))
+      (let ((payload (c/get geom "RtKvxGeomOut.payload_bytes")) (pipe-words '("1" "1" "0" "1")))
+        (check-reply m (received st m pipe-words t) (+ payload hs fs) 777)
+        (x/want! ((c/get state "RtKvXferState.total_bytes") (+ payload hs fs))
+                 ((make-header 2 1 16 123 bf16 2 64 header hs) 0))
+        (check-reply m (received st m '("1" "1" "0" "1" "bulk") nil) (+ payload hs) 123)
+        (c/put! footer "RtKvXferFtr.first_tok" 1024)
+        (let ((r (received st m pipe-words t)))
+          (x/want! ((nth 0 r) nil) ((nth 2 r) "ERR_INVALID_ARG") ((s/contains (str (nth 3 r)) "footer invalid") t))))
+      (ffi-memset state 0 (c/size "RtKvXferState"))
+      (k/times (pg 0 2) (ffi-memset (group-at pg) 0 (c/size "RtDistGroup")))
+      t))
+
+  ;; All of it on a session of its own, next to another one, with one model.
+  (def check-transfers () -> bool !ffi
+    (let* ((st (c/new "RtState")) (other (c/new "RtState"))
+           (m (c/fields! (c/new "RtLlama3Model") "RtLlama3Model" ("batch" 4) ("capacity" 2048) ("shape.vocab" 128256)))
+           (pg (check-work st)))
+      (k/tally! 54 (k/zbuf 128))
+      (k/tally! 55 (k/zbuf 128))
+      (k/tally! 56 (c/new "RtKvXferHdr"))
+      (k/tally! 57 (c/new "RtKvXferFtr"))
+      (check-messages m)
+      (check-dispatch st other m)
+      (check-order st pg m)
+      (check-pipe-abort st m)
+      (check-replies st m))))

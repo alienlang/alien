@@ -1,0 +1,146 @@
+;;; Bitwise oracles for the CPU Adam, row-wise Adagrad and Shampoo block leaves of rt_w10d_cuda_shampoo_cg_leaves_a.aln.
+;;; Buffers and their lengths go in pairs, as in C. The expected bits come from C's own fmaf and sqrtf.
+
+(module cuda_graph_drivers.cpu_shampoo_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (export adam check-steps check-half-floats fuzz)
+
+  (extern-c c-adam "w10d_sh_cpu_adam_step"
+    ((w c-ptr) (wl i64) (shadow c-ptr) (sl i64) (g c-ptr) (gl i64) (m c-ptr) (ml i64) (v c-ptr) (vl i64) (vmax c-ptr)
+     (vml i64)
+     (args c-ptr) (al i64) (mode i64)) -> i64)
+  (extern-c adagrad "w10d_sh_cpu_rowwise_adagrad"
+    ((w c-ptr) (wl i64) (acc c-ptr) (al i64) (ids c-ptr) (il i64) (g c-ptr) (gl i64) (req c-ptr) (rl i64)) -> i64)
+  (extern-c block "w10d_sh_cpu_block"
+    ((out c-ptr) (ol i64) (a c-ptr) (al i64) (state c-ptr) (sl i64) (scratch c-ptr) (scl i64) (blk c-ptr) (bl i64)
+     (args c-ptr) (argl i64) (cfg i64) (limit i64)) -> i64)
+
+  ;; Adam step. The moments m and v claim as many bytes as the weights. mode packs count, dtype and flags.
+  (def adam ((w int) (wl i64) (shadow int) (sl i64) (g int) (gl i64) (m int) (v int) (vmax int) (vml i64) (args int)
+             (al i64) (mode int))
+      -> i64 !ffi
+    (c-adam w wl shadow sl g gl m wl v wl vmax vml args al mode))
+
+  ;; Float i of p, and its bits.
+  (def- f ((p int) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* 4 i)))
+
+  ;; A block with a request: rows, columns, count, weight and gradient dtype, and the bits of lr, eps and weight decay.
+  (def- request ((rows i64) (cols i64) (wt i64) (gt i64) (lr f64) (eps f64) (wd f64)) -> int !ffi
+    (k/u32s (list rows cols 1 wt gt (x/bits32 lr) (x/bits32 eps) (x/bits32 wd))))
+
+  ;; Mode bit 41: keep the running maximum of v (AMSGrad). Bit 40 asks for a BF16 shadow.
+  (def- amsgrad () -> i64 2199023255552)
+
+  ;; Sums whose rounding error is on either side: the first moment must be one fused operation.
+  (def- check-fused ((c2 f64) (g0 f64) (m0 f64)) -> bool !ffi
+    (let ((w (k/f32s '(1.0 2.0 3.0 4.0))) (args (k/f32s (list 1.0 0.0 c2 1.0 1.0 1.0 0.0 1.0 0.0 1.0 1.0 1.0)))
+          (g (k/f32s (list g0 1.0 1.0 1.0))) (m (k/f32s (list m0 0.0 0.0 0.0))) (v (k/zbuf 16)))
+      (x/want! ((adam w 16 0 0 g 16 m v 0 0 args 48 1) 0) ((k/w32 m 0) (x/bits32 (x/fma32 c2 g0 m0)))
+               ((adam 0 16 0 0 g 16 m v 0 0 args 48 1) -1)
+               ((adam w 16 (k/zbuf 2) 2 g 16 m v 0 0 args 48 1099511627780) -1))))
+
+  ;; Signed zeros: a first moment of -0.0 stays, a second one below zero becomes -0.0 with AMSGrad, and weights turn +0.0.
+  (def- check-signed-zeros () -> bool !ffi
+    (let ((w (k/f32s '(-0.0))) (m (k/f32s '(-0.0)))
+          (args (k/f32s '(0.0 0.999 1.0 0.001 1.0 0.001 1e-3 1e-8 0.0 1.0 0.0 0.0))))
+      (x/want! ((adam w 4 0 0 (k/f32s '(-0.0)) 4 m (k/zbuf 4) 0 0 args 48 1) 0) ((k/w32 m 0) 2147483648)
+               ((k/w32 w 0) 0)))
+    (let ((g (k/u32s (list (x/hx "1a3504f3")))) (v (k/u32s '(2147483653))) (vmax (k/zbuf 4))
+          (args (k/f32s '(0.9 0.2 0.1 0.8 0.1 0.8 1e-3 1e-8 1e-5 1.0 0.1 0.01))))
+      (x/want! ((adam (k/f32s '(1.0)) 4 0 0 g 4 (k/zbuf 4) v vmax 4 args 48 (fx+ 1 (amsgrad))) 0)
+               ((k/w32 v 0) 2147483648)
+               ((k/w32 vmax 0) 2147483648))))
+
+  ;; Inverse fourth root of 81, the root of a diagonal 2 by 2 matrix whose bits are pinned, and refused requests.
+  (def- check-roots () -> bool !ffi
+    (let ((one (k/zbuf 4)) (two (k/zbuf 16)) (a (k/f32s '(81.0))) (g (k/f32s '(1.0 1.0 1.0 1.0))) (args (k/zbuf 48))
+          (s56 (k/zbuf 56))
+          (blk (k/i64s (list 64 512 (fx+ 8 (fxshl 16 32)))))
+          (diagonal (k/u32s (list (x/hx "403a18e3") 0 0 (x/hx "4014b7b7")))))
+      (x/want! ((block one 4 a 4 0 0 s56 56 0 0 0 0 17039361 256) 0)
+               ((k/w32 one 0) (x/bits32 (x/single (f64/ 1.0 3.0))))
+               ((block 0 4 a 4 0 0 s56 56 0 0 0 0 262145 256) -1)
+               ((block 0 16 g 16 s56 56 s56 56 blk 24 args 48 274877906948 0) -1)
+               ((block two 16 diagonal 16 0 0 (k/zbuf 224) 224 0 0 0 0 1073872898 256) 0)
+               ((k/w32 two 0) (x/hx "3f16209e")))))
+
+  ;; Two gradients with decay in one row: the accumulator, and both weights.
+  (def- decayed ((g f64) (w f64)) -> f64 !ffi (x/fma32 0.01 w g))
+  (def- mean-square ((a f64) (b f64)) -> f64 (x/single (f64/ (f64+ (f64* a a) (f64* b b)) 2.0)))
+  (def- rate ((lr f64) (acc f64) (eps f64)) -> f64 !ffi
+    (x/single (f64/ (f64- 0.0 (x/single lr)) (x/single (f64+ (x/sqrt32 acc) (x/single eps))))))
+
+  ;; Row-wise Adagrad on floats and on BF16. Only the row with an id may change.
+  (def- check-rows () -> bool !ffi
+    (let* ((d0 (decayed 0.5 1.0)) (d1 (decayed -0.5 2.0)) (acc (mean-square d0 d1)) (r (rate 0.1 acc 0.25))
+           (w0 (x/fma32 r d0 1.0)) (w1 (x/fma32 r d1 2.0)) (ids (k/u32s '(0))) (g (k/f32s '(0.5 -0.5)))
+           (w (k/f32s '(1.0 2.0 3.0 4.0))) (a (k/zbuf 8)) (req (request 2 2 0 0 0.1 0.25 0.01)))
+      (x/want! ((adagrad w 16 a 8 ids 4 g 8 req 32) 0) ((k/w32 a 0) (x/bits32 acc)) ((f a 1) 0.0)
+               ((k/w32 w 0) (x/bits32 w0)) ((k/w32 w 1) (x/bits32 w1))
+               ((adagrad 0 16 a 8 ids 4 g 8 req 32) -1) ((adagrad w -1 a 8 ids 4 g 8 req 32) -1)
+               ((adagrad w 8 a 8 ids 4 g 8 req 32) -1))
+      (let ((bw (k/u32s '(1073758080 1082146880))) (ba (k/zbuf 8)) (bg (k/u32s '(3204464384))))
+        (x/want! ((adagrad bw 8 ba 8 ids 4 bg 4 (request 2 2 1 1 0.1 0.25 0.01) 32) 0) ((k/w32 ba 0) (x/bits32 acc))
+                 ((f ba 1) 0.0)
+                 ((ffi-read-u16 bw 0) (x/bf16-of w0)) ((ffi-read-u16 bw 2) (x/bf16-of w1)) ((ffi-read-u16 bw 4) 16448)
+                 ((ffi-read-u16 bw 6) 16512)))))
+
+  ;; The CPU steps in the order that they have in a training step.
+  (def check-steps () -> bool !ffi
+    (k/scope
+      (check-fused (f64/ 1025.0 16777216.0) (f64/ 1047553.0 1073741824.0) 1.0)
+      (check-fused (f64/ (f64+ 1.0 (f64/ 1.0 32768.0)) 16777216.0) (f64- 1.0 (f64/ 1.0 32768.0))
+                   (f64+ 1.0 (f64/ 1.0 8388608.0)))
+      (check-rows)
+      (check-roots)
+      (check-signed-zeros)))
+
+  ;; Value of the IEEE half-precision number h.
+  (def- half ((h i64)) -> f64
+    (let* ((e (fxand (fxshr h 10) 31)) (m (fxand h 1023))
+           (v (if (fx= e 0) (f64/ (f64 m) 16777216.0) (f64/ (f64* (f64 (fx+ 1024 m)) (f64 (fxshl 1 e))) 33554432.0))))
+      (if (fx>= h 32768) (f64- 0.0 v) v)))
+
+  ;; A block of 16-bit words.
+  (def- u16s ((vs (list i64))) -> int !ffi
+    (let ((p (k/buf (fx* 2 (len vs))))) (k/times (i 0 (len vs)) (ffi-write-u16 p (fx* 2 i) (nth i vs))) p))
+
+  ;; Sum of the squares of the halves hs.
+  (def- squares ((hs (list i64)) (acc f64)) -> f64
+    (if (null hs) acc (squares (cdr hs) (f64+ acc (f64* (half (car hs)) (half (car hs)))))))
+
+  ;; Subnormal half-precision gradients on half and on float weights: both decode them exactly, and half weights round.
+  (def check-half-floats () -> bool !ffi
+    (k/scope
+      (let* ((gs '(1 32769 256 1023 33280 0 15360 32768)) (g (u16s gs)) (ids (k/u32s '(0)))
+             (w (u16s '(1 2 512 1023 32769 33791 1024 0))) (wide (k/zbuf 32)) (a (k/zbuf 4)) (wide-a (k/zbuf 4))
+             (acc (x/single (f64/ (squares gs 0.0) 8.0))) (r (rate 0.5 acc 1e-6)))
+        (x/want! ((adagrad w 16 a 4 ids 4 g 16 (request 1 8 2 2 0.5 1e-6 0.0) 32) 0) ((k/w32 a 0) (x/bits32 acc))
+                 ((ffi-read-u16 w 0) 32768) ((ffi-read-u16 w 2) 3)
+                 ((adagrad wide 32 wide-a 4 ids 4 g 16 (request 1 8 0 2 0.5 1e-6 0.0) 32) 0)
+                 ((k/w32 wide-a 0) (x/bits32 acc))
+                 ((k/w32 wide 0) (x/bits32 (x/fma32 r (half 1) 0.0)))
+                 ((k/w32 wide 3) (x/bits32 (x/fma32 r (half 1023) 0.0)))))))
+
+  ;; 128 rounds of random modes and lengths. The four work buffers have 128 bytes and are never too short, but the
+  ;; arguments, the request and the block have their real size whatever length they claim. No call may trap or read
+  ;; behind them.
+  (def fuzz () -> bool !ffi
+    (k/scope
+      (let ((a (k/zbuf 128)) (b (k/zbuf 128)) (c (k/zbuf 128)) (d (k/zbuf 128)) (req (request 2 2 0 0 0.1 0.25 0.01))
+            (args (k/f32s '(1.0 0.0 6e-8 1.0 1.0 1.0 0.0 1.0 0.0 1.0 1.0 1.0)))
+            (blk (k/i64s (list 64 512 (fx+ 8 (fxshl 16 32))))))
+        (k/times (i 0 128)
+          (let ((n (star-length)) (m (star-length)))
+            (adam (if (fx= (fxand i 1) 1) a 0) n b m c n d a 0 0 args m (some-of (x/next-star!) 1023 7))
+            (adagrad a n b m c m d m req n)
+            (block a n b m 0 0 c n 0 0 0 0 (x/star-below 2097152 0) 256)
+            (block a n b m c n d m blk n args m (x/s64 (x/next-star!)) (x/star-below 80 4)))))))
+
+  ;; A length from -8 to 127.
+  (def- star-length () -> i64 !ffi (k/signed32 (x/star-below 136 8)))
+
+  ;; Bits 32 to 41 and 0 to 2 of a random word: dtype, flags and count.
+  (def- some-of ((v int) (hi i64) (lo i64)) -> int
+    (x/word64 (fxand (k/low32 (/ v 4294967296)) hi) (fxand (k/low32 v) lo))))

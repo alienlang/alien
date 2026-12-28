@@ -1,0 +1,264 @@
+;;; Traces what the GPU paths of ext/ml/rt_cuda_shampoo.h ask of CUDA and cuBLASLt: every kernel with its grid and
+;;; arguments, every matrix product and every read, in order. A trace is a list of rows such as (norm GRID ARGUMENT
+;;; ...). The expected rows come from an independent layout of the block states.
+
+(module cuda_graph_drivers.shampoo_launches
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (export check-launches v3-options shampoo-options state-init step-count destroy)
+
+  (extern-c c-pow "pow" ((a f64) (b f64)) -> f64)
+  (extern-c gpu-adam "c_rt_cuda_adam_clippy_v3_step"
+    ((cu c-ptr) (w u64) (shadow u64) (g u64) (m u64) (v u64) (vmax u64) (n u32) (dtype i32) (options c-ptr)) -> i32)
+  (extern-c norm-sq "c_rt_cuda_grad_norm_sq" ((cu c-ptr) (out u64) (g u64) (n u32) (dtype i32)) -> i32)
+  (extern-c c-init "c_rt_shampoo_state_init"
+    ((out c-ptr) (cu c-ptr) (rows u32) (cols u32) (block u32) (rank u32) (world u32)) -> i32)
+  (extern-c c-destroy "c_rt_shampoo_state_destroy" ((s c-ptr)) -> void)
+  (extern-c gpu-step "c_rt_cuda_shampoo_step" ((s c-ptr) (w u64) (g u64) (options c-ptr)) -> i32)
+  (extern-c block-layout "c_rt_shampoo_block_layout" ((nr u32) (nc u32) (offsets c-ptr)) -> void)
+  (extern-c lt-close "c_rt_shampoo_lt_close" ((cu c-ptr)) -> void)
+
+  ;; Tally 20 has the address of the trace: rows of 16 words, namely kind, number of values and the values. Tally 21
+  ;; counts them. Tally 22 is the next device address, 23 counts frees, 24 reads of one double, 25 matrix operations.
+  ;; Tally 26 has the address of the transpose settings, two 32-bit words for each operation.
+  (def- rows-max () -> i64 128)
+
+  ;; Adds a row to the trace.
+  (def- row! ((kind i64) (values (list int))) -> i64 !ffi
+    (let* ((i (k/signed32 (k/tally 21))) (p (+ (k/tally 20) (fx* 128 i))))
+      (k/hook-chk! "room in the trace" (fx< i (rows-max)))
+      (k/w! p 0 kind)
+      (k/w! p 1 (len values))
+      (k/times (j 0 (len values)) (k/w! p (fx+ 2 j) (nth j values)))
+      (k/tally! 21 (fx+ i 1))
+      0))
+
+  ;; Kind of a row for a kernel, by its number in the runtime. Products and reads have numbers of their own.
+  (def- kind-name ((kind i64)) -> sym !ffi
+    (cond
+      ((fx= kind 100) 'product)
+      ((fx= kind 101) 'read)
+      ((fx= kind (c/const "RT_SH_NORM")) 'norm)
+      ((fx= kind (c/const "RT_SH_MATRIX")) 'matrix)
+      ((fx= kind (c/const "RT_SH_GRAFT")) 'graft)
+      ((fx= kind (c/const "RT_SH_TILE")) 'tile)
+      ((fx= kind (c/const "RT_SH_ADAM_TW_MAX")) 'tw-max)
+      ((fx= kind (c/const "RT_SH_ADAM_TW_REDUCE")) 'tw-reduce)
+      ((fx= kind (c/const "RT_SH_ADAM_TW_APPLY")) 'tw-apply)
+      (t 'unexpected)))
+
+  ;; Types of a kernel's arguments: q for 64 bits, d for 32 bits and p for the Adam constants.
+  (def- argument-types ((kind sym)) -> str
+    (case kind
+      ((norm) "qqdddd") ((matrix) "qqddqq") ((graft) "qqqqdp") ((tile) "qqdddddd") ((tw-max) "qqqqqqddp")
+      ((tw-reduce) "qqd")
+      ((tw-apply) "qqqqqqqddp") (else "")))
+
+  ;; Bits of two floats in one word.
+  (def- two-floats ((lo i64) (hi i64)) -> int (x/word64 hi lo))
+
+  ;; Value of the argument of type c whose address is p.
+  (def- argument ((p int) (c str)) -> int !ffi
+    (cond
+      ((equal c "q") (ffi-read-u64 p 0))
+      ((equal c "d") (ffi-read-u32 p 0))
+      (t (two-floats (ffi-read-u32 (c/addr p "rt_shampoo_adam_args.lr") 0)
+                     (ffi-read-u32 (c/addr p "rt_shampoo_adam_args.c2") 0)))))
+
+  ;; cuLaunchKernel. args is an array of pointers to the values. Handles are 100 plus the number of the kernel.
+  (def- on-launch ((f int) (gx int) (gy int) (gz int) (bx int) (by int) (bz int) (shared int) (stream int) (args int)
+                   (extra int)) -> i64 !ffi
+    (let ((types (argument-types (kind-name (k/signed32 (- f 100))))))
+      (k/hook-chk! (cat "launch of handle " (str f))
+        (and (not (equal types "")) (= gy 1) (= gz 1) (= bx 256) (= by 1) (= bz 1) (= shared 0) (= stream 119)
+             (= extra 0)))
+      (row! (k/signed32 (- f 100))
+            (cons gx (k/listing (lambda ((i i64)) -> any
+                                  (argument (ffi-read-u64 args (fx* 8 i)) (sub types i (fx+ i 1)))) (len types))))))
+
+  ;; Device memory: each block has 16 MB of addresses for itself. Freeing takes the address of a block.
+  (def- on-alloc ((out int) (_n int)) -> i64 !ffi (k/w! out 0 (k/tally 22)) (k/tally! 22 (+ (k/tally 22) 16777216)) 0)
+  (def- on-free ((d int)) -> i64 !ffi
+    (k/hook-chk! "freed address" (and (= (mod d 16777216) 0) (> d 0) (< d (k/tally 22))))
+    (k/tally! 23 (+ 1 (k/tally 23)))
+    0)
+  (def- on-clear ((_d int) (v int) (_n int) (stream int)) -> i64 !ffi
+    (k/hook-chk! "clear with zeros" (and (fx= (k/low8 v) 0) (= stream 119))) 0)
+  (def- on-sync ((stream int)) -> i64 !ffi (k/hook-chk! "synchronized stream" (= stream 119)) 0)
+
+  ;; Two norms read 4 and 9. One double reads 16, which is a norm, and next time 0, which is a residual.
+  (def- on-read ((to int) (from int) (n int)) -> i64 !ffi
+    (row! 101 (list 0 from n))
+    (k/hook-chk! "doubles to read" (or (= n 8) (= n 16)))
+    (if (= n 16) (k/copy! to (k/f64s '(4.0 9.0)) 16)
+      (progn (k/f64! to 0 (if (= (mod (k/tally 24) 2) 0) 16.0 0.0)) (k/tally! 24 (+ 1 (k/tally 24)))))
+    0)
+
+  ;; cuBLASLt. An operation is its number, and keeps both transpose settings.
+  (def- on-op ((out int) (_compute int) (_scale int)) -> i64 !ffi
+    (let ((id (k/tally! 25 (+ 1 (k/tally 25)))))
+      (k/hook-chk! "room for operations" (< id 64))
+      (k/w! (+ (k/tally 26) (* 8 id)) 0 0)
+      (k/w! out 0 id)
+      0))
+  (def- on-op-set ((op int) (field int) (value int) (n int)) -> i64 !ffi
+    (k/hook-chk! "operation handle" (and (> op 0) (not (> op (k/tally 25))) (= n 4)))
+    (let ((second (cond ((= field (c/const "RT_SH_LT_TRANSA")) 0) ((= field (c/const "RT_SH_LT_TRANSB")) 4) (t -1))))
+      (if (fx< second 0) nil (ffi-write-i32 (+ (k/tally 26) (* 8 op) second) 0 (ffi-read-i32 value 0)))
+      0))
+  (def- on-layout ((out int) (_type int) (_rows int) (_cols int) (_ld int)) -> i64 !ffi (k/w! out 0 1) 0)
+  (def- on-destroy ((_h int)) -> i64 !ffi 0)
+  ;; A product row has both inputs, the output, and how many inputs are transposed, then bit 4 for the first and 8 for
+  ;; the second.
+  (def- on-product ((h int) (op int) (_alpha int) (a int) (_la int) (b int) (_lb int) (_beta int) (c int) (_lc int)
+                    (d int) (_ld int)
+                    (algo int) (_work int) (_bytes int) (stream int)) -> i64 !ffi
+    (k/hook-chk! "product in place" (and (= h 1) (= c d) (= algo 0) (= stream 119) (> op 0)))
+    (let* ((s (+ (k/tally 26) (* 8 op))) (ta (ffi-read-i32 s 0)) (tb (ffi-read-i32 s 4)) (yes (c/const "CUBLAS_OP_T")))
+      (row! 100 (list 0 b a c (fx+ (fx+ (if (fx= ta yes) 1 0) (if (fx= tb yes) 1 0))
+                                   (fx+ (fx* 16 (fxand ta 3)) (fx* 256 (fxand tb 3))))))))
+
+  ;; A context whose functions are the ones above.
+  (def- fake-context () -> int !ffi
+    (k/tally! 20 (k/zbuf (fx* 128 (rows-max))))
+    (k/tally! 22 16777216)
+    (k/tally! 26 (k/zbuf 512))
+    (let ((cu (c/new "rt_cuda_shampoo_t")))
+      (k/times (i 0 (c/const "RT_SH_NKERNELS")) (k/w! (c/elem cu "rt_cuda_shampoo_t.fn" i) 0 (fx+ 100 i)))
+      (c/fields! cu "rt_cuda_shampoo_t" ("reduce" 1048576) ("stream" 119) ("lt.handle" 1)
+        ("cuLaunchKernel" (ffi-callback on-launch
+                                        ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (shared u32)
+                                         (stream c-ptr)
+                                                   (args c-ptr) (extra c-ptr)) -> i32))
+        ("cuMemAlloc_v2" (ffi-callback on-alloc ((out c-ptr) (n u64)) -> i32))
+        ("cuMemFree_v2" (ffi-callback on-free ((d u64)) -> i32))
+        ("cuMemsetD8Async" (ffi-callback on-clear ((d u64) (v u32) (n u64) (stream c-ptr)) -> i32))
+        ("cuStreamSynchronize" (ffi-callback on-sync ((stream c-ptr)) -> i32))
+        ("cuMemcpyDtoH_v2" (ffi-callback on-read ((to c-ptr) (from u64) (n u64)) -> i32))
+        ("lt.destroy" (ffi-callback on-destroy ((h c-ptr)) -> i32))
+        ("lt.op_create" (ffi-callback on-op ((out c-ptr) (compute i32) (scale i32)) -> i32))
+        ("lt.op_destroy" (ffi-callback on-destroy ((h c-ptr)) -> i32))
+        ("lt.op_set" (ffi-callback on-op-set ((op c-ptr) (field i32) (value c-ptr) (n u64)) -> i32))
+        ("lt.layout_create" (ffi-callback on-layout ((out c-ptr) (type i32) (rows u64) (cols u64) (ld i64)) -> i32))
+        ("lt.layout_destroy" (ffi-callback on-destroy ((h c-ptr)) -> i32))
+        ("lt.matmul" (ffi-callback on-product
+                                   ((h c-ptr) (op c-ptr) (alpha c-ptr) (a c-ptr) (la c-ptr) (b c-ptr) (lb c-ptr)
+                                    (beta c-ptr)
+                                               (c c-ptr) (lc c-ptr) (d c-ptr) (ld c-ptr) (algo c-ptr) (work c-ptr)
+                                               (bytes u64) (stream c-ptr)) -> i32)))))
+
+  ;; Row i of the trace.
+  (def- traced ((i i64)) -> (list any) !ffi
+    (let ((p (+ (k/tally 20) (fx* 128 i))))
+      (cons (kind-name (k/wfx p 0)) (k/listing (lambda ((j i64)) -> any (ffi-read-u64 p (fx+ 16 (fx* 8 j))))
+                                               (k/wfx p 1)))))
+
+  ;; Checks the trace against the rows want, and starts a new one.
+  (def- check-trace ((what str) (want (list any))) -> bool !ffi
+    (x/same! (cat "rows of " what) (k/signed32 (k/tally 21)) (len want))
+    (k/times (i 0 (len want)) (x/same! (cat what " row " (str i)) (traced i) (nth i want)))
+    (k/tally! 21 0)
+    t)
+
+  ;; Options of the Adam step, version 3. Version 1 is their first member, so they serve for both.
+  (def v3-options ((lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64) (gammas (pair f64 f64)) (step i64) (flags i64)) -> int
+    !ffi
+    (c/fields! (c/new "rt_adam_clippy_v3_options_t") "rt_adam_clippy_v3_options_t"
+      ("base.lr" lr) ("base.beta1" b1) ("base.beta2" b2) ("base.eps" eps) ("base.weight_decay" wd)
+      ("base.grad_scale" 1.0)
+      ("base.gamma1" (car gammas)) ("base.gamma2" (cdr gammas)) ("base.step" step) ("flags" flags)))
+
+  ;; Shampoo with an Adam graft: lr and weight decay 0.01, betas 0.9 and 0.99.
+  (def shampoo-options ((iterations i64)) -> int !ffi
+    (c/fields! (c/new "rt_shampoo_options_t") "rt_shampoo_options_t"
+      ("lr" 0.01) ("beta1" 0.9) ("beta2" 0.99) ("eps" 1e-6) ("weight_decay" 0.01) ("root_iterations" iterations)))
+
+  ;; The Adam constants of both: the bits of lr = 0.01 and of 1 - 0.99.
+  (def- constants () -> int (two-floats (x/bits32 0.01) (x/bits32 (f64- 1.0 (x/single 0.99)))))
+
+  ;; Tensorwise Adam with and without a reduction, and a norm in two passes.
+  (def- check-adam ((cu int)) -> bool !ffi
+    (let ((o (v3-options 0.01 0.9 0.99 1e-8 0.01 (cons 0.1 0.01) 1 1)) (r 1048576) (r2 1056768) (pw (constants)))
+      (x/want! ((gpu-adam cu 4096 0 8192 12288 16384 0 1024 0 o) 0)
+               ((gpu-adam cu 4096 6144 8192 12288 16384 18432 256 (c/const "RT_SHAMPOO_BF16") o) 0)
+               ((norm-sq cu 20480 8192 1024 0) 0))
+      (check-trace "Adam and norm"
+        (list (list 'tw-max 4 4096 8192 12288 16384 0 r 1024 0 pw)
+              (list 'tw-reduce 1 r r2 4)
+              (list 'tw-apply 4 4096 0 8192 12288 16384 0 r2 1024 0 pw)
+              (list 'tw-max 1 4096 8192 12288 16384 18432 r 256 1 pw)
+              (list 'tw-apply 1 4096 6144 8192 12288 16384 18432 r 256 1 pw)
+              (list 'norm 4 8192 r 1024 0 0 0)
+              (list 'norm 1 r 20480 4 3 0 1)))))
+
+  ;; A new state for rows by cols weights in blocks. cu is 0 for the CPU. rank 0 of one worker.
+  (def state-init ((cu int) (rows i64) (cols i64) (block i64)) -> int !ffi
+    (let ((out (k/zbuf 8)))
+      (x/want! ((c-init out cu rows cols block 0 1) 0))
+      (k/chk! "a state was made" (not (= (k/w out 0) 0)))
+      (k/w out 0)))
+  ;; Frees a state.
+  (def destroy ((s int)) -> any !ffi (c-destroy s))
+  ;; Steps that a state has made.
+  (def step-count ((s int)) -> int !ffi (c/get s "rt_cuda_shampoo_state_t.step"))
+
+  ;; Bits of a double as a kernel argument.
+  (def- double ((v f64)) -> int (f64->bits v))
+  (def- product ((a int) (b int) (c int)) -> (list any) (list 'product 0 a b c 0))
+  (def- matrix ((a int) (b int) (mode i64) (scale f64) (diagonal f64)) -> (list any)
+    (list 'matrix 1 a b 4 mode (double scale) (double diagonal)))
+
+  ;; Rows for one inverse fourth root of the 4 by 4 matrix a into out. r is the first of seven matrices s bytes apart, and
+  ;; sum the place of a norm.
+  (def- root-rows ((out int) (a int) (r int) (s int) (sum int)) -> (list any) !ffi
+    (let ((at (lambda ((i i64)) -> int (+ r (* i s)))))
+      (list (matrix a r 4 0.0 (x/single 1e-6)) (list 'norm 1 r sum 16 3 0 0) (list 'read 0 sum 8)
+            (matrix r (at 3) 1 0.125 0.0) (matrix 0 (at 1) 3 0.0 0.0) (matrix (at 3) (at 2) 1 -0.125 1.25)
+            (product (at 1) (at 2) r) (product (at 2) (at 2) (at 4)) (product (at 4) (at 3) (at 5))
+            (product (at 5) (at 4) (at 6))
+            (list 'norm 1 (at 6) sum 16 3 5 0) (list 'read 0 sum 8)
+            (matrix r out 2 (f64* 0.5 (c-pow 4.0 -0.25)) 0.0))))
+
+  ;; Rows for tile i of state s: weights at w and gradients at g, both 8 wide.
+  (def- tile-rows ((s int) (i i64) (w int) (g int)) -> (list any) !ffi
+    (let* ((tile (c/item (c/get s "rt_cuda_shampoo_state_t.tiles") "rt_shampoo_block" i)) (offs (k/zbuf 32))
+           (pitch (c/get s "rt_cuda_shampoo_state_t.pitch")) (st4 (* 4 pitch)) (st8 (* 8 pitch)) (sum 1056768)
+           (l (+ (c/get s "rt_cuda_shampoo_state_t.dev_state") (c/get tile "rt_shampoo_block.offset")))
+           (_o (block-layout 4 4 offs)) (r (+ l (k/w offs 0))) (m (+ l (k/w offs 1))) (v (+ l (k/w offs 2)))
+           (grad (c/get s "rt_cuda_shampoo_state_t.dev_scratch")) (li (+ grad st4)) (ri (+ li st4)) (tmp (+ ri st4))
+           (pre (+ tmp st4))
+           (graft (+ pre st4)) (wide (+ graft st4)) (root (+ wide st8))
+           (base (* 4 (c/get tile "rt_shampoo_block.index")))
+           (lr (x/single 0.01)) (eps (x/single 1e-6))
+           (rate (f64/ (f64* (f64* -1.0 lr) (f64sqrt 4.0)) (f64+ (f64sqrt 9.0) eps)))
+           (decay (x/single (f64* lr lr))))
+      (append
+        (list (list 'tile 1 (+ g base) grad 4 4 8 0 0 0) (list 'tile 1 grad wide 4 4 4 2 0 0)
+              (list 'product 0 wide wide l 17) (list 'product 0 wide wide r 257))
+        (append (root-rows li l root st8 sum)
+          (append (root-rows ri r root st8 sum)
+            (list (product li grad tmp) (product tmp ri pre) (list 'graft 1 grad m v graft 16 (constants))
+                  (list 'norm 1 graft sum 16 0 0 0) (list 'norm 1 pre (+ sum 8) 16 0 0 0) (list 'read 0 sum 16)
+                  (list 'tile 1 (+ w base) pre 4 4 8 1 (x/bits32 rate) (x/bits32 (f64* -1.0 decay)))))))))
+
+  ;; One step of two 4 by 4 blocks, where the second has an index and an offset.
+  (def- check-step ((cu int)) -> bool !ffi
+    (let* ((s (state-init cu 4 8 4)) (tile1 (c/item (c/get s "rt_cuda_shampoo_state_t.tiles") "rt_shampoo_block" 1))
+           (w 150994944) (g 167772160))
+      (x/want! ((c/get s "rt_cuda_shampoo_state_t.count") 2) ((c/get tile1 "rt_shampoo_block.index") 4)
+               ((= (c/get tile1 "rt_shampoo_block.offset") 0) nil)
+               ((< (c/get s "rt_cuda_shampoo_state_t.pitch") 16) nil)
+               ((gpu-step s w g (shampoo-options 1)) 0) ((step-count s) 1))
+      (check-trace "Shampoo step" (append (tile-rows s 0 w g) (tile-rows s 1 w g)))
+      (destroy s)
+      (x/want! ((k/tally 23) 2))))
+
+  ;; All GPU paths on one fake context.
+  (def check-launches () -> bool !ffi
+    (k/scope
+      (let ((cu (fake-context)))
+        (check-adam cu)
+        (check-step cu)
+        (lt-close cu)
+        t))))

@@ -1,0 +1,299 @@
+;;; Collectives captured in CUDA graphs by ext/ml/rt_dist_graph.h: marks around an all-reduce, waits that time out,
+;;; replays, and what a session does after each failure. The fake driver checks its handles, counts calls and fails on
+;;; demand.
+
+(module cuda_graph_drivers.dist_graph_runtime
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (import cuda_graph_drivers.runtime_calls :as rc)
+  (export check-declaration check-session)
+
+  (extern-c c-setenv "setenv" ((name c-str) (value c-str) (replace i32)) -> i32)
+  (extern-c graph-has "c_rt_dist_graph_has" ((gid i32)) -> bool)
+  (extern-c needs-verify "c_rt_dg_needs_verify" ((gid i32)) -> bool)
+  (extern-c graph-reset "c_rt_dist_graph_reset" ((gid i32)) -> void)
+  (extern-c graph-declare "c_rt_dist_graph_declare" ((gid i32) (pg i32)) -> void)
+  (extern-c graph-release "c_rt_dist_graph_release" ((st c-ptr) (gid i32)) -> void)
+  (extern-c push-marks "c_rt_dg_push_marks" ((st c-ptr) (dg c-ptr) (pre c-ptr) (post c-ptr)) -> bool)
+  (extern-c note-fail "c_rt_dist_graph_note_decl_fail" () -> void)
+  (extern-c clear-pending "c_rt_dist_graph_clear_pending" () -> void)
+  (extern-c refuses "c_rt_dist_graph_pending_refuses" ((st c-ptr) (verb c-str)) -> bool)
+  (extern-c try-verb "c_rt_dist_graph_try_dispatch"
+    ((st c-ptr) (verb c-str) (words c-ptr) (n i32) (reply c-ptr) (rn u64) (code c-ptr) (msg c-ptr) (mn u64)) -> i32)
+  (extern-c graph-wait "c_rt_dist_graph_wait" ((st c-ptr) (gid i32) (rep i32) (code c-ptr) (msg c-ptr) (n u64)) -> bool)
+  (extern-c graph-run "c_rt_dist_graph_run"
+    ((st c-ptr) (gid i32) (repeat i32) (profile bool) (local-code c-ptr) (local-msg c-ptr) (code c-ptr) (msg c-ptr)
+     (n u64)) -> bool)
+  ;; The record goes by value. The x86-64 ABI puts its six words on the stack, in front of the other stack arguments. On
+  ;; AArch64 the function gets a pointer to it, so that call goes through the address of the function.
+  (extern-c capture-x64 "c_rt_dg_capture_buffers"
+    ((st c-ptr) (dg c-ptr) (pg c-ptr) (n i64) (from u64) (to u64) (r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64) (r5 i64)
+     (dtype i32)
+     (what c-str) (code c-ptr) (msg c-ptr) (mn u64)) -> bool)
+
+  ;; Tally 30 is the last event handle. Tallies 31 to 36 count recorded and destroyed events, all-reduces, aborts,
+  ;; changes of the capture mode and launches. 37 is the digits 1 and 2 of marks and all-reduces in order, and 38 and
+  ;; 39 are the first two events that were recorded. 40 makes the all-reduce fail and 41 the launch. 42 is what the
+  ;; stream answers.
+  (def- count! ((i i64)) -> int !ffi (k/tally! i (+ 1 (k/tally i))))
+  (def- log! ((digit i64)) -> int !ffi (k/tally! 37 (+ (* 10 (k/tally 37)) digit)))
+  (def- event? ((e int)) -> bool !ffi (and (> e 20480) (not (> e (k/tally 30))) (= (mod e 16) 0)))
+  (def- comm? ((h int)) -> bool (or (= h 17) (= h 33) (= h 34)))
+
+  (def- on-create ((out int) (_flags int)) -> i64 !ffi (k/w! out 0 (k/tally! 30 (+ 16 (k/tally 30)))) 0)
+  (def- on-destroy-event ((e int)) -> i64 !ffi (k/hook-chk! "destroyed event" (event? e)) (count! 32) 0)
+  (def- on-mode ((_mode int)) -> i64 !ffi (count! 35) 0)
+  (def- on-record ((e int) (stream int) (_flags int)) -> i64 !ffi
+    (k/hook-chk! "recorded event" (and (event? e) (= stream 9)))
+    (let ((n (count! 31))) (if (< n 3) (k/tally! (fx+ 37 (k/signed32 n)) e) nil))
+    (log! 1)
+    0)
+  (def- on-reduce ((from int) (to int) (n int) (dtype int) (_op int) (comm int) (stream int)) -> i64 !ffi
+    (k/hook-chk! "all-reduce" (and (= from 4096) (= to 8192) (= n 16) (= dtype (c/const "ncclFloat32")) (= comm 17)
+                                   (= stream 9)))
+    (count! 33)
+    (log! 2)
+    (if (= (k/tally 40) 0) 0 3))
+  (def- on-abort ((comm int)) -> i64 !ffi (k/hook-chk! "aborted communicator" (comm? comm)) (count! 34) 0)
+  (def- on-query-event ((e int)) -> i64 !ffi (k/hook-chk! "queried event" (event? e)) (rc/not-ready))
+  ;; The stream is done, done after an abort, lost after an abort, or lost.
+  (def- on-query-stream ((stream int)) -> i64 !ffi
+    (k/hook-chk! "queried stream" (= stream 9))
+    (let ((mode (k/tally 42)) (aborted (> (k/tally 34) 0)))
+      (cond ((= mode 0) 0) ((= mode 3) 700) ((not aborted) (rc/not-ready)) ((= mode 1) 0) (t 700))))
+  (def- on-launch-graph ((ex int) (stream int)) -> i64 !ffi
+    (k/hook-chk! "launched graph" (and (= ex 153) (= stream 9)))
+    (count! 36)
+    (if (= (k/tally 41) 0) 0 1))
+  (def- on-sync-stream ((stream int)) -> i64 !ffi (k/hook-chk! "synchronized stream" (= stream 9)) 0)
+
+  ;; Graph gid and process group pg.
+  (def- graph-at ((gid i64)) -> int !ffi (c/item (c/global "g_dgraph") "RtDistGraph" gid))
+  (def- group-at ((pg i64)) -> int !ffi (c/item (c/global "g_dist_groups") "RtDistGroup" pg))
+  ;; Generation of group pg, which grows when the group closes.
+  (def- close-gen ((pg i64)) -> int !ffi (ffi-read-u64 (c/global "g_dist_close_gen") (fx* 8 pg)))
+
+  ;; Resets a graph and declares it for a group.
+  (def- fresh! ((gid i64) (pg i64)) -> int !ffi (progn (graph-reset gid) (graph-declare gid pg) (graph-at gid)))
+
+  ;; What a graph is after its declaration, two reserved marks, and a declaration that failed: then collectives must wait.
+  (def check-declaration ((st int)) -> bool !ffi
+    (x/want! ((graph-has 0) nil) ((needs-verify 0) nil))
+    (let ((dg (fresh! 3 2)) (pending (c/global "g_dg_pending")))
+      (x/want! ((graph-has 3) nil) ((needs-verify 3) t) ((c/get dg "RtDistGraph.pg") 2)
+               ((c/get dg "RtDistGraph.declared") 1)
+               ((push-marks st dg 0 0) t) ((c/get dg "RtDistGraph.n_marks") 2)
+               ((c/get dg "RtDistGraph.has_replay_marks") 0))
+      (note-fail)
+      (c/put! st "RtState.is_cuda" 1)
+      (x/want! ((c/get pending "g_dg_pending.on") 1) ((c/get pending "g_dg_pending.pg") -1)
+               ((refuses st "DIST_ALLREDUCE") t)
+               ((refuses st "DIST_INIT") nil))
+      (c/put! st "RtState.is_cuda" 0)
+      (clear-pending)
+      (graph-release st 3)
+      t))
+
+  ;; Puts the fake functions into the session and the libraries, and sets short waits.
+  (def- install! ((st int)) -> bool !ffi
+    (let ((abort (ffi-callback on-abort ((comm c-ptr)) -> i32)))
+      (k/tally! 30 20480)
+      (c/fields! st "RtState" ("is_cuda" 1) ("cu.loaded" 1) ("cu.is_mock" 0) ("cu.stream" 9)
+        ("cu.cuEventCreate" (ffi-callback on-create ((out c-ptr) (flags u32)) -> i32))
+        ("cu.cuEventDestroy_v2" (ffi-callback on-destroy-event ((e c-ptr)) -> i32))
+        ("cu.cuThreadExchangeStreamCaptureMode" (ffi-callback on-mode ((mode c-ptr)) -> i32))
+        ("cu.cuGraphLaunch" (ffi-callback on-launch-graph ((ex c-ptr) (stream c-ptr)) -> i32))
+        ("cu.cuStreamSynchronize" (ffi-callback on-sync-stream ((stream c-ptr)) -> i32)))
+      (c/fields! (c/global "g_dg") "RtDistGraphState" ("tried" 1) ("env" 0)
+        ("cuEventRecordWithFlags" (ffi-callback on-record ((e c-ptr) (stream c-ptr) (flags u32)) -> i32)))
+      (c/fields! (c/global "g_nccl") "RtNcclApi" ("loaded" 1) ("ncclCommAbort" abort)
+        ("ncclAllReduce" (ffi-callback on-reduce
+                                       ((from c-ptr) (to c-ptr) (n u64) (dtype i32) (op i32) (comm c-ptr)
+                                        (stream c-ptr)) -> i32)))
+      (c/fields! (c/global "g_nccl_p2p") "RtNcclP2pApi" ("tried" 1) ("ncclCommAbort" abort)
+        ("cuStreamQuery" (ffi-callback on-query-stream ((stream c-ptr)) -> i32))
+        ("cuEventQuery" (ffi-callback on-query-event ((e c-ptr)) -> i32)))
+      (x/want! ((c-setenv "ALIEN_ML_DIST_GRAPH_DRAIN_ASYNC" "0" 1) 0) ((c-setenv "ALIEN_ML_DIST_FAST_EXCHANGE" "0" 1) 0)
+               ((c-setenv "ALIEN_ML_NCCL_LAUNCH_WAIT_MS" "1" 1) 0))))
+
+  ;; A cleared NCCL group of rank 0 that no other session owns. Its communicator is a made-up handle.
+  (def- group! ((pg i64) (world i64) (comm i64) (timeout i64)) -> int !ffi
+    (let ((g (group-at pg)))
+      (ffi-memset g 0 (c/size "RtDistGroup"))
+      (c/fields! g "RtDistGroup" ("active" 1) ("pg_id" pg) ("is_nccl" 1) ("world_size" world) ("nccl_comm" comm)
+        ("timeout_ms" timeout))))
+
+  ;; Status, reply and error code of a verb line, whose third word is the verb.
+  (def- verb ((st int) (line str)) -> (list any) !ffi
+    (k/scope
+      (let ((words (s/split-ws line)))
+        (rc/call (lambda ((reply int) (code int) (msg int)) -> any
+                   (try-verb st (nth 2 words) (rc/argv words) (len words) reply 128 code msg 256)) 0))))
+
+  ;; Turning graph collectives on and off for a group, alone and with peers that must agree, and draining. The request
+  ;; is an int8_t, where 255 is -1.
+  (def- check-verbs ((st int)) -> bool !ffi
+    (let* ((g (group! 0 1 17 0)) (_f (c/fields! g "RtDistGroup" ("send_fd" -1) ("recv_fd" -1))))
+      (x/want! ((verb st "V1 1 DIST_GRAPH_MARKS 0 0") '(-1 "" "ERR_PARSE"))
+               ((verb st "V1 2 DIST_GRAPH_ENABLE 0 1") '(1 "graph_req=1 graph_ok=1" ""))
+               ((c/get g "RtDistGroup.graph_req") 1)
+               ((verb st "V1 3 DIST_GRAPH_ENABLE 0 0") '(1 "graph_req=0 graph_ok=0" ""))
+               ((c/get g "RtDistGroup.graph_req") 255))
+      (c/fields! g "RtDistGroup" ("world_size" 4) ("fx_graph_ok" 0))
+      (x/want! ((verb st "V1 2 DIST_GRAPH_ENABLE 0 1") '(1 "graph_req=1 graph_ok=0" "")))
+      (c/put! g "RtDistGroup.fx_graph_ok" 1)
+      (x/want! ((verb st "V1 2 DIST_GRAPH_ENABLE 0 1") '(1 "graph_req=1 graph_ok=1" "")))
+      (c/put! g "RtDistGroup.world_size" 1)
+      (x/want! ((verb st "V1 4 DIST_GRAPH_DRAIN 0") '(1 "draining=0" "")))
+      (c/put! st "RtState.poisoned" 1)
+      (x/want! ((verb st "V1 4 DIST_GRAPH_DRAIN 0") '(-1 "" "ERR_SESSION_POISONED")))
+      (c/put! st "RtState.poisoned" 0)
+      t))
+
+  ;; Captures an all-reduce of 16 floats from 0x1000 to 0x2000 on group 0.
+  (def- capture ((st int) (dg int) (arm bool)) -> (list any) !ffi
+    (let ((g (group-at 0)) (dtype (c/const "ncclFloat32")) (what "DIST_ALLREDUCE") (kind (c/const "DT_F32"))
+          (op (fxshl 1 32)))
+      (rc/call (lambda ((_reply int) (code int) (msg int)) -> any
+                 (if (not arm) (capture-x64 st dg g 16 4096 8192 op 1 16 kind 0 0 dtype what code msg 256)
+                   (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 u64 u64 i32 c-str c-ptr c-ptr u64) -> bool)
+                              (c/global "rt_dg_capture_buffers")
+                              st dg g (k/i64s (list op 1 16 kind 0 0)) 16 4096 8192 dtype what code msg 256))) 0)))
+
+  ;; A mark, the all-reduce and another mark. When the all-reduce fails, the second mark must not be recorded.
+  (def- check-capture ((st int) (arm bool)) -> bool !ffi
+    (let ((dg (fresh! 3 0)))
+      (x/want! ((capture st dg arm) '(t "" "")) ((k/tally 31) 2) ((k/tally 33) 1) ((k/tally 37) 121)
+               ((c/get dg "RtDistGraph.n") 1)
+               ((c/get dg "RtDistGraph.has_replay_marks") 1)
+               ((ffi-read-u64 (c/get dg "RtDistGraph.marks") 0) (k/tally 38))
+               ((ffi-read-u64 (c/get dg "RtDistGraph.marks") 8) (k/tally 39)) ((= (k/tally 38) (k/tally 39)) nil))
+      (k/tally! 31 0)
+      (k/tally! 33 0)
+      (k/tally! 40 1)
+      (x/want! ((capture st dg arm) '(nil "" "ERR_DIST_NCCL")) ((k/tally 31) 1) ((k/tally 33) 1))
+      (k/tally! 40 0)
+      t))
+
+  ;; Release during a capture relaxes the capture mode around the four destroyed marks. A poisoned session destroys
+  ;; nothing.
+  (def- check-release ((st int)) -> bool !ffi
+    (k/tally! 32 0)
+    (k/tally! 35 0)
+    (c/put! st "RtState.cu.is_capturing" 1)
+    (graph-release st 3)
+    (x/want! ((k/tally 35) 2) ((k/tally 32) 4))
+    (c/put! st "RtState.cu.is_capturing" 0)
+    (graph-reset 3)
+    (let ((marks (k/i64s (list (k/tally 38) (k/tally 39)))))
+      (x/want! ((push-marks st (graph-at 3) marks (+ marks 8)) t)))
+    (k/tally! 32 0)
+    (c/put! st "RtState.poisoned" 1)
+    (graph-release st 3)
+    (x/want! ((k/tally 32) 0))
+    (c/put! st "RtState.poisoned" 0)
+    t)
+
+  ;; Waits for graph gid while the stream answers in this mode. Gives the result, an empty reply, the code and the
+  ;; message.
+  (def- wait ((st int) (gid i64) (mode i64)) -> (list any) !ffi
+    (k/tally! 42 mode)
+    (k/tally! 34 0)
+    (rc/call (lambda ((_reply int) (code int) (msg int)) -> any (graph-wait st gid 0 code msg 256)) 1))
+
+  ;; Checks that a wait failed with this code, and that its message has these words.
+  (def- failed! ((what str) (r (list any)) (code str) (words (list str))) -> bool !ffi
+    (x/same! (cat what ": result") (nth 0 r) nil)
+    (x/same! (cat what ": code") (nth 2 r) code)
+    (k/each (w words) (k/chk! (cat what ": message has " w ": " (str (nth 3 r))) (s/contains (str (nth 3 r)) (str w)))))
+
+  ;; A one-shot channel reports an error of the device although the stream is done: a timeout, and the peers must stop
+  ;; too.
+  (def- check-one-shot-error ((st int)) -> bool !ffi
+    (let ((dg (fresh! 4 0)) (chan (c/global "g_os")) (words (k/zbuf 128)) (colls (+ (c/global "g_os_gcolls") 16)))
+      (x/want! ((push-marks st dg 0 0) t))
+      (c/fields! dg "RtDistGraph" ("n" 1) ("used" 1))
+      (ffi-write-u8 (c/get dg "RtDistGraph.coll_pg") 0 0)
+      (ffi-write-i32 colls 0 1)
+      (ffi-memset chan 0 (c/size "RtOsChan"))
+      (c/fields! chan "RtOsChan" ("state" (c/const "RT_OS_READY")) ("gen" (close-gen 0)) ("hctl" words))
+      (k/w32! words 1 2)
+      (failed! "one-shot error" (wait st 4 0) "ERR_DIST_TIMEOUT" '("one-shot"))
+      (x/want! ((> (k/tally 34) 0) t) ((k/w32 words 0) 1))
+      (c/put! chan "RtOsChan.state" 0)
+      (ffi-write-i32 colls 0 0)
+      (c/fields! (group-at 0) "RtDistGroup" ("aborted" 0) ("nccl_comm" 17))
+      (graph-release st 4)
+      t))
+
+  ;; Brings groups 1 and 2 and the session back after an abort.
+  (def- revive! ((st int)) -> int !ffi
+    (c/put! st "RtState.poisoned" 0)
+    (c/fields! (group-at 1) "RtDistGroup" ("aborted" 0) ("nccl_comm" 33))
+    (c/fields! (group-at 2) "RtDistGroup" ("aborted" 0) ("nccl_comm" 34)))
+
+  ;; Two collectives, the first a sparse one of group 2, which times out first. The session survives when the stream
+  ;; ends after the abort, and is poisoned when the stream is lost then or was before.
+  (def- check-timeouts ((st int)) -> bool !ffi
+    (let* ((g1 (group! 1 2 33 50)) (g2 (group! 2 2 34 1)) (dg (fresh! 5 1)) (marks (k/zbuf 16)))
+      (x/want! ((push-marks st dg 0 0) t) ((push-marks st dg marks (+ marks 8)) t))
+      (c/fields! dg "RtDistGraph" ("n" 2) ("used" 6) ("sparse_any" 1) ("sparse_lw" 1))
+      (ffi-write-u8 (c/get dg "RtDistGraph.coll_pg") 0 130)
+      (ffi-write-u8 (c/get dg "RtDistGraph.coll_pg") 1 1)
+      (failed! "timeout" (wait st 5 1) "ERR_DIST_TIMEOUT" '("on pg 2" "before 1/2"))
+      (x/want! ((> (k/tally 34) 0) t) ((c/get st "RtState.poisoned") 0))
+      (revive! st)
+      (failed! "timeout, then a lost stream" (wait st 5 2) "ERR_SESSION_POISONED" '("session poisoned"))
+      (x/want! ((> (k/tally 34) 0) t) ((c/get st "RtState.poisoned") 1))
+      (revive! st)
+      (failed! "lost stream" (wait st 5 3) "ERR_SESSION_POISONED" nil)
+      (x/want! ((c/get st "RtState.poisoned") 1) ((c/get g1 "RtDistGroup.aborted") 1)
+               ((c/get g2 "RtDistGroup.aborted") 1))
+      (c/put! st "RtState.poisoned" 0)
+      (c/put! g1 "RtDistGroup.active" 0)
+      (c/put! g2 "RtDistGroup.active" 0)
+      (graph-release st 5)
+      t))
+
+  ;; Runs graph 6 once.
+  (def- run ((st int)) -> (list any) !ffi
+    (rc/call (lambda ((_reply int) (code int) (msg int)) -> any (graph-run st 6 1 nil 0 0 code msg 256)) 0))
+
+  ;; A replay moves the sequence number by one, and by two with a final commit. A launch that fails aborts the group.
+  (def- check-replays ((st int)) -> bool !ffi
+    (let* ((g (c/fields! (group-at 0) "RtDistGroup" ("active" 1) ("aborted" 0) ("world_size" 1) ("graph_seq" 10)
+                ("nccl_comm" 17)))
+           (dg (fresh! 6 0)) (slot (c/elem st "RtState.cgraphs" 6)))
+      (x/want! ((push-marks st dg 0 0) t))
+      (c/fields! dg "RtDistGraph" ("n" 1) ("used" 1) ("fin_commit" 0))
+      (k/w! (c/elem dg "RtDistGraph.used_gen" 0) 0 (close-gen 0))
+      (ffi-write-u8 (c/get dg "RtDistGraph.coll_pg") 0 0)
+      (c/fields! slot "RtCudaGraph" ("in_use" 1) ("exec" 153))
+      (k/tally! 42 0)
+      (x/want! ((run st) '(t "" "")) ((c/get g "RtDistGroup.graph_seq") 11) ((k/tally 36) 1))
+      (c/put! dg "RtDistGraph.fin_commit" 1)
+      (x/want! ((run st) '(t "" "")) ((c/get g "RtDistGroup.graph_seq") 13) ((k/tally 36) 2))
+      (k/tally! 41 1)
+      (k/tally! 34 0)
+      (x/want! ((run st) '(nil "" "ERR_CUDA")) ((> (k/tally 34) 0) t))
+      (k/tally! 41 0)
+      (c/fields! slot "RtCudaGraph" ("in_use" 0) ("exec" 0))
+      (c/put! g "RtDistGroup.active" 0)
+      (graph-release st 6)
+      t))
+
+  ;; Everything a group of one and two bigger ones do with captured graphs. arm says how the record goes by value. The
+  ;; runtime made a pool of streams for the aborts, which a whole session would free.
+  (def check-session ((st int) (arm bool)) -> bool !ffi
+    (install! st)
+    (check-verbs st)
+    (check-capture st arm)
+    (check-release st)
+    (check-one-shot-error st)
+    (check-timeouts st)
+    (check-replays st)
+    (k/take-back! (c/get st "RtState.streams_state"))
+    (c/fields! st "RtState" ("is_cuda" 0) ("streams_state" 0))
+    t))

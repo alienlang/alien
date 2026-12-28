@@ -1,0 +1,134 @@
+;;; Creates, retargets and commits a patcher for a CUDA graph with a copy, a kernel, a memset and a host node. The fake
+;;; CUDA functions check every handle that they get.
+
+(module cuda_graph_drivers.cg_patch_runtime
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.c_fields :as c)
+  (import cuda_graph_drivers.expect :as x)
+  (export check-patch)
+
+  (extern-c create "c_rt_cgp_create_with_api" ((st c-ptr) (api c-ptr) (graph c-ptr) (bufs c-ptr) (n i32)) -> c-ptr)
+  (extern-c retarget "c_rt_cgp_retarget" ((p c-ptr) (b i32) (target u64)) -> bool)
+  (extern-c commit "c_rt_cgp_commit" ((st c-ptr) (p c-ptr) (exec c-ptr)) -> bool)
+  (extern-c free-patch "c_rt_cgp_free" ((st c-ptr) (p c-ptr)) -> void)
+
+  ;; Handles of the graph, its executable form and the kernel. Nodes 1 to 4 are the kernel, the copy, the memset and
+  ;; the host node.
+  (def- graph () -> i64 57005)
+  (def- exec () -> i64 48879)
+
+  ;; Tally 0 has the address of the kernel's four argument pointers. Tallies 1 to 3 count the nodes that were set, and
+  ;; 4 to 10 hold the kernel's four arguments, source and target of the copy, and the target of the memset.
+  (def- count! ((i i64)) -> int !ffi (k/tally! i (+ 1 (k/tally i))))
+
+  ;; Checks the node handle that a callback got.
+  (def- node! ((got int) (want i64)) -> bool !ffi (k/hook-chk! (cat "node " (str want)) (= got want)))
+
+  (def- on-nodes ((g int) (nodes int) (n int)) -> i64 !ffi
+    (k/hook-chk! "graph handle" (= g (graph)))
+    (k/w! n 0 4)
+    (if (= nodes 0) nil (k/copy! nodes (k/i64s '(2 1 3 4)) 32))
+    0)
+  (def- on-type ((node int) (out int)) -> i64 !ffi
+    (ffi-write-i32 out 0 (cond ((= node 1) (c/const "RT_CGN_KERNEL")) ((= node 2) (c/const "RT_CGN_MEMCPY"))
+                               ((= node 3) (c/const "RT_CGN_MEMSET")) (t (c/const "RT_CGN_HOST"))))
+    0)
+  (def- on-kernel ((node int) (p int)) -> i64 !ffi
+    (node! node 1)
+    (ffi-memset p 0 (c/size "RtCgKernelParams"))
+    (c/fields! p "RtCgKernelParams" ("func" 1) ("kernel_params" (k/tally 0)))
+    0)
+  (def- on-set-kernel ((ex int) (node int) (p int)) -> i64 !ffi
+    (node! node 1)
+    (k/hook-chk! "executable graph" (= ex (exec)))
+    (count! 1)
+    (let ((args (c/get p "RtCgKernelParams.kernel_params")))
+      (k/times (i 0 4) (k/tally! (fx+ 4 i) (ffi-read-u64 (ffi-read-u64 args (fx* 8 i)) 0))))
+    0)
+  ;; Every kernel argument has eight bytes, and there are four.
+  (def- on-param-info ((f int) (i int) (offset int) (size int)) -> i64 !ffi
+    (k/hook-chk! "kernel handle" (= f 1))
+    (if (>= i 4) 1 (progn (k/w! offset 0 (* 8 i)) (k/w! size 0 8) 0)))
+  (def- on-copy ((node int) (p int)) -> i64 !ffi
+    (node! node 2)
+    (ffi-memset p 0 (c/size "RtCgMemcpy3D"))
+    (c/fields! p "RtCgMemcpy3D" ("src_type" 2) ("src_dev" 65568) ("dst_type" 2) ("dst_dev" 131088) ("width_bytes" 16)
+      ("height" 1) ("depth" 1))
+    0)
+  (def- on-set-copy ((ex int) (node int) (p int) (_ctx int)) -> i64 !ffi
+    (node! node 2)
+    (k/hook-chk! "executable graph" (= ex (exec)))
+    (count! 2)
+    (k/tally! 8 (c/get p "RtCgMemcpy3D.src_dev"))
+    (k/tally! 9 (c/get p "RtCgMemcpy3D.dst_dev"))
+    0)
+  (def- on-memset ((node int) (p int)) -> i64 !ffi
+    (node! node 3)
+    (ffi-memset p 0 (c/size "RtCgMemsetParams"))
+    (c/fields! p "RtCgMemsetParams" ("dst" 131136) ("element_size" 4) ("width" 8) ("height" 1))
+    0)
+  (def- on-set-memset ((ex int) (node int) (p int) (_ctx int)) -> i64 !ffi
+    (node! node 3)
+    (k/hook-chk! "executable graph" (= ex (exec)))
+    (count! 3)
+    (k/tally! 10 (c/get p "RtCgMemsetParams.dst"))
+    0)
+
+  ;; The table of CUDA functions.
+  (def- fake-api () -> int !ffi
+    (c/fields! (c/new "RtCgPatchApi") "RtCgPatchApi"
+      ("get_nodes" (ffi-callback on-nodes ((g c-ptr) (nodes c-ptr) (n c-ptr)) -> i32))
+      ("node_type" (ffi-callback on-type ((node c-ptr) (out c-ptr)) -> i32))
+      ("kn_get" (ffi-callback on-kernel ((node c-ptr) (p c-ptr)) -> i32))
+      ("kn_set" (ffi-callback on-set-kernel ((ex c-ptr) (node c-ptr) (p c-ptr)) -> i32))
+      ("fn_pinfo" (ffi-callback on-param-info ((f c-ptr) (i u64) (offset c-ptr) (size c-ptr)) -> i32))
+      ("mc_get" (ffi-callback on-copy ((node c-ptr) (p c-ptr)) -> i32))
+      ("mc_set" (ffi-callback on-set-copy ((ex c-ptr) (node c-ptr) (p c-ptr) (ctx c-ptr)) -> i32))
+      ("ms_get" (ffi-callback on-memset ((node c-ptr) (p c-ptr)) -> i32))
+      ("ms_set" (ffi-callback on-set-memset ((ex c-ptr) (node c-ptr) (p c-ptr) (ctx c-ptr)) -> i32))))
+
+  ;; Three buffers of 4,096 bytes. The kernel has an argument behind the 16 bytes of the last one that may be patched.
+  (def- buffers () -> int !ffi
+    (let ((p (k/zbuf (fx* 3 (c/size "RtCgpBufDesc")))))
+      (k/times (i 0 3)
+        (c/fields! (c/item p "RtCgpBufDesc" i) "RtCgpBufDesc" ("base" (fx* 65536 (fx+ i 1))) ("span" 4096)
+          ("limit" (if (fx= i 2) 16 4096))
+                   ("cand" 1)))
+      p))
+
+  ;; Node, place, buffer and distance of site i.
+  (def- site ((patch int) (i i64)) -> (list int) !ffi
+    (let ((s (c/item (c/get patch "RtCgPatch.sites") "RtCgpSite" i)))
+      (list (c/get s "RtCgpSite.node") (c/get s "RtCgpSite.where") (c/get s "RtCgpSite.buf")
+            (c/get s "RtCgpSite.delta"))))
+
+  ;; Words i of the arrays of a patcher: whether each buffer is alive, its first site and how many it has.
+  (def- alive ((patch int) (i i64)) -> i64 !ffi (ffi-read-u8 (c/get patch "RtCgPatch.ok") i))
+  (def- first-site ((patch int) (i i64)) -> i64 !ffi (k/i32-at (c/get patch "RtCgPatch.first") i))
+  (def- site-count ((patch int) (i i64)) -> i64 !ffi (k/i32-at (c/get patch "RtCgPatch.count") i))
+
+  ;; The sites of a new patcher, sorted by buffer. The third buffer is dead because of the argument behind its limit.
+  (def- check-sites ((p int)) -> bool !ffi
+    (k/chk! "the patcher was made" (not (= p 0)))
+    (x/want! ((alive p 0) 1) ((alive p 1) 1) ((alive p 2) 0) ((c/get p "RtCgPatch.n_sites") 5)
+             ((c/get p "RtCgPatch.n_nodes") 3)
+             ((site-count p 0) 2) ((site-count p 1) 3) ((site-count p 2) 0) ((first-site p 0) 0) ((first-site p 1) 2)
+             ((site p 0) '(0 0 0 32)) ((site p 1) '(1 0 0 0)) ((site p 2) '(0 1 1 16)) ((site p 3) '(1 24 1 0))
+             ((site p 4) '(2 0 1 64))))
+
+  ;; The whole life of a patcher, and one that must not come to life because a kernel argument has no storage.
+  (def check-patch () -> bool !ffi
+    (k/scope
+      (let* ((st (c/new "RtState")) (api (fake-api)) (bufs (buffers)) (values (k/i64s '(65536 196616 196864 131072)))
+             (args (k/tally! 0 (k/i64s (list values (+ values 8) (+ values 16) (+ values 24)))))
+             (p (create st api (graph) bufs 3)))
+        (check-sites p)
+        (x/want! ((retarget p 0 (- (k/u64max) 7)) nil) ((ffi-read-u64 (c/get p "RtCgPatch.cur") 0) 65536)
+                 ((retarget p 2 458752) nil)
+                 ((retarget p 0 327680) t) ((retarget p 1 393216) t) ((commit st p (exec)) t)
+                 ((k/tally 1) 1) ((k/tally 2) 1) ((k/tally 3) 1) ((k/tally 4) 327680) ((k/tally 5) 196616)
+                 ((k/tally 6) 196864)
+                 ((k/tally 7) 393216) ((k/tally 8) 327712) ((k/tally 9) 393232) ((k/tally 10) 393280))
+        (free-patch st p)
+        (k/w! args 1 0)
+        (x/want! ((create st api (graph) bufs 3) 0))))))

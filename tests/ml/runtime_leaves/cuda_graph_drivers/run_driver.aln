@@ -1,0 +1,178 @@
+#!/usr/bin/env alien-run
+;;; Builds and runs one of the pure Alien drivers in this directory. Two suites use it: m18_w10d_cuda_shampoo_cg_fs_test.aln
+;;; next to this directory, and tests/ml/ffi/cuda_leaves/m18_w11_cuda_dist_graph_fs_test.aln.
+;;;
+;;;   run_driver.aln DIR DRIVER TAG run|memcheck CC [FLAG...] --link [OBJECT-OR-FLAG...]
+;;;   run_driver.aln object SOURCE OBJECT
+;;;
+;;; The second form only compiles an Alien-S file for the host. In the first one, DIR is a scratch directory, and TAG tells
+;;; the programs of one driver there apart. With flags, CC compiles the C runtime from headers that they name with -include
+;;; and an empty source. The static functions and variables under test then have a second name, c_NAME, that the driver
+;;; declares. The last line of the driver must be "PASS DRIVER". Under Valgrind it may not have an error or leave a block.
+;;;
+;;; A driver lists what it needs to know about C in its header: "C types: TYPE...", "C fields: TYPE PATH..." and
+;;; "C constants: ENUMERATOR...". A path such as cu.stream or slots[0] leads to a member or to the first element of an array.
+;;; tests/ml/w31_pure_drivers/dwarf_reader.aln finds them in the program that was linked, so --lib-dir must name its directory.
+
+(import dwarf_reader :as dwarf)
+(import sh :as sh)
+(import str :as s)
+(import valgrind_support :as vgs)
+
+;; Where the drivers are, from the root of the repository, and the module path that finds them.
+(def- lib-root () -> str "tests/ml/runtime_leaves")
+(def- driver-path ((name str)) -> str (cat (lib-root) "/cuda_graph_drivers/" name ".aln"))
+
+;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+(def- must-run! ((what str) (argv (list str)) (stdin str)) -> str !exec
+  (let ((r (sh/exec-cmd argv stdin)))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; The compiler's name for the host. An unknown host is an error.
+(def- host-target () -> str !exec
+  (let ((host (s/trim (must-run! "uname" (list "uname" "-sm") ""))))
+    (cond
+      ((equal host "Linux x86_64") "x86-64-linux")
+      ((equal host "Linux aarch64") "aarch64-linux")
+      ((equal host "Darwin x86_64") "x86-64-apple-darwin")
+      ((equal host "Darwin arm64") "aarch64-apple-darwin")
+      (t (error (cat "no Alien target for " host))))))
+
+;; Compiles an Alien source to obj for the host, with the machine code verified. Returns obj.
+(def- alien-object! ((src str) (obj str) (flags (list str))) -> str (!fs-ro !exec)
+  (must-run! (cat "compile " src)
+    (append (list (if (sh/file-p "build/alien") "build/alien" (or (sh/which "alien") "alien")) "--target" (host-target)
+                  "-O2" "--verify-ir")
+            flags (list "--file" src "--out-obj" obj)) "")
+  obj)
+
+;; Text of a driver and of its own modules, which its lines "(import cuda_graph_drivers.NAME ...)" name.
+(def- source-text ((name str)) -> str !fs-ro
+  (let ((text (read-file (driver-path name)))) (cat text (modules-text (s/split-lines text)))))
+
+;; Text of the modules that lines import.
+(def- modules-text ((lines (list str))) -> str !fs-ro
+  (cond
+    ((null lines) "")
+    ((s/starts-with (car lines) "(import cuda_graph_drivers.")
+     (cat (read-file (driver-path (sub (nth 1 (s/split-ws (car lines))) 19 (len (nth 1 (s/split-ws (car lines)))))))
+          (modules-text (cdr lines))))
+    (t (modules-text (cdr lines)))))
+
+;; The C names that text uses, each once. One starts skip bytes into each mark and ends at the next quote.
+(def- c-names ((text str) (mark str) (skip i64) (from i64) (acc (list str))) -> (list str)
+  (let ((p (string-find text mark from)))
+    (if (fx< p 0) acc
+      (let* ((b (string-find text "\"" (fx+ p (len mark)))) (nm (sub text (fx+ p skip) b)))
+        (c-names text mark skip b (if (member nm acc) acc (cons nm acc)))))))
+
+;; f on each of names, joined.
+(def- lines-of ((f (fn (str) str)) (names (list str))) -> str
+  (if (null names) "" (cat (f (car names)) (lines-of f (cdr names)))))
+
+;; Those of flags that also matter when the input is LLVM IR.
+(def- code-flags ((flags (list str))) -> (list str)
+  (cond ((null flags) nil)
+        ((or (s/starts-with (car flags) "-O") (s/starts-with (car flags) "-f"))
+         (cons (car flags) (code-flags (cdr flags))))
+        (t (code-flags (cdr flags)))))
+
+;; Compiles the headers in flags to base.o, where each static function or variable of names is also a global symbol
+;; c_NAME. GCC keeps static functions on request, and the assembler can name them again. Clang drops them from
+;; optimized code, so the names go into its IR, before it optimizes.
+(def- runtime-object! ((cc str) (flags (list str)) (names (list str)) (base str)) -> str (!fs !fs-ro !exec)
+  (let* ((clang (s/contains (must-run! "compiler version" (list cc "--version") "") "clang"))
+         (debug (list "-gdwarf-4" "-fno-eliminate-unused-debug-types"))
+         (mid (cat base (if clang ".ll" ".s")))
+         (obj (cat base ".o")) (us (if (s/ends-with (host-target) "-darwin") "_" ""))
+         (keep (if clang (list "-femit-all-decls" "-fkeep-static-consts" "-Xclang" "-disable-llvm-passes" "-emit-llvm")
+                 (list "-fkeep-static-functions" "-fkeep-inline-functions")))
+         (second-name (if clang (lambda ((nm str)) -> str (cat "@c_" nm " = alias i8, ptr @" nm "\n"))
+                        (lambda ((nm str)) -> str (cat "\t.globl " us "c_" nm "\n\t.set " us "c_" nm ", " us nm
+                                                       "\n")))))
+    (must-run! "compile the runtime" (cons cc (append flags debug keep (list "-S" "-x" "c" "/dev/null" "-o" mid))) "")
+    (must-run! "add names" (list "/bin/sh" "-c" "cat >> \"$1\"" "sh" mid) (lines-of second-name names))
+    (must-run! "assemble the runtime" (cons cc
+                                            (append (if clang (append (code-flags flags) (list "-x" "ir")) nil)
+                                                    (list "-c" mid "-o" obj))) "")
+    (sh/rm-rf mid)
+    obj))
+
+;; Line "NAME OFFSET SIZE" of a fact. One that the program does not have is an error.
+(def- fact ((nm str) (v (? (pair int int)))) -> str
+  (if (null v) (error (cat "the debug information has no " nm)) (cat nm " " (str (car v)) " " (str (cdr v)) "\n")))
+
+;; The fact of a type, a tag or a variable, or of the member that path leads to in it. Every error names it.
+(def- layout-fact ((x dwarf/Dwarf) (root str) (path str)) -> str !try
+  (let* ((nm (if (equal path "") root (cat root "." path)))
+         (r (xa-try (lambda () (or (dwarf/field-of x root path) (dwarf/field-of x (cat "struct " root) path))))))
+    (if (eq (at r 0) 'ok) (fact nm (at r 1)) (error (cat nm ": " (str (at r 1)))))))
+
+;; The facts of the types in names, of the members that paths lead to in root, and of the enumerators in names.
+(def- type-facts ((x dwarf/Dwarf) (names (list str))) -> str !try
+  (if (null names) "" (cat (layout-fact x (car names) "") (type-facts x (cdr names)))))
+(def- field-facts ((x dwarf/Dwarf) (root str) (paths (list str))) -> str !try
+  (if (null paths) "" (cat (layout-fact x root (car paths)) (field-facts x root (cdr paths)))))
+(def- constant-facts ((x dwarf/Dwarf) (names (list str))) -> str
+  (if (null names) ""
+    (let ((v (dwarf/const-of x (car names))))
+      (cat (fact (car names) (if (null v) nil (cons v 0))) (constant-facts x (cdr names))))))
+
+;; The facts that lines ask for. Only the lines of a header ask for any.
+(def- header-facts ((x dwarf/Dwarf) (lines (list str))) -> str !try
+  (if (null lines) ""
+    (let* ((line (car lines)) (ws (if (s/starts-with line ";;; C ") (s/split-ws line) nil)))
+      (cat (cond ((s/starts-with line ";;; C types: ") (type-facts x (after ws 3)))
+                 ((s/starts-with line ";;; C fields: ") (field-facts x (nth 3 ws) (after ws 4)))
+                 ((s/starts-with line ";;; C constants: ") (constant-facts x (after ws 3)))
+                 (t ""))
+           (header-facts x (cdr lines))))))
+
+;; The words of xs after the first n.
+(def- after ((xs (list str)) (n i64)) -> (list str) (if (fx= n 0) xs (after (cdr xs) (fx- n 1))))
+
+;; Writes the facts that text asks for to path, from the debug information in image.
+(def- facts-file! ((image str) (text str) (path str)) -> str (!fs !fs-ro !try)
+  (let ((x (dwarf/dwarf-new (dwarf/load-image image))))
+    (write-file path (header-facts x (s/split-lines text)))
+    path))
+
+;; The linker flag that lets dlsym find the global names of the program itself.
+(def- export-flag ((target str)) -> str
+  (if (s/ends-with target "-darwin") "-Wl,-export_dynamic" "-Wl,--export-dynamic"))
+
+;; The words of xs before and after "--link".
+(def- split-link ((xs (list str)) (acc (list str))) -> (pair (list str) (list str))
+  (cond ((null xs) (error "run_driver: no --link"))
+        ((equal (car xs) "--link") (cons (reverse acc) (cdr xs)))
+        (t (split-link (cdr xs) (cons (car xs) acc)))))
+
+;; Builds the driver that av describes, runs it, and checks its last line.
+(def- drive! ((av (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (nth 0 av)) (name (nth 1 av)) (mode (nth 3 av)) (cc (nth 4 av))
+         (parts (split-link (cdr (cdr (cdr (cdr (cdr av))))) nil)) (flags (car parts))
+         (exe (sh/path-join dir (cat name "-" (nth 2 av))))
+         (text (source-text name)) (names (c-names text "(c/global \"" 11 0 (c-names text "\"c_rt_" 3 0 nil)))
+         (aln (alien-object! (driver-path name) (cat exe ".aln.o") (list "--lib-dir" "lib" "--lib-dir" (lib-root))))
+         (state (alien-object! (cat (lib-root) "/w18_pure_drivers/driver_state.als") (cat exe ".state.o")
+                               (list "--allow-static-mut")))
+         (target (host-target))
+         (c-objs (if (null flags) nil (list (runtime-object! cc flags names (cat exe ".c")) (export-flag target))))
+         (_l (must-run! (cat "link " name) (cons cc
+                                                 (append (list "-O2" aln state) c-objs (cdr parts)
+                                                         (list "-o" exe "-pthread" "-ldl" "-lm"))) ""))
+         ;; The linker of Darwin leaves the debug information in the object.
+         (image (if (and (pairp c-objs) (s/ends-with target "-darwin")) (car c-objs) exe))
+         (run (cons exe (if (null flags) nil (list (facts-file! image text (cat exe ".facts")) target))))
+         (vg (if (equal mode "memcheck") (or (sh/which "valgrind") (error "valgrind not found")) ""))
+         (checks (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all"
+                       "--errors-for-leak-kinds=all"))
+         (out (must-run! exe (if (equal vg "") run (vgs/valgrind-argv (str vg) dir (append checks run))) ""))
+         (lines (reverse (s/split-lines (s/trim out)))))
+    (if (equal (car lines) (cat "PASS " name)) (progn (print (car lines)) 0)
+      (error (cat exe " did not end with PASS " name ": " out)))))
+
+;; Either form of the command line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((av (cdr (sys-argv))))
+    (if (equal (car av) "object") (progn (alien-object! (nth 1 av) (nth 2 av) nil) 0) (drive! av))))

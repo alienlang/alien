@@ -1,0 +1,20 @@
+;;; Calls of runtime functions that answer with a text, or with an error code and a message.
+
+(module cuda_graph_drivers.runtime_calls
+  (import w18_pure_drivers.driver_kit :as k)
+  (export call argv not-ready)
+
+  ;; Calls f with buffers for a reply of 256 bytes, a code of 64 and a message of 256. Gives what f returned, the
+  ;; reply and the code, and with 1 for want-msg also the message.
+  (def call ((f (fn (int int int) any !ffi)) (want-msg i64)) -> (list any) !ffi
+    (k/scope
+      (let* ((reply (k/zbuf 256)) (code (k/zbuf 64)) (msg (k/zbuf 256)) (r (f reply code msg)))
+        (cons r (cons (k/cstr-at reply 256)
+                      (cons (k/cstr-at code 64) (if (fx= want-msg 1) (list (k/cstr-at msg 256)) nil)))))))
+
+  ;; CUDA_ERROR_NOT_READY, the answer of a stream or an event that still has work.
+  (def not-ready () -> i64 600)
+
+  ;; An array of pointers to the C strings words.
+  (def argv ((words (list str))) -> int !ffi
+    (k/i64s (k/listing (lambda ((i i64)) -> any (k/cstr (nth i words))) (len words)))))
