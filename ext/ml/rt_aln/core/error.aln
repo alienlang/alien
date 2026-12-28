@@ -1,0 +1,89 @@
+;;; ext/ml/rt_aln/core/error.aln -- Error values shared by every module of the pure Alien ML runtime.
+;;; A fallible call returns (ok . value) or (err . RtErr); an RtErr holds a wire code and a message.
+;;; Codes are the ERR_* strings that clients already match in alien-ml-rt replies. Works under --caps none.
+
+(module core.error
+  (export RtErr make-RtErr RtErr-p RtErr-code RtErr-msg
+          ERR-INVALID-ARG ERR-NO-CUDA ERR-CUDA ERR-OOM ERR-NOT-FOUND ERR-DTYPE ERR-SHAPE ERR-IO
+          ERR-SESSION-POISONED ERR-UNKNOWN-VERB ERR-INTERNAL ERR-CUDA-INIT-FAIL ERR-UNSUPPORTED ERR-STALE-HANDLE
+          ERR-STOPPED cuda-rc-code
+          rt-ok rt-err rt-ok? rt-val rt-err-code rt-err-msg)
+
+  ;; Runtime error: a stable wire code for programs and a message for people.
+  (struct RtErr (code str) (msg str))
+
+  ;; An argument is malformed or out of range.
+  (def ERR-INVALID-ARG () -> str "ERR_INVALID_ARG")
+
+  ;; No usable CUDA driver or device on this host.
+  (def ERR-NO-CUDA () -> str "ERR_NO_CUDA")
+
+  ;; A CUDA driver or CUDA library call failed.
+  (def ERR-CUDA () -> str "ERR_CUDA")
+
+  ;; Host or device memory ran out.
+  (def ERR-OOM () -> str "ERR_OOM")
+
+  ;; A named library, symbol, handle or file does not exist.
+  (def ERR-NOT-FOUND () -> str "ERR_NOT_FOUND")
+
+  ;; The element type is unknown or not supported by the operation.
+  (def ERR-DTYPE () -> str "ERR_DTYPE")
+
+  ;; Tensor shapes do not fit the operation.
+  (def ERR-SHAPE () -> str "ERR_SHAPE")
+
+  ;; A file or socket operation failed.
+  (def ERR-IO () -> str "ERR_IO")
+
+  ;; An earlier failure left the session unusable.
+  (def ERR-SESSION-POISONED () -> str "ERR_SESSION_POISONED")
+
+  ;; The request names a verb that the runtime does not have.
+  (def ERR-UNKNOWN-VERB () -> str "ERR_UNKNOWN_VERB")
+
+  ;; A runtime invariant is broken.
+  (def ERR-INTERNAL () -> str "ERR_INTERNAL")
+
+  ;; CUDA is present, but the driver or the device could not be started.
+  (def ERR-CUDA-INIT-FAIL () -> str "ERR_CUDA_INIT_FAIL")
+
+  ;; The loaded driver or library version lacks the operation.
+  (def ERR-UNSUPPORTED () -> str "ERR_UNSUPPORTED")
+
+  ;; The handle belongs to no live tensor.
+  (def ERR-STALE-HANDLE () -> str "ERR_STALE_HANDLE")
+
+  ;; A supervisor or signal told a shared-memory worker to stop. This is a clean, requested end of the ring, so
+  ;; it stays distinct from ERR_CLOSED (ordinary cleanup) and ERR_TIMEOUT (nothing arrived in time).
+  (def ERR-STOPPED () -> str "ERR_STOPPED")
+
+  ;; Wire code for a nonzero CUresult: out of memory (2) and no device (100) have codes of their own.
+  (def cuda-rc-code ((rc i64)) -> str
+    (cond ((fx= rc 2) (ERR-OOM)) ((fx= rc 100) (ERR-NO-CUDA)) (t (ERR-CUDA))))
+
+  ;; Wraps a success value as (ok . v).
+  (def rt-ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Builds the failure (err . RtErr) from a wire code and a message.
+  (def rt-err ((code str) (msg str)) -> (pair sym any)
+    (cons 'err (make-RtErr code msg)))
+
+  ;; True for a success result.
+  (def rt-ok? ((r (pair sym any))) -> bool
+    (eq (car r) 'ok))
+
+  ;; Returns the success value; raises code and message when r is an error, so that no caller uses an RtErr as a value.
+  (def rt-val ((r (pair sym any))) -> any
+    (if (rt-ok? r)
+      (cdr r)
+      (error (cat "rt-val: " (rt-err-code r) ": " (rt-err-msg r)))))
+
+  ;; Returns the wire code of an error, or "" for a success result.
+  (def rt-err-code ((r (pair sym any))) -> str
+    (if (rt-ok? r) "" (RtErr-code (cdr r))))
+
+  ;; Returns the message of an error, or "" for a success result.
+  (def rt-err-msg ((r (pair sym any))) -> str
+    (if (rt-ok? r) "" (RtErr-msg (cdr r)))))

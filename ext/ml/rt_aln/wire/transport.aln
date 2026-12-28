@@ -1,0 +1,600 @@
+;;; ext/ml/rt_aln/wire/transport.aln -- Unix socket, blob, shared memory and signal transport for the pure Alien ML runtime.
+;;; Mirrors the daemon paths in ext/ml/alien_ml_rt.c and ext/ml/rt_shm.h through (extern-c ...) POSIX calls, with no C
+;;; code of its own. Linux glibc on x86-64 and aarch64, because open flags and struct stat offsets differ between them.
+;;; Objects that own memory keep it in C allocations. A WireBlob from blob-read-safe goes to blob-free!, one from
+;;; blob-mmap-safe goes to blob-munmap!, and a reader or shared region goes to its own close call, exactly once.
+;;; Link with: build/alien -O2 --caps all --lib-dir lib --lib-dir ext/ml/rt_aln --file app.aln --link-exe app \
+;;;          --link-lib dl --link-lib pthread --link-lib m
+
+(module wire.transport
+  (export WireLine make-wireline wireline-p WireLine-status WireLine-text
+          WireBlob make-wireblob wireblob-p WireBlob-ptr WireBlob-nbytes
+          WireShm make-wireshm wireshm-p WireShm-ptr WireShm-nbytes WireShm-fd
+          transport-max-line-bytes transport-max-blob-read-bytes
+          wire-line-ok wire-line-eof wire-line-too-long wire-line-io wire-line-nul wire-line-cr wire-line-stopped
+          transport-errno daemon-pid daemon-ppid fd-close
+          fd-read-exact fd-write-exact fd-write-str
+          fd-reader-new fd-read-line! fd-reader-free!
+          unix-listen unix-accept unix-connect unix-unlink
+          dir-open-safe valid-blob-name? blob-read-safe blob-write-safe blob-mmap-safe
+          blob-free! blob-munmap! blob-unlink-safe shm-create-safe shm-close!
+          install-daemon-signals! daemon-stop-requested?)
+
+  ;; One line frame. Text excludes the LF, and an end of file frame carries the unterminated bytes the peer left.
+  (struct WireLine (status i64) (text str))
+
+  ;; Bytes a blob call owns. A failure is ptr 0 and nbytes -1, so an empty mapped blob, ptr 0 and nbytes 0, differs.
+  (struct WireBlob (ptr i64) (nbytes i64))
+
+  ;; A shared mapping and the descriptor that holds its lock. A failure is ptr 0, nbytes -1 and fd -1.
+  (struct WireShm (ptr i64) (nbytes i64) (fd i64))
+
+  ;; The C cap RT_MAX_LINE_BYTES. It counts the whole frame, so a line holds one byte less than this.
+  (def transport-max-line-bytes () -> i64 16777216)
+
+  ;; The C cap RT_MAX_BLOB_READ_BYTES for plans, batches and code, as opposed to tensor uploads.
+  (def transport-max-blob-read-bytes () -> i64 268435456)
+
+  ;; A complete line, ready to parse.
+  (def wire-line-ok () -> i64 0)
+
+  ;; The peer closed. Text holds any partial line, which the C daemon drops rather than running.
+  (def wire-line-eof () -> i64 1)
+
+  ;; No LF arrived within the cap. The reader stays dead, because byte boundaries after this point mean nothing.
+  (def wire-line-too-long () -> i64 2)
+
+  ;; The reader or cap was invalid, or reading failed for a reason other than a signal.
+  (def wire-line-io () -> i64 3)
+
+  ;; A complete line that held a NUL byte. It is consumed, so the next line still reads cleanly.
+  (def wire-line-nul () -> i64 4)
+
+  ;; A complete line that held a CR byte. It is consumed, so the next line still reads cleanly.
+  (def wire-line-cr () -> i64 5)
+
+  ;; SIGTERM or SIGINT is pending. Partial bytes stay buffered, and the caller should shut the connection down.
+  (def wire-line-stopped () -> i64 6)
+
+  ;; POSIX calls. open and openat always take a mode: the extra register is harmless without O_CREAT, and one
+  ;; declaration then serves every caller.
+
+  (extern-c c-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-openat "openat" ((dirfd i32) (name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-ftruncate "ftruncate" ((fd i32) (len i64)) -> i32)
+  (extern-c c-flock "flock" ((fd i32) (op i32)) -> i32)
+  (extern-c c-unlink "unlink" ((path c-str)) -> i32)
+  (extern-c c-unlinkat "unlinkat" ((dirfd i32) (name c-str) (flags i32)) -> i32)
+  (extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+  ;; mmap and signal return i64 rather than a pointer, because MAP_FAILED and SIG_ERR are both -1. An
+  ;; unsigned pointer turns that small failure into a BigInt, and the fixnum comparison meant to clean up
+  ;; after it raises instead of running.
+  (extern-c c-mmap "mmap" ((addr i64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> i64)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c c-socket "socket" ((domain i32) (kind i32) (proto i32)) -> i32)
+  (extern-c c-bind "bind" ((fd i32) (addr c-ptr) (len u32)) -> i32)
+  (extern-c c-listen "listen" ((fd i32) (backlog i32)) -> i32)
+  (extern-c c-accept4 "accept4" ((fd i32) (addr c-ptr) (len c-ptr) (flags i32)) -> i32)
+  (extern-c c-connect "connect" ((fd i32) (addr c-ptr) (len u32)) -> i32)
+  (extern-c c-poll "poll" ((fds c-ptr) (n u64) (timeout-ms i32)) -> i32)
+  (extern-c c-signal "signal" ((sig i32) (handler i64)) -> i64)
+  (extern-c c-sigemptyset "sigemptyset" ((set c-ptr)) -> i32)
+  (extern-c c-sigaddset "sigaddset" ((set c-ptr) (sig i32)) -> i32)
+  (extern-c c-sigprocmask "sigprocmask" ((how i32) (set c-ptr) (old c-ptr)) -> i32)
+  (extern-c c-sigpending "sigpending" ((set c-ptr)) -> i32)
+  (extern-c c-sigismember "sigismember" ((set c-ptr) (sig i32)) -> i32)
+  (extern-c c-getpid "getpid" () -> i32)
+  (extern-c c-getppid "getppid" () -> i32)
+  (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((count u64) (sz u64)) -> c-ptr)
+  (extern-c c-realloc "realloc" ((p c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memmove "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memchr "memchr" ((p c-ptr) (byte i32) (n u64)) -> c-ptr)
+
+  ;; This thread's errno. Cleanup after a failure can change it, so treat it as a hint for a message, not a result.
+  (def transport-errno () -> i64 !ffi
+    (let ((ep (c-errno-loc)))
+      (if (fx= ep 0) 0 (ffi-read-i32 ep 0))))
+
+  ;; This process id, for session directory names.
+  (def daemon-pid () -> i64 !ffi
+    (c-getpid))
+
+  ;; The parent process id. A daemon checks it again after arming parent death, in case the parent already left.
+  (def daemon-ppid () -> i64 !ffi
+    (c-getppid))
+
+  ;; Closes a descriptor, ignoring a negative one. It never retries on EINTR, where the descriptor state is unclear.
+  (def fd-close ((fd i64)) -> bool !ffi
+    (if (fx< fd 0) nil (fx= (c-close fd) 0)))
+
+  ;; True when a byte occurs in s.
+  (def- has-byte-p ((s str) (b i64)) -> bool
+    (fx>= (bytes-find-byte s 0 b) 0))
+
+  ;; Linux architecture
+
+  ;; True on aarch64, from machine at offset 260 of struct utsname. Anything else takes the x86-64 layout, which is
+  ;; why the header names the two hosts this module supports.
+  (def- host-aarch64? () -> bool !ffi
+    (let* ((ub (ffi-alloc-buf 1024))
+           (rc (c-uname ub))
+           (machine (if (fx= rc 0) (ffi-read-cstr (fx+ ub 260) 65) "")))
+      (ffi-free-buf ub 1024)
+      (equal machine "aarch64")))
+
+  ;; Open flags for one job. x86-64 and aarch64 agree on O_CREAT 64, O_EXCL 128, O_NONBLOCK 2048 and O_CLOEXEC
+  ;; 524288, then part ways: O_DIRECTORY is 65536 against 16384, and O_NOFOLLOW is 131072 against 32768.
+  (def- open-flags ((a64 bool) (job i64)) -> i64
+    (cond
+      ;; O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK
+      ((fx= job 0) (if a64 559104 657408))
+      ;; O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, with no O_TRUNC until fstat has seen a regular file
+      ((fx= job 1) (if a64 559169 657473))
+      ;; O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+      ((fx= job 2) (if a64 573440 720896))
+      ;; O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC
+      (t (if a64 557250 655554))))
+
+  ;; Exact descriptor I/O
+
+  ;; Bytes for the next syscall, capped at the 16 MiB RT_IO_CHUNK_BYTES. Linux itself caps one read or write well
+  ;; below what a multi-gigabyte tensor needs, and a single cap keeps both directions honest.
+  (def- io-chunk ((left i64)) -> i64
+    (if (fx> left 16777216) 16777216 left))
+
+  ;; True when a block of nbytes can start at buf. A null pointer is fine only when there is nothing to move.
+  (def- io-block-p ((fd i64) (buf i64) (nbytes i64)) -> bool
+    (and (fx>= fd 0) (fx>= nbytes 0) (or (fx= nbytes 0) (not (fx= buf 0)))))
+
+  ;; The read loop of rt_fd_rw_exact: EINTR retries, a short read continues, and 0 means the peer is done.
+  (def- read-loop ((fd i64) (buf i64) (nbytes i64) (off i64)) -> i64 !ffi
+    (if (fx>= off nbytes)
+      nbytes
+      (let ((n (c-read fd (fx+ buf off) (io-chunk (fx- nbytes off)))))
+        (cond
+          ((fx> n 0) (read-loop fd buf nbytes (fx+ off n)))
+          ((fx= n 0) off)
+          ((fx= (transport-errno) 4) (read-loop fd buf nbytes off))
+          (t -1)))))
+
+  ;; Reads nbytes into buf, or as many as arrive. Returns nbytes on a full read, the smaller count when the peer
+  ;; ends the stream first, and -1 on an error, so a caller never mistakes a truncated payload for a whole one.
+  (def fd-read-exact ((fd i64) (buf i64) (nbytes i64)) -> i64 !ffi
+    (if (io-block-p fd buf nbytes) (read-loop fd buf nbytes 0) -1))
+
+  ;; The write loop of rt_fd_rw_exact. A 0 return with bytes left is an error there, and it is one here too.
+  (def- write-loop ((fd i64) (buf i64) (nbytes i64) (off i64)) -> i64 !ffi
+    (if (fx>= off nbytes)
+      nbytes
+      (let ((n (c-write fd (fx+ buf off) (io-chunk (fx- nbytes off)))))
+        (cond
+          ((fx> n 0) (write-loop fd buf nbytes (fx+ off n)))
+          ((and (fx< n 0) (fx= (transport-errno) 4)) (write-loop fd buf nbytes off))
+          (t -1)))))
+
+  ;; Writes all nbytes from buf, following short writes and retrying EINTR. Returns nbytes, or -1 when some prefix
+  ;; may already be on the wire. Install the daemon signals first, or a closed socket raises SIGPIPE instead.
+  (def fd-write-exact ((fd i64) (buf i64) (nbytes i64)) -> i64 !ffi
+    (if (io-block-p fd buf nbytes) (write-loop fd buf nbytes 0) -1))
+
+  ;; Writes every byte of s, NUL bytes included, and returns its length or -1. The copy is what makes that true:
+  ;; a c-str argument would end at the first NUL.
+  (def fd-write-str ((fd i64) (s str)) -> i64 !ffi
+    (let ((n (len s)))
+      (cond
+        ((fx< fd 0) -1)
+        ((fx= n 0) 0)
+        (t (let ((buf (c-malloc n)))
+             (if (fx= buf 0)
+               -1
+               (progn (ffi-write-bytes buf n s)
+                      (let* ((rc (fd-write-exact fd buf n)) (err (transport-errno)))
+                        (c-free buf)
+                        ;; free may touch errno, and EPIPE is the one thing the caller wants to see.
+                        (if (fx= rc -1) (ffi-write-i32 (c-errno-loc) 0 err))
+                        rc))))))))
+
+  ;; Signals
+
+  ;; True when SIGINT (2) or SIGTERM (15) sits pending in the sigset_t at set. sigpending leaves both queued, so
+  ;; the kernel itself is the shutdown flag and no later check can miss a signal an earlier one consumed.
+  (def- stop-pending-in ((set i64)) -> bool !ffi
+    (and (fx= (c-sigpending set) 0)
+         (or (fx= (c-sigismember set 2) 1) (fx= (c-sigismember set 15) 1))))
+
+  ;; True once SIGTERM or SIGINT has arrived since install-daemon-signals!. False before that call, because the
+  ;; default disposition would have ended the process instead of queueing anything.
+  (def daemon-stop-requested? () -> bool !ffi
+    (let* ((set (ffi-alloc-buf 128))
+           (stop (stop-pending-in set)))
+      (ffi-free-buf set 128)
+      stop))
+
+  ;; Ignores SIGPIPE, then blocks SIGTERM and SIGINT so they queue for daemon-stop-requested?. The C daemon sets a
+  ;; sig_atomic_t from a handler instead, but an Alien trampoline is not async-signal-safe: it would re-enter the
+  ;; runtime in whatever state the signal found it, GC included. Blocking also means accept and read never wake
+  ;; with EINTR, so unix-accept and fd-read-line! below poll in short slices and check the flag between them.
+  ;; Call this before starting threads, since threads inherit the mask of whoever created them.
+  (def install-daemon-signals! () -> bool !ffi
+    (let* ((set (ffi-alloc-buf 128))
+           (pipe (c-signal 13 1))
+           (rc (and (not (fx= pipe -1))
+                    (fx= (c-sigemptyset set) 0)
+                    (fx= (c-sigaddset set 2) 0)
+                    (fx= (c-sigaddset set 15) 0)
+                    (fx= (c-sigprocmask 0 set 0) 0))))
+      (ffi-free-buf set 128)
+      rc))
+
+  ;; Waits until fd can be read, in 100 ms poll slices. Returns 1 when poll reports anything at all, errors and
+  ;; hangups included, because the read or accept that follows describes them better than this could. Returns 0
+  ;; when a stop is pending and -1 when poll itself fails. Scratch holds the pollfd at 0 and a sigset_t at 64.
+  (def- wait-readable-loop ((fd i64) (scratch i64)) -> i64 !ffi
+    (if (stop-pending-in (fx+ scratch 64))
+      0
+      (progn (ffi-write-i32 scratch 0 fd)
+             ;; events is a short at 4 and revents a short at 6, so one word sets POLLIN and clears revents.
+             (ffi-write-i32 scratch 4 1)
+             (let ((n (c-poll scratch 1 100)))
+               (cond
+                 ((fx> n 0) 1)
+                 ((fx= n 0) (wait-readable-loop fd scratch))
+                 ((fx= (transport-errno) 4) (wait-readable-loop fd scratch))
+                 (t -1))))))
+
+  ;; wait-readable-loop with its scratch owned here, so no caller can leak it on an early return.
+  (def- wait-readable ((fd i64)) -> i64 !ffi
+    (let* ((scratch (ffi-alloc-buf 256))
+           (rc (wait-readable-loop fd scratch)))
+      (ffi-free-buf scratch 256)
+      rc))
+
+  ;; Buffered line reader
+  ;;
+  ;; A reader is a 64-byte C block, because it has to change under its caller: fd at 0, buffer at 8, capacity at
+  ;; 16, start at 24, scan at 32, end at 40 and state at 48. Bytes from start to end are pending, and scan marks
+  ;; how far the LF search already went, so a peer that dribbles a long line cannot make the search quadratic.
+  ;; State is 0 while live, then 1 at end of file, 2 after an I/O error and 3 after a line passed the cap.
+
+  ;; One i64 field of a reader.
+  (def- rget ((r i64) (off i64)) -> i64 !ffi
+    (ffi-read-i64-fx r off))
+
+  ;; Stores one i64 field of a reader.
+  (def- rset! ((r i64) (off i64) (val i64)) -> nil !ffi
+    (ffi-write-i64 r off val))
+
+  ;; A reader over fd with a 64 KiB buffer, or 0 when memory runs out. It borrows fd and never closes it.
+  (def fd-reader-new ((fd i64)) -> i64 !ffi
+    (if (fx< fd 0)
+      0
+      (let* ((r (c-calloc 1 64))
+             (buf (if (fx= r 0) 0 (c-malloc 65536))))
+        (if (or (fx= r 0) (fx= buf 0))
+          (progn (c-free r) 0)
+          (progn (rset! r 0 fd) (rset! r 8 buf) (rset! r 16 65536) r)))))
+
+  ;; Frees a reader and its buffer, leaving the descriptor open. A 0 reader is fine.
+  (def fd-reader-free! ((r i64)) -> nil !ffi
+    (if (fx= r 0)
+      nil
+      (progn (c-free (rget r 8)) (c-free r) nil)))
+
+  ;; Makes room for another read and returns true when there is some. Compacting comes first, since pipelined
+  ;; requests usually leave most of the buffer spent rather than full, and growth doubles from there.
+  (def- reader-room! ((r i64)) -> bool !ffi
+    (cond
+      ((fx> (rget r 24) 0)
+       (let ((start (rget r 24)))
+         (if (fx> (rget r 40) start)
+           (c-memmove (rget r 8) (fx+ (rget r 8) start) (fx- (rget r 40) start)))
+         (rset! r 32 (fx- (rget r 32) start))
+         (rset! r 40 (fx- (rget r 40) start))
+         (rset! r 24 0)
+         (reader-room! r)))
+      ((fx< (rget r 40) (rget r 16)) t)
+      (t (let* ((cap (fx* (rget r 16) 2))
+                (buf (c-realloc (rget r 8) cap)))
+           (if (fx= buf 0)
+             nil
+             (progn (rset! r 8 buf) (rset! r 16 cap) t))))))
+
+  ;; Marks a reader dead with a state and returns the matching frame.
+  (def- reader-dead ((r i64) (state i64) (status i64)) -> WireLine !ffi
+    (rset! r 48 state)
+    (make-wireline status ""))
+
+  ;; Offset of a byte in buf from lo to hi, or -1. memchr does the scanning, so a 16 MiB line costs one pass.
+  (def- find-byte ((buf i64) (lo i64) (hi i64) (b i64)) -> i64 !ffi
+    (if (fx>= lo hi)
+      -1
+      (let ((hit (c-memchr (fx+ buf lo) b (fx- hi lo))))
+        (if (fx= hit 0) -1 (fx- hit buf)))))
+
+  ;; The frame for a line ending just before nl, consumed either way. NUL is reported before CR, as the C loop
+  ;; does when a line carries both.
+  (def- reader-line ((r i64) (nl i64)) -> WireLine !ffi
+    (let* ((start (rget r 24))
+           (buf (rget r 8))
+           (text (if (fx= nl start) "" (ffi-read-str (fx+ buf start) (fx- nl start))))
+           (status (cond
+                     ((fx>= (find-byte buf start nl 0) 0) (wire-line-nul))
+                     ((fx>= (find-byte buf start nl 13) 0) (wire-line-cr))
+                     (t (wire-line-ok)))))
+      (rset! r 24 (fx+ nl 1))
+      (rset! r 32 (fx+ nl 1))
+      (if (fx= (rget r 24) (rget r 40))
+        (progn (rset! r 24 0) (rset! r 32 0) (rset! r 40 0)))
+      (make-wireline status text)))
+
+  ;; Reads once into the buffer's free tail. Returns the byte count, 0 at end of file, -2 for a stop and -1 for
+  ;; an error. EINTR and EAGAIN both go back to the wait, since neither says anything about the connection.
+  (def- reader-fill! ((r i64)) -> i64 !ffi
+    (let ((ready (wait-readable (rget r 0))))
+      (cond
+        ((fx= ready 0) -2)
+        ((fx< ready 0) -1)
+        (t (let* ((room (fx- (rget r 16) (rget r 40)))
+                  (n (c-read (rget r 0) (fx+ (rget r 8) (rget r 40)) (if (fx> room 65536) 65536 room))))
+             (cond
+               ((fx>= n 0) n)
+               ((or (fx= (transport-errno) 4) (fx= (transport-errno) 11)) (reader-fill! r))
+               (t -1)))))))
+
+  ;; The reader loop once the arguments check out. A buffered line always wins over a pending stop, because the
+  ;; peer already paid for those bytes and the caller checks the flag between requests anyway.
+  (def- reader-loop ((r i64) (max-bytes i64)) -> WireLine !ffi
+    (let ((nl (find-byte (rget r 8) (rget r 32) (rget r 40) 10)))
+      (cond
+        ((fx>= nl 0)
+         (if (fx> (fx- (fx+ nl 1) (rget r 24)) max-bytes) (reader-dead r 3 (wire-line-too-long)) (reader-line r nl)))
+        (t (rset! r 32 (rget r 40))
+           (cond
+             ((fx>= (fx- (rget r 40) (rget r 24)) max-bytes) (reader-dead r 3 (wire-line-too-long)))
+             ((fx= (rget r 48) 1)
+              (let ((text (if (fx= (rget r 24) (rget r 40))
+                            ""
+                            (ffi-read-str (fx+ (rget r 8) (rget r 24)) (fx- (rget r 40) (rget r 24))))))
+                (rset! r 24 0) (rset! r 32 0) (rset! r 40 0)
+                (make-wireline (wire-line-eof) text)))
+             ((not (reader-room! r)) (reader-dead r 2 (wire-line-io)))
+             (t (let ((n (reader-fill! r)))
+                  (cond
+                    ((fx> n 0) (rset! r 40 (fx+ (rget r 40) n)) (reader-loop r max-bytes))
+                    ((fx= n 0) (rset! r 48 1) (reader-loop r max-bytes))
+                    ((fx= n -2) (make-wireline (wire-line-stopped) ""))
+                    (t (reader-dead r 2 (wire-line-io)))))))))))
+
+  ;; Reads one LF-terminated line from reader. max-bytes caps the whole frame including the LF, matching
+  ;; RT_MAX_LINE_BYTES, and the buffer never holds more than that cap plus one 64 KiB read of pipelined bytes, so
+  ;; a peer cannot trade an endless line for memory. Pipelined lines stay buffered between calls, so a caller must
+  ;; not mix this with raw reads on the same descriptor: the reader may already hold the bytes those reads want.
+  ;; Pass the same cap every time, since shrinking it can condemn bytes that arrived legally under a larger one.
+  (def fd-read-line! ((r i64) (max-bytes i64)) -> WireLine !ffi
+    (cond
+      ((or (fx= r 0) (fx< max-bytes 1) (fx> max-bytes 268435456)) (make-wireline (wire-line-io) ""))
+      ((fx= (rget r 48) 2) (make-wireline (wire-line-io) ""))
+      ((fx= (rget r 48) 3) (make-wireline (wire-line-too-long) ""))
+      (t (reader-loop r max-bytes))))
+
+  ;; Unix-domain sockets
+
+  ;; True when path fits sun_path with its terminator and holds no NUL. Linux gives sun_path 108 bytes, which is
+  ;; why session directories have to stay short.
+  (def- sock-path-p ((path str)) -> bool
+    (and (fx> (len path) 0) (fx< (len path) 108) (not (has-byte-p path 0))))
+
+  ;; A zeroed sockaddr_un for path: AF_UNIX as a short at 0, then the bytes at 2. 110 bytes in all, and the
+  ;; caller frees the block with that same size.
+  (def- sock-addr ((path str)) -> i64 !ffi
+    (let ((addr (ffi-alloc-buf 110)))
+      (ffi-write-i32 addr 0 1)
+      (ffi-write-bytes (fx+ addr 2) (len path) path)
+      addr))
+
+  ;; Binds, tightens the socket file to 0600 and listens with the C backlog. On any failure it closes the socket
+  ;; and unlinks what bind created, so a retry does not have to guess who owns the path.
+  (def- listen-on ((fd i64) (path str) (addr i64)) -> i64 !ffi
+    (cond
+      ((not (fx= (c-bind fd addr 110) 0)) (c-close fd) -1)
+      ((and (fx= (c-chmod path 384) 0) (fx= (c-listen fd 4) 0)) fd)
+      (t (c-close fd) (c-unlink path) -1)))
+
+  ;; Listens on a Unix stream socket at path, close-on-exec and 0600, or returns -1. It does not unlink an
+  ;; existing path: the C daemon binds inside a fresh 0700 session directory, and deleting whatever a caller
+  ;; points at would be a worse habit than failing with EADDRINUSE.
+  (def unix-listen ((path str)) -> i64 !ffi
+    (if (not (sock-path-p path))
+      -1
+      (let ((fd (c-socket 1 524289 0)))
+        (if (fx< fd 0)
+          -1
+          (let* ((addr (sock-addr path))
+                 (rc (listen-on fd path addr)))
+            (ffi-free-buf addr 110)
+            rc)))))
+
+  ;; Connects to a Unix stream socket at path, close-on-exec, or returns -1 with nothing left open.
+  (def unix-connect ((path str)) -> i64 !ffi
+    (if (not (sock-path-p path))
+      -1
+      (let ((fd (c-socket 1 524289 0)))
+        (if (fx< fd 0)
+          -1
+          (let* ((addr (sock-addr path))
+                 (rc (c-connect fd addr 110)))
+            (ffi-free-buf addr 110)
+            (if (fx= rc 0) fd (progn (c-close fd) -1)))))))
+
+  ;; Accepts one connection, close-on-exec, waiting in poll slices so a pending stop ends the wait. Returns -1
+  ;; both for that stop and for a real error, and daemon-stop-requested? tells them apart. A client that leaves
+  ;; before the accept (ECONNABORTED 103) sends the loop around again rather than costing the daemon its socket.
+  (def unix-accept ((lfd i64)) -> i64 !ffi
+    (if (fx< lfd 0)
+      -1
+      (let ((ready (wait-readable lfd)))
+        (if (not (fx= ready 1))
+          -1
+          (let ((fd (c-accept4 lfd 0 0 524288)))
+            (cond
+              ((fx>= fd 0) fd)
+              ((or (fx= (transport-errno) 4) (fx= (transport-errno) 11) (fx= (transport-errno) 103)) (unix-accept lfd))
+              (t -1)))))))
+
+  ;; Removes a socket file at shutdown. Paths that could not have been bound are refused.
+  (def unix-unlink ((path str)) -> bool !ffi
+    (if (sock-path-p path) (fx= (c-unlink path) 0) nil))
+
+  ;; Safe blobs under a directory descriptor
+
+  ;; True when name is one plain path component: nonempty, at most 255 bytes, not a dot entry, and free of slashes
+  ;; and NUL bytes. This check plus openat is what keeps blobs inside the session directory, and it runs before
+  ;; any syscall sees the name.
+  (def valid-blob-name? ((name str)) -> bool
+    (and (fx> (len name) 0)
+         (fx<= (len name) 255)
+         (not (equal name "."))
+         (not (equal name ".."))
+         (not (has-byte-p name 47))
+         (not (has-byte-p name 0))))
+
+  ;; Opens a directory without following a symlink at the last component, for use as a blob dir-fd, or -1.
+  (def dir-open-safe ((path str)) -> i64 !ffi
+    (if (or (fx= (len path) 0) (has-byte-p path 0))
+      -1
+      (c-open path (open-flags (host-aarch64?) 2) 0)))
+
+  ;; Size of fd when fstat sees a regular file, else -1. st_size sits at 48 on both hosts, while st_mode is a
+  ;; word at 24 on x86-64 and at 16 on aarch64. Fifos, devices and directories all fail here, whatever they named.
+  (def- fstat-reg-size ((fd i64) (a64 bool)) -> i64 !ffi
+    (let* ((st (ffi-alloc-buf 256))
+           (rc (c-fstat fd st))
+           (mode (ffi-read-u32 st (if a64 16 24)))
+           (sz (ffi-read-i64-fx st 48)))
+      (ffi-free-buf st 256)
+      (if (and (fx= rc 0) (fx= (fxand mode 61440) 32768) (fx>= sz 0)) sz -1)))
+
+  ;; The failed blob, distinct from an empty one.
+  (def- blob-failed () -> WireBlob
+    (make-wireblob 0 -1))
+
+  ;; Reads an opened regular file whole. The second fstat matters: a file that grew or shrank while it was being
+  ;; read would otherwise hand back a prefix of one version wearing the size of another.
+  (def- blob-read-fd ((fd i64) (a64 bool) (sz i64)) -> WireBlob !ffi
+    (let ((buf (c-malloc (fx+ sz 1))))
+      (cond
+        ((fx= buf 0) (blob-failed))
+        ((and (fx= (fd-read-exact fd buf sz) sz) (fx= (fstat-reg-size fd a64) sz))
+         (progn (ffi-write-u8 buf sz 0) (make-wireblob buf sz)))
+        (t (progn (c-free buf) (blob-failed))))))
+
+  ;; Reads a blob whole, up to max-bytes, with a NUL byte after the data. O_NONBLOCK keeps a planted fifo from
+  ;; wedging the open, O_NOFOLLOW refuses symlinks outright, and fstat then has to see a regular file of an
+  ;; allowed size before anything allocates. A hard link inside the directory still opens, exactly as in C, which
+  ;; is one reason the session directory itself stays 0700.
+  (def blob-read-safe ((dir-fd i64) (name str) (max-bytes i64)) -> WireBlob !ffi
+    (if (or (fx< dir-fd 0) (not (valid-blob-name? name)) (fx< max-bytes 0))
+      (blob-failed)
+      (let* ((a64 (host-aarch64?))
+             (fd (c-openat dir-fd name (open-flags a64 0) 0)))
+        (if (fx< fd 0)
+          (blob-failed)
+          (let* ((sz (fstat-reg-size fd a64))
+                 (blob (if (and (fx>= sz 0) (fx<= sz max-bytes)) (blob-read-fd fd a64 sz) (blob-failed))))
+            (c-close fd)
+            blob)))))
+
+  ;; Writes an opened blob, returning 0 when written, 1 when fstat refused the file kind, and 2 when a regular
+  ;; file was truncated or partly written. Only the last case earns an unlink: a planted fifo with a reader
+  ;; attached opens fine, and deleting other people's fixtures is not this call's job.
+  (def- blob-write-fd ((fd i64) (a64 bool) (ptr i64) (nbytes i64)) -> i64 !ffi
+    (cond
+      ((fx< (fstat-reg-size fd a64) 0) 1)
+      ((and (fx= (c-ftruncate fd 0) 0) (fx= (fd-write-exact fd ptr nbytes) nbytes)) 0)
+      (t 2)))
+
+  ;; Creates or replaces a blob with nbytes from ptr, at 0600. Existing regular files are truncated in place,
+  ;; because the daemon creates a blob empty and fills it by name later. Symlinks and fifos are refused, and a
+  ;; failed write unlinks the name so nobody consumes a partial download. That unlink can in principle remove a
+  ;; file someone swapped in mid-write, which the 0700 session directory is there to prevent.
+  (def blob-write-safe ((dir-fd i64) (name str) (ptr i64) (nbytes i64)) -> bool !ffi
+    (if (or (fx< dir-fd 0) (not (valid-blob-name? name)) (fx< nbytes 0) (and (fx> nbytes 0) (fx= ptr 0)))
+      nil
+      (let* ((a64 (host-aarch64?))
+             (fd (c-openat dir-fd name (open-flags a64 1) 384)))
+        (if (fx< fd 0)
+          nil
+          (let ((rc (blob-write-fd fd a64 ptr nbytes)))
+            (c-close fd)
+            (if (fx= rc 2) (c-unlinkat dir-fd name 0))
+            (fx= rc 0))))))
+
+  ;; Maps a blob read-only and private, with the same name, symlink, fifo and size checks as blob-read-safe and no
+  ;; heap copy. An empty file maps to ptr 0 and nbytes 0. Whoever truncates the file afterwards can still turn a
+  ;; later touch into SIGBUS, and nothing here guards that; the C SIGBUS recovery belongs with the mmap consumer.
+  (def blob-mmap-safe ((dir-fd i64) (name str) (max-bytes i64)) -> WireBlob !ffi
+    (if (or (fx< dir-fd 0) (not (valid-blob-name? name)) (fx< max-bytes 0))
+      (blob-failed)
+      (let* ((a64 (host-aarch64?))
+             (fd (c-openat dir-fd name (open-flags a64 0) 0)))
+        (if (fx< fd 0)
+          (blob-failed)
+          (let* ((sz (fstat-reg-size fd a64))
+                 (blob (cond
+                         ((or (fx< sz 0) (fx> sz max-bytes)) (blob-failed))
+                         ((fx= sz 0) (make-wireblob 0 0))
+                         (t (let ((p (c-mmap 0 sz 1 2 fd 0)))
+                              (if (fx<= p 0) (blob-failed) (make-wireblob p sz)))))))
+            (c-close fd)
+            blob)))))
+
+  ;; Frees a blob that blob-read-safe allocated. Failed and already-empty blobs are fine.
+  (def blob-free! ((b WireBlob)) -> nil !ffi
+    (c-free (WireBlob-ptr b)))
+
+  ;; Unmaps a blob from blob-mmap-safe. The empty mapping needs nothing.
+  (def blob-munmap! ((b WireBlob)) -> bool !ffi
+    (if (or (fx= (WireBlob-ptr b) 0) (fx<= (WireBlob-nbytes b) 0))
+      t
+      (fx= (c-munmap (WireBlob-ptr b) (WireBlob-nbytes b)) 0)))
+
+  ;; Removes one blob by its checked name, for blob release and shutdown cleanup.
+  (def blob-unlink-safe ((dir-fd i64) (name str)) -> bool !ffi
+    (if (and (fx>= dir-fd 0) (valid-blob-name? name)) (fx= (c-unlinkat dir-fd name 0) 0) nil))
+
+  ;; Shared memory file
+
+  ;; Locks, sizes and maps an exclusively created shared file. Failure closes the descriptor and unlinks the
+  ;; name, leaving the directory as it was found.
+  (def- shm-map ((dir-fd i64) (name str) (fd i64) (nbytes i64)) -> WireShm !ffi
+    (let* ((ready (and (fx= (c-flock fd 6) 0) (fx= (c-ftruncate fd nbytes) 0)))
+           (p (if ready (c-mmap 0 nbytes 3 1 fd 0) -1)))
+      (if (fx<= p 0)
+        (progn (c-close fd) (c-unlinkat dir-fd name 0) (make-wireshm 0 -1 -1))
+        (make-wireshm p nbytes fd))))
+
+  ;; Creates the shared ring file the way rt_shm_init does: a checked name under the session directory rather than
+  ;; shm_open, O_EXCL at 0600, an exclusive flock held for the region's life so clients can probe it, then a shared
+  ;; read-write mapping. An existing name fails instead of being reused, symlinks included.
+  (def shm-create-safe ((dir-fd i64) (name str) (nbytes i64)) -> WireShm !ffi
+    (if (or (fx< dir-fd 0) (not (valid-blob-name? name)) (fx<= nbytes 0))
+      (make-wireshm 0 -1 -1)
+      (let ((fd (c-openat dir-fd name (open-flags (host-aarch64?) 3) 384)))
+        (if (fx< fd 0) (make-wireshm 0 -1 -1) (shm-map dir-fd name fd nbytes)))))
+
+  ;; Unmaps a shared region and closes its descriptor, which drops the lock. The name stays until the caller
+  ;; unlinks it, matching the C cleanup order where clients may still be looking at the file.
+  (def shm-close! ((shm WireShm)) -> bool !ffi
+    (let ((unmapped (if (or (fx= (WireShm-ptr shm) 0) (fx<= (WireShm-nbytes shm) 0))
+                      t
+                      (fx= (c-munmap (WireShm-ptr shm) (WireShm-nbytes shm)) 0))))
+      (if (fx>= (WireShm-fd shm) 0) (c-close (WireShm-fd shm)))
+      unmapped)))
