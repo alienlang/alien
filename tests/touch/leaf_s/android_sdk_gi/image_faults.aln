@@ -1,0 +1,238 @@
+;;; Live JVM image release, drawable-clear and epoch fault checks (parts 23 to 25), spliced into part 19 by
+;;; android_sdk_gi.pool_image.
+
+(module android_sdk_gi.image_faults
+  (import android_sdk_leaf_s_fixture_src :only (jvm-src))
+  (export jvm-runner-part-23 jvm-runner-part-24 jvm-runner-part-25)
+  ;; Return part 23 of the live JVM test runner (a throwing step 2 release that must still release every other
+  ;; queued key before clearAll(), and a nested publish whose focus event must survive a later abort).
+  (def jvm-runner-part-23 () -> str
+    (jvm-src
+      (lns 2 "/* Swap the loader's waiters for a map whose next remove (a cancelling release) throws once boom[0]. */"
+        "@SuppressWarnings({\"unchecked\", \"serial\"})"
+        "static void armReleaseFault(AndroidWave3ImageLoader loader, final boolean[] boom) {"
+        "  java.util.HashMap<Object, Object> throwing = new java.util.HashMap<Object, Object>() {"
+        "    @Override"
+        "    public Object remove(Object key) {"
+        "      if (!boom[0]) return super.remove(key);"
+        "      boom[0] = false;"
+        "      throw new IllegalStateException(\"release\");"
+        "    }"
+        "  };")
+      (reflect-field 4 "AndroidWave3ImageLoader.class" "\"waiters\""
+        (lns 6 "throwing.putAll((java.util.Map<Object, Object>) f.get(loader));"
+          "f.set(loader, throwing);"))
+      (lns 2 "}")
+      (w3-fn "runReleaseFaultChecks" (:refs t :keys 6 :armed 1 :ids (550 551 560 561))
+        (lns 4 "for (int id = 550; id <= 551; id++) {")
+        (ops 6 "b" (asset "id" "\"photo_\" + (id - 427)") (seed "k[id - 550]" "id" t))
+        (lns 4 "}")
+        (ops 4 "b" (commit 53))
+        (lns 4 "for (int id = 550; id <= 551; id++) {")
+        (ops 6 "b" (asset "id" "\"photo_\" + (id - 425)") (seed "k[id - 548]" "id" t))
+        (lns 4 "}"
+          "/* Step 2 releases 551's photo_124 first and its waiters.remove throws: 550's photo_123 still unpins. */"
+          "final boolean[] boom = new boolean[] {true};"
+          "armReleaseFault(loader, boom);")
+        (try-threw 4 t
+          (ops 6 "b" (commit 54)))
+        (lns 4 "chk(threw && !boom[0] && ((java.util.List<?>) field(b, \"commitReleaseKeys\")).isEmpty()"
+          "    && k[2].equals(recOf(b, 550).committedImageKey) && k[3].equals(recOf(b, 551).committedImageKey)"
+          "    && ((android.widget.ImageView) recOf(b, 551).view).getDrawable() != null,"
+          "    \"a throwing step 2 release still releases every other queued key and commits both hits\");"
+          "/* Node 560's cache hit stages a focus root, publishes from inside the commit, then aborts. */"
+          "final int[] focused = new int[1];"
+          "recOf(b, 561).view = focusProbe(ctx, focused);")
+        (hook-run 4 "recOf(b, 560).view"
+          (lns 8 "setFocusRoot(b, 561L);")
+          (ops 8 "b" (commit 56) (abort)))
+        (ops 4 "b" (photo-seed "k[4]" 560 127 t) (arm) (commit 55))
+        (lns 4 "chk(!armed[0] && focused[0] == 1 && k[4].equals(recOf(b, 560).committedImageKey),"
+          "    \"a nested publish sends its focus event before a later abort\");"
+          "b.clearAll();")
+        (sync 4
+          (lns 6 "chk(refs.isEmpty() && cache.releaseCacheEntry(k[0]) && cache.releaseCacheEntry(k[2])"
+            "    && cache.releaseCacheEntry(k[3]) && cache.releaseCacheEntry(k[4]),"
+            "    \"clearAll() leaves every key released past the throw evictable\");"
+            "chk(cache.releaseCacheEntry(k[1]), \"the key whose release threw is unpinned and evictable too\");"))
+        (lns 4 "b.destroy();"
+          "runDestroyFaultChecks();"))))
+
+  ;; Return part 24 of the live JVM test runner (a throwing drawable clear inside a re-entrant destroyView must not
+  ;; strand the cache-hit pin, a throwing live clear must not pool the old drawable, and an abort after a nested
+  ;; publish must not cancel the navigation transition that publish launched).
+  (def jvm-runner-part-24 () -> str
+    (jvm-src
+      (lns 2 "/* An ImageView running `hook` after its next non-null bitmap once `armed[0]` is set, and throwing from"
+        " * setImageDrawable(null) (before clearing) once `boom[0]` is set. */"
+        "static android.widget.ImageView bomb(Context ctx, final boolean[] armed, final Runnable hook,"
+        "    final boolean[] boom) {")
+      (iv-sub 4 "return"
+        ("setImageBitmap(android.graphics.Bitmap bm)"
+          (lns 8 "super.setImageBitmap(bm);"
+            "if (bm != null && armed[0]) {"
+            "  armed[0] = false;"
+            "  hook.run();"
+            "}"))
+        ("setImageDrawable(android.graphics.drawable.Drawable d)"
+          (lns 8 "if (d == null && boom[0]) {"
+            "  boom[0] = false;"
+            "  throw new IllegalStateException(\"drawable clear\");"
+            "}"
+            "super.setImageDrawable(d);")))
+      (lns 2 "}"
+        "static void put(Object o, String name, Object v) {")
+      (reflect-field 4 "o.getClass()" "name"
+        (lns 6 "f.set(o, v);"))
+      (lns 2 "}")
+      (w3-fn "runDestroyFaultChecks" (:keys 2 :armed 1 :boom 1 :dirty t :ids (570 571 580))
+        (lns 4
+          "/* Node 570's cache-hit setter destroys 570, whose drawable clear throws: the hit is still unpinned. */"
+          "final AndroidViewTypes.NodeRecord r570 = recOf(b, 570);"
+          "r570.view = bomb(ctx, armed, new Runnable() {"
+          "  public void run() {"
+          "    boom[0] = true;"
+          "    b.destroyView(570);"
+          "  }"
+          "}, boom);")
+        (ops 4 "b" (photo 570 130))
+        (lns 4 "k[0] = seed(cache, r570.pendingImageKey, true);"
+          "armed[0] = true;")
+        (try-threw 4 t
+          (ops 6 "b" (commit 60)))
+        (lns 4 "chk(threw && !armed[0] && !boom[0] && recOf(b, 570) == null && (r570.dirtyFlags & dirty) != 0,"
+          "    \"a throwing drawable clear in a re-entrant destroyView rethrows and stays dirty\");"
+          "/* Node 571's live drawable clear throws: it stays dirty, so destroying it clears before pooling. */"
+          "final AndroidViewTypes.NodeRecord r571 = recOf(b, 571);"
+          "final android.widget.ImageView v571 = bomb(ctx, armed, null, boom);"
+          "r571.view = v571;"
+          "AndroidViewTypes.setNodeImageResource(r571, 7);"
+          "boom[0] = true;")
+        (try-threw 4 nil
+          (ops 6 "b" (photo 571 131)))
+        (lns 4 "chk(threw && !boom[0] && v571.getDrawable() != null && (r571.dirtyFlags & dirty) != 0,"
+          "    \"a throwing live drawable clear keeps the node dirty\");")
+        (ops 4 "b" (destroy 571) (mk 572 "IMAGE"))
+        (lns 4 "chk(recOf(b, 572).view == v571 && v571.getDrawable() == null,"
+          "    \"the pooled view of a node whose live clear threw carries no old drawable\");"
+          "/* Node 580's cache hit stages a nav snapshot, publishes it from inside the commit, then aborts. */"
+          "final Object presenter = field(b, \"modalPresenter\");"
+          "final Object[] nav = new Object[1];")
+        (hook-run 4 "recOf(b, 580).view"
+          (lns 8 "put(presenter, \"pendingTransitionBitmap\", new android.graphics.Bitmap(8, 8));"
+            "put(presenter, \"pendingTransitionPlan\", new com.alien.touch.AlienNavTransition.TransitionPlan("
+            "    com.alien.touch.AlienNavTransition.Kind.PUSH, com.alien.touch.AlienNavTransition.STYLE_SLIDE,"
+            "    0L, 0L));")
+          (ops 8 "b" (commit 62))
+          (lns 8 "nav[0] = field(presenter, \"activeTransitionAnimator\");"
+            "b.onCandidateAborted();"))
+        (ops 4 "b" (photo-seed "k[1]" 580 132 t) (arm) (commit 61))
+        (lns 4 "chk(!armed[0] && nav[0] != null && field(presenter, \"activeTransitionAnimator\") == nav[0]"
+          "    && !(Boolean) field(nav[0], \"cancelled\"),"
+          "    \"an abort after a nested publish keeps the navigation transition that publish launched\");"
+          "b.clearAll();")
+        (sync 4
+          (lns 6 "chk(cache.releaseCacheEntry(k[0]) && cache.releaseCacheEntry(k[1]),"
+            "    \"clearAll() leaves the hit of a destroy whose drawable clear threw evictable\");"))
+        (lns 4 "b.destroy();"
+          "runImageEpochChecks();")
+        (ok-log 4 "live JVM throwing drawable clear unpins the"
+          " re-entrantly destroyed hit, never pools the old drawable, an abort keeps a published" " transition"))))
+
+  ;; Return part 25 of the live JVM test runner (a drawable published from inside the drawable clear keeps the
+  ;; node dirty for destroyView, and an empty asset id settles the bundled asset before its tint callback; an icon
+  ;; installed from an asset id's drawable setter keeps its scale and tint).
+  (def jvm-runner-part-25 () -> str
+    (jvm-src
+      (w3-fn "runImageEpochChecks" (:unchecked t :keys 1 :armed 1 :dirty t)
+        (ops 4 "b" (img 590))
+        (lns 4 "/* Node 590's placeholder clear publishes a cache hit onto the same view and incarnation. */"
+          "final AndroidViewTypes.NodeRecord r590 = recOf(b, 590);")
+        (iv-sub 4 "final android.widget.ImageView v590 ="
+          ("setImageDrawable(android.graphics.drawable.Drawable d)"
+            (lns 8 "super.setImageDrawable(d);"
+              "if (d == null && armed[0]) {"
+              "  armed[0] = false;"
+              "  k[0] = seed(cache, r590.pendingImageKey, true);")
+            (ops 10 "b" (commit 70))
+            (lns 8 "}")))
+        (lns 4 "r590.view = v590;"
+          "AndroidViewTypes.setNodeImageResource(r590, 7);"
+          "final long inc = r590.incarnation;")
+        (ops 4 "b" (arm) (photo 590 140))
+        (lns 4 "chk(!armed[0] && k[0] != null && k[0].equals(r590.committedImageKey) && r590.incarnation == inc"
+          "    && v590.getDrawable() != null && (r590.dirtyFlags & dirty) != 0,"
+          "    \"a cache hit published from inside the drawable clear keeps the node dirty\");")
+        (ops 4 "b" (destroy 590) (mk 591 "IMAGE"))
+        (lns 4 "chk(recOf(b, 591).view == v590 && v590.getDrawable() == null,"
+          "    \"destroyView clears the re-entrant hit before pooling, so the next node obtains a clean view\");")
+        (ops 4 "b" (clear) (end))
+        (lns 4 "/* Node 592's empty asset id tint callback re-enters setFrame past the old asset's loaded bucket. */"
+          "final AndroidViewBackend c = new AndroidViewBackend(ctx, new FrameLayout(ctx));"
+          "((java.util.Map<String, Integer>) field(c, \"drawableIdCache\")).put(\"photo_ph\", 7);"
+          "AmProtocol.LongSet pend = (AmProtocol.LongSet) field(c, \"pendingAssetNodes\");"
+          "long bundled = TextMeasureCache.NF_HAS_BUNDLED_ASSET;"
+          "c.createView(592, AmProtocol.VIEW_IMAGE);"
+          "final AndroidViewTypes.NodeRecord r592 = recOf(c, 592);"
+          "final int[] n = new int[2];")
+        (iv-sub 4 "r592.view ="
+          ("setImageResource(int res)"
+            (lns 8 "super.setImageResource(res);"
+              "n[0]++;"))
+          ("setImageTintList(android.content.res.ColorStateList l)"
+            (lns 8 "super.setImageTintList(l);"
+              "if (l == null && armed[0]) {"
+              "  armed[0] = false;"
+              "  int before = n[0];"
+              "  c.setFrame(592, 0, 0, 16000, 16000);"
+              "  n[1] = n[0] - before;"
+              "}")))
+        (ops 4 "c" (prop-s 592 "IMAGE_PLACEHOLDER" "\"photo_ph\"") (batch-begin) (photo 592 9))
+        (lns 4 "pend.remove(592);"
+          "r592.state[35] = 256L;"
+          "r592.loadedAssetId = \"photo_9\";"
+          "c.endApplyBatch();"
+          "chk(n[0] == 1 && (r592.state[1] & bundled) != 0L && !pend.contains(592),"
+          "    \"photo_9 loaded at bucket 256\");"
+          "r592.dirtyFlags |= AndroidViewTypes.DIRTY_IMAGE_TINT;"
+          "armed[0] = true;"
+          "c.setPropString(592, AmProtocol.PROP_ASSET_ID, \"\");"
+          "chk(!armed[0] && n[1] == 0 && (r592.state[1] & bundled) == 0L && r592.state[35] == 0L"
+          "    && r592.loadedAssetId.isEmpty() && !pend.contains(592),"
+          "    \"an empty asset id resets the bundled asset before its tint callback re-enters setFrame\");"
+          "/* Node 593's drawable setters nest an icon in an empty id clear and a drawable resource set. */"
+          "((java.util.Map<String, Integer>) field(c, \"drawableIdCache\")).put(\"icon:star\", 9);"
+          "c.createView(593, AmProtocol.VIEW_IMAGE);"
+          "final AndroidViewTypes.NodeRecord r593 = recOf(c, 593);"
+          "final Runnable nest = () -> {"
+          "  if (armed[0]) {"
+          "    armed[0] = false;"
+          "    c.setPropString(593, AmProtocol.PROP_ASSET_ID, \"icon:star\");"
+          "  }"
+          "};")
+        (iv-sub 4 "final android.widget.ImageView v593 ="
+          ("setImageDrawable(android.graphics.drawable.Drawable d)"
+            (lns 8 "super.setImageDrawable(d);"
+              "if (d == null) nest.run();"))
+          ("setImageResource(int res)"
+            (lns 8 "super.setImageResource(res);"
+              "if (res == 7) nest.run();")))
+        (lns 4 "r593.view = v593;"
+          "c.setPropString(593, AmProtocol.PROP_ASSET_ID, \"photo_ph\");"
+          "r593.hasFgColor = true;"
+          "r593.fgColorArgb = 0xFF00AA00;"
+          "for (String asset : new String[] {\"\", \"photo_ph\"}) {"
+          "  armed[0] = true;"
+          "  c.setPropString(593, AmProtocol.PROP_ASSET_ID, asset);"
+          "  android.content.res.ColorStateList tint = v593.getImageTintList();"
+          "  chk(!armed[0] && r593.isIcon && \"icon:star\".equals(r593.assetId) && v593.getDrawable() != null"
+          "      && v593.getScaleType() == android.widget.ImageView.ScaleType.FIT_CENTER"
+          "      && tint != null && tint.getDefaultColor() == 0xFF00AA00,"
+          "      \"an icon nested in asset id '\" + asset + \"' keeps its FIT_CENTER scale and tint\");"
+          "}"
+          "c.destroy();"
+          "runAssetStaleChecks();")
+        (ok-log 4 "live JVM re-entrant drawable publish stays dirty,"
+          " an empty asset id never upgrades the old asset from its tint callback, a nested icon keeps"
+          " its scale and tint"))))
+)
