@@ -1,149 +1,456 @@
-;;; Freestanding Typed Alien-S gate steps for the wait-free four-slot media ring.
-;;; Permit state lives in adsp_os_media_state.als and block moves live in adsp_os_media_gate_s.aln.
-;;; These steps own every argument check, permit chase, authorization decision, cap, and mute around
-;;; the caller callbacks, because Typed Alien-S has no indirect C calls. The C unit therefore only
-;;; supplies stack buffers and invokes a hook or kernel when a step asks for one.
-;;; Layouts come from adsp_os_media_gate.h: a 15,744-byte ring whose permit pointer sits at byte 264,
-;;; an 88-byte permit snapshot whose revocation generation is word 8, and public result codes
-;;; -1 (bad argument), 0, 1 (muted before), 2 (muted after), 3 (dropped when full), and 4 (empty).
-;;; Build both defining modules with --emit-leaf-sigs, then build this module with --alien-s --hidden
-;;; --allow-fp-simd --verify-ir, the --allow-extern-leaf list in adsp_os_media_gate.c, and
-;;; --emit-header adsp_os_media_gate_leaf_s.h.
+;;; Zero-GC OS media gate. The three build entries below share the C11 layouts
+;;; in adsp_os_media_gate.h. Atomics use the byte or word index of a named field.
+;;; Keep state public, block moves hidden and self-contained, and callback steps
+;;; hidden with a link-time signature check for each import.
 
-(extern-leaf adsp_s_omg_prod_begin ((ring (slice u8 mut)) (frames i64)) -> i64)
-(extern-leaf adsp_s_omg_prod_copy ((ring (slice u8 mut)) (src (ptr f32)) (frames i64)) -> i64)
-(extern-leaf adsp_s_omg_prod_commit ((ring (slice u8 mut)) (frames i64) (now_ms i64) (rev_gen i64) (ok i64)) -> i64)
-(extern-leaf adsp_s_omg_cons_peek ((ring (slice u8)) (meta (ptr u64 mut))) -> i64)
-(extern-leaf adsp_s_omg_cons_finish ((ring (slice u8 mut)) (out_cap (ptr f32 mut)) (n i64) (auth i64)) -> i64)
-(extern-leaf adsp_s_omg_u32_op ((dst (ptr f32 mut)) (src (ptr f32)) (n i64) (val_u32 i64)) -> i64)
-(extern-leaf adsp_os_media_permit_read_valid ((shm (ptr u64)) (expected (ptr u64)) (now_ms i64) (block_ms i64)
-                                              (out (ptr u64 mut))) -> i64)
+;; The mirror for each C-ABI record, plus the consumer's scratch metadata.
+(def media-layouts ()
+  '((struct-layout adsp_permit_tuple
+      (boot_id u64) (sensor u64) (sess_id u64) (sess_epoch u64)
+      (power_epoch u64) (display_epoch u64))
+    (struct-layout adsp_permit_shm
+      (seq u64)
+      (boot_id u64) (sensor u64) (sess_id u64) (sess_epoch u64)
+      (power_epoch u64) (display_epoch u64)
+      (expires_ms u64) (revocation_gen u64) (valid u64) (rail_ok u64))
+    (struct-layout adsp_permit_snapshot
+      (seq u64) (tuple adsp_permit_tuple)
+      (expires_ms u64) (revocation_gen u64) (valid u64) (rail_ok u64))
+    (struct-layout adsp_os_media_block
+      (rev_gen u64) (capture_ms u64) (frames u32) (validity u32)
+      (pcm (array f32 960)))
+    (struct-layout adsp_os_media_ring
+      (head u64 :align 128) (tail u64 :align 128) (dropped_blocks u64 :align 128)
+      (permit_shm c-ptr) (slots (array adsp_os_media_block 4)))
+    (struct-layout adsp_os_media_peek (frames u64) (validity u64) (rev_gen u64))))
 
-;; Turn the permit address stored in a ring back into a read-only typed pointer.
-(def- permit-ptr ((addr i64)) -> (values (ptr u64) i64) (return (values addr 0)))
+;; Build without --hidden and with --emit-leaf-sigs.
+(def media-state () (append (media-layouts) (media-state-leaves)))
 
-;; Supply the null source that makes the block leaf fill rather than copy.
-(def- no-f32 ((addr i64)) -> (values (ptr f32) i64) (return (values addr 0)))
+;; Build with --hidden --allow-fp-simd --emit-leaf-sigs.
+(def media-blocks () (append (media-layouts) (media-block-leaves) (media-block-word-leaf)))
 
-;; Read and validate the ring's permit into snap, failing closed when the stored pointer is null.
-(def- permit-ok ((ring (slice u8 mut)) (expected (ptr u64)) (now_ms i64) (block_ms i64) (snap (ptr u64 mut))) -> i64
-  (let ((addr i64 (load-u64 ring 264)))
-    (if (= addr 0) (return 0))
-    (let-mv ((shm (ptr u64)) (_z i64)) (call-leaf permit-ptr addr)
-      (return (call-leaf adsp_os_media_permit_read_valid shm expected now_ms block_ms snap)))))
+;; Build with --hidden --allow-fp-simd and the import allowlist in the C wrapper.
+(def media-gate () (append (media-layouts) (media-gate-leaves)))
 
-;; Fill n frames with float bits, which scrubs a buffer when the bits are zero.
-(def- fill-f32 ((dst (ptr f32 mut)) (n i64) (bits i64)) -> i64
-  (let-mv ((src (ptr f32)) (_z i64)) (call-leaf no-f32 0)
-    (return (call-leaf adsp_s_omg_u32_op dst src n bits))))
+;; Typed Alien-S forms for state leaves.
+(def media-state-leaves ()
+  '(
+    ;; Read the seqlock once per attempt, optionally validate it, and write only a successful snapshot.
+    ;; Keeping fields in registers avoids a stack buffer, so ThreadSanitizer builds verify too.
+    (def- permit-read ((shm (ptr u64)) (expected (ptr u64)) (now_ms i64) (block_ms i64)
+                       (out (ptr u64 mut)) (check i64)) -> i64
+      (let ((tries i64 0))
+        (while (< tries 64)
+          (let ((s1 i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm seq) 3) :acquire)))
+            (if (= (bit-and s1 1) 0)
+              (let* ((boot_id i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm boot_id) 3) :relaxed))
+                     (sensor i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm sensor) 3) :relaxed))
+                     (sess_id i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm sess_id) 3) :relaxed))
+                     (sess_epoch i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm sess_epoch) 3) :relaxed))
+                     (power_epoch i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm power_epoch) 3) :relaxed))
+                     (display_epoch i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm display_epoch) 3) :relaxed))
+                     (expires_ms i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm expires_ms) 3) :relaxed))
+                     (gen i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm revocation_gen) 3) :relaxed))
+                     (valid i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm valid) 3) :relaxed))
+                     (rail i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm rail_ok) 3) :relaxed)))
+                (fence-acq)
+                (if (= s1 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm seq) 3) :relaxed))
+                  (progn
+                    (if (!= check 0)
+                      (progn
+                        (if (or (!= boot_id (ptr-load-u64 expected (shr (offsetof adsp_permit_tuple boot_id) 3)))
+                                (!= sensor (ptr-load-u64 expected (shr (offsetof adsp_permit_tuple sensor) 3)))
+                                (!= sess_id (ptr-load-u64 expected (shr (offsetof adsp_permit_tuple sess_id) 3)))
+                                (!= sess_epoch (ptr-load-u64 expected (shr (offsetof adsp_permit_tuple sess_epoch) 3)))
+                                (!= power_epoch (ptr-load-u64 expected (shr (offsetof adsp_permit_tuple power_epoch) 3)))
+                                (!= display_epoch (ptr-load-u64 expected (shr (offsetof adsp_permit_tuple display_epoch) 3))))
+                          (return 0))
+                        (if (or (!= valid 1) (!= rail 1) (= expires_ms 0) (= block_ms 0)) (return 0))
+                        (if (u> block_ms (- -1 now_ms)) (return 0))
+                        (if (or (u> (+ now_ms block_ms) expires_ms) (u>= now_ms expires_ms)) (return 0))))
+                    (if (not (ptr-null? out))
+                      (progn
+                        (ptr-put-u64! out (shr (offsetof adsp_permit_snapshot seq) 3) s1)
+                        (ptr-put-u64! out (shr (+ (offsetof adsp_permit_snapshot tuple) (offsetof adsp_permit_tuple boot_id)) 3) boot_id)
+                        (ptr-put-u64! out (shr (+ (offsetof adsp_permit_snapshot tuple) (offsetof adsp_permit_tuple sensor)) 3) sensor)
+                        (ptr-put-u64! out (shr (+ (offsetof adsp_permit_snapshot tuple) (offsetof adsp_permit_tuple sess_id)) 3) sess_id)
+                        (ptr-put-u64! out (shr (+ (offsetof adsp_permit_snapshot tuple) (offsetof adsp_permit_tuple sess_epoch)) 3) sess_epoch)
+                        (ptr-put-u64! out (shr (+ (offsetof adsp_permit_snapshot tuple) (offsetof adsp_permit_tuple power_epoch)) 3) power_epoch)
+                        (ptr-put-u64! out (shr (+ (offsetof adsp_permit_snapshot tuple) (offsetof adsp_permit_tuple display_epoch)) 3) display_epoch)
+                        (ptr-put-u64! out (shr (offsetof adsp_permit_snapshot expires_ms) 3) expires_ms)
+                        (ptr-put-u64! out (shr (offsetof adsp_permit_snapshot revocation_gen) 3) gen)
+                        (ptr-put-u64! out (shr (offsetof adsp_permit_snapshot valid) 3) valid)
+                        (ptr-put-u64! out (shr (offsetof adsp_permit_snapshot rail_ok) 3) rail)))
+                    (return 1))))))
+          (set! tries (+ tries 1))))
+      (return 0))
 
-;; Validate a producer block, claim ring space, check the permit, and copy the block into its slot.
-;; A zero result asks the wrapper for the mid-copy hook and then the post step; anything else is final.
-(def adsp_s_omg_gate_prod_pre ((ring (slice u8 mut)) (expected (ptr u64)) (src (ptr f32)) (frames i64)
-                               (now_ms i64) (block_ms i64) (snap (ptr u64 mut))) -> i64
-  (if (or (slice-null? ring) (< (len ring) 15744) (ptr-null? expected) (ptr-null? src)
-          (= frames 0) (> frames 960) (= (load-u64 ring 264) 0))
-    (return -1))
-  (let ((br i64 (call-leaf adsp_s_omg_prod_begin ring frames)))
-    (if (!= br 0) (return br))
-    (if (= (call-leaf permit-ok ring expected now_ms block_ms snap) 0)
-      (progn
-        (call-leaf adsp_s_omg_prod_commit ring frames now_ms 0 0)
-        (return 1)))
-    (call-leaf adsp_s_omg_prod_copy ring src frames)
-    (return 0)))
+    ;; Leave the permit page revoked, with an even sequence and a release fence.
+    (def adsp_os_media_permit_init ((shm (ptr u64 mut))) -> i64
+      (if (ptr-null? shm) (return 0))
+      (let ((i i64 0))
+        (while (< i (shr (sizeof adsp_permit_shm) 3))
+          (atomic-store-u64! shm i 0 :relaxed)
+          (set! i (+ i 1))))
+      (fence-rel)
+      (return 0))
 
-;; Revalidate the permit after the mid-copy hook, scrubbing the slot when the generation moved.
-;; Snap still holds the first snapshot, so its generation is read before the second read can replace it.
-(def adsp_s_omg_gate_prod_post ((ring (slice u8 mut)) (expected (ptr u64)) (frames i64)
-                                (now_ms i64) (block_ms i64) (snap (ptr u64 mut))) -> i64
-  (let ((gen0 i64 (ptr-load-u64 snap 8)))
-    (if (or (= (call-leaf permit-ok ring expected now_ms block_ms snap) 0)
-            (!= (ptr-load-u64 snap 8) gen0))
-      (progn
-        (call-leaf adsp_s_omg_prod_commit ring frames now_ms 0 0)
-        (return 2)))
-    (call-leaf adsp_s_omg_prod_commit ring frames now_ms gen0 1)
-    (return 0)))
+    ;; Publish one permit update through the Boehm fenced seqlock, as its only writer.
+    (def adsp_os_media_permit_publish ((shm (ptr u64 mut)) (tuple (ptr u64)) (expires_ms i64)
+                                       (revocation_gen i64) (valid i64) (rail_ok i64)) -> i64
+      (if (or (ptr-null? shm) (ptr-null? tuple)) (return 0))
+      (let ((s i64 (atomic-load-u64 shm (shr (offsetof adsp_permit_shm seq) 3) :relaxed)))
+        (atomic-store-u64! shm (shr (offsetof adsp_permit_shm seq) 3) (+ s 1) :relaxed)
+        (fence-rel)
+        (let ((i i64 0))
+          (while (< i (shr (sizeof adsp_permit_tuple) 3))
+            (atomic-store-u64! shm (+ (shr (offsetof adsp_permit_shm boot_id) 3) i) (ptr-load-u64 tuple i) :relaxed)
+            (set! i (+ i 1))))
+        (atomic-store-u64! shm (shr (offsetof adsp_permit_shm expires_ms) 3) expires_ms :relaxed)
+        (atomic-store-u64! shm (shr (offsetof adsp_permit_shm revocation_gen) 3) revocation_gen :relaxed)
+        (atomic-store-u64! shm (shr (offsetof adsp_permit_shm valid) 3) valid :relaxed)
+        (atomic-store-u64! shm (shr (offsetof adsp_permit_shm rail_ok) 3) rail_ok :relaxed)
+        (atomic-store-u64! shm (shr (offsetof adsp_permit_shm seq) 3) (+ s 2) :release)
+        (return 0)))
 
-;; Pop one block after revalidating its permit and generation, muting the output on any failure.
-;; The scratch words first hold the peeked metadata and then the permit snapshot.
-(def- consume-core ((ring (slice u8 mut)) (expected (ptr u64)) (now_ms i64) (block_ms i64)
-                    (out_cap (ptr f32 mut)) (out_frames (ptr u32 mut)) (out_validity (ptr u32 mut))
-                    (scratch (ptr u64 mut))) -> i64
-  (if (or (slice-null? ring) (< (len ring) 15744) (ptr-null? expected) (ptr-null? out_cap)
-          (ptr-null? out_frames) (ptr-null? out_validity) (= (load-u64 ring 264) 0))
-    (return -1))
-  (let ((pk i64 (call-leaf adsp_s_omg_cons_peek ring scratch)))
-    (if (<= pk 0)
-      (progn
-        (ptr-put-u32! out_frames 0 0)
-        (ptr-put-u32! out_validity 0 0)
-        (return (if (= pk 0) 4 -1))))
-    (let* ((n i64 (ptr-load-u64 scratch 0))
-           (validity i64 (ptr-load-u64 scratch 1))
-           (slot_gen i64 (ptr-load-u64 scratch 2))
-           (ok i64 (call-leaf permit-ok ring expected now_ms block_ms scratch))
-           (auth i64 (if (and (> n 0) (= validity 1) (!= ok 0) (= (ptr-load-u64 scratch 8) slot_gen)) 1 0)))
-      (call-leaf adsp_s_omg_cons_finish ring out_cap n auth)
-      (ptr-put-u32! out_frames 0 n)
-      (ptr-put-u32! out_validity 0 auth)
-      (return (if (= auth 1) 0 1)))))
+    ;; Read a consistent permit snapshot, failing closed when the seqlock stays busy.
+    (def adsp_os_media_permit_read_snapshot ((shm (ptr u64)) (out (ptr u64 mut))) -> i64
+      (if (or (ptr-null? shm) (ptr-null? out)) (return 0))
+      (return (call-leaf permit-read shm shm 0 0 out 0)))
 
-;; Export the consumer whole, since it calls no caller code and needs no split around a callback.
-(def adsp_s_omg_gate_consume ((ring (slice u8 mut)) (expected (ptr u64)) (now_ms i64) (block_ms i64)
-                              (out_cap (ptr f32 mut)) (out_frames (ptr u32 mut)) (out_validity (ptr u32 mut))
-                              (scratch (ptr u64 mut))) -> i64
-  (return (call-leaf consume-core ring expected now_ms block_ms out_cap out_frames out_validity scratch)))
+    ;; Check identity, validity, the power rail, and overflow-safe expiry for one snapshot.
+    (def adsp_os_media_permit_read_valid ((shm (ptr u64)) (expected (ptr u64)) (now_ms i64)
+                                          (block_ms i64) (out (ptr u64 mut))) -> i64
+      (if (or (ptr-null? shm) (ptr-null? expected)) (return 0))
+      (return (call-leaf permit-read shm expected now_ms block_ms out 1)))
 
-;; Validate a callback block, consume it, cap its frame count, and say whether it stayed authorized.
-;; Results -1 and 4 are final; 0 means run the post-authorization hook first, and 1 means muted.
-(def adsp_s_omg_gate_proc_begin ((ring (slice u8 mut)) (expected (ptr u64)) (now_ms i64) (block_ms i64)
-                                 (far_end (ptr f32)) (frames_cap i64) (out_speaker (ptr f32 mut))
-                                 (out_send (ptr f32 mut)) (out_frames (ptr u32 mut)) (has_process i64)
-                                 (has_slab i64) (cap_buf (ptr f32 mut)) (validity (ptr u32 mut))
-                                 (scratch (ptr u64 mut))) -> i64
-  (if (or (slice-null? ring) (ptr-null? expected) (ptr-null? far_end) (ptr-null? out_speaker)
-          (ptr-null? out_send) (ptr-null? out_frames) (= frames_cap 0) (> frames_cap 960)
-          (and (!= has_process 0) (= has_slab 0)))
-    (return -1))
-  (let ((rc i64 (call-leaf consume-core ring expected now_ms block_ms cap_buf out_frames validity scratch)))
-    (if (= rc 4)
-      (progn (ptr-put-u32! out_frames 0 0) (return 4)))
-    (if (< rc 0) (return rc))
-    (let* ((n0 i64 (ptr-load-u32 out_frames 0))
-           (n i64 (if (> n0 frames_cap) frames_cap n0)))
-      (ptr-put-u32! out_frames 0 n)
-      (return (if (and (= rc 0) (= (ptr-load-u32 validity 0) 1) (> n 0)) 0 1)))))
+    ;; Bind an empty four-slot ring to its permit page, clearing slots but not the header padding.
+    (def adsp_os_media_ring_init ((ring (ptr u64 mut)) (permit_shm (ptr u64))) -> i64
+      (if (or (ptr-null? ring) (ptr-null? permit_shm)) (return -1))
+      (atomic-store-u64! ring (shr (offsetof adsp_os_media_ring head) 3) 0 :relaxed)
+      (atomic-store-u64! ring (shr (offsetof adsp_os_media_ring tail) 3) 0 :relaxed)
+      (atomic-store-u64! ring (shr (offsetof adsp_os_media_ring dropped_blocks) 3) 0 :relaxed)
+      (ptr-put-u64! ring (shr (offsetof adsp_os_media_ring permit_shm) 3) (ptr-addr permit_shm))
+      (let* ((first i64 (offsetof adsp_os_media_ring slots))
+             (bytes i64 (* (countof adsp_os_media_ring slots) (elem-sizeof adsp_os_media_ring slots)))
+             (end i64 (shr (+ first bytes) 3))
+             (i i64 (shr first 3)))
+        (while (< i end)
+          (ptr-put-u64! ring i 0)
+          (set! i (+ i 1))))
+      (fence-rel)
+      (return 0))
 
-;; Prepare the kernel buffers, or finish without a kernel when the caller supplied none.
-;; Step 10 asks the wrapper to run the kernel on authorized audio and 11 on muted audio; the rest is final.
-(def adsp_s_omg_gate_proc_prepare ((step i64) (cap_buf (ptr f32 mut)) (val_buf (ptr f32 mut)) (far_end (ptr f32))
-                                   (out_speaker (ptr f32 mut)) (out_send (ptr f32 mut)) (n i64)
-                                   (has_process i64)) -> i64
-  (if (= step 0)
-    (progn
-      (call-leaf fill-f32 val_buf n 1065353216)
-      (if (!= has_process 0) (return 10))
+    ;; Return the modular ring occupancy, capped at the four slots a valid ring can hold.
+    (def adsp_os_media_ring_occupancy ((ring (ptr u64))) -> i64
+      (if (ptr-null? ring) (return 0))
+      (let* ((tail i64 (atomic-load-u64 ring (shr (offsetof adsp_os_media_ring tail) 3) :acquire))
+             (head i64 (atomic-load-u64 ring (shr (offsetof adsp_os_media_ring head) 3) :acquire))
+             (occ i64 (- head tail)))
+        (return (if (u> occ (countof adsp_os_media_ring slots)) (countof adsp_os_media_ring slots) occ))))
+
+    ;; Return how many blocks the producer dropped because the ring was full.
+    (def adsp_os_media_ring_dropped ((ring (ptr u64))) -> i64
+      (if (ptr-null? ring) (return 0))
+      (return (atomic-load-u64 ring (shr (offsetof adsp_os_media_ring dropped_blocks) 3) :acquire)))))
+
+;; Typed Alien-S forms for block leaves.
+(def media-block-leaves ()
+  '(
+    ;; Clear the unfilled tail or a whole slot using unaligned SIMD stores.
+    (def- clear-pcm ((pcm (slice f32 mut)) (first i64)) -> i64
+      (let ((i i64 first) (z v128 (v128-splat-f32 (bits->f32 0))))
+        (while (<= (+ i 16) (len pcm))
+          (put-v128-f32! pcm i z)
+          (put-v128-f32! pcm (+ i 4) z)
+          (put-v128-f32! pcm (+ i 8) z)
+          (put-v128-f32! pcm (+ i 12) z)
+          (set! i (+ i 16)))
+        (while (<= (+ i 4) (len pcm))
+          (put-v128-f32! pcm i z)
+          (set! i (+ i 4)))
+        (while (< i (len pcm))
+          (put-f32! pcm i (bits->f32 0))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Scrub a slot before releasing it or publishing a muted block.
+    (def- zero-pcm ((ring (slice u8 mut)) (slot_off i64)) -> i64
+      (field-slice pcm adsp_os_media_block pcm ring slot_off)
+      (return (call-leaf clear-pcm pcm 0)))
+
+    ;; Check producer ring space; on full, increment dropped_blocks (release) and return 3, else 0.
+    (def adsp_s_omg_prod_begin ((ring (slice u8 mut)) (frames i64)) -> i64
+      (if (or (< (len ring) (sizeof adsp_os_media_ring)) (<= frames 0) (> frames (countof adsp_os_media_block pcm))) (return -1))
+      (let* ((h i64 (atomic-load-u64 ring (offsetof adsp_os_media_ring head) :relaxed))
+             (tl i64 (atomic-load-acq-u64 ring (offsetof adsp_os_media_ring tail))))
+        (if (u>= (- h tl) (countof adsp_os_media_ring slots))
+          (let ((d i64 (atomic-load-u64 ring (offsetof adsp_os_media_ring dropped_blocks) :relaxed)))
+            (atomic-store-rel-u64! ring (offsetof adsp_os_media_ring dropped_blocks) (+ d 1))
+            (return 3)))
+        (return 0)))
+
+    ;; Copy the producer block into its active slot, then zero the remaining frames.
+    (def adsp_s_omg_prod_copy ((ring (slice u8 mut)) (src (ptr f32)) (frames i64)) -> i64
+      (if (or (< (len ring) (sizeof adsp_os_media_ring)) (ptr-null? src) (<= frames 0) (> frames (countof adsp_os_media_block pcm))) (return -1))
+      (let* ((h i64 (atomic-load-u64 ring (offsetof adsp_os_media_ring head) :relaxed))
+             (slot_off i64 (+ (offsetof adsp_os_media_ring slots)
+                              (* (bit-and h (- (countof adsp_os_media_ring slots) 1))
+                                 (elem-sizeof adsp_os_media_ring slots))))
+             (i i64 0))
+        (field-slice pcm adsp_os_media_block pcm ring slot_off)
+        (while (<= (+ i 16) frames)
+          (put-v128-f32! pcm i (ptr-load-v128-f32 src i))
+          (put-v128-f32! pcm (+ i 4) (ptr-load-v128-f32 src (+ i 4)))
+          (put-v128-f32! pcm (+ i 8) (ptr-load-v128-f32 src (+ i 8)))
+          (put-v128-f32! pcm (+ i 12) (ptr-load-v128-f32 src (+ i 12)))
+          (set! i (+ i 16)))
+        (while (<= (+ i 4) frames)
+          (put-v128-f32! pcm i (ptr-load-v128-f32 src i))
+          (set! i (+ i 4)))
+        (while (< i frames)
+          (put-f32! pcm i (ptr-load-f32 src i))
+          (set! i (+ i 1)))
+        (call-leaf clear-pcm pcm i)
+        (return 0)))
+
+    ;; Commit producer metadata and release head + 1; a failed check scrubs the slot and its validity.
+    (def adsp_s_omg_prod_commit ((ring (slice u8 mut)) (frames i64) (now_ms i64) (rev_gen i64) (ok i64)) -> i64
+      (if (or (< (len ring) (sizeof adsp_os_media_ring)) (<= frames 0) (> frames (countof adsp_os_media_block pcm))) (return -1))
+      (let* ((h i64 (atomic-load-u64 ring (offsetof adsp_os_media_ring head) :relaxed))
+             (slot_off i64 (+ (offsetof adsp_os_media_ring slots)
+                              (* (bit-and h (- (countof adsp_os_media_ring slots) 1))
+                                 (elem-sizeof adsp_os_media_ring slots)))))
+        (if (= ok 0) (progn (call-leaf zero-pcm ring slot_off)))
+        (field-put! adsp_os_media_block rev_gen ring slot_off (if (= ok 0) 0 rev_gen))
+        (field-put! adsp_os_media_block capture_ms ring slot_off now_ms)
+        (field-put! adsp_os_media_block frames ring slot_off frames)
+        (field-put! adsp_os_media_block validity ring slot_off (if (= ok 0) 0 1))
+        (atomic-store-rel-u64! ring (offsetof adsp_os_media_ring head) (+ h 1))
+        (return 0)))
+
+    ;; Peek consumer slot frames, validity, and generation; returns 1 only when a block is present.
+    (def adsp_s_omg_cons_peek ((ring (slice u8)) (meta (ptr u64 mut))) -> i64
+      (if (or (< (len ring) (sizeof adsp_os_media_ring)) (ptr-null? meta)) (return -1))
+      (let* ((h i64 (atomic-load-acq-u64 ring (offsetof adsp_os_media_ring head)))
+             (tl i64 (atomic-load-u64 ring (offsetof adsp_os_media_ring tail) :relaxed)))
+        (if (= tl h) (return 0))
+        (let* ((slot_off i64 (+ (offsetof adsp_os_media_ring slots)
+                              (* (bit-and tl (- (countof adsp_os_media_ring slots) 1))
+                                 (elem-sizeof adsp_os_media_ring slots))))
+               (n0 i64 (field-get adsp_os_media_block frames ring slot_off))
+               (n i64 (if (> n0 (countof adsp_os_media_block pcm)) (countof adsp_os_media_block pcm) n0)))
+          (ptr-put-u64! meta (shr (offsetof adsp_os_media_peek frames) 3) n)
+          (ptr-put-u64! meta (shr (offsetof adsp_os_media_peek validity) 3) (field-get adsp_os_media_block validity ring slot_off))
+          (ptr-put-u64! meta (shr (offsetof adsp_os_media_peek rev_gen) 3) (field-get adsp_os_media_block rev_gen ring slot_off))
+          (return 1))))
+
+    ;; Copy or mute the consumed block, scrub its slot and metadata, then release tail + 1.
+    (def adsp_s_omg_cons_finish ((ring (slice u8 mut)) (out_cap (ptr f32 mut)) (n i64) (auth i64)) -> i64
+      (if (or (< (len ring) (sizeof adsp_os_media_ring)) (ptr-null? out_cap) (< n 0) (> n (countof adsp_os_media_block pcm))) (return -1))
+      (let* ((tl i64 (atomic-load-u64 ring (offsetof adsp_os_media_ring tail) :relaxed))
+             (slot_off i64 (+ (offsetof adsp_os_media_ring slots)
+                              (* (bit-and tl (- (countof adsp_os_media_ring slots) 1))
+                                 (elem-sizeof adsp_os_media_ring slots))))
+             (i i64 0)
+             (z v128 (v128-splat-u8 0)))
+        (field-slice pcm adsp_os_media_block pcm ring slot_off)
+        (if (!= auth 0)
+          (progn
+            (while (<= (+ i 16) n)
+              (ptr-put-v128-f32! out_cap i (load-v128-f32 pcm i))
+              (ptr-put-v128-f32! out_cap (+ i 4) (load-v128-f32 pcm (+ i 4)))
+              (ptr-put-v128-f32! out_cap (+ i 8) (load-v128-f32 pcm (+ i 8)))
+              (ptr-put-v128-f32! out_cap (+ i 12) (load-v128-f32 pcm (+ i 12)))
+              (set! i (+ i 16)))
+            (while (<= (+ i 4) n)
+              (ptr-put-v128-f32! out_cap i (load-v128-f32 pcm i))
+              (set! i (+ i 4)))
+            (while (< i n)
+              (ptr-put-f32! out_cap i (load-f32 pcm i))
+              (set! i (+ i 1))))
+          (progn
+            (while (<= (+ i 4) n)
+              (ptr-put-v128-u8! out_cap i z)
+              (set! i (+ i 4)))
+            (while (< i n)
+              (ptr-put-f32! out_cap i (bits->f32 0))
+              (set! i (+ i 1)))))
+        (call-leaf clear-pcm pcm 0)
+        (field-put! adsp_os_media_block validity ring slot_off 0)
+        (field-put! adsp_os_media_block rev_gen ring slot_off 0)
+        (field-put! adsp_os_media_block frames ring slot_off 0)
+        (atomic-store-rel-u64! ring (offsetof adsp_os_media_ring tail) (+ tl 1))
+        (return 0)))))
+
+;; Typed Alien-S form for the stand-alone PCM fill and copy leaf.
+(def- media-block-word-leaf ()
+  '(
+    ;; Fill a block with float bits when the source is null, and otherwise copy it bit for bit.
+    (def adsp_s_omg_u32_op ((dst (ptr f32 mut)) (src (ptr f32)) (n i64) (val_u32 i64)) -> i64
+      (if (or (ptr-null? dst) (< n 0)) (return -1))
+      (let ((i i64 0))
+        (if (ptr-null? src)
+          (let ((v v128 (v128-splat-f32 (bits->f32 (bit-and val_u32 4294967295)))))
+            (while (<= (+ i 16) n)
+              (ptr-put-v128-f32! dst i v)
+              (ptr-put-v128-f32! dst (+ i 4) v)
+              (ptr-put-v128-f32! dst (+ i 8) v)
+              (ptr-put-v128-f32! dst (+ i 12) v)
+              (set! i (+ i 16)))
+            (while (<= (+ i 4) n) (ptr-put-v128-f32! dst i v) (set! i (+ i 4)))
+            (while (< i n) (ptr-put-f32! dst i (bits->f32 (bit-and val_u32 4294967295))) (set! i (+ i 1))))
+          (progn
+            (while (<= (+ i 16) n)
+              (ptr-put-v128-u8! dst i (ptr-load-v128-u8 src i))
+              (ptr-put-v128-u8! dst (+ i 4) (ptr-load-v128-u8 src (+ i 4)))
+              (ptr-put-v128-u8! dst (+ i 8) (ptr-load-v128-u8 src (+ i 8)))
+              (ptr-put-v128-u8! dst (+ i 12) (ptr-load-v128-u8 src (+ i 12)))
+              (set! i (+ i 16)))
+            (while (<= (+ i 4) n)
+              (ptr-put-v128-u8! dst i (ptr-load-v128-u8 src i))
+              (set! i (+ i 4)))
+            (while (< i n) (ptr-put-f32! dst i (ptr-load-f32 src i)) (set! i (+ i 1))))))
+      (return 0))))
+
+;; Typed Alien-S forms for gate leaves.
+(def media-gate-leaves ()
+  '(
+    (extern-leaf adsp_s_omg_prod_begin ((ring (slice u8 mut)) (frames i64)) -> i64)
+    (extern-leaf adsp_s_omg_prod_copy ((ring (slice u8 mut)) (src (ptr f32)) (frames i64)) -> i64)
+    (extern-leaf adsp_s_omg_prod_commit ((ring (slice u8 mut)) (frames i64) (now_ms i64) (rev_gen i64) (ok i64)) -> i64)
+    (extern-leaf adsp_s_omg_cons_peek ((ring (slice u8)) (meta (ptr u64 mut))) -> i64)
+    (extern-leaf adsp_s_omg_cons_finish ((ring (slice u8 mut)) (out_cap (ptr f32 mut)) (n i64) (auth i64)) -> i64)
+    (extern-leaf adsp_s_omg_u32_op ((dst (ptr f32 mut)) (src (ptr f32)) (n i64) (val_u32 i64)) -> i64)
+    (extern-leaf adsp_os_media_permit_read_valid ((shm (ptr u64)) (expected (ptr u64)) (now_ms i64) (block_ms i64)
+                                                  (out (ptr u64 mut))) -> i64)
+
+    ;; Turn the permit address stored in a ring back into a read-only typed pointer.
+    (def- permit-ptr ((addr i64)) -> (values (ptr u64) i64) (return (values addr 0)))
+
+    ;; Supply the null source that makes the block leaf fill rather than copy.
+    (def- no-f32 ((addr i64)) -> (values (ptr f32) i64) (return (values addr 0)))
+
+    ;; Read and validate the ring's permit into snap, failing closed when the stored pointer is null.
+    (def- permit-ok ((ring (slice u8 mut)) (expected (ptr u64)) (now_ms i64) (block_ms i64) (snap (ptr u64 mut))) -> i64
+      (let ((addr i64 (field-get adsp_os_media_ring permit_shm ring 0)))
+        (if (= addr 0) (return 0))
+        (let-mv ((shm (ptr u64)) (_z i64)) (call-leaf permit-ptr addr)
+          (return (call-leaf adsp_os_media_permit_read_valid shm expected now_ms block_ms snap)))))
+
+    ;; Fill n frames with float bits, which scrubs a buffer when the bits are zero.
+    (def- fill-f32 ((dst (ptr f32 mut)) (n i64) (bits i64)) -> i64
+      (let-mv ((src (ptr f32)) (_z i64)) (call-leaf no-f32 0)
+        (return (call-leaf adsp_s_omg_u32_op dst src n bits))))
+
+    ;; Validate a producer block, claim ring space, check the permit, and copy the block into its slot.
+    ;; A zero result asks the wrapper for the mid-copy hook and then the post step; anything else is final.
+    (def adsp_s_omg_gate_prod_pre ((ring (slice u8 mut)) (expected (ptr u64)) (src (ptr f32)) (frames i64)
+                                   (now_ms i64) (block_ms i64) (snap (ptr u64 mut))) -> i64
+      (if (or (slice-null? ring) (< (len ring) (sizeof adsp_os_media_ring)) (ptr-null? expected) (ptr-null? src)
+              (= frames 0) (> frames (countof adsp_os_media_block pcm)) (= (field-get adsp_os_media_ring permit_shm ring 0) 0))
+        (return -1))
+      (let ((br i64 (call-leaf adsp_s_omg_prod_begin ring frames)))
+        (if (!= br 0) (return br))
+        (if (= (call-leaf permit-ok ring expected now_ms block_ms snap) 0)
+          (progn
+            (call-leaf adsp_s_omg_prod_commit ring frames now_ms 0 0)
+            (return 1)))
+        (call-leaf adsp_s_omg_prod_copy ring src frames)
+        (return 0)))
+
+    ;; Revalidate the permit after the mid-copy hook, scrubbing the slot when the generation moved.
+    ;; Snap still holds the first snapshot, so its generation is read before the second read can replace it.
+    (def adsp_s_omg_gate_prod_post ((ring (slice u8 mut)) (expected (ptr u64)) (frames i64)
+                                    (now_ms i64) (block_ms i64) (snap (ptr u64 mut))) -> i64
+      (let ((gen0 i64 (ptr-load-u64 snap (shr (offsetof adsp_permit_snapshot revocation_gen) 3))))
+        (if (or (= (call-leaf permit-ok ring expected now_ms block_ms snap) 0)
+                (!= (ptr-load-u64 snap (shr (offsetof adsp_permit_snapshot revocation_gen) 3)) gen0))
+          (progn
+            (call-leaf adsp_s_omg_prod_commit ring frames now_ms 0 0)
+            (return 2)))
+        (call-leaf adsp_s_omg_prod_commit ring frames now_ms gen0 1)
+        (return 0)))
+
+    ;; Pop one block after revalidating its permit and generation, muting the output on any failure.
+    ;; The scratch words first hold the peeked metadata and then the permit snapshot.
+    (def- consume-core ((ring (slice u8 mut)) (expected (ptr u64)) (now_ms i64) (block_ms i64)
+                        (out_cap (ptr f32 mut)) (out_frames (ptr u32 mut)) (scratch (ptr u64 mut))) -> i64
+      (if (or (slice-null? ring) (< (len ring) (sizeof adsp_os_media_ring)) (ptr-null? expected) (ptr-null? out_cap)
+              (ptr-null? out_frames) (= (field-get adsp_os_media_ring permit_shm ring 0) 0))
+        (return -1))
+      (let ((pk i64 (call-leaf adsp_s_omg_cons_peek ring scratch)))
+        (if (<= pk 0)
+          (progn
+            (ptr-put-u32! out_frames 0 0)
+            (return (if (= pk 0) 4 -1))))
+        (let* ((n i64 (ptr-load-u64 scratch (shr (offsetof adsp_os_media_peek frames) 3)))
+               (validity i64 (ptr-load-u64 scratch (shr (offsetof adsp_os_media_peek validity) 3)))
+               (slot_gen i64 (ptr-load-u64 scratch (shr (offsetof adsp_os_media_peek rev_gen) 3)))
+               (ok i64 (call-leaf permit-ok ring expected now_ms block_ms scratch))
+               (auth i64 (if (and (> n 0) (= validity 1) (!= ok 0)
+                                  (= (ptr-load-u64 scratch (shr (offsetof adsp_permit_snapshot revocation_gen) 3)) slot_gen))
+                           1 0)))
+          (call-leaf adsp_s_omg_cons_finish ring out_cap n auth)
+          (ptr-put-u32! out_frames 0 n)
+          (return (if (= auth 1) 0 1)))))
+
+    ;; Export the consumer whole, since it calls no caller code and needs no split around a callback.
+    (def adsp_s_omg_gate_consume ((ring (slice u8 mut)) (expected (ptr u64)) (now_ms i64) (block_ms i64)
+                                  (out_cap (ptr f32 mut)) (out_frames (ptr u32 mut)) (out_validity (ptr u32 mut))
+                                  (scratch (ptr u64 mut))) -> i64
+      (if (ptr-null? out_validity) (return -1))
+      (let ((rc i64 (call-leaf consume-core ring expected now_ms block_ms out_cap out_frames scratch)))
+        (if (>= rc 0) (ptr-put-u32! out_validity 0 (if (= rc 0) 1 0)))
+        (return rc)))
+
+    ;; Validate a callback block, consume it, cap its frame count, and say whether it stayed authorized.
+    ;; Results -1 and 4 are final; 0 means run the post-authorization hook first, and 1 means muted.
+    (def adsp_s_omg_gate_proc_begin ((ring (slice u8 mut)) (expected (ptr u64)) (now_ms i64) (block_ms i64)
+                                     (far_end (ptr f32)) (frames_cap i64) (out_speaker (ptr f32 mut))
+                                     (out_send (ptr f32 mut)) (out_frames (ptr u32 mut)) (has_process i64)
+                                     (has_slab i64) (cap_buf (ptr f32 mut))
+                                     (scratch (ptr u64 mut))) -> i64
+      (if (or (slice-null? ring) (ptr-null? expected) (ptr-null? far_end) (ptr-null? out_speaker)
+              (ptr-null? out_send) (ptr-null? out_frames) (= frames_cap 0) (> frames_cap (countof adsp_os_media_block pcm))
+              (and (!= has_process 0) (= has_slab 0)))
+        (return -1))
+      (let ((rc i64 (call-leaf consume-core ring expected now_ms block_ms cap_buf out_frames scratch)))
+        (if (or (= rc 4) (< rc 0)) (return rc))
+        (let* ((n0 i64 (ptr-load-u32 out_frames 0))
+               (n i64 (if (> n0 frames_cap) frames_cap n0)))
+          (ptr-put-u32! out_frames 0 n)
+          (return (if (and (= rc 0) (> n 0)) 0 1)))))
+
+    ;; Prepare the kernel buffers, or finish without a kernel when the caller supplied none.
+    ;; Step 10 asks the wrapper to run the kernel on authorized audio and 11 on muted audio; the rest is final.
+    (def adsp_s_omg_gate_proc_prepare ((step i64) (cap_buf (ptr f32 mut)) (val_buf (ptr f32 mut)) (far_end (ptr f32))
+                                       (out_speaker (ptr f32 mut)) (out_send (ptr f32 mut)) (n i64)
+                                       (has_process i64)) -> i64
+      (if (= step 0)
+        (progn
+          (call-leaf fill-f32 val_buf n 1065353216)
+          (if (!= has_process 0) (return 10))
+          (call-leaf adsp_s_omg_u32_op out_speaker far_end n 0)
+          (call-leaf adsp_s_omg_u32_op out_send cap_buf n 0)
+          (return 0)))
+      (call-leaf fill-f32 cap_buf n 0)
+      (call-leaf fill-f32 val_buf n 0)
+      (if (and (!= has_process 0) (> n 0)) (return 11))
       (call-leaf adsp_s_omg_u32_op out_speaker far_end n 0)
-      (call-leaf adsp_s_omg_u32_op out_send cap_buf n 0)
-      (return 0)))
-  (call-leaf fill-f32 cap_buf n 0)
-  (call-leaf fill-f32 val_buf n 0)
-  (if (and (!= has_process 0) (> n 0)) (return 11))
-  (call-leaf adsp_s_omg_u32_op out_speaker far_end n 0)
-  (call-leaf fill-f32 out_send n 0)
-  (return 1))
-
-;; Settle a callback after the kernel ran, so authorized errors scrub both outputs.
-;; Muted audio always loses its send block, whatever the kernel returned or wrote there.
-(def adsp_s_omg_gate_proc_finish ((step i64) (process_rc i64) (out_speaker (ptr f32 mut))
-                                  (out_send (ptr f32 mut)) (n i64)) -> i64
-  (if (= step 10)
-    (progn
-      (if (= process_rc 0) (return 0))
-      (call-leaf fill-f32 out_speaker n 0)
       (call-leaf fill-f32 out_send n 0)
-      (return -1)))
-  (call-leaf fill-f32 out_send n 0)
-  (return 1))
+      (return 1))
+
+    ;; Settle a callback after the kernel ran, so authorized errors scrub both outputs.
+    ;; Muted audio always loses its send block, whatever the kernel returned or wrote there.
+    (def adsp_s_omg_gate_proc_finish ((step i64) (process_rc i64) (out_speaker (ptr f32 mut))
+                                      (out_send (ptr f32 mut)) (n i64)) -> i64
+      (if (= step 10)
+        (progn
+          (if (= process_rc 0) (return 0))
+          (call-leaf fill-f32 out_speaker n 0)
+          (call-leaf fill-f32 out_send n 0)
+          (return -1)))
+      (call-leaf fill-f32 out_send n 0)
+      (return 1))))

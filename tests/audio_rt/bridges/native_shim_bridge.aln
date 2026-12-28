@@ -2,8 +2,7 @@
 ;;; Built as a `--lib` object so its kernel wrappers, manager mocks, pause hooks, and
 ;;; stress pthreads can run on foreign threads. The float and mock leaves stay in
 ;;; audio_test_cb_s.aln, and cross-thread words go through the Typed Alien-S atomics.
-;;; The runner generates only the public-header boundary: layout assertions, the
-;;; kernel-vtable macro, the sanitizer flag, and the gate and swap-rack static inlines.
+;;; The runner checks header ABI data and compiles the real gate and swap-rack inlines.
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -20,10 +19,24 @@
 (extern-c ab-ld64-rlx "ab_ld64_rlx" ((p c-ptr)) -> i64)
 (extern-c ab-st64-rel "ab_st64_rel" ((p c-ptr) (v i64)) -> i64)
 (extern-c ab-xadd64 "ab_xadd64_rlx" ((p c-ptr) (d i64)) -> i64)
-(extern-c hdr-base-vt "ns_base_vt" ((out c-ptr)) -> void)
+(extern-c k-abi-version "adsp_w1_gain_mix_abi_version" () -> u32)
+(extern-c k-layout-hash "adsp_w1_gain_mix_layout_hash" () -> u64)
+(extern-c k-slab-bytes "adsp_w1_gain_mix_slab_bytes" () -> u32)
+(extern-c k-slab-align "adsp_w1_gain_mix_slab_align" () -> u32)
+(extern-c k-max-frames "adsp_w1_gain_mix_max_frames" () -> u32)
+(extern-c k-channels-in "adsp_w1_gain_mix_channels_in" () -> u32)
+(extern-c k-channels-out "adsp_w1_gain_mix_channels_out" () -> u32)
+(extern-c k-latency-frames "adsp_w1_gain_mix_latency_frames" () -> u32)
+(extern-c k-ring-capacity "adsp_w1_gain_mix_ring_capacity" () -> u32)
+(extern-c k-init "adsp_w1_gain_mix_init" ((s c-ptr) (r u32)) -> i32)
+(extern-c k-param-set "adsp_w1_gain_mix_param_set" ((s c-ptr) (id u32) (v f64)) -> i32)
+(extern-c k-table-set "adsp_w1_gain_mix_table_set" ((s c-ptr) (id u32) (d c-ptr) (n u32)) -> i32)
+(extern-c k-bank-set "adsp_w1_gain_mix_bank_set" ((s c-ptr) (id u32) (d c-ptr) (n u32)) -> i32)
+(extern-c k-prefault "adsp_w1_gain_mix_prefault" ((s c-ptr)) -> i32)
+(extern-c k-position "adsp_w1_gain_mix_position" ((s c-ptr) (p c-ptr)) -> i32)
+(extern-c k-rp "adsp_w1_gain_mix_ring_push_n" ((s c-ptr) (e c-ptr) (n u32)) -> i32)
 (extern-c k-proc "adsp_w1_gain_mix_process" ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32)
 (extern-c k-ilv "adsp_w1_gain_mix_process_interleaved" ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32)
-(extern-c k-rp "adsp_w1_gain_mix_ring_push_n" ((s c-ptr) (e c-ptr) (n u32)) -> i32)
 (extern-c c-ca-render "adsp_ca_render_callback" ((c c-ptr) (f c-ptr) (t c-ptr) (n u32) (a c-ptr) (b c-ptr)) -> i32)
 (extern-c c-aa-cb "adsp_aa_data_callback" ((c c-ptr) (b c-ptr) (n i32)) -> i32)
 (extern-c c-cam-init "adsp_ca_manager_init" ((m c-ptr) (o c-ptr) (h u32) (s u32) (v u32) (t u64)) -> void)
@@ -210,11 +223,54 @@
 (def- kslot ((c int) (k i64) (i i64) (fn int)) -> i64 !ffi
   (slot (+ c (fx+ 2080 (fx* k 144))) i fn))
 
-;; Copy the header-macro base table into tables k..18.
-(def- base-all ((c int) (k i64)) -> i64 !ffi
-  (if (fx>= k 19)
+;; These C-ABI callbacks forward to the hidden entries of the real C11 kernel.
+(def- g-abi-version () -> i64 !ffi (k-abi-version))
+(def- g-layout-hash () -> int !ffi (k-layout-hash))
+(def- g-slab-bytes () -> i64 !ffi (k-slab-bytes))
+(def- g-slab-align () -> i64 !ffi (k-slab-align))
+(def- g-max-frames () -> i64 !ffi (k-max-frames))
+(def- g-channels-in () -> i64 !ffi (k-channels-in))
+(def- g-channels-out () -> i64 !ffi (k-channels-out))
+(def- g-latency-frames () -> i64 !ffi (k-latency-frames))
+(def- g-ring-capacity () -> i64 !ffi (k-ring-capacity))
+(def- g-init ((s int) (r i64)) -> i64 !ffi (k-init s r))
+(def- g-param-set ((s int) (id i64) (v f64)) -> i64 !ffi (k-param-set s id v))
+(def- g-table-set ((s int) (id i64) (d int) (n i64)) -> i64 !ffi (k-table-set s id d n))
+(def- g-bank-set ((s int) (id i64) (d int) (n i64)) -> i64 !ffi (k-bank-set s id d n))
+(def- g-prefault ((s int)) -> i64 !ffi (k-prefault s))
+(def- g-position ((s int) (p int)) -> i64 !ffi (k-position s p))
+(def- g-rp ((s int) (e int) (n i64)) -> i64 !ffi (k-rp s e n))
+(def- g-proc ((s int) (a int) (b int) (n i64)) -> i64 !ffi (k-proc s a b n))
+(def- g-ilv ((s int) (a int) (b int) (n i64)) -> i64 !ffi (k-ilv s a b n))
+
+;; Build the gain_mix table in the field order pinned against adsp_kernel_vtable.
+(def- build-base ((v int)) -> i64 !ffi
+  (slot v 0 (ffi-callback g-abi-version () -> u32))
+  (slot v 1 (ffi-callback g-layout-hash () -> u64))
+  (slot v 2 (ffi-callback g-slab-bytes () -> u32))
+  (slot v 3 (ffi-callback g-slab-align () -> u32))
+  (slot v 4 (ffi-callback g-max-frames () -> u32))
+  (slot v 5 (ffi-callback g-channels-in () -> u32))
+  (slot v 6 (ffi-callback g-channels-out () -> u32))
+  (slot v 7 (ffi-callback g-latency-frames () -> u32))
+  (slot v 8 (ffi-callback g-ring-capacity () -> u32))
+  (slot v 9 (ffi-callback g-init ((s c-ptr) (r u32)) -> i32))
+  (slot v 10 (ffi-callback g-param-set ((s c-ptr) (id u32) (v f64)) -> i32))
+  (slot v 11 (ffi-callback g-table-set ((s c-ptr) (id u32) (d c-ptr) (n u32)) -> i32))
+  (slot v 12 (ffi-callback g-bank-set ((s c-ptr) (id u32) (d c-ptr) (n u32)) -> i32))
+  (slot v 13 (ffi-callback g-prefault ((s c-ptr)) -> i32))
+  (slot v 14 (ffi-callback g-position ((s c-ptr) (p c-ptr)) -> i32))
+  (slot v 15 (ffi-callback g-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
+  (slot v 16 (ffi-callback g-proc ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
+  (slot v 17 (ffi-callback g-ilv ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
+  0)
+
+;; Copy the base table into the remaining vtable variants.
+(def- copy-base-slots ((base int) (index i64)) -> i64 !ffi
+  (if (fx>= index 19)
     0
-    (progn (hdr-base-vt (+ c (fx+ 2080 (fx* k 144)))) (base-all c (fx+ k 1)))))
+    (progn (ffi-memcpy (+ base (fx* index 144)) base 144)
+           (copy-base-slots base (fx+ index 1)))))
 
 ;; The all-mock duplex spy table (kind 7), in adsp_kernel_vtable field order.
 (def- build-spy ((c int)) -> i64 !ffi
@@ -271,7 +327,9 @@
 ;; driver thread does this before any callback can run.
 (def- build-ctx ((c int)) -> i64 !ffi
   (ffi-write-i32 c 0 -1) (ffi-write-i32 c 12 2)
-  (base-all c 0) (build-spy c) (build-variants c)
+  (build-base (+ c 2080))
+  (copy-base-slots (+ c 2080) 1)
+  (build-spy c) (build-variants c)
   (ab-ctx-set c)
   0)
 

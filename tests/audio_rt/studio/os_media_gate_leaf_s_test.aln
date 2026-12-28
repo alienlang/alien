@@ -34,14 +34,14 @@
 ;; The header lands beside the objects, where the C wrapper picks it up.
 (def- compile-target ((root str) (tmp str) (tgt str) (tag str)) -> str !exec
   (let* ((alien (sh/path-join root "build/alien"))
-         (nat "ext/audio_rt/native/")
+         (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln"))
          (leaf-o (cat tmp "/gate_leaf_" tag ".o"))
-         (_1 (compile-leaf alien tgt (sh/path-join root (cat nat "adsp_os_media_state.als"))
-                           (cat tmp "/state_" tag ".o") (list "--emit-leaf-sigs")))
-         (_2 (compile-leaf alien tgt (sh/path-join root (cat nat "adsp_os_media_gate_s.aln"))
-                           (cat tmp "/gate_s_" tag ".o") (list "--alien-s" "--hidden" "--allow-fp-simd" "--emit-leaf-sigs")))
-         (_3 (compile-leaf alien tgt (sh/path-join root (cat nat "adsp_os_media_gate_leaf_s.aln")) leaf-o
-                           (list "--alien-s" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list)
+         (_1 (compile-leaf alien tgt src
+                           (cat tmp "/state_" tag ".o") (list "--alien-s" "--quoted-def" "media-state" "--emit-leaf-sigs")))
+         (_2 (compile-leaf alien tgt src
+                           (cat tmp "/gate_s_" tag ".o") (list "--alien-s" "--quoted-def" "media-blocks" "--hidden" "--allow-fp-simd" "--emit-leaf-sigs")))
+         (_3 (compile-leaf alien tgt src leaf-o
+                           (list "--alien-s" "--quoted-def" "media-gate" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list)
                                  "--emit-header" (cat tmp "/adsp_os_media_gate_leaf_s.h")))))
     leaf-o))
 
@@ -277,16 +277,15 @@
 ;; Planted semantic faults, one for each authorization, cap, mute, and callback decision.
 (def- mutants () -> (list (vec str))
   (list
-    (vec "post-copy generation" "(!= (ptr-load-u64 snap 8) gen0)" "(= 1 0)")
+    (vec "post-copy generation" "(!= (ptr-load-u64 snap (shr (offsetof adsp_permit_snapshot revocation_gen) 3)) gen0)" "(= 1 0)")
     (vec "slot validity" "(= validity 1)" "(= 1 1)")
     (vec "zero-frame slot" "(and (> n 0) (= validity 1)" "(and (= validity 1)")
-    (vec "slot generation" "(= (ptr-load-u64 scratch 8) slot_gen)" "(= 1 1)")
+    (vec "slot generation" "(= (ptr-load-u64 scratch (shr (offsetof adsp_permit_snapshot revocation_gen) 3)) slot_gen)" "(= 1 1)")
     (vec "frame cap" "(if (> n0 frames_cap) frames_cap n0)" "n0")
     (vec "validity fill" "1065353216" "0")
     (vec "slab check" "(and (!= has_process 0) (= has_slab 0))" "(= 1 0)")
     (vec "kernel error scrub"
-         "(call-leaf fill-f32 out_speaker n 0)\n      (call-leaf fill-f32 out_send n 0)"
-         "(call-leaf fill-f32 out_send n 0)")
+         "(call-leaf fill-f32 out_speaker n 0)" "")
     (vec "muted empty kernel" "(and (!= has_process 0) (> n 0))" "(!= has_process 0)")
     (vec "fallback send" "(call-leaf adsp_s_omg_u32_op out_send cap_buf n 0)"
          "(call-leaf adsp_s_omg_u32_op out_send far_end n 0)")))
@@ -301,7 +300,7 @@
            (mpath (cat tmp "/mutant.aln"))
            (_1 (write-file mpath (s/replace-all src (at m 1) (at m 2))))
            (_2 (compile-leaf (sh/path-join root "build/alien") "x86-64-linux" mpath (cat tmp "/mutant.o")
-                             (list "--alien-s" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list))))
+                             (list "--alien-s" "--quoted-def" "media-gate" "--hidden" "--allow-fp-simd" "--allow-extern-leaf" (allow-list))))
            (r (run-harness cc root tmp (cat tmp "/mutant.o") (cat tmp "/mutant_bin")))
            (_3 (need (not (fx= (at r 0) 0)) (cat "mutant survived: " (at m 0) "\n" (at r 1)))))
       (progn (print (cat "  [OK] mutant killed: " (at m 0)))

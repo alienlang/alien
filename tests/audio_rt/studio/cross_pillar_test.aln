@@ -624,13 +624,13 @@
                (progn (print (cat "  [SKIP] " label " DSO nm -D audit: nm not found")) 0))))
     (progn (print (cat "  [OK] " label ": 0 UND, 6 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym exports")) 0)))
 
-;; Compile Typed Alien-S `ext/audio_rt/native/adsp_os_media_gate_s.aln` for `tgt` and run full binary/disasm audits.
+;; Compile the Typed Alien-S media block leaves for `tgt` and run full binary/disasm audits.
 ;; Leaf signatures let the gate steps import these block leaves with link-time ABI checks.
 (def- compile-gate-s-obj ((root str) (tgt str) (out-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((alien (sh/path-join root "build/alien"))
-         (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_s.aln"))
+         (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln"))
          (r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir"
-                               "--emit-leaf-sigs" "--file" src "--out-obj" out-obj) ""))
+                               "--emit-leaf-sigs" "--quoted-def" "media-blocks" "--file" src "--out-obj" out-obj) ""))
          (_0 (need (fx= (at r 0) 0) (cat "compile adsp_os_media_gate_s (" tgt ") failed: " (at r 1) (at r 2))))
          (_1 (if-some (nm (sh/which "nm"))
                (let* ((rn (sh/exec-cmd (list nm "-u" out-obj) ""))
@@ -665,9 +665,9 @@
 ;; On AArch64 the private snapshot helper must also carry its acquire fence and load.
 (def- compile-gate-state-obj ((root str) (tgt str) (out-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((alien (sh/path-join root "build/alien"))
-         (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_state.als"))
-         (r (sh/exec-cmd (list alien "--target" tgt "-O2" "--verify-ir" "--emit-leaf-sigs"
-                               "--file" src "--out-obj" out-obj) ""))
+         (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_leaf_s.aln"))
+         (r (sh/exec-cmd (list alien "--alien-s" "--target" tgt "-O2" "--verify-ir" "--emit-leaf-sigs"
+                               "--quoted-def" "media-state" "--file" src "--out-obj" out-obj) ""))
          (_0 (need (fx= (at r 0) 0) (cat "compile adsp_os_media_state (" tgt ") failed: " (at r 1) (at r 2))))
          (_1 (audit-no-atomic-libcalls (cat "adsp_os_media_state " tgt) out-obj))
          (_2 (if-some (nm (sh/which "nm"))
@@ -755,7 +755,7 @@
                      "adsp_s_omg_cons_peek:3:gpr,adsp_s_omg_cons_finish:5:gpr,adsp_s_omg_u32_op:4:gpr,"
                      "adsp_os_media_permit_read_valid:5:gpr"))
          (r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir"
-                               "--allow-extern-leaf" allow "--file" src "--out-obj" out-obj
+                               "--allow-extern-leaf" allow "--quoted-def" "media-gate" "--file" src "--out-obj" out-obj
                                "--emit-header" (sh/path-join (sh/dirname out-obj) "adsp_os_media_gate_leaf_s.h")) ""))
          (_0 (need (fx= (at r 0) 0) (cat "compile adsp_os_media_gate_leaf_s (" tgt ") failed: " (at r 1) (at r 2))))
          (_1 (audit-gate-leaf-syms tgt out-obj))
