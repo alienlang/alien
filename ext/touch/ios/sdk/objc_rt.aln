@@ -1,0 +1,130 @@
+;;; ext/touch/ios/sdk/objc_rt.aln -- Objective-C from Pure Alien on arm64 Apple targets.
+;;;
+;;; - Objects, classes and selectors are words. A message to 0 does nothing and returns 0, as in Objective-C.
+;;; - arm64 passes a CGPoint or CGRect argument in the same registers as its doubles, and a larger struct by address. An
+;;;   x86-64 simulator passes a CGRect on the stack, so it is not supported.
+;;; - A call from Alien returns one register. Struct and floating results are therefore copied out by an NSInvocation.
+;;; - Nothing here is retained unless it says so. Autoreleased objects live until the caller's pool drains.
+
+(module objc_rt
+  (export sel cls linked-cls send send-fp msg msg-2 msg-4 yes-p i32-of new alloc retain release pool-push pool-pop getter fetch
+    getter-inv set-arg nsstr text log ref set-ref! new-class add-method register-class guarded)
+
+  (extern-c s-msg-send "am_sdk_s_msg_send" () -> i64)
+  (extern-c c-sel "sel_registerName" ((name c-str)) -> c-ptr)
+  (extern-c c-class "objc_getClass" ((name c-str)) -> c-ptr)
+  (extern-c c-protocol "objc_getProtocol" ((name c-str)) -> c-ptr)
+  (extern-c c-alloc-protocol "objc_allocateProtocol" ((name c-str)) -> c-ptr)
+  (extern-c c-register-protocol "objc_registerProtocol" ((p c-ptr)) -> void)
+  (extern-c c-alloc-pair "objc_allocateClassPair" ((super c-ptr) (name c-str) (extra u64)) -> c-ptr)
+  (extern-c c-register-pair "objc_registerClassPair" ((c c-ptr)) -> void)
+  (extern-c c-add-method "class_addMethod" ((c c-ptr) (s c-ptr) (imp c-ptr) (types c-str)) -> bool)
+  (extern-c c-add-protocol "class_addProtocol" ((c c-ptr) (p c-ptr)) -> bool)
+  (extern-c c-pool-push "objc_autoreleasePoolPush" () -> c-ptr)
+  (extern-c c-pool-pop "objc_autoreleasePoolPop" ((p c-ptr)) -> void)
+  (extern-c c-ref "objc_getAssociatedObject" ((o c-ptr) (key c-ptr)) -> c-ptr)
+  (extern-c c-set-ref "objc_setAssociatedObject" ((o c-ptr) (key c-ptr) (v c-ptr) (policy u64)) -> void)
+  (extern-c c-nslog "NSLog" ((format c-ptr)) -> void)
+
+  ;; Selector and class by name.
+  (def sel ((name str)) -> int !ffi (c-sel name))
+  (def cls ((name str)) -> int !ffi (c-class name))
+
+  ;; Sends a message with up to four integer or pointer arguments. A method ignores the registers it does not take.
+  (def send ((o int) (s int) (a int) (b int) (c int) (d int)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr u64 u64 u64 u64) -> u64) (s-msg-send) o s a b c d))
+
+  ;; Sends a message whose first arguments are doubles, such as a CGPoint or a CGRect, with one integer among the others.
+  (def send-fp ((o int) (s int) (x f64) (y f64) (w f64) (h f64) (a int)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr f64 f64 f64 f64 u64) -> u64) (s-msg-send) o s x y w h a))
+
+  ;; The same by name, with at most one, two and four arguments.
+  (def msg ((o int) (name str) (a int)) -> int !ffi (send o (c-sel name) a 0 0 0))
+  (def msg-2 ((o int) (name str) (a int) (b int)) -> int !ffi (send o (c-sel name) a b 0 0))
+  (def msg-4 ((o int) (name str) (a int) (b int) (c int) (d int)) -> int !ffi (send o (c-sel name) a b c d))
+
+  ;; A BOOL or int result, whose upper register bits are undefined.
+  (def yes-p ((r int)) -> bool (not (= (mod r 256) 0)))
+  (def i32-of ((r int)) -> int (let ((low (mod r 4294967296))) (if (>= low 2147483648) (- low 4294967296) low)))
+
+  ;; An owned object of a class, before and after init.
+  ;; A class that the app cannot do without. A message to a missing class would return 0 without a trace, so this is an error.
+  (def linked-cls ((name str)) -> int !ffi
+    (let ((c (cls name))) (if (= c 0) (error (cat "class " name " is not linked into the app")) c)))
+
+  ;; A new object of a class.
+  (def alloc ((name str)) -> int !ffi (msg (linked-cls name) "alloc" 0))
+  (def new ((name str)) -> int !ffi (msg (linked-cls name) "new" 0))
+  (def retain ((o int)) -> int !ffi (msg o "retain" 0))
+  (def release ((o int)) -> int !ffi (msg o "release" 0))
+
+  ;; An autorelease pool.
+  (def pool-push () -> int !ffi (c-pool-push))
+  (def pool-pop ((p int)) -> bool !ffi (progn (c-pool-pop p) t))
+
+  ;; A method to call for its struct or floating result: the NSInvocation, and the two selectors that a call needs.
+  (struct Getter (inv int) (invoke int) (result int))
+
+  ;; The Getter of a method of o. It works for any object of the class and lives as long as the pool.
+  (def getter ((o int) (name str)) -> Getter !ffi
+    (let* ((s (c-sel name)) (sig (msg o "methodSignatureForSelector:" s))
+           (inv (if (= sig 0) 0 (msg (cls "NSInvocation") "invocationWithMethodSignature:" sig))))
+      (msg inv "setSelector:" s)
+      (make-getter inv (c-sel "invokeWithTarget:") (c-sel "getReturnValue:"))))
+
+  ;; Copies the argument at address p into position i, counted from 0.
+  (def set-arg ((g Getter) (i i64) (p int)) -> int !ffi (msg-2 (getter-inv g) "setArgument:atIndex:" p (+ i 2)))
+
+  ;; Calls the method on o and copies its result to out, which it returns. A Getter of 0 leaves out as it was.
+  (def fetch ((g Getter) (o int) (out int)) -> int !ffi
+    (progn (send (getter-inv g) (getter-invoke g) o 0 0 0) (send (getter-inv g) (getter-result g) out 0 0 0) out))
+
+  ;; Autoreleased NSString of a string.
+  (def nsstr ((s str)) -> int !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr c-str) -> c-ptr) (s-msg-send) (cls "NSString") (c-sel "stringWithUTF8String:") s))
+
+  ;; Text of an NSString, "" for 0.
+  (def text ((o int)) -> str !ffi (or (ffi-read-cstr (msg o "UTF8String" 0) 65536) ""))
+
+  ;; Doubles each percent sign from position i, since NSLog reads its argument as a format.
+  (def- escape ((s str) (i i64) (from i64) (acc str)) -> str
+    (cond
+      ((fx>= i (len s)) (cat acc (sub s from (len s))))
+      ((equal (sub s i (fx+ i 1)) "%") (escape s (fx+ i 1) i (cat acc (sub s from (fx+ i 1)))))
+      (t (escape s (fx+ i 1) from acc))))
+
+  ;; Writes a line to the system log.
+  (def log ((s str)) -> i64 !ffi (progn (c-nslog (nsstr (escape s 0 0 ""))) 0))
+
+  ;; A strong property of o, stored as an associated object under its name.
+  (def ref ((o int) (name str)) -> int !ffi (c-ref o (c-sel name)))
+  (def set-ref! ((o int) (name str) (v int)) -> bool !ffi (progn (c-set-ref o (c-sel name) v 1) t))
+
+  ;; Launch workaround, for delegate classes only. The runtime knows a protocol only if a loaded image refers to it, and on
+  ;; iOS none does for UIApplicationDelegate, yet UIKit wants the delegate to conform to it. A missing one is registered as an
+  ;; EMPTY protocol of that name. UIKit compares names and asks the class for its methods. Never use the result for anything
+  ;; that reads the protocol: it has no method descriptions, and it stays empty if an image with the real one loads later.
+  (def- name-only-protocol ((name str)) -> int !ffi
+    (let* ((known (c-protocol name)) (p (if (= known 0) (c-alloc-protocol name) known)))
+      (if (and (= known 0) (not (= p 0))) (c-register-protocol p) nil)
+      p))
+
+  ;; A new delegate class that adopts a protocol, by name only if no loaded image has it.
+  (def new-class ((super str) (name str) (protocol str)) -> int !ffi
+    (let ((c (c-alloc-pair (cls super) name 0)) (p (name-only-protocol protocol)))
+      (cond
+        ((= c 0) (error (cat "Objective-C class not created: " name)))
+        ((or (= p 0) (not (c-add-protocol c p))) (progn (log (cat "AlienTouch: " name " does not adopt " protocol)) c))
+        (t c))))
+
+  ;; Adds a method with its type encoding.
+  (def add-method ((c int) (name str) (imp int) (types str)) -> bool !ffi
+    (if (c-add-method c (c-sel name) imp types) t (error (cat "Objective-C method not added: " name))))
+
+  ;; Makes the class available by name.
+  (def register-class ((c int)) -> bool !ffi (progn (c-register-pair c) t))
+
+  ;; Runs the body of a callback. An Alien error must not unwind into UIKit, which would only see a zero result.
+  (def guarded ((what str) (body (fn () i64 !ffi))) -> i64 (!ffi !try)
+    (let ((r (xa-try body)))
+      (if (eq (at r 0) 'ok) (at r 1) (log (cat "AlienTouch " what " failed: " (str (at r 1))))))))

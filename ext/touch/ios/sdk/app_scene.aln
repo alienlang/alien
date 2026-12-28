@@ -1,0 +1,248 @@
+;;; ext/touch/ios/sdk/app_scene.aln -- App and scene delegates of the UIKit SDK app, and its scroll measurement.
+;;;
+;;; - The delegates are Objective-C classes that run-app creates before UIKit starts. Info.plist names AMSceneDelegate.
+;;; - The app shows an embedded AOT module, or else pulse_feed.ambc or counter.ambc from its bundle.
+;;; - A callback can't capture variables, so each app root passes the addresses of its own callbacks in Hooks.
+
+(module app_scene
+  (import objc_rt :as o)
+  (export Hooks make-Hooks run-app connect tick visible-p slab-compact scroll-to-fraction)
+
+  (extern-c s-main-queue "am_sdk_s_main_queue" () -> i64)
+  (extern-c s-slab "am_sdk_s_slab" ((i i64)) -> i64)
+  (extern-c s-visible-step "am_uikit_s_visible_step" ((st c-ptr) (anc c-ptr) (alpha f64) (flags i64)) -> i64)
+  (extern-c s-sort-samples "am_uikit_s_sort_samples" ((a c-ptr) (n i64)) -> i64)
+  (extern-c c-register-aot "am_ios_host_register_aot" ((host c-ptr) (vtable c-ptr)) -> i32)
+  (extern-c c-frame-seq "am_ios_host_frame_seq" ((host c-ptr)) -> u32)
+  (extern-c c-view-epoch "am_ios_host_view_epoch" ((host c-ptr)) -> u32)
+  (extern-c c-app-main "UIApplicationMain" ((argc i32) (argv c-ptr) (principal c-ptr) (delegate c-ptr)) -> i32)
+  (extern-c c-home "NSHomeDirectory" () -> c-ptr)
+  (extern-c c-now "CACurrentMediaTime" () -> f64)
+  (extern-c c-time "dispatch_time" ((when u64) (delta i64)) -> u64)
+  (extern-c c-after "dispatch_after_f" ((when u64) (queue c-ptr) (ctx c-ptr) (work c-ptr)) -> void)
+  (extern-c c-puts "puts" ((s c-str)) -> i32)
+  (extern-c c-fflush "fflush" ((file c-ptr)) -> i32)
+
+  ;; What an app root decides: its timer callback, a C function that returns 0 to let a --sim-smoke run start (or 0 for
+  ;; none), and its embedded AmAotVTable (or 0 to load bytecode).
+  (struct Hooks (tick int) (smoke int) (aot int))
+
+  ;; Sizes of the measurement: warmup turns, timed batches, and turns in each batch.
+  (def- warmup () -> i64 32)
+  (def- runs () -> i64 30)
+  (def- turns-per-run () -> i64 100)
+
+  ;; The slab configuration of a small app.
+  (def slab-compact () -> int !ffi (s-slab 1))
+
+  ;; True if the process has a command-line argument.
+  (def- arg-p ((name str)) -> bool !ffi
+    (o/yes-p (o/msg (o/msg (o/msg (o/cls "NSProcessInfo") "processInfo" 0) "arguments" 0) "containsObject:" (o/nsstr name))))
+
+  ;; ---- Visibility ----
+  ;;
+  ;; The walk keeps one block: the visible rect and alpha product at 0, an ancestor's rect at 40, its alpha at 72, a
+  ;; bounds rect at 80 and the window at 112.
+
+  ;; True if v, clipped and faded by its ancestors, still shows in the window.
+  (def visible-p ((v int) (window int)) -> bool !ffi
+    (let ((b (ffi-alloc-buf 128)))
+      (ffi-write-ptr b 112 window)
+      (window-rect v b 0)
+      (ffi-write-f64 b 32 1.0)
+      (let ((r (walk v window b))) (ffi-free-buf b 128) r)))
+
+  ;; Writes the bounds of v in window coordinates to offset at.
+  (def- window-rect ((v int) (b int) (at i64)) -> int !ffi
+    (let ((g (o/getter v "convertRect:toView:")))
+      (o/fetch (o/getter v "bounds") v (+ b 80))
+      (o/set-arg g 0 (+ b 80))
+      (o/set-arg g 1 (+ b 112))
+      (o/fetch g v (+ b at))))
+
+  ;; Folds v and then each of its superviews into the block until the leaf knows the answer.
+  (def- walk ((v int) (window int) (b int)) -> bool !ffi
+    (if (= v 0) nil
+      (let ((clip (or (o/yes-p (o/msg v "clipsToBounds" 0)) (= v window))))
+        (if clip (window-rect v b 40) 0)
+        (o/fetch (o/getter v "alpha") v (+ b 72))
+        (let ((step (s-visible-step b (+ b 40) (ffi-read-f64 b 72)
+                      (fx+ (if (o/yes-p (o/msg v "isHidden" 0)) 1 0) (fx+ (if clip 2 0) (if (= v window) 4 0))))))
+          (if (= step 0) (walk (o/msg v "superview" 0) window b) (> step 0))))))
+
+  ;; ---- Scrolling ----
+
+  ;; A scroll view with what a turn needs, looked up once: content size, bounds and offset setter. The block holds the size
+  ;; at 0 and the bounds at 16.
+  (struct Scroller (view int) (size o/Getter) (bounds o/Getter) (set int) (block int))
+
+  ;; The Scroller of a view, over a block of 48 bytes.
+  (def- scroller ((view int) (block int)) -> Scroller !ffi
+    (make-Scroller view (o/getter view "contentSize") (o/getter view "bounds") (o/sel "setContentOffset:animated:") block))
+
+  ;; How much taller the content is than the view.
+  (def- overflow ((s Scroller)) -> f64 !ffi
+    (let ((b (Scroller-block s)) (v (Scroller-view s)))
+      (o/fetch (Scroller-size s) v b)
+      (o/fetch (Scroller-bounds s) v (+ b 16))
+      (f64- (ffi-read-f64 b 8) (ffi-read-f64 b 40))))
+
+  ;; Scrolls to i / n of the way down.
+  (def- scroll-turn ((s Scroller) (i i64) (n i64)) -> int !ffi
+    (let ((extra (overflow s)))
+      (o/send-fp (Scroller-view s) (Scroller-set s) 0.0
+        (f64/ (f64* (if (f64> extra 0.0) extra 0.0) (f64 i)) (f64 n)) 0.0 0.0 0)))
+
+  ;; Turns i to n of a batch of synchronous offset requests. A list turn may rebase its physical surface, so every turn
+  ;; reads the content size again instead of reusing the first maximum offset.
+  (def- scroll-turns ((s Scroller) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) n (progn (scroll-turn s (fx+ (mod i (turns-per-run)) 1) (turns-per-run)) (scroll-turns s (fx+ i 1) n))))
+
+  ;; Scrolls a view once to i / n of the way down.
+  (def scroll-to-fraction ((view int) (i i64) (n i64)) -> int !ffi
+    (let* ((b (ffi-alloc-buf 48)) (r (scroll-turn (scroller view b) i n))) (ffi-free-buf b 48) r))
+
+  ;; ---- Scene ----
+
+  ;; Path of a bundled bytecode file, 0 if there is none.
+  (def- bundled ((name str)) -> int !ffi
+    (o/msg-2 (o/msg (o/cls "NSBundle") "mainBundle" 0) "pathForResource:ofType:" (o/nsstr name) (o/nsstr "ambc")))
+
+  ;; Loads the bytecode at path into the controller; -1 without a readable file.
+  (def- load-bytecode ((controller int) (path int)) -> int !ffi
+    (let ((data (if (= path 0) 0 (o/msg (o/cls "NSData") "dataWithContentsOfFile:" path))))
+      (if (= data 0) -1 (o/i32-of (o/msg controller "loadBytecodeData:" data)))))
+
+  ;; scene:willConnectToSession:options: shows the app in a window and starts a requested measurement.
+  (def connect ((self int) (scene int) (h Hooks)) -> i64 (!ffi !try)
+    (o/guarded "scene"
+      (lambda () -> i64
+        (if (o/yes-p (o/msg scene "isKindOfClass:" (o/cls "UIWindowScene"))) (connect-window self scene h) 0))))
+
+  ;; The same for a window scene. An embedded module supports virtualized lists, so it gets the feed slabs.
+  (def- connect-window ((self int) (scene int) (h Hooks)) -> i64 !ffi
+    (let* ((aot (Hooks-aot h))
+           (feed (if (= aot 0) (bundled "pulse_feed") 0))
+           (path (if (or (not (= aot 0)) (not (= feed 0))) feed (bundled "counter")))
+           (slab (cond ((or (not (= aot 0)) (not (= feed 0))) 0) ((not (= path 0)) 1) (t 2)))
+           (controller (o/msg-2 (o/alloc "AMUIKitViewController") "initWithPolicyMask:slabConfig:" 0 (s-slab slab)))
+           (window (o/msg (o/alloc "UIWindow") "initWithWindowScene:" scene)))
+      (o/set-ref! self "window" window)
+      (o/set-ref! self "hostController" controller)
+      (o/release window)
+      (o/release controller)
+      (let ((rc (if (= aot 0) (load-bytecode controller path) (c-register-aot (o/msg controller "alienHost" 0) aot))))
+        (if (= rc 0) 0 (o/log (cat "AlienTouch module load failed: " (str rc))))
+        (o/msg window "setRootViewController:" controller)
+        (o/msg window "makeKeyAndVisible" 0)
+        (if (and (= rc 0) (or (arg-p "--bench-scroll") (arg-p "--sim-smoke"))) (attempt self 50 h) 0))))
+
+  ;; The timer callback. Its context is an owned scene delegate and the attempts left.
+  (def tick ((ctx int) (h Hooks)) -> i64 (!ffi !try)
+    (let ((self (ffi-read-ptr ctx 0)) (left (ffi-read-i64 ctx 8)))
+      (ffi-free-buf ctx 16)
+      (o/guarded "measurement" (lambda () -> i64 (attempt self left h)))
+      (o/release self)
+      0))
+
+  ;; Runs the attempt again in 100 ms.
+  (def- retry ((self int) (left i64) (h Hooks)) -> i64 !ffi
+    (let ((ctx (ffi-alloc-buf 16)))
+      (ffi-write-ptr ctx 0 (o/retain self))
+      (ffi-write-i64 ctx 8 left)
+      (c-after (c-time 0 100000000) (s-main-queue) ctx (Hooks-tick h))
+      0))
+
+  ;; True once the key window of an active scene has committed a frame and shows more content than fits.
+  (def- ready-p ((window int) (view int) (host int) (s Scroller)) -> bool !ffi
+    (and (= (o/msg (o/msg window "windowScene" 0) "activationState" 0) 0) (o/yes-p (o/msg window "isKeyWindow" 0))
+         (not (= view 0)) (= (o/msg view "window" 0) window) (visible-p view window) (f64> (overflow s) 0.0)
+         (not (= (c-frame-seq host) 0))))
+
+  ;; Measures the scroll view once it is ready, or tries again while attempts are left.
+  (def- attempt ((self int) (left i64) (h Hooks)) -> i64 !ffi
+    (let* ((controller (o/ref self "hostController")) (window (o/ref self "window"))
+           (view (o/msg controller "primaryScrollView" 0)) (host (o/msg controller "alienHost" 0))
+           (block (ffi-alloc-buf 48)) (s (scroller view block)))
+      (cond
+        ((ready-p window view host s) (measure controller window host s h))
+        ((fx> left 0) (retry self (fx- left 1) h))
+        (t (o/log "AlienTouch smoke: no committed, scrollable first window")))
+      (ffi-free-buf block 48)
+      0))
+
+  ;; ---- Measurement ----
+
+  ;; Runs the smoke check when asked to, then times the batches and reports them. The check posts a text-size change, for
+  ;; which the host replaces its views, so the scroll view is looked up again after it.
+  (def- measure ((controller int) (window int) (host int) (s Scroller) (h Hooks)) -> i64 !ffi
+    (let ((smoke (arg-p "--sim-smoke")) (check (Hooks-smoke h)))
+      (cond
+        ((or (not smoke) (= check 0)) (time-and-report window host s smoke))
+        ((not (= (call-c-fn (c-fn () -> i32) check) 0)) 0)
+        (t (time-and-report window host (scroller (o/msg controller "primaryScrollView" 0) (Scroller-block s)) smoke)))))
+
+  ;; Times the batches into a buffer of its own.
+  (def- time-and-report ((window int) (host int) (s Scroller) (smoke bool)) -> i64 !ffi
+    (let* ((samples (ffi-alloc-buf (fx* 8 (runs)))) (r (measure-into samples window host s smoke)))
+      (ffi-free-buf samples (fx* 8 (runs)))
+      r))
+
+  ;; The same with a buffer for the samples. Without a new committed frame the times mean nothing.
+  (def- measure-into ((samples int) (window int) (host int) (s Scroller) (smoke bool)) -> i64 !ffi
+    (let* ((view (Scroller-view s)) (_w (scroll-turns s 0 (warmup))) (epoch (c-view-epoch host)) (start (c-frame-seq host))
+           (_t (time-runs samples s 0)) (end (c-frame-seq host)))
+      (cond
+        ((or (not (= (c-view-epoch host) epoch)) (<= end start) (not (= (o/msg view "window" 0) window))
+             (not (visible-p view window)))
+         (o/log "AlienTouch smoke: no committed scroll turns in the first window"))
+        ((not (= (s-sort-samples samples (runs)) 0)) 0)
+        (t (publish (report samples (- end start)) smoke)))))
+
+  ;; Milliseconds of each batch from i.
+  (def- time-runs ((samples int) (s Scroller) (i i64)) -> i64 !ffi
+    (if (fx>= i (runs)) i
+      (let ((t0 (c-now)))
+        (scroll-turns s 0 (turns-per-run))
+        (ffi-write-f64 samples (fx* 8 i) (f64* (f64- (c-now) t0) 1000.0))
+        (time-runs samples s (fx+ i 1)))))
+
+  ;; A non-negative time with six decimals.
+  (def- fixed-6 ((x f64)) -> str
+    (let* ((q (f64->int (f64+ (f64* x 1000000.0) 0.5))) (digits (str (+ 1000000 (mod q 1000000)))))
+      (cat (str (/ q 1000000)) "." (sub digits 1 7))))
+
+  ;; The report on sorted samples.
+  (def- report ((samples int) (turns int)) -> str !ffi
+    (let ((ms (lambda ((i i64)) -> str (fixed-6 (ffi-read-f64 samples (fx* 8 i))))))
+      (cat "{\"bench\":\"synchronous-uikit-host-turn-microbench\",\"warmup\":" (str (warmup)) ",\"runs\":" (str (runs))
+           ",\"turns_per_run\":" (str (turns-per-run)) ",\"first_window_ready\":true,\"accepted_scroll_turns\":" (str turns)
+           ",\"p50_batch_ms\":" (ms 14) ",\"p95_batch_ms\":" (ms 28) ",\"p99_batch_ms\":" (ms 29) "}")))
+
+  ;; Prints and logs the report. A smoke run also writes it where sim_smoke.aln looks.
+  (def- publish ((json str) (smoke bool)) -> i64 !ffi
+    (progn (c-puts json) (c-fflush 0) (o/log json) (if smoke (write-report json) 0)))
+
+  ;; Writes Documents/sim-smoke.json in one step.
+  (def- write-report ((json str)) -> i64 !ffi
+    (let* ((path (o/msg (c-home) "stringByAppendingPathComponent:" (o/nsstr "Documents/sim-smoke.json"))) (e (ffi-alloc-buf 8))
+           (ok (o/yes-p (o/msg-4 (o/nsstr json) "writeToFile:atomically:encoding:error:" path 1 4 e))) (err (ffi-read-ptr e 0)))
+      (ffi-free-buf e 8)
+      (if ok 0 (o/log (cat "AlienTouch smoke report: " (o/text (o/msg err "description" 0)))))))
+
+  ;; ---- Launch ----
+
+  ;; The window property of the scene delegate.
+  (def- get-window ((self int) (cmd int)) -> int !ffi (o/ref self "window"))
+  (def- set-window ((self int) (cmd int) (w int)) -> bool !ffi (o/set-ref! self "window" w))
+
+  ;; Creates both delegate classes and hands the process to UIKit. on-scene is the callback that calls connect.
+  (def run-app ((argc i64) (argv int) (on-scene int)) -> i64 !ffi
+    (let* ((pool (o/pool-push)) (app (o/new-class "UIResponder" "AMAppDelegate" "UIApplicationDelegate"))
+           (scene (o/new-class "UIResponder" "AMSceneDelegate" "UIWindowSceneDelegate")))
+      (o/add-method scene "scene:willConnectToSession:options:" on-scene "v@:@@@")
+      (o/add-method scene "window" (ffi-callback get-window ((self c-ptr) (cmd c-ptr)) -> c-ptr) "@@:")
+      (o/add-method scene "setWindow:" (ffi-callback set-window ((self c-ptr) (cmd c-ptr) (w c-ptr)) -> void) "v@:@")
+      (o/register-class app)
+      (o/register-class scene)
+      (let ((rc (c-app-main argc argv 0 (o/nsstr "AMAppDelegate")))) (o/pool-pop pool) rc))))

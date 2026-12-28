@@ -758,6 +758,17 @@
       "tests/touch/leaf_s/vm_cases/loader.aln"
       "tests/touch/leaf_s/test_ios_leaf_s.aln"
       "tests/touch/leaf_s/test_ios_leaf_s_uikit.aln"
+      "ext/touch/ios/sdk/objc_rt.aln"
+      "ext/touch/ios/sdk/app_scene.aln"
+      "ext/touch/ios/sdk/app_main.aln"
+      "ext/touch/ios/sdk/app_aot.aln"
+      "ext/touch/ios/sdk/sim_host.aln"
+      "ext/touch/ios/sdk/sim_projection.aln"
+      "ext/touch/ios/sdk/sdk_symbols.als"
+      "tests/touch/ios_sdk/double_data.als"
+      "tests/touch/ios_sdk/sdk_probe.aln"
+      "tests/touch/ios_sdk/test_ios_sdk_app.aln"
+      "tests/touch/ios_sdk/uikit_double.aln"
       "tests/touch/leaf_s/ios_leaf_s_common.aln"
       "tests/touch/leaf_s/ios_tree_cases.aln"
       "tests/touch/leaf_s/ios_publish/ios_publish_cases.aln"
@@ -1995,8 +2006,10 @@
          (f7b (run "iOS Typed Alien-S reconciler leaf 7-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s.aln")))
          (f7c (run "iOS Typed Alien-S UIKit leaf ABI, parity and mutation suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s_uikit.aln"))))
-    (+ f1 (+ f40 (+ f7 (+ f7b f7c))))))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s_uikit.aln")))
+         (f7d (run "iOS SDK app on an Objective-C and UIKit double, with mutants"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/ios_sdk/test_ios_sdk_app.aln"))))
+    (+ f1 (+ f40 (+ f7 (+ f7b (+ f7c f7d)))))))
 
 ;; Shard 5 (scratch root/android, wave3, studio, desktop): Android, Wave 3, Studio v12 and Desktop host.
 (def- run-shard-5 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)

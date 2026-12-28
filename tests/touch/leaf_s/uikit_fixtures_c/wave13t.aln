@@ -374,14 +374,14 @@
 
   ;; Wave 13T host pins: the class table and pool pop the create model mirrors, the shared photo, suppression and
   ;; cache helpers, one standard-effects handler, leaf class and slot codes instead of class queries, the smoke
-  ;; sort, visibility step and scroll batch in sdk/main.m, and an owner check before every out-parameter write.
+  ;; sort, visibility step and scroll batch in sdk/app_scene.aln, and an owner check before every out-parameter write.
   (def uikit-w13t-pinned ((root str)) -> bool (!fs-ro)
     (let* ((ios (sh/path-join root "ext/touch/ios"))
            (m (read-file (sh/path-join ios "AMUIKitHost.m")))
            (h (read-file (sh/path-join ios "AMUIKitHostChrome.h")))
            (p (read-file (sh/path-join ios "AMUIKitHostPresent.h")))
            (a (read-file (sh/path-join ios "AMUIKitHostAnim.h")))
-           (sdk (read-file (sh/path-join ios "sdk/main.m")))
+           (sdk (read-file (sh/path-join ios "sdk/app_scene.aln")))
            (rec (read-file (sh/path-join ios "am_ios_reconciler.c")))
            (hdr (read-file (sh/path-join ios "am_ios_leaf_s.h"))))
       (and (s/contains m (cat "  Class cls[7] = {UIView.class, UILabel.class, UIButton.class, UITextField.class,"
@@ -411,10 +411,10 @@
            (s/contains p "if (!n || (n.kind != AM_VIEW_SCROLL_VIEW && n.kind != AM_VIEW_LAZY_LIST))")
            (s/contains h "static NSCache *newCache(NSUInteger count, NSString *name) {")
            (s/contains a "return am_ios_host_varlist_window(_alienHost, scrollYQ4, viewportHQ4, overscan, outWindow);")
-           (s/contains sdk "am_uikit_s_visible_step(st, anc, v.alpha,")
-           (s/contains sdk "if (am_uikit_s_sort_samples(samples, runs) != 0) return;")
-           (s/contains sdk "scrollTurns(s, warmup, turnsPerRun);")
-           (s/contains sdk "scrollTurns(s, turnsPerRun, turnsPerRun);")
+           (s/contains sdk "(step (s-visible-step b (+ b 40) (ffi-read-f64 b 72)")
+           (s/contains sdk "((not (= (s-sort-samples samples (runs)) 0)) 0)")
+           (s/contains sdk "(scroll-turns s 0 (warmup))")
+           (s/contains sdk "(scroll-turns s 0 (turns-per-run))")
            (not (s/contains sdk "qsort")) (not (s/contains sdk "compareDouble"))
            (not (s/contains m "isKindOfClass:UITapGestureRecognizer.class"))
            (not (s/contains m "isKindOfClass:UIPinchGestureRecognizer.class"))

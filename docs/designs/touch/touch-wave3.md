@@ -89,7 +89,7 @@ Matches C11 AOT oracle (`AM_MAX_FUEL_INSTR=500000`, `AM_MAX_WORK_UNITS=1000000`,
 - **Targets & exact direct binary formats (`aot_arm64.aln`, `.text < 64 MiB`, atomic write-after-validate):**
   - `arm64-apple-ios17.0` / `arm64-apple-ios17.0-simulator`: LE `MH_OBJECT` (`0xFEEDFACF`, 4 load commands: `LC_SEGMENT_64` with 3 sections `__TEXT,__text`, `__TEXT,__const`, `__DATA_CONST,__const`; `LC_BUILD_VERSION` platform `2`/`7` `minos=0x00110000`; `LC_SYMTAB`; `LC_DYSYMTAB`); `_<prefix>_get_vtable` relocates directly against `N_EXT | N_PEXT` `_<prefix>_vtable`.
   - `aarch64-linux-android29`: LE ELF64 (`e_ehsize=64`, `e_shentsize=64`, `e_shnum=10`: null, `.text`, `.rodata`, `.data.rel.ro`, `.note.GNU-stack`, `.rela.text`, `.rela.data.rel.ro`, `.symtab`, `.strtab`, `.shstrtab`).
-- **Golden verification & release link:** Canonical empty-module golden header fixtures (`tests/touch/goldens/aot_arm64_{ios17,android29}_empty.o.hex`) + two-write determinism; release builds link prebuilt `.o` with `-DALIEN_TOUCH_RELEASE` and zero `am_reload.c` / VM bytecode loader ([`sdk/main.m`](../../../ext/touch/ios/sdk/main.m)).
+- **Golden verification & release link:** Canonical empty-module golden header fixtures (`tests/touch/goldens/aot_arm64_{ios17,android29}_empty.o.hex`) + two-write determinism; release builds link prebuilt `.o` with `-DALIEN_TOUCH_RELEASE` and zero `am_reload.c` / VM bytecode loader ([`sdk/app_aot.aln`](../../../ext/touch/ios/sdk/app_aot.aln)).
 
 ---
 

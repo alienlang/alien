@@ -1,0 +1,18 @@
+;;; tests/touch/ios_sdk/app_reset.aln -- An SDK app whose smoke check passes, but makes the host replace its scroll view.
+;;; The text-size change of sim_projection.aln does that on a real host. Its own checks can't pass on the double.
+
+(import app_scene :as a)
+
+(extern-c c-replace-list "double_replace_list" () -> i32)
+
+(def- on-smoke () -> i64 !ffi (c-replace-list))
+(def- hooks () -> a/Hooks !ffi (a/make-Hooks (ffi-callback on-tick ((ctx c-ptr)) -> void) (ffi-callback on-smoke () -> i32) 0))
+(def- on-tick ((ctx int)) -> i64 (!ffi !try) (a/tick ctx (hooks)))
+(def- on-scene ((self int) (cmd int) (scene int) (session int) (options int)) -> i64 (!ffi !try) (a/connect self scene (hooks)))
+
+;; Runs the app. UIKit does not return from this.
+(def- app-main ((argc i64) (argv int)) -> i64 !ffi
+  (a/run-app argc argv
+    (ffi-callback on-scene ((self c-ptr) (cmd c-ptr) (scene c-ptr) (session c-ptr) (options c-ptr)) -> void)))
+
+(export-c "am_touch_sdk_main" app-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)
