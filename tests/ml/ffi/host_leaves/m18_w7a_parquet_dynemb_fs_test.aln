@@ -7,7 +7,7 @@
 ;;;   2. Strict symbol hygiene (53 GLOBAL HIDDEN exports = 15 de_as_ + 11 pq_as_ + 5 pqw_ + 22 pqa_,
 ;;;      0 UND, 0 leaked dynsyms in libalien_ml_rt.so/.dylib, ELF & Darwin Mach-O aware).
 ;;;   3. Fail-closed #ifndef ALIEN_ML_HAVE_W7A_LEAVES #error guards on both C headers.
-;;;   4. C11 differential & adversarial oracle (GCC -fstack-protector-all, Clang trapping-UBSan, Valgrind
+;;;   4. C11 differential & adversarial oracle (GCC -fstack-protector-all, trapping UBSan, Valgrind
 ;;;      Memcheck 0 errors/0 leaks) exercising the leaves + live rt_parquet_ops.h (pq_emit_dense n==0 NULL,
 ;;;      i32/i64/f32/f64/FLT_MAX/PP_PREP, pq_dispatch row>rows & list final offset) including a naive-model
 ;;;      differential of the DynEmb table engine, checked-in Parquet V1/V2/Dict/Snappy/CRC32/List fixtures,
@@ -24,6 +24,7 @@
 ;;;      and CSR offset bytes), checked-in Parquet V1/V2/Dict/List/CRC32 & Arrow File/Stream fixtures,
 ;;;      and DYN_EMB_CREATE/LOOKUP/BWD_ADAGRAD(incl. error precedence)/STATS/FREE.
 
+(import ml.cabi_harness :as ch)
 (import sh)
 (import str :as s)
 (import ml.runtime :as rt)
@@ -154,7 +155,7 @@
       nil)))
 
 ;; Verifies both rt_dyn_emb.h and rt_parquet_ops.h fail closed with #error without -DALIEN_ML_HAVE_W7A_LEAVES.
-(def- verify-fail-closed-guards! ((cc str) (tmp str)) -> bool (!io !fs !exec)
+(def- verify-fail-closed-guards! ((cc (list str)) (tmp str)) -> bool (!io !fs !exec)
   (let* ((f1 (sh/path-join tmp "no_w7a_de.c"))
          (f2 (sh/path-join tmp "no_w7a_pq.c"))
          (_w1 (write-file f1 "#include \"rt_common.h\"\n#include \"rt_dyn_emb.h\"\n"))
@@ -163,8 +164,8 @@
                      "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
                      "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES"
                      "-DALIEN_ML_HAVE_C8B_LEAVES"))
-         (r1 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list f1)) ""))
-         (r2 (sh/exec-cmd (append (list cc "-std=c11" "-fsyntax-only" "-Iext/ml") defs (list f2)) "")))
+         (r1 (sh/exec-cmd (append (append cc (list "-std=c11" "-fsyntax-only" "-Iext/ml")) defs (list f1)) ""))
+         (r2 (sh/exec-cmd (append (append cc (list "-std=c11" "-fsyntax-only" "-Iext/ml")) defs (list f2)) "")))
     (if (and (chk! "rt_dyn_emb.h must #error without ALIEN_ML_HAVE_W7A_LEAVES"
                    (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "ALIEN_ML_HAVE_W7A_LEAVES")))
              (chk! "rt_parquet_ops.h must #error without ALIEN_ML_HAVE_W7A_LEAVES"
@@ -1004,7 +1005,7 @@
       "  assert(!pq_emit_dense(PQ_F64, vovf, &dp, 0, 1, fo, 1));"
       "  PqProject pp = {.mode = PP_PREP, .cfg = {0.0, -10.0, 10.0, 1.0, 2.0, false, true}};"
       "  assert(pq_emit_dense(PQ_I32, vi32, &pp, 1, 2, fo, 1) && fabsf(fo[0] - (-5.5f)) < 1e-6f && fabsf(fo[1] - (-0.5f)) < 1e-6f);"
-      "  /* 3. Live pq_dispatch + pq_cleanup_owner under Clang trapping UBSan + Valgrind. */"
+      "  /* 3. Live pq_dispatch + pq_cleanup_owner under trapping UBSan + Valgrind. */"
       "  RtState st = {0}; char c1[32] = \"999\";"
       "  assert(!pq_dispatch(&st, 0, 1, \"NOT_A_PQ_VERB\", c1));"
       "  st.is_cuda = true; assert(pq_dispatch(&st, 0, 2, \"PARQUET_CLOSE\", c1) && strcmp(g_last_code, \"ERR_UNSUPPORTED\") == 0);"
@@ -1234,7 +1235,7 @@
     "\n"))
 
 ;; Builds the white-box program against the runtime and its leaves, and runs it.
-(def- verify-header-whitebox! ((cc str) (tmp str) (odir str)) -> bool (!io !fs !fs-ro !exec)
+(def- verify-header-whitebox! ((cc (list str)) (tmp str) (odir str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((src (sh/path-join tmp "w7a_whitebox.c"))
          (exe (sh/path-join tmp "w7a_whitebox"))
          (_w (write-file src (w7a-whitebox-src)))
@@ -1242,7 +1243,7 @@
          ;; The leaves of the built daemon, with this run's DynEmb leaves in front of its own.
          (ra (sh/exec-cmd (list "sh" "-c" (cat "ar rcs " ar " ext/ml/build/*_leaves*.o ext/ml/build/rt_hstu_ops.o")) ""))
          (rc (if (fx= (at ra 0) 0)
-               (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-w" "-I" (sh/abs-path "ext/ml")) (rb/cpu-leaf-defs)
+               (sh/exec-cmd (append (append cc (list "-std=c11" "-O0" "-w" "-I" (sh/abs-path "ext/ml"))) (rb/cpu-leaf-defs)
                                     (list src (sh/path-join odir "rt_dyn_emb_leaves.o") ar "-o" exe "-pthread" "-ldl" "-lm")
                                     (if (darwin-p) (list "-DW7A_NO_WRAP") (list "-Wl,--wrap=malloc,--wrap=free"))) "")
                ra))
@@ -1264,8 +1265,8 @@
         t)
       nil)))
 
-;; Compiles and executes the C11 differential oracle with GCC, Clang trapping-UBSan, and Valgrind Memcheck.
-(def- verify-c-oracle! ((cc str) (tmp str) (odir str)) -> bool (!io !fs !fs-ro !exec)
+;; Compiles and executes the C11 differential oracle with GCC, trapping UBSan, and Valgrind Memcheck.
+(def- verify-c-oracle! ((cc (list str)) (tmp str) (odir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((csrc (sh/path-join tmp "w7a_oracle.c"))
          (exe (sh/path-join tmp "w7a_oracle"))
          (objs (list (sh/path-join odir "rt_dyn_emb_leaves.o")
@@ -1274,7 +1275,7 @@
          (_w (write-file csrc (cat (w7a-oracle-part1) "\n" (w7a-oracle-part2) "\n"
                                    (w7a-engine-model) "\n" (w7a-engine-oracle) "\n"
                                    (w7a-oracle-part3) "\n" (window-cabi) "\n" (w7a-oracle-part4) "\n")))
-         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-fstack-protector-all" "-Wall" "-Wextra" "-Werror" csrc)
+         (rc (sh/exec-cmd (append (append cc (list "-std=c11" "-O2" "-g" "-fstack-protector-all" "-Wall" "-Wextra" "-Werror" csrc))
                                   objs (list "-o" exe "-lm")) ""))
          (rr (if (fx= (at rc 0) 0) (sh/exec-cmd (list exe) "") rc)))
     (if (not (and (chk! (cat "GCC oracle build failed: " (at rc 2)) (fx= (at rc 0) 0))
@@ -1286,27 +1287,25 @@
         (let* ((hsrc (sh/path-join tmp "w7a_hdr_probe.c"))
                (hexe (sh/path-join tmp "w7a_hdr_probe"))
                (_hw (write-file hsrc (w7a-hdr-probe-src)))
-               (clang (sh/which "clang"))
+               (ub-cc (ch/ubsan-cc-command))
                (uexe (sh/path-join tmp "w7a_oracle_ubsan"))
-               (uok (if (not (stringp clang))
-                      (progn (print "[SKIP] Clang trapping-UBSan: clang not found") t)
-                      (let* ((urc (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g" "-fstack-protector-all"
-                                                             "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                                             "-Wall" "-Wextra" "-Werror" csrc)
+               (uok (if (not (pairp ub-cc))
+                      (progn (print "[SKIP] trapping UBSan: host C compiler not found") t)
+                      (let* ((urc (sh/exec-cmd (append (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O1" "-g" "-fstack-protector-all"
+                                                             "-Wall" "-Wextra" "-Werror" csrc))
                                                        objs (list "-o" uexe "-lm")) ""))
                              (urr (if (fx= (at urc 0) 0) (sh/exec-cmd (list uexe) "") urc))
-                             (hrc (sh/exec-cmd (append (list (str clang) "-std=c11" "-O0" "-g" "-fstack-protector-all"
-                                                             "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                                             "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" hsrc)
+                             (hrc (sh/exec-cmd (append (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O0" "-g" "-fstack-protector-all"
+                                                             "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" hsrc))
                                                        objs (list "-o" hexe "-lm")) ""))
                              (hrr (if (fx= (at hrc 0) 0) (sh/exec-cmd (list hexe) "") hrc)))
-                        (if (and (chk! (cat "Clang UBSan build failed: " (at urc 2)) (fx= (at urc 0) 0))
-                                 (chk! (cat "Clang UBSan run failed: " (at urr 1) (at urr 2))
+                        (if (and (chk! (cat "Trapping UBSan build failed: " (at urc 2)) (fx= (at urc 0) 0))
+                                 (chk! (cat "Trapping UBSan run failed: " (at urr 1) (at urr 2))
                                        (and (fx= (at urr 0) 0) (s/contains (at urr 1) "W7A_ORACLE_OK")))
-                                 (chk! (cat "Clang UBSan rt_parquet_ops.h probe build failed: " (at hrc 2)) (fx= (at hrc 0) 0))
-                                 (chk! (cat "Clang UBSan rt_parquet_ops.h probe run failed: " (at hrr 1) (at hrr 2))
+                                 (chk! (cat "Trapping UBSan rt_parquet_ops.h probe build failed: " (at hrc 2)) (fx= (at hrc 0) 0))
+                                 (chk! (cat "Trapping UBSan rt_parquet_ops.h probe run failed: " (at hrr 1) (at hrr 2))
                                        (and (fx= (at hrr 0) 0) (s/contains (at hrr 1) "W7A_HDR_PROBE_OK"))))
-                          (progn (print "[PASS] Clang trapping-UBSan + -fstack-protector-all Wave 7A oracle & rt_parquet_ops.h probe") t)
+                          (progn (print "[PASS] trapping UBSan + -fstack-protector-all Wave 7A oracle & rt_parquet_ops.h probe") t)
                           nil))))
                (vg (sh/which "valgrind"))
                (vok (if (or (not uok) (not (stringp vg)))
@@ -1642,9 +1641,9 @@
 
 ;; CLI entrypoint: runs all 5 Wave 7A verification gates and prints M18_W7A_PARQUET_DYNEMB_FS_OK.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try)
-  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+  (let* ((cc (ch/cc-command))
          (ar (if (sh/file-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") ""))))
-    (if (not (stringp cc))
+    (if (not (pairp cc))
       (progn (print "[SKIP-SUITE] m18_w7a_parquet_dynemb_fs_test: C compiler not found") 0)
       (let* ((tmp (sh/mktemp-dir "w7a_fs_"))
              (od-host (sh/path-join tmp "host"))
@@ -1661,9 +1660,9 @@
              (_pb (if ok-b (print "[PASS] Built & --strict-unpriv verified host + AArch64 ELF64 + AArch64 Mach-O64 W7A leaves") nil))
              (ok (and ok-b
                       (verify-symbol-hygiene! od-host od-a64)
-                      (verify-fail-closed-guards! (str cc) tmp)
-                      (verify-c-oracle! (str cc) tmp od-host)
+                      (verify-fail-closed-guards! cc tmp)
+                      (verify-c-oracle! cc tmp od-host)
                       (verify-live-daemon-e2e! tmp)
-                      (verify-header-whitebox! (str cc) tmp od-host))))
+                      (verify-header-whitebox! cc tmp od-host))))
         (sh/exec-cmd (list "rm" "-rf" tmp) "")
         (if ok (progn (print "M18_W7A_PARQUET_DYNEMB_FS_OK") 0) 1)))))

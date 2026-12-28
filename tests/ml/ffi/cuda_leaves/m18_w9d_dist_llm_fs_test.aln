@@ -9,10 +9,11 @@
 ;;; --batch-w2 dist-llm & w1b isolation, 7-source freshness + .o SHA-256 sidecar + 29/29 bindings +
 ;;; 0/29 leaked dynsyms (with @... suffix stripping) on alien-ml-rt & libalien_ml_rt.{so,dylib},
 ;;; fail-closed #error checks on ALL 4 headers, 29/29 direct Pure-Alien C-ABI driver, and C11
-;;; adversarial/parity harness under GCC -fstack-protector-all -D_FORTIFY_SOURCE=2, Clang trapping
+;;; adversarial/parity harness under GCC -fstack-protector-all -D_FORTIFY_SOURCE=2, trapping
 ;;; UBSan, and Valgrind Memcheck (0 errors, 0 leaks).
 
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import str :as s)
 (import ml.runtime_build :as rb)
 (import ml_ffi_test_helpers :only (find-tool))
@@ -400,17 +401,17 @@
     "\n"))
 
 ;; Runs 29/29 direct Pure-Alien C-ABI driver linked with native-format W9D leaf object.
-(def- run-direct-cabi! ((tmp str) (o1 str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-direct-cabi! ((tmp str) (o1 str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((al (find-tool "alien"))
-         (cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
+         (cc (ch/compiler-command "CC" (list "gcc" "cc" "clang")))
          (drv (sh/path-join tmp "w9d_cabi_drv.aln"))
          (drv-o (sh/path-join tmp "w9d_cabi_drv.o"))
          (bin (sh/path-join tmp "w9d_cabi_drv")))
-    (chk! "C linker required for W9D C-ABI driver" (stringp cc))
+    (chk! "C linker required for W9D C-ABI driver" (pairp cc))
     (write-file drv (cat (cabi-decls) "\n" (cabi-tests-src) "\n"))
     (let ((cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv "--out-obj" drv-o) "")))
       (chk! (cat "compile W9D C-ABI driver failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
-    (let ((lr (sh/exec-cmd (list (str cc) "-O2" drv-o o1 "-lm" "-o" bin) "")))
+    (let ((lr (sh/exec-cmd (append cc (list "-O2" drv-o o1 "-lm" "-o" bin)) "")))
       (chk! (cat "link W9D C-ABI driver failed: " (at lr 2)) (fx= (at lr 0) 0)))
     (let ((rr (sh/exec-cmd (list bin) "")))
       (chk! (cat "run W9D C-ABI driver failed: " (at rr 1) (at rr 2))
@@ -729,20 +730,20 @@
     "\n"))
 
 ;; Verifies compiling one header without -DALIEN_ML_HAVE_DIST_LLM_LEAVES fails closed with #error.
-(def- check-header-fail-closed! ((tmp str) (cc str) (tag str) (hdr str) (stub str)) -> bool (!io !fs !exec)
+(def- check-header-fail-closed! ((tmp str) (cc (list str)) (tag str) (hdr str) (stub str)) -> bool (!io !fs !exec)
   (let* ((cpath (sh/path-join tmp (cat "neg_" tag ".c")))
          (opath (sh/path-join tmp (cat "neg_" tag ".o")))
          (_w (write-file cpath (cat stub "\n#include \"" hdr "\"\n")))
-         (r (sh/exec-cmd (list cc "-std=c11" "-I." "-Iext/ml" "-c" cpath "-o" opath) "")))
+         (r (sh/exec-cmd (append cc (list "-std=c11" "-I." "-Iext/ml" "-c" cpath "-o" opath)) "")))
     (chk! (cat hdr " must fail closed (#error) without -DALIEN_ML_HAVE_DIST_LLM_LEAVES")
           (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_DIST_LLM_LEAVES")))
     t))
 
-;; Runs GCC SSP+fortify, Valgrind Memcheck, Clang trapping-UBSan, and fail-closed #error checks on all 4 headers.
-(def- run-sanitizers-and-neg! ((tmp str) (o1 str)) -> bool (!io !fs !fs-ro !exec)
-  (let ((csrc (sh/path-join tmp "w9d_parity.c"))
+;; Runs GCC SSP+fortify, Valgrind Memcheck, trapping UBSan, and fail-closed #error checks on all 4 headers.
+(def- run-sanitizers-and-neg! ((tmp str) (o1 str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((csrc (sh/path-join tmp "w9d_parity.c"))
         (gcc (sh/which "gcc"))
-        (clang (sh/which "clang"))
+        (ub-cc (ch/ubsan-cc-command))
         (vg (sh/which "valgrind")))
     (write-file csrc (cat (c11-harness-part1) "\n" (c11-harness-part2) "\n"))
     (if (stringp gcc)
@@ -762,23 +763,22 @@
             (print "[OK] Valgrind Memcheck W9D adversarial/parity harness passed (0 errors, 0 leaks)"))
           (print "[SKIP] Valgrind Memcheck W9D harness: valgrind not found")))
       (print "[SKIP] GCC SSP+fortify W9D harness: gcc not found"))
-    (if (stringp clang)
-      (let* ((bin (sh/path-join tmp "w9d_clang_ubsan"))
-             (cr (sh/exec-cmd (list (str clang) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                    "-fsanitize=undefined" "-fsanitize-trap=undefined" csrc o1 "-lm" "-o" bin) ""))
-             (_c (chk! (cat "Clang trapping-UBSan compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+    (if (pairp ub-cc)
+      (let* ((bin (sh/path-join tmp "w9d_ubsan"))
+             (cr (sh/exec-cmd (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" csrc o1 "-lm" "-o" bin)) ""))
+             (_c (chk! (cat "Trapping UBSan compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
              (rr (sh/exec-cmd (list bin) "")))
-        (chk! (cat "Clang trapping-UBSan run failed: " (at rr 1) (at rr 2))
+        (chk! (cat "Trapping UBSan run failed: " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9D_C11_PARITY_OK")))
-        (print "[OK] Clang trapping-UBSan W9D adversarial/parity harness passed"))
-      (print "[SKIP] Clang trapping-UBSan W9D harness: clang not found"))
-    (let ((cc (or gcc clang (sh/which "cc"))))
-      (if (stringp cc)
+        (print "[OK] Trapping UBSan W9D adversarial/parity harness passed"))
+      (print "[SKIP] Trapping UBSan W9D harness: host C compiler not found"))
+    (let ((cc (ch/compiler-command "CC" (list "gcc" "clang" "cc"))))
+      (if (pairp cc)
         (progn
-          (check-header-fail-closed! tmp (str cc) "dist_fast" "ext/ml/rt_dist_fast.h" "#include <stdint.h>")
-          (check-header-fail-closed! tmp (str cc) "nccl_opt" "ext/ml/rt_nccl_opt.h" "#include <stdint.h>")
-          (check-header-fail-closed! tmp (str cc) "grammar" "ext/ml/rt_cuda_grammar.h" "#define ALIEN_ML_HAVE_W2H_LEAVES\n#define ALIEN_ML_HAVE_W2C_LEAVES\n#include <stdint.h>")
-          (check-header-fail-closed! tmp (str cc) "l3pp" "ext/ml/rt_cuda_llama3_pp.h" "#include <stdint.h>")
+          (check-header-fail-closed! tmp cc "dist_fast" "ext/ml/rt_dist_fast.h" "#include <stdint.h>")
+          (check-header-fail-closed! tmp cc "nccl_opt" "ext/ml/rt_nccl_opt.h" "#include <stdint.h>")
+          (check-header-fail-closed! tmp cc "grammar" "ext/ml/rt_cuda_grammar.h" "#define ALIEN_ML_HAVE_W2H_LEAVES\n#define ALIEN_ML_HAVE_W2C_LEAVES\n#include <stdint.h>")
+          (check-header-fail-closed! tmp cc "l3pp" "ext/ml/rt_cuda_llama3_pp.h" "#include <stdint.h>")
           (print "[OK] Fail-closed #error verified on ALL 4 headers when -DALIEN_ML_HAVE_DIST_LLM_LEAVES is omitted"))
         (print "[SKIP] Fail-closed #error checks: no C compiler found")))
     t))
@@ -1158,12 +1158,12 @@
       (fx-verify-all! (cdr rows) by-name))))
 
 ;; Compiles ext/ml/rt_metal_ops.m separately on macOS with ARC and no-gen-MSL; returns nil elsewhere.
-(def- fx-darwin-metal-obj! ((cc str) (tmp str) (is-mac bool) (defs (list str))) -> (list str) (!fs !fs-ro !exec)
+(def- fx-darwin-metal-obj! ((cc (list str)) (tmp str) (is-mac bool) (defs (list str))) -> (list str) (!fs !fs-ro !exec)
   (if (not is-mac) nil
     (let* ((mtl-o (sh/path-join tmp "w9d_rt_metal_ops.o"))
-           (rm (sh/exec-cmd (append (list cc "-O1" "-ffp-contract=off" "-fno-fast-math"
+           (rm (sh/exec-cmd (append (append cc (list "-O1" "-ffp-contract=off" "-fno-fast-math"
                                           "-Wall" "-Wextra" "-Werror" "-fobjc-arc" "-fPIC"
-                                          "-DALIEN_ML_NO_GEN_MSL=1" "-I." "-Iext/ml")
+                                          "-DALIEN_ML_NO_GEN_MSL=1" "-I." "-Iext/ml"))
                                     defs (list "-c" "ext/ml/rt_metal_ops.m" "-o" mtl-o)) "")))
       (chk! (cat "Darwin rt_metal_ops.m compile failed: " (at rm 2)) (fx= (at rm 0) 0))
       (list mtl-o))))
@@ -1178,25 +1178,23 @@
     (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o"))))
 
 ;; Compiles the minimal C FFI driver adapter and runs all table-driven Alien staging-lifetime scenarios.
-(def- run-fx-staging-lifetime-probes! ((tmp str) (is-mac bool)) -> bool (!io !fs !fs-ro !exec)
-  (let ((cc (or (sh/which "clang") (sh/which "gcc") (sh/which "cc"))))
-    (if (not (stringp cc))
+(def- run-fx-staging-lifetime-probes! ((tmp str) (is-mac bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (ch/ubsan-cc-command)))
+    (if (not (pairp cc))
       (progn (print "[SKIP] rt_fx_exchange staging lifetime probe: no C11 compiler found") t)
       (let* ((csrc (sh/path-join tmp "w9d_fx_lifetime_probe.c"))
              (bin (sh/path-join tmp "w9d_fx_lifetime_probe"))
              (_w (write-file csrc (cat (fx-c-callbacks-src) "\n" (fx-c-runner-src) "\n")))
              (defs (rb/cpu-leaf-defs))
              (objs (append (fx-rt-lib-objs! tmp) (rb/cpu-leaf-objs ".")))
-             (mtl-objs (fx-darwin-metal-obj! (str cc) tmp is-mac defs))
-             (ub (if (s/contains (str cc) "clang")
-                   (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
-                   nil))
+             (mtl-objs (fx-darwin-metal-obj! cc tmp is-mac defs))
+             (ub (ch/ubsan-trap-flags))
              (link (if is-mac
                      (list "-framework" "Metal" "-framework" "Foundation")
                      (list "-Wl,--gc-sections")))
-             (cmd (append (list (str cc) "-std=c11" "-O0" "-g" "-ffp-contract=off" "-fno-fast-math"
+             (cmd (append (append cc (list "-std=c11" "-O0" "-g" "-ffp-contract=off" "-fno-fast-math"
                                 "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
-                                "-ffunction-sections" "-fdata-sections" "-I." "-Iext/ml")
+                                "-ffunction-sections" "-fdata-sections" "-I." "-Iext/ml"))
                           ub defs (list csrc) objs mtl-objs (list "-o" bin) link (list "-pthread" "-ldl" "-lm")))
              (cr (sh/exec-cmd cmd ""))
              (_c (chk! (cat "rt_fx_exchange lifetime probe compile failed: " (at cr 2)) (fx= (at cr 0) 0)))

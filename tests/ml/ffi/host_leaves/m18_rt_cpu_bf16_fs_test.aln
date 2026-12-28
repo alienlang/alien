@@ -4,6 +4,7 @@
 ;;; Exercise both the standalone object and the portable production wrappers.
 
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import str :as s)
 (import ml_ffi_test_helpers :only (all-entries-seen? check! find-tool))
 (import ml_ffi_str_pure_helpers :only (collect-elf-globals))
@@ -349,7 +350,7 @@
       "}") "\n"))
 
 ;; Build the real batch selector and link the live header without any prebuilt runtime.
-(def- wrappers! ((tmp str) (cc str) (src str)) -> bool (!io !fs !fs-ro !exec)
+(def- wrappers! ((tmp str) (cc (list str)) (src str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((dir (sh/path-join tmp "batch")) (_mk (sh/mkdir-p dir))
          (obj (sh/path-join dir "rt_cpu_bf16_leaves.o")) (bin (sh/path-join tmp "wrappers"))
          (out (checked (list (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
@@ -361,31 +362,29 @@
                    "--batch-w2" "common" "--out-dir" dir "--alien" (find-tool "alien")
                    "--compiler" (find-tool "alien-compiler") "--verifier" (find-tool "alien-ir-verify")))
     (check! "batch FP mode" (s/ends-with (s/trim (read-file (cat obj ".sha256"))) ":fp-simd"))
-    (checked (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-Iext/ml" "-DCHECK_WRAPPERS"
+    (checked (append (append cc (list "-std=c11" "-O2" "-ffp-contract=off" "-Iext/ml" "-DCHECK_WRAPPERS"
                            "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-ffunction-sections"
                            "-fdata-sections" "-Wno-unused-function" "-Werror" "-o" bin src obj
                            (sh/path-join dir "rt_cpu_bf16_ffi_leaves.o") (sh/path-join dir "rt_common_leaves.o")
-                           "-lm" "-pthread")
+                           "-lm" "-pthread"))
                      (if (equal (checked (list "uname" "-s")) "Darwin") (list "-Wl,-dead_strip") (list "-Wl,--gc-sections"))))
     (check! "production wrappers" (equal (checked (list bin)) "BF16_ABI_OK"))))
 
 ;; Instrument the caller separately. Memcheck also sees accesses by the native object.
-(def- differential! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
-         (clang (sh/which "clang")) (vg (sh/which "valgrind"))
+(def- differential! ((tmp str) (obj str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cc (ch/cc-command))
+         (ub-cc (ch/ubsan-cc-command))
+         (vg (sh/which "valgrind"))
          (src (sh/path-join tmp "oracle.c")) (bin (sh/path-join tmp "oracle"))
          (san (sh/path-join tmp "oracle-san"))
          (flags (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-ffp-contract=off" src obj "-lm")))
-    (check! "C compiler required for the BF16 ABI differential" (stringp cc))
+    (check! "C compiler required for the BF16 ABI differential" (pairp cc))
     (check! "cannot write oracle" (write-file src (cat (abi-source) "\n" (attention-source) "\n" (guards-source) "\n")))
-    (checked (append (list (str cc) "-fstack-protector-all" "-D_FORTIFY_SOURCE=2" "-o" bin) flags))
+    (checked (append (append cc (list "-fstack-protector-all" "-D_FORTIFY_SOURCE=2" "-o" bin)) flags))
     (check! "native ABI marker" (equal (checked (list bin)) "BF16_ABI_OK"))
-    (wrappers! tmp (str cc) src)
-    (if (stringp clang)
-      (progn
-        (checked (append (list (str clang) "-fsanitize=undefined" "-fsanitize-trap=undefined" "-o" san) flags))
-        (check! "UBSan ABI marker" (equal (checked (list san)) "BF16_ABI_OK")))
-      (print "[SKIP] trapping UBSan: clang not found"))
+    (wrappers! tmp cc src)
+    (checked (append ub-cc (ch/ubsan-trap-flags) (list "-o" san) flags))
+    (check! "UBSan ABI marker" (equal (checked (list san)) "BF16_ABI_OK"))
     (if (stringp vg)
       (check! "Memcheck ABI marker" (equal (checked (list (str vg) "--error-exitcode=99" "--leak-check=full" bin)) "BF16_ABI_OK"))
       (print "[SKIP] Memcheck: valgrind not found"))

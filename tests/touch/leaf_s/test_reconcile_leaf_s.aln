@@ -2,6 +2,7 @@
 ;;; Differential C11 oracle, production mutants and object audits for Touch reconciliation.
 ;;; All reference code is embedded: no parent revision, git history or generated fixture is needed.
 ;;; A missing optional tool prints [SKIP] and ends PASSED-WITH-SKIPS; `--strict` (certification) fails instead.
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import leaf_obj_audit :as oa)
@@ -473,9 +474,9 @@ int run(void) {
 ")
 
 ;; Compile strict C11 harnesses against the emitted header for the target under test.
-(def- flags ((cc str) (opt str) (dir str) (tgt str)) -> (list str)
-  (list cc opt "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
-        "-include" (cat dir "/am_reconcile_leaf_s_" tgt ".h")))
+(def- flags ((cc (list str)) (opt str) (dir str) (tgt str)) -> (list str)
+  (append cc (list opt "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
+        "-include" (cat dir "/am_reconcile_leaf_s_" tgt ".h"))))
 
 ;; Production C around the AMBS leaves. Section GC drops the codec entry points that need other leaves.
 (def- engine () -> (list str) (list "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"))
@@ -497,12 +498,12 @@ int run(void) {
   (progn (print (cat "[SKIP] " check ": " tool " not found")) 1))
 
 ;; Keep multicall LLVM linker basenames intact.
-(def- linker ((cc str) (name str)) -> (? str) (!fs-ro !exec)
-  (let ((near (sh/path-join (sh/dirname cc) name)))
+(def- linker ((cc (list str)) (name str)) -> (? str) (!fs-ro !exec)
+  (let ((near (sh/path-join (sh/dirname (car cc)) name)))
     (if (sh/safe-exe-p near) near (oa/find-tool name))))
 
 ;; Link and run the freestanding AArch64 object under QEMU without libc or a cross sysroot.
-(def- cross-arm ((cc str) (opt str) (dir str) (driver str)) -> i64 (!io !exec !fs !fs-ro)
+(def- cross-arm ((cc (list str)) (opt str) (dir str) (driver str)) -> i64 (!io !exec !fs !fs-ro)
   (let ((arm (cat dir "/arm")) (src (cat dir "/arm.c")) (check (cat "reconcile " opt " AArch64 cross run"))
         (qemu (sh/find-qemu-aarch64)) (ld (linker cc "ld.lld")))
     (cond
@@ -518,7 +519,7 @@ int run(void) {
 }
 "))
        (run (append (flags cc opt dir "aarch64-linux")
-              (list "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-builtin" "-nostdlib" "-static"
+              (list "--target=aarch64-linux-gnu" "-m64" "-ffreestanding" "-fno-builtin" "-nostdlib" "-static"
                     (cat "--ld-path=" ld) "-Wl,-e,_start" "-Wl,--gc-sections")
               (split) (cons src (engine))
               (list (cat dir "/am_reconcile_leaf_s_aarch64-linux.o") "-o" arm)) 0)
@@ -526,7 +527,7 @@ int run(void) {
        (print (cat "[PASS] reconcile " opt " AArch64 QEMU")) 0))))
 
 ;; Link and run the freestanding Wasm32 object under Node.
-(def- cross-wasm ((cc str) (opt str) (dir str) (driver str)) -> i64 (!io !exec !fs !fs-ro)
+(def- cross-wasm ((cc (list str)) (opt str) (dir str) (driver str)) -> i64 (!io !exec !fs !fs-ro)
   (let ((wasm (cat dir "/test.wasm")) (src (cat dir "/wasm.c")) (check (cat "reconcile " opt " Wasm32 run"))
         (node (oa/find-tool "node")) (ld (linker cc "wasm-ld")))
     (cond
@@ -536,7 +537,7 @@ int run(void) {
        (write-file src driver)
        (if (not (sh/mkdir-p (cat dir "/wasm32"))) (error "reconcile scratch creation failed"))
        (let ((objs (objects (append (flags cc opt dir "wasm32-none")
-                              (list "--target=wasm32" "-ffreestanding" "-fno-builtin")) (cons src (engine))
+                              (list "--target=wasm32" "-m32" "-ffreestanding" "-fno-builtin")) (cons src (engine))
                      (cat dir "/wasm32"))))
          (run (append (list ld "--no-entry" "--gc-sections" "--export=run") objs
                 (list (cat dir "/am_reconcile_leaf_s_wasm32-none.o") "-o" wasm)) 0))
@@ -561,11 +562,11 @@ int run(void) {
       (if (< regs 0) (error (cat "reconcile objdump failure: " opt)) regs))))
 
 ;; Demand the exact undefined symbol set of the bridge on each target triple.
-(def- imports-exact ((cc str) (opt str) (obj str) (nm str) (triples (list str))) -> i64 !exec
+(def- imports-exact ((cc (list str)) (opt str) (obj str) (nm str) (triples (list str))) -> i64 !exec
   (if (null triples) 0
     (progn
-      (run (list cc (cat "--target=" (car triples)) opt "-std=c11" "-ffreestanding" "-fno-builtin" "-Iext/touch/core"
-                 "-c" "ext/touch/core/am_ambp_stream.c" "-o" obj) 0)
+      (run (append cc (list (cat "--target=" (car triples)) (if (equal (car triples) "wasm32") "-m32" "-m64")
+                            opt "-std=c11" "-ffreestanding" "-fno-builtin" "-Iext/touch/core" "-c" "ext/touch/core/am_ambp_stream.c" "-o" obj)) 0)
       (let ((got (s/join-nonempty (s/split-lines (run (list nm "-u" "-j" obj) 0)) " ")))
         (if (not (equal got (cat (if (equal (car triples) "wasm32") "__stack_pointer " "")
                                "am_ambp_parse_header am_rec_s_ambs_feed am_rec_s_ambs_gate")))
@@ -573,7 +574,7 @@ int run(void) {
       (imports-exact cc opt obj nm (cdr triples)))))
 
 ;; Freestanding builds of the AMBS bridge may import only its leaves and the AMBP parser, never libc.
-(def- check-imports ((cc str) (opt str) (dir str)) -> i64 (!io !exec !fs-ro)
+(def- check-imports ((cc (list str)) (opt str) (dir str)) -> i64 (!io !exec !fs-ro)
   (let ((nm (oa/find-tool "llvm-nm")) (obj (cat dir "/bridge.o")) (check (cat "reconcile " opt " AMBS bridge imports")))
     (if (null nm) (skip check "llvm-nm")
       (progn
@@ -581,7 +582,7 @@ int run(void) {
         (print (cat "[PASS] " check ": 2 leaves + am_ambp_parse_header, 0 libc (x86-64, AArch64, Wasm32)")) 0))))
 
 ;; A real shared link must retain every private kernel without a relocation or an exported symbol.
-(def- check-so ((cc str) (opt str) (dir str) (obj str) (target str)) -> i64 (!io !exec !fs-ro)
+(def- check-so ((cc (list str)) (opt str) (dir str) (obj str) (target str)) -> i64 (!io !exec !fs-ro)
   (let ((so (cat dir "/reconcile.so")) (re (oa/find-tool "readelf")) (check (cat "reconcile " opt " hidden .so link")))
     (cond
       ((not (s/ends-with target "-linux")) (progn (print (cat "[SKIP] " check ": ELF audit needs a Linux host")) 1))
@@ -665,48 +666,48 @@ int main(void) {
     (run (list bin) 0)
     (print "[PASS] reconcile production matcher: depth, nested scratch, fuel, unmatched subtrees") 0))
 
-;; The ASan/UBSan flags when `cc` can build and run a trivial instrumented program, else nil.
-(def- san-flags ((cc str) (dir str)) -> (list str) (!exec !fs)
-  (let ((src (cat dir "/probe.c")) (bin (cat dir "/probe"))
-        (want (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all")))
-    (write-file src "int main(void) { return 0; }\n")
-    (if (and (= (at (sh/exec-cmd (append (list cc) (append want (list src "-o" bin))) "") 0) 0)
-             (= (at (sh/exec-cmd (list bin) "") 0) 0))
-      want nil)))
-
 ;; Ordinary, instrumented and memory-checked host executions share the freestanding reference.
-(def- native ((cc str) (opt str) (dir str) (driver str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+(def- native ((cc (list str)) (san-cc (list str)) (opt str) (dir str) (driver str) (target str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((src (cat dir "/native.c")) (bin (cat dir "/native")) (inst (cat dir "/san"))
          (obj (cat dir "/am_reconcile_leaf_s_" target ".o"))
-         (args (flags cc opt dir target)) (san (san-flags cc dir)) (vg (oa/find-tool "valgrind")))
+         (args (flags cc opt dir target))
+         (asan (ch/asan-ubsan-flags san-cc (cat dir "/probe.c") (cat dir "/probe")))
+         (san (or asan (ch/ubsan-trap-flags)))
+         (san-args (flags san-cc opt dir target))
+         (vg (oa/find-tool "valgrind")))
     (write-file src (cat driver "int main(void) { return run(); }\n"))
-    (run (append (list cc (gc-flag target)) (objects args (cons src (engine)) dir) (list obj "-o" bin)) 0)
+    (run (append (append cc (list (gc-flag target))) (objects args (cons src (engine)) dir) (list obj "-o" bin)) 0)
     (run (list bin) 0)
     (print (cat "[PASS] reconcile " opt " native " target
                 ": permutations through 8, 3072 seeded cases, 30000 AMBS steps"))
-    (let ((s1 (if (null san) (skip (cat "reconcile " opt " ASan/UBSan") "sanitizer runtime")
-                (progn (run (append args san (split) (list (gc-flag target) src) (engine) (list obj "-o" inst)) 0)
-                       (run (list inst) 0)
-                       (print (cat "[PASS] reconcile " opt " ASan/UBSan")) 0)))
+    (run (append san-args san (split) (list (gc-flag target) src) (engine) (list obj "-o" inst)) 0)
+    (run (list inst) 0)
+    (print (cat "[PASS] reconcile " opt (if asan " ASan/UBSan" " trapping UBSan")))
+    (let ((s1 (if asan 0 (skip (cat "reconcile " opt " ASan") "working ASan runtime")))
           (s2 (if (null vg) (skip (cat "reconcile " opt " Valgrind") "valgrind")
                 (progn (run (list vg "--quiet" "--leak-check=full" "--error-exitcode=99" bin) 0)
                        (print (cat "[PASS] reconcile " opt " Valgrind")) 0))))
-      (+ s1 s2 (matcher args opt dir obj san target) (check-so cc opt dir obj target)))))
+      (+ s1 s2 (matcher san-args opt dir obj san target) (check-so cc opt dir obj target)))))
 
-;; Run the C-dependent checks against the objects audited for this optimization level.
-(def- c-suite ((cc str) (opt str) (dir str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+;; Run native checks against the audited objects and use Clang for cross-target checks.
+(def- c-suite ((cc (list str)) (san-cc (list str)) (clang (list str)) (opt str) (dir str) (target str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((driver (cat (move-oracle) (metric-oracle) (ambs-reference) (ambs-steps) (ambs-cases)))
          (host (if (equal target "")
                  (skip (cat "reconcile " opt " native") "supported host (Linux x86-64/AArch64 or macOS arm64)")
-                 (native cc opt dir driver target))))
-    (+ host (check-imports cc opt dir) (cross-arm cc opt dir driver) (cross-wasm cc opt dir driver))))
+                 (native cc san-cc opt dir driver target))))
+    (+ host
+       (if clang
+         (+ (check-imports clang opt dir) (cross-arm clang opt dir driver) (cross-wasm clang opt dir driver))
+         (+ (skip (cat "reconcile " opt " AMBS bridge cross-target imports") "clang")
+            (skip (cat "reconcile " opt " AArch64 cross run") "clang")
+            (skip (cat "reconcile " opt " Wasm32 run") "clang"))))))
 
 ;; Each optimization level owns its artifacts and runs the Alien object audit on every host.
-(def- suite ((cc (? str)) (opt str) (dir str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+(def- suite ((cc (list str)) (san-cc (list str)) (clang (list str)) (opt str) (dir str) (target str)) -> i64 (!io !exec !fs !fs-ro)
   (if (not (sh/mkdir-p dir)) (error "reconcile scratch creation failed"))
   (+ (audit dir opt)
-     (if cc (c-suite cc opt dir target)
-       (skip (cat "reconcile " opt " C oracle and bridge checks") "clang"))))
+     (if cc (c-suite cc san-cc clang opt dir target)
+       (skip (cat "reconcile " opt " C oracle and bridge checks") "host C compiler"))))
 
 ;; Minimal little-endian field of `n` bytes for the synthetic audit fixtures.
 (def- le ((x i64) (n i64)) -> str
@@ -941,7 +942,7 @@ int main(void) {
         (mu 92 "(if (= op 2) 0 256)" "0")))
 
 ;; Compile into a fresh directory for each mutant. Never accept stale objects, hangs or linker failures.
-(def- kill ((cc str) (target str) (dir str) (src str) (cases (list (tuple i64 str str))) (idx i64)
+(def- kill ((cc (list str)) (target str) (dir str) (src str) (cases (list (tuple i64 str str))) (idx i64)
             (timeout-bin str) (objs (list str))) -> i64 (!exec !fs !fs-ro)
   (if (null cases) idx
     (let* ((m (car cases)) (old (at m 1)) (d (cat dir "/mutant-" (str idx)))
@@ -952,18 +953,18 @@ int main(void) {
       (oa/need-absent (list obj bin))
       (run (list "build/alien" "--alien-s" "--hidden" "--target" target "-O2" "--verify-ir"
                  "--file" bad "--out-obj" obj) 0)
-      (run (append (list cc (gc-flag target)) objs (list obj "-o" bin)) 0)
+      (run (append (append cc (list (gc-flag target))) objs (list obj "-o" bin)) 0)
       (if (not (oa/outputs-written (list obj bin))) (error (cat "mutant output missing: " old)))
       (run (list timeout-bin "10" bin) (at m 0))
       (kill cc target dir src (cdr cases) (+ idx 1) timeout-bin objs))))
 
 ;; Kill exactly 23 move, 28 metric, 60 feed and 35 gate mutants against the -O2 native oracle left in `dir`.
-(def- mutants ((cc (? str)) (target str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
+(def- mutants ((cc (list str)) (target str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let ((moves (move-mutants)) (metrics (metric-mutants)) (feed (ambs-feed-mutants)) (gate (ambs-gate-mutants)))
     (if (not (and (= (len moves) 23) (= (len metrics) 28) (= (len feed) 60) (= (len gate) 35)))
       (error "mutant table drift: want 23 move + 28 metric + 60 feed + 35 gate"))
     (cond
-      ((null cc) (skip "reconcile mutants" "clang"))
+      ((null cc) (skip "reconcile mutants" "host C compiler"))
       ((equal target "") (skip "reconcile mutants" "supported host (Linux x86-64/AArch64 or macOS arm64)"))
       (t
        (let* ((timeout-bin (or (oa/find-tool "timeout") (oa/find-tool "gtimeout") (error "missing timeout")))
@@ -989,13 +990,20 @@ int main(void) {
 ;; Optional checks may skip; `--strict` turns any skip into a failure.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((strict (strict-arg (cdr (sys-argv))))
-         (cc (or (sh/getenv "ALIEN_ML_SAN_CC") (oa/find-tool "clang")))
+         (cc (ch/cc-command))
+         (san-override (ch/compiler-command "ALIEN_ML_SAN_CC" nil))
+         (san-cc (or san-override (ch/ubsan-cc-command)))
+         (clang (if (and san-override
+                         (let ((r (sh/exec-cmd (append san-override (list "--version")) "")))
+                           (and (= (at r 0) 0) (s/contains (at r 1) "clang version"))))
+                   san-override
+                   (ch/compiler-command "" (list "clang"))))
          (target (host-target (s/trim (run (list "uname" "-s") 0)) (s/trim (run (list "uname" "-m") 0)))))
     (fixtures)
     (let ((skips (sh/with-temp-dir "touch-reconcile-leaf"
                    (lambda (dir) -> i64
-                     (let ((o2 (suite cc "-O2" (cat dir "/o2") target))
-                           (os (suite cc "-Os" (cat dir "/os") target)))
+                     (let ((o2 (suite cc san-cc clang "-O2" (cat dir "/o2") target))
+                           (os (suite cc san-cc clang "-Os" (cat dir "/os") target)))
                        (+ o2 os (mutants cc target (cat dir "/o2"))))))))
       (cond
         ((= skips 0) (progn (print "[PASS] test_reconcile_leaf_s: PASSED") 0))

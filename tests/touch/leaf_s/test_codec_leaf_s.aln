@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Audit am_codec_leaf_s on 8 targets (ABI, --emit-header parity, verifiers), then compare the linked leaves with a
 ;;; C11 transliteration of the replaced decoder and byte grammars, plus patch and header fixtures. No git history is needed.
+(import ml.cabi_harness :as ch)
 (import sh)
 (import str :as s)
 (import leaf_obj_audit :as oa)
@@ -687,17 +688,17 @@
   (if (oa/outputs-written (list obj)) t (error (cat "codec compiler did not write " obj))))
 
 ;; Compile the candidate, oracle and fixture independently with the same warnings and profile.
-(def- cc-objs-loop ((cc str) (dir str) (flags (list str)) (paths (list str)) (out (list str)))
+(def- cc-objs-loop ((cc (list str)) (dir str) (flags (list str)) (paths (list str)) (out (list str)))
   -> (list str) (!exec !fs-ro)
   (if (null paths) (reverse out)
     (let* ((p (car paths)) (o (cat dir "/" (sh/basename p) ".o")))
-      (exact 0 p (append (list cc "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
-                               "-fdata-sections" "-ffunction-sections" "-Iext/touch/core") flags
+      (exact 0 p (append (append cc (list "-std=c11" "-Wall" "-Wextra" "-Wpedantic" "-Werror"
+                               "-fdata-sections" "-ffunction-sections" "-Iext/touch/core")) flags
                          (list "-c" p "-o" o)))
       (cc-objs-loop cc dir flags (cdr paths) (cons o out)))))
 
 ;; Build once per profile, keeping the candidate object first for the C mutation checks.
-(def- cc-objs ((cc str) (dir str) (out str) (target str) (flags (list str))) -> (list str) (!exec !fs !fs-ro)
+(def- cc-objs ((cc (list str)) (dir str) (out str) (target str) (flags (list str))) -> (list str) (!exec !fs !fs-ro)
   (if (not (sh/mkdir-p out)) (error (cat "cannot create codec output directory: " out)) nil)
   (let ((cases (cat out "/cases.o")) (core (cat out "/core.o")))
     (leaf "tests/touch/leaf_s/codec_cases.als" cases target "-Os" nil)
@@ -707,7 +708,7 @@
             (list cases core))))
 
 ;; Node runs the same fixture, oracle and am_codec.c against the wasm32 leaf.
-(def- wasm-check ((cc str) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
+(def- wasm-check ((cc (list str)) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
   (let ((wld (oa/find-tool "wasm-ld")) (node (oa/find-tool "node")))
     (if (or (null wld) (null node))
       (progn (print "[SKIP] codec Wasm32 parity: wasm-ld or node not found") 1)
@@ -729,7 +730,7 @@
         (t (protos (cdr lines)))))
 
 ;; Calls through default-visibility declarations would need a PLT slot unless the leaf object itself hides them.
-(def- so-check ((cc str) (dir str) (obj str)) -> i64 (!exec !fs !fs-ro !io)
+(def- so-check ((cc (list str)) (dir str) (obj str)) -> i64 (!exec !fs !fs-ro !io)
   (let ((re (oa/find-tool "readelf")) (so (cat dir "/codec.so")) (uses (cat dir "/uses.c")))
     (if (null re)
       (progn (print "[SKIP] codec shared-object visibility: readelf not found") 1)
@@ -738,7 +739,7 @@
                               (s/join-nonempty (protos (s/split-lines (read-file "ext/touch/core/am_codec.c"))) "\n")
                               "\nint64_t am_uses(const uint8_t *p, int64_t n) {\n"
                               "    return am_codec_s_scan(p, n, n, 0) + am_codec_s_event(p, n, 0, 0, 2, 0);\n}\n"))
-        (exact 0 "codec .so link" (list cc "-shared" "-fPIC" "-O2" uses obj "-o" so))
+        (exact 0 "codec .so link" (append cc (list "-shared" "-fPIC" "-O2" uses obj "-o" so)))
         (if (or (s/contains (exact 0 "readelf -rW" (list re "-rW" so)) "am_codec_s_")
                 (s/contains (exact 0 "readelf --dyn-syms" (list re "-W" "--dyn-syms" so)) "am_codec_s_"))
           (error "codec leaf needs a dynamic relocation or is exported from the shared object")
@@ -751,7 +752,7 @@
   (exact rc label (append launcher (list bin))))
 
 ;; AArch64 uses a static runner with only an exit syscall, so no target sysroot is needed.
-(def- qemu-check ((cc str) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
+(def- qemu-check ((cc (list str)) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
   (let ((qemu (sh/find-qemu-aarch64)) (ld (oa/find-tool "ld.lld")))
     (if (or (null qemu) (null ld))
       (progn (print (cat "[SKIP] codec AArch64: " (if (null qemu) "qemu-aarch64" "ld.lld") " not found")) 1)
@@ -774,7 +775,7 @@
       (check-mutants target dir src linker objs (cdr cases) (+ index 1)))))
 
 ;; Use the same fixture and exact mismatch exit for one C mutation at a time.
-(def- check-c-mutants ((cc str) (dir str) (src str) (linker (list str)) (objs (list str))
+(def- check-c-mutants ((cc (list str)) (dir str) (src str) (linker (list str)) (objs (list str))
                        (leaf-obj str) (cases (list (tuple str str))) (index i64)) -> i64 (!fs !fs-ro !exec)
   (if (null cases) 0
     (let* ((m (car cases)) (stem (cat dir "/c-mutant-" (str index))) (m-src (cat stem ".c")))
@@ -783,26 +784,25 @@
         (link-run linker m-objs leaf-obj (cat stem ".bin") nil 42 (cat "C mutant " (at m 0))))
       (check-c-mutants cc dir src linker objs leaf-obj (cdr cases) (+ index 1)))))
 
-;; A clang without its sanitizer runtime is a missing optional tool, so report a counted skip instead of linking.
-(def- san-check ((cc str) (dir str) (target str) (linker (list str)) (obj str) (san (list str))) -> i64 (!exec !fs !fs-ro !io)
-  (let ((src (cat dir "/san_probe.c")) (bin (cat dir "/san_probe")) (out (cat dir "/san")))
-    (write-file src "int main(void) { return 0; }\n")
-    (if (and (= (at (sh/exec-cmd (append (list cc) san (list src "-o" bin)) "") 0) 0)
-             (= (at (sh/exec-cmd (list bin) "") 0) 0))
-      (progn
-        (link-run (append linker san) (cc-objs cc dir out target (append (list "-O1" "-fPIC") san))
-                  obj (cat out "/codec-test") nil 0 "ASan/UBSan parity")
-        (print "[PASS] codec ASan/UBSan")
-        0)
-      (progn (print "[SKIP] codec ASan/UBSan: sanitizer runtime not found") 1))))
+;; Retain trapping UBSan when the host lacks a working ASan runtime.
+(def- san-check ((cc (list str)) (dir str) (target str) (obj str)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((out (cat dir "/san"))
+         (asan (ch/asan-ubsan-flags cc (cat dir "/san_probe.c") (cat dir "/san_probe")))
+         (san (or asan (ch/ubsan-trap-flags)))
+         (label (if asan "ASan/UBSan" "trapping UBSan")))
+    (if (null asan) (print "[SKIP] codec ASan: working runtime not found") nil)
+    (link-run (append cc (list "-Wl,--gc-sections") san)
+              (cc-objs cc dir out target (append (list "-O1" "-fPIC") san))
+              obj (cat out "/codec-test") nil 0 label)
+    (print (cat "[PASS] codec " label))
+    (if asan 0 1)))
 
 ;; Run host parity, optional memory tools, and exact-status mutants in the foreground.
-(def- run-fixture ((cc str) (san-cc str) (target str) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
+(def- run-fixture ((cc (list str)) (clang (list str)) (san-cc (list str)) (target str) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
   (let* ((o2 (cat dir "/host-O2")) (os (cat dir "/host-Os"))
          (obj (cat os "/leaf.o")) (bin (cat os "/codec-test"))
-         (linker (list cc "-Wl,--gc-sections")) (vg (sh/which "valgrind"))
-         (cases (mutants)) (c-cases (c-mutants))
-         (san (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer")))
+         (linker (append cc (list "-Wl,--gc-sections"))) (vg (sh/which "valgrind"))
+         (cases (mutants)) (c-cases (c-mutants)))
     (write-file (cat dir "/oracle.c") (cat (oracle-bytes) (oracle-record) (oracle-decode)))
     (write-file (cat dir "/fixture.c")
                 (cat (fixture-prefix) (fixture-events) (fixture-strings) (fixture-packets) (fixture-guards) (fixture-writers)
@@ -822,8 +822,12 @@
       (print (cat "[PASS] codec host -O2/-Os; " (str (len cases)) " Alien-S and "
                   (str (len c-cases)) " C exact-exit mutants"))
       (if (not (null vg)) (print "[PASS] codec Valgrind"))
-      (+ so-skips (if (null vg) 1 0) (san-check san-cc dir target (list san-cc "-Wl,--gc-sections") obj san)
-         (qemu-check cc dir source) (wasm-check cc dir source)))))
+      (+ so-skips (if (null vg) 1 0) (san-check san-cc dir target obj)
+         (if (null clang)
+           (progn
+             (print "[SKIP] codec AArch64 and Wasm32 parity: clang not found")
+             2)
+           (+ (qemu-check clang dir source) (wasm-check clang dir source)))))))
 
 ;; The clang triple matching each leaf_obj_audit target, for compiling the emitted header.
 (def- targets () -> (list (tuple str str))
@@ -851,10 +855,10 @@
          (car fields) "\");\n" (layout-pins prefix type (cdr fields)))))
 
 ;; C11 sees each target's emitted header beside am_runtime.h; -include also type-checks am_codec.c's prototypes.
-(def- header-check ((cc str) (dir str) (hdr str) (triple str)) -> str (!exec !fs !fs-ro)
+(def- header-check ((cc (list str)) (dir str) (hdr str) (triple str)) -> str (!exec !fs !fs-ro)
   (let ((tu (cat dir "/pin.c"))
-        (base (list cc (cat "--target=" triple) "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                    "-fsyntax-only" "-Iext/touch/core" "-include" hdr)))
+        (base (append cc (list (cat "--target=" triple) "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                    "-fsyntax-only" "-Iext/touch/core" "-include" hdr))))
     (write-file tu (cat "#include \"am_runtime.h\"\n"
                         "_Static_assert(amcodecevent_SIZEOF == sizeof(AmEvRec), \"size\");\n"
                         (layout-pins "amcodecevent" "AmEvRec"
@@ -904,7 +908,7 @@
 
 ;; Audit symbols, visibility, header parity, registers and Wasm policy of one object leaf_obj_audit compiled.
 ;; Every tool runs directly, so a non-zero tool exit cannot be masked by a pipeline.
-(def- audit-target ((dir str) (sp (tuple str str)) (opt str) (cc str) (tools (list str))) -> i64 (!exec !fs !fs-ro)
+(def- audit-target ((dir str) (sp (tuple str str)) (opt str) (cc (list str)) (tools (list str))) -> i64 (!exec !fs !fs-ro)
   (let* ((tgt (at sp 0)) (tag (cat tgt " " opt))
          (stem (cat dir "/am_codec_leaf_s_" tgt)) (obj (cat stem ".o")) (hdr (cat stem ".h"))
          (nm (at tools 0)) (readobj (at tools 1)) (objdump (at tools 2))
@@ -931,7 +935,7 @@
     0))
 
 ;; Audit every target of one profile in order; the first violation raises.
-(def- audit-targets ((dir str) (specs (list (tuple str str))) (opt str) (cc str) (tools (list str)))
+(def- audit-targets ((dir str) (specs (list (tuple str str))) (opt str) (cc (list str)) (tools (list str)))
   -> i64 (!exec !fs !fs-ro)
   (if (null specs) 0
     (progn (audit-target dir (car specs) opt cc tools)
@@ -939,7 +943,7 @@
 
 ;; Each profile has its own directory. leaf_obj_audit rejects stale outputs, adds --verify-ir on native targets and
 ;; checks object format, architecture, 0 UND and strong hidden leaves (Wasm symbol flags & 7 == 4).
-(def- audit-profile ((dir str) (source str) (opt str) (cc str) (tools (list str))) -> i64 (!io !exec !fs !fs-ro)
+(def- audit-profile ((dir str) (source str) (opt str) (cc (list str)) (tools (list str))) -> i64 (!io !exec !fs !fs-ro)
   (let ((wd (cat dir "/" (if (equal opt "-O2") "o2" "os")))
         (job (vec source "am_codec_leaf_s" (vec "am_codec_s_" (leaf-names)) (list opt))))
     (if (not (sh/mkdir-p wd)) (error (cat "cannot create codec audit directory: " wd)) nil)
@@ -948,7 +952,7 @@
     (audit-targets wd (targets) opt cc tools)))
 
 ;; The ABI audit needs the LLVM object tools; report one skip when any is missing.
-(def- abi-check ((cc str) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
+(def- abi-check ((cc (list str)) (dir str) (source str)) -> i64 (!exec !fs !fs-ro !io)
   (let ((nm (oa/find-tool "llvm-nm")) (readobj (oa/find-tool "llvm-readobj")) (objdump (oa/find-tool "llvm-objdump")))
     (if (or (null nm) (null readobj) (null objdump))
       (progn (print "[SKIP] codec 8-target ABI audit: llvm-nm, llvm-readobj or llvm-objdump not found") 1)
@@ -961,19 +965,23 @@
 
 ;; Native integration uses Linux ELF section GC. Other runners still exercise their platform links.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
-  (let* ((cc (sh/which "clang")) (os (s/trim (exact 0 "uname" (list "uname" "-s"))))
+  (let* ((clang (ch/compiler-command "" (list "clang")))
+         (cc (ch/cc-command))
+         (os (s/trim (exact 0 "uname" (list "uname" "-s"))))
          (arch (s/trim (exact 0 "uname" (list "uname" "-m"))))
          (target (cond ((equal arch "x86_64") "x86-64-linux")
                        ((equal arch "aarch64") "aarch64-linux") (t ""))))
-    (cond ((null cc) (print "[SKIP] codec leaf parity: clang not found"))
+    (cond ((null cc) (print "[SKIP] codec leaf parity: host C compiler not found"))
           ((or (not (equal os "Linux")) (equal target ""))
            (print "[SKIP] codec leaf parity: Linux x86-64 or AArch64 required"))
           (t (sh/with-temp-dir "am-codec-leaf-s"
                (lambda ((dir str)) -> i64
                  (let* ((source "ext/touch/core/am_codec_leaf_s.aln")
-                        (abi (abi-check cc dir source))
-                        (san-cc (or (sh/getenv "ALIEN_ML_SAN_CC") cc))
-                        (skips (+ abi (run-fixture cc san-cc target dir source))))
+                        (abi (if (null clang)
+                               (progn (print "[SKIP] codec 8-target ABI audit: clang not found") 1)
+                               (abi-check clang dir source)))
+                        (san-cc (or (ch/compiler-command "ALIEN_ML_SAN_CC" nil) (ch/ubsan-cc-command)))
+                        (skips (+ abi (run-fixture cc clang san-cc target dir source))))
                    (print (if (= skips 0) "[PASS] codec leaf parity" "[PASS-WITH-SKIPS] codec leaf parity"))
                    0)))))
     0))

@@ -13,7 +13,7 @@
 ;;;           ext/ml/rt_vulkan_ops.c and ext/ml/rt_vulkan_dispatch.c, plus GCC/Clang -Werror matrix.
 ;;;   Gate 4: Direct 17/17 Pure-Alien C-ABI driver linked with rt_vulkan_ops_leaves.o.
 ;;;   Gate 5: C11 differential oracle + unaligned +1B & randomized stress + host rt_vulkan_ops.c /
-;;;           rt_vulkan_dispatch.c integration under GCC -fstack-protector-all, Clang trapping-UBSan,
+;;;           rt_vulkan_dispatch.c integration under GCC -fstack-protector-all, trapping UBSan,
 ;;;           and Valgrind Memcheck (0 errors, 0 definite leaks).
 
 (import sh :as sh)
@@ -999,25 +999,24 @@
     t))
 
 ;; Gate 3: verifies fail-closed #error without -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES + GCC/Clang -Werror matrix.
-(def- gate3-fail-closed-and-matrix! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+(def- gate3-fail-closed-and-matrix! ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((gcc (sh/which "gcc")) (clang (sh/which "clang")))
-    (chk! "at least one of gcc or clang required" (or (stringp gcc) (stringp clang)))
     (let ((check-cc
-            (lambda ((cc str) (tag str)) -> bool
-              (let* ((r1 (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join tmp (cat tag "_bad_ops.o"))) ""))
-                     (r2 (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (sh/path-join tmp (cat tag "_bad_disp.o"))) ""))
-                     (g1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wshadow" "-Wpedantic"
+            (lambda ((cc (list str)) (tag str)) -> bool
+              (let* ((r1 (sh/exec-cmd (append cc (list "-std=c11" "-Iext/ml" "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join tmp (cat tag "_bad_ops.o")))) ""))
+                     (r2 (sh/exec-cmd (append cc (list "-std=c11" "-Iext/ml" "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (sh/path-join tmp (cat tag "_bad_disp.o")))) ""))
+                     (g1 (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wshadow" "-Wpedantic"
                                             "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-Iext/ml"
-                                            "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join tmp (cat tag "_ops11.o"))) ""))
-                     (g2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wshadow" "-Wpedantic"
+                                            "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join tmp (cat tag "_ops11.o")))) ""))
+                     (g2 (sh/exec-cmd (append cc (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wshadow" "-Wpedantic"
                                             "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-Iext/ml"
-                                            "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (sh/path-join tmp (cat tag "_disp11.o"))) ""))
-                     (g3 (sh/exec-cmd (list cc "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
+                                            "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (sh/path-join tmp (cat tag "_disp11.o")))) ""))
+                     (g3 (sh/exec-cmd (append cc (list "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
                                             "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-Iext/ml"
-                                            "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join tmp (cat tag "_ops99.o"))) ""))
-                     (g4 (sh/exec-cmd (list cc "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
+                                            "-c" "ext/ml/rt_vulkan_ops.c" "-o" (sh/path-join tmp (cat tag "_ops99.o")))) ""))
+                     (g4 (sh/exec-cmd (append cc (list "-std=c99" "-O2" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
                                             "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-Iext/ml"
-                                            "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (sh/path-join tmp (cat tag "_disp99.o"))) "")))
+                                            "-c" "ext/ml/rt_vulkan_dispatch.c" "-o" (sh/path-join tmp (cat tag "_disp99.o")))) "")))
                 (chk! (cat tag ": rt_vulkan_ops.c must fail closed (#error) without -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES")
                       (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "ALIEN_ML_HAVE_VULKAN_OPS_LEAVES")))
                 (chk! (cat tag ": rt_vulkan_dispatch.c must fail closed (#error) without -DALIEN_ML_HAVE_VULKAN_OPS_LEAVES")
@@ -1027,9 +1026,16 @@
                 (chk! (cat tag " -std=c99 -D__ANDROID__ -Werror rt_vulkan_ops.c: " (at g3 2)) (fx= (at g3 0) 0))
                 (chk! (cat tag " -std=c99 -D__ANDROID__ -Werror rt_vulkan_dispatch.c: " (at g4 2)) (fx= (at g4 0) 0))
                 t))))
-      (if (stringp gcc) (check-cc (str gcc) "gcc") nil)
-      (if (stringp clang) (check-cc (str clang) "clang") nil)
-      (print "[OK] Gate 3: fail-closed #error guards + GCC/Clang -std=c11/-std=c99 -D__ANDROID__ -Wpedantic -Wshadow -Werror matrix")
+      (if gcc
+        (progn (check-cc (list gcc) "gcc") (print "[OK] Gate 3: GCC #error and warning checks"))
+        (print "[SKIP] Gate 3: gcc not found"))
+      (if clang
+        (progn (check-cc (list clang) "clang") (print "[OK] Gate 3: Clang #error and warning checks"))
+        (print "[SKIP] Gate 3: clang not found"))
+      (let ((cc (if (or gcc clang) (ch/compiler-command "CC" nil) (ch/cc-command))))
+        (if (and cc (not (equal cc (list gcc))) (not (equal cc (list clang))))
+          (progn (check-cc cc "host") (print "[OK] Gate 3: host C compiler #error and warning checks"))
+          nil))
       t)))
 
 ;; Pure-Alien direct C-ABI driver exercising all 17 vkops_* exports.
@@ -1349,21 +1355,21 @@
 (def- c-parity-probe-src () -> str
   (cat (c-parity-probe-p1) "\n" (c-parity-probe-p2)))
 
-;; Gate 4 + Gate 5: Direct Pure-Alien C-ABI driver + GCC SSP + Clang trapping-UBSan + Valgrind Memcheck.
-(def- gate45-cabi-and-differential! ((tmp str) (leaf-o str)) -> bool (!io !fs !fs-ro !exec)
+;; Gate 4 + Gate 5: Direct Pure-Alien C-ABI driver + GCC SSP + trapping UBSan + Valgrind Memcheck.
+(def- gate45-cabi-and-differential! ((tmp str) (leaf-o str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((al (find-tool "alien"))
          (gcc (sh/which "gcc"))
-         (clang (sh/which "clang"))
+         (ub-cc (ch/ubsan-cc-command))
          (vg (sh/which "valgrind"))
-         (cc (or gcc clang (sh/which "cc")))
-         (_cc (chk! "C compiler required for Gate 4/5" (stringp cc)))
+         (cc (ch/compiler-command "CC" (list "gcc" "clang" "cc")))
+         (_cc (chk! "C compiler required for Gate 4/5" (pairp cc)))
          (aln-src (sh/path-join tmp "c7c_cabi.aln"))
          (aln-o (sh/path-join tmp "c7c_cabi.o"))
          (aln-exe (sh/path-join tmp "c7c_cabi"))
          (_w1 (write-file aln-src (cabi-driver-src)))
          (ra (sh/exec-cmd (list al "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--file" aln-src "--out-obj" aln-o) ""))
          (_ra (chk! (cat "compile Pure-Alien C-ABI driver failed: " (at ra 2)) (fx= (at ra 0) 0)))
-         (rl (sh/exec-cmd (list (str cc) aln-o leaf-o "-o" aln-exe "-lm" "-lpthread") ""))
+         (rl (sh/exec-cmd (append cc (list aln-o leaf-o "-o" aln-exe "-lm" "-lpthread")) ""))
          (_rl (chk! (cat "link Pure-Alien C-ABI driver failed: " (at rl 2)) (fx= (at rl 0) 0)))
          (rr (sh/exec-cmd (list aln-exe) ""))
          (_rr (chk! (cat "run Pure-Alien C-ABI driver failed: " (at rr 1) (at rr 2)) (fx= (at rr 0) 0))))
@@ -1388,19 +1394,18 @@
               (print "[OK] Gate 5a: GCC -fstack-protector-all + Valgrind Memcheck (0 errors, 0 leaks)"))
             (print "[OK] Gate 5a: GCC -fstack-protector-all differential parity (valgrind not found)")))
         (print "[SKIP] Gate 5a: gcc not found"))
-      (if (stringp clang)
-        (let* ((bin (sh/path-join tmp "c7c_clang_ubsan"))
-               (rc (sh/exec-cmd (list (str clang) "-std=c11" "-O2" "-g"
-                                      "-fsanitize=undefined,alignment" "-fsanitize-trap=undefined,alignment"
+      (if (pairp ub-cc)
+        (let* ((bin (sh/path-join tmp "c7c_ubsan"))
+               (rc (sh/exec-cmd (append ub-cc (ch/ubsan-trap-flags) (list "-std=c11" "-O2" "-g"
                                       "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_VULKAN_OPS_LEAVES" "-I." "-Iext/ml"
                                       csrc "ext/ml/rt_vulkan_ops.c" "ext/ml/rt_vulkan_dispatch.c" leaf-o
-                                      "-o" bin "-ldl" "-lm") ""))
-               (_rc (chk! (cat "Clang trapping-UBSan build failed: " (at rc 2)) (fx= (at rc 0) 0)))
+                                      "-o" bin "-ldl" "-lm")) ""))
+               (_rc (chk! (cat "trapping UBSan build failed: " (at rc 2)) (fx= (at rc 0) 0)))
                (rn (sh/exec-cmd (list bin) "")))
-          (chk! (cat "Clang trapping-UBSan run failed: " (at rn 1) (at rn 2))
+          (chk! (cat "trapping UBSan run failed: " (at rn 1) (at rn 2))
                 (and (fx= (at rn 0) 0) (s/contains (at rn 1) "C7C_PARITY_OK")))
-          (print "[OK] Gate 5b: Clang trapping-UBSan (-fsanitize=undefined,alignment -fsanitize-trap=undefined,alignment)"))
-        (print "[SKIP] Gate 5b: clang not found"))
+          (print "[OK] Gate 5b: trapping UBSan with alignment checks"))
+        (print "[SKIP] Gate 5b: host C compiler not found"))
       t)))
 
 ;; Main certification entrypoint.

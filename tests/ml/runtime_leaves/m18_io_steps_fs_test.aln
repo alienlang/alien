@@ -7,9 +7,10 @@
 ;;;           hidden stio_* / stp_as_* / st_as_* / bio_as_* functions, and their C headers compile without warnings
 ;;;   Gate 2: success delivers every byte, a live session never has a copy in flight or a torn target after an
 ;;;           error, reused staging is joined first, and the call sequence, results and counters match golden traces
-;;;           recorded from the C implementation these programs replaced (Clang trapping UBSan)
+;;;           recorded from the C implementation these programs replaced (trapping UBSan)
 ;;;   Gate 3: the same checks on the small shapes under Valgrind
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rb)
@@ -1412,12 +1413,18 @@
                            (s/starts-with nm "bio_as_"))))
           (audit-symbols! (cdr lines) (fx+ n 1)))))))
 
-;; An emitted header must compile without warnings.
-(def- check-header! ((cc str) (cfile str)) -> str (!io !exec)
-  (run! (cat cc " on " cfile) (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-c" cfile "-o" (cat cfile ".o"))))
+;; Compile the header with one named compiler and report the actual result.
+(def- check-header! ((cc (list str)) (label str) (cfile str)) -> bool (!io !exec)
+  (if (null cc)
+    (print (cat "[SKIP] Gate 1 header " label ": compiler not found"))
+    (progn
+      (run! (cat label " on " cfile)
+            (append cc (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-c" cfile "-o" (cat cfile ".o"))))
+      (print (cat "[PASS] Gate 1 header " label ": " (sh/basename cfile)))))
+  t)
 
-;; Gate 1 for one target: symbol and relocation audit, then the emitted header under GCC and Clang.
-(def- gate1-target! ((ar str) (al str) (tmp str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+;; Gate 1 for one target: symbol and relocation audit, then the emitted header with the selected host C compiler.
+(def- gate1-target! ((ar str) (al str) (cc (list str)) (gcc (list str)) (clang (list str)) (tmp str) (target str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((obj (sh/path-join tmp (cat target ".o")))
          (_b (build-w3a! ar obj (list "--target" target "--format" "elf64")))
          (n (audit-symbols! (s/split-lines (run! "readelf -sW" (list "readelf" "-sW" obj))) 0))
@@ -1440,15 +1447,18 @@
                                               (src-defs (cdr (s/split-lines (sub text (len pre) (len text)))) nil)) ",")
                          "--trap-mode" "inline" "--hidden" "--verify-ir" "--out-obj" (cat obj ".hdr.o") "--emit-header" hdr)))
          (_c (write-file cfile (cat "#include \"" hdr "\"\nint main(void) { return 0; }\n"))))
-    (check-header! "gcc" cfile)
-    (check-header! "clang" cfile)
+    (check-header! gcc "GCC" cfile)
+    (check-header! clang "Clang" cfile)
+    (if (or (null cc) (equal cc gcc) (equal cc clang))
+      nil
+      (check-header! cc "host C compiler" cfile))
     n))
 
 ;; Compiles and links the harness against the private objects.
-(def- link-steps! ((cc str) (flags (list str)) (csrc str) (objs (list str)) (out str)) -> str (!io !fs !fs-ro !exec)
-  (run! (cat cc " harness build")
+(def- link-steps! ((cc (list str)) (flags (list str)) (csrc str) (objs (list str)) (out str)) -> str (!io !fs !fs-ro !exec)
+  (run! (cat (str cc) " harness build")
         (rb/with-cpu-leaves
-          (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off")
+          (append (append cc (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"))
                   (append flags
                           (append (rb/cpu-leaf-defs)
                                   (append (list "-Iext/ml/build" "-Iext/ml" csrc)
@@ -1457,14 +1467,17 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ar (str (find-bin "build/alien-run" "alien-run")))
          (al (str (find-bin "build/alien" "alien")))
-         (clang (sh/which "clang"))
-         (_c (check! "clang required" (stringp clang)))
+         (gcc (ch/compiler-command "" (list "gcc")))
+         (clang (ch/compiler-command "" (list "clang")))
+         (cc (if (or gcc clang) (ch/compiler-command "CC" nil) (ch/cc-command)))
+         (ub-cc (ch/ubsan-cc-command))
+         (_c (check! "C compiler required for header and trapping UBSan checks" (pairp ub-cc)))
          (tmp (str (sh/mktemp-dir "m18_io_steps_")))
          (tr (xa-try (lambda () -> i64
-               (let* ((n (gate1-target! ar al tmp "x86-64-none"))
-                      (m (gate1-target! ar al tmp "aarch64-none"))
+               (let* ((n (gate1-target! ar al cc gcc clang tmp "x86-64-none"))
+                      (m (gate1-target! ar al cc gcc clang tmp "aarch64-none"))
                       (_n (check! "both targets export the same leaves" (fx= n m)))
-                      (_p1 (print (cat "[PASS] Gate 1: " (str n) " hidden leaves, 0 UND, 0 relocations, clean headers on x86-64 and AArch64")))
+                      (_p1 (print (cat "[PASS] Gate 1: " (str n) " hidden leaves, 0 UND, 0 relocations, header checks on x86-64 and AArch64")))
                       (w3a (sh/path-join tmp "rt_st_bulkio_leaves.o"))
                       (_b (build-w3a! ar w3a nil))
                       (_e (run! "build W8E" (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln" "--batch" "w8e-io-ckpt" "--out-dir" tmp)))
@@ -1474,23 +1487,28 @@
                       (csrc (sh/path-join tmp "steps.c"))
                       (_w (write-file csrc (cat (steps-c-1) "\n" (steps-c-2a) "\n" (steps-c-2b) "\n" (steps-c-3) "\n" (steps-c-4) "\n" (steps-c-5) "\n" (steps-c-6) "\n" (steps-c-7) "\n" (steps-c-7a) "\n" (steps-c-7b) "\n" (steps-c-7c) "\n" (steps-c-7d) "\n" (steps-c-7e) "\n" (steps-c-8) "\n")))
                       (ub (sh/path-join tmp "steps_ub"))
-                      (_l1 (link-steps! (str clang) (list "-fsanitize=undefined" "-fsanitize-trap=undefined") csrc objs ub))
+                      (_l1 (link-steps! ub-cc (ch/ubsan-trap-flags) csrc objs ub))
                       (_g2 (check! "UBSan harness" (s/contains (run! "UBSan harness" (list ub)) "IO_STEPS_OK 32")))
                       (_p2 (print "[PASS] Gate 2: every call failed in turn on 32 copy scenarios, golden traces equal, UBSan clean")))
-                 (let ((vg (sh/which "valgrind")))
+                 (let* ((exe (sh/path-join tmp "steps_ssp"))
+                        (vg (sh/which "valgrind")))
+                   (if (null gcc)
+                     (progn
+                       (print "[SKIP] Gate 3 GCC SSP: gcc not found")
+                       ;; Keep Clang from folding the SIGBUS fixtures into a single frame under Valgrind.
+                       (link-steps! (ch/cc-command) (list "-fno-inline") csrc objs exe))
+                     (progn
+                       (link-steps! gcc (list "-fstack-protector-strong") csrc objs exe)
+                       (check! "GCC SSP harness" (s/contains (run! "GCC SSP harness" (list exe)) "IO_STEPS_OK 32"))
+                       (print "[PASS] Gate 3: GCC SSP")))
                    (if (stringp vg)
-                     (let* ((exe (sh/path-join tmp "steps_vg"))
-                            (_l2 (link-steps! "cc" (list "-fstack-protector-strong") csrc objs exe))
-                            (_ssp (check! "GCC SSP harness" (s/contains (run! "GCC SSP harness" (list exe)) "IO_STEPS_OK 32")))
-                            (vr (sh/exec-cmd (list (str vg) "-q" "--error-exitcode=99" "--track-fds=yes"
-                                                   "--leak-check=full" "--errors-for-leak-kinds=definite,possible"
-                                                   exe "quick")
-                                             "")))
+                     (let ((vr (sh/exec-cmd (list vg "-q" "--error-exitcode=99" "--track-fds=yes"
+                                                 "--leak-check=full" "--errors-for-leak-kinds=definite,possible" exe "quick") "")))
                        (check! (cat "Valgrind harness (rc=" (str (at vr 0)) "): " (at vr 1) (at vr 2))
                                (and (fx= (at vr 0) 0) (s/contains (at vr 1) "IO_STEPS_OK")
                                     (not (s/contains (at vr 2) "   at 0x"))))
-                       (print "[PASS] Gate 3: GCC SSP + Valgrind 0 errors, 0 leaks, 0 leaked FDs"))
-                     (print "[SKIP] Gate 3: valgrind not found")))
+                       (print "[PASS] Gate 3: Valgrind 0 errors, 0 leaks, 0 leaked FDs"))
+                     (print "[SKIP] Gate 3 Valgrind: valgrind not found")))
                  (print "M18_IO_STEPS_OK")
                  0)))))
     (sh/rm-rf tmp)
