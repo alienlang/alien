@@ -73,6 +73,9 @@
 ;; Keep the first `n` elements of `xs` in order.
 (def xa-xao-take-n (xs n acc)
   (if (or (fx<= n 0) (null xs)) (reverse acc) (xa-xao-take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+;; Redirect the descriptor calls of the functions fns of an XAO unit as if it had cleanups: a cleanup of another unit may
+;; call it. visible are its functions and the stubs of those that it imports.
+(def- xa-xao-acr-cleanup-io (fns visible) (car (xa-acr-cleanup-io-fns fns visible t)))
 ;; Run ACR auditing, actor/hook rewriting, FFI pointer rematerialization, and preemption-poll insertion on an XAO AIR-L
 ;; module, using temporary stubs for `ext-sigs` during `xa-acr-audit-and-rewrite-mod` and restoring conservative external
 ;; call effects afterwards.
@@ -90,8 +93,8 @@
            (pr (xa-acr-audit-and-rewrite-mod lmod-ext cmod0b bclo0 preempt-p))
            (lmod1 (nth 0 pr)))
       (if (null stubs)
-        lmod1
-        (let* ((kept (xa-xao-take-n (xa-air-mod-funcs lmod1) n-real nil))
+        (xa-air-mk-mod (xa-air-mod-name lmod1) (xa-air-mod-data lmod1) (xa-xao-acr-cleanup-io (xa-air-mod-funcs lmod1) (xa-air-mod-funcs lmod1)) (xa-air-mod-attrs lmod1))
+        (let* ((kept (xa-xao-acr-cleanup-io (xa-xao-take-n (xa-air-mod-funcs lmod1) n-real nil) (xa-air-mod-funcs lmod1)))
                (fixed (xa-air-l-fix-effects-opts kept nil)))
           (xa-air-mk-mod (xa-air-mod-name lmod1) (xa-air-mod-data lmod1) fixed (xa-air-mod-attrs lmod1)))))))
 ;; Conservative stack-frame byte bound for one normalized x86-64 function IR list (matching `xa-acr-c-frame-bytes`).
@@ -431,7 +434,8 @@
        (xa-append-fast (reverse acc) (cons (car xs) (cons (list 46 mf) (cdr (cdr xs)))))
        (error "acr-xao: acr_max_frame is not followed by a quad")))
     (t (xa-xao-acr-patch-max-frame (cdr xs) mf (cons (car xs) acc)))))
-;; Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation.
+;; Validate, lower, and verify the unshaken optional ACR runtime routines for `_runtime_acr` XAO compilation. One cached
+;; runtime serves every program, so it always carries the acr-cleanup arms: a unit linked later may use unwind-protect.
 (def- xa-xao-acr-lower-rt (otel-p)
   (let* ((man (xa-xao-acr-rt-manifest))
          (manifest (xa-acr-prepare-manifest man))
@@ -450,7 +454,8 @@
              (merged-sigs (if otel-p (xa-air-rt-scan-mod-sigs (xa-air-rt-w1-otel-forms) merged-sigs0) merged-sigs0))
              (merged-lbls0 (xa-acr-merge-map opt-lbls (nth 3 stock-raw)))
              (merged-lbls (if otel-p (xa-air-rt-hdr-lbl-loop (xa-air-rt-w1-otel-forms) merged-lbls0) merged-lbls0))
-             (opt-fns0 (xa-air-rt-lower-routines opt-rforms (xa-air-rt-target-with-otel "x86-64" otel-p) merged-sigs))
+             (opt-fns0 (xa-air-rt-lower-routines opt-rforms
+                         (xa-acr-cleanup-target (xa-air-rt-target-with-otel "x86-64" otel-p) '("rt_b_unwind_protect")) merged-sigs))
              (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
              (_asm-ok (xa-acr-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
              (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
@@ -490,7 +495,8 @@
          (ipr (if need-init (xa-air-xao-x64-init-ir-as "xa_init__rt_" nil cmod1 "" (map)) (cons cmod1 nil)))
          (cmod2 (car ipr))
          (init-ir (cdr ipr))
-         (tramp-code (xa-append-fast (xa-xao-acr-gc-gate (xa-air-m4b-trampoline-ir-mask (fxor (xa-cli-xao-pa-mask) (if otel-p 261118 195582))) nil nil) (xa-air-m4b-jit-compat-ir)))
+         (tramp-code (xa-append-fast (xa-xao-acr-gc-gate
+                                       (xa-acr-x64-up-cleanup (xa-air-m4b-trampoline-ir-mask (fxor (xa-cli-xao-pa-mask) (if otel-p 261118 195582)))) nil nil) (xa-air-m4b-jit-compat-ir)))
          (rt-code0 (xa-air-xao-x64-flatten-irs opt-irs cmod2
                      (xa-air-xao-x64-flatten-irs rt-irs cmod2
                        (xa-rev-prepend asm-norm (xa-rev-prepend tramp-code nil)))))

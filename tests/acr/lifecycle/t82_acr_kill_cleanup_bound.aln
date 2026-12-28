@@ -1,0 +1,753 @@
+;;; tests/acr/lifecycle/t82_acr_kill_cleanup_bound.aln -- every wait and every loop of a killed cleanup shares one bound
+;;; From its first cleanup on, a killed actor has 100 ms and 4,096 polls in total (rt_acr_cleanup_left). Covers:
+;;;   1. Descriptor calls that block their scheduler worker: opening a FIFO that has no reader, writing to a full one and
+;;;      reading an empty one end with the bound, and other actors run meanwhile. With a peer, the same calls succeed.
+;;;      All of that also holds for calls through function values.
+;;;   2. File jobs: one that is still queued at the deadline is taken back and never runs, and one that is running is
+;;;      left to its worker without a leak. One that fails there unmaps nothing but itself. A kill that finds the actor
+;;;      in such a wait bounds it too. A process job that is still queued when every worker is busy ends and reaps its
+;;;      child and frees its slot all the same. If another actor still uses the same process, queued or not, the killed
+;;;      one does not wait for that, and the child is reaped as soon as the other lets go of it.
+;;;   3. The slice that is left when recv first sees the kill is dropped, whatever ALIEN_ACR_BUDGET is, and a killed
+;;;      actor that is dispatched again gets none.
+;;;   4. A cleanup that waits for the connection lock of another node gives up before the holder does.
+;;;   5. Many nested cleanups share the 4,096 polls and let ready actors run, and slow builtins meet the deadline.
+;;; T82_DEPTH sets the nesting depth of part 5 (default 300; more needs ALIEN_ACR_STACK_KB).
+
+(import acr_supervisor :as sup)
+(import acr_test_helpers :only (env-get env-of first-int ms-since open-writer self-exec-prefix))
+
+;; Assert that ok is truthy, aborting with a clear diagnostic otherwise.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t82 FAIL: " label))))
+
+;; Latest end of a cleanup whose bound is 100 ms. One that is not bounded here never ends at all, so this only leaves room
+;; for a host that stops a process for a second or two when it is short of memory.
+(def- late-ms () -> i64 4000)
+
+;; Burn n iterations (n polls), returning a value that depends on every one.
+(def- spin ((n i64) (a i64)) -> i64
+  (if (fx<= n 0) a (spin (fx- n 1) (fxxor (fx+ a n) (fxshr a 3)))))
+
+;; Spin until killed.
+(def- forever ((a i64)) -> i64 (forever (spin 100 a)))
+
+;; Wait ms milliseconds without consuming a message.
+(def- pause ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; Take every queued message that is tag and count them.
+(def- count-tag ((tag sym) (n i64)) -> i64 !actors
+  (if (recv-match (x :when (eq x tag) t) ((:after 0) nil)) (count-tag tag (fx+ n 1)) n))
+
+;; Number of descriptors that this process has open.
+(def- open-fds () -> i64 !fs-ro
+  (let ((names (sys-readdir "/proc/self/fd"))) (if (null names) -1 (len names))))
+
+;; Kill p, require its error DOWN within ms milliseconds, and return the milliseconds that it took.
+(def- kill-down ((label str) (p (pid sym)) (ms i64)) -> i64 (!io !actors)
+  (let ((t0 (sys-time-ns)))
+    (sup/exit-actor p 'kill)
+    (let ((why (recv-match ((list 'down q r) :when (equal q p) r) ((:after ms) 'hung))))
+      (assert-ok (cat label ": killed actor reported " (str why) " after " (str (ms-since t0)) " ms") (eq why 'error))
+      (ms-since t0))))
+
+;; Wait until p reports 'in, kill it, and require its end within ms milliseconds.
+(def- kill-in ((label str) (p (pid sym)) (ms i64)) -> i64 (!io !actors)
+  (monitor p)
+  (recv-match ('in t))
+  (kill-down label p ms))
+
+;; ---------------------------------------------------------------------------
+;; 1. Descriptor calls
+;; ---------------------------------------------------------------------------
+
+;; Answer every ping, to show that the scheduler worker is not blocked.
+(def- echo-loop ((n i64)) -> i64 !actors
+  (send (recv) 'pong)
+  (echo-loop (fx+ n 1)))
+
+;; Open path for writing: how is 0 for a direct call in another unit, 1 for a let-bound fd-open, 2 for one that comes
+;; out of a list and 3 for such an fd-openat, with an absolute path.
+(def- open-how ((how i64) (path str)) -> i64 (!fs !dyn)
+  (cond
+    ((fx= how 0) (open-writer path))
+    ((fx= how 1) (let ((f fd-open)) (f path 1 0)))
+    ((fx= how 2) (funcall (nth (fx- how 2) (list fd-open)) path 1 0))
+    (t (funcall (nth (fx- how 3) (list fd-openat)) -100 path 1 0))))
+
+;; Open a FIFO for writing in the cleanup. Without a reader this never returns by itself.
+(def- v-open ((parent (pid sym)) (path str) (how i64)) -> i64 (!io !fs !actors !dyn)
+  (unwind-protect (progn (send parent 'in) (forever 1))
+    (progn (send parent 'cleanup) (fd-close (open-how how path)) (send parent 'opened))))
+
+;; Write or read a descriptor in the cleanup until it blocks, through a function value: op is 0 for fd-write-append, 1 for
+;; sys-fd-write-bytes and 2 for sys-fd-read-bytes.
+(def- v-value ((parent (pid sym)) (fd i64) (op i64) (data str)) -> i64 (!io !fs !actors !dyn)
+  (unwind-protect (progn (send parent 'in) (forever 1))
+    (progn (send parent 'cleanup) (value-loop fd op data 64) (send parent 'through))))
+
+;; Do that n times.
+(def- value-loop ((fd i64) (op i64) (data str) (n i64)) -> i64 (!io !fs !dyn)
+  (if (fx<= n 0) 0
+    (progn
+      (cond
+        ((fx= op 0) (funcall (nth op (list fd-write-append)) fd data))
+        ((fx= op 1) (funcall (nth (fx- op 1) (list sys-fd-write-bytes)) fd data 0 (len data)))
+        (t (len (funcall (nth (fx- op 2) (list sys-fd-read-bytes)) fd 4096))))
+      (value-loop fd op data (fx- n 1)))))
+
+;; Write big to a descriptor in the cleanup, which fills the pipe behind it.
+(def- v-write ((parent (pid sym)) (fd i64) (n i64)) -> i64 (!io !fs !actors)
+  (unwind-protect (progn (send parent 'in) (forever 1))
+    (progn (send parent 'cleanup)
+           (send parent (if (fx= (fd-write-append fd (cat-times "0123456789abcdef" n)) (fx* 16 n)) 'wrote 'short)))))
+
+;; Read a descriptor in the cleanup.
+(def- v-read ((parent (pid sym)) (fd i64)) -> i64 (!io !fs !actors)
+  (unwind-protect (progn (send parent 'in) (forever 1))
+    (progn (send parent 'cleanup) (sys-fd-read-bytes fd 4096) (send parent 'read))))
+
+;; s repeated n times.
+(def- cat-times ((s str) (n i64)) -> str
+  (if (fx<= n 1) s
+    (let ((h (cat-times s (fx/ n 2)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s)))))
+
+;; A blocked cleanup ends with the bound (by late-ms), its worker answers a ping meanwhile, and done never comes.
+(def- blocked ((label str) (p (pid sym)) (echo (pid (pid sym))) (done sym)) -> bool (!io !actors)
+  (monitor p)
+  (recv-match ('in t))
+  (let ((t0 (sys-time-ns)))
+    (sup/exit-actor p 'kill)
+    (assert-ok (cat label ": cleanup did not start") (recv-match ('cleanup t) ((:after 5000) nil)))
+    (send echo (self))
+    (assert-ok (cat label ": the scheduler worker was blocked") (recv-match ('pong t) ((:after 5000) nil)))
+    (let ((why (recv-match ((list 'down q r) :when (equal q p) r) ((:after 20000) 'hung))) (ms (ms-since t0)))
+      (assert-ok (cat label ": " (str why) " after " (str ms) " ms") (and (eq why 'error) (fx< ms (late-ms))))
+      (assert-ok (cat label ": '" (str done) " was not expected") (fx= (count-tag done 0) 0)))))
+
+;; Kill p, whose cleanup has a peer, and require its message done, unless the kill took as long as the bound.
+(def- completes ((label str) (p (pid sym)) (done sym)) -> bool (!io !actors)
+  (let* ((ms (kill-in label p 5000)) (n (count-tag done 0)))
+    (count-tag 'cleanup 0)
+    (assert-ok (cat label ": not done after " (str ms) " ms") (or (fx= n 1) (fx>= ms 100)))))
+
+;; One operation of v-value on a FIFO that nobody else uses, which starts empty.
+(def- test-value ((path str) (echo (pid (pid sym))) (op i64) (label str)) -> bool (!io !fs !actors !dyn)
+  (let ((rw (fd-open path 2 0)))
+    (blocked label (spawn v-value (list (self) rw op (cat-times "0123456789abcdef" 256))) echo 'through)
+    (fx>= (fd-close rw) 0)))
+
+;; FIFO checks. A reading end that never blocks comes from the read-write mode of Linux FIFOs.
+(def- test-fifo ((path str)) -> bool (!io !net !fs !actors !dyn)
+  (let* ((echo (spawn echo-loop (list 0))) (fds (open-fds)))
+    (blocked "FIFO without a reader" (spawn v-open (list (self) path 0)) echo 'opened)
+    (blocked "FIFO without a reader, let-bound fd-open" (spawn v-open (list (self) path 1)) echo 'opened)
+    (blocked "FIFO without a reader, fd-open value" (spawn v-open (list (self) path 2)) echo 'opened)
+    (blocked "FIFO without a reader, fd-openat value" (spawn v-open (list (self) path 3)) echo 'opened)
+    (let ((rw (fd-open path 2 0)))
+      (assert-ok "read-write FIFO" (fx>= rw 0))
+      (completes "FIFO with a reader" (spawn v-open (list (self) path 0)) 'opened)
+      (completes "FIFO with a reader, fd-open value" (spawn v-open (list (self) path 2)) 'opened)
+      (completes "FIFO with a reader, fd-openat value" (spawn v-open (list (self) path 3)) 'opened)
+      (completes "small FIFO write" (spawn v-write (list (self) rw 2)) 'wrote)
+      (fd-write-append rw "x")
+      (completes "FIFO read" (spawn v-read (list (self) rw)) 'read)
+      ;; Whatever the checks above left in the pipe.
+      (fd-write-append rw "x")
+      (sys-fd-read-bytes rw 4096)
+      (blocked "empty FIFO" (spawn v-read (list (self) rw)) echo 'read)
+      (blocked "full FIFO" (spawn v-write (list (self) rw 262144)) echo 'wrote)
+      (fd-close rw))
+    (test-value path echo 2 "empty FIFO, sys-fd-read-bytes value")
+    (test-value path echo 0 "full FIFO, fd-write-append value")
+    (test-value path echo 1 "full FIFO, sys-fd-write-bytes value")
+    (assert-ok (cat "FIFO: descriptors " (str fds) " -> " (str (open-fds))) (fx<= (open-fds) fds))
+    ;; A socket answers like a FIFO without a reader, but nothing is worth waiting for there.
+    (let ((sock (unix-listen (cat path ".sock"))))
+      (completes "socket path" (spawn v-open (list (self) (cat path ".sock") 0)) 'opened)
+      (unix-close sock))
+    (sup/exit-actor echo 'kill)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. File jobs
+;; ---------------------------------------------------------------------------
+
+;; Keep a file worker busy for 100 ms or more without using much of this process: the kernel formats up to 256 MiB of
+;; its own page table, which read-file then refuses as too large. Returns the milliseconds that it took.
+(def- slow-read () -> i64 (!io !fs-ro !try)
+  (let ((t0 (sys-time-ns)))
+    (xa-try (lambda () (len (read-file "/proc/self/pagemap"))))
+    (ms-since t0)))
+
+;; Start n actors that each announce one slow read, do it and report it.
+(def- start-readers ((n i64)) -> bool (!io !fs-ro !actors !try)
+  (if (fx<= n 0)
+    t
+    (progn (spawn (lambda ((parent (pid sym))) (progn (send parent 'reading) (slow-read) (send parent 'loaded) 0)) (list (self)))
+           (start-readers (fx- n 1)))))
+
+;; Wait until n of them are about to read.
+(def- await-reading ((n i64)) -> bool !actors
+  (if (fx<= n 0) t
+    (progn (assert-ok "slow read started" (recv-match ('reading t) ((:after 60000) nil))) (await-reading (fx- n 1)))))
+
+;; Wait for n slow reads.
+(def- await-readers ((n i64)) -> bool !actors
+  (if (fx<= n 0) t
+    (progn (assert-ok "slow read finished" (recv-match ('loaded t) ((:after 60000) nil))) (await-readers (fx- n 1)))))
+
+;; Remove path in the cleanup of a killed body.
+(def- v-unlink ((parent (pid sym)) (path str)) -> i64 (!io !fs !actors)
+  (unwind-protect (progn (send parent 'in) (forever 1)) (progn (sys-unlink path) (send parent 'removed))))
+
+;; Remove path in the cleanup of a normal return once told to, so that the kill finds the actor in the wait.
+(def- v-unlink-late ((parent (pid sym)) (path str)) -> i64 (!io !fs !actors)
+  (unwind-protect 1 (progn (recv-match ('go 1)) (send parent 'in) (sys-unlink path) (forever 1))))
+
+;; Do slow reads in the cleanup until stopped.
+(def- v-slow ((parent (pid sym))) -> i64 (!io !fs-ro !actors !try)
+  (unwind-protect (progn (send parent 'in) (forever 1)) (slow-loop 0)))
+
+;; Add up slow reads for ever.
+(def- slow-loop ((n i64)) -> i64 (!io !fs-ro !try) (slow-loop (fx+ n (slow-read))))
+
+;; Queue n slow reads for the only file worker, then a victim's file job, and kill the victim. The queue takes far longer
+;; than the bound, so the job must be taken back: the file is still there when the queue is empty.
+(def- test-queued ((label str) (late bool) (path str) (n i64)) -> bool (!io !fs !actors !try)
+  (write-file path "x")
+  (let ((p (if late (spawn v-unlink-late (list (self) path)) (spawn v-unlink (list (self) path)))))
+    (monitor p)
+    (if late nil (recv-match ('in t)))
+    (start-readers n)
+    ;; On a busy host, a job of the victim could otherwise get ahead of some of them.
+    (await-reading n)
+    (pause 5)
+    (if late (progn (send p 'go) (recv-match ('in t)) (pause 5)) nil)
+    (let ((ms (kill-down label p 60000)) (left (fx- n (count-tag 'loaded 0))))
+      (await-readers left)
+      (assert-ok (cat label ": DOWN after " (str ms) " ms, only " (str left) " reads left") (fx>= left 1))
+      (assert-ok (cat label ": the job ran after the DOWN") (not (null (sys-stat path))))
+      (assert-ok (cat label ": the cleanup went on") (fx= (count-tag 'removed 0) 0))
+      (sys-unlink path)
+      t)))
+
+;; Cut off cleanups in the middle of slow reads. Each leaves a running job to its worker.
+(def- test-running ((i i64)) -> bool (!io !fs !actors !try)
+  (if (fx<= i 0)
+    t
+    (let ((ms (kill-in "slow reads" (spawn v-slow (list (self))) 60000)))
+      (assert-ok (cat "slow reads: " (str ms) " ms") (fx< ms (late-ms)))
+      (test-running (fx- i 1)))))
+
+;; Stat a file n times.
+(def- stat-loop ((n i64)) -> i64 !fs-ro
+  (if (fx<= n 0) 0 (progn (sys-stat "/dev/null") (stat-loop (fx- n 1)))))
+
+;; n short file jobs in the cleanup. Each is over long before the deadline that its wait is armed with.
+(def- v-stat ((parent (pid sym)) (n i64)) -> i64 (!fs-ro !actors)
+  (unwind-protect (progn (send parent 'in) (forever 1)) (progn (stat-loop n) (send parent 'stats))))
+
+;; Start n of them, with 1 to 20 jobs each. All jobs share one queue, so with equal numbers all actors would finish at the
+;; same moment, which a busy host can put after the bound.
+(def- start-stats ((n i64) (acc (list (pid sym)))) -> (list (pid sym)) (!fs-ro !actors)
+  (if (fx<= n 0) acc
+    (let ((p (spawn v-stat (list (self) (fx+ 1 (fxmod n 20))))))
+      (monitor p)
+      (recv-match ('in t))
+      (start-stats (fx- n 1) (cons p acc)))))
+
+;; Kill all of ps.
+(def- kill-all ((ps (list (pid sym)))) -> bool !actors
+  (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (kill-all (cdr ps)))))
+
+;; Wait for n ends.
+(def- await-downs ((n i64)) -> bool !actors
+  (if (fx<= n 0) t
+    (progn (assert-ok "file jobs of many cleanups: hung" (recv-match ((list 'down _q 'error) t) ((:after 20000) nil)))
+           (await-downs (fx- n 1)))))
+
+;; Many killed actors at once move between workers while they wait for file jobs, rounds times.
+(def- test-crowd ((rounds i64) (n i64)) -> bool (!fs-ro !actors)
+  (if (fx<= rounds 0)
+    t
+    (progn
+      (kill-all (start-stats n nil))
+      (await-downs n)
+      (assert-ok "file jobs of many cleanups: none finished" (fx>= (count-tag 'stats 0) 1))
+      (test-crowd (fx- rounds 1) n))))
+
+;; Bytes of this process that are mapped from path: the first line of maps starts at i, and ranges are "<hex>-<hex> ".
+(def- mapped ((maps str) (path str) (i i64) (acc i64)) -> i64
+  (let ((hit (string-find maps (cat path "\n") i)))
+    (if (fx< hit 0)
+      acc
+      (let* ((line (line-start maps hit)) (dash (string-find maps "-" line)))
+        (mapped maps path (fx+ hit (len path))
+          (fx+ acc (fx- (hex-at maps (fx+ dash 1) 0) (hex-at maps line 0))))))))
+
+;; Index of the first byte of the line that holds byte i.
+(def- line-start ((s str) (i i64)) -> i64
+  (if (or (fx= i 0) (fx= (byte s (fx- i 1)) 10)) i (line-start s (fx- i 1))))
+
+;; Value of the lower-case hexadecimal digits from i on.
+(def- hex-at ((s str) (i i64) (acc i64)) -> i64
+  (let* ((c (byte s i)) (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1))))
+    (if (fx< d 0) acc (hex-at s (fx+ i 1) (fx+ (fx* acc 16) d)))))
+
+;; An idle shared memory ring of 64 KiB, as shm-ring-attach accepts it.
+(def- ring-image () -> str
+  (cat (bytes-u32 1313620312) (bytes-u32 827148371) (bytes-u32 2) (bytes-u32 0) (bytes-u32 64) (bytes-u32 32704)
+       (bytes-u32 32768) (bytes-u32 32768) (cat-times (bytes-byte 0) 65504)))
+
+;; Hash s until the time until. That takes few polls.
+(def- burn ((until i64) (s str)) -> i64 !io
+  (if (or (fx>= (sys-time-ns) until) (null (sha256 s))) 0 (burn until s)))
+
+;; Read good, and at once do operation kind (0 read-file, 1 sys-readdir, 2 write-file of data) on missing. Nothing may
+;; run between the two, not even a poll: it would overwrite what the first job leaves on the stack for the second.
+(def- read-then-fail ((parent (pid sym)) (kind i64) (good str) (missing str) (data str)) -> i64 (!io !fs !actors)
+  (send parent 'reading)
+  (let ((n (len (read-file good))))
+    (cond ((fx= kind 0) (fx+ n (len (read-file missing))))
+          ((fx= kind 1) (fx+ n (len (sys-readdir missing))))
+          (t (write-file missing data) n))))
+
+;; Do that in the cleanup, lead nanoseconds before its deadline.
+(def- v-fail ((parent (pid sym)) (kind i64) (lead i64) (good str) (missing str) (data str)) -> i64 (!io !fs !actors)
+  (unwind-protect (progn (send parent 'in) (forever 1))
+    (progn (burn (fx+ (sys-time-ns) (fx- 100000000 lead)) data)
+           (read-then-fail parent kind good missing data))))
+
+;; Nanoseconds that a failing read of path takes, the least of n tries.
+(def- fail-ns ((path str) (n i64) (best i64)) -> i64 (!io !fs-ro !try)
+  (if (fx<= n 0)
+    best
+    (let* ((t0 (sys-time-ns)) (r (xa-try (lambda () (len (read-file path))))) (ns (fx- (sys-time-ns) t0)))
+      (assert-ok "missing file: read" (not (eq (at r 0) 'ok)))
+      (fail-ns path (fx- n 1) (fxmin best ns)))))
+
+;; A file job that fails after its actor has left owns nothing. The job once took its result words from the actor's
+;; stack, where the good read before it had left its buffer, and then unmapped whatever was there by then: here, one of
+;; two rings that this actor maps meanwhile. The bound ends the actor in the middle of the failing call, which takes
+;; the kernel about a millisecond. A busy host may miss that moment, so there are n tries.
+(def- test-failing ((n i64) (ns i64) (ring str) (missing str) (data str)) -> bool (!io !net !fs !actors !try)
+  (if (fx<= n 0)
+    t
+    (let* ((kind (if (fx> n 4) 0 (fx+ 1 (fxand n 1)))) (label (cat "failing file job " (str kind)))
+           (p (spawn v-fail (list (self) kind (fx+ 150000 (fx/ (fx* ns 6) 10)) ring missing data))))
+      (monitor p)
+      (recv-match ('in t))
+      (sup/exit-actor p 'kill)
+      (if (recv-match ('reading t) ((list 'down q r) :when (equal q p) nil) ((:after 20000) nil))
+        ;; The only file worker does this after the good read. A moment later, the actor has unmapped the buffer.
+        (let* ((_s (sys-stat ring)) (_b (burn (fx+ (sys-time-ns) 100000) "x"))
+               (a (shm-ring-attach ring)) (b (shm-ring-attach ring)))
+          (assert-ok (cat label ": rings") (and a b))
+          (assert-ok (cat label ": no DOWN") (recv-match ((list 'down q r) :when (equal q p) t) ((:after 20000) nil)))
+          ;; The worker also does this last, after it is done with the failing job.
+          (let ((bytes (mapped (read-file "/proc/self/maps") ring 0 0)))
+            (assert-ok (cat label ": " (str bytes) " of 131072 bytes are still mapped") (fx= bytes 131072))
+            (assert-ok (cat label ": close") (and (shm-ring-close a) (shm-ring-close b)))))
+        nil)
+      (test-failing (fx- n 1) ns ring missing data))))
+
+;; Write the ring and a link that leads back to its own directory by 818 detours, and run the checks.
+(def- test-failures ((dir str)) -> bool (!io !net !fs !exec !actors !try)
+  (let ((ring (cat dir "/ring")) (missing (cat dir "/" (cat-times "loop/" 38) "missing/file")) (data (ring-image)))
+    (write-file ring data)
+    (sys-mkdir (cat dir "/x"))
+    (assert-ok "ln" (fx= (car (sys-exec (list "/bin/ln" "-s" (cat (cat-times "x/../" 818) ".") (cat dir "/loop")) "")) 0))
+    (test-failing 16 (fail-ns missing 5 100000000) ring missing data)))
+
+;; Start a child that prints its PID and sleeps, report that PID, and do process job op on the child in the cleanup:
+;; 17 proc-write, -17 the same without data, which closes the input, 18 proc-read-line, 19 proc-wait. No child here keeps the error output of this process open, so that a
+;; failure ends the test at once.
+(def- v-proc ((parent (pid (tuple sym i64))) (op i64) (group bool)) -> i64 (!io !exec !actors)
+  (let* ((argv (list "/bin/sh" "-c" "echo $$; exec sleep 60 2>/dev/null")) (h (if group (proc-spawn-pgrp argv) (proc-spawn argv)))
+         (line (proc-read-line h)))
+    (unwind-protect
+        (progn (send parent (vec 'child (if (null line) -1 (first-int line 0 (len line) 0 nil)))) (forever 1))
+      (cond ((fx= op 17) (proc-write h "x") 0) ((fx= op -17) (proc-write h nil) 0) ((fx= op 18) (proc-read-line h) 0)
+            (t (proc-wait h))))))
+
+;; A child whose own child keeps its output open: #(handle PID PID-of-the-second).
+(def- start-shared () -> (tuple i64 i64 i64) (!io !exec)
+  (let* ((h (proc-spawn (list "/bin/sh" "-c" "sleep 60 2>/dev/null & echo $$ $!; exec sleep 60 2>/dev/null")))
+         (line (proc-read-line h)) (sp (if (null line) -1 (string-find line " " 0))))
+    (assert-ok "shared child" (fx> sp 0))
+    (vec h (first-int line 0 sp 0 nil) (first-int line (fx+ sp 1) (len line) 0 nil))))
+
+;; Wait for a line of h that only comes, as the end of its output, when nobody holds that open any more.
+(def- w-holder ((parent (pid sym)) (h i64)) -> i64 (!io !exec !actors)
+  (proc-read-line h)
+  (send parent 'let-go)
+  0)
+
+;; Wait for the child h in the cleanup.
+(def- v-shared ((parent (pid sym)) (h i64)) -> i64 (!io !exec !actors)
+  (unwind-protect (progn (send parent 'in) (forever 1)) (proc-wait h)))
+
+;; State letter of process os-pid, such as "S" or "Z", or "" when it is gone.
+(def- proc-state ((os-pid i64)) -> str (!io !fs-ro)
+  (let ((path (cat "/proc/" (str os-pid) "/stat")))
+    (if (null (sys-stat path)) "" (let* ((st (read-file path)) (i (string-find st ") " 0))) (sub st (fx+ i 2) (fx+ i 3))))))
+
+;; Wait until process os-pid is gone or, if zombie says so, has at least ended.
+(def- await-end ((label str) (os-pid i64) (zombie bool) (until i64)) -> bool (!io !fs-ro !actors)
+  (let ((state (proc-state os-pid)))
+    (cond ((or (equal state "") (and zombie (equal state "Z"))) t)
+          ((fx>= (sys-time-ns) until) (error (cat "t82 FAIL: " label ": child is left as " state)))
+          (t (pause 5) (await-end label os-pid zombie until)))))
+
+;; Kill v, which waits for the child of sh in its cleanup while a w-holder reads from it. The child must die, but v must
+;; not wait for the reader.
+(def- kill-shared ((label str) (v (pid sym)) (sh (tuple i64 i64 i64))) -> i64 (!io !fs-ro !actors)
+  (let ((ms (kill-down label v 5000)))
+    (assert-ok (cat label ": " (str ms) " ms") (fx< ms (late-ms)))
+    (await-end label (at sh 1) t (fx+ (sys-time-ns) 5000000000))
+    (assert-ok (cat label ": the reader let go too early") (fx= (count-tag 'let-go 0) 0))
+    ms))
+
+;; End the reader's wait, which leaves nobody who uses the child of sh, so that it must be reaped at once.
+(def- end-shared ((label str) (sh (tuple i64 i64 i64))) -> bool (!io !fs-ro !exec !actors)
+  (assert-ok (cat label ": end of output") (signal "KILL" (at sh 2)))
+  (assert-ok (cat label ": the reader never let go") (recv-match ('let-go t) ((:after 5000) nil)))
+  (await-end label (at sh 1) nil (fx+ (sys-time-ns) 5000000000)))
+
+;; The same with a job that a worker runs at once.
+(def- test-shared ((n i64)) -> bool (!io !fs-ro !exec !actors)
+  (if (fx<= n 0)
+    t
+    (let ((sh (start-shared)) (label "running proc-wait on a shared child"))
+      (spawn w-holder (list (self) (at sh 0)))
+      (pause 50)
+      (let ((v (spawn v-shared (list (self) (at sh 0)))))
+        (monitor v)
+        (recv-match ('in t))
+        (kill-shared label v sh)
+        (end-shared label sh)
+        (test-shared (fx- n 1))))))
+
+;; Keep a worker of the slow lane busy with a write to a child that never reads, once told to.
+(def- w-writer ((parent (pid sym)) (data str)) -> i64 (!io !exec !actors)
+  (let ((h (proc-spawn (list "/bin/sh" "-c" "exec sleep 60 2>/dev/null"))))
+    (send parent 'ready)
+    (recv-match ('go 1))
+    (proc-write h data)
+    0))
+
+;; Keep a worker busy with a child that appends a byte to log and sleeps.
+(def- w-sleeper ((log str)) -> i64 (!io !exec !actors)
+  (car (sys-exec (list "/bin/sh" "-c" (cat "echo >> " log "; exec sleep 60")) "")))
+
+;; Start n sleepers.
+(def- start-sleepers ((n i64) (log str) (acc (list (pid sym)))) -> (list (pid sym)) (!io !exec !actors)
+  (if (fx<= n 0) acc
+    (let ((p (spawn w-sleeper (list log)))) (monitor p) (start-sleepers (fx- n 1) log (cons p acc)))))
+
+;; Start n writers.
+(def- start-writers ((n i64) (data str) (acc (list (pid sym)))) -> (list (pid sym)) (!io !exec !actors)
+  (if (fx<= n 0) acc
+    (let ((p (spawn w-writer (list (self) data))))
+      (monitor p)
+      (recv-match ('ready t))
+      (start-writers (fx- n 1) data (cons p acc)))))
+
+;; Send every one of ps msg.
+(def- send-all ((ps (list (pid sym))) (msg sym)) -> bool !actors
+  (if (null ps) t (progn (send (car ps) msg) (send-all (cdr ps) msg))))
+
+;; Wait until log has n bytes.
+(def- await-size ((log str) (n i64) (until i64)) -> bool (!io !fs-ro !actors)
+  (let ((size (if (null (sys-stat log)) 0 (len (read-file log)))))
+    (assert-ok (cat "busy file workers: only " (str size)) (fx< (sys-time-ns) until))
+    (if (fx>= size n) t (progn (pause 5) (await-size log n until)))))
+
+;; Kill the victims ps, whose children are pids. Each job is still queued when its time is up, and yet no child is left, not
+;; even as a zombie, when its actor has ended.
+(def- kill-queued ((ps (list (pid sym))) (pids (list i64)) (ops (list i64))) -> bool (!io !fs-ro !actors)
+  (if (null ps)
+    t
+    (let* ((label (cat "queued process job " (str (car ops)))) (proc (cat "/proc/" (str (car pids)))))
+      (assert-ok (cat label ": child") (and (fx> (car pids) 1) (not (null (sys-stat proc)))))
+      (let* ((ms (kill-down label (car ps) 5000)) (left (sys-stat proc)))
+        (assert-ok (cat label ": child " (str (car pids)) " outlived its actor") (null left))
+        (assert-ok (cat label ": not queued, " (str ms) " ms") (fx>= ms 95))
+        (assert-ok (cat label ": " (str ms) " ms") (fx< ms (late-ms)))
+        (kill-queued (cdr ps) (cdr pids) (cdr ops))))))
+
+;; Start a victim for each of ops, every other one with a process group of its own: #(actors PIDs), in order.
+(def- start-victims ((ops (list i64)) (ps (list (pid sym))) (pids (list i64)))
+  -> (tuple (list (pid sym)) (list i64)) (!io !exec !actors)
+  (if (null ops)
+    (vec (reverse ps) (reverse pids))
+    (let ((p (spawn v-proc (list (self) (car ops) (fx= (fxand (len ps) 1) 1)))))
+      (monitor p)
+      (let ((os (recv-match ((vec 'child n) n) ((:after 20000) -1))))
+        (start-victims (cdr ops) (cons p ps) (cons os pids))))))
+
+;; Fill all 64 process slots, and empty them again. This fails if one was lost.
+(def- fill-slots ((n i64) (hs (list i64))) -> bool (!io !exec)
+  (if (fx> n 0)
+    (fill-slots (fx- n 1) (cons (proc-spawn (list "/bin/sleep" "0")) hs))
+    (wait-all hs)))
+
+;; Wait for all of hs.
+(def- wait-all ((hs (list i64))) -> bool (!io !exec)
+  (if (null hs) t (progn (proc-wait (car hs)) (wait-all (cdr hs)))))
+
+;; Process jobs of killed cleanups while all 64 workers of the slow lane are busy: 56 with sys-exec, the most that such
+;; jobs may take together with one reader of a shared child, and the others with proc-write.
+(def- test-full-lane ((dir str)) -> bool (!io !fs !exec !actors)
+  (let* ((log (cat dir "/busy")) (ops (list 19 18 17 -17 -17 19 18 17)) (vs (start-victims ops nil nil))
+         (sh (start-shared)) (label "queued proc-wait on a shared child")
+         (_h (spawn w-holder (list (self) (at sh 0)))) (_p (pause 50)) (v (spawn v-shared (list (self) (at sh 0))))
+         (ws (start-writers 12 (cat-times "0123456789abcdef" 65536) nil)) (ss (start-sleepers 58 log nil)))
+    (monitor v)
+    (recv-match ('in t))
+    (await-size log 55 (fx+ (sys-time-ns) 20000000000))
+    (send-all ws 'go)
+    (pause 300)
+    (assert-ok (cat label ": not queued") (fx>= (kill-shared label v sh) 95))
+    (kill-queued (at vs 0) (at vs 1) ops)
+    (kill-all ss)
+    (kill-all ws)
+    (await-downs 70)
+    (end-shared label sh)
+    (fill-slots 64 nil)))
+
+;; File jobs of cleanups. Nothing may leak, and the pool must work afterwards.
+(def- test-files ((dir str)) -> bool (!io !net !fs !exec !actors !try)
+  (let* ((fds (open-fds)) (ms (slow-read)) (n (fx+ 3 (fx/ 400 (fx+ ms 1)))))
+    (test-queued "queued file job" nil (cat dir "/a") n)
+    (test-queued "file job queued before the kill" t (cat dir "/b") n)
+    (test-crowd 8 48)
+    (test-running 4)
+    (test-failures dir)
+    (test-shared 3)
+    (test-full-lane dir)
+    (assert-ok (cat "file jobs: descriptors " (str fds) " -> " (str (open-fds))) (fx<= (open-fds) fds))))
+
+;; ---------------------------------------------------------------------------
+;; 3. The rest of an ordinary slice
+;; ---------------------------------------------------------------------------
+
+;; Loop forever, reporting every 256th iteration.
+(def- hog ((parent (pid sym)) (i i64)) -> i64 !actors
+  (if (fx= (fxand i 255) 255) (send parent 'tick) nil)
+  (hog parent (fx+ i 1)))
+
+;; Look for a message over and over, without waiting.
+(def- busy-recv ((n i64)) -> i64 !actors
+  (busy-recv (recv-match ('never 1) ((:after 0) n))))
+
+;; Killed while parked in recv (busy nil) or between two looks, so that recv sees the kill first and not a poll.
+(def- v-recv ((parent (pid sym)) (busy bool)) -> i64 !actors
+  (unwind-protect (progn (send parent 'in) (if busy (busy-recv 0) (recv-match ('never 1)))) (hog parent 0)))
+
+;; 4,096 polls are 16 ticks, or fewer when 100 ms pass first. Any leftover slice would come on top.
+(def- test-slice ((n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (count-tag 'tick 0)
+      (let ((p (spawn v-recv (list (self) (fx= (fxand n 1) 0)))))
+        (monitor p)
+        (recv-match ('in t))
+        (pause 2)
+        (kill-down "recv sees the kill" p 10000))
+      (let ((ticks (count-tag 'tick 0)))
+        (assert-ok (cat "recv sees the kill: ticks " (str ticks)) (and (fx>= ticks 1) (fx<= ticks 16))))
+      (test-slice (fx- n 1)))))
+
+;; Of n loops that share one worker with another one, count those that ran on for under 128 polls after their kill,
+;; which comes within four slices of us microseconds. About half of them are off the worker then. They get no slice any
+;; more, so they are among these.
+(def- count-prompt ((n i64) (us i64)) -> i64 (!io !actors)
+  (if (fx<= n 0)
+    0
+    (let ((p (spawn slow-hog (list (self) t (cat-times "0123456789abcdef" 512) 0))))
+      (monitor p)
+      (recv-match ('tick t))
+      (pause (fx/ (fx* us (fxmod (fx* n 7) 40)) 10000))
+      (sup/exit-actor p 'kill)
+      (count-tag 'tick 0)
+      (assert-ok "killed between slices" (recv-match ((list 'down q r) :when (equal q p) t) ((:after 10000) nil)))
+      (fx+ (if (fx<= (count-tag 'tick 0) 1) 1 0) (count-prompt (fx- n 1) us)))))
+
+;; Loop forever over a hash of s, which makes a slice last for milliseconds. Report every 64th iteration if asked to.
+(def- slow-hog ((parent (pid sym)) (report bool) (s str) (i i64)) -> i64 !actors
+  (if (and (fx= (fxand i 63) 63) report) (send parent 'tick) nil)
+  (slow-hog parent report s (fx+ i (fxmin 1 (len (sha256 s))))))
+
+;; Microseconds that n hashes of s take.
+(def- hash-us ((s str) (n i64)) -> i64 !io
+  (let* ((t0 (sys-time-ns)) (sum (hash-sum s n 0)))
+    (if (fx< sum 0) 0 (fx/ (fx- (sys-time-ns) t0) 1000))))
+
+;; Hash s n times and add up something that depends on it.
+(def- hash-sum ((s str) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (hash-sum s (fx- n 1) (fx+ acc (byte (sha256 s) (fxand n 31))))))
+
+;; A killed actor that is dispatched again starts without a slice. With one, nearly all would run on for longer.
+;; budget is the length of a slice in polls.
+(def- test-dispatch ((budget i64)) -> bool (!io !actors)
+  (let* ((s (cat-times "0123456789abcdef" 512)) (us (fx/ (fx* (hash-us s 500) budget) 500))
+         (other (spawn slow-hog (list (self) nil s 0))) (n (count-prompt 20 us)))
+    (sup/exit-actor other 'kill)
+    (assert-ok (cat "killed between slices: only " (str n) " of 20 stopped at once") (fx>= n 4))))
+
+;; ---------------------------------------------------------------------------
+;; 4. The connection lock of another node
+;; ---------------------------------------------------------------------------
+
+;; Listen on the first free port from p on.
+(def- listen-any ((nid i64) (p i64) (tries i64)) -> i64 (!net !try)
+  (let ((r (xa-try (lambda () (node-listen nid p)))))
+    (cond
+      ((eq (at r 0) 'ok) p)
+      ((fx<= tries 1) (error (cat "t82 FAIL: node-listen: " (str r))))
+      (t (listen-any nid (fx+ p 7) (fx- tries 1))))))
+
+;; Node 2: say hello, then wait on stdin until the test stops, resumes or ends this process.
+(def- run-node2 ((p1 i64)) -> i64 (!io !net !fs-ro !actors !try)
+  (let ((p2 (listen-any 2 (fx+ 21000 (fxmod (sys-time-ns) 9000)) 64)) (st (read-file "/proc/self/stat")))
+    (node-connect 1 "127.0.0.1" p1)
+    (send (make-pid 1 1) (list 'node2 p2 (first-int st 0 (len st) 0 nil)))
+    (read-line)
+    0))
+
+;; Send until the connection is full. The last send then holds the lock of the connection for up to 1 s.
+(def- flooder ((parent (pid sym)) (p (pid str)) (payload str)) -> bool (!actors !try)
+  (xa-try (lambda () (flood parent p payload)))
+  (send parent 'gave-up)
+  t)
+
+;; Report every send that went through.
+(def- flood ((parent (pid sym)) (p (pid str)) (payload str)) -> i64 !actors
+  (send p payload)
+  (send parent 'sent)
+  (flood parent p payload))
+
+;; Drain 'sent messages until none has come for ms milliseconds.
+(def- until-stuck ((ms i64)) -> bool !actors
+  (if (recv-match ('sent t) ((:after ms) nil)) (until-stuck ms) t))
+
+;; Send to the other node in the cleanup.
+(def- v-remote ((parent (pid sym)) (p (pid sym))) -> i64 !actors
+  (unwind-protect (progn (send parent 'in) (forever 1)) (progn (send p 'bye) (send parent 'said-bye))))
+
+;; Signal another process.
+(def- signal ((sig str) (os-pid i64)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/sh" "-c" (cat "kill -" sig " " (str os-pid))) "")) 0))
+
+;; Stop node 2, fill the connection to it, and kill an actor whose cleanup needs the same connection.
+(def- test-node ((exe str)) -> bool (!io !fs-ro !net !exec !actors !try)
+  (let* ((p1 (listen-any 1 (fx+ 11000 (fxmod (sys-time-ns) 9000)) 64))
+         (h (proc-spawn (append (self-exec-prefix exe) (list "--node2" (str p1)))))
+         (n2 (recv-match ((list 'node2 port os) (vec port os))
+               ((:after 20000) (error "t82 FAIL: node 2 did not start")))))
+    (node-connect 2 "127.0.0.1" (at n2 0))
+    (let ((v (spawn v-remote (list (self) (make-pid 2 1)))))
+      (monitor v)
+      (recv-match ('in t))
+      (assert-ok "stop node 2" (signal "STOP" (at n2 1)))
+      (spawn flooder (list (self) (make-pid 2 1) (sub (cat-times "0123456789abcdef" 4096) 0 65466)))
+      (until-stuck 150)
+      (sup/exit-actor v 'kill)
+      (let* ((first (recv-match ((list 'down q r) :when (equal q v) r) ('gave-up 'late) ((:after 20000) 'hung)))
+             ;; The holder has most of its second left.
+             (early (recv-match ('gave-up t) ((:after 200) nil))))
+        ;; A stopped process would outlive a failure below and keep the output of this one open.
+        (signal "KILL" (at n2 1))
+        (assert-ok (cat "connection lock: " (str first)) (eq first 'error))
+        (assert-ok "connection lock: only the holder's timeout ended it" (null early))
+        (assert-ok "connection lock: the cleanup went on" (fx= (count-tag 'said-bye 0) 0))
+        (recv-match ('gave-up t) ((:after 20000) (error "t82 FAIL: the flood never ended")))
+        (proc-wait h)
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Nested cleanups and slow builtins
+;; ---------------------------------------------------------------------------
+
+;; Nest n cleanups around the body. Each cleanup is short.
+(def- nest ((parent (pid sym)) (peer (pid (pid sym))) (n i64)) -> i64 !actors
+  (if (fx<= n 0)
+    (progn (send parent 'in) (forever 1))
+    (unwind-protect (nest parent peer (fx- n 1))
+      (progn (if (fx= n 1) nil (spin 3 1)) (send peer parent) (send parent 'cleaned)))))
+
+;; At W = 1 the peer can only answer before the DOWN if the cleanups let it run.
+(def- test-nested ((depth i64) (w1 bool)) -> i64 (!io !actors)
+  (let* ((peer (spawn echo-loop (list 0))) (p (spawn nest (list (self) peer depth))))
+    (monitor p)
+    (recv-match ('in t))
+    (sup/exit-actor p 'kill)
+    (let ((first (recv-match ('pong 'pong) ((list 'down q r) :when (equal q p) r) ((:after 20000) 'hung))))
+      (assert-ok (cat "nested cleanups: first " (str first)) (or (eq first 'pong) (not w1)))
+      (if (eq first 'pong)
+        (assert-ok "nested cleanups: no DOWN" (recv-match ((list 'down q r) :when (equal q p) t) ((:after 20000) nil)))
+        nil)
+      (let ((n (count-tag 'cleaned 0)))
+        ;; Every cleanup costs at least four polls, and all share 4,096.
+        (assert-ok (cat "nested cleanups: " (str n) " of " (str depth)) (and (fx>= n 1) (fx<= n (fxmin depth 1024))))
+        (sup/exit-actor peer 'kill)
+        n))))
+
+;; Hash s over and over, reporting each time. An iteration costs few polls but much time.
+(def- hash-loop ((parent (pid sym)) (s str) (n i64)) -> i64 !actors
+  (if (fx<= n 0) 0
+    (progn (send parent (if (fx> (len (sha256 s)) 0) 'hashed 'odd)) (hash-loop parent s (fx- n 1)))))
+
+;; 300 hashes in the cleanup.
+(def- v-hash ((parent (pid sym)) (s str)) -> i64 !actors
+  (unwind-protect (progn (send parent 'in) (forever 1)) (hash-loop parent s 300)))
+
+;; Slow builtins stop at the deadline: 100 ms and the one that is running. Hashing 16 MiB takes over 1 ms anywhere.
+(def- test-slow () -> i64 (!io !actors)
+  (let* ((ms (kill-in "slow builtins" (spawn v-hash (list (self) (cat-times "0123456789abcdef" 1048576))) 60000))
+         (n (count-tag 'hashed 0)))
+    (assert-ok (cat "slow builtins: " (str n) " hashes in " (str ms) " ms") (fx< n 150))
+    n))
+
+;; Smaller of a and b.
+(def- fxmin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Decimal value of environment variable name, or def.
+(def- env-num ((name str) (dflt i64)) -> i64 (!io !fs-ro)
+  (let ((v (env-get name))) (if (null v) dflt (first-int v 0 (len v) 0 nil))))
+
+;; Run every group and print PASS.
+(def- run-all ((exe str)) -> i64 (!io !net !fs !exec !actors !try !dyn)
+  (let* ((dir (cat "/tmp/alien-t82-" (str (sys-time-ns)))) (fifo (cat dir "/fifo")))
+    (assert-ok "work directory" (sys-mkdir dir))
+    (test-slice 12)
+    (if (equal (env-of "ALIEN_ACR_WORKERS") "1") (test-dispatch (env-num "ALIEN_ACR_BUDGET" 2000)) nil)
+    (let ((nested (test-nested (env-num "T82_DEPTH" 300) (equal (env-of "ALIEN_ACR_WORKERS") "1")))
+          (hashes (test-slow)))
+      (test-files dir)
+      (if (null (sys-stat "/usr/bin/mkfifo"))
+        (print "  [SKIP] t82 FIFO checks: /usr/bin/mkfifo not found")
+        (progn
+          (assert-ok "mkfifo" (fx= (car (sys-exec (list "/usr/bin/mkfifo" fifo) "")) 0))
+          (test-fifo fifo)))
+      (test-node exe)
+      (test-slice 4)
+      (sys-exec (list "/bin/rm" "-rf" dir) "")
+      (print (cat "PASS t82_acr_kill_cleanup_bound: nested=" (str nested) " hashes=" (str hashes)))
+      0)))
+
+;; Start again with a node cookie and a single file worker, or take the role that the arguments name.
+(def xa-cli-main () -> i64 (!io !net !fs !exec !actors !try !dyn)
+  (let* ((argv (sys-argv)) (exe (nth 0 argv)) (mode (if (fx> (len argv) 1) (nth 1 argv) "")))
+    (cond
+      ((equal mode "--node2") (run-node2 (first-int (nth 2 argv) 0 (len (nth 2 argv)) 0 nil)))
+      ((equal mode "--all") (run-all exe))
+      (t
+       (let ((r (sys-exec (append (list "/usr/bin/env" "ALIEN_NODE_COOKIE=t82_kill_cleanup_0123456789abcdef"
+                                  "ALIEN_ACR_DIRTY_WORKERS=1")
+                            (append (self-exec-prefix exe) (list "--all"))) "")))
+         (print (cat (nth 1 r) (nth 2 r)))
+         (car r))))))

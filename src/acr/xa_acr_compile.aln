@@ -827,10 +827,11 @@
          ;; `fxor` is Alien's bitwise OR: force gc_entry(2)|clone_thread(8)|sse41(4096)|avx2(8192)|bmi2(131072),
          ;; and `fxand -17` explicitly clears bit 16 (`full-sb-jit`).
          (tramp (xa-acr-c-gc-run-gate-x64
-                  (xa-air-m4b-trampoline-ir-mask
-                    (fxand (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0)
-                                 (fxor 143370 pa-mask))
-                           -17))
+                  (xa-acr-x64-up-cleanup
+                    (xa-air-m4b-trampoline-ir-mask
+                      (fxand (fxor (xa-air-m4b-tramp-mask-from-kept cli-main-p (nth 4 raw) u-refs bclo-refs0)
+                                   (fxor 143370 pa-mask))
+                             -17)))
                   t nil nil nil))
          (sst1a (xa-stream-add-ir tramp 4194304 (xa-stream-new (xa-elf-code-off) nil)))
          (stubs (xa-air-m4b-nonjit-stubs-ir (nth 4 raw)))
@@ -883,8 +884,8 @@
               (opt-lbls (nth 3 vv))
               (asm-norm (nth 4 vv))
               (data-norm0 (nth 5 vv))
-              (user-lfuncs (xa-air-mod-funcs lmod1))
-              (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+              (cio (xa-acr-cleanup-io-fns (xa-air-mod-funcs lmod1) (xa-air-mod-funcs lmod1) nil))
+              (user-lfuncs (car cio)) (u-refs0 (cdr cio))
               (has-st-put (xa-acr-refs-has-p "rt_b_recv_stash_put" u-refs0))
               (has-st-take (xa-acr-refs-has-p "rt_b_recv_stash_take" u-refs0))
               (opt-user-refs0 (xa-acr-add-stash-opt-refs u-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0))))
@@ -1370,8 +1371,8 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                   (opt-lbls (nth 3 vv))
                   (asm-norm (nth 4 vv))
                   (data-norm0 (nth 5 vv))
-                  (user-lfuncs (xa-air-mod-funcs lmod1))
-                  (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+                  (cio (xa-acr-cleanup-io-fns (xa-air-mod-funcs lmod1) (xa-air-mod-funcs lmod1) nil))
+                  (user-lfuncs (car cio)) (u-refs0 (cdr cio))
                   (opt-user-refs (xa-acr-lib-user-refs lib-p (xa-acr-add-core-opt-roots preempt-p (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))))
                   (asm-opt-refs (xa-acr-scan-x64-asm-refs asm-norm nil))
                   (shaken (xa-acr-shake-opt-bundle opt-rforms0 data-norm0 asm-opt-refs opt-user-refs fn-lbl-map td1))
@@ -1379,7 +1380,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                   (data-norm (nth 1 shaken))
                   (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
                   (merged-lbls (xa-acr-lib-lbls lib-p (xa-acr-merge-map opt-lbls (nth 3 stock-raw))))
-                  (opt-fns0 (xa-air-rt-lower-routines opt-rforms td1 merged-sigs))
+                  (opt-fns0 (xa-air-rt-lower-routines opt-rforms (xa-acr-cleanup-target td1 opt-user-refs) merged-sigs))
                   (opt-fns (xa-air-l-fix-effects-opts opt-fns0 t))
                   (_asm-ok (xa-acr-c-check-asm-calls opt-fns (xa-acr-man-asm-roots man)))
                   (opt-lmod (xa-air-mk-mod (xa-acr-man-name man) opt-data opt-fns (list "privileged")))
@@ -1444,7 +1445,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                   (cb-ir (xa-obj-x64-use-err-h htake-p (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) td1 fn-lbl-map)))
                   (crc-p (xa-obj-x64-vis-use-crc-p rt-vis))
                   (t3 (xa-acr-x64-shani-tramp-ir t2 rt-vis crc-p))
-                  (tramp-ir (xa-acr-x64-append-hw-leaves (xa-append-fast (xa-acr-c-gc-run-gate-x64 (reverse t3) nil nil nil nil) (cdr pswap)) rt-mod))
+                  (tramp-ir (xa-acr-x64-append-hw-leaves (xa-append-fast (xa-acr-c-gc-run-gate-x64 (xa-acr-x64-up-cleanup (reverse t3)) nil nil nil nil) (cdr pswap)) rt-mod))
                   (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
                   (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir t) nil))
                   (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) td1 nursery-bytes)))

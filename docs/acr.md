@@ -91,6 +91,9 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 - **`122976`:**
   - **Field:** `acr_wait_hint`
   - **Purpose:** The blocking wait an actor is entering, read by `rt_acr_otp_force_exit`: `(1 << 62) | (fd + 1)` for a reactor wait (`fd + 1 = 0` when the fd is outside the index), `(1 << 62) | (1 << 60)` for a shutdown-signal wait (which has no fd), `1 << 61` for a future wait, and `0` otherwise (cleared on every exit from a wait, parked or not). The waiter publishes the hint, passes a full barrier, and then checks its kill flag; the killer sets the flag, passes a full barrier, and then reads the hint, so one of the two always sees the other (reused as the pooled remset link when detached)
+- **`73992`, `74000`, `74008`** (Linux, Android and Apple; only in programs that use `unwind-protect` or `defer`, and in the shared runtime of `--xao-cache` and `alien-link`):
+  - **Fields:** running cleanups, forced-cleanup allowance, forced-cleanup deadline
+  - **Purpose:** How many `unwind-protect` cleanups run on this stack, `1` plus the polls that a killed actor has left for all its cleanups (`0` before the first of them), and the monotonic time at which they end. Both limits are set once per exit and cleared when the actor ends. Stock Windows threads use `74000` to `74023` for [their startup](air.md#appendix-b-thread-context-slots), never in the same program
 
 ### Context switching (x86-64 FSGSBASE and AArch64 `x28`)
 
@@ -221,7 +224,20 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 - **Distinct `ST_WAITING_IO` (state 5):**
   - Separates in-flight I/O parks from mailbox/exit wakes: reactor waiters (`+56`), dirty jobs (`+120`), and future waiters (`+16`) loop on release-published completion words while pinning the actor descriptor, and `rt_acr_park_wait_io` consumes `act.io_done` (`+216`) as a one-shot token.
   - A forced exit costs the same however many other actors are parked on I/O: the killer reads the target's wait hint (`TC + 122976`) and walks only the waiters parked on the same fd, in that fd's home shard, or nothing when the target is not in a reactor wait. Shutdown-signal waits (`acr-signal-wait`) share one chain of their own. The exception is an fd of 1,048,576 or above, which is not indexed: killing its waiter scans every shard. An actor blocked in `force`, `pmap`, or `pfold` wakes at once, unlinks its waiter node from the future's cell, and exits; the future itself keeps running. This exit does not unwind: an enclosing `xa-try` cannot catch it and pending `defer` cleanups do not run. A `'kill` noticed at a `recv` or a preemption check instead raises `actor exited by signal`, so an `xa-try` around that point can still run code before the next check ends the actor ([`t77_acr_kill_blocking_waits`](../tests/acr/lifecycle/t77_acr_kill_blocking_waits.aln)).
-  - Forced exits (`exit-actor` `'kill` or linked crash) let dirty file jobs finish, SIGKILL and reap direct children of in-flight subprocess jobs (`sys-exec`, `proc-*`), and cancel pending `epoll` waits (`nil`). Subprocesses remain in the caller's process group.
+  - **A killed actor finishes its cleanups, within one bound.** The error raised at a `recv` or a preemption check runs every enclosing `unwind-protect` and `defer` cleanup, and a kill that arrives during a cleanup waits for it. The first cleanup to see the kill starts the bound ([`rt_acr_cleanup_left`](../src/acr/xa_acr_runtime_sched.aln)):
+    - **Size:** 100 ms and 4,096 reductions, for all cleanups of the exit together. Neither is ever renewed.
+    - **Effect:** when either is used up, the actor ends at once. No further cleanup and no `xa-try` runs. So keep cleanups short, and put the most important one innermost.
+    - **Loops:** a killed actor has no time slice. Each of its preemption checks costs one reduction and reads the clock, and every 64th lets other actors run first. A single builtin is never interrupted, so one that takes longer than the bound ends late.
+    - **Files:** a file job may take what is left of the 100 ms. One that has not started by then never runs. One that is running finishes without the actor. Only if the kernel has no memory for the 12 KiB that such a job needs does the actor wait for the running call to return, however long that takes.
+    - **Pipes and FIFOs:** `fd-open`, `fd-openat`, `fd-write-append`, `sys-fd-read-bytes` and `sys-fd-write-bytes` wait for the other end without blocking their scheduler worker, also until the bound, whether called directly or through a function value. A function of the program that has one of these names is not affected. A FIFO opened for reading opens at once.
+    - **Subprocesses:** `sys-exec` and the `proc-*` calls end and reap their child, as in any forced exit, even when the call is still queued behind other jobs at the bound. That includes a queued `(proc-write h nil)`, which would only have closed the child's input. A `(proc-write h nil)` that has already started finishes as in any other actor: it closes the child's input and returns, and the child and its process slot still belong to whoever holds the handle, who must call `proc-wait` to reap the child and free the slot (`proc-kill-pgrp` can end a child from `proc-spawn-pgrp` first, but does not free its slot). If another actor is still using the same handle, the child is killed, but the killed actor does not wait for that actor: the last one to let go of the handle reaps the child. A child that the kernel takes long to end is reaped by the next `proc-spawn`, and keeps its process slot until then.
+    - **Sockets:** an operation that would block returns as cancelled.
+    - **Messages and futures:** `recv` ends its cleanup at once. `force`, `pmap` and `pfold` do so when they have to wait; `force` returns a result that is ready. The outer cleanups still run.
+    - **Other nodes:** a send that finds the connection busy waits until the bound at most.
+    - **Not covered:** printing to a terminal or pipe that nobody reads, a single write of more than 4,096 bytes with `sys-fd-write-bytes`, and a system call that was already blocking when the kill came. Each of them holds up its scheduler worker, as anywhere else.
+    - **`--acr-coop` is an exception:** without preemption checks, only the waits above meet the bound. A cleanup that loops or calls slow builtins runs to its end, like any other code in that mode.
+    - Linux, Android and Apple share these rules, whether the program is compiled whole, with `--xao-cache` or by `alien-link` ([`t81_acr_kill_cleanup`](../tests/acr/lifecycle/t81_acr_kill_cleanup.aln), [`t82_acr_kill_cleanup_bound`](../tests/acr/lifecycle/t82_acr_kill_cleanup_bound.aln)). For Windows, see [Native Windows x64](#6-native-windows-x64-x86-64-pc-windows-msvc).
+  - Outside a cleanup, forced exits (`exit-actor` `'kill` or linked crash) let dirty file jobs finish, SIGKILL and reap direct children of in-flight subprocess jobs (`sys-exec`, `proc-*`), and cancel pending `epoll` waits (`nil`). Subprocesses remain in the caller's process group.
 - **Crash isolation, links, and supervisors:** Uncaught errors, division by zero, OOM, and stack overflow unwind via `rt_acr_actor_catch`, reclaim heap memory, propagate links (`src/acr/xa_acr_links.aln`), and send zero-GC `(down pid normal|error)` notices. [`lib/acr_tls_mods/acr_supervisor.aln`](../lib/acr_tls_mods/acr_supervisor.aln) provides `one-for-one`, `one-for-all`, and `rest-for-one` supervisors with sliding restart windows.
 - **Linear packed-vector moves (`t44_acr_linear_send`):**
   - Sending a unique `!i64-vec` or `!f64-vec` (`>= 64 KiB`) to a local PID lowers to `rt_acr_send_move`: on x86-64, `rt_acr_mv_detach` remaps whole 4 KiB data pages via `mremap(MREMAP_MAYMOVE | MREMAP_DONTUNMAP)` (old-gen moves freely; reused nursery/ring regions draw on a 4,096-move `acr_mv_pin_budget`), shrinking the sender's vector to empty.
@@ -296,7 +312,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 
 - **`--acr` *(or `--runtime=acr`)*:** Compile and link using the ACR M:N green-actor runtime (`--runtime=stock` is the default).
 - **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..256`); not embedded in the output binary.
-- **`--acr-coop`:** Omit preemption polls for fairness ablations. Requires `--acr` and cannot be combined with `-O2`.
+- **`--acr-coop`:** Omit preemption polls for fairness ablations. Requires `--acr` and cannot be combined with `-O2`. The cleanups of a killed actor are then bounded only [where they wait](#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).
 - **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps [`lib/acr_tls_mods/acr_qos.aln`](../lib/acr_tls_mods/acr_qos.aln) enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable automatic stock delegation for eligible actor-free x86-64 `--file` builds.
 - **`--target <x86-64-linux|aarch64-linux|x86-64-pc-windows-msvc|...>`:** Select x86-64 Linux (default), AArch64 Linux, Windows x64 COFF (`win64` / `x86-64-pc-windows-msvc`), or Apple / Android ACR object targets.
@@ -306,7 +322,7 @@ ACR parks green actors waiting on supported kernel operations without blocking s
 - Linux `--acr` ELF builds honor `--caps <mask>`, `--check-contracts`, and `-g` (with `--debug-prefix-map`) via `xa-acr-compile-elf-opts` / `xa-acr-compile-a64-elf-opts` (builds without those flags stay byte-identical).
 - `--caps` is checked statically before codegen (`--caps actors` rejects `!io`/`!fs`/`!net`/`!exec`; `--caps none` rejects `!actors`; `--caps actors,io` adds `!io`).
 - Under `--check-contracts`, contract violations inside a green actor are catchable with `xa-try` and otherwise crash only that actor (`(down pid error)`). `-g` appends DWARF 4 info (`gdb` backtraces end at `rt_acr_ctx_trampoline`; see [DEBUG-INFO.md](debug-info.md#10-scope-limits--next-steps), [`tests/acr/codegen/t64_acr_dwarf_caps.aln`](../tests/acr/codegen/t64_acr_dwarf_caps.aln)).
-- `--acr` fails closed on `--trace`, `--profile`/`--profile-json`, `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao`, `--eval-fast`, daemon modes, `-O2 --acr-coop`, and non-`all` `--caps`/`--check-contracts`/`-g` on `--acr --lib`, Windows x64, Apple, and Android objects.
+- `--acr` fails closed on `--trace`, `--profile`/`--profile-json`, `--jit-aln`, `--sandbox`/`--safe-jit`, `--fast`, `--xao-cache`/`--auto-xao` outside x86-64 Linux, `--eval-fast`, daemon modes, `-O2 --acr-coop`, and non-`all` `--caps`/`--check-contracts`/`-g` on `--acr --lib`, Windows x64, Apple, and Android objects.
 
 If QEMU is installed outside `/usr/local/bin`, pass its path to the test runner and ensure `build/alien` can find it on `PATH`:
 
@@ -316,7 +332,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/acr/xa_acr_runtime_sched.aln#L1041). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/acr/xa_acr_runtime_sched.aln#L1065). The dirty pool reads its own setting when the pool starts.
 
 - **`ALIEN_ACR_WORKERS`:**
   - **Range:** `1..256`

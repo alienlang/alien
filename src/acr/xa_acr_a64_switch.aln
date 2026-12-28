@@ -130,6 +130,27 @@
     (xa-acr-a64-clear-pairs 0 16)
     (cons '(lbl "rt_acr_clear_desc"))))
 
+;; AArch64 xa-acr-x64-up-leave: TC+73992 is 264 past TC + (18 << 12). Keeps x0.
+(def- xa-acr-a64-up-leave () '((add-i12 17 28 18) (ldr-x 16 17 264) (sub-i 16 16 1) (str-x 16 17 264)))
+
+;; AArch64 xa-acr-x64-up-cleanup: count the cleanups of rt_b_unwind_protect on both ways out of each call.
+(def xa-acr-a64-up-cleanup (ir)
+  (xa-acr-up-splice ir '(lbl "rt_b_unwind_protect")
+    (list
+      '((lbl ".La_up_run_cln"))
+      ;; The single closure is in x0 and its slot is nil. An actor (TC+122888) joins the drain for one call.
+      '((stur-x 16 29 -56) (add-i12 17 28 30) (ldr-x 16 17 8) (cbnz 16 ".Lacr_up_one"))
+      '((lbl ".La_up_drain"))
+      '((bcond "eq" ".La_up_finish") (lbl ".Lacr_up_one"))
+      '((lbl ".La_up_dlp") (add-i12 17 28 18) (ldr-x 16 17 264) (add-i 16 16 1) (str-x 16 17 264))
+      (cons '(bl "rt_call_clo") (xa-acr-a64-up-leave))
+      '((ldur-x 0 29 -56) (cmp-i 0 7) (bcond "eq" ".Lacr_up_ddone"))
+      '((bcond "ne" ".La_up_dlp") (lbl ".Lacr_up_ddone"))
+      '((lbl ".La_up_cln_err"))
+      (cons '(stur-x 0 29 -48) (xa-acr-a64-up-leave))
+      ;; Closes the list: every anchor above was found before the common exit, so inside this routine.
+      '((lbl ".La_up_finish")))))
+
 ;; Combine switch, polling, descriptor lifetime, and memory syscall stubs for the native backend.
 (def xa-acr-a64-switch-runtime-ir ()
   (xa-append-fast (xa-acr-a64-switch-ir)

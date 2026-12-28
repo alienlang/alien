@@ -1898,7 +1898,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
   - Windows x64 (`x86-64-pc-windows-msvc` / `win64`) requires `--out-obj` or `--link-exe` (`-O1`/`-O2`, COFF with Windows Fibers, Winsock2 `WSAEventSelect` + thread-pool wait, `/cetcompat`, and `synchronization.lib`). The [Windows guide](windows.md) lists the accepted flags and the calls that fail to compile; the [ACR Reference](acr.md#6-native-windows-x64-x86-64-pc-windows-msvc) covers the runtime.
 - **`--runtime <stock\|acr>`, `--runtime=<stock\|acr>`:** Explicitly select the default OS-thread runtime (`stock`) or the opt-in M:N green-actor runtime (`acr`).
 - **`--acr-workers <N>`, `--acr-workers=<N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..256`). For a standalone binary, set that environment variable at launch; the flag is not embedded in the binary.
-- **`--acr-coop`:** Omit preemption polls for ACR fairness ablations. Requires `--acr` and cannot be combined with `-O2`.
+- **`--acr-coop`:** Omit preemption polls for ACR fairness ablations. Requires `--acr` and cannot be combined with `-O2`. Loops in the cleanups of a killed actor are [not bounded](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance) in this mode.
 - **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps [`lib/acr_tls_mods/acr_qos.aln`](../lib/acr_tls_mods/acr_qos.aln) enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable [stock delegation](acr.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files under `--acr`.
 - **`--bin`, `--out-elf <path>`:** Output ELF64 path (or a clang-linked Mach-O on a macOS host; default: temp file cleaned up after run).

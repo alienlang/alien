@@ -900,8 +900,8 @@
               (opt-sigs (nth 2 vv))
               (opt-lbls (nth 3 vv))
               (data-norm0 (nth 5 vv))
-              (user-lfuncs (xa-air-mod-funcs lmod1))
-              (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+              (cio (xa-acr-cleanup-io-fns (xa-air-mod-funcs lmod1) (xa-air-mod-funcs lmod1) nil))
+              (user-lfuncs (car cio)) (u-refs0 (cdr cio))
               (has-st-put (xa-acr-refs-has-p "rt_b_recv_stash_put" u-refs0))
               (has-st-take (xa-acr-refs-has-p "rt_b_recv_stash_take" u-refs0))
               (opt-user-refs0 (xa-acr-add-stash-opt-refs u-refs0 (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0))))
@@ -990,7 +990,7 @@
                   (dd-p (xa-acr-a64-dd-p rt-mod bclo-refs-f))
                   (jit-stubs (xa-be-a64-unused-jit-cli-stubs rt-mod))
                   (up-p (xa-air-rt-in-list-p "rt_b_unwind_protect" u-refs))
-                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-be-a64-trampoline-ir-acr cli-main-p dd-p up-p otel-p) t nil nil nil) jit-stubs))
+                  (pfx-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-acr-a64-up-cleanup (xa-be-a64-trampoline-ir-acr cli-main-p dd-p up-p otel-p)) t nil nil nil) jit-stubs))
                   (pfx-chunk (xa-be-a64-stream-finish-chunk
                                (xa-be-a64-stream-add-fn-ir pfx-ir 0 (xa-be-a64-stream-new 0 nil))))
                   (init-chunk (xa-be-a64-stream-finish-chunk
@@ -1198,8 +1198,8 @@
                   (opt-sigs (nth 2 vv))
                   (opt-lbls (nth 3 vv))
                   (data-norm0 (nth 5 vv))
-                  (user-lfuncs (xa-air-mod-funcs lmod1))
-                  (u-refs0 (xa-air-rt-shake-scan-mod-fns user-lfuncs nil))
+                  (cio (xa-acr-cleanup-io-fns (xa-air-mod-funcs lmod1) (xa-air-mod-funcs lmod1) nil))
+                  (user-lfuncs (car cio)) (u-refs0 (cdr cio))
                   ;; Libraries route alien_lib_shutdown through the ACR thread gate (rt_acr_lib_shutdown).
                   (opt-user-refs (xa-acr-lib-user-refs lib-p1 (xa-acr-add-core-opt-roots preempt-p (if (null bclo-refs1) u-refs0 (xa-rev-prepend bclo-refs1 u-refs0)))))
                   (asm-opt-refs (xa-acr-scan-a64-asm-refs a64-asm-ir nil))
@@ -1208,7 +1208,7 @@
                   (data-norm (nth 1 shaken))
                   (merged-sigs (xa-acr-merge-map opt-sigs (nth 2 stock-raw)))
                   (merged-lbls (xa-acr-lib-lbls lib-p1 (xa-acr-merge-map opt-lbls (nth 3 stock-raw))))
-                  (lv-pr (xa-acr-a64-lower-and-verify-opt man opt-data opt-rforms merged-sigs td1))
+                  (lv-pr (xa-acr-a64-lower-and-verify-opt man opt-data opt-rforms merged-sigs (xa-acr-cleanup-target td1 opt-user-refs)))
                   (opt-fns (car lv-pr))
                   (opt-lmod (cdr lv-pr))
                   (cmod0p (xa-air-preintern-data-loop (xa-air-mod-data lmod1) cmod0b))
@@ -1262,7 +1262,7 @@
                   ;; Apple and Android objects that start threads also carry the machine-level pthread start trampoline
                   ;; (pswap); both drop the raw clone trampoline (its msr TPIDR_EL0 would clobber Bionic's TLS).
                   (up-p (xa-air-rt-in-list-p "rt_b_unwind_protect" u-refs))
-                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-obj-a64-rt-tramps-otel pthread-p (or lib-p1 has-ffi) up-p otel-p) nil nil nil nil) (cdr pswap)))
+                  (tramp-ir (xa-append-fast (xa-acr-a64-gc-run-gate (xa-acr-a64-up-cleanup (xa-obj-a64-rt-tramps-otel pthread-p (or lib-p1 has-ffi) up-p otel-p)) nil nil nil nil) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-use-err-h htake-p (xa-obj-a64-emit-tramps-indexed exps pfx td1 fn-lbl-map lib-p1 nil (xa-be-a64-use-lse-p cmod0b) nil)))
                   (cb-ir (xa-obj-a64-cb-ir cbs lib-p1 td1 fn-lbl-map (xa-be-a64-use-lse-p cmod0b) nil exp-ir htake-p))

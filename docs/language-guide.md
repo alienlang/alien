@@ -403,6 +403,10 @@ pub fn summary(m: map) {
     whose `(defer ...)` was reached and running all remaining cleanups even if an earlier cleanup traps.
     Defining a function or macro (`def`, `def-`, `defun`, `defun-local`, `defmacro`) named `defer` or
     `unwind-protect` is rejected at compile time (local variable bindings named `defer` remain valid).
+  - Under `--acr`, a killed actor also runs its cleanups, all of them within one bound of 100 ms and 4,096
+    reductions. `recv` ends a cleanup of such an actor, and so do `force`, `pmap` and `pfold` when they have to wait.
+    Under `--acr-coop`, only waits meet the bound, not loops. An actor killed while it is blocked in `force`, `pmap`
+    or `pfold` outside a cleanup exits without running any. See [forced exits](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).
   - Requires only `caps(protected) U caps(cleanup...)` (no `!try` capability required; pure and `!ffi`
     `--lib` functions work under `--caps=none` or `--caps=ffi`). Bare `return-val` escaping a cleanup clause
     (including from evaluated optional record-pattern defaults) is rejected at compile time, and a runtime

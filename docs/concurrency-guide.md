@@ -844,7 +844,7 @@ See the [subprocess and stdin fixture](../tests/acr/dirty_io/t18_acr_proc_readli
 
 - **`--acr` *(or `--runtime=acr`)*:** Compile and link with the opt-in ACR M:N green-actor runtime (default is `--runtime=stock`).
 - **`--acr-workers <N>`:** Set `ALIEN_ACR_WORKERS` for the driver-launched run (`1..256`); not embedded in the output binary.
-- **`--acr-coop`:** Disable preemptive reduction polls (for fairness ablations). Requires `--acr` and cannot be combined with `-O2`.
+- **`--acr-coop`:** Disable preemptive reduction polls (for fairness ablations). Requires `--acr` and cannot be combined with `-O2`. Loops in the cleanups of a killed actor are [not bounded](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance) in this mode.
 - **`--acr-rt-qos`:** Opt-in soft-real-time QoS build: stamps [`lib/acr_tls_mods/acr_qos.aln`](../lib/acr_tls_mods/acr_qos.aln) enabled (requires `--acr`; runtime alternative is `ALIEN_ACR_RT_QOS=1`).
 - **`--no-actor-fastpath`:** Disable the [stock fast path](acr.md#1-zero-stock-cost--repository-layout) for eligible actor-free x86-64 files.
 - **`--target <x86-64-linux\|aarch64-linux>`:** Target architecture (`x86-64-linux` default; full AArch64 E2E supported under `--acr`).

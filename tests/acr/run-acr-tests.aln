@@ -295,7 +295,9 @@
                  (append (list (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "0")) base-env))
                 ((and (or (equal name "t73_acr_scale_500k_256w")
                           (equal name "t74_acr_uring_rtt_slab_hyst")
-                          (equal name "t77_acr_kill_blocking_waits"))
+                          (equal name "t77_acr_kill_blocking_waits")
+                          (equal name "t81_acr_kill_cleanup")
+                          (equal name "t82_acr_kill_cleanup_bound"))
                       (equal tier "O2 uring"))
                  (cons (cons "ALIEN_ACR_IO_URING" "1") base-env))
                 ((and (equal name "t74_acr_uring_rtt_slab_hyst") (equal tier "O2 uring retire"))
@@ -314,6 +316,13 @@
                  (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "0") base-env))
                 ((equal tier "O2 old-pool=3M")
                  (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "3145728") base-env))
+                ((equal tier "O2 budget=1")
+                 (cons (cons "ALIEN_ACR_BUDGET" "1") base-env))
+                ((equal tier "O2 budget=8000")
+                 (cons (cons "ALIEN_ACR_BUDGET" "8000") base-env))
+                ;; 2,500 nested cleanups need more than the default 256 KiB stack.
+                ((equal tier "O2 nested=2500")
+                 (append (list (cons "ALIEN_ACR_STACK_KB" "4096") (cons "T82_DEPTH" "2500")) base-env))
                 ((equal tier "O2 tc-cache=0")
                  (cons (cons "ALIEN_ACR_TC_CACHE" "0") base-env))
                 (t base-env)))
@@ -430,6 +439,13 @@
     ((equal name "t79_acr_glane_page_oom") (list (cons "O2" 8)))
     ;; t81: thieves emptying the inbox of a worker that has actors in its overflow list; 8 workers steal more.
     ((equal name "t81_acr_ovf_inbox_steal_stress") (list (cons "O2 GC64K" 4) (cons "O2" 8)))
+    ;; t81: a killed actor's cleanups, also when every reduction is a slow poll and when no parked context is kept.
+    ((equal name "t81_acr_kill_cleanup")
+     (list (cons "O2 GC64K" 4) (cons "O2 budget=1" 4) (cons "O2 tc-cache=0" 4) (cons "O2 uring" 8)))
+    ;; t82: the one bound of a killed actor's cleanups, also with a long slice, a long chain and no parked context.
+    ((equal name "t82_acr_kill_cleanup_bound")
+     (list (cons "O2 budget=8000" 1) (cons "O2 budget=1" 4) (cons "O2 nested=2500" 1) (cons "O2 tc-cache=0" 4)
+           (cons "O2 uring" 8)))
     ((equal name "t80_acr_slab_cold_outage")
      (list (cons "O2 GC64K" 4) (cons "O2" 8)))
     (t nil)))
@@ -489,6 +505,47 @@
     (record-skip tly (cat name ": build/alien CLI not found"))
     (run-lib-tier (run-lib-tier tly acr-comp alien-cli work-dir name "O1" strict-p nil verbose)
                   acr-comp alien-cli work-dir name "O2" strict-p (extra-o2-cells name) verbose)))
+
+;; Run bin's W=1 and W=4 cells after a cached build, or record why the build failed.
+(def- run-cached-build ((tly Tally) (name str) (tier str) (bin str) (r (tuple i64 str str)) (verbose bool))
+  -> Tally (!io !fs-ro !exec)
+  (if (and (fx= (at r 0) 0) (sh/exec-p bin))
+    (run-cells tly name bin (list (cons tier 1) (cons tier 4)) nil verbose)
+    (record-fail tly (cat "compile " name " [" tier "]") (cat "rc=" (str (at r 0)) " " (short-diag (at r 1) (at r 2))))))
+
+;; The two builds that link the shared ACR runtime object instead of a shaken one, for each kill-cleanup fixture:
+;; alien --xao-cache and alien-link --acr. mods are the modules that a manifest lists before the fixture.
+(def- run-stage-cached-cleanup ((tly Tally) (acr-comp str) (alien-cli (? str)) (link-cli (? str)) (work-dir str)
+                                (names StrList) (verbose bool)) -> Tally (!io !fs !exec)
+  (cond
+    ((null names) tly)
+    ((or (null alien-cli) (null link-cli))
+     (record-skip tly "cached ACR runtime, kill cleanups: build/alien or build/alien-link not found"))
+    (t
+     (let* ((name (car names)) (src (fixture-src tly name)) (cache (sh/path-join work-dir "xao-cleanup"))
+            (bx (sh/path-join work-dir (cat name "_xao"))) (bl (sh/path-join work-dir (cat name "_link")))
+            (man (sh/path-join work-dir (cat name ".manifest")))
+            (mods (cond ((equal name "t81_acr_kill_cleanup") (list "lib/acr_mods/acr_net.aln"))
+                        ((equal name "t83_acr_kill_cleanup_shadow") nil)
+                        (t (list "tests/acr/acr_pure_helpers.aln" "tests/acr/acr_test_helpers.aln"))))
+            (_m (sh/exec-timeout 10 nil (list "/usr/bin/mkdir" "-p" "-m" "700" cache) ""))
+            (_w (write-file man (abs-lines (append mods (list "lib/acr_tls_mods/acr_supervisor.aln" src)) (sys-getcwd) "")))
+            (rx (sh/exec-timeout 180 nil
+                  (append (list alien-cli "--acr" "-O2" "--strict-types" "--xao-cache" cache "--compiler" acr-comp)
+                          (append (fixture-lib-dirs) (list "--file" src "--bin" bx))) ""))
+            (t1 (run-cached-build tly name "O2 xao-cache" bx rx verbose))
+            (rl (sh/exec-timeout 180 nil
+                  (list link-cli "--manifest" man "--out-elf" bl "--compiler" acr-comp "--cache-dir" cache
+                        "--strict-types" "--acr") ""))
+            (t2 (run-cached-build t1 name "O1 alien-link" bl rl verbose)))
+       (run-stage-cached-cleanup t2 acr-comp alien-cli link-cli work-dir (cdr names) verbose)))))
+
+;; paths as absolute lines, prefixed with dir unless they are absolute already.
+(def- abs-lines ((paths StrList) (dir str) (acc str)) -> str
+  (if (null paths)
+    acc
+    (abs-lines (cdr paths) dir
+      (cat acc (if (s/starts-with (car paths) "/") (car paths) (cat dir "/" (car paths))) "\n"))))
 
 ;; Run one compiled rt-qos fixture binary under an explicit worker count and environment override list.
 (def- run-rt-qos-cell ((tly Tally) (tag str) (bin str) (workers i64) (extra-env (list any)) (verbose bool)) -> Tally (!io !fs-ro !exec)
@@ -998,8 +1055,8 @@
 
 ;; The checks outside the fixture matrix, in schedule order; run-step runs each by its name.
 (def- step-names () -> StrList
-  (list "cli" "selftests" "cfg-http-tls" "jtbl-android" "model" "hook-negatives" "cli-fail-closed" "dwarf-caps"
-        "tree-shake" "node-wire" "preempt-verify" "raft-sim" "pool-coord" "bench-cleanup" "unit-pool"))
+  (list "cli" "selftests" "cfg-http-tls" "jtbl-android" "model" "hook-negatives" "cli-fail-closed" "cached-cleanup"
+        "dwarf-caps" "tree-shake" "node-wire" "preempt-verify" "raft-sim" "pool-coord" "bench-cleanup" "unit-pool"))
 
 ;; Run one check of step-names. Any other name is a failure, so that a misspelled unit cannot pass without a check.
 (def- run-step ((tly Tally) (su Suite) (step str)) -> Tally (!io !fs !fs-ro !exec !actors !try)
@@ -1017,6 +1074,9 @@
       ((equal step "model") (run-stage-model tly runner comp cli (get opts "skip-model")))
       ((equal step "hook-negatives") (run-stage-hook-negatives tly comp work-dir (hook-negative-cases)))
       ((equal step "cli-fail-closed") (run-stage-cli-fail-closed tly comp cli work-dir))
+      ((equal step "cached-cleanup")
+       (run-stage-cached-cleanup tly comp cli (resolve-tool nil "alien-link") work-dir
+         (list "t81_acr_kill_cleanup" "t82_acr_kill_cleanup_bound" "t83_acr_kill_cleanup_shadow") verbose))
       ((equal step "dwarf-caps") (run-stage-dwarf-caps tly runner comp cli))
       ((equal step "tree-shake") (run-stage-tree-shake tly runner comp cli))
       ((equal step "node-wire") (run-stage-node-wire tly comp comp cli work-dir))

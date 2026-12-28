@@ -570,6 +570,16 @@
             ;; t79 accepted fan-in lane words outlive a mailbox page outage.
             (lib-step "t79_acr_glane_page_oom" "4" 180 o2 nil " O2 W=4" skip)
             (lib-step "t80_acr_slab_cold_outage" "4" 240 st2 nil " O2 W=4" skip)
+            ;; t81 a killed actor finishes its unwind-protect cleanups, within a bound.
+            (lib-step "t81_acr_kill_cleanup" "4" 180 (list "--strict-types") nil " W=4" skip)
+            (lib-step "t81_acr_kill_cleanup" "4" 180 st2 nil " O2 W=4" quiet)
+            (lib-step "t81_acr_kill_cleanup" "1" 180 (list "--strict-types" "-O2" "--gc-size" "65536") nil
+              " O2 W=1 GC64K" quiet)
+            ;; t82 all waits and loops of a killed actor's cleanups share one bound.
+            (lib-step "t82_acr_kill_cleanup_bound" "1" 240 st2 nil " O2 W=1" skip)
+            (lib-step "t82_acr_kill_cleanup_bound" "4" 240 (list "--strict-types") nil " W=4" quiet)
+            ;; t83 functions of the program that share the names of descriptor builtins stay its own.
+            (lib-step "t83_acr_kill_cleanup_shadow" "1" 60 st2 nil " O2 W=1" skip)
             ;; Wave 14B O(1) chunked QUIC send queue and multi-MiB live QUIC and HTTP/3 streams.
             (lib-step "t_w14b_quic_tx_chunked" "4" 240 st2 nil " W=4" skip)
             (lib-step "t_w14b_quic_tx_chunked" "1" 240 st2 nil " W=1" quiet)))))

@@ -481,6 +481,13 @@ w act 1)))"))
                      (progn
                        (@s cur 128 -1) (call-void "rt_acr_runq_push_locked" w cur)
                        (set! pushed_timer 1)))))
+               ;; The deadline of rt_acr_cleanup_park. An ordinary I/O wait leaves +128 at 0.
+               (impl (acr-cleanup
+                       (if (and (== (@l cur 16) 5) (== (@l cur 128) dl))
+                         (progn
+                           (@s cur 16 0) (@s cur 128 -1) (call-void "rt_acr_runq_push_locked" w cur)
+                           (set! pushed_timer 1))))
+                 (portable (progn)))
                (call-void "rt_acr_desc_release" cur) (set! fired (+ fired 1))))
            (if (and (!= th 0) (!= (@l th 0) 0)) (set! min_dl (@l th 16))))))
      (let ((unlocked i64 0))
@@ -736,6 +743,8 @@ w act 1)))"))
           (if (!= prev_w 0) (call-void "rt_acr_mlane_sync_worker" (@l prev_w 48)))
           (@s (+ atc 122896) 0 w))))
     (@s (+ atc 122880) 0 slice)
+    ;; A killed actor gets no ordinary slice, neither in its body nor in a cleanup.
+    (impl (acr-cleanup (if (== (@la act 192) 2) (@s (+ atc 122880) 0 0))) (portable (progn)))
     (@s (+ atc 122912) 0 0) (@s (+ atc 122928) 0 0)
     (@s w 88 act)
     ,(xa-acr-cl-last-look-form 'w)
@@ -779,7 +788,22 @@ w act 1)))"))
                   (progn (@s act 16 5) (@s act 120 (+ (@l act 120) 1)) (@s act 128 0))) (if (!= wake_p 0)
                   (progn (call-void "rt_spin_unlock" w) (call-void "rt_acr_wake_sleeping_peer" w))
                   (set! w_locked 1)))
-              (sys-void exit_group 125))))))))
+              (impl (acr-cleanup (if (!= yk 7) (sys-void exit_group 125)) ,(xa-acr-rt-sched-worker-park-cleanup))
+                (portable (sys-void exit_group 125))))))))))
+
+;; Build the YIELD_PARK_CLEANUP commit (7, rt_acr_cleanup_park): state 5 with a timer. rt_acr_wake_from_io, which
+;; removes the timer, or the timer itself ends the wait, and both hold w.lock. Without memory for a timer it runs on.
+(def- xa-acr-rt-sched-worker-park-cleanup ()
+  '(progn
+     (call-void "rt_spin_lock" w)
+     (if (!= (@l act 144) 0) (call-void "rt_acr_timer_remove_locked" w act))
+     (@s act 16 5) (@s act 120 (+ (@l act 120) 1))
+     (let ((ready i64 (if (!= (@la act 216) 0) 1 0)))
+       (if (== ready 0)
+         (if (== (call "rt_acr_park_timer_locked" w act (@l (+ atc 122936) 0)) 0) (set! ready 1)))
+       (if (!= ready 0)
+         (progn (@s act 16 0) (@s act 128 0) (call-void "rt_acr_runq_push_locked" w act))))
+     (set! w_locked 1)))
 
 ;; Build the adaptive post-run spin of an idle worker (delegated to xa-acr-links-worker-spin).
 (def- xa-acr-rt-sched-worker-spin () (xa-acr-links-worker-spin))
@@ -920,8 +944,8 @@ w act 1)))"))
 \"rt_spin_lock\"mlk)(@sr act 216 1)($x9(widx(@la act 8))(if(< widx 0)(progn(call-void\"rt_spin_unlock\"mlk
 )(sys-void futex(+ act 216)129 1 0 0 0)(ret))($x9(warr(@gla\"acr_workers_ptr\")w 0 need_wake 0 wake_peer 0
 )(while(== 1 1)(set! w(+ warr(shl widx 8)))(call-void\"rt_spin_lock\"w)($x9(widx2(@la act 8))(if(== widx2
-widx)(progn($x11(==(@l act 16)5)(@s act 16 0)(@s act 128 0)(call-void\"rt_acr_runq_push_locked\"w act)(
-$x10 wake_peer 1 need_wake(call\"rt_acr_claim_worker_wake_ex\"w))($x15(and(!= need_wake 0)(==(@l w 8)(@l w
+widx)(progn($x11(==(@l act 16)5)(impl(acr-cleanup($x12(@l act 144)(call-void\"rt_acr_timer_remove_locked\"w act)))(
+portable(progn)))(@s act 16 0)(@s act 128 0)(call-void\"rt_acr_runq_push_locked\"w act)($x10 wake_peer 1 need_wake(call\"rt_acr_claim_worker_wake_ex\"w))($x15(and(!= need_wake 0)(==(@l w 8)(@l w
 16)))wake_peer 0))(call-void\"rt_spin_unlock\"w)(break))(progn(call-void\"rt_spin_unlock\"w)(set! widx
 widx2)(if(< widx 0)(break))))))(call-void\"rt_spin_unlock\"mlk)(if(!= need_wake 0)(call-void
 \"rt_acr_signal_worker\"w need_wake))(if(!= wake_peer 0)(call-void\"rt_acr_wake_sleeping_peer\"w)))))))"))
@@ -1201,7 +1225,8 @@ nil)))))))(routine\"rt_acr_actor_entry\"()->()(attrs noguard noreturn)(call-void
 (def- xa-acr-rt-sched-actor-exit ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_actor_finish\"((err_in i64))->()(attrs noguard noreturn)($x8(tc1(tc-load base)act(@l(+
-tc1 122888)0))($x9(is_err(if(and(== err_in 0)(!=(@la act 192)2))0 1)pbatch(@l act 232))(impl(otel(if(and(==(or(or(@l(+ tc1 77344)0)(@l(+ tc1 77352)0))(or(@l(+ tc1 77360)0)(@l(+ tc1 77368)0)))0
+tc1 122888)0))($x9(is_err(if(and(== err_in 0)(!=(@la act 192)2))0 1)pbatch(@l act 232))(impl(acr-cleanup(if(!= is_err 0)(progn(@s(+ tc1
+73992)0 0)(@s(+ tc1 74000)0 0)(@s(+ tc1 74008)0 0))))(portable(progn)))(impl(otel(if(and(==(or(or(@l(+ tc1 77344)0)(@l(+ tc1 77352)0))(or(@l(+ tc1 77360)0)(@l(+ tc1 77368)0)))0
 )(==(and(@la(sym-addr\"rt_otel_bss\")256)1)0))(let((tp_o ptr(i64->ptr tc1)))(if(!=(or(or(load i64 tp_o
 77312)(load i64 tp_o 77320))(or(load i64 tp_o 77328)(load i64 tp_o 77336)))0)(progn(store i64 tp_o 77312 0
 )(store i64 tp_o 77320 0)(store i64 tp_o 77328 0)(store i64 tp_o 77336 0))))(call-void\"rt_otel_acr_finish\"
@@ -1231,9 +1256,62 @@ $x15(and(== is_err 0)(==(@la act 192)2))is_err 1)(@s(+ tc1 122928)0(if(== is_err
 122896)0)sched_rsp(@l w1 40)sched_tc(@l w1 48))(call-void\"rt_acr_ctx_switch\"(+ act 24)sched_rsp sched_tc
 ))(sys-void exit_group 124)(ret))))(routine\"rt_acr_poll_slow\"()->()(attrs noguard)($x8(tc(tc-load base)
 act(@l(+ tc 122888)0))($x11(== act 0)(@s(+ tc 122880)0 1125899906842624)(ret))($x11(>(@l(+ tc 122904)0)0)(
-@s(+ tc 122912)0 1)(ret))($x11(==(@la act 192)2)(call-void\"rt_fatal_str\"(data\"acr_d_msg_killed\"))(ret)
-)($x8(w(@l(+ tc 122896)0)sched_rsp(@l w 40)sched_tc(@l w 48))(@s(+ tc 122912)0 0)(@s(+ tc 122928)0 1)(
-call-void\"rt_acr_ctx_switch\"(+ act 24)sched_rsp sched_tc)(call-void\"rt_acr_finish_handoff\")(ret))))"))
+@s(+ tc 122912)0 1)(ret))($x11(==(@la act 192)2)(impl(acr-cleanup($x9(g(call
+\"rt_acr_cleanup_grant\"))(if(== g 1)(ret))($x13 g(progn(call-void\"rt_fatal_str\"(data\"acr_d_msg_killed\"))(ret
+)))))(portable(call-void\"rt_fatal_str\"(data\"acr_d_msg_killed\"))(ret))))($x8(w(@l(+ tc 122896)0)sched_rsp(@l w
+40)sched_tc(@l w 48))(@s(+ tc 122912)0 0)(@s(+ tc 122928)0 1)(call-void\"rt_acr_ctx_switch\"(+ act 24)sched_rsp
+sched_tc)(call-void\"rt_acr_finish_handoff\")(impl(acr-cleanup(call\"rt_acr_cleanup_check\"))(portable(progn)))(
+ret))))"))
+
+;;; Bound of the cleanups that a killed actor still runs. One rule, kept here: its first look at the kill inside a
+;;; cleanup fixes one deadline (TC+74008, 100 ms ahead) and one allowance of 4,096 polls (TC+74000 = 1 + polls left, 0
+;;; before that) for the whole exit. Neither is ever renewed, whatever cleanup runs next. The ordinary slice is dropped
+;;; to 0, so each poll takes the slow path, reads the clock and pays one. Whoever finds the bound spent ends the actor
+;;; there and then, without unwinding further. TC+73992 counts the cleanups on the stack (xa-acr-x64-up-cleanup).
+;; rt_acr_cleanup_left returns 0 unless this is a killed actor in a cleanup, else the deadline, or -1 once the bound is
+;; spent. rt_acr_cleanup_check ends the actor in that last case. rt_acr_cleanup_grant pays for one poll: 0 means raise
+;; the kill, 1 go on, and 2 (every 64 polls) go on after a turn of the scheduler, so that cleanups starve nobody.
+(def- xa-acr-rt-sched-cleanup-bound ()
+  '((routine "rt_acr_cleanup_left" () -> (i64)
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base)) (act i64 (@l (+ tc 122888) 0)))
+        (if (or (== act 0) (<= (@l (+ tc 73992) 0) 0)) (ret 0))
+        (if (!= (@la act 192) 2) (ret 0))
+        (@s (+ tc 122880) 0 0)
+        (let ((now i64 (call "rt_acr_now_ns")))
+          (if (== (@l (+ tc 74000) 0) 0)
+            (progn (@s (+ tc 74000) 0 4097) (@s (+ tc 74008) 0 (call "rt_acr_dl_after" now 100000000))))
+          (let ((dl i64 (@l (+ tc 74008) 0)))
+            (ret (if (or (< now 0) (or (>= now dl) (<= (@l (+ tc 74000) 0) 1))) -1 dl))))))
+    ;; With the sandbox mode cleared, rt_fatal_str calls the actor's own exit hook, past every handler on the stack.
+    (routine "rt_acr_cleanup_end" () -> ()
+      (attrs noguard)
+      (tc-store sandbox 0) (call-void "rt_fatal_str" (data "acr_d_msg_killed")) (ret))
+    (routine "rt_acr_cleanup_check" () -> (i64)
+      (attrs noguard)
+      (let ((dl i64 (call "rt_acr_cleanup_left"))) (if (< dl 0) (call-void "rt_acr_cleanup_end")) (ret dl)))
+    (routine "rt_acr_cleanup_grant" () -> (i64)
+      (attrs noguard)
+      (if (== (call "rt_acr_cleanup_check") 0) (ret 0))
+      (let* ((tc i64 (tc-load base)) (left i64 (- (@l (+ tc 74000) 0) 1)))
+        (@s (+ tc 74000) 0 left)
+        (ret (if (== (and left 63) 0) 2 1))))
+    ;; Park a killed actor until wake_ns, or until a completion that sets the word done_p (when nonzero) wakes it.
+    (routine "rt_acr_cleanup_park" ((wake_ns i64) (done_p i64)) -> ()
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base)) (act i64 (@l (+ tc 122888) 0)) (w i64 (@l (+ tc 122896) 0))
+             (sched_rsp i64 (@l w 40)) (sched_tc i64 (@l w 48)))
+        ;; Drop a stale wake token first: a later completion sets the word before the token.
+        (xchg i64 (i64->ptr act) 216 0)
+        (if (!= done_p 0) (if (== (@la done_p 0) 1) (ret)))
+        (@s (+ tc 122928) 0 7) (@s (+ tc 122936) 0 wake_ns)
+        (call-void "rt_acr_ctx_switch" (+ act 24) sched_rsp sched_tc) (call-void "rt_acr_finish_handoff")
+        (@s act 128 0) (ret)))
+    ;; Sleep for rel_ns, or until the deadline dl if that is earlier.
+    (routine "rt_acr_cleanup_nap" ((dl i64) (rel_ns i64)) -> ()
+      (attrs noguard)
+      (let ((wk i64 (call "rt_acr_dl_after" (call "rt_acr_now_ns") rel_ns)))
+        (call-void "rt_acr_cleanup_park" (if (< wk dl) wk dl) 0) (ret)))))
 
 ;; Emit Linux ELF64 vDSO auxv reader and symbol resolver.
 (def- xa-acr-rt-sched-vdso-elf ()
@@ -1566,6 +1644,7 @@ warr(shl pid 8))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
         ,@(xa-acr-rt-sched-startup)
         ,@(xa-acr-rt-sched-actor-catch)
         ,@(xa-acr-rt-sched-actor-start)
+        ,@(xa-acr-rt-sched-cleanup-bound)
         ,@(xa-acr-rt-sched-actor-exit)
         ,@(xa-acr-rt-sched-park-direct)
         ,@(xa-acr-rt-sched-dimg)

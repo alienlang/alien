@@ -5,7 +5,7 @@
 (module acr_test_helpers
   (import acr_pure_helpers :only (env-scan tok-at))
   (export first-int read-status-kb exec-file-p nul-str env-of private-exec-p find-qemu env-get env-get-direct minflt now-ms
-          ms-since spin-until check-ok self-exec-prefix windows-acr-p)
+          ms-since spin-until check-ok self-exec-prefix windows-acr-p open-writer)
 
   ;; Hook stub that only the Windows ACR runtime answers with t (see lib/acr_net.aln).
   (def- __acr_rt_dns_local_only () -> bool !io
@@ -103,6 +103,11 @@
   ;; Busy-wait without yielding until sys-time-ns reaches deadline-ns.
   (def spin-until ((deadline-ns i64)) -> bool !io
     (if (fx>= (sys-time-ns) deadline-ns) t (spin-until deadline-ns)))
+
+  ;; Open path for writing, which waits for a reader when path is a FIFO. A separately compiled unit without cleanups,
+  ;; as here, must still open it in a way that a killed cleanup of its caller can end.
+  (def open-writer ((path str)) -> i64 !fs
+    (fd-open path 1 0))
 
   ;; Count a failed check without aborting, printing `FAIL: label`, so every failure of a run is visible at once.
   (def check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
