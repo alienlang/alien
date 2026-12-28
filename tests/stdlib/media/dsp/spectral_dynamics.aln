@@ -1,12 +1,12 @@
 ;;; Mel and MFCC shapes, YIN pitch, oscillators, dynamics and loudness metering.
 
 (module dsp.spectral_dynamics
-  (export test-mel test-yin test-synth test-dynamics-metrics)
+  (export test-mel test-yin test-synth test-dynamics-metrics test-sine-cycle)
   (import result :as res)
   (import num.dsp :as dsp)
   (import num.dsp_core :as dc)
   (import media_stdlib_helpers :only (assert!))
-  (import dsp.fixtures :only (near? okv okf okm err? noise tone max-diff))
+  (import dsp.fixtures :only (near? okv okf okm err? noise tone max-diff digest))
 
   ;; ---------------------------------------------------------------------------
   ;; Spectral features and pitch
@@ -65,6 +65,12 @@
   ;; ---------------------------------------------------------------------------
   ;; Synthesis, dynamics and metering
   ;; ---------------------------------------------------------------------------
+
+  ;; Pins the IEEE-754 bits at all 4096 evenly spaced phases of a full sine cycle.
+  (def test-sine-cycle () -> bool
+    (let* ((cycle (okv (dsp/dsp-osc-sine 1.0 4096.0 4096 0.0) "sine cycle"))
+           (actual (digest (list cycle) (strbuf-new 32768))))
+      (assert! (equal actual "6c87099841e97d8b5376a9d8d64a23b7ca9f811de8c9047a31a4fa54723fdec3") (cat "sine cycle SHA-256=" actual))))
 
   ;; Oscillators and the ADSR envelope.
   (def test-synth () -> bool

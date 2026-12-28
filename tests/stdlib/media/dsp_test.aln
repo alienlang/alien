@@ -13,7 +13,7 @@
 (import dsp.iir :only (test-butter test-biquads test-sosfilt))
 (import dsp.par64_pins :only (par64-pin-sb-a par64-pin-sb-b par64-pin-sb-c par64-pin-sb-d par64-pin-sb-e))
 (import dsp.fir_resample :only (test-firwin test-convolution test-resample))
-(import dsp.spectral_dynamics :only (test-mel test-yin test-synth test-dynamics-metrics))
+(import dsp.spectral_dynamics :only (test-mel test-yin test-synth test-dynamics-metrics test-sine-cycle))
 (import dsp.parallel :only (test-dsp-par-scale test-fused-and-blocked))
 
 ;; Pure zero-capability entry point: every check, then DSP_SHA256 over the exact output bits.
@@ -30,6 +30,7 @@
          (_10 (test-dynamics-metrics))
          (_11 (test-dsp-par-scale))
          (_12 (test-fused-and-blocked))
+         (_13 (test-sine-cycle))
          (x (noise 6000 99))
          (s8 (oks (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) "d8"))
          (vs (list (dsp/dsp-sos-coefs s8)

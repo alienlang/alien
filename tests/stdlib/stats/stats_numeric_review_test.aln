@@ -955,6 +955,95 @@
        (rosen-scale-ok? 1.0e200 1.0e193 45 450)
        (optim-normal-and-reset-ok?)))
 
+;; Requires the finite half-step to be accepted in exactly one iteration.
+(def- half-step? ((r (res/Result o/Solution str))) -> bool
+  (match r
+    ((res/Err _) nil)
+    ((res/Ok sol)
+     (and (fx= (o/solution-iterations sol) 1)
+          (f64= (f64-vec-ref (o/solution-x sol) 0) 0.5)
+          (f64= (o/solution-value sol) 0.0)))))
+
+;; Report which solver, stage and invalid callback result broke the regression.
+(def- check-evaluation ((solver str) (stage str) (bad str) (ok bool)) -> bool
+  (if ok t (error (cat solver " " stage " " bad))))
+
+;; Both solvers reject the supplied invalid evaluation at an initial point of dim coordinates.
+(def- check-invalid-start ((dim i64) (invalid o/Evaluation) (bad str)) -> bool
+  (let ((x0 (f64-vec-make dim 0.0))
+        (objective (lambda ((_x f64-vec)) -> o/Evaluation invalid)))
+    (and (check-evaluation "L-BFGS" "initial evaluation" bad
+           (equal (o/lbfgs-minimize objective x0 4 1.0e-12 4)
+                  (res/Err "L-BFGS: invalid initial objective or gradient")))
+         (check-evaluation "conjugate gradient" "initial evaluation" bad
+           (equal (o/cg-minimize objective x0 1.0e-12 4)
+                  (res/Err "conjugate gradient: invalid initial objective or gradient"))))))
+
+;; Both solvers bisect past the invalid unit trial and accept the finite half-step.
+(def- check-invalid-first-trial ((dim i64) (invalid o/Evaluation) (bad str)) -> bool
+  (let ((x0 (f64-vec-make dim 0.0))
+        (objective (lambda ((x f64-vec)) -> o/Evaluation
+                     (let ((z (f64-vec-ref x 0)))
+                       (if (f64= z 1.0) invalid
+                         (let ((d (f64- z 0.5)))
+                           (o/make-evaluation (f64* d d) (f64-vec-set (f64-vec-make dim 0.0) 0 (f64* 2.0 d)))))))))
+    (and (check-evaluation "L-BFGS" "first trial" bad
+           (half-step? (o/lbfgs-minimize objective x0 4 1.0e-12 4)))
+         (check-evaluation "conjugate gradient" "first trial" bad
+           (half-step? (o/cg-minimize objective x0 1.0e-12 4))))))
+
+;; Exercise non-finite values and gradients at the initial point and the first trial.
+(def- nonfinite-eval-ok? ((bad f64) (name str)) -> bool
+  (let ((value (o/make-evaluation bad (f64-vec-make 1 0.0)))
+        (gradient (o/make-evaluation -1.0 (f64-vec-make 1 bad)))
+        (value-label (cat name " objective value"))
+        (gradient-label (cat name " gradient")))
+    (and (check-invalid-start 1 value value-label)
+         (check-invalid-start 1 gradient gradient-label)
+         (check-invalid-first-trial 1 value value-label)
+         (check-invalid-first-trial 1 gradient gradient-label))))
+
+;; Both solvers reject a zero gradient of len lanes for a point of dim coordinates at the start and the first trial.
+;; Without the length checks it would converge at the start, and its finite decrease would satisfy Armijo at the unit trial.
+(def- gradient-length-ok? ((dim i64) (len i64) (bad str)) -> bool
+  (let ((invalid (o/make-evaluation -1.0 (f64-vec-make len 0.0))))
+    (and (check-invalid-start dim invalid bad)
+         (check-invalid-first-trial dim invalid bad))))
+
+;; Covers gradients that are too long, empty, and nonempty but one lane short.
+(def- review-optim-gradient-length () -> bool
+  (and (gradient-length-ok? 1 2 "gradient length 2 for a one-dimensional point")
+       (gradient-length-ok? 1 0 "gradient length 0 for a one-dimensional point")
+       (gradient-length-ok? 2 1 "gradient length 1 for a two-dimensional point")))
+
+;; Checks every coordinate from i on directly, so a fault in the library's own finite-vector predicate cannot hide here.
+(def- coordinates-finite? ((x f64-vec) (i i64)) -> bool
+  (or (fx= i (f64-vec-len x))
+      (let ((c (f64-vec-ref x i)))
+        (and (f64= (f64- c c) 0.0) (coordinates-finite? x (fx+ i 1))))))
+
+;; CG's first unit step is finite, then its much larger orthogonal step overflows the last coordinate beside DBL_MAX.
+;; The line search must reject that point before invoking the callback.
+(def- overflowing-trial-ok? ((sign f64) (bad str)) -> bool
+  (let* ((x0 (f64-vec-from-list (list 0.0 (f64* sign 1.7976931348623157e308))))
+         (objective (lambda ((x f64-vec)) -> o/Evaluation
+                      (cond
+                        ((not (coordinates-finite? x 0)) (error (cat "conjugate gradient later trial evaluated " bad)))
+                        ((f64= (f64-vec-ref x 0) 0.0)
+                         (o/make-evaluation 1.0 (f64-vec-from-list (list -1.0e-170 0.0))))
+                        (t (o/make-evaluation 0.0 (f64-vec-from-list (list 0.0 (f64* sign -1.0e130)))))))))
+    (check-evaluation "conjugate gradient" "later trial" bad
+      (equal (o/cg-minimize objective x0 1.0e-180 4)
+             (res/Err "conjugate gradient: strong Wolfe line search failed")))))
+
+;; Exercises the objective value, gradient and trial-coordinate guards through the public solvers.
+(def- review-optim-nonfinite () -> bool
+  (and (nonfinite-eval-ok? (f64/ 0.0 0.0) "NaN")
+       (nonfinite-eval-ok? (f64/ 1.0 0.0) "+Inf")
+       (nonfinite-eval-ok? (f64/ -1.0 0.0) "-Inf")
+       (overflowing-trial-ok? 1.0 "+Inf coordinate")
+       (overflowing-trial-ok? -1.0 "-Inf coordinate")))
+
 ;; Checks single-row elimination beside zero-factor rows, including a final live constraint.
 (def- review-lp-alternating-zero () -> bool
   (let ((a (f64-vec-from-list (list 1.0 0.0 0.0  0.0 0.0 0.0  1.0 1.0 0.0  0.0 0.0 0.0  1.0 0.0 1.0)))
@@ -1015,4 +1104,6 @@
     ((not (review-beta-tiny-x-and-pins)) (error "beta tiny-x huge-b, mirror huge-a, and b>=256 threshold pins"))
     ((not (review-beta-gamma-binom-seals)) (error "beta huge-shape, binomial-cdf monotonicity, and small-a gamma-tail seals"))
     ((not (review-optim-diff-scales)) (error "L-BFGS/CG extreme-scale convergence"))
+    ((not (review-optim-gradient-length)) (error "L-BFGS/CG gradient length guards"))
+    ((not (review-optim-nonfinite)) (error "L-BFGS/CG non-finite initial evaluations and trials"))
     (t "ALL_TESTS_PASSED")))
