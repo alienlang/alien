@@ -1,0 +1,170 @@
+;;; Win64 vs Linux values of browser.render_math: packing, box sizes, clipping, blending and address checks.
+;;; Expected values come from exact integer formulas and published address ranges, not from the module.
+(import browser.render_math :as m)
+(import parity_rows :as w)
+
+;; CSS number and expression words.
+(def- packing () -> (list w/Row)
+  (list
+    (w/row "pn17-pack signed|overflow" (w/ints (list (m/pn17-pack 37 12345 t nil 612) (m/pn17-pack 999999999 99999 nil t 1022))) "19914791524 536870911872727038")
+    (w/row "pn17-pos" (w/ints (list (m/pn17-pos 19914791524) (m/pn17-pos 536870911872727038) (m/pn17-pos 2319822397439))) "612 1022 1023")
+    (w/row "pn17-ovf" (w/ints (list (m/pn17-ovf 19914791524) (m/pn17-ovf 536870911872727038) (m/pn17-ovf 2319822397439))) "0 1 1")
+    (w/row "pn17-neg" (w/ints (list (m/pn17-neg 19914791524) (m/pn17-neg 536870911872727038) (m/pn17-neg 2319822397439))) "1 0 1")
+    (w/row "pn17-fv" (w/ints (list (m/pn17-fv 19914791524) (m/pn17-fv 536870911872727038) (m/pn17-fv 2319822397439))) "12345 99999 777")
+    (w/row "pn17-iv" (w/ints (list (m/pn17-iv 19914791524) (m/pn17-iv 536870911872727038) (m/pn17-iv 2319822397439))) "37 999999999 4321")
+    (w/row "pe-pack" (w/ints (list (m/pe-pack -123456 1 18 700) (m/pe-pack 7654321 0 45 323))) "4503583445830332 4504602894579011")
+    (w/row "pe-pos" (w/ints (list (m/pe-pos 4503583445830332) (m/pe-pos 4504602894579011))) "700 323")
+    (w/row "pe-ops" (w/ints (list (m/pe-ops 4503583445830332) (m/pe-ops 4504602894579011))) "18 45")
+    (w/row "pe-dim" (w/ints (list (m/pe-dim 4503583445830332) (m/pe-dim 4504602894579011))) "1 0")
+    (w/row "pe-q16" (w/ints (list (m/pe-q16 4503583445830332) (m/pe-q16 4504602894579011))) "-123456 7654321")))
+
+;; Digit steps of a CSS number.
+(def- numbers () -> (list w/Row)
+  (list
+    (w/row "num-ovf-next at 10^8 digit 0|1" (w/flags (list (m/num-ovf-next 100000000 0 nil) (m/num-ovf-next 100000000 1 nil))) "nil t")
+    (w/row "num-ovf-next 99999999 digit 9|100000001 digit 0" (w/flags (list (m/num-ovf-next 99999999 9 nil) (m/num-ovf-next 100000001 0 nil))) "nil t")
+    (w/row "num-ovf-next keeps the flag" (w/flags (list (m/num-ovf-next 12 3 t))) "t")
+    (w/row "num-iv-next adds a digit|saturates" (w/ints (list (m/num-iv-next 12345 6 nil) (m/num-iv-next 100000000 7 nil))) "123456 1000000000")
+    (w/row "num-fv-next weight 100|1|0" (w/ints (list (m/num-fv-next 12000 7 100) (m/num-fv-next 12340 5 1) (m/num-fv-next 12345 6 0))) "12700 12345 12345")
+    (w/row "num-sc-next 10000|10|1" (w/ints (list (m/num-sc-next 10000) (m/num-sc-next 10) (m/num-sc-next 1))) "1000 1 0")
+    (w/row "num-sc-next stays 0 below|at zero" (w/ints (list (m/num-sc-next -50) (m/num-sc-next 0))) "0 0")))
+
+;; Box sizes and limits.
+(def- boxes () -> (list w/Row)
+  (list
+    (w/row "pos0 5|-7" (w/ints (list (m/pos0 5) (m/pos0 -7))) "5 0")
+    (w/row "min2 both orders" (w/ints (list (m/min2 12 31) (m/min2 45 23))) "12 23")
+    (w/row "max2 both orders" (w/ints (list (m/max2 12 31) (m/max2 45 23))) "31 45")
+    (w/row "adj-box border-box 90|10 with 24" (w/ints (list (m/adj-box t 90 24) (m/adj-box t 10 24))) "66 0")
+    (w/row "adj-box content-box 90" (w/ints (list (m/adj-box nil 90 24))) "90")
+    (w/row "add-box border-box 90|10 with 24" (w/ints (list (m/add-box t 90 24) (m/add-box t 10 24))) "90 24")
+    (w/row "add-box content-box 90" (w/ints (list (m/add-box nil 90 24))) "114")
+    (w/row "pct 35 of 730|-730 rounds down" (w/ints (list (m/pct 730 35) (m/pct -730 35))) "255 -256")
+    (w/row "clamp-b max|min width 300 of 500|200" (w/ints (list (m/clamp-b nil 24 800 300 0 t 500) (m/clamp-b nil 24 800 300 0 nil 200))) "300 300")
+    (w/row "clamp-b width 0|-1" (w/ints (list (m/clamp-b nil 24 800 0 0 t 500) (m/clamp-b nil 24 800 -1 0 t 500))) "0 500")
+    (w/row "clamp-b percentage 30 of 800" (w/ints (list (m/clamp-b t 24 800 -1 30 t 500) (m/clamp-b t 24 800 -1 30 nil 200))) "216 216")
+    (w/row "clamp-b percentage 1|0" (w/ints (list (m/clamp-b nil 24 800 -1 1 t 500) (m/clamp-b nil 24 800 -1 0 t 500))) "8 500")
+    (w/row "clamp-content only max|min beats max" (w/ints (list (m/clamp-content t 24 800 50 0 340 0 500) (m/clamp-content t 24 800 390 0 340 0 500))) "316 366")))
+
+;; Saturating edges and clipped spans.
+(def- clipping () -> (list w/Row)
+  (list
+    (w/row "q4c upper 2^29-1|2^29" (w/ints (list (m/q4c 536870911) (m/q4c 536870912))) "536870911 536870911")
+    (w/row "q4c lower -2^29|-2^29-1" (w/ints (list (m/q4c -536870912) (m/q4c -536870913))) "-536870912 -536870912")
+    (w/row "q4c inside" (w/ints (list (m/q4c -1234567))) "-1234567")
+    (w/row "q4-end sums 2^29-1|2^29" (w/ints (list (m/q4-end 536870811 100) (m/q4-end 536870811 101))) "536870911 536870911")
+    (w/row "q4-end mixed signs" (w/ints (list (m/q4-end 70000 -90000) (m/q4-end -70000 95000))) "-20000 25000")
+    (w/row "q4-end huge first edge" (w/ints (list (m/q4-end 1152921504606846975 500))) "536870911")
+    (w/row "q4-end huge extent" (w/ints (list (m/q4-end 500 1152921504606846975))) "536870911")
+    (w/row "q4-end negative sum|huge" (w/ints (list (m/q4-end -7000 -9000) (m/q4-end -1152921504606846976 -500))) "-16000 -536870912")
+    (w/row "q4-end huge negative extent" (w/ints (list (m/q4-end -500 -1152921504606846976))) "-536870912")
+    (w/row "px-floor 37|-37" (w/ints (list (m/px-floor 37) (m/px-floor -37))) "2 -3")
+    (w/row "clamp-px below|inside|above" (w/ints (list (m/clamp-px 3 20 90) (m/clamp-px 47 20 90) (m/clamp-px 95 20 90))) "20 47 90")
+    (w/row "clip-lo below|inside|above" (w/ints (list (m/clip-lo 3 20 90) (m/clip-lo 47 20 90) (m/clip-lo 95 20 90))) "20 47 90")
+    (w/row "clip-hi inside|above|empty" (w/ints (list (m/clip-hi 30 25 20 90) (m/clip-hi 30 85 20 90) (m/clip-hi 3 7 20 90))) "55 90 20")
+    (w/row "clip-hi starts at clipped edge" (w/ints (list (m/clip-hi 47 -20 20 90))) "47")
+    (w/row "px-off" (w/ints (list (m/px-off 13 27 640))) "69172")
+    (w/row "u64-lane? 32 in 32|31" (w/flags (list (m/u64-lane? 24 32) (m/u64-lane? 24 31))) "t nil")
+    (w/row "fill-end odd|even|one|none" (w/ints (list (m/fill-end 24 7) (m/fill-end 24 8) (m/fill-end 36 1) (m/fill-end 36 0))) "52 56 40 36")))
+
+;; Byte offset of a text run: blen w plen min-p tlen i0 i1 x y.
+(def- patterns () -> (list w/Row)
+  (list
+    (w/row "pat-range-base first glyph 0|-1" (w/ints (list (m/pat-range-base 76800 160 64 40 30 0 12 17 21) (m/pat-range-base 76800 160 64 40 30 -1 12 17 21))) "13508 -1")
+    (w/row "pat-range-base glyphs 1|0" (w/ints (list (m/pat-range-base 76800 160 64 40 30 3 4 17 21) (m/pat-range-base 76800 160 64 40 30 3 3 17 21))) "13508 -1")
+    (w/row "pat-range-base last glyph 12 of 12|11" (w/ints (list (m/pat-range-base 76800 160 64 40 12 3 12 17 21) (m/pat-range-base 76800 160 64 40 11 3 12 17 21))) "13508 -1")
+    (w/row "pat-range-base x 0|-1" (w/ints (list (m/pat-range-base 76800 160 64 40 30 3 12 0 21) (m/pat-range-base 76800 160 64 40 30 3 12 -1 21))) "13440 -1")
+    (w/row "pat-range-base y 0|-1" (w/ints (list (m/pat-range-base 76800 160 64 40 30 3 12 17 0) (m/pat-range-base 76800 160 64 40 30 3 12 17 -1))) "68 -1")
+    (w/row "pat-range-base pattern bytes 40|39" (w/ints (list (m/pat-range-base 76800 160 40 40 30 3 12 17 21) (m/pat-range-base 76800 160 39 40 30 3 12 17 21))) "13508 -1")
+    (w/row "pat-range-base right edge 160|161" (w/ints (list (m/pat-range-base 76800 160 64 40 30 3 12 90 21) (m/pat-range-base 76800 160 64 40 30 3 12 91 21))) "13800 -1")
+    (w/row "pat-range-base bottom row 120|121" (w/ints (list (m/pat-range-base 76800 160 64 40 30 3 12 17 110) (m/pat-range-base 76800 160 64 40 30 3 12 17 111))) "70468 -1")
+    (w/row "pat-range-base count 2^58 with text 2^60-1" (w/ints (list (m/pat-range-base 76800 160 64 40 1152921504606846975 0 288230376151711744 17 21))) "-1")
+    (w/row "pat-range-base accepts width 16384" (w/ints (list (m/pat-range-base 2621440 16384 64 40 30 3 12 17 21))) "1376324")))
+
+;; Rows of a band, and its guard: blen w tw cx0 cx1 ay0 ay1 body-len.
+(def- bands () -> (list w/Row)
+  (list
+    (w/row "band-lo" (w/ints (list (m/band-lo 5 9) (m/band-lo 19 6) (m/band-lo -3 -8))) "9 19 0")
+    (w/row "band-hi" (w/ints (list (m/band-hi 5 9) (m/band-hi 19 6))) "5 6")
+    (w/row "band-guard? rows 1|0" (w/flags (list (m/band-guard? 76800 160 160 17 93 69 70 304) (m/band-guard? 76800 160 160 17 93 70 70 304))) "t nil")
+    (w/row "band-guard? columns 1|0" (w/flags (list (m/band-guard? 76800 160 160 92 93 21 70 4) (m/band-guard? 76800 160 160 93 93 21 70 0))) "t nil")
+    (w/row "band-guard? width 160 of template 160|161|159" (w/flags (list (m/band-guard? 76800 160 160 17 93 21 70 304) (m/band-guard? 76800 160 161 17 93 21 70 304) (m/band-guard? 76800 160 159 17 93 21 70 304))) "t nil nil")
+    (w/row "band-guard? accepts width 1" (w/flags (list (m/band-guard? 76800 1 1 0 1 21 70 4))) "t")
+    (w/row "band-guard? left 0|-1" (w/flags (list (m/band-guard? 76800 160 160 0 93 21 70 372) (m/band-guard? 76800 160 160 -1 93 21 70 376))) "t nil")
+    (w/row "band-guard? right 160|161" (w/flags (list (m/band-guard? 76800 160 160 17 160 21 70 572) (m/band-guard? 76800 160 160 17 161 21 70 576))) "t nil")
+    (w/row "band-guard? row bytes 640 in 640|639" (w/flags (list (m/band-guard? 640 160 160 17 93 -2 0 304) (m/band-guard? 639 160 160 17 93 -2 0 304))) "t nil")
+    (w/row "band-guard? body bytes 304|308" (w/flags (list (m/band-guard? 76800 160 160 17 93 21 70 304) (m/band-guard? 76800 160 160 17 93 21 70 308))) "t nil")
+    (w/row "band-guard? bytes 44800 in 44800|44799" (w/flags (list (m/band-guard? 44800 160 160 17 93 21 70 304) (m/band-guard? 44799 160 160 17 93 21 70 304))) "t nil")
+    (w/row "band-guard? wide row bytes 786444|786443" (w/flags (list (m/band-guard? 786444 65537 65537 17 93 1 3 304) (m/band-guard? 786443 65537 65537 17 93 1 3 304))) "t nil")
+    (w/row "band-guard? tall band bytes 786444|786443" (w/flags (list (m/band-guard? 786444 3 3 1 3 21 65537 8) (m/band-guard? 786443 3 3 1 3 21 65537 8))) "t nil")))
+
+;; Sum of (x + 1) * div255-raw(x) for x from i to 65025.
+(def- div255-sum ((i i64) (acc i64)) -> i64
+  (if (fx> i 65025) acc (div255-sum (fx+ i 1) (fx+ acc (fx* (fx+ i 1) (m/div255-raw i))))))
+
+;; Rounded division, blending and gradients.
+(def- colors () -> (list w/Row)
+  (list
+    (w/row "div255-raw rounds 127|128|382|383" (w/ints (list (m/div255-raw 127) (m/div255-raw 128) (m/div255-raw 382) (m/div255-raw 383))) "0 1 1 2")
+    (w/row "div255-raw whole range" (str (div255-sum 0 0)) "359418575550")
+    (w/row "div255-exact inside" (w/ints (list (m/div255-exact 40000))) "157")
+    (w/row "div255-exact clamps -200|70000" (w/ints (list (m/div255-exact -200) (m/div255-exact 70000))) "0 255")
+    (w/row "blend-chan alpha 77|1|254" (w/ints (list (m/blend-chan 200 40 77) (m/blend-chan 200 40 1) (m/blend-chan 200 40 254))) "88 41 199")
+    (w/row "blend-chan alpha 0|255" (w/ints (list (m/blend-chan 200 40 0) (m/blend-chan 200 40 255))) "40 200")
+    (w/row "blend-chan clamps source 300|-80" (w/ints (list (m/blend-chan 300 40 254) (m/blend-chan -80 200 254))) "254 1")
+    (w/row "blend-chan clamps target 290|-90" (w/ints (list (m/blend-chan 3 290 1) (m/blend-chan 200 -90 1))) "254 1")
+    (w/row "blend-chan clamps alpha 280|-30" (w/ints (list (m/blend-chan 200 40 280) (m/blend-chan 200 40 -30))) "200 40")
+    (w/row "lerp-chan up|down rounds down" (w/ints (list (m/lerp-chan 20 200 3 7) (m/lerp-chan 200 20 3 7))) "97 122")
+    (w/row "lerp-chan denominator 1|0" (w/ints (list (m/lerp-chan 20 31 3 1) (m/lerp-chan 20 31 3 0))) "53 20")
+    (w/row "grad-frac inside" (w/ints (list (m/grad-frac 130 100 170))) "28086")
+    (w/row "grad-frac before|after" (w/ints (list (m/grad-frac 90 100 170) (m/grad-frac 180 100 170))) "0 65536")
+    (w/row "grad-frac span 1|0" (w/ints (list (m/grad-frac 100 100 101) (m/grad-frac 100 100 100))) "0 65536")
+    (w/row "grad-frac reversed range" (w/ints (list (m/grad-frac 130 170 100))) "65536")
+    (w/row "lerp-q16 up|down" (w/ints (list (m/lerp-q16 20 200 28087) (m/lerp-q16 200 20 28087))) "97 122")
+    (w/row "lerp-q16 clamps high|low" (w/ints (list (m/lerp-q16 20 200 99000) (m/lerp-q16 200 20 99000))) "255 0")))
+
+;; Counter words, rule counts, caps and wide products.
+(def- counters () -> (list w/Row)
+  (list
+    (w/row "ctr-pack -1234|2^32-1|-2^32" (w/ints (list (m/ctr-pack 77 -1234) (m/ctr-pack 91 4294967295) (m/ctr-pack 92 -4294967296))) "665719929646 790273982463 790273982464")
+    (w/row "ctr-own" (w/ints (list (m/ctr-own 665719929646) (m/ctr-own 790273982463) (m/ctr-own 790273982464))) "77 91 92")
+    (w/row "ctr-val" (w/ints (list (m/ctr-val 665719929646) (m/ctr-val 790273982463) (m/ctr-val 790273982464))) "-1234 4294967295 -4294967296")
+    (w/row "ctr-set" (w/ints (list (m/ctr-set 665719929646 -1234 567))) "665719931447")
+    (w/row "aux-step 5|3|2|1" (w/ints (list (m/aux-step 5 500) (m/aux-step 3 500) (m/aux-step 2 500) (m/aux-step 1 500))) "505 503 501 501")
+    (w/row "aux-step none 0|-4" (w/ints (list (m/aux-step 0 500) (m/aux-step -4 500))) "500 500")
+    (w/row "aux-cnt" (w/ints (list (m/aux-cnt 644145))) "54321")
+    (w/row "aux-full? bit 22|below|above" (w/flags (list (m/aux-full? 4194304) (m/aux-full? 4194303) (m/aux-full? 8388608))) "t nil nil")
+    (w/row "vars-full? bit 31|below|above" (w/flags (list (m/vars-full? 2147483648) (m/vars-full? 2147483647) (m/vars-full? 4294967296))) "t nil nil")
+    (w/row "cap-off before|inside" (w/ints (list (m/cap-off 90 100 4 30) (m/cap-off 117 100 4 30))) "4 17")
+    (w/row "cap-off near|far" (w/ints (list (m/cap-off 102 100 4 30) (m/cap-off 160 100 4 30))) "4 30")
+    (w/row "cap-off distance beyond 61 bits" (w/ints (list (m/cap-off 1152921504606846975 -1152921504606846976 4 30))) "30")
+    (w/row "mul-div-go wide product" (w/ints (list (m/mul-div-go 200 576460752303435833 1152921504606846975 7 0 0) (m/mul-div-go 173 288230376151712743 576460752303423495 7 0 0))) "100 86")
+    (w/row "mul-div-go exact quotients" (w/ints (list (m/mul-div-go 255 1152921504606846975 1152921504606846975 7 0 0) (m/mul-div-go 9 144115188075855874 648518346341351433 7 0 0))) "255 2")
+    (w/row "mul-div-go half|just below a multiple" (w/ints (list (m/mul-div-go 202 288230376151711744 576460752303423488 7 0 0) (m/mul-div-go 202 998818135179199112 1152921504606846975 7 0 0))) "101 174")
+    (w/row "mul-div-u8 small|wide" (w/ints (list (m/mul-div-u8 200 123457 777777) (m/mul-div-u8 201 1152921504606846974 1152921504606846975))) "31 200")
+    (w/row "mul-div-u8 factor 2^52-1|2^52" (w/ints (list (m/mul-div-u8 251 4503599627370495 4503599627370495) (m/mul-div-u8 251 4503599627370496 4503599627370496))) "251 251")))
+
+;; First and last address of each range, then its neighbors; and dotted text as a number.
+(def- addresses () -> (list w/Row)
+  (list
+    (w/row "ipv4-private? 0.0.0.0/8" (w/flags (list (m/ipv4-private? 0) (m/ipv4-private? 16777215) (m/ipv4-private? 16777216))) "t t nil")
+    (w/row "ipv4-private? 10.0.0.0/8" (w/flags (list (m/ipv4-private? 167772160) (m/ipv4-private? 184549375) (m/ipv4-private? 167772159) (m/ipv4-private? 184549376))) "t t nil nil")
+    (w/row "ipv4-private? 127.0.0.0/8" (w/flags (list (m/ipv4-private? 2130706432) (m/ipv4-private? 2147483647) (m/ipv4-private? 2130706431) (m/ipv4-private? 2147483648))) "t t nil nil")
+    (w/row "ipv4-private? 224.0.0.0/3" (w/flags (list (m/ipv4-private? 3758096384) (m/ipv4-private? 4294967295) (m/ipv4-private? 3758096383))) "t t nil")
+    (w/row "ipv4-private? 100.64.0.0/10" (w/flags (list (m/ipv4-private? 1681915904) (m/ipv4-private? 1686110207) (m/ipv4-private? 1681915903) (m/ipv4-private? 1686110208))) "t t nil nil")
+    (w/row "ipv4-private? 172.16.0.0/12" (w/flags (list (m/ipv4-private? 2886729728) (m/ipv4-private? 2887778303) (m/ipv4-private? 2886729727) (m/ipv4-private? 2887778304))) "t t nil nil")
+    (w/row "ipv4-private? 198.18.0.0/15" (w/flags (list (m/ipv4-private? 3323068416) (m/ipv4-private? 3323199487) (m/ipv4-private? 3323068415) (m/ipv4-private? 3323199488))) "t t nil nil")
+    (w/row "ipv4-private? 169.254.0.0/16" (w/flags (list (m/ipv4-private? 2851995648) (m/ipv4-private? 2852061183) (m/ipv4-private? 2851995647) (m/ipv4-private? 2852061184))) "t t nil nil")
+    (w/row "ipv4-private? 192.168.0.0/16" (w/flags (list (m/ipv4-private? 3232235520) (m/ipv4-private? 3232301055) (m/ipv4-private? 3232235519) (m/ipv4-private? 3232301056))) "t t nil nil")
+    (w/row "ipv4-private? 168.63.129.16/32" (w/flags (list (m/ipv4-private? 2822734096) (m/ipv4-private? 2822734096) (m/ipv4-private? 2822734095) (m/ipv4-private? 2822734097))) "t t nil nil")
+    (w/row "ipv4-private? 192.0.0.0/24" (w/flags (list (m/ipv4-private? 3221225472) (m/ipv4-private? 3221225727) (m/ipv4-private? 3221225471) (m/ipv4-private? 3221225728))) "t t nil nil")
+    (w/row "ipv4-private? 192.0.2.0/24" (w/flags (list (m/ipv4-private? 3221225984) (m/ipv4-private? 3221226239) (m/ipv4-private? 3221225983) (m/ipv4-private? 3221226240))) "t t nil nil")
+    (w/row "ipv4-private? 192.88.99.0/24" (w/flags (list (m/ipv4-private? 3227017984) (m/ipv4-private? 3227018239) (m/ipv4-private? 3227017983) (m/ipv4-private? 3227018240))) "t t nil nil")
+    (w/row "ipv4-private? 198.51.100.0/24" (w/flags (list (m/ipv4-private? 3325256704) (m/ipv4-private? 3325256959) (m/ipv4-private? 3325256703) (m/ipv4-private? 3325256960))) "t t nil nil")
+    (w/row "ipv4-private? 203.0.113.0/24" (w/flags (list (m/ipv4-private? 3405803776) (m/ipv4-private? 3405804031) (m/ipv4-private? 3405803775) (m/ipv4-private? 3405804032))) "t t nil nil")
+    (w/row "v4-push 192 0 2 77" (w/ints (list (m/v4-push 1 192) (m/v4-push 29360130 77))) "448 7516193357")
+    (w/row "v4-done four octets" (w/ints (list (m/v4-done 7516193357))) "3221226061")
+    (w/row "v4-done three|five octets" (w/ints (list (m/v4-done 29360130) (m/v4-done 1924145499401))) "-1 -1")))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish 123 (append (packing) (numbers) (boxes) (clipping) (patterns) (bands) (colors) (counters) (addresses))))

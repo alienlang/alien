@@ -1,0 +1,103 @@
+;;; Win64 vs Linux values of touch.aot_wasm32_enc: every exported opcode, LEB128 writer and section builder.
+;;; Expected bytes come from the WebAssembly 1.0 binary format and an independent LEB128 encoder.
+(import touch.aot_wasm32_enc :as e)
+(import parity_rows :as w)
+
+;; Every exported type, section and opcode constant, in the order of the WebAssembly 1.0 tables.
+(def- codes () -> (list w/Row)
+  (list
+    (w/row "value types" (w/ints (list (e/VAL-I32) (e/VAL-I64))) "127 126")
+    (w/row "section ids" (w/ints (list (e/SEC-TYPE) (e/SEC-IMPORT) (e/SEC-FUNC) (e/SEC-GLOBAL) (e/SEC-EXPORT) (e/SEC-CODE) (e/SEC-DATA))) "1 2 3 6 7 10 11")
+    (w/row "control opcodes" (w/ints (list (e/OP-UNREACHABLE) (e/OP-NOP) (e/OP-BLOCK) (e/OP-LOOP) (e/OP-IF) (e/OP-ELSE) (e/OP-END) (e/OP-BR) (e/OP-BR-IF) (e/OP-RETURN) (e/OP-CALL) (e/OP-DROP) (e/OP-SELECT))) "0 1 2 3 4 5 11 12 13 15 16 26 27")
+    (w/row "variable opcodes" (w/ints (list (e/OP-LOCAL-GET) (e/OP-LOCAL-SET) (e/OP-LOCAL-TEE) (e/OP-GLOBAL-GET) (e/OP-GLOBAL-SET))) "32 33 34 35 36")
+    (w/row "memory opcodes" (w/ints (list (e/OP-I32-LOAD) (e/OP-I64-LOAD) (e/OP-I32-LOAD8-U) (e/OP-I32-LOAD16-U) (e/OP-I32-STORE) (e/OP-I64-STORE) (e/OP-I32-STORE8))) "40 41 45 47 54 55 58")
+    (w/row "constant opcodes" (w/ints (list (e/OP-I32-CONST) (e/OP-I64-CONST))) "65 66")
+    (w/row "i32 comparison opcodes" (w/ints (list (e/OP-I32-EQZ) (e/OP-I32-EQ) (e/OP-I32-NE) (e/OP-I32-LT-S) (e/OP-I32-LT-U) (e/OP-I32-GT-U) (e/OP-I32-LE-S) (e/OP-I32-LE-U) (e/OP-I32-GE-S) (e/OP-I32-GE-U))) "69 70 71 72 73 75 76 77 78 79")
+    (w/row "i64 comparison opcodes" (w/ints (list (e/OP-I64-EQZ) (e/OP-I64-EQ) (e/OP-I64-NE) (e/OP-I64-LT-S) (e/OP-I64-LT-U) (e/OP-I64-GT-S) (e/OP-I64-GT-U) (e/OP-I64-LE-S) (e/OP-I64-LE-U) (e/OP-I64-GE-S) (e/OP-I64-GE-U))) "80 81 82 83 84 85 86 87 88 89 90")
+    (w/row "i32 arithmetic opcodes" (w/ints (list (e/OP-I32-ADD) (e/OP-I32-SUB) (e/OP-I32-MUL) (e/OP-I32-AND) (e/OP-I32-OR) (e/OP-I32-SHL) (e/OP-I32-SHR-U))) "106 107 108 113 114 116 118")
+    (w/row "i64 arithmetic opcodes" (w/ints (list (e/OP-I64-ADD) (e/OP-I64-SUB) (e/OP-I64-MUL) (e/OP-I64-DIV-S) (e/OP-I64-DIV-U) (e/OP-I64-REM-S) (e/OP-I64-REM-U) (e/OP-I64-AND) (e/OP-I64-OR) (e/OP-I64-XOR) (e/OP-I64-SHL) (e/OP-I64-SHR-S) (e/OP-I64-SHR-U))) "124 125 126 127 128 129 130 131 132 133 134 135 136")
+    (w/row "conversion opcodes" (w/ints (list (e/OP-I32-WRAP-I64) (e/OP-I64-EXTEND-I32-S) (e/OP-I64-EXTEND-I32-U))) "167 172 173")))
+
+;; LEB128 values on both sides of every length and range limit.
+(def- integers () -> (list w/Row)
+  (list
+    (w/row "u32-leb one to two bytes 127|128" (cat (w/hex (e/u32-leb 127)) "|" (w/hex (e/u32-leb 128))) "7f|8001")
+    (w/row "u32-leb two to three bytes 16383|16384" (cat (w/hex (e/u32-leb 16383)) "|" (w/hex (e/u32-leb 16384))) "ff7f|808001")
+    (w/row "u32-leb 2^21-1|2^21" (cat (w/hex (e/u32-leb 2097151)) "|" (w/hex (e/u32-leb 2097152))) "ffff7f|80808001")
+    (w/row "u32-leb 2^28-1|2^28" (cat (w/hex (e/u32-leb 268435455)) "|" (w/hex (e/u32-leb 268435456))) "ffffff7f|8080808001")
+    (w/row "u32-leb 624485" (w/hex (e/u32-leb 624485)) "e58e26")
+    (w/row "u32-leb mask 2^32-1|2^32|2^32+300" (cat (w/hex (e/u32-leb 4294967295)) "|" (w/hex (e/u32-leb 4294967296)) "|" (w/hex (e/u32-leb 4294967596))) "ffffffff0f|00|ac02")
+    (w/row "u32-leb negative input -12345" (w/hex (e/u32-leb -12345)) "c79fffff0f")
+    (w/row "s32-leb one byte 63|64|-64|-65" (cat (w/hex (e/s32-leb 63)) "|" (w/hex (e/s32-leb 64)) "|" (w/hex (e/s32-leb -64)) "|" (w/hex (e/s32-leb -65))) "3f|c000|40|bf7f")
+    (w/row "s32-leb two bytes 8191|8192|-8192|-8193" (cat (w/hex (e/s32-leb 8191)) "|" (w/hex (e/s32-leb 8192)) "|" (w/hex (e/s32-leb -8192)) "|" (w/hex (e/s32-leb -8193))) "ff3f|80c000|8040|ffbf7f")
+    (w/row "s32-leb 2^20-1|2^20|-2^20|-2^20-1" (cat (w/hex (e/s32-leb 1048575)) "|" (w/hex (e/s32-leb 1048576)) "|" (w/hex (e/s32-leb -1048576)) "|" (w/hex (e/s32-leb -1048577))) "ffff3f|8080c000|808040|ffffbf7f")
+    (w/row "s32-leb 2^27-1|2^27|-2^27|-2^27-1" (cat (w/hex (e/s32-leb 134217727)) "|" (w/hex (e/s32-leb 134217728)) "|" (w/hex (e/s32-leb -134217728)) "|" (w/hex (e/s32-leb -134217729))) "ffffff3f|808080c000|80808040|ffffffbf7f")
+    (w/row "s32-leb wraps above 2^31-1|2^31" (cat (w/hex (e/s32-leb 2147483647)) "|" (w/hex (e/s32-leb 2147483648))) "ffffffff07|8080808078")
+    (w/row "s32-leb wraps below -2^31|-2^31-1" (cat (w/hex (e/s32-leb -2147483648)) "|" (w/hex (e/s32-leb -2147483649))) "8080808078|ffffffff07")
+    (w/row "s32-leb reads bit pattern 4294843840" (w/hex (e/s32-leb 4294843840)) "c0bb78")
+    (w/row "s64-leb 2^6-1|2^6|-2^6|-2^6-1" (cat (w/hex (e/s64-leb 63)) "|" (w/hex (e/s64-leb 64)) "|" (w/hex (e/s64-leb -64)) "|" (w/hex (e/s64-leb -65))) "3f|c000|40|bf7f")
+    (w/row "s64-leb 2^13-1|2^13|-2^13|-2^13-1" (cat (w/hex (e/s64-leb 8191)) "|" (w/hex (e/s64-leb 8192)) "|" (w/hex (e/s64-leb -8192)) "|" (w/hex (e/s64-leb -8193))) "ff3f|80c000|8040|ffbf7f")
+    (w/row "s64-leb 2^20-1|2^20|-2^20|-2^20-1" (cat (w/hex (e/s64-leb 1048575)) "|" (w/hex (e/s64-leb 1048576)) "|" (w/hex (e/s64-leb -1048576)) "|" (w/hex (e/s64-leb -1048577))) "ffff3f|8080c000|808040|ffffbf7f")
+    (w/row "s64-leb 2^27-1|2^27|-2^27|-2^27-1" (cat (w/hex (e/s64-leb 134217727)) "|" (w/hex (e/s64-leb 134217728)) "|" (w/hex (e/s64-leb -134217728)) "|" (w/hex (e/s64-leb -134217729))) "ffffff3f|808080c000|80808040|ffffffbf7f")
+    (w/row "s64-leb 2^34-1|2^34|-2^34|-2^34-1" (cat (w/hex (e/s64-leb 17179869183)) "|" (w/hex (e/s64-leb 17179869184)) "|" (w/hex (e/s64-leb -17179869184)) "|" (w/hex (e/s64-leb -17179869185))) "ffffffff3f|80808080c000|8080808040|ffffffffbf7f")
+    (w/row "s64-leb 2^41-1|2^41|-2^41|-2^41-1" (cat (w/hex (e/s64-leb 2199023255551)) "|" (w/hex (e/s64-leb 2199023255552)) "|" (w/hex (e/s64-leb -2199023255552)) "|" (w/hex (e/s64-leb -2199023255553))) "ffffffffff3f|8080808080c000|808080808040|ffffffffffbf7f")
+    (w/row "s64-leb 2^48-1|2^48|-2^48|-2^48-1" (cat (w/hex (e/s64-leb 281474976710655)) "|" (w/hex (e/s64-leb 281474976710656)) "|" (w/hex (e/s64-leb -281474976710656)) "|" (w/hex (e/s64-leb -281474976710657))) "ffffffffffff3f|808080808080c000|80808080808040|ffffffffffffbf7f")
+    (w/row "s64-leb 2^55-1|2^55|-2^55|-2^55-1" (cat (w/hex (e/s64-leb 36028797018963967)) "|" (w/hex (e/s64-leb 36028797018963968)) "|" (w/hex (e/s64-leb -36028797018963968)) "|" (w/hex (e/s64-leb -36028797018963969))) "ffffffffffffff3f|80808080808080c000|8080808080808040|ffffffffffffffbf7f")
+    (w/row "s64-leb beyond 32 bits" (cat (w/hex (e/s64-leb 4886718345678)) "|" (w/hex (e/s64-leb -998877665544))) "cee3f1b89c8e01|f8cd81f2f662")
+    (w/row "s64-leb fixnum limits 2^60-1|-2^60" (cat (w/hex (e/s64-leb 1152921504606846975)) "|" (w/hex (e/s64-leb -1152921504606846976))) "ffffffffffffffff0f|808080808080808070")
+    (w/row "s64-fixnum-leb one byte 7|8|-8|-9" (cat (w/hex (e/s64-fixnum-leb 7)) "|" (w/hex (e/s64-fixnum-leb 8)) "|" (w/hex (e/s64-fixnum-leb -8)) "|" (w/hex (e/s64-fixnum-leb -9))) "38|c000|40|b87f")
+    (w/row "s64-fixnum-leb 1234567890114|-987654321" (cat (w/hex (e/s64-fixnum-leb 1234567890114)) "|" (w/hex (e/s64-fixnum-leb -987654321))) "90cce0feb89f02|f8f4b2c862")
+    (w/row "s64-fixnum-leb fixnum limits 2^60-1|-2^60" (cat (w/hex (e/s64-fixnum-leb 1152921504606846975)) "|" (w/hex (e/s64-fixnum-leb -1152921504606846976))) "f8ffffffffffffffff00|8080808080808080807f")
+    (w/row "u64-bytes-leb positive|negative" (cat (w/hex (e/u64-bytes-leb (w/raw "efcdab8967452301"))) "|" (w/hex (e/u64-bytes-leb (w/raw "1032547698badcfe")))) "ef9bafcdf8acd1918100|90e4d0b287d3aeeefe7f")
+    (w/row "u64-bytes-leb eight|seven bytes" (cat (w/hex (e/u64-bytes-leb (w/raw "a1b2c3d4e5f60718"))) "|" (w/hex (e/u64-bytes-leb (w/raw "a1b2c3d4e5f607")))) "a1e58ea6dddcfd839800|a1e58ea68d8080808000")
+    (w/row "u64-bytes-leb four|three bytes" (cat (w/hex (e/u64-bytes-leb (w/raw "5a6b7cfd"))) "|" (w/hex (e/u64-bytes-leb (w/raw "5a6b7c")))) "dad6f1eb8f8080808000|80808080808080808000")))
+
+;; Length-prefixed strings, vectors and sections, and the module header.
+(def- sections () -> (list w/Row)
+  (list
+    (w/row "wasm-str UTF-8 bytes" (w/hex (e/wasm-str (w/raw "6e61c3af766520cea9"))) "096e61c3af766520cea9")
+    (w/row "wasm-str length 127|128" (cat (w/brief (e/wasm-str (w/pattern 127))) "|" (w/brief (e/wasm-str (w/pattern 128)))) "128:7f21282f36..949ba2|130:800121282f..9ba2a9")
+    (w/row "wasm-vec three items" (w/hex (e/wasm-vec (list (w/raw "6162ff") (w/raw "7761736d") (w/raw "7100728073")))) "036162ff7761736d7100728073")
+    (w/row "wasm-sec code body 200" (w/brief (e/wasm-sec (e/SEC-CODE) (w/pattern 200))) "203:0ac8012128..9da4ab")
+    (w/row "wasm-header" (w/hex (e/wasm-header)) "0061736d01000000")))
+
+;; Every buffer writer appends to two bytes that are already there.
+(def- writers () -> (list w/Row)
+  (list
+    (w/row "sb-u32! appends" (w/hex (strbuf-to-str (e/sb-u32! (w/started) 300000))) "a55ae0a712")
+    (w/row "sb-s32! appends" (w/hex (strbuf-to-str (e/sb-s32! (w/started) -300000))) "a55aa0d86d")
+    (w/row "sb-s64! appends" (w/hex (strbuf-to-str (e/sb-s64! (w/started) -77000000000))) "a55a80fcc493e17d")
+    (w/row "sb-fixnum! appends" (w/hex (strbuf-to-str (e/sb-fixnum! (w/started) -5000001))) "a55af8cbf66c")
+    (w/row "sb-bytes! appends" (w/hex (strbuf-to-str (e/sb-bytes! (w/started) (w/raw "c0ffee")))) "a55ac0ffee")
+    (w/row "sb-op! appends" (w/hex (strbuf-to-str (e/sb-op! (w/started) (e/OP-I64-XOR)))) "a55a85")
+    (w/row "sb-op-u32! appends" (w/hex (strbuf-to-str (e/sb-op-u32! (w/started) (e/OP-LOCAL-TEE) 129))) "a55a228101")
+    (w/row "sb-op-s32! appends" (w/hex (strbuf-to-str (e/sb-op-s32! (w/started) (e/OP-I32-CONST) -200))) "a55a41b87e")))
+
+;; Body of (func (param i32 i32) (result i32)): (local0 + local1) * -77.
+(def- mix-code () -> str
+  (strbuf-to-str
+    (e/sb-op!
+      (e/sb-op!
+        (e/sb-op-s32!
+          (e/sb-op! (e/sb-op-u32! (e/sb-op-u32! (e/sb-bytes! (strbuf-new 16) (w/raw "00")) (e/OP-LOCAL-GET) 0) (e/OP-LOCAL-GET) 1)
+            (e/OP-I32-ADD))
+          (e/OP-I32-CONST) -77)
+        (e/OP-I32-MUL))
+      (e/OP-END))))
+
+;; A complete module that exports the function above as "mix".
+(def- mix-module () -> str
+  (let ((i32 (bytes-byte (e/VAL-I32))))
+    (cat (e/wasm-header)
+      (e/wasm-sec (e/SEC-TYPE) (e/wasm-vec (list (cat (w/raw "60") (e/wasm-vec (list i32 i32)) (e/wasm-vec (list i32))))))
+      (e/wasm-sec (e/SEC-FUNC) (e/wasm-vec (list (w/raw "00"))))
+      (e/wasm-sec (e/SEC-EXPORT) (e/wasm-vec (list (cat (e/wasm-str "mix") (w/raw "0000")))))
+      (e/wasm-sec (e/SEC-CODE) (e/wasm-vec (list (e/wasm-str (mix-code))))))))
+
+;; The same module as the reference encoder writes; Node.js ran those bytes: mix(19, -6) is -1001.
+(def- whole-module () -> (list w/Row)
+  (list
+    (w/row "module mix" (w/hex (mix-module)) "0061736d0100000001070160027f7f017f03020100070701036d697800000a0d010b00200020016a41b37f6c0b")))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish 55 (append (codes) (integers) (sections) (writers) (whole-module))))
