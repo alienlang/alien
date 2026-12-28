@@ -1,0 +1,261 @@
+;;; tests/game/v10_wasm_simd/decoder.aln -- Strict fail-closed function body decoder, name lookup and call-graph
+;;; reachability for test_games_v10_wasm_simd.aln.
+
+(module v10_wasm_simd.decoder
+  (import v10_wasm_simd.support :only (chk chk-eq-i))
+  (import v10_wasm_simd.parser :only (parse-type-vts parse-wasm-module read-uleb skip-fixed skip-memarg skip-sleb
+                                      skip-valtype WasmBody WasmBody-bytes WasmMod WasmMod-bodies WasmMod-exports
+                                      WasmMod-func-names WasmMod-has-simd-tg WasmMod-imported-funcs))
+  (export any-f64x2-p assert-export-reaches count-simd-bodies DecBody DecBody-call-sites DecBody-calls
+          DecBody-global-gets DecBody-global-sets DecBody-simd-offs DecBody-simd-ops DecBody-xor-offs
+          decode-blocktype decode-func-body-full get-named-body-info NamedBody-body NamedBody-fidx NamedBody-mod
+          OffIdx OffIdx-idx OffIdx-off parse-locals)
+
+  ;; ---- SIMD128 sub-opcodes ----
+
+  ;; Exact WebAssembly 2.0 SIMD128 zero-immediate sub-opcode predicate (rejects reserved holes like 0x9a).
+  (def- valid-zero-imm-simd-p ((sub-op i64)) -> bool
+    (or (and (fx>= sub-op 14) (fx<= sub-op 20)) (and (fx>= sub-op 35) (fx<= sub-op 83))
+        (and (fx>= sub-op 94) (fx<= sub-op 153)) (and (fx>= sub-op 155) (fx<= sub-op 159))
+        (fx= sub-op 160) (fx= sub-op 161) (fx= sub-op 163) (fx= sub-op 164) (and (fx>= sub-op 167) (fx<= sub-op 174))
+        (fx= sub-op 177) (and (fx>= sub-op 181) (fx<= sub-op 186)) (and (fx>= sub-op 188) (fx<= sub-op 191))
+        (fx= sub-op 192) (fx= sub-op 193) (fx= sub-op 195) (fx= sub-op 196) (and (fx>= sub-op 199) (fx<= sub-op 206))
+        (fx= sub-op 209) (and (fx>= sub-op 213) (fx<= sub-op 223)) (fx= sub-op 224) (fx= sub-op 225)
+        (and (fx>= sub-op 227) (fx<= sub-op 237)) (and (fx>= sub-op 239) (fx<= sub-op 255))))
+
+  ;; Complete WebAssembly 2.0 SIMD128 f64x2 and i64x2.bitmask sub-opcode predicate.
+  (def- f64x2-or-mask-p ((sub-op i64)) -> bool
+    (or (fx= sub-op 20) (fx= sub-op 33) (fx= sub-op 34) (and (fx>= sub-op 71) (fx<= sub-op 76))
+        (fx= sub-op 94) (fx= sub-op 95) (fx= sub-op 116) (fx= sub-op 117) (fx= sub-op 122) (fx= sub-op 148)
+        (fx= sub-op 196) (fx= sub-op 236) (fx= sub-op 237) (and (fx>= sub-op 239) (fx<= sub-op 247))
+        (and (fx>= sub-op 252) (fx<= sub-op 255))))
+
+  ;; ---- Function bodies ----
+
+  ;; Byte offset and target index pair for decoded call/global sites.
+  (struct OffIdx (off i64) (idx i64))
+
+  ;; Full decoded instruction summary for a single Wasm function body.
+  (struct DecBody (simd-ops (map i64 bool)) (simd-offs (map i64 (list i64))) (xor-offs (list i64)) (calls (map i64 bool)) (call-sites (list OffIdx)) (global-gets (list OffIdx)) (global-sets (list OffIdx)) (has-v128 bool))
+
+  ;; Parse function local declarations, returning (next-pos . saw-v128).
+  (def parse-locals ((body str) (p i64) (cnt i64) (end i64) (saw bool)) -> (pair i64 bool)
+    (if (fx<= cnt 0) (cons p saw)
+      (let* ((p1 (cdr (read-uleb body p end))) (v128 (and (fx< p1 end) (fx= (byte body p1) 123))))
+        (parse-locals body (skip-valtype body p1 end) (fx- cnt 1) end (or saw v128)))))
+
+  ;; Skip n+1 ULEB128 labels for br_table.
+  (def- skip-ulebs ((body str) (p i64) (n i64) (end i64)) -> i64
+    (if (fx<= n 0) p (skip-ulebs body (cdr (read-uleb body p end)) (fx- n 1) end)))
+
+  ;; Decode one 0xfc sub-opcode immediate span.
+  (def- decode-fc-op ((body str) (p i64) (end i64)) -> i64
+    (let* ((rs (read-uleb body p end)) (sub-op (car rs)) (p1 (cdr rs)))
+      (cond
+        ((and (fx>= sub-op 0) (fx<= sub-op 7)) p1)
+        ((or (fx= sub-op 8) (fx= sub-op 10) (fx= sub-op 12) (fx= sub-op 14)) (cdr (read-uleb body (cdr (read-uleb body p1 end)) end)))
+        ((or (fx= sub-op 9) (fx= sub-op 11) (fx= sub-op 13) (fx= sub-op 15) (fx= sub-op 16) (fx= sub-op 17)) (cdr (read-uleb body p1 end)))
+        (t (error (cat "Unsupported 0xfc sub-opcode " (str sub-op)))))))
+
+  ;; Decode one 0xfd SIMD128 sub-opcode and its immediates, returning (sub-op . next-pos).
+  (def- decode-fd-op ((body str) (p i64) (end i64)) -> (pair i64 i64)
+    (let* ((rs (read-uleb body p end)) (sub-op (car rs)) (p1 (cdr rs))
+           (p2 (cond
+                 ((or (and (fx>= sub-op 0) (fx<= sub-op 11)) (fx= sub-op 92) (fx= sub-op 93)) (skip-memarg body p1 end))
+                 ((or (fx= sub-op 12) (fx= sub-op 13)) (skip-fixed p1 end 16))
+                 ((and (fx>= sub-op 21) (fx<= sub-op 34)) (skip-fixed p1 end 1))
+                 ((and (fx>= sub-op 84) (fx<= sub-op 91)) (skip-fixed (skip-memarg body p1 end) end 1))
+                 ((valid-zero-imm-simd-p sub-op) p1)
+                 (t (error (cat "Unsupported 0xfd SIMD sub-opcode " (str sub-op)))))))
+      (cons sub-op p2)))
+
+  ;; Decode blocktype immediate for block/loop/if/try, returning (next-pos . saw-v128).
+  (def decode-blocktype ((body str) (p i64) (end i64)) -> (pair i64 bool)
+    (if (fx>= p end) (error "truncated blocktype")
+      (let ((bt (byte body p)))
+        (if (or (fx= bt 64) (fx= bt 127) (fx= bt 126) (fx= bt 125) (fx= bt 124) (fx= bt 123) (fx= bt 112) (fx= bt 111))
+          (cons (fx+ p 1) (fx= bt 123)) (cons (skip-sleb body p end 33 t) nil)))))
+
+  ;; Core instruction-stream loop for strict fail-closed Wasm body decoding.
+  (def- decode-body-loop ((body str) (p i64) (end i64) (ctrl (list str))
+                          (sops (map i64 bool)) (soffs (map i64 (list i64))) (xors (list i64))
+                          (calls (map i64 bool)) (csites (list OffIdx))
+                          (ggets (list OffIdx)) (gsets (list OffIdx)) (v128 bool)) -> DecBody
+    (if (fx>= p end)
+      (if (not (null ctrl))
+        (error (cat "unbalanced control nesting at end of body (depth=" (str (len ctrl)) ")"))
+        (make-DecBody sops soffs (reverse xors) calls (reverse csites) (reverse ggets) (reverse gsets) v128))
+      (let* ((_ (if (null ctrl) (error (cat "trailing bytes after function end at offset " (str p))) 0))
+             (op-pos p)
+             (op (byte body p))
+             (p1 (fx+ p 1))
+             (nxors (if (fx= op 133) (cons op-pos xors) xors)))
+        (cond
+          ((fx= op 11)
+           (decode-body-loop body p1 end (cdr ctrl) sops soffs nxors calls csites ggets gsets v128))
+          ((fx= op 5)
+           (if (not (equal (car ctrl) "if"))
+             (error "else outside if")
+             (decode-body-loop body p1 end (cons "else" (cdr ctrl)) sops soffs nxors calls csites ggets gsets v128)))
+          ((fx= op 25)
+           (if (and (not (equal (car ctrl) "try")) (not (equal (car ctrl) "catch")))
+             (error "catch_all outside try/catch")
+             (decode-body-loop body p1 end (cons "catch_all" (cdr ctrl)) sops soffs nxors calls csites ggets gsets v128)))
+          ((fx= op 7)
+           (if (and (not (equal (car ctrl) "try")) (not (equal (car ctrl) "catch")))
+             (error "catch outside try")
+             (decode-body-loop body (cdr (read-uleb body p1 end)) end (cons "catch" (cdr ctrl))
+               sops soffs nxors calls csites ggets gsets v128)))
+          ((or (fx= op 0) (fx= op 1) (fx= op 15) (fx= op 26) (fx= op 27)
+               (and (fx>= op 69) (fx<= op 196)) (fx= op 209))
+           (decode-body-loop body p1 end ctrl sops soffs nxors calls csites ggets gsets v128))
+          ((or (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 6))
+           (let* ((tag (cond ((fx= op 6) "try") ((fx= op 4) "if") (t "blk")))
+                  (rb (decode-blocktype body p1 end)))
+             (decode-body-loop body (car rb) end (cons tag ctrl) sops soffs nxors calls csites ggets gsets (or v128 (cdr rb)))))
+          ((fx= op 24)
+           (if (not (equal (car ctrl) "try"))
+             (error "delegate outside try block")
+             (decode-body-loop body (cdr (read-uleb body p1 end)) end (cdr ctrl) sops soffs nxors calls csites ggets gsets v128)))
+          ((or (fx= op 16) (fx= op 18))
+           (let* ((rc (read-uleb body p1 end))
+                  (cidx (car rc)))
+             (decode-body-loop body (cdr rc) end ctrl sops soffs nxors (put calls cidx t)
+               (cons (make-OffIdx op-pos cidx) csites) ggets gsets v128)))
+          ((or (fx= op 8) (fx= op 9) (fx= op 12) (fx= op 13)
+               (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 37) (fx= op 38)
+               (fx= op 63) (fx= op 64) (fx= op 210))
+           (let* ((ri (read-uleb body p1 end))
+                  (imm (car ri))
+                  (ng (if (fx= op 35) (cons (make-OffIdx op-pos imm) ggets) ggets))
+                  (ns (if (fx= op 36) (cons (make-OffIdx op-pos imm) gsets) gsets)))
+             (decode-body-loop body (cdr ri) end ctrl sops soffs nxors calls csites ng ns v128)))
+          ((fx= op 208)
+           (let* ((_ (if (fx>= p1 end) (error "truncated ref.null") 0))
+                  (ht (byte body p1))
+                  (p2 (if (or (fx= ht 112) (fx= ht 111)) (skip-fixed p1 end 1) (skip-sleb body p1 end 33 nil))))
+             (decode-body-loop body p2 end ctrl sops soffs nxors calls csites ggets gsets v128)))
+          ((or (fx= op 17) (fx= op 19))
+           (decode-body-loop body (cdr (read-uleb body (cdr (read-uleb body p1 end)) end)) end
+             ctrl sops soffs nxors calls csites ggets gsets v128))
+          ((and (fx>= op 40) (fx<= op 62))
+           (decode-body-loop body (skip-memarg body p1 end) end ctrl sops soffs nxors calls csites ggets gsets v128))
+          ((fx= op 14)
+           (let ((rn (read-uleb body p1 end)))
+             (decode-body-loop body (skip-ulebs body (cdr rn) (fx+ (car rn) 1) end) end
+               ctrl sops soffs nxors calls csites ggets gsets v128)))
+          ((fx= op 28)
+           (let* ((rn (read-uleb body p1 end))
+                  (rv (parse-type-vts body (cdr rn) (car rn) end v128)))
+             (decode-body-loop body (car rv) end ctrl sops soffs nxors calls csites ggets gsets (cdr rv))))
+          ((fx= op 65) (decode-body-loop body (skip-sleb body p1 end 32 nil) end ctrl sops soffs nxors calls csites ggets gsets v128))
+          ((fx= op 66) (decode-body-loop body (skip-sleb body p1 end 64 nil) end ctrl sops soffs nxors calls csites ggets gsets v128))
+          ((fx= op 67) (decode-body-loop body (skip-fixed p1 end 4) end ctrl sops soffs nxors calls csites ggets gsets v128))
+          ((fx= op 68) (decode-body-loop body (skip-fixed p1 end 8) end ctrl sops soffs nxors calls csites ggets gsets v128))
+          ((fx= op 252) (decode-body-loop body (decode-fc-op body p1 end) end ctrl sops soffs nxors calls csites ggets gsets v128))
+          ((fx= op 253)
+           (let* ((sub-pos p1)
+                  (rf (decode-fd-op body p1 end))
+                  (sub-op (car rf))
+                  (prev (if (has soffs sub-op) (get soffs sub-op) nil)))
+             (decode-body-loop body (cdr rf) end ctrl (put sops sub-op t) (put soffs sub-op (cons sub-pos prev))
+               nxors calls csites ggets gsets v128)))
+          (t (error (cat "Unsupported Wasm opcode " (str op) " at offset " (str op-pos))))))))
+
+  ;; Decode a Wasm function body fail-closed, returning full instruction/call/global/SIMD metadata.
+  (def decode-func-body-full ((body str)) -> DecBody
+    (let* ((end (len body))
+           (rl (read-uleb body 0 end))
+           (rp (parse-locals body (cdr rl) (car rl) end nil))
+           (res (decode-body-loop body (car rp) end (list "fn") (map) (map) nil (map) nil nil nil (cdr rp))))
+      (make-DecBody (DecBody-simd-ops res)
+        (reverse-off-lists (map-keys (DecBody-simd-offs res)) (DecBody-simd-offs res) (map))
+        (DecBody-xor-offs res) (DecBody-calls res) (DecBody-call-sites res)
+        (DecBody-global-gets res) (DecBody-global-sets res) (DecBody-has-v128 res))))
+
+  ;; Reverse each accumulated offset list inside simd-offs map into source order.
+  (def- reverse-off-lists ((ks (list i64)) (src (map i64 (list i64))) (dst (map i64 (list i64)))) -> (map i64 (list i64))
+    (if (null ks)
+      dst
+      (let ((k (car ks)))
+        (reverse-off-lists (cdr ks) src (put dst k (reverse (get src k)))))))
+
+  ;; ---- Named bodies and reachability ----
+
+  ;; Resolved named Wasm function entry pairing its module, function index, and body.
+  (struct NamedBody (mod WasmMod) (fidx i64) (body WasmBody))
+
+  ;; Resolve unique function name from Wasm custom name section and validate its local body index.
+  (def get-named-body-info ((wasm-bytes str) (func-name str)) -> NamedBody
+    (let* ((mod (parse-wasm-module wasm-bytes))
+           (fnames (WasmMod-func-names mod))
+           (_ (chk (has fnames func-name) (cat "Function \"" func-name "\" not found in Wasm name section")))
+           (idxs (get fnames func-name))
+           (_ (chk-eq-i (len idxs) 1 (cat "Ambiguous duplicate Wasm name \"" func-name "\"")))
+           (fidx (car idxs))
+           (li (fx- fidx (WasmMod-imported-funcs mod)))
+           (bodies (WasmMod-bodies mod))
+           (_ (chk (and (fx>= li 0) (fx< li (len bodies))) (cat "Function \"" func-name "\" local index out of range"))))
+      (make-NamedBody mod fidx (at bodies li))))
+
+  ;; Enqueue unseen callees into BFS queue vector and visited map.
+  (def- bfs-push-callees ((ks (list i64)) (seen (map i64 bool)) (q (vec i64))) -> (pair (map i64 bool) (vec i64))
+    (if (null ks)
+      (cons seen q)
+      (let ((nxt (car ks)))
+        (if (has seen nxt)
+          (bfs-push-callees (cdr ks) seen q)
+          (bfs-push-callees (cdr ks) (put seen nxt t) (vec-push q nxt))))))
+
+  ;; BFS over decoded call/return_call edges using O(1) index cursor.
+  (def- bfs-reaches ((mod WasmMod) (target i64) (seen (map i64 bool)) (q (vec i64)) (qi i64)) -> bool
+    (if (fx>= qi (len q))
+      nil
+      (let ((cur (at q qi)))
+        (if (fx= cur target)
+          t
+          (let ((li (fx- cur (WasmMod-imported-funcs mod)))
+                (bodies (WasmMod-bodies mod)))
+            (if (or (fx< li 0) (fx>= li (len bodies)))
+              (bfs-reaches mod target seen q (fx+ qi 1))
+              (let* ((dec (decode-func-body-full (WasmBody-bytes (at bodies li))))
+                     (st (bfs-push-callees (map-keys (DecBody-calls dec)) seen q)))
+                (bfs-reaches mod target (car st) (cdr st) (fx+ qi 1)))))))))
+
+  ;; Assert exported function reaches target-fidx via decoded call/return_call edges.
+  (def assert-export-reaches ((mod WasmMod) (exp-name str) (target-fidx i64)) -> bool
+    (let* ((exps (WasmMod-exports mod))
+           (_ (chk (has exps exp-name) (cat "Missing export \"" exp-name "\"")))
+           (start (get exps exp-name)))
+      (chk (bfs-reaches mod target-fidx (put (map) start t) (vec start) 0)
+           (cat "Export \"" exp-name "\" does not reach audited function index " (str target-fidx)))))
+
+  ;; ---- Whole-module SIMD counts ----
+
+  ;; Count bodies with SIMD ops, any f64x2/bitmask, and both op-a and op-b.
+  (def- count-simd-loop ((bodies (vec WasmBody)) (i i64) (op-a i64) (op-b i64)
+                         (both i64) (any-simd i64) (any-f64 i64)) -> (vec i64)
+    (if (fx>= i (len bodies))
+      (vec both any-simd any-f64)
+      (let* ((dec (decode-func-body-full (WasmBody-bytes (at bodies i))))
+             (ops (DecBody-simd-ops dec))
+             (ks (map-keys ops))
+             (has-any (or (fx> (len ks) 0) (DecBody-has-v128 dec)))
+             (has-f64 (any-f64x2-p ks))
+             (has-both (and (has ops op-a) (has ops op-b))))
+        (count-simd-loop bodies (fx+ i 1) op-a op-b
+          (if has-both (fx+ both 1) both)
+          (if has-any (fx+ any-simd 1) any-simd)
+          (if has-f64 (fx+ any-f64 1) any-f64)))))
+
+  ;; Return true if any sub-opcode in ks is f64x2.* or i64x2.bitmask.
+  (def any-f64x2-p ((ks (list i64))) -> bool
+    (cond
+      ((null ks) nil)
+      ((f64x2-or-mask-p (car ks)) t)
+      (t (any-f64x2-p (cdr ks)))))
+
+  ;; Return (vec both any-simd any-f64x2-or-mask) across entire Wasm module.
+  (def count-simd-bodies ((wasm-bytes str) (op-a i64) (op-b i64)) -> (vec i64)
+    (let ((mod (parse-wasm-module wasm-bytes)))
+      (count-simd-loop (WasmMod-bodies mod) 0 op-a op-b 0 (if (WasmMod-has-simd-tg mod) 1 0) 0))))

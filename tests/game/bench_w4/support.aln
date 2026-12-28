@@ -1,0 +1,58 @@
+;;; tests/game/bench_w4/support.aln -- Shared types, assertions and runs of the command under test for
+;;; bench_w4_test.aln.
+
+(module bench_w4.support
+  (import sh :as sh)
+  (export check-dir-entries Ctx ctx-cmd ctx-env ctx-mock-worker ctx-node ctx-repo ctx-root ctx-wasm ctx-worker
+          EnvPairs ExecRes has-text in-root invoke make-ctx require skip-check StrList tool! under)
+
+  (type StrList (list str))
+
+  (type EnvPairs (list (pair str (? str))))
+
+  (type ExecRes (tuple i64 str str))
+
+  ;; Shared test fixture paths and command prefix (compiled ELF or alien-run).
+  (struct Ctx (repo str) (root str) (wasm str) (worker str) (mock-worker str) (node str) (cmd StrList) (env EnvPairs))
+
+  ;; Raises immediately with a clear label when an assertion fails.
+  (def require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "bench_w4_test: " label))))
+
+  ;; Prints a standardized AGENTS.md skip line and returns 1 skipped check.
+  (def skip-check ((check str) (tool str)) -> i64 !io
+    (print (cat "[SKIP] " check ": " tool " not found"))
+    1)
+
+  ;; Runs a setup command and requires exit status 0.
+  (def tool! ((argv StrList)) -> bool !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (require (fx= (at r 0) 0) (cat (string-join argv " ") " failed: " (at r 2)))))
+
+  ;; Joins a relative path beneath the suite's temp root.
+  (def in-root ((c Ctx) (rel str)) -> str
+    (cat (ctx-root c) "/" rel))
+
+  ;; Prepends wrapper argv words (prlimit, strace, /bin/sh -c, etc.) before ctx-cmd.
+  (def under ((c Ctx) (words StrList)) -> Ctx
+    (make-ctx (ctx-repo c) (ctx-root c) (ctx-wasm c) (ctx-worker c) (ctx-mock-worker c) (ctx-node c)
+      (append words (ctx-cmd c)) (ctx-env c)))
+
+  ;; Invokes the command under test in cwd with a 90s timeout.
+  (def invoke ((c Ctx) (cwd str) (args StrList)) -> ExecRes !exec
+    (sh/exec-in-dir cwd (ctx-env c)
+      (append (list "timeout" "-k" "2" "90") (append (ctx-cmd c) args)) ""))
+
+  ;; True when every string in xs appears in ys.
+  (def- all-in? ((xs StrList) (ys StrList)) -> bool
+    (or (null xs) (and (not (null (member (car xs) ys))) (all-in? (cdr xs) ys))))
+
+  ;; Verifies directory dir contains exactly the expected filenames (order-independent; zero leaked temps).
+  (def check-dir-entries ((dir str) (want StrList) (label str)) -> bool !fs-ro
+    (let ((ents (sys-readdir-result dir)))
+      (require (and (fx= (length ents) (length want)) (all-in? ents want) (all-in? want ents))
+        (cat label ": dir entries " (format-sexp ents) " != " (format-sexp want)))))
+
+  ;; True when s contains needle.
+  (def has-text ((s str) (needle str)) -> bool
+    (fx>= (string-find s needle 0) 0)))

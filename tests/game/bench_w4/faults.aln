@@ -1,0 +1,85 @@
+;;; tests/game/bench_w4/faults.aln -- Write, sync, rename, cleanup and randomness faults from strace for
+;;; bench_w4_test.aln.
+
+(module bench_w4.faults
+  (import sh :as sh)
+  (import bench_w4.support :only (check-dir-entries Ctx ctx-cmd ctx-env ctx-mock-worker ctx-node ctx-repo ctx-root
+                                  ctx-wasm ctx-worker has-text in-root invoke make-ctx require skip-check StrList
+                                  tool! under))
+  (import bench_w4.preflight :only (Tools tools-strace))
+  (export check-fault-injection)
+
+  ;; Runs --out-json with strace options that inject faults into the runner, but not its children, and returns its stderr.
+  ;; The run must fail and leave the old report.
+  (def- run-fault ((c Ctx) (strace-bin str) (label str) (injects StrList) (out-f str)) -> str (!fs !fs-ro !exec)
+    (progn
+      (tool! (list "mkdir" "-p" "--" (sh/dirname out-f)))
+      (write-file out-f "untouched")
+      (let ((r (invoke (under c (append (list strace-bin "--quiet=all" "-o" "/dev/null") injects))
+                 (in-root c "work")
+                 (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c)
+                       "--out-json" out-f))))
+        (require (and (fx= (at r 0) 1) (equal (at r 1) ""))
+          (cat "fault " label " expected rc 1, got " (str (at r 0)) " err=" (at r 2)))
+        (require (equal (read-file out-f) "untouched") (cat "fault " label " output changed"))
+        (at r 2))))
+
+  ;; Injects one fault and verifies the diagnostic and that no temporary file stays.
+  (def- fault-case ((c Ctx) (strace-bin str) (label str) (inj str) (want-err str)) -> bool (!fs !fs-ro !exec)
+    (let* ((fdir (in-root c "fault"))
+           (err (run-fault c strace-bin label (list "-e" inj) (cat fdir "/out.json"))))
+      (require (has-text err want-err) (cat "fault " label " missing '" want-err "': " err))
+      (check-dir-entries fdir (list "out.json") (cat "fault " label " zero temps"))
+      (tool! (list "rm" "-rf" "--" fdir))))
+
+  ;; When the temporary file can be neither written nor removed, the message names it.
+  (def- check-failed-cleanup ((c Ctx) (strace-bin str)) -> bool (!fs !fs-ro !exec)
+    (let* ((fdir (in-root c "fault_left"))
+           (err (run-fault c strace-bin "failed cleanup"
+                  (list "-e" "inject=pwrite64:error=ENOSPC" "-e" "inject=unlinkat:error=EIO") (cat fdir "/out.json")))
+           (_rm (sys-unlink (cat fdir "/out.json")))
+           (left (sys-readdir-result fdir)))
+      (require (and (not (numberp left)) (fx= (length left) 1)
+                    (has-text err (cat "temporary file left at " fdir "/" (car left))))
+        (cat "failed cleanup must name the file it left: " err))
+      (tool! (list "rm" "-rf" "--" fdir))))
+
+  ;; SIGKILL at fsync, the runner's only fsync, leaves the temporary file behind. That is accepted, and the docs say so.
+  ;; The old report must stay whole and the scratch directory must go.
+  (def- check-sigkill-mid-fsync ((c Ctx) (strace-bin str)) -> bool (!fs !fs-ro !exec)
+    (let* ((sdir (in-root c "kill_fsync"))
+           (odir (cat sdir "/out"))
+           (tiso (cat sdir "/tmp"))
+           (out-f (cat odir "/out.json")))
+      (tool! (list "mkdir" "-p" "--" odir tiso))
+      (write-file out-f "untouched")
+      (let* ((r (invoke (make-ctx (ctx-repo c) (ctx-root c) (ctx-wasm c) (ctx-worker c) (ctx-mock-worker c) (ctx-node c)
+                          (append (list strace-bin "--quiet=all" "-o" "/dev/null"
+                                        "-e" "inject=fsync:signal=SIGKILL")
+                            (ctx-cmd c))
+                          (append (ctx-env c) (list (cons "TMPDIR" tiso))))
+                  (in-root c "work")
+                  (list "--engine" (ctx-node c) "--wasm" (ctx-wasm c) "--worker-script" (ctx-mock-worker c)
+                        "--out-json" out-f)))
+             (left (sys-readdir-result odir)))
+        (require (and (fx= (at r 0) 137) (equal (at r 1) ""))
+          (cat "SIGKILL mid-fsync: rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))
+        (require (equal (read-file out-f) "untouched") "SIGKILL mid-fsync preserved out")
+        (require (and (not (numberp left)) (fx= (length left) 2) (not (null (member "out.json" left))))
+          (cat "SIGKILL mid-fsync must leave just the report and its temporary file: " (format-sexp left)))
+        (check-dir-entries tiso nil "SIGKILL mid-fsync zero scratch dirs")
+        (tool! (list "rm" "-rf" "--" sdir)))))
+
+  ;; Injects write, sync, rename, cleanup and randomness faults, and kills the runner during fsync.
+  (def check-fault-injection ((c Ctx) (tools Tools)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((strace-bin (tools-strace tools)))
+      (if (null strace-bin)
+        (skip-check "fault-injection" "strace with working fault injection")
+        (progn
+          (fault-case c strace-bin "pwrite64:ENOSPC" "inject=pwrite64:error=ENOSPC" "write failed")
+          (fault-case c strace-bin "fsync:EIO" "inject=fsync:error=EIO" "fsync failed (errno 5)")
+          (fault-case c strace-bin "renameat2:EACCES" "inject=renameat2:error=EACCES" "rename failed (errno 13)")
+          (fault-case c strace-bin "getrandom:ENOSYS" "inject=getrandom:error=ENOSYS" "bench_w4.aln: error: ")
+          (check-failed-cleanup c strace-bin)
+          (check-sigkill-mid-fsync c strace-bin)
+          0)))))
