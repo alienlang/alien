@@ -210,18 +210,62 @@
 (def- lives ((c int) (kind i64) (i i64) (n i64)) -> i64 !ffi
   (if (fx= i n) 0 (let ((r (life c kind))) (if (fx= r 0) (lives c kind (fx+ i 1) n) (fx+ (fx* 10 i) r)))))
 
+;; What a line of /proc/self/task/<id>/stat says of its thread: 1 it lives, 0 it is on its way out, -1 no such line. Its flags are
+;; field 9, the seventh after the name, which may hold spaces and parentheses itself. PF_EXITING is 4.
+(def- stat-live ((txt str)) -> i64
+  (let* ((p (last-paren txt (fx- (len txt) 1))) (flags (if (fx< p 0) -1 (digits txt (after-spaces txt p 7) -1))))
+    (cond ((fx< flags 0) -1) ((fx= (fxand flags 4) 0) 1) (t 0))))
+
+;; The position of the last ")" of txt at or before i, or -1.
+(def- last-paren ((txt str) (i i64)) -> i64 (if (or (fx< i 0) (fx= (byte txt i) 41)) i (last-paren txt (fx- i 1))))
+
+;; The position after the next n spaces of txt from i on, or its length.
+(def- after-spaces ((txt str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i (len txt)) (len txt)) ((fx= n 0) i) (t (after-spaces txt (fx+ i 1) (if (fx= (byte txt i) 32) (fx- n 1) n)))))
+
+;; stat-live of thread id of this process. A thread that ended since its directory was listed fails the open with ENOENT or the
+;; read with ESRCH (3), and counts as on its way out. Any other failure is -1.
+(def- task-live ((id str)) -> i64 !ffi
+  (let ((fd (tf/fd-open (cat "/proc/self/task/" id "/stat") 0)))
+    (if (fx< fd 0)
+      (if (fx= (tf/errno) (tf/enoent)) 0 -1)
+      (let* ((b (tf/xalloc 4096)) (n (c-ro-read fd b 4095)) (gone (and (< n 0) (fx= (tf/errno) 3)))
+             (r (cond (gone 0) ((> n 0) (stat-live (ffi-read-str b (tf/i64-of n)))) (t -1))))
+        (tf/fd-close fd) (tf/xfree b)
+        r))))
+
+;; k plus the number of threads in ids that live, or -1 if one of them cannot be read.
+(def- count-live ((ids (list str)) (k i64)) -> i64 !ffi
+  (cond ((null ids) k)
+        ((equal (sub (car ids) 0 1) ".") (count-live (cdr ids) k))
+        (t (let ((r (task-live (car ids)))) (if (fx< r 0) -1 (count-live (cdr ids) (fx+ k r)))))))
+
+;; The number of threads of this process that are not on their way out, or -1 where the system does not tell. Linux marks a
+;; thread as exiting before it wakes pthread_join, so a joined thread is never in this number and nothing has to wait for it.
+(def- live-threads () -> i64 !ffi
+  (let ((rd (tf/read-dir-checked "/proc/self/task"))) (if (car rd) (count-live (cdr rd) 0) -1)))
+
+;; Checks stat-live on lines with a hostile thread name, both flag values, and lines that are cut short.
+(def- check-stat-live ((chk int)) -> bool (!io !ffi)
+  (let ((name "7 (a) R 1 (4) b)"))
+    (tf/chk-ok chk (and (fx= (stat-live (cat name " S 1 7 7 0 -1 4194368 4 4 4")) 1) (fx= (stat-live (cat name " S 1 7 7 0 -1 4194372 0 0 0")) 0)
+                        (fx= (stat-live (cat name " S 1 7 7 0 -1 ")) -1) (fx= (stat-live "") -1))
+               "the flags of a thread are found after any name")))
+
 ;; The number of threads once it is want, or after n more tries 1 ms apart. The kernel wakes pthread_join before it takes the
 ;; ended thread out of this number, so a read right after a join may still count it. A leaked thread stays in the number.
 (def- threads-settle ((want i64) (n i64)) -> i64 (!fs-ro !ffi)
   (let ((k (status-of "Threads:")))
     (if (or (fx= k want) (fx<= n 0)) k (progn (c-ro-usleep 1000) (threads-settle want (fx- n 1))))))
 
-;; 200 lives in one process, which keep neither memory nor threads: thr is the number of threads before the first shell.
-;; 4 MiB covers what the garbage-collected heaps may keep. Memory is read first, as threads-settle allocates.
-(def- check-cycles ((chk int) (c int) (mem bool) (thr i64)) -> bool (!io !fs-ro !ffi)
+;; 200 lives in one process, which keep neither memory nor threads: before the first shell, live was the result of live-threads
+;; and all the number of threads. If live is -1, only all can be compared, and it needs time to settle.
+;; 4 MiB covers what the garbage-collected heaps may keep. Memory is read first, as counting threads allocates.
+(def- check-cycles ((chk int) (c int) (mem bool) (live i64) (all i64)) -> bool (!io !fs-ro !ffi)
   (tf/chk-ok chk (fx= (lives c 0 0 20) 0) "20 open and shutdown cycles")
   (let* ((vm (status-of "VmSize:")) (rss (status-of "VmRSS:")) (r (lives c 0 20 200))
-         (dvm (fx- (status-of "VmSize:") vm)) (drss (fx- (status-of "VmRSS:") rss)) (now (threads-settle thr 5000)))
+         (dvm (fx- (status-of "VmSize:") vm)) (drss (fx- (status-of "VmRSS:") rss))
+         (thr (if (fx> live 0) live all)) (now (if (fx> live 0) (live-threads) (threads-settle all 5000))))
     (tf/chk-ok chk (fx= r 0) (cat "200 open and shutdown cycles (cycle * 10 + step: " (str r) ")"))
     (tf/chk-ok chk (and (fx> thr 0) (fx= now thr)) (cat "cycles leave no thread: " (str thr) " before, " (str now) " after"))
     (if mem
@@ -728,12 +772,13 @@
 (def main () -> i64 (!io !fs-ro !ffi !try !actors)
   (let* ((av (sys-argv)) (level (nth 1 av)) (kind (nth 2 av)) (mem (equal (nth 3 av) "mem")) (so (nth 4 av))
          (chk (tf/chk-new)) (dir (tf/mktemp-dir "adm_reopen_")) (c (ctx-new dir (equal kind "seal")))
-         (thr (status-of "Threads:")) (sh (shell-new c 0)))
+         (live (live-threads)) (all (status-of "Threads:")) (sh (shell-new c 0)))
     (tf/chk-ok chk (and (not (= sh 0)) (equal (str (c-ro-prof sh)) level)) "the first shell has the profile of this build")
     (tf/chk-ok chk (and (db-create c sh "a") (db-create c sh "b") (fx= (c-ro-sh-del sh) 0))
                "the first shell creates two databases")
     (if mem (check-fork chk c) t)
-    (check-cycles chk c mem thr)
+    (check-stat-live chk)
+    (check-cycles chk c mem live all)
     (check-two chk c 0 "worker shells")
     (check-two chk c 1 "direct shells")
     (check-statuses chk c 0 dir) (check-statuses chk c 1 dir) (check-damage chk c 0 dir) (check-damage chk c 1 dir)
