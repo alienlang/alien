@@ -1,0 +1,38 @@
+;;; Traces the Mamba-2, MXFP4, quantization-suite, W8A8 and vision verbs of ext/ml/alien_ml_rt.c on a recording CUDA driver.
+;;;
+;;;   quant_driver CASES RUNS CASE [tables]
+;;;
+;;; CASES has one case in each line. RUNS runs of each case, and with more than one run each argument at each bound, give one
+;;; line with the digest of the trace and that of errno and the FP exception flags. CASE -1 is all cases and the checks, any
+;;; other number shows the trace of that case. With `tables` the trace has the hash of uploaded tables, which depend on libm.
+
+(import w52_pure_drivers.trace_kit :as k)
+(import w52_pure_drivers.requests :as q)
+(import w52_pure_drivers.cuda_recorder :as r)
+(import w52_pure_drivers.quant_session :as f)
+(import w52_pure_drivers.quant_runner :as run)
+(import w52_pure_drivers.quant_checks :as check)
+
+;; All runs of case c: runs plain and seeded ones, then one for each argument at each bound.
+(def- run-request! ((c str) (runs i64)) -> bool !ffi
+  (let ((arguments (fx- (len (run/request-last (run/build c))) 3)))
+    (k/times (i 0 (fx+ runs (if (fx> runs 1) (fx* arguments (len (run/bounds))) 0))) (run/run-case c i runs))))
+
+;; Command line entry point.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (cases (q/read-cases (nth 0 args))) (runs (k/small (int (nth 1 args)))) (only (k/small (int (nth 2 args)))))
+    (k/cell! runtime (k/new (k/size-of "RtState")))
+    (k/cell! cublaslt (k/new (k/size-of "RtCublasLt")))
+    (k/cell! entries (k/symbol "trace_entries"))
+    (k/cell! blas (k/symbol "trace_blas_calls"))
+    (k/cell! spacing 9007199254740992)
+    (k/cell! arena 87960930222080)
+    (k/cell! alloc-error 700)
+    (k/cell! print (if (fx= only -1) 0 1))
+    (k/cell! show-tables (if (fx> (len args) 3) 1 0))
+    (q/run-requests! (lambda ((c str) (_n i64)) -> any (run-request! c runs)) cases 0 only)
+    (if (fx= only -1) (check/check-all cases) nil)
+    (r/free-tables!)
+    (k/free! (k/cell cublaslt))
+    (k/free! (f/session))
+    0))

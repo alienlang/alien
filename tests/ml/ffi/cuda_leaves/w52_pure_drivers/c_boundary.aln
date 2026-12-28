@@ -1,0 +1,87 @@
+;;; The C that the trace drivers cannot replace, as two kinds of short C files.
+;;;
+;;; Two callback types have more parameters than the 16 of an Alien callback, and one has 18: blas-boundary hands their words
+;;; to the driver as an array. The dispatchers under test are static functions of ext/ml/alien_ml_rt.c, and a few functions
+;;; that they call have to be the driver's: a runtime boundary includes that file with those calls renamed, and lists the
+;;; addresses that the driver calls.
+
+(module w52_pure_drivers.c_boundary
+  (export blas-boundary flash-boundary quant-boundary)
+
+  ;; cuBLAS entry points with 18, 19 and 23 parameters, for both suites.
+  (def blas-boundary () -> str
+    "#include \"rt_common.h\"
+int trace_blas(int call, const long long *words);
+static cublasStatus_t batched(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,
+                              int n, int k, const float *al, const float *a, int la, long long sa,
+                              const float *b, int lb, long long sb, const float *be, float *c,
+                              int lc, long long sc, int bc) {
+    return trace_blas(0,
+                      (long long[]){(intptr_t)h, ta, tb, m, n, k, (intptr_t)al, (intptr_t)a, la, sa,
+                                    (intptr_t)b, lb, sb, (intptr_t)be, (intptr_t)c, lc, sc, bc});
+}
+static cublasStatus_t ex(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n,
+                         int k, const void *al, const void *a, cudaDataType_t at, int la,
+                         const void *b, cudaDataType_t bt, int lb, const void *be, void *c,
+                         cudaDataType_t ct, int lc, cublasComputeType_t type,
+                         cublasGemmAlgo_t algo) {
+    return trace_blas(1, (long long[]){(intptr_t)h, ta, tb, m, n, k, (intptr_t)al, (intptr_t)a, at,
+                                       la, (intptr_t)b, bt, lb, (intptr_t)be, (intptr_t)c, ct, lc,
+                                       type, algo});
+}
+static cublasStatus_t exb(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,
+                          int n, int k, const void *al, const void *a, cudaDataType_t at, int la,
+                          long long sa, const void *b, cudaDataType_t bt, int lb, long long sb,
+                          const void *be, void *c, cudaDataType_t ct, int lc, long long sc, int bc,
+                          cublasComputeType_t type, cublasGemmAlgo_t algo) {
+    return trace_blas(
+        2, (long long[]){(intptr_t)h, ta, tb, m,           n,  k,    (intptr_t)al, (intptr_t)a,
+                         at,          la, sa, (intptr_t)b, bt, lb,   sb,           (intptr_t)be,
+                         (intptr_t)c, ct, lc, sc,          bc, type, algo});
+}
+void *const trace_blas_calls[] = {(void *)batched, (void *)ex, (void *)exb};
+")
+
+  ;; The runtime with the driver's stand-ins for the sm_90a kernel pack, and what the FlashAttention driver calls.
+  (def flash-boundary () -> str
+    "#include \"rt_common.h\"
+#include \"rt_cublas.h\"
+#include \"rt_cuda_sm90a_wgmma.h\"
+extern __typeof__(rt_cuda_sm90a_wgmma_init) trace_hopper_init;
+extern __typeof__(rt_cuda_sm90a_wgmma_free) trace_hopper_free;
+extern __typeof__(rt_cuda_sm90a_dense_bshd_attn_fwd) trace_hopper_fwd;
+extern __typeof__(rt_cuda_sm90a_dense_bshd_attn_fp8_fwd) trace_hopper_fp8;
+#define rt_cuda_sm90a_wgmma_init trace_hopper_init
+#define rt_cuda_sm90a_wgmma_free trace_hopper_free
+#define rt_cuda_sm90a_dense_bshd_attn_fwd trace_hopper_fwd
+#define rt_cuda_sm90a_dense_bshd_attn_fp8_fwd trace_hopper_fp8
+#define main rt_daemon_main
+#include \"alien_ml_rt.c\"
+#undef main
+void *const trace_entries[] = {
+    (void *)rt_flash_b128_try_dispatch, (void *)rt_cuda_flash_try_dispatch,
+    (void *)rt_cuda_xform_try_dispatch, (void *)rt_sk_chain_teardown,
+    (void *)rt_cu_module_fns,           (void *)rt_cuda_init_ex,
+    (void *)rt_cu_dl_ref_dec,           (void *)rt_cuda_cast_unbind,
+    (void *)rt_ck_ht_pack_lk,           (void *)rt_make_handle,
+    (void *)RT_CUDA_FLASH_PTX,
+};
+")
+
+  ;; The runtime with the driver's cuBLAS loader, and what the quantization driver calls.
+  (def quant-boundary () -> str
+    "#include \"rt_common.h\"
+#include \"rt_cublas.h\"
+#include \"rt_path_guard.h\"
+bool trace_cublas_init(RtState *st);
+#define rt_cublas_init(st) trace_cublas_init(st)
+#define main rt_daemon_main
+#include \"alien_ml_rt.c\"
+#undef main
+void *const trace_entries[] = {
+    (void *)rt_cuda_mamba2_try_dispatch, (void *)rt_cuda_w8a8_try_dispatch,
+    (void *)rt_cuda_mxfp4_try_dispatch,  (void *)rt_cuda_qs_try_dispatch,
+    (void *)rt_cuda_vitf_try_dispatch,   (void *)rt_cuda_mxfp4_shutdown,
+    (void *)rt_cublaslt_shutdown,        (void *)rt_make_handle,
+};
+"))

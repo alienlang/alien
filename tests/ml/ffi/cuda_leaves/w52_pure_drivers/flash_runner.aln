@@ -1,0 +1,205 @@
+;;; One traced FlashAttention, XFORM or start-up request: its GPU model, environment and driver faults, the seeded changes, and
+;;; what the trace shows of the session afterwards.
+
+(module w52_pure_drivers.flash_runner
+  (import str :as s)
+  (import w52_pure_drivers.trace_kit :as k)
+  (import w52_pure_drivers.requests :as q)
+  (import w52_pure_drivers.flash_session :as f)
+  (import w52_pure_drivers.fp_state :as fp)
+  (export Fault make-fault no-fault build run-case bounds gpus)
+
+  (extern-c c-setenv "setenv" ((name c-str) (v c-str) (over i32)) -> i32)
+  (extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+  ;; What goes wrong in a valid request: the driver call that fails, the load without a module, and 1 + the sm_90a pack of a
+  ;; request that is being captured. 0 is nothing.
+  (struct Fault (call i64) (load i64) (capture i64))
+  (def no-fault () -> Fault (make-fault 0 0 0))
+
+  ;; Number of GPU models. Runs 0 to 9 are valid: on each model, first cold and then warm.
+  (def gpus () -> i64 5)
+  (def- plain-runs () -> i64 10)
+
+  ;; Tokens that replace others.
+  (def- edges () -> (vec str)
+    '#("0" "1" "-1" "2147483647" "2147483648" "-2147483649" "9223372036854775807" "9223372036854775808" "abc" "" "1e39" "1e300" "nan" "inf"
+       "-inf" "-0.0" "2.36e38" "-1e-9" "0.5" "2" "3" "7" "8" "16" "31" "64" "65535" "65536" "1.5x" " 1" "+1" "16777217" "9" "0x10" "1024"
+       "1e-46" "01" "bshd" "accum" "bshd_accum" "1+" "+" "128" "256" "f32" "bf16"))
+
+  ;; Both sides of the integer bounds of the verbs. Each argument takes each of them.
+  (def bounds () -> (vec int)
+    '#(-1 0 1 2 3 4 7 8 16 32 64 127 128 129 256 257 1024 1025 4096 4097 8192 8193 65535 65536 65537 1048576 16777216 1000000000 1000000001
+       1073741823 1073741824 1073741825 2147483647 2147483648 9223372036854775807))
+
+  ;; Handle of tensor n in generation gen.
+  (def- handle ((n i64) (gen i64)) -> str !ffi (str (call-c-fn (c-fn (i32 u64) -> u64) (f/entry make-handle) n gen)))
+
+  ;; Tokens of request c, and its tensors as the first slots of the session.
+  (def build ((c str)) -> (pair (vec str) i64) !ffi (build-tokens (s/split-str c " ") (vec "V1" "1") 0))
+  (def- build-tokens ((xs (list str)) (toks (vec str)) (ns i64)) -> (pair (vec str) i64) !ffi
+    (cond
+      ((null xs) (cons toks ns))
+      ((s/starts-with (car xs) "$")
+       (progn (q/tensor! (f/session) (fx+ ns 1) (car xs)) (build-tokens (cdr xs) (q/with-token toks (handle (fx+ ns 1) 1)) (fx+ ns 1))))
+      (t (build-tokens (cdr xs) (q/with-token toks (car xs)) ns))))
+
+  ;; Hands a request to the three dispatchers in the daemon's order.
+  (def- dispatch ((toks int) (n i64) (payload int) (code int) (message int) (size i64)) -> i64 !ffi
+    (let* ((st (f/session)) (verb (k/elem toks 2))
+           (flash (lambda ((g int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 c-ptr c-ptr u64) -> i32) g st verb toks n code message size)))
+           (r (flash (f/entry b128-dispatch))) (r (if (fx= r 0) (flash (f/entry flash-dispatch)) r)))
+      (if (fx= r 0)
+        (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) (f/entry xform-dispatch) st verb toks n payload 2048 code
+                   message size)
+        r)))
+
+  ;; The same, keeping errno and the FP exception flags of the call.
+  (def- watched-dispatch ((toks int) (n i64) (payload int) (code int) (message int) (size i64)) -> i64 !ffi
+    (fp/begin!)
+    (let ((r (dispatch toks n payload code message size))) (fp/end!) r))
+
+  ;; One seeded change of the tokens toks or of the ns tensors.
+  (def- mutate ((toks (vec str)) (ns i64)) -> (vec str) !ffi
+    (let ((k (k/random 12)) (n (len toks)))
+      (cond
+        ((and (fx< k 7) (fx> n 3))
+         (let* ((i (fx+ 3 (k/random (fx- n 3)))) (edge (k/random (len (edges)))) (tensor (k/random (fx+ ns 1))) (stale (k/random 8))
+                (off (k/random 6)))
+           (q/replace-token toks i
+             (if (or (fx< k 5) (fx= tensor 0)) (at (edges) edge)
+               (cat (handle tensor (if (fx= stale 0) 2 1)) (cond ((fx< off 4) "") ((fx< off 5) "+8") (t "+1")))))))
+        ((and (fx< k 11) (fx> ns 0))
+         (q/change-tensor! (f/session) ns '#(dtype off-by-one half twice readonly moved shared host 1024-fold)
+           (vec (k/enum "DT_F32") (k/enum "DT_BF16") (k/enum "DT_I32") (k/enum "DT_I64") (k/enum "DT_U8")))
+         toks)
+        ((fx= (k/random 3) 0) (q/change-verb toks 5))
+        ((fx>= n 60) toks)
+        ((fx= (k/random 2) 1) (q/with-token toks (at (edges) (k/random (len (edges))))))
+        ((fx> n 3) (q/without-last toks))
+        (t toks))))
+
+  ;; Applies n changes.
+  (def- mutate-times ((toks (vec str)) (ns i64) (n i64)) -> (vec str) !ffi
+    (if (fx= n 0) toks (mutate-times (mutate toks ns) ns (fx- n 1))))
+
+  ;; Sets or clears a switch of the runtime: 0 and 1 and 2 give "1", "0" and "10".
+  (def- pick-env! ((name str) (how i64)) -> i64 !ffi
+    (if (fx< how 3) (c-setenv name (at '#("1" "0" "10") how) 1) (c-unsetenv name)))
+  (def- switches () -> (vec str)
+    '#("ALIEN_ML_FORCE_GQA8_TC" "ALIEN_ML_FA_GQA_DECODE" "ALIEN_ML_FA_B128" "ALIEN_ML_FLASH_BWD_V2" "ALIEN_ML_FA4_SM100" "ALIEN_ML_FA4_CG2"))
+
+  ;; Loads the modules and buffers of the request without a trace, in both determinism modes. An accumulating backward pass
+  ;; also needs the delta of an earlier pass over the same slots.
+  (def- warm-up! ((c str) (plain bool)) -> (pair (vec str) i64) !ffi
+    (let ((st (f/session)) (mode (k/field (f/session) "RtState.deterministic")))
+      (k/cell! capturing 0)
+      (k/times (m 0 2) (k/field! st "RtState.deterministic" m) (q/quiet-reply dispatch (car (build c)) 2048))
+      (k/field! st "RtState.deterministic" mode)
+      (let* ((request (build c)) (toks (car request)) (last (at toks (fx- (len toks) 1))))
+        (k/field! st "RtState.poisoned" 0)
+        (cond
+          ((equal last "bshd_accum") (q/quiet-reply dispatch (q/replace-token toks (fx- (len toks) 1) "bshd") 2048))
+          ((equal last "accum") (q/quiet-reply dispatch (q/without-last toks) 2048))
+          (t nil))
+        (k/field! st "RtState.cuda_launches" 0)
+        (k/field! st "RtState.cublas_calls" 0)
+        (k/times (i 1 (fx+ (cdr request) 1))
+          (if (and (not plain) (not (fx= (k/random 4) 0))) (k/field! (q/slot st i) "RtSlot.flash_delta_ready" 0) 0))
+        request)))
+
+  ;; "1" when the member is set.
+  (defmacro flag (p name) (list 'if (list '= (list 'k/field p name) 0) "0" "1"))
+  (defmacro number (p name) (list 'str (list 'k/signed32 (list 'k/field p name))))
+
+  ;; How many of the n handles at p are set.
+  (def- loaded ((p int) (n i64) (acc i64)) -> str !ffi
+    (if (fx= n 0) (str acc) (loaded p (fx- n 1) (if (= (k/elem p (fx- n 1)) 0) acc (fx+ acc 1)))))
+
+  ;; What the trace shows of the session after a request.
+  (def- session-text ((st int)) -> str !ffi
+    (let ((b (k/field st "RtState.flash_b128_state")))
+      (cat " S" (flag st "RtState.cu.flash.mod") (flag st "RtState.cu.flash.bwd_v2_mod") (flag st "RtState.cu.flash.det_mod")
+           (flag st "RtState.cu.splitk.mod") (flag st "RtState.cu.splitk.gqa8_mod") (flag st "RtState.cu.xform_mod")
+           " g16=" (number st "RtState.cu.splitk.gqa16_launches") " sk=" (number st "RtState.cu.splitk.sm_count") ","
+           (str (k/field st "RtState.cu.splitk.scratch_O_bytes")) "," (str (k/field st "RtState.cu.splitk.scratch_meta_bytes")) ","
+           (number st "RtState.cu.splitk.used_in_cgraph") "," (number st "RtState.cu.splitk.force_gqa8_tc")
+           " v2=" (number st "RtState.cu.flash.bwd_v2_launches") " det=" (number st "RtState.cu.flash.det_launches") ","
+           (number st "RtState.cu.xform_det_launches")
+           " xf" (loaded (k/addr st "RtState.cu.xform_fn") (k/count-of "RtState.cu.xform_fn") 0) ","
+           (loaded (k/addr st "RtState.cu.xform_hot_fn") (k/count-of "RtState.cu.xform_hot_fn") 0)
+           " x=" (number st "RtState.cu.xform_sm_count") " w" (flag st "RtState.cu.sm90a_wgmma") (number st "RtState.cu.sm90a_tried")
+           (if (= b 0) ""
+             (cat " b" (flag b "RtFlashB128State.bf16_mod") (flag b "RtFlashB128State.fp8_mod") (number b "RtFlashB128State.bf16_tried")
+                  (number b "RtFlashB128State.fp8_tried") " cc" (number b "RtFlashB128State.cc_major")
+                  " vt" (str (k/field b "RtFlashB128State.vt_scratch_bytes")) " r" (number b "RtFlashB128State.vt_retired_len")
+                  " fns" (flag b "RtFlashB128State.fn_bf16_bhsd") (flag b "RtFlashB128State.fn_bf16_bshd")
+                  (flag b "RtFlashB128State.fn_decode_gqa8") (flag b "RtFlashB128State.fn_decode_gqa16")
+                  (flag b "RtFlashB128State.fn_fp8_fwd") (flag b "RtFlashB128State.fn_fp8_vt"))))))
+
+  ;; Epoch and delta state of tensors i to ns.
+  (def- slots-text ((i i64) (ns i64) (acc str)) -> str !ffi
+    (if (fx> i ns) acc
+      (let ((p (q/slot (f/session) i)))
+        (slots-text (fx+ i 1) ns (cat acc " " (number p "RtSlot.last_use_epoch") "." (number p "RtSlot.flash_delta_ready"))))))
+
+  ;; Handles that the captured graph recorded, from number i on.
+  (def- handles-text ((g int) (i i64) (acc str)) -> str !ffi
+    (if (= i (k/field g "RtCudaGraph.n_flash_handles")) acc
+      (handles-text g (fx+ i 1) (cat acc " h" (str (k/elem (k/field g "RtCudaGraph.flash_handles") i))))))
+
+  ;; Dispatches the request and traces the request, its driver calls, the reply and the state of the session.
+  (def- traced! ((toks (vec str)) (ns i64) (plain bool) (warm bool) (capture bool)) -> i64 !ffi
+    (let ((st (f/session)))
+      (k/lg (at toks 2) (q/token-text toks 3 "") " [" (k/text-at (k/addr st "RtState.sm_arch") 16) " w" (if warm "1" "0") " c"
+            (if capture "1" "0") (str (k/cell capturing)) " d" (number st "RtState.deterministic") " f" (str (k/cell fail)) " m"
+            (str (fx+ (if (= (k/field st "RtState.cu.flash.mod") 0) 0 1) (if (= (k/field st "RtState.cu.xform_mod") 0) 0 2))) "] ->")
+      (k/cell! plain (if plain 1 0))
+      (let ((reply (q/call-with-reply watched-dispatch toks 256 2048)))
+        (k/cell! plain 0)
+        (fp/record!)
+        (k/lg (q/reply-fields reply) " n=" (str (k/field st "RtState.cuda_launches")) " gemm=" (str (k/field st "RtState.cublas_calls")) " p"
+              (number st "RtState.poisoned") " F" (number (f/graph) "RtCudaGraph.failed_capture"))
+        (k/lg (session-text st) (slots-text 1 ns "") (handles-text (f/graph) 0 "") "\n"))))
+
+  ;; Run i of request c. The first runs keep the request as it is, runs below sweep change it at random, and later ones put a
+  ;; bound in place of one argument.
+  (def run-case ((c str) (i i64) (sweep i64) (fault Fault)) -> i64 !ffi
+    (let* ((st (f/session)) (plain (fx< i (plain-runs))) (sweeping (fx>= i sweep)) (seeded (and (not plain) (not sweeping))))
+      (f/fresh! (if plain (fxmod i (gpus)) (k/random (gpus))))
+      (k/times (e 0 6) (pick-env! (at (switches) e) (cond ((not plain) (k/random 8)) ((and (fx>= i (gpus)) (fx< e 2)) 0) (t 3))))
+      (let* ((warm (if plain (fx>= i (gpus)) (or sweeping (not (fx= (k/random 6) 0)))))
+             (capture (if plain (fx> (fault-capture fault) 0) (and seeded warm (fx= (k/random 4) 0)))))
+        (k/field! st "RtState.comp_epoch" 7)
+        (k/field! st "RtState.tf32" (if plain 0 (k/random 2)))
+        (k/field! st "RtState.deterministic"
+          (if (if plain (and (fx>= i (gpus)) (fx= (fxmod i 2) 0)) (fx= (k/random 3) 0)) 1 0))
+        (k/cell! calls 0) (k/cell! fail 0) (k/cell! null-load 0)
+        (k/cell! hopper-init
+          (cond (plain (if (fx> (fault-capture fault) 0) (fx- (fault-capture fault) 1) 1)) ((fx= (k/random 4) 0) (k/random 3)) (t 1)))
+        (if (and (not plain) (fx= (k/random 16) 0)) (k/field! st "RtState.cublas.cublasGemmEx" 0) 0)
+        (if (and (not plain) (fx= (k/random 16) 0)) (k/field! st "RtState.cublas.loaded" 0) 0)
+        (let* ((request (if warm (warm-up! c plain) (build c))) (ns (cdr request))
+               (toks (cond (seeded (mutate-times (car request) ns (k/random 3)))
+                           (sweeping (let ((at-bound (fx- i sweep)) (n (len (bounds))))
+                                       (q/replace-token (car request) (fx+ 3 (fx/ at-bound n)) (str (at (bounds) (fxmod at-bound n))))))
+                           (t (car request)))))
+          (if seeded (break-session! st) nil)
+          (k/field! st "RtState.cu.is_capturing" (if capture 1 0))
+          (k/cell! capturing (if (or capture (and seeded (fx= (k/random 16) 0))) 1 0))
+          (k/field! st "RtState.cu.capturing_gid" 1)
+          (k/field! (f/graph) "RtCudaGraph.in_use" (if capture 1 0))
+          (k/cell! calls 0) (k/cell! loads 0) (k/cell! null-load (fault-load fault))
+          (k/cell! fail
+            (cond (plain (fault-call fault))
+                  ((and seeded (fx= (k/random 3) 0)) (fx+ 1 (k/random (if (fx= (k/random 3) 0) 60 6))))
+                  (t 0)))
+          (traced! toks ns plain warm capture)))))
+
+  ;; Seeded faults of the session: how sm_90a launches end, a failing capture query, and a CPU or mock session.
+  (def- break-session! ((st int)) -> bool !ffi
+    (k/cell! hopper (if (fx= (k/random 4) 0) (fx+ 1 (k/random 2)) 0))
+    (k/cell! query-fails (if (fx= (k/random 16) 0) 1 0))
+    (if (fx= (k/random 16) 0) (k/field! st "RtState.is_cuda" 0) 0)
+    (if (fx= (k/random 16) 0) (k/field! st "RtState.cu.is_mock" 1) 0)
+    t))

@@ -5,9 +5,8 @@
 ;;; Run from the repo root:
 ;;;   build/alien-run --lib-dir lib tests/ml/cpu/m14_w34_safety_safetensors_test.aln
 ;;;
-;;; 1. ext/ml/rt_path_guard.h: a Typed Alien-S driver (w23_pure_drivers/path_guard.als), linked with a small C boundary (below)
-;;;    that compiles the daemon in, checks
-;;;    `..` escapes, symlink escapes, embedded NUL bytes, the root jail (TMPDIR and ALIEN_ML_PATH_ROOTS), reserved and
+;;; 1. ext/ml/rt_path_guard.h: a Typed Alien-S driver (w23_pure_drivers/path_guard.als), linked with the unmodified daemon,
+;;;    checks `..` escapes, symlink escapes, embedded NUL bytes, the root jail (TMPDIR and ALIEN_ML_PATH_ROOTS), reserved and
 ;;;    daemon-owned write targets (also a symlink-configured cache dir), atomic 0600 commits, 8 threads committing into
 ;;;    the 64-file session table, and 8 racing first safetensors requests sharing one loader state.
 ;;;    The C part is built with strict C11 (-Wall -Wextra -Werror), then again under ASan+UBSan and under TSan. The driver
@@ -29,6 +28,7 @@
 
 (import sh :as sh)
 (import valgrind_support :as vgs)
+(import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
 (import str :as s)
 (import ml.safetensors :as st)
@@ -73,19 +73,20 @@
           (append (if (equal san "") nil (list (cons "harness ASan+UBSan" (cons "h_asan" (cons san (asan-flags))))))
                   (if (equal tsan "") nil (list (list "harness TSan" "h_tsan" tsan "-fsanitize=thread"))))))
 
-;; Compile jobs of the C boundary src. -O0 keeps every static function of the runtime with the C calling convention.
-(def- harness-jobs ((bs (list any)) (src str) (tmp str) (w2f (list str))) -> (list any) (!fs !fs-ro !exec)
+;; Compile jobs of the daemon, without its main. -O0 keeps every static function with the C calling convention.
+(def- harness-jobs ((bs (list any)) (tmp str) (w2f (list str))) -> (list any) (!fs !fs-ro !exec)
   (if (null bs) nil
     (let ((b (car bs)))
       (cons (job (str (nth 0 b))
                  (append (cdr (cdr b)) (append (strict-flags) (append (def-flags w2f nil)
-                                                                      (list "-O0" "-c" src "-o" (sh/path-join tmp (cat (nth 1 b) ".o")))))))
-            (harness-jobs (cdr bs) src tmp w2f)))))
+                                                                      (list "-O0" "-Dmain=alien_runtime_main" "-c" "ext/ml/alien_ml_rt.c" "-o"
+                                                                            (sh/path-join tmp (cat (nth 1 b) ".o")))))))
+            (harness-jobs (cdr bs) tmp w2f)))))
 
-;; Static functions of the runtime that path_guard.als calls, without the rt_ prefix, which Typed Alien-S reserves.
+;; Static functions of the runtime that path_guard.als calls, and its table of dtypes, without the rt_ prefix, which Typed Alien-S reserves.
 (def- driven-names () -> (list str)
   (list "pg_resolve" "pg_resolve_n" "pg_release" "pg_open_read" "pg_create_tmp" "pg_commit_tmp" "pg_cleanup_session" "st_state"
-        "st_side_get" "safetensors_teardown" "st_open_single_into" "st_close_file"))
+        "st_side_get" "safetensors_teardown" "st_open_single_into" "st_close_file" "st_dtypes"))
 
 ;; objcopy options that make each rt_<name> a global symbol drv_<name>. objcopy versions differ in which name selects it.
 (def- globalize-args ((names (list str))) -> (list str)
@@ -102,7 +103,7 @@
         (let ((r (sh/exec-timeout 300 nil (cons "objcopy" (append (globalize-args (driven-names)) (list obj))) "")))
           (check (cat "objcopy of " obj ": " (at r 2)) (fx= (at r 0) 0))
           (cons (job (cat "link " (str (nth 0 b)))
-                     (append (cdr (cdr b)) (cons obj (append objs (append drv (list "-pthread" "-ldl" "-lm" "-o" stem))))))
+                     (append (cdr (cdr b)) (cons obj (append objs (append drv (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" stem))))))
                 rest))))))
 
 ;; The fuzz harness stems under tests/ml/fuzz/.
@@ -122,7 +123,7 @@
     nil
     (let ((nm (car names)))
       (cons (job (cat "alien --lib " nm ".aln")
-                 (list alien "--lib" "--lib-prefix" (cat nm "_") "--lib-dir" "lib" "-O2" "--verify-ir"
+                 (list alien "--target" (ch/host-target) "--lib" "--lib-prefix" (cat nm "_") "--lib-dir" "lib" "-O2" "--verify-ir"
                        "--file" (cat "tests/ml/fuzz/" nm ".aln") "--out-obj" (sh/path-join tmp (cat nm "_aln.o"))))
             (aln-fuzz-jobs alien (cdr names) tmp)))))
 
@@ -702,25 +703,32 @@
          (paths (st-fixtures sess ln)))
     (run-st-each (built-harnesses tmp nil) sess paths 0)))
 
-;; Linker inputs of the Typed Alien-S driver w23_pure_drivers/<name>.als, whose entry is <name>_main: its object in tmp and the
+;; Linker inputs of the Typed Alien-S driver w23_pure_drivers/<name>.als, joined after the files parts, whose entry is <name>_main: its object in tmp and the
 ;; flags that build_als.aln prints. Raises when it doesn't build.
-(def- build-als-driver! ((alien str) (alien-run str) (tmp str) (name str)) -> (list str) !exec
-  (let ((r (sh/exec-timeout 300 nil (list alien-run "--lib-dir" "lib" "tests/ml/core/w23_pure_drivers/build_als.aln" alien
+(def- build-als-driver! ((alien str) (alien-run str) (tmp str) (name str) (parts (list str))) -> (list str) !exec
+  (let ((r (sh/exec-timeout 300 nil (append (list alien-run "--lib-dir" "lib" "tests/ml/core/w23_pure_drivers/build_als.aln" alien
                                           (sh/path-join tmp (cat name ".o")) (cat name "_main")
-                                          "tests/ml/core/w23_pure_drivers/prelude.als"
-                                          (cat "tests/ml/cpu/w23_pure_drivers/" name ".als")) "")))
+                                          "tests/ml/core/w23_pure_drivers/prelude.als")
+                                    (append parts (list (cat "tests/ml/cpu/w23_pure_drivers/" name ".als")))) "")))
     (if (fx= (at r 0) 0) (s/split-ws (str (at r 1))) (error (cat "building " name ".als: " (at r 1) (at r 2))))))
 
-;; Writes the C boundary and builds every harness, fuzzer and mock library in parallel.
+;; Linker inputs of path_guard.als. Its struct layout is that of the plain build of the daemon, and errno gets its real name.
+(def- path-guard-driver! ((alien str) (alien-run str) (tmp str)) -> (list str) !exec
+  (let* ((facts (sh/path-join tmp "runtime_facts.als"))
+         (r (sh/exec-timeout 300 nil (list alien-run "--lib-dir" "lib" "--lib-dir" "tests/audio_rt"
+                                           "tests/ml/cpu/w52_pure_drivers/runtime_facts.aln" (sh/path-join tmp "h_plain.o") facts) ""))
+         (_r (check (cat "reading the daemon's struct layout: " (at r 1) (at r 2)) (fx= (at r 0) 0)))
+         (drv (build-als-driver! alien alien-run tmp "path_guard" (list facts)))
+         (o (sh/exec-timeout 300 nil (list "objcopy" "--redefine-sym" "libc_errno_location=__errno_location" (car drv)) "")))
+    (check (cat "objcopy of " (car drv) ": " (at o 2)) (fx= (at o 0) 0))
+    drv))
+
+;; Builds every harness, fuzzer and mock library in parallel.
 (def- build-all ((cc str) (san str) (tsan str) (vg (? str)) (tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((alien (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien"))))
-                  (if (stringp w) w "build/alien")))
+  (let* ((alien (let ((w (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))) (if (stringp w) w "build/alien")))
          (alien-run (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run"))))
                       (if (stringp w) w "build/alien-run")))
-         (hsrc (sh/path-join tmp "m14_w34_boundary.c"))
-         (_h (write-file hsrc (boundary-src)))
-         (pg-drv (build-als-driver! alien alien-run tmp "path_guard"))
-         (fuzz-drv (build-als-driver! alien alien-run tmp "fuzz_driver"))
+         (fuzz-drv (build-als-driver! alien alien-run tmp "fuzz_driver" nil))
          (cb-job (if (and (equal san "") (null vg))
                    nil
                    (list (job "freestanding mock_libcublas_fs.o"
@@ -729,11 +737,12 @@
          (aln-rs (sh/run-parallel 2 (append (aln-fuzz-jobs alien (fuzzers) tmp) cb-job)))
          (w2f (rb/w2-leaf-flags "." tmp))
          (hb (harness-builds cc san tsan))
-         (rs (sh/run-parallel 2 (append (harness-jobs hb hsrc tmp w2f)
+         (rs (sh/run-parallel 2 (append (harness-jobs hb tmp w2f)
                                         (append (rt-jobs cc san tmp w2f)
                                                 (append (if (equal san "") nil (mock-jobs "asan" san (list "-fsanitize=address") tmp))
                                                         (if (null vg) nil (mock-jobs "vg" cc nil tmp)))))))
          (objs (rb/cpu-leaf-objs "."))
+         (pg-drv (path-guard-driver! alien alien-run tmp))
          (ls (sh/run-parallel 2 (append (harness-link-jobs hb tmp pg-drv objs)
                                         (append (if (equal san "") nil (link-jobs "asan" san (asan-flags) (fuzzers) fuzz-drv tmp objs))
                                                 (if (null vg) nil (link-jobs "vg" cc nil (fuzzers) fuzz-drv tmp objs)))))))
@@ -784,29 +793,3 @@
     (sh/rm-rf tmp)
     (print (cat "[PASS] m14_w34_safety_safetensors_test"
                 (if (fx> skips 0) (cat " (" (str skips) " check(s) skipped, see [SKIP] lines)") "")))))
-
-;; C boundary of path_guard.als: sizes and field offsets of the runtime's private structs, and platform constants.
-(def- boundary-src () -> str
-  "#define main alien_runtime_main
-#include \"alien_ml_rt.c\"
-#undef main
-int64_t pgb_const(int64_t i) {
-    static const int64_t v[] = {
-        sizeof(RtState), offsetof(RtState, dir_fd), offsetof(RtState, session_dir),
-        offsetof(RtState, cache_dir), sizeof(RtPathRef), offsetof(RtPathRef, dirfd),
-        sizeof(RtStFile), offsetof(RtStFile, n), offsetof(RtStFile, data_len),
-        offsetof(RtStFile, header_len), O_RDONLY | O_DIRECTORY | O_CLOEXEC,
-        O_WRONLY | O_CREAT | O_TRUNC, ELOOP, PATH_MAX, NAME_MAX, offsetof(RtStFile, tensors),
-        sizeof(struct stat), offsetof(struct stat, st_dev), offsetof(struct stat, st_ino),
-        offsetof(struct stat, st_mode), offsetof(struct stat, st_size), AT_SYMLINK_NOFOLLOW,
-        ENOENT,
-    };
-    return v[i];
-}
-int64_t pgb_errno(void) {
-    return errno;
-}
-const char *pgb_dtype(int64_t i) {
-    return rt_st_dtypes[i].name;
-}
-")

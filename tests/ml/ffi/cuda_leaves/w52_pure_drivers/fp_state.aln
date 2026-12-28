@@ -1,0 +1,39 @@
+;;; Errno and the FP exception flags of a traced call, with the same bits on every host.
+
+(module w52_pure_drivers.fp_state
+  (import w52_pure_drivers.trace_kit :as k)
+  (export begin! end! record! trap!)
+
+  (extern-c c-clear "feclearexcept" ((flags i32)) -> i32)
+  (extern-c c-enable "feenableexcept" ((flags i32)) -> i32)
+  (extern-c c-disable "fedisableexcept" ((flags i32)) -> i32)
+  (extern-c c-raised "fetestexcept" ((flags i32)) -> i32)
+
+  ;; The five flags of IEEE 754.
+  (def- flags () -> (list i64)
+    (list (k/enum "FE_INVALID") (k/enum "FE_DIVBYZERO") (k/enum "FE_OVERFLOW") (k/enum "FE_UNDERFLOW") (k/enum "FE_INEXACT")))
+  (def- joined ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (joined (cdr xs) (fxor acc (car xs)))))
+
+  ;; Bits 0 to 4 for the flags of xs that are in raised.
+  (def- portable ((raised i64) (xs (list i64)) (bit i64)) -> i64
+    (if (null xs) 0 (fx+ (if (fx= (fxand raised (car xs)) 0) 0 bit) (portable raised (cdr xs) (fx* 2 bit)))))
+
+  ;; Clears both, right before the call that is watched.
+  (def begin! () -> i64 !ffi (progn (ffi-write-i32 (k/errno-cell) 0 0) (c-clear (joined (flags) 0)) 0))
+
+  ;; Keeps both, right after it.
+  (def end! () -> i64 !ffi
+    (let ((e (ffi-read-i32 (k/errno-cell) 0)))
+      (k/cell! errno e)
+      (k/cell! raised (portable (c-raised (joined (flags) 0)) (flags) 1))
+      0))
+
+  ;; Adds what end! kept to the digest of the flags. A driver that prints the trace shows it.
+  (def record! () -> i64 !ffi
+    (if (= (k/cell print) 0) 0 (k/show (cat " e" (str (k/cell errno)) " x" (str (k/cell raised)))))
+    (k/flag-word! (k/small (+ (* 32 (k/cell errno)) (k/cell raised)))))
+
+  ;; Turns traps on for the four flags that say that a result is wrong, not only rounded, or all traps off.
+  (def trap! ((on bool)) -> i64 !ffi
+    (let ((all (joined (flags) 0)))
+      (if on (progn (c-clear all) (c-enable (fxxor all (k/enum "FE_INEXACT")))) (c-disable all)))))

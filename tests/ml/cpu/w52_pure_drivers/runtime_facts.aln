@@ -1,0 +1,35 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/audio_rt
+;;; tests/ml/cpu/w52_pure_drivers/runtime_facts.aln -- Writes what path_guard.als needs to know about C structs, as Typed Alien-S.
+;;;
+;;;   alien-run --lib-dir lib --lib-dir tests/audio_rt runtime_facts.aln RUNTIME.o OUT.als
+;;;
+;;; The numbers come from the debug info of the runtime object that the driver is linked with, read by the DWARF reader of
+;;; tests/audio_rt/bridges (self-test: tests/audio_rt/compiler/c_header_layout_test.aln). A missing record or member is an
+;;; error. OUT.als has a leaf sizeof_<name> for each record and a leaf <name>_<member> that adds the member's offset to the
+;;; address of a record.
+
+(import bridges.c_header_layout :as dwarf)
+
+;; Records as (name in the leaves, C record, members).
+(def- records () -> (list any)
+  '(("state" "RtState" "dir_fd" "session_dir" "cache_dir") ("ref" "RtPathRef" "dirfd" "leaf") ("dtype" "RtStDtypeInfo" "name")
+    ("file" "RtStFile" "n" "data_len" "header_len" "tensors") ("stat" "struct stat" "st_dev" "st_ino" "st_mode" "st_size")))
+
+;; Leaves for the members of a record.
+(def- member-leaves ((layout any) (name str) (members (list str))) -> str
+  (if (null members) ""
+    (cat "(def- " name "_" (car members) " ((p i64)) -> i64 (return (+ p " (str (dwarf/field-offset layout (car members))) ")))\n"
+         (member-leaves layout name (cdr members)))))
+
+;; Leaves for all records.
+(def- record-leaves ((object any) (rs (list any))) -> str
+  (if (null rs) ""
+    (let* ((r (car rs)) (layout (dwarf/record-layout object (nth 1 r))))
+      (cat "(def- sizeof_" (nth 0 r) " () -> i64 (return " (str (dwarf/struct-size layout)) "))\n"
+           (member-leaves layout (nth 0 r) (cdr (cdr r))) (record-leaves object (cdr rs))))))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((args (cdr (sys-argv))))
+    (write-file (nth 1 args) (record-leaves (dwarf/read-layouts (nth 0 args)) (records)))
+    0))

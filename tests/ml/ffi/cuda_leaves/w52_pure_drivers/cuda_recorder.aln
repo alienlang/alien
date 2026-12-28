@@ -1,0 +1,176 @@
+;;; The driver calls that both trace suites record: memsets, allocations, waits and launches, with the kernel and module
+;;; tables behind the handles. A launch reads its parameters through `void **params`, each with the size that the kernel's own
+;;; PTX declaration gives. A handle that this driver never gave out ends the process.
+
+(module w52_pure_drivers.cuda_recorder
+  (import str :as s)
+  (import w52_pure_drivers.trace_kit :as k)
+  (export step kernel-handle kernel-name kernel-used kernel-size kernel-same? add-module! module-text launch-text handle-name
+          on-memset8 on-memset16 on-memset32 on-alloc on-free on-synchronize on-launch free-tables! max-params)
+
+  (extern-c c-strstr "strstr" ((s c-ptr) (part c-str)) -> c-ptr)
+  (extern-c c-strchr "strchr" ((s c-ptr) (c i32)) -> c-ptr)
+  (extern-c c-strdup "strdup" ((s c-ptr)) -> c-ptr)
+
+  ;; Numbers a driver call. The call with number `fail` fails with 700, any other one succeeds.
+  (def step () -> i64 !ffi (if (= (k/bump! calls) (k/cell fail)) 700 0))
+
+  ;; A kernel row: name (64 bytes), parameter count, whether a valid request ran it, then for each parameter its size and the
+  ;; mask of the earlier parameters that once had another value.
+  (def max-params () -> i64 32)
+  (def- row-bytes () -> i64 328)
+  (def- max-kernels () -> i64 512)
+  (def- max-modules () -> i64 48)
+
+  ;; Handles are tagged addresses 64 bytes apart: kernels here, modules below.
+  (def- kernel-base () -> int (k/device-at 1627389952))
+  (def- module-base () -> int (k/device-at 1610612736))
+
+  ;; Index of a handle in the table that starts at base and has n entries.
+  (def- handle-index ((what str) (handle int) (base int) (n int)) -> i64 !ffi
+    (let ((d (- handle base)))
+      (k/check! (cat what " handle " (k/hex handle)) (and (>= d 0) (< d (* 64 n)) (= (mod d 64) 0)))
+      (k/small (/ d 64))))
+
+  ;; Table row of a kernel by number, and by handle.
+  (def- kernel-row ((i i64)) -> int !ffi (+ (k/cell kernels) (fx* i (row-bytes))))
+  (def- handle-row ((handle int)) -> int !ffi (kernel-row (handle-index "kernel" handle (kernel-base) (k/cell kernel-count))))
+
+  ;; Name, use and parameter sizes of kernel i.
+  (def kernel-name ((i i64)) -> str !ffi (k/text-at (kernel-row i) 64))
+  (def kernel-used ((i i64)) -> bool !ffi (not (fx= (ffi-read-u32 (kernel-row i) 68) 0)))
+  (def kernel-size ((i i64) (a i64)) -> i64 !ffi (if (fx< a (ffi-read-u32 (kernel-row i) 64)) (ffi-read-u32 (kernel-row i) (fx+ 72 (fx* 4 a))) 0))
+
+  ;; Name of the kernel behind a handle.
+  (def handle-name ((handle int)) -> str !ffi (k/text-at (handle-row handle) 64))
+
+  ;; Whether parameters a and b < a of kernel i had the same value in every valid request.
+  (def kernel-same? ((i i64) (a i64) (b i64)) -> bool !ffi
+    (fx= (fxand (fxshr (ffi-read-u32 (kernel-row i) (fx+ 200 (fx* 4 a))) b) 1) 0))
+
+  ;; Bytes of the parameter declared by p, the text after ".param ": an array of .b8, or a 64- or 32-bit word.
+  (def- param-size ((p str)) -> i64
+    (let ((open (s/index-of p "[")))
+      (cond
+        ((and (s/starts-with p ".align ") (fx> open 0))
+         (or (s/parse-uint (sub p (fx+ open 1) (s/index-of p "]"))) (error (cat "kernel parameter " p))))
+        ((and (fx> (len p) 4) (equal (sub p 2 5) "64 ")) 8)
+        (t 4))))
+
+  ;; Stores the parameter sizes of the declarations ps from parameter i on. Returns how many there are.
+  (def- store-sizes! ((row int) (ps (list str)) (i i64)) -> i64 !ffi
+    (if (null ps) i
+      (progn
+        (k/check! "more parameters than the mask has bits" (fx< i (max-params)))
+        (ffi-write-i32 row (fx+ 72 (fx* 4 i)) (param-size (car ps)))
+        (store-sizes! row (cdr ps) (fx+ i 1)))))
+
+  ;; Address of the declaration of kernel name in PTX text, or 0. Emitters differ in what separates the name from its "(".
+  (def- find-entry ((text int) (name str) (gaps (list str))) -> int !ffi
+    (if (null gaps) 0
+      (let ((p (c-strstr text (cat ".entry " name (car gaps) "("))))
+        (if (= p 0) (find-entry text name (cdr gaps)) (+ p (fx+ (len name) (fx+ (len (car gaps)) 8)))))))
+
+  ;; Adds the kernel to the table.
+  (def- add-kernel! ((text int) (name-at int)) -> i64 !ffi
+    (let* ((name (k/text-at name-at 256)) (i (k/small (k/cell kernel-count))) (p (find-entry text name (list "" "\n" " "))) (row (kernel-row i)))
+      (k/check! (cat "no kernel " name) (and (not (= p 0)) (fx< (len name) 64) (fx< i (max-kernels))))
+      (let ((decl (ffi-read-str p (k/small (- (c-strchr p 41) p)))))
+        (ffi-write-bytes row (len name) name)
+        (ffi-write-i32 row 64 (store-sizes! row (cdr (s/split-str decl ".param ")) 0)))
+      (k/cell! kernel-count (fx+ i 1))
+      i))
+
+  ;; Handle of the kernel with the C string `name`, declared in the PTX text at `text` when it is new.
+  (def kernel-handle ((text int) (name int)) -> int !ffi
+    (if (= (k/cell kernels) 0) (k/cell! kernels (k/new (fx* (max-kernels) (row-bytes)))) 0)
+    (let ((i (k/find-row (k/cell kernels) (row-bytes) (k/small (k/cell kernel-count)) name)))
+      (+ (kernel-base) (fx* 64 (if (fx< i 0) (add-kernel! text name) i)))))
+
+  ;; Number of the module loaded from src with the same text, or how many there are.
+  (def- find-module ((src int) (i i64)) -> i64 !ffi
+    (let ((row (+ (k/cell modules) (fx* 16 i))))
+      (if (or (= i (k/cell module-count))
+              (let ((text (k/elem row 1)))
+                (or (and (= (k/elem row 0) src) (k/same-text? text src 256)) (k/same-text? text src 1073741824))))
+        i (find-module src (fx+ i 1)))))
+
+  ;; Handle of the module whose PTX text is at src. The text is copied once, because the caller may free it.
+  (def add-module! ((src int)) -> int !ffi
+    (if (= (k/cell modules) 0) (k/cell! modules (k/new (fx* 16 (max-modules)))) 0)
+    (let* ((i (find-module src 0)) (row (+ (k/cell modules) (fx* 16 i))))
+      (if (= i (k/cell module-count))
+        (progn
+          (k/check! "too many modules" (fx< i (max-modules)))
+          (ffi-write-ptr row 0 src)
+          (ffi-write-ptr row 8 (c-strdup src))
+          (k/bump! module-count))
+        0)
+      (+ (module-base) (fx* 64 i))))
+
+  ;; Address of the PTX text behind a module handle.
+  (def module-text ((handle int)) -> int !ffi
+    (k/elem (+ (k/cell modules) (fx* 16 (handle-index "module" handle (module-base) (k/cell module-count)))) 1))
+
+  ;; Frees both tables.
+  (def free-tables! () -> i64 !ffi
+    (k/times (i 0 (k/small (k/cell module-count))) (k/free! (k/elem (+ (k/cell modules) (fx* 16 i)) 1)))
+    (k/free! (k/cell modules))
+    (k/free! (k/cell kernels)))
+
+  ;; Value of the kernel parameter of `size` bytes at p. A larger one, such as a tensor map, counts by its hash.
+  (def- param-word ((p int) (size i64)) -> int !ffi
+    (cond ((fx= size 4) (ffi-read-u32 p 0)) ((fx= size 8) (ffi-read-u64 p 0)) (t (k/hash-bytes 1 p size))))
+
+  ;; Records which of the parameters 0 to j differ from parameter i in a valid request.
+  (def- compare-params! ((row int) (params int) (i i64) (v int) (j i64) (mask i64)) -> i64 !ffi
+    (if (fx< j 0) (progn (ffi-write-i32 row (fx+ 200 (fx* 4 i)) (fxor (ffi-read-u32 row (fx+ 200 (fx* 4 i))) mask)) 0)
+      (let ((u (param-word (k/elem params j) (ffi-read-u32 row (fx+ 72 (fx* 4 j))))))
+        (compare-params! row params i v (fx- j 1) (if (= u v) mask (fxor mask (fxshl 1 j)))))))
+
+  ;; The parameters as text, each after a space.
+  (def- param-text ((row int) (params int) (i i64) (acc str)) -> str !ffi
+    (if (fx= i (ffi-read-u32 row 64)) acc
+      (let ((v (param-word (k/elem params i) (ffi-read-u32 row (fx+ 72 (fx* 4 i))))))
+        (if (= (k/cell plain) 0) 0 (compare-params! row params i v (fx- i 1) 0))
+        (param-text row params (fx+ i 1) (cat acc " " (k/shown v))))))
+
+  ;; Adds a launch to the trace: what stands before the grid, then the stream part, and the parameters.
+  (def launch-text ((before str) (handle int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream str) (params int))
+      -> i64 !ffi
+    (let ((row (handle-row handle)))
+      (if (= (k/cell plain) 0) nil (ffi-write-i32 row 68 1))
+      (k/lg " " before (k/text-at row 64) "(" (str gx) "," (str gy) "," (str gz) "/" (str bx) "," (str by) "," (str bz)
+            " sm=" (str shared) stream (param-text row params 0 "") ")")))
+
+  ;; cuLaunchKernel.
+  (def on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream int) (params int) (extra int))
+      -> i64 !ffi
+    (k/check! "launch options" (= extra 0))
+    (launch-text "" f gx gy gz bx by bz shared (cat " s=" (k/pointer-text stream)) params)
+    (step))
+
+  ;; One memset of n elements of v.
+  (def- memset ((bits str) (d int) (v i64) (n int) (stream int)) -> i64 !ffi
+    (k/lg " m" bits "(" (k/shown d) "," (str v) "," (str n) "," (k/pointer-text stream) ")")
+    (step))
+
+  ;; cuMemsetD8Async, D16 and D32.
+  (def on-memset8 ((d int) (v i64) (n int) (stream int)) -> i64 !ffi (memset "8" d (fxand v 255) n stream))
+  (def on-memset16 ((d int) (v i64) (n int) (stream int)) -> i64 !ffi (memset "16" d (fxand v 65535) n stream))
+  (def on-memset32 ((d int) (v i64) (n int) (stream int)) -> i64 !ffi (memset "32" d v n stream))
+
+  ;; cuMemAlloc: tagged blocks 256 MiB apart from cell `arena` on. A failed call writes no address.
+  (def on-alloc ((out int) (n int)) -> i64 !ffi
+    (k/lg " alloc(" (str n) ")")
+    (if (fx= (step) 0) (k/store-at! out (+ (k/device-at (k/cell arena)) (* 268435456 (k/bump! allocs)))) (k/small (k/cell alloc-error))))
+
+  ;; cuMemFree of a block that on-alloc gave out.
+  (def on-free ((p int)) -> i64 !ffi
+    (let ((d (- p (k/device-at (k/cell arena)))))
+      (k/check! (cat "freed address " (k/hex p)) (and (> d 0) (<= d (* 268435456 (k/cell allocs))) (= (mod d 268435456) 0))))
+    (k/lg " free(" (k/shown p) ")")
+    0)
+
+  ;; cuStreamSynchronize.
+  (def on-synchronize ((stream int)) -> i64 !ffi (progn (k/lg " sync(" (k/pointer-text stream) ")") (step))))

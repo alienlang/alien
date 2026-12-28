@@ -1,0 +1,129 @@
+;;; Builds and runs the trace drivers of this directory for their two suites.
+;;;
+;;; A driver is an Alien program linked with ext/ml/alien_ml_rt.c, compiled once per C compiler from a short boundary of
+;;; c_boundary.aln. The struct layout that the driver compiles with comes from the debug info of that object. Valgrind checks the
+;;; whole program. UBSan instruments only the C part.
+
+(module w52_pure_drivers.trace_build
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (import ml.cabi_harness :as ch)
+  (import ml_ffi_test_helpers :only (check! find-alien find-tool))
+  (import w52_pure_drivers.c_boundary :as boundary)
+  (export Suite make-suite suite-cases missing-tool build-driver! link-runtime! check-digests! check-memcheck! build-library!)
+
+  ;; A suite: driver module, runtime boundary, compiler flags and leaf objects of the runtime, further C sources, records and
+  ;; enumerators whose layout the driver needs, and the requests with their digests.
+  (struct Suite (driver str) (boundary str) (flags (list str)) (sources (list str)) (records (list str)) (enumerators (list str))
+    (cases (list (pair str str))))
+
+  ;; Directory of the drivers.
+  (def- here () -> str "tests/ml/ffi/cuda_leaves/w52_pure_drivers")
+
+  ;; Why this host cannot run the drivers, or "". The layout reader needs ELF objects and readelf.
+  (def missing-tool ((cc (? str))) -> str !exec
+    (let ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+      (cond
+        ((null (member host (list "Linux x86_64" "Linux aarch64"))) (cat "Linux x86_64 or aarch64 not found, this host is " host))
+        ((null cc) "C compiler not found")
+        ((null (sh/which "readelf")) "readelf not found")
+        (t ""))))
+
+  ;; Runs one build step, which has to succeed.
+  (def- must! ((what str) (argv (list str))) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd argv ""))) (check! (cat what ": " (at r 1) (at r 2)) (fx= (at r 0) 0))))
+
+  ;; Compiles a Typed Alien-S or Alien file for this host.
+  (def- alien! ((file str) (obj str) (flags (list str))) -> bool (!io !fs-ro !exec)
+    (must! (cat "compile " file) (append (list (find-alien) "--target" (ch/host-target) "-O2") (append flags (list "--file" file "--out-obj" obj)))))
+
+  ;; Objects of the runtime, its boundaries and the suite's other C sources in dir, compiled by cc with flags opts. -g keeps the
+  ;; types for the layout. The compiler may not fuse or reassociate floats, because the traces show their bits and flags.
+  (def- compile-runtime! ((suite Suite) (cc str) (dir str) (tag str) (opts (list str))) -> (list str) (!io !fs !exec)
+    (let* ((src (sh/path-join dir (cat (suite-driver suite) "_runtime.c"))) (blas (sh/path-join dir "blas_boundary.c")))
+      (write-file src (suite-boundary suite))
+      (write-file blas (boundary/blas-boundary))
+      (compile-each! suite cc dir tag opts (cons src (cons blas (suite-sources suite))) 0)))
+  (def- compile-each! ((suite Suite) (cc str) (dir str) (tag str) (opts (list str)) (srcs (list str)) (i i64)) -> (list str) (!io !exec)
+    (if (null srcs) nil
+      (let ((obj (sh/path-join dir (cat (suite-driver suite) tag "_" (str i) ".o"))))
+        (must! (cat "compile " (car srcs) " with " cc)
+          (append (list cc "-std=c11" "-g" "-fno-eliminate-unused-debug-types" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                        "-Wno-unused-function")
+                  (append opts (append (flags-only (suite-flags suite)) (list "-I." "-Iext/ml" "-c" (car srcs) "-o" obj)))))
+        (cons obj (compile-each! suite cc dir tag opts (cdr srcs) (fx+ i 1))))))
+
+  ;; The options of xs, and its objects.
+  (def- flags-only ((xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((s/starts-with (car xs) "-") (cons (car xs) (flags-only (cdr xs)))) (t (flags-only (cdr xs)))))
+  (def- objects-only ((xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((s/starts-with (car xs) "-") (objects-only (cdr xs))) (t (cons (car xs) (objects-only (cdr xs))))))
+
+  ;; Links the runtime that cc compiles with opts to the driver objects drv. The program is dir/driver<tag>.
+  (def link-runtime! ((suite Suite) (cc str) (dir str) (tag str) (opts (list str)) (runtime (list str)) (drv (list str))) -> str (!io !fs !exec)
+    (let* ((objs (if (null runtime) (compile-runtime! suite cc dir tag opts) runtime)) (exe (sh/path-join dir (cat (suite-driver suite) tag))))
+      (must! (cat "link " exe)
+        (append (cons cc opts)
+                (append drv (append objs (append (objects-only (suite-flags suite)) (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" exe))))))
+      exe))
+
+  ;; Builds the runtime with cc, the driver against its layout, and the program. Gives the program and the driver's objects.
+  (def build-driver! ((suite Suite) (cc str) (dir str)) -> (pair str (list str)) (!io !fs !fs-ro !exec)
+    (let* ((opts (list "-O2")) (runtime (compile-runtime! suite cc dir "" opts))
+           (state (sh/path-join dir "trace_state.o")) (drv (sh/path-join dir (cat (suite-driver suite) "_alien.o"))))
+      (must! "read the struct layout"
+        (append (list (find-tool "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/audio_rt" (sh/path-join (here) "c_layout.aln") (car runtime)
+                      (sh/path-join dir "runtime_layout.aln"))
+                (append (suite-records suite) (cons "--" (suite-enumerators suite)))))
+      (alien! (sh/path-join (here) "trace_state.als") state (list "--allow-static-mut" "--verify-ir"))
+      (alien! (sh/path-join (here) (cat (suite-driver suite) ".aln")) drv
+        (list "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi/cuda_leaves" "--lib-dir" dir))
+      (cons (link-runtime! suite cc dir "" opts runtime (list drv state)) (list drv state))))
+
+  ;; Links the Typed Alien-S files srcs as the shared library dir/name.
+  (def build-library! ((cc str) (dir str) (name str) (srcs (list str))) -> str (!io !fs-ro !exec)
+    (let ((lib (sh/path-join dir name)))
+      (must! (cat "link " name) (append (list cc "-shared" "-o" lib) (library-objects! dir srcs)))
+      lib))
+  (def- library-objects! ((dir str) (srcs (list str))) -> (list str) (!io !fs-ro !exec)
+    (if (null srcs) nil
+      (let ((obj (sh/path-join dir (cat (car srcs) ".o"))))
+        (alien! (sh/path-join (here) (car srcs)) obj (list "--allow-extern-c" "--allow-static-mut"))
+        (cons obj (library-objects! dir (cdr srcs))))))
+
+  ;; File with one request in each line.
+  (def- case-file! ((suite Suite) (dir str)) -> str !fs
+    (let ((path (sh/path-join dir "cases.txt"))) (write-file path (cat (string-join (requests (suite-cases suite)) "\n") "\n")) path))
+  (def- requests ((cs (list (pair str str)))) -> (list str) (if (null cs) nil (cons (cdr (car cs)) (requests (cdr cs)))))
+
+  ;; Compares digests in case order from number i on, names every mismatch and returns how many there are. Without flags the
+  ;; driver's digest of errno and the FP exception flags does not count, because Clang does not preserve them.
+  (def- compare! ((cs (list (pair str str))) (got (list str)) (i i64) (flags bool) (bad i64)) -> i64 !io
+    (cond
+      ((null cs) (if (null got) bad (progn (print (cat "more digests than cases: " (car got))) (fx+ bad 1))))
+      ((null got) (progn (print (cat "missing digest for case " (str i))) (fx+ bad 1)))
+      ((or (equal (car (car cs)) (car got)) (and (not flags) (fx= (len (car got)) 33) (s/starts-with (car (car cs)) (sub (car got) 0 16))))
+       (compare! (cdr cs) (cdr got) (fx+ i 1) flags bad))
+      (t (print (cat "trace differs, case " (str i) ": " (cdr (car cs)) " got " (car got) " want " (car (car cs))))
+         (compare! (cdr cs) (cdr got) (fx+ i 1) flags (fx+ bad 1)))))
+
+  ;; Runs the driver on every case with 400 seeded runs of each, and checks the digests. before are rows for what it prints first,
+  ;; and args its further arguments.
+  (def check-digests! ((suite Suite) (exe str) (cc str) (label str) (before (list (pair str str))) (args (list str))) -> bool (!io !fs !exec)
+    (let* ((r (sh/exec-cmd (append (list exe (case-file! suite (sh/dirname exe)) "400" "-1") args) ""))
+           (clang (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang")) (want (append before (suite-cases suite))))
+      (check! (cat label " run failed: " (at r 2)) (fx= (at r 0) 0))
+      (check! (cat label " trace digests differ")
+        (fx= (compare! want (s/split-lines (s/rstrip-nl (at r 1))) (fx- 0 (len before)) (not clang) 0) 0))))
+
+  ;; Runs the driver under Valgrind with 12 runs of each case: no error, and no block lost.
+  (def check-memcheck! ((suite Suite) (vg str) (exe str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((dir (sh/dirname exe))
+           (r (sh/exec-cmd
+                (vgs/valgrind-argv vg dir
+                  (list "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=definite,indirect"
+                        "--errors-for-leak-kinds=definite,indirect" exe (case-file! suite dir) "12" "-1"))
+                "")))
+      (check! (cat "Valgrind: " (at r 2)) (fx= (at r 0) 0))
+      (print "[OK] Valgrind Memcheck: 0 errors, 0 leaks"))))

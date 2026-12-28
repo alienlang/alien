@@ -1,0 +1,67 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/audio_rt
+;;; tests/ml/ffi/cuda_leaves/w52_pure_drivers/c_layout.aln -- Writes the C struct layout that a trace driver compiles with.
+;;;
+;;;   alien-run --lib-dir lib --lib-dir tests/audio_rt c_layout.aln RUNTIME.o OUT.aln RECORD... -- ENUMERATOR...
+;;;
+;;; The numbers come from the debug info of the very object that the driver links, read by the DWARF reader of
+;;; tests/audio_rt/bridges (self-test: tests/audio_rt/compiler/c_header_layout_test.aln). A missing record, member or
+;;; enumerator is an error, never a default. OUT.aln is module runtime_layout: member rows (name offset kind elements), record
+;;; sizes and enumerator values. trace_kit.aln looks the names up while the driver compiles.
+
+(import sh :as sh)
+(import str :as s)
+(import bridges.c_header_layout :as dwarf)
+
+;; How a member of C type ty is read and written, from its last array dimension inward, or `block` for a record. The one
+;; int8_t member that a driver reads is never negative.
+(def- kind-of ((ty str)) -> str
+  (let ((base (if (s/ends-with ty "]") (s/trim (sub ty 0 (s/last-index-of ty "["))) ty)))
+    (cond
+      ((s/contains base "*") "ptr")
+      ((s/ends-with base "]") "block")
+      ((not (null (member base (list "_Bool" "unsigned char" "signed char" "char")))) "u8")
+      ((equal base "int") "i32")
+      ((or (equal base "unsigned int") (s/starts-with base "enum ")) "u32")
+      ((or (equal base "long") (equal base "long long")) "i64")
+      ((or (equal base "unsigned long") (equal base "unsigned long long")) "u64")
+      (t "block"))))
+
+;; Elements of an array type, and 1 for anything else.
+(def- elements ((ty str)) -> i64
+  (if (or (not (s/ends-with ty "]")) (s/contains ty ")")) 1
+    (or (s/parse-uint (sub ty (fx+ (s/last-index-of ty "[") 1) (fx- (len ty) 1))) (error (cat "c_layout: array type " ty)))))
+
+;; One row for each named member of the record, nested members included.
+(def- member-rows ((record str) (fields (list any)) (acc (list str))) -> (list str)
+  (if (null fields) acc
+    (let* ((f (car fields)) (path (dwarf/field-path f)) (ty (dwarf/field-type f)))
+      (member-rows record (cdr fields)
+        (if (equal path "") acc
+          (cons (cat "    (\"" record "." path "\" " (str (dwarf/field-byte-offset f)) " " (kind-of ty) " " (str (elements ty)) ")") acc))))))
+
+;; Rows of every record, then the size of each.
+(def- record-rows ((object any) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc)
+    (let ((layout (dwarf/record-layout object (car names))))
+      (record-rows object (cdr names)
+        (member-rows (car names) (dwarf/struct-fields layout)
+          (cons (cat "    (\"" (car names) "\" 0 block " (str (dwarf/struct-size layout)) ")") acc))))))
+
+;; Rows of the enumerators.
+(def- enumerator-rows ((object any) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) (reverse acc)
+    (let ((v (dwarf/enumerator-value object (car names))))
+      (if (null v) (error (cat "c_layout: no enumerator " (car names))) nil)
+      (enumerator-rows object (cdr names) (cons (cat "    (\"" (car names) "\" " (str v) " enum 1)") acc)))))
+
+;; The names before "--", in reverse, and those after it.
+(def- split-names ((xs (list str)) (acc (list str))) -> (pair (list str) (list str))
+  (cond ((null xs) (cons acc nil)) ((equal (car xs) "--") (cons acc (cdr xs))) (t (split-names (cdr xs) (cons (car xs) acc)))))
+
+;; Command line entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv))) (object (dwarf/read-layouts (nth 0 args))) (names (split-names (cdr (cdr args)) nil)))
+    (write-file (nth 1 args)
+      (cat "(module runtime_layout\n  (export layout-rows)\n  (def layout-rows () -> (list any) '(\n"
+           (string-join (append (record-rows object (car names) nil) (enumerator-rows object (cdr names) nil)) "\n") "\n    )))\n"))
+    0))

@@ -1,0 +1,48 @@
+;;; The cuBLAS functions of the FlashAttention and XFORM trace. The three with more than 16 parameters arrive as the array of words
+;;; that blas-boundary of c_boundary.aln makes.
+
+(module w52_pure_drivers.flash_blas
+  (import w52_pure_drivers.trace_kit :as k)
+  (import w52_pure_drivers.cuda_recorder :as r)
+  (export set-calls!)
+
+  ;; Records a call and gives its result. Every call must bring the handle of the session.
+  (def- record ((h int) (text str)) -> i64 !ffi
+    (k/check! "cuBLAS handle" (= h (k/device-at 80)))
+    (k/lg text)
+    (r/step))
+
+  ;; cublasSetMathMode, cublasSetWorkspace and cublasSgemm.
+  (def- on-math-mode ((h int) (mode i64)) -> i64 !ffi (record h (cat " mode(" (str mode) ")")))
+  (def- on-workspace ((h int) (p int) (n int)) -> i64 !ffi (record h (cat " bws(" (k/pointer-text p) "," (str n) ")")))
+  (def- on-sgemm ((h int) (ta i64) (tb i64) (m i64) (n i64) (inner i64) (alpha int) (a int) (la i64) (b int) (lb i64) (beta int) (c int)
+                  (lc i64)) -> i64 !ffi
+    (record h
+      (cat " sgemm(" (str ta) (str tb) " " (str m) "," (str n) "," (str inner) " " (k/factor alpha) " " (k/pointer-text a) "," (str la) " "
+           (k/pointer-text b) "," (str lb) " " (k/factor beta) " " (k/pointer-text c) "," (str lc) ")")))
+
+  ;; cublasSgemmStridedBatched, cublasGemmEx and cublasGemmStridedBatchedEx, by number. The handle is word 0.
+  (def- on-wide-call ((call i64) (words int)) -> i64 !ffi
+    (record (k/elem words 0)
+      (k/words-text words
+        (case call
+          ((0) '(" sbatch(" 1 2 " " 3 "," 4 "," 5 " " (f 6) " " (p 7) "," 8 "," 9 " " (p 10) "," 11 "," 12 " " (f 13) " " (p 14) "," 15 ","
+                 16 " x" 17 ")"))
+          ((1) '(" gemmex(" 1 2 " " 3 "," 4 "," 5 " " (f 6) " " (p 7) "," 8 "," 9 " " (p 10) "," 11 "," 12 " " (f 13) " " (p 14) "," 15 ","
+                 16 " c" 17 ")"))
+          (else '(" exbatch(" 1 2 " " 3 "," 4 "," 5 " " (f 6) " " (p 7) "," 8 "," 9 "," 10 " " (p 11) "," 12 "," 13 "," 14 " " (f 15) " "
+                  (p 16) "," 17 "," 18 "," 19 " x" 20 " c" 21 ")")))
+        "")))
+  (export-c "trace_blas" on-wide-call ((call i32) (words c-ptr)) -> i32)
+
+  ;; Gives the session a loaded cuBLAS with these functions.
+  (def set-calls! ((st int)) -> i64 !ffi
+    (k/field! st "RtState.cublas.loaded" 1)
+    (k/field! st "RtState.cublas.handle" (k/device-at 80))
+    (k/hook! st "RtState.cublas.cublasSetMathMode" on-math-mode c-ptr i32)
+    (k/hook! st "RtState.cublas.cublasSetWorkspace_v2" on-workspace c-ptr c-ptr u64)
+    (k/hook! st "RtState.cublas.cublasSgemm_v2" on-sgemm c-ptr i32 i32 i32 i32 i32 c-ptr c-ptr i32 c-ptr i32 c-ptr c-ptr i32)
+    (k/field! st "RtState.cublas.cublasSgemmStridedBatched" (k/elem (k/cell blas) 0))
+    (k/field! st "RtState.cublas.cublasGemmEx" (k/elem (k/cell blas) 1))
+    (k/field! st "RtState.cublas.cublasGemmStridedBatchedEx" (k/elem (k/cell blas) 2))
+    0))

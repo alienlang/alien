@@ -1,0 +1,182 @@
+;;; Sessions of the quantization trace driver: the CUDA, cuBLAS and cuBLASLt functions that it records.
+
+(module w52_pure_drivers.quant_session
+  (import w52_pure_drivers.trace_kit :as k)
+  (import w52_pure_drivers.cuda_recorder :as r)
+  (export entry session graph fresh! stop! set-loader! on-load-null)
+
+  ;; (entry name): address of a runtime function that quant-boundary of c_boundary.aln lists, in its order.
+  (def- entry-names () -> (list sym) '(mamba2 w8a8 mxfp4 quant-suite vision mxfp4-stop cublaslt-stop make-handle))
+  (defmacro entry (name) (list 'k/elem (list 'k/cell 'entries) (k/index-of name (entry-names) 0)))
+
+  ;; The session, one RtState for the whole run, its cuBLASLt state and its captured graph n.
+  (def session () -> int !ffi (k/cell runtime))
+  (def graph ((n i64)) -> int !ffi (+ (k/addr (session) "RtState.cgraphs") (fx* n (k/size-of "RtCudaGraph"))))
+
+  ;; Handles that stand for no host memory: the module, the cuBLAS handle, and those of cuBLASLt.
+  (def- module-handle () -> int (k/device-at 119))
+  (def- blas-handle () -> int (k/device-at 80))
+  (def- lt-handle () -> int (k/device-at 64))
+  (def- operation () -> int (k/device-at 65))
+  (def- layout-handle () -> int (k/device-at 66))
+  (def- preference () -> int (k/device-at 68))
+
+  ;; Fails unless each handle is the one that this driver gave out.
+  (def- check-handles ((given (list int)) (want (list int))) -> bool !ffi (k/check! "library handle" (equal given want)))
+
+  ;; cuModuleLoadDataEx, and one that reports success without a module.
+  (def- on-load ((out int) (ptx int) (_n i64) (_options int) (_values int)) -> i64 !ffi
+    (k/cell! ptx-text ptx)
+    (k/lg " load")
+    (k/store-at! out (module-handle))
+    (r/step))
+  (def on-load-null ((out int) (_ptx int) (_n i64) (_options int) (_values int)) -> i64 !ffi (k/store-at! out 0))
+  (def set-loader! ((null-module bool)) -> i64 !ffi
+    (if null-module (k/hook! (session) "RtState.cu.cuModuleLoadDataEx" on-load-null c-ptr c-ptr u32 c-ptr c-ptr)
+      (k/hook! (session) "RtState.cu.cuModuleLoadDataEx" on-load c-ptr c-ptr u32 c-ptr c-ptr))
+    0)
+
+  ;; cuModuleUnload and cuModuleGetFunction.
+  (def- on-unload ((m int)) -> i64 !ffi
+    (check-handles (list m) (list (module-handle)))
+    (k/lg " unload(" (k/pointer-text m) ")"))
+  (def- on-get-function ((out int) (m int) (name int)) -> i64 !ffi
+    (check-handles (list m) (list (module-handle)))
+    (k/store-at! out (r/kernel-handle (k/cell ptx-text) name))
+    (r/step))
+
+  ;; cuMemcpyHtoD: the bytes of a table depend on the host's libm, so only a run that asks for them shows their hash.
+  (def- on-upload ((d int) (from int) (n int)) -> i64 !ffi
+    (k/lg " h2d(" (k/shown d) "," (str n) ","
+          (if (and (> n 4) (= (k/cell show-tables) 0)) "0" (k/hex (k/hash-bytes 14695981039346656037 from (k/small n)))) ")")
+    (r/step))
+  (def- on-download ((d int) (from int) (n int)) -> i64 !ffi
+    (k/lg " d2h(" (k/shown from) "," (str n) ")")
+    (k/fill! d 0 (k/small n))
+    (r/step))
+  (def- on-attribute ((out int) (a i64) (_dev i64)) -> i64 !ffi
+    (ffi-write-i32 out 0 (if (fx= a 16) 108 (k/small (k/cell major))))
+    (r/step))
+
+  ;; cublasSetStream, cublasSgemm and cublasGemmEx, the last as the words that blas-boundary of c_boundary.aln makes.
+  (def- on-stream ((h int) (stream int)) -> i64 !ffi
+    (check-handles (list h) (list (blas-handle)))
+    (k/lg " cbs(" (k/pointer-text stream) ")")
+    (r/step))
+  (def- on-sgemm ((h int) (ta i64) (tb i64) (m i64) (n i64) (inner i64) (alpha int) (a int) (la i64) (b int) (lb i64) (beta int) (c int)
+                  (lc i64)) -> i64 !ffi
+    (check-handles (list h) (list (blas-handle)))
+    (k/lg " sgemm(" (string-join (list (str ta) (str tb) (str m) (str n) (str inner) (k/short-float (ffi-read-f32 alpha 0)) (k/pointer-text a)
+                                       (str la) (k/pointer-text b) (str lb) (k/short-float (ffi-read-f32 beta 0)) (k/pointer-text c)
+                                       (str lc)) ",") ")")
+    (r/step))
+  (def- on-wide-call ((call i64) (words int)) -> i64 !ffi
+    (k/check! "cublasGemmEx" (fx= call 1))
+    (check-handles (list (k/elem words 0)) (list (blas-handle)))
+    (k/lg (k/words-text words '(" gemmex(" 1 "," 2 "," 3 "," 4 "," 5 "," (g 6) "," (p 7) "," 8 "," 9 "," (p 10) "," 11 "," 12 "," (g 13) ","
+                                (p 14) "," 15 "," 16 "," 17 "," 18 ")") ""))
+    (r/step))
+  (export-c "trace_blas" on-wide-call ((call i32) (words c-ptr)) -> i32)
+
+  ;; rt_cublas_init of the runtime: one numbered call, then a loaded library with the three functions.
+  (def- on-cublas-init ((st int)) -> bool !ffi
+    (if (not (fx= (r/step) 0)) nil
+      (progn
+        (k/fill! (k/addr st "RtState.cublas") 0 (k/size-of "CublasApi"))
+        (k/field! st "RtState.cublas.loaded" 1)
+        (k/field! st "RtState.cublas.handle" (blas-handle))
+        (k/hook! st "RtState.cublas.cublasSetStream_v2" on-stream c-ptr c-ptr)
+        (k/hook! st "RtState.cublas.cublasSgemm_v2" on-sgemm c-ptr i32 i32 i32 i32 i32 c-ptr c-ptr i32 c-ptr i32 c-ptr c-ptr i32)
+        (k/field! st "RtState.cublas.cublasGemmEx" (k/elem (k/cell blas) 1))
+        t)))
+  (export-c "trace_cublas_init" on-cublas-init ((st c-ptr)) -> bool)
+
+  ;; cuBLASLt operations and layouts.
+  (def- on-operation ((out int) (compute i64) (scale i64)) -> i64 !ffi
+    (k/store-at! out (operation))
+    (k/lg " op(" (str compute) "," (str scale) ")")
+    (r/step))
+  (def- on-operation-end ((op int)) -> i64 !ffi (progn (check-handles (list op) (list (operation))) (k/lg " opd")))
+  (def- on-operation-set ((op int) (a i64) (p int) (n int)) -> i64 !ffi
+    (check-handles (list op) (list (operation)))
+    (k/check! (cat "attribute of " (str n) " bytes") (or (= n 1) (= n 4) (>= n 8)))
+    (k/lg " set(" (str a) "," (k/shown (case (k/small n) ((1) (ffi-read-u8 p 0)) ((4) (ffi-read-u32 p 0)) (else (ffi-read-u64 p 0)))) ")")
+    (r/step))
+  (def- on-layout ((out int) (ty i64) (rows int) (cols int) (ld int)) -> i64 !ffi
+    (k/store-at! out (layout-handle))
+    (k/lg " lay(" (str ty) "," (str rows) "," (str cols) "," (str ld) ")")
+    (r/step))
+  (def- on-layout-end ((l int)) -> i64 !ffi (progn (check-handles (list l) (list (layout-handle))) (k/lg " layd")))
+
+  ;; cublasLtMatmulAlgoGetHeuristic: two candidates, the second with 64 bytes of workspace.
+  (def- on-heuristic ((h int) (op int) (a int) (b int) (c int) (d int) (pref int) (_n i64) (out int) (count int)) -> i64 !ffi
+    (let ((l (layout-handle))) (check-handles (list h op a b c d pref) (list (lt-handle) (operation) l l l l (preference))))
+    (k/fill! out 0 (fx* 2 (k/size-of "RtLtHeuristic")))
+    (k/field! (+ out (k/size-of "RtLtHeuristic")) "RtLtHeuristic.workspace_size" 64)
+    (ffi-write-i32 count 0 2)
+    (k/lg " heur")
+    (r/step))
+  (def- on-matmul ((h int) (op int) (_alpha int) (a int) (la int) (b int) (lb int) (_beta int) (_c int) (lc int) (d int) (ld int) (_algo int)
+                   (ws int) (n int) (stream int)) -> i64 !ffi
+    (let ((l (layout-handle))) (check-handles (list h op la lb lc ld) (list (lt-handle) (operation) l l l l)))
+    (k/lg " mm(" (k/pointer-text a) "," (k/pointer-text b) "," (k/pointer-text d) "," (k/pointer-text ws) "," (str n) ","
+          (k/pointer-text stream) ")")
+    (r/step))
+
+  ;; The cuBLASLt functions of a session, in the state at lt.
+  (def- set-cublaslt-calls! ((lt int)) -> i64 !ffi
+    (k/fill! lt 0 (k/size-of "RtCublasLt"))
+    (k/field! lt "RtCublasLt.handle" (lt-handle))
+    (k/field! lt "RtCublasLt.pref" (preference))
+    (k/hook! lt "RtCublasLt.op_create" on-operation c-ptr i32 i32)
+    (k/hook! lt "RtCublasLt.op_destroy" on-operation-end c-ptr)
+    (k/hook! lt "RtCublasLt.op_set" on-operation-set c-ptr i32 c-ptr u64)
+    (k/hook! lt "RtCublasLt.layout_create" on-layout c-ptr i32 u64 u64 i64)
+    (k/hook! lt "RtCublasLt.layout_destroy" on-layout-end c-ptr)
+    (k/hook! lt "RtCublasLt.heuristic" on-heuristic c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr i32 c-ptr c-ptr)
+    (k/hook! lt "RtCublasLt.matmul" on-matmul c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr u64 c-ptr)
+    0)
+
+  ;; The CUDA functions of a session.
+  (def- set-cuda-calls! ((st int)) -> i64 !ffi
+    (set-loader! nil)
+    (k/hook! st "RtState.cu.cuModuleUnload" on-unload c-ptr)
+    (k/hook! st "RtState.cu.cuModuleGetFunction" on-get-function c-ptr c-ptr c-ptr)
+    (k/hook! st "RtState.cu.cuLaunchKernel" r/on-launch c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr)
+    (k/hook! st "RtState.cu.cuMemsetD8Async" r/on-memset8 u64 u32 u64 c-ptr)
+    (k/hook! st "RtState.cu.cuMemsetD32Async" r/on-memset32 u64 u32 u64 c-ptr)
+    (k/hook! st "RtState.cu.cuMemAlloc_v2" r/on-alloc c-ptr u64)
+    (k/hook! st "RtState.cu.cuMemFree_v2" r/on-free u64)
+    (k/hook! st "RtState.cu.cuMemcpyHtoD_v2" on-upload u64 c-ptr u64)
+    (k/hook! st "RtState.cu.cuMemcpyDtoH_v2" on-download c-ptr u64 u64)
+    (k/hook! st "RtState.cu.cuStreamSynchronize" r/on-synchronize c-ptr)
+    (k/hook! st "RtState.cu.cuDeviceGetAttribute" on-attribute c-ptr i32 i32)
+    0)
+
+  ;; A new session on an sm_80 GPU, which numbers its driver calls from 1 on and fails none.
+  (def fresh! () -> i64 !ffi
+    (let ((st (session)))
+      (k/fill! (k/addr st "RtState.cu") 0 (k/size-of "CudaApi"))
+      (k/fill! (k/addr st "RtState.cublas") 0 (k/size-of "CublasApi"))
+      (k/fill! (graph 1) 0 (k/size-of "RtCudaGraph"))
+      (k/field! st "RtState.is_cuda" 1)
+      (k/field! st "RtState.cu.loaded" 1)
+      (k/field! st "RtState.poisoned" 0)
+      (k/field! st "RtState.cuda_launches" 0)
+      (k/field! st "RtState.cublas_calls" 0)
+      (k/field! st "RtState.cuda_allocs" 0)
+      (k/put-text! (k/addr st "RtState.sm_arch") "sm_80")
+      (k/field! st "RtState.cu.stream" (k/device-at 48))
+      (set-cuda-calls! st)
+      (set-cublaslt-calls! (k/cell cublaslt))
+      (k/field! st "RtState.cublaslt" (k/cell cublaslt))
+      (k/cell! allocs 0) (k/cell! major 8) (k/cell! calls 0) (k/cell! fail 0)
+      0))
+
+  ;; Shuts down the modules that keep a state of their own.
+  (def stop! () -> i64 !ffi
+    (let ((st (session)) (call (lambda ((f int)) -> any (if (= f 0) nil (call-c-fn (c-fn (c-ptr) -> void) f (session))))))
+      (call (entry mxfp4-stop))
+      (call (k/field st "RtState.cu.qs_teardown"))
+      (call (k/field st "RtState.cu.w8a8_teardown"))
+      0)))
