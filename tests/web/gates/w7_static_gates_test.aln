@@ -118,20 +118,56 @@
            (aliases (crypto-aliases forms (list "crypto"))) (bad (forbidden-crypto forms aliases)))
       (if (null bad) (check-crypto (cdr modules)) (error (cat "FAIL: Wave 7 crypto boundary in " m ": " bad))))))
 
-;; Require a valid output from both backends, retaining diagnostics on failure.
-(def- build-targets ((m str) (opt str)) -> bool (!exec !fs-ro)
-  (let* ((driver (cat "set -eu\n"
-                 "command -v mktemp >/dev/null; command -v rm >/dev/null; test -x ./build/alien\n"
-                 "dir=$(mktemp -d); trap 'rm -rf -- \"$dir\"' EXIT\n"
-                 "./build/alien --strict-types --caps none --lib-dir lib \"$2\" --file \"$1\" --out-elf \"$dir/leaf\"\n"
-                 "./build/alien --strict-types --caps none --lib-dir lib \"$2\" --file \"$1\" --target wasm32 --out-obj \"$dir/leaf.wasm\"\n"))
-         (ret (sys-exec (list "/bin/sh" "-c" driver "w7-gate" (source-path m) opt) "")))
-    (if (fx= (car ret) 0) t
-      (error (cat "FAIL: pure build " m "\n" (nth 1 ret) (nth 2 ret))))))
+;; Two lanes take the builds one after the other. Each compiler has one thread, which gives the same bytes for less
+;; processor time and memory than one compiler with a thread for each processor. The directory of a build is its claim, its
+;; scratch space and the place of its messages. A build without a success mark is a failure, also when no lane took it.
+;; The parallel compiler stays covered by suites that compile with all threads: w7_compress_pure_test.aln for native code
+;; and bench_w7_wasm_test.aln for wasm32.
+(def- build-driver () -> str
+  (cat "set -eu\n"
+       "command -v mktemp >/dev/null; command -v rm >/dev/null; test -x ./build/alien\n"
+       "dir=$(mktemp -d); trap 'rm -rf -- \"$dir\"' EXIT; trap 'exit 1' HUP INT TERM\n"
+       "opt=$1; shift\n"
+       "ALIEN_POOL_MAX_WORKERS=1; export ALIEN_POOL_MAX_WORKERS\n"
+       "build() {\n"
+       "  case $1 in\n"
+       "    native:*) set -- \"${1#*:}\" \"$2\" --out-elf \"$2/leaf\";;\n"
+       "    wasm32:*) set -- \"${1#*:}\" \"$2\" --target wasm32 --out-obj \"$2/leaf.wasm\";;\n"
+       "    *) echo \"unknown build $1\"; return 1;;\n"
+       "  esac\n"
+       "  file=$1; shift 2\n"
+       "  ./build/alien --strict-types --caps none --lib-dir lib \"$opt\" --file \"$file\" \"$@\"\n"
+       "}\n"
+       "lane() {\n"
+       "  n=0\n"
+       "  for job in \"$@\"; do\n"
+       "    n=$((n + 1)); mkdir \"$dir/$n\" 2>/dev/null || continue\n"
+       "    if build \"$job\" \"$dir/$n\" >\"$dir/$n/log\" 2>&1; then echo ok >\"$dir/$n/ok\"; fi\n"
+       "  done\n"
+       "}\n"
+       "lane \"$@\" & lane \"$@\" & wait\n"
+       "n=0; bad=0\n"
+       "for job in \"$@\"; do\n"
+       "  n=$((n + 1))\n"
+       "  if [ -s \"$dir/$n/ok\" ]; then printf '%s\\n' \"$job\"; continue; fi\n"
+       "  bad=1; printf 'failed: %s\\n' \"$job\" >&2; cat \"$dir/$n/log\" >&2 || :\n"
+       "done\n"
+       "exit \"$bad\"\n"))
 
-;; Keep build work sequential and temporary artifacts private.
-(def- build-all ((xs (list str)) (opt str)) -> bool (!exec !fs-ro)
-  (or (null xs) (and (build-targets (car xs) opt) (build-all (cdr xs) opt))))
+;; Both builds of each module, those of the last module first: it is the slowest, so no lane ends much later.
+(def- build-jobs ((modules (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null modules) acc
+    (let ((path (source-path (car modules))))
+      (build-jobs (cdr modules) (cons (cat "wasm32:" path) (cons (cat "native:" path) acc))))))
+
+;; Require a valid output from both backends for every module, retaining diagnostics on failure. The driver names each
+;; build that succeeded, and that has to be the whole list.
+(def- build-all ((modules (list str)) (opt str)) -> bool (!exec !fs-ro)
+  (let* ((jobs (build-jobs modules nil))
+         (ret (sys-exec (append (list "/bin/sh" "-c" (build-driver) "w7-gate" opt) jobs) "")))
+    (if (and (fx= (car ret) 0) (fx= (len jobs) (fx* 2 (len modules)))
+             (equal (nth 1 ret) (cat (string-join jobs "\n") "\n"))) t
+      (error (cat "FAIL: pure build " opt "\n" (nth 1 ret) (nth 2 ret))))))
 
 ;; Count complete trace records for the actual gzip encoder, never a mock of the decision path.
 (def- trace-count ((stderr str) (prefix str) (pos i64) (n i64)) -> i64
