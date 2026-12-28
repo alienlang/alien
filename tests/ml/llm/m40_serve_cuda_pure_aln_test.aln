@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/llm/m40_serve_cuda_pure_aln_test.aln -- GPU-free Production-Parity Pure-Alien AlienServe
-;;; PTX + C11 ABI + Real h100_cu_driver.c + Strict Mock-libcuda.so.1 E2E Test Suite.
+;;; PTX + C ABI + Real h100_cu_driver.c + Strict Mock-libcuda.so.1 E2E Test Suite.
 ;;;
 ;;; Verifies:
 ;;; 1. ext/ml/serve/alien_serve_cuda.h compiles cleanly under C11 -Wall -Wextra -Werror -pedantic.
@@ -31,9 +31,9 @@
 ;;;    publishes nothing, failed clear_seq_slot poisons the engine; RFC 8259 / RFC 3629 / contradictory-schema FSM
 ;;;    negatives, stack-safe 500KB const / 1MB enum caps and linear duplicate-prefix enum scaling; decoded NUL shard
 ;;;    names and incomplete / conflicting rope_scaling; honest TP self-test reporting.
-;;; 8. The real h100_cu_driver.c shim and the C11 ABI caller are both built with Clang trapping UBSan
-;;;    (-fsanitize=undefined -fsanitize-trap=undefined -fno-sanitize-recover=all) whenever clang is available. The mock
-;;;    libcuda is Typed Alien-S.
+;;; 8. The real h100_cu_driver.c shim is built with Clang trapping UBSan (-fsanitize=undefined -fsanitize-trap=undefined
+;;;    -fno-sanitize-recover=all) whenever clang is available. The ABI driver (serve_abi_driver/*.als) and the mock libcuda
+;;;    are Typed Alien-S. The heap blocks that its run leaves behind must equal the known leaks by size and number.
 ;;; 9. Round 9: the process quarantine is per device (two-device isolation, O(1) empty-device drain with 4096 foreign entries,
 ;;;    device ordinal 64, heap-exhausted records), keeps the caller-known size (transient cuMemGetAddressRange_v2 errors), drops
 ;;;    entries only for CUDA_ERROR_NOT_FOUND (500) / INVALID_VALUE (1) and never calls cuMemFree for an unknown state,
@@ -1297,12 +1297,11 @@
         0))))
 
 ;; Builds strict mock libcuda.so.1, links real libalien_serve_cuda.so (+ real as_cu_drv.o!),
-;; checks exact 48 exports, DF_1_NODELETE, zero libcudart, and runs the full C11 E2E suite.
+;; checks exact 48 exports, DF_1_NODELETE, zero libcudart, and runs the full ABI driver.
 (def- check-pure-so-and-e2e ((td str) (cc str) (as-obj str) (pl-obj str) (fl-obj str) (drv-obj str)) -> i64 (!io !fs !exec)
   (let* ((stub-so (mlc/build-mock-libcuda! "build/alien" td))
          (so-p (cat td "/libalien_serve_cuda.so"))
          (map-p (cat td "/as_exports.map"))
-         (test-c (cat td "/test_abi.c"))
          (bin (cat td "/test_abi_bin"))
          (clang (sh/which "clang"))
          (use-ubsan (not (null clang)))
@@ -1345,24 +1344,27 @@
         (check! "libalien_serve_cuda.so must not depend on libcublas" (not (has? dyn "libcublas")))
         (check! "libalien_serve_cuda.so must carry SONAME libalien_serve_cuda.so" (has? dyn "Library soname: [libalien_serve_cuda.so]"))
         (print "[PASS] libalien_serve_cuda.so: exact 49 as_* exports, SONAME libalien_serve_cuda.so, DF_1_NODELETE, zero libcudart/libcublas"))
-      ;; Compile & run strict E2E C11 harness linked directly against REAL libalien_serve_cuda.so + strict libcuda.so.1
-      (write-file test-c (abih/abi-test-c-src))
-      (let ((cr (sh/exec-timeout 120 nil
-                  (append (list ccomp "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml/serve")
-                          san (list test-c so-p stub-so (cat "-Wl,-rpath," td) "-lpthread" "-ldl" "-lm" "-o" bin)) "")))
-        (check! (cat "C11 E2E compile failed: " (at cr 2)) (fx= (at cr 0) 0))
-        (let ((rr (sh/exec-timeout 180 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1")
-                                             (cons "GLIBC_TUNABLES" "glibc.malloc.tcache_count=0"))
-                    (list bin td) "")))
-          (check! (cat "C11 E2E run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
-                  (and (fx= (at rr 0) 0) (has? (at rr 1) "M40_SERVE_E2E_OK")))
-          (if (fx> (len (at rr 2)) 0) (print (s/trim (at rr 2))) nil)
-          (print (cat "[PASS] Strict Production-Shim E2E (real h100_cu_driver.c + mock libcuda + C caller, 49 exports"
-                      (if use-ubsan " + Clang trapping UBSan on both" "") "): " (at rr 1)))
-          (check-tp-race! td ccomp so-p stub-so)
-          (check-quar-probe! td ccomp pl-obj fl-obj drv-obj stub-so)
-          (check-makefile-relink! td cc)
-          0)))))
+      ;; Build the Alien ABI driver, link it against the REAL libalien_serve_cuda.so + strict libcuda.so.1, and run it.
+      (abih/build-abi-driver! "build/alien" cc td (list so-p stub-so) bin)
+      ;; It runs in td with "." as its directory, because the engines that it leaks keep the path of their model.
+      (let ((rr (sh/exec-timeout 180 (list (cons "LD_LIBRARY_PATH" td) (cons "ALIEN_H100_QUIET" "1")
+                                           (cons "GLIBC_TUNABLES" "glibc.malloc.tcache_count=0"))
+                  (list "env" "-C" td bin ".") "")))
+        (check! (cat "ABI driver run failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
+                (and (fx= (at rr 0) 0) (has? (at rr 1) "M40_SERVE_E2E_OK")))
+        (check! (cat "the ABI driver must run exactly " (str (abih/abi-check-count)) " checks: " (at rr 1))
+                (has? (at rr 1) (cat "M40_SERVE_E2E_OK checks=" (str (abih/abi-check-count)) " ")))
+        (let ((diff (abih/abi-heap-diff (at rr 1))))
+          (check! (cat "the heap blocks left by the ABI driver run differ from the known leaks (known-leaks in m40_serve_abi_harness.aln):\n" diff)
+                  (equal diff "")))
+        (if (fx> (len (at rr 2)) 0) (print (s/trim (at rr 2))) nil)
+        (print (cat "[PASS] Strict Production-Shim E2E (real h100_cu_driver.c + mock libcuda + Alien ABI driver, 49 exports"
+                    (if use-ubsan " + Clang trapping UBSan on the shim" "") "): "
+                    (car (s/split-lines (at rr 1))) ", heap equal to the known leaks by size and number"))
+        (check-tp-race! td ccomp so-p stub-so)
+        (check-quar-probe! td ccomp pl-obj fl-obj drv-obj stub-so)
+        (check-makefile-relink! td cc)
+        0))))
 
 ;; Emits + verifies the 5 C-ABI modules of one architecture and applies the nullable-pointer guard gate; returns the
 ;; number of nullable-contract kernels that carried a checked guarded load (acc = running total).

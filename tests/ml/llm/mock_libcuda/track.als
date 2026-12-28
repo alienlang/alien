@@ -368,6 +368,15 @@
     (call-leaf unlock)
     (return 0)))
 
+;; Free the PTX text of every loaded library. No kernel can be launched afterwards.
+(def as_mock_unload_libs () -> i64
+  (let ((i i64 0))
+    (while (< i 16)
+      (call-leaf c_free (call-leaf ld (call-leaf at_lib i)))
+      (call-leaf sto (call-leaf at_lib i) 0)
+      (set! i (+ i 1)))
+    (return 0)))
+
 ;; ---- Interposers ----
 
 ;; Fail the next n callocs of `total` or `total2` bytes in all: the engine's quarantine records have 32 and 64 bytes.
