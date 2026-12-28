@@ -1,0 +1,44 @@
+;;; tests/media/webp/webp_rows_budgets_mods/container.aln -- WebP container placement, ALPH header, and orientation checks for thumbnails.
+
+(module webp_rows_budgets_mods.container
+  (import media_frame :as mf)
+  (import media_image :as mi)
+  (import media_resize :as mr)
+  (import media_tile :as mt)
+  (import webp_rows_common
+    :only (check unwrap ll-head chunk riff vp8x exif wide-lim wide-plim bytes-of whole err-of
+                 limits thumb refused plain))
+  (import webp_rows_lossy :only (lossy tiny-lossy noise with-alpha))
+  (export test-container)
+
+  ;; Header bytes of ALPH (reserved bits, preprocessing, filter, compression): the thumbnail has the answer of the full decoder.
+  (def- test-alph-header ((hs (list i64))) -> i64 (!io)
+    (if (null hs) 0
+      (let ((s (with-alpha (tiny-lossy) 10 10 (car hs) (noise 0 9 (u8-vec-make 100 0)) "")))
+        (check (equal (err-of (thumb s 256 (mt/tile-default-limits))) (err-of (whole s))) (cat "ALPH header " (str (car hs)) ": " (err-of (whole s))))
+        (test-alph-header (cdr hs)))))
+
+  ;; Rows and raster give the same thumbnail through the public call, turned or not; ALPH has fixed places.
+  (def test-container () -> i64 (!io)
+    (let* ((s (lossy 640 480 40 30 0)) (vp8 (sub s 12 (len s))) (lim (mt/tile-default-limits)) (place "tile: invalid WebP ALPH chunk placement or flag") (low (limits 1048576 536870912)) (al (chunk "ALPH" (cat (bytes-byte 0) (noise 0 9 (u8-vec-make 307200 0)))))
+           (turned (riff (cat (vp8x 8 640 480) vp8 (exif 6)))) (a (unwrap (thumb turned 200 lim) "raster")) (b (unwrap (thumb turned 200 low) "rows"))
+           (e (unwrap (thumb (with-alpha s 640 480 4 (noise 0 9 (u8-vec-make 307200 0)) (exif 8)) 200 lim) "alpha")) (whole-e (unwrap (whole (with-alpha s 640 480 4 (noise 0 9 (u8-vec-make 307200 0)) "")) "alpha"))
+           (f8 (unwrap (mf/frame-orient (unwrap (mi/image-to-frame whole-e (wide-lim)) "frame") 8 (wide-lim) (wide-plim)) "orient")))
+      (check (and (eq (mf/frame-format (mt/thumbresult-frame b)) 'rgba8) (fx= (mt/thumbresult-orientation b) 6) (mt/thumbresult-orient-applied b) (fx= (mf/frame-width (mt/thumbresult-frame b)) 150)
+                  (equal (bytes-of (mt/thumbresult-frame a)) (bytes-of (mt/thumbresult-frame b)))) "turned rows equal the turned raster")
+      (check (equal (bytes-of (mt/thumbresult-frame e)) (bytes-of (unwrap (mr/resize-frame f8 150 200 (mr/ResizeBilinear) (wide-lim) (wide-plim)) "resize"))) "turned picture with alpha")
+      (refused s (limits 200000 536870912) "tile: working memory budget exceeded" "three macroblock rows need more")
+      (refused s (limits 1048576 1000000) "tile: work budget exceeded" "a lossy picture is charged")
+      (refused (riff (cat (vp8x 16 640 480) vp8 al)) lim place "ALPH behind the picture")
+      (refused (riff (cat (vp8x 16 640 480) al al vp8)) lim place "two ALPH chunks")
+      (refused (riff (cat (vp8x 24 640 480) al (exif 1) vp8)) lim place "a chunk between ALPH and VP8")
+      (refused (riff (cat (vp8x 16 640 480) (chunk "ALPH" "") vp8)) lim place "an empty ALPH chunk")
+      (refused (riff (cat (vp8x 0 640 480) al vp8)) lim place "ALPH without the alpha flag")
+      (refused (riff (cat (vp8x 16 10 10) (chunk "ALPH" (bytes-byte 0)) (sub (plain 10 10 (ll-head 10 10)) 12 (len (plain 10 10 (ll-head 10 10)))))) lim place "ALPH before VP8L")
+      (check (equal (err-of (thumb (riff (cat (vp8x 16 640 480) vp8)) 200 lim)) "ok") "the alpha flag without ALPH")
+      (refused (riff (cat (vp8x 2 640 480) vp8)) lim "tile: animated WebP has no thumbnail" "an animated file")
+      (test-alph-header (list 0 16 4 64 128 32 48 2 3))
+      (refused (riff (cat (vp8x 16 640 480) (chunk "ALPH" (cat (bytes-byte 0) "ab")) vp8)) lim "webp: invalid raw ALPH length" "short raw alpha")
+      (refused (riff (cat (vp8x 16 640 480) (chunk "ALPH" (cat (bytes-byte 2) "ab")) vp8)) lim "webp: invalid ALPH compression" "unknown alpha compression")
+      (check (equal (err-of (mt/media-decode-region (riff (cat (vp8x 16 640 480) al vp8)) 0 0 8 8 lim)) "tile: VP8X+ALPH and animated WebP are unsupported in region mode")
+             "regions still refuse alpha"))))

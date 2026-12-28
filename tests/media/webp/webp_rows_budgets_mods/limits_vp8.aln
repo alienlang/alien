@@ -1,0 +1,60 @@
+;;; tests/media/webp/webp_rows_budgets_mods/limits_vp8.aln -- Default WebP limits, grouped prefix helper, full VP8 budget, and empty active partition checks.
+
+(module webp_rows_budgets_mods.limits_vp8
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import webp_rows_common
+    :only (check unwrap bits bits-str up ll-head chunk riff bytes-of err-of limits thumb refused
+                 one-colour plain tiles all-px?))
+  (import webp_rows_lossy :only (lossy skip-frame flat))
+  (export grouped test-default-limits test-full-vp8-budget test-empty-active-partition)
+
+  ;; Default limits take 12 and 48 megapixels; the largest tables and pictures are refused by name.
+  (def test-default-limits () -> i64 (!io)
+    (let* ((lim (mt/tile-default-limits)) (pc (tiles 1 3 0 (tiles 0 3 0 (ll-head 8000 6000)))) (r (unwrap (thumb (plain 8000 6000 (ll-head 8000 6000)) 512 lim) "48 megapixels"))
+           (f (mt/thumbresult-frame r)))
+      (check (and (fx= (mf/frame-width f) 512) (fx= (mf/frame-height f) 384) (all-px? (bytes-of f) 0 4291316995)) "48 megapixels of one colour")
+      (check (equal (err-of (thumb (plain 4000 3000 (ll-head 4000 3000)) 256 lim)) "ok") "12 megapixels")
+      (check (equal (err-of (thumb (plain 8000 6000 pc) 256 lim)) "ok") "48 megapixels with 8x8 tiles")
+      (refused (plain 8000 6000 (tiles 1 2 0 (tiles 0 2 0 (ll-head 8000 6000)))) lim "tile: working memory budget exceeded" "two images of 4x4 tiles")
+      (check (equal (err-of (thumb (grouped 4000 3000 4095) 256 lim)) "ok") "4,096 prefix groups")
+      (refused (grouped 4000 3000 4096) lim "webp: prefix groups exceed limits" "4,097 prefix groups")
+      (refused (grouped 4000 3000 65535) lim "tile: working memory budget exceeded" "65,536 prefix groups")
+      (refused (plain 16384 16384 (ll-head 16384 16384)) lim "tile: work budget exceeded" "268 megapixels")))
+
+  ;; A lossless file with a meta-image of 8x8 blocks that names g + 1 prefix groups of one colour (g < 65536).
+  (def grouped ((w i64) (h i64) (g i64)) -> str
+    (riff (chunk "VP8L" (bits-str (groups (fx+ g 1) (one-colour (fxand g 255) (fxshr g 8) 0 (bits 0 1 (bits 1 3 (bits 1 1 (bits 0 1 (bits 0 1 (ll-head w h))))))))))))
+
+  (def- groups ((n i64) (acc (list i64))) -> (list i64) (if (fx= n 0) acc (groups (fx- n 1) (one-colour 77 3 200 acc))))
+
+  ;; Full decode of a w x h picture, whose thumbnail has the same size, needs exactly 64 KiB, 388 bytes per padded macroblock, 408 per
+  ;; column and 4 per pixel, and 384 work units per padded macroblock, 4 per pixel and 32 per VP8 byte. At this memory limit only full
+  ;; decode fits, so that whatever it refuses ends at the memory guard of the row decoder.
+  (def- full-vp8-budget ((s str) (w i64) (h i64)) -> i64 (!io)
+    (let* ((cols (up w 4)) (rows (up h 4)) (m (cat "a " (str w) "x" (str h) " full decode")) (e "tile: working memory budget exceeded")
+           (mem (fx+ 65536 (fx+ (fx* cols (fx+ (fx* 388 rows) 408)) (fx* 4 (fx* w h)))))
+           (work (fx+ (fx+ (fx* 384 (fx* cols rows)) (fx* 4 (fx* w h))) (fx* 32 (bytes-u32-at s 16)))))
+      (check (equal (err-of (thumb s 256 (limits mem work))) "ok") (cat m " fits its exact budgets"))
+      (refused s (limits (fx- mem 1) work) e (cat m " needs all its memory"))
+      (refused s (limits mem (fx- work 1)) e (cat m " needs all its padded work"))
+      work))
+
+  ;; One macroblock, two rows of them, and two columns.
+  (def test-full-vp8-budget () -> i64 (!io)
+    (let* ((s (lossy 1 1 50 -1 -1)) (work (full-vp8-budget s 1 1)))
+      (check (res/ok-p (thumb s 1 (limits 16777216 (fx- work 1)))) "a 1x1 thumbnail can still fit the row route")
+      (full-vp8-budget (lossy 1 32 50 -1 -1) 1 32)
+      (full-vp8-budget (lossy 17 1 50 -1 -1) 17 1)))
+
+  ;; Ten macroblock rows of skipped blocks: the last of eight token partitions carries the eighth row, but it is empty and starts at the
+  ;; end of the file, where no byte may be read. The memory limit is too low for full decode, so that the rows charge for the partitions.
+  (def test-empty-active-partition () -> i64 (!io)
+    (let* ((z (flat 40 0)) (f (skip-frame 160 160 (u8-vec-make 1 128) 3 (list z z z z z z z "") t))
+           ;; An even length, as a padding byte would follow an odd one.
+           (s (riff (chunk "VP8 " (if (fx= (fxand (len f) 1) 0) f (skip-frame 160 160 (u8-vec-make 1 128) 3 (list z z z z z z (flat 41 0) "") t)))))
+           (rows (unwrap (thumb s 16 (limits 90000 536870912)) "an empty partition in use")))
+      (check (fx= (len s) (fx+ 20 (bytes-u32-at s 16))) "the empty partition starts at the end of the file")
+      (check (equal (bytes-of (mt/thumbresult-frame rows)) (bytes-of (mt/thumbresult-frame (unwrap (thumb s 16 (mt/tile-default-limits)) "full decode"))))
+             "an empty partition in use gives the pixels of full decode"))))

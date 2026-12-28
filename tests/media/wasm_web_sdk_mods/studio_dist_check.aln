@@ -1,0 +1,53 @@
+;;; tests/media/wasm_web_sdk_mods/studio_dist_check.aln -- Orchestrates Studio distribution file presence, markup negative controls, and HTTP boot check.
+
+(module wasm_web_sdk_mods.studio_dist_check
+  (export check-studio-dist)
+  (import sh :as sh)
+  (import str :as s)
+  (import wasm_web_sdk_mods.studio_dist_html :only (studio-index-verdict))
+  (import wasm_web_sdk_mods.studio_dist_probe :only (studio-http-boot-js))
+
+  ;; First name in `files` that is not a regular file under `dir`, or "" when all are present.
+  (def- first-missing-file ((dir str) (files (list str))) -> str !fs-ro
+    (cond ((null files) "") ((not (sh/file-p (sh/path-join dir (car files)))) (car files))
+          (t (first-missing-file dir (cdr files)))))
+
+  ;; Verify build_studio.aln emitted a self-contained <OUT_DIR> (generated index.html + negative control
+  ;; + live HTTP boot).
+  (def check-studio-dist ((tmp str) (sdist str) (eng str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((absent (first-missing-file sdist (list "index.html" "studio.mjs" "studio.css" "index.mjs"
+                                                  "alien_media_full.wasm" "studio_core.wasm"))))
+      (if (fx> (len absent) 0)
+        (progn (print (cat "[FAIL] studio dist: missing " absent)) 1)
+        (let* ((raw-html (read-file (sh/path-join sdist "index.html")))
+               (v (studio-index-verdict raw-html))
+               (stag "<script type=\"module\" src=\"./studio.mjs\"></script>")
+               (si (string-find raw-html stag 0))
+               (neg-html (if (fx>= si 0)
+                           (cat (substring raw-html 0 si) "<!-- " stag " -->"
+                                (substring raw-html (fx+ si (len stag)) (len raw-html)))
+                           raw-html))
+               (tpl-html (if (fx>= si 0)
+                           (cat (substring raw-html 0 si) "<template>" stag "</template>"
+                                (substring raw-html (fx+ si (len stag)) (len raw-html)))
+                           raw-html))
+               (v-neg (studio-index-verdict neg-html))
+               (v-tpl (studio-index-verdict tpl-html)))
+          (cond
+            ((fx> (len v) 0) (progn (print (cat "[FAIL] studio dist index.html: " v)) 1))
+            ((fx= (len v-neg) 0) (progn (print "[FAIL] studio dist: commented-out <script> tag was not rejected") 1))
+            ((fx= (len v-tpl) 0)
+             (progn (print "[FAIL] studio dist: <template>-wrapped inert <script> tag was not rejected") 1))
+            ((not (equal (read-file (sh/path-join sdist "studio.mjs")) (read-file "examples/media/studio/studio.mjs")))
+             (progn (print "[FAIL] studio dist: studio.mjs differs from examples/media/studio/studio.mjs") 1))
+            ((not (equal (read-file (sh/path-join sdist "studio.css")) (read-file "examples/media/studio/studio.css")))
+             (progn (print "[FAIL] studio dist: studio.css differs from examples/media/studio/studio.css") 1))
+            (t
+             (let* ((probe (sh/path-join tmp "studio_http_boot_probe.mjs"))
+                    (_ (write-file probe (studio-http-boot-js)))
+                    (hb (sh/exec-cmd (list eng probe sdist) "")))
+               (if (not (= (at hb 0) 0))
+                 (progn (print (cat "[FAIL] studio dist HTTP boot: " (s/trim (cat (at hb 2) (at hb 1))))) 1)
+                 (progn
+                   (print (cat "[PASS] studio dist: active index.html + commented-script neg-ctrl + "
+                               (s/trim (at hb 1)))) 0))))))))))
