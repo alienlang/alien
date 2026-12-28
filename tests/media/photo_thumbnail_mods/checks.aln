@@ -1,0 +1,238 @@
+;;; Reference sampling, pixel error bounds, negative controls, and matrix runner for photo_thumbnail_test.
+
+(module photo_thumbnail_mods.checks
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import media_tile :as mt)
+  (import media_frame :as mf)
+  (import photo_thumbnail_mods.support :only (need check imin imax))
+  (import photo_thumbnail_mods.fixtures :only (fixture full-picture))
+  (export run-table)
+
+  ;; A successful thumbnail has a fixed reference scale and per-size pixel tolerances.
+  (struct Expectation (reason str) (scale i64) (mean-milli i64) (peak i64) (block-milli i64))
+
+  ;; A phone-size fixture with independent expectations at each request size.
+  (struct Photo (name str) (kind sym) (width i64) (orientation i64)
+                (at-256 Expectation) (at-512 Expectation))
+
+  ;; Pins the full-picture reference scale and maximum channel errors for one row.
+  (def- works ((scale i64) (mean-milli i64) (peak i64) (block-milli i64)) -> Expectation
+    (make-expectation "" scale mean-milli peak block-milli))
+
+  ;; Keep the 18 phone-size inputs plus ordinary 1x1 JPEG as a layout control.
+  (def- photos () -> (list Photo)
+    (list
+      (make-photo "12-jpeg420-exif.jpg" 'jpeg420 4000 6 (works 8 60 3 440) (works 4 150 5 600))
+      (make-photo "12-jpeg444-1x1.jpg" 'jpeg444 4000 1 (works 8 65 3 420) (works 4 145 3 530))
+      (make-photo "12-jpeg444-grouped.jpg" 'jpeg444-grouped 4000 1 (works 8 0 0 0) (works 4 0 0 0))
+      (make-photo "12-jpeg422-grouped.jpg" 'jpeg422-grouped 4000 1 (works 8 1 2 65) (works 4 4 4 520))
+      (make-photo "12-jpeg-progressive.jpg" 'progressive 4000 1 (works 8 1150 4 1950) (works 4 1150 6 2050))
+      (make-photo "12-png-rgb-ui.png" 'png-rgb-ui 4000 1 (works 1 0 0 0) (works 1 0 0 0))
+      (make-photo "12-png-rgba-ui.png" 'png-rgba-ui 4000 1 (works 1 0 0 0) (works 1 0 0 0))
+      (make-photo "12-png-rgb-photo.png" 'png-rgb-photo 4000 1 (works 1 0 0 0) (works 1 0 0 0))
+      (make-photo "12-webp-lossy.webp" 'vp8 4000 1 (works 1 0 0 0) (works 1 0 0 0))
+      (make-photo "12-webp-lossless.webp" 'vp8l 4000 1 (works 1 0 0 0) (works 1 0 0 0))
+      (make-photo "48-jpeg420-exif.jpg" 'jpeg420 8000 6 (works 8 40 3 310) (works 8 40 3 410))
+      (make-photo "48-jpeg444-grouped.jpg" 'jpeg444-grouped 8000 1 (works 8 0 0 0) (works 8 0 0 0))
+      (make-photo "48-jpeg422-grouped.jpg" 'jpeg422-grouped 8000 1 (works 8 1 2 105) (works 8 1 2 105))
+      (make-photo "48-jpeg-progressive.jpg" 'progressive 8000 1 (works 8 1150 4 2350) (works 8 1150 4 1950))
+      (make-photo "48-png-rgb-ui.png" 'png-rgb-ui 8000 1 (works 1 0 0 0) (works 1 0 0 0))
+      (make-photo "48-png-rgba-ui.png" 'png-rgba-ui 8000 1 (works 1 0 0 0) (works 1 0 0 0))
+      (make-photo "48-png-rgba-photo.png" 'png-rgba-photo 8000 1 (works 1 0 0 0) (works 1 0 0 0))
+      (make-photo "48-webp-lossy.webp" 'vp8 8000 1 (works 1 0 0 0) (works 1 0 0 0))
+      (make-photo "48-webp-lossless.webp" 'vp8l 8000 1 (works 1 0 0 0) (works 1 0 0 0))))
+
+  ;; Maps a displayed pixel to the full raster, including clockwise EXIF 6.
+  (def- sample ((im img/Image) (ori i64) (x i64) (y i64) (c i64)) -> i64
+    (if (fx= ori 6)
+      (img/image-sample-at im y (fx- (fx- (img/image-height im) 1) x) c)
+      (img/image-sample-at im x y c)))
+
+  ;; Maps one output center to a clamped source coordinate with denominator 2*dest.
+  (def- center ((i i64) (src i64) (dest i64)) -> i64
+    (imax 0 (imin (fx* (fx- src 1) (fx* 2 dest)) (fx- (fx* (fx+ (fx* 2 i) 1) src) dest))))
+
+  ;; Bilinear center sampling with integer weights on the selected reference raster.
+  (def- reference-pixel ((im img/Image) (ori i64) (x i64) (y i64) (c i64) (w i64) (h i64)) -> i64
+    (let* ((sw (if (fx= ori 6) (img/image-height im) (img/image-width im)))
+           (sh (if (fx= ori 6) (img/image-width im) (img/image-height im)))
+           (dx (fx* 2 w)) (dy (fx* 2 h))
+           (sx (center x sw w)) (sy (center y sh h))
+           (x0 (fx/ sx dx)) (y0 (fx/ sy dy))
+           (x1 (imin (fx+ x0 1) (fx- sw 1))) (y1 (imin (fx+ y0 1) (fx- sh 1)))
+           (rx (fx- sx (fx* dx x0))) (ry (fx- sy (fx* dy y0)))
+           (top (fx+ (fx* (fx- dx rx) (sample im ori x0 y0 c)) (fx* rx (sample im ori x1 y0 c))))
+           (bottom (fx+ (fx* (fx- dx rx) (sample im ori x0 y1 c))
+                        (fx* rx (sample im ori x1 y1 c))))
+           (den (fx* dx dy)))
+      (fx/ (fx+ (fx+ (fx* (fx- dy ry) top) (fx* ry bottom)) (fx/ den 2)) den)))
+
+  ;; Materializes the independent reference at thumbnail size, in packed byte order.
+  (def- reference-bytes! ((im img/Image) (ori i64) (w i64) (h i64) (ch i64) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i n) out
+      (let* ((p (fx/ i ch)) (y (fx/ p w)))
+        (reference-bytes! im ori w h ch (fx+ i 1) n
+                          (u8-vec-set out i (reference-pixel im ori (fx- p (fx* y w)) y (fx- i (fx* p ch)) w h))))))
+
+  ;; Accumulates byte errors over one 4x4 region of a packed raster.
+  (def- block-errors ((actual u8-vec) (ref u8-vec) (start i64) (stride i64) (row-bytes i64)
+                      (i i64) (sum i64) (peak i64)) -> (pair i64 i64)
+    (if (fx= i (fx* 4 row-bytes)) (cons sum peak)
+      (let* ((row (fx/ i row-bytes))
+             (at (fx+ start (fx+ (fx* row stride) (fx- i (fx* row row-bytes)))))
+             (d (fx- (u8-vec-ref actual at) (u8-vec-ref ref at)))
+             (delta (imax d (fx- 0 d))))
+        (block-errors actual ref start stride row-bytes (fx+ i 1) (fx+ sum delta) (imax peak delta)))))
+
+  ;; Tracks total error and the worst local block as well as the worst individual channel.
+  (struct PixelErrors (sum i64) (peak i64) (block-sum i64))
+
+  ;; Visits each 4x4 region once so isolated damage cannot hide in the all-image mean.
+  (def- errors ((actual u8-vec) (ref u8-vec) (stride i64) (row-bytes i64) (start i64) (col i64)
+                (sum i64) (peak i64) (block-sum i64)) -> PixelErrors
+    (cond
+      ((fx= start (u8-vec-len ref)) (make-pixelerrors sum peak block-sum))
+      ((fx= col stride) (errors actual ref stride row-bytes (fx+ start (fx* stride 4)) 0 sum peak block-sum))
+      (t (let ((local (block-errors actual ref (fx+ start col) stride row-bytes 0 0 0)))
+           (errors actual ref stride row-bytes start (fx+ col row-bytes) (fx+ sum (car local))
+                   (imax peak (cdr local)) (imax block-sum (car local)))))))
+
+  ;; Applies the same per-row bounds to decoded pixels and all negative controls.
+  (def- within-pixel-limits ((diff PixelErrors) (expect Expectation) (n i64) (ch i64)) -> bool
+    (and (fx<= (fx* (pixelerrors-sum diff) 1000) (fx* (expectation-mean-milli expect) n))
+         (fx<= (pixelerrors-peak diff) (expectation-peak expect))
+         (fx<= (fx* (pixelerrors-block-sum diff) 1000) (fx* (expectation-block-milli expect) (fx* 16 ch)))))
+
+  ;; Describes overall and worst-block mean absolute errors in thousandths of one level.
+  (def- error-report ((diff PixelErrors) (n i64) (ch i64)) -> str
+    (cat "mean*1000=" (str (fx/ (fx* (pixelerrors-sum diff) 1000) n))
+         " peak=" (str (pixelerrors-peak diff))
+         " block*1000=" (str (fx/ (fx* (pixelerrors-block-sum diff) 1000) (fx* 16 ch)))))
+
+  ;; Uses only a full decode and an area filter for the reference's expected sampling scale.
+  (def- reference-image ((im img/Image) (scale i64) (label str)) -> img/Image
+    (if (fx= scale 1) im
+      (need (img/image-resize-area im (fx/ (fx+ (img/image-width im) (fx- scale 1)) scale)
+                                   (fx/ (fx+ (img/image-height im) (fx- scale 1)) scale)) label)))
+
+  ;; Introduces a one-pixel shift, an 8x8 damaged block, or a five-level blue shift.
+  (def- damage-pixels! ((kind sym) (actual u8-vec) (w i64) (ch i64) (i i64) (out !u8-vec)) -> u8-vec
+    (if (fx= i (u8-vec-len actual)) out
+      (let* ((p (fx/ i ch)) (y (fx/ p w)) (x (fx- p (fx* y w)))
+             (shift (and (eq kind 'shift) (fx> x 0)))
+             (value (u8-vec-ref actual (if shift (fx- i ch) i)))
+             (delta (cond ((and (eq kind 'color) (fx= (fx- i (fx* p ch)) 2)) 5)
+                          ((and (eq kind 'block) (fx>= x 32) (fx< x 40) (fx>= y 32) (fx< y 40)) 3)
+                          (t 0))))
+        (damage-pixels! kind actual w ch (fx+ i 1) (u8-vec-set out i (imin 255 (fx+ value delta)))))))
+
+  ;; Fails if the production row's tolerances would let a specific regression pass.
+  (def- check-rejected ((control str) (actual u8-vec) (ref u8-vec) (w i64) (ch i64) (expect Expectation)) -> i64 !io
+    (let* ((n (u8-vec-len ref)) (diff (errors actual ref (fx* w ch) (fx* 4 ch) 0 0 0 0 0))
+           (report (cat control " " (error-report diff n ch))))
+      (check (not (within-pixel-limits diff expect n ch)) (cat "accepted negative control: " report))
+      (print (cat "rejected " report))
+      0))
+
+  ;; Uses a real 1/8 decode to exercise the scale control for a request that needs 1/4.
+  (def- check-negative-controls ((data str) (actual u8-vec) (ref u8-vec) (w i64) (h i64) (ch i64)
+                                 (expect Expectation)) -> i64 !io
+    (let* ((n (u8-vec-len ref))
+           (scaled (need (jth/jpeg-decode-scaled data 8 (img/image-default-limits)) "force JPEG scale 1/8"))
+           (wrong (reference-bytes! scaled 6 w h ch 0 n (u8-vec-make n 0))))
+      (check-rejected "shift by one pixel" (damage-pixels! 'shift actual w ch 0 (u8-vec-make n 0)) ref w ch expect)
+      (check-rejected "damaged 8x8 block" (damage-pixels! 'block actual w ch 0 (u8-vec-make n 0)) ref w ch expect)
+      (check-rejected "blue shift by five" (damage-pixels! 'color actual w ch 0 (u8-vec-make n 0)) ref w ch expect)
+      (check-rejected "forced JPEG 1/8" wrong ref w ch expect)))
+
+  ;; Checks thumbnail geometry and color against area-filtered, full-decoded pixels.
+  (def- check-pixels ((tr mt/ThumbResult) (im img/Image) (ori i64) (size i64) (label str)
+                      (dir str) (expect Expectation) (control-data str)) -> i64 (!fs !io)
+    (let* ((short (fx/ (fx* size 3) 4)) (turned (fx= ori 6))
+           (w (if turned short size)) (h (if turned size short))
+           (fr (mt/thumbresult-frame tr)) (actual (mf/frame-buffer fr 0))
+           (ch (img/image-channels im)) (n (fx* (fx* w h) ch)))
+      (check (and (fx= w (mf/frame-width fr)) (fx= h (mf/frame-height fr)) (fx= n (u8-vec-len actual))
+                  (fx= ori (mt/thumbresult-orientation tr)) (equal turned (mt/thumbresult-orient-applied tr)))
+             (cat label ": wrong dimensions, channel count, or orientation"))
+      (let* ((filtered (reference-image im (expectation-scale expect) label))
+             (ref (reference-bytes! filtered ori w h ch 0 n (u8-vec-make n 0)))
+             (diff (errors actual ref (fx* w ch) (fx* 4 ch) 0 0 0 0 0))
+             (report (error-report diff n ch)))
+        (check (within-pixel-limits diff expect n ch) (cat label ": pixel error " report))
+        (if (fx> (len control-data) 0) (check-negative-controls control-data actual ref w h ch expect) 0)
+        (if (fx> (len dir) 0) (write-file (cat dir "/" label ".rgbx") (bytes-from-tvec ref 0 n)) nil)
+        (print (cat label " works " report))
+        1)))
+
+  ;; Requires the precise limit or returns the thumbnail for reference comparison.
+  (def- check-outcome ((r (res/Result mt/ThumbResult str)) (expect Expectation) (label str)) -> (res/Result mt/ThumbResult str) !io
+    (let ((want (expectation-reason expect)))
+      (match r
+        ((res/Ok _) (check (equal want "") (cat label ": now works; update this row to works and run the pixel check")))
+        ((res/Err e)
+         (check (equal want e) (cat label ": expected " (if (equal want "") "works" want) ", got " e))
+         (print (cat label " " e))))
+      r))
+
+  ;; Checks the format and distinguishes grouped JPEG factors from the fast layouts.
+  (def- check-recipe ((kind sym) (probe mt/MediaProbe) (data str) (name str)) -> i64
+    (let ((fmt (mt/mediaprobe-format probe)))
+      (cond
+        ((or (eq kind 'jpeg420) (eq kind 'jpeg444) (eq kind 'jpeg444-grouped)
+           (eq kind 'jpeg422-grouped) (eq kind 'progressive))
+         (let* ((lay (need (jpg/jpeg-probe-sof-layout data 16384 16384) name))
+                (hs (jpg/jpegsoflayout-comp-h lay)) (vs (jpg/jpegsoflayout-comp-v lay))
+                (yh (if (or (eq kind 'jpeg444) (eq kind 'jpeg444-grouped)) 1 2))
+                (yv (if (eq kind 'jpeg444) 1 2))
+                (cv (if (or (eq kind 'jpeg444-grouped) (eq kind 'jpeg422-grouped)) 2 1)))
+           (check (and (eq fmt 'jpeg) (fx= 3 (mt/mediaprobe-channels probe))
+                       (fx= (at hs 0) yh) (fx= (at hs 1) 1) (fx= (at hs 2) 1)
+                       (fx= (at vs 0) yv) (fx= (at vs 1) cv) (fx= (at vs 2) cv))
+                  (cat name ": incorrect JPEG sampling factors"))))
+        ((eq kind 'vp8) (check (eq fmt 'webp-vp8) (cat name ": expected VP8")))
+        ((eq kind 'vp8l) (check (eq fmt 'webp-ll) (cat name ": expected VP8L")))
+        (t (check (and (eq fmt 'png)
+                       (fx= (mt/mediaprobe-channels probe)
+                            (if (or (eq kind 'png-rgba-ui) (eq kind 'png-rgba-photo)) 4 3)))
+                  (cat name ": incorrect PNG format or channels"))))))
+
+  ;; Generates one file and runs both requests through the decoder used by both SDKs.
+  ;; The native and Wasm defaults share the same working and work budgets for these sizes.
+  (def- run-photo ((p Photo) (dir str)) -> i64 (!io !fs)
+    (let* ((w (photo-width p)) (h (fx/ (fx* w 3) 4))
+           (name (photo-name p)) (kind (photo-kind p)) (ori (photo-orientation p))
+           (data (fixture kind w h)) (lim (mt/tile-default-limits))
+           (probe (need (mt/media-probe data lim) name))
+           (small (cat name "-256")) (large (cat name "-512")))
+      (check (and (fx= w (mt/mediaprobe-width probe)) (fx= h (mt/mediaprobe-height probe))
+                  (fx= ori (mt/mediaprobe-orientation probe)) (equal (eq kind 'progressive) (mt/mediaprobe-progressive probe)))
+             (cat name ": incorrect fixture header " (str (mt/mediaprobe-width probe)) "x" (str (mt/mediaprobe-height probe))
+                  " orientation=" (str (mt/mediaprobe-orientation probe)) " progressive=" (str (mt/mediaprobe-progressive probe))))
+      (check-recipe kind probe data name)
+      (if (fx> (len dir) 0) (write-file (cat dir "/" name) data) nil)
+      (let* ((a (check-outcome (mt/media-decode-thumbnail-meta data 256 256 t lim) (photo-at-256 p) small))
+             (b (check-outcome (mt/media-decode-thumbnail-meta data 512 512 t lim) (photo-at-512 p) large)))
+        (if (and (res/err-p a) (res/err-p b))
+          0
+          (let ((im (full-picture kind data w h name)))
+            (check (and (fx= w (img/image-width im)) (fx= h (img/image-height im))) (cat name ": incorrect full picture"))
+            (fx+ (match a ((res/Ok tr) (check-pixels tr im ori 256 small dir (photo-at-256 p) "")) ((res/Err _) 0))
+                 (match b ((res/Ok tr) (check-pixels tr im ori 512 large dir (photo-at-512 p)
+                                                         (if (and (eq kind 'jpeg420) (fx= w 4000)) data ""))) ((res/Err _) 0))))))))
+
+  ;; Walks the matrix one fixture at a time to keep large temporary rasters short-lived.
+  (def- run-photos ((ps (list Photo)) (dir str) (works i64)) -> i64 (!io !fs)
+    (if (null ps) works (run-photos (cdr ps) dir (fx+ works (run-photo (car ps) dir)))))
+
+  ;; Requires all fixture entries and records coverage at the default memory and work limits.
+  (def run-table ((dir str)) -> str (!io !fs)
+    (let ((ps (photos)))
+      (check (fx= (length ps) 19) "expected 19 photo fixtures")
+      (check (fx= (mt/tilelimits-max-working-bytes (mt/tile-default-limits)) 16777216) "expected 16 MiB thumbnail working limit")
+      (check (fx= (mt/tilelimits-max-work (mt/tile-default-limits)) 536870912) "expected default thumbnail work limit")
+      (cat "MEDIA_PHOTO_THUMBNAIL_OK works=" (str (run-photos ps dir 0)) " total=38")))
+)

@@ -1,0 +1,50 @@
+;;; Shared byte/assertion helpers for photo_thumbnail_test.
+
+(module photo_thumbnail_mods.support
+  (import result :as res)
+  (export need check imin imax fill-bytes bytes-of repeat-row! be16 be32 jpeg-seg)
+
+  ;; Unwraps a codec result with the fixture or row name in the diagnostic.
+  (def (need a) ((r (res/Result a str)) (label str)) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
+
+  ;; Aborts the suite at the first mismatched fixture, expected outcome, or reference.
+  (def check ((ok bool) (label str)) -> i64
+    (if ok 0 (error label)))
+
+  ;; Bounds a coordinate or error by the smaller of two integers.
+  (def imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Bounds a coordinate or error by the larger of two integers.
+  (def imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Repeats a byte without an intermediate list.
+  (def fill-bytes ((n i64) (b i64)) -> str
+    (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+  ;; Packs a short format header from its literal bytes.
+  (def bytes-of ((xs (list i64))) -> str
+    (bytes-of-loop! xs (strbuf-new (length xs))))
+
+  ;; Writes literal bytes without concatenating a string for each byte.
+  (def- bytes-of-loop! ((xs (list i64)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out)
+      (bytes-of-loop! (cdr xs) (strbuf-push-byte! out (car xs)))))
+
+  ;; Repeats a complete row into an affine buffer.
+  (def repeat-row! ((row str) (n i64) (out !strbuf)) -> str
+    (if (fx= n 0) (strbuf-to-str out)
+      (repeat-row! row (fx- n 1) (strbuf-push-str! out row))))
+
+  ;; Serializes a 16-bit JPEG word in network order.
+  (def be16 ((x i64)) -> str
+    (cat (bytes-byte (fxshr x 8)) (bytes-byte (fxand x 255))))
+
+  ;; Writes an unsigned 32-bit PNG size or checksum in network order.
+  (def be32 ((x i64)) -> str
+    (cat (be16 (fxshr x 16)) (be16 (fxand x 65535))))
+
+  ;; Wraps the payload in a JPEG marker segment with its length.
+  (def jpeg-seg ((marker i64) (payload str)) -> str
+    (cat (bytes-byte 255) (bytes-byte marker) (be16 (fx+ 2 (len payload))) payload))
+)
