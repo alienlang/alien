@@ -1650,6 +1650,16 @@
       "tests/game/jni_lifecycle_mods/renderer_faults_run.aln"
       "tests/game/jni_lifecycle_mods/renderer_faults_teardown.aln"
       "tests/game/jni_lifecycle_mods/renderer_faults.aln"
+      "tests/game/android_mock_env_mods/alloc.aln"
+      "tests/game/android_mock_env_mods/callbacks.aln"
+      "tests/game/android_mock_env_mods/words.aln"
+      "tests/game/bench_g4/stdio_mods/limits_proc_binds.aln"
+      "tests/game/bench_g4/stdio_mods/limits_proc_run.aln"
+      "tests/game/bench_g4/stdio_mods/limits_proc_trunc.aln"
+      "tests/game/v10_wasm_simd/frames_mods/activity.aln"
+      "tests/game/v10_wasm_simd/frames_mods/globals.aln"
+      "tests/game/v10_wasm_simd/frames_mods/helper_calls.aln"
+      "tests/game/v10_wasm_simd/suite.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

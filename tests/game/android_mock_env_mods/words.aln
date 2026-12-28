@@ -1,0 +1,29 @@
+;;; tests/game/android_mock_env_mods/words.aln -- Block words, fault counters and array views of the mock JNIEnv.
+
+(module android_mock_env_mods.words
+  (export wd wd! bump! armed? arr-len arr-data)
+
+  ;; Mock JNIEnv block (2168 bytes): +0 function table, +8 live NewByteArray count, +16 pending
+  ;; exception, +24 recorded faults, 32 allocation pointers at +32, GetByteArrayRegion calls at +288,
+  ;; at +296 a flag that makes SetByteArrayRegion leave an exception pending, fault controls at +304
+  ;; (GetByteArrayRegion calls left before one raises) and +312 (NewByteArray calls that return null),
+  ;; SetByteArrayRegion and SetShortArrayRegion calls at +320 and +328, and the JNI table at +336.
+  (def wd ((p int) (o i64)) -> i64 !ffi (ffi-read-i64-fx p o))
+
+  ;; Writes one 64-bit word of a mock or fixture block.
+  (def wd! ((p int) (o i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p o v) v))
+
+  ;; Records one fault at offset o. A callback cannot abort the way a C assert can, because the
+  ;; trampoline would turn that into a sentinel, so main checks the fault count instead.
+  (def bump! ((p int) (o i64)) -> i64 !ffi (wd! p o (fx+ (wd p o) 1)))
+
+  ;; Spend one call of a fault countdown at o. True when this call is the one that was armed.
+  (def armed? ((env int) (o i64)) -> bool !ffi
+    (let ((n (wd env o)))
+      (if (fx> n 0) (progn (wd! env o (fx- n 1)) (fx= n 1)) nil)))
+
+  ;; Length of the 16-byte mock array at a (int32 at +0, data at +8), or 0 for null.
+  (def arr-len ((a int)) -> i64 !ffi (if (= a 0) 0 (ffi-read-i32 a 0)))
+
+  ;; Data pointer of the mock array at a, or null for null.
+  (def arr-data ((a int)) -> int !ffi (if (= a 0) 0 (ffi-read-ptr a 8))))

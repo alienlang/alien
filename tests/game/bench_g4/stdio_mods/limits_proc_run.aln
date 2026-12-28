@@ -1,0 +1,28 @@
+;;; tests/game/bench_g4/stdio_mods/limits_proc_run.aln -- Shell runner and publish probe source of the proc file checks.
+
+(module bench_g4.stdio_mods.limits_proc_run
+  (export run-redir pubprobe-source)
+  (import bench_g4.support :only (Ctx Out StrList ctx-fake))
+  (import bench_g4.checkout :only (run-argv))
+
+  ;; Run a shell snippet with the stand-in checkout environment, capturing exit status and stderr in a file.
+  (def run-redir ((c Ctx) (snippet str) (args StrList)) -> Out (!fs !exec)
+    (run-argv c (ctx-fake c) nil (append (list "/bin/sh" "-c" (cat "PATH=/usr/bin:/bin\n" snippet) "_") args)))
+
+  ;; Program that calls host/publish on argv[1] with a 100-byte JSON document ("<97 digits>"\n), exiting 0 on success
+  ;; or 1 with stderr on failure.
+  (def pubprobe-source () -> str
+    (string-join
+      (list "(import games_bench_host :as host)"
+            "(import games_bench_json :as js)"
+            "(import result :as res)"
+            "(import result_io :as rio)"
+            "(def- body97 () -> str"
+            "  (cat \"01234567890123456789012345678901234567890123456789\""
+            "       \"01234567890123456789012345678901234567890123456\"))"
+            "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)"
+            "  (let ((path (nth 1 (sys-argv))))"
+            "    (match (rio/try-result (lambda () -> bool (host/publish path (js/JStr (body97)))))"
+            "      ((res/Ok _) 0)"
+            "      ((res/Err e) (progn (host/write-stderr (cat \"[FAIL] pubprobe: \" e \"\\n\")) 1)))))\n")
+      "\n")))

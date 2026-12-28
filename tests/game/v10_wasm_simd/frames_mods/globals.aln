@@ -1,0 +1,40 @@
+;;; tests/game/v10_wasm_simd/frames_mods/globals.aln -- Discovery of the compacted shadow-frame globals.
+
+(module v10_wasm_simd.frames_mods.globals
+  (import str :as s)
+  (import v10_wasm_simd.parser :only (WasmBody-bytes WasmMod WasmMod-bodies WasmMod-func-names WasmMod-imported-funcs))
+  (import v10_wasm_simd.decoder :only (DecBody-global-gets DecBody-global-sets decode-func-body-full OffIdx OffIdx-idx))
+  (export get-frame-global-indices)
+
+  ;; ---- Frame globals and helper calls ----
+
+  ;; Add all global indices from OffIdx list into map.
+  (def- add-gidxs ((xs (list OffIdx)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null xs) acc (add-gidxs (cdr xs) (put acc (OffIdx-idx (car xs)) t))))
+
+  ;; Scan one helper's function indices to collect shadow-frame globals.
+  (def- collect-helper-globals ((mod WasmMod) (idxs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null idxs)
+      acc
+      (let* ((li (fx- (car idxs) (WasmMod-imported-funcs mod)))
+             (bodies (WasmMod-bodies mod)))
+        (if (or (fx< li 0) (fx>= li (len bodies)))
+          (collect-helper-globals mod (cdr idxs) acc)
+          (let* ((dec (decode-func-body-full (WasmBody-bytes (at bodies li))))
+                 (acc1 (add-gidxs (DecBody-global-sets dec) acc))
+                 (acc2 (add-gidxs (DecBody-global-gets dec) acc1)))
+            (collect-helper-globals mod (cdr idxs) acc2))))))
+
+  ;; Walk function-name map to discover $fp/$ssp shadow-frame globals from __wasm_pro* and non-__wasm_epi1 __wasm_epi*.
+  (def- frame-globals-loop ((mod WasmMod) (names (list str)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null names)
+      acc
+      (let ((nm (car names)))
+        (if (or (s/starts-with nm "__wasm_pro")
+                (and (s/starts-with nm "__wasm_epi") (not (equal nm "__wasm_epi1"))))
+          (frame-globals-loop mod (cdr names) (collect-helper-globals mod (get (WasmMod-func-names mod) nm) acc))
+          (frame-globals-loop mod (cdr names) acc)))))
+
+  ;; Dynamically discover compacted shadow-frame global indices ($fp/$ssp).
+  (def get-frame-global-indices ((mod WasmMod)) -> (map i64 bool)
+    (frame-globals-loop mod (map-keys (WasmMod-func-names mod)) (map))))

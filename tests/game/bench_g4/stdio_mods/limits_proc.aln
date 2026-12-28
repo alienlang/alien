@@ -1,135 +1,17 @@
 ;;; tests/game/bench_g4/stdio_mods/limits_proc.aln -- Truncated proc file checks for bench_g4_test.aln.
+;;; The checks live in the sibling limits_proc_*.aln modules; this facade keeps the public API.
 
 (module bench_g4.stdio_mods.limits_proc
   (export run-redir pubprobe-source check-proc-trunc)
-  (import sh :as sh)
-  (import bench_g4.support :only (Ctx Out StrList chk ctx-elf ctx-fake fake has-text skip work))
-  (import bench_g4.checkout :only (expect-fail run-argv))
+  (import bench_g4.support :only (Ctx Out StrList))
+  (import bench_g4.stdio_mods.limits_proc_run :as run)
+  (import bench_g4.stdio_mods.limits_proc_trunc :as trunc)
 
-  ;; Run a shell snippet with the stand-in checkout environment, capturing exit status and stderr in a file.
-  (def run-redir ((c Ctx) (snippet str) (args StrList)) -> Out (!fs !exec)
-    (run-argv c (ctx-fake c) nil (append (list "/bin/sh" "-c" (cat "PATH=/usr/bin:/bin\n" snippet) "_") args)))
+  ;; Run a shell snippet in the stand-in checkout environment; see limits_proc_run.
+  (def run-redir ((c Ctx) (snippet str) (args StrList)) -> Out (!fs !exec) (run/run-redir c snippet args))
 
-  ;; Program that calls host/publish on argv[1] with a 100-byte JSON document ("<97 digits>"\n), exiting 0 on success
-  ;; or 1 with stderr on failure.
-  (def pubprobe-source () -> str
-    (string-join
-      (list "(import games_bench_host :as host)"
-            "(import games_bench_json :as js)"
-            "(import result :as res)"
-            "(import result_io :as rio)"
-            "(def- body97 () -> str"
-            "  (cat \"01234567890123456789012345678901234567890123456789\""
-            "       \"01234567890123456789012345678901234567890123456\"))"
-            "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)"
-            "  (let ((path (nth 1 (sys-argv))))"
-            "    (match (rio/try-result (lambda () -> bool (host/publish path (js/JStr (body97)))))"
-            "      ((res/Ok _) 0)"
-            "      ((res/Err e) (progn (host/write-stderr (cat \"[FAIL] pubprobe: \" e \"\\n\")) 1)))))\n")
-      "\n"))
+  ;; Source of the program that publishes a 100-byte JSON document; see limits_proc_run.
+  (def pubprobe-source () -> str (run/pubprobe-source))
 
-  ;; Verify compiled bench_g4 --help fails closed (exit 1, 0 stdout bytes, output unchanged) when /proc/self/limits is
-  ;; bind-mounted to content.
-  (def- bind-limits-refuses ((c Ctx) (unshare str) (elf str) (label str) (content str)) -> bool (!io !fs !fs-ro !exec)
-    (let* ((lim (work c "bad.limits"))
-           (out (work c "badlim.out"))
-           (_prep (progn (write-file lim content) (write-file out "keep")))
-           (r (run-redir c
-                (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" || exit 91; "
-                     "exec \"$2\" --help >>\"$3\"' _ \"$2\" \"$3\" \"$4\"")
-                (list unshare lim elf out))))
-      (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "")
-                     (has-text (at r 2) "[FAIL] bench_g4: ")
-                     (has-text (at r 2) "/proc/self/limits"))
-                (cat label ": rc=" (str (at r 0)) " " (at r 1) (at r 2)))
-           (chk (equal (read-file out) "keep") (cat label ": modified output")))))
-
-  ;; Verify compiled bench_g4 --help fails closed (exit 1, 0 stdout bytes, output unchanged) when /proc/self/fdinfo/1 is
-  ;; bind-mounted to info on an append-opened stdout file with initial content init under prlimit --fsize=fsize.
-  (def- bind-fdinfo-refuses ((c Ctx) (unshare str) (elf str) (label str) (info str) (fsize str) (init str))
-      -> bool (!io !fs !fs-ro !exec)
-    (let* ((dir (work c "bad-fdinfo"))
-           (out (work c "badfd.out"))
-           (_prep (progn (sh/mkdir-p dir) (write-file (cat dir "/1") info) (write-file out init)))
-           (r (run-redir c
-                (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/fdinfo\" || exit 91; "
-                     "exec prlimit --fsize=\"$2\" \"$3\" --help >>\"$4\"' _ \"$2\" \"$3\" \"$4\" \"$5\"")
-                (list unshare dir fsize elf out))))
-      (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "")
-                     (has-text (at r 2) "[FAIL] bench_g4: ")
-                     (has-text (at r 2) "/proc/self/fdinfo"))
-                (cat label ": rc=" (str (at r 0)) " " (at r 1) (at r 2)))
-           (chk (equal (read-file out) init) (cat label ": modified output")))))
-
-  ;; Verify compiled bench_g4 and pubprobe fail closed (exit 1, 0 stdout bytes, output unchanged) on malformed,
-  ;; truncated, soft > hard, overwide and indented-duplicate /proc/self/limits and truncated or > u32 /proc/self/fdinfo/1
-  ;; (via unshare -rm mount-bind, with preflight), while accepting finite 64-bit u64_max-1 hard limits.
-  (def check-proc-trunc ((c Ctx) (pubprobe str) (usage-line str)) -> bool (!io !fs !fs-ro !exec)
-    (let* ((elf (ctx-elf c))
-           (unshare (or (sh/sys-which "unshare") "/usr/bin/unshare"))
-           (trunc-lim (work c "trunc.limits"))
-           (good-lim (work c "good.limits"))
-           (fdinfo-dir (work c "trunc-fdinfo"))
-           (o-good (work c "goodlim.out"))
-           (o-pub (work c "publim.out"))
-           (seed60 "012345678901234567890123456789012345678901234567890123456789")
-           (seed100 (cat "01234567890123456789012345678901234567890123456789"
-                         "01234567890123456789012345678901234567890123456789"))
-           (_prep (progn
-                    (sh/mkdir-p fdinfo-dir)
-                    (write-file trunc-lim "Max file size             unlimited ")
-                    (write-file good-lim "Max file size             4096                 18446744073709551614 bytes\n")
-                    (write-file (cat fdinfo-dir "/1") "pos:\t0\nflags:\t010")
-                    (write-file o-good "")
-                    (write-file o-pub "old")))
-           (able (sh/exec-timeout 20 nil
-                   (list unshare "-rm" "/bin/sh" "-c"
-                         (cat "PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" && "
-                              "mount --bind \"$2\" \"/proc/$$/fdinfo\"")
-                         "_" trunc-lim fdinfo-dir)
-                   "")))
-      (if (not (fx= (at able 0) 0))
-        (skip (cat "/proc mount-bind truncation checks: " (at able 2)))
-        (let* ((r-good
-                 (run-redir c
-                   (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" || exit 91; "
-                        "exec \"$2\" --help >>\"$3\"' _ \"$2\" \"$3\" \"$4\"")
-                   (list unshare good-lim elf o-good)))
-               (r-pub
-                 (run-redir c
-                   (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" || exit 91; "
-                        "exec \"$2\" \"$3\"' _ \"$2\" \"$3\" \"$4\"")
-                   (list unshare trunc-lim pubprobe o-pub)))
-               (r-bench-pub
-                 (run-redir c
-                   (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" || exit 91; "
-                        "exec env PATH=\"$2\" \"$3\" >/dev/null' _ \"$2\" \"$3\" \"$4\"")
-                   (list unshare trunc-lim (fake c "bin") elf))))
-          (and (bind-limits-refuses c unshare elf "--help truncated /proc/self/limits"
-                                    "Max file size             unlimited ")
-               (bind-limits-refuses c unshare elf "--help soft > hard /proc/self/limits"
-                                    "Max file size             4096                 10                   bytes\n")
-               (bind-limits-refuses c unshare elf "--help unlimited > finite hard /proc/self/limits"
-                                    "Max file size             unlimited            7                    bytes\n")
-               (bind-limits-refuses c unshare elf "--help hard >= UINT64_MAX /proc/self/limits"
-                                    "Max file size             4096                 18446744073709551615 bytes\n")
-               (bind-limits-refuses c unshare elf "--help indented duplicate /proc/self/limits"
-                                    (cat "Max file size             4096                 4096                 bytes\n"
-                                         " Max file size            100                  100                  bytes\n"))
-               (chk (and (fx= (at r-good 0) 0) (equal (at r-good 1) "") (equal (at r-good 2) "")
-                         (equal (read-file o-good) usage-line))
-                    (cat "--help valid u64_max-1 hard /proc/self/limits: rc=" (str (at r-good 0)) " "
-                         (at r-good 1) (at r-good 2)))
-               (bind-fdinfo-refuses c unshare elf "--help truncated /proc/self/fdinfo"
-                                    "pos:\t0\nflags:\t010" "100" seed60)
-               (bind-fdinfo-refuses c unshare elf "--help overwide flags on append file at RLIMIT_FSIZE"
-                                    "pos:\t0\nflags:\t040000000000\n" "100" seed100)
-               (bind-fdinfo-refuses c unshare elf "--help overwide flags on empty append file"
-                                    "pos:\t0\nflags:\t040000000000\n" "100" "")
-               (chk (and (fx= (at r-pub 0) 1) (equal (at r-pub 1) "")
-                         (has-text (at r-pub 2) "[FAIL] pubprobe: ")
-                         (has-text (at r-pub 2) "/proc/self/limits")
-                         (equal (read-file o-pub) "old"))
-                    (cat "pubprobe malformed /proc/self/limits: rc=" (str (at r-pub 0)) " " (at r-pub 1) (at r-pub 2)))
-               (expect-fail c "bench_g4 publish malformed /proc/self/limits" r-bench-pub "/proc/self/limits"))))))
-)
+  ;; Verify that malformed proc limits and fdinfo files fail closed; see limits_proc_trunc.
+  (def check-proc-trunc ((c Ctx) (pubprobe str) (usage-line str)) -> bool (!io !fs !fs-ro !exec) (trunc/check-proc-trunc c pubprobe usage-line)))

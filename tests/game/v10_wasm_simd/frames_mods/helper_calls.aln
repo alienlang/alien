@@ -1,0 +1,27 @@
+;;; tests/game/v10_wasm_simd/frames_mods/helper_calls.aln -- Prologue and epilogue helpers that a decoded body calls.
+
+(module v10_wasm_simd.frames_mods.helper_calls
+  (import str :as s)
+  (import v10_wasm_simd.parser :only (WasmMod WasmMod-func-names))
+  (import v10_wasm_simd.decoder :only (DecBody DecBody-calls))
+  (export get-called-frame-helpers)
+
+  ;; Collect names of __wasm_pro* and __wasm_epi* helpers called by dec.
+  (def- called-frame-helpers-loop ((fnames (map str (list i64))) (names (list str)) (calls (map i64 bool))
+                                   (acc (list str))) -> (list str)
+    (if (null names)
+      (reverse acc)
+      (let ((nm (car names)))
+        (if (or (s/starts-with nm "__wasm_pro") (s/starts-with nm "__wasm_epi"))
+          (called-frame-helpers-loop fnames (cdr names) calls (add-if-called nm (get fnames nm) calls acc))
+          (called-frame-helpers-loop fnames (cdr names) calls acc)))))
+
+  ;; Append nm once per matching called index.
+  (def- add-if-called ((nm str) (idxs (list i64)) (calls (map i64 bool)) (acc (list str))) -> (list str)
+    (if (null idxs)
+      acc
+      (add-if-called nm (cdr idxs) calls (if (has calls (car idxs)) (cons nm acc) acc))))
+
+  ;; Return list of __wasm_pro* / __wasm_epi* helper names called by dec.
+  (def get-called-frame-helpers ((mod WasmMod) (dec DecBody)) -> (list str)
+    (called-frame-helpers-loop (WasmMod-func-names mod) (map-keys (WasmMod-func-names mod)) (DecBody-calls dec) nil)))

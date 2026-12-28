@@ -1,0 +1,48 @@
+;;; tests/game/android_mock_env_mods/callbacks.aln -- Array region and exception callbacks of the mock JNIEnv.
+
+(module android_mock_env_mods.callbacks
+  (import android_mock_env_mods.words :only (armed? arr-data arr-len bump! wd wd!))
+  (export mock-get-array-length mock-get-byte-region mock-set-byte-region mock-set-short-region
+          mock-exception-check mock-exception-clear)
+
+  (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+
+  ;; Copies l elements of unit bytes between a mock array and buf through libc memcpy, so
+  ;; AddressSanitizer sees both ends and catches undersized engine buffers. Anything outside
+  ;; the array, and any null buffer, records a fault and copies nothing.
+  (def- mock-copy ((env int) (a int) (s i64) (l i64) (buf int) (unit i64) (to-buf bool)) -> i64 !ffi
+    (if (and (not (= a 0)) (not (= buf 0)) (not (= (arr-data a) 0))
+             (fx>= s 0) (fx>= l 0) (fx<= (fx+ s l) (arr-len a)))
+      (let ((span (ffi-ptr-add (arr-data a) (fx* s unit))) (n (fx* l unit)))
+        (if (fx> n 0)
+          (progn (if to-buf (c-memcpy buf span n) (c-memcpy span buf n)) n)
+          0))
+      (bump! env 24)))
+
+  ;; GetArrayLength callback for the LP64 JNI table.
+  (def mock-get-array-length ((env int) (a int)) -> i64 !ffi (progn env (arr-len a)))
+
+  ;; Copies bytes out of a mock array, then raises an exception when the countdown at +304 runs out.
+  (def mock-get-byte-region ((env int) (a int) (s i64) (l i64) (buf int)) -> i64 !ffi
+    (bump! env 288)
+    (let ((rc (mock-copy env a s l buf 1 t)))
+      (if (armed? env 304) (wd! env 16 1) nil)
+      rc))
+
+  ;; Copies bytes into a mock array, then raises an exception when the flag at +296 is set.
+  (def mock-set-byte-region ((env int) (a int) (s i64) (l i64) (buf int)) -> i64 !ffi
+    (bump! env 320)
+    (if (fx= (wd env 296) 0) nil (wd! env 16 1))
+    (mock-copy env a s l buf 1 nil))
+
+  ;; Copies 16-bit elements into a mock array.
+  (def mock-set-short-region ((env int) (a int) (s i64) (l i64) (buf int)) -> i64 !ffi
+    (bump! env 328)
+    (mock-copy env a s l buf 2 nil))
+
+  ;; Reports whether an exception is pending. Returning bool keeps any nonzero
+  ;; flag true where the header declares jboolean.
+  (def mock-exception-check ((env int)) -> bool !ffi (not (fx= (wd env 16) 0)))
+
+  ;; Clears the mock pending-exception flag.
+  (def mock-exception-clear ((env int)) -> i64 !ffi (wd! env 16 0)))
