@@ -1,0 +1,1960 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines
+;;; tests/ml/rt_aln/engines/engine_dw_gpu_test.aln -- DW-GPU engine of the Pure-Alien runtime against a mock driver,
+;;; without a GPU.
+;;;
+;;; The mock keeps device and pinned memory, tracks every object and logs each driver call. It checks each launch
+;;; against the parameter list of the kernel's PTX entry, for sm_80 and sm_90a. It does not run kernels: the counts and
+;;; error words that kernels would write are set by the script.
+;;;
+;;; The mock is strict. It ends the test on a zero or dead handle, a call without a current driver context, a copy, fill
+;;; or kernel address outside a live block, a wrong grid or block, a module or kernel it does not know, any call after a
+;;; failure that is not cleanup, and any call for a stale handle or a poisoned engine. test-strict checks these refusals.
+;;;
+;;; A script is a list of lines "<operation> <integers>". The transcript has the reply and the driver calls of each
+;;; line. The digests in golden-digests come from the C-ABI engine (ext/ml/dw_gpu/dw_engine.aln and the C files next to
+;;; it) linked to a logging libcuda stand-in that prints the same transcript: the two engines made the same driver calls
+;;; with the same arguments in the same order.
+;;;
+;;; Nine digests were renewed with this engine, because it is stricter than the C-ABI engine on purpose. A failed context
+;;; pop is DW_ERR_CUDA and poisons the engine or ends the creation (create-fail, split, near-rel, near-vec and the op-fail
+;;; scripts). So does a count that the rows of the request cannot give (near-rel). After a failed pop the engine asks for the
+;;; current context ("getctx") and pops once more at once when that is still its own, and the release pushes and pops the
+;;; context for itself. The mock reports no groups for a table without rows (rel-4, rel-8, near-rel, op-fail-rel) and no
+;;; matches in one (near-rel), where the stand-in kept the scripted count. The transcripts differ from the C-ABI ones only at
+;;; these points and in what follows from them.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines tests/ml/rt_aln/engines/engine_dw_gpu_test.aln
+;;; With "--script <file>" it prints the transcript of a script instead.
+
+(import engine_dw_gpu_plan :as p)
+(import engine_dw_gpu_ops :as o)
+(import engine_dw_gpu :as g)
+(import dw_gpu_engine_ptx_all :as ptx)
+(import str :as s)
+
+;; ---- checks ----
+
+;; Fails the test with msg unless ok holds.
+(def- chk ((msg str) (ok any)) -> bool (if ok t (error (cat "engine_dw_gpu_test FAIL: " msg))))
+;; Fails unless got equals want.
+(def- same ((msg str) (got any) (want any)) -> bool
+  (if (equal got want)
+    t
+    (error (cat "engine_dw_gpu_test FAIL: " msg ": got " (format-sexp got) " want " (format-sexp want)))))
+
+;; ---- kernel signatures from PTX ----
+
+;; Parameter kinds of the PTX parameter list between i and e: p 64-bit, f f32, u other 32-bit.
+(def- ptx-kinds ((x str) (i i64) (e i64) (acc str)) -> str
+  (let ((j (string-find x ".param ." i)))
+    (if (or (fx< j 0) (fx>= j e))
+      acc
+      (let ((k (sub x (fx+ j 8) (fx+ j 11))))
+        (ptx-kinds x (fx+ j 8) e (cat acc (cond ((equal k "u64") "p") ((equal k "f32") "f") (t "u"))))))))
+;; Adds the entries of a PTX module from i on as name -> kinds.
+(def- ptx-entries ((x str) (i i64) (m (map str str))) -> (map str str)
+  (let ((j (string-find x ".entry " i)))
+    (if (fx< j 0)
+      m
+      (let* ((a (string-find x "(" j)) (e (string-find x "{" a)))
+        (ptx-entries x e (put m (sub x (fx+ j 7) a) (ptx-kinds x a e "")))))))
+;; Entries of module i for an architecture.
+(def- module-entries ((i i64) (arch str)) -> (map str str)
+  (ptx-entries (case i (0 (ptx/dw-mod1-ptx-str arch)) (1 (ptx/dw-mod2-ptx-str arch)) (else (ptx/dw-mod3-ptx-str arch))) 0
+               (map)))
+
+;; ---- mock driver ----
+
+;; Bytes written at an address: data, or n copies of fill when data is nil.
+(struct Seg (addr int) (n i64) (fill i64) (data (? u8-vec)))
+;; Driver contexts of one host thread, the current one first and the one of the engine's caller last. stuck counts those
+;; that failed pops left there.
+(struct Stack (ctxs (list int)) (stuck i64))
+;; A live allocation of device or pinned memory.
+(struct Blk (addr int) (n int) (dev bool))
+;; Driver state: log (newest first), next device and pinned addresses, handle counters, live objects (with the number of
+;; retains of the driver context and the module of each module handle), live allocations, memory segments
+;; (newest first), device properties, the values that kernels report (scan total, groups, error words) and the
+;; failure plan: calls until the failure (-1 for none) and whether all later calls fail too.
+;; gate tells which calls are allowed: 0 all, 1 none, 2 cleanup only. broke is set after a failure that the engine must
+;; answer with cleanup. junk counts the replies with a value until one is replaced by junk-v (-1 for never). bias is
+;; added to every handle and address that the engine sees. sizes maps the length of a PTX text to its module. dry tells
+;; how Entropy answers: 0 with bits, 1 with a failure, 2 with status 0 but no value. rows is set while an aggregation
+;; kernel has filled the group table. joins holds the hash tables with rows, by the address of their keys, and lone is set
+;; while the last count kernel looked for matches in a table without rows. here is the context stack of the thread that
+;; calls the driver, away the one of another thread. A failed pop keeps the context on the stack unless gone is set. ask
+;; tells how the context query answers: 0 by the failure plan, 1 with a failure, 2 without one. A failed query still has the
+;; engine's context as its value, which means nothing.
+(struct Mock
+  (log (list str)) (dev-next int) (pin-next int) (nst i64) (nev i64) (nmod i64) (used int) (live (map str int))
+  (blks (list Blk)) (mem (list Seg)) (props (list i64)) (fake (list int)) (fail i64) (fail-all bool) (split bool)
+  (kinds (vec str)) (names (vec str)) (gate i64) (broke bool) (junk i64) (junk-v any) (bias int) (sizes (map int i64))
+  (dry i64) (rows bool) (joins (list int)) (lone bool) (here Stack) (away Stack) (gone bool) (ask i64))
+
+;; Kinds of the 38 kernels in table order, read from the PTX of one architecture.
+(def- kinds-of ((names (list str)) (k i64) (ms (vec (map str str)))) -> (list str)
+  (if (null names)
+    nil
+    (cons (get-or (at ms (p/dw-kernel-module k)) (car names) "missing") (kinds-of (cdr names) (fx+ k 1) ms))))
+;; Fresh driver of an sm_80 device with 108 processors.
+(def- mock-new () -> Mock
+  (let ((names (ptx/dw-all-kernel-names)))
+    (make-mock nil 17592186044416 35184372088832 20480 24576 28672 0 (map) nil nil (list 8 108 166912 4) (list 0 0 0 0 0)
+               -1 nil nil
+               (apply vec
+                      (kinds-of names 0
+                                (vec (module-entries 0 "sm_80") (module-entries 1 "sm_80") (module-entries 2 "sm_80"))))
+               (apply vec names) 0 nil -1 nil 0 (module-sizes) 0 nil nil nil (make-stack (list 101) 0)
+               (make-stack (list 202) 0) nil 0)))
+;; Module of each PTX text by its length, for both architectures.
+(def- module-sizes () -> (map int i64)
+  (let ((add (lambda ((m (map int i64)) (arch str)) -> (map int i64)
+               (put (put (put m (len (ptx/dw-mod1-ptx-str arch)) 0) (len (ptx/dw-mod2-ptx-str arch)) 1)
+                    (len (ptx/dw-mod3-ptx-str arch)) 2))))
+    (funcall add (funcall add (map) "sm_80") "sm_90a")))
+
+;; Adds a line to the log.
+(def- note ((m Mock) (ln str)) -> Mock (mock-with-log m (cons ln (mock-log m))))
+;; Integers joined by blanks.
+(def- nums ((xs (list int))) -> str (if (null xs) "" (cat " " (str (car xs)) (nums (cdr xs)))))
+;; 32-bit content hash of n bytes of v from offset o on, continuing h.
+(def- hash-from ((v u8-vec) (o i64) (e i64) (h i64)) -> i64
+  (if (fx>= o e) h (hash-from v (fx+ o 1) e (fxand (fxxor (fx* h 16777619) (at v o)) 4294967295))))
+;; Content hash of n bytes of v.
+(def- hash-of ((v u8-vec) (n i64)) -> i64 (hash-from v 0 n 2166136261))
+;; Content hash of h rows of w bytes, pitch bytes apart.
+(def- hash-rows ((v u8-vec) (r i64) (h i64) (w i64) (pitch i64) (acc i64)) -> i64
+  (if (fx>= r h) acc (hash-rows v (fx+ r 1) h w pitch (hash-from v (fx* r pitch) (fx+ (fx* r pitch) w) acc))))
+
+;; Memory without the segments that [a, a+n) covers.
+(def- uncovered ((ms (list Seg)) (a int) (n i64)) -> (list Seg)
+  (cond ((null ms) nil)
+        ((and (<= a (seg-addr (car ms))) (<= (+ (seg-addr (car ms)) (seg-n (car ms))) (+ a n))) (uncovered (cdr ms) a n))
+        (t (cons (car ms) (uncovered (cdr ms) a n)))))
+;; Writes a segment.
+(def- store ((m Mock) (x Seg)) -> Mock
+  (if (fx= (seg-n x) 0) m (mock-with-mem m (cons x (uncovered (mock-mem m) (seg-addr x) (seg-n x))))))
+;; Writes the first n bytes of v at a.
+(def- store-vec ((m Mock) (a int) (v u8-vec) (n i64)) -> Mock
+  (store m (make-seg a n 0 (if (fx= n (len v)) v (vec-sub v 0 n)))))
+;; Applies segments to the n bytes that start at a, oldest first.
+(def- overlay ((ms (list Seg)) (a int) (n i64) (v !u8-vec)) -> !u8-vec
+  (if (null ms)
+    v
+    (let* ((x (car ms)) (lo (if (> (seg-addr x) a) (seg-addr x) a)) (e1 (+ (seg-addr x) (seg-n x))) (e2 (+ a n))
+           (hi (if (< e1 e2) e1 e2)))
+      (overlay (cdr ms) a n
+               (if (>= lo hi)
+                 v
+                 (let ((k (p/dw-fix (- hi lo))) (to (p/dw-fix (- lo a))) (d (seg-data x)))
+                   (if (null d)
+                     (u8-vec-fill v to k (seg-fill x))
+                     (u8-vec-copy v to d (p/dw-fix (- lo (seg-addr x))) k))))))))
+;; The n bytes at a.
+(def- load ((m Mock) (a int) (n i64)) -> !u8-vec (overlay (reverse (mock-mem m)) a n (u8-vec-make n 0)))
+;; Little-endian bytes of a value of 4 or 8 bytes.
+(def- word ((v int) (n i64)) -> u8-vec
+  (let ((lo (p/dw-fix (mod v 4294967296))) (hi (p/dw-fix (/ v 4294967296))))
+    (if (fx= n 4) (u8-vec-set-u32 (u8-vec-make 4 0) 0 lo) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 8 0) 0 lo) 4 hi))))
+;; Writes a value of n bytes at a.
+(def- poke ((m Mock) (a int) (v int) (n i64)) -> Mock (store-vec m a (word v n) n))
+
+;; Removes the allocation at address a of a space.
+(def- without ((bs (list Blk)) (a int) (dev bool)) -> (list Blk)
+  (cond ((null bs) nil)
+        ((and (= (blk-addr (car bs)) a) (eq (blk-dev (car bs)) dev)) (cdr bs))
+        (t (cons (car bs) (without (cdr bs) a dev)))))
+;; Size of the live device allocation at a, 0 when there is none.
+(def- dev-size ((bs (list Blk)) (a int)) -> int
+  (cond ((null bs) 0) ((and (= (blk-addr (car bs)) a) (blk-dev (car bs))) (blk-n (car bs))) (t (dev-size (cdr bs) a))))
+;; Marks object key live. The driver context counts its retains.
+(def- track ((m Mock) (key str) (v int)) -> Mock
+  (mock-with-live m (put (mock-live m) key (if (equal key "ctx") (+ (get-or (mock-live m) key 0) 1) v))))
+;; Marks object key released; a second release is an error.
+(def- untrack ((m Mock) (key str)) -> Mock
+  (let ((l (mock-live m)) (n (get-or (mock-live m) key -1)))
+    (cond ((< n 0) (error (cat "engine_dw_gpu_test FAIL: released twice or never made: " key)))
+          ((and (equal key "ctx") (> n 1)) (mock-with-live m (put l key (- n 1))))
+          (t (mock-with-live m (del l key))))))
+;; State after the bookkeeping of a release command, with or without a driver failure.
+(def- let-go ((m Mock) (c o/DwCmd)) -> Mock
+  (let ((key (released c)))
+    (if (equal key "")
+      (match c ((o/CuCtxPop) (popped m)) (_ m))
+      (let ((x (untrack m key)))
+        (match c
+          ((o/CuMemFree a)
+           (mock-with-blks (mock-with-used x (- (mock-used x) (dev-size (mock-blks x) a))) (without (mock-blks x) a t)))
+          ((o/CuHostFree a) (mock-with-blks x (without (mock-blks x) a nil)))
+          (_ x))))))
+;; Number of times the engine's driver context is on the stack of the calling thread, above the caller's own.
+(def- pushes ((m Mock)) -> i64 (fx- (len (stack-ctxs (mock-here m))) 1))
+;; State with context x on top of that stack.
+(def- pushed ((m Mock) (x int)) -> Mock
+  (let ((k (mock-here m))) (mock-with-here m (stack-with-ctxs k (cons x (stack-ctxs k))))))
+;; State without the top of that stack. A context that is gone is not stuck.
+(def- popped ((m Mock)) -> Mock
+  (let ((k (mock-here m)))
+    (mock-with-here m (make-stack (cdr (stack-ctxs k)) (p/dw-min (stack-stuck k) (fx- (pushes m) 1))))))
+;; State after a pop that failed: every push of the engine is stuck.
+(def- unpopped ((m Mock)) -> Mock (mock-with-here m (stack-with-stuck (mock-here m) (pushes m))))
+;; State in which the other thread calls the driver.
+(def- other-thread ((m Mock)) -> Mock (mock-with-away (mock-with-here m (mock-away m)) (mock-here m)))
+;; Object that a command releases, or an empty string.
+(def- released ((c o/DwCmd)) -> str
+  (match c
+    ((o/CuPrimRelease _) "ctx")
+    ((o/CuMemFree a) (cat "dev" (str a)))
+    ((o/CuHostFree a) (cat "pin" (str a)))
+    ((o/CuStreamDel a) (cat "stream" (str a)))
+    ((o/CuEventDel a) (cat "event" (str a)))
+    ((o/CuModUnload a) (cat "module" (str a)))
+    (_ "")))
+;; True for host-side operations, which never fail and are not logged.
+(def- host-op ((c o/DwCmd)) -> bool
+  (match c
+    ((o/PinFill _ _ _) t)
+    ((o/PinSplat _ _ _) t)
+    ((o/PinArgs _ _) t)
+    ((o/PinStore _ _ _ _) t)
+    ((o/PinLoad _ _) t)
+    ((o/PinWord _ _) t)
+    ((o/EnvOn _) t)
+    ((o/Entropy) t)
+    (_ nil)))
+;; Reply with status 0 and value v.
+(def- yes ((v any) (m Mock)) -> (pair o/DwRep Mock) (cons (o/make-dwrep 0 v) m))
+;; Writes the fields of an argument block.
+(def- put-fields ((m Mock) (a int) (fs (list (pair i64 p/DwArg)))) -> Mock
+  (if (null fs)
+    m
+    (put-fields (match (cdr (car fs))
+                  ((p/A64 v) (poke m (+ a (car (car fs))) v 8))
+                  ((p/A32 v) (poke m (+ a (car (car fs))) v 4))
+                  ((p/AF v) (poke m (+ a (car (car fs))) v 4)))
+                a (cdr fs))))
+;; n copies of a 4-byte value.
+(def- splat ((v !u8-vec) (x i64) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (splat (u8-vec-set-u32 v (fx* i 4) x) x (fx+ i 1) n)))
+;; Performs a host-side operation. The seed that Entropy yields becomes 0x1122334455667788.
+(def- do-host ((m Mock) (c o/DwCmd)) -> (pair o/DwRep Mock)
+  (match c
+    ((o/PinFill a b n) (yes nil (store m (make-seg a (p/dw-fix n) b nil))))
+    ((o/PinSplat a x n)
+     (yes nil (store-vec m a (splat (u8-vec-make (fx* (p/dw-fix n) 4) 0) x 0 (p/dw-fix n)) (fx* (p/dw-fix n) 4))))
+    ((o/PinArgs a fs) (yes nil (put-fields m a fs)))
+    ((o/PinStore a v off n) (yes nil (store-vec m a (vec-sub v (p/dw-fix off) (p/dw-fix (+ off n))) (p/dw-fix n))))
+    ((o/PinLoad a n) (yes (load m a (p/dw-fix n)) m))
+    ((o/PinWord a n)
+     (let ((v (load m a n)))
+       (yes (if (fx= n 4) (u8-vec-u32-at v 0) (+ (u8-vec-u32-at v 0) (* 4294967296 (u8-vec-u32-at v 4)))) m)))
+    ((o/EnvOn x) (yes (and (equal x "DW_SPLIT_ALLOC_MODE") (mock-split m)) m))
+    (_ (yes (u64-xor 1234605616436508552 11400714819323198485) m))))
+
+;; Checks the parameters of a launch against the kinds of its PTX entry and returns their values.
+(def- arg-vals ((as (list p/DwArg)) (ks str) (i i64) (name str)) -> (list int)
+  (if (null as)
+    (progn (same (cat "parameter count of " name) i (len ks)) nil)
+    (let* ((k (if (fx< i (len ks)) (byte ks i) 0))
+           (v (match (car as)
+                ((p/A64 v) (if (fx= k 112) v -1))
+                ((p/A32 v) (if (fx= k 117) v -1))
+                ((p/AF v) (if (fx= k 102) v -1)))))
+      (progn (chk (cat "parameter " (str i) " of " name)
+                  (and (>= v 0) (< v (if (fx= k 112) 18446744073709551616 4294967296))))
+             (cons v (arg-vals (cdr as) ks (fx+ i 1) name))))))
+;; Writes what a kernel would report: scan totals (0 for the matches in a hash table without rows), group counts (0 for a
+;; table that no row was added to) and error words. A launch with the warm-up flag writes nothing.
+(def- effects ((m Mock) (name str) (vs (list int))) -> Mock
+  (let ((f (mock-fake m)))
+    (cond ((not (= (nth (fx- (len vs) 1) vs) 0)) m)
+          ((equal name "dw_wave_scan_blks_kernel")
+           (if (or (= (nth 4 vs) 0) (= (nth 3 vs) 0)) m
+               (poke (mock-with-lone m nil) (nth 3 vs) (if (mock-lone m) 0 (nth 0 f)) 8)))
+          ((equal name "dw_hash_init_kernel") (mock-with-joins m (but (mock-joins m) (nth 0 vs))))
+          ((equal name "dw_filter_lookback_kernel") (poke m (nth 6 vs) (nth 0 f) 8))
+          ((equal name "dw_join_build_p1_kernel")
+           (poke (mock-with-joins m (cons (nth 8 vs) (mock-joins m))) (+ (nth 11 vs) 4) (nth 3 f) 4))
+          ((equal name "dw_join_probe_count_kernel")
+           (mock-with-lone m (and (or (= (nth 7 vs) 0) (= (nth 7 vs) 2)) (null (member (nth 8 vs) (mock-joins m))))))
+          ((equal name "dw_agg_phase_a_kernel") (mock-with-rows m t))
+          ((equal name "dw_agg_phase_b_validate_kernel")
+           (let ((d (poke (mock-with-rows m nil) (nth 7 vs) (if (mock-rows m) (nth 1 f) 0) 8)))
+             (if (= (nth 2 f) 0) d (poke d (+ (nth 6 vs) 4) (nth 2 f) 4))))
+          ((equal name "dw_ivf_validate_postings_kernel") (poke m (+ (nth 6 vs) 4) (nth 4 f) 4))
+          (t m))))
+;; Elements of xs other than x.
+(def- but ((xs (list int)) (x int)) -> (list int)
+  (cond ((null xs) nil) ((= (car xs) x) (but (cdr xs) x)) (t (cons (car xs) (but (cdr xs) x)))))
+;; Makes a block of n bytes at the next address of a space.
+(def- make-block ((m Mock) (dev bool) (n int)) -> (pair o/DwRep Mock)
+  (let* ((a (if dev (mock-dev-next m) (mock-pin-next m))) (b (+ a (* 4096 (/ (+ n 8191) 4096))))
+         (y (track m (cat (if dev "dev" "pin") (str a)) 0)) (x (mock-with-blks y (cons (make-blk a n dev) (mock-blks y)))))
+    (yes a (if dev (mock-with-used (mock-with-dev-next x b) (+ (mock-used m) n)) (mock-with-pin-next x b)))))
+;; Performs a driver call that does not fail.
+(def- do-call ((m Mock) (c o/DwCmd)) -> (pair o/DwRep Mock)
+  (match c
+    ((o/CuInit) (yes nil (note m "init")))
+    ((o/CuDevCount) (yes 2 (note m "count")))
+    ((o/CuDevGet i) (yes i (note m (cat "get " (str i)))))
+    ((o/CuDevAttr a d)
+     (yes (case a
+            (75 (nth 0 (mock-props m)))
+            (76 0)
+            (16 (nth 1 (mock-props m)))
+            (38 41943040)
+            (else (nth 2 (mock-props m))))
+          (note m (cat "attr" (nums (list a d))))))
+    ((o/CuPrimRetain d) (yes 16385 (note (track m "ctx" 1) (cat "retain " (str d)))))
+    ((o/CuPrimRelease d) (yes nil (note m (cat "release " (str d)))))
+    ((o/CuCtxPush x) (yes nil (note (pushed m x) (cat "push " (str x)))))
+    ((o/CuCtxPop) (yes nil (note m "pop")))
+    ((o/CuCtxGetCurrent) (yes (car (stack-ctxs (mock-here m))) (note m "getctx")))
+    ((o/CuCtxSync) (yes nil (note m "ctxsync")))
+    ((o/CuMemInfo) (yes (cons (- 85899345920 (mock-used m)) 85899345920) (note m "meminfo")))
+    ((o/CuMemAlloc n) (make-block (note m (cat "alloc " (str n))) t n))
+    ((o/CuMemFree a) (yes nil (note m (cat "free " (str a)))))
+    ((o/CuHostAlloc n) (make-block (note m (cat "halloc " (str n))) nil n))
+    ((o/CuHostFree a) (yes nil (note m (cat "hfree " (str a)))))
+    ((o/CuMemset a b n st) (yes nil (store (note m (cat "set" (nums (list a b n st)))) (make-seg a (p/dw-fix n) b nil))))
+    ((o/CuHtoD a h n st)
+     (let ((v (load m h (p/dw-fix n))))
+       (yes nil (store-vec (note m (cat "h2d" (nums (list a n st (hash-of v (len v)))))) a v (len v)))))
+    ((o/CuHtoDVec a v n st)
+     (yes nil (store-vec (note m (cat "h2d" (nums (list a n st (hash-of v (p/dw-fix n)))))) a v (p/dw-fix n))))
+    ((o/CuHtoD2D a dp v sp w h st)
+     (yes nil
+          (store-rows (note m
+                            (cat "h2d2"
+                                 (nums (list a dp w h st
+                                             (hash-rows v 0 (p/dw-fix h) (p/dw-fix w) (p/dw-fix sp) 2166136261)))))
+                      a (p/dw-fix dp) v (p/dw-fix sp) (p/dw-fix w) (p/dw-fix h))))
+    ((o/CuDtoH h a n st)
+     (let ((v (load m a (p/dw-fix n))))
+       (yes nil (store-vec (note m (cat "d2h" (nums (list a n st (hash-of v (len v)))))) h v (len v)))))
+    ((o/CuDtoHVec a n st)
+     (let ((v (load m a (p/dw-fix n)))) (yes v (note m (cat "d2h" (nums (list a n st (hash-of v (len v)))))))))
+    ((o/CuStreamNew)
+     (let ((i (fx+ (mock-nst m) 1))) (yes i (mock-with-nst (note (track m (cat "stream" (str i)) 0) "snew") i))))
+    ((o/CuStreamDel a) (yes nil (note m (cat "sdel " (str a)))))
+    ((o/CuStreamSync a) (yes nil (note m (cat "sync " (str a)))))
+    ((o/CuStreamWait a e) (yes nil (note m (cat "wait" (nums (list a e))))))
+    ((o/CuEventNew timed)
+     (let ((i (fx+ (mock-nev m) 1)))
+       (yes i (mock-with-nev (note (track m (cat "event" (str i)) 0) (if timed "enew 1" "enew 0")) i))))
+    ((o/CuEventDel a) (yes nil (note m (cat "edel " (str a)))))
+    ((o/CuEventRec e a) (yes nil (note m (cat "rec" (nums (list e a))))))
+    ((o/CuEventMs a b) (yes 1.5 (note m (cat "ms" (nums (list a b))))))
+    ((o/CuModLoad x)
+     (let ((i (fx+ (mock-nmod m) 1)))
+       (yes i
+            (mock-with-nmod (note (track m (cat "module" (str i)) (get-or (mock-sizes m) (len x) -1))
+                                  (cat "mod" (nums (list (len x) (hash-str x 0 2166136261)))))
+                            i))))
+    ((o/CuModUnload a) (yes nil (note m (cat "unmod " (str a)))))
+    ((o/CuModFn a name) (yes (fx+ 32768 (index-of (mock-names m) name 0)) (note m (cat "fn " (str a) " " name))))
+    ((o/CuOccupancy f b n) (yes (nth 3 (mock-props m)) (note m (cat "occ" (nums (list f b n))))))
+    ((o/CuLaunch f gx gy bx smem st as)
+     (let* ((k (p/dw-fix (- f 32768))) (name (at (mock-names m) k)) (vs (arg-vals as (at (mock-kinds m) k) 0 name)))
+       (progn (chk (cat "grid of " name) (grid-ok k gx gy bx smem vs))
+              (chk (cat "device address of " name) (addrs-ok m vs))
+              (yes nil (effects (note m (cat "run " name (nums (append (list gx gy bx smem st) vs)))) name vs)))))
+    (_ (error "unexpected host operation"))))
+;; Content hash of a string.
+(def- hash-str ((x str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len x)) h (hash-str x (fx+ i 1) (fxand (fxxor (fx* h 16777619) (byte x i)) 4294967295))))
+;; Position of a kernel name; an unknown name fails.
+(def- index-of ((v (vec str)) (x str) (i i64)) -> i64
+  (cond ((fx>= i (len v)) (error (cat "unknown kernel " x))) ((equal (at v i) x) i) (t (index-of v x (fx+ i 1)))))
+;; Copies h rows of w bytes to a, dp bytes apart, from v, sp bytes apart.
+(def- store-rows ((m Mock) (a int) (dp i64) (v u8-vec) (sp i64) (w i64) (h i64)) -> Mock
+  (if (fx<= h 0) m (let ((n (fx+ (fx* (fx- h 1) dp) w))) (store-vec m a (rows-into (load m a n) v 0 h dp sp w) n))))
+;; Copies rows r to h-1 of v into d.
+(def- rows-into ((d !u8-vec) (v u8-vec) (r i64) (h i64) (dp i64) (sp i64) (w i64)) -> !u8-vec
+  (if (fx>= r h) d (rows-into (u8-vec-copy d (fx* r dp) v (fx* r sp) w) v (fx+ r 1) h dp sp w)))
+
+;; True when a live allocation of a space covers the n > 0 bytes at a.
+(def- covered ((bs (list Blk)) (a int) (n int) (dev bool)) -> bool
+  (and bs
+       (or (and (eq (blk-dev (car bs)) dev) (> n 0) (>= a (blk-addr (car bs)))
+                (<= (+ a n) (+ (blk-addr (car bs)) (blk-n (car bs)))))
+           (covered (cdr bs) a n dev))))
+;; True when each kernel parameter with the value of a mock address (2^44 to 2^46) is inside live device memory.
+(def- addrs-ok ((m Mock) (vs (list int))) -> bool
+  (or (null vs)
+      (and (or (< (car vs) 17592186044416) (>= (car vs) 70368744177664) (covered (mock-blks m) (car vs) 1 t))
+           (addrs-ok m (cdr vs)))))
+;; Grid, block and dynamic shared memory that kernel k needs. A launch with the warm-up flag uses one block, or two by
+;; two for the exact search, whose grid is otherwise queries by splits.
+(def- grid-ok ((k i64) (gx i64) (gy i64) (bx i64) (smem i64) (vs (list int))) -> bool
+  (let ((warm (not (= (nth (fx- (len vs) 1) vs) 0))))
+    (and (fx>= gx 1) (fx<= gx 2147483647)
+         (cond ((not (fx= k 31)) (fx= gy 1))
+               (warm (and (fx= gx 2) (fx= gy 2)))
+               (t (and (= gx (nth 9 vs)) (= gy (nth 16 vs)))))
+         (fx= bx
+              (cond ((fx= k 3) 1)
+                    ((and warm (or (fx= k 4) (fx= k 30))) 32)
+                    ((and (fx= k 24) (not warm) (= (nth 1 vs) 1)) 1)
+                    (t 256)))
+         (or (fx= smem 0) (and (fx= k 25) (fx= smem 6168))))))
+;; Fails unless object key is live.
+(def- need ((m Mock) (key str)) -> bool (chk (cat "dead object " key) (has (mock-live m) key)))
+;; Fails unless the engine's driver context is current, and not the one of its caller.
+(def- current ((m Mock)) -> bool (chk "no current driver context" (= (car (stack-ctxs (mock-here m))) 16385)))
+;; Fails unless a driver context is current and stream st is live.
+(def- on-stream ((m Mock) (st int)) -> bool (progn (current m) (need m (cat "stream" (str st)))))
+;; Fails unless a live allocation covers the n bytes at a.
+(def- inside ((m Mock) (a int) (n int) (dev bool)) -> bool
+  (chk (cat "range " (str a) " + " (str n)) (covered (mock-blks m) a n dev)))
+;; Fails unless the operands of a command are live and in range. It sees every call, also one that is going to fail.
+(def- check-cmd ((m Mock) (c o/DwCmd)) -> bool
+  (match c
+    ((o/CuInit) t)
+    ((o/CuDevCount) t)
+    ((o/CuDevGet i) (chk "device ordinal" (and (fx>= i 0) (fx< i 2))))
+    ((o/CuDevAttr a d) (chk "device attribute" (and (member a (list 75 76 16 38 97)) (fx>= d 0) (fx< d 2))))
+    ((o/CuPrimRetain d) (chk "device" (and (fx>= d 0) (fx< d 2))))
+    ((o/CuPrimRelease _) (need m "ctx"))
+    ((o/CuCtxPush x)
+     (progn (need m "ctx") (chk "context" (and (= x 16385) (fx= (pushes m) (stack-stuck (mock-here m)))))))
+    ((o/CuCtxPop) (current m))
+    ((o/CuCtxGetCurrent) t)
+    ((o/CuCtxSync) (current m))
+    ((o/CuMemInfo) (current m))
+    ((o/CuMemAlloc n) (progn (current m) (chk "allocation size" (> n 0))))
+    ((o/CuHostAlloc n) (progn (current m) (chk "allocation size" (> n 0))))
+    ((o/CuMemFree a) (progn (current m) (need m (cat "dev" (str a)))))
+    ((o/CuHostFree a) (progn (current m) (need m (cat "pin" (str a)))))
+    ((o/CuMemset a b n st) (progn (on-stream m st) (inside m a n t) (chk "fill byte" (and (fx>= b 0) (fx<= b 255)))))
+    ((o/CuHtoD a h n st) (progn (on-stream m st) (inside m a n t) (inside m h n nil)))
+    ((o/CuDtoH h a n st) (progn (on-stream m st) (inside m a n t) (inside m h n nil)))
+    ((o/CuHtoDVec a v n st) (progn (on-stream m st) (inside m a n t) (chk "source length" (<= n (len v)))))
+    ((o/CuHtoD2D a dp v sp w h st)
+     (progn (on-stream m st)
+            (chk "row pitch" (and (> w 0) (> h 0) (<= w dp) (<= w sp)))
+            (inside m a (+ (* dp (- h 1)) w) t)
+            (chk "source length" (<= (+ (* sp (- h 1)) w) (len v)))))
+    ((o/CuDtoHVec a n st) (progn (on-stream m st) (inside m a n t)))
+    ((o/CuStreamNew) (current m))
+    ((o/CuStreamDel st) (need m (cat "stream" (str st))))
+    ((o/CuStreamSync st) (on-stream m st))
+    ((o/CuStreamWait st e) (progn (on-stream m st) (need m (cat "event" (str e)))))
+    ((o/CuEventNew _) (current m))
+    ((o/CuEventDel e) (need m (cat "event" (str e))))
+    ((o/CuEventRec e st) (progn (on-stream m st) (need m (cat "event" (str e)))))
+    ((o/CuEventMs a b) (progn (current m) (need m (cat "event" (str a))) (need m (cat "event" (str b)))))
+    ((o/CuModLoad x) (progn (current m) (chk "unknown module" (has (mock-sizes m) (len x)))))
+    ((o/CuModUnload a) (progn (current m) (need m (cat "module" (str a)))))
+    ((o/CuModFn a name)
+     (progn (current m)
+            (chk (cat "module of " name)
+                 (= (get-or (mock-live m) (cat "module" (str a)) -1)
+                    (p/dw-kernel-module (index-of (mock-names m) name 0))))))
+    ((o/CuOccupancy f bx n) (progn (current m) (chk "occupancy query" (and (= f 32775) (fx= bx 256) (fx= n 0)))))
+    ((o/CuLaunch f _ _ _ _ st _) (progn (on-stream m st) (chk "kernel handle" (and (>= f 32768) (< f 32806)))))
+    ((o/PinFill a b n) (progn (inside m a n nil) (chk "fill byte" (and (fx>= b 0) (fx<= b 255)))))
+    ((o/PinSplat a _ n) (inside m a (* 4 n) nil))
+    ((o/PinArgs a _) (inside m a 448 nil))
+    ((o/PinStore a v off n) (progn (inside m a n nil) (chk "source range" (and (>= off 0) (<= (+ off n) (len v))))))
+    ((o/PinLoad a n) (inside m a n nil))
+    ((o/PinWord a n) (progn (inside m a n nil) (chk "word width" (or (fx= n 4) (fx= n 8)))))
+    ((o/EnvOn x) (chk "environment variable" (equal x "DW_SPLIT_ALLOC_MODE")))
+    ((o/Entropy) t)
+    (_ (error "engine_dw_gpu_test FAIL: unknown driver operation"))))
+;; True for the calls that an engine may still make after a driver failure: releases, synchronization and the context.
+(def- cleanup ((c o/DwCmd)) -> bool
+  (match c
+    ((o/CuCtxPush _) t)
+    ((o/CuCtxPop) t)
+    ((o/CuCtxGetCurrent) t)
+    ((o/CuCtxSync) t)
+    ((o/CuStreamSync _) t)
+    (_ (not (equal (released c) "")))))
+;; True for calls whose failure asks for no cleanup: timers, statistics and cleanup itself, but not the context pop.
+(def- harmless ((c o/DwCmd)) -> bool
+  (match c ((o/CuCtxPop) nil) ((o/CuEventMs _ _) t) ((o/CuOccupancy _ _ _) t) ((o/CuMemInfo) t) (_ (cleanup c))))
+;; True for commands whose reply must carry a handle or a payload.
+(def- yields ((c o/DwCmd)) -> bool
+  (match c
+    ((o/CuPrimRetain _) t)
+    ((o/CuCtxGetCurrent) t)
+    ((o/CuMemAlloc _) t)
+    ((o/CuHostAlloc _) t)
+    ((o/CuStreamNew) t)
+    ((o/CuEventNew _) t)
+    ((o/CuModLoad _) t)
+    ((o/CuModFn _ _) t)
+    ((o/CuDtoHVec _ _ _) t)
+    ((o/PinLoad _ _) t)
+    ((o/PinWord _ _) t)
+    (_ nil)))
+;; Checks, logs and performs one operation, or fails it with status 999 when the failure plan says so. A failed release
+;; still counts, but a failed pop leaves the driver context on the stack unless gone is set, and a later push goes on top of
+;; it. A replaced reply value leaves nothing behind but a retained driver context.
+(def- exec ((x0 Mock) (cmd o/DwCmd)) -> (pair o/DwRep Mock)
+  (let* ((_ (chk "driver call for a stale handle or a poisoned engine" (fx= (fxand (mock-gate x0) 1) 0)))
+         (_ (chk "driver call after a failure"
+                 (or (cleanup cmd) (and (not (mock-broke x0)) (not (fx= (mock-gate x0) 2))))))
+         (_ (check-cmd x0 cmd)) (j (mock-junk x0)) (hit (and (fx>= j 0) (yields cmd)))
+         (x (if hit (mock-with-junk x0 (fx- j 1)) x0)))
+    (cond ((and hit (fx= j 0)) (yes (mock-junk-v x) (match cmd ((o/CuPrimRetain _) (track x "ctx" 1)) (_ x))))
+          ((and (fx> (mock-dry x) 0) (match cmd ((o/Entropy) t) (_ nil)))
+           (cons (o/make-dwrep (if (fx= (mock-dry x) 1) 999 0) nil) (mock-with-broke x t)))
+          ((host-op cmd) (do-host x cmd))
+          (t
+           (let* ((f (match cmd
+                       ((o/CuCtxGetCurrent) (case (mock-ask x) (1 0) (2 -1) (else (mock-fail x))))
+                       (_ (mock-fail x))))
+                  (m (if (and (fx= f 0) (not (mock-gone x)) (match cmd ((o/CuCtxPop) t) (_ nil)))
+                       (unpopped x)
+                       (let-go x cmd))))
+             (cond ((fx= f 0)
+                    (cons (o/make-dwrep 999 (match cmd ((o/CuCtxGetCurrent) 16385) (_ nil)))
+                          (note (mock-with-broke (if (mock-fail-all m) m (mock-with-fail m -1))
+                                                 (or (mock-broke m) (not (harmless cmd))))
+                                "!")))
+                   ((fx< f 0) (do-call m cmd))
+                   (t (do-call (mock-with-fail m (fx- f 1)) cmd))))))))
+
+;; Handle or address h without the bias b. A handle that lost its high bits fails.
+(def- low ((b int) (h int)) -> int (progn (chk "handle lost its high bits" (> h b)) (- h b)))
+;; Kernel parameter without the bias; only values just above it are addresses.
+(def- low-arg ((b int) (a p/DwArg)) -> p/DwArg
+  (match a ((p/A64 v) (p/A64 (if (and (> v b) (< v (+ b 70368744177664))) (- v b) v))) (_ a)))
+;; Kernel parameters without the bias.
+(def- low-args ((b int) (as (list p/DwArg))) -> (list p/DwArg)
+  (if (null as) nil (cons (low-arg b (car as)) (low-args b (cdr as)))))
+;; Fields of an argument block without the bias.
+(def- low-fields ((b int) (fs (list (pair i64 p/DwArg)))) -> (list (pair i64 p/DwArg))
+  (if (null fs) nil (cons (cons (car (car fs)) (low-arg b (cdr (car fs)))) (low-fields b (cdr fs)))))
+;; Command without the bias in its handles and addresses.
+(def- low-cmd ((b int) (c o/DwCmd)) -> o/DwCmd
+  (match c
+    ((o/CuCtxPush x) (o/CuCtxPush (low b x)))
+    ((o/CuMemFree a) (o/CuMemFree (low b a)))
+    ((o/CuHostFree a) (o/CuHostFree (low b a)))
+    ((o/CuMemset a x n st) (o/CuMemset (low b a) x n (low b st)))
+    ((o/CuHtoD a h n st) (o/CuHtoD (low b a) (low b h) n (low b st)))
+    ((o/CuDtoH h a n st) (o/CuDtoH (low b h) (low b a) n (low b st)))
+    ((o/CuHtoDVec a v n st) (o/CuHtoDVec (low b a) v n (low b st)))
+    ((o/CuHtoD2D a dp v sp w h st) (o/CuHtoD2D (low b a) dp v sp w h (low b st)))
+    ((o/CuDtoHVec a n st) (o/CuDtoHVec (low b a) n (low b st)))
+    ((o/CuStreamDel st) (o/CuStreamDel (low b st)))
+    ((o/CuStreamSync st) (o/CuStreamSync (low b st)))
+    ((o/CuStreamWait st e) (o/CuStreamWait (low b st) (low b e)))
+    ((o/CuEventDel e) (o/CuEventDel (low b e)))
+    ((o/CuEventRec e st) (o/CuEventRec (low b e) (low b st)))
+    ((o/CuEventMs x y) (o/CuEventMs (low b x) (low b y)))
+    ((o/CuModUnload a) (o/CuModUnload (low b a)))
+    ((o/CuModFn a name) (o/CuModFn (low b a) name))
+    ((o/CuLaunch f gx gy bx smem st as) (o/CuLaunch (low b f) gx gy bx smem (low b st) (low-args b as)))
+    ((o/CuOccupancy f bx n) (o/CuOccupancy (low b f) bx n))
+    ((o/PinFill a x n) (o/PinFill (low b a) x n))
+    ((o/PinSplat a x n) (o/PinSplat (low b a) x n))
+    ((o/PinArgs a fs) (o/PinArgs (low b a) (low-fields b fs)))
+    ((o/PinStore a v off n) (o/PinStore (low b a) v off n))
+    ((o/PinLoad a n) (o/PinLoad (low b a) n))
+    ((o/PinWord a n) (o/PinWord (low b a) n))
+    (_ c)))
+;; The mock as the engine's driver. It is pure. With a bias the log still shows the plain handles and addresses.
+(impl (o/DwDriver Mock)
+  ;; Performs one operation; see exec.
+  (def dw-exec ((x Mock) (cmd o/DwCmd)) -> (pair o/DwRep Mock)
+    (let ((b (mock-bias x)))
+      (if (= b 0)
+        (exec x cmd)
+        (let* ((r (exec x (low-cmd b cmd))) (v (o/dwrep-val (car r))))
+          (if (and (yields cmd) (integerp v) (> v 0) (match cmd ((o/PinWord _ _) nil) (_ t)))
+            (cons (o/make-dwrep (o/dwrep-st (car r)) (+ v b)) (cdr r))
+            r))))))
+
+;; ---- script interpreter ----
+
+;; Payload byte i of the raw pattern.
+(def- raw-byte ((i i64) (seed i64)) -> i64 (fxand (fx+ (fx+ (fx* i 37) (fx* seed 101)) (fx* (fxshr i 8) 13)) 255))
+;; Raw payload from byte i on.
+(def- gen-raw ((v !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec
+  (if (fx>= i n) v (gen-raw (put v i (raw-byte i seed)) (fx+ i 1) n seed)))
+;; Finite small values of dtype dt over the raw payload, from element i on.
+(def- gen-vals ((v !u8-vec) (i i64) (n i64) (seed i64) (dt i64)) -> !u8-vec
+  (let ((x (fxand (fx+ (fx* i 7) seed) 63)) (eb (cond ((fx= dt 5) 4) ((or (fx= dt 7) (fx= dt 8)) 2) (t 1))))
+    (if (fx> (fx* (fx+ i 1) eb) n)
+      v
+      (gen-vals (case eb
+                  (4 (u8-vec-set-u32 v (fx* i 4) (fx+ 1065353216 (fx* x 65536))))
+                  (2 (u8-vec-set-u16 v (fx* i 2) (fx+ (if (fx= dt 7) 15360 16256) x)))
+                  (else (put v i x)))
+                (fx+ i 1) n seed dt))))
+;; Payload of n bytes: kind 0 raw, 1 finite values of dtype dt.
+(def- gen ((n i64) (seed i64) (kind i64) (dt i64)) -> u8-vec
+  (if (fx= kind 0) (gen-raw (u8-vec-make n 0) 0 n seed) (gen-vals (gen-raw (u8-vec-make n 0) 0 n seed) 0 n seed dt)))
+;; n scales 0.5 to 4.0; bad makes the last one negative.
+(def- gen-scales ((v !u8-vec) (i i64) (n i64) (bad bool)) -> !u8-vec
+  (if (fx>= i n)
+    (if bad (u8-vec-set-u32 v (fx* (fx- n 1) 4) 3212836864) v)
+    (gen-scales (u8-vec-set-u32 v (fx* i 4) (f64->f32-bits (f64* 0.5 (f64 (fx+ 1 (fxand i 7)))))) (fx+ i 1) n bad)))
+;; Array of u32 values.
+(def- u32-vec ((xs (list i64))) -> u8-vec (u32-fill (u8-vec-make (fx* 4 (len xs)) 0) 0 xs))
+;; Writes u32 values from index i on.
+(def- u32-fill ((v !u8-vec) (i i64) (xs (list i64))) -> !u8-vec
+  (if (null xs) v (u32-fill (u8-vec-set-u32 v (fx* i 4) (car xs)) (fx+ i 1) (cdr xs))))
+
+;; Runtime under test: the engine runtime and the transcript (newest line first).
+(struct Sess (rt (g/DwRt Mock)) (out (list str)))
+;; Reply line of a call.
+(def- reply ((r (g/DwRt Mock)) (tail str)) -> str (cat "= " (str (g/dwrt-rc r)) tail (metrics r)))
+;; Metrics part of a reply line.
+(def- metrics ((r (g/DwRt Mock))) -> str
+  (let ((m (g/dwrt-met r)))
+    (if (or (null m) (not (fx= (g/dwrt-rc r) 0)))
+      ""
+      (cat " met " (str (o/dwmet-arch-sm m)) (if (f64= (o/dwmet-gpu-ms m) 1.5) " 1.5" " -1")
+           (nums (list (o/dwmet-rows-in m) (o/dwmet-rows-out m)))))))
+;; Integer reply value, 0 when there is none.
+(def- outi ((r (g/DwRt Mock))) -> int (let ((v (g/dwrt-out r))) (if (integerp v) v 0)))
+;; Configuration from 33 integers.
+(def- cfg-of ((a (vec int)) (o i64)) -> p/DwCfg
+  (let ((x (lambda ((i i64)) -> i64 (p/dw-fix (at a (fx+ o i))))))
+    (p/make-dwcfg (x 0) (x 1) (x 2) (x 3) (x 4) (x 5) (x 6) (x 7) (x 8) (x 9) (x 10) (x 11) (x 12) (x 13) (x 14) (x 15)
+                  (x 16) (x 17) (x 18) (x 19) (x 20) (x 21) (x 22) (x 23) (x 24)
+                  (list (at a (fx+ o 25)) (at a (fx+ o 26)) (at a (fx+ o 27)) (at a (fx+ o 28)) (at a (fx+ o 29))
+                        (at a (fx+ o 30)))
+                  (at a (fx+ o 31)) (at a (fx+ o 32)))))
+;; Plan line of a configuration.
+(def- plan-line ((c p/DwCfg)) -> str
+  (let* ((r (g/dw-compute-plan c)) (q (cdr r)))
+    (if (null q)
+      (cat "= " (str (car r)))
+      (cat "= 0"
+           (nums (list (p/dwplan-off-r0 q) (p/dwplan-sz-r0 q) (p/dwplan-off-r1 q) (p/dwplan-sz-r1 q) (p/dwplan-off-r2 q)
+                       (p/dwplan-sz-r2 q) (p/dwplan-off-r3 q) (p/dwplan-sz-r3 q) (p/dwplan-off-r4 q) (p/dwplan-sz-r4 q)
+                       (p/dwplan-slot-data q) (p/dwplan-slot-valid q) (at (p/dwplan-slots q) 0) (at (p/dwplan-slots q) 1)
+                       (at (p/dwplan-slots q) 2) (at (p/dwplan-slots q) 3) (at (p/dwplan-slots q) 4)
+                       (at (p/dwplan-slots q) 5) (p/dwplan-filter q) (p/dwplan-sort q) (p/dwplan-join q) (p/dwplan-agg q)
+                       (p/dwplan-tpch q) (p/dwplan-search q) (p/dwplan-total q)))))))
+;; IVF-PQ index of nl lists over dim elements; brk selects a defect (1 centroids, 2 offsets, 3 ids, 4 codebooks, 5 first
+;; offset, 6 codes).
+(def- ivf-of ((nl i64) (ms i64) (mt i64) (norm i64) (mode i64) (dim i64) (seed i64) (brk i64)) -> p/DwIvfIndex
+  (let* ((lens (ivf-lens 0 nl seed)) (offs (ivf-offs lens 0)) (rows (nth nl offs))
+         (cut (lambda ((b i64) (n i64)) -> i64 (if (fx= brk b) (fx- n 1) n)))
+         (bad (cond ((fx= brk 2) (cons 0 (cons (fx+ (nth 1 offs) 1) (cdr (cdr offs)))))
+                    ((fx= brk 5) (cons 1 (cdr offs)))
+                    (t offs)))
+         (nb (fx* 256 dim)))
+    (p/make-dwivfindex nl ms mt norm mode (gen (fx* 4 (cut 1 (fx* nl dim))) seed 1 5)
+                       (gen (fx* 4 (cut 4 nb)) (fx+ seed 1) 1 5) (u32-vec bad) (u32-vec lens)
+                       (gen (cut 6 (fx* rows ms)) (fx+ seed 2) 0 0) (gen (fx* 4 (cut 3 rows)) (fx+ seed 3) 0 0))))
+;; List lengths of the generated index.
+(def- ivf-lens ((i i64) (nl i64) (seed i64)) -> (list i64)
+  (if (fx>= i nl) nil (cons (fxmod (fx* seed (fx+ i 3)) 50) (ivf-lens (fx+ i 1) nl seed))))
+;; Offsets of lists padded to 32 rows, from o on.
+(def- ivf-offs ((lens (list i64)) (o i64)) -> (list i64)
+  (if (null lens) (list o) (cons o (ivf-offs (cdr lens) (fx+ o (p/dw-align (car lens) 32))))))
+;; Adjacency of n x deg entries: every 11th is absent.
+(def- adj-of ((v !u8-vec) (i i64) (m i64) (n i64) (seed i64)) -> !u8-vec
+  (if (fx>= i m)
+    v
+    (adj-of (u8-vec-set-u32 v (fx* i 4) (if (fx= (fxmod i 11) 0) 4294967295 (fxmod (fx+ (fx* i 7) seed) n))) (fx+ i 1) m n
+            seed)))
+;; Upper levels of the generated graph from level l on as (offsets rows cols ids down), each reversed: level l has 3
+;; (levels - l) nodes, each linked to the next one and every second one also to the one after it.
+(def- upper-of ((l i64) (lm i64) (nu i64) (n i64) (seed i64) (acc (vec (list i64)))) -> (vec (list i64))
+  (if (fx>= l lm)
+    acc
+    (let ((c (fx* 3 (fx- lm l))))
+      (upper-of (fx+ l 1) lm (fx+ nu c) n seed (put (level-of 0 c l nu n seed acc) 0 (cons (fx+ nu c) (at acc 0)))))))
+;; Adds nodes j to c-1 of level l, whose first node is nu.
+(def- level-of ((j i64) (c i64) (l i64) (nu i64) (n i64) (seed i64) (acc (vec (list i64)))) -> (vec (list i64))
+  (if (fx>= j c)
+    acc
+    (let* ((id (fxmod (fx+ (fx* j 5) (fxmod seed 3)) n)) (e1 (cons (fx+ nu (fxmod (fx+ j 1) c)) (at acc 2)))
+           (e2 (if (fx= (fxand j 1) 1) (cons (fx+ nu (fxmod (fx+ j 2) c)) e1) e1)))
+      (level-of (fx+ j 1) c l nu n seed
+                (vec (at acc 0) (cons (len (at acc 2)) (at acc 1)) e2 (cons id (at acc 3))
+                     (cons (if (fx= l 0) id (fx+ (fx- nu (fx* 3 (fx+ (fx- (len-levels acc) l) 1))) j)) (at acc 4))
+                     (at acc 5))))))
+;; Number of levels, kept as the only entry of the last list.
+(def- len-levels ((acc (vec (list i64)))) -> i64 (car (at acc 5)))
+;; List xs with element i replaced by v.
+(def- patch ((xs (list i64)) (i i64) (v i64)) -> (list i64)
+  (cond ((null xs) nil) ((fx= i 0) (cons v (cdr xs))) (t (cons (car xs) (patch (cdr xs) (fx- i 1) v)))))
+;; Graph over n base vectors; brk selects a defect.
+(def- graph-of ((n i64) (deg i64) (lm i64) (seed i64) (brk i64)) -> p/DwGraphIndex
+  (let* ((m (fx* n deg)) (a0 (adj-of (u8-vec-make (fx* 4 m) 0) 0 m n seed))
+         (adj (if (fx= brk 1) (u8-vec-set-u32 a0 4 n) a0)))
+    (if (fx= lm 0)
+      (p/make-dwgraphindex deg 0 0 0 (if (fx= brk 2) n (fxmod seed n))
+                           (if (fx= brk 3) (vec-sub adj 0 (fx- (fx* 4 m) 4)) adj) nil nil nil nil nil)
+      (let* ((u (upper-of 0 lm 0 n seed (vec (list 0) nil nil nil nil (list lm)))) (offs (reverse (at u 0)))
+             (nu (nth lm offs)) (ne (len (at u 2))) (rows (reverse (cons ne (at u 1)))) (cols (reverse (at u 2)))
+             (ids (reverse (at u 3))) (down (reverse (at u 4))))
+        (p/make-dwgraphindex deg lm nu ne (if (fx= brk 6) 0 (fx- nu 1)) adj
+                             (u32-vec (if (fx= brk 9) (patch offs 1 (fx+ nu 1)) offs))
+                             (u32-vec (if (fx= brk 7) (patch rows 1 (fx+ ne 1)) rows))
+                             (let ((v (u32-vec (if (fx= brk 4) (patch cols 0 (fx+ nu 5)) cols))))
+                               (if (fx= brk 10) (vec-sub v 0 (fx- (len v) 4)) v))
+                             (u32-vec (if (fx= brk 8) (patch ids 0 n) ids))
+                             (u32-vec (if (fx= brk 5) (patch down (fx- nu 1) 0) down)))))))
+
+;; Predicates from argument o on.
+(def- preds-of ((a (vec int)) (o i64) (n i64)) -> (list p/DwPred)
+  (if (fx<= n 0)
+    nil
+    (cons (p/make-dwpred (p/dw-fix (at a o)) (p/dw-fix (at a (fx+ o 1))) (at a (fx+ o 2)) (at a (fx+ o 3)) (at a (fx+ o 4))
+                         (bits->f64 (at a (fx+ o 5))) (bits->f64 (at a (fx+ o 6))))
+          (preds-of a (fx+ o 7) (fx- n 1)))))
+;; Aggregates from argument o on.
+(def- aggs-of ((a (vec int)) (o i64) (n i64)) -> (list p/DwAggCol)
+  (if (fx<= n 0)
+    nil
+    (cons (p/make-dwaggcol (p/dw-fix (at a o)) (p/dw-fix (at a (fx+ o 1))) (p/dw-fix (at a (fx+ o 2))))
+          (aggs-of a (fx+ o 3) (fx- n 1)))))
+
+;; Session after a call whose reply line ends with tail.
+(def- said ((z Sess) (r (g/DwRt Mock)) (tail str)) -> Sess
+  (let ((w (g/dwrt-world r)))
+    (make-sess (g/dwrt-with-world r (mock-with-log w nil)) (cons (reply r tail) (append (mock-log w) (sess-out z))))))
+;; Session after a call with an integer reply.
+(def- said-int ((z Sess) (r (g/DwRt Mock))) -> Sess
+  (let ((w (g/dwrt-world r)))
+    (make-sess (g/dwrt-with-world r (mock-with-log w nil))
+               (cons (cat "= " (str (outi r))) (append (mock-log w) (sess-out z))))))
+;; Session with driver state w and an extra line.
+(def- with-mock ((z Sess) (w Mock)) -> Sess (make-sess (g/dwrt-with-world (sess-rt z) w) (sess-out z)))
+;; Session with an extra line.
+(def- line ((z Sess) (x str)) -> Sess (make-sess (sess-rt z) (cons x (sess-out z))))
+
+;; Lifecycle and test-control operations; nil for another operation.
+(def- step-life ((z Sess) (op str) (a (vec int))) -> (? Sess)
+  (let* ((rt (sess-rt z)) (w (g/dwrt-world rt)) (h (at a 0)))
+    (cond ((equal op "dev")
+           (with-mock z
+                      (mock-with-props w (list (p/dw-fix h) (p/dw-fix (at a 1)) (p/dw-fix (at a 2)) (p/dw-fix (at a 3))))))
+          ((equal op "fake") (with-mock z (mock-with-fake w (list h (at a 1) (at a 2) (at a 3) (at a 4)))))
+          ((equal op "fail") (with-mock z (mock-with-fail-all (mock-with-fail w (p/dw-fix h)) (= (at a 1) 1))))
+          ((equal op "env") (with-mock z (mock-with-split w (= h 1))))
+          ((equal op "live") (line z (cat "= live " (str (fx+ (len (map-keys (mock-live w))) (pushes w))))))
+          ((equal op "plan") (line z (plan-line (cfg-of a 0))))
+          ((equal op "new") (let ((r (g/dw-gpu-create rt (cfg-of a 0)))) (said z r (nums (list (outi r))))))
+          ((equal op "newa") (said-int z (g/dw-gpu-create-rel-aln rt h (at a 1) (at a 2) (at a 3))))
+          ((equal op "dlast") (let ((k (outi rt))) (if (= k 0) z (said z (g/dw-gpu-destroy rt k) ""))))
+          ((equal op "del") (said z (g/dw-gpu-destroy rt h) ""))
+          ((equal op "dela") (said-int z (g/dw-gpu-destroy-aln rt h)))
+          ((equal op "sync") (said z (g/dw-gpu-sync rt h) ""))
+          ((equal op "ginv") (said z (g/dw-gpu-graph-invalidate rt h) ""))
+          ((equal op "vram")
+           (let* ((r (g/dw-gpu-vram-stats rt h)) (v (g/dwrt-out r)))
+             (said z r
+                   (if (g/dwvram-p v)
+                     (nums (list (g/dwvram-sm-major v) (g/dwvram-sm-minor v) (g/dwvram-smem v) (g/dwvram-sms v)
+                                 (g/dwvram-slab v) (g/dwvram-pinned v) (g/dwvram-total v) (g/dwvram-free-before v)
+                                 (g/dwvram-free-after v) (g/dwvram-used v)))
+                     ""))))
+          (t nil))))
+;; Staging-lease operations; nil for another operation.
+(def- step-lease ((z Sess) (op str) (a (vec int))) -> (? Sess)
+  (let* ((rt (sess-rt z)) (h (at a 0)) (k (at a 1)) (b (at a 2)) (i (p/dw-fix b)) (x (at a 3)) (y (at a 4)) (v (at a 5)))
+    (cond ((equal op "acq") (let ((r (g/dw-gpu-acquire-lease rt h))) (said z r (nums (list (outi r))))))
+          ((equal op "abort") (said z (g/dw-gpu-abort-lease rt h k) ""))
+          ((equal op "begin") (said z (g/dw-gpu-begin-col rt h k i x (p/dw-fix y) (p/dw-fix v)) ""))
+          ((equal op "wr") (said z (g/dw-gpu-stage-write rt h k b (gen (p/dw-fix x) (p/dw-fix y) 0 0) x) ""))
+          ((equal op "rd")
+           (let* ((r (g/dw-gpu-stage-read rt h k b x)) (d (g/dwrt-out r)))
+             (said z r (if (u8-vecp d) (nums (list (hash-of d (len d)))) ""))))
+          ((equal op "commit") (said z (g/dw-gpu-commit-chunk rt h k i x y (p/dw-fix v)) ""))
+          ((equal op "fin") (said z (g/dw-gpu-finalize-col rt h k i) ""))
+          ((equal op "acqa") (said-int z (g/dw-gpu-acquire-lease-aln rt h)))
+          ((equal op "aborta") (said-int z (g/dw-gpu-abort-lease-aln rt h k)))
+          ((equal op "wri") (said-int z (g/dw-gpu-write-i32-aln rt h k b x)))
+          ((equal op "rdi") (said-int z (g/dw-gpu-read-i32-aln rt h k b)))
+          ((equal op "begina") (said-int z (g/dw-gpu-begin-col-aln rt h k b x y v)))
+          ((equal op "commita") (said-int z (g/dw-gpu-commit-chunk-aln rt h k b x y v)))
+          ((equal op "fina") (said-int z (g/dw-gpu-finalize-col-aln rt h k b)))
+          (t nil))))
+;; Column and relational operations; nil for another operation.
+(def- step-rel ((z Sess) (op str) (a (vec int))) -> (? Sess)
+  (let* ((rt (sess-rt z)) (h (at a 0)) (x (lambda ((i i64)) -> i64 (p/dw-fix (at a i))))
+         (on (lambda ((i i64)) -> bool (not (= (at a i) 0)))))
+    (cond ((equal op "up")
+           (said z
+                 (g/dw-gpu-col-upload rt h (x 1) (gen (x 4) (x 7) 0 0) (if (on 5) (gen (x 6) (fx+ (x 7) 5) 0 0) nil)
+                                      (at a 3) (x 2))
+                 ""))
+          ((equal op "down")
+           (let* ((r (g/dw-gpu-col-download rt h (x 1) (at a 2) (at a 3))) (d (g/dwrt-out r)))
+             (said z r
+                   (if (o/dwcoldata-p d)
+                     (nums (list (o/dwcoldata-n d) (o/dwcoldata-dtype d)
+                                 (hash-of (o/dwcoldata-data d) (len (o/dwcoldata-data d)))))
+                     ""))))
+          ((equal op "dict") (said z (g/dw-gpu-col-dict-meta rt h (x 1) (at a 2) (x 3) (x 4)) ""))
+          ((equal op "clear") (said z (g/dw-gpu-col-clear rt h (x 1)) ""))
+          ((equal op "filter")
+           (let ((r (g/dw-gpu-filter rt h (p/make-dwfilter (preds-of a 8 (x 7)) (x 1) (x 2) (x 3) (at a 4) (at a 5))
+                                     (on 6))))
+             (said z r (nums (list (outi r))))))
+          ((equal op "sort")
+           (said z (g/dw-gpu-sort rt h (p/make-dwsort (x 1) (x 2) (x 3) (x 4) (x 5) (x 6) (at a 7)) (on 8)) ""))
+          ((equal op "build")
+           (said z (g/dw-gpu-join-build rt h (p/make-dwbuild (x 1) (x 2) (x 3) (x 4) (at a 5)) (on 6)) ""))
+          ((equal op "probe")
+           (let ((r (g/dw-gpu-join-probe rt h (p/make-dwprobe (x 1) (x 2) (x 3) (x 4) (x 5) (x 6) (at a 7) (at a 8))
+                                         (on 9))))
+             (said z r (nums (list (outi r))))))
+          ((equal op "agg")
+           (let ((r (g/dw-gpu-groupby rt h (p/make-dwagg (x 1) (x 2) (aggs-of a 9 (x 8)) (x 3) (x 4) (at a 5) (at a 6))
+                                      (on 7))))
+             (said z r (nums (list (outi r))))))
+          ((equal op "query")
+           (let ((r (g/dw-gpu-query rt h
+                                    (p/make-dwquery (x 1) (list (x 2) (x 3) (x 4) (x 5)) (list (x 6)) (at a 7) (at a 8))
+                                    (on 9))))
+             (said z r (nums (list (outi r))))))
+          (t nil))))
+;; Vector operations.
+(def- step-vec ((z Sess) (op str) (a (vec int))) -> (? Sess)
+  (let* ((rt (sess-rt z)) (h (at a 0)) (x (lambda ((i i64)) -> i64 (p/dw-fix (at a i))))
+         (on (lambda ((i i64)) -> bool (not (= (at a i) 0)))))
+    (cond ((equal op "vup")
+           (let ((d (gen (x 6) (x 8) (x 7) (x 5)))
+                 (sc (if (on 9) (gen-scales (u8-vec-make (fx* 4 (x 9)) 0) 0 (x 9) (on 10)) nil)))
+             (said z
+                   (if (on 1)
+                     (g/dw-gpu-vec-upload-queries rt h d (x 2) (x 3) (x 4) (x 5) sc)
+                     (g/dw-gpu-vec-upload-base rt h d (x 2) (x 3) (x 4) (x 5) sc))
+                   "")))
+          ((equal op "vup32")
+           (let ((d (gen (x 5) (x 7) (x 6) 5)))
+             (said z
+                   (if (on 1)
+                     (g/dw-gpu-vec-upload-queries-fp32 rt h d (x 2) (x 3) (x 4))
+                     (g/dw-gpu-vec-upload-base-fp32 rt h d (x 2) (x 3) (x 4)))
+                   "")))
+          ((equal op "vres")
+           (let* ((r (g/dw-gpu-vec-results rt h (at a 1) (at a 2))) (d (g/dwrt-out r)))
+             (said z r
+                   (if (o/dwhits-p d)
+                     (nums (list (o/dwhits-q d) (o/dwhits-k d) (hash-of (o/dwhits-dists d) (len (o/dwhits-dists d)))
+                                 (hash-of (o/dwhits-ids d) (len (o/dwhits-ids d)))))
+                     ""))))
+          ((equal op "exact")
+           (said z (g/dw-gpu-vec-exact rt h (p/make-dwexact (x 1) (x 2) (x 3) (x 4) (x 5) (x 6) (x 7) (x 8)) (on 9)) ""))
+          ((equal op "ivfload")
+           (said z (g/dw-gpu-ivf-load rt h (ivf-of (x 1) (x 2) (x 3) (x 4) (x 5) (x 6) (x 7) (x 8))) ""))
+          ((equal op "ivfbuild") (said z (g/dw-gpu-ivf-build rt h (x 1) (x 2) (x 3)) ""))
+          ((equal op "ivfsearch")
+           (said z
+                 (g/dw-gpu-ivf-search rt h (p/make-dwivf (x 1) (x 2) (x 3) (x 4) (x 5) (x 6) (x 7) (x 8) (x 9) (x 10))
+                                      (on 11))
+                 ""))
+          ((equal op "graphload") (said z (g/dw-gpu-graph-load rt h (graph-of (x 1) (x 2) (x 3) (x 4) (x 5))) ""))
+          ((equal op "graphsearch")
+           (said z
+                 (g/dw-gpu-graph-search rt h
+                                        (p/make-dwgraph (x 1) (x 2) (x 3) (x 4) (x 5) (x 6) (x 7) (x 8) (x 9) (x 10) (x 11)
+                                                        (x 12) (at a 13))
+                                        (on 14))
+                 ""))
+          (t nil))))
+;; Arguments of a script line, padded with zeros.
+(def- args-of ((ts (list str)) (i i64) (v (vec int))) -> (vec int)
+  (if (null ts) v (args-of (cdr ts) (fx+ i 1) (put v i (string-to-number (car ts))))))
+;; Calls that the driver may see during operation op on handle h: none for a stale handle or a poisoned engine, whose
+;; destruction may only clean up.
+(def- gate-of ((rt (g/DwRt Mock)) (op str) (h int)) -> i64
+  (if (member op (list "dev" "fake" "fail" "env" "live" "plan" "new" "newa" "dlast"))
+    0
+    (let ((e (g/dw-gpu-engine rt h)))
+      (cond ((null e) 1) ((not (o/dweng-poisoned e)) 0) ((or (equal op "del") (equal op "dela")) 2) (t 1)))))
+;; Performs one script line.
+(def- step ((z0 Sess) (ln str)) -> Sess
+  (let ((ts (s/split-ws ln)))
+    (if (or (null ts) (equal (sub (car ts) 0 1) "#"))
+      z0
+      (let* ((op (car ts)) (a (args-of (cdr ts) 0 (vec-make 100 0))) (rt (sess-rt z0))
+             (w (mock-with-broke (mock-with-gate (g/dwrt-world rt) (gate-of rt op (at a 0))) nil))
+             (z (line (with-mock z0 w) (cat "> " op)))
+             (r (or (step-life z op a) (step-lease z op a) (step-rel z op a) (step-vec z op a))))
+        (if (null r) (error (cat "unknown script operation " op)) r)))))
+;; Performs the script lines in order.
+(def- play ((z Sess) (lns (list str))) -> Sess (if (null lns) z (play (step z (car lns)) (cdr lns))))
+;; Fresh session.
+(def- sess-new () -> Sess (make-sess (g/dw-gpu-rt (mock-new)) nil))
+
+;; ---- named scripts ----
+
+;; Numbers of a line: the operation and its arguments.
+(def- ln ((op str) (xs (list int))) -> str (cat op (nums xs)))
+;; A list of i64 values as a list of integers.
+(def- ints ((xs (list int))) -> (list int) xs)
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))
+;; Element of xs selected by the generator state.
+(def- pick ((x i64) (xs (list int))) -> int (nth (fxmod (fxshr x 8) (len xs)) xs))
+;; Valid values of the 33 configuration fields.
+(def- cfg-choices () -> (list (list int))
+  (list (list 0) (list 1 4 16 256) (list 0 1 31 4096 5000 1048576 2147483646) (list 1 2 4 8) (list 0 1 2 5 6)
+        (list 1 2 64 512) (list 4 8) (list 0 7 8 9 100 100000 536870912) (list 0 1 63 1000 100000 2147483646)
+        (list 1 3 64 96 128 4096) (list 5 7 8 9 11) (list 1 16 63 600 65536) (list 1 10 100) (list 100 256)
+        (list 0 1 16 63 300 65536) (list 0 1 16 256) (list 0 32 64) (list 0 3 32) (list 0 1 63 100 4294967295)
+        (list 0 500 4294967295) (list 64 1000 1048576) (list 1 64 256) (list 1 4 16) (list 0 1) (list 0 1)
+        (list 0 1 63 100 4096 536870911) (list 0 63 64 4096) (list 0 64 536870911) (list 0 1) (list 0 77) (list 0 65536)
+        (list 0 4096 65536 268435456) (list 0 0 0 0 1073741824 1099511627776 9223372036854775808)))
+;; Values that some field rejects.
+(def- cfg-bad () -> (list int)
+  (list 0 1 2 3 5 6 7 10 17 24 33 48 63 257 513 4097 65537 1048577 2147483647 4294967295 536870912 268435457))
+;; One configuration from the generator; rel clears the vector fields, and field bad gets a value from cfg-bad.
+(def- cfg-draw ((x i64) (cs (list (list int))) (i i64) (rel bool) (bad i64)) -> (list int)
+  (if (null cs)
+    nil
+    (cons (cond ((fx= i bad) (pick x (cfg-bad))) ((and rel (fx>= i 8) (fx<= i 24)) 0) (t (pick x (car cs))))
+          (cfg-draw (lcg x) (cdr cs) (fx+ i 1) rel bad))))
+;; n plan lines. Every other one has a changed field.
+(def- plan-script ((x i64) (n i64)) -> (list str)
+  (if (fx<= n 0)
+    nil
+    (cons (ln "plan"
+              (cfg-draw x (cfg-choices) 0 (fx= (fxand (fxshr x 12) 3) 0)
+                        (if (fx= (fxand n 1) 0) -1 (fxmod (fxshr x 5) 33))))
+          (plan-script (lcg (fx+ x n)) (fx- n 1)))))
+
+;; Small hybrid configuration of the creation tests.
+(def- tiny () -> str "new 0 2 256 8 2 16 4 8 64 8 9 4 4 6 4 4 32 0 0 0 64 16 1 1 0 64 32 0 0 0 0 4096 0")
+;; Fails driver call k of a creation, once or from there on, for k below n.
+(def- create-fail-script ((k i64) (n i64) (all i64)) -> (list str)
+  (if (fx>= k n)
+    nil
+    (cons (ln "fail" (list k all))
+          (cons (tiny) (append (list "fail -1 0" "dlast" "live") (create-fail-script (fx+ k 1) n all))))))
+
+;; Relational engine for keys of kb bytes: 8 columns of 5000 rows, 2 tables, columns 0 to 3 filled (two keys, then I64
+;; and F64 values; the second key and the F64 column have nulls).
+(def- rel-setup ((kb i64) (arch (list int))) -> (list str)
+  (let ((dt (if (fx= kb 4) 1 3)))
+    (list (ln "dev" arch) (ln "new" (append (ints (list 0 8 5000 8 2 16 kb 100)) (zeros 17 (list 5000 64 0 0 0 0 65536 0))))
+          "fake 77 5 0 0 0" (ln "up" (list 256 0 dt 5000 (fx* 5000 kb) 0 0 3))
+          (ln "up" (list 256 1 dt 5000 (fx* 5000 kb) 1 628 9)) "up 256 2 3 5000 40000 0 0 5"
+          "up 256 3 6 5000 40000 1 628 8")))
+;; A list of n zeros in front of acc.
+(def- zeros ((n i64) (acc (list int))) -> (list int) (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0 acc))))
+;; Accepted relational operators in every mode, one line each.
+(def- rel-ops () -> (list str)
+  (list "filter 256 0 4 0 5000 5000 1 1 0 7 0 10 30 0 0"
+        "filter 256 1 4 4 5000 5000 1 2 0 1 0 5 0 0 0 3 4 0 0 0 4609434218613702656 13835621005235585024"
+        "filter 256 0 4 6 5000 5000 0 1 1 8 0 0 0 0 0"
+        "filter 256 1 4 0 5000 5000 0 3 0 7 0 11 12 13 14 1 5 0 21 22 23 24 2 6 0 31 32 33 34"
+        "filter 256 0 4 0 0 5000 1 1 0 1 0 1 1 0 0" "filter 256 0 4 0 5000 5 0 1 0 1 0 1 1 0 0"
+        "sort 256 0 0 5 0 0 0 5000 1" "sort 256 1 3 5 6 1 13 5000 1" "sort 256 1 2 5 6 1 0 4097 0"
+        "sort 256 3 0 5 6 1 3 5000 0" "sort 256 0 0 5 0 0 4 0 1" "build 256 0 0 0 0 5000 1"
+        "probe 256 0 1 5 6 0 0 5000 5000 1" "probe 256 0 1 5 6 1 0 5000 5000 0" "probe 256 0 0 5 6 2 0 5000 5000 0"
+        "probe 256 0 0 5 6 3 0 4999 5000 0" "probe 256 0 0 5 6 0 0 5000 9 1" "build 256 0 1 0 1 5000 0"
+        "probe 256 0 0 5 6 0 1 5000 5000 0" "build 256 1 0 1 0 64 1" "probe 256 1 0 5 6 1 1 0 5000 1"
+        "build 256 1 0 0 0 0 0" "agg 256 0 5 0 0 5000 5000 1 1 0 0 6" "agg 256 1 5 1 0 5000 5000 1 3 2 2 6 5 3 7 1 3 4"
+        "agg 256 0 5 0 0 0 5000 0 2 3 2 6 4 3 7" "up 256 0 1 900 3600 0 0 1" "up 256 1 6 900 7200 0 0 2"
+        "up 256 2 6 900 7200 1 116 3" "up 256 3 6 900 7200 0 0 4" "query 256 1 0 1 2 3 4 900 1 1" "down 256 4 8 -1"
+        "sync 256" "vram 256"))
+;; Rejected relational requests: bad columns, types, dictionaries, capacities, stale tables and kernel errors.
+(def- rel-rejects () -> (list str)
+  (list "filter 256 0 9 0 5000 5000 0 1 0 1 0 1 1 0 0" "filter 256 2 4 0 5000 5000 0 1 0 1 0 1 1 0 0"
+        "filter 256 3 4 0 5000 5000 0 1 0 1 0 1 1 0 0" "filter 256 0 4 0 5000 5000 0 0"
+        "filter 256 0 4 0 5000 5000 0 1 0 10 0 1 1 0 0" "filter 256 0 0 0 5000 5000 0 1 0 1 0 1 1 0 0"
+        "filter 256 0 4 0 5001 5000 0 1 0 1 0 1 1 0 0" "up 256 7 2 100 400 0 0 1" "dict 256 7 9 0 50"
+        "filter 256 0 4 0 100 5000 0 1 7 1 0 1 1 0 0" "filter 256 0 4 0 100 5000 0 1 7 3 9 1 1 0 0"
+        "filter 256 0 4 0 100 5000 0 1 7 1 9 50 1 0 0" "filter 256 0 4 0 100 5000 0 1 7 1 9 49 1 0 0" "dict 256 7 9 1 50"
+        "filter 256 0 4 0 100 5000 0 1 7 7 9 1 50 0 0" "filter 256 0 4 0 100 5000 0 1 7 7 9 1 49 0 0" "dict 256 0 9 1 50"
+        "dict 256 7 9 2 50" "dict 256 7 9 1 0" "dict 256 9 0 0 0" "sort 256 7 0 5 0 0 0 100 0" "dict 256 7 9 0 50"
+        "sort 256 7 0 5 0 0 0 100 0" "sort 256 0 0 0 0 0 0 5000 0" "sort 256 0 2 5 5 1 0 5000 0"
+        "sort 256 0 2 5 6 2 0 5000 0" "sort 256 0 0 5 0 0 3 100 0" "sort 256 3 0 5 0 0 2 100 0"
+        "sort 256 5 0 6 0 0 0 5000 0" "up 256 6 10 100 100 0 0 4" "sort 256 6 0 5 0 0 0 100 0"
+        "filter 256 0 5 0 100 5000 0 1 6 1 0 1 1 0 0" "build 256 2 0 0 0 9 0" "build 256 1 0 0 0 65 0"
+        "build 256 0 6 0 0 9 0" "build 256 0 0 2 0 9 0" "probe 256 1 0 4 5 0 0 10 10 0" "build 256 0 0 0 0 50 0"
+        "probe 256 0 0 4 5 0 1 10 5000 0" "probe 256 0 0 4 4 0 0 10 5000 0" "probe 256 0 0 4 5 4 0 10 5000 0"
+        "probe 256 0 2 4 5 0 0 10 5000 0" "clear 256 0" "probe 256 0 1 4 5 0 0 10 5000 0" "fake 9 5 0 7 0"
+        "build 256 0 1 1 0 50 0" "probe 256 0 1 4 5 0 0 10 5000 0" "fake 9 6 6 0 0" "agg 256 1 5 0 0 5000 2 1 1 2 2 6"
+        "fake 9 6 8 0 0" "agg 256 1 5 0 0 5000 9 0 1 2 2 6" "fake 9 6 0 0 0" "agg 256 1 5 0 1 5000 9 0 1 2 2 6"
+        "agg 256 1 5 2 0 5000 9 0 1 2 2 6" "agg 256 1 5 0 0 5000 9 0 2 2 2 6 3 2 6" "agg 256 1 5 0 0 5000 9 0 1 2 5 6"
+        "agg 256 1 5 0 0 100 9 0 1 2 7 6" "agg 256 1 5 0 0 5000 9 0 1 6 2 6" "agg 256 1 1 0 0 5000 9 0 1 2 2 6"
+        "agg 256 1 5 0 0 5000 9 0 9 2 2 6" "query 256 2 0 1 2 3 4 90 1 0" "query 256 1 0 1 2 3 4 90 0 0"
+        "query 256 1 1 3 3 2 4 90 1 0" "up 256 0 1 5001 20004 0 0 1" "up 256 0 0 5 5 0 0 1" "up 256 0 1 5 19 0 0 1"
+        "up 256 0 1 33 132 1 7 1" "down 256 0 9 9" "down 256 1 9 9" "down 256 1 40000 -1" "down 256 1 40000 4" "del 257"
+        "sync 257" "del 256" "del 256" "sync 256" "live"))
+
+;; Staging lease: a chunked upload with a bitmap, integer access, and each way to misuse a token.
+(def- lease-script () -> (list str)
+  (append (rel-setup 8 (list 8 108 166912 4))
+          (list "acq 256" "acq 256" "wr 256 2 0 8 1" "wr 256 1 0 512 1" "wr 256 1 513 8 1" "wr 256 1 500 20 2"
+                "rd 256 1 0 520" "rd 256 1 513 8" "wr 256 1 65530 8 1" "begin 256 1 4 100 6 2" "begin 256 1 9 100 6 1"
+                "begin 256 1 4 5001 6 1" "begin 256 1 4 100 0 1" "begin 256 1 4 100 6 1" "begin 256 1 5 100 6 1"
+                "commit 256 1 4 0 64 0" "commit 256 1 4 0 65 0" "commit 256 1 4 0 1 0" "commit 256 1 4 64 65 0"
+                "fin 256 1 4" "filter 256 0 4 0 9 9 0 1 0 1 0 1 1 0 0" "up 256 4 6 1 8 0 0 1" "clear 256 4"
+                "dict 256 4 0 0 0" "wr 256 1 0 288 3" "commit 256 1 4 64 36 0" "fin 256 1 4" "commit 256 1 4 0 33 1"
+                "commit 256 1 4 0 64 1" "commit 256 1 4 64 36 1" "commit 256 1 4 64 36 2" "fin 256 1 5" "fin 256 1 9"
+                "commit 256 1 9 0 1 0" "fin 256 1 4" "fin 256 1 4" "wr 256 1 0 8 1" "abort 256 1" "down 256 4 800 16"
+                "acq 256" "begin 256 2 4 40 1 0" "wr 256 2 0 160 4" "commit 256 2 4 0 40 1" "commit 256 2 4 0 40 0"
+                "abort 256 2" "down 256 4 800 16" "abort 256 2" "acqa 256" "acqa 256" "wri 256 3 0 -7"
+                "wri 256 3 4 2147483647" "wri 256 3 4 2147483648" "wri 256 3 9 1" "rdi 256 3 0" "rdi 256 3 4" "rdi 256 3 8"
+                "rdi 256 4 0" "begina 256 3 4 2 1 0" "commita 256 3 4 0 2 0" "fina 256 3 4" "aborta 256 3" "down 256 4 8 -1"
+                "acqa 256" "begina 256 4 5 0 1 1" "fina 256 4 5" "down 256 5 0 0" "acq 256" "del 256" "wr 256 5 0 8 1"
+                "acq 256" "live" "newa 0 8 256 8" "newa -1 8 256 8" "newa 0 0 256 8" "newa 0 8 256 3" "acqa 512" "dela 512"
+                "dela 512" "live")))
+
+;; Vector engine of dtype dt for n base vectors and nq queries of 128 dimensions with the FP32 copies, an index of 5
+;; lists and a graph of rank 32 with levels upper levels.
+(def- vec-setup ((dt i64) (n i64) (nq i64) (levels i64) (arch (list int))) -> (list str)
+  (let* ((eb (p/dw-elem-bytes dt)) (scaled (or (fx= dt 9) (fx= dt 11))) (row (fx* 128 eb)))
+    (list (ln "dev" arch)
+          (ln "new" (list 0 2 256 8 1 16 4 0 n 128 dt nq 10 16 5 8 32 4 60 200 100 64 4 1 1 64 0 0 0 0 0 65536 0))
+          "fake 0 0 0 0 0" (ln "vup" (list 256 0 n 128 128 dt (fx* n row) 1 3 (if scaled n 0) 0))
+          (ln "vup" (list 256 1 nq 128 128 dt (fx* nq row) 1 4 (if scaled 1 0) 0))
+          (ln "vup32" (list 256 0 n 128 128 (fx* n 512) 1 5)) (ln "vup32" (list 256 1 nq 128 128 (fx* nq 512) 1 6))
+          "ivfload 256 5 8 1 1 1 128 7 0" (ln "graphload" (list 256 n 32 levels 5 0)))))
+;; Vector operators over n base vectors and nq queries, accepted and rejected.
+(def- vec-ops ((dt i64) (n i64) (nq i64)) -> (list str)
+  (let* ((eb (p/dw-elem-bytes dt)) (sc (if (or (fx= dt 9) (fx= dt 11)) 1 0))
+         (g (lambda ((k i64) (rr i64) (steps i64)) -> str
+              (ln "graphsearch" (list 256 n nq 128 k 16 64 4 steps 1 1 rr 1 18446744073709551613 1)))))
+    (append (list (ln "exact" (list 256 n nq 128 10 10 0 0 0 1)) (ln "exact" (list 256 n 1 128 10 16 2 1 1 1))
+                  (ln "exact" (list 256 0 nq 128 10 10 1 0 0 0)) (ln "exact" (list 256 (fx- n 1) 2 128 3 9 1 0 1 0))
+                  (ln "ivfsearch" (list 256 n nq 128 10 16 3 1 1 0 0 1))
+                  (ln "ivfsearch" (list 256 n 2 128 4 16 5 1 1 1 0 0)) (g 10 0 50) (g 7 1 0) "vres 256 65536 65536"
+                  "vres 256 1 65536" (ln "exact" (list 256 n nq 128 11 11 0 0 0 0))
+                  (ln "exact" (list 256 n nq 128 10 17 0 0 1 0)) (ln "exact" (list 256 (fx+ n 1) nq 128 10 10 0 0 0 0))
+                  (ln "exact" (list 256 n nq 127 10 10 0 0 0 0)) (ln "exact" (list 256 n nq 128 10 10 3 0 0 0))
+                  (ln "ivfsearch" (list 256 n nq 128 10 16 6 1 1 0 0 0))
+                  (ln "ivfsearch" (list 256 n nq 128 10 16 3 0 1 0 0 0))
+                  (ln "ivfsearch" (list 256 n nq 128 10 16 3 1 1 0 1 0))
+                  (ln "ivfsearch" (list 256 n nq 128 10 9 3 1 1 0 0 0))
+                  (ln "graphsearch" (list 256 n nq 128 10 10 10 4 0 1 1 1 0 0 0))
+                  (ln "graphsearch" (list 256 n nq 128 10 16 9 4 0 1 1 0 0 0 0))
+                  (ln "graphsearch" (list 256 n nq 128 10 16 65 4 0 1 1 0 0 0 0))
+                  (ln "graphsearch" (list 256 n nq 128 10 16 64 5 0 1 1 0 0 0 0))
+                  (ln "graphsearch" (list 256 n nq 128 3 5 4 4 0 1 1 1 0 0 0)) "ivfbuild 256 4 8 1" "ivfbuild 256 4 7 1"
+                  "ivfbuild 256 4 8 2" "ginv 256" (g 10 0 0))
+            (append (graph-lines n 0 11 4)
+                    (append (graph-lines n 0 4 0)
+                            (append (ivf-lines 0 7)
+                                    (list (ln "ivfsearch" (list 256 n nq 128 10 16 3 1 1 0 0 0)) "fake 0 0 0 0 1"
+                                          "ivfload 256 5 8 1 1 1 128 7 0"
+                                          (ln "ivfsearch" (list 256 n nq 128 10 16 3 1 1 0 0 0)) "fake 0 0 0 0 0"
+                                          "ivfload 256 2 4 2 0 0 128 9 0" "ivfload 256 2 4 2 1 0 128 9 0"
+                                          "ivfload 256 6 4 0 1 0 128 9 0"
+                                          (ln "vup" (list 256 1 nq 100 103 dt (fx* (fx* nq 103) eb) 1 4 sc 0))
+                                          (ln "exact" (list 256 n nq 100 10 10 0 0 0 0))
+                                          (ln "vup" (list 256 0 n 100 103 dt (fx* (fx* n 103) eb) 1 4 sc 0))
+                                          (ln "exact" (list 256 n nq 100 10 10 0 0 0 0))
+                                          (ln "exact" (list 256 n nq 100 10 10 0 0 1 0))
+                                          (ln "vup32" (list 256 0 n 100 101 (fx* n 404) 1 5))
+                                          (ln "vup32" (list 256 1 nq 100 101 (fx* nq 404) 1 5))
+                                          (ln "exact" (list 256 n nq 100 10 10 0 0 1 0))
+                                          (ln "ivfsearch" (list 256 n nq 100 10 16 1 2 1 0 0 0)) (g 10 0 0)
+                                          (ln "vup32" (list 256 1 nq 100 101 (fx* nq 404) 0 5))
+                                          (ln "vup"
+                                              (list 256 1 (fx+ nq 1) 128 128 dt (fx* (fx+ nq 1) (fx* 128 eb)) 1 4 sc 0))
+                                          (ln "vup" (list 256 1 nq 128 127 dt 99999 1 4 sc 0))
+                                          (ln "vup" (list 256 1 2 128 128 dt (fx- (fx* 256 eb) 1) 1 4 sc 0))
+                                          (ln "vup" (list 256 1 2 128 128 dt (fx* 256 eb) 0 4 sc 0))
+                                          (ln "vup" (list 256 1 2 128 128 dt (fx* 256 eb) 1 4 1 1))
+                                          (ln "vup" (list 256 1 3 128 128 dt (fx* 384 eb) 1 4 2 0))
+                                          (ln "vup" (list 256 1 0 128 128 dt 0 1 4 0 0))
+                                          (ln "vup" (list 256 0 0 128 128 dt 0 1 4 0 0)) "vram 256" "del 256" "live")))))))
+;; Graph loads with the defects brk to top-1.
+(def- graph-lines ((n i64) (brk i64) (top i64) (levels i64)) -> (list str)
+  (if (fx>= brk top) nil (cons (ln "graphload" (list 256 n 32 levels 9 brk)) (graph-lines n (fx+ brk 1) top levels))))
+;; Index loads with the defects brk to top-1.
+(def- ivf-lines ((brk i64) (top i64)) -> (list str)
+  (if (fx>= brk top) nil (cons (ln "ivfload" (list 256 5 8 1 1 1 128 7 brk)) (ivf-lines (fx+ brk 1) top))))
+
+;; For each operator line, a fresh engine whose driver fails at call k (once, then from there on) of that operator, a
+;; second try on the poisoned engine and the release. h is the handle of the next engine.
+(def- op-fail-script ((setup (list str)) (ops (list str)) (k i64) (h i64)) -> (list str)
+  (cond ((null ops) nil)
+        ((fx> k 40) (op-fail-script setup (cdr ops) 0 h))
+        (t
+         (let* ((at-h (lambda ((x str)) -> str (s/replace-all x " 256 " (cat " " (str h) " ")))) (op (at-h (car ops))))
+           (append (map-str at-h setup)
+                   (append (list (ln "fail" (list k (fxand k 1))) op "fail -1 0" op (ln "vram" (list h)) (ln "del" (list h))
+                                 "live")
+                           (op-fail-script setup ops (fx+ k 5) (fx+ h 256))))))))
+;; Applies f to each string.
+(def- map-str ((f (fn (str) str)) (xs (list str))) -> (list str)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-str f (cdr xs)))))
+
+;; Every operation on handle h, which is stale or names a poisoned engine. tok is the lease token.
+(def- all-ops ((h i64) (tok i64)) -> (list str)
+  (let ((at-h (lambda ((x str)) -> str (s/replace-all x "H" (str h))))
+        (at-t (lambda ((x str)) -> str (s/replace-all x "T" (str tok)))))
+    (map-str at-t
+             (map-str at-h
+                      (list "up H 0 1 9 36 0 0 1" "down H 0 99999 -1" "dict H 0 0 0 0" "clear H 0"
+                            "filter H 0 4 0 9 9 0 1 0 1 0 1 1 0 0" "sort H 0 0 5 0 0 0 9 0" "build H 0 0 0 0 9 0"
+                            "probe H 0 1 5 6 0 0 9 9 0" "agg H 0 5 0 0 9 9 0 1 0 0 6" "query H 1 0 1 2 3 4 9 1 0"
+                            "vup H 0 9 128 128 9 1152 1 3 9 0" "vup H 1 2 128 128 9 256 1 3 1 0"
+                            "vup32 H 0 300 128 128 153600 1 5" "vup32 H 1 5 128 128 2560 1 6" "vres H 9999 9999"
+                            "exact H 300 5 128 10 10 0 0 0 0" "ivfload H 5 8 1 1 1 128 7 0" "ivfbuild H 4 8 1"
+                            "ivfsearch H 300 5 128 10 16 3 1 1 0 0 0" "graphload H 300 32 2 5 0"
+                            "graphsearch H 300 5 128 7 16 64 4 9 1 1 1 1 5 0" "ginv H" "sync H" "vram H" "acq H"
+                            "begin H T 4 9 1 0" "wr H T 0 8 1" "rd H T 0 8" "commit H T 4 0 2 0" "fin H T 4" "acqa H"
+                            "begina H T 4 9 1 0" "wri H T 0 5" "rdi H T 0" "commita H T 4 0 2 0" "fina H T 4" "abort H T"
+                            "aborta H T")))))
+;; Stale handles, then a relational and a vector engine that a failed synchronization poisoned while a lease was open.
+(def- dead-script () -> (list str)
+  (let ((poison (lambda ((h str)) -> (list str) (list (cat "acq " h) (cat "sync " h) "fail 1 0" (cat "sync " h)))))
+    (append (rel-setup 4 (list 8 108 166912 4))
+            (append (all-ops 0 1)
+                    (append (all-ops 512 1)
+                            (append (funcall poison "256")
+                                    (append (all-ops 256 1)
+                                            (append (list "sync 100" "sync 320" "del 256" "live")
+                                                    (append (map-str (lambda ((x str)) -> str
+                                                                       (s/replace-all x " 256 " " 512 "))
+                                                                     (vec-setup 9 300 5 2 (list 8 108 166912 4)))
+                                                            (append (funcall poison "512")
+                                                                    (append (all-ops 512 2)
+                                                                            (list "del 512" "live"))))))))))))
+;; Creation, use and failed creations with the regions in separate blocks, then devices that the kernels do not support.
+(def- split-script () -> (list str)
+  (append (list "env 1" (tiny) "up 256 0 3 9 72 0 0 1" "sort 256 0 0 1 0 0 0 9 1" "vram 256" "del 256" "live"
+                "new 0 1 9 4 0 1 4 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" "dlast" "live")
+          (append (create-fail-script 11 24 0)
+                  (append (create-fail-script 11 24 1)
+                          (list "env 0" "dev 8 108 166911 4" (tiny) "dev 9 108 232447 4" (tiny) "dev 7 108 232448 4" (tiny)
+                                "dev 9 1 232448 4" (tiny) "dlast"
+                                "new 2 1 9 4 0 1 4 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+                                "new 1 1 9 4 0 1 4 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" "live")))))
+
+;; FP32 searches with more than 64 splits: only small L2 searches of 128 dimensions may use them.
+(def- fast-script () -> (list str)
+  (list "dev 8 108 166912 4" "new 0 1 9 8 0 1 4 0 66000 128 5 17 17 17 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 65536 0"
+        "vup 256 0 66000 128 128 5 33792000 1 3 0 0" "vup 256 1 17 128 128 5 8704 1 4 0 0"
+        "exact 256 66000 16 128 16 16 0 0 0 1" "exact 256 66000 16 128 10 16 0 0 1 0" "exact 256 66000 17 128 16 16 0 0 0 0"
+        "exact 256 66000 16 128 17 17 0 0 0 0" "exact 256 66000 1 128 1 1 1 0 0 0" "exact 256 65536 1 128 1 1 0 0 0 0"
+        "del 256" "live"))
+;; Failures of driver call k, once or lasting, in the steps of a staged upload of 40 rows with a bitmap. i numbers the
+;; engines and the tokens.
+(def- lease-fail-script ((k i64) (i i64)) -> (list str)
+  (if (fx> k 11)
+    nil
+    (append (lease-fail-lines k i 0)
+            (append (lease-fail-lines k (fx+ i 1) 1)
+                    (append (lease-fail-lines k (fx+ i 2) 2) (lease-fail-script (fx+ k 1) (fx+ i 3)))))))
+;; One staged upload whose step at (0 data, 1 bitmap, 2 finalize) meets a failure.
+(def- lease-fail-lines ((k i64) (i i64) (at i64)) -> (list str)
+  (let* ((h (str (fx* 256 i))) (ht (cat h " " (str i)))
+         (hit (lambda ((n i64) (x str)) -> (list str)
+                (if (fx= n at) (list (ln "fail" (list k (fxand (fxshr i 1) 1))) x "fail -1 0") (list x)))))
+    (append (list "new 0 1 100 8 0 1 4 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0" (cat "acq " h)
+                  (cat "begin " ht " 0 40 1 1") (cat "wr " ht " 0 160 3"))
+            (append (hit 0 (cat "commit " ht " 0 0 40 0"))
+                    (append (hit 1 (cat "commit " ht " 0 0 40 1"))
+                            (append (hit 2 (cat "fin " ht " 0"))
+                                    (list (cat "down " h " 0 160 8") (cat "rd " ht " 0 4") (cat "abort " ht) (cat "del " h)
+                                          "live")))))))
+
+;; A number near v: one more, one less, doubled, or 0 and 1 unless keep asks for a positive one.
+(def- near ((v int) (x i64) (keep bool)) -> int
+  (case (fxmod (fxshr x 9) 5) (0 (+ v 1)) (1 (if (> v 1) (- v 1) 1)) (2 (* v 2)) (3 (if keep v 0)) (else 1)))
+;; Line with one of its numbers replaced by a near one. The handle, 64-bit numbers and (keep) index shapes stay usable.
+(def- perturb ((line str) (x i64)) -> str
+  (let* ((ts (s/split-ws line)) (n (len ts)) (keep (or (equal (car ts) "graphload") (equal (car ts) "ivfload"))))
+    (if (fx< n 3)
+      line
+      (let* ((i (fx+ 2 (fxmod (fxshr x 5) (fx- n 2)))) (v (string-to-number (nth i ts))))
+        (if (> v 1000000000) line (string-join (swap ts i (str (near v (lcg x) keep))) " "))))))
+;; List with element i replaced.
+(def- swap ((xs (list str)) (i i64) (v str)) -> (list str)
+  (cond ((null xs) nil) ((fx= i 0) (cons v (cdr xs))) (t (cons (car xs) (swap (cdr xs) (fx- i 1) v)))))
+;; n lines drawn from the pool: two of three with one changed number. Every 97th step the engine fails once and is replaced.
+(def- near-script ((setup (list str)) (pool (list str)) (x i64) (n i64) (h i64)) -> (list str)
+  (if (fx<= n 0)
+    nil
+    (let* ((y (lcg x)) (z (lcg y)) (at-h (lambda ((x str)) -> str (s/replace-all x " 256 " (cat " " (str h) " "))))
+           (l0 (at-h (nth (fxmod (fxshr y 7) (len pool)) pool)))
+           (l (if (fx= (fxmod (fxshr z 6) 3) 0) l0 (perturb l0 (lcg z)))))
+      (if (fx= (fxmod n 97) 0)
+        (append (list (ln "fail" (list (fxmod (fxshr z 4) 9) 0)) l l0 "fail -1 0" (ln "del" (list h)) "live")
+                (append (map-str (lambda ((x str)) -> str (s/replace-all x " 256 " (cat " " (str (fx+ h 256)) " "))) setup)
+                        (near-script setup pool z (fx- n 1) (fx+ h 256))))
+        (cons l (near-script setup pool z (fx- n 1) h))))))
+;; Downloads that show the dtype and the row count of operator results.
+(def- downs () -> (list str)
+  (list "down 256 4 40000 -1" "down 256 5 40000 628" "down 256 6 40000 628" "down 256 7 40000 628" "dict 256 7 9 1 50"
+        "up 256 7 2 100 400 0 0 1" "clear 256 5"))
+
+;; Lines of a named script; nil for an unknown name.
+(def- script-of ((name str)) -> (list str)
+  (let ((a80 (list 8 108 166912 4)) (a90 (list 9 132 232448 0)))
+    (cond ((equal name "plan") (plan-script 20261228 1500))
+          ((equal name "create-fail") (append (create-fail-script 0 730 0) (create-fail-script 0 730 1)))
+          ((equal name "rel-4") (append (rel-setup 4 a80) (append (rel-ops) (rel-rejects))))
+          ((equal name "rel-8") (append (rel-setup 8 a90) (append (rel-ops) (rel-rejects))))
+          ((equal name "lease") (lease-script))
+          ((equal name "vec-f32") (append (vec-setup 5 3000 16 3 a80) (vec-ops 5 3000 16)))
+          ((equal name "vec-f16") (append (vec-setup 7 300 600 0 a90) (vec-ops 7 300 600)))
+          ((equal name "vec-bf16") (append (vec-setup 8 300 5 1 a80) (vec-ops 8 300 5)))
+          ((equal name "vec-i8") (append (vec-setup 9 300 5 4 a80) (vec-ops 9 300 5)))
+          ((equal name "vec-fp8") (append (vec-setup 11 300 5 2 a90) (vec-ops 11 300 5)))
+          ((equal name "op-fail-rel") (op-fail-script (rel-setup 4 a80) (rel-ops) 0 256))
+          ((equal name "op-fail-vec")
+           (op-fail-script (vec-setup 9 300 5 2 a80)
+                           (list "exact 256 300 5 128 10 16 0 0 1 1" "ivfsearch 256 300 5 128 10 16 3 1 1 1 0 1"
+                                 "graphsearch 256 300 5 128 7 16 64 4 9 1 1 1 1 5 1" "vres 256 99 99"
+                                 "ivfload 256 5 8 1 1 1 128 7 0" "graphload 256 300 32 2 5 0"
+                                 "vup 256 0 300 128 128 9 38400 1 3 300 0" "vup32 256 1 5 128 128 2560 1 6")
+                           0 256))
+          ((equal name "dead") (dead-script))
+          ((equal name "split") (split-script))
+          ((equal name "op-fail-lease") (cons "dev 8 108 166912 4" (lease-fail-script 0 1)))
+          ((equal name "vec-fast") (fast-script))
+          ((equal name "near-rel")
+           (let ((setup (append (rel-setup 4 a80) (list "fake 1 1 0 0 0"))))
+             (append setup (near-script setup (append (downs) (append (cdr (cdr setup)) (rel-ops))) 11 3000 256))))
+          ((equal name "near-vec")
+           (let ((setup (append (vec-setup 9 40 5 2 a80) (list "fake 1 1 0 0 0"))))
+             (append setup (near-script setup (append (cdr (cdr setup)) (near-vec-ops)) 12 3000 256))))
+          (t nil))))
+;; Accepted vector requests on 40 base vectors.
+(def- near-vec-ops () -> (list str)
+  (list "exact 256 40 5 128 10 16 0 0 1 1" "exact 256 40 5 128 10 10 1 1 0 0" "ivfsearch 256 40 5 128 10 16 3 1 1 1 0 1"
+        "ivfsearch 256 40 5 128 10 16 3 1 1 0 0 0" "graphsearch 256 40 5 128 7 16 64 4 9 1 1 1 1 5 1"
+        "graphsearch 256 40 5 128 10 16 64 4 9 1 1 0 1 5 1" "vres 256 50 50" "ivfbuild 256 4 8 1" "ginv 256"))
+;; Line count and content hash of the transcript of each named script (see the file header for their origin).
+(def- golden-digests () -> (list (pair str (pair i64 i64)))
+  (list (cons "plan" (cons 3000 3038788514)) (cons "create-fail" (cons 602393 1743457288))
+        (cons "split" (cons 3909 3035528118)) (cons "rel-4" (cons 1928 3133207404)) (cons "rel-8" (cons 1970 3836680464))
+        (cons "near-rel" (cons 56026 454322429)) (cons "lease" (cons 2022 664145658)) (cons "dead" (cons 2111 3580047309))
+        (cons "vec-f32" (cons 1391 1459081764)) (cons "vec-f16" (cons 1355 2229852860))
+        (cons "vec-bf16" (cons 1356 4080420427)) (cons "vec-i8" (cons 1368 210008953))
+        (cons "vec-fp8" (cons 1356 3901918076)) (cons "near-vec" (cons 41925 3590772975))
+        (cons "op-fail-rel" (cons 281342 3766502116)) (cons "op-fail-vec" (cons 62954 3330315231))
+        (cons "op-fail-lease" (cons 27690 2727810001)) (cons "vec-fast" (cons 859 3065825077))))
+;; Line count and content hash of a transcript.
+(def- digest ((xs (list str)) (n i64) (h i64)) -> (pair i64 i64)
+  (if (null xs)
+    (cons n h)
+    (digest (cdr xs) (fx+ n 1) (fxand (fxxor (fx* (hash-str (car xs) 0 h) 16777619) 10) 4294967295))))
+;; Plays each named script and compares its transcript with the golden one.
+(def- test-goldens ((gs (list (pair str (pair i64 i64))))) -> i64 !io
+  (if (null gs)
+    0
+    (let ((name (car (car gs))))
+      (progn (same (cat "transcript of " name) (digest (reverse (sess-out (play (sess-new) (script-of name)))) 0 2166136261)
+                   (cdr (car gs)))
+             (print (cat "  transcript " name ": " (str (car (cdr (car gs)))) " lines"))
+             (test-goldens (cdr gs))))))
+
+;; ---- direct checks ----
+
+;; Session after the script lines, which must all succeed.
+(def- good ((z Sess) (lns (list str))) -> Sess
+  (if (null lns) z (let ((y (step z (car lns)))) (progn (same (car lns) (g/dwrt-rc (sess-rt y)) 0) (good y (cdr lns))))))
+;; Driver state of a session.
+(def- mock-of ((z Sess)) -> Mock (g/dwrt-world (sess-rt z)))
+;; The kernel table must match the PTX of both architectures: same entries, same parameter kinds.
+(def- test-kernels ((arch str)) -> bool
+  (let* ((ms (vec (module-entries 0 arch) (module-entries 1 arch) (module-entries 2 arch)))
+         (names (ptx/dw-all-kernel-names)) (ks (kinds-of names 0 ms)))
+    (and (same "kernel count" (len names) (p/dw-kernel-count))
+         (same (cat "PTX entries " arch) (fx+ (map-len (at ms 0)) (fx+ (map-len (at ms 1)) (map-len (at ms 2))))
+               (p/dw-kernel-count))
+         (test-sigs names ks 0))))
+;; Compares the kinds of kernels k on.
+(def- test-sigs ((names (list str)) (ks (list str)) (k i64)) -> bool
+  (or (null names) (and (same (car names) (car ks) (p/dw-kernel-sig k)) (test-sigs (cdr names) (cdr ks) (fx+ k 1)))))
+;; A launch list that does not fit its kernel is refused.
+(def- test-kernel-args () -> bool
+  (and (chk "argument count" (null (p/dw-kernel-args 3 (list 1 2))))
+       (chk "argument count" (null (p/dw-kernel-args 3 (list 1 2 3 4))))
+       (chk "32-bit range" (null (p/dw-kernel-args 13 (list 1 2 4294967296))))
+       (chk "sign" (null (p/dw-kernel-args 13 (list 1 -2 3))))
+       (same "tags" (p/dw-kernel-args 30 (list 1 2 3 4)) (list (p/A64 1) (p/A64 2) (p/A64 3) (p/AF 4) (p/A32 0)))))
+;; Preset sizes of the arena certificates, alignment, and plan equality.
+(def- test-plan () -> bool
+  (let* ((a (p/dw-compute-plan (p/dw-cfg-preset-rel))) (b (p/dw-compute-plan (p/dw-cfg-preset-hybrid))) (x (cdr a))
+         (y (cdr b)))
+    (if (or (null x) (null y))
+      (chk "presets must plan" nil)
+      (and (same "relational slab" (p/dwplan-total x) 278654976) (same "hybrid slab" (p/dwplan-total y) 260806912)
+           (same "hybrid R2" (p/dwplan-sz-r2 y) 119410432) (same "hybrid search work" (p/dwplan-search y) 135398400)
+           (same "alignment"
+                 (list (mod (p/dwplan-off-r1 y) 256) (mod (p/dwplan-off-r2 y) 256) (mod (p/dwplan-off-r3 y) 256)
+                       (mod (p/dwplan-off-r4 y) 256) (mod (p/dwplan-total y) 256))
+                 (list 0 0 0 0 0))
+           (chk "equal plans" (g/dw-arena-plan-equal x x)) (chk "different plans" (not (g/dw-arena-plan-equal x y)))
+           (chk "missing plan" (not (g/dw-arena-plan-equal x nil)))
+           (same "budget at the slab size" (car (p/dw-compute-plan (p/dwcfg-with-budget (p/dw-cfg-preset-rel) 278654976)))
+                 0)
+           (same "budget below the slab size"
+                 (car (p/dw-compute-plan (p/dwcfg-with-budget (p/dw-cfg-preset-rel) 278654975))) 3)
+           (same "negative field" (p/dw-validate-cfg (p/dwcfg-with-rows (p/dw-cfg-preset-rel) -1)) 1)))))
+;; Host guards that no operator calls yet, and the value ranges behind the others.
+(def- test-guards () -> bool
+  (and (same "span" (p/dw-dense-span -5 4 10) 10) (same "span over cap" (p/dw-dense-span -5 5 10) -1)
+       (same "reversed span" (p/dw-dense-span 5 4 10) -1)
+       (same "extreme span" (p/dw-dense-span -9223372036854775808 9223372036854775807 100) -1)
+       (same "span of u64" (p/dw-dense-span 18446744073709551610 18446744073709551615 9) 6)
+       (same "tail mask" (p/dw-mask-tail (u32-vec (list 4294967295 4294967295)) 33) (u32-vec (list 4294967295 1)))
+       (same "whole words" (p/dw-mask-tail (u32-vec (list 4294967295)) 32) (u32-vec (list 4294967295)))
+       (chk "scale limits"
+            (and (p/dw-scale-bits-ok (f64->f32-bits 1.0e-12)) (p/dw-scale-bits-ok (f64->f32-bits 1.0e12))
+                 (not (p/dw-scale-bits-ok (fx- (f64->f32-bits 1.0e-12) 1)))
+                 (not (p/dw-scale-bits-ok (fx+ (f64->f32-bits 1.0e12) 1))) (not (p/dw-scale-bits-ok 0))
+                 (not (p/dw-scale-bits-ok 2143289344)) (not (p/dw-scale-bits-ok (f64->f32-bits -1.0)))))
+       (same "error codes"
+             (list (p/DW_OK) (p/DW_ERR_INVALID_ARG) (p/DW_ERR_PLAN_INVALID) (p/DW_ERR_VRAM_BUDGET) (p/DW_ERR_BOUNDS)
+                   (p/DW_ERR_UNSUPPORTED) (p/DW_ERR_OUT_CAPACITY) (p/DW_ERR_DUPLICATE_KEY) (p/DW_ERR_OVERFLOW)
+                   (p/DW_ERR_BUSY) (p/DW_ERR_POISONED) (p/DW_ERR_CUDA))
+             (list 0 1 2 3 4 5 6 7 8 9 10 11))
+       (same "error names" (list (p/dw-err-name 0) (p/dw-err-name 11) (p/dw-err-name 12) (p/dw-err-name -1))
+             (list "DW_OK" "DW_ERR_CUDA" "DW_ERR_UNKNOWN" "DW_ERR_UNKNOWN"))))
+;; A bad element is found at every position of 3 rows of 5 elements, 7 apart, and ignored in the padding. bits is the
+;; element, eb its width.
+(def- test-elems ((dt i64) (bits i64) (eb i64) (i i64)) -> bool
+  (if (fx>= i 21)
+    t
+    (let* ((v0 (gen (fx* 21 eb) 1 1 dt))
+           (v (case eb
+                (4 (u8-vec-set-u32 v0 (fx* i 4) bits))
+                (2 (u8-vec-set-u16 v0 (fx* i 2) bits))
+                (else (put v0 i bits))))
+           (ok (if (fx= eb 4) (p/dw-f32-finite v 3 5 7) (p/dw-elems-ok v 3 5 7 dt))))
+      (progn (same (cat "element " (str i) " of dtype " (str dt)) ok (fx>= (fxmod i 7) 5))
+             (test-elems dt bits eb (fx+ i 1))))))
+;; A column survives the round trip, with its bitmap masked behind the last row, and a staged upload stores the same
+;; bytes as a direct one.
+(def- test-roundtrip () -> bool
+  (let* ((data (gen 400 7 0 0)) (bits (u8-vec-make 16 255))
+         (r0 (g/dw-gpu-create (g/dw-gpu-rt (mock-new)) (p/dw-cfg-rel 0 3 1000 8 16 8 10 (list 10)))) (h (outi r0))
+         (r1 (g/dw-gpu-col-upload r0 h 0 data bits 100 1)) (r2 (g/dw-gpu-col-download r1 h 0 400 16)) (d (g/dwrt-out r2))
+         (r3 (g/dw-gpu-acquire-lease r2 h)) (tok (outi r3)) (r4 (g/dw-gpu-begin-col r3 h tok 1 100 1 1))
+         (r5 (chunks r4 h tok data 0))
+         (r6 (g/dw-gpu-commit-chunk (g/dw-gpu-stage-write r5 h tok 0 bits 16) h tok 1 0 100 1))
+         (r7 (g/dw-gpu-col-download (g/dw-gpu-finalize-col r6 h tok 1) h 1 400 16)))
+    (and (same "column values" (o/dwcoldata-data d) data)
+         (same "column bitmap" (o/dwcoldata-valid d) (u32-vec (list 4294967295 4294967295 4294967295 15)))
+         (same "staged column" (g/dwrt-out r7) d))))
+;; Stages 100 I32 rows in chunks of 40 from row i on.
+(def- chunks ((r (g/DwRt Mock)) (h int) (tok int) (data u8-vec) (i i64)) -> (g/DwRt Mock)
+  (if (fx>= i 100)
+    r
+    (let ((n (p/dw-min 40 (fx- 100 i))))
+      (chunks (g/dw-gpu-commit-chunk (g/dw-gpu-stage-write r h tok 0 (vec-sub data (fx* i 4) (fx* (fx+ i n) 4)) (fx* n 4)) h
+                                     tok 1 i n 0)
+              h tok data (fx+ i n)))))
+;; Handles: a slot is reused under a new handle, the old one stays invalid, and the 65th engine does not fit.
+(def- test-handles () -> bool
+  (let* ((cfg (p/dw-cfg-rel 0 1 1 4 1 4 0 nil)) (r1 (fill-slots (g/dw-gpu-rt (mock-new)) cfg 64)) (last (outi r1))
+         (r2 (g/dw-gpu-create r1 cfg)) (r3 (g/dw-gpu-destroy r1 last)) (r4 (g/dw-gpu-create r3 cfg))
+         (r5 (g/dw-gpu-sync r4 last)))
+    (and (same "last handle" last (+ (* 64 256) 63)) (same "65th engine" (g/dwrt-rc r2) 6)
+         (same "reused slot" (outi r4) (+ (* 65 256) 63)) (same "stale handle" (g/dwrt-rc r5) 1)
+         (same "handle 0" (g/dwrt-rc (g/dw-gpu-sync r4 0)) 1)
+         (same "negative handle" (g/dwrt-rc (g/dw-gpu-sync r4 -193)) 1))))
+;; Creates n engines.
+(def- fill-slots ((r (g/DwRt Mock)) (cfg p/DwCfg) (n i64)) -> (g/DwRt Mock)
+  (if (fx<= n 0)
+    r
+    (let ((x (g/dw-gpu-create r cfg))) (progn (same "create" (g/dwrt-rc x) 0) (fill-slots x cfg (fx- n 1))))))
+;; Operators allocate nothing after creation, and the gate sees the nine allocations of a second creation: slab, buffers
+;; and modules.
+(def- test-gate-window () -> bool
+  (let* ((arm (lambda ((z Sess)) -> Sess
+                (make-sess (g/dw-gpu-gate (sess-rt z) (p/dw-gate-arm (g/dwrt-gate (sess-rt z)) t)) nil)))
+         (seen (lambda ((z Sess)) -> i64 (p/dwgate-cuda (g/dwrt-gate (sess-rt z)))))
+         (a (play (arm (good (sess-new) (rel-setup 4 (list 8 108 166912 4))))
+                  (append (rel-ops) (list "acq 256" "wr 256 1 0 64 1" "abort 256 1"))))
+         (b (play (arm (good (sess-new) (vec-setup 9 300 5 2 (list 8 108 166912 4))))
+                  (list "exact 256 300 5 128 10 16 0 0 1 1" "ivfsearch 256 300 5 128 10 16 3 1 1 1 0 1"
+                        "graphsearch 256 300 5 128 7 16 64 4 9 1 1 1 1 5 1" "vres 256 99 99"))))
+    (and (same "relational allocations" (funcall seen a) 0) (same "vector allocations" (funcall seen b) 0)
+         (same "creation allocations" (funcall seen (step b (tiny))) 9))))
+;; Accounting of the allocation gate itself.
+(def- test-gate () -> bool
+  (let* ((g0 (p/dw-gate-host (p/dw-gate-cuda (p/dw-gate-new)) 7 8)) (g1 (many-hosts (p/dw-gate-arm g0 t) 0 10))
+         (g2 (p/dw-gate-host (p/dw-gate-arm g1 nil) 1 1)) (g3 (p/dw-gate-arm g2 t)) (r (take-bufs (p/dw-gate-new) 5))
+         (q (p/dw-gate-ready (p/dw-gate-new))) (w (p/dw-gate-window q t 0 0 0))
+         (e (->> w (rec 49 1) (rec 49 2) (rec 48 1) (hit 1 243 0) (hit 1 598 0) (hit 1 294 0) (hit 1 549 0) (hit 1 19 0)
+                 (hit 1 20 0) (hit 1 243 1) (hit 2 243 0) (hit 1 244 0)))
+         (x (p/dw-gate-window e nil 1 0 3)))
+    (and (same "disarmed gate" (list (p/dwgate-host g0) (p/dwgate-cuda g0)) (list 0 0))
+         (same "armed gate" (p/dwgate-host g1) 10) (same "first caller" (p/dw-gate-caller g1 0) (cons 0 100))
+         (same "eighth caller" (p/dw-gate-caller g1 7) (cons 7 107)) (chk "ninth caller" (null (p/dw-gate-caller g1 8)))
+         (same "closed gate" (p/dwgate-host g2) 10)
+         (same "reopened gate" (list (p/dwgate-host g3) (len (p/dwgate-callers g3))) (list 0 0))
+         (same "buffers" (list (p/dwgate-errs r) (car (p/dw-gate-buf-take (p/dw-gate-buf-done r 2 12)))) (list 1 2))
+         (same "bad walk" (p/dwgate-errs (p/dw-gate-buf-done r 2 0)) 2)
+         (chk "no profiler" (not (p/dwgate-on (p/dw-gate-window (p/dw-gate-new) t 0 0 0))))
+         (same "profiler counts" (list (p/dwgate-recs e) (p/dwgate-cbs e)) (list 1 6))
+         (same "flush errors"
+               (list (p/dwgate-errs x) (p/dwgate-errs (p/dw-gate-rc q 0 5 9)) (p/dwgate-errs (p/dw-gate-window x t 0 0 0)))
+               (list 4 1 0))
+         (chk "closed window" (not (p/dwgate-on x))))))
+;; The mock behind a driver with real effects, as a runtime driver has them: the engine and the PTX emitters must link
+;; into one such program.
+(struct Clocked (m Mock) (calls i64) (last int))
+;; Driver operations with the effect !io.
+(impl (o/DwDriver Clocked !io)
+  ;; Forwards one operation and reads the clock.
+  (def dw-exec ((x Clocked) (cmd o/DwCmd)) -> (pair o/DwRep Clocked) !io
+    (let ((r (o/dw-exec (clocked-m x) cmd)))
+      (cons (car r) (make-clocked (cdr r) (fx+ (clocked-calls x) 1) (sys-time-ns))))))
+;; Creates and destroys an engine through the effectful driver.
+(def- test-effects () -> bool !io
+  (let* ((r (g/dw-gpu-create (g/dw-gpu-rt (make-clocked (mock-new) 0 0)) (p/dw-cfg-rel 0 2 100 4 1 4 9 (list 9))))
+         (d (g/dw-gpu-destroy r (g/dwrt-out r))) (x (g/dwrt-world d)))
+    (and (same "effectful driver" (list (g/dwrt-rc r) (g/dwrt-rc d) (map-keys (mock-live (clocked-m x)))) (list 0 0 nil))
+         (chk "clock" (and (fx> (clocked-calls x) 500) (> (clocked-last x) 0))))))
+;; Gate after an activity record.
+(def- rec ((kind i64) (op i64) (g p/DwGate)) -> p/DwGate (p/dw-gate-record g kind op))
+;; Gate after a driver callback.
+(def- hit ((domain i64) (id i64) (site i64) (g p/DwGate)) -> p/DwGate (p/dw-gate-callback g domain id site))
+;; Counts host allocations i to n-1.
+(def- many-hosts ((g p/DwGate) (i i64) (n i64)) -> p/DwGate
+  (if (fx>= i n) g (many-hosts (p/dw-gate-host g i (fx+ 100 i)) (fx+ i 1) n)))
+;; Takes n activity buffers.
+(def- take-bufs ((g p/DwGate) (n i64)) -> p/DwGate (if (fx<= n 0) g (take-bufs (cdr (p/dw-gate-buf-take g)) (fx- n 1))))
+;; Fails call k and later ones of a creation, one at a time: a creation that reports an error leaves no object behind.
+;; Returns the number of calls of a creation. Four failures are harmless: the occupancy query of each warm-up round and
+;; the last memory query.
+(def- test-create-leaks ((k i64) (survived i64)) -> i64
+  (let* ((z (play (sess-new) (list (ln "fail" (list k 0)) (tiny)))) (m (mock-of z)) (rc (g/dwrt-rc (sess-rt z))))
+    (cond ((fx>= (mock-fail m) 0) (progn (same "harmless failures" survived 4) k))
+          ((fx= rc 0) (test-create-leaks (fx+ k 1) (fx+ survived 1)))
+          (t
+           (progn (same (cat "objects left after failed call " (str k)) (map-keys (mock-live m)) nil)
+                  (test-create-leaks (fx+ k 1) survived))))))
+
+;; ---- hardening checks ----
+
+;; Handles, addresses and streams above 2^63 must reach the driver unchanged: with a bias on every one of them the
+;; transcripts are those of the unbiased driver.
+(def- test-high ((names (list str))) -> bool
+  (or (null names)
+      (let* ((m (mock-with-bias (mock-new) 11529215046068469760))
+             (z (play (make-sess (g/dw-gpu-rt m) nil) (script-of (car names)))))
+        (progn (same (cat "transcript with high addresses of " (car names)) (digest (reverse (sess-out z)) 0 2166136261)
+                     (golden-of (golden-digests) (car names)))
+               (test-high (cdr names))))))
+;; Golden digest of a script.
+(def- golden-of ((gs (list (pair str (pair i64 i64)))) (name str)) -> (pair i64 i64)
+  (cond ((null gs) (error (cat "no golden digest of " name)))
+        ((equal (car (car gs)) name) (cdr (car gs)))
+        (t (golden-of (cdr gs) name))))
+
+;; Session whose driver replaces the value of reply k by v.
+(def- with-junk ((z Sess) (k i64) (v any)) -> Sess
+  (with-mock z (mock-with-junk-v (mock-with-junk (mock-of z) k) v)))
+;; A created object without a usable handle fails the creation like a driver error, although the driver reported
+;; success, and leaves nothing behind. k counts the replies of a creation; the slab (n device blocks) and the five pinned
+;; buffers report VRAM_BUDGET. Returns the number of replies.
+(def- test-junk-create ((split i64) (n i64) (k i64)) -> i64
+  (let* ((v (case (fxmod k 4) (0 0) (1 nil) (2 -7) (else 18446744073709551616)))
+         (z (play (with-junk (sess-new) k v) (list (ln "env" (list split)) (tiny)))) (rc (g/dwrt-rc (sess-rt z))))
+    (if (fx= rc 0)
+      k
+      (progn (same (cat "status without object " (str k)) rc (if (and (fx>= k 1) (fx<= k (fx+ n 5))) 3 11))
+             (same (cat "objects left without object " (str k)) (map-keys (mock-live (mock-of z))) nil)
+             (test-junk-create split n (fx+ k 1))))))
+;; Results of a wrong type or length poison the engine and never reach the caller.
+(def- test-junk-reads ((vs (list any))) -> bool
+  (or (null vs)
+      (let* ((z (good (sess-new) (rel-setup 4 (list 8 108 166912 4))))
+             (y (step (with-junk z 0 (car vs)) "down 256 1 40000 628"))
+             (x (step (with-junk z 1 (car vs)) "down 256 1 40000 628"))
+             (w (step (with-junk (play z (list "acq 256" "wr 256 1 0 8 1")) 0 (car vs)) "rd 256 1 0 8"))
+             (f (step (with-junk z 0 (car vs)) "filter 256 0 4 0 5000 5000 0 1 0 1 0 1 1 0 0")))
+        (and (dead-with y "column values") (dead-with x "column bitmap") (dead-with w "staged bytes")
+             ;; 0 is a valid count.
+             (or (equal (car vs) 0) (dead-with f "count word"))
+             (test-junk-reads (cdr vs))))))
+;; Fails unless the last call reported DW_ERR_CUDA without a value and poisoned engine 256.
+(def- dead-with ((z Sess) (msg str)) -> bool
+  (let ((e (g/dw-gpu-engine (sess-rt z) 256)))
+    (and (same (cat msg " status") (g/dwrt-rc (sess-rt z)) 11) (chk (cat msg " value") (null (g/dwrt-out (sess-rt z))))
+         (chk (cat msg " poison") (and (not (null e)) (o/dweng-poisoned e))))))
+;; Counts that a kernel reports beyond the rows it was given would address memory behind the columns.
+(def- test-counts () -> bool
+  (let* ((z (good (sess-new) (rel-setup 4 (list 8 108 166912 4))))
+         (at-count (lambda ((n i64) (g i64) (op str)) -> Sess (step (step z (ln "fake" (list n g 0 0 0))) op)))
+         (lookback "filter 256 0 4 4 5000 5000 1 1 0 1 0 5 0 0 0") (sort "sort 256 1 0 5 0 0 0 4000 1")
+         (agg "agg 256 0 5 0 0 5000 5000 0 1 0 0 6"))
+    (and (same "full lookback" (g/dwrt-rc (sess-rt (funcall at-count 5000 5 lookback))) 0)
+         (dead-with (funcall at-count 5001 5 lookback) "lookback count")
+         (same "full sort" (g/dwrt-rc (sess-rt (funcall at-count 4000 5 sort))) 0)
+         (dead-with (funcall at-count 4001 5 sort) "key count")
+         (same "full groups" (g/dwrt-rc (sess-rt (funcall at-count 77 5000 agg))) 0)
+         (dead-with (funcall at-count 77 5001 agg) "group count"))))
+
+;; Session after line op whose driver call `back` before the last one fails. That call must be one whose log line starts
+;; with want when nothing fails, and op must then end with status rc.
+(def- late-fail ((z Sess) (op str) (rc i64) (back i64) (want str)) -> Sess
+  (let* ((y (step z op)) (calls (fx- (fx- (len (sess-out y)) (len (sess-out z))) 2)) (hit (nth (fx+ back 1) (sess-out y))))
+    (progn (same (cat "healthy " op) (g/dwrt-rc (sess-rt y)) rc)
+           (same (cat "call to fail in " op) (sub hit 0 (len want)) want)
+           (step (with-mock z (mock-with-fail (mock-of z) (fx- (fx- calls 1) back))) op))))
+;; Fails unless the last call poisoned engine 256 and left neither a value nor metrics, and the next one is refused
+;; without a driver call.
+(def- spent ((z Sess) (msg str)) -> bool
+  (and (dead-with z msg) (chk (cat msg " metrics") (null (g/dwrt-met (sess-rt z))))
+       (same (cat msg " afterwards") (g/dwrt-rc (sess-rt (step z "sync 256"))) 10)))
+;; Number of driver calls since session z whose log line starts with head. A failed call has the line "!" only.
+(def- calls-since ((z Sess) (y Sess) (head str)) -> i64
+  (heads (sess-out y) (fx- (len (sess-out y)) (len (sess-out z))) head))
+;; Number of the first n lines that start with head.
+(def- heads ((xs (list str)) (n i64) (head str)) -> i64
+  (cond ((or (null xs) (fx<= n 0)) 0)
+        ((fx= (string-find (car xs) head 0) 0) (fx+ 1 (heads (cdr xs) (fx- n 1) head)))
+        (t (heads (cdr xs) (fx- n 1) head))))
+;; Session with the failure plan of its driver: lasting failures or single ones, and none due.
+(def- failing ((z Sess) (all bool)) -> Sess (with-mock z (mock-with-fail (mock-with-fail-all (mock-of z) all) -1)))
+;; Successful pushes, successful pops, failed calls and answered context queries between sessions z and y.
+(def- traffic ((z Sess) (y Sess)) -> (list i64)
+  (list (calls-since z y "push ") (calls-since z y "pop") (calls-since z y "!") (calls-since z y "getctx")))
+;; Contexts of the calling thread and of the other one.
+(def- stacks ((z Sess)) -> (list (list int))
+  (list (stack-ctxs (mock-here (mock-of z))) (stack-ctxs (mock-away (mock-of z)))))
+;; Fails unless the release of engine 256 in session y pushes and pops the driver context once for itself, frees everything
+;; and leaves both context stacks as they were.
+(def- freed ((y Sess) (msg str)) -> bool
+  (let ((d (step y "del 256")))
+    (and (same (cat msg ": status of the release") (g/dwrt-rc (sess-rt d)) 0)
+         (same (cat msg ": pushes, pops, failures and queries of the release") (traffic y d) (list 1 1 0 0))
+         (same (cat msg ": objects after the release") (map-keys (mock-live (mock-of d))) nil)
+         (same (cat msg ": stacks after the release") (stacks d) (stacks y)))))
+;; The same on the thread that made the failed pop and on another one, whose stack holds the context of its own caller.
+(def- freed-anywhere ((y Sess) (msg str)) -> bool
+  (let ((b (with-mock y (other-thread (mock-of y)))))
+    (and (freed y msg) (same (cat msg ": other thread") (car (stacks b)) (list 202))
+         (freed b (cat msg " on another thread")))))
+;; A way in which the pop fails: whether later calls fail too, whether the failed pop removes the context, how the context
+;; query answers (see Mock), then the traffic of an operator and the stack of the calling thread after it.
+(struct Way (name str) (all bool) (gone bool) (ask i64) (calls (list i64)) (here (list int)))
+;; The context is still current: one more pop, which works (A) or fails (A2). The failed pop removed the context: the
+;; caller's own is current and must stay (B). The query fails, whether the context is still there (C) or not (C2): no
+;; second pop, because it could take the caller's context.
+(def- ways () -> (list Way)
+  (list (make-way "A, context kept" nil nil 0 (list 1 1 1 1) (list 101))
+        (make-way "A2, context kept twice" t nil 2 (list 1 0 2 1) (list 16385 101))
+        (make-way "B, context removed" nil t 0 (list 1 0 1 1) (list 101))
+        (make-way "C, context unknown" nil nil 1 (list 1 0 2 0) (list 16385 101))
+        (make-way "C2, context removed and unknown" nil t 1 (list 1 0 2 0) (list 101))))
+;; Session whose driver fails pops in way w, or works again when w is nil.
+(def- in-way ((z Sess) (w (? Way))) -> Sess
+  (if (null w)
+    (with-mock z (mock-with-ask (mock-with-gone (mock-of (failing z nil)) nil) 0))
+    (with-mock z (mock-with-ask (mock-with-gone (mock-of (failing z (way-all w))) (way-gone w)) (way-ask w)))))
+;; Session after operator op whose pop, the driver call `back` before its last one, fails in way w.
+(def- pop-fail ((z Sess) (op str) (back i64) (w Way)) -> Sess
+  (let* ((msg (cat op " in case " (way-name w))) (y (late-fail (in-way z w) op 0 back "pop")))
+    (progn (same (cat msg ": pushes, pops, failures and queries") (traffic z y) (way-calls w))
+           (same (cat msg ": stacks") (stacks y) (list (way-here w) (list 202)))
+           y)))
+;; An operator that succeeds until the caller's driver context cannot be restored reports DW_ERR_CUDA and poisons the
+;; engine in every way. A context that stays behind is on the stack of that thread only, and no later release pops it.
+(def- test-pop ((z Sess) (ops (list str)) (ws (list Way))) -> bool
+  (cond ((null ops) t)
+        ((null ws) (test-pop z (cdr ops) (ways)))
+        (t
+         (let* ((w (car ws)) (y (pop-fail z (car ops) 0 w)) (msg (cat (car ops) " in case " (way-name w))))
+           (and (spent y msg) (freed-anywhere (in-way y nil) msg) (test-pop z ops (cdr ws)))))))
+;; A release whose own pop fails reports DW_ERR_CUDA in every way, never 0, although the engine is gone. When all later
+;; calls fail as well (A2), the release of the retained context fails too, right after the pops.
+(def- test-pop-destroy ((z Sess) (msg0 str) (ws (list Way))) -> bool
+  (or (null ws)
+      (let* ((w (car ws)) (msg (cat msg0 " in case " (way-name w)))
+             (y (pop-fail z "del 256" 1 (if (way-all w) (way-with-calls w (list 1 0 3 1)) w))))
+        (and (same (cat msg ": status") (g/dwrt-rc (sess-rt y)) 11)
+             (same (cat msg ": objects") (map-keys (mock-live (mock-of y))) nil)
+             (same (cat msg ": stale handle") (g/dwrt-rc (sess-rt (step y "del 256"))) 1)
+             (same (cat msg ": integer form") (outi (sess-rt (late-fail (in-way z w) "dela 256" 0 1 "pop"))) -11)
+             (test-pop-destroy z msg0 (cdr ws))))))
+;; A creation whose pop fails in way w ends with DW_ERR_CUDA and leaves nothing behind. Its own release pushes and pops the
+;; context once more.
+(def- test-pop-create ((ws (list Way))) -> bool
+  (or (null ws)
+      (let* ((w (car ws)) (z (sess-new)) (y (late-fail (in-way z w) (tiny) 0 0 "pop")) (c (way-calls w))
+             (msg (cat "creation in case " (way-name w))))
+        (and (same msg (list (g/dwrt-rc (sess-rt y)) (outi (sess-rt y))) (list 11 0))
+             (same (cat msg ": pushes, pops, failures and queries") (traffic z y)
+                   (cons (fx+ (nth 0 c) 1) (cons (fx+ (nth 1 c) 1) (cdr (cdr c)))))
+             (same (cat msg ": stacks") (stacks y) (list (way-here w) (list 202)))
+             (same (cat msg ": objects") (map-keys (mock-live (mock-of y))) nil) (test-pop-create (cdr ws))))))
+;; A failure of one of the 12 calls before the pop of a release (streams, pinned buffers, slab and modules) is not reported.
+(def- test-release-rest ((z Sess) (back i64)) -> bool
+  (or (fx> back 13)
+      (and (same (cat "release with failed call " (str back)) (g/dwrt-rc (sess-rt (late-fail z "del 256" 0 back ""))) 0)
+           (test-release-rest z (fx+ back 1)))))
+;; A query that succeeds without a context (0) or without a value (nil) gives no second pop either.
+(def- test-pop-null ((z Sess) (vs (list any))) -> bool
+  (or (null vs)
+      (let ((y (late-fail (with-junk z 0 (car vs)) "sync 256" 0 0 "pop")))
+        (and (spent y "failed pop without a current context")
+             (same "calls without a current context" (traffic z y) (list 1 0 1 0))
+             (same "stacks without a current context" (stacks y) (list (list 16385 101) (list 202)))
+             (test-pop-null z (cdr vs))))))
+;; The same for every operator that uses the driver context, for a result over its capacity, for a creation and for the
+;; release of healthy and of poisoned engines.
+(def- test-pops () -> bool
+  (let* ((rel (good (sess-new) (append (rel-setup 4 (list 8 108 166912 4)) (list "build 256 0 0 0 0 5000 1"))))
+         (vecs (good (sess-new) (vec-setup 9 300 5 2 (list 8 108 166912 4)))) (ws (ways))
+         (lease (good rel (list "acq 256" "begin 256 1 4 40 1 0" "wr 256 1 0 160 4"))))
+    (and (test-pop rel
+                   (list "up 256 5 1 100 400 0 0 1" "down 256 0 20000 -1" "sync 256"
+                         "filter 256 0 4 0 5000 5000 1 1 0 1 0 1 1 0 0"
+                         "filter 256 0 4 4 5000 5000 1 1 0 1 0 1 1 0 0" "sort 256 0 0 5 0 0 0 5000 1"
+                         "build 256 1 0 0 0 64 1" "probe 256 0 0 5 6 0 0 5000 5000 1" "agg 256 0 5 0 0 5000 5000 1 1 0 0 6")
+                   ws)
+         (test-pop (good rel (list "up 256 0 1 900 3600 0 0 1" "up 256 1 6 900 7200 0 0 2" "up 256 2 6 900 7200 0 0 3"))
+                   (list "query 256 1 0 1 2 3 4 900 1 1") ws)
+         (test-pop lease (list "commit 256 1 4 0 40 0") ws)
+         (test-pop (good lease (list "commit 256 1 4 0 40 0")) (list "fin 256 1 4") ws)
+         (test-pop (good vecs (list "exact 256 300 5 128 10 10 0 0 0 0"))
+                   (list "vup 256 1 5 128 128 9 640 1 3 1 0" "vup32 256 1 5 128 128 2560 1 6" "vres 256 99 99"
+                         "exact 256 300 5 128 10 16 0 0 1 1" "ivfload 256 5 8 1 1 1 128 7 0"
+                         "ivfsearch 256 300 5 128 10 16 3 1 1 1 0 1" "graphload 256 300 32 2 5 0"
+                         "graphsearch 256 300 5 128 7 16 64 4 9 1 1 1 1 5 1") ws)
+         (spent (late-fail rel "filter 256 0 4 0 5000 5 1 1 0 1 0 1 1 0 0" 6 0 "pop") "failed pop after a full output")
+         (test-pop-null rel (list 0 nil))
+         ;; When every later call fails too (A2), a creation cannot release anything.
+         (test-pop-create (cons (car ws) (cdr (cdr ws)))) (test-pop-destroy rel "release of a healthy engine" ws)
+         (test-pop-destroy (in-way (pop-fail rel "sync 256" 0 (car ws)) nil) "release of a poisoned engine" ws)
+         (same "release of the retained context" (g/dwrt-rc (sess-rt (late-fail rel "del 256" 0 0 "release "))) 0)
+         (test-release-rest rel 2))))
+;; A kernel error whose word cannot be cleared on the device is DW_ERR_CUDA instead of the kernel's status, and poisons the
+;; engine. Without that failure the engine stays usable.
+(def- test-error-word () -> bool
+  (let* ((rel (good (sess-new) (rel-setup 4 (list 8 108 166912 4)))) (dup (step rel "fake 9 5 0 7 0"))
+         (key "build 256 0 1 1 0 50 0")
+         (full (step rel "fake 9 6 8 0 0"))
+         (ids (step (good (sess-new) (vec-setup 9 300 5 2 (list 8 108 166912 4))) "fake 0 0 0 0 1")))
+    (and (same "engine after a repeated key" (g/dwrt-rc (sess-rt (play dup (list key "sync 256")))) 0)
+         (spent (late-fail dup key 7 1 "set ") "failed reset after a repeated key")
+         (spent (late-fail full "agg 256 1 5 0 0 5000 9 1 1 2 2 6" 8 1 "set ") "failed reset after a full table")
+         (spent (late-fail ids "ivfload 256 5 8 1 1 1 128 7 0" 1 1 "set ") "failed reset after bad ids"))))
+;; Session after operator op whose kernels report the count n and the group count g.
+(def- counted ((z Sess) (n i64) (g i64) (op str)) -> Sess (step (step z (ln "fake" (list n g 0 0 0))) op))
+;; Fails unless the count of operator op is refused before anything else than the context pop follows its download.
+(def- unwritten ((z Sess) (n i64) (op str)) -> bool (stopped (counted z n 0 op) (cat (str n) " rows of " op) op))
+;; Fails unless session y ended operator op like that; msg names the case.
+(def- stopped ((y Sess) (msg str) (op str)) -> bool
+  (and (spent y msg) (same (cat "last call of " op) (nth 1 (sess-out y)) "pop")
+       (same (cat "call before the last of " op) (sub (nth 2 (sess-out y)) 0 5) "sync ")))
+;; Joins of 10 rows with a table without rows, table 0 for repeated keys and table 1 for unique ones. Inner (0) and semi (2)
+;; joins give no row, so even a count of 1 is refused. Outer (1) and anti (3) joins give up to 10 rows.
+(def- test-empty-builds () -> bool
+  (let* ((z (good (sess-new) (append (rel-setup 4 (list 8 108 166912 4))
+                                     (list "build 256 0 0 0 0 0 0" "build 256 1 0 1 0 0 0"))))
+         (op (lambda ((table i64) (mode i64)) -> str (ln "probe" (list 256 table 0 5 6 mode 0 10 5000 1))))
+         (rows (lambda ((n i64) (x str)) -> (list int)
+                 (let ((rt (sess-rt (counted z n 0 x)))) (list (g/dwrt-rc rt) (outi rt)))))
+         (none (lambda ((x str)) -> bool
+                 (and (same (cat "no rows of " x) (funcall rows 10 x) (list 0 0))
+                      (stopped (step (with-junk z 0 1) x) (cat "1 row of " x) x))))
+         (some (lambda ((x str)) -> bool
+                 (and (same (cat "up to 10 rows of " x) (list (funcall rows 0 x) (funcall rows 1 x) (funcall rows 10 x))
+                            (list (list 0 0) (list 0 1) (list 0 10)))
+                      (unwritten z 11 x)))))
+    (and (funcall none (funcall op 0 0)) (funcall none (funcall op 0 2)) (funcall none (funcall op 1 0))
+         (funcall none (funcall op 1 2)) (funcall some (funcall op 0 1)) (funcall some (funcall op 0 3))
+         (funcall some (funcall op 1 1)) (funcall some (funcall op 1 3)))))
+;; Counts are checked against the rows of the request, not against the 5000 rows of the engine: 10 rows never give 11. A
+;; join with repeated build keys can give one row for each pair.
+(def- test-small-counts () -> bool
+  (let* ((z (good (sess-new) (append (rel-setup 4 (list 8 108 166912 4)) (list "build 256 0 0 0 0 3 0"
+                                                                                 "build 256 1 0 1 0 3 0"))))
+         (rows (lambda ((n i64) (g i64) (op str)) -> (list int)
+                 (let ((rt (sess-rt (counted z n g op)))) (list (g/dwrt-rc rt) (outi rt)))))
+         (lookback "filter 256 0 4 4 10 5000 1 1 0 1 0 5 0 0 0") (scatter "filter 256 0 4 0 10 5000 1 1 0 1 0 5 0 0 0")
+         (short "filter 256 0 4 0 10 5 1 1 0 1 0 5 0 0 0") (agg "agg 256 0 5 0 0 10 5000 1 1 0 0 6")
+         (inner "probe 256 0 0 5 6 0 0 10 5000 1") (outer "probe 256 0 0 5 6 1 0 10 5000 1")
+         (semi "probe 256 0 0 5 6 2 0 10 5000 1") (anti "probe 256 0 0 5 6 3 0 10 5000 1")
+         (unique "probe 256 1 0 5 6 0 0 10 5000 1"))
+    (and (same "10 of 10 rows"
+               (list (funcall rows 10 0 lookback) (funcall rows 10 0 scatter) (funcall rows 10 0 short)
+                     (funcall rows 0 10 agg)
+                     (funcall rows 10 0 semi) (funcall rows 10 0 anti) (funcall rows 10 0 unique) (funcall rows 30 0 inner)
+                     (funcall rows 30 0 outer))
+               (list (list 0 10) (list 0 10) (list 6 10) (list 0 10) (list 0 10) (list 0 10) (list 0 10) (list 0 30)
+                     (list 0 30)))
+         (spent (counted z 11 0 lookback) "11 of 10 rows with a lookback")
+         (spent (counted z 0 11 agg) "11 groups of 10 rows")
+         (unwritten z 11 scatter) (unwritten z 11 short) (unwritten z 11 semi) (unwritten z 11 anti) (unwritten z 11 unique)
+         (unwritten z 31 inner) (unwritten z 31 outer))))
+;; Without random bits there is no engine: a creation whose Entropy call fails (1) or yields nothing (2) ends with
+;; DW_ERR_CUDA, asks for no memory and leaves nothing behind.
+(def- test-entropy ((dry i64)) -> bool
+  (let* ((z0 (sess-new)) (z (step (with-mock z0 (mock-with-dry (mock-of z0) dry)) (tiny))) (rt (sess-rt z)))
+    (and (same "creation without a seed" (list (g/dwrt-rc rt) (outi rt)) (list 11 0))
+         (chk "engine without a seed" (null (g/dw-gpu-engine rt 256)))
+         (chk "memory without a seed" (and (not (member "meminfo" (sess-out z))) (= (mock-used (mock-of z)) 0)))
+         (same "objects without a seed" (map-keys (mock-live (mock-of z))) nil))))
+;; A block that does not end inside the address space is refused by the allocation itself, for the slab (reply 1 of a
+;; creation) and for a pinned buffer (reply 2). A block that ends at 2^64 is fine.
+(def- test-wrap () -> bool
+  (let* ((z (good (sess-new) (list (tiny)))) (m (pushed (mock-of z) 16385)) (e (g/dw-gpu-engine (sess-rt z) 256))
+         (try (lambda ((e o/DwEng) (cmd o/DwCmd) (v int)) -> i64
+                (o/dwcx-st (o/run cmd (o/dw-cx (mock-with-junk-v (mock-with-junk m 0) v) e (p/dw-gate-new))))))
+         (new (lambda ((k i64)) -> (list str) (sess-out (step (with-junk (sess-new) k 18446744073709551615) (tiny)))))
+         (slab (funcall new 1)) (pinned (funcall new 2)))
+    (if (null e)
+      (chk "engine" nil)
+      (and (same "blocks at the end of the address space"
+                 (list (funcall try e (o/CuMemAlloc 4096) 18446744073709547520)
+                       (funcall try e (o/CuMemAlloc 4096) 18446744073709547521)
+                       (funcall try e (o/CuHostAlloc 4096) 18446744073709547520)
+                       (funcall try e (o/CuHostAlloc 4096) 18446744073709547521))
+                 (list 0 -1 0 -1))
+           (same "creation with a wrapping slab" (car slab) "= 3 0")
+           (chk "no buffer after a wrapping slab" (not (has-line slab "halloc ")))
+           (same "creation with a wrapping buffer" (car pinned) "= 3 0")
+           (chk "no stream after a wrapping buffer" (not (has-line pinned "snew")))))))
+;; True when a line starts with head.
+(def- has-line ((xs (list str)) (head str)) -> bool
+  (and xs (or (fx= (string-find (car xs) head 0) 0) (has-line (cdr xs) head))))
+
+;; Fails unless a call ended with status rc, without a driver call and without poisoning its engine 256.
+(def- quiet ((msg str) (rt (g/DwRt Mock)) (rc i64)) -> bool
+  (let ((e (g/dw-gpu-engine rt 256)))
+    (and (same msg (g/dwrt-rc rt) rc) (chk (cat msg ": driver call") (null (mock-log (g/dwrt-world rt))))
+         (chk (cat msg ": poison") (and (not (null e)) (not (o/dweng-poisoned e)))))))
+;; Out-of-range numbers of relational and staging requests are INVALID_ARG before the driver sees anything.
+(def- test-refused-rel () -> bool
+  (let* ((z (good (sess-new) (append (rel-setup 4 (list 8 108 166912 4)) (list "acq 256" "begin 256 1 7 40 1 1"))))
+         (rt (sess-rt z))
+         (b (u8-vec-make 400 0))
+         (flt (lambda ((lo int) (hi int) (n int) (cap int)) -> (g/DwRt Mock)
+                (g/dw-gpu-filter rt 256 (p/make-dwfilter (list (p/make-dwpred 0 7 0 lo hi 0.0 0.0)) 0 4 0 n cap) nil))))
+    (and (quiet "literal of 2^64" (funcall flt 18446744073709551616 0 9 9) 1)
+         (quiet "literal below -2^63" (funcall flt 0 -9223372036854775809 9 9) 1)
+         (same "extreme literals" (g/dwrt-rc (funcall flt -9223372036854775808 18446744073709551615 100 100)) 0)
+         (quiet "negative filter rows" (funcall flt 0 0 -1 9) 1) (quiet "negative filter cap" (funcall flt 0 0 9 -1) 1)
+         (quiet "huge filter rows" (funcall flt 0 0 1152921504606846976 9) 1)
+         (quiet "negative sort rows" (g/dw-gpu-sort rt 256 (p/make-dwsort 0 0 5 0 0 0 -1) nil) 1)
+         (quiet "negative build rows" (g/dw-gpu-join-build rt 256 (p/make-dwbuild 0 0 0 0 -1) nil) 1)
+         (quiet "negative group rows"
+                (g/dw-gpu-groupby rt 256 (p/make-dwagg 0 5 (list (p/make-dwaggcol 0 0 6)) 0 0 -1 9) nil) 1)
+         (quiet "negative query cap" (g/dw-gpu-query rt 256 (p/make-dwquery 1 (list 0 3 3 3) (list 5) 9 -1) nil) 1)
+         (quiet "negative upload rows" (g/dw-gpu-col-upload rt 256 5 b nil -1 1) 1)
+         (quiet "upload rows of 2^62" (g/dw-gpu-col-upload rt 256 5 b nil 4611686018427387904 1) 1)
+         (quiet "negative column" (g/dw-gpu-col-upload rt 256 -1 b nil 9 1) 1)
+         (quiet "negative staging offset" (g/dw-gpu-stage-write rt 256 1 -1 b 4) 4)
+         (quiet "staging offset of 2^64" (g/dw-gpu-stage-write rt 256 1 18446744073709551616 b 4) 4)
+         (quiet "negative staging length" (g/dw-gpu-stage-write rt 256 1 0 b -4) 1)
+         (quiet "negative chunk" (g/dw-gpu-commit-chunk rt 256 1 7 0 -32 0) 1)
+         (quiet "negative chunk offset" (g/dw-gpu-commit-chunk rt 256 1 7 -32 32 0) 1))))
+;; Out-of-range numbers of vector requests. A size whose 61-bit product wraps to 0 must not pass as small.
+(def- test-refused-vec () -> bool
+  (let* ((z (good (sess-new) (vec-setup 9 300 5 2 (list 8 108 166912 4)))) (rt (sess-rt z))
+         (exact (lambda ((n i64) (q i64) (dim i64) (r i64)) -> (g/DwRt Mock)
+                  (g/dw-gpu-vec-exact rt 256 (p/make-dwexact n q dim 10 r 0 0 0) nil)))
+         (ivf (lambda ((r i64) (np i64)) -> (g/DwRt Mock)
+                (g/dw-gpu-ivf-search rt 256 (p/make-dwivf 300 5 128 10 r np 1 1 0 0) nil)))
+         (graph (lambda ((r i64) (steps i64) (seed int)) -> (g/DwRt Mock)
+                  (g/dw-gpu-graph-search rt 256 (p/make-dwgraph 300 5 128 10 r 64 4 steps 1 1 0 1 seed) nil)))
+         (big (sess-rt (good (sess-new)
+                             (list "new 0 1 9 8 0 1 4 0 1073741824 4 5 4 4 4 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 65536 0"))))
+         (up (lambda ((n i64) (stride i64)) -> (g/DwRt Mock)
+               (g/dw-gpu-vec-upload-base big 256 (u8-vec-make 64 0) n 1 stride 5 nil)))
+         (up32 (lambda ((n i64) (stride i64)) -> (g/DwRt Mock)
+                 (g/dw-gpu-vec-upload-base-fp32 big 256 (u8-vec-make 64 0) n 1 stride))))
+    (and (same "seed of -2^63" (g/dwrt-rc (funcall graph 10 5 -9223372036854775808)) 0)
+         (quiet "seed of 2^64" (funcall graph 10 5 18446744073709551616) 1)
+         (quiet "seed below -2^63" (funcall graph 10 5 -9223372036854775809) 1)
+         (quiet "negative graph candidates" (funcall graph -1 5 0) 1) (quiet "negative steps" (funcall graph 10 -1 0) 1)
+         (quiet "negative exact rows" (funcall exact -1 5 128 10) 1)
+         (quiet "negative exact queries" (funcall exact 300 -5 128 10) 1)
+         (quiet "negative exact dimensions" (funcall exact 300 5 -128 10) 1)
+         (quiet "negative exact candidates" (funcall exact 300 5 128 -1) 1)
+         (quiet "negative index candidates" (funcall ivf -16 3) 1) (quiet "negative probes" (funcall ivf 16 -3) 1)
+         (quiet "2^63 source bytes" (funcall up 1073741824 2147483648) 1)
+         (quiet "2^61 source bytes" (funcall up 536870912 1073741824) 1) (quiet "negative vectors" (funcall up -1 1) 1)
+         (quiet "negative stride" (funcall up 4 -4) 1) (quiet "negative FP32 vectors" (funcall up32 -1 1) 1)
+         (same "source sizes"
+               (list (p/dw-rows-fit 64 4 4 4) (p/dw-rows-fit 63 4 4 4) (p/dw-rows-fit 0 1073741824 2147483648 4)
+                     (p/dw-rows-fit 0 2147483646 4294967295 8) (p/dw-rows-fit 64 -1 4 4) (p/dw-rows-fit 64 4 -4 4))
+               (list t nil nil nil nil nil)))))
+;; The integer forms check their numbers before the lease and the engine, so a bad number is -1 even when the lease is
+;; busy or the engine is poisoned.
+(def- test-int-forms () -> bool
+  (let* ((z (good (sess-new) (append (rel-setup 4 (list 8 108 166912 4)) (list "acq 256" "begin 256 1 7 40 1 1"))))
+         (busy (sess-rt z)) (d (sess-rt (play z (list "fail 0 0" "sync 256"))))
+         (begin (lambda ((rt (g/DwRt Mock)) (n int) (hv int)) -> int (outi (g/dw-gpu-begin-col-aln rt 256 1 6 n 1 hv))))
+         (commit (lambda ((rt (g/DwRt Mock)) (off int) (n int)) -> int
+                   (outi (g/dw-gpu-commit-chunk-aln rt 256 1 7 off n 0)))))
+    (and (same "begin on a busy lease"
+               (list (funcall begin busy 9 0) (funcall begin busy -1 0) (funcall begin busy 2147483647 0)
+                     (funcall begin busy 9 2))
+               (list -9 -1 -1 -1))
+         (same "begin on a poisoned engine"
+               (list (funcall begin d 9 0) (funcall begin d -1 0) (funcall begin d 2147483647 0)) (list -9 -1 -1))
+         (same "commit on a poisoned engine" (list (funcall commit d 0 9) (funcall commit d -1 9) (funcall commit d 0 -1))
+               (list -10 -1 -1)))))
+
+;; Commands with a zero handle, a bad range or a bad count for each operand. The driver must not see any of them.
+(def- bad-cmds () -> (list o/DwCmd)
+  (let ((v (u8-vec-make 64 0)) (a 17592186044416) (h 35184372088832) (top 18446744073709551612))
+    (list (o/CuCtxPush 0) (o/CuCtxPush -1) (o/CuCtxPush 18446744073709551616) (o/CuMemAlloc 0) (o/CuMemAlloc -1)
+          (o/CuMemFree 0) (o/CuHostAlloc 0) (o/CuHostFree 0) (o/CuMemset 0 0 8 1) (o/CuMemset a 0 8 0) (o/CuMemset a 0 0 1)
+          (o/CuMemset a 0 -8 1) (o/CuMemset a 256 8 1) (o/CuMemset top 0 8 1) (o/CuHtoD 0 h 8 1) (o/CuHtoD a 0 8 1)
+          (o/CuHtoD a h 8 0) (o/CuHtoD a h 0 1) (o/CuHtoD a top 8 1) (o/CuDtoH 0 a 8 1) (o/CuDtoH h 0 8 1)
+          (o/CuDtoH h a 8 0) (o/CuDtoH h a -8 1) (o/CuHtoDVec 0 v 8 1) (o/CuHtoDVec a v 65 1) (o/CuHtoDVec a v 8 0)
+          (o/CuHtoD2D 0 16 v 16 16 4 1) (o/CuHtoD2D a 8 v 16 16 4 1) (o/CuHtoD2D a 16 v 8 16 4 1)
+          (o/CuHtoD2D a 16 v 16 16 5 1) (o/CuHtoD2D a 16 v 16 0 4 1) (o/CuHtoD2D a 16 v 16 16 0 1)
+          (o/CuHtoD2D a 16 v 16 16 4 0) (o/CuDtoHVec 0 8 1) (o/CuDtoHVec a 8 0) (o/CuDtoHVec a 0 1) (o/CuStreamDel 0)
+          (o/CuStreamSync 0) (o/CuStreamWait 0 1) (o/CuStreamWait 1 0) (o/CuEventDel 0) (o/CuEventRec 0 1)
+          (o/CuEventRec 1 0) (o/CuEventMs 0 1) (o/CuEventMs 1 0) (o/CuModLoad "") (o/CuModUnload 0) (o/CuModFn 0 "x")
+          (o/CuModFn 1 "") (o/CuLaunch 0 1 1 256 0 1 nil) (o/CuLaunch 32768 0 1 256 0 1 nil)
+          (o/CuLaunch 32768 1 0 256 0 1 nil) (o/CuLaunch 32768 1 65536 256 0 1 nil) (o/CuLaunch 32768 1 1 0 0 1 nil)
+          (o/CuLaunch 32768 1 1 1025 0 1 nil) (o/CuLaunch 32768 1 1 256 -1 1 nil) (o/CuLaunch 32768 1 1 256 0 0 nil)
+          (o/CuOccupancy 0 256 0) (o/PinFill 0 0 8) (o/PinFill h -1 8) (o/PinSplat 0 1 1) (o/PinSplat h 4294967296 1)
+          (o/PinSplat h 1 0) (o/PinArgs 0 nil) (o/PinStore 0 v 0 8) (o/PinStore h v 60 8) (o/PinStore h v -1 8)
+          (o/PinLoad 0 8) (o/PinWord 0 4) (o/PinWord h 2))))
+;; Every bad command ends with status -1 before a driver that allows no call at all.
+(def- test-central ((cs (list o/DwCmd)) (i i64)) -> bool
+  (or (null cs)
+      (let* ((z (good (sess-new) (list (tiny)))) (e (g/dw-gpu-engine (sess-rt z) 256)))
+        (or (null e) (central-each cs i (mock-with-gate (mock-of z) 1) e)))))
+;; Runs the commands from i on.
+(def- central-each ((cs (list o/DwCmd)) (i i64) (m Mock) (e o/DwEng)) -> bool
+  (or (null cs)
+      (let ((c (o/run (car cs) (o/dw-cx m e (p/dw-gate-new)))))
+        (progn (same (cat "refused command " (str i)) (o/dwcx-st c) -1) (central-each (cdr cs) (fx+ i 1) m e)))))
+
+;; Each command that makes an object fails with status -1 when the driver reports success with value v.
+(def- test-junk-run ((v any)) -> bool
+  (let* ((z (good (sess-new) (list (tiny)))) (m (mock-with-junk-v (mock-with-junk (pushed (mock-of z) 16385) 0) v))
+         (e (g/dw-gpu-engine (sess-rt z) 256)))
+    (or (null e)
+        (junk-each (list (o/CuMemAlloc 8) (o/CuHostAlloc 8) (o/CuStreamNew) (o/CuEventNew nil)
+                         (o/CuModLoad (ptx/dw-mod1-ptx-str "sm_80")) (o/CuModFn 28673 (at (mock-names m) 0)))
+                   m e))))
+;; Runs each command on the same state.
+(def- junk-each ((cs (list o/DwCmd)) (m Mock) (e o/DwEng)) -> bool
+  (or (null cs)
+      (progn (same "status of an object without a handle" (o/dwcx-st (o/run (car cs) (o/dw-cx m e (p/dw-gate-new)))) -1)
+             (junk-each (cdr cs) m e))))
+;; Codes of two U32 columns join only under one dictionary, and a hash table is stale once an operator overwrote its build
+;; column.
+(def- test-join-tables () -> bool
+  (let* ((z (good (sess-new)
+                  (append (rel-setup 4 (list 8 108 166912 4))
+                          (list "up 256 4 2 100 400 0 0 1" "up 256 7 2 100 400 0 0 2" "dict 256 4 9 1 50" "dict 256 7 8 1 50"
+                                "build 256 0 4 0 0 100 0"))))
+         (probe "probe 256 0 7 5 6 0 0 100 5000 0"))
+    (and (quiet "join under two dictionaries" (sess-rt (step (with-mock z (mock-with-log (mock-of z) nil)) probe)) 1)
+         (same "join under one dictionary" (g/dwrt-rc (sess-rt (play z (list "dict 256 7 9 1 50" probe)))) 0)
+         (same "join after the build column was overwritten"
+               (g/dwrt-rc (sess-rt (play z (list "dict 256 7 9 1 50" "sort 256 7 0 4 0 0 0 100 0" probe)))) 1))))
+;; What a destroyed engine leaves behind when driver call k of the release fails: the context push, the three stream
+;; synchronizations, then for a doubtful engine the context synchronization. Pinned buffers stay allocated as long as a copy
+;; may still use them, and without a context only events, streams and the context itself can be released.
+(def- test-doubt () -> bool
+  (let ((left (lambda ((lns (list str)) (k i64)) -> (list i64)
+                (let* ((z (play (good (sess-new) (list (tiny))) (append lns (list (ln "fail" (list k 0)) "del 256"))))
+                       (m (mock-of z)))
+                  (list (g/dwrt-rc (sess-rt z)) (blks-of (mock-blks m) t) (blks-of (mock-blks m) nil)
+                        (map-len (mock-live m))))))
+        (poison (list "fail 0 0" "sync 256" "fail -1 0")))
+    (and (same "healthy engine" (funcall left nil -1) (list 0 0 0 0))
+         (same "failed push" (funcall left nil 0) (list 0 1 5 9))
+         (same "failed stream" (funcall left nil 2) (list 0 0 0 0))
+         (same "poisoned engine" (funcall left poison -1) (list 0 0 0 0))
+         (same "poisoned engine with a stuck context" (funcall left poison 4) (list 0 0 5 5)))))
+;; Number of live allocations of a space.
+(def- blks-of ((bs (list Blk)) (dev bool)) -> i64
+  (if (null bs) 0 (fx+ (if (eq (blk-dev (car bs)) dev) 1 0) (blks-of (cdr bs) dev))))
+
+;; Fails unless the mock ends command c on state m with an error that contains want.
+(def- strict ((m Mock) (want str) (c o/DwCmd)) -> bool !try
+  (let ((r (xa-try (lambda () -> any (exec m c)))))
+    (progn (chk (cat "the mock must refuse: " want) (eq (at r 0) 'err))
+           (chk (cat "error with \"" want "\", got: " (str (at r 1))) (fx>= (string-find (str (at r 1)) want 0) 0)))))
+;; The mock itself refuses what an engine must never do. The state has one engine (slab, streams 1 to 3, events, modules)
+;; and a current context.
+(def- test-strict () -> bool !try
+  (let* ((z (good (sess-new) (list (tiny)))) (m0 (mock-of z)) (m (pushed m0 16385)) (a 17592186044416)
+         (h 35184372088832) (v (u8-vec-make 64 0)) (st 20481) (md 28673)
+         (size (dev-size (mock-blks m) a)) (u (p/A64 a)) (w (p/A32 0))
+         (fill (lambda ((as (list p/DwArg)) (gx i64) (bx i64)) -> o/DwCmd (o/CuLaunch 32785 gx 1 bx 0 20481 as))))
+    (progn (strict m0 "no current driver context" (o/CuMemset a 0 8 st))
+           (strict m "dead object stream0" (o/CuMemset a 0 8 0))
+           (strict m "dead object stream9" (o/CuStreamSync 9))
+           (strict m "dead object event999" (o/CuEventRec 999 st))
+           (strict m "dead object module9" (o/CuModUnload 9))
+           (strict m "range" (o/CuMemset (+ a size) 0 1 st))
+           (strict m "range" (o/CuMemset (+ a (- size 8)) 0 9 st))
+           (strict m "range" (o/CuHtoD a (+ h 4090) 8 st))
+           (strict m "range" (o/CuDtoH h (- a 1) 8 st))
+           (strict m "range" (o/PinFill h 0 4097))
+           (strict m "source length" (o/CuHtoDVec a v 65 st))
+           (strict m "source length" (o/CuHtoD2D a 16 v 17 16 4 st))
+           (strict m "row pitch" (o/CuHtoD2D a 8 v 16 16 2 st))
+           (strict m "unknown module" (o/CuModLoad "x"))
+           (strict m "unknown kernel" (o/CuModFn md "x"))
+           (strict m "module of" (o/CuModFn (+ md 1) (at (mock-names m) 0)))
+           (strict m "kernel handle" (o/CuLaunch 1 1 1 256 0 st nil))
+           (strict m "parameter count" (funcall fill (list u u (p/A64 1) (p/A32 4)) 1 256))
+           (strict m "parameter 3" (funcall fill (list u u (p/A64 1) u w) 1 256))
+           (strict m "grid of" (funcall fill (list u u (p/A64 1) (p/A32 4) w) 1 128))
+           (strict m "grid of" (funcall fill (list u u (p/A64 1) (p/A32 4) w) 0 256))
+           (strict m "device address" (funcall fill (list u (p/A64 (+ a size)) (p/A64 1) (p/A32 4) w) 1 256))
+           (strict (mock-with-gate m 1) "poisoned engine" (o/CuCtxPop))
+           (strict (mock-with-gate m 2) "after a failure" (o/CuMemset a 0 8 st))
+           (strict (mock-with-broke m t) "after a failure" (o/CuEventRec 24577 st))
+           t)))
+
+;; Prints lines in order.
+(def- show ((xs (list str))) -> i64 !io (if (null xs) 0 (progn (print (car xs)) (show (cdr xs)))))
+;; Runs the direct checks.
+(def- test-direct () -> i64 (!io !try)
+  (progn (test-kernels "sm_80")
+         (test-kernels "sm_90a")
+         (test-kernel-args)
+         (test-plan)
+         (test-guards)
+         (test-elems 7 31744 2 0)
+         (test-elems 7 32256 2 0)
+         (test-elems 8 32640 2 0)
+         (test-elems 8 256 2 0)
+         (test-elems 11 127 1 0)
+         (test-elems 11 255 1 0)
+         (test-elems 5 2139095040 4 0)
+         (test-elems 5 4290772992 4 0)
+         (test-roundtrip)
+         (test-handles)
+         (test-gate)
+         (test-gate-window)
+         (test-effects)
+         (test-small-counts)
+         (test-empty-builds)
+         (test-pops)
+         (test-error-word)
+         (test-entropy 1)
+         (test-entropy 2)
+         (test-wrap)
+         (test-high (list "rel-4" "vec-i8" "lease" "dead" "op-fail-lease" "split"))
+         (same "replies of a creation" (list (test-junk-create 0 1 0) (test-junk-create 1 5 0)) (list 156 160))
+         (test-junk-reads (list nil 0 -1 (u8-vec-make 3 0)))
+         (test-counts)
+         (test-refused-rel)
+         (test-refused-vec)
+         (test-int-forms)
+         (test-central (bad-cmds) 0)
+         (test-junk-run 0)
+         (test-junk-run nil)
+         (test-junk-run 18446744073709551616)
+         (test-doubt)
+         (test-join-tables)
+         (test-strict)
+         (let ((n (test-create-leaks 0 0)))
+           (progn (chk "creation makes many driver calls" (fx> n 500))
+                  (print (cat "  no object left after a failure of each of " (str n) " creation calls"))))
+         0))
+;; Runs the tests. "--script <file>" prints the transcript of a script file and "--lines <name>" the lines of a named
+;; script.
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (let* ((args (sys-argv)) (mode (if (fx>= (len args) 3) (at args 1) "")))
+    (cond ((equal mode "--script") (show (reverse (sess-out (play (sess-new) (s/split-lines (read-file (at args 2))))))))
+          ((equal mode "--lines") (show (script-of (at args 2))))
+          (t (progn (test-direct) (test-goldens (golden-digests)) (print "engine_dw_gpu_test: PASS") 0)))))

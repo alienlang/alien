@@ -1,0 +1,566 @@
+;;; ext/ml/rt_aln/engines/engine_dw_gpu_plan.aln -- Pure half of the DW-GPU engine: configuration, arena plan, operator
+;;; specs, payload checks, kernel table and allocation-gate accounting.
+;;;
+;;; Everything here is --caps none. Records are native structs: they carry no ABI version or size words, because no
+;;; caller hands over raw bytes. Host payloads (columns, vectors, index arrays) are u8-vec values in little-endian
+;;; element order.
+
+(module engine_dw_gpu_plan
+  (export DW_OK DW_ERR_INVALID_ARG DW_ERR_PLAN_INVALID DW_ERR_VRAM_BUDGET DW_ERR_BOUNDS DW_ERR_UNSUPPORTED
+          DW_ERR_OUT_CAPACITY DW_ERR_DUPLICATE_KEY DW_ERR_OVERFLOW DW_ERR_BUSY DW_ERR_POISONED DW_ERR_CUDA DW_MAX_ROWS
+          dw-err-name DwCfg make-dwcfg dwcfg-device dwcfg-cols dwcfg-rows dwcfg-elem dwcfg-tables dwcfg-parts
+          dwcfg-key-bytes dwcfg-groups dwcfg-vec-n dwcfg-vec-d dwcfg-vec-dtype dwcfg-queries dwcfg-k dwcfg-r
+          dwcfg-nlist dwcfg-m-sub dwcfg-deg dwcfg-levels dwcfg-upper-nodes dwcfg-upper-edges dwcfg-visited dwcfg-itopk
+          dwcfg-width dwcfg-rerank dwcfg-ivf-build dwcfg-builds dwcfg-staging dwcfg-budget dwcfg-with-device
+          dwcfg-with-cols dwcfg-with-rows dwcfg-with-elem dwcfg-with-tables dwcfg-with-parts dwcfg-with-key-bytes
+          dwcfg-with-groups dwcfg-with-vec-n dwcfg-with-vec-d dwcfg-with-vec-dtype dwcfg-with-queries dwcfg-with-k
+          dwcfg-with-r dwcfg-with-nlist dwcfg-with-m-sub dwcfg-with-deg dwcfg-with-levels dwcfg-with-upper-nodes
+          dwcfg-with-upper-edges dwcfg-with-visited dwcfg-with-itopk dwcfg-with-width dwcfg-with-rerank
+          dwcfg-with-ivf-build dwcfg-with-builds dwcfg-with-staging dwcfg-with-budget dw-cfg-rel dw-cfg-preset-rel
+          dw-cfg-preset-hybrid DwPlan dwplan-off-r0 dwplan-sz-r0 dwplan-off-r1 dwplan-sz-r1 dwplan-off-r2 dwplan-sz-r2
+          dwplan-off-r3 dwplan-sz-r3 dwplan-off-r4 dwplan-sz-r4 dwplan-slot-data dwplan-slot-valid dwplan-slots
+          dwplan-filter dwplan-sort dwplan-join dwplan-agg dwplan-tpch dwplan-search dwplan-total dw-validate-cfg
+          dw-compute-plan dw-arena-plan-equal dw-align dw-align256 dw-next-pow2 dw-elem-bytes dw-bitmap-bytes
+          dw-words32 dw-hash-bytes dw-vec-addrs dw-staging-bytes dw-build-rows dw-bool dw-u32-ok dw-u32s-ok dw-u64-ok
+          dw-w64-ok dw-rows-fit dw-fix dw-min dw-max dw-i32-bits dw-u64-bits dw-rel-dtype dw-sort-flags-ok
+          dw-scale-bits-ok dw-worst-bits dw-dense-span dw-join-dicts-ok dw-mask-tail dw-elems-ok dw-f32-finite
+          dw-scales-ok DwPred make-dwpred dwpred-col dwpred-op dwpred-dict dwpred-u-lo dwpred-u-hi dwpred-f-lo
+          dwpred-f-hi DwFilter make-dwfilter dwfilter-preds dwfilter-combine dwfilter-out dwfilter-flags dwfilter-n
+          dwfilter-cap DwSort make-dwsort dwsort-key dwsort-val dwsort-out-key dwsort-out-val dwsort-has-val
+          dwsort-flags dwsort-n DwBuild make-dwbuild dwbuild-table dwbuild-key dwbuild-unique dwbuild-flags dwbuild-n
+          DwProbe make-dwprobe dwprobe-table dwprobe-key dwprobe-out-probe dwprobe-out-build dwprobe-mode dwprobe-flags
+          dwprobe-n dwprobe-cap DwAggCol make-dwaggcol dwaggcol-op dwaggcol-val dwaggcol-out DwAgg make-dwagg dwagg-key
+          dwagg-out-key dwagg-aggs dwagg-nan dwagg-flags dwagg-n dwagg-cap DwQuery make-dwquery dwquery-id dwquery-ins
+          dwquery-outs dwquery-n dwquery-cap DwExact make-dwexact dwexact-n dwexact-q dwexact-dim dwexact-k dwexact-r
+          dwexact-metric dwexact-norm dwexact-rerank DwIvf make-dwivf dwivf-n dwivf-q dwivf-dim dwivf-k dwivf-r
+          dwivf-nprobe dwivf-metric dwivf-norm dwivf-rerank dwivf-fp16-lut DwGraph make-dwgraph dwgraph-n dwgraph-q
+          dwgraph-dim dwgraph-k dwgraph-r dwgraph-itopk dwgraph-width dwgraph-steps dwgraph-metric dwgraph-norm
+          dwgraph-rerank dwgraph-seed-mode dwgraph-seed DwIvfIndex make-dwivfindex dwivfindex-nlist dwivfindex-m-sub
+          dwivfindex-metric dwivfindex-norm dwivfindex-mode dwivfindex-cents dwivfindex-books dwivfindex-offs
+          dwivfindex-lens dwivfindex-codes dwivfindex-ids DwGraphIndex make-dwgraphindex dwgraphindex-deg
+          dwgraphindex-levels dwgraphindex-nodes dwgraphindex-edges dwgraphindex-entry dwgraphindex-adj
+          dwgraphindex-offs dwgraphindex-rows dwgraphindex-cols dwgraphindex-ids dwgraphindex-down dw-ivf-index-ok
+          dw-ivf-index-rows dw-graph-index-ok DwArg A64 A32 AF dw-kernel-count dw-kernel-sig dw-kernel-module
+          dw-kernel-block dw-kernel-args dw-kernel-warm-args DwGate dwgate-armed dwgate-host dwgate-cuda dwgate-callers
+          dwgate-on dwgate-ready dwgate-cbs dwgate-recs dwgate-errs dwgate-bufs dw-gate-new dw-gate-arm dw-gate-host
+          dw-gate-cuda dw-gate-caller dw-gate-ready dw-gate-buf-take dw-gate-buf-done dw-gate-record dw-gate-callback
+          dw-gate-rc dw-gate-window)
+
+  ;; ---- status codes ----
+
+  ;; Success.
+  (def DW_OK () -> i64 0)
+  ;; A malformed argument, a stale handle or token, or a resource that is not ready.
+  (def DW_ERR_INVALID_ARG () -> i64 1)
+  ;; The configuration cannot hold the request.
+  (def DW_ERR_PLAN_INVALID () -> i64 2)
+  ;; The arena does not fit the memory budget.
+  (def DW_ERR_VRAM_BUDGET () -> i64 3)
+  ;; A staging access outside the leased or written range.
+  (def DW_ERR_BOUNDS () -> i64 4)
+  ;; A valid request that no kernel implements.
+  (def DW_ERR_UNSUPPORTED () -> i64 5)
+  ;; The result does not fit the output; the needed count is still reported.
+  (def DW_ERR_OUT_CAPACITY () -> i64 6)
+  ;; Raised by the build kernel for a repeated key of a unique build.
+  (def DW_ERR_DUPLICATE_KEY () -> i64 7)
+  ;; Raised by the aggregation kernels for a full table or an integer overflow.
+  (def DW_ERR_OVERFLOW () -> i64 8)
+  ;; The column, lease or slot is in use.
+  (def DW_ERR_BUSY () -> i64 9)
+  ;; An earlier driver failure made the engine unusable; only destroy works.
+  (def DW_ERR_POISONED () -> i64 10)
+  ;; A driver call failed now.
+  (def DW_ERR_CUDA () -> i64 11)
+  ;; Largest row count of a column or vector set.
+  (def DW_MAX_ROWS () -> i64 2147483646)
+  ;; Name of a status code for replies and logs.
+  (def dw-err-name ((rc i64)) -> str
+    (vec-get-or #("DW_OK" "DW_ERR_INVALID_ARG" "DW_ERR_PLAN_INVALID" "DW_ERR_VRAM_BUDGET" "DW_ERR_BOUNDS"
+                  "DW_ERR_UNSUPPORTED" "DW_ERR_OUT_CAPACITY" "DW_ERR_DUPLICATE_KEY" "DW_ERR_OVERFLOW" "DW_ERR_BUSY"
+                  "DW_ERR_POISONED" "DW_ERR_CUDA")
+                (if (fx< rc 0) 99 rc) "DW_ERR_UNKNOWN"))
+
+  ;; ---- small arithmetic ----
+
+  ;; Smaller of two integers.
+  (def dw-min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Larger of two integers.
+  (def dw-max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Larger of two sizes.
+  (def- big ((a int) (b int)) -> int (if (> a b) a b))
+  ;; Smallest multiple of a that is not below x (x >= 0, a > 0).
+  (def dw-align ((x i64) (a i64)) -> i64 (fx* (fx/ (fx+ x (fx- a 1)) a) a))
+  ;; Arena alignment: every array of the slab starts on 256 bytes.
+  (def dw-align256 ((x int)) -> int (* (/ (+ x 255) 256) 256))
+  ;; Doubles p until it reaches x.
+  (def- pow2-from ((x i64) (p i64)) -> i64 (if (fx>= p x) p (pow2-from x (fx* p 2))))
+  ;; Smallest power of two that is not below x (at least 1).
+  (def dw-next-pow2 ((x i64)) -> i64 (pow2-from x 1))
+  ;; Bytes of a bitmap over n rows in whole 32-bit words.
+  (def dw-words32 ((n i64)) -> int (* (fx/ (fx+ n 31) 32) 4))
+  ;; Bitmap bytes with the 64-byte tail that kernels may read past the end.
+  (def dw-bitmap-bytes ((n i64)) -> int (+ (dw-words32 n) 64))
+  ;; True for a 0 or 1 flag.
+  (def dw-bool ((v i64)) -> bool (or (fx= v 0) (fx= v 1)))
+  ;; True for an integer that a 32-bit unsigned kernel parameter can hold.
+  (def dw-u32-ok ((v int)) -> bool (and (>= v 0) (<= v 4294967295)))
+  ;; True when every value fits 32 unsigned bits.
+  (def dw-u32s-ok ((vs (list i64))) -> bool (or (null vs) (and (dw-u32-ok (car vs)) (dw-u32s-ok (cdr vs)))))
+  ;; True for an integer in the unsigned 64-bit range.
+  (def dw-u64-ok ((v int)) -> bool (and (>= v 0) (<= v 18446744073709551615)))
+  ;; True for an integer with a two's complement or an unsigned 64-bit pattern.
+  (def dw-w64-ok ((v int)) -> bool (and (>= v -9223372036854775808) (<= v 18446744073709551615)))
+  ;; True when size bytes hold n rows that are stride elements of eb bytes apart. The product is exact: it can pass 2^64
+  ;; for counts that each fit 32 bits.
+  (def dw-rows-fit ((size int) (n int) (stride int) (eb int)) -> bool
+    (and (>= n 0) (>= stride 0) (>= eb 0) (<= (* (* n stride) eb) size)))
+  ;; Narrows a count that was checked against a 32-bit limit.
+  (def dw-fix ((v int)) -> i64 (if (fixnump v) v 0))
+  ;; Two's complement 32-bit pattern of a signed or unsigned value.
+  (def dw-i32-bits ((v i64)) -> i64 (fxand v 4294967295))
+  ;; Two's complement 64-bit pattern of a signed or unsigned value.
+  (def dw-u64-bits ((v int)) -> int (if (< v 0) (+ v 18446744073709551616) v))
+
+  ;; ---- configuration ----
+
+  ;; Capacities of one engine; builds holds the largest build row count of each hash table (up to 6).
+  (struct DwCfg
+    (device i64) (cols i64) (rows i64) (elem i64) (tables i64) (parts i64) (key-bytes i64) (groups i64) (vec-n i64)
+    (vec-d i64) (vec-dtype i64) (queries i64) (k i64) (r i64) (nlist i64) (m-sub i64) (deg i64) (levels i64)
+    (upper-nodes i64) (upper-edges i64) (visited i64) (itopk i64) (width i64) (rerank i64) (ivf-build i64)
+    (builds (list int)) (staging int) (budget int))
+  ;; Relational configuration without vectors; staging 0 selects the 4 MiB default and budget 0 no limit.
+  (def dw-cfg-rel ((device i64) (cols i64) (rows i64) (elem i64) (parts i64) (key-bytes i64) (groups i64)
+                   (builds (list int))) -> DwCfg
+    (make-dwcfg device cols rows elem (len builds) parts key-bytes groups 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 builds 0 0))
+  ;; Relational preset of the arena certificates.
+  (def dw-cfg-preset-rel () -> DwCfg (dw-cfg-rel 0 16 1048576 8 256 8 100000 (list 65536 65536 65536 65536 65536 0)))
+  ;; Hybrid relational and vector preset of the arena certificates.
+  (def dw-cfg-preset-hybrid () -> DwCfg
+    (make-dwcfg 0 8 65536 8 2 64 4 16384 100000 128 5 64 10 128 256 16 32 4 4096 16384 2048 64 4 1 1 (list 16384 16384) 0
+                0))
+  ;; Build capacity of hash table ti (0 when the table is absent).
+  (def dw-build-rows ((c DwCfg) (ti i64)) -> i64
+    (if (or (fx< ti 0) (fx>= ti (dwcfg-tables c)) (fx>= ti (len (dwcfg-builds c)))) 0 (dw-fix (nth ti (dwcfg-builds c)))))
+  ;; Size of each of the five pinned staging buffers.
+  (def dw-staging-bytes ((c DwCfg)) -> int (if (= (dwcfg-staging c) 0) 4194304 (dwcfg-staging c)))
+
+  ;; Element width of a dtype code, 0 for an unknown one.
+  (def dw-elem-bytes ((dt i64)) -> i64
+    (cond ((or (fx= dt 9) (fx= dt 10) (fx= dt 11)) 1)
+          ((or (fx= dt 7) (fx= dt 8)) 2)
+          ((or (fx= dt 1) (fx= dt 2) (fx= dt 5)) 4)
+          ((or (fx= dt 3) (fx= dt 4) (fx= dt 6)) 8)
+          (t 0)))
+  ;; True for the dtypes that relational kernels read (I32 to F64).
+  (def dw-rel-dtype ((dt i64)) -> bool (and (fx>= dt 1) (fx<= dt 6)))
+  ;; True for the dtypes that vector kernels read (F32, F16, BF16, I8, FP8 E4M3).
+  (def- vec-dtype-ok ((dt i64)) -> bool (or (fx= dt 5) (fx= dt 7) (fx= dt 8) (fx= dt 9) (fx= dt 11)))
+  ;; True when x lies in [lo, hi].
+  (def- within ((x i64) (lo i64) (hi i64)) -> bool (and (fx>= x lo) (fx<= x hi)))
+  ;; True when every value is 0.
+  (def- all-zero ((vs (list i64))) -> bool (or (null vs) (and (fx= (car vs) 0) (all-zero (cdr vs)))))
+  ;; True when the first n build capacities are within the row limit of a hash table.
+  (def- builds-ok ((bs (list int)) (n i64)) -> bool
+    (or (null bs) (fx<= n 0) (and (<= (car bs) 536870911) (builds-ok (cdr bs) (fx- n 1)))))
+  ;; True when no build capacity is negative or wider than 64 bits.
+  (def- builds-domain ((bs (list int))) -> bool (or (null bs) (and (dw-u64-ok (car bs)) (builds-domain (cdr bs)))))
+  ;; True when the relational fields are admissible.
+  (def- rel-cfg-ok ((c DwCfg)) -> bool
+    (let ((eb (dwcfg-elem c)) (kb (dwcfg-key-bytes c)) (p (dwcfg-parts c)) (sb (dwcfg-staging c)))
+      (and (within (dwcfg-cols c) 1 256) (<= (dwcfg-rows c) (DW_MAX_ROWS)) (or (fx= eb 1) (fx= eb 2) (fx= eb 4) (fx= eb 8))
+           (fx<= (dwcfg-groups c) 536870912) (or (= sb 0) (and (>= sb 4096) (<= sb 268435456) (= (mod sb 16) 0)))
+           (fx<= (dwcfg-tables c) 6) (or (fx= kb 4) (fx= kb 8)) (within p 1 512) (fx= (fxand p (fx- p 1)) 0)
+           (builds-ok (dwcfg-builds c) (dwcfg-tables c)))))
+  ;; True when the vector fields are admissible; dtype 0 needs all of them 0 except the graph search limits.
+  (def- vec-cfg-ok ((c DwCfg)) -> bool
+    (let ((q (dwcfg-queries c)) (k (dwcfg-k c)) (r (dwcfg-r c)) (deg (dwcfg-deg c)))
+      (if (fx= (dwcfg-vec-dtype c) 0)
+        (all-zero (list (dwcfg-vec-n c) (dwcfg-vec-d c) q k r (dwcfg-nlist c) (dwcfg-m-sub c) deg (dwcfg-levels c)
+                        (dwcfg-upper-nodes c) (dwcfg-upper-edges c) (dwcfg-rerank c) (dwcfg-ivf-build c)))
+        (and (vec-dtype-ok (dwcfg-vec-dtype c)) (fx<= (dwcfg-vec-n c) (DW_MAX_ROWS)) (within (dwcfg-vec-d c) 1 4096)
+             (or (and (fx= q 0) (fx= k 0)) (and (within q 1 65536) (within k 1 256))) (within r k 256)
+             (fx<= (dwcfg-nlist c) 65536) (fx<= (dwcfg-m-sub c) 256) (fx<= (dwcfg-levels c) 32)
+             (or (fx= deg 0)
+                 (and (or (fx= deg 32) (fx= deg 64)) (within (dwcfg-visited c) 64 1048576) (within (dwcfg-itopk c) 1 256)
+                      (within (dwcfg-width c) 1 16)))))))
+  ;; Admission of a configuration: INVALID_ARG for a value outside its integer type or a flag that is not 0 or 1,
+  ;; PLAN_INVALID for a capacity outside the supported range.
+  (def dw-validate-cfg ((c DwCfg)) -> i64
+    (cond ((not (and (dw-bool (dwcfg-rerank c)) (dw-bool (dwcfg-ivf-build c)) (dw-u64-ok (dwcfg-staging c))
+                     (dw-u64-ok (dwcfg-budget c)) (fx<= (len (dwcfg-builds c)) 6) (builds-domain (dwcfg-builds c))
+                     (dw-u32s-ok (list (dwcfg-device c) (dwcfg-cols c) (dwcfg-rows c) (dwcfg-elem c) (dwcfg-tables c)
+                                       (dwcfg-parts c) (dwcfg-key-bytes c) (dwcfg-groups c) (dwcfg-vec-n c) (dwcfg-vec-d c)
+                                       (dwcfg-vec-dtype c) (dwcfg-queries c) (dwcfg-k c) (dwcfg-r c) (dwcfg-nlist c)
+                                       (dwcfg-m-sub c) (dwcfg-deg c) (dwcfg-levels c) (dwcfg-upper-nodes c)
+                                       (dwcfg-upper-edges c) (dwcfg-visited c) (dwcfg-itopk c) (dwcfg-width c)))))
+           (DW_ERR_INVALID_ARG))
+          ((and (rel-cfg-ok c) (vec-cfg-ok c)) (DW_OK))
+          (t (DW_ERR_PLAN_INVALID))))
+
+  ;; ---- static arena ----
+
+  ;; Offsets and sizes of the regions R0 columns, R1 hash tables, R2 vectors, R3 control words and R4 operator work, the
+  ;; bytes of one column slot, the bucket count of each hash table and the work bytes of each operator family.
+  (struct DwPlan
+    (off-r0 int) (sz-r0 int) (off-r1 int) (sz-r1 int) (off-r2 int) (sz-r2 int) (off-r3 int) (sz-r3 int) (off-r4 int)
+    (sz-r4 int) (slot-data int) (slot-valid int) (slots (vec int)) (filter int) (sort int) (join int) (agg int) (tpch int)
+    (search int) (total int))
+
+  ;; Sum of aligned arrays given in bytes; a negative entry is an absent array.
+  (def- arrays ((ns (list int)) (acc int)) -> int
+    (if (null ns) acc (arrays (cdr ns) (if (< (car ns) 0) acc (+ acc (dw-align256 (car ns)))))))
+  ;; Bucket count of a table for b build rows (0 for an absent table).
+  (def- hash-slots ((b i64) (parts i64)) -> int (if (fx= b 0) 0 (+ (* 4 b) (* 17 parts))))
+  ;; Bytes of one hash table: keys, counts, offsets, build rows and two partition arrays.
+  (def dw-hash-bytes ((b i64) (parts i64) (kb i64)) -> int
+    (let ((s (hash-slots b parts)) (p (* (+ parts 1) 4)))
+      (if (fx= b 0) 0 (arrays (list (* s kb) (* s 4) (* s 4) (* b 4) p p) 0))))
+  ;; Bytes of all hash tables from ti on.
+  (def- hash-region ((c DwCfg) (ti i64) (acc int)) -> int
+    (if (fx>= ti (dwcfg-tables c))
+      acc
+      (hash-region c (fx+ ti 1) (+ acc (dw-hash-bytes (dw-build-rows c ti) (dwcfg-parts c) (dwcfg-key-bytes c))))))
+  ;; Largest build capacity from table ti on.
+  (def- max-build ((c DwCfg) (ti i64) (acc i64)) -> i64
+    (if (fx>= ti (dwcfg-tables c)) acc (max-build c (fx+ ti 1) (dw-max acc (dw-build-rows c ti)))))
+
+  ;; The 24 arrays of R2 in layout order, in bytes, -1 for an absent one: queries (vectors, FP32 copy, norms, scales,
+  ;; f64 norms), results (distances, ids), base vectors in the same five arrays, the IVF-PQ index (centroids, codebooks,
+  ;; offsets, lengths, codes, ids) and the graph (adjacency, level offsets, row pointers, edges, node ids, down
+  ;; pointers).
+  (def- vec-arrays ((c DwCfg)) -> (list int)
+    (let* ((eb (dw-elem-bytes (dwcfg-vec-dtype c))) (on (fx> eb 0)) (n (dwcfg-vec-n c)) (d (dwcfg-vec-d c))
+           (q (dwcfg-queries c)) (k (dwcfg-k c)) (nl (dwcfg-nlist c)) (un (dwcfg-upper-nodes c))
+           (rr (fx= (dwcfg-rerank c) 1)) (row (if on (* (dw-align d (fx/ 16 eb)) eb) 0)) (row32 (* (dw-align d 4) 4))
+           (qs (and on (fx> q 0) (fx> k 0))) (bs (and on (fx> n 0))) (iv (and on (fx> nl 0)))
+           (gr (and bs (fx> (dwcfg-deg c) 0))) (up (and gr (fx> un 0))) (ni (+ n (* 31 nl))))
+      (list (if qs (* q row) -1) (if (and qs rr) (* q row32) -1) (if qs (* q 4) -1) (if qs (* q 4) -1)
+            (if qs (* q 8) -1) (if qs (* (* q k) 4) -1) (if qs (* (* q k) 4) -1) (if bs (* n row) -1)
+            (if (and bs rr) (* n row32) -1) (if bs (* n 4) -1) (if bs (* n 4) -1) (if bs (* n 8) -1)
+            (if iv (* nl row32) -1) (if iv (* d 1024) -1) (if iv (* (+ nl 1) 4) -1) (if iv (* nl 4) -1)
+            (if iv (* ni (dwcfg-m-sub c)) -1) (if iv (* ni 4) -1) (if gr (* (* n (dwcfg-deg c)) 4) -1)
+            (if up (* (+ (dwcfg-levels c) 1) 4) -1) (if up (* (+ un 1) 4) -1)
+            (if up (* (dwcfg-upper-edges c) 4) -1) (if up (* un 4) -1) (if up (* un 4) -1))))
+  ;; Addresses of the arrays ns laid out from cur on, 0 for an absent one.
+  (def- place ((ns (list int)) (cur int) (acc (list int))) -> (list int)
+    (cond ((null ns) (reverse acc))
+          ((< (car ns) 0) (place (cdr ns) cur (cons 0 acc)))
+          (t (place (cdr ns) (+ cur (dw-align256 (car ns))) (cons cur acc)))))
+  ;; Device addresses of the 24 R2 arrays when the region starts at base. The plan sizes R2 from the same list.
+  (def dw-vec-addrs ((c DwCfg) (base int)) -> (vec int) (apply vec (place (vec-arrays c) base nil)))
+
+  ;; Work bytes of the vector operators: exact top-k, IVF-PQ search, IVF-PQ training and graph search never overlap in time.
+  (def- vec-work ((c DwCfg)) -> int
+    (let* ((n (dwcfg-vec-n c)) (q (dwcfg-queries c)) (r (dwcfg-r c)) (nl (dwcfg-nlist c)) (ms (dwcfg-m-sub c))
+           (row32 (* (dw-align (dwcfg-vec-d c) 4) 4)) (keep (* q (if (fx= (dwcfg-rerank c) 1) r (dwcfg-k c))))
+           (exact (arrays (list (* keep 512) (* keep 8)) 0)) (bits (dw-bitmap-bytes n)) (lists (* (+ nl 1) 4))
+           (probe (arrays (list (* q 3072) lists (* (* q r) 2048) (* (* q r) 8) (* ms 524288) bits) 0))
+           (ivf (cond ((fx= nl 0) 0)
+                      ((fx= q 0) (dw-align256 bits))
+                      (t (big (dw-align256 bits) (+ (* q 2048) (big (* q 16384) probe))))))
+           (cents (big nl 256))
+           (train (if (or (fx= (dwcfg-ivf-build c) 0) (fx= nl 0))
+                    0
+                    (big (arrays (list (* 262144 row32) 1048576 (* cents row32) (* cents 4)) 0)
+                         (arrays (list (* n 4) lists) 0))))
+           (deg (dwcfg-deg c)) (cand (+ (dwcfg-itopk c) (* (dwcfg-width c) deg)))
+           (graph (if (fx= deg 0) 0 (* 4096 (+ (dwcfg-visited c) (+ cand (dwcfg-itopk c)))))))
+      (if (fx= (dwcfg-vec-dtype c) 0) 0 (big (big exact ivf) (big train graph)))))
+
+  ;; Arena layout of an admitted configuration. All sizes are exact integers.
+  (def- layout ((c DwCfg)) -> DwPlan
+    (let* ((n (dwcfg-rows c)) (parts (dwcfg-parts c)) (data (dw-align256 (+ (* n (dwcfg-elem c)) 64)))
+           (valid (dw-align256 (dw-bitmap-bytes n))) (r0 (* (+ data valid) (dwcfg-cols c))) (r1 (hash-region c 0 0))
+           (r2 (arrays (vec-arrays c) 0)) (tiles (fx/ (fx+ n 4095) 4096)) (n8 (* n 8)) (p1 (+ tiles 1))
+           (filter (arrays (list (* p1 4) (* p1 8) (* p1 8)) 0))
+           ;; Two key and two value buffers, validity bytes, digit histograms and the per-tile digit table.
+           (sort (arrays (list n8 n8 n8 n8 n8 131072 (* tiles 8192)) 0))
+           (join (arrays (list (* (max-build c 0 0) 16) (* n 16) (* n 4) filter sort) 0))
+           (cap (dw-next-pow2 (dw-max 16 (fx* 2 (dwcfg-groups c)))))
+           ;; Either a 212992-byte table for each of 512 thread blocks or 224-byte hash entries.
+           (agg (big 109051904 (arrays (list (* (+ cap 1) 224) (* n 16) (* (+ parts 1) 4) sort) 0)))
+           (tpch (big (big 1433600 (arrays (list (* n 4) n8 sort) 0)) (+ 16384 agg))) (vecw (vec-work c))
+           (r4 (big (big join tpch) vecw)) (o2 (+ r0 r1)) (o3 (+ o2 r2)) (o4 (+ o3 2048)))
+      (make-dwplan 0 r0 r0 r1 o2 r2 o3 2048 o4 r4 data valid (apply vec (map-slots c 0)) filter sort join agg tpch vecw
+                   (+ o4 r4))))
+  ;; Bucket counts of the six table positions.
+  (def- map-slots ((c DwCfg) (ti i64)) -> (list int)
+    (if (fx>= ti 6) nil (cons (hash-slots (dw-build-rows c ti) (dwcfg-parts c)) (map-slots c (fx+ ti 1)))))
+  ;; Arena plan of a configuration as (status . plan); the plan is nil unless the status is DW_OK. VRAM_BUDGET means
+  ;; that the slab is larger than a nonzero budget.
+  (def dw-compute-plan ((c DwCfg)) -> (pair i64 (? DwPlan))
+    (let ((rc (dw-validate-cfg c)))
+      (if (not (fx= rc 0))
+        (cons rc nil)
+        (let ((p (layout c)))
+          (if (and (> (dwcfg-budget c) 0) (> (dwplan-total p) (dwcfg-budget c)))
+            (cons (DW_ERR_VRAM_BUDGET) nil)
+            (cons 0 p))))))
+  ;; True when two plans describe the same arena.
+  (def dw-arena-plan-equal ((a (? DwPlan)) (b (? DwPlan))) -> bool (and (not (null a)) (not (null b)) (equal a b)))
+
+  ;; ---- argument guards ----
+
+  ;; Canonical NaN and -0.0 output (bit 1) needs the SQL order (bit 0) and an F32 or F64 key.
+  (def dw-sort-flags-ok ((flags i64) (dt i64)) -> bool
+    (or (fx= (fxand flags 2) 0) (and (fx= (fxand flags 1) 1) (or (fx= dt 5) (fx= dt 6)))))
+  ;; True when the bits of an f32 lie in [1e-12, 1e12]; negatives, infinities and NaN have larger bits.
+  (def dw-scale-bits-ok ((bits i64)) -> bool (within bits 730643660 1399379109))
+  ;; Bits of the f32 score that loses against every result: +inf for L2, -inf for the similarity metrics.
+  (def dw-worst-bits ((metric i64)) -> i64 (if (fx= metric 0) 2139095040 4286578688))
+  ;; Number of keys in the hint [lo, hi] when it fits cap, else -1.
+  (def dw-dense-span ((lo int) (hi int) (cap int)) -> int (if (or (> lo hi) (>= (- hi lo) cap)) -1 (+ (- hi lo) 1)))
+  ;; Join keys are comparable only under one dictionary.
+  (def dw-join-dicts-ok ((left int) (right int)) -> bool (= left right))
+  ;; Clears the bits of rows at or above n in the last partial word of a validity bitmap.
+  (def dw-mask-tail ((words u8-vec) (n i64)) -> u8-vec
+    (let ((o (fx* (fxshr n 5) 4)) (rem (fxand n 31)))
+      (if (or (fx< n 0) (fx= rem 0) (fx> (fx+ o 4) (len words)))
+        words
+        (u8-vec-set-u32 words o (fxand (u8-vec-u32-at words o) (fx- (fxshl 1 rem) 1))))))
+
+  ;; True when the 16-bit element is a finite F16 (dtype 7), or a BF16 (dtype 8) that is 0 or has a usable magnitude.
+  (def- half-ok ((h i64) (dt i64)) -> bool
+    (if (fx= dt 7)
+      (not (fx= (fxand h 31744) 31744))
+      (let ((m (fxand h 32767))) (or (fx= m 0) (dw-scale-bits-ok (fxshl m 16))))))
+  ;; Checks the elements c to dim-1 of the row that starts at element o.
+  (def- row-ok ((v u8-vec) (o i64) (c i64) (dim i64) (dt i64)) -> bool
+    (cond ((fx>= c dim) t)
+          ((if (fx= dt 11) (fx= (fxand (at v (fx+ o c)) 127) 127) (not (half-ok (u8-vec-u16-at v (fx* (fx+ o c) 2)) dt)))
+           nil)
+          (t (row-ok v o (fx+ c 1) dim dt))))
+  ;; Checks rows r to n-1.
+  (def- rows-ok ((v u8-vec) (r i64) (n i64) (dim i64) (stride i64) (dt i64)) -> bool
+    (or (fx>= r n) (and (row-ok v (fx* r stride) 0 dim dt) (rows-ok v (fx+ r 1) n dim stride dt))))
+  ;; Finiteness of n vectors of a reduced-precision dtype. F32 and I8 payloads are taken as they are; padding is not read.
+  (def dw-elems-ok ((v u8-vec) (n i64) (dim i64) (stride i64) (dt i64)) -> bool
+    (or (fx= dt 5) (fx= dt 9) (rows-ok v 0 n dim stride dt)))
+  ;; Checks FP32 elements of row r from column c on, then the next rows.
+  (def- finite-from ((v u8-vec) (r i64) (c i64) (n i64) (dim i64) (stride i64)) -> bool
+    (cond ((fx>= r n) t)
+          ((fx>= c dim) (finite-from v (fx+ r 1) 0 n dim stride))
+          ((fx= (fxand (u8-vec-u32-at v (fx* (fx+ (fx* r stride) c) 4)) 2139095040) 2139095040) nil)
+          (t (finite-from v r (fx+ c 1) n dim stride))))
+  ;; True when n FP32 rerank vectors hold no infinity or NaN.
+  (def dw-f32-finite ((v u8-vec) (n i64) (dim i64) (stride i64)) -> bool (finite-from v 0 0 n dim stride))
+  ;; True when the f32 scales from i to n-1 are usable.
+  (def dw-scales-ok ((v u8-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (dw-scale-bits-ok (u8-vec-u32-at v (fx* i 4))) (dw-scales-ok v (fx+ i 1) n))))
+
+  ;; ---- operator specs ----
+
+  ;; One predicate: column, operator (1 EQ, 2 NE, 3 LT, 4 LE, 5 GT, 6 GE, 7 BETWEEN, 8 IS NULL, 9 IS NOT NULL), the
+  ;; dictionary the literals belong to (0 for none) and the bounds as integers and as doubles.
+  (struct DwPred (col i64) (op i64) (dict int) (u-lo int) (u-hi int) (f-lo f64) (f-hi f64))
+  ;; Filter of n rows: 1 to 8 predicates under AND (0) or OR (1); flag 4 asks for the lookback kernel and flag 2 forbids it.
+  (struct DwFilter (preds (list DwPred)) (combine i64) (out i64) (flags i64) (n int) (cap int))
+  ;; Stable sort of n rows with an optional payload column; flags: 1 SQL order, 2 canonical output, 4 descending, 8
+  ;; nulls first.
+  (struct DwSort (key i64) (val i64) (out-key i64) (out-val i64) (has-val i64) (flags i64) (n int))
+  ;; Hash-table build over n rows; flag 1 asks for a deterministic row order.
+  (struct DwBuild (table i64) (key i64) (unique i64) (flags i64) (n int))
+  ;; Probe of n rows: mode 0 inner, 1 left outer, 2 left semi, 3 left anti; flag 1 needs a deterministic table.
+  (struct DwProbe (table i64) (key i64) (out-probe i64) (out-build i64) (mode i64) (flags i64) (n int) (cap int))
+  ;; One aggregate: 0 COUNT(*), 1 COUNT, 2 SUM, 3 MIN, 4 MAX, 5 AVG. val is not read for COUNT(*).
+  (struct DwAggCol (op i64) (val i64) (out i64))
+  ;; Group-by over n rows with 1 to 8 aggregates; nan 1 skips NaN inputs.
+  (struct DwAgg (key i64) (out-key i64) (aggs (list DwAggCol)) (nan i64) (flags i64) (n int) (cap int))
+  ;; Fused query: id 1 is TPC-H Q6 over the columns (shipdate discount quantity price), which writes one double.
+  (struct DwQuery (id i64) (ins (list i64)) (outs (list i64)) (n int) (cap int))
+  ;; Exact search over the first n base vectors; metric 0 L2, 1 inner product, 2 cosine; r candidates are reranked in FP32.
+  (struct DwExact (n i64) (q i64) (dim i64) (k i64) (r i64) (metric i64) (norm i64) (rerank i64))
+  ;; IVF-PQ search with nprobe lists for each query.
+  (struct DwIvf (n i64) (q i64) (dim i64) (k i64) (r i64) (nprobe i64) (metric i64) (norm i64) (rerank i64) (fp16-lut i64))
+  ;; Graph beam search; seed-mode 0 starts at the entry node and 1 at nodes drawn from seed.
+  (struct DwGraph
+    (n i64) (q i64) (dim i64) (k i64) (r i64) (itopk i64) (width i64) (steps i64) (metric i64) (norm i64) (rerank i64)
+    (seed-mode i64) (seed int))
+  ;; Prebuilt IVF-PQ index: nlist x dim FP32 centroids, 256 x dim FP32 codebooks, nlist+1 row offsets, nlist lengths
+  ;; (lists are padded to 32 rows), m-sub code bytes and a u32 id for each padded row.
+  (struct DwIvfIndex
+    (nlist i64) (m-sub i64) (metric i64) (norm i64) (mode i64) (cents u8-vec) (books u8-vec) (offs u8-vec) (lens u8-vec)
+    (codes u8-vec) (ids u8-vec))
+  ;; Prebuilt graph index: n x deg neighbor ids, and for a layered graph the CSR of the upper levels. A flat graph has
+  ;; levels 0 and nil for the five upper arrays.
+  (struct DwGraphIndex
+    (deg i64) (levels i64) (nodes i64) (edges i64) (entry i64) (adj u8-vec) (offs (? u8-vec)) (rows (? u8-vec))
+    (cols (? u8-vec)) (ids (? u8-vec)) (down (? u8-vec)))
+
+  ;; ---- index checks ----
+
+  ;; Element i of a u32 array.
+  (def- u32 ((v u8-vec) (i i64)) -> i64 (u8-vec-u32-at v (fx* i 4)))
+  ;; True when v holds exactly n u32 values.
+  (def- u32s ((v u8-vec) (n i64)) -> bool (fx= (len v) (fx* n 4)))
+  ;; True when each list from i on occupies its length rounded up to 32 rows.
+  (def- lists-ok ((offs u8-vec) (lens u8-vec) (i i64) (nl i64)) -> bool
+    (or (fx>= i nl)
+        (and (fx= (fx- (u32 offs (fx+ i 1)) (u32 offs i)) (dw-align (u32 lens i) 32)) (lists-ok offs lens (fx+ i 1) nl))))
+  ;; Padded rows of the index: its last offset.
+  (def dw-ivf-index-rows ((x DwIvfIndex)) -> i64 (u32 (dwivfindex-offs x) (dwivfindex-nlist x)))
+  ;; Shape of an IVF-PQ index over n base vectors of dim elements against the configured capacities.
+  (def dw-ivf-index-ok ((x DwIvfIndex) (c DwCfg) (n i64) (dim i64)) -> bool
+    (let ((nl (dwivfindex-nlist x)) (ms (dwivfindex-m-sub x)))
+      (and (within nl 1 (dwcfg-nlist c)) (within ms 1 (dwcfg-m-sub c)) (fx= (fxmod dim ms) 0)
+           (u32s (dwivfindex-cents x) (fx* nl dim)) (u32s (dwivfindex-books x) (fx* 256 dim))
+           (u32s (dwivfindex-offs x) (fx+ nl 1)) (u32s (dwivfindex-lens x) nl) (fx= (u32 (dwivfindex-offs x) 0) 0)
+           (lists-ok (dwivfindex-offs x) (dwivfindex-lens x) 0 nl)
+           (let ((rows (dw-ivf-index-rows x)))
+             (and (fx<= rows (fx+ n (fx* 31 nl))) (fx= (len (dwivfindex-codes x)) (fx* rows ms))
+                  (u32s (dwivfindex-ids x) rows))))))
+
+  ;; True when the neighbor ids from i on are absent (all ones) or below n.
+  (def- adj-ok ((v u8-vec) (i i64) (m i64) (n i64)) -> bool
+    (or (fx>= i m) (let ((a (u32 v i))) (and (or (fx< a n) (fx= a 4294967295)) (adj-ok v (fx+ i 1) m n)))))
+  ;; True when the offsets from i on never decrease and stay within top.
+  (def- rising ((v u8-vec) (i i64) (m i64) (top i64)) -> bool
+    (or (fx>= i m) (and (fx<= (u32 v i) (u32 v (fx+ i 1))) (fx<= (u32 v (fx+ i 1)) top) (rising v (fx+ i 1) m top))))
+  ;; True when the values from i to e-1 lie in [lo, hi).
+  (def- between ((v u8-vec) (i i64) (e i64) (lo i64) (hi i64)) -> bool
+    (or (fx>= i e) (and (fx>= (u32 v i) lo) (fx< (u32 v i) hi) (between v (fx+ i 1) e lo hi))))
+  ;; Checks nodes u to hi-1 of level lv: edges stay inside the level, and the down pointer names the same vector one
+  ;; level below (on level 0 the base vector itself).
+  (def- nodes-ok ((offs u8-vec) (rows u8-vec) (cols u8-vec) (ids u8-vec) (down u8-vec) (lv i64) (u i64) (lo i64) (hi i64))
+    -> bool
+    (or (fx>= u hi)
+        (and (between cols (u32 rows u) (u32 rows (fx+ u 1)) lo hi)
+             (let ((d (u32 down u)))
+               (if (fx= lv 0)
+                 (fx= d (u32 ids u))
+                 (and (fx>= d (u32 offs (fx- lv 1))) (fx< d (u32 offs lv)) (fx= (u32 ids d) (u32 ids u)))))
+             (nodes-ok offs rows cols ids down lv (fx+ u 1) lo hi))))
+  ;; Checks the levels from lv on.
+  (def- levels-ok ((offs u8-vec) (rows u8-vec) (cols u8-vec) (ids u8-vec) (down u8-vec) (lv i64) (lm i64)) -> bool
+    (or (fx>= lv lm)
+        (let ((lo (u32 offs lv)) (hi (u32 offs (fx+ lv 1))))
+          (and (nodes-ok offs rows cols ids down lv lo lo hi) (levels-ok offs rows cols ids down (fx+ lv 1) lm)))))
+  ;; Checks the upper levels of a layered graph over n base vectors; the entry node must be on the top level.
+  (def- upper-ok ((x DwGraphIndex) (n i64)) -> bool
+    (let ((offs (dwgraphindex-offs x)) (rows (dwgraphindex-rows x)) (cols (or (dwgraphindex-cols x) (u8-vec-make 0 0)))
+          (ids (dwgraphindex-ids x)) (down (dwgraphindex-down x)) (lm (dwgraphindex-levels x)) (nu (dwgraphindex-nodes x))
+          (ne (dwgraphindex-edges x)) (ent (dwgraphindex-entry x)))
+      (if (or (null offs) (null rows) (null ids) (null down))
+        nil
+        (and (u32s offs (fx+ lm 1)) (u32s rows (fx+ nu 1)) (u32s cols ne) (u32s ids nu) (u32s down nu) (fx= (u32 offs 0) 0)
+             (fx= (u32 offs lm) nu) (fx= (u32 rows 0) 0) (fx= (u32 rows nu) ne) (rising offs 0 lm nu)
+             (fx>= ent (u32 offs (fx- lm 1))) (fx< ent nu) (rising rows 0 nu ne) (between ids 0 nu 0 n)
+             (levels-ok offs rows cols ids down 0 lm)))))
+  ;; Shape and links of a graph index over n base vectors against the configured capacities.
+  (def dw-graph-index-ok ((x DwGraphIndex) (c DwCfg) (n i64)) -> bool
+    (let ((deg (dwgraphindex-deg x)) (lm (dwgraphindex-levels x)))
+      (and (fx> n 0) (fx= deg (dwcfg-deg c)) (or (fx= deg 32) (fx= deg 64)) (within lm 0 (dwcfg-levels c))
+           (within (dwgraphindex-nodes x) 0 (dwcfg-upper-nodes c)) (within (dwgraphindex-edges x) 0 (dwcfg-upper-edges c))
+           (u32s (dwgraphindex-adj x) (fx* n deg)) (adj-ok (dwgraphindex-adj x) 0 (fx* n deg) n)
+           (if (fx= lm 0)
+             (and (fx= (dwgraphindex-nodes x) 0) (fx= (dwgraphindex-edges x) 0) (within (dwgraphindex-entry x) 0 (fx- n 1))
+                  (null (dwgraphindex-offs x)) (null (dwgraphindex-rows x)) (null (dwgraphindex-cols x))
+                  (null (dwgraphindex-ids x)) (null (dwgraphindex-down x)))
+             (upper-ok x n)))))
+
+  ;; ---- kernels ----
+
+  ;; A kernel parameter or a field of an argument block: 64 bits, 32 bits, or the bits of an f32.
+  (data DwArg (A64 (v int)) (A32 (v i64)) (AF (v i64)))
+  ;; Parameter kinds of the 38 kernels in table order (p 64-bit, u 32-bit, f f32). The last one is the warm-up flag: a
+  ;; kernel that sees a nonzero flag returns at once.
+  (def- kernel-sigs () -> (vec str)
+    #("ppppupu" "puppuu" "ppppupu" "pppu" "ppppuuuuu" "pppu" "ppppu" "ppupppppu" "ppuupppu" "pppu" "pppppuuuupppppppu"
+      "ppupu" "ppupu" "ppuu" "ppppppupu" "ppppppuuuupppu" "pppu" "pppuu" "pppuuppuppppu" "ppppu" "ppppu" "ppppu"
+      "pppuuppupppu" "pppuuppuppppppppu" "ppuuppu" "pppppppu" "pppuppppu" "pppuuupppppppu" "ppppppppppu" "pupu" "pppfu"
+      "ppppppppuuuuuuuuuppu" "puuuuupppu" "pppuuuuuuuppu" "pppuuppu" "pppuuuuuuuuupu" "pppppppppuuuuuuuuuuppu"
+      "ppppppppppppppuuuuuuuuuuuuuuupupupppu"))
+  ;; Number of kernels.
+  (def dw-kernel-count () -> i64 38)
+  ;; Parameter kinds of kernel k.
+  (def dw-kernel-sig ((k i64)) -> str (at (kernel-sigs) k))
+  ;; PTX module of kernel k: 0 scan, filter and sort; 1 join, aggregation and Q6; 2 vectors.
+  (def dw-kernel-module ((k i64)) -> i64 (cond ((fx< k 17) 0) ((fx< k 30) 1) (t 2)))
+  ;; Threads of a warm-up block.
+  (def dw-kernel-block ((k i64)) -> i64 (cond ((fx= k 3) 1) ((or (fx= k 4) (fx= k 30)) 32) (t 256)))
+  ;; Tags the values vs with the kinds of sig from i on and ends with the warm-up flag; nil when the count or a width is
+  ;; wrong.
+  (def- tag-args ((sig str) (i i64) (vs (list int)) (flag i64) (acc (list DwArg))) -> (? (list DwArg))
+    (let ((last (fx= (fx+ i 1) (len sig))))
+      (cond ((or last (null vs)) (if (and last (null vs)) (reverse (cons (A32 flag) acc)) nil))
+            ((not (if (fx= (byte sig i) 112) (dw-u64-ok (car vs)) (dw-u32-ok (car vs)))) nil)
+            (t
+             (tag-args sig (fx+ i 1) (cdr vs) flag
+                       (cons (cond ((fx= (byte sig i) 112) (A64 (car vs)))
+                                   ((fx= (byte sig i) 102) (AF (dw-fix (car vs))))
+                                   (t (A32 (dw-fix (car vs)))))
+                             acc))))))
+  ;; Typed parameters of a launch of kernel k from its plain values, or nil when they do not fit the kernel.
+  (def dw-kernel-args ((k i64) (vs (list int))) -> (? (list DwArg)) (tag-args (dw-kernel-sig k) 0 vs 0 nil))
+  ;; A list of n zeros.
+  (def- zeros ((n i64) (acc (list int))) -> (list int) (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0 acc))))
+  ;; Parameters of a launch that only loads kernel k onto the device.
+  (def dw-kernel-warm-args ((k i64)) -> (? (list DwArg))
+    (let ((s (dw-kernel-sig k))) (tag-args s 0 (zeros (fx- (len s) 1) nil) 1 nil)))
+
+  ;; ---- allocation gate ----
+
+  ;; Allocation counts of an armed window. After create an engine must not allocate, so an armed window over any
+  ;; operator must read 0. host and cuda count allocations, callers keeps the first eight host allocations as (site .
+  ;; bytes), newest first. The other fields hold the profiler's view: on inside a window, ready once it is attached,
+  ;; driver callbacks, allocation records, errors (a lost record counts as one) and the four activity buffers in use.
+  (struct DwGate
+    (armed bool) (host i64) (cuda i64) (callers (list (pair int int))) (on bool) (ready bool) (cbs i64) (recs i64)
+    (errs int) (bufs (list bool)))
+  ;; A gate that counts nothing yet.
+  (def dw-gate-new () -> DwGate (make-dwgate nil 0 0 nil nil nil 0 0 0 (list nil nil nil nil)))
+  ;; Opens a window with zero counts, or closes it and keeps them.
+  (def dw-gate-arm ((g DwGate) (on bool)) -> DwGate
+    (if on (->> g (gate-counts 0 0 nil) (gate-armed t)) (dwgate-with-armed g nil)))
+  ;; The gate with its armed flag set.
+  (def- gate-armed ((on bool) (g DwGate)) -> DwGate (dwgate-with-armed g on))
+  ;; The gate with new allocation counts.
+  (def- gate-counts ((host i64) (cuda i64) (callers (list (pair int int))) (g DwGate)) -> DwGate
+    (dwgate-with-callers (dwgate-with-cuda (dwgate-with-host g host) cuda) callers))
+  ;; Counts a host allocation of n bytes made at site.
+  (def dw-gate-host ((g DwGate) (site int) (n int)) -> DwGate
+    (if (dwgate-armed g)
+      (let ((h (dwgate-host g)))
+        (gate-counts (fx+ h 1) (dwgate-cuda g) (if (fx< h 8) (cons (cons site n) (dwgate-callers g)) (dwgate-callers g)) g))
+      g))
+  ;; Counts a device, pinned or module allocation.
+  (def dw-gate-cuda ((g DwGate)) -> DwGate (if (dwgate-armed g) (dwgate-with-cuda g (fx+ (dwgate-cuda g) 1)) g))
+  ;; Host allocation i of the window as (site . bytes), or nil.
+  (def dw-gate-caller ((g DwGate) (i i64)) -> (? (pair int int))
+    (let ((n (len (dwgate-callers g)))) (if (or (fx< i 0) (fx>= i n)) nil (nth (fx- (fx- n 1) i) (dwgate-callers g)))))
+  ;; Marks the profiler as attached.
+  (def dw-gate-ready ((g DwGate)) -> DwGate (dwgate-with-ready g t))
+  ;; Adds n profiler errors.
+  (def- gate-err ((g DwGate) (n int)) -> DwGate (dwgate-with-errs g (+ (dwgate-errs g) n)))
+  ;; The buffer flags with flag i set to on.
+  (def- flag-set ((fs (list bool)) (i i64) (on bool)) -> (list bool)
+    (cond ((null fs) nil) ((fx= i 0) (cons on (cdr fs))) (t (cons (car fs) (flag-set (cdr fs) (fx- i 1) on)))))
+  ;; Index of the first free buffer from i on, or -1.
+  (def- flag-free ((fs (list bool)) (i i64)) -> i64 (cond ((null fs) -1) ((car fs) (flag-free (cdr fs) (fx+ i 1))) (t i)))
+  ;; Takes a free activity buffer: (index . gate), index -1 and one error when all four are in use.
+  (def dw-gate-buf-take ((g DwGate)) -> (pair i64 DwGate)
+    (let ((i (flag-free (dwgate-bufs g) 0)))
+      (if (fx< i 0) (cons -1 (gate-err g 1)) (cons i (dwgate-with-bufs g (flag-set (dwgate-bufs g) i t))))))
+  ;; Returns buffer i after its records were walked; rc 12 (end of records) is the only clean end of a walk.
+  (def dw-gate-buf-done ((g DwGate) (i i64) (rc i64)) -> DwGate
+    (let ((h (if (fx= rc 12) g (gate-err g 1)))) (if (fx< i 0) h (dwgate-with-bufs h (flag-set (dwgate-bufs h) i nil)))))
+  ;; Counts an activity record when it is a memory record (kind 49) of an allocation (operation 1).
+  (def dw-gate-record ((g DwGate) (kind i64) (op i64)) -> DwGate
+    (if (and (dwgate-on g) (fx= kind 49) (fx= op 1)) (dwgate-with-recs g (fx+ (dwgate-recs g) 1)) g))
+  ;; Counts the entry (site 0) of a driver call (domain 1) that allocates.
+  (def dw-gate-callback ((g DwGate) (domain i64) (id i64) (site i64)) -> DwGate
+    (if (and (dwgate-on g) (fx= domain 1) (fx= site 0) (member id (list 243 598 294 549 19 20)))
+      (dwgate-with-cbs g (fx+ (dwgate-cbs g) 1))
+      g))
+  ;; Accounts a buffer flush: a failed flush, a failed query for lost records and each lost record are errors.
+  (def dw-gate-rc ((g DwGate) (flush i64) (query i64) (lost int)) -> DwGate
+    (let ((h (if (fx= flush 0) g (gate-err g 1))))
+      (cond ((not (fx= query 0)) (gate-err h 1)) ((> lost 0) (gate-err h lost)) (t h))))
+  ;; Opens or closes the profiler window with the results of the flush at its edge. Opening clears the counts first.
+  ;; Without an attached profiler nothing changes.
+  (def dw-gate-window ((g DwGate) (on bool) (flush i64) (query i64) (lost int)) -> DwGate
+    (cond ((not (dwgate-ready g)) g)
+          (on (dwgate-with-on (dw-gate-rc (dwgate-with-errs (dwgate-with-recs (dwgate-with-cbs g 0) 0) 0) flush 0 0) t))
+          (t (dwgate-with-on (dw-gate-rc g flush query lost) nil)))))
