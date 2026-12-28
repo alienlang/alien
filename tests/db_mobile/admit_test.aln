@@ -226,5 +226,38 @@
            (lambda (row)
              (err= (ad/admit-search-delta (at row 0) (at row 1) (at row 2) (at row 3) 10000 3670016) (at row 4)))))))
 
+;; Compare all 15 fields, including unexported fields, to catch a dropped or misordered constructor argument.
+(def- g-stage-ledger-fields () -> bool
+  (let ((sl (ad/make-storageledger 101 102 103 104 t 106 107 108 4096 3 4 112 t 114 115)))
+    (match (ad/ledger-stage-frame sl 17 120)
+      ((res/Err _) nil)
+      ((res/Ok staged) (equal staged (ad/make-storageledger 118 102 103 104 t 106 107 120 4113 3 4 112 t 114 115))))))
+
+;; Pin overflow priority and the deficit/reclamation boundary independently of the normal ledger fixtures.
+(def- g-frame-error-order () -> bool
+  (let* ((mx (dbt/DB-U60-MAX))
+         (rot (ad/ADMIT-ROTATION-OVERHEAD))
+         (ckpt-fit (fx- mx rot))
+         (normal (ad/storage-ledger-empty ckpt-fit))
+         (cap (ad/make-storageledger 0 0 0 0 nil 0 0 0 36 13 1 0 nil 0 0))
+         (over (ad/make-storageledger mx 1 0 0 nil 0 0 0 36 13 1 0 t 0 0))
+         (deficit (ad/make-storageledger mx 0 0 0 nil 0 0 0 36 1 1 0 nil 0 0))
+         (more (ad/make-storageledger mx 0 0 0 nil 0 0 0 36 1 1 0 t 0 0))
+         (exact (ad/make-storageledger 30 6 1 3 t 0 10 0 36 1 1 0 nil 0 0)))
+    (and (err= (ad/admit-frame-storage over mx 0 0) 3)
+         (err= (ad/admit-frame-storage cap mx 0 mx) 3)
+         (err= (ad/admit-frame-storage cap mx 1 ckpt-fit) 2)
+         ;; On a normal ledger, the reserve fits exactly but one byte on top of it overflows.
+         (fx= (ad/storage-reserve normal ckpt-fit) mx)
+         (err= (ad/admit-frame-storage normal mx 0 ckpt-fit) 0)
+         (err= (ad/admit-frame-storage normal mx 1 ckpt-fit) 3)
+         (err= (ad/admit-frame-storage deficit 0 0 0) 3)
+         (err= (ad/admit-frame-storage more 0 0 0) 2)
+         (err= (ad/admit-frame-storage exact (fx+ rot 40) 0 0) 0)
+         (err= (ad/admit-frame-storage exact (fx+ rot 39) 0 0) 2)
+         (err= (ad/admit-frame-storage exact (fx+ rot 36) 0 0) 3))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
-(def main () -> i64 (run-groups (list g-errors g-storage-ledger g-ckpt-rotate g-heap-rebuild g-stage-normal-misc) 1))
+(def main () -> i64
+  (run-groups (list g-errors g-storage-ledger g-ckpt-rotate g-heap-rebuild g-stage-normal-misc
+                    g-frame-error-order g-stage-ledger-fields) 1))
