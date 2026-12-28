@@ -12,6 +12,7 @@
 (module leaf_cabi_w4g
   (import sh :as sh)
   (import str :as s)
+  (import leaf_cabi_pool :as pool)
   (import cabi_host_build :as hb)
   (export w4g-run)
   ;; Record one pass or fail check and update `(pass fail mand-skip opt-skip)` state.
@@ -45,8 +46,25 @@
       (t nil)))
 
   ;; Build one target object with `--verify-ir`; alien is the CLI path or an argv prefix (the compiler's object CLI).
-  (def w4g-build-res (alien src tgt flags out) (!fs-ro !exec)
-    (w4g-run-cmd (append (if (pairp alien) alien (list alien)) (append (list "--target" tgt) (append flags (list "--out-obj" out "--file" src))))))
+  (def w4g-build-res (m alien src tgt flags out)
+    (let ((r (pool/pool-lookup m out))) (if (null r) (vec 1 "" "build not attempted") (vec (at r 1) (at r 2) (at r 3)))))
+  ;; Bounded pool width for the parallel build pre-pass: LEAF_CABI_JOBS (1..4) when set, else 2 when the outer
+  ;; runner is active (ALIEN_MT_JOBS is set), else min(4, nproc). The 2-wide fallback keeps outer-parallel CI RAM
+  ;; well below 8 GiB.
+  ;; Pool width is pool/pool-jobs (shared bounded pool).
+  ;; Argv of one `w4g-build-res` job for target with flags into out, mirroring `w4g-build-res` order.
+  (def w4g-obj-argv (alien src tgt flags out)
+    (append (if (pairp alien) alien (list alien)) (append (list "--target" tgt) (append flags (list "--out-obj" out "--file" src)))))
+
+  ;; Delete every output whose parallel build failed so no partial lingers.
+  ;; One parallel build spec #(tag argv nil nil 180).
+  (def w4g-par-spec (alien src tgt flags out)
+    (vec (cat tgt ":" out) (w4g-obj-argv alien src tgt flags out) nil nil 180))
+
+  ;; Run `specs` (parallel build jobs) with the bounded pool, then delete failed outputs. Returns the (path -> (rc, stdout, stderr)) map.
+  (def w4g-par-builds (specs outs) (!io !fs-ro !exec !actors !try)
+    (pool/pool-commands specs outs))
+
   ;; Argv prefix of the compiler's object CLI, which also takes the harness flag `--leaf-force-loopraw`.
   (def w4g-objcli (comp) (list comp "--call" "xa-compile-air-obj-cli" "--"))
 
@@ -67,7 +85,7 @@
   (def w4g-slow-flags () (w4g-slow-flags-loop (w4g-slow-names) nil))
 
   ;; Live x86-64 ELF parity arm (SysV gs:, Linux --lib-tc=r15, or Android tc-r15).
-  (def w4g-live-x64 (st bld host-alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
+  (def w4g-live-x64 (st m bld host-alien oc gcc dir tag tgt extra) (!io !fs-ro !exec !actors !try)
     (let* ((src (cat (w4g-fix) "/pc_w4g.aln"))
            (host (cat (w4g-fix) "/hosts/host_w4g.aln"))
            (rt (cat dir "/w4g_x64_rt.o"))
@@ -75,7 +93,7 @@
            (obj (cat dir "/w4g_" tag ".o"))
            (gobj (cat dir "/w4g_" tag "_g.o"))
            (exe (cat dir "/w4g_" tag "_exe"))
-           (br (w4g-build-res bld src tgt
+           (br (w4g-build-res m bld src tgt
                  (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") extra) obj))
            (hr (cond ((not (w4g-ok-p br)) br)
                      ((sh/file-p hobj) (vec 0 "" ""))
@@ -91,7 +109,7 @@
                        " fast == slow == C reference, 2^56 bound, Tier-2 bailout") ok)))
 
   ;; Live freestanding AArch64 parity arm under qemu-aarch64.
-  (def w4g-live-a64 (st alien dir) (!io !fs-ro !exec)
+  (def w4g-live-a64 (st m alien dir) (!io !fs-ro !exec !actors !try)
     (let* ((oc (w4g-tool "OBJCOPY" '("llvm-objcopy" "aarch64-linux-gnu-objcopy")
                  '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/llvm-objcopy" "/usr/bin/aarch64-linux-gnu-objcopy")))
            (clang (w4g-tool "CLANG" '("clang") '("/opt/llvm/bin/clang" "/usr/bin/clang")))
@@ -106,7 +124,7 @@
                (ho (cat dir "/w4g_a64_host.o"))
                (so (cat dir "/w4g_a64_stub.o"))
                (exe (cat dir "/w4g_a64_exe"))
-               (br (w4g-build-res alien src "aarch64-linux"
+               (br (w4g-build-res m alien src "aarch64-linux"
                      '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") obj))
                (gr (if (w4g-ok-p br) (w4g-run-cmd (append (cons oc (w4g-slow-flags)) (list obj gobj))) br))
                (hr (if (w4g-ok-p gr)
@@ -121,14 +139,14 @@
           (w4g-chk st "W4G live aarch64-linux (qemu-aarch64): --verify-ir, raw c-ptr fast paths with zero TC reads, real Tier-2 bailouts" ok)))))
 
   ;; Live Win64 COFF ms_abi parity arm.
-  (def w4g-live-win64 (st bld host-alien gcc dir tag extra) (!io !fs-ro !exec)
+  (def w4g-live-win64 (st m bld host-alien gcc dir tag extra) (!io !fs-ro !exec)
     (let* ((src (cat (w4g-fix) "/pc_w4g.aln"))
            (host (cat (w4g-fix) "/hosts/host_w4g_win64.aln"))
            (bridge (cat (w4g-fix) "/win64_msabi_bridge.c"))
            (obj (cat dir "/w4g_" tag ".obj"))
            (hobj (cat dir "/w4g_win64_host.o"))
            (exe (cat dir "/w4g_win64_exe"))
-           (br (w4g-build-res bld src "x86-64-pc-windows-msvc"
+           (br (w4g-build-res m bld src "x86-64-pc-windows-msvc"
                  (append '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir" "--win64-leaf-tier2") extra) obj))
            (cr (cond
                  ((not (w4g-ok-p br)) br)
@@ -145,26 +163,37 @@
                        ": --verify-ir, raw c-ptr leaves zero-TlsGetValue + LastError, stack pointer >= 2^56 bails, Tier-2 bail") ok)))
   ;; The forced object differs from the default one: the machine-level choice drops at least one loop-raw clone there
   ;; (`w4g_mix` on x86-64), so the forced arms execute code the default build never emits.
-  (def w4g-forced-differs (st comp dir tgt extra) (!io !fs-ro !exec)
+  (def w4g-forced-differs (st m comp dir tgt extra) (!io !fs-ro !exec !actors !try)
     (let* ((src (cat (w4g-fix) "/pc_w4g.aln")) (fl '("-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"))
            (a (cat dir "/w4g_def_" tgt ".o")) (b (cat dir "/w4g_frc_" tgt ".o"))
-           (ra (w4g-build-res (w4g-objcli comp) src tgt (append fl extra) a))
-           (rb (w4g-build-res (w4g-objcli comp) src tgt (append fl (append extra '("--leaf-force-loopraw"))) b)))
+           (m (pool/pool-build m (list (w4g-par-spec (w4g-objcli comp) src tgt (append fl extra) a) (w4g-par-spec (w4g-objcli comp) src tgt (append fl (append extra '("--leaf-force-loopraw"))) b)) (list a b)))
+           (ra (w4g-build-res m (w4g-objcli comp) src tgt (append fl extra) a))
+           (rb (w4g-build-res m (w4g-objcli comp) src tgt (append fl (append extra '("--leaf-force-loopraw"))) b)))
       (w4g-chk st (cat "W4G " tgt ": --leaf-force-loopraw emits loop-raw clones the default machine-level choice drops")
         (and (w4g-ok-p ra) (w4g-ok-p rb) (not (equal (read-file a) (read-file b)))))))
 
   ;; Entrypoint called by tests/multi_target/leaf_cabi/leaf_cabi_test.aln.
-  (def w4g-run (st comp alien dir) (!io !fs !fs-ro !exec)
+  (def w4g-run (st comp alien dir) (!io !fs !fs-ro !exec !actors !try)
     (let ((oc (w4g-tool "OBJCOPY" '("objcopy" "llvm-objcopy") '("/usr/bin/objcopy" "/usr/bin/llvm-objcopy")))
           (gcc (w4g-tool "CC" '("gcc" "cc" "clang") '("/usr/bin/gcc" "/usr/bin/cc" "/usr/bin/clang"))))
       (if (or (null oc) (null gcc))
         (w4g-skip st "W4G live parity suite" "objcopy or gcc")
-        (let* ((s1 (w4g-live-x64 st alien alien oc gcc dir "sysv" "x86-64-linux" nil))
-               (s2 (w4g-live-x64 s1 alien alien oc gcc dir "r15" "x86-64-linux" '("--lib-tc=r15")))
-               (s3 (w4g-live-x64 s2 alien alien oc gcc dir "android" "x86-64-linux-android" nil))
-               (s4 (w4g-live-a64 s3 alien dir))
-               (s5 (w4g-live-win64 s4 alien alien gcc dir "win64" nil))
-               (s6 (w4g-forced-differs s5 comp dir "x86-64-linux" nil))
-               (s7 (w4g-forced-differs s6 comp dir "x86-64-pc-windows-msvc" '("--win64-leaf-tier2")))
-               (s8 (w4g-live-x64 s7 (w4g-objcli comp) alien oc gcc dir "sysv-forced" "x86-64-linux" '("--leaf-force-loopraw"))))
-          (w4g-live-win64 s8 (w4g-objcli comp) alien gcc dir "win64-forced" '("--leaf-force-loopraw")))))))
+        (let* ((m (w4g-par-builds
+                   (list (w4g-par-spec alien (cat (w4g-fix) "/pc_w4g.aln") "x86-64-linux" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") (cat dir "/w4g_sysv.o"))
+                         (w4g-par-spec alien (cat (w4g-fix) "/pc_w4g.aln") "x86-64-linux" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir" "--lib-tc=r15") (cat dir "/w4g_r15.o"))
+                         (w4g-par-spec alien (cat (w4g-fix) "/pc_w4g.aln") "x86-64-linux-android" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") (cat dir "/w4g_android.o"))
+                         (w4g-par-spec alien (cat (w4g-fix) "/pc_w4g.aln") "aarch64-linux" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir") (cat dir "/w4g_a64.o"))
+                         (w4g-par-spec (w4g-objcli comp) (cat (w4g-fix) "/pc_w4g.aln") "x86-64-linux" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir" "--leaf-force-loopraw") (cat dir "/w4g_sysv-forced.o"))
+                         (w4g-par-spec (w4g-objcli comp) (cat (w4g-fix) "/pc_w4g.aln") "x86-64-pc-windows-msvc" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir" "--win64-leaf-tier2" "--leaf-force-loopraw") (cat dir "/w4g_win64-forced.obj"))
+                         (w4g-par-spec alien (cat (w4g-fix) "/pc_w4g.aln") "x86-64-pc-windows-msvc" (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi" "--verify-ir" "--win64-leaf-tier2") (cat dir "/w4g_win64.obj")))
+                   (list (cat dir "/w4g_sysv.o") (cat dir "/w4g_r15.o") (cat dir "/w4g_android.o")
+                         (cat dir "/w4g_a64.o") (cat dir "/w4g_win64.obj") (cat dir "/w4g_sysv-forced.o") (cat dir "/w4g_win64-forced.obj"))))
+               (s1 (w4g-live-x64 st m alien alien oc gcc dir "sysv" "x86-64-linux" nil))
+               (s2 (w4g-live-x64 s1 m alien alien oc gcc dir "r15" "x86-64-linux" '("--lib-tc=r15")))
+               (s3 (w4g-live-x64 s2 m alien alien oc gcc dir "android" "x86-64-linux-android" nil))
+               (s4 (w4g-live-a64 s3 m alien dir))
+               (s5 (w4g-live-win64 s4 m alien alien gcc dir "win64" nil))
+               (s6 (w4g-forced-differs s5 m comp dir "x86-64-linux" nil))
+               (s7 (w4g-forced-differs s6 m comp dir "x86-64-pc-windows-msvc" '("--win64-leaf-tier2")))
+               (s8 (w4g-live-x64 s7 m (w4g-objcli comp) alien oc gcc dir "sysv-forced" "x86-64-linux" '("--leaf-force-loopraw"))))
+          (w4g-live-win64 s8 m (w4g-objcli comp) alien gcc dir "win64-forced" '("--leaf-force-loopraw")))))))

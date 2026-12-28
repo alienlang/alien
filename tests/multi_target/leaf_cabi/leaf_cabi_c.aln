@@ -29,6 +29,7 @@
 (module leaf_cabi_c
   (import sh :as sh)
   (import str :as s)
+  (import leaf_cabi_pool :as pool)
   (import cabi_host_build :as hb)
   (export lcc-partc)
 
@@ -79,10 +80,26 @@
   (def lcc-fix () "tests/multi_target/fixtures/leaf_cabi")
 
   ;; Build src for target with flags into out: true on success. Win64 builds opt in to Tier-2 bailout leaves
-  ;; (`--win64-leaf-tier2`), so every target expects the same tiers.
-  (def lcc-build (alien src target flags out) (!fs-ro !exec)
-    (lcc-ok-p (lcc-run (append (list alien "--file" src "--target" target "--out-obj" out)
-                               (if (equal target "x86-64-pc-windows-msvc") (cons "--win64-leaf-tier2" flags) flags)))))
+  ;; (`--win64-leaf-tier2`), so every target expects the same tiers. Builds run once in the pool before any
+  ;; check; this only reads this run's in-memory map.
+  (def lcc-build (m alien src target flags out)
+    (pool/pool-built-p m out))
+
+  ;; Pool width is pool/pool-jobs (shared bounded pool; LEAF_CABI_JOBS 1..4, else min(4, nproc) when
+  ;; ALIEN_MT_JOBS is unset or "1", else 2 when greater than 1).
+
+  ;; Argv of one `lcc-build` job for target with base flags into out, mirroring its Win64 Tier-2 opt-in and order.
+  (def lcc-obj-argv (alien src target flags out)
+    (append (list alien "--file" src "--target" target "--out-obj" out)
+            (if (equal target "x86-64-pc-windows-msvc") (cons "--win64-leaf-tier2" flags) flags)))
+
+  ;; One parallel build spec #(tag argv nil nil 300) for `lcc-obj-argv` inputs.
+  (def lcc-par-spec (alien src target flags out)
+    (vec (cat target ":" out) (lcc-obj-argv alien src target flags out) nil nil 300))
+
+  ;; Run `specs` once in the bounded pool; returns the (path -> (rc, stdout, stderr)) map.
+  (def lcc-par-builds (specs outs) (!io !fs-ro !exec !actors !try)
+    (pool/pool-commands specs outs))
   (def lcc-strict () (list "-O2" "--lib" "--strict-c-abi" "--strict-types" "--caps" "ffi"))
 
   ;; Decoded records `(name tier c-off c-len fast-off fast-len slow-off slow-len)` of an object, via the Section 6.3
@@ -121,21 +138,24 @@
 
   ;; Link Pure-Alien host host (fixtures dir) against obj for x86-64 glibc: exe on success, nil otherwise. extra are
   ;; additional asm sources linked with cabi_x64_rt.als.
-  (def lcc-ahost-x64 (tools arun dir obj host tag extra) (!fs-ro !exec) (lcc-ahost-x64-g tools arun dir obj host tag extra nil))
+  (def lcc-ahost-x64 (m tools arun dir obj host tag extra) (!io !fs-ro !exec !actors !try) (lcc-ahost-x64-g m tools arun dir obj host tag extra nil))
   ;; lcc-ahost-x64 with extra Alien host flags aflags.
-  (def lcc-ahost-x64-g (tools arun dir obj host tag extra aflags) (!fs-ro !exec)
+  (def lcc-ahost-x64-g (m tools arun dir obj host tag extra aflags) (!io !fs-ro !exec !actors !try)
     (let* ((oc (nth 0 tools)) (gcc (nth 1 tools)) (alien (nth 8 tools))
-           (go (cat dir "/" tag "_aglob.o")) (ho (cat dir "/" tag "_ahost.o")) (rt (cat dir "/" tag "_rt.o")) (exe (cat dir "/" tag "_ahost")))
-      (if (and (lcc-globalize-a oc obj go (lcc-records arun obj))
-               (lcc-build-host alien "x86-64-linux" host ho aflags)
-               (lcc-ok-p (hb/x64-rt-obj alien rt))
-               (lcc-ok-p (lcc-run (append (list gcc "-no-pie" "-o" exe ho rt)
-                                          (append extra (list go "-lm" "-pthread"))))))
+           (go (cat dir "/" tag "_aglob.o")) (ho (cat dir "/" tag "_ahost.o")) (rt (cat dir "/" tag "_rt.o")) (exe (cat dir "/" tag "_ahost"))
+           (g-ok (lcc-globalize-a oc obj go (lcc-records arun obj)))
+           (h-ok (lcc-build-host alien "x86-64-linux" host ho aflags))
+           (r-ok (lcc-ok-p (hb/x64-rt-obj alien rt)))
+           (l-ok (if (and g-ok h-ok r-ok)
+                     (lcc-ok-p (lcc-run (append (list gcc "-no-pie" "-o" exe ho rt)
+                                          (append extra (list go "-lm" "-pthread")))))
+                     nil)))
+      (if (and g-ok h-ok r-ok l-ok)
         exe
         nil)))
 
   ;; Link Pure-Alien host host against obj for freestanding aarch64-linux (qemu-aarch64): exe on success, nil otherwise.
-  (def lcc-ahost-a64 (tools arun dir obj host tag extra) (!fs-ro !exec)
+  (def lcc-ahost-a64 (m tools arun dir obj host tag extra) (!io !fs-ro !exec !actors !try)
     (let* ((oc (nth 0 tools)) (clang (nth 4 tools)) (lld (nth 5 tools)) (alien (nth 8 tools))
            (go (cat dir "/" tag "_aglob.o")) (ho (cat dir "/" tag "_ahost.o")) (so (cat dir "/" tag "_astub.o")) (exe (cat dir "/" tag "_ahost"))
            (xo (lcc-a64-objs clang dir tag extra 0 nil)))
@@ -218,9 +238,9 @@
   ;; Live x86-64 SysV and Android
   ;; ===========================================================================================================
 
-  (def lcc-x64-live (st tools arun dir target obj) (!io !fs !fs-ro !exec)
+  (def lcc-x64-live (st m tools arun dir target obj) (!io !fs !fs-ro !exec !actors !try)
     (let* ((gdb (nth 2 tools)) (nm (nth 3 tools))
-           (exe (lcc-ahost-x64 tools arun dir obj "host_pc_x64.aln" (cat "host_" target) (list (cat (lcc-fix) "/cs_x64.S"))))
+           (exe (lcc-ahost-x64 m tools arun dir obj "host_pc_x64.aln" (cat "host_" target) (list (cat (lcc-fix) "/cs_x64.S"))))
            (ok (not (null exe)))
            (s1 (lcc-chk st (cat target ": Part C Pure-Alien host links against the globalized object") ok)))
       (if (not ok)
@@ -256,11 +276,15 @@
     (if (null gs) st (lcc-groups (lcc-chk st (cat (nth 1 (car gs)) " [" target "]") (s/contains out (nth 0 (car gs)))) target out (cdr gs))))
 
   ;; Test #7b host (no --strict-c-abi) and Test #15a f64 host on x86-64.
-  (def lcc-x64-extra (st tools arun alien dir target) (!io !fs !fs-ro !exec)
+  (def lcc-x64-extra (st m tools arun alien dir target) (!io !fs !fs-ro !exec !actors !try)
     (let* ((gdb (nth 2 tools)) (nm (nth 3 tools))
            (ns (cat dir "/pcns_" target ".o"))
-           (b1 (lcc-build alien (cat (lcc-fix) "/pc_ns.aln") target (list "-O2" "--lib" "--caps" "ffi") ns))
-           (nse (if b1 (lcc-ahost-x64 tools arun dir ns "host_ns.aln" (cat "hostns_" target) nil) nil))
+           (fo (cat dir "/pcf64_" target ".o"))
+           (m (pool/pool-build m (list (lcc-par-spec alien (cat (lcc-fix) "/pc_ns.aln") target (list "-O2" "--lib" "--caps" "ffi") ns)
+                                       (lcc-par-spec alien (cat (lcc-fix) "/pc_f64.aln") target (list "-O2" "--lib") fo))
+                             (list ns fo)))
+           (b1 (lcc-build m alien (cat (lcc-fix) "/pc_ns.aln") target (list "-O2" "--lib" "--caps" "ffi") ns))
+           (nse (if b1 (lcc-ahost-x64 m tools arun dir ns "host_ns.aln" (cat "hostns_" target) nil) nil))
            (s1 (lcc-chk st (cat "T7b " target ": without --strict-c-abi, C i64 <-> Alien i64 fast vs forced-slow parity (2^60 traps like the slow path)")
                  (and nse (lcc-marked-ok (list nse "parity") "NS_OK"))))
            (s2 (cond
@@ -268,8 +292,8 @@
                  ((null gdb) (lcc-opt-skip s1 (cat "T7b " target " nar_id(2^60) debug counter") "gdb"))
                  (t (lcc-count-chk s1 (cat "T7b " target " nar_id(2^60): tagged-61-signed entry gate declines to the slow path") (lcc-gc gdb nm dir nse "id60" "nar_id") '(0 1)))))
            (fo (cat dir "/pcf64_" target ".o"))
-           (b2 (lcc-build alien (cat (lcc-fix) "/pc_f64.aln") target (list "-O2" "--lib") fo))
-           (fe (if b2 (lcc-ahost-x64 tools arun dir fo "host_f64.aln" (cat "hostf64_" target) (list (cat (lcc-fix) "/w4a3_cs_x64.S"))) nil)))
+           (b2 (lcc-build m alien (cat (lcc-fix) "/pc_f64.aln") target (list "-O2" "--lib") fo))
+           (fe (if b2 (lcc-ahost-x64 m tools arun dir fo "host_f64.aln" (cat "hostf64_" target) (list (cat (lcc-fix) "/w4a3_cs_x64.S"))) nil)))
       (lcc-chk s2 (cat "T15a " target ": selected f64 arms bit-identical on the fast call and the forced-slow call (+-0, +-inf, subnormal, 1.5, NaN payload)")
         (and fe (lcc-marked-ok (list fe) "F64_OK")))))
 
@@ -277,11 +301,11 @@
   ;; Live AArch64 Linux (qemu-aarch64, freestanding host)
   ;; ===========================================================================================================
 
-  (def lcc-a64-live (st tools arun dir obj) (!io !fs !fs-ro !exec)
+  (def lcc-a64-live (st m tools arun dir obj) (!io !fs !fs-ro !exec !actors !try)
     (let* ((nm (nth 3 tools)) (clang (nth 4 tools)) (lld (nth 5 tools)) (qemu (nth 6 tools)))
       (if (or (null clang) (null lld) (null qemu))
         (lcc-opt-skip st "AArch64 Part C live host" "clang, ld.lld or qemu-aarch64")
-        (let* ((exe (lcc-ahost-a64 tools arun dir obj "host_pc_a64.aln" "host_a64" (list (cat (lcc-fix) "/cs_a64.S"))))
+        (let* ((exe (lcc-ahost-a64 m tools arun dir obj "host_pc_a64.aln" "host_a64" (list (cat (lcc-fix) "/cs_a64.S"))))
                (ok (not (null exe)))
                (s1 (lcc-chk st "aarch64-linux: Part C freestanding Pure-Alien host links" ok)))
           (if (not ok)
@@ -478,11 +502,11 @@
   ;; pops, `ret`). Both paths end back in the probe at the return address the first stop unwound to. At every stop `bt`
   ;; must reach main and the probe's frame must recover all six patterns exactly; back in the probe, its own registers
   ;; must hold them.
-  (def lcc-t12-gdb (st tools arun dir target obj) (!io !fs !fs-ro !exec)
+  (def lcc-t12-gdb (st tools arun dir target obj) (!io !fs !fs-ro !exec !actors !try)
     (let ((gdb (nth 2 tools)))
       (if (null gdb)
         (lcc-opt-skip st (cat "T12 " target ": live gdb CFI stepping") "gdb")
-        (let ((exe (lcc-ahost-x64-g tools arun dir obj "host_pc_x64.aln" (cat "hostg_" target) (list (cat (lcc-fix) "/cs_x64.S")) (list "-g"))))
+        (let ((exe (lcc-ahost-x64-g nil tools arun dir obj "host_pc_x64.aln" (cat "hostg_" target) (list (cat (lcc-fix) "/cs_x64.S")) (list "-g"))))
           (if (null exe)
             (lcc-chk st (cat "T12 " target ": gdb host links") nil)
             (lcc-gdb-steps (lcc-gdb-steps st tools exe "add_ovf" "cs_add_ovf" t target) tools exe "add_ovf" "cs_add_ok" nil target))))))
@@ -613,11 +637,14 @@
   ;; Test #12 odd-save arms (Sol R2-M4) on pc_odd.aln's framed Tier-2 odd_cs: x86-64 saves rbp, rbx and r12..r15 and is
   ;; stepped live by gdb on both paths; AArch64 saves x19..x21, so its last pair still pairs a register with xzr
   ;; (`stp x21, xzr` / `ldp x21, xzr`), and every PC of its fast range must match the frame simulation in both CFI sections.
-  (def lcc-t12-odd (st tools arun alien dir) (!io !fs !fs-ro !exec)
+  (def lcc-t12-odd (st m tools arun alien dir) (!io !fs !fs-ro !exec !actors !try)
     (let* ((oc (nth 0 tools)) (gcc (nth 1 tools)) (od (nth 7 tools)) (src (cat (lcc-fix) "/pc_odd.aln"))
            (xo (cat dir "/odd_x64_g.o")) (ao (cat dir "/odd_a64_g.o")) (xg (cat dir "/odd_x64_glob.o"))
            (ho (cat dir "/host_odd.o")) (exe (cat dir "/host_odd"))
-           (bx (lcc-build alien src "x86-64-linux" (append (lcc-strict) (list "-g")) xo)) (ba (lcc-build alien src "aarch64-linux" (append (lcc-strict) (list "-g")) ao))
+           (m (pool/pool-build m (list (lcc-par-spec alien src "x86-64-linux" (append (lcc-strict) (list "-g")) xo)
+                                       (lcc-par-spec alien src "aarch64-linux" (append (lcc-strict) (list "-g")) ao))
+                                  (list xo ao)))
+           (bx (lcc-build m alien src "x86-64-linux" (append (lcc-strict) (list "-g")) xo)) (ba (lcc-build m alien src "aarch64-linux" (append (lcc-strict) (list "-g")) ao))
            (rx (if bx (lcc-records arun xo) nil)) (ra (if ba (lcc-records arun ao) nil)) (x (lcc-rec rx "odd_cs")) (a (lcc-rec ra "odd_cs"))
            (adis (if a (lcc-dis od ao (nth 4 a) (nth 5 a)) ""))
            (s1 (lcc-chk st "T12 pc_odd.aln odd_cs is a framed Tier-2 leaf on x86-64-linux (pushes rbx and r12..r15) and aarch64-linux (stp x19, x20 plus the odd stp x21, xzr pair)"
@@ -818,7 +845,7 @@
   ;; Entry
   ;; ===========================================================================================================
 
-  (def lcc-partc (st comp alien dir) (!io !fs !fs-ro !exec)
+  (def lcc-partc (st comp alien dir) (!io !fs !fs-ro !exec !actors !try)
     (let* ((arun (cat (sh/dirname alien) "/alien-run"))
            (od (lcc-tool "LLVM_OBJDUMP" '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump")))
            (oc (lcc-tool "LLVM_OBJCOPY" '("llvm-objcopy") '("/opt/llvm/bin/llvm-objcopy" "/usr/bin/llvm-objcopy")))
@@ -835,7 +862,11 @@
         (lcc-skip s0 "Part C object and live groups" "llvm-objdump, llvm-objcopy, llvm-nm or gcc")
         (let* ((src (cat (lcc-fix) "/pc.aln"))
                (tgs '("x86-64-linux" "x86-64-linux-android" "x86-64-pc-windows-msvc" "aarch64-linux" "aarch64-linux-android" "aarch64-apple-darwin"))
-               (objs (lcc-build-all alien src dir tgs nil))
+               (m (lcc-par-builds (append (lcc-build-specs alien src dir tgs (lcc-strict) nil)
+                                             (list (lcc-par-spec alien src "x86-64-linux" (append (lcc-strict) (list "-g")) (cat dir "/pcg_g_x64.o"))
+                                                   (lcc-par-spec alien src "aarch64-linux" (append (lcc-strict) (list "-g")) (cat dir "/pcg_g_a64.o"))))
+                                      (append (lcc-build-outs dir tgs nil) (list (cat dir "/pcg_g_x64.o") (cat dir "/pcg_g_a64.o")))))
+               (objs (lcc-build-all m alien src dir tgs nil))
                (s1 (lcc-chk s0 "Part C kernels build for 6 targets" (fx= (len objs) 6)))
                (s2 (lcc-static-tiers s1 arun dir objs))
                (w64 (cdr (lcc-assoc "x86-64-pc-windows-msvc" objs)))
@@ -844,15 +875,15 @@
                (s4 (lcc-chk s3 "T11 x86-64-pc-windows-msvc: no selected c-sym or fast range names xmm6..xmm15 (Win64 leaf frames pick XMM temporaries from (5 4 3 2 1 0))"
                      (lcc-w64-clean-p od w64 (lcc-records arun w64))))
                (s4w (lcc-w64-live s4 tools arun dir w64))
-               (s5 (lcc-x64-live s4w tools arun dir "x86-64-linux" (cdr (lcc-assoc "x86-64-linux" objs))))
-               (s6 (lcc-x64-live s5 tools arun dir "x86-64-linux-android" (cdr (lcc-assoc "x86-64-linux-android" objs))))
-               (s7 (lcc-x64-extra s6 tools arun alien dir "x86-64-linux"))
-               (s8 (lcc-x64-extra s7 tools arun alien dir "x86-64-linux-android"))
-               (s9 (lcc-a64-live s8 tools arun dir (cdr (lcc-assoc "aarch64-linux" objs))))
+               (s5 (lcc-x64-live s4w m tools arun dir "x86-64-linux" (cdr (lcc-assoc "x86-64-linux" objs))))
+               (s6 (lcc-x64-live s5 m tools arun dir "x86-64-linux-android" (cdr (lcc-assoc "x86-64-linux-android" objs))))
+               (s7 (lcc-x64-extra s6 m tools arun alien dir "x86-64-linux"))
+               (s8 (lcc-x64-extra s7 m tools arun alien dir "x86-64-linux-android"))
+               (s9 (lcc-a64-live s8 m tools arun dir (cdr (lcc-assoc "aarch64-linux" objs))))
                (s10 (lcc-t7a s9 alien dir))
                (s11 (lcc-f64-tiers s10 arun alien dir))
                (s12 (lcc-t15a-replay s11 comp alien dir))
-               (s13 (lcc-t12 s12 tools arun alien dir src))
+               (s13 (lcc-t12 s12 m tools arun alien dir src))
                (s14 (lcc-t9-replay s13 tools comp dir))
                (s14f (lcc-fixw-replay s14 tools comp dir))
                (s15 (lcc-w4a2 s14f tools arun alien dir))
@@ -871,39 +902,43 @@
 
   ;; Wave 4A-2 + B0 cross-target matrix (all 8 targets, -O2 and -O2 -g invariance, Win64 zero xmm6..15) and live
   ;; fast-vs-slow parity hosts on x86-64-linux, x86-64-linux-android, and aarch64-linux (qemu-aarch64 0-TLS).
-  (def lcc-w4a2 (st tools arun alien dir) (!io !fs !fs-ro !exec)
+  ;; The sixteen objects are independent (distinct outputs), so they are built once in a bounded pool first; the
+  ;; tier checks below then read the in-memory map (distinct outputs, deterministic order).
+  (def lcc-w4a2 (st tools arun alien dir) (!io !fs !fs-ro !exec !actors !try)
     (let* ((src (cat (lcc-fix) "/pc_w4a2.aln"))
            (tgs '("x86-64-linux" "x86-64-linux-android" "x86-64-pc-windows-msvc" "aarch64-linux"
                   "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"))
-           (s1 (lcc-w4a2-targets st tools arun alien dir src tgs)))
-      (lcc-w4a2-live s1 tools arun dir)))
+           (m (lcc-par-builds (lcc-matrix-specs alien src dir "w4a2" tgs (lcc-strict) (append (lcc-strict) (list "-g")) nil)
+                                 (lcc-matrix-outs dir "w4a2" tgs nil)))
+           (s1 (lcc-w4a2-targets st m tools arun alien dir src tgs)))
+      (lcc-w4a2-live s1 m tools arun dir)))
 
-  (def lcc-w4a2-targets (st tools arun alien dir src tgs) (!io !fs-ro !exec)
+  (def lcc-w4a2-targets (st m tools arun alien dir src tgs) (!io !fs-ro !exec)
     (if (null tgs)
       st
       (let* ((tgt (car tgs)) (od (nth 7 tools)) (o (cat dir "/w4a2_" tgt ".o")) (og (cat dir "/w4a2_" tgt "_g.o"))
              (want (lcc-w4a2-want))
-             (ok (and (lcc-build alien src tgt (lcc-strict) o) (lcc-build alien src tgt (append (lcc-strict) (list "-g")) og)))
+             (ok (and (lcc-build m alien src tgt (lcc-strict) o) (lcc-build m alien src tgt (append (lcc-strict) (list "-g")) og)))
              (r0 (if ok (lcc-records arun o) nil)) (rg (if ok (lcc-records arun og) nil))
              (s1 (lcc-chk st (cat "W4A2 " tgt ": -O2 and -O2 -g tiers match " (lcc-tiers-str r0 want))
                    (and ok (lcc-tiers-ok-p r0 want) (equal r0 rg))))
              (s2 (if (and ok (equal tgt "x86-64-pc-windows-msvc"))
                    (lcc-chk s1 "W4A2 x86-64-pc-windows-msvc: zero xmm6..xmm15 in c-sym / fast ranges" (lcc-w64-clean-p od o r0))
                    s1)))
-        (lcc-w4a2-targets s2 tools arun alien dir src (cdr tgs)))))
+        (lcc-w4a2-targets s2 m tools arun alien dir src (cdr tgs)))))
 
-  (def lcc-w4a2-live (st tools arun dir) (!io !fs !fs-ro !exec)
+  (def lcc-w4a2-live (st m tools arun dir) (!io !fs !fs-ro !exec !actors !try)
     (let* ((clang (nth 4 tools)) (lld (nth 5 tools)) (qemu (nth 6 tools))
-           (s1 (lcc-w4a2-live-x64 st tools arun dir "x86-64-linux"))
-           (s2 (lcc-w4a2-live-x64 s1 tools arun dir "x86-64-linux-android")))
+           (s1 (lcc-w4a2-live-x64 st m tools arun dir "x86-64-linux"))
+           (s2 (lcc-w4a2-live-x64 s1 m tools arun dir "x86-64-linux-android")))
       (if (or (null clang) (null lld) (null qemu))
         (lcc-opt-skip s2 "W4A2 aarch64-linux live fast-vs-slow parity" "clang, ld.lld or qemu-aarch64")
-        (let ((exe (lcc-ahost-a64 tools arun dir (cat dir "/w4a2_aarch64-linux.o") "host_w4a2.aln" "w4a2_a64" nil)))
+        (let ((exe (lcc-ahost-a64 m tools arun dir (cat dir "/w4a2_aarch64-linux.o") "host_w4a2.aln" "w4a2_a64" nil)))
           (lcc-chk s2 "W4A2 aarch64-linux (qemu): live fast == forced-slow parity with zero TC lookups (Tests #4i, #10, #15d, B0)"
             (and exe (s/contains (lcc-out (lcc-run (list qemu exe))) "W4A2_OK")))))))
 
-  (def lcc-w4a2-live-x64 (st tools arun dir tgt) (!io !fs !fs-ro !exec)
-    (let ((exe (lcc-ahost-x64 tools arun dir (cat dir "/w4a2_" tgt ".o") "host_w4a2.aln" (cat "w4a2_" tgt) nil)))
+  (def lcc-w4a2-live-x64 (st m tools arun dir tgt) (!io !fs !fs-ro !exec !actors !try)
+    (let ((exe (lcc-ahost-x64 m tools arun dir (cat dir "/w4a2_" tgt ".o") "host_w4a2.aln" (cat "w4a2_" tgt) nil)))
       (lcc-chk st (cat "W4A2 " tgt ": live fast == forced-slow parity (Tests #4i, #10, #15d, B0, negative controls)")
         (and exe (s/contains (lcc-out (lcc-run (list exe))) "W4A2_OK")))))
 
@@ -922,21 +957,24 @@
   ;; `stk_f64_sum8`, <cs> usage in `stk_press_10`, N == 0 fast-path checks, Apple packed [x29,#0x14] vs Linux
   ;; [x29,#0x18], x86-64 `mov-rm32`+`movsx-rr`, live SysV/Android/qemu-aarch64 parity + Test #11 raw-slot canaries +
   ;; AArch64 per-PC signal arm + gdb counters).
-  (def lcc-w4a3 (st tools arun alien dir) (!io !fs !fs-ro !exec)
+  (def lcc-w4a3 (st tools arun alien dir) (!io !fs !fs-ro !exec !actors !try)
     (let* ((src (cat (lcc-fix) "/pc_w4a3.aln"))
            (tgs '("x86-64-linux" "x86-64-linux-android" "x86-64-pc-windows-msvc" "aarch64-linux"
                   "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"))
-           (s1 (lcc-w4a3-targets st tools arun alien dir src tgs)))
-      (lcc-w4a3-live s1 tools arun dir)))
+           (m (lcc-par-builds (lcc-matrix-specs alien src dir "w4a3" tgs (append (lcc-strict) (list "--verify-ir"))
+                                                   (append (lcc-strict) (list "-g" "--verify-ir")) nil)
+                                 (lcc-matrix-outs dir "w4a3" tgs nil)))
+           (s1 (lcc-w4a3-targets st m tools arun alien dir src tgs)))
+      (lcc-w4a3-live s1 m tools arun dir)))
 
-  (def lcc-w4a3-targets (st tools arun alien dir src tgs) (!io !fs-ro !exec)
+  (def lcc-w4a3-targets (st m tools arun alien dir src tgs) (!io !fs-ro !exec)
     (if (null tgs)
       st
       (let* ((tgt (car tgs)) (od (nth 7 tools)) (o (cat dir "/w4a3_" tgt ".o")) (og (cat dir "/w4a3_" tgt "_g.o"))
              (want (lcc-w4a3-want)) (wcsv (lcc-w4a3-want-csv want))
              (apple-p (s/contains tgt "-apple-"))
-             (ok (and (lcc-build alien src tgt (append (lcc-strict) (list "--verify-ir")) o)
-                      (lcc-build alien src tgt (append (lcc-strict) (list "-g" "--verify-ir")) og)))
+             (ok (and (lcc-build m alien src tgt (append (lcc-strict) (list "--verify-ir")) o)
+                      (lcc-build m alien src tgt (append (lcc-strict) (list "-g" "--verify-ir")) og)))
              (r0 (if ok (lcc-records arun o) nil)) (rg (if ok (lcc-records arun og) nil))
              (s1 (lcc-chk st (cat "W4A3 " tgt ": -O2 and -O2 -g (--verify-ir) tiers match " (lcc-tiers-str r0 want))
                    (and ok (lcc-tiers-ok-p r0 want) (equal r0 rg))))
@@ -984,13 +1022,13 @@
                         (and (s/contains dis "ldrb") (s/contains dis "[x29, #0x10]") (s/contains dis "ldrsw") (s/contains dis "[x29, #0x14]")
                              (s/contains dp "stp\tx19, x20, [x29, #-0x10]")))))
                    (t s2))))
-        (lcc-w4a3-targets s3 tools arun alien dir src (cdr tgs)))))
+        (lcc-w4a3-targets s3 m tools arun alien dir src (cdr tgs)))))
 
-  (def lcc-w4a3-live (st tools arun dir) (!io !fs !fs-ro !exec)
+  (def lcc-w4a3-live (st m tools arun dir) (!io !fs !fs-ro !exec !actors !try)
     (let* ((oc (nth 0 tools)) (gcc (nth 1 tools)) (gdb (nth 2 tools)) (nm (nth 3 tools))
            (clang (nth 4 tools)) (lld (nth 5 tools)) (qemu (nth 6 tools))
-           (s1 (lcc-w4a3-live-x64 st tools gdb nm arun dir "x86-64-linux" t))
-           (s2 (lcc-w4a3-live-x64 s1 tools gdb nm arun dir "x86-64-linux-android" nil))
+           (s1 (lcc-w4a3-live-x64 st m tools gdb nm arun dir "x86-64-linux" t))
+           (s2 (lcc-w4a3-live-x64 s1 m tools gdb nm arun dir "x86-64-linux-android" nil))
            ;; Test #11 / #15a live Win64 `stk_f64_sum8` (4 stack f64s) and `stk_press_10` (6 stack i32s + 7 Win64 <cs> pushes,
            ;; Opus-R2-L2): bit-exact results, 128-bit xmm6..xmm15, all 8 Win64 GPR nonvolatiles, & caller stack intact.
            (wo (cat dir "/w4a3_x86-64-pc-windows-msvc.o")) (wr (lcc-records arun wo))
@@ -1005,7 +1043,7 @@
            (s3 (lcc-chk s3a "W4A3 T11 live Win64 stk_press_10 (6 stack i32s + 7 <cs> pushes, dirty upper 32 bits, 64 calls + neg controls): exact results, rbx/rbp/rdi/rsi/r12..r15, 128-bit xmm6..xmm15 & caller stack intact" wp10)))
       (if (or (null clang) (null lld) (null qemu))
         (lcc-opt-skip s3 "W4A3 aarch64-linux live fast-vs-slow parity, Test #11 canary, and per-PC signal arm" "clang, ld.lld or qemu-aarch64")
-        (let* ((exe (lcc-ahost-a64 tools arun dir (cat dir "/w4a3_aarch64-linux.o") "host_w4a3_a64.aln" "w4a3_a64"
+        (let* ((exe (lcc-ahost-a64 m tools arun dir (cat dir "/w4a3_aarch64-linux.o") "host_w4a3_a64.aln" "w4a3_a64"
                       (list (cat (lcc-fix) "/w4a3_cs_a64.S"))))
                (ok (not (null exe)))
                (s4 (lcc-chk s3 "W4A3 aarch64-linux (qemu): live fast == forced-slow parity with zero TC lookups (7..10 stack args, <cs>, tagged-60-unsigned, i32, bool, f64, Tier-2 bailouts)"
@@ -1016,8 +1054,8 @@
           (lcc-chk s5 (cat "W4A3 T11 aarch64-linux (qemu): per-PC signal arm on framed stack-arg leaves stk_press_10, stk_t2_bail10, stk_press_10_t2 (" (lcc-last-line sg) ")")
             (and ok (s/contains sg "W4A3_SIG_OK")))))))
 
-  (def lcc-w4a3-live-x64 (st tools gdb nm arun dir tgt do-gdb) (!io !fs !fs-ro !exec)
-    (let* ((exe (lcc-ahost-x64 tools arun dir (cat dir "/w4a3_" tgt ".o") "host_w4a3_x64.aln" (cat "w4a3_" tgt) (list (cat (lcc-fix) "/w4a3_cs_x64.S"))))
+  (def lcc-w4a3-live-x64 (st m tools gdb nm arun dir tgt do-gdb) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((exe (lcc-ahost-x64 m tools arun dir (cat dir "/w4a3_" tgt ".o") "host_w4a3_x64.aln" (cat "w4a3_" tgt) (list (cat (lcc-fix) "/w4a3_cs_x64.S"))))
            (ok (not (null exe)))
            (s1 (lcc-chk st (cat "W4A3 " tgt ": live fast == forced-slow parity (7..10 stack args, <cs>, raw-i32 pair, tagged-60-unsigned, raw-u64-mod, f64, bool, Tier-2 bailouts)")
                  (and ok (s/contains (lcc-out (lcc-run (list exe "parity"))) "W4A3_OK"))))
@@ -1051,7 +1089,7 @@
         (lcc-replay-renames (cdr names) (cons (cat "--redefine-sym=xa_lf_fast_" name "=lf_fast_" name) args)))))
 
   ;; Run the same assertion driver natively and with the shared freestanding AArch64 entry under qemu.
-  (def lcc-replay (st tools comp dir tag writer names marker label) (!io !fs-ro !exec)
+  (def lcc-replay (st tools comp dir tag writer names marker label) (!io !fs-ro !exec !actors !try)
     (let* ((oc (nth 0 tools)) (gcc (nth 1 tools)) (clang (nth 4 tools)) (lld (nth 5 tools)) (qemu (nth 6 tools))
            (alien (nth 8 tools)) (host (cat "host_" tag ".aln"))
            (x (cat dir "/" tag "_x64")) (xh (cat x "_host.o"))
@@ -1071,41 +1109,90 @@
           (lcc-chk s1 (cat label " [aarch64-linux, qemu]") ok)))))
 
   ;; Test #9: the real selected R11 u64 fast bodies and their stand-in bailout arms.
-  (def lcc-t9-replay (st tools comp dir) (!io !fs-ro !exec)
+  (def lcc-t9-replay (st tools comp dir) (!io !fs-ro !exec !actors !try)
     (lcc-replay st tools comp dir "t9" "xa-be-leaf-st-write-t9" '("sdivu" "sremu") "T9R_OK"
       "T9: full-replay two-parameter R11 u64 sdiv / srem fast bodies give INT64_MIN / -1 = INT64_MIN rem 0, and b = 0 bails"))
 
   ;; Wave 4A-2 R2: the real emitted l.fix.word immediate and variable bodies.
-  (def lcc-fixw-replay (st tools comp dir) (!io !fs-ro !exec)
+  (def lcc-fixw-replay (st tools comp dir) (!io !fs-ro !exec !actors !try)
     (lcc-replay st tools comp dir "fixw" "xa-be-leaf-st-write-fixw" '("fw_pos7" "fw_neg1" "fw_al16" "fw_var7") "FIXW_OK"
       "W4A2-R2: live l.fix.word low-3-bit mask parity (imm 7, -1, 16 & var 0+7)"))
 
   ;; Build src for every target of tgs: `((target . obj) ...)` for the successful builds.
-  (def lcc-build-all (alien src dir tgs acc) (!fs-ro !exec)
+  ;; Callers run the bounded parallel pre-pass (`lcc-build-specs` / `lcc-build-outs`) first; `lcc-build`
+  ;; then reads the in-memory map (distinct outputs, deterministic order).
+  (def lcc-build-all (m alien src dir tgs acc)
     (if (null tgs)
       (reverse acc)
       (let ((o (cat dir "/pc_" (car tgs) ".o")))
-        (lcc-build-all alien src dir (cdr tgs) (if (lcc-build alien src (car tgs) (lcc-strict) o) (cons (cons (car tgs) o) acc) acc)))))
+        (lcc-build-all m alien src dir (cdr tgs) (if (lcc-build m alien src (car tgs) (lcc-strict) o) (cons (cons (car tgs) o) acc) acc)))))
+
+  ;; Parallel build specs for `lcc-build-all` over tgs.
+  (def lcc-build-specs (alien src dir tgs flags acc)
+    (if (null tgs)
+      (reverse acc)
+      (lcc-build-specs alien src dir (cdr tgs) flags (cons (lcc-par-spec alien src (car tgs) flags (cat dir "/pc_" (car tgs) ".o")) acc))))
+
+  ;; Output paths matching `lcc-build-specs`.
+  (def lcc-build-outs (dir tgs acc)
+    (if (null tgs)
+      (reverse acc)
+      (lcc-build-outs dir (cdr tgs) (cons (cat dir "/pc_" (car tgs) ".o") acc))))
+
+  ;; Parallel specs for a two-variant (-O2 and -O2 -g) matrix: `pfx_<tgt>.o` and `pfx_<tgt>_g.o` per target.
+  (def lcc-matrix-specs (alien src dir pfx tgs base g acc)
+    (if (null tgs)
+      (reverse acc)
+      (let ((t (car tgs)))
+        (lcc-matrix-specs alien src dir pfx (cdr tgs) base g
+          (cons (lcc-par-spec alien src t g (cat dir "/" pfx "_" t "_g.o"))
+            (cons (lcc-par-spec alien src t base (cat dir "/" pfx "_" t ".o")) acc))))))
+
+  ;; Output paths matching `lcc-matrix-specs` (in per-target order).
+  (def lcc-matrix-outs (dir pfx tgs acc)
+    (if (null tgs)
+      (reverse acc)
+      (let ((t (car tgs)))
+        (lcc-matrix-outs dir pfx (cdr tgs) (cons (cat dir "/" pfx "_" t "_g.o") (cons (cat dir "/" pfx "_" t ".o") acc))))))
+
+  ;; Single-variant parallel specs: `pfx_<tgt>.o` per target.
+  (def lcc-single-specs (alien src dir pfx tgs flags acc)
+    (if (null tgs)
+      (reverse acc)
+      (lcc-single-specs alien src dir pfx (cdr tgs) flags (cons (lcc-par-spec alien src (car tgs) flags (cat dir "/" pfx "_" (car tgs) ".o")) acc))))
+
+  ;; Output paths matching `lcc-single-specs`.
+  (def lcc-single-outs (dir pfx tgs acc)
+    (if (null tgs)
+      (reverse acc)
+      (lcc-single-outs dir pfx (cdr tgs) (cons (cat dir "/" pfx "_" (car tgs) ".o") acc))))
 
   ;; Test #15a: the four f64 arms are selected Tier 1 on all 8 native targets.
-  (def lcc-f64-tiers (st arun alien dir) (!io !fs-ro !exec)
-    (lcc-f64-tiers-loop st arun alien dir '("x86-64-linux" "x86-64-linux-android" "x86-64-pc-windows-msvc" "aarch64-linux" "aarch64-linux-android"
-                                           "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim")))
-  (def lcc-f64-tiers-loop (st arun alien dir ts) (!io !fs-ro !exec)
+  ;; The eight objects are independent (distinct outputs), so they are built once in a bounded pool first; the
+  ;; tier checks below then read the in-memory map (distinct outputs, deterministic order).
+  (def lcc-f64-tiers (st arun alien dir) (!io !fs-ro !exec !actors !try)
+    (let* ((tgs '("x86-64-linux" "x86-64-linux-android" "x86-64-pc-windows-msvc" "aarch64-linux" "aarch64-linux-android"
+                  "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim"))
+           (src (cat (lcc-fix) "/pc_f64.aln"))
+           (m (pool/pool-build nil (lcc-single-specs alien src dir "f64t" tgs (list "-O2" "--lib") nil)
+                                    (lcc-single-outs dir "f64t" tgs nil))))
+      (lcc-f64-tiers-loop st m arun alien dir tgs)))
+  (def lcc-f64-tiers-loop (st m arun alien dir ts) (!io !fs-ro !exec)
     (if (null ts)
       st
-      (let* ((o (cat dir "/f64t_" (car ts) ".o")) (b (lcc-build alien (cat (lcc-fix) "/pc_f64.aln") (car ts) (list "-O2" "--lib") o))
+      (let* ((t (car ts)) (o (cat dir "/f64t_" t ".o"))
+             (b (lcc-build m alien (cat (lcc-fix) "/pc_f64.aln") t (list "-O2" "--lib") o))
              (recs (if b (lcc-records arun o) nil))
              (want '(("leaf_f64_id" 1) ("leaf_f64_add" 1) ("leaf_f64_add_raw" 1) ("leaf_mix_4" 1))))
         (lcc-f64-tiers-loop (lcc-chk st (cat "T15a " (car ts) ": f64 arms selected Tier 1 " (lcc-tiers-str recs want)) (and b (lcc-tiers-ok-p recs want)))
-          arun alien dir (cdr ts)))))
+          m arun alien dir (cdr ts)))))
 
   ;; Test #12: per-PC CFI (x86-64 and AArch64 `-g` objects) and the live gdb arm (x86-64 SysV).
-  (def lcc-t12 (st tools arun alien dir src) (!io !fs !fs-ro !exec)
+  (def lcc-t12 (st m tools arun alien dir src) (!io !fs !fs-ro !exec !actors !try)
     (let* ((od (nth 7 tools))
            (gx (cat dir "/pcg_g_x64.o")) (ga (cat dir "/pcg_g_a64.o"))
-           (bx (lcc-build alien src "x86-64-linux" (append (lcc-strict) (list "-g")) gx))
-           (ba (lcc-build alien src "aarch64-linux" (append (lcc-strict) (list "-g")) ga))
+           (bx (lcc-build m alien src "x86-64-linux" (append (lcc-strict) (list "-g")) gx))
+           (ba (lcc-build m alien src "aarch64-linux" (append (lcc-strict) (list "-g")) ga))
            (s1 (lcc-chk st "T12 -O2 -g Part C objects build (x86-64-linux, aarch64-linux)" (and bx ba))))
       (if (not (and bx ba))
         s1
@@ -1113,7 +1200,7 @@
                (s2 (lcc-t12-cfi s1 od dir gx rx "x86-64"))
                (s3 (lcc-t12-cfi s2 od dir ga ra "aarch64"))
                (s4 (lcc-t12-gdb s3 tools arun dir "x86-64-linux" gx)))
-          (lcc-t12-odd s4 tools arun alien dir)))))
+          (lcc-t12-odd s4 m tools arun alien dir)))))
 
   ;; Test #12 per-format gate: the Section 6.3 qualification gate over ELF, COFF, and Mach-O, then its self-tests. The full
   ;; matrix (Section 6.1 kernels plus every wave fixture on 8 targets) runs about 5 minutes on a loaded host, so this one
