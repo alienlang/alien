@@ -70,6 +70,26 @@
         (lambda () -> bool
           (equal (frag "<p><b a=1 c=2><b c=2 a=1><b a=1 c=2><b c=2 a=1></p>x" "body")
                  "<p><b a=\"1\" c=\"2\"><b c=\"2\" a=\"1\"><b a=\"1\" c=\"2\"><b c=\"2\" a=\"1\"></b></b></b></b></p><b c=\"2\" a=\"1\"><b a=\"1\" c=\"2\"><b c=\"2\" a=\"1\">x</b></b></b>")))
+      (probe "R72-1 four equal b with a 4-byte word comparison keep three" 20000
+        (lambda () -> bool
+          (equal (frag "<p><b abcz=1 abdy=2><b abdy=2 abcz=1><b abcz=1 abdy=2><b abdy=2 abcz=1></p>x" "body")
+                 "<p><b abcz=\"1\" abdy=\"2\"><b abdy=\"2\" abcz=\"1\"><b abcz=\"1\" abdy=\"2\"><b abdy=\"2\" abcz=\"1\"></b></b></b></b></p><b abdy=\"2\" abcz=\"1\"><b abcz=\"1\" abdy=\"2\"><b abdy=\"2\" abcz=\"1\">x</b></b></b>")))
+      (probe "R72-1 four equal b with a 2-byte word comparison keep three" 20000
+        (lambda () -> bool
+          (equal (frag "<p><b az=1 by=2><b by=2 az=1><b az=1 by=2><b by=2 az=1></p>x" "body")
+                 "<p><b az=\"1\" by=\"2\"><b by=\"2\" az=\"1\"><b az=\"1\" by=\"2\"><b by=\"2\" az=\"1\"></b></b></b></b></p><b by=\"2\" az=\"1\"><b az=\"1\" by=\"2\"><b by=\"2\" az=\"1\">x</b></b></b>")))
+      (probe "R72-1 four equal b with a 2-byte tail after an equal 4-byte word comparison keep three" 20000
+        (lambda () -> bool
+          (equal (frag "<p><b aaaaaz=1 aaaaby=2><b aaaaby=2 aaaaaz=1><b aaaaaz=1 aaaaby=2><b aaaaby=2 aaaaaz=1></p>x" "body")
+                 "<p><b aaaaaz=\"1\" aaaaby=\"2\"><b aaaaby=\"2\" aaaaaz=\"1\"><b aaaaaz=\"1\" aaaaby=\"2\"><b aaaaby=\"2\" aaaaaz=\"1\"></b></b></b></b></p><b aaaaby=\"2\" aaaaaz=\"1\"><b aaaaaz=\"1\" aaaaby=\"2\"><b aaaaby=\"2\" aaaaaz=\"1\">x</b></b></b>")))
+      (probe "R72-1 4-byte mixed-length names agree with canonical order" 20000
+        (lambda () -> bool
+          (equal (frag "<p><b abbb=1 b=2 bbba=3><b abbb=1 b=2 bbba=3><b abbb=1 b=2 bbba=3><b bbba=3 abbb=1 b=2></p>x" "body")
+                 "<p><b abbb=\"1\" b=\"2\" bbba=\"3\"><b abbb=\"1\" b=\"2\" bbba=\"3\"><b abbb=\"1\" b=\"2\" bbba=\"3\"><b bbba=\"3\" abbb=\"1\" b=\"2\"></b></b></b></b></p><b abbb=\"1\" b=\"2\" bbba=\"3\"><b abbb=\"1\" b=\"2\" bbba=\"3\"><b bbba=\"3\" abbb=\"1\" b=\"2\">x</b></b></b>")))
+      (probe "R72-1 2-byte mixed-length names agree with canonical order" 20000
+        (lambda () -> bool
+          (equal (frag "<p><b ab=1 b=2 ba=3><b ab=1 b=2 ba=3><b ab=1 b=2 ba=3><b ba=3 ab=1 b=2></p>x" "body")
+                 "<p><b ab=\"1\" b=\"2\" ba=\"3\"><b ab=\"1\" b=\"2\" ba=\"3\"><b ab=\"1\" b=\"2\" ba=\"3\"><b ba=\"3\" ab=\"1\" b=\"2\"></b></b></b></b></p><b ab=\"1\" b=\"2\" ba=\"3\"><b ab=\"1\" b=\"2\" ba=\"3\"><b ba=\"3\" ab=\"1\" b=\"2\">x</b></b></b>")))
       (probe "R72-1 one differing value keeps all four" 20000
         (lambda () -> bool
           (equal (frag "<p><b a=1 c=2><b c=2 a=1><b a=1 c=3><b c=2 a=1></p>x" "body")
