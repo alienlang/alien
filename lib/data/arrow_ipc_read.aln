@@ -625,7 +625,7 @@
   ;; gates parallel dispatch on real compressed bytes or pre-validated high-ratio output; packs >= 12 homogeneous
   ;; LZ4/ZSTD jobs into <= 16 MiB flat buckets (with 1-spec flat slots for > 8 MiB jobs up to 64 MiB), dispatches
   ;; 2..11 homogeneous jobs as LPT 1-spec flat buckets (4-lane padded for 2..3), and falls back via run-fallback-idxs.
-  (def- run-jobs-core ((js (vec Job)) (detach? bool)) -> (vec (r/Result m/Buf str))
+  (def- run-jobs-planned ((js (vec Job)) (detach? bool)) -> (vec (r/Result m/Buf str))
     (let ((n (len js)))
       (if (fx= n 0)
         (vec)
@@ -675,6 +675,33 @@
                     (t
                      (let ((ordered (if (fx<= acnt 126) (sort-lpt act -1) act)))
                        (run-fallback-idxs (pair-idxs ordered nil) js detach? (vec-take out1 n)))))))))))))
+
+  ;; Identifies jobs below every parallel dispatch threshold without scanning codec headers.
+  ;; Each valid input must also be small enough to avoid the parallel invalid-header fallback.
+  (def- serial-jobs? ((js (vec Job)) (i i64) (n i64) (input-room i64) (output-room i64)) -> bool
+    (if (fx= i n) t
+      (let* ((j (at js i)) (cost (job-cost j)) (size (job-len j)))
+        (cond
+          ((fx< cost 0) (serial-jobs? js (fx+ i 1) n input-room output-room))
+          ((or (fx> size 1024) (fx> size input-room)) nil)
+          (t (let ((weight (if (fx> cost size) cost size)))
+               (and (fx<= weight output-room)
+                    (serial-jobs? js (fx+ i 1) n (fx- input-room size) (fx- output-room weight)))))))))
+
+  ;; Decodes small jobs in place in their result vector, skipping parallel planning and its repeated header scans.
+  (def- run-small-jobs ((js (vec Job)) (i i64) (n i64) (detach? bool) (out (!vec (r/Result m/Buf str))))
+    -> (vec (r/Result m/Buf str))
+    (if (fx= i n) out
+      (run-small-jobs js (fx+ i 1) n detach? (vec-set out i (run-job-opt (at js i) detach?)))))
+
+  ;; Below 4 KiB of input and 512 KiB of output weight, the planner can only dispatch these jobs serially.
+  (def- run-jobs-core ((js (vec Job)) (detach? bool)) -> (vec (r/Result m/Buf str))
+    (let ((n (len js)))
+      (cond
+        ((fx= n 0) (vec))
+        ((serial-jobs? js 0 n 4095 524287)
+         (run-small-jobs js 0 n detach? (vec-make n (r/Ok (m/empty-buf)))))
+        (t (run-jobs-planned js detach?)))))
 
   ;; Runs jobs in order, resolving raw (-1) and single-raw-block LZ4/ZSTD buffers zero-copy against job-src.
   (def run-jobs ((js (vec Job))) -> (vec (r/Result m/Buf str))

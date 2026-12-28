@@ -386,13 +386,21 @@
 (def- load-seeds ((xs (list str)) (acc (list str))) -> (list str) !fs-ro
   (if (null xs) (reverse acc) (load-seeds (cdr xs) (cons (read-file (cat "tests/data/arrow/" (car xs))) acc))))
 
+;; Decodes the original fixtures before starting the clock so QEMU can translate their codec paths.
+(def- warm-seeds? ((seeds (vec str)) (i i64)) -> bool
+  (or (fx= i (len seeds))
+      (and (fx= (decode-all (at seeds i)) 1) (warm-seeds? seeds (fx+ i 1)))))
+
 ;; Runs the mutation harness; prints its statistics and returns t when no mutant raised or passed the bound.
 (def- mutations? ((n i64) (seed i64) (bound-ms i64)) -> bool (!io !fs-ro !try)
-  (let ((st (fuzz (apply vec (load-seeds (seed-names) nil)) 0 n (fxand (fx+ seed 1) 2147483647) (make-stats 0 0 0 0 0 0 0) (fx* bound-ms 1000000))))
-    (print (cat "ARROW_FUZZ mutants=" (str (stats-n st)) " ok=" (str (stats-ok st)) " clean-err=" (str (stats-err st)) " raised=" (str (stats-raised st))
-                " slow=" (str (stats-slow st)) " max-us=" (str (fx/ (stats-max-ns st) 1000))
-                " mean-us=" (str (fx/ (stats-total-ns st) (fx* 1000 (if (fx> (stats-n st) 0) (stats-n st) 1))))))
-    (and (fx= (stats-raised st) 0) (fx= (stats-slow st) 0))))
+  (let ((seeds (apply vec (load-seeds (seed-names) nil))))
+    (if (not (warm-seeds? seeds 0))
+      (progn (print "ARROW_FUZZ could not decode an original fixture") nil)
+      (let ((st (fuzz seeds 0 n (fxand (fx+ seed 1) 2147483647) (make-stats 0 0 0 0 0 0 0) (fx* bound-ms 1000000))))
+        (print (cat "ARROW_FUZZ mutants=" (str (stats-n st)) " ok=" (str (stats-ok st)) " clean-err=" (str (stats-err st)) " raised=" (str (stats-raised st))
+                    " slow=" (str (stats-slow st)) " max-us=" (str (fx/ (stats-max-ns st) 1000))
+                    " mean-us=" (str (fx/ (stats-total-ns st) (fx* 1000 (if (fx> (stats-n st) 0) (stats-n st) 1))))))
+        (and (fx= (stats-raised st) 0) (fx= (stats-slow st) 0))))))
 
 ;; Runs a check and reports its wall time when it exceeds limit-ms.
 (def- timed ((name str) (ok bool) (t0 i64) (limit-ms i64)) -> bool !io
