@@ -1,14 +1,12 @@
-;;; Search test search cases c.
+;;; Compact segment checks and budgeted merge progress.
 
 (module search_cases_c
   (import result :as res)
   (import common_util :as _cu)
   (import db.types :as dbt)
-  (import db_mobile.search_norm :as sn)
   (import db_mobile.search_util :as su)
   (import db_mobile.search :as sr)
   (import db_mobile.search_merge :as smg)
-  (import db_mobile.search_measure :as sme)
   (import db_mobile.search_seg :as sseg)
   (import db_mobile.search_view :as sv)
   (import db_mobile.search_attach :as sa)
@@ -21,193 +19,151 @@
   (def- cseg-encoded-bytes ((cs sv/CompactSeg)) -> i64
     (bind (s0 s1 s2 s3 s4 s5) (sv/cseg-encode-sections cs)
       (fx+ (len s0) (fx+ (len s1) (fx+ (len s2) (fx+ (len s3) (fx+ (len s4) (len s5))))))))
-
-  ;; Delete ordinals [i..end) from CompactSeg cs (100% tail-recursive).
-  (def- cseg-del-range ((cs sv/CompactSeg) (i i64) (end i64)) -> sv/CompactSeg
-    (if (fx>= i end) cs (cseg-del-range (sv/cseg-with-delete cs i) (fx+ i 1) end)))
-
   ;; Invalid ordinals must have neither terms nor matching prefixes.
   (def- missing-ords-p ((cs sv/CompactSeg) (prefix str) (ords (list i64))) -> bool
     (h/all-cases-p ords (lambda ((ord i64)) -> bool
-      (and (null (sv/cseg-doc-terms-list cs ord))
-           (not (sv/cseg-doc-has-prefix-p cs ord prefix))))))
+                          (and (null (sv/cseg-doc-terms-list cs ord)) (not (sv/cseg-doc-has-prefix-p cs ord prefix))))))
 
-  ;; Group 11: CompactSeg delete/doc bounds, ADMF upper-bound after deletes, and BM25 k<=0 parity.
+  ;; Check exact norm vector sizes for both valid and invalid ordinals.
+  (def- norm-counts-p ((cs sv/CompactSeg) (cases (list (pair i64 i64)))) -> bool
+    (h/all-cases-p cases (lambda ((row (pair i64 i64))) -> bool
+                           (fx= (vec-len (sv/cseg-doc-norms-vec cs (car row))) (cdr row)))))
+  ;; Invalid deletes leave both the live count and delete map unchanged.
+  (def- no-deletes-p ((cs sv/CompactSeg) (live i64)) -> bool
+    (and (fx= (sv/compactseg-live-n cs) live) (null (map-keys (sv/compactseg-deleted cs)))))
+
+  ;; Every BM25 path returns no hits at k <= 0 and one hit at k = 1.
+  (def- compact-bm25-counts-p ((cs sv/CompactSeg) (fws f64-vec) (avgs f64-vec)) -> bool
+    (let ((nt (sv/compactseg-nt cs)))
+      (and (fx= (len (sv/cseg-bm25-exact-single cs 3 "ice" fws avgs t t 5)) 2)
+           (h/all-cases-p (list (cons 0 0) (cons -1 0) (cons 1 1))
+                          (lambda ((row (pair i64 i64))) -> bool
+                            (let ((k (car row)) (n (cdr row)))
+                              (and (fx= (len (sv/cseg-bm25-exact-single cs 3 "ice" fws avgs t t k)) n)
+                                   (fx= (len (car (sv/cseg-bm25-single-prefix cs 3 "volc" 0 nt fws avgs t t k))) n)
+                                   (fx= (len (sv/cseg-bm25-two-tok-p12 cs 3 "mars" "re" fws avgs t t k)) n)
+                                   (fx= (len (car (sv/cseg-bm25-two-tok-p3 cs 3 "mars" "volc" 0 nt fws avgs t t k))) n))))))))
+  ;; Build two- and three-field compact fixtures with consecutive column indexes.
+  (def- compact-fixture ((id i64) (nf i64) (rows (list (pair i64 (vec dbt/DbVal))))) -> (? sv/CompactSeg)
+    (let ((cols (i32-vec-set (i32-vec-make nf 0) 1 1)))
+      (h/with-ok ((built (sv/cseg-build-from-rows id nf (if (fx= nf 3) (i32-vec-set cols 2 2) cols) t nf t rows)))
+        (car built))))
+
+  ;; A homogeneous corpus leaves zero or one live document after deletions.
+  (def- compact-price-p ((id i64) (title str) (n i64) (deleted i64)) -> bool
+    (let* ((rows (compact-rows title n nil)) (cs (compact-fixture id 2 rows)))
+      (and (not (null cs))
+           (let ((after (delete-ordinals cs 0 deleted)))
+             (and (fx= (sv/compactseg-live-n after) (fx- n deleted))
+                  (fx<= (cseg-encoded-bytes after) (sv/cseg-admf-payload-upper after)))))))
+  ;; Generate ordered PKs and ranks with the same title and empty body.
+  (def- compact-rows ((title str) (n i64) (rows (list (pair i64 (vec dbt/DbVal))))) -> (list (pair i64 (vec dbt/DbVal)))
+    (if (fx<= n 0) rows (compact-rows title (fx- n 1) (cons (compact-row n title "" n) rows))))
+
+  ;; Apply deletes in ascending ordinal order.
+  (def- delete-ordinals ((cs sv/CompactSeg) (i i64) (n i64)) -> sv/CompactSeg
+    (if (fx>= i n) cs (delete-ordinals (sv/cseg-with-delete cs i) (fx+ i 1) n)))
+  ;; The fast two-field path must reject invalid ordinals and score bounded queries.
+  (def- fast-compact-p () -> bool
+    (let ((cs (compact-fixture 1 2
+                               (list (compact-row 10 "Mars Red Canyon" "crimson volcanic" 920)
+                                     (compact-row 20 "Mars Polar Ice" "frozen ridge" 780)
+                                     (compact-row 30 "Europa Ice Ocean" "glacial crystal" 850))))
+          (fws (f64-vec-set (f64-vec-make 2 1.0) 0 2.0)) (avgs (f64-vec-set (f64-vec-make 2 2.0) 0 3.0)))
+      (and (not (null cs)) (no-deletes-p (sv/cseg-with-delete (sv/cseg-with-delete cs -1) 3) 3)
+           (missing-ords-p cs "m" (list -1 3))
+           (norm-counts-p cs (list (cons -1 0) (cons -2 0) (cons 3 0) (cons 0 2)))
+           (let ((norms (sv/cseg-doc-norms-vec cs 0))) (and (fx= (vec-ref norms 0) 3) (fx= (vec-ref norms 1) 2)))
+           (fx= (sv/compactseg-live-n (sv/cseg-with-delete (sv/cseg-with-delete cs 0) 0)) 2)
+           (compact-bm25-counts-p cs fws avgs)
+           (fx= (len (sv/cseg-doc-terms-list cs 0)) 5) (sv/cseg-doc-has-prefix-p cs 0 "m"))))
+
+  ;; Negative ordinals must remain absent even when an unchecked lookup could wrap onto a valid document.
+  (def- general-compact-p () -> bool
+    (let* ((first (cons 10 (vec (dbt/DbText "alpha") (dbt/DbText "beta") (dbt/DbText "gamma") (dbt/DbInt 100))))
+           (second (cons 20 (vec (dbt/DbText "delta") (dbt/DbText "eps") (dbt/DbText "zeta") (dbt/DbInt 200))))
+           (one (compact-fixture 2 3 (list first))) (two (compact-fixture 5 3 (list first second))))
+      (and (not (null one)) (not (null two))
+           (no-deletes-p (sv/cseg-with-delete (sv/cseg-with-delete one -1) 1) 1)
+           (missing-ords-p one "a" (list -1 1)) (no-deletes-p (sv/cseg-with-delete two -2) 2)
+           (missing-ords-p two "d" (list -2))
+           (norm-counts-p two (list (cons -1 0) (cons -2 0) (cons 2 0) (cons 0 3) (cons 1 3)))
+           (fx= (len (sv/cseg-doc-terms-list two 0)) 3) (sv/cseg-doc-has-prefix-p two 1 "d"))))
+
+  ;; Group 11 covers ordinal bounds, BM25 limits, and encoded size after deletes.
   (def g-compactseg-bounds-and-upper-bound () -> bool
-    (let* ((mk2 (lambda ((t0 str) (b0 str) (r0 i64)) -> (vec dbt/DbVal)
-                  (vec (dbt/DbText t0) (dbt/DbText b0) (dbt/DbInt r0))))
-           (mk3 (lambda ((a0 str) (b0 str) (c0 str) (r0 i64)) -> (vec dbt/DbVal)
-                  (vec (dbt/DbText a0) (dbt/DbText b0) (dbt/DbText c0) (dbt/DbInt r0))))
-           (cidx2 (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 0) 1 1))
-           (cidx3 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 0) 1 1) 2 2))
-           (r2 (list (cons 10 (mk2 "Mars Red Canyon" "crimson volcanic" 920))
-                     (cons 20 (mk2 "Mars Polar Ice" "frozen ridge" 780))
-                     (cons 30 (mk2 "Europa Ice Ocean" "glacial crystal" 850))))
-           (r3 (list (cons 10 (mk3 "alpha" "beta" "gamma" 100))))
-           (r3b (list (cons 10 (mk3 "alpha" "beta" "gamma" 100)) (cons 20 (mk3 "delta" "eps" "zeta" 200))))
-           (fws (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 2.0) 1 1.0))
-           (avgs (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 3.0) 1 2.0))
-           (fast2-ok
-             (h/with-ok ((pr (sv/cseg-build-from-rows 1 2 cidx2 t 2 t r2)))
-               (let* ((cs0 (car pr))
-                      (cs-oob (sv/cseg-with-delete (sv/cseg-with-delete cs0 -1) 3))
-                      (cs-del (sv/cseg-with-delete (sv/cseg-with-delete cs0 0) 0)))
-                 (and (fx= (sv/compactseg-live-n cs-oob) 3)
-                      (null (map-keys (sv/compactseg-deleted cs-oob)))
-                      (missing-ords-p cs0 "m" (list -1 3))
-                      (fx= (vec-len (sv/cseg-doc-norms-vec cs0 -1)) 0)
-                      (fx= (vec-len (sv/cseg-doc-norms-vec cs0 -2)) 0)
-                      (fx= (vec-len (sv/cseg-doc-norms-vec cs0 3)) 0)
-                      (let ((nv0 (sv/cseg-doc-norms-vec cs0 0)))
-                        (and (fx= (vec-len nv0) 2) (fx= (vec-ref nv0 0) 3) (fx= (vec-ref nv0 1) 2)))
-                      (fx= (sv/compactseg-live-n cs-del) 2)
-                      (h/all-cases-p (list 0 -1)
-                      (lambda ((k i64)) -> bool
-                        (and (null (sv/cseg-bm25-exact-single cs0 3 "ice" fws avgs t t k))
-                             (null (car (sv/cseg-bm25-single-prefix cs0 3 "volc" 0 (sv/compactseg-nt cs0) fws avgs t t k)))
-                             (null (sv/cseg-bm25-two-tok-p12 cs0 3 "mars" "re" fws avgs t t k))
-                             (null (car (sv/cseg-bm25-two-tok-p3 cs0 3 "mars" "volc" 0 (sv/compactseg-nt cs0) fws avgs t t k))))))
-                       (fx= (len (sv/cseg-bm25-exact-single cs0 3 "ice" fws avgs t t 5)) 2)
-                      (fx= (len (sv/cseg-doc-terms-list cs0 0)) 5)
-                      (sv/cseg-doc-has-prefix-p cs0 0 "m")
-                      (fx= (len (sv/cseg-bm25-exact-single cs0 3 "ice" fws avgs t t 1)) 1)
-                      (fx= (len (car (sv/cseg-bm25-single-prefix cs0 3 "volc" 0 (sv/compactseg-nt cs0) fws avgs t t 1)))
-                           1)
-                      (fx= (len (sv/cseg-bm25-two-tok-p12 cs0 3 "mars" "re" fws avgs t t 1)) 1)
-                      (fx= (len (car (sv/cseg-bm25-two-tok-p3 cs0 3 "mars" "volc" 0 (sv/compactseg-nt cs0) fws avgs t t 1)))
-                           1)))))
-           (gen3-ok
-             (h/with-ok ((pr (sv/cseg-build-from-rows 2 3 cidx3 t 3 t r3)))
-               (let* ((cs3 (car pr))
-                      (cs3-oob (sv/cseg-with-delete (sv/cseg-with-delete cs3 -1) 1)))
-                 (and (fx= (sv/compactseg-live-n cs3-oob) 1)
-                      (null (map-keys (sv/compactseg-deleted cs3-oob)))
-                      (missing-ords-p cs3 "a" (list -1 1))))))
-           ;; Negative ordinals past -1 wrap to the last doc's CSR slice on i32-vec-ref; they must still read as absent.
-           (gen3b-ok
-             (h/with-ok ((pr (sv/cseg-build-from-rows 5 3 cidx3 t 3 t r3b)))
-               (let* ((cs (car pr)) (cs-neg (sv/cseg-with-delete cs -2)))
-                 (and (fx= (sv/compactseg-live-n cs-neg) 2)
-                      (null (map-keys (sv/compactseg-deleted cs-neg)))
-                      (null (sv/cseg-doc-terms-list cs -2))
-                      (not (sv/cseg-doc-has-prefix-p cs -2 "d"))
-                      (fx= (vec-len (sv/cseg-doc-norms-vec cs -1)) 0)
-                      (fx= (vec-len (sv/cseg-doc-norms-vec cs -2)) 0)
-                      (fx= (vec-len (sv/cseg-doc-norms-vec cs 2)) 0)
-                      (fx= (vec-len (sv/cseg-doc-norms-vec cs 0)) 3)
-                      (fx= (vec-len (sv/cseg-doc-norms-vec cs 1)) 3)
-                      (fx= (len (sv/cseg-doc-terms-list cs 0)) 3)
-                      (sv/cseg-doc-has-prefix-p cs 1 "d")))))
-           (ub-empty-ok
-             (h/with-ok ((pr (sv/cseg-build-from-rows 3 2 cidx2 t 2 t
-                      (list (cons 1 (mk2 "" "" 1)) (cons 2 (mk2 "" "" 2)) (cons 3 (mk2 "" "" 3))))))
-               (let ((cs-all-del (cseg-del-range (car pr) 0 3)))
-                 (and (fx= (sv/compactseg-live-n cs-all-del) 0)
-                      (fx<= (cseg-encoded-bytes cs-all-del) (sv/cseg-admf-payload-upper cs-all-del))))))
-           (ub-sparse-ok
-             (h/with-ok ((pr (sv/cseg-build-from-rows 4 2 cidx2 t 2 t
-                      (list (cons 1 (mk2 "a" "" 1)) (cons 2 (mk2 "a" "" 2)) (cons 3 (mk2 "a" "" 3))
-                            (cons 4 (mk2 "a" "" 4)) (cons 5 (mk2 "a" "" 5)) (cons 6 (mk2 "a" "" 6))
-                            (cons 7 (mk2 "a" "" 7)) (cons 8 (mk2 "a" "" 8)) (cons 9 (mk2 "a" "" 9))
-                            (cons 10 (mk2 "a" "" 10))))))
-               (let ((cs-9del (cseg-del-range (car pr) 0 9)))
-                 (and (fx= (sv/compactseg-live-n cs-9del) 1)
-                      (fx<= (cseg-encoded-bytes cs-9del) (sv/cseg-admf-payload-upper cs-9del)))))))
-      (and fast2-ok gen3-ok gen3b-ok ub-empty-ok ub-sparse-ok)))
-
+    (and (fast-compact-p) (general-compact-p) (compact-price-p 3 "" 3 3) (compact-price-p 4 "a" 10 9)))
   ;; Unique ~1 MiB token for doc i: `base` followed by the base-24 letters of i (lowercase ASCII, one token).
   (def- big-tok-rows ((base str) (i i64) (n i64) (acc (list (pair i64 (vec dbt/DbVal)))))
-      -> (list (pair i64 (vec dbt/DbVal)))
+    -> (list (pair i64 (vec dbt/DbVal)))
     (if (fx>= i n)
       (reverse acc)
       (let ((tok (h/big-tok i (strbuf-push-str! (strbuf-new (fx+ (len base) 8)) base))))
         (big-tok-rows base (fx+ i 1) n (cons (cons (fx+ i 1) (vec (dbt/DbText tok))) acc)))))
 
-  ;; Delete PKs [i..n] from idx (100% tail-recursive).
+  ;; Delete PKs [i..n] from idx.
   (def- del-pks ((idx sr/SearchIndex) (i i64) (n i64)) -> sr/SearchIndex
     (if (fx> i n) idx (del-pks (sr/search-delete idx i) (fx+ i 1) n)))
-
-  ;; Group 12: search-merge-budgeted budgets live docs only, so a bulk-loaded CompactSeg whose as-is ADMF bound sits
-  ;; 244 B over the 64 MiB pick cap (64 unique ~1 MiB tokens) is still compacted once 8 deletes free 256 B.
+  ;; Eight deletes bring a 64-document segment just inside the 64 MiB merge cap.
   (def g-merge-budgeted-live-bound () -> bool
-    (let ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 1.0)) (sr/make-staticrankspec nil 0 nil))))
-      (h/with-ok ((idx0 (sr/search-bulk-load sd (big-tok-rows (b/mk-repeat-a 1048490 (strbuf-new 1048490)) 0 64 nil))))
-        (let* ((cs0 (sr/searchseg-compact (car (sr/search-index-segs idx0))))
-               (idx1 (del-pks idx0 1 8))
+    (let ((sd (h/one-field 1 0 1.0)))
+      (h/with-ok ((idx0 (sr/search-bulk-load sd (big-tok-rows (h/repeat-a 1048490) 0 64 nil))))
+        (let* ((cs0 (sr/searchseg-compact (car (sr/search-index-segs idx0)))) (idx1 (del-pks idx0 1 8))
                (idx2 (smg/search-merge-budgeted idx1 2000000)))
           (if (null cs0)
             nil
             (and (fx> (sv/cseg-admf-payload-upper cs0) 67108772)
-                 (fx= (sr/search-index-live-n idx2) 56)
-                 (fx= (sr/search-index-seg-count idx2) 1)
+                 (fx= (sr/search-index-live-n idx2) 56) (fx= (sr/search-index-seg-count idx2) 1)
                  (fx= (sr/search-index-gen idx2) (fx+ (sr/search-index-gen idx1) 1))))))))
 
-  ;; Build descending integer list [n, n-1, ..., 1] for select-topk-by regression tests.
-  (def- mk-desc-i64 ((n i64) (acc (list i64))) -> (list i64)
-    (if (fx<= n 0) acc (mk-desc-i64 (fx- n 1) (cons n acc))))
-
-  ;; Group 13: select-topk-by honors exact k for k <= 0 (returns nil) and k > 64 (truncates to k items).
+  ;; Group 13 covers nonpositive and positive k, including k > 64.
   (def g-select-topk-by-bounds () -> bool
-    (let* ((cmp (lambda ((a i64) (b i64)) -> i64 (cond ((fx< a b) -1) ((fx> a b) 1) (t 0))))
-           (xs (mk-desc-i64 80 nil))
-           (r0 (su/select-topk-by xs cmp 0))
-           (rn (su/select-topk-by xs cmp -3))
-           (r5 (su/select-topk-by xs cmp 5))
-           (r65 (su/select-topk-by xs cmp 65)))
-      (and (null r0)
-           (null rn)
-           (fx= (len r5) 5)
-           (fx= (car r5) 1)
-           (fx= (len r65) 65)
-           (fx= (car r65) 1))))
+    (let ((xs (_cu/iota 1 81 nil))
+          (cmp (lambda ((a i64) (b i64)) -> i64 (cond ((fx< a b) -1) ((fx> a b) 1) (t 0)))))
+      (h/all-cases-p (list 0 -3 5 65)
+                     (lambda ((k i64)) -> bool
+                       (let ((hits (su/select-topk-by xs cmp k)))
+                         (if (fx<= k 0) (null hits) (and (fx= (len hits) k) (fx= (car hits) 1))))))))
+  ;; Compact builders receive text fields and rank with the PK stored separately.
+  (def- compact-row ((pk i64) (title (? str)) (body str) (rank i64)) -> (pair i64 (vec dbt/DbVal))
+    (cons pk (vec (if (null title) (dbt/DbNull) (dbt/DbText title)) (dbt/DbText body) (dbt/DbInt rank))))
 
-  ;; Group 14: zero-HAMT ASCII streaming Pass 1 parity vs search-bulk-load across repeated cross-field tokens,
-  ;; mixed ASCII + Unicode docs, and DbNull/empty fields.
+  ;; Stream rows indexed by ordinal while advancing the producer's state.
+  (def- generated-stream ((sd sr/SearchDef) (n i64) (row (fn (i64) (pair i64 (vec dbt/DbVal)))))
+    -> (res/Result sr/SearchIndex sr/SearchErr)
+    (sr/search-bulk-load-stream sd n 0
+                                (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal))) (cons (fx+ st 1) (row ord)))))
+
+  ;; Group 14 compares ASCII and folded Unicode stream paths, including empty and sparse corpora.
   (def g-stream-ascii-mixed-parity () -> bool
-    (let* ((sd (sr/make-searchdef 1 1
-                 (vec (sr/make-fieldspec 0 2.0) (sr/make-fieldspec 1 1.0))
-                 (sr/make-staticrankspec t 2 t)))
-           (docs (vec (cons 1 (vec (dbt/DbText "alpha beta alpha") (dbt/DbText "beta gamma alpha alpha") (dbt/DbInt 50)))
-                      (cons 2 (vec (dbt/DbNull) (dbt/DbText "beta delta") (dbt/DbInt 90)))
-                      (cons 3 (vec (dbt/DbText "Cafe\u00e9 ALPHA") (dbt/DbText "gamma beta") (dbt/DbInt 70)))
-                      (cons 4 (vec (dbt/DbText "") (dbt/DbText "   ") (dbt/DbInt 10)))
-                      (cons 5 (vec (dbt/DbText "gamma") (dbt/DbText "alpha gamma beta") (dbt/DbInt 80)))))
-           (rows (list (vec-ref docs 0) (vec-ref docs 1) (vec-ref docs 2) (vec-ref docs 3) (vec-ref docs 4))))
-      (h/with-ok ((b-idx (sr/search-bulk-load sd rows))
-                  (s-idx (sr/search-bulk-load-stream sd 5 0
-                  (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
-                    (cons (fx+ st 1) (vec-ref docs ord))))))
-        (let* ((opts (sr/make-searchopts 10 nil 1))
-               (empty-ok
-                 (h/with-ok ((eidx (sr/search-bulk-load-stream sd 64 0
-                          (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
-                            (cons (fx+ st 1) (cons (fx+ ord 1) (vec (dbt/DbNull) (dbt/DbNull) (dbt/DbInt ord)))))))
-                             (ps (sr/search-matches eidx "a" 10 nil)))
-                   (null ps)))
-               (sparse-ok
-                 (h/with-ok ((spx (sr/search-bulk-load-stream sd 1024 0
-                          (lambda ((ord i64) (st i64)) -> (pair i64 (pair i64 (vec dbt/DbVal)))
-                            (let ((txt (cond ((fx= ord 0) "aaz") ((fx= ord 1023) "aaa") ((fx= ord 512) "zzmid") (t ""))))
-                              (cons (fx+ st 1) (cons (fx+ ord 1) (vec (dbt/DbText txt) (dbt/DbNull) (dbt/DbInt ord)))))))))
-                   (and (equal (sr/search-matches spx "aa" 10 nil) (res/Ok (list 1 1024)))
-                        (equal (sr/search-matches spx "zz" 10 nil) (res/Ok (list 513)))))))
-          (and empty-ok sparse-ok
-               (equal (sr/search-matches b-idx "a" 10 nil) (sr/search-matches s-idx "a" 10 nil))
-               (equal (sr/search-matches b-idx "be" 10 nil) (sr/search-matches s-idx "be" 10 nil))
-               (equal (sr/search-matches b-idx "alpha beta" 10 nil) (sr/search-matches s-idx "alpha beta" 10 nil))
-               (h/same-hits-p b-idx s-idx "alpha beta" opts))))))
+    (let* ((sd (sr/make-searchdef 1 1 (vec (sr/make-fieldspec 0 2.0) (sr/make-fieldspec 1 1.0))
+                                  (sr/make-staticrankspec t 2 t)))
+           (rows (list (compact-row 1 "alpha beta alpha" "beta gamma alpha alpha" 50)
+                       (compact-row 2 nil "beta delta" 90) (compact-row 3 (cat "Cafe" (bytes-byte 195) (bytes-byte 169) " ALPHA") "gamma beta" 70)
+                       (compact-row 4 "" "   " 10) (compact-row 5 "gamma" "alpha gamma beta" 80))))
+      (h/with-ok ((b-idx (sr/search-bulk-load sd rows)) (s-idx (b/stream-rows sd rows))
+                  (empty (generated-stream sd 64
+                                           (lambda ((ord i64)) -> (pair i64 (vec dbt/DbVal))
+                                             (cons (fx+ ord 1) (vec (dbt/DbNull) (dbt/DbNull) (dbt/DbInt ord))))))
+                  (sparse (generated-stream sd 1024
+                                            (lambda ((ord i64)) -> (pair i64 (vec dbt/DbVal))
+                                              (let ((text (get-or (map 0 "aaz" 1023 "aaa" 512 "zzmid") ord "")))
+                                                (cons (fx+ ord 1) (vec (dbt/DbText text) (dbt/DbNull) (dbt/DbInt ord))))))))
+        (and (h/text-match-p empty "a" 10 nil) (h/text-match-p sparse "aa" 10 (list 1 1024)) (h/text-match-p sparse "zz" 10 (list 513))
+             (h/all-cases-p (list "a" "be" "alpha beta")
+                            (lambda ((q str)) -> bool (h/same-matches-p b-idx s-idx q 10 nil)))
+             (h/same-hits-p b-idx s-idx "alpha beta" (sr/make-searchopts 10 nil 1))))))
 
-  ;; Insert docs [i..n] and flush every ten, so maintenance sees several equal segments (tail-rec).
+  ;; Insert docs [i..n] and flush every ten, so maintenance sees several equal segments.
   (def- build-tens ((idx sr/SearchIndex) (i i64) (n i64)) -> sr/SearchIndex
     (if (fx>= i n)
       idx
       (match (a/insert-n-fast (fx+ i 1) (fx+ i 10) idx "common alpha")
         ((res/Ok x) (build-tens (sr/search-flush-delta x) (fx+ i 10) n))
         ((res/Err _) idx))))
-
   ;; True iff a and b return the same matches and the same scored hits.
   (def- same-answers-p ((a sr/SearchIndex) (b sr/SearchIndex)) -> bool
-    (and (equal (sr/search-matches a "alp" 60 nil) (sr/search-matches b "alp" 60 nil))
+    (and (h/same-matches-p a b "alp" 60 nil)
          (h/same-hits-p a b "common alp" (sr/make-searchopts 10 nil 1))))
 
   ;; True iff a merge call returned idx unchanged: same generation and same segments.
@@ -216,17 +172,14 @@
          (fx= (sr/search-index-next-seg-id after) (sr/search-index-next-seg-id idx))
          (fx= (sr/search-index-seg-count after) (sr/search-index-seg-count idx))))
 
-  ;; Group 15: repeated budgeted merges keep making progress when the clean segment merged first fills the budget by
-  ;; itself, they rewrite a lone segment with deletes behind such a blocker, drop a dead one without touching the blocker,
-  ;; leave the index and its generation alone when nothing fits, and never change the answers.
+  ;; Verify repeated merges pass clean blockers, rewrite dirty segments, and preserve answers.
   (def g-merge-budgeted-progress () -> bool
     (h/with-ok ((e (sr/search-index-new (h/mk-sdef t t))))
       (let* ((i0 (build-tens e 0 40)) (i1 (smg/search-merge-budgeted i0 20))
              (i2 (smg/search-merge-budgeted i1 20)) (i3 (smg/search-merge-budgeted i2 20))
              ;; Newest first: a clean 10-doc blocker (21..30), then 11..20 less doc 15, then clean 1..10.
              (d0 (sr/search-delete (build-tens e 0 30) 15)) (d1 (smg/search-merge-budgeted d0 10))
-             (d2 (smg/search-merge-budgeted d1 10))
-             (z0 (del-pks (build-tens e 0 30) 11 20)) (z1 (smg/search-merge-budgeted z0 10)))
+             (d2 (smg/search-merge-budgeted d1 10)) (z0 (del-pks (build-tens e 0 30) 11 20)) (z1 (smg/search-merge-budgeted z0 10)))
         (and (fx= (sr/search-index-seg-count i0) 4) (fx= (sr/search-index-seg-count i1) 3)
              (fx= (sr/search-index-seg-count i2) 2) (idle-p i2 i3)
              (fx= (sr/search-index-gen i2) (fx+ (sr/search-index-gen i0) 2))
@@ -249,8 +202,7 @@
   ;; Segment IDs of segs in order.
   (def- seg-ids ((segs (list sr/SearchSeg))) -> (list i64)
     (if (null segs) nil (cons (sr/searchseg-seg-id (car segs)) (seg-ids (cdr segs)))))
-
-  ;; Sum the doc counts of segs, deleted docs included (tail-rec).
+  ;; Sum the doc counts of segs, deleted docs included.
   (def- total-seg-docs ((segs (list sr/SearchSeg)) (acc i64)) -> i64
     (if (null segs) acc (total-seg-docs (cdr segs) (fx+ acc (sr/searchseg-doc-count (car segs))))))
 
@@ -261,14 +213,12 @@
 
   ;; Store sg and map it again, as a reopen does; nil on any error.
   (def remap-seg ((sd sr/SearchDef) (sg sr/SearchSeg)) -> (? sr/SearchSeg)
-    (h/with-ok ((b (sseg/search-seg-encode sd sg))
-                (v (sseg/search-seg-open b))
-                (d (sseg/search-del-encode sd sg))
-                (dr (sa/search-del-decode d))
+    (h/with-ok ((b (sseg/search-seg-encode sd sg)) (v (sseg/search-seg-open b))
+                (d (sseg/search-del-encode sd sg)) (dr (sa/search-del-decode d))
                 (att (sa/search-seg-attach-del v dr)))
       (sr/make-mapped-searchseg att)))
 
-  ;; Flush docs [i..n) with text txt into one new segment of idx (tail-rec).
+  ;; Flush docs [i..n) with text txt into one new segment of idx.
   (def flush-docs ((idx sr/SearchIndex) (i i64) (n i64) (txt str)) -> sr/SearchIndex
     (if (fx>= i n)
       (sr/search-flush-delta idx)
@@ -279,7 +229,7 @@
   ;; Next state of a small deterministic generator in [0, 2^31).
   (def lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
 
-  ;; Text of k pseudo-random terms that share prefixes of 0 to 192 bytes (tail-rec).
+  ;; Text of k pseudo-random terms that share prefixes of 0 to 192 bytes.
   (def prefix-text ((s i64) (k i64) (base str) (sb !strbuf)) -> str
     (if (fx<= k 0)
       (strbuf-to-str sb)
@@ -287,23 +237,23 @@
         (prefix-text s2 (fx- k 1) base
                      (strbuf-push-str! (strbuf-push-str! sb (sub base 0 sh)) (cat (str (fxmod (fxshr s2 8) 97)) " "))))))
 
-  ;; Add docs with PKs pk, pk+step, ... below end, one in `skip` holding only a rare term, and flush them (tail-rec).
+  ;; Add docs with PKs pk, pk+step, ... below end, one in `skip` holding only a rare term, and flush them.
   (def random-seg ((idx sr/SearchIndex) (s i64) (pk i64) (step i64) (end i64) (base str)) -> sr/SearchIndex
     (if (fx>= pk end)
       (sr/search-flush-delta idx)
       (match (sr/search-put idx pk (h/mk-doc pk (dbt/DbText (prefix-text s (fxand s 7) base (strbuf-new 256)))
-                                           (dbt/DbText (if (fx= (fxmod pk 150) 0) "rare" "common alpha")) (dbt/DbInt (fxand s 63)))
-                                  t)
+                                             (dbt/DbText (if (fx= (fxmod pk 150) 0) "rare" "common alpha")) (dbt/DbInt (fxand s 63)))
+                            t)
         ((res/Ok x) (random-seg x (lcg s) (fx+ pk step) step end base))
         ((res/Err _) idx))))
 
-  ;; Delete every PK of [pk..end) whose generator state is below 2^31 * pct / 100 (tail-rec).
+  ;; Delete every PK of [pk..end) whose generator state is below 2^31 * pct / 100.
   (def random-dels ((idx sr/SearchIndex) (s i64) (pk i64) (end i64) (pct i64)) -> sr/SearchIndex
     (if (fx>= pk end)
       idx
       (random-dels (if (fx< (fxmod (fxshr s 8) 100) pct) (sr/search-delete idx pk) idx) (lcg s) (fx+ pk 1) end pct)))
 
-  ;; Map every segment of segs again; the result is shorter when one does not open (tail-rec).
+  ;; Map every segment of segs again; the result is shorter when one does not open.
   (def remap-segs ((sd sr/SearchDef) (segs (list sr/SearchSeg)) (acc (list sr/SearchSeg))) -> (list sr/SearchSeg)
     (if (null segs)
       (reverse acc)
@@ -328,7 +278,7 @@
       ((res/Ok ps) (if (fx= (len ps) 1) (fx- (len (sseg/persistedsearchseg-seg-bytes (car ps))) 92) -1))
       ((res/Err _) -1)))
 
-  ;; Bound of the segments of segs merged: the sum of their bytes, plus one longest shared prefix per block (tail-rec).
+  ;; Bound of the segments of segs merged: the sum of their bytes, plus one longest shared prefix per block.
   (def merged-bound ((segs (list sr/SearchSeg)) (docs i64) (bytes i64) (nt i64) (shared i64) (longest i64)) -> i64
     (if (null segs)
       (fx+ bytes (_cu/imin shared (fx* longest (fx/ (fx+ nt 15) 16))))
@@ -340,7 +290,7 @@
                         (fx+ shared (smg/mergeprice-shared p)) (_cu/imax longest (smg/mergeprice-longest p)))))))
 
   ;; For each mapped segment of segs: rewritten alone, its payload stays inside its price, and so do its present sections,
-  ;; which are its O(1) price (tail-rec).
+  ;; which are its O(1) price.
   (def alone-bounds-ok-p ((sd sr/SearchDef) (segs (list sr/SearchSeg))) -> bool
     (if (null segs)
       t
@@ -349,7 +299,6 @@
           nil
           (let ((n (payload-bytes (sr/search-merge-all x))) (ub (merged-bound (list (car segs)) (sr/search-index-live-n x) 0 0 0 0)))
             (and (fx> n 0) (fx<= n ub) (fx<= (floor-of (car segs)) ub) (alone-bounds-ok-p sd (cdr segs))))))))
-
   ;; Bytes of the live doc records and of the present term, posting and prefix index sections of a mapped segment.
   (def- floor-of ((sg sr/SearchSeg)) -> i64
     (let ((att (sr/searchseg-mapped sg)))
