@@ -1,0 +1,502 @@
+# Dedicated 30-shard Lean 4.36.0 Verification workflow for Alien.
+#
+# Ready-to-copy GitHub Actions workflow. It lives under tools/ci/ alongside multi-target.yml because the
+# repository automation token lacks the `workflow` scope; to enable or sync it, copy this file to
+# .github/workflows/lean-verify.yml and push with a token (or maintainer account) that has `workflow` scope:
+#   cp tools/ci/lean-verify.yml .github/workflows/lean-verify.yml
+#
+# Fail-closed release-gate contract:
+#   - Code-changing PRs, `v*` release tags, and `push: [main]` run `lean-provenance-gate`
+#     (`--provenance-ratchet` + `make check-lean-extraction`) inside `Multi-Target CI` (docs-only commits
+#     route to `docs-fast`); while GitHub queue-depth-1 may coalesce pending `main` runs without cancelling
+#     an in-progress `main` run, `lean-provenance-gate` compares directly against the newest green
+#     `multi-target.yml` `push` ancestor on `main` (fail-closed once any green run exists).
+#   - This workflow runs the full 30-shard Lean 4.36.0 verification suite (`max-parallel: 6`) on `main` pushes,
+#     `v*` release tags, proof-touching PRs, every 8 hours on schedule, and manual `workflow_dispatch`,
+#     alongside an independent cold Stage-0 bootstrap (`cold-bootstrap-lean`). It pins one immutable ancestor
+#     base SHA per run in `bootstrap-lean-tools`, never cancels an in-progress `main`, tag, schedule, or
+#     dispatch run, and fails `lean-summary` closed unless `bootstrap-lean-tools`, `cold-bootstrap-lean`, all
+#     30/30 `lean-verify` shards, and independent warm == cold SHA-256 identity across every executable in
+#     `build/` all succeed.
+#   - Release gate (enforced fail-closed by `.github/workflows/release.yml`): BOTH `Multi-Target CI` and
+#     `Lean Verification` (30/30 shards + warm == cold provenance) MUST be green on the exact release SHA
+#     before any release cut.
+
+name: Lean Verification
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+    paths:
+      - '**/*.lean'
+      - 'bench/verify/**'
+      - 'tools/lean/**'
+      - 'tools/xa_lean.aln'
+      - '.github/workflows/lean-verify.yml'
+      - 'tools/ci/lean-verify.yml'
+  schedule:
+    - cron: '17 */8 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: >-
+    lean-verify-${{
+      github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) ||
+      github.event_name == 'schedule' && 'schedule' ||
+      github.ref
+    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap-lean-tools:
+    name: Linux x86-64 bootstrap (Stage-2 == Stage-3) & tools
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      base_sha: ${{ steps.pin_base.outputs.base_sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve deterministic base SHA for all 30 shards
+        id: pin_base
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE"
+            base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          else
+            git fetch --no-tags --depth=2 origin "$GITHUB_SHA"
+            base=$(git rev-parse --verify 'HEAD~1^{commit}')
+          fi
+          echo "base_sha=$base" >> "$GITHUB_OUTPUT"
+          echo "Pinned immutable base SHA for run: $base"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential clang llvm zstd
+
+      - name: Restore compiler seed cache
+        id: seed
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: .ci-seed-cache
+          key: alien-seed-linux-x64-${{ hashFiles('src/**/*.aln', 'Makefile') }}
+          restore-keys: |
+            alien-seed-linux-x64-
+
+      - name: Fresh Stage-1 -> Stage-2 == Stage-3 fixed point, templates check & parallel tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          NPROC=$(nproc)
+          mkdir -p build
+          make assemble
+
+          WARM_OK=0
+          if [ -x .ci-seed-cache/alien-compiler ]; then
+            WDIR=$(mktemp -d build/.warm.XXXXXX)
+            echo "[warm-bootstrap] Seeding Stage-1 from cached alien-compiler, then proving explicit Stage-2 == Stage-3 on HEAD"
+            if .ci-seed-cache/alien-compiler --call xa-compile-air-m4b-elf-packed \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s1" -- --compiler-host \
+               && chmod +x "$WDIR/s1" \
+               && "$WDIR/s1" --call xa-compile-air-m4b-elf-packed \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s2" -- --compiler-host \
+               && chmod +x "$WDIR/s2" \
+               && "$WDIR/s2" --call xa-compile-air-m4b-elf-packed \
+                 --aln-file-arg build/xa_compiler_all.aln --out-elf "$WDIR/s3" -- --compiler-host \
+               && chmod +x "$WDIR/s3" \
+               && cmp -s "$WDIR/s2" "$WDIR/s3"; then
+              mv -f "$WDIR/s3" build/alien-compiler
+              echo "[PASS] Exact warm fixed point: Stage-2 == Stage-3 ($(wc -c < build/alien-compiler) B, sha256=$(sha256sum build/alien-compiler | awk '{print $1}'))"
+              WARM_OK=1
+            else
+              echo "[warn] Warm seed failed or did not converge at Stage-2 == Stage-3; falling back to cold Stage-0 bootstrap"
+            fi
+            rm -rf -- "$WDIR"
+          fi
+
+          if [ "$WARM_OK" -eq 0 ]; then
+            make -j"$NPROC" bootstrap
+          else
+            # Verify Makefile recognizes build/alien-compiler as up to date and build all tools in parallel.
+            compiler_stamp=$(stat -c '%i:%y' build/alien-compiler)
+            make build/alien-compiler NO_CACHE=1
+            test "$(stat -c '%i:%y' build/alien-compiler)" = "$compiler_stamp"
+            make -j"$NPROC" NO_CACHE=1 COMPILER=build/alien-compiler tools build/alien-compiler-selftest
+          fi
+
+          if [ ! -x build/alien-compiler-selftest ]; then
+            make -j"$NPROC" NO_CACHE=1 COMPILER=build/alien-compiler build/alien-compiler-selftest
+          fi
+          make templates-check
+
+          # Populate warm seed cache (compiler only; docs-fast cache is published strictly from cold-bootstrap-x64).
+          mkdir -p .ci-seed-cache
+          cp -f build/alien-compiler .ci-seed-cache/alien-compiler
+          chmod +x .ci-seed-cache/alien-compiler
+
+      - name: Pack Linux x86-64 build toolchain archive
+        run: |
+          set -eu
+          tar --zstd -cf linux-x64-build.tar.zst build/
+          ls -lh linux-x64-build.tar.zst
+
+      - name: Upload Linux x86-64 toolchain archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-x64-build
+          path: linux-x64-build.tar.zst
+          retention-days: 3
+
+  cold-bootstrap-lean:
+    name: Linux x86-64 true cold Stage-0 bootstrap (C VM -> Stage-2 == Stage-3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install C compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential
+
+      - name: Cold Stage-0 C VM bootstrap, Stage-2 == Stage-3 & full build/ executables digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          NPROC=$(nproc)
+          mkdir -p build cold-sha
+          make assemble
+          s0d=$(mktemp -d build/.stage0.XXXXXX)
+          trap 'rm -rf -- "$s0d"' EXIT
+          cc -O2 -std=c11 -Wall -Wextra -o "$s0d/stage0_vm" tools/bootstrap/stage0_vm.c -lm
+          "$s0d/stage0_vm" --bootstrap build/xa_compiler_all.aln build/alien-compiler
+          rm -rf -- "$s0d"
+          make -j"$NPROC" NO_CACHE=1 COMPILER=build/alien-compiler tools build/alien-compiler-selftest
+          make templates-check
+          mapfile -t bins < <(find build -maxdepth 1 -type f -executable -printf 'build/%f\n' | LC_ALL=C sort)
+          test "${#bins[@]}" -ge 20 || { echo "FAIL: unexpectedly few executables in build/ (${#bins[@]})" >&2; exit 1; }
+          for req in build/alien build/alien-compiler build/alien-run build/alien-fmt build/alien-lean \
+                     build/alien-test build/alien-ir-verify build/alien-verify build/alien-opt \
+                     build/alien-runner build/alien-pkg build/alien-compiler-selftest; do
+            test -x "$req" || { echo "FAIL: missing required executable in build/: $req" >&2; exit 1; }
+          done
+          sha256sum "${bins[@]}" | tee cold-sha/cold-lean-x64.sha256
+
+      - name: Upload cold bootstrap Lean toolchain SHA-256 for independent provenance cross-check
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cold-lean-x64-sha256
+          path: cold-sha/cold-lean-x64.sha256
+          retention-days: 3
+
+  lean-verify:
+    name: Linux x86-64 Lean 4.36.0 verification (shard ${{ matrix.shard }}/30)
+    runs-on: ubuntu-24.04
+    needs: [bootstrap-lean-tools]
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Lean 4.36.0 toolchain & build caches
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            ~/.cache/alien-xao
+            .build_cache
+          key: lean-4.36.0-x64-${{ hashFiles('tools/scripts/setup-deps.sh', 'bench/verify/AlienPrelude.lean', 'bench/verify/alien_s/AlienSModel.lean') }}
+          restore-keys: |
+            lean-4.36.0-x64-
+
+      - name: Install host tools and pinned Lean 4.36.0
+        env:
+          ALIEN_LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential zstd iproute2 clang lld
+          echo 'MLM_REQUIRE_NATIVE=1' >> "$GITHUB_ENV"
+          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor by default,
+          # blocking `unshare -Urn` in `verify-aliennet` (`run_aliennet_flow_exec_test`).
+          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          unshare -Urn /sbin/ip link set lo up
+          if [ ! -x "$HOME/.elan/bin/lean" ] || ! "$HOME/.elan/bin/lean" --version | grep -Fq 'version 4.36.0'; then
+            ./tools/scripts/setup-deps.sh --core
+            "$HOME/.elan/bin/elan" default leanprover/lean4:v4.36.0
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version | tee lean-ver.txt
+          grep -Fq 'version 4.36.0' lean-ver.txt
+          grep -Fq '611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9' lean-ver.txt
+
+      - name: Download Linux x86-64 toolchain
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+
+      - name: Unpack toolchain with strict prerequisite mtime ordering
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tar --zstd -m -xf linux-x64-build.tar.zst
+          rm -f linux-x64-build.tar.zst
+          for req in build/alien-compiler build/alien build/alien-run build/alien-lean build/alien-verify build/alien-ir-verify build/alien-opt; do
+            test -x "$req" || { echo "Missing required executable in artifact: $req" >&2; exit 1; }
+          done
+          gen_srcs=(build/xa_*_all.aln)
+          touch -c "${gen_srcs[@]}"
+          sleep 1
+          touch -c build/alien-compiler build/alien-compiler-selftest
+          sleep 1
+          for tool in build/alien build/alien-*; do
+            case "$tool" in
+              build/alien-compiler|build/alien-compiler-selftest) ;;
+              *) touch -c "$tool" ;;
+            esac
+          done
+
+      - name: Pin proof comparison to the event base on every shard
+        shell: bash
+        env:
+          BASE: ${{ needs.bootstrap-lean-tools.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FAIL: invalid pinned base_sha from bootstrap-lean-tools: '$BASE'" >&2
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE"
+          base=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+          if [ "$base" != "$BASE" ]; then
+            echo "FAIL: fetched base '$base' != expected '$BASE'" >&2
+            exit 1
+          fi
+          echo "PRE_PUSH_BASE=$base" >> "$GITHUB_ENV"
+          if [ '${{ matrix.shard }}' = 0 ]; then
+            head=$(git rev-parse --verify HEAD)
+            if git cat-file -e "$base:bench/verify/rv_proof_value.aln"; then
+              trusted=$(mktemp -d)
+              trap 'rm -rf "$trusted"' EXIT
+              git archive "$base" -- lib bench/verify | tar -x -C "$trusted"
+              ln -s "$PWD/build" "$trusted/build"
+              ALIEN_TRUSTED_TOOL_ROOT="$trusted" build/alien-run --lib-dir "$trusted/lib" \
+                "$trusted/bench/verify/run_verify.aln" --provenance-ratchet "$base" --head "$head"
+            else
+              git diff --exit-code "$base" "$head" -- ':(icase)*.lean'
+              echo '::warning::Pending trusted proof auditor bootstrap; not publication approval'
+            fi
+            build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet "$base" --head "$head"
+          fi
+
+      - name: Extraction-drift gate & sharded parallel Lean 4.36.0 verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHARD="${{ matrix.shard }}"
+          NUM_SHARDS=30
+          # Query GNU Make's own resolved database under the exact CI variables so multiple rules,
+          # continuations, comments, spacing, order-only prerequisites, and expansions stay exact.
+          MAKE_ERR="$(mktemp)"
+          trap 'rm -f "$MAKE_ERR"' EXIT
+          if ! MAKE_DB="$(UPDATE_BENCH_DOCS=0 make -pn -s verify VERIFY_JOBS=4 2>"$MAKE_ERR")"; then
+            echo "FAIL: make -pn -s verify failed:" >&2
+            cat "$MAKE_ERR" >&2
+            exit 1
+          fi
+          if [ -s "$MAKE_ERR" ]; then
+            cat "$MAKE_ERR" >&2
+          fi
+          # Keep only the final `# Files` section (the top-level parent `make verify` database)
+          # in O(N) linear time so nested sub-make output under `-pn` cannot shadow parent rules.
+          PARENT_FILES="$(awk '
+            /^# Files$/ { n = 0; in_files = 1; next }
+            in_files { lines[++n] = $0 }
+            END { for (i = 1; i <= n; i++) print lines[i] }
+          ' <<< "$MAKE_DB")"
+          # Fail closed if `verify:` uses target-specific variables (`=`, `:=`, `::=`, `+=`, `?=`, `!=`),
+          # double-colon rules (`verify::`), or multiple rule stanzas in `# Files`.
+          UNSUP_LINES="$(awk '(/^verify:.*=/ || /^verify::/) { print }' <<< "$PARENT_FILES")"
+          if [ -n "$UNSUP_LINES" ]; then
+            echo "FAIL: unsupported target-specific variable or double-colon verify:: rule in Makefile:" >&2
+            printf '%s\n' "$UNSUP_LINES" >&2
+            exit 1
+          fi
+          RULE_COUNT="$(awk '/^verify:/ { c++ } END { print c + 0 }' <<< "$PARENT_FILES")"
+          if [ "$RULE_COUNT" -ne 1 ]; then
+            echo "FAIL: expected exactly 1 verify: rule record in GNU Make DB, found $RULE_COUNT" >&2
+            exit 1
+          fi
+          # Extract BOTH normal (`$^`) and order-only (`$|`) prerequisites of `verify` (preserving `all`).
+          RAW_NORM="$(awk '
+            /^verify:/ && !/^verify:.*=/ { in_verify = 1; next }
+            in_verify && !done && /^# \^ := / { sub(/^# \^ := /, ""); print; done = 1; next }
+            in_verify && /^$/ { in_verify = 0 }
+          ' <<< "$PARENT_FILES")"
+          RAW_OO="$(awk '
+            /^verify:/ && !/^verify:.*=/ { in_verify = 1; next }
+            in_verify && !done && /^# \| := / { sub(/^# \| := /, ""); print; done = 1; next }
+            in_verify && /^$/ { in_verify = 0 }
+          ' <<< "$PARENT_FILES")"
+          RAW_PREREQS="$RAW_NORM $RAW_OO"
+          read -r -a ALL_TARGETS <<< "$RAW_PREREQS"
+          total="${#ALL_TARGETS[@]}"
+          if [ "$total" -lt 50 ]; then
+            echo "FAIL: parsed unexpectedly few verify prerequisites from GNU Make DB ($total < 50)" >&2
+            exit 1
+          fi
+          targets_sha="$(printf '%s\n' "${ALL_TARGETS[@]}" | sha256sum | awk '{print $1}')"
+          echo "Discovered $total verify prerequisite(s) from GNU Make DB (sha256=$targets_sha, shard $SHARD/$NUM_SHARDS)"
+          SHARD_TARGETS=()
+          for i in "${!ALL_TARGETS[@]}"; do
+            if [ $(( i % NUM_SHARDS )) -eq "$SHARD" ]; then
+              SHARD_TARGETS+=("${ALL_TARGETS[$i]}")
+            fi
+          done
+          if [ "${#SHARD_TARGETS[@]}" -lt 1 ]; then
+            echo "FAIL: shard $SHARD/$NUM_SHARDS received 0 targets" >&2
+            exit 1
+          fi
+          echo "Shard $SHARD/$NUM_SHARDS assigned ${#SHARD_TARGETS[@]} target(s): ${SHARD_TARGETS[*]}"
+          # Cap per-suite *_MUTANT_JOBS ?= N (N > 4) to 4 on 4-vCPU runners so concurrent Lean compilers do not thrash/timeout.
+          MUTANT_JOB_VARS="$(awk -F'[ \t]*\\?=[ \t]*' '/^[A-Z0-9_]+_MUTANT_JOBS[ \t]*\?=[ \t]*[0-9]+/ && ($2 + 0) > 4 { print $1 }' Makefile)"
+          CAPPED_MUTANT_JOBS=0
+          while IFS= read -r mv; do
+            [ -n "$mv" ] || continue
+            export "${mv}=4"
+            CAPPED_MUTANT_JOBS=$(( CAPPED_MUTANT_JOBS + 1 ))
+          done <<< "$MUTANT_JOB_VARS"
+          if [ "$CAPPED_MUTANT_JOBS" -eq 0 ]; then
+            echo "FAIL: expected >= 1 *_MUTANT_JOBS ?= N (N > 4) variable in Makefile" >&2
+            exit 1
+          fi
+          echo "Capped $CAPPED_MUTANT_JOBS *_MUTANT_JOBS variable(s) to 4 on 4-vCPU runner"
+          # OsWholeSystemSafety.lean peaks at ~7.7 GiB RSS (~7.3 GiB anon) per Lean process
+          # regardless of -j, so serialize whole-OS jobs (1 x -j 4) to fit 16 GiB / 4-vCPU runners.
+          export OS_WHOLE_JOBS=1
+          export OS_WHOLE_LEAN_THREADS=4
+          FAILED=()
+          if [ "$SHARD" -eq 0 ]; then
+            echo "::group::[shard 0/$NUM_SHARDS] make check-lean-extraction"
+            if ! make check-lean-extraction VERIFY_JOBS=4; then
+              FAILED+=("check-lean-extraction")
+            fi
+            echo "::endgroup::"
+          fi
+          for tgt in "${SHARD_TARGETS[@]}"; do
+            t0=$SECONDS
+            echo "::group::[shard $SHARD/$NUM_SHARDS] make $tgt"
+            if UPDATE_BENCH_DOCS=0 make "$tgt" VERIFY_JOBS=4; then
+              echo "[DONE] $tgt ($(( SECONDS - t0 ))s)"
+            else
+              echo "[FAIL] $tgt ($(( SECONDS - t0 ))s)" >&2
+              FAILED+=("$tgt")
+            fi
+            echo "::endgroup::"
+          done
+          if [ "$SHARD" -eq $(( NUM_SHARDS - 1 )) ]; then
+            # Fail closed if Makefile's `verify:` recipe stops delegating solely to `run-verify-core`.
+            ACTUAL_RECIPE="$(awk '
+              /^verify:/ && !/^verify:.*=/ { in_verify = 1; next }
+              in_verify && !done && /^#  recipe to execute/ { in_recipe = 1; next }
+              in_recipe && /^\t/ { print; next }
+              in_recipe { in_recipe = 0; in_verify = 0; done = 1 }
+              in_verify && /^$/ { in_verify = 0 }
+            ' <<< "$PARENT_FILES")"
+            EXPECTED_RECIPE="$(printf '\t@$(MAKE) --no-print-directory run-verify-core UPDATE_BENCH_DOCS="$${UPDATE_BENCH_DOCS:-1}" VERIFY_JOBS="$(VERIFY_JOBS)"')"
+            if [ "$ACTUAL_RECIPE" != "$EXPECTED_RECIPE" ]; then
+              echo "FAIL: Makefile verify: recipe drifted from run-verify-core delegation" >&2
+              printf '%s\n' "$ACTUAL_RECIPE" >&2
+              FAILED+=("verify-recipe-sync")
+            else
+              t0=$SECONDS
+              echo "::group::[shard $SHARD/$NUM_SHARDS] make run-verify-core"
+              if UPDATE_BENCH_DOCS=0 make run-verify-core VERIFY_JOBS=4; then
+                echo "[DONE] run-verify-core ($(( SECONDS - t0 ))s)"
+              else
+                echo "[FAIL] run-verify-core ($(( SECONDS - t0 ))s)" >&2
+                FAILED+=("run-verify-core")
+              fi
+              echo "::endgroup::"
+            fi
+          fi
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            echo "FAIL: shard $SHARD/$NUM_SHARDS had ${#FAILED[@]} failed step(s): ${FAILED[*]}" >&2
+            exit 1
+          fi
+
+  lean-summary:
+    name: Lean 4.36.0 Verification Summary (30/30 shards)
+    runs-on: ubuntu-24.04
+    needs: [bootstrap-lean-tools, cold-bootstrap-lean, lean-verify]
+    if: always()
+    timeout-minutes: 5
+    steps:
+      - name: Download tested Linux x86-64 toolchain archive
+        if: needs.bootstrap-lean-tools.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64-build
+          path: warm-build/
+
+      - name: Download cold bootstrap Lean toolchain SHA-256
+        if: needs.cold-bootstrap-lean.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cold-lean-x64-sha256
+          path: cold-sha/
+
+      - name: Verify bootstrap, all 30 Lean 4.36.0 shards & warm == cold SHA-256 provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in \
+            "bootstrap-lean-tools:${{ needs.bootstrap-lean-tools.result }}" \
+            "cold-bootstrap-lean:${{ needs.cold-bootstrap-lean.result }}" \
+            "lean-verify:${{ needs.lean-verify.result }}"; do
+            echo "$pair"
+            res="${pair##*:}"
+            if [ "$res" != "success" ]; then
+              echo "FAIL: required job $pair" >&2
+              exit 1
+            fi
+          done
+
+          # Independently extract EVERY executable in build/ from linux-x64-build.tar.zst, assert
+          # exact inventory match against cold-bootstrap-lean, and verify every SHA-256 digest.
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd
+          tar --zstd -xf warm-build/linux-x64-build.tar.zst -C warm-build build/
+          (cd warm-build && find build -maxdepth 1 -type f -executable -printf 'build/%f\n' | LC_ALL=C sort) > warm-bins.txt
+          awk '{print $2}' cold-sha/cold-lean-x64.sha256 | LC_ALL=C sort > cold-bins.txt
+          test -s warm-bins.txt && test -s cold-bins.txt
+          diff -u cold-bins.txt warm-bins.txt
+          (cd warm-build && sha256sum -c "$OLDPWD/cold-sha/cold-lean-x64.sha256")
+          echo "[PASS] Independent warm artifact == cold Stage-0 full build/ executables byte match & ALL 30/30 LEAN 4.36.0 VERIFICATION SHARDS GREEN"

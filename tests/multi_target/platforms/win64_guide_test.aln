@@ -608,7 +608,7 @@
          (machine (text-at (job-node mt "windows-x64-stock") "runs-on"))
          (mt-on (node-problem mt
                   (list "on: of multi-target.yml" nil (list "on")
-                    "d14061553e4f4b48e1ee8a8fb40aafc60b322f4953052a94c9d7020225a048d8")))
+                    "621a834a2cfb15d21ba45bbb449aff74e2f93548fef697c80c333569f9021df6")))
          (acr-on (node-problem acr
                    (list "on: of windows-acr.yml" nil (list "on")
                      "7b88caf43bf6e5c9716029ccf5b6cec5b0f660da437dae1333139204f2696415")))

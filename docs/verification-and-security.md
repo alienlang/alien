@@ -892,9 +892,31 @@ deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_au
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
 enforcement in `make check-pre-push` and CI; the 5 runtime-profile
 `AlienOs{Access,Boot,Desktop,Dev,Net}Cert.lean` policy certificates are verified byte-exact by
-`make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; synced CI `check-lean-extraction` + parallel
-`lean-verify` workflow lives in [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer
-promotion into `.github/workflows/multi-target.yml`).
+`make verify-alien{fs,boot,hal,net}` and `make verify-os-ui`; code-changing PRs, `v*` release tags, and
+`main` pushes run `lean-provenance-gate` (SHA-256-pinned in `bench/verify/rv_provenance.aln`: PRs compare
+against `pull_request.base.sha`, while non-PR runs intersect the full git ancestor DAG
+(`git rev-list --topo-order HEAD`) with `main` workflow runs and check every maximal green post-split ancestor
+via `jobs?filter=all` -- inspecting cancelled runs whose gate job passed, skipping single-attempt `skipped`
+runs with 0 `/jobs` calls, validating `total_count` and job schemas, capped at 200 post-split job lookups on
+finished failed gate runs / 400 non-skipped / 650 docs-only skipped / 700 total job lookups -- or, during the initial <= 50-commit bootstrap window
+with zero green runs and no post-split removal, each parent of the earliest introduction commit before
+`lean-provenance-gate` existed, never failing open to `BEFORE`; if `> 50` commits past the split have zero
+green gate runs ever, re-run an existing `Multi-Target CI` run (`gh run rerun`) on a good `main` commit
+within <= 50 commits of the split first; if `> 200` failed runs, `>= 400` non-skipped/cancelled runs, or `> 650` docs-only runs or runs cancelled before any job started (`conclusion == "success"` with a skipped gate job, or zero gate jobs) sit
+between `HEAD` and the last green anchor, delete redundant docs-only, cancelled, or failed runs via
+`gh run delete` (do not delete the first Commit 2 workflow run on `main`; re-running a docs-only run does not help) or re-run an existing non-docs `Multi-Target CI` run (`gh run rerun`) on an intermediate good `main`
+commit within range of the last green anchor, stepping forward until `HEAD` is within range; the initial
+split and every future two-step provenance-checker rotation must land Commit 1 / Step 1 alone, wait for a
+green `main` run containing it, and land Commit 2 / Step 2 separately without squashing; if Step 1 and Step 2
+both land between two green runs and the gate step itself is intact, recover by reverting Step 2, letting a
+green `lean-provenance-gate` run finish on Step 1, and re-landing Step 2) in
+[`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) / `.github/workflows/multi-target.yml`, while the
+full 30-shard Lean 4.36.0 verification suite (`max-parallel: 6`) + independent warm == cold Stage-0 toolchain
+provenance across every executable in `build/` lives in
+[`tools/ci/lean-verify.yml`](../tools/ci/lean-verify.yml) / `.github/workflows/lean-verify.yml` (triggered on
+`main`, `v*` tags, proof-touching PRs, 8h schedule, and `workflow_dispatch`) and is enforced fail-closed
+alongside `Multi-Target CI` on the exact release SHA in
+[`.github/workflows/release.yml`](../.github/workflows/release.yml)).
 
 The gate rejects an invalid [`lib/TOPIC-FOLDERS`](../lib/TOPIC-FOLDERS) marker. If one ever reaches `main`, the trusted
 snapshot cannot load modules, so the hook also rejects the repair. The repository owner then checks the repair against the

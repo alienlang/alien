@@ -34,6 +34,9 @@ jobs:
   resolve:
     if: github.repository == 'alienlang/alien' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       sha: ${{ steps.ref.outputs.sha }}
       preview: ${{ steps.ref.outputs.preview }}
@@ -59,6 +62,67 @@ jobs:
           fi
           if [[ $GITHUB_EVENT_NAME != push ]]; then [[ $preview == "$REQUESTED" ]]; fi
           printf 'sha=%s\npreview=%s\n' "$sha" "$preview" >> "$GITHUB_OUTPUT"
+      - name: Verify exact-SHA Multi-Target CI and Lean Verification passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ steps.ref.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Fail closed on the most recent completed eligible run (push/schedule/workflow_dispatch in GH_REPO)
+          # for TARGET_SHA so an older green run can never mask a newer failed run on the same commit.
+          check_workflow() {
+            local wf="$1"
+            local runs_raw latest_json rid latest_conc jobs_raw ok
+            runs_raw=$(gh api --paginate --slurp \
+              "repos/${GH_REPO}/actions/workflows/${wf}/runs?head_sha=${TARGET_SHA}&status=completed&per_page=100")
+            latest_json=$(jq -c --arg sha "$TARGET_SHA" --arg repo "$GH_REPO" '
+              [.[].workflow_runs[]? | select(
+                .head_sha == $sha and
+                (.event == "push" or .event == "schedule" or .event == "workflow_dispatch") and
+                .head_repository.full_name == $repo and
+                .repository.full_name == $repo
+              )] | sort_by([.run_number, .created_at]) | reverse | .[0] // empty
+            ' <<< "$runs_raw")
+            if [ -z "$latest_json" ]; then
+              echo "FAIL: no eligible completed ${wf} run (push/schedule/workflow_dispatch in ${GH_REPO}) on exact SHA ${TARGET_SHA}" >&2
+              exit 1
+            fi
+            rid=$(jq -r '.id' <<< "$latest_json")
+            latest_conc=$(jq -r '.conclusion' <<< "$latest_json")
+            if [ "$latest_conc" != "success" ]; then
+              echo "FAIL: most recent completed ${wf} run ${rid} on SHA ${TARGET_SHA} concluded '${latest_conc}'" >&2
+              exit 1
+            fi
+            jobs_raw=$(gh api --paginate --slurp "repos/${GH_REPO}/actions/runs/${rid}/jobs?per_page=100")
+            if [ "$wf" = "multi-target.yml" ]; then
+              ok=$(jq -r '
+                ([.[].jobs[]? | select(.conclusion == "success") | .name] | unique) as $ok |
+                [
+                  "Multi-Target CI Summary & Warm == Cold Provenance Gate",
+                  "Linux x86-64 core gates, parallel multi-target suites & NEON/SDOT",
+                  "Lean Provenance Ratchet & Extraction Gate"
+                ] | all(. as $want | $ok | index($want) != null)
+              ' <<< "$jobs_raw")
+              if [ "$ok" != "true" ]; then
+                echo "FAIL: multi-target.yml run ${rid} on SHA ${TARGET_SHA} lacks green ci-summary + core-and-mt + lean-provenance-gate" >&2
+                exit 1
+              fi
+            else
+              ok=$(jq -r '
+                ([.[].jobs[]? | select(.conclusion == "success") | .name] | unique) as $ok |
+                (["Lean 4.36.0 Verification Summary (30/30 shards)"] +
+                 [range(0; 30) | "Linux x86-64 Lean 4.36.0 verification (shard \(.)/30)"]) |
+                all(. as $want | $ok | index($want) != null)
+              ' <<< "$jobs_raw")
+              if [ "$ok" != "true" ]; then
+                echo "FAIL: lean-verify.yml run ${rid} on SHA ${TARGET_SHA} lacks green summary or all 30/30 Lean shards" >&2
+                exit 1
+              fi
+            fi
+            echo "[PASS] ${wf} run ${rid} verified green on exact SHA ${TARGET_SHA}"
+          }
+          check_workflow "multi-target.yml"
+          check_workflow "lean-verify.yml"
 
   bootstrap:
     needs: resolve
