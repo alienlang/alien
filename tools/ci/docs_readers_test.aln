@@ -54,7 +54,7 @@
             "0264a565811c1d65 tests/repo_template/repo_template_test.aln"
             "25ce37c5d807e858 tests/stdlib/text/lsp_e2e_test.aln"
             "812a93c33689fc6c tests/tooling/lean_provenance_test.aln"
-            "25810555bab8081a tests/tooling/test_lean_extraction_gate.aln"
+            "cc9b34d09c1b911b tests/tooling/test_lean_extraction_gate.aln"
             "885b532355480d18 tests/tooling/topic_folders_test.aln"))
     (cons "a web route, a mock file system or generated text"
       (list "eebd8277501d2c5f bench/alien_os/os_ref/bench_os_ref_index_core.aln"
