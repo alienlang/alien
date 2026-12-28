@@ -1,0 +1,906 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda
+;;; tests/ml/rt_aln/cuda/p3_cuda_verb_frames_repl_test.aln -- Request frames and launch plans of the RecSys,
+;;; quantization, RL, LoRA, sampling, FP4, WGMMA, FP8 and vision verbs of the Pure-Alien CUDA runtime, without a GPU.
+;;;
+;;; The tests call the planners and dispatchers that the runtime uses and compare complete launches: entry, grid, block
+;;; and every parameter. The expected launches of the RQ, RL, sampling, SwiGLU and FP4 verbs are traces of the retired C
+;;; runtime for the same requests on a recording driver. Those of the QUANT, LoRA and vision verbs and the operands of
+;;; the WGMMA and FP8 calls are the values that the tests of that runtime asserted. The grids, blocks and shared memory
+;;; of the WGMMA fallback kernels are worked out from their tile sizes.
+;;;
+;;; A request names its tensors by dtype letter and element count, as in $b48 (b bf16, h f16, f f32, i i32, w u32, l
+;;; i64, u u8). Tensor n of a request lives at 2^62 + n * 2^50 and is written @n, or @n+bytes inside it, so a path that
+;;; cuts an address to 32 or 61 bits prints another number. All other parameters are their unsigned bits in decimal,
+;;; those of an f32 included.
+
+(import result :only (Ok Err))
+(import cuda_recsys_ext_ctx :as c)
+(import cuda_recsys_ext :as x)
+(import cuda_llm_plan :as l)
+(import cuda_core_vision_plan :as p)
+(import cuda_frontier_llms_core :as fc)
+(import cuda_frontier_llms :as fl)
+(import cuda_ffi_abi :as abi)
+(import cuda_ffi_abi_ops :as ops)
+
+;; ---- checks ----
+
+;; Stops the test on a wrong value and counts the check.
+(def- expect ((name str) (got any) (want any)) -> i64
+  (if (equal got want)
+    1
+    (error (cat "p3_cuda_verb_frames_repl_test FAIL: " name "\n  got  " (format-sexp got) "\n  want "
+                (format-sexp want)))))
+;; Sum of check counts.
+(def- total ((ns (list i64)) (acc i64)) -> i64 (if (null ns) acc (total (cdr ns) (fx+ acc (car ns)))))
+;; Words of a line.
+(def- words ((s str) (i i64) (from i64) (acc (list str))) -> (list str)
+  (cond ((fx>= i (len s)) (reverse (if (fx> i from) (cons (sub s from i) acc) acc)))
+        ((fx= (byte s i) 32) (words s (fx+ i 1) (fx+ i 1) (if (fx> i from) (cons (sub s from i) acc) acc)))
+        (t (words s (fx+ i 1) from acc))))
+;; Runs a check over each row.
+(def- each-row ((f (fn (any) i64)) (xs (list any)) (n i64)) -> i64
+  (if (null xs) n (each-row f (cdr xs) (fx+ n (f (car xs))))))
+
+;; ---- requests ----
+
+;; Address and handle of tensor n.
+(def- base () -> int 4611686018427387904)
+;; Bytes between two tensors.
+(def- gap () -> int 1125899906842624)
+;; Address of tensor n.
+(def- addr ((n int)) -> int (+ (base) (* n (gap))))
+;; Handle of tensor n, above 2^53, so none may pass through a double.
+(def- handle ((n int)) -> int (+ 9007199254740993 n))
+;; Text of a parameter value.
+(def- show ((v int)) -> str
+  (if (< v (base))
+    (str (if (< v 0) (+ v 4294967296) v))
+    (let ((off (mod (- v (base)) (gap))))
+      (cat "@" (str (/ (- v (base)) (gap))) (if (= off 0) "" (cat "+" (str off)))))))
+;; Texts of parameter values.
+(def- shows ((vs (list any))) -> (list str)
+  (if (null vs) nil (cons (if (f64p (car vs)) (str (f64->f32-bits (car vs))) (show (car vs))) (shows (cdr vs)))))
+;; Dtype code of a letter.
+(def- dtype-of ((ch i64)) -> i64
+  (case ch
+    (98 8) (104 7) (102 0) (105 2) (119 3) (108 4) (117 9) (else (error (cat "unknown dtype letter " (str ch))))))
+;; Tensors (number dtype elements) that the words name, and the tokens that the runtime sees. =n is tensor n once more.
+(def- parsed ((ws (list str)) (n i64) (ts (list any)) (toks (list str))) -> (pair (list any) (list str))
+  (cond ((null ws) (cons (reverse ts) (reverse toks)))
+        ((fx= (byte (car ws) 0) 36)
+         (let* ((w (car ws)) (plus (string-find w "+" 0)) (e (if (fx< plus 0) (len w) plus)))
+           (parsed (cdr ws) (fx+ n 1) (cons (list n (dtype-of (byte w 1)) (c/parse-u64 (sub w 2 e))) ts)
+                   (cons (cat (str (handle n)) (sub w e (len w))) toks))))
+        ((fx= (byte (car ws) 0) 61)
+         (parsed (cdr ws) n ts (cons (str (handle (c/parse-u64 (sub (car ws) 1 (len (car ws)))))) toks)))
+        (t (parsed (cdr ws) n ts (cons (car ws) toks)))))
+;; Tensors and tokens of a request line.
+(def- request ((line str)) -> (pair (list any) (list str)) (parsed (words line 0 0 nil) 1 nil nil))
+
+;; ---- RecSys extension: QUANT and RQ ----
+
+;; A tensor of the RecSys modules.
+(def- rq-slot ((n i64) (dt i64) (count int) (at int)) -> c/TensorSlot
+  (c/make-tensorslot (handle n) dt count (* count (c/dtype-bytes dt)) (list count) t 0 at nil))
+;; Tensors (number dtype elements) at their addresses.
+(def- rq-slots ((ts (list any))) -> (list c/TensorSlot)
+  (if (null ts)
+    nil
+    (let ((v (car ts))) (cons (rq-slot (nth 0 v) (nth 1 v) (nth 2 v) (addr (nth 0 v))) (rq-slots (cdr ts))))))
+;; A session on an sm_<major>0 device with 108 stream processors over the tensors.
+(def- rq-session ((major i64) (ts (list c/TensorSlot))) -> c/RtState
+  (c/make-rtstate t major 0 108 nil nil 77 ts (map) nil nil nil nil (map) 1))
+;; Text of one planned step.
+(def- step-text ((s any)) -> str
+  (if (c/LaunchPlan-p s)
+    (string-join (append (list (c/launchplan-fn-name s) (str (c/launchplan-gx s)) (str (c/launchplan-gy s))
+                               (str (c/launchplan-bx s)))
+                         (append (if (= (c/launchplan-smem s) 0) nil (list (cat "smem=" (str (c/launchplan-smem s)))))
+                                 (shows (cadrs (c/launchplan-args s)))))
+                 " ")
+    (string-join (cons (str (c/hoststep-op s)) (shows (c/hoststep-args s))) " ")))
+;; Second element of each list.
+(def- cadrs ((xs (list any))) -> (list any) (if (null xs) nil (cons (cadr (car xs)) (cadrs (cdr xs)))))
+;; Texts of planned steps.
+(def- step-texts ((ss (list any))) -> (list str) (if (null ss) nil (cons (step-text (car ss)) (step-texts (cdr ss)))))
+;; Runs a verb and gives its steps, or its error as code and message.
+(def- rq-run ((st c/RtState) (toks (list str))) -> (list str)
+  (let* ((r (x/cuda-recsys-ext-run st (car toks) (cdr toks))) (v (nth 0 r)))
+    (if (c/rt-err-p v) (list (cat (c/rterr-code (cdr v)) " " (c/rterr-msg (cdr v)))) (step-texts (nth 2 r)))))
+;; Checks a row (request line ...) on an sm_80 session.
+(def- rq-row ((row (list str))) -> i64
+  (let ((q (request (car row)))) (expect (car row) (rq-run (rq-session 8 (rq-slots (car q))) (cdr q)) (cdr row))))
+
+;; Every RQ verb: rows that take the vector path and rows that do not, absent operands and counts beyond 32 bits.
+(def- rq-rows () -> (list (list str))
+  '(("RQ_BIAS_ACT_QUANT_S8 $b48 $f8 $b48 $f8 $b48 $u48 $f6 6 8 2"
+     "rq_bias_act_quant_s8 6 1 256 @1 @2 @3 @4 @5 @6 @7 6 8 2 1")
+    ("RQ_BIAS_ACT_QUANT_S8 $b35 $b7 0 0 0 $u35 $f5 5 7 1" "rq_bias_act_quant_s8 5 1 256 @1 @2 0 0 0 @3 @4 5 7 1 0")
+    ("RQ_BIAS_ACT_BF16 $b48 $f8 $b48 $b48 6 8 2" "rq_bias_act_bf16 6 1 256 @1 @2 @3 @4 6 8 2 1 0")
+    ("RQ_BIAS_ACT_BF16 $b35 0 0 $f35 5 7 0" "rq_bias_act_bf16 5 1 256 @1 0 0 @2 5 7 0 0 1")
+    ("RQ_TBE_FP8_FWD_BF16 $u80 $f10 $l3 $i9 $i11 $b240 5 2 8 6 3 1"
+     "rq_tbe_fp8_fwd_bf16 2 1 256 @1 @2 @3 @4 @5 @6 5 2 8 6 3 1 10 9 0 0")
+    ("RQ_TBE_FP8_FWD_BF16 $u80 $f10 $l3 $l7 $i11 $b240 5 2 8 6 3 0"
+     "rq_tbe_fp8_fwd_bf16 2 1 256 @1 @2 @3 @4 @5 @6 5 2 8 6 3 0 10 7 1 0")
+    ("RQ_TBE_FP8_FWD_BF16 $u68719476736 $f8589934592 $l3 $i8589934593 $l11 $b240 5 2 8 6 3 0"
+     "rq_tbe_fp8_fwd_bf16 2 1 256 @1 @2 @3 @4 @5 @6 5 2 8 6 3 0 8589934592 8589934593 0 1")
+    ("RQ_RMSNORM_QUANT $b48 $b48 $b8 $f8 $b48 $u48 $f6 6 8 1e-6"
+     "rq_rmsnorm_quant_bf16 6 1 256 @1 @2 @3 @4 @5 @6 @7 6 8 897988541")
+    ("RQ_RMSNORM_QUANT $b35 0 $b7 0 $b35 0 0 5 7 0" "rq_rmsnorm_quant_bf16 5 1 256 @1 0 @2 0 @3 0 0 5 7 0")
+    ("RQ_WUKONG_FM_BF16 $b60 $b30 $b24 3 4 2 5" "rq_wukong_fm_bf16 1 3 256 @1 @2 @3 3 4 2 5 1055193390")
+    ("RQ_WUKONG_FM_BF16 $b1536 $b256 $b768 2 48 8 16" "rq_wukong_fm_bf16 1 1 256 @1 @2 @3 2 48 8 16 1048576000")
+    ("RQ_HSTU_ATTN_BF16 $b240 $b240 $b240 $b240 3 8 2 5"
+     "rq_hstu_attn_bf16 2 3 256 @1 @2 @3 @4 3 8 2 5 1055193390 1040187392")
+    ("RQ_ACT_BWD_BF16 $b48 $b48 $b48 $f8 6 8 2" "rq_act_bwd_bf16 1 1 256 @1 @2 @3 @4 6 8 2")
+    ("RQ_ACT_BWD_BF16 $b35 $b35 $b35 0 5 7 0" "rq_act_bwd_bf16 1 1 256 @1 @2 @3 0 5 7 0")
+    ("RQ_BCE_KL_GRAD $f64 $f64 $f64 $f64 $f1 64 0.5"
+     "memset-u32 @5 1"
+     "rq_bce_kl_grad 1 1 256 @1 @2 @3 @4 @5 64 1056964608 0")
+    ("RQ_BCE_KL_GRAD $f300 $f300 0 $b300 0 300 0" "rq_bce_kl_grad 2 1 256 @1 @2 0 @3 0 300 0 1")
+    ("RQ_MSE_GRAD_BF16 $b64 $b64 $b64 64 0.25" "rq_mse_grad_bf16 1 1 256 @1 @2 @3 64 1048576000")
+    ("RQ_MSE_GRAD_BF16 $b8589934592 $b8589934592 $b8589934592 8589934592 -0.25"
+     "rq_mse_grad_bf16 33554432 1 256 @1 @2 @3 8589934592 3196059648")))
+;; Refused RQ requests, and a gradient that is written in place. The op number in the text is that of the wire protocol.
+(def- rq-refusals () -> (list (list str))
+  '(("RQ_PREPARE 1" "ERR_PARSE RQ_PREPARE takes no args")
+    ("RQ_ACT_BWD_BF16 $b48 $b48 $b48 0 6 8" "ERR_PARSE RQ_ACT_BWD_BF16 expects 7 args")
+    ("RQ_ACT_BWD_BF16 $b48 7 $b48 0 6 8 2" "ERR_INVALID_ARG RQ op 6: invalid slot handle")
+    ("RQ_ACT_BWD_BF16 $b48 $b48 $b48 0 6 2147483648 2" "ERR_INVALID_ARG RQ op 6: bad int arg")
+    ("RQ_ACT_BWD_BF16 $b48 $b48 $b48 0 6 8 3" "ERR_INVALID_ARG RQ op 6: invalid args, dtype, alignment, or aliasing")
+    ("RQ_ACT_BWD_BF16 $b48 $b48 $b47 0 6 8 2" "ERR_INVALID_ARG RQ op 6: invalid args, dtype, alignment, or aliasing")
+    ("RQ_ACT_BWD_BF16 $b48 $h48 $b48 0 6 8 2" "ERR_INVALID_ARG RQ op 6: invalid args, dtype, alignment, or aliasing")
+    ("RQ_ACT_BWD_BF16 $b48 $b48 =1 0 6 8 2" "ERR_INVALID_ARG RQ op 6: invalid args, dtype, alignment, or aliasing")
+    ("RQ_ACT_BWD_BF16 $b48 $b48 =2 0 6 8 2" "rq_act_bwd_bf16 1 1 256 @1 @2 @2 0 6 8 2")
+    ("RQ_BCE_KL_GRAD $f8 $f8 0 $f8 0 8 1e39" "ERR_INVALID_ARG RQ op 7: bad float arg")
+    ("RQ_BCE_KL_GRAD $f8 $f8 0 $f8 0 8 1.5" "ERR_INVALID_ARG RQ op 7: invalid args, dtype, alignment, or aliasing")
+    ("RQ_TBE_FP8_FWD_BF16 $u80 $f10 $l3 $i9 $i11 $b240 5 2 8 6 5 1"
+      "ERR_INVALID_ARG RQ op 2: invalid args, dtype, alignment, or aliasing")
+    ("RQ_WUKONG_FM_BF16 $b60 $b30 $b24 65536 4 2 5"
+      "ERR_INVALID_ARG RQ op 4: invalid args, dtype, alignment, or aliasing")
+    ("RQ_MSE_GRAD_BF16 $b8 $b8 $b8 9223372036854775808 1.0" "ERR_INVALID_ARG RQ_MSE_GRAD_BF16: bad N")))
+
+;; QUANT verbs: packing, the tile kernel and both scalar kernels, then the refusals.
+(def- quant-rows () -> (list (list str))
+  '(("QUANT_W4A16_GEMV $h512 $w1024 $f64 $f64 $f256 4 64 128 128 $f64 0"
+      "qmmv_w4_t1_f16 4 1 32 smem=512 @1 @2 @3 @4 @5 @6 0 4 64 128 1 7 7")
+    ("QUANT_W4A16_GEMM $h512 $w1024 $f64 $f64 $f256 4 64 128 128 0 0"
+      "qmmv_w4_t1_f16 4 1 32 smem=512 @1 @2 @3 @4 @5 0 0 4 64 128 1 7 7")
+    ("QUANT_W8A16_GEMV $f32 $u512 $f16 $f16 1 16 32 0 0" "quant_w8a16_gemv 4 1 128 @1 @2 @3 0 @4 0 0 1 16 32 0 0 0")
+    ("QUANT_W8A16_GEMM $f32 $u512 $f16 $f16 1 16 32 0 0" "quant_w8a16_gemm 1 1 256 @1 @2 @3 0 @4 0 0 1 16 32 0 0 0")
+    ("QUANT_PACK_W8 $b512 $u512 $f16 16 32" "quant_pack_w8 16 1 128 @1 @2 @3 16 32 8")
+    ("QUANT_PACK_W4 $b2048 $w256 $f32 $f32 16 128 64 1" "quant_pack_w4 8 1 128 @1 @2 @3 @4 16 128 64 1 8")
+    ("QUANT_WARMUP extra" "ERR_PARSE QUANT_WARMUP takes no args")
+    ("QUANT_W4A16_GEMV $h1152 $w1024 $f64 $f64 $f576 9 64 128 128 0 0"
+      "ERR_INVALID_ARG QUANT_W4A16_GEMV expects X packed scale zero Y M N K group bias residual")
+    ("QUANT_W4A16_GEMV $h512 $w1024 $f64 $f64 $f256 4 64 128 128 bad 0"
+      "ERR_INVALID_ARG QUANT_W4A16_GEMV needs CUDA slots with matching dtype, element counts, and no output alias except residual")
+    ("QUANT_PACK_W4 $b2048 $w256 $f32 $f32 16 128 64 2"
+      "ERR_INVALID_ARG QUANT_PACK_W4 expects W packed scale zero N K group(32|64|128) symmetric(0|1), with K divisible by eight")
+    ("QUANT_PACK_W4 $b192 $w24 $f16 $f16 16 12 64 0"
+      "ERR_INVALID_ARG QUANT_PACK_W4 expects W packed scale zero N K group(32|64|128) symmetric(0|1), with K divisible by eight")
+    ("QUANT_PACK_W4 $b1099511628800 $w137438953600 $f34359738400 $f34359738400 1073741825 1024 32 0"
+      "ERR_INVALID_ARG QUANT_PACK_W4 grid exceeds CUDA grid limits")
+    ("QUANT_PACK_W4 $b274877907200 $w34359738400 $f8589934600 $f8589934600 1073741825 256 32 0"
+      "ERR_INVALID_ARG QUANT_PACK_W4 grid exceeds CUDA grid limits")))
+;; Overlap rules by address: the residual may be the output itself, but no part of it, and a bias may share with the
+;; input.
+(def- test-quant-overlap () -> i64
+  (let* ((ok "qmmv_w4_t1_bf16 4 1 32 smem=512")
+         (no "ERR_INVALID_ARG QUANT_W4A16_GEMM needs CUDA slots with matching dtype, element counts, and no output alias except residual")
+         (run (lambda ((x int) (bias int) (res int)) -> str
+                (let ((r (car (rq-run (rq-session 8
+                                                  (list (rq-slot 1 8 512 x) (rq-slot 2 3 1024 (addr 2))
+                                                        (rq-slot 3 0 64 (addr 3)) (rq-slot 4 0 64 (addr 4))
+                                                        (rq-slot 5 0 256 (addr 5)) (rq-slot 6 0 64 bias)
+                                                        (rq-slot 7 0 256 res)))
+                                      (cons "QUANT_W4A16_GEMM"
+                                            (append (ids 1 5) (append (list "4" "64" "128" "128") (ids 6 7))))))))
+                  (sub r 0 (cond ((fx< (len r) 32) (len r)) ((fx= (byte r 0) 69) (len r)) (t 31)))))))
+    (total (list (expect "residual is the output" (run (addr 1) (addr 6) (addr 5)) ok)
+                 (expect "bias inside the input" (run (addr 1) (addr 1) (addr 7)) ok)
+                 (expect "bias inside the output" (run (addr 1) (addr 5) (addr 7)) no)
+                 (expect "input inside the output" (run (addr 5) (addr 6) (addr 7)) no)
+                 (expect "residual overlaps by one row" (run (addr 1) (addr 6) (+ (addr 5) 4)) no))
+           0)))
+;; Tokens of the handles lo to hi.
+(def- ids ((lo int) (hi int)) -> (list str) (if (> lo hi) nil (cons (str (handle lo)) (ids (+ lo 1) hi))))
+;; Sessions that must refuse a valid request.
+(def- test-rq-sessions () -> i64
+  (let* ((q (request "RQ_ACT_BWD_BF16 $b48 $b48 $b48 $f8 6 8 2")) (st (rq-session 8 (rq-slots (car q))))
+         (run (lambda ((s c/RtState)) -> str (car (rq-run s (cdr q))))))
+    (total (list (expect "sm_70" (run (rq-session 7 (rq-slots (car q))))
+                         "ERR_UNSUPPORTED RQ kernels require a real NVIDIA CUDA device with sm_80 or newer")
+                 (expect "poisoned" (run (c/rtstate-with-poisoned st t)) "ERR_SESSION_POISONED session is poisoned")
+                 (expect "cold module in a capture" (run (c/rtstate-with-capturing st t))
+                         "ERR_INVALID_ARG RQ_PREPARE must be called before CUDA Graph capture"))
+           0)))
+
+;; ---- fast HSTU and TBE ----
+
+;; HSTU over 2 batches and 128 rows of 4 heads with 64 values, and a bias of kind bm for each batch when bb.
+(def- hstu ((bwd bool) (bm i64) (bb bool)) -> x/HstuReq
+  (x/make-hstureq bwd 8 2 128 4 64 64 bm 4 bb t t (list (addr 1) (addr 2) (addr 3) (addr 4))))
+;; Kernel choice and the order of the launches of the C schedule.
+(def- test-hstu () -> i64
+  (let ((plan (lambda ((r x/HstuReq) (tc i64)) -> any
+                (let ((v (x/hstu-fast-plan r 2 tc 8))) (if (c/rt-err-p v) (c/rterr-code (cdr v)) (cdr v)))))
+        (prep "alien_hstu_ff_prep"))
+    (total (list (expect "tensor-core forward" (plan (hstu nil 0 nil) 1) (list 2 (list prep "alien_hstu_tc_fwd_t4") 0))
+                 (expect "tensor-core backward" (plan (hstu t 0 nil) 1)
+                         (list 2 (list prep "alien_hstu_tc_dq_t4" "alien_hstu_tc_dkv_t4") 0))
+                 (expect "bias for each batch and head" (plan (hstu t 2 t) 1)
+                         (list 1 (list prep "zero-bias" "alien_hstu_ff_dq_r4" "alien_hstu_ff_dkv_r4") 0))
+                 (expect "broadcast bias" (nth 1 (plan (hstu t 2 nil) 1))
+                         (list prep "alien_hstu_ff_dq_r4" "alien_hstu_ff_dkv_r4" "alien_hstu_ff_dbdense"))
+                 (expect "relative bias" (nth 1 (plan (hstu t 1 nil) 0))
+                         (list prep "alien_hstu_ff_dq_r4" "alien_hstu_ff_dkv_r4" "alien_hstu_ff_dbrel"))
+                 (expect "bias elements"
+                         (list (x/hstu-bias-numel (hstu t 1 nil)) (x/hstu-bias-numel (hstu t 2 t))
+                               (x/hstu-bias-numel (hstu t 2 nil)))
+                         '(508 32768 16384))
+                 (expect "6 bytes are no 32-bit fill"
+                         (plan (x/make-hstureq nil 8 1 3 1 1 3 0 0 nil nil nil (list 65536 131072 196608)) 1)
+                         '(1 ("zero-out" "alien_hstu_ff_fwd_r2") 0))
+                 (expect "strict mode without a kernel"
+                         (plan (x/make-hstureq nil 8 1 3 1 129 3 0 0 nil nil nil (list 65536 131072 196608)) 1)
+                         "ERR_CUDA")
+                 (expect "table beyond 32-bit indices"
+                         (plan (x/make-hstureq nil 8 1 1073741825 1 1 3 0 0 nil nil nil (list 65536 131072 196608)) 1)
+                         "ERR_CUDA"))
+           0)))
+;; True when the parts (offset bytes) follow each other without overlap on 256-byte boundaries.
+(def- laid-out ((ps (list (list int))) (at int)) -> bool
+  (or (null ps)
+      (and (= (mod (car (car ps)) 256) 0) (>= (car (car ps)) at)
+           (laid-out (cdr ps) (+ (car (car ps)) (cadr (car ps)))))))
+;; TBE plans where the C runtime and this one agree: dtype kernels, narrow and wide rows, strict mode and disjoint
+;; scratch.
+(def- test-tbe () -> i64
+  (let* ((fwd (lambda ((dt i64) (d int) (mode i64)) -> any
+                (let ((v (x/tbe-fwd-plan dt 3 5 d 256 mode nil))) (if (c/rt-err-p v) (c/rterr-code (cdr v)) (cdr v)))))
+         (last2 (lambda ((dt i64) (d int) (sr bool)) -> (list str)
+                  (cdr (cdr (cdr (cdr (cdr (cdr (x/tbe-bwd-schedule dt d sr nil)))))))))
+         (lay (cdr (x/tbe-bwd-layout 5000 512 16))) (at (lambda ((i i64)) -> int (nth i lay))))
+    (total (list (expect "bf16" (fwd 8 16 1) '(1 "alien_tbe_fwd_bf16" 2))
+                 (expect "f16" (fwd 7 16 1) '(1 "alien_tbe_fwd_f16" 2))
+                 (expect "narrow f32" (fwd 0 16 1) '(1 "alien_tbe_fwd_v4" 2))
+                 (expect "wide f32" (fwd 0 256 1) '(1 "alien_tbe_fwd_v8" 2)) (expect "off" (fwd 0 16 0) '(0 "" 0))
+                 (expect "i32 table" (fwd 2 16 1) '(0 "" 0)) (expect "strict i32 table" (fwd 2 16 2) "ERR_CUDA")
+                 (expect "backward order" (x/tbe-bwd-schedule 0 16 t nil)
+                         '("alien_tbe_bwd_owner" "alien_tbe_bwd_keys" "alien_tbe_rs_hist" "alien_tbe_rs_scan"
+                           "alien_tbe_rs_scatter" "alien_tbe_bwd_heads" "alien_tbe_bwd_update_v4"
+                           "alien_tbe_bwd_long_v4"))
+                 (expect "stochastic rounding" (last2 8 16 t)
+                         '("alien_tbe_bwd_update_v4_bf16_sr" "alien_tbe_bwd_long_v4_bf16_sr"))
+                 (expect "wide f16" (last2 7 256 nil) '("alien_tbe_bwd_update_v8_f16" "alien_tbe_bwd_long_v8_f16"))
+                 (expect "nothing to update" (x/tbe-bwd-schedule 8 16 t t) nil)
+                 (expect "scratch is disjoint"
+                         (laid-out (list (list (at 0) 40000) (list (at 1) 40000) (list (at 2) 20000) (list (at 3) 20000)
+                                         (list (at 4) 20000) (list (at 5) 5120) (list (at 6) 16) (list (at 7) 16)
+                                         (list (* 256 (+ 1 (/ (at 8) 256))) 0))
+                                   0)
+                         t)
+                 (expect "scratch overflow" (c/rterr-code (cdr (x/tbe-bwd-layout 4294967296 512 16))) "ERR_SHAPE")
+                 (expect "no rows" (c/rterr-code (cdr (x/tbe-bwd-layout 8 0 16))) "ERR_SHAPE"))
+           0)))
+
+;; ---- WGMMA and FP8 products ----
+
+;; Status class and the first word of an error, or the steps of a call.
+(def- call-text ((r any)) -> any
+  (cond ((c/rt-err-p r) (c/rterr-code (cdr r))) ((consp-list (cdr r)) (step-texts (cdr r))) (t (cdr r))))
+;; True for a list, the empty one included.
+(def- consp-list ((v any)) -> bool (or (null v) (pairp v)))
+;; Jagged attention with distinct extents. K and V without elements have no address, and the kernel gets that of Q.
+(def- test-wgmma-attention () -> i64
+  (let* ((ts (rq-slots '((1 9 1280) (2 9 896) (3 9 896) (4 2 3) (5 2 3) (6 8 1280) (7 0 20)))) (st (rq-session 9 ts))
+         (hs (list (handle 1) (handle 2) (handle 3) (handle 4) (handle 5) (handle 6) (handle 7)))
+         (desc (lambda ((tk int) (h int) (hd int) (in i64) (out i64)) -> x/WgmmaAttnDesc
+                 (x/make-wgmmaattndesc hs 2 5 tk 3 h 2 hd 1 0.125 0.75 in out)))
+         (run (lambda ((s c/RtState) (d x/WgmmaAttnDesc)) -> any (call-text (x/wgmma-jagged-attn-fwd s d))))
+         (empty (rq-session 9 (append (list (rq-slot 2 9 0 0) (rq-slot 3 9 0 0)) ts)))
+         (line "alien_fb_jag_attn_fwd_e4m3_bf16_d64_sm_89 8 1 128 smem=8192 ") (tail " 4 2 1040187392 1061158912 1"))
+    (total (list (expect "attention" (run st (desc 7 4 64 1 0)) (list (cat line "@1 @2 @3 @4 @5 @6 @7 2 5 7" tail)))
+                 (expect "no keys" (run empty (desc 0 4 64 1 0)) (list (cat line "@1 @1 @1 @4 @5 @6 @7 2 5 0" tail)))
+                 (expect "heads" (run st (desc 7 3 64 1 0)) "ERR_INVALID_ARG")
+                 (expect "head size" (run st (desc 7 4 96 1 0)) "ERR_INVALID_ARG")
+                 (expect "bf16 to FP8" (run st (desc 7 4 64 0 1)) "ERR_DTYPE")
+                 (expect "row product" (run st (desc 72057594037927936 4 128 1 0)) "ERR_SHAPE")
+                 (expect "wrong extent" (run st (desc 8 4 64 1 0)) "ERR_SHAPE")
+                 (expect "poisoned" (run (c/rtstate-with-poisoned st t) (desc 7 4 64 1 0)) "ERR_SESSION_POISONED")
+                 (expect "cold module in a capture" (run (c/rtstate-with-capturing st t) (desc 7 4 64 1 0))
+                         "ERR_INVALID_ARG"))
+           0)))
+;; Grouped product with a bias in f32, and one with K = 0, whose empty operands get the address of the offsets.
+(def- test-wgmma-gemm () -> i64
+  (let* ((ts (rq-slots '((1 9 40) (2 9 192) (3 2 3) (4 0 24) (5 0 2) (6 0 60)))) (st (rq-session 9 ts))
+         (hs (list (handle 1) (handle 2) (handle 3) (handle 4) (handle 5) (handle 6)))
+         (desc (lambda ((k int) (n int) (ep i64)) -> x/WgmmaGemmDesc (x/make-wgmmagemmdesc hs 2 5 k n 0.5 1.25 ep 1 2)))
+         (run (lambda ((s c/RtState) (d x/WgmmaGemmDesc)) -> any (call-text (x/wgmma-grouped-gemm s d))))
+         (empty (rq-session 9 (append (list (rq-slot 1 9 0 0) (rq-slot 2 9 0 0)) ts)))
+         (line "alien_fb_grouped_gemm_e4m3_f32_sm_89 216 1 256 "))
+    (total (list (expect "grouped product" (run st (desc 8 12 1))
+                         (list (cat line "@1 @2 @3 @4 @5 @6 2 5 8 12 1056964608 1067450368 1 1")))
+                 (expect "no inner extent" (run empty (desc 0 12 1))
+                         (list (cat line "@3 @3 @3 @4 @5 @6 2 5 0 12 1056964608 1067450368 1 1")))
+                 (expect "epilogue" (run st (desc 8 12 4)) "ERR_INVALID_ARG")
+                 (expect "columns" (run st (desc 8 13 1)) "ERR_SHAPE")
+                 (expect "product overflow" (run st (desc 4611686018427387904 12 1)) "ERR_SHAPE"))
+           0)))
+;; FP8 product of 16 x 24 x 32: which operands the scalars and options need, dtypes, shapes and overlap.
+(def- test-fp8-lt () -> i64
+  (let* ((ts (rq-slots '((1 9 512) (2 9 768) (3 8 384) (4 8 384) (5 8 24) (6 0 1) (7 0 1) (10 0 1) (11 0 16))))
+         (st (rq-session 9 ts)) (h (lambda ((n int)) -> int (handle n)))
+         (hs (list (h 1) (h 2) (h 3) (h 4) (h 5) (h 6) (h 7) 0 0 (h 10) (h 11)))
+         (none (list (h 1) (h 2) 0 (h 4) 0 (h 6) (h 7) 0 0 (h 10) (h 11)))
+         (desc (lambda ((hs (list int)) (m int) (beta f64) (a i64) (b i64) (d i64) (ep i64)) -> x/Fp8LtDesc
+                 (x/make-fp8ltdesc hs m 24 32 1.5 beta a b d 2 ep 1 0 1 t)))
+         (run (lambda ((d x/Fp8LtDesc)) -> any
+                (let ((r (x/fp8-lt-gemm-ex st d)))
+                  (if (c/rt-err-p r) (c/rterr-code (cdr r)) (shows (cadrs (nth 1 (c/hoststep-args (car (cdr r)))))))))))
+    (total (list (expect "sizes" (cdr (x/fp8-lt-validate (desc hs 16 0.25 0 1 2 5))) '(512 768 384))
+                 (expect "bias and residual" (run (desc hs 16 0.25 0 1 2 5))
+                         '("@1" "@2" "@3" "@4" "@5" "@6" "@7" "0" "0" "@10" "@11"))
+                 (expect "neither" (run (desc none 16 0.0 0 1 2 2))
+                         '("@1" "@2" "0" "@4" "0" "@6" "@7" "0" "0" "@10" "@11"))
+                 (expect "residual without a tensor" (run (desc none 16 0.25 0 1 2 2)) "ERR_INVALID_ARG")
+                 (expect "bias without a tensor" (run (desc none 16 0.0 0 1 2 5)) "ERR_INVALID_ARG")
+                 (expect "residual that beta drops" (run (desc hs 16 1.0e-46 0 1 2 5)) "ERR_INVALID_ARG")
+                 (expect "infinite beta" (run (desc hs 16 1.0e39 0 1 2 5)) "ERR_INVALID_ARG")
+                 (expect "E5M2 by E5M2" (run (desc hs 16 0.25 1 1 2 5)) "ERR_DTYPE")
+                 (expect "output dtype" (run (desc hs 16 0.25 0 1 3 5)) "ERR_DTYPE")
+                 (expect "rows" (run (desc hs 17 0.25 0 1 2 5)) "ERR_SHAPE")
+                 (expect "no rows" (run (desc hs 0 0.25 0 1 2 5)) "ERR_SHAPE")
+                 (expect "rows beyond 2^31" (run (desc hs 2147483648 0.25 0 1 2 5)) "ERR_SHAPE")
+                 (expect "output inside A" (run (desc (cons (h 11) (cdr hs)) 16 0.25 0 1 2 5)) "ERR_DTYPE")
+                 (expect "stale handle" (run (desc (cons (h 40) (cdr hs)) 16 0.25 0 1 2 5)) "ERR_STALE_HANDLE")
+                 (expect "row maxima are the largest one"
+                         (run (desc (list (h 1) (h 2) (h 3) (h 4) (h 5) (h 6) (h 7) 0 0 (h 6) (h 11)) 16 0.25 0 1 2 5))
+                         "ERR_INVALID_ARG"))
+           0)))
+;; The same product as bytes of the C struct: a round trip, then one byte too few and a value that its field cannot
+;; hold.
+(def- test-fp8-frame () -> i64
+  (let* ((n (ops/layout-RtFfiFp8LtGemmDesc)) (size (abi/AbiLayout-size n)) (pat (pattern 0 size ""))
+         (d (ops/decode-RtFfiFp8LtGemmDesc pat)))
+    (total (list (expect "struct size" size 160)
+                 (expect "round trip"
+                         (match (ops/encode-RtFfiFp8LtGemmDesc d)
+                           ((Ok b) (equal (ops/decode-RtFfiFp8LtGemmDesc b) d)) ((Err e) (abi/AbiErr-text e)))
+                         t)
+                 (expect "NULL pointer"
+                         (match (ops/read-RtFfiFp8LtGemmDesc (abi/make-AbiBytes 4096 pat) 0)
+                           ((Ok _) 0) ((Err e) (abi/AbiErr-status e)))
+                         -1))
+           0)))
+;; Bytes 1 2 3 ... with a zero in the top byte of each word, so every field fits its type.
+(def- pattern ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (pattern (fx+ i 1) n (cat acc (bytes-byte (if (fx= (fxand i 3) 3) 0 (fxand (fx+ i 1) 255)))))))
+
+;; ---- RL ----
+
+;; Tensor arguments (dtype elements address number), integers and float bits of a request, by the argument kinds of its
+;; verb.
+(def- rl-args ((kinds str) (i i64) (toks (list str)) (ts (list any)) (ss (list any)) (is (list int)) (fs (list i64))) ->
+     (vec any)
+  (if (fx>= i (len kinds))
+    (vec (reverse is) (reverse fs) (apply vec (reverse ss)))
+    (let ((k (byte kinds i)) (tok (car toks)) (rest (cdr toks)))
+      (case k
+        (115 (rl-args kinds (fx+ i 1) rest ts (cons (rl-tensor (l/rl-parse-tok tok) ts) ss) is fs))
+        (102 (rl-args kinds (fx+ i 1) rest ts ss is (cons (or (l/parse-f32 tok) (error "bad float")) fs)))
+        (else (rl-args kinds (fx+ i 1) rest ts ss (cons (or (l/parse-i32 tok) (error "bad integer")) is) fs))))))
+;; Tensor of a parsed token.
+(def- rl-tensor ((v any) (ts (list any))) -> any
+  (cond ((eq v 'absent) nil)
+        ((null v) (error "bad tensor token"))
+        ((null ts) (error "unknown tensor"))
+        ((= (car v) (handle (nth 0 (car ts))))
+         (let* ((x (car ts)) (dt (nth 1 x)))
+           (list dt (- (nth 2 x) (cdr v)) (+ (addr (nth 0 x)) (* (cdr v) (l/dt-size dt))) (nth 0 x))))
+        (t (rl-tensor v (cdr ts)))))
+;; Launch of a request as text, or the refusal -1 (numbers) or -2 (tensors).
+(def- rl-launch ((line str)) -> any
+  (let* ((q (request line)) (verb (l/rl-verb (car (cdr q))))
+         (a (rl-args (cdr verb) 0 (cdr (cdr q)) (car q) nil nil nil))
+         (pl (l/rl-plan (car verb) (at a 0) (at a 1) (at a 2))))
+    (cond ((integerp pl) pl)
+          ((= (car verb) 3) (list (get pl 'gx) (get pl 'gy) (get pl 'bx) (get pl 'aux) (chunks (car (at a 0)))))
+          (t (let ((ps (l/rl-params (car verb) (at a 0) (at a 1) (at a 2) (get pl 'aux))))
+               (string-join (cons (nth (car ps) (l/rl-fn-names))
+                                  (cons (str (get pl 'gx))
+                                        (cons (str (get pl 'gy)) (cons (str (get pl 'bx)) (shows (cdrs (cdr ps)))))))
+                            " "))))))
+;; Rest of each pair.
+(def- cdrs ((xs (list any))) -> (list any) (if (null xs) nil (cons (cdr (car xs)) (cdrs (cdr xs)))))
+;; Kernel and rows of each chunk of a W4 decode of m rows.
+(def- chunks ((m int)) -> (list any)
+  (if (<= m 0)
+    nil
+    (let ((k (l/rl-w4-chunk m))) (cons (list (nth (car k) (l/rl-fn-names)) (cdr k)) (chunks (- m (cdr k)))))))
+;; Checks a row (request result).
+(def- rl-row ((row (list any))) -> i64 (expect (car row) (rl-launch (car row)) (cadr row)))
+;; Every RL verb but the W4 decode.
+(def- rl-rows () -> (list (list any))
+  '(("RL_LOGPROB_FWD $f32 $i4 $f4 4 8 -100" "rl_logprob_fwd 4 1 256 @1 @2 @3 4 8 4294967196 0")
+    ("RL_LOGPROB_FWD $b64+32 $i4 $f4 4 8 2147483647" "rl_logprob_fwd 4 1 256 @1+64 @2 @3 4 8 2147483647 1")
+    ("RL_WEIGHTED_XENT_BWD $b128 $i8 $f8 $b128 8 16 -100" "rl_weighted_xent_bwd 8 1 256 @1 @2 @3 @4 8 16 4294967196 1")
+    ("RL_GRPO_FWD_BWD $b128 $i8 $f8 $f8 $f8 $f8 $f4 $b128 8 16 -100 0.2 0.04 0.125"
+     "rl_grpo_fwd_bwd 8 1 256 @1 @2 @3 @4 @5 @6 @7 @8 8 16 4294967196 1045220557 1025758986 1040187392 1")
+    ("RL_GRPO_FWD_BWD $f128 $i8 0 $f8 $f8 0 $f4 0 8 16 -100 0.2 0.04 0.125"
+     "rl_grpo_fwd_bwd 8 1 256 @1 @2 0 @3 @4 0 @5 0 8 16 4294967196 1045220557 1025758986 1040187392 0")
+    ("RL_KV_BROADCAST $b640 $b2688 2 3 4 5 7 16" "rl_kv_broadcast_bf16 1 1 256 @1 @2 2 3 4 5 7 16")
+    ("RL_PACK_QKV $b64 $b32 $b32 $b128 4 16 8" "rl_pack_qkv_bf16 1 1 256 @1 @2 @3 @4 4 16 8")
+    ("RL_TP_LOGPROB_PART $f32 $i4 $f4 $f4 4 8 16 -100" "rl_tp_logprob_part 4 1 256 @1 @2 @3 @4 4 8 16 4294967196 0")
+    ("RL_TP_LOGPROB_PART $b32 $i4 $f4 $f4 4 8 16 -100" "rl_tp_logprob_part 4 1 256 @1 @2 @3 @4 4 8 16 4294967196 1")
+    ("RL_TP_LOGPROB_FINISH 0 $f8 $f8 $f8 0 0 0 0 8 -100" "rl_tp_logprob_finish 1 1 256 0 @1 @2 @3 0 0 0 0 8 4294967196")
+    ("RL_TP_LOGPROB_FINISH 1 0 $f8 $f8 $f8 $i8 $f8 $f8 8 -100"
+     "rl_tp_logprob_finish 1 1 256 1 0 @1 @2 @3 @4 @5 @6 8 4294967196")
+    ("RL_TP_GRPO_WEIGHTS $f8 $f8 $f8 $f8 $i8 $f8 $f4 8 -100 0.2 0.04 0.125"
+     "rl_tp_grpo_weights 1 1 256 @1 @2 @3 @4 @5 @6 @7 8 4294967196 1045220557 1025758986 1040187392")
+    ("RL_TP_GRPO_WEIGHTS $f8 0 $f8 $f8 $i8 $f8 $f4 8 -100 0.2 0.04 0.125"
+     "rl_tp_grpo_weights 1 1 256 @1 0 @2 @3 @4 @5 @6 8 4294967196 1045220557 1025758986 1040187392")
+    ("RL_TP_SOFTMAX_BWD $b32 $i4 $f4 $f4 $b32 4 8 16 -100"
+     "rl_tp_softmax_bwd 4 1 256 @1 @2 @3 @4 @5 4 8 16 4294967196 1")
+    ("RL_TP_DPO_WEIGHTS $f32 $f32 $i32 $f32 $f3 2 8 -100 0.1"
+     "rl_tp_dpo_weights 2 1 256 @1 @2 @3 @4 @5 2 8 4294967196 1036831949")
+    ("RL_RECORD_TOKS $i4 $i48 $i1 $i1 2 16 4 3" "rl_record_toks 1 1 64 @1 @2 @3 @4 2 16 4 3")
+    ("RL_LORA_A_BF16 $b48 $b32 $b24 6 4 8" "rl_lora_a_bf16 4 6 256 @1 @2 @3 6 4 8")
+    ("RL_LORA_B_ADD_BF16 $b32 $b64 $b128 8 16 4 0.5" "rl_lora_b_add_bf16 1 1 128 @1 @2 @3 8 16 4 1056964608")))
+;; W4 decodes, whose rows go to kernels for 16, 8 and 1 of them, and refused requests.
+(def- rl-more () -> (list (list any))
+  '(("RL_W4_DECODE_GEMM $b4864 $w1024 $f64 $f152 $b256 $b608 19 32 256 128 8 0.5"
+      (8 1 128 7 (("rl_w4_decode_m16" 16) ("rl_w4_decode_m8" 3))))
+    ("RL_W4_DECODE_GEMM $b5120 $i512 $f64 $f320 $b256 $b1280 40 32 128 64 8 0.5"
+      (8 1 128 6 (("rl_w4_decode_m16" 16) ("rl_w4_decode_m16" 16) ("rl_w4_decode_m8" 8))))
+    ("RL_W4_DECODE_GEMM $b128 $w576 $f144 0 0 $b36 1 36 128 32 0 0.0" (9 1 128 5 (("rl_w4_decode_m1" 1))))
+    ("RL_W4_DECODE_GEMM $b8448 $w1024 $f64 $f264 $b256 $b1056 33 32 256 128 8 -1e-46"
+      (8 1 128 7 (("rl_w4_decode_m16" 16) ("rl_w4_decode_m16" 16) ("rl_w4_decode_m1" 1))))
+    ("RL_W4_DECODE_GEMM $b4864 $w1024 $f64 0 0 $b608 19 32 256 128 8 0.5" -2)
+    ("RL_W4_DECODE_GEMM $b4864 $w1024 $f64 0 0 $b608 19 32 256 96 8 0.0" -1) ("RL_LOGPROB_FWD $f31 $i4 $f4 4 8 -100" -2)
+    ("RL_LOGPROB_FWD $f64+33 $i4 $f4 4 8 -100" -2) ("RL_LOGPROB_FWD $f32 $f4 $f4 4 8 -100" -2)
+    ("RL_LOGPROB_FWD $f32 $i4 $f4 0 8 -100" -1) ("RL_KV_BROADCAST $b640 $b2687 2 3 4 5 7 16" -2)
+    ("RL_KV_BROADCAST $b640 $b2688 2 3 4 8 7 16" -1) ("RL_RECORD_TOKS $i4 $i48 $i1 $i1 13 16 4 3" -1)
+    ("RL_LORA_A_BF16 $b48 $b32 $b24 33 4 8" -1)
+    ("RL_TP_GRPO_WEIGHTS $f8 $f8 $f8 $f8 $i8 $f8 $f4 8 -100 -0.2 0.04 0.125" -1)))
+;; Tensor tokens: a handle with an element offset, 0 for none, and malformed ones.
+(def- test-rl-tokens () -> i64
+  (total (list (expect "offset" (l/rl-parse-tok "18446744073709551615+7") (cons 18446744073709551615 7))
+               (expect "absent" (l/rl-parse-tok "0") 'absent)
+               (expect "offset beyond i64" (l/rl-parse-tok "1+9223372036854775808") nil)
+               (expect "handle beyond u64" (l/rl-parse-tok "18446744073709551616") nil)
+               (expect "null with an offset" (l/rl-parse-tok "0+1") nil) (expect "no offset" (l/rl-parse-tok "1+") nil)
+               (expect "sign" (l/rl-parse-tok "-1") nil) (expect "empty" (l/rl-parse-tok "") nil))
+         0))
+
+;; ---- LoRA ----
+
+;; Tensors of a QLoRA request with M=16 N=32 K=64 and rank 8 in the order x dy w scale zero a b h g y dx da db. Adapter
+;; A is f32 and B is bf16, so one rank product runs directly and the other over split components.
+(def- lora-slot ((n i64) (dt i64) (count int)) -> l/LlmSlot (l/mk-slot dt count (addr n)))
+;; Tensors of the forward pass with inputs of dtype dt.
+(def- fwd-slots ((dt i64) (k int)) -> (vec any)
+  (vec (lora-slot 1 dt (* 16 k)) (lora-slot 3 3 (* 4 k)) (lora-slot 4 0 64) (lora-slot 5 0 64) (lora-slot 6 0 (* 8 k))
+       (lora-slot 7 dt 256) (lora-slot 8 0 128) (lora-slot 10 dt 512)))
+;; Tensors of the backward pass in bf16.
+(def- bwd-slots () -> (vec any)
+  (vec (lora-slot 1 8 1024) (lora-slot 2 8 512) (lora-slot 3 3 256) (lora-slot 4 0 64) (lora-slot 5 0 64)
+       (lora-slot 6 0 512) (lora-slot 7 8 256) (lora-slot 8 0 128) (lora-slot 9 0 128) (lora-slot 11 8 1024)
+       (lora-slot 12 0 512) (lora-slot 13 0 256)))
+;; Text of a schedule step. A product is given as the library call that runs it, which is column-major, so the operands
+;; swap.
+(def- lora-text ((s any)) -> str
+  (case (get s 'kind)
+    (kernel (string-join (cons (cat "K" (str (get s 'fn))) (cons (str (get s 'gx)) (shows (cdrs (get s 'args))))) " "))
+    (gemm (string-join (append (list "G" (if (get s 'tb) "T" "N") (if (get s 'ta) "T" "N") (str (get s 'n))
+                                     (str (get s 'm)) (str (get s 'k)))
+                               (shows (list (get s 'b) (get s 'a) (get s 'c) (get s 'alpha) (get s 'beta))))
+                       " "))
+    (else (string-join (cons "Z" (shows (list (get s 'ptr) (get s 'words)))) " "))))
+;; Texts of the steps that start with tag.
+(def- lora-texts ((ss (list any)) (tag str)) -> (list str)
+  (cond ((null ss) nil)
+        ((equal (sub (lora-text (car ss)) 0 (len tag)) tag) (cons (lora-text (car ss)) (lora-texts (cdr ss) tag)))
+        (t (lora-texts (cdr ss) tag))))
+;; Schedules with scratch at @20: the products of the forward and backward pass, a zero alpha and the f16 rerun.
+(def- test-qlora () -> i64
+  (let* ((half 1056964608) (scr (addr 20))
+         (sched (lambda ((rev bool) (k int) (ss (vec any)) (alpha i64)) -> any
+                  (l/lora-qlora-sched (l/lora-plan-qlora rev 16 32 k 32 8 ss) ss alpha scr (addr 21))))
+         (fwd (sched nil 64 (fwd-slots 8 64) half)) (bwd (sched t 64 (bwd-slots) half))
+         (zero (sched t 64 (bwd-slots) 2147483648)) (f16 (sched nil 64 (fwd-slots 7 64) half)))
+    (total (list (expect "forward products" (lora-texts fwd "G")
+                         '("G T N 32 16 64 @20 @1 @10 1065353216 0" "G T N 24 16 64 @20 @1 @20+3072 1065353216 0"
+                           "G T N 32 16 8 @7 @20 @10 1056964608 1065353216"))
+                 (expect "dequantization without a pitch" (car (lora-texts fwd "K3"))
+                         "K3 1 @3 @4 @5 @20 256 0 2 2 8 @21")
+                 (expect "pitch of an open group" (car (lora-texts (sched nil 48 (fwd-slots 8 48) half) "K3"))
+                         "K3 1 @3 @4 @5 @20 192 6 2 2 8 @21")
+                 (expect "backward products" (lora-texts bwd "G")
+                         '("G N N 64 16 32 @20 @2 @11 1065353216 0" "G T N 24 16 64 @20 @1 @20+3072 1065353216 0"
+                           "G N N 8 16 32 @7 @2 @9 1065353216 0" "G N N 64 16 8 @20+256 @20 @11 1056964608 1065353216"
+                           "G N T 24 32 16 @20 @2 @20+768 1065353216 0" "G N T 64 24 16 @1 @20 @20+768 1065353216 0"))
+                 (expect "gradients are combined" (lora-texts bwd "K5 1 @20+768")
+                         '("K5 1 @20+768 @13 256 8 1065353216 1056964608"
+                           "K5 1 @20+768 @12 512 0 1065353216 1056964608"))
+                 (expect "nine kernels" (length (lora-texts bwd "K")) 9)
+                 (expect "alpha of -0 clears both gradients"
+                         (append (lora-texts zero "Z")
+                                 (list (str (length (lora-texts zero "G"))) (str (length (lora-texts zero "K")))))
+                         '("Z @13 256" "Z @12 512" "1" "1"))
+                 (expect "f16 components are scaled" (nth 7 (words (cadr (lora-texts f16 "K")) 0 0 nil)) "7")
+                 (expect "f16 scale" (nth 9 (words (cadr (lora-texts f16 "K")) 0 0 nil)) "1157627904")
+                 (expect "f16 unscale" (nth 6 (words (car (lora-texts f16 "K5")) 0 0 nil)) "973078528")
+                 (expect "range check, then the rerun" (map-heads (drop4 (lora-texts f16 "K"))) '("K6" "K0" "K1"))
+                 (expect "infinite alpha" (sched nil 64 (fwd-slots 8 64) 2139095040) nil))
+           0)))
+;; First two bytes of each text.
+(def- map-heads ((xs (list str))) -> (list str) (if (null xs) nil (cons (sub (car xs) 0 2) (map-heads (cdr xs)))))
+;; List without its first four elements.
+(def- drop4 ((xs (list str))) -> (list str) (cdr (cdr (cdr (cdr xs)))))
+;; Bad dimensions, bad tensors, multi-adapter products and the scratch policy.
+(def- test-lora-limits () -> i64
+  (let* ((plan (lambda ((m int) (k int) (grp int) (r int)) -> any
+                 (let ((v (l/lora-plan-qlora nil m 32 k grp r (fwd-slots 8 64)))) (if (integerp v) v 'ok))))
+         (pool (vec (lora-slot 1 0 32) (lora-slot 2 8 256) (lora-slot 3 2 4) (lora-slot 4 8 64) (lora-slot 5 8 64)))
+         (swap (vec (at pool 3) (at pool 1) (at pool 2) (at pool 0) nil))
+         (sgmv (lambda ((ex bool) (ss (vec any)) (base bool)) -> any
+                 (let ((v (l/lora-plan-sgmv ex 4 2 16 8 ss base 1065353216)))
+                   (if (integerp v) v (lora-text (car v)))))))
+    (total (list (expect "plan" (plan 16 64 32 8) 'ok) (expect "group" (plan 16 64 48 8) -1)
+                 (expect "rank" (plan 16 64 32 12) -1) (expect "inner extent" (plan 16 60 32 8) -1)
+                 (expect "rows" (plan 17 64 32 8) -2)
+                 (expect "expand" (sgmv t pool t) "K8 1 @1 @2 @3 @5 @4 4 2 16 8 8 8 1065353216")
+                 (expect "expand without a base" (sgmv t (vec (at pool 0) (at pool 1) (at pool 2) (at pool 3) nil) nil)
+                         "K8 1 @1 @2 @3 0 @4 4 2 16 8 8 8 1065353216")
+                 (expect "expand in place" (sgmv t (vec (at pool 0) (at pool 1) (at pool 2) (at pool 3) (at pool 3)) t)
+                         "K8 1 @1 @2 @3 @4 @4 4 2 16 8 8 8 1065353216")
+                 (expect "shrink" (sgmv nil swap nil) "K7 2 @4 @2 @3 @1 4 2 16 8 8 8")
+                 (expect "output over the input"
+                         (sgmv t (vec (at pool 0) (at pool 1) (at pool 2) (l/mk-slot 8 64 (addr 1)) nil) nil) -4)
+                 (expect "adapter ids" (sgmv t (vec (at pool 0) (at pool 1) (lora-slot 3 0 4) (at pool 3) nil) nil) -3)
+                 (expect "base dtype"
+                         (sgmv t (vec (at pool 0) (at pool 1) (at pool 2) (at pool 3) (lora-slot 5 0 64)) t) -5)
+                 (expect "scratch: fits, grows, capture, limit, no library"
+                         (list (l/lora-scratch-policy t nil 4096 4096) (l/lora-scratch-policy t nil 4097 4096)
+                               (l/lora-scratch-policy t t 4097 4096) (l/lora-scratch-policy t nil 123731969 0)
+                               (l/lora-scratch-policy nil nil 1 4096))
+                         '(1 2 0 0 0)))
+           0)))
+
+;; ---- sampling, SwiGLU and FP4 ----
+
+;; Slot n of dtype dt with count elements.
+(def- smp ((n i64) (dt i64) (count int)) -> l/LlmSlot (l/mk-slot dt count (addr n)))
+;; Fields of a plan, or its error code.
+(def- fields ((pl any) (ks (list sym))) -> any
+  (cond ((integerp pl) pl) ((null ks) nil) (t (cons (get pl (car ks)) (fields pl (cdr ks))))))
+;; Chunking of the argmax, kernel route of the top-K request and grids of the penalty and SwiGLU kernels, by dtype and
+;; shape.
+(def- test-sampling-plans () -> i64
+  (let* ((amax (lambda ((dt i64) (b int) (v int)) -> any
+                 (fields (l/smp-plan-argmax (smp 1 dt (* b v)) (smp 2 2 b) b v) '(c l))))
+         (topk (lambda ((dt i64) (b int) (v int) (k int) (top-p f64)) -> any
+                 (fields (l/smp-plan-topk (smp 1 dt (* b v)) (smp 2 2 b) (smp 3 4 1) b v k (f64->f32-bits top-p) t nil
+                                          nil)
+                         '(mode k c l t0 tp c2 l2 keff segsh))))
+         (glu (lambda ((bwd bool) (dt i64) (m int) (h int)) -> any
+                (fields (l/smp-plan-swiglu bwd (smp 1 dt (* 2 m h)) (smp 2 dt (* m h)) (smp 3 dt (* 2 m h)) m h 0)
+                        '(vec gx gy)))))
+    (total (list (expect "argmax"
+                         (list (amax 0 2 1000) (amax 8 4 128256) (amax 0 32 32000) (amax 8 64 8192) (amax 0 1 1))
+                         '((1 2048) (63 2048) (4 8192) (1 8192) (1 2048)))
+                 (expect "top-K in one part" (topk 0 2 1000 50 0.9) '(0 50 1 1000 nil nil 0 0 50 9))
+                 (expect "top-K in eight parts" (topk 8 4 32000 50 0.9) '(0 50 8 4000 t nil 0 0 50 9))
+                 (expect "large batch" (topk 0 16 128256 64 1.0) '(0 64 8 16032 t nil 0 0 64 9))
+                 (expect "top-p over parts" (topk 8 4 32000 0 0.9) '(1 128 16 2000 nil t 63 508 0 9))
+                 (expect "top-p of a small vocabulary" (topk 0 65 3000 0 0.9) '(1 128 1 3000 nil nil 0 0 0 9))
+                 (expect "neither" (topk 8 4 32000 0 1.0) '(2 1 16 2048 nil nil 0 0 0 9))
+                 (expect "K above 128" (topk 0 2 1000 200 0.9) '(-1 0 1 1000 nil nil 0 0 200 9))
+                 (expect "areas of the top-p kernels"
+                         (get (l/smp-plan-topk (smp 1 8 128000) (smp 2 2 4) (smp 3 4 1) 4 32000 0 1063675494 t nil nil)
+                              'toff)
+                         '(0 512 1536 517632 775680 775936))
+                 (expect "penalty"
+                         (fields (l/smp-plan-rep (smp 1 8 60000) (smp 2 2 15) 3 20000 5 1066192077 1056964608
+                                                 1048576000)
+                                 '(gx gy))
+                         '(3 3))
+                 (expect "vector SwiGLU" (list (glu nil 0 100 4096) (glu t 0 100 4096) (glu nil 0 100000 8))
+                         '((t 4 100) (t 4 100) (t 1 65535)))
+                 (expect "scalar SwiGLU" (list (glu nil 8 100 12) (glu t 8 3 5)) '((nil 1 100) (nil 1 3)))
+                 (expect "log2(e) / 0.7" (l/smp-cexp-bits (f64->f32-bits 0.7)) 1073997647)
+                 (expect "greedy: 0, -1, subnormal"
+                         (list (l/smp-greedy-p 0) (l/smp-greedy-p (f64->f32-bits -1.0)) (l/smp-greedy-p 1)
+                               (l/smp-greedy-p (f64->f32-bits 0.7)))
+                         '(t t t nil)))
+           0)))
+;; Refused sampling requests with the text of the reply.
+(def- test-sampling-refusals () -> i64
+  (let* ((x (smp 1 0 8000)) (out (smp 2 2 4)) (step (smp 3 4 1))
+         (say (lambda ((v any)) -> str (if (fixnump v) (l/smp-err-msg v) "accepted")))
+         (dims "need 1 <= B <= 65535 and 1 <= V <= 2^31 - 2^23")
+         (topk (lambda ((x any) (step any) (b int) (k int) (pb i64) (pr any) (id any)) -> str
+                 (say (l/smp-plan-topk x out step b 2000 k pb t pr id))))
+         (half 1056964608)
+         (rep (lambda ((h int) (hist any) (rep i64)) -> str (say (l/smp-plan-rep x hist 4 2000 h rep 0 0))))
+         (glu "SWIGLU_SPLIT: gate_up [M,2H], out/dout same CUDA f32|bf16 dtype, layout 0|1"))
+    (total (list (expect "valid" (topk x step 4 50 half nil nil) "accepted")
+                 (expect "batch" (say (l/smp-plan-argmax (smp 1 0 131072) (smp 2 2 65536) 65536 2)) dims)
+                 (expect "vocabulary" (say (l/smp-plan-argmax x out 1 2139095041)) dims)
+                 (expect "logits dtype" (topk (smp 1 2 8000) step 4 50 half nil nil)
+                         "logits must be a CUDA f32/bf16 slot with numel >= B*V")
+                 (expect "short logits" (topk (smp 1 0 7999) step 4 50 half nil nil)
+                         "logits must be a CUDA f32/bf16 slot with numel >= B*V")
+                 (expect "short output" (topk (smp 1 0 10000) step 5 50 half nil nil)
+                         "token output must be a CUDA i32 slot with numel >= B")
+                 (expect "step dtype" (topk x (smp 3 2 1) 4 50 half nil nil)
+                         "step must be a CUDA i64/u64 slot (numel >= 1)")
+                 (expect "top_p of 0" (topk x step 4 50 0 nil nil) "top_p must be in (0, 1] (>= 1 disables)")
+                 (expect "top_p is NaN" (topk x step 4 50 2143289344 nil nil) "top_p must be in (0, 1] (>= 1 disables)")
+                 (expect "one of two outputs" (topk x step 4 50 half (smp 4 0 200) nil)
+                         "probs and ids outputs go together")
+                 (expect "outputs of a wide top-K" (topk x step 4 129 half (smp 4 0 516) (smp 5 2 516))
+                         "probs/ids outputs need 1 <= top_k <= 128 or top-p-only sampling")
+                 (expect "short probs" (topk x step 4 50 half (smp 4 0 199) (smp 5 2 200))
+                         "probs (f32) / ids (i32) need numel >= B * width (width = top_k, or 128 for top-p-only)")
+                 (expect "ids over logits" (topk x step 4 50 half (smp 4 0 200) (l/mk-slot 2 200 (+ (addr 1) 31996)))
+                         "SAMPLE_TOPK_TOPP: outputs must not overlap inputs or each other")
+                 (expect "tokens over logits" (say (l/smp-plan-argmax x (l/mk-slot 2 4 (addr 1)) 4 2000))
+                         "SAMPLE_ARGMAX: output must not overlap logits")
+                 (expect "history width" (rep 2147483393 out 1066192077) "history width exceeds the CUDA index range")
+                 (expect "history" (rep 2 out 1066192077) "history must be a CUDA i32 slot with numel >= B*H")
+                 (expect "penalty of 0" (rep 1 out 0) "need finite penalties and repetition_penalty > 0")
+                 (expect "empty history" (l/smp-plan-rep x nil 4 2000 0 1066192077 0 0) 1)
+                 (expect "layout" (say (l/smp-plan-swiglu nil (smp 1 0 64) nil (smp 2 0 32) 4 8 2)) glu)
+                 (expect "output dtype" (say (l/smp-plan-swiglu nil (smp 1 0 64) nil (smp 2 8 32) 4 8 0)) glu)
+                 (expect "gradient over dout"
+                         (say (l/smp-plan-swiglu t (smp 1 0 64) (smp 2 0 32) (l/mk-slot 0 64 (addr 2)) 4 8 0))
+                         "SWIGLU_SPLIT_BWD: dgate_up must not overlap dout or partially overlap gate_up"))
+           0)))
+
+;; Tensor n of the vision modules.
+(def- ten ((n i64) (dt i64) (count int)) -> p/Ten
+  (p/make-ten n (addr n) count count 0 dt (p/dtype-size dt) (* count (p/dtype-size dt)) (handle n)))
+;; Text of an FP4 launch, or the refusal.
+(def- launch-text ((v any)) -> any
+  (if (symbolp v)
+    v
+    (string-join (cons (at (p/module-fns 'fp4) (p/launch-fn v))
+                       (cons (str (p/launch-gx v))
+                             (cons (str (p/launch-gy v)) (cons (str (p/launch-bx v)) (shows (cdrs (p/launch-par v)))))))
+                 " ")))
+;; The five FP4 launches for m rows of k values; sf is the padded count of scales.
+(def- fp4-launches ((m int) (k int) (sf int)) -> (list any)
+  (let ((x (ten 1 8 (* m k))) (q (/ (* m k) 2)))
+    (list (launch-text (p/fp4-swizzle 1 m k 0 (list (ten 1 9 (* m (/ k 16))) (ten 2 9 sf))))
+          (launch-text (p/fp4-swizzle 2 m k -5 (list (ten 1 9 (* m (/ k 32))) (ten 2 9 sf))))
+          (launch-text (p/fp4-quant nil m k t (list x (ten 2 9 q) (ten 3 9 sf) (ten 4 0 1))))
+          (launch-text (p/fp4-quant t m k nil (list (ten 1 8 (* 2 m k)) (ten 2 9 q) (ten 3 9 sf) nil)))
+          (launch-text (p/fp4-rms m k t t t (f32-bits->f64 897988541)
+                                  (list x (ten 2 8 (* m k)) (ten 3 8 k) (ten 4 8 (* m k)) (ten 5 9 q) (ten 6 9 sf)))))))
+;; Swizzle, quantization and RMSNorm over small, padded and large shapes.
+(def- fp4-rows () -> (list (list any))
+  '((1 32 512 "alien_fp4_swizzle_e4m3 2 1 256 @1 @2 1 2 128 4"
+       "alien_fp4_mxfp4_to_nv_sf 2 1 256 @1 @2 1 2 128 4 4294967291"
+       "alien_fp4_quant_nvfp4 2 1 256 @1 @2 @3 @4 1 32 128 4" "alien_fp4_swiglu_quant_nvfp4 2 1 256 @1 @2 @3 1 32 128 4"
+       "alien_fp4_res_rmsnorm_quant_nvfp4 3 1 256 @1 @2 @3 @4 @5 @6 1 32 128 4 897988541")
+    (33 96 1024 "alien_fp4_swizzle_e4m3 4 1 256 @1 @2 33 6 128 8"
+        "alien_fp4_mxfp4_to_nv_sf 4 1 256 @1 @2 33 6 128 8 4294967291"
+        "alien_fp4_quant_nvfp4 4 1 256 @1 @2 @3 @4 33 96 128 8"
+        "alien_fp4_swiglu_quant_nvfp4 4 1 256 @1 @2 @3 33 96 128 8"
+        "alien_fp4_res_rmsnorm_quant_nvfp4 36 1 256 @1 @2 @3 @4 @5 @6 33 96 128 8 897988541")
+    (16 128 1024 "alien_fp4_swizzle_e4m3 4 1 256 @1 @2 16 8 128 8"
+        "alien_fp4_mxfp4_to_nv_sf 4 1 256 @1 @2 16 8 128 8 4294967291"
+        "alien_fp4_quant_nvfp4_small_m 2 1 256 @1 @2 @3 @4 16 128 8 1"
+        "alien_fp4_swiglu_quant_small_m 2 1 256 @1 @2 @3 16 128 8 1"
+        "alien_fp4_res_rmsnorm_quant_nvfp4 17 1 256 @1 @2 @3 @4 @5 @6 16 128 128 8 897988541")
+    (129 4096 65536 "alien_fp4_swizzle_e4m3 256 1 256 @1 @2 129 256 256 256"
+         "alien_fp4_mxfp4_to_nv_sf 256 1 256 @1 @2 129 256 256 256 4294967291"
+         "alien_fp4_quant_nvfp4 256 1 256 @1 @2 @3 @4 129 4096 256 256"
+         "alien_fp4_swiglu_quant_nvfp4 256 1 256 @1 @2 @3 129 4096 256 256"
+         "alien_fp4_res_rmsnorm_quant_nvfp4 256 1 256 @1 @2 @3 @4 @5 @6 129 4096 256 256 897988541")
+    (128 64 512 "alien_fp4_swizzle_e4m3 2 1 256 @1 @2 128 4 128 4"
+         "alien_fp4_mxfp4_to_nv_sf 2 1 256 @1 @2 128 4 128 4 4294967291"
+         "alien_fp4_quant_nvfp4 2 1 256 @1 @2 @3 @4 128 64 128 4"
+         "alien_fp4_swiglu_quant_nvfp4 2 1 256 @1 @2 @3 128 64 128 4"
+         "alien_fp4_res_rmsnorm_quant_nvfp4 128 1 256 @1 @2 @3 @4 @5 @6 128 64 128 4 897988541")))
+;; Checks a row (rows columns scales launch ...).
+(def- fp4-row ((row (list any))) -> i64
+  (expect (cat "FP4 " (str (car row)) "x" (str (cadr row))) (fp4-launches (nth 0 row) (nth 1 row) (nth 2 row))
+          (cdr (cdr (cdr row)))))
+;; Refused FP4 shapes and tensors, and the padded rows and operands of the product.
+(def- test-fp4-refusals () -> i64
+  (let ((gemm (lambda ((dt i64) (sb int) (d i64) (cc any) (beta any)) -> any
+                (p/fp4-gemm-check (list (ten 1 9 512) (ten 2 9 512) (ten 3 9 512) (ten 4 9 sb) cc (ten d dt 1024)) 32 32
+                                  32 nil beta))))
+    (total (list (expect "exponent shift"
+                         (list (p/fp4-swizzle 2 1 32 127 nil) (p/fp4-swizzle 2 1 32 128 nil)
+                               (p/fp4-swizzle 2 1 32 -128 nil))
+                         '(ok bad bad))
+                 (expect "width"
+                         (list (p/fp4-quant nil 1 48 nil nil) (p/fp4-quant nil 1 16 nil nil)
+                               (p/fp4-quant nil 0 32 nil nil))
+                         '(bad bad bad))
+                 (expect "rows"
+                         (list (p/fp4-quant nil 4294967168 32 nil nil) (p/fp4-quant nil 4294967169 32 nil nil)
+                               (p/fp4-rms 2147483392 4096 nil nil nil 0.5 nil))
+                         '(ok ovf ovf))
+                 (expect "grid" (list (p/fp4-swizzle 1 4294967168 2048 0 nil) (p/fp4-swizzle 1 4294967168 4096 0 nil))
+                         '(ok ovf))
+                 (expect "epsilon" (p/fp4-rms 1 32 nil nil nil nil nil) 'bad)
+                 (expect "short scales" (p/fp4-quant nil 1 32 nil (list (ten 1 8 32) (ten 2 9 16) (ten 3 9 511) nil))
+                         'slot)
+                 (expect "codes over the input"
+                         (p/fp4-quant nil 1 32 nil (list (ten 1 8 32) (ten 1 9 16) (ten 3 9 512) nil)) 'slot)
+                 (expect "padded rows" (p/fp4-gemm-shape 1 17 32 32 t) 32)
+                 (expect "columns, inner extent, scalars, rows, mode"
+                         (list (p/fp4-gemm-shape 1 17 24 32 t) (p/fp4-gemm-shape 1 17 32 48 t)
+                               (p/fp4-gemm-shape 1 17 32 32 nil) (p/fp4-gemm-shape 1 2147483633 32 32 t)
+                               (p/fp4-gemm-shape (p/fp4-mode "fp4") 17 32 32 t))
+                         '(bad bad bad bad bad))
+                 (expect "product" (gemm 8 512 6 nil nil) nil) (expect "product dtype" (gemm 2 512 6 nil nil) 'dtype)
+                 (expect "residual without a tensor" (gemm 8 512 6 nil t) 'beta)
+                 (expect "product scales" (gemm 8 511 6 nil nil) 'size)
+                 (expect "result over a scale" (gemm 8 512 4 nil nil) 'size))
+           0)))
+
+;; ---- vision verbs ----
+
+;; State of the recording driver: a message is (sender get key) or (sender put key value).
+(def- state-loop ((m (map str any))) -> any !actors
+  (let* ((v (recv)) (k (nth 2 v)))
+    (if (eq (nth 1 v) 'get)
+      (progn (send (car v) (list (get-or m k nil))) (state-loop m))
+      (state-loop (put m k (nth 3 v))))))
+;; Value of a key of the driver state, or nil.
+(def- look ((r pid) (k str)) -> any !actors (progn (send r (list (self) 'get k)) (car (recv))))
+;; Sets a key of the driver state.
+(def- keep ((r pid) (k str) (v any)) -> any !actors (progn (send r (list (self) 'put k v)) nil))
+;; Name behind a function handle.
+(def- fn-name ((r pid) (f i64)) -> str !actors (nth f (look r "names")))
+;; Sets a function attribute, unless the state plans a status for that function. Attribute 8 is the most dynamic shared
+;; memory that a launch of the function may use.
+(def- vision-attr ((r pid) (a (list any))) -> int !actors
+  (let* ((name (fn-name r (nth 0 a))) (rc (look r (cat "refuse " name))))
+    (cond ((not (null rc)) rc)
+          ((= (nth 1 a) 8) (progn (keep r (cat "limit " name) (nth 2 a)) 0))
+          (t 0))))
+;; True when every extent is positive.
+(def- extents-ok ((xs (list any))) -> bool (or (null xs) (and (> (car xs) 0) (extents-ok (cdr xs)))))
+;; Text of a launch by name. As the real driver does, it refuses with status 1 an extent that is not positive and more
+;; dynamic shared memory than the limit of the function, which is 48 KiB until the attribute raises it.
+(def- vision-launch ((r pid) (a (list any))) -> int !actors
+  (let* ((name (fn-name r (nth 0 a))) (smem (nth 7 a))
+         (shape (list (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a))))
+    (progn (keep r "log"
+                 (string-join (cons name (append (shows shape) (append (shows (list smem)) (shows (cadrs (nth 9 a))))))
+                              " "))
+           (if (or (not (extents-ok shape)) (> smem (or (look r (cat "limit " name)) 49152)))
+             1
+             (or (look r "launch-rc") 0)))))
+;; One driver operation. A function handle is the position of its name in the state, from 1 on.
+(def- vision-op ((r pid) (ts (list any)) (op sym) (a (list any))) -> any !actors
+  (case op
+    (session (fc/make-flsession t t nil (or (look r "arch") "sm_90") (look r "capturing") nil (look r "poisoned") 132
+                                77))
+    (tensor (vision-slot ts (car a))) (state-get (look r (car a))) (state-put! (keep r (nth 0 a) (nth 1 a))) (has-op? t)
+    (cu-module-load (cons 0 9))
+    (cu-module-get-fn (let ((ns (or (look r "names") (list "none"))))
+                        (if (equal (nth 1 a) (look r "missing"))
+                          (cons 500 0)
+                          (progn (keep r "names" (append ns (list (nth 1 a)))) (cons 0 (length ns))))))
+    (cu-func-set-attr (vision-attr r a)) (cu-launch (vision-launch r a)) (poison! (keep r "poisoned" t))
+    (cgraph-mark-failed! (keep r "graph-failed" t)) (capture-slots (fc/ok ""))
+    (launches++! (keep r "launches" (+ 1 (or (look r "launches") 0))))
+    (else (error (cat "unexpected driver operation " (str op))))))
+;; Tensor of a handle, or nil.
+(def- vision-slot ((ts (list any)) (h int)) -> any
+  (cond ((null ts) nil)
+        ((= (handle (nth 0 (car ts))) h)
+         (let* ((v (car ts)) (dt (nth 1 v)) (n (nth 2 v)))
+           (fc/make-tensorslot h dt n (* n (fc/dtype-size dt)) (list n) t 0 (addr (nth 0 v)) nil)))
+        (t (vision-slot (cdr ts) h))))
+;; Reply of a request: its launch, or its error as code and message.
+(def- vision ((r pid) (line str)) -> any !actors
+  (let* ((q (request line)) (ts (car q)) (_ (keep r "log" ""))
+         (v (fl/cuda-frontier-llms-try-dispatch (lambda ((op sym) (a (list any))) -> any (vision-op r ts op a))
+                                                (car (cdr q)) (cdr (cdr q)))))
+    (cond ((null v) "another module")
+          ((fc/errp v) (cat (fc/rterr-code (cdr v)) " " (fc/rterr-msg (cdr v))))
+          (t (look r "log")))))
+;; Checks rows (request result) in order on one driver.
+(def- vision-rows ((r pid) (rows (list (list str))) (n i64)) -> i64 !actors
+  (if (null rows)
+    n
+    (vision-rows r (cdr rows) (fx+ n (expect (car (car rows)) (vision r (car (car rows))) (cadr (car rows)))))))
+;; The kernels of the vision tower and the multi-axis RoPE, then the two attention kernels for D = 80.
+(def- vision-table () -> (list (list str))
+  '(("VLM_PREPARE 1" "ERR_PARSE VLM_PREPARE expects 0 arguments")
+    ("VLM_ADD_BF16" "ERR_PARSE VLM_ADD_BF16 expects 4 arguments")
+    ("VLM_PATCHIFY_RGB_BF16 $u1152 $b3456 16 24 2 3 4" "vlm_patchify_rgb_bf16 96 1 1 256 1 1 0 @1 @2 16 24 2 3 4")
+    ("VLM_ADD_POS_EMBED_BF16 $b768 $b1024 2 4 6 2 8 16" "vlm_add_pos_embed_bf16 48 1 1 256 1 1 0 @1 @2 2 4 6 2 8 16")
+    ("VLM_VIT_QKV_ROPE_PAD_BF16 $b192 $f16 $f16 $b128 $b128 $b128 4 2 8 16"
+      "vlm_vit_qkv_rope_pad_bf16 4 2 1 128 1 1 0 @1 @2 @3 @4 @5 @6 4 2 8 16")
+    ("VLM_VIT_ATTN_UNPAD_BF16 $b128 $b64 4 2 8 16" "vlm_vit_attn_unpad_bf16 4 2 1 128 1 1 0 @1 @2 4 2 8 16")
+    ("VLM_MROPE_GATHER $i12 $f512 $f512 $f64 $f64 4 16 32 6 5"
+      "vlm_mrope_gather 4 1 1 128 1 1 0 @1 @2 @3 @4 @5 4 16 32 6 5")
+    ("VLM_SCATTER_BF16 $b128 $b48 $i3 3 8 16 1" "vlm_scatter_bf16 3 1 1 256 1 1 0 @1 @2 @3 3 8 16 1")
+    ("VLM_ROPE_GATHER_DELTA $i4 $i4 $f512 $f512 $f64 $f64 4 16 32"
+      "vlm_rope_gather_delta 4 1 1 128 1 1 0 @1 @2 @3 @4 @5 @6 4 16 32")
+    ("VLM_ADD_BF16 $b512 $b512 $b512 512" "vlm_add_bf16 2 1 1 256 1 1 0 @1 @2 @3 512")
+    ("VLM_PREFILL_QKNORM_MROPE_KV_BF16 $b400 0 0 $f20 $f20 $i5 $b240 $b80 $b80 $b768 $b768 5 6 2 8 16 1e-6"
+      "vlm_prefill_qknorm_mrope_kv_bf16 13 1 1 128 1 1 0 @1 0 0 @2 @3 @4 @5 @6 @7 @8 @9 5 6 2 8 16 48 897988541")
+    ("VLM_PREFILL_QKNORM_MROPE_KV_BF16 $b400 $b8 $b8 $f20 $f20 $i5 $b240 $b80 $b80 $b768 $b768 5 6 2 8 16 1e-6"
+      "vlm_prefill_qknorm_mrope_kv_bf16 13 1 1 128 1 1 0 @1 @2 @3 @4 @5 @6 @7 @8 @9 @10 @11 5 6 2 8 16 48 897988541")
+    ("VLM_FLASH_FWD_D80 $b204800 $b204800 $b204800 $b204800 $f2048 $f4096 2 6 2 72 136 0.125 1 bshd"
+      "vlm_flash_fwd_bf16_d80 2 12 1 128 1 1 45056 @1 @2 @3 @4 @5 72 136 6 3 1040187392 1 @6 1")
+    ("VLM_FLASH_FWD_D80 $b204800 $b204800 $b204800 $b204800 $f2048 0 1 2 2 1024 1280 0.125 0 tok72"
+      "vlm_flash_fwd_bf16_d80_bm128 8 2 1 256 1 1 67584 @1 @2 @3 @4 @5 1024 1280 2 1040187392 0 1")
+    ("VLM_FLASH_FWD_D80 $b204800 $b204800 $b204800 $b204800 $f2048 $f4096 1 2 2 1024 1280 0.125 0"
+      "vlm_flash_fwd_bf16_d80_bm128 8 2 1 256 1 1 67584 @1 @2 @3 @4 @5 1024 1280 2 1040187392 @6 0")
+    ("VLM_FLASH_FWD_D80 $b204800 $b204800 $b204800 $b204800 $f2048 0 1 2 2 1024 1280 0.125 1"
+     "vlm_flash_fwd_bf16_d80 16 2 1 128 1 1 45056 @1 @2 @3 @4 @5 1024 1280 2 1 1040187392 1 0 0")
+    ("VLM_FLASH_FWD_D80 $b204800 $b204800 $b204800 $b204800 $f2048 0 1 2 2 1024 1280 0.0 0"
+      "ERR_INVALID_ARG VLM_FLASH_FWD_D80: invalid args/dtype/shape/alignment/aliasing")
+    ("VLM_FLASH_FWD_D80 $b204800 $b204800 $b204800 $b204800 $f2048 7 1 2 2 1024 1280 0.125 0"
+      "ERR_STALE_HANDLE VLM_FLASH_FWD_D80: stale norm handle")
+    ("NO_SUCH_VERB 1" "another module")))
+;; Position of a name.
+(def- index-of ((xs (list str)) (x str) (i i64)) -> i64
+  (cond ((null xs) -1) ((equal (car xs) x) i) (t (index-of (cdr xs) x (fx+ i 1)))))
+;; Limits of the driver itself: 48 KiB for a function whose attribute was refused, and positive extents.
+(def- test-launch-limits ((r pid)) -> i64 !actors
+  (let* ((f (index-of (look r "names") "vlm_flash_fwd_bf16_d80_bm128" 0))
+         (go (lambda ((gx int) (by int) (smem int)) -> int
+               (vision-launch r (list f gx 1 1 256 by 1 smem 77 nil)))))
+    (total (list (expect "shared memory at the limit and above" (list (go 1 1 49152) (go 1 1 49153)) '(0 1))
+                 (expect "extents" (list (go 0 1 0) (go -1 1 0) (go 1 0 0)) '(1 1 1)))
+           0)))
+;; Vision verbs over a driver, then drivers without the 128-row kernel and without the shared memory for it, a failed
+;; launch in a capture and refused sessions.
+(def- test-vision () -> i64 !actors
+  (let* ((r (spawn state-loop (list (map))))
+         (s (spawn state-loop (list (map "missing" "vlm_flash_fwd_bf16_d80_bm128"))))
+         (tight (spawn state-loop (list (map "refuse vlm_flash_fwd_bf16_d80_bm128" 1))))
+         (narrow "vlm_flash_fwd_bf16_d80 16 2 1 128 1 1 45056 @1 @2 @3 @4 @5 1024 1280 2 1 1040187392 0 0 2")
+         (cold (spawn state-loop (list (map "capturing" t)))) (old (spawn state-loop (list (map "arch" "sm_75"))))
+         (add "VLM_ADD_BF16 $b512 $b512 $b512 512")
+         (d80 "VLM_FLASH_FWD_D80 $b204800 $b204800 $b204800 $b204800 $f2048 0 1 2 2 1024 1280 0.125 0 tok72"))
+    (total (list (expect "D = 80 before VLM_PREPARE" (vision r d80)
+                         "ERR_UNSUPPORTED VLM_FLASH_FWD_D80: call VLM_PREPARE first")
+                 (expect "prepare" (vision r "VLM_PREPARE") "") (vision-rows r (vision-table) 0)
+                 (expect "launches are counted" (look r "launches") 14)
+                 (expect "prepare without the wide kernel" (vision s "VLM_PREPARE") "")
+                 (expect "narrow kernel instead" (vision s d80) narrow)
+                 (expect "prepare with a refused shared memory limit" (vision tight "VLM_PREPARE") "")
+                 (expect "narrow kernel after the refusal" (vision tight d80) narrow)
+                 (expect "refusal keeps the session" (list (look tight "poisoned") (look tight "launches")) '(nil 1))
+                 (test-launch-limits tight)
+                 (progn (keep r "launch-rc" 1) (keep r "capturing" t) 0)
+                 (expect "failed launch in a capture" (vision r d80)
+                         "ERR_CUDA vlm_flash_fwd_bf16_d80_bm128 launch failed: 1")
+                 (expect "graph spoiled, session kept" (list (look r "graph-failed") (look r "poisoned")) '(t nil))
+                 (progn (keep r "launch-rc" 700) (keep r "capturing" nil) 0)
+                 (expect "illegal address" (vision r add) "ERR_SESSION_POISONED vlm_add_bf16 launch failed: 700")
+                 (expect "poisoned session" (vision r add) "ERR_SESSION_POISONED session is poisoned")
+                 (expect "cold capture" (vision cold add)
+                         "ERR_INVALID_ARG VLM_PREPARE must be called before CUDA Graph capture")
+                 (expect "old device" (vision old add)
+                         "ERR_UNSUPPORTED VLM_ADD_BF16 requires a real NVIDIA CUDA device with sm_80 or newer"))
+           0)))
+
+;; Runs all groups and prints the marker of the test runner.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let ((n (total (list (each-row (lambda (v) -> i64 (rq-row v)) (rq-rows) 0)
+                        (each-row (lambda (v) -> i64 (rq-row v)) (rq-refusals) 0)
+                        (each-row (lambda (v) -> i64 (rq-row v)) (quant-rows) 0) (test-quant-overlap) (test-rq-sessions)
+                        (test-hstu) (test-tbe) (test-wgmma-attention) (test-wgmma-gemm) (test-fp8-lt) (test-fp8-frame)
+                        (each-row (lambda (v) -> i64 (rl-row v)) (rl-rows) 0)
+                        (each-row (lambda (v) -> i64 (rl-row v)) (rl-more) 0) (test-rl-tokens) (test-qlora)
+                        (test-lora-limits) (test-sampling-plans) (test-sampling-refusals)
+                        (each-row (lambda (v) -> i64 (fp4-row v)) (fp4-rows) 0) (test-fp4-refusals) (test-vision))
+                  0)))
+    (print (cat "PASS p3_cuda_verb_frames_repl_test: " (str n) " checks"))
+    0))
