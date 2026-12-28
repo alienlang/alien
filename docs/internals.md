@@ -700,7 +700,7 @@ Alien-S v2 -->  AIR-L (portable machine words, explicit traps/safepoints/effects
   parameter; [`xa-air-opt-kb-sp-call`](../src/air/opt/xa_air_opt_kb.aln#L2157), checked by a bounded
   backward walk over the finished blocks), and otherwise run inline with a cold call to the accessor on
   failure, so every error is the accessor's own
-  ([`xa-air-l-emit-sacc-inline`](../src/air/xa_air_lower_plan.aln#L1146)).
+  ([`xa-air-l-emit-sacc-inline`](../src/air/xa_air_lower_plan.aln#L1157)).
 - **Branching TRMC, Fixnum Worker Split & Base-Case Leaf Bypass (AIR-H):** At `-O2`, peeled Tail Recursion
   Modulo associative-commutative wrapping 61-bit `fx+`/`fx*`
   ([`xa-air-opt-trmc-fn`](../src/xa_air_opt_vec_alias.aln)) applies to eligible branching self-recursive

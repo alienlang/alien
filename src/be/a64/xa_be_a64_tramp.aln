@@ -2902,7 +2902,7 @@
         (t
          (if (fx< gi 8)
            (xa-ffi-a64-cls-ps (cdr ps) (fx+ gi 1) fi soff apple-p (cons (list 'gpr gi) acc))
-           (let* ((sz (cond ((equal ty "bool") 1) ((or (equal ty "i32") (equal ty "u32")) 4) (t 8)))
+           (let* ((sz (cond ((or (equal ty "bool") (equal ty "i8") (equal ty "u8")) 1) ((or (equal ty "i16") (equal ty "u16")) 2) ((or (equal ty "i32") (equal ty "u32")) 4) (t 8)))
                   (sal (if apple-p sz 8)) (o (xa-ffi-cs-align-pub soff sal)))
              (xa-ffi-a64-cls-ps (cdr ps) 8 fi (fx+ o sal) apple-p (cons (list 'stk o) acc)))))))))
 

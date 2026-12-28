@@ -1570,7 +1570,7 @@
                     (rty (xa-ffi-ext-ret d)))
                (if (xa-sb-has-p anm fn-sigs)
                  (xa-air-err (cat "air-lower: duplicate function " anm))
-                 (let ((nsigs (xa-sb-put anm (list (xa-ffi-list-len ps) 1 512 nil nil nil 'extern-c csym ps rty) fn-sigs)))
+                 (let ((nsigs (xa-sb-put anm (list (xa-ffi-ext-alien-arity d) 1 512 nil nil nil 'extern-c csym ps rty) fn-sigs)))
                    (xa-air-l-scan-top-loop rem nsigs defs-rev tops-rev top-fn-name)))))
             ((or (equal hn "export") (equal hn "export-c") (equal hn "module") (equal hn "import") (equal hn "declare"))
              (xa-air-l-scan-top-loop rem fn-sigs defs-rev tops-rev top-fn-name))

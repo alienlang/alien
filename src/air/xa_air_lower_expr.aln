@@ -2556,15 +2556,15 @@
                 (xa-air-l-open-blk (car bo) nil nil))))
     (cons rv st2)))
 
-;; Emit a null function-pointer check on raw `i64` `fp`: traps `"FFI: null function pointer"` on cold path when `fp == 0`.
-(def xa-air-l-ext-chk-nonnull (fp st)
+;; Emit a null check on raw `i64` `fp`, trapping `msg` on a cold path when `fp == 0`.
+(def xa-air-l-ext-chk-nonnull (fp msg st)
   (let* ((cr (xa-air-l-e2 "fpz" "b1" "l.eq" (list 'var fp) (xa-air-iop 0) st))
          (bt (xa-air-l-fresh-blk "fint_" (cdr cr)))
          (bo (xa-air-l-fresh-blk "fino_" (cdr bt)))
          (st1 (->> (cdr bo)
                 (xa-air-l-close-blk (xa-air-l-emit-br-plain (car cr) (car bt) (car bo)))
                 (xa-air-l-open-blk (car bt) nil (list "cold"))))
-         (mr (xa-air-l-emit-str-const "FFI: null function pointer" st1)))
+         (mr (xa-air-l-emit-str-const msg st1)))
     (->> (cdr mr)
       (xa-air-l-close-blk (xa-air-mkt2 "trap" (list 'imm-sym "user") (list 'var (car mr)) nil nil))
       (xa-air-l-open-blk (car bo) nil nil))))
@@ -2602,6 +2602,9 @@
        (xa-air-l-e2 "fa" "i64" "l.zext" (list 'imm-type "i64") (list 'var (car r2)) (cdr r2))))
     ((equal ty "c-str")
      (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_cstr_buf") (list 'var v) st))
+    ((or (xa-ffi-c-struct-ty-p ty) (xa-ffi-cs-token-p ty))
+     (let ((r (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_u64") (list 'var v) st)))
+       (cons (car r) (xa-air-l-ext-chk-nonnull (car r) "FFI: null c-struct buffer" (cdr r)))))
     ((xa-ffi-c-fn-ty-p ty)
      (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_u64") (list 'var v) st))
     (t (xa-air-l-e2 "fa" "i64" "call.rt" (list 'imm-sym "rt_ffi_val_to_i64") (list 'var v) st))))
@@ -2615,7 +2618,7 @@
            (arg-es (cdr (cdr expr))))
       (cond
         ((null dec) (xa-air-l-cont2 'err (cat "air-lower: invalid call-c-fn signature " sig) kstk st))
-        ((not (fx= (xa-list-len (cdr arg-es)) (xa-list-len (car dec))))
+        ((not (fx= (xa-list-len (cdr arg-es)) (fx+ (xa-list-len (car dec)) (if (xa-ffi-cs-token-p (cdr dec)) 1 0))))
          (xa-air-l-cont2 'err "air-lower: call-c-fn arity mismatch" kstk st))
         (t (xa-air-l-eval-args arg-es env 'call-ext-ind (list sig (car dec) (cdr dec) in-tail want-mv) kstk st))))))
 
@@ -2658,7 +2661,7 @@
 ;; Emit a `call.ext` or `call.ext.ind` instruction with raw return type matching `rty` (or 0 dsts for `"void"`).
 (def xa-air-l-ext-emit-call-op (op rty cargs attrs st)
   (cond
-    ((equal rty "void")
+    ((or (equal rty "void") (xa-ffi-c-struct-ty-p rty) (xa-ffi-cs-token-p rty))
      (cons nil (xa-air-l-emit-inst (xa-air-mk-inst nil op cargs nil nil attrs) st)))
     ((equal rty "f64") (xa-air-l-emit1-attrs "er" "f64" op cargs attrs st))
     ((equal rty "f32") (xa-air-l-emit1-attrs "er" "f32" op cargs attrs st))
@@ -2727,7 +2730,7 @@
            (ps (xa-ffi-ext-params d))
            (rty (xa-ffi-ext-ret d)))
       (xa-air-l-cmod-add-externs (cdr exts)
-        (xa-sb-put anm (list (xa-ffi-list-len ps) 1 512 nil nil nil 'extern-c csym ps rty) fn-sigs)))))
+        (xa-sb-put anm (list (xa-ffi-ext-alien-arity d) 1 512 nil nil nil 'extern-c csym ps rty) fn-sigs)))))
 
 ;; Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
 ;; pure-closure flag, and external function signatures.

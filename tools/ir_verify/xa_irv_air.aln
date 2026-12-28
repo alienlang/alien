@@ -1,7 +1,6 @@
 ;;; ============================================================================
 ;;; Section 8: AIR-H / AIR-L CFG, SSA Dominance & Rule P1 GC-Root Verifier
 ;;; ============================================================================
-
 ;; Normalize symbol/string identifier to lowercase string (nil for non-ident)
 (def xav-air-id (x)
   (cond
@@ -1918,10 +1917,11 @@
 ;; Typing of calls: a direct call must name a module function and match its signature (xa-air-v-check-call-sig-*),
 ;; closure calls (call.clo and h.mv.call) take val callee/arguments and define only val destinations, C calls follow
 ;; xav-air-ext-call-typing-err, and no call.rt whose result types are unchecked may define a raw ptr.
-(def xav-air-call-typing-err ((dsts xai-str-pair-list) (op str) args (val-ty xai-str-str-map) (sigm (map str any))) -> (? str)
+(def xav-air-call-typing-err ((dsts xai-str-pair-list) (op str) args cls (val-ty xai-str-str-map) (sigm (map str any))) -> (? str)
   (cond
     ((or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind"))
-     (if (equal op "call.ext.ind") (xav-air-ext-ind-call-typing-err dsts args val-ty) (xav-air-ext-call-typing-err dsts op args val-ty)))
+     (or (if (equal op "call.ext.ind") (xav-air-ext-ind-call-typing-err dsts args val-ty) (xav-air-ext-call-typing-err dsts op args val-ty))
+         (xav-air-c-sig-err op dsts args cls val-ty)))
     ((or (equal op "call") (equal op "call.u"))
      (let ((sig (xav-air-direct-sig op args sigm)))
        (if (null sig) (cat op " target must be a function of this module (got " (xav-air-ty-name (xav-air-callee-name args)) ")")
@@ -1954,11 +1954,11 @@
       (t (cat "h.clo.new target must be a module function or 0-capture builtin closure (got " cn ")")))))
 
 ;; Per-op typing dispatch (memory/atomic, TC, call, SIMD, AIR-H, AIR-L), or nil for ops with no typing rule.
-(def xav-air-op-typing-err ((dsts xai-str-pair-list) (op str) args (val-ty xai-str-str-map) (sigm (map str any)) (bclos xai-str-set)) -> (? str)
+(def xav-air-op-typing-err ((dsts xai-str-pair-list) (op str) args cls (val-ty xai-str-str-map) (sigm (map str any)) (bclos xai-str-set)) -> (? str)
   (cond
     ((xav-air-mem-base-op-p op) (xav-air-mem-typing-err dsts op args val-ty))
     ((or (equal op "l.tc.load") (equal op "l.tc.store")) (xav-air-tc-typing-err dsts op args val-ty))
-    ((xav-air-is-any-call-p op) (xav-air-call-typing-err dsts op args val-ty sigm))
+    ((xav-air-is-any-call-p op) (xav-air-call-typing-err dsts op args cls val-ty sigm))
     ((equal op "h.clo.new") (or (xav-air-h-typing-err dsts op args val-ty) (xav-air-clo-new-err args val-ty sigm bclos)))
     ((equal op "v.neon") (xav-air-neon-typing-err dsts args val-ty))
     ((or (equal op "v.sdot") (equal op "v.sad") (equal op "v.f16.widen") (equal op "v.f16.narrow")
@@ -2045,7 +2045,7 @@
                (or (xav-air-dsts-valid-err dsts op)
                    (if (or (pairp cls) (member op '("l.fence" "l.cas" "l.xchg" "l.xadd" "l.xbor" "l.xband")))
                      (xav-air-fence-order-err op args (xav-air-order-clauses cls nil)) nil)
-                   (xav-air-op-typing-err dsts op args val-ty (at env 1) (at env 6))
+                   (xav-air-op-typing-err dsts op args cls val-ty (at env 1) (at env 6))
                    (xav-air-ptr-opnds-err op args args val-ty 0)
                    (if (and (xav-air-has-ptr-dst-p dsts) (not (xav-air-ptr-dst-ok-p op ffi-i2p-p priv-p)))
                      (cat op " cannot define a ptr destination")

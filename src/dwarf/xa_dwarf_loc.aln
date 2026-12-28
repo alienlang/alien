@@ -1907,7 +1907,7 @@
              (xa-ffi-sysv-cls-ps (cdr ps) gi fi (fx+ soff 8) (cons (list 'stk soff) acc))))))))
 
 ;; Classify SysV AMD64 C-struct export signature: returns `(cons ret-cls param-cls-list)`.
-(def- xa-ffi-classify-sysv-cstruct (ps rty)
+(def xa-ffi-classify-sysv-cstruct (ps rty)
   (let* ((rcls (cond
                  ((not (xa-ffi-c-struct-ty-p rty)) 'scalar)
                  ((fx> (nth 3 rty) 16) (list 'sret (nth 3 rty)))
@@ -2378,3 +2378,425 @@
   (if (not (xa-ffi-c99-param-taken-p base seen cb-set))
     base
     (xa-ffi-c99-dedup-param-k base idx seen cb-set)))
+
+;;; ============================================================================
+;;; Outbound C Struct-by-Value Calls on AArch64 (AAPCS64 and Apple arm64)
+;;; ============================================================================
+;;; This is the inverse of the hosted export adapter above, and it deliberately uses the same
+;;; classifier. The emitter saves every raw operand first, copies indirect composites into its
+;;; own frame, builds the stack image, and only then loads x0..x7, s0..d7 and x8. A callee can
+;;; therefore mutate its by-value copies without touching the caller's buffers.
+
+;; End of the AAPCS64 stack argument image, including Apple's packed scalar and HFA slots.
+(def- xa-cs-a64-stack-end (tys pcls apple-p mx)
+  (if (null pcls) mx
+    (let* ((ty (car tys)) (c (car pcls))
+           (end (cond
+                  ((eq (car c) 'cs-stk)
+                   (fx+ (nth 2 c) (if apple-p (nth 1 c) (xa-ffi-cs-align-pub (nth 1 c) 8))))
+                  ((eq (car c) 'cs-ind-stk) (fx+ (nth 1 c) 8))
+                  ((eq (car c) 'stk)
+                   (fx+ (nth 1 c) (if apple-p
+                                    (cond ((or (equal ty "bool") (equal ty "i8") (equal ty "u8")) 1)
+                                          ((or (equal ty "i16") (equal ty "u16")) 2)
+                                          ((or (equal ty "i32") (equal ty "u32") (equal ty "f32")) 4) (t 8))
+                                    8)))
+                  (t mx))))
+      (xa-cs-a64-stack-end (cdr tys) (cdr pcls) apple-p (if (fx> end mx) end mx)))))
+
+;; Assign a 16-byte-aligned frame copy to each indirect composite; returns `(cons offsets next)`.
+(def- xa-cs-a64-copy-plan (tys pcls cur acc)
+  (if (null pcls) (cons (reverse acc) cur)
+    (let ((c (car pcls)))
+      (if (or (eq (car c) 'cs-ind-reg) (eq (car c) 'cs-ind-stk))
+        (xa-cs-a64-copy-plan (cdr tys) (cdr pcls)
+          (fx+ cur (xa-ffi-cs-align-pub (nth 3 (car tys)) 16)) (cons cur acc))
+        (xa-cs-a64-copy-plan (cdr tys) (cdr pcls) cur (cons -1 acc))))))
+
+;; Save raw operands at `[sp + off]`, using the ordinary x16 and d30 call scratch registers.
+(def- xa-cs-a64-spill (ops toks off loc-map vmap fr data-map st)
+  (if (null ops) st
+    (let* ((ty (car toks)) (fp (or (equal ty "f64") (equal ty "f32")))
+           (st1 (if fp
+                  (->> st (xa-be-a64-load-op-fpr-typed (car ops) ty 30 loc-map vmap fr data-map)
+                    (xa-be-a64-emit-store-off 'd 30 31 off 17))
+                  (->> st (xa-be-a64-load-op-gpr (car ops) 16 loc-map vmap fr nil data-map)
+                    (xa-be-a64-emit-store-off 'x 16 31 off 17)))))
+      (xa-cs-a64-spill (cdr ops) (cdr toks) (fx+ off 8) loc-map vmap fr data-map st1))))
+
+;; Memory width tag for an exact copy chunk of `n` bytes.
+(def- xa-cs-a64-wk (n) (case n (8 'x) (4 'w) (2 'h) (else 'b)))
+
+;; Copy exactly `n` bytes between memory bases, so a valid struct at a page end never overreads.
+(def- xa-cs-a64-copy (db doff sb soff i n st)
+  (if (fx>= i n) st
+    (let ((k (xa-cs-x64-chunk i (fx- n i))))
+      (xa-cs-a64-copy db doff sb soff (fx+ i k) n
+        (->> st (xa-be-a64-emit-load-off (xa-cs-a64-wk k) 16 sb (fx+ soff i) 17)
+          (xa-be-a64-emit-store-off (xa-cs-a64-wk k) 16 db (fx+ doff i) 17))))))
+
+;; Add the remaining bytes of a partial composite word into `dst`.
+(def- xa-cs-a64-load-part (dst sb soff i n st)
+  (if (fx>= i n) st
+    (let ((k (xa-cs-x64-chunk i (fx- n i))) (sh (fx* i 8)))
+      (xa-cs-a64-load-part dst sb soff (fx+ i k) n
+        (->> st (xa-be-a64-emit-load-off (xa-cs-a64-wk k) 16 sb (fx+ soff i) 17)
+          (xa-be-a64-e5 'ubfm 16 16 (fx- 64 sh) (fx- 63 sh))
+          (xa-be-a64-e4 'orr-r dst dst 16))))))
+
+;; Load at most eight struct bytes into `dst`, clearing every bit above the struct.
+(def- xa-cs-a64-load-word (dst sb soff n st)
+  (let ((k (xa-cs-x64-chunk 0 n)))
+    (xa-cs-a64-load-part dst sb soff k n
+      (xa-be-a64-emit-load-off (xa-cs-a64-wk k) dst sb soff 17 st))))
+
+;; Build indirect composite copies from the saved source pointers.
+(def- xa-cs-a64-copies (tys pcls coffs op-off st)
+  (if (null pcls) st
+    (let ((co (car coffs)))
+      (xa-cs-a64-copies (cdr tys) (cdr pcls) (cdr coffs) (fx+ op-off 8)
+        (if (fx< co 0) st
+          (->> st (xa-be-a64-emit-load-off 'x 9 31 op-off 17)
+            (xa-cs-a64-copy 31 co 9 0 0 (nth 3 (car tys)))))))))
+
+;; Store one saved scalar or struct argument into the stack image when its class needs it.
+(def- xa-cs-a64-stack-one (ty c co op-off apple-p st)
+  (cond
+    ((eq (car c) 'cs-stk)
+     (->> st (xa-be-a64-emit-load-off 'x 9 31 op-off 17)
+       (xa-cs-a64-copy 31 (nth 2 c) 9 0 0 (nth 1 c))))
+    ((eq (car c) 'cs-ind-stk)
+     (->> st (xa-be-a64-emit-add-off 16 31 co 17)
+       (xa-be-a64-emit-store-off 'x 16 31 (nth 1 c) 17)))
+    ((eq (car c) 'stk)
+     (let ((wk (cond ((equal ty "f64") 'd) ((equal ty "f32") 's)
+                     ((not apple-p) 'x)
+                     ((or (equal ty "bool") (equal ty "i8") (equal ty "u8")) 'b)
+                     ((or (equal ty "i16") (equal ty "u16")) 'h)
+                     ((or (equal ty "i32") (equal ty "u32")) 'w) (t 'x))))
+       (if (or (eq wk 'd) (eq wk 's))
+         (->> st (xa-be-a64-emit-load-off wk 30 31 op-off 17)
+           (xa-be-a64-emit-store-off wk 30 31 (nth 1 c) 17))
+         (->> st (xa-be-a64-emit-load-off 'x 16 31 op-off 17)
+           (xa-be-a64-emit-store-off wk 16 31 (nth 1 c) 17)))))
+    (t st)))
+
+;; Build the complete stack image before any argument register is loaded.
+(def- xa-cs-a64-stack (tys pcls coffs op-off apple-p st)
+  (if (null pcls) st
+    (xa-cs-a64-stack (cdr tys) (cdr pcls) (cdr coffs) (fx+ op-off 8) apple-p
+      (xa-cs-a64-stack-one (car tys) (car pcls) (car coffs) op-off apple-p st))))
+
+;; Load HFA fields from the buffer in x9 into consecutive s or d registers.
+(def- xa-cs-a64-hfa-regs (base k fi j st)
+  (if (fx>= j k) st
+    (let ((wk (if (eq base 'f32) 's 'd)) (step (if (eq base 'f32) 4 8)))
+      (xa-cs-a64-hfa-regs base k fi (fx+ j 1)
+        (xa-be-a64-emit-load-off wk (fx+ fi j) 9 (fx* j step) 17 st)))))
+
+;; Load composite words from the buffer in x9 into consecutive general registers.
+(def- xa-cs-a64-gpr-regs (sz gi neb j st)
+  (if (fx>= j neb) st
+    (let ((off (fx* j 8)))
+      (xa-cs-a64-gpr-regs sz gi neb (fx+ j 1)
+        (xa-cs-a64-load-word (fx+ gi j) 9 off (if (fx> (fx- sz off) 8) 8 (fx- sz off)) st)))))
+
+;; Load one register-classified parameter from its saved operand or frame copy.
+(def- xa-cs-a64-reg-one (ty c co op-off st)
+  (cond
+    ((eq (car c) 'gpr) (xa-be-a64-emit-load-off 'x (nth 1 c) 31 op-off 17 st))
+    ((eq (car c) 'fp)
+     (xa-be-a64-emit-load-off (if (equal ty "f32") 's 'd) (nth 1 c) 31 op-off 17 st))
+    ((eq (car c) 'cs-ind-reg) (xa-be-a64-emit-add-off (nth 1 c) 31 co 17 st))
+    ((eq (car c) 'cs-hfa)
+     (->> st (xa-be-a64-emit-load-off 'x 9 31 op-off 17)
+       (xa-cs-a64-hfa-regs (nth 1 c) (nth 2 c) (nth 3 c) 0)))
+    ((eq (car c) 'cs-gprs)
+     (->> st (xa-be-a64-emit-load-off 'x 9 31 op-off 17)
+       (xa-cs-a64-gpr-regs (nth 1 c) (nth 2 c) (nth 3 c) 0)))
+    (t st)))
+
+;; Load every argument register from the saved operands and frame copies.
+(def- xa-cs-a64-regs (tys pcls coffs op-off st)
+  (if (null pcls) st
+    (xa-cs-a64-regs (cdr tys) (cdr pcls) (cdr coffs) (fx+ op-off 8)
+      (xa-cs-a64-reg-one (car tys) (car pcls) (car coffs) op-off st))))
+
+;; Capture HFA result fields into the frame at their exact struct offsets.
+(def- xa-cs-a64-capture-hfa (base k off j st)
+  (if (fx>= j k) st
+    (let ((wk (if (eq base 'f32) 's 'd)) (step (if (eq base 'f32) 4 8)))
+      (xa-cs-a64-capture-hfa base k off (fx+ j 1)
+        (xa-be-a64-emit-store-off wk j 31 (fx+ off (fx* j step)) 17 st)))))
+
+;; Capture composite result words into the frame.
+(def- xa-cs-a64-capture-gprs (neb off j st)
+  (if (fx>= j neb) st
+    (xa-cs-a64-capture-gprs neb off (fx+ j 1)
+      (xa-be-a64-emit-store-off 'x j 31 (fx+ off (fx* j 8)) 17 st))))
+
+;; Capture a register struct or scalar result before frame teardown; x8 sret needs no capture.
+(def- xa-cs-a64-capture (rcls rtok off st)
+  (cond
+    ((and (pairp rcls) (eq (car rcls) 'hfa)) (xa-cs-a64-capture-hfa (nth 1 rcls) (nth 2 rcls) off 0 st))
+    ((and (pairp rcls) (eq (car rcls) 'gprs)) (xa-cs-a64-capture-gprs (nth 1 rcls) off 0 st))
+    ((eq rcls 'scalar)
+     (cond ((equal rtok "void") st)
+           ((or (equal rtok "f64") (equal rtok "f32")) (xa-be-a64-emit-store-off 'd 0 31 off 17 st))
+           (t (xa-be-a64-emit-store-off 'x 0 31 off 17 st))))
+    (t st)))
+
+;; Struct result size for a register class, or zero when the result is not in registers.
+(def- xa-cs-a64-ret-sz (rcls)
+  (cond ((and (pairp rcls) (eq (car rcls) 'hfa)) (nth 3 rcls))
+        ((and (pairp rcls) (eq (car rcls) 'gprs)) (nth 2 rcls)) (t 0)))
+
+;; Write a captured register struct to the caller's buffer, or restore a scalar to x0 or d0.
+(def- xa-cs-a64-finish (rcls rtok op-off off st)
+  (let ((sz (xa-cs-a64-ret-sz rcls)))
+    (cond
+      ((fx> sz 0)
+       (->> st (xa-be-a64-emit-load-off 'x 9 31 op-off 17) (xa-cs-a64-copy 9 0 31 off 0 sz)))
+      ((eq rcls 'scalar)
+       (cond ((equal rtok "void") st)
+             ((equal rtok "f32") (xa-be-a64-emit-load-off 's 0 31 off 17 st))
+             ((equal rtok "f64") (xa-be-a64-emit-load-off 'd 0 31 off 17 st))
+             (t (xa-be-a64-emit-load-off 'x 0 31 off 17 st))))
+      (t st))))
+
+;; Lower a struct `call.ext` or `call.ext.ind` with the export classifier's exact AAPCS64 plan.
+;; This covers HFA arguments and results, small composites, register exhaustion, Apple's packed
+;; stack slots, indirect composites in registers or on the stack, and x8 sret.
+(def xa-be-a64-emit-call-cs (dsts args sig loc-map vmap fr data-map td ind-p st)
+  (let* ((dec (xa-ffi-call-ind-decode-sig sig))
+         (_ok (if (and (not (null dec)) (xa-ffi-dec-cs-p dec)) t
+                (error (cat "a64: invalid c-struct call signature " (str sig)))))
+         (apple-p (and (not (null td)) (xa-tgt-apple-p td)))
+         (ps (xa-ffi-call-token-ps (car dec) 8 nil)) (tys (xa-cs-x64-tys ps nil))
+         (rty (xa-ffi-call-token-ast (cdr dec) 8))
+         (plan (xa-ffi-classify-a64-cstruct ps rty td)) (rcls (car plan)) (pcls (cdr plan))
+         (cs-ret (xa-ffi-c-struct-ty-p rty))
+         (cargs (if ind-p (cdr (cdr (cdr args))) (cdr (cdr args))))
+         (toks (if cs-ret (cons (cdr dec) (car dec)) (car dec)))
+         (spill (xa-be-a64-align-up (xa-cs-a64-stack-end tys pcls apple-p 0) 16))
+         (fn-off (fx+ spill 16)) (op-off (fx+ fn-off (if ind-p 8 0)))
+         (ret-off (fx+ op-off (fx* 8 (xa-list-len cargs))))
+         (cplan (xa-cs-a64-copy-plan tys pcls (xa-ffi-cs-align-pub (fx+ ret-off 32) 16) nil))
+         (tot (xa-ffi-cs-align-pub (cdr cplan) 16))
+         (p-off (fx+ op-off (if cs-ret 8 0)))
+         (st1 (xa-be-a64-emit-add-off 31 31 (fx- 0 tot) 17 st))
+         (st2 (if ind-p
+                (->> st1 (xa-be-a64-load-op-gpr (nth 2 args) 16 loc-map vmap fr nil data-map)
+                  (xa-be-a64-emit-store-off 'x 16 31 fn-off 17)) st1))
+         (st3 (->> st2
+                (xa-cs-a64-spill cargs toks op-off loc-map vmap fr data-map)
+                (xa-cs-a64-copies tys pcls (car cplan) p-off)
+                (xa-cs-a64-stack tys pcls (car cplan) p-off apple-p)
+                (xa-cs-a64-regs tys pcls (car cplan) p-off)))
+         (st4 (if (and (pairp rcls) (eq (car rcls) 'sret))
+                (xa-be-a64-emit-load-off 'x 8 31 op-off 17 st3) st3))
+         (st5 (if (fx<= spill 504)
+                (->> st4 (xa-be-a64-e4 'add-i12 17 28 17) (xa-be-a64-e4 'ldr-x 16 17 424)
+                  (xa-be-a64-e5 'stp-off 16 29 31 (/ spill 8))
+                  (xa-be-a64-emit-sp-addr 16 spill) (xa-be-a64-e4 'str-x 16 17 424)
+                  (xa-be-a64-e5 'stp-off 27 26 17 48))
+                (->> st4 (xa-be-a64-emit-load-off 'x 16 28 70056 17)
+                  (xa-be-a64-emit-store-off 'x 16 31 spill 17)
+                  (xa-be-a64-emit-store-off 'x 29 31 (fx+ spill 8) 17)
+                  (xa-be-a64-emit-sp-addr 16 spill)
+                  (xa-be-a64-e4 'add-i12 17 28 17) (xa-be-a64-e4 'str-x 16 17 424)
+                  (xa-be-a64-e5 'stp-off 27 26 17 48))))
+         (st6 (if ind-p
+                (->> st5 (xa-be-a64-emit-load-off 'x 16 31 fn-off 17) (xa-be-a64-e2 'blr 16))
+                (xa-be-a64-e2 'bl (xa-air-v-callee-name args) st5)))
+         (st7 (->> st6 (xa-cs-a64-capture rcls (cdr dec) ret-off)
+                (xa-be-a64-e4 'add-i12 17 28 17) (xa-be-a64-e5 'ldp-off 27 26 17 48)
+                (xa-be-a64-emit-load-off 'x 16 31 spill 17)
+                (xa-be-a64-e4 'add-i12 17 28 17) (xa-be-a64-e4 'str-x 16 17 424)
+                (xa-cs-a64-finish rcls (cdr dec) op-off ret-off)
+                (xa-be-a64-emit-add-off 31 31 tot 17)))
+         (st8 (if (xa-be-a64-fr-counted-p fr)
+                (xa-be-a64-restore-raw-pairs 'x (xa-be-a64-root-reg-offs (xa-be-a64-fr-saved-roots fr) 0 nil) st7) st7)))
+    (if (null dsts) st8
+      (let* ((d0 (car dsts)) (dty (xa-air-v-param-type d0))
+             (xloc (xa-be-a64-vreg-loc (xa-air-v-dst-name d0) loc-map vmap fr)))
+        (if (or (equal dty "f64") (equal dty "f32"))
+          (xa-be-a64-store-fpr xloc 0 fr st8) (xa-be-a64-store-gpr xloc 0 st8))))))
+
+;;; ============================================================================
+;;; Outbound C Struct-by-Value Calls on Wasm32
+;;; ============================================================================
+;;; This follows the clang and LLVM Wasm32 C ABI. A struct with one field travels as that
+;;; field, while a wider parameter points to a fresh shadow-stack copy and a wider result
+;;; uses a hidden first sret pointer. Pointer fields are four bytes. The copy allocation
+;;; stays below any host re-entry record, so the normal import rollback returns `$ssp` to
+;;; the copy base and the call site can then restore its own saved end.
+
+;; The only field type of `ty` when Wasm scalarizes it, or nil for an indirect struct or scalar.
+(def- xa-cs-wasm-single (ty)
+  (if (and (xa-ffi-c-struct-ty-p ty) (pairp (nth 2 ty)) (null (cdr (nth 2 ty))))
+    (nth 1 (car (nth 2 ty))) nil))
+
+;; Wasm valtype of one outbound C parameter.
+(def- xa-cs-wasm-pvt (ty)
+  (let ((one (xa-cs-wasm-single ty)))
+    (cond ((not (null one)) (xa-be-wasm-ffi-vt one)) ((xa-ffi-c-struct-ty-p ty) 127)
+          (t (xa-be-wasm-ffi-vt ty)))))
+
+;; Parameter valtypes for `tys`, after accumulator `acc`.
+(def- xa-cs-wasm-pvts (tys acc)
+  (if (null tys) (reverse acc) (xa-cs-wasm-pvts (cdr tys) (cons (xa-cs-wasm-pvt (car tys)) acc))))
+
+;; Exact Wasm import or indirect type for decoded struct signature `dec` as `(cons pvts rvt)`.
+(def xa-cs-wasm-dec-vts (dec)
+  (let* ((tys (xa-cs-x64-tys (xa-ffi-call-token-ps (car dec) 4 nil) nil))
+         (rty (xa-ffi-call-token-ast (cdr dec) 4)) (one (xa-cs-wasm-single rty))
+         (sret (and (xa-ffi-c-struct-ty-p rty) (null one)))
+         (rvt (cond ((not (null one)) (xa-be-wasm-ffi-vt one)) (sret nil)
+                    ((equal rty "void") nil) (t (xa-be-wasm-ffi-vt rty)))))
+    (cons (xa-cs-wasm-pvts tys (if sret '(127) nil)) rvt)))
+
+;; Assign each indirect parameter a 16-byte-aligned shadow copy; returns `(cons offsets total)`.
+(def- xa-cs-wasm-copy-plan (tys cur acc)
+  (if (null tys) (cons (reverse acc) cur)
+    (let ((ty (car tys)))
+      (if (and (xa-ffi-c-struct-ty-p ty) (null (xa-cs-wasm-single ty)))
+        (xa-cs-wasm-copy-plan (cdr tys) (fx+ cur (xa-ffi-cs-align-pub (nth 3 ty) 16)) (cons cur acc))
+        (xa-cs-wasm-copy-plan (cdr tys) cur (cons -1 acc))))))
+
+;; Push raw pointer operand `op` as i32, trapping rather than wrapping an address above 4 GiB.
+(def- xa-cs-wasm-ptr32 (op fx mc acc)
+  (let ((r (xa-be-wasm-op op 126 nil fx mc acc)) (ta (get fx "ta")))
+    (cons (xa-be-wasm-asm (car r) (ltee ta) (i64 4294967295) (op 86) (xa-be-wasm-oob-br)
+            (lget ta) (op 167)) (cdr r))))
+
+;; Allocate `tot` checked shadow bytes and keep their base in `ti2`.
+(def- xa-cs-wasm-alloc (tot fx mc acc)
+  (if (fx= tot 0) acc
+    (let* ((ng (get fx "noguard")) (lim (if ng (xa-be-wasm-shadow-lo-mc mc) (xa-be-wasm-shadow-soft-mc mc)))
+           (err (if (or ng (null (xa-be-wasm-fn-info "rt_sb_stack_err" mc))) "rt_wasm_stack_trap" "rt_sb_stack_err"))
+           (ta (get fx "ta")))
+      (xa-be-wasm-asm acc (gget (xa-be-wasm-g-ssp)) (i64 tot) (op 125) (ltee ta) (i64 lim) (op 83)
+        (trap-if err mc) (lget ta) (gset (xa-be-wasm-g-ssp)) (lget ta) (op 167) (lset (get fx "ti2"))))))
+
+;; Copy indirect parameters with `memory.copy`, which also traps on a source outside linear memory.
+(def- xa-cs-wasm-copies (tys ops coffs fx mc acc)
+  (if (null tys) (cons acc mc)
+    (let ((co (car coffs)))
+      (if (fx< co 0) (xa-cs-wasm-copies (cdr tys) (cdr ops) (cdr coffs) fx mc acc)
+        (let* ((a0 (xa-be-wasm-asm acc (lget (get fx "ti2")) (i32 co) (op 106)))
+               (r (xa-cs-wasm-ptr32 (car ops) fx mc a0))
+               (a1 (xa-be-wasm-asm (car r) (i32 (nth 3 (car tys))) (mcopy))))
+          (xa-cs-wasm-copies (cdr tys) (cdr ops) (cdr coffs) fx (cdr r) a1))))))
+
+;; Load opcode and alignment for a scalarized field as `(cons opcode align)`.
+(def- xa-cs-wasm-load-op (ty)
+  (cond ((or (equal ty "i64") (equal ty "u64")) '(41 . 3)) ((equal ty "f64") '(43 . 3))
+        ((equal ty "f32") '(42 . 2)) ((equal ty "i8") '(44 . 0))
+        ((or (equal ty "u8") (equal ty "bool")) '(45 . 0)) ((equal ty "i16") '(46 . 1))
+        ((equal ty "u16") '(47 . 1)) (t '(40 . 2))))
+
+;; Store opcode and alignment for a scalarized field as `(cons opcode align)`.
+(def- xa-cs-wasm-store-op (ty)
+  (cond ((or (equal ty "i64") (equal ty "u64")) '(55 . 3)) ((equal ty "f64") '(57 . 3))
+        ((equal ty "f32") '(56 . 2)) ((or (equal ty "i8") (equal ty "u8") (equal ty "bool")) '(58 . 0))
+        ((or (equal ty "i16") (equal ty "u16")) '(59 . 1)) (t '(54 . 2))))
+
+;; Push one C parameter: a scalar, a scalarized field, or the address of its shadow copy.
+(def- xa-cs-wasm-arg (ty op co fx mc acc)
+  (let ((one (xa-cs-wasm-single ty)))
+    (cond
+      ((fx>= co 0) (cons (xa-be-wasm-asm acc (lget (get fx "ti2")) (i32 co) (op 106)) mc))
+      ((not (null one))
+       (let ((r (xa-cs-wasm-ptr32 op fx mc acc)) (m (xa-cs-wasm-load-op one)))
+         (cons (xa-obj-wasm-mem (car m) (cdr m) 0 (car r)) (cdr r))))
+      (t (xa-be-wasm-ext-args (list op) (list (xa-be-wasm-ffi-vt ty)) fx mc acc)))))
+
+;; Push all C parameters after any sret pointer.
+(def- xa-cs-wasm-args (tys ops coffs fx mc acc)
+  (if (null tys) (cons acc mc)
+    (let ((r (xa-cs-wasm-arg (car tys) (car ops) (car coffs) fx mc acc)))
+      (xa-cs-wasm-args (cdr tys) (cdr ops) (cdr coffs) fx (cdr r) (car r)))))
+
+;; Scratch local that can hold a result of valtype `vt` while the shadow allocation is released.
+;; 126 (i64/u64) uses `tb`, never `ta`: `xa-cs-wasm-ptr32` overwrites `ta` with the truncated
+;; pointer, so holding the result there would return the buffer address instead of the value.
+(def- xa-cs-wasm-ret-loc (vt fx)
+  (get fx (cond ((fx= vt 124) "tf") ((fx= vt 125) "tg") ((fx= vt 127) "ti") ((fx= vt 126) "tb") (t "ta"))))
+
+;; Release the shadow copies from their saved base, independent of host re-entry rollback.
+(def- xa-cs-wasm-free (tot fx acc)
+  (if (fx= tot 0) acc
+    (xa-be-wasm-asm acc (lget (get fx "ti2")) (op 173) (i64 tot) (op 124) (gset (xa-be-wasm-g-ssp)))))
+
+;; Finish a Wasm struct call result and release its copies. A scalarized struct is stored at
+;; its exact field width; sret has already written the caller's buffer.
+(def- xa-cs-wasm-finish (dsts rty rvt signed-p out-op tot fx mc acc)
+  (let ((one (xa-cs-wasm-single rty)))
+    (cond
+      ((null rvt) (cons (xa-cs-wasm-free tot fx acc) mc))
+      (t
+       (let* ((loc (xa-cs-wasm-ret-loc rvt fx)) (a0 (xa-obj-wasm-local-set loc acc)))
+         (if (not (null one))
+           (let* ((r (xa-cs-wasm-ptr32 out-op fx mc a0)) (m (xa-cs-wasm-store-op one))
+                  (a1 (xa-obj-wasm-mem (car m) (cdr m) 0 (xa-obj-wasm-local-get loc (car r)))))
+             (cons (xa-cs-wasm-free tot fx a1) (cdr r)))
+           (let ((a1 (xa-cs-wasm-free tot fx a0)))
+             (cons (if (null dsts) a1
+                     (let ((a2 (xa-obj-wasm-local-get loc a1)))
+                       (if (fx= rvt 127)
+                         (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) 126 fx (cons (if signed-p 172 173) a2))
+                         (xa-be-wasm-set (xa-air-v-dst-name (car dsts)) rvt fx a2)))) mc))))))))
+
+;; Perform the host import or indirect call for `x`; called from a thread macro so Phase 0
+;; sees a symbol head.
+(def- xa-cs-wasm-do-call (ind-p idx x)
+  (if ind-p (xa-obj-wasm-call-indirect idx x) (xa-obj-wasm-call idx x)))
+
+;; Lower a struct host import or `call_indirect`, keeping GC spill and reload, host re-entry,
+;; tail guards and the try check in the same order as the scalar call paths.
+(def xa-be-wasm-emit-call-cs (ins bi ii fx mc acc sig ind-p idx signed-p)
+  (let* ((dec (xa-ffi-call-ind-decode-sig sig))
+         (_ok (if (and (not (null dec)) (xa-ffi-dec-cs-p dec)) t
+                (error (cat "unsupported on wasm32: invalid c-struct call signature " (str sig)))))
+         (args (xa-air-inst-args ins))
+         (tys (xa-cs-x64-tys (xa-ffi-call-token-ps (car dec) 4 nil) nil))
+         (rty (xa-ffi-call-token-ast (cdr dec) 4))
+         (cs-ret (xa-ffi-c-struct-ty-p rty))
+         (sret (and cs-ret (null (xa-cs-wasm-single rty))))
+         (rvt (cdr (xa-cs-wasm-dec-vts dec)))
+         (cargs (if ind-p (cdr (cdr (cdr args))) (cdr (cdr args))))
+         (out-op (if cs-ret (car cargs) nil))
+         (pops (if cs-ret (cdr cargs) cargs))
+         (cplan (xa-cs-wasm-copy-plan tys 0 nil)) (tot (cdr cplan))
+         (xs (xa-be-wasm-across bi ii fx))
+         (a0 (xa-be-wasm-spill (xa-be-wasm-unsynced bi ii xs fx) fx acc))
+         (rf0 (if ind-p (xa-be-wasm-op (nth 2 args) 126 nil fx mc a0) (cons a0 mc)))
+         (a0b (if ind-p
+                (xa-be-wasm-oob-br (xa-obj-wasm-op 86 (xa-obj-wasm-i64-const 4294967295 (car rf0))))
+                (car rf0)))
+         (ro (if cs-ret (xa-cs-wasm-ptr32 out-op fx (cdr rf0) a0b) (cons a0b (cdr rf0))))
+         (a1 (xa-cs-wasm-alloc tot fx (cdr ro) (if cs-ret (xa-obj-wasm-drop (car ro)) (car ro))))
+         (rc (xa-cs-wasm-copies tys pops (car cplan) fx (cdr ro) a1))
+         (rs (if sret (xa-cs-wasm-ptr32 out-op fx (cdr rc) (car rc)) rc))
+         (ra (xa-cs-wasm-args tys pops (car cplan) fx (cdr rs) (car rs)))
+         (rf (if ind-p (xa-be-wasm-op (nth 2 args) 126 nil fx (cdr ra) (car ra)) ra))
+         (a2 (if ind-p (cons 167 (car rf)) (car rf)))
+         (a3 (if (and (not ind-p) (get (cdr rf) "mcu-nogc") (xa-be-wasm-o (cdr rf) "reloc"))
+               (xa-obj-wasm-call idx a2)
+               (->> a2 (xa-be-wasm-host-enter fx (cdr rf))
+                 (xa-cs-wasm-do-call ind-p idx)
+                 (xa-be-wasm-host-leave fx (cdr rf)) (xa-be-wasm-host-leave-tg fx (cdr rf)))))
+         (rfin (xa-cs-wasm-finish (xa-air-inst-dsts ins) rty rvt signed-p out-op tot fx (cdr rf) a3)))
+    (cons (xa-be-wasm-reload-at bi ii xs fx (xa-be-wasm-try-chk fx (cdr rfin) (car rfin))) (cdr rfin))))
+
+;; Struct signature of a foreign call, or nil for a scalar or raw call.
+(def xa-ffi-struct-call-sig (op args attrs)
+  (let ((sig (cond ((equal op "call.ext.ind") (str (xa-air-v-op-arg1 (car args))))
+                   ((equal op "call.ext") (xa-ffi-attrs-c-sig attrs)) (t nil))))
+    (if (and (not (null sig)) (xa-ffi-dec-cs-p (xa-ffi-call-ind-decode-sig sig))) sig nil)))
+
+;; Wasm type of a decoded call, using `pvts0` for an ordinary scalar signature.
+(def xa-cs-wasm-call-vts (dec pvts0)
+  (if (xa-ffi-dec-cs-p dec) (xa-cs-wasm-dec-vts dec)
+    (cons pvts0 (if (equal (cdr dec) "void") nil (xa-be-wasm-ffi-vt (cdr dec))))))

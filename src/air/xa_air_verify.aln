@@ -1603,7 +1603,7 @@
            e3 (xa-air-v-push-err e3 fn-name blk-name src "l.memset size must be i64"))))
       ((xa-air-v-any-call-op-p opstr)
        (if (or (equal opstr "call.ext") (equal opstr "call.ext.raw") (equal opstr "call.ext.ind"))
-         (xa-air-v-check-inst-types-call-ext-hook opstr args dsts valtbl fn-name blk-name src errs)
+         (xa-air-v-check-inst-types-call-ext-hook opstr args dsts (xa-air-inst-attrs inst) valtbl fn-name blk-name src errs)
          (let* ((mvc (xa-air-v-count-mv-dsts dsts 0 0))
                 (e0 (xa-air-v-check-mv-counts (car mvc) (cdr mvc) (cat opstr " result") fn-name blk-name src errs))
                 (xargs (cond
@@ -1849,7 +1849,7 @@
     (xa-air-v-check-ext-args cargs 0 nfixed valtbl fn-name blk-name src opstr e2)))
 
 ;; Validate that each `call.ext.ind` C argument matches its decoded FFI signature type and variadic promotion rules.
-(def- xa-air-v-check-ext-ind-args (cargs ptys idx nfixed valtbl fn-name blk-name src errs)
+(def xa-air-v-check-ext-ind-args (cargs ptys idx nfixed valtbl fn-name blk-name src errs)
   (cond
     ((and (null cargs) (null ptys)) errs)
     ((or (null cargs) (null ptys))
@@ -1892,8 +1892,8 @@
          (rty (if (null dec) nil (cdr dec)))
          (e3 (cond
                ((null dec) e2)
-               ((equal rty "void")
-                (if (null dsts) e2 (xa-air-v-push-err e2 fn-name blk-name src "call.ext.ind void signature cannot define a result")))
+               ((or (equal rty "void") (xa-ffi-cs-token-p rty))
+                (if (null dsts) e2 (xa-air-v-push-err e2 fn-name blk-name src "call.ext.ind void or c-struct signature cannot define a result")))
                ((or (null dsts) (pairp (cdr dsts)))
                 (xa-air-v-push-err e2 fn-name blk-name src "call.ext.ind non-void signature must define exactly 1 result"))
                (t
@@ -1903,16 +1903,23 @@
                     e2
                     (xa-air-v-push-err e2 fn-name blk-name src (cat "call.ext.ind return must be raw " want)))))))
          (cargs (if (and (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args)))) (cdr (cdr (cdr args))) nil)))
-    (if (null dec) e3 (xa-air-v-check-ext-ind-args cargs (car dec) 0 nfixed valtbl fn-name blk-name src e3))))
+    (if (null dec) e3 (xa-air-v-check-ext-ind-args cargs (if (xa-ffi-cs-token-p rty) (cons rty (car dec)) (car dec)) 0 nfixed valtbl fn-name blk-name src e3))))
 
-;; Verifies instruction operand/result types across arithmetic, memory, control, and call operations.
-(def- xa-air-v-check-inst-types-call-ext-hook (opstr args dsts valtbl fn-name blk-name src errs)
+;; Verifies a foreign call, including the exact struct signature when `call.ext` carries one.
+(def- xa-air-v-check-inst-types-call-ext-hook (opstr args dsts attrs valtbl fn-name blk-name src errs)
+  (let* ((sig (xa-ffi-attrs-c-sig attrs)) (nsig (xa-air-v-count-tag attrs "c-sig" 0)))
   (cond
+    ((not (fx= nsig (if (null sig) 0 1)))
+     (xa-air-v-push-err errs fn-name blk-name src "c-sig attribute must appear exactly once with a signature string"))
+    ((and (equal opstr "call.ext.raw") (not (null sig)))
+     (xa-air-v-push-err errs fn-name blk-name src "call.ext.raw cannot carry a c-sig attribute"))
     ((or (equal opstr "call.ext") (equal opstr "call.ext.raw"))
-     (xa-air-v-check-ext-call args dsts valtbl fn-name blk-name src opstr errs))
+     (let ((e1 (xa-air-v-check-ext-call args dsts valtbl fn-name blk-name src opstr errs)))
+       (if (null sig) e1 (xa-air-v-check-c-sig sig args dsts valtbl fn-name blk-name src e1))))
     ((equal opstr "call.ext.ind")
-     (xa-air-v-check-ext-ind-call args dsts valtbl fn-name blk-name src errs))
-    (t errs)))
+     (if (null sig) (xa-air-v-check-ext-ind-call args dsts valtbl fn-name blk-name src errs)
+       (xa-air-v-push-err errs fn-name blk-name src "call.ext.ind carries its signature as operand 0, not c-sig")))
+    (t errs))))
 
 ;; Computes a feature bitmask (ptr, young, unique) over a parameter list to gate optional verifier passes.
 (def- xa-air-v-params-feat-mask (params valtbl mask)

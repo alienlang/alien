@@ -31,7 +31,6 @@
 (type xrt-res-map (map i64 xrt-job-res))
 ;; Immutable runner configuration map.
 (type xrt-cfg (map str any))
-
 ;;; ---- Section 1: Low-Level I/O, Output, Path & Environment Helpers ----
 
 ;; Convert a dynamic sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
@@ -1847,6 +1846,7 @@
       (xrt-cmd-job "stdlib-xao10-xis" "" (xrt-aln-script repo "tests/multi_target/lib_objects/stdlib_xao10_xis_test.aln" nil) env wd 600)
       (xrt-cmd-job "dense-airl-parity" "" (xrt-aln-script repo "tests/multi_target/toolchain/dense_airl_parity_test.aln" nil) env wd 600)
       (xrt-cmd-job "extern-c-gt16-params" "" (xrt-aln-script repo "tests/multi_target/ffi/extern_c_gt16_params_test.aln" nil) env wd 300)
+      (xrt-cmd-job "ffi-cstruct-call" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_cstruct_call_test.aln" nil) env wd 240)
       (xrt-cmd-job "ffi-indirect-cfn-call" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_indirect_cfn_call_test.aln" nil) env wd 240)
       (xrt-cmd-job "ffi-callback-shared-rt" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_callback_shared_rt_test.aln" nil) env wd 300)
       (xrt-cmd-job "lib-defer-cleanup" "" (xrt-aln-script repo "tests/multi_target/lib_objects/lib_defer_cleanup_test.aln" nil) env wd 180)

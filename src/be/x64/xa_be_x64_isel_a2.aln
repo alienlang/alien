@@ -1660,7 +1660,7 @@
         (xa-be-x64-count-c-args (cdr cargs) valtbl (fx+ ng 1) nf)))))
 
 ;; Store the single raw C-ABI return value (rax or xmm0) into optional destination without touching gs:.
-(def- xa-be-x64-emit-recv-c-ret (dsts loc-map vmap fr st)
+(def xa-be-x64-emit-recv-c-ret (dsts loc-map vmap fr st)
   (if (null dsts)
     st
     (let* ((d0 (car dsts))
@@ -1809,7 +1809,7 @@
 ;; under standalone --out-obj via [rsp+fp-off+24]); uses wrgsbase when available or clobber-safe arch_prctl otherwise.
 ;; In --lib mode (zero-skip-p nil), also clears TC[73880] (saved in TC[73888]) so cancellation unwind inside the C
 ;; callback already has host %gs restored for host cleanup handlers and `rt_lib_init_own_dtor` does not double-restore.
-(def- xa-be-x64-emit-ext-gs-pre (fp-off zero-skip-p lpre lcall st)
+(def xa-be-x64-emit-ext-gs-pre (fp-off zero-skip-p lpre lcall st)
   (->> st
     (xa-be-x64-emit (list 70 11 0))
     (xa-be-x64-emit (list 3 4 (fx+ fp-off 16) 11))
@@ -1842,7 +1842,7 @@
 
 ;; Emit post-call Alien gs: restore from [rsp+fp-off+16] (skipping when [rsp+fp-off+24] is 0 under standalone --out-obj),
 ;; preserving return rax and xmm0 across wrgsbase or arch_prctl.
-(def- xa-be-x64-emit-ext-gs-post (fp-off zero-skip-p lpost ldone st)
+(def xa-be-x64-emit-ext-gs-post (fp-off zero-skip-p lpost ldone st)
   (->> st
     (xa-be-x64-emit-if zero-skip-p (list 2 10 4 (fx+ fp-off 24)))
     (xa-be-x64-emit-if zero-skip-p (list 28 10 10))
@@ -1866,7 +1866,7 @@
 
 ;; After a C call that can re-enter Alien, reload the root registers from this frame's counted GC slots before the result
 ;; moves: C put back their values from before any collection in a callback, which a later callee would save as roots.
-(def- xa-be-x64-emit-ext-root-reload (fr st)
+(def xa-be-x64-emit-ext-root-reload (fr st)
   (if (xa-be-x64-fr-counted-p fr) (xa-be-x64-restore-roots-counted (xa-be-x64-fr-saved-roots fr) 0 st) st))
 
 ;; Lower call.ext (ind-p=nil) or call.ext.ind (ind-p=t) for target descriptor td with combined 16B frame.

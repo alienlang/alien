@@ -7,7 +7,7 @@
 ;;; ============================================================================
 
 ;; Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form).
-(def- xa-be-a64-emit-sp-addr (rd off st)
+(def xa-be-a64-emit-sp-addr (rd off st)
   (if (fx= off 0) (xa-be-a64-e4 'add-i rd 31 0 st) (xa-be-a64-emit-add-off rd 31 off 17 st)))
 
 ;; Normalize an FFI type token (symbol/string/c-fn AST) to a lowercase string or the c-fn AST itself.

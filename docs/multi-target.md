@@ -339,7 +339,7 @@ Static validation rules:
   - is a core libc/libm/loader name whose global definition would interpose it process-wide (`malloc`, `free`, `memcpy`, `strlen`, `exit`, `errno`, `getauxval`, `dlopen`, `printf`, `syscall`, `setjmp`, `_init`, `_fini`, and the rest of `xa-ffi-libc-reserved-p` in [`src/comp/xa_ffi_abi.aln`](../src/comp/xa_ffi_abi.aln)).
   - `_start` and `main` keep their collision diagnostic (`collides with reserved symbol _start`), and `extern-c` imports are not restricted: Alien code may still call `malloc` or `getauxval`.
 - Duplicate `extern-c` declarations for the same C symbol must have identical C signatures.
-- FFI v2 parameter limits: **`extern-c` declarations accept 0 to 64 parameters total** (with linear O(arity) FFI lowering and validation, and linear emitted call-site code size across x86-64, Wasm32 straight-line and loops, and AArch64 `-O1`/`-Os`), while **`export-c`, `ffi-callback`, and `(c-fn ...)` signatures accept 0 to 16 parameters total**, passing arguments beyond the ABI register budget on the stack:
+- FFI v2 parameter limits: **scalar `extern-c` declarations accept 0 to 64 parameters total, while a struct call accepts 0 to 16** (with linear O(arity) FFI lowering and validation, and linear emitted call-site code size across x86-64, Wasm32 straight-line and loops, and AArch64 `-O1`/`-Os`), while **`export-c`, `ffi-callback`, and `(c-fn ...)` signatures accept 0 to 16 parameters total**, passing arguments beyond the ABI register budget on the stack:
   - SysV x86-64 (Linux and Android): 6 GPR and 8 FP registers, then 8-byte stack slots in a single 16-byte-aligned call frame.
   - AArch64 (Linux, Android, and Apple): 8 GPR and 8 FP registers, then 8-byte stack slots on Linux/Android or naturally aligned packed fixed stack args on Apple arm64 in a single 16-byte-aligned call frame.
   - Win64: 4 positional register slots plus 32-byte shadow space and 8-byte stack slots (`[rsp+32]`, `[rsp+40]`, ...) in a single 16-byte-aligned call frame.
@@ -350,9 +350,23 @@ Static validation rules:
   receives each struct as a `c-ptr` to its by-value copy, valid only for that call, and `--emit-header`
   emits the typedef beside the ordinary lifecycle declarations. SysV AMD64 uses eightbyte classification
   at `<=16B` and the caller's stack copy above that; AAPCS64 uses HFAs, GPR composites, stack composites,
-  and indirect pointers for larger non-HFAs, including Apple's packed stack slots. Struct returns, Win64,
-  Wasm32, `extern-c`, and hosted exports without `--lib` fail closed, while `--freestanding` keeps the full
-  parameter-and-return support described below.
+  and indirect pointers for larger non-HFAs, including Apple's packed stack slots. Hosted export
+  returns, Win64 or Wasm32 export parameters, and hosted exports without `--lib` still fail closed,
+  while `--freestanding` keeps the full parameter-and-return support described below.
+- Outbound `extern-c` and `call-c-fn` calls accept by-value `c-struct` parameters and results on
+  SysV x86-64, Win64, AArch64 Linux and Apple, and Wasm32. A struct parameter is a pointer to a
+  caller-owned, naturally aligned buffer. The backend makes its own copy, so C cannot mutate the
+  source. A struct result takes a caller-owned buffer first (after the function pointer for
+  `call-c-fn`) and returns that buffer; a null buffer traps. Struct calls allow at most 16 visible
+  C parameters. Callbacks and `extern-leaf` aren't C calls here and stay scalar-only.
+  SysV uses eightbyte registers, atomic stack spill, stack structs and `rdi` sret. AAPCS64 uses
+  HFAs, small composites, Apple's packed stack slots, indirect composites and `x8` sret. Win64
+  uses registers only for 1, 2, 4 or 8-byte structs, with hidden copies and `rcx` sret otherwise.
+  Wasm32 scalarizes a one-field struct and otherwise points to a shadow-stack copy, with hidden
+  sret for wider results. Both AIR verifiers recompute the signature from the field layout and reject mismatched
+  destinations (IR result types), arity (operand count) or attributes (c-sig discipline). Buffer
+  pointee sizes are not checked by AIR. Raw pointer or integer arguments (for example `(c-big 1 12345 2)`)
+  are not size-checked by the frontend either; the caller must pass a buffer of at least the struct's layout size.
 - Optional fail-closed error sentinel:
   `(export-c "c_sym" fn ((p ty) ...) -> ret-ty :on-error <const-int|bool>)` overrides the default error
   return sentinel (`0`/`false` normally; under `--strict-c-abi`, `-1` for `i32`/`i64`, `UINT32_MAX` for
@@ -403,7 +417,7 @@ Safety, capability, and cross-target ABI contract:
 - Null function-pointer check: `ptr == 0` traps cleanly with the structured Alien runtime error `"FFI: null function pointer"` before allocating any `c-str` temporary buffers. In-module `xa-try` catches it on all targets (including `--wasm-no-eh`). Across an `--lib` `export-c` boundary:
   - **Native targets and Wasm32 with Wasm EH (default):** uncaught null-pointer traps return the `export-c :on-error` (or `--strict-c-abi` default) sentinel directly and record the error in `alien_last_error()`.
   - **Wasm32 with `--wasm-no-eh` (including `--wasm-embedded`):** uncaught null-pointer traps record `"FFI: null function pointer"` in `alien_last_error()` and throw a Wasm trap (`unreachable`) to the host rather than returning an `:on-error` sentinel; the host must catch the exception, optionally inspect `alien_last_error()`, and call `alien_wasm_reset()` before reusing the instance.
-- Supported parameter types (`0..16` arguments): `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64` (alias `int`), `u64`, `f32`, `f64`, `bool`, `c-ptr` (alias `ptr`), and `c-str` (param-only; NUL-checked with automatic LIFO cleanup on return or unwind). Supported return types: all scalar/pointer types above plus `void` (narrow integer and `bool` returns mask/sign-extend their ABI-defined low bits). Nested `c-fn` types are rejected fail-closed.
+- Supported parameter types (`0..16` arguments): `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64` (alias `int`), `u64`, `f32`, `f64`, `bool`, `c-ptr` (alias `ptr`), `c-str` (param-only; NUL-checked with automatic LIFO cleanup on return or unwind), and by-value `c-struct`. Supported return types: all scalar/pointer types above plus `void` and `c-struct`, whose caller-owned result buffer follows the function pointer. Nested `c-fn` types are rejected fail-closed.
 - Cross-target lowering via AIR `call.ext.ind`:
   - **x86-64 SysV & Win64:** full 0..16-arg register + 16B-aligned stack/shadow frame, host `gs:` swap on default Linux `--lib` (`--lib-tc=r15`, Android x86-64, and Win64 emit zero `%gs:`), FP-segment chaining and `hp`/`hl` flush/reload for GC-safe reentrant C-to-Alien callbacks, invoked via `call *%r11`.
   - **AArch64 Linux & Apple Darwin/iOS:** full 0..16-arg register + 16B-aligned stack frame (naturally aligned packed `sturb`/`sturh`/`stur w` fixed stack args on Apple arm64; zero `x18` touches), FP-segment chaining and `x27`/`x26` flush/reload, invoked via `blr x16`.

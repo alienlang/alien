@@ -1235,3 +1235,284 @@
            (fp-prot (cond ((fx< fp-ret-n 0) 8) ((fx> fp-ret-n 8) 8) ((fx< fp-ret-n 2) 2) (t fp-ret-n)))
            (r (xa-w4rb-walk ir (nth 0 sl) (nth 1 sl) ref0 fr smin has-fp-p (nth 2 sl) mv-ret-p fp-prot allow-rip-p nil nil)))
       (if (car r) (cdr r) ir))))
+
+;;; ============================================================================
+;;; Outbound C Struct-by-Value Calls on x86-64 (SysV and Win64)
+;;; ============================================================================
+;;; The emitter first saves every raw operand, because a register allocator may have placed a
+;;; buffer pointer in a register that the C signature also needs for an earlier argument. It
+;;; then builds the complete outgoing stack image before loading any argument register. That
+;;; order makes register, stack, indirect-copy and sret cases share one sound frame layout,
+;;; while the FP-segment, host gs and GC-root handling stays identical to a scalar C call.
+
+;; True when a Win64 struct of `sz` bytes travels in one general register.
+(def- xa-cs-x64-win-reg-p (sz) (or (fx= sz 1) (fx= sz 2) (fx= sz 4) (fx= sz 8)))
+
+;; Classify Win64 parameters by position, starting after an sret pointer when one is present.
+(def- xa-cs-x64-win-cls (tys pos acc)
+  (if (null tys) (reverse acc)
+    (let* ((ty (car tys)) (stk (fx>= pos 4)) (off (fx+ 32 (fx* (fx- pos 4) 8)))
+           (c (cond
+                ((xa-ffi-c-struct-ty-p ty)
+                 (let ((sz (nth 3 ty)))
+                   (cond
+                     ((and (xa-cs-x64-win-reg-p sz) (not stk)) (list 'cs-regs sz (list (cons 'gpr pos))))
+                     ((xa-cs-x64-win-reg-p sz) (list 'cs-win-stk sz off))
+                     (stk (list 'cs-ind-stk off))
+                     (t (list 'cs-ind-reg pos)))))
+                ((or (equal ty "f64") (equal ty "f32")) (if stk (list 'stk off) (list 'xmm pos)))
+                (t (if stk (list 'stk off) (list 'gpr pos))))))
+      (xa-cs-x64-win-cls (cdr tys) (fx+ pos 1) (cons c acc)))))
+
+;; Classify a complete Win64 struct signature as `(cons result-class parameter-classes)`.
+(def- xa-cs-x64-win-plan (tys rty)
+  (let* ((rcls (cond
+                 ((not (xa-ffi-c-struct-ty-p rty)) 'scalar)
+                 ((xa-cs-x64-win-reg-p (nth 3 rty)) (list 'regs '(int) (nth 3 rty)))
+                 (t (list 'sret (nth 3 rty)))))
+         (pos (if (and (pairp rcls) (eq (car rcls) 'sret)) 1 0)))
+    (cons rcls (xa-cs-x64-win-cls tys pos nil))))
+
+;; Types of classifier parameters `ps`, in order.
+(def- xa-cs-x64-tys (ps acc)
+  (if (null ps) (reverse acc) (xa-cs-x64-tys (cdr ps) (cons (cdr (car ps)) acc))))
+
+;; End of the outgoing stack image described by parameter classes `pcls`.
+(def- xa-cs-x64-stack-end (pcls mx)
+  (if (null pcls) mx
+    (let* ((c (car pcls))
+           (end (cond
+                  ((eq (car c) 'cs-stk) (fx+ (nth 2 c) (xa-ffi-cs-align-pub (nth 1 c) 8)))
+                  ((or (eq (car c) 'stk) (eq (car c) 'cs-ind-stk))
+                   (fx+ (nth 1 c) 8))
+                  ((eq (car c) 'cs-win-stk) (fx+ (nth 2 c) 8))
+                  (t mx))))
+      (xa-cs-x64-stack-end (cdr pcls) (if (fx> end mx) end mx)))))
+
+;; Assign a 16-byte-aligned frame copy to each indirect Win64 struct; returns `(cons offsets next)`.
+(def- xa-cs-x64-copy-plan (tys pcls cur acc)
+  (if (null pcls) (cons (reverse acc) cur)
+    (let ((c (car pcls)))
+      (if (or (eq (car c) 'cs-ind-reg) (eq (car c) 'cs-ind-stk))
+        (xa-cs-x64-copy-plan (cdr tys) (cdr pcls)
+          (fx+ cur (xa-ffi-cs-align-pub (nth 3 (car tys)) 16)) (cons cur acc))
+        (xa-cs-x64-copy-plan (cdr tys) (cdr pcls) cur (cons -1 acc))))))
+
+;; Save raw operands `ops` at `[rsp + off]`, using only the reserved r11 and xmm15 scratch registers.
+(def- xa-cs-x64-spill (ops toks off loc-map vmap fr data-map st)
+  (if (null ops) st
+    (let* ((ty (car toks)) (fp (or (equal ty "f64") (equal ty "f32")))
+           (st1 (if fp
+                  (->> st (xa-be-x64-load-op-xmm-typed (car ops) ty 15 loc-map vmap fr data-map)
+                    (xa-be-x64-emit (list 96 4 off 15)))
+                  (->> st (xa-be-x64-load-op-gpr (car ops) 11 loc-map vmap fr nil data-map)
+                    (xa-be-x64-emit (list 3 4 off 11))))))
+      (xa-cs-x64-spill (cdr ops) (cdr toks) (fx+ off 8) loc-map vmap fr data-map st1))))
+
+;; Largest naturally aligned copy chunk at byte offset `i` with `n` bytes remaining.
+(def- xa-cs-x64-chunk (i n)
+  (cond ((and (fx>= n 8) (fx= (fxand i 7) 0)) 8)
+        ((and (fx>= n 4) (fx= (fxand i 3) 0)) 4)
+        ((and (fx>= n 2) (fx= (fxand i 1) 0)) 2)
+        (t 1)))
+
+;; Load opcode for a zero-extending chunk of `n` bytes.
+(def- xa-cs-x64-ld-op (n) (case n (8 2) (4 135) (2 245) (else 38)))
+;; Store opcode for a chunk of `n` bytes.
+(def- xa-cs-x64-st-op (n) (case n (8 3) (4 136) (2 144) (else 39)))
+
+;; Copy exactly `n` bytes between memory bases. The exact width matters at a page end, where a
+;; rounded eightbyte load from the caller's buffer could fault even though the struct is valid.
+(def- xa-cs-x64-copy (db doff sb soff i n st)
+  (if (fx>= i n) st
+    (let ((k (xa-cs-x64-chunk i (fx- n i))))
+      (xa-cs-x64-copy db doff sb soff (fx+ i k) n
+        (->> st (xa-be-x64-emit (list (xa-cs-x64-ld-op k) 11 sb (fx+ soff i)))
+          (xa-be-x64-emit (list (xa-cs-x64-st-op k) db (fx+ doff i) 11)))))))
+
+;; Add the remaining bytes of a partial eightbyte into `dst`, starting at relative offset `i`.
+(def- xa-cs-x64-load-part (dst sb soff i n st)
+  (if (fx>= i n) st
+    (let ((k (xa-cs-x64-chunk i (fx- n i))))
+      (xa-cs-x64-load-part dst sb soff (fx+ i k) n
+        (->> st (xa-be-x64-emit (list (xa-cs-x64-ld-op k) 0 sb (fx+ soff i)))
+          (xa-be-x64-emit (list 34 0 (fx* i 8))) (xa-be-x64-emit (list 25 dst 0)))))))
+
+;; Load `n` struct bytes (at most eight) into `dst`, with every bit above the struct cleared.
+(def- xa-cs-x64-load-word (dst sb soff n st)
+  (let ((k (xa-cs-x64-chunk 0 n)))
+    (xa-cs-x64-load-part dst sb soff k n
+      (xa-be-x64-emit (list (xa-cs-x64-ld-op k) dst sb soff) st))))
+
+;; Build indirect Win64 struct copies from the saved source pointers.
+(def- xa-cs-x64-copies (tys pcls coffs op-off st)
+  (if (null pcls) st
+    (let ((co (car coffs)))
+      (xa-cs-x64-copies (cdr tys) (cdr pcls) (cdr coffs) (fx+ op-off 8)
+        (if (fx< co 0) st
+          (->> st (xa-be-x64-emit (list 2 10 4 op-off))
+            (xa-cs-x64-copy 4 co 10 0 0 (nth 3 (car tys)))))))))
+
+;; Store one saved scalar or struct argument into the outgoing stack image when its class needs it.
+(def- xa-cs-x64-stack-one (ty c co op-off st)
+  (cond
+    ((eq (car c) 'cs-stk)
+     (->> st (xa-be-x64-emit (list 2 10 4 op-off))
+       (xa-cs-x64-copy 4 (nth 2 c) 10 0 0 (nth 1 c))))
+    ((eq (car c) 'cs-win-stk)
+     (->> st (xa-be-x64-emit (list 2 10 4 op-off))
+       (xa-cs-x64-load-word 11 10 0 (nth 1 c)) (xa-be-x64-emit (list 3 4 (nth 2 c) 11))))
+    ((eq (car c) 'cs-ind-stk)
+     (->> st (xa-be-x64-emit (list 14 11 4 co)) (xa-be-x64-emit (list 3 4 (nth 1 c) 11))))
+    ((eq (car c) 'stk)
+     (->> st (xa-be-x64-emit (list 2 11 4 op-off)) (xa-be-x64-emit (list 3 4 (nth 1 c) 11))))
+    (t st)))
+
+;; Build the complete outgoing stack image before any argument register is loaded.
+(def- xa-cs-x64-stack (tys pcls coffs op-off st)
+  (if (null pcls) st
+    (xa-cs-x64-stack (cdr tys) (cdr pcls) (cdr coffs) (fx+ op-off 8)
+      (xa-cs-x64-stack-one (car tys) (car pcls) (car coffs) op-off st))))
+
+;; Hardware register for GPR argument slot `slot` under SysV or Win64.
+(def- xa-cs-x64-gpr (slot win-p) (if win-p (nth slot '(1 2 8 9)) (nth slot '(7 6 2 1 8 9))))
+
+;; Load register eightbytes `locs` of one struct whose source pointer is in r10.
+(def- xa-cs-x64-regs-eb (locs sz j win-p st)
+  (if (null locs) st
+    (let* ((l (car locs)) (off (fx* j 8)) (n (if (fx> (fx- sz off) 8) 8 (fx- sz off)))
+           (st1 (if (eq (car l) 'xmm)
+                  (->> st (xa-cs-x64-load-word 11 10 off n)
+                    (xa-be-x64-emit (list 79 (cdr l) 11)))
+                  (xa-cs-x64-load-word (xa-cs-x64-gpr (cdr l) win-p) 10 off n st))))
+      (xa-cs-x64-regs-eb (cdr locs) sz (fx+ j 1) win-p st1))))
+
+;; Load one register-classified parameter from its saved operand.
+(def- xa-cs-x64-reg-one (ty c co op-off win-p st)
+  (cond
+    ((eq (car c) 'gpr) (xa-be-x64-emit (list 2 (xa-cs-x64-gpr (nth 1 c) win-p) 4 op-off) st))
+    ((eq (car c) 'xmm)
+     (xa-be-x64-emit (list (if (equal ty "f32") 114 95) (nth 1 c) 4 op-off) st))
+    ((eq (car c) 'cs-ind-reg)
+     (xa-be-x64-emit (list 14 (xa-cs-x64-gpr (nth 1 c) win-p) 4 co) st))
+    ((eq (car c) 'cs-regs)
+     (->> st (xa-be-x64-emit (list 2 10 4 op-off))
+       (xa-cs-x64-regs-eb (nth 2 c) (nth 1 c) 0 win-p)))
+    (t st)))
+
+;; Load every argument register from the saved operands and frame copies.
+(def- xa-cs-x64-regs (tys pcls coffs op-off win-p st)
+  (if (null pcls) st
+    (xa-cs-x64-regs (cdr tys) (cdr pcls) (cdr coffs) (fx+ op-off 8) win-p
+      (xa-cs-x64-reg-one (car tys) (car pcls) (car coffs) op-off win-p st))))
+
+;; Capture register result eightbytes into the frame before gs restoration can touch call registers.
+(def- xa-cs-x64-capture-eb (ebs off j gi xi st)
+  (cond
+    ((null ebs) st)
+    ((eq (car ebs) 'sse)
+     (xa-cs-x64-capture-eb (cdr ebs) off (fx+ j 1) gi (fx+ xi 1)
+       (xa-be-x64-emit (list 96 4 (fx+ off (fx* j 8)) xi) st)))
+    (t
+     (xa-cs-x64-capture-eb (cdr ebs) off (fx+ j 1) (fx+ gi 1) xi
+       (xa-be-x64-emit (list 3 4 (fx+ off (fx* j 8)) (if (fx= gi 0) 0 2)) st)))))
+
+;; Capture a register struct or scalar result at `[rsp + off]`; sret and void need no capture.
+(def- xa-cs-x64-capture (rcls rtok off st)
+  (cond
+    ((and (pairp rcls) (eq (car rcls) 'regs)) (xa-cs-x64-capture-eb (nth 1 rcls) off 0 0 0 st))
+    ((eq rcls 'scalar)
+     (cond
+       ((equal rtok "void") st)
+       ((or (equal rtok "f64") (equal rtok "f32")) (xa-be-x64-emit (list 96 4 off 0) st))
+       (t (xa-be-x64-emit (list 3 4 off 0) st))))
+    (t st)))
+
+;; Write a captured register struct to the caller's buffer, or restore a scalar to rax or xmm0.
+(def- xa-cs-x64-finish (rcls rtok op-off off st)
+  (cond
+    ((and (pairp rcls) (eq (car rcls) 'regs))
+     (->> st (xa-be-x64-emit (list 2 10 4 op-off))
+       (xa-cs-x64-copy 10 0 4 off 0 (nth 2 rcls))))
+    ((eq rcls 'scalar)
+     (cond
+       ((equal rtok "void") st)
+       ((equal rtok "f32") (xa-be-x64-emit (list 114 0 4 off) st))
+       ((equal rtok "f64") (xa-be-x64-emit (list 95 0 4 off) st))
+       (t (xa-be-x64-emit (list 2 0 4 off) st))))
+    (t st)))
+
+;; Chain the FP-segment node and flush the heap registers, exactly as a scalar foreign call does.
+(def- xa-cs-x64-fp-enter (fp-off st)
+  (->> st
+    (xa-be-x64-emit (list 70 11 70056)) (xa-be-x64-emit (list 3 4 fp-off 11))
+    (xa-be-x64-emit (list 3 4 (fx+ fp-off 8) 5)) (xa-be-x64-emit (list 14 11 4 fp-off))
+    (xa-be-x64-emit (list 71 70056 11)) (xa-be-x64-emit (list 71 70016 12))
+    (xa-be-x64-emit (list 71 70024 13))))
+
+;; Reload the heap registers and pop the FP-segment node after the foreign call.
+(def- xa-cs-x64-fp-leave (fp-off st)
+  (->> st
+    (xa-be-x64-emit (list 70 12 70016)) (xa-be-x64-emit (list 70 13 70024))
+    (xa-be-x64-emit (list 2 11 4 fp-off)) (xa-be-x64-emit (list 71 70056 11))))
+
+;; Lower a struct `call.ext` or `call.ext.ind` with the target's exact C classification.
+;; SysV covers eightbyte registers, atomic stack spill, stack structs and rdi sret. Win64
+;; covers positional registers, shadow space, hidden-copy pointers and rcx sret.
+(def xa-be-x64-emit-call-cs (dsts args sig loc-map vmap fr data-map td ind-p st)
+  (let* ((dec (xa-ffi-call-ind-decode-sig sig))
+         (_ok (if (and (not (null dec)) (xa-ffi-dec-cs-p dec)) t
+                (error (cat "x64: invalid c-struct call signature " (str sig)))))
+         (win-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
+         (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td)))
+         (ps (xa-ffi-call-token-ps (car dec) 8 nil)) (tys (xa-cs-x64-tys ps nil))
+         (rty (xa-ffi-call-token-ast (cdr dec) 8))
+         (plan (if win-p (xa-cs-x64-win-plan tys rty) (xa-ffi-classify-sysv-cstruct ps rty)))
+         (rcls (car plan)) (pcls (cdr plan))
+         (cs-ret (xa-ffi-c-struct-ty-p rty))
+         (cargs (if ind-p (cdr (cdr (cdr args))) (cdr (cdr args))))
+         (toks (if cs-ret (cons (cdr dec) (car dec)) (car dec)))
+         (cmod (nth 2 st)) (lib-p (and (not (null cmod)) (xa-cmod-lib-mode-p cmod)))
+         (out-obj-p (and (not (null cmod)) (xa-cmod-out-obj-p cmod)))
+         (swap-gs-p (and (or lib-p out-obj-p) (not tc-r15-p)))
+         (zero-skip-p (and swap-gs-p (not lib-p)))
+         (fp-off (xa-cs-x64-stack-end pcls (if win-p 32 0)))
+         (fn-off (fx+ fp-off (if swap-gs-p 32 16)))
+         (op-off (fx+ fn-off (if ind-p 8 0)))
+         (ret-off (fx+ op-off (fx* 8 (xa-list-len cargs))))
+         (cplan (xa-cs-x64-copy-plan tys pcls (xa-ffi-cs-align-pub (fx+ ret-off 16) 16) nil))
+         (tot (xa-ffi-cs-align-pub (cdr cplan) 16))
+         (p-off (fx+ op-off (if cs-ret 8 0)))
+         (st1 (xa-be-x64-emit (list 12 4 tot) st))
+         (st2 (if ind-p
+                (->> st1 (xa-be-x64-load-op-gpr (nth 2 args) 11 loc-map vmap fr nil data-map)
+                  (xa-be-x64-emit (list 3 4 fn-off 11))) st1))
+         (st3 (->> st2
+                (xa-cs-x64-spill cargs toks op-off loc-map vmap fr data-map)
+                (xa-cs-x64-copies tys pcls (car cplan) p-off)
+                (xa-cs-x64-stack tys pcls (car cplan) p-off)
+                (xa-cs-x64-regs tys pcls (car cplan) p-off win-p)))
+         (st4 (if (and (pairp rcls) (eq (car rcls) 'sret))
+                (xa-be-x64-emit (list 2 (if win-p 1 7) 4 op-off) st3) st3))
+         (c-name (if ind-p "call.ext.ind" (xa-air-v-callee-name args))))
+    (if swap-gs-p
+      (let* ((lpre-r (xa-be-x64-new-lbl ".Lext_prctl_pre_" st4)) (lpre (car lpre-r))
+             (lcall-r (xa-be-x64-new-lbl ".Lext_call_" (cdr lpre-r))) (lcall (car lcall-r))
+             (lpost-r (xa-be-x64-new-lbl ".Lext_prctl_post_" (cdr lcall-r))) (lpost (car lpost-r))
+             (ldone-r (xa-be-x64-new-lbl ".Lext_done_" (cdr lpost-r))) (ldone (car ldone-r))
+             (st5 (->> (cdr ldone-r) (xa-cs-x64-fp-enter fp-off)
+                    (xa-be-x64-emit-ext-gs-pre fp-off zero-skip-p lpre lcall)
+                    (xa-be-x64-emit-ext-call-site ind-p c-name fn-off)
+                    (xa-cs-x64-capture rcls (cdr dec) ret-off)
+                    (xa-be-x64-emit-ext-gs-post fp-off zero-skip-p lpost ldone)
+                    (xa-cs-x64-fp-leave fp-off)
+                    (xa-cs-x64-finish rcls (cdr dec) op-off ret-off)
+                    (xa-be-x64-emit (list 11 4 tot)))))
+        (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr (xa-be-x64-emit-ext-root-reload fr st5)))
+      (let ((st5 (->> st4 (xa-cs-x64-fp-enter fp-off)
+                   (xa-be-x64-emit-ext-call-site ind-p c-name fn-off)
+                   (xa-cs-x64-capture rcls (cdr dec) ret-off)
+                   (xa-cs-x64-fp-leave fp-off)
+                   (xa-cs-x64-finish rcls (cdr dec) op-off ret-off)
+                   (xa-be-x64-emit (list 11 4 tot)))))
+        (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr (xa-be-x64-emit-ext-root-reload fr st5))))))
