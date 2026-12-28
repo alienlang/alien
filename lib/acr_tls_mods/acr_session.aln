@@ -302,8 +302,9 @@
         ((not (__acr_rt_pid_alive gate)) (make-sessionclosed 'closed))
         (t (session-join-peer peer gate)))))
 
-  ;; The private consumer inbox holds only credited data, EOF, producer abort, and local batch count.
+  ;; The private consumer inbox holds the start notice, credited data, EOF, producer abort, and local batch count.
   (data (BoundedFrame a)
+    (BoundedStart)
     (BoundedItem (value a))
     (BoundedEnd)
     (BoundedAbort (reason sym))
@@ -320,6 +321,7 @@
 
   ;; Messages delivered to the per-channel credit and atomic handoff coordinator.
   (data (ChanCtrlMsg a)
+    (ChanReady (from (pid sym)))
     (ChanSendReq (reply (pid ChanReply)) (value a))
     (ChanCloseReq (reply (pid ChanReply)))
     (ChanCredit (from (pid sym)) (count i64))
@@ -437,11 +439,23 @@
   (def- credit-batch ((capacity i64)) -> i64
     (fx+ (fx/ capacity 2) (fxand capacity 1)))
 
+  ;; Wait for the coordinator's start notice so the coordinator installs its monitor before user code can crash.
+  ;; The consumer never monitors the coordinator: ACR has no local demonitor, so that monitor would leak a
+  ;; (down <coordinator> ...) notice into user mail forever. A tiny liveness poll exits instead if the coordinator
+  ;; dies meanwhile, leaving zero persistent monitor and zero leaked DOWN messages in the consumer mail.
+  (def- (wait-bounded-start m) ((coord (pid m))) -> bool !actors
+    (recv-match
+      ((BoundedStart) t)
+      ((:after 5) (if (__acr_rt_pid_alive coord) (wait-bounded-start coord) nil))))
+
   ;; Start a credit coordinator that spawns and monitors the private consumer itself and then reports ready, so
   ;; neither actor can be orphaned: a producer that dies at any point leaves the coordinator to abort the consumer,
-  ;; and a failed consumer spawn ends the coordinator, which this call raises as an error. Consumer credit returns
-  ;; are batched at ceil(capacity/2) so at most 2 credit messages can be in flight, preserving mailbox headroom
-  ;; for DOWN even when capacity == ALIEN_ACR_MAX_MBOX.
+  ;; and a failed consumer spawn or an early consumer exit ends the coordinator, which this call raises as an
+  ;; error. The coordinator sends BoundedStart and waits for ChanReady before reporting ready, so the monitor is
+  ;; always installed before user code runs: an early consumer crash reports its own reason, never noproc. Opening
+  ;; a channel costs one start handshake roundtrip on top of the spawns. Consumer credit returns are batched at
+  ;; ceil(capacity/2) so at most 2 credit messages can be in flight, preserving mailbox headroom for DOWN even
+  ;; when capacity == ALIEN_ACR_MAX_MBOX.
   (def (bounded-chan-new a ignored !e)
     ((capacity i64) (consume (fn ((BoundedReceiver a)) ignored !e))) -> (BoundedChan a) (!actors !e)
     (if (fx<= capacity 0)
@@ -454,17 +468,32 @@
                        (let* (((me (pid (ChanCtrlMsg a))) (self))
                               (raw-worker (spawn (lambda ()
                                                    (let (((reader (pid (BoundedFrame a))) (self)))
-                                                     (consume (make-boundedreceiver reader me batch))))
+                                                     (if (wait-bounded-start me)
+                                                       (progn (send me (ChanReady (self)))
+                                                              (consume (make-boundedreceiver reader me batch)))
+                                                       nil)))
                                                  nil))
                               ((worker (pid (BoundedFrame a))) raw-worker))
                          (monitor worker)
-                         (send owner (ChanAck (self) t))
-                         (chan-ctrl-loop owner worker capacity (NoPendingSend) nil)))
+                         (send worker (BoundedStart))
+                         (if (recv-match
+                               ((ChanReady from) :when (equal from worker) t)
+                               ((list 'down from reason) :when (equal from worker)
+                                (send owner (ChanAck (self) (make-sessionclosed reason)))
+                                nil))
+                           (progn
+                             (send owner (ChanAck (self) t))
+                             (chan-ctrl-loop owner worker capacity (NoPendingSend) nil))
+                           nil)))
                      nil)))
         (monitor ctrl)
         (recv-match
-          ((ChanAck from _) :when (equal from ctrl)
-           (make-boundedchan owner ctrl capacity))
+          ((ChanAck from result) :when (equal from ctrl)
+           (if (sessionclosed-p result)
+             (progn
+               (await-down ctrl)
+               (error (cat "bounded-chan-new: consumer exited before start: " (str (sessionclosed-reason result)))))
+             (make-boundedchan owner ctrl capacity)))
           ((list 'down from reason) :when (equal from ctrl)
            (error (cat "bounded-chan-new: coordinator exited before start: " (str reason))))))))
 
