@@ -31,6 +31,7 @@
   (import result :as res)
   (import jtools.jsonpath :as jp)
   (import jtools.jsonpatch :as jpt)
+  (import jtools.jsonpath_lex :as lex)
   (import jsonschema_compile :as sc)
   (import jsonschema_dfa :as pd)
   (import jsonschema_fast :as jsf)
@@ -109,9 +110,9 @@
   ;; Fast validation context: the fast node table, root specialized FPlan, node-indexed FPlans, prop-ids, caps, and bounded flag.
   (struct FCx (nodes (vec sc/FNode)) (plan sc/FPlan) (plans (vec (? sc/FPlan))) (pids (vec (? i64-vec))) (max-depth i64) (max-steps i64) (bv-ok bool))
 
-  ;; Validation context: node table, prop-ids, format flag, caps, dynamic anchors, empty Ann, and optional fast context.
+  ;; Validation context: tables, caps, dynamic anchors, empty annotation/frame and optional fast context.
   (struct VCx (nodes (vec sc/Node)) (pids (vec (? i64-vec))) (fmt bool) (max-depth i64) (max-steps i64) (max-errors i64)
-    (dyn (map str i64)) (has-dyn bool) (empty Ann) (fx (? FCx)))
+    (dyn (map str i64)) (has-dyn bool) (empty Ann) (return-fr Fr) (fx (? FCx)))
 
   ;; Result of one keyword or subschema: verdict (1 valid, 0 invalid, -1 stopped), steps left, annotations, errors.
   (type VRes (values i64 i64 Ann Errs))
@@ -234,7 +235,7 @@
 
   ;; Encodes a return step (v: -1 abort, 0 invalid, 1 valid) for vrun.
   (def- vr ((cx VCx) (v i64) (steps i64) (ann Ann) (es Errs) (ks (list VK))) -> VStep
-    (values (cond ((fx< v 0) -3) ((fx= v 0) -1) (t -2)) (jp/JNull) (make-fr nil nil nil nil) 0 steps ann es ks))
+    (values (cond ((fx< v 0) -3) ((fx= v 0) -1) (t -2)) (jp/JNull) (vcx-return-fr cx) 0 steps ann es ks))
 
   ;; Encodes a node-entry step for vrun.
   (def- vn ((cx VCx) (id i64) (inst jp/JVal) (fr Fr) (depth i64) (want bool) (steps i64) (es Errs) (ks (list VK))) -> VStep
@@ -347,11 +348,13 @@
                        (make-fr (fr-ip fr) (fr-refs fr) (cons (sc/node-base nd) (fr-scope fr)) (fr-coll fr))
                        fr))
                 (post (sc/node-post nd))
-                (w (or want (fx> (len post) 0)))
+                (any (sc/node-any nd))
                 (tcks (type-checks nd inst))
-                (m1 (if (fx> (len post) 0) (list post) nil))
-                (more (if (and (not (null tcks)) (fx> (len tcks) 0)) (cons tcks m1) m1)))
-           (vlist cx id nd (sc/node-any nd) 0 inst fr1 depth w (fx- steps 1) es (vcx-empty cx) 1 more ks))))))
+                (has-post (fx> (len post) 0))
+                (m1 (if has-post (list post) nil))
+                (first (if (and (fx= (len any) 0) (not (null tcks))) tcks any))
+                (more (if (and (fx> (len any) 0) (not (null tcks)) (fx> (len tcks) 0)) (cons tcks m1) m1)))
+           (vlist cx id nd first 0 inst fr1 depth (or want has-post) (fx- steps 1) es (vcx-empty cx) 1 more ks))))))
 
   ;; Self-tail-recursive full-validator trampoline executing VStep transitions in O(1) Wasm32 stack.
   (def- vrun ((cx VCx) (tag i64) (inst jp/JVal) (fr Fr) (depth i64) (steps i64) (ann Ann) (es Errs) (ks (list VK))) -> VRes
@@ -1346,7 +1349,8 @@
   (def- fd-plan-num-f64 ((cx FCx) (p sc/FPlan) (x f64) (depth i64) (steps i64) (s1 i64)) -> i64
     (let ((mask (sc/fplan-mask p)) (flags (sc/fplan-a p)) (fv (sc/fplan-fvec p)))
       (cond
-        ((and (not (fx= mask 0)) (fx= (fxand mask 8) 0) (or (fx= (fxand mask 4) 0) (not (jpt/json-integral? (jp/JFloat x))))) (pk s1 1))
+        ((and (not (fx= mask 0)) (fx= (fxand mask 8) 0)
+              (or (fx= (fxand mask 4) 0) (not (and (lex/f64-finite? x) (lex/f64-integral? x))))) (pk s1 1))
         ((and (not (fx= (fxand flags 1) 0))
               (let ((lo (f64-vec-ref fv 0))) (not (if (not (fx= (fxand flags 2) 0)) (f64> x lo) (or (f64> x lo) (f64= x lo))))))
          (pk s1 1))
@@ -1707,7 +1711,8 @@
            (ps (if fast (sc/index-fplans pl (len nodes)) (vec)))
            (fx (make-fcx fn pl ps pids md ms bv))
            (vcx (make-vcx nodes pids (jsopts-format-assert o) md ms (sc/clamp (jsopts-max-errors o) 1000000)
-                          (sc/cschema-dyn c) (sc/cschema-has-dyn c) (make-ann (map) nil 0 (map) nil) (if fast fx nil))))
+                          (sc/cschema-dyn c) (sc/cschema-has-dyn c) (make-ann (map) nil 0 (map) nil)
+                          (make-fr nil nil nil nil) (if fast fx nil))))
       (make-jsschema c o fast vcx fx)))
 
   ;; Runs the root node directly without allocating a closure: (values verdict errors-in-order).
