@@ -159,9 +159,9 @@
           (tally-checked syms (fx+ p 1) end alpha (i32-vec-set freq sym (fx+ (i32-vec-ref freq sym) 1)))))))
 
   ;; Chooses 2..6 tables and performs four rounds of group-local Huffman refinement.
-  ;; Guards invalid n, alpha (must fit 2..258 for Bzip2 and 10-bit heap node ids), short syms, and OOB symbols.
+  ;; Checks n against the sentinel-prefixed vector before n + 1 can wrap, plus alphabet and symbol bounds.
   (def fit ((syms &i32-vec) (n i64) (alpha i64)) -> Model
-    (let* ((bad (or (fx< n 0) (fx< alpha 2) (fx> alpha 258) (fx> (fx+ n 1) (i32-vec-len syms))))
+    (let* ((bad (or (fx< n 0) (fx< alpha 2) (fx> alpha 258) (fx>= n (i32-vec-len syms))))
            ((freq !i32-vec)
             (if bad (i32-vec-make 1 -1) (tally-checked syms 1 (fx+ n 1) alpha (i32-vec-make (fx+ alpha 1) 0)))))
       (if (fx< (i32-vec-ref freq (fx- (i32-vec-len freq) 1)) 0)
