@@ -913,6 +913,27 @@
     (fx+ (chk! (fx= good 12) "a refused destroy keeps the pool intact and usable")
          (chk! (fx< grown (fx* 1024 (MIB))) "the retried destroy frees the kept buffers"))))
 
+
+;; A PROT_NONE mapping at the fixed registry address (like ASan's shadow gap) must not crash registry-wait.
+;; The child maps 128 KiB PROT_NONE at REG before any session, then allocates and frees a 1 MiB tensor and exits 0.
+(def- check-prot-none-reg () -> i64 (!io !ffi)
+  (let ((pid (c-fork)))
+    (if (fx= pid 0)
+      (progn
+        (let ((p (c-mmap (REG) 131072 0 50 -1 0)))
+          (if (= p (REG))
+            (let* ((st (rt/rt-state-new 1))
+                   (x (cdr (rt/rt-tensor-alloc! st (rt/DT-U8) (list (MIB)) nil))))
+              (rt/rt-tensor-free! st (rt/tensorslot-handle x))
+              (rt/rt-state-destroy! st)
+              (c-exit-now 0))
+            (c-exit-now 2))))
+      (let* ((st-buf (c-calloc 1 8))
+             (_w (c-waitpid pid st-buf 0))
+             (status (ffi-read-i32 st-buf 0)))
+        (c-free st-buf)
+        (chk! (fx= status 0) (cat "PROT_NONE at REG does not crash on 1 MiB alloc/free, wait status " (str status)))))))
+
 ;; Runs the checks that need a pool. All three sessions still keep buffers when they are destroyed.
 (def- check-pool-all ((vg bool)) -> i64 (!io !ffi !fs-ro !dyn !try !actors)
   (let* ((a (rt/rt-state-new 1)) (b (rt/rt-state-new 1)) (c (rt/rt-state-new 1))
@@ -1087,7 +1108,7 @@
          (c22 (check-dyn-emb-busy-old))
          (c23 (check-dyn-emb-busy-destroy))
          ;; 11. Buffer pool
-         (c24 (check-pool))
+         (c24 (fx+ (check-prot-none-reg) (check-pool)))
          (tot (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 (fx+ c10 (fx+ c11 (fx+ c12 (fx+ c13 (fx+ c14 (fx+ c15 (fx+ c16 (fx+ c17 (fx+ c18 (fx+ c19 (fx+ c20 (fx+ c21 (fx+ c22 (fx+ c23 c24)))))))))))))))))))))))))
     (print (cat "[PASS] test_cpu_rt_iface: " (str tot) " checks (comma-locale=" (if (equal comma-loc "") "C-only" comma-loc) ")"))
     0))
