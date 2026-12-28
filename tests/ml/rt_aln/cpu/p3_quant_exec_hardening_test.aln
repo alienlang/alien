@@ -1,0 +1,1910 @@
+;;; Quantized execution and caller hardening for the native CPU runtime. Compiled and linked by
+;;; tests/ml/run_ml_tests.aln (rt_aln). No kernel is mocked or built from C; where a C driver is present it only links
+;;; the VNNI object that Alien compiles.
+;;;
+;;; Every expected value is a literal worked out by hand or comes from a scalar model below that reads the format one
+;;; weight at a time. Comparisons are on raw bytes or raw f32 words, with no tolerance. Inputs end at an inaccessible
+;;; page, caller-owned outputs sit between canaries, and outputs that a verb allocates have their heap slack inspected.
+;;;
+;;; Pinned here:
+;;;   - Bytes of Q8_0, Q4_0, Q4_G32/64/128, MXFP4, NVFP4, INT8, INT4, E4M3FN and E5M2 blocks: zeros, outliers, exact
+;;;     half codes, subnormal scales, NaN and infinity. Formats break ties differently, and each rule has a literal.
+;;;   - Q4_K decode of a hand-packed superblock. There is no native Q4_K encoder, so no encoder bytes to pin.
+;;;   - Order of accumulation, by operands whose sum changes when two terms trade places, and equal bits on 1, 3 and
+;;;     8 threads, for M = 1/4/5/7, ragged N and K up to 16416, and on both run-time paths of the VNNI kernels.
+;;;   - Sizes 1, 3, 15, 17, 31, 33, 63, 65, 127, 129, 255 and 257 as the depth or width wherever a format allows it,
+;;;     and as both row counts of W8A8 and FP8 products. Outputs the caller owns also start at odd addresses.
+;;;   - Refusals: the exact code and its reason, all output bytes untouched, and no tensor left behind.
+;;;
+;;; Invariants of these six suites have counterparts here. All six stay, because the parts named are not covered:
+;;;   tests/ml/core/regressions/m9_q4_bitident_r14_test.aln
+;;;     FILL_U64 PTX, resumable checkpoints, bank analysis, compiler and sanitizer builds
+;;;   tests/ml/cpu/m10_infer_qgemm_r16_test.aln
+;;;     fp32 GEMV, paged attention, KV pools, trapping floating-point environment
+;;;   tests/ml/cpu/m9_quant_paged_test.aln
+;;;     daemon and sanitizer builds, paged attention, KV pools, model logits, Triton PTX
+;;;   tests/ml/ffi/host_leaves/m18_w2b_qdecode_fs_test.aln
+;;;     decode-loop planners, paths and mmap ranges, symbol audit of the old objects
+;;;   tests/ml/llm/serving/m14_qdecode_isa_subset_test.aln
+;;;     C builds for ISA subsets such as AVX2 without F16C; here, two run-time paths of one build
+;;;   tests/ml/m14_qdecode_hardening_test.aln
+;;;     GGUF mutations, decode plans, speculative decode, SIGBUS and media helpers
+;;; Handlers reachable only through a dynamic registry (QDECODE_*, CPU_MT_W8A8_GEMM and CPU_MT_FP8_GEMM) keep their own
+;;; suites, cpu/test_cpu_qdecode.aln and test_cpu_mt_accel_ml.aln. The threaded cases here split the rows of the static
+;;; verbs and kernels over the same pool.
+
+(import cpu.rt_iface :as rt)
+(import cpu.compat_tensor_quant :as tq)
+(import cpu.fast_lowbit_gemm :as flg)
+(import cpu.fp8 :as fp8)
+(import cpu.qdecode :as qd)
+(import cpu.simd_kernels :as sk)
+(import cpu.static_dispatch :as cpu)
+(import cpu.thread_pool :as tp)
+(import io.gguf :as gguf)
+(import ml.cabi_harness :as ch)
+(import p3_cpu_test_helpers :as h)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-usable "malloc_usable_size" ((p c-ptr)) -> u64)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+;; ---- Rig: guarded memory, tensors and comparisons ----
+
+;; Session, guarded slots, page size, check counter and two pools with parked workers.
+(struct Rig (st rt/RtState) (mem i64) (page i64) (hits i64) (p3 tp/CpuPool) (p8 tp/CpuPool))
+
+;; Bytes of one slot between its guard pages, slots in the map, and canary bytes on each side of an output.
+(def- SLOT () -> i64 4194304)
+(def- SLOTS () -> i64 16)
+(def- PAD () -> i64 64)
+;; Ragged sizes on both sides of every block, vector and group boundary.
+(def- TAILS () -> (list i64) '(1 3 15 17 31 33 63 65 127 129 255 257))
+
+;; Counts n comparisons that held.
+(def- tick! ((g Rig) (n i64)) -> i64 !ffi
+  (progn (ffi-write-i64 (rig-hits g) 0 (fx+ (ffi-read-i64-fx (rig-hits g) 0) n)) 0))
+
+;; One check. The message is built only on failure, so hot loops stay cheap.
+(defmacro must (g ok &rest msg)
+  `(if ,ok (tick! ,g 1) (error (cat "FAIL: " ,@msg))))
+
+;; Defines a loop over i in [i, n) that runs body for its effect.
+(defmacro def-loop (name params body)
+  (let ((names (lambda (self ps) (if (null ps) nil (cons (car (car ps)) (self self (cdr ps)))))))
+    `(def- ,name (,@params (i i64) (n i64)) -> i64 !ffi
+       (if (fx>= i n) 0 (progn ,body (,name ,@(names names params) (fx+ i 1) n))))))
+
+;; Defines a sweep that runs body with elem bound to each integer of a list.
+(defmacro def-sweep (name params elem body)
+  (let ((names (lambda (self ps) (if (null ps) nil (cons (car (car ps)) (self self (cdr ps)))))))
+    `(def- ,name (,@params (xs (list i64))) -> i64 (!actors !ffi !try)
+       (if (null xs) 0 (let ((,elem (car xs))) ,body (,name ,@(names names params) (cdr xs)))))))
+
+;; Closes the guard page before each slot, and the one after the last.
+(def-loop close-guards! ((base i64) (page i64))
+  (if (fx= (c-mprotect (fx+ base (fx* i (fx+ (SLOT) page))) page 0) 0) 0 (error "FAIL: mprotect")))
+
+;; Maps the slots and starts the pools.
+(def- rig-new () -> Rig (!actors !ffi !try)
+  (let* ((page (c-sysconf 30)) (base (c-mmap 0 (fx+ page (fx* (SLOTS) (fx+ (SLOT) page))) 3 34 -1 0))
+         (hits (c-malloc 8)))
+    (if (or (fx<= page 0) (u64= base 18446744073709551615)) (error "FAIL: mmap") 0)
+    (close-guards! base page 0 (fx+ (SLOTS) 1))
+    (ffi-write-i64 hits 0 0)
+    (make-rig (rt/rt-state-new 1) base page hits (tp/cpu-pool-create 3) (tp/cpu-pool-create 8))))
+
+;; Address just past slot k, where the guard page starts.
+(def- slot-end ((g Rig) (k i64)) -> i64
+  (fx+ (rig-mem g) (fx* (fx+ k 1) (fx+ (SLOT) (rig-page g)))))
+
+;; An n-byte input that ends at the guard page. The bytes before it are all ones, a NaN for any float that reads them.
+(def- in-buf ((g Rig) (k i64) (n i64)) -> i64 !ffi
+  (let ((p (fx- (slot-end g k) n)))
+    (rt/rt-memset (fx- p (PAD)) 255 (PAD))
+    p))
+
+;; An n-byte output between canaries, moved down by shift bytes to test unaligned addresses.
+(def- out-buf ((g Rig) (k i64) (n i64) (shift i64)) -> i64 !ffi
+  (let ((p (fx- (slot-end g k) (fx+ n (fx+ (PAD) shift)))))
+    (rt/rt-memset (fx- p (PAD)) 165 (fx+ n (fx* 2 (PAD))))
+    p))
+
+;; Requires that bytes [i, n) at p all hold v.
+(def- all-bytes ((g Rig) (label str) (p i64) (v i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (must g (fx= (ffi-read-u8 p i) v) label ": byte " (str i) " is " (str (ffi-read-u8 p i)) ", want " (str v))
+      (all-bytes g label p v (fx+ i 1) n))))
+
+;; Requires both canaries of an n-byte output.
+(def- edges ((g Rig) (label str) (p i64) (n i64)) -> i64 !ffi
+  (progn
+    (all-bytes g (cat label " before output") (fx- p (PAD)) 165 0 (PAD))
+    (all-bytes g (cat label " after output") (fx+ p n) 165 0 (PAD))))
+
+;; Requires that a refused call left the output and its canaries alone.
+(def- untouched ((g Rig) (label str) (p i64) (n i64)) -> i64 !ffi
+  (all-bytes g (cat label " wrote to a refused output") (fx- p (PAD)) 165 0 (fx+ n (fx* 2 (PAD)))))
+
+;; Requires a list of byte values at p.
+(def- bytes-are ((g Rig) (label str) (p i64) (i i64) (want (list i64))) -> i64 !ffi
+  (if (null want)
+    0
+    (progn
+      (must g (fx= (ffi-read-u8 p i) (car want)) label ": byte " (str i) " is " (str (ffi-read-u8 p i)) ", want "
+            (str (car want)))
+      (bytes-are g label p (fx+ i 1) (cdr want)))))
+
+;; Requires n equal f32 words. A NaN has to match in every bit too.
+(def-loop same-f32 ((g Rig) (label str) (want i64) (got i64))
+  (must g (fx= (ffi-read-u32 want (fx* i 4)) (ffi-read-u32 got (fx* i 4)))
+    label ": f32 " (str i) " is " (str (ffi-read-f32 got (fx* i 4))) ", want " (str (ffi-read-f32 want (fx* i 4)))))
+
+;; Requires n equal bytes.
+(def-loop same-u8 ((g Rig) (label str) (want i64) (got i64))
+  (must g (fx= (ffi-read-u8 want i) (ffi-read-u8 got i))
+    label ": byte " (str i) " is " (str (ffi-read-u8 got i)) ", want " (str (ffi-read-u8 want i))))
+
+;; Handle of a tensor over memory that this suite owns.
+(def- wrap ((st rt/RtState) (dt i64) (shape (list i64)) (p i64)) -> i64 !ffi
+  (rt/tensorslot-handle (h/ok "wrap tensor" (rt/rt-tensor-alloc-borrowed! st dt shape p))))
+;; The same for the session of the rig, by dtype.
+(def- f32s ((g Rig) (shape (list i64)) (p i64)) -> i64 !ffi (wrap (rig-st g) (rt/DT-F32) shape p))
+(def- u8s ((g Rig) (shape (list i64)) (p i64)) -> i64 !ffi (wrap (rig-st g) (rt/DT-U8) shape p))
+
+;; Releases tensors by handle.
+(def- drop! ((g Rig) (hs (list i64))) -> i64 !ffi
+  (if (null hs) 0
+    (progn (h/ok "free tensor" (rt/rt-tensor-free! (rig-st g) (car hs))) (drop! g (cdr hs)))))
+;; Tensors alive in the session, from its header.
+(def- live ((g Rig)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw (rig-st g)) 8))
+
+;; Argument tokens: integers print in decimal and strings stay as they are.
+(def- tokens ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (car xs)) (tokens (cdr xs)))))
+;; Runs a verb by its wire name through the two static dispatchers.
+(def- call ((g Rig) (verb str) (args (list any))) -> (pair sym any) (!actors !ffi !try)
+  (if (member verb (tq/compat-tq-verb-names))
+    (tq/compat-tq-call (rig-st g) verb (tokens args))
+    (cpu/cpu-dispatch-verb-on (rig-p8 g) (rig-st g) verb (tokens args))))
+
+;; True when bytes [i, n) are zero. Counted as one check, since the slack depends on the allocator.
+(def- clean? ((p i64) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 p i) 0) (clean? p (fx+ i 1) n))))
+;; Address of a tensor that a verb allocated, after checking its layout. The allocator zeroes whole chunks, so a store
+;; past the end shows up in the slack; every odd element count of a type up to four bytes wide leaves some.
+(def- data-of ((g Rig) (label str) (hd i64) (dt i64) (shape (list i64))) -> i64 !ffi
+  (let* ((x (h/slot (rig-st g) hd)) (p (rt/tensorslot-host-ptr x)) (nb (rt/tensorslot-nbytes x)))
+    (must g (fx= (rt/tensorslot-dtype x) dt) label ": dtype " (str (rt/tensorslot-dtype x)))
+    (must g (equal (rt/tensorslot-shape x) shape) label ": shape " (format-sexp (rt/tensorslot-shape x)))
+    (must g (clean? p nb (c-usable p)) label ": wrote past the end of its allocation")
+    p))
+
+;; Handle in a successful reply.
+(def- made ((g Rig) (verb str) (args (list any))) -> i64 (!actors !ffi !try) (h/ok verb (call g verb args)))
+
+;; Requires a refusal with this code and reason, and that it leaves no tensor behind.
+(def- refuse ((g Rig) (code str) (reason str) (verb str) (args (list any))) -> i64 (!actors !ffi !try)
+  (let ((before (live g)) (r (call g verb args)))
+    (h/rejects (cat verb " " (format-sexp args)) r code reason)
+    (must g (fx= (live g) before) verb " leaked a tensor on " code)))
+
+;; ---- Reference arithmetic ----
+
+;; Element access, magnitude and one rounding to f32.
+(def- rf ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+(def- wf ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+(def- fabs ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
+(def- r32 ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
+(def- i8 ((b i64)) -> i64 (if (fx< b 128) b (fx- b 256)))
+;; Exact power of two.
+(def- pow2 ((e i64)) -> f64
+  (cond
+    ((fx< e 0) (f64/ 1.0 (pow2 (fx- 0 e))))
+    ((fx= e 0) 1.0)
+    (t (f64* 2.0 (pow2 (fx- e 1))))))
+;; Quiet NaN and infinity.
+(def- NAN () -> f64 (f32-bits->f64 2143289344))
+(def- INF () -> f64 (f32-bits->f64 2139095040))
+
+;; Nearest integer, ties to even, from the distance to the floor.
+(def- rne ((v f64)) -> i64
+  (let* ((lo (f64-floor v)) (d (f64- v lo)) (i (f64->int lo)))
+    (if (or (f64> d 0.5) (and (f64= d 0.5) (fx= (fxand i 1) 1))) (fx+ i 1) i)))
+;; Nearest integer, ties away from zero.
+(def- away ((v f64)) -> i64
+  (let ((m (f64->int (f64-floor (f64+ (fabs v) 0.5))))) (if (f64< v 0.0) (fx- 0 m) m)))
+;; Bounds an integer.
+(def- clamp ((v i64) (lo i64) (hi i64)) -> i64 (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+;; Exponent of the binade that holds a, no lower than -14.
+(def- binade ((a f64) (e i64)) -> i64 (if (or (fx= e -14) (not (f64< a (pow2 e)))) e (binade a (fx- e 1))))
+;; binary16 bits of a finite value: count its units in the last place and round that count once.
+(def- half-bits ((v f64)) -> i64
+  (let ((a (fabs v)) (sign (if (u64= (u64-shr (f64->bits v) 63) 1) 32768 0)))
+    (if (not (f64< a 65520.0)) (fx+ sign 31744)
+      (let ((e (binade a 15))) (fx+ sign (fx+ (fx* (fx+ e 14) 1024) (rne (f64/ a (pow2 (fx- e 10))))))))))
+;; Value of finite binary16 bits.
+(def- half-value ((b i64)) -> f64
+  (let* ((e (fxand (fxshr b 10) 31)) (m (fxand b 1023))
+         (v (if (fx= e 0) (f64* (f64 m) (pow2 -24)) (f64* (f64 (fx+ 1024 m)) (pow2 (fx- e 25))))))
+    (if (fx>= b 32768) (f64* -1.0 v) v)))
+
+;; Value of a finite nonnegative FP8 code: E5M2 has two fraction bits and bias 15, E4M3FN has three and bias 7.
+(def- fp8-value ((e5 bool) (code i64)) -> f64
+  (let* ((w (if e5 2 3)) (unit (if e5 -16 -9)) (e (fxshr code w)) (m (fxand code (fx- (fxshl 1 w) 1))))
+    (if (fx= e 0) (f64* (f64 m) (pow2 unit)) (f64* (f64 (fx+ (fxshl 1 w) m)) (pow2 (fx+ unit (fx- e 1)))))))
+;; Nearest finite code to a, found by walking up the values from code c; the even code wins a tie.
+(def- fp8-nearest ((e5 bool) (a f64) (c i64) (top i64)) -> i64
+  (if (fx= c top) c
+    (let ((mid (f64* 0.5 (f64+ (fp8-value e5 c) (fp8-value e5 (fx+ c 1))))))
+      (if (or (f64< a mid) (and (f64= a mid) (fx= (fxand c 1) 0))) c (fp8-nearest e5 a (fx+ c 1) top)))))
+;; Reference FP8 encoder. E4M3FN saturates at code 126; E5M2 rounds to infinity from 61440.
+(def- fp8-code ((e5 bool) (v f64)) -> i64
+  (let ((sign (if (u64= (u64-shr (f64->bits v) 63) 1) 128 0)) (a (fabs v)))
+    (fx+ sign (cond ((not (f64= v v)) (if e5 126 127))
+                    ((and e5 (not (f64< a 61440.0))) 124)
+                    (t (fp8-nearest e5 a 0 (if e5 123 126)))))))
+
+;; Next state of a linear congruential generator, and 15 mixed bits of a state.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+(def- r15 ((x i64)) -> i64 (fxshr x 16))
+;; Fills f32 elements with multiples of 1/64 below 256, so products with codes add up exactly in f64. Every fifth run
+;; of 32 is zero, and every 89th element is an outlier.
+(def- fill-f32! ((p i64) (i i64) (n i64) (x i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((v (f64/ (f64 (fx- (r15 x) 16384)) 64.0)))
+      (wf p i (cond ((fx= (fxmod (fx/ i 32) 5) 2) 0.0) ((fx= (fxmod i 89) 7) (f64* v 8.0)) (t v)))
+      (fill-f32! p (fx+ i 1) n (lcg x)))))
+;; Fills bytes with base + a random value under the mask.
+(def- fill-u8! ((p i64) (i i64) (n i64) (mask i64) (base i64) (x i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-u8 p i (fx+ base (fxand (r15 x) mask))) (fill-u8! p (fx+ i 1) n mask base (lcg x)))))
+;; Stores a list of values as f32.
+(def- put-f32! ((p i64) (i i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) p (progn (wf p i (car xs)) (put-f32! p (fx+ i 1) (cdr xs)))))
+;; An input of n f32 values that starts with xs and is zero after them.
+(def- f32-in ((g Rig) (k i64) (n i64) (xs (list f64))) -> i64 !ffi
+  (let ((p (in-buf g k (fx* n 4)))) (rt/rt-memset p 0 (fx* n 4)) (put-f32! p 0 xs)))
+;; n copies of x.
+(def- reps ((x i64) (n i64)) -> (list i64) (if (fx<= n 0) nil (cons x (reps x (fx- n 1)))))
+
+;; ---- Scalar codecs ----
+
+;; Around the midpoint above every finite binary16 value: ties go to the even code, and one f32 step decides the rest.
+(def-loop half-ties ((g Rig))
+  (let* ((lo (half-value i)) (hi (if (fx= i 31743) 65536.0 (half-value (fx+ i 1))))
+         (mid (f64->f32-bits (f64* 0.5 (f64+ lo hi)))))
+    (must g (fx= (qd/f16-to-f32-bits i) (f64->f32-bits lo)) "binary16 decode of " (str i))
+    (must g (fx= (qd/f32-bits-to-f16 mid) (fx+ i (fxand i 1))) "binary16 tie above " (str i))
+    (must g (fx= (qd/f32-bits-to-f16 (fx- mid 1)) i) "binary16 below the tie above " (str i))
+    (must g (fx= (qd/f32-bits-to-f16 (fx+ mid (fx+ 1 2147483648))) (fx+ (fx+ i 1) 32768))
+          "negative binary16 past the tie above " (str i))))
+
+;; The same for FP8, whose encoder takes f64, so the neighbours of a tie are one f64 step away.
+(def-loop fp8-ties ((g Rig) (e5 bool))
+  (let* ((mid (f64* 0.5 (f64+ (fp8-value e5 i) (fp8-value e5 (fx+ i 1))))) (bits (f64->bits mid))
+         (even (fx+ i (fxand i 1))))
+    (must g (f64= (if e5 (fp8/decode-e5m2 i) (fp8/decode-e4m3 i)) (fp8-value e5 i)) "FP8 decode of " (str i))
+    (fp8-at g e5 mid even)
+    (fp8-at g e5 (f64- 0.0 mid) (fx+ even 128))
+    (fp8-at g e5 (bits->f64 (- bits 1)) i)
+    (fp8-at g e5 (bits->f64 (+ bits 1)) (fx+ i 1))))
+;; One encoding.
+(def- fp8-at ((g Rig) (e5 bool) (v f64) (want i64)) -> i64 !ffi
+  (let ((got (if e5 (fp8/encode-e5m2 v) (fp8/encode-e4m3 v))))
+    (must g (fx= got want) (if e5 "E5M2 " "E4M3 ") (str v) ": code " (str got) ", want " (str want))))
+
+;; Every tie of the scalar codecs, then the ends of both FP8 ranges.
+(def- scalar-codecs ((g Rig)) -> i64 !ffi
+  (progn
+    (half-ties g 0 31744)
+    (fp8-ties g nil 0 126)
+    (fp8-ties g t 0 123)
+    (fp8-at g nil 448.0 126) (fp8-at g nil 1.0e30 126) (fp8-at g nil (INF) 126) (fp8-at g nil (f64- 0.0 (INF)) 254)
+    (fp8-at g nil (NAN) 127) (fp8-at g nil -0.0 128) (fp8-at g nil 1.0e-300 0)
+    (fp8-at g t 57344.0 123) (fp8-at g t 61439.9 123) (fp8-at g t 61440.0 124) (fp8-at g t (f64- 0.0 (INF)) 252)
+    (fp8-at g t (NAN) 126) (fp8-at g t -0.0 128) (fp8-at g t 1.0e-300 0)))
+
+;; ---- Literal block bytes ----
+
+;; Encodes one 32-value block and requires its bytes.
+(def- ggml-bytes ((g Rig) (label str) (fmt str) (xs (list f64)) (want (list i64))) -> i64 (!actors !ffi !try)
+  (let* ((nb (length want)) (x (f32s g '(1 32) (f32-in g 0 32 xs))) (q (made g "QD_QUANTIZE" (list fmt x 1 32))))
+    (bytes-are g (cat fmt " " label) (data-of g label q (rt/DT-U8) (list 1 nb)) 0 want)
+    (drop! g (list x q))))
+
+;; Q8_0 rounds v / scale half away from zero, through a reciprocal rounded to f32.
+(def- q8-block-bytes ((g Rig)) -> i64 (!actors !ffi !try)
+  (let ((b8 (lambda ((label str) (xs (list f64)) (want (list i64))) -> i64
+              (ggml-bytes g label "ggml_q8_0" xs (append want (reps 0 (fx- 34 (length want))))))))
+    (b8 "zero block" nil nil)
+    (b8 "negative zeros" '(-0.0 -0.0) nil)
+    ;; 0.49999997 is the f32 below 1/2, which an f32 sum with 0.5 would carry up to 1.
+    (b8 "ties" '(127.0 0.5 1.5 2.5 -0.5 -1.5 -2.5 126.5 -126.5 0.49999997 -0.49999997)
+        '(0 60 127 1 2 3 255 254 253 127 129 0 0))
+    (b8 "outlier at the largest finite scale" '(1.0 8319008.0 -32752.0 32751.0) '(255 123 0 127 255 0))
+    ;; 8321039.5 / 127 rounds to 65519.99609375, the last f32 below 65520, where binary16 starts rounding to infinity.
+    (b8 "last scale that rounds down" '(8321039.5) '(255 123 127))
+    ;; Scales 2^-26, 2^-25 (a tie down to zero), 1.5 * 2^-25 and 2^-24: a zero scale still stores its codes.
+    (b8 "scale rounds to zero" (list (f64* 127.0 (pow2 -26)) (pow2 -26)) '(0 0 127 1))
+    (b8 "scale ties to zero" (list (f64* 127.0 (pow2 -25)) (f64* -64.0 (pow2 -25))) '(0 0 127 192))
+    (b8 "smallest subnormal scale" (list (f64* 190.5 (pow2 -25))) '(1 0 127))
+    (b8 "subnormal scale ties to even" (list (f64* 190.5 (pow2 -24))) '(2 0 127))
+    ;; At 2^-128 the reciprocal overflows, so the codes are zero too. One f32 step higher they are not.
+    (b8 "infinite reciprocal" (list (f64* 127.0 (pow2 -128))) nil)
+    (b8 "largest finite reciprocal" (list (f64* 127.0 (f64+ (pow2 -128) (pow2 -149)))) '(0 0 127))))
+
+;; Q4_0 divides by its signed peak over -8 and truncates v + 8.5, so ties go up. Byte i holds weights i and i + 16.
+(def- q4-block-bytes ((g Rig)) -> i64 (!actors !ffi !try)
+  (let ((b4 (lambda ((label str) (xs (list f64)) (want (list i64)) (rest i64)) -> i64
+              (ggml-bytes g label "ggml_q4_0" xs (append want (reps rest (fx- 18 (length want))))))))
+    (b4 "zero block" nil '(0 128) 136)
+    (b4 "ties" '(-8.0 0.5 -0.5 1.5 -1.5 6.5 7.5 -7.5 7.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 -0.5 1.5)
+        '(0 60 128 169 136 138 135 143 143 129 143) 136)
+    (b4 "first of two peaks is positive" '(4.0 -4.0) '(0 184 128 143) 136)
+    (b4 "first of two peaks is negative" '(-4.0 4.0) '(0 56 128 143) 136)
+    (b4 "outlier at the largest finite scale" '(-524152.0 32759.0 32760.0) '(255 123 128 136 137) 136)
+    (b4 "scale rounds to zero" (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0e-37)
+        '(0 128 136 136 136 136 136 136 136 136 136 128) 136)
+    ;; Scale 2^-128 is too small for a finite reciprocal, so all 16 code bytes are 0 on purpose, not the zero code 136.
+    ;; The C runtime stores the same bytes: rt_qd_quantize_row_ref (ext/ml/rt_qdecode.h:508) calls the leaf whose guard
+    ;; is ext/ml/kernels/rt_cuda_mods/rt_qdecode_leaves.aln:377. The stored scale is 0, so they still decode to zeros.
+    (b4 "infinite reciprocal" (list (f64- 0.0 (pow2 -125))) '(0 0) 0)))
+
+;; The binary16 scale of Q8_0 at the midpoint above every step-th code, one block each: 127 times it is exact in f32.
+(def-loop put-midpoints! ((x i64) (step i64))
+  (wf x (fx* i 32) (f64* 63.5 (f64+ (half-value (fx* i step)) (half-value (fx+ (fx* i step) 1))))))
+;; Requires that each of those scales went to the even neighbour.
+(def-loop scale-ties ((g Rig) (q i64) (step i64))
+  (let ((got (fx+ (ffi-read-u8 q (fx* i 34)) (fx* 256 (ffi-read-u8 q (fx+ (fx* i 34) 1))))) (c (fx* i step)))
+    (must g (fx= got (fx+ c (fxand c 1))) "Q8_0 scale above binary16 code " (str c) ": " (str got))))
+;; Rounds 1867 stored scales at exact ties.
+(def- scale-bytes ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((step 17) (n (fx/ 31743 step)) (x (f32-in g 0 (fx* n 32) nil)) (hx (f32s g (list n 32) x)))
+    (put-midpoints! x step 0 n)
+    (let ((q (made g "QD_QUANTIZE" (list "ggml_q8_0" hx n 32))))
+      (scale-ties g (data-of g "scales" q (rt/DT-U8) (list n 34)) step 0 n)
+      (drop! g (list hx q)))))
+
+;; Groupwise codes of QUANT_PACK_W with the scale of QUANT_PACK_S. These round half to even.
+(def- group-bytes ((g Rig) (label str) (scheme str) (group i64) (n i64) (xs (list f64)) (scale f64) (want (list i64)))
+    -> i64 (!actors !ffi !try)
+  (let* ((x (f32s g (list n) (f32-in g 0 n xs))) (args (list scheme x 1 n group)) (w (made g "QUANT_PACK_W" args))
+         (sc (made g "QUANT_PACK_S" args)))
+    (bytes-are g (cat scheme " " label) (data-of g label w (rt/DT-U8) (list 1 (length want))) 0 want)
+    (must g (f64= (rf (data-of g label sc (rt/DT-F32) (if (fx= group 0) '(1) '(1 1))) 0) scale) scheme " " label
+          " scale")
+    (drop! g (list x w sc))))
+;; Zero, tied, subnormal and outlying groups at every group width.
+(def- group-block-bytes ((g Rig)) -> i64 (!actors !ffi !try)
+  (progn
+    (group-bytes g "zero row" "q8_0" 0 3 nil 1.0 '(0 0 0))
+    (group-bytes g "ties" "q8_0" 0 9 '(127.0 0.5 1.5 2.5 -0.5 -1.5 -2.5 126.5 -126.5) 1.0
+      '(127 0 2 2 0 254 254 126 130))
+    (group-bytes g "subnormal scale" "q8_0" 0 3 (list (pow2 -149) (f64- 0.0 (pow2 -149))) (pow2 -149) '(1 255 0))
+    (group-bytes g "outlier" "q8_0" 0 3 '(3.0e38 1.0 -3.0e38) (r32 (f64/ (r32 3.0e38) 127.0)) '(127 0 129))
+    (group-bytes g "zero group" "q4_g32" 32 32 nil 1.0 (reps 136 16))
+    (group-bytes g "ties" "q4_g32" 32 32 '(7.0 0.5 1.5 2.5 -0.5 -1.5 -2.5 6.5 -6.5 -7.0) 1.0
+      (append '(143 170 104 230 18) (reps 136 11)))
+    (group-bytes g "ties" "q4_g64" 64 64 '(-7.0 0.5 1.5 2.5) 1.0 (append '(129 170) (reps 136 30)))
+    (group-bytes g "ties" "q4_g128" 128 128 '(-7.0 0.5 1.5 2.5) 1.0 (append '(129 170) (reps 136 62)))
+    (group-bytes g "outlier" "q4_g32" 32 32 '(1.0 -7.0e30 1.0e30) (r32 (f64/ (r32 7.0e30) 7.0))
+      (append '(24 137) (reps 136 14)))))
+
+;; MXFP4 and NVFP4 blocks: E2M1 codes 0, 0.5, 1, 1.5, 2, 3, 4, 6 with ties to the even code, in caller-owned outputs.
+(def- fp4-ties () -> (list f64) '(6.0 0.25 0.75 1.25 1.75 2.5 3.5 5.0 -0.25 -0.75 -1.25 -1.75 -2.5 -3.5 -5.0 -0.0))
+;; Encodes four MXFP4 rows and one NVFP4 row of six blocks.
+(def- fp4-bytes ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((codes '(7 34 68 102 168 202 236 142)) (x (f32-in g 0 128 (fp4-ties))) (q (out-buf g 1 64 0))
+         (sc (out-buf g 2 4 0)) (s2 (out-buf g 3 4 0)) (hx (f32s g '(4 32) x)) (hq (u8s g '(4 16) q))
+         (hs (u8s g '(4 1) sc)))
+    ;; Row 1 is all zero and gets the smallest scale. In row 2 an outlier flushes ordinary weights, keeping their
+    ;; signs. Row 3 peaks one f32 step above 6, so its scale rounds up to 2.
+    (put-f32! x 64 (list (f64* 6.0 (pow2 125)) 1.0 -1.0))
+    (put-f32! x 96 (list (f64+ 6.0 (pow2 -21)) 1.0))
+    (h/ok "MXFP4 encode" (call g "QUANT_MXFP4_ENCODE" (list hx hq hs 4 32)))
+    (bytes-are g "MXFP4 scales" sc 0 '(127 0 252 128))
+    (bytes-are g "MXFP4 codes" q 0
+      (append codes (append (reps 0 24) (append '(7 8) (append (reps 0 14) (cons 21 (reps 0 15)))))))
+    (edges g "MXFP4 codes" q 64)
+    (edges g "MXFP4 scales" sc 4)
+    (drop! g (list hx hq hs))
+    ;; NVFP4: 2688 makes the tensor scale 1. Then blocks of peak 6, 6 * 1.0625 and 6 * 1.1875 (ties between E4M3 codes
+    ;; 56, 57 and 58), a zero block, and one so small that its scale code is zero.
+    (let* ((x (f32-in g 0 96 '(2688.0))) (q (out-buf g 1 48 0)) (sc (out-buf g 2 6 0)) (hx (f32s g '(1 96) x))
+           (hq (u8s g '(1 48) q)) (hs (u8s g '(1 6) sc)) (h2 (f32s g '(1) s2)))
+      (put-f32! x 16 (fp4-ties))
+      (put-f32! x 32 '(6.375))
+      (put-f32! x 48 '(7.125))
+      (put-f32! x 80 '(0.001 -0.001))
+      (h/ok "NVFP4 encode" (call g "QUANT_NVFP4_ENCODE" (list hx hq hs h2 1 96)))
+      (bytes-are g "NVFP4 tensor scale" s2 0 '(0 0 128 63))
+      (bytes-are g "NVFP4 scales" sc 0 '(126 56 56 58 0 0))
+      (bytes-are g "NVFP4 codes" q 0
+        (append (cons 7 (reps 0 7))
+                (append codes (append (cons 7 (reps 0 7)) (append (cons 7 (reps 0 15)) (cons 128 (reps 0 7)))))))
+      (edges g "NVFP4 codes" q 48)
+      (edges g "NVFP4 scales" sc 6)
+      (edges g "NVFP4 tensor scale" s2 4)
+      (drop! g (list hx hq hs h2)))))
+;; n copies of an f64.
+(def- reps-f ((x f64) (n i64)) -> (list f64) (if (fx<= n 0) nil (cons x (reps-f x (fx- n 1)))))
+
+;; One packed embedding table: its codes, then its f32 params.
+(def- tbe-bytes ((g Rig) (label str) (fmt str) (rows i64) (dim i64) (xs (list f64)) (codes (list i64))
+                 (params (list f64))) -> i64 (!actors !ffi !try)
+  (let* ((w (f32s g (list rows dim) (f32-in g 0 (fx* rows dim) xs)))
+         (r (h/ok label (call g "TBE_QUANT_PACK" (list w rows dim fmt)))) (np (length params))
+         (want (put-f32! (in-buf g 1 (fx* np 4)) 0 params)))
+    (bytes-are g label (data-of g label (car r) (rt/DT-U8) (list rows (fx/ (length codes) rows))) 0 codes)
+    (same-f32 g (cat label " params") want
+      (data-of g label (cdr r) (rt/DT-F32) (if (equal fmt "fp8") (list rows) (list rows (fx/ np rows)))) 0 np)
+    (drop! g (list w (car r) (cdr r)))))
+;; Affine tables round (x - min) / scale half up; E4M3FN tables round half to even and only skip nonfinite weights.
+(def- tbe-block-bytes ((g Rig)) -> i64 (!actors !ffi !try)
+  (let ((max32 (f32-bits->f64 2139095039)))
+    (tbe-bytes g "INT8 ties" "8" 1 7 '(0.0 0.5 1.5 2.5 253.5 254.5 255.0) '(0 1 2 3 254 255 255) '(1.0 0.0))
+    (tbe-bytes g "INT4 ties" "4" 1 7 '(-2.0 -1.5 -0.5 0.5 11.5 12.5 13.0) '(16 50 254 15) '(1.0 -2.0))
+    (tbe-bytes g "constant and zero rows" "8" 2 3 '(4.25 4.25 4.25 0.0 0.0 0.0) '(0 0 0 0 0 0) '(0.0 4.25 0.0 0.0))
+    (tbe-bytes g "INT4 full range" "4" 1 3 (list (f64- 0.0 max32) 0.0 max32) '(128 15)
+      (list (f32-bits->f64 2114488456) (f64- 0.0 max32)))
+    (tbe-bytes g "INT8 subnormal scale" "8" 1 3 (list 0.0 (f64* 128.0 (pow2 -149)) (f64* 255.0 (pow2 -149)))
+      '(0 128 255) (list (pow2 -149) 0.0))
+    ;; Scale 1; 17 and 19 are midpoints between multiples of 2, and 1.0625 lies between 1 and 1.125.
+    (tbe-bytes g "E4M3 ties and nonfinite weights" "fp8" 2 7
+      (list 448.0 17.0 19.0 1.0625 (NAN) (INF) (f64- 0.0 (INF)) 0.0 -0.0 (NAN) (INF) 0.0 0.0 0.0)
+      '(126 88 90 56 127 126 254 0 128 127 126 0 0 0) '(1.0 1.0))))
+
+;; FP8 elements with a scale per row. Row 0 has nothing finite but zeros, so its scale is 1, and NaN and infinity keep
+;; their signs. Row 1 peaks at 2^-140, whose scale is the smallest f32: 1 is a code, 512 fits E5M2 and saturates E4M3FN.
+(def- fp8-row-bytes ((g Rig) (fmt str) (codes (list i64)) (back (list i64))) -> i64 (!actors !ffi !try)
+  (let* ((tiny (pow2 -149))
+         (x (f32-in g 0 12
+                    (list 0.0 -0.0 (NAN) (INF) (f64- 0.0 (INF)) 0.0 (pow2 -140) tiny (f64- 0.0 tiny) 0.0 0.0 0.0)))
+         (hx (f32s g '(2 6) x)) (e5 (equal fmt "E5M2"))
+         (sc (made g "FP8_AMAX_SCALE" (list hx (if e5 "e5m2" "e4m3") "row")))
+         (q (made g (cat "FP8_QUANTIZE_" fmt) (list hx sc "row")))
+         (d (made g (cat "FP8_DEQUANTIZE_" fmt) (list q sc "row"))))
+    (bytes-are g (cat fmt " row scales") (data-of g fmt sc (rt/DT-F32) '(2)) 0 '(0 0 128 63 1 0 0 0))
+    (bytes-are g (cat fmt " codes") (data-of g fmt q (rt/DT-U8) '(2 6)) 0 codes)
+    (words-are g (cat fmt " values") (data-of g fmt d (rt/DT-F32) '(2 6)) 0 back)
+    (drop! g (list hx sc q d))))
+;; Requires a list of raw f32 words at p.
+(def- words-are ((g Rig) (label str) (p i64) (i i64) (want (list i64))) -> i64 !ffi
+  (if (null want)
+    0
+    (progn
+      (must g (fx= (ffi-read-u32 p (fx* i 4)) (car want)) label ": word " (str i) " is "
+            (str (ffi-read-u32 p (fx* i 4))))
+      (words-are g label p (fx+ i 1) (cdr want)))))
+;; Both formats. 448 is 1138753536 and 448 * 2^-149 is word 448.
+(def- fp8-block-bytes ((g Rig)) -> i64 (!actors !ffi !try)
+  (progn
+    (fp8-row-bytes g "E4M3" '(0 128 127 126 254 0 126 56 184 0 0 0)
+      '(0 2147483648 2143289344 1138753536 3286237184 0 448 1 2147483649 0 0 0))
+    (fp8-row-bytes g "E5M2" '(0 128 126 124 252 0 96 60 188 0 0 0)
+      '(0 2147483648 2143289344 2139095040 4286578688 0 512 1 2147483649 0 0 0))))
+
+;; A Q4_K superblock in a one-tensor GGUF file, since the native decoder reads nothing else. d = 1 and dmin = 1/2;
+;; groups 4 to 7 keep the high bits of their scales and mins in the bytes of groups 0 to 3. No two code bytes are
+;; equal, and bytes at the same place in different 16-byte halves differ in both nibbles, so a half or a 32-byte span
+;; read from the wrong offset is wrong in every lane.
+(def- q4k-scales () -> (list i64) '(1 2 3 4 37 38 39 63))
+(def- q4k-mins () -> (list i64) '(0 2 4 6 63 1 33 10))
+(def- byte-str ((xs (list i64))) -> str (if (null xs) "" (cat (bytes-byte (car xs)) (byte-str (cdr xs)))))
+;; Code byte k, for place j of half h: j + h in the low nibble and 15 - j + h in the high one, both mod 16.
+(def- q4k-code ((k i64)) -> i64
+  (let ((j (fxand k 15)) (h (fxshr k 4)))
+    (fx+ (fxand (fx+ j h) 15) (fx* 16 (fxand (fx+ (fx- 15 j) h) 15)))))
+;; Code bytes k..127.
+(def- q4k-codes ((k i64)) -> (list i64) (if (fx= k 128) nil (cons (q4k-code k) (q4k-codes (fx+ k 1)))))
+;; The whole file, padded to the 32-byte data offset.
+(def- q4k-file () -> str
+  (cat "GGUF" (bytes-u32 3) (bytes-u64 1) (bytes-u64 0) (bytes-u64 1) "q" (bytes-u32 2) (bytes-u64 256) (bytes-u64 1)
+       (bytes-u32 12) (bytes-u64 0) (byte-str (reps 0 31))
+       (byte-str '(0 60 0 56 129 130 131 196 192 2 132 6 245 22 23 175)) (byte-str (q4k-codes 0))))
+;; Lane i is scale * code - min / 2. Groups 2s and 2s + 1 share span s, in its low and its high nibbles.
+(def-loop q4k-lanes ((g Rig) (p i64))
+  (let* ((grp (fx/ i 32)) (b (q4k-code (fx+ (fx* 32 (fx/ grp 2)) (fxand i 31))))
+         (code (if (fx= (fxand grp 1) 0) (fxand b 15) (fxshr b 4)))
+         (want (f64- (f64 (fx* (nth grp (q4k-scales)) code)) (f64* 0.5 (f64 (nth grp (q4k-mins)))))))
+    (must g (f64= (rf p i) want) "Q4_K lane " (str i) ": " (str (rf p i)) ", want " (str want))))
+;; Decodes the file through the native GGUF verbs.
+(def- q4k-decode ((g Rig) (dir str)) -> i64 (!ffi !fs)
+  (let ((path (cat dir "/q4k.gguf")) (st (rig-st g)))
+    (write-file path (q4k-file))
+    (let* ((file (str (h/ok "GGUF open" (gguf/open-verb st (list path)))))
+           (w (h/ok "Q4_K decode" (gguf/dequant-verb st (list file "q")))))
+      (q4k-lanes g (rt/tensorslot-host-ptr (h/slot st w)) 0 256)
+      (h/ok "GGUF close" (gguf/close-verb st (list file)))
+      (drop! g (list w)))))
+
+;; ---- Rows split over a pool ----
+
+;; Stores i64 words for a worker, and reads one back. Workers get addresses and sizes, never tensors.
+(def- put-words! ((p i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) p (progn (ffi-write-i64 p (fx* i 8) (car xs)) (put-words! p (fx+ i 1) (cdr xs)))))
+(def- word ((p int) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* i 8)))
+
+;; Fills m rows of n f32 with one chunk per thread and requires the words at want, on each pool in turn. Word 0 of the
+;; job is the output. A trap in a worker comes back as an error, and the chunk count proves that the rows were split.
+(def- on-pool ((g Rig) (pool tp/CpuPool) (label str) (kernel int) (job (list i64)) (want i64) (m i64) (n i64)
+               (shift i64)) -> i64 (!actors !ffi !try)
+  (let* ((nb (fx* (fx* m n) 4)) (out (out-buf g 14 nb shift)) (ctx (put-words! (in-buf g 15 256) 0 (cons out job)))
+         (chunks (h/ok label (tp/cpu-parallel-for-c! pool m 1 kernel ctx))) (width (tp/cpu-pool-threads pool)))
+    (must g (fx= chunks (if (fx< m width) m width)) label ": ran " (str chunks) " chunks")
+    (same-f32 g (cat label " on " (str width) " threads") want out 0 (fx* m n))
+    (edges g label out nb)))
+;; Both pools in turn.
+(def- on-pools ((g Rig) (label str) (kernel int) (job (list i64)) (want i64) (m i64) (n i64) (shift i64))
+    -> i64 (!actors !ffi !try)
+  (progn
+    (on-pool g (rig-p3 g) label kernel job want m n shift)
+    (on-pool g (rig-p8 g) label kernel job want m n shift)))
+
+;; QGEMM modes by number, which is what crosses to a worker.
+(def- mode-name ((i i64)) -> str
+  (case i
+    (0 "q8_0")
+    (1 "q8_vnni")
+    (2 "fp8")
+    (32 "q4_g32")
+    (64 "q4_g64")
+    (128 "q4_g128")
+    (3 "ggml_q8_0")
+    (else "ggml_q4_0")))
+;; QGEMM over rows [lo, hi) in a session of its own. Job: out mode n k a w w-bytes scales scale-count scale-dtype.
+(def- qgemm-rows ((lo i64) (hi i64) (p int)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (n (word p 2)) (k (word p 3)) (rows (fx- hi lo))
+         (a (wrap st (rt/DT-F32) (list rows k) (fx+ (word p 4) (fx* (fx* lo k) 4))))
+         (w (wrap st (rt/DT-U8) (list (word p 6)) (word p 5))) (sc (wrap st (word p 9) (list (word p 8)) (word p 7)))
+         (out (h/ok "threaded QGEMM"
+                    (tq/compat-tq-call st "QGEMM" (tokens (list (mode-name (word p 1)) a w sc rows n k))))))
+    (rt/rt-memcpy (fx+ (word p 0) (fx* (fx* lo n) 4)) (rt/tensorslot-host-ptr (h/slot st out)) (fx* (fx* rows n) 4))
+    (rt/rt-state-destroy! st)
+    1))
+;; Its address for the pool.
+(def- qgemm-kernel () -> int !ffi (ffi-callback qgemm-rows ((lo i64) (hi i64) (ctx c-ptr)) -> i64))
+
+;; Runs QGEMM on one thread and on both pools against the reference words at want.
+(def- qgemm-is ((g Rig) (mode i64) (a i64) (w i64) (sc i64) (want i64) (m i64) (n i64) (k i64))
+    -> i64 (!actors !ffi !try)
+  (let* ((label (cat "QGEMM " (mode-name mode) " m=" (str m) " n=" (str n) " k=" (str k))) (ha (f32s g (list m k) a))
+         (out (made g "QGEMM" (list (mode-name mode) ha w sc m n k))) (wt (h/slot (rig-st g) w))
+         (st (h/slot (rig-st g) sc)))
+    (same-f32 g label want (data-of g label out (rt/DT-F32) (list m n)) 0 (fx* m n))
+    (on-pools g label (qgemm-kernel)
+              (list mode n k a (rt/tensorslot-host-ptr wt) (rt/tensorslot-nbytes wt) (rt/tensorslot-host-ptr st)
+                    (rt/tensorslot-numel st) (rt/tensorslot-dtype st)) want m n 0)
+    (drop! g (list ha out))))
+
+;; ---- GGML blocks: bytes, packing, gather and products ----
+
+;; First element of largest magnitude, sign included.
+(def- peak-of ((x i64) (i i64) (n i64) (best f64)) -> f64 !ffi
+  (if (fx>= i n) best (peak-of x (fx+ i 1) n (if (f64> (fabs (rf x i)) (fabs best)) (rf x i) best))))
+;; Requires the codes of one block from its rounded reciprocal scale.
+(def-loop q8-codes ((g Rig) (x i64) (q i64) (inv f64))
+  (must g (fx= (ffi-read-u8 q i) (fxand (away (r32 (f64* (rf x i) inv))) 255)) "Q8_0 code " (str i) " of "
+        (str (rf x i))))
+;; Q4_0 code of a scaled weight: v + 8.5 in f32, truncated and bounded.
+(def- nibble ((v f64)) -> i64 (clamp (f64->int (f64-floor (r32 (f64+ (r32 v) 8.5)))) 0 15))
+;; Requires the bytes of a Q4_0 block, which pair weights i and i + 16.
+(def-loop q4-codes ((g Rig) (x i64) (q i64) (inv f64))
+  (must g (fx= (ffi-read-u8 q i) (fx+ (nibble (f64* (rf x i) inv)) (fx* 16 (nibble (f64* (rf x (fx+ i 16)) inv)))))
+        "Q4_0 byte " (str i)))
+;; Requires the bytes of blocks i.. of a quantized matrix.
+(def-loop blocks-are ((g Rig) (q8 bool) (xs i64) (qs i64))
+  (let* ((x (fx+ xs (fx* i 128))) (q (fx+ qs (fx* i (if q8 34 18)))) (peak (peak-of x 0 32 0.0))
+         (d (r32 (if q8 (f64/ (fabs peak) 127.0) (f64/ peak -8.0)))) (inv (if (f64= d 0.0) 0.0 (r32 (f64/ 1.0 d)))))
+    (must g (fx= (ffi-read-u16 q 0) (half-bits d)) "scale of block " (str i))
+    (if q8 (q8-codes g x (fx+ q 2) inv 0 32) (q4-codes g x (fx+ q 2) inv 0 16))))
+
+;; Code of weight i of a raw block.
+(def- raw-code ((q8 bool) (q i64) (i i64)) -> i64 !ffi
+  (if q8 (i8 (ffi-read-u8 q (fx+ 2 i)))
+    (let ((b (ffi-read-u8 q (fx+ 2 (fxand i 15))))) (fx- (if (fx< i 16) (fxand b 15) (fxshr b 4)) 8))))
+;; File row that belongs at row r when each head of `per` rows is stored in two interleaved halves.
+(def- file-row ((r i64) (per i64)) -> i64
+  (if (fx= per 0)
+    r
+    (let ((i (fxmod r per)) (half (fx/ per 2)))
+      (fx+ (fx- r i) (if (fx< i half) (fx* 2 i) (fx+ 1 (fx* 2 (fx- i half))))))))
+;; A packed cell sits in one of a pair of 16-row panels, which alternate block by block, in runs of four bytes per
+;; row. Padding rows hold a zero scale and the biased zero code.
+(def-loop packed-bytes ((g Rig) (q8 bool) (src i64) (at i64))
+  (must g
+        (fx= (ffi-read-u8 at (fx+ (fx* (fx/ i 4) 64) (fxand i 3)))
+             (cond
+               ((fx= src 0) (if q8 128 136))
+               (q8 (fxxor 128 (ffi-read-u8 src (fx+ 2 i))))
+               (t (ffi-read-u8 src (fx+ 2 i))))) "packed code byte " (str i)))
+;; Requires cell i = row * blocks + block of a packed matrix, padding rows included.
+(def-loop packed-cells ((g Rig) (q8 bool) (raw i64) (w i64) (sc i64) (rows i64) (nb i64) (per i64))
+  (let* ((r (fx/ i nb)) (b (fxmod i nb)) (slot (fx+ (fx* 2 (fx+ (fx* (fx/ r 32) nb) b)) (fxand (fx/ r 16) 1)))
+         (lane (fxand r 15))
+         (src (if (fx< r rows) (fx+ raw (fx* (fx+ (fx* (file-row r per) nb) b) (if q8 34 18))) 0)))
+    (must g (fx= (ffi-read-u16 sc (fx* 2 (fx+ (fx* slot 16) lane))) (if (fx= src 0) 0 (ffi-read-u16 src 0)))
+          "packed scale of row " (str r))
+    (packed-bytes g q8 src (fx+ w (fx+ (fx* slot (if q8 512 256)) (fx* lane 4))) 0 (if q8 32 16))))
+;; Packs raw blocks with both verbs, checks every byte and returns the handles.
+(def- pack-blocks ((g Rig) (q8 bool) (hraw i64) (raw i64) (n i64) (nb i64) (heads i64))
+    -> (pair i64 i64) (!actors !ffi !try)
+  (let* ((args (list (if q8 "ggml_q8_0" "ggml_q4_0") hraw n (fx* nb 32) heads)) (rows (fx* 32 (fx/ (fx+ n 31) 32)))
+         (cells (fx* rows nb)) (w (made g "QD_PACK_W" args)) (sc (made g "QD_PACK_S" args)))
+    (packed-cells g q8 raw (data-of g "packed codes" w (rt/DT-U8) (list (fx* cells (if q8 32 16))))
+      (data-of g "packed scales" sc (rt/DT-F16) (list cells)) n nb (if (fx= heads 0) 0 (fx/ n heads)) 0 cells)
+    (cons w sc)))
+
+;; Activation codes and scales of blocks i.., with a binary16 scale and codes from the exact f32 reciprocal. A block
+;; whose scale rounds to zero has zero codes.
+(def-loop act-codes! ((x i64) (codes i64) (inv f64))
+  (wf codes i (f64 (clamp (rne (r32 (f64* (rf x i) inv))) -127 127))))
+;; Scales and codes of activation blocks i.. of a matrix.
+(def-loop act-blocks! ((x i64) (codes i64) (da i64))
+  (let* ((p (fx+ x (fx* i 128))) (top (fabs (peak-of p 0 32 0.0))) (h (half-bits (r32 (f64/ top 127.0)))))
+    (wf da i (half-value h))
+    (act-codes! p (fx+ codes (fx* i 128)) (if (fx= h 0) 0.0 (r32 (f64/ 127.0 top))) 0 32)))
+;; Exact integer dot product of one block, held in f64.
+(def- block-sum ((q8 bool) (codes i64) (q i64) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx= i 32) acc (block-sum q8 codes q (fx+ i 1) (f64+ acc (f64* (rf codes i) (f64 (raw-code q8 q i)))))))
+;; A product cell: every scaling and every addition rounds to f32, in block order.
+(def- ggml-cell ((q8 bool) (codes i64) (da i64) (q i64) (b i64) (nb i64) (acc f64)) -> f64 !ffi
+  (if (fx= b nb) acc
+    (let* ((blk (fx+ q (fx* b (if q8 34 18)))) (sum (block-sum q8 (fx+ codes (fx* b 128)) blk 0 0.0))
+           (d (r32 (f64* (half-value (ffi-read-u16 blk 0)) (rf da b)))))
+      (ggml-cell q8 codes da q (fx+ b 1) nb (r32 (f64+ acc (r32 (f64* sum d))))))))
+;; Every cell of a product, row by row.
+(def-loop ggml-cells! ((want i64) (q8 bool) (codes i64) (da i64) (raw i64) (cols i64) (nb i64))
+  (let ((r (fx/ i cols)) (c (fxmod i cols)))
+    (wf want i
+        (ggml-cell q8 (fx+ codes (fx* (fx* r nb) 128)) (fx+ da (fx* (fx* r nb) 4))
+          (fx+ raw (fx* (fx* c nb) (if q8 34 18))) 0 nb 0.0))))
+
+;; Dequantized rows: element i of the gather is code times scale of row ids[i / k].
+(def-loop gathered! ((want i64) (q8 bool) (raw i64) (ids i64) (k i64))
+  (let* ((q (fx+ raw
+                 (fx* (fx+ (fx* (ffi-read-i32 ids (fx* 4 (fx/ i k))) (fx/ k 32)) (fx/ (fxmod i k) 32))
+                      (if q8 34 18)))))
+    (wf want i (f64* (f64 (raw-code q8 q (fxand i 31))) (half-value (ffi-read-u16 q 0))))))
+;; f32 matrix product a[m,k] * b[n,k]^T whose terms add up exactly.
+(def- dot-of ((a i64) (b i64) (i i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i k) acc (dot-of a b (fx+ i 1) k (f64+ acc (f64* (rf a i) (rf b i))))))
+;; Every cell of a dense product a[m,k] * b[n,k]^T.
+(def-loop dense-cells! ((want i64) (a i64) (b i64) (cols i64) (k i64))
+  (wf want i (dot-of (fx+ a (fx* (fx* (fx/ i cols) k) 4)) (fx+ b (fx* (fx* (fxmod i cols) k) 4)) 0 k 0.0)))
+
+;; Gathers all rows in reverse, then multiplies the dequantized rows on 1, 3 and 8 threads and with GEMV_ROWS.
+(def- dequant-product ((g Rig) (q8 bool) (w i64) (sc i64) (raw i64) (ha i64) (a i64) (m i64) (n i64) (k i64))
+    -> i64 (!actors !ffi !try)
+  (let* ((ids (in-buf g 7 (fx* n 4))) (hi (wrap (rig-st g) (rt/DT-I32) (list n) ids))
+         (want (in-buf g 8 (fx* (fx* n k) 4))) (cells (in-buf g 9 (fx* (fx* m n) 4))))
+    (count-down! ids 0 n)
+    (gathered! want q8 raw ids k 0 (fx* n k))
+    (let* ((rows (made g "QGATHER" (list (if q8 "ggml_q8_0" "ggml_q4_0") w sc hi n k)))
+           (p (data-of g "QGATHER" rows (rt/DT-F32) (list n k))) (args (tokens (list ha rows 0 1))) (st (rig-st g))
+           (gemv (made g "GEMV_ROWS" (list ha rows m n k))))
+      (same-f32 g "QGATHER" want p 0 (fx* n k))
+      (dense-cells! cells a p n k 0 (fx* m n))
+      (same-f32 g "GEMV_ROWS over dequantized rows" cells (data-of g "GEMV_ROWS" gemv (rt/DT-F32) (list m n)) 0
+                (fx* m n))
+      (let ((one (h/ok "one thread" (cpu/cpu-dispatch-verb st "CPU_MT_GEMM_F32" args)))
+            (three (h/ok "three threads" (cpu/cpu-dispatch-verb-on (rig-p3 g) st "CPU_MT_GEMM_F32" args)))
+            (eight (h/ok "eight threads" (cpu/cpu-dispatch-verb-on (rig-p8 g) st "CPU_MT_GEMM_F32" args))))
+        (same-f32 g "dequantized GEMM, 1 thread" cells (data-of g "GEMM" one (rt/DT-F32) (list m n)) 0 (fx* m n))
+        (same-f32 g "dequantized GEMM, 3 threads" cells (data-of g "GEMM" three (rt/DT-F32) (list m n)) 0 (fx* m n))
+        (same-f32 g "dequantized GEMM, 8 threads" cells (data-of g "GEMM" eight (rt/DT-F32) (list m n)) 0 (fx* m n))
+        (drop! g (list hi rows gemv one three eight))))))
+;; ids[i] = n - 1 - i.
+(def-loop count-down! ((p i64)) (ffi-write-i32 p (fx* i 4) (fx- (fx- n i) 1)))
+
+;; One shape of one GGML format through every verb.
+(def- ggml-case ((g Rig) (q8 bool) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try)
+  (let* ((nb (fx/ k 32)) (x (in-buf g 0 (fx* (fx* n k) 4))) (a (in-buf g 1 (fx* (fx* m k) 4)))
+         (hx (f32s g (list n k) x)) (ha (f32s g (list m k) a)))
+    (fill-f32! x 0 (fx* n k) (fx+ k n))
+    (fill-f32! a 0 (fx* m k) (fx+ 77 (fx* k m)))
+    (let* ((hraw (made g "QD_QUANTIZE" (list (if q8 "ggml_q8_0" "ggml_q4_0") hx n k)))
+           (raw (data-of g "QD_QUANTIZE" hraw (rt/DT-U8) (list n (fx* nb (if q8 34 18)))))
+           (packed (pack-blocks g q8 hraw raw n nb 0)) (codes (in-buf g 2 (fx* (fx* m k) 4)))
+           (da (in-buf g 3 (fx* (fx* m nb) 4))) (want (in-buf g 4 (fx* (fx* m n) 4))))
+      (blocks-are g q8 x raw 0 (fx* n nb))
+      (act-blocks! a codes da 0 (fx* m nb))
+      (ggml-cells! want q8 codes da raw n nb 0 (fx* m n))
+      (qgemm-is g (if q8 3 4) a (car packed) (cdr packed) want m n k)
+      (if (fx< k 4096) (dequant-product g q8 (car packed) (cdr packed) raw ha a m n k) 0)
+      (drop! g (list hx ha hraw (car packed) (cdr packed))))))
+;; Both formats at each M, then the ragged N and the K that cross the old 4096 and 16384 element chunks.
+(def-sweep ggml-rows ((g Rig) (n i64) (k i64)) m (progn (ggml-case g t m n k) (ggml-case g nil m n k)))
+;; Block counts of 1 to 3, 32, 128, 129, 512 and 513 with ragged row counts.
+(def- ggml-sweep ((g Rig)) -> i64 (!actors !ffi !try)
+  (progn
+    (ggml-rows g 1 32 '(1 4 5 7))
+    (ggml-rows g 17 64 '(1 4 5 7))
+    (ggml-rows g 33 96 '(1 5 17))
+    (ggml-rows g 3 1024 '(1 4 5 7))
+    (ggml-rows g 2 4096 '(1 3))
+    (ggml-rows g 2 4128 '(1 3))
+    (ggml-rows g 1 16384 '(1 3))
+    (ggml-rows g 2 16416 '(1 3))
+    ;; The row order of rotary heads: 3 heads of 6 rows, in both formats.
+    (head-order g t)
+    (head-order g nil)))
+;; Packs 18 rows as 3 heads and checks which file row lands where.
+(def- head-order ((g Rig) (q8 bool)) -> i64 (!actors !ffi !try)
+  (let* ((x (in-buf g 0 4608)) (hx (f32s g '(18 64) x)))
+    (fill-f32! x 0 1152 5)
+    (let* ((hraw (made g "QD_QUANTIZE" (list (if q8 "ggml_q8_0" "ggml_q4_0") hx 18 64)))
+           (p (pack-blocks g q8 hraw (data-of g "heads" hraw (rt/DT-U8) (list 18 (if q8 68 36))) 18 2 3)))
+      (drop! g (list hx hraw (car p) (cdr p))))))
+
+;; ---- Groupwise and one-byte weights ----
+
+;; Code of weight i of a groupwise matrix with k columns: a signed byte, or a biased nibble with even i in the low
+;; half.
+(def- group-code ((group i64) (w i64) (i i64)) -> i64 !ffi
+  (if (fx= group 0) (i8 (ffi-read-u8 w i))
+    (let ((b (ffi-read-u8 w (fx/ i 2)))) (fx- (if (fx= (fxand i 1) 0) (fxand b 15) (fxshr b 4)) 8))))
+;; Requires the scale and codes of groups i.. of `len` weights.
+(def-loop group-codes ((g Rig) (group i64) (x i64) (w i64) (first i64) (sc f64) (lim i64))
+  (must g (fx= (group-code group w (fx+ first i)) (clamp (rne (r32 (f64/ (rf x (fx+ first i)) sc))) (fx- 0 lim) lim))
+        "code " (str (fx+ first i)) " with groups of " (str group)))
+;; Requires the scale, then the codes, of each group.
+(def-loop groups-are ((g Rig) (group i64) (len i64) (x i64) (w i64) (sc i64))
+  (let* ((lim (if (fx= group 0) 127 7)) (top (fabs (peak-of (fx+ x (fx* (fx* i len) 4)) 0 len 0.0)))
+         (d (if (f64= top 0.0) 1.0 (r32 (f64/ top (f64 lim))))))
+    (must g (f64= (rf sc i) d) "scale " (str i) " with groups of " (str group))
+    (group-codes g group x w (fx* i len) d lim 0 len)))
+
+;; Dot product of activations with codes [i, end), exact in f64. x is indexed from the start of the row.
+(def- code-dot ((group i64) (x i64) (w i64) (row i64) (i i64) (end i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i end)
+    acc
+    (code-dot group x w row (fx+ i 1) end (f64+ acc (f64* (rf x i) (f64 (group-code group w (fx+ row i))))))))
+;; Q4 cell: blocks of 32 times their scale, added in order in f64.
+(def- q4-cell ((group i64) (x i64) (w i64) (sc i64) (row i64) (k i64) (b i64) (acc f64)) -> f64 !ffi
+  (if (fx>= b k)
+    acc
+    (q4-cell group x w sc row k (fx+ b 32)
+             (f64+ acc (f64* (rf sc (fx/ (fx+ row b) group)) (code-dot group x w row b (fx+ b 32) 0.0))))))
+;; Cells of a product in a mode. as holds activation scales, or is 0 when activations are plain.
+(def-loop code-cells! ((want i64) (group i64) (x i64) (as i64) (w i64) (sc i64) (cols i64) (k i64))
+  (let* ((r (fx/ i cols)) (c (fxmod i cols)) (row (fx+ x (fx* (fx* r k) 4))))
+    (wf want i
+      (cond ((fx> group 0) (q4-cell group row w sc (fx* c k) k 0 0.0))
+            ((fx= as 0) (f64* (code-dot 0 row w (fx* c k) 0 k 0.0) (rf sc c)))
+            (t (f64* (f64* (code-dot 0 row w (fx* c k) 0 k 0.0) (rf as r)) (rf sc c)))))))
+;; Row-wise INT8 activations: codes from the quotient rounded to f32, or from an f64 reciprocal when `wide`. A zero
+;; row has scale 0 for VNNI and 1 for the dynamic mode, which gives the same +0 outputs.
+(def-loop row-codes! ((x i64) (codes i64) (sc f64) (wide bool))
+  (wf codes i (f64 (clamp (rne (if wide (f64* (rf x i) (f64/ 1.0 sc)) (r32 (f64/ (rf x i) sc)))) -127 127))))
+;; Activation codes and scales of rows i.. of a matrix.
+(def-loop act-rows! ((x i64) (codes i64) (as i64) (k i64) (wide bool))
+  (let* ((p (fx+ x (fx* (fx* i k) 4))) (top (fabs (peak-of p 0 k 0.0)))
+         (sc (if (f64= top 0.0) 1.0 (r32 (f64/ top 127.0)))))
+    (wf as i (if (f64= top 0.0) 0.0 sc))
+    (row-codes! p (fx+ codes (fx* (fx* i k) 4)) sc wide 0 k)))
+
+;; QUANT_PACK then QGEMM for one groupwise scheme; one-byte weights also run the VNNI rule and QUANT_MATMUL.
+(def- group-case ((g Rig) (group i64) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try)
+  (let* ((len (if (fx= group 0) k group)) (ng (fx/ (fx* n k) len)) (x (in-buf g 0 (fx* (fx* n k) 4)))
+         (a (in-buf g 1 (fx* (fx* m k) 4))) (hx (f32s g (list n k) x)) (want (in-buf g 4 (fx* (fx* m n) 4)))
+         (args (list (mode-name group) hx n k group)))
+    (fill-f32! x 0 (fx* n k) (fx+ k 9))
+    (fill-f32! a 0 (fx* m k) (fx+ k 31))
+    (let* ((hw (made g "QUANT_PACK_W" args)) (hs (made g "QUANT_PACK_S" args))
+           (w (data-of g "codes" hw (rt/DT-U8) (list n (if (fx= group 0) k (fx/ k 2)))))
+           (sc (data-of g "scales" hs (rt/DT-F32) (if (fx= group 0) (list n) (list n (fx/ k group))))))
+      (groups-are g group len x w sc 0 ng)
+      (code-cells! want group a 0 w sc n k 0 (fx* m n))
+      (qgemm-is g group a hw hs want m n k)
+      (if (fx= group 0) (int8-modes g hw hs w sc a want m n k) 0)
+      (drop! g (list hx hw hs)))))
+;; q8_vnni, then QUANT_MATMUL with static and dynamic INT8 activations and a bias.
+(def- int8-modes ((g Rig) (hw i64) (hs i64) (w i64) (sc i64) (a i64) (want i64) (m i64) (n i64) (k i64))
+    -> i64 (!actors !ffi !try)
+  (let* ((codes (in-buf g 2 (fx* (fx* m k) 4))) (as (in-buf g 3 (fx* m 4))) (bias (in-buf g 5 (fx* n 4)))
+         (ha (f32s g (list m k) a)) (hb (f32s g (list n) bias)) (u (in-buf g 6 (fx* m k))) (hu (u8s g (list m k) u))
+         (has (f32s g (list m) as)) (cells (fx* m n)))
+    (act-rows! a codes as k nil 0 m)
+    (code-cells! want 0 codes as w sc n k 0 cells)
+    (qgemm-is g 1 a hw hs want m n k)
+    (fill-f32! bias 0 n 3)
+    (act-rows! a codes as k t 0 m)
+    (biased-cells! want codes as w sc bias n k 0 cells)
+    (let ((out (made g "QUANT_MATMUL" (list "w8a8_dyn" ha hw hs "none" hb m n k "f32"))))
+      (same-f32 g (cat "w8a8_dyn k=" (str k)) want (data-of g "w8a8_dyn" out (rt/DT-F32) (list m n)) 0 cells)
+      (drop! g (list out)))
+    (fill-u8! u 0 (fx* m k) 255 0 11)
+    (widen-i8! codes u 0 (fx* m k))
+    (scales! as 3 0 m)
+    (biased-cells! want codes as w sc bias n k 0 cells)
+    (let ((out (made g "QUANT_MATMUL" (list "w8a8" hu hw hs has hb m n k "f32"))))
+      (same-f32 g (cat "w8a8 k=" (str k)) want (data-of g "w8a8" out (rt/DT-F32) (list m n)) 0 cells)
+      (drop! g (list ha hb hu has out)))))
+;; Cells of a QUANT_MATMUL with activation scales and a bias, rounded once.
+(def-loop biased-cells! ((want i64) (x i64) (as i64) (w i64) (sc i64) (bias i64) (cols i64) (k i64))
+  (let* ((r (fx/ i cols)) (c (fxmod i cols)) (dot (code-dot 0 (fx+ x (fx* (fx* r k) 4)) w (fx* c k) 0 k 0.0)))
+    (wf want i (f64+ (f64* (f64* dot (rf as r)) (rf sc c)) (rf bias c)))))
+;; Signed bytes as f32.
+(def-loop widen-i8! ((dst i64) (src i64)) (wf dst i (f64 (i8 (ffi-read-u8 src i)))))
+;; Positive scales that are not powers of two unless den is 1, with one zero in every five.
+(def-loop scales! ((p i64) (den i64)) (wf p i (f64/ (f64 (fxmod (fx+ i 1) 5)) (f64 den))))
+
+;; One-byte weights at every ragged K.
+(def-sweep int8-tails ((g Rig)) k (progn (group-case g 0 1 3 k) (group-case g 0 5 2 k)))
+;; One scheme at each M.
+(def-sweep group-rows ((g Rig) (group i64) (n i64) (k i64)) m (group-case g group m n k))
+;; Ragged one-byte weights, then each group width up to K = 16416.
+(def- group-sweep ((g Rig)) -> i64 (!actors !ffi !try)
+  (progn
+    (int8-tails g (TAILS))
+    (group-rows g 0 17 33 '(1 4 5 7))
+    (group-rows g 0 2 4129 '(1 3))
+    (group-rows g 0 2 16385 '(1 3))
+    (group-rows g 32 1 32 '(1 4 5 7))
+    (group-rows g 32 33 96 '(1 4 5 7))
+    (group-rows g 32 3 1024 '(1 7))
+    (group-rows g 32 2 4128 '(1 3))
+    (group-rows g 32 1 16416 '(1))
+    (group-rows g 64 1 64 '(1 4 5 7))
+    (group-rows g 64 6 1024 '(1 7))
+    (group-rows g 128 1 128 '(1 4 5 7))
+    (group-rows g 128 6 1024 '(1 7))))
+
+;; ---- Products into caller-owned outputs ----
+
+;; Integer dot products of signed bytes, scaled in f64 and rounded once.
+(def- i8-dot ((a i64) (w i64) (i i64) (k i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i k) acc (i8-dot a w (fx+ i 1) k (fx+ acc (fx* (i8 (ffi-read-u8 a i)) (i8 (ffi-read-u8 w i)))))))
+;; Every cell of a W8A8 product.
+(def-loop w8a8-cells! ((want i64) (a i64) (w i64) (sa i64) (sw i64) (cols i64) (k i64))
+  (let ((r (fx/ i cols)) (c (fxmod i cols)))
+    (wf want i (f64* (f64* (f64 (i8-dot (fx+ a (fx* r k)) (fx+ w (fx* c k)) 0 k 0)) (rf sa r)) (rf sw c)))))
+;; fast-w8a8-gemm! over rows [lo, hi). Job: out n k a w sa sw.
+(def- w8a8-rows ((lo i64) (hi i64) (p int)) -> i64 !ffi
+  (let ((st (rt/rt-state-new 1)) (n (word p 1)) (k (word p 2)))
+    (h/ok "threaded W8A8"
+          (flg/fast-w8a8-gemm! st (fx- hi lo) n k (fx+ (word p 3) (fx* lo k)) (word p 4) (fx+ (word p 5) (fx* lo 4))
+            (word p 6) (fx+ (word p 0) (fx* (fx* lo n) 4))))
+    (rt/rt-state-destroy! st)
+    1))
+;; Reference verb, fast verb and threaded kernel on the same operands, -128 times -128 included.
+(def- w8a8-case ((g Rig) (m i64) (n i64) (k i64) (shift i64)) -> i64 (!actors !ffi !try)
+  (let* ((a (in-buf g 0 (fx* m k))) (w (in-buf g 1 (fx* n k))) (sa (in-buf g 2 (fx* m 4))) (sw (in-buf g 3 (fx* n 4)))
+         (nb (fx* (fx* m n) 4)) (want (in-buf g 4 nb)) (label (cat "W8A8 m=" (str m) " n=" (str n) " k=" (str k)))
+         (y (out-buf g 5 nb shift)) (z (out-buf g 6 nb shift))
+         (ins (list (u8s g (list m k) a) (u8s g (list n k) w) (f32s g (list m) sa) (f32s g (list n) sw)))
+         (hy (f32s g (list m n) y)) (hz (f32s g (list m n) z)))
+    (fill-u8! a 0 (fx* m k) 255 0 k)
+    (fill-u8! w 0 (fx* n k) 255 0 (fx+ k 5))
+    (scales! sa 3 0 m)
+    (scales! sw 7 0 n)
+    (ffi-write-u8 a (fx- k 1) 128)
+    (ffi-write-u8 w (fx- k 1) 128)
+    (w8a8-cells! want a w sa sw n k 0 (fx* m n))
+    (h/ok label (call g "QUANT_W8A8_GEMM" (append ins (list hy m n k))))
+    (h/ok label (call g "QUANT_W8A8_GEMM_FAST" (append ins (list hz m n k))))
+    (same-f32 g label want y 0 (fx* m n))
+    (edges g label y nb)
+    (same-f32 g (cat label " fast") want z 0 (fx* m n))
+    (edges g (cat label " fast") z nb)
+    (on-pools g label (ffi-callback w8a8-rows ((lo i64) (hi i64) (ctx c-ptr)) -> i64) (list n k a w sa sw) want m n
+              shift)
+    (drop! g (cons hy (cons hz ins)))))
+
+;; E4M3FN operands in either storage order. Codes 64 to 95 and their negatives are 2 to 30, so every partial sum is
+;; exact.
+(def- fp8-of ((c i64)) -> f64 (if (fx>= c 128) (f64* -1.0 (fp8-value nil (fx- c 128))) (fp8-value nil c)))
+;; Sum of scaled products; a step of 0 in na or nb keeps the first scale for every block.
+(def- fp8-dot ((a i64) (as i64) (b i64) (bs i64) (sa i64) (sb i64) (na i64) (nb i64) (i i64) (k i64) (acc f64))
+    -> f64 !ffi
+  (if (fx>= i k)
+    acc
+    (let ((sc (f64* (rf sa (fx* na (fx/ i 128))) (rf sb (fx* nb (fx/ i 128))))))
+      (fp8-dot a as b bs sa sb na nb (fx+ i 1) k
+               (f64+ acc (f64* sc (f64* (fp8-of (ffi-read-u8 a (fx* i as))) (fp8-of (ffi-read-u8 b (fx* i bs))))))))))
+;; Every cell of an FP8 product in a given layout.
+(def-loop fp8-cells! ((want i64) (a i64) (b i64) (sa i64) (sb i64) (na i64) (nb i64) (ta bool) (tb bool) (rows i64)
+                      (cols i64) (k i64))
+  (let ((r (fx/ i cols)) (c (fxmod i cols)))
+    (wf want i
+        (fp8-dot (fx+ a (if ta r (fx* r k))) (if ta rows 1) (fx+ b (if tb (fx* c k) c)) (if tb 1 cols)
+          (fx+ sa (fx* (fx* r na) 4)) (fx+ sb (fx* (fx* c nb) 4)) (if (fx= na 0) 0 1) (if (fx= nb 0) 0 1) 0 k 0.0))))
+;; Scales between 1/4 and 4 that are powers of two.
+(def-loop powers! ((p i64)) (wf p i (pow2 (fx- (fxmod (fx* i 3) 5) 2))))
+;; fast-fp8-e4m3-gemm! over rows [lo, hi) of a row-major A. Job: out n k a b sa sa-blocks sb sb-blocks tb.
+(def- fp8-rows ((lo i64) (hi i64) (p int)) -> i64 !ffi
+  (let ((st (rt/rt-state-new 1)) (n (word p 1)) (k (word p 2)))
+    (h/ok "threaded FP8"
+          (flg/fast-fp8-e4m3-gemm! st nil (fx= (word p 9) 1) (fx- hi lo) n k (fx+ (word p 3) (fx* lo k)) (word p 4)
+            (fx+ (word p 5) (fx* (fx* lo (word p 6)) 4)) (word p 6) (word p 7) (word p 8)
+            (fx+ (word p 0) (fx* (fx* lo n) 4))))
+    (rt/rt-state-destroy! st)
+    1))
+;; One layout, with scalar scales or one scale per 128 of depth.
+(def- fp8-case ((g Rig) (layout str) (blocked bool) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try)
+  (let* ((ta (fx= (byte layout 0) 84)) (tb (fx= (byte layout 1) 84)) (nb (if blocked (fx/ (fx+ k 127) 128) 0))
+         (na (if blocked nb 1)) (cells (fx* m n)) (a (in-buf g 0 (fx* m k))) (b (in-buf g 1 (fx* n k)))
+         (sa (in-buf g 2 (if blocked (fx* (fx* m na) 4) 4))) (sb (in-buf g 3 (if blocked (fx* (fx* n na) 4) 4)))
+         (want (in-buf g 4 (fx* cells 4)))
+         (label (cat "FP8 GEMM " layout (if blocked " block" " scalar") " m=" (str m) " n=" (str n) " k=" (str k)))
+         (ins (list (u8s g (if ta (list k m) (list m k)) a) (u8s g (if tb (list n k) (list k n)) b)
+                    (f32s g (if blocked (list m na) '(1)) sa) (f32s g (if blocked (list n na) '(1)) sb)))
+         (args (append ins (list m n k layout))))
+    (fill-u8! a 0 (fx* m k) 159 64 k)
+    (fill-u8! b 0 (fx* n k) 159 64 (fx+ k 3))
+    (powers! sa 0 (if blocked (fx* m na) 1))
+    (powers! sb 0 (if blocked (fx* n na) 1))
+    (fp8-cells! want a b sa sb nb nb ta tb m n k 0 cells)
+    (let ((ref (made g "FP8_GEMM_CPU" args)) (fast (made g "FP8_GEMM_CPU_FAST" args)))
+      (same-f32 g label want (data-of g label ref (rt/DT-F32) (list m n)) 0 cells)
+      (same-f32 g (cat label " fast") want (data-of g label fast (rt/DT-F32) (list m n)) 0 cells)
+      (if ta
+        0
+        (on-pools g label (ffi-callback fp8-rows ((lo i64) (hi i64) (ctx c-ptr)) -> i64)
+                  (list n k a b sa nb sb nb (if tb 1 0)) want m n 1))
+      (drop! g (cons ref (cons fast ins))))))
+
+;; Every ragged K at two shapes, then ragged M and N. Outputs are also shifted off their natural alignment.
+(def-sweep product-tails ((g Rig)) k
+  (progn
+    (w8a8-case g 1 3 k 0)
+    (w8a8-case g 5 2 k 1)
+    (fp8-case g "NT" t 5 3 k)
+    (fp8-case g "NN" nil 3 5 k)
+    (fp8-case g "TN" t 3 2 k)
+    (fp8-case g "TT" nil 2 3 k)))
+;; Ragged M and N at K = 5.
+(def-sweep product-edges ((g Rig)) x
+  (progn (w8a8-case g x 3 5 0) (w8a8-case g 3 x 5 3) (fp8-case g "NT" nil x 3 5) (fp8-case g "NN" t 3 x 5)))
+;; All ragged sizes, then depths on both sides of the 1024 slab.
+(def- product-sweep ((g Rig)) -> i64 (!actors !ffi !try)
+  (progn
+    (product-tails g (TAILS))
+    (product-edges g (TAILS))
+    (w8a8-case g 7 5 1024 0)
+    (w8a8-case g 7 5 1025 0)
+    (w8a8-case g 3 2 2049 2)
+    (fp8-case g "NT" t 7 5 1057)
+    (fp8-case g "NT" nil 7 5 1057)))
+
+;; ---- INT4 and FP4 matrices ----
+
+;; Requires packed nibbles, even columns low.
+(def-loop nibbles-are ((g Rig) (u i64) (q i64))
+  (must g (fx= (ffi-read-u8 q i) (fx+ (ffi-read-u8 u (fx* 2 i)) (fx* 16 (ffi-read-u8 u (fx+ 1 (fx* 2 i))))))
+        "INT4 packed byte " (str i)))
+;; Dot product with affine weights (code - zero) * scale, exact here.
+(def- int4-dot ((x i64) (u i64) (z i64) (sc i64) (row i64) (grp i64) (i i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i k)
+    acc
+    (let ((gi (fx/ (fx+ row i) grp)))
+      (int4-dot x u z sc row grp (fx+ i 1) k
+                (f64+ acc
+                      (f64* (rf x i)
+                            (f64* (f64 (fx- (ffi-read-u8 u (fx+ row i)) (ffi-read-u8 z gi))) (rf sc gi))))))))
+;; Every cell of an INT4 product.
+(def-loop int4-cells! ((want i64) (x i64) (u i64) (z i64) (sc i64) (grp i64) (cols i64) (k i64))
+  (wf want i (int4-dot (fx+ x (fx* (fx* (fx/ i cols) k) 4)) u z sc (fx* (fxmod i cols) k) grp 0 k 0.0)))
+;; Packs, unpacks and multiplies one shape, each into a caller-owned output.
+(def- int4-case ((g Rig) (grp i64) (m i64) (n i64) (k i64) (shift i64)) -> i64 (!actors !ffi !try)
+  (let* ((nk (fx* n k)) (ng (fx/ nk grp)) (cells (fx* m n)) (u (in-buf g 0 nk)) (x (in-buf g 1 (fx* (fx* m k) 4)))
+         (z (in-buf g 2 ng)) (sc (in-buf g 3 (fx* ng 4))) (want (in-buf g 4 (fx* cells 4)))
+         (q (out-buf g 5 (fx/ nk 2) shift)) (v (out-buf g 6 nk shift)) (y (out-buf g 7 (fx* cells 4) shift))
+         (hu (u8s g (list n k) u)) (hq (u8s g (list n (fx/ k 2)) q)) (hv (u8s g (list n k) v))
+         (hx (f32s g (list m k) x)) (hz (u8s g (list n (fx/ k grp)) z)) (hs (f32s g (list n (fx/ k grp)) sc))
+         (hy (f32s g (list m n) y)))
+    (fill-u8! u 0 nk 15 0 n)
+    (fill-u8! z 0 ng 15 0 (fx+ n 1))
+    (scales! sc 8 0 ng)
+    (fill-f32! x 0 (fx* m k) k)
+    (h/ok "INT4 pack" (call g "QUANT_INT4_PACK" (list hu hq n k grp)))
+    (nibbles-are g u q 0 (fx/ nk 2))
+    (edges g "INT4 pack" q (fx/ nk 2))
+    (h/ok "INT4 unpack" (call g "QUANT_INT4_UNPACK" (list hq hv n k grp)))
+    (same-u8 g "INT4 unpack" u v 0 nk)
+    (edges g "INT4 unpack" v nk)
+    (int4-cells! want x u z sc grp n k 0 cells)
+    (h/ok "INT4 GEMM" (call g "QUANT_INT4_GEMM" (list hx hq hz hs hy m n k grp)))
+    (same-f32 g "INT4 GEMM" want y 0 cells)
+    (edges g "INT4 GEMM" y (fx* cells 4))
+    (drop! g (list hu hq hv hx hz hs hy))))
+
+;; E2M1 value of a nibble.
+(def- e2m1 ((c i64)) -> f64
+  (let* ((e (fxand (fxshr c 1) 3))
+         (v (if (fx= e 0)
+              (f64* 0.5 (f64 (fxand c 1)))
+              (f64* (pow2 (fx- e 1)) (f64+ 1.0 (f64* 0.5 (f64 (fxand c 1))))))))
+    (if (fx>= c 8) (f64* -1.0 v) v)))
+;; Decoded FP4 weights, rounded to f32.
+(def-loop fp4-weights! ((want i64) (q i64) (sc i64) (s2 f64) (blk i64))
+  (let* ((b (ffi-read-u8 q (fx/ i 2))) (c (if (fx= (fxand i 1) 0) (fxand b 15) (fxshr b 4)))
+         (code (ffi-read-u8 sc (fx/ i blk))))
+    (wf want i (f64* (fp4-scale blk code s2) (e2m1 c)))))
+;; Value of FP4 scale code c: a power of two, or an E4M3 code times the tensor scale.
+(def- fp4-scale ((blk i64) (c i64) (s2 f64)) -> f64 (if (fx= blk 32) (pow2 (fx- c 127)) (f64* (fp8-value nil c) s2)))
+;; Nearest E2M1 magnitude code to a at scale s, found by walking up from c. The even code wins a tie.
+(def- e2m1-nearest ((a f64) (s f64) (c i64)) -> i64
+  (let ((mid (f64* s (f64* 0.5 (f64+ (e2m1 c) (e2m1 (fx+ c 1)))))))
+    (cond
+      ((or (f64= s 0.0) (f64< a mid) (and (f64= a mid) (fx= (fxand c 1) 0)))
+       c)
+      ((fx= c 6) 7)
+      (t (e2m1-nearest a s (fx+ c 1))))))
+;; First MXFP4 scale code whose largest value, 6 * s, covers the peak.
+(def- covering ((peak f64) (s f64) (c i64)) -> i64
+  (if (f64< (f64* 6.0 s) peak) (covering peak (f64* 2.0 s) (fx+ c 1)) c))
+;; Requires the scale and codes of each encoded block.
+(def-loop fp4-codes ((g Rig) (w i64) (q i64) (s f64) (first i64))
+  (let* ((v (rf w (fx+ first i))) (b (ffi-read-u8 q (fx/ (fx+ first i) 2)))
+         (c (if (fx= (fxand i 1) 0) (fxand b 15) (fxshr b 4))))
+    (must g (fx= c (fx+ (e2m1-nearest (fabs v) s 0) (if (f64< v 0.0) 8 0))) "FP4 code " (str (fx+ first i)) " of "
+          (str v) ": " (str c))))
+;; Blocks of a matrix without negative zeros.
+(def-loop fp4-blocks ((g Rig) (blk i64) (w i64) (q i64) (sc i64) (s2 f64))
+  (let* ((c (ffi-read-u8 sc i)) (peak (fabs (peak-of (fx+ w (fx* (fx* i blk) 4)) 0 blk 0.0)))
+         (want (if (fx= blk 32) (covering peak (pow2 -127) 0) (fp8-nearest nil (f64/ peak (f64* 6.0 s2)) 0 126))))
+    (must g (fx= c want) "FP4 scale code " (str i) ": " (str c) ", want " (str want))
+    (fp4-codes g w q (fp4-scale blk c s2) (fx* i blk) 0 blk)))
+;; Encodes, decodes and multiplies ragged rows. The terms of a dot product add up in K order in f64.
+(def- fp4-case ((g Rig) (nv bool) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try)
+  (let* ((blk (if nv 16 32)) (nk (fx* n k)) (cells (fx* m n)) (w (in-buf g 0 (fx* nk 4)))
+         (x (in-buf g 1 (fx* (fx* m k) 4))) (q (out-buf g 2 (fx/ nk 2) 1)) (sc (out-buf g 3 (fx/ nk blk) 0))
+         (s2 (out-buf g 4 4 0)) (d (out-buf g 5 (fx* nk 4) 0)) (y (out-buf g 6 (fx* cells 4) 0))
+         (dense (in-buf g 7 (fx* nk 4))) (want (in-buf g 8 (fx* cells 4)))
+         (name (if nv "QUANT_NVFP4_" "QUANT_MXFP4_")) (hw (f32s g (list n k) w)) (hx (f32s g (list m k) x))
+         (hd (f32s g (list n k) d)) (hy (f32s g (list m n) y)) (h2 (f32s g '(1) s2))
+         (quant (append (list (u8s g (list n (fx/ k 2)) q) (u8s g (list n (fx/ k blk)) sc)) (if nv (list h2) nil))))
+    (fill-f32! w 0 nk 21)
+    (fill-f32! x 0 (fx* m k) 22)
+    (h/ok name (call g (cat name "ENCODE") (cons hw (append quant (list n k)))))
+    (edges g name q (fx/ nk 2))
+    (edges g name sc (fx/ nk blk))
+    (if nv (one-is g "NVFP4 tensor scale" s2 (f64/ (fabs (peak-of w 0 nk 0.0)) 2688.0)) 0)
+    (fp4-blocks g blk w q sc (if nv (rf s2 0) 1.0) 0 (fx/ nk blk))
+    (h/ok name (call g (cat name "DECODE") (append quant (list hd n k))))
+    (fp4-weights! dense q sc (if nv (rf s2 0) 1.0) blk 0 nk)
+    (same-f32 g (cat name "DECODE") dense d 0 nk)
+    (edges g name d (fx* nk 4))
+    (dense-cells! want x dense n k 0 cells)
+    (h/ok name (call g (cat name "GEMM") (cons hx (append quant (list hy m n k)))))
+    (same-f32 g (cat name "GEMM") want y 0 cells)
+    (edges g name y (fx* cells 4))
+    (drop! g (append (list hw hx hd hy h2) (if nv (list (car quant) (cadr quant)) quant)))))
+;; INT4 and FP4 matrices with n rows.
+(def-sweep int4-rows ((g Rig)) n
+  (progn
+    (int4-case g 32 3 n 96 1)
+    (int4-case g 64 1 n 64 0)
+    (int4-case g 128 2 n 128 0)
+    (fp4-case g nil 3 n 96)
+    (fp4-case g t 3 n 48)))
+
+;; ---- FP8 elements and embedding tables ----
+
+;; Group of element i for the tensor, row and block128 scale modes.
+(def- scale-group ((mode i64) (cols i64) (i i64)) -> i64
+  (cond ((fx= mode 0) 0) ((fx= mode 1) (fx/ i cols))
+        (t (fx+ (fx* (fx/ i cols) (fx/ (fx+ cols 127) 128)) (fx/ (fxmod i cols) 128)))))
+;; Largest magnitude in a group.
+(def- group-peak ((x i64) (mode i64) (cols i64) (grp i64) (i i64) (n i64) (best f64)) -> f64 !ffi
+  (if (fx>= i n)
+    best
+    (group-peak x mode cols grp (fx+ i 1) n
+      (if (and (fx= (scale-group mode cols i) grp) (f64> (fabs (rf x i)) best)) (fabs (rf x i)) best))))
+;; Requires amax scales, which are 1 for a zero group.
+(def-loop amax-are ((g Rig) (sc i64) (x i64) (e5 bool) (mode i64) (cols i64) (len i64))
+  (let* ((top (group-peak x mode cols i 0 len 0.0))
+         (want (if (f64= top 0.0) 1.0 (r32 (f64/ top (if e5 57344.0 448.0))))))
+    (must g (f64= (rf sc i) want) "FP8 amax scale " (str i) ": " (str (rf sc i)) ", want " (str want))))
+;; Requires the code of x / scale and its product with the scale.
+(def-loop fp8-elements ((g Rig) (x i64) (q i64) (d i64) (sc i64) (e5 bool) (mode i64) (cols i64))
+  (let* ((s (rf sc (scale-group mode cols i))) (c (fp8-code e5 (f64/ (rf x i) s))) (v (fp8-value e5 (fxand c 127))))
+    (must g (fx= (ffi-read-u8 q i) c) "FP8 element " (str i) ": code " (str (ffi-read-u8 q i)) ", want " (str c))
+    (must g (fx= (ffi-read-u32 d (fx* i 4)) (f64->f32-bits (f64* (if (fx>= c 128) (f64* -1.0 v) v) s)))
+          "FP8 decoded element " (str i))))
+;; Two rows through amax, quantize and dequantize in one format, scale mode and input dtype.
+(def-loop narrow! ((dst i64) (x i64))
+  (let ((b (fxshr (ffi-read-u32 x (fx* i 4)) 16)))
+    (ffi-write-u16 dst (fx* i 2) b)
+    (wf x i (f32-bits->f64 (fx* b 65536)))))
+;; Runs the three verbs on [2, cols].
+(def- fp8-element-case ((g Rig) (e5 bool) (mode i64) (bf16 bool) (cols i64)) -> i64 (!actors !ffi !try)
+  (let* ((n (fx* 2 cols)) (x (in-buf g 0 (fx* n 4))) (y (in-buf g 1 (fx* n 2))) (blocks (fx/ (fx+ cols 127) 128))
+         (fmt (if e5 "E5M2" "E4M3")) (name (case mode (0 "tensor") (1 "row") (else "block128")))
+         (shape (case mode (0 nil) (1 '(2)) (else (list 2 blocks))))
+         (hx (if bf16 (wrap (rig-st g) (rt/DT-BF16) (list 2 cols) y) (f32s g (list 2 cols) x))))
+    (fill-f32! x 0 n cols)
+    (if bf16 (narrow! y x 0 n) 0)
+    (let* ((sc (made g "FP8_AMAX_SCALE" (list hx (if e5 "e5m2" "e4m3") name)))
+           (sp (data-of g "FP8 amax" sc (rt/DT-F32) shape)) (q (made g (cat "FP8_QUANTIZE_" fmt) (list hx sc name)))
+           (d (made g (cat "FP8_DEQUANTIZE_" fmt) (list q sc name))))
+      (amax-are g sp x e5 mode cols n 0 (case mode (0 1) (1 2) (else (fx* 2 blocks))))
+      (fp8-elements g x (data-of g "FP8 codes" q (rt/DT-U8) (list 2 cols))
+        (data-of g "FP8 values" d (rt/DT-F32) (list 2 cols)) sp e5 mode cols 0 n)
+      (drop! g (list hx sc q d)))))
+;; Both formats, every scale mode and both input dtypes at each width.
+(def-sweep fp8-tails ((g Rig)) cols
+  (progn
+    (fp8-element-case g nil 0 nil cols)
+    (fp8-element-case g nil 1 t cols)
+    (fp8-element-case g nil 2 nil cols)
+    (fp8-element-case g t 0 t cols)
+    (fp8-element-case g t 1 nil cols)
+    (fp8-element-case g t 2 t cols)))
+
+;; Smallest and largest of n values.
+(def- low-of ((x i64) (i i64) (n i64) (best f64)) -> f64 !ffi
+  (if (fx>= i n) best (low-of x (fx+ i 1) n (if (f64< (rf x i) best) (rf x i) best))))
+(def- high-of ((x i64) (i i64) (n i64) (best f64)) -> f64 !ffi
+  (if (fx>= i n) best (high-of x (fx+ i 1) n (if (f64> (rf x i) best) (rf x i) best))))
+;; Requires the codes of row r of a table, with the f64 scale, and stores the decoded row at out.
+(def-loop table-row ((g Rig) (bits i64) (x i64) (q i64) (out i64) (mn f64) (scale f64))
+  (let* ((top (if (fx= bits 4) 15 255)) (b (ffi-read-u8 q (if (fx= bits 4) (fx/ i 2) i)))
+         (c (if (fx= bits 4) (if (fx= (fxand i 1) 0) (fxand b 15) (fxshr b 4)) b))
+         (want (if (f64= scale 0.0)
+                 0
+                 (clamp (f64->int (f64-floor (f64+ (f64/ (f64- (rf x i) mn) scale) 0.5))) 0 top))))
+    (must g (fx= c want) "INT" (str bits) " table column " (str i) ": code " (str c) ", want " (str want))
+    (wf out i (f64+ (r32 (f64* (f64 c) (r32 scale))) mn))))
+;; Requires the params and codes of each row, and a zero padding nibble in odd INT4 rows.
+(def-loop table-rows ((g Rig) (bits i64) (x i64) (q i64) (sc i64) (out i64) (dim i64) (stride i64))
+  (let* ((p (fx+ x (fx* (fx* i dim) 4))) (mn (low-of p 1 dim (rf p 0)))
+         (scale (f64/ (f64- (high-of p 1 dim (rf p 0)) mn) (if (fx= bits 4) 15.0 255.0))))
+    (must g (and (f64= (rf sc (fx* 2 i)) (r32 scale)) (f64= (rf sc (fx+ 1 (fx* 2 i))) mn)) "INT" (str bits)
+          " params of row " (str i))
+    (table-row g bits p (fx+ q (fx* i stride)) (fx+ out (fx* (fx* i dim) 4)) mn scale 0 dim)
+    (if (fx= (fx+ (fxand dim 1) bits) 5)
+      (must g (fx< (ffi-read-u8 q (fx- (fx* (fx+ i 1) stride) 1)) 16) "INT4 padding nibble of row " (str i))
+      0)))
+;; Batch of three bags over one table that reads row 2, then 0, then 1.
+(def- table-batch ((g Rig)) -> (list i64) !ffi
+  (let ((ro (put-words! (in-buf g 5 16) 0 '(0 3))) (ix (put-words! (in-buf g 6 24) 0 '(2 0 1)))
+        (bo (put-words! (in-buf g 7 32) 0 '(0 1 2 3))) (st (rig-st g)))
+    (list (wrap st (rt/DT-I64) '(2) ro) (wrap st (rt/DT-I64) '(3) ix) (wrap st (rt/DT-I64) '(4) bo))))
+;; Packs a table and pools single rows of it, which decodes them.
+(def- table-case ((g Rig) (bits i64) (dim i64)) -> i64 (!actors !ffi !try)
+  (let* ((n (fx* 3 dim)) (x (in-buf g 0 (fx* n 4))) (hx (f32s g (list 3 dim) x)) (want (in-buf g 1 (fx* n 4)))
+         (rows (in-buf g 2 (fx* n 4))) (stride (if (fx= bits 4) (fx/ (fx+ dim 1) 2) dim)) (csr (table-batch g)))
+    (fill-f32! x 0 n dim)
+    (let* ((r (h/ok "TBE pack" (call g "TBE_QUANT_PACK" (list hx 3 dim bits))))
+           (q (data-of g "TBE codes" (car r) (rt/DT-U8) (list 3 stride)))
+           (sc (data-of g "TBE params" (cdr r) (rt/DT-F32) '(3 2)))
+           (out (made g "TBE_QUANT_FWD" (cons (car r) (cons (cdr r) (append csr (list "none" 3 1 dim bits 0)))))))
+      (table-rows g bits x q sc rows dim stride 0 3)
+      (rt/rt-memcpy want (fx+ rows (fx* (fx* 2 dim) 4)) (fx* dim 4))
+      (rt/rt-memcpy (fx+ want (fx* dim 4)) rows (fx* (fx* 2 dim) 4))
+      (same-f32 g "TBE forward" want (data-of g "TBE forward" out (rt/DT-F32) (list 3 1 dim)) 0 n)
+      (drop! g (cons hx (cons out (cons (car r) (cons (cdr r) csr))))))))
+;; Both integer formats at each width.
+(def-sweep table-tails ((g Rig)) dim (progn (table-case g 8 dim) (table-case g 4 dim)))
+
+;; ---- Block dot products ----
+
+;; Random blocks with scales 1/2, 1 or 2, and the exact sum of scale * code * x over the first n weights. fmt 0 is
+;; Q8_0, 1 is Q4_0 and 2 is Q4_G32, whose f32 scales are stored apart.
+(def-loop block-scales! ((q i64) (sc i64) (fmt i64))
+  (let ((v (pow2 (fx- (fxmod i 3) 1))))
+    (if (fx= fmt 2) (wf sc i v) (ffi-write-u16 q (fx* i (if (fx= fmt 0) 34 18)) (half-bits v)))))
+;; Exact sum over the first n weights.
+(def- block-dot ((q i64) (x i64) (fmt i64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n)
+    acc
+    (let* ((b (fx/ i 32))
+           (c (if (fx= fmt 2)
+                (group-code 32 q i)
+                (raw-code (fx= fmt 0) (fx+ q (fx* b (if (fx= fmt 0) 34 18))) (fxand i 31)))))
+      (block-dot q x fmt (fx+ i 1) n (f64+ acc (f64* (f64* (pow2 (fx- (fxmod b 3) 1)) (f64 c)) (rf x i)))))))
+;; One length in format i.
+(def-loop block-dots ((g Rig) (len i64))
+  (let* ((nb (fx/ (fx+ len 31) 32)) (bytes (fx* nb (case i (0 34) (1 18) (else 16)))) (q (in-buf g 0 bytes))
+         (sc (in-buf g 1 (fx* nb 4))) (x (in-buf g 2 (fx* len 4))))
+    (fill-u8! q 0 bytes 255 0 len)
+    (block-scales! q sc i 0 nb)
+    (fill-f32! x 0 len len)
+    (let ((got (case i
+                 (0 (sk/simd-q8-0-dot-f32 q x len))
+                 (1 (sk/simd-q4-0-dot-f32 q x len))
+                 (else (sk/simd-q4-g32-dot-f32 q sc x len)))) (want (block-dot q x i 0 len 0.0)))
+      (must g (f64= got want) "block dot of format " (str i) " over " (str len) ": " (str got) ", want "
+            (str want)))))
+;; All three formats at each length.
+(def-sweep dot-tails ((g Rig)) len (block-dots g len 0 3))
+
+;; ---- Order of accumulation ----
+
+;; Stores vals at the given positions.
+(def- spikes! ((p i64) (at (list i64)) (vals (list f64))) -> i64 !ffi
+  (if (null at) p (progn (wf p (car at) (car vals)) (spikes! p (cdr at) (cdr vals)))))
+;; Requires one f32 result in every bit.
+(def- one-is ((g Rig) (label str) (p i64) (want f64)) -> i64 !ffi
+  (must g (fx= (ffi-read-u32 p 0) (f64->f32-bits want)) label ": " (str (rf p 0)) ", want " (str want)))
+
+;; Three blocks whose terms are +-C, +-C and c with c lost next to C. The sum is c when the two C cancel first and 0
+;; when c meets a C first, so any other order of blocks gives the wrong one of the two.
+(def- ggml-order ((g Rig) (q8 bool) (xs (list f64)) (want f64)) -> i64 (!actors !ffi !try)
+  (let* ((peak (if q8 127.0 -8.0)) (x (f32-in g 0 96 nil)) (a (f32-in g 1 96 nil)) (at '(0 32 64))
+         (hx (f32s g '(1 96) x)) (ha (f32s g '(1 96) a)))
+    (spikes! x at (list peak peak peak))
+    (spikes! a at xs)
+    (let* ((raw (made g "QD_QUANTIZE" (list (if q8 "ggml_q8_0" "ggml_q4_0") hx 1 96)))
+           (p (pack-blocks g q8 raw (data-of g "order" raw (rt/DT-U8) (list 1 (if q8 102 54))) 1 3 0))
+           (out (made g "QGEMM" (list (mode-name (if q8 3 4)) ha (car p) (cdr p) 1 1 96))))
+      (one-is g (if q8 "Q8_0 block order" "Q4_0 block order") (data-of g "order" out (rt/DT-F32) '(1 1))
+              (f64* peak want))
+      (drop! g (list hx ha raw (car p) (cdr p) out)))))
+
+;; One output of a groupwise product with every weight 1, and activations at three positions.
+(def- group-order ((g Rig) (group i64) (k i64) (at (list i64)) (xs (list f64)) (want f64)) -> i64 (!actors !ffi !try)
+  (let* ((nib (fx> group 0)) (w (in-buf g 0 (if nib (fx/ k 2) k))) (ng (if nib (fx/ k group) 1))
+         (sc (in-buf g 1 (fx* ng 4))) (a (f32-in g 2 k nil)) (hw (u8s g (list (if nib (fx/ k 2) k)) w))
+         (hs (f32s g (list ng) sc)) (ha (f32s g (list k) a)))
+    (rt/rt-memset w (if nib 153 1) (if nib (fx/ k 2) k))
+    (put-f32! sc 0 (reps-f 1.0 ng))
+    (spikes! a at xs)
+    (let ((out (made g "QGEMM" (list (mode-name group) ha hw hs 1 1 k))))
+      (one-is g (cat (mode-name group) " order k=" (str k)) (data-of g "order" out (rt/DT-F32) '(1 1)) want)
+      (drop! g (list hw hs ha out)))))
+
+;; QUANT_INT4_GEMM adds in strict K order, with no lanes.
+(def- int4-order ((g Rig) (at (list i64)) (want f64)) -> i64 (!actors !ffi !try)
+  (let* ((x (f32-in g 0 32 nil)) (q (in-buf g 1 16)) (z (in-buf g 2 1)) (sc (f32-in g 3 1 '(1.0)))
+         (y (out-buf g 4 4 0)) (big (pow2 60))
+         (hs (list (f32s g '(1 32) x) (u8s g '(1 16) q) (u8s g '(1 1) z) (f32s g '(1 1) sc) (f32s g '(1 1) y))))
+    (rt/rt-memset q 17 16)
+    (ffi-write-u8 z 0 0)
+    (spikes! x at (list big (f64- 0.0 big) 1.0))
+    (h/ok "INT4 order" (call g "QUANT_INT4_GEMM" (append hs '(1 1 32 32))))
+    (one-is g "INT4 strict order" y want)
+    (edges g "INT4 order" y 4)
+    (drop! g hs)))
+
+;; Both FP4 products add in strict K order as well. Every weight is 1.
+(def- fp4-order ((g Rig) (nv bool) (at (list i64)) (want f64)) -> i64 (!actors !ffi !try)
+  (let* ((x (f32-in g 0 32 nil)) (q (in-buf g 1 16)) (sc (in-buf g 2 2)) (s2 (f32-in g 3 1 '(1.0)))
+         (y (out-buf g 4 4 0)) (big (pow2 60)) (hx (f32s g '(1 32) x)) (hq (u8s g '(1 16) q))
+         (hs (u8s g (if nv '(1 2) '(1 1)) sc)) (h2 (f32s g '(1) s2)) (hy (f32s g '(1 1) y)))
+    (rt/rt-memset q 34 16)
+    (rt/rt-memset sc (if nv 56 127) 2)
+    (spikes! x at (list big (f64- 0.0 big) 1.0))
+    (h/ok "FP4 order"
+          (call g (if nv "QUANT_NVFP4_GEMM" "QUANT_MXFP4_GEMM")
+                (append (if nv (list hx hq hs h2 hy) (list hx hq hs hy)) '(1 1 32))))
+    (one-is g "FP4 strict order" y want)
+    (edges g "FP4 order" y 4)
+    (drop! g (list hx hq hs h2 hy))))
+;; Both FP8 products add blocks of 128 in order: codes +-1 times block scales.
+(def- fp8-order ((g Rig) (codes (list i64)) (scales (list f64)) (want f64)) -> i64 (!actors !ffi !try)
+  (let* ((a (in-buf g 0 384)) (b (in-buf g 1 384)) (sa (f32-in g 2 3 scales)) (sb (f32-in g 3 1 '(1.0)))
+         (ins (list (u8s g '(1 384) a) (u8s g '(1 384) b) (f32s g '(1 3) sa) (f32s g '(1) sb)))
+         (args (append ins '(1 1 384 "NT"))))
+    (rt/rt-memset a 0 384)
+    (rt/rt-memset b 56 384)
+    (ffi-write-u8 a 5 (car codes))
+    (ffi-write-u8 a 133 (cadr codes))
+    (ffi-write-u8 a 383 (nth 2 codes))
+    (let ((ref (made g "FP8_GEMM_CPU" args)) (fast (made g "FP8_GEMM_CPU_FAST" args)))
+      (one-is g "FP8 block order" (data-of g "order" ref (rt/DT-F32) '(1 1)) want)
+      (one-is g "fast FP8 block order" (data-of g "order" fast (rt/DT-F32) '(1 1)) want)
+      (drop! g (cons ref (cons fast ins))))))
+
+;; A bag adds its rows in index order, in f32. Constant rows decode to their bias exactly.
+(def- bag-order ((g Rig) (order (list i64)) (want f64)) -> i64 (!actors !ffi !try)
+  (let* ((st (rig-st g)) (hx (f32s g '(3 1) (f32-in g 0 3 '(33554432.0 -33554432.0 1.0))))
+         (i64s (lambda ((k i64) (xs (list i64))) -> i64
+                 (wrap st (rt/DT-I64) (list (length xs)) (put-words! (in-buf g k (fx* 8 (length xs))) 0 xs))))
+         (csr (list (i64s 5 '(0 3)) (i64s 6 order) (i64s 7 '(0 3))))
+         (r (h/ok "bag order" (call g "TBE_QUANT_PACK" (list hx 3 1 8))))
+         (out (made g "TBE_QUANT_FWD" (cons (car r) (cons (cdr r) (append csr '("none" 1 1 1 8 0)))))))
+    (one-is g "bag order" (data-of g "order" out (rt/DT-F32) '(1 1 1)) want)
+    (drop! g (cons hx (cons out (cons (car r) (cons (cdr r) csr)))))))
+
+;; Every documented order: blocks, interleaved lanes, strict K order, depth blocks and bags.
+(def- order-cases ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((big (pow2 60)) (neg (f64- 0.0 big)) (c (f64* 127.0 (pow2 -20))) (top (f64* 127.0 8192.0))
+         (low (f64- 0.0 top)))
+    ;; With activation scales 2^13 and 2^-20, c is 127 * 2^-20 and the lost bit is 33 places down, past f32 but not
+    ;; f64.
+    (ggml-order g t (list top low c) c)
+    (ggml-order g t (list top c low) 0.0)
+    (ggml-order g t (list c top low) 0.0)
+    (ggml-order g nil (list top low c) c)
+    (ggml-order g nil (list c top low) -0.0)
+    (ggml-order g nil (list top c low) -0.0)
+    (group-order g 32 96 '(0 32 64) (list big neg 1.0) 1.0)
+    (group-order g 32 96 '(0 32 64) (list big 1.0 neg) 0.0)
+    (group-order g 32 96 '(0 32 64) (list 1.0 big neg) 0.0)
+    (group-order g 64 192 '(0 64 128) (list big neg 1.0) 1.0)
+    (group-order g 128 384 '(0 128 256) (list big 1.0 neg) 0.0)
+    ;; Inside a run, element i goes to sum i mod 8, so 0 and 8 cancel before 1 joins. Past the last eight, order is
+    ;; strict.
+    (group-order g 0 16 '(0 1 8) (list big 1.0 neg) 1.0)
+    (group-order g 0 11 '(0 8 9) (list big neg 1.0) 1.0)
+    (group-order g 0 11 '(0 8 9) (list big 1.0 neg) 0.0)
+    (int4-order g '(0 8 1) 0.0)
+    (int4-order g '(0 1 2) 1.0)
+    (int4-order g '(1 2 0) 0.0)
+    ;; The 1 shares a byte with -C, so adding a byte's two products before the sum would lose it.
+    (int4-order g '(1 2 3) 1.0)
+    (fp4-order g nil '(1 2 3) 1.0)
+    (fp4-order g nil '(0 8 1) 0.0)
+    (fp4-order g t '(1 2 3) 1.0)
+    (fp4-order g t '(0 16 1) 0.0)
+    (fp8-order g '(56 184 56) (list big big 1.0) 1.0)
+    (fp8-order g '(56 56 184) (list big 1.0 big) 0.0)
+    (bag-order g '(0 1 2) 1.0)
+    (bag-order g '(0 2 1) 0.0)
+    (bag-order g '(2 0 1) 0.0)))
+
+;; ---- Refusals ----
+
+;; Requires that each output, given as address then size, is untouched.
+(def- all-untouched ((g Rig) (label str) (outs (list i64))) -> i64 !ffi
+  (if (null outs) 0 (progn (untouched g label (car outs) (cadr outs)) (all-untouched g label (cddr outs)))))
+;; A refused call that names caller-owned outputs.
+(def- deny ((g Rig) (outs (list i64)) (code str) (reason str) (verb str) (args (list any))) -> i64 (!actors !ffi !try)
+  (progn (refuse g code reason verb args) (all-untouched g (cat verb " " reason) outs)))
+;; Runs refusals given as rows of code, reason, verb and arguments.
+(def- denials ((g Rig) (outs (list i64)) (rows (list (list any)))) -> i64 (!actors !ffi !try)
+  (if (null rows)
+    0
+    (let ((r (car rows)))
+      (deny g outs (str (nth 0 r)) (str (nth 1 r)) (str (nth 2 r)) (nth 3 r))
+      (denials g outs (cdr rows)))))
+;; Replaces element i of a list.
+(def- swap ((xs (list any)) (i i64) (v any)) -> (list any)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (swap (cdr xs) (fx- i 1) v))))
+;; Writes raw f32 bits, so a signaling NaN stays one.
+(def- put-bits! ((p i64) (i i64) (bits i64)) -> i64 !ffi
+  (progn (ffi-write-u16 p (fx* i 4) (fxand bits 65535)) (ffi-write-u16 p (fx+ 2 (fx* i 4)) (fxshr bits 16)) 0))
+
+;; Every quantizer that must refuse a nonfinite [2,64] input, wherever the bad value sits. mx and nv are the FP4
+;; calls.
+(def- encoders-refuse ((g Rig) (hx i64) (mx (list any)) (nv (list any)) (outs (list i64))) -> i64 (!actors !ffi !try)
+  (progn
+    (denials g outs
+      (list (list "ERR_INVALID_ARG" "FP4 input must be finite" "QUANT_MXFP4_ENCODE" mx)
+            (list "ERR_INVALID_ARG" "FP4 input must be finite" "QUANT_NVFP4_ENCODE" nv)
+            (list "NON_FINITE" "QD_QUANTIZE source" "QD_QUANTIZE" (list "ggml_q8_0" hx 2 64))
+            (list "NON_FINITE" "QD_QUANTIZE source" "QD_QUANTIZE" (list "ggml_q4_0" hx 2 64))
+            (list "NON_FINITE" "QUANT_PACK source" "QUANT_PACK_W" (list "q8_0" hx 2 64 0))
+            (list "NON_FINITE" "QUANT_PACK source" "QUANT_PACK_S" (list "q8_0" hx 2 64 0))
+            (list "NON_FINITE" "QUANT_PACK source" "QUANT_PACK_W" (list "q4_g32" hx 2 64 32))
+            (list "NON_FINITE" "QUANT_PACK source" "QUANT_PACK_S" (list "q4_g64" hx 2 64 64))
+            (list "ERR_INVALID_ARG" "non-finite weight" "TBE_QUANT_PACK" (list hx 2 64 8))
+            (list "ERR_INVALID_ARG" "non-finite weight" "TBE_QUANT_PACK" (list hx 2 64 4))))))
+;; Plants one bad value at each position.
+(def-sweep bad-places ((g Rig) (x i64) (bits i64) (hx i64) (mx (list any)) (nv (list any)) (outs (list i64))) at
+  (let ((old (ffi-read-u32 x (fx* at 4))))
+    (put-bits! x at bits)
+    (encoders-refuse g hx mx nv outs)
+    (put-bits! x at old)))
+;; Plants each bad value at the ends of the first block, a later block, the first row and the matrix.
+(def-sweep bad-values ((g Rig) (x i64) (hx i64) (mx (list any)) (nv (list any)) (outs (list i64))) bits
+  (bad-places g x bits hx mx nv outs '(0 17 31 32 63 127)))
+;; Quiet and signaling NaNs and infinities of both signs.
+(def- BAD-BITS () -> (list i64) '(2143289344 2141192192 4290772993 4286578689 2139095040 4286578688))
+
+;; FP4 encoders: nonfinite input anywhere, then shapes, dtypes, counts and aliased outputs.
+(def- fp4-encode-refusals ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((x (in-buf g 0 512)) (q (out-buf g 1 64 0)) (sc (out-buf g 2 4 0)) (s8 (out-buf g 3 8 0))
+         (s2 (out-buf g 4 4 0)) (outs (list q 64 sc 4 s8 8 s2 4)) (hx (f32s g '(2 64) x)) (hq (u8s g '(2 32) q))
+         (hs (u8s g '(2 2) sc)) (h8 (u8s g '(2 4) s8)) (h2 (f32s g '(1) s2)) (hb (u8s g '(2 32) x))
+         (hc (u8s g '(2 2) q)) (mx (list hx hq hs 2 64)) (nv (list hx hq h8 h2 2 64)))
+    (fill-f32! x 0 128 4)
+    (bad-values g x hx mx nv outs (BAD-BITS))
+    (denials g outs
+      (list (list "ERR_SHAPE" "divisible by block" "QUANT_MXFP4_ENCODE" (swap mx 4 48))
+            (list "ERR_SHAPE" "divisible by block" "QUANT_NVFP4_ENCODE" (swap nv 5 63))
+            (list "ERR_SHAPE" "positive dimensions" "QUANT_MXFP4_ENCODE" (swap mx 3 -2))
+            (list "ERR_SHAPE" "positive dimensions" "QUANT_NVFP4_ENCODE" (swap nv 5 0))
+            (list "ERR_SHAPE" "wrong shape for w" "QUANT_MXFP4_ENCODE" (swap mx 4 32))
+            (list "ERR_SHAPE" "wrong shape for s" "QUANT_NVFP4_ENCODE" (swap nv 2 hs))
+            (list "ERR_DTYPE" "wrong dtype for w" "QUANT_MXFP4_ENCODE" (swap mx 0 hq))
+            (list "ERR_DTYPE" "wrong dtype for s2" "QUANT_NVFP4_ENCODE" (swap nv 3 hs))
+            (list "ERR_INVALID_ARG" "wrong number" "QUANT_MXFP4_ENCODE" (cdr mx))
+            (list "ERR_INVALID_ARG" "aliases" "QUANT_MXFP4_ENCODE" (swap mx 1 hb))
+            (list "ERR_INVALID_ARG" "aliases" "QUANT_MXFP4_ENCODE" (swap mx 2 hc))
+            (list "ERR_NOT_FOUND" "invalid tensor handle" "QUANT_NVFP4_ENCODE" (swap nv 3 999999))))
+    (drop! g (list hx hq hs h8 h2 hb hc))))
+
+;; Runs one refusal with byte i of p replaced, then restores it.
+(def- deny-byte ((g Rig) (outs (list i64)) (p i64) (i i64) (v i64) (reason str) (verb str) (args (list any)))
+    -> i64 (!actors !ffi !try)
+  (let ((old (ffi-read-u8 p i)))
+    (ffi-write-u8 p i v)
+    (deny g outs "ERR_INVALID_ARG" reason verb args)
+    (ffi-write-u8 p i old)
+    0))
+;; The same with f32 element i of p, for a negative, NaN and infinite value, and zero where the format forbids it.
+(def- deny-f32 ((g Rig) (outs (list i64)) (p i64) (i i64) (zero bool) (reason str) (verb str) (args (list any)))
+    -> i64 (!actors !ffi !try)
+  (let ((old (rf p i)))
+    (wf p i -1.0)
+    (deny g outs "ERR_INVALID_ARG" reason verb args)
+    (wf p i (NAN))
+    (deny g outs "ERR_INVALID_ARG" reason verb args)
+    (wf p i (INF))
+    (deny g outs "ERR_INVALID_ARG" reason verb args)
+    (wf p i (f64- 0.0 (INF)))
+    (deny g outs "ERR_INVALID_ARG" reason verb args)
+    (wf p i 0.0)
+    (if zero (deny g outs "ERR_INVALID_ARG" reason verb args) 0)
+    (wf p i old)))
+
+;; FP4 decoders and products: a reserved scale in the last block, a bad tensor scale, and an output over an input.
+(def- fp4-read-refusals ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((q (in-buf g 0 64)) (sc (in-buf g 1 4)) (s8 (in-buf g 2 8)) (s2 (f32-in g 3 1 '(1.0)))
+         (x (f32-in g 4 128 nil)) (d (out-buf g 5 512 0)) (y (out-buf g 6 16 0)) (outs (list d 512 y 16))
+         (hq (u8s g '(2 32) q)) (hs (u8s g '(2 2) sc)) (h8 (u8s g '(2 4) s8)) (h2 (f32s g '(1) s2))
+         (hx (f32s g '(2 64) x)) (hd (f32s g '(2 64) d)) (hy (f32s g '(2 2) y)) (ho (f32s g '(2 2) q))
+         (md (list hq hs hd 2 64)) (nd (list hq h8 h2 hd 2 64)) (mg (list hx hq hs hy 2 2 64))
+         (ng (list hx hq h8 h2 hy 2 2 64)))
+    (rt/rt-memset q 17 64)
+    (rt/rt-memset sc 127 4)
+    (rt/rt-memset s8 56 8)
+    (deny-byte g outs sc 3 255 "invalid FP4 block scale" "QUANT_MXFP4_DECODE" md)
+    (deny-byte g outs sc 3 255 "invalid FP4 block scale" "QUANT_MXFP4_GEMM" mg)
+    (deny-byte g outs s8 7 127 "invalid FP4 block scale" "QUANT_NVFP4_DECODE" nd)
+    (deny-byte g outs s8 7 128 "invalid FP4 block scale" "QUANT_NVFP4_GEMM" ng)
+    (deny-f32 g outs s2 0 t "invalid NVFP4 macro-scale" "QUANT_NVFP4_DECODE" nd)
+    (deny-f32 g outs s2 0 t "invalid NVFP4 macro-scale" "QUANT_NVFP4_GEMM" ng)
+    (denials g outs
+      (list (list "ERR_SHAPE" "divisible by block" "QUANT_MXFP4_DECODE" (swap md 4 33))
+            (list "ERR_SHAPE" "wrong shape for y" "QUANT_MXFP4_GEMM" (swap mg 3 hd))
+            (list "ERR_SHAPE" "positive dimensions" "QUANT_NVFP4_GEMM" (swap ng 5 -1))
+            (list "ERR_DTYPE" "wrong dtype for q" "QUANT_NVFP4_DECODE" (swap nd 0 hd))
+            (list "ERR_INVALID_ARG" "aliases" "QUANT_MXFP4_GEMM" (swap mg 3 ho))))
+    (all-bytes g "aliased FP4 weights" q 17 0 64)
+    (drop! g (list hq hs h8 h2 hx hd hy ho))))
+
+;; INT4: a code or zero point of 16 in the last cell, a bad scale in the last group, group widths and shapes.
+(def- int4-refusals ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((u (in-buf g 0 128)) (q (in-buf g 1 64)) (z (in-buf g 2 4)) (sc (f32-in g 3 4 '(1.0 0.0 2.0 3.0)))
+         (x (f32-in g 4 128 nil)) (p (out-buf g 5 64 0)) (v (out-buf g 6 128 0)) (y (out-buf g 7 16 0))
+         (outs (list p 64 v 128 y 16)) (hu (u8s g '(2 64) u)) (hq (u8s g '(2 32) q)) (hz (u8s g '(2 2) z))
+         (hs (f32s g '(2 2) sc)) (hx (f32s g '(2 64) x)) (hp (u8s g '(2 32) p)) (hv (u8s g '(2 64) v))
+         (hy (f32s g '(2 2) y)) (ho (f32s g '(2 2) sc)) (pk (list hu hp 2 64 32)) (un (list hq hv 2 64 32))
+         (ge (list hx hq hz hs hy 2 2 64 32)))
+    (rt/rt-memset u 5 128)
+    (rt/rt-memset q 85 64)
+    (rt/rt-memset z 5 4)
+    (deny-byte g outs u 127 16 "must be u4 codes" "QUANT_INT4_PACK" pk)
+    (deny-byte g outs u 0 255 "must be u4 codes" "QUANT_INT4_PACK" pk)
+    (deny-byte g outs z 3 16 "zero-points must be u4" "QUANT_INT4_GEMM" ge)
+    (deny-f32 g outs sc 3 nil "invalid INT4 scale" "QUANT_INT4_GEMM" ge)
+    (denials g outs
+      (list (list "ERR_INVALID_ARG" "G must be" "QUANT_INT4_PACK" (swap pk 4 16))
+            (list "ERR_INVALID_ARG" "G must be" "QUANT_INT4_UNPACK" (swap un 4 0))
+            (list "ERR_INVALID_ARG" "G must be" "QUANT_INT4_GEMM" (swap ge 8 -32))
+            (list "ERR_SHAPE" "divisible by block" "QUANT_INT4_PACK" (swap pk 4 128))
+            (list "ERR_SHAPE" "divisible by block" "QUANT_INT4_UNPACK" (swap un 3 63))
+            (list "ERR_SHAPE" "positive dimensions" "QUANT_INT4_GEMM" (swap ge 6 -2))
+            (list "ERR_SHAPE" "wrong shape for z" "QUANT_INT4_GEMM" (swap ge 8 64))
+            (list "ERR_DTYPE" "wrong dtype for s" "QUANT_INT4_GEMM" (swap ge 3 hz))
+            (list "ERR_INVALID_ARG" "wrong number" "QUANT_INT4_GEMM" (cdr ge))
+            (list "ERR_INVALID_ARG" "aliases" "QUANT_INT4_GEMM" (swap ge 4 ho))))
+    (one-is g "aliased INT4 scale" sc 1.0)
+    (drop! g (list hu hq hz hs hx hp hv hy ho))))
+
+;; Refuses a call to both W8A8 verbs, which share arguments. The plain verb's reason comes first.
+(def- deny-w8 ((g Rig) (outs (list i64)) (code str) (slow str) (fast str) (args (list any)))
+    -> i64 (!actors !ffi !try)
+  (progn (deny g outs code slow "QUANT_W8A8_GEMM" args) (deny g outs code fast "QUANT_W8A8_GEMM_FAST" args)))
+;; W8A8: scales, dimensions, the depth bound, shapes, dtypes, aliasing and null storage.
+(def- w8a8-refusals ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((a (in-buf g 0 6)) (w (in-buf g 1 6)) (sa (f32-in g 2 2 '(1.0 2.0))) (sw (f32-in g 3 2 '(1.0 2.0)))
+         (y (out-buf g 5 16 0)) (outs (list y 16)) (st (rig-st g)) (ha (u8s g '(2 3) a)) (hw (u8s g '(2 3) w))
+         (hs (f32s g '(2) sa)) (ht (f32s g '(2) sw)) (hy (f32s g '(2 2) y)) (h1 (f32s g '(2 1) sa))
+         (hz (wrap st (rt/DT-U8) '(0 3) 0)) (hf (f32s g '(1) sw)) (hv (u8s g '(1 3) w))
+         (ok (list ha hw hs ht hy 2 2 3)))
+    (rt/rt-memset a 1 6)
+    (rt/rt-memset w 1 6)
+    (deny-f32 g outs sa 1 nil "invalid W8A8 scale" "QUANT_W8A8_GEMM" ok)
+    (deny-f32 g outs sw 1 nil "invalid W8A8 scale" "QUANT_W8A8_GEMM" ok)
+    (deny-f32 g outs sa 1 nil "invalid W8A8 scale" "QUANT_W8A8_GEMM_FAST" ok)
+    (deny-f32 g outs sw 1 nil "invalid W8A8 scale" "QUANT_W8A8_GEMM_FAST" ok)
+    (deny-w8 g outs "ERR_SHAPE" "positive dimensions" "must be positive" (swap ok 5 0))
+    (deny-w8 g outs "ERR_SHAPE" "positive dimensions" "must be positive" (swap ok 6 -2))
+    (deny-w8 g outs "ERR_SHAPE" "positive dimensions" "must be positive" (swap ok 7 -3))
+    ;; 131072 products of -128 by -128 would leave the signed 32-bit range.
+    (deny-w8 g outs "ERR_INVALID_ARG" "accumulation bound" "accumulation bound" (swap ok 7 131072))
+    (deny-w8 g outs "ERR_SHAPE" "wrong shape for a" "wrong shape for a" (swap ok 7 4))
+    (deny-w8 g outs "ERR_SHAPE" "wrong shape for sw" "wrong shape for sw" (swap ok 3 hf))
+    (deny-w8 g outs "ERR_DTYPE" "wrong dtype for sa" "sa must have dtype" (swap ok 2 ha))
+    (deny-w8 g outs "ERR_INVALID_ARG" "wrong number" "wrong number" (cdr ok))
+    (deny-w8 g outs "ERR_INVALID_ARG" "aliases" "aliases" (list ha hv hs hf h1 2 1 3))
+    (deny-w8 g outs "ERR_INVALID_ARG" "must be a host tensor" "no host storage" (swap ok 0 hz))
+    (deny-w8 g outs "ERR_NOT_FOUND" "invalid tensor handle" "invalid tensor handle" (swap ok 4 999999))
+    (h/rejects "null storage for a full tensor" (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) '(2 3) 0)
+      "ERR_INVALID_ARG" "null pointer")
+    (one-is g "aliased W8A8 scale" sa 1.0)
+    (drop! g (list ha hw hs ht hy h1 hz hf hv))))
+
+;; The raw fast kernels check sizes before any address is used: these addresses are all null except the output.
+(def- raw-refusal ((g Rig) (y i64) (label str) (r (pair sym any)) (reason str)) -> i64 !ffi
+  (progn (h/rejects label r "ERR_INVALID_ARG" reason) (untouched g label y 12)))
+;; Negative and impossible sizes, short scale grids, then empty products.
+(def- kernel-refusals ((g Rig)) -> i64 !ffi
+  (let* ((st (rig-st g)) (y (out-buf g 0 12 0)) (huge 72057594037927936)
+         (w8 (lambda ((label str) (m i64) (n i64) (k i64) (reason str)) -> i64
+               (raw-refusal g y label (flg/fast-w8a8-gemm! st m n k 0 0 0 0 y) reason)))
+         (f8 (lambda ((label str) (m i64) (n i64) (k i64) (sa i64) (sb i64) (reason str)) -> i64
+               (raw-refusal g y label (flg/fast-fp8-e4m3-gemm! st nil t m n k 0 0 0 sa 0 sb y) reason))))
+    (w8 "W8A8 m=-1" -1 1 1 "negative")
+    (w8 "W8A8 n=-1" 1 -1 1 "negative")
+    (w8 "W8A8 k=-1" 1 1 -1 "negative")
+    (w8 "W8A8 huge k" 1 2 huge "too large")
+    (w8 "W8A8 huge output" huge huge 1 "too large")
+    (f8 "FP8 m=-1" -1 1 1 0 0 "negative")
+    (f8 "FP8 k=-128" 1 1 -128 0 0 "negative")
+    (f8 "FP8 huge m" huge 1 1 0 0 "too large")
+    (f8 "FP8 one scale block short" 1 3 129 1 0 "does not cover")
+    (f8 "FP8 one scale block short on B" 1 3 257 3 2 "does not cover")
+    (f8 "FP8 negative scale blocks" 1 3 128 0 -1 "does not cover")
+    ;; Empty products: no rows write nothing, and no depth writes exactly the zeros of the output.
+    (h/ok "W8A8 m=0" (flg/fast-w8a8-gemm! st 0 3 5 0 0 0 0 y))
+    (untouched g "W8A8 m=0" y 12)
+    (h/ok "FP8 n=0" (flg/fast-fp8-e4m3-gemm! st nil t 3 0 5 0 0 0 0 0 0 y))
+    (untouched g "FP8 n=0" y 12)
+    (h/ok "W8A8 k=0" (flg/fast-w8a8-gemm! st 1 3 0 0 0 0 0 y))
+    (all-bytes g "W8A8 k=0" y 0 0 12)
+    (edges g "W8A8 k=0" y 12)))
+
+;; Verbs that allocate: scales that leave binary16, nonfinite packs and activations, ids, heads and 64-bit extents.
+(def- ggml-refusals ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((x (f32-in g 0 64 nil)) (hx (f32s g '(2 32) x)) (raw (in-buf g 1 68)) (hr (u8s g '(2 34) raw))
+         (w (in-buf g 2 1024)) (sc (in-buf g 3 64)) (hw (u8s g '(1024) w)) (hs (wrap (rig-st g) (rt/DT-F16) '(32) sc))
+         (ids (in-buf g 4 16)) (hi (wrap (rig-st g) (rt/DT-I64) '(2) ids)) (mx 9223372036854775807)
+         (qd (lambda ((v f64) (fmt str)) -> i64
+               (progn
+                 (wf x 63 v)
+                 (refuse g "NON_FINITE" "QD_QUANTIZE source" "QD_QUANTIZE" (list fmt hx 2 32))
+                 (wf x 63 0.0)))))
+    ;; 65520 is the first scale that rounds to infinity: 127 * 65520 for Q8_0 and 8 * 65520 of either sign for Q4_0.
+    (qd 8321040.0 "ggml_q8_0")
+    (qd -8321040.0 "ggml_q8_0")
+    (qd 524160.0 "ggml_q4_0")
+    (qd -524160.0 "ggml_q4_0")
+    (qd 3.0e38 "ggml_q4_0")
+    (rt/rt-memset raw 0 68)
+    (rt/rt-memset w 128 1024)
+    (rt/rt-memset sc 0 64)
+    (ffi-write-u16 raw 34 31744)
+    (refuse g "NON_FINITE" "fp16 scale" "QD_PACK_S" (list "ggml_q8_0" hr 2 32 0))
+    (ffi-write-u16 raw 34 65025)
+    (refuse g "NON_FINITE" "fp16 scale" "QD_PACK_S" (list "ggml_q8_0" hr 2 32 0))
+    (ffi-write-u16 raw 34 0)
+    (wf x 63 8321040.0)
+    (refuse g "NON_FINITE" "fp16-overflowing block" "QGEMM" (list "ggml_q8_0" hx hw hs 2 2 32))
+    (wf x 63 (NAN))
+    (refuse g "NON_FINITE" "fp16-overflowing block" "QGEMM" (list "ggml_q8_0" hx hw hs 2 2 32))
+    (wf x 63 0.0)
+    (put-words! ids 0 '(1 2))
+    (refuse g "OOB" "out of bounds" "QGATHER" (list "ggml_q8_0" hw hs hi 2 32))
+    (put-words! ids 0 '(0 -1))
+    (refuse g "OOB" "out of bounds" "QGATHER" (list "ggml_q8_0" hw hs hi 2 32))
+    (ffi-write-i64 ids 8 4294967296)
+    (refuse g "OOB" "out of bounds" "QGATHER" (list "ggml_q8_0" hw hs hi 2 32))
+    (ffi-write-i64 ids 8 mx)
+    (refuse g "OOB" "out of bounds" "QGATHER" (list "ggml_q8_0" hw hs hi 2 32))
+    (denials g nil
+      (list (list "BAD_DTYPE" "ids must be" "QGATHER" (list "ggml_q8_0" hw hs hx 2 32))
+            (list "BAD_SHAPE" "size mismatch" "QGATHER" (list "ggml_q4_0" hw hs hi 2 32))))
+    ;; Heads must divide the rows into even counts.
+    (denials g nil
+      (list (list "BAD_ARGS" "invalid args" "QD_PACK_W" (list "ggml_q8_0" hr 2 32 2))
+            (list "BAD_ARGS" "invalid args" "QD_PACK_S" (list "ggml_q8_0" hr 2 32 -1))
+            (list "BAD_SHAPE" "source size" "QD_PACK_W" (list "ggml_q4_0" hr 2 32 0))
+            (list "BAD_SHAPE" "invalid args" "QD_QUANTIZE" (list "ggml_q8_0" hx 2 31))
+            (list "BAD_SHAPE" "invalid args" "QD_QUANTIZE" (list "ggml_q8_0" hx -2 32))
+            (list "BAD_SHAPE" "numel" "QD_QUANTIZE" (list "ggml_q8_0" hx 1 32))
+            (list "BAD_DTYPE" "must be f32" "QD_QUANTIZE" (list "ggml_q8_0" hr 2 32))))
+    ;; Extents at the end of the signed 64-bit range, which a wrapped product would bring back into range.
+    (denials g nil
+      (list (list "OVERFLOW" "overflow" "QD_QUANTIZE" (list "ggml_q4_0" hx mx 32))
+            (list "OVERFLOW" "overflow" "QD_QUANTIZE" (list "ggml_q8_0" hx 1 "9223372036854775776"))
+            (list "OVERFLOW" "overflow" "QD_PACK_W" (list "ggml_q8_0" hr mx 32 0))
+            (list "OVERFLOW" "overflow" "QD_PACK_S" (list "ggml_q4_0" hr mx 32 0))
+            (list "OVERFLOW" "overflow" "QGEMM" (list "ggml_q8_0" hx hw hs 2 mx 32))
+            (list "OVERFLOW" "overflow" "QGEMM" (list "ggml_q4_0" hx hw hs 2 16 "9223372036854775776"))
+            (list "OVERFLOW" "overflow" "QGATHER" (list "ggml_q8_0" hw hs hi mx 32))))
+    (all-bytes g "refused GGML input" x 0 0 256)
+    (all-bytes g "refused GGML pack" w 128 0 1024)
+    (drop! g (list hx hr hw hs hi))))
+
+;; Groupwise products: nonfinite VNNI scales and activations, modes, dtypes, counts and group widths.
+(def- group-refusals ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((a (f32-in g 0 64 nil)) (w (in-buf g 1 64)) (sc (f32-in g 2 2 '(1.0 1.0))) (ha (f32s g '(2 32) a))
+         (hw (u8s g '(2 32) w)) (hs (f32s g '(2) sc)) (vn (list "q8_vnni" ha hw hs 2 2 32))
+         (mm (list "w8a8_dyn" ha hw hs "none" "none" 2 2 32 "f32")))
+    (rt/rt-memset w 1 64)
+    (wf a 63 (NAN))
+    (refuse g "NON_FINITE" "q8_vnni activation" "QGEMM" vn)
+    (wf a 63 (INF))
+    (refuse g "NON_FINITE" "q8_vnni activation" "QGEMM" vn)
+    (wf a 63 0.0)
+    (wf sc 1 (NAN))
+    (refuse g "NON_FINITE" "q8_vnni weight scale" "QGEMM" vn)
+    (wf sc 1 (f64- 0.0 (INF)))
+    (refuse g "NON_FINITE" "q8_vnni weight scale" "QGEMM" vn)
+    (wf sc 1 1.0)
+    (denials g nil
+      (list (list "BAD_ARGS" "invalid QGEMM mode" "QGEMM" (swap vn 0 "q5_0"))
+            (list "BAD_ARGS" "bad QGEMM args" "QGEMM" (cdr vn))
+            (list "BAD_ARGS" "must be >= 1" "QGEMM" (swap vn 4 -2))
+            (list "BAD_DTYPE" "QGEMM expects" "QGEMM" (swap vn 2 ha))
+            (list "BAD_SHAPE" "a numel" "QGEMM" (swap vn 4 1))
+            (list "BAD_SHAPE" "scale shape mismatch" "QGEMM" (swap vn 5 1))
+            (list "BAD_SHAPE" "divisible by group_size" "QGEMM" (list "q4_g64" ha hw hs 2 2 32))
+            (list "ERR_PARSE" "bad QGEMM args" "QGEMM" (swap vn 3 -1))
+            (list "ERR_STALE_HANDLE" "stale" "QGEMM" (swap vn 3 999999))
+            (list "BAD_SHAPE" "divisible by group_size" "QUANT_PACK_W" (list "q4_g64" ha 2 32 64))
+            (list "BAD_ARGS" "scheme or group_size" "QUANT_PACK_S" (list "q4_g32" ha 2 32 64))
+            (list "OVERFLOW" "overflow" "QUANT_PACK_W" (list "q8_0" ha 9223372036854775807 2 0))
+            (list "ERR_INVALID_ARG" "out of range" "QUANT_MATMUL" (swap mm 8 131072))
+            (list "ERR_INVALID_ARG" "out of range" "QUANT_MATMUL" (swap mm 6 -1))
+            (list "ERR_INVALID_ARG" "does not accept a_scale" "QUANT_MATMUL" (swap mm 4 hs))
+            (list "ERR_SHAPE" "bias must be" "QUANT_MATMUL" (swap mm 5 ha))
+            (list "ERR_DTYPE" "out_dtype" "QUANT_MATMUL" (swap mm 9 "f16"))))
+    ;; The dynamic mode does not refuse: a NaN stays inside its own row.
+    (put-f32! a 0 (reps-f 1.0 32))
+    (wf a 40 (NAN))
+    (let* ((out (made g "QUANT_MATMUL" mm)) (p (data-of g "w8a8_dyn" out (rt/DT-F32) '(2 2))))
+      (one-is g "row beside a NaN" p (f64* 4064.0 (r32 (f64/ 1.0 127.0))))
+      (must g (and (not (f64= (rf p 2) (rf p 2))) (not (f64= (rf p 3) (rf p 3)))) "NaN row of w8a8_dyn")
+      (drop! g (list out ha hw hs)))))
+
+;; FP8 and table verbs: scale grids, scale values, modes, layouts, dtypes, packed sizes and table indices.
+(def- fp8-refusals ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((x (f32-in g 0 258 nil)) (u (in-buf g 1 258)) (sc (f32-in g 2 4 '(1.0 1.0 1.0 1.0))) (hx (f32s g '(2 129) x))
+         (hu (u8s g '(2 129) u)) (hs (f32s g '(2 2) sc)) (h1 (f32s g '(2) sc)) (ho (f32s g '(1) sc))
+         (enc (list hx hs "block128")) (dec (list hu hs "block128")) (ge (list hu hu hs hs 2 2 129 "NT")))
+    (rt/rt-memset u 56 258)
+    (deny-f32 g nil sc 3 t "finite and positive" "FP8_QUANTIZE_E4M3" enc)
+    (deny-f32 g nil sc 3 t "finite and positive" "FP8_DEQUANTIZE_E5M2" dec)
+    (deny-f32 g nil sc 3 t "finite and positive" "FP8_GEMM_CPU" ge)
+    (deny-f32 g nil sc 3 t "finite and positive" "FP8_GEMM_CPU_FAST" ge)
+    (denials g nil
+      (list (list "ERR_SHAPE" "invalid FP8 scale shape" "FP8_QUANTIZE_E5M2" (swap enc 1 h1))
+            (list "ERR_SHAPE" "invalid FP8 scale shape" "FP8_DEQUANTIZE_E4M3" (list hu hs "row"))
+            (list "ERR_INVALID_ARG" "scale mode" "FP8_QUANTIZE_E4M3" (swap enc 2 "block64"))
+            (list "ERR_DTYPE" "expects F32 or BF16" "FP8_QUANTIZE_E4M3" (swap enc 0 hu))
+            (list "ERR_DTYPE" "expects U8" "FP8_DEQUANTIZE_E4M3" (swap dec 0 hx))
+            (list "ERR_DTYPE" "scales must be F32" "FP8_QUANTIZE_E4M3" (swap enc 1 hu))))
+    (fp8-gemm-refusals g "FP8_GEMM_CPU" ge h1 hx)
+    (fp8-gemm-refusals g "FP8_GEMM_CPU_FAST" ge h1 hx)
+    (denials g nil
+      (list (list "ERR_SHAPE" "invalid FP8 scale shape" "FP8_GEMM_CPU" (swap ge 3 h1))
+            (list "ERR_DTYPE" "must be F32" "FP8_GEMM_CPU_FAST" (append ge '("bf16")))
+            (list "ERR_INVALID_ARG" "format must be" "TBE_QUANT_PACK" (list hx 2 129 5))
+            (list "ERR_INVALID_ARG" "invalid TBE_QUANT_PACK" "TBE_QUANT_PACK" (list hx -2 129 8))
+            (list "ERR_INVALID_ARG" "invalid TBE_QUANT_PACK" "TBE_QUANT_PACK" (list hx 2 0 4))
+            (list "ERR_RANGE" "too small" "TBE_QUANT_PACK" (list hx 3 129 8))
+            (list "ERR_INVALID_ARG" "invalid TBE_QUANT_PACK" "TBE_QUANT_PACK" (list hu 2 129 8))))
+    (let* ((csr (table-batch g))
+           (fwd (lambda ((code str) (reason str) (q i64) (p i64) (dim i64)) -> i64
+                  (refuse g code reason "TBE_QUANT_FWD" (append (cons q (cons p csr)) (list "none" 3 1 dim 8 0))))))
+      (fwd "ERR_RANGE" "size mismatch" hu hs 129)
+      (fwd "ERR_INVALID_ARG" "invalid TBE_QUANT_FWD" hx hs 129)
+      (fwd "ERR_INVALID_ARG" "invalid TBE_QUANT_FWD" hu hs 0)
+      (fwd "ERR_RANGE" "size mismatch" hu hs 2)
+      (put-words! (fx- (slot-end g 6) 24) 0 '(2 3 1))
+      (refuse g "ERR_RANGE" "index" "TBE_QUANT_FWD" (append (cons hu (cons hx csr)) (list "none" 3 1 2 8 0)))
+      (drop! g csr))
+    (all-bytes g "refused FP8 input" u 56 0 258)
+    (drop! g (list hx hu hs h1 ho))))
+;; Refusals that both FP8 products share.
+(def- fp8-gemm-refusals ((g Rig) (verb str) (ge (list any)) (h1 i64) (hx i64)) -> i64 (!actors !ffi !try)
+  (progn
+    (denials g nil
+             (list (list "ERR_INVALID_ARG" "must be positive" verb (swap ge 4 -2))
+                   (list "ERR_INVALID_ARG" "must be positive" verb (swap ge 6 0))
+                   (list "ERR_INVALID_ARG" "layout must be" verb (swap ge 7 "NX"))
+                   (list "ERR_SHAPE" "invalid FP8 scale shape" verb (swap ge 2 h1))
+                   (list "ERR_SHAPE" "shape" verb (swap ge 7 "NN"))
+                   (list "ERR_DTYPE" (if (equal verb "FP8_GEMM_CPU") "expects U8" "a must have dtype") verb
+                         (swap ge 0 hx))))))
+
+;; A poisoned session refuses before it looks at any argument, and leaves the output of a call that was valid.
+(def- poisoned-refusals ((g Rig)) -> i64 (!actors !ffi !try)
+  (let* ((st (rt/rt-state-new 1)) (a (in-buf g 0 1)) (s1 (f32-in g 1 1 '(1.0))) (y (out-buf g 2 4 0))
+         (ha (wrap st (rt/DT-U8) '(1 1) a)) (hs (wrap st (rt/DT-F32) '(1) s1)) (hy (wrap st (rt/DT-F32) '(1 1) y))
+         (args (tokens (list ha ha hs hs hy 1 1 1))))
+    (rt/rt-set-poisoned! st)
+    (h/rejects "poisoned W8A8" (cpu/cpu-dispatch-verb st "QUANT_W8A8_GEMM" args) "ERR_SESSION_POISONED"
+      "QUANT_W8A8_GEMM")
+    (h/rejects "poisoned fast W8A8" (cpu/cpu-dispatch-verb st "QUANT_W8A8_GEMM_FAST" args) "ERR_SESSION_POISONED"
+      "QUANT_W8A8_GEMM_FAST")
+    (h/rejects "poisoned QGEMM" (tq/compat-tq-call st "QGEMM" nil) "ERR_SESSION_POISONED" "QGEMM")
+    (untouched g "poisoned W8A8" y 4)
+    (rt/rt-state-destroy! st)))
+
+;; All refusals.
+(def- refusal-cases ((g Rig)) -> i64 (!actors !ffi !try)
+  (progn
+    (fp4-encode-refusals g) (fp4-read-refusals g) (int4-refusals g) (w8a8-refusals g) (kernel-refusals g)
+    (ggml-refusals g) (group-refusals g) (fp8-refusals g) (poisoned-refusals g)))
+
+;; ---- The two run-time paths of the VNNI kernels ----
+
+;; Workspace of one kernel call.
+(def- V512-WS () -> i64 314240)
+;; C[m,n] = A[m,k] * W[n,k]^T through the entry point f: Q8_0 rows in a, Q4_0 or Q8_0 rows in w, binary16 scales.
+(def- v512-gemm ((f i64) (q8 bool) (m i64) (n i64) (k i64) (a i64) (w i64) (c i64) (cl i64)) -> i64 !ffi
+  (let* ((nb (fx/ (fx+ k 31) 32)) (ws (c-malloc (V512-WS)))
+         (rc (call-c-fn (c-fn (i64 i64 i64 c-ptr i64 c-ptr i64 i64 c-ptr i64 i64 c-ptr i64) -> i64)
+               f m n k a (fx* (fx* m nb) 34) w (fx* (fx* n nb) (if q8 34 18)) 0 c cl n ws (V512-WS))))
+    (c-free ws) rc))
+;; Rows [lo, hi) on a worker. Job: out f q8 n k a w.
+(def- v512-rows ((lo i64) (hi i64) (p int)) -> i64 !ffi
+  (let ((n (word p 3)) (k (word p 4)) (rows (fx- hi lo)))
+    (if (fx= 0
+             (v512-gemm (word p 1) (fx= (word p 2) 1) rows n k (fx+ (word p 5) (fx* lo (fx* 34 (fx/ (fx+ k 31) 32))))
+               (word p 6) (fx+ (word p 0) (fx* (fx* lo n) 4)) (fx* (fx* rows n) 4)))
+      1
+      0)))
+;; Exact integer dot product of the first n weights of one block.
+(def- block-int ((q8 bool) (a i64) (w i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (block-int q8 a w (fx+ i 1) n (fx+ acc (fx* (raw-code t a i) (raw-code q8 w i))))))
+;; Each block's dot product times the activation scale is exact; times the weight scale it rounds once, and blocks add
+;; up in order in f64. A block whose dot product is zero adds nothing.
+(def- v512-cell ((q8 bool) (a i64) (w i64) (left i64) (acc f64)) -> f64 !ffi
+  (if (fx<= left 0)
+    acc
+    (let ((d (block-int q8 a w 0 (if (fx< left 32) left 32) 0)))
+      (v512-cell q8 (fx+ a 34) (fx+ w (if q8 34 18)) (fx- left 32)
+        (if (fx= d 0)
+          acc
+          (f64+ acc (f64* (half-value (ffi-read-u16 w 0)) (f64* (half-value (ffi-read-u16 a 0)) (f64 d)))))))))
+;; Every cell of a VNNI product.
+(def-loop v512-cells! ((want i64) (q8 bool) (a i64) (w i64) (cols i64) (k i64))
+  (let ((nb (fx/ (fx+ k 31) 32)))
+    (wf want i
+        (v512-cell q8 (fx+ a (fx* (fx/ i cols) (fx* nb 34))) (fx+ w (fx* (fxmod i cols) (fx* nb (if q8 34 18)))) k
+          0.0))))
+;; Copies n bytes and returns the destination.
+(def- copied ((dst i64) (src i64) (n i64)) -> i64 !ffi (progn (rt/rt-memcpy dst src n) dst))
+;; Blocks quantized by QD_QUANTIZE feed both paths, whole and split over both pools, at an unaligned output.
+(def- v512-case ((g Rig) (q8 bool) (fs (list i64)) (m i64) (n i64) (k i64)) -> i64 (!actors !ffi !try)
+  (let* ((nb (fx/ (fx+ k 31) 32)) (kb (fx* nb 32)) (xa (in-buf g 0 (fx* (fx* m kb) 4)))
+         (xw (in-buf g 1 (fx* (fx* n kb) 4))) (ha (f32s g (list m kb) xa)) (hw (f32s g (list n kb) xw)))
+    (fill-f32! xa 0 (fx* m kb) k)
+    (fill-f32! xw 0 (fx* n kb) (fx+ k 1))
+    (let* ((ra (made g "QD_QUANTIZE" (list "ggml_q8_0" ha m kb)))
+           (rw (made g "QD_QUANTIZE" (list (if q8 "ggml_q8_0" "ggml_q4_0") hw n kb))) (la (fx* (fx* m nb) 34))
+           (lw (fx* (fx* n nb) (if q8 34 18)))
+           (a (copied (in-buf g 2 la) (data-of g "v512 A" ra (rt/DT-U8) (list m (fx* nb 34))) la))
+           (w (copied (in-buf g 3 lw) (data-of g "v512 W" rw (rt/DT-U8) (list n (fx/ lw n))) lw))
+           (want (in-buf g 4 (fx* (fx* m n) 4))))
+      (v512-cells! want q8 a w n k 0 (fx* m n))
+      (v512-paths g (cat (if q8 "VNNI Q8_0" "VNNI Q4_0") " m=" (str m) " n=" (str n) " k=" (str k)) q8 a w want m n k
+        fs)
+      (drop! g (list ha hw ra rw)))))
+;; One product through each path in turn. An output one byte short is refused.
+(def-sweep v512-paths ((g Rig) (label str) (q8 bool) (a i64) (w i64) (want i64) (m i64) (n i64) (k i64)) f
+  (let* ((cl (fx* (fx* m n) 4)) (c (out-buf g 5 cl 1)))
+    (must g (fx= (v512-gemm f q8 m n k a w c cl) 0) label ": status")
+    (same-f32 g label want c 0 (fx* m n))
+    (edges g label c cl)
+    (on-pools g label (ffi-callback v512-rows ((lo i64) (hi i64) (ctx c-ptr)) -> i64) (list f (if q8 1 0) n k a w)
+              want m n 1)
+    (let ((short (out-buf g 5 cl 0)))
+      (must g (fx= (v512-gemm f q8 m n k a w short (fx- cl 1)) -1) label ": short output accepted")
+      (untouched g label short cl))))
+;; Scales 2^15, 2^15 and 2^-24 on both sides make terms 78 bits apart, so the order of blocks decides the f64 sum too.
+(def-sweep v512-order ((g Rig) (scales (list i64)) (codes (list i64)) (want f64)) f
+  (let ((a (in-buf g 0 102)) (w (in-buf g 1 102)) (c (out-buf g 2 4 0)))
+    (rt/rt-memset a 0 102)
+    (rt/rt-memset w 0 102)
+    (order-blocks! a w 0 scales codes)
+    (must g (fx= (v512-gemm f t 1 1 96 a w c 4) 0) "VNNI order status")
+    (one-is g "VNNI block order" c want)
+    (edges g "VNNI order" c 4)))
+;; One spike in the last lane of each block.
+(def- order-blocks! ((a i64) (w i64) (b i64) (scales (list i64)) (codes (list i64))) -> i64 !ffi
+  (if (null scales)
+    0
+    (let ((o (fx* b 34)))
+      (ffi-write-u16 a o (car scales))
+      (ffi-write-u16 w o (car scales))
+      (ffi-write-u8 a (fx+ o 33) (car codes))
+      (ffi-write-u8 w (fx+ o 33) 1)
+      (order-blocks! a w (fx+ b 1) (cdr scales) (cdr codes)))))
+;; Both weight formats at each K.
+(def-sweep v512-tails ((g Rig) (q4s (list i64)) (q8s (list i64))) k
+  (progn
+    (v512-case g nil q4s 5 3 k)
+    (v512-case g t q8s 5 3 k)
+    (v512-case g nil q4s 1 17 k)
+    (v512-case g t q8s 7 33 k)))
+
+;; Loads the kernels from a library and resolves name. The first call fixes the path: 128-bit when off is true.
+(def- v512-entry ((lib int) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name))) (if (= f 0) (error (cat "FAIL: missing " name)) f)))
+;; Whether the wide path is active, then the Q4_0 and Q8_0 products.
+(def- v512-load ((path str) (off bool)) -> (list i64) !ffi
+  (let ((lib (c-dlopen path 2)))
+    (if (= lib 0) (error (cat "FAIL: load " path)) 0)
+    (if off (c-setenv "ALIEN_NO_AVX512" "1" 1) 0)
+    (let ((active (call-c-fn (c-fn () -> i64) (v512-entry lib "v512_vnni_active"))))
+      (if off (c-unsetenv "ALIEN_NO_AVX512") 0)
+      (list active (v512-entry lib "v512_q4_0_gemm_q8a") (v512-entry lib "v512_q8_0_gemm_q8a")))))
+;; Runs a command and stops with its output if it fails.
+(def- run! ((argv (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) 0 (error (cat "FAIL: " (string-join argv " ") ": " (at r 1) (at r 2))))))
+
+;; Compiles the landed kernels with Alien, links them twice and runs every case on both paths.
+(def- v512-cases ((g Rig) (cc (list str)) (dir str)) -> str (!actors !ffi !try !exec)
+  (let* ((o (cat dir "/k.o"))
+         (link (lambda ((path str)) -> str
+                 (progn (run! (append cc (list "-shared" "-nostdlib" "-Wl,-z,defs" "-o" path o))) path))))
+    (run! (list (sh/getenv-or "ALIEN_BIN" "build/alien") "--file" "ext/ml/rt_aln/cpu/simd_v512_vnni_q4.als" "--target"
+                "x86-64-linux" "-O2" "--allow-fp-simd" "--out-obj" o))
+    (let* ((wide (v512-load (link (cat dir "/wide.so")) nil)) (narrow (v512-load (link (cat dir "/narrow.so")) t))
+           (q4s (list (nth 1 wide) (nth 1 narrow))) (q8s (list (nth 2 wide) (nth 2 narrow))) (tiny (pow2 -48)))
+      (must g (fx= (car narrow) 0) "ALIEN_NO_AVX512=1 left the AVX-512 path on")
+      (v512-tails g q4s q8s (append (TAILS) '(32 64 1024)))
+      ;; binary16 code 30720 is 2^15 and code 1 is 2^-24.
+      (v512-order g '(30720 30720 1) '(1 255 1) tiny q8s)
+      (v512-order g '(30720 1 30720) '(1 1 255) 0.0 q8s)
+      (v512-order g '(1 30720 30720) '(1 1 255) 0.0 q8s)
+      (if (fx= (car wide) 1) "AVX-512 VNNI and 128-bit paths" "128-bit path only"))))
+
+;; ---- Entry ----
+
+;; Prints one group and the checks so far.
+(def- report ((g Rig) (what str)) -> i64 (!io !ffi)
+  (progn (print (cat "[PASS] " what " (" (str (ffi-read-i64-fx (rig-hits g) 0)) " checks so far)")) 0))
+
+;; Groups that need files: the GGUF decoder and the kernels built from Typed Alien-S.
+(def- file-cases ((g Rig) (dir str)) -> i64 (!actors !ffi !try !io !exec !fs !fs-ro)
+  (let ((cc (ch/cc-command)))
+    (q4k-decode g dir)
+    (report g "Q4_K superblock decode")
+    (cond
+      ((not (s/starts-with (ch/host-target) "x86-64-linux")) (print "[SKIP] VNNI kernel paths: x86-64 Linux only") 0)
+      ((null cc) (print "[SKIP] VNNI kernel paths: no linker driver found") 0)
+      (t (let ((what (v512-cases g cc dir)))
+           (if (equal what "128-bit path only")
+             (print "[SKIP] AVX-512 VNNI path: this CPU lacks it or ALIEN_NO_AVX512=1 is set")
+             nil)
+           (report g (cat "VNNI GEMM, " what ", 1, 3 and 8 threads")))))))
+
+;; Entry point.
+(def main () -> i64 (!actors !ffi !try !io !exec !fs !fs-ro)
+  (let ((g (rig-new)))
+    (scalar-codecs g)
+    (q8-block-bytes g) (q4-block-bytes g) (scale-bytes g) (group-block-bytes g) (fp4-bytes g) (fp8-block-bytes g)
+    (tbe-block-bytes g)
+    (report g "zero, outlier, tie, subnormal and nonfinite bytes")
+    (ggml-sweep g) (group-sweep g)
+    (report g "QD_QUANTIZE, QD_PACK, QGATHER, QUANT_PACK and QGEMM in eight modes on 1, 3 and 8 threads")
+    (product-sweep g) (int4-rows g '(1 3 15 17)) (fp8-tails g (TAILS)) (table-tails g (TAILS)) (dot-tails g (TAILS))
+    (report g "ragged sizes between canaries and guard pages")
+    (order-cases g)
+    (report g "order of accumulation")
+    (refusal-cases g)
+    (must g (fx= (live g) 0) "tensors left behind: " (str (live g)))
+    (report g "refusals leave outputs and the tensor table alone")
+    (sh/with-temp-dir "quant-exec" (lambda ((dir str)) -> i64 (file-cases g dir)))
+    (tp/cpu-pool-destroy! (rig-p3 g)) (tp/cpu-pool-destroy! (rig-p8 g))
+    (rt/rt-state-destroy! (rig-st g))
+    (c-munmap (rig-mem g) (fx+ (rig-page g) (fx* (SLOTS) (fx+ (SLOT) (rig-page g)))))
+    (print (cat "P3_QUANT_EXEC_HARDENING_ALL_PASSED checks=" (str (ffi-read-i64-fx (rig-hits g) 0))))
+    (c-free (rig-hits g))
+    0))
