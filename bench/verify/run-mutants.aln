@@ -389,8 +389,9 @@
 
 ;; Exercise both kinds of undeclared dependencies with an otherwise valid suite.
 (def- test-imports ((root str)) -> bool (!io !fs !exec !try)
-  (let ((simp "bench/verify/AlienSimp.lean") (emit "lib/codec_emit.aln"))
+  (let ((simp "bench/verify/AlienSimp.lean") (emit "lib/algorithms_mods/codec_emit.aln"))
     (and (sh/mkdir-p (cat root "/bench/verify/dns_checked")) (sh/mkdir-p (cat root "/lib/checked_net_mods"))
+         (sh/mkdir-p (cat root "/lib/algorithms_mods"))
          (copy-fixture root (list "bench/verify/dns_checked/mutants.sexp" "bench/verify/dns_checked/dns_roots.txt"
                                   "bench/verify/dns_checked/DnsCheckedProof.lean" "bench/verify/AlienPrelude.lean"
                                   "bench/verify/AlienTypedPrelude.lean" "lib/TOPIC-FOLDERS"

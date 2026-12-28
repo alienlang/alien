@@ -171,7 +171,7 @@
                           (vm/RunOpts-only-ids opts) (vm/RunOpts-json-out opts)
                           (vm/RunOpts-quiet opts) (vm/RunOpts-alien-bin opts) self-bin))
                  (suite (vm/make-MutantSuite
-                          "f32_math" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/f32_math.aln"
+                          "f32_math" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/algorithms_mods/f32_math.aln"
                           nil "bench/verify/f32_math/f32_math_roots.txt" "F32MathExtracted" ""
                           "F32MathExtracted" "bench/verify/f32_math/F32MathProof.lean" ""
                           (list "--no-macro-cache") (list "--import-prelude" "--typed")

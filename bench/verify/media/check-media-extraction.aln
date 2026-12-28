@@ -1727,7 +1727,7 @@
     (if (fx= rc 0)
       (run-self-test-gif-bmp (read-file "lib/image_mods/gif_lzw.aln") (read-file "lib/image_mods/gif_decode.aln") (read-file "lib/image_mods/bmp_rle.aln") (read-file "lib/image_mods/bmp_decode.aln")
                              jp jt mt vp8 (read-file "lib/image_mods/jpeg_scan.aln") (read-file "lib/image_mods/jpeg_color.aln") (read-file "lib/image_mods/jpeg_idct.aln")
-                             (read-file "lib/image_mods/jpeg_huff.aln") (read-file "lib/image.aln") (read-file "lib/media_geom.aln")
+                             (read-file "lib/image_mods/jpeg_huff.aln") (read-file "lib/image.aln") (read-file "lib/media_mods/media_geom.aln")
                              (read-file "lib/media_mods/media_decode.aln") (read-file "lib/image_mods/jpeg_enc.aln"))
       rc)))
 
@@ -1799,7 +1799,7 @@
              (im (read-file "lib/image.aln")) (mf (read-file "lib/media_mods/media_frame.aln")) (mr (read-file "lib/media_mods/media_row.aln"))
              (my (read-file "lib/media_mods/media_yuv.aln")) (ml (read-file "lib/media_mods/media_lut.aln")) (mz (read-file "lib/media_mods/media_resize.aln"))
              (jp (read-file "lib/image_mods/jpeg.aln")) (js (read-file "lib/image_mods/jpeg_scan.aln")) (jc (read-file "lib/image_mods/jpeg_color.aln"))
-             (ji (read-file "lib/image_mods/jpeg_idct.aln")) (jh (read-file "lib/image_mods/jpeg_huff.aln")) (mg (read-file "lib/media_geom.aln"))
+             (ji (read-file "lib/image_mods/jpeg_idct.aln")) (jh (read-file "lib/image_mods/jpeg_huff.aln")) (mg (read-file "lib/media_mods/media_geom.aln"))
              (md (read-file "lib/media_mods/media_decode.aln")) (je (read-file "lib/image_mods/jpeg_enc.aln")) (et (read-file "lib/media_mods/media_exif_tiff.aln"))
              (d4 (read-file "lib/media_mods/media_d4_buf.aln")) (io (read-file "lib/image_mods/image_ops.aln")) (ve (read-file "lib/webp_mods/webp_vp8_enc.aln"))
              (vb (read-file "lib/webp_mods/webp_vp8_enc_bool.aln")) (mdc (read-file "lib/media_mods/media_decode_core.aln")) (mfw (read-file "lib/media_mods/media_ffi_decode_wasm.aln"))
@@ -1957,7 +1957,7 @@
                          (append
                            (check-jpeg-caller-links (read-file "lib/image_mods/jpeg.aln") (read-file "lib/image_mods/jpeg_scan.aln")
                              (read-file "lib/image_mods/jpeg_color.aln") (read-file "lib/image_mods/jpeg_idct.aln") (read-file "lib/image_mods/jpeg_huff.aln")
-                             (read-file "lib/image.aln") (read-file "lib/media_geom.aln") (read-file "lib/media_mods/media_decode.aln")
+                             (read-file "lib/image.aln") (read-file "lib/media_mods/media_geom.aln") (read-file "lib/media_mods/media_decode.aln")
                              (read-file "lib/image_mods/jpeg_enc.aln"))
                            (append
                              (check-w11-caller-links (read-file "lib/media_mods/media_exif_tiff.aln") (read-file "lib/media_mods/media_d4_buf.aln")

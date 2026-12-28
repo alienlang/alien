@@ -1923,7 +1923,7 @@
                           "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"))
        (inject (read-file (cat repo "/lib/secret_mods/crypto_p256.aln")) (cat "p256-digits-probe " (lv/p256-live-exports))
                (cat (p256-digits-probe) (lv/p256-live-probes))) "\n"
-       (bundle repo (list "lib/x509_crypto.aln"))
+       (bundle repo (list "lib/pki_mods/x509_crypto.aln"))
        "(import crypto_p256 :as p256)\n(import x509_crypto :as xc)\n"
        "(def xa-cli-main () !io\n"
        "  (let ((k \"01234567890123456789012345678901\"))\n"

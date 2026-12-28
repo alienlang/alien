@@ -783,7 +783,7 @@
 ;; tests/os/fs/run_os_fs_modularity_test.aln is AlienFS-owned, and no path of this change set is either.
 (def- preds-self-check ((preds (list any))) -> bool !io
   (chk (and (not (null (at preds 0))) (not (null (at preds 1))) (fx= (pred-eval (at preds 0) "lib/acr_tls.aln") 1)
-            (fx= (pred-eval (at preds 0) "lib/x509.aln") 1) (fx= (pred-eval (at preds 1) "tests/os/fs/run_os_fs_modularity_test.aln") 1)
+            (fx= (pred-eval (at preds 0) "lib/pki_mods/x509.aln") 1) (fx= (pred-eval (at preds 1) "tests/os/fs/run_os_fs_modularity_test.aln") 1)
             (fx= (protected-path "lib/os/whole_mods/whole_access.aln" preds) 0) (fx= (protected-path "tools/os_whole_audit.aln" preds) 0)
             (fx= (protected-path "tests/run_os_whole_kernel_test.aln" preds) 0)
             (fx= (protected-path "bench/verify/os/OsWholeSystemSafety.lean" preds) 0)

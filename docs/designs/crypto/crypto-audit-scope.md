@@ -144,7 +144,7 @@ Line counts are physical lines (`wc -l`), refreshed for v2.0. "CT-taint" means t
   - **Known boundaries:** Native signing uses the ECC VM's masked table scan. The `fp-*` field code and test-only `EdPoint` formulas also pass CT-taint
 - **ECDSA P-256 (sign, keygen, verify):**
   - **Standard:** FIPS 186-4, RFC 6979
-  - **Code (lines):** [`lib/secret_mods/crypto_p256.aln`](../../../lib/secret_mods/crypto_p256.aln), re-exported by [`lib/x509_crypto.aln`](../../../lib/x509_crypto.aln), delegated from [`lib/acr_tls_mods/acr_tls_crypto.aln`](../../../lib/acr_tls_mods/acr_tls_crypto.aln)
+  - **Code (lines):** [`lib/secret_mods/crypto_p256.aln`](../../../lib/secret_mods/crypto_p256.aln), re-exported by [`lib/pki_mods/x509_crypto.aln`](../../../lib/pki_mods/x509_crypto.aln), delegated from [`lib/acr_tls_mods/acr_tls_crypto.aln`](../../../lib/acr_tls_mods/acr_tls_crypto.aln)
   - **Capability:** `--caps none`
   - **Constant-time status / CT-taint:** Precomputed fixed-base comb (masked full-table scans, exception-free mixed additions), complete formulas for the final combination, allocation-free fixed-limb Montgomery mod `p` and `n`, constant-time safegcd inversions; the limb helpers, the masked comb-table scans, the comb digit recoding, the 5-limb reductions, the field and scalar Montgomery arithmetic, both safegcd inversions (divstep kernel and `i64-vec` batch updates) and the whole fixed-base comb scalar multiplication (`comb-mul`, points as 16-lane `i64-vec`s) pass CT-taint on both targets
   - **Lean 4:** `P256ExtractedProof` (extracted field add/sub/neg, Montgomery mul/sq and square root, scalar add/mul/neg/reduce, range checks, masks)
@@ -152,7 +152,7 @@ Line counts are physical lines (`wc -l`), refreshed for v2.0. "CT-taint" means t
   - **Known boundaries:** Verify is variable-time wNAF on public data
 - **RSA PKCS#1 v1.5 / PSS verify:**
   - **Standard:** RFC 8017
-  - **Code (lines):** [`lib/x509_crypto.aln`](../../../lib/x509_crypto.aln), [`lib/acr_tls_mods/acr_tls_crypto.aln`](../../../lib/acr_tls_mods/acr_tls_crypto.aln)
+  - **Code (lines):** [`lib/pki_mods/x509_crypto.aln`](../../../lib/pki_mods/x509_crypto.aln), [`lib/acr_tls_mods/acr_tls_crypto.aln`](../../../lib/acr_tls_mods/acr_tls_crypto.aln)
   - **Capability:** `--caps none`
   - **Constant-time status / CT-taint:** Public-key only (no RSA private operations). Not applicable
   - **Lean 4:** None (uncoupled `TlsAndAsn1Proofs` RSA padding models retired in Wave B; covered by executable OpenSSL diff, Bleichenbacher hostile suite, and Wycheproof-style corpus below)
@@ -207,7 +207,7 @@ Line counts are physical lines (`wc -l`), refreshed for v2.0. "CT-taint" means t
   - **Known boundaries:** Subset implementation; `SecretBuf` vaults ([`acr_quic_pqc.aln`](../../../lib/acr_tls_mods/acr_quic_pqc.aln)) hold 1-RTT secrets of either hash, but the connection actor's own GC-string copies are dropped, not wiped; the hybrid ML-KEM seed and X25519 scalar are HKDF-derived from one CSPRNG X25519 scalar under distinct labels
 - **ASN.1 / X.509 / PEM:**
   - **Standard:** X.690, RFC 5280/6125/7468
-  - **Code (lines):** [`lib/asn1.aln`](../../../lib/asn1.aln) (1,434), [`x509.aln`](../../../lib/x509.aln) (1,510), [`x509_ext.aln`](../../../lib/x509_ext.aln) (1,137), [`x509_verify.aln`](../../../lib/x509_verify.aln) (421), [`pem.aln`](../../../lib/pem.aln) (416)
+  - **Code (lines):** [`lib/asn1.aln`](../../../lib/asn1.aln) (1,434), [`x509.aln`](../../../lib/pki_mods/x509.aln) (1,510), [`x509_ext.aln`](../../../lib/pki_mods/x509_ext.aln) (1,137), [`x509_verify.aln`](../../../lib/pki_mods/x509_verify.aln) (421), [`pem.aln`](../../../lib/pem.aln) (416)
   - **Capability:** `--caps none`
   - **Constant-time status / CT-taint:** Public-data parsing with byte, depth and node bounds
   - **Lean 4:** `Asn1DerExtractedProof` (9 extracted theorems over live `lib/asn1.aln` `between?`, `integer-ok?`, and `bit-string-ok?`, incl. full signed two's-complement canonical uniqueness `asn1_integer_ok_p_canonical_unique`, manual conditional `AlienNative` bridges, and 9 live semantic mutants binding every public semantic theorem; plus distinct zero-alloc codec [`Asn1CheckedProof`](../../../bench/verify/asn1_checked/Asn1CheckedProof.lean); retired uncoupled `TlsAndAsn1Proofs`)
@@ -215,7 +215,7 @@ Line counts are physical lines (`wc -l`), refreshed for v2.0. "CT-taint" means t
   - **Known boundaries:** Parsers are a primary DoS surface
 - **ML-DSA X.509:**
   - **Standard:** LAMPS ML-DSA certs
-  - **Code (lines):** [`lib/x509_pqc.aln`](../../../lib/x509_pqc.aln) (367)
+  - **Code (lines):** [`lib/pki_mods/x509_pqc.aln`](../../../lib/pki_mods/x509_pqc.aln) (367)
   - **Capability:** `--caps none`
   - **Constant-time status / CT-taint:** `both` keys checked with `ct-eq`
   - **Lean 4:** None
@@ -580,7 +580,7 @@ Ordered by estimated risk times exposure. Each item names the files to start fro
 4. **ML-DSA signing side channels**: rejection loop, oblivious `ExpandS` / `SampleInBall` compaction, hint generation and the allocation-free `decompose-ct` ([`lib/crypto_mldsa.aln`](../../../lib/crypto_mldsa.aln), [`lib/crypto_mldsa_ntt.aln`](../../../lib/crypto_mldsa_ntt.aln)).
 5. **TLS 1.3 state machine**: key schedule (SHA-256 and SHA-384), HelloRetryRequest, PSK binders and ticket cipher binding, KeyUpdate, record budgets, single-owner epochs, ML-DSA CertificateVerify, certificate path validation, SAN / NameConstraints ([`lib/acr_tls_mods/acr_tls.aln`](../../../lib/acr_tls_mods/acr_tls.aln), [`lib/acr_tls_mods/acr_tls_msg.aln`](../../../lib/acr_tls_mods/acr_tls_msg.aln), [`lib/acr_tls_mods/acr_tls_psk.aln`](../../../lib/acr_tls_mods/acr_tls_psk.aln), [`lib/acr_tls_mods/acr_tls_asn1.aln`](../../../lib/acr_tls_mods/acr_tls_asn1.aln)).
 6. **QUIC packet protection**: header protection, packet number recovery, key update, Initial secrets and CRYPTO reassembly limits ([`lib/acr_tls_mods/acr_quic.aln`](../../../lib/acr_tls_mods/acr_quic.aln), [`lib/acr_tls_mods/acr_quic_wire.aln`](../../../lib/acr_tls_mods/acr_quic_wire.aln)).
-7. **Parsers on hostile input**: DER / X.509 / PEM / SSH / JWKS bounds and canonicality, RSA verify padding checks, ML-DSA AlgorithmIdentifier strictness ([`lib/asn1.aln`](../../../lib/asn1.aln), [`lib/x509*.aln`](../../../lib/x509.aln), [`lib/secret_mods/webauth_jwks.aln`](../../../lib/secret_mods/webauth_jwks.aln)).
+7. **Parsers on hostile input**: DER / X.509 / PEM / SSH / JWKS bounds and canonicality, RSA verify padding checks, ML-DSA AlgorithmIdentifier strictness ([`lib/asn1.aln`](../../../lib/asn1.aln), [`lib/pki_mods/x509*.aln`](../../../lib/pki_mods/x509.aln), [`lib/secret_mods/webauth_jwks.aln`](../../../lib/secret_mods/webauth_jwks.aln)).
 8. **Assurance-tool soundness**: false-PASS risks in the CT-taint verifier ([`tools/ir_verify/`](../../../tools/ir_verify/)) and semantic gaps between the `alien-lean` value model and the runtime ([`tools/lean/`](../../../tools/lean/), [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln)).
 9. **Key lifecycle**: `SecretBuf` allocation, wipe and unmap, `rt_ffi_zeroize` surviving optimization, and residual GC copies ([`lib/secret_mods/crypto_secret.aln`](../../../lib/secret_mods/crypto_secret.aln), [`src/air/rt/xa_air_rt_pal_ffi.aln`](../../../src/air/rt/xa_air_rt_pal_ffi.aln)); CSPRNG plumbing ([`src/xa_air_rt_w1_sys.aln`](../../../src/xa_air_rt_w1_sys.aln)).
 10. **CT paths without a static check of the whole path**:
@@ -594,7 +594,7 @@ Ordered by estimated risk times exposure. Each item names the files to start fro
 
 ## 10. Internal Red-Team Pass (v3.0)
 
-Before publishing v3.0, the maintainers ran a mock external audit across every item of [Section 9](#9-priority-audit-focus-checklist), closed the remaining Lean extraction gaps (P-256 general Montgomery mul/sq, ML-KEM/ML-DSA full NTT round-trips, universal 128-bit GHASH Karatsuba equivalence, and direct TLS/QUIC guard extraction), added field-sensitive struct CT-taint and user-facing `--ct-check-all` diagnostics, added the hostile-input CVE red-team fuzzer (`adversarial_cve_suite.aln`, fixing IP-literal hostname handling in `lib/x509_ext.aln` and negative timestamps in `lib/x509_verify.aln`) and the repo-wide static crypto footgun linter (`crypto_footgun_audit.aln`), and re-verified all 73 strict checks. This is internal review by the project, **not** an independent third-party audit, and it does not replace one.
+Before publishing v3.0, the maintainers ran a mock external audit across every item of [Section 9](#9-priority-audit-focus-checklist), closed the remaining Lean extraction gaps (P-256 general Montgomery mul/sq, ML-KEM/ML-DSA full NTT round-trips, universal 128-bit GHASH Karatsuba equivalence, and direct TLS/QUIC guard extraction), added field-sensitive struct CT-taint and user-facing `--ct-check-all` diagnostics, added the hostile-input CVE red-team fuzzer (`adversarial_cve_suite.aln`, fixing IP-literal hostname handling in `lib/pki_mods/x509_ext.aln` and negative timestamps in `lib/pki_mods/x509_verify.aln`) and the repo-wide static crypto footgun linter (`crypto_footgun_audit.aln`), and re-verified all 73 strict checks. This is internal review by the project, **not** an independent third-party audit, and it does not replace one.
 
 1. **Hand-emitted leaves.**
    - Checked: the `--ct-leaf` policy table ([`xa_irv_ct_leaf.aln`](../../../tools/ir_verify/xa_irv_ct_leaf.aln), `xcl-policy`) names every leaf symbol emitted by `src/xa_comp_aead_{x64,a64}.aln` plus the SHA-NI / SHA-2 leaf. Each AEAD open may have one verdict branch: an upper bound for leaves decided by shape, an exact count for leaves pinned by SHA-256. The x86-64 NTT and NTT-domain product leaves have four and two input range gates. The AArch64 polynomial leaves have no verdict branches.

@@ -56,20 +56,20 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   - `lib/checked_net_mods/dns_checked.aln` (`make verify-dns-checked`, [`bench/verify/dns_checked/`](../../bench/verify/dns_checked/))
   - `lib/checked_net_mods/ws_checked.aln` (`make verify-ws-checked`, [`bench/verify/ws_checked/`](../../bench/verify/ws_checked/))
   - `lib/asn1_checked.aln` (`make verify-asn1-checked`, [`bench/verify/asn1_checked/`](../../bench/verify/asn1_checked/))
-  - `lib/quic_checked.aln` (`make verify-quic-checked`, [`bench/verify/quic_checked/`](../../bench/verify/quic_checked/))
-  - `lib/tls13_checked.aln` (`make verify-tls13-checked`, [`bench/verify/tls13_checked/`](../../bench/verify/tls13_checked/))
+  - `lib/checked_mods/quic_checked.aln` (`make verify-quic-checked`, [`bench/verify/quic_checked/`](../../bench/verify/quic_checked/))
+  - `lib/checked_mods/tls13_checked.aln` (`make verify-tls13-checked`, [`bench/verify/tls13_checked/`](../../bench/verify/tls13_checked/))
   - `lib/checked_net_mods/http2_checked.aln` (`make verify-http2-checked`, [`bench/verify/http2_checked/`](../../bench/verify/http2_checked/))
   - `lib/checked_mods/cbor_checked.aln` (`make verify-cbor-checked`, [`bench/verify/cbor_checked/`](../../bench/verify/cbor_checked/))
   - `lib/checked_net_mods/proto_checked.aln` (`make verify-proto-checked`, [`bench/verify/proto_checked/`](../../bench/verify/proto_checked/))
   - `lib/checked_mods/msgpack_checked.aln` (`make verify-msgpack-checked`, [`bench/verify/msgpack_checked/`](../../bench/verify/msgpack_checked/))
-  - `lib/jwt_checked.aln` (`make verify-jwt-checked`, [`bench/verify/jwt_checked/`](../../bench/verify/jwt_checked/))
+  - `lib/checked_mods/jwt_checked.aln` (`make verify-jwt-checked`, [`bench/verify/jwt_checked/`](../../bench/verify/jwt_checked/))
   - `lib/checked_net_mods/http1_checked.aln` (`make verify-http1-checked`, [`bench/verify/http1_checked/`](../../bench/verify/http1_checked/))
   - `lib/checked_net_mods/uri_checked.aln` (`make verify-uri-checked`, [`bench/verify/uri_checked/`](../../bench/verify/uri_checked/))
   - `lib/pem_checked.aln` (`make verify-pem-checked`, [`bench/verify/pem_checked/`](../../bench/verify/pem_checked/))
-  - `lib/x509_checked.aln` (`make verify-x509-checked`, [`bench/verify/x509_checked/`](../../bench/verify/x509_checked/))
-  - `lib/cose_checked.aln` (`make verify-cose-checked`, [`bench/verify/cose_checked/`](../../bench/verify/cose_checked/))
+  - `lib/checked_mods/x509_checked.aln` (`make verify-x509-checked`, [`bench/verify/x509_checked/`](../../bench/verify/x509_checked/))
+  - `lib/checked_mods/cose_checked.aln` (`make verify-cose-checked`, [`bench/verify/cose_checked/`](../../bench/verify/cose_checked/))
   - `lib/checked_net_mods/multipart_checked.aln` (`make verify-multipart-checked`, [`bench/verify/multipart_checked/`](../../bench/verify/multipart_checked/))
-  - `lib/ssh_checked.aln` (`make verify-ssh-checked`, [`bench/verify/ssh_checked/`](../../bench/verify/ssh_checked/))
+  - `lib/checked_mods/ssh_checked.aln` (`make verify-ssh-checked`, [`bench/verify/ssh_checked/`](../../bench/verify/ssh_checked/))
   - `lib/checked_mods/elf_checked.aln` (`make verify-elf-checked`, [`bench/verify/elf_checked/`](../../bench/verify/elf_checked/))
   - `lib/checked_media_mods/png_checked.aln` (`make verify-png-checked`, [`bench/verify/png_checked/`](../../bench/verify/png_checked/))
   - `lib/checked_mods/tar_checked.aln` (`make verify-tar-checked`, [`bench/verify/tar_checked/`](../../bench/verify/tar_checked/))
@@ -79,11 +79,11 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   - `lib/checked_media_mods/wav_checked.aln` (`make verify-wav-checked`, [`bench/verify/wav_checked/`](../../bench/verify/wav_checked/))
   - `lib/checked_media_mods/bmp_checked.aln` (`make verify-bmp-checked`, [`bench/verify/bmp_checked/`](../../bench/verify/bmp_checked/))
   - `lib/checked_media_mods/webp_checked.aln` (`make verify-webp-checked`, [`bench/verify/webp_checked/`](../../bench/verify/webp_checked/))
-  - `lib/zstd_checked.aln` (`make verify-zstd-checked`, [`bench/verify/zstd_checked/`](../../bench/verify/zstd_checked/))
+  - `lib/checked_mods/zstd_checked.aln` (`make verify-zstd-checked`, [`bench/verify/zstd_checked/`](../../bench/verify/zstd_checked/))
   - `lib/checked_mods/lz4_checked.aln` (`make verify-lz4-checked`, [`bench/verify/lz4_checked/`](../../bench/verify/lz4_checked/))
   - `lib/checked_media_mods/flac_checked.aln` (`make verify-flac-checked`, [`bench/verify/flac_checked/`](../../bench/verify/flac_checked/))
   - `lib/checked_media_mods/jpeg_checked.aln` (`make verify-jpeg-checked`, [`bench/verify/jpeg_checked/`](../../bench/verify/jpeg_checked/))
-  - `lib/bzip2_checked.aln` (`make verify-bzip2-checked`, [`bench/verify/bzip2_checked/`](../../bench/verify/bzip2_checked/))
+  - `lib/checked_mods/bzip2_checked.aln` (`make verify-bzip2-checked`, [`bench/verify/bzip2_checked/`](../../bench/verify/bzip2_checked/))
   - `lib/checked_mods/xz_checked.aln` (`make verify-xz-checked`, [`bench/verify/xz_checked/`](../../bench/verify/xz_checked/))
   - `lib/checked_media_mods/ttf_checked.aln` (`make verify-ttf-checked`, [`bench/verify/ttf_checked/`](../../bench/verify/ttf_checked/))
   - `lib/checked_mods/pe_checked.aln` (`make verify-pe-checked`, [`bench/verify/pe_checked/`](../../bench/verify/pe_checked/))
@@ -96,20 +96,20 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   - `lib/checked_net_mods/net_pkt_checked.aln` (`make verify-net-pkt-checked`, [`bench/verify/net_pkt_checked/`](../../bench/verify/net_pkt_checked/))
   - `lib/checked_net_mods/rtp_rtcp_checked.aln` (`make verify-rtp-rtcp-checked`, [`bench/verify/rtp_rtcp_checked/`](../../bench/verify/rtp_rtcp_checked/))
   - `lib/checked_mods/brotli_checked.aln` (`make verify-brotli-checked`, [`bench/verify/brotli_checked/`](../../bench/verify/brotli_checked/))
-  - `lib/tiff_checked.aln` (`make verify-tiff-checked`, [`bench/verify/tiff_checked/`](../../bench/verify/tiff_checked/))
+  - `lib/checked_mods/tiff_checked.aln` (`make verify-tiff-checked`, [`bench/verify/tiff_checked/`](../../bench/verify/tiff_checked/))
   - `lib/checked_net_mods/mqtt_checked.aln` (`make verify-mqtt-checked`, [`bench/verify/mqtt_checked/`](../../bench/verify/mqtt_checked/))
   - `lib/checked_mods/parquet_checked.aln` (`make verify-parquet-checked`, [`bench/verify/parquet_checked/`](../../bench/verify/parquet_checked/))
   - `lib/checked_media_mods/ebml_checked.aln` (`make verify-ebml-checked`, [`bench/verify/ebml_checked/`](../../bench/verify/ebml_checked/))
-  - `lib/pgwire_checked.aln` (`make verify-pgwire-checked`, [`bench/verify/pgwire_checked/`](../../bench/verify/pgwire_checked/)). Choose the PostgreSQL direction explicitly; only a zero status accepts the complete span.
+  - `lib/checked_mods/pgwire_checked.aln` (`make verify-pgwire-checked`, [`bench/verify/pgwire_checked/`](../../bench/verify/pgwire_checked/)). Choose the PostgreSQL direction explicitly; only a zero status accepts the complete span.
   - `lib/checked_net_mods/resp_checked.aln` (`make verify-resp-checked`, [`bench/verify/resp_checked/`](../../bench/verify/resp_checked/)). A failed frame leaves the committed RESP2/RESP3 prefix intact; resume at `off + consumed`.
   - `lib/checked_mods/mysql_checked.aln` (`make verify-mysql-checked`, [`bench/verify/mysql_checked/`](../../bench/verify/mysql_checked/)). Pass the negotiated direction and capabilities as flags; resume at `off + consumed`.
   - `lib/checked_mods/pdf_checked.aln` (`make verify-pdf-checked`, [`bench/verify/pdf_checked/`](../../bench/verify/pdf_checked/))
   - `lib/checked_mods/arrow_ipc_checked.aln` (`make verify-arrow-ipc-checked`, [`bench/verify/arrow_ipc_checked/`](../../bench/verify/arrow_ipc_checked/))
-- **Checked Codec Emitter & Proof-Split Pattern ([`lib/codec_emit.aln`](../../lib/codec_emit.aln),
+- **Checked Codec Emitter & Proof-Split Pattern ([`lib/algorithms_mods/codec_emit.aln`](../../lib/algorithms_mods/codec_emit.aln),
   [`bench/verify/codec/`](../../bench/verify/codec/), `make verify-codec`):** Follow
   [`docs/designs/compiler/alien-vec-tails-alias-design.md`](../designs/compiler/alien-vec-tails-alias-design.md)
   when designing new verified wire or compression encoders. `bench/verify/codec/` proves the full LZ4 block
-  round-trip and Zstd repeat-offset invariants over extracted `lib/codec_emit.aln`, while checked wire
+  round-trip and Zstd repeat-offset invariants over extracted `lib/algorithms_mods/codec_emit.aln`, while checked wire
   modules (`dns_checked`, `tls13_checked`, `ws_checked`) reuse its checked span helper
   (`codec_emit/check-lit-span`). Pair every new security-critical wire validator with mechanical
   `alien-lean` extraction (`@alien-proof: extracted`), exact error-code / round-trip theorems, and a

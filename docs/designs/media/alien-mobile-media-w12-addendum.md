@@ -9,9 +9,9 @@
 ### 1.1 Goals
 
 - **Part A:** opt-in RIFF `VP8X` + `ANIM` + `ANMF` encoder (`lib/webp_mods/webp_anim_enc.aln`, `lib/webp_mods/webp_anim_enc_geom.aln`): lossless (`VP8L`) and opaque lossy (`VP8 `) frames, per-frame duration, blend and background-dispose flags, even-aligned sub-frames, loop count, background color hint; bit-exact decoded-frame parity vs portable-C (`WEBP_DISABLE_SIMD`) `libwebp 1.6.0` `WebPAnimDecoder` (`MODE_RGBA`) and `webp/webp-decode-anim-fold`.
-- **Part B:** opt-in extractor/injector (`lib/media_mods/media_meta.aln`, `lib/media_meta_geom.aln`; lightweight walkers, zero full-codec imports): ICC (JPEG multi-segment `APP2` `ICC_PROFILE\0`, PNG `iCCP`, WebP `ICCP`), raw TIFF EXIF (JPEG `APP1` `Exif\0\0`, PNG `eXIf`, WebP `EXIF`), strict NUL-free UTF-8 XMP (JPEG `APP1` `http://ns.adobe.com/xap/1.0/\0`, PNG `iTXt` `XML:com.adobe.xmp`, WebP `XMP `); privacy-first default stripping and explicit orientation policy on injection.
-- **Part C:** opt-in `lib/media_mods/media_tile.aln` + `lib/media_tile_geom.aln`: header-only `media-probe`, streaming ROI (`media-decode-region`) and strip-fold (`media-decode-strips`) for non-interlaced 8-bit PNG (via `lib/compressors_mods/deflate_stream.aln`) and single-scan interleaved `SOF0`/`SOF1` JPEG (minimal shared helpers in `lib/image_mods/jpeg.aln`, `lib/image_mods/jpeg_scan.aln`, 1-row top/bottom halo for every vertically subsampled component), operation-scoped scratch `<= 16 MiB` even at 48MP (`8000x6000`).
-- **Part D:** wrap-free 61-bit kernels (`lib/webp_mods/webp_anim_enc_geom.aln`, `lib/media_meta_geom.aln`, `lib/media_tile_geom.aln`) registered in `bench/verify/run_verify.aln`, extracted via `alien-lean` into `bench/verify/media/MediaExtracted.lean`, pinned in `bench/verify/media/MediaContract.txt`, proved in `bench/verify/media/MediaProofs.lean` (`14` new public theorems, `59` -> `73`, `0 sorry`, `0 axiom`, `#print axioms` audited).
+- **Part B:** opt-in extractor/injector (`lib/media_mods/media_meta.aln`, `lib/media_mods/media_meta_geom.aln`; lightweight walkers, zero full-codec imports): ICC (JPEG multi-segment `APP2` `ICC_PROFILE\0`, PNG `iCCP`, WebP `ICCP`), raw TIFF EXIF (JPEG `APP1` `Exif\0\0`, PNG `eXIf`, WebP `EXIF`), strict NUL-free UTF-8 XMP (JPEG `APP1` `http://ns.adobe.com/xap/1.0/\0`, PNG `iTXt` `XML:com.adobe.xmp`, WebP `XMP `); privacy-first default stripping and explicit orientation policy on injection.
+- **Part C:** opt-in `lib/media_mods/media_tile.aln` + `lib/media_mods/media_tile_geom.aln`: header-only `media-probe`, streaming ROI (`media-decode-region`) and strip-fold (`media-decode-strips`) for non-interlaced 8-bit PNG (via `lib/compressors_mods/deflate_stream.aln`) and single-scan interleaved `SOF0`/`SOF1` JPEG (minimal shared helpers in `lib/image_mods/jpeg.aln`, `lib/image_mods/jpeg_scan.aln`, 1-row top/bottom halo for every vertically subsampled component), operation-scoped scratch `<= 16 MiB` even at 48MP (`8000x6000`).
+- **Part D:** wrap-free 61-bit kernels (`lib/webp_mods/webp_anim_enc_geom.aln`, `lib/media_mods/media_meta_geom.aln`, `lib/media_mods/media_tile_geom.aln`) registered in `bench/verify/run_verify.aln`, extracted via `alien-lean` into `bench/verify/media/MediaExtracted.lean`, pinned in `bench/verify/media/MediaContract.txt`, proved in `bench/verify/media/MediaProofs.lean` (`14` new public theorems, `59` -> `73`, `0 sorry`, `0 axiom`, `#print axioms` audited).
 - **Part E:** all 6 Wave 12 modules stay outside the 14-root decode-only closure (`lib/media_mods/media_decode_core.aln`,
   `lib/media_mods/media_ffi_decode_{native,wasm}.aln`); `lib/media_mods/media_ffi_decode_wasm.aln` stays at exact `0` imports and `20`
   exports; additive C11 symbols in `ext/media_mobile/core/amm_core.c` (stubs returning `AMM_ERR_PROFILE_DISABLED` under
@@ -87,7 +87,7 @@
 
 ### 3.1 Module Layout, Wrap-Free Predicates, and Data Types
 
-- **`lib/media_meta_geom.aln`** (pure, Lean P18): `meta-icc-seq-ok? ((seq i64) (cnt i64)) -> bool`: `1 <= cnt <= 255`, `1 <= seq <= cnt`.
+- **`lib/media_mods/media_meta_geom.aln`** (pure, Lean P18): `meta-icc-seq-ok? ((seq i64) (cnt i64)) -> bool`: `1 <= cnt <= 255`, `1 <= seq <= cnt`.
   - `meta-icc-total-ok? ((total i64) (seg-len i64) (max-icc i64)) -> bool`: `0 <= max-icc <= 16777216`, `0 <= total <= max-icc`, `0 <= seg-len <= (- max-icc total)`. `meta-chunk-len-ok? ((plen i64) (max-bytes i64)) -> bool`: `0 <= max-bytes <= 16777216`, `0 <= plen <= max-bytes`. `meta-jpeg-seg-len-ok? ((plen i64) (hlen i64)) -> bool`: `0 <= hlen <= 256`, `0 <= plen <= (- 65533 hlen)`.
 - **`lib/media_mods/media_meta.aln`** (imports ONLY `media_meta_geom`, `deflate`, `media_exif_tiff`, `result`):
   - `(struct MetaLimits (max-icc-bytes i64) (max-exif-bytes i64) (max-xmp-bytes i64) (max-input-bytes i64) (max-output-bytes i64) (max-working-bytes i64) (max-work i64))`; defaults `max-icc-bytes = 4194304` (4 MiB), `max-exif-bytes = 1048576`, `max-xmp-bytes = 1048576`.
@@ -123,7 +123,7 @@
 
 ### 4.1 Module Layout, Wrap-Free Predicates, and API
 
-- **`lib/media_tile_geom.aln`** (pure, Lean P19):
+- **`lib/media_mods/media_tile_geom.aln`** (pure, Lean P19):
   - `roi-valid? ((iw i64) (ih i64) (rx i64) (ry i64) (rw i64) (rh i64)) -> bool`: `1 <= iw <= 32768`, `1 <= ih <= 32768`, `0 <= rx <= (- iw 1)`, `0 <= ry <= (- ih 1)`, `1 <= rw <= (- iw rx)`, `1 <= rh <= (- ih ry)`.
   - `roi-admit? ((rw i64) (rh i64) (bpp i64) (mpx i64) (mbytes i64)) -> bool`: `1 <= rw <= 32768`, `1 <= rh <= 32768`, `bpp` in `{1, 3, 4}`, `1 <= mpx <= 67108864`, `1 <= mbytes <= 67108864`, `rw <= (/ mpx rh)`, `(* rw rh) <= (/ mbytes bpp)`. `roi-pixel-offset-ok? ((rw i64) (rh i64) (bpp i64) (x i64) (y i64)) -> bool`: same `rw`/`rh`/`bpp` ranges, `0 <= x < rw`, `0 <= y < rh`.
   - `strip-height-for ((ih i64) (y i64) (sh i64)) -> i64`: `(if (< sh (- ih y)) sh (- ih y))` for `1 <= ih <= 32768`, `0 <= y < ih`, `1 <= sh <= 1024`.
@@ -177,10 +177,10 @@ All three `_geom` modules are extraction roots in `bench/verify/run_verify.aln`,
 - **P17 (`lib/webp_mods/webp_anim_enc_geom.aln`, 5 public theorems):**
   - `p17_anim_dims_u14`: `anim-dims-ok? cw ch mw mh mpx = true` implies `1 <= cw <= 16383 /\ 1 <= ch <= 16383 /\ cw * ch <= mpx`. `p17_anim_rect_in_bounds`: `anim-rect-ok? cw ch x y w h = true` implies `0 <= x /\ 0 <= y /\ 1 <= w /\ 1 <= h /\ x + w <= cw /\ y + h <= ch /\ x % 2 = 0 /\ y % 2 = 0`. `p17_anim_duration_u24`: `anim-duration-ok? dur = true` implies `0 <= dur /\ dur <= 16777215`.
   - `p17_anim_budget_monotone`: `anim-frame-budget-ok? idx mf cpx fpx mcpx cbytes fbytes mob = true` and `anim-cum-dur-ok? cdur dur = true` imply `idx + 1 <= mf /\ cpx + fpx <= mcpx /\ cbytes + fbytes <= mob /\ cdur + dur <= 2147483647`. `p17_anim_riff_chunk_even`: for `0 <= payload <= 67108864`, `anim-riff-chunk-size payload` equals mathematical `8 + payload + (payload % 2)` (no 61-bit wrap) and is even.
-- **P18 (`lib/media_meta_geom.aln`, 4 public theorems):**
+- **P18 (`lib/media_mods/media_meta_geom.aln`, 4 public theorems):**
   - `p18_icc_seq_range`: `meta-icc-seq-ok? seq cnt = true` implies `1 <= seq /\ seq <= cnt /\ cnt <= 255`. `p18_icc_total_bounded`: `meta-icc-total-ok? total seg max_icc = true` implies `0 <= total + seg /\ total + seg <= max_icc /\ max_icc <= 16777216`. `p18_meta_chunk_len_bounded`: `meta-chunk-len-ok? plen max_b = true` implies `0 <= plen /\ plen <= max_b /\ max_b <= 16777216`.
   - `p18_jpeg_seg_u16`: `meta-jpeg-seg-len-ok? plen hlen = true` implies `0 <= plen /\ 2 + hlen + plen <= 65535`.
-- **P19 (`lib/media_tile_geom.aln`, 5 public theorems):**
+- **P19 (`lib/media_mods/media_tile_geom.aln`, 5 public theorems):**
   - `p19_roi_contained`: `roi-valid? iw ih rx ry rw rh = true` implies `0 <= rx /\ 0 <= ry /\ 1 <= rw /\ 1 <= rh /\ rx + rw <= iw /\ ry + rh <= ih`. `p19_roi_admit_bounds`: `roi-admit? rw rh bpp mpx mbytes = true` implies `rw * rh <= mpx /\ rw * rh * bpp <= mbytes`. `p19_roi_pixel_offset_in_bounds`: `roi-pixel-offset-ok? rw rh bpp x y = true` implies `0 <= (y * rw + x) * bpp /\ (y * rw + x) * bpp + bpp <= rw * rh * bpp`.
   - `p19_strip_height_progress`: for `1 <= ih <= 32768`, `0 <= y < ih`, `1 <= sh <= 1024`, `let h := strip-height-for ih y sh` satisfies `1 <= h /\ h <= sh /\ y + h <= ih`. `p19_tile_work_mem_caps`: `tile-png-work-mem-ok? iw sbpp scnt mwb = true` implies `2 * (iw * sbpp + 1) + scnt * 64 + 262144 <= mwb`, and `tile-jpeg-work-mem-ok? iw mv mwb = true` implies `(iw + 32) * 12 * (8 * mv + 4) + 393216 <= mwb`.
 - **Extraction checker (`bench/verify/media/check-media-extraction.aln`):** verbatim extraction of the 3 `_geom.aln` files, `73` public theorems (`59 + 14`), non-vacuity boundary checks, and the 14-root decode-only closure audit prohibiting `"webp_anim_enc"`, `"media_meta"`, `"media_tile"` (negative self-tests 41..43).
@@ -228,6 +228,6 @@ All three `_geom` modules are extraction roots in `bench/verify/run_verify.aln`,
 ### 6.3 Wave 12 Implementation Schedule
 
 - **W12-A:** `lib/webp_mods/webp_anim_enc_geom.aln`, `lib/webp_mods/webp_anim_enc.aln`, `webp-encode-peak-mem`/`webp-encode-work-max` in `lib/webp_mods/webp_encode.aln`, `tests/media/webp_anim_enc_test.aln` (`MEDIA_WEBP_ANIM_ENC_OK`, incl. N3 `2048x2048` test).
-- **W12-B:** `lib/media_meta_geom.aln`, `lib/media_mods/media_meta.aln`, `tests/media/meta_test.aln` (`MEDIA_META_OK`).
-- **W12-C:** `lib/media_tile_geom.aln`, `lib/media_mods/media_tile.aln`, `lib/image_mods/jpeg.aln` / `lib/image_mods/jpeg_scan.aln` helpers (Section 1.2), `tests/media/tile_test.aln` (`MEDIA_TILE_OK`); all test files wired into `tests/media/run_media_tests.aln`.
+- **W12-B:** `lib/media_mods/media_meta_geom.aln`, `lib/media_mods/media_meta.aln`, `tests/media/meta_test.aln` (`MEDIA_META_OK`).
+- **W12-C:** `lib/media_mods/media_tile_geom.aln`, `lib/media_mods/media_tile.aln`, `lib/image_mods/jpeg.aln` / `lib/image_mods/jpeg_scan.aln` helpers (Section 1.2), `tests/media/tile_test.aln` (`MEDIA_TILE_OK`); all test files wired into `tests/media/run_media_tests.aln`.
 - **W12-D:** Lean P17..P19 (`bench/verify/run_verify.aln`, `bench/verify/media/{MediaContract.txt,MediaExtracted.lean,MediaProofs.lean,check-media-extraction.aln}`), `ext/media_mobile/` C11/Web exports (`amm_native_*` + `AmmMetaAllocCtx` + 25 Wasm exports), `sdk_c_test.c`, `tests/media/web_sdk_suite.aln`, `build_web.aln` gzip-skip fix, Wasm32 parity `40 -> 46`, numeric size ratchets.

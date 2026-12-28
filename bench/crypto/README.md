@@ -13,7 +13,7 @@ GOFIPS140=off ./bench/crypto/run.aln /tmp/crypto-bench 7 5    # <scratch-dir> <c
 The runner needs `build/alien` (override with `$ALIEN_BIN`), `taskset` and `uptime`. In `run.aln`, the OpenSSL arm (`gcc` + OpenSSL >= 3.5 headers and `-lcrypto`, override the compiler with `$CC`) and the Go arm (Go >= 1.27, override with `$ALIEN_GO_BIN`) are optional: a missing tool or a failed build prints `[SKIP] ...` and the run continues with the remaining arms. `run_tls.aln` always needs `gcc` and OpenSSL >= 3.5 with `-lssl`, and stops without them.
 
 - **[`run.aln`](run.aln):** Pure-Alien runner: builds every arm, checks digest parity, runs interleaved rounds, checks the CPU mask of every timed process, prints the report
-- **[`alien_arm.aln`](alien_arm.aln):** Alien arm, compiled `-O2 --strict-types --caps io,fs-ro` (builtins + `lib/crypto*`, `lib/x509_crypto.aln`)
+- **[`alien_arm.aln`](alien_arm.aln):** Alien arm, compiled `-O2 --strict-types --caps io,fs-ro` (builtins + `lib/crypto*`, `lib/pki_mods/x509_crypto.aln`)
 - **[`baseline_openssl.c`](baseline_openssl.c):** OpenSSL EVP arm, driver built with `gcc -std=c11 -O3 -march=native -Wall -Wextra -Werror ... -lcrypto`
 - **[`baseline_go.go`](baseline_go.go):** Go stdlib arm, `go build` with no external modules
 

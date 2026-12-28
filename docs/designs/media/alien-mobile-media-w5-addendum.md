@@ -2,7 +2,7 @@
 
 Status: approved v1.
 
-Closes every item the [Alien Mobile Media Design](alien-mobile-media-design.md) delegates to a W5 addendum (Sections 4.1, 4.6, 5, 6.5, 7.2, 8.2), including `lib/media_geom.aln` obligations P4 through P8.
+Closes every item the [Alien Mobile Media Design](alien-mobile-media-design.md) delegates to a W5 addendum (Sections 4.1, 4.6, 5, 6.5, 7.2, 8.2), including `lib/media_mods/media_geom.aln` obligations P4 through P8.
 
 - **Parent design:** Alien Mobile Media Design (Sections 1.2, 4.1, 4.6, 5, 6.5, 7.2, 8.2, 9.5, 10.2).
 - **Bridge alignment:** [`lib/touch/runtime_mods/bridges.aln`](../../../lib/touch/runtime_mods/bridges.aln#L140) (`touch.bridge.media.v1`, `bridge-media-spec`, `mediabridgecfg-filter-chain`, `bridge-valid-id?`).
@@ -257,9 +257,9 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ---
 
-## 8. Formal Verification Plan (`lib/media_geom.aln`, Obligations P4-P8)
+## 8. Formal Verification Plan (`lib/media_mods/media_geom.aln`, Obligations P4-P8)
 
-- Wave 5 adds pure, zero-allocation, division-safe `lib/media_geom.aln` (`--caps none --strict-types`, no `f64`, no unsupported builtins), appends roots to [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln), regenerates [`bench/verify/media/MediaExtracted.lean`](../../../bench/verify/media/MediaExtracted.lean) via `./bench/verify/run_verify.aln --media-extract`.
+- Wave 5 adds pure, zero-allocation, division-safe `lib/media_mods/media_geom.aln` (`--caps none --strict-types`, no `f64`, no unsupported builtins), appends roots to [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln), regenerates [`bench/verify/media/MediaExtracted.lean`](../../../bench/verify/media/MediaExtracted.lean) via `./bench/verify/run_verify.aln --media-extract`.
   - Proves P4-P8 in [`bench/verify/media/MediaProofs.lean`](../../../bench/verify/media/MediaProofs.lean) (Init-only, `0 sorry`, 100% `#print axioms` audited), freezes signatures in [`bench/verify/media/MediaContract.txt`](../../../bench/verify/media/MediaContract.txt), and extends [`bench/verify/media/check-media-extraction.aln`](../../../bench/verify/media/check-media-extraction.aln).
 - **Structural caller drift check** (not a formal proof of caller semantics): `check-media-extraction.aln` parses stripped S-expressions of every required adapter/caller and checks (1) every proved predicate (`check-dims-code`, `check-frame-dims`, `plane-in-bounds?`, `spans-disjoint?`) controls a conditional with syntactically distinct accept/reject branches (rejecting discarded `(_ (mg/...))` calls and identical-branch mocks).
   - (2) every proved value feeds a live return or downstream sink (binding/allocator/offset/tap/pixel); both have negative `--self-test` cases.

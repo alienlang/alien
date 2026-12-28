@@ -252,7 +252,7 @@ run it with `alien-run`:
   - **Encode:** GIF89a animation writer with local palettes, delta-box cropping, and bounded LZW output (`gif_encode/encode`).
 - **BMP ([`lib/image_mods/bmp.aln`](../lib/image_mods/bmp.aln)):**
   - **Decode:** Uncompressed RGB/RGBA and indexed BMP rasters under strict dimension and byte limits.
-- **EXIF D4 Orientation ([`lib/media_mods/media_exif.aln`](../lib/media_mods/media_exif.aln), [`lib/media_mods/media_exif_tiff.aln`](../lib/media_mods/media_exif_tiff.aln), [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln)):**
+- **EXIF D4 Orientation ([`lib/media_mods/media_exif.aln`](../lib/media_mods/media_exif.aln), [`lib/media_mods/media_exif_tiff.aln`](../lib/media_mods/media_exif_tiff.aln), [`lib/media_mods/media_exif_geom.aln`](../lib/media_mods/media_exif_geom.aln)):**
   - **Parsing:** Little-endian (`II`) and big-endian (`MM`) TIFF IFD0 tag `0x0112` parsing for JPEG APP1 and WebP EXIF chunks with bounded offset validation.
   - **Transforms:** Lossless dihedral D4 orientation transforms (`1..8`), swapping width and height cleanly for orientations `5..8`.
   - **Probe:** `media-probe` promises header facts only. It reads a PNG `eXIf` before or after the image data, as the
@@ -447,7 +447,7 @@ image would barely have fit on its own.
     disjointness and contiguity/channel-scaling bounds, and WebP RIFF/VP8X chunk/canvas/ANMF and VP8L
     dimensions/subsampling/palette/tile/color-cache/Huffman bounds (P1-P25).
   - Enforces zero extraction drift and strict 14-root decode-only import isolation via [`bench/verify/media/check-media-extraction.aln`](../bench/verify/media/check-media-extraction.aln).
-  - The four extracted geometry modules [`lib/media_geom.aln`](../lib/media_geom.aln), [`lib/media_exif_geom.aln`](../lib/media_exif_geom.aln), [`lib/media_meta_geom.aln`](../lib/media_meta_geom.aln) and [`lib/media_tile_geom.aln`](../lib/media_tile_geom.aln) stay flat at the `lib/` root instead of joining `lib/media_mods/`, because [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) names them by those paths and the OS D2 manifest pins that runner.
+  - The four extracted geometry modules [`lib/media_mods/media_geom.aln`](../lib/media_mods/media_geom.aln), [`lib/media_mods/media_exif_geom.aln`](../lib/media_mods/media_exif_geom.aln), [`lib/media_mods/media_meta_geom.aln`](../lib/media_mods/media_meta_geom.aln) and [`lib/media_mods/media_tile_geom.aln`](../lib/media_mods/media_tile_geom.aln) live in `lib/media_mods/` with the other media modules. [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) names them by those paths, and the OS D2 manifest pins that runner, so changing any of those paths means regenerating the manifest and its outer pin.
 - **Fail-Closed Hostile-Input Defense:** Every container parser and codec enforces explicit input, dimension, pixel, byte, frame, and work budgets before allocating output rasters, rejecting decompression bombs, malformed EXIF offsets, and truncated streams deterministically.
 
 ## 7. Interactive Studio Demo and Showcase GIF

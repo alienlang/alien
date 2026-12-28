@@ -1689,6 +1689,11 @@
       (s/starts-with p "lib/x509")
       (s/starts-with p "lib/pki_mods/")
       (s/starts-with p "lib/secret_mods/")
+      (s/starts-with p "lib/checked_mods/x509")
+      (s/starts-with p "lib/checked_mods/quic")
+      (s/starts-with p "lib/checked_mods/cose")
+      (s/starts-with p "lib/checked_mods/jwt")
+      (s/starts-with p "lib/checked_mods/ssh")
       (and (s/starts-with p "lib/")
            (or (s/contains p "crypto") (s/contains p "tls"))
            (not (s/starts-with p "lib/os/")))
@@ -2985,13 +2990,13 @@ R=1
          (stat-paths (ga/status-paths (ga/audit-paths (strbuf-to-str b2)) nil))
          (stat-hits (filter-owned-paths stat-paths alienfs-protected-path-p nil))
          (mixed-verdict (classify-zero-crypto-git-paths
-                          (list "examples/alien_os/smp_net_x64/server_fs.aln" "lib/x509_crypto.aln") nil))
-         (shared-mk-verdict (classify-zero-crypto-git-paths (list "Makefile" "lib/x509_crypto.aln") nil))
+                          (list "examples/alien_os/smp_net_x64/server_fs.aln" "lib/pki_mods/x509_crypto.aln") nil))
+         (shared-mk-verdict (classify-zero-crypto-git-paths (list "Makefile" "lib/pki_mods/x509_crypto.aln") nil))
          (shared-src-verdict (classify-zero-crypto-git-paths (list "Makefile" "src/xa_air_rt_w1_data.aln") nil))
          (strict-src-verdict (classify-zero-crypto-git-paths (list "Makefile" "src/xa_air_rt_w1_data.aln") t))
          (mixed-vfy-verdict (classify-zero-crypto-git-paths
-                              (list "examples/alien_os/smp_net_x64/server_fs.aln" "lib/x509_verify.aln") nil))
-         (pure-cr-verdict (classify-zero-crypto-git-paths (list "lib/x509_crypto.aln") nil))
+                              (list "examples/alien_os/smp_net_x64/server_fs.aln" "lib/pki_mods/x509_verify.aln") nil))
+         (pure-cr-verdict (classify-zero-crypto-git-paths (list "lib/pki_mods/x509_crypto.aln") nil))
          (ok1 (chk (equal diff-hits (list "lib/crypto.aln"))
                    (cat "NUL diff parser failed to catch lib/crypto.aln: " (string-join diff-hits ", ")) t))
          (ok2 (chk (equal stat-hits (list "lib/crypto_safe.aln"))
@@ -3015,12 +3020,12 @@ R=1
                         (alienfs-owned-path-p "examples/alien_os/smp_net_x64/server_fs.aln")
                         (alienfs-owned-path-p "examples/alien_os/unified_x64/desktop_fs.aln")
                         (crypto-owned-path-p "lib/acr_quic_crypto.aln")
-                        (crypto-owned-path-p "lib/x509_crypto.aln")
-                        (crypto-owned-path-p "lib/x509_verify.aln")
+                        (crypto-owned-path-p "lib/pki_mods/x509_crypto.aln")
+                        (crypto-owned-path-p "lib/pki_mods/x509_verify.aln")
                         (alienfs-compiler-freeze-path-p "src/xa_air_rt_w1_data_aead.aln")
                         (alienfs-compiler-freeze-path-p "src/xa_comp_mod_tramp.aln")
                         (mixed-crypto-fail-p "examples/alien_os/smp_net_x64/server_fs.aln"
-                          (list "lib/x509.aln" "tests/crypto_test.aln" "tests/x509_test.aln" "bench/crypto/run.aln"
+                          (list "lib/pki_mods/x509.aln" "tests/crypto_test.aln" "tests/x509_test.aln" "bench/crypto/run.aln"
                                 "src/xa_comp_aead_x64.aln" "src/xa_air_rt_w1_data_str.aln" "tests/acr/t64_acr_quic_pq_hw_aead.aln"
                                 "bench/verify/acr/QuicH2Safety.lean" "tests/acr/t27_curve_square_vectors.aln" "tests/webauth_test.aln"
                                 "tests/regress/hmac_rfc4231.aln" "tests/regress/hmac_rfc4231.expected"))

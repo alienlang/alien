@@ -33,7 +33,7 @@ Pure cores compile under `--caps none --strict-types` and `--target wasm32 --out
 ## 2. Scope, Non-Goals and Global Invariants
 
 - **2.1 Invariants (Every Wave 8 Change):**
-  1. Zero edits to `src/`, `lib/crypto*`, `lib/webauth*`, `lib/acr_tls*`, `lib/acr_quic*`, `lib/x509_crypto.aln`; Tracks D/E call only the Section 5.8 allowlist.
+  1. Zero edits to `src/`, `lib/crypto*`, `lib/webauth*`, `lib/acr_tls*`, `lib/acr_quic*`, `lib/pki_mods/x509_crypto.aln`; Tracks D/E call only the Section 5.8 allowlist.
   2. Wave R0: every `lib/**/*.aln <= 2,000` LOC, functions `<= 150` LOC, zero `static` mutables, tail-recursive loops, zero `U+2014` em dashes, zero non-Alien framework names.
   3. No Wave 8 module calls `monitor`; liveness uses registration-free `__acr_rt_pid_alive`; long-lived actor `send` calls run under `xa-try` with absolute monotonic deadlines; no closures in mailboxes.
   4. JS-visible integers stay `<= 2^53 - 1`; server counters fail closed before overflow (`503` or session restart).

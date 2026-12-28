@@ -289,7 +289,7 @@
                     "ct-p256-sn-reduce neg-p256-be32-br")
                (p256-probes))
        "\n"
-       (bundle (list "lib/x509_crypto.aln" "lib/acr_tls_mods/acr_tls_crypto.aln"
+       (bundle (list "lib/pki_mods/x509_crypto.aln" "lib/acr_tls_mods/acr_tls_crypto.aln"
                      "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln" "lib/crypto_mldsa_ntt.aln"))
        (inject (sh/read-file-or "lib/crypto_mldsa.aln" "")
                "ct-dsa-state-probe ct-dsa-ct-diff ct-dsa-times-ch ct-dsa-round-t neg-dsa-diff-early"

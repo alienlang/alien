@@ -649,7 +649,7 @@
   (or (s/starts-with p "lib/crypto")
       (s/starts-with p "lib/acr_tls")
       (s/starts-with p "lib/acr_quic")
-      (equal p "lib/x509_pqc.aln")
+      (equal p "lib/pki_mods/x509_pqc.aln")
       (equal p "lib/asn1.aln")
       (s/starts-with p "lib/secret_mods/")
       (s/starts-with p "tools/ir_verify/xa_irv_ct")

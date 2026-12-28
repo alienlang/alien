@@ -134,7 +134,7 @@
                  (list "--files" "lib/checked_mods/wasm_checked.aln" "--files" "lib/checked_net_mods/dns_checked.aln")))
          (r-tr (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/audio_rt/layout.aln")))
          (r-no (gate-run root no-lean-env runner lib-dir script (list "--files" "docs/cli-and-tooling.md")))
-         (r-pg (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/pgwire_checked.aln" "--jobs" "1")))
+         (r-pg (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/checked_mods/pgwire_checked.aln" "--jobs" "1")))
          (r-pg-suite (gate-run root no-lean-env runner lib-dir script (list "--suite" "pgwire-checked")))
          (r-mqtt (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/checked_net_mods/mqtt_checked.aln")))
          (r-su (gate-run root no-lean-env runner lib-dir script (list "--suite" "wire-checked")))

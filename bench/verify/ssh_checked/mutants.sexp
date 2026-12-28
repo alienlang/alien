@@ -1,6 +1,6 @@
 (suite
   (name "ssh_checked")
-  (source "lib/ssh_checked.aln")
+  (source "lib/checked_mods/ssh_checked.aln")
   (copy-libs ("result.aln"))
   (roots-file "bench/verify/ssh_checked/ssh_roots.txt")
   (roots-module "SshCheckedExtracted")

@@ -1,6 +1,6 @@
 (suite
   (name "cose_checked")
-  (source "lib/cose_checked.aln")
+  (source "lib/checked_mods/cose_checked.aln")
   (roots-file "bench/verify/cose_checked/cose_roots.txt")
   (roots-module "CoseCheckedExtracted")
   (extracted-mod "CoseCheckedExtracted")

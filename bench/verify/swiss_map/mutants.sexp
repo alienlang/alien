@@ -1,6 +1,6 @@
 (suite
   (name "swiss_map")
-  (source "lib/swiss_map.aln")
+  (source "lib/algorithms_mods/swiss_map.aln")
   (roots-file "bench/verify/swiss_map/swiss_roots.txt")
   (roots-module "SwissMapExtracted")
   (extracted-mod "SwissMapExtracted")

@@ -4,7 +4,7 @@ Apply the [root rules](../../AGENTS.md) everywhere. The goal is **only bootstrap
 
 ## Port the Logic, Then Shrink the Boundary
 
-- Write all convertible code in compiled `.aln`: runtime, tools, scripts, tests, examples, harnesses, ML infrastructure, GPU kernels and generators. Use executable [scripts](../../lib/SCRIPTING.md) with `#!/usr/bin/env alien-run`, `(def xa-cli-main () ...)` and opt-in `lib/{str,sjson,cli,sh,bench,testkit}`. Extend opt-in libraries, not the embedded stdlib or runtime.
+- Write all convertible code in compiled `.aln`: runtime, tools, scripts, tests, examples, harnesses, ML infrastructure, GPU kernels and generators. Use executable [scripts](../../lib/SCRIPTING.md) with `#!/usr/bin/env alien-run`, `(def xa-cli-main () ...)` and opt-in `lib/{str,sjson,cli,sh,testkit}` and `bench`. Extend opt-in libraries, not the embedded stdlib or runtime.
 - Before keeping any C or header, try freestanding zero-GC [Typed Alien-S](../alien-s.md). Identify the exact missing compiler or ABI capability, [close the gap](compiler.md), prove parity and retire the shim. Apply this to assembly, runtime, drivers, kernels, mobile, audio and ML. Keep the language guide, root instructions, [skill](../../skills/alien/SKILL.md) and maintainer-owned README current as gaps close.
 - For [GPU work](../agents/ml-gpu.md), improve the native `.aln -> GPU` backend (PTX, Metal or Vulkan) instead of adding `.cu`, `.cuh` or PTX `.h` dumps. Reuse shared generators. Compare outputs and performance on real devices.
 - Preserve only the four root exceptions. Thin boundaries include cold bootstrap, `tools/scripts/setup-deps.sh`, `install.sh`, `install.ps1`, `packaging/npm/cli/bin/alien.js`, `Makefile`, `tests/node_auth_check.sh`, native iOS/Android shells, DOM/Canvas glue, driver FFI under 1,500 lines and ticketed temporary ISA fallbacks with a retirement plan. No application logic in glue.
@@ -18,8 +18,8 @@ Apply the [root rules](../../AGENTS.md) everywhere. The goal is **only bootstrap
 
 ## Reuse Before Rewriting
 
-- Use [verified codecs](../agents/verification.md) across all `lib/**/*_checked.aln`, including new ones. Prefer reusable `-into` buffers at untrusted boundaries and [shared emitters](../../lib/codec_emit.aln). For new critical codecs, require extracted proofs of exact errors and round trips plus production mutation tests.
-- Use [SwissTable](../../lib/swiss_map.aln) SIMD16 control masks (`u8-vec-eq16-mask`, `u8-vec-msb16-mask`), [correctly rounded f32 math](../../lib/f32_math.aln) and inline `f64->f32-bits` and `f32-bits->f64`. Gate hot paths against optimizer fallback.
+- Use [verified codecs](../agents/verification.md) across all `lib/**/*_checked.aln`, including new ones. Prefer reusable `-into` buffers at untrusted boundaries and [shared emitters](../../lib/algorithms_mods/codec_emit.aln). For new critical codecs, require extracted proofs of exact errors and round trips plus production mutation tests.
+- Use [SwissTable](../../lib/algorithms_mods/swiss_map.aln) SIMD16 control masks (`u8-vec-eq16-mask`, `u8-vec-msb16-mask`), [correctly rounded f32 math](../../lib/algorithms_mods/f32_math.aln) and inline `f64->f32-bits` and `f32-bits->f64`. Gate hot paths against optimizer fallback.
 - Use `map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or` or `try-parse-lisp`. Use `with-arena`, `slice`, `bytes-*`, `string-eq-at`, `string-find`, `par-let`, `pmap-vec` and `pfold`. Avoid composite struct, ADT, `pvec` and multiple-value return guards on tail `funcall` or `apply`. Scalar and built-in collection guards keep constant stack via `rt_tail_guard`.
 
 ## Migrate Derived Files Safely

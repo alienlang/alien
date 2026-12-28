@@ -898,7 +898,7 @@
                                "lib/ml/cuda_rank_mods/cuda_dlrm_train_fused.aln" "lib/ml/cuda_rank_mods/cuda_dlrm_train_kernels.aln"
                                "bench/verify/ml/check_dlrm_launch_plans.aln" "bench/verify/verif_targets.aln"
                                "bench/verify/ml/dlrm_launch_roots.txt" "bench/verify/ml/DlrmLaunchExtracted.lean"
-                               "lib/f32_math.aln" "bench/verify/f32_math/f32_math_roots.txt" "bench/verify/f32_math/F32MathExtracted.lean"))
+                               "lib/algorithms_mods/f32_math.aln" "bench/verify/f32_math/f32_math_roots.txt" "bench/verify/f32_math/F32MathExtracted.lean"))
         (check-slices! runner dir clean (slices))
         (check-wiring! dir)
         (compile! lean dir "AlienPrelude" (read-file "bench/verify/AlienPrelude.lean"))

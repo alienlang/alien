@@ -1,6 +1,6 @@
 (suite
   (name "x509_checked")
-  (source "lib/x509_checked.aln")
+  (source "lib/checked_mods/x509_checked.aln")
   (roots-file "bench/verify/x509_checked/x509_roots.txt")
   (roots-module "X509CheckedExtracted")
   (extracted-mod "X509CheckedExtracted")

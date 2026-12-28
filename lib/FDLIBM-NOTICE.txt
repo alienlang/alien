@@ -5,15 +5,15 @@ reductions (including unscaled and power-of-two-scaled `ln2_hi`/`ln2_lo` and
 `pio2` hi/lo split constants) and/or minimax polynomial/rational coefficients
 from FDLIBM (SunPro / Sun Microsystems, Inc.), including `exp`, `log`, `sin`,
 `cos`, `atan`, `asin`, `erf`, and `erfc`, along with `lib/` modules that import
-`lib/math_tabs.aln` for shared Cody-Waite reduction tables:
+`lib/algorithms_mods/math_tabs.aln` for shared Cody-Waite reduction tables:
 
 - `lib/audio_rt/opus_mods/opus_celt_tables.aln`
 - `lib/num/autodiff.aln`
 - `lib/num/autodiff_rev.aln`
 - `lib/db_mobile/search_mods/search_norm.aln`
 - `lib/num/dsp_core.aln`
-- `lib/f32_math.aln`
-- `lib/math_tabs.aln`
+- `lib/algorithms_mods/f32_math.aln`
+- `lib/algorithms_mods/math_tabs.aln`
 - `lib/ml/cuda_ops_mods/cuda_ops.aln`
 - `lib/ml/math_pure.aln`
 - `lib/ml_mobile/ref_sample.aln`
