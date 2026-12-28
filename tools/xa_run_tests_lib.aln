@@ -472,7 +472,26 @@
       "tests/touch/tooling/render_gif_video/cli_cases.aln"
       "tests/touch/tooling/render_gif_video/codec_cases.aln"
       "tests/touch/tooling/render_gif_video/draw_cases.aln"
-      "tests/touch/tooling/render_gif_video/support.aln"))
+      "tests/touch/tooling/render_gif_video/support.aln"
+      "tests/touch/unit/test_web_bundle.aln"
+      "tests/touch/unit/web_bundle_mods/support.aln"
+      "tests/touch/unit/web_bundle_mods/shadow_template.aln"
+      "tests/touch/unit/web_bundle_mods/hoist.aln"
+      "tests/touch/unit/web_bundle_mods/lex_pins.aln"
+      "tests/touch/unit/web_bundle_mods/gates.aln"
+      "tests/touch/unit/web_bundle_mods/rewrite.aln"
+      "tests/touch/c11/test_diff_reload_fuzz.aln"
+      "tests/touch/c11/diff_reload_mods/support.aln"
+      "tests/touch/c11/diff_reload_mods/rollback.aln"
+      "tests/touch/c11/diff_reload_mods/delta.aln"
+      "tests/touch/c11/diff_reload_mods/migration.aln"
+      "tests/touch/c11/diff_reload_mods/tape_effects.aln"
+      "tests/touch/c11/test_touch_dev_push.aln"
+      "tests/touch/c11/dev_push_mods/posix.aln"
+      "tests/touch/c11/dev_push_mods/client.aln"
+      "tests/touch/c11/dev_push_mods/hub.aln"
+      "tests/touch/c11/dev_push_mods/daemon_hardening.aln"
+      "tests/touch/c11/dev_push_mods/limits.aln"))
 
   ;; Test source formatter manifest, part 4 (plain repository-relative paths only).
   (def- xrt-fmt-check-test-files-d () -> (list str)

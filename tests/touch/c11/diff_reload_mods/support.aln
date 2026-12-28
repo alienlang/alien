@@ -1,0 +1,186 @@
+;;; tests/touch/c11/diff_reload_mods/support.aln -- Tape and mock ABI fields, reload drivers, and the refused-reload
+;;; and tape helpers the suites share.
+
+(module diff_reload_mods.support
+  (import touch_ffi_core :as fc)
+  (import diff_reload_common :as dr)
+  (import diff_reload_mods :as dm)
+  (import touch_abi :only (abi-const abi-field abi-off abi-set abi-size))
+  (export c-tape-sizeof c-tape-get c-tape-set c-mock-sizeof c-mock-get diff-reload-run tap-n-times u64-hex16
+         fill-xs-bytes live-reload-and-commit refused empty-report refused-at-entry one-turn-tape
+         replay-migrates list-len nested-i59 record-taps)
+
+  ;; Dev-only hot-reload, AMDP, AmDevTape, and iOS host FFI declarations this module calls.
+  (extern-c c-reload-diff "am_app_hot_reload_diff"
+    ((app c-ptr) (bc c-ptr) (bl u64) (vp c-ptr) (vl u64) (pe c-ptr) (me c-ptr)) -> i32)
+  (extern-c c-reload-live "am_app_hot_reload_live"
+    ((app c-ptr) (bc c-ptr) (bl u64) (vp c-ptr) (vl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
+  (extern-c c-tape-init "am_dev_tape_init" ((t c-ptr)) -> void)
+  (extern-c c-tape-ckpt "am_dev_tape_checkpoint" ((t c-ptr) (app c-ptr)) -> i32)
+  (extern-c c-tape-rec "am_dev_tape_record" ((t c-ptr) (ev c-ptr) (n u64)) -> i32)
+  (extern-c c-tape-replay "am_dev_tape_replay_reload"
+    ((app c-ptr) (t c-ptr) (bc c-ptr) (bl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
+
+  ;; Tape and mock fields through the shared ABI table, by the ids at the call sites. An unknown id is an error. Ids 4 and 5
+  ;; of the getter are the sizes of the checkpoint and event buffers, which the table ties to the C declarations.
+  (def c-tape-sizeof () -> i64 (abi-size "AmDevTape"))
+
+  (def c-tape-get ((tape int) (id i64)) -> int !ffi
+    (cond ((fx= id 0) (abi-field "AmDevTape" "has_ckpt" tape)) ((fx= id 1) (abi-field "AmDevTape" "ckpt_len" tape))
+          ((fx= id 2) (abi-field "AmDevTape" "ckpt_schema_hash" tape)) ((fx= id 3) (abi-field "AmDevTape" "turn_count" tape))
+          ((fx= id 4) (abi-const "sizeof(((AmDevTape *)0)->ckpt_amst)"))
+          ((fx= id 5) (abi-const "sizeof(((AmDevTape *)0)->ev_buf)"))
+          (t (error (cat "c-tape-get: no field " (str id))))))
+
+  ;; Store the low 32 bits of v in a tape field, or for id 4 flip bits of the first checkpoint byte.
+  (def c-tape-set ((tape int) (id i64) (v int)) -> i64 !ffi
+    (let ((w (int (mod v 4294967296))))
+      (cond ((fx= id 0) (abi-set "AmDevTape" "ckpt_len" tape w))
+            ((fx= id 1) (abi-set "AmDevTape" "turn_count" tape w))
+            ((fx= id 2) (abi-set "AmDevTape" "ev_off[0]" tape w))
+            ((fx= id 3) (abi-set "AmDevTape" "ev_len[0]" tape w))
+            ((fx= id 4) (ffi-write-u8 tape (abi-off "AmDevTape" "ckpt_amst[0]") (fxxor (abi-field "AmDevTape" "ckpt_amst[0]" tape) (fxand w 255))))
+            (t (error (cat "c-tape-set: no field " (str id)))))
+      0))
+
+  (def c-mock-sizeof () -> i64 (abi-size "AmMockUIKit"))
+
+  (def c-mock-get ((m int) (id i64)) -> i64 !ffi
+    (cond ((fx= id 0) (abi-field "AmMockUIKit" "mutation_calls" m)) ((fx= id 1) (abi-field "AmMockUIKit" "reset_calls" m))
+          ((fx= id 2) (abi-field "AmMockUIKit" "next_slot" m)) ((fx= id 3) (abi-field "AmMockUIKit" "root_id" m))
+          (t (error (cat "c-mock-get: no field " (str id))))))
+
+  ;; Drive differential reload through measure rounds and optionally inspect patch into sum28.
+  (def diff-reload-run ((app int) (bc-buf int) (bl i64) (vp int) (vl i64) (pe int) (sum int)) -> i64 (!io !ffi)
+    (let* ((me (fc/xalloc 32))
+           (rc (dr/drive-measures app (c-reload-diff app bc-buf bl vp vl pe me) pe me)))
+      (if (and (fx= rc 2) (not (= sum 0))) (dr/inspect-patch pe sum) 0)
+      (fc/xfree me)
+      rc))
+
+  ;; Tap button `n` times in a row.
+  (def tap-n-times ((app int) (key i64) (hid i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx<= n 0)
+      0
+      (progn (fc/require! (fx= (dr/tap-button app key hid) 0) "tap_n") (tap-n-times app key hid (fx- n 1)))))
+
+  ;; Format 64-bit unsigned schema hash as 16 lowercase hex chars matching "%016llx".
+  (def u64-hex16 ((h int)) -> str (!io !ffi)
+    (let ((b (fc/xalloc 8)))
+      (fc/wr-u8! b 0 (int (mod (/ h 72057594037927936) 256)))
+      (fc/wr-u8! b 1 (int (mod (/ h 281474976710656) 256)))
+      (fc/wr-u8! b 2 (int (mod (/ h 1099511627776) 256)))
+      (fc/wr-u8! b 3 (int (mod (/ h 4294967296) 256)))
+      (fc/wr-u8! b 4 (int (mod (/ h 16777216) 256)))
+      (fc/wr-u8! b 5 (int (mod (/ h 65536) 256)))
+      (fc/wr-u8! b 6 (int (mod (/ h 256) 256)))
+      (fc/wr-u8! b 7 (int (mod h 256)))
+      (let ((s (fc/bytes-to-hex b 8))) (fc/xfree b) s)))
+
+  ;; Fill mut[0..mlen) with random xorshift64 low bytes.
+  (def fill-xs-bytes ((rng int) (mut int) (k i64) (mlen i64)) -> i64 !ffi
+    (if (fx>= k mlen)
+      0
+      (progn (fc/wr-u8! mut k (fc/rng-next-byte rng)) (fill-xs-bytes rng mut (fx+ k 1) mlen))))
+
+  ;; Run live hot reload through measure loop, optionally inspect patch, and commit.
+  (def live-reload-and-commit ((app int) (tgt int) (lt i64) (flags i64) (rep int) (sum int)) -> i64 (!io !ffi)
+    (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32))
+           (rc (dr/drive-measures app (c-reload-live app tgt lt 0 0 flags pe me rep) pe me)))
+      (fc/check-eq! rc 2 "live_reload PATCH_PENDING")
+      (if (not (= sum 0)) (dr/inspect-patch pe sum) 0)
+      (fc/require! (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0) "live_reload commit")
+      (fc/xfree me) (fc/xfree pe)
+      0))
+
+  ;; An AUTO_MIGRATE reload that cannot carry the State over, live or by tape (0 for live), with at most cap bytes of frame
+  ;; (0 for all of it): it answers want-rc with an empty report, runs no turn of the tape, and keeps the running code,
+  ;; State and tree. The frame and the staged arenas are empty at once, since a later turn would empty them anyway.
+  (def refused ((app int) (tape int) (m (pair int i64)) (cap i64) (want-rc i64) (msg str)) -> i64 (!io !ffi)
+    (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24)) (s (dm/snap-take app)) (full (fc/c-app-get app 36)))
+      (ffi-memset rep 165 24)
+      (if (fx= cap 0) 0 (progn (fc/c-app-set app 4 cap) 0))
+      (let ((rc (if (= tape 0) (c-reload-live app (car m) (cdr m) 0 0 3 pe me (fc/ptr-add rep 8))
+                  (c-tape-replay app tape (car m) (cdr m) 3 pe me rep))))
+        (fc/c-app-set app 4 full)
+        (fc/check-eq! rc want-rc (cat msg " rc")))
+      (fc/check-eq! (abi-field "AmApp" "frame.used" app) 0 (cat msg " frame given back"))
+      (fc/check-eq! (if (fx= (fc/c-app-get app 8) 0) (abi-field "AmApp" "nursery[1].used" app)
+                      (abi-field "AmApp" "nursery[0].used" app)) 0 (cat msg " staged nursery given back"))
+      (fc/check-eq! (if (fx= (fc/c-app-get app 7) 0) (abi-field "AmApp" "code[1].str_arena.used" app)
+                      (abi-field "AmApp" "code[0].str_arena.used" app)) 0 (cat msg " staged strings given back"))
+      (if (= tape 0) nil
+        (progn (fc/require! (= (c-tape-get tape 3) 1) (cat msg " has a turn to run"))
+               (fc/check-eq! (fc/rd-u32 rep 0) 0 (cat msg " turns run"))
+               (fc/check-eq! (fc/rd-i32 rep 4) -1 (cat msg " failed turn"))))
+      (empty-report (fc/ptr-add rep 8) msg)
+      (fc/check! (= (fc/rd-u64 pe 0) 0) (cat msg " no patch"))
+      (dm/snap-assert-unchanged app s) (dm/snap-free s)
+      (fc/xfree rep) (fc/xfree me) (fc/xfree pe)
+      0))
+
+  ;; All four words of the AmLiveReloadReport at rep are 0, as after every failed reload.
+  (def empty-report ((rep int) (msg str)) -> i64 (!io !ffi)
+    (fc/check-eq! (fc/rd-u32 rep 0) 0 (cat msg " report mode"))
+    (fc/check-eq! (fc/rd-u32 rep 4) 0 (cat msg " report preserved"))
+    (fc/check-eq! (fc/rd-u32 rep 8) 0 (cat msg " report defaulted"))
+    (fc/check-eq! (fc/rd-u32 rep 12) 0 (cat msg " report full reset"))
+    0)
+
+  ;; A reload refused before it starts, on a report that still holds an earlier one: rc is want-rc and the report is empty,
+  ;; for a live reload (tape -1) and for a replay of tape.
+  (def refused-at-entry ((app int) (tape int) (m (pair int i64)) (want-rc i64) (msg str)) -> i64 (!io !ffi)
+    (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24)) (live (= tape -1)))
+      (seed-words! rep (list 5 6 1 2 3 4) 0)
+      (fc/check-eq! (if live (c-reload-live app (car m) (cdr m) 0 0 3 pe me (fc/ptr-add rep 8))
+                      (c-tape-replay app tape (car m) (cdr m) 3 pe me rep)) want-rc (cat msg " rc"))
+      (if live nil
+        (progn (fc/check-eq! (fc/rd-u32 rep 0) 0 (cat msg " turns run"))
+               (fc/check-eq! (fc/rd-i32 rep 4) -1 (cat msg " failed turn"))))
+      (empty-report (fc/ptr-add rep 8) msg)
+      (fc/check-eq! (if live (c-reload-live app (car m) (cdr m) 0 0 3 pe me 0)
+                      (c-tape-replay app tape (car m) (cdr m) 3 pe me 0)) want-rc (cat msg " rc without a report"))
+      (fc/xfree rep) (fc/xfree me) (fc/xfree pe)
+      0))
+
+  (def- seed-words! ((p int) (ws (list i64)) (i i64)) -> i64 !ffi
+    (if (null ws) 0 (progn (fc/wr-u32! p (fx* 4 i) (car ws)) (seed-words! p (cdr ws) (fx+ i 1)))))
+
+  ;; A new tape with the committed State of app and one recorded turn.
+  (def one-turn-tape ((app int)) -> int (!io !ffi)
+    (let ((tape (fc/c-calloc 1 (c-tape-sizeof))) (ev (fc/ev-new 256)))
+      (fc/require! (not (= tape 0)) "tape alloc")
+      (c-tape-init tape)
+      (fc/require! (fx= (c-tape-ckpt tape app) 0) "tape checkpoint")
+      (record-taps tape app ev 0 1)
+      (fc/ev-free ev)
+      tape))
+
+  ;; Replay the one-turn tape into m, which has room now: the turn runs and the State migrates.
+  (def replay-migrates ((app int) (tape int) (m (pair int i64)) (msg str)) -> i64 (!io !ffi)
+    (let ((pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24)))
+      (fc/check-eq! (dr/drive-measures app (c-tape-replay app tape (car m) (cdr m) 3 pe me rep) pe me) 2 (cat msg " rc"))
+      (fc/check-eq! (fc/rd-u32 rep 0) 1 (cat msg " turns run"))
+      (fc/check-eq! (fc/rd-u32 rep 8) 1 (cat msg " report mode"))
+      (fc/require! (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0) (cat msg " commit"))
+      (fc/xfree rep) (fc/xfree me) (fc/xfree pe)
+      0))
+
+  ;; Length of the list at v.
+  (def list-len ((ctx int) (v int) (n i64)) -> i64 !ffi
+    (let ((o (fc/c-val-obj ctx v 6))) (if (= o 0) n (list-len ctx (fc/rd-u64 o 16) (fx+ n 1)))))
+
+  ;; Unwrap `depth` one-element vecs and return the i59 inside, or -1 when a level is missing.
+  (def nested-i59 ((ctx int) (v int) (depth i64)) -> int !ffi
+    (if (fx= depth 0) (fc/val-to-i59 v)
+      (let ((o (fc/c-val-obj ctx v 3))) (if (= o 0) -1 (nested-i59 ctx (fc/rd-u64 o 8) (fx- depth 1))))))
+
+  ;; Record `n` tap events onto tape.
+  (def record-taps ((tape int) (app int) (ev int) (i i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      0
+      (let ((ve (fc/c-am-ve app)) (sq (fc/c-am-fseq app)))
+        (fc/ev-begin! ev 0 ve (fx+ sq i))
+        (fc/ev-ui! ev 2 1 1 0 0 ve)
+        (fc/require! (fx= (c-tape-rec tape (fc/ev-buf ev) (fc/ev-len ev)) 0) "tape rec")
+        (record-taps tape app ev (fx+ i 1) n)))))

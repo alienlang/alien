@@ -1,0 +1,327 @@
+;;; tests/touch/unit/web_bundle_mods/support.aln -- Assertions, table macros, bundle fixtures and substring checks shared by
+;;; the web_bundle suites.
+
+(module web_bundle_mods.support
+  (import str :as s)
+  (import result :as res)
+  (import touch.web_bundle :as wb)
+  (import touch.web_bundle_lex :as wbl)
+  (export need check-subs! check-gest! check-slim-fb! check-lex! check-min-js! check-slim-errs! scan-num-all
+         sti-all esc-all need-subs need-min-js-has need-slim-host-err need-checked-err need-pc
+         need-proto-preserve need-w24b-gest slim-proto min-am-codec slim-codec slim-meas slim-nat slim-nat-0
+         slim-gest slim-rec slim-with need-tap-unfolded need-gest need-cls need-rw rep-sb need-slim-fb
+         need-slim-fb-gest need-slim-fb-post need-slim-fb-host need-same-line-alias mk-slim-host
+         need-ws-regex-fb)
+
+  ;; Assert condition holds or raise a test error.
+  (def need ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "test_web_bundle: " msg))))
+
+  ;; True when a Result is an Err.
+  (def- is-err? ((r (res/Result str str))) -> bool
+    (match r ((res/Err _) t) (_ nil)))
+
+  ;; Tail-recursively map f over xs into a fresh list in original order (O(N), zero nth).
+  (def- m-map (f xs acc) (if (null xs) (reverse acc) (m-map f (cdr xs) (cons (f (car xs)) acc))))
+
+  ;; True when xs is a proper list.
+  (def- m-plist? (xs) (cond ((null xs) t) ((pairp xs) (m-plist? (cdr xs))) (t nil)))
+
+  ;; True when xs is a proper list of exact length n.
+  (def- m-len=? (xs n) (cond ((= n 0) (null xs)) ((not (pairp xs)) nil) (t (m-len=? (cdr xs) (- n 1)))))
+
+  ;; Fail closed unless xs is a non-empty proper list, returning xs.
+  (def- m-ne (ctx xs) (if (and (pairp xs) (m-plist? xs)) xs (error (cat ctx ": expected non-empty proper list"))))
+
+  ;; Fail closed unless row is a proper list of exact length n, returning row.
+  (def- m-ar (ctx row n) (if (m-len=? row n) row (error (cat ctx ": expected " (str n) "-element row"))))
+
+  ;; Fail closed unless v is a compile-time boolean literal (t or nil), returning v.
+  (def- m-bool (ctx v) (if (or (eq v t) (null v)) v (error (cat ctx ": expected boolean literal t or nil"))))
+
+  ;; Return 3rd element of a validated >=3-element list without nth.
+  (def- m-3 (xs) (car (cdr (cdr xs))))
+
+  ;; Return 4th element of a validated >=4-element list without nth.
+  (def- m-4 (xs) (car (cdr (cdr (cdr xs)))))
+
+  ;; Build a (list ...) form from a proper list (or nil when empty).
+  (def- m-lf (xs) (if (null xs) nil (cons 'list xs)))
+
+  ;; Validate proper has/no pattern lists with at least one pattern and return (cons has no).
+  (def- m-hs-ns (ctx hs ns)
+    (if (and (m-plist? hs) (m-plist? ns) (or (pairp hs) (pairp ns)))
+      (cons hs ns)
+      (error (cat ctx ": expected proper has/no lists with at least one pattern"))))
+
+  ;; Compile one check-subs! clause against bound haystack symbol h.
+  (def- m-sub-clause (h cl)
+    (if (not (and (pairp cl) (symbolp (car cl))))
+      (error "check-subs!: expected tagged clause")
+      (let ((tag (car cl))
+            (r (cdr cl)))
+        (cond
+          ((eq tag ':has) (m-ar "check-subs! :has" r 2) (list 'need (list 'str/contains h (car r)) (cadr r)))
+          ((eq tag ':no) (m-ar "check-subs! :no" r 2) (list 'need (list 'not (list 'str/contains h (car r))) (cadr r)))
+          ((eq tag ':eq) (m-ar "check-subs! :eq" r 2) (list 'need (list 'equal h (car r)) (cadr r)))
+          ((eq tag ':has-all) (m-ne "check-subs! :has-all" (cdr r)) (list 'need-subs h (cons 'list (cdr r)) nil (car r)))
+          ((eq tag ':no-all) (m-ne "check-subs! :no-all" (cdr r)) (list 'need-subs h nil (cons 'list (cdr r)) (car r)))
+          ((eq tag ':all) (m-ar "check-subs! :all" r 3) (m-hs-ns "check-subs! :all" (cadr r) (m-3 r))
+           (list 'need-subs h (m-lf (cadr r)) (m-lf (m-3 r)) (car r)))
+          (t (error (cat "check-subs!: unknown tag " (str tag))))))))
+
+  ;; Hygienically evaluate hay once and verify tagged substring/equality clauses.
+  (defmacro check-subs! (hay &rest clauses)
+    (m-ne "check-subs!" clauses)
+    (let ((h `hay#))
+      (list 'let (list (list h hay)) (cons 'progn (m-map (lambda (cl) (m-sub-clause h cl)) clauses nil)))))
+
+  ;; Compile one check-gest! row (:tap, :bundle, :cls, or :rw) with fail-closed validation.
+  (def- m-gest-row (r)
+    (if (not (and (pairp r) (symbolp (car r))))
+      (error "check-gest!: expected tagged row")
+      (let ((tag (car r))
+            (xs (cdr r)))
+        (cond
+          ((eq tag ':tap) (m-ar "check-gest! :tap" xs 3) (list 'need-tap-unfolded (car xs) (cadr xs) (m-3 xs)))
+          ((eq tag ':bundle) (m-ar "check-gest! :bundle" xs 4) (m-hs-ns "check-gest! :bundle" (cadr xs) (m-3 xs))
+           (list 'need-gest (car xs) (m-lf (cadr xs)) (m-lf (m-3 xs)) (m-4 xs)))
+          ((eq tag ':cls) (m-ar "check-gest! :cls" xs 4) (list 'need-cls (car xs) (cadr xs) (m-3 xs) (m-4 xs)))
+          ((eq tag ':rw) (m-ar "check-gest! :rw" xs 4) (m-hs-ns "check-gest! :rw" (cadr xs) (m-3 xs))
+           (list 'need-rw (car xs) (m-lf (cadr xs)) (m-lf (m-3 xs)) (m-4 xs)))
+          (t (error (cat "check-gest!: unknown tag " (str tag))))))))
+
+  ;; Execute declarative gesture-fixture bundler and rewrite-core-imports regression rows.
+  (defmacro check-gest! (&rest rows)
+    (m-ne "check-gest!" rows)
+    (cons 'progn (m-map m-gest-row rows nil)))
+
+  ;; Hygienically verify a table of slim scope-hoist fallback rows (:gest, :post, :host, or :raw).
+  (defmacro check-slim-fb! (mode base &rest rows)
+    (m-ne "check-slim-fb!" rows)
+    (cond
+      ((not (symbolp mode)) (error "check-slim-fb!: mode must be a keyword symbol"))
+      ((eq mode ':raw)
+       (if (not (null base)) (error "check-slim-fb! :raw: base must be nil")
+         (cons 'progn (m-map (lambda (r) (m-ar "check-slim-fb!" r 2) (list 'need-slim-fb (car r) (cadr r))) rows nil))))
+      ((or (eq mode ':gest) (eq mode ':post) (eq mode ':host))
+       (let ((b `base#)
+             (fn (cond ((eq mode ':gest) 'need-slim-fb-gest) ((eq mode ':post) 'need-slim-fb-post) (t 'need-slim-fb-host))))
+         (list 'let (list (list b base))
+           (cons 'progn (m-map (lambda (r) (m-ar "check-slim-fb!" r 2) (list fn b (car r) (cadr r))) rows nil)))))
+      (t (error (cat "check-slim-fb!: unknown mode " (str mode))))))
+
+  ;; Compile one check-lex! tagged row into a boolean assertion expression.
+  (def- m-lex-row (r)
+    (if (not (and (pairp r) (symbolp (car r))))
+      (error "check-lex!: expected tagged row")
+      (let ((tag (car r))
+            (xs (cdr r)))
+        (cond
+          ((eq tag ':num) (m-ar "check-lex! :num" xs 2) (list '= (list 'scan-num-all (car xs)) (cadr xs)))
+          ((eq tag ':num3) (m-ar "check-lex! :num3" xs 4) (list '= (list 'touch.web_bundle_lex/scan-num-end (car xs) (cadr xs) (m-3 xs)) (m-4 xs)))
+          ((eq tag ':bs) (m-ar "check-lex! :bs" xs 4)
+           (list 'equal (list 'touch.web_bundle_lex/line-brace-step (car xs) (cadr xs)) (list 'cons (m-3 xs) (m-bool "check-lex! :bs" (m-4 xs)))))
+          ((eq tag ':bd) (m-ar "check-lex! :bd" xs 2) (list '= (list 'touch.web_bundle_lex/line-brace-delta (car xs)) (cadr xs)))
+          ((eq tag ':di)
+           (m-ar "check-lex! :di" xs 2)
+           (cond
+             ((not (m-plist? (cadr xs))) (error "check-lex! :di: expected proper list or nil"))
+             ((null (cadr xs)) (list 'null (list 'touch.web_bundle_lex/collect-decl-idents (car xs))))
+             (t (list 'equal (list 'touch.web_bundle_lex/collect-decl-idents (car xs)) (cons 'list (cadr xs))))))
+          ((eq tag ':sti) (m-ar "check-lex! :sti" xs 3)
+           (let ((call (list 'sti-all (car xs) (m-bool "check-lex! :sti" (cadr xs)))))
+             (if (m-bool "check-lex! :sti" (m-3 xs)) call (list 'not call))))
+          ((eq tag ':bi) (m-ar "check-lex! :bi" xs 2) (list 'has (list 'touch.web_bundle_lex/collect-bare-idents (car xs)) (cadr xs)))
+          ((eq tag ':bi-no) (m-ar "check-lex! :bi-no" xs 2) (list 'not (list 'has (list 'touch.web_bundle_lex/collect-bare-idents (car xs)) (cadr xs))))
+          ((eq tag ':esc) (m-ar "check-lex! :esc" xs 2) (list '= (list 'esc-all (car xs)) (cadr xs)))
+          ((eq tag ':bt) (m-ar "check-lex! :bt" xs 3)
+           (let ((call (list 'touch.web_bundle_lex/scan-backticks (car xs) 0 (m-bool "check-lex! :bt" (cadr xs)) 0)))
+             (if (m-bool "check-lex! :bt" (m-3 xs)) call (list 'not call))))
+          ((eq tag ':eq) (m-ar "check-lex! :eq" xs 2) (list 'equal (car xs) (cadr xs)))
+          ((eq tag ':is) (m-ar "check-lex! :is" xs 1) (car xs))
+          ((eq tag ':not) (m-ar "check-lex! :not" xs 1) (list 'not (car xs)))
+          (t (error (cat "check-lex!: unknown tag " (str tag))))))))
+
+  ;; Assert a declarative table of lexer pin rows all hold under a single failure message.
+  (defmacro check-lex! (msg &rest rows)
+    (m-ne "check-lex!" rows)
+    (list 'need (cons 'and (m-map m-lex-row rows nil)) msg))
+
+  ;; Compile one check-min-js! row (:eq or :has) with fail-closed validation.
+  (def- m-min-js-row (r)
+    (if (not (and (pairp r) (symbolp (car r))))
+      (error "check-min-js!: expected tagged row")
+      (let ((tag (car r))
+            (xs (cdr r)))
+        (cond
+          ((eq tag ':eq) (m-ar "check-min-js! :eq" xs 3) (list 'need (list 'equal (list 'touch.web_bundle/minify-glue-js (car xs)) (cadr xs)) (m-3 xs)))
+          ((eq tag ':has) (m-ar "check-min-js! :has" xs 3) (m-ne "check-min-js! :has" (cadr xs))
+           (list 'need-min-js-has (car xs) (cons 'list (cadr xs)) (m-3 xs)))
+          (t (error (cat "check-min-js!: unknown tag " (str tag))))))))
+
+  ;; Execute a declarative table of wb/minify-glue-js equality and substring assertions.
+  (defmacro check-min-js! (&rest rows)
+    (m-ne "check-min-js!" rows)
+    (cons 'progn (m-map m-min-js-row rows nil)))
+
+  ;; Hygienically evaluate 6 module sources once and assert every slim host tail fails closed.
+  (defmacro check-slim-errs! (p c m n g r &rest rows)
+    (m-ne "check-slim-errs!" rows)
+    (let ((ps `p#) (cs `c#) (ms `m#) (ns `n#) (gs `g#) (rs `r#))
+      (list 'let (list (list ps p) (list cs c) (list ms m) (list ns n) (list gs g) (list rs r))
+        (cons 'progn (m-map (lambda (row) (m-ar "check-slim-errs!" row 2)
+                              (list 'need-slim-host-err ps cs ms ns gs rs (car row) (cadr row))) rows nil)))))
+
+  ;; Scan numeric literal across full string s via wbl/scan-num-end.
+  (def scan-num-all ((s str)) -> i64 (wbl/scan-num-end s 0 (len s)))
+
+  ;; Check single-top-item? across full string s.
+  (def sti-all ((s str) (blk? bool)) -> bool (wbl/single-top-item? s 0 (len s) blk?))
+
+  ;; Scan escaped identifier across full string s via wbl/scan-ident-escape-end.
+  (def esc-all ((s str)) -> i64 (wbl/scan-ident-escape-end s 0 (len s)))
+
+  ;; Assert `out` contains every substring in `has` and none in `no`.
+  (def need-subs ((out str) (has (list str)) (no (list str)) (msg str)) -> bool
+    (need (and (all-substrs? out has t) (all-substrs? out no nil)) msg))
+
+  ;; Assert wb/minify-glue-js output contains every pattern in pats.
+  (def need-min-js-has ((src str) (pats (list str)) (msg str)) -> bool
+    (let ((out (wb/minify-glue-js src))) (need-subs out pats nil (cat msg ": got " out))))
+
+  ;; Assert bundle-core-js-checked-opts rejects a malformed slim host tail fail-closed.
+  (def need-slim-host-err ((p str) (c str) (m str) (n str) (g str) (r str) (host-tail str) (msg str)) -> bool
+    (need (is-err? (wb/bundle-core-js-checked-opts p c m n g r (cat "export class AlienWebHost {}\n" host-tail) t)) msg))
+
+  ;; Assert wb/bundle-core-js-checked rejects malformed 7-module sources fail-closed.
+  (def need-checked-err ((p str) (c str) (m str) (n str) (g str) (r str) (h str) (msg str)) -> bool
+    (need (is-err? (wb/bundle-core-js-checked p c m n g r h)) msg))
+
+  ;; Bundle protocol and codec sources with minimal canonical meas/nat/host boilerplate and verify substrings.
+  (def need-pc ((proto str) (codec str) (has (list str)) (no (list str)) (msg str)) -> bool
+    (need-subs (wb/bundle-core-js-sources proto codec (slim-meas) (slim-nat-0) "" ""
+                 "export class AlienWebHost {}\nexport async function boot() { return 0; }\n") has no msg))
+
+  ;; Bundle minimal 7 modules with custom proto and host, asserting needle survives when Ok (Err allowed iff err-ok?).
+  (def need-proto-preserve ((proto str) (host str) (err-ok? bool) (needle str) (msg str)) -> bool
+    (match (wb/bundle-core-js-checked
+             proto (min-am-codec) (slim-meas) (slim-nat-0)
+             "export const G = 1;\n" "export class Reconciler {}\n" host)
+      ((res/Err e) (if err-ok? t (error (cat msg ": " e))))
+      ((res/Ok out) (need (s/contains out needle) msg))))
+
+  ;; Bundle w24b protocol/codec/meas/nat with custom gestures source and assert all patterns appear.
+  (def need-w24b-gest ((proto str) (codec str) (gest str) (pats (list str)) (msg str)) -> bool
+    (let ((out (wb/bundle-core-js-sources proto codec (slim-meas) (slim-nat-0) gest
+                 "export function R() {}\n" "export class AlienWebHost {}\nexport async function boot() {}\n")))
+      (need-subs out pats nil (cat msg ": got " out))))
+
+  ;; Minimal canonical protocol module source for slim scope-hoist tests.
+  (def slim-proto () -> str "export const A = 1;\nexport function usedFn(x) { return x + A; }\n")
+
+  ;; Minimal two-line AM namespace re-export codec module source.
+  (def min-am-codec () -> str "import * as AM from \"./am_web_protocol.mjs\";\nexport {AM};\n")
+
+  ;; Minimal canonical codec module source for slim scope-hoist tests.
+  (def slim-codec () -> str (cat (min-am-codec) "export function useCodec(v) { return AM.usedFn(v); }\n"))
+
+  ;; Minimal canonical TextMeasurer module source.
+  (def slim-meas () -> str "export class TextMeasurer {}\n")
+
+  ;; Minimal canonical native module source with parameter `r` on installStandardServices.
+  (def slim-nat () -> str "export class AlienWebNativeRegistry {}\nexport function installStandardServices(r) { return r; }\nexport function scanFlatJson() {}\n")
+
+  ;; Minimal canonical native module source with zero-arg installStandardServices.
+  (def slim-nat-0 () -> str "export class AlienWebNativeRegistry {}\nexport function installStandardServices() {}\nexport function scanFlatJson() {}\n")
+
+  ;; Minimal canonical gestures module source for slim scope-hoist tests.
+  (def slim-gest () -> str "export function gestOk(x) { return x + 1; }\n")
+
+  ;; Minimal canonical reconciler module source for slim scope-hoist tests.
+  (def slim-rec () -> str "import { useCodec } from \"./am_web_codec.mjs\";\nimport { gestOk } from \"./am_web_gestures.mjs\";\nexport function recOk(v) { return useCodec(gestOk(v)); }\n")
+
+  ;; Bundle canonical slim modules with custom gestures, reconciler, and host sources.
+  (def slim-with ((gest str) (rec str) (host str)) -> str
+    (wb/bundle-core-js-slim (slim-proto) (slim-codec) (slim-meas) (slim-nat) gest rec host))
+
+  ;; Check every substring in `needles` is present (want=t) or absent (want=nil) in `out`.
+  (def- all-substrs? ((out str) (needles (list str)) (want bool)) -> bool
+    (cond
+      ((null needles) t)
+      ((eq (s/contains out (car needles)) want) (all-substrs? out (cdr needles) want))
+      (t nil)))
+
+  ;; Helper: bundle one minimal 7-module fixture with a custom gestures module source.
+  (def- bundle-gest-fixture ((gest-src str)) -> str
+    (match (wb/bundle-core-js-checked
+             "export const D = 1;\n" (min-am-codec) (slim-meas) (slim-nat-0)
+             gest-src "export class Reconciler {}\n"
+             "export class AlienWebHost {}\nexport async function boot() {}\n")
+      ((res/Err msg) (error (cat "bundle-gest-fixture failed: " msg)))
+      ((res/Ok out) out)))
+
+  ;; Assert a local-const TAP shadowing fixture stays unfolded (preserves `return TAP`, never emits `return 2`).
+  (def need-tap-unfolded ((gest-src str) (extra str) (msg str)) -> bool
+    (let ((out (bundle-gest-fixture gest-src)))
+      (need (and (s/contains out "return TAP")
+                 (not (s/contains out "return 2"))
+                 (or (= (len extra) 0) (s/contains out extra)))
+            msg)))
+
+  ;; Assert a gesture-fixture bundle satisfies must-have and must-not-have substring lists.
+  (def need-gest ((gest-src str) (has (list str)) (no (list str)) (msg str)) -> bool
+    (need-subs (bundle-gest-fixture gest-src) has no msg))
+
+  ;; Assert a class-heritage gesture bundle and rewrite-core-imports case both preserve regex/import state.
+  (def need-cls ((gest-src str) (rw-src str) (want-rw str) (msg str)) -> bool
+    (let ((out (bundle-gest-fixture gest-src))
+          (rw (wb/rewrite-core-imports rw-src)))
+      (need (and (s/contains out "re=/^a  b$/;") (s/contains rw want-rw) (not (s/contains rw "am_web_host.mjs"))) msg)))
+
+  ;; Assert wb/rewrite-core-imports output satisfies must-have and must-not-have substring lists.
+  (def need-rw ((src str) (has (list str)) (no (list str)) (msg str)) -> bool
+    (need-subs (wb/rewrite-core-imports src) has no msg))
+
+  ;; Repeats piece k times into sb.
+  (def rep-sb ((piece str) (k i64) (sb !strbuf)) -> str
+    (if (<= k 0) (strbuf-to-str sb) (rep-sb piece (- k 1) (strbuf-push-str! sb piece))))
+
+  ;; Helper: assert a slim bundle fell back fail-closed to 7-IIFE isolation.
+  (def need-slim-fb ((out str) (msg str)) -> i64
+    (need (and (s/contains out "const _g=(()=>{") (s/contains out "const _r=(()=>{"))
+          (cat msg ": got " out))
+    0)
+
+  ;; Assert a canonical slim bundle with `pfx` prepended to gestures falls back to 7-IIFE isolation.
+  (def need-slim-fb-gest ((host str) (pfx str) (msg str)) -> i64
+    (need-slim-fb (slim-with (cat pfx (slim-gest)) (slim-rec) host) msg))
+
+  ;; Assert a canonical slim bundle with `sfx` appended to gestures falls back to 7-IIFE isolation.
+  (def need-slim-fb-post ((host str) (sfx str) (msg str)) -> i64
+    (need-slim-fb (slim-with (cat (slim-gest) sfx) (slim-rec) host) msg))
+
+  ;; Assert a canonical slim bundle with custom `body` in AlienWebHost.run falls back to 7-IIFE isolation.
+  (def need-slim-fb-host ((gest str) (body str) (msg str)) -> i64
+    (need-slim-fb (slim-with gest (slim-rec) (mk-slim-host body)) msg))
+
+  ;; Assert same-line AM alias survives in both full and slim bundles.
+  (def need-same-line-alias ((proto str) (codec str) (nat str) (gest str) (full-pat str) (slim-pat str) (msg str)) -> bool
+    (let ((full (wb/bundle-core-js-sources proto codec (slim-meas) nat gest (slim-rec) (mk-slim-host "return recOk(v);")))
+          (slim (wb/bundle-core-js-slim proto codec (slim-meas) nat gest (slim-rec) (mk-slim-host "return recOk(v);"))))
+      (need (and (s/contains full full-pat) (s/contains slim slim-pat)) (cat msg ": got " full))))
+
+  ;; Helper: build a slim-compatible host module with a custom AlienWebHost.run(v) body.
+  (def mk-slim-host ((body str)) -> str
+    (cat "import { recOk } from \"./am_web_reconciler.mjs\";\n"
+         "export class AlienWebHost { run(v) { " body " } }\n"
+         "const meta=(n)=>G.document?.querySelector?.(`meta[name=\"${n}\"]`)?.content;\n"
+         "export async function boot(){ return new AlienWebHost(); }\n"
+         "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n"))
+
+  ;; Assert whitespace byte `ws` before a regex brace falls back fail-closed while fallback mangler still renames useCodec.
+  (def need-ws-regex-fb ((ws str) (host str) (msg str)) -> i64
+    (let ((fb (slim-with (cat "function f() {\n  const r =" ws "/{/;\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  const r =" ws "/}/;\n}\n" (slim-gest)) (slim-rec) host)))
+      (need-slim-fb fb msg)
+      (need (not (s/contains fb "useCodec")) "slim fallback mangler must preserve regex state across FF/VT/NBSP so downstream imports stay renamed")
+      0)))
