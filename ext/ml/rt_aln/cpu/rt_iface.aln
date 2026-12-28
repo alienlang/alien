@@ -8,6 +8,13 @@
 ;;;   generation counter, so handles never collide across sessions (even after destroy).
 ;;; - Tensor table: dynamically growing slot pool (up to 1,048,576 live slots) indexed by
 ;;;   an open-addressed O(1) hash table (rehashed at 50% load).
+;;; - Host buffers: freeing an owned tensor of 1 MiB to 256 MiB keeps its buffer in the session,
+;;;   at most 16 buffers and 256 MiB in all, oldest out first. The next tensor of exactly that
+;;;   byte size takes it, so its pages are already mapped. rt-tensor-alloc! always returns zeros;
+;;;   rt-tensor-alloc-uninit! returns arbitrary bytes, for callers that overwrite all of them.
+;;;   Borrowed memory is never kept. Sessions never take each other's buffers, but when the host
+;;;   refuses memory to one session, the kept buffers of all sessions in the process are freed.
+;;;   A forked child frees the buffers it inherits when it first uses the pool, and then keeps its own.
 ;;; - Shapes with zero: every dimension is validated in [0, 2^60 - 1] without raising on
 ;;;   BigInt dimensions; if all dimensions are valid and any is 0, the tensor is empty (0).
 ;;; - arg-f64: locale-independent C-locale strtod_l with full endptr consumption; accepts
@@ -28,7 +35,7 @@
           RtState make-rtstate rtstate-raw
           rt-state-new rt-state-destroy!
           rt-is-cuda rt-device-id rt-num-threads rt-deterministic? rt-poisoned? rt-set-poisoned!
-          rt-tensor-get rt-tensor-alloc! rt-tensor-alloc-from-bytes!
+          rt-tensor-get rt-tensor-alloc! rt-tensor-alloc-uninit! rt-tensor-alloc-from-bytes!
           rt-tensor-alloc-borrowed! rt-tensor-free!
           rt-tensor-mark-borrowed! rt-tensor-borrowed?
           rt-next-handle!
@@ -40,9 +47,17 @@
           rt-memcpy rt-memset shape-numel)
 
   (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
   (extern-c c-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+  (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (advice i32)) -> i32)
+  (extern-c c-access "access" ((path c-ptr) (mode i32)) -> i32)
+  (extern-c c-sched-yield "sched_yield" () -> i32)
+  (extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
   (extern-c c-newlocale "newlocale" ((mask i32) (locale c-str) (base c-ptr)) -> c-ptr)
   (extern-c c-freelocale "freelocale" ((loc c-ptr)) -> void)
   (extern-c c-strtod-l "strtod_l" ((s c-ptr) (endptr c-ptr) (loc c-ptr)) -> f64)
@@ -67,6 +82,18 @@
   (def- HANDLE-BLOCK-SIZE () -> i64 16777216)
   (def- MAX-SAFE-I64 () -> i64 1152921504606846975)
   (def- MAX-ALLOC-BYTES () -> i64 68719476736)
+  ;; Limits of the buffer pool. Below 1 MiB the page faults saved are not worth an entry.
+  (def- POOL-MIN-BYTES () -> i64 1048576)
+  (def- POOL-MAX-BYTES () -> i64 268435456)
+  (def- POOL-MAX-COUNT () -> i64 16)
+  ;; Largest i64, 2^60 - 1. A higher address only fits an int.
+  (def- MAX-I64 () -> i64 1152921504606846975)
+  ;; Address and tag of the process-wide pool registry; see registry!. The tag starts with the C string "/".
+  (def- REG () -> i64 181769863168)
+  (def- REG-TAG () -> i64 1445060542511)
+  ;; Second half of the registry, 64 KiB further (the largest page size): +0 mutex, +64 whether this process has
+  ;; locked it before. The kernel zeroes this half in every forked child; see registry-lock!.
+  (def- REG-LOCK () -> i64 181769928704)
   (def- LC-NUMERIC-MASK () -> i64 2)
   ;; Header word that holds the dynamic embedding root; see the header map above RtState.
   (def- HDR-OFF-DYN-EMB-ROOT () -> i64 184)
@@ -140,7 +167,10 @@
   ;;   +32 flags (bit0=is_cuda, bit1=deterministic, bit2=poisoned),
   ;;   +40 device_id, +48 ws_ptr, +56 ws_cap,
   ;;   +64 slots_ptr, +72 ht_ptr, +80 ht_cap, +88 ht_used,
-  ;;   +96 free_head, +104 hwm, +112 handle_end, +120..+183 free for this module,
+  ;;   +96 free_head, +104 hwm, +112 handle_end, +120 buffer pool (0 until a buffer is kept),
+  ;;   +128 host cap, 0 for none: a request of 1 MiB or more is refused if it and all kept buffers of the
+  ;;     process exceed this many bytes. Nothing here sets it; tests do, to refuse memory deterministically,
+  ;;   +136..+183 free for this module,
   ;;   +184 dyn_emb root (FFI handle or 0), owned by the state and freed by rt-state-destroy!,
   ;;   +192..+511 sibling IO anchors, which io-teardown-all! releases before the destroy:
   ;;     +192 io.dlpack ledger, +200 io.shm ledger, +336 io.register ledger, others unassigned
@@ -253,6 +283,247 @@
          (ffi-write-i64 (rtstate-raw st) (HDR-OFF-DYN-EMB-ROOT) root)
          0))))
 
+  ;; ---- Buffer pool ----
+  ;; Record: +0 count, +8 total bytes, then per buffer, oldest first: +16+16*i address, +24+16*i bytes, with one entry
+  ;; more than the limit, for a new buffer that has not evicted others yet. +288 and +296 are the next and previous
+  ;; record in the registry, or 0. +304 is the buffer in flight: the one that is being added or removed, else 0.
+  ;; An address may have its top bits set (Android tags heap pointers with 0xb4), so it is an int that is only
+  ;; read with ffi-read-ptr and written with ffi-write-ptr. The same holds for host_ptr in a slot and for ws_ptr.
+  ;; TensorSlot carries host_ptr as i64, so a tensor at such an address is refused; it is never cut short.
+  ;;
+  ;; Any thread may free the buffers of any session, so every record is read and written under the registry mutex.
+  ;; A buffer is in an entry, in flight or both from the first write of a change to the last, so a child forked in
+  ;; between finds it. The last write clears +304. From then on a removed buffer belongs to the thread that took it, to
+  ;; use or to free, and a child without that thread does not have it, as with any other memory of that thread.
+  ;; Blocking is safe: ACR green actors cannot create a session (no FFI handles there), and no other thread is
+  ;; preempted by Alien while it holds the mutex.
+
+  ;; Wait briefly for the thread that mapped the registry to tag it. access() reads the tag as a path, so memory of
+  ;; someone else that cannot be read is an error and not a crash.
+  (def- registry-wait ((tries i64)) -> i64 !ffi
+    (cond
+      ((and (fx= (c-access (fx+ (REG) 64) 0) 0) (= (ffi-atomic-load-acq-i64 (REG) 64) (REG-TAG))) (REG))
+      ((fx= tries 0) 0)
+      (t (c-sched-yield) (registry-wait (fx- tries 1)))))
+
+  ;; The registry that links the pool records of all sessions, or 0 when the process cannot have one; then nothing
+  ;; is kept. Alien has no static data that every thread can reach, so it is a mapping at a fixed address outside the
+  ;; ranges the kernel picks from. MAP_FIXED_NOREPLACE lets exactly one thread create it and never replaces a
+  ;; mapping. It stays for the life of the process: +64 tag, +72 first record, and the lock half at REG-LOCK. Without
+  ;; MADV_WIPEONFORK (18, Linux 4.14) for that half it is never tagged, so nothing is kept.
+  (def- registry! () -> i64 !ffi
+    (let ((p (c-mmap (REG) 131072 3 1048610 -1 0)))
+      (cond
+        ((= p (REG))
+         (if (fx= (c-madvise (REG-LOCK) 65536 18) 0)
+           (progn (ffi-atomic-store-rel-i64! (REG) 64 (REG-TAG)) (REG))
+           0))
+        ;; A kernel older than 4.17 takes the address as a hint and maps another page.
+        (t (if (= p 18446744073709551615) 0 (c-munmap p 131072))
+           (registry-wait 100)))))
+
+  ;; Whether one of the first n entries holds address p.
+  (def- pool-holds? ((pool int) (p int) (n i64)) -> bool !ffi
+    (cond
+      ((fx= n 0) nil)
+      ((= p (ffi-read-ptr pool (fx* n 16))) t)
+      (t (pool-holds? pool p (fx- n 1)))))
+
+  ;; Free the first n buffers of an inherited record. Its writer may have stopped halfway through pool-shift!, which
+  ;; leaves one address in two neighboring entries; that one is freed once.
+  (def- free-inherited! ((pool int) (n i64)) -> i64 !ffi
+    (if (fx= n 0)
+      0
+      (let* ((p (ffi-read-ptr pool (fx* n 16)))
+             (twin (and (fx> n 1) (= p (ffi-read-ptr pool (fx- (fx* n 16) 16))))))
+        (ffi-write-i64 pool 0 (fx- n 1))
+        (if twin 0 (c-free p))
+        (free-inherited! pool (fx- n 1)))))
+
+  ;; Free the buffer in flight of an inherited record, unless one of its n entries still holds it or holds it already.
+  (def- free-in-flight! ((pool int) (n i64)) -> i64 !ffi
+    (let ((p (ffi-read-ptr pool 304)))
+      (ffi-write-ptr pool 304 0)
+      (if (or (= p 0) (pool-holds? pool p n)) 0 (c-free p))
+      0))
+
+  ;; Empty this record, which follows prev, and all that follow it. The next links are whole at any moment, the rest
+  ;; may not be.
+  (def- reset-inherited! ((pool int) (prev int)) -> i64 !ffi
+    (if (= pool 0)
+      0
+      (progn
+        (free-in-flight! pool (ffi-read-i64-fx pool 0))
+        (free-inherited! pool (ffi-read-i64-fx pool 0))
+        (ffi-write-i64 pool 8 0)
+        (ffi-write-ptr pool 296 prev)
+        (reset-inherited! (ffi-read-ptr pool 288) pool))))
+
+  ;; Lock the registry. A child forked while another thread held the mutex must not wait for that thread, which it does
+  ;; not have. Its mutex is zeroed, so unlocked, and the first lock in the child empties the inherited records, which
+  ;; that thread may have left half written. Before any fork there are no records yet and the first lock changes nothing.
+  (def- registry-lock! () -> i64 !ffi
+    (progn
+      (c-mutex-lock (REG-LOCK))
+      (if (fx= (ffi-read-i64-fx (REG-LOCK) 64) 0)
+        (progn
+          (reset-inherited! (ffi-read-ptr (REG) 72) 0)
+          (ffi-write-i64 (REG-LOCK) 64 1))
+        0)
+      0))
+
+  ;; Close the gap at entry i of n.
+  (def- pool-shift! ((pool int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= (fx+ i 1) n)
+      0
+      (let ((off (fx+ 16 (fx* i 16))))
+        (ffi-write-ptr pool off (ffi-read-ptr pool (fx+ off 16)))
+        (ffi-write-i64 pool (fx+ off 8) (ffi-read-i64-fx pool (fx+ off 24)))
+        (pool-shift! pool (fx+ i 1) n))))
+
+  ;; Take entry i out of the pool and return its address, which the caller now owns.
+  (def- pool-remove! ((pool int) (i i64)) -> int !ffi
+    (let* ((n (ffi-read-i64-fx pool 0))
+           (off (fx+ 16 (fx* i 16)))
+           (p (ffi-read-ptr pool off)))
+      (ffi-write-ptr pool 304 p)
+      (ffi-write-i64 pool 8 (fx- (ffi-read-i64-fx pool 8) (ffi-read-i64-fx pool (fx+ off 8))))
+      (pool-shift! pool i n)
+      (ffi-write-i64 pool 0 (fx- n 1))
+      (ffi-write-ptr pool 304 0)
+      p))
+
+  ;; Free the oldest buffers until at most `count` buffers and `bytes` bytes remain.
+  (def- pool-trim! ((pool int) (count i64) (bytes i64)) -> i64 !ffi
+    (if (and (fx<= (ffi-read-i64-fx pool 0) count) (fx<= (ffi-read-i64-fx pool 8) bytes))
+      0
+      (progn
+        (c-free (pool-remove! pool 0))
+        (pool-trim! pool count bytes))))
+
+  ;; Newest entry at or below i that holds exactly n bytes, or -1.
+  (def- pool-find ((pool int) (n i64) (i i64)) -> i64 !ffi
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (ffi-read-i64-fx pool (fx+ 24 (fx* i 16))) n) i)
+      (t (pool-find pool n (fx- i 1)))))
+
+  ;; A kept buffer of exactly n bytes with its old contents, or 0. Small sizes do not even read the header.
+  (def- pool-take! ((raw int) (n i64)) -> int !ffi
+    (if (or (fx< n (POOL-MIN-BYTES)) (fx> n (POOL-MAX-BYTES)))
+      0
+      (let ((pool (ffi-read-ptr raw 120)))
+        (if (= pool 0)
+          0
+          (progn
+            (registry-lock!)
+            (let* ((i (pool-find pool n (fx- (ffi-read-i64-fx pool 0) 1)))
+                   (p (if (fx< i 0) 0 (pool-remove! pool i))))
+              (c-mutex-unlock (REG-LOCK))
+              p))))))
+
+  ;; The session's pool record, created and registered on first use, or 0 when there is no memory or no registry.
+  (def- pool-record! ((raw int)) -> int !ffi
+    (let ((pool (ffi-read-ptr raw 120)))
+      (if (not (= pool 0))
+        pool
+        (let ((new (if (fx= (registry!) 0) 0 (c-calloc (fx+ (POOL-MAX-COUNT) 4) 16))))
+          (if (= new 0)
+            0
+            (progn
+              (registry-lock!)
+              (let ((head (ffi-read-ptr (REG) 72)))
+                (ffi-write-ptr new 288 head)
+                (if (= head 0) 0 (ffi-write-ptr head 296 new))
+                (ffi-write-ptr (REG) 72 new))
+              (c-mutex-unlock (REG-LOCK))
+              (ffi-write-ptr raw 120 new)
+              new))))))
+
+  ;; Free the kept buffers of a session that ends, and its record.
+  (def- pool-destroy! ((pool int)) -> i64 !ffi
+    (progn
+      (registry-lock!)
+      (pool-trim! pool 0 0)
+      (let ((next (ffi-read-ptr pool 288)) (prev (ffi-read-ptr pool 296)))
+        (if (= next 0) 0 (ffi-write-ptr next 296 prev))
+        (if (= prev 0) (ffi-write-ptr (REG) 72 next) (ffi-write-ptr prev 288 next)))
+      (c-mutex-unlock (REG-LOCK))
+      (c-free pool)
+      0))
+
+  ;; Dispose of an owned buffer of n bytes: keep it if it fits the pool, else free it. It is added
+  ;; before older ones are evicted, so its address is on record while they are freed.
+  (def- pool-put! ((raw int) (p int) (n i64)) -> i64 !ffi
+    (let ((pool (if (or (fx< n (POOL-MIN-BYTES)) (fx> n (POOL-MAX-BYTES))) 0 (pool-record! raw))))
+      (if (= pool 0)
+        (progn (c-free p) 0)
+        (progn
+          (registry-lock!)
+          (ffi-write-ptr pool 304 p)
+          (let* ((i (ffi-read-i64-fx pool 0)) (off (fx+ 16 (fx* i 16))))
+            (ffi-write-ptr pool off p)
+            (ffi-write-i64 pool (fx+ off 8) n)
+            (ffi-write-i64 pool 0 (fx+ i 1))
+            (ffi-write-i64 pool 8 (fx+ (ffi-read-i64-fx pool 8) n))
+            (ffi-write-ptr pool 304 0))
+          (pool-trim! pool (POOL-MAX-COUNT) (POOL-MAX-BYTES))
+          (c-mutex-unlock (REG-LOCK))
+          0))))
+
+  ;; Bytes kept in this record and all that follow it.
+  (def- kept-bytes ((pool int) (acc i64)) -> i64 !ffi
+    (if (= pool 0) acc (kept-bytes (ffi-read-ptr pool 288) (fx+ acc (ffi-read-i64-fx pool 8)))))
+
+  ;; Free every buffer of this record and all that follow it.
+  (def- drain-records! ((pool int)) -> i64 !ffi
+    (if (= pool 0)
+      0
+      (progn (pool-trim! pool 0 0) (drain-records! (ffi-read-ptr pool 288)))))
+
+  ;; Ask the host for n bytes.
+  (def- host-memory ((n i64) (zero bool)) -> int !ffi
+    (if zero (c-calloc 1 n) (c-malloc n)))
+
+  ;; Whether a host cap (header word +128) refuses n bytes on top of all kept buffers.
+  (def- over-cap? ((cap i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx= cap 0) nil)
+      ((fx= (registry!) 0) (fx> n cap))
+      (t (registry-lock!)
+         (let ((kept (kept-bytes (ffi-read-ptr (REG) 72) 0)))
+           (c-mutex-unlock (REG-LOCK))
+           (fx> (fx+ n kept) cap)))))
+
+  ;; Second and last attempt at n bytes, after freeing the kept buffers of all sessions. The mutex is held until the
+  ;; host has answered, so no other thread can keep a buffer in between and a refusal here is final.
+  (def- alloc-after-drain! ((n i64) (zero bool) (cap i64)) -> int !ffi
+    (if (fx= (registry!) 0)
+      0
+      (progn
+        (registry-lock!)
+        (drain-records! (ffi-read-ptr (REG) 72))
+        (let ((p (if (and (fx> cap 0) (fx> n cap)) 0 (host-memory n zero))))
+          (c-mutex-unlock (REG-LOCK))
+          p))))
+
+  ;; Fresh memory of n bytes, or 0. If the host refuses, free the kept buffers of every session and ask once more.
+  ;; Tensors, host memory, the workspace, new sessions (raw = 0) and the growth of both tables all come from here.
+  (def- fresh-alloc! ((raw int) (n i64) (zero bool)) -> int !ffi
+    (let* ((cap (if (or (fx< n (POOL-MIN-BYTES)) (= raw 0)) 0 (ffi-read-i64-fx raw 128)))
+           (p (if (over-cap? cap n) 0 (host-memory n zero))))
+      (if (= p 0) (alloc-after-drain! n zero cap) p)))
+
+  ;; Tensor memory of n bytes, zeroed on request, or 0.
+  (def- buffer-alloc! ((raw int) (n i64) (zero bool)) -> int !ffi
+    (let ((p (pool-take! raw n)))
+      (cond
+        ((= p 0) (fresh-alloc! raw n zero))
+        (zero (progn (c-memset p 0 n) p))
+        (t p))))
+
+  ;; ---- Handle table and slots ----
+
   (def- ht-hash ((h i64) (mask i64)) -> i64
     (let* ((x (fxxor h (fxshr h 16)))
            (y (fx* (fxand x 268435455) 2654435761)))
@@ -312,7 +583,7 @@
         t
         (let* ((cnt (ffi-read-i64-fx raw 8))
                (new-cap (if (fx>= (fx* (fx+ cnt 1) 4) cap) (fx* cap 2) cap))
-               (new-ht (c-calloc new-cap 16)))
+               (new-ht (fresh-alloc! raw (fx* new-cap 16) t)))
           (if (= new-ht 0)
             nil
             (let* ((old-ht (ffi-read-ptr raw 72))
@@ -362,7 +633,7 @@
                          (if (fx> dbl (MAX-SLOT-CAP)) (MAX-SLOT-CAP) dbl))))
           (if (fx< new-cap need)
             nil
-            (let ((ns (c-calloc new-cap (SLOT-BYTES))))
+            (let ((ns (fresh-alloc! raw (fx* new-cap (SLOT-BYTES)) t)))
               (if (= ns 0)
                 nil
                 (let ((old (ffi-read-ptr raw 64)))
@@ -392,18 +663,19 @@
            (fh (ffi-read-i64-fx raw 96)))
       (ffi-write-i64 slots (fx+ off 56) 0)
       (ffi-write-i64 slots off 0)
+      (ffi-write-i64 slots (fx+ off 8) 0)
       (ffi-write-i64 slots (fx+ off 128) fh)
       (ffi-write-i64 raw 96 idx)
       0))
 
   (def rt-state-new ((num-threads i64)) -> RtState !ffi
-    (let ((raw (c-calloc 1 (HDR-BYTES))))
+    (let ((raw (fresh-alloc! 0 (HDR-BYTES) t)))
       (if (= raw 0)
         (error "rt-state-new: header calloc failed")
-        (let ((slots (c-calloc (INIT-SLOT-CAP) (SLOT-BYTES))))
+        (let ((slots (fresh-alloc! 0 (fx* (INIT-SLOT-CAP) (SLOT-BYTES)) t)))
           (if (= slots 0)
             (progn (c-free raw) (error "rt-state-new: slots calloc failed"))
-            (let ((ht (c-calloc (INIT-HT-CAP) 16)))
+            (let ((ht (fresh-alloc! 0 (fx* (INIT-HT-CAP) 16) t)))
               (if (= ht 0)
                 (progn (c-free slots) (c-free raw) (error "rt-state-new: hash table calloc failed"))
                 (let ((base (next-handle-block-start)))
@@ -458,12 +730,12 @@
       ((fx> nbytes (MAX-ALLOC-BYTES)) (err-val "ERR_OOM" "host allocation exceeds 64 GiB limit"))
       (t
        (let* ((sz (if (fx= nbytes 0) 64 nbytes))
-              (p (c-calloc 1 sz)))
+              (p (fresh-alloc! (rtstate-raw st) sz t)))
          (if (= p 0)
            (err-val "ERR_OOM" "host allocation failed")
            (ok-val p))))))
 
-  (def rt-host-free! ((st RtState) (ptr i64)) -> (pair sym any) !ffi
+  (def rt-host-free! ((st RtState) (ptr int)) -> (pair sym any) !ffi
     (progn
       (if (not (= ptr 0)) (c-free ptr) 0)
       (ok-val 0)))
@@ -474,17 +746,17 @@
       ((fx> nbytes (MAX-ALLOC-BYTES)) (err-val "ERR_OOM" "workspace exceeds 64 GiB limit"))
       (t
        (let* ((raw (rtstate-raw st))
-              (cur-ptr (ffi-read-i64-fx raw 48))
+              (cur-ptr (ffi-read-ptr raw 48))
               (cur-cap (ffi-read-i64-fx raw 56))
               (need (if (fx< nbytes 64) 64 nbytes)))
          (if (and (not (= cur-ptr 0)) (fx>= cur-cap need))
            (ok-val cur-ptr)
-           (let ((np (c-calloc 1 need)))
+           (let ((np (fresh-alloc! raw need t)))
              (if (= np 0)
                (err-val "ERR_OOM" "workspace allocation failed")
                (progn
                  (if (not (= cur-ptr 0)) (c-free cur-ptr) 0)
-                 (ffi-write-i64 raw 48 np)
+                 (ffi-write-ptr raw 48 np)
                  (ffi-write-i64 raw 56 need)
                  (ok-val np)))))))))
 
@@ -524,23 +796,33 @@
         (err-val "ERR_NOT_FOUND" (cat "invalid tensor handle: " (str handle)))
         (ok-val (read-slot (ffi-read-ptr raw 64) idx)))))
 
-  (def- commit-slot! ((raw int) (idx i64) (h i64) (hp i64) (dtype i64) (ne int) (nb int)
-                      (shape (list int)) (nd i64) (flags i64)) -> TensorSlot !ffi
+  ;; Fills slot idx, then publishes it under handle h and counts it. The slot is complete before the handle can find
+  ;; it, so an error on the way cannot leave h on the address or flags of an earlier tensor. Returns nil, with the
+  ;; slot free again and nothing published, when the handle table cannot grow. hp must be at most MAX-I64: then
+  ;; nothing after the publication can fail.
+  (def- commit-slot! ((raw int) (idx i64) (h i64) (hp int) (dtype i64) (ne int) (nb int)
+                      (shape (list int)) (nd i64) (flags i64)) -> (? TensorSlot) !ffi
     (let* ((slots (ffi-read-ptr raw 64))
            (off (SLOT-OFF idx)))
-      (ffi-write-i64 raw 8 (fx+ (ffi-read-i64-fx raw 8) 1))
       (ffi-write-i64 slots off h)
-      (ffi-write-i64 slots (fx+ off 8) hp)
+      (ffi-write-ptr slots (fx+ off 8) hp)
       (ffi-write-i64 slots (fx+ off 16) 0)
       (ffi-write-i64 slots (fx+ off 24) dtype)
       (ffi-write-i64 slots (fx+ off 32) ne)
       (ffi-write-i64 slots (fx+ off 40) nb)
       (ffi-write-i64 slots (fx+ off 48) nd)
-      (ffi-write-i64 slots (fx+ off 56) flags)
       (write-shape! slots off shape 0)
-      (read-slot slots idx)))
+      (ffi-write-i64 slots (fx+ off 56) flags)
+      (if (ht-put! raw h idx)
+        (progn
+          (ffi-write-i64 raw 8 (fx+ (ffi-read-i64-fx raw 8) 1))
+          (read-slot slots idx))
+        (progn
+          (release-slot-idx! raw idx)
+          nil))))
 
-  (def rt-tensor-alloc! ((st RtState) (dtype i64) (shape (list int)) (is-cuda bool)) -> (pair sym any) !ffi
+  ;; Shared body of the two owning allocators. An empty tensor gets 64 zeroed bytes either way.
+  (def- alloc-owned! ((st RtState) (dtype i64) (shape (list int)) (is-cuda bool) (zero bool)) -> (pair sym any) !ffi
     (let* ((raw (rtstate-raw st))
            (esz (dtype-size dtype))
            (ne (shape-numel shape))
@@ -559,23 +841,38 @@
              (err-val "ERR_OOM" (if (fx<= h 0) "tensor handles exhausted" "tensor table full"))
              (let* ((nb (* ne esz))
                     (alloc-nb (if (= nb 0) 64 nb))
-                    (hp (c-calloc 1 alloc-nb)))
+                    (hp (buffer-alloc! raw alloc-nb (or zero (= nb 0)))))
                (cond
                  ((= hp 0)
-                  (progn
-                    (release-slot-idx! raw idx)
-                    (err-val "ERR_OOM" "tensor host allocation failed")))
-                 ((not (ht-put! raw h idx))
-                  (progn
-                    (c-free hp)
-                    (release-slot-idx! raw idx)
-                    (err-val "ERR_OOM" "tensor hash table growth failed")))
+                  (release-slot-idx! raw idx)
+                  (err-val "ERR_OOM" "tensor host allocation failed"))
+                 ;; TensorSlot could not carry this address, and raising after the commit would strand the tensor.
+                 ((> hp (MAX-I64))
+                  (release-slot-idx! raw idx)
+                  (pool-put! raw hp alloc-nb)
+                  (err-val "ERR_OOM" "tensor host address exceeds 60 bits"))
                  (t
-                  (ok-val (commit-slot! raw idx h hp dtype ne nb shape nd 1)))))))))))
+                  (let ((slot (commit-slot! raw idx h hp dtype ne nb shape nd 1)))
+                    (if (null slot)
+                      (progn
+                        (pool-put! raw hp alloc-nb)
+                        (err-val "ERR_OOM" "tensor hash table growth failed"))
+                      (ok-val slot))))))))))))
+
+  ;; Creates a tensor whose elements are all zero.
+  (def rt-tensor-alloc! ((st RtState) (dtype i64) (shape (list int)) (is-cuda bool)) -> (pair sym any) !ffi
+    (alloc-owned! st dtype shape is-cuda t))
+
+  ;; Creates a tensor with arbitrary contents, possibly those of a tensor this session freed. The
+  ;; caller must overwrite every byte, or free the tensor, before anything can read it.
+  (def rt-tensor-alloc-uninit! ((st RtState) (dtype i64) (shape (list int)) (is-cuda bool)) -> (pair sym any) !ffi
+    (alloc-owned! st dtype shape is-cuda nil))
 
   ;; Atomically creates a tensor slot backed by an externally-owned host pointer (e.g.,
   ;; DLPack import or mmap view) with the borrowed flag set in the same commit step so no
   ;; window exists where rt-tensor-free! or rt-state-destroy! could free foreign memory.
+  ;; A negative pointer is refused before anything changes, also for an empty tensor. One of 2^60
+  ;; or more is no i64 and raises on entry.
   (def rt-tensor-alloc-borrowed! ((st RtState) (dtype i64) (shape (list int)) (host-ptr i64))
       -> (pair sym any) !ffi
     (let* ((raw (rtstate-raw st))
@@ -589,18 +886,18 @@
          (err-val "ERR_OOM" "tensor exceeds 64 GiB limit"))
         ((and (> ne 0) (= host-ptr 0))
          (err-val "ERR_INVALID_ARG" "null pointer for non-empty borrowed tensor"))
+        ((fx< host-ptr 0)
+         (err-val "ERR_INVALID_ARG" "negative borrowed pointer"))
         (t
          ;; The handle comes first, so running out of handles leaves nothing to undo.
          (let* ((h (alloc-handle! raw))
                 (idx (if (fx<= h 0) -1 (acquire-slot-idx! raw))))
            (if (fx< idx 0)
              (err-val "ERR_OOM" (if (fx<= h 0) "tensor handles exhausted" "tensor table full"))
-             (let ((nb (* ne esz)))
-               (if (not (ht-put! raw h idx))
-                 (progn
-                   (release-slot-idx! raw idx)
-                   (err-val "ERR_OOM" "tensor hash table growth failed"))
-                 (ok-val (commit-slot! raw idx h host-ptr dtype ne nb shape nd 9))))))))))
+             (let ((slot (commit-slot! raw idx h host-ptr dtype ne (* ne esz) shape nd 9)))
+               (if (null slot)
+                 (err-val "ERR_OOM" "tensor hash table growth failed")
+                 (ok-val slot)))))))))
 
   (def- copy-str-bytes! ((dst i64) (bs str) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n)
@@ -651,6 +948,10 @@
                (fl (ffi-read-i64-fx slots (fx+ (SLOT-OFF idx) 56))))
           (fx= (fxand fl 8) 8)))))
 
+  ;; Ends a tensor. An owned buffer goes to the pool or the host; a borrowed one is left alone.
+  ;; Release a tensor that was exported or imported through DLPack with dlpack-free-tensor!
+  ;; instead: this function does not know about consumers that still read the buffer, and the
+  ;; next tensor of the same size may overwrite it.
   (def rt-tensor-free! ((st RtState) (handle i64)) -> (pair sym any) !ffi
     (let* ((raw (rtstate-raw st))
            (idx (ht-lookup raw handle)))
@@ -658,12 +959,13 @@
         (err-val "ERR_NOT_FOUND" (cat "invalid tensor handle: " (str handle)))
         (let* ((slots (ffi-read-ptr raw 64))
                (off (SLOT-OFF idx))
-               (hp (ffi-read-i64-fx slots (fx+ off 8)))
+               (hp (ffi-read-ptr slots (fx+ off 8)))
+               (nb (ffi-read-i64-fx slots (fx+ off 40)))
                (fl (ffi-read-i64-fx slots (fx+ off 56))))
-          (if (and (not (= hp 0)) (fx= (fxand fl 8) 0)) (c-free hp) 0)
           (ht-remove! raw handle)
           (release-slot-idx! raw idx)
           (ffi-write-i64 raw 8 (fx- (ffi-read-i64-fx raw 8) 1))
+          (if (and (not (= hp 0)) (fx= (fxand fl 8) 0)) (pool-put! raw hp nb) 0)
           (ok-val 0)))))
 
   (def- destroy-slots! ((slots int) (i i64) (hwm i64)) -> i64 !ffi
@@ -672,22 +974,24 @@
       (let* ((off (SLOT-OFF i))
              (fl (ffi-read-i64-fx slots (fx+ off 56))))
         (if (fx= (fxand fl 1) 1)
-          (let ((hp (ffi-read-i64-fx slots (fx+ off 8))))
+          (let ((hp (ffi-read-ptr slots (fx+ off 8))))
             (if (and (not (= hp 0)) (fx= (fxand fl 8) 0)) (c-free hp) 0)
             (ffi-write-i64 slots (fx+ off 56) 0))
           0)
         (destroy-slots! slots (fx+ i 1) hwm))))
 
-  ;; Frees everything the state owns, poisoned or not. The dynamic embedding root goes first: if it cannot be
-  ;; freed (see rt-dyn-emb-root-set!) this raises with the whole state intact, so put the handle back and
-  ;; retry. After a successful destroy no RtState function may be called on st.
+  ;; Frees everything the state owns, kept buffers included, poisoned or not. The dynamic embedding root goes
+  ;; first: if it cannot be freed (see rt-dyn-emb-root-set!) this raises with the whole state intact, so put the
+  ;; handle back and retry. After a successful destroy no RtState function may be called on st.
   (def rt-state-destroy! ((st RtState)) -> i64 !ffi
     (let* ((raw (rtstate-raw st))
            (hwm (ffi-read-i64-fx raw 104))
            (slots (ffi-read-ptr raw 64))
            (ht (ffi-read-ptr raw 72))
-           (ws (ffi-read-i64-fx raw 48)))
+           (ws (ffi-read-ptr raw 48))
+           (pool (ffi-read-ptr raw 120)))
       (rt-dyn-emb-root-set! st 0)
+      (if (not (= pool 0)) (pool-destroy! pool) 0)
       (if (not (= slots 0))
         (progn (destroy-slots! slots 0 hwm) (c-free slots))
         0)

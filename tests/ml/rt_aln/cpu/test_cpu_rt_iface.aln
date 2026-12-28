@@ -15,12 +15,39 @@
 ;;;   sessions that never clear their root lose no FFI handle
 ;;; - A busy root refuses to be replaced or destroyed and leaves the whole state intact for a retry (100 sessions in
 ;;;   a row), and an invalid, freed, busy or poisoned new root is refused while the old one stays live
+;;; - Buffer pool: zeroed and uninitialized reuse, size limits, eviction order, no borrowed memory, no sharing
+;;;   between sessions, and addresses with the top bit set
+;;; - A refusal by the host frees the kept buffers of every session and the request succeeds, also from another
+;;;   session. A cap in the state header refuses memory in every run; RLIMIT_DATA repeats it where the host allows
+;;; - Threads that keep, take and drain buffers at the same time never share or lose one
+;;; - A child forked while a thread holds the pool mutex, with a record half written, uses and destroys its sessions
+;;; - A child forked at any step of taking, adding or evicting a buffer frees every kept buffer once
+;;; - Where the kernel allows no pool, tensors, refusals, threads and forks work without one and the rest is skipped
+;;; - A borrowed pointer out of range is refused, and no handle, slot or freed buffer is left behind
+;;; - A handle table that cannot grow refuses the tensor and leaves its slot and buffer free
+;;; - rt-tensor-alloc-uninit! refuses exactly what rt-tensor-alloc! refuses and then changes nothing
+;;; - A destroy refused for a busy root keeps every kept buffer, and the retry frees them all
 
 (import cpu.rt_iface :as rt)
+(import str :as s)
 
 (extern-c c-setlocale "setlocale" ((cat i32) (loc c-str)) -> c-ptr)
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c c-getrlimit "getrlimit" ((what i32) (lim c-ptr)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((what i32) (lim c-ptr)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit-now "_exit" ((code i32)) -> void)
+(extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+(extern-c c-access "access" ((path c-ptr) (mode i32)) -> i32)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+(extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
 
 (def- chk! ((ok bool) (msg str)) -> i64 !io
   (if ok 1 (progn (print (cat "[FAIL] " msg)) (error msg))))
@@ -38,7 +65,7 @@
       (ffi-handle-free (car hs))
       (free-ffi-handles (cdr hs)))))
 
-;; Session st is at the end of its block and no new block is left. Both kinds of tensor must then be refused without
+;; Session st is at the end of its block and no new block is left. Every kind of tensor must then be refused without
 ;; keeping a slot, and work again once handles are back.
 (def- check-no-handles ((st rt/RtState)) -> i64 (!io !ffi !try)
   (let* ((raw (rt/rtstate-raw st))
@@ -49,6 +76,7 @@
          (hwm (ffi-read-i64-fx raw 104))
          (held (exhaust-ffi-handles (list)))
          (own (xa-try (lambda () (rt/rt-tensor-alloc! st (rt/DT-U8) (list 1048576) nil))))
+         (raw-own (xa-try (lambda () (rt/rt-tensor-alloc-uninit! st (rt/DT-U8) (list 1048576) nil))))
          (bor (xa-try (lambda () (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 0) 0))))
          (aux (xa-try (lambda () (rt/rt-next-handle! st))))
          (head2 (ffi-read-i64-fx raw 96))
@@ -56,7 +84,7 @@
          (_r (free-ffi-handles held))
          (oom? (lambda ((r any)) -> bool
                  (and (eq (at r 0) 'ok) (eq (car (at r 1)) 'err) (equal (rt/rterr-code (cdr (at r 1))) "ERR_OOM")))))
-    (fx+ (chk! (and (oom? own) (oom? bor)) "tensor without a free handle is ERR_OOM")
+    (fx+ (chk! (and (oom? own) (oom? raw-own) (oom? bor)) "tensor without a free handle is ERR_OOM")
          (fx+ (chk! (not (eq (at aux 0) 'ok)) "rt-next-handle! raises without a free handle")
               (fx+ (chk! (and (fx= head head2) (fx= hwm hwm2)) "a refused tensor keeps no slot")
                    (chk! (eq (car (rt/rt-tensor-alloc! st (rt/DT-U8) (list 1) nil)) 'ok) "tensors work again once handles are back"))))))
@@ -248,7 +276,705 @@
         (car locs)
         (try-comma-locale (cdr locs))))))
 
-(def main () -> i64 (!io !ffi !dyn !try)
+;; ---- Buffer pool ----
+
+(def- MIB () -> i64 1048576)
+
+;; Address of the process-wide pool registry; its word 72 is the first record.
+(def- REG () -> i64 181769863168)
+
+;; Address of the mutex that guards it.
+(def- REG-LOCK () -> i64 181769928704)
+
+;; A new U8 tensor of n bytes, zeroed or not.
+(def- make! ((st rt/RtState) (n i64) (zero bool)) -> rt/TensorSlot !ffi
+  (let ((r (if zero (rt/rt-tensor-alloc! st (rt/DT-U8) (list n) nil) (rt/rt-tensor-alloc-uninit! st (rt/DT-U8) (list n) nil))))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "alloc failed: " (rt/rterr-msg (cdr r)))))))
+
+(def- drop! ((st rt/RtState) (x rt/TensorSlot)) -> i64 !ffi
+  (if (eq (car (rt/rt-tensor-free! st (rt/tensorslot-handle x))) 'ok) 0 (error "free failed")))
+
+;; Ends an owned tensor and frees its buffer without giving it to the pool.
+(def- discard! ((st rt/RtState) (x rt/TensorSlot)) -> i64 !ffi
+  (progn
+    (rt/rt-tensor-mark-borrowed! st (rt/tensorslot-handle x))
+    (drop! st x)
+    (c-free (rt/tensorslot-host-ptr x))
+    0))
+
+;; Buffers kept by a session, and their bytes.
+(def- kept ((st rt/RtState)) -> (list i64) !ffi
+  (let ((pool (ffi-read-ptr (rt/rtstate-raw st) 120)))
+    (if (= pool 0) (list 0 0) (list (ffi-read-i64-fx pool 0) (ffi-read-i64-fx pool 8)))))
+
+;; Whether all n bytes at p equal v.
+(def- all-bytes? ((p i64) (n i64) (v i64)) -> bool !ffi
+  (and (fx= (ffi-read-u8 p 0) v) (fx= (c-memcmp p (fx+ p 1) (fx- n 1)) 0)))
+
+;; Fills a new tensor of n bytes with v, frees it and returns the address it had.
+(def- soil! ((st rt/RtState) (n i64) (v i64)) -> i64 !ffi
+  (let* ((x (make! st n nil)) (p (rt/tensorslot-host-ptr x)))
+    (rt/rt-memset p v n)
+    (drop! st x)
+    p))
+
+;; k live zeroed tensors of n bytes, newest first.
+(def- make-n! ((st rt/RtState) (n i64) (k i64) (acc (list rt/TensorSlot))) -> (list rt/TensorSlot) !ffi
+  (if (fx= k 0) acc (make-n! st n (fx- k 1) (cons (make! st n t) acc))))
+
+(def- drop-all! ((st rt/RtState) (xs (list rt/TensorSlot))) -> i64 !ffi
+  (if (null xs) 0 (progn (drop! st (car xs)) (drop-all! st (cdr xs)))))
+
+;; Reuse by exact size, with zeros from rt-tensor-alloc! and old contents from rt-tensor-alloc-uninit!.
+(def- check-pool-reuse ((st rt/RtState) (other rt/RtState)) -> i64 (!io !ffi)
+  (let* ((n (fx+ (MIB) 5))
+         (p (soil! st n 255))
+         (z (make! st n t))
+         (c1 (chk! (and (fx= (rt/tensorslot-host-ptr z) p) (all-bytes? p n 0)) "a reused buffer is zeroed by rt-tensor-alloc!"))
+         (_d1 (drop! st z))
+         (_p2 (soil! st n 171))
+         (far (make! other n nil))
+         (near (make! st (fx- n 1) t))
+         (c2 (chk! (and (not (fx= (rt/tensorslot-host-ptr far) p)) (equal (kept st) (list 1 n)))
+                   "another session or another size does not take the buffer"))
+         (u (make! st n nil))
+         (c3 (chk! (and (fx= (rt/tensorslot-host-ptr u) p) (all-bytes? p n 171)) "rt-tensor-alloc-uninit! skips the zero fill"))
+         (twin (make! st n t))
+         (c4 (chk! (and (not (fx= (rt/tensorslot-host-ptr twin) p)) (equal (kept st) (list 0 0))) "a live buffer is never handed out twice"))
+         (e (make! st 0 nil))
+         (c5 (chk! (all-bytes? (rt/tensorslot-host-ptr e) 64 0) "an empty tensor has 64 zero bytes")))
+    (drop-all! st (list near u twin e))
+    (drop! other far)
+    (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 c5))))))
+
+;; 1 MiB to 256 MiB per buffer, 16 buffers and 256 MiB in all, oldest evicted first. Nothing touches the large ones.
+(def- check-pool-limits ((st rt/RtState)) -> i64 (!io !ffi)
+  (let* ((m (MIB))
+         (_s (drop! st (make! st (fx- m 1) t)))
+         (_l (drop! st (make! st (fx+ (fx* 256 m) 1) t)))
+         (c1 (chk! (equal (kept st) (list 0 0)) "buffers outside the size limits are freed"))
+         (_old (drop! st (make! st (fx+ m 1) t)))
+         (_n (drop-all! st (make-n! st m 16 nil)))
+         (c2 (chk! (equal (kept st) (list 16 (fx* 16 m))) "a 17th buffer evicts the oldest"))
+         (_b (drop-all! st (make-n! st (fx* 100 m) 2 nil)))
+         (c3 (chk! (equal (kept st) (list 16 (fx* 214 m))) "two 100 MiB buffers evict two of 1 MiB"))
+         (_c (drop! st (make! st (fx* 60 m) t)))
+         (c4 (chk! (equal (kept st) (list 2 (fx* 160 m))) "the byte limit evicts as many as needed"))
+         (_d (drop! st (make! st (fx* 256 m) t)))
+         (c5 (chk! (equal (kept st) (list 1 (fx* 256 m))) "a buffer of the full limit replaces the rest"))
+         (two (make-n! st (fx* 256 m) 2 nil))
+         (last (rt/tensorslot-host-ptr (car (cdr two))))
+         (c6 (chk! (equal (kept st) (list 0 0)) "one of two 256 MiB tensors takes the kept buffer"))
+         (_e (drop-all! st two))
+         (c7 (chk! (equal (kept st) (list 1 (fx* 256 m))) "of two buffers of the full limit one is kept"))
+         (x (make! st (fx* 256 m) nil))
+         (c8 (chk! (fx= (rt/tensorslot-host-ptr x) last) "and it is the one freed last")))
+    (drop! st x)
+    (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 c8)))))))))
+
+;; Neither kind of borrowed tensor gives its memory to the pool.
+(def- check-pool-borrowed ((st rt/RtState)) -> i64 (!io !ffi)
+  (let* ((n (fx* 2 (MIB))) (ext (c-calloc 1 n)) (before (kept st))
+         (b (cdr (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list n) ext)))
+         (_f (drop! st b))
+         (x (make! st n nil)) (p (rt/tensorslot-host-ptr x))
+         (c1 (chk! (not (fx= p ext)) "borrowed memory is not reused"))
+         (_m (rt/rt-tensor-mark-borrowed! st (rt/tensorslot-handle x)))
+         (_g (drop! st x))
+         (c2 (chk! (equal (kept st) before) "a tensor marked as borrowed is not kept")))
+    (rt/rt-memset ext 1 n)
+    (rt/rt-memset p 1 n)
+    (c-free ext)
+    (c-free p)
+    (fx+ c1 c2)))
+
+;; Bytes of private writable memory in this process, which RLIMIT_DATA limits.
+(def- data-bytes () -> i64 !fs-ro
+  (let ((tail (car (cdr (s/split-str (read-file "/proc/self/status") "VmData:")))))
+    (fx* 1024 (int (car (s/split-ws tail))))))
+
+;; Lowers RLIMIT_DATA to 24 MiB more than in use, saves the old limit in lim and returns the result of setrlimit.
+(def- limit-memory! ((lim int)) -> i64 (!ffi !fs-ro)
+  (progn
+    (c-getrlimit 2 lim)
+    (ffi-write-ptr lim 16 (ffi-read-ptr lim 0))
+    (ffi-write-i64 lim 0 (fx+ (data-bytes) (fx* 24 (MIB))))
+    (c-setrlimit 2 lim)))
+
+(def- restore-memory! ((lim int)) -> i64 !ffi
+  (progn
+    (ffi-write-ptr lim 0 (ffi-read-ptr lim 16))
+    (if (fx= (c-setrlimit 2 lim) 0) 0 (error "RLIMIT_DATA was not restored"))
+    (c-free lim)
+    0))
+
+;; Whether this process may lower RLIMIT_DATA and raise it again. A sandbox can forbid either (EPERM), so a child
+;; tries both and this process keeps its limit whatever happens.
+(def- rlimit-allowed? () -> bool (!ffi !fs-ro)
+  (let* ((lim (c-calloc 3 8)) (pid (c-fork)))
+    (if (fx= pid 0)
+      (let* ((low (limit-memory! lim))
+             (_o (ffi-write-ptr lim 0 (ffi-read-ptr lim 16)))
+             (code (if (and (fx= low 0) (fx= (c-setrlimit 2 lim) 0)) 0 1)))
+        (c-free lim)
+        (c-exit-now code)
+        nil)
+      (let ((ok (and (fx> pid 0) (fx= (c-waitpid pid lim 0) pid) (fx= (ffi-read-i64-fx lim 0) 0))))
+        (c-free lim)
+        ok))))
+
+;; The value of an xa-try result, or its error again.
+(def- value-of ((r any)) -> any !dyn
+  (if (eq (at r 0) 'ok) (at r 1) (error (str (at r 1)))))
+
+;; Runs f while st can get no large memory unless kept buffers are freed, and returns (refused . result). With hard the
+;; kernel refuses, and refused says whether 32 MiB really were: Valgrind does not apply the limit to mappings. Else the
+;; header cap of 120 MiB for the request and all kept buffers refuses, which needs nothing from the host.
+;; The limit or the cap is gone again before an error of f goes on.
+(def- with-little-memory ((st rt/RtState) (hard bool) (f any)) -> (pair bool any) (!ffi !fs-ro !dyn !try)
+  (if hard
+    (let* ((lim (c-calloc 3 8))
+           (_l (if (fx= (limit-memory! lim) 0) 0 (error "setrlimit failed")))
+           (probe (c-malloc (fx* 32 (MIB))))
+           (_p (if (= probe 0) 0 (c-free probe)))
+           (r (xa-try f)))
+      (restore-memory! lim)
+      (cons (= probe 0) (value-of r)))
+    (let* ((raw (rt/rtstate-raw st))
+           (_c (ffi-write-i64 raw 128 (fx* 120 (MIB))))
+           (r (xa-try f)))
+      (ffi-write-i64 raw 128 0)
+      (cons t (value-of r)))))
+
+;; Makes st, which keeps nothing else, keep one buffer of 128 MiB, unless it does already.
+(def- keep-128! ((st rt/RtState)) -> i64 !ffi
+  (if (equal (kept st) (list 0 0)) (drop! st (make! st (fx* 128 (MIB)) t)) 0))
+
+;; Runs the request f of st with little memory left while owner keeps 128 MiB. It must succeed and use up that buffer.
+(def- refusal-ok? ((owner rt/RtState) (st rt/RtState) (hard bool) (f any)) -> bool (!io !ffi !fs-ro !dyn !try)
+  (let* ((_k (keep-128! owner))
+         (before (kept owner))
+         (r (with-little-memory st hard f)))
+    (if (car r) 0 (print "[SKIP] one refusal by the kernel: RLIMIT_DATA did not stop malloc"))
+    (and (equal before (list 1 (fx* 128 (MIB)))) (eq (car (cdr r)) 'ok)
+         (or (not (car r)) (equal (kept owner) (list 0 0))))))
+
+;; Adds k tensors without memory, so only the slot and handle tables grow.
+(def- fill-slots! ((st rt/RtState) (k i64)) -> i64 !ffi
+  (if (fx< k 1) 0 (progn (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 0) 0) (fill-slots! st (fx- k 1)))))
+
+;; Adds such tensors until n handle table entries are used. One that takes the entry of a freed handle uses no new one.
+(def- fill-table! ((st rt/RtState) (n i64)) -> i64 !ffi
+  (let ((left (fx- n (ffi-read-i64-fx (rt/rtstate-raw st) 88))))
+    (if (fx< left 1) 0 (progn (fill-slots! st left) (fill-table! st n)))))
+
+;; Whether the full slot table (word 16) or handle table (word 80) doubles from cap for one more tensor with little
+;; memory left. fill fills it once the kept buffer has had its slot and its handle.
+(def- growth-ok? ((st rt/RtState) (hard bool) (word i64) (cap i64) (fill any)) -> bool (!io !ffi !fs-ro !dyn !try)
+  (let* ((raw (rt/rtstate-raw st))
+         (_k (keep-128! st))
+         (_f (fill))
+         (before (ffi-read-i64-fx raw word))
+         (ok (refusal-ok? st st hard (lambda () (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 0) 0)))))
+    (and ok (fx= before cap) (fx= (ffi-read-i64-fx raw word) (fx* 2 cap)))))
+
+;; Tensors, workspace and host memory of st fall back on the buffers kept by owner.
+(def- check-requests ((owner rt/RtState) (st rt/RtState) (hard bool) (who str)) -> i64 (!io !ffi !fs-ro !dyn !try)
+  (let* ((n (fx* 100 (MIB)))
+         (tensor-ok? (lambda ((zero bool)) -> bool
+           (refusal-ok? owner st hard
+             (lambda () (let ((x (make! st n zero)))
+                          (discard! st x)
+                          (rt/ok-val 0))))))
+         (c1 (chk! (tensor-ok? t) (cat "zeroed tensor after a refusal, " who)))
+         (c2 (chk! (tensor-ok? nil) (cat "uninitialized tensor after a refusal, " who)))
+         (c3 (chk! (refusal-ok? owner st hard (lambda () (rt/rt-host-ws! st n))) (cat "workspace after a refusal, " who)))
+         (h (refusal-ok? owner st hard (lambda () (let ((r (rt/rt-host-alloc! st n))) (progn (if (eq (car r) 'ok) (rt/rt-host-free! st (cdr r)) 0) r)))))
+         (c4 (chk! h (cat "host memory after a refusal, " who))))
+    (fx+ c1 (fx+ c2 (fx+ c3 c4)))))
+
+;; What an allocator answers to a request: ok, or its error code and message.
+(def- answer ((r (pair sym any))) -> (list str)
+  (if (eq (car r) 'ok) (list "ok") (list (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r)))))
+
+;; The handle table needs 16 MiB to grow and may only have 2. Each kind of tensor is refused, its slot is free again,
+;; and an owned buffer is back in the pool once. The table grows as soon as there is memory.
+(def- check-table-refusal ((st rt/RtState)) -> i64 (!io !ffi)
+  (let* ((raw (rt/rtstate-raw st)) (m (MIB)) (p (soil! st m 77))
+         (_f (fill-table! st 262143))
+         (table (list (ffi-read-ptr raw 72) 524288 262143))
+         (seen (lambda () (list (ffi-read-ptr raw 72) (ffi-read-i64-fx raw 80) (ffi-read-i64-fx raw 88))))
+         (slots (lambda () (list (ffi-read-i64-fx raw 8) (ffi-read-i64-fx (ffi-read-ptr raw 64) (fx+ 56 (fx* 144 (ffi-read-i64-fx raw 96)))))))
+         (_h (drop! st (cdr (rt/rt-tensor-get st (fx- (ffi-read-i64-fx raw 0) 1)))))
+         (live (ffi-read-i64-fx raw 8))
+         (_c (ffi-write-i64 raw 128 (fx* 2 m)))
+         (why (list "ERR_OOM" "tensor hash table growth failed"))
+         (z (answer (rt/rt-tensor-alloc! st (rt/DT-U8) (list m) nil)))
+         (u (answer (rt/rt-tensor-alloc-uninit! st (rt/DT-U8) (list m) nil)))
+         (gone (rt/rt-tensor-free! st (fx- (ffi-read-i64-fx raw 0) 1)))
+         (c1 (chk! (and (equal z why) (equal u why) (equal (seen) table)) "owned tensors are refused when the handle table cannot grow"))
+         (c2 (chk! (and (equal (kept st) (list 1 m)) (= (ffi-read-ptr (ffi-read-ptr raw 120) 16) p) (equal (slots) (list live 0))
+                        (eq (car gone) 'err))
+                   "their buffer is kept once, their slot is free and their handle unknown"))
+         (b (answer (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 0) 0)))
+         (c3 (chk! (and (equal b why) (equal (seen) table) (equal (slots) (list live 0))) "a borrowed tensor is refused the same way"))
+         (_n (ffi-write-i64 raw 128 0))
+         (x (make! st m t))
+         (c4 (chk! (and (all-bytes? (rt/tensorslot-host-ptr x) m 0) (fx= (ffi-read-i64-fx raw 80) 1048576)) "the table grows once there is memory")))
+    (discard! st x)
+    (fx+ c1 (fx+ c2 (fx+ c3 c4)))))
+
+;; Every kind of session memory falls back on the kept buffers of its own and of another session, also the growth of
+;; the slot table to 36 MiB and of the handle table to 32 MiB.
+(def- check-pool-refusal ((hard bool)) -> i64 (!io !ffi !fs-ro !dyn !try)
+  (let* ((st (rt/rt-state-new 1)) (a (rt/rt-state-new 1)) (b (rt/rt-state-new 1))
+         (n1 (check-requests st st hard "same session"))
+         (n2 (check-requests a b hard "other session"))
+         (c5 (chk! (growth-ok? st hard 16 131072 (lambda () (fill-slots! st (fx- 131072 (ffi-read-i64-fx (rt/rtstate-raw st) 8))))) "slot table growth after a refusal"))
+         (n3 (if hard 0 (check-table-refusal st)))
+         (c6 (chk! (growth-ok? st hard 80 1048576 (lambda () (fill-table! st 524287))) "handle table growth after a refusal")))
+    (rt/rt-state-destroy! a)
+    (rt/rt-state-destroy! b)
+    (rt/rt-state-destroy! st)
+    (fx+ n1 (fx+ n2 (fx+ n3 (fx+ c5 c6))))))
+
+;; The refusals by the header cap always run, those by the kernel only where RLIMIT_DATA may be set.
+(def- check-refusals () -> i64 (!io !ffi !fs-ro !dyn !try)
+  (let ((n (if (rlimit-allowed?)
+             (check-pool-refusal t)
+             (progn (print "[SKIP] refusals by the kernel: RLIMIT_DATA cannot be lowered and raised again") 0))))
+    (fx+ n (check-pool-refusal nil))))
+
+;; One session drains all others, whatever their place in the registry, and one that ended is no longer there. A request
+;; above the cap is ERR_OOM even with nothing kept, and a small one never drains anything.
+(def- check-drain-all () -> i64 (!io !ffi)
+  (let* ((m (MIB)) (a (rt/rt-state-new 1)) (b (rt/rt-state-new 1)) (c (rt/rt-state-new 1)) (d (rt/rt-state-new 1))
+         (raw (rt/rtstate-raw d))
+         (all (lambda () (list (kept a) (kept c) (kept d))))
+         (_s (list (soil! a m 1) (soil! b m 2) (soil! c m 3) (soil! d m 4) (drop-all! c (make-n! c m 3 nil))))
+         (_b (rt/rt-state-destroy! b))
+         (full (list (list 1 m) (list 3 (fx* 3 m)) (list 1 m)))
+         (_c (ffi-write-i64 raw 128 (fx* 7 m)))
+         (_x (drop! d (make! d (fx- m 1) t)))
+         (_y (rt/rt-host-free! d (cdr (rt/rt-host-alloc! d (fx* 2 m)))))
+         (c1 (chk! (equal (all) full) "a small request or one within the cap drains nothing"))
+         (r (rt/rt-host-alloc! d (fx+ (fx* 2 m) 1)))
+         (c2 (chk! (and (eq (car r) 'ok) (equal (all) (list (list 0 0) (list 0 0) (list 0 0)))) "a refusal drains every live session"))
+         (_f (rt/rt-host-free! d (cdr r)))
+         (_t (soil! a m 5))
+         (big (answer (rt/rt-tensor-alloc! d (rt/DT-U8) (list (fx+ (fx* 7 m) 1)) nil)))
+         (c3 (chk! (and (equal big (list "ERR_OOM" "tensor host allocation failed")) (equal (kept a) (list 0 0)))
+                   "a request the host never grants is ERR_OOM"))
+         (_u (soil! a m 6)))
+    (rt/rt-state-destroy! c)
+    (rt/rt-state-destroy! d)
+    (rt/rt-state-destroy! a)
+    (fx+ c1 (fx+ c2 c3))))
+
+;; Uses two buffers of st n times. Each must come zeroed and stay as written while other threads keep, take and drain.
+(def- churn-buffers ((st rt/RtState) (n i64) (v i64)) -> i64 !ffi
+  (if (fx= n 0)
+    0
+    (let* ((m (MIB)) (x (make! st m t)) (y (make! st (fx+ m (fxand n 1)) nil))
+           (px (rt/tensorslot-host-ptr x)) (py (rt/tensorslot-host-ptr y))
+           (clean (all-bytes? px m 0)))
+      (rt/rt-memset px v m)
+      (rt/rt-memset py (fx+ v 1) m)
+      (if (and clean (all-bytes? px m v) (all-bytes? py m (fx+ v 1))) 0 (error "buffer shared between threads"))
+      (drop-all! st (list x y))
+      (churn-buffers st (fx- n 1) v))))
+
+;; Worker thread: churns its own session, whose cap also drains the others, and reports to parent.
+(def- churn-worker ((parent pid) (v i64)) -> any (!actors !ffi !try !dyn)
+  (let ((r (xa-try (lambda ()
+             (let ((st (rt/rt-state-new 1)))
+               (ffi-write-i64 (rt/rtstate-raw st) 128 (fx* 3 (MIB)))
+               (churn-buffers st 60 v)
+               (rt/rt-state-destroy! st))))))
+    (send parent (list 'churned (eq (at r 0) 'ok)))))
+
+(def- count-churned ((n i64) (good i64)) -> i64 !actors
+  (if (fx= n 0)
+    good
+    (count-churned (fx- n 1) (recv-match ((list 'churned ok) (if ok (fx+ good 1) good))))))
+
+;; Starts n workers, each with its own byte pattern.
+(def- spawn-churners ((n i64)) -> i64 (!actors !ffi !try !dyn)
+  (if (fx= n 0) 0 (progn (spawn churn-worker (list (self) (fx* 2 n))) (spawn-churners (fx- n 1)))))
+
+;; Six threads against one mutex. Afterwards no session is registered any more. The runtime ends a thread without
+;; glibc, so Valgrind reports the TLS block of every spawned actor as possibly lost; there the threads are left out.
+(def- check-pool-threads ((vg bool)) -> i64 (!io !ffi !actors !try !dyn)
+  (let* ((_s (if vg (print "[SKIP] pool threads, a fork while one holds the mutex and changes stopped by SIGSEGV: Valgrind reports the TLS block of every Alien thread and the signals") 0))
+         (_w (if vg 0 (spawn-churners 6))))
+    (fx+ (if vg 0 (chk! (fx= (count-churned 6 0) 6) "sessions on six threads keep their buffers apart"))
+         (chk! (= (ffi-read-ptr (REG) 72) 0) "a session that ends leaves the registry"))))
+
+;; Runs f in a forked child and returns its wait status: 0 if f was true. A child that hangs is killed after 10 seconds,
+;; which gives 14 (SIGALRM).
+(def- in-child ((f any)) -> i64 (!ffi !dyn !try)
+  (let* ((status (c-calloc 1 8)) (pid (c-fork)))
+    (if (fx= pid 0)
+      (let* ((_a (progn (c-free status) (c-alarm 10)))
+             (r (xa-try f)))
+        (c-exit-now (if (and (eq (at r 0) 'ok) (at r 1)) 0 1))
+        -1)
+      (let ((code (if (and (fx> pid 0) (fx= (c-waitpid pid status 0) pid)) (ffi-read-i64-fx status 0) -1)))
+        (c-free status)
+        code))))
+
+;; Thread that holds the pool mutex from its first message to parent until it is told to go on.
+(def- hold-mutex ((parent pid)) -> any (!actors !ffi)
+  (progn
+    (c-mutex-lock (REG-LOCK))
+    (send parent (list 'held))
+    (recv-match ((list 'release) 0))
+    (c-mutex-unlock (REG-LOCK))
+    (send parent (list 'released))))
+
+;; Runs in-child with f while another thread, or else this one, holds the pool mutex.
+(def- in-child-while-held ((other bool) (f any)) -> i64 (!actors !ffi !dyn !try)
+  (if other
+    (let* ((holder (spawn hold-mutex (list (self))))
+           (_h (recv-match ((list 'held) 0)))
+           (code (in-child f)))
+      (send holder (list 'release))
+      (recv-match ((list 'released) code)))
+    (let* ((_l (c-mutex-lock (REG-LOCK)))
+           (code (in-child f)))
+      (c-mutex-unlock (REG-LOCK))
+      code)))
+
+;; A child forked while the mutex is held and two records are half written: the first buffer of a is only in flight and
+;; the second one is there twice, and b, the first record, already points back to one that is not linked yet. The child must not hang
+;; or free a buffer twice, and must be able to use and destroy old and new sessions. The parent keeps all its buffers.
+(def- check-fork-held ((other bool) (who str)) -> i64 (!io !ffi !actors !try !dyn)
+  (let* ((m (MIB)) (a (rt/rt-state-new 1)) (b (rt/rt-state-new 1))
+         (_a (drop-all! a (list (make! a m nil) (make! a (fx+ m 1) nil) (make! a (fx+ m 2) nil))))
+         (_b (soil! b m 1))
+         (ra (ffi-read-ptr (rt/rtstate-raw a) 120)) (rb (ffi-read-ptr (rt/rtstate-raw b) 120))
+         (lost (ffi-read-ptr ra 16))
+         (_t (list (ffi-write-ptr ra 304 lost) (ffi-write-ptr ra 16 (ffi-read-ptr ra 32)) (ffi-write-ptr rb 296 ra)))
+         (code (in-child-while-held other (lambda ()
+           (let* ((p (soil! a m 7))
+                  (x (make! a m t))
+                  (reused (and (fx= (rt/tensorslot-host-ptr x) p) (all-bytes? p m 0) (equal (kept b) (list 0 0))))
+                  (_x (drop! a x))
+                  (c (rt/rt-state-new 1)))
+             (soil! b m 8)
+             (let ((counts (list (kept a) (kept b))))
+               (rt/rt-state-destroy! b)
+               (soil! c m 9)
+               (rt/rt-state-destroy! a)
+               (rt/rt-state-destroy! c)
+               (and reused (equal counts (list (list 1 m) (list 1 m))) (= (ffi-read-ptr (REG) 72) 0)))))))
+         (_u (list (ffi-write-ptr ra 16 lost) (ffi-write-ptr ra 304 0) (ffi-write-ptr rb 296 0)))
+         (c1 (chk! (fx= code 0) (cat "a child forked while " who " holds the pool mutex works, wait status " (str code))))
+         (y (make! a m nil))
+         (c2 (chk! (and (= (rt/tensorslot-host-ptr y) lost) (equal (kept a) (list 2 (fx+ (fx* 2 m) 3))) (equal (kept b) (list 1 m)))
+                   "the parent keeps its buffers after a fork")))
+    (drop! a y)
+    (rt/rt-state-destroy! a)
+    (rt/rt-state-destroy! b)
+    (fx+ c1 c2)))
+
+;; The record of buffers a, b and c after each write of a change: count, three entries and the buffer in flight. An
+;; eviction takes the oldest buffer, so it goes through the same states as taking that one.
+(def- midway-states ((a int) (b int) (c int)) -> (list any)
+  (list (list "take or evict the oldest: in flight" 3 a b c a)
+        (list "take or evict the oldest: one entry moved" 3 b b c a)
+        (list "take or evict the oldest: both entries moved" 3 b c c a)
+        (list "take or evict the oldest: counted" 2 b c c a)
+        (list "take the middle one: entry moved" 3 a c c b)
+        (list "take the newest: in flight" 3 a b c c)
+        (list "take the newest: counted" 2 a b c c)
+        (list "add: in flight" 2 a b 0 c)
+        (list "add: stored" 2 a b c c)
+        (list "add: counted" 3 a b c c)))
+
+;; Puts count, entries and buffer in flight into a record.
+(def- write-record! ((pool int) (w (list int))) -> i64 !ffi
+  (progn
+    (ffi-write-ptr pool 0 (at w 0))
+    (ffi-write-ptr pool 16 (at w 1))
+    (ffi-write-ptr pool 32 (at w 2))
+    (ffi-write-ptr pool 48 (at w 3))
+    (ffi-write-ptr pool 304 (at w 4))
+    0))
+
+;; Forks a child in each state while the mutex is held. Its first use of the pool must free all three buffers, each
+;; once. The kernel maps buffers of 40 MiB one by one, so a lost one shows in the size of the child and a second free
+;; crashes it. Valgrind keeps freed memory mapped, but reports both by itself and then the child does not exit with 0.
+(def- fork-midway ((st rt/RtState) (pool int) (states (list any)) (other bool) (vg bool) (good i64)) -> i64 (!io !ffi !fs-ro !actors !try !dyn)
+  (if (null states)
+    good
+    (let* ((_w (write-record! pool (cdr (car states))))
+           (code (in-child-while-held other (lambda ()
+             (let* ((before (data-bytes)) (x (make! st (MIB) t)) (freed (fx- before (data-bytes))))
+               (drop! st x)
+               (let ((one (kept st)))
+                 (rt/rt-state-destroy! st)
+                 (and (or vg (fx> freed (fx* 110 (MIB)))) (equal one (list 1 (MIB))) (= (ffi-read-ptr (REG) 72) 0))))))))
+      (chk! (fx= code 0) (cat "a child forked in the state '" (car (car states)) "' frees each buffer once, wait status " (str code)))
+      (fork-midway st pool (cdr states) other vg (fx+ good 1)))))
+
+;; All states with the mutex held by this thread or another one. The parent then still has its three buffers.
+(def- check-fork-midway ((other bool) (vg bool)) -> i64 (!io !ffi !fs-ro !actors !try !dyn)
+  (let* ((n (fx* 40 (MIB))) (st (rt/rt-state-new 1))
+         (_d (drop-all! st (list (make! st n nil) (make! st n nil) (make! st n nil))))
+         (pool (ffi-read-ptr (rt/rtstate-raw st) 120))
+         (added (ffi-read-ptr pool 304))
+         (x (make! st n nil))
+         (idle (chk! (and (= added 0) (= (ffi-read-ptr pool 304) 0)) "no buffer is in flight after an addition or a removal"))
+         (_x (drop! st x))
+         (a (ffi-read-ptr pool 16)) (b (ffi-read-ptr pool 32)) (c (ffi-read-ptr pool 48))
+         (good (fork-midway st pool (midway-states a b c) other vg 0)))
+    (write-record! pool (list 3 a b c 0))
+    (rt/rt-state-destroy! st)
+    (fx+ idle good)))
+
+;; Stops a real change f of st halfway and returns its record: count, four entries and the buffer in flight. A child runs
+;; f on a copy in shared memory whose first guard bytes are read-only, so it dies at its first write to them. The word
+;; after the mutex says that it has locked before, else it would first free what it inherited.
+(def- stopped-record ((st rt/RtState) (guard i64) (f any)) -> (list int) (!io !ffi !dyn !try)
+  (let* ((raw (rt/rtstate-raw st)) (page (c-mmap 0 131072 3 33 -1 0)) (rec (fx- (fx+ page 65536) guard))
+         (_m (rt/rt-memcpy rec (ffi-read-i64-fx raw 120) 320))
+         (code (in-child (lambda ()
+           (let ((lim (c-calloc 2 8)))
+             (c-setrlimit 4 lim)
+             (ffi-write-ptr raw 120 rec)
+             (ffi-write-ptr (REG) 72 rec)
+             (ffi-write-i64 (REG-LOCK) 64 1)
+             (c-mprotect page 65536 1)
+             (f)
+             t))))
+         (w (list (ffi-read-ptr rec 0) (ffi-read-ptr rec 16) (ffi-read-ptr rec 32) (ffi-read-ptr rec 48) (ffi-read-ptr rec 64) (ffi-read-ptr rec 304))))
+    (chk! (not (fx= code 0)) "a change writes the guarded words of its record")
+    (c-munmap page 131072)
+    w))
+
+;; The pool itself must write the states of check-fork-midway in that order. Stopped at the total (guard 16) a removal
+;; has only put its buffer in flight. Stopped at the count (guard 8) it has moved the entries too, and the buffer is
+;; still in flight. An addition writes the count first. The record of st must be the only one.
+(def- check-write-order () -> i64 (!io !ffi !dyn !try)
+  (let* ((st (rt/rt-state-new 1)) (raw (rt/rtstate-raw st)) (m (MIB))
+         (y (make! st (fx+ m 3) nil)) (d (rt/tensorslot-host-ptr y))
+         (_d (drop-all! st (list (make! st m nil) (make! st (fx+ m 1) nil) (make! st (fx+ m 2) nil))))
+         (pool (ffi-read-ptr raw 120))
+         (a (ffi-read-ptr pool 16)) (b (ffi-read-ptr pool 32)) (c (ffi-read-ptr pool 48))
+         (take (lambda () (make! st (ffi-read-i64-fx pool 24) nil)))
+         (evict (lambda () (progn (ffi-write-i64 raw 128 m) (rt/rt-host-alloc! st m))))
+         (add (lambda () (drop! st y)))
+         (early (lambda ((f any) (p int)) -> bool (equal (stopped-record st 16 f) (list 3 a b c 0 p))))
+         (moved (lambda ((f any)) -> bool (equal (stopped-record st 8 f) (list 3 b c c 0 a))))
+         (c1 (chk! (and (early take a) (moved take)) "a taken buffer is in flight until it is out of the entries"))
+         (c2 (chk! (and (early evict a) (moved evict)) "an evicted buffer is in flight until it is out of the entries"))
+         (c3 (chk! (and (equal (stopped-record st 16 add) (list 3 a b c d d)) (equal (stopped-record st 8 add) (list 3 a b c d d)))
+                   "an added buffer is in flight until it is counted")))
+    (drop! st y)
+    (rt/rt-state-destroy! st)
+    (fx+ c1 (fx+ c2 c3))))
+
+;; The mutex held by this thread, and by another one where threads are tested at all; see check-pool-threads.
+(def- check-pool-fork ((vg bool)) -> i64 (!io !ffi !fs-ro !actors !try !dyn)
+  (fx+ (fx+ (check-fork-held nil "its own thread") (check-fork-midway nil vg))
+       (if vg 0 (fx+ (check-write-order) (fx+ (check-fork-held t "another thread") (check-fork-midway t vg))))))
+
+;; Pointers that are no address are refused, for empty tensors too, right after a 1 MiB tensor left its slot and buffer
+;; behind. No handle may lead to that buffer afterwards, not even the last number handed out.
+(def- check-borrowed-range () -> i64 (!io !ffi !try !dyn)
+  (let* ((st (rt/rt-state-new 1)) (raw (rt/rtstate-raw st)) (m (MIB)) (p (soil! st m 88))
+         (before (header-words raw 0 nil))
+         (try-ptr (lambda ((shape (list int)) (ptr any)) -> any
+           (xa-try (lambda () (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) shape ptr)))))
+         (intact? (lambda () -> bool
+           (and (eq (car (rt/rt-tensor-free! st (fx- (ffi-read-i64-fx raw 0) 1))) 'err) (equal before (header-words raw 0 nil))
+                (equal (kept st) (list 1 m)))))
+         (refused? (lambda ((shape (list int)) (ptr any)) -> bool
+           (let ((r (try-ptr shape ptr)))
+             (and (eq (at r 0) 'ok) (equal (answer (at r 1)) (list "ERR_INVALID_ARG" "negative borrowed pointer")) (intact?)))))
+         (raised? (lambda ((shape (list int)) (ptr any)) -> bool (and (eq (at (try-ptr shape ptr) 0) 'err) (intact?))))
+         (c1 (chk! (and (refused? (list 0) -1) (refused? (list 4) -1) (refused? (list 0) -1152921504606846976))
+                   "a negative borrowed pointer is refused"))
+         (c2 (chk! (and (raised? (list 0) 1152921504606846976) (raised? (list 4) (* 180 72057594037927936)))
+                   "a borrowed pointer of 2^60 or more raises"))
+         (e (cdr (rt/rt-tensor-alloc-borrowed! st (rt/DT-U8) (list 0) 64)))
+         (c3 (chk! (and (fx= (rt/tensorslot-host-ptr e) 64) (rt/tensorslot-borrowed e)) "an empty borrowed tensor keeps a valid pointer"))
+         (_e (drop! st e))
+         (x (make! st m nil)) (y (make! st m nil))
+         (c4 (chk! (and (fx= (rt/tensorslot-host-ptr x) p) (all-bytes? p m 88) (not (fx= (rt/tensorslot-host-ptr y) p)))
+                   "the freed buffer is handed out once")))
+    (drop-all! st (list x y))
+    (rt/rt-state-destroy! st)
+    (fx+ c1 (fx+ c2 (fx+ c3 c4)))))
+
+;; Whether both owning allocators refuse the request with the same error, code, and leave the header alone. A request
+;; that gets past the shape checks takes a handle number, so word 0 may differ.
+(def- refused-alike? ((st rt/RtState) (dtype i64) (shape (list int)) (cuda bool) (code str)) -> bool !ffi
+  (let* ((raw (rt/rtstate-raw st))
+         (before (cdr (reverse (header-words raw 0 nil))))
+         (z (answer (rt/rt-tensor-alloc! st dtype shape cuda)))
+         (u (answer (rt/rt-tensor-alloc-uninit! st dtype shape cuda))))
+    (and (equal z u) (equal (car z) code) (equal before (cdr (reverse (header-words raw 0 nil)))))))
+
+;; Bad dtype, shape, size and device, and a full slot table. A poisoned session is stopped by verb-dispatch, not by
+;; the allocators, so both still work in one.
+(def- check-uninit-refusals () -> i64 (!io !ffi)
+  (let* ((st (rt/rt-state-new 1)) (raw (rt/rtstate-raw st)) (big (* 1073741824 1073741824))
+         (all-refused? (lambda () -> bool
+                         (and (refused-alike? st -1 (list 4) nil "ERR_DTYPE") (refused-alike? st 10 (list 4) nil "ERR_DTYPE")
+                              (refused-alike? st 0 (list 2 -1) nil "ERR_SHAPE") (refused-alike? st 0 (list 0 -1) nil "ERR_SHAPE")
+                              (refused-alike? st 0 (list big) nil "ERR_SHAPE") (refused-alike? st 0 (list 1099511627776 1099511627776) nil "ERR_SHAPE")
+                              (refused-alike? st 0 (list 1 1 1 1 1 1 1 1 1) nil "ERR_SHAPE")
+                              (refused-alike? st 9 (list 68719476737) nil "ERR_OOM") (refused-alike? st 1 (list 8589934593) nil "ERR_OOM")
+                              (refused-alike? st 0 (list 4) t "ERR_NO_CUDA"))))
+         (_k (soil! st (MIB) 90))
+         (c1 (chk! (all-refused?) "both allocators refuse the same bad requests"))
+         (_p (rt/rt-set-poisoned! st))
+         (c2 (chk! (all-refused?) "and also in a poisoned session"))
+         (_h (ffi-write-i64 raw 96 -1))
+         (hwm (ffi-read-i64-fx raw 104))
+         (_f (ffi-write-i64 raw 104 1048576))
+         (c3 (chk! (and (refused-alike? st 9 (list (MIB)) nil "ERR_OOM") (equal (kept st) (list 1 (MIB))))
+                   "a full slot table refuses both and keeps the buffer"))
+         (_r (ffi-write-i64 raw 104 hwm))
+         (u (make! st (MIB) nil))
+         (c4 (chk! (all-bytes? (rt/tensorslot-host-ptr u) (MIB) 90) "the buffer is still there after all refusals")))
+    (rt/rt-state-destroy! st)
+    (fx+ c1 (fx+ c2 (fx+ c3 c4)))))
+
+;; Addresses with the top bit set, as Android hands out, pass through slot, pool and workspace unchanged. TensorSlot
+;; cannot carry one, so such a tensor is refused and leaves nothing behind but the kept buffer. They are never
+;; followed here: the real addresses are put back before any memory is touched or freed.
+(def- check-high-bit-pointers () -> i64 (!io !ffi)
+  (let* ((st (rt/rt-state-new 1)) (raw (rt/rtstate-raw st)) (n (MIB))
+         (tag (* 180 72057594037927936))
+         (x (make! st (fx+ n 1) t)) (y (make! st n t))
+         (px (rt/tensorslot-host-ptr x)) (py (rt/tensorslot-host-ptr y))
+         (slots (ffi-read-ptr raw 64))
+         (_y (ffi-write-ptr slots 152 (+ tag py)))
+         (_d (list (drop! st x) (drop! st y)))
+         (pool (ffi-read-ptr raw 120))
+         (c1 (chk! (and (= (ffi-read-ptr pool 16) px) (= (ffi-read-ptr pool 32) (+ tag py))) "a free moves a high-bit address into the pool"))
+         (x2 (make! st (fx+ n 1) nil))
+         (c2 (chk! (and (= (rt/tensorslot-host-ptr x2) px) (= (ffi-read-ptr pool 16) (+ tag py)) (equal (kept st) (list 1 n)))
+                   "closing the gap keeps a high-bit address"))
+         (before (cdr (reverse (header-words raw 0 nil))))
+         (r (answer (rt/rt-tensor-alloc-uninit! st (rt/DT-U8) (list n) nil)))
+         (gone (rt/rt-tensor-free! st (fx- (ffi-read-i64-fx raw 0) 1)))
+         (c3 (chk! (and (equal r (list "ERR_OOM" "tensor host address exceeds 60 bits")) (eq (car gone) 'err)
+                        (equal before (cdr (reverse (header-words raw 0 nil))))
+                        (= (ffi-read-ptr pool 16) (+ tag py)) (equal (kept st) (list 1 n)))
+                   "a tensor there is refused: no handle, no slot, and its buffer is kept whole"))
+         (_p (ffi-write-ptr pool 16 py))
+         (y2 (make! st n t))
+         (c5 (chk! (and (= (rt/tensorslot-host-ptr y2) py) (all-bytes? py n 0)) "the buffer serves the next tensor"))
+         (ws (cdr (rt/rt-host-ws! st 64)))
+         (_w (ffi-write-ptr raw 48 (+ tag ws)))
+         (c4 (chk! (= (cdr (rt/rt-host-ws! st 64)) (+ tag ws)) "the workspace keeps a high-bit address"))
+         (_v (ffi-write-ptr raw 48 ws)))
+    (rt/rt-state-destroy! st)
+    (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 c5))))))
+
+;; The 39 words of a session's pool record.
+(def- pool-words ((pool int) (i i64) (acc (list int))) -> (list int) !ffi
+  (if (fx>= i 39) acc (pool-words pool (fx+ i 1) (cons (ffi-read-ptr pool (fx* i 8)) acc))))
+
+;; Destroys n sessions that keep 193 MiB in three buffers while their root is busy. The refused destroy must leave
+;; header, record and buffers alone, and the pool must still work. Returns how many sessions passed.
+(def- churn-busy-pools ((i i64) (n i64) (good i64)) -> i64 (!ffi !try)
+  (if (fx>= i n)
+    good
+    (let* ((st (rt/rt-state-new 1)) (raw (rt/rtstate-raw st)) (m (MIB))
+           (root (ffi-handle-new "tables"))
+           (_s (rt/rt-dyn-emb-root-set! st root))
+           (_l (drop! st (make! st (fx* 190 m) t)))
+           (y (make! st m t))
+           (p (soil! st (fx* 2 m) 77))
+           (_y (drop! st y))
+           (pool (ffi-read-ptr raw 120))
+           (before (cons (header-words raw 0 nil) (pool-words pool 0 nil)))
+           (v (ffi-handle-take root))
+           (r (xa-try (lambda () (rt/rt-state-destroy! st))))
+           (same (and (not (eq (at r 0) 'ok)) (equal before (cons (header-words raw 0 nil) (pool-words pool 0 nil)))
+                      (equal (kept st) (list 3 (fx* 193 m))) (all-bytes? p (fx* 2 m) 77)))
+           (x (make! st (fx* 2 m) nil))
+           (works (and (= (rt/tensorslot-host-ptr x) p) (all-bytes? p (fx* 2 m) 77)))
+           (_x (drop! st x))
+           (_v (ffi-handle-put root v))
+           (_d (rt/rt-state-destroy! st)))
+      (churn-busy-pools (fx+ i 1) n (if (and same works (fx= (ffi-handle-valid-p root) 0)) (fx+ good 1) good)))))
+
+;; 12 sessions of 193 MiB would hold 2.3 GiB if the retried destroy lost their buffers.
+(def- check-pool-busy-destroy () -> i64 (!io !ffi !fs-ro !try)
+  (let* ((before (data-bytes))
+         (good (churn-busy-pools 0 12 0))
+         (grown (fx- (data-bytes) before)))
+    (fx+ (chk! (fx= good 12) "a refused destroy keeps the pool intact and usable")
+         (chk! (fx< grown (fx* 1024 (MIB))) "the retried destroy frees the kept buffers"))))
+
+;; Runs the checks that need a pool. All three sessions still keep buffers when they are destroyed.
+(def- check-pool-all ((vg bool)) -> i64 (!io !ffi !fs-ro !dyn !try !actors)
+  (let* ((a (rt/rt-state-new 1)) (b (rt/rt-state-new 1)) (c (rt/rt-state-new 1))
+         (n1 (check-pool-reuse a b)) (n2 (check-pool-borrowed a)) (n3 (check-pool-limits c)))
+    (soil! a (MIB) 1)
+    (soil! b (MIB) 1)
+    (rt/rt-state-destroy! a)
+    (rt/rt-state-destroy! b)
+    (rt/rt-state-destroy! c)
+    (fx+ n1 (fx+ n2 (fx+ n3 (fx+ (check-refusals) (fx+ (check-uninit-refusals)
+      (fx+ (check-high-bit-pointers) (fx+ (check-pool-busy-destroy) (fx+ (check-borrowed-range)
+        (fx+ (check-drain-all) (fx+ (check-pool-fork vg) (check-pool-threads vg)))))))))))))
+
+;; Whether this process has a pool registry, once a session has tried to keep a buffer. It has none if the kernel refuses
+;; MADV_WIPEONFORK (before Linux 4.14, or a sandbox) or the fixed address. The registry itself answers, so a pool that
+;; has one and still keeps nothing fails the checks. access() reads the tag as a path, also where nothing is mapped.
+(def- pool-available? () -> bool !ffi
+  (let ((st (rt/rt-state-new 1)))
+    (soil! st (MIB) 1)
+    (rt/rt-state-destroy! st)
+    (and (fx= (c-access (fx+ (REG) 64) 0) 0) (= (ffi-read-ptr (REG) 64) 1445060542511))))
+
+;; Sessions of a process without a pool: nothing is kept, and tensors, host memory, the workspace, refusals, a forked
+;; child and other threads work as they do with one.
+(def- check-no-pool ((vg bool)) -> i64 (!io !ffi !dyn !try !actors)
+  (let* ((st (rt/rt-state-new 1)) (raw (rt/rtstate-raw st)) (m (MIB))
+         (works? (lambda ((v i64)) -> bool
+           (let* ((_s (soil! st m v)) (x (make! st m t)) (y (make! st m nil))
+                  (px (rt/tensorslot-host-ptr x)) (py (rt/tensorslot-host-ptr y))
+                  (clean (all-bytes? px m 0))
+                  (_w (list (rt/rt-memset px v m) (rt/rt-memset py (fx+ v 1) m)))
+                  (ok (and clean (all-bytes? px m v) (all-bytes? py m (fx+ v 1)))))
+             (drop-all! st (list x y))
+             (rt/rt-host-free! st (cdr (rt/rt-host-alloc! st m)))
+             (and ok (eq (car (rt/rt-host-ws! st m)) 'ok) (equal (kept st) (list 0 0)) (= (ffi-read-ptr raw 120) 0)))))
+         (c1 (chk! (works? 3) "without a pool tensors, host memory and workspace work and nothing is kept"))
+         (_c (ffi-write-i64 raw 128 (fx* 2 m)))
+         (big (answer (rt/rt-tensor-alloc! st (rt/DT-U8) (list (fx* 3 m)) nil)))
+         (c2 (chk! (and (equal big (list "ERR_OOM" "tensor host allocation failed")) (works? 5)) "without a pool a refusal is ERR_OOM and the session goes on"))
+         (_z (ffi-write-i64 raw 128 0))
+         (live (make! st m t))
+         (code (in-child (lambda ()
+           (let ((ok (and (works? 7) (all-bytes? (rt/tensorslot-host-ptr live) m 0) (fx= (churn-buffers st 3 9) 0))))
+             (rt/rt-state-destroy! st)
+             ok))))
+         (c3 (chk! (and (fx= code 0) (works? 11) (all-bytes? (rt/tensorslot-host-ptr live) m 0))
+                   (cat "without a pool a forked child works, wait status " (str code))))
+         (_t (if vg 0 (spawn-churners 6)))
+         (c4 (if vg 0 (chk! (fx= (count-churned 6 0) 6) "without a pool sessions on six threads keep their buffers apart"))))
+    (rt/rt-state-destroy! st)
+    (fx+ c1 (fx+ c2 (fx+ c3 c4)))))
+
+;; The pool checks, or without a pool those that need none.
+(def- check-pool () -> i64 (!io !ffi !fs-ro !dyn !try !actors)
+  (let ((vg (s/contains (read-file "/proc/self/maps") "vgpreload")))
+    (if (pool-available?)
+      (check-pool-all vg)
+      (progn
+        (print "[SKIP] buffer reuse, limits, eviction, drains and forks from a locked pool: this process can have no pool (no MADV_WIPEONFORK, or its address is taken)")
+        (check-no-pool vg)))))
+
+(def main () -> i64 (!io !ffi !dyn !try !fs-ro !actors)
   (let* (;; 1. Locale-independent arg-f64 (comma locale if installed + C locale) & C99 hex syntax
          (comma-loc (try-comma-locale (list "de_DE.UTF-8" "en_DK.UTF-8" "fr_FR.UTF-8" "de_DE.utf8" "fr_FR.utf8")))
          (c1 (fx+ (chk! (let ((r (rt/arg-f64 (list "1.25") 0 "x"))) (and (eq (car r) 'ok) (f64= (cdr r) 1.25))) "arg-f64 1.25")
@@ -360,6 +1086,8 @@
          (c21 (check-dyn-emb-bad-root))
          (c22 (check-dyn-emb-busy-old))
          (c23 (check-dyn-emb-busy-destroy))
-         (tot (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 (fx+ c10 (fx+ c11 (fx+ c12 (fx+ c13 (fx+ c14 (fx+ c15 (fx+ c16 (fx+ c17 (fx+ c18 (fx+ c19 (fx+ c20 (fx+ c21 (fx+ c22 c23))))))))))))))))))))))))
+         ;; 11. Buffer pool
+         (c24 (check-pool))
+         (tot (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 (fx+ c5 (fx+ c6 (fx+ c7 (fx+ c8 (fx+ c9 (fx+ c10 (fx+ c11 (fx+ c12 (fx+ c13 (fx+ c14 (fx+ c15 (fx+ c16 (fx+ c17 (fx+ c18 (fx+ c19 (fx+ c20 (fx+ c21 (fx+ c22 (fx+ c23 c24)))))))))))))))))))))))))
     (print (cat "[PASS] test_cpu_rt_iface: " (str tot) " checks (comma-locale=" (if (equal comma-loc "") "C-only" comma-loc) ")"))
     0))
