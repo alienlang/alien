@@ -807,9 +807,13 @@
          (t8 (tally-add t7 (and (fx= (da/danmembers-epoch m3) 2) (fx= (da/danhealth-seq nh) (da/danhealth-seq ph))) "s5-rejoin-seq")))
     (vec (car ad) r3p t8)))
 
+;; Create cluster base dir with mode 0700 and return it: shards refuse a base that group or others can write, and the
+;; launcher would create it with the mode of the umask.
+(def- mk-base ((dir str)) -> str !exec (if (fx= (at (sys-exec (list "mkdir" "-m" "700" dir) "") 0) 0) dir (error (cat "mkdir failed: " dir))))
+
 ;; Execute Swarm 5 (600 trials): 150 puts + 50 churn/rejoin + 200 post-rejoin puts + 200 leader-kill/durability.
 (def- run-swarm5 ((exe str) (base str)) -> Tally (!fs !fs-ro !io !actors !try !exec)
-  (let* ((cl (must-str (da/dist-alnr-launch exe (cat base "/s5") 1 0 3 0 nil (KMAX)) "s5-launch"))
+  (let* ((cl (must-str (da/dist-alnr-launch exe (mk-base (cat base "/s5")) 1 0 3 0 nil (KMAX)) "s5-launch"))
          (_sd (if (s5-seed-past-wal (da/dancluster-seeds cl)) t (error "s5 seed writes failed")))
          (s0 (da/dist-alnr-session (da/dancluster-seeds cl) nil 5201))
          (p1 (s5-put-loop s0 (map) 10000 0 150 55001 (make-tally 0 0)))

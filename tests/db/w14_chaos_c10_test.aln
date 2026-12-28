@@ -1078,11 +1078,15 @@
   (len (or (sys-readdir "/proc/self/fd") (sys-readdir "/dev/fd")
            (error "cannot count open descriptors"))))
 
+;; Create cluster base dir with mode 0700 and return it: shards refuse a base that group or others can write, and the
+;; launcher would create it with the mode of the umask.
+(def- mk-base ((dir str)) -> str !exec (if (fx= (at (sys-exec (list "mkdir" "-m" "700" dir) "") 0) 0) dir (error (cat "mkdir failed: " dir))))
+
 ;; Execute Swarm 5 (700 trials): 4x3 live cluster, 220 writes, leaderless failover + 180 writes,
 ;; 120 cursor-resume writes, gap rejection, stream-apply & FD stability.
 (def- run-swarm5 ((exe str) (base str)) -> Tally (!fs !fs-ro !io !actors !try !exec)
   (let* ((dir (cat base "/s5"))
-         (cl (must-str (da/dist-alnr-launch exe dir 4 0 3 0 nil (KMAX)) "s5-launch"))
+         (cl (must-str (da/dist-alnr-launch exe (mk-base dir) 4 0 3 0 nil (KMAX)) "s5-launch"))
          (eps (daq/dist-aql-endpoints cl)) (seeds (da/dancluster-seeds cl))
          (fd0 (s5-fd-count))
          (cs0 (ds/dist-stream-open eps nil))

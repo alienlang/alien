@@ -1,9 +1,11 @@
 ;;; tests/db/distributed/w13_dist_aql_membership_test.aln -- Wave 13-3 distributed AQL + rolling membership suite over live TCP.
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/distributed/w13_dist_aql_membership_test.aln --run main
-;;; Phases: (1) distributed AQL (filtered scan with cursor paging, GROUP BY / SUM / MIN / MAX aggregates, ORDER BY
+;;; Phases: (0) the mTLS config file: mode 0600 under umask 000, atomic replacement, and refusal of symlinks, special
+;;; files, loose modes, foreign owners, unsafe base paths and malformed contents, with failing writes, renames and syncs,
+;;; (1) distributed AQL (filtered scan with cursor paging, GROUP BY / SUM / MIN / MAX aggregates, ORDER BY
 ;;; LIMIT k, RRF) with exact parity against the single-node reference over 4 live shard processes, through plaintext
-;;; TCP and through the keep-alive mTLS front end (wrong PSK rejected, no descriptor leak in client or shard),
+;;; TCP and through the keep-alive mTLS front end (wrong PSK and unknown peer rejected, no descriptor leak in client or shard),
 ;;; (2) rolling online membership on an rf = 3 group under live writers: SIGKILL a follower, REMOVE_REPLICA, spawn a
 ;;; fresh 4th replica, ADD_REPLICA, snapshot-stream rejoin past the WAL retention window, SIGKILL the leader, promote
 ;;; within the new membership, then 100% acknowledged-write durability with zero duplicates and strict epoch fencing.
@@ -11,6 +13,8 @@
 ;;; removed on exit (graceful shutdown, then pkill -9 as a safety net) and lingering processes are counted by pgrep.
 (import result :as res)
 (import acr_net :as net)
+(import acr_tls :as tls)
+(import crypto :as crypto)
 (import db.types :as dbt)
 (import db.store :as st)
 (import db.aql :as aq)
@@ -39,6 +43,254 @@
 ;; Poll (up to tries x 50 ms) until pid's descriptor count drops to at most lim; returns the last count.
 (def- fds-settle ((pid str) (lim i64) (tries i64)) -> i64 (!fs-ro !actors)
   (let ((n (fds-of pid))) (if (or (fx<= n lim) (fx<= tries 0)) n (let ((_ (nap 50))) (fds-settle pid lim (fx- tries 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 0. Shard-Side mTLS Config File (ownership, modes, symlinks, contents, atomic replacement)
+;; ---------------------------------------------------------------------------
+
+;; Create cluster base dir with mode 0700 and return it: shards refuse a base that group or others can write, and the
+;; launcher would create it with the mode of the umask.
+(def- mk-base ((dir str)) -> str !exec (if (fx= (at (sys-exec (list "mkdir" "-m" "700" dir) "") 0) 0) dir (error (cat "mkdir failed: " dir))))
+
+;; Run a helper command, raising when it fails.
+(def- sh ((argv (list str))) -> bool !exec (if (fx= (at (sys-exec argv "") 0) 0) t (error (cat "helper command failed: " (car argv)))))
+
+;; True when f raises an error whose text has needle.
+(def- refused ((f (fn () bool (!fs !fs-ro !try))) (needle str)) -> bool (!fs !fs-ro !try)
+  (match (res/from-try (xa-try f)) ((res/Ok _) nil) ((res/Err e) (fx>= (string-find e needle 0) 0))))
+
+;; True when storing c under dir is refused with needle in the error.
+(def- write-refused ((dir str) (c daq/DaqTls) (needle str)) -> bool (!fs !fs-ro !try)
+  (refused (lambda () -> bool (daq/dist-aql-tls-write dir c)) needle))
+
+;; True when loading the config of dir is refused with needle in the error.
+(def- read-refused ((dir str) (needle str)) -> bool (!fs !fs-ro !try) (refused (lambda () -> bool (null (daq/dist-aql-tls-read dir))) needle))
+
+;; True when storing under and loading from base path dir are both refused with needle in the error.
+(def- base-refused ((dir str) (c daq/DaqTls) (needle str)) -> bool (!fs !fs-ro !try) (and (write-refused dir c needle) (read-refused dir needle)))
+
+;; Exit code and output of shell script pre with arguments args, ending in a child of this binary (`exec "$@"`) that runs
+;; config operation op on dir. The error text only goes into the result, because the suite runner takes an error line for
+;; a failure.
+(def- cfg-child ((exe str) (wrap (list str)) (pre str) (args (list str)) (op str) (dir str)) -> (pair i64 str) !exec
+  (let* ((r (sys-exec (append wrap (append (list "/bin/sh" "-c" (cat "exec 2>&1; " pre " && exec \"$@\"") "sh") (append args (list exe "--call" "main" "--" op dir)))) ""))
+         ((rc i64) (at r 0)) ((out str) (at r 1)))
+    (cons rc out)))
+
+;; True when a cfg-child result is a failure with needle in its output.
+(def- child-refused ((r (pair i64 str)) (needle str)) -> bool (and (not (fx= (car r) 0)) (fx>= (string-find (cdr r) needle 0) 0)))
+
+;; Exit code of a child that stores a fresh identity under dir with the given umask.
+(def- write-under-umask ((exe str) (mask str) (dir str)) -> i64 !exec (car (cfg-child exe nil "umask \"$1\" && shift" (list mask) "--tls-write" dir)))
+
+;; Loading is refused for every listed mode of the file of dir.
+(def- modes-refused ((dir str) (modes (list str))) -> bool (!fs !fs-ro !exec !try)
+  (or (null modes)
+      (let ((_ (sh (list "chmod" (car modes) (cat dir "/mtls.cfg"))))) (and (read-refused dir "group or others") (modes-refused dir (cdr modes))))))
+
+;; Storing and loading are refused for every listed mode of dir itself.
+(def- base-modes-refused ((dir str) (c daq/DaqTls) (modes (list str))) -> bool (!fs !fs-ro !exec !try)
+  (or (null modes) (let ((_ (sh (list "chmod" (car modes) dir)))) (and (base-refused dir c "group or others") (base-modes-refused dir c (cdr modes))))))
+
+;; New configs get mode 0600 under any umask, replace old files by rename, and load back unchanged.
+(def- cfg-write-checks ((exe str) (d str) (c daq/DaqTls)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((q (cat d "/p/q")) (rc (write-under-umask exe "000" q))
+         (_1 (check "umask 000: config is 0600, and base and its new parent are 0700"
+               (and (fx= rc 0) (equal (mode-of (cat q "/mtls.cfg")) "600\n") (equal (mode-of q) "700\n") (equal (mode-of (cat d "/p")) "700\n"))))
+         (_2 (check "no temporary file stays behind" (equal (sys-readdir q) (list "mtls.cfg"))))
+         (old (cat q "/mtls.cfg")) (was (read-file old)) (rc2 (write-under-umask exe "0277" q))
+         (_3 (check "a umask that prevents mode 0600 is refused; the old config stays and nothing else"
+               (and (not (fx= rc2 0)) (equal (read-file old) was) (equal (sys-readdir q) (list "mtls.cfg")))))
+         (_o (check "umasks 0277 and 0100 are refused for a new base too, and leave no file"
+               (and (not (fx= (write-under-umask exe "0277" (cat d "/u")) 0)) (not (fx= (write-under-umask exe "0100" (cat d "/v")) 0))
+                 (null (sys-readdir (cat d "/u"))) (null (sys-readdir (cat d "/v"))))))
+         (_p (check "umask 077: config is 0600 in a base of mode 0700"
+               (and (fx= (write-under-umask exe "077" (cat d "/w")) 0) (equal (mode-of (cat d "/w/mtls.cfg")) "600\n") (equal (mode-of (cat d "/w")) "700\n"))))
+         (r (cat d "/r")) (_m (sh (list "mkdir" "-m" "755" r)))
+         (_n (check "a missing base and a safe base without a config load as nil" (and (null (daq/dist-aql-tls-read r)) (null (daq/dist-aql-tls-read (cat d "/none/x"))))))
+         (f (cat r "/mtls.cfg")) (peek (cat d "/peek")) (_w (write-file f "old")) (_c (sh (list "chmod" "644" f))) (_l (sh (list "ln" f peek)))
+         (_4 (check "secrets never enter an existing readable file: it is replaced, not rewritten"
+               (and (daq/dist-aql-tls-write (cat r "//") c) (equal (read-file peek) "old") (equal (mode-of f) "600\n")))))
+    (check "config round trip keeps certificate, seed, pin, peer and PSK" (equal (daq/dist-aql-tls-read r) c))))
+
+;; True when this user owns path, as root owns the files of the system (but not in a user namespace of another user).
+(def- mine ((path str)) -> bool !fs-ro
+  (let ((a (fd-fstatat -100 path 0)) (b (fd-fstatat -100 "/proc/self" 0))) (and (vecp a) (vecp b) (fx= (at a 2) (at b 2)))))
+
+;; A directory of another user: /proc, or for root one that it gives away.
+(def- foreign-dir ((d str)) -> str (!fs-ro !exec)
+  (if (mine "/proc")
+    (let* ((x (cat d "/foreign")) (_m (sh (list "mkdir" "-m" "700" x))) (_c (sh (list "chown" "65534" x)))) x)
+    "/proc"))
+
+;; Symlinks, special files, loose modes and foreign bases are refused on both sides.
+(def- cfg-refusal-checks ((d str) (c daq/DaqTls)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((s (cat d "/s")) (f (cat s "/mtls.cfg")) (victim (cat d "/victim")) (gone (cat d "/gone"))
+         (_a (sh (list "mkdir" "-m" "700" s))) (_b (write-file victim "keep")) (_c (sh (list "ln" "-s" victim f)))
+         (_1 (check "symlink at mtls.cfg: store and load refused, target untouched"
+               (and (write-refused s c "symlink") (read-refused s "cannot open") (equal (read-file victim) "keep") (equal (sys-readdir s) (list "mtls.cfg")))))
+         (_d (sh (list "ln" "-sfn" gone f)))
+         (_2 (check "dangling symlink at mtls.cfg: refused on both sides, target not created"
+               (and (write-refused s c "symlink") (read-refused s "cannot open") (null (sys-lstat gone)))))
+         (_e (sh (list "rm" f))) (_g (sh (list "mkfifo" "-m" "600" f)))
+         (_3 (check "FIFO at mtls.cfg: refused on both sides without blocking" (and (write-refused s c "regular file") (read-refused s "mtls.cfg"))))
+         (_h (sh (list "rm" f))) (link (cat d "/link")) (dang (cat d "/dangling")) (_j (sh (list "ln" "-s" s link))) (_q (sh (list "ln" "-s" gone dang)))
+         (_r (check "a base that is a symlink is refused, also when it holds no config"
+               (and (base-refused link c "cannot open directory") (base-refused (cat link "/") c "cannot open directory") (null (sys-readdir s)))))
+         (_s (check "a base that is a dangling symlink is refused, and its target is not created"
+               (and (base-refused dang c "cannot open directory") (base-refused (cat dang "//") c "cannot open directory") (null (sys-lstat gone)))))
+         (_t (check "an empty base path is refused" (base-refused "" c "is empty")))
+         (_u (check "base paths with a . or .. segment are refused before anything is created"
+               (and (base-refused (cat link "/.") c "path segment") (base-refused (cat link "/./") c "path segment") (base-refused (cat d "/a/../b") c "path segment")
+                 (base-refused (cat d "/a/..") c "path segment") (base-refused "." c "path segment") (base-refused ".." c "path segment")
+                 (base-refused "./a" c "path segment") (null (sys-lstat (cat d "/a"))) (null (sys-lstat (cat d "/b"))) (null (sys-readdir s)))))
+         (_v (check "base modes 0770, 0707 and 1777 refused on both sides without a config" (base-modes-refused s c (list "770" "707" "1777"))))
+         (_w (sh (list "chmod" "700" s))) (_i (daq/dist-aql-tls-write s c))
+         (_4 (check "a symlink to a base with a valid config is refused" (base-refused link c "cannot open directory")))
+         (_5 (check "file modes 0640, 0620, 0610, 0604, 0602 and 0601 refused" (modes-refused s (list "640" "620" "610" "604" "602" "601"))))
+         (_k (sh (list "chmod" "400" f))) (_6 (check "file mode 0400 loads" (equal (daq/dist-aql-tls-read s) c)))
+         (_7 (check "base modes 0770, 0707 and 1777 refused on both sides" (base-modes-refused s c (list "770" "707" "1777"))))
+         (_l (sh (list "chmod" "700" s))))
+    (check "a base of another user is refused on both sides" (base-refused (foreign-dir d) c "current user"))))
+
+;; The owner check with made-up and real fd-fstat results, so that it also runs for root.
+(def- owner-checks ((d str)) -> bool (!io !fs-ro)
+  (let* ((f (fd-fstatat -100 (cat d "/s/mtls.cfg") 1)) (b (fd-fstatat -100 (cat d "/s") 1)) (uid (if (vecp f) (at f 2) (error "fstatat"))))
+    (and (check "owner check: another user's file or directory is refused, whoever asks"
+           (and (equal (daq/dist-aql-tls-stat-err (vec 1 2 1000 33152 9 0) 1001 32768 63) "does not belong to the current user")
+             (equal (daq/dist-aql-tls-stat-err (vec 1 2 1000 33152 9 0) 0 32768 63) "does not belong to the current user")
+             (equal (daq/dist-aql-tls-stat-err (vec 1 2 0 16832 9 0) 1000 16384 18) "does not belong to the current user")
+             (equal (daq/dist-aql-tls-stat-err (vec 1 2 0 33152 9 0) -1 32768 63) "cannot be checked, because /proc is not mounted")
+             (null (daq/dist-aql-tls-stat-err (vec 1 2 1000 33152 9 0) 1000 32768 63))))
+         (check "owner check: a stored config and its base pass for their owner only"
+           (and (null (daq/dist-aql-tls-stat-err f uid 32768 63)) (null (daq/dist-aql-tls-stat-err b uid 16384 18))
+             (equal (daq/dist-aql-tls-stat-err f (fx+ uid 1) 32768 63) "does not belong to the current user")
+             (equal (daq/dist-aql-tls-stat-err b (fx+ uid 1) 16384 18) "does not belong to the current user")))
+         (check "a failed fstat is refused" (equal (daq/dist-aql-tls-stat-err -9 uid 32768 63) "cannot be examined")))))
+
+;; String of n bytes x.
+(def- xs ((n i64)) -> str (let ((s "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")) (if (fx<= n 32) (sub s 0 n) (let ((h (xs (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 1) "x" ""))))))
+
+;; True when dir holds a config with this text and nothing else.
+(def- kept ((dir str) (text str)) -> bool !fs-ro (and (equal (read-file (cat dir "/mtls.cfg")) text) (equal (sys-readdir dir) (list "mtls.cfg"))))
+
+;; Every identity is refused with its needle, and the config text of dir stays was, with no other file next to it.
+(def- identities-refused ((dir str) (was str) (cs (list (pair daq/DaqTls str)))) -> bool (!fs !fs-ro !try)
+  (or (null cs)
+      (and (write-refused dir (car (car cs)) (cdr (car cs))) (kept dir was)
+        (identities-refused dir was (cdr cs)))))
+
+;; Every config text is refused with its needle by the reader.
+(def- texts-refused ((dir str) (ts (list (pair str str)))) -> bool (!fs !fs-ro !try)
+  (or (null ts) (let ((_ (write-file (cat dir "/mtls.cfg") (car (car ts))))) (and (read-refused dir (cdr (car ts))) (texts-refused dir (cdr ts))))))
+
+;; Line n of text (from 0), which must end with a newline.
+(def- line-of ((text str) (n i64)) -> str
+  (let ((j (string-find text "\n" 0))) (if (fx= n 0) (sub text 0 j) (line-of (sub text (fx+ j 1) (len text)) (fx- n 1)))))
+
+;; The writer refuses what the shards would refuse, before it touches the disk, and the shards check it again.
+(def- cfg-content-checks ((d str) (c daq/DaqTls)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((s (cat d "/s")) (f (cat s "/mtls.cfg")) (_m (sh (list "chmod" "600" f))) (text (read-file f)) (none (cat d "/none"))
+         (pin (daq/daqtls-pin c)) (k (daq/daqtls-secret c)) (k31 (sub k 0 31)) (cert (unhex (line-of text 0))) (sd (unhex (line-of text 1)))
+         (bad (lambda ((p str)) -> (pair daq/DaqTls str) (cons (daq/make-daqtls cert sd pin p k) "malformed peer id")))
+         (_1 (check "an invalid or oversized certificate is not stored, and the valid config stays"
+               (identities-refused s text
+                 (list (cons (daq/make-daqtls "c" sd pin "aql" k) "malformed certificate") (cons (daq/make-daqtls "" sd pin "aql" k) "malformed certificate")
+                   (cons (daq/make-daqtls (sub cert 0 (fx- (len cert) 80)) sd pin "aql" k) "malformed certificate")
+                   (cons (daq/make-daqtls (xs 32768) sd pin "aql" k) "larger than 65536 bytes")
+                   (cons (daq/make-daqtls (cat cert (xs 32768)) sd pin "aql" k) "larger than 65536 bytes")))))
+         (_2 (check "a wrong seed or PSK length and an unusable peer id are not stored, and the valid config stays"
+               (identities-refused s text
+                 (list (cons (daq/make-daqtls cert (sub sd 0 31) pin "aql" k) "malformed seed") (cons (daq/make-daqtls cert "" pin "aql" k) "malformed seed")
+                   (cons (daq/make-daqtls cert sd pin "aql" k31) "malformed PSK") (cons (daq/make-daqtls cert sd pin "aql" "") "malformed PSK")
+                   (cons (daq/make-daqtls cert sd pin "a\nb" k) "not 4 lines") (cons (daq/make-daqtls cert sd pin "aql\n" k) "not 4 lines")
+                   (bad "") (bad "aql\r") (bad "a b") (bad " aql") (bad "aql\t") (bad (xs 256))))))
+         (z (daq/dist-aql-tls-new)) (_z (daq/dist-aql-tls-write (cat d "/other") z)) (zt (read-file (cat d "/other/mtls.cfg")))
+         (zc (unhex (line-of zt 0))) (zs (unhex (line-of zt 1))) (zp (daq/daqtls-pin z)) (odd "certificate and the seed do not match")
+         (_m1 (check "a certificate with the seed of another identity is not stored, and the valid config stays"
+                (identities-refused s text
+                  (list (cons (daq/make-daqtls cert zs pin "aql" k) odd) (cons (daq/make-daqtls cert zs zp "aql" k) odd) (cons (daq/make-daqtls zc sd pin "aql" k) odd)))))
+         (_3 (check "a refused identity creates no base directory" (and (write-refused none (daq/make-daqtls "c" sd pin "aql" k) "certificate") (null (sys-lstat none)))))
+         (long (daq/make-daqtls cert sd pin (xs 255) k))
+         (_4 (check "a peer id of 255 bytes is stored and loads" (and (daq/dist-aql-tls-write s long) (equal (daq/dist-aql-tls-read s) long))))
+         (hc (hex cert)) (hs (hex sd)) (hk (hex k)) (of (lambda ((a str) (b str) (p str) (e str)) -> str (cat a "\n" b "\n" p "\n" e "\n")))
+         (_5 (check "the reader refuses a bad peer id, certificate, seed or PSK"
+               (texts-refused s
+                 (list (cons (of hc hs "aql\r" hk) "malformed peer id") (cons (of hc hs "" hk) "malformed peer id") (cons (of hc hs "a b" hk) "malformed peer id")
+                   (cons (of hc hs (xs 256) hk) "malformed peer id") (cons (of "63" hs "aql" hk) "malformed certificate") (cons (of "" hs "aql" hk) "malformed certificate")
+                   (cons (of (cat hc "zz") hs "aql" hk) "malformed certificate") (cons (of hc (sub hs 2 64) "aql" hk) "malformed seed")
+                   (cons (of hc hs "aql" (sub hk 0 61)) "malformed PSK") (cons (of hc hs "aql" (cat hk "\r")) "malformed PSK")))))
+         (_m2 (check "the reader refuses a certificate with the seed of another identity"
+                (texts-refused s (list (cons (of hc (hex zs) "aql" hk) odd) (cons (of (hex zc) hs "aql" hk) odd)))))
+         (_6 (check "the reader refuses more or fewer than 4 lines"
+               (texts-refused s (list (cons (cat (of hc hs "aql" hk) "x\n") "not 4 lines") (cons (cat (of hc hs "aql" hk) "\n") "not 4 lines")
+                                  (cons (cat hc "\n" hs "\naql\n") "not 4 lines") (cons "" "not 4 lines")))))
+         (_7 (check "the reader refuses a certificate over the limit and a file over 65536 bytes, but reads 65536"
+               (texts-refused s (list (cons (of (hex (cat cert (xs 32768))) hs "aql" hk) "larger than 65536 bytes") (cons (xs 65537) "larger than 65536 bytes")
+                                  (cons (xs 300000) "larger than 65536 bytes") (cons (xs 65536) "not 4 lines"))))))
+    (check "the same file with its first text loads again" (and (write-file-ok f text) (equal (daq/dist-aql-tls-read s) c)))))
+
+;; Write text to path.
+(def- write-file-ok ((path str) (text str)) -> bool !fs (let ((_ (write-file path text))) t))
+
+;; Hex text of s.
+(def- hex ((s str)) -> str (crypto/hex-encode s))
+
+;; Bytes of valid hex text h.
+(def- unhex ((h str)) -> str (must (crypto/hex-decode h)))
+
+;; True when command argv runs and exits with 0.
+(def- can-run ((argv (list str))) -> bool (!exec !try)
+  (match (res/from-try (xa-try (lambda () -> i64 (at (sys-exec argv "") 0)))) ((res/Ok n) (fx= n 0)) ((res/Err _) nil)))
+
+;; True when a config that belongs to another user, in a base of this user, does not load. Root gives a config away;
+;; everyone else mounts a file of root on mtls.cfg.
+(def- foreign-file-refused ((exe str) (ns (list str)) (bind str) (d str) (c daq/DaqTls)) -> bool (!fs !fs-ro !try !exec)
+  (let* ((s (cat d "/given")) (f (cat s "/mtls.cfg")) (_w (daq/dist-aql-tls-write s c)) (why (cat "file in " s " does not belong to the current user")))
+    (if (mine "/etc/passwd") (let ((_ (sh (list "chown" "65534" f)))) (read-refused s why))
+      (child-refused (cfg-child exe ns bind (list "/etc/passwd" f) "--tls-read" s) why))))
+
+;; Failures of the kernel calls: every one raises and leaves no temporary file here, and the old config stays unless the
+;; new one was already renamed into place. A write fails through a file size limit of 0, a rename through a mount on
+;; mtls.cfg, and fsync through strace. A mount also shows another user's file, and a /proc file, whose size of 0 is not
+;; what a read finds, stands for a file that grows.
+(def- cfg-fault-checks ((exe str) (d str) (c daq/DaqTls)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((s (cat d "/fault")) (f (cat s "/mtls.cfg")) (own (cat d "/own")) (_w (daq/dist-aql-tls-write s c)) (text (read-file f))
+         (_o (write-file own "own")) (_c (sh (list "chmod" "600" own)))
+         (_1 (check "a failed write is reported, and the old config stays"
+               (and (child-refused (cfg-child exe nil "trap '' XFSZ && ulimit -f 0" nil "--tls-write" s) "cannot be written") (kept s text))))
+         (ns (list "unshare" "-rm")) (bind "mount --bind \"$1\" \"$2\" && shift 2") (environ "mount --bind /proc/$$/environ \"$1\" && shift")
+         (_2 (if (not (can-run (list "unshare" "-rm" "true"))) (print "[SKIP] mtls.cfg rename failure, foreign file, growing file and root umask: unshare -rm not available")
+               (let* ((_a (check "the mount helper loads a config that is fine" (fx= (car (cfg-child exe ns bind (list f f) "--tls-read" s)) 0)))
+                      (_b (check "a failed rename is reported, and the old config stays" (and (child-refused (cfg-child exe ns bind (list own f) "--tls-write" s) "cannot be renamed into place") (kept s text))))
+                      (_f (check "a config of another user is refused in a base of this user" (foreign-file-refused exe ns bind d c)))
+                      (_g (check "a file that grows while it is read is refused" (child-refused (cfg-child exe ns environ (list f) "--tls-read" s) "changed while it was read")))
+                      (_h (check "a new base without all owner rights is refused even for root, which could write to it"
+                            (child-refused (cfg-child exe ns "umask 0100" nil "--tls-write" (cat d "/x")) "does not give its owner full access"))))
+                 (check "a file that grows past the limit while it is read is refused"
+                   (child-refused (cfg-child exe ns (cat "BIG=$(head -c 70000 /dev/zero | tr '\\0' x) && export BIG && exec /bin/sh -c '" environ " && exec \"$@\"' sh \"$@\"") (list f) "--tls-read" s) "larger than 65536 bytes")))))
+         (tr (list "strace" "-f" "-qq" "-o" "/dev/null" "-e")))
+    (if (not (can-run (append tr (list "trace=fsync" "true")))) (let ((_ (print "[SKIP] mtls.cfg fsync failure: strace not available"))) t)
+      (let ((eio (lambda ((when str) (dir str)) -> (pair i64 str) (cfg-child exe (append tr (list (cat "inject=fsync:error=EIO" when))) ":" nil "--tls-write" dir))) (new (cat d "/unsynced")))
+        (and (check "a failed fsync of the file is reported, and the old config stays" (and (child-refused (eio "" s) "file in ") (child-refused (eio "" s) "cannot be synced") (kept s text)))
+          (check "a failed fsync of the base after the rename is reported; the new config is in place, loads, and is the only file"
+            (and (child-refused (eio ":when=2" s) "is in place, but its directory cannot be synced") (not (equal (read-file f) text))
+              (not (equal (daq/dist-aql-tls-read s) c)) (not (null (daq/dist-aql-tls-read s))) (equal (sys-readdir s) (list "mtls.cfg"))))
+          (check "a failed fsync of the parent of a new base is reported, before a config is written"
+            (and (child-refused (eio "" new) "cannot create directory") (null (sys-readdir new)))))))))
+
+;; Config file checks, then a shard whose config others can read must not start (rather than serve plaintext only). A
+;; wrapper keeps the expected error of that shard in a file, because the suite runner takes an error line for a failure.
+(def- cfg-phase ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
+  (let* ((d (cat base "/cfg")) (_m (sh (list "mkdir" "-m" "700" d))) (c (daq/dist-aql-tls-new)) (_w (cfg-write-checks exe d c)) (fd0 (fds-of "self"))
+         (_r (cfg-refusal-checks d c)) (_o (owner-checks d)) (_k (cfg-content-checks d c)) (fd1 (fds-settle "self" fd0 20))
+         (_l (check (cat "refusals leak no descriptors (" (str fd0) " -> " (str fd1) ")") (fx<= fd1 fd0))) (_e (cfg-fault-checks exe d c))
+         (n (cat d "/node")) (_t (daq/dist-aql-tls-write n c)) (_c (sh (list "chmod" "644" (cat n "/mtls.cfg"))))
+         (wrap (cat d "/wrap.sh")) (errs (cat d "/node.err"))
+         (_f (write-file wrap (cat "#!/bin/sh\nexec '" exe "' \"$@\" 2>'" errs "'\n"))) (_x (sh (list "chmod" "700" wrap)))
+         (up (match (da/dist-alnr-launch wrap n 1 0 1 1 nil (KMAX)) ((res/Err _) nil) ((res/Ok cl) (let ((_ (da/dist-alnr-shutdown cl))) t)))))
+    (check "a shard with a world-readable config does not start, and says why"
+      (and (not up) (fx>= (string-find (read-file errs) "gives group or others access" 0) 0)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Distributed AQL Parity (plaintext and keep-alive mTLS)
@@ -126,7 +378,28 @@
     (let* ((s (daq/dist-aql-open eps tls)) (a (daq/dist-aql-agg s 0 (KMAX) 1 -1 1 (aq/AqlTrue))) (_c (daq/dist-aql-close (car a))))
       (tls-cycles eps tls (fx- n 1) (if (null (cdr a)) ok (fx+ ok 1))))))
 
-;; Phase 1: 4 live shards, exact parity over plaintext and mTLS, wrong PSK rejected, zero descriptor leaks.
+;; Reply of the mTLS front end at port to a first "KEEP" message of peer, proved under key, or under the server's own
+;; challenge when key is nil: "OK" when it accepts the proof, "" when it closes the session.
+(def- knock ((port i64) (pin str) (peer str) (key (? str))) -> str (!io !fs-ro)
+  (let* ((c (some (tls/acr-tls-connect-pinned "127.0.0.1" port pin 10000) "TLS connect")) (r (some (tls/acr-tls-read c 10000) "challenge")) (m (cdr r))
+         (nonce (if (and (stringp m) (fx= (len m) 36)) (sub m 4 36) (error "challenge is not one 32-byte message")))
+         (body (cat (bytes-byte (len peer)) peer "KEEP"))
+         (msg (cat (crypto/hmac-sha256 (if (null key) nonce key) (cat "AlienDB node RPC v2" nonce (crypto/sha256 pin) body)) body))
+         (w (some (tls/acr-tls-write (car r) (cat (bytes-u32 (len msg)) msg)) "proof")) (a (tls/acr-tls-read w 10000)))
+    (if (null a) ""
+      (let* ((v (cdr a)) (_ (tls/acr-tls-close (car a)))) (if (and (stringp v) (fx> (len v) 4)) (sub v 4 (len v)) "")))))
+
+;; The front end accepts only the known peer with the PSK. An unknown peer is not accepted when it proves itself under the
+;; server's challenge, the key that the front end uses for the MAC of unknown peers and that every client can see.
+(def- impostor-checks ((port i64) (c daq/DaqTls)) -> bool (!io !fs-ro)
+  (let ((pin (daq/daqtls-pin c)) (peer (daq/daqtls-peer c)) (psk (daq/daqtls-secret c)))
+    (and (check "raw mTLS client: the known peer with the PSK is accepted" (equal (knock port pin peer psk) "OK"))
+         (check "raw mTLS client: an unknown peer that signs with the server's nonce is rejected"
+           (and (equal (knock port pin "aqk" nil) "") (equal (knock port pin "intruder" nil) "")))
+         (check "raw mTLS client: an unknown peer with the PSK and the known peer with the nonce are rejected"
+           (and (equal (knock port pin "aqk" psk) "") (equal (knock port pin peer nil) ""))))))
+
+;; Phase 1: 4 live shards, exact parity over plaintext and mTLS, wrong PSK and unknown peers rejected, zero descriptor leaks.
 (def- aql-phase ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
   (let* ((dir (cat base "/aql")) (tls (daq/dist-aql-tls-new))
          (_t (check "mTLS identity written with mode 0600" (and (daq/dist-aql-tls-write dir tls) (equal (mode-of (cat dir "/mtls.cfg")) "600\n"))))
@@ -141,6 +414,9 @@
          (_h (check (cat "mTLS session authenticated once per replica connection (" (str hs) " handshakes)") (fx= hs 4)))
          (wrong (daq/make-daqtls "" "" (daq/daqtls-pin tls) (daq/daqtls-peer tls) (sys-random-bytes 32))) (sw (daq/dist-aql-open eps wrong))
          (_w (check "a wrong PSK never authenticates (no primaries discovered)" (fx= (daq/daqsess-shards sw) 0))) (_wc (daq/dist-aql-close sw))
+         (alien (daq/make-daqtls "" "" (daq/daqtls-pin tls) "aqk" (daq/daqtls-secret tls))) (sa (daq/dist-aql-open eps alien))
+         (_a (check "an unknown peer id with the right PSK never authenticates" (fx= (daq/daqsess-shards sa) 0))) (_ac (daq/dist-aql-close sa))
+         (_i (impostor-checks (daq/daqep-tport (car eps)) tls))
          (me (sys-readlink "/proc/self")) (np (da/danproc-pid (car (da/dancluster-procs cl))))
          (_s (tls-cycles eps tls 2 0)) (c0 (fds-settle me 0 20)) (n0 (fds-settle np 0 20))
          (ok (tls-cycles eps tls 10 0)) (c1 (fds-settle me c0 100)) (n1 (fds-settle np n0 100))
@@ -266,7 +542,7 @@
 
 ;; Phase 2: rolling membership under load, snapshot-stream rejoin, leader SIGKILL and durability checks.
 (def- member-phase ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
-  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/m") 1 0 3 0 nil (KMAX)))) (seeds (da/dancluster-seeds cl))
+  (let* ((cl (must (da/dist-alnr-launch exe (mk-base (cat base "/m")) 1 0 3 0 nil (KMAX)))) (seeds (da/dancluster-seeds cl))
          (sw (seed-writes seeds)) (_s (check (cat "5200 seed writes past the WAL retention window (" (str (len (car sw))) " acked)") (fx>= (len (car sw)) 5000)))
          (_w1 (spawn-writer seeds 1505 500000 1500)) (_w2 (spawn-writer seeds 1506 500001 1500)) (_n (nap 30))
          (ch (churn-phase cl)) (cl2 (car ch)) (r3port (cdr ch)) (live (join-puts 2 nil nil))
@@ -781,7 +1057,7 @@
 
 ;; Run every phase.
 (def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
-  (and (check-dan-codec-guards) (check-kmerge-heap) (aql-phase exe base) (member-phase exe base)))
+  (and (check-dan-codec-guards) (check-kmerge-heap) (cfg-phase exe base) (aql-phase exe base) (member-phase exe base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.
 (def- run-suite () -> i64 (!fs !fs-ro !io !actors !try !exec)
@@ -799,7 +1075,10 @@
                   (_ (print "[PASS] ALL W13 DISTRIBUTED AQL / ROLLING MEMBERSHIP CHECKS PASSED")))
              0)))))))
 
-;; Shard node children (with the opt-in mTLS front end) and the suite share one binary.
+;; Shard node children (with the opt-in mTLS front end), the store and load children of the config checks and the suite share one binary.
 (def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
   (let ((args (cli-args)))
-    (if (da/dist-alnr-child-p args) (daq/dist-aql-node-main (cdr args)) (run-suite))))
+    (cond ((da/dist-alnr-child-p args) (daq/dist-aql-node-main (cdr args)))
+          ((and (fx= (len args) 2) (equal (car args) "--tls-write")) (if (daq/dist-aql-tls-write (nth 1 args) (daq/dist-aql-tls-new)) 0 1))
+          ((and (fx= (len args) 2) (equal (car args) "--tls-read")) (if (null (daq/dist-aql-tls-read (nth 1 args))) 1 0))
+          (t (run-suite)))))

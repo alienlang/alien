@@ -8,10 +8,12 @@
 ;;;   dist-aql-rrf   several ranked retrievals in ONE round per shard, fused by Reciprocal Rank Fusion 1 / (k + rank)
 ;;; dist-aql-round, dist-aql-broadcast, dist-aql-paged, and dist-aql-kmerge expose rounds and k-way merging.
 ;;; Every result matches the single-node oracle (dist-aql-oracle-*); routing views refresh from HEALTH on retryable
-;;; errors (migrating 7, non-primary 8, unreachable). mTLS uses Ed25519 + PSK in <base>/mtls.cfg (mode 0600).
+;;; errors (migrating 7, non-primary 8, unreachable). mTLS uses Ed25519 + PSK in <base>/mtls.cfg, which must be
+;;; a regular file of this user with no group or other access, in a directory only this user can write.
 (module db.acr_dist_aql_alnr
   (export
-    DaqTls make-daqtls daqtls-pin daqtls-peer daqtls-secret dist-aql-tls-new dist-aql-tls-write dist-aql-node-main
+    DaqTls make-daqtls daqtls-pin daqtls-peer daqtls-secret dist-aql-tls-new dist-aql-tls-write dist-aql-tls-read
+    dist-aql-tls-stat-err dist-aql-node-main
     DaqEp make-daqep daqep-port daqep-tport dist-aql-endpoints DaqSess daqsess-shards daqsess-rounds daqsess-requests
     dist-aql-open dist-aql-close dist-aql-refresh dist-aql-scan dist-aql-agg dist-aql-topk dist-aql-rrf daqsess-n
     dist-aql-round dist-aql-broadcast dist-aql-paged dist-aql-kmerge dist-aql-kmerge-cap
@@ -35,14 +37,139 @@
   (def dist-aql-tls-new () -> DaqTls !fs-ro
     (let* ((c (tls/acr-tls-self-signed-cert)) (pin (tls/acr-tls-cert-pubkey (car c))))
       (make-daqtls (car c) (cdr c) (if (null pin) "" pin) "aql" (sys-random-bytes 32))))
-  ;; Store shard-side mTLS config as base/mtls.cfg (hex lines: cert, seed, peer, PSK; mode 0600 before write; base 0700).
-  (def dist-aql-tls-write ((base str) (c DaqTls)) -> bool (!fs !exec)
-    (let* ((_m (sys-exec (list "mkdir" "-p" "-m" "700" base) "")) (path (cat base "/mtls.cfg")) (_e (write-file path ""))
-           (rc (sys-exec (list "chmod" "600" path) ""))
-           (body (cat (crypto/hex-encode (daqtls-cert c)) "\n" (crypto/hex-encode (daqtls-seed c)) "\n" (daqtls-peer c) "\n"
+  ;; File name of the shard-side mTLS config (hex lines: cert, seed, peer, PSK) in the cluster base directory.
+  (def- cfg-name () -> str "mtls.cfg")
+  ;; Largest config text in bytes, for the writer and the shards alike.
+  (def- cfg-limit () -> i64 65536)
+  ;; True when a segment of path from byte i on is "." or "..".
+  (def- dot-segment ((path str) (i i64)) -> bool
+    (let* ((j (string-find path "/" i)) (seg (sub path i (if (fx< j 0) (len path) j))))
+      (cond ((or (equal seg ".") (equal seg "..")) t) ((fx< j 0) nil) (t (dot-segment path (fx+ j 1))))))
+  ;; Path without trailing slashes, so NOFOLLOW judges the entry itself and not a symlink's target.
+  (def- trim-slashes ((path str)) -> str
+    (let ((n (fx- (len path) 1))) (if (and (fx> n 0) (fx= (byte path n) 47)) (trim-slashes (sub path 0 n)) path)))
+  ;; Checked base directory path. Raises on an empty path, and on "." or ".." segments, which would step around the
+  ;; symlink check ("link/.") or create a stray directory ("new/../base").
+  (def- base-path ((base str)) -> str
+    (cond ((fx= (len base) 0) (error "mtls.cfg: the base directory path is empty"))
+          ((dot-segment base 0) (error (cat "mtls.cfg: directory " base " has a . or .. path segment")))
+          (t (trim-slashes base))))
+  ;; Effective user id (the owner of /proc/self), or -1, which owns nothing, when /proc is not mounted.
+  (def- my-uid () -> i64 !fs-ro (let ((st (fd-fstatat -100 "/proc/self" 0))) (if (vecp st) (at st 2) -1)))
+  ;; Why user uid must not trust an entry with fd-fstat result st: not of file type fmt (an S_IFMT value), another
+  ;; user's, or with a mode bit of deny; nil when it is fine. A negative uid is unknown and trusts nothing.
+  (def dist-aql-tls-stat-err ((st (or i64 (vec i64))) (uid i64) (fmt i64) (deny i64)) -> (? str)
+    (cond ((not (vecp st)) "cannot be examined")
+          ((not (fx= (fxand (at st 3) 61440) fmt)) "has the wrong file type")
+          ((fx< uid 0) "cannot be checked, because /proc is not mounted")
+          ((not (fx= (at st 2) uid)) "does not belong to the current user")
+          ((not (fx= (fxand (at st 3) deny) 0)) "gives group or others access")
+          (t nil)))
+  ;; Sync directory path, so that a new entry in it survives a crash; 0 or -errno. A directory that this user can write
+  ;; but not read cannot be opened for a sync and counts as synced.
+  (def- dir-sync ((path str)) -> i64 !fs
+    (let ((fd (fd-open (if (equal path "") "/" path) 512 0)))
+      (if (fx< fd 0) (if (fx= fd -13) 0 fd) (let* ((r (fd-fsync fd)) (_ (fd-close fd))) r))))
+  ;; Create directory path with mode 0700 and sync its parent where the parent can be read; 0 (also when path exists already) or -errno.
+  (def- mkdir-synced ((path str)) -> i64 !fs
+    (let ((r (fd-mkdirat -100 path 448))) (cond ((fx= r 0) (dir-sync (parent-dir path))) ((fx= r -17) 0) (t r))))
+  ;; mkdir-synced for path and its missing parents; base-open judges a base that exists already.
+  (def- mkdirs ((path str)) -> i64 !fs
+    (let ((r (mkdir-synced path)))
+      (if (fx= r -2) (let ((p (mkdirs (parent-dir path)))) (if (fx= p 0) (mkdir-synced path) p)) r)))
+  ;; Descriptor of base directory dir, or -2 when nothing has that name. Raises when it is a symlink (also a dangling
+  ;; one), another user's, gives group or others write access, or lacks a mode bit of need.
+  (def- base-open ((dir str) (need i64)) -> i64 (!fs !fs-ro)
+    (let ((fd (fd-open dir 576 0)))
+      (cond ((and (fx= fd -2) (equal (fd-fstatat -100 dir 1) -2)) -2)
+            ((fx< fd 0) (error (cat "mtls.cfg: cannot open directory " dir " (error " (str fd) ")")))
+            (t (let* ((st (fd-fstat fd)) (e0 (dist-aql-tls-stat-err st (my-uid) 16384 18))
+                      (e (if (and (null e0) (not (fx= (fxand (at st 3) need) need))) "does not give its owner full access" e0)))
+                 (if (null e) fd (let ((_ (fd-close fd))) (error (cat "mtls.cfg: directory " dir " " e)))))))))
+  ;; Write data from offset off to fd; nil on an error or when nothing more goes in.
+  (def- fd-put ((fd i64) (data str) (off i64)) -> bool !fs
+    (if (fx>= off (len data)) t
+      (let ((n (fd-pwrite fd (sub data off (len data)) off))) (if (fx> n 0) (fd-put fd data (fx+ off n)) nil))))
+  ;; Read fd after acc up to its end, but at most n bytes in total; nil on an error.
+  (def- fd-get ((fd i64) (n i64) (acc str)) -> (? str) (!fs-ro !try)
+    (if (fx>= (len acc) n) acc
+      (match (res/from-try (xa-try (lambda () -> str (fd-pread fd (fx- n (len acc)) (len acc)))))
+        ((res/Err _) nil)
+        ((res/Ok b) (if (fx= (len b) 0) acc (fd-get fd n (cat acc b)))))))
+  ;; Fill and sync new file fd, first reading its mode back so no secret goes where 0600 did not stick; an error or nil.
+  (def- cfg-fill ((fd i64) (body str)) -> (? str) (!fs !fs-ro)
+    (let* ((st (fd-fstat fd)) (e (dist-aql-tls-stat-err st (my-uid) 32768 63)))
+      (cond ((not (null e)) e)
+            ((not (fx= (at st 3) 33152)) "cannot be created with mode 0600")
+            ((not (fd-put fd body 0)) "cannot be written")
+            ((not (fx= (fd-fsync fd) 0)) "cannot be synced")
+            (t nil))))
+  ;; Replace mtls.cfg in directory dfd by new 0600 file tmp in one rename, refusing a symlink or special file; an error or nil.
+  ;; A failure before the rename keeps the old config and tries to remove tmp.
+  (def- cfg-replace ((dfd i64) (tmp str) (body str)) -> (? str) (!fs !fs-ro)
+    (let ((old (fd-fstatat dfd (cfg-name) 1)))
+      (if (not (if (vecp old) (fx= (fxand (at old 3) 61440) 32768) (equal old -2))) "is a symlink or not a regular file"
+        (let ((fd (fd-openat dfd tmp 77 384)))
+          (if (fx< fd 0) (cat "cannot be created (error " (str fd) ")")
+            (let* ((e (cfg-fill fd body)) (c (fd-close fd))
+                   (e2 (cond ((not (null e)) e) ((not (fx= c 0)) "cannot be closed")
+                             ((not (fx= (fd-renameat2 dfd tmp dfd (cfg-name) 0) 0)) "cannot be renamed into place") (t nil))))
+              (cond ((not (null e2)) (let ((_ (fd-unlinkat dfd tmp 0))) e2))
+                    ((not (fx= (fd-fsync dfd) 0)) "is in place, but its directory cannot be synced")
+                    (t nil))))))))
+  ;; Bytes of hex text h, or "" (which no field of the config allows) when it is not hex.
+  (def- unhex ((h str)) -> str (match (crypto/hex-decode h) ((res/Ok b) b) ((res/Err _) "")))
+  ;; True when s from byte i on has no space, control character or DEL.
+  (def- plain-from ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx> (byte s i) 32) (not (fx= (byte s i) 127)) (plain-from s (fx+ i 1)))))
+  ;; Identity in a config text, with the pin of its certificate. The one validity check of the writer and the shards:
+  ;; raises on an oversized text, a line too many or too few, a certificate without an Ed25519 key, a seed or PSK that is
+  ;; not 32 bytes of hex, a peer id that is not 1 to 255 bytes without spaces and control characters, and a seed whose
+  ;; public key is not the one in the certificate, with which every handshake would fail.
+  (def- cfg-parse ((text str)) -> DaqTls
+    (if (fx> (len text) (cfg-limit)) (error (cat "mtls.cfg: larger than " (str (cfg-limit)) " bytes"))
+      (let ((ls (split-lines text 0 nil)))
+        (if (not (fx= (len ls) 4)) (error "mtls.cfg: malformed, not 4 lines")
+          (let* ((cert (unhex (nth 0 ls))) (pin (tls/acr-tls-cert-pubkey cert)) (seed (unhex (nth 1 ls))) (peer (nth 2 ls)) (psk (unhex (nth 3 ls))))
+            (cond ((null pin) (error "mtls.cfg: malformed certificate"))
+                  ((not (fx= (len seed) 32)) (error "mtls.cfg: malformed seed"))
+                  ((not (and (fx> (len peer) 0) (fx< (len peer) 256) (plain-from peer 0))) (error "mtls.cfg: malformed peer id"))
+                  ((not (fx= (len psk) 32)) (error "mtls.cfg: malformed PSK"))
+                  ((not (match (crypto/ed25519-public-key seed) ((res/Ok pub) (crypto/ct-eq pub pin)) ((res/Err _) nil)))
+                   (error "mtls.cfg: the certificate and the seed do not match"))
+                  (t (make-daqtls cert seed pin peer psk))))))))
+  ;; Store the shard-side mTLS config as base/mtls.cfg, creating base with mode 0700 if missing. The text passes the check
+  ;; of the shards before anything is created or opened. The secrets only ever exist in a 0600 file, and an existing
+  ;; config is replaced atomically. Raises on any refusal.
+  (def dist-aql-tls-write ((base str) (c DaqTls)) -> bool (!fs !fs-ro)
+    (let* ((dir (base-path base))
+           (text (cat (crypto/hex-encode (daqtls-cert c)) "\n" (crypto/hex-encode (daqtls-seed c)) "\n" (daqtls-peer c) "\n"
                    (crypto/hex-encode (daqtls-secret c)) "\n"))
-           (_w (if (fx= (at rc 0) 0) (write-file path body) (error "dist-aql: chmod of mtls.cfg failed"))))
-      (fx= (at rc 0) 0)))
+           (_v (cfg-parse text)) (tmp (cat ".mtls.cfg.tmp." (crypto/hex-encode (sys-random-bytes 8)))) (m (mkdirs dir))
+           (dfd (if (fx= m 0) (base-open dir 448) m)))
+      (if (fx< dfd 0) (error (cat "mtls.cfg: cannot create directory " dir " (error " (str dfd) ")"))
+        (let* ((e (cfg-replace dfd tmp text)) (_c (fd-close dfd)))
+          (if (null e) t (error (cat "mtls.cfg: file in " dir " " e)))))))
+  ;; Text of open config file fd: a regular file of this user, closed to group and others, that keeps its size while it is
+  ;; read. A text over the limit comes back cut one byte past it, for cfg-parse to refuse. Always closes fd.
+  (def- cfg-text ((fd i64) (dir str)) -> str (!fs !fs-ro !try)
+    (let* ((st (fd-fstat fd)) (e (dist-aql-tls-stat-err st (my-uid) 32768 63))
+           (raw (if (null e) (fd-get fd (fx+ (cfg-limit) 1) "") nil)) (_c (fd-close fd)))
+      (cond ((not (null e)) (error (cat "mtls.cfg: file in " dir " " e)))
+            ((null raw) (error (cat "mtls.cfg: file in " dir " cannot be read")))
+            ((and (fx<= (len raw) (cfg-limit)) (not (fx= (len raw) (at st 4)))) (error (cat "mtls.cfg: file in " dir " changed while it was read")))
+            (t raw))))
+  ;; Load base/mtls.cfg with the pin of its certificate; nil when base does not exist, or is safe and has no such file.
+  ;; Judges base first, with or without a file in it, because whoever can write base can also remove the file. Raises
+  ;; when base or the file is a symlink or another user's, group or others can write base or access the file, or the
+  ;; contents are malformed.
+  (def dist-aql-tls-read ((base str)) -> (? DaqTls) (!fs !fs-ro !try)
+    (let* ((dir (base-path base)) (dfd (base-open dir 0)))
+      (if (fx= dfd -2) nil
+        (let* ((fd (fd-openat dfd (cfg-name) 448 0)) (_d (fd-close dfd)))
+          (cond ((fx= fd -2) nil)
+                ((fx< fd 0) (error (cat "mtls.cfg: cannot open file in " dir " (error " (str fd) ")")))
+                (t (cfg-parse (cfg-text fd dir))))))))
   ;; Cap one TLS application message (the ALNR frame limit plus envelope headroom).
   (def- msg-limit () -> i64 4194304)
   ;; Remaining milliseconds until a monotonic deadline (0 once it passed).
@@ -77,7 +204,7 @@
     (if (fx< (len req) 34) nil
       (let ((end (fx+ 33 (byte req 32))))
         (if (or (fx= end 33) (fx> end (len req))) nil
-          (let* ((known (equal (sub req 33 end) (daqtls-peer cfg))) (key (if known (daqtls-secret cfg) nonce))
+          (let* ((known (crypto/ct-eq (sub req 33 end) (daqtls-peer cfg))) (key (if known (daqtls-secret cfg) nonce))
                  (mac (crypto/hmac-sha256 key (cat "AlienDB node RPC v2" nonce (crypto/sha256 (daqtls-pin cfg)) (sub req 32 (len req))))))
             (if (and (crypto/ct-eq (sub req 0 32) mac) known) (sub req end (len req)) nil))))))
   ;; True for a complete, well-formed ALNR request frame.
@@ -126,22 +253,18 @@
   (def- parent-dir ((dir str)) -> str (parent-at dir (fx- (len dir) 1)))
   ;; Scan back from i for the last '/'.
   (def- parent-at ((dir str) (i i64)) -> str (cond ((fx< i 0) ".") ((fx= (byte dir i) 47) (sub dir 0 i)) (t (parent-at dir (fx- i 1)))))
-  ;; Hex-decode or raise.
-  (def- unhex ((h str)) -> str (match (crypto/hex-decode h) ((res/Ok b) b) ((res/Err e) (error e))))
   ;; Lines of s (without the newline bytes).
   (def- split-lines ((s str) (i i64) (acc (list str))) -> (list str)
     (if (fx>= i (len s)) (reverse acc)
       (let ((j (string-find s "\n" i))) (if (fx< j 0) (reverse (cons (sub s i (len s)) acc)) (split-lines s (fx+ j 1) (cons (sub s i j) acc))))))
   ;; Start the mTLS front end when <parent of dir>/mtls.cfg exists; returns the extra READY field (" <port>"), or "".
+  ;; An unsafe or malformed config raises, so the node stops instead of serving plaintext only.
   (def- tls-hook ((dir str) (port i64)) -> str (!fs !fs-ro !try !actors !io)
-    (let ((path (cat (parent-dir dir) "/mtls.cfg")))
-      (if (null (sys-lstat path)) ""
-        (let* ((ls (split-lines (read-file path) 0 nil))
-               (cfg (if (fx< (len ls) 4) (error "mtls.cfg: short") (make-daqtls (unhex (nth 0 ls)) (unhex (nth 1 ls)) "" (nth 2 ls) (unhex (nth 3 ls)))))
-               (pin (tls/acr-tls-cert-pubkey (daqtls-cert cfg))) (lp (net/acr-tcp-listen-opt 0)))
-          (if (or (null pin) (null lp)) (error "mTLS front end failed to start")
-            (let* ((c2 (make-daqtls (daqtls-cert cfg) (daqtls-seed cfg) pin (daqtls-peer cfg) (daqtls-secret cfg)))
-                   (_ (spawn (lambda ((l i64) (cf DaqTls) (pt i64)) -> i64 (front-loop l cf pt 0 1)) (list (car lp) c2 port))))
+    (let ((cfg (dist-aql-tls-read (parent-dir dir))))
+      (if (null cfg) ""
+        (let ((lp (net/acr-tcp-listen-opt 0)))
+          (if (null lp) (error "mTLS front end failed to start")
+            (let ((_ (spawn (lambda ((l i64) (cf DaqTls) (pt i64)) -> i64 (front-loop l cf pt 0 1)) (list (car lp) cfg port))))
               (cat " " (str (cdr lp)))))))))
   ;; Shard node entry for clusters that may serve mTLS: dan-node-run with the mTLS front-end hook.
   (def dist-aql-node-main ((args (list str))) -> i64 (!fs !fs-ro !try !actors !io)

@@ -103,8 +103,8 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - Shard search sidecars shared by every node and the coordinator's oracle: BM25 postings, the L2 HNSW index and the deterministic `(value, pk)` top-k order.
 - **`lib/db/acr_mods/acr_dist_aql_push.aln`** (`Pure`)
   - Shard-side AQL pushdown: value and `AqlPred` wire codecs and the `SCAN_FILTER` / `AGG` / `TOPK` evaluators over a node's owned KV rows, with mergeable `DaqPart` partials.
-- **`lib/db/acr_mods/acr_dist_aql_alnr.aln`** (`!actors !io !fs-ro !try`; the mTLS helpers add `!fs !exec`)
-  - Opt-in coordinator for distributed AQL scan, aggregate, top-k and RRF over live shard processes (plaintext TCP or keep-alive mTLS), single-node oracles, and the shard-side mTLS front end (`dist-aql-node-main`).
+- **`lib/db/acr_mods/acr_dist_aql_alnr.aln`** (`!actors !io !fs-ro !try`; the mTLS helpers add `!fs`)
+  - Opt-in coordinator for distributed AQL scan, aggregate, top-k and RRF over live shard processes (plaintext TCP or keep-alive mTLS), single-node oracles, and the shard-side mTLS front end (`dist-aql-node-main`). Its nodes start only from a base directory of their own user without group or other write access. The config writer syncs the parent of each new directory where the parent can be read; see [the config file rules](../db.md#distributed-aql-over-live-alnr-shards-dbacr_dist_aql_alnr).
 - **[`db.acr_dist_aql_join`](../../lib/db/acr_mods/acr_dist_aql_join.aln)** (opt-in, `!actors`, `--acr`)
   - Distributed broadcast and co-partitioned joins and secondary-index equality / range lookups over live shard processes (`BJOIN` 69, `CJOIN` 70, `SIDX` 71), with single-node oracles.
 - **[`db.acr_dist_stream`](../../lib/db/acr_mods/acr_dist_stream.aln)** (opt-in, `!actors !io !fs-ro !try`, `--acr`)

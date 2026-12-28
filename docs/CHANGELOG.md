@@ -21,6 +21,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Moved six ML benchmark scorecards into result subdirectories and updated their readers and documentation links.
   The scorecards retain their original bytes.
 
+- **Breaking (distributed AQL):** shards started through `daq/dist-aql-node-main` refuse a cluster base that is a symlink,
+  another user's, or gives group or others write access, and an `mtls.cfg` that group or others can access or whose
+  certificate and seed do not match. Before an upgrade run `chmod 0700 <base>` and `chmod 0600 <base>/mtls.cfg`
+  ([rules](db.md#distributed-aql-over-live-alnr-shards-dbacr_dist_aql_alnr)). Two launches that worked before now fail,
+  for plaintext clusters too:
+  - A cluster whose base is missing fails under umask `002`, because the launcher creates the base with group write
+    access. It still works under `022` and `077`. Create the base first with `mkdir -m 700 <base>`.
+  - A base path with a `.` or `..` segment, such as `./dotcl`, is refused. Use `dotcl` or an absolute path.
 - The compiler expands its own macros 1.39x faster (3.59 s to 2.58 s), because the direct evaluator's step cap now
   grows with the number of forms. The compiler had outgrown the fixed cap, so it threw that work away and repeated it
   in the sandbox JIT, which had turned the dense AIR-L parity suite red. The `par-let` nursery checks read the

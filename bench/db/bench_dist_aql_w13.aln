@@ -404,9 +404,13 @@
 ;; One W14 configuration: shards, workloads and the change-stream measurement (4 shards only).
 (struct W14Cfg (shards i64) (ws (list WMeas)) (cs (? CsMeas)))
 
+;; Create cluster base dir with mode 0700 and return it: shards refuse a base that group or others can write, and the
+;; launcher would create it with the mode of the umask.
+(def- mk-base ((dir str)) -> str !exec (if (fx= (at (sys-exec (list "mkdir" "-m" "700" dir) "") 0) 0) dir (error (cat "mkdir failed: " dir))))
+
 ;; Launch n shards, load rows and documents, measure the W14 workloads (and the stream at 4 shards), shut down.
 (def- w14-config ((exe str) (base str) (n i64) (rows (list (vec dbt/DbVal))) (runs i64)) -> W14Cfg (!io !fs !fs-ro !actors !try !exec)
-  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/w" (str n)) n 0 1 1 nil (KMAX)))) (eps (daq/dist-aql-endpoints cl)) (seeds (da/dancluster-seeds cl))
+  (let* ((cl (must (da/dist-alnr-launch exe (mk-base (cat base "/w" (str n))) n 0 1 1 nil (KMAX)))) (eps (daq/dist-aql-endpoints cl)) (seeds (da/dancluster-seeds cl))
          (ld (load-all seeds)) (_l (if (fx= ld (NROW)) t (error "load incomplete"))) (_d (da/dist-alnr-close (put-docs (da/dist-alnr-session seeds nil 2050) 0)))
          (ws (w14-workloads eps rows runs (w14-kinds) nil)) (cs (if (fx= n 4) (cs-bench eps seeds (if (fx= runs 1) 250 1000)) nil))
          (down (da/dist-alnr-shutdown cl)))
