@@ -354,19 +354,29 @@
 ;;;   4 has-statics  5 object kind ('elf 'macho 'wasm)  6 module --hidden (leaves only)  7 isa  8 allow-tls
 ;;;   9 wasm32 source mentions `wasm-heap-base`
 
-;; Index names of every non-static top-level form (`def`/`def-`, `const-table`, `const-bytes`, `struct-layout`).
+;; Index local names of `def`/`def-`, `const-table`, `const-bytes`, `const-cstr`, and `struct-layout` forms.
 (def- xa-fs-s3-taken-names (forms m)
   (if (null forms)
     m
     (let ((f (car forms)))
       (xa-fs-s3-taken-names (cdr forms)
         (cond
-          ((and (pairp f) (xa-air-rt-in-list-p (car f) '(def def- const-table const-bytes)) (pairp (cdr f)) (symbolp (nth 1 f)))
+          ((and (pairp f) (xa-air-rt-in-list-p (car f) '(def def- const-table const-bytes const-cstr)) (pairp (cdr f)) (symbolp (nth 1 f)))
            (put m (symbol-to-string (nth 1 f)) t))
           ((and (pairp f) (eq (car f) 'struct-layout) (pairp (cdr f)))
            (let* ((r (cdr f)) (r1 (if (and (symbolp (car r)) (equal (symbol-to-string (car r)) ":packed")) (cdr r) r)))
              (if (and (pairp r1) (symbolp (car r1))) (put m (symbol-to-string (car r1)) t) m)))
           (t m))))))
+
+;; Index local names of read-only constant forms (`const-table`, `const-bytes`, `const-cstr`).
+(def- xa-fs-s3-const-names (forms m)
+  (if (null forms)
+    m
+    (let ((f (car forms)))
+      (xa-fs-s3-const-names (cdr forms)
+        (if (and (pairp f) (xa-air-rt-in-list-p (car f) '(const-table const-bytes const-cstr)) (pairp (cdr f)) (symbolp (nth 1 f)))
+          (put m (symbol-to-string (nth 1 f)) t)
+          m)))))
 
 ;; Index emitted (ELF/Mach-O/Wasm) leaf symbol names from freestanding leaf metadata.
 (def- xa-fs-s3-leaf-emits (leaves m)
@@ -388,7 +398,7 @@
                 (t (at r 3))))
          (linux-elf-p (xa-set-has tname " x86_64-linux x86-64-linux aarch64-linux aarch64-linux-android x86_64-linux-android x86-64-linux-android ")))
     (cond
-      ((has taken nm) (error (cat "freestanding: static " nm " collides with a leaf, const-table, const-bytes, or struct name")))
+      ((has taken nm) (error (cat "freestanding: static " nm " collides with a leaf, const-table, const-bytes, const-cstr, or struct name")))
       ((and (at r 8) (not allow-mut))
        (error (cat "freestanding: static storage " nm " requires --allow-static-mut (stateless leaves stay fail-closed)")))
       ((and (not (at r 8)) (eq okind 'wasm))
@@ -2083,7 +2093,7 @@
         (t (xa-fs-s3-chk-link-local (cdr eos) se le))))
 
 ;; Collect all `(extern-object ...)` declarations and implicit `link-addr`/`link-range` symbols in `forms`.
-(def- xa-fs-s3-collect-ext-objs-loop (forms stbl ptr-bytes allow-eo-m rm st-emits leaf-emits acc eom seen-lsym)
+(def- xa-fs-s3-collect-ext-objs-loop (forms stbl ptr-bytes allow-eo-m rm consts st-emits leaf-emits acc eom seen-lsym)
   (if (null forms)
     (cons acc eom)
     (let ((f (car forms)))
@@ -2092,16 +2102,17 @@
                (nm (at eo 0)) (lsym (at eo 1))
                (_dup (if (has eom nm) (error (cat "Alien-S: duplicate extern-object " nm)) t))
                (_ldup (if (has seen-lsym lsym) (error (cat "Alien-S: duplicate extern-object link symbol " lsym)) t))
-               (_col (if (or (has rm nm) (has rm lsym) (has st-emits lsym) (has leaf-emits lsym))
-                       (error (cat "freestanding: extern-object collides with local symbol: " lsym)) t)))
-          (xa-fs-s3-collect-ext-objs-loop (cdr forms) stbl ptr-bytes allow-eo-m rm st-emits leaf-emits (cons eo acc)
+               (_col (if (or (has rm nm) (has rm lsym) (has consts nm) (has st-emits lsym) (has leaf-emits lsym))
+                       (error (cat "freestanding: extern-object collides with local symbol: " (if (has consts nm) nm lsym))) t)))
+          (xa-fs-s3-collect-ext-objs-loop (cdr forms) stbl ptr-bytes allow-eo-m rm consts st-emits leaf-emits (cons eo acc)
             (put eom nm eo) (put seen-lsym lsym t)))
-        (xa-fs-s3-collect-ext-objs-loop (cdr forms) stbl ptr-bytes allow-eo-m rm st-emits leaf-emits acc eom seen-lsym)))))
+        (xa-fs-s3-collect-ext-objs-loop (cdr forms) stbl ptr-bytes allow-eo-m rm consts st-emits leaf-emits acc eom seen-lsym)))))
 
 (def- xa-fs-s3-collect-ext-objs (forms stbl ptr-bytes allow-eo-m okind cfg rm leaves)
   (let* ((le (xa-fs-s3-leaf-emits leaves (map)))
          (se (xa-fs-s3-rm-emits rm))
-         (r0 (xa-fs-s3-collect-ext-objs-loop forms stbl ptr-bytes allow-eo-m rm se le nil (map) (map)))
+         (consts (xa-fs-s3-const-names forms (map)))
+         (r0 (xa-fs-s3-collect-ext-objs-loop forms stbl ptr-bytes allow-eo-m rm consts se le nil (map) (map)))
          (r1 (xa-fs-s3-scan-link-refs forms allow-eo-m (cdr r0) (car r0)))
          (_col (xa-fs-s3-chk-link-local (car r1) se le))
          (eos (reverse (car r1))))
@@ -2780,7 +2791,7 @@
           (xa-fs-ec-collect-data (cdr forms) (put ed-m lnm csym) (put sym-m csym lnm) (cons (cons lnm csym) acc)))
         (xa-fs-ec-collect-data (cdr forms) ed-m sym-m acc)))))
 
-;; Insert leaf raw and emitted names into collision map `m` and verify no `(link-name ...)` aliases another leaf's raw name.
+;; Index leaf raw and emitted names into `(cons raw-m emit-m)`.
 (def- xa-fs-ec-leaf-names (leaves raw-m emit-m)
   (if (null leaves)
     (cons raw-m emit-m)
@@ -2878,7 +2889,7 @@
         (list (nth 0 ro-pack) (nth 1 ro-pack) (car mp) (cdr mp) (nth 4 ro-pack))
         (list (nth 0 ro-pack) (nth 1 ro-pack) (car mp) (cdr mp))))))
 
-;; Expand `(extern-addr local-name)` into `(cons 'i64 (list 'sym-addr "xextd_<local>"))`, failing closed in ISR leaves.
+;; Expand `(extern-addr local-name)` into `(cons 'i64 (list 'sym-addr "xextd:<local>"))`, failing closed in ISR leaves.
 (def xa-fs-ec-expand-addr (x env sctx)
   (let* ((ec (if (and (vecp sctx) (fx> (vec-len sctx) 21)) (vec-ref sctx 21) nil))
          (ed-m (if (vecp ec) (vec-ref ec 1) (map))))
@@ -2932,3 +2943,8 @@
            (fx= (fxand w 4294967264) 2415919104)
            (and (fx= (fxand w 4294966272) 4181721088)
                 (fx= (fxand w 31) (fxand (fxshr w 5) 31)))))))
+
+;; Run production relocation verifier (`xa-fs-x64/a64-verify-relocs-ext`) for one `'ext-d` symbol `sym` (test entry).
+(def xa-fs-ec-verify-relocs-for-extd (code is-a64 r4s sym)
+  (let ((es (put (map) sym 'ext-d)))
+    (if is-a64 (xa-fs-a64-verify-relocs-ext r4s code "" es) (xa-fs-x64-verify-relocs-ext r4s code "" es))))
