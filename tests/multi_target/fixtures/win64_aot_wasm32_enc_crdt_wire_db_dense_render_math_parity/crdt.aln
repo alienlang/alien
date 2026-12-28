@@ -1,0 +1,165 @@
+;;; Win64 vs Linux bytes of store.crdt_wire: op and state frames, decoded fields, and every refusal.
+;;; Expected frames come from an independent encoder, CRC-32 and RGA model; each bad frame has a valid CRC-32 and one fault.
+(import result :as res)
+(import store.crdt_rga :as rga)
+(import store.crdt_wire :as cw)
+(import parity_rows :as w)
+
+;; Limits that differ from generous ones in one field only.
+(def- lim ((elements i64) (ops i64) (text i64) (bytes i64)) -> rga/CrdtLimits
+  (rga/make-crdtlimits elements 50 ops text bytes))
+
+;; Generous limits.
+(def- big () -> rga/CrdtLimits (lim 5000 400 300 9000))
+
+;; Fields of one op, with its text in hex.
+(def- show-op ((op rga/RgaOp)) -> str
+  (match op
+    ((rga/RgaIns r s l o text) (cat "I " (w/ints (list r s l o)) " " (w/hex text)))
+    ((rga/RgaDel r s l x) (cat "D " (w/ints (list r s l x))))))
+
+;; Fields of every op, separated by "; ".
+(def- show-ops ((ops (list rga/RgaOp)) (acc str)) -> str
+  (if (null ops) acc
+    (show-ops (cdr ops) (cat acc (if (equal acc "") "" "; ") (show-op (car ops))))))
+
+;; The encoded frame in hex, or its refusal.
+(def- frame ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) (w/hex v)) ((res/Err e) (cat "err:" e))))
+
+;; Size and CRC-32 field of an encoded frame, or its refusal.
+(def- sealed ((r (res/Result str str))) -> str
+  (match r
+    ((res/Ok v) (cat (str (len v)) ":" (w/hex (sub v (fx- (len v) 4) (len v)))))
+    ((res/Err e) (cat "err:" e))))
+
+;; Decoded ops of a frame given in hex, or the refusal.
+(def- ops-of ((l rga/CrdtLimits) (hex str)) -> str
+  (match (cw/crdt-decode-ops (w/raw hex) l) ((res/Ok ops) (show-ops ops "")) ((res/Err e) (cat "err:" e))))
+
+;; Kind of a frame given in hex, or the refusal.
+(def- kind-of ((l rga/CrdtLimits) (hex str)) -> str
+  (match (cw/crdt-frame-kind (w/raw hex) l) ((res/Ok k) (cat "kind " (str k))) ((res/Err e) (cat "err:" e))))
+
+;; Replica, Lamport clock, elements, visible code points and text of a state frame given in hex, or the refusal.
+(def- state-of ((l rga/CrdtLimits) (hex str)) -> str
+  (match (cw/crdt-decode-rga (w/raw hex) l)
+    ((res/Ok d)
+     (cat (w/ints (list (rga/rga-replica d) (rga/rga-clock d) (rga/rga-element-count d) (rga/rga-len d))) " " (w/hex (rga/rga-text d))))
+    ((res/Err e) (cat "err:" e))))
+
+;; Value of a step that must succeed while a document is built.
+(def- (must a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "document step refused: " e)))))
+
+;; Frames of known ops, with fields on both sides of each LEB128 length.
+(def- encode () -> (list w/Row)
+  (let* ((ops (list (rga/RgaIns 5 11 14 0 (w/raw "68c3a96c6c6f20cea9")) (rga/RgaIns 300 21 40 343597383693 (w/raw "78797a")) (rga/RgaDel 70000 20000 3000000 343597383692))))
+  (list
+    (w/row "encode-ops mixed fields" (frame (cw/crdt-encode-ops (list (rga/RgaIns 5 11 14 0 (w/raw "68c3a96c6c6f20cea9")) (rga/RgaIns 300 21 40 343597383693 (w/raw "78797a")) (rga/RgaDel 70000 20000 3000000 343597383692)))) "4143524401010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac1432e5a")
+    (w/row "encode-ops fields 127|128 and 16383|16384" (frame (cw/crdt-encode-ops (list (rga/RgaIns 127 128 16383 618475290628 (w/raw "6162")) (rga/RgaDel 128 127 16384 618475290629)))) "41435244010102017f8001ff7f8480808080120261620280017f80800185808080801253b86951")
+    (w/row "encode-ops fields 2^21-1|2^21 and 2^28-1|2^28" (frame (cw/crdt-encode-ops (list (rga/RgaDel 16384 2097151 2097152 549755813891) (rga/RgaDel 2097152 268435455 268435456 549755813892)))) "4143524401010202808001ffff7f808080018380808080100280808001ffffff7f808080800184808080801076e4fdd2")
+    (w/row "encode-ops push-uv 2^35-1|2^35" (frame (cw/crdt-encode-ops (list (rga/RgaDel 7 3 4 34359738367) (rga/RgaDel 7 3 4 34359738368)))) "4143524401010202070304ffffffff7f02070304808080808001494ce067")
+    (w/row "encode-ops push-uv 2^42-1|2^42" (frame (cw/crdt-encode-ops (list (rga/RgaDel 7 3 4 4398046511103) (rga/RgaDel 7 3 4 4398046511104)))) "4143524401010202070304ffffffffff7f02070304808080808080015e1a5862")
+    (w/row "encode-ops push-uv 2^49-1|2^49" (frame (cw/crdt-encode-ops (list (rga/RgaDel 7 3 4 562949953421311) (rga/RgaDel 7 3 4 562949953421312)))) "4143524401010202070304ffffffffffff7f020703048080808080808001dd9d44bb")
+    (w/row "encode-ops targets 2^56-1|2^56+5" (frame (cw/crdt-encode-ops (list (rga/RgaDel 77 68719476733 68719476734 72057594037927935) (rga/RgaDel 78 33 44 72057594037927941)))) "41435244010102024dfdffffffff01feffffffff01ffffffffffffff7f024e212c85808080808080800150e3c627")
+    (w/row "encode-ops text length 127|128" (cat (sealed (cw/crdt-encode-ops (list (rga/RgaIns 5 6 7 0 (w/ascii 127))))) "|" (sealed (cw/crdt-encode-ops (list (rga/RgaIns 5 6 7 0 (w/ascii 128)))))) "144:9e530bd0|146:58afe378")
+    (w/row "encode-ops-with max-ops 3|2" (cat (sealed (cw/crdt-encode-ops-with (lim 5000 3 300 9000) ops)) "|" (sealed (cw/crdt-encode-ops-with (lim 5000 2 300 9000) ops))) "58:c1432e5a|err:crdt: op count exceeds max-ops")
+    (w/row "encode-ops-with max-frame-bytes 58|57" (cat (sealed (cw/crdt-encode-ops-with (lim 5000 400 300 58) ops)) "|" (sealed (cw/crdt-encode-ops-with (lim 5000 400 300 57) ops))) "58:c1432e5a|err:crdt: frame exceeds max-frame-bytes")
+    (w/row "encode-ops-with 39|38 bytes for fields 127|128 and 16383|16384" (cat (sealed (cw/crdt-encode-ops-with (lim 5000 400 300 39) (list (rga/RgaIns 127 128 16383 618475290628 (w/raw "6162")) (rga/RgaDel 128 127 16384 618475290629)))) "|" (sealed (cw/crdt-encode-ops-with (lim 5000 400 300 38) (list (rga/RgaIns 127 128 16383 618475290628 (w/raw "6162")) (rga/RgaDel 128 127 16384 618475290629))))) "39:53b86951|err:crdt: frame exceeds max-frame-bytes")
+    (w/row "encode-ops-with 48|47 bytes for fields 2^21-1|2^21 and 2^28-1|2^28" (cat (sealed (cw/crdt-encode-ops-with (lim 5000 400 300 48) (list (rga/RgaDel 16384 2097151 2097152 549755813891) (rga/RgaDel 2097152 268435455 268435456 549755813892)))) "|" (sealed (cw/crdt-encode-ops-with (lim 5000 400 300 47) (list (rga/RgaDel 16384 2097151 2097152 549755813891) (rga/RgaDel 2097152 268435455 268435456 549755813892))))) "48:76e4fdd2|err:crdt: frame exceeds max-frame-bytes")
+    (w/row "encode-ops-with names the size, not the count" (sealed (cw/crdt-encode-ops-with (lim 5000 3 300 20) ops)) "err:crdt: frame exceeds max-frame-bytes"))))
+
+;; The least number in each field, and the first refused one.
+(def- negative-fields () -> (list w/Row)
+  (list
+    (w/row "encode-ops insert replica 0|-1" (cat (frame (cw/crdt-encode-ops (list (rga/RgaIns 0 11 14 343597383683 (w/raw "7071"))))) "|" (frame (cw/crdt-encode-ops (list (rga/RgaIns -1 11 14 343597383683 (w/raw "7071")))))) "4143524401010101000b0e83808080800a0270715f51e52b|err:crdt: op field is negative")
+    (w/row "encode-ops insert seq 0|-1" (cat (frame (cw/crdt-encode-ops (list (rga/RgaIns 5 0 14 343597383683 (w/raw "7071"))))) "|" (frame (cw/crdt-encode-ops (list (rga/RgaIns 5 -1 14 343597383683 (w/raw "7071")))))) "414352440101010105000e83808080800a0270710ba16790|err:crdt: op field is negative")
+    (w/row "encode-ops insert stamp 0|-1" (cat (frame (cw/crdt-encode-ops (list (rga/RgaIns 5 11 0 343597383683 (w/raw "7071"))))) "|" (frame (cw/crdt-encode-ops (list (rga/RgaIns 5 11 -1 343597383683 (w/raw "7071")))))) "4143524401010101050b0083808080800a027071fc168fad|err:crdt: op field is negative")
+    (w/row "encode-ops insert origin 0|-1" (cat (frame (cw/crdt-encode-ops (list (rga/RgaIns 5 11 14 0 (w/raw "7071"))))) "|" (frame (cw/crdt-encode-ops (list (rga/RgaIns 5 11 14 -1 (w/raw "7071")))))) "4143524401010101050b0e00027071f95253ba|err:crdt: op field is negative")
+    (w/row "encode-ops delete replica 0|-1" (cat (frame (cw/crdt-encode-ops (list (rga/RgaDel 0 12 15 343597383684)))) "|" (frame (cw/crdt-encode-ops (list (rga/RgaDel -1 12 15 343597383684))))) "4143524401010102000c0f84808080800a48f5e1ab|err:crdt: op field is negative")
+    (w/row "encode-ops delete seq 0|-1" (cat (frame (cw/crdt-encode-ops (list (rga/RgaDel 6 0 15 343597383684)))) "|" (frame (cw/crdt-encode-ops (list (rga/RgaDel 6 -1 15 343597383684))))) "414352440101010206000f84808080800a8d99548f|err:crdt: op field is negative")
+    (w/row "encode-ops delete stamp 0|-1" (cat (frame (cw/crdt-encode-ops (list (rga/RgaDel 6 12 0 343597383684)))) "|" (frame (cw/crdt-encode-ops (list (rga/RgaDel 6 12 -1 343597383684))))) "4143524401010102060c0084808080800a2bfcb32e|err:crdt: op field is negative")
+    (w/row "encode-ops delete target 0|-1" (cat (frame (cw/crdt-encode-ops (list (rga/RgaDel 6 12 15 0)))) "|" (frame (cw/crdt-encode-ops (list (rga/RgaDel 6 12 15 -1))))) "4143524401010102060c0f00f8778ed1|err:crdt: op field is negative")))
+
+;; Replica 5 types two adjoining runs, puts another run between them, and deletes two code points.
+(def- edited () -> rga/RgaText
+  (let* ((d1 (car (must (rga/rga-insert (must (rga/rga-new 5)) 0 (w/raw "68c3a96c6c6f")))))
+         (d2 (car (must (rga/rga-insert d1 5 (w/raw "2077c3b6726c64")))))
+         (d3 (car (must (rga/rga-insert d2 2 (w/raw "cea9cea8"))))))
+    (car (must (rga/rga-delete d3 1 2)))))
+
+;; Replica 0 types three code points.
+(def- first-replica () -> rga/RgaText
+  (car (must (rga/rga-insert (must (rga/rga-new 0)) 0 (w/raw "7175c3bc")))))
+
+;; State frames of whole documents.
+(def- states () -> (list w/Row)
+  (let* ((c "41435244010204050103010100046261736501030505828080808006024c4c010901058280808080060372c3a9020903078480808080060103070882808080801201216eae9a5b"))
+  (list
+    (w/row "encode-rga edited document" (frame (cw/crdt-encode-rga (edited))) "414352440102050501050101000368c3a90105030382808080800a0a6c6c6f2077c3b6726c6401050c0c82808080800a04cea9cea802050e0e82808080800a02050f0f8c808080800ac5a35658")
+    (w/row "encode-rga-with cuts runs at 4 bytes" (frame (cw/crdt-encode-rga-with (lim 5000 400 4 9000) (edited))) "414352440102050701050101000368c3a90105030382808080800a046c6c6f200105070786808080800a0477c3b67201050a0a89808080800a026c6401050c0c82808080800a04cea9cea802050e0e82808080800a02050f0f8c808080800abbb21c07")
+    (w/row "encode-rga-with replica 0 in 22|21 bytes" (cat (frame (cw/crdt-encode-rga-with (lim 5000 400 300 22) (first-replica))) "|" (frame (cw/crdt-encode-rga-with (lim 5000 400 300 21) (first-replica)))) "41435244010200010100010100047175c3bce49f9ddc|err:crdt: frame exceeds max-frame-bytes")
+    (w/row "decode-rga edited document" (state-of (big) "414352440102050501050101000368c3a90105030382808080800a0a6c6c6f2077c3b6726c6401050c0c82808080800a04cea9cea802050e0e82808080800a02050f0f8c808080800ac5a35658") "5 15 13 11 68cea86c6c6f2077c3b6726c64")
+    (w/row "decode-rga concurrent replicas" (state-of (big) "41435244010204050103010100046261736501030505828080808006024c4c010901058280808080060372c3a9020903078480808080060103070882808080801201216eae9a5b") "4 8 9 8 626172c3a9214c4c73")
+    (w/row "decode-rga max-elements 9|8" (cat (state-of (lim 9 400 300 9000) c) "|" (state-of (lim 8 400 300 9000) c)) "4 8 9 8 626172c3a9214c4c73|err:crdt: document exceeds max-elements"))))
+
+;; Frame size, CRC-32, magic, version and kind.
+(def- envelope () -> (list w/Row)
+  (list
+    (w/row "frame-kind ops|state" (cat (kind-of (big) "4143524401010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac1432e5a") "|" (kind-of (big) "414352440102050501050101000368c3a90105030382808080800a0a6c6c6f2077c3b6726c6401050c0c82808080800a04cea9cea802050e0e82808080800a02050f0f8c808080800ac5a35658")) "kind 1|kind 2")
+    (w/row "frame-kind size 10|9" (cat (kind-of (big) "41435244010111b91e12") "|" (kind-of (big) "41435244017e313aa6")) "kind 1|err:crdt: frame too short")
+    (w/row "frame-kind max-frame-bytes 58|57" (cat (kind-of (lim 5000 400 300 58) "4143524401010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac1432e5a") "|" (kind-of (lim 5000 400 300 57) "4143524401010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac1432e5a")) "kind 1|err:crdt: frame exceeds max-frame-bytes")
+    (w/row "frame-kind least cap 10|11" (cat (kind-of (lim 5000 400 300 3) "41435244010111b91e12") "|" (kind-of (lim 5000 400 300 3) "414352440101076544c426")) "kind 1|err:crdt: frame exceeds max-frame-bytes")
+    (w/row "frame-kind changed byte" (kind-of (big) "4143524401010301050f0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac1432e5a") "err:crdt: frame CRC-32 mismatch")
+    (w/row "frame-kind CRC-32 one low|one high" (cat (kind-of (big) "4143524401010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac0432e5a") "|" (kind-of (big) "4143524401010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac2432e5a")) "err:crdt: frame CRC-32 mismatch|err:crdt: frame CRC-32 mismatch")
+    (w/row "frame-kind magic" (kind-of (big) "4143524501010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800a52b01090") "err:crdt: bad frame magic")
+    (w/row "frame-kind version 2" (kind-of (big) "4143524402010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800a936f0c0d") "err:crdt: unsupported frame version")
+    (w/row "frame-kind kind 3" (kind-of (big) "4143524401030301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800aa61bef9f") "err:crdt: unknown frame kind")
+    (w/row "decode-ops of a state" (ops-of (big) "414352440102050501050101000368c3a90105030382808080800a0a6c6c6f2077c3b6726c6401050c0c82808080800a04cea9cea802050e0e82808080800a02050f0f8c808080800ac5a35658") "err:crdt: not an ops frame")
+    (w/row "decode-rga of ops" (state-of (big) "4143524401010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac1432e5a") "err:crdt: not an RGA state frame")
+    (w/row "decode-ops passes on frame faults" (ops-of (big) "4143524402010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800a936f0c0d") "err:crdt: unsupported frame version")
+    (w/row "decode-rga passes on frame faults" (state-of (big) "414352440302050501050101000368c3a90105030382808080800a0a6c6c6f2077c3b6726c6401050c0c82808080800a04cea9cea802050e0e82808080800a02050f0f8c808080800a7c5d2d29") "err:crdt: unsupported frame version")))
+
+;; Decoded fields, and limits of counts and LEB128 numbers.
+(def- decode () -> (list w/Row)
+  (list
+    (w/row "decode-ops mixed fields" (ops-of (big) "4143524401010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac1432e5a") "I 5 11 14 0 68c3a96c6c6f20cea9; I 300 21 40 343597383693 78797a; D 70000 20000 3000000 343597383692")
+    (w/row "decode-ops fields 127|128 and 16383|16384" (ops-of (big) "41435244010102017f8001ff7f8480808080120261620280017f80800185808080801253b86951") "I 127 128 16383 618475290628 6162; D 128 127 16384 618475290629")
+    (w/row "decode-ops fields up to 2^56+5" (ops-of (big) "41435244010102024dfdffffffff01feffffffff01ffffffffffffff7f024e212c85808080808080800150e3c627") "D 77 68719476733 68719476734 72057594037927935; D 78 33 44 72057594037927941")
+    (w/row "decode-ops max-ops 3|2" (cat (ops-of (lim 5000 3 300 9000) "4143524401010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac1432e5a") "|" (ops-of (lim 5000 2 300 9000) "4143524401010301050b0e000968c3a96c6c6f20cea901ac0215288d808080800a0378797a02f0a204a09c01c08db7018c808080800ac1432e5a")) "I 5 11 14 0 68c3a96c6c6f20cea9; I 300 21 40 343597383693 78797a; D 70000 20000 3000000 343597383692|err:crdt: op count exceeds max-ops")
+    (w/row "decode-ops count 3 in 15|4 in 19 bytes" (cat (ops-of (big) "41435244010103020003040502000607080200090a0b061a4394") "|" (ops-of (big) "41435244010104020003040502000607080200ac02c0b802f403182b728d")) "D 0 3 4 5; D 0 6 7 8; D 0 9 10 11|err:crdt: op count exceeds the frame")
+    (w/row "decode-ops nine-byte number 2^60-1|2^60" (cat (ops-of (big) "414352440101010207ffffffffffffffff0f0482808080800ecc23bb76") "|" (ops-of (big) "4143524401010102078080808080808080100482808080800efa095be2")) "err:crdt: op seq or stamp out of range|err:crdt: malformed op field")
+    (w/row "decode-ops count cut short" (ops-of (big) "414352440101835c0311cc") "err:crdt: malformed op count")
+    (w/row "decode-ops count cut after two bytes" (ops-of (big) "41435244010183825d01a5b3") "err:crdt: malformed op count")
+    (w/row "decode-ops overlong two-byte count" (ops-of (big) "4143524401018300020003040502000607080200090a0b0b9c027a") "err:crdt: malformed op count")
+    (w/row "decode-ops overlong three-byte count" (ops-of (big) "414352440101838000020003040502000607080200090a0b30a15d04") "err:crdt: malformed op count")))
+
+;; Malformed ops: each frame has a valid CRC-32 and one fault.
+(def- op-refusals () -> (list w/Row)
+  (list
+    (w/row "decode-ops truncated" (ops-of (big) "4143524401010201050b0e000968c3a96c6c6f20cea932efef22") "err:crdt: frame truncated")
+    (w/row "decode-ops trailing op" (ops-of (big) "414352440101010207030482808080800e0200030405a95241d6") "err:crdt: trailing bytes after the last op")
+    (w/row "decode-ops tag 3" (ops-of (big) "414352440101010307030482808080800eed92512a") "err:crdt: unknown op tag")
+    (w/row "decode-ops overlong replica" (ops-of (big) "41435244010101028700030482808080800ec625e6fc") "err:crdt: malformed op field")
+    (w/row "decode-ops overlong seq" (ops-of (big) "41435244010101020783000482808080800eae17b4cb") "err:crdt: malformed op field")
+    (w/row "decode-ops overlong stamp" (ops-of (big) "41435244010101020703840082808080800ed2b8df8e") "err:crdt: malformed op field")
+    (w/row "decode-ops overlong target" (ops-of (big) "414352440101010207030482808080808e0051679ef6") "err:crdt: malformed op field")
+    (w/row "decode-ops missing text length" (ops-of (big) "414352440101010107050482808080800e574bcbe8") "err:crdt: malformed text length")
+    (w/row "decode-ops overlong text length" (ops-of (big) "414352440101010107030482808080800e850074c3a978748174d665") "err:crdt: malformed text length")
+    (w/row "decode-ops text length 5|6 of 5" (cat (ops-of (big) "414352440101010107030482808080800e0574c3a978747de5552f") "|" (ops-of (big) "414352440101010107030482808080800e0674c3a97874d397c1a9")) "I 7 3 4 481036337154 74c3a97874|err:crdt: text length past the frame")
+    (w/row "decode-ops max-op-bytes 5|4" (cat (ops-of (lim 5000 400 5 9000) "414352440101010107030482808080800e0574c3a978747de5552f") "|" (ops-of (lim 5000 400 4 9000) "414352440101010107030482808080800e0574c3a978747de5552f")) "I 7 3 4 481036337154 74c3a97874|err:crdt: insert op text exceeds max-op-bytes")
+    (w/row "decode-ops checks deletes: seq 0" (ops-of (big) "414352440101010207000482808080800e30fe1c4b") "err:crdt: op seq and Lamport stamp must be positive")
+    (w/row "decode-ops checks inserts: invalid UTF-8" (ops-of (big) "414352440101010107030482808080800e0361c36209c1787a") "err:crdt: insert op text is not valid UTF-8")))
+
+;; State frames whose replica or ops cannot make a document.
+(def- state-refusals () -> (list w/Row)
+  (list
+    (w/row "decode-rga overlong replica" (state-of (big) "41435244010285000501050101000368c3a90105030382808080800a0a6c6c6f2077c3b6726c6401050c0c82808080800a04cea9cea802050e0e82808080800a02050f0f8c808080800a262dd0ad") "err:crdt: malformed replica id")
+    (w/row "decode-rga replica cut short" (state-of (big) "4143524401028209603b90") "err:crdt: malformed replica id")
+    (w/row "decode-rga replica 2^24-1|2^24" (cat (state-of (big) "414352440102ffffff07010107010100046f6bc39f4ea7ce33") "|" (state-of (big) "41435244010280808008010107010100046f6bc39f0c8ff132")) "16777215 3 3 3 6f6bc39f|err:crdt: replica id out of range")
+    (w/row "decode-rga trailing op" (state-of (big) "41435244010205010107010100046f6bc39f0200030405dc91fb57") "err:crdt: trailing bytes after the last op")
+    (w/row "decode-rga missing origin" (state-of (big) "41435244010205020107010100046f6bc39f0108010982808080800c017a5b3c3f33") "err:crdt: state has unresolved dependencies")))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish 68 (append (encode) (negative-fields) (states) (envelope) (decode) (op-refusals) (state-refusals))))

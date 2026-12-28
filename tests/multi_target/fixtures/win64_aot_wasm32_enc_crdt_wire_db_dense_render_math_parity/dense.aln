@@ -1,0 +1,150 @@
+;;; Win64 vs Linux contents of db.dense tables: shapes, single and batched writes, bounds, and store rows.
+;;; Tables are printed as all of their words: columns, lowest key, rows, version, cells.
+(import db.dense :as d)
+(import db.store :as db)
+(import db.types :as dt)
+(import result :as res)
+(import parity_rows :as w)
+
+;; Words i..n of a table.
+(def- words-from ((st i64-vec) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (words-from st (fx+ i 1) n (cat acc (if (fx= i 0) "" " ") (str (i64-vec-ref st i))))))
+
+;; All words of a table.
+(def- words ((st i64-vec)) -> str (words-from st 0 (i64-vec-len st) ""))
+
+;; Header of a table through the exported readers, and its length in words.
+(def- shape ((st i64-vec)) -> str
+  (cat (w/ints (list (d/dense-ncols st) (d/dense-lo st) (d/dense-count st) (d/dense-version st))) " in " (str (i64-vec-len st))))
+
+;; A table given as all of its words.
+(def- table ((xs (list i64))) -> !i64-vec (i64-vec-from-list xs))
+
+;; Three rows from key -4 with two columns, as every read and write below starts.
+(def- sample () -> !i64-vec (table (list 2 -4 3 6 11 12 21 22 31 32)))
+
+;; One cell, or the error that the read raises.
+(def- cell ((xs (list i64)) (pk i64) (col i64)) -> str !try
+  (let ((r (xa-try (lambda () (let (((st !i64-vec) (table xs))) (d/dense-ref st pk col))))))
+    (cat (str (at r 0)) " " (str (at r 1)))))
+
+;; The table after one write, or the error that the write raises.
+(def- wrote ((xs (list i64)) (pk i64) (col i64)) -> str !try
+  (let ((r (xa-try (lambda () (words (d/dense-set (table xs) pk col 77))))))
+    (cat (str (at r 0)) " " (str (at r 1)))))
+
+;; The table after a batch.
+(def- batch ((xs (list i64)) (col i64) (kv (list i64))) -> str
+  (words (d/dense-set-batch (table xs) col (i64-vec-from-list kv))))
+
+;; Whether a table has a key.
+(def- has-key? ((xs (list i64)) (pk i64)) -> bool (let (((st !i64-vec) (table xs))) (d/dense-has st pk)))
+
+;; Rows as "key:cells", separated by "; ".
+(def- cells ((vals (vec dt/DbVal)) (i i64) (acc str)) -> str
+  (if (fx>= i (len vals)) acc
+    (cells vals (fx+ i 1) (cat acc " " (match (at vals i) ((dt/DbInt n) (str n)) (_ "?"))))))
+(def- show-rows ((rows (list dt/DbRow)) (acc str)) -> str
+  (if (null rows) (if (equal acc "") "none" acc)
+    (show-rows (cdr rows) (cat acc (if (equal acc "") "" "; ") (str (dt/dbrow-pk (car rows))) ":" (cells (dt/dbrow-vals (car rows)) 0 "")))))
+
+;; Value of a store step that must succeed.
+(def- stored ((r (res/Result db/DbSnap dt/DbErr))) -> db/DbSnap
+  (match r ((res/Ok s) s) ((res/Err _) (error "store step refused"))))
+
+;; Snapshot with one table of integer columns id and v, and text column s when text is true.
+(def- store ((text bool)) -> db/DbSnap
+  (let ((cols (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "v" 'i64 nil ""))))
+    (stored (db/db-create-table (db/db-empty-snap "win64-dense-db-01")
+              (dt/make-tableschema 7 "t7" 1 "id" (if text (append cols (list (dt/make-coldef "s" 'text nil ""))) cols) nil 'off)))))
+
+;; Adds rows (key, 5 * key + 2) for each key.
+(def- with-keys ((snap db/DbSnap) (keys (list i64))) -> db/DbSnap
+  (if (null keys) snap
+    (with-keys (stored (db/db-snap-put snap 7 (dt/make-dbrow (car keys) (vec (dt/DbInt (car keys)) (dt/DbInt (fx+ (fx* 5 (car keys)) 2))))))
+      (cdr keys))))
+
+;; Adds a row whose third column is text.
+(def- with-text ((snap db/DbSnap) (key i64)) -> db/DbSnap
+  (stored (db/db-snap-put snap 7 (dt/make-dbrow key (vec (dt/DbInt key) (dt/DbInt 9) (dt/DbText "x"))))))
+
+;; Snapshot whose only column is the key, with keys 5 and 6.
+(def- ids-only () -> db/DbSnap
+  (let ((s (stored (db/db-create-table (db/db-empty-snap "win64-dense-db-02")
+                     (dt/make-tableschema 7 "t7" 1 "id" (list (dt/make-coldef "id" 'i64 nil "")) nil 'off)))))
+    (stored (db/db-snap-put (stored (db/db-snap-put s 7 (dt/make-dbrow 5 (vec (dt/DbInt 5))))) 7 (dt/make-dbrow 6 (vec (dt/DbInt 6)))))))
+
+;; Loads table tid of a snapshot.
+(def- load ((snap db/DbSnap) (tid i64)) -> str (words (d/dense-from-snap snap tid)))
+
+;; A value, or the error that is raised instead, so that a trap shows in its own row.
+(def- safe ((f (fn () str !try))) -> str !try
+  (let ((r (xa-try f))) (if (equal (at r 0) 'ok) (str (at r 1)) (cat "raised " (str (at r 1))))))
+
+;; New tables on both sides of each limit of the shape: lo nrows ncols.
+(def- shapes () -> (list w/Row) !try
+  (list
+    (w/row "dense-new three by two" (safe (lambda () (cat (words (d/dense-new -4 3 2))))) "2 -4 3 0 0 0 0 0 0 0")
+    (w/row "dense-new rows 0|-1" (safe (lambda () (cat (shape (d/dense-new 9 0 2)) "|" (shape (d/dense-new 9 -1 2))))) "2 9 0 0 in 4|0 0 0 0 in 4")
+    (w/row "dense-new columns 1|0" (safe (lambda () (cat (shape (d/dense-new 9 3 1)) "|" (shape (d/dense-new 9 3 0))))) "1 9 3 0 in 7|0 0 0 0 in 4")
+    (w/row "dense-new columns 4096|4097" (safe (lambda () (cat (shape (d/dense-new 9 3 4096)) "|" (shape (d/dense-new 9 3 4097))))) "4096 9 3 0 in 12292|0 0 0 0 in 4")
+    (w/row "dense-new cells 33554428|33554429" (safe (lambda () (cat (shape (d/dense-new 9 8388607 4)) "|" (shape (d/dense-new 9 70051 479))))) "4 9 8388607 0 in 33554432|0 0 0 0 in 4")
+    (w/row "dense-new last key 2^60-1|2^60" (safe (lambda () (cat (shape (d/dense-new 1152921504606846971 5 3)) "|" (shape (d/dense-new 1152921504606846972 5 3))))) "3 1152921504606846971 5 0 in 19|0 0 0 0 in 4")
+    (w/row "dense-new no rows at key 2^60-1" (safe (lambda () (cat (shape (d/dense-new 1152921504606846975 0 2))))) "2 1152921504606846975 0 0 in 4")))
+
+;; Cells and keys at the edges of the sample table.
+(def- reads () -> (list w/Row) !try
+  (list
+    (w/row "dense-ref first key -4|-5" (safe (lambda () (cat (cell (list 2 -4 3 6 11 12 21 22 31 32) -4 1) "|" (cell (list 2 -4 3 6 11 12 21 22 31 32) -5 1)))) "ok 12|err dense-ref: key or column out of range")
+    (w/row "dense-ref last key -2|-1" (safe (lambda () (cat (cell (list 2 -4 3 6 11 12 21 22 31 32) -2 0) "|" (cell (list 2 -4 3 6 11 12 21 22 31 32) -1 0)))) "ok 31|err dense-ref: key or column out of range")
+    (w/row "dense-ref column 0|-1" (safe (lambda () (cat (cell (list 2 -4 3 6 11 12 21 22 31 32) -3 0) "|" (cell (list 2 -4 3 6 11 12 21 22 31 32) -3 -1)))) "ok 21|err dense-ref: key or column out of range")
+    (w/row "dense-ref column 1|2" (safe (lambda () (cat (cell (list 2 -4 3 6 11 12 21 22 31 32) -3 1) "|" (cell (list 2 -4 3 6 11 12 21 22 31 32) -3 2)))) "ok 22|err dense-ref: key or column out of range")
+    (w/row "dense-ref one row|no rows from key -2^60" (safe (lambda () (cat (cell (list 2 9 1 6 51 52) 9 1) "|" (cell (list 2 -1152921504606846976 0 6) -3 1)))) "ok 52|err dense-ref: key or column out of range")
+    (w/row "dense-has first key -4|-5" (w/flags (list (has-key? (list 2 -4 3 6 11 12 21 22 31 32) -4) (has-key? (list 2 -4 3 6 11 12 21 22 31 32) -5))) "t nil")
+    (w/row "dense-has last key -2|-1" (w/flags (list (has-key? (list 2 -4 3 6 11 12 21 22 31 32) -2) (has-key? (list 2 -4 3 6 11 12 21 22 31 32) -1))) "t nil")
+    (w/row "dense-has one row|no rows from key -2^60" (w/flags (list (has-key? (list 2 9 1 6 51 52) 9) (has-key? (list 2 -1152921504606846976 0 6) -3))) "t nil")))
+
+;; One cell written at the edges of the sample table.
+(def- writes () -> (list w/Row) !try
+  (list
+    (w/row "dense-set first key -4|-5" (safe (lambda () (cat (wrote (list 2 -4 3 6 11 12 21 22 31 32) -4 1) "|" (wrote (list 2 -4 3 6 11 12 21 22 31 32) -5 1)))) "ok 2 -4 3 6 11 77 21 22 31 32|err dense-set: key or column out of range")
+    (w/row "dense-set last key -2|-1" (safe (lambda () (cat (wrote (list 2 -4 3 6 11 12 21 22 31 32) -2 0) "|" (wrote (list 2 -4 3 6 11 12 21 22 31 32) -1 0)))) "ok 2 -4 3 6 11 12 21 22 77 32|err dense-set: key or column out of range")
+    (w/row "dense-set column 0|-1" (safe (lambda () (cat (wrote (list 2 -4 3 6 11 12 21 22 31 32) -3 0) "|" (wrote (list 2 -4 3 6 11 12 21 22 31 32) -3 -1)))) "ok 2 -4 3 6 11 12 77 22 31 32|err dense-set: key or column out of range")
+    (w/row "dense-set column 1|2" (safe (lambda () (cat (wrote (list 2 -4 3 6 11 12 21 22 31 32) -3 1) "|" (wrote (list 2 -4 3 6 11 12 21 22 31 32) -3 2)))) "ok 2 -4 3 6 11 12 21 77 31 32|err dense-set: key or column out of range")
+    (w/row "dense-set one row|no rows from key -2^60" (safe (lambda () (cat (wrote (list 2 9 1 6 51 52) 9 1) "|" (wrote (list 2 -1152921504606846976 0 6) -3 1)))) "ok 2 9 1 6 51 77|err dense-set: key or column out of range")
+    (w/row "dense-set refuses an invalid table" (safe (lambda () (cat (wrote (list 2 -4 4 6 11 12 21 22 31 32) -3 1)))) "err dense-set: key or column out of range")))
+
+;; Batches of (key, value) pairs; a refused one leaves every word unchanged.
+(def- batches () -> (list w/Row) !try
+  (list
+    (w/row "dense-set-batch last value wins" (safe (lambda () (cat (batch (list 2 -4 3 6 11 12 21 22 31 32) 1 (list -2 70 -4 90 -2 71))))) "2 -4 3 7 11 90 21 22 31 71")
+    (w/row "dense-set-batch column 0|-1" (safe (lambda () (cat (batch (list 2 -4 3 6 11 12 21 22 31 32) 0 (list -3 70)) "|" (batch (list 2 -4 3 6 11 12 21 22 31 32) -1 (list -3 70))))) "2 -4 3 7 11 12 70 22 31 32|2 -4 3 6 11 12 21 22 31 32")
+    (w/row "dense-set-batch column 1|2" (safe (lambda () (cat (batch (list 2 -4 3 6 11 12 21 22 31 32) 1 (list -3 70)) "|" (batch (list 2 -4 3 6 11 12 21 22 31 32) 2 (list -4 70))))) "2 -4 3 7 11 12 21 70 31 32|2 -4 3 6 11 12 21 22 31 32")
+    (w/row "dense-set-batch words 4|3" (safe (lambda () (cat (batch (list 2 -4 3 6 11 12 21 22 31 32) 1 (list -3 70 -2 80)) "|" (batch (list 2 -4 3 6 11 12 21 22 31 32) 1 (list -3 70 -2))))) "2 -4 3 7 11 12 21 70 31 80|2 -4 3 6 11 12 21 22 31 32")
+    (w/row "dense-set-batch later key -4|-5" (safe (lambda () (cat (batch (list 2 -4 3 6 11 12 21 22 31 32) 1 (list -3 70 -4 80)) "|" (batch (list 2 -4 3 6 11 12 21 22 31 32) 1 (list -3 70 -5 80))))) "2 -4 3 7 11 80 21 70 31 32|2 -4 3 6 11 12 21 22 31 32")
+    (w/row "dense-set-batch later key -2|-1" (safe (lambda () (cat (batch (list 2 -4 3 6 11 12 21 22 31 32) 1 (list -3 70 -2 80)) "|" (batch (list 2 -4 3 6 11 12 21 22 31 32) 0 (list -3 70 -1 80))))) "2 -4 3 7 11 12 21 70 31 80|2 -4 3 6 11 12 21 22 31 32")
+    (w/row "dense-set-batch version 2^60-2|2^60-1" (safe (lambda () (cat (batch (list 2 -4 3 1152921504606846974 11 12 21 22 31 32) 1 (list -3 70)) "|" (batch (list 2 -4 3 1152921504606846975 11 12 21 22 31 32) 1 (list -3 70))))) "2 -4 3 1152921504606846975 11 12 21 70 31 32|2 -4 3 1152921504606846975 11 12 21 70 31 32")
+    (w/row "dense-set-batch one row|no rows from key -2^60" (safe (lambda () (cat (batch (list 2 9 1 6 51 52) 1 (list 9 70)) "|" (batch (list 2 -1152921504606846976 0 6) 1 (list -3 70))))) "2 9 1 7 51 70|2 -1152921504606846976 0 6")
+    (w/row "header words 4|3|2" (safe (lambda () (cat (batch (list 2 9 0 6) 1 nil) "|" (batch (list 2 9 0) 1 nil) "|" (batch (list 2 9) 1 nil)))) "2 9 0 7|2 9 0|2 9")
+    (w/row "header columns 1|0" (safe (lambda () (cat (batch (list 1 9 0 6) 0 nil) "|" (batch (list 0 9 0 6) 0 nil)))) "1 9 0 7|0 9 0 6")
+    (w/row "header columns 4096|4097" (safe (lambda () (cat (batch (list 4096 9 0 6) 1 nil) "|" (batch (list 4097 9 0 6) 1 nil)))) "4096 9 0 7|4097 9 0 6")
+    (w/row "header rows 0|-1" (safe (lambda () (cat (batch (list 2 -1152921504606846976 0 6) 1 nil) "|" (batch (list 2 -1152921504606846976 -1 6) 1 nil)))) "2 -1152921504606846976 0 7|2 -1152921504606846976 -1 6")
+    (w/row "header rows 3 in ten|4 in eleven words" (safe (lambda () (cat (batch (list 2 -4 3 6 11 12 21 22 31 32) 1 nil) "|" (batch (list 2 -4 4 6 11 12 21 22 31 32 41) 1 nil)))) "2 -4 3 7 11 12 21 22 31 32|2 -4 4 6 11 12 21 22 31 32 41")
+    (w/row "header last key 2^60-1|2^60" (safe (lambda () (cat (batch (list 2 1152921504606846973 3 6 11 12 21 22 31 32) 1 nil) "|" (batch (list 2 1152921504606846974 3 6 11 12 21 22 31 32) 1 nil)))) "2 1152921504606846973 3 7 11 12 21 22 31 32|2 1152921504606846974 3 6 11 12 21 22 31 32")
+    (w/row "header no rows at key 2^60-1" (safe (lambda () (cat (batch (list 2 1152921504606846975 0 6) 1 nil)))) "2 1152921504606846975 0 7")))
+
+;; Tables loaded from a store snapshot, and rows handed back.
+(def- stores () -> (list w/Row) !try
+  (list
+    (w/row "dense-from-snap keys 5 6 7" (safe (lambda () (load (with-keys (store nil) (list 5 6 7)) 7))) "2 5 3 0 5 27 6 32 7 37")
+    (w/row "dense-from-snap keys 0 1 2" (safe (lambda () (load (with-keys (store nil) (list 0 1 2)) 7))) "2 0 3 0 0 2 1 7 2 12")
+    (w/row "dense-from-snap one column" (safe (lambda () (load (ids-only) 7))) "1 5 2 0 5 6")
+    (w/row "dense-from-snap sparse keys 5 6 8" (safe (lambda () (load (with-keys (store nil) (list 5 6 8)) 7))) "0 0 0 0")
+    (w/row "dense-from-snap no rows" (safe (lambda () (load (store nil) 7))) "0 0 0 0")
+    (w/row "dense-from-snap unknown table" (safe (lambda () (load (with-keys (store nil) (list 5 6 7)) 8))) "0 0 0 0")
+    (w/row "dense-from-snap text column" (safe (lambda () (load (with-text (with-text (store t) 5) 6) 7))) "0 0 0 0")
+    (w/row "dense-export-rows sample" (safe (lambda () (show-rows (d/dense-export-rows (sample)) ""))) "-4: 11 12; -3: 21 22; -2: 31 32")
+    (w/row "dense-export-rows invalid table" (safe (lambda () (show-rows (d/dense-export-rows (table (list 2 -4 4 6 11 12 21 22 31 32))) ""))) "none")))
+
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish 45 (append (shapes) (reads) (writes) (batches) (stores))))

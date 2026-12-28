@@ -1,0 +1,60 @@
+;;; Rows of the fixtures beside this file: a label, the value that the library computed, and the expected value.
+;;; Every computed value is printed. A wrong one is also named on the error output and makes the program fail, and the
+;;; remaining rows are still checked.
+(module parity_rows
+  (import str :as s)
+  (export Row row flags ints hex raw brief pattern ascii started finish)
+
+  (struct Row (label str) (got str) (want str))
+
+  ;; A labelled value with its expected value.
+  (def row ((label str) (got str) (want str)) -> Row (make-row label got want))
+
+  ;; Decisions separated by spaces.
+  (def flags ((xs (list bool))) -> str
+    (if (null (cdr xs)) (str (car xs)) (cat (str (car xs)) " " (flags (cdr xs)))))
+
+  ;; Decimal numbers separated by spaces.
+  (def ints ((xs (list i64))) -> str
+    (if (null (cdr xs)) (str (car xs)) (cat (str (car xs)) " " (ints (cdr xs)))))
+
+  ;; Bytes in hex, and back.
+  (def hex ((bytes str)) -> str (s/bytes-to-hex bytes))
+  (def raw ((text str)) -> str
+    (or (s/hex-to-bytes text) (error (cat "fixture hex is damaged: " text))))
+
+  ;; Length, first five and last three bytes of a long value.
+  (def brief ((bytes str)) -> str
+    (let ((n (len bytes))) (cat (str n) ":" (hex (sub bytes 0 5)) ".." (hex (sub bytes (fx- n 3) n)))))
+
+  ;; Appends bytes i..n of `pattern`.
+  (def- fill! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (fill! (strbuf-push-byte! sb (mod (fx+ (fx* i 7) 33) 251)) (fx+ i 1) n)))
+
+  ;; n bytes (7i + 33) mod 251.
+  (def pattern ((n i64)) -> str (strbuf-to-str (fill! (strbuf-new n) 0 n)))
+
+  ;; Appends letters i..n of "abc...w" repeated.
+  (def- letters! ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb (letters! (strbuf-push-byte! sb (fx+ 97 (mod i 23))) (fx+ i 1) n)))
+
+  ;; n letters from "a" to "w", repeated.
+  (def ascii ((n i64)) -> str (strbuf-to-str (letters! (strbuf-new n) 0 n)))
+
+  ;; A buffer that already holds two bytes.
+  (def started () -> !strbuf (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 16) 165) 90))
+
+  ;; Print every row; returns the number of wrong ones.
+  (def- show ((rows (list Row)) (wrong i64)) -> i64 (!io !exec)
+    (if (null rows) wrong
+      (let* ((r (car rows)) (ok (equal (row-got r) (row-want r))))
+        (write-stdout (cat (row-label r) " = " (row-got r) "\n"))
+        (if ok nil (print-err (cat "wrong " (row-label r) ": got " (row-got r) ", expected " (row-want r))))
+        (show (cdr rows) (if ok wrong (fx+ wrong 1))))))
+
+  ;; Exit code of a fixture: 0 when all n rows are there and right. Only then does the output end with the line `complete`,
+  ;; which the harness requires.
+  (def finish ((n i64) (rows (list Row))) -> i64 (!io !exec)
+    (let ((wrong (show rows 0)))
+      (write-stdout (cat "rows " (str (len rows)) "\n"))
+      (if (and (fx= wrong 0) (fx= (len rows) n)) (progn (write-stdout "complete\n") 0) 1))))
