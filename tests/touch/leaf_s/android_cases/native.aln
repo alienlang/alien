@@ -671,8 +671,11 @@
     "  if (op == 3 && !mforce && mc.has && !memcmp(mp.g, mc.g, 64)) { mp.has = 0; return 0; }"
     "  if (op == 3 && mng >= LIM) return -2;"
     "  if (op == 3) { mforce = 0; mc = mp; mc.gen = mng++; mp.has = 0; return 0; }"
-    "  if (!m_valid(g, g[8])) return -1;"
-    "  return (mc.has && (g[8] < mc.gen || (g[8] == mc.gen && memcmp(g, mc.g, 64)))) ? -15 : 0;\n}"
+    "  int64_t bad = !m_valid(g, g[8]) ? -1"
+    "                : (mc.has && (g[8] < mc.gen || (g[8] == mc.gen && memcmp(g, mc.g, 64)))) ? -15 : 0;"
+    "  if (op == 4 || bad) return op == 4 ? bad : -1;"
+    "  memcpy(mc.g, g, 64); mc.gen = g[8]; mc.has = 1; mp.has = 0; mforce = v != 0;"
+    "  if (mng <= g[8]) mng = g[8] + 1;\n  return 0;\n}"
     "static int m_same(const int64_t *st) {"
     "  if (st[9] != mc.has || st[19] != mp.has || st[20] != mng || st[21] != mforce) return 0;"
     "  if (mc.has && (memcmp(st, mc.g, 64) || st[8] != mc.gen)) return 0;"
@@ -680,13 +683,13 @@
     "static void m_reset(int64_t *st) { memset(st, 0, 176); st[20] = 1; mng = 1; mforce = 0; mc.has = mp.has = 0; }"
     "/* Random tracker ops (invalid envs, rollover edges, a aliasing st) match the Java model word for word. */"
     "static int fuzz_ins(void) {\n  int64_t st[22], a[9];\n  m_reset(st);\n  for (int it = 0; it < 400000; ++it) {"
-    "    int op = (int)(nx() % 5);"
+    "    int op = (int)(nx() % 6);"
     "    int64_t v = (nx() % 4 == 0) ? LIM - 1 + (int64_t)(nx() % 3) : (int64_t)(nx() % 8) - 1, *src = a, r, b4[22];"
     "    a[0] = (nx() % 8) ? 16 + (int64_t)(nx() % 3) : (int64_t)(nx() % 200);\n    for (int k = 1; k < 8; ++k) {"
     "      uint64_t z = nx() % 16;\n      a[k] = z == 0 ? -1 : z == 1 ? 536870912 : (int64_t)(nx() % 4);\n    }"
     "    a[8] = (int64_t)(nx() % 6);\n    if (it % 50000 == 0) m_reset(st);"
     "    if (nx() % 2000 == 0) st[20] = mng = LIM - 2 + (int64_t)(nx() % 3);"
-    "    if (op == 4 && mc.has && (nx() & 1)) { memcpy(a, st, 64); a[8] = st[8] + (int64_t)(nx() % 3) - 1; }"
+    "    if (op >= 4 && mc.has && (nx() & 1)) { memcpy(a, st, 64); a[8] = st[8] + (int64_t)(nx() % 3) - 1; }"
     "    if (op == 0 && nx() % 8 == 0) { src = st + ((nx() & 1) ? 0 : 10); memcpy(a, src, 64); }"
     "    memcpy(b4, st, sizeof(b4));"
     "    r = am_and_s_ins((const uint8_t *)src, (op == 0) ? 64 : 72, (uint8_t *)st, 176, op, v);"
@@ -767,6 +770,19 @@
     "  g[1] = 536870912;"
     (:chk-fn "INS" "" ""
       (228 (g 64 st 0 0 -1) (g 63 st 0 0 -1) (g 64 st 9 0 -1)))
+    "  int64_t p5[9] = {32, 6000, 12000, 100, 100, 0, 0, 2400, 5}, s5[22] = {0}, b5[22];\n  s5[20] = 1;"
+    ;; Publish: the committed env is the one that ran, not the pending one. The latch follows the operand.
+    (:chk-fn "INS" "" ""
+      (261 (p5 72 s5 5 1 0) (:raw "!memcmp(s5, p5, 72)") (:raw "s5[9] == 1") (:raw "s5[20] == 6") (:raw "s5[21] == 1"))
+      (262 (g 64 s5 0 0 -1) ("NULL" 0 s5 1 0 7) ("NULL" 0 s5 2 9 0)))
+    "  e[0] = 48; CHK(INS(e, 64, s5, 0, 0) == 0 && s5[19] == 1 && s5[10] == 48 && s5[18] == 9, 262);"
+    "  p5[7] = 0; p5[8] = 6;"
+    (:chk-fn "INS" "" ""
+      (263 (p5 72 s5 5 0 0) (:raw "!memcmp(s5, p5, 72)") (:raw "s5[19] == 0") (:raw "s5[20] == 9") (:raw "s5[21] == 0")))
+    "  memcpy(b5, s5, sizeof(b5));"
+    (:chk-fn "INS" "" "" (264 (p5 72 s5 5 0 0) (p5 71 s5 5 1 -1) ("NULL" 0 s5 5 1 -1)))
+    "  p5[7] = 1; CHK(INS(p5, 72, s5, 5, 1) == -1, 264); p5[8] = 5; CHK(INS(p5, 72, s5, 5, 1) == -1, 264);"
+    "  p5[8] = LIM; CHK(INS(p5, 72, s5, 5, 1) == -1 && !memcmp(b5, s5, sizeof(b5)), 264);"
     "  int64_t rr[9] = {32, 6000, 12000, 400, 300, 100, 200, 3000, 1}, ng[9] = {16, -50, -20, 10, 10, 10, 10, 10, 1};"
     "  CHK(C(13, rr, 72, NULL, 0, NULL, 0, 0, 0, 0, 0) == 1, 229);"
     "  CHK(C(13, ng, 72, NULL, 0, NULL, 0, 0, 0, 0, 0) == 0, 229);"
@@ -843,9 +859,9 @@
     "  if (mode < 2 && img && kind != 7) return (1LL << 40) | 1;"
     "  if (mode == 0 && p == 20 && kind != 8 && kind != 9) return (1LL << 40) | 2;"
     "  return (1LL << 32) | (uint32_t)(mode == 0 ? val : (mode == 2 && p == 11) ? 1 : 0);\n}"
-    "static int64_t ref_vp(int64_t ep, int64_t cs, int64_t s, int64_t g, int64_t cg, int64_t bump) {"
-    "  int sc = ep > 0 && cs != s;\n  int64_t gen = (bump == 1 && sc && g <= cg) ? g + 1 : g;"
-    "  if (gen < 0 || gen >= LIM) return -1;\n  return gen * 2 + (ep > 0 && (sc || g != cg));\n}"
+    "static int64_t ref_vp(int64_t ep, int64_t cs, int64_t s, int64_t g, int64_t cg, int64_t mode) {"
+    "  int sc = ep > 0 && cs != s;\n  int64_t gen = (mode == 1 && sc && g <= cg) ? g + 1 : g;"
+    "  if (gen < 0 || gen >= LIM) return -1;\n  return gen * 2 + (ep > 0 && (sc || (mode != 0 && g != cg)));\n}"
     "static int64_t ref_rcpt(int64_t c, int64_t t, int64_t s, int64_t rl) {"
     "  if (c < 0 || c > 1024 || t < 0 || t > 1024 || s < 0 || s > 1024) return 1;"
     "  return (c + t + s > 1024 || (rl >= 0 && 2 * c + 2 * t + 3 * s > rl)) ? 2 : 0;\n}"
@@ -887,6 +903,8 @@
     (:chk-fn "VP" "" ""
       (312 (1 16 32 5 5 1 13) (1 16 32 5 5 0 11) (0 16 32 5 4 1 10))
       (312 (1 16 16 6 5 1 13) (1 16 16 5 5 1 10))
+      ;; Insets alone preserve views. Font invalidation or a scale change resets them.
+      (317 (1 16 16 6 5 0 12) (1 16 16 6 5 2 13) (1 16 32 6 5 0 13))
       (313 (1 16 32 "LIM - 1" "LIM" 1 -1) (1 16 16 "LIM" "LIM" 1 -1)))
     "  for (int it = 0; it < 200000; ++it) {"
     "    int64_t ep = (int64_t)(nx() % 3) - 1, cs = 16 + (int64_t)(nx() % 3), s = 16 + (int64_t)(nx() % 3);"

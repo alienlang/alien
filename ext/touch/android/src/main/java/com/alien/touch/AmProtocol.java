@@ -323,12 +323,6 @@ public final class AmProtocol {
         return AM_AMEV_HDR_SIZE;
     }
 
-    public static byte[] encodeEmptyAmev(long viewEpoch, long lastFrameSeq, int flags) {
-        byte[] buf = new byte[AM_AMEV_HDR_SIZE];
-        encodeEmptyAmevInto(buf, viewEpoch, lastFrameSeq, flags);
-        return buf;
-    }
-
     public static int encodeSingleEventInto(byte[] dst,
                                             long viewEpoch, long lastFrameSeq, int flags,
                                             int kind, long targetNodeId, long handlerId,

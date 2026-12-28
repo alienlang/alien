@@ -1,0 +1,18 @@
+;;; tests/touch/fixtures/insets_trap.aln -- A label under an app that mounts on its first turn for the window insets and
+;;; traps on every later one, so the keyboard gate can check that a faulted generation stays faulted. Compiled to AMBC by
+;;; run_touch_tests.aln.
+(struct State (turns i64))
+
+;; No insets turn has run yet.
+(def init () -> State (make-State 0))
+
+;; Event kind 13 is the insets of a viewport turn. The first one counts, and a later one divides by zero.
+(def update ((s State) (ev Event))
+  (cons (if (= (ev-kind ev) 13)
+          (make-State (if (= (State-turns s) 0) 1 (/ 100 (- (State-turns s) (State-turns s)))))
+          s)
+        nil))
+
+;; One measured label.
+(def view ((s State))
+  (v-vstack 1 (default-style) (vec (v-text 2 (default-style) "a label that is measured"))))

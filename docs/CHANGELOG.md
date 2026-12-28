@@ -128,6 +128,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   other stream. Foreign linker names stay refused outside search-path tab lines. Paths containing
   foreign linker names such as `mold` or `LLD` at exit 0 remain refused as on `main`, which is
   pre-existing behavior outside issue #57.
+- **The on-screen keyboard stays open on Android:** In apps that handle window insets, tapping a text field opened the
+  keyboard and closed it again about 30 ms later, so nobody could type without a hardware keyboard. The host rebuilt
+  every view when the keyboard changed the insets, and that destroyed the focused field. Now only a new display scale or
+  font size rebuilds. Turning the device also keeps the field and its text. iOS was not affected. Rebuild the app, with
+  no change to its code.
 - **RecSys E2E step from a prepared command list:** An Alien-S leaf now lists the driver commands of a step once, and C only
   submits them for every device: 0.63x to 0.88x of the CPU time to submit the commands, 0.77x to 0.98x for a whole FP8 step,
   on a driver that does nothing. Checkpoint

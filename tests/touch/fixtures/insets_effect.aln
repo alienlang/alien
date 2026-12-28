@@ -1,0 +1,15 @@
+;;; tests/touch/fixtures/insets_effect.aln -- A label under an app that answers every change of the window insets with an
+;;; effect, so the turn of a viewport delivers one. Compiled to AMBC by run_touch_tests.aln for the keyboard gate.
+(caps haptic)
+(struct State (turns i64))
+
+(def init () -> State (make-State 0))
+
+;; Event kind 13 is the insets of a viewport turn.
+(def update ((s State) (ev Event))
+  (if (= (ev-kind ev) 13)
+    (cons s (list (make-effect 3 "tick")))
+    (cons s nil)))
+
+(def view ((s State))
+  (v-vstack 1 (default-style) (vec (v-text 2 (default-style) "a label that is measured"))))

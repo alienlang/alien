@@ -268,14 +268,18 @@
       (return (bit-or (shl 1 32) (bit-and v 0xffffffff))))))
 
 ;; Viewport turn plan (AlienTouchHost.sendViewport / sendViewportAndInsets): with a committed view (epoch > 0) a scale
-;; change (cscale != scale) or a new measure-env gen (gen != cgen) requests a reset (bit 0); bump 1 also moves a stale
-;; gen (<= cgen) past cgen on a scale change. Returns gen' << 1 | reset, or -1 when gen' is outside [0, 0xFFFFFF00).
-(def am_and_s_vp ((epoch i64) (cscale i64) (scale i64) (gen i64) (cgen i64) (bump i64)) -> i64
+;; change (cscale != scale) or an invalidated text measurement requests a reset (bit 0), because mounted views then hold
+;; stale pixels or text sizes. mode says what a new measure-env gen (gen != cgen) means: 1 = gen is the host's, which only
+;; an invalidation advances (a scale change also adds one to gen when gen <= cgen); 0 = gen is the insets tracker's,
+;; which every new geometry advances, so it is no reason to reset: the reset would destroy the focused text field while
+;; its keyboard opens; 2 = the tracker's, after an invalidation. Returns gen' << 1 | reset, or -1 when gen' is outside
+;; [0, 0xFFFFFF00).
+(def am_and_s_vp ((epoch i64) (cscale i64) (scale i64) (gen i64) (cgen i64) (mode i64)) -> i64
   (let* ((live i64 (if (> epoch 0) 1 0))
          (sc i64 (if (and (= live 1) (!= cscale scale)) 1 0))
-         (g i64 (if (and (= bump 1) (= sc 1) (<= gen cgen)) (+ gen 1) gen)))
+         (g i64 (if (and (= mode 1) (= sc 1) (<= gen cgen)) (+ gen 1) gen)))
     (if (or (< g 0) (>= g 4294967040)) (return -1))
-    (return (bit-or (shl g 1) (if (and (= live 1) (or (= sc 1) (!= gen cgen))) 1 0)))))
+    (return (bit-or (shl g 1) (if (and (= live 1) (or (= sc 1) (and (!= mode 0) (!= gen cgen)))) 1 0)))))
 
 ;; StepResponse receipt-count gate: consumed c, text-rev tr and scroll-ack sa counts (each in [0, 1,024], sum <= 1,024)
 ;; must fit an int[] receipt buffer of rlen words (2c + 2tr + 3sa; rlen < 0 = no buffer). Returns 0, or 1 bad count,
@@ -1709,8 +1713,18 @@
     (if (or (< g cg) (and (= g cg) (= (call-leaf am_and_s_geom_eq a 0 st 0) 0))) (return -15))
     (return 0)))
 
+;; Publish the immutable env sent to core. Callbacks can restamp the pending tuple and raise a new invalidation.
+(def am_and_s_ins_publish ((a (slice u8)) (st (slice u8 mut)) (keep i64)) -> i64
+  (if (!= (call-leaf am_and_s_ins_check a st) 0) (return -1))
+  (let ((gen i64 (load-u64 a 64)) (next i64 (load-u64 st 160)) (k i64 0))
+    (while (< k 72) (put-u64! st k (load-u64 a k)) (set! k (+ k 8)))
+    (put-u64! st 72 1) (put-u64! st 152 0)
+    (put-u64! st 160 (if (> next gen) next (+ gen 1)))
+    (put-u64! st 168 (if (= keep 0) 0 1))
+    (return 0)))
+
 ;; Insets tracker dispatcher (op codes in AlienInsetsTracker.INS_*): 0 SET_PENDING (a = 8 geometry words), 1 BUMP,
-;; 2 SYNC_MIN (v = min gen), 3 COMMIT, 4 CHECK (a = 9-word staged env); -1 on bad operands.
+;; 2 SYNC_MIN (v = min gen), 3 COMMIT, 4 CHECK (a = 9-word staged env), 5 PUBLISH (a = staged env, v = keep invalidation).
 (def am_and_s_ins ((a (slice u8)) (st (slice u8 mut)) (op i64) (v i64)) -> i64
   (if (or (= (call-leaf am_and_s_ok a) 0) (= (call-leaf am_and_s_ins_ok st) 0)) (return -1))
   (if (= op 0) (return (call-leaf am_and_s_ins_set a st)))
@@ -1718,6 +1732,7 @@
   (if (= op 2) (return (call-leaf am_and_s_ins_sync st v)))
   (if (= op 3) (return (call-leaf am_and_s_ins_commit st)))
   (if (= op 4) (return (call-leaf am_and_s_ins_check a st)))
+  (if (= op 5) (return (call-leaf am_and_s_ins_publish a st v)))
   (return -1))
 
 ;; Deep-link FIFO ledger (AlienDeepLinkQueue): 75 LE i64 words. Word 0 count (<= 16), 1 committed code epoch (-1

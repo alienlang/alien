@@ -6,6 +6,7 @@
 (import sh :as sh)
 (import str :as s)
 (import android_back_gate :as bk)
+(import android_ime_gate :as ig)
 (import touch_native_support)
 
 ;; All pure lib/touch modules are capability-free and are compiled
@@ -71,6 +72,8 @@
                  (+ (run "emit r72_mcache_thrash.ambc" (list eb "tests/touch/fixtures/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc")))
                     (+ (run "emit measure_resume.ambc" (list eb "tests/touch/fixtures/measure_resume.aln" (cat dir "/measure_resume.ambc")))
                     (+ (run "emit back_stack.ambc" (list eb "tests/touch/fixtures/back_stack.aln" (cat dir "/back_stack.ambc")))
+                       (run "emit insets_effect.ambc" (list eb "tests/touch/fixtures/insets_effect.aln" (cat dir "/insets_effect.ambc")))
+                       (run "emit insets_trap.ambc" (list eb "tests/touch/fixtures/insets_trap.aln" (cat dir "/insets_trap.ambc")))
                     (run "emit ui_v1_native_fixture.ambc"
                       (list eb "tests/touch/fixtures/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc")))))))))))))
 
@@ -418,8 +421,13 @@
          (f17 (if (and (= f1 0) (= f4 0))
                 (run-or-skip "Android host after R8 -Xcheck:jni"
                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/android/rules_test.aln" "--jni" dev-dir classes)
-                  "[SKIP] rules_test JVM run:") 1)))
-    (+ f17 (+ f16 (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15)))))))))))))))))))
+                  "[SKIP] rules_test JVM run:") 1))
+         (f18 (if (= (+ f1 f2) 0)
+                (ig/run-ime (cat dir "/ime") javac java
+                  (list (cat assets "/r15_textfield.ambc") (cat assets "/measure_resume.ambc") (cat assets "/insets_effect.ambc")
+                        (cat assets "/insets_trap.ambc"))
+                  (list dev-dir rel-dir)) 1)))
+    (+ f18 (+ f17 (+ f16 (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))))))
 
 ;; Compile and run AndroidWave3ImageLoader multi-threaded MED-1/MED-2 regression suite in an isolated scratch dir.
 (def- android-wave3-loader-gate ((dir str) (javac str) (java str) (dev-dir str)) -> i64 (!io !exec !fs !fs-ro)
@@ -616,7 +624,10 @@
       "tests/touch/unit/test_desktop_host.aln"
       "tests/touch/fixtures/ui_v1_native_fixture.aln"
       "tests/touch/fixtures/back_stack.aln"
+      "tests/touch/fixtures/insets_effect.aln"
+      "tests/touch/fixtures/insets_trap.aln"
       "tests/touch/android_back_gate.aln"
+      "tests/touch/android_ime_gate.aln"
       "lib/touch/am_core_leaf_s.aln"
       "lib/touch/am_core_aot_leaf_s.aln"
       "lib/touch/am_core_reload_leaf_s.aln"
