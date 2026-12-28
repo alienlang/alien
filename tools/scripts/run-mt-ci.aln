@@ -134,6 +134,7 @@
     "win64_formats_parsers_parity_test.aln"
     "win64_checked_media_net_parity_test.aln"
     "win64_crypto_mac_kdf_parity_test.aln"
+    "win64_lang_web_mods_parity_test.aln"
     "android_ndk_test.aln"
     "e2e_mt_harden_r15_test.aln"
     "wasm32_serial_par_r6_test.aln"

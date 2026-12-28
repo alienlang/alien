@@ -1,0 +1,207 @@
+;;; Sorted-key trie shapes, walks and limits for win64_lang_web_mods_parity_test.aln.
+;;; Node counts are one root plus each key past its shared prefix with the
+;;; previous key, including an 8-byte shared prefix. Each refusal breaks one
+;;; rule with the rest valid. Walks pin hit, miss, suffix, empty-key terminal
+;;; ends, forged inputs, negative offsets and the OOB sentinels.
+
+(import result :as res)
+(import text.automata_trie :as tr)
+(import text.automata_limits :as lim)
+(import lw_show :as w)
+
+;; Limits that must build.
+(def- lim-ok ((text i64) (lanes i64) (results i64) (bytes i64)) -> lim/AutomataLimits
+  (w/must (lim/automata-limits text lanes results bytes)))
+
+;; Default limits.
+(def- def-lim () -> lim/AutomataLimits (lim/default-automata-limits))
+
+;; Shape length and depth beside those counts.
+(def- shapec ((xs (vec (pair str i64)))) -> (list any)
+  (let ((t (w/must (tr/build xs (def-lim)))))
+    (list (tr/preflight-count xs (def-lim)) (tr/node-count t) (len (tr/trie-shape t)) (tr/trie-max-depth t))))
+
+;; Walk of one key from the root, with its terminal index.
+(def- walk1 ((t tr/Trie) (k str)) -> (list i64)
+  (let ((n (tr/walk t 0 k 0))) (list n (tr/terminal t n) (tr/lower t n))))
+
+;; Empty set: one root, no children, empty walks.
+(def- empty () -> str
+  (let ((t (w/must (tr/build (vec) (def-lim)))))
+    (w/check "trie empty"
+      (list (shapec (vec)) (list (tr/first-child t 0) (tr/end-child t 0) (tr/parent t 0) (tr/label t 0)
+                                 (tr/lower t 0) (tr/upper t 0) (tr/terminal t 0))
+            (list (tr/walk t 0 "" 0) (tr/walk t 0 "a" 0))
+            (list (tr/child t 0 97) (tr/child t 0 0)))
+      (list (list (res/Ok 1) 1 5 0) (list 1 1 0 0 0 0 -1) (list 0 -1) (list 0 0)))))
+
+;; One key, prefix keys, branching keys, 8-byte prefix, empty key and byte edges.
+(def- shapes () -> str
+  (let* ((a (w/must (tr/build (vec (cons "a" 1)) (def-lim))))
+         (abc (w/must (tr/build (vec (cons "a" 1) (cons "b" 2) (cons "c" 3)) (def-lim))))
+         (br (w/must (tr/build (vec (cons "ab" 1) (cons "ac" 2) (cons "b" 3)) (def-lim))))
+         (pf (w/must (tr/build (vec (cons "a" 1) (cons "ab" 2)) (def-lim))))
+         (long (w/must (tr/build (vec (cons "abcdefgh1" 1) (cons "abcdefgh2" 2)) (def-lim))))
+         (empty-key (w/must (tr/build (vec (cons "" 1) (cons "a" 2)) (def-lim))))
+         (nul (w/must (tr/build (vec (cons (w/raw (list 0)) 1) (cons (w/raw (list 255)) 2)) (def-lim)))))
+    (w/check "trie shapes"
+      (list (shapec (vec (cons "a" 1))) (shapec (vec (cons "a" 1) (cons "b" 2) (cons "c" 3)))
+            (shapec (vec (cons "ab" 1) (cons "ac" 2) (cons "b" 3)))
+            (shapec (vec (cons "a" 1) (cons "ab" 2)))
+            (shapec (vec (cons "abc" 1) (cons "abce" 2) (cons "abd" 3)))
+            (shapec (vec (cons "" 1) (cons "a" 2)))
+            (shapec (vec (cons (w/raw (list 0)) 1) (cons (w/raw (list 255)) 2)))
+            (shapec (vec (cons "abcdefgh1" 1) (cons "abcdefgh2" 2)))
+            (list (walk1 a "a") (walk1 a "") (walk1 a "b"))
+            (list (walk1 abc "b") (walk1 abc "c") (walk1 abc "d"))
+            (list (walk1 br "ab") (walk1 br "ac") (walk1 br "b") (walk1 br "aa"))
+            (list (walk1 pf "a") (walk1 pf "ab") (walk1 pf "aba"))
+            (list (walk1 long "abcdefgh1") (walk1 long "abcdefgh2") (walk1 long "abcdefgh3") (walk1 long "abcdefg"))
+            (list (walk1 empty-key "") (walk1 empty-key "a") (walk1 a ""))
+            (list (walk1 nul (w/raw (list 0))) (walk1 nul (w/raw (list 255))) (walk1 nul "a")))
+      (list (list (res/Ok 2) 2 10 1) (list (res/Ok 4) 4 20 1) (list (res/Ok 5) 5 25 2)
+            (list (res/Ok 3) 3 15 2) (list (res/Ok 6) 6 30 4) (list (res/Ok 2) 2 10 1)
+            (list (res/Ok 3) 3 15 1) (list (res/Ok 11) 11 55 9)
+            (list (list 1 0 0) (list 0 -1 0) (list -1 -1 0))
+            (list (list 2 1 1) (list 3 2 2) (list -1 -1 0))
+            (list (list 3 0 0) (list 4 1 1) (list 2 2 2) (list -1 -1 0))
+            (list (list 1 0 0) (list 2 1 1) (list -1 -1 0))
+            (list (list 9 0 0) (list 10 1 1) (list -1 -1 0) (list 7 -1 0))
+            (list (list 0 0 0) (list 1 1 1) (list 0 -1 0))
+            (list (list 1 0 0) (list 2 1 1) (list -1 -1 0))))))
+
+;; Parents, labels and child spans in BFS order, on a chain and on a branch.
+(def- layout () -> str
+  (let* ((chain (w/must (tr/build (vec (cons "ab" 1)) (def-lim))))
+         (br (w/must (tr/build (vec (cons "ab" 1) (cons "ac" 2) (cons "b" 3)) (def-lim)))))
+    (w/check "trie layout"
+      (list (list (tr/parent chain 0) (tr/label chain 0) (tr/parent chain 1) (tr/label chain 1)
+                  (tr/parent chain 2) (tr/label chain 2) (tr/first-child chain 0) (tr/end-child chain 0)
+                  (tr/first-child chain 1) (tr/end-child chain 1) (tr/first-child chain 2) (tr/end-child chain 2))
+            (list (tr/parent br 1) (tr/label br 1) (tr/parent br 2) (tr/label br 2)
+                  (tr/parent br 3) (tr/label br 3) (tr/parent br 4) (tr/label br 4)
+                  (tr/first-child br 0) (tr/end-child br 0) (tr/first-child br 1) (tr/end-child br 1)
+                  (tr/first-child br 2) (tr/end-child br 2) (tr/first-child br 4) (tr/end-child br 4)
+                  (tr/child br 0 97) (tr/child br 0 98) (tr/child br 0 99) (tr/child br 1 98) (tr/child br 1 99))
+            (list (tr/lower chain 0) (tr/upper chain 0) (tr/lower chain 1) (tr/upper chain 1)
+                  (tr/lower chain 2) (tr/upper chain 2) (tr/terminal chain 1) (tr/terminal chain 2)
+                  (tr/lower br 1) (tr/upper br 1) (tr/terminal br 2) (tr/terminal br 3) (tr/terminal br 4))
+            (let ((t2 (w/must (tr/build (vec (cons "ba" 1) (cons "bb" 2) (cons "ca" 3) (cons "cb" 4)) (def-lim)))))
+              (list (tr/lower t2 1) (tr/lower t2 2) (tr/upper t2 2) (tr/terminal t2 2))))
+      (list (list 0 0 0 97 1 98 1 2 2 3 3 3)
+            (list 0 97 0 98 1 98 1 99 1 3 3 5 5 5 5 5 1 2 0 3 4)
+            (list 0 1 0 1 0 1 -1 0 0 2 2 0 1)
+            (list 0 2 4 -1)))))
+
+;; Walks from a nonzero node, suffixes, negatives, forged starts and offsets.
+(def- walks () -> str
+  (let ((t (w/must (tr/build (vec (cons "ab" 1) (cons "ac" 2) (cons "b" 3)) (def-lim))))
+        (long (w/must (tr/build (vec (cons "abcdefgh1" 1) (cons "abcdefgh2" 2)) (def-lim)))))
+    (w/check "trie walks"
+      (list (list (tr/walk t 1 "bc" 1) (tr/walk t 1 "c" 1) (tr/walk t 1 "b" 0)
+                  (tr/walk t 1 "ac" 0) (tr/walk t 4 "" 0) (tr/walk t 1 "" 1))
+            (list (tr/walk t 1 "b" -1) (tr/walk t 1 "b" 2) (tr/walk t -1 "" 0)
+                  (tr/walk t 99 "" 0) (tr/walk t 0 "" 1) (tr/child t -1 97) (tr/child t 99 97))
+            (list (tr/first-child t -1) (tr/end-child t 99) (tr/parent t -1) (tr/label t 99)
+                  (tr/lower t 99) (tr/upper t -1) (tr/terminal t 99) (tr/terminal t -1)
+                  (tr/node-count t))
+            (list (tr/walk long 0 "abcdefgh1" -1) (tr/walk long 0 "abcdefgh1" 5)
+                  (tr/walk long 0 "" 0) (tr/walk long 2 "cdefgh1" 0)
+                  (tr/child long -1 97) (tr/child long 99 97))
+            (list (tr/first-child t 5) (tr/end-child t 5) (tr/parent t 5) (tr/label t 5)
+                  (tr/lower t 5) (tr/upper t 5) (tr/terminal t 5) (tr/child t 5 97)
+                  (tr/walk t 5 "" 0) (tr/walk t 5 "a" 0)))
+      (list (list 4 1 3 -1 4 -1) (list -1 -1 -1 -1 -1 0 0) (list 0 0 0 0 0 0 -1 -1 5)
+            (list -1 -1 0 9 0 0) (list 0 0 0 0 0 0 -1 0 -1 -1)))))
+
+;; Unsorted, duplicate and prefix-shadowed keys, each alone.
+(def- ordering () -> str
+  (w/check "trie ordering"
+    (list (w/err (tr/preflight-count (vec (cons "b" 1) (cons "a" 2)) (def-lim)))
+          (w/err (tr/preflight-count (vec (cons "a" 1) (cons "a" 2)) (def-lim)))
+          (w/err (tr/preflight-count (vec (cons "ab" 1) (cons "a" 2)) (def-lim)))
+          (w/err (tr/build (vec (cons "b" 1) (cons "a" 2)) (def-lim)))
+          (w/err (tr/build (vec (cons "a" 1) (cons "a" 2)) (def-lim)))
+          (tr/preflight-count (vec (cons "a" 1) (cons "ab" 2)) (def-lim))
+          (tr/preflight-count (vec (cons "" 1) (cons "a" 2)) (def-lim)))
+    (list "trie: keys not strictly ascending" "trie: keys not strictly ascending"
+          "trie: keys not strictly ascending" "trie: keys not strictly ascending"
+          "trie: keys not strictly ascending" (res/Ok 3) (res/Ok 2))))
+
+;; Byte and lane caps at their exact edges and one past them.
+(def- caps () -> str
+  (w/check "trie caps"
+    (list (tr/preflight-count (vec (cons "abc" 1)) (lim-ok 3 500 0 10))
+          (w/err (tr/preflight-count (vec (cons "abcd" 1)) (lim-ok 3 500 0 10)))
+          (w/err (tr/preflight-count (vec (cons "ab" 1) (cons "cd" 2)) (lim-ok 4 500 0 3)))
+          (tr/preflight-count (vec (cons "ab" 1) (cons "cd" 2)) (lim-ok 4 500 0 4))
+          (tr/preflight-count (vec (cons "a" 1)) (lim-ok 10 257 0 10))
+          (tr/preflight-count (vec (cons (w/rep "a" 99) 1)) (lim-ok 200 500 0 200))
+          (w/err (tr/preflight-count (vec (cons (w/rep "a" 100) 1)) (lim-ok 200 500 0 200)))
+          (tr/preflight-count (vec (cons (w/rep "a" 98) 1)) (lim-ok 200 500 0 200)))
+    (list (res/Ok 4) "trie: key byte limit" "trie: key byte limit" (res/Ok 5)
+          (res/Ok 2) (res/Ok 100) "trie: node limit" (res/Ok 99))))
+
+;; Two-byte key at index i, in ascending order.
+(def- key-at ((i i64)) -> str (w/raw (list (fx/ i 256) (fxmod i 256))))
+
+;; Vec of the first n two-byte keys, in ascending order.
+(def- keys-loop ((i i64) (n i64) (acc (list (pair str i64)))) -> (vec (pair str i64))
+  (if (fx>= i n) (apply vec (reverse acc))
+    (keys-loop (fx+ i 1) n (cons (cons (key-at i) i) acc))))
+
+;; Node limit, count limit and each invalid limit field on its own.
+(def- bad-limits () -> str
+  (let ((long (vec (cons (w/rep "a" 60) 1)))
+        (many (keys-loop 0 258 nil))
+        (exact (keys-loop 0 257 nil)))
+    (w/check "trie limit refusals"
+      (list (w/err (tr/preflight-count (vec (cons "a" 1) (cons "b" 2) (cons "c" 3)) (lim-ok 10 258 0 10)))
+            (w/err (lim/automata-limits -1 500 0 10)) (w/err (lim/automata-limits 33554432 500 0 10))
+            (w/err (lim/automata-limits 10 256 0 10)) (w/err (lim/automata-limits 10 33554433 0 10))
+            (w/err (lim/automata-limits 10 500 501 10)) (w/err (lim/automata-limits 10 500 0 67108865))
+            (w/err (lim/automata-limits 10 500 -1 10)) (w/err (lim/automata-limits 10 500 0 -1))
+            (list (lim/automatalimits-text (def-lim)) (lim/automatalimits-lanes (def-lim))
+                  (lim/automatalimits-results (def-lim)) (lim/automatalimits-bytes (def-lim)))
+            (lim/automata-limits-valid? (def-lim))
+            (w/err (tr/preflight-count long (lim-ok 100 257 0 100)))
+            (w/err (tr/preflight-count many (lim-ok 10 257 0 1000)))
+            (w/err (tr/preflight-count exact (lim-ok 10 257 0 1000)))
+            (list (lim/automatalimits-text (lim-ok 0 257 257 0)) (lim/automatalimits-lanes (lim-ok 0 257 257 0))
+                  (lim/automatalimits-bytes (lim-ok 10 500 0 67108864)) (lim/automatalimits-text (lim-ok 33554431 500 0 10))
+                  (lim/automatalimits-lanes (lim-ok 10 33554432 0 10)) (lim/automata-limits-valid? (lim-ok 33554431 33554432 33554432 67108864))))
+      (list "accepted" "automata: invalid limits" "automata: invalid limits" "automata: invalid limits"
+            "automata: invalid limits" "automata: invalid limits" "automata: invalid limits"
+            "automata: invalid limits" "automata: invalid limits"
+            (list 8388608 16777216 1048576 16777216) t "trie: node limit" "trie: key count limit" "trie: node limit"
+            (list 0 257 67108864 33554431 33554432 t)))))
+
+;; Byte order and common prefixes, including 8-byte prefix and negatives.
+(def- bytes () -> str
+  (w/check "trie byte order"
+    (list (lim/byte-compare "" "") (lim/byte-compare "" "a") (lim/byte-compare "a" "")
+          (lim/byte-compare "abc" "abd") (lim/byte-compare "abd" "abc") (lim/byte-compare "abc" "abc")
+          (lim/byte-compare (w/raw (list 0)) (w/raw (list 255))) (lim/byte-compare (w/raw (list 255)) (w/raw (list 0)))
+          (lim/byte-compare "abcdefgh1" "abcdefgh2") (lim/byte-compare "abcdefgh2" "abcdefgh1")
+          (lim/common-prefix "abc" 0 "abd" 0 3 0) (lim/common-prefix "abc" 1 "xbc" 1 2 0)
+          (lim/common-prefix "abc" 0 "abc" 0 0 0) (lim/common-prefix "a" 0 "ab" 0 1 0)
+          (lim/common-prefix "ab" 0 "a" 0 1 0) (lim/common-prefix "abcdefgh1" 0 "abcdefgh2" 0 9 0)
+          (lim/common-prefix "abcdefgh" 0 "abcdefgh1" 0 8 0) (lim/common-prefix "abx123456" 0 "aby123456" 0 9 0)
+          (lim/common-prefix "abcdefghi" 0 "abcdeXghi" 0 9 0) (lim/byte-compare "abx123456" "aby123456"))
+    (list 0 -1 1 -1 1 0 -255 255 -1 1 2 2 0 1 1 8 8 2 5 -1)))
+
+;; Read an offset vector as a list.
+(def- vec-list ((v i32-vec) (i i64)) -> (list i64)
+  (if (fx>= i (len v)) nil (cons (i32-vec-ref v i) (vec-list v (fx+ i 1)))))
+
+;; Offset sorting on empty, singleton, unsorted and duplicate inputs.
+(def- sorts () -> str
+  (w/check "trie offset sort"
+    (list (vec-list (lim/sort-offsets (i32-vec-make 0 0) 10) 0)
+          (vec-list (lim/sort-offsets (i32-vec-set (i32-vec-make 1 0) 0 7) 10) 0)
+          (vec-list (lim/sort-offsets (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 3) 1 1) 2 2) 10) 0)
+          (vec-list (lim/sort-offsets (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 2) 1 2) 2 2) 10) 0))
+    (list nil (list 7) (list 1 2 3) (list 2 2 2))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (empty) (shapes) (layout) (walks) (ordering) (caps) (bad-limits) (bytes) (sorts)) 9))
