@@ -1,0 +1,68 @@
+;;; JPEG APPn and PNG metadata builders against independently packed wire bytes.
+(import media_meta_build :as m)
+(import str :as s)
+(import w :as w)
+
+;; Project framed pieces in their emitted order with the relevant wire detail.
+(def- (project a) ((xs (list str)) (show (fn (str) a)) (acc (list a))) -> (list a)
+  (if (null xs) (reverse acc) (project (cdr xs) show (cons (show (car xs)) acc))))
+
+;; Retain each large APP segment's length, checksum, header and tail in order.
+(def- segments ((xs (list str))) -> str
+  (str (project xs w/summary nil)))
+
+;; Small PNG chunks include all length, type, payload and CRC bytes.
+(def- chunks ((xs (list str))) -> str
+  (string-join (project xs w/hex nil) ":"))
+
+;; The APP1 limit is independent of the other metadata and the APP2 split.
+(def- jpeg-checks () -> str
+  (let* ((icc (cat (s/repeat "abc#" 16379) "XYZboundary+9!"))
+         (exif (cat (s/repeat "E7" 32763) "Z"))
+         (xmp (cat (s/repeat "M3" 32751) "?X")))
+    (cat
+      (w/accept "build.jpeg.order-and-split" (m/jpeg-build-meta-segs icc "row=7" "xmp:19!")
+        segments (str (list
+          (list 15 16204706 "ffe1000d457869660000726f773d37" "0d457869660000726f773d37")
+          (list 40 1393502975 "ffe10026687474703a2f2f6e732e61646f62" "312e302f00786d703a313921")
+          (list 65537 1443410837 "ffe2ffff4943435f50524f46494c45000102" "23616263236162632358595a")
+          (list 29 1101753508 "ffe2001b4943435f50524f46494c45000202" "02626f756e646172792b3921"))))
+      (w/accept "build.jpeg.exif.exact" (m/jpeg-build-meta-segs nil exif nil)
+        segments (str (list (list 65537 2593028207 "ffe1ffff4578696600004537453745374537" "37453745374537453745375a"))))
+      (w/refuse "build.jpeg.exif.one-over" (m/jpeg-build-meta-segs nil (cat exif "!") nil)
+        segments "meta: JPEG EXIF exceeds APP1 65527-byte cap")
+      (w/accept "build.jpeg.xmp.exact" (m/jpeg-build-meta-segs nil nil xmp)
+        segments (str (list (list 65537 4077973611 "ffe1ffff687474703a2f2f6e732e61646f62" "4d334d334d334d334d333f58"))))
+      (w/refuse "build.jpeg.xmp.one-over" (m/jpeg-build-meta-segs nil nil (cat xmp "!"))
+        segments "meta: JPEG XMP exceeds APP1 65504-byte cap"))))
+
+;; The 133-byte profile is incompressible and uses a single stored zlib block.
+;; Its RGB signature lies at byte 16; both adjacent budgets are held fixed. Color types 6 and 2 are RGB,
+;; and each side of the profile/image color check is refused once.
+(def- png-checks () -> str
+  (let* ((icc (w/bytes "1760a9f23b84cd165fa8f13a83cc155e52474220cb145da6ef3881ca135ca5ee3780c9125ba4ed367fc8115aa3ec357ec71059a2eb347dc60f58a1ea337cc50e57a0e9327bc40d569fe8317ac30c559ee73079c20b549de62f78c10a539ce52e77c009529be42d76bf08519ae32c75be075099e22b74bd064f98e12a73bc054e97e02972bb"))
+         (gray (cat (sub icc 0 16) "GRAY" (sub icc 20 (len icc))))
+         (want (cat "0000009569434350494343000078010185007aff1760a9f23b84cd165fa8f13a83cc155e52474220cb145da6ef3881ca135ca5ee3780c9125ba4ed367fc8115aa3ec357ec71059a2eb347dc60f58a1ea337cc50e57a0e9327bc40d569fe8317ac30c559ee73079c20b549de62f78c10a539ce52e77c009529be42d76bf08519ae32c75be075099e22b74bd064f98e12a73bc054e97e02972bb713c3eb7ad6e3ab5" ":" "0000000565584966726f773d371abc2345" ":" "0000001d69545874584d4c3a636f6d2e61646f62652e786d700000000000786d703a3139212c266acb"))
+         (mem 524832)
+         (work 108096))
+    (cat
+      (w/accept "build.png.icc.exact" (m/png-build-meta-chunks icc "row=7" "xmp:19!" 6 mem work)
+        chunks want)
+      (w/accept "build.png.icc.rgb-type-2" (m/png-build-meta-chunks icc "row=7" "xmp:19!" 2 mem work)
+        chunks want)
+      (w/refuse "build.png.memory.one-over" (m/png-build-meta-chunks icc "row=7" "xmp:19!" 6 (fx- mem 1) work)
+        chunks "meta: working memory budget exceeded")
+      (w/refuse "build.png.work.one-over" (m/png-build-meta-chunks icc "row=7" "xmp:19!" 6 mem (fx- work 1))
+        chunks "meta: work budget exceeded")
+      (w/refuse "build.png.color-mismatch.rgb-in-gray" (m/png-build-meta-chunks icc "row=7" "xmp:19!" 4 mem work)
+        chunks "meta: ICC color space does not match grayscale PNG")
+      (w/refuse "build.png.color-mismatch.gray-in-rgb" (m/png-build-meta-chunks gray "row=7" "xmp:19!" 2 mem work)
+        chunks "meta: ICC color space does not match RGB PNG"))))
+
+;; Test both sides of the caller-provided join length with a binary piece.
+(def xa-cli-main () -> i64 !io
+  (let ((pieces (list (cat "tile" (bytes-byte 0)) "A9" "last!")))
+    (w/finish (cat
+      (w/accept "build.join.exact" (m/join-checked pieces 12) w/hex "74696c650041396c61737421")
+      (w/refuse "build.join.one-over" (m/join-checked pieces 11) w/hex "meta: output exceeds max-output-bytes")
+      (jpeg-checks) (png-checks)))))

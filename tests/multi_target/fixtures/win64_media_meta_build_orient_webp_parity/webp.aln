@@ -1,0 +1,98 @@
+;;; WebP metadata remuxing: inspect full RIFF bytes, not image decode results.
+(import media_meta_webp :as m)
+(import str :as s)
+(import w :as w)
+
+;; Wrap framed FourCC chunks; negative fixtures change only their named rule.
+(def- riff ((chunks str)) -> str
+  (cat "RIFF" (bytes-u32 (fx+ 4 (len chunks))) "WEBP" chunks))
+
+;; Exercise odd padding, endian-sensitive dimensions, both alpha values and canonical chunk order. Where the input has a VP8X,
+;; its canvas and alpha differ from those of the image, so taking them from the image shows.
+(def- values-and-budgets ((simple str)) -> str
+  (cat
+    (w/accept "webp.promote.exact" (m/webp-inject-meta simple "c17i!" "e29#" "m3!" 12 110)
+      w/hex "524946466600000057454250565038580a0000003c0000003d0100fc040049434350050000006331376921005650384c090000002f3d013f1172617721004a554e4b0300000061626300544553540400000078792151455849460400000065323923584d5020030000006d332100")
+    (w/accept "webp.promote.opaque" (m/webp-inject-meta (w/bytes "524946462e000000574542504a554e4b03000000616263005650384c090000002f3d013f017261772100544553540400000078792151") "c17i!" "e29#" "m3!" 12 110)
+      w/hex "524946466600000057454250565038580a0000002c0000003d0100fc040049434350050000006331376921005650384c090000002f3d013f0172617721004a554e4b0300000061626300544553540400000078792151455849460400000065323923584d5020030000006d332100")
+    (w/accept "webp.replace" (m/webp-inject-meta (w/bytes "524946466600000057454250565038580a0000002c000000a702001b650049434350040000006f6c64215650384c090000002f3d013f1172617721004a554e4b03000000616263004558494605000000657869662100584d502004000000786d6c54544553540400000078792151") "c17i!" nil "m3!" 12 110)
+      w/hex "524946465a00000057454250565038580a00000024000000a702001b650049434350050000006331376921005650384c090000002f3d013f1172617721004a554e4b0300000061626300544553540400000078792151584d5020030000006d332100")
+    (w/accept "webp.alph" (m/webp-inject-meta (w/bytes "524946464200000057454250565038580a00000010000000a702001b65004a554e4b0300000061626300414c504803000000017e3300565038200c0000003001009d012a5100c3016b37") "c17i!" "e29#" "m3!" 12 112)
+      w/hex "524946466800000057454250565038580a0000003c000000a702001b65004943435005000000633137692100414c504803000000017e3300565038200c0000003001009d012a5100c3016b374a554e4b0300000061626300455849460400000065323923584d5020030000006d332100")
+    (w/refuse "webp.memory.one-over" (m/webp-inject-meta simple "c17i!" "e29#" "m3!" 11 110)
+      w/hex "meta: working memory budget exceeded")
+    (w/refuse "webp.output.one-over" (m/webp-inject-meta simple "c17i!" "e29#" "m3!" 12 109)
+      w/hex "meta: output exceeds max-output-bytes")))
+
+;; Compactly expose the returned bytes across the 65,536-chunk boundary.
+(def- show-large ((data str)) -> str (str (w/summary data)))
+
+;; Reach the cap with one VP8X, ICCP, image, EXIF and XMP chunk each and 65,531 unknown ones, so that not counting any one
+;; of these kinds lets one more chunk through.
+(def- chunk-cap ((other-a str) (other-b str)) -> str
+  (let* ((known (w/bytes "565038580a0000003c000000a702001b650049434350040000006f6c64215650384c090000002f3d013f1172617721004558494605000000657869662100584d502004000000786d6c54"))
+         (body (cat known (s/repeat (cat other-a other-b) 32765) other-a)))
+    (cat
+      (w/accept "webp.chunk-count.exact" (m/webp-inject-meta (riff body) "c17i!" "e29#" "m3!" 12 800000)
+        show-large (str (list 786458 1081025840 "5249464612000c0057454250565038580a00" "584d5020030000006d332100")))
+      (w/refuse "webp.chunk-count.one-over"
+        (m/webp-inject-meta (riff (cat body other-b)) "c17i!" "e29#" "m3!" 12 800000)
+        show-large "meta: WebP chunk count exceeds 65536"))))
+
+;; Use ample budgets so that each negative isolates a single wire rule.
+(def- refuse-frame ((label str) (data str) (message str)) -> str
+  (w/refuse label (m/webp-inject-meta data "c17i!" "e29#" "m3!" 13 122) w/hex message))
+
+;; End the RIFF extent n bytes into `last` while the file goes on, so that a loose bound finds bytes there and gives a value
+;; or another message, not a crash.
+(def- cut ((image str) (last str) (n i64)) -> str
+  (cat (riff (cat image (sub last 0 n))) (sub last n (len last))))
+
+;; The last chunk's 8-byte header, and its 8 + 3 bytes with their pad byte, must end inside the RIFF extent: one byte short
+;; is refused and the exact extent passes.
+(def- chunk-bounds ((image str) (other str)) -> str
+  (let ((empty (cat (w/bytes "4a554e4b00000000") other)))
+    (cat
+      (refuse-frame "webp.chunk-header" (cut image empty 7) "meta: truncated WebP chunk header")
+      (w/accept "webp.chunk-header.exact" (m/webp-inject-meta (cut image empty 8) "c17i!" "e29#" "m3!" 13 122)
+        w/hex "524946465600000057454250565038580a0000003c0000003d0100fc040049434350050000006331376921005650384c090000002f3d013f1172617721004a554e4b00000000455849460400000065323923584d5020030000006d332100")
+      (refuse-frame "webp.chunk-payload" (cut image other 11) "meta: truncated WebP chunk payload")
+      (w/accept "webp.chunk-payload.exact" (m/webp-inject-meta (cut image other 12) "c17i!" "e29#" "m3!" 13 122)
+        w/hex "524946465a00000057454250565038580a0000003c0000003d0100fc040049434350050000006331376921005650384c090000002f3d013f1172617721004a554e4b0300000061626300455849460400000065323923584d5020030000006d332100"))))
+
+;; Isolate both ends of the RIFF size and VP8X placement/size. A VP8X of 8 bytes would take canvas bytes from the image chunk.
+(def- framing-refusals ((simple str) (image str) (vp8x str) (other str)) -> str
+  (cat
+    (refuse-frame "webp.riff-size" (cat "RIFF" (bytes-u32 (fx- (len simple) 7)) (sub simple 8 (len simple)))
+      "meta: invalid WebP RIFF size")
+    (refuse-frame "webp.riff-size.below-12" (cat "RIFF" (bytes-u32 3) (sub simple 8 (len simple)))
+      "meta: invalid WebP RIFF size")
+    (refuse-frame "webp.vp8x-order" (riff (cat image vp8x other))
+      "meta: invalid or misplaced WebP VP8X chunk")
+    (refuse-frame "webp.vp8x-size.8"
+      (riff (cat "VP8X" (bytes-u32 8) (sub vp8x 8 16) image other))
+      "meta: invalid or misplaced WebP VP8X chunk")
+    (refuse-frame "webp.vp8x-size.12"
+      (riff (cat "VP8X" (bytes-u32 12) (sub vp8x 8 (len vp8x)) (w/bytes "0000") image other))
+      "meta: invalid or misplaced WebP VP8X chunk")))
+
+;; Change one VP8L header rule on each edit. The 4-byte VP8L is followed by a chunk that would supply its fifth byte.
+(def- image-refusals ((image str) (vp8x str) (other str)) -> str
+  (cat
+    (refuse-frame "webp.vp8l-signature" (riff (cat other (sub image 0 8) "." (sub image 9 (len image))))
+      "meta: invalid simple VP8L header")
+    (refuse-frame "webp.vp8l-size.4" (riff (cat "VP8L" (bytes-u32 4) (sub image 8 12) other))
+      "meta: invalid simple VP8L header")
+    (refuse-frame "webp.vp8l-version"
+      (riff (cat other (sub image 0 12) (bytes-byte 49) (sub image 13 (len image))))
+      "meta: unsupported VP8L version")
+    (refuse-frame "webp.missing-image" (riff (cat (sub vp8x 0 8) (bytes-u32 0) (sub vp8x 12 (len vp8x)) other))
+      "meta: WebP missing image chunk")))
+
+;; Two distinct unknown chunks exercise stable preservation on both sides of the frame.
+(def xa-cli-main () -> i64 !io
+  (let ((image (w/bytes "5650384c090000002f3d013f117261772100")) (vp8x (w/bytes "565038580a000000100000003d0100fc0400"))
+        (other-a (w/bytes "4a554e4b0300000061626300")) (other-b (w/bytes "544553540400000078792151"))
+        (simple (w/bytes "524946462e000000574542504a554e4b03000000616263005650384c090000002f3d013f117261772100544553540400000078792151")))
+    (w/finish (cat (values-and-budgets simple) (chunk-cap other-a other-b)
+      (chunk-bounds image other-a) (framing-refusals simple image vp8x other-a) (image-refusals image vp8x other-a)))))
