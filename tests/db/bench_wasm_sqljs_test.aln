@@ -330,17 +330,52 @@
 ;; File system type of dir as stat names it.
 (def- fs-type ((dir str)) -> str !exec (s/trim (at (sh/exec-cmd (list "stat" "-f" "-c" "%T" "--" dir) "") 1)))
 
-;; Report and faults of bench_wasm_wal_vs_sqljs.aln, for a dir on disk.
+;; Command that runs the WAL benchmark bin as if its checkout were a directory in dir, whose build/alien only logs each
+;; argument in brackets and writes the last one, the output file. The faults of a worker result do not depend on the module.
+(def- without-compiler ((bin str) (dir str)) -> str (!fs !exec)
+  (let* ((root (sh/path-join dir "checkout")) (alien (sh/path-join root "build/alien")) (run (sh/path-join root "run")))
+    (sh/mkdir-p (sh/path-join root "build"))
+    (sh/mkdir-p (sh/path-join root "bench/db"))
+    (write-file alien (cat "#!/bin/sh\n{ printf '<%s>' \"$@\"; echo; } >> '" root "/compiles'\nfor out; do :; done\necho wasm > \"$out\"\n"))
+    (write-file run (cat "#!/bin/sh\nALIEN_SCRIPT_PATH='" root "/bench/db/bench_wasm_wal_vs_sqljs.aln' exec '"
+                         (s/replace-all bin "'" "'\\''") "' \"$@\"\n"))
+    (sh/chmod "755" alien)
+    (sh/chmod "755" run)
+    run))
+
+;; Logged arguments of each compilation by the WAL benchmark in without-compiler's checkout, up to its own directory in dir.
+(def- fixture-args ((dir str)) -> str
+  (let ((up (cat dir "/checkout/bench/db/../../")))
+    (cat "<--target><wasm32><--caps><ffi><--strict-types><-O2><--gc-size><16777216><--lib><--lib-dir><" up "lib><--file><" up
+         "bench/db/bench_wasm_wal_fixture.aln><--out-obj><" dir "/")))
+
+;; True when every line is args, one directory name and /wal.wasm as the last argument, and no two lines are the same.
+(def- fixture-compiles-p ((lines (list str)) (args str) (seen (list str))) -> bool
+  (or (null lines)
+      (let* ((line (car lines)) (end "/wal.wasm>") (from (len args)))
+        (and (s/starts-with line args) (s/ends-with line end)
+             (fx= (string-find line "/" from) (fx- (len line) (len end)))
+             (fx< (string-find line "<" from) 0)
+             (not (member line seen))
+             (fixture-compiles-p (cdr lines) args (cons line seen))))))
+
+;; Report and faults of bench_wasm_wal_vs_sqljs.aln, for a dir on disk. The report run compiles the real module.
 (def- test-wal ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((out (sh/path-join dir "wal.json")) (r (fake bin dir (wal-result) (list "--json" out))))
+  (let* ((out (sh/path-join dir "wal.json")) (r (fake bin dir (wal-result) (list "--json" out)))
+         (stub (without-compiler bin dir)) (log (sh/path-join dir "checkout/compiles"))
+         (faults (append (wal-faults) (wal-gaps))))
     (must (and (fx= (at r 0) 0) (equal (at r 1) (read-file out))) (cat "wrong WAL report: " (at r 1) (at r 2)))
     (has-lines out
       (list "{\n  \"runtime\": \"node v0\",\n  \"sqljs_version\": \"1.17.0\",\n  \"wasm_target\": \"wasm32\",\n  \"nursery_bytes\": 16777216,\n  \"runs\": 9,\n  \"base_rows\": 10000,\n  \"replay_committed_frames\": 1000,\n  \"torn_tail_bytes\": 27,\n  \"filesystem_magic\": \"0x"
             "  \"reload_and_query\": {\n    \"alien_ms\": 1.5,\n    \"sqljs_ms\": 3,\n    \"sqljs_over_alien\": 2,\n    \"bytes\": {\n      \"wal_with_torn_tail\": 517,\n      \"sqlite_export\": 303\n    },\n    \"samples_ms\": [\n      [\n        1.9,\n        3\n      ],\n"))
-    (refuse-all bin dir nil (wal-result) (append (wal-faults) (wal-gaps)))
-    (refused (fake bin dir (plant (wal-result) "\"checkpoint_codec\"" (checkpoint-arm "[440,303]" (wal-times))
+    (refuse-all stub dir nil (wal-result) faults)
+    (refused (fake stub dir (plant (wal-result) "\"checkpoint_codec\"" (checkpoint-arm "[440,303]" (wal-times))
                              (s/replace-all (checkpoint-arm "[440,303]" (dup 10 "0.001")) "\"sql\":3" "\"sql\":1e308")) nil)
              "a derived number is not finite")
+    (must (sh/file-p log) "the WAL benchmark compiled no module in its fault runs")
+    (let ((compiles (s/split-lines (s/trim (read-file log)))))
+      (must (and (fx= (len compiles) (fx+ (len faults) 1)) (fixture-compiles-p compiles (fixture-args dir) nil))
+            (cat "wrong compilations in the WAL fault runs:\n" (read-file log))))
     (refused (bench bin dir "node" (list "--wasm" "x")) "Invalid benchmark option: --wasm")
     (print "[PASS] bench_wasm_wal_vs_sqljs: report, options and faults")
     t))
