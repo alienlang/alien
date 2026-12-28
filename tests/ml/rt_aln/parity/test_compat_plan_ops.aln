@@ -1,0 +1,1135 @@
+;;; tests/ml/rt_aln/parity/test_compat_plan_ops.aln -- The ten plan-only CPU verbs against their wire contracts
+;;;
+;;; Two kinds of evidence. The recorded cases replay plan lines whose results were captured from the original
+;;; plan runtime, so a matching hash means every output byte and every byte written in place agrees with it.
+;;; They cover the verbs whose arithmetic is fully specified, which leaves out transcendental functions and the
+;;; summation order inside a matrix product. The remaining sections check those, and the behavior of each verb,
+;;; against oracles written here in plain f64 arithmetic that share no code with the module under test.
+;;;
+;;; Build and run from the repository root:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/parity/test_compat_plan_ops.aln
+;;;     --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m && <test-bin>
+
+(import cpu.rt_iface :as rt)
+(import cpu.compat_plan_ops :as compat)
+(import cpu.compat_tensor_quant :as tq)
+(import str :as s)
+
+;; The host math library is the reference for activations.
+(extern-c c-exp "exp" ((x f64)) -> f64)
+(extern-c c-tanh "tanh" ((x f64)) -> f64)
+(extern-c c-erfc "erfc" ((x f64)) -> f64)
+(extern-c t-setlocale "setlocale" ((category i32) (name c-str)) -> c-ptr)
+(extern-c t-strtod "strtod" ((s c-str) (end c-ptr)) -> f64)
+
+;; ---- Checks ----
+
+;; Counts a passing check in the handle, or stops with a message.
+(def- check ((n i64) (ok bool) (label str)) -> i64 !ffi
+  (if ok (progn (ffi-handle-set n (fx+ (ffi-handle-get n) 1)) 0) (error (cat "[FAIL] " label))))
+
+;; Value of a successful result.
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat "[FAIL] " label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Error code of a result, or "" for success.
+(def- code-of ((r (pair sym any))) -> str (if (eq (car r) 'err) (rt/rterr-code (cdr r)) ""))
+
+;; Magnitude of x.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Requires |got - want| <= tol. NaN fails.
+(def- near ((n i64) (got f64) (want f64) (tol f64) (label str)) -> i64 !ffi
+  (let ((d (fabs (f64- got want))))
+    (check n (or (f64< d tol) (f64= d tol)) (cat label ": got " (str got) ", want " (str want)))))
+
+;; Live tensors in a state.
+(def- live ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
+;; BEGIN SHARED FIXTURES
+;; A named tensor. A positive seed draws values in [-amp, amp]; otherwise vals lists the leading elements.
+(struct Spec (name str) (dt i64) (shape (list i64)) (seed i64) (amp f64) (vals (list any)))
+
+;; Random and listed tensors.
+(def- rand ((name str) (dt i64) (shape (list i64)) (seed i64) (amp f64)) -> Spec (make-spec name dt shape seed amp nil))
+(def- vals ((name str) (dt i64) (shape (list i64)) (xs (list any))) -> Spec (make-spec name dt shape 0 0.0 xs))
+
+;; A recorded plan line: its tensors, the number of plan operations before it, and the hash of its output
+;; followed by every tensor in order.
+(struct Case (label str) (specs (list Spec)) (line str) (op i64) (hash i64))
+
+;; Value i of stream seed, in [-1, 1).
+(def- draw ((seed i64) (i i64)) -> f64
+  (let* ((h (fxand (fx* (fx+ (fx* seed 7919) (fx* (fx+ i 1) 104729)) 48271) 2147483647))
+         (g (fxand (fx* (fxxor h (fxshr h 13)) 1103515245) 2147483647)))
+    (f64- (f64* (f64/ (f64 (fxand (fxshr g 7) 1048575)) 1048576.0) 2.0) 1.0)))
+
+;; Writes one element in the tensor's own format. Halves round to nearest.
+(def- poke! ((p i64) (dt i64) (i i64) (x any)) -> i64 !ffi
+  (cond
+    ((fx= dt (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) x) 0)
+    ((fx= dt (rt/DT-F16)) (ffi-write-u16 p (fx* i 2) (f32->f16-bits (f32-round x))) 0)
+    ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p (fx* i 2) (fxand (fxshr (fx+ (f64->f32-bits x) 32768) 16) 65535)) 0)
+    ((fx= dt (rt/DT-I64)) (ffi-write-i64 p (fx* i 8) x) 0)
+    ((fx= dt (rt/DT-U8)) (ffi-write-u8 p i x) 0)
+    (t (ffi-write-i32 p (fx* i 4) x) 0)))
+
+;; Fills a tensor from a stream or from a list.
+(def- fill-draw! ((p i64) (dt i64) (seed i64) (amp f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (poke! p dt i (f64* amp (draw seed i))) (fill-draw! p dt seed amp (fx+ i 1) n))))
+(def- fill-list! ((p i64) (dt i64) (xs (list any)) (i i64)) -> i64 !ffi
+  (if (null xs) 0 (progn (poke! p dt i (car xs)) (fill-list! p dt (cdr xs) (fx+ i 1)))))
+
+;; Allocates the tensors of a case, in order.
+(def- build ((st rt/RtState) (specs (list Spec)) (acc (list (pair str rt/TensorSlot)))) -> (list (pair str rt/TensorSlot)) !ffi
+  (if (null specs) (reverse acc)
+    (let* ((sp (car specs)) (r (rt/rt-tensor-alloc! st (spec-dt sp) (spec-shape sp) nil)))
+      (if (eq (car r) 'err) (error "fixture allocation failed")
+        (let ((x (cdr r)))
+          (if (fx> (spec-seed sp) 0)
+            (fill-draw! (rt/tensorslot-host-ptr x) (spec-dt sp) (spec-seed sp) (spec-amp sp) 0 (rt/tensorslot-numel x))
+            (fill-list! (rt/tensorslot-host-ptr x) (spec-dt sp) (spec-vals sp) 0))
+          (build st (cdr specs) (cons (cons (spec-name sp) x) acc)))))))
+
+;; Folds one byte into an FNV-1a hash.
+(def- fnv ((h i64) (b i64)) -> i64 (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; A 64-element optimizer state with the given f32 lanes, as index and value in turn.
+(def- lanes ((i i64) (xs (list any))) -> (list any)
+  (cond
+    ((fx= i 64) nil)
+    ((and (not (null xs)) (fx= (car xs) i)) (cons (cadr xs) (lanes (fx+ i 1) (cddr xs))))
+    (t (cons 0.0 (lanes (fx+ i 1) xs)))))
+(def- state ((xs (list any))) -> Spec (vals "st" (rt/DT-F32) (list 64) (lanes 0 xs)))
+
+;; Bag inputs shared by the embedding cases: ragged bags that include skipped indices, an empty bag, and an
+;; end past the index list.
+(def- bag-specs ((dt i64) (it i64) (wd i64) (od i64)) -> (list Spec)
+  (list (rand "t" dt (list 5 37) 1 2.0) (vals "i" it (list 9) (list 0 3 4 -1 1 1 5 2 0))
+        (vals "o" it (list 6) (list 0 3 3 6 5 10)) (rand "w" wd (list 9) 3 2.0) (rand "u" od (list 5 37) 4 1.0)))
+
+;; Tables for the Adagrad cases, and matrices for the Muon cases.
+(def- row-specs ((dt i64)) -> (list Spec)
+  (list (rand "w" dt (list 7 70) 1 2.0) (rand "g" 0 (list 7 70) 2 2.0)
+        (vals "a" 0 (list 7) (list 0.125 0.0 0.25 0.5 1.0 2.0 4.0))
+        (rand "x" dt (list 5 33) 5 0.0001) (rand "y" 0 (list 5 33) 6 2.0) (vals "b" 0 (list 5) nil)))
+(def- muon-specs () -> (list Spec)
+  (list (rand "w" 0 (list 9 21) 1 1.0) (rand "g" 0 (list 9 21) 2 1.0) (rand "b" 0 (list 9 21) 3 0.1)
+        (rand "v" 0 (list 30 11) 4 1.0) (rand "h" 8 (list 30 11) 5 1.0) (rand "c" 0 (list 30 11) 6 0.1)
+        (rand "m" 8 (list 30 11) 7 1.0)))
+
+;; The recorded cases.
+(def- recorded () -> (list Case)
+  (append
+    (list
+      (make-case "fused arithmetic" (list (rand "x" 0 (list 3 1040) 1 2.0) (rand "y" 0 (list 3 1040) 2 2.0))
+                 "CPU_FUSED 3 1040 input:0:3 input:1:3 add:0:1:3 mul:2:0:3 lit:0.5 sub:3:4:3 abs:5:3 sqrt:6:3 rsqrt:7:3 neg:8:3 div:9:0:3 relu:10:3" 0 1420580915)
+      (make-case "fused broadcast" (list (rand "x" 0 (list 3 48) 1 2.0) (rand "c" 0 (list 48) 2 2.0) (rand "r" 0 (list 3) 5 2.0) (vals "k" 0 (list 1) (list 0.75)))
+                 "CPU_FUSED 3 48 input:0:3 input:1:1 input:2:2 input:3:0 add:0:1:3 mul:4:2:3 sub:5:3:3 lit:0x3f000000 mul:6:7:3" 0 1732867566)
+      (make-case "fused layer norm" (list (rand "x" 0 (list 4 1040) 1 2.0))
+                 "CPU_FUSED 4 1040 input:0:3 widen:0:3 sum:1 lit64:1040 div:2:3:2 sub:1:4:3 mul:5:5:3 sum:6 div:7:3:2 lit64:1e-5 add:8:9:2 rsqrt:10:2 mul:5:11:3 narrow:12:3" 0 879921895)
+      (make-case "norm, clipped" (list (state nil) (rand "g" 0 (list 100) 1 3.0) (rand "h" 0 (list 7) 2 1.0))
+                 "GRAD_NORM_MULTI %st 1.0 0 2 %g %h" 0 549034692)
+      (make-case "norm, scaled bf16 partial" (list (state (list 13 8.0)) (rand "g" 8 (list 100) 1 3.0) (rand "h" 8 (list 7) 2 1.0))
+                 "GRAD_NORM_MULTI %st 1.0 3 2 %g %h" 0 1420247271)
+      (make-case "norm, overflow" (list (state nil) (vals "g" 0 (list 3) (list 1.0 1e39 2.0))) "GRAD_NORM_MULTI %st 1 0 1 %g" 0 1241603978)
+      (make-case "bags, f32 sum" (bag-specs 0 4 0 0) "EMB_BAG_MULTI 1 sum %t %i %o %w %u 5 37 -1 5" 0 1778230630)
+      (make-case "bags, f16 weighted" (bag-specs 7 2 8 7) "EMB_BAG_MULTI 1 sum %t %i %o %w %u 5 37 -1 5" 0 3805695912)
+      (make-case "bags, bf16 mean" (bag-specs 8 4 0 8) "EMB_BAG_MULTI 1 mean %t %i %o none %u 5 37 9 5" 0 2270367141)
+      (make-case "bag gradient, f32 sum" (bag-specs 0 2 7 0) "EMB_BAG_BWD_MULTI 1 sum %t %i %o %w %u 5 37 -1 5" 0 3162709148)
+      (make-case "bag gradient, f16 mean" (bag-specs 7 4 0 0) "EMB_BAG_BWD_MULTI 1 mean %t %i %o none %u 5 37 8 5" 0 2306078392)
+      (make-case "bag gradient, bf16 weighted" (bag-specs 8 4 8 0) "EMB_BAG_BWD_MULTI 1 sum %t %i %o %w %u 5 37 -1 5" 0 2841144712))
+    (list
+      (make-case "adagrad, f32" (row-specs 0) "ROWWISE_ADAGRAD_MULTI none 0.1 1e-8 0 0 2 %w %g %a 7 70 %x %y %b 5 33" 0 1718669910)
+      (make-case "adagrad, decay" (row-specs 0) "ROWWISE_ADAGRAD_MULTI none 0.1 1e-8 0.01 0 2 %w %g %a 7 70 %x %y %b 5 33" 0 1683572164)
+      (make-case "adagrad, idle and tiny rows"
+                 (list (rand "w" 0 (list 3 2) 1 2.0) (vals "g" 0 (list 3 2) (list 1.0 -2.0 0.0 0.0 1e-30 0.0)) (vals "a" 0 (list 3) nil))
+                 "ROWWISE_ADAGRAD_MULTI none 0.1 1e-30 0 0 1 %w %g %a 3 2" 0 3440867314)
+      (make-case "adagrad, state rate" (cons (state (list 23 1.75)) (row-specs 0))
+                 "ROWWISE_ADAGRAD_MULTI %st 0.1 1e-8 0 1 1 %w %g %a 7 70" 0 2188019617)
+      (make-case "adagrad, stochastic f16" (cons (state (list 12 37.0)) (row-specs 7))
+                 "ROWWISE_ADAGRAD_MULTI %st 0.01 1e-8 0.01 2 2 %w %g %a 7 70 %x %y %b 5 33" 0 100992325)
+      (make-case "adagrad, stochastic f16 at operation 3" (cons (state (list 12 37.0)) (row-specs 7))
+                 "ROWWISE_ADAGRAD_MULTI %st 0.00001 1e-8 0 2 2 %w %g %a 7 70 %x %y %b 5 33" 3 35606608)
+      (make-case "muon" (muon-specs) "MUON_GNS_MULTI_STEP none 0.02 0.95 5 1e-7 0.1 0 2 %w %g %b %w 9 21 %v %h %c %m 30 11" 0 2728878549)
+      (make-case "muon, nesterov, fixed RMS, cleared gradients" (muon-specs)
+                 "MUON_GNS_MULTI_STEP none 0.02 0.95 4 1e-7 0.1 140 2 %w %g %b %w 9 21 %v %h %c %m 30 11" 0 2681120663)
+      (make-case "muon, clip consumed" (cons (state (list 4 3.0 6 0.25 24 2.802596928649634e-45)) (muon-specs))
+                 "MUON_GNS_MULTI_STEP %st 0.02 0.95 5 0.25 0 9 1 %w %g %b %w 9 21" 0 2300911692)
+      (make-case "muon, clip kept" (cons (state (list 4 3.0 6 0.25 24 2.802596928649634e-45)) (muon-specs))
+                 "MUON_GNS_MULTI_STEP %st 0.02 0.95 1 0.25 0 65 1 %w %g %b %w 9 21" 0 3356422270)
+      (make-case "muon, skipped" (cons (state (list 4 3.0 5 1.0 6 0.25 24 2.802596928649634e-45)) (muon-specs))
+                 "MUON_GNS_MULTI_STEP %st 0.02 0.95 5 0.25 0 9 1 %w %g %b %w 9 21" 0 3202531858)
+      (make-case "view" (list (rand "x" 7 (list 9 21) 1 1.0)) "VIEW %x f16 20 100" 0 1480637390))))
+;; END SHARED FIXTURES
+
+;; ---- Running lines ----
+
+;; Handle of a named tensor.
+(def- handle ((xs (list (pair str rt/TensorSlot))) (name str)) -> str
+  (cond
+    ((null xs) (error (cat "no fixture tensor named " name)))
+    ((equal (car (car xs)) name) (str (rt/tensorslot-handle (cdr (car xs)))))
+    (t (handle (cdr xs) name))))
+
+;; Tensor by name.
+(def- slot ((xs (list (pair str rt/TensorSlot))) (name str)) -> rt/TensorSlot
+  (cond
+    ((null xs) (error (cat "no fixture tensor named " name)))
+    ((equal (car (car xs)) name) (cdr (car xs)))
+    (t (slot (cdr xs) name))))
+
+;; Every handle in order.
+(def- handles ((xs (list (pair str rt/TensorSlot)))) -> (list str)
+  (if (null xs) nil (cons (str (rt/tensorslot-handle (cdr (car xs)))) (handles (cdr xs)))))
+
+;; Replaces %name and h:%name tokens by handles, which differ from one state to the next.
+(def- bind-names ((toks (list str)) (xs (list (pair str rt/TensorSlot)))) -> (list str)
+  (if (null toks) nil
+    (let ((tok (car toks)))
+      (cons (cond
+              ((s/starts-with tok "%") (handle xs (sub tok 1 (len tok))))
+              ((s/starts-with tok "h:%") (cat "h:" (handle xs (sub tok 3 (len tok)))))
+              (t tok))
+            (bind-names (cdr toks) xs)))))
+
+;; Runs a plan line through the direct entry point. No !dyn here: this file stops compiling if that ever changes.
+(def- run ((st rt/RtState) (xs (list (pair str rt/TensorSlot))) (line str)) -> (pair sym any) !ffi
+  (let ((toks (s/split-ws line)))
+    (compat/compat-plan-op-call st (car toks) (bind-names (cdr toks) xs))))
+
+;; Runs a line that must succeed and returns its output tensor.
+(def- run-ok ((st rt/RtState) (xs (list (pair str rt/TensorSlot))) (line str)) -> rt/TensorSlot !ffi
+  (must line (rt/rt-tensor-get st (must line (run st xs line)))))
+
+;; Folds the bytes of a tensor into a hash.
+(def- hash-bytes ((p i64) (i i64) (n i64) (h i64)) -> i64 !ffi
+  (if (fx>= i n) h (hash-bytes p (fx+ i 1) n (fnv h (ffi-read-u8 p i)))))
+(def- hash-slot ((x rt/TensorSlot) (h i64)) -> i64 !ffi
+  (hash-bytes (rt/tensorslot-host-ptr x) 0 (rt/tensorslot-nbytes x) h))
+(def- hash-all ((xs (list (pair str rt/TensorSlot))) (h i64)) -> i64 !ffi
+  (if (null xs) h (hash-all (cdr xs) (hash-slot (cdr (car xs)) h))))
+
+;; Element i of a tensor as f64.
+(def- peek ((x rt/TensorSlot) (i i64)) -> f64 !ffi
+  (let ((p (rt/tensorslot-host-ptr x)) (dt (rt/tensorslot-dtype x)))
+    (cond
+      ((fx= dt (rt/DT-F32)) (ffi-read-f32 p (fx* i 4)))
+      ((fx= dt (rt/DT-F16)) (f16-bits->f32 (ffi-read-u16 p (fx* i 2))))
+      ((fx= dt (rt/DT-BF16)) (f32-bits->f64 (fxshl (ffi-read-u16 p (fx* i 2)) 16)))
+      (t (f64 (ffi-read-i32 p (fx* i 4)))))))
+
+;; ---- Recorded cases ----
+
+;; Replays each case on a fresh state and compares the combined hash.
+(def- test-recorded ((n i64) (cases (list Case))) -> i64 !ffi
+  (if (null cases) 0
+    (let* ((c (car cases)) (st (rt/rt-state-new 1)) (xs (build st (case-specs c) nil)) (line (case-line c))
+           (full (cond
+                   ((s/starts-with line "CPU_FUSED") (cat line " -- " (string-join (handles xs) " ")))
+                   ((fx> (case-op c) 0) (cat line " op=" (str (case-op c))))
+                   (t line)))
+           (out (run-ok st xs full)) (h (hash-all xs (hash-slot out 2166136261))))
+      (check n (fx= h (case-hash c)) (cat "recorded " (case-label c) ": hash " (str h) ", want " (str (case-hash c))))
+      (check n (fx= (live st) (fx+ (length xs) 1)) (cat (case-label c) " leaves only its output"))
+      (rt/rt-state-destroy! st)
+      (test-recorded n (cdr cases)))))
+
+;; ---- CPU_FUSED ----
+
+;; Reference activations.
+(def- sigmoid ((x f64)) -> f64 !ffi (f64/ 1.0 (f64+ 1.0 (c-exp (f64- 0.0 x)))))
+(def- activation ((name str) (x f64)) -> f64 !ffi
+  (case name
+    ("exp" (c-exp x)) ("tanh" (c-tanh x)) ("sigmoid" (sigmoid x)) ("silu" (f64* x (sigmoid x)))
+    ("gelu" (f64* x (f64* 0.5 (c-erfc (f64* x -0.7071067811865476)))))
+    (else (f64* x (f64* 0.5 (f64+ 1.0 (c-tanh (f64* 0.7978845608028654 (f64+ x (f64* 0.044715 (f64* x (f64* x x))))))))))))
+
+;; Compares an activation over a whole row.
+(def- each-activation ((n i64) (name str) (x rt/TensorSlot) (y rt/TensorSlot) (i i64)) -> i64 !ffi
+  (if (fx>= i (rt/tensorslot-numel x)) 0
+    (let ((want (activation name (peek x i))))
+      (near n (peek y i) want (f64+ 1e-9 (f64* 3e-7 (fabs want))) (cat "fused " name))
+      (each-activation n name x y (fx+ i 1)))))
+
+;; Every activation on one row that is not a multiple of the lane count.
+(def- test-activations ((n i64) (st rt/RtState) (xs (list (pair str rt/TensorSlot))) (names (list str))) -> i64 !ffi
+  (if (null names) 0
+    (let ((y (run-ok st xs (cat "CPU_FUSED 1 131 input:0:1 " (car names) ":0:1 -- %x"))))
+      (each-activation n (car names) (slot xs "x") y 0)
+      (test-activations n st xs (cdr names)))))
+
+;; Exact AVX-512 reduction cancellation, including repeated chunks and the workspace/tail boundary.
+(def- test-fused-reduction ((n i64) (st rt/RtState)) -> i64 !ffi
+  (let* ((xs (build st (list (vals "r" 0 (list 16) (list 1.0 1e-8 -1.0 1e-8))
+                             (vals "r32" 0 (list 32) nil) (vals "r529" 0 (list 529) nil)) nil))
+         (p (rt/tensorslot-host-ptr (slot xs "r32"))) (q (rt/tensorslot-host-ptr (slot xs "r529")))
+         (line " input:0:3 sum:0 lit:0 mul:0:2:3 add:1:3:3 -- "))
+    (fill-list! p 0 (list 1.0 1e-8 -1.0 1e-8) 0)
+    (fill-list! p 0 (list 1.0 1e-8 -1.0 1e-8) 16)
+    (fill-list! q 0 (list 1.0 1e-8 -1.0 1e-8) 0)
+    (fill-list! q 0 (list 1.0 1e-8 -1.0 1e-8) 512)
+    (ffi-write-f32 q (fx* 528 4) 1e-8)
+    ;; The decimal display is 1.99999999e-8; compare its exact f32 bits, not a tolerance.
+    (check n (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (run-ok st xs (cat "CPU_FUSED 1 16" line "%r"))) 0)
+                  (f64->f32-bits 2e-8)) "AVX-512 [1, 1e-8, -1, 1e-8, twelve zeros] is exactly 1.99999999e-8")
+    (check n (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (run-ok st xs (cat "CPU_FUSED 1 32" line "%r32"))) 0)
+                  (f64->f32-bits 4e-8)) "AVX-512 accumulates two chunks lane-wise")
+    (check n (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (run-ok st xs (cat "CPU_FUSED 1 529" line "%r529"))) 0)
+                  (f64->f32-bits 5e-8)) "AVX-512 accumulators survive the workspace boundary and scalar tail")
+    0))
+
+;; Three 48-column rows isolate the lane additions, tree fold, and last pair respectively.
+(def- test-fused-sum-rounding ((n i64) (st rt/RtState)) -> i64 !ffi
+  (let* ((xs (build st (list (vals "r" 0 (list 3 48) nil) (vals "base" 0 (list 3) (list 0.0 0.0 1.0))) nil))
+         (p (rt/tensorslot-host-ptr (slot xs "r"))))
+    ;; Row 0: the three terms share lane 0 across chunks.
+    (poke! p 0 0 1.0) (poke! p 0 16 1e-8) (poke! p 0 32 -1.0)
+    ;; Row 1: lanes 0 and 8 add first; lane 4 cancels on the next tree step.
+    (poke! p 0 48 1.0) (poke! p 0 56 1e-8) (poke! p 0 52 -1.0)
+    ;; Row 2: lanes 0 and 1 meet only at the last pair. Widen before subtracting 1 so an unrounded sum is visible.
+    (poke! p 0 96 1.0) (poke! p 0 97 1e-8)
+    (let ((y (run-ok st xs "CPU_FUSED 3 48 input:0:3 sum:0 widen:1:2 input:1:2 widen:3:2 sub:2:4:3 narrow:5:3 -- %r %base")))
+      (near n (peek y 0) 0.0 0.0 "AVX-512 lane additions round before cancellation")
+      (near n (peek y 48) 0.0 0.0 "AVX-512 fold pairs round before cancellation")
+      (near n (peek y 96) 0.0 0.0 "AVX-512 last fold pair rounds before widening"))
+    0))
+
+;; C99 hex float and nan payload literals, including a hex float with the raw-bits token length.
+(def- test-fused-literals ((n i64) (st rt/RtState)) -> i64 !ffi
+  (let* ((xs (build st (list (vals "z" 0 (list 1) nil)) nil))
+         (lit (lambda (x) (peek (run-ok st xs (cat "CPU_FUSED 1 1 input:0:1 lit:" x " add:0:1:1 -- %z")) 0)))
+         (lit64 (lambda (x) (peek (run-ok st xs (cat "CPU_FUSED 1 1 input:0:1 widen:0:1 lit64:" x
+                                                  " add:1:2:1 narrow:3:1 -- %z")) 0))))
+    (near n (lit "0x1p3") 8.0 0.0 "C99 lit:0x1p3 is exactly 8.0")
+    (near n (lit "-0x1.8p-2") -0.375 0.0 "C99 signed fractional hex literal")
+    (near n (lit "+0X1.Ap+2") 6.5 0.0 "C99 uppercase signed hex literal")
+    (near n (lit "0x1.8p+003") 12.0 0.0 "C99 hex float is not raw IEEE bits")
+    (near n (lit "0x10") 16.0 0.0 "C hex literal without exponent")
+    (near n (lit "0x0p-999") 0.0 0.0 "zero hex significand is not underflow")
+    (near n (lit64 "-0x1.8p-2") -0.375 0.0 "C99 lit64 hex literal")
+    (let ((v (lit "nan(1)")) (w (lit64 "-NaN(payload_1)")))
+      (check n (not (f64= v v)) "lit:nan(1) is NaN")
+      (check n (not (f64= w w)) "lit64 accepts signed NaN payloads"))
+    0))
+
+;; Limits and special values, a direct handle, both sums, and results that do not depend on program layout.
+(def- test-fused ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (big (bits->f64 9218868437227405312))
+         (xs (build st (list (rand "x" 0 (list 1 131) 1 9.0) (rand "m" 0 (list 2 1040) 2 1.0)
+                             (vals "e" 0 (list 5) (list -0.0 (f64- 0.0 big) big (bits->f64 9221120237041090560) -3.0)) (vals "z" 0 (list 5) nil)) nil)))
+    (test-fused-reduction n st)
+    (test-fused-sum-rounding n st)
+    (test-fused-literals n st)
+    (test-activations n st xs (list "exp" "tanh" "sigmoid" "silu" "gelu"))
+    (let ((r (run-ok st xs "CPU_FUSED 1 5 input:0:1 relu:0:1 -- %e")))
+      (check n (fx= (ffi-read-u32 (rt/tensorslot-host-ptr r) 0) 0) "relu(-0) is +0")
+      (check n (f64= (peek r 1) 0.0) "relu(-inf) is 0")
+      (check n (f64= (peek r 2) big) "relu(inf) is inf")
+      (check n (not (f64= (peek r 3) (peek r 3))) "relu(NaN) is NaN")
+      (check n (f64= (peek r 4) 0.0) "relu(-3) is 0"))
+    ;; Just below the midpoint of 1 + 2^-23 and 1 + 2^-22. Rounding to f64 first would land on it and then go up.
+    (near n (peek (run-ok st xs "CPU_FUSED 1 5 input:0:1 mul:0:0:1 lit:1.00000017881393432617187499 add:0:2:1 sub:3:0:1 lit:0 mul:3:5:1 add:6:2:1 -- %z") 0)
+          1.00000011920928955078125 0.0 "an f32 literal rounds once")
+    (let ((g (run-ok st xs "CPU_FUSED 1 5 input:0:1 gelu:0:1 -- %e")))
+      (check n (and (f64= (peek g 1) 0.0) (f64= (peek g 2) big)) "gelu limits"))
+    (let ((d (run-ok st xs (cat "CPU_FUSED 2 1040 input:h:" (handle xs "m") ":3 sum:0 sub:0:1:3 sum:2 add:2:3:3")))
+          (m (slot xs "m")))
+      (check n (equal (rt/tensorslot-shape d) (list 2 1040)) "fused output shape")
+      (let* ((s0 (row-total m 0 1040 0.0)) (s1 (row-total m 1040 2080 0.0))
+             (t0 (f64- s0 (f64* 1040.0 s0))) (t1 (f64- s1 (f64* 1040.0 s1))))
+        (near n (peek d 7) (f64+ (f64- (peek m 7) s0) t0) (f64+ 0.05 (f64* 1e-4 (fabs t0))) "two dependent sums, row 0")
+        (near n (peek d 2079) (f64+ (f64- (peek m 2079) s1) t1) (f64+ 0.05 (f64* 1e-4 (fabs t1))) "two dependent sums, row 1")))
+    (rt/rt-state-destroy! st)
+    0))
+
+;; Sum of elements [i, e).
+(def- row-total ((x rt/TensorSlot) (i i64) (e i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i e) acc (row-total x (fx+ i 1) e (f64+ acc (peek x i)))))
+
+;; ---- LT_GEMM ----
+
+;; op(A)[r, k] * op(B)[k, c] summed over k in f64.
+(def- dot-oracle ((a rt/TensorSlot) (b rt/TensorSlot) (ta bool) (tb bool) (m i64) (nn i64) (kd i64) (r i64) (c i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx>= k kd) acc
+    (dot-oracle a b ta tb m nn kd r c (fx+ k 1)
+                (f64+ acc (f64* (peek a (if ta (fx+ (fx* k m) r) (fx+ (fx* r kd) k)))
+                                (peek b (if tb (fx+ (fx* c kd) k) (fx+ (fx* k nn) c))))))))
+
+;; Expected value after bias, C and activation.
+(def- finish ((name str) (x f64)) -> f64 !ffi
+  (cond
+    ((s/starts-with name "relu") (if (f64> x 0.0) x 0.0))
+    ((s/starts-with name "gelu") (activation "gelu-tanh" x))
+    ((s/starts-with name "silu") (activation "silu" x))
+    (t x)))
+
+;; Compares a 5 x 11 result, element by element.
+(def- each-gemm ((n i64) (name str) (y rt/TensorSlot) (a rt/TensorSlot) (b rt/TensorSlot) (bias rt/TensorSlot) (cin rt/TensorSlot)
+                 (ta bool) (tb bool) (acc bool) (tol f64) (i i64)) -> i64 !ffi
+  (if (fx>= i 55) 0
+    (let* ((r (fx/ i 11)) (c (fxmod i 11)) (g (dot-oracle a b ta tb 5 11 7 r c 0 0.0))
+           (g1 (if (s/contains name "bias") (f64+ g (peek bias c)) g)) (g2 (if acc (f64+ g1 (peek cin i)) g1)))
+      (near n (peek y i) (finish name g2) tol (cat "gemm " name))
+      (each-gemm n name y a b bias cin ta tb acc tol (fx+ i 1)))))
+
+;; One epilogue in every transpose combination, with and without C.
+(def- gemm-variants ((n i64) (st rt/RtState) (xs (list (pair str rt/TensorSlot))) (name str) (dt str) (tol f64) (v i64)) -> i64 !ffi
+  (if (fx>= v 8) 0
+    (let* ((ta (fx= (fxand v 1) 1)) (tb (fx= (fxand v 2) 2)) (acc (fx= (fxand v 4) 4)) (live0 (live st))
+           (y (run-ok st xs (cat (if acc "LT_GEMM_ACC " "LT_GEMM ") name " %a %b " (if (s/contains name "bias") "%bias" "none")
+                                 (if acc " %c" "") " 5 11 7 " (if ta "1 " "0 ") (if tb "1 " "0 ") dt))))
+      (check n (and (equal (rt/tensorslot-shape y) (list 5 11)) (equal (rt/dtype-to-str (rt/tensorslot-dtype y)) dt)) "gemm output shape and dtype")
+      (each-gemm n name y (slot xs "a") (slot xs "b") (slot xs "bias") (slot xs "c") ta tb acc tol 0)
+      (must "free" (rt/rt-tensor-free! st (rt/tensorslot-handle y)))
+      (check n (fx= (live st) live0) "gemm leaves only its output")
+      (gemm-variants n st xs name dt tol (fx+ v 1)))))
+
+;; Every forward epilogue.
+(def- gemm-names ((n i64) (st rt/RtState) (xs (list (pair str rt/TensorSlot))) (names (list str)) (dt str) (tol f64)) -> i64 !ffi
+  (if (null names) 0
+    (progn (gemm-variants n st xs (car names) dt tol 0) (gemm-names n st xs (cdr names) dt tol))))
+
+;; Compares a bias gradient with column sums of op(B) (width 11) or row sums of op(A) (width 5).
+(def- each-bias ((n i64) (got rt/TensorSlot) (x rt/TensorSlot) (by-row bool) (w i64) (o i64)) -> i64 !ffi
+  (if (fx>= o w) 0
+    (progn
+      (near n (peek got o) (line-total x (if by-row (fx* o 7) o) (if by-row 1 w) 0 0.0) 0.05 "bias gradient")
+      (each-bias n got x by-row w (fx+ o 1)))))
+
+;; Sum of 7 elements from base, step apart.
+(def- line-total ((x rt/TensorSlot) (base i64) (step i64) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i 7) acc (line-total x (fx+ base step) step (fx+ i 1) (f64+ acc (peek x base)))))
+
+;; Masked product and its column sums. Bit c mod 8 of byte c / 8 keeps column c; rows are 16 bytes apart.
+(def- each-masked ((n i64) (y rt/TensorSlot) (xs (list (pair str rt/TensorSlot))) (c i64) (r i64) (acc f64)) -> i64 !ffi
+  (cond
+    ((fx>= c 11) 0)
+    ((fx>= r 5)
+     (near n (peek (slot xs "bias") c) acc 1e-5 "masked bias gradient")
+     (each-masked n y xs (fx+ c 1) 0 0.0))
+    (t
+     (let* ((bits (ffi-read-u8 (rt/tensorslot-host-ptr (slot xs "mask")) (fx+ (fx* r 16) (fx/ c 8))))
+            (keep (fx= (fxand (fxshr bits (fxmod c 8)) 1) 1))
+            (want (if keep (dot-oracle (slot xs "a") (slot xs "b") nil nil 5 11 7 r c 0 0.0) 0.0)))
+       (near n (peek y (fx+ (fx* r 11) c)) want 1e-5 "masked product")
+       (each-masked n y xs c (fx+ r 1) (f64+ acc want))))))
+
+;; True when every f32 bit pattern is a multiple of unit.
+(def- low-clear? ((x rt/TensorSlot) (unit i64) (i i64)) -> bool !ffi
+  (or (fx>= i (rt/tensorslot-numel x))
+      (and (fx= (fxmod (ffi-read-u32 (rt/tensorslot-host-ptr x) (fx* i 4)) unit) 0) (low-clear? x unit (fx+ i 1)))))
+
+;; Forward epilogues in each format, then the three gradient forms.
+(def- test-gemm-dtype ((n i64) (dt i64) (tol f64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (name (rt/dtype-to-str dt))
+         (xs (build st (list (rand "a" dt (list 35) 1 1.0) (rand "b" dt (list 77) 2 1.0) (rand "bias" dt (list 11) 3 1.0)
+                             (rand "c" 0 (list 55) 4 1.0) (rand "ga" dt (list 5) 5 1.0)
+                             (vals "mask" 9 (list 80) (list 165 3 0 0 0 0 0 0 0 0 0 0 0 0 0 0 90 5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 255 7))) nil)))
+    (gemm-names n st xs (list "none" "bias" "relu" "relu_bias" "gelu" "gelu_bias" "silu" "silu_bias_tf32") name tol)
+    ;; The product of half inputs is stored in their format first, so an f32 copy has no bits below it.
+    (check
+      n
+      (low-clear? (run-ok st xs "LT_GEMM none %a %b none 5 11 7 0 0 f32") (cond ((fx= dt 0) 1) ((fx= dt 8) 65536) (t 8192)) 0)
+      "product rounding")
+    (gemm-variants n st xs "gelu_bias" "f32" tol 0)
+    (run-ok st xs "LT_GEMM bgradb %a %b %bias 5 11 7 0 0") (each-bias n (slot xs "bias") (slot xs "b") nil 11 0)
+    (run-ok st xs "LT_GEMM bgradb %a %b %bias 5 11 7 1 1") (each-bias n (slot xs "bias") (slot xs "b") t 11 0)
+    (run-ok st xs "LT_GEMM bgrada %a %b %ga 5 11 7 0 1") (each-bias n (slot xs "ga") (slot xs "a") t 5 0)
+    (run-ok st xs "LT_GEMM bgrada %a %b %ga 5 11 7 1 0") (each-bias n (slot xs "ga") (slot xs "a") nil 5 0)
+    (if (fx= dt (rt/DT-F32)) (each-masked n (run-ok st xs "LT_GEMM drelu_bgrad %a %b %bias %mask 5 11 7 0 0") xs 0 0 0.0) 0)
+    (rt/rt-state-destroy! st)
+    0))
+
+;; ---- PAGED_ATTN_APPEND ----
+
+;; Physical block of logical block i. Out of order, so that reading pages in physical order would fail.
+(def- page-of ((i i64)) -> i64 (case i (0 3) (1 0) (else 2)))
+
+;; Row j of token i for one head, from the history streams.
+(def- history ((seed i64) (tok i64) (heads i64) (head i64) (d i64) (j i64)) -> f64
+  (f32-round (draw (fx+ seed tok) (fx+ (fx* head d) j))))
+
+;; Dense score of query head h against token i.
+(def- score ((q rt/TensorSlot) (h i64) (kh i64) (nk i64) (d i64) (i i64) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j d) (f64* acc 0.35)
+    (score q h kh nk d i (fx+ j 1) (f64+ acc (f64* (peek q (fx+ (fx* h d) j)) (history 100 i nk kh d j))))))
+
+;; Softmax numerator or denominator over the history; j < 0 asks for the denominator.
+(def- softmax-sum ((q rt/TensorSlot) (h i64) (kh i64) (nk i64) (d i64) (i i64) (n i64) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc
+    (let ((p (c-exp (score q h kh nk d i 0 0.0))))
+      (softmax-sum q h kh nk d (fx+ i 1) n j (f64+ acc (if (fx< j 0) p (f64* p (history 500 i nk kh d j))))))))
+
+;; Compares one decoded token.
+(def- each-decoded ((n i64) (y rt/TensorSlot) (q rt/TensorSlot) (nh i64) (nk i64) (d i64) (len i64) (i i64)) -> i64 !ffi
+  (if (fx>= i (fx* nh d)) 0
+    (let* ((h (fx/ i d)) (kh (fx/ h (fx/ nh nk))))
+      (near n (peek y i) (f64/ (softmax-sum q h kh nk d 0 len (fxmod i d) 0.0) (softmax-sum q h kh nk d 0 len -1 0.0)) 1e-6 "decoded value")
+      (each-decoded n y q nh nk d len (fx+ i 1)))))
+
+;; Generates tokens one at a time. Every step sees all earlier tokens through the pools.
+(def- decode-steps ((n i64) (st rt/RtState) (xs (list (pair str rt/TensorSlot))) (nh i64) (nk i64) (d i64) (tok i64) (end i64)) -> i64 !ffi
+  (if (fx>= tok end) 0
+    (let ((ptr-of (rt/tensorslot-host-ptr (slot xs "s"))))
+      (fill-draw! (rt/tensorslot-host-ptr (slot xs "k")) 0 (fx+ 100 tok) 1.0 0 (fx* nk d))
+      (fill-draw! (rt/tensorslot-host-ptr (slot xs "v")) 0 (fx+ 500 tok) 1.0 0 (fx* nk d))
+      (fill-draw! (rt/tensorslot-host-ptr (slot xs "q")) 0 (fx+ 900 tok) 1.0 0 (fx* nh d))
+      (ffi-write-i32 (rt/tensorslot-host-ptr (slot xs "n")) 0 (fx+ tok 1))
+      (ffi-write-i32 ptr-of 0 (page-of (fx/ tok 4)))
+      (ffi-write-i32 ptr-of 4 (fxmod tok 4))
+      (let ((y (run-ok st xs (cat "PAGED_ATTN_APPEND %q %k %v %kp %vp %t %n %s " (str nh) " " (str nk) " 3 4 " (str d) " 0.35"))))
+        (each-decoded n y (slot xs "q") nh nk d (fx+ tok 1) 0)
+        (must "free" (rt/rt-tensor-free! st (rt/tensorslot-handle y)))
+        (decode-steps n st xs nh nk d (fx+ tok 1) end)))))
+
+;; Ten tokens across three pages, with shared KV heads and pools stored flat or with their full shape.
+(def- test-paged ((n i64) (nh i64) (nk i64) (d i64) (flat bool)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (shape (if flat (list (fx* (fx* 16 nk) d)) (list 4 nk 4 d)))
+         (xs (build st (list (vals "q" 0 (list nh d) nil) (vals "k" 0 (list nk d) nil) (vals "v" 0 (list nk d) nil)
+                             (vals "kp" 0 shape nil) (vals "vp" 0 shape nil) (vals "t" 2 (list 3) (list 3 0 2))
+                             (vals "n" 2 (list 1) nil) (vals "s" 2 (list 2) nil)) nil)))
+    (decode-steps n st xs nh nk d 0 10)
+    ;; A masked key takes no part, and a NaN score spreads to the whole head.
+    (let ((kp (rt/tensorslot-host-ptr (slot xs "k"))) (qp (rt/tensorslot-host-ptr (slot xs "q"))))
+      (fill-draw! (rt/tensorslot-host-ptr (slot xs "v")) 0 7 1.0 0 (fx* nk d))
+      (ffi-write-i32 (rt/tensorslot-host-ptr (slot xs "n")) 0 1)
+      (ffi-write-i32 (rt/tensorslot-host-ptr (slot xs "s")) 0 3)
+      (ffi-write-i32 (rt/tensorslot-host-ptr (slot xs "s")) 4 0)
+      (ffi-write-f32 qp 0 1.0)
+      (ffi-write-f32 kp 0 (bits->f64 18442240474082181120))
+      (let* ((line (cat "PAGED_ATTN_APPEND %q %k %v %kp %vp %t %n %s " (str nh) " " (str nk) " 3 4 " (str d) " 0.35"))
+             (y (run-ok st xs line)))
+        (check n (f64= (peek y 0) 0.0) "a fully masked head decodes to zero")
+        (check n (or (fx= nk 1) (f64= (peek y (fx* (fx- nh 1) d)) (peek (slot xs "v") d))) "another KV head is unaffected")
+        (ffi-write-f32 kp 0 (bits->f64 9221120237041090560))
+        (let ((z (run-ok st xs line))) (check n (not (f64= (peek z 1) (peek z 1))) "a NaN key gives NaN"))))
+    (rt/rt-state-destroy! st)
+    0))
+
+;; ---- GRAD_NORM_MULTI ----
+
+;; f32 lane i of the state.
+(def- lane ((xs (list (pair str rt/TensorSlot))) (i i64)) -> f64 !ffi (peek (slot xs "st") i))
+
+;; A 3-4-12 triangle in one call, in two chunks, scaled, unlimited, and with a non-finite gradient.
+(def- test-norm ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (xs (build st (list (state (list 13 2.0)) (vals "g" 0 (list 2) (list 3.0 4.0)) (vals "h" 0 (list 1) (list 12.0))
+                             (vals "z" 0 (list 0) nil) (vals "bad" 0 (list 1) (list (bits->f64 9218868437227405312)))) nil))
+         (p (rt/tensorslot-host-ptr (slot xs "st"))))
+    (let ((y (run-ok st xs "GRAD_NORM_MULTI %st 6.5 0 3 %g %z %h")))
+      (check n (and (fx= (rt/tensorslot-dtype y) (rt/DT-U32)) (fx= (rt/tensorslot-numel y) 1)) "status is one u32")
+      (check n (fx= (ffi-read-u32 (rt/tensorslot-host-ptr y) 0) 0) "status is zero"))
+    (near n (lane xs 4) 13.0 0.0 "norm") (near n (lane xs 18) 169.0 0.0 "squared norm")
+    (near n (lane xs 6) 0.5 1e-6 "clip factor") (near n (lane xs 5) 0.0 0.0 "found_inf")
+    (check n (fx= (ffi-read-u8 p 96) 2) "round is final")
+    (run-ok st xs "GRAD_NORM_MULTI %st 6.5 2 1 %g")
+    (check n (fx= (ffi-read-u8 p 96) 1) "round is partial")
+    (near n (ffi-read-f64 p 0) 25.0 0.0 "partial sum")
+    (run-ok st xs "GRAD_NORM_MULTI %st 100 0 1 %h")
+    (near n (lane xs 4) 13.0 0.0 "norm over two calls") (near n (lane xs 6) 1.0 0.0 "no clipping under the limit")
+    (near n (ffi-read-f64 p 0) 0.0 0.0 "accumulator is reset")
+    (run-ok st xs "GRAD_NORM_MULTI %st 0 1 1 %h")
+    (near n (lane xs 4) 6.0 0.0 "gradient divided by the loss scale") (near n (lane xs 6) 1.0 0.0 "zero means no limit")
+    (run-ok st xs "GRAD_NORM_MULTI %st 1 0 2 %g %bad")
+    (near n (lane xs 5) 1.0 0.0 "found_inf is set") (near n (lane xs 6) 0.0 0.0 "infinite norm clips to zero")
+    (run-ok st xs "GRAD_NORM_MULTI %st 0x1p0 0 1 %g")
+    (near n (lane xs 5) 0.0 0.0 "found_inf clears on the next round")
+    (near n (lane xs 6) 0.2 1e-6 "hex max_norm clips at 1.0")
+    (run-ok st xs "GRAD_NORM_MULTI %st 0x1p-1074 0 1 %g")
+    (near n (lane xs 6) 0.0 0.0 "exact hex f64 subnormal is nonzero before rounding to f32")
+    (let ((r (run st xs "GRAD_NORM_MULTI %st -0x1.8p-2 0 1 %g")))
+      (check n (and (equal (code-of r) "ERR_PARSE") (equal (rt/rterr-msg (cdr r)) "bad GRAD_NORM_MULTI arguments"))
+             "negative fractional hex max_norm parses but fails the range check"))
+    (rt/rt-state-destroy! st)
+    0))
+
+;; ---- EMB_BAG_MULTI and EMB_BAG_BWD_MULTI ----
+
+;; Inner product of two tensors.
+(def- inner ((x rt/TensorSlot) (y rt/TensorSlot) (i i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i (rt/tensorslot-numel x)) acc (inner x y (fx+ i 1) (f64+ acc (f64* (peek x i) (peek y i))))))
+
+;; Small bags by hand, then the adjoint identity <u, forward(T)> = <backward(u), T> for sums and means.
+(def- test-bags ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (xs (build st (list (vals "t" 0 (list 3 2) (list 1.0 2.0 10.0 20.0 100.0 200.0)) (vals "i" 2 (list 4) (list 2 0 1 500000000))
+                             (vals "o" 4 (list 4) (list 0 2 2 4)) (vals "w" 0 (list 4) (list 0.5 2.0 3.0 1.0))
+                             (rand "u" 0 (list 3 2) 1 9.0) (rand "u2" 0 (list 3 2) 1 9.0) (rand "d" 0 (list 3 2) 2 1.0)
+                             (rand "e" 0 (list 3 2) 3 9.0) (rand "e2" 0 (list 3 2) 3 9.0)) nil))
+         (u (slot xs "u")) (u2 (slot xs "u2")) (d (slot xs "d")) (tb (slot xs "t")))
+    (run-ok st xs "EMB_BAG_MULTI 2 sum %t %i %o %w %u 3 2 -1 3 mean %t %i %o none %u2 3 2 4 3")
+    (near n (peek u 0) 52.0 0.0 "weighted sum") (near n (peek u 1) 104.0 0.0 "weighted sum, column 1")
+    (near n (peek u 2) 0.0 0.0 "empty bag is zero") (near n (peek u 4) 30.0 0.0 "an index past the table is skipped")
+    (near n (peek u2 0) 50.5 0.0 "mean") (near n (peek u2 5) 10.0 0.0 "a skipped index still counts in the mean")
+    (run-ok st xs "EMB_BAG_BWD_MULTI 2 sum %d %i %o %w %e 3 2 -1 3 mean %d %i %o none %e2 3 2 4 3")
+    (near n (inner d u 0 0.0) (inner (slot xs "e") tb 0 0.0) 1e-4 "sum adjoint")
+    (near n (inner d u2 0 0.0) (inner (slot xs "e2") tb 0 0.0) 1e-4 "mean adjoint")
+    (rt/rt-state-destroy! st)
+    0))
+
+;; ---- ROWWISE_ADAGRAD_MULTI ----
+
+;; Mean of a tensor.
+(def- mean ((x rt/TensorSlot)) -> f64 !ffi (f64/ (row-total x 0 (rt/tensorslot-numel x) 0.0) (f64 (rt/tensorslot-numel x))))
+
+;; One row by hand, then stochastic rounding: every update lands on a neighbor of the exact value, the average is
+;; unbiased, a repeat is identical, and another plan position or table draws other bits.
+(def- test-adagrad ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (ones (repeat 1.0 4096 nil)) (gs (repeat 0.7 4096 nil))
+         (xs (build st (list (vals "w" 0 (list 2 2) (list 1.0 2.0 5.0 6.0)) (vals "g" 0 (list 2 2) (list 3.0 4.0 0.0 0.0))
+                             (vals "a" 0 (list 2) (list 0.0 7.0)) (state (list 12 5.0)) (vals "gg" 0 (list 1 4096) gs)
+                             (vals "p" 7 (list 1 4096) ones) (vals "q" 7 (list 1 4096) ones) (vals "r" 7 (list 1 4096) ones) (vals "s" 7 (list 1 4096) ones)
+                             (vals "c" 0 (list 1) nil) (vals "d" 0 (list 1) nil) (vals "e" 0 (list 1) nil) (vals "f" 0 (list 1) nil)) nil))
+         (w (slot xs "w")) (a (slot xs "a")))
+    (run-ok st xs "ROWWISE_ADAGRAD_MULTI none +0X1P-1 0x1p-27 -0x0p0 0 1 %w %g %a 2 2")
+    (near n (peek a 0) 12.5 0.0 "accumulator is the mean square")
+    (near n (peek w 0) (f64- 1.0 (f64/ 1.5 (f64sqrt 12.5))) 1e-6 "column 0") (near n (peek w 1) (f64- 2.0 (f64/ 2.0 (f64sqrt 12.5))) 1e-6 "column 1")
+    (near n (peek a 1) 7.0 0.0 "idle accumulator") (near n (peek w 2) 5.0 0.0 "idle row")
+    (let ((tail " 2 2 %p %gg %c 1 4096 %q %gg %d 1 4096"))
+      ;; Every column moves by lr = 0.0001, about a fifth of the f16 spacing below 1.
+      (run-ok st xs (cat "ROWWISE_ADAGRAD_MULTI %st 0.0001 1e-12 0" tail))
+      (run-ok st xs "ROWWISE_ADAGRAD_MULTI %st 0.0001 1e-12 0 2 1 %r %gg %e 1 4096")
+      (run-ok st xs "ROWWISE_ADAGRAD_MULTI %st 0.0001 1e-12 0 2 1 %s %gg %f 1 4096 op=1"))
+    (let ((p (slot xs "p")) (q (slot xs "q")) (r (slot xs "r")) (s1 (slot xs "s")))
+      (near n (mean p) 0.9999 2e-5 "stochastic rounding is unbiased")
+      (check n (neighbors? p 0) "every weight is one of the two neighbors")
+      (check n (fx= (hash-slot p 0) (hash-slot r 0)) "a repeat draws the same bits")
+      (check n (not (fx= (hash-slot p 0) (hash-slot q 0))) "tables draw different bits")
+      (check n (not (fx= (hash-slot p 0) (hash-slot s1 0))) "plan positions draw different bits"))
+    (rt/rt-state-destroy! st)
+    0))
+
+;; n copies of x.
+(def- repeat ((x any) (n i64) (acc (list any))) -> (list any) (if (fx= n 0) acc (repeat x (fx- n 1) (cons x acc))))
+
+;; True when every element is 1 or the next f16 below it.
+(def- neighbors? ((x rt/TensorSlot) (i i64)) -> bool !ffi
+  (or (fx>= i (rt/tensorslot-numel x))
+      (and (or (f64= (peek x i) 1.0) (f64= (peek x i) 0.99951171875)) (neighbors? x (fx+ i 1)))))
+
+;; ---- MUON_GNS_MULTI_STEP ----
+
+;; Element (i, j) of W W^T for a wide 8 x 24 matrix.
+(def- gram ((w rt/TensorSlot) (i i64) (j i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx>= k 24) acc (gram w i j (fx+ k 1) (f64+ acc (f64* (peek w (fx+ (fx* i 24) k)) (peek w (fx+ (fx* j 24) k)))))))
+
+;; From zero weights with lr 1 and no momentum the step is minus the orthogonalized gradient. The iteration holds
+;; singular values between about 0.7 and 1.2 instead of converging to 1, so W W^T is only roughly I.
+(def- each-gram ((n i64) (w rt/TensorSlot) (i i64)) -> i64 !ffi
+  (if (fx>= i 64) 0
+    (let ((r (fx/ i 8)) (c (fxmod i 8)))
+      (near n (gram w r c 0 0.0) (if (fx= r c) 1.0 0.0) 0.5 "orthogonal rows")
+      (each-gram n w (fx+ i 1)))))
+
+;; Requires a tall result to be the transpose of the wide one times sqrt(3), its aspect scale.
+(def- each-transposed ((n i64) (w rt/TensorSlot) (v rt/TensorSlot) (i i64)) -> i64 !ffi
+  (if (fx>= i 192) 0
+    (progn
+      (near n (peek v (fx+ (fx* (fxmod i 24) 8) (fx/ i 24))) (f64* (peek w i) (f64sqrt 3.0)) 1e-5 "tall matrix")
+      (each-transposed n w v (fx+ i 1)))))
+
+;; Writes the transpose of an 8 x 24 f32 matrix.
+(def- transpose! ((dst rt/TensorSlot) (src rt/TensorSlot) (i i64)) -> i64 !ffi
+  (if (fx>= i 192) 0
+    (progn (poke! (rt/tensorslot-host-ptr dst) 0 (fx+ (fx* (fxmod i 24) 8) (fx/ i 24)) (peek src i)) (transpose! dst src (fx+ i 1)))))
+
+;; Orthogonality, the tall case, and the norm round that a clipped step needs and consumes.
+(def- test-muon ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (z (list 8 24))
+         (xs (build st (list (state nil) (vals "w" 0 z nil) (rand "g" 0 z 11 1.0) (vals "b" 0 z nil) (vals "v" 0 (list 24 8) nil)
+                             (vals "h" 0 (list 24 8) nil) (vals "c" 0 (list 24 8) nil)) nil))
+         (line "MUON_GNS_MULTI_STEP %st 1 0 5 1e-7 0 1 1 %w %g %b %w 8 24"))
+    (transpose! (slot xs "h") (slot xs "g") 0)
+    (run-ok st xs "MUON_GNS_MULTI_STEP none 0x1p0 0x0p0 0x8 0x1p-24 0x0 0 2 %w %g %b %w 8 24 %v %h %c %v 24 8")
+    (each-gram n (slot xs "w") 0)
+    (each-transposed n (slot xs "w") (slot xs "v") 0)
+    (check n (eq (car (run st xs line)) 'err) "a clipped step needs a norm round")
+    (run-ok st xs "GRAD_NORM_MULTI %st 1 0 1 %g")
+    (run-ok st xs line)
+    (check n (fx= (ffi-read-u8 (rt/tensorslot-host-ptr (slot xs "st")) 96) 0) "the step consumes the round")
+    (check n (eq (car (run st xs line)) 'err) "a round serves one step")
+    (rt/rt-state-destroy! st)
+    0))
+
+;; ---- VIEW ----
+
+;; Highest slot number ever used in a state. It stops growing once every slot of a round is given back.
+(def- slots-used ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 104))
+
+;; Frees a named tensor.
+(def- drop! ((st rt/RtState) (xs (list (pair str rt/TensorSlot))) (name str)) -> i64 !ffi
+  (progn (must "free" (rt/rt-tensor-free! st (rt/tensorslot-handle (slot xs name)))) 0))
+
+;; Runs a line and adds its output to the named tensors.
+(def- keep ((st rt/RtState) (xs (list (pair str rt/TensorSlot))) (name str) (line str)) -> (list (pair str rt/TensorSlot)) !ffi
+  (cons (cons name (run-ok st xs line)) xs))
+
+;; Bit patterns survive, the bounds are inclusive of an empty tail, and a view outlives its source.
+(def- test-view ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (xs (build st (list (vals "x" 2 (list 2 3) (list 1 -2 2143289345 -4194303 5 6))) nil))
+         (x (slot xs "x")) (v (run-ok st xs "VIEW h:%x i32 2 3")))
+    (check n (equal (rt/tensorslot-shape v) (list 3)) "view shape")
+    (check n (fx= (rt/tensorslot-host-ptr v) (fx+ (rt/tensorslot-host-ptr x) 8)) "a view is not a copy")
+    (check n (fx= (ffi-read-i32 (rt/tensorslot-host-ptr v) 0) 2143289345) "view keeps bits")
+    (check n (fx= (ffi-read-i32 (rt/tensorslot-host-ptr v) 4) -4194303) "view keeps bits, element 1")
+    (check n (fx= (rt/tensorslot-numel (run-ok st xs "VIEW %x i32 6 0")) 0) "empty view at the end")
+    (must "free source" (rt/rt-tensor-free! st (rt/tensorslot-handle x)))
+    (check n (fx= (ffi-read-i32 (rt/tensorslot-host-ptr v) 8) 5) "a view outlives its source")
+    (rt/rt-state-destroy! st)
+    0))
+
+;; An update of the source shows in its view and in a view of that view: 1 - 0.1 * 1 / (sqrt(1) + 1e-5). Then the
+;; tensors go one at a time, with a verb after each so that memory released too early would be reused or reported.
+(def- test-view-sharing ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (xs (build st (list (vals "w" 0 (list 3 1) (list 5.0 1.0 7.0)) (vals "g" 0 (list 3 1) (list 0.0 1.0 0.0)) (vals "a" 0 (list 3) nil) (vals "s" 0 (list 64) nil)) nil))
+         (xs (keep st xs "v" "VIEW %w f32 1 2")) (xs (keep st xs "u" "VIEW %v f32 0 1")))
+    (near n (peek (slot xs "v") 0) 1.0 0.0 "view before the update")
+    (run-ok st xs "ROWWISE_ADAGRAD_MULTI none 0.1 0.00001 0 0 1 %w %g %a 3 1")
+    (near n (peek (slot xs "w") 1) 0.9000009894371033 0.0 "updated source")
+    (near n (peek (slot xs "v") 0) 0.9000009894371033 0.0 "the update shows in the view")
+    (near n (peek (slot xs "u") 0) 0.9000009894371033 0.0 "the update shows in a view of the view")
+    (drop! st xs "w")
+    (run-ok st xs "VIEW %g f32 0 3")
+    (near n (peek (run-ok st xs "VIEW %v f32 1 1") 0) 7.0 0.0 "a view can be viewed after its source is gone")
+    (drop! st xs "v")
+    (run-ok st xs "GRAD_NORM_MULTI %s 1 0 1 %u")
+    (near n (peek (slot xs "u") 0) 0.9000009894371033 0.0 "a view of a view outlives both")
+    (check n (equal (code-of (run st xs "VIEW %v f32 0 1")) "ERR_STALE_HANDLE") "a freed view is stale")
+    (check n (equal (code-of (run st xs "VIEW %w f32 0 1")) "ERR_STALE_HANDLE") "a freed source is stale")
+    (rt/rt-state-destroy! st)
+    0))
+
+;; Views of one tensor, numbered from i.
+(def- open-views ((st rt/RtState) (xs (list (pair str rt/TensorSlot))) (i i64) (k i64) (acc (list rt/TensorSlot))) -> (list rt/TensorSlot) !ffi
+  (if (fx>= i k) (reverse acc)
+    (open-views st xs (fx+ i 1) k (cons (run-ok st xs (cat "VIEW %x f32 " (str i) " 1")) acc))))
+
+;; Checks that view i still reads i, then frees it if i mod 3 is r. Returns the views left.
+(def- close-views ((n i64) (st rt/RtState) (vs (list rt/TensorSlot)) (r i64) (acc (list rt/TensorSlot))) -> (list rt/TensorSlot) !ffi
+  (if (null vs) (reverse acc)
+    (let* ((v (car vs)) (i (f64->int (peek v 0))))
+      (check n (and (fx>= i 0) (fx< i 300)) "a view keeps its value")
+      (if (fx= (fxmod i 3) r)
+        (progn (must "free view" (rt/rt-tensor-free! st (rt/tensorslot-handle v))) (close-views n st (cdr vs) r acc))
+        (close-views n st (cdr vs) r (cons v acc))))))
+
+;; Runs k harmless verbs, each of which releases memory that has no handle left.
+(def- settle ((st rt/RtState) (xs (list (pair str rt/TensorSlot))) (k i64)) -> i64 !ffi
+  (if (fx= k 0) 0 (progn (must "settle" (rt/rt-tensor-free! st (rt/tensorslot-handle (run-ok st xs "VIEW %y f32 0 0")))) (settle st xs (fx- k 1)))))
+
+;; Every view is still known as one: a verb that would write to it refuses.
+(def- all-read-only? ((st rt/RtState) (xs (list (pair str rt/TensorSlot))) (vs (list rt/TensorSlot))) -> bool !ffi
+  (or (null vs)
+      (let ((r (run st (cons (cons "w" (car vs)) xs) "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 1 %w %y %z 1 1")))
+        (and (equal (code-of r) "ERR_INVALID_ARG") (all-read-only? st xs (cdr vs))))))
+
+;; 300 views of one tensor, freed in thirds with the source in between. Later rounds must not need more slots than the
+;; first ones, which shows that memory and its bookkeeping are given back while the session goes on.
+(def- view-rounds ((n i64) (st rt/RtState) (round i64) (used i64)) -> i64 !ffi
+  (if (fx= round 6) 0
+    (let* ((xs (build st (list (vals "x" 0 (list 300) (count-up 299 nil)) (vals "y" 0 (list 1) nil) (vals "z" 0 (list 1) nil)) nil))
+           (vs (open-views st xs 0 300 nil))
+           (vs (close-views n st vs 1 nil)))
+      (check n (fx= (length vs) 200) "a third of the views is gone")
+      (drop! st xs "x")
+      (settle st xs 40)
+      (check n (all-read-only? st xs vs) "the other views are still views")
+      (check n (null (close-views n st (close-views n st vs 0 nil) 2 nil)) "every view is gone")
+      (settle st xs 40)
+      (drop! st xs "y")
+      (drop! st xs "z")
+      (check n (fx= (live st) 0) "views leave no tensor behind")
+      (check n (or (fx< round 2) (fx= (slots-used st) used)) "views leave no slot behind")
+      (view-rounds n st (fx+ round 1) (slots-used st)))))
+
+;; 0.0, 1.0, .. i.
+(def- count-up ((i i64) (acc (list any))) -> (list any) (if (fx< i 0) acc (count-up (fx- i 1) (cons (f64 i) acc))))
+
+;; One source and one view, freed in either order. Two slots and their bookkeeping serve every round.
+(def- view-pairs ((n i64) (st rt/RtState) (round i64)) -> i64 !ffi
+  (if (fx= round 200) (check n (fx< (slots-used st) 12) "slots are reused from round to round")
+    (let* ((xs (build st (list (vals "x" 0 (list 9) (list 3.0))) nil)) (xs (keep st xs "v" "VIEW %x f32 0 9")) (odd (fx= (fxand round 1) 1)))
+      (drop! st xs (if odd "x" "v"))
+      (near n (peek (slot xs (if odd "v" "x")) 0) 3.0 0.0 "the other one still works")
+      (drop! st xs (if odd "v" "x"))
+      (view-pairs n st (fx+ round 1)))))
+
+;; VIEW in a session whose tensor table has room for a few more slots only. The table is made to look full by moving
+;; its high-water mark to the limit, and each tensor freed in advance leaves one free slot.
+(def- view-when-full ((n i64) (st rt/RtState) (free i64) (want str)) -> i64 !ffi
+  (let* ((raw (rt/rtstate-raw st)) (xs (build st (list (vals "x" 0 (list 2) (list 3.0 4.0)) (vals "y" 0 (list 1) nil)) nil))
+         (spare (build st (take-specs free (list (vals "a" 0 (list 1) nil) (vals "b" 0 (list 1) nil) (vals "c" 0 (list 1) nil))) nil)))
+    (free-first! st spare free)
+    (let ((used (slots-used st)) (count (live st)))
+      (ffi-write-i64 raw 104 1048576)
+      (let ((r (run st xs "VIEW %x f32 1 1")))
+        (ffi-write-i64 raw 104 used)
+        (check n (equal (code-of r) want) (cat "VIEW with " (str free) " free slots: " (code-of r)))
+        (check n (fx= (live st) (if (equal want "") (fx+ count 1) count)) "a failed VIEW leaves no tensor behind")
+        (check n (eq (rt/rt-tensor-borrowed? st (rt/tensorslot-handle (slot xs "x"))) (equal want "")) "a failed VIEW leaves its source alone")
+        (near n (peek (run-ok st xs "VIEW %x f32 1 1") 0) 4.0 0.0 "VIEW after the table has room again")
+        ;; Three slots in all, or one for a second view.
+        (check n (fx= (slots-used st) (fx+ used (if (equal want "") 1 (fx- 3 free)))) "a failed VIEW gives its slots back")))))
+
+;; First k specs.
+(def- take-specs ((k i64) (xs (list Spec))) -> (list Spec) (if (fx= k 0) nil (cons (car xs) (take-specs (fx- k 1) (cdr xs)))))
+
+;; Every slot that the first VIEW needs, for the ledger, the pin and the view, can be the one that is missing.
+(def- test-view-full ((n i64) (free i64)) -> i64 !ffi
+  (if (fx> free 3) 0
+    (let ((st (rt/rt-state-new 1)))
+      (view-when-full n st free (if (fx= free 3) "" "ERR_OOM"))
+      (rt/rt-state-destroy! st)
+      (test-view-full n (fx+ free 1)))))
+
+;; View bookkeeping over many handles, and a session that ends with sources and views in every stage.
+(def- test-view-lifetime ((n i64)) -> i64 !ffi
+  (let ((a (rt/rt-state-new 1)) (b (rt/rt-state-new 1)) (c (rt/rt-state-new 1)))
+    (view-rounds n a 0 0)
+    (view-pairs n b 0)
+    (let* ((xs (build c (list (vals "x" 0 (list 300) nil) (vals "y" 0 (list 4) nil) (vals "z" 0 (list 4) nil)) nil))
+           (vs (open-views c xs 0 100 nil)))
+      (run-ok c xs "VIEW %y f32 0 4")
+      (run-ok c xs "VIEW %z f32 1 1")
+      (drop! c xs "x")
+      (drop! c xs "z")
+      (check n (fx= (live c) (fx+ (length vs) 3)) "only views and one source are left"))
+    (rt/rt-state-destroy! a) (rt/rt-state-destroy! b) (rt/rt-state-destroy! c)
+    0))
+
+;; Adds a borrowed tensor that starts off bytes into another one.
+(def- slice ((st rt/RtState) (xs (list (pair str rt/TensorSlot))) (name str) (of str) (off i64) (dt i64) (shape (list i64)))
+  -> (list (pair str rt/TensorSlot)) !ffi
+  (let ((p (fx+ (rt/tensorslot-host-ptr (slot xs of)) off)))
+    (cons (cons name (must name (rt/rt-tensor-alloc-borrowed! st dt shape p))) xs)))
+
+;; Every operand that a verb writes refuses a view, and a verb that only reads it takes one. Memory that the runtime
+;; doesn't own can be viewed too.
+(def- test-view-read-only ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (m (list 2 2)) (one (list 1))
+         (xs (build st (list (rand "a" 0 m 1 1.0) (rand "b" 0 m 2 1.0) (rand "c" 0 m 3 1.0) (vals "s" 0 (list 64) nil) (vals "r" 0 (list 2) nil)
+                             (vals "i" 2 (list 2) (list 0 1)) (vals "o" 2 (list 3) (list 0 1 2)) (vals "p" 0 one nil) (vals "q" 0 one nil)
+                             (vals "z" 2 (list 2) nil) (vals "n" 2 one (list 1))) nil))
+         (xs (keep st xs "va" "VIEW %a f32 0 4")) (xs (keep st xs "vs" "VIEW %s f32 0 64")) (xs (keep st xs "vr" "VIEW %r f32 0 2"))
+         (xs (keep st xs "vp" "VIEW %p f32 0 1")) (xs (keep st xs "vv" "VIEW %va f32 0 4")) (xs (slice st xs "t" "b" 4 0 (list 2)))
+         (xs (keep st xs "vt" "VIEW %t f32 1 1")) (e "ERR_INVALID_ARG"))
+    (check n (fx= (rt/tensorslot-host-ptr (slot xs "vt")) (fx+ (rt/tensorslot-host-ptr (slot xs "b")) 8)) "view of a borrowed tensor")
+    (each-rejected n st xs (hash-all xs 0)
+      (list (cons "GRAD_NORM_MULTI %vs 1 0 1 %b" e) (cons "LT_GEMM bgradb %b %c %vr 2 2 2 0 0" e)
+            (cons "EMB_BAG_MULTI 1 sum %b %i %o none %va 2 2 -1 2" e) (cons "EMB_BAG_BWD_MULTI 1 sum %b %i %o none %vv 2 2 -1 2" e)
+            (cons "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 1 %va %b %r 2 2" e) (cons "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 1 %b %c %vr 2 2" e)
+            (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %va %b %c %va 2 2" e) (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %a %b %c %va 2 2" e)
+            (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %b %c %va %b 2 2" e) (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 8 1 %b %va %c %b 2 2" e)
+            (cons "MUON_GNS_MULTI_STEP %vs 1 0 2 1e-7 0 0 1 %a %b %c %a 2 2" e)
+            (cons "PAGED_ATTN_APPEND %q %q %q %vp %p %z %n %z 1 1 2 1 1 1" e) (cons "PAGED_ATTN_APPEND %q %q %q %p %vp %z %n %z 1 1 2 1 1 1" e)))
+    (run-ok st xs "GRAD_NORM_MULTI %s 1 0 2 %va %vv")
+    (run-ok st xs "LT_GEMM none %va %vv none 2 2 2 0 0")
+    (run-ok st xs "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %b %va %c %b 2 2")
+    (run-ok st xs "EMB_BAG_MULTI 1 sum %va %i %o none %c 2 2 -1 2")
+    (rt/rt-state-destroy! st)
+    0))
+
+;; ---- Overlapping operands ----
+
+;; Lines whose written operand shares part of its bytes with another one. mem is one block that all operands come from,
+;; so no two of them start at the same address unless the line says so.
+(def- overlapping () -> (list (pair str str))
+  (append
+    (list
+      ;; An append through any of these would change the page table, the length or the write position. The table at the
+      ;; start of the K pool used to become page 1065353216, the bits of 1.0.
+      (cons "PAGED_ATTN_APPEND %q %q %q %k %v %k0 %n %z 1 1 1 1 1 1" "ALIAS_ERR") (cons "PAGED_ATTN_APPEND %q %q %q %k %v %k3 %n %z 1 1 1 1 1 1" "ALIAS_ERR")
+      (cons "PAGED_ATTN_APPEND %q %q %q %k %v %v0 %n %z 1 1 1 1 1 1" "ALIAS_ERR") (cons "PAGED_ATTN_APPEND %q %q %q %k %v %z1 %v1 %z 1 1 1 1 1 1" "ALIAS_ERR")
+      (cons "PAGED_ATTN_APPEND %q %q %q %k %v %z1 %n %kz 1 1 1 1 1 1" "ALIAS_ERR") (cons "PAGED_ATTN_APPEND %q %q %q %k %v %z1 %n %vz 1 1 1 1 1 1" "ALIAS_ERR")
+      (cons "PAGED_ATTN_APPEND %f3 %q %q %k %v %z1 %n %z 1 1 1 1 1 1" "ALIAS_ERR") (cons "PAGED_ATTN_APPEND %q %f3 %q %k %v %z1 %n %z 1 1 1 1 1 1" "ALIAS_ERR")
+      (cons "PAGED_ATTN_APPEND %q %q %f3 %k %v %z1 %n %z 1 1 1 1 1 1" "ALIAS_ERR") (cons "PAGED_ATTN_APPEND %q %q %q %k %mid %z1 %n %z 1 1 1 1 1 1" "ALIAS_ERR")
+      ;; A gradient inside the state, across its start and across its end.
+      (cons "GRAD_NORM_MULTI %st 1 0 1 %g6" "ERR_INVALID_ARG") (cons "GRAD_NORM_MULTI %st 1 0 2 %q %g6" "ERR_INVALID_ARG")
+      (cons "GRAD_NORM_MULTI %st 1 0 2 %head %head1" "ERR_INVALID_ARG") (cons "GRAD_NORM_MULTI %st 1 0 1 %tail1" "ERR_INVALID_ARG")
+      (cons "GRAD_NORM_MULTI %st 1 0 1 %half" "ERR_INVALID_ARG")
+      (cons "LT_GEMM bgradb %a4 %b4 %a2 2 2 2 0 0" "SHAPE_MISMATCH") (cons "LT_GEMM bgrada %a4 %b4 %b2 2 2 2 0 0" "SHAPE_MISMATCH")
+      (cons "LT_GEMM drelu_bgrad %a4 %b4 %d2 %mask 2 2 2 0 0" "SHAPE_MISMATCH"))
+    (list
+      (cons "EMB_BAG_MULTI 1 sum %a3 %i %o none %a2 3 1 2 2" "ERR_INVALID_ARG") (cons "EMB_BAG_MULTI 1 sum %b3 %i %o none %oi 3 1 2 2" "ERR_INVALID_ARG")
+      (cons "EMB_BAG_MULTI 1 sum %b3 %i %o none %ii 3 1 2 2" "ERR_INVALID_ARG") (cons "EMB_BAG_MULTI 1 sum %b3 %i %o %a3 %a2 3 1 2 2" "ERR_INVALID_ARG")
+      (cons "EMB_BAG_MULTI 2 sum %b3 %i %o none %a2 3 1 2 2 sum %b3 %i %o none %a12 3 1 2 2" "ERR_INVALID_ARG")
+      (cons "EMB_BAG_MULTI 2 sum %b3 %i %o none %a2 3 1 2 2 sum %a3 %i %o none %d2 3 1 2 2" "ERR_INVALID_ARG")
+      (cons "EMB_BAG_BWD_MULTI 1 sum %a2 %i %o none %a3 3 1 2 2" "ERR_INVALID_ARG")
+      (cons "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 1 %a3 %a13 %b3 3 1" "ERR_INVALID_ARG") (cons "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 1 %a3 %b3 %a13 3 1" "ERR_INVALID_ARG")
+      (cons "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 2 %a2 %q2 %d2 2 1 %a12 %q2 %b2 2 1" "ERR_INVALID_ARG")
+      (cons "ROWWISE_ADAGRAD_MULTI %st 1 1 0 0 1 %tail1 %q %q 1 1" "ERR_INVALID_ARG") (cons "ROWWISE_ADAGRAD_MULTI %st 1 1 0 0 1 %g6 %b3 %a3 1 1" "ERR_INVALID_ARG")
+      (cons "MUON_GNS_MULTI_STEP none 1 0 1 1e-7 0 0 1 %a3 %b3 %q3 %a13 1 3" "ERR_INVALID_ARG") (cons "MUON_GNS_MULTI_STEP none 1 0 1 1e-7 0 0 1 %a3 %a13 %b3 %a3 1 3" "ERR_INVALID_ARG")
+      (cons "MUON_GNS_MULTI_STEP none 1 0 1 1e-7 0 0 1 %a3 %b3 %a13 %a3 1 3" "ERR_INVALID_ARG") (cons "MUON_GNS_MULTI_STEP none 1 0 1 1e-7 0 0 1 %a3 %q3 %b3 %b13 1 3" "ERR_INVALID_ARG")
+      (cons "MUON_GNS_MULTI_STEP %st 1 0 1 1e-7 0 0 1 %g6 %q %q2 %g6 1 1" "ERR_INVALID_ARG")
+      ;; Two tensors may read one gradient, but not when the step clears it.
+      (cons "MUON_GNS_MULTI_STEP none 1 0 1 1e-7 0 8 2 %a2 %q12 %d2 %a2 1 2 %b2 %q12 %x2 %b2 1 2" "ERR_INVALID_ARG"))))
+
+;; Operands of one block: pools k and v of four blocks and the slices around them, then an optimizer state with
+;; gradients about its edges, then small matrices.
+(def- block-slices ((st rt/RtState) (xs (list (pair str rt/TensorSlot)))) -> (list (pair str rt/TensorSlot)) !ffi
+  (let* ((f 0) (i 2) (one (list 1)) (two (list 2)) (three (list 3)) (four (list 4))
+         (xs (slice st xs "k" "mem" 0 f four)) (xs (slice st xs "v" "mem" 20 f four)) (xs (slice st xs "mid" "mem" 12 f four))
+         (xs (slice st xs "k0" "mem" 0 i one)) (xs (slice st xs "k3" "mem" 12 i one)) (xs (slice st xs "kz" "mem" 8 i two))
+         (xs (slice st xs "f3" "mem" 12 f one)) (xs (slice st xs "gap" "mem" 16 i one)) (xs (slice st xs "v0" "mem" 20 i one))
+         (xs (slice st xs "v1" "mem" 32 i one)) (xs (slice st xs "vz" "mem" 24 i two)) (xs (slice st xs "after" "mem" 36 i two))
+         (xs (slice st xs "st" "big" 32 f (list 64))) (xs (slice st xs "g6" "big" 56 f one)) (xs (slice st xs "head" "big" 0 f (list 8)))
+         (xs (slice st xs "head1" "big" 0 f (list 9))) (xs (slice st xs "tail" "big" 288 f (list 8))) (xs (slice st xs "tail1" "big" 284 f one))
+         (xs (slice st xs "half" "big" 28 8 three)) (xs (slice st xs "a4" "sm" 0 f four)) (xs (slice st xs "b4" "sm" 16 f four))
+         (xs (slice st xs "a2" "sm" 4 f two)) (xs (slice st xs "a12" "sm" 8 f two)) (xs (slice st xs "b2" "sm" 20 f two))
+         (xs (slice st xs "a3" "sm" 0 f three)) (xs (slice st xs "a13" "sm" 4 f three)) (xs (slice st xs "b3" "sm" 16 f three))
+         (xs (slice st xs "b13" "sm" 20 f three)) (xs (slice st xs "d2" "sm" 32 f two)) (xs (slice st xs "mask" "sm" 36 9 (list 32)))
+         (xs (slice st xs "x2" "sm" 72 f two)) (xs (slice st xs "ii" "i" 4 f two)))
+    (slice st xs "oi" "o" 4 f two)))
+
+;; Overlaps are refused before anything is written, and operands that only touch, or are only read, are not overlaps.
+(def- test-overlap ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (xs (build st (list (vals "mem" 0 (list 11) (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.401298464324817e-45)) (rand "sm" 0 (list 20) 1 1.0)
+                             (vals "big" 0 (list 80) nil) (vals "q" 0 (list 1) (list 1.0)) (vals "z" 2 (list 2) nil) (vals "z1" 2 (list 1) nil)
+                             (vals "n" 2 (list 1) (list 1)) (vals "i" 2 (list 3) (list 0 1 0)) (vals "o" 2 (list 3) (list 0 1 2))
+                             (vals "q2" 0 (list 2) (list 1.0 2.0)) (vals "q3" 0 (list 3) (list 1.0 2.0 3.0))) nil))
+         (xs (slice st (block-slices st xs) "q12" "q3" 4 0 (list 2))))
+    (each-rejected n st xs (hash-all xs 0) (overlapping))
+    ;; The page table lies between the two pools and the write position right behind them.
+    (near n (peek (run-ok st xs "PAGED_ATTN_APPEND %q %q %q %k %v %gap %n %after 1 1 1 1 1 1") 0) 1.0 0.0 "neighbors of a pool")
+    (check n (fx= (ffi-read-i32 (rt/tensorslot-host-ptr (slot xs "gap")) 0) 0) "the page table is intact")
+    (run-ok st xs "GRAD_NORM_MULTI %st 1 0 2 %head %tail")
+    (near n (peek (slot xs "st") 4) 0.0 0.0 "norm of the gradients on both sides of the state")
+    (run-ok st xs "GRAD_NORM_MULTI %st 1 0 3 %q3 %q3 %q12")
+    (run-ok st xs "LT_GEMM bgradb %a4 %b4 %d2 2 2 2 0 0")
+    (run-ok st xs "EMB_BAG_MULTI 2 sum %b3 %i %o none %a2 3 1 2 2 sum %b3 %i %o none %d2 3 1 2 2")
+    (near n (peek (slot xs "a2") 1) (peek (slot xs "b3") 1) 0.0 "tables that share a source")
+    (run-ok st xs "MUON_GNS_MULTI_STEP none 1 0 1 1e-7 0 0 1 %a3 %q3 %b3 %a3 1 3")
+    (run-ok st xs "MUON_GNS_MULTI_STEP none 1 0 1 1e-7 0 0 2 %a2 %q12 %d2 %a2 1 2 %b2 %q12 %x2 %b2 1 2")
+    (rt/rt-state-destroy! st)
+    0))
+
+;; ---- Empty operands ----
+
+;; Tensors without elements may have no memory. Their other dimension costs nothing, however large it is.
+(def- test-empty ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1))
+         (xs (build st (list (state nil) (vals "o" 2 (list 1) nil) (vals "t" 0 (list 2 1) (list 3.0 4.0)) (vals "i" 2 (list 2) (list 0 1))
+                             (vals "p" 2 (list 2) (list 0 2)) (vals "u" 0 (list 1) nil)) nil))
+         (none (lambda (name dt) (cons name (must name (rt/rt-tensor-alloc-borrowed! st dt (list 0) 0)))))
+         (xs (cons (none "e" 0) (cons (none "ei" 2) xs))) (v (run-ok st xs "VIEW %e f32 0 0")))
+    (check n (and (equal (rt/tensorslot-shape v) (list 0)) (fx= (rt/tensorslot-nbytes v) 0)) "view of an empty tensor")
+    (check n (equal (code-of (run st xs "VIEW %e f32 0 1")) "ERR_INVALID_ARG") "nothing to view in an empty tensor")
+    (run-ok st xs "GRAD_NORM_MULTI %st 1 0 2 %e %t")
+    (near n (peek (slot xs "st") 4) 5.0 0.0 "an empty gradient adds nothing")
+    (run-ok st xs "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 1 %e %e %e 0 3")
+    (run-ok st xs "EMB_BAG_MULTI 1 sum %e %ei %o none %e 0 20000000000 0 0")
+    (run-ok st xs "EMB_BAG_BWD_MULTI 1 sum %e %ei %o none %e 0 20000000000 0 0")
+    (run-ok st xs "EMB_BAG_MULTI 3 sum %e %ei %o none %e 0 1152921504606846975 0 0 sum %t %i %p none %u 2 1 2 1 mean %e %ei %o none %e 0 20000000000 0 0")
+    (near n (peek (slot xs "u") 0) 7.0 0.0 "a table between two empty ones")
+    (rt/rt-state-destroy! st)
+    0))
+
+;; ---- Locale ----
+
+;; Literals parse and round the same when the process uses a decimal comma. Takes the first locale that exists.
+(def- test-locale ((n i64) (names (list str))) -> i64 (!ffi !io)
+  (cond
+    ((null names) (print "[SKIP] CPU_FUSED literals: comma locale not found") 0)
+    ((= (t-setlocale 6 (car names)) 0) (test-locale n (cdr names)))
+    (t
+     (let* ((st (rt/rt-state-new 1)) (xs (build st (list (vals "z" 0 (list 1) nil)) nil))
+            (lit (lambda (x) (peek (run-ok st xs (cat "CPU_FUSED 1 1 input:0:1 lit:" x " add:0:1:1 -- %z")) 0))))
+       ;; The process does read a decimal comma now, or this section would show nothing.
+       (near n (t-strtod "1,5" 0) 1.5 0.0 "the locale has a decimal comma")
+       ;; Just below the midpoint of two f32 values. Rounding to f64 first would land on it and then go up.
+       (near n (lit "1.00000017881393432617187499") 1.00000011920928955078125 0.0 "one rounding under a comma locale")
+       (near n (lit "-1.5") -1.5 0.0 "a decimal point under a comma locale")
+       (check n (equal (code-of (run st xs "CPU_FUSED 1 1 input:0:1 lit:1,5 add:0:1:1 -- %z")) "ERR_PARSE") "a decimal comma is malformed")
+       (t-setlocale 6 "C")
+       (rt/rt-state-destroy! st)
+       0))))
+
+;; ---- Rejected lines ----
+
+;; Lines that must fail, with their error codes.
+(def- rejected () -> (list (pair str str))
+  (append
+    (list
+      (cons "CPU_FUSED 1 6 input:0:1 neg:2:1 -- %x" "ERR_PARSE") (cons "CPU_FUSED 1 6 input:0:9 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6" "ERR_PARSE") (cons "CPU_FUSED 1 6 input:0 -- %x" "ERR_PARSE") (cons "CPU_FUSED 1 6 input:1:1 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1" "ERR_PARSE") (cons "CPU_FUSED 2 6 input:0:3 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 0 6 input:0:1 -- %x" "ERR_PARSE") (cons "CPU_FUSED 4294967296 4294967296 input:0:3 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1 wide:0:1 -- %x" "ERR_PARSE") (cons "CPU_FUSED 1 6 input:0:1 neg:0:1: -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1 lit:1e39 add:0:1:1 -- %x" "ERR_PARSE") (cons "CPU_FUSED 1 6 input:0:1 lit:1x add:0:1:1 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1 lit:1e999 add:0:1:1 -- %x" "ERR_PARSE") (cons "CPU_FUSED 1 6 input:0:1 lit:1e-50 add:0:1:1 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1 lit:0x1p add:0:1:1 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1 lit:0x1p-200 add:0:1:1 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1 lit:nan(1)x add:0:1:1 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1 lit:nan(1-2) add:0:1:1 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1 lit64:1 add:0:1:1 -- %x" "ERR_PARSE") (cons "CPU_FUSED 1 6 input:0:1 widen:0:1 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1 narrow:0:1 -- %x" "ERR_PARSE") (cons "CPU_FUSED 1 6 input:0:1 widen:0:1 exp:1:1 narrow:2:1 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:0:1 neg:0:0 -- %x" "ERR_PARSE") (cons "CPU_FUSED 1 6 input:0:1 sum:0 add:0:1:3 -- %x" "ERR_PARSE")
+      (cons "CPU_FUSED 1 5 input:0:1 -- %x" "SHAPE_MISMATCH") (cons "CPU_FUSED 1 6 input:0:1 -- %i6" "SHAPE_MISMATCH")
+      (cons "CPU_FUSED 1 6 input:0:1 -- 999" "ERR_STALE_HANDLE")
+      (cons "VIEW %x f32 0" "ERR_PARSE") (cons "VIEW %x f32 -1 1" "ERR_PARSE") (cons "VIEW %x f33 0 1" "ERR_PARSE")
+      (cons "VIEW %x i32 0 1" "ERR_INVALID_ARG") (cons "VIEW %x f32 6 1" "ERR_INVALID_ARG") (cons "VIEW %x f32 7 0" "ERR_INVALID_ARG")
+      (cons "VIEW 0 f32 0 1" "ERR_STALE_HANDLE") (cons "VIEW r:0 f32 0 1" "ERR_PARSE") (cons "VIEW %x f32 1152921504606846975 1" "ERR_INVALID_ARG")
+      (cons "VIEW %x f32 99999999999999999999 1" "ERR_PARSE")
+      ;; Any unsigned 64-bit handle is well-formed. 2^60 is the first that is no fixnum.
+      (cons "VIEW 1152921504606846975 f32 0 1" "ERR_STALE_HANDLE") (cons "VIEW 1152921504606846976 f32 0 1" "ERR_STALE_HANDLE")
+      (cons "VIEW h:18446744073709551615 f32 0 1" "ERR_STALE_HANDLE") (cons "VIEW 18446744073709551616 f32 0 1" "ERR_PARSE")
+      (cons "VIEW 99999999999999999999999 f32 0 1" "ERR_PARSE") (cons "VIEW -1 f32 0 1" "ERR_PARSE") (cons "VIEW h: f32 0 1" "ERR_PARSE")
+      (cons "CPU_FUSED 1 6 input:h:1152921504606846976:1" "ERR_STALE_HANDLE") (cons "CPU_FUSED 1 6 input:h:18446744073709551616:1" "ERR_PARSE")
+      (cons "LT_GEMM none %x 18446744073709551615 none 2 2 3 0 0" "ERR_STALE_HANDLE") (cons "GRAD_NORM_MULTI %st 1 0 1 1152921504606846976" "ERR_STALE_HANDLE")
+      (cons "MUON_GNS_MULTI_STEP 1152921504606846976 1 0 2 1e-7 0 0 1 %x %y %z %x 2 3" "ERR_STALE_HANDLE")
+      ;; Dtypes have one spelling each.
+      (cons "VIEW %x float32 0 1" "ERR_PARSE") (cons "VIEW %x F32 0 1" "ERR_PARSE") (cons "VIEW %h bfloat16 0 1" "ERR_PARSE")
+      (cons "VIEW %i6 int32 0 1" "ERR_PARSE") (cons "LT_GEMM none %x %y none 2 2 3 0 0 F32" "ERR_PARSE")
+      (cons "LT_GEMM none %x %y none 2 2 3 0 0 float32" "ERR_PARSE") (cons "LT_GEMM none %x %y none 2 2 3 0 0 BF16" "ERR_PARSE")
+      (cons "LT_GEMM_ACC none %x %y none %x 2 2 3 0 0 float16" "ERR_PARSE"))
+    (append
+      (list
+        (cons "LT_GEMM tanh %x %y none 2 2 3 0 0" "ERR_PARSE") (cons "LT_GEMM bias %x %y none 2 2 3 0 0" "ERR_PARSE")
+        (cons "LT_GEMM none %x %y %x 2 2 3 0 0" "ERR_PARSE") (cons "LT_GEMM none %x %y none 2 2 3 0 2" "ERR_PARSE")
+        (cons "LT_GEMM none %x %y none 0 2 3 0 0" "ERR_PARSE") (cons "LT_GEMM none %x %y none 2 2 3 0 0 f64" "ERR_PARSE")
+        (cons "LT_GEMM none %x %y none 2 2 3 0" "ERR_PARSE") (cons "LT_GEMM dgelu_bgrad %x %y %a 2 2 3 0 0" "ERR_PARSE")
+        (cons "LT_GEMM none %x %h none 2 2 3 0 0" "BAD_DTYPE") (cons "LT_GEMM none %x %y none 2 3 3 0 0" "SHAPE_MISMATCH")
+        (cons "LT_GEMM none %x %y none 2147483647 2147483647 2147483647 0 0" "SHAPE_MISMATCH")
+        (cons "LT_GEMM bias %x %y %one 2 2 3 0 0" "SHAPE_MISMATCH") (cons "LT_GEMM bgradb %x %y %x 2 2 3 0 0" "SHAPE_MISMATCH")
+        (cons "LT_GEMM drelu_bgrad %x %y %a %x 2 2 3 0 0" "SHAPE_MISMATCH") (cons "LT_GEMM_ACC bgradb %x %y %a %x 2 2 3 0 0" "ERR_PARSE")
+        (cons "LT_GEMM_ACC none %x %y none 2 2 3 0 0" "ERR_PARSE") (cons "LT_GEMM_ACC none %x %y none %one 2 2 3 0 0" "SHAPE_MISMATCH")
+        (cons "GRAD_NORM_MULTI %st 1 4 1 %x" "ERR_PARSE") (cons "GRAD_NORM_MULTI %st -1 0 1 %x" "ERR_PARSE")
+        (cons "GRAD_NORM_MULTI %st 1e999 0 1 %x" "ERR_PARSE") (cons "GRAD_NORM_MULTI %st 1e-999 0 1 %x" "ERR_PARSE")
+        (cons "GRAD_NORM_MULTI %st 0x 0 1 %x" "ERR_PARSE") (cons "GRAD_NORM_MULTI %st 0x1p 0 1 %x" "ERR_PARSE")
+        (cons "GRAD_NORM_MULTI %st 0x1p0junk 0 1 %x" "ERR_PARSE") (cons "GRAD_NORM_MULTI %st 0x1p1024 0 1 %x" "ERR_PARSE")
+        (cons "GRAD_NORM_MULTI %st 0x1p-1075 0 1 %x" "ERR_PARSE") (cons "GRAD_NORM_MULTI %st 0x1.1p-1074 0 1 %x" "ERR_PARSE")
+        (cons "GRAD_NORM_MULTI %st nan 0 1 %x" "ERR_PARSE") (cons "GRAD_NORM_MULTI %st 1 0 2 %x" "ERR_PARSE")
+        (cons "GRAD_NORM_MULTI %st 1 0 0" "ERR_PARSE") (cons "GRAD_NORM_MULTI %st 1 0 2 %x %h" "ERR_INVALID_ARG")
+        (cons "GRAD_NORM_MULTI %st 1 0 1 %st" "ERR_INVALID_ARG") (cons "GRAD_NORM_MULTI %x 1 0 1 %y" "ERR_INVALID_ARG")
+        (cons "GRAD_NORM_MULTI %st 1 0 2 %x 999" "ERR_STALE_HANDLE") (cons "GRAD_NORM_MULTI none 1 0 1 %x" "ERR_PARSE"))
+      (append
+        (list
+          (cons "EMB_BAG_MULTI 1 max %x %i2 %i2 none %u 2 3 -1 1" "ERR_PARSE") (cons "EMB_BAG_MULTI 193" "ERR_PARSE")
+          (cons "EMB_BAG_MULTI 1 sum %x %i2 %i2 none %u 2 3 -2 1" "ERR_PARSE") (cons "EMB_BAG_MULTI 1 sum %x %i2 %i2 none %u 3 3 -1 1" "ERR_INVALID_ARG")
+          (cons "EMB_BAG_MULTI 1 sum %x %i2 %i2 none %u 2 3 3 1" "ERR_INVALID_ARG") (cons "EMB_BAG_MULTI 1 mean %x %i2 %i2 %a %u 2 3 -1 1" "ERR_INVALID_ARG")
+          (cons "EMB_BAG_MULTI 1 sum %x %a %i2 none %u 2 3 -1 1" "ERR_INVALID_ARG") (cons "EMB_BAG_MULTI 1 sum %u %i2 %i2 none %u 1 3 -1 1" "ERR_INVALID_ARG")
+          (cons "EMB_BAG_MULTI 2 sum %x %i2 %i2 none %u 2 3 -1 1 sum %x %i2 %i2 none %u 2 3 -1 1" "ERR_INVALID_ARG")
+          (cons "EMB_BAG_MULTI 1 sum %x %i2 %i2 none %u 1152921504606846975 3 -1 1" "ERR_INVALID_ARG")
+          (cons "EMB_BAG_BWD_MULTI 1 sum %u %i2 %i2 none %h 2 3 -1 1" "ERR_INVALID_ARG")
+          (cons "ROWWISE_ADAGRAD_MULTI none 1 0 0 0 1 %x %y %a 2 3" "ERR_PARSE") (cons "ROWWISE_ADAGRAD_MULTI none 1 1 0 1 1 %x %y %a 2 3" "ERR_PARSE")
+          (cons "ROWWISE_ADAGRAD_MULTI none 0x1p0 0x1p 0x0 0 1 %x %y %a 2 3" "ERR_PARSE")
+          (cons "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 1 %x %y %a 2 3 at=1" "ERR_PARSE") (cons "ROWWISE_ADAGRAD_MULTI none 1 1e-60 0 0 1 %x %y %a 2 3" "ERR_PARSE")
+          (cons "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 1 %x %y %a 3 2" "ERR_INVALID_ARG") (cons "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 1 %x %x %a 2 3" "ERR_INVALID_ARG")
+          (cons "ROWWISE_ADAGRAD_MULTI %st 1 1 0 2 1 %x %y %a 2 3" "ERR_INVALID_ARG")
+          (cons "ROWWISE_ADAGRAD_MULTI none 1 1 0 0 2 %x %y %a 2 3 %x %y %a 2 3" "ERR_INVALID_ARG"))
+        (list
+          (cons "MUON_GNS_MULTI_STEP none 1 0 2.5 1e-7 0 0 1 %x %y %z %x 2 3" "ERR_PARSE") (cons "MUON_GNS_MULTI_STEP none 1 1 2 1e-7 0 0 1 %x %y %z %x 2 3" "ERR_PARSE")
+          (cons "MUON_GNS_MULTI_STEP none 1 0 13 1e-7 0 0 1 %x %y %z %x 2 3" "ERR_PARSE") (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 2 1 %x %y %z %x 2 3" "ERR_PARSE")
+          (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 1 1 %x %y %z %x 2 3" "ERR_PARSE") (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-39 0 0 1 %x %y %z %x 2 3" "ERR_PARSE")
+          (cons "MUON_GNS_MULTI_STEP none 0x1p0 0x0 0x2junk 0x1p-24 0x0 0 1 %x %y %z %x 2 3" "ERR_PARSE")
+          (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %x %y %z %x 2 4" "ERR_INVALID_ARG") (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %x %y %x %x 2 3" "ERR_INVALID_ARG")
+          (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %x %h %z %x 2 3" "ERR_INVALID_ARG") (cons "MUON_GNS_MULTI_STEP %st 1 0 2 1e-7 0 1 1 %x %y %z %x 2 3" "ERR_INVALID_ARG")
+          (cons "MUON_GNS_MULTI_STEP none 1 0 2 1e-7 0 0 1 %x %y %z %x 1073741824 1073741824" "ERR_INVALID_ARG")
+          (cons "PAGED_ATTN_APPEND %x %x %x %p %r %i2 %one %i2 2 2 2 2 3 1" "BAD_SHAPE") (cons "PAGED_ATTN_APPEND %x %y %z %p %r %i2 %n1 %i2 2 2 2 3 3 1" "ERR_PARSE")
+          (cons "PAGED_ATTN_APPEND %x %y %z %p %r %i2 %n1 %i2 2 2 2 2 3 0" "ERR_PARSE") (cons "PAGED_ATTN_APPEND %x %y %z %p %p %i2 %n1 %s 2 2 2 2 3 1" "ALIAS_ERR")
+          (cons "PAGED_ATTN_APPEND %x %y %z %p %r %i2 %n1 %i2 2 2 2 2 3 1" "BAD_ARGS") (cons "PAGED_ATTN_APPEND %x %y %z %p %r %i2 %n9 %s 2 2 2 2 3 1" "BAD_ARGS")
+          (cons "PAGED_ATTN_APPEND %x %y %z %p %r %i2 %n1 %s 3 2 2 2 3 1" "ERR_PARSE") (cons "PAGED_ATTN_APPEND %x %y %z %p %r %i2 %n1 %s 2 2 2 2 3" "ERR_PARSE")
+          (cons "PAGED_ATTN_APPEND %x %y %z %p %r %far %n1 %far 2 2 2 2 3 1" "BAD_ARGS")
+          (cons "PAGED_ATTN_APPEND %x %y %z %p %r %i2 %n5 %s 2 2 2 2 3 1" "BAD_ARGS") (cons "PAGED_ATTN_APPEND %x %y %z %p %r %i2 %n1 %n1 2 2 2 2 3 1" "BAD_SHAPE")
+          (cons "PAGED_ATTN_APPEND %x %y %z %p %r %far %n3 %s 2 2 2 2 3 1" "BAD_ARGS"))))))
+
+;; A failed line reports its code, keeps every tensor byte, and leaves no tensor behind.
+(def- each-rejected ((n i64) (st rt/RtState) (xs (list (pair str rt/TensorSlot))) (h i64) (rows (list (pair str str)))) -> i64 !ffi
+  (if (null rows) 0
+    (let* ((line (car (car rows))) (count (live st)) (r (run st xs line)))
+      (check n (eq (car r) 'err) (cat "rejected: " line))
+      (check n (equal (rt/rterr-code (cdr r)) (cdr (car rows)))
+             (cat line ": want " (cdr (car rows)) ", got " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))
+      (check n (and (fx= (hash-all xs 0) h) (fx= (live st) count)) (cat "no side effects: " line))
+      (each-rejected n st xs h (cdr rows)))))
+(def- test-rejected ((n i64)) -> i64 !ffi
+  (let* ((st (rt/rt-state-new 1)) (m (list 2 3)) (pool (list 2 2 2 3))
+         (xs (build st (list (rand "x" 0 m 1 1.0) (rand "y" 0 m 2 1.0) (rand "z" 0 m 3 1.0) (rand "a" 0 (list 2) 4 1.0) (rand "h" 8 m 5 1.0)
+                             (rand "u" 0 (list 3) 6 1.0) (vals "one" 0 (list 1) (list 1.0)) (state (list 12 1.0)) (vals "i6" 2 (list 6) nil)
+                             (vals "i2" 2 (list 2) (list 0 1)) (vals "s" 2 (list 2) (list 0 0)) (vals "far" 2 (list 2) (list 5 0))
+                             (vals "n1" 2 (list 1) (list 1)) (vals "n3" 2 (list 1) (list 3)) (vals "n5" 2 (list 1) (list 5)) (vals "n9" 2 (list 1) (list 9))
+                             (rand "p" 0 pool 7 1.0) (rand "r" 0 pool 8 1.0)) nil)))
+    (each-rejected n st xs (hash-all xs 0) (rejected))
+    (rt/rt-state-destroy! st)
+    0))
+
+;; ---- Registry ----
+
+;; Sends one line to a registry and names its output, which must be a live tensor.
+(def- send ((reg rt/VerbRegistry) (st rt/RtState) (xs (list (pair str rt/TensorSlot))) (name str) (line str))
+  -> (list (pair str rt/TensorSlot)) (!ffi !dyn)
+  (let* ((toks (s/split-ws line)) (h (must line (rt/verb-dispatch reg st (car toks) (bind-names (cdr toks) xs)))))
+    (cons (cons name (must line (rt/rt-tensor-get st h))) xs)))
+
+;; Frees the first k tensors of a list.
+(def- free-first! ((st rt/RtState) (xs (list (pair str rt/TensorSlot))) (k i64)) -> i64 !ffi
+  (if (fx= k 0) 0
+    (progn (must "free" (rt/rt-tensor-free! st (rt/tensorslot-handle (cdr (car xs))))) (free-first! st (cdr xs) (fx- k 1)))))
+
+;; Five verbs chained through the registry the way a plan runs them: normalize and view, multiply, then a clipped
+;; Muon step that uses the norm round from the line before it. Then the checks that come before any verb runs.
+(def- test-registry ((n i64)) -> i64 (!ffi !dyn)
+  (let* ((reg (compat/register-compat-plan-ops-verbs! (rt/verb-registry-new))) (st (rt/rt-state-new 1))
+         (both (compat/register-compat-plan-ops-verbs! (tq/register-compat-tensor-quant-verbs! (rt/verb-registry-new))))
+         (xs (build st (list (vals "x" 0 (list 1 6) (list 1.0 -2.0 3.0 -4.0 5.0 -6.0)) (vals "y" 0 (list 2 1) (list 10.0 1.0)) (state nil)
+                             (vals "w" 0 (list 2 2) nil) (vals "g" 0 (list 2 2) (list 1.0 0.0 0.0 1.0)) (vals "b" 0 (list 2 2) nil)) nil))
+         (before (live st))
+         (ys (send reg st xs "f" "CPU_FUSED 1 6 input:0:1 abs:0:1 lit:2 mul:1:2:1 -- %x"))
+         (ys (send reg st ys "v" "VIEW %f f32 2 4"))
+         (ys (send reg st ys "p" "LT_GEMM none %v %y none 2 1 2 0 0"))
+         (y (cdr (car ys)))
+         (ys (send reg st ys "s1" "GRAD_NORM_MULTI %st 0.5 0 1 %g"))
+         (ys (send reg st ys "s2" "MUON_GNS_MULTI_STEP %st 0.1 0 5 1e-7 0 1 1 %w %g %b %w 2 2")))
+    (check n (fx= (length (rt/verb-names reg)) 10) "ten verbs registered")
+    (check n (fx= (length (compat/compat-plan-op-names)) 10) "ten names listed")
+    (check n (fx= (length (rt/verb-names both)) 30) "both compatibility modules share a registry")
+    (near n (peek y 0) 68.0 0.0 "chained product, row 0") (near n (peek y 1) 112.0 0.0 "chained product, row 1")
+    (check n (f64< (peek (slot xs "w") 0) -0.05) "the chained Muon step moved the weights")
+    (free-first! st ys 5)
+    (check n (fx= (live st) before) "one tensor per verb")
+    (check n (equal (code-of (rt/verb-dispatch reg st "LT_GEMM" (bind-names (s/split-ws "none %y %y none 2 1 2 0 0") xs))) "SHAPE_MISMATCH")
+           "the registry passes on a verb's own code")
+    (check n (equal (code-of (compat/compat-plan-op-call st "GEMM" nil)) "ERR_UNKNOWN_VERB") "unknown verb")
+    (ffi-write-i64 (rt/rtstate-raw st) 32 1)
+    (check n (equal (code-of (run st xs "VIEW %x f32 0 1")) "ERR_INVALID_ARG") "device session")
+    (ffi-write-i64 (rt/rtstate-raw st) 32 0)
+    ;; Poison hides everything but SHUTDOWN, which belongs to another module, from malformed and unknown calls too.
+    (rt/rt-set-poisoned! st)
+    (check n (equal (code-of (run st xs "VIEW %x f32 0 1")) "ERR_SESSION_POISONED") "poisoned session")
+    (check n (equal (code-of (run st xs "VIEW")) "ERR_SESSION_POISONED") "poisoned session, malformed line")
+    (check n (equal (code-of (run st xs "GEMM 1")) "ERR_SESSION_POISONED") "poisoned session, unknown verb")
+    (check n (equal (code-of (run st xs "SHUTDOWN")) "ERR_UNKNOWN_VERB") "poisoned session, SHUTDOWN")
+    (check n (equal (code-of (rt/verb-dispatch reg st "VIEW" nil)) "ERR_SESSION_POISONED") "poisoned registry")
+    (check n (fx= (live st) before) "refused calls leave no tensor behind")
+    (rt/rt-state-destroy! st)
+    0))
+
+;; Prints a section's share of the checks.
+(def- section ((n i64) (from i64) (name str)) -> i64 (!ffi !io)
+  (let ((now (ffi-handle-get n))) (print (cat "[PASS] " name ": " (str (fx- now from)) " checks")) now))
+
+;; Runs every section on its own state.
+(def main () -> i64 (!ffi !dyn !io)
+  (let* ((n (ffi-handle-new 0))
+         (a (progn (test-recorded n (recorded)) (section n 0 "recorded plan lines, bit for bit")))
+         (b (progn (test-fused n) (section n a "CPU_FUSED")))
+         (c (progn (test-gemm-dtype n (rt/DT-F32) 1e-5) (test-gemm-dtype n (rt/DT-BF16) 0.04) (test-gemm-dtype n (rt/DT-F16) 0.004)
+                   (section n b "LT_GEMM and LT_GEMM_ACC")))
+         (d (progn (test-paged n 4 2 8 nil) (test-paged n 3 1 5 t) (test-paged n 2 2 300 nil) (section n c "PAGED_ATTN_APPEND")))
+         (e (progn (test-norm n) (section n d "GRAD_NORM_MULTI")))
+         (f (progn (test-bags n) (section n e "EMB_BAG_MULTI and EMB_BAG_BWD_MULTI")))
+         (g (progn (test-adagrad n) (section n f "ROWWISE_ADAGRAD_MULTI")))
+         (h (progn (test-muon n) (section n g "MUON_GNS_MULTI_STEP")))
+         (i (progn (test-view n) (test-view-sharing n) (test-view-lifetime n) (test-view-full n 0) (test-view-read-only n) (section n h "VIEW")))
+         (k (progn (test-overlap n) (test-empty n) (section n i "overlapping and empty operands")))
+         (l (progn (test-locale n (list "en_DK.UTF-8" "en_DK.utf8" "de_DE.UTF-8" "de_DE.utf8" "fr_FR.UTF-8" "fr_FR.utf8")) (section n k "decimal comma")))
+         (j (progn (test-rejected n) (section n l "rejected lines"))))
+    (test-registry n)
+    (print (cat "COMPAT_PLAN_OPS_ALL_TESTS_PASSED: " (str (section n j "registry and dispatch")) " checks, 10 plan verbs"))
+    (ffi-handle-free n)
+    0))

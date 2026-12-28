@@ -1,0 +1,1865 @@
+;;; ext/ml/rt_aln/cpu/compat_tensor_quant.aln -- Tensor and quantization verbs under their original wire names
+;;;
+;;; Clients written for the first CPU daemon send these 20 verbs. Each keeps its argument order, checks and error
+;;; codes. A successful call replies with one new handle. [x] is optional; "none" stands for an absent operand.
+;;;
+;;; Tensor verbs (matrices are row-major):
+;;;   ALLOC dtype numel [UNINIT|ZERO_ONCE]          zeroed either way
+;;;   EW_CHAIN x count step..                       1 to 16 steps, each "op" or "op:scalar"
+;;;   GEMV_ROWS a b M N K                           a[M,K] * b[N,K]^T, f32
+;;;   BMM_EX a b B M N K [ta tb] out-dtype [alpha]  f16/bf16 inputs, f32/f16/bf16 result
+;;;   GEMM_EPI act a b bias|none res|none M N K ta tb   act(a * b + bias + res); relu_bwd masks by res instead
+;;;   ARGSORT x outer axis inner descending         stable i64 permutation; NaN orders above every number
+;;;   TOPK_F32 x B N K indices                      returns the values and fills the caller's i64 indices[B*K]
+;;;   BUCKETIZE x bounds right
+;;;   UNIQUE_CONSECUTIVE x
+;;;   LAYERNORM_FWD x w b|none M D eps
+;;;   LAYERNORM_BWD dy x w M D eps has-bias         one f32 vector: dx[M*D], dw[D], then db[D] if has-bias is 1
+;;;
+;;; Quantization verbs:
+;;;   QUANT_PACK_W | QUANT_PACK_S scheme x n k group     codes | scales of q8_0, q4_g32, q4_g64, q4_g128
+;;;   QGEMM mode a w scales m n k                        those schemes, q8_vnni, fp8, ggml_q8_0 and ggml_q4_0
+;;;   QUANT_MATMUL mode a w w-scale a-scale|none|0 bias|none|0 m n k out-dtype    w8a16, w8a8, w8a8_dyn
+;;;   QD_QUANTIZE format x n k                           GGML blocks, one row after another
+;;;   QD_PACK_W | QD_PACK_S format blocks n k heads      blocks to 16-row panels; heads > 0 undoes the RoPE row order
+;;;   QGATHER format w scales ids n k                    dequantized rows
+;;;   FILE_READ path offset dtype numel                  raw bytes of a file under /tmp, $TMPDIR or $ALIEN_ML_PATH_ROOTS
+;;;
+;;; Handles may carry the batch prefix "h:". The wire allows any 64-bit integer, so dimensions stay exact
+;;; integers until a check against real tensor sizes has bounded them. Only then does fixnum arithmetic start.
+;;; Sums run in f64 and round once unless a verb's results are defined by its f32 steps, as ggml QGEMM's are.
+;;; FILE_READ is stricter than the original daemon in three ways. A relative path is BAD_ARGS, since a runtime state
+;;; has no session directory. Dot files and daemon-owned names are BAD_ARGS too. A FIFO or device is IO_ERROR instead
+;;; of BAD_ARGS. No component of the path, the root included, may be a symlink.
+;;;
+;;; Kernels here are private and portable. The module needs lib/, cpu.rt_iface and the shared read-only VIEW
+;;; check from cpu.compat_plan_ops. TOPK_F32 values are freshly allocated, never a caller-supplied view.
+
+(module cpu.compat_tensor_quant
+  (import cpu.rt_iface :as rt)
+  (import cpu.compat_plan_ops :as plan)
+  (import ml.math_pure :as math)
+  (import macros :as m)
+  (import str :as s)
+  (export register-compat-tensor-quant-verbs! compat-tq-call compat-tq-verb-names)
+
+  ;; Modules that bind one C symbol must agree on its signature, so these match the other rt_aln modules.
+  (extern-c c-newlocale "newlocale" ((mask i32) (locale c-str) (base c-ptr)) -> c-ptr)
+  (extern-c c-freelocale "freelocale" ((loc c-ptr)) -> void)
+  (extern-c c-strtof-l "strtof_l" ((s c-ptr) (end c-ptr) (loc c-ptr)) -> f32)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+  (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c c-openat "openat" ((fd i32) (name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-statx "statx" ((fd i32) (name c-str) (flags i32) (mask u32) (out c-ptr)) -> i32)
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+
+  ;; ---- Wire arguments ----
+
+  ;; Largest signed wire integer.
+  (def- I64-MAX () -> int 9223372036854775807)
+  ;; Largest tensor the runtime hands out: 64 GiB.
+  (def- MAX-BYTES () -> i64 68719476736)
+
+  ;; Shorthand for an error reply.
+  (def- fail ((code str) (msg str)) -> (pair sym any) (rt/err-val code msg))
+
+  ;; Value of the digits x[i..n), or -1 for any other byte or a value past 64 bits.
+  (def- scan-digits ((x str) (i i64) (n i64) (acc int)) -> int
+    (if (fx>= i n)
+      acc
+      (let ((c (byte x i)))
+        (if (or (fx< c 48) (fx> c 57) (> acc 1844674407370955161))
+          -1
+          (scan-digits x (fx+ i 1) n (+ (* acc 10) (fx- c 48)))))))
+
+  ;; Magnitude of a digit string that starts at i, or -1.
+  (def- digits-from ((x str) (i i64)) -> int
+    (if (fx>= i (len x)) -1 (scan-digits x i (len x) 0)))
+
+  ;; Argument i as an exact signed 64-bit integer. Like the original parser, this takes no plus sign.
+  (def- int-at ((args (list str)) (i i64) (bad (pair sym any))) -> (pair sym any)
+    (let* ((x (nth i args)) (neg (s/starts-with x "-")) (mag (digits-from x (if neg 1 0))))
+      (cond
+        ((or (< mag 0) (> mag (if neg (+ (I64-MAX) 1) (I64-MAX)))) bad)
+        (neg (rt/ok-val (- 0 mag)))
+        (t (rt/ok-val mag)))))
+
+  ;; Argument i as 0 or 1.
+  (def- flag-at ((args (list str)) (i i64) (bad (pair sym any))) -> (pair sym any)
+    (m/let-ok ((v (int-at args i bad)))
+      (if (or (= v 0) (= v 1)) (rt/ok-val v) bad)))
+
+  ;; Whether token x stands for a missing operand. Level 1 allows "none"; level 2 also allows "0".
+  (def- absent? ((x str) (level i64)) -> bool
+    (or (and (fx> level 0) (equal x "none")) (and (fx> level 1) (equal x "0"))))
+
+  ;; Handle number of a token, or -1. It can exceed a fixnum, and then no tensor has it.
+  (def- handle-of ((x str)) -> int
+    (let ((h (digits-from x (if (s/starts-with x "h:") 2 0))))
+      (if (> h 18446744073709551615) -1 h)))
+
+  ;; The live tensor for argument i, or nil if it is absent and level allows that. A malformed handle is ERR_PARSE even
+  ;; for the verbs whose other argument errors are BAD_ARGS.
+  (def- ref-at ((st rt/RtState) (args (list str)) (i i64) (level i64) (bad (pair sym any))) -> (pair sym any) !ffi
+    (let* ((x (nth i args)) (h (handle-of x)))
+      (cond
+        ((absent? x level) (rt/ok-val nil))
+        ((< h 0) (fail "ERR_PARSE" (rt/rterr-msg (cdr bad))))
+        ((not (fixnump h)) (fail "ERR_STALE_HANDLE" "stale handle"))
+        (t (let ((r (rt/rt-tensor-get st h)))
+             (if (eq (car r) 'ok) r (fail "ERR_STALE_HANDLE" "stale handle")))))))
+
+  ;; Dtype code of an exact lowercase wire name, or -1. The facade also takes aliases, which the wire never did.
+  (def- wire-dtype ((x str)) -> i64
+    (let ((dt (rt/dtype-from-str x)))
+      (if (and (fx>= dt 0) (equal (rt/dtype-to-str dt) x)) dt -1)))
+
+  ;; Value of the 8 hex digits after "0x", or -1.
+  (def- hex-bits ((x str) (i i64) (acc i64)) -> i64
+    (if (fx>= i 10)
+      acc
+      (let* ((c (byte x i))
+             (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                      (t -1))))
+        (if (fx< d 0) -1 (hex-bits x (fx+ i 1) (fxor (fxshl acc 4) d))))))
+
+  ;; Whether x[i..) ends a nan(chars) token.
+  (def- nan-tail? ((x str) (i i64)) -> bool
+    (let ((c (if (fx< i (len x)) (byte x i) 0)))
+      (cond
+        ((fx= c 41) (fx= (fx+ i 1) (len x)))
+        ((or (fx= c 95) (and (fx>= c 48) (fx<= c 57)) (and (fx>= (fxor c 32) 97) (fx<= (fxor c 32) 122)))
+         (nan-tail? x (fx+ i 1)))
+        (t nil))))
+
+  ;; Whether x is one of the C spellings of infinity or NaN, with an optional sign.
+  (def- non-finite-word? ((x str)) -> bool
+    (let* ((signed (or (s/starts-with x "-") (s/starts-with x "+")))
+           (w (bytes-ascii-downcase (if signed (sub x 1 (len x)) x))))
+      (or (equal w "inf") (equal w "infinity") (equal w "nan") (and (s/starts-with w "nan(") (nan-tail? w 4)))))
+
+  ;; Whether a number has a non-zero digit before its exponent. Hex digits only count after "0x".
+  (def- nonzero? ((x str) (i i64) (hex bool)) -> bool
+    (let ((c (if (fx< i (len x)) (fxor (byte x i) 32) 0)))
+      (cond
+        ((or (fx= c 0) (fx= c 112) (and (fx= c 101) (not hex))) nil)
+        ((fx= c 120) (nonzero? x (fx+ i 1) t))
+        ((or (and (fx>= c 49) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) t)
+        (t (nonzero? x (fx+ i 1) hex)))))
+
+  ;; Rounds number text of valid syntax to f32 once, in the C locale whatever the process locale is.
+  (def- text->f32 ((st rt/RtState) (x str)) -> (pair sym any) !ffi
+    (m/let-ok ((buf (rt/rt-host-alloc! st (fx+ (len x) 1))))
+      (let ((loc (c-newlocale 2 "C" 0)))            ; LC_NUMERIC_MASK
+        (ffi-write-bytes buf (len x) x)
+        (let ((v (if (= loc 0) 0.0 (c-strtof-l buf 0 loc))))
+          (if (= loc 0) 0 (c-freelocale loc))
+          (rt/rt-host-free! st buf)
+          (if (= loc 0) (fail "ERR_OOM" "no memory for the C locale") (rt/ok-val v))))))
+
+  ;; Finite text as f32, with the syntax that arg-f64 accepts. Overflow and underflow to zero are errors.
+  (def- parse-f32 ((st rt/RtState) (x str) (bad (pair sym any))) -> (pair sym any) !ffi
+    (let ((r (rt/arg-f64 (list x) 0 "scalar")))
+      (cond
+        ((eq (car r) 'ok)
+         (m/let-ok ((v (text->f32 st x)))
+           (if (or (not (finite? v)) (and (f64= v 0.0) (nonzero? x 0 nil))) bad (rt/ok-val v))))
+        ((equal (rt/rterr-code (cdr r)) "ERR_OOM") r)
+        (t bad))))
+
+  ;; An f32 scalar: "0x" and 8 hex digits give its bits, anything else is C number syntax without leading space.
+  (def- f32-of ((st rt/RtState) (x str) (bad (pair sym any))) -> (pair sym any) !ffi
+    (let* ((hex? (and (fx= (len x) 10) (or (s/starts-with x "0x") (s/starts-with x "0X"))))
+           (bits (if hex? (hex-bits x 2 0) -1)))
+      (cond
+        ((fx>= bits 0) (rt/ok-val (f32-bits->f64 bits)))
+        ((non-finite-word? x) (text->f32 st x))
+        (t (parse-f32 st x bad)))))
+
+  ;; ---- Sizes, results and scratch ----
+
+  ;; Exact integer as a fixnum. Callers have already bounded it, so the fallback of 0 is never used.
+  (def- small ((v int)) -> i64 (if (fixnump v) v 0))
+  ;; Dimensions as fixnums. One that doesn't fit becomes -1, which makes the whole shape invalid.
+  (def- small-dims ((dims (list int)) (acc (list i64))) -> (list i64)
+    (if (null dims)
+      (reverse acc)
+      (small-dims (cdr dims) (cons (let ((d (car dims))) (if (fixnump d) d -1)) acc))))
+  ;; Exact product of dimensions.
+  (def- product ((dims (list int)) (acc int)) -> int
+    (if (null dims) acc (product (cdr dims) (* acc (car dims)))))
+  ;; Whether any count is past the signed 64-bit range.
+  (def- wide? ((counts (list int))) -> bool
+    (and (pairp counts) (or (> (car counts) (I64-MAX)) (wide? (cdr counts)))))
+
+  ;; Dtype, element count and data address of an operand. An absent one has any dtype, no elements and address 0.
+  (def- dt? ((x any) (dt i64)) -> bool (or (null x) (fx= (rt/tensorslot-dtype x) dt)))
+  ;; Element count of an operand.
+  (def- numel ((x any)) -> i64 (if (null x) 0 (rt/tensorslot-numel x)))
+  ;; Data address of an operand.
+  (def- ptr ((x any)) -> i64 (if (null x) 0 (rt/tensorslot-host-ptr x)))
+
+  ;; A new zeroed tensor, or an error with this verb's out-of-memory code. The size is exact until it is under the
+  ;; limit. An empty tensor whose other dimensions are too big to store gets the shape (0).
+  (def- alloc ((st rt/RtState) (dt i64) (dims (list int)) (code str)) -> (pair sym any) !ffi
+    (let ((n (product dims 1)))
+      (if (> n (fx/ (MAX-BYTES) (rt/dtype-size dt)))
+        (fail code "buffer byte size exceeds limit")
+        (let* ((shape (small-dims dims nil))
+               (r (rt/rt-tensor-alloc! st dt (if (fx< (rt/shape-numel shape) 0) (list 0) shape) nil)))
+          (if (eq (car r) 'ok) r (fail code (rt/rterr-msg (cdr r))))))))
+
+  ;; Turns a kernel's status into the reply: 0 is success, 1 means non-finite data, anything else means no scratch.
+  ;; Failures free the output.
+  (def- settle ((st rt/RtState) (out rt/TensorSlot) (rc i64) (oom str) (msg str)) -> (pair sym any) !ffi
+    (if (fx= rc 0)
+      (rt/ok-val (rt/tensorslot-handle out))
+      (progn
+        (rt/rt-tensor-free! st (rt/tensorslot-handle out))
+        (if (fx= rc 1) (fail "NON_FINITE" msg) (fail oom "scratch allocation failed")))))
+
+  ;; Runs a kernel body with p bound to zeroed scratch and frees that afterwards. The status is -1 without memory.
+  (defmacro with-scratch (p st bytes &rest body)
+    `(let ((r# (rt/rt-host-alloc! ,st ,bytes)))
+       (if (eq (car r#) 'err)
+         -1
+         (let* ((,p (cdr r#)) (rc# (progn ,@body)))
+           (rt/rt-host-free! ,st ,p)
+           rc#))))
+
+  ;; ---- Scalar helpers ----
+
+  ;; Element i of an f32 array.
+  (def- f32@ ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+  ;; Stores v, rounded to f32, as element i.
+  (def- f32! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+  ;; Byte i as a signed integer.
+  (def- i8-of ((b i64)) -> i64 (fx- (fxxor b 128) 128))
+  ;; Magnitude. NaN stays NaN.
+  (def- fabs ((x f64)) -> f64 (bits->f64 (u64-and (f64->bits x) 9223372036854775807)))
+  ;; Sign flip, for zeros too.
+  (def- fneg ((x f64)) -> f64 (bits->f64 (u64-xor (f64->bits x) 9223372036854775808)))
+  ;; True unless x is NaN or infinite.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; True for NaN only.
+  (def- nan? ((x f64)) -> bool (not (f64= x x)))
+  ;; x <= y. False if either is NaN.
+  (def- at-most? ((x f64) (y f64)) -> bool (or (f64< x y) (f64= x y)))
+  ;; Nearest integer, ties to even, for |x| below 2^51. Adding 1.5 * 2^52 leaves no fraction bits.
+  (def- rne ((x f64)) -> i64 (small (f64->int (f64- (f64+ x 6755399441055744.0) 6755399441055744.0))))
+
+  ;; ---- Numeric kernels ----
+
+  ;; Inputs widen to f64, sums run there with fused steps, and each stored f32 is rounded once. A product of two f32
+  ;; values is exact in f64, so the results are the same on every target.
+
+  ;; Defines (name params.. i n) -> f64: the sum of a * b over elements [0, n), where i is 0. Eight interleaved sums
+  ;; are reduced pairwise, then the remaining terms follow in order. a and b use i for the element and k for the byte
+  ;; offset of the lane. Generated names are global across modules, hence the tq- prefix of each fold.
+  (defmacro def-fold (name params a b)
+    (let* ((names (lambda (self ps) (if (null ps) nil (cons (car (car ps)) (self self (cdr ps))))))
+           (args (names names params))
+           (tail (sym (cat (str name) "-tail")))
+           (at-lane (lambda (self (e any) (l any))
+                      (cond ((eq e 'k) l)
+                            ((pairp e) (cons (self self (car e) l) (self self (cdr e) l)))
+                            (t e))))
+           (step (lambda (l acc) `(f64-fma ,(at-lane at-lane a (fx* l 4)) ,(at-lane at-lane b (fx* l 4)) ,acc)))
+           (wide (sym (cat (str name) "-wide"))))
+      `(progn
+         (def- ,tail (,@params (i i64) (n i64) (s f64)) -> f64 !ffi
+           (if (fx>= i n) s (,tail ,@args (fx+ i 1) n ,(step 0 's))))
+         (def- ,wide (,@params (i i64) (e i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64)
+                      (s7 f64)) -> f64 !ffi
+           (if (fx>= i e)
+             (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
+             (,wide ,@args (fx+ i 8) e ,(step 0 's0) ,(step 1 's1) ,(step 2 's2) ,(step 3 's3)
+                    ,(step 4 's4) ,(step 5 's5) ,(step 6 's6) ,(step 7 's7))))
+         (def- ,name (,@params (n i64)) -> f64 !ffi
+           (let ((e (fxand n -8))) (,tail ,@args e n (,wide ,@args 0 e 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))))))
+
+  ;; Dot product of two f32 arrays.
+  (def-fold tq-dot-f32 ((x i64) (y i64)) (ffi-read-f32 x (fx+ (fx* i 4) k)) (ffi-read-f32 y (fx+ (fx* i 4) k)))
+  ;; Sum of x - origin. Summing offsets from the first element keeps a constant row's mean exact.
+  (def-fold tq-offset-sum ((x i64) (origin f64)) 1.0 (f64- (ffi-read-f32 x (fx+ (fx* i 4) k)) origin))
+  ;; Sum of (x - mean)^2.
+  (def-fold tq-square-sum ((x i64) (mean f64))
+    (f64- (ffi-read-f32 x (fx+ (fx* i 4) k)) mean) (f64- (ffi-read-f32 x (fx+ (fx* i 4) k)) mean))
+
+  ;; y += x over f32 arrays.
+  (def- add! ((y i64) (x i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (f32! y i (f64+ (f32@ y i) (f32@ x i))) (add! y x (fx+ i 1) n))))
+
+  ;; Copies w columns of k elements, stored one after another at b, into k rows of w.
+  (def- pack-columns! ((dst i64) (b i64) (k i64) (w i64) (j i64) (p i64)) -> i64 !ffi
+    (cond
+      ((fx>= j w) 0)
+      ((fx>= p k) (pack-columns! dst (fx+ b (fx* k 4)) k w (fx+ j 1) 0))
+      (t
+       (ffi-write-i32 dst (fx* (fx+ (fx* p w) j) 4) (ffi-read-i32 b (fx* p 4)))
+       (pack-columns! dst b k w j (fx+ p 1)))))
+
+  ;; acc[j] += a0 * b0[j] + a1 * b1[j] + a2 * b2[j] + a3 * b3[j], added in that order.
+  (def- add-rows4! ((acc i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (j i64) (w i64))
+    -> i64 !ffi
+    (if (fx>= j w)
+      0
+      (progn
+        (ffi-write-f64 acc (fx* j 8)
+                       (f64-fma a3 (f32@ b3 j)
+                                (f64-fma a2 (f32@ b2 j)
+                                         (f64-fma a1 (f32@ b1 j) (f64-fma a0 (f32@ b0 j) (ffi-read-f64 acc (fx* j 8)))))))
+        (add-rows4! acc b0 b1 b2 b3 a0 a1 a2 a3 (fx+ j 1) w))))
+
+  ;; acc[j] += a0 * b0[j].
+  (def- add-row1! ((acc i64) (b0 i64) (a0 f64) (j i64) (w i64)) -> i64 !ffi
+    (if (fx>= j w)
+      0
+      (progn
+        (ffi-write-f64 acc (fx* j 8) (f64-fma a0 (f32@ b0 j) (ffi-read-f64 acc (fx* j 8))))
+        (add-row1! acc b0 a0 (fx+ j 1) w))))
+
+  ;; Adds rows [p, k) of b, each times its element of a. Consecutive elements are as apart in a, and rows bs in b.
+  (def- add-product! ((acc i64) (a i64) (as i64) (b i64) (bs i64) (p i64) (k i64) (w i64)) -> i64 !ffi
+    (let ((row (fx+ b (fx* (fx* p bs) 4))) (step (fx* bs 4)))
+      (cond
+        ((fx>= p k) 0)
+        ((fx>= (fx- k p) 4)
+         (add-rows4! acc row (fx+ row step) (fx+ row (fx* step 2)) (fx+ row (fx* step 3))
+                     (f32@ a (fx* p as)) (f32@ a (fx* (fx+ p 1) as)) (f32@ a (fx* (fx+ p 2) as)) (f32@ a (fx* (fx+ p 3) as))
+                     0 w)
+         (add-product! acc a as b bs (fx+ p 4) k w))
+        (t
+         (add-row1! acc row (f32@ a (fx* p as)) 0 w)
+         (add-product! acc a as b bs (fx+ p 1) k w)))))
+
+  ;; Stores alpha times each sum.
+  (def- store-sums! ((c i64) (acc i64) (alpha f64) (j i64) (w i64)) -> i64 !ffi
+    (if (fx>= j w)
+      0
+      (progn (f32! c j (f64* alpha (ffi-read-f64 acc (fx* j 8)))) (store-sums! c acc alpha (fx+ j 1) w))))
+
+  ;; Fills w columns of output rows [i, m). ars and acs are the row and column strides of op(a).
+  (def- gemm-rows! ((k i64) (alpha f64) (a i64) (ars i64) (acs i64) (b i64) (bs i64) (c i64) (n i64) (acc i64)
+                    (w i64) (i i64) (m i64)) -> i64 !ffi
+    (if (fx>= i m)
+      0
+      (progn
+        (rt/rt-memset acc 0 (fx* w 8))
+        (add-product! acc (fx+ a (fx* (fx* i ars) 4)) acs b bs 0 k w)
+        (store-sums! (fx+ c (fx* (fx* i n) 4)) acc alpha 0 w)
+        (gemm-rows! k alpha a ars acs b bs c n acc w (fx+ i 1) m))))
+
+  ;; Fills output columns [j, n), 256 at a time so that a block of b stays in cache. ws holds one row of sums, then a
+  ;; packed block of b if that is transposed.
+  (def- gemm-blocks! ((ta bool) (tb bool) (m i64) (n i64) (k i64) (alpha f64) (a i64) (b i64) (c i64) (ws i64)
+                      (j i64)) -> i64 !ffi
+    (if (fx>= j n)
+      0
+      (let* ((w (if (fx< (fx- n j) 256) (fx- n j) 256)) (pack (fx+ ws 2048)))
+        (if tb (pack-columns! pack (fx+ b (fx* (fx* j k) 4)) k w 0 0) 0)
+        (gemm-rows! k alpha a (if ta 1 k) (if ta m 1) (if tb pack (fx+ b (fx* j 4))) (if tb w n)
+                    (fx+ c (fx* j 4)) n ws w 0 m)
+        (gemm-blocks! ta tb m n k alpha a b c ws (fx+ j w)))))
+
+  ;; Contiguous f32 product c[m,n] = alpha * op(a)[m,k] * op(b)[k,n]. Each sum runs over k in order. A zero alpha or k
+  ;; gives zeros without reading a or b. The status is 0 unless it ran out of memory.
+  (def- matmul! ((st rt/RtState) (ta bool) (tb bool) (m i64) (n i64) (k i64) (alpha f64) (a i64) (b i64) (c i64))
+    -> i64 !ffi
+    (if (or (fx= k 0) (f64= alpha 0.0))
+      (rt/rt-memset c 0 (fx* (fx* m n) 4))
+      (with-scratch ws st (fx+ 2048 (if tb (fx* (fx* k (if (fx< n 256) n 256)) 4) 0))
+        (gemm-blocks! ta tb m n k alpha a b c ws 0))))
+
+  ;; f32 bits rounded to f16, ties to even. NaN comes out quiet and keeps its sign and top payload.
+  (def- f16-of ((u i64)) -> i64
+    (if (fx> (fxand u 2147483647) 2139095040)
+      (fxor (fxand (fxshr u 16) 32768) (fxor 32256 (fxand (fxshr u 13) 1023)))
+      (f32->f16-bits (f32-bits->f64 u))))
+  ;; f32 bits rounded to bf16, with the same rules.
+  (def- bf16-of ((u i64)) -> i64
+    (let ((h (fxshr u 16)))
+      (if (fx> (fxand u 2147483647) 2139095040) (fxor h 64) (fxshr (fx+ u (fx+ 32767 (fxand h 1))) 16))))
+
+  ;; Widens elements [i, n) of an f16 array.
+  (def- widen-f16! ((dst i64) (src i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (f32! dst i (f16-bits->f32 (ffi-read-u16 src (fx* i 2)))) (widen-f16! dst src (fx+ i 1) n))))
+  ;; Widens elements [i, n) of a bf16 array, whose bits are the top half of an f32.
+  (def- widen-bf16! ((dst i64) (src i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-u16 dst (fx* i 4) 0)
+        (ffi-write-u16 dst (fx+ (fx* i 4) 2) (ffi-read-u16 src (fx* i 2)))
+        (widen-bf16! dst src (fx+ i 1) n))))
+  ;; Narrows elements [i, n) to f16 or bf16.
+  (def- narrow-half! ((dst i64) (src i64) (f16 bool) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((u (ffi-read-u32 src (fx* i 4))))
+        (ffi-write-u16 dst (fx* i 2) (if f16 (f16-of u) (bf16-of u)))
+        (narrow-half! dst src f16 (fx+ i 1) n))))
+
+  ;; ---- Elementwise steps ----
+
+  ;; Defines one in-place f32 loop per (op expr) row, and (name op p n c), which runs the loop for op over p[0..n).
+  ;; expr sees the element as x and the step's scalar as c.
+  (defmacro def-steps (name &rest rows)
+    (let* ((loop-name (lambda (op) (sym (cat (str name) "-" op))))
+           (each (lambda (self f xs) (if (null xs) nil (cons (f (car xs)) (self self f (cdr xs)))))))
+      `(progn
+         ,@(each each
+                 (lambda (r)
+                   `(def- ,(loop-name (car r)) ((p i64) (i i64) (n i64) (c f64)) -> i64 !ffi
+                      (if (fx>= i n)
+                        0
+                        (let ((x (f32@ p i)))
+                          (f32! p i ,(cadr r))
+                          (,(loop-name (car r)) p (fx+ i 1) n c)))))
+                 rows)
+         (def- ,name ((op str) (p i64) (n i64) (c f64)) -> i64 !ffi
+           (case op
+             ,@(each each (lambda (r) `(,(car r) (,(loop-name (car r)) p 0 n c))) rows)
+             (else 0))))))
+
+  ;; tanh form of GELU. Past |x| = 10 it equals x or a signed zero, and this skips the cube, which would overflow.
+  (def- gelu-tanh ((x f64)) -> f64
+    (cond
+      ((at-most? (fabs x) 10.0) (math/gelu-tanh x))
+      ((or (nan? x) (f64> x 0.0)) x)
+      ((finite? x) -0.0)
+      (t 0.0)))
+
+  ;; Larger value, where +0 beats -0. Any NaN gives the positive quiet NaN.
+  (def- fmax ((x f64) (c f64)) -> f64
+    (cond
+      ((or (nan? x) (nan? c)) (f32-bits->f64 2143289344))
+      ((f64> x c) x)
+      ((f64< x c) c)
+      ((f64= x 0.0) (f64+ x c))
+      (t x)))
+  ;; Smaller value, where -0 beats +0. Any NaN gives the positive quiet NaN.
+  (def- fmin ((x f64) (c f64)) -> f64
+    (let ((y (fmax (fneg x) (fneg c)))) (if (nan? y) y (fneg y))))
+
+  ;; Step loops. Steps without a scalar ignore c. "gelu_tanh" is only an epilogue activation.
+  (def-steps apply-step
+    ("neg" (fneg x)) ("abs" (fabs x)) ("exp" (math/exp x)) ("log" (math/log x))
+    ("sqrt" (f64sqrt x)) ("rsqrt" (f64/ 1.0 (f32-round (f64sqrt x)))) ("tanh" (math/tanh x))
+    ("sigmoid" (math/sigmoid x)) ("relu" (if (or (f64> x 0.0) (nan? x)) x 0.0))
+    ("silu" (math/silu x)) ("gelu" (math/gelu-exact x)) ("gelu_tanh" (gelu-tanh x))
+    ("sin" (math/sin x)) ("cos" (math/cos x))
+    ("adds" (f64+ x c)) ("subs" (f64- x c)) ("rsubs" (f64- c x)) ("muls" (f64* x c))
+    ("divs" (f64/ x c)) ("rdivs" (f64/ c x)) ("pows" (math/pow x c))
+    ("maxs" (fmax x c)) ("mins" (fmin x c)))
+
+  ;; Parses the steps from number i on into (op . scalar) pairs.
+  (def- parse-steps ((st rt/RtState) (xs (list str)) (i i64) (acc (list (pair str f64)))) -> (pair sym any) !ffi
+    (if (null xs)
+      (rt/ok-val (reverse acc))
+      (let* ((x (car xs)) (colon (bytes-find-byte x 0 58)) (op (if (fx< colon 0) x (sub x 0 colon)))
+             (bad (fail "ERR_PARSE" (cat "bad EW_CHAIN step " (str i)))))
+        (m/let-ok ((c (cond
+                        ((member op (if (fx< colon 0)
+                                      '("neg" "abs" "exp" "log" "sqrt" "rsqrt" "tanh" "sigmoid" "relu" "silu" "gelu" "sin"
+                                        "cos")
+                                      '("adds" "subs" "rsubs" "muls" "divs" "rdivs" "maxs" "mins" "pows")))
+                         (if (fx< colon 0) (rt/ok-val 0.0) (f32-of st (sub x (fx+ colon 1) (len x)) bad)))
+                        (t bad))))
+          (parse-steps st (cdr xs) (fx+ i 1) (cons (cons op c) acc))))))
+
+  ;; Applies each step to the whole buffer in turn, so every step rounds to f32 as a separate op would.
+  (def- run-steps! ((steps (list (pair str f64))) (p i64) (n i64)) -> i64 !ffi
+    (if (null steps)
+      0
+      (progn (apply-step (car (car steps)) p n (cdr (car steps))) (run-steps! (cdr steps) p n))))
+
+  ;; EW_CHAIN x count step..
+  (def- ew-chain ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "ERR_PARSE" "bad EW_CHAIN args")) (argc (length args)))
+      (if (fx< argc 3)
+        bad
+        (m/let-ok ((x (ref-at st args 0 0 bad)) (count (int-at args 1 bad)))
+          (if (or (< count 1) (> count 16) (not (= count (fx- argc 2))))
+            bad
+            (m/let-ok ((steps (parse-steps st (cddr args) 0 nil)))
+              (if (not (dt? x (rt/DT-F32)))
+                (fail "BAD_DTYPE" "EW_CHAIN requires f32 tensors")
+                (m/let-ok ((out (alloc st (rt/DT-F32) (rt/tensorslot-shape x) "ALLOC_FAIL")))
+                  (rt/rt-memcpy (ptr out) (ptr x) (rt/tensorslot-nbytes x))
+                  (settle st out (run-steps! steps (ptr out) (numel out)) "ALLOC_FAIL" "")))))))))
+
+  ;; ALLOC dtype numel [UNINIT|ZERO_ONCE]
+  (def- alloc-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "ERR_PARSE" "bad ALLOC args")) (argc (length args)))
+      (if (or (fx< argc 2) (fx> argc 3) (and (fx= argc 3) (not (member (nth 2 args) '("UNINIT" "ZERO_ONCE")))))
+        bad
+        (m/let-ok ((n (int-at args 1 bad)))
+          (if (or (fx< (wire-dtype (car args)) 0) (< n 0))
+            bad
+            (m/let-ok ((out (alloc st (wire-dtype (car args)) (list n) "ERR_OOM")))
+              (rt/ok-val (rt/tensorslot-handle out))))))))
+
+  ;; ---- Matrix products ----
+
+  ;; GEMV_ROWS a b M N K
+  (def- gemv-rows ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "ERR_PARSE" "bad GEMV_ROWS args")))
+      (if (not (fx= (length args) 5))
+        bad
+        (m/let-ok ((a (ref-at st args 0 0 bad)) (b (ref-at st args 1 0 bad))
+                   (m (int-at args 2 bad)) (n (int-at args 3 bad)) (k (int-at args 4 bad)))
+          (cond
+            ((not (and (dt? a (rt/DT-F32)) (dt? b (rt/DT-F32)))) (fail "BAD_DTYPE" "GEMV_ROWS requires f32 tensors"))
+            ((or (< m 0) (< n 0) (< k 0) (< (numel a) (* m k)) (< (numel b) (* k n)) (> (* m n) (I64-MAX)))
+             (fail "SHAPE_MISMATCH" "GEMV_ROWS shape mismatch"))
+            (t
+             (m/let-ok ((out (alloc st (rt/DT-F32) (list m n) "ALLOC_FAIL")))
+               (settle st out
+                       (if (fx= (numel out) 0) 0
+                         (matmul! st nil t (small m) (small n) (small k) 1.0 (ptr a) (ptr b) (ptr out)))
+                       "ALLOC_FAIL" ""))))))))
+
+  ;; Widens n f32, f16 or bf16 elements to f32.
+  (def- widen! ((dst i64) (src i64) (dt i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx= dt (rt/DT-F16)) (widen-f16! dst src 0 n))
+      ((fx= dt (rt/DT-BF16)) (widen-bf16! dst src 0 n))
+      (t (rt/rt-memcpy dst src (fx* n 4)))))
+
+  ;; Rounds n f32 elements to f32, f16 or bf16.
+  (def- narrow! ((dst i64) (src i64) (dt i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx= dt (rt/DT-F16)) (narrow-half! dst src t 0 n))
+      ((fx= dt (rt/DT-BF16)) (narrow-half! dst src nil 0 n))
+      (t (rt/rt-memcpy dst src (fx* n 4)))))
+
+  ;; One batched product. ws holds a widened a, b and result matrix.
+  (struct Bmm (a rt/TensorSlot) (b rt/TensorSlot) (out rt/TensorSlot) (m i64) (n i64) (k i64) (ta bool) (tb bool)
+    (alpha f64) (ws i64))
+
+  ;; Address of matrix i of a tensor that stores size elements per matrix.
+  (def- matrix-ptr ((x rt/TensorSlot) (i i64) (size i64)) -> i64
+    (fx+ (ptr x) (fx* (fx* i size) (rt/dtype-size (rt/tensorslot-dtype x)))))
+
+  ;; Computes batches [i, count): widen both operands, multiply in f32, then round to the output dtype.
+  (def- bmm-batches! ((st rt/RtState) (g Bmm) (i i64) (count i64)) -> i64 !ffi
+    (if (fx>= i count)
+      0
+      (let* ((m (bmm-m g)) (n (bmm-n g)) (k (bmm-k g)) (mk (fx* m k)) (kn (fx* k n)) (mn (fx* m n))
+             (a (bmm-ws g)) (b (fx+ a (fx* mk 4))) (c (fx+ b (fx* kn 4))) (out (bmm-out g)))
+        (widen! a (matrix-ptr (bmm-a g) i mk) (rt/tensorslot-dtype (bmm-a g)) mk)
+        (widen! b (matrix-ptr (bmm-b g) i kn) (rt/tensorslot-dtype (bmm-b g)) kn)
+        (let ((rc (matmul! st (bmm-ta g) (bmm-tb g) m n k (bmm-alpha g) a b c)))
+          (if (not (fx= rc 0))
+            rc
+            (progn
+              (narrow! (matrix-ptr out i mn) c (rt/tensorslot-dtype out) mn)
+              (bmm-batches! st g (fx+ i 1) count)))))))
+
+  ;; Checks a BMM_EX call whose arguments all parsed, then runs it. Zero alpha or K gives the zeros of a new tensor,
+  ;; without scratch and without reading a or b, even if those hold NaN.
+  (def- bmm-checked ((st rt/RtState) (a rt/TensorSlot) (b rt/TensorSlot) (dims (list int)) (ta bool) (tb bool)
+                     (dt i64) (alpha f64)) -> (pair sym any) !ffi
+    (let* ((bn (car dims)) (m (nth 1 dims)) (n (nth 2 dims)) (k (nth 3 dims))
+           (half? (lambda (x) (or (dt? x (rt/DT-F16)) (dt? x (rt/DT-BF16))))))
+      (cond
+        ((not (finite? alpha)) (fail "ERR_INVALID_ARG" "BMM_EX requires 0/1 transpose flags and finite alpha"))
+        ((not (and (half? a) (half? b))) (fail "BAD_DTYPE" "bmm_ex requires bf16 or f16 inputs"))
+        ((not (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F16)) (fx= dt (rt/DT-BF16))))
+         (fail "BAD_DTYPE" "bmm_ex output dtype must be f32, bf16, or f16"))
+        ((or (< bn 0) (< m 0) (< n 0) (< k 0)
+             (> bn 2147483647) (> m 2147483647) (> n 2147483647) (> k 2147483647)
+             (< (numel a) (* bn (* m k))) (< (numel b) (* bn (* k n)))
+             (> (* (* bn (* m n)) (rt/dtype-size dt)) (MAX-BYTES)))
+         (fail "SHAPE_MISMATCH" "bmm_ex shape mismatch"))
+        (t
+         (m/let-ok ((out (alloc st dt (list bn m n) "ALLOC_FAIL")))
+           (settle st out
+                   (if (or (fx= (numel out) 0) (= k 0) (f64= alpha 0.0))
+                     0
+                     (let* ((m (small m)) (n (small n)) (k (small k))
+                            (bytes (fx* 4 (fx+ (fx* k (fx+ m n)) (fx* m n)))))
+                       (with-scratch ws st bytes
+                         (bmm-batches! st (make-bmm a b out m n k ta tb alpha ws) 0 (small bn)))))
+                   "ALLOC_FAIL" ""))))))
+
+  ;; BMM_EX a b B M N K [ta tb] out-dtype [alpha]. Every token but b parses before either handle is looked up.
+  (def- bmm-ex ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((argc (length args)) (bad (fail "ERR_PARSE" "bad BMM_EX args")) (flags? (fx>= argc 9)) (at (if flags? 8 6)))
+      (if (or (fx< argc 7) (fx> argc 10))
+        bad
+        (m/let-ok ((bn (int-at args 2 bad)) (m (int-at args 3 bad)) (n (int-at args 4 bad)) (k (int-at args 5 bad))
+                   (ta (if flags? (int-at args 6 bad) (rt/ok-val 0))) (tb (if flags? (int-at args 7 bad) (rt/ok-val 0)))
+                   (_r (if (or (fx< (wire-dtype (nth at args)) 0) (< (handle-of (car args)) 0)) bad (rt/ok-val 0)))
+                   (alpha (if (fx> argc (fx+ at 1))
+                            (f32-of st (nth (fx+ at 1) args)
+                                    (fail "ERR_PARSE" "expected BMM_EX A B batch M N K [ta tb] out_dtype [alpha]"))
+                            (rt/ok-val 1.0)))
+                   (a (ref-at st args 0 0 bad)) (b (ref-at st args 1 0 bad)))
+          (if (or (< ta 0) (> ta 1) (< tb 0) (> tb 1))
+            (fail "ERR_INVALID_ARG" "invalid BMM_EX arg")
+            (bmm-checked st a b (list bn m n k) (= ta 1) (= tb 1) (wire-dtype (nth at args)) alpha))))))
+
+  ;; Adds bias to each of rows [i, m) of c.
+  (def- add-bias! ((c i64) (bias i64) (n i64) (i i64) (m i64)) -> i64 !ffi
+    (if (fx>= i m)
+      0
+      (progn (add! (fx+ c (fx* (fx* i n) 4)) bias 0 n) (add-bias! c bias n (fx+ i 1) m))))
+
+  ;; Zeroes c wherever z <= 0. A NaN in z keeps c.
+  (def- relu-mask! ((c i64) (z i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (if (at-most? (f32@ z i) 0.0) (f32! c i 0.0) 0) (relu-mask! c z (fx+ i 1) n))))
+
+  ;; Applies bias, residual and activation to c[m,n], rounding to f32 after each one.
+  (def- epilogue! ((act str) (c i64) (bias i64) (res i64) (m i64) (n i64)) -> i64 !ffi
+    (if (equal act "relu_bwd")
+      (relu-mask! c res 0 (fx* m n))
+      (progn
+        (if (fx= bias 0) 0 (add-bias! c bias n 0 m))
+        (if (fx= res 0) 0 (add! c res 0 (fx* m n)))
+        (apply-step (if (equal act "gelu_erf") "gelu" act) c (fx* m n) 0.0))))
+
+  ;; GEMM_EPI act a b bias|none res|none M N K ta tb
+  (def- gemm-epi ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "ERR_PARSE" "bad GEMM_EPI args")) (f32 (rt/DT-F32)))
+      (if (not (fx= (length args) 10))
+        bad
+        (m/let-ok ((act (rt/ok-val (car args)))
+                   (a (ref-at st args 1 0 bad)) (b (ref-at st args 2 0 bad))
+                   (bias (ref-at st args 3 1 bad)) (res (ref-at st args 4 1 bad))
+                   (m (int-at args 5 bad)) (n (int-at args 6 bad)) (k (int-at args 7 bad))
+                   (ta (flag-at args 8 bad)) (tb (flag-at args 9 bad)))
+          (cond
+            ((not (member act '("none" "relu" "silu" "gelu" "gelu_erf" "gelu_tanh" "sigmoid" "relu_bwd")))
+             (fail "BAD_OP" "GEMM_EPI unknown GEMM_EPI activation"))
+            ((not (and (dt? a f32) (dt? b f32) (dt? bias f32) (dt? res f32)))
+             (fail "BAD_DTYPE" "GEMM_EPI requires f32 tensors"))
+            ((and (equal act "relu_bwd") (or (null res) (not (null bias))))
+             (fail "ERR_INVALID_ARG" "GEMM_EPI relu_bwd requires res and no bias"))
+            ((or (< m 0) (< n 0) (< k 0) (> (* m n) (I64-MAX)) (< (numel a) (* m k)) (< (numel b) (* k n))
+                 (and (not (null bias)) (< (numel bias) n)) (and (not (null res)) (< (numel res) (* m n))))
+             (fail "SHAPE_MISMATCH" "GEMM_EPI shape mismatch"))
+            (t
+             (m/let-ok ((out (alloc st f32 (list m n) "ALLOC_FAIL")))
+               (if (fx= (numel out) 0)
+                 (rt/ok-val (rt/tensorslot-handle out))
+                 (let* ((m (small m)) (n (small n))
+                        (rc (matmul! st (= ta 1) (= tb 1) m n (small k) 1.0 (ptr a) (ptr b) (ptr out))))
+                   (if (fx= rc 0) (epilogue! act (ptr out) (ptr bias) (ptr res) m n) 0)
+                   (settle st out rc "ALLOC_FAIL" ""))))))))))
+
+  ;; ---- Ordering ----
+
+  ;; Whether the ordering verbs take this dtype.
+  (def- sortable? ((x rt/TensorSlot)) -> bool
+    (let ((dt (rt/tensorslot-dtype x)))
+      (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64)) (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-I64)))))
+
+  ;; Three-way fixnum comparison.
+  (def- order-fx ((x i64) (y i64)) -> i64 (cond ((fx< x y) -1) ((fx> x y) 1) (t 0)))
+  ;; Three-way float comparison. Every NaN is equal to every other NaN and above all numbers.
+  (def- order-f64 ((x f64) (y f64)) -> i64
+    (cond
+      ((f64< x y) -1)
+      ((f64> x y) 1)
+      ((f64= x y) 0)
+      ((nan? y) (if (nan? x) 0 -1))
+      (t 1)))
+  ;; Element i of an f32 or f64 array.
+  (def- float@ ((dt i64) (p i64) (i i64)) -> f64 !ffi
+    (if (fx= dt (rt/DT-F32)) (f32@ p i) (ffi-read-f64 p (fx* i 8))))
+  ;; Whether dt is one of the two float dtypes.
+  (def- float-dt? ((dt i64)) -> bool (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64))))
+
+  ;; Compares p[i] with q[j]. An i64 is compared in halves, since it might not fit in a fixnum.
+  (def- order@ ((dt i64) (p i64) (i i64) (q i64) (j i64)) -> i64 !ffi
+    (cond
+      ((float-dt? dt) (order-f64 (float@ dt p i) (float@ dt q j)))
+      ((fx= dt (rt/DT-I32)) (order-fx (ffi-read-i32 p (fx* i 4)) (ffi-read-i32 q (fx* j 4))))
+      (t
+       (let ((hi (order-fx (ffi-read-i32 p (fx+ (fx* i 8) 4)) (ffi-read-i32 q (fx+ (fx* j 8) 4)))))
+         (if (fx= hi 0) (order-fx (ffi-read-u32 p (fx* i 8)) (ffi-read-u32 q (fx* j 8))) hi)))))
+
+  ;; One line to sort: element e is src[base + e * stride]. dir is 1 for ascending and -1 for descending.
+  (struct Line (dt i64) (src i64) (base i64) (stride i64) (dir i64))
+
+  ;; Entry i of an index array.
+  (def- idx@ ((p i64) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (fx* i 8)))
+  ;; Stores entry i of an index array.
+  (def- idx! ((p i64) (i i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 p (fx* i 8) v) 0))
+
+  ;; Position of element x relative to element y in the requested direction.
+  (def- line-order ((g Line) (x i64) (y i64)) -> i64 !ffi
+    (let ((b (line-base g)) (d (line-stride g)) (p (line-src g)))
+      (fx* (line-dir g) (order@ (line-dt g) p (fx+ b (fx* x d)) p (fx+ b (fx* y d))))))
+
+  ;; Merges sorted runs a[l..mid) and a[r..hi) into b from o on. Ties take the left run, so the sort is stable.
+  (def- merge-runs! ((g Line) (a i64) (b i64) (l i64) (mid i64) (r i64) (hi i64) (o i64)) -> i64 !ffi
+    (cond
+      ((and (fx>= l mid) (fx>= r hi)) 0)
+      ((or (fx>= r hi) (and (fx< l mid) (fx<= (line-order g (idx@ a l) (idx@ a r)) 0)))
+       (idx! b o (idx@ a l))
+       (merge-runs! g a b (fx+ l 1) mid r hi (fx+ o 1)))
+      (t
+       (idx! b o (idx@ a r))
+       (merge-runs! g a b l mid (fx+ r 1) hi (fx+ o 1)))))
+
+  ;; Merges each pair of width-w runs of a[0..n) into b.
+  (def- merge-pass! ((g Line) (a i64) (b i64) (w i64) (lo i64) (n i64)) -> i64 !ffi
+    (if (fx>= lo n)
+      0
+      (let* ((mid (if (fx< (fx- n lo) w) n (fx+ lo w))) (hi (if (fx< (fx- n mid) w) n (fx+ mid w))))
+        (merge-runs! g a b lo mid mid hi lo)
+        (merge-pass! g a b w hi n))))
+
+  ;; Bottom-up merge sort of a[0..n) with spare buffer b. Returns whichever buffer ends up sorted.
+  (def- merge-sort! ((g Line) (a i64) (b i64) (w i64) (n i64)) -> i64 !ffi
+    (if (fx>= w n) a (progn (merge-pass! g a b w 0 n) (merge-sort! g b a (fx* w 2) n))))
+
+  ;; Fills an index array with i, i+1, .., n-1.
+  (def- iota! ((p i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (idx! p i i) (iota! p (fx+ i 1) n))))
+
+  ;; Writes a sorted line back along its stride.
+  (def- scatter-line! ((out i64) (g Line) (sorted i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (idx! out (fx+ (line-base g) (fx* i (line-stride g))) (idx@ sorted i))
+        (scatter-line! out g sorted (fx+ i 1) n))))
+
+  ;; Sorts lines [i, count). Line i starts at element i mod inner of block i / inner.
+  (def- sort-lines! ((x rt/TensorSlot) (out i64) (ws i64) (axis i64) (inner i64) (dir i64) (i i64) (count i64)) -> i64 !ffi
+    (if (fx>= i count)
+      0
+      (let* ((base (fx+ (fx* (fx* (fx/ i inner) axis) inner) (fxmod i inner)))
+             (g (make-line (rt/tensorslot-dtype x) (ptr x) base inner dir)))
+        (iota! ws 0 axis)
+        (scatter-line! out g (merge-sort! g ws (fx+ ws (fx* axis 8)) 1 axis) 0 axis)
+        (sort-lines! x out ws axis inner dir (fx+ i 1) count))))
+
+  ;; ARGSORT x outer axis inner descending
+  (def- argsort ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "ERR_PARSE" "bad ARGSORT args")))
+      (if (not (fx= (length args) 5))
+        bad
+        (m/let-ok ((x (ref-at st args 0 0 bad)) (outer (int-at args 1 bad)) (axis (int-at args 2 bad))
+                   (inner (int-at args 3 bad)) (desc (flag-at args 4 bad)))
+          (if (or (not (sortable? x)) (< outer 0) (< axis 0) (< inner 0) (wide? (list (* outer axis)))
+                  (< (numel x) (* (* outer axis) inner)))
+            (fail "BAD_ARG" "invalid argsort args")
+            (m/let-ok ((out (alloc st (rt/DT-I64) (list outer axis inner) "ALLOC_FAIL")))
+              (settle st out
+                      (if (fx= (numel out) 0)
+                        0
+                        (let ((axis (small axis)) (inner (small inner)))
+                          (with-scratch ws st (fx* axis 16)
+                            (sort-lines! x (ptr out) ws axis inner (if (= desc 1) -1 1) 0 (fx* (small outer) inner)))))
+                      "ALLOC_FAIL" "")))))))
+
+  ;; Whether element x ranks above element y in top-k order: larger first, then the lower index.
+  (def- ranks-above? ((g Line) (x i64) (y i64)) -> bool !ffi
+    (let ((c (line-order g x y))) (or (fx< c 0) (and (fx= c 0) (fx< x y)))))
+
+  ;; Places v at or below node i of heap h[0..n), whose root is the lowest-ranked entry.
+  (def- sift-down! ((g Line) (h i64) (n i64) (i i64) (v i64)) -> i64 !ffi
+    (let* ((l (fx+ (fx* i 2) 1)) (r (fx+ l 1))
+           (c (if (and (fx< r n) (ranks-above? g (idx@ h l) (idx@ h r))) r l)))
+      (if (or (fx>= l n) (not (ranks-above? g v (idx@ h c))))
+        (idx! h i v)
+        (progn (idx! h i (idx@ h c)) (sift-down! g h n c v)))))
+
+  ;; Orders h[0..n) as a heap, from node i back to the root.
+  (def- heapify! ((g Line) (h i64) (n i64) (i i64)) -> i64 !ffi
+    (if (fx< i 0) 0 (progn (sift-down! g h n i (idx@ h i)) (heapify! g h n (fx- i 1)))))
+
+  ;; Offers elements [i, n) to a full heap of k.
+  (def- offer! ((g Line) (h i64) (k i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (if (ranks-above? g i (idx@ h 0)) (sift-down! g h k 0 i) 0) (offer! g h k (fx+ i 1) n))))
+
+  ;; Unwinds the heap: the lowest-ranked entry keeps moving to the end, which leaves the best one first.
+  (def- unheap! ((g Line) (h i64) (e i64)) -> i64 !ffi
+    (if (fx<= e 0)
+      0
+      (let ((low (idx@ h 0)) (last (idx@ h e)))
+        (sift-down! g h e 0 last)
+        (idx! h e low)
+        (unheap! g h (fx- e 1)))))
+
+  ;; Copies the bits of the chosen scores.
+  (def- take-scores! ((dst i64) (src i64) (h i64) (i i64) (k i64)) -> i64 !ffi
+    (if (fx>= i k)
+      0
+      (progn
+        (ffi-write-i32 dst (fx* i 4) (ffi-read-i32 src (fx* (idx@ h i) 4)))
+        (take-scores! dst src h (fx+ i 1) k))))
+
+  ;; Top k of rows [r, rows) of n scores. The row's part of the index output doubles as the heap.
+  (def- topk-rows! ((x i64) (vals i64) (idx i64) (n i64) (k i64) (r i64) (rows i64)) -> i64 !ffi
+    (if (fx>= r rows)
+      0
+      (let* ((src (fx+ x (fx* (fx* r n) 4))) (h (fx+ idx (fx* (fx* r k) 8))) (g (make-line (rt/DT-F32) src 0 1 -1)))
+        (iota! h 0 k)
+        (heapify! g h k (fx- (fx/ k 2) 1))
+        (offer! g h k k n)
+        (unheap! g h (fx- k 1))
+        (take-scores! (fx+ vals (fx* (fx* r k) 4)) src h 0 k)
+        (topk-rows! x vals idx n k (fx+ r 1) rows))))
+
+  ;; Whether two tensors share a byte. Empty ones share none.
+  (def- overlap? ((x rt/TensorSlot) (y rt/TensorSlot)) -> bool
+    (let ((a (ptr x)) (b (ptr y)) (an (rt/tensorslot-nbytes x)) (bn (rt/tensorslot-nbytes y)))
+      (and (fx> an 0) (fx> bn 0) (fx< a (fx+ b bn)) (fx< b (fx+ a an)))))
+
+  ;; TOPK_F32 x B N K indices. Values are freshly allocated; indices are caller-supplied working space and output,
+  ;; so indices must neither be a read-only VIEW nor overlap the scores.
+  (def- topk-f32 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "ERR_PARSE" "bad TOPK_F32 args")))
+      (if (not (fx= (length args) 5))
+        bad
+        (m/let-ok ((x (ref-at st args 0 0 bad)) (idx (ref-at st args 4 0 bad))
+                   (b (int-at args 1 bad)) (n (int-at args 2 bad)) (k (int-at args 3 bad)))
+          (cond
+            ((not (and (dt? x (rt/DT-F32)) (dt? idx (rt/DT-I64))))
+             (fail "BAD_DTYPE" "TOPK_F32 needs f32 scores and an i64 index tensor"))
+            ((plan/compat-readonly-view? st (rt/tensorslot-handle idx))
+             (fail "ERR_INVALID_ARG" "TOPK_F32 indices is a read-only view"))
+            ((or (< b 0) (< k 0) (> k n) (> n 2147483647) (> b 2147483647)
+                 (not (= (numel x) (* b n))) (not (= (numel idx) (* b k))))
+             (fail "ERR_INVALID_ARG" "TOPK_F32 needs 0 <= K <= N < 2^31, scores[B*N] and indices[B*K]"))
+            ((overlap? x idx) (fail "ERR_INVALID_ARG" "TOPK_F32 indices overlap the scores"))
+            (t
+             (m/let-ok ((out (alloc st (rt/DT-F32) (list b k) "ALLOC_FAIL")))
+               (if (fx= (numel out) 0) 0
+                 (topk-rows! (ptr x) (ptr out) (ptr idx) (small n) (small k) 0 (small b)))
+               (rt/ok-val (rt/tensorslot-handle out)))))))))
+
+  ;; Whether the search for x[i] moves past boundary j. A NaN boundary is never above x, so the search passes it. A NaN in x
+  ;; passes every boundary.
+  (def- passes? ((dt i64) (bp i64) (j i64) (xp i64) (i i64) (right bool)) -> bool !ffi
+    (if (float-dt? dt)
+      (let ((b (float@ dt bp j)) (x (float@ dt xp i))) (not (if right (f64> b x) (at-most? x b))))
+      (let ((c (order@ dt bp j xp i))) (if right (fx<= c 0) (fx< c 0)))))
+
+  ;; First boundary in [lo, hi) that the search for x[i] doesn't pass.
+  (def- bucket-of ((dt i64) (bp i64) (xp i64) (i i64) (right bool) (lo i64) (hi i64)) -> i64 !ffi
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (if (passes? dt bp mid xp i right)
+          (bucket-of dt bp xp i right (fx+ mid 1) hi)
+          (bucket-of dt bp xp i right lo mid)))))
+
+  ;; Buckets for x[i..n).
+  (def- bucketize! ((dt i64) (bp i64) (nb i64) (xp i64) (right bool) (out i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (idx! out i (bucket-of dt bp xp i right 0 nb))
+        (bucketize! dt bp nb xp right out (fx+ i 1) n))))
+
+  ;; BUCKETIZE x bounds right
+  (def- bucketize ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "ERR_PARSE" "bad BUCKETIZE args")))
+      (if (not (fx= (length args) 3))
+        bad
+        (m/let-ok ((x (ref-at st args 0 0 bad)) (bounds (ref-at st args 1 0 bad)) (right (flag-at args 2 bad)))
+          (let ((dt (rt/tensorslot-dtype x)))
+            (if (not (and (sortable? x) (dt? bounds dt)))
+              (fail "BAD_ARG" "invalid bucketize args")
+              (m/let-ok ((out (alloc st (rt/DT-I64) (rt/tensorslot-shape x) "ALLOC_FAIL")))
+                (bucketize! dt (ptr bounds) (numel bounds) (ptr x) (= right 1) (ptr out) 0 (numel x))
+                (rt/ok-val (rt/tensorslot-handle out)))))))))
+
+  ;; Whether element i starts a run. A NaN always does, and +0 continues a run of -0.
+  (def- run-start? ((dt i64) (p i64) (i i64)) -> bool !ffi
+    (cond
+      ((fx= i 0) t)
+      ((float-dt? dt) (not (f64= (float@ dt p i) (float@ dt p (fx- i 1)))))
+      (t (not (fx= (order@ dt p i p (fx- i 1)) 0)))))
+
+  ;; Number of runs in p[i..n). If dst isn't 0, also copies the first element of each run there.
+  (def- runs! ((dt i64) (p i64) (i i64) (n i64) (dst i64) (k i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) k)
+      ((not (run-start? dt p i)) (runs! dt p (fx+ i 1) n dst k))
+      (t
+       (let ((w (rt/dtype-size dt)))
+         (if (fx= dst 0) 0 (rt/rt-memcpy (fx+ dst (fx* k w)) (fx+ p (fx* i w)) w))
+         (runs! dt p (fx+ i 1) n dst (fx+ k 1))))))
+
+  ;; UNIQUE_CONSECUTIVE x
+  (def- unique-consecutive ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "ERR_PARSE" "bad UNIQUE_CONSECUTIVE args")))
+      (if (not (fx= (length args) 1))
+        bad
+        (m/let-ok ((x (ref-at st args 0 0 bad)))
+          (let ((dt (rt/tensorslot-dtype x)) (n (numel x)))
+            (if (not (sortable? x))
+              (fail "BAD_ARG" "invalid unique_consecutive args")
+              (m/let-ok ((out (alloc st dt (list (runs! dt (ptr x) 0 n 0 0)) "ALLOC_FAIL")))
+                (runs! dt (ptr x) 0 n (ptr out) 0)
+                (rt/ok-val (rt/tensorslot-handle out)))))))))
+
+  ;; ---- LayerNorm ----
+
+  ;; Whether eps is usable: finite and not negative.
+  (def- eps-ok? ((eps f64)) -> bool (and (at-most? 0.0 eps) (finite? eps)))
+
+  ;; Mean of a row.
+  (def- row-mean ((x i64) (d i64)) -> f64 !ffi
+    (let ((origin (f32@ x 0))) (f64+ origin (f64/ (tq-offset-sum x origin d) (f64 d)))))
+  ;; 1 / sqrt(variance + eps) of a row.
+  (def- row-inv ((x i64) (mean f64) (d i64) (eps f64)) -> f64 !ffi
+    (f64/ 1.0 (f64sqrt (f64+ (f64/ (tq-square-sum x mean d) (f64 d)) eps))))
+
+  ;; Writes (x - mean) * inv * w + b for columns [j, d) of a row.
+  (def- ln-row! ((dst i64) (x i64) (w i64) (b i64) (mean f64) (inv f64) (j i64) (d i64)) -> i64 !ffi
+    (if (fx>= j d)
+      0
+      (let ((v (f64* (f64* (f64- (f32@ x j) mean) inv) (f32@ w j))))
+        (f32! dst j (if (fx= b 0) v (f64+ v (f32@ b j))))
+        (ln-row! dst x w b mean inv (fx+ j 1) d))))
+
+  ;; Normalizes rows [r, m).
+  (def- ln-rows! ((dst i64) (x i64) (w i64) (b i64) (d i64) (eps f64) (r i64) (m i64)) -> i64 !ffi
+    (if (fx>= r m)
+      0
+      (let* ((off (fx* (fx* r d) 4)) (xr (fx+ x off)) (mean (row-mean xr d)))
+        (ln-row! (fx+ dst off) xr w b mean (row-inv xr mean d eps) 0 d)
+        (ln-rows! dst x w b d eps (fx+ r 1) m))))
+
+  ;; LAYERNORM_FWD x w b|none M D eps
+  (def- layernorm-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "ERR_PARSE" "bad LAYERNORM_FWD args")) (f32 (rt/DT-F32)))
+      (if (not (fx= (length args) 6))
+        bad
+        (m/let-ok ((x (ref-at st args 0 0 bad)) (w (ref-at st args 1 0 bad)) (b (ref-at st args 2 1 bad))
+                   (m (int-at args 3 bad)) (d (int-at args 4 bad)) (eps (f32-of st (nth 5 args) bad)))
+          (cond
+            ((not (and (dt? x f32) (dt? w f32) (dt? b f32))) (fail "BAD_DTYPE" "LAYERNORM_FWD requires f32 tensors"))
+            ((or (< m 0) (< d 1) (not (eps-ok? eps))) (fail "ERR_INVALID_ARG" "LAYERNORM_FWD bad dims or eps"))
+            ((or (not (= (numel x) (* m d))) (not (= (numel w) d)) (and (not (null b)) (not (= (numel b) d))))
+             (fail "SHAPE_MISMATCH" "LAYERNORM_FWD shape mismatch"))
+            (t
+             (m/let-ok ((out (alloc st f32 (list m d) "ALLOC_FAIL")))
+               (ln-rows! (ptr out) (ptr x) (ptr w) (ptr b) (small d) eps 0 (small m))
+               (rt/ok-val (rt/tensorslot-handle out)))))))))
+
+  ;; One row of the backward pass. sums holds f64 dw[d], then db[d].
+  (struct LnRow (dy i64) (x i64) (w i64) (dx i64) (sums i64) (d i64) (mean f64) (inv f64))
+
+  ;; Normalized input j.
+  (def- ln-xh ((g LnRow) (j i64)) -> f64 !ffi (f64* (f64- (f32@ (lnrow-x g) j) (lnrow-mean g)) (lnrow-inv g)))
+  ;; Adds v to f64 accumulator i.
+  (def- acc! ((p i64) (i i64) (v f64)) -> i64 !ffi
+    (progn (ffi-write-f64 p (fx* i 8) (f64+ (ffi-read-f64 p (fx* i 8)) v)) 0))
+
+  ;; Adds the row to dw and db. Returns the means of g = dy * w and of g * xh, which dx subtracts out.
+  (def- ln-moments! ((g LnRow) (j i64) (sum f64) (dot f64)) -> (pair f64 f64) !ffi
+    (let ((d (lnrow-d g)))
+      (if (fx>= j d)
+        (cons (f64/ sum (f64 d)) (f64/ dot (f64 d)))
+        (let* ((dy (f32@ (lnrow-dy g) j)) (xh (ln-xh g j)) (v (f64* dy (f32@ (lnrow-w g) j))))
+          (acc! (lnrow-sums g) j (f64* dy xh))
+          (acc! (lnrow-sums g) (fx+ d j) dy)
+          (ln-moments! g (fx+ j 1) (f64+ sum v) (f64+ dot (f64* v xh)))))))
+
+  ;; dx = inv * ((g - mean(g)) - xh * mean(g * xh)).
+  (def- ln-dx! ((g LnRow) (mg f64) (mx f64) (j i64)) -> i64 !ffi
+    (if (fx>= j (lnrow-d g))
+      0
+      (let ((v (f64* (f32@ (lnrow-dy g) j) (f32@ (lnrow-w g) j))))
+        (f32! (lnrow-dx g) j (f64* (lnrow-inv g) (f64- (f64- v mg) (f64* (ln-xh g j) mx))))
+        (ln-dx! g mg mx (fx+ j 1)))))
+
+  ;; Runs rows [r, m).
+  (def- ln-back-rows! ((dy i64) (x i64) (w i64) (dx i64) (sums i64) (d i64) (eps f64) (r i64) (m i64)) -> i64 !ffi
+    (if (fx>= r m)
+      0
+      (let* ((off (fx* (fx* r d) 4)) (xr (fx+ x off)) (mean (row-mean xr d))
+             (g (make-lnrow (fx+ dy off) xr w (fx+ dx off) sums d mean (row-inv xr mean d eps)))
+             (means (ln-moments! g 0 0.0 0.0)))
+        (ln-dx! g (car means) (cdr means) 0)
+        (ln-back-rows! dy x w dx sums d eps (fx+ r 1) m))))
+
+  ;; Rounds n f64 sums to f32.
+  (def- round-sums! ((dst i64) (src i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (f32! dst i (ffi-read-f64 src (fx* i 8))) (round-sums! dst src (fx+ i 1) n))))
+
+  ;; LAYERNORM_BWD dy x w M D eps has-bias
+  (def- layernorm-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "ERR_PARSE" "bad LAYERNORM_BWD args")) (f32 (rt/DT-F32)))
+      (if (not (fx= (length args) 7))
+        bad
+        (m/let-ok ((dy (ref-at st args 0 0 bad)) (x (ref-at st args 1 0 bad)) (w (ref-at st args 2 0 bad))
+                   (m (int-at args 3 bad)) (d (int-at args 4 bad)) (bias (flag-at args 6 bad))
+                   (eps (f32-of st (nth 5 args) bad)))
+          (cond
+            ((not (and (dt? dy f32) (dt? x f32) (dt? w f32))) (fail "BAD_DTYPE" "LAYERNORM_BWD requires f32 tensors"))
+            ((or (< m 0) (< d 1) (not (eps-ok? eps))) (fail "ERR_INVALID_ARG" "LAYERNORM_BWD bad dims or eps"))
+            ((or (not (= (numel dy) (* m d))) (not (= (numel x) (* m d))) (not (= (numel w) d)))
+             (fail "SHAPE_MISMATCH" "LAYERNORM_BWD shape mismatch"))
+            (t
+             (let* ((d (small d)) (md (numel x)) (tail (if (= bias 1) (fx* d 2) d)))
+               (m/let-ok ((out (alloc st f32 (list (fx+ md tail)) "ALLOC_FAIL")))
+                 (settle st out
+                         (with-scratch sums st (fx* d 16)
+                           (ln-back-rows! (ptr dy) (ptr x) (ptr w) (ptr out) sums d eps 0 (small m))
+                           (round-sums! (fx+ (ptr out) (fx* md 4)) sums 0 tail))
+                         "ERR_OOM" "")))))))))
+
+  ;; ---- Groupwise integer codes ----
+
+  ;; Largest magnitude in p[i..n), or -1.0 if any element isn't finite.
+  (def- peak ((p i64) (i i64) (n i64) (best f64)) -> f64 !ffi
+    (if (fx>= i n)
+      best
+      (let ((a (fabs (f32@ p i))))
+        (if (finite? a) (peak p (fx+ i 1) n (if (f64> a best) a best)) -1.0))))
+
+  ;; f32 scale that maps a peak to lim: 1 for all zeros, and the least subnormal if the quotient underflows.
+  (def- scale-for ((top f64) (lim f64)) -> f64
+    (let ((sc (f32-round (f64/ top lim))))
+      (cond ((f64= top 0.0) 1.0) ((f64> sc 0.0) sc) (t 1.401298464324817e-45))))
+
+  ;; Nearest code of x in [-lim, lim]. NaN gives 0.
+  (def- clamp-code ((q f64) (lim f64)) -> i64
+    (cond ((at-most? lim q) (rne lim)) ((at-most? q (fneg lim)) (rne (fneg lim))) ((nan? q) 0) (t (rne q))))
+  ;; Code of x at a scale, with the quotient rounded to f32 first.
+  (def- code-of ((x f64) (sc f64) (lim f64)) -> i64
+    (if (f64= x 0.0) 0 (clamp-code (f32-round (f64/ x sc)) lim)))
+
+  ;; Writes one group's codes: a byte each for lim 127, or two biased nibbles per byte for lim 7.
+  (def- pack-codes! ((src i64) (dst i64) (sc f64) (lim f64) (i i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx>= i n) 0)
+      ((f64= lim 127.0)
+       (ffi-write-u8 dst i (fxand (code-of (f32@ src i) sc lim) 255))
+       (pack-codes! src dst sc lim (fx+ i 1) n))
+      (t
+       (let ((lo (fx+ (code-of (f32@ src i) sc lim) 8)) (hi (fx+ (code-of (f32@ src (fx+ i 1)) sc lim) 8)))
+         (ffi-write-u8 dst (fxshr i 1) (fxor lo (fxshl hi 4)))
+         (pack-codes! src dst sc lim (fx+ i 2) n)))))
+
+  ;; Packs groups [i, count) of g elements: the codes if codes? holds, else the scales.
+  (def- pack-groups! ((src i64) (dst i64) (codes? bool) (g i64) (lim f64) (i i64) (count i64)) -> i64 !ffi
+    (if (fx>= i count)
+      0
+      (let* ((p (fx+ src (fx* (fx* i g) 4))) (top (peak p 0 g 0.0)) (sc (scale-for top lim)))
+        (if (f64< top 0.0)
+          1
+          (progn
+            (if codes?
+              (pack-codes! p (fx+ dst (fx* i (if (f64= lim 127.0) g (fxshr g 1)))) sc lim 0 g)
+              (f32! dst i sc))
+            (pack-groups! src dst codes? g lim (fx+ i 1) count))))))
+
+  ;; Weights per scale of a scheme: 0 means a whole row, and -1 an unknown name.
+  (def- scheme-group ((name str)) -> i64
+    (case name (("q8_0" "q8_vnni") 0) ("q4_g32" 32) ("q4_g64" 64) ("q4_g128" 128) (else -1)))
+
+  ;; QUANT_PACK_W | QUANT_PACK_S scheme x n k group
+  (def- quant-pack ((st rt/RtState) (args (list str)) (codes? bool)) -> (pair sym any) !ffi
+    (let ((bad (fail "BAD_ARGS" (cat "bad QUANT_PACK_" (if codes? "W" "S") " args"))))
+      (if (not (fx= (length args) 5))
+        bad
+        (m/let-ok ((x (ref-at st args 1 0 bad)) (n (int-at args 2 bad)) (k (int-at args 3 bad)) (group (int-at args 4 bad)))
+          (let ((g (scheme-group (car args))))
+            (cond
+              ((not (dt? x (rt/DT-F32))) (fail "BAD_DTYPE" "QUANT_PACK requires f32 source"))
+              ((or (fx< g 0) (equal (car args) "q8_vnni") (not (= group g)))
+               (fail "BAD_ARGS" "invalid scheme or group_size"))
+              ((or (< n 1) (< k 1)) (fail "BAD_ARGS" "n and k must be >= 1"))
+              ((and (fx> g 0) (not (= (mod k g) 0))) (fail "BAD_SHAPE" "k must be divisible by group_size"))
+              ((> (* n k) (I64-MAX)) (fail "OVERFLOW" "n*k overflow"))
+              ((not (= (numel x) (* n k))) (fail "BAD_SHAPE" "source numel != n*k"))
+              (t
+               (let* ((n (small n)) (k (small k)) (len (if (fx= g 0) k g)) (per-row (fx/ k len))
+                      (dims (cond ((not codes?) (if (fx= g 0) (list n) (list n per-row)))
+                                  ((fx= g 0) (list n k))
+                                  (t (list n (fxshr k 1))))))
+                 (m/let-ok ((out (alloc st (if codes? (rt/DT-U8) (rt/DT-F32)) dims "OOM")))
+                   (settle st out
+                           (pack-groups! (ptr x) (ptr out) codes? len (if (fx= g 0) 127.0 7.0) 0 (fx* n per-row))
+                           "OOM" "NaN or Inf in QUANT_PACK source"))))))))))
+
+  ;; ---- Products with one-byte weights ----
+
+  ;; Product of f32 rows a[m,k] with byte rows w[n,k] that lut decodes. row is scratch for one decoded weight row.
+  ;; pre scales weights as they decode; as and ws scale the dot product by row and by column. An address of 0 is an
+  ;; absent operand. as-step is 0 if one scale covers every row. rule picks how scaled combines them.
+  (struct ByteDot (m i64) (n i64) (k i64) (a i64) (w i64) (lut i64) (row i64) (pre i64) (as i64) (as-step i64)
+    (ws i64) (bias i64) (rule sym) (out i64) (dt i64))
+
+  ;; Value of an E4M3 byte: no infinities, NaN at magnitude 127, and steps of 2^-9 below 2^-6.
+  (def- e4m3 ((code i64)) -> f64
+    (let* ((mag (fxand code 127))
+           (bits (cond
+                   ((fx= mag 127) 2143289344)
+                   ((fx< mag 8) (f64->f32-bits (f64* (f64 mag) 0.001953125)))
+                   (t (fxshl (fx+ mag 960) 20)))))
+      (f32-bits->f64 (fxor (fxshl (fxand code 128) 24) bits))))
+
+  ;; Fills a table that maps each byte to its f32 value, as int8 or as E4M3.
+  (def- fill-lut! ((p i64) (fp8? bool) (i i64)) -> i64 !ffi
+    (if (fx>= i 256)
+      0
+      (progn (f32! p i (if fp8? (e4m3 i) (f64 (i8-of i)))) (fill-lut! p fp8? (fx+ i 1)))))
+
+  ;; Decodes k bytes to f32, scaled.
+  (def- decode! ((dst i64) (src i64) (lut i64) (scale f64) (i i64) (k i64)) -> i64 !ffi
+    (if (fx>= i k)
+      0
+      (progn (f32! dst i (f64* (f32@ lut (ffi-read-u8 src i)) scale)) (decode! dst src lut scale (fx+ i 1) k))))
+
+  ;; Scale or bias i, or a default when the operand is absent.
+  (def- or-else ((p i64) (i i64) (x f64)) -> f64 !ffi (if (fx= p 0) x (f32@ p i)))
+
+  ;; Scales the dot product for output (i, j). The dynamic rule keeps an all-zero row at +0. The sum rule always adds,
+  ;; so it can't return -0 unless the bias is -0.
+  (def- scaled ((g ByteDot) (dot f64) (i i64) (j i64)) -> f64 !ffi
+    (let ((as (or-else (bytedot-as g) (fx* i (bytedot-as-step g)) 1.0)) (ws (or-else (bytedot-ws g) j 1.0)))
+      (case (bytedot-rule g)
+        (plain (f64* dot ws))
+        (dynamic (if (f64= as 0.0) 0.0 (f64* (f64* dot as) ws)))
+        (else (f64+ (f64* (f64* dot as) ws) (or-else (bytedot-bias g) j 0.0))))))
+
+  ;; f32 bits of v rounded to odd, so that rounding on to 16 bits gives the same result as rounding v directly.
+  (def- odd-bits ((v f64)) -> i64
+    (let* ((b (f64->f32-bits v)) (f (f32-bits->f64 b)))
+      (cond
+        ((or (not (finite? v)) (not (finite? f)) (f64= f v) (fx= (fxand b 1) 1)) b)
+        ((f64< (fabs f) (fabs v)) (fx+ b 1))
+        (t (fx- b 1)))))
+
+  ;; Stores v as element i of an f32, f16 or bf16 array with a single rounding.
+  (def- store! ((dt i64) (p i64) (i i64) (v f64)) -> i64 !ffi
+    (cond
+      ((fx= dt (rt/DT-F16)) (ffi-write-u16 p (fx* i 2) (f16-of (odd-bits v))) 0)
+      ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p (fx* i 2) (bf16-of (odd-bits v))) 0)
+      (t (f32! p i v))))
+
+  ;; Fills output column j from row i on.
+  (def- dot-column! ((g ByteDot) (j i64) (i i64)) -> i64 !ffi
+    (if (fx>= i (bytedot-m g))
+      0
+      (let* ((k (bytedot-k g)) (dot (tq-dot-f32 (fx+ (bytedot-a g) (fx* (fx* i k) 4)) (bytedot-row g) k)))
+        (store! (bytedot-dt g) (bytedot-out g) (fx+ (fx* i (bytedot-n g)) j) (scaled g dot i j))
+        (dot-column! g j (fx+ i 1)))))
+
+  ;; Fills output columns [j, n), decoding each weight row once.
+  (def- byte-dot! ((g ByteDot) (j i64)) -> i64 !ffi
+    (if (fx>= j (bytedot-n g))
+      0
+      (progn
+        (decode! (bytedot-row g) (fx+ (bytedot-w g) (fx* j (bytedot-k g))) (bytedot-lut g)
+                 (or-else (bytedot-pre g) j 1.0) 0 (bytedot-k g))
+        (dot-column! g j 0)
+        (byte-dot! g (fx+ j 1)))))
+
+  ;; Replaces activation row p[i..k) with its codes at scale sc. The quotient rounds to f32, or stays wide when inv
+  ;; isn't 0 and multiplies instead.
+  (def- code-row! ((p i64) (sc f64) (inv f64) (i i64) (k i64)) -> i64 !ffi
+    (if (fx>= i k)
+      0
+      (let ((x (f32@ p i)))
+        (f32! p i (f64 (if (f64= inv 0.0) (code-of x sc 127.0) (clamp-code (f64* x inv) 127.0))))
+        (code-row! p sc inv (fx+ i 1) k))))
+
+  ;; Quantizes rows [i, m) in place for q8_vnni and stores their scales, 0 for an all-zero row. Status 1 if not finite.
+  (def- vnni-rows! ((a i64) (as i64) (k i64) (i i64) (m i64)) -> i64 !ffi
+    (if (fx>= i m)
+      0
+      (let* ((p (fx+ a (fx* (fx* i k) 4))) (top (peak p 0 k 0.0)) (sc (scale-for top 127.0)))
+        (if (f64< top 0.0)
+          1
+          (progn
+            (f32! as i (if (f64= top 0.0) 0.0 sc))
+            (code-row! p sc 0.0 0 k)
+            (vnni-rows! a as k (fx+ i 1) m))))))
+
+  ;; Largest magnitude in p[i..n). Unlike peak, infinity counts and any NaN wins.
+  (def- wide-peak ((p i64) (i i64) (n i64) (best f64)) -> f64 !ffi
+    (if (fx>= i n)
+      best
+      (let ((a (fabs (f32@ p i))))
+        (if (nan? a) (f32@ p i) (wide-peak p (fx+ i 1) n (if (f64> a best) a best))))))
+
+  ;; Quantizes rows [i, m) in place for w8a8_dyn. A non-finite row gets zero codes and its peak as the scale, so its
+  ;; outputs become NaN instead of an error.
+  (def- dyn-rows! ((a i64) (as i64) (k i64) (i i64) (m i64)) -> i64 !ffi
+    (if (fx>= i m)
+      0
+      (let* ((p (fx+ a (fx* (fx* i k) 4))) (top (wide-peak p 0 k 0.0)) (sc (if (finite? top) (scale-for top 127.0) top)))
+        (f32! as i sc)
+        (if (or (f64= top 0.0) (not (finite? top)))
+          (rt/rt-memset p 0 (fx* k 4))
+          (code-row! p sc (f64/ 1.0 sc) 0 k))
+        (dyn-rows! a as k (fx+ i 1) m))))
+
+  ;; Scratch for a ByteDot: the decode table, one weight row, f32 activations a[m,k] and m activation scales.
+  (def- dot-bytes ((m i64) (k i64)) -> i64 (fx+ 1024 (fx* 4 (fx+ (fx+ k m) (fx* m k)))))
+
+  ;; q8_0, q8_vnni and fp8 products. Status 1 means a non-finite q8_vnni activation.
+  (def- byte-gemm! ((st rt/RtState) (mode str) (a rt/TensorSlot) (w i64) (sc i64) (out i64) (m i64) (n i64) (k i64))
+    -> i64 !ffi
+    (with-scratch ws st (dot-bytes m k)
+      (let* ((row (fx+ ws 1024)) (acts (fx+ row (fx* k 4))) (as (fx+ acts (fx* (fx* m k) 4)))
+             (vnni (equal mode "q8_vnni")) (fp8? (fx< (scheme-group mode) 0)))
+        (fill-lut! ws fp8? 0)
+        (widen! acts (ptr a) (rt/tensorslot-dtype a) (fx* m k))
+        (let ((rc (if vnni (vnni-rows! acts as k 0 m) 0)))
+          (if (not (fx= rc 0))
+            rc
+            (byte-dot! (make-bytedot m n k acts w ws row (if fp8? sc 0) (if vnni as 0) 1 (if fp8? 0 sc) 0
+                                     (if vnni 'dynamic 'plain) out (rt/DT-F32))
+                       0))))))
+
+  ;; Codes [i, k) of a q4 row as f32. Even codes sit in the low nibble.
+  (def- unpack-q4! ((dst i64) (w i64) (i i64) (k i64)) -> i64 !ffi
+    (if (fx>= i k)
+      0
+      (let ((b (ffi-read-u8 w (fxshr i 1))))
+        (f32! dst i (f64 (fx- (fxand b 15) 8)))
+        (f32! dst (fx+ i 1) (f64 (fx- (fxshr b 4) 8)))
+        (unpack-q4! dst w (fx+ i 2) k))))
+
+  ;; Dot product over 32-weight blocks [b, nb), where every per blocks share a scale.
+  (def- q4-dot ((codes i64) (x i64) (sc i64) (per i64) (b i64) (nb i64) (acc f64)) -> f64 !ffi
+    (if (fx>= b nb)
+      acc
+      (q4-dot codes x sc per (fx+ b 1) nb
+              (f64-fma (f32@ sc (fx/ b per)) (tq-dot-f32 (fx+ codes (fx* b 128)) (fx+ x (fx* b 128)) 32) acc))))
+
+  ;; Fills output column j of a q4 product from row i on.
+  (def- q4-column! ((a i64) (codes i64) (sc i64) (per i64) (out i64) (n i64) (k i64) (i i64) (m i64)) -> i64 !ffi
+    (if (fx>= i m)
+      0
+      (progn
+        (f32! out (fx* i n) (q4-dot codes (fx+ a (fx* (fx* i k) 4)) sc per 0 (fx/ k 32) 0.0))
+        (q4-column! a codes sc per out n k (fx+ i 1) m))))
+
+  ;; Fills output columns [j, n) of a q4 product with g weights per scale. ws holds one unpacked weight row.
+  (def- q4-columns! ((a i64) (w i64) (sc i64) (out i64) (g i64) (m i64) (n i64) (k i64) (ws i64) (j i64)) -> i64 !ffi
+    (if (fx>= j n)
+      0
+      (progn
+        (unpack-q4! ws (fx+ w (fx* j (fxshr k 1))) 0 k)
+        (q4-column! a ws (fx+ sc (fx* (fx* j (fx/ k g)) 4)) (fx/ g 32) (fx+ out (fx* j 4)) n k 0 m)
+        (q4-columns! a w sc out g m n k ws (fx+ j 1)))))
+
+  ;; Checks the operands of a q8 or q4 product, returning the first problem or (ok . 0).
+  (def- qgemm-check ((mode str) (a rt/TensorSlot) (w rt/TensorSlot) (sc rt/TensorSlot) (m int) (n int) (k int))
+    -> (pair sym any) !ffi
+    (let ((g (scheme-group mode)))
+      (cond
+        ((fx< g 0) (fail "BAD_ARGS" "invalid QGEMM mode"))
+        ((not (and (dt? a (rt/DT-F32)) (dt? w (rt/DT-U8)) (dt? sc (rt/DT-F32))))
+         (fail "BAD_DTYPE" "QGEMM expects f32 a, u8 qw, f32 scales"))
+        ((or (< m 1) (< n 1) (< k 1)) (fail "BAD_ARGS" "QGEMM m, n, k must be >= 1"))
+        ((wide? (list (* m k) (* m n) (* n k))) (fail "OVERFLOW" "QGEMM dimension overflow"))
+        ((not (= (numel a) (* m k))) (fail "BAD_SHAPE" "QGEMM a numel != m*k"))
+        ((fx= g 0)
+         (cond
+           ((or (not (= (numel w) (* n k))) (not (= (numel sc) n)))
+            (fail "BAD_SHAPE" "QGEMM q8 qw/scale shape mismatch"))
+           ((and (equal mode "q8_vnni") (f64< (peak (ptr sc) 0 (small n) 0.0) 0.0))
+            (fail "NON_FINITE" "NaN or Inf in QGEMM q8_vnni weight scale"))
+           (t (rt/ok-val 0))))
+        ((not (= (mod k g) 0)) (fail "BAD_SHAPE" "QGEMM q4 k not divisible by group_size"))
+        ((or (not (= (numel w) (* n (/ k 2)))) (not (= (numel sc) (* n (/ k g)))))
+         (fail "BAD_SHAPE" "QGEMM q4 qw/scale shape mismatch"))
+        (t (rt/ok-val 0)))))
+
+  ;; Checks the operands of an fp8 product, whose activations can also be bf16.
+  (def- fp8-check ((a rt/TensorSlot) (w rt/TensorSlot) (sc rt/TensorSlot) (m int) (n int) (k int)) -> (pair sym any)
+    (cond
+      ((not (and (or (dt? a (rt/DT-F32)) (dt? a (rt/DT-BF16))) (dt? w (rt/DT-U8)) (dt? sc (rt/DT-F32))))
+       (fail "BAD_DTYPE" "FP8 QGEMM expects f32 or bf16 A, u8 W, f32 scales"))
+      ((or (< m 1) (< n 1) (< k 1)) (fail "BAD_ARGS" "FP8 QGEMM dimensions must be positive"))
+      ((wide? (list (* m k) (* n k) (* m n))) (fail "OVERFLOW" "FP8 QGEMM dimensions overflow"))
+      ((or (not (= (numel a) (* m k))) (not (= (numel w) (* n k))) (not (= (numel sc) n)))
+       (fail "BAD_SHAPE" "FP8 QGEMM expects A[M,K], W[N,K], scale[N]"))
+      (t (rt/ok-val 0))))
+
+  ;; QGEMM mode a w scales m n k
+  (def- qgemm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "BAD_ARGS" "bad QGEMM args")))
+      (if (not (fx= (length args) 7))
+        bad
+        (m/let-ok ((a (ref-at st args 1 0 bad)) (w (ref-at st args 2 0 bad)) (sc (ref-at st args 3 0 bad))
+                   (m (int-at args 4 bad)) (n (int-at args 5 bad)) (k (int-at args 6 bad)))
+          (let* ((mode (car args)) (g (scheme-group mode)) (fp8? (member mode '("fp8" "e4m3" "e4m3fn"))))
+            (if (fx> (ggml-format mode) 0)
+              (ggml-gemm st (ggml-format mode) a w sc m n k)
+              (m/let-ok ((_c (if fp8? (fp8-check a w sc m n k) (qgemm-check mode a w sc m n k)))
+                         (out (alloc st (rt/DT-F32) (list m n) (if fp8? "ERR_OOM" "OOM"))))
+                (let ((m (small m)) (n (small n)) (k (small k)))
+                  (settle st out
+                          (if (fx> g 0)
+                            (with-scratch ws st (fx* k 4)
+                              (q4-columns! (ptr a) (ptr w) (ptr sc) (ptr out) g m n k ws 0))
+                            (byte-gemm! st mode a (ptr w) (ptr sc) (ptr out) m n k))
+                          "OOM" "NaN or Inf in QGEMM q8_vnni activation")))))))))
+
+  ;; QUANT_MATMUL mode number: 0 for float activations, 1 for int8 ones, 2 for int8 quantized per call, -1 if unknown.
+  (def- qm-mode ((name str)) -> i64
+    (case name ("w8a16" 0) (("w8a8" "w8a8_static") 1) (("w8a8_dyn" "w8a8_dynamic") 2) (else -1)))
+
+  ;; "dtype[numel]" of an operand for error messages, with -1 for an absent one.
+  (def- describe ((x any)) -> str
+    (if (null x) "-1[-1]" (cat (str (rt/tensorslot-dtype x)) "[" (str (numel x)) "]")))
+
+  ;; First problem with a QUANT_MATMUL call as (code . message), or nil. ops is (a w w-scale a-scale bias).
+  (def- qm-problem ((mode i64) (ops (list any)) (m int) (n int) (k int) (dt i64)) -> (? (pair str str))
+    (let* ((a (car ops)) (w (nth 1 ops)) (ws (nth 2 ops)) (as (nth 3 ops)) (bias (nth 4 ops)) (f32 (rt/DT-F32))
+           (half? (lambda (d) (or (fx= d (rt/DT-F16)) (fx= d (rt/DT-BF16)))))
+           (a-dt (rt/tensorslot-dtype a)) (act-ok (if (fx= mode 1) (fx= a-dt (rt/DT-U8)) (or (fx= a-dt f32) (half? a-dt)))))
+      (cond
+        ((or (< m 1) (< n 1) (< k 1) (> m 1048560) (> n 1048560) (> k (if (fx= mode 0) 1048576 131071)))
+         (cons "ERR_INVALID_ARG" "dims out of range"))
+        ((not (and (dt? w (rt/DT-U8)) (= (numel w) (* n k)))) (cons "ERR_SHAPE" "W must be u8[N*K]"))
+        ((not (and (dt? ws f32) (= (numel ws) n))) (cons "ERR_SHAPE" "w_scale must be f32[N]"))
+        ((and (not (null bias)) (not (and (dt? bias f32) (= (numel bias) n)))) (cons "ERR_SHAPE" "bias must be f32[N]"))
+        ((not (and act-ok (= (numel a) (* m k)))) (cons "ERR_DTYPE" "A dtype or shape mismatch"))
+        ((and (not (fx= mode 1)) (not (null as))) (cons "ERR_INVALID_ARG" "mode does not accept a_scale"))
+        ((and (fx= mode 1) (or (null as) (not (dt? as f32)) (not (or (= (numel as) m) (fx= (numel as) 1)))))
+         (cons "ERR_SHAPE" "a_scale must be f32[M] or f32[1]"))
+        ((not (or (fx= dt f32) (fx= dt (rt/DT-BF16)) (and (fx= mode 0) (fx= dt (rt/DT-F16)))))
+         (cons "ERR_DTYPE" "unsupported out_dtype for mode"))
+        (t nil))))
+
+  ;; Runs a checked QUANT_MATMUL into out.
+  (def- qm-run! ((st rt/RtState) (mode i64) (ops (list any)) (out rt/TensorSlot) (m i64) (n i64) (k i64)) -> i64 !ffi
+    (with-scratch ws st (dot-bytes m k)
+      (let* ((a (car ops)) (as (nth 3 ops)) (row (fx+ ws 1024)) (acts (fx+ row (fx* k 4))) (dyn (fx+ acts (fx* (fx* m k) 4))))
+        (fill-lut! ws nil 0)
+        (if (fx= mode 1)
+          (decode! acts (ptr a) ws 1.0 0 (fx* m k))
+          (widen! acts (ptr a) (rt/tensorslot-dtype a) (fx* m k)))
+        (if (fx= mode 2) (dyn-rows! acts dyn k 0 m) 0)
+        (byte-dot! (make-bytedot m n k acts (ptr (nth 1 ops)) ws row 0 (if (fx= mode 2) dyn (ptr as))
+                                 (if (and (not (null as)) (fx= (numel as) 1)) 0 1)
+                                 (ptr (nth 2 ops)) (ptr (nth 4 ops)) 'sum (ptr out) (rt/tensorslot-dtype out))
+                   0))))
+
+  ;; QUANT_MATMUL mode a w w-scale a-scale|none|0 bias|none|0 m n k out-dtype
+  (def- quant-matmul ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "BAD_ARGS" "bad QUANT_MATMUL args")))
+      (if (or (not (fx= (length args) 10)) (fx< (qm-mode (car args)) 0) (fx< (wire-dtype (nth 9 args)) 0))
+        bad
+        (m/let-ok ((a (ref-at st args 1 0 bad)) (w (ref-at st args 2 0 bad)) (ws (ref-at st args 3 0 bad))
+                   (as (ref-at st args 4 2 bad)) (bias (ref-at st args 5 2 bad))
+                   (m (int-at args 6 bad)) (n (int-at args 7 bad)) (k (int-at args 8 bad)))
+          (let* ((mode (qm-mode (car args))) (dt (wire-dtype (nth 9 args))) (ops (list a w ws as bias))
+                 (why (qm-problem mode ops m n k dt)))
+            (if (pairp why)
+              (fail (car why)
+                    (cat "QUANT_MATMUL " (cdr why) " (M=" (str m) " N=" (str n) " K=" (str k) " out_dt=" (str dt)
+                         " A:" (describe a) " W:" (describe w) " ws:" (describe ws) " as:" (describe as)
+                         " b:" (describe bias) ")"))
+              (m/let-ok ((out (alloc st dt (list m n) "ERR_OOM")))
+                (settle st out (qm-run! st mode ops out (small m) (small n) (small k)) "ERR_OOM" ""))))))))
+
+  ;; ---- GGML block formats ----
+
+  ;; Format number of a GGML name: 1 for ggml_q8_0, 2 for ggml_q4_0, 0 for anything else.
+  (def- ggml-format ((name str)) -> i64 (case name ("ggml_q8_0" 1) ("ggml_q4_0" 2) (else 0)))
+  ;; Bytes of one 32-weight block in a file: an f16 scale, then the codes.
+  (def- block-bytes ((f i64)) -> i64 (if (fx= f 1) 34 18))
+  ;; Bytes of one block for all 16 rows of a panel, without the scales.
+  (def- panel-bytes ((f i64)) -> i64 (if (fx= f 1) 512 256))
+  ;; Panels of 16 rows that hold n rows, rounded up to a pair.
+  (def- panels ((n int)) -> int (* 2 (/ (+ n 31) 32)))
+  ;; Whether an f16 bit pattern is infinite or NaN.
+  (def- f16-bad? ((h i64)) -> bool (fx= (fxand h 31744) 31744))
+
+  ;; Checks a format, n rows of k weights and heads, then the exact sizes in counts. what starts the error message.
+  (def- ggml-check ((f i64) (n int) (k int) (heads int) (counts (list int)) (what str)) -> (pair sym any)
+    (let ((np (panels n)) (nb (/ k 32)))
+      (cond
+        ((fx= f 0) (fail "BAD_ARGS" what))
+        ((or (< n 1) (< k 32) (not (= (mod k 32) 0))) (fail "BAD_SHAPE" what))
+        ((or (< heads 0) (and (> heads 0) (or (not (= (mod n heads) 0)) (not (= (mod (/ n heads) 2) 0)))))
+         (fail "BAD_ARGS" what))
+        ((wide? (cons (* (* np nb) (panel-bytes f)) counts)) (fail "OVERFLOW" what))
+        (t (rt/ok-val 0)))))
+
+  ;; Checks packed weights and scales against their format.
+  (def- packed-check ((f i64) (w rt/TensorSlot) (sc rt/TensorSlot) (n int) (k int)) -> (pair sym any)
+    (let ((slots (* (panels n) (/ k 32))))
+      (if (and (= (numel w) (* slots (panel-bytes f))) (= (numel sc) (* slots 16)))
+        (rt/ok-val 0)
+        (fail "BAD_SHAPE" "ggml packed weight/scale size mismatch"))))
+
+  ;; Reports packed operands of the wrong dtype.
+  (def- packed-dtypes ((w rt/TensorSlot) (sc rt/TensorSlot)) -> (pair sym any)
+    (if (and (dt? w (rt/DT-U8)) (dt? sc (rt/DT-F16)))
+      (rt/ok-val 0)
+      (fail "BAD_DTYPE" "ggml packed weights need u8 data and f16 scales")))
+
+  ;; Slot of block b of row r. Panels come in pairs that alternate block by block; a slot is one panel's block.
+  (def- slot-of ((nb i64) (r i64) (b i64)) -> i64
+    (fx+ (fx* (fx+ (fx* (fxshr r 5) nb) b) 2) (fxand (fxshr r 4) 1)))
+
+  ;; Encodes the 32 floats at x into one block at dst with the reference rounding. Status 1 if they aren't encodable.
+  (def- encode-block! ((f i64) (x i64) (dst i64)) -> i64 !ffi
+    (let* ((top (peak x 0 32 0.0))
+           (d (f32-round (if (fx= f 1) (f64/ top 127.0) (f64/ (signed-peak x 0 top) -8.0))))
+           (h (f16-of (f64->f32-bits d))))
+      (if (or (f64< top 0.0) (f16-bad? h))
+        1
+        (let ((tiny (and (not (f64= d 0.0)) (f64< (fabs d) 2.938736402542689e-39))))
+          (ffi-write-u16 dst 0 h)
+          (if tiny
+            (rt/rt-memset (fx+ dst 2) 0 (fx- (block-bytes f) 2))
+            (encode-codes! f x (fx+ dst 2) (if (f64= d 0.0) 0.0 (f32-round (f64/ 1.0 d))) 0))))))
+
+  ;; First element of x[i..32) whose magnitude is top, with its sign. All zeros give +0.
+  (def- signed-peak ((x i64) (i i64) (top f64)) -> f64 !ffi
+    (cond
+      ((or (fx>= i 32) (not (f64> top 0.0))) 0.0)
+      ((f64= (fabs (f32@ x i)) top) (f32@ x i))
+      (t (signed-peak x (fx+ i 1) top))))
+
+  ;; Truncated 4-bit code of element i, biased by 8.
+  (def- nibble-of ((x i64) (i i64) (inv f64)) -> i64 !ffi
+    (let ((q (small (f64->int (f32-round (f64+ (f32-round (f64* (f32@ x i) inv)) 8.5))))))
+      (cond ((fx< q 0) 0) ((fx> q 15) 15) (t q))))
+
+  ;; Writes the codes of one block. Q8_0 rounds halves away from zero. Q4_0 byte i holds weights i and i + 16.
+  (def- encode-codes! ((f i64) (x i64) (dst i64) (inv f64) (i i64)) -> i64 !ffi
+    (cond
+      ((fx>= i (if (fx= f 1) 32 16)) 0)
+      ((fx= f 1)
+       (let ((v (f32-round (f64* (f32@ x i) inv))))
+         (ffi-write-u8 dst i (fxand (small (f64->int (if (f64< v 0.0) (f64- v 0.5) (f64+ v 0.5)))) 255))
+         (encode-codes! f x dst inv (fx+ i 1))))
+      (t
+       (ffi-write-u8 dst i (fxor (nibble-of x i inv) (fxshl (nibble-of x (fx+ i 16) inv) 4)))
+       (encode-codes! f x dst inv (fx+ i 1)))))
+
+  ;; Encodes blocks [i, count).
+  (def- encode-blocks! ((f i64) (x i64) (dst i64) (i i64) (count i64)) -> i64 !ffi
+    (if (fx>= i count)
+      0
+      (let ((rc (encode-block! f (fx+ x (fx* i 128)) (fx+ dst (fx* i (block-bytes f))))))
+        (if (fx= rc 0) (encode-blocks! f x dst (fx+ i 1) count) rc))))
+
+  ;; QD_QUANTIZE format x n k
+  (def- qd-quantize ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "BAD_ARGS" "bad QD_QUANTIZE args")))
+      (if (not (fx= (length args) 4))
+        bad
+        (m/let-ok ((x (ref-at st args 1 0 bad)) (n (int-at args 2 bad)) (k (int-at args 3 bad)))
+          (let* ((f (ggml-format (car args))) (bytes (* (* n (/ k 32)) (block-bytes f))))
+            (if (not (dt? x (rt/DT-F32)))
+              (fail "BAD_DTYPE" "QD_QUANTIZE source must be f32")
+              (m/let-ok ((_c (qd-source-check f n k bytes)))
+                (if (not (= (numel x) (* n k)))
+                  (fail "BAD_SHAPE" "QD_QUANTIZE source numel != n*k")
+                  (m/let-ok ((out (alloc st (rt/DT-U8) (list n (* (/ k 32) (block-bytes f))) "OOM")))
+                    (settle st out (encode-blocks! f (ptr x) (ptr out) 0 (fx/ (numel x) 32)) "OOM"
+                            "NaN or Inf in QD_QUANTIZE source"))))))))))
+
+  ;; QD_QUANTIZE has no panels, so only its own two sizes can overflow.
+  (def- qd-source-check ((f i64) (n int) (k int) (bytes int)) -> (pair sym any)
+    (let ((what "QD_QUANTIZE invalid args/shape/overflow"))
+      (cond
+        ((fx= f 0) (fail "BAD_ARGS" what))
+        ((or (< n 1) (< k 32) (not (= (mod k 32) 0))) (fail "BAD_SHAPE" what))
+        ((wide? (list (* n k) bytes)) (fail "OVERFLOW" what))
+        (t (rt/ok-val 0)))))
+
+  ;; Blocks to repack: n rows of nb blocks at raw. A GGUF file stores each head's rows in interleaved halves, and
+  ;; per-head is the number of rows in one head, or 0 if the order is already plain.
+  (struct Repack (f i64) (raw i64) (n i64) (nb i64) (per-head i64) (dst i64))
+
+  ;; File row that belongs at row r.
+  (def- source-row ((g Repack) (r i64)) -> i64
+    (let ((hd (repack-per-head g)))
+      (if (fx= hd 0)
+        r
+        (let* ((i (fxmod r hd)) (half (fxshr hd 1)) (first (fx- r i)))
+          (if (fx< i half) (fx+ first (fx* i 2)) (fx+ (fx+ first (fx* (fx- i half) 2)) 1))))))
+
+  ;; Address of file block b for row r, or 0 for a padding row.
+  (def- source-block ((g Repack) (r i64) (b i64)) -> i64
+    (if (fx>= r (repack-n g))
+      0
+      (fx+ (repack-raw g) (fx* (fx+ (fx* (source-row g r) (repack-nb g)) b) (block-bytes (repack-f g))))))
+
+  ;; Moves a block's codes four bytes at a time; the 16 rows of a panel interleave at that width. Q8_0 codes get
+  ;; a bias of 128, and padding holds the biased zero.
+  (def- interleave! ((f i64) (src i64) (dst i64) (i i64)) -> i64 !ffi
+    (if (fx>= i (if (fx= f 1) 8 4))
+      0
+      (let ((v (if (fx= src 0) 0 (ffi-read-i32 src (fx+ 2 (fx* i 4))))))
+        (ffi-write-i32 dst (fx* i 64) (cond ((fx= f 1) (fxxor v -2139062144)) ((fx= src 0) -2004318072) (t v)))
+        (interleave! f src dst (fx+ i 1)))))
+
+  ;; Packs codes or scales of block b of row r and everything after it, up to row end. Status 1 for a non-finite scale.
+  (def- repack! ((g Repack) (codes? bool) (r i64) (b i64) (end i64)) -> i64 !ffi
+    (cond
+      ((fx>= r end) 0)
+      ((fx>= b (repack-nb g)) (repack! g codes? (fx+ r 1) 0 end))
+      (t
+       (let* ((slot (slot-of (repack-nb g) r b)) (lane (fxand r 15)) (src (source-block g r b))
+              (h (if (or codes? (fx= src 0)) 0 (ffi-read-u16 src 0))))
+         (if codes?
+           (interleave! (repack-f g) src (fx+ (repack-dst g) (fx+ (fx* slot (panel-bytes (repack-f g))) (fx* lane 4))) 0)
+           (ffi-write-u16 (repack-dst g) (fx* (fx+ (fx* slot 16) lane) 2) h))
+         (if (f16-bad? h) 1 (repack! g codes? r (fx+ b 1) end))))))
+
+  ;; QD_PACK_W | QD_PACK_S format blocks n k heads
+  (def- qd-pack ((st rt/RtState) (args (list str)) (codes? bool)) -> (pair sym any) !ffi
+    (let ((bad (fail "BAD_ARGS" (cat "bad QD_PACK_" (if codes? "W" "S") " args"))))
+      (if (not (fx= (length args) 5))
+        bad
+        (m/let-ok ((raw (ref-at st args 1 0 bad)) (n (int-at args 2 bad)) (k (int-at args 3 bad)) (heads (int-at args 4 bad)))
+          (let* ((f (ggml-format (car args))) (nb (/ k 32)) (bytes (* (* n nb) (block-bytes f))))
+            (if (not (dt? raw (rt/DT-U8)))
+              (fail "BAD_DTYPE" "QD_PACK source must be u8")
+              (m/let-ok ((_c (ggml-check f n k heads (list bytes) "QD_PACK invalid args/shape/overflow")))
+                (if (not (= (numel raw) bytes))
+                  (fail "BAD_SHAPE" "QD_PACK source size != n * k/32 blocks")
+                  (m/let-ok ((out (alloc st (if codes? (rt/DT-U8) (rt/DT-F16))
+                                         (list (* (* (panels n) nb) (if codes? (panel-bytes f) 16))) "OOM")))
+                    (let* ((n (small n)) (hd (if (= heads 0) 0 (fx/ n (small heads))))
+                           (g (make-repack f (ptr raw) n (small nb) hd (ptr out))))
+                      (settle st out (repack! g codes? 0 0 (fx* (small (panels n)) 16)) "OOM"
+                              "Inf or NaN fp16 scale in QD_PACK source")))))))))))
+
+  ;; Signed code of weight i of a packed block at p.
+  (def- packed-code ((f i64) (p i64) (i i64)) -> i64 !ffi
+    (let* ((j (if (fx= f 1) i (fxand i 15))) (b (ffi-read-u8 p (fx+ (fx* (fxshr j 2) 64) (fxand j 3)))))
+      (cond ((fx= f 1) (fx- b 128)) ((fx< i 16) (fx- (fxand b 15) 8)) (t (fx- (fxshr b 4) 8)))))
+
+  ;; Writes 32 packed weights times scale as f32.
+  (def- unpack-block! ((f i64) (p i64) (dst i64) (scale f64) (i i64)) -> i64 !ffi
+    (if (fx>= i 32) 0 (progn (f32! dst i (f64* (f64 (packed-code f p i)) scale)) (unpack-block! f p dst scale (fx+ i 1)))))
+
+  ;; Unpacks blocks [b, nb) of row r to f32. If ds is 0 the weights are scaled; otherwise they stay codes and ds
+  ;; receives the block scales.
+  (def- unpack-row! ((f i64) (w i64) (sc i64) (nb i64) (r i64) (dst i64) (ds i64) (b i64)) -> i64 !ffi
+    (if (fx>= b nb)
+      0
+      (let* ((slot (slot-of nb r b)) (lane (fxand r 15))
+             (d (f16-bits->f32 (ffi-read-u16 sc (fx* (fx+ (fx* slot 16) lane) 2)))))
+        (unpack-block! f (fx+ w (fx+ (fx* slot (panel-bytes f)) (fx* lane 4))) (fx+ dst (fx* b 128))
+                       (if (fx= ds 0) d 1.0) 0)
+        (if (fx= ds 0) 0 (f32! ds b d))
+        (unpack-row! f w sc nb r dst ds (fx+ b 1)))))
+
+  ;; Codes of one activation block at the f32 multiplier inv.
+  (def- act-codes! ((x i64) (dst i64) (inv f64) (i i64)) -> i64 !ffi
+    (if (fx>= i 32)
+      0
+      (progn
+        (f32! dst i (f64 (clamp-code (f32-round (f64* (f32@ x i) inv)) 127.0)))
+        (act-codes! x dst inv (fx+ i 1)))))
+
+  ;; Quantizes activation blocks [i, count) to int8 codes with f16 scales. Status 1 if a block isn't encodable.
+  (def- act-blocks! ((x i64) (codes i64) (da i64) (i i64) (count i64)) -> i64 !ffi
+    (if (fx>= i count)
+      0
+      (let* ((p (fx+ x (fx* i 128))) (top (peak p 0 32 0.0))
+             (h (f16-of (f64->f32-bits (f64/ top 127.0)))))
+        (if (or (f64< top 0.0) (f16-bad? h))
+          1
+          (progn
+            (f32! da i (f16-bits->f32 h))
+            ;; The scratch already holds zeros for a block whose scale rounds to 0.
+            (if (fx= h 0) 0 (act-codes! p (fx+ codes (fx* i 128)) (f32-round (f64/ 127.0 top)) 0))
+            (act-blocks! x codes da (fx+ i 1) count))))))
+
+  ;; Dot product over blocks [b, nb). Block sums are exact integers. Each scaling and addition rounds to f32 in order,
+  ;; which defines the result.
+  (def- block-dot ((a i64) (da i64) (w i64) (dw i64) (b i64) (nb i64) (acc f64)) -> f64 !ffi
+    (if (fx>= b nb)
+      acc
+      (let ((sum (tq-dot-f32 (fx+ a (fx* b 128)) (fx+ w (fx* b 128)) 32))
+            (d (f32-round (f64* (f32@ dw b) (f32@ da b)))))
+        (block-dot a da w dw (fx+ b 1) nb (f32-round (f64+ acc (f32-round (f64* sum d))))))))
+
+  ;; Fills one output column from row i on.
+  (def- block-column! ((a i64) (da i64) (w i64) (dw i64) (nb i64) (out i64) (n i64) (i i64) (m i64)) -> i64 !ffi
+    (if (fx>= i m)
+      0
+      (progn
+        (f32! out (fx* i n) (block-dot (fx+ a (fx* (fx* i nb) 128)) (fx+ da (fx* (fx* i nb) 4)) w dw 0 nb 0.0))
+        (block-column! a da w dw nb out n (fx+ i 1) m))))
+
+  ;; Fills output columns [j, n), unpacking each weight row once. row is scratch for its codes and scales.
+  (def- block-columns! ((f i64) (w i64) (sc i64) (a i64) (da i64) (row i64) (nb i64) (out i64) (m i64) (j i64) (n i64))
+    -> i64 !ffi
+    (if (fx>= j n)
+      0
+      (let ((dw (fx+ row (fx* nb 128))))
+        (unpack-row! f w sc nb j row dw 0)
+        (block-column! a da row dw nb (fx+ out (fx* j 4)) n 0 m)
+        (block-columns! f w sc a da row nb out m (fx+ j 1) n))))
+
+  ;; QGEMM for the GGML formats.
+  (def- ggml-gemm ((st rt/RtState) (f i64) (a rt/TensorSlot) (w rt/TensorSlot) (sc rt/TensorSlot) (m int) (n int) (k int))
+    -> (pair sym any) !ffi
+    (let* ((what "QGEMM invalid args/shape/overflow") (mk (* m k)) (blocks (/ mk 32)))
+      (cond
+        ((not (dt? a (rt/DT-F32))) (fail "BAD_DTYPE" "QGEMM expects f32 activations"))
+        (t
+         (m/let-ok ((_d (packed-dtypes w sc)) (_m (if (< m 1) (fail "BAD_ARGS" what) (rt/ok-val 0)))
+                    (_c (ggml-check f n k 0 (list (+ mk 127) (* m n) (+ mk (* blocks 8))) what))
+                    (_p (packed-check f w sc n k)))
+           (if (not (= (numel a) mk))
+             (fail "BAD_SHAPE" "QGEMM a numel != m*k")
+             (m/let-ok ((out (alloc st (rt/DT-F32) (list m n) "OOM")))
+               (let* ((nb (fx/ (small k) 32)) (blocks (small blocks)))
+                 (settle st out
+                         (with-scratch ws st (fx* (fx+ blocks nb) 132)
+                           (let* ((da (fx+ ws (fx* blocks 128))) (row (fx+ da (fx* blocks 4)))
+                                  (rc (act-blocks! (ptr a) ws da 0 blocks)))
+                             (if (fx= rc 0)
+                               (block-columns! f (ptr w) (ptr sc) ws da row nb (ptr out) (small m) 0 (small n))
+                               rc)))
+                         "OOM" "NaN, Inf or fp16-overflowing block in QGEMM activation")))))))))
+
+  ;; Row number i of an i32 or i64 tensor, or -1 if it's outside [0, n).
+  (def- row-id ((ids rt/TensorSlot) (i i64) (n i64)) -> i64 !ffi
+    (let ((r (if (dt? ids (rt/DT-I32)) (ffi-read-i32 (ptr ids) (fx* i 4)) (small-or (ffi-read-i64 (ptr ids) (fx* i 8)) -1))))
+      (if (and (fx>= r 0) (fx< r n)) r -1)))
+  ;; v if it fits in a fixnum, else x.
+  (def- small-or ((v int) (x i64)) -> i64 (if (fixnump v) v x))
+
+  ;; Whether ids [i, ..) are all rows below n.
+  (def- ids-ok? ((ids rt/TensorSlot) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i (numel ids)) (and (fx>= (row-id ids i n) 0) (ids-ok? ids (fx+ i 1) n))))
+
+  ;; Dequantizes the rows named by ids [i, ..).
+  (def- gather-rows! ((f i64) (w i64) (sc i64) (ids rt/TensorSlot) (n i64) (nb i64) (out i64) (i i64)) -> i64 !ffi
+    (if (fx>= i (numel ids))
+      0
+      (progn
+        (unpack-row! f w sc nb (row-id ids i n) (fx+ out (fx* (fx* i nb) 128)) 0 0)
+        (gather-rows! f w sc ids n nb out (fx+ i 1)))))
+
+  ;; QGATHER format w scales ids n k
+  (def- qgather ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "BAD_ARGS" "bad QGATHER args")))
+      (if (not (fx= (length args) 6))
+        bad
+        (m/let-ok ((w (ref-at st args 1 0 bad)) (sc (ref-at st args 2 0 bad)) (ids (ref-at st args 3 0 bad))
+                   (n (int-at args 4 bad)) (k (int-at args 5 bad)))
+          (let ((f (ggml-format (car args))))
+            (cond
+              ((fx= f 0) (fail "BAD_ARGS" "QGATHER format must be ggml_q8_0 or ggml_q4_0"))
+              ((not (or (dt? ids (rt/DT-I32)) (dt? ids (rt/DT-I64)))) (fail "BAD_DTYPE" "QGATHER ids must be i32 or i64"))
+              (t
+               (m/let-ok ((_d (packed-dtypes w sc)) (_c (ggml-check f n k 0 nil "ggml packed shape/overflow error"))
+                          (_p (packed-check f w sc n k)))
+                 (cond
+                   ((wide? (list (* (numel ids) k))) (fail "OVERFLOW" "QGATHER size overflow"))
+                   ((not (ids-ok? ids 0 (small n))) (fail "OOB" "QGATHER index out of bounds"))
+                   (t
+                    (m/let-ok ((out (alloc st (rt/DT-F32) (list (numel ids) k) "OOM")))
+                      (gather-rows! f (ptr w) (ptr sc) ids (small n) (fx/ (small k) 32) (ptr out) 0)
+                      (rt/ok-val (rt/tensorslot-handle out)))))))))))))
+
+  ;; ---- File reads ----
+
+  ;; Value of an environment variable, or "" if it's unset.
+  (def- env-str ((name str)) -> str !ffi
+    (let ((p (c-getenv name)))
+      (if (= p 0) "" (let ((v (ffi-read-cstr p 65536))) (if (null v) "" v)))))
+
+  ;; Directories that a path can be under. Empty and relative entries are ignored.
+  (def- read-roots () -> (list str) !ffi
+    (cons "/tmp" (cons (env-str "TMPDIR") (s/split-char (env-str "ALIEN_ML_PATH_ROOTS") 58))))
+
+  ;; Whether x has a control byte at or after i.
+  (def- control-byte? ((x str) (i i64)) -> bool
+    (and (fx< i (len x)) (or (fx< (byte x i) 32) (fx= (byte x i) 127) (control-byte? x (fx+ i 1)))))
+
+  ;; Path components without empty and "." ones, or nil if one is ".." or too long for a file name.
+  (def- components ((parts (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null parts) (reverse acc))
+      ((or (equal (car parts) "..") (fx> (len (car parts)) 255)) nil)
+      ((or (equal (car parts) "") (equal (car parts) ".")) (components (cdr parts) acc))
+      (t (components (cdr parts) (cons (car parts) acc)))))
+
+  ;; What is left of parts below root, or nil if they aren't below it.
+  (def- below ((root (list str)) (parts (list str))) -> (list str)
+    (cond
+      ((null root) parts)
+      ((or (null parts) (not (equal (car root) (car parts)))) nil)
+      (t (below (cdr root) (cdr parts)))))
+
+  ;; Shortest remainder of parts below any root, which is the one under the most specific root. Nil if none matches.
+  ;; The root directory itself is never a valid root.
+  (def- confined ((roots (list str)) (parts (list str)) (best (list str))) -> (list str)
+    (if (null roots)
+      best
+      (let* ((root (if (s/starts-with (car roots) "/") (components (s/split-char (car roots) 47) nil) nil))
+             (rest (if (null root) nil (below root parts))))
+        (confined (cdr roots) parts
+                  (if (and (pairp rest) (or (null best) (fx< (length rest) (length best)))) rest best)))))
+
+  ;; Whether names below a root avoid dot files, daemon directories and, for the last one, daemon files.
+  (def- public-names? ((xs (list str))) -> bool
+    (let ((x (car xs)))
+      (and (not (s/starts-with x ".")) (not (s/starts-with x "alien-ml-"))
+           (if (pairp (cdr xs))
+             (public-names? (cdr xs))
+             (not (or (member x '("rt.sock" "rpc.shm" "bulk-in.bin" "bulk-out.bin"))
+                      (and (s/ends-with x ".bin") (or (s/starts-with x "b_") (s/starts-with x "bulkbuf-")))))))))
+
+  ;; Components of a path that FILE_READ may open, or nil. A path that ends in "/" or "/." isn't a file.
+  (def- allowed-parts ((path str) (roots (list str))) -> (list str)
+    (if (or (not (s/starts-with path "/")) (fx>= (len path) 4096) (s/ends-with path "/") (s/ends-with path "/."))
+      nil
+      (let* ((parts (components (s/split-char path 47) nil)) (rest (confined roots parts nil)))
+        (if (and (pairp rest) (public-names? rest)) parts nil))))
+
+  ;; Flags for openat. O_PATH makes Linux ignore every other flag except O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW, so these
+  ;; carry both the x86-64 and the AArch64 bits of the last two. O_PATH also never blocks on a FIFO.
+  (def- PIN-DIR () -> i64 2867200)
+  (def- PIN-LEAF () -> i64 2785280)
+
+  ;; File type bits of an open descriptor, or -1.
+  (def- fd-type ((fd i64)) -> i64 !ffi
+    (let ((buf (ffi-alloc-buf 256)))
+      (if (= buf 0)
+        -1
+        (let ((type (if (and (fx= (c-statx fd "" 4096 1 buf) 0) (fx= (fxand (ffi-read-u32 buf 0) 1) 1))
+                      (fxand (ffi-read-u16 buf 28) 61440)
+                      -1)))
+          (ffi-free-buf buf 256)
+          type))))
+
+  ;; Opens a pinned descriptor for reading if it is a regular file. Checking the pin and then reopening that same
+  ;; inode leaves no window for a swap. Closes the pin.
+  (def- open-pinned ((pin i64)) -> (pair sym any) !ffi
+    (let* ((type (if (fx< pin 0) -1 (fd-type pin)))
+           (fd (if (fx= type 32768) (c-openat -100 (cat "/proc/self/fd/" (str pin)) 524288 0) -1)))
+      (if (fx< pin 0) 0 (c-close pin))
+      (cond
+        ((fx>= fd 0) (rt/ok-val fd))
+        ((fx= type 16384) (fail "BAD_ARGS" "FILE_READ range/path rejected"))
+        (t (fail "IO_ERROR" "FILE_READ path is not a readable regular file")))))
+
+  ;; Walks from directory dir, which it closes, without following symlinks, and opens the last component.
+  (def- open-below ((dir i64) (parts (list str))) -> (pair sym any) !ffi
+    (if (fx< dir 0)
+      (fail "IO_ERROR" "FILE_READ path is not a readable regular file")
+      (let* ((last (null (cdr parts))) (next (c-openat dir (car parts) (if last (PIN-LEAF) (PIN-DIR)) 0)))
+        (c-close dir)
+        (if last (open-pinned next) (open-below next (cdr parts))))))
+
+  ;; Opens a confined regular file for reading.
+  (def- open-confined ((path str)) -> (pair sym any) !ffi
+    (let ((parts (allowed-parts path (read-roots))))
+      (if (null parts)
+        (fail "BAD_ARGS" "FILE_READ path is outside the allowed roots or reserved")
+        (open-below (c-openat -100 "/" (PIN-DIR) 0) parts))))
+
+  ;; Reads exactly n bytes at offset off, retrying after signals and short reads.
+  (def- read-exact! ((fd i64) (dst i64) (off i64) (n i64)) -> bool !ffi
+    (if (fx<= n 0)
+      t
+      (let ((rc (c-pread fd dst (if (fx< n 1073741824) n 1073741824) off)))
+        (cond
+          ((fx> rc 0) (read-exact! fd (fx+ dst rc) (fx+ off rc) (fx- n rc)))
+          ((and (fx< rc 0) (fx= (ffi-read-i32 (c-errno) 0) 4)) (read-exact! fd dst off n))
+          (t nil)))))
+
+  ;; Reads bytes [offset, offset + size) of an open file into a new tensor. The range must lie inside the file.
+  (def- read-range ((st rt/RtState) (fd i64) (offset int) (dt i64) (n int)) -> (pair sym any) !ffi
+    (if (or (not (fixnump offset)) (> (+ offset (* n (rt/dtype-size dt))) (c-lseek fd 0 2)))
+      (fail "BAD_ARGS" "FILE_READ range/path rejected")
+      (m/let-ok ((out (alloc st dt (list n) "OOM")))
+        (if (read-exact! fd (ptr out) (small offset) (rt/tensorslot-nbytes out))
+          (rt/ok-val (rt/tensorslot-handle out))
+          (progn
+            (rt/rt-tensor-free! st (rt/tensorslot-handle out))
+            (fail "IO_ERROR" "FILE_READ short read"))))))
+
+  ;; FILE_READ path offset dtype numel
+  (def- file-read ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((bad (fail "BAD_ARGS" "bad FILE_READ args")))
+      (if (not (fx= (length args) 4))
+        bad
+        (m/let-ok ((offset (int-at args 1 bad)) (n (int-at args 3 bad)))
+          (let ((path (car args)) (dt (wire-dtype (nth 2 args))))
+            (cond
+              ((or (equal path "") (control-byte? path 0) (fx< dt 0) (< n 1) (< offset 0))
+               (fail "BAD_ARGS" "FILE_READ needs a valid path, offset >= 0, dtype and numel >= 1"))
+              ((> (* n (rt/dtype-size dt)) (MAX-BYTES))
+               (fail "OVERFLOW" "FILE_READ size overflow or exceeds the slot limit"))
+              (t
+               (m/let-ok ((fd (open-confined path)))
+                 (let ((r (read-range st fd offset dt n)))
+                   (c-close fd)
+                   r)))))))))
+
+  ;; ---- Dispatch ----
+
+  ;; The verbs this module adds, tensor verbs first.
+  (def compat-tq-verb-names () -> (list str)
+    (list "ALLOC" "EW_CHAIN" "GEMV_ROWS" "BMM_EX" "GEMM_EPI" "ARGSORT" "TOPK_F32" "BUCKETIZE" "UNIQUE_CONSECUTIVE"
+          "LAYERNORM_FWD" "LAYERNORM_BWD" "QUANT_PACK_W" "QUANT_PACK_S" "QGEMM" "QUANT_MATMUL" "QD_PACK_W" "QD_PACK_S"
+          "QD_QUANTIZE" "QGATHER" "FILE_READ"))
+
+  ;; Runs one verb through a direct call, so no handler is ever a value and !ffi is the only effect. Other names give
+  ;; ERR_UNKNOWN_VERB, which lets a caller try the next dispatcher. As in verb-dispatch, poison comes before every other
+  ;; check and exempts only SHUTDOWN, which this module doesn't have.
+  (def compat-tq-call ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) !ffi
+    (cond
+      ((and (rt/rt-poisoned? st) (not (equal verb "SHUTDOWN")))
+       (fail "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+      ((not (member verb (compat-tq-verb-names))) (fail "ERR_UNKNOWN_VERB" verb))
+      ((rt/rt-is-cuda st) (fail "UNSUPPORTED_BACKEND" (cat verb " is CPU-only")))
+      (t
+       (case verb
+         ("ALLOC" (alloc-verb st args))
+         ("EW_CHAIN" (ew-chain st args))
+         ("GEMV_ROWS" (gemv-rows st args))
+         ("BMM_EX" (bmm-ex st args))
+         ("GEMM_EPI" (gemm-epi st args))
+         ("ARGSORT" (argsort st args))
+         ("TOPK_F32" (topk-f32 st args))
+         ("BUCKETIZE" (bucketize st args))
+         ("UNIQUE_CONSECUTIVE" (unique-consecutive st args))
+         ("LAYERNORM_FWD" (layernorm-fwd st args))
+         ("LAYERNORM_BWD" (layernorm-bwd st args))
+         ("QUANT_PACK_W" (quant-pack st args t))
+         ("QUANT_PACK_S" (quant-pack st args nil))
+         ("QGEMM" (qgemm st args))
+         ("QUANT_MATMUL" (quant-matmul st args))
+         ("QD_PACK_W" (qd-pack st args t))
+         ("QD_PACK_S" (qd-pack st args nil))
+         ("QD_QUANTIZE" (qd-quantize st args))
+         ("QGATHER" (qgather st args))
+         (else (file-read st args))))))
+
+  ;; Registers one handler per name. Each passes its own name on to compat-tq-call.
+  (def- bind! ((reg rt/VerbRegistry) (names (list str))) -> rt/VerbRegistry (!ffi !dyn)
+    (if (null names)
+      reg
+      (let ((verb (car names)))
+        (bind! (rt/verb-register! reg verb
+                 (lambda ((st rt/RtState) (args (list str))) -> (pair sym any) (compat-tq-call st verb args)))
+               (cdr names)))))
+
+  ;; Adds the 20 verbs to a registry.
+  (def register-compat-tensor-quant-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (bind! reg (compat-tq-verb-names))))

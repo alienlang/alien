@@ -1,0 +1,792 @@
+;;; tests/ml/rt_aln/parity/test_compat_tensor_quant.aln -- The 20 tensor and quantization verbs kept for old clients
+;;;
+;;; Three kinds of evidence cover each verb:
+;;;   - Small cases worked out by hand, which also pin the layout of every reply.
+;;;   - Malformed and hostile calls with the exact error code, including dimensions whose product would wrap a fixnum
+;;;     back into range. Not one of these calls may leave a tensor behind.
+;;;   - Replies recorded from the original daemon on the pseudorandom fixtures below, kept as FNV-1a hashes. They cover
+;;;     the verbs whose bits are defined: ordering, packing, integer products and the block formats. Float sums there
+;;;     depend on the vector width of the build, so those verbs only have hand-worked cases.
+;;;
+;;; Build and run from the repository root:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln
+;;;     --file tests/ml/rt_aln/parity/test_compat_tensor_quant.aln --link-exe <test-bin>
+;;;     --link-lib dl --link-lib pthread --link-lib m && <test-bin>
+
+(import cpu.rt_iface :as rt)
+(import cpu.compat_tensor_quant :as tq)
+(import cpu.compat_plan_ops :as plan)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c t-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c t-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c t-setlocale "setlocale" ((category i32) (name c-str)) -> c-ptr)
+(extern-c t-strtod "strtod" ((s c-str) (end c-ptr)) -> f64)
+
+;; A runtime state plus fixture handles by name. Verb lines name a fixture as "@name", or "h:@name" with the batch prefix.
+(struct Rig (st rt/RtState) (names (map str i64)))
+
+;; ---- Assertions ----
+
+;; Fails the run with a message unless ok holds. Returns 1 so that callers can add up their checks.
+(def- check ((name str) (ok bool)) -> i64
+  (if ok 1 (error (cat "FAIL: " name))))
+
+;; Value of a successful reply.
+(def- need ((r (pair sym any)) (name str)) -> any
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat "FAIL: " name ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Tensor behind a handle.
+(def- slot ((st rt/RtState) (h i64)) -> rt/TensorSlot !ffi (need (rt/rt-tensor-get st h) "handle"))
+
+;; Number of live tensors, from the state header.
+(def- live ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
+;; ---- Fixtures ----
+
+;; Stores v as element i. f16 and bf16 values must be exact, so truncating the f32 bits is enough for bf16, and f16
+;; covers only zero and normal numbers.
+(def- poke ((dt i64) (p i64) (i i64) (v f64)) -> i64 !ffi
+  (let ((b (f64->f32-bits v)))
+    (cond
+      ((fx= dt (rt/DT-F32)) (ffi-write-f32 p (fx* i 4) v))
+      ((fx= dt (rt/DT-F64)) (ffi-write-f64 p (fx* i 8) v))
+      ((fx= dt (rt/DT-I32)) (ffi-write-i32 p (fx* i 4) (f64->int v)))
+      ((fx= dt (rt/DT-I64)) (ffi-write-i64 p (fx* i 8) (f64->int v)))
+      ((fx= dt (rt/DT-BF16)) (ffi-write-u16 p (fx* i 2) (fxshr b 16)))
+      ((fx= dt (rt/DT-F16))
+       (ffi-write-u16 p (fx* i 2)
+                      (if (f64= v 0.0) 0
+                        (fxor (fxand (fxshr b 16) 32768) (fx- (fxand (fxshr b 13) 262143) 114688)))))
+      (t (ffi-write-u8 p i (fxand (f64->int v) 255))))
+    0))
+
+;; Element i as f64.
+(def- elem ((x rt/TensorSlot) (i i64)) -> f64 !ffi
+  (let ((dt (rt/tensorslot-dtype x)) (p (rt/tensorslot-host-ptr x)))
+    (cond
+      ((fx= dt (rt/DT-F32)) (ffi-read-f32 p (fx* i 4)))
+      ((fx= dt (rt/DT-F64)) (ffi-read-f64 p (fx* i 8)))
+      ((fx= dt (rt/DT-I32)) (f64 (ffi-read-i32 p (fx* i 4))))
+      ((fx= dt (rt/DT-I64)) (f64 (ffi-read-i64-fx p (fx* i 8))))
+      ((fx= dt (rt/DT-BF16)) (f32-bits->f64 (fxshl (ffi-read-u16 p (fx* i 2)) 16)))
+      ((fx= dt (rt/DT-F16)) (f16-bits->f32 (ffi-read-u16 p (fx* i 2))))
+      (t (f64 (ffi-read-u8 p i))))))
+
+;; Stores a list from element i on.
+(def- put-all ((dt i64) (p i64) (i i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0 (progn (poke dt p i (car xs)) (put-all dt p (fx+ i 1) (cdr xs)))))
+
+;; Adds a named flat tensor.
+(def- add ((g Rig) (name str) (dt i64) (xs (list f64))) -> Rig !ffi
+  (let ((x (need (rt/rt-tensor-alloc! (rig-st g) dt (list (length xs)) nil) name)))
+    (put-all dt (rt/tensorslot-host-ptr x) 0 xs)
+    (make-rig (rig-st g) (map-put (rig-names g) name (rt/tensorslot-handle x)))))
+
+;; Names the tensor that a verb returned.
+(def- with-reply ((g Rig) (name str) (line str)) -> Rig !ffi
+  (make-rig (rig-st g) (map-put (rig-names g) name (need (run-line g line) line))))
+
+;; Next value of a 31-bit generator.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; n multiples of 2^-21 in [-2, 2), exact in f32.
+(def- reals ((n i64) (x i64) (acc (list f64))) -> (list f64)
+  (if (fx= n 0)
+    acc
+    (let ((y (lcg x))) (reals (fx- n 1) y (cons (f64- (f64/ (f64 (fxshr y 8)) 2097152.0) 2.0) acc)))))
+
+;; n integers in [lo, lo + span).
+(def- ints ((n i64) (x i64) (lo i64) (span i64) (acc (list f64))) -> (list f64)
+  (if (fx= n 0)
+    acc
+    (let ((y (lcg x))) (ints (fx- n 1) y lo span (cons (f64 (fx+ lo (fxmod (fxshr y 9) span))) acc)))))
+
+;; n copies of v.
+(def- copies ((n i64) (v f64) (acc (list f64))) -> (list f64) (if (fx= n 0) acc (copies (fx- n 1) v (cons v acc))))
+
+;; Positive infinity.
+(def- inf () -> f64 (f64/ 1.0 0.0))
+;; Quiet NaN.
+(def- qnan () -> f64 (f32-bits->f64 2143289344))
+
+;; Specials: signed zeros, infinities, NaN, subnormals, ties and ordinary values.
+(def- specials () -> (list f64)
+  (list 0.0 -0.0 1.0 -1.0 (inf) (f64- 0.0 (inf)) (qnan) 1e-40 -1e-40 0.5 -0.5 2.0 2.0 (qnan) -0.0 0.0))
+
+;; Fixtures behind the recorded replies.
+(def- recorded-rig ((st rt/RtState)) -> Rig !ffi
+  (let* ((f32 (rt/DT-F32)) (u8 (rt/DT-U8))
+         (g (add (make-rig st (map)) "x" f32 (reals 768 7 nil)))
+         (g (add g "a" f32 (append (reals 320 71 nil) (copies 64 0.0 nil))))
+         (g (add g "k" f32 (ints 96 5 -3 7 nil)))
+         (g (add g "z" f32 (specials)))
+         (g (add g "edges" f32 (list -1.5 -1.0 -1.0 0.0 0.5 1.5)))
+         (g (add g "i4" (rt/DT-I32) (ints 60 5 -9 19 nil)))
+         (g (add g "i8" (rt/DT-I64) (ints 60 6 -9 19 nil)))
+         (g (add g "d" (rt/DT-F64) (reals 60 3 nil)))
+         (g (add g "tie" f32 (append (ints 767 9 -127 255 nil) (list 127.0))))
+         (g (add g "tiny" f32 (append (copies 40 1e-44 nil) (copies 24 -3e-45 nil))))
+         (g (add g "u" u8 (ints 384 4 0 256 nil)))
+         (g (add g "au" u8 (ints 192 3 0 256 nil)))
+         (g (add g "half" (rt/DT-BF16) (ints 192 8 -8 17 nil)))
+         (g (add g "ws" f32 (list 0.01 0.02 0.0123 0.5 0.007 0.25)))
+         (g (add g "as" f32 (list 0.01 0.03 0.0077)))
+         (g (add g "bias" f32 (list 0.1 -0.2 0.3 0.7 -1.0 2.0)))
+         (g (add g "ids" (rt/DT-I64) (list 0.0 11.0 7.0 11.0)))
+         (g (with-reply g "q8w" "QUANT_PACK_W q8_0 @x 12 64 0"))
+         (g (with-reply g "q8s" "QUANT_PACK_S q8_0 @x 12 64 0"))
+         (g (with-reply g "b8" "QD_QUANTIZE ggml_q8_0 @x 12 64"))
+         (g (with-reply g "b4" "QD_QUANTIZE ggml_q4_0 @x 12 64"))
+         (g (with-reply g "p8" "QD_PACK_W ggml_q8_0 @b8 12 64 0"))
+         (g (with-reply g "s8" "QD_PACK_S ggml_q8_0 @b8 12 64 0"))
+         (g (with-reply g "p4" "QD_PACK_W ggml_q4_0 @b4 12 64 0")))
+    (with-reply g "s4" "QD_PACK_S ggml_q4_0 @b4 12 64 0")))
+
+;; ---- Calls ----
+
+;; Replaces each "@name" with its handle, which differs from one state to the next.
+(def- resolve ((g Rig) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (resolve g (cdr xs)
+               (cons (cond
+                       ((s/starts-with x "@") (str (map-get (rig-names g) (sub x 1 (len x)))))
+                       ((s/starts-with x "h:@") (cat "h:" (str (map-get (rig-names g) (sub x 3 (len x))))))
+                       (t x))
+                     acc)))))
+
+;; Runs a "VERB arg.." line through the direct dispatcher.
+(def- run-line ((g Rig) (line str)) -> (pair sym any) !ffi
+  (let ((xs (s/split-char line 32))) (tq/compat-tq-call (rig-st g) (car xs) (resolve g (cdr xs) nil))))
+
+;; Checks elements [i, ..) of a tensor for exact equality, with the sign of zero. A NaN matches any NaN.
+(def- check-from ((name str) (x rt/TensorSlot) (i i64) (want (list f64))) -> i64 !ffi
+  (if (null want)
+    1
+    (let ((a (elem x i)) (b (car want)))
+      (check (cat name " [" (str i) "] is " (str a) ", not " (str b))
+             (or (u64= (f64->bits a) (f64->bits b)) (and (not (f64= a a)) (not (f64= b b)))))
+      (check-from name x (fx+ i 1) (cdr want)))))
+
+;; Runs a line and checks the dtype, shape and values of its reply. Frees the reply.
+(def- gives ((g Rig) (line str) (dt i64) (shape (list i64)) (want (list f64))) -> i64 !ffi
+  (let ((x (slot (rig-st g) (need (run-line g line) line))))
+    (check (cat line ": dtype") (fx= (rt/tensorslot-dtype x) dt))
+    (check (cat line ": shape is " (format-sexp (rt/tensorslot-shape x))) (equal (rt/tensorslot-shape x) shape))
+    (check (cat line ": size") (fx= (rt/tensorslot-numel x) (length want)))
+    (check-from line x 0 want)
+    (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle x))
+    1))
+
+;; Runs lines that must fail with one code.
+(def- refuses ((g Rig) (code str) (lines (list str)) (n i64)) -> i64 !ffi
+  (if (null lines)
+    n
+    (let ((r (run-line g (car lines))))
+      (check (cat (car lines) ": wanted " code ", got " (if (eq (car r) 'ok) "a tensor" (rt/rterr-code (cdr r))))
+             (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)))
+      (refuses g code (cdr lines) (fx+ n 1)))))
+
+;; FNV-1a hash of n bytes.
+(def- fnv ((p i64) (i i64) (n i64) (h i64)) -> i64 !ffi
+  (if (fx>= i n) h (fnv p (fx+ i 1) n (fxand (fx* (fxxor h (ffi-read-u8 p i)) 16777619) 4294967295))))
+
+;; Hash of the tensor a line returns, which is freed.
+(def- reply-hash ((g Rig) (line str)) -> i64 !ffi
+  (let* ((x (slot (rig-st g) (need (run-line g line) line)))
+         (h (fnv (rt/tensorslot-host-ptr x) 0 (rt/tensorslot-nbytes x) 2166136261)))
+    (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle x))
+    h))
+
+;; ---- Tensor verbs ----
+
+;; ALLOC and EW_CHAIN.
+(def- test-elementwise ((st rt/RtState)) -> i64 !ffi
+  (let* ((f32 (rt/DT-F32)) (g (add (make-rig st (map)) "x" f32 (list -1.0 0.0 4.0))) (g (add g "q" f32 (list 4.0 16.0)))
+         (g (add g "z" f32 (list 0.0 -0.0 (qnan)))) (g (add g "e" f32 nil)) (g (add g "o" f32 (list 0.0))))
+    (+ (gives g "ALLOC f32 3" f32 (list 3) (list 0.0 0.0 0.0))
+       (gives g "ALLOC bf16 2 UNINIT" (rt/DT-BF16) (list 2) (list 0.0 0.0))
+       (gives g "ALLOC u8 1 ZERO_ONCE" (rt/DT-U8) (list 1) (list 0.0))
+       (gives g "ALLOC bool 0" (rt/DT-BOOL) (list 0) nil)
+       (gives g "EW_CHAIN @x 2 muls:2 adds:0.5" f32 (list 3) (list -1.5 0.5 8.5))
+       (gives g "EW_CHAIN h:@x 1 neg" f32 (list 3) (list 1.0 -0.0 -4.0))
+       (gives g "EW_CHAIN @x 3 abs subs:1 divs:2" f32 (list 3) (list 0.0 -0.5 1.5))
+       (gives g "EW_CHAIN @x 2 rsubs:1 relu" f32 (list 3) (list 2.0 1.0 0.0))
+       (gives g "EW_CHAIN @q 1 sqrt" f32 (list 2) (list 2.0 4.0))
+       (gives g "EW_CHAIN @q 2 rsqrt rdivs:1" f32 (list 2) (list 2.0 4.0))
+       (gives g "EW_CHAIN @q 1 pows:0x3f000000" f32 (list 2) (list 2.0 4.0))
+       (gives g "EW_CHAIN @z 1 maxs:0" f32 (list 3) (list 0.0 0.0 (qnan)))
+       (gives g "EW_CHAIN @z 1 mins:-0.0" f32 (list 3) (list -0.0 -0.0 (qnan)))
+       (gives g "EW_CHAIN @z 1 relu" f32 (list 3) (list 0.0 0.0 (qnan)))
+       (gives g "EW_CHAIN @o 3 exp log cos" f32 (list 1) (list 1.0))
+       (gives g "EW_CHAIN @o 5 sin tanh silu gelu sigmoid" f32 (list 1) (list 0.5))
+       (gives g "EW_CHAIN @e 1 exp" f32 (list 0) nil)
+       (scalars g))))
+
+;; Scalar syntax, read back by adding to zero.
+(def- scalars ((g Rig)) -> i64 !ffi
+  (let ((f32 (rt/DT-F32)))
+    ;; Just below the midpoint of 1 + 2^-23 and 1 + 2^-22. Rounding to f64 first would land on it and then go up.
+    (+ (gives g "EW_CHAIN @o 1 adds:1.00000017881393432617187499" f32 (list 1) (list 1.00000011920928955078125))
+       (gives g "EW_CHAIN @o 1 adds:0x1.8p1" f32 (list 1) (list 3.0))
+       (gives g "EW_CHAIN @o 1 adds:+.5e1" f32 (list 1) (list 5.0))
+       (gives g "EW_CHAIN @o 1 adds:0e-99" f32 (list 1) (list 0.0))
+       (gives g "EW_CHAIN @o 1 adds:1e-45" f32 (list 1) (list 1.401298464324817e-45))
+       (gives g "EW_CHAIN @o 1 adds:-Infinity" f32 (list 1) (list (f64- 0.0 (inf))))
+       (gives g "EW_CHAIN @o 1 adds:nan(7_x)" f32 (list 1) (list (qnan)))
+       (refuses g "ERR_PARSE"
+         (list "EW_CHAIN @o 1 adds:nan(" "EW_CHAIN @o 1 adds:nan(-)" "EW_CHAIN @o 1 adds:infx" "EW_CHAIN @o 1 adds:0x" "EW_CHAIN @o 1 adds:1e"
+               "EW_CHAIN @o 1 adds:1,5" "EW_CHAIN @o 1 adds:1e999" "EW_CHAIN @o 1 adds:1e-999" "EW_CHAIN @o 1 adds:0x1p-200"
+               (cat "EW_CHAIN @o 1 adds:1" (bytes-byte 0)) (cat "EW_CHAIN @o 1 adds:" (bytes-byte 9) "1")) 0))))
+
+;; Scalars parse and round the same when the process uses a decimal comma. Takes the first locale that exists.
+(def- in-comma-locale ((names (list str))) -> i64 (!ffi !io)
+  (cond
+    ((null names) (print "[SKIP] scalar syntax: comma locale not found") 0)
+    ((= (t-setlocale 6 (car names)) 0) (in-comma-locale (cdr names)))
+    (t
+     (let* ((st (rt/rt-state-new 1)) (g (add (make-rig st (map)) "o" (rt/DT-F32) (list 0.0)))
+            ;; The process does read a decimal comma now, or this section would show nothing.
+            (n (+ (check "the locale has a decimal comma" (f64= (t-strtod "1,5" 0) 1.5))
+                  (gives g "EW_CHAIN @o 1 adds:1.5" (rt/DT-F32) (list 1) (list 1.5)) (scalars g))))
+       (t-setlocale 6 "C")
+       (rt/rt-state-destroy! st)
+       n))))
+
+;; Adds a borrowed tensor that starts off bytes into another one.
+(def- slice ((g Rig) (name str) (of str) (off i64) (dt i64) (n i64)) -> Rig !ffi
+  (let* ((p (fx+ (rt/tensorslot-host-ptr (slot (rig-st g) (map-get (rig-names g) of))) off))
+         (x (need (rt/rt-tensor-alloc-borrowed! (rig-st g) dt (list n) p) name)))
+    (make-rig (rig-st g) (map-put (rig-names g) name (rt/tensorslot-handle x)))))
+
+;; The four matrix products.
+(def- test-products ((st rt/RtState)) -> i64 !ffi
+  (let* ((f32 (rt/DT-F32)) (f16 (rt/DT-F16)) (bf16 (rt/DT-BF16))
+         (g (add (make-rig st (map)) "a" f32 (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (g (add g "b" f32 (list 1.0 0.0 1.0 0.0 2.0 0.0)))
+         (g (add g "bias" f32 (list -5.0 1.0))) (g (add g "far" f32 (list -20.0 20.0 (f64- 0.0 (inf)) 1048576.0))) (g (add g "res" f32 (list 0.0 0.5 (qnan) -1.0)))
+         (g (add g "h" f16 (list 1.0 2.0 3.0 4.0 0.5 1.0 1.5 2.0)))
+         (g (add g "i" bf16 (list 1.0 0.0 0.0 1.0 0.0 2.0 1.0 0.0)))
+         (g (add g "nan" bf16 (copies 4 (qnan) nil)))
+         ;; Claims 2^31 - 1 and 8 * (2^31 - 1) elements, so reading them would fault and widening them takes over 64 GiB.
+         (g (slice g "deep" "nan" 0 bf16 2147483647)) (g (slice g "deep8" "nan" 0 bf16 17179869176)))
+    (+ (gives g "GEMV_ROWS @a @b 2 2 3" f32 (list 2 2) (list 4.0 4.0 10.0 10.0))
+       (gives g "GEMV_ROWS @a @b 2 1 0" f32 (list 2 1) (list 0.0 0.0))
+       (gives g "GEMV_ROWS @a @b 0 2 3" f32 (list 0 2) nil)
+       (gives g "BMM_EX @h @i 2 2 2 2 f32" f32 (list 2 2 2) (list 1.0 2.0 3.0 4.0 1.0 1.0 2.0 3.0))
+       (gives g "BMM_EX @h @i 1 2 2 2 1 0 bf16 0.5" bf16 (list 1 2 2) (list 0.5 1.5 1.0 2.0))
+       (gives g "BMM_EX @i @h 2 2 2 2 0 1 f16" f16 (list 2 2 2) (list 1.0 3.0 2.0 4.0 2.0 4.0 0.5 1.5))
+       (gives g "BMM_EX @nan @nan 1 2 2 2 0 0 f32 0" f32 (list 1 2 2) (list 0.0 0.0 0.0 0.0))
+       (gives g "BMM_EX @nan @nan 2 1 2 0 f16" f16 (list 2 1 2) (list 0.0 0.0 0.0 0.0))
+       (gives g "BMM_EX @deep @deep8 1 1 8 2147483647 0 0 f32 0" f32 (list 1 1 8) (copies 8 0.0 nil))
+       (gives g "BMM_EX @deep8 @deep 1 8 1 2147483647 1 1 bf16 -0.0" bf16 (list 1 8 1) (copies 8 0.0 nil))
+       (refuses g "ALLOC_FAIL" (list "BMM_EX @deep @deep8 1 1 8 2147483647 f32") 0)
+       (gives g "GEMM_EPI none @a @b none none 2 2 3 0 1" f32 (list 2 2) (list 4.0 4.0 10.0 10.0))
+       (gives g "GEMM_EPI relu @a @b @bias none 2 2 3 0 1" f32 (list 2 2) (list 0.0 5.0 5.0 11.0))
+       (gives g "GEMM_EPI none @a @b @bias @res 2 2 3 0 1" f32 (list 2 2) (list -1.0 5.5 (qnan) 10.0))
+       (gives g "GEMM_EPI relu_bwd @a @b none @res 2 2 3 0 1" f32 (list 2 2) (list 0.0 4.0 10.0 0.0))
+       (gives g "GEMM_EPI none @a @b none none 1 1 6 1 0" f32 (list 1 1) (list 14.0))
+       (gives g "GEMM_EPI sigmoid @a @b none none 1 2 0 0 0" f32 (list 1 2) (list 0.5 0.5))
+       (gives g "GEMM_EPI gelu_tanh @a @b @bias none 1 1 0 0 0" f32 (list 1 1) (list (tanh-gelu-minus-5)))
+       (gives g "GEMM_EPI gelu_tanh @a @b @far none 1 4 0 0 0" f32 (list 1 4) (list -0.0 20.0 0.0 1048576.0))
+       (test-blocked-products st 0))))
+
+;; Exact op(a) * op(b) at row r and column c, summed over [p, k). Both are stored without gaps.
+(def- product-at ((a rt/TensorSlot) (b rt/TensorSlot) (ta bool) (tb bool) (m i64) (n i64) (k i64) (r i64) (c i64) (p i64)
+                  (acc f64)) -> f64 !ffi
+  (if (fx>= p k)
+    acc
+    (product-at a b ta tb m n k r c (fx+ p 1)
+                (f64+ acc (f64* (elem a (if ta (fx+ (fx* p m) r) (fx+ (fx* r k) p)))
+                                (elem b (if tb (fx+ (fx* c k) p) (fx+ (fx* p n) c))))))))
+
+;; Compares elements [i, m * n) of a product with exact sums.
+(def- check-product ((y rt/TensorSlot) (a rt/TensorSlot) (b rt/TensorSlot) (ta bool) (tb bool) (m i64) (n i64) (k i64)
+                     (i i64)) -> i64 !ffi
+  (if (fx>= i (fx* m n))
+    1
+    (progn
+      (check (cat "product [" (str i) "] with transposes " (str ta) " " (str tb))
+             (f64= (elem y i) (product-at a b ta tb m n k (fx/ i n) (fxmod i n) 0 0.0)))
+      (check-product y a b ta tb m n k (fx+ i 1)))))
+
+;; Integer products wide enough for two column blocks, with a depth that leaves a remainder, in every transpose.
+(def- test-blocked-products ((st rt/RtState) (v i64)) -> i64 !ffi
+  (if (fx>= v 4)
+    v
+    (let* ((ta (fx= (fxand v 1) 1)) (tb (fx>= v 2)) (g (add (make-rig st (map)) "a" (rt/DT-F32) (ints 21 5 -9 19 nil)))
+           (g (add g "b" (rt/DT-F32) (ints 2100 6 -9 19 nil)))
+           (y (slot st (need (run-line g (cat "GEMM_EPI none @a @b none none 3 300 7 " (if ta "1 " "0 ") (if tb "1" "0"))) "product"))))
+      (check-product y (slot st (map-get (rig-names g) "a")) (slot st (map-get (rig-names g) "b")) ta tb 3 300 7 0)
+      (test-blocked-products st (fx+ v 1)))))
+
+;; -5 * (1 + tanh(sqrt(2/pi) * (-5 + 0.044715 * -125))) / 2 in f32.
+(def- tanh-gelu-minus-5 () -> f64 (f32-round -2.2917961972623e-07))
+
+;; Indices must not share a byte with the scores, wherever each starts. Neighbors are fine.
+(def- test-topk-overlap ((st rt/RtState)) -> i64 !ffi
+  (let* ((f32 (rt/DT-F32)) (i64t (rt/DT-I64)) (g (add (make-rig st (map)) "mem" f32 (list 0.0 0.0 0.0 0.0 10.0 40.0 30.0 20.0 0.0 0.0 0.0 0.0)))
+         (g (slice g "x" "mem" 16 f32 4)) (g (slice g "same" "mem" 16 i64t 2)) (g (slice g "low" "mem" 8 i64t 2))
+         (g (slice g "high" "mem" 24 i64t 2)) (g (slice g "wide" "mem" 8 i64t 4)) (g (slice g "in" "mem" 24 i64t 1))
+         (g (slice g "before" "mem" 0 i64t 2)) (g (slice g "after" "mem" 32 i64t 2)) (g (slice g "none" "mem" 24 i64t 0)))
+    (+ (refuses g "ERR_INVALID_ARG"
+         (list "TOPK_F32 @x 1 4 2 @same" "TOPK_F32 @x 1 4 2 @low" "TOPK_F32 @x 1 4 2 @high" "TOPK_F32 @x 1 4 4 @wide" "TOPK_F32 @x 1 4 1 @in") 0)
+       (gives g "TOPK_F32 @x 1 4 2 @before" f32 (list 1 2) (list 40.0 30.0))
+       (gives g "TOPK_F32 @x 1 4 2 @after" f32 (list 1 2) (list 40.0 30.0))
+       (gives g "TOPK_F32 @x 1 4 0 @none" f32 (list 1 0) nil)
+       (check-from "scores and both index ranges" (slot st (map-get (rig-names g) "before")) 0 (list 1.0 2.0))
+       (check-from "scores are intact" (slot st (map-get (rig-names g) "x")) 0 (list 10.0 40.0 30.0 20.0)))))
+
+;; A read-only indices VIEW must be refused before allocation or writes, while reading a scores VIEW is valid.
+(def- test-topk-view ((st rt/RtState)) -> i64 !ffi
+  (let* ((f32 (rt/DT-F32)) (i64t (rt/DT-I64))
+         (g (add (make-rig st (map)) "x" f32 (list 10.0 40.0 30.0 20.0)))
+         (g (add g "idx" i64t (list 11.0 22.0 33.0 44.0)))
+         (h (map-get (rig-names g) "idx")) (xh (map-get (rig-names g) "x"))
+         (v (need (plan/compat-plan-op-call st "VIEW" (list (str h) "i64" "1" "2")) "indices VIEW"))
+         (vv (need (plan/compat-plan-op-call st "VIEW" (list (str v) "i64" "0" "2")) "nested indices VIEW"))
+         (e (need (plan/compat-plan-op-call st "VIEW" (list (str h) "i64" "4" "0")) "empty indices VIEW"))
+         (xv (need (plan/compat-plan-op-call st "VIEW" (list (str xh) "f32" "0" "4")) "scores VIEW"))
+         (g (make-rig st (map-put (map-put (map-put (map-put (rig-names g) "v" v) "vv" vv) "e" e) "xv" xv)))
+         (idx (slot st h)) (p (rt/tensorslot-host-ptr idx)))
+    (+ (refuses g "ERR_INVALID_ARG"
+         (list "TOPK_F32 @x 1 4 2 @v" "TOPK_F32 @x 1 4 2 @vv" "TOPK_F32 @x 1 4 0 @e") 0)
+       (check "indices VIEW leaves every source byte untouched"
+         (and (= (ffi-read-i64 p 0) 11) (= (ffi-read-i64 p 8) 22)
+              (= (ffi-read-i64 p 16) 33) (= (ffi-read-i64 p 24) 44)))
+       (check-from "refused TOPK_F32 leaves scores untouched" (slot st xh) 0 (list 10.0 40.0 30.0 20.0))
+       ;; A source whose memory is pinned by VIEW is borrowed but still writable, unlike the view itself.
+       (gives g "TOPK_F32 @xv 1 4 4 @idx" f32 (list 1 4) (list 40.0 30.0 20.0 10.0))
+       (check-from "writable indices source with a VIEW" idx 0 (list 1.0 2.0 3.0 0.0)))))
+
+;; ARGSORT, TOPK_F32, BUCKETIZE and UNIQUE_CONSECUTIVE.
+(def- test-ordering ((st rt/RtState)) -> i64 !ffi
+  (let* ((f32 (rt/DT-F32)) (i64t (rt/DT-I64))
+         (g (add (make-rig st (map)) "x" f32 (list 3.0 (qnan) 1.0 1.0 -0.0 0.0)))
+         (g (add g "i" (rt/DT-I32) (list 2.0 1.0 2.0 -5.0))) (g (add g "at" i64t (copies 4 9.0 nil)))
+         (g (add g "edge" f32 (list 0.0 1.0 1.0 3.0))) (g (add g "runs" f32 (list 1.0 1.0 -0.0 0.0 (qnan) (qnan) 1.0)))
+         (g (add g "big" i64t (copies 3 0.0 nil))) (big (rt/tensorslot-host-ptr (slot st (map-get (rig-names g) "big"))))
+         (at (slot st (map-get (rig-names g) "at"))))
+    ;; Values that don't fit in a fixnum and differ only in the low half.
+    (ffi-write-i64 big 0 9223372036854775807)
+    (ffi-write-i64 big 8 -9223372036854775808)
+    (ffi-write-i64 big 16 9223372036854775806)
+    (+ (gives g "ARGSORT @x 1 6 1 0" i64t (list 1 6 1) (list 4.0 5.0 2.0 3.0 0.0 1.0))
+       (gives g "ARGSORT @x 1 6 1 1" i64t (list 1 6 1) (list 1.0 0.0 2.0 3.0 4.0 5.0))
+       (gives g "ARGSORT @i 1 2 2 0" i64t (list 1 2 2) (list 0.0 1.0 1.0 0.0))
+       (gives g "ARGSORT @big 1 3 1 0" i64t (list 1 3 1) (list 1.0 2.0 0.0))
+       (gives g "TOPK_F32 @x 2 3 2 @at" f32 (list 2 2) (list (qnan) 3.0 1.0 -0.0))
+       (check-from "TOPK_F32 indices" at 0 (list 1.0 0.0 0.0 1.0))
+       (gives g "TOPK_F32 @x 1 6 4 @at" f32 (list 1 4) (list (qnan) 3.0 1.0 1.0))
+       (check-from "TOPK_F32 ties keep the lower index first" at 0 (list 1.0 0.0 2.0 3.0))
+       (test-topk-overlap st)
+       (test-topk-view st)
+       (gives g "BUCKETIZE @edge @edge 0" i64t (list 4) (list 0.0 1.0 1.0 3.0))
+       (gives g "BUCKETIZE @edge @edge 1" i64t (list 4) (list 1.0 3.0 3.0 4.0))
+       (gives g "BUCKETIZE @x @edge 1" i64t (list 6) (list 4.0 4.0 3.0 3.0 1.0 1.0))
+       (gives g "UNIQUE_CONSECUTIVE @runs" f32 (list 5) (list 1.0 -0.0 (qnan) (qnan) 1.0))
+       (gives g "UNIQUE_CONSECUTIVE @i" (rt/DT-I32) (list 4) (list 2.0 1.0 2.0 -5.0)))))
+
+;; Sum over the LayerNorm outputs of dy * y, in f64: the loss whose gradient LAYERNORM_BWD returns.
+(def- ln-loss ((g Rig) (i i64) (acc f64) (y rt/TensorSlot) (dy rt/TensorSlot)) -> f64 !ffi
+  (if (fx>= i (rt/tensorslot-numel y)) acc (ln-loss g (fx+ i 1) (f64+ acc (f64* (elem y i) (elem dy i))) y dy)))
+
+;; Loss with fixture element i moved by h.
+(def- loss-at ((g Rig) (name str) (i i64) (h f64)) -> f64 !ffi
+  (let* ((x (slot (rig-st g) (map-get (rig-names g) name))) (p (rt/tensorslot-host-ptr x)) (v (elem x i)))
+    (poke (rt/DT-F32) p i (f64+ v h))
+    (let* ((y (slot (rig-st g) (need (run-line g "LAYERNORM_FWD @x @w @b 3 11 0.125") "LAYERNORM_FWD")))
+           (loss (ln-loss g 0 0.0 y (slot (rig-st g) (map-get (rig-names g) "dy")))))
+      (poke (rt/DT-F32) p i v)
+      (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle y))
+      loss)))
+
+;; Compares gradient elements from off on with central differences over fixture elements [i, n).
+(def- check-slopes ((g Rig) (grad rt/TensorSlot) (name str) (off i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    n
+    (let* ((h 0.015625) (slope (f64/ (f64- (loss-at g name i h) (loss-at g name i (f64- 0.0 h))) (f64* 2.0 h)))
+           (d (f64- slope (elem grad (fx+ off i)))))
+      (check (cat "d loss / d " name "[" (str i) "]: " (str slope) " against " (str (elem grad (fx+ off i))))
+             (and (f64< d 0.002) (f64> d -0.002)))
+      (check-slopes g grad name off (fx+ i 1) n))))
+
+;; LayerNorm forward and backward, by hand and against the slope of the forward pass.
+(def- test-layernorm ((st rt/RtState)) -> i64 !ffi
+  (let* ((f32 (rt/DT-F32)) (g (add (make-rig st (map)) "two" f32 (list 1.0 3.0))) (g (add g "w2" f32 (list 2.0 4.0)))
+         (g (add g "b2" f32 (list 10.0 20.0))) (g (add g "row" f32 (list 1.0 1.0 3.0 3.0 2.0 2.0 6.0 6.0)))
+         (g (add g "up" f32 (list 1.0 2.0 3.0 4.0 1.0 0.0 0.0 1.0))) (g (add g "w4" f32 (copies 4 2.0 nil)))
+         (g (add g "e" f32 nil)) (g (add g "wide" f32 (list 3e38 -3e38)))
+         (g (add g "constant" f32 (list 7.0 7.0))) (g (add g "dy2" f32 (list 1.0 3.0)))
+         (dx (list -1.0 1.0 -1.0 1.0 0.5 -0.5 -0.5 0.5)) (dw (list -2.0 -2.0 3.0 5.0)) (db (list 2.0 2.0 3.0 5.0))
+         (g (add g "x" f32 (reals 33 3 nil))) (g (add g "dy" f32 (reals 33 4 nil)))
+         (g (add g "w" f32 (reals 11 5 nil))) (g (add g "b" f32 (reals 11 6 nil)))
+         (grad (slot st (need (run-line g "LAYERNORM_BWD @dy @x @w 3 11 0.125 1") "LAYERNORM_BWD"))))
+    (+ (gives g "LAYERNORM_FWD @two @w2 none 1 2 0" f32 (list 1 2) (list -2.0 4.0))
+       (gives g "LAYERNORM_FWD @two @w2 @b2 1 2 0" f32 (list 1 2) (list 8.0 24.0))
+       ;; Zero variance makes eps essential: inv = 1/sqrt(0 + 0.25) = 2 exactly.
+       ;; Dropping eps yields NaN instead of the bias, and NaN instead of the exact backward gradient.
+       (gives g "LAYERNORM_FWD @constant @w2 @b2 1 2 0.25" f32 (list 1 2) (list 10.0 20.0))
+       (gives g "LAYERNORM_BWD @dy2 @constant @w2 1 2 0.25 1" f32 (list 6) (list -10.0 10.0 0.0 0.0 1.0 3.0))
+       (gives g "LAYERNORM_FWD @wide @w2 none 1 2 1e-5" f32 (list 1 2) (list 2.0 -4.0))
+       (gives g "LAYERNORM_FWD @e @w2 none 0 2 1e-5" f32 (list 0 2) nil)
+       (gives g "LAYERNORM_BWD @up @row @w4 2 4 0 0" f32 (list 12) (append dx dw))
+       (gives g "LAYERNORM_BWD @up @row @w4 2 4 0 1" f32 (list 16) (append dx (append dw db)))
+       (gives g "LAYERNORM_BWD @e @e @w4 0 4 1e-5 1" f32 (list 8) (copies 8 0.0 nil))
+       (check "LAYERNORM_BWD size" (fx= (rt/tensorslot-numel grad) 55))
+       (check-slopes g grad "x" 0 0 33)
+       (check-slopes g grad "w" 33 0 11)
+       (check-slopes g grad "b" 44 0 11))))
+
+;; ---- Quantization verbs ----
+
+;; Groupwise packing and the products over it.
+(def- test-quant ((st rt/RtState)) -> i64 !ffi
+  (let* ((f32 (rt/DT-F32)) (u8 (rt/DT-U8))
+         (g (add (make-rig st (map)) "row" f32 (list 127.0 -63.5 0.5 1.5)))
+         (g (add g "nib" f32 (append (list 7.0 -7.0 0.5 1.5) (copies 28 0.0 nil))))
+         (g (add g "codes" u8 (list 127.0 192.0 0.0 2.0))) (g (add g "half" f32 (list 0.5))) (g (add g "neg" f32 (list -0.5)))
+         (g (add g "nibs" u8 (append (list 31.0 168.0) (copies 14 136.0 nil)))) (g (add g "ones" f32 (copies 32 1.0 nil)))
+         (g (add g "a" f32 (list 1.0 2.0 3.0 4.0))) (g (add g "peak" f32 (list 127.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (g (add g "fp" u8 (list 56.0 64.0 184.0 0.0)))
+         (g (add g "fpx" u8 (list 1.0 126.0 129.0 254.0 127.0))) (g (add g "halves" f32 (copies 5 0.5 nil))) (g (add g "ab" (rt/DT-BF16) (list 1.0 2.0 3.0 4.0)))
+         (g (add g "ai" u8 (list 1.0 255.0 2.0 128.0))) (g (add g "bias" f32 (list 1.0))) (g (add g "bad" f32 (list (inf) 0.0 0.0 1.0)))
+         (g (add g "ones128" f32 (copies 128 1.0 nil))) (g (add g "plus1" u8 (copies 64 153.0 nil)))
+         (g (add g "four" f32 (list 1.0 2.0 3.0 4.0))) (g (add g "pair" f32 (list 0.5 2.0)))
+         (g (add g "one" f32 (list 1.0))) (g (add g "unit" u8 (list 1.0 1.0)))
+         (g (add g "step" f32 (list 9.313225746154785e-10 -9.313225746154785e-10)))
+         (g (add g "tie" f32 (list 1.00048828125 1.00146484375))) (g (add g "btie" f32 (list 1.00390625 1.01171875))))
+    (+ (gives g "QUANT_PACK_W q8_0 @row 1 4 0" u8 (list 1 4) (list 127.0 192.0 0.0 2.0))
+       (gives g "QUANT_PACK_S q8_0 @row 1 4 0" f32 (list 1) (list 1.0))
+       (gives g "QUANT_PACK_W q4_g32 @nib 1 32 32" u8 (list 1 16) (append (list 31.0 168.0) (copies 14 136.0 nil)))
+       (gives g "QUANT_PACK_S q4_g32 @nib 1 32 32" f32 (list 1 1) (list 1.0))
+       (gives g "QGEMM q8_0 @a @codes @half 1 1 4" f32 (list 1 1) (list 3.5))
+       (gives g "QGEMM q4_g32 @ones @nibs @half 1 1 32" f32 (list 1 1) (list 1.0))
+       (gives g "QGEMM q4_g32 @ones128 @plus1 @four 1 1 128" f32 (list 1 1) (list 320.0))
+       (gives g "QGEMM q4_g64 @ones128 @plus1 @pair 1 1 128" f32 (list 1 1) (list 160.0))
+       (gives g "QGEMM q4_g128 @ones128 @plus1 @half 1 1 128" f32 (list 1 1) (list 64.0))
+       (gives g "QGEMM q8_vnni @peak @codes @half 2 1 4" f32 (list 2 1) (list 8064.5 0.0))
+       (gives g "QGEMM q8_vnni @peak @codes @neg 2 1 4" f32 (list 2 1) (list -8064.5 0.0))
+       (gives g "QGEMM fp8 @a @fp @half 1 1 4" f32 (list 1 1) (list 1.0))
+       (gives g "QGEMM e4m3fn @ab @fp @half 1 1 4" f32 (list 1 1) (list 1.0))
+       ;; Smallest subnormal and largest number, their negatives, and NaN.
+       (gives g "QGEMM fp8 @one @fpx @halves 1 5 1" f32 (list 1 5) (list 0.0009765625 224.0 -0.0009765625 -224.0 (qnan)))
+       (gives g "QUANT_MATMUL w8a16 @a @codes @half none @bias 1 1 4 f32" f32 (list 1 1) (list 4.5))
+       (gives g "QUANT_MATMUL w8a16 @ab @codes @half 0 0 1 1 4 f16" (rt/DT-F16) (list 1 1) (list 3.5))
+       ;; 1 + 2^-11 + 2^-30 and 1 + 3 * 2^-11 - 2^-30 both round to 1 + 2^-10. Going through f32 would leave ties.
+       (gives g "QUANT_MATMUL w8a16 @one @unit @step none @tie 1 2 1 f16" (rt/DT-F16) (list 1 2) (list 1.0009765625 1.0009765625))
+       (gives g "QUANT_MATMUL w8a16 @one @unit @step none @btie 1 2 1 bf16" (rt/DT-BF16) (list 1 2) (list 1.0078125 1.0078125))
+       ;; 1 * 127 + -1 * -64 + 2 * 0 + -128 * 2 = -65
+       (gives g "QUANT_MATMUL w8a8 @ai @codes @half @half none 1 1 4 bf16" (rt/DT-BF16) (list 1 1) (list -16.25))
+       (gives g "QUANT_MATMUL w8a8_dyn @peak @codes @half none @bias 2 1 4 f32" f32 (list 2 1) (list 8065.5 1.0))
+       (gives g "QUANT_MATMUL w8a8_dyn @bad @codes @half none none 1 1 4 f32" f32 (list 1 1) (list (qnan))))))
+
+;; Rows whose first element fixes the scale at 1 and whose second names the row: 127, r, 0..
+(def- marked-rows ((r i64) (acc (list f64))) -> (list f64)
+  (if (fx< r 0) acc (marked-rows (fx- r 1) (append (cons 127.0 (cons (f64 r) (copies 30 0.0 nil))) acc))))
+
+;; GGML blocks: reference rounding, panel layout, head reordering, gather and product.
+(def- test-blocks ((st rt/RtState)) -> i64 !ffi
+  (let* ((f32 (rt/DT-F32)) (u8 (rt/DT-U8)) (zeros (copies 28 0.0 nil))
+         (g (add (make-rig st (map)) "r8" f32 (append (list 127.0 0.5 -0.5 2.5) zeros)))
+         (g (add g "r4" f32 (append (list -8.0 7.0 0.5 0.0) (append (copies 12 0.0 nil) (append (list 1.0) (copies 15 0.0 nil))))))
+         (g (add g "rows" f32 (marked-rows 3 nil))) (g (add g "ids" (rt/DT-I32) (list 0.0 1.0 2.0 3.0)))
+         (g (with-reply g "raw" "QD_QUANTIZE ggml_q8_0 @rows 4 32"))
+         (g (with-reply g "w" "QD_PACK_W ggml_q8_0 @raw 4 32 0")) (g (with-reply g "s" "QD_PACK_S ggml_q8_0 @raw 4 32 0"))
+         (g (with-reply g "wh" "QD_PACK_W ggml_q8_0 @raw 4 32 1"))
+         (row (lambda (r) (cons 127.0 (cons r (copies 30 0.0 nil)))))
+         (w (slot st (map-get (rig-names g) "w"))) (sc (slot st (map-get (rig-names g) "s"))))
+    (+ (gives g "QD_QUANTIZE ggml_q8_0 @r8 1 32" u8 (list 1 34) (append (list 0.0 60.0 127.0 1.0 255.0 3.0) zeros))
+       (gives g "QD_QUANTIZE ggml_q4_0 @r4 1 32" u8 (list 1 18)
+              (append (list 0.0 60.0 144.0 143.0 137.0) (copies 13 136.0 nil)))
+       (gives g "QGATHER ggml_q8_0 @w @s @ids 4 32" f32 (list 4 32)
+              (append (row 0.0) (append (row 1.0) (append (row 2.0) (row 3.0)))))
+       ;; One head of four rows is stored as 0, 2, 1, 3.
+       (gives g "QGATHER ggml_q8_0 @wh @s @ids 4 32" f32 (list 4 32)
+              (append (row 0.0) (append (row 2.0) (append (row 1.0) (row 3.0)))))
+       ;; 127 * 127 + i * j
+       (gives g "QGEMM ggml_q8_0 @rows @w @s 4 4 32" f32 (list 4 4)
+              (list 16129.0 16129.0 16129.0 16129.0 16129.0 16130.0 16131.0 16132.0
+                    16129.0 16131.0 16133.0 16135.0 16129.0 16132.0 16135.0 16138.0))
+       (check "two panels of one block" (and (fx= (rt/tensorslot-numel w) 1024) (fx= (rt/tensorslot-numel sc) 32)))
+       ;; Row 1 is lane 1 of panel 0: codes 127, 1 biased by 128. Lane 4 is padding.
+       (check-from "lane 1" (rt-view w 4) 0 (list 255.0 129.0 128.0 128.0))
+       (check-from "padding" (rt-view w 16) 0 (copies 4 128.0 nil))
+       (check-from "scales" sc 0 (append (copies 4 1.0 nil) (copies 28 0.0 nil))))))
+
+;; The tensor's bytes from off on, for checks only.
+(def- rt-view ((x rt/TensorSlot) (off i64)) -> rt/TensorSlot
+  (rt/make-tensorslot 0 (rt/DT-U8) 0 0 nil nil (fx+ (rt/tensorslot-host-ptr x) off) 0 nil nil))
+
+;; FILE_READ inside a private directory.
+(def- test-file ((st rt/RtState) (dir str)) -> i64 (!ffi !fs)
+  (let* ((g (make-rig st (map))) (at (lambda (name rest) (cat "FILE_READ " dir "/" name " " rest))))
+    (write-file (cat dir "/data.bin") (cat "ABCD" (bytes-byte 0) (bytes-byte 0) (bytes-byte 192) (bytes-byte 63)))
+    (write-file (cat dir "/.hidden") "x")
+    (check "symlink fixtures" (and (fx= (t-symlink (cat dir "/data.bin") (cat dir "/link")) 0) (fx= (t-symlink dir (cat dir "/loop")) 0)))
+    (check "FIFO fixture" (fx= (t-mkfifo (cat dir "/fifo") 384) 0))
+    (write-file (cat dir "/b_1.bin") "x")
+    (+ (gives g (at "data.bin" "0 u8 4") (rt/DT-U8) (list 4) (list 65.0 66.0 67.0 68.0))
+       (gives g (at "data.bin" "4 f32 1") (rt/DT-F32) (list 1) (list 1.5))
+       (gives g (at "./data.bin" "7 u8 1") (rt/DT-U8) (list 1) (list 63.0))
+       (refuses g "BAD_ARGS"
+                (list (at "data.bin" "5 f32 1") (at "data.bin" "9 u8 1") (at "data.bin" "0 u8 9") (at "." "0 u8 1")
+                      (cat "FILE_READ " dir " 0 u8 1") (at "../data.bin" "0 u8 1") (at ".hidden" "0 u8 1") (at "b_1.bin" "0 u8 1")
+                      (at "alien-ml-1/x" "0 u8 1") (at "data.bin/" "0 u8 1") "FILE_READ /tmp 0 u8 1" "FILE_READ / 0 u8 1" "FILE_READ /tmpx/a 0 u8 1"
+                      "FILE_READ /etc/passwd 0 u8 1" "FILE_READ /tmp/../etc/passwd 0 u8 1" "FILE_READ data.bin 0 u8 1"
+                      (at "data.bin" "0 u8 0") (at "data.bin" "-1 u8 1") (at "data.bin" "0 u9 1") (at "data.bin" "0 u8")
+                      (at "data.bin" "x u8 1") (at "data.bin" "1152921504606846975 u8 1") (at "data.bin" "1152921504606846976 u8 1")
+                      (at "data.bin" "9223372036854775807 u8 1") (cat "FILE_READ " dir "/a" (bytes-byte 9) "b 0 u8 1"))
+                0)
+       (refuses g "IO_ERROR" (list (at "none.bin" "0 u8 1") (at "link" "0 u8 1") (at "none/data.bin" "0 u8 1") (at "loop/data.bin" "0 u8 1")
+                                   (at "data.bin/x" "0 u8 1") (at "fifo" "0 u8 1")) 0)
+       (refuses g "OVERFLOW" (list (at "data.bin" "0 u8 68719476737") (at "data.bin" "0 f32 4611686018427387904")) 0))))
+
+;; ---- Refusals ----
+
+;; Malformed tensor calls. 1152921504606846976 is 2^60: the first integer past a fixnum, and times 16 it wraps to 0.
+(def- test-tensor-errors ((g Rig)) -> i64 !ffi
+  (+ (refuses g "ERR_PARSE"
+       (list "ALLOC f32" "ALLOC F32 4" "ALLOC float32 4" "ALLOC f32 -1" "ALLOC f32 +4" "ALLOC f32 4 ZERO" "ALLOC f32 4 UNINIT 1"
+             "ALLOC f32 99999999999999999999" "EW_CHAIN @x" "EW_CHAIN @x 2 neg" "EW_CHAIN @x 0" "EW_CHAIN @x 1 nope"
+             "EW_CHAIN @x 1 neg:1" "EW_CHAIN @x 1 adds" "EW_CHAIN @x 1 adds:" "EW_CHAIN @x 1 adds:1x" "EW_CHAIN @x 1 adds:1e99"
+             "EW_CHAIN @x 1 adds:1e-99" "EW_CHAIN @i4 1 nope" "EW_CHAIN x:1 1 neg" "GEMV_ROWS @x @x 1 1" "GEMV_ROWS @x @x 1 1 q"
+             "BMM_EX @half @half 1 2 2 2" "BMM_EX @half @half 1 2 2 2 0 f32" "BMM_EX @half @half 1 2 2 2 f32 q"
+             "GEMM_EPI none @x @x q none 1 1 1 0 0" "GEMM_EPI none @x @x none none 1 1 1 0 2" "ARGSORT @x 1 4 1 2"
+             "ARGSORT @x 1 4 1" "TOPK_F32 @x 1 4 2" "BUCKETIZE @x @x 2" "UNIQUE_CONSECUTIVE" "LAYERNORM_FWD @x none none 1 4 0"
+             "LAYERNORM_FWD @x @x none 1 4 q" "LAYERNORM_BWD @x @x @x 1 4 0 2" "LAYERNORM_BWD @x @x none 1 4 0 1") 0)
+     (refuses g "ERR_STALE_HANDLE"
+       (list "EW_CHAIN 99999 1 nope" "EW_CHAIN 18446744073709551615 1 neg" "GEMV_ROWS 99999 q 1 1 1" "GEMV_ROWS @x 99999 q 1 1"
+             "BMM_EX @half 99999 1 2 2 2 0 2 f32" "ARGSORT 0 1 1 1 0"
+        "GEMM_EPI none @x @x 0 none 1 1 1 0 0"
+        "LAYERNORM_FWD @x @x 0 1 4 0" "TOPK_F32 @x 1 4 2 99999" "UNIQUE_CONSECUTIVE 1152921504606846976"
+             "LAYERNORM_BWD @x @x 99999 1 4 0 2") 0)
+     (refuses g "BAD_DTYPE"
+       (list "EW_CHAIN @i4 1 neg" "GEMV_ROWS @x @d 1 1 1" "BMM_EX @x @half 1 1 1 1 f32" "BMM_EX @half @half 1 1 1 1 f64"
+             "GEMM_EPI none @x @x @d none 1 1 1 0 0" "TOPK_F32 @x 1 4 2 @x" "LAYERNORM_FWD @x @d none 1 4 0"
+             "LAYERNORM_BWD @d @x @x 1 4 0 1") 0)
+     (refuses g "SHAPE_MISMATCH"
+       (list "GEMV_ROWS @x @x 97 1 8" "GEMV_ROWS @x @x -1 1 1" "GEMV_ROWS @x @x 1152921504606846976 1 16"
+             "GEMV_ROWS @x @x 1 1152921504606846976 16" "GEMV_ROWS @x @x 9223372036854775807 9223372036854775807 0"
+             "BMM_EX @half @half 1 2 2 97 f32" "BMM_EX @half @half 4294967296 1 0 0 f32" "BMM_EX @half @half 1 1000000 1000000 0 f32"
+             "GEMM_EPI none @x @x none none 1 1152921504606846976 16 0 1" "GEMM_EPI none @x @x @edges none 1 7 1 0 1"
+             "GEMM_EPI none @x @x none @edges 1 7 1 0 1" "LAYERNORM_FWD @x @edges none 1 768 0"
+             "LAYERNORM_FWD @edges @edges none 1152921504606846976 6 0" "LAYERNORM_BWD @edges @x @edges 1 6 0 1") 0)
+     (refuses g "ERR_INVALID_ARG"
+       (list "BMM_EX @half @half 1 1 1 1 0 2 f32" "BMM_EX @half @half 1 1 1 1 0 0 f32 nan" "GEMM_EPI relu_bwd @x @x none none 1 1 1 0 0"
+             "GEMM_EPI relu_bwd @x @x @x @x 1 1 1 0 0" "TOPK_F32 @x 1 4 2 @i8" "TOPK_F32 @x 1 768 769 @i8" "TOPK_F32 @x 1 768 -1 @i8"
+             "TOPK_F32 @x 48 16 1152921504606846976 @i8" "LAYERNORM_FWD @x @x none 1 768 -1" "LAYERNORM_FWD @x @x none 1 768 inf"
+             "LAYERNORM_FWD @x @x none -1 768 0" "LAYERNORM_BWD @x @x @x 1 0 0 1" "LAYERNORM_BWD @x @x @x 1 768 nan 1") 0)
+     (refuses g "BAD_OP" (list "GEMM_EPI tanh @x @x none none 1 1 1 0 0" "GEMM_EPI RELU @i4 @x none none 1 1 1 0 0") 0)
+     (refuses g "BAD_ARG"
+       (list "ARGSORT @half 1 4 1 0" "ARGSORT @x 1 769 1 0" "ARGSORT @x 1 -1 1 0" "ARGSORT @x 1152921504606846976 16 1 0"
+             "ARGSORT @x 9223372036854775807 2 0 0" "BUCKETIZE @x @d 0" "BUCKETIZE @u @u 0" "UNIQUE_CONSECUTIVE @half") 0)
+     (refuses g "ERR_OOM" (list "ALLOC f32 17179869185" "ALLOC u8 9223372036854775807" "ALLOC f64 1152921504606846976") 0)
+     (refuses g "ALLOC_FAIL" (list "GEMV_ROWS @x @x 2147483648 2147483648 0") 0)))
+
+;; Malformed quantization calls.
+(def- test-quant-errors ((g Rig)) -> i64 !ffi
+  (+ (refuses g "BAD_ARGS"
+       (list "QUANT_PACK_W q8_0 @x 12 64" "QUANT_PACK_W q8_0 @x 12 64 z" "QUANT_PACK_W q8_0 @x 12 64 32" "QUANT_PACK_S q8_vnni @x 12 64 0"
+             "QUANT_PACK_S q4_g32 @x 12 64 64" "QUANT_PACK_W q8_0 @x 0 64 0" "QGEMM q8_0 @a @q8w @q8s 6 12" "QGEMM q9 @a @q8w @q8s 6 12 64"
+             "QGEMM q8_0 @a @q8w @q8s 0 12 64" "QGEMM fp8 @a @q8w @q8s 0 12 64" "QGEMM ggml_q8_0 @a @p8 @s8 0 12 64"
+             "QUANT_MATMUL w9 @x @u @ws none none 3 6 64 f32" "QUANT_MATMUL w8a16 @x @u @ws none none 3 6 64 f99"
+             "QUANT_MATMUL w8a16 @x @u @ws none none 3 6 f32" "QD_QUANTIZE q8_0 @x 12 64" "QD_QUANTIZE ggml_q8_0 @x 12"
+             "QD_PACK_W ggml_q8_0 @b8 12 64 5" "QD_PACK_W ggml_q8_0 @b8 12 64 12" "QD_PACK_S ggml_q8_0 @b8 12 64 -1"
+             "QD_PACK_W q8_0 @b8 12 64 0" "QGATHER q8_0 @p8 @s8 @ids 12 64" "QGATHER ggml_q8_0 @p8 @s8 @ids 12") 0)
+     (refuses g "ERR_PARSE"
+       (list "QUANT_PACK_W q8_0 none 12 64 0" "QGEMM q8_0 @a zz @q8s 6 12 64" "QUANT_MATMUL w8a16 @x @u none none none 3 6 64 f32"
+             "QD_PACK_W ggml_q8_0 -1 12 64 0" "QGATHER ggml_q8_0 @p8 @s8 none 12 64") 0)
+     (refuses g "ERR_STALE_HANDLE" (list "QUANT_PACK_S q8_0 99999 z 64 0" "QD_QUANTIZE ggml_q8_0 99999 12 64"
+                                         "QUANT_MATMUL w8a16 @x @u @ws none 99999 3 6 z f32") 0)
+     (refuses g "BAD_DTYPE"
+       (list "QUANT_PACK_W q8_0 @d 6 10 0" "QGEMM q8_0 @a @x @q8s 6 12 64" "QGEMM fp8 @d @q8w @q8s 6 12 64"
+             "QGEMM ggml_q8_0 @d @p8 @s8 6 12 64" "QGEMM ggml_q8_0 @a @p8 @q8s 6 12 64" "QD_QUANTIZE ggml_q8_0 @d 12 64"
+             "QD_PACK_W ggml_q8_0 @x 12 64 0" "QGATHER ggml_q8_0 @p8 @s8 @x 12 64" "QGATHER ggml_q8_0 @x @s8 @ids 12 64") 0)
+     (refuses g "BAD_SHAPE"
+       (list "QUANT_PACK_W q8_0 @x 12 63 0" "QUANT_PACK_W q4_g128 @x 12 64 128" "QUANT_PACK_W q8_0 @x 1152921504606846976 1 0"
+             "QGEMM q8_0 @a @q8w @q8s 5 12 64" "QGEMM q8_0 @a @q8w @q8s 6 11 64" "QGEMM q4_g32 @a @q8w @q8s 6 12 64"
+             "QGEMM q4_g128 @a @q8w @q8s 6 12 64" "QGEMM ggml_q8_0 @a @p8 @s8 6 12 63" "QGEMM ggml_q8_0 @a @p8 @s8 6 40 64"
+             "QGEMM ggml_q8_0 @a @p8 @s8 5 12 64" "QD_QUANTIZE ggml_q8_0 @x 12 63" "QD_QUANTIZE ggml_q8_0 @x 11 64"
+             "QD_QUANTIZE ggml_q8_0 @x 0 64" "QD_PACK_W ggml_q4_0 @b8 12 64 0" "QGATHER ggml_q4_0 @p8 @s8 @ids 12 64"
+             "QGATHER ggml_q8_0 @p8 @s8 @ids 40 64") 0)
+     (refuses g "OVERFLOW"
+       (list "QUANT_PACK_W q8_0 @x 9223372036854775807 2 0" "QGEMM q8_0 @a @q8w @q8s 9223372036854775807 2 1"
+             "QGEMM fp8 @a @q8w @q8s 2 9223372036854775807 2" "QGEMM ggml_q8_0 @a @p8 @s8 9223372036854775807 12 64"
+             "QD_QUANTIZE ggml_q8_0 @x 9223372036854775807 64" "QD_PACK_S ggml_q8_0 @b8 9223372036854775807 64 0") 0)
+     (refuses g "NON_FINITE"
+       (list "QUANT_PACK_W q8_0 @z 1 16 0" "QUANT_PACK_S q8_0 @z 1 16 0" "QGEMM q8_vnni @nf @c32 @one 1 1 32" "QD_QUANTIZE ggml_q8_0 @nf 1 32"
+             "QD_QUANTIZE ggml_q4_0 @huge 1 32" "QD_PACK_S ggml_q8_0 @badblock 1 32 0" "QGEMM ggml_q8_0 @nf @w1 @s1 1 1 32"
+             "QGEMM ggml_q8_0 @huge @w1 @s1 1 1 32" "QGEMM q8_vnni @one @one8 @infs 1 1 1") 0)
+     (refuses g "OOB" (list "QGATHER ggml_q8_0 @p8 @s8 @oob 12 64" "QGATHER ggml_q8_0 @p8 @s8 @i4 12 64") 0)
+     (refuses g "ERR_SHAPE"
+       (list "QUANT_MATMUL w8a16 @x @au @ws none none 12 6 64 f32" "QUANT_MATMUL w8a16 @x @u @as none none 12 6 64 f32"
+             "QUANT_MATMUL w8a16 @x @u @ws none @as 12 6 64 f32" "QUANT_MATMUL w8a8 @au @u @ws none none 3 6 64 f32"
+             "QUANT_MATMUL w8a8 @au @u @ws @bias none 3 6 64 f32") 0)
+     (refuses g "ERR_DTYPE"
+       (list "QUANT_MATMUL w8a16 @au @u @ws none none 3 6 64 f32" "QUANT_MATMUL w8a16 @x @u @ws none none 3 6 64 f32"
+             "QUANT_MATMUL w8a8 @au @u @ws @as none 3 6 64 f16" "QUANT_MATMUL w8a16 @x @u @ws none none 12 6 64 f64") 0)
+     (refuses g "ERR_INVALID_ARG"
+       (list "QUANT_MATMUL w8a16 @x @u @ws @as none 12 6 64 f32" "QUANT_MATMUL w8a16 @x @u @ws none none 0 6 64 f32"
+             "QUANT_MATMUL w8a16 @x @u @ws none none 1048561 6 64 f32" "QUANT_MATMUL w8a8 @au @u @ws @as none 3 6 131072 f32"
+             "QUANT_MATMUL w8a16 @x @u @ws none none 1152921504606846976 6 64 f32") 0)))
+
+;; Extra fixtures for the quantization refusals.
+(def- error-rig ((g Rig)) -> Rig !ffi
+  (let* ((f32 (rt/DT-F32)) (g (add g "nf" f32 (cons (inf) (copies 31 1.0 nil)))) (g (add g "huge" f32 (copies 32 1e30 nil)))
+         (g (add g "badblock" (rt/DT-U8) (append (list 0.0 124.0) (copies 32 0.0 nil)))) (g (add g "one" f32 (list 1.0)))
+         (g (add g "one8" (rt/DT-U8) (list 1.0))) (g (add g "c32" (rt/DT-U8) (copies 32 1.0 nil))) (g (add g "infs" f32 (list (inf)))) (g (add g "ones" f32 (copies 32 1.0 nil)))
+         (g (add g "oob" (rt/DT-I64) (list 0.0 12.0))) (g (with-reply g "raw1" "QD_QUANTIZE ggml_q8_0 @ones 1 32"))
+         (g (with-reply g "w1" "QD_PACK_W ggml_q8_0 @raw1 1 32 0")))
+    (with-reply g "s1" "QD_PACK_S ggml_q8_0 @raw1 1 32 0")))
+
+;; ---- Recorded replies ----
+
+;; Lines over the recorded fixtures, each with the hash of the original daemon's reply.
+(def- recorded () -> (list (pair str i64))
+  (list
+    (cons "EW_CHAIN @x 4 adds:1.5 muls:0.3 rsubs:2 divs:7" 2908855086)
+    (cons "EW_CHAIN @x 3 abs sqrt rsqrt" 1137588836)
+    (cons "EW_CHAIN @z 1 maxs:-0.0" 1899798289)
+    (cons "EW_CHAIN @z 1 mins:0" 892544081)
+    (cons "EW_CHAIN @z 2 relu neg" 823793681)
+    (cons "ARGSORT @x 12 64 1 0" 920450789)
+    (cons "ARGSORT @k 4 8 3 1" 950032229)
+    (cons "ARGSORT @z 1 16 1 0" 1204137221)
+    (cons "ARGSORT @z 1 16 1 1" 3622902213)
+    (cons "ARGSORT @i4 3 5 4 1" 172295557)
+    (cons "ARGSORT @i8 1 60 1 0" 2885453893)
+    (cons "ARGSORT @d 2 3 10 0" 1169734341)
+    (cons "TOPK_F32 @x 6 128 10 @i8" 4194586791)
+    (cons "TOPK_F32 @k 2 48 30 @i8" 2198948376)
+    (cons "BUCKETIZE @x @edges 0" 1559823361)
+    (cons "BUCKETIZE @x @edges 1" 1559823361)
+    (cons "BUCKETIZE @edges @z 1" 1248131022)
+    (cons "BUCKETIZE @i8 @i8 0" 4004385755)
+    (cons "UNIQUE_CONSECUTIVE @k" 2514696709)
+    (cons "UNIQUE_CONSECUTIVE @z" 1852874801)
+    (cons "UNIQUE_CONSECUTIVE @i8" 3933289387)
+    (cons "UNIQUE_CONSECUTIVE @i4" 486785083)
+    (cons "QUANT_PACK_W q8_0 @x 12 64 0" 1252586191)
+    (cons "QUANT_PACK_S q8_0 @x 12 64 0" 2202405821)
+    (cons "QUANT_PACK_W q8_0 @tie 6 128 0" 1691065685)
+    (cons "QUANT_PACK_W q4_g32 @x 12 64 32" 1547478337)
+    (cons "QUANT_PACK_S q4_g32 @x 12 64 32" 2944370776)
+    (cons "QUANT_PACK_W q4_g64 @x 12 64 64" 653132995)
+    (cons "QUANT_PACK_S q4_g64 @x 12 64 64" 1417556885)
+    (cons "QUANT_PACK_W q4_g128 @x 6 128 128" 2495082277)
+    (cons "QUANT_PACK_S q4_g128 @x 6 128 128" 1358523153)
+    (cons "QUANT_PACK_W q8_0 @tiny 2 32 0" 2748726829)
+    (cons "QUANT_PACK_S q4_g32 @tiny 2 32 32" 2393657685)
+    (cons "QGEMM q8_vnni @a @q8w @q8s 6 12 64" 1709277284)
+    (cons "QGEMM ggml_q8_0 @a @p8 @s8 6 12 64" 3773492935)
+    (cons "QGEMM ggml_q4_0 @a @p4 @s4 6 12 64" 519290378)
+    (cons "QUANT_MATMUL w8a16 @x @u @ws none @bias 12 6 64 f32" 2320254383)
+    (cons "QUANT_MATMUL w8a16 @x @u @ws none @bias 12 6 64 f16" 4231852951)
+    (cons "QUANT_MATMUL w8a16 @half @u @ws none none 3 6 64 bf16" 3640541065)
+    (cons "QUANT_MATMUL w8a8 @au @u @ws @as @bias 3 6 64 f32" 1441583022)
+    (cons "QUANT_MATMUL w8a8_static @au @u @ws @as none 3 6 64 bf16" 1414136000)
+    (cons "QUANT_MATMUL w8a8_dyn @a @u @ws none @bias 6 6 64 f32" 1687833161)
+    (cons "QUANT_MATMUL w8a8_dynamic @half @u @ws 0 0 3 6 64 bf16" 3489521126)
+    (cons "QD_QUANTIZE ggml_q8_0 @x 12 64" 2889820602)
+    (cons "QD_QUANTIZE ggml_q4_0 @x 12 64" 72945533)
+    (cons "QD_QUANTIZE ggml_q8_0 @tiny 2 32" 2212991509)
+    (cons "QD_QUANTIZE ggml_q4_0 @tiny 2 32" 3690356629)
+    (cons "QD_PACK_W ggml_q8_0 @b8 12 64 0" 284925951)
+    (cons "QD_PACK_W ggml_q8_0 @b8 12 64 3" 941976143)
+    (cons "QD_PACK_W ggml_q4_0 @b4 12 64 2" 3128055251)
+    (cons "QD_PACK_S ggml_q8_0 @b8 12 64 3" 1892686880)
+    (cons "QD_PACK_S ggml_q4_0 @b4 24 32 0" 2644616687)
+    (cons "QGATHER ggml_q8_0 @p8 @s8 @ids 12 64" 1158221191)
+    (cons "QGATHER ggml_q4_0 @p4 @s4 @ids 12 64" 102067087)))
+
+;; Checks every recorded reply.
+(def- check-recorded ((g Rig) (rows (list (pair str i64))) (n i64)) -> i64 !ffi
+  (if (null rows)
+    n
+    (let ((h (reply-hash g (car (car rows)))))
+      (check (cat (car (car rows)) ": hash " (str h) " differs from the recorded reply") (fx= h (cdr (car rows))))
+      (check-recorded g (cdr rows) (fx+ n 1)))))
+
+;; ---- Registration and dispatch ----
+
+;; Whether every name is a key of m.
+(def- all-in? ((names (list str)) (m (map str bool))) -> bool
+  (or (null names) (and (map-has m (car names)) (all-in? (cdr names) m))))
+
+;; Set of names.
+(def- set-of ((names (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null names) acc (set-of (cdr names) (map-put acc (car names) t))))
+
+;; Runs a line through a registry and the direct dispatcher and compares the replies.
+(def- same-both-ways ((reg rt/VerbRegistry) (g Rig) (lines (list str)) (n i64)) -> i64 (!ffi !dyn)
+  (if (null lines)
+    n
+    (let* ((xs (s/split-char (car lines) 32)) (r (rt/verb-dispatch reg (rig-st g) (car xs) (resolve g (cdr xs) nil)))
+           (x (slot (rig-st g) (need r (car lines))))
+           (h (fnv (rt/tensorslot-host-ptr x) 0 (rt/tensorslot-nbytes x) 2166136261)))
+      (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle x))
+      (check (cat (car lines) ": the registry and the direct call differ") (fx= h (reply-hash g (car lines))))
+      (same-both-ways reg g (cdr lines) (fx+ n 1)))))
+
+;; The names, both ways to call them, and the checks that come before any verb runs.
+(def- test-dispatch ((g Rig) (dir str)) -> i64 (!ffi !dyn)
+  (let* ((names (tq/compat-tq-verb-names)) (reg (tq/register-compat-tensor-quant-verbs! (rt/verb-registry-new)))
+         (st (rig-st g)) (raw (rt/rtstate-raw st)))
+    (+ (check "20 names" (fx= (length names) 20))
+       (check "20 distinct registered names"
+              (and (fx= (length (rt/verb-names reg)) 20) (all-in? names (set-of (rt/verb-names reg) (map)))))
+       (same-both-ways reg g
+         (list "ALLOC f32 4" "EW_CHAIN @x 2 exp neg" "GEMV_ROWS @a @x 6 12 64" "BMM_EX @half @half 3 8 8 8 f32"
+               "GEMM_EPI silu @a @x none none 6 12 64 0 1" "ARGSORT @x 12 64 1 1" "TOPK_F32 @x 6 128 10 @i8"
+               "BUCKETIZE @x @edges 1" "UNIQUE_CONSECUTIVE @k" "LAYERNORM_FWD @k @edges @edges 16 6 1e-5"
+               "LAYERNORM_BWD @k @k @edges 16 6 1e-5 1" "QUANT_PACK_W q8_0 @x 12 64 0" "QUANT_PACK_S q8_0 @x 12 64 0"
+               "QGEMM q8_0 @a @q8w @q8s 6 12 64" "QUANT_MATMUL w8a8 @au @u @ws @as none 3 6 64 f32"
+               "QD_PACK_W ggml_q8_0 @b8 12 64 0" "QD_PACK_S ggml_q8_0 @b8 12 64 0" "QD_QUANTIZE ggml_q8_0 @x 12 64"
+               "QGATHER ggml_q8_0 @p8 @s8 @ids 12 64" (cat "FILE_READ " dir "/data.bin 0 u8 8")) 0)
+       (refuses g "ERR_UNKNOWN_VERB" (list "GEMM 1 1" "alloc f32 1" "FILE_READ2 x") 0)
+       ;; Poison hides everything but SHUTDOWN, which belongs to another module, from malformed and unknown calls too.
+       (progn (rt/rt-set-poisoned! st) (refuses g "ERR_SESSION_POISONED" (list "ALLOC f32 1" "ALLOC" "GEMM 1 1" "shutdown") 0))
+       (refuses g "ERR_UNKNOWN_VERB" (list "SHUTDOWN") 0)
+       (check "a poisoned registry" (equal (rt/rterr-code (cdr (rt/verb-dispatch reg st "ALLOC" (list "f32" "1")))) "ERR_SESSION_POISONED"))
+       (progn (ffi-write-i64 raw 32 1) (refuses g "UNSUPPORTED_BACKEND" (list "ALLOC f32 1") 0))
+       (progn (ffi-write-i64 raw 32 0) (gives g "ALLOC f32 1" (rt/DT-F32) (list 1) (list 0.0))))))
+
+;; ---- Entry point ----
+
+;; Runs one suite on its own state, prints its check count and requires that the state still works.
+(def- report ((name str) (n i64)) -> i64 !io (progn (print (cat "[PASS] " name ": " (str n) " checks")) n))
+
+;; Runs a suite on a new state.
+(def- on-state ((suite (fn (rt/RtState) i64 !ffi))) -> i64 (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1)) (n (suite st))) (rt/rt-state-destroy! st) n))
+
+;; Every suite, with dir as private scratch space.
+(def- suites ((dir str)) -> i64 (!io !ffi !dyn !fs)
+  (let* ((a (report "ALLOC, EW_CHAIN" (on-state test-elementwise)))
+         (m (report "scalars with a decimal comma"
+                    (in-comma-locale (list "en_DK.UTF-8" "en_DK.utf8" "de_DE.UTF-8" "de_DE.utf8" "fr_FR.UTF-8" "fr_FR.utf8"))))
+         (b (report "GEMV_ROWS, BMM_EX, GEMM_EPI" (on-state test-products)))
+         (c (report "ARGSORT, TOPK_F32, BUCKETIZE, UNIQUE_CONSECUTIVE" (on-state test-ordering)))
+         (d (report "LAYERNORM_FWD, LAYERNORM_BWD" (on-state test-layernorm)))
+         (e (report "QUANT_PACK_W, QUANT_PACK_S, QGEMM, QUANT_MATMUL" (on-state test-quant)))
+         (f (report "QD_QUANTIZE, QD_PACK_W, QD_PACK_S, QGATHER, ggml QGEMM" (on-state test-blocks)))
+         (st (rt/rt-state-new 1)) (h (report "FILE_READ" (test-file st dir)))
+         (leak (check "FILE_READ leaves no tensor behind" (fx= (live st) 0)))
+         (g (recorded-rig st)) (i (report "recorded replies" (check-recorded g (recorded) 0)))
+         (j (report "registry and direct dispatch" (test-dispatch g dir)))
+         (g (error-rig g)) (before (live st)) (k (report "tensor refusals" (test-tensor-errors g)))
+         (l (report "quantization refusals" (test-quant-errors g))))
+    (check "refused calls leave no tensor behind" (fx= (live st) before))
+    (rt/rt-state-destroy! st)
+    (+ a b c d e f h leak i j k l m 1)))
+
+(def main () -> i64 (!io !ffi !dyn !fs !fs-ro !exec !try)
+  (let ((n (sh/with-temp-dir "compat-tq" suites)))
+    (print (cat "COMPAT_TENSOR_QUANT_ALL_TESTS_PASSED checks=" (str n)))
+    0))
