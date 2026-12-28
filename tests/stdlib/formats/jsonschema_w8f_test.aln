@@ -1,10 +1,14 @@
 ;;; Wave-8F differential, carry-free SWAR, calendar, bounds, and O(1)-stack Wasm32 parity test for jsonschema_format,
-;;; plus the byte DFA and specialized matchers of jsonschema_dfa checked against the regex engine.
+;;; plus the byte DFA and specialized matchers of jsonschema_dfa checked against the regex engine, and every kind of
+;;; leaf plan checked in every slot of the bounded validator (jsonschema_fast) against hand-written verdicts.
 
+(import jsonschema :as js)
 (import jsonschema_dfa :as jdfa)
 (import jsonschema_format :as fmt)
+(import jtools.jsonpath :as jp)
 (import regex :as rx)
 (import result :as res)
+(import formats_test_helpers :as th)
 
 ;; Raises on failed assertion so every backend exits non-zero on mismatch.
 (def- assert-eq ((ok bool) (msg str)) -> i64
@@ -311,7 +315,206 @@
                    (_ (check-dfa-lanes src (car r) re cores 0 0 0)))
               (check-dfas (cdr pats) general cores)))))))))
 
-;; Entrypoint executing all Wave-8F differential, SWAR, calendar, O(1)-stack, and golden-digest assertions.
+;; Parses JSON test text written with ' for ", raising when malformed.
+(def- pj ((s str)) -> jp/JVal
+  (match (jp/jval-parse (th/swap-json-quotes s))
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "jsonschema_w8f_test FAIL: bad JSON " s ": " e)))))
+
+;; Compiles schema text with a depth cap: 1500 allows the bounded validator, 39 forces the step-counting one.
+(def- compile-at ((schema str) (depth i64)) -> js/JsSchema
+  (match (js/js-compile-opts (pj schema) (js/jsopts-with-max-depth (js/default-js-opts) depth))
+    ((res/Ok s) s)
+    ((res/Err e) (error (cat "jsonschema_w8f_test FAIL: " schema ": " e)))))
+
+;; Slots that hold leaf schema L and value V: the root, one required, one optional, each of the paired required
+;; loop's lanes and its odd tail, each lane of the three-key array loop, its optional tail, items, $ref and oneOf.
+(def- slots () -> (vec (pair str str))
+  (vec (cons "L" "V")
+       (cons "{'type':'object','required':['k'],'properties':{'k':L}}" "{'k':V}")
+       (cons "{'type':'object','additionalProperties':false,'properties':{'k':L}}" "{'k':V}")
+       (cons "{'type':'object','required':['a','b','c','d'],'properties':{'a':L,'b':true,'c':true,'d':true}}" "{'a':V,'b':0,'c':0,'d':0}")
+       (cons "{'type':'object','required':['a','b','c','d'],'properties':{'a':L,'b':L,'c':L,'d':L}}" "{'a':V,'b':V,'c':V,'d':V}")
+       (cons "{'type':'object','required':['a','b','c','d','e'],'properties':{'a':true,'b':true,'c':true,'d':true,'e':L}}" "{'a':0,'b':0,'c':0,'d':0,'e':V}")
+       (cons "{'type':'array','maxItems':4,'items':{'type':'object','required':['a','b','c'],'properties':{'a':L,'b':true,'c':true}}}" "[{'a':V,'b':0,'c':0}]")
+       (cons "{'type':'array','maxItems':4,'items':{'type':'object','required':['a','b','c'],'properties':{'a':L,'b':L,'c':L}}}" "[{'a':V,'b':V,'c':V},{'a':V,'b':V,'c':V}]")
+       (cons "{'type':'array','maxItems':4,'items':{'type':'object','required':['a','b','c'],'properties':{'a':true,'b':true,'c':true,'o':L}}}" "[{'a':0,'b':0,'c':0,'o':V}]")
+       (cons "{'type':'array','maxItems':4,'items':{'type':'object','required':['k'],'properties':{'k':L}}}" "[{'k':V},{'k':V}]")
+       (cons "{'type':'array','maxItems':4,'items':L}" "[V,V]")
+       (cons "{'type':'object','required':['k'],'properties':{'k':{'$ref':'#/$defs/x'}},'$defs':{'x':L}}" "{'k':V}")
+       (cons "{'oneOf':[{'type':'object','required':['t','k'],'properties':{'t':{'const':'x'},'k':L}},{'type':'object','required':['t','n'],'properties':{'t':{'const':'y'},'n':L}}]}" "{'t':'x','k':V}")))
+
+;; Replaces every byte b of template s with r.
+(def- subst ((s str) (b i64) (r str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (subst s b r (fx+ i 1) (if (fx= (byte s i) b) (strbuf-push-str! out r) (strbuf-push-byte! out (byte s i))))))
+
+;; Requires verdict want for values xs[i..] in slot sl from both validators, through js-valid? and js-validate.
+(def- check-values ((leaf str) (sl (pair str str)) (fast js/JsSchema) (slow js/JsSchema) (xs (vec str)) (i i64) (want bool)) -> i64
+  (if (fx>= i (len xs))
+    0
+    (let* ((v (pj (subst (cdr sl) 86 (at xs i) 0 (strbuf-new 256))))
+           (ok? (lambda ((s js/JsSchema)) -> bool (match (js/js-validate s v) ((res/Ok _) t) ((res/Err _) nil)))))
+      (if (and (eq (js/js-valid? fast v) want) (eq (js/js-valid? slow v) want) (eq (ok? fast) want) (eq (ok? slow) want))
+        (check-values leaf sl fast slow xs (fx+ i 1) want)
+        (error (cat "jsonschema_w8f_test FAIL: " leaf " in " (car sl) " on " (sub (at xs i) 0 (if (fx< (len (at xs i)) 80) (len (at xs i)) 80))))))))
+
+;; Checks one leaf schema's valid and invalid values in slots j..
+(def- check-leaf ((leaf str) (good (vec str)) (bad (vec str)) (ss (vec (pair str str))) (j i64)) -> i64
+  (if (fx>= j (len ss))
+    0
+    (let* ((sl (at ss j))
+           (schema (subst (car sl) 76 leaf 0 (strbuf-new 512)))
+           (fast (compile-at schema 1500))
+           (slow (compile-at schema 39))
+           (_ (check-values leaf sl fast slow good 0 t))
+           (_ (check-values leaf sl fast slow bad 0 nil)))
+      (check-leaf leaf good bad ss (fx+ j 1)))))
+
+;; Every leaf plan kind in every slot: boolean schemas, types, const, enum with and without a perfect hash, SWAR and
+;; general patterns, lengths in code points (not bytes), formats, numeric bounds, multipleOf and combinators.
+(def- check-slot-matrix () -> i64
+  (let* ((ss (slots))
+         (big (cat "'" (rep-str "q" 4096 (strbuf-new 4096)) "'"))
+         (huge (cat "'" (rep-str "q" 16384 (strbuf-new 16384)) "'"))
+         (ck (lambda ((leaf str) (good (vec str)) (bad (vec str))) -> i64 (check-leaf leaf good bad ss 0))))
+    (ck "true" (vec "'s'" "''" "0" "null" "[]" "{}") (vec))
+    (ck "false" (vec) (vec "'s'" "''" "0" "1.5" "null" "[]" "{}"))
+    (ck "{'type':'string'}" (vec "'s'" "''" big) (vec "0" "0.5" "null" "true" "[]" "{}"))
+    (ck "{'type':'integer'}" (vec "0" "-7" "1.0" "12345678901234567890") (vec "'1'" "''" "1.5" "null" "[]"))
+    (ck "{'type':['string','null']}" (vec "'s'" "null") (vec "0" "false" "[]"))
+    (ck "{'const':'ab'}" (vec "'ab'") (vec "'aB'" "'a'" "'abc'" "''" "0" "null" big))
+    (ck "{'type':'integer','const':'ab'}" (vec) (vec "'ab'" "1"))
+    (ck "{'const':''}" (vec "''") (vec "'a'" "null"))
+    (ck (cat "{'const':" big "}") (vec big) (vec "'q'" huge))
+    (ck "{'enum':['red','green','blue']}" (vec "'red'" "'green'" "'blue'") (vec "'rad'" "'greed'" "'blues'" "''" "0" "null" big))
+    (ck "{'type':'string','enum':['','a']}" (vec "''" "'a'") (vec "'b'" "'aa'" "0"))
+    (ck "{'enum':['a0','a1','a2','a3','a4','a5','a6','a7','a8','a9','b0','b1','b2','b3','b4','b5','b6']}" (vec "'a0'" "'b6'") (vec "'b7'" "''" "1"))
+    (ck "{'enum':['1',1,null]}" (vec "'1'" "1" "1.0" "null") (vec "'2'" "2" "true"))
+    (ck "{'type':'string','pattern':'^[A-Z]{2}$'}" (vec "'US'") (vec "'Us'" "'U'" "'USA'" "'\\u00c9'" "''" "0"))
+    (ck "{'pattern':'^[0-9]{5}$'}" (vec "'01234'" "7" "null") (vec "'0123'" "'0123x'" "'012345'"))
+    (ck "{'pattern':'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}$'}" (vec "'2025-12-06T10:30'" "[]") (vec "'2025-12-06T10:3a'" "'x025-12-06T10:30'" "'2025-12-06T10:300'"))
+    (ck "{'type':'string','pattern':'^a+b?$'}" (vec "'a'" "'aaab'") (vec "'b'" "'ab '" "'abb'" "''" "0"))
+    (ck "{'type':'string','pattern':'^[a-z]+@[a-z]+[.][a-z]{2,}$','maxLength':8}" (vec "'a@b.cd'" "'aa@bb.cd'") (vec "'aa@bb.cde'" "'a@b.c'" "'a@@b.cd'" "0"))
+    (ck "{'type':'string','minLength':1,'maxLength':3}" (vec "'a'" "'abc'" "'\\u00e9\\u00e9\\u00e9'" "'\\ud83d\\ude00\\ud83d\\ude00\\ud83d\\ude00'") (vec "''" "'abcd'" "'\\u00e9\\u00e9\\u00e9\\u00e9'" "0" "null" huge))
+    (ck "{'minLength':2}" (vec "'ab'" "'\\u00e9\\u00e9'" "0" "null" huge) (vec "'a'" "'\\u00e9'" "'\\ud83d\\ude00'" "''"))
+    (ck "{'maxLength':0}" (vec "''" "5" "[]") (vec "'a'" "'\\u00e9'"))
+    (ck "{'type':'number','minimum':-1,'maximum':1}" (vec "-1" "1" "1.0" "0.5" "-0.0") (vec "2" "-1.0000001" "1.0000001" "'0'" "12345678901234567890"))
+    (ck "{'exclusiveMinimum':0,'exclusiveMaximum':1}" (vec "0.5" "5e-324" "0.9999999999999999" "'x'") (vec "0" "-0.0" "1" "1.0" "-3"))
+    (ck "{'type':'integer','exclusiveMinimum':0.5,'exclusiveMaximum':3}" (vec "1" "2" "2.0") (vec "0" "3" "3.0" "1.5" "'1'"))
+    (ck "{'multipleOf':0.25}" (vec "0" "19.75" "3" "-0.25" "'x'" "12345678901234567890") (vec "19.99" "0.125" "-0.1"))
+    (ck "{'multipleOf':0.01}" (vec "19.99" "4.35" "-1.1" "7") (vec "19.995" "0.001"))
+    (ck "{'multipleOf':3}" (vec "0" "9" "9.0" "-3" "12345678901234567890") (vec "10" "9.5" "12345678901234567891"))
+    (ck "{'not':{'type':'string'}}" (vec "0" "null") (vec "'s'" "''"))
+    (ck "{'allOf':[{'type':'string'},{'minLength':2},{'pattern':'z$'}]}" (vec "'az'") (vec "'z'" "'ab'" "0"))
+    (ck "{'anyOf':[{'const':'a'},{'type':'integer','minimum':5}]}" (vec "'a'" "5") (vec "'b'" "4" "null"))
+    (ck "{'oneOf':[{'minLength':2},{'maxLength':2}]}" (vec "'a'" "'abc'") (vec "'ab'" "7"))
+    (ck "{'type':'object','additionalProperties':false,'properties':{'p':{'type':'string'}}}" (vec "{}" "{'p':'x'}") (vec "{'q':1}" "{'p':'x','q':1}" "{'p':0}" "'x'"))
+    (ck "{'type':'array','maxItems':3,'uniqueItems':true,'items':{'enum':['a','b']}}" (vec "[]" "['a','b']") (vec "['a','a']" "['c']" "[1]" "['a','b','a','b']" "'a'"))))
+
+;; Compiles schema with format assertion and requires verdict want for {"k": x} with k required.
+(def- check-format ((name str) (good (vec str)) (bad (vec str))) -> i64
+  (let* ((text (cat "{'type':'object','required':['k'],'properties':{'k':{'type':'string','maxLength':40,'format':'" name "'}}}"))
+         (mk (lambda ((depth i64)) -> js/JsSchema
+               (match (js/js-compile-opts (pj text) (js/jsopts-with-format-assert (js/jsopts-with-max-depth (js/default-js-opts) depth) t))
+                 ((res/Ok s) s)
+                 ((res/Err e) (error e)))))
+         (sl (cons text "{'k':V}"))
+         (_ (check-values name sl (mk 1500) (mk 39) good 0 t)))
+    (check-values name sl (mk 1500) (mk 39) bad 0 nil)))
+
+;; k nested single-property object schemas around leaf (open and close alternate the text on each side).
+(def- nest ((k i64) (open str) (leaf str) (close str)) -> str
+  (cat (rep-str open k (strbuf-new 1024)) leaf (rep-str close k (strbuf-new 256))))
+
+;; Schemas nested past the bounded validator's depth limit, recursive $ref trees and $ref cycles.
+(def- check-recursion () -> i64
+  (let* ((deep (lambda ((k i64)) -> i64
+                 (let* ((sch (nest k "{'type':'object','required':['n'],'properties':{'n':" "{'enum':['a','b']}" "}}"))
+                        (sl (cons sch "V")))
+                   (check-values "deep" sl (compile-at sch 1500) (compile-at sch 39)
+                                 (vec (nest k "{'n':" "'b'" "}")) 0 t)
+                   (check-values "deep" sl (compile-at sch 1500) (compile-at sch 39)
+                                 (vec (nest k "{'n':" "'c'" "}") (nest k "{'n':" "0" "}") (nest (fx- k 1) "{'n':" "'b'" "}")) 0 nil))))
+         (tree "{'type':'object','required':['v'],'additionalProperties':false,'properties':{'v':{'type':'string','minLength':1},'c':{'type':'array','maxItems':2,'items':{'$ref':'#'}}}}")
+         (ts (compile-at tree 1500))
+         (cyc (lambda ((text str)) -> str
+                (match (js/js-validate (compile-at text 1500) (pj "'x'"))
+                  ((res/Ok _) "ok")
+                  ((res/Err es) (if (null es) "none" (js/schemaerror-keyword (car es))))))))
+    (deep 2) (deep 16) (deep 17) (deep 18) (deep 19) (deep 30)
+    (assert-eq (js/js-valid? ts (pj (nest 40 "{'v':'x','c':[" "{'v':'y'}" "]}"))) "recursive tree")
+    (assert-eq (not (js/js-valid? ts (pj (nest 40 "{'v':'x','c':[" "{'v':''}" "]}")))) "recursive tree, empty leaf")
+    (assert-eq (not (js/js-valid? ts (pj (nest 40 "{'v':'x','c':[" "{'v':'y','w':0}" "]}")))) "recursive tree, extra member")
+    (assert-eq (equal (cyc "{'$ref':'#'}") "$ref") "self $ref cycle")
+    (assert-eq (equal (cyc "{'$ref':'#/$defs/a','$defs':{'a':{'allOf':[{'$ref':'#/$defs/b'}]},'b':{'anyOf':[{'$ref':'#/$defs/a'}]}}}") "$ref") "mutual $ref cycle")))
+
+;; Appends extra members ,"pXXXX":0 for i in [0, extra) with zero per-entry string allocations.
+(def- push-extra-props ((i i64) (extra i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i extra)
+    out
+    (let* ((d "0123456789abcdef")
+           ((o1 !strbuf) (strbuf-push-str! out ",\"p"))
+           ((o2 !strbuf) (strbuf-push-byte! o1 (byte d (fxand (fxshr i 12) 15))))
+           ((o3 !strbuf) (strbuf-push-byte! o2 (byte d (fxand (fxshr i 8) 15))))
+           ((o4 !strbuf) (strbuf-push-byte! o3 (byte d (fxand (fxshr i 4) 15))))
+           ((o5 !strbuf) (strbuf-push-byte! o4 (byte d (fxand i 15)))))
+      (push-extra-props (fx+ i 1) extra (strbuf-push-str! o5 "\":0")))))
+
+;; Parses a JSON object document with exact member count n (4 base keys plus n - 4 extra keys).
+(def- parse-huge-obj ((n i64) (ok-a bool)) -> jp/JVal
+  (let* ((extra (fx- n 4))
+         (hdr (if ok-a "{\"t\":\"x\",\"a\":\"ok\",\"b\":1,\"c\":2" "{\"t\":\"x\",\"a\":\"no\",\"b\":1,\"c\":2"))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ 64 (fx* extra 10))) hdr))
+         (txt (strbuf-to-str (strbuf-push-byte! (push-extra-props 0 extra sb0) 125))))
+    (match (jp/jval-parse txt)
+      ((res/Err e) (error (cat "jsonschema_w8f_test FAIL: huge JSON parse: " e)))
+      ((res/Ok v)
+       (let ((_ (assert-eq (match v ((jp/JObj m) (fx= (map-len m) n)) (_ nil)) (cat "huge member count " (str n)))))
+         v)))))
+
+;; Requires both bounded (depth 1500) and step-counting (depth 39) validators to return want via js-valid? and js-validate.
+(def- check-pair-verdict ((label str) (sp (pair js/JsSchema js/JsSchema)) (v jp/JVal) (want bool)) -> i64
+  (let* ((fast (car sp))
+         (slow (cdr sp))
+         (ok? (lambda ((s js/JsSchema)) -> bool (match (js/js-validate s v) ((res/Ok _) t) ((res/Err _) nil)))))
+    (assert-eq (and (eq (js/js-valid? fast v) want) (eq (js/js-valid? slow v) want)
+                    (eq (ok? fast) want) (eq (ok? slow) want))
+               label)))
+
+;; Checks valid and invalid JSON documents of exact object size n across bv-obj, bv-arr-obj3, bv-arr-obj and tag-14 bv-compound.
+(def- check-huge-at ((n i64) (s-obj (pair js/JsSchema js/JsSchema)) (s-nest (pair js/JsSchema js/JsSchema))
+                     (s-arr3 (pair js/JsSchema js/JsSchema)) (s-arr1 (pair js/JsSchema js/JsSchema))
+                     (s-disc (pair js/JsSchema js/JsSchema)) (s-closed (pair js/JsSchema js/JsSchema))) -> i64
+  (let* ((tag (str n))
+         (good (parse-huge-obj n t))
+         (_ (check-pair-verdict (cat "bv-obj good " tag) s-obj good t))
+         (_ (check-pair-verdict (cat "bv-obj nested good " tag) s-nest (jp/JObj (map "w" good)) t))
+         (_ (check-pair-verdict (cat "bv-arr-obj3 good " tag) s-arr3 (jp/JArr (vec good)) t))
+         (_ (check-pair-verdict (cat "bv-arr-obj good " tag) s-arr1 (jp/JArr (vec good)) t))
+         (_ (check-pair-verdict (cat "bv-disc good " tag) s-disc good t))
+         (_ (check-pair-verdict (cat "bv-obj closed " tag) s-closed good nil))
+         (bad (parse-huge-obj n nil))
+         (_ (check-pair-verdict (cat "bv-obj bad " tag) s-obj bad nil))
+         (_ (check-pair-verdict (cat "bv-obj nested bad " tag) s-nest (jp/JObj (map "w" bad)) nil))
+         (_ (check-pair-verdict (cat "bv-arr-obj3 bad " tag) s-arr3 (jp/JArr (vec bad)) nil))
+         (_ (check-pair-verdict (cat "bv-arr-obj bad " tag) s-arr1 (jp/JArr (vec bad)) nil)))
+    (check-pair-verdict (cat "bv-disc bad " tag) s-disc bad nil)))
+
+;; Exercises the 65,535 and 65,536 object-member slow-path handoffs in bv-obj, bv-arr-obj3, bv-arr-obj and tag-14 bv-compound.
+(def- check-huge-handoffs () -> i64
+  (let* ((mk (lambda ((sch str)) -> (pair js/JsSchema js/JsSchema) (cons (compile-at sch 1500) (compile-at sch 39))))
+         (s-obj (mk "{'type':'object','required':['a'],'properties':{'a':{'const':'ok'}}}"))
+         (s-nest (mk "{'type':'object','required':['w'],'properties':{'w':{'type':'object','required':['a'],'properties':{'a':{'const':'ok'}}}}}"))
+         (s-arr3 (mk "{'type':'array','maxItems':2,'items':{'type':'object','required':['a','b','c'],'properties':{'a':{'const':'ok'},'b':{'type':'integer'},'c':{'type':'integer'}}}}"))
+         (s-arr1 (mk "{'type':'array','maxItems':2,'items':{'type':'object','required':['a'],'properties':{'a':{'const':'ok'}}}}"))
+         (s-disc (mk "{'oneOf':[{'type':'object','required':['t','a'],'properties':{'t':{'const':'x'},'a':{'const':'ok'}}},{'type':'object','required':['t','n'],'properties':{'t':{'const':'y'},'n':{'const':'ok'}}}]}"))
+         (s-closed (mk "{'type':'object','additionalProperties':false,'properties':{'z':true}}"))
+         (_ (check-huge-at 65535 s-obj s-nest s-arr3 s-arr1 s-disc s-closed)))
+    (check-huge-at 65536 s-obj s-nest s-arr3 s-arr1 s-disc s-closed)))
+
+;; Entrypoint executing all Wave-8F differential, SWAR, calendar, O(1)-stack, plan-slot, and golden-digest assertions.
 (def main () -> str
   (let* ((_ (check-uuid-pairs 0 0))
          (_ (check-all-leap-years 0))
@@ -323,6 +526,12 @@
          (_ (check-dfas (list "^[ab]$" "^[ab]c$" "^a[a-c][c-z]$" "^aa[b-z]c$" "^[ab]a[x-z]{2}c$" "^aa[y-z]{2}c{2}$" "^a[a-z]{5}c$" "^[ab]{8}$"
                               "^a+$" "^aa[ac]+$" "^[ac]{2}[ac-z]$" "^[acz]{9}$" "^a+z[ac]+z[ac]{1,3}$") nil
                         (vec "" "a" "b" "z" "zz" "yy" "xz" "bc" "azc" "zcz" "zaccz" "zy" "zccy" "A")))
+         (_ (check-slot-matrix))
+         (_ (check-format "date" (vec "'2024-02-29'" "'2000-02-29'") (vec "'2023-02-29'" "'1900-02-29'" "'2024-2-29'" "''" "0")))
+         (_ (check-format "ipv4" (vec "'10.0.0.255'") (vec "'10.0.0.256'" "'01.0.0.1'" "'1.2.3'")))
+         (_ (check-format "email" (vec "'a.b@x.io'") (vec "'a..b@x.io'" "'@x.io'" "'a@'")))
+         (_ (check-recursion))
+         (_ (check-huge-handoffs))
          (dg (compute-golden-digest))
          (_ (assert-eq (equal dg "b9efcac920bd4557b90cbb00126e89e320a69d4cbb5229202b76087b0ae69f43")
                        (cat "golden digest mismatch: got " dg))))
