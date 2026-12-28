@@ -102,8 +102,90 @@
            ((res/Ok cm) (and (fx= (ie/dwicerestcommit-new-snap-id cm) 20) (fx= (ie/dwicerestcommit-expected-snap-id cm) 0)))
            ((res/Err _) nil)))))
 
+
+;; ---------------------------------------------------------------------------
+;; Wave 8 Iceberg performance edges
+;; ---------------------------------------------------------------------------
+
+;; True when every table row held.
+(def w8-all ((xs (list bool))) -> bool (or (null xs) (and (car xs) (w8-all (cdr xs)))))
+
+;; The manifest path of a commit whose manifest-list string body is mf, or its exact error.
+(def w8-manifest ((mf str)) -> str
+  (match (ie/dw-iceberg-rest-parse-commit-req
+           (cat "{\"expected-snapshot-id\": 1, \"snapshot-id\": 2, \"manifest-list\": \"" mf "\"}"))
+    ((res/Ok cm) (ie/dwicerestcommit-manifest-path cm))
+    ((res/Err e) (s/dw-err-msg e))))
+
+;; Exact config JSON for prefix, so an escape can't lose the plain text around it.
+(def w8-config-is ((prefix str) (escaped str)) -> bool
+  (equal (ie/dw-iceberg-rest-encode-config prefix)
+         (cat "{\"defaults\":{\"prefix\":\"before" escaped "after\"},\"overrides\":{}}")))
+
+;; Integer Murmur3 words, JSON spans around every escape, positional deletes without any
+;; equality delete, an equality delete with no positional delete, and a file that partition
+;; evolution left without the pruned field.
+;; A decoded quote, backslash or newline makes the manifest path invalid, which also
+;; proves the parser didn't simply drop the escape and leave a clean path behind.
+(def dw-w8-iceberg-edges () -> i64
+  (let* ((bad-path "invalid-arg: iceberg rest: invalid manifest-list path")
+         (rows (list (s/dw-pvec-from-list (list (s/DwValI64 10)))
+                     (s/dw-pvec-from-list (list (s/DwValI64 20)))
+                     (s/dw-pvec-from-list (list (s/DwValI64 30)))
+                     (s/dw-pvec-from-list (list (s/DwValI64 40)))))
+         (pdels (s/dw-pvec-from-list
+                  (list (ie/make-dwiceposdelete "data/p0.parquet" 0 5)
+                        (ie/make-dwiceposdelete "data/p0.parquet" 2 6)
+                        (ie/make-dwiceposdelete "data/other.parquet" 1 9)
+                        (ie/make-dwiceposdelete "data/p0.parquet" 3 4))))
+         (surv (ie/dw-iceberg-apply-deletes "data/p0.parquet" 5 rows pdels (pvec-empty)))
+         (all-rows (ie/dw-iceberg-apply-deletes "data/p0.parquet" 7 rows pdels (pvec-empty)))
+         (eq-only (ie/dw-iceberg-apply-deletes "data/p0.parquet" 5 rows (pvec-empty)
+                  (s/dw-pvec-from-list (list (ie/dw-iceberg-make-eq-del-1 0 (s/DwValI64 30) 6)))))
+         (files (s/dw-pvec-from-list
+                  (list (ie/make-dwicepartfile "data/missing.parquet" (put (make-map) "reg" "north"))
+                        (ie/make-dwicepartfile "data/y54.parquet" (put (make-map) "yr" "54"))
+                        (ie/make-dwicepartfile "data/y55.parquet" (put (make-map) "yr" "55")))))
+         (kept (ie/dw-iceberg-prune-files files "yr" (ie/IcePartYear) (s/DwValI64 19723)))
+         (checks (list
+                   (fx= (ie/dw-iceberg-murmur3-32-i64 4294967296) 987256456)
+                   (fx= (ie/dw-iceberg-murmur3-32-i64 -1) 1651860712)
+                   (fx= (ie/dw-iceberg-murmur3-32-i64 34) 2017239379)
+                   (w8-config-is "before\"after" "\\\"")
+                   (w8-config-is "before\\after" "\\\\")
+                   (w8-config-is "before/after" "/")
+                   (w8-config-is "before\nafter" "\\n")
+                   (w8-config-is (cat "before" (bytes-byte 31) "after") "\\u001f")
+                   (equal (w8-manifest "meta\\/data/a.json") "meta/data/a.json")
+                   (equal (w8-manifest "meta\\\"data/a.json") bad-path)
+                   (equal (w8-manifest "meta\\\\data/a.json") bad-path)
+                   (equal (w8-manifest "meta\\ndata/a.json") bad-path)
+                   (equal (w8-manifest "meta\\u001fdata/a.json")
+                          "unsupported: iceberg rest: unsupported JSON escape sequence")
+                   (equal (w8-manifest (cat "meta" (bytes-byte 31) "data/a.json"))
+                          "corrupt: iceberg rest: commit request must be one JSON object with unescaped keys")
+                   (and (fx= (len surv) 2)
+                        (s/dw-val-eq (pvec-ref (car surv) 0) (s/DwValI64 20))
+                        (s/dw-val-eq (pvec-ref (car (cdr surv)) 0) (s/DwValI64 40)))
+                   (and (fx= (len all-rows) 4)
+                        (s/dw-val-eq (pvec-ref (nth 0 all-rows) 0) (s/DwValI64 10))
+                        (s/dw-val-eq (pvec-ref (nth 1 all-rows) 0) (s/DwValI64 20))
+                        (s/dw-val-eq (pvec-ref (nth 2 all-rows) 0) (s/DwValI64 30))
+                        (s/dw-val-eq (pvec-ref (nth 3 all-rows) 0) (s/DwValI64 40)))
+                   (and (fx= (len eq-only) 3)
+                        (s/dw-val-eq (pvec-ref (nth 0 eq-only) 0) (s/DwValI64 10))
+                        (s/dw-val-eq (pvec-ref (nth 1 eq-only) 0) (s/DwValI64 20))
+                        (s/dw-val-eq (pvec-ref (nth 2 eq-only) 0) (s/DwValI64 40)))
+                   (match kept
+                     ((res/Ok ks)
+                      (and (fx= (pvec-len ks) 2)
+                           (equal (ie/dwicepartfile-path (pvec-ref ks 0)) "data/missing.parquet")
+                           (equal (ie/dwicepartfile-path (pvec-ref ks 1)) "data/y54.parquet")))
+                     ((res/Err _) nil)))))
+    (if (w8-all checks) 1 0)))
+
 ;; Runs every group.
 (def main () -> str
-  (if (and (civil) (truncate-edges) (rest-shape))
+  (if (and (civil) (truncate-edges) (rest-shape) (fx= (dw-w8-iceberg-edges) 1))
     "DW_W6D_R56_OK ALL_TESTS_PASSED"
     "FAIL dw w6d r56"))

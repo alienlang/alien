@@ -52,13 +52,15 @@
         (fx= b 45) (fx= b 46) (fx= b 47) (fx= b 95)))
 
   ;; Check all bytes of key[i..n) are valid S3 key chars and contain no ".." or "//" traversal.
-  (def- s3-key-scan ((k str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (s3-key-byte-p (byte k i))) nil)
-      ((and (fx< (fx+ i 1) n) (fx= (byte k i) 46) (fx= (byte k (fx+ i 1)) 46)) nil)
-      ((and (fx< (fx+ i 1) n) (fx= (byte k i) 47) (fx= (byte k (fx+ i 1)) 47)) nil)
-      (t (s3-key-scan k (fx+ i 1) n))))
+  ;; Carrying the previous byte keeps the scan to one load per byte.
+  (def- s3-key-scan ((k str) (i i64) (n i64) (prev i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte k i)))
+        (and (s3-key-byte-p b)
+             (not (and (fx= b 46) (fx= prev 46)))
+             (not (and (fx= b 47) (fx= prev 47)))
+             (s3-key-scan k (fx+ i 1) n b)))))
 
   ;; True iff byte b is a safe visible host byte for HTTP Host header (ASCII 33..126, no '/', '?', '#', '@', '\').
   (def- s3-host-byte-p ((b i64)) -> bool
@@ -87,18 +89,16 @@
   ;; Fail-closed S3 bucket/key validator (rejects empty, leading '/', '..', '//', > 512 B, or control chars!).
   (def dw-s3-valid-key-p ((k str)) -> bool
     (let ((n (len k)))
-      (and (fx>= n 1) (fx<= n 512) (not (fx= (byte k 0) 47)) (s3-key-scan k 0 n))))
+      (and (fx>= n 1) (fx<= n 512) (not (fx= (byte k 0) 47)) (s3-key-scan k 0 n -1))))
 
-  ;; Convert raw 32-byte digest into lowercase 64-char hex string.
-  (def- bytes->hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
+  ;; Convert raw digest bytes into a lowercase hex string, two digits per buffer append.
+  (def- bytes->hex-loop ((bs str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let* ((b (byte bs i))
-             (hi (fxshr b 4))
-             (lo (fxand b 15))
-             (hc (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
-             (lc (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo))))
-        (bytes->hex-loop bs (fx+ i 1) n (cons (cat (bytes-byte hc) (bytes-byte lc)) acc)))))
+      (strbuf-to-str sb)
+      (let ((b (byte bs i)))
+        (bytes->hex-loop bs (fx+ i 1) n
+                         (strbuf-push-u16! sb (fxor (_cu/hex-nib (fxshr b 4))
+                                                    (fxshl (_cu/hex-nib (fxand b 15)) 8)))))))
 
   ;; Pure-Alien AWS Signature Version 4 Authorization header builder (`AWS4-HMAC-SHA256`)!
   ;; Computes canonical request, SHA-256 payload hash, 4-step HMAC-SHA256 signing key, and hex signature.
@@ -116,7 +116,7 @@
            (k-region (hmac-sha256 k-date region))
            (k-service (hmac-sha256 k-region "s3"))
            (k-signing (hmac-sha256 k-service "aws4_request"))
-           (sig (bytes->hex-loop (hmac-sha256 k-signing str-to-sign) 0 32 nil)))
+           (sig (bytes->hex-loop (hmac-sha256 k-signing str-to-sign) 0 32 (strbuf-new 64))))
       (cat "AWS4-HMAC-SHA256 Credential=" (dws3config-access-key cfg) "/" scope
            ", SignedHeaders=" signed-hdrs ", Signature=" sig)))
 
@@ -270,7 +270,7 @@
 
   ;; Index of the first `:` in s[i..e), or -1.
   (def- colon-in ((s str) (i i64) (e i64)) -> i64
-    (cond ((fx>= i e) -1) ((fx= (byte s i) 58) i) (t (colon-in s (fx+ i 1) e))))
+    (bytes-find-byte-in s i e 58))
 
   ;; True when s[ls..le) is an RFC 9112 field line: a non-empty token immediately followed by `:` and a value of field
   ;; bytes. A space before the colon, an obs-fold or other colonless line, and NUL / CR / LF anywhere fail.
@@ -296,13 +296,24 @@
   (def- trim-ows ((s str) (b i64) (e i64)) -> i64
     (if (and (fx> e b) (_cu/ws-byte-p (byte s (fx- e 1)))) (trim-ows s b (fx- e 1)) e))
 
+  ;; True when hdrs[pos..pos+n) equals lowercase want[0..n) with ASCII letters folded down.
+  ;; Names compare in place, so finding a header no longer slices and downcases every name
+  ;; that happens to share its length.
+  (def- hdr-name-eq-lp ((hdrs str) (pos i64) (want str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte hdrs (fx+ pos i))))
+        (and (fx= (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b) (byte want i))
+             (hdr-name-eq-lp hdrs pos want (fx+ i 1) n)))))
+
   ;; Start of the first header line in hdrs[pos..end) whose case-insensitive field name is want-k, or -1.
   (def- hdr-line ((hdrs str) (pos i64) (end i64) (want-k str)) -> i64
     (if (fx>= pos end)
       -1
       (let* ((le (line-end hdrs pos end))
-             (col (colon-in hdrs pos le)))
-        (if (and (fx= (fx- col pos) (len want-k)) (equal (string-downcase (sub hdrs pos col)) want-k))
+             (col (colon-in hdrs pos le))
+             (kl (len want-k)))
+        (if (and (fx= (fx- col pos) kl) (hdr-name-eq-lp hdrs pos want-k 0 kl))
           pos
           (hdr-line hdrs (fx+ le 2) end want-k)))))
 
@@ -517,21 +528,26 @@
   ;; Length-checked constant-time equality for SigV4 signatures.
   (def- ct-eq ((a str) (b str)) -> bool (and (fx= (len a) (len b)) (ct-eq-loop a b 0 (len a) 0)))
 
-  ;; Read HTTP headers up to 16 KiB under deadline.
-  (def- mock-read-hdrs ((fd i64) (got i64) (dl i64) (acc (list str))) -> (res/Result (pair str i64) s/DwErr) !io
-    (let* ((buf (bytes-concat (reverse acc)))
-           (hend (string-find buf "\r\n\r\n" 0)))
-      (cond
-        ((fx>= hend 0) (res/Ok (cons buf hend)))
-        ((fx>= got 16384) (res/Err (s/DwErrValueTooLarge "S3 mock header > 16 KiB")))
-        (t
-         (let ((tms (rem-ms dl)))
-           (if (fx<= tms 0)
-             (res/Err (s/DwErrIo "S3 mock header timeout"))
-             (let ((ch (net/acr-tcp-read-opt fd 4096 tms)))
-               (if (or (null ch) (fx= (len ch) 0))
-                 (res/Err (s/DwErrIo "S3 mock EOF"))
-                 (mock-read-hdrs fd (fx+ got (len ch)) dl (cons ch acc))))))))))
+  ;; Read HTTP headers up to 16 KiB under deadline. Only the new chunk plus the three bytes
+  ;; before it can complete the terminator, so a peer dripping one byte at a time cannot make
+  ;; the mock re-join and re-scan the whole header on every read. The chunks join once, at the end.
+  (def- mock-read-hdrs ((fd i64) (got i64) (dl i64) (acc (list str)) (tail str)) -> (res/Result (pair str i64) s/DwErr) !io
+    (if (fx>= got 16384)
+      (res/Err (s/DwErrValueTooLarge "S3 mock header > 16 KiB"))
+      (let ((tms (rem-ms dl)))
+        (if (fx<= tms 0)
+          (res/Err (s/DwErrIo "S3 mock header timeout"))
+          (let ((ch (net/acr-tcp-read-opt fd 4096 tms)))
+            (if (or (null ch) (fx= (len ch) 0))
+              (res/Err (s/DwErrIo "S3 mock EOF"))
+              (let* ((probe (cat tail ch))
+                     (p (string-find probe "\r\n\r\n" 0))
+                     (got1 (fx+ got (len ch)))
+                     (acc1 (cons ch acc))
+                     (pl (len probe)))
+                (if (fx>= p 0)
+                  (res/Ok (cons (bytes-concat (reverse acc1)) (fx- (fx+ got p) (len tail))))
+                  (mock-read-hdrs fd got1 dl acc1 (sub probe (if (fx> pl 3) (fx- pl 3) 0) pl))))))))))
 
   ;; Format S3 mock HTTP response.
   (def- s3-resp ((code i64) (reason str) (body str)) -> str
@@ -545,7 +561,7 @@
   ;; Handle one SigV4-authenticated S3 mock connection (PUT / GET / GET Range / DELETE).
   (def- handle-s3-mock-conn ((cfd i64) (cfg DwS3Config) (store (map str str))) -> (map str str) !io
     (let ((dl (fx+ (sys-time-ns) 10000000000)))
-      (match (mock-read-hdrs cfd 0 dl nil)
+      (match (mock-read-hdrs cfd 0 dl nil "")
         ((res/Err _) store)
         ((res/Ok pr)
          (let* ((buf (car pr))
