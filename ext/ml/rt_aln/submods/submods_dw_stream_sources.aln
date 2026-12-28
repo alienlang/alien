@@ -1,0 +1,303 @@
+;;; ext/ml/rt_aln/submods/submods_dw_stream_sources.aln -- Built-in ALDW shard sources.
+;;; A memory source borrows immutable bytes without copying and inspects headers in O(1) at its
+;;; cursor. File, descriptor and socket sources carry a DwStreamDriver for non-blocking polls and
+;;; reads, accumulating short reads linearly in !strbuf and stashing partial chunks across EAGAIN
+;;; so an idle socket never blocks cooperative pumping, stopping or teardown.
+
+(module submods_dw_stream_sources
+  (import submods_dw_stream_wire :as w)
+  (import submods_dw_stream_core :as c)
+  (export dw-source-mem-open dw-source-file-open dw-source-fd-open dw-kind-file dw-kind-fd dw-kind-socket
+          dw-kind-memory DwMemSource make-dwmemsource dwmemsource-bytes dwmemsource-with-bytes dwmemsource-at
+          dwmemsource-with-at dwmemsource-end dwmemsource-with-end dwmemsource-closed dwmemsource-with-closed
+          dwmemsource-valid dwmemsource-with-valid dwmemsource-errno dwmemsource-with-errno DwNativeSource
+          make-dwnativesource dwnativesource-driver dwnativesource-with-driver dwnativesource-fd
+          dwnativesource-with-fd dwnativesource-kind dwnativesource-with-kind dwnativesource-pos
+          dwnativesource-with-pos dwnativesource-end dwnativesource-with-end dwnativesource-control
+          dwnativesource-with-control dwnativesource-chunks dwnativesource-with-chunks dwnativesource-have
+          dwnativesource-with-have dwnativesource-total dwnativesource-with-total dwnativesource-phase
+          dwnativesource-with-phase dwnativesource-closed dwnativesource-with-closed dwnativesource-valid
+          dwnativesource-with-valid dwnativesource-errno dwnativesource-with-errno)
+
+  ;; Source kinds, in the C enum's order.
+  (def dw-kind-file () -> i64 0)
+  (def dw-kind-fd () -> i64 1)
+  (def dw-kind-socket () -> i64 2)
+  (def dw-kind-memory () -> i64 3)
+
+  ;; A memory shard, its cursor and its logical end. The bytes stay borrowed without a source copy.
+  (struct DwMemSource (bytes str) (at int) (end int) (closed bool) (valid bool) (errno i64))
+
+  ;; rt_dw_source_mem_open. No buffer with no length is an empty shard; a length past the bytes
+  ;; given is refused here, where C would simply trust the pointer.
+  (def dw-source-mem-open ((buf (? str)) (n int)) -> DwMemSource
+    (let ((s (if (null buf) "" buf)))
+      (if (or (not (w/dw-mem-open-ok? (not (null buf)) n))
+              (and (not (null buf)) (> n (len s))))
+        (make-dwmemsource "" 0 0 nil nil 22)
+        (make-dwmemsource s 0 n nil t 0))))
+
+  ;; One memory frame: O(1) header check at the cursor and a single frame slice, never copying the tail.
+  (def- mem-next ((x DwMemSource) (cap int)) -> (pair c/DwSourceRet DwMemSource)
+    (let* ((buf (dwmemsource-bytes x))
+           (total (dwmemsource-end x))
+           (at (dwmemsource-at x)))
+      (cond
+        ((= at total) (cons (c/make-dwsourceret 2 "") x))
+        ((or (< at 0) (> at total) (> total (len buf)) (< (- total at) 120))
+         (cons (c/make-dwsourceret -3 "") x))
+        (t
+         (let* ((off (w/dw-fx at))
+                (size (w/dw-frame-size-at buf off cap)))
+           (cond
+             ((not (fx= (car size) 0)) (cons (c/make-dwsourceret (car size) "") x))
+             ((> (cdr size) (- total at)) (cons (c/make-dwsourceret -3 "") x))
+             (t (let ((end (fx+ off (w/dw-fx (cdr size)))))
+                  (cons (c/make-dwsourceret 0 (slice buf off end))
+                        (dwmemsource-with-at x end))))))))))
+
+  ;; The memory vtable: read, rewind, close, and borrowed frames that need no scratch.
+  (impl (c/DwSourceOps DwMemSource)
+    (def dw-source-caps ((x DwMemSource)) -> i64 (if (dwmemsource-valid x) 15 0))
+    (def dw-source-nonblock? ((x DwMemSource)) -> bool nil)
+    (def dw-source-next-batch! ((x DwMemSource) (scratch int) (cap int) (stop i64))
+      -> (pair c/DwSourceRet DwMemSource)
+      (if (or (not (dwmemsource-valid x)) (dwmemsource-closed x))
+        (cons (c/make-dwsourceret -1 "") x)
+        (mem-next x cap)))
+    (def dw-source-reset! ((x DwMemSource)) -> (pair i64 DwMemSource)
+      (if (or (not (dwmemsource-valid x)) (dwmemsource-closed x))
+        (cons -1 x)
+        (cons 0 (dwmemsource-with-at x 0))))
+    (def dw-source-close! ((x DwMemSource)) -> DwMemSource (dwmemsource-with-closed x t))
+    (def dw-source-fork-child! ((x DwMemSource)) -> DwMemSource (dwmemsource-with-closed x t)))
+
+  ;; A descriptor source: its driver, descriptor, kind, file cursor, immutable file end and partial-frame state.
+  (struct (DwNativeSource d)
+    (driver d) (fd i64) (kind i64) (pos int) (end int) (control int)
+    (chunks (list str)) (have int) (total int) (phase i64)
+    (closed bool) (valid bool) (errno i64))
+
+  ;; Resets partial-frame accumulation fields on completion, error, rewind or close.
+  (def- (clear-partial d) ((x (DwNativeSource d))) -> (DwNativeSource d)
+    (dwnativesource-with-phase
+      (dwnativesource-with-total
+        (dwnativesource-with-have (dwnativesource-with-chunks x nil) 0)
+        (u64 120))
+      0))
+
+  ;; Takes ownership of a descriptor, or closes it and keeps the errno when the open failed.
+  (def- (native-open d !e :where (c/DwStreamDriver d !e))
+    ((driver d) (err i64) (fd i64) (kind i64) (end int)) -> (DwNativeSource d) !e
+    (if (not (fx= err 0))
+      (make-dwnativesource (if (fx>= fd 0) (cdr (c/dw-fd-close! driver fd)) driver)
+                           -1 kind 0 end 0 nil 0 (u64 120) 0 nil nil err)
+      (let ((r (c/dw-control-alloc! driver (u64 48))))
+        (if (or (not (fx= (c/dwret-rc (car r)) 0)) (= (c/dwret-val (car r)) 0))
+          (make-dwnativesource (if (fx>= fd 0) (cdr (c/dw-fd-close! (cdr r) fd)) (cdr r))
+                               -1 kind 0 end 0 nil 0 (u64 120) 0 nil nil 12)
+          (make-dwnativesource (cdr r) fd kind 0 end (c/dwret-val (car r))
+                               nil 0 (u64 120) 0 nil t 0)))))
+
+  ;; rt_dw_source_file_open: a regular immutable file read positionally, nothing else.
+  (def (dw-source-file-open d !e :where (c/DwStreamDriver d !e)) ((driver d) (path (? str)))
+    -> (DwNativeSource d) !e
+    (if (null path)
+      (native-open driver 22 -1 0 (u64 0))
+      (let ((r (c/dw-file-open! driver (if (null path) "" path))))
+        (if (not (fx= (c/dwret-rc (car r)) 0))
+          (native-open (cdr r) (c/dwret-rc (car r)) -1 0 (u64 0))
+          (let* ((fd (w/dw-fx (c/dwret-val (car r))))
+                 (s (c/dw-file-stat! (cdr r) fd)))
+            (cond
+              ((not (fx= (c/dwret-rc (car s)) 0)) (native-open (cdr s) (c/dwret-rc (car s)) fd 0 (u64 0)))
+              ((or (= (c/dwret-aux (car s)) 0) (< (c/dwret-val (car s)) 0))
+               (native-open (cdr s) 22 fd 0 (u64 0)))
+              (t (native-open (cdr s) 0 fd 0 (c/dwret-val (car s))))))))))
+
+  ;; rt_dw_source_fd_open: the source owns a duplicate and leaves the description's flags alone.
+  ;; Only stream sockets count as sockets; a datagram descriptor is invalid.
+  (def (dw-source-fd-open d !e :where (c/DwStreamDriver d !e)) ((driver d) (fd i64))
+    -> (DwNativeSource d) !e
+    (let ((r (c/dw-fd-dup! driver fd)))
+      (if (not (fx= (c/dwret-rc (car r)) 0))
+        (native-open (cdr r) (c/dwret-rc (car r)) -1 1 (u64 0))
+        (let* ((copy (w/dw-fx (c/dwret-val (car r))))
+               (s (c/dw-socket-type! (cdr r) copy))
+               (sock (and (fx= (c/dwret-rc (car s)) 0) (not (= (c/dwret-aux (car s)) 0)))))
+          (native-open (cdr s) (if (and sock (not (= (c/dwret-val (car s)) 1))) 22 0)
+                       copy (if sock 2 1) (u64 0))))))
+
+  ;; Appends ordered chunk strings into out in one linear pass.
+  (def- push-chunks ((xs (list str)) (out !strbuf)) -> !strbuf
+    (if (null xs) out (push-chunks (cdr xs) (strbuf-push-str! out (car xs)))))
+
+  ;; Materializes stashed chunks plus the active !strbuf in O(total), with zero copy when chunks is empty.
+  (def- finish-bytes ((chunks (list str)) (total i64) (buf !strbuf)) -> str
+    (if (null chunks)
+      (strbuf-to-str buf)
+      (let ((tail (strbuf-to-str buf)))
+        (strbuf-to-str (strbuf-push-str! (push-chunks (reverse chunks)
+                                                       (strbuf-new (if (fx> total 65536) 65536
+                                                                       (if (fx< total 0) 0 total))))
+                                         tail)))))
+
+  ;; Finishes a terminal read status or complete frame, clearing partial state.
+  (def- (read-done d) ((x (DwNativeSource d)) (status i64) (frame str))
+    -> (pair c/DwSourceRet (DwNativeSource d))
+    (cons (c/make-dwsourceret status frame) (clear-partial x)))
+
+  ;; Stashes any newly accumulated bytes onto chunks in O(1) and yields RT_DW_AGAIN (1).
+  (def- (read-yield d) ((x (DwNativeSource d)) (total int) (phase i64) (buf !strbuf))
+    -> (pair c/DwSourceRet (DwNativeSource d))
+    (let* ((n (strbuf-len buf))
+           (chunks1 (if (fx> n 0) (cons (strbuf-to-str buf) (dwnativesource-chunks x)) (dwnativesource-chunks x)))
+           (have1 (+ (dwnativesource-have x) n)))
+      (cons (c/make-dwsourceret 1 "")
+            (dwnativesource-with-phase
+              (dwnativesource-with-total
+                (dwnativesource-with-have (dwnativesource-with-chunks x chunks1) have1)
+                total)
+              phase))))
+
+  ;; Advances after bytes land: keeps reading, parses the 120-byte header into a pre-sized body
+  ;; !strbuf, or publishes the finished frame.
+  (def- (read-advance d !e :where (c/DwStreamDriver d !e))
+    ((x (DwNativeSource d)) (cap int) (stop i64) (total int) (phase i64) (eintr i64) (buf !strbuf))
+    -> (pair c/DwSourceRet (DwNativeSource d)) !e
+    (let ((done (+ (dwnativesource-have x) (strbuf-len buf))))
+      (cond
+        ((< done total) (read-poll x cap stop total phase eintr buf))
+        ((not (fx= phase 0))
+         (read-done x 0 (finish-bytes (dwnativesource-chunks x) (w/dw-fx total) buf)))
+        (t
+         (let* ((hdr (finish-bytes (dwnativesource-chunks x) 120 buf))
+                (size (w/dw-frame-size hdr cap)))
+           (cond
+             ((not (fx= (car size) 0)) (read-done x (car size) ""))
+             ((= (cdr size) 120) (read-done x 0 hdr))
+             (t (let ((x1 (dwnativesource-with-have (dwnativesource-with-chunks x nil) 0))
+                      ((body !strbuf) (strbuf-push-str! (strbuf-new (if (fx> (w/dw-fx (cdr size)) 65536)
+                                                                             65536
+                                                                             (if (fx< (w/dw-fx (cdr size)) 0)
+                                                                               0
+                                                                               (w/dw-fx (cdr size))))) hdr)))
+                  (read-poll x1 cap stop (cdr size) 1 eintr body)))))))))
+
+  ;; One descriptor read of the chosen size, by kind.
+  (def- (read-call d !e :where (c/DwStreamDriver d !e)) ((x (DwNativeSource d)) (want int))
+    -> (pair c/DwRet d) !e
+    (cond
+      ((fx= (dwnativesource-kind x) 0)
+       (c/dw-pread! (dwnativesource-driver x) (dwnativesource-fd x) (dwnativesource-pos x) want))
+      ((fx= (dwnativesource-kind x) 2) (c/dw-recv! (dwnativesource-driver x) (dwnativesource-fd x) want))
+      (t (c/dw-read! (dwnativesource-driver x) (dwnativesource-fd x) want))))
+
+  ;; Handles a read result: EAGAIN yields immediately, EINTR re-polls cancellation with a bounded
+  ;; retry budget, and short chunks append linearly into buf via strbuf-push-slice!.
+  (def- (read-got d !e :where (c/DwStreamDriver d !e))
+    ((x (DwNativeSource d)) (cap int) (stop i64) (total int) (phase i64) (eintr i64)
+     (want int) (r c/DwRet) (buf !strbuf))
+    -> (pair c/DwSourceRet (DwNativeSource d)) !e
+    (let ((n (c/dwret-rc r))
+          (done (+ (dwnativesource-have x) (strbuf-len buf))))
+      (cond
+        ((fx< n 0)
+         (cond
+           ((fx= (c/dwret-err r) 2) (read-yield x total phase buf))
+           ((fx= (c/dwret-err r) 1)
+            (if (fx> eintr 0)
+              (read-poll x cap stop total phase (fx- eintr 1) buf)
+              (read-yield x total phase buf)))
+           (t (read-done x -2 ""))))
+        ((fx= n 0)
+         (read-done x (if (and (not (fx= (dwnativesource-kind x) 0)) (= done 0)) 2 -3) ""))
+        ((or (> n want) (fx< (len (c/dwret-bytes r)) n)) (read-done x -2 ""))
+        ((> (+ done n) 268435456) (read-done x -4 ""))
+        (t
+         (let ((x1 (if (fx= (dwnativesource-kind x) 0)
+                     (dwnativesource-with-pos x (+ (dwnativesource-pos x) n))
+                     x)))
+           (read-advance x1 cap stop total phase eintr
+                         (strbuf-push-slice! buf (c/dwret-bytes r) 0 (w/dw-fx n))))))))
+
+  ;; Non-blocking poll (timeout 0) of cancellation and the source descriptor. Cancellation wins;
+  ;; an idle socket or pipe yields RT_DW_AGAIN instead of spinning or blocking.
+  (def- (read-poll d !e :where (c/DwStreamDriver d !e))
+    ((x (DwNativeSource d)) (cap int) (stop i64) (total int) (phase i64) (eintr i64) (buf !strbuf))
+    -> (pair c/DwSourceRet (DwNativeSource d)) !e
+    (let* ((file (fx= (dwnativesource-kind x) 0))
+           (r (c/dw-poll! (dwnativesource-driver x) stop (dwnativesource-fd x) (if file 1 2) 0))
+           (x1 (dwnativesource-with-driver x (cdr r)))
+           (got (car r)))
+      (cond
+        ((fx< (c/dwret-rc got) 0)
+         (cond
+           ((fx= (c/dwret-err got) 2) (read-yield x1 total phase buf))
+           ((fx= (c/dwret-err got) 1)
+            (if (fx> eintr 0)
+              (read-poll x1 cap stop total phase (fx- eintr 1) buf)
+              (read-yield x1 total phase buf)))
+           (t (read-done x1 -2 ""))))
+        ((not (= (c/dwret-val got) 0)) (read-done x1 -9 ""))
+        ((not (= (u64-and (c/dwret-aux got) 32) 0)) (read-done x1 -2 ""))
+        ((and (not file) (= (c/dwret-aux got) 0)) (read-yield x1 total phase buf))
+        (t
+         (let* ((done (+ (dwnativesource-have x1) (strbuf-len buf)))
+                (want (w/dw-read-want (dwnativesource-kind x1) total done
+                                      (dwnativesource-pos x1) (dwnativesource-end x1))))
+           (if (not (fx= (car want) 0))
+             (read-done x1 (car want) "")
+             (let ((q (read-call x1 (cdr want))))
+               (read-got (dwnativesource-with-driver x1 (cdr q)) cap stop total phase eintr
+                         (cdr want) (car q) buf))))))))
+
+  ;; The descriptor vtable. Files rewind; descriptors and sockets don't offer it, so a repeated
+  ;; stream over one fails creation instead of discovering the gap at EOF.
+  (impl (d !e :where (c/DwStreamDriver d !e)) (c/DwSourceOps (DwNativeSource d) !e)
+    (def dw-source-caps ((x (DwNativeSource d))) -> i64
+      (cond
+        ((not (dwnativesource-valid x)) 0)
+        ((fx= (dwnativesource-kind x) 0) 15)
+        (t 13)))
+    (def dw-source-nonblock? ((x (DwNativeSource d))) -> bool t)
+    (def dw-source-next-batch! ((x (DwNativeSource d)) (scratch int) (cap int) (stop i64))
+      -> (pair c/DwSourceRet (DwNativeSource d)) !e
+      (cond
+        ((or (not (dwnativesource-valid x)) (dwnativesource-closed x)) (read-done x -1 ""))
+        ((< cap 120) (read-done x -4 ""))
+        (t
+         (let* ((phase (dwnativesource-phase x))
+                (total (if (fx= phase 0) (u64 120) (dwnativesource-total x)))
+                (rem (w/dw-fx (- total (dwnativesource-have x)))))
+           (if (and (fx= phase 1) (> total cap))
+             (read-done x -4 "")
+             (read-poll x cap stop total phase 16 (strbuf-new (if (fx> rem 4096) 4096 (if (fx> rem 0) rem 120)))))))))
+    (def dw-source-reset! ((x (DwNativeSource d))) -> (pair i64 (DwNativeSource d)) !e
+      (if (or (not (dwnativesource-valid x)) (dwnativesource-closed x))
+        (cons -1 x)
+        (cons 0 (clear-partial (dwnativesource-with-pos x 0)))))
+    (def dw-source-close! ((x (DwNativeSource d))) -> (DwNativeSource d) !e
+      (let* ((x1 (if (fx>= (dwnativesource-fd x) 0)
+                   (dwnativesource-with-fd
+                     (dwnativesource-with-driver x (cdr (c/dw-fd-close! (dwnativesource-driver x)
+                                                                        (dwnativesource-fd x))))
+                     -1)
+                   x))
+             (x2 (if (= (dwnativesource-control x1) 0)
+                   x1
+                   (dwnativesource-with-control
+                     (dwnativesource-with-driver x1 (cdr (c/dw-control-free! (dwnativesource-driver x1)
+                                                                             (dwnativesource-control x1))))
+                     0))))
+        (dwnativesource-with-closed (clear-partial x2) t)))
+    (def dw-source-fork-child! ((x (DwNativeSource d))) -> (DwNativeSource d) !e
+      (dwnativesource-with-closed
+        (clear-partial
+          (if (fx>= (dwnativesource-fd x) 0)
+            (dwnativesource-with-fd
+              (dwnativesource-with-driver x (cdr (c/dw-fd-close! (dwnativesource-driver x)
+                                                                 (dwnativesource-fd x))))
+              -1)
+            x))
+        t))))

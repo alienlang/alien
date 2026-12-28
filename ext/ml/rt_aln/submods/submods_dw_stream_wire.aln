@@ -1,0 +1,993 @@
+;;; ext/ml/rt_aln/submods/submods_dw_stream_wire.aln -- ALDW v1 wire, layout and transform core.
+;;; This module carries every pure decision of the native DW stream: scalar references, config
+;;; validation, ring layouts, frame decoding, the CPU batch transform and the CUDA submit plan.
+;;; It matches ext/ml/rt_dw_stream.h and the dw_fs_* leaves that ext/ml/rt_dw_stream.c drives,
+;;; including which status wins when several guards fail at once. The leaves are freestanding
+;;; C-ABI objects, so hosted code can't import them; the arithmetic below repeats theirs exactly
+;;; over native structs and byte strings instead of raw pointers. Effects live in
+;;; submods_dw_stream, behind its source and driver traits. Frames and columns above
+;;; 2^28 bytes are refused here.
+
+(module submods_dw_stream_wire
+  (export rt-dw-ok rt-dw-again rt-dw-eof rt-dw-invalid rt-dw-io rt-dw-format rt-dw-limit rt-dw-nomem
+          rt-dw-cuda-error rt-dw-unavailable rt-dw-busy rt-dw-stopped rt-dw-magic rt-dw-version
+          rt-dw-header-bytes rt-dw-host-slots rt-dw-slab-slots rt-dw-columns rt-dw-args rt-dw-align rt-dw-auto
+          rt-dw-cpu rt-dw-cuda rt-dw-raw rt-dw-rle rt-dw-bitpack rt-dw-offset-i32 dw-codec-tag dw-dtype-f32
+          dw-dtype-i32 dw-dtype-i64 dw-dtype-bf16 dw-host-slot dw-slab-slot dw-norm-cb-rc dw-dense-ref-bits
+          dw-hash-ref dw-uhm-ref dw-f32-finite? dw-u64? dw-u32? DwCfg make-dwcfg dwcfg-batch-size
+          dwcfg-d-dense dwcfg-n-tables dwcfg-n-uhm-seqs dwcfg-uhm-max-len dwcfg-n-task-labels dwcfg-backend
+          dwcfg-repeat dwcfg-sparse-offset-dtype dwcfg-max-sparse-ids dwcfg-max-uhm-ids dwcfg-max-frame-bytes
+          dwcfg-table-rows dwcfg-hash-seed dwcfg-mean dwcfg-inv-std dwcfg-with-backend DwPlan dwplan-input-at
+          dwplan-output-at dwplan-stage-at dwplan-input-bytes dwplan-output-bytes dwplan-stage-bytes
+          dwplan-dense dwplan-sparse-rows dwplan-uhm-rows dwplan-uhm-cells dwplan-labels dwplan-offset-width
+          dw-plan DwAllocSizes dwallocsizes-options dwallocsizes-indices dwallocsizes-host-ring
+          dwallocsizes-slab-ring dwallocsizes-stage dw-alloc-sizes dw-options-bytes dw-pack-options DwDecoded
+          dwdecoded-sparse-ids dwdecoded-uhm-ids dwdecoded-columns dw-frame-size dw-frame-size-at dw-decode-frame
+          dw-decode-column dw-cpu-transform dw-cpu-ok? DwPtrArg make-dwptrarg dwptrarg-ptr dwptrarg-numel dwptrarg-dtype
+          dwptrarg-flags DwSlab make-dwslab dwslab-base dwslab-bytes dwslab-sequence dwslab-dense
+          dwslab-sparse-offsets dwslab-sparse-ids dwslab-uhm-ids dwslab-labels dwslab-weights dwslab-offsets
+          dwslab-args dwslab-backend dw-bind-view DwSubmit dwsubmit-copy-dst dwsubmit-copy-src
+          dwsubmit-copy-bytes dwsubmit-dense-args dwsubmit-hash-args dwsubmit-uhm-args dwsubmit-blocks
+          dwsubmit-offset-i64 dw-cuda-blocks dw-cuda-submit-plan dw-read-want dw-mem-open-ok? dw-cuda-caps-ok?
+          dw-zeros dw-fx dwcfg-with-batch-size dwcfg-with-d-dense dwcfg-with-n-tables dwcfg-with-n-uhm-seqs
+          dwcfg-with-uhm-max-len dwcfg-with-n-task-labels dwcfg-with-repeat dwcfg-with-sparse-offset-dtype
+          dwcfg-with-max-sparse-ids dwcfg-with-max-uhm-ids dwcfg-with-max-frame-bytes dwcfg-with-table-rows
+          dwcfg-with-hash-seed dwcfg-with-mean dwcfg-with-inv-std make-dwplan dwplan-with-input-at
+          dwplan-with-output-at dwplan-with-stage-at dwplan-with-input-bytes dwplan-with-output-bytes
+          dwplan-with-stage-bytes dwplan-with-dense dwplan-with-sparse-rows dwplan-with-uhm-rows
+          dwplan-with-uhm-cells dwplan-with-labels dwplan-with-offset-width make-dwallocsizes
+          dwallocsizes-with-options dwallocsizes-with-indices dwallocsizes-with-host-ring
+          dwallocsizes-with-slab-ring dwallocsizes-with-stage make-dwdecoded dwdecoded-with-sparse-ids
+          dwdecoded-with-uhm-ids dwdecoded-with-columns dwptrarg-with-ptr dwptrarg-with-numel
+          dwptrarg-with-dtype dwptrarg-with-flags dwslab-with-base dwslab-with-bytes dwslab-with-sequence
+          dwslab-with-dense dwslab-with-sparse-offsets dwslab-with-sparse-ids dwslab-with-uhm-ids
+          dwslab-with-labels dwslab-with-weights dwslab-with-offsets dwslab-with-args dwslab-with-backend
+          make-dwsubmit dwsubmit-with-copy-dst dwsubmit-with-copy-src dwsubmit-with-copy-bytes
+          dwsubmit-with-dense-args dwsubmit-with-hash-args dwsubmit-with-uhm-args dwsubmit-with-blocks
+          dwsubmit-with-offset-i64)
+
+  ;; Status codes of rt_dw_stream.h. AGAIN and EOF are positive; every error is negative and
+  ;; STOPPED is the most negative. Callers compare exactly, because 0 is truthy in Alien.
+  (def rt-dw-ok () -> i64 0)
+  (def rt-dw-again () -> i64 1)
+  (def rt-dw-eof () -> i64 2)
+  (def rt-dw-invalid () -> i64 -1)
+  (def rt-dw-io () -> i64 -2)
+  (def rt-dw-format () -> i64 -3)
+  (def rt-dw-limit () -> i64 -4)
+  (def rt-dw-nomem () -> i64 -5)
+  (def rt-dw-cuda-error () -> i64 -6)
+  (def rt-dw-unavailable () -> i64 -7)
+  (def rt-dw-busy () -> i64 -8)
+  (def rt-dw-stopped () -> i64 -9)
+
+  ;; Wire and ring constants: ALDW magic, version, header size, three host slots, two slabs.
+  (def rt-dw-magic () -> i64 1464093761)
+  (def rt-dw-version () -> i64 1)
+  (def rt-dw-header-bytes () -> i64 120)
+  (def rt-dw-host-slots () -> i64 3)
+  (def rt-dw-slab-slots () -> i64 2)
+  (def rt-dw-columns () -> i64 7)
+  (def rt-dw-args () -> i64 6)
+  (def rt-dw-align () -> int 256)
+  (def rt-dw-offset-i32 () -> i64 16777216)
+
+  ;; Backend selectors, column codecs and the contract dtypes a slab can carry.
+  (def rt-dw-auto () -> i64 0)
+  (def rt-dw-cpu () -> i64 1)
+  (def rt-dw-cuda () -> i64 2)
+  (def rt-dw-raw () -> i64 0)
+  (def rt-dw-rle () -> i64 1)
+  (def rt-dw-bitpack () -> i64 4)
+  (def dw-dtype-f32 () -> i64 0)
+  (def dw-dtype-i32 () -> i64 2)
+  (def dw-dtype-i64 () -> i64 4)
+  (def dw-dtype-bf16 () -> i64 8)
+
+  ;; The codec tag of one column, three flag bits per column in wire order.
+  (def dw-codec-tag ((flags i64) (col i64)) -> i64 (fxand (fxshr flags (fx* col 3)) 7))
+
+  ;; Ring slots are sequence remainders, so a wrapped sequence still names the right slot.
+  (def dw-host-slot ((seq int)) -> i64 (dw-fx (u64-rem seq 3)))
+  (def dw-slab-slot ((seq int)) -> i64 (dw-fx (u64-and seq 1)))
+
+  ;; Positive callback results aren't errors a caller can act on, except EOF from a read.
+  (def dw-norm-cb-rc ((rc i64) (rewind bool)) -> i64
+    (cond
+      (rewind (if (fx> rc 0) -2 rc))
+      ((and (fx> rc 0) (not (fx= rc 2))) -2)
+      (t rc)))
+
+  ;; Exact range checks for values that cross the C ABI as u32 or u64.
+  (def dw-u32? ((v int)) -> bool (and (>= v 0) (<= v 4294967295)))
+  (def dw-u64? ((v int)) -> bool (and (>= v 0) (<= v 18446744073709551615)))
+
+  ;; Narrows a value a guard has already bounded well inside the fixnum range.
+  (def dw-fx ((v int)) -> i64 (let ((x (u64->i64 v))) (if (fixnump x) x 0)))
+
+  ;; Combines unsigned 32-bit halves, and reinterprets a pair as f64 bits.
+  (def- hi-lo ((hi i64) (lo i64)) -> int (u64-or (u64-shl hi 32) lo))
+  (def- f64-hi-lo ((hi i64) (lo i64)) -> f64 (bits->f64 (hi-lo hi lo)))
+
+  ;; Limits the plan enforces: ptrdiff, 64 GiB per tensor, and that byte cap in words.
+  (def- ptrdiff-max () -> int (hi-lo 2147483647 4294967295))
+  (def- tensor-bytes-max () -> int (u64-shl 64 30))
+  (def- tensor-words-max () -> int (u64-shl 8 30))
+
+  ;; True when a binary32 pattern is finite, which the dense options must be.
+  (def dw-f32-finite? ((bits int)) -> bool
+    (not (fx= (fxand (dw-fx (u64-and bits 4294967295)) 2139095040) 2139095040)))
+
+  ;; An absent integer array reads as an empty one once its presence guard has passed.
+  (def- or-nil ((xs (? (list int)))) -> (list int) (if (null xs) nil xs))
+
+  ;;; ---- Scalar references ----
+
+  ;; Boldo-Melquiond round-to-odd for an exact TwoSum pair.
+  (def- rto-sum ((hi f64) (lo f64)) -> f64
+    (if (f64= lo 0.0)
+      hi
+      (let ((rb (f64->bits hi)))
+        (if (u64= (u64-and rb 1) 1)
+          hi
+          (let ((same (u64= (u64-shr (u64-xor rb (f64->bits lo)) 63) 0)))
+            (bits->f64 (if same (u64+ rb 1) (u64- rb 1))))))))
+
+  ;; Correctly rounded fma for the bounded normal operands the log series produces.
+  (def- soft-fma ((a f64) (b f64) (c f64)) -> f64
+    (let* ((split 134217729.0)
+           (ca (f64* split a))
+           (ahi (f64- ca (f64- ca a)))
+           (alo (f64- a ahi))
+           (cb (f64* split b))
+           (bhi (f64- cb (f64- cb b)))
+           (blo (f64- b bhi))
+           (p (f64* a b))
+           (pe (f64+ (f64+ (f64+ (f64- (f64* ahi bhi) p) (f64* ahi blo)) (f64* alo bhi)) (f64* alo blo)))
+           (s (f64+ p c))
+           (v (f64- s p))
+           (se (f64+ (f64- p (f64- s v)) (f64- c v)))
+           (rhi (f64+ se pe))
+           (rv (f64- rhi se))
+           (rlo (f64+ (f64- se (f64- rhi rv)) (f64- pe rv))))
+      (f64+ s (rto-sum rhi rlo))))
+
+  ;; Ten-term atanh Horner series plus the exponent term, matching the device kernel.
+  (def- log1p-poly ((x f64) (exp i64)) -> f64
+    (let* ((x2 (f64* x x))
+           (s0 (f64-hi-lo 1068167814 3164712744))
+           (s1 (soft-fma s0 x2 (f64-hi-lo 1068375582 505290270)))
+           (s2 (soft-fma s1 x2 (f64-hi-lo 1068568849 286331153)))
+           (s3 (soft-fma s2 x2 (f64-hi-lo 1068740923 330382100)))
+           (s4 (soft-fma s3 x2 (f64-hi-lo 1068975569 1952257862)))
+           (s5 (soft-fma s4 x2 (f64-hi-lo 1069314503 477218588)))
+           (s6 (soft-fma s5 x2 (f64-hi-lo 1069697316 2454267026)))
+           (s7 (soft-fma s6 x2 (f64-hi-lo 1070176665 2576980378)))
+           (s8 (soft-fma s7 x2 (f64-hi-lo 1070945621 1431655765)))
+           (s9 (soft-fma s8 x2 1.0))
+           (ln2 (f64-hi-lo 1072049730 4277811695)))
+      (soft-fma (f64 exp) ln2 (f64* (f64* 2.0 x) s9))))
+
+  ;; log1p over the clamped dense range, with the kernel's range reduction.
+  (def- dw-log1p ((x f64)) -> f64
+    (if (f64< x 0.5)
+      (log1p-poly (f64/ x (f64+ 2.0 x)) 0)
+      (let* ((y (f64+ 1.0 x))
+             (yb (f64->bits y))
+             (e0 (fx- (dw-fx (u64-shr yb 52)) 1023))
+             (m0 (bits->f64 (u64-or (u64-and yb 4503599627370495) (u64-shl 1072693248 32))))
+             (hi (f64> m0 (f64-hi-lo 1073127582 1719614413)))
+             (m (if hi (f64* m0 0.5) m0)))
+        (log1p-poly (f64/ (f64- m 1.0) (f64+ m 1.0)) (if hi (fx+ e0 1) e0)))))
+
+  ;; rt_dw_dense_ref over bit patterns: impute, clamp, log1p, normalize, clamp, BF16 nearest even.
+  ;; Each step rounds through binary32, because the device does.
+  (def dw-dense-ref-bits ((xb int) (mb int) (ib int)) -> i64
+    (let* ((xbits (dw-fx (u64-and xb 4294967295)))
+           (x0 (if (dw-f32-finite? xbits) (f32-bits->f64 xbits) 0.0))
+           (x1 (cond ((f64< x0 0.0) 0.0) ((f64> x0 1000000.0) 1000000.0) (t x0)))
+           (logged (f32-bits->f64 (f64->f32-bits (dw-log1p x1))))
+           (diff (f32-bits->f64 (f64->f32-bits (f64- logged (f32-bits->f64 (dw-fx (u64-and mb 4294967295)))))))
+           (scaled (f32-bits->f64 (f64->f32-bits (f64* diff (f32-bits->f64 (dw-fx (u64-and ib 4294967295)))))))
+           (clipped (cond
+                      ((not (f64= scaled scaled)) -10.0)
+                      ((f64< scaled -10.0) -10.0)
+                      ((f64> scaled 10.0) 10.0)
+                      (t scaled)))
+           (bits (f64->f32-bits clipped)))
+      (fxand (fxshr (fx+ (fx+ bits 32767) (fxand (fxshr bits 16) 1)) 16) 65535)))
+
+  ;; rt_dw_hash_ref: MurmurHash3 fmix64 of id xor seed, modulo rows, with 0 rows giving 0.
+  (def dw-hash-ref ((id int) (seed int) (rows int)) -> int
+    (let ((r (u64 rows)))
+      (if (u64= r 0)
+        0
+        (let* ((x0 (u64-xor id seed))
+               (x1 (u64* (u64-xor x0 (u64-shr x0 33)) (hi-lo 4283543511 3981806797)))
+               (x2 (u64* (u64-xor x1 (u64-shr x1 33)) (hi-lo 3301882366 444984403))))
+          (u64-rem (u64-xor x2 (u64-shr x2 33)) r)))))
+
+  ;; rt_dw_uhm_ref: the last ids that fit come first, then zero padding.
+  (def dw-uhm-ref ((max-len i64) (ids (list int))) -> (list int)
+    (if (fx<= max-len 0)
+      nil
+      (let* ((n (len ids)) (take (if (fx< n max-len) n max-len)))
+        (append (drop-from ids (fx- n take)) (repeat-int 0 (fx- max-len take) nil)))))
+
+  ;; Drops the first n entries, and builds a run of one integer.
+  (def- drop-from ((xs (list int)) (n i64)) -> (list int)
+    (if (or (fx<= n 0) (null xs)) xs (drop-from (cdr xs) (fx- n 1))))
+  (def- repeat-int ((v int) (n i64) (acc (list int))) -> (list int)
+    (if (fx<= n 0) acc (repeat-int v (fx- n 1) (cons v acc))))
+
+  ;;; ---- Config and layout plan ----
+
+  ;; rt_dw_stream_config_t. Absent arrays stay nil, because a null pointer differs from an empty
+  ;; one in the guards; mean and inv-std hold binary32 patterns, so NaN payloads survive.
+  (struct DwCfg
+    (batch-size int) (d-dense int) (n-tables int) (n-uhm-seqs int) (uhm-max-len int) (n-task-labels int)
+    (backend int) (repeat int) (sparse-offset-dtype int) (max-sparse-ids int) (max-uhm-ids int)
+    (max-frame-bytes int) (table-rows (? (list int))) (hash-seed int) (mean (? (list int))) (inv-std (? (list int))))
+
+  ;; The opaque DwPlan: three seven-slice layouts with their byte sizes, counts and offset width.
+  (struct DwPlan
+    (input-at (list int)) (output-at (list int)) (stage-at (list int))
+    (input-bytes int) (output-bytes int) (stage-bytes int)
+    (dense int) (sparse-rows int) (uhm-rows int) (uhm-cells int) (labels int) (offset-width i64))
+
+  ;; Allocation sizes the plan fixes, in the order dw_fs_alloc_sizes writes them.
+  (struct DwAllocSizes (options int) (indices int) (host-ring int) (slab-ring int) (stage int))
+
+  ;; Replaces one list entry, keeping the rest in order.
+  (def- set-at ((xs (list int)) (i i64) (v int)) -> (list int)
+    (cond
+      ((null xs) nil)
+      ((fx= i 0) (cons v (cdr xs)))
+      (t (cons (car xs) (set-at (cdr xs) (fx- i 1) v)))))
+
+  ;; Reserves one 256-byte aligned slice, or nil when the slice or the layout overflows its caps.
+  ;; Layouts travel as eight words: seven offsets and the bytes used so far.
+  (def- layout-add ((lay (list int)) (col i64) (count int) (width i64)) -> (? (list int))
+    (if (not (u64= (u64-mulhi count width) 0))
+      nil
+      (let* ((n (u64* count width)) (bytes (nth 7 lay)) (lim (- (ptrdiff-max) 256)))
+        (if (or (> n (tensor-bytes-max)) (> bytes lim) (> n (- lim bytes)))
+          nil
+          (set-at (set-at lay col bytes) 7 (+ bytes (u64-and (+ n 255) (u64-not 255))))))))
+
+  ;; Adds a slice only while the layout still fits, so one failure poisons the rest of the chain.
+  (def- layout-step ((lay (? (list int))) (col i64) (count int) (width i64)) -> (? (list int))
+    (if (null lay) nil (layout-add lay col count width)))
+
+  ;; The seven offsets of a finished layout.
+  (def- layout-offsets ((lay (list int))) -> (list int)
+    (list (nth 0 lay) (nth 1 lay) (nth 2 lay) (nth 3 lay) (nth 4 lay) (nth 5 lay) (nth 6 lay)))
+
+  ;; True when n words of width w fit in one Alien string without overflowing: at most
+  ;; 268435456 (2^28) bytes, the largest byte length one Alien string can hold.
+  (def- bytes-fit? ((n int) (w i64)) -> bool
+    (and (u64= (u64-mulhi n w) 0) (<= (* n w) 268435456)))
+
+  ;; True when every byte string the CPU path would materialize fits in one Alien string:
+  ;; the shared prefix array and options bytes for any backend, plus the dense BF16
+  ;; output, the history slice and the fixed host columns when the backend may run on CPU.
+  ;; A larger plan must be refused at create with LIMIT, because it would otherwise crash
+  ;; the CPU transform while building a byte string larger than 2^28 bytes. CUDA never
+  ;; materializes the CPU transform, so its output sizes do not apply there; a decoded
+  ;; column past 2^28 bytes returns LIMIT at decode instead of FORMAT, because no Alien
+  ;; string can hold it. The max id capacities are ceilings, not materialized sizes, so they
+  ;; are not checked here; a genuinely oversize decoded column still returns LIMIT.
+  (def- cpu-string-ok? ((c DwCfg) (w i64) (dense int) (srows int) (urows int) (cells int) (labels int)) -> bool
+    (and (bytes-fit? (+ urows 1) 8) (bytes-fit? (+ (dwcfg-d-dense c) (dwcfg-n-tables c)) 8)
+         (or (= (dwcfg-backend c) 2)
+             (and (bytes-fit? dense 2) (bytes-fit? dense 4) (bytes-fit? cells 8)
+                  (bytes-fit? (+ srows 1) w) (bytes-fit? labels 4)))))
+
+  ;; True when the first table rows exist and each lies in [1, INT64_MAX].
+  (def- rows-ok? ((xs (? (list int))) (n int)) -> bool
+    (if (= n 0) t (and (not (null xs)) (>= (len (or-nil xs)) n) (rows-loop (or-nil xs) (dw-fx n)))))
+  (def- rows-loop ((xs (list int)) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) t)
+      ((or (< (car xs) 1) (> (car xs) (ptrdiff-max))) nil)
+      (t (rows-loop (cdr xs) (fx- n 1)))))
+
+  ;; True when both dense option arrays hold enough finite binary32 patterns.
+  (def- dense-ok? ((mean (? (list int))) (inv (? (list int))) (n int)) -> bool
+    (if (= n 0)
+      t
+      (and (not (null mean)) (not (null inv)) (>= (len (or-nil mean)) n) (>= (len (or-nil inv)) n)
+           (dense-loop (or-nil mean) (or-nil inv) (dw-fx n)))))
+  (def- dense-loop ((mean (list int)) (inv (list int)) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) t)
+      ((and (dw-u32? (car mean)) (dw-u32? (car inv)) (dw-f32-finite? (car mean)) (dw-f32-finite? (car inv)))
+       (dense-loop (cdr mean) (cdr inv) (fx- n 1)))
+      (t nil)))
+
+  ;; Range and presence guards that must report INVALID before any LIMIT check runs.
+  (def- cfg-basic-ok? ((c DwCfg)) -> bool
+    (and (dw-u32? (dwcfg-batch-size c)) (dw-u32? (dwcfg-d-dense c)) (dw-u32? (dwcfg-n-tables c))
+         (dw-u32? (dwcfg-n-uhm-seqs c)) (dw-u32? (dwcfg-uhm-max-len c)) (dw-u32? (dwcfg-n-task-labels c))
+         (dw-u32? (dwcfg-backend c)) (dw-u32? (dwcfg-repeat c))
+         (>= (dwcfg-sparse-offset-dtype c) -2147483648) (<= (dwcfg-sparse-offset-dtype c) 2147483647)
+         (dw-u64? (dwcfg-max-sparse-ids c)) (dw-u64? (dwcfg-max-uhm-ids c)) (dw-u64? (dwcfg-max-frame-bytes c))
+         (dw-u64? (dwcfg-hash-seed c))
+         (not (= (dwcfg-batch-size c) 0)) (<= (dwcfg-backend c) 2) (<= (dwcfg-repeat c) 1)
+         (or (= (dwcfg-sparse-offset-dtype c) 2) (= (dwcfg-sparse-offset-dtype c) 4))
+         (or (= (dwcfg-d-dense c) 0) (and (not (null (dwcfg-mean c))) (not (null (dwcfg-inv-std c)))))
+         (or (= (dwcfg-n-tables c) 0) (not (null (dwcfg-table-rows c))))
+         (or (> (dwcfg-n-tables c) 0) (= (dwcfg-max-sparse-ids c) 0))
+         (or (> (dwcfg-n-uhm-seqs c) 0) (= (dwcfg-max-uhm-ids c) 0))
+         (>= (dwcfg-max-frame-bytes c) 120)))
+
+  ;; Builds the three layouts in dw_fs_plan's order, then applies the ring caps and array checks.
+  ;; The array checks come last there, so LIMIT wins over a bad table row or a non-finite mean.
+  (def- plan-layouts ((c DwCfg) (w i64) (dense int) (srows int) (urows int) (cells int) (labels int))
+    -> (pair i64 (? DwPlan))
+    (let* ((sp (dwcfg-max-sparse-ids c))
+           (uh (dwcfg-max-uhm-ids c))
+           (zero (list 0 0 0 0 0 0 0 0))
+           (in1 (layout-step (layout-step (layout-step (layout-step zero 0 dense 4) 1 (+ srows 1) w) 2 sp 8)
+                             3 (+ urows 1) 8))
+           (inp (layout-step (layout-step (layout-step in1 4 uh 8) 5 labels 4) 6 labels 4))
+           (st1 (layout-step (layout-step zero 0 dense 4) 2 sp 8))
+           (stg (layout-step (layout-step st1 3 (+ urows 1) 8) 4 uh 8))
+           (ou1 (layout-step (layout-step (layout-step zero 0 dense 2) 1 (+ srows 1) w) 2 sp 8))
+           (out (layout-step (layout-step (layout-step ou1 3 cells 8) 4 labels 4) 5 labels 4)))
+      (cond
+        ((or (null inp) (null stg) (null out) (not (cpu-string-ok? c w dense srows urows cells labels))
+             (> (nth 7 (or-nil inp)) (/ (ptrdiff-max) 3)) (> (nth 7 (or-nil out)) (/ (ptrdiff-max) 2)))
+         (cons -4 nil))
+        ((not (and (rows-ok? (dwcfg-table-rows c) (dwcfg-n-tables c))
+                   (dense-ok? (dwcfg-mean c) (dwcfg-inv-std c) (dwcfg-d-dense c))))
+         (cons -1 nil))
+        (t (cons 0 (make-dwplan (layout-offsets inp) (layout-offsets out) (layout-offsets stg)
+                                (nth 7 inp) (nth 7 out) (nth 7 stg)
+                                dense srows urows cells labels w))))))
+
+  ;; Dimension products and their caps, after the basic guards have passed.
+  (def- plan-dims ((c DwCfg) (w i64)) -> (pair i64 (? DwPlan))
+    (let* ((b (dwcfg-batch-size c)) (wlim (tensor-words-max)))
+      (if (or (> (dwcfg-max-frame-bytes c) (ptrdiff-max))
+              (> (dwcfg-max-uhm-ids c) wlim) (> (dwcfg-max-sparse-ids c) wlim)
+              (> (+ (dwcfg-d-dense c) (dwcfg-n-tables c)) wlim)
+              (and (fx= w 4) (> (dwcfg-max-sparse-ids c) 2147483647))
+              (not (u64= (u64-mulhi b (dwcfg-d-dense c)) 0))
+              (not (u64= (u64-mulhi b (dwcfg-n-tables c)) 0))
+              (not (u64= (u64-mulhi b (dwcfg-n-uhm-seqs c)) 0))
+              (not (u64= (u64-mulhi b (dwcfg-n-task-labels c)) 0)))
+        (cons -4 nil)
+        (let* ((dense (* b (dwcfg-d-dense c)))
+               (srows (* b (dwcfg-n-tables c)))
+               (urows (* b (dwcfg-n-uhm-seqs c)))
+               (labels (* b (dwcfg-n-task-labels c))))
+          (if (or (= srows 18446744073709551615) (= urows 18446744073709551615)
+                  (not (u64= (u64-mulhi urows (dwcfg-uhm-max-len c)) 0)))
+            (cons -4 nil)
+            (plan-layouts c w dense srows urows (* urows (dwcfg-uhm-max-len c)) labels))))))
+
+  ;; dw_fs_plan: a status and, on success, the full layout plan.
+  (def dw-plan ((c DwCfg)) -> (pair i64 (? DwPlan))
+    (if (not (cfg-basic-ok? c))
+      (cons -1 nil)
+      (plan-dims c (if (= (dwcfg-sparse-offset-dtype c) 2) 4 8))))
+
+  ;; Packed options size: means and deviations in f32, then table rows in u64.
+  (def dw-options-bytes ((c DwCfg)) -> int (* (+ (dwcfg-d-dense c) (dwcfg-n-tables c)) 8))
+
+  ;; The five allocation sizes. The index scratch reuses the aligned sparse-offset slice width,
+  ;; so it can hold more than the offsets and expanded lengths strictly need.
+  (def dw-alloc-sizes ((p DwPlan) (c DwCfg)) -> DwAllocSizes
+    (make-dwallocsizes (dw-options-bytes c)
+                       (+ (- (nth 2 (dwplan-input-at p)) (nth 1 (dwplan-input-at p)))
+                          (* (+ (dwplan-uhm-rows p) 1) 8))
+                       (* (dwplan-input-bytes p) 3)
+                       (* (dwplan-output-bytes p) 2)
+                       (dwplan-stage-bytes p)))
+
+  ;; Byte strings of zeros and of little-endian words.
+  (def dw-zeros ((n i64)) -> str (if (fx<= n 0) "" (bytes-from-tvec (u8-vec-make n 0) 0 n)))
+  (def- push-u32s ((xs (list int)) (n i64) (out !strbuf)) -> !strbuf
+    (if (or (fx<= n 0) (null xs))
+      out
+      (push-u32s (cdr xs) (fx- n 1) (strbuf-push-u32! out (car xs)))))
+  (def- push-u64s ((xs (list int)) (n i64) (out !strbuf)) -> !strbuf
+    (if (or (fx<= n 0) (null xs))
+      out
+      (push-u64s (cdr xs) (fx- n 1) (strbuf-push-u64! out (car xs)))))
+  (def- pack-u64s ((xs (list int)) (n i64) (out !strbuf)) -> str
+    (strbuf-to-str (push-u64s xs n out)))
+
+  ;; The options bytes both backends share: mean, inverse deviations, then table rows.
+  (def dw-pack-options ((c DwCfg)) -> str
+    (let ((d (dw-fx (dwcfg-d-dense c))) (n (dw-fx (dwcfg-n-tables c))))
+      (if (and (fx<= d 0) (fx<= n 0))
+        ""
+        (strbuf-to-str
+          (push-u64s (or-nil (dwcfg-table-rows c)) n
+            (push-u32s (or-nil (dwcfg-inv-std c)) d
+              (push-u32s (or-nil (dwcfg-mean c)) d
+                         (strbuf-new (if (fx> (fx* (fx+ d n) 8) 65536) 65536
+                                       (fx* (fx+ d n) 8))))))))))
+
+  ;;; ---- Frame decoding ----
+
+  ;; One decoded batch: id counts and seven host columns, with the UHM lengths already expanded
+  ;; into the u64 prefix sums the host slot carries.
+  (struct DwDecoded (sparse-ids int) (uhm-ids int) (columns (list str)))
+
+  ;; Header inspection at an arbitrary byte offset, avoiding O(n) tail copies in memory sources.
+  (def dw-frame-size-at ((s str) (off i64) (cap int)) -> (pair i64 int)
+    (cond
+      ((or (fx< off 0) (fx< (fx- (len s) off) 120)) (cons -3 0))
+      ((or (not (fx= (bytes-u32-at s off) 1464093761))
+           (not (fx= (bytes-u32-at s (fx+ off 4)) 1))
+           (not (fx= (bytes-u32-at s (fx+ off 8)) 120)))
+       (cons -3 0))
+      (t (let ((n (bytes-u64-at s (fx+ off 56))))
+           (cond ((< n 120) (cons -3 0)) ((> n cap) (cons -4 0)) (t (cons 0 n)))))))
+
+  ;; dw_fs_frame_size over an available header: a status and the frame's byte count.
+  (def dw-frame-size ((s str) (cap int)) -> (pair i64 int)
+    (dw-frame-size-at s 0 cap))
+
+  ;; Unpacks count LSB-first lanes from src[pos..) into their full 4- or 8-byte words without boxing.
+  (def- bp-loop ((src str) (count i64) (w i64) (bits i64) (mask i64)
+                 (i i64) (pos i64) (acc i64) (have i64) (out !strbuf)) -> str
+    (cond
+      ((fx>= i count) (strbuf-to-str out))
+      ((fx< have bits)
+       (bp-loop src count w bits mask i (fx+ pos 1) (fxor acc (fxshl (byte src pos) have)) (fx+ have 8) out))
+      ((fx= w 8)
+       (bp-loop src count w bits mask (fx+ i 1) pos (fxshr acc bits) (fx- have bits)
+                (strbuf-push-u64! out (fxand acc mask))))
+      (t
+       (bp-loop src count w bits mask (fx+ i 1) pos (fxshr acc bits) (fx- have bits)
+                (strbuf-push-u32! out (fxand acc mask))))))
+
+  ;; A bitpacked column with its status: 0 with the column, -3 when malformed, -4 when the
+  ;; decoded bytes exceed one Alien string (2^28) and cannot be materialized.
+  (def- decode-bits-st ((count int) (w i64) (src str)) -> (pair i64 (? str))
+    (if (fx= (len src) 0)
+      (cons -3 nil)
+      (let ((bits (byte src 0)))
+        (if (or (fx= bits 0) (fx> bits 32) (> count (/ 18446744073709551608 bits)))
+          (cons -3 nil)
+          (let* ((used (* count bits)) (plen (fx- (len src) 1)) (rem (dw-fx (u64-and used 7))))
+            (if (or (not (= plen (u64-shr (+ used 7) 3)))
+                    (> count (tensor-bytes-max))
+                    (and (not (fx= rem 0)) (not (fx= (fxshr (byte src plen) rem) 0))))
+              (cons -3 nil)
+              (let ((cnt (dw-fx count)))
+                (cond
+                  ((fx> (fx* cnt w) 268435456) (cons -4 nil))
+                  (t (cons 0 (bp-loop src cnt w bits (fx- (fxshl 1 bits) 1) 0 1 0 0
+                              (strbuf-new (if (fx> (fx* cnt w) 65536) 65536 (fx* cnt w))))))))))))))
+  ;; A bitpacked column, or nil when malformed or when it does not fit in one Alien string.
+  (def- decode-bits ((count int) (w i64) (src str)) -> (? str) (cdr (decode-bits-st count w src)))
+
+  ;; Appends one run of identical 4- or 8-byte lanes without slicing temporary strings.
+  (def- rle-fill32 ((v i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx<= n 0) out (rle-fill32 v (fx- n 1) (strbuf-push-u32! out v))))
+  (def- rle-fill64 ((v int) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx<= n 0) out (rle-fill64 v (fx- n 1) (strbuf-push-u64! out v))))
+
+  ;; Decodes the remaining runs, refusing empty runs and runs past the column.
+  (def- rle-loop ((src str) (w i64) (rec i64) (soff i64) (runs i64) (rem i64) (out !strbuf)) -> (? str)
+    (cond
+      ((fx<= runs 0) (if (fx= rem 0) (strbuf-to-str out) nil))
+      (t (let ((run (bytes-u32-at src soff)))
+           (if (or (fx= run 0) (fx> run rem))
+             nil
+             (let (((out1 !strbuf) (if (fx= w 8)
+                           (rle-fill64 (bytes-u64-at src (fx+ soff 4)) run out)
+                           (rle-fill32 (bytes-u32-at src (fx+ soff 4)) run out))))
+               (rle-loop src w rec (fx+ soff rec) (fx- runs 1) (fx- rem run) out1)))))))
+
+  ;; Checks RLE runs describe the column exactly, without allocating the decoded output.
+  (def- rle-validate ((src str) (rec i64) (soff i64) (runs i64) (rem i64)) -> bool
+    (if (fx<= runs 0)
+      (fx= rem 0)
+      (let ((run (bytes-u32-at src soff)))
+        (and (not (fx= run 0)) (fx<= run rem)
+             (rle-validate src rec (fx+ soff rec) (fx- runs 1) (fx- rem run))))))
+
+  ;; An RLE column with its status: 0 with the column, -3 when malformed, -4 when the
+  ;; decoded bytes exceed one Alien string (2^28) and cannot be materialized.
+  (def- decode-rle-st ((count int) (w i64) (src str)) -> (pair i64 (? str))
+    (if (or (fx< (len src) 4) (and (not (fx= w 4)) (not (fx= w 8))))
+      (cons -3 nil)
+      (let* ((rec (fx+ 4 w))
+             (body (fx- (len src) 4)))
+        (if (not (fx= (fxmod body rec) 0))
+          (cons -3 nil)
+          (let ((runs (fx/ body rec)))
+            (if (or (not (= (bytes-u32-at src 0) runs)) (> runs count) (> count (tensor-bytes-max)))
+              (cons -3 nil)
+              (let ((cnt (dw-fx count)))
+                (cond
+                  ((not (rle-validate src rec 4 runs cnt)) (cons -3 nil))
+                  ((fx> (fx* cnt w) 268435456) (cons -4 nil))
+                  (t
+                   (cons 0 (rle-loop src w rec 4 runs cnt
+                             (strbuf-new (if (fx> (fx* cnt w) 65536) 65536 (fx* cnt w))))))))))))))
+  ;; An RLE column, or nil when malformed or when it does not fit in one Alien string.
+  (def- decode-rle ((count int) (w i64) (src str)) -> (? str) (cdr (decode-rle-st count w src)))
+
+  ;; One wire column with its status: 0 with the column, -3 when malformed, -4 when it does
+  ;; not fit in one Alien string. Bitpack is integer-only, and unknown tags fail closed.
+  (def- decode-column-st ((count int) (w i64) (tag i64) (is-float bool) (src str)) -> (pair i64 (? str))
+    (cond
+      ((fx= tag 0)
+       (if (or (fx= w 0) (not (u64= (u64-mulhi count w) 0)) (not (= (len src) (* count w)))) (cons -3 nil) (cons 0 src)))
+      ((fx= tag 4) (if is-float (cons -3 nil) (decode-bits-st count w src)))
+      ((fx= tag 1) (decode-rle-st count w src))
+      (t (cons -3 nil))))
+
+  ;; One wire column by codec tag, or nil when malformed or oversize.
+  (def dw-decode-column ((count int) (w i64) (tag i64) (is-float bool) (src str)) -> (? str)
+    (cdr (decode-column-st count w tag is-float src)))
+
+  ;; CSR offsets after the leading zero: nondecreasing, bounded by the ids, exact sentinel.
+  ;; The high-half cap also refuses negative i64 offsets and anything past the fixnum-safe range.
+  (def- sparse-offs-ok? ((s str) (w i64) (i i64) (rows i64) (prev i64) (sparse i64)) -> bool
+    (if (fx> i rows)
+      (fx= prev sparse)
+      (let* ((off (fx* i w))
+             (lo (bytes-u32-at s off))
+             (hi (if (fx= w 8) (bytes-u32-at s (fx+ off 4)) 0)))
+        (if (or (fx>= hi 16777216) (and (fx= w 4) (fx>= lo 2147483648)))
+          nil
+          (let ((next (fxor (fxshl hi 32) lo)))
+            (if (or (fx< next prev) (fx> next sparse))
+              nil
+              (sparse-offs-ok? s w (fx+ i 1) rows next sparse)))))))
+
+  ;; Expands UHM lengths backwards into prefix sums; the lengths must sum to the id count.
+  (def- uhm-prefix ((lens str) (i i64) (left i64) (acc (list int))) -> (? (list int))
+    (if (fx= i 0)
+      (if (fx= left 0) (cons 0 acc) nil)
+      (let ((l (bytes-u32-at lens (fx* (fx- i 1) 4))))
+        (if (or (fx> l 2147483647) (fx> l left))
+          nil
+          (uhm-prefix lens (fx- i 1) (fx- left l) (cons left acc))))))
+
+  ;; The logical count, lane width and floatness of one wire column.
+  (def- column-shape ((p DwPlan) (sparse int) (uhm int) (col i64)) -> (list any)
+    (list (cond
+            ((fx= col 0) (dwplan-dense p))
+            ((fx= col 1) (+ (dwplan-sparse-rows p) 1))
+            ((fx= col 2) sparse)
+            ((fx= col 3) (dwplan-uhm-rows p))
+            ((fx= col 4) uhm)
+            (t (dwplan-labels p)))
+          (cond ((fx= col 1) (dwplan-offset-width p)) ((or (fx= col 2) (fx= col 4)) 8) (t 4))
+          (or (fx= col 0) (fx= col 5) (fx= col 6))))
+
+  ;; Encoded bytes of one wire column, from the header offsets behind a LIMIT.
+  ;; decode-cols has already checked the offsets are contiguous and in range.
+  (def- col-slice ((s str) (col i64)) -> str
+    (let* ((off (if (fx= col 0) 120 (bytes-u64-at s (fx+ 64 (fx* col 8)))))
+           (end (if (fx= col 6) (len s) (bytes-u64-at s (fx+ 64 (fx* (fx+ col 1) 8))))))
+      (sub s (dw-fx off) (dw-fx end))))
+
+  ;; One RLE run step for CSR offsets: values repeat inside a run, so one check per run suffices.
+  (def- offs-rle-ok? ((src str) (w i64) (rec i64) (soff i64) (runs i64) (prev i64) (first bool) (sparse i64)) -> bool
+    (if (fx<= runs 0)
+      (fx= prev sparse)
+      (let* ((lo (bytes-u32-at src (fx+ soff 4)))
+             (hi (if (fx= w 8) (bytes-u32-at src (fx+ soff 8)) 0)))
+        (if (or (fx>= hi 16777216) (and (fx= w 4) (fx>= lo 2147483648)))
+          nil
+          (let ((next (fxor (fxshl hi 32) lo)))
+            (if (or (and first (not (fx= next 0)))
+                    (and (not first) (or (fx< next prev) (fx> next sparse))))
+              nil
+              (offs-rle-ok? src w rec (fx+ soff rec) (fx- runs 1) next nil sparse)))))))
+
+  ;; One bitpack step for CSR offsets, without building the decoded string.
+  (def- offs-bits-ok? ((src str) (count i64) (w i64) (bits i64) (mask i64)
+                        (i i64) (pos i64) (acc i64) (have i64) (prev i64) (first bool) (sparse i64)) -> bool
+    (cond
+      ((fx>= i count) (fx= prev sparse))
+      ((fx< have bits)
+       (offs-bits-ok? src count w bits mask i (fx+ pos 1) (fxor acc (fxshl (byte src pos) have)) (fx+ have 8) prev first sparse))
+      (t (let ((val (fxand acc mask)))
+           (if (or (and (fx= w 4) (fx>= val 2147483648))
+                   (and first (not (fx= val 0)))
+                   (and (not first) (or (fx< val prev) (fx> val sparse))))
+             nil
+             (offs-bits-ok? src count w bits mask (fx+ i 1) pos (fxshr acc bits) (fx- have bits) val nil sparse))))))
+
+  ;; CSR offsets over raw words, without building a copy when the column is oversize.
+  (def- offs-raw-ok? ((src str) (w i64) (i i64) (count i64) (prev i64) (first bool) (sparse i64)) -> bool
+    (if (fx>= i count)
+      (fx= prev sparse)
+      (let* ((off (fx* i w))
+             (lo (bytes-u32-at src off))
+             (hi (if (fx= w 8) (bytes-u32-at src (fx+ off 4)) 0)))
+        (if (or (fx>= hi 16777216) (and (fx= w 4) (fx>= lo 2147483648)))
+          nil
+          (let ((next (fxor (fxshl hi 32) lo)))
+            (if (or (and first (not (fx= next 0)))
+                    (and (not first) (or (fx< next prev) (fx> next sparse))))
+              nil
+              (offs-raw-ok? src w (fx+ i 1) count next nil sparse)))))))
+
+  ;; CSR offsets over the encoded column, without materializing an oversize string.
+  (def- offs-stream-ok? ((src str) (w i64) (tag i64) (count int) (sparse int)) -> bool
+    (let ((cnt (dw-fx count)) (sp (dw-fx sparse)))
+      (cond
+        ((fx= tag 1)
+         (if (fx< (len src) 4)
+           nil
+           (let* ((rec (fx+ 4 w)) (runs (fx/ (fx- (len src) 4) rec)))
+             (offs-rle-ok? src w rec 4 runs 0 t sp))))
+        ((fx= tag 4)
+         (if (fx= (len src) 0)
+           nil
+           (let ((bits (byte src 0)))
+             (offs-bits-ok? src cnt w bits (fx- (fxshl 1 bits) 1) 0 1 0 0 0 t sp))))
+        ((fx= tag 0) (offs-raw-ok? src w 0 cnt 0 t sp))
+        (t nil))))
+
+  ;; One RLE run step for history lengths: the run length times its value must fit the left total.
+  (def- hist-rle-ok? ((src str) (rec i64) (soff i64) (runs i64) (left i64)) -> bool
+    (if (fx<= runs 0)
+      (fx= left 0)
+      (let* ((run (bytes-u32-at src soff)) (v (bytes-u32-at src (fx+ soff 4))))
+        (if (or (fx= run 0) (fx> v 2147483647)
+                (and (not (fx= v 0)) (fx> run (fx/ left v))))
+          nil
+          (hist-rle-ok? src rec (fx+ soff rec) (fx- runs 1) (fx- left (fx* run v)))))))
+
+  ;; One bitpack step for history lengths, without building the decoded string.
+  (def- hist-bits-ok? ((src str) (count i64) (bits i64) (mask i64)
+                       (i i64) (pos i64) (acc i64) (have i64) (left i64)) -> bool
+    (cond
+      ((fx>= i count) (fx= left 0))
+      ((fx< have bits)
+       (hist-bits-ok? src count bits mask i (fx+ pos 1) (fxor acc (fxshl (byte src pos) have)) (fx+ have 8) left))
+      (t (let ((v (fxand acc mask)))
+           (if (or (fx> v 2147483647) (fx> v left))
+             nil
+             (hist-bits-ok? src count bits mask (fx+ i 1) pos (fxshr acc bits) (fx- have bits) (fx- left v)))))))
+
+  ;; History lengths over raw words, without building a copy when the column is oversize.
+  (def- hist-raw-ok? ((src str) (i i64) (count i64) (left i64)) -> bool
+    (if (fx>= i count)
+      (fx= left 0)
+      (let ((v (bytes-u32-at src (fx* i 4))))
+        (if (or (fx> v 2147483647) (fx> v left))
+          nil
+          (hist-raw-ok? src (fx+ i 1) count (fx- left v))))))
+
+  ;; History lengths over the encoded column, without materializing an oversize string.
+  ;; Every format check the full decoder performs is replayed here in O(1) memory, so
+  ;; the FORMAT versus remembered LIMIT decision never allocates: encoding tag,
+  ;; bit width, header bounds, truncated stream, trailing bytes, run limits and
+  ;; value bounds all match the decoder, and the walker still proves the exact sum.
+  ;; Column 3 always has width 4 and is never float, so the decoder's width and
+  ;; float guards hold by construction and need no re-check here.
+  (def- hist-stream-ok? ((src str) (tag i64) (count int) (uhm int)) -> bool
+    (let ((cnt (dw-fx count)) (left (dw-fx uhm)))
+      (cond
+        ((fx= tag 1)
+         (if (fx< (len src) 4)
+           nil
+           (let* ((rec 8) (body (fx- (len src) 4)) (runs (fx/ body rec)))
+             (if (or (not (fx= (fxmod body rec) 0))
+                     (not (= (bytes-u32-at src 0) runs))
+                     (> runs count)
+                     (> count (tensor-bytes-max)))
+               nil
+               (and (rle-validate src rec 4 runs cnt)
+                    (hist-rle-ok? src rec 4 runs left))))))
+        ((fx= tag 4)
+         (if (fx= (len src) 0)
+           nil
+           (let ((bits (byte src 0)))
+             (if (or (fx= bits 0) (fx> bits 32) (> count (/ 18446744073709551608 bits)))
+               nil
+               (let* ((used (* count bits)) (plen (fx- (len src) 1)) (rem (dw-fx (u64-and used 7))))
+                 (if (or (not (= plen (u64-shr (+ used 7) 3)))
+                         (> count (tensor-bytes-max))
+                         (and (not (fx= rem 0)) (not (fx= (fxshr (byte src plen) rem) 0))))
+                   nil
+                   (hist-bits-ok? src cnt bits (fx- (fxshl 1 bits) 1) 0 1 0 0 left)))))))
+        ((fx= tag 0)
+         (if (or (not (u64= (u64-mulhi count 4) 0)) (not (= (len src) (* count 4))))
+           nil
+           (hist-raw-ok? src 0 cnt left)))
+        (t nil))))
+
+  ;; CSR offsets while oversize: FORMAT wins over LIMIT, but never build the string.
+  (def- offs-limit-ok? ((p DwPlan) (sparse int) (uhm int) (flags i64) (s str)) -> bool
+    (let* ((shape (column-shape p sparse uhm 1))
+           (count (nth 0 shape)) (w (nth 1 shape)) (src (col-slice s 1))
+           (got (decode-column-st count w (dw-codec-tag flags 1) (nth 2 shape) src))
+           (st (car got)))
+      (cond
+        ((fx= st -3) nil)
+        ((fx= st -4) (offs-stream-ok? src w (dw-codec-tag flags 1) count sparse))
+        (t (let ((offs (cdr got)))
+             (and (not (null offs))
+                  (fx= (bytes-u32-at offs 0) 0)
+                  (or (not (fx= w 8)) (fx= (bytes-u32-at offs 4) 0))
+                  (sparse-offs-ok? offs w 1 (dw-fx (dwplan-sparse-rows p)) 0 (dw-fx sparse))))))))
+
+  ;; History lengths while oversize: their exact sum matches, or the frame is FORMAT.
+  ;; The sum is walked over the encoded column, so the decision costs O(1) memory even
+  ;; when the lengths column itself would need millions of prefix entries.
+  (def- hist-limit-ok? ((p DwPlan) (sparse int) (uhm int) (flags i64) (s str)) -> bool
+    (hist-stream-ok? (col-slice s 3) (dw-codec-tag flags 3)
+                     (nth 0 (column-shape p sparse uhm 3)) uhm))
+
+  ;; Both indices while oversize: only a fully valid frame may earn LIMIT.
+  (def- limit-index-ok? ((p DwPlan) (sparse int) (uhm int) (flags i64) (s str)) -> bool
+    (and (offs-limit-ok? p sparse uhm flags s) (hist-limit-ok? p sparse uhm flags s)))
+
+  ;; Decodes columns from col on with its status: 0 with the columns, -3 when malformed,
+  ;; -4 when a column exceeds one Alien string. Offsets stay contiguous in the frame. A
+  ;; -4 is remembered while the rest of the frame is validated, so FORMAT (-3) wins when a
+  ;; valid oversize column is followed by a damaged column, as in the leaf.
+  (def- decode-cols ((p DwPlan) (sparse int) (uhm int) (flags i64) (s str) (col i64) (off i64) (acc (list str)) (lim bool))
+    -> (pair i64 (? (list str)))
+    (if (fx>= col 7)
+      (if lim (cons -4 nil) (cons 0 (reverse acc)))
+      (let ((end (if (fx= col 6) (len s) (bytes-u64-at s (fx+ 64 (fx* (fx+ col 1) 8))))))
+        (if (or (< end off) (> end (len s)))
+          (cons -3 nil)
+          (let* ((shape (column-shape p sparse uhm col))
+                 (got (decode-column-st (nth 0 shape) (nth 1 shape) (dw-codec-tag flags col) (nth 2 shape)
+                                        (sub s off (dw-fx end))))
+                 (st (car got)))
+            (cond
+              ((fx= st -3) (cons -3 nil))
+              ((fx= st -4) (decode-cols p sparse uhm flags s (fx+ col 1) (dw-fx end) acc t))
+              (t (let ((col-str (cdr got)))
+                   (if (null col-str)
+                     (cons -3 nil)
+                     (decode-cols p sparse uhm flags s (fx+ col 1) (dw-fx end) (cons col-str acc) lim))))))))))
+
+  ;; The six shape words of the header must repeat the config exactly.
+  (def- shape-ok? ((c DwCfg) (s str)) -> bool
+    (and (= (bytes-u32-at s 16) (dwcfg-batch-size c)) (= (bytes-u32-at s 20) (dwcfg-d-dense c))
+         (= (bytes-u32-at s 24) (dwcfg-n-tables c)) (= (bytes-u32-at s 28) (dwcfg-n-uhm-seqs c))
+         (= (bytes-u32-at s 32) (dwcfg-uhm-max-len c)) (= (bytes-u32-at s 36) (dwcfg-n-task-labels c))))
+
+  ;; Index validation and the finished batch, once every column has decoded. A prefix
+  ;; array that would not fit in one Alien string is LIMIT, never an allocation crash.
+  (def- finish-decode ((p DwPlan) (sparse int) (uhm int) (cols (list str))) -> (pair i64 (? DwDecoded))
+    (let* ((w (dwplan-offset-width p))
+           (offs (nth 1 cols))
+           (prefix (uhm-prefix (nth 3 cols) (dw-fx (dwplan-uhm-rows p)) (dw-fx uhm) nil)))
+      (cond
+        ((or (not (fx= (bytes-u32-at offs 0) 0))
+             (and (fx= w 8) (not (fx= (bytes-u32-at offs 4) 0)))
+             (not (sparse-offs-ok? offs w 1 (dw-fx (dwplan-sparse-rows p)) 0 (dw-fx sparse)))
+             (null prefix))
+         (cons -3 nil))
+        ((fx> (fx* (len prefix) 8) 268435456) (cons -4 nil))
+        (t (cons 0 (make-dwdecoded sparse uhm
+                                   (list (nth 0 cols) offs (nth 2 cols)
+                                         (pack-u64s prefix (len prefix) (strbuf-new 64))
+                                         (nth 4 cols) (nth 5 cols) (nth 6 cols))))))))
+
+  ;; dw_fs_decode: header, flags and shape first, then id limits, then columns and indices.
+  ;; A short frame is FORMAT even when it also exceeds a tiny frame cap, as in the leaf.
+  ;; A frame past 268435456 bytes is LIMIT too, because no Alien string can hold it: a
+  ;; byte string larger than 2^28 would crash instead of decoding. A decoded column past
+  ;; 2^28 bytes is LIMIT as well, never FORMAT, when the frame is otherwise valid: only
+  ;; valid CSR offsets and history lengths may earn LIMIT behind an oversize column.
+  (def dw-decode-frame ((p DwPlan) (c DwCfg) (s str)) -> (pair i64 (? DwDecoded))
+    (cond
+      ((fx< (len s) 120) (cons -3 nil))
+      ((> (len s) (dwcfg-max-frame-bytes c)) (cons -4 nil))
+      ((> (len s) 268435456) (cons -4 nil))
+      ((or (not (fx= (bytes-u32-at s 0) 1464093761))
+           (not (fx= (bytes-u32-at s 4) 1))
+           (not (fx= (bytes-u32-at s 8) 120))
+           (not (= (bytes-u64-at s 56) (len s))))
+       (cons -3 nil))
+      (t
+       (let* ((flags (bytes-u32-at s 12))
+              (i32-flag (not (fx= (fxand flags 16777216) 0))))
+         (if (or (not (fx= (fxand flags 18874367) flags))
+                 (not (eq i32-flag (fx= (dwplan-offset-width p) 4)))
+                 (not (shape-ok? c s)))
+           (cons -3 nil)
+           (let ((sparse (bytes-u64-at s 40)) (uhm (bytes-u64-at s 48)))
+             (if (or (> sparse (dwcfg-max-sparse-ids c)) (> uhm (dwcfg-max-uhm-ids c)))
+               (cons -4 nil)
+               (let ((got (if (= (bytes-u64-at s 64) 120) (decode-cols p sparse uhm flags s 0 120 nil nil) (cons -3 nil))))
+                 (cond
+                   ((fx= (car got) 0) (let ((cols (cdr got))) (if (null cols) (cons -3 nil) (finish-decode p sparse uhm cols))))
+                   ((fx= (car got) -4) (if (limit-index-ok? p sparse uhm flags s) (cons -4 nil) (cons -3 nil)))
+                   (t (cons (car got) nil)))))))))))
+
+  ;;; ---- CPU transform and slab views ----
+
+  ;; Dense f32 lanes to BF16, walking mean and inverse-std lists in O(1) per lane without nth.
+  (def- cpu-dense ((dense str) (mean0 (list int)) (inv0 (list int)) (ms (list int)) (is (list int))
+                   (d i64) (col i64) (i i64) (total i64) (out !strbuf)) -> str
+    (if (fx>= i total)
+      (strbuf-to-str out)
+      (let* ((next (fx+ col 1))
+             (wrap (fx= next d))
+             (bits (dw-dense-ref-bits (bytes-u32-at dense (fx* i 4)) (car ms) (car is))))
+        (cpu-dense dense mean0 inv0 (if wrap mean0 (cdr ms)) (if wrap inv0 (cdr is))
+                   d (if wrap 0 next) (fx+ i 1) total (strbuf-push-u16! out bits)))))
+
+  ;; One CSR offset at a row index, in whichever width the plan chose.
+  (def- offset-at ((offs str) (w i64) (i i64)) -> i64
+    (dw-fx (if (fx= w 4) (bytes-u32-at offs (fx* i 4)) (bytes-u64-at offs (fx* i 8)))))
+
+  ;; Hashes the ids of one table slice into that table's rows.
+  (def- cpu-hash-ids ((ids str) (seed int) (rows int) (j i64) (end i64) (out !strbuf)) -> !strbuf
+    (if (fx>= j end)
+      out
+      (cpu-hash-ids ids seed rows (fx+ j 1) end
+                    (strbuf-push-u64! out (dw-hash-ref (bytes-u64-at ids (fx* j 8)) seed rows)))))
+
+  ;; Hashes each table's table-major CSR slice, walking table-rows in O(1) per table without nth.
+  (def- cpu-hash-tables ((p DwPlan) (c DwCfg) (offs str) (ids str) (rows (list int))
+                         (t-idx i64) (n-tables i64) (batch i64) (j i64) (out !strbuf)) -> str
+    (if (fx>= t-idx n-tables)
+      (strbuf-to-str out)
+      (let ((end (offset-at offs (dwplan-offset-width p) (fx* (fx+ t-idx 1) batch))))
+        (cpu-hash-tables p c offs ids (cdr rows) (fx+ t-idx 1) n-tables batch end
+                         (cpu-hash-ids ids (dwcfg-hash-seed c) (car rows) j end out)))))
+
+  ;; Appends n zero u64 padding cells to out.
+  (def- push-zero-u64s ((out !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) out (push-zero-u64s (strbuf-push-u64! out 0) (fx- n 1))))
+
+  ;; Truncates and pads each history row directly into out without per-row slice concatenation.
+  (def- cpu-uhm ((prefix str) (ids str) (max-len i64) (i i64) (rows i64) (out !strbuf)) -> str
+    (if (fx>= i rows)
+      (strbuf-to-str out)
+      (let* ((start (dw-fx (bytes-u64-at prefix (fx* i 8))))
+             (end (dw-fx (bytes-u64-at prefix (fx* (fx+ i 1) 8))))
+             (have (fx- end start))
+             (take (if (fx< have max-len) have max-len))
+             ((out1 !strbuf) (strbuf-push-slice! out ids (fx* (fx- end take) 8) (fx* end 8))))
+        (cpu-uhm prefix ids max-len (fx+ i 1) rows (push-zero-u64s out1 (fx- max-len take))))))
+
+  ;; True when the CPU transform outputs for this plan fit in one Alien string each, so
+  ;; the uploader can build them without exceeding the 268435456-byte string limit.
+  ;; Such a plan is already refused at create; this lets the uploader report LIMIT
+  ;; instead of building an oversize byte string for a plan made directly.
+  (def dw-cpu-ok? ((p DwPlan)) -> bool
+    (and (fx<= (dw-fx (dwplan-dense p)) 134217728) (fx<= (dw-fx (dwplan-uhm-cells p)) 33554432)))
+
+  ;; dw_fs_cpu_transform: the six slab slices a CPU batch publishes, in argument order.
+  ;; A built slice that would exceed 268435456 bytes stays empty instead of crashing;
+  ;; the stream rejects such a plan before reaching here.
+  (def dw-cpu-transform ((p DwPlan) (c DwCfg) (cols (list str))) -> (list str)
+    (let ((dense-n (dw-fx (dwplan-dense p)))
+          (d-dense (dw-fx (dwcfg-d-dense c)))
+          (n-tables (dw-fx (dwcfg-n-tables c)))
+          (uhm-cells (dw-fx (dwplan-uhm-cells p)))
+          (mean0 (or-nil (dwcfg-mean c)))
+          (inv0 (or-nil (dwcfg-inv-std c))))
+      (list (if (and (fx> dense-n 0) (fx<= dense-n 134217728))
+              (cpu-dense (nth 0 cols) mean0 inv0 mean0 inv0 d-dense 0 0 dense-n
+                         (strbuf-new (if (fx> (fx* dense-n 2) 65536) 65536 (fx* dense-n 2))))
+              "")
+            (nth 1 cols)
+            (if (and (fx> n-tables 0) (<= (len (nth 2 cols)) 268435456))
+              (cpu-hash-tables p c (nth 1 cols) (nth 2 cols) (or-nil (dwcfg-table-rows c))
+                               0 n-tables (dw-fx (dwcfg-batch-size c)) 0
+                               (strbuf-new (if (fx> (len (nth 2 cols)) 65536) 65536 (len (nth 2 cols)))))
+              "")
+            (if (and (fx> uhm-cells 0) (fx<= uhm-cells 33554432))
+              (cpu-uhm (nth 3 cols) (nth 4 cols) (dw-fx (dwcfg-uhm-max-len c)) 0 (dw-fx (dwplan-uhm-rows p))
+                       (strbuf-new (if (fx> (fx* uhm-cells 8) 65536) 65536 (fx* uhm-cells 8))))
+              "")
+            (nth 5 cols)
+            (nth 6 cols))))
+
+  ;; One rotating pointer argument. Flags stay zero, because nothing binds a slab statically.
+  (struct DwPtrArg (ptr int) (numel int) (dtype i64) (flags i64))
+
+  ;; rt_dw_gpu_slab_t over native values: identity, convenience pointers, offsets and arguments.
+  (struct DwSlab
+    (base int) (bytes int) (sequence int)
+    (dense int) (sparse-offsets int) (sparse-ids int) (uhm-ids int) (labels int) (weights int)
+    (offsets (list int)) (args (list DwPtrArg)) (backend i64))
+
+  ;; The element counts of the six arguments for one batch.
+  (def- view-counts ((p DwPlan) (sparse int)) -> (list int)
+    (list (dwplan-dense p) (+ (dwplan-sparse-rows p) 1) sparse (dwplan-uhm-cells p)
+          (dwplan-labels p) (dwplan-labels p)))
+
+  ;; Pointer arguments from parallel offset, count and dtype rows.
+  (def- view-args ((base int) (offs (list int)) (counts (list int)) (dtypes (list i64)) (acc (list DwPtrArg)))
+    -> (list DwPtrArg)
+    (if (null offs)
+      (reverse acc)
+      (view-args base (cdr offs) (cdr counts) (cdr dtypes)
+                 (cons (make-dwptrarg (+ base (car offs)) (car counts) (car dtypes) 0) acc))))
+
+  ;; dw_fs_bind_view for one slab slot and sequence.
+  (def dw-bind-view ((p DwPlan) (c DwCfg) (base int) (backend i64) (seq int) (sparse int)) -> DwSlab
+    (let* ((all (dwplan-output-at p))
+           (offs (list (nth 0 all) (nth 1 all) (nth 2 all) (nth 3 all) (nth 4 all) (nth 5 all)))
+           (args (view-args base offs (view-counts p sparse)
+                            (list 8 (dw-fx (dwcfg-sparse-offset-dtype c)) 4 4 0 0) nil)))
+      (make-dwslab base (dwplan-output-bytes p) seq
+                   (dwptrarg-ptr (nth 0 args)) (dwptrarg-ptr (nth 1 args)) (dwptrarg-ptr (nth 2 args))
+                   (dwptrarg-ptr (nth 3 args)) (dwptrarg-ptr (nth 4 args)) (dwptrarg-ptr (nth 5 args))
+                   offs args backend)))
+
+  ;;; ---- CUDA submit plan and source stepping helpers ----
+
+  ;; DwCudaSubmitPlan as data: seven copies, three kernel argument rows and their grids.
+  ;; Argument rows repeat counts exactly where the C tables point at one word twice, and each
+  ;; row ends with the zero device pointer of the kernels' fault cell.
+  (struct DwSubmit
+    (copy-dst (list int)) (copy-src (list int)) (copy-bytes (list int))
+    (dense-args (list int)) (hash-args (list int)) (uhm-args (list int))
+    (blocks (list i64)) (offset-i64 i64))
+
+  ;; A clamped 1-D grid: no work, no launch; otherwise at most 65535 blocks of 256.
+  (def dw-cuda-blocks ((work int)) -> i64
+    (cond
+      ((= work 0) 0)
+      ((> work 18446744073709551360) 65535)
+      (t (let ((b (u64-shr (+ work 255) 8))) (if (> b 65535) 65535 (dw-fx b))))))
+
+  ;; dw_fs_cuda_submit_plan. History copies vanish when there are no history cells, even if
+  ;; the batch carried ids, because the kernel wouldn't read them.
+  (def dw-cuda-submit-plan ((p DwPlan) (c DwCfg) (stage int) (options int) (host int)
+                            (sparse int) (uhm int) (v DwSlab)) -> DwSubmit
+    (let* ((in (dwplan-input-at p))
+           (st (dwplan-stage-at p))
+           (srows1 (+ (dwplan-sparse-rows p) 1))
+           (urows1 (+ (dwplan-uhm-rows p) 1))
+           (d (dwcfg-d-dense c))
+           (has-uhm (not (= (dwplan-uhm-cells p) 0)))
+           (st0 (+ stage (nth 0 st)))
+           (st2 (+ stage (nth 2 st)))
+           (st3 (+ stage (nth 3 st)))
+           (st4 (+ stage (nth 4 st)))
+           (wide (if (fx= (dwplan-offset-width p) 8) 1 0))
+           (dense-w (cond
+                      ((= (dwplan-dense p) 0) 0)
+                      ((> (dwplan-dense p) 18446744073709551612) (u64-shl 65535 8))
+                      (t (u64-shr (+ (dwplan-dense p) 3) 2)))))
+      (make-dwsubmit
+        (list st0 (dwslab-sparse-offsets v) st2 st3 st4 (dwslab-labels v) (dwslab-weights v))
+        (list (+ host (nth 0 in)) (+ host (nth 1 in)) (+ host (nth 2 in)) (+ host (nth 3 in))
+              (+ host (nth 4 in)) (+ host (nth 5 in)) (+ host (nth 6 in)))
+        (list (* (dwplan-dense p) 4) (* srows1 (dwplan-offset-width p)) (* sparse 8)
+              (if has-uhm (* urows1 8) 0) (if has-uhm (* uhm 8) 0)
+              (* (dwplan-labels p) 4) (* (dwplan-labels p) 4))
+        (list st0 (dwplan-dense p) options d (+ options (* d 4)) d (dwslab-dense v) (dwplan-dense p) 0)
+        (list st2 sparse (dwslab-sparse-offsets v) srows1 (+ options (* d 8)) (dwcfg-n-tables c)
+              (dwslab-sparse-ids v) sparse (dwcfg-batch-size c) (dwcfg-hash-seed c) wide 0)
+        (list st3 urows1 st4 uhm (dwslab-uhm-ids v) (dwplan-uhm-cells p) (dwcfg-uhm-max-len c) 0)
+        (list (dw-cuda-blocks dense-w) (dw-cuda-blocks sparse) (dw-cuda-blocks (dwplan-uhm-cells p)))
+        wide)))
+
+  ;; dw_fs_read_want: the next read size, with EOF only at a clean file boundary.
+  (def dw-read-want ((kind i64) (total int) (done int) (pos int) (end int)) -> (pair i64 int)
+    (if (>= done total)
+      (cons -1 0)
+      (let* ((want0 (- total done))
+             (want (if (> want0 576460752303423487) 576460752303423487 want0)))
+        (if (fx= kind 0)
+          (if (>= pos end)
+            (cons (if (= done 0) 2 -3) 0)
+            (cons 0 (if (< (- end pos) want) (- end pos) want)))
+          (cons 0 want)))))
+
+  ;; A memory source needs bytes for a nonzero length, and lengths a pointer difference can hold.
+  (def dw-mem-open-ok? ((present bool) (n int)) -> bool
+    (and (>= n 0) (or present (= n 0)) (<= n (ptrdiff-max))))
+
+  ;; CUDA needs a little-endian host, a current context and sm_80 or newer.
+  (def dw-cuda-caps-ok? ((little-endian bool) (ctx int) (major i64)) -> bool
+    (and little-endian (not (= ctx 0)) (fx>= major 8))))

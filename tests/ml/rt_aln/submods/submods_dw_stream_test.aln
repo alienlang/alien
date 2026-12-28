@@ -1,0 +1,1941 @@
+;;; tests/ml/rt_aln/submods/submods_dw_stream_test.aln -- Native DW stream engine tests.
+;;; A strict mock driver owns every allocation, handle and descriptor, so handle 0, a double
+;;; free, an out-of-bounds slab slice or a free while a copy is pending all leave a violation
+;;; the clean checks catch. Sources are scripted frame by frame, which lets the tests drive
+;;; prefetch bounds, repeat, errors after earlier batches, stopping mid-read and fork
+;;; abandonment through the real worker transitions instead of a model of them.
+
+(import submods_dw_stream_wire :as w)
+(import submods_dw_stream_core :as c)
+(import submods_dw_stream :as m)
+(import submods_dw_stream_sources :as src)
+
+;; A failed expectation raises with its label; a passing one counts itself.
+(def- ck ((label str) (ok bool)) -> i64 (if ok 1 (error (cat "FAILED: " label))))
+(def- same ((label str) (got any) (want any)) -> i64
+  (if (equal got want) 1 (error (cat "FAILED: " label ": got " (format-sexp got) ", want " (format-sexp want)))))
+(def- total ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (total (cdr xs)))))
+
+;;; ---- Strict mock driver ----
+
+;; A live allocation or handle, with its kind and byte size.
+(struct Obj (kind sym) (size i64))
+
+;; Asynchronous work is tied to a stream epoch and an allocation, not a global pending flag.
+(struct Flight (stream i64) (seq i64) (addr i64))
+(struct Event (stream i64) (seq i64) (role sym))
+
+;; The mock's world. Any named call can fail on its nth occurrence; CUDA, descriptor and lock
+;; behavior are fields, so each scenario starts from a fresh value and bends one thing.
+(struct Mock
+  (next-addr i64) (next-handle i64) (next-fd i64) (live (map i64 Obj)) (mem (map i64 str)) (fds (list i64))
+  (bad (list str)) (log (list str)) (counts (map str i64)) (fail-name str) (fail-at i64) (fail-rc i64)
+  (cuda bool) (ctx i64) (current i64) (major i64) (locked bool) (busy i64) (pending (list Flight))
+  (launches (list any)) (copies (list any)) (io str) (io-pos i64) (chunk i64) (poll-stop i64) (poll-src i64)
+  (eintr i64) (open-rc i64) (stat-rc i64) (regular bool) (sock bool) (sock-type i64)
+  (issued (map i64 i64)) (drained (map i64 i64)) (events (map i64 Event)) (waits (list any))
+  (slabs i64) (waiters i64) (wakeups i64) (eagain i64) (poll-eintr i64) (poll-again i64)
+  (idle-after bool) (yield-at i64) (threads (map i64 i64)) (joined (list any)))
+
+;; A CPU-only mock with a caller compute stream at 777000 and readable descriptors.
+(def- mock () -> Mock
+  (make-mock 1048576 900000 40 (map) (map) nil nil nil (map) "" 0 700
+             nil 555000 555000 9 nil 0 nil nil nil "" 0 0 0 1 0 0 0 t nil 1
+             (map) (map) (map) nil 0 0 0 0 0 0 nil 0 (map) nil))
+(def- cuda-mock () -> Mock (mock-with-cuda (mock) t))
+
+;; Records a rule violation, and builds plain results.
+(def- blame ((x Mock) (s str)) -> Mock (mock-with-bad x (cons s (mock-bad x))))
+(def- ret ((rc i64) (v int)) -> c/DwRet (c/make-dwret rc v 0 0 ""))
+(def- done ((x Mock)) -> (pair c/DwRet Mock) (cons (ret 0 0) x))
+
+;; Logs one call and says whether this occurrence was programmed to fail.
+(def- gate ((x Mock) (name str)) -> (pair bool Mock)
+  (let* ((n (fx+ (map-get-or (mock-counts x) name 0) 1))
+         (x1 (mock-with-log (mock-with-counts x (put (mock-counts x) name n)) (cons name (mock-log x)))))
+    (cons (and (equal name (mock-fail-name x1))
+               (or (fx= n (mock-fail-at x1)) (fx< (mock-fail-at x1) 0))) x1)))
+(def- count-of ((x Mock) (name str)) -> i64 (map-get-or (mock-counts x) name 0))
+
+;; Allocates tracked memory at an aligned, nonzero address.
+(def- alloc ((x Mock) (kind sym) (n int)) -> (pair c/DwRet Mock)
+  (if (or (<= n 0) (> n 67108864))
+    (cons (ret 1 0) x)
+    (let* ((a (mock-next-addr x)) (size (w/dw-fx n)))
+      (cons (ret 0 a)
+            (mock-with-mem
+              (mock-with-live (mock-with-next-addr x (fx+ a (fxand (fx+ size 8191) -8192)))
+                              (put (mock-live x) a (make-obj kind size)))
+              (put (mock-mem x) a (w/dw-zeros size)))))))
+
+;; Creates a tracked handle.
+(def- handle ((x Mock) (kind sym)) -> (pair c/DwRet Mock)
+  (let ((a (mock-next-handle x)))
+    (cons (ret 0 a) (mock-with-live (mock-with-next-handle x (fx+ a 1))
+                                    (put (mock-live x) a (make-obj kind 1))))))
+
+;; True when an address list holds one value.
+(def- holds? ((xs (list i64)) (v i64)) -> bool
+  (and (not (null xs)) (or (fx= (car xs) v) (holds? (cdr xs) v))))
+(def- drop-i64 ((xs (list i64)) (v i64)) -> (list i64)
+  (cond ((null xs) nil) ((fx= (car xs) v) (cdr xs)) (t (cons (car xs) (drop-i64 (cdr xs) v)))))
+
+;; Frees exactly one live object of the expected kind. Pending memory and handle 0 are violations.
+(def- release-obj ((x Mock) (kind sym) (a int)) -> (pair c/DwRet Mock)
+  (let* ((id (w/dw-fx a)) (o (get (mock-live x) id)))
+    (cond
+      ((= a 0) (cons (ret 1 0) (blame x "handle 0 freed")))
+      ((or (null o) (not (eq (obj-kind o) kind)))
+       (cons (ret 1 0) (blame x (cat "double or foreign free of " (str a)))))
+      ((pending-addr? (mock-pending x) id) (cons (ret 1 0) (blame x "memory freed while a copy is pending")))
+      (t (done (mock-with-mem (mock-with-live x (del (mock-live x) id)) (del (mock-mem x) id)))))))
+
+;; A pending allocation cannot be freed until its own stream epoch has drained.
+(def- pending-addr? ((xs (list Flight)) (addr i64)) -> bool
+  (and (not (null xs)) (or (fx= (flight-addr (car xs)) addr) (pending-addr? (cdr xs) addr))))
+(def- pending-stream? ((xs (list Flight)) (stream i64)) -> bool
+  (and (not (null xs)) (or (fx= (flight-stream (car xs)) stream) (pending-stream? (cdr xs) stream))))
+(def- retire ((xs (list Flight)) (stream i64) (seq i64)) -> (list Flight)
+  (cond ((null xs) nil)
+        ((and (fx= (flight-stream (car xs)) stream) (fx<= (flight-seq (car xs)) seq))
+         (retire (cdr xs) stream seq))
+        (t (cons (car xs) (retire (cdr xs) stream seq)))))
+(def- issue ((x Mock) (stream i64) (addr i64)) -> Mock
+  (let ((seq (fx+ (map-get-or (mock-issued x) stream 0) 1)))
+    (mock-with-pending (mock-with-issued x (put (mock-issued x) stream seq))
+                       (cons (make-flight stream seq addr) (mock-pending x)))))
+(def- drain-through ((x Mock) (stream i64) (seq i64)) -> Mock
+  (mock-with-pending (mock-with-drained x (put (mock-drained x) stream
+                                             (let ((old (map-get-or (mock-drained x) stream 0))) (if (fx> seq old) seq old))))
+                     (retire (mock-pending x) stream seq)))
+(def- event-drained? ((x Mock) (ev i64)) -> bool
+  (let ((e (get (mock-events x) ev)))
+    (or (null e) (fx>= (map-get-or (mock-drained x) (event-stream e) 0) (event-seq e)))))
+
+;; Requires a live handle of one kind; the caller's compute stream is always welcome.
+(def- needs ((x Mock) (kind sym) (a int)) -> Mock
+  (let ((o (get (mock-live x) (w/dw-fx a))))
+    (cond
+      ((= a 0) (blame x "handle 0 used"))
+      ((and (eq kind 'stream) (= a 777000)) x)
+      ((and (not (null o)) (eq (obj-kind o) kind)) x)
+      (t (blame x (cat "dead or foreign handle " (str a)))))))
+
+;; The live allocation holding a whole range, checking kinds in order.
+(def- home-in ((x Mock) (ks (list i64)) (kinds (list sym)) (a i64) (n i64)) -> (? i64)
+  (if (null ks)
+    nil
+    (let ((o (get (mock-live x) (car ks))))
+      (if (and (not (null o)) (kind-in? (obj-kind o) kinds) (fx>= a (car ks))
+               (fx<= (fx+ a n) (fx+ (car ks) (obj-size o))))
+        (car ks)
+        (home-in x (cdr ks) kinds a n)))))
+(def- kind-in? ((k sym) (ks (list sym))) -> bool
+  (and (not (null ks)) (or (eq k (car ks)) (kind-in? k (cdr ks)))))
+(def- home ((x Mock) (kinds (list sym)) (a int) (n int)) -> (? i64)
+  (if (or (= a 0) (< n 0)) nil (home-in x (map-keys (mock-live x)) kinds (w/dw-fx a) (w/dw-fx n))))
+
+;; Splices bytes into tracked memory at an absolute address.
+(def- store ((x Mock) (base i64) (a int) (s str)) -> Mock
+  (let* ((old (get (mock-mem x) base))
+         (off (fx- (w/dw-fx a) base))
+         (cur (if (null old) "" old)))
+    (mock-with-mem x (put (mock-mem x) base
+                          (cat (sub cur 0 off) (cat s (sub cur (fx+ off (len s)) (len cur))))))))
+(def- fetch ((x Mock) (base i64) (a int) (n int)) -> str
+  (let* ((s (get (mock-mem x) base)) (cur (if (null s) "" s)) (off (fx- (w/dw-fx a) base)))
+    (sub cur off (fx+ off (w/dw-fx n)))))
+
+;; A checked host write or read.
+(def- mem-write ((x Mock) (a int) (s str)) -> (pair c/DwRet Mock)
+  (let ((base (home x (list 'host 'pinned) a (len s))))
+    (if (null base) (cons (ret 1 0) (blame x "host write outside live memory")) (done (store x base a s)))))
+(def- mem-read ((x Mock) (a int) (n int)) -> (pair c/DwRet Mock)
+  (let ((base (home x (list 'host 'pinned) a n)))
+    (if (null base)
+      (cons (ret 1 0) (blame x "host read outside live memory"))
+      (cons (c/make-dwret 0 0 0 0 (fetch x base a n)) x))))
+
+;; A checked host-to-device copy, optionally left pending until a synchronization.
+(def- copy ((x Mock) (dst int) (src int) (n int) (async bool) (stream i64)) -> (pair c/DwRet Mock)
+  (let ((d (home x (list 'dev) dst n)) (s (home x (list 'host 'pinned) src n)))
+    (if (or (null d) (null s))
+      (cons (ret 1 0) (blame x "copy outside live memory"))
+      (let* ((x1 (store x d dst (fetch x s src n)))
+             (x2 (mock-with-copies x1 (cons (list dst src n async) (mock-copies x1)))))
+        (done (if async (issue (issue x2 stream d) stream s) x2))))))
+
+;; Descriptor creation and closing, with double closes caught.
+(def- new-fd ((x Mock)) -> (pair i64 Mock)
+  (let ((fd (mock-next-fd x)))
+    (cons fd (mock-with-fds (mock-with-next-fd x (fx+ fd 1)) (cons fd (mock-fds x))))))
+(def- close-fd ((x Mock) (fd i64)) -> (pair c/DwRet Mock)
+  (if (holds? (mock-fds x) fd)
+    (done (mock-with-fds x (drop-i64 (mock-fds x) fd)))
+    (cons (ret 1 0) (blame x (cat "descriptor closed twice: " (str fd))))))
+
+;; One descriptor read from the scripted bytes, honoring interrupts and short chunks.
+(def- io-read ((x Mock) (pos i64) (n int) (advance bool)) -> (pair c/DwRet Mock)
+  (cond
+    ((and (fx> (mock-yield-at x) 0) (fx>= pos (mock-yield-at x)))
+     (cons (c/make-dwret -1 0 0 2 "") (mock-with-yield-at x 0)))
+    ((fx> (mock-eagain x) 0)
+     (cons (c/make-dwret -1 0 0 2 "") (mock-with-eagain x (fx- (mock-eagain x) 1))))
+    ((fx> (mock-eintr x) 0)
+     (cons (c/make-dwret -1 0 0 1 "") (mock-with-eintr x (fx- (mock-eintr x) 1))))
+    ((and (mock-idle-after x) (fx>= pos (len (mock-io x))))
+     (cons (c/make-dwret -1 0 0 2 "") x))
+    (t
+    (let* ((avail (fx- (len (mock-io x)) pos))
+           (want (w/dw-fx n))
+           (take0 (if (fx< avail want) avail want))
+           (take (cond ((fx<= take0 0) 0)
+                       ((and (fx> (mock-chunk x) 0) (fx> take0 (mock-chunk x))) (mock-chunk x))
+                       (t take0)))
+           (bytes (if (fx= take 0) "" (sub (mock-io x) pos (fx+ pos take)))))
+      (cons (c/make-dwret take 0 0 0 bytes)
+            (if advance (mock-with-io-pos x (fx+ pos take)) x))))))
+
+;; A programmed failure, or the call's own work.
+(defmacro may-fail (x name body)
+  `(let ((g# (gate ,x ,name)))
+     (if (car g#) (cons (ret (mock-fail-rc (cdr g#)) 0) (cdr g#)) (let ((,x (cdr g#))) ,body))))
+
+(impl (c/DwStreamDriver Mock)
+  (def dw-control-alloc! ((x Mock) (n int)) -> (pair c/DwRet Mock) (may-fail x "control-alloc" (handle x 'control)))
+  (def dw-control-free! ((x Mock) (h int)) -> (pair c/DwRet Mock) (may-fail x "control-free" (release-obj x 'control h)))
+  (def dw-mutex-init! ((x Mock)) -> (pair c/DwRet Mock) (may-fail x "mutex-init" (handle x 'mutex)))
+  (def dw-mutex-destroy! ((x Mock) (h int)) -> (pair c/DwRet Mock)
+    (may-fail x "mutex-destroy" (release-obj (if (mock-locked x) (blame x "locked mutex destroyed") x) 'mutex h)))
+  (def dw-mutex-lock! ((x Mock) (h int)) -> (pair c/DwRet Mock)
+    (may-fail x "lock" (done (mock-with-locked (needs (if (mock-locked x) (blame x "mutex locked twice") x)
+                                                      'mutex h) t))))
+  (def dw-mutex-trylock! ((x Mock) (h int)) -> (pair c/DwRet Mock)
+    (may-fail x "trylock"
+      (cond
+        ((fx> (mock-busy x) 0) (cons (ret 1 0) (mock-with-busy x (fx- (mock-busy x) 1))))
+        ((mock-locked x) (cons (ret 1 0) x))
+        (t (done (mock-with-locked (needs x 'mutex h) t))))))
+  (def dw-mutex-unlock! ((x Mock) (h int)) -> (pair c/DwRet Mock)
+    (may-fail x "unlock" (done (mock-with-locked (needs (if (mock-locked x) x (blame x "unlocked mutex released"))
+                                                        'mutex h) nil))))
+  (def dw-cond-init! ((x Mock)) -> (pair c/DwRet Mock) (may-fail x "cond-init" (handle x 'cond)))
+  (def dw-cond-destroy! ((x Mock) (h int)) -> (pair c/DwRet Mock)
+    (may-fail x "cond-destroy" (release-obj (if (fx= (mock-waiters x) 0) x
+                                          (blame x "condition destroyed with parked workers")) 'cond h)))
+  (def dw-cond-broadcast! ((x Mock) (h int)) -> (pair c/DwRet Mock)
+    (may-fail x "broadcast"
+      (done (mock-with-waiters
+              (mock-with-wakeups (needs (if (mock-locked x) x (blame x "broadcast outside the lock")) 'cond h)
+                                 (fx+ (mock-wakeups x) (mock-waiters x))) 0))))
+  (def dw-cond-park! ((x Mock) (h int) (mutex int)) -> (pair c/DwRet Mock)
+    (may-fail x "park"
+      (done (mock-with-waiters (needs (needs (if (mock-locked x) x (blame x "park outside the lock"))
+                                            'cond h) 'mutex mutex) (fx+ (mock-waiters x) 1)))))
+  (def dw-cond-wait! ((x Mock) (h int) (mutex int)) -> (pair c/DwRet Mock)
+    (may-fail x "wait" (done (needs (needs (if (mock-locked x) x (blame x "wait outside the lock")) 'cond h)
+                                    'mutex mutex))))
+  (def dw-cancel-pipe! ((x Mock)) -> (pair c/DwRet Mock)
+    (may-fail x "pipe" (let* ((a (new-fd x)) (b (new-fd (cdr a))))
+                         (cons (c/make-dwret 0 (car a) (car b) 0 "") (cdr b)))))
+  (def dw-fd-close! ((x Mock) (fd i64)) -> (pair c/DwRet Mock) (may-fail x "fd-close" (close-fd x fd)))
+  (def dw-host-alloc! ((x Mock) (n int) (align int)) -> (pair c/DwRet Mock)
+    (may-fail x "host-alloc" (alloc x 'host n)))
+  (def dw-host-free! ((x Mock) (a int)) -> (pair c/DwRet Mock) (may-fail x "host-free" (release-obj x 'host a)))
+  (def dw-memory-write! ((x Mock) (a int) (s str)) -> (pair c/DwRet Mock) (may-fail x "mem-write" (mem-write x a s)))
+  (def dw-memory-read! ((x Mock) (a int) (n int)) -> (pair c/DwRet Mock) (may-fail x "mem-read" (mem-read x a n)))
+  (def dw-thread-create! ((x Mock) (kind i64)) -> (pair c/DwRet Mock) (may-fail x "thread" (let ((r (handle x 'thread))) (cons (car r) (mock-with-threads (cdr r) (put (mock-threads (cdr r)) (w/dw-fx (c/dwret-val (car r))) kind))))))
+  (def dw-thread-join! ((x Mock) (h int)) -> (pair c/DwRet Mock) (may-fail x "join" (let* ((r (release-obj x 'thread h)) (x1 (cdr r)) (kind (map-get-or (mock-threads x1) (w/dw-fx h) -1)) (tape (list kind (count-of x1 "broadcast") (count-of x1 "unlock"))) (x2 (mock-with-joined x1 (cons tape (mock-joined x1))))) (if (fx< kind 0) (cons (car r) (blame x2 (cat "join of untracked thread " (str h)))) (cons (car r) x2)))))
+  (def dw-fp-default! ((x Mock)) -> (pair c/DwRet Mock) (may-fail x "fp" (done x)))
+  (def dw-cuda-lib-open! ((x Mock)) -> (pair c/DwRet Mock)
+    (may-fail x "lib-open" (if (mock-cuda x)
+                             (let ((r (handle x 'lib)))
+                               (cons (c/make-dwret 0 (c/dwret-val (car r)) 1 0 "") (cdr r)))
+                             (cons (ret 0 0) x))))
+  (def dw-cuda-lib-close! ((x Mock) (lib int)) -> (pair c/DwRet Mock) (may-fail x "lib-close" (release-obj x 'lib lib)))
+  (def dw-cuda-init! ((x Mock)) -> (pair c/DwRet Mock) (may-fail x "cuda-init" (done x)))
+  (def dw-cuda-current-ctx! ((x Mock)) -> (pair c/DwRet Mock)
+    (may-fail x "current" (cons (ret 0 (mock-current x)) x)))
+  (def dw-cuda-ctx-device! ((x Mock) (ctx int)) -> (pair c/DwRet Mock)
+    (may-fail x "device" (cons (ret 0 3) x)))
+  (def dw-cuda-device-major! ((x Mock) (dev int)) -> (pair c/DwRet Mock)
+    (may-fail x "major" (cons (c/make-dwret 0 (mock-major x) 0 0 "") x)))
+  (def dw-cuda-ctx-push! ((x Mock) (ctx int)) -> (pair c/DwRet Mock)
+    (may-fail x "push" (done (mock-with-current x (w/dw-fx ctx)))))
+  (def dw-cuda-ctx-pop! ((x Mock)) -> (pair c/DwRet Mock) (may-fail x "pop" (done x)))
+  (def dw-cuda-module-load! ((x Mock)) -> (pair c/DwRet Mock) (may-fail x "module" (handle x 'module)))
+  (def dw-cuda-module-unload! ((x Mock) (mod int)) -> (pair c/DwRet Mock)
+    (may-fail x "unload" (release-obj (drop-kind x (map-keys (mock-live x)) 'fn) 'module mod)))
+  (def dw-cuda-module-function! ((x Mock) (mod int) (name str)) -> (pair c/DwRet Mock)
+    (may-fail x "function" (handle (needs x 'module mod) 'fn)))
+  (def dw-cuda-pinned-alloc! ((x Mock) (n int)) -> (pair c/DwRet Mock) (may-fail x "pinned" (alloc x 'pinned n)))
+  (def dw-cuda-pinned-free! ((x Mock) (a int)) -> (pair c/DwRet Mock)
+    (may-fail x "pinned-free" (release-obj x 'pinned a)))
+  (def dw-cuda-device-alloc! ((x Mock) (n int)) -> (pair c/DwRet Mock) (may-fail x "dev-alloc" (let ((r (alloc x 'dev n)))
+                               (cons (car r) (if (fx= (mock-slabs x) 0)
+                                              (mock-with-slabs (cdr r) (w/dw-fx (c/dwret-val (car r)))) (cdr r))))))
+  (def dw-cuda-device-free! ((x Mock) (a int)) -> (pair c/DwRet Mock)
+    (may-fail x "dev-free" (release-obj x 'dev a)))
+  (def dw-cuda-h2d! ((x Mock) (dst int) (s int) (n int)) -> (pair c/DwRet Mock)
+    (may-fail x "h2d" (copy x dst s n nil 0)))
+  (def dw-cuda-h2d-async! ((x Mock) (dst int) (s int) (n int) (stream int)) -> (pair c/DwRet Mock)
+    (may-fail x "h2d-async" (copy (needs x 'stream stream) dst s n t (w/dw-fx stream))))
+  (def dw-cuda-stream-create! ((x Mock)) -> (pair c/DwRet Mock) (may-fail x "stream" (handle x 'stream)))
+  (def dw-cuda-stream-destroy! ((x Mock) (stream int)) -> (pair c/DwRet Mock)
+    (may-fail x "stream-destroy"
+      (if (pending-stream? (mock-pending x) (w/dw-fx stream))
+        (cons (ret 1 0) (blame x "stream destroyed without synchronization"))
+        (release-obj x 'stream stream))))
+  (def dw-cuda-stream-sync! ((x Mock) (stream int)) -> (pair c/DwRet Mock)
+    (may-fail x "stream-sync" (done (drain-through (needs x 'stream stream) (w/dw-fx stream)
+                                                  (map-get-or (mock-issued x) (w/dw-fx stream) 0)))))
+  (def dw-cuda-stream-wait-event! ((x Mock) (stream int) (ev int)) -> (pair c/DwRet Mock)
+    (may-fail x "stream-wait"
+      (let* ((id (w/dw-fx ev)) (e (get (mock-events x) id))
+             (x1 (needs (needs x 'stream stream) 'event ev))
+             (ok (and (not (null e))
+                      (if (= stream 777000) (eq (event-role e) 'ready) (eq (event-role e) 'consumed)))))
+        (done (mock-with-waits (if ok x1 (blame x1 "wait on wrong event"))
+                               (cons (list stream ev) (mock-waits x1)))))))
+  (def dw-cuda-event-create! ((x Mock)) -> (pair c/DwRet Mock)
+    (may-fail x "event"
+      (let* ((r (handle x 'event)) (id (w/dw-fx (c/dwret-val (car r)))) (n (count-of x "event"))
+             (role (cond ((fx= n 1) 'input) ((fx= (fxmod n 2) 0) 'ready) (t 'consumed))))
+        (cons (car r) (mock-with-events (cdr r) (put (mock-events (cdr r)) id (make-event 0 0 role)))))))
+  (def dw-cuda-event-destroy! ((x Mock) (ev int)) -> (pair c/DwRet Mock)
+    (may-fail x "event-destroy"
+      (if (event-drained? x (w/dw-fx ev)) (release-obj x 'event ev)
+          (cons (ret 1 0) (blame x "event destroyed before its stream drained")))))
+  (def dw-cuda-event-record! ((x Mock) (ev int) (stream int)) -> (pair c/DwRet Mock)
+    (may-fail x "event-record"
+      (let* ((id (w/dw-fx ev)) (sid (w/dw-fx stream)) (old (get (mock-events x) id))
+             (role (if (null old) 'invalid (event-role old)))
+             (ok (if (eq role 'consumed) (= stream 777000) (not (= stream 777000))))
+             (x1 (needs (needs (if ok x (blame x "event recorded on wrong stream")) 'event ev) 'stream stream))
+             (x2 (issue x1 sid (if (eq role 'consumed) (mock-slabs x1) 0))))
+        (done (mock-with-events x2 (put (mock-events x2) id
+                                        (make-event sid (map-get-or (mock-issued x2) sid 0) role)))))))
+  (def dw-cuda-event-sync! ((x Mock) (ev int)) -> (pair c/DwRet Mock)
+    (may-fail x "event-sync"
+      (let ((e (get (mock-events x) (w/dw-fx ev))))
+        (done (if (null e) (needs x 'event ev)
+                  (drain-through (needs x 'event ev) (event-stream e) (event-seq e)))))))
+  (def dw-cuda-event-query! ((x Mock) (ev int)) -> (pair c/DwRet Mock)
+    (may-fail x "event-query" (done (needs x 'event ev))))
+  (def dw-cuda-launch! ((x Mock) (fn int) (blocks i64) (args (list int)) (stream int)) -> (pair c/DwRet Mock)
+    (may-fail x "launch"
+      (done (mock-with-launches
+              (needs (needs (if (and (fx> blocks 0) (fx<= blocks 65535)) x (blame x "bad grid")) 'fn fn)
+                     'stream stream)
+              (cons (list fn blocks args stream) (mock-launches x))))))
+  (def dw-file-open! ((x Mock) (path str)) -> (pair c/DwRet Mock)
+    (may-fail x "open" (if (not (fx= (mock-open-rc x) 0))
+                         (cons (ret (mock-open-rc x) 0) x)
+                         (let ((a (new-fd x))) (cons (ret 0 (car a)) (cdr a))))))
+  (def dw-file-stat! ((x Mock) (fd i64)) -> (pair c/DwRet Mock)
+    (may-fail x "stat" (cons (c/make-dwret (mock-stat-rc x) (len (mock-io x)) (if (mock-regular x) 1 0) 0 "") x)))
+  (def dw-fd-dup! ((x Mock) (fd i64)) -> (pair c/DwRet Mock)
+    (may-fail x "dup" (let ((a (new-fd x))) (cons (ret 0 (car a)) (cdr a)))))
+  (def dw-socket-type! ((x Mock) (fd i64)) -> (pair c/DwRet Mock)
+    (may-fail x "sock" (cons (c/make-dwret (if (mock-sock x) 0 1) (mock-sock-type x) (if (mock-sock x) 1 0) 0 "") x)))
+  (def dw-poll! ((x Mock) (stop i64) (fd i64) (nfds i64) (timeout i64)) -> (pair c/DwRet Mock)
+    (may-fail x "poll"
+      (let ((x1 (if (fx= timeout 0) x (blame x "blocking poll in cooperative source"))))
+        (cond
+          ((fx> (mock-poll-eintr x1) 0)
+           (cons (c/make-dwret -1 0 0 1 "") (mock-with-poll-eintr x1 (fx- (mock-poll-eintr x1) 1))))
+          ((fx> (mock-poll-again x1) 0)
+           (cons (c/make-dwret -1 0 0 2 "") (mock-with-poll-again x1 (fx- (mock-poll-again x1) 1))))
+          (t (let ((ready (if (and (mock-idle-after x1) (fx>= (mock-io-pos x1) (len (mock-io x1))))
+                           0 (mock-poll-src x1))))
+               (cons (c/make-dwret (if (fx= ready 0) 0 nfds) (mock-poll-stop x1) ready 0 "") x1)))))))
+  (def dw-pread! ((x Mock) (fd i64) (pos int) (n int)) -> (pair c/DwRet Mock)
+    (may-fail x "pread" (io-read x (w/dw-fx pos) n nil)))
+  (def dw-recv! ((x Mock) (fd i64) (n int)) -> (pair c/DwRet Mock)
+    (may-fail x "recv" (io-read x (mock-io-pos x) n t)))
+  (def dw-read! ((x Mock) (fd i64) (n int)) -> (pair c/DwRet Mock)
+    (may-fail x "read" (io-read x (mock-io-pos x) n t))))
+
+;; Unloading a module retires its functions with it.
+(def- drop-kind ((x Mock) (ks (list i64)) (kind sym)) -> Mock
+  (if (null ks)
+    x
+    (let ((o (get (mock-live x) (car ks))))
+      (drop-kind (if (and (not (null o)) (eq (obj-kind o) kind))
+                   (mock-with-live x (del (mock-live x) (car ks)))
+                   x)
+                 (cdr ks) kind))))
+
+;; Programs one failure: the nth call of a name returns the mock's failure code.
+(def- fail ((x Mock) (name str) (n i64)) -> Mock (mock-with-fail-at (mock-with-fail-name x name) n))
+
+;; Nothing live, no descriptors, no violations and no lock left behind.
+(def- clean ((label str) (x Mock)) -> i64
+  (total (list (same (cat label ": violations") (mock-bad x) nil)
+               (same (cat label ": live objects") (len (map-keys (mock-live x))) 0)
+               (same (cat label ": descriptors") (mock-fds x) nil)
+               (ck (cat label ": unlocked") (not (mock-locked x)))
+               (same (cat label ": no parked waiters") (mock-waiters x) 0))))
+
+;;; ---- Scripted source ----
+
+;; Frames and statuses in order, with the vtable shape and rewind result the scenario wants.
+(struct Script
+  (items (list (pair i64 str))) (at i64) (caps i64) (reset-rc i64) (resets i64) (closes i64) (forks i64) (reads i64))
+(def- script ((items (list (pair i64 str)))) -> Script (make-script items 0 15 0 0 0 0 0))
+(def- frames-source ((fs (list str))) -> Script (script (frame-items fs)))
+(def- frame-items ((fs (list str))) -> (list (pair i64 str))
+  (if (null fs) nil (cons (cons 0 (car fs)) (frame-items (cdr fs)))))
+
+(impl (c/DwSourceOps Script)
+  (def dw-source-caps ((x Script)) -> i64 (script-caps x))
+  (def dw-source-nonblock? ((x Script)) -> bool nil)
+  (def dw-source-next-batch! ((x Script) (scratch int) (cap int) (stop i64)) -> (pair c/DwSourceRet Script)
+    (let ((x1 (script-with-reads x (fx+ (script-reads x) 1))))
+      (if (fx>= (script-at x1) (len (script-items x1)))
+        (cons (c/make-dwsourceret 2 "") x1)
+        (let ((item (nth (script-at x1) (script-items x1))))
+          (cons (c/make-dwsourceret (car item) (cdr item))
+                (script-with-at x1 (fx+ (script-at x1) 1)))))))
+  (def dw-source-reset! ((x Script)) -> (pair i64 Script)
+    (cons (script-reset-rc x)
+          (script-with-at (script-with-resets x (fx+ (script-resets x) 1))
+                          (if (fx= (script-reset-rc x) 0) 0 (script-at x)))))
+  (def dw-source-close! ((x Script)) -> Script (script-with-closes x (fx+ (script-closes x) 1)))
+  (def dw-source-fork-child! ((x Script)) -> Script (script-with-forks x (fx+ (script-forks x) 1))))
+
+;;; ---- Frames ----
+
+;; Little-endian words, and a byte splice for bending finished frames.
+(def- u32s ((xs (list int))) -> str (pack32 xs (strbuf-new 64)))
+(def- pack32 ((xs (list int)) (o !strbuf)) -> str
+  (if (null xs) (strbuf-to-str o) (pack32 (cdr xs) (strbuf-push-u32! o (car xs)))))
+(def- u64s ((xs (list int))) -> str (pack64 xs (strbuf-new 64)))
+(def- pack64 ((xs (list int)) (o !strbuf)) -> str
+  (if (null xs) (strbuf-to-str o) (pack64 (cdr xs) (strbuf-push-u64! o (car xs)))))
+(def- poke32 ((s str) (o i64) (v int)) -> str (cat (sub s 0 o) (cat (u32s (list v)) (sub s (fx+ o 4) (len s)))))
+(def- poke64 ((s str) (o i64) (v int)) -> str (cat (sub s 0 o) (cat (u64s (list v)) (sub s (fx+ o 8) (len s)))))
+(def- f32bits ((x f64)) -> int (f64->f32-bits x))
+
+;; The default shape: two rows, two dense columns, two tables, one history of three, one label.
+(def- cfg () -> w/DwCfg
+  (w/make-dwcfg 2 2 2 1 3 1 1 0 2 8 8 4096 (list 17 5) 42
+                (list 0 (f32bits 1.0)) (list (f32bits 1.0) (f32bits 0.5))))
+(def- cfg-with ((backend int) (repeat int)) -> w/DwCfg
+  (w/dwcfg-with-repeat (w/dwcfg-with-backend (cfg) backend) repeat))
+
+;; A frame from seven encoded columns, with contiguous offsets computed from their sizes.
+(def- frame-of ((g w/DwCfg) (flags int) (sparse int) (uhm int) (cols (list str))) -> str
+  (let* ((sizes (col-sizes cols))
+         (offs (offsets sizes 120 nil))
+         (total (fx+ 120 (sum-i64 sizes)))
+         (head (cat (u32s (list 1464093761 1 120 flags (w/dwcfg-batch-size g) (w/dwcfg-d-dense g)
+                                (w/dwcfg-n-tables g) (w/dwcfg-n-uhm-seqs g) (w/dwcfg-uhm-max-len g)
+                                (w/dwcfg-n-task-labels g)))
+                    (cat (u64s (list sparse uhm total)) (u64s offs)))))
+    (join-cols (cons head cols))))
+(def- col-sizes ((cols (list str))) -> (list i64)
+  (if (null cols) nil (cons (len (car cols)) (col-sizes (cdr cols)))))
+(def- offsets ((sizes (list i64)) (at i64) (acc (list int))) -> (list int)
+  (if (null sizes) (reverse acc) (offsets (cdr sizes) (fx+ at (car sizes)) (cons at acc))))
+(def- sum-i64 ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (sum-i64 (cdr xs)))))
+(def- join-cols ((cols (list str))) -> str (join-cols-buf cols (strbuf-new 65536)))
+(def- join-cols-buf ((cols (list str)) (o !strbuf)) -> str (if (null cols) (strbuf-to-str o) (join-cols-buf (cdr cols) (strbuf-push-str! o (car cols)))))
+
+;; Raw columns of batch k. Labels name the batch, sparse ids cross both tables and the first
+;; history is longer than the output, so truncation has something to do.
+(def- raw-cols ((k i64)) -> (list str)
+  (list (u32s (list (f32bits (f64 k)) (f32bits 2.0) (f32bits -3.0) (f32bits 1000000.0)))
+        (u32s (list 0 2 3 3 5))
+        (u64s (list (+ 100 k) 18446744073709551615 7 123456789012345 5))
+        (u32s (list 4 1))
+        (u64s (list 11 12 13 14 (+ 1000 k)))
+        (u32s (list (f32bits (f64 k)) (f32bits 0.25)))
+        (u32s (list (f32bits 1.0) (f32bits 2.0)))))
+(def- frame ((k i64)) -> str (frame-of (cfg) 16777216 5 5 (raw-cols k)))
+(def- frames ((k i64) (n i64)) -> (list str) (if (fx>= k n) nil (cons (frame k) (frames (fx+ k 1) n))))
+
+;; Runs of one lane each: a valid RLE body for any raw column of fixed width.
+(def- rle ((raw str) (width i64)) -> str
+  (cat (u32s (list (fx/ (len raw) width))) (rle-runs raw width 0)))
+(def- rle-runs ((raw str) (width i64) (at i64)) -> str
+  (if (fx>= at (len raw))
+    ""
+    (cat (cat (u32s (list 1)) (sub raw at (fx+ at width))) (rle-runs raw width (fx+ at width)))))
+
+;; LSB-first bitpacking of small values, with the width byte the wire carries.
+(def- bitpack ((xs (list i64)) (bits i64)) -> str
+  (bp-bytes xs bits 0 0 (strbuf-push-byte! (strbuf-new 64) bits)))
+(def- bp-bytes ((xs (list i64)) (bits i64) (acc i64) (have i64) (o !strbuf)) -> str
+  (cond
+    ((fx>= have 8) (bp-bytes xs bits (fxshr acc 8) (fx- have 8) (strbuf-push-byte! o (fxand acc 255))))
+    ((null xs) (if (fx= have 0) (strbuf-to-str o) (strbuf-to-str (strbuf-push-byte! o (fxand acc 255)))))
+    (t (bp-bytes (cdr xs) bits (fxor acc (fxshl (car xs) have)) (fx+ have bits) o))))
+
+;; Opens and starts a stream that must succeed.
+(def- opened ((s Script) (x Mock) (g w/DwCfg)) -> (c/DwStream Script Mock)
+  (let ((r (c/dw-stream-create s x g)))
+    (if (fx= (c/dwresult-status r) 0) (c/dwresult-stream r) (error "FAILED: create"))))
+(def- started ((s Script) (x Mock) (g w/DwCfg)) -> (c/DwStream Script Mock)
+  (let ((r (m/dw-stream-start (opened s x g))))
+    (if (fx= (c/dwresult-status r) 0) (c/dwresult-stream r) (error "FAILED: start"))))
+(def- pumped ((st (c/DwStream Script Mock))) -> (c/DwStream Script Mock)
+  (c/dwresult-stream (m/dw-stream-pump st)))
+
+;; Tracked bytes at a slab pointer, for checking what a consumer would read.
+(def- slab-bytes ((st (c/DwStream Script Mock)) (a int) (n i64)) -> str
+  (let* ((x (c/dwstream-driver st)) (base (home x (list 'host 'pinned 'dev) a n)))
+    (if (null base) "" (fetch x base a n))))
+(def- slab-u64s ((st (c/DwStream Script Mock)) (a int) (n i64)) -> (list int)
+  (words64 (slab-bytes st a (fx* n 8)) 0 n))
+(def- words64 ((s str) (i i64) (n i64)) -> (list int)
+  (if (fx>= i n) nil (cons (bytes-u64-at s (fx* i 8)) (words64 s (fx+ i 1) n))))
+(def- slab-u32s ((st (c/DwStream Script Mock)) (a int) (n i64)) -> (list int)
+  (words32 (slab-bytes st a (fx* n 4)) 0 n))
+(def- words32 ((s str) (i i64) (n i64)) -> (list int)
+  (if (fx>= i n) nil (cons (bytes-u32-at s (fx* i 4)) (words32 s (fx+ i 1) n))))
+
+;;; ---- Scalars, plans and decoding ----
+
+;; Hash values stay inside their table over a deterministic sweep, including wrapped ids.
+(def- hash-sweep ((i i64) (x int)) -> i64
+  (if (fx>= i 2000)
+    1
+    (let* ((rows (+ (u64-rem x 100000) 1))
+           (got (w/dw-hash-ref x (* x 3) rows)))
+      (if (and (>= got 0) (< got rows))
+        (hash-sweep (fx+ i 1) (u64+ (u64* x 6364136223846793005) 1442695040888963407))
+        (error "FAILED: hash escaped its table")))))
+
+;; The three scalar references, with the exact values the C reference produces.
+(def- test-scalars () -> i64
+  (total
+    (list
+      (same "status codes"
+            (list (w/rt-dw-ok) (w/rt-dw-again) (w/rt-dw-eof) (w/rt-dw-invalid) (w/rt-dw-io) (w/rt-dw-format)
+                  (w/rt-dw-limit) (w/rt-dw-nomem) (w/rt-dw-cuda-error) (w/rt-dw-unavailable) (w/rt-dw-busy)
+                  (w/rt-dw-stopped))
+            (list 0 1 2 -1 -2 -3 -4 -5 -6 -7 -8 -9))
+      (same "hash" (list (w/dw-hash-ref 0 0 17) (w/dw-hash-ref 123 42 17)
+                         (w/dw-hash-ref 18446744073709551615 42 17) (w/dw-hash-ref 7 42 17)
+                         (w/dw-hash-ref 123456789012345 42 5) (w/dw-hash-ref 9 9 0)
+                         (w/dw-hash-ref -1 42 17))
+            (list 0 4 14 16 2 0 14))
+      (hash-sweep 0 88172645463325252)
+      (same "dense"
+            (list (w/dw-dense-ref-bits 0 0 1065353216)
+                  (w/dw-dense-ref-bits 1084227584 0 1065353216)
+                  (w/dw-dense-ref-bits 2143289344 0 1065353216)
+                  (w/dw-dense-ref-bits 2139095040 1065353216 1056964608)
+                  (w/dw-dense-ref-bits 3212836864 0 1065353216)
+                  (w/dw-dense-ref-bits (f32bits 1000000.0) (f32bits 1.0) (f32bits 0.5))
+                  (w/dw-dense-ref-bits (f32bits 2.0) (f32bits 1.0) (f32bits 0.5))
+                  (w/dw-dense-ref-bits 0 2139095039 1065353216)
+                  (w/dw-dense-ref-bits 0 4286578687 1065353216))
+            (list 0 16357 0 48896 0 16589 15690 49440 16672))
+      (same "history truncates" (w/dw-uhm-ref 3 (list 1 2 3 4 5)) (list 3 4 5))
+      (same "history pads" (w/dw-uhm-ref 4 (list 7)) (list 7 0 0 0))
+      (same "history empty" (list (w/dw-uhm-ref 0 (list 7)) (w/dw-uhm-ref 2 nil)) (list nil (list 0 0)))
+      (same "ring slots" (list (w/dw-host-slot 0) (w/dw-host-slot 4) (w/dw-host-slot 18446744073709551615)
+                               (w/dw-slab-slot 3) (w/dw-slab-slot 18446744073709551615))
+            (list 0 1 0 1 1))
+      (same "callback codes"
+            (list (w/dw-norm-cb-rc 2 nil) (w/dw-norm-cb-rc 1 nil) (w/dw-norm-cb-rc 99 nil)
+                  (w/dw-norm-cb-rc -99 nil) (w/dw-norm-cb-rc 2 t) (w/dw-norm-cb-rc -3 t))
+            (list 2 -2 -2 -99 -2 -3))
+      (same "grids" (list (w/dw-cuda-blocks 0) (w/dw-cuda-blocks 1) (w/dw-cuda-blocks 256)
+                          (w/dw-cuda-blocks 257) (w/dw-cuda-blocks 16776960)
+                          (w/dw-cuda-blocks 18446744073709551615))
+            (list 0 1 1 2 65535 65535)))))
+
+;; The plan of a config that must succeed.
+(def- plan-of ((g w/DwCfg)) -> w/DwPlan
+  (let ((p (cdr (w/dw-plan g)))) (if (null p) (error "FAILED: no plan") p)))
+
+;; One bent config and the status it must earn.
+(def- plan-cases ((xs (list any))) -> i64
+  (if (null xs)
+    0
+    (fx+ (same (nth 0 (car xs)) (car (w/dw-plan (nth 1 (car xs)))) (nth 2 (car xs)))
+         (plan-cases (cdr xs)))))
+
+;; Every config guard, including which status wins when limits and arrays both fail.
+(def- test-plan () -> i64
+  (let* ((g (cfg)) (p (plan-of g)) (sz (w/dw-alloc-sizes p g)))
+    (total
+      (list
+        (same "input layout" (list (w/dwplan-input-at p) (w/dwplan-input-bytes p))
+              (list (list 0 256 512 768 1024 1280 1536) 1792))
+        (same "stage layout" (list (w/dwplan-stage-at p) (w/dwplan-stage-bytes p))
+              (list (list 0 0 256 512 768 0 0) 1024))
+        (same "output layout" (list (w/dwplan-output-at p) (w/dwplan-output-bytes p))
+              (list (list 0 256 512 768 1024 1280 0) 1536))
+        (same "counts" (list (w/dwplan-dense p) (w/dwplan-sparse-rows p) (w/dwplan-uhm-rows p)
+                             (w/dwplan-uhm-cells p) (w/dwplan-labels p) (w/dwplan-offset-width p))
+              (list 4 4 2 6 2 4))
+        (same "sizes" (list (w/dwallocsizes-options sz) (w/dwallocsizes-indices sz)
+                            (w/dwallocsizes-host-ring sz) (w/dwallocsizes-slab-ring sz) (w/dwallocsizes-stage sz))
+              (list 32 280 5376 3072 1024))
+        (same "options bytes" (w/dw-pack-options g)
+              (cat (u32s (list 0 (f32bits 1.0) (f32bits 1.0) (f32bits 0.5))) (u64s (list 17 5))))
+        (plan-cases
+          (list
+            (list "batch 0" (w/dwcfg-with-batch-size g 0) -1)
+            (list "batch past u32" (w/dwcfg-with-batch-size g 4294967296) -1)
+            (list "negative dense" (w/dwcfg-with-d-dense g -1) -1)
+            (list "backend 3" (w/dwcfg-with-backend g 3) -1)
+            (list "repeat 2" (w/dwcfg-with-repeat g 2) -1)
+            (list "dtype 3" (w/dwcfg-with-sparse-offset-dtype g 3) -1)
+            (list "no mean" (w/dwcfg-with-mean g nil) -1)
+            (list "no deviations" (w/dwcfg-with-inv-std g nil) -1)
+            (list "no rows" (w/dwcfg-with-table-rows g nil) -1)
+            (list "ids without tables"
+                  (w/dwcfg-with-table-rows (w/dwcfg-with-n-tables g 0) nil) -1)
+            (list "history ids without histories" (w/dwcfg-with-n-uhm-seqs g 0) -1)
+            (list "frame below a header" (w/dwcfg-with-max-frame-bytes g 119) -1)
+            (list "seed past u64" (w/dwcfg-with-hash-seed g 18446744073709551616) -1)
+            (list "row 0" (w/dwcfg-with-table-rows g (list 0 5)) -1)
+            (list "row past i64" (w/dwcfg-with-table-rows g (list 9223372036854775808 5)) -1)
+            (list "short rows" (w/dwcfg-with-table-rows g (list 17)) -1)
+            (list "NaN mean" (w/dwcfg-with-mean g (list 2143289344 0)) -1)
+            (list "infinite deviation" (w/dwcfg-with-inv-std g (list 2139095040 0)) -1)
+            (list "short means" (w/dwcfg-with-mean g (list 0)) -1)
+            (list "frame past ptrdiff" (w/dwcfg-with-max-frame-bytes g 9223372036854775808) -4)
+            (list "sparse ids past words" (w/dwcfg-with-max-sparse-ids g 8589934593) -4)
+            (list "history ids past words" (w/dwcfg-with-max-uhm-ids g 8589934593) -4)
+            (list "i32 offsets overflow" (w/dwcfg-with-max-sparse-ids g 2147483648) -4)
+            (list "dense past 64 GiB beats short arrays"
+                  (w/dwcfg-with-d-dense (w/dwcfg-with-batch-size g 200000) 200000) -4)
+            (list "history cells wrap u64"
+                  (w/dwcfg-with-uhm-max-len
+                    (w/dwcfg-with-n-uhm-seqs (w/dwcfg-with-batch-size g 4294967295) 4294967295)
+                    4294967295)
+                  -4)
+            (list "empty columns plan"
+                  (w/make-dwcfg 1 0 0 0 0 0 1 0 4 0 0 120 nil 0 nil nil) 0)
+            (list "i64 offsets" (w/dwcfg-with-sparse-offset-dtype g 4) 0)))))))
+
+;; The status of decoding one bent frame under the default config.
+(def- decode-status ((s str)) -> i64 (car (w/dw-decode-frame (plan-of (cfg)) (cfg) s)))
+(def- decode-cases ((xs (list any))) -> i64
+  (if (null xs)
+    0
+    (fx+ (same (nth 0 (car xs)) (decode-status (nth 1 (car xs))) (nth 2 (car xs)))
+         (decode-cases (cdr xs)))))
+
+;; A frame whose columns use every codec: RLE floats, bitpacked offsets and lengths, RLE ids.
+(def- codec-frame () -> str
+  (let* ((cols (raw-cols 1))
+         (flags (fx+ 16777216 (fx+ 1 (fx+ (fxshl 4 3) (fx+ (fxshl 1 6) (fx+ (fxshl 4 9) (fxshl 1 15))))))))
+    (frame-of (cfg) flags 5 5
+              (list (rle (nth 0 cols) 4) (bitpack (list 0 2 3 3 5) 3) (rle (nth 2 cols) 8)
+                    (bitpack (list 4 1) 3) (nth 4 cols) (rle (nth 5 cols) 4) (nth 6 cols)))))
+
+;; Decoding, including the exact host columns and every malformed shape the wire can take.
+(def- test-decode () -> i64
+  (let* ((g (cfg))
+         (p (plan-of g))
+         (good (frame 1))
+         (r (w/dw-decode-frame p g good))
+         (got (cdr r))
+         (codec (cdr (w/dw-decode-frame p g (codec-frame)))))
+    (if (or (null got) (null codec))
+      (error "FAILED: a good frame didn't decode")
+      (total
+        (list
+          (same "decoded counts" (list (car r) (w/dwdecoded-sparse-ids got) (w/dwdecoded-uhm-ids got))
+                (list 0 5 5))
+          (same "history prefix" (nth 3 (w/dwdecoded-columns got)) (u64s (list 0 4 5)))
+          (same "codecs match raw" (w/dwdecoded-columns codec) (w/dwdecoded-columns got))
+          (same "CPU transform" (w/dw-cpu-transform p g (w/dwdecoded-columns got))
+                (list (cat (sub (u32s (list 16177 15690)) 0 2)
+                           (cat (sub (u32s (list 15690)) 0 2)
+                                (cat (sub (u32s (list 0)) 0 2) (sub (u32s (list 16589)) 0 2))))
+                      (u32s (list 0 2 3 3 5))
+                      (u64s (list 5 14 16 2 0))
+                      (u64s (list 12 13 14 1001 0 0))
+                      (u32s (list (f32bits 1.0) (f32bits 0.25)))
+                      (u32s (list (f32bits 1.0) (f32bits 2.0)))))
+          (decode-cases
+            (list
+              (list "short" (sub good 0 119) -3)
+              (list "magic" (poke32 good 0 1) -3)
+              (list "version" (poke32 good 4 2) -3)
+              (list "header bytes" (poke32 good 8 64) -3)
+              (list "frame bytes" (poke64 good 56 999) -3)
+              (list "extra flag" (poke32 good 12 (fx+ 16777216 33554432)) -3)
+              (list "offset width flag" (poke32 good 12 0) -3)
+              (list "unknown codec" (poke32 good 12 (fx+ 16777216 2)) -3)
+              (list "bitpacked floats" (poke32 good 12 (fx+ 16777216 4)) -3)
+              (list "shape" (poke32 good 16 3) -3)
+              (list "sparse limit" (poke64 good 40 9) -4)
+              (list "history limit" (poke64 good 48 9) -4)
+              (list "first offset" (poke64 good 64 121) -3)
+              (list "offset backwards" (poke64 good 72 100) -3)
+              (list "offset past end" (poke64 good 72 9999) -3)
+              (list "raw length" (poke64 good 72 140) -3)
+              (list "CSR leader" (poke32 good 136 1) -3)
+              (list "CSR order" (poke32 good 144 1) -3)
+              (list "CSR sentinel" (poke32 good 152 4) -3)
+              (list "history sum" (poke32 good 196 3) -3)
+              (list "history length past i32" (poke32 good 196 2147483648) -3)))
+          (same "frame cap beats columns"
+                (car (w/dw-decode-frame p (w/dwcfg-with-max-frame-bytes g 200) good)) -4)
+          (same "column codecs"
+                (list (w/dw-decode-column 0 4 1 nil (u32s (list 0)))
+                      (w/dw-decode-column 0 4 4 nil (bitpack nil 3))
+                      (w/dw-decode-column 3 4 1 nil (cat (u32s (list 1 0)) (u32s (list 9))))
+                      (w/dw-decode-column 3 4 1 nil (cat (u32s (list 1 4)) (u32s (list 9))))
+                      (w/dw-decode-column 3 4 4 nil (cat (u32s (list 0)) ""))
+                      (w/dw-decode-column 5 4 4 nil (poke32 (bitpack (list 0 2 3 3 5) 3) 0 255))
+                      (w/dw-decode-column 5 4 4 nil (cat (bitpack (list 0 2 3 3 5) 3) "x")))
+                (list "" "" nil nil nil nil nil))
+          (same "bitpack padding"
+                (w/dw-decode-column 5 4 4 nil
+                                    (cat (sub (bitpack (list 0 2 3 3 5) 3) 0 2)
+                                         (sub (u32s (list 255)) 0 1)))
+                nil))))))
+
+;; The submit plan's copies, argument rows and grids at readable addresses.
+(def- test-submit () -> i64
+  (let* ((g (cfg))
+         (p (plan-of g))
+         (v (w/dw-bind-view p g 1048576 2 7 5))
+         (s (w/dw-cuda-submit-plan p g 2097152 3145728 4194304 5 5 v)))
+    (total
+      (list
+        (same "view" (list (w/dwslab-base v) (w/dwslab-bytes v) (w/dwslab-sequence v) (w/dwslab-offsets v)
+                           (w/dwslab-backend v) (w/dwslab-dense v) (w/dwslab-weights v))
+              (list 1048576 1536 7 (list 0 256 512 768 1024 1280) 2 1048576 1049856))
+        (same "arguments" (arg-rows (w/dwslab-args v))
+              (list (list 1048576 4 8 0) (list 1048832 5 2 0) (list 1049088 5 4 0)
+                    (list 1049344 6 4 0) (list 1049600 2 0 0) (list 1049856 2 0 0)))
+        (same "copy destinations" (w/dwsubmit-copy-dst s)
+              (list 2097152 1048832 2097408 2097664 2097920 1049600 1049856))
+        (same "copy sources" (w/dwsubmit-copy-src s)
+              (list 4194304 4194560 4194816 4195072 4195328 4195584 4195840))
+        (same "copy sizes" (w/dwsubmit-copy-bytes s) (list 16 20 40 24 40 8 8))
+        (same "dense kernel" (w/dwsubmit-dense-args s)
+              (list 2097152 4 3145728 2 3145736 2 1048576 4 0))
+        (same "hash kernel" (w/dwsubmit-hash-args s)
+              (list 2097408 5 1048832 5 3145744 2 1049088 5 2 42 0 0))
+        (same "history kernel" (w/dwsubmit-uhm-args s) (list 2097664 3 2097920 5 1049344 6 3 0))
+        (same "grids" (list (w/dwsubmit-blocks s) (w/dwsubmit-offset-i64 s)) (list (list 1 1 1) 0))
+        (same "read wants"
+              (list (w/dw-read-want 0 120 0 50 50) (w/dw-read-want 0 120 10 50 50)
+                    (w/dw-read-want 0 120 0 40 50) (w/dw-read-want 1 120 20 0 0)
+                    (w/dw-read-want 1 120 120 0 0))
+              (list (cons 2 0) (cons -3 0) (cons 0 10) (cons 0 100) (cons -1 0)))))))
+(def- arg-rows ((xs (list w/DwPtrArg))) -> (list any)
+  (if (null xs)
+    nil
+    (cons (list (w/dwptrarg-ptr (car xs)) (w/dwptrarg-numel (car xs))
+                (w/dwptrarg-dtype (car xs)) (w/dwptrarg-flags (car xs)))
+          (arg-rows (cdr xs)))))
+;;; ---- CPU streams ----
+
+;; Acquires a batch that must be ready, returning its slab and the next stream.
+(def- take ((st (c/DwStream Script Mock)) (stream int)) -> (pair w/DwSlab (c/DwStream Script Mock))
+  (let* ((r (m/dw-stream-acquire st stream)) (slab (c/dwresult-slab r)))
+    (if (or (not (fx= (c/dwresult-status r) 0)) (null slab))
+      (error (cat "FAILED: acquire gave " (str (c/dwresult-status r))))
+      (cons slab (c/dwresult-stream r)))))
+
+;; Releases a lease that must succeed.
+(def- give ((st (c/DwStream Script Mock)) (slab w/DwSlab)) -> (c/DwStream Script Mock)
+  (let ((r (m/dw-stream-release st slab)))
+    (if (fx= (c/dwresult-status r) 0) (c/dwresult-stream r)
+        (error (cat "FAILED: release gave " (str (c/dwresult-status r)))))))
+
+;; The batch a slab names, from its first label.
+(def- batch-of ((st (c/DwStream Script Mock)) (slab w/DwSlab)) -> i64
+  (let ((x (f32-bits->f64 (nth 0 (slab-u32s st (w/dwslab-labels slab) 1)))))
+    (fx+ (dw-fx-int x) 0)))
+(def- dw-fx-int ((x f64)) -> i64 (w/dw-fx (f64->int x)))
+
+;; Three batches in order, with exact slab contents, lease rules and EOF after the last one.
+(def- test-cpu () -> i64
+  (let* ((st0 (started (frames-source (frames 0 3)) (mock) (cfg)))
+         (early (m/dw-stream-acquire st0 0))
+         (bad-stream (m/dw-stream-acquire (c/dwresult-stream early) 777000))
+         (st1 (pumped (c/dwresult-stream bad-stream)))
+         (a (take st1 0))
+         (slab (car a))
+         (st2 (cdr a))
+         (busy (m/dw-stream-destroy st2))
+         (wrong (m/dw-stream-release (c/dwresult-stream busy)
+                                     (w/dwslab-with-base slab (+ (w/dwslab-base slab) 256))))
+         (stale (m/dw-stream-release (c/dwresult-stream wrong) (w/dwslab-with-sequence slab 9)))
+         (st3 (pumped (give (c/dwresult-stream stale) slab)))
+         (b (take st3 0))
+         (st4 (pumped (give (cdr b) (car b))))
+         (d (take st4 0))
+         (st5 (pumped (give (cdr d) (car d))))
+         (eof (m/dw-stream-acquire st5 0))
+         (gone (m/dw-stream-destroy (c/dwresult-stream eof)))
+         (st6 (c/dwresult-stream gone)))
+    (total
+      (list (same "polling before workers" (c/dwresult-status early) 1)
+            (same "CPU wants stream 0" (c/dwresult-status bad-stream) -1)
+            (same "prefetch" (list (c/dwstream-produced st1) (c/dwstream-published st1)
+                                   (c/dwstream-host-done st1))
+                  (list 3 2 2))
+            (same "first slab" (list (w/dwslab-sequence slab) (w/dwslab-bytes slab) (w/dwslab-backend slab)
+                                     (w/dwslab-offsets slab) (u64-rem (w/dwslab-base slab) 256))
+                  (list 0 1536 1 (list 0 256 512 768 1024 1280) 0))
+            (same "sparse buckets" (slab-u64s st2 (w/dwslab-sparse-ids slab) 5) (list 13 14 16 2 0))
+            (same "history" (slab-u64s st2 (w/dwslab-uhm-ids slab) 6) (list 12 13 14 1000 0 0))
+            (same "offsets in slab" (slab-u32s st2 (w/dwslab-sparse-offsets slab) 5) (list 0 2 3 3 5))
+            (same "busy destroy" (c/dwresult-status busy) -8)
+            (same "wrong base" (c/dwresult-status wrong) -1)
+            (same "stale sequence" (c/dwresult-status stale) -1)
+            (same "sequence order" (list (w/dwslab-sequence (car b)) (batch-of (cdr b) (car b))
+                                         (w/dwslab-sequence (car d)) (batch-of (cdr d) (car d))
+                                         (= (w/dwslab-base (car d)) (w/dwslab-base slab)))
+                  (list 1 1 2 2 t))
+            (same "EOF after batches" (c/dwresult-status eof) 2)
+            (same "destroy" (list (c/dwresult-status gone) (script-closes (c/dwstream-source st6))) (list 0 1))
+            (same "use after destroy"
+                  (list (c/dwresult-status (m/dw-stream-acquire st6 0))
+                        (c/dwresult-status (m/dw-stream-destroy st6))
+                        (c/dwresult-status (m/dw-stream-start st6))
+                        (c/dwresult-status (m/dw-stream-release st6 slab)))
+                  (list -1 -1 -1 -1))
+            (clean "CPU" (c/dwstream-driver st6))))))
+
+;; A fast source can't run ahead of the rings: two slabs published, three host slots held.
+(def- test-prefetch () -> i64
+  (let* ((st1 (pumped (started (frames-source (frames 0 12)) (mock) (cfg))))
+         (a (take st1 0))
+         (b (take (cdr a) 0))
+         (none (m/dw-stream-acquire (cdr b) 0))
+         (st2 (pumped (give (c/dwresult-stream none) (car a))))
+         (d (take st2 0))
+         (st3 (c/dwresult-stream (m/dw-stream-destroy (give (give (cdr d) (car b)) (car d))))))
+    (total (list (same "rings bound prefetch"
+                       (list (c/dwstream-produced st1) (c/dwstream-host-done st1) (c/dwstream-published st1)
+                             (script-reads (c/dwstream-source st1)))
+                       (list 5 2 2 5))
+                 (same "both slabs leased" (c/dwresult-status none) 1)
+                 (same "release admits one more"
+                       (list (c/dwstream-published st2) (w/dwslab-sequence (car d)) (batch-of (cdr d) (car d)))
+                       (list 3 2 2))
+                 (clean "prefetch" (c/dwstream-driver st3))))))
+
+;; Repeat rewinds a nonempty shard, ends an empty one, and reports rewind failures in kind.
+(def- test-repeat () -> i64
+  (let* ((st1 (pumped (started (frames-source (frames 0 2)) (mock) (cfg-with 1 1))))
+         (a (take st1 0))
+         (st2 (pumped (give (cdr a) (car a))))
+         (b (take st2 0))
+         (st3 (pumped (give (cdr b) (car b))))
+         (d (take st3 0))
+         (st4 (c/dwresult-stream (m/dw-stream-destroy (give (cdr d) (car d)))))
+         (empty (pumped (started (script nil) (mock) (cfg-with 1 1))))
+         (eof (m/dw-stream-acquire empty 0))
+         (st5 (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream eof))))
+         (bad (pumped (started (script-with-reset-rc (frames-source (frames 0 1)) -3) (mock) (cfg-with 1 1))))
+         (e (take bad 0))
+         (after (m/dw-stream-acquire (pumped (give (cdr e) (car e))) 0))
+         (st6 (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream after))))
+         (positive (pumped (started (script-with-reset-rc (frames-source (frames 0 1)) 2) (mock) (cfg-with 1 1))))
+         (f (take positive 0))
+         (after2 (m/dw-stream-acquire (pumped (give (cdr f) (car f))) 0))
+         (st7 (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream after2)))))
+    (total (list (same "repeated batches" (list (w/dwslab-sequence (car d)) (batch-of (cdr d) (car d))
+                                                (> (script-resets (c/dwstream-source st4)) 0))
+                       (list 2 0 t))
+                 (same "empty repeat ends" (c/dwresult-status eof) 2)
+                 (same "rewind error follows its batch" (c/dwresult-status after) -3)
+                 (same "positive rewind is IO" (c/dwresult-status after2) -2)
+                 (clean "repeat" (c/dwstream-driver st4))
+                 (clean "empty repeat" (c/dwstream-driver st5))
+                 (clean "rewind error" (c/dwstream-driver st6))
+                 (clean "positive rewind" (c/dwstream-driver st7))))))
+
+;; One scripted failure after one good batch: the batch arrives first, then the exact status.
+(def- error-after ((item (pair i64 str))) -> (pair i64 Mock)
+  (let* ((st1 (pumped (started (script (list (cons 0 (frame 0)) item)) (mock) (cfg))))
+         (a (take st1 0))
+         (r (m/dw-stream-acquire (pumped (give (cdr a) (car a))) 0))
+         (st2 (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream r)))))
+    (cons (c/dwresult-status r) (c/dwstream-driver st2))))
+
+;; Every input status, plus decode failures and a stop that lands between read and commit.
+(def- test-input-errors () -> i64
+  (let* ((io (error-after (cons -2 "")))
+         (format (error-after (cons 0 "short")))
+         (limit (error-after (cons 0 (poke64 (frame 1) 40 9))))
+         (again (error-after (cons 1 "")))
+         (odd (error-after (cons -99 "")))
+         (stopped-src (error-after (cons -9 "")))
+         (st0 (started (frames-source (frames 0 3)) (mock) (cfg)))
+         (read (m/dw-producer-step st0))
+         (st1 (c/dwresult-stream (m/dw-stream-stop (c/dwresult-stream read))))
+         (commit (m/dw-producer-step st1))
+         (up (m/dw-uploader-step (c/dwresult-stream commit)))
+         (r (m/dw-stream-acquire (c/dwresult-stream up) 0))
+         (st2 (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream r)))))
+    (total (list (same "input statuses" (list (car io) (car format) (car limit) (car again) (car odd)
+                                              (car stopped-src))
+                       (list -2 -3 -4 -2 -99 -9))
+                 (same "stop during a read"
+                       (list (c/dwresult-status read) (c/dwresult-status commit)
+                             (c/dwstream-produced (c/dwresult-stream commit))
+                             (c/dwstream-input-status (c/dwresult-stream commit))
+                             (c/dwresult-status r))
+                       (list 3 2 0 -9 -9))
+                 (clean "io error" (cdr io))
+                 (clean "format error" (cdr format))
+                 (clean "stopped" (c/dwstream-driver st2))))))
+
+;; Destroying before start, and starting twice.
+(def- test-unstarted () -> i64
+  (let* ((st0 (opened (frames-source (frames 0 1)) (mock) (cfg)))
+         (r (m/dw-stream-acquire st0 0))
+         (gone (m/dw-stream-destroy (c/dwresult-stream r)))
+         (st1 (started (frames-source (frames 0 1)) (mock) (cfg)))
+         (twice (m/dw-stream-start st1))
+         (st2 (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream twice)))))
+    (total (list (same "unstarted" (list (c/dwresult-status r) (c/dwresult-status gone)
+                                         (script-closes (c/dwstream-source (c/dwresult-stream gone))))
+                       (list -1 0 1))
+                 (same "second start" (c/dwresult-status twice) -1)
+                 (clean "unstarted" (c/dwstream-driver (c/dwresult-stream gone)))
+                 (clean "second start" (c/dwstream-driver st2))))))
+;;; ---- Creation failures and CUDA ----
+
+;; One failed creation: its status, an unclosed source and nothing left in the mock.
+(def- create-fails ((label str) (x Mock) (g w/DwCfg) (want i64)) -> i64
+  (let* ((r (c/dw-stream-create (frames-source (frames 0 1)) x g)) (st (c/dwresult-stream r)))
+    (total (list (same (cat label " status") (c/dwresult-status r) want)
+                 (same (cat label " source stays caller-owned") (script-closes (c/dwstream-source st)) 0)
+                 (ck (cat label " invalid") (not (c/dwstream-valid st)))
+                 (clean label (c/dwstream-driver st))))))
+
+;; Every allocation and setup step can fail without leaking or closing the source.
+(def- test-create-failures () -> i64
+  (total
+    (list (create-fails "control" (fail (mock) "control-alloc" 1) (cfg) -5)
+          (create-fails "mutex" (fail (mock) "mutex-init" 1) (cfg) -2)
+          (create-fails "condition" (fail (mock) "cond-init" 1) (cfg) -2)
+          (create-fails "pipe" (fail (mock) "pipe" 1) (cfg) -2)
+          (create-fails "options" (fail (mock) "host-alloc" 1) (cfg) -5)
+          (create-fails "host ring" (fail (mock) "host-alloc" 2) (cfg) -5)
+          (create-fails "CPU slabs" (fail (mock) "host-alloc" 3) (cfg) -5)
+          (create-fails "bad plan" (mock) (w/dwcfg-with-batch-size (cfg) 0) -1)
+          (create-fails "limit plan" (mock) (w/dwcfg-with-max-sparse-ids (cfg) 8589934593) -4)
+          (create-fails "explicit CUDA missing" (mock) (cfg-with 2 0) -7)
+          (create-fails "old GPU missing" (mock-with-major (cuda-mock) 7) (cfg-with 2 0) -7)
+          (create-fails "no current context" (mock-with-current (cuda-mock) 0) (cfg-with 2 0) -7)
+          (create-fails "JIT" (fail (cuda-mock) "module" 1) (cfg-with 0 0) -6)
+          (create-fails "kernel" (fail (cuda-mock) "function" 2) (cfg-with 2 0) -6)
+          (create-fails "pinned" (fail (cuda-mock) "pinned" 1) (cfg-with 2 0) -6)
+          (create-fails "slabs" (fail (cuda-mock) "dev-alloc" 1) (cfg-with 2 0) -6)
+          (create-fails "staging" (fail (cuda-mock) "dev-alloc" 2) (cfg-with 2 0) -6)
+          (create-fails "device options" (fail (cuda-mock) "dev-alloc" 3) (cfg-with 2 0) -6)
+          (create-fails "options copy" (fail (cuda-mock) "h2d" 1) (cfg-with 2 0) -6)
+          (create-fails "copy stream" (fail (cuda-mock) "stream" 1) (cfg-with 2 0) -6)
+          (create-fails "input event" (fail (cuda-mock) "event" 1) (cfg-with 2 0) -6)
+          (create-fails "slab event" (fail (cuda-mock) "event" 4) (cfg-with 2 0) -6)
+          (let* ((no-read (c/dw-stream-create (script-with-caps (script nil) 6) (mock) (cfg)))
+                 (no-reset (c/dw-stream-create (script-with-caps (script nil) 5) (mock) (cfg-with 1 1)))
+                 (odd-repeat (c/dw-stream-create (script-with-caps (script nil) 5) (mock)
+                                                 (w/dwcfg-with-repeat (cfg) 2))))
+            (same "vtable guards" (list (c/dwresult-status no-read) (c/dwresult-status no-reset)
+                                        (c/dwresult-status odd-repeat)
+                                        (count-of (c/dwstream-driver (c/dwresult-stream no-read)) "control-alloc"))
+                  (list -1 -1 -1 0)))
+          (let* ((r (c/dw-stream-create (src/dw-source-mem-open (frame 0) 260) (mock) (cfg)))
+                 (st (c/dwresult-stream r))
+                 (gone (m/dw-stream-destroy st)))
+            (total (list (same "memory source skips scratch"
+                               (list (c/dwresult-status r) (c/dwstream-scratch st)
+                                     (count-of (c/dwstream-driver st) "host-alloc"))
+                               (list 0 0 3))
+                         (clean "memory source" (c/dwstream-driver (c/dwresult-stream gone)))))))))
+
+;; Backend choice: AUTO falls back only when CUDA is unavailable, never when it fails.
+(def- test-backend () -> i64
+  (let* ((a (opened (frames-source (frames 0 1)) (mock) (cfg-with 0 0)))
+         (b (opened (frames-source (frames 0 1)) (mock-with-major (cuda-mock) 7) (cfg-with 0 0)))
+         (d (opened (frames-source (frames 0 1)) (fail (cuda-mock) "cuda-init" 1) (cfg-with 0 0)))
+         (e (opened (frames-source (frames 0 1)) (cuda-mock) (cfg-with 1 0)))
+         (ends (list (m/dw-stream-destroy a) (m/dw-stream-destroy b)
+                     (m/dw-stream-destroy d) (m/dw-stream-destroy e))))
+    (total (list (same "AUTO and CPU choice"
+                       (list (w/dwcfg-backend (c/dwstream-cfg a)) (w/dwcfg-backend (c/dwstream-cfg b))
+                             (w/dwcfg-backend (c/dwstream-cfg d)) (w/dwcfg-backend (c/dwstream-cfg e))
+                             (count-of (c/dwstream-driver e) "lib-open"))
+                       (list 1 1 1 1 0))
+                 (clean "AUTO missing" (c/dwstream-driver (c/dwresult-stream (nth 0 ends))))
+                 (clean "AUTO old" (c/dwstream-driver (c/dwresult-stream (nth 1 ends))))
+                 (clean "AUTO init" (c/dwstream-driver (c/dwresult-stream (nth 2 ends))))
+                 (clean "CPU no probe" (c/dwstream-driver (c/dwresult-stream (nth 3 ends))))))))
+
+;; A CUDA stream end to end: copies and launches in order, event waits on acquire and reuse,
+;; copied labels and offsets in device memory, then a drained destroy.
+(def- test-cuda () -> i64
+  (let* ((st1 (pumped (started (frames-source (frames 0 4)) (cuda-mock) (cfg-with 2 0))))
+         (x1 (c/dwstream-driver st1))
+         (a (take st1 777000))
+         (slab (car a))
+         (st2 (pumped (give (cdr a) slab)))
+         (x2 (c/dwstream-driver st2))
+         (b (take st2 777000))
+         (d (take (pumped (give (cdr b) (car b))) 777000))
+         (st3 (c/dwresult-stream (m/dw-stream-destroy (pumped (give (cdr d) (car d)))))))
+    (total
+      (list (same "CUDA backend" (list (w/dwcfg-backend (c/dwstream-cfg st1)) (w/dwslab-backend slab)
+                                       (c/dwstream-published st1))
+                  (list 2 2 2))
+            (same "submit calls" (list (count-of x1 "h2d") (count-of x1 "h2d-async") (count-of x1 "launch")
+                                       (count-of x1 "event-record") (count-of x1 "event-sync")
+                                       (count-of x1 "stream-wait") (count-of x1 "push"))
+                  (list 1 14 6 4 2 0 1))
+            (same "copied device bytes" (list (slab-u32s st1 (w/dwslab-sparse-offsets slab) 5)
+                                              (batch-of st1 slab))
+                  (list (list 0 2 3 3 5) 0))
+            (same "reuse waits for the consumer"
+                  (list (count-of x2 "stream-wait") (c/dwstream-published st2)) (list 2 3))
+            (same "launch shape"
+                  (list (nth 0 (nth 0 (reverse (mock-launches x1))))
+                        (nth 1 (nth 0 (reverse (mock-launches x1))))
+                        (len (nth 2 (nth 0 (reverse (mock-launches x1)))))
+                        (len (nth 2 (nth 1 (reverse (mock-launches x1)))))
+                        (len (nth 2 (nth 2 (reverse (mock-launches x1)))))
+                        (nth 3 (nth 0 (reverse (mock-launches x1)))))
+                  (list (nth 0 (c/dwstream-cuda-fns st1)) 1 9 12 8 (c/dwstream-copy st1)))
+            (same "later batches" (list (w/dwslab-sequence (car d)) (batch-of (cdr d) (car d))) (list 2 2))
+            (clean "CUDA" (c/dwstream-driver st3))))))
+
+;; CUDA worker failures: published batches still arrive, and the final status follows them.
+(def- test-cuda-errors () -> i64
+  (let* ((copy-st (pumped (started (frames-source (frames 0 2)) (fail (cuda-mock) "h2d-async" 3) (cfg-with 2 0))))
+         (copy-r (m/dw-stream-acquire copy-st 777000))
+         (copy-end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream copy-r))))
+         (launch-st (pumped (started (frames-source (frames 0 2)) (fail (cuda-mock) "launch" 2) (cfg-with 2 0))))
+         (launch-r (m/dw-stream-acquire launch-st 777000))
+         (launch-end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream launch-r))))
+         (dma-st (pumped (started (frames-source (frames 0 2)) (fail (cuda-mock) "event-sync" 1) (cfg-with 2 0))))
+         (dma-a (take dma-st 777000))
+         (dma-r (m/dw-stream-acquire (pumped (give (cdr dma-a) (car dma-a))) 777000))
+         (dma-end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream dma-r))))
+         (push-st (pumped (started (frames-source (frames 0 1)) (fail (cuda-mock) "push" 1) (cfg-with 2 0))))
+         (push-r (m/dw-stream-acquire push-st 777000))
+         (push-end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream push-r))))
+         (fp-st (pumped (started (frames-source (frames 0 1)) (fail (mock) "fp" 1) (cfg))))
+         (fp-r (m/dw-stream-acquire fp-st 0))
+         (fp-end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream fp-r))))
+         (wait-st (pumped (started (frames-source (frames 0 1)) (fail (cuda-mock) "stream-wait" 1) (cfg-with 2 0))))
+         (wait-r (m/dw-stream-acquire wait-st 777000))
+         (wait-a (take (c/dwresult-stream wait-r) 777000))
+         (wait-end (c/dwresult-stream (m/dw-stream-destroy (give (cdr wait-a) (car wait-a))))))
+    (total (list (same "worker failures"
+                       (list (c/dwresult-status copy-r) (c/dwstream-published copy-st)
+                             (c/dwresult-status launch-r)
+                             (w/dwslab-sequence (car dma-a)) (c/dwstream-host-done dma-st)
+                             (c/dwresult-status dma-r) (c/dwresult-status push-r) (c/dwresult-status fp-r)
+                             (c/dwresult-status wait-r) (c/dwstream-acquired (c/dwresult-stream wait-r))
+                             (w/dwslab-sequence (car wait-a)))
+                       (list -6 0 -6 0 1 -6 -6 -1 -6 0 0))
+                 (clean "copy failure" (c/dwstream-driver copy-end))
+                 (clean "launch failure" (c/dwstream-driver launch-end))
+                 (clean "DMA failure" (c/dwstream-driver dma-end))
+                 (clean "push failure" (c/dwstream-driver push-end))
+                 (clean "fp failure" (c/dwstream-driver fp-end))
+                 (clean "wait failure" (c/dwstream-driver wait-end))))))
+
+;; Release faults, wrong contexts, drain failures and forced session teardown.
+(def- test-cuda-destroy () -> i64
+  (let* ((st1 (pumped (started (frames-source (frames 0 3)) (fail (cuda-mock) "event-record" 5) (cfg-with 2 0))))
+         (a (take st1 777000))
+         (fault (m/dw-stream-release (cdr a) (car a)))
+         (after (m/dw-stream-acquire (c/dwresult-stream fault) 777000))
+         (gone (m/dw-stream-destroy (c/dwresult-stream after)))
+         (kept (c/dwstream-driver (c/dwresult-stream gone)))
+         (healthy (pumped (started (frames-source (frames 0 1)) (cuda-mock) (cfg-with 2 0))))
+         (wrong-st (c/dwstream-with-driver healthy (mock-with-current (c/dwstream-driver healthy) 999000)))
+         (refused (m/dw-stream-destroy wrong-st))
+         (back (c/dwstream-with-driver (c/dwresult-stream refused)
+                                       (mock-with-current (c/dwstream-driver (c/dwresult-stream refused)) 555000)))
+         (healthy-end (c/dwresult-stream (m/dw-stream-destroy back)))
+         (drain-st (pumped (started (frames-source (frames 0 1)) (fail (cuda-mock) "stream-sync" 1) (cfg-with 2 0))))
+         (drain (m/dw-stream-destroy drain-st))
+         (forced (pumped (started (frames-source (frames 0 2)) (cuda-mock) (cfg-with 2 0))))
+         (lease (take forced 777000))
+         (force-r (m/dw-stream-force-destroy (cdr lease)))
+         (left (c/dwstream-driver (c/dwresult-stream force-r))))
+    (total (list (same "release fault quarantines"
+                       (list (c/dwresult-status fault) (c/dwresult-status after) (c/dwresult-status gone)
+                             (len (map-keys (mock-live kept))) (mock-bad kept) (mock-fds kept))
+                       (list -6 -6 -6 3 nil nil))
+                 (same "wrong context" (c/dwresult-status refused) -1)
+                 (same "drain failure still frees drained copy memory" (c/dwresult-status drain) -6)
+                 (same "forced teardown leaves CUDA to the driver"
+                       (list (c/dwresult-status force-r) (mock-bad left) (mock-fds left)) (list 0 nil nil))
+                 (clean "healthy again" (c/dwstream-driver healthy-end))
+                 (clean "drain" (c/dwstream-driver (c/dwresult-stream drain)))))))
+
+;; Thread creation and lock contention, as the polling acquire must report them.
+(def- test-scheduler () -> i64
+  (let* ((a0 (opened (frames-source (frames 0 1)) (fail (mock) "thread" 1) (cfg)))
+         (a (m/dw-stream-start a0))
+         (a-end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream a))))
+         (b0 (opened (frames-source (frames 0 1)) (fail (mock) "thread" 2) (cfg)))
+         (b (m/dw-stream-start b0))
+         (again (m/dw-stream-start (c/dwresult-stream b)))
+         (b-end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream again))))
+         (st1 (pumped (started (frames-source (frames 0 1)) (mock-with-busy (mock) 1) (cfg))))
+         (busy (m/dw-stream-acquire st1 0))
+         (got (take (c/dwresult-stream busy) 0))
+         (st2 (c/dwresult-stream (m/dw-stream-destroy (give (cdr got) (car got)))))
+         (err-st (pumped (started (frames-source (frames 0 1)) (fail (mock) "trylock" 1) (cfg))))
+         (err (m/dw-stream-acquire err-st 0))
+         (err-end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream err)))))
+    (total (list (same "scheduler"
+                       (list (c/dwresult-status a) (c/dwresult-status b)
+                             (c/dwstream-stopping (c/dwresult-stream b)) (c/dwresult-status again)
+                             (c/dwresult-status busy) (w/dwslab-sequence (car got)) (c/dwresult-status err))
+                       (list -2 -2 t -1 1 0 -2))
+                 (clean "producer thread" (c/dwstream-driver a-end))
+                 (clean "uploader thread" (c/dwstream-driver b-end))
+                 (clean "busy lock" (c/dwstream-driver st2))
+                 (clean "lock error" (c/dwstream-driver err-end))))))
+;;; ---- Built-in sources, fork and edge shapes ----
+
+;; The next frame from a native source, with a scratch the mock doesn't need to model.
+(def- native-next ((x (src/DwNativeSource Mock)) (cap int))
+  -> (pair c/DwSourceRet (src/DwNativeSource Mock))
+  (c/dw-source-next-batch! x (u64 1048576) cap 40))
+
+;; Memory, file, descriptor and socket sources over scripted descriptor behavior.
+(def- test-sources () -> i64
+  (let* ((bytes (cat (frame 0) (frame 1)))
+         (mem (src/dw-source-mem-open bytes 520))
+         (m1 (c/dw-source-next-batch! mem (u64 0) (u64 4096) -1))
+         (m2 (c/dw-source-next-batch! (cdr m1) (u64 0) (u64 4096) -1))
+         (m3 (c/dw-source-next-batch! (cdr m2) (u64 0) (u64 4096) -1))
+         (m4 (c/dw-source-reset! (cdr m3)))
+         (m5 (c/dw-source-next-batch! (cdr m4) (u64 0) (u64 200) -1))
+         (file-x (mock-with-eintr (mock-with-chunk (mock-with-io (mock) bytes) 17) 2))
+         (file (src/dw-source-file-open file-x "shard.aldw"))
+         (f1 (native-next file 4096))
+         (f2 (native-next (cdr f1) 4096))
+         (f3 (native-next (cdr f2) 4096))
+         (f4 (c/dw-source-reset! (cdr f3)))
+         (f5 (native-next (cdr f4) 4096))
+         (cancel (native-next (src/dw-source-file-open (mock-with-poll-stop (mock-with-io (mock) bytes) 1) "s") 4096))
+         (pollerr (native-next (src/dw-source-file-open (mock-with-poll-src (mock-with-io (mock) bytes) 32) "s") 4096))
+         (cut (native-next (src/dw-source-file-open (mock-with-io (mock) (sub bytes 0 200)) "s") 4096))
+         (fd (src/dw-source-fd-open (mock-with-chunk (mock-with-io (mock) bytes) 31) 9))
+         (d1 (native-next fd 4096))
+         (fd-cut (native-next (src/dw-source-fd-open (mock-with-io (mock) (sub bytes 0 200)) 9) 4096))
+         (fd-empty (native-next (src/dw-source-fd-open (mock) 9) 4096))
+         (sock (src/dw-source-fd-open (mock-with-sock (mock-with-io (mock) bytes) t) 9))
+         (s1 (native-next sock 4096))
+         (dgram (src/dw-source-fd-open (mock-with-sock-type (mock-with-sock (mock) t) 2) 9))
+         (no-path (src/dw-source-file-open (mock) nil))
+         (no-file (src/dw-source-file-open (mock-with-open-rc (mock) 2) "s"))
+         (no-stat (src/dw-source-file-open (mock-with-stat-rc (mock-with-io (mock) bytes) 5) "s"))
+         (not-regular (src/dw-source-file-open (mock-with-regular (mock-with-io (mock) bytes) nil) "s"))
+         (no-control (src/dw-source-file-open (fail (mock-with-io (mock) bytes) "control-alloc" 1) "s")))
+    (total
+      (list (same "memory source"
+                  (list (c/dwsourceret-status (car m1)) (slice-len (c/dwsourceret-frame (car m2)))
+                        (c/dwsourceret-status (car m3)) (car m4) (c/dwsourceret-status (car m5))
+                        (src/dwmemsource-valid (src/dw-source-mem-open nil 0))
+                        (src/dwmemsource-errno (src/dw-source-mem-open nil 3))
+                        (src/dwmemsource-errno (src/dw-source-mem-open "ab" 3))
+                        (c/dwsourceret-status (car (c/dw-source-next-batch!
+                                                    (src/dw-source-mem-open (sub bytes 0 200) 200) (u64 0) (u64 4096) -1))))
+                  (list 0 260 2 0 -4 t 22 22 -3))
+            (same "file source"
+                  (list (src/dwnativesource-kind file) (c/dw-source-caps file)
+                        (c/dwsourceret-status (car f1)) (c/dwsourceret-frame (car f1))
+                        (c/dwsourceret-status (car f3)) (car f4) (c/dwsourceret-frame (car f5))
+                        (fx> (count-of (src/dwnativesource-driver (cdr f1)) "poll") 10))
+                  (list 0 15 0 (frame 0) 2 0 (frame 0) t))
+            (ck "file polls before reads" (fx> (count-of (src/dwnativesource-driver (cdr f1)) "poll") 10))
+            (same "descriptor statuses"
+                  (list (c/dwsourceret-status (car cancel)) (c/dwsourceret-status (car pollerr))
+                        (c/dwsourceret-status (car cut)) (c/dwsourceret-status (car d1))
+                        (c/dwsourceret-status (car fd-cut)) (c/dwsourceret-status (car fd-empty))
+                        (src/dwnativesource-kind fd) (c/dw-source-caps fd)
+                        (src/dwnativesource-kind sock) (c/dwsourceret-status (car s1))
+                        (count-of (src/dwnativesource-driver (cdr s1)) "recv"))
+                  (list -9 -2 -3 0 -3 2 1 13 2 0 2))
+            (same "open failures"
+                  (list (src/dwnativesource-errno dgram) (mock-fds (src/dwnativesource-driver dgram))
+                        (src/dwnativesource-errno no-path) (src/dwnativesource-errno no-file)
+                        (src/dwnativesource-errno no-stat) (mock-fds (src/dwnativesource-driver no-stat))
+                        (src/dwnativesource-errno not-regular) (src/dwnativesource-errno no-control)
+                        (mock-fds (src/dwnativesource-driver no-control)))
+                  (list 22 nil 22 2 5 nil 22 12 nil))
+            (let* ((closed (c/dw-source-close! (cdr f5)))
+                   (again (native-next closed 4096)))
+              (same "closed source" (list (c/dwsourceret-status (car again))
+                                          (mock-fds (src/dwnativesource-driver closed)))
+                    (list -1 nil)))))))
+
+;; A real file source feeding a stream, so the trait pieces compose as a wrapper would use them.
+(def- test-file-stream () -> i64
+  (let* ((source (src/dw-source-file-open (mock-with-chunk (mock-with-io (mock) (cat (frame 0) (frame 1))) 41)
+                                          "shard.aldw"))
+         (r (c/dw-stream-create source (mock) (cfg)))
+         (st1 (c/dwresult-stream (m/dw-stream-pump (c/dwresult-stream (m/dw-stream-start (c/dwresult-stream r))))))
+         (a (m/dw-stream-acquire st1 0))
+         (slab (c/dwresult-slab a))
+         (st2 (if (null slab) (c/dwresult-stream a)
+                  (c/dwresult-stream (m/dw-stream-destroy
+                                       (c/dwresult-stream (m/dw-stream-release (c/dwresult-stream a) slab)))))))
+    (total (list (same "file stream" (list (c/dwresult-status r) (c/dwresult-status a)
+                                           (if (null slab) -1 (w/dwslab-sequence slab))
+                                           (c/dwstream-published st1))
+                       (list 0 0 0 2))
+                 (clean "file stream" (c/dwstream-driver st2))
+                 (clean "file stream source" (src/dwnativesource-driver (c/dwstream-source st2)))))))
+
+;; Fork prepare, parent and both child cases.
+(def- test-fork () -> i64
+  (let* ((st0 (pumped (started (frames-source (frames 0 2)) (mock) (cfg))))
+         (prep (m/dw-stream-atfork-prepare st0))
+         (parent (m/dw-stream-atfork-parent (c/dwresult-stream prep)))
+         (st1 (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream parent))))
+         (locked (m/dw-stream-atfork-prepare (started (frames-source (frames 0 2)) (mock) (cfg))))
+         (child (m/dw-stream-atfork-child (c/dwresult-stream locked)))
+         (child-st (c/dwresult-stream child))
+         (busy-st (started (frames-source (frames 0 2)) (mock-with-busy (mock) 1) (cfg)))
+         (unlocked (m/dw-stream-atfork-prepare busy-st))
+         (child2 (m/dw-stream-atfork-child (c/dwresult-stream unlocked)))
+         (child2-st (c/dwresult-stream child2)))
+    (total (list (same "fork parent" (list (c/dwstream-fork-locked (c/dwresult-stream prep))
+                                           (c/dwstream-fork-locked (c/dwresult-stream parent)))
+                       (list t nil))
+                 (same "fork child locked"
+                       (list (c/dwresult-status child) (c/dwstream-abandoned child-st)
+                             (script-forks (c/dwstream-source child-st))
+                             (c/dwstream-cancel-read child-st) (c/dwstream-cancel-write child-st)
+                             (c/dwresult-status (m/dw-stream-acquire child-st 0))
+                             (c/dwresult-status (m/dw-stream-destroy child-st)))
+                       (list 0 t 1 -1 -1 -1 -1))
+                 (same "fork child unlocked keeps writer"
+                       (list (c/dwstream-fork-locked (c/dwresult-stream unlocked))
+                             (c/dwstream-cancel-read child2-st)
+                             (fx>= (c/dwstream-cancel-write child2-st) 0)
+                             (script-forks (c/dwstream-source child2-st)))
+                       (list nil -1 t 1))
+                 (clean "fork parent" (c/dwstream-driver st1))))))
+
+;; i64 CSR offsets, an all-empty CUDA batch, and the sequence limit.
+(def- test-edge-shapes () -> i64
+  (let* ((g (w/dwcfg-with-sparse-offset-dtype (cfg) 4))
+         (cols (list (nth 0 (raw-cols 1)) (u64s (list 0 2 3 3 5)) (nth 2 (raw-cols 1))
+                     (nth 3 (raw-cols 1)) (nth 4 (raw-cols 1)) (nth 5 (raw-cols 1)) (nth 6 (raw-cols 1))))
+         (st1 (pumped (started (script (list (cons 0 (frame-of g 0 5 5 cols)))) (mock) g)))
+         (a (take st1 0))
+         (st2 (c/dwresult-stream (m/dw-stream-destroy (give (cdr a) (car a)))))
+         (empty-g (w/make-dwcfg 1 0 0 0 0 0 2 0 4 0 0 4096 nil 0 nil nil))
+         (empty-frame (frame-of empty-g 0 0 0 (list "" (u64s (list 0)) "" "" "" "" "")))
+         (e1 (pumped (started (script (list (cons 0 empty-frame))) (cuda-mock) empty-g)))
+         (e (take e1 777000))
+         (e2 (c/dwresult-stream (m/dw-stream-destroy (give (cdr e) (car e)))))
+         (lim0 (started (frames-source (frames 0 1)) (mock) (cfg)))
+         (lim1 (c/dwresult-stream (m/dw-producer-step
+                                    (c/dwstream-with-host-done
+                                      (c/dwstream-with-produced lim0 18446744073709551615)
+                                      18446744073709551615))))
+         (lim-end (c/dwresult-stream (m/dw-stream-force-destroy lim1))))
+    (total (list (same "i64 offsets" (list (slab-u64s (cdr a) (w/dwslab-sparse-offsets (car a)) 5)
+                                           (w/dwptrarg-dtype (nth 1 (w/dwslab-args (car a)))))
+                       (list (list 0 2 3 3 5) 4))
+                 (same "empty CUDA batch"
+                       (list (w/dwslab-sequence (car e)) (arg-rows (w/dwslab-args (car e)))
+                             (count-of (c/dwstream-driver e1) "launch")
+                             (count-of (c/dwstream-driver e1) "h2d-async"))
+                       (list 0 (list (list (w/dwslab-base (car e)) 0 8 0)
+                                     (list (w/dwslab-base (car e)) 1 4 0)
+                                     (list (+ (w/dwslab-base (car e)) 256) 0 4 0)
+                                     (list (+ (w/dwslab-base (car e)) 256) 0 4 0)
+                                     (list (+ (w/dwslab-base (car e)) 256) 0 0 0)
+                                     (list (+ (w/dwslab-base (car e)) 256) 0 0 0)) 0 1))
+                 (same "sequence limit" (list (c/dwstream-input-status lim1) (c/dwstream-prod-act lim1))
+                       (list -4 2))
+                 (clean "i64 offsets" (c/dwstream-driver st2))
+                 (clean "empty CUDA" (c/dwstream-driver e2))))))
+
+;; The mock itself catches the abuses the clean checks rely on it to see.
+(def- test-mock-strictness () -> i64
+  (let* ((a (c/dw-host-alloc! (mock) (u64 64) (u64 1)))
+         (addr (c/dwret-val (car a)))
+         (oob (c/dw-memory-write! (cdr a) (+ addr 60) "12345678"))
+         (freed (c/dw-host-free! (cdr oob) addr))
+         (again (c/dw-host-free! (cdr freed) addr))
+         (zero (c/dw-cuda-event-sync! (cdr again) (u64 0)))
+         (host (c/dw-cuda-pinned-alloc! (cuda-mock) (u64 64)))
+         (dev (c/dw-cuda-device-alloc! (cdr host) (u64 64)))
+         (stream (c/dw-cuda-stream-create! (cdr dev)))
+         (copied (c/dw-cuda-h2d-async! (cdr stream) (c/dwret-val (car dev)) (c/dwret-val (car host))
+                                       (u64 64) (c/dwret-val (car stream))))
+         (pending (c/dw-cuda-device-free! (cdr copied) (c/dwret-val (car dev)))))
+    (total (list (same "mock violations" (len (mock-bad (cdr zero))) 3)
+                 (same "pending free" (len (mock-bad (cdr pending))) 1)))))
+
+;; A longer run keeps sequences, batches and slots together across both rings.
+(def- consume ((st (c/DwStream Script Mock)) (k i64) (n i64)) -> (c/DwStream Script Mock)
+  (if (fx>= k n)
+    st
+    (let* ((st1 (pumped st)) (a (take st1 0)))
+      (if (and (= (w/dwslab-sequence (car a)) k) (fx= (batch-of (cdr a) (car a)) (fxmod k 7)))
+        (consume (give (cdr a) (car a)) (fx+ k 1) n)
+        (error (cat "FAILED: long run at " (str k)))))))
+(def- test-long () -> i64
+  (let* ((st (consume (started (frames-source (frames 0 7)) (mock) (cfg-with 1 1)) 0 60))
+         (end (c/dwresult-stream (m/dw-stream-destroy st))))
+    (total (list (same "long run" (c/dwstream-acquired st) 60) (clean "long run" (c/dwstream-driver end))))))
+;;; ---- Review regressions and reproducible codec parity ----
+
+;; The first options write must fail closed before backend setup and leave no allocations.
+(def- test-options-write () -> i64
+  (let* ((r (c/dw-stream-create (frames-source (frames 0 1)) (fail (cuda-mock) "mem-write" 1) (cfg-with 2 0)))
+         (st (c/dwresult-stream r)) (x (c/dwstream-driver st)))
+    (total (list (same "options first write checked" (c/dwresult-status r) -2)
+                 (ck "options not accepted" (not (c/dwstream-valid st)))
+                 (same "options no backend advance" (count-of x "lib-open") 0)
+                 (same "options write attempted once" (count-of x "mem-write") 1)
+                 (clean "options write" x)))))
+
+;; Start a built-in descriptor source on its own driver, as a thin adapter would do.
+(def- native-start ((x Mock)) -> (c/DwStream (src/DwNativeSource Mock) Mock)
+  (let* ((s (src/dw-source-fd-open x 9)) (r (c/dw-stream-create s (mock) (cfg)))
+         (a (m/dw-stream-start (c/dwresult-stream r))))
+    (if (and (fx= (c/dwresult-status r) 0) (fx= (c/dwresult-status a) 0))
+      (c/dwresult-stream a) (error "FAILED: native start"))))
+
+;; An idle connected socket must return AGAIN, including after an earlier batch was published.
+(def- idle-case ((x Mock) (published i64)) -> i64
+  (let* ((st0 (native-start (mock-with-sock x t)))
+         (st1 (c/dwresult-stream (m/dw-stream-pump st0)))
+         (a (m/dw-stream-acquire st1 0))
+         (slab (c/dwresult-slab a))
+         (st2 (if (null slab) (c/dwresult-stream a)
+                  (c/dwresult-stream (m/dw-stream-release (c/dwresult-stream a) slab))))
+         (before (count-of (src/dwnativesource-driver (c/dwstream-source st2)) "recv"))
+         (stop (m/dw-stream-stop st2))
+         (gone (m/dw-stream-destroy (c/dwresult-stream stop)))
+         (end (c/dwresult-stream gone))
+         (sx (src/dwnativesource-driver (c/dwstream-source end))))
+    (total (list (same "idle preserves publication" (c/dwstream-published st1) published)
+                 (ck "idle input still open" (not (c/dwstream-input-ended st1)))
+                 (same "idle acquire" (c/dwresult-status a) (if (fx= published 0) 1 0))
+                 (same "idle stop/destroy" (list (c/dwresult-status stop) (c/dwresult-status gone)) (list 0 0))
+                 (same "stop forbids more reads" (count-of sx "recv") before)
+                 (same "native control freed exactly once" (count-of sx "control-free") 1)
+                 (same "pump never waits" (count-of (c/dwstream-driver st1) "wait") 0)
+                 (clean "idle source" sx) (clean "idle stream" (c/dwstream-driver end))))))
+
+;; Deterministic concurrent interleavings: stop between select/read and read/store, and destroy
+;; before a delayed store. No phase may read or mutate host memory after shutdown.
+(def- test-read-interleavings () -> i64
+  (let* ((st0 (started (frames-source (frames 0 1)) (mock) (cfg)))
+         (begin (c/dwresult-stream (m/dw-producer-begin st0)))
+         (stop (c/dwresult-stream (m/dw-stream-stop begin)))
+         (read (m/dw-producer-read stop))
+         (store (m/dw-producer-store (cdr read) 0 (frame 0)))
+         (end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream store))))
+         (b0 (c/dwresult-stream (m/dw-producer-begin (started (frames-source (frames 0 1)) (mock) (cfg)))))
+         (b (m/dw-producer-read b0))
+         (bs (c/dwresult-stream (m/dw-stream-stop (cdr b))))
+         (bw (c/dwresult-stream (m/dw-producer-store bs (c/dwsourceret-status (car b)) (c/dwsourceret-frame (car b)))))
+         (be (c/dwresult-stream (m/dw-stream-destroy bw)))
+         (late (m/dw-producer-store be 0 (frame 0))))
+    (total (list (same "stop before read" (list (c/dwsourceret-status (car read))
+                                                (script-reads (c/dwstream-source (cdr read)))) (list -9 0))
+                 (same "stop before store" (list (count-of (c/dwstream-driver bw) "mem-write")
+                                                 (c/dwstream-produced bw)) (list 1 0))
+                 (same "destroy before delayed store" (c/dwresult-status late) -1)
+                 (clean "interleaved stop" (c/dwstream-driver end))
+                 (clean "interleaved destroy" (c/dwstream-driver (c/dwresult-stream late)))))))
+
+;; EAGAIN/EINTR on reads and polls yield or retry cancellation, with exact short-frame bytes.
+(def- test-nonblocking () -> i64
+  (let* ((sx (mock-with-sock (mock-with-io (mock) (frame 0)) t))
+         (a (native-next (src/dw-source-fd-open (mock-with-eagain sx 1) 9) 4096))
+         (b (native-next (cdr a) 4096))
+         (p (native-next (src/dw-source-fd-open (mock-with-poll-again sx 1) 9) 4096))
+         (q (native-next (cdr p) 4096))
+         (intr (native-next (src/dw-source-fd-open (mock-with-poll-eintr (mock-with-eintr sx 3) 3) 9) 4096))
+         (storm (native-next (src/dw-source-fd-open (mock-with-poll-eintr sx 100) 9) 4096))
+         (short (native-next (src/dw-source-fd-open (mock-with-yield-at (mock-with-chunk sx 7) 101) 9) 4096))
+         (resume (native-next (cdr short) 4096))
+         (closed (c/dw-source-close! (cdr resume)))
+         (closed2 (c/dw-source-close! closed)))
+    (total (list (idle-case (mock-with-poll-src (mock) 0) 0)
+                 (idle-case (mock-with-idle-after (mock-with-io (mock) (frame 0)) t) 1)
+                 (idle-case (mock-with-eagain (mock-with-idle-after (mock-with-io (mock) (frame 0)) t) 1) 0)
+                 (idle-case (mock-with-poll-eintr (mock-with-io (mock) (frame 0)) 100) 0)
+                 (same "read and poll EAGAIN" (list (c/dwsourceret-status (car a)) (c/dwsourceret-status (car b))
+                                                    (c/dwsourceret-status (car p)) (c/dwsourceret-status (car q)))
+                       (list 1 0 1 0))
+                 (same "EINTR exact bytes" (c/dwsourceret-frame (car intr)) (frame 0))
+                 (same "EINTR storm yields" (c/dwsourceret-status (car storm)) 1)
+                 (ck "EINTR bounded" (fx<= (count-of (src/dwnativesource-driver (cdr storm)) "poll") 17))
+                 (same "short read partial yield" (c/dwsourceret-status (car short)) 1)
+                 (same "short read cursor retained" (src/dwnativesource-have (cdr short)) 105)
+                 (same "short reads resume exact" (c/dwsourceret-frame (car resume)) (frame 0))
+                 (same "double native close no control leak" (count-of (src/dwnativesource-driver closed2) "control-free") 1)
+                 (clean "short read close" (src/dwnativesource-driver closed2))
+                 (clean "EAGAIN read" (src/dwnativesource-driver (c/dw-source-close! (cdr b))))
+                 (clean "EAGAIN poll" (src/dwnativesource-driver (c/dw-source-close! (cdr q))))
+                 (clean "EINTR" (src/dwnativesource-driver (c/dw-source-close! (cdr intr))))
+                 (clean "EINTR storm" (src/dwnativesource-driver (c/dw-source-close! (cdr storm))))))))
+
+;; Every wakeup site has a parked peer, so deleting that broadcast changes an observable state.
+(def- test-wakeups () -> i64
+  (let* ((a0 (started (frames-source (frames 0 1)) (mock) (cfg)))
+         (ap (c/dwresult-stream (m/dw-uploader-step a0)))
+         (ar (c/dwresult-stream (m/dw-producer-step ap)))
+         (ac (c/dwresult-stream (m/dw-producer-begin ar)))
+         (aend (c/dwresult-stream (m/dw-stream-destroy ac)))
+         (e0 (started (script nil) (mock) (cfg)))
+         (ep (c/dwresult-stream (m/dw-uploader-step e0)))
+         (er (c/dwresult-stream (m/dw-producer-step ep)))
+         (ec (c/dwresult-stream (m/dw-producer-begin er)))
+         (eend (c/dwresult-stream (m/dw-stream-destroy ec)))
+         (b0 (started (frames-source (frames 0 8)) (mock) (cfg)))
+         (b1 (c/dwresult-stream (m/dw-producer-step b0)))
+         (b2 (c/dwresult-stream (m/dw-producer-step b1)))
+         (b3 (c/dwresult-stream (m/dw-producer-step b2)))
+         (bp (c/dwresult-stream (m/dw-producer-step b3)))
+         (br (c/dwresult-stream (m/dw-uploader-step bp)))
+         (bc (c/dwresult-stream (m/dw-uploader-step br)))
+         (bend (c/dwresult-stream (m/dw-stream-destroy bc)))
+         (r0 (pumped (started (frames-source (frames 0 8)) (mock) (cfg))))
+         (lease (take r0 0)) (rel (give (cdr lease) (car lease)))
+         (stopped (c/dwresult-stream (m/dw-stream-stop r0)))
+         (rend (c/dwresult-stream (m/dw-stream-destroy rel)))
+         (send (c/dwresult-stream (m/dw-stream-destroy stopped))))
+    (total (list (ck "producer commit wakes uploader" (not (c/dwstream-up-parked ac)))
+                 (same "producer commit wake tracked" (mock-wakeups (c/dwstream-driver ac)) 1)
+                 (ck "producer EOF wakes uploader" (not (c/dwstream-up-parked ec)))
+                 (same "producer EOF wake tracked" (mock-wakeups (c/dwstream-driver ec)) 1)
+                 (ck "producer actually parked" (c/dwstream-prod-parked bp))
+                 (ck "uploader publish wakes producer" (not (c/dwstream-prod-parked bc)))
+                 (same "uploader publish wake tracked" (mock-wakeups (c/dwstream-driver bc)) 1)
+                 (ck "release wakes uploader" (not (c/dwstream-up-parked rel)))
+                 (ck "release wake tracked" (fx> (mock-wakeups (c/dwstream-driver rel)) (mock-wakeups (c/dwstream-driver r0))))
+                 (ck "stop wakes both workers" (and (not (c/dwstream-up-parked stopped)) (not (c/dwstream-prod-parked stopped))))
+                 (ck "stop wake tracked" (fx> (mock-wakeups (c/dwstream-driver stopped)) (mock-wakeups (c/dwstream-driver r0))))
+                 (clean "commit wake" (c/dwstream-driver aend)) (clean "EOF wake" (c/dwstream-driver eend))
+                 (clean "publish wake" (c/dwstream-driver bend)) (clean "release wake" (c/dwstream-driver rend))
+                 (clean "stop wake" (c/dwstream-driver send))))))
+
+;; Acquire/release associations and a permanently failed consumer drain must quarantine, not free.
+(def- test-event-associations () -> i64
+  (let* ((st (pumped (started (frames-source (frames 0 3)) (cuda-mock) (cfg-with 2 0))))
+         (o (nth 0 (c/dwstream-outputs st))) (a (take st 777000))
+         (rel (give (cdr a) (car a))) (x (c/dwstream-driver rel))
+         (e (get (mock-events x) (w/dw-fx (c/dwoutput-consumed o))))
+         (next (pumped rel)) (nx (c/dwstream-driver next))
+         (end (c/dwresult-stream (m/dw-stream-destroy next)))
+         (s0 (pumped (started (frames-source (frames 0 1)) (cuda-mock) (cfg-with 2 0))))
+         (b (take s0 777000)) (bs (give (cdr b) (car b)))
+         (fault (c/dwstream-with-driver bs (fail (c/dwstream-driver bs) "event-sync" -1)))
+         (gone (m/dw-stream-destroy fault)) (left (c/dwstream-driver (c/dwresult-stream gone))))
+    (total (list (same "acquire waits on its ready event" (car (mock-waits (c/dwstream-driver (cdr a))))
+                       (list 777000 (c/dwoutput-ready o)))
+                 (same "consumed event on lease compute stream" (if (null e) -1 (event-stream e)) 777000)
+                 (ck "reuse waits on consumed event" (not (null (mock-waits nx))))
+                 (same "reuse association" (car (mock-waits nx)) (list (c/dwstream-copy next) (c/dwoutput-consumed o)))
+                 (same "consumer sync failure reported" (c/dwresult-status gone) -6)
+                 (same "consumer unsynchronized objects quarantined" (len (map-keys (mock-live left))) 3)
+                 (same "consumer no unsafe teardown" (mock-bad left) nil)
+                 (same "consumer descriptors closed" (mock-fds left) nil)
+                 (same "consumer control freed" (count-of left "control-free") 1)
+                 (clean "event associations" (c/dwstream-driver end))))))
+
+;; Bit widths 33..40 are illegal ALDW widths, even with an exact encoded length and zero padding.
+(def- reject-wide ((bits i64)) -> i64
+  (if (fx> bits 40) 0
+      (fx+ (same "wide bitpack i32 rejected" (w/dw-decode-column 1 4 4 nil (bitpack (list 1) bits)) nil)
+           (fx+ (same "wide bitpack i64 rejected" (w/dw-decode-column 1 8 4 nil (bitpack (list 1) bits)) nil)
+                (reject-wide (fx+ bits 1))))))
+(def- test-wire-boundaries () -> i64
+  (let* ((g (w/dwcfg-with-sparse-offset-dtype (cfg) 4)) (cs (raw-cols 1))
+         (bad (frame-of g 0 5 5 (list (nth 0 cs) (u64s (list 0 9223372036854775809 3 3 5))
+                                      (nth 2 cs) (nth 3 cs) (nth 4 cs) (nth 5 cs) (nth 6 cs)))))
+    (total (list (reject-wide 33)
+                 (same "CSR bit 63 plus low 1 rejected" (car (w/dw-decode-frame (plan-of g) g bad)) -3)))))
+
+;; Deterministic lanes and an independent wire encoder make the parity sweep rerunnable.
+(def- parity-values ((n i64) (seed i64) (mask i64) (out (list i64))) -> (list i64)
+  (if (fx<= n 0) (reverse out)
+      (let ((v (fxand (fx+ (fx* seed 1664525) 1013904223) mask)))
+        (parity-values (fx- n 1) v mask (cons v out)))))
+(def- parity-bits ((bits i64) (trial i64) (passed i64)) -> i64
+  (cond ((fx> bits 32) passed)
+        ((fx>= trial 100) (parity-bits (fx+ bits 1) 0 passed))
+        (t (let* ((n (fxmod trial 19)) (xs (parity-values n (fx+ trial 7) (fx- (fxshl 1 bits) 1) nil))
+                  (enc (bitpack xs bits)))
+             (parity-bits bits (fx+ trial 1)
+               (fx+ passed (fx+ (same "bitpack parity i32" (w/dw-decode-column n 4 4 nil enc) (u32s xs))
+                                (same "bitpack parity i64" (w/dw-decode-column n 8 4 nil enc) (u64s xs)))))))))
+(def- parity-rle ((trial i64) (passed i64)) -> i64
+  (if (fx>= trial 350) passed
+      (let* ((n (fxmod trial 23)) (xs (parity-values n (fx+ trial 1) 4294967295 nil))
+             (raw32 (u32s xs)) (raw64 (u64s (cons 9223372036854775809 xs))))
+        (parity-rle (fx+ trial 1)
+          (fx+ passed (fx+ (same "RLE parity i32" (w/dw-decode-column n 4 1 nil (rle raw32 4)) raw32)
+                           (same "RLE parity i64 high bit" (w/dw-decode-column (fx+ n 1) 8 1 nil (rle raw64 8)) raw64)))))))
+(def- test-codec-parity () -> i64
+  (let ((n (fx+ (parity-bits 1 0 0) (parity-rle 0 0))))
+    (if (fx= n 7100) n (error "FAILED: codec parity case count"))))
+
+;; The logical shard end can precede the borrowed string end without copying or over-reading.
+(def- test-memory-borrowing () -> i64
+  (let* ((bytes (cat (frame 0) (frame 1))) (s (src/dw-source-mem-open bytes 260))
+         (r (c/dw-source-next-batch! s (u64 0) (u64 4096) -1))
+         (view (c/dwsourceret-frame (car r)))
+         (eof (c/dw-source-next-batch! (cdr r) (u64 0) (u64 4096) -1)))
+    (total (list (same "memory open keeps borrowed backing" (len (src/dwmemsource-bytes s)) 520)
+                 (same "memory logical end" (src/dwmemsource-end s) 260)
+                 (ck "memory result is zero-copy slice" (slicep view))
+                 (same "memory slice bytes" (if (slicep view) (slice-to-string view) view) (frame 0))
+                 (same "memory logical EOF" (c/dwsourceret-status (car eof)) 2)
+                 (same "memory offset header" (w/dw-frame-size-at bytes 260 (u64 4096)) (cons 0 260))))))
+
+;; Synchronizing an unrelated stream/event cannot drain memory, and unsynchronized destroy must
+;; refuse rather than silently freeing handles. These negative probes exercise the mock itself.
+(def- test-mock-drain-strictness () -> i64
+  (let* ((h (c/dw-cuda-pinned-alloc! (cuda-mock) (u64 64)))
+         (d (c/dw-cuda-device-alloc! (cdr h) (u64 64)))
+         (a (c/dw-cuda-stream-create! (cdr d))) (b (c/dw-cuda-stream-create! (cdr a)))
+         (sa (c/dwret-val (car a))) (sb (c/dwret-val (car b)))
+         (cp (c/dw-cuda-h2d-async! (cdr b) (c/dwret-val (car d)) (c/dwret-val (car h)) (u64 64) sa))
+         (eb (c/dw-cuda-event-create! (cdr cp)))
+         (rb (c/dw-cuda-event-record! (cdr eb) (c/dwret-val (car eb)) sb))
+         (syb (c/dw-cuda-event-sync! (cdr rb) (c/dwret-val (car eb))))
+         (bad-free (c/dw-cuda-device-free! (cdr syb) (c/dwret-val (car d))))
+         (bad-stream (c/dw-cuda-stream-destroy! (cdr bad-free) sa))
+         (ea (c/dw-cuda-event-create! (cdr bad-stream)))
+         (ra (c/dw-cuda-event-record! (cdr ea) (c/dwret-val (car ea)) sa))
+         (bad-event (c/dw-cuda-event-destroy! (cdr ra) (c/dwret-val (car ea))))
+         (sya (c/dw-cuda-stream-sync! (cdr bad-event) sa))
+         (end0 (cdr (c/dw-cuda-device-free! (cdr sya) (c/dwret-val (car d)))))
+         (end1 (cdr (c/dw-cuda-pinned-free! end0 (c/dwret-val (car h)))))
+         (end2 (cdr (c/dw-cuda-event-destroy! end1 (c/dwret-val (car ea)))))
+         (end3 (cdr (c/dw-cuda-event-destroy! end2 (c/dwret-val (car eb)))))
+         (end4 (cdr (c/dw-cuda-stream-destroy! end3 sa)))
+         (end (cdr (c/dw-cuda-stream-destroy! end4 sb))))
+    (total (list (same "unrelated event cannot drain allocation" (c/dwret-rc (car bad-free)) 1)
+                 (same "unsynchronized stream destroy refused" (c/dwret-rc (car bad-stream)) 1)
+                 (same "unsynchronized event destroy refused" (c/dwret-rc (car bad-event)) 1)
+                 (same "strict drain violations" (len (mock-bad end)) 3)
+                 (clean "negative drain probes cleaned" (mock-with-bad end nil))))))
+
+;;; ---- Round-2 delta regressions ----
+
+;; A config whose sparse column alone exceeds the builder cap, for the damaged RLE trigger.
+(def- h1-cfg () -> w/DwCfg
+  (w/make-dwcfg 1 0 1 0 0 1 1 0 2 33554432 0 4096 (list 17) 42 nil nil))
+(def- h1-rle () -> str (cat (u32s (list 1 0)) (u64s (list 7))))
+(def- h1-frame () -> str
+  (frame-of (h1-cfg) 16777280 33554432 0
+            (list "" (u32s (list 0 33554432)) (h1-rle) "" ""
+                  (u32s (list 123)) (u32s (list 456)))))
+
+;; Damaged sizes must give FORMAT (-3), never an uncaught builder error.
+(def- test-h1-builders () -> i64
+  (let* ((hdr (sub (poke64 (frame 0) 56 268435457) 0 120))
+         (via-fd (native-next (src/dw-source-fd-open (mock-with-io (mock) hdr) 9) (u64 1073741824)))
+         (via-file (native-next (src/dw-source-file-open (mock-with-io (mock) hdr) "shard.aldw") (u64 1073741824)))
+         (valid-rle (cat (u32s (list 1 33554433)) (u64s (list 7))))
+         (valid-bits (cat (bytes-byte 1) (w/dw-zeros 8388609))))
+    (total (list (same "huge header at EOF via fd is FORMAT" (c/dwsourceret-status (car via-fd)) -3)
+                 (same "huge header at EOF via file is FORMAT" (c/dwsourceret-status (car via-file)) -3)
+                 (same "huge frame length is 152" (len (h1-frame)) 152)
+                 (same "empty RLE run is FORMAT" (car (w/dw-decode-frame (plan-of (h1-cfg)) (h1-cfg) (h1-frame))) -3)
+                 (same "huge valid RLE is refused without allocating"
+                       (w/dw-decode-column 33554433 8 1 nil valid-rle) nil)
+                 (same "huge valid bitpack is refused without allocating"
+                       (w/dw-decode-column 67108865 4 4 nil valid-bits) nil)
+                 (clean "huge header fd" (src/dwnativesource-driver (c/dw-source-close! (cdr via-fd))))
+                 (clean "huge header file" (src/dwnativesource-driver (c/dw-source-close! (cdr via-file))))))))
+
+;; A read that was not yet stored must block begin, read and pump so batches are never dropped.
+(def- test-producer-phases () -> i64
+  (total
+    (list
+      (let* ((st0 (started (frames-source (frames 0 2)) (mock) (cfg)))
+             (b (m/dw-producer-begin st0))
+             (r (m/dw-producer-read (c/dwresult-stream b)))
+             (p (m/dw-stream-pump (cdr r)))
+             (s (m/dw-producer-store (c/dwresult-stream p) (c/dwsourceret-status (car r)) (c/dwsourceret-frame (car r))))
+             (st1 (pumped (c/dwresult-stream s)))
+             (a (take st1 0))
+             (st2 (pumped (give (cdr a) (car a))))
+             (b2 (take st2 0))
+             (end (c/dwresult-stream (m/dw-stream-destroy (give (cdr b2) (car b2))))))
+        (total (list (same "begin read pump refuses" (c/dwresult-status p) -1)
+                     (same "pending stage kept" (c/dwstream-prod-stage (c/dwresult-stream p)) 3)
+                     (same "pump did not read" (script-reads (c/dwstream-source (c/dwresult-stream p))) 1)
+                     (same "store after pump" (c/dwresult-status s) 3)
+                     (same "first batch preserved" (batch-of (cdr a) (car a)) 0)
+                     (same "second batch order" (batch-of (cdr b2) (car b2)) 1)
+                     (clean "phases pump" (c/dwstream-driver end)))))
+      (let* ((st0 (started (frames-source (frames 0 2)) (mock) (cfg)))
+             (b (m/dw-producer-begin st0))
+             (r1 (m/dw-producer-read (c/dwresult-stream b)))
+             (r2 (m/dw-producer-read (cdr r1)))
+             (s (m/dw-producer-store (cdr r2) (c/dwsourceret-status (car r1)) (c/dwsourceret-frame (car r1))))
+             (st1 (pumped (c/dwresult-stream s)))
+             (a (take st1 0))
+             (st2 (pumped (give (cdr a) (car a))))
+             (b2 (take st2 0))
+             (end (c/dwresult-stream (m/dw-stream-destroy (give (cdr b2) (car b2))))))
+        (total (list (same "second read refuses" (c/dwsourceret-status (car r2)) -1)
+                     (same "second read did not advance" (script-reads (c/dwstream-source (cdr r2))) 1)
+                     (same "store after double read" (c/dwresult-status s) 3)
+                     (same "double-read first batch" (batch-of (cdr a) (car a)) 0)
+                     (same "double-read second batch" (batch-of (cdr b2) (car b2)) 1)
+                     (clean "phases double read" (c/dwstream-driver end)))))
+      (let* ((st0 (started (frames-source (frames 0 1)) (mock) (cfg)))
+             (b (c/dwresult-stream (m/dw-producer-begin st0)))
+             (s (m/dw-producer-store b 0 (frame 0)))
+             (end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream s)))))
+        (total (list (same "store without read refuses" (c/dwresult-status s) -1)
+                     (clean "phases no read" (c/dwstream-driver end)))))
+      (let* ((st0 (started (frames-source (frames 0 1)) (mock) (cfg)))
+             (b (m/dw-producer-begin st0))
+             (r (m/dw-producer-read (c/dwresult-stream b)))
+             (b2 (m/dw-producer-begin (cdr r)))
+             (s (m/dw-producer-store (c/dwresult-stream b2) (c/dwsourceret-status (car r)) (c/dwsourceret-frame (car r))))
+             (end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream s)))))
+        (total (list (same "begin in stage 3 refuses" (c/dwresult-status b2) -1)
+                     (same "refused begin counts nothing" (c/dwstream-produced (c/dwresult-stream b2)) 0)
+                     (same "staged frame stores after" (c/dwresult-status s) 3)
+                     (clean "begin in stage 3" (c/dwstream-driver end))))))))
+
+;; Paused reads across header and body prove chunk order, no leftovers and EOF stays an error.
+(def- test-partial-paused () -> i64
+  (let* ((bytes (cat (frame 0) (frame 1)))
+         (x0 (mock-with-yield-at (mock-with-chunk (mock-with-sock (mock-with-io (mock) bytes) t) 7) 50))
+         (s0 (src/dw-source-fd-open x0 9))
+         (r1 (native-next s0 4096))
+         (s1 (src/dwnativesource-with-driver (cdr r1)
+                                            (mock-with-yield-at (src/dwnativesource-driver (cdr r1)) 150)))
+         (r2 (native-next s1 4096))
+         (s2 (src/dwnativesource-with-driver (cdr r2)
+                                            (mock-with-yield-at (src/dwnativesource-driver (cdr r2)) 210)))
+         (r3 (native-next s2 4096))
+         (r4 (native-next (cdr r3) 4096))
+         (r5 (native-next (cdr r4) 4096))
+         (end (c/dw-source-close! (cdr r5)))
+         (trunc (sub bytes 0 105))
+         (y0 (mock-with-yield-at (mock-with-chunk (mock-with-sock (mock-with-io (mock) trunc) t) 7) 100))
+         (t0 (src/dw-source-fd-open y0 9))
+         (q1 (native-next t0 4096))
+         (q2 (native-next (cdr q1) 4096))
+         (qend (c/dw-source-close! (cdr q2))))
+    (total (list (same "header pause yields" (c/dwsourceret-status (car r1)) 1)
+                 (ck "header pause is mid header"
+                     (and (> (src/dwnativesource-have (cdr r1)) 0) (< (src/dwnativesource-have (cdr r1)) 120)))
+                 (same "body pause yields" (c/dwsourceret-status (car r2)) 1)
+                 (ck "body pause is mid body"
+                     (and (> (src/dwnativesource-have (cdr r2)) 120) (< (src/dwnativesource-have (cdr r2)) 260)))
+                 (same "second body pause yields" (c/dwsourceret-status (car r3)) 1)
+                 (ck "second body pause is mid body"
+                     (and (> (src/dwnativesource-have (cdr r3)) 120) (< (src/dwnativesource-have (cdr r3)) 260)))
+                 (same "paused frame bytes exact" (c/dwsourceret-frame (car r4)) (frame 0))
+                 (same "second frame after pause exact" (c/dwsourceret-frame (car r5)) (frame 1))
+                 (same "mid-frame EOF after pause is FORMAT" (c/dwsourceret-status (car q2)) -3)
+                 (clean "paused pair" (src/dwnativesource-driver end))
+                 (clean "paused EOF" (src/dwnativesource-driver qend))))))
+
+;;; ---- Round-3 regressions ----
+;; Slab readers and acquire for native-source streams, mirroring take for scripted ones.
+(def- native-slab-bytes ((st (c/DwStream (src/DwNativeSource Mock) Mock)) (a int) (n i64)) -> str
+  (let* ((x (c/dwstream-driver st)) (base (home x (list 'host 'pinned 'dev) a n)))
+    (if (null base) "" (fetch x base a n))))
+(def- native-slab-u64s ((st (c/DwStream (src/DwNativeSource Mock) Mock)) (a int) (n i64)) -> (list int)
+  (words64 (native-slab-bytes st a (fx* n 8)) 0 n))
+(def- n-take ((st (c/DwStream (src/DwNativeSource Mock) Mock)) (stream int))
+  -> (pair w/DwSlab (c/DwStream (src/DwNativeSource Mock) Mock))
+  (let* ((r (m/dw-stream-acquire st stream)) (slab (c/dwresult-slab r)))
+    (if (or (not (fx= (c/dwresult-status r) 0)) (null slab)) (error (cat "FAILED: acquire gave " (str (c/dwresult-status r)))) (cons slab (c/dwresult-stream r)))))
+;; Destroy after a choreographed producer stage: the producer must exit before its thread joins.
+(def- join-kinds ((xs (list any)) (acc (list i64))) -> (list i64) (if (null xs) (reverse acc) (join-kinds (cdr xs) (cons (nth 0 (car xs)) acc)))) (def- join-bcasts ((xs (list any)) (acc (list i64))) -> (list i64) (if (null xs) (reverse acc) (join-bcasts (cdr xs) (cons (nth 1 (car xs)) acc))))
+(def- destroy-check ((label str) (st (c/DwStream Script Mock)) (want i64)) -> i64
+  (let* ((t0 (c/dwstream-driver st)) (g (m/dw-stream-destroy st)) (end (c/dwresult-stream g)) (j (reverse (mock-joined (c/dwstream-driver end)))) (bc (join-bcasts j nil)))
+    (total (list (same (cat label " status/exited/produced")
+                       (list (c/dwresult-status g) (c/dwstream-prod-exited end) (c/dwstream-produced end)) (list 0 t want)) (same (cat label " join order") (join-kinds j nil) (list 0 1)) (ck (cat label " producer exits before join") (and (fx>= (len bc) 2) (fx>= (nth 0 bc) (fx+ (count-of t0 "broadcast") 2)) (fx>= (nth 1 bc) (fx+ (count-of t0 "broadcast") 2)))) (clean label (c/dwstream-driver end))))))
+;; Destroy must join an exited producer from every stage, including stage 3 (a frame read
+;; but not yet stored), which stopping aborts instead of leaving stuck.
+(def- test-destroy-stages () -> i64
+  (let ((b (c/dwresult-stream (m/dw-producer-begin (started (frames-source (frames 0 1)) (mock) (cfg))))))
+    (total (list (destroy-check "destroy stage 0" (started (frames-source (frames 0 1)) (mock) (cfg)) 0)
+                 (destroy-check "destroy stage 1" b 0)
+                 (destroy-check "destroy stage 2" (c/dwresult-stream (m/dw-producer-store (cdr (m/dw-producer-read b)) 0 (frame 0))) 0)
+                 (destroy-check "destroy stage 3" (cdr (m/dw-producer-read b)) 0) (let* ((r (m/dw-producer-read b)) (stopped (m/dw-stream-stop (cdr r))) (p (m/dw-stream-pump (c/dwresult-stream stopped))) (end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream p))))) (total (list (same "pump stage 3 stopping runs" (c/dwresult-status p) 0) (clean "pump stopping" (c/dwstream-driver end)))))))))
+;; Plans whose CPU byte strings would exceed one Alien string refuse at create with LIMIT.
+;; History sits exactly at 268435456 bytes in exact and the row past refuses at create.
+(def- offs520 ((i i64) (n i64) (o !strbuf)) -> str (if (fx> i n) (strbuf-to-str o) (offs520 (fx+ i 1) n (strbuf-push-u32! o (fx* i 520)))))
+(def- test-string-limits () -> i64
+  (let* ((exact (w/make-dwcfg 32768 1 1 1 1024 1 1 0 2 8 8 4096 (list 17) 42 (list 0) (list 1065353216))) (prex (w/make-dwcfg 33554431 1 1 1 1 1 1 0 2 8 8 4096 (list 17) 42 (list 0) (list 1065353216)))
+        (big (w/make-dwcfg 16384 1 1 4 1024 1 1 0 2 8 8 4096 (list 17) 42 (list 0) (list 1065353216))) (flat (w/make-dwplan (list 0 0 0 0 0 0 0) (list 0 0 0 0 0 0 0) (list 0 0 0 0 0 0 0) 0 0 0 268435456 0 65536 67108864 16384 4))
+        (biga (w/dwcfg-with-backend big 0)) (bigc (w/dwcfg-with-backend big 2))
+        (dcfg (w/make-dwcfg 67108865 1 0 0 0 0 1 0 2 0 0 4096 nil 42 (list 0) (list 1065353216))) (ocfg (w/make-dwcfg 33554433 0 2 0 0 0 1 0 2 0 0 4096 (list 17 5) 42 nil nil))
+        (lcfg (w/make-dwcfg 67108865 0 0 0 0 1 1 0 2 0 0 4096 nil 42 nil nil)) (scfg (w/make-dwcfg 1 0 1 0 0 0 1 0 2 33554433 0 4096 (list 17) 42 nil nil))
+        (ucfg (w/make-dwcfg 1 0 0 1 0 0 1 0 2 0 33554433 4096 nil 42 nil nil)) (vcfg (w/make-dwcfg 1 33554433 0 0 0 0 1 0 2 0 0 4096 nil 42 (list 0) (list 1065353216)))
+        (m1a (w/make-dwcfg 65536 1 1 0 0 0 1 0 2 34078720 0 268435456 (list 17) 42 (list 0) (list 1065353216))) (m1ap (w/make-dwplan (list 0 0 0 0 0 0 0) (list 0 0 0 0 0 0 0) (list 0 0 0 0 0 0 0) 0 0 0 65536 65536 0 0 0 4))
+        (m1af (frame-of m1a 16777472 34078720 0 (list (repeat-word32 1065353216 65536 (strbuf-new 262144)) (offs520 0 65536 (strbuf-new 262148)) (join-cols (list (bytes-byte 20) (repeat-frame (w/dw-zeros 1048576) 81 (strbuf-new 65536)) (w/dw-zeros 262144))) "" "" "" "")))
+        (m1b (w/make-dwcfg 67108865 1 0 0 0 0 2 0 2 0 0 4096 nil 42 (list 0) (list 1065353216))) (m1bf (frame-of m1b 16777217 0 0 (list (cat (u32s (list 1 67108865)) (u32s (list 1065353216))) (u32s (list 0)) "" "" "" "" ""))))
+    (total (list (same "history at limit plans" (car (w/dw-plan exact)) 0) (same "history one row past refuses" (car (w/dw-plan (w/dwcfg-with-batch-size exact 32769))) -4) (same "prefix at limit plans" (car (w/dw-plan prex)) 0) (same "prefix one row past refuses" (car (w/dw-plan (w/dwcfg-with-batch-size prex 33554432))) -4) (same "oversize transform stays empty" (w/dw-cpu-transform flat (w/dwcfg-with-n-tables (cfg) 0) (list "" "" "" "" "" "" "")) (list "" "" "" "" "" "")) (create-fails "oversize create" (mock) big -4) (same "big CPU plans" (car (w/dw-plan big)) -4) (same "big AUTO plans" (car (w/dw-plan biga)) -4) (same "big CUDA plans" (car (w/dw-plan bigc)) 0) (create-fails "big AUTO create" (mock) biga -4) (same "dense limit plans" (car (w/dw-plan dcfg)) -4) (same "offset limit plans" (car (w/dw-plan ocfg)) -4) (same "label limit plans" (car (w/dw-plan lcfg)) -4) (same "sparse id capacity plans" (car (w/dw-plan scfg)) 0) (same "history id capacity plans" (car (w/dw-plan ucfg)) 0) (same "option limit plans" (car (w/dw-plan vcfg)) -4) (same "sparse bitpack capacity plans" (car (w/dw-plan m1a)) 0) (same "sparse bitpack decode is LIMIT" (car (w/dw-decode-frame m1ap m1a m1af)) -4) (same "dense RLE CUDA plans" (car (w/dw-plan m1b)) 0) (same "dense RLE CPU plans" (car (w/dw-plan (w/dwcfg-with-backend m1b 1))) -4) (same "dense RLE decode is LIMIT" (car (w/dw-decode-frame (plan-of m1b) m1b m1bf)) -4)))))
+;; A socket source that yields EAGAIN mid-frame resumes across pumps: the pause
+;; publishes nothing early, and resumed frames store with exact payload parity.
+(def- test-paused-stream () -> i64
+  (let* ((x (mock-with-yield-at (mock-with-eagain (mock-with-chunk (mock-with-io (mock) (cat (frame 0) (frame 1))) 7) 1) 50))
+         (paused (c/dwresult-stream (m/dw-stream-pump (native-start x))))
+         (a (n-take (c/dwresult-stream (m/dw-stream-pump (c/dwresult-stream (m/dw-stream-pump paused)))) 0))
+         (b (n-take (c/dwresult-stream (m/dw-stream-pump (c/dwresult-stream (m/dw-stream-release (cdr a) (car a))))) 0))
+         (end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream (m/dw-stream-release (cdr b) (car b))))))
+         (sx (src/dwnativesource-driver (c/dwstream-source end))))
+    (total (list (same "pause publishes nothing" (c/dwstream-published paused) 0)
+                 (same "resumed sparse exact" (native-slab-u64s (cdr a) (w/dwslab-sparse-ids (car a)) 5) (list 13 14 16 2 0)) (same "resumed history exact" (native-slab-u64s (cdr a) (w/dwslab-uhm-ids (car a)) 6) (list 12 13 14 1000 0 0))
+                 (same "second history exact" (native-slab-u64s (cdr b) (w/dwslab-uhm-ids (car b)) 6) (list 12 13 14 1001 0 0))
+                 (clean "paused stream" (c/dwstream-driver end)) (clean "paused source" sx)))))
+;; A host store that fails mid-frame reports IO with nothing left live.
+(def- test-failed-store () -> i64
+  (let* ((st1 (pumped (started (frames-source (frames 0 1)) (fail (mock) "mem-write" 4) (cfg))))
+         (r (m/dw-stream-acquire st1 0))
+         (end (c/dwresult-stream (m/dw-stream-destroy (c/dwresult-stream r)))))
+    (total (list (same "failed store is IO" (c/dwresult-status r) -2)
+                 (clean "failed store" (c/dwstream-driver end))))))
+
+;; Round-6 regressions: capacity ceilings succeed with small frames, and FORMAT wins over
+;; a valid oversize column when the frame is otherwise damaged.
+(def- test-round6 () -> i64
+  (let* ((m1-cpu (w/make-dwcfg 1 0 1 1 1 1 1 0 2 33554433 33554433 4096 (list 17) 42 nil nil))
+         (m1-auto (w/make-dwcfg 1 0 1 1 1 1 0 0 2 33554433 33554433 4096 (list 17) 42 nil nil))
+         (m2-cuda (w/make-dwcfg 1 0 1 1 1 1 2 0 2 33554433 33554433 4096 (list 17) 42 nil nil))
+         (one-cols (list "" (u32s (list 0 1)) (u64s (list 123)) (u32s (list 1)) (u64s (list 456))
+                            (u32s (list 7)) (u32s (list 8))))
+         (m1-one (frame-of m1-cpu 16777216 1 1 one-cols))
+         (big-rle (cat (u32s (list 1 33554433)) (u64s (list 7))))
+         (big-cols (list "" (u32s (list 0 33554433)) big-rle (u32s (list 1)) (u64s (list 456))
+                          (u32s (list 7)) (u32s (list 8))))
+         (m1-big (frame-of m1-cpu 16777280 33554433 1 big-cols))
+         (m2-limit (frame-of m2-cuda 16777280 33554433 1 big-cols))
+         (empty-cols (list "" (u32s (list 0 33554433)) big-rle "" (u64s (list 456))
+                            (u32s (list 7)) (u32s (list 8))))
+         (m2-empty (frame-of m2-cuda 16777280 33554433 1 empty-cols))
+         (m2-bad (poke64 m2-limit 96 0)))
+    (total
+      (list (same "M1 CPU capacity plans" (car (w/dw-plan m1-cpu)) 0)
+            (same "M1 AUTO capacity plans" (car (w/dw-plan m1-auto)) 0)
+            (same "M1 CPU 1-id delivers" (car (w/dw-decode-frame (plan-of m1-cpu) m1-cpu m1-one)) 0)
+            (same "M1 AUTO 1-id delivers" (car (w/dw-decode-frame (plan-of m1-auto) m1-auto m1-one)) 0)
+            (same "M1 oversize still LIMIT" (car (w/dw-decode-frame (plan-of m1-cpu) m1-cpu m1-big)) -4)
+            (same "M2 oversize valid trails LIMIT" (car (w/dw-decode-frame (plan-of m2-cuda) m2-cuda m2-limit)) -4)
+            (same "M2 oversize plus empty trailing FORMAT" (car (w/dw-decode-frame (plan-of m2-cuda) m2-cuda m2-empty)) -3)
+            (same "M2 oversize plus bad marker FORMAT" (car (w/dw-decode-frame (plan-of m2-cuda) m2-cuda m2-bad)) -3)))))
+
+;; Round-7: an oversize column still needs valid CSR offsets and history lengths, so any
+;; damaged index behind it must win FORMAT over LIMIT, and a valid frame still earns LIMIT.
+(def- test-round7 () -> i64
+  (let* ((claude (w/make-dwcfg 1 0 2 1 1 1 1 0 2 33554433 33554433 4096 (list 17 5) 42 nil nil))
+         (openai (w/make-dwcfg 1 0 1 1 1 1 1 0 2 33554433 33554433 4096 (list 17) 42 nil nil))
+         (fall (w/make-dwcfg 1 0 3 1 1 1 1 0 2 33554433 33554433 4096 (list 17 5 3) 42 nil nil))
+         (neg (w/make-dwcfg 1 0 2 1 1 1 1 0 2 4000000000 33554433 4096 (list 17 5) 42 nil nil))
+         (neg-plan (w/make-dwplan (list 0 0 0 0 0 0 0) (list 0 0 0 0 0 0 0) (list 0 0 0 0 0 0 0)
+                                  0 0 0 0 2 1 1 1 4))
+         (big-rle (cat (u32s (list 1 33554433)) (u64s (list 7))))
+         (neg-rle (cat (u32s (list 1 3000000000)) (u64s (list 7))))
+         (hist-ids (u64s (list 456)))
+         (want-cols (list "" (u32s (list 0 3 33554432)) big-rle (u32s (list 1)) hist-ids
+                           (u32s (list 7)) (u32s (list 8))))
+         (bad-final (frame-of claude 16777280 33554433 1 want-cols))
+         (good-cols (list "" (u32s (list 0 3 33554433)) big-rle (u32s (list 1)) hist-ids
+                            (u32s (list 7)) (u32s (list 8))))
+         (good-limit (frame-of claude 16777280 33554433 1 good-cols))
+         (first-cols (list "" (u32s (list 1 3 33554433)) big-rle (u32s (list 1)) hist-ids
+                            (u32s (list 7)) (u32s (list 8))))
+         (bad-first (frame-of claude 16777280 33554433 1 first-cols))
+         (fall-cols (list "" (u32s (list 0 100 99 33554433)) big-rle (u32s (list 1)) hist-ids
+                            (u32s (list 7)) (u32s (list 8))))
+         (bad-fall (frame-of fall 16777280 33554433 1 fall-cols))
+         (neg-cols (list "" (u32s (list 0 3000000000 3000000000)) neg-rle (u32s (list 1)) hist-ids
+                           (u32s (list 7)) (u32s (list 8))))
+         (bad-neg (frame-of neg 16777280 3000000000 1 neg-cols))
+         (zero-cols (list "" (u32s (list 0 33554433)) big-rle (u32s (list 0)) hist-ids
+                            (u32s (list 7)) (u32s (list 8))))
+         (hist-zero (frame-of openai 16777280 33554433 1 zero-cols))
+         (large-cols (list "" (u32s (list 0 33554433)) big-rle (u32s (list 2)) hist-ids
+                             (u32s (list 7)) (u32s (list 8))))
+         (hist-large (frame-of openai 16777280 33554433 1 large-cols))
+         (neglen-cols (list "" (u32s (list 0 33554433)) big-rle (u32s (list 2147483648)) hist-ids
+                              (u32s (list 7)) (u32s (list 8))))
+         (hist-neg (frame-of openai 16777280 33554433 1 neglen-cols)))
+    (total
+      (list (same "R7 bad final offset behind oversize" (car (w/dw-decode-frame (plan-of claude) claude bad-final)) -3)
+            (same "R7 valid oversize stays LIMIT" (car (w/dw-decode-frame (plan-of claude) claude good-limit)) -4)
+            (same "R7 bad first offset behind oversize" (car (w/dw-decode-frame (plan-of claude) claude bad-first)) -3)
+            (same "R7 falling offsets behind oversize" (car (w/dw-decode-frame (plan-of fall) fall bad-fall)) -3)
+            (same "R7 negative offset behind oversize" (car (w/dw-decode-frame neg-plan neg bad-neg)) -3)
+            (same "R7 OpenAI frame is 164 bytes" (len hist-zero) 164)
+            (same "R7 history zero behind oversize" (car (w/dw-decode-frame (plan-of openai) openai hist-zero)) -3)
+            (same "R7 history too large behind oversize" (car (w/dw-decode-frame (plan-of openai) openai hist-large)) -3)
+            (same "R7 history negative behind oversize" (car (w/dw-decode-frame (plan-of openai) openai hist-neg)) -3)))))
+
+;; Round-8: the FORMAT versus LIMIT decision stays O(1) in memory. The OpenAI 8,388,608 row
+;; frame above is 152 bytes with one zero run of history lengths; its id column is oversize so
+;; the lengths must be summed over the encoded run, not by expanding 8M list nodes. Small frames
+;; behind an oversize sparse id column exercise the history RLE and bitpack walkers including a
+;; zero length run. CUDA plans with an oversize offset column exercise the offset RLE and bitpack
+;; walkers whose last value is one too small, which must defeat LIMIT with FORMAT.
+(def- test-round8 () -> i64
+  (let* ((ocfg (w/make-dwcfg 8388608 0 0 1 0 0 1 0 2 0 33554433 4096 nil 42 nil nil))
+         (olen (u32s (list 1 8388608 0)))
+         (oids (cat (u32s (list 1 33554433)) (u64s (list 7))))
+         (oframe (frame-of ocfg 16781824 0 33554433 (list "" (u32s (list 0)) "" olen oids "" "")))
+         (ovalid (u32s (list 2 8388607 0 1 33554433)))
+         (oframe-ok (frame-of ocfg 16781824 0 33554433 (list "" (u32s (list 0)) "" ovalid oids "" "")))
+         (sfg (w/make-dwcfg 2 0 1 1 0 0 1 0 2 33554433 33554433 4096 (list 17) 42 nil nil))
+         (soff (u32s (list 0 33554433 33554433)))
+         (sids (cat (u32s (list 1 33554433)) (u64s (list 7))))
+         (slrle (rle (u32s (list 0 5)) 4))
+         (slbits (bitpack (list 0 5) 3))
+         (shist5 (u64s (list 1 2 3 4 5)))
+         (shist4 (u64s (list 1 2 3 4)))
+         (srle-ok (frame-of sfg 16777792 33554433 5 (list "" soff sids slrle shist5 "" "")))
+         (srle-bad (frame-of sfg 16777792 33554433 4 (list "" soff sids slrle shist4 "" "")))
+         (sbits-ok (frame-of sfg 16779328 33554433 5 (list "" soff sids slbits shist5 "" "")))
+         (sbits-bad (frame-of sfg 16779328 33554433 4 (list "" soff sids slbits shist4 "" "")))
+         (rcfg (w/make-dwcfg 67108864 0 1 0 0 0 2 0 2 33554433 0 4096 (list 17) 42 nil nil))
+         (roff-ok (u32s (list 2 33554433 0 33554432 5)))
+         (roff-bad (u32s (list 2 33554433 0 33554432 4)))
+         (rsids (u64s (list 1 2 3 4 5)))
+         (rframe-ok (frame-of rcfg 16777224 5 0 (list "" roff-ok rsids "" "" "" "")))
+         (rframe-bad (frame-of rcfg 16777224 5 0 (list "" roff-bad rsids "" "" "" "")))
+         (bcfg (w/make-dwcfg 33554432 0 1 0 0 0 2 0 4 33554433 0 268435456 (list 17) 42 nil nil))
+         (boff (cat (bytes-byte 1) (w/dw-zeros 4194305)))
+         (bframe-ok (frame-of bcfg 32 0 0 (list "" boff "" "" "" "" "")))
+         (bframe-bad (frame-of bcfg 32 1 0 (list "" boff (u64s (list 7)) "" "" "" ""))))
+    (total
+      (list (same "R8 OpenAI 152 byte frame" (len oframe) 152)
+            (same "R8 OpenAI history sum FORMAT" (car (w/dw-decode-frame (plan-of ocfg) ocfg oframe)) -3)
+            (same "R8 OpenAI valid history LIMIT" (car (w/dw-decode-frame (plan-of ocfg) ocfg oframe-ok)) -4)
+            (same "R8 history RLE zero run valid" (car (w/dw-decode-frame (plan-of sfg) sfg srle-ok)) -4)
+            (same "R8 history RLE sum FORMAT" (car (w/dw-decode-frame (plan-of sfg) sfg srle-bad)) -3)
+            (same "R8 history bitpack valid" (car (w/dw-decode-frame (plan-of sfg) sfg sbits-ok)) -4)
+            (same "R8 history bitpack sum FORMAT" (car (w/dw-decode-frame (plan-of sfg) sfg sbits-bad)) -3)
+            (same "R8 offset RLE valid LIMIT" (car (w/dw-decode-frame (plan-of rcfg) rcfg rframe-ok)) -4)
+            (same "R8 offset RLE last too small" (car (w/dw-decode-frame (plan-of rcfg) rcfg rframe-bad)) -3)
+            (same "R8 offset bitpack valid LIMIT" (car (w/dw-decode-frame (plan-of bcfg) bcfg bframe-ok)) -4)
+            (same "R8 offset bitpack last too small" (car (w/dw-decode-frame (plan-of bcfg) bcfg bframe-bad)) -3)))))
+
+;; Round-9: the O(1) history walker must alone decide FORMAT against remembered LIMIT.
+;; The overflow guard test alone cannot see a dropped sum walk, so these two tiny
+;; frames exercise it: bitpacked history lengths whose sum is too small still earn
+;; FORMAT behind an oversize id column, and a first i64 offset whose high half is
+;; nonzero is FORMAT behind an oversize id column even though its low half is zero.
+(def- test-round9 () -> i64
+  (let* ((sfg (w/make-dwcfg 2 0 1 1 0 0 1 0 2 33554433 33554433 4096 (list 17) 42 nil nil))
+         (soff (u32s (list 0 33554433 33554433)))
+         (sids (cat (u32s (list 1 33554433)) (u64s (list 7))))
+         (shist5 (u64s (list 1 2 3 4 5)))
+         (shorty (bitpack (list 0 1) 3))
+         (short-frame (frame-of sfg 16779328 33554433 5 (list "" soff sids shorty shist5 "" "")))
+         (i64cfg (w/make-dwcfg 2 0 1 1 0 0 1 0 4 33554433 33554433 4096 (list 17) 42 nil nil))
+         (hi-first (cat (u32s (list 0)) (u32s (list 1)) (u64s (list 0 0))))
+         (slrle (rle (u32s (list 0 5)) 4))
+         (hi-frame (frame-of i64cfg 16777792 33554433 5 (list "" hi-first sids slrle shist5 "" ""))))
+    (total
+      (list (same "R9 history bitpack sum too small FORMAT" (car (w/dw-decode-frame (plan-of sfg) sfg short-frame)) -3)
+            (same "R9 offset high half behind oversize FORMAT" (car (w/dw-decode-frame (plan-of i64cfg) i64cfg hi-frame)) -3)))))
+;;; ---- Scaling guards (unpinned wall time, broad regression thresholds) ----
+;; Construct repeated words/frames linearly, outside the measured read and transform windows.
+(def- repeat-word32 ((v int) (n i64) (out !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str out) (repeat-word32 v (fx- n 1) (strbuf-push-u32! out v))))
+(def- repeat-frame ((s str) (n i64) (out !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str out) (repeat-frame s (fx- n 1) (strbuf-push-str! out s))))
+(def- seq64 ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx> i n) (strbuf-to-str out) (seq64 (fx+ i 1) n (strbuf-push-u64! out i))))
+(def- copies-int ((v int) (n i64) (xs (list int))) -> (list int)
+  (if (fx<= n 0) xs (copies-int v (fx- n 1) (cons v xs))))
+;; Every memory read is a borrowed slice; O(1) header access does not scan or copy the shard tail.
+(def- walk-memory ((s src/DwMemSource) (n i64)) -> i64
+  (if (fx<= n 0) (w/dw-fx (src/dwmemsource-at s))
+      (let ((r (c/dw-source-next-batch! s (u64 0) (u64 4096) -1)))
+        (if (and (fx= (c/dwsourceret-status (car r)) 0) (slicep (c/dwsourceret-frame (car r))))
+          (walk-memory (cdr r) (fx- n 1)) (error "FAILED: memory O(1) borrowed slice")))))
+(def- time-memory ((n i64)) -> i64 !io
+  (let* ((f (poke64 (cat (frame 0) (w/dw-zeros 764)) 56 1024))
+         (bytes (repeat-frame f n (strbuf-new (fx* n 1024))))
+         (s (src/dw-source-mem-open bytes (len bytes))) (t0 (sys-time-ns))
+         (end (walk-memory s n)) (ns (fx- (sys-time-ns) t0)))
+    (if (fx= end (len bytes)) ns (error "FAILED: memory scaling cursor"))))
+
+;; Same one-million-lane workload with narrow and wide dense options, excluding input construction.
+(def- time-dense ((d i64)) -> (pair i64 str) !io
+  (let* ((n 1048576) (g (w/make-dwcfg (fx/ n d) d 0 0 0 0 1 0 4 0 0 4096 nil 42
+                                     (copies-int 0 d nil) (copies-int 1065353216 d nil)))
+         (p (plan-of g)) (dense (repeat-word32 1065353216 n (strbuf-new (fx* n 4))))
+         (cols (list dense (u64s (list 0)) "" (u64s (list 0)) "" "" ""))
+         (t0 (sys-time-ns)) (out (w/dw-cpu-transform p g cols)) (ns (fx- (sys-time-ns) t0)))
+    (cons ns (car out))))
+
+;; One id per table exercises the actual table walk, not a no-work special case.
+(def- time-tables ((n i64)) -> i64 !io
+  (let* ((g (w/make-dwcfg 1 0 n 0 0 0 1 0 4 n 0 4096 (copies-int 17 n nil) 42 nil nil))
+         (p (plan-of g)) (offs (seq64 0 n (strbuf-new (fx* (fx+ n 1) 8))))
+         (ids (repeat-frame (u64s (list 123)) n (strbuf-new (fx* n 8))))
+         (cols (list "" offs ids (u64s (list 0)) "" "" ""))
+         (t0 (sys-time-ns)) (out (w/dw-cpu-transform p g cols)) (ns (fx- (sys-time-ns) t0)))
+    (if (fx= (len (nth 2 out)) (fx* n 8)) ns (error "FAILED: table scaling output"))))
+
+;; Native short reads assemble a 4 MiB frame in 512-byte chunks, checked byte for byte.
+(def- time-short ((n i64)) -> i64 !io
+  (let* ((f (poke64 (cat (frame 0) (w/dw-zeros (fx- n 260))) 56 n))
+         (s (src/dw-source-fd-open (mock-with-chunk (mock-with-io (mock) f) 512) 9))
+         (t0 (sys-time-ns)) (r (native-next s n)) (ns (fx- (sys-time-ns) t0))
+         (end (c/dw-source-close! (cdr r))))
+    (if (and (fx= (c/dwsourceret-status (car r)) 0) (equal (c/dwsourceret-frame (car r)) f)
+             (null (mock-bad (src/dwnativesource-driver end))))
+      ns (error "FAILED: short read scaling bytes"))))
+
+;; These roomy ratios distinguish linear work from the reviewed quadratic regressions. Absolute
+;; slack tolerates clock granularity and shared-host jitter; no CPU-pinning claim is made.
+(def- test-scaling () -> i64 !io
+  (let* ((mem1 (time-memory 1000)) (mem16 (time-memory 16000))
+         (short1 (time-short 262144)) (short16 (time-short 4194304))
+         (dense16 (time-dense 16)) (dense4096 (time-dense 4096))
+         (tab1 (time-tables 1000)) (tab32 (time-tables 32000)))
+    (print (cat "SCALING_NS memory=" (str mem1) "," (str mem16)
+                " short=" (str short1) "," (str short16)
+                " dense=" (str (car dense16)) "," (str (car dense4096))
+                " tables=" (str tab1) "," (str tab32)))
+    (total (list (ck "memory linear scaling" (fx< mem16 (fx+ (fx* mem1 60) 20000000)))
+                 (ck "short reads linear scaling" (fx< short16 (fx+ (fx* short1 60) 20000000)))
+                 (ck "dense constant per lane scaling" (fx< (car dense4096) (fx+ (fx* (car dense16) 5) 100000000)))
+                 (same "dense option walk preserves values" (cdr dense16) (cdr dense4096))
+                 (ck "tables linear scaling" (fx< tab32 (fx+ (fx* tab1 90) 20000000)))))))
+
+;; Every section; any failed expectation raises before the count prints.
+(def main () -> i64 !io
+  (let ((n (total (list (test-scalars) (test-plan) (test-decode) (test-submit) (test-cpu) (test-prefetch)
+                        (test-repeat) (test-input-errors) (test-unstarted) (test-create-failures)
+                        (test-backend) (test-cuda) (test-cuda-errors) (test-cuda-destroy) (test-scheduler)
+                        (test-sources) (test-file-stream) (test-fork) (test-edge-shapes)
+                        (test-mock-strictness) (test-long) (test-options-write) (test-nonblocking)
+                        (test-read-interleavings) (test-wakeups) (test-event-associations)
+                        (test-wire-boundaries) (test-codec-parity) (test-memory-borrowing)
+                        (test-mock-drain-strictness) (test-h1-builders) (test-producer-phases)
+                        (test-partial-paused) (test-scaling) (test-destroy-stages)
+                        (test-string-limits) (test-paused-stream) (test-failed-store) (test-round6) (test-round7) (test-round8) (test-round9)))))
+    (if (fx= n 7991) nil (error "FAILED: required check count (codec parity must run)"))
+    (print (cat "SUBMODS_DW_STREAM PASS " (str n)))
+    0))
+
+;; Script runner entrypoint; the compiled family runner invokes main directly.
+(def xa-cli-main () -> i64 !io (main))
