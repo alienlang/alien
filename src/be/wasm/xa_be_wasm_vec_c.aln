@@ -942,20 +942,26 @@
 ;; Push an AIR-L operand `op` onto the Wasm stack with expected valtype `want` (`123`..`127`). No local holds a stackified
 ;; single-use var (`fx["stk"]`, already on the stack) or a folded pure one (`fx["dfr"]`, computed here by its definition).
 (def xa-fs-wasm-push-op (op want fx acc)
+  (let ((narrow (and (fx= want 127) (get fx "opt-size") (xa-fs-wasm-size-low32 op fx acc))))
+    (if narrow narrow (xa-fs-wasm-push-op-full op want fx acc))))
+
+;; Lower an operand in its normal representation, or use the unextended ABI view for low bits.
+(def- xa-fs-wasm-push-op-full (op want fx acc)
   (let ((tg (xa-air-v-op-tag op)) (a1 (xa-air-v-op-arg1 op)))
     (cond
       ((eq tg 'var)
-       (let* ((lmap (get fx "loc")) (vmap (get fx "vt"))
-              (li (get lmap a1)) (lv (get vmap a1)))
-         (if (null li)
-           (error (cat "freestanding wasm32-none: unbound SSA var " (str a1)))
-           (let ((a0 (cond ((has (get fx "stk") a1) acc)
+       (let* ((li (get (get fx "loc") a1)) (lv (get (get fx "vt") a1))
+              (raw (and (fx= want 127) (get fx "opt-size") (xa-fs-wasm-i32-src op fx))))
+         (cond
+           (raw (xa-fs-wasm-lget raw acc))
+           ((null li) (error (cat "freestanding wasm32-none: unbound SSA var " (str a1))))
+           (t (let ((a0 (cond ((has (get fx "stk") a1) acc)
                            ((has (get fx "dfr") a1) (xa-fs-wasm-emit-inst (get (get fx "dfr") a1) fx acc))
                            (t (xa-fs-wasm-lget li acc)))))
              (cond ((fx= lv want) a0)
                    ((and (fx= lv 126) (fx= want 127)) (cons 167 a0))
                    ((and (fx= lv 127) (fx= want 126)) (cons 173 a0))
-                   (t (error "freestanding wasm32-none: invalid local valtype conversion")))))))
+                   (t (error "freestanding wasm32-none: invalid local valtype conversion"))))))))
       ((eq tg 'imm-i)
        (cond
          ((fx= want 127) (xa-obj-wasm-i32-const a1 acc))
@@ -1040,14 +1046,8 @@
 ;; module (where even 0-alloca callees must unwind the caller's shadow stack via `xa-fs-wasm-emit-trap`).
 (def- xa-fs-wasm-engine-oob-p (fx) (and (not (get fx "ext-trap")) (not (get fx "commit-sp")) (not (get fx "sp-unwind"))))
 
-;; Check top-of-stack `i64` address (`>u max-ea` -> configured trap handler) and wrap to `i32`. Under
-;; `xa-fs-wasm-engine-oob-p` only lossless `i64 -> i32` narrowing is checked (`addr >> 32 != 0`); under `-Os`
-;; (`out-chk`, `fsz == 0`, `>= 6` eligible sites/fn) calls private `$__xa_c`: each outlined call saves 7 B
-;; (13 B inline guard vs 6 B relocatable `call`), while the helper adds at most 30 B in an unstripped linked
-;; module (15 B body + 1 B body-length prefix + 1 B func-section entry + 5 B type-section entry + 8 B
-;; name-section entry), so at the `k = 6` floor (`6 * 7 = 42 B` saved vs `30 B` max cost) every outlined
-;; module achieves `-12 B` unstripped headroom (strictly smaller even across a LEB128 section-length boundary)
-;; and `-20 B` stripped.
+;; Check the top i64 address against `max-ea`, then wrap to i32. If the engine can trap, check
+;; only lossless narrowing. At -Os, six or more sites repay the private helper's link overhead.
 (def- xa-fs-wasm-chk-tos-u32-max (max-ea fx acc)
   (cond
     ((and (get fx "out-chk") (fx= (get fx "fsz") 0) (xa-fs-wasm-engine-oob-p fx))
@@ -1072,6 +1072,7 @@
   (let ((p32 (xa-fs-wasm-i32-src op fx)))
     (cond ((not (null p32)) (xa-fs-wasm-lget p32 acc))
           ((eq (xa-air-v-op-tag op) 'imm-i) (xa-obj-wasm-i32-const (xa-air-v-op-arg1 op) acc))
+          ((get fx "opt-size") (xa-fs-wasm-push-op op 127 fx acc))
           (t (cons 167 (xa-fs-wasm-push-op op 126 fx acc))))))
 
 ;; Tee checked `i32` effective address into its cached local when `wk` is `('save ea-loc ...)`.
@@ -1089,8 +1090,10 @@
            (let ((off-k (xa-air-v-op-arg1 off)) (ro-e (get (get fx "ro-ptr") (xa-air-v-op-arg1 base))))
              (cons (xa-obj-wasm-i32-const 0 acc) (list 'r-mem 3 (nth 0 ro-e) off-k (nth 1 ro-e)))))
           ((eq kind 'imm)
-           (let ((off-k (xa-air-v-op-arg1 off)))
-             (cons (xa-fs-wasm-base-addr base (+ off-k nb) fx acc) off-k)))
+           (let* ((off-k (xa-air-v-op-arg1 off))
+                  (fold (and (null wk) (get fx "opt-size") (xa-fs-wasm-size-memarg base off-k nb fx)))
+                  (k (if fold (cdr fold) off-k)))
+             (cons (xa-fs-wasm-base-addr (if fold (car fold) base) (+ k nb) fx acc) k)))
           (t
            (let* ((fspec (cond ((and (pairp wk) (eq (car wk) 'fold)) (cdr wk))
                                ((and (pairp wk) (eq (car wk) 'save)) (nth 2 wk))
@@ -1273,54 +1276,50 @@
 
 ;; Lower ALU binary op (`l.add`/`l.sub`/`l.mul`/`l.and`/`l.or`/`l.xor`) honoring `b1` vs narrow vs `i64`.
 (def- xa-fs-wasm-emit-alu (args d0 dt op64 op32 fx acc)
-  (if (equal dt "b1")
-    (let ((a1 (cons op32 (xa-fs-wasm-push-op (nth 1 args) 127 fx (xa-fs-wasm-push-op (nth 0 args) 127 fx acc)))))
-      (xa-fs-wasm-set-dst d0 127 fx a1))
-    (let ((a1 (cons op64 (xa-fs-wasm-push-op (nth 1 args) 126 fx (xa-fs-wasm-push-op (nth 0 args) 126 fx acc)))))
-      (xa-fs-wasm-set-dst d0 126 fx (xa-be-wasm-wrap dt a1)))))
+  (cond
+    ((equal dt "b1")
+     (let ((a1 (cons op32 (xa-fs-wasm-push-op (nth 1 args) 127 fx (xa-fs-wasm-push-op (nth 0 args) 127 fx acc)))))
+       (xa-fs-wasm-set-dst d0 127 fx a1)))
+    ((and (fx= op64 131) (equal dt "i64") (get fx "opt-size")
+          (xa-fs-wasm-size-mask-id-p (car args) (nth 1 args) fx))
+     (xa-fs-wasm-set-dst d0 126 fx (xa-fs-wasm-push-op (car args) 126 fx acc)))
+    (t (let ((a1 (cons op64 (xa-fs-wasm-push-op (nth 1 args) 126 fx (xa-fs-wasm-push-op (car args) 126 fx acc)))))
+         (xa-fs-wasm-set-dst d0 126 fx (xa-be-wasm-wrap dt a1))))))
 
 ;; Lower integer/bool comparison op producing `b1` (`i32`).
 (def- xa-fs-wasm-emit-cmp (args d0 op64i op32i unsign-p fx acc)
   (let* ((sw (has (get fx "swp") d0))
-         (a0 (nth (if sw 1 0) args)) (a1 (nth (if sw 0 1) args))
+         (a0 (nth (if sw 1 0) args))
+         (a1 (nth (if sw 0 1) args))
          (inv (has (get fx "inv") d0))
          (op64 (if inv (xa-fs-wasm-inv-cmp op64i) op64i))
          (op32 (if inv (xa-fs-wasm-inv-cmp op32i) op32i))
-         (oty (if (eq (xa-air-v-op-tag a0) 'var) (xa-fs-wasm-op-aty a0 fx) (xa-fs-wasm-op-aty a1 fx))))
-    (if (equal oty "b1")
-      (let ((c (cons op32 (xa-fs-wasm-push-op a1 127 fx (xa-fs-wasm-push-op a0 127 fx acc)))))
-        (xa-fs-wasm-set-dst d0 127 fx c))
-      (let* ((zm (if unsign-p (xa-be-wasm-zmask oty) nil))
-             (p0 (xa-fs-wasm-push-op a0 126 fx acc))
-             (p0m (cond ((not (null zm)) (if (= zm 4294967295) (cons 173 (cons 167 p0)) (cons 131 (xa-obj-wasm-i64-const zm p0))))
-                        ((eq (xa-air-v-op-tag a0) 'imm-i) (xa-obj-wasm-i64-const (xa-fs-wasm-wrap-imm (xa-air-v-op-arg1 a0) oty) acc))
-                        (t p0)))
-             (z1 (and (equal a1 '(imm-i 0)) (null zm) (or (fx= op64i 81) (fx= op64i 82))))
-             (eq0 (if inv (fx= op64i 82) (fx= op64i 81)))
-             (p32 (if (and z1 (fx= op64i 81)) (xa-fs-wasm-i32-src a0 fx) nil)))
-        (cond
-          ((not (null p32)) (xa-fs-wasm-set-dst d0 127 fx (if inv (xa-fs-wasm-lget p32 acc) (cons 69 (xa-fs-wasm-lget p32 acc)))))
-          (z1 (xa-fs-wasm-set-dst d0 127 fx (if eq0 (cons 80 p0m) (cons 69 (cons 80 p0m)))))
-          (t
-           (let* ((p1 (if (eq (xa-air-v-op-tag a1) 'imm-i)
-                        (if (null zm) (xa-obj-wasm-i64-const (xa-fs-wasm-wrap-imm (xa-air-v-op-arg1 a1) oty) p0m) (xa-fs-wasm-push-op a1 126 fx p0m))
-                        (xa-fs-wasm-push-op a1 126 fx p0m)))
-                  (p1m (cond ((not (null zm)) (if (= zm 4294967295) (cons 173 (cons 167 p1)) (cons 131 (xa-obj-wasm-i64-const zm p1))))
-                             (t p1))))
-             (xa-fs-wasm-set-dst d0 127 fx (cons op64 p1m)))))))))
-
-;; Inverse of a Wasm `i64`/`i32` comparison opcode (`eq`<->`ne`, `lt`<->`ge`, `gt`<->`le`, signed and unsigned).
-(def- xa-fs-wasm-inv-cmp (c)
-  (cond ((fx= c 81) 82) ((fx= c 82) 81) ((fx= c 83) 89) ((fx= c 89) 83) ((fx= c 84) 90) ((fx= c 90) 84)
-        ((fx= c 85) 87) ((fx= c 87) 85) ((fx= c 86) 88) ((fx= c 88) 86)
-        ((fx= c 70) 71) ((fx= c 71) 70) ((fx= c 72) 78) ((fx= c 78) 72) ((fx= c 73) 79) ((fx= c 79) 73)
-        ((fx= c 74) 76) ((fx= c 76) 74) ((fx= c 75) 77) ((fx= c 77) 75)
-        (t (error (cat "freestanding wasm32-none: no inverse for comparison opcode " (str c))))))
-
-;; Canonical sign-extended value of integer literal `k` in AIR type `ty` (`i8`/`i16`/`i32`; others unchanged).
-(def- xa-fs-wasm-wrap-imm (k ty)
-  (let ((w (cond ((equal ty "i8") 256) ((equal ty "i16") 65536) ((equal ty "i32") 4294967296) (t 0))))
-    (if (fx= w 0) k (let ((m (mod k w))) (if (>= m (/ w 2)) (- m w) m)))))
+         (oty (if (eq (xa-air-v-op-tag a0) 'var) (xa-fs-wasm-op-aty a0 fx) (xa-fs-wasm-op-aty a1 fx)))
+         (small (and (get fx "opt-size") (xa-fs-wasm-size-cmp a0 a1 op64 op32 oty fx acc))))
+    (cond
+      (small (xa-fs-wasm-set-dst d0 127 fx small))
+      ((equal oty "b1")
+       (let ((c (cons op32 (xa-fs-wasm-push-op a1 127 fx (xa-fs-wasm-push-op a0 127 fx acc)))))
+         (xa-fs-wasm-set-dst d0 127 fx c)))
+      (t
+       (let* ((zm (if unsign-p (xa-be-wasm-zmask oty) nil))
+              (p0 (xa-fs-wasm-push-op a0 126 fx acc))
+              (p0m (cond ((not (null zm)) (if (= zm 4294967295) (cons 173 (cons 167 p0)) (cons 131 (xa-obj-wasm-i64-const zm p0))))
+                         ((eq (xa-air-v-op-tag a0) 'imm-i) (xa-obj-wasm-i64-const (xa-fs-wasm-wrap-imm (xa-air-v-op-arg1 a0) oty) acc))
+                         (t p0)))
+              (z1 (and (equal a1 '(imm-i 0)) (null zm) (or (fx= op64i 81) (fx= op64i 82))))
+              (eq0 (if inv (fx= op64i 82) (fx= op64i 81)))
+              (p32 (if (and z1 (fx= op64i 81)) (xa-fs-wasm-i32-src a0 fx) nil)))
+         (cond
+           ((not (null p32)) (xa-fs-wasm-set-dst d0 127 fx (if inv (xa-fs-wasm-lget p32 acc) (cons 69 (xa-fs-wasm-lget p32 acc)))))
+           (z1 (xa-fs-wasm-set-dst d0 127 fx (if eq0 (cons 80 p0m) (cons 69 (cons 80 p0m)))))
+           (t
+            (let* ((p1 (if (eq (xa-air-v-op-tag a1) 'imm-i)
+                         (if (null zm) (xa-obj-wasm-i64-const (xa-fs-wasm-wrap-imm (xa-air-v-op-arg1 a1) oty) p0m) (xa-fs-wasm-push-op a1 126 fx p0m))
+                         (xa-fs-wasm-push-op a1 126 fx p0m)))
+                   (p1m (cond ((not (null zm)) (if (= zm 4294967295) (cons 173 (cons 167 p1)) (cons 131 (xa-obj-wasm-i64-const zm p1))))
+                              (t p1))))
+              (xa-fs-wasm-set-dst d0 127 fx (cons op64 p1m))))))))))
 
 ;; Lower shift op (`l.shl`/`l.shr`/`l.sar`) for `i64` or narrow integer types.
 (def- xa-fs-wasm-emit-shift (args d0 dt op fx acc)
@@ -1437,9 +1436,8 @@
        (let* ((vop (nth 2 rest))
               (mty (if (null ty) (xa-fs-wasm-op-aty vop fx) ty))
               (nb (xa-fs-wasm-mty-bytes mty))
-              (mvt (xa-fs-wasm-air-vt mty afp))
               (ar (xa-fs-wasm-emit-addr (nth 0 rest) (nth 1 rest) nb nil fx acc))
-              (a1 (xa-fs-wasm-push-op vop mvt fx (car ar))))
+              (a1 (xa-fs-wasm-size-store vop mty fx (car ar))))
          (xa-fs-wasm-store-op mty (cdr ar) a1)))
       (t
        (let* ((n (xa-list-len rest))
@@ -1447,9 +1445,8 @@
               (disp (if (fx>= n 5) (nth 3 rest) '(imm-i 0)))
               (mty (if (null ty) (xa-fs-wasm-op-aty vop fx) ty))
               (nb (xa-fs-wasm-mty-bytes mty))
-              (mvt (xa-fs-wasm-air-vt mty afp))
               (ax (xa-fs-wasm-emit-addrx (nth 0 rest) (nth 1 rest) (nth 2 rest) disp nb fx acc)))
-         (xa-fs-wasm-store-op mty (cdr ax) (xa-fs-wasm-push-op vop mvt fx (car ax))))))))
+         (xa-fs-wasm-store-op mty (cdr ax) (xa-fs-wasm-size-store vop mty fx (car ax))))))))
 
 ;; Lower scalar float binary ops (`l.fadd`, `l.fsub`, `l.fmul`, `l.fdiv`) on `f32`/`f64`.
 (def- xa-fs-wasm-emit-fbin (args d0 dt op64 op32 fx acc)
@@ -2472,7 +2469,7 @@
         xa-obj-wasm-unreachable))))
 
 ;; Compile one freestanding Typed Alien-S AIR-L function into `(list locals-fwd body-toks-fwd has-simd)`.
-(def- xa-fs-wasm-compile-fn (fn lf fn-map ro-map ext-trap-p allow-fp-in out-chk sp-unwind-p)
+(def- xa-fs-wasm-compile-fn (fn lf fn-map ro-map ext-trap-p allow-fp-in opt-sz sp-unwind-p)
   (let* ((allow-at (and (pairp allow-fp-in) (cdr allow-fp-in)))
          (allow-fp (if (pairp allow-fp-in) (car allow-fp-in) allow-fp-in))
          (_nmc (if (equal (xa-air-fn-name fn) (nth 0 lf)) t
@@ -2514,7 +2511,7 @@
          (alr (xa-fs-wasm-alias blks 0 nb (if (null cfg) nil (xa-fs-wasm-inloop 0 nb (nth 0 cfg) -1 (map)))
                 (nth 2 sr) (list stable0 (nth 1 sr) (map))))
          (zx (xa-be-x64-zext-only-loads fn))
-         (allow-out (and out-chk (fx= fsz 0)))
+         (allow-out (and opt-sz (not ext-trap-p) (fx= fsz 0)))
          (fx0 (->> (map) (xa-be-wasm-mput "loc" (nth 1 alr)) (xa-be-wasm-mput "vt" (nth 2 sr))
                 (xa-be-wasm-mput "aty" (nth 3 sr)) (xa-be-wasm-mput "u32" (nth 4 sr))
                 (xa-be-wasm-mput "ro-ptr" (nth 5 sr)) (xa-be-wasm-mput "bidx" bidx)
@@ -2530,7 +2527,7 @@
                 (xa-be-wasm-mput "i32p" (if entry-p (nth 11 sr) (map))) (xa-be-wasm-mput "stk" (map))
                 (xa-be-wasm-mput "dfr" (map)) (xa-be-wasm-mput "swp" (map)) (xa-be-wasm-mput "inv" (map))
                 (xa-be-wasm-mput "wkey" (nth 2 alr)) (xa-be-wasm-mput "lastb" (fx- nb 1))
-                (xa-be-wasm-mput "out-chk" allow-out)))
+                (xa-be-wasm-mput "opt-size" opt-sz) (xa-be-wasm-mput "out-chk" allow-out)))
          (rng (xa-fs-wasm-range-plan blks nb preds cfg fx0))
          (fxr (->> fx0 (xa-be-wasm-mput "gub" (nth 0 rng)) (xa-be-wasm-mput "sub-def" (nth 1 rng))
                 (xa-be-wasm-mput "aff-def" (nth 2 rng)) (xa-be-wasm-mput "blk-rng" (nth 3 rng))))
@@ -2562,16 +2559,17 @@
          (vts-rev (xa-fs-wasm-rep 127 n-ea (xa-fs-wasm-scratch-vts (nth 8 sr))))
          (body (if (get fx "leaf-diet") (xa-fs-wasm-leaf-diet (reverse body-rev) p1 (xa-fs-wasm-emit-trap-inline fx nil)
                      (xa-fs-wasm-diet-ret-p blks nb cfg)) (reverse body-rev)))
-         (rn (xa-fs-wasm-renum body np (xa-air-list-to-vec (reverse (if (null dot-base) vts-rev (cons 123 (cons 123 vts-rev))))) (nth 0 lf))))
+         (rn (xa-fs-wasm-renum body np (xa-air-list-to-vec (reverse (if (null dot-base) vts-rev (cons 123 (cons 123 vts-rev)))))
+               (nth 0 lf) (and opt-sz (not allow-at)))))
     (list (nth 0 rn) (nth 1 rn) has-simd)))
 
 ;; Compile all leaves in `lfuncs` / `leaves` into forward list of `(list locals body-toks has-simd)`.
-(def- xa-fs-wasm-compile-all (lfuncs leaves fn-map ro-map ext-trap-p allow-fp out-chk sp-unwind-p acc)
+(def- xa-fs-wasm-compile-all (lfuncs leaves fn-map ro-map ext-trap-p allow-fp opt-sz sp-unwind-p acc)
   (cond
     ((and (null lfuncs) (null leaves)) (reverse acc))
     ((or (null lfuncs) (null leaves)) (error "freestanding wasm32-none: leaf count mismatch"))
-    (t (xa-fs-wasm-compile-all (cdr lfuncs) (cdr leaves) fn-map ro-map ext-trap-p allow-fp out-chk sp-unwind-p
-         (cons (xa-fs-wasm-compile-fn (car lfuncs) (car leaves) fn-map ro-map ext-trap-p allow-fp out-chk sp-unwind-p) acc)))))
+    (t (xa-fs-wasm-compile-all (cdr lfuncs) (cdr leaves) fn-map ro-map ext-trap-p allow-fp opt-sz sp-unwind-p
+         (cons (xa-fs-wasm-compile-fn (car lfuncs) (car leaves) fn-map ro-map ext-trap-p allow-fp opt-sz sp-unwind-p) acc)))))
 
 ;; Serialize one function body's tokens into reversed `CODE` bytes + reversed `relocs` list, advancing `pos`.
 (def- xa-fs-wasm-ser-toks (toks pos fbase chk-si trap-si sp-si spr-si ro-sb acc rels)
@@ -2779,7 +2777,7 @@
          (fn-map (xa-fs-wasm-build-fn-map leaves 0 allow-fp (map)))
          (lfuncs (xa-air-mod-funcs lmod))
          (sp-unwind-p (and allow-br (xa-fs-wasm-any-alloca-p lfuncs)))
-         (bodies0 (xa-fs-wasm-compile-all lfuncs leaves fn-map ro-map ext-p (if allow-at (cons allow-fp t) allow-fp) (and opt-sz (not ext-p)) sp-unwind-p nil))
+         (bodies0 (xa-fs-wasm-compile-all lfuncs leaves fn-map ro-map ext-p (if allow-at (cons allow-fp t) allow-fp) opt-sz sp-unwind-p nil))
          (wb (if sp-unwind-p (xa-be-wasm-p3-wrap-exports leaves bodies0 allow-fp) (cons leaves bodies0)))
          (all-leaves (car wb)) (bodies1 (cdr wb))
          (sc (xa-fs-wasm-scan-bodies bodies1 nil nil nil nil 0 nil))

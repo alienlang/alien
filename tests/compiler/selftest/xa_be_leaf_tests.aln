@@ -2104,11 +2104,35 @@
       (let ((blks (xa-fs-lk-blks (xa-fs-lk-irr (fx+ (fx/ k 16) 1) (fx+ (fxand k 15) 1)))))
         (and (null (xa-be-wasm-scfg-order blks (xa-air-v-nblks blks) nil nil)) (xa-fs-lk-irr-ok-p (fx+ k 1) n)))))
 
+;; Share disjoint initialized ranges, but not a local crossing an if or a local read at its default value.
+;; The i64.const immediate is deliberately a byte that looks like a control opcode.
+(def- xa-fs-lk-local-reuse-p ()
+  (let* ((toks '(66 3 (lc 33 1) 66 4 (lc 33 2) (lc 32 1) 26 65 1 4 64
+                   (lc 32 2) 26 66 7 (lc 33 3) (lc 32 3) 26 11 (lc 32 4) 26
+                   66 0 (lc 33 5) (lc 32 5) 26 (lc 32 0) 26))
+         (r (xa-fs-wasm-size-locals toks 1 #(126 126 126 126 126) '(126)))
+         (m (car r)) (share (get m 1)))
+    (and (fx= (nth 1 r) 4) (equal (get m 3) share) (equal (get m 5) share)
+         (not (equal (get m 2) share)) (not (equal (get m 4) share))
+         (not (equal (get m 2) (get m 4))) (not (has m 0)))))
+
+;; A known u32 root permits memarg widening without ever wrapping at 64 bits; an unproven root does not.
+(def- xa-fs-lk-memarg-p ()
+  (let* ((ptr '(var p)) (base '(var q))
+         (add (xa-air-mk-inst '((q ptr)) "l.ptr.add" (list ptr '(imm-i 8)) nil nil nil))
+         (fx (map "dfr" (map 'q add) "u32" (map 'p t) "gub" (map) "wkey" (map)))
+         (unknown (put fx "u32" (map))))
+    (and (equal (xa-fs-wasm-size-memarg base 4 4 fx) (cons ptr 12))
+         (null (xa-fs-wasm-size-memarg base 4 4 unknown))
+         (null (xa-fs-wasm-size-memarg base 4294967285 4 fx)))))
+
 ;; CLI self-test (`alien-compiler-selftest --call xa-fs-wasm-leaf-kit-selftest-cli`): the leaf diet rejects unbalanced
 ;; bodies, the planner rejects irreducible graphs, and the freestanding CFG fallback certifies the expected orders at sizes 1024 and 2048 of every shape.
 (def xa-fs-wasm-leaf-kit-selftest-cli () (!io !try)
   (cond
     ((not (xa-fs-lk-diet-ok-p)) (error "leaf kit: the leaf diet accepted an unbalanced body or changed a balanced one"))
+    ((not (xa-fs-lk-local-reuse-p)) (error "leaf kit: local slot reuse did not respect initialization or control flow"))
+    ((not (xa-fs-lk-memarg-p)) (error "leaf kit: pointer displacement folding did not respect address width"))
     ;; Two entries into a cycle whose far block loops on itself, and a branch into the middle of a loop body. With
     ;; profile-guided ordering only exact dominators and the reducibility check reject them.
     ((not (and (xa-fs-lk-rejects-p '(((1 2) (2) (2 1)) ((2 1) (2 3) (3) (1)))) (xa-fs-lk-irr-ok-p 0 256))) (error "leaf kit: the CFG planner ordered an irreducible graph"))

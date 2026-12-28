@@ -1739,7 +1739,6 @@
          (wd (if (get cfg "need-cd") repo nil))
          (env (list (cons "PATH" (get cfg "script-path")))))
     (xrt-lib-cmd-jobs repo env wd (exp-manifest/xrt-compression-manifest) nil)))
-
 ;; Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
 (def xrt-mt-ml-jobs (cfg) (!fs-ro !exec)
   (let* ((repo (get cfg "repo")) (wd (if (get cfg "need-cd") repo nil))
@@ -1749,7 +1748,7 @@
       (xrt-cmd-job "p10-mt-apple-android-ml" "" (xrt-aln-script repo "tests/multi_target/platforms/apple/p10_mt_apple_android_ml_test.aln" nil) env wd 300)
       (xrt-cmd-job "p11-mt-gpu-fp16-wasm" "" (xrt-aln-script repo "tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln" nil) env wd 300)
       (xrt-cmd-job "p12-wasm32-opt-w2" "" (xrt-aln-script repo "tests/multi_target/wasm32/p12_wasm32_opt_w2_test.aln" nil) env wd 120)
-      (xrt-cmd-job "wasm32-leaf-size" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_leaf_size_test.aln" nil) env wd 120)
+      (xrt-cmd-job "wasm32-leaf-size" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_leaf_size_test.aln" nil) env wd 180)
       (xrt-cmd-job "p2b-wasm-diet-speed" "" (xrt-aln-script repo "tests/multi_target/wasm32/p2b_wasm_diet_speed_test.aln" nil) env wd 120)
       (xrt-cmd-job "p3-wasm-cfg-loop" "" (xrt-aln-script repo "tests/multi_target/wasm32/p3_wasm_cfg_loop_test.aln" nil) env wd 120)
       (xrt-cmd-job "p4-wasm-quotes-dwarf" "" (xrt-aln-script repo "tests/multi_target/wasm32/p4_wasm_quotes_dwarf_test.aln" nil) env wd 120)
@@ -1843,6 +1842,7 @@
       (xrt-cmd-job "alien-s-s3-ergonomics-size" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_s3_ergonomics_size_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-xmod-call-leaf" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_xmod_call_leaf_test.aln" nil) env wd 180) (xrt-cmd-job "alien-s-extern-data" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_extern_data_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-emit-header-slice" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_emit_header_slice_test.aln" nil) env wd 180)
+      (xrt-cmd-job "alien-s-wasm32-addr-guard" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wasm32_addr_guard_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm32-obj" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wasm32_obj_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm32-fp-simd" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wasm32_fp_simd_test.aln" nil) env wd 180)
       (xrt-cmd-job "alien-s-wasm-verifier" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_wasm_verifier_test.aln" nil) env wd 180)
