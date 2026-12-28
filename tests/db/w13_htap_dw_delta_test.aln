@@ -7,6 +7,9 @@
 ;;;   2. Strict monotonic (tx-id, lsn) fencing and fail-closed schema/PK/DDL validation.
 ;;;   3. Real ADBW WAL replay via db.wal/wal-replay: full replay, torn-tail clean prefix
 ;;;      recovery, mid-frame corruption fail-closed rejection, epoch mismatch, and stale replay.
+;;;   4. dw.htap_delta itself: ingested and compacted stripes equal the independent
+;;;      dw.column/dw-build-table-from-rows builder at word, chunk and stripe boundaries, raw stripes
+;;;      repack to a per-row reference, and every hostile row or stripe is refused with its exact error.
 
 (import result :as r)
 (import db.types :as dt)
@@ -357,12 +360,330 @@
          (assert-parity s5 "after chunk-0 delta dict+grid suppression")
          (assert-parity sv2 "after StrView multi-chunk delta suppression"))))
 
+;; == dw.htap_delta kernels against independent references ==
+
+;; Values (f i) for i in [0..i], prepended to acc.
+(def- (tab a) ((f (fn (i64) a)) (i i64) (acc (list a))) -> (list a)
+  (if (fx< i 0) acc (tab f (fx- i 1) (cons (f i) acc))))
+
+;; True when (f i) holds for every i in [i..n).
+(def- each-p ((f (fn (i64) bool)) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t (and (f i) (each-p f (fx+ i 1) n))))
+
+;; One nullable column of every row-ingestable type, a dictionary column last.
+(def- kern-schema () -> s/DwSchema
+  (s/make-dwschema "k" (s/dw-pvec-from-list
+    (list (s/make-dwcoldef "i" (s/DwI64) t) (s/make-dwcoldef "d" (s/DwStrDict) t) (s/make-dwcoldef "dec" (s/DwDec64 2) t)
+          (s/make-dwcoldef "w" (s/DwI32) t) (s/make-dwcoldef "day" (s/DwDate32) t) (s/make-dwcoldef "b" (s/DwBool) t)
+          (s/make-dwcoldef "f" (s/DwF64) t) (s/make-dwcoldef "g" (s/DwF32) t) (s/make-dwcoldef "s" (s/DwStrView) t)
+          (s/make-dwcoldef "y" (s/DwBytes) t) (s/make-dwcoldef "e" (s/DwStrDict) nil)))
+    (pvec-empty) 0))
+
+;; Cell c of row i: NULL on a per-column stride of `nul` rows, else a value that depends on i and c.
+(def- kern-cell ((i i64) (c i64) (nul i64)) -> s/DwVal
+  (let ((x (fxmod (fx* i 7919) 1009)))
+    (cond
+      ((and (fx< c 10) (fx= (fxmod (fx+ i c) nul) 0)) (s/DwValNull))
+      ((fx= c 0) (if (fx= (fxmod i 3) 0) (s/DwValI32 (fx- 0 x)) (s/DwValI64 (fx* x 1000000007))))
+      ((fx= c 1) (if (fx= (fxmod i 5) 0) (s/DwValBytes (cat "d" (str (fxmod x 7)))) (s/DwValStr (cat "d" (str (fxmod x 41))))))
+      ((fx= c 2) (s/DwValDec64 (fx- x 500) 2))
+      ((fx= c 3) (if (fx= (fxmod i 2) 0) (s/DwValI32 (fx- x 2147483648)) (s/DwValI64 (fx- 2147483647 x))))
+      ((fx= c 4) (s/DwValI32 x))
+      ((fx= c 5) (s/DwValBool (fx> (fxmod x 3) 0)))
+      ((fx= c 6) (if (fx= (fxmod i 4) 0) (s/DwValI64 x) (s/DwValF64 (f64* (f64 (fx- x 500)) 0.125))))
+      ((fx= c 7) (s/DwValF32 (f64* (f64 x) 0.5)))
+      ((fx= c 8) (s/DwValStr (if (fx= (fxmod i 6) 0) "" (cat "text-" (str x)))))
+      ((fx= c 9) (s/DwValBytes (cat (bytes-byte (fxmod x 256)) (bytes-byte 0))))
+      (t (s/DwValStr (cat "e" (str (fxmod i 3))))))))
+
+;; Rows [lo..i] prepended to acc in order.
+(def- kern-rows ((i i64) (lo i64) (nul i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (fx< i lo) acc
+    (kern-rows (fx- i 1) lo nul
+      (cons (s/dw-pvec-from-list (tab (lambda ((c i64)) -> s/DwVal (kern-cell i c nul)) 10 nil)) acc))))
+
+;; Ingest rows [pos..n) in batches cycling through `sizes`, never auto-compacting.
+(def- kern-ingest ((dt dd/DwDeltaTable) (sizes (list i64)) (left (list i64)) (pos i64) (n i64) (nul i64)) -> dd/DwDeltaTable
+  (cond
+    ((fx>= pos n) dt)
+    ((null left) (kern-ingest dt sizes sizes pos n nul))
+    (t (let ((end (if (fx> (fx+ pos (car left)) n) n (fx+ pos (car left)))))
+         (kern-ingest (dw-ok (dd/dw-delta-ingest-rows dt (fx+ (dd/dwdeltatable-watermark-lsn dt) 1)
+                                                      (kern-rows (fx- end 1) pos nul nil)))
+                      sizes (cdr left) end n nul)))))
+
+;; Stripes the independent row builder makes of rows [0..n).
+(def- kern-want ((sc s/DwSchema) (n i64) (nul i64)) -> (pvec c/DwStripe)
+  (c/dwtable-stripes (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+                       (s/dw-pvec-from-list (kern-rows (fx- n 1) 0 nul nil)) 0)))
+
+;; An empty delta table over sc that compacts only when asked.
+(def- kern-open ((sc s/DwSchema)) -> dd/DwDeltaTable
+  (dd/dw-delta-open (c/dw-table-from-stripes sc (pvec-empty)) 0 1000000))
+
+;; One ingest and one compaction of the same n rows both equal the independent builder's stripes.
+(def- kern-parity ((n i64) (nul i64) (sizes (list i64))) -> bool
+  (let* ((sc (kern-schema)) (want (kern-want sc n nul))
+         (one (kern-ingest (kern-open sc) (list n) nil 0 n nul))
+         (many (dd/dw-delta-compact (kern-ingest (kern-open sc) sizes nil 0 n nul)))
+         (tag (cat " n=" (str n) " nul=" (str nul))))
+    (and (check (equal (dd/dwdeltatable-delta-stripes one) want) (cat "ingest-rows vs row builder" tag))
+         (check (equal (dd/dwdeltatable-base-stripes many) want) (cat "compacted batches vs row builder" tag))
+         (check (equal (dd/dwdeltatable-base-stripes (dd/dw-delta-compact one)) want) (cat "compacted stripe vs row builder" tag)))))
+
+;; Validity words over n rows with a NULL every `nul` rows, plus set padding bits after row n when `junk`.
+(def- raw-bitmap ((base i64) (n i64) (nul i64) (junk bool)) -> i64-vec
+  (raw-bits base nul 0 n (if junk (fx* 56 (c/dw-valid-words n)) n) (i64-vec-make (fx+ (c/dw-valid-words n) 1) 0)))
+
+;; Set bits [i..end) of bm: rows below n unless NULL, padding always.
+(def- raw-bits ((base i64) (nul i64) (i i64) (n i64) (end i64) (bm !i64-vec)) -> i64-vec
+  (if (fx>= i end) bm
+    (raw-bits base nul (fx+ i 1) n end
+      (if (and (fx< i n) (fx= (fxmod (fx+ base i) nul) 0)) bm (c/dw-valid-set bm i t)))))
+
+;; Dictionary codes of rows [i..n): NULL rows hold an out-of-range code, live rows cycle over 6 entries.
+(def- raw-codes ((base i64) (nul i64) (i i64) (n i64) (v !i32-vec)) -> i32-vec
+  (if (fx>= i n) v
+    (raw-codes base nul (fx+ i 1) n
+      (i32-vec-set v i (if (fx= (fxmod (fx+ base i) nul) 0) -9 (fxmod (fx+ base (fx* i 5)) 6))))))
+
+;; Ascending i64 lanes from base.
+(def- raw-lanes ((base i64) (i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i n) v (raw-lanes base (fx+ i 1) n (i64-vec-set v i (fx+ base i)))))
+
+;; Offsets 0, 2, 4 ... over n rows.
+(def- raw-offs ((i i64) (n i64) (v !i64-vec)) -> i64-vec
+  (if (fx> i n) v (raw-offs (fx+ i 1) n (i64-vec-set v i (fxshl i 1)))))
+
+;; Schema of raw-chunk.
+(def- raw-schema () -> s/DwSchema
+  (s/make-dwschema "raw" (s/dw-pvec-from-list
+    (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "n" (s/DwI64) t)
+          (s/make-dwcoldef "d" (s/DwStrDict) t) (s/make-dwcoldef "l" (s/DwListI64) t)))
+    (pvec-empty) 0))
+
+;; Chunk of n rows from global row base. The dictionary repeats one string and its order turns with base. Every third
+;; chunk has no bitmap; the list payload has two unused trailing values.
+(def- raw-chunk ((base i64) (n i64) (nul i64) (k i64)) -> c/DwChunk
+  (let* ((bare (fx= (fxmod k 3) 2)) (z (if bare 1000000007 nul))
+         (bm (if bare nil (raw-bitmap (fx+ base 1) n nul (fx= (fxmod k 2) 0))))
+         (dict (s/dw-pvec-from-list (list "a" (cat "k" (str (fxmod k 4))) "b" "a" (cat "k" (str (fxmod (fx+ k 1) 4))) ""))))
+    (c/make-dwchunk n (s/dw-pvec-from-list
+      (list (c/ChunkI64 (raw-lanes base 0 n (i64-vec-make n 0)) nil)
+            (c/ChunkI64 (raw-lanes (fx* base 3) 0 n (i64-vec-make n 0)) bm)
+            (c/ChunkStrDict (raw-codes (fx+ base 1) z 0 n (i32-vec-make n 0)) dict bm)
+            (c/ChunkListI64 (raw-offs 0 n (i64-vec-make (fx+ n 1) 0))
+                            (raw-lanes base 0 (fx+ 2 (fxshl n 1)) (i64-vec-make (fx+ 2 (fxshl n 1)) 0)) bm))))))
+
+;; Chunks of the given sizes from global row base.
+(def- raw-chunks ((ns (list i64)) (base i64) (nul i64) (k i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (null ns) acc
+    (raw-chunks (cdr ns) (fx+ base (car ns)) nul (fx+ k 1) (pvec-push acc (raw-chunk base (car ns) nul k)))))
+
+;; Row i of a chunk as text: scalar cells through the public reader, list cells through offsets and values.
+(def- raw-row ((sc s/DwSchema) (ch c/DwChunk) (i i64)) -> str
+  (let ((cols (c/dwchunk-cols ch)))
+    (cat (format-sexp (tab (lambda ((k i64)) -> s/DwVal
+                              (c/dw-col-val-at (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) k)) (pvec-ref cols k) i)) 2 nil))
+         (match (pvec-ref cols 3)
+           ((c/ChunkListI64 offs vals bm)
+            (let ((o (i64-vec-ref offs i)))
+              (cat (if (c/dw-valid-get bm i) "v" "n") (str (fx- (i64-vec-ref offs (fx+ i 1)) o)) ":" (str (i64-vec-ref vals o)))))
+           (_ "?")))))
+
+;; Text of every row of every chunk in order.
+(def- raw-text ((sc s/DwSchema) (chs (pvec c/DwChunk)) (ci i64) (i i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= ci (pvec-len chs)) (reverse acc))
+    ((fx>= i (c/dwchunk-rows (pvec-ref chs ci))) (raw-text sc chs (fx+ ci 1) 0 acc))
+    (t (raw-text sc chs ci (fx+ i 1) (cons (raw-row sc (pvec-ref chs ci) i) acc)))))
+
+;; Stripe from raw chunks.
+(def- raw-stripe ((sc s/DwSchema) (chs (pvec c/DwChunk))) -> c/DwStripe
+  (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs 0))
+
+;; True when bitmap bm over n rows is canonical: exact words, no padding bit, and present only with a NULL.
+(def- canon-bitmap-p ((bm (? i64-vec)) (n i64)) -> bool
+  (or (null bm)
+      (and (fx= (i64-vec-len bm) (c/dw-valid-words n)) (not (c/dw-valid-all-set-p bm n))
+           (or (fx= (fxmod n 56) 0) (fx= (fxshr (i64-vec-ref bm (fx- (i64-vec-len bm) 1)) (fxmod n 56)) 0)))))
+
+;; True when each column from k holds one canonical lane per row, its dictionary holds distinct strings, and a NULL dictionary row holds code 0.
+(def- canon-chunk-p ((ch c/DwChunk) (k i64)) -> bool
+  (if (fx>= k 4) t
+    (let ((col (pvec-ref (c/dwchunk-cols ch) k)) (n (c/dwchunk-rows ch)))
+      (and (fx= (c/dw-col-len col) n) (canon-bitmap-p (c/dw-col-valid col) n)
+           (match col
+             ((c/ChunkStrDict codes d bm)
+              (and (c/dw-dict-unique-p d)
+                   (each-p (lambda ((i i64)) -> bool (or (c/dw-valid-get bm i) (fx= (i32-vec-ref codes i) 0))) 0 n)))
+             ((c/ChunkListI64 offs vals _) (fx= (i64-vec-ref offs n) (i64-vec-len vals)))
+             (_ t))
+           (canon-chunk-p ch (fx+ k 1))))))
+
+;; Raw chunks of sizes `ns` split over two stripes compact to canonical chunks holding the same rows.
+(def- raw-repack ((ns (list i64)) (ms (list i64)) (nul i64)) -> bool
+  (let* ((sc (raw-schema)) (a (raw-chunks ns 0 nul 0 (pvec-empty))) (sa (raw-stripe sc a))
+         (b (raw-chunks ms (c/dwstripe-rows sa) nul (length ns) (pvec-empty)))
+         (dt (dw-ok (dd/dw-delta-ingest-stripe (dw-ok (dd/dw-delta-ingest-stripe (kern-open sc) 1 sa)) 2 (raw-stripe sc b))))
+         (out (dd/dwdeltatable-base-stripes (dd/dw-delta-compact dt)))
+         (chs (c/dwstripe-chunks (pvec-ref out 0)))
+         (tag (cat " " (format-sexp (list ns ms nul)))))
+    (and (check (fx= (pvec-len out) 1) (cat "raw repack: one stripe" tag))
+         (check (equal (raw-text sc chs 0 0 nil) (append (raw-text sc a 0 0 nil) (raw-text sc b 0 0 nil))) (cat "raw repack: rows" tag))
+         (check (each-p (lambda ((i i64)) -> bool (canon-chunk-p (pvec-ref chs i) 0)) 0 (pvec-len chs))
+                (cat "raw repack: canonical chunks" tag))
+         (check (equal (raw-stripe sc chs) (pvec-ref out 0)) (cat "raw repack: refreshed zones" tag)))))
+
+;; Error text of a refused ingest, or "ok".
+(def- err-of ((rr (r/Result dd/DwDeltaTable s/DwErr))) -> str
+  (match rr ((r/Ok _) "ok") ((r/Err e) (s/dw-err-msg e))))
+
+;; Error text of ingesting one cell v into a one-column table of type ty.
+(def- cell-err ((ty s/DwType) (nullable bool) (v s/DwVal)) -> str
+  (err-of (dd/dw-delta-ingest-rows
+    (kern-open (s/make-dwschema "x" (pvec-push (pvec-empty) (s/make-dwcoldef "c" ty nullable)) (pvec-empty) 0))
+    1 (list (pvec-push (pvec-empty) v)))))
+
+;; True when a one-column stripe of 3 rows with type ty is accepted.
+(def- stripe-ok ((ty s/DwType) (col c/DwColChunk)) -> bool
+  (let ((sc (s/make-dwschema "x" (pvec-push (pvec-empty) (s/make-dwcoldef "c" ty t)) (pvec-empty) 0)))
+    (r/ok-p (dd/dw-delta-ingest-stripe (kern-open sc) 1
+      (c/make-dwstripe 3 (pvec-push (pvec-empty) (c/make-dwchunk 3 (pvec-push (pvec-empty) col))) (pvec-empty) (pvec-empty) (pvec-empty))))))
+
+;; Kernel boundaries: 56-bit words, 2,048-row chunks, 65,536-row stripes, shared aligned chunks and unaligned slices.
+(def- test-kernel-parity () -> bool
+  (and (kern-parity 1 2 (list 1))
+       (kern-parity 57 5 (list 1 55 1))
+       (kern-parity 113 1000000 (list 56 57))
+       (kern-parity 300 1 (list 100))
+       (kern-parity 2049 9 (list 55 1 57 112 700))
+       (kern-parity 6200 13 (list 2048 2048 5))
+       (kern-parity 4500 1000000 (list 2048))
+       (kern-parity 4101 1000000 (list 5 2048 2048))
+       (kern-parity 65600 11 (list 9001 2048))
+       (raw-repack (list 1 55 56 57) (list 112 3 110) 7)
+       (raw-repack (list 2048 100) (list 2000 48 1) 50)
+       (raw-repack (list 60) (list 1 1 1 61) 1)
+       (raw-repack (list 2048 2048 2048) (list 3) 90)
+       (raw-repack (list 2048 2048 5000) (list 7) 90)
+       (raw-repack (list 40 0 16) (list 0 2048 9) 1000)))
+
+;; Row counts of the stripes left after compacting k one-chunk stripes (mk i) of a one-column table of type ty.
+(def- capped-rows ((ty s/DwType) (nullable bool) (k i64) (mk (fn (i64) c/DwColChunk))) -> (list i64)
+  (let* ((sc (s/make-dwschema "cap" (pvec-push (pvec-empty) (s/make-dwcoldef "c" ty nullable)) (pvec-empty) 0))
+         (dt (capped-ingest (kern-open sc) sc 0 k mk))
+         (sts (dd/dwdeltatable-base-stripes (dd/dw-delta-compact dt))))
+    (tab (lambda ((i i64)) -> i64 (c/dwstripe-rows (pvec-ref sts i))) (fx- (pvec-len sts) 1) nil)))
+
+;; Ingest stripes i..k of capped-rows.
+(def- capped-ingest ((dt dd/DwDeltaTable) (sc s/DwSchema) (i i64) (k i64) (mk (fn (i64) c/DwColChunk))) -> dd/DwDeltaTable
+  (if (fx>= i k) dt
+    (let* ((col (mk i)) (ch (c/make-dwchunk (c/dw-col-len col) (pvec-push (pvec-empty) col))))
+      (capped-ingest (dw-ok (dd/dw-delta-ingest-stripe dt (fx+ i 1) (raw-stripe sc (pvec-push (pvec-empty) ch)))) sc (fx+ i 1) k mk))))
+
+;; Code of row i in chunk k: later chunks also reach dictionary entries that earlier chunks never used; -1 = NULL.
+(def- run-code ((k i64) (i i64)) -> i64
+  (if (fx= (fxmod (fx+ i k) 7) 3) -1 (fxmod (fx+ (fx* i 5) k) (if (fx< k 4) (fx+ k 2) 6))))
+
+;; Compact one-chunk stripes of n rows whose dictionaries are the shared objects `(nth (nth k ids) dicts)`, and compare
+;; with the row builder. Dictionaries have equal lengths, so a remap kept for the wrong one yields a wrong string.
+(def- dict-runs ((dicts (list (pvec str))) (ids (list i64)) (n i64)) -> bool
+  (let* ((k (length ids))
+         (sc (s/make-dwschema "cap" (pvec-push (pvec-empty) (s/make-dwcoldef "c" (s/DwStrDict) t)) (pvec-empty) 0))
+         (dict (lambda ((j i64)) -> (pvec str) (nth (nth j ids) dicts)))
+         (mk (lambda ((j i64)) -> c/DwColChunk
+               (c/ChunkStrDict (i32-vec-from-list (tab (lambda ((i i64)) -> i64 (run-code j i)) (fx- n 1) nil)) (dict j)
+                               (run-valid j 0 n (i64-vec-make (c/dw-valid-words n) 0)))))
+         (row (lambda ((r i64)) -> (pvec s/DwVal)
+                (let* ((j (fx/ r n)) (code (run-code j (fxmod r n))))
+                  (pvec-push (pvec-empty) (if (fx< code 0) (s/DwValNull) (s/DwValStr (pvec-ref (dict j) code)))))))
+         (want (c/dwtable-stripes (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+                                    (s/dw-pvec-from-list (tab row (fx- (fx* k n) 1) nil)) 0))))
+    (check (equal (dd/dwdeltatable-base-stripes (dd/dw-delta-compact (capped-ingest (kern-open sc) sc 0 k mk))) want)
+           (cat "dictionary runs " (format-sexp ids) " n=" (str n)))))
+
+;; Validity bits of rows [i..n) of chunk k.
+(def- run-valid ((k i64) (i i64) (n i64) (bm !i64-vec)) -> i64-vec
+  (if (fx>= i n) bm (run-valid k (fx+ i 1) n (if (fx< (run-code k i) 0) bm (c/dw-valid-set bm i t)))))
+
+;; Runs of chunks sharing dictionary A (0), then B (1), then A again, with an equal but separate copy of A (2).
+(def- test-kernel-dict-runs () -> bool
+  (let* ((mk (lambda ((d i64)) -> (pvec str)
+               (s/dw-pvec-from-list (tab (lambda ((c i64)) -> str (cat "s" (str (fxmod (fx+ c d) 8)))) 5 nil))))
+         (ds (list (mk 0) (mk 2) (mk 0))))
+    (and (dict-runs ds (list 0 0 0 1 0 0) 9)
+         (dict-runs ds (list 0 0 1 1 1 0 0 1 0) 57)
+         (dict-runs ds (list 1 0 0 2 2 0 1 2) 5)
+         (dict-runs ds (list 0 0 1 0 0) 700))))
+
+;; The 16 MiB column cap splits stripes at the exact row, and equal dictionaries in separate chunks count once.
+(def- test-kernel-byte-caps () -> bool
+  (let* ((pad (bytes-from-tvec (u8-vec-make 2000000 120) 0 2000000))
+         (ones (i64-vec-make 37 72057594037927935))
+         (emb (lambda ((_i i64)) -> c/DwColChunk (c/ChunkFixedF32 1024 (f32-vec-make 2097152 1.0) nil)))
+         (embn (lambda ((_i i64)) -> c/DwColChunk (c/ChunkFixedF32 1024 (f32-vec-make 2097152 1.0) ones)))
+         (dict (lambda ((base i64)) -> c/DwColChunk
+                 (c/ChunkStrDict (i32-vec-from-list (list 0 1 2 3))
+                                 (s/dw-pvec-from-list (tab (lambda ((j i64)) -> str (cat (str (fx+ base j)) pad)) 3 nil)) nil))))
+    (and (check (equal (capped-rows (s/DwFixedF32 1024) nil 2 emb) (list 4096)) "a column of exactly 16 MiB is one stripe")
+         (check (equal (capped-rows (s/DwFixedF32 1024) t 2 embn) (list 4095 1)) "a bitmap pushes the last row out")
+         (check (equal (capped-rows (s/DwStrDict) nil 3 (lambda ((_i i64)) -> c/DwColChunk (dict 0))) (list 12)) "equal dictionaries count once")
+         (check (equal (capped-rows (s/DwStrDict) nil 3 (lambda ((i i64)) -> c/DwColChunk (dict (fx* i 4)))) (list 8 4))
+                "distinct dictionaries add up"))))
+
+;; Hostile rows and stripes: exact error text, dictionary errors before earlier columns, and boundary acceptance.
+(def- test-kernel-errors () -> bool
+  (let* ((z3 (i32-vec-from-list (list 0 1 2))) (d2 (s/dw-pvec-from-list (list "a" "b")))
+         (sv (lambda ((os (list i64))) -> c/DwColChunk (c/ChunkStrView (i64-vec-from-list os) "abcd" (i64-vec-make 3 0) nil)))
+         (big (bytes-from-tvec (u8-vec-make 4194305 120) 0 4194305))
+         (mix (s/make-dwschema "m" (s/dw-pvec-from-list (list (s/make-dwcoldef "a" (s/DwI64) nil) (s/make-dwcoldef "b" (s/DwStrDict) nil)))
+                               (pvec-empty) 0))
+         (bad (lambda ((v s/DwVal) (w s/DwVal)) -> str
+                (err-of (dd/dw-delta-ingest-rows (kern-open mix) 1 (list (s/dw-pvec-from-list (list v w)))))))
+         (msg (lambda ((got str) (want str)) -> bool (check (fx>= (string-find got want 0) 0) (cat "error text: " got " / " want)))))
+    (and (msg (cell-err (s/DwI64) nil (s/DwValNull)) "NULL in non-nullable column: c")
+         (msg (cell-err (s/DwI64) t (s/DwValDec64 1 2)) "Dec64 type mismatch for column: c")
+         (msg (cell-err (s/DwTsUs) t (s/DwValF64 1.0)) "f64 type mismatch for column: c")
+         (msg (cell-err (s/DwDec64 2) t (s/DwValI64 1)) "i64 type mismatch for column: c")
+         (msg (cell-err (s/DwDec64 2) t (s/DwValDec64 1 3)) "Dec64 scale mismatch")
+         (msg (cell-err (s/DwDec64 2) t (s/DwValDec64 -1152921504606846976 2)) "Dec64 outside domain")
+         (msg (cell-err (s/DwDec64 2) t (s/DwValDec64 -1152921504606846975 2)) "ok")
+         (msg (cell-err (s/DwI32) t (s/DwValI64 2147483648)) "i32 out of range")
+         (msg (cell-err (s/DwDate32) t (s/DwValI64 -2147483649)) "date32 out of range")
+         (msg (cell-err (s/DwI32) nil (s/DwValNull)) "NULL in non-nullable column: c")
+         (msg (cell-err (s/DwF64) t (s/DwValBool t)) "bool type mismatch for column: c")
+         (msg (cell-err (s/DwF32) t (s/DwValI32 1)) "i32 type mismatch for column: c")
+         (msg (cell-err (s/DwF64) nil (s/DwValNull)) "NULL in non-nullable column: c")
+         (msg (cell-err (s/DwStrDict) t (s/DwValI32 1)) "i32 type mismatch for column: c")
+         (msg (cell-err (s/DwStrDict) nil (s/DwValNull)) "NULL in non-nullable column: c")
+         (msg (cell-err (s/DwStrView) nil (s/DwValNull)) "NULL in non-nullable column: c")
+         (msg (cell-err (s/DwStrDict) t (s/DwValStr big)) "htap_delta: string exceeds 4 MiB cell cap")
+         (msg (cell-err (s/DwBytes) t (s/DwValBytes big)) "htap_delta: bytes exceeds 4 MiB cell cap")
+         (msg (cell-err (s/DwStrView) t (s/DwValStr (sub big 0 4194304))) "ok")
+         (msg (bad (s/DwValNull) (s/DwValI64 1)) "i64 type mismatch for column: b")
+         (msg (bad (s/DwValNull) (s/DwValStr "q")) "NULL in non-nullable column: a")
+         (check (stripe-ok (s/DwStrView) (sv (list 0 1 1 4))) "offsets up to the byte length are accepted")
+         (check (not (stripe-ok (s/DwStrView) (sv (list 1 1 1 4)))) "offsets must start at 0")
+         (check (not (stripe-ok (s/DwStrView) (sv (list 0 2 1 4)))) "offsets must not decrease")
+         (check (not (stripe-ok (s/DwStrView) (sv (list 0 1 1 5)))) "offsets must stay within the bytes")
+         (check (not (stripe-ok (s/DwListI64) (c/ChunkListI64 (i64-vec-from-list (list 0 0 524289 524289)) (i64-vec-make 524289 0) nil)))
+                "a list row is capped at 524,288 values")
+         (check (not (stripe-ok (s/DwStrDict) (c/ChunkStrDict z3 d2 nil))) "a code past the dictionary is refused")
+         (check (not (stripe-ok (s/DwStrDict) (c/ChunkStrDict (i32-vec-from-list (list 0 -1 1)) d2 nil))) "a negative code is refused")
+         (check (not (stripe-ok (s/DwStrDict) (c/ChunkStrDict z3 d2 (i64-vec-make 1 5)))) "a bad code on a live row is refused")
+         (check (stripe-ok (s/DwStrDict) (c/ChunkStrDict z3 d2 (i64-vec-make 1 3))) "a bad code on a NULL row is accepted"))))
+
 ;; Run all Wave 13-4 HTAP DwDeltaTable test suites.
 (def main () -> i64 !io
   (let* ((_ (test-lifecycle-and-parity))
          (_ (test-autocompact-and-strview))
          (_ (test-fencing-and-validation))
          (_ (test-wal-replay))
-         (_ (test-alndw1-suppression-validity)))
-    (print "PASS: w13_htap_dw_delta_test (lifecycle, parity, DwStrDict, compaction, fencing, ADBW WAL)\n")
+         (_ (test-alndw1-suppression-validity))
+         (_ (test-kernel-parity))
+         (_ (test-kernel-dict-runs))
+         (_ (test-kernel-byte-caps))
+         (_ (test-kernel-errors)))
+    (print "PASS: w13_htap_dw_delta_test (lifecycle, parity, DwStrDict, compaction, fencing, ADBW WAL, kernel parity)\n")
     0))
