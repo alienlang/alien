@@ -1363,7 +1363,15 @@
       "tests/stdlib/media/png_checked_mods/limits_and_roundtrip_errors.aln"
       "tests/stdlib/media/png_checked_mods/limits_and_roundtrip_reuse.aln"
       "tests/stdlib/media/raster_hostile/fuzz_mods/mutators.aln"
-      "tests/stdlib/media/raster_hostile/fuzz_mods/runner.aln"))
+      "tests/stdlib/media/raster_hostile/fuzz_mods/runner.aln"
+      "tests/media/r4_simd_mods/macc_affine_tight.aln"
+      "tests/media/r4_simd_mods/macc_wide_rgb.aln"
+      "tests/media/studio_suite/page_mods/flow_steps_controls.aln"
+      "tests/media/studio_suite/page_mods/flow_steps_io.aln"
+      "tests/media/webp_vp8_suite/mutants_hardening_mods/conformance_guards.aln"
+      "tests/media/webp_vp8_suite/mutants_hardening_mods/fuzz_hardening.aln"
+      "tests/stdlib/media/audio/flac_frames_mods/deep_blocksizes.aln"
+      "tests/stdlib/media/audio/flac_frames_mods/fixed_extremes.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.
