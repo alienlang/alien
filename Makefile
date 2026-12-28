@@ -5112,58 +5112,11 @@ bench-aliennet: build/alien-compiler build/alien build/alien-run
 # os_hal_core unit and adversarial suite, the layer-1 Typed Alien-S leaf verification and execution suite, the
 # modularity suite (profile manifests, import closures, forbidden-import probes, build_hal.aln linked deltas,
 # zero-crypto-edit), and the firmware-table parser suite.
+# run_os_hal_all.aln holds the module and suite lists and runs at most OS_HAL_JOBS jobs at a time (default 4). It reads
+# OS_HAL_JOBS from the environment, where make puts it, so the value is never pasted into the shell.
 test-os-hal: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-	build/alien --caps none --strict-types --lib-dir lib --file lib/os/hal_mods/hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_leaf.aln --bin "$$tmp/os_hal_leaf.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_uart.aln --bin "$$tmp/os_hal_uart.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_gpio.aln --bin "$$tmp/os_hal_gpio.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_spi.aln --bin "$$tmp/os_hal_spi.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_i2c.aln --bin "$$tmp/os_hal_i2c.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_dma.aln --bin "$$tmp/os_hal_dma.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_spinor.aln --bin "$$tmp/os_hal_spinor.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_spinand.aln --bin "$$tmp/os_hal_spinand.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_sim_bus.aln --bin "$$tmp/os_hal_sim_bus.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_fdt.aln --bin "$$tmp/os_hal_fdt.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_acpi.aln --bin "$$tmp/os_hal_acpi.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_pci.aln --bin "$$tmp/os_hal_pci.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_iommu.aln --bin "$$tmp/os_hal_iommu.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_sim_plat.aln --bin "$$tmp/os_hal_sim_plat.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_tpm.aln --bin "$$tmp/os_hal_tpm.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_otp.aln --bin "$$tmp/os_hal_otp.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_stage1.aln --bin "$$tmp/os_hal_stage1.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_rot_drv.aln --bin "$$tmp/os_hal_rot_drv.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/time.aln --bin "$$tmp/os_time.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/time_auth.aln --bin "$$tmp/os_time_auth.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/rng.aln --bin "$$tmp/os_rng.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/power.aln --bin "$$tmp/os_power.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/power_xn.aln --bin "$$tmp/os_power_xn.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_flash_ro.aln --bin "$$tmp/os_hal_flash_ro.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_flash.aln --bin "$$tmp/os_hal_flash.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_sim_flash.aln --bin "$$tmp/os_hal_sim_flash.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_nvme.aln --bin "$$tmp/os_hal_nvme.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_sim_dev.aln --bin "$$tmp/os_hal_sim_dev.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_xhci.aln --bin "$$tmp/os_hal_xhci.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_hid.aln --bin "$$tmp/os_hal_hid.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_inputd.aln --bin "$$tmp/os_hal_inputd.bin"; \
-	build/alien --caps none --lib-dir lib --file lib/os/hal_mods/hal_sensor.aln --bin "$$tmp/os_hal_sensor.bin"; \
-	build/alien-run --lib-dir lib tests/os/hal/run_os_hal_core_test.aln; \
-	build/alien-run --lib-dir lib tests/os/hal/run_os_hal_leaf_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_os_hal_modularity_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_platform_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_rot_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_bus_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_brokers_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_flash_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_auth_rng_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_drivers_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_alienhal_integration_test.aln; \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_os_hal_capstone_a64_test.aln $(OS_HAL_A64_ARGS); \
-	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/hal/run_os_hal_freestanding_t0_test.aln; \
-	build/alien-run --lib-dir lib bench/alien_os/alienhal_bench.aln --check
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	build/alien-run --lib-dir lib tests/os/hal/run_os_hal_all.aln $(OS_HAL_A64_ARGS)
 
 # Run the full AlienOS HW-HAL Section 10 benchmark suite (native x86-64 -O2, Typed Alien-S S2 seqlock
 # leaf, Wasm32 -O2, C11 -O3 twin, linked-delta footprints, JSON + responsive Light/Dark SVGs).
