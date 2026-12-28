@@ -1,102 +1,14 @@
 ;;; tests/media/png_rows_mods/steps_limits_budgets.aln -- Exact memory/work limits, block charges, and argument checks.
 
 (module png_rows_mods.steps_limits_budgets
-  (import result :as res)
-  (import deflate :as defl)
-  (import png_zlib :as pz)
-  (import png_rows :as pr)
-  (import media_frame :as mf)
-  (import media_resize :as mres)
-  (import media_tile :as mt)
-  (import media_decode_core :as mdc)
-  (import png_rows_mods.support :only (check unwrap-ok err-text u32be u16le png-of exif raw-of fill-str rep stored-block stored wide-fl wide-il full rows lim-of least budget))
+  (import png_rows_mods.steps_limits_budgets_limits :as limits)
+  (import png_rows_mods.steps_limits_budgets_charges :as charges)
   (export test-limits test-charges test-arguments)
 
-  ;; A picture too large for the whole-image path at the default limits gives the right thumbnail, also turned and interlaced ones
-  ;; keep the memory error. Memory and work are exact: each passes at its limit and fails one under.
-  (def test-limits () -> i64 (!io)
-    (let* ((w 2300) (h 1900) (z (defl/zlib-compress-level (raw-of w h 8 2 1 nil 63) 1)) (p (png-of w h 8 2 nil z 8192 (list (exif 6)))) (f (full p "large"))
-           (fl (wide-fl)) (pl (mf/pipeline-default-limits)) (dl (mt/tile-default-limits)) (bil (mres/ResizeBilinear))
-           (turned (unwrap-ok (mf/frame-orient f 6 fl pl) "turn large"))
-           (r (unwrap-ok (mt/media-decode-thumbnail-meta p 256 256 t dl) "large thumbnail")) (s (unwrap-ok (mt/media-decode-thumbnail-meta p 256 256 nil dl) "large stored thumbnail"))
-           (no-turn (png-of w h 8 2 nil z 0 nil)) (u (unwrap-ok (mt/media-decode-thumbnail-meta no-turn 256 256 t dl) "large plain thumbnail"))
-           ;; Bytes 28 is the interlace flag of IHDR.
-           (lace (let ((b (cat (sub p 12 28) (bytes-byte 1)))) (cat (sub p 0 12) b (u32be (pz/crc32-range 0 b 0 (len b))) (sub p 33 (len p)))))
-           (mem-err "tile: working memory budget exceeded") (work-err "tile: work budget exceeded"))
-      (check (fx> (mdc/pngbudget-working-bytes (budget p)) 16777216) "the large picture does not fit as a whole")
-      (check (mf/frame-equal? (mt/thumbresult-frame r) (unwrap-ok (mres/resize-frame turned 211 256 bil fl pl) "resize large")) "large turned thumbnail")
-      (check (and (fx= (mt/thumbresult-orientation r) 6) (mt/thumbresult-orient-applied r)) "large turned thumbnail reports its turn")
-      (check (mf/frame-equal? (mt/thumbresult-frame s) (unwrap-ok (mres/resize-frame f 256 211 bil fl pl) "resize large stored")) "large stored thumbnail")
-      (check (and (fx= (mt/thumbresult-orientation s) 6) (not (mt/thumbresult-orient-applied s))) "large stored thumbnail reports no turn")
-      (check (mf/frame-equal? (mt/thumbresult-frame u) (mt/thumbresult-frame s)) "large thumbnail without eXIf")
-      (check (and (fx= (mt/thumbresult-orientation u) 1) (not (mt/thumbresult-orient-applied u))) "large thumbnail without eXIf reports no turn")
-      (check (equal (err-text (mt/media-decode-thumbnail lace 256 256 t dl)) mem-err) "large interlaced picture")
-      ;; Window, tables and pages, six rows, the output, 32 bytes per output column and row, and 4 KiB.
-      (let* ((b (budget p)) (out (fx* (fx* 211 256) 3)) (need (fx+ (mdc/pngbudget-rows-bytes b) (fx+ (fx+ 4096 out) (fx* 32 (fx+ 211 256)))))
-             (run (lambda ((mem i64) (work i64)) -> str (err-text (mt/media-decode-thumbnail p 256 256 t (lim-of mem work))))))
-        (check (and (fx> need 589824) (fx< need 1200000)) (cat "rows memory " (str need)))
-        ;; 168 bytes per IDAT chunk and 1 KiB of headers; the walk plus one unit per input byte.
-        (check (fx= (mdc/pngbudget-rows-bytes b) (fx+ (fx+ (fx* 168 (fx/ (fx+ (len z) 8191) 8192)) 1024) (fx+ 589824 (fx* 6 (mf/cap-align 6901))))) "rows memory formula")
-        (check (fx= (mdc/pngbudget-rows-work b) (fx+ (mdc/pngbudget-preflight-work b) (len p))) "rows work formula")
-        (check (equal (funcall run need 536870912) "") "memory at the limit")
-        (check (equal (funcall run (fx- need 1) 536870912) mem-err) "memory one under")
-        ;; Header walk, 16 units per output byte and one per scanline byte are refused before the decode; blocks come on top.
-        (let* ((flat (fx+ (mdc/pngbudget-rows-work b) (fx+ (fx* 16 out) (mdc/pngbudget-expected-bytes b))))
-               (k (least (lambda ((n i64)) -> bool (equal (funcall run need n) "")) (fx- flat 1) (fx+ flat 100000000))))
-          (check (equal (funcall run need (fx- flat 1)) work-err) "work one under the rows")
-          (check (equal (funcall run need flat) "png: work limit exceeded") "work for the rows but not for the blocks")
-          (check (equal (funcall run need (fx- k 1)) "png: work limit exceeded") "work one under")
-          ;; The blocks cost the same as in a direct call, which pays them and one unit per scanline byte.
-          (check (fx= k (fx+ flat (fx- (least (lambda ((n i64)) -> bool (res/ok-p (pr/png-rows-thumb p (wide-il) 211 256 6 n))) 0 536870912)
-                                       (mdc/pngbudget-expected-bytes b))))
-                 (cat "work with blocks " (str (fx- k flat))))))
-      0))
-
-  ;; Exact charges of the row decoder: one unit per scanline byte, 512 per stored block, 5,120 for the first fixed block and 512 for
-  ;; a later one, 5,120 + 32 per code for a dynamic block, and 512 to load the fixed tables again.
-  (def test-charges () -> i64 (!io)
-    (let* ((raw (fill-str (fx* 100 601) 0)) (n (len raw)) (hd (cat (bytes-byte 120) (bytes-byte 156)))
-           (need (lambda ((p str)) -> i64
-                   (least (lambda ((k i64)) -> bool (res/ok-p (pr/png-rows-thumb p (wide-il) 8 8 1 k))) 0 536870912)))
-           ;; Four empty fixed blocks are the 40 bits 02 08 20 80 00.
-           (fix (cat (bytes-byte 2) (bytes-byte 8) (bytes-byte 32) (bytes-byte 128) (bytes-byte 0))) (st (stored raw 60000 hd)) (body (sub st 2 (len st))))
-      (check (fx= (funcall need (png-of 600 100 8 0 nil st 0 nil)) (fx+ n 1024)) "stored stream charge")
-      (check (fx= (funcall need (png-of 600 100 8 0 nil (cat hd (rep fix 25 nil) body) 0 nil)) (fx+ n (fx+ 5120 (fx* 101 512)))) "fixed blocks charge")
-      (check (fx= (funcall need (png-of 600 100 8 0 nil (cat hd (rep fix 25 nil) body) 9 nil)) (fx+ n (fx+ 5120 (fx* 101 512)))) "fixed blocks charge in small chunks")
-      ;; A small window goes to the standard decoder: one unit per byte read after the four of the opening and per byte written,
-      ;; 512 per stored block, and 144 that the last steps must still be able to set aside.
-      (let ((k (funcall need (png-of 600 100 8 0 nil (stored raw 60000 (cat (bytes-byte 8) (bytes-byte 29))) 0 nil))))
-        (check (fx= k (fx+ (fx+ n (fx- (len st) 4)) (fx+ (fx* 2 512) 144))) (cat "standard decoder charge " (str k))))
-      ;; One fixed block of m zero literals, more than two windows: the tables and one unit per byte. In a small window, the standard
-      ;; decoder: also one per byte read after the four of the opening, 6,144 for the tables, and what the last steps set aside.
-      (let* ((m (fx* 500 601)) (lits (cat (bytes-byte 99) (fill-str (fx- m 1) 96) (u16le 0) (u32be (adler32-update 1 (fill-str m 0) 0 m))))
-             (k (funcall need (png-of 600 500 8 0 nil (cat hd lits) 0 nil))) (k1 (funcall need (png-of 600 500 8 0 nil (cat (bytes-byte 8) (bytes-byte 29) lits) 0 nil))))
-        (check (fx= k (fx+ m 5120)) (cat "fixed literals charge " (str k)))
-        (check (fx= k1 (fx+ (fx+ (fx* 2 m) 4) (fx+ 6144 2))) (cat "fixed literals charge, standard decoder " (str k1))))
-      ;; 200,000 empty stored blocks pay 512 each, and are refused where that does not fit.
-      (let* ((sto0 (stored-block "" nil)) (p (png-of 600 100 8 0 nil (cat hd (rep (rep sto0 1000 nil) 200 nil) body) 0 nil)) (k (fx+ n (fx* 200002 512))))
-        (check (res/ok-p (pr/png-rows-thumb p (wide-il) 8 8 1 k)) "empty stored blocks at the limit")
-        (check (equal (err-text (pr/png-rows-thumb p (wide-il) 8 8 1 (fx- k 1))) "png: work limit exceeded") "empty stored blocks one under")
-        (check (equal (err-text (pr/png-rows-thumb p (wide-il) 8 8 1 (fx+ n 500))) "png: work limit exceeded") "empty stored blocks, far too little"))
-      ;; Work is there before it is spent: a stored block that is not paid is not copied, and its bad length is found first only
-      ;; when the picture has no room for it.
-      (let* ((long (cat hd (stored-block (fill-str 60000 0) nil) (stored-block (fill-str 200 0) t) "abcd")) (p (png-of 600 100 8 0 nil long 0 nil)))
-        (check (equal (err-text (pr/png-rows-thumb p (wide-il) 8 8 1 60511)) "png: work limit exceeded") "stored block one under")
-        (check (equal (err-text (pr/png-rows-thumb p (wide-il) 8 8 1 60512)) "png: deflate: output exceeds limit") "stored block over the picture"))
-      ;; A flood of empty fixed blocks stops at the default limits, and before a bad block behind it.
-      (let ((p (png-of 600 100 8 0 nil (cat hd (rep (rep fix 1000 nil) 300 nil) (bytes-byte 7)) 0 nil)))
-        (check (equal (err-text (pr/png-rows-thumb p (wide-il) 8 8 1 536870912)) "png: work limit exceeded") "fixed block flood"))
-      0))
-
-  ;; Sizes, orientations and budgets outside the contract are refused before any decoding.
-  (def test-arguments () -> i64 (!io)
-    (let* ((z (defl/zlib-compress (raw-of 9 5 8 2 0 nil 255))) (p (png-of 9 5 8 2 nil z 0 nil)) (bad "png: invalid thumbnail size or orientation")
-           (at (lambda ((tw i64) (th i64) (ori i64)) -> str (err-text (rows p tw th ori))))
-           (pay (lambda ((k i64)) -> str (err-text (pr/png-rows-thumb p (wide-il) 3 3 1 k)))))
-      (check (and (equal (funcall at 9 5 4) "") (equal (funcall at 5 9 5) "") (equal (funcall at 1 1 8) "")) "largest and smallest size")
-      (check (and (equal (funcall at 10 5 4) bad) (equal (funcall at 9 6 4) bad) (equal (funcall at 6 9 5) bad) (equal (funcall at 5 10 5) bad)) "size over the picture")
-      (check (and (equal (funcall at 0 5 1) bad) (equal (funcall at 9 0 1) bad) (equal (funcall at -1 5 1) bad)) "size under 1")
-      (check (and (equal (funcall at 3 3 0) bad) (equal (funcall at 3 3 9) bad)) "orientation")
-      (check (and (equal (funcall pay 0) "png: work limit exceeded") (equal (funcall pay -1) "png: work limit exceeded")
-                  (equal (funcall pay -1152921504606846976) "png: work limit exceeded")) "budget")))
+  ;; Checks the whole-image and tile limits are exact.
+  (def test-limits () -> i64 (!io) (limits/test-limits))
+  ;; Checks the row decoder block charges are exact.
+  (def test-charges () -> i64 (!io) (charges/test-charges))
+  ;; Checks refused sizes, orientations and budgets.
+  (def test-arguments () -> i64 (!io) (charges/test-arguments))
 )

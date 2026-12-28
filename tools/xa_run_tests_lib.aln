@@ -1660,6 +1660,14 @@
       "tests/game/v10_wasm_simd/frames_mods/globals.aln"
       "tests/game/v10_wasm_simd/frames_mods/helper_calls.aln"
       "tests/game/v10_wasm_simd/suite.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/restart_contracts_cases.aln"
+      "tests/media/jpeg_enc/cases_wire_mods/restart_contracts_witness.aln"
+      "tests/media/png_rows_mods/steps_limits_budgets_charges.aln"
+      "tests/media/png_rows_mods/steps_limits_budgets_limits.aln"
+      "tests/media/sdk_c_driver/support_mods/abi_fixtures_guarded.aln"
+      "tests/media/sdk_c_driver/support_mods/abi_fixtures_objects.aln"
+      "tests/media/wasm_parity/probes_mods/inventory_partition.aln"
+      "tests/media/wasm_parity/probes_mods/inventory_probes.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

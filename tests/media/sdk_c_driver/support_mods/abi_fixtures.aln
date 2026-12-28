@@ -3,96 +3,41 @@
 (module sdk_c_driver.support_mods.abi_fixtures
   (export last-err img-data img-len img-w img-h img-ch img-ori img-applied img-new lim-new lim-with probe-new
           meta-new tiny-png guarded-copy b-guarded-free tiny-vp8)
-  (import sdk_c_driver.support_mods.constants :only (png-n))
-  (import sdk_c_driver.support_mods.heap :only (chk zalloc free-all hex-buf cstr u8@ u32@ u64@ ptr@ u32!))
-  (extern-c ctx-ptr-get "sdkb_ctx_ptr_get" () -> i64)
-  (extern-c amm-image-init "amm_image_init" ((img c-ptr)) -> void)
-  (extern-c amm-probe-init "amm_probe_init" ((p c-ptr)) -> void)
-  (extern-c amm-meta-init "amm_meta_init" ((m c-ptr)) -> void)
-  (extern-c amm-last-error "amm_last_error" () -> c-ptr)
-  (extern-c amm-limits-default-sret "amm_limits_default" ((out c-ptr)) -> c-ptr)
-  (extern-c leaf-limits-default "amm_s_limits_default" ((out c-ptr) (n i64)) -> i64)
-  (extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
-  (extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
-  (extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+  (import sdk_c_driver.support_mods.abi_fixtures_objects :as objects)
+  (import sdk_c_driver.support_mods.abi_fixtures_guarded :as guarded)
 
-  ;; Current thread's amm_last_error() diagnostic.
-  (def last-err () -> str !ffi
-    (cstr (amm-last-error)))
-
-  ;; AmmImage field offsets (pinned against amm_core.h by sdk-c-check-header in run_media_tests.aln).
-  (def img-data ((p int)) -> int !ffi (ptr@ p 8))
-  (def img-len ((p int)) -> int !ffi (u64@ p 16))
-  (def img-w ((p int)) -> i64 !ffi (u32@ p 24))
-  (def img-h ((p int)) -> i64 !ffi (u32@ p 28))
-  (def img-ch ((p int)) -> i64 !ffi (u8@ p 32))
-  (def img-ori ((p int)) -> i64 !ffi (u8@ p 40))
-  (def img-applied ((p int)) -> i64 !ffi (u8@ p 41))
-
-  ;; Fresh amm_image_init'ed AmmImage.
-  (def img-new () -> int (!io !ffi)
-    (let ((p (zalloc 48))) (amm-image-init p) p))
-
-  ;; Populates out[0..48) via amm_limits_default() on SysV x86-64 (sret in rdi); on AArch64 uses amm_s_limits_default
-  ;; while run_media_tests.aln also runs a native C11 runtime probe of public amm_limits_default() on every ISA.
-  (def- b-limits-default ((out int)) -> i64 !ffi
-    (let ((ctx (ctx-ptr-get)))
-      (if (fx= (u8@ ctx 322) 1)
-        (progn (amm-limits-default-sret out) 0)
-        (leaf-limits-default out 48))))
-
-  ;; Host MAP_PRIVATE | MAP_ANON flags (verified against <sys/mman.h> by sdk-c-check-header).
-  (def- mmap-flags () -> i64 !ffi (ffi-read-i32 (ctx-ptr-get) 252))
-
-  ;; Host PROT_READ | PROT_WRITE flags (verified against <sys/mman.h> by sdk-c-check-header).
-  (def- prot-rw () -> i64 3)
-
-  ;; Fresh AmmLimits from amm_limits_default().
-  (def lim-new () -> int (!io !ffi)
-    (let ((p (zalloc 48))) (b-limits-default p) p))
-
-  ;; Fresh AmmLimits defaults with one u32 field overridden.
-  (def lim-with ((off i64) (v i64)) -> int (!io !ffi)
-    (u32! (lim-new) off v))
-
-  ;; Fresh amm_probe_init'ed AmmProbe / amm_meta_init'ed AmmMeta.
-  (def probe-new () -> int (!io !ffi)
-    (let ((p (zalloc 24))) (amm-probe-init p) p))
-  (def meta-new () -> int (!io !ffi)
-    (let ((p (zalloc 56))) (amm-meta-init p) p))
-
-  ;; Minimal valid 1x1 RGBA8 PNG (70 bytes), placed immediately before the no-access guard.
-  (def tiny-png () -> int (!io !ffi)
-    (let* ((h (tiny-png-heap)) (g (guarded-copy h (png-n))))
-      (free-all (list h))
-      g))
-
-  ;; 64 KiB writable followed by a 257 MiB no-access reservation for every oversized span.
-  (def- guarded-length () -> i64 269549568)
-
-  ;; Copy src to the writable tail so out-parameters cannot alias claimed input spans.
-  (def guarded-copy ((src int) (n int)) -> int (!io !ffi)
-    (chk (and (> n 0) (<= n 65536)) "guarded fixture length")
-    (let ((base (c-mmap 0 (guarded-length) 0 (mmap-flags) -1 0)))
-      (chk (not (= base 18446744073709551615)) "mmap fixture data")
-      (if (not (= (c-mprotect base 65536 (prot-rw)) 0))
-        (progn (c-munmap base (guarded-length)) (chk nil "mprotect fixture data"))
-        nil)
-      (let ((g (ffi-ptr-add base (- 65536 n))))
-        (ffi-memcpy g src n)
-        g)))
-
-  ;; Recover the page-aligned base from the fixture tail and release the entire reservation.
-  (def b-guarded-free ((g int) (n int)) -> i64 (!io !ffi)
-    (chk (= (c-munmap (ffi-ptr-add g (- n 65536)) (guarded-length)) 0) "munmap fixture data"))
-
-  ;; Heap copy of the 70-byte PNG fixture.
-  (def- tiny-png-heap () -> int (!io !ffi)
-    (hex-buf (cat "89504e470d0a1a0a0000000d" "494844520000000100000001" "08060000001f15c489000000"
-                  "0d49444154789c63f8cfc0f0" "1f00050001ff89993d1d0000" "000049454e44ae426082") (png-n)))
-
-  ;; Minimal valid 3x3 VP8 WebP (90 bytes, Wave 8 parity fixture).
-  (def tiny-vp8 () -> int (!io !ffi)
-    (hex-buf (cat "524946465200000057454250" "56503820460000005002009d" "012a0300030001103425a402"
-                  "744c807e8001d9b75b180000" "fef93d25b1a3740af900c624" "27cf8f529d0df27503754082"
-                  "82af5570bf5e0dfa8a8e9c6f" "ad872a000000") 90)))
+  ;; The current thread diagnostic error.
+  (def last-err () -> str !ffi (objects/last-err))
+  ;; Reads the AmmImage data pointer.
+  (def img-data ((p int)) -> int !ffi (objects/img-data p))
+  ;; Reads the AmmImage data length.
+  (def img-len ((p int)) -> int !ffi (objects/img-len p))
+  ;; Reads the AmmImage width.
+  (def img-w ((p int)) -> i64 !ffi (objects/img-w p))
+  ;; Reads the AmmImage height.
+  (def img-h ((p int)) -> i64 !ffi (objects/img-h p))
+  ;; Reads the AmmImage channel count.
+  (def img-ch ((p int)) -> i64 !ffi (objects/img-ch p))
+  ;; Reads the AmmImage orientation.
+  (def img-ori ((p int)) -> i64 !ffi (objects/img-ori p))
+  ;; Reads whether orientation was applied.
+  (def img-applied ((p int)) -> i64 !ffi (objects/img-applied p))
+  ;; A fresh AmmImage.
+  (def img-new () -> int (!io !ffi) (objects/img-new))
+  ;; A fresh AmmLimits.
+  (def lim-new () -> int (!io !ffi) (objects/lim-new))
+  ;; A fresh AmmLimits with one field overridden.
+  (def lim-with ((off i64) (v i64)) -> int (!io !ffi) (objects/lim-with off v))
+  ;; A fresh AmmProbe.
+  (def probe-new () -> int (!io !ffi) (objects/probe-new))
+  ;; A fresh AmmMeta.
+  (def meta-new () -> int (!io !ffi) (objects/meta-new))
+  ;; The tiny PNG before the guard.
+  (def tiny-png () -> int (!io !ffi) (guarded/tiny-png))
+  ;; A copy at the writable tail.
+  (def guarded-copy ((src int) (n int)) -> int (!io !ffi) (guarded/guarded-copy src n))
+  ;; Releases the whole reservation.
+  (def b-guarded-free ((g int) (n int)) -> i64 (!io !ffi) (guarded/b-guarded-free g n))
+  ;; The tiny VP8 fixture.
+  (def tiny-vp8 () -> int (!io !ffi) (guarded/tiny-vp8))
+)

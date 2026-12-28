@@ -1,0 +1,18 @@
+;;; tests/media/wasm_parity/probes_mods/inventory_probes.aln -- The pinned inventory of promoted Wasm32 parity probes.
+
+(module wasm_parity.probes_mods.inventory_probes
+  (export promoted-probes)
+  (import wasm_parity.probes_mods.codecs
+    :only (promoted-png-webp-probes promoted-deflate-vp8-probes promoted-jpeg-probes promoted-w11-probes
+           promoted-w12-probes))
+  (import wasm_parity.probes_mods.media :only (promoted-media-core-probes promoted-media-pipe-probes))
+
+  ;; All 39 promoted Wasm32 parity probes (covering 52 promoted modules).
+  (def promoted-probes () -> (list (list str)) !fs-ro
+    (append (promoted-png-webp-probes)
+            (append (promoted-deflate-vp8-probes)
+                    (append (promoted-jpeg-probes)
+                            (append (promoted-media-core-probes)
+                                    (append (promoted-media-pipe-probes)
+                                            (append (promoted-w11-probes) (promoted-w12-probes))))))))
+)
