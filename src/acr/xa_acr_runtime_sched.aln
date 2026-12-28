@@ -1633,7 +1633,7 @@ base) (set! i 0) (while (< i nw) (let ((w i64 (+ base (shl i 8)))) (@sr w 120 1)
   (xa-std-parse-lisp
 "(routine \"rt_acr_win_switch\" ((reason i64) (deadline i64)) -> () (attrs noguard) (let* ((tc i64 (
 tc-load base)) (act i64 (@l tc 122888)) (w i64 (@l tc 122896))) (if (or (== act 0) (== w 0) (< reason 1) (
-> reason 6)) (progn (call-void \"rt_pal_exit\" 125) (ret))) (let ((dl i64 (if (and (or (== reason 2) (==
+> reason 7)) (progn (call-void \"rt_pal_exit\" 125) (ret))) (let ((dl i64 (if (and (or (== reason 2) (==
 reason 6)) (<= deadline -2)) (call \"rt_acr_dl_after\" (call \"rt_acr_now_ns\") (- -2 deadline)) deadline)
 )) (@s tc 122936 dl) (@s tc 122928 reason)) (call-void \"rt_acr_ctx_switch\" (+ act 24) (@l w 40) (@l w 48
 )) (if (or (== reason 3) (== reason 4)) (progn (call-void \"rt_pal_exit\" 124) (ret))) (let ((current i64
@@ -1652,6 +1652,7 @@ deadline) (if (and (!= reason 5) (== (@la act 192) 2)) (call-void \"rt_acr_win_f
 
 ;; Once control is back on the scheduler, serialize the park with mail, force and completion.
 ;; No direct slot or sticky hint can substitute for observing the active operation's done word.
+;; Reason 7 parks on a timer in state 5, where mailbox arrivals leave the deadline alone.
 ;; rt_acr_win_push_own_locked queues act on the calling scheduler under its lock. That scheduler picks next, so work of
 ;; its own alone needs no thief. It returns one when the scheduler holds more: wake a sleeping peer after unlocking.
 (def- xa-acr-win-sched-park ()
@@ -1660,8 +1661,9 @@ deadline) (if (and (!= reason 5) (== (@la act 192) 2)) (call-void \"rt_acr_win_f
 call-void \"rt_acr_runq_push_locked\" w act) (let ((tc i64 (@l w 48))) (ret (if (and (== (@l w 152) 1) (>=
 (@la tc 127936) (@l tc 128000)) (== (@la tc 130304) 0)) 0 1)))) (routine \"rt_acr_win_commit_park\" ((w
 i64) (act i64) (reason i64) (deadline i64)) -> () (attrs noguard) (let ((mlk i64 (+ act 64)) (ready i64 0)
-) (@spin mlk) (@spin w) (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 0) (if (== reason 5)
-(progn (set! ready (call \"rt_acr_win_io_done_locked\" act)) (if (and (== ready 0) (> deadline 0)) (if (or
+) (@spin mlk) (@spin w) (call-void \"rt_acr_timer_remove_locked\" w act) (@s act 128 0) (if (or (== reason 5) (== reason 7))
+(progn (set! ready (if (== reason 5) (call \"rt_acr_win_io_done_locked\" act)
+(if (or (<= deadline 0) (== (@la act 192) 2)) 1 0))) (if (and (== ready 0) (> deadline 0)) (if (or
 (<= deadline (call \"rt_acr_now_ns\")) (== (call \"rt_acr_timer_insert_locked\" w act deadline) 0)) (set!
 ready 1) (@s act 128 deadline))) (if (== ready 0) (@sr act 16 5))) (if (== reason 1) (set! ready 1) (progn
 (if (or (!= (@l act 168) 0) (!= (@l act 224) 0) (!= (shr (@la act 152) 48) 0) (== (@la act 192) 2)) (set!
@@ -1708,7 +1710,7 @@ budget i64 (@gla \"acr_slice_budget\"))) (if (or (== tc 0) (!= (@l act 16) 1) (!
 tc 130952) 0) (@s tc 122880 (if (== (@l w 184) 0) budget (+ 1 (urem (call \"rt_acr_sim_rand\") budget)))))
 (@s tc 122912 0) (@s tc 122928 0) (@s tc 122936 0) (@s w 88 act) (call-void \"rt_acr_ctx_switch\" (+ w 40)
 (@l act 24) tc) (let ((reason i64 (@la tc 122928))) (if (or (!= (@l w 88) act) (!= (@l tc 122896) w) (<
-reason 1) (> reason 6)) (progn (call-void \"rt_pal_exit\" 125) (ret))) (if (or (== reason 3) (== reason 4)
+reason 1) (> reason 7)) (progn (call-void \"rt_pal_exit\" 125) (ret))) (if (or (== reason 3) (== reason 4)
 ) (call-void \"rt_acr_reap_actor\" w act (- reason 3)) (call-void \"rt_acr_win_commit_park\" w act reason
 (@l tc 122936))))))"))
 

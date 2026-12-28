@@ -969,6 +969,160 @@ call-void \"rt_w1s_io_err\") (ret (nil)))) (store i64 (i64->ptr r) 152 ev) (stor
 ) (progn (call-void \"rt_acr_win_dio_proc_fail\" rc hi) (ret (nil)))) (tailcall \"rt_i64_to_val\" (load
 i64 (i64->ptr job) 56)))))))"))
 
+;; Windows fallback rings have 64 slots (state, generation). The dirty-pool lock
+;; protects open, admission and release. States are free, open, busy and closing.
+(def- xa-acr-win-dio-ring-lifecycle ()
+  '((routine "rt_acr_win_dio_ring_lookup" ((handle i64)) -> (i64) (attrs noguard)
+      (let ((index i64 (and handle 255)))
+        (if (or (<= handle 0) (>= index 64)) (ret 0))
+        (let* ((slot i64 (+ (sym-addr "acr_win_dio_rings") (shl index 4)))
+               (state i64 (load i64 (i64->ptr slot) 0)))
+          (ret (if (and (or (== state 1) (== state 2))
+                        (== (load i64 (i64->ptr slot) 8) (shr handle 8))) slot 0)))))
+    (routine "rt_acr_win_dio_ring_admit" ((r i64) (file i64)) -> (i64) (attrs noguard)
+      (let* ((p ptr (i64->ptr r)) (slot i64 (call "rt_acr_win_dio_ring_lookup" (load i64 p 176))))
+        (if (== slot 0) (ret -22))
+        (if (== (load i64 (i64->ptr slot) 0) 2) (ret -16))
+        (if (== file 0) (ret -9))
+        (store i64 (i64->ptr slot) 0 2)
+        (store i64 p 176 slot)
+        (store i64 p 136 file)
+        (ret 0)))
+    (routine "rt_acr_win_dio_ring_release" ((slot i64)) -> () (attrs noguard)
+      (let ((p ptr (i64->ptr slot)))
+        (store i64 p 0 (if (== (load i64 p 0) 3) 0 1))))
+    (routine "rt_acr_io_uring_open" ((entries_v val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 2)
+      (if (!= (and (val->i64 entries_v) 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
+      (let ((entries i64 (sar (val->i64 entries_v) 3)) (s i64 (sym-addr "acr_win_dio"))
+            (table i64 (sym-addr "acr_win_dio_rings")) (i i64 0))
+        (if (or (< entries 1) (> entries 1024)) (ret (fix-word (shl -22 3))))
+        (call-void "rt_spin_lock" s)
+        (while (< i 64)
+          (let* ((p ptr (i64->ptr (+ table (shl i 4)))) (gen i64 (+ (load i64 p 8) 1)))
+            (if (and (== (load i64 p 0) 0) (< gen 4503599627370496))
+              (progn (store i64 p 8 gen) (store i64 p 0 1)
+                (call-void "rt_spin_unlock" s) (ret (fix-word (shl (or (shl gen 8) i) 3))))))
+          (set! i (+ i 1)))
+        (call-void "rt_spin_unlock" s)
+        (ret (fix-word (shl -24 3)))))
+    (routine "rt_acr_io_uring_close" ((ring_v val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 2)
+      (if (!= (and (val->i64 ring_v) 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
+      (let ((s i64 (sym-addr "acr_win_dio")) (handle i64 (sar (val->i64 ring_v) 3)))
+        (call-void "rt_spin_lock" s)
+        (let ((slot i64 (call "rt_acr_win_dio_ring_lookup" handle)))
+          (if (== slot 0) (progn (call-void "rt_spin_unlock" s) (ret (fix-word (shl -22 3)))))
+          (progn
+            (if (== (load i64 (i64->ptr slot) 0) 1)
+              (progn (store i64 (i64->ptr slot) 0 0) (call-void "rt_spin_unlock" s) (ret (fix-word 0))))
+            ;; The worker or queue cancellation frees the slot even if the closer dies.
+            (store i64 (i64->ptr slot) 0 3)
+            (while (and (== (load i64 (i64->ptr slot) 0) 3) (== (load i64 (i64->ptr slot) 8) (shr handle 8)))
+              (call-void "rt_spin_unlock" s)
+              (let ((act i64 (call "rt_acr_current_actor")))
+                (if (!= (call "rt_acr_win_force_refuse") 0) (ret (fix-word (shl -125 3))))
+                ;; Mail must not wake a closer while the batch is still pinned.
+                (if (>= (load-acq i64 (i64->ptr act) 8) 0)
+                  (call-void "rt_acr_win_handback" 7 (+ (call "rt_acr_now_ns") 1000000))
+                  (progn
+                    (call-void "rt_acr_sim_release")
+                    (call-ext-raw-void "Sleep" 0 1))))
+              (call-void "rt_spin_lock" s))
+            (call-void "rt_spin_unlock" s)
+            (ret (fix-word 0))))))))
+
+;; Validate before reserving native storage. The worker sees packed (offset, length)
+;; entries followed by a copy of each string before enqueueing. Repeating a large
+;; string costs its full size per entry and can return -12 if allocation fails.
+(def- xa-acr-win-dio-ring-abi ()
+  '((data "acr_win_ring_bad_vec" "string" "uring: expected vec")
+    (data "acr_win_ring_bad_strv" "string" "uring: expected vec of strings")
+    (data "acr_win_ring_max_batch" "string" "uring: batch exceeds 1024 entries")
+    (routine "rt_acr_win_dio_ring_vec" ((v val) (count ptr)) -> (i64) (attrs noguard)
+      (if (!= (and (val->i64 v) 7) 5) (ret 0))
+      (let* ((obj i64 (- (val->i64 v) 5)) (p ptr (i64->ptr obj)))
+        (if (!= (and (load i64 p 0) 248) 104) (ret 0))
+        (store i64 count 0 (load i64 p 8))
+        (ret (+ obj 16))))
+    (routine "rt_acr_io_uring_ring_pwrite_sync" ((ring_v val) (fd_v val) (bufs_v val) (offs_v val) (sync_v val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 4)
+      (if (!= (and (or (val->i64 ring_v) (or (val->i64 fd_v) (val->i64 sync_v))) 7) 0)
+        (progn (call-void "rt_err_not_num") (ret (nil))))
+      (let* ((ring i64 (sar (val->i64 ring_v) 3)) (fd i64 (sar (val->i64 fd_v) 3))
+             (bn ptr (alloca 8)) (on ptr (alloca 8))
+             (bufs i64 (call "rt_acr_win_dio_ring_vec" bufs_v bn))
+             (offs i64 (call "rt_acr_win_dio_ring_vec" offs_v on)))
+        (if (<= ring 0) (ret (fix-word (shl -22 3))))
+        (if (or (== bufs 0) (== offs 0) (!= (load i64 bn 0) (load i64 on 0)))
+          (progn (call-void "rt_fatal_str" (data "acr_win_ring_bad_vec")) (ret (nil))))
+        (let ((n i64 (load i64 bn 0)) (total i64 0) (i i64 0))
+          (if (u> n 1024) (progn (call-void "rt_fatal_str" (data "acr_win_ring_max_batch")) (ret (nil))))
+          (if (== n 0)
+            (let ((s i64 (sym-addr "acr_win_dio")) (rc i64 0))
+              (call-void "rt_spin_lock" s)
+              (let ((slot i64 (call "rt_acr_win_dio_ring_lookup" ring)))
+                (set! rc (if (== slot 0) -22 (if (== (load i64 (i64->ptr slot) 0) 2) -16 0))))
+              (call-void "rt_spin_unlock" s)
+              (ret (fix-word (shl rc 3)))))
+          (while (< i n)
+            (let ((bv i64 (load i64 (i64->ptr bufs) (shl i 3))) (ov i64 (load i64 (i64->ptr offs) (shl i 3))))
+              (if (!= (and bv 7) 2) (progn (call-void "rt_fatal_str" (data "acr_win_ring_bad_strv")) (ret (nil))))
+              (if (!= (and ov 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
+              (if (< ov 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
+              (set! total (+ total (load i64 (i64->ptr (- bv 2)) 8))))
+            (set! i (+ i 1)))
+          (let ((r i64 (call "rt_acr_win_dio_new" 37)))
+            (if (== r 0) (ret (fix-word (shl -12 3))))
+            (let* ((hdr i64 (shl n 4))
+                   (batch i64 (call "rt_pal_mmap_anon_raw" (+ hdr total))) (pos i64 hdr))
+              (if (<= batch 0)
+                (progn (call-void "rt_acr_win_dio_drop" r) (ret (fix-word (shl -12 3)))))
+              (store i64 (i64->ptr r) 32 batch)
+              (store i64 (i64->ptr r) 40 n)
+              (store i64 (i64->ptr r) 48 fd)
+              (store i64 (i64->ptr r) 80 (val->i64 sync_v))
+              (store i64 (i64->ptr r) 176 ring)
+              ;; Reload heap addresses from rooted values after reserving the native batch.
+              (set! bufs (+ (val->i64 bufs_v) 11))
+              (set! offs (+ (val->i64 offs_v) 11))
+              (set! i 0)
+              (while (< i n)
+                (let* ((strp i64 (- (load i64 (i64->ptr bufs) (shl i 3)) 2))
+                       (len i64 (load i64 (i64->ptr strp) 8)) (entry ptr (i64->ptr (+ batch (shl i 4)))))
+                  (store i64 entry 0 (sar (load i64 (i64->ptr offs) (shl i 3)) 3))
+                  (store i64 entry 8 len)
+                  (if (!= len 0) (memcpy (i64->ptr (+ batch pos)) (i64->ptr (+ strp 16)) len))
+                  (set! pos (+ pos len)))
+                (set! i (+ i 1)))
+              (let* ((job i64 (ptr->i64 (alloca 128))) (act i64 (call "rt_acr_current_actor"))
+                     (rc i64 (call "rt_acr_win_dio_submit" act job r)))
+                (call-void "rt_acr_win_dio_dead_exit" rc)
+                (tailcall "rt_i64_to_val" (if (== rc 0) (load i64 (i64->ptr job) 64) rc))))))))))
+
+;; Serialize the batch on the descriptor FIFO and stop at the first failed entry.
+(def- xa-acr-win-dio-ring-writer ()
+  '((routine "rt_acr_win_dio_ring_write" ((r i64) (file i64) (h i64)) -> (i64) (attrs noguard)
+      (let* ((p ptr (i64->ptr r)) (owner i64 (load i64 (i64->ptr file) 16))
+             (access i64 (load i64 (i64->ptr owner) 176)) (n i64 (load i64 p 40))
+             (batch i64 (load i64 p 32)) (payload i64 (+ batch (shl n 4)))
+             (data i64 payload) (waiter i64 (+ r 104)) (i i64 0))
+        (if (== (and access 1073741828) 0) (ret -9))
+        (if (== (load-acq i64 (i64->ptr waiter) 0) 0) (ret -125))
+        (while (< i n)
+          (let* ((entry ptr (i64->ptr (+ batch (shl i 4)))) (len i64 (load i64 entry 8)))
+            (if (!= len 0)
+              (let* ((off i64 (load i64 entry 0))
+                     (done i64 (call "rt_acr_win_dio_pos_transfer" owner h access data len off 1 waiter)))
+                (if (< done 0) (ret done))
+                (if (!= done len) (ret -5))))
+            (set! data (+ data len)))
+          (set! i (+ i 1)))
+        (if (!= (load i64 (i64->ptr r) 80) 0)
+          (let ((rc i64 (call "rt_win_flush" h)))
+            (if (< rc 0) (ret rc))))
+        (store i64 (i64->ptr r) 64 (- data payload))
+        (ret 0)))))
 ;; Select fixed arities only. The pass must separately redirect variadic print and specialized
 ;; print calls; do not synthesize an ordinary val closure over an argc/argv ABI.
 (def- xa-acr-win-dio-bclo-specs ()
@@ -990,11 +1144,13 @@ i64 (i64->ptr job) 56)))))))"))
 ;; requests, +464 last ticket.
 (def- xa-acr-win-dio-data-ir ()
   (reverse (xa-asm nil (align8) (label "acr_win_dio") (xa-acr-dio-quad-zeros 60)
+             (label "acr_win_dio_rings") (xa-acr-dio-quad-zeros 128)
              (xa-acr-dio-emit-bclos (xa-acr-win-dio-bclo-specs)))))
 
 ;; Match the Windows-only static labels, including the process-lifetime subsystem lock.
 (def- xa-acr-win-dio-data-labels ()
-  (cons "acr_win_dio" (xa-acr-dio-map-pfx (xa-acr-win-dio-bclo-specs) "rt_acr_clo_io_" nil)))
+  (cons "acr_win_dio" (cons "acr_win_dio_rings"
+    (xa-acr-dio-map-pfx (xa-acr-win-dio-bclo-specs) "rt_acr_clo_io_" nil))))
 
 ;; Declare only implemented targets as relocation roots.
 (def- xa-acr-win-dio-reloc-targets ()
@@ -1018,6 +1174,7 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       (xa-acr-win-dio-pool-routines) (xa-acr-win-dio-path-policy) (xa-acr-win-dio-stage)
       (xa-acr-win-dio-results) (xa-acr-win-dio-path-abi) (xa-acr-win-dio-fd-abi)
       (xa-acr-win-dio-pos-abi) (xa-acr-win-dio-mmap-abi)
+      (xa-acr-win-dio-ring-lifecycle) (xa-acr-win-dio-ring-abi) (xa-acr-win-dio-ring-writer)
       (xa-acr-win-dio-console-abi) (xa-acr-win-dio-stdin-abi) (xa-acr-win-dio-argv-abi)
       (xa-acr-win-dio-subproc-abi) (xa-acr-win-dio-proc-abi))))
 
@@ -1046,7 +1203,7 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       "rt_acr_win_dio_exec:i:i rt_acr_win_dio_device:iii:i rt_acr_win_dio_check_path:ii:i rt_acr_win_dio_path:iivi:i "
       "rt_acr_win_dio_copy:ivii:i rt_acr_win_dio_job:iivviii:i rt_acr_win_dio_unpack:ii:v rt_acr_win_dio_bytes:ii:v "
       "rt_acr_win_dio_pos_handle:iii:i rt_acr_win_dio_close_file:ii:i "
-      "rt_acr_win_dio_overlapped:iiiiii:i rt_acr_win_dio_pos_transfer:iii:i rt_acr_win_dio_file_size:ii:i "
+      "rt_acr_win_dio_overlapped:iiiiii:i rt_acr_win_dio_pos_transfer:iiiiiiii:i rt_acr_win_dio_file_size:ii:i "
       "rt_acr_win_dio_map:ii:i rt_acr_win_dio_unmap:i:i rt_acr_win_dio_release_result:ii: rt_acr_win_dio_positioned:iii:i "
       "rt_acr_io_fd_pread:vvv:v rt_acr_io_fd_pwrite:vvv:v rt_acr_io_fd_size:v:v "
       "rt_acr_io_fd_mmap_ro:vvv:v rt_acr_win_dio_publish_map:ii:v rt_acr_io_fd_munmap:v:v "
@@ -1073,7 +1230,10 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       "rt_acr_io_sys_exec:vv:v rt_acr_win_dio_proc_h:v:i rt_acr_win_dio_proc_rl_res:i:v rt_acr_io_proc_spawn:v:v "
       "rt_acr_io_proc_write:vv:v rt_acr_io_proc_read_line:v:v rt_acr_io_proc_wait:v:v rt_acr_win_dio_ch:ii:i "
       "rt_acr_win_dio_end:ii:i rt_acr_win_dio_dirname:i:i rt_acr_win_dio_up:ii:i rt_acr_win_dio_walk:i:i "
-      "rt_acr_win_dio_proc_fail:ii:")))
+      "rt_acr_win_dio_proc_fail:ii: "
+      "rt_acr_win_dio_ring_lookup:i:i rt_acr_win_dio_ring_admit:ii:i rt_acr_win_dio_ring_release:i: "
+      "rt_acr_io_uring_open:v:v rt_acr_io_uring_close:v:v rt_acr_win_dio_ring_vec:vp:i "
+      "rt_acr_io_uring_ring_pwrite_sync:vvvvv:v rt_acr_win_dio_ring_write:iii:i")))
 
 ;; Leave the stock PAL import allowlist untouched.
 (def- xa-acr-win-dio-import-names ()

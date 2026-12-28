@@ -152,7 +152,7 @@ wine actors.exe
   - `-g`, `--check-contracts` and a `--caps` list other than `all` give one shared error naming all three.
   - `--lib`, `--hidden`, `--freestanding`, `--otel` and the other object shapes give `--acr on x86-64-pc-windows-msvc supports --file, --out-obj, --link-exe, --gc-size, --strict-types, --fp-contract and -O2`.
 - **Debug information is DWARF, not PDB.** A stock `-g` object carries eight `.debug_*` sections, so LLVM tools can read it and the Visual Studio debugger cannot use it as native symbols. `-g` with `--link-exe` is an error that points at `lld-link /debug:dwarf`. See [Debug Info](debug-info.md).
-- **Typed Alien-S.** `--alien-s --target win64 --out-obj` compiles freestanding Typed Alien-S leaves to AMD64 COFF. The compiler refuses hosted programs with `--alien-s`. See [Windows x64 Objects](alien-s.md#windows-x64-objects).
+- **Typed Alien-S.** `--alien-s --target win64 --out-obj` compiles freestanding Typed Alien-S leaves to AMD64 COFF. The compiler refuses hosted programs with `--alien-s`. See [Typed Alien-S Windows x64 Objects](alien-s.md#windows-x64-objects).
 - **Unsupported object flags.** The Windows target rejects `--hidden`, with or without `--alien-s`, and `--function-sections`.
 
 ## What Works
@@ -174,6 +174,7 @@ The lists below come from probe programs. The test compiles them for stock and A
 
 ### Needs `--acr`
 
+- **Positional ring writes.** Use `uring-open`, `uring-ring-pwrite-sync` and `uring-close` to batch writes on dirty-I/O workers. The writes preserve the sequential cursor. A nonzero sync argument flushes the file before the batch returns. Call these builtins directly in Win64 ACR code.
 - **Actors.** `spawn`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, links and supervisors work. A crashing actor produces a `down` message instead of taking the process with it.
 - **Sockets and HTTP.** The `acr_net` TCP and UDP calls work over IPv4 and IPv6 loopback, including listeners on port 0, peer addresses and datagrams. Networking uses Winsock2 directly. An `acr-http-serve` server also answers a request.
 - **AlienWeb and `sendfile`.** An AlienWeb server builds and runs, static assets included. `acr-net-sendfile` sends a file, or a range of one, over a TCP connection.
@@ -264,7 +265,7 @@ Stock is quieter, which makes it more dangerous. A stock program usually compile
 - **Name resolution stays local.** `acr-dns-resolve` handles IPv4 and IPv6 literals plus `localhost`. Any other hostname returns `nil`, because the Windows build never reads `/etc/hosts` or talks to a name server.
 - **Signal handling is missing.** `acr-signal-arm` and `acr-signal-wait` don't build under ACR, which stops with `unsupported Windows user target` and the name of the missing routine, such as `rt_acr_signal_arm`. Stock returns `nil` for both.
 - **Distributed actors don't work.** ACR rejects `node-listen` while compiling. `make-pid` compiles there, but a pid on another node is always unreachable, so `send` to it raises an error. Stock reads `ALIEN_NODE_COOKIE` from Windows now, and then fails with `Thread spawn/pool error` because it can't start the accept thread.
-- **Linux and POSIX machinery is absent.** Unix domain sockets, shared-memory rings and raw `io_uring` don't exist here. ACR rejects them while compiling, while stock returns `nil` or an unavailable handle.
+- **Linux and POSIX machinery.** Unix domain sockets and POSIX shared-memory rings are unavailable. Win64 ACR supports positional ring writes through its dirty-I/O pool. The remaining Linux `io_uring` calls are unavailable on Windows.
 - **There's no JIT and no sandbox.** A program that needs `!jit` fails with `capability not supported on target: jit` under both runtimes.
 
 Nothing in this section comes with a date. Treat it as the current state and check the probe test if you need to know whether it changed.

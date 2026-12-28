@@ -2510,7 +2510,7 @@ Tier 2 `seccomp-bpf` guarantees, see
 
 ## 10. Zero-Libc Linux Syscalls, File Descriptors, `io_uring`, `mmap-file` & IPC
 
-The descriptions below describe Linux unless they name another platform. Windows x64 implements only part of this section, and the two runtimes fail differently: `--acr` rejects an unwired call while compiling, while stock usually returns `-38` or `nil` or raises `File I/O error` at run time. Subprocesses, symlink inspection, some descriptor calls, Unix sockets, shared-memory rings and raw `io_uring` aren't available there. See the [Windows guide](windows.md#what-doesnt-work-and-what-you-see).
+The descriptions below describe Linux unless they name another platform. Windows x64 implements only part of this section, and the two runtimes fail differently: `--acr` rejects an unwired call while compiling, while stock usually returns `-38` or `nil` or raises `File I/O error` at run time. Win64 ACR implements `uring-open`, `uring-close` and `uring-ring-pwrite-sync` through the dirty-I/O pool. The remaining Linux `io_uring` calls, Unix sockets and POSIX shared-memory rings are unavailable on Windows. See the [Windows guide](windows.md#what-doesnt-work-and-what-you-see).
 
 ### OS, Filesystem & Process Syscalls
 
@@ -2776,6 +2776,9 @@ Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and c
   - **Signature:** `(uring-ring-pwrite-sync rh fd bufs offs sync)`
   - **Cap:** `!fs`
   - **Description:** Submit batch positional writes (with optional sync flag) on persistent ring handle `rh`.
+  - **Win64 ACR:** Call the three supported ring builtins directly. The runtime copies each string into
+    request storage before enqueueing, so repeated strings cost their full size per entry. Allocation
+    failure returns `-12`. An append descriptor writes at EOF regardless of the supplied offsets.
 - **`uring-batch-pread-u8`:**
   - **Signature:** `(uring-batch-pread-u8 fd lens offs)`
   - **Cap:** `!fs-ro`

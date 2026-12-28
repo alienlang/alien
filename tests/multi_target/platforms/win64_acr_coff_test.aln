@@ -880,6 +880,53 @@
                (xa-asm acc (label (car names)) (mov-ri 7 2) (lea-rip 6 text) (mov-ri 2 (len (car names))) (mov-ri 0 1) (ascii (wah-syscall))
                  (mov-ri 7 99) (mov-ri 0 231) (ascii (wah-syscall)) (label text) (ascii (car names))))))))
 
+;; Script a positional file's writes. Each row is (offset, request size, result, first byte).
+;; Handles 120 and 121 model the synchronous and overlapped handles of the same file.
+(def- wah-ring-shims (acc)
+  (xa-asm acc
+    (label "ReOpenFile") (cmp-ri 1 120) (jcc "ne" ".Lwah_ring_bad")
+    (cmp-ri 9 1073741824) (jcc "ne" ".Lwah_ring_bad")
+    (mov-rrip 10 "wah_ring_opens") (add-ri 10 1) (mov-ripr "wah_ring_opens" 10)
+    (mov-rrip 10 "wah_ring_fallback") (test-rr 10 10) (jcc "ne" ".Lwah_ring_noopen")
+    (mov-ri 0 121) (ret)
+    (label ".Lwah_ring_noopen") (mov-ri 0 -1) (ret)
+    (label "CreateEventW") (mov-ri 0 122) (ret)
+    (label ".Lwah_ring_write")
+    (mov-rrip 10 "wah_ring_pending") (test-rr 10 10) (jcc "ne" ".Lwah_ring_bad")
+    (mov-rrip 11 "wah_ring_step") (mov-rm 0 4 40) (test-rr 0 0) (jcc "e" ".Lwah_ring_bad")
+    (mov-rm 10 0 16) (cmp-rm 10 11 0) (jcc "ne" ".Lwah_ring_bad")
+    (cmp-rm 8 11 8) (jcc "ne" ".Lwah_ring_bad")
+    (movzx-rm8 0 2 0) (cmp-rm 0 11 24) (jcc "ne" ".Lwah_ring_bad")
+    (mov-rm 0 11 16) (add-ri 11 32) (mov-ripr "wah_ring_step" 11)
+    (test-rr 0 0) (jcc "l" ".Lwah_ring_write_error")
+    (cmp-ri 1 121) (jcc "e" ".Lwah_ring_async")
+    (test-rr 9 9) (jcc "e" ".Lwah_ring_bad")
+    (add-rr 10 0) (mov-ripr "wah_ring_cursor" 10) (mov-mr32 9 0 0) (mov-ri 0 1) (ret)
+    (label ".Lwah_ring_async")
+    (test-rr 9 9) (jcc "ne" ".Lwah_ring_bad")
+    (add-ri 0 1) (mov-ripr "wah_ring_pending" 0) (mov-ri 10 997) (jmp ".Lwah_ring_errno")
+    (label ".Lwah_ring_write_error") (mov-ri 10 0) (sub-rr 10 0)
+    (label ".Lwah_ring_errno") (mov-ripr "wah_gle" 10) (mov-ri 0 0) (ret)
+    (label "GetOverlappedResult")
+    (cmp-ri 1 121) (jcc "ne" ".Lwah_ring_bad") (cmp-ri 9 1) (jcc "ne" ".Lwah_ring_bad")
+    (mov-rrip 0 "wah_ring_pending") (test-rr 0 0) (jcc "e" ".Lwah_ring_bad")
+    (sub-ri 0 1) (mov-mr32 8 0 0) (mov-ri 10 0) (mov-ripr "wah_ring_pending" 10) (mov-ri 0 1) (ret)
+    (label ".Lwah_ring_pointer")
+    (cmp-ri 9 1) (jcc "ne" ".Lwah_ring_seek")
+    (mov-rrip 10 "wah_ring_cursor") (mov-mr 8 0 10) (mov-ri 0 1) (ret)
+    (label ".Lwah_ring_seek")
+    (test-rr 9 9) (jcc "ne" ".Lwah_ring_bad")
+    (mov-ripr "wah_ring_cursor" 2) (mov-ri 0 1) (ret)
+    (label "FlushFileBuffers")
+    (cmp-ri 1 120) (jcc "e" ".Lwah_ring_flush") (cmp-ri 1 121) (jcc "ne" ".Lwah_ring_bad")
+    (label ".Lwah_ring_flush")
+    (mov-rrip 10 "wah_ring_pending") (test-rr 10 10) (jcc "ne" ".Lwah_ring_bad")
+    (mov-rrip 11 "wah_ring_step") (mov-rm 10 11 8) (test-rr 10 10) (jcc "ne" ".Lwah_ring_bad")
+    (mov-rrip 10 "wah_ring_flushes") (add-ri 10 1) (mov-ripr "wah_ring_flushes" 10)
+    (mov-rrip 10 "wah_ring_flush_err") (test-rr 10 10) (jcc "ne" ".Lwah_ring_errno")
+    (mov-ri 0 1) (ret)
+    (label ".Lwah_ring_bad") (mov-ri 7 94) (jmp ".Lwah_exit")))
+
 ;; Win64 import shims. Arguments arrive in rcx, rdx, r8 and r9; rdi and rsi are nonvolatile.
 (def- wah-shims (acc)
   (xa-asm acc
@@ -923,7 +970,8 @@
     (mov-rm 0 4 0) (imul-rri 0 0 1000000000) (mov-rm 2 4 8) (add-rr 0 2) (add-ri 4 16) (pop 1) (mov-mr 1 0 0)
     (pop 6) (pop 7) (mov-ri 0 1) (ret)
     ;; wah_wf_full makes a pipe look full: success with no byte written.
-    (label "WriteFile") (mov-rrip 10 "wah_wf_full") (test-rr 10 10) (jcc "e" ".Lwah_wf_try") (mov-ri 0 0) (mov-mr32 9 0 0)
+    (label "WriteFile") (cmp-ri 1 120) (jcc "e" ".Lwah_ring_write") (cmp-ri 1 121) (jcc "e" ".Lwah_ring_write")
+    (mov-rrip 10 "wah_wf_full") (test-rr 10 10) (jcc "e" ".Lwah_wf_try") (mov-ri 0 0) (mov-mr32 9 0 0)
     (mov-ri 0 1) (ret) (label ".Lwah_wf_try")
     (mov-rrip 10 "wah_wf_cap") (test-rr 10 10) (jcc "le" ".Lwah_wf_go") (cmp-rr 8 10) (jcc "be" ".Lwah_wf_go") (mov-rr 8 10)
     (label ".Lwah_wf_go") (mov-rrip 10 "wah_wf_calls") (add-ri 10 1) (mov-ripr "wah_wf_calls" 10)
@@ -940,7 +988,7 @@
     (label "GetFileType") (mov-ri 0 1) (ret)
     (label "GetFileInformationByHandle") (mov-mi64 2 0 128) (mov-mi64 2 8 0) (mov-mi64 2 16 0) (mov-mi64 2 24 0) (mov-mi64 2 32 0)
     (mov-mi64 2 40 0) (mov-rrip 10 "wah_fsize") (mov-mr32 2 36 10) (mov-ri 0 1) (ret)
-    (label "SetFilePointerEx") (mov-ripr "wah_fpos" 2) (jmp "Sleep")
+    (label "SetFilePointerEx") (cmp-ri 1 120) (jcc "e" ".Lwah_ring_pointer") (mov-ripr "wah_fpos" 2) (jmp "Sleep")
     (label ".Lwah_rd") (mov-rrip 10 "wah_fsize") (mov-rrip 11 "wah_fpos") (sub-rr 10 11) (cmp-rr 8 10) (jcc "be" ".Lwah_rd1")
     (mov-rr 8 10) (label ".Lwah_rd1") (add-rr 11 8) (mov-ripr "wah_fpos" 11) (mov-mr32 9 0 8) (jmp "Sleep")
     ;; Every wait wakes at once and spuriously, so that only a deadline can end one, or a kill: the first wait marks the
@@ -1019,7 +1067,7 @@
 ;; Encode the instrumented image with the production COFF writer.
 (def- wah-object (units data td)
   (let* ((imports (xa-acr-coff-imports)) (code0 (xa-obj-flatten-irs-rev (xa-acr-coff-unit-irs units nil) nil))
-         (sh (wah-shims nil)) (defs (xa-obj-x64-collect-defs (reverse sh) (map)))
+         (sh (wah-shims (wah-ring-shims nil))) (defs (xa-obj-x64-collect-defs (reverse sh) (map)))
          (code (wah-cet (xa-append-fast (xa-norm-insts code0) (xa-norm-insts (reverse (wah-stubs (map-keys imports) defs sh)))) 0 nil))
          (sp (xa-rt-bss-split
                (xa-append-fast data '((0 "wah_sp") (46 0) (0 "wah_t0") (46 0) (0 "wah_t1") (46 0)
@@ -1034,7 +1082,11 @@
                                       (0 "wah_thr") (46 0) (0 "wah_thrs") (46 0) (0 "wah_fopen") (46 0) (0 "wah_fsize") (46 0)
                                       (0 "wah_fpos") (46 0) (0 "wah_vclk") (46 0) (0 "wah_vover") (46 0) (0 "wah_vlate") (46 0)
                                       (0 "wah_vslot") (46 0) (0 "wah_vthr") (46 0)
-                                      (0 "wah_view") (46 0) (0 "wah_unmaps") (46 0))) 0 49)))
+                                      (0 "wah_view") (46 0) (0 "wah_unmaps") (46 0)
+                                      (0 "wah_ring_opens") (46 0) (0 "wah_ring_fallback") (46 0)
+                                      (0 "wah_ring_step") (46 0) (0 "wah_ring_cursor") (46 0)
+                                      (0 "wah_ring_pending") (46 0) (0 "wah_ring_flushes") (46 0)
+                                      (0 "wah_ring_flush_err") (46 0))) 0 49)))
     (xa-obj-coff-emit (xa-obj-mark-ro-ok
       (xa-emit-x64-obj-bundle-opts code (car sp) (cadr sp) '("wah_start") nil
         (list (cons 'lib-p nil) (cons 'lib-pfx "") (cons 'rt-bss-labels (cddr sp)) (cons 'tc-r15 t) (cons 'win64 t) (cons 'target td)))))))
@@ -2265,6 +2317,7 @@
   (wah-shadow)
   (wah-dio-std-serial)
   (wah-dio-maps)
+  (wah-dio-ring)
   (wah-backtrace)
   (wah-msg-pages)
   (wah-dio-subproc-coff)
@@ -2344,6 +2397,211 @@
 ;; A manifest with that substitution.
 (def- wac-man-sub (man nm from to) (wac-set man 1 (wac-form-sub (nth 1 man) nm from to nil) nil))
 
+;; Inspect the emitted request constructors and the wrappers that forward an op to them.
+(def- wac-dio-op-index (target)
+  (cond
+    ((equal target "rt_acr_win_dio_new") 2)
+    ((equal target "rt_acr_win_dio_mutate") 4)
+    ((or (equal target "rt_acr_win_dio_job") (equal target "rt_acr_win_dio_query")
+         (equal target "rt_acr_win_dio_control")) 3)
+    (t nil)))
+
+;; Explicit aliases share the same worker operation even when their caller-side ABIs differ.
+(def- wac-dio-meaning (name)
+  (cond
+    ((equal name "rt_acr_io_sys_readdir_result") "rt_acr_io_sys_readdir")
+    ((equal name "rt_acr_io_sys_rename_noreplace") "rt_acr_io_sys_rename")
+    ((equal name "rt_acr_io_fd_fdatasync") "rt_acr_io_fd_fsync")
+    ((equal name "rt_acr_win_dio_offer") "rt_acr_io_fd_close")
+    ((member name '("rt_acr_win_dio_put" "rt_acr_win_dio_line" "rt_acr_win_dio_print"))
+     "rt_acr_io_sys_fd_write_bytes")
+    (t name)))
+
+;; Register each literal producer, allowing only the established forwarding wrappers.
+(def- wac-dio-record-op (op name owners)
+  (if (and (eq op 'op)
+           (member name '("rt_acr_win_dio_job" "rt_acr_win_dio_query" "rt_acr_win_dio_mutate" "rt_acr_win_dio_control")))
+    owners
+    (progn
+      (wac-check (and (numberp op) (not (f64p op))) (cat "nonliteral dirty-I/O op in " name))
+      (let* ((meaning (wac-dio-meaning name)) (prev (get owners op)))
+        (wac-check (or (null prev) (equal prev meaning))
+          (cat "duplicate dirty-I/O op " (str op) " in " name " and " (or prev "")))
+        (put owners op meaning)))))
+
+;; Walk real AIR-L forms so two owners cannot hide a duplicate in different producer routines.
+(def- wac-dio-op-owners (work name owners)
+  (if (null work) owners
+    (let ((form (car work)) (rest (cdr work)))
+      (if (not (pairp form)) (wac-dio-op-owners rest name owners)
+        (let ((i (and (member (str (car form)) '("call" "call-void" "tailcall")) (wac-dio-op-index (cadr form)))))
+          (wac-dio-op-owners (cons (car form) (cons (cdr form) rest)) name
+            (if i (wac-dio-record-op (nth i form) name owners) owners)))))))
+
+;; Scan the entire Windows manifest, including producers outside the dirty-I/O modules.
+(def- wac-dio-manifest-ops (fs owners)
+  (if (null fs) owners
+    (let ((f (car fs)))
+      (wac-dio-manifest-ops (cdr fs)
+        (if (eq (car f) 'routine) (wac-dio-op-owners (list f) (cadr f) owners) owners)))))
+
+;; Replace the ring's request constructor and require each occupied op to be rejected.
+(def- wac-dio-replay-collisions (man ring reserved ops) !try
+  (if (null ops) t
+    (let ((op (car ops)))
+      (wac-fails (cat "Windows ACR COFF: duplicate dirty-I/O op " (str op))
+        (xa-try (lambda ()
+          (wac-dio-manifest-ops
+            (nth 1 (wac-man-sub man ring '(call "rt_acr_win_dio_new" 37)
+                     (list 'call "rt_acr_win_dio_new" op)))
+            reserved))))
+      (wac-dio-replay-collisions man ring reserved (cdr ops)))))
+
+;; Pin the shipped assignments and replay ring-write collisions against the full manifest.
+(def- wac-dio-unique-ops () !try
+  (let* ((man (xa-acr-win-full-manifest))
+         (reserved (put (map) 36 "rt_acr_io_fd_fallocate_keep_size"))
+         (owners (wac-dio-manifest-ops (nth 1 man) reserved))
+         (ring "rt_acr_io_uring_ring_pwrite_sync"))
+    (wac-check (equal (get owners 31) "rt_acr_win_net_xfer_new") "dirty-I/O op 31 must be sendfile")
+    (wac-check (equal (get owners 32) "rt_acr_io_fd_pwrite") "dirty-I/O op 32 must be positional write")
+    (wac-check (equal (get owners 33) "rt_acr_io_fd_mmap_ro") "dirty-I/O op 33 must be read-only mmap")
+    (wac-check (equal (get owners 34) "rt_acr_io_fd_size") "dirty-I/O op 34 must be file size")
+    (wac-check (equal (get owners 35) "rt_acr_io_fd_pread") "dirty-I/O op 35 must be positional read")
+    (wac-check (equal (get owners 37) ring) "dirty-I/O op 37 must be positional ring write")
+    (wac-dio-replay-collisions man ring reserved '(31 32 33 34 35 36))))
+
+;; Make an op 37 request and call the production worker dispatch with a synthetic file slot.
+(def- wah-ring-probe ()
+  '((routine "wah_ring_case" ((script i64) (access i64) (fallback i64) (sync i64)
+                              (flush_err i64) (want i64) (remaining i64)) -> (i64)
+      (attrs noguard)
+      (let* ((p ptr (alloca 224)) (slot ptr (alloca 64))
+             (owner ptr (alloca 224)) (batch ptr (alloca 48))
+             (r i64 (ptr->i64 p)))
+        (store i64 p 16 37)
+        (store i64 p 32 (ptr->i64 batch)) (store i64 p 40 2)
+        (store i64 p 80 sync) (store i64 p 104 1) (store i64 p 136 (ptr->i64 slot))
+        (store i64 slot 8 120) (store i64 slot 16 (ptr->i64 owner))
+        (store i64 owner 80 0) (store i64 owner 176 access)
+        (store i64 batch 0 4294967313) (store i64 batch 8 5)
+        (store i64 batch 16 9) (store i64 batch 24 4)
+        (memcpy (i64->ptr (+ (ptr->i64 batch) 32)) (i64->ptr (sym-addr "wah_ring_payload")) 9)
+        (store i64 (i64->ptr (sym-addr "wah_ring_step")) 0 script)
+        (store i64 (i64->ptr (sym-addr "wah_ring_fallback")) 0 fallback)
+        (store i64 (i64->ptr (sym-addr "wah_ring_cursor")) 0 77)
+        (store i64 (i64->ptr (sym-addr "wah_ring_opens")) 0 0)
+        (store i64 (i64->ptr (sym-addr "wah_ring_pending")) 0 0)
+        (store i64 (i64->ptr (sym-addr "wah_ring_flushes")) 0 0)
+        (store i64 (i64->ptr (sym-addr "wah_ring_flush_err")) 0 flush_err)
+        (let* ((rc i64 (call "rt_acr_win_dio_fd" r 37))
+               (step i64 (load i64 (i64->ptr (sym-addr "wah_ring_step")) 0)))
+          (ret (if (and (== rc want) (== (load i64 (i64->ptr step) 8) remaining)
+                        (or (!= rc 0) (== (load i64 (i64->ptr r) 64) 9))
+                        (== (load i64 (i64->ptr (sym-addr "wah_ring_cursor")) 0) 77)
+                        (== (load i64 (i64->ptr (sym-addr "wah_ring_opens")) 0) 1)
+                        (== (load i64 (i64->ptr (sym-addr "wah_ring_pending")) 0) 0)
+                        (== (load i64 (i64->ptr (sym-addr "wah_ring_flushes")) 0)
+                            (if (and (!= sync 0) (== remaining 0)) 1 0)))
+                 1 0)))))
+    ;; A closer with unread mail still enters the timer heap.
+    (routine "wah_ring_timer" () -> (i64) (attrs noguard)
+      (let* ((w i64 (ptr->i64 (alloca 256))) (act i64 (ptr->i64 (alloca 256)))
+             (heap i64 (ptr->i64 (alloca 32))) (dl i64 (+ (call "rt_acr_now_ns") 1000000000)))
+        (memset (i64->ptr w) (trunc i8 0) 256)
+        (memset (i64->ptr act) (trunc i8 0) 256)
+        (store i64 (i64->ptr w) 24 heap)
+        (store i64 (i64->ptr w) 88 act)
+        (store i64 (i64->ptr heap) 0 0)
+        (store i64 (i64->ptr heap) 8 1)
+        (store i64 (i64->ptr act) 16 1)
+        (store i64 (i64->ptr act) 168 1)
+        (call-void "rt_acr_win_commit_park" w act 7 dl)
+        (ret (if (and (== (load i64 (i64->ptr act) 16) 5)
+                      (== (load i64 (i64->ptr act) 168) 1)
+                      (== (load i64 (i64->ptr heap) 16) dl)
+                      (== (load i64 (i64->ptr heap) 24) act)) 1 0))))
+    (routine "rt_acr_make_ref" () -> (val) (attrs noguard)
+      (let ((write i64 3221225472) (append-access i64 1048580)
+            (normal i64 (sym-addr "wah_ring_normal")) (append-steps i64 (sym-addr "wah_ring_append"))
+            (denied i64 (sym-addr "wah_ring_denied")) (zero i64 (sym-addr "wah_ring_zero")))
+        (if (== (call "wah_ring_case" normal write 0 1 0 0 0) 0) (ret (fix-word 8)))
+        (if (== (call "wah_ring_case" normal write 0 1 112 -28 0) 0) (ret (fix-word 16)))
+        (if (== (call "wah_ring_case" normal write 1 1 0 0 0) 0) (ret (fix-word 24)))
+        (if (== (call "wah_ring_case" append-steps append-access 0 0 0 0 0) 0) (ret (fix-word 32)))
+        (if (== (call "wah_ring_case" denied write 0 1 0 -9 4) 0) (ret (fix-word 40)))
+        (if (== (call "wah_ring_case" denied write 1 1 0 -9 4) 0) (ret (fix-word 48)))
+        (if (== (call "wah_ring_case" zero write 0 1 0 -5 4) 0) (ret (fix-word 56)))
+        (if (== (call "wah_ring_timer") 0) (ret (fix-word 64)))
+        (ret (fix-word 0))))))
+
+;; Encode each expected Win32 call as four little-endian words.
+(def- wah-ring-script-words (words acc)
+  (if (null words) acc
+    (wah-ring-script-words (cdr words) (cat acc (bytes-u64 (car words))))))
+
+;; Collect the script blocks and their manifest labels.
+(def- wah-ring-script-data (rows data labels)
+  (if (null rows) (list (reverse data) labels)
+    (let* ((row (car rows)) (name (car row)) (bytes (wah-ring-script-words (cdr row) "")))
+      (wah-ring-script-data (cdr rows) (xa-asm data (align8) (label name) (ascii bytes)) (cons name labels)))))
+
+;; Run the compiled runtime against the scripted Win32 imports.
+(def- wah-ring-run (man o2) (!jit !io !fs !exec !try)
+  (let* ((probe (wah-ring-probe))
+         (m1 (wac-set man 1 (xa-append-fast (wah-drop-rt (nth 1 man) "rt_acr_make_ref" nil) probe) nil))
+         (m2 (wac-set m1 2 (xa-append-fast (nth 2 m1) (xa-acr-parse-sigs "wah_ring_case:iiiiiii:i wah_ring_timer::i")) nil))
+         (scripts '(("wah_ring_normal" 4294967313 5 2 97 4294967315 3 3 99 9 4 4 102 0 0 0 0)
+                    ("wah_ring_append" -1 5 5 97 -1 4 4 102 0 0 0 0)
+                    ("wah_ring_denied" 4294967313 5 2 97 4294967315 3 -5 99 9 4 4 102 0 0 0 0)
+                    ("wah_ring_zero" 4294967313 5 0 97 9 4 4 102 0 0 0 0)))
+         (blocks (wah-ring-script-data scripts (xa-asm nil (label "wah_ring_payload") (ascii "abcdefghi"))
+                   '("wah_ring_payload")))
+         (m3 (wac-set m2 6 (xa-append-fast (nth 6 m2) (car blocks)) nil))
+         (m4 (wac-set m3 7 (xa-append-fast (nth 7 m3) (cadr blocks)) nil)))
+    (wah-run '((def __acr_rt_make_ref () !actors 0) (def main () !actors (__acr_rt_make_ref))) m4 o2)))
+
+;; Replay one change at a time and require the corresponding behavioral failure.
+(def- wah-ring-negative (man cases) (!jit !io !fs !exec !try)
+  (if (null cases) t
+    (let* ((c (car cases)) (name (car c))
+           (got (wah-ring-run (wac-man-sub man (nth 1 c) (nth 2 c) (nth 3 c)) nil)))
+      (wac-check (equal got (list (nth 4 c) "" ""))
+        (cat "ring negative control " name ": " (format-sexp got)))
+      (print (cat "[PASS] ring negative control caught " name))
+      (wah-ring-negative man (cdr cases)))))
+
+;; The three ring builtins have direct Win64 ACR call targets and no closure descriptors.
+(def- wac-ring-calls (man o2) (!jit !io !try)
+  (let* ((p '((def main () !fs
+                (let* ((ring (uring-open 8))
+                       (n (uring-ring-pwrite-sync ring 3 (vec "word") (vec 0) 1)))
+                  (uring-close ring)
+                  n))))
+         (obj (wac-read (wac-build p man o2))) (symbols (at obj 1)))
+    (wac-check (not (or (has symbols "rt_acr_clo_io_uring_open") (has symbols "rt_acr_clo_io_uring_close")
+                        (has symbols "rt_acr_clo_io_uring_ring_pwrite_sync")))
+      "removed ring closure descriptors still emitted")
+    (wac-edge obj "xfn_1" "rt_acr_io_uring_open" 232 nil)
+    (wac-edge obj "xfn_1" "rt_acr_io_uring_ring_pwrite_sync" 232 nil)
+    (wac-edge obj "xfn_1" "rt_acr_io_uring_close" 232 nil)))
+
+;; Check cache reuse, pending and short writes, full offsets, fallback, append and flush errors.
+(def- wah-dio-ring () (!jit !io !fs !exec !try)
+  (let* ((man (xa-acr-win-full-manifest)) (got (list (wah-ring-run man nil) (wah-ring-run man t))))
+    (wac-ring-calls man nil)
+    (wac-ring-calls man t)
+    (wac-check (equal got '((0 "" "") (0 "" ""))) (cat "positional ring probe failed: " (format-sexp got)))
+    (print "[PASS] ring probe: short write, pending completion, high offset, ordered flush, flush error, fallback, append, close with unread mail")
+    (wah-ring-negative man
+      '(("missing flush" "rt_acr_win_dio_ring_write" (call "rt_win_flush" h) 0 1)
+        ("truncated offset" "rt_acr_win_dio_overlapped"
+          (store i64 ov 16 off) (store i64 ov 16 (and off 4294967295)) 94)
+        ("missing cursor restore" "rt_acr_win_dio_pos_transfer"
+          (call-ext-raw "SetFilePointerEx" 0 h (load i64 (i64->ptr pos) 0) 0 0) 1 3)
+        ("accepted short write" "rt_acr_win_dio_pos_transfer"
+          (set! done (+ done got)) (set! done (+ done cnt)) 94)))))
+
 ;; A transfer owns a request, a 256 KiB buffer, a file handle and, during an operation, the actor's wait slot. An escape
 ;; is an ordinary return on this route, so one that starts anywhere below would drop them all. Its only stack check is the
 ;; guard of rt_acr_tcp_sendfile, before the first of them exists. Nothing on the actor's side may touch a file or a file slot.
@@ -2414,6 +2672,7 @@
 ;; unwinding still require Windows.
 (def xa-win64-acr-coff-test () (!jit !io !fs !exec !try)
   (let ((man (xa-win64-acr-test-manifest nil)) (forms '((def main () 0))) (bad "acr-coff: unsupported Windows user target: "))
+    (wac-dio-unique-ops)
     (xa-win64-acr-cfg-cases)
     (wac-object man nil)
     (wac-object man t)
