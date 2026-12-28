@@ -1,0 +1,486 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/rt_aln/submods_media_serve_test.aln -- the media and serve dispatch,
+;;; exercised against a mock engine and a real slot table until core, ffi and wire land.
+;;;
+;;; The rows below spell out one valid call of each of the 134 verbs and the engine entry it
+;;; must reach, written from the C headers and not from the module's own table. The mock
+;;; echoes what it received, so a dropped or reordered argument and a wrong binding all
+;;; show. Arguments of one type differ in value wherever the C prototype allows it, and
+;;; submods_roles names the parameter behind each one. submods_rows then bends every row in the ways that must be refused. The rest pins
+;;; calls the C engines accept at the edge of a range, those just past it, and the
+;;; contract errors.
+;;;
+;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods_media_serve_test.aln
+
+(import submods_args :as a)
+(import submods_contract_shim :as k)
+(import submods_media_serve :as m)
+(import submods_roles :as roles)
+(import submods_rows :as r)
+(import str :as s)
+
+;; Reply of the mock engine: the entry and every argument.
+(def- echo ((binding str) (args (list str))) -> (pair sym any) (cons 'ok (cat binding ": " (string-join args " "))))
+
+;; Mock engine: any Alien function with this shape can stand in for the four real ones. Projection 1 of layer 5 is
+;; 384 wide and has 256 rows.
+(def- mock-engine ((c a/SubmodCall)) -> any
+  (if (equal (a/submodcall-binding c) "awq-proj-dims")
+    (if (equal (a/submodcall-tokens c) '("3" "5" "1")) "384 256" (error "FAILED: widths of another projection"))
+    (echo (a/submodcall-binding c) (a/submodcall-tokens c))))
+
+;; Session on a backend.
+(def- session ((backend str)) -> k/RtState !ffi (k/session-new backend "gpu" nil nil nil nil))
+
+;; Tensors of the rows: name, dtype code, elements, on CUDA. Counts are what the calls need, no more.
+(def- tensors () -> (list any)
+  '((clip 2 154 nil) (t5 2 512 nil) (z0 0 64 nil) (cls 2 4 nil) (xt 0 32 nil) (prev 0 32 nil) (out32 0 48 nil) (rgb8 9 48 nil)
+    (file 9 1024 nil) (sig 0 5 nil) (ts 0 4 nil) (ord 2 4 nil) (al 0 4 nil) (sg 0 4 nil) (ia 0 4 nil) (soa 0 4 nil) (da 0 4 nil)
+    (db 0 4 nil) (dr 0 4 nil) (dx 0 4 nil) (di 0 4 nil) (c0 0 4 nil) (c1 0 4 nil) (c2 0 4 nil)
+    (rgb 9 2352 nil) (rgbs 9 28782 nil) (vis 8 4096 t) (over 8 64 t) (ids 2 12 nil) (first 2 2 t) (logits 0 64 t) (status 3 2 nil) (toks 2 6 nil)
+    (lens 3 2 nil) (row 0 128 nil) (ref 0 512 nil) (x 0 768 nil) (y 0 512 nil) (lg 8 24 nil) (temp 0 3 nil) (topp 0 3 nil)
+    (topk 2 3 nil) (seed 5 3 nil) (apos 2 3 nil) (tok 2 3 nil)))
+
+;; AdModelConfig, AdRunConfig of four steps at 1024 by 1008 pixels, its schedule tables and a slab plan of two regions. The
+;; model is FLUX.1 with some fields moved, so that no two are equal.
+(def- model () -> (list any)
+  '(0 15 1 19 38 24 128 3072 64 65 10 129 4096 768 16 56 57 9 1001 17 130 256 512 513 26 32 5 49408 769 12 13 77 49407 32128 4097
+    10240 25 66 33 27 257 4098 1000 ("1e-6" . "9.999999974752427e-7") ("0.3611" . "0.3610999882221222")
+    ("0.1159" . "0.11590000241994858") "3.0" "0.5" "1.15" 23802816000))
+(def- run () -> (list any) '(1024 1008 8 500 4 0 1 0 1 0 "1.0" "3.5"))
+(def- sched () -> (list any) '(4 0 sig ts ord al sg ia soa da db dr dx di c0 c1 c2 "4.5"))
+(def- plan () -> (list any) '(2 8192 20 7 640 2176 21 6 2816 5376))
+
+;; VlmModelConfig of a Qwen2.5-VL near the 7B one, in FP8.
+(def- qwen () -> (list any)
+  '(0 1 32 1280 16 80 3420 3424 14 2 2 112 27 3584 18944 28 4 128 152064 0 2047 16 32768 512 16380 4095 8192 8 4000 64 4096 2048
+    67108864 25165824 20971520 3136 12845056))
+
+;; VlmModelConfig of SigLIP SO400M for 12 images. It has no use for the language fields, which take any value.
+(def- siglip () -> (list any)
+  '(1 0 27 1152 16 72 4304 4304 14 3 4 384 5 6 7 8 9 10 11 22 0 13 15 17 8748 18 19 12 20 2 4096 21 67108864 25165824 20971520
+    147456 147457))
+
+;; An AeModelConfig and AeRuntimeOpts.
+(def- embed-cfg () -> (list any)
+  '(4 3 0 1 0 1 0 1 28 1024 16 8 128 3072 151669 8192 151643 151644 7 ("1e-6" . "9.999999974752427e-7") "1000000" 27 1152 4304 17 72
+    80 14 5 6 48 151655 151652 151653 9 18 24 2 25 20 21 1025 32 "0.5" "0.25" "0.75" "0.125" "0.375" "0.625"))
+(def- embed-opts () -> (list any) '(11 10 16384 256 33 41472 10368 31850496))
+
+;; A VlmVisMediaEntry of numbers from n on.
+(def- entry ((n i64)) -> (list any) (list 1 n (fx+ n 1) (fx+ n 2) (cat (str n) ".5") (fx+ n 3) (fx+ n 4)))
+
+;; Diffusion: verb, arguments and engine entry. A third element that starts with "=" is the payload of a verb the module
+;; answers itself.
+(def- diffusion-rows () -> (list any)
+  `(("DIFFUSION_CREATE" ("models/flux" 0 0 1 25769803776) "ad_ffi_create")
+    ("DIFFUSION_DESTROY" (3) "ad_ffi_destroy")
+    ("DIFFUSION_GET_MODEL_CONFIG" (3) "ad_ffi_get_model_config")
+    ("DIFFUSION_PREPARE_RUN" (3 ,@(run) ,@(sched) ,@(plan)) "ad_ffi_prepare_run")
+    ("DIFFUSION_ENCODE_TEXT" (3 2 clip 77 t5 256) "ad_ffi_encode_text")
+    ("DIFFUSION_LOAD_COND_SAFETENSORS" (3 "cond.safetensors" 5) "ad_ffi_load_cond_safetensors")
+    ("DIFFUSION_SET_LATENTS_HOST" (3 z0) "ad_ffi_set_latents_host")
+    ("DIFFUSION_SET_CLASS_IDS" (3 cls) "ad_ffi_set_class_ids")
+    ("DIFFUSION_SET_STEP_STATE" (3 7 xt prev) "ad_ffi_set_step_state")
+    ("DIFFUSION_RUN_E2E" (3) "ad_ffi_run_e2e")
+    ("DIFFUSION_RUN_STEP" (3 7 1) "ad_ffi_run_step")
+    ("DIFFUSION_RUN_VAE" (3) "ad_ffi_run_vae")
+    ("DIFFUSION_COPY_TENSOR_OUT" (3 6 out32) "ad_ffi_copy_tensor_out")
+    ("DIFFUSION_GET_STAT_I64" (3 4) "ad_ffi_get_stat_i64")
+    ("DIFFUSION_GET_STAT_F64" (3 107) "ad_ffi_get_stat_f64")
+    ("DIFFUSION_LAST_ERROR" (3) "ad_ffi_last_error")
+    ("DIFFUSION_READ_MODEL_FILE" ("models/flux" "tokenizer" "vocab.json" 67108864 file) "ad_ffi_read_model_file")
+    ("DIFFUSION_VALIDATE_SLAB_PLAN" (,@(model) ,@(run) ,@(plan) 25769803776) "ad_validate_slab_plan")
+    ("DIFFUSION_VALIDATE_SCHEDULE" (,@(model) ,@(run) ,@(sched)) "ad_validate_schedule")
+    ("DIFFUSION_ALLOC_GUARD_RESET_AND_ARM" nil "ad_host_alloc_guard_reset_and_arm")
+    ("DIFFUSION_ALLOC_GUARD_DISARM" nil "ad_host_alloc_guard_disarm")
+    ("DIFFUSION_ALLOC_GUARD_HITS" (6) "ad_host_alloc_guard_hits")
+    ("DIFFUSION_CUPTI_SUBSCRIBE" nil "ad_cg_subscribe")
+    ("DIFFUSION_CUPTI_UNSUBSCRIBE" nil "ad_cg_unsubscribe")
+    ("DIFFUSION_CUPTI_ARM" nil "ad_cg_arm")
+    ("DIFFUSION_CUPTI_DISARM" nil "ad_cg_disarm")
+    ("DIFFUSION_CUPTI_HITS" (9) "ad_cg_hits")
+    ("DIFFUSION_CUPTI_HOST_INIT" nil "ad_cg_host_init")
+    ("DIFFUSION_CUPTI_HOST_ARM" nil "ad_cg_host_arm")
+    ("DIFFUSION_CUPTI_HOST_DISARM" nil "ad_cg_host_disarm")
+    ("DIFFUSION_CUPTI_HOST_HITS" (6) "ad_cg_host_hits")
+    ("DIFFUSION_ALLOC_FAMILY" ("cuMemAllocAsync") "=18")))
+
+;; VLM. The prefill has two rows of 7 and 5 tokens, an override of three videos and four expected entries.
+(def- vlm-rows () -> (list any)
+  `(("VLM_SMART_RESIZE" (1000 700 3136 12845056) "=1008 700")
+    ("VLM_QUERY_DEVICE_CAPS" (1) "vlm_query_device_caps")
+    ("VLM_ENGINE_CREATE" (5 ,@(qwen) ,@(r/numbers 5001 18)) "vlm_engine_create")
+    ("VLM_ENGINE_DESTROY" (3) "vlm_engine_destroy")
+    ("VLM_ENGINE_LOAD_SAFETENSORS"
+      (9 4 1 3 151643 151655 151656 151645 151646 151647 "a.safetensors" "b.safetensors" "c.safetensors" "d.safetensors"
+       "lm_head.weight" 2 0 128 4096 5 32 64 33 65 34)
+      "vlm_engine_load_safetensors")
+    ("VLM_ENGINE_LOAD_MODEL_DIR" (3 "models/qwen") "vlm_engine_load_model_dir")
+    ("VLM_SEQ_ALLOC" (3 2048 18446744073709551615) "vlm_seq_alloc")
+    ("VLM_SEQ_FREE" (3 11 12 63) "vlm_seq_free")
+    ("VLM_REQUIRED_ENCODE_BYTES" (3 2 1 28 30 56 84 5 "0.25" 1 29 31 57 85 6 "0.5") "vlm_engine_required_encode_bytes")
+    ("VLM_ENCODE_IMAGES" (3 2 4 1 28 30 56 84 5 "0.25" 1 29 31 57 85 6 "0.5" rgbs vis) "vlm_engine_encode_images")
+    ("VLM_PREFILL"
+      (9 2 1 0 40 ("0.7" . "0.699999988079071") ("0.9" . "0.8999999761581421") 41 over 42 43 3 64
+       ,@(entry 100) ,@(entry 110) ,@(entry 120) 200 201 10 7 202 4 1 ,@(entry 130) ,@(entry 140) ,@(entry 150) ,@(entry 160)
+       203 204 11 5 205 6 0 ids first logits status)
+      "vlm_engine_prefill")
+    ("VLM_DECODE" (9 2 3 1 40 "0.0" "1.0" 200 201 10 203 204 11 toks lens status) "vlm_engine_decode")
+    ("VLM_ARENA_ADD" (40 2) "=42")
+    ("VLM_ARENA_MUL" (6 7) "=42")
+    ("VLM_ARENA_ALIGN256" (257) "=512")
+    ("VLM_ARENA_VALIDATE_CONFIG" ,(qwen) "=1")
+    ("VLM_ARENA_SIGLIP_LAYOUT" ,(siglip) "vlm_as_compute_siglip_work_layout")
+    ("VLM_ARENA_PLAN" ,(qwen) "vlm_as_compute_arena_plan")
+    ("VLM_ARENA_PLAN_EQ" ,(r/numbers 5001 36) "vlm_as_arena_plan_eq")
+    ("VLM_ARENA_PRESET_QWEN25" (0)
+      ,(cat "=0 0 32 1280 16 80 3420 3424 14 2 2 112 28 3584 18944 28 4 128 152064 0 2048 16 32768 512 16384 4096 8192 8 4096 64 4096"
+            " 2048 67108864 25165824 20971520 3136 12845056"))
+    ("VLM_ARENA_PRESET_SIGLIP" nil
+      ,(cat "=1 0 27 1152 16 72 4304 4304 14 1 1 384 0 0 0 0 0 0 0 0 0 0 0 27 11664 16 0 16 0 16 4096 0 67108864 25165824"
+            " 20971520 147456 147456"))))
+
+;; Embed.
+(def- embed-rows () -> (list any)
+  `(("EMBED_CONFIG_QWEN3_0_6B" nil
+      ,(cat "=1 0 0 1 1 0 1 1 28 1024 16 8 128 3072 151669 8192 151643 151643 0 1e-6 1000000 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+            " 0 0 0 0 1024 32 0 0 0 0 0 0"))
+    ("EMBED_CONFIG_QWEN3_4B" nil
+      ,(cat "=1 0 0 1 1 0 0 1 36 2560 32 8 128 9728 151669 8192 151643 151643 0 1e-6 1000000 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+            " 0 0 0 0 2560 32 0 0 0 0 0 0"))
+    ("EMBED_CONFIG_ROBERTA_LARGE" nil
+      ,(cat "=2 1 0 0 0 1 0 1 24 1024 16 16 64 4096 50265 512 1 2 514 1e-5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1024 1024"
+            " 0 0 0 0 0 0"))
+    ("EMBED_CONFIG_SIGLIP2_SO400M_384" nil
+      ,(cat "=3 3 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 1e-6 0 27 1152 4304 16 72 80 14 1 1 27 0 0 0 0 0 0 0 0 0 0 1152 1152"
+            " 0.5 0.5 0.5 0.5 0.5 0.5"))
+    ("EMBED_CONFIG_QWEN3_VL_8B" nil
+      ,(cat "=4 0 0 1 1 0 0 1 36 4096 32 8 128 12288 151936 8704 151643 151645 0 1e-6 5000000 27 1152 4304 16 72 80 16 2 2 48"
+            " 151655 151652 151653 8 16 24 3 24 20 20 4096 64 0.5 0.5 0.5 0.5 0.5 0.5"))
+    ("EMBED_RUNTIME_OPTS_DEFAULT" nil "=0 0 16384 256 32 41472 10368 31850496")
+    ("EMBED_ENGINE_CREATE" (,@(embed-cfg) ,@(embed-opts)) "ae_engine_create")
+    ("EMBED_LOAD_SAFETENSORS" (3 "models/embed") "ae_engine_load_safetensors")
+    ("EMBED_LOAD_SYNTHETIC" (3 18446744073709551615) "ae_engine_load_synthetic_test_only")
+    ("EMBED_WARMUP_GRAPHS" (3) "ae_engine_warmup_graphs")
+    ("EMBED_ACQUIRE_SLOT" (3) "ae_engine_acquire_slot")
+    ("EMBED_ABORT_SLOT" (3 2 99) "ae_engine_abort_slot")
+    ("EMBED_SUBMIT_SLOT" (3 2 99 8 512 4 5 4096) "ae_engine_submit_slot")
+    ("EMBED_QUERY_SLOT" (3 2 99) "ae_engine_query_slot")
+    ("EMBED_WAIT_SLOT" (3 2 99) "ae_engine_wait_slot")
+    ("EMBED_RELEASE_SLOT" (3 2 99) "ae_engine_release_slot")
+    ("EMBED_GET_HBM_STATS" (3) "ae_engine_get_hbm_stats")
+    ("EMBED_ENGINE_DESTROY" (3) "ae_engine_destroy")
+    ("EMBED_PICK_LM_BUCKET" (100) "=128")
+    ("EMBED_FFI_CREATE_PRESET" (4 1 16384 256 32 0) "ae_ffi_create_preset")
+    ("EMBED_FFI_LOAD_SAFETENSORS" (3 "models/embed") "ae_ffi_load_safetensors")
+    ("EMBED_FFI_LOAD_SYNTHETIC" (3 42) "ae_ffi_load_synthetic")
+    ("EMBED_FFI_WARMUP" (3) "ae_ffi_warmup")
+    ("EMBED_FFI_ACQUIRE_SLOT" (3) "ae_ffi_acquire_slot")
+    ("EMBED_FFI_ABORT_SLOT" (3 2 99) "ae_ffi_abort_slot")
+    ("EMBED_FFI_SUBMIT_SLOT" (3 2 99 8 512 4 5 4096) "ae_ffi_submit_slot")
+    ("EMBED_FFI_QUERY_SLOT" (3 2 99) "ae_ffi_query_slot")
+    ("EMBED_FFI_WAIT_SLOT" (3 2 99) "ae_ffi_wait_slot")
+    ("EMBED_FFI_WAIT_SLOT_STATS" (3 2 99) "ae_ffi_wait_slot_stats")
+    ("EMBED_FFI_RELEASE_SLOT" (3 2 99) "ae_ffi_release_slot")
+    ("EMBED_FFI_GET_HBM_STATS" (3) "ae_ffi_get_hbm_stats")
+    ("EMBED_FFI_DESTROY" (3) "ae_ffi_destroy")))
+
+;; Serve.
+(def- serve-rows () -> (list any)
+  '(("SERVE_ENGINE_CREATE" ("models/llama" ("0.90" . "0.8999999761581421") 0 2) "as_engine_create")
+    ("SERVE_ENGINE_DESTROY" (3) "as_engine_destroy")
+    ("SERVE_GET_DESC_BUF" (3 1) "as_engine_get_desc_buf")
+    ("SERVE_GET_RESULT_BUF" (3 1) "as_engine_get_result_buf")
+    ("SERVE_LAUNCH_STEP" (3 1) "as_engine_launch_step")
+    ("SERVE_WAIT_STEP" (3 1) "as_engine_wait_step")
+    ("SERVE_POLL_STEP" (3 1) "as_engine_poll_step")
+    ("SERVE_COPY_LOGITS_FP32" (3 255 row 128) "as_engine_copy_logits_fp32")
+    ("SERVE_VERIFY_AWQ_DEQUANT" (3 5 ref 4 128) "as_engine_verify_awq_dequant")
+    ("SERVE_VERIFY_FUSED_EPILOGUES" nil "as_engine_verify_fused_epilogues")
+    ("SERVE_GPU_MEM_USED" (3) "as_engine_gpu_mem_used")
+    ("SERVE_ENGINE_CREATE_EX" ("models/llama" "1.0" 4096 0 2 3 -1 2 5 63 102400 5000) "as_engine_create_ex")
+    ("SERVE_GET_TP_INFO_ENGINE" (3) "as_engine_get_tp_info")
+    ("SERVE_VERIFY_TP_PARITY" (3 16 4) "as_engine_verify_tp_parity")
+    ("SERVE_VERIFY_AWQ_PROJ" (3 5 1 ref 2 256) "as_engine_verify_awq_proj")
+    ("SERVE_VERIFY_AWQ_GEMM" (3 5 1 2 x y) "as_engine_verify_awq_gemm")
+    ("SERVE_TP_SELFTEST_INFO" (3) "as_engine_get_tp_selftest_info")
+    ("SERVE_LAST_STEP_USED_GRAPH" (3) "as_engine_last_step_used_graph")
+    ("SERVE_GRAPH_CAPTURES" (3) "as_engine_graph_captures")
+    ("SERVE_TEST_SAMPLE_ROWS" (lg 3 8 temp topp topk seed apos tok) "as_engine_test_sample_rows")
+    ("SERVE_ENGINE_CLEAR_SEQ_SLOT" (3 255) "as_engine_clear_seq_slot")
+    ("SERVE_CREATE" ("models/llama" 900 0 1) "as_ffi_create")
+    ("SERVE_DESTROY" (3) "as_ffi_destroy")
+    ("SERVE_GET_INFO" (3 14) "as_ffi_get_info")
+    ("SERVE_RESET_STEP" (3 1 2) "as_ffi_reset_step")
+    ("SERVE_SET_PURE_DECODE" (3 1 2) "as_ffi_set_pure_decode")
+    ("SERVE_UNIX_TIME_SEC" nil "as_ffi_unix_time_sec")
+    ("SERVE_ADD_BLOCK_DELTA" (3 1 255 2559 77) "as_ffi_add_block_delta")
+    ("SERVE_ADD_TOKEN" (3 1 42 9 255 -1) "as_ffi_add_token")
+    ("SERVE_ADD_DECODE_ROW" (3 1 255 10) "as_ffi_add_decode_row")
+    ("SERVE_ADD_PREFILL_SEQ" (3 1 255 0 4096 5000) "as_ffi_add_prefill_seq")
+    ("SERVE_ADD_LOGITS_ROW" (3 1 4095 700 1000 50 -1 9) "as_ffi_add_logits_row")
+    ("SERVE_LAUNCH" (3 1) "as_ffi_launch")
+    ("SERVE_WAIT" (3 1) "as_ffi_wait")
+    ("SERVE_GET_SAMPLED" (3 1 255) "as_ffi_get_sampled")
+    ("SERVE_FFI_GPU_MEM_USED" (3) "as_ffi_gpu_mem_used")
+    ("SERVE_MAX_BLOCK_DELTAS" nil "=8192")
+    ("SERVE_MAX_BLOCKS_PER_SEQ" nil "=2560")
+    ("SERVE_COMPILE_FSM" (3 "{\"type\":\"object\"}") "as_ffi_compile_fsm")
+    ("SERVE_FSM_RELEASE" (3 0) "as_ffi_fsm_release")
+    ("SERVE_BIND_FSM" (3 1 255 31 -3) "as_ffi_bind_fsm")
+    ("SERVE_FSM_START_STATE" (3 0) "as_ffi_fsm_start_state")
+    ("SERVE_FSM_ADVANCE_HOST" (3 0 -2 42) "as_ffi_fsm_advance_host")
+    ("SERVE_SPEC_ADD_DRAFT" (3 1 42 1000) "as_ffi_spec_add_draft")
+    ("SERVE_SPEC_ACCEPTED_CNT" (3 1) "as_ffi_spec_get_accepted_cnt")
+    ("SERVE_SPEC_ACCEPTED_TOK" (3 1 8) "as_ffi_spec_get_accepted_tok")
+    ("SERVE_CREATE_TP" ("models/llama" 900 64 1 2 0 -1 "0,1") "as_ffi_create_tp")
+    ("SERVE_GET_TP_INFO" (3 10) "as_ffi_get_tp_info")
+    ("SERVE_CLEAR_SEQ_SLOT" (3 255) "as_ffi_clear_seq_slot")))
+
+;; What the prototypes leave open: optional or untyped tensors, spans on either side, and counts a call can't know.
+(def- loose () -> (list any)
+  '(("SERVE_CREATE_TP" drop) ("DIFFUSION_READ_MODEL_FILE" empty) ("VLM_ENCODE_IMAGES" side) ("VLM_PREFILL" side) ("VLM_DECODE" side)))
+
+;; Roles whose values one row can't keep apart: switches, modes with two or three values, and numbers that a rule fixes.
+(def- narrow () -> (list any)
+  '(arch quant_mode load_text_encoders has_text_encoders sched_kind table_kind num_steps table_steps state_dtype vae_fp32 use_cuda_graph
+    deterministic_plan family precision tie_word_emb vit_heads page_size temporal_patch spatial_merge vit_inter vit_inter_pad max_pages
+    media_kind entry_kind emit_first_token ignore_eos expected_media causal qk_norm has_qkv_bias tie_embeddings l2_normalize tp_size
+    num_device_ids))
+
+;; Further calls that the C engines take: (verb arguments), each of which must reach the engine unchanged. The engine itself
+;; judges the token and probability of a draft, because it also marks the slot of a bad one.
+(def- accepted () -> (list any)
+  `(("DIFFUSION_SET_STEP_STATE" (3 0 xt 0)) ("DIFFUSION_COPY_TENSOR_OUT" (3 7 rgb8)) ("DIFFUSION_LAST_ERROR" (0))
+    ("DIFFUSION_ALLOC_GUARD_HITS" (-1)) ("DIFFUSION_CREATE" ("models/dit" 1 0 0 1))
+    ("VLM_ENGINE_CREATE" (0 ,@(qwen))) ("VLM_ENGINE_CREATE" (0 ,@(siglip))) ("VLM_ENGINE_DESTROY" (0))
+    ("VLM_PREFILL" (3 1 0 0 0 "0" "1" 0 0 11 12 0 12 0 0 0 ids 0 0 status))
+    ("VLM_PREFILL" (3 1 0 0 0 ("1.0000001e-6" . "1.0000001111620804e-6") "1" 0 0 11 12 0 12 0 0 0 ids 0 0 status))
+    ("VLM_DECODE" (3 2 0 0 0 "-0.0" "1" 11 12 0 11 13 1 toks lens status)) ("VLM_DECODE" (3 2 0 0 0 "2.5" "1" 11 12 0 11 13 1 toks lens status))
+    ("VLM_DECODE" (3 2 0 0 0 ("1e-5" . "9.999999747378752e-6") "1" 11 12 0 11 13 1 toks lens status))
+    ("VLM_DECODE" (3 2 0 0 0 ("1.0000001e-6" . "1.0000001111620804e-6") ("0.001" . "0.0010000000474974513") 11 12 0 11 13 1 toks lens status))
+    ("VLM_ENCODE_IMAGES" (3 1 0 1 14 28 28 28 2 "0.5" rgb 0))
+    ("EMBED_ENGINE_DESTROY" (0)) ("EMBED_FFI_CREATE_PRESET" (1 0 0 0 0 0)) ("EMBED_WAIT_SLOT" (3 0 18446744073709551615))
+    ("SERVE_RESET_STEP" (3 0 0)) ("SERVE_SET_PURE_DECODE" (3 0 1)) ("SERVE_BIND_FSM" (3 0 0 0 0)) ("SERVE_BIND_FSM" (3 0 0 -1 0))
+    ("SERVE_BIND_FSM" (3 0 0 5 -1)) ("SERVE_BIND_FSM" (3 0 0 5 -2)) ("SERVE_FSM_ADVANCE_HOST" (3 31 -1 -1))
+    ("SERVE_CREATE_TP" ("m" 1 0 0 1 3 0 "")) ("SERVE_CREATE_TP" ("m" 1000 0 0 2 0 1 "")) ("SERVE_CREATE_TP" ("m" 1 0 0 1 0 -1 "7"))
+    ("SERVE_ENGINE_CREATE" ("m" ("0.1" . "0.10000000149011612") 2147483647 0)) ("SERVE_ENGINE_CREATE" ("m" "1" 0 0))
+    ("SERVE_ENGINE_CREATE_EX" ("m" "0.5" 0 0)) ("SERVE_ENGINE_CREATE_EX" ("m" "0.5" 0 0 2 0 0 0 0 0))
+    ("SERVE_ADD_TOKEN" (3 0 -1 0 0 0)) ("SERVE_ADD_LOGITS_ROW" (3 0 0 0 1 0 9223372036854775807 0)) ("SERVE_GPU_MEM_USED" (0))
+    ("SERVE_FFI_GPU_MEM_USED" (0)) ("SERVE_SPEC_ADD_DRAFT" (3 0 0 1000)) ("SERVE_SPEC_ADD_DRAFT" (3 0 7 0)) ("SERVE_SPEC_ADD_DRAFT" (3 0 7 1))
+    ("SERVE_SPEC_ADD_DRAFT" (3 1 7 999)) ("SERVE_SPEC_ADD_DRAFT" (3 1 7 1001)) ("SERVE_SPEC_ADD_DRAFT" (3 1 -1 1000))
+    ("SERVE_DESTROY" (0))))
+
+;; Calls that must be refused before any engine sees them: (code verb arguments).
+(def- refused () -> (list any)
+  `(("ERR_INVALID_ARG" "DIFFUSION_CREATE" ("m" 0 1 0 1)) ("ERR_INVALID_ARG" "DIFFUSION_CREATE" ("m" 2 0 0 1))
+    ("ERR_INVALID_ARG" "DIFFUSION_CREATE" ("m" 0 0 0 0)) ("ERR_INVALID_ARG" "DIFFUSION_RUN_STEP" (3 256 0))
+    ("ERR_INVALID_ARG" "DIFFUSION_RUN_STEP" (3 0 2)) ("ERR_SHAPE" "DIFFUSION_SET_STEP_STATE" (3 0 xt z0))
+    ("ERR_INVALID_ARG" "DIFFUSION_SET_STEP_STATE" (3 0 0 xt)) ("ERR_INVALID_ARG" "DIFFUSION_SET_LATENTS_HOST" (3 vis))
+    ("ERR_DTYPE" "DIFFUSION_SET_LATENTS_HOST" (3 lg)) ("ERR_DTYPE" "DIFFUSION_COPY_TENSOR_OUT" (3 7 out32))
+    ("ERR_DTYPE" "DIFFUSION_COPY_TENSOR_OUT" (3 6 rgb8)) ("ERR_INVALID_ARG" "DIFFUSION_COPY_TENSOR_OUT" (3 8 rgb8))
+    ("ERR_SHAPE" "DIFFUSION_ENCODE_TEXT" (3 3 clip 77 t5 256)) ("ERR_SHAPE" "DIFFUSION_ENCODE_TEXT" (3 2 clip 77 t5 257))
+    ("ERR_INVALID_ARG" "DIFFUSION_ENCODE_TEXT" (3 2 clip 76 t5 256)) ("ERR_INVALID_ARG" "DIFFUSION_GET_STAT_I64" (3 100))
+    ("ERR_INVALID_ARG" "DIFFUSION_GET_STAT_F64" (3 4)) ("ERR_INVALID_ARG" "DIFFUSION_LOAD_COND_SAFETENSORS" (3 "c" 8))
+    ("ERR_INVALID_ARG" "DIFFUSION_PREPARE_RUN" (3 1024 1024 1 512 4 1 1 0 1 0 "1.0" "3.5" ,@(sched) ,@(plan)))
+    ("ERR_INVALID_ARG" "DIFFUSION_PREPARE_RUN" (3 1000 1024 1 512 4 0 1 0 1 0 "1.0" "3.5" ,@(sched) ,@(plan)))
+    ("ERR_INVALID_ARG" "DIFFUSION_PREPARE_RUN" (3 1024 1024 1 512 5 0 1 0 1 0 "1.0" "3.5" ,@(sched) ,@(plan)))
+    ("ERR_INVALID_ARG" "VLM_SEQ_ALLOC" (3 -4 1)) ("ERR_INVALID_ARG" "VLM_SEQ_ALLOC" (3 0 1)) ("ERR_INVALID_ARG" "VLM_SEQ_FREE" (3 11 12 64))
+    ("ERR_INVALID_ARG" "VLM_SEQ_ALLOC" (3 1 18446744073709551616)) ("ERR_INVALID_ARG" "VLM_ENGINE_LOAD_MODEL_DIR" (3 ""))
+    ("ERR_INVALID_ARG" "VLM_DECODE" (3 9 1 0 0 "0" "1")) ("ERR_INVALID_ARG" "VLM_DECODE" (3 2 3 0 0 "0" "0" 11 12 0 11 13 1 toks lens status))
+    ("ERR_INVALID_ARG" "VLM_DECODE" (3 2 3 0 0 "9.9e-7" "1" 11 12 0 11 13 1 toks lens status)) ("ERR_INVALID_ARG" "VLM_DECODE" (3 2 3 0 0 "1e-6" "1" 11 12 0 11 13 1 toks lens status))
+    ("ERR_INVALID_ARG" "VLM_DECODE" (3 2 3 0 0 "1e-40" "1" 11 12 0 11 13 1 toks lens status)) ("ERR_INVALID_ARG" "VLM_DECODE" (3 2 3 0 0 "-1e-7" "1" 11 12 0 11 13 1 toks lens status))
+    ("ERR_INVALID_ARG" "VLM_PREFILL" (3 1 0 0 0 "5e-7" "1" 0 0 11 12 0 12 0 0 0 ids 0 0 status)) ("ERR_INVALID_ARG" "SERVE_SPEC_ADD_DRAFT" (3 0 0 9223372036854775808))
+    ("ERR_INVALID_ARG" "SERVE_CREATE_TP" ("m" 900 0 1 2 0)) ("ERR_INVALID_ARG" "SERVE_CREATE_TP" ("m" 900 0 1 3 0 0))
+    ("ERR_SHAPE" "VLM_DECODE" (3 2 4 0 0 "0" "1" 11 12 0 11 13 1 toks lens status))
+    ("ERR_INVALID_ARG" "VLM_DECODE" (3 2 3 0 0 "0" "1" 11 12 0 11 13 1 toks lens lens))
+    ("ERR_SHAPE" "VLM_ENCODE_IMAGES" (3 1 0 1 28 28 28 28 2 "0.5" rgb 0))
+    ("ERR_INVALID_ARG" "VLM_ENCODE_IMAGES" (3 1 0 0 14 28 28 28 2 "0.5" rgb 0))
+    ("ERR_SHAPE" "VLM_PREFILL" (3 1 0 0 0 "0" "1" 0 0 11 12 0 13 0 0 0 ids 0 0 status))
+    ("ERR_INVALID_ARG" "VLM_ENGINE_CREATE" (0 2 ,@(cdr (qwen)))) ("ERR_INVALID_ARG" "VLM_ENGINE_CREATE" (0 ,@(qwen) 256))
+    ("ERR_INVALID_ARG" "VLM_ARENA_VALIDATE_CONFIG" (0 0 33 ,@(cdr (cdr (cdr (qwen))))))
+    ("ERR_INVALID_ARG" "VLM_ARENA_VALIDATE_CONFIG" (1 1 ,@(cdr (cdr (siglip)))))
+    ("ERR_INVALID_ARG" "VLM_ARENA_PRESET_QWEN25" (3)) ("ERR_OOM" "VLM_ARENA_ADD" (18446744073709551615 1))
+    ("ERR_OOM" "VLM_ARENA_MUL" (4294967296 4294967296)) ("ERR_OOM" "VLM_ARENA_ALIGN256" (18446744073709551361))
+    ("ERR_SHAPE" "VLM_SMART_RESIZE" (10000 10 3136 12845056)) ("ERR_SHAPE" "EMBED_PICK_LM_BUCKET" (16385))
+    ("ERR_NOT_FOUND" "DIFFUSION_ALLOC_FAMILY" ("cuLaunchKernel"))
+    ("ERR_INVALID_ARG" "EMBED_WAIT_SLOT" (3 3 1)) ("ERR_INVALID_ARG" "EMBED_SUBMIT_SLOT" (3 2 99 0 512 4 2 4096))
+    ("ERR_INVALID_ARG" "EMBED_FFI_CREATE_PRESET" (2 0 0 0 0 0)) ("ERR_INVALID_ARG" "SERVE_LAUNCH" (0 0))
+    ("ERR_INVALID_ARG" "SERVE_LAUNCH" ("1x" 0)) ("ERR_INVALID_ARG" "SERVE_LAUNCH" (3)) ("ERR_INVALID_ARG" "SERVE_RESET_STEP" (3 0 3))
+    ("ERR_INVALID_ARG" "SERVE_BIND_FSM" (3 0 0 -2 0)) ("ERR_INVALID_ARG" "SERVE_BIND_FSM" (3 0 0 32 0))
+    ("ERR_INVALID_ARG" "SERVE_BIND_FSM" (3 0 0 0 -4)) ("ERR_INVALID_ARG" "SERVE_BIND_FSM" (3 0 256 0 0))
+    ("ERR_INVALID_ARG" "SERVE_ENGINE_CREATE" ("m" "0.0" 0 0)) ("ERR_INVALID_ARG" "SERVE_ENGINE_CREATE" ("m" "1.01" 0 0))
+    ("ERR_INVALID_ARG" "SERVE_ENGINE_CREATE" ("m" "nan" 0 0)) ("ERR_INVALID_ARG" "SERVE_ENGINE_CREATE" ("m" "0.9x" 0 0))
+    ("ERR_INVALID_ARG" "SERVE_ENGINE_CREATE" ("m" "900" 0 0)) ("ERR_INVALID_ARG" "SERVE_ENGINE_CREATE" ("m" "0.9" 0 3))
+    ("ERR_INVALID_ARG" "SERVE_CREATE" ("m" 1001 0 0)) ("ERR_INVALID_ARG" "SERVE_CREATE_TP" ("m" 900 0 1 4 0 0 "0,1"))
+    ("ERR_INVALID_ARG" "SERVE_CREATE_TP" ("m" 900 0 1 2 0 -2 "")) ("ERR_INVALID_ARG" "SERVE_CREATE_TP" ("m" 900 0 1 2 0 0 "0"))
+    ("ERR_INVALID_ARG" "SERVE_CREATE_TP" ("m" 900 0 1 2 0 0 "1,1")) ("ERR_INVALID_ARG" "SERVE_CREATE_TP" ("m" 900 0 1 2 0 0 "0,"))
+    ("ERR_INVALID_ARG" "SERVE_CREATE_TP" ("m" 900 0 1 2 0 0 "0,64")) ("ERR_INVALID_ARG" "SERVE_ENGINE_CREATE_EX" ("m" "0.5" 0 0 2 0 0 1 0 0 0))
+    ("ERR_INVALID_ARG" "SERVE_ENGINE_CREATE_EX" ("m" "0.5" 0 0 2 0 0 2 5 5 0 0))
+    ("ERR_INVALID_ARG" "SERVE_ENGINE_CREATE_EX" ("m" "0.5" 0 0 1 0 0 0 0 99)) ("ERR_INVALID_ARG" "SERVE_ADD_TOKEN" (3 0 -1 0 0 -1))
+    ("ERR_INVALID_ARG" "SERVE_ADD_TOKEN" (3 0 1 0 0 -2))
+    ("ERR_INVALID_ARG" "SERVE_GET_INFO" (3 15)) ("ERR_INVALID_ARG" "SERVE_GET_TP_INFO" (3 11)) ("ERR_SHAPE" "SERVE_COPY_LOGITS_FP32" (3 0 row 129))
+    ("ERR_SHAPE" "SERVE_VERIFY_AWQ_DEQUANT" (3 5 ref 5 128)) ("ERR_SHAPE" "SERVE_VERIFY_AWQ_DEQUANT" (3 5 ref 4 64))
+    ("ERR_INVALID_ARG" "SERVE_VERIFY_AWQ_GEMM" (3 5 1 2 x x)) ("ERR_SHAPE" "SERVE_VERIFY_AWQ_GEMM" (3 5 1 3 x y))
+    ("ERR_SHAPE" "SERVE_VERIFY_AWQ_GEMM" (3 5 1 2 y x)) ("ERR_SHAPE" "SERVE_VERIFY_AWQ_GEMM" (3 5 1 2 ref y)) ("ERR_SHAPE" "SERVE_TEST_SAMPLE_ROWS" (lg 3 9 temp topp topk seed apos tok))
+    ;; Two tensors of a call swapped.
+    ("ERR_DTYPE" "SERVE_TEST_SAMPLE_ROWS" (lg 3 8 temp topk topp seed apos tok))
+    ("ERR_DTYPE" "SERVE_TEST_SAMPLE_ROWS" (lg 3 8 temp topp topk apos seed tok)) ("ERR_SHAPE" "DIFFUSION_ENCODE_TEXT" (3 2 t5 77 clip 256))
+    ("ERR_DTYPE" "VLM_DECODE" (3 2 3 0 0 "0" "1" 11 12 0 11 13 1 lens toks status)) ("ERR_DTYPE" "VLM_ENCODE_IMAGES" (3 1 0 0 28 28 28 28 1 "0" vis rgb))))
+
+;; Dispatch shorthand.
+(def- call ((st k/RtState) (name str) (args (list str))) -> any !ffi (m/submods-media-try-dispatch mock-engine st name args))
+
+;; Reply that a row describes: its own payload, or the echo of the engine entry.
+(def- wanted ((ts (map any int)) (args (list any)) (want str)) -> (pair sym any)
+  (if (equal (sub want 0 1) "=") (cons 'ok (sub want 1 (len want))) (echo want (r/received ts args))))
+
+;; Checks each row's reply, by dispatch and by registration.
+(def- check-rows ((st k/RtState) (ts (map any int)) (rows (list any)) (n i64)) -> i64 !ffi
+  (if (null rows) n
+    (let* ((row (car rows)) (toks (r/tokens ts (nth 1 row))) (want (wanted ts (nth 1 row) (nth 2 row))) (got (call st (car row) toks)))
+      (r/check (cat (car row) ": got " (format-sexp got) ", want " (format-sexp want)) (equal got want))
+      (r/check (cat (car row) " by registration")
+        (equal (k/registry-reply (m/register-submods-media-verbs! (k/registry-for st (car row) toks) mock-engine)) want))
+      (check-rows st ts (cdr rows) (fx+ n 1)))))
+
+;; Checks that the accepted calls reach the entry that the rows give for their verb.
+(def- check-accepted ((st k/RtState) (ts (map any int)) (rows (list any)) (calls (list any)) (n i64)) -> i64 !ffi
+  (if (null calls) n
+    (let* ((c (car calls)) (row (assoc (car c) rows)) (got (call st (car c) (r/tokens ts (nth 1 c)))))
+      (r/check (cat (format-sexp c) ": got " (format-sexp got)) (equal got (wanted ts (nth 1 c) (nth 2 row))))
+      (check-accepted st ts rows (cdr calls) (fx+ n 1)))))
+
+;; Checks the refused calls.
+(def- check-refused ((st k/RtState) (ts (map any int)) (calls (list any)) (n i64)) -> i64 !ffi
+  (if (null calls) n
+    (let* ((c (car calls)) (got (call st (nth 1 c) (r/tokens ts (nth 2 c)))))
+      (r/check (cat (format-sexp c) ": got " (format-sexp got)) (equal (r/code-of got) (car c)))
+      (check-refused st ts (cdr calls) (fx+ n 1)))))
+
+;; Names of the rows.
+(def- names-of ((rows (list any))) -> (list str) (if (null rows) nil (cons (car (car rows)) (names-of (cdr rows)))))
+
+;; Codes of the replies to several verbs with the same arguments.
+(def- codes ((st k/RtState) (names (list str)) (args (list str))) -> (list str) !ffi
+  (if (null names) nil (cons (r/code-of (call st (car names) args)) (codes st (cdr names) args))))
+
+;; Every verb with a pipeline slot argument refuses slot 2: (verb arguments after the slot).
+(def- slot-verbs () -> (list any)
+  '(("SERVE_GET_DESC_BUF") ("SERVE_GET_RESULT_BUF") ("SERVE_LAUNCH_STEP") ("SERVE_WAIT_STEP") ("SERVE_POLL_STEP") ("SERVE_RESET_STEP" "0")
+    ("SERVE_SET_PURE_DECODE" "0") ("SERVE_ADD_BLOCK_DELTA" "0" "0" "0") ("SERVE_ADD_TOKEN" "1" "0" "0" "-1") ("SERVE_ADD_DECODE_ROW" "0" "1")
+    ("SERVE_ADD_PREFILL_SEQ" "0" "0" "1" "1") ("SERVE_ADD_LOGITS_ROW" "0" "0" "1" "0" "0" "0") ("SERVE_LAUNCH") ("SERVE_WAIT")
+    ("SERVE_GET_SAMPLED" "0") ("SERVE_BIND_FSM" "0" "0" "0") ("SERVE_SPEC_ADD_DRAFT" "0" "1000") ("SERVE_SPEC_ACCEPTED_CNT")
+    ("SERVE_SPEC_ACCEPTED_TOK" "0")))
+(def- check-slots ((st k/RtState) (rows (list any)) (n i64)) -> i64 !ffi
+  (if (null rows) n
+    (let ((v (car (car rows))) (more (cdr (car rows))))
+      (r/check (cat v " takes slots 0 and 1 only")
+        (equal (list (r/code-of (call st v (cons "3" (cons "0" more)))) (r/code-of (call st v (cons "3" (cons "1" more))))
+                     (r/code-of (call st v (cons "3" (cons "2" more)))) (r/code-of (call st v (cons "3" (cons "-1" more)))))
+               '("ok" "ok" "ERR_INVALID_ARG" "ERR_INVALID_ARG")))
+      (check-slots st (cdr rows) (fx+ n 1)))))
+
+;; Session state and engine failures.
+(def- state-checks ((st k/RtState) (ts (map any int))) -> i64 !ffi
+  (let ((sick (k/rtstate-with-poisoned st t)) (cpu (session "cpu"))
+        (reply (lambda ((v any)) -> str
+                 (r/code-of (m/submods-media-try-dispatch (lambda ((c a/SubmodCall)) -> any v) st "SERVE_LAUNCH" '("3" "0"))))))
+    (fx+ (r/check "names of other modules and of the runtime go unanswered"
+           (equal (codes st '("VLM_PREPARE" "VLM_ADD_BF16" "VLM_PREFILL_QKNORM_MROPE_KV_BF16" "VLM_TELEPORT" "SERVE_" "EMBED_NOPE" "DIFFUSION_NOPE"
+                              "MOE_FORWARD" "TENSOR_ALLOC" "") '("1"))
+                  '("nil" "nil" "nil" "nil" "nil" "nil" "nil" "nil" "nil" "nil")))
+    (fx+ (r/check "a CPU session has no engines, but plans"
+           (equal (list (r/code-of (call cpu "SERVE_LAUNCH" '("3" "0"))) (cdr (call cpu "EMBED_PICK_LM_BUCKET" '("65")))) '("ERR_NO_CUDA" "128")))
+    (fx+ (r/check "a CUDA session without the engine is an internal error"
+           (equal (r/code-of (m/submods-media-try-dispatch a/no-engine st "SERVE_WAIT" '("3" "0"))) "ERR_INTERNAL"))
+    (fx+ (r/check "poisoned sessions refuse work"
+           (equal (append (codes sick '("SERVE_LAUNCH" "VLM_ARENA_ADD" "SERVE_CLEAR_SEQ_SLOT") '("3" "0")) (codes sick '("EMBED_PICK_LM_BUCKET") '("65")))
+                  '("ERR_SESSION_POISONED" "ERR_SESSION_POISONED" "ERR_SESSION_POISONED" "ERR_SESSION_POISONED")))
+    (fx+ (r/check "and still clean up"
+           (equal (append (codes sick '("VLM_ENGINE_DESTROY" "SERVE_DESTROY" "DIFFUSION_DESTROY" "DIFFUSION_LAST_ERROR") '("3"))
+                    (append (codes sick '("EMBED_ABORT_SLOT" "EMBED_RELEASE_SLOT" "EMBED_FFI_ABORT_SLOT" "EMBED_FFI_RELEASE_SLOT") '("3" "1" "9"))
+                      (append (codes sick '("VLM_SEQ_FREE") '("3" "11" "12" "0")) (codes sick '("SERVE_FSM_RELEASE") '("3" "0")))))
+                  '("ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok" "ok")))
+    (fx+ (r/check "and disarm the allocation gates"
+           (equal (append (codes sick '("DIFFUSION_ALLOC_GUARD_DISARM" "DIFFUSION_CUPTI_DISARM" "DIFFUSION_CUPTI_HOST_DISARM" "DIFFUSION_CUPTI_UNSUBSCRIBE") nil)
+                          (codes sick '("DIFFUSION_ALLOC_GUARD_RESET_AND_ARM" "DIFFUSION_CUPTI_ARM" "DIFFUSION_CUPTI_HOST_ARM" "DIFFUSION_CUPTI_SUBSCRIBE") nil))
+                  '("ok" "ok" "ok" "ok" "ERR_SESSION_POISONED" "ERR_SESSION_POISONED" "ERR_SESSION_POISONED" "ERR_SESSION_POISONED")))
+    (fx+ (r/check "no device list is an empty one"
+           (equal (list (call st "SERVE_CREATE_TP" '("m" "900" "0" "1" "2" "0" "0")) (call st "SERVE_CREATE_TP" '("m" "900" "0" "1" "2" "0" "0" "")))
+                  '((ok . "as_ffi_create_tp: m 900 0 1 2 0 0 ") (ok . "as_ffi_create_tp: m 900 0 1 2 0 0 "))))
+    (fx+ (gemm-checks st ts)
+         (r/check "an engine must answer with text or an RtErr"
+           (equal (list (reply (cons 'ok "1")) (reply (cons 'ok 7)) (reply (cons 'ok nil)) (reply (cons 'err "x")) (reply 3) (reply nil)
+                        (reply (cons 'err (k/make-rterr "ERR_CUDA" "x"))))
+                  '("ok" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_CUDA")))))))))))))
+
+;; SERVE_VERIFY_AWQ_GEMM against projections of several widths: x has 768 elements and y 512. An engine that can't name the
+;; widths never sees the tensors.
+(def- gemm-checks ((st k/RtState) (ts (map any int))) -> i64 !ffi
+  (let ((code (lambda ((kn any) (m i64)) -> str
+                (r/code-of
+                  (m/submods-media-try-dispatch
+                    (lambda ((c a/SubmodCall)) -> any (if (equal (a/submodcall-binding c) "awq-proj-dims") kn "0"))
+                    st "SERVE_VERIFY_AWQ_GEMM" (r/tokens ts (list 3 5 1 m 'x 'y)))))))
+    (fx+ (r/check "tensors hold m rows of the loaded projection"
+           (equal (list (code "384 256" 2) (code "768 512" 1) (code "384 256" 3) (code "769 512" 1) (code "768 513" 1) (code "128 4096" 1) (code "4096 128" 1) (code "128 128" 5))
+                  '("ok" "ok" "ERR_SHAPE" "ERR_SHAPE" "ERR_SHAPE" "ERR_SHAPE" "ERR_SHAPE" "ERR_SHAPE")))
+         (r/check "unknown widths fail closed"
+           (equal (list (code nil 1) (code "" 1) (code "384" 1) (code "384 256 1" 1) (code "0 256" 1) (code "384 0" 1) (code "a 256" 1) (code "-1 256" 1)
+                        (code (cons 'err (k/make-rterr "ERR_INVALID_ARG" "not AWQ")) 1))
+                  '("ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INTERNAL" "ERR_INVALID_ARG"))))))
+
+;; Contract constants and the status mapping each engine's codes go through.
+(def- contract-checks () -> i64
+  (fx+ (r/check "dtype codes" (and (fx= (k/DT-F32) 0) (fx= (k/DT-BOOL) 6) (fx= (k/DT-U8) 9)))
+  (fx+ (r/check "dtype widths" (equal (list (k/dtype-bytes (k/DT-BF16)) (k/dtype-bytes (k/DT-F64)) (k/dtype-bytes 10)) '(2 8 0)))
+  (fx+ (r/check "engine statuses"
+         (equal (list (m/media-status-code "vlm" 0) (m/media-status-code "vlm" -100) (m/media-status-code "vlm" -5) (m/media-status-code "embed" -7)
+                      (m/media-status-code "embed" -4) (m/media-status-code "diffusion" -2))
+                '("" "ERR_SESSION_POISONED" "ERR_OOM" "ERR_INVALID_ARG" "ERR_CUDA" "ERR_NOT_FOUND")))
+       (r/check "allocator families"
+         (equal (list (m/media-alloc-family "mmap") (m/media-alloc-family "cuMemAllocAsync") (m/media-alloc-family "cudaMallocHost") (m/media-alloc-family "x"))
+                '(5 18 12 -1)))))))
+
+;; Slot table corners: no table, a bad count or dtype, byte counts that would wrap 61 bits, and a slot retired twice.
+(def- table-checks () -> i64 !ffi
+  (let* ((st (k/session-new "cpu" "c" nil nil nil nil)) (none (k/make-rtstate "cpu" "c" nil 0 0 nil nil nil nil 0 "/s" "/c")))
+    (fx+ (r/check "slots that can't be"
+           (equal (list (k/slot-add none 0 1 nil 1 0) (k/slot-add st 0 -1 nil 1 0) (k/slot-add st 42 1 nil 1 0)
+                        (k/slot-add st 0 576460752303423488 nil 1 0) (k/slot-find none 4096)) '(0 0 0 0 nil)))
+    (fx+ (r/check "no table reads as empty"
+           (equal (k/session-tail none) " active_handles=0 active_bytes=0 peak_bytes=0 epoch_depth=0 session_dir=/s cache_dir=/c"))
+    (fx+ (let* ((h (k/slot-add st 0 4 nil 4096 0)) (old (or (k/slot-find st h) (error "FAILED: no slot"))) (once (k/slot-forget st old))
+                (h2 (k/slot-add st 1 5 nil 8192 0)) (twice (k/slot-forget st old)) (new (or (k/slot-find st h2) (error "FAILED: the new slot is gone"))))
+           (r/check "a stale slot can't retire its successor"
+             (and once (not twice) (fx= (fxmod h 4096) (fxmod h2 4096)) (s/starts-with (k/session-tail st) " active_handles=1 active_bytes=40 ")
+                  (k/slot-forget st new) (not (k/slot-forget st new)) (not (k/slot-forget none new))
+                  (s/starts-with (k/session-tail st) " active_handles=0 active_bytes=0 "))))
+         (r/check "sessions end" (and (k/session-end st) (not (k/session-end none)))))))))
+
+;; Runs the whole suite and prints one summary line.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((st (session "cuda")) (ts (r/slots-of st (tensors) (map)))
+         (rows (append (diffusion-rows) (append (vlm-rows) (append (embed-rows) (serve-rows)))))
+         (reg (m/register-submods-media-verbs! (k/make-empty-registry) a/no-engine))
+         (n (fx+ (r/check "rows for 32, 21, 32 and 49 verbs"
+                   (equal (list (len (diffusion-rows)) (len (vlm-rows)) (len (embed-rows)) (len (serve-rows))) '(32 21 32 49)))
+            (fx+ (r/check "the module has exactly these verbs" (equal (names-sorted (m/submods-media-verb-names)) (names-sorted (names-of rows))))
+            (fx+ (r/check "and registers them, without a prefix"
+                   (and (equal (k/registry-verbs reg) (names-sorted (names-of rows))) (null (k/registry-prefixes reg))))
+            (fx+ (r/check-roles ts rows (roles/media-roles) (narrow) (lambda ((v str) (a (list str))) -> any (call st v a)) 0)
+            (fx+ (check-rows st ts rows 0)
+            (fx+ (check-accepted st ts rows (accepted) 0)
+            (fx+ (check-refused st ts (refused) 0)
+            (fx+ (check-slots st (slot-verbs) 0) (fx+ (state-checks st ts) (fx+ (contract-checks) (table-checks))))))))))))
+         (bent (r/bend-rows st ts rows (loose) (lambda ((v str) (a (list str))) -> any (call st v a)) 0)))
+    (print (cat "[OK] submods_media_serve: " (str n) " checks over 134 hand-written verb rows, " (str bent) " bent calls refused"))
+    0))
+
+;; Verb names in byte order.
+(def- names-sorted ((xs (list str))) -> (list str) (s/sort-strings xs))
+
+;; Direct binary entrypoint.
+(def main () -> i64 (!io !ffi) (xa-cli-main))

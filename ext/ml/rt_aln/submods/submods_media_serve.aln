@@ -1,0 +1,715 @@
+;;; ext/ml/rt_aln/submods/submods_media_serve.aln -- Pure-Alien host dispatch for the
+;;; diffusion, VLM, embed and serve engines (134 bindings, zero C-ABI marshaling).
+;;;
+;;; The four engines already live in Alien (ad_engine, vlm_engine, ae_engine,
+;;; as_host_engine and their PTX emitters), but every caller reached them through a
+;;; C header: by-value lease structs, arena manifests, config blobs packed by byte
+;;; offset, plus LD_PRELOAD and CUPTI shims. This module replaces that surface with
+;;; the frozen Phase-1 verb contract. Arguments are tensor handles, handles, scalars
+;;; and names, never packed structs, and the engine itself arrives as one Alien
+;;; function argument, so the integrated build binds the real engine Alien to
+;;; Alien while tests bind a mock. Nothing here imports a leaf file, packs a byte
+;;; slice, or embeds another language in a string.
+;;;
+;;; Each verb row carries the argument schema of its C prototype (see submods_args).
+;;; A struct is written field by field in header order, without its version, size and
+;;; reserved words. The preset verbs reply with a config in that same order, so their
+;;; reply can be passed on to the create and plan verbs.
+;;;
+;;; Contract names come from submods_contract_shim. The engine receives a SubmodCall and
+;;; picks the entry point by its binding. It also answers one question that has no C entry
+;;; point, "awq-proj-dims" (see verify-gemm).
+;;; Two pieces stay platform boundaries no verb can absorb: interposing the host
+;;; allocator and the CUPTI subscriber callback both need a shared object the loader
+;;; calls, so this module owns their family classification, arming verbs and counters,
+;;; not the interposition itself.
+
+(module submods_media_serve
+  (import str :as s)
+  (import submods_args
+          :only (Args args-texts args-value check-args SubmodCall make-submodcall engine-call ask-engine))
+  (import submods_contract_shim
+          :only (RtState rtstate-poisoned rtstate-is-cuda rtstate-device rtstate-stream err ok poisoned-err
+                 VerbRegistry verb-register!))
+  (export VerbSpec make-verbspec verbspec-name verbspec-family verbspec-binding
+          verbspec-schema verbspec-needs-cuda
+          media-verb-specs media-status-code media-alloc-family
+          media-smart-resize media-pick-lm-bucket media-align256
+          submods-media-verb-names submods-media-try-dispatch register-submods-media-verbs!)
+
+  ;; One migrated host binding: wire verb, engine family, engine entry it replaces,
+  ;; argument schema, and whether the call needs a CUDA context.
+  (struct VerbSpec (name str) (family str) (binding str) (schema (list any)) (needs-cuda bool))
+
+  ;; ---- diffusion: 32 bindings (alien_diffusion_cuda.h) ----
+
+  ;; AdModelConfig.
+  (def- ad-model () -> (list any)
+    '((arch in 0 1) (quant_mode i32) (has_text_encoders b) (num_layers i32) (num_single_layers i32) (num_heads i32)
+      (head_dim i32) (hidden_dim i32) (in_channels i32) (out_channels i32) (patch_size i32) (sample_size i32)
+      (joint_attn_dim i32) (pooled_dim i32) (rep 3 (axes_dims_rope i32)) (guidance_embeds i32) (num_classes i32)
+      (vae_latent_channels i32) (rep 4 (vae_block_out_channels i32)) (vae_layers_per_block i32) (vae_norm_num_groups i32)
+      (vae_use_post_quant_conv i32) (clip_vocab_size i32) (clip_hidden_dim i32) (clip_num_layers i32) (clip_num_heads i32)
+      (clip_max_len i32) (clip_eos_token_id i32) (t5_vocab_size i32) (t5_hidden_dim i32) (t5_ff_dim i32) (t5_num_layers i32)
+      (t5_num_heads i32) (t5_rel_bias_buckets i32) (use_dynamic_shifting i32) (base_image_seq_len i32)
+      (max_image_seq_len i32) (num_train_timesteps i32) (norm_eps f32) (vae_scaling_factor f32) (vae_shift_factor f32)
+      (sched_shift f64) (sched_base_shift f64) (sched_max_shift f64) (weight_bytes i64)))
+
+  ;; AdRunConfig. The flow scheduler belongs to FLUX and the other two to DiT, which only makes 256 by 256 images.
+  (def- ad-run () -> (list any)
+    '((height i32) (width i32) (batch_size in 1 16) (txt_len i32) (num_steps in 1 256) (sched_kind in 0 2)
+      (state_dtype in 0 1) (vae_fp32 in 0 0) (use_cuda_graph b) (deterministic_plan b) (cfg_scale f32) (guidance_scale f32)
+      (need (if (= sched_kind 0)
+              (and (in height 64 2048) (= (mod height 16) 0) (in width 64 2048) (= (mod width 16) 0) (in txt_len 1 512))
+              (and (= height 256) (= width 256)))
+            "resolution or txt_len out of range for this scheduler")))
+
+  ;; AdScheduleTables, whose step count and kind repeat those of the run config.
+  (def- ad-sched () -> (list any)
+    '((table_steps i32) (table_kind i32)
+      (need (and (= table_steps num_steps) (= table_kind sched_kind)) "schedule tables don't match the run config")
+      (sigmas ten host f32) (timesteps ten host f32) (step_order ten host i32) (alpha_t ten host f32) (sigma_t ten host f32)
+      (inv_alpha ten host f32) (sigma_over_alpha ten host f32) (ddim_a_prev ten host f32) (ddim_b_prev ten host f32)
+      (dpm_sigma_ratio ten host f32) (dpm_alpha_expm1 ten host f32) (dpm_inv_r ten host f32) (dpm_c0 ten host f32)
+      (dpm_c1 ten host f32) (dpm_c2 ten host f32) (guidance_scalar f32)
+      (holds sigmas (+ num_steps 1)) (holds timesteps num_steps) (holds step_order num_steps) (holds alpha_t num_steps)
+      (holds sigma_t num_steps) (holds inv_alpha num_steps) (holds sigma_over_alpha num_steps) (holds ddim_a_prev num_steps)
+      (holds ddim_b_prev num_steps) (holds dpm_sigma_ratio num_steps) (holds dpm_alpha_expm1 num_steps)
+      (holds dpm_inv_r num_steps) (holds dpm_c0 num_steps) (holds dpm_c1 num_steps) (holds dpm_c2 num_steps)))
+
+  ;; AdSlabPlan.
+  (def- ad-plan () -> (list any)
+    '((num_regions in 1 48) (total_work_bytes u64)
+      (rep num_regions (region_id in 0 42) (phase_mask in 1 7) (offset u64) (size u64))))
+
+  ;; Engine, planning and tensor verbs.
+  (def- diffusion-specs () -> (list VerbSpec)
+    (list
+      (make-verbspec "DIFFUSION_CREATE" "diffusion" "ad_ffi_create"
+        '((model_dir s) (arch in 0 1) (quant_mode in 0 0) (load_text_encoders b) (vram_budget_bytes in 1 9223372036854775807)) t)
+      (make-verbspec "DIFFUSION_DESTROY" "diffusion" "ad_ffi_destroy" '((handle h)) t)
+      (make-verbspec "DIFFUSION_GET_MODEL_CONFIG" "diffusion" "ad_ffi_get_model_config" '((handle h)) t)
+      (make-verbspec "DIFFUSION_PREPARE_RUN" "diffusion" "ad_ffi_prepare_run"
+        `((handle h) ,@(ad-run) ,@(ad-sched) ,@(ad-plan)) t)
+      (make-verbspec "DIFFUSION_ENCODE_TEXT" "diffusion" "ad_ffi_encode_text"
+        '((handle h) (batch_size in 1 16) (clip_ids ten host i32) (clip_len in 77 77) (t5_ids ten host i32) (t5_len in 1 512)
+          (holds clip_ids (* batch_size clip_len)) (holds t5_ids (* batch_size t5_len))) t)
+      (make-verbspec "DIFFUSION_LOAD_COND_SAFETENSORS" "diffusion" "ad_ffi_load_cond_safetensors"
+        '((handle h) (path s) (required_mask in 1 7)) t)
+      (make-verbspec "DIFFUSION_SET_LATENTS_HOST" "diffusion" "ad_ffi_set_latents_host"
+        '((handle h) (z0 ten host f32) (holds z0 1)) t)
+      (make-verbspec "DIFFUSION_SET_CLASS_IDS" "diffusion" "ad_ffi_set_class_ids"
+        '((handle h) (class_ids ten host i32) (shape (in class_ids 1 16) "class_ids needs one id per image, 1 to 16")) t)
+      (make-verbspec "DIFFUSION_SET_STEP_STATE" "diffusion" "ad_ffi_set_step_state"
+        '((handle h) (step_idx in 0 255) (x_t ten host f32) (prev_x0 ten? host f32) (holds x_t 1)
+          (shape (or (not (given prev_x0)) (= prev_x0 x_t)) "prev_x0 and x_t differ in size")) t)
+      (make-verbspec "DIFFUSION_RUN_E2E" "diffusion" "ad_ffi_run_e2e" '((handle h)) t)
+      (make-verbspec "DIFFUSION_RUN_STEP" "diffusion" "ad_ffi_run_step"
+        '((handle h) (step_idx in 0 255) (apply_scheduler_update b)) t)
+      (make-verbspec "DIFFUSION_RUN_VAE" "diffusion" "ad_ffi_run_vae" '((handle h)) t)
+      (make-verbspec "DIFFUSION_COPY_TENSOR_OUT" "diffusion" "ad_ffi_copy_tensor_out"
+        '((handle h) (slot_id in 0 7) (dst ten host (f32 u8)) (holds dst 1)
+          (typed (= (dtype dst) (if (= slot_id 7) 9 0)) "slot 7 is u8 and the other slots are f32")) t)
+      (make-verbspec "DIFFUSION_GET_STAT_I64" "diffusion" "ad_ffi_get_stat_i64" '((handle h) (stat_id in 0 4)) t)
+      (make-verbspec "DIFFUSION_GET_STAT_F64" "diffusion" "ad_ffi_get_stat_f64" '((handle h) (stat_id in 100 107)) t)
+      ;; Handle 0 reads the error of a failed create.
+      (make-verbspec "DIFFUSION_LAST_ERROR" "diffusion" "ad_ffi_last_error" '((handle h0)) t)
+      (make-verbspec "DIFFUSION_READ_MODEL_FILE" "diffusion" "ad_ffi_read_model_file"
+        '((model_dir s) (subdir s) (leaf s) (max_bytes in 1 67108864) (dst ten host u8)) nil)
+      (make-verbspec "DIFFUSION_VALIDATE_SLAB_PLAN" "diffusion" "ad_validate_slab_plan"
+        `(,@(ad-model) (need (<= 0 weight_bytes) "weight_bytes is negative") ,@(ad-run) ,@(ad-plan)
+          (vram_budget_bytes in 1 9223372036854775807)) nil)
+      (make-verbspec "DIFFUSION_VALIDATE_SCHEDULE" "diffusion" "ad_validate_schedule"
+        `(,@(ad-model) ,@(ad-run) ,@(ad-sched)) nil)
+      (make-verbspec "DIFFUSION_ALLOC_GUARD_RESET_AND_ARM" "diffusion" "ad_host_alloc_guard_reset_and_arm" nil nil)
+      (make-verbspec "DIFFUSION_ALLOC_GUARD_DISARM" "diffusion" "ad_host_alloc_guard_disarm" nil nil)
+      ;; A host family outside 0..6 asks for the sum over all of them.
+      (make-verbspec "DIFFUSION_ALLOC_GUARD_HITS" "diffusion" "ad_host_alloc_guard_hits" '((family i32)) nil)
+      (make-verbspec "DIFFUSION_CUPTI_SUBSCRIBE" "diffusion" "ad_cg_subscribe" nil t)
+      (make-verbspec "DIFFUSION_CUPTI_UNSUBSCRIBE" "diffusion" "ad_cg_unsubscribe" nil t)
+      (make-verbspec "DIFFUSION_CUPTI_ARM" "diffusion" "ad_cg_arm" nil t)
+      (make-verbspec "DIFFUSION_CUPTI_DISARM" "diffusion" "ad_cg_disarm" nil t)
+      (make-verbspec "DIFFUSION_CUPTI_HITS" "diffusion" "ad_cg_hits" '((family in 0 9)) t)
+      (make-verbspec "DIFFUSION_CUPTI_HOST_INIT" "diffusion" "ad_cg_host_init" nil nil)
+      (make-verbspec "DIFFUSION_CUPTI_HOST_ARM" "diffusion" "ad_cg_host_arm" nil nil)
+      (make-verbspec "DIFFUSION_CUPTI_HOST_DISARM" "diffusion" "ad_cg_host_disarm" nil nil)
+      (make-verbspec "DIFFUSION_CUPTI_HOST_HITS" "diffusion" "ad_cg_host_hits" '((family i32)) nil)
+      (make-verbspec "DIFFUSION_ALLOC_FAMILY" "diffusion" "alloc_family_of" '((symbol s)) nil)))
+
+  ;; ---- vlm: 21 bindings (alien_vlm_cuda.h and vlm_arena_manifest.h) ----
+
+  ;; VlmModelConfig.
+  (def- vlm-cfg () -> (list any)
+    `((family u32) (precision u32) (vit_depth u32) (vit_hidden u32) (vit_heads u32) (vit_head_dim u32) (vit_inter u32)
+      (vit_inter_pad u32) (patch_size u32) (temporal_patch u32) (spatial_merge u32) (window_size u32) (llm_layers u32)
+      (llm_hidden u32) (llm_inter u32) (llm_heads u32) (llm_kv_heads u32) (llm_head_dim u32) (vocab_size u32)
+      (tie_word_emb u32) (max_pages u32) (page_size u32) (max_rope_pos u32) (max_grid_side u32) (max_patches u32)
+      (max_vis u32) (max_prefill u32) (max_batch u32) (max_gen u32) (max_media_items u32) (vit_mlp_chunk u32)
+      (llm_mlp_chunk u32) (max_input_rgb_bytes u32) (max_horiz_bytes u32) (max_resized_bytes u32) (min_pixels u32)
+      (max_pixels u32)
+      ,@(vlm-cfg-rules)))
+
+  ;; What vlm_validate_config demands of either model family: shared limits, then Qwen2.5-VL or SigLIP geometry.
+  (def- vlm-cfg-rules () -> (list any)
+    '((need (and (in family 0 1) (in precision 0 2) (in max_input_rgb_bytes 1 67108864) (in max_horiz_bytes 1 67108864)
+                 (in max_resized_bytes 1 67108864) (<= 1 min_pixels) (<= min_pixels max_pixels))
+            "family, precision, staging bytes or pixel bounds out of range")
+      (need (or (= family 1)
+                (and (in vit_depth 1 32) (= vit_hidden 1280) (= vit_heads 16) (= vit_head_dim 80) (= patch_size 14)
+                     (= spatial_merge 2) (= temporal_patch 2) (= window_size 112) (<= 8 vit_inter) (<= vit_inter vit_inter_pad)
+                     (= (mod vit_inter_pad 8) 0) (<= vit_inter_pad 16384) (= vit_mlp_chunk 4096) (= llm_mlp_chunk 2048)))
+            "unsupported Qwen2.5-VL vision geometry")
+      (need (or (= family 1)
+                (and (in llm_layers 1 36) (= llm_head_dim 128) (in llm_kv_heads 1 16) (in llm_heads 1 64)
+                     (= (mod llm_heads llm_kv_heads) 0) (<= llm_heads (* llm_kv_heads 8)) (= llm_hidden (* llm_heads 128))
+                     (in llm_inter 8 65536) (= (mod llm_inter 8) 0) (in vocab_size 16 262136) (= (mod vocab_size 8) 0)
+                     (in tie_word_emb 0 1)))
+            "unsupported Qwen2.5-VL language geometry")
+      (need (or (= family 1)
+                (and (= page_size 16) (in max_pages 1 2048) (in max_batch 1 8) (in max_media_items 1 64)
+                     (in max_patches 1 16384) (= (mod max_patches 4) 0) (= max_vis (/ max_patches 4)) (in max_prefill 1 8192)
+                     (in max_gen 1 4096) (in max_rope_pos 1 32768) (in max_grid_side 1 512)))
+            "Qwen2.5-VL capacity out of range")
+      (need (or (= family 0)
+                (and (= precision 0) (= vit_depth 27) (= vit_hidden 1152) (= vit_heads 16) (= vit_head_dim 72)
+                     (= patch_size 14) (= vit_inter 4304) (= vit_inter_pad 4304) (= max_pages 0) (in max_batch 1 16)
+                     (in max_media_items 1 max_batch) (= max_patches (* max_batch 729)) (<= 1152 max_horiz_bytes)
+                     (<= (* 442368 max_batch) max_resized_bytes)))
+            "unsupported SigLIP config")))
+
+  ;; VlmSeqHandle.
+  (def- vlm-seq () -> (list any) '((engine_id u64) (seq_gen u64) (slot_idx in 0 63)))
+
+  ;; num_media VlmMediaDesc entries; rgb_bytes adds up the pixels of all their frames.
+  (def- vlm-media () -> (list any)
+    '((set rgb_bytes 0)
+      (rep num_media (media_kind in 0 1) (h_in in 1 4294967295) (w_in in 1 4294967295) (h_out in 1 4294967295)
+           (w_out in 1 4294967295) (t_frames in 1 8192) (second_per_grid_t f32)
+           (need (or (= media_kind 1) (= t_frames 1)) "an image has one frame")
+           (set rgb_bytes (+ rgb_bytes (* h_in w_in t_frames 3))))))
+
+  ;; VlmVisMediaEntry.
+  (def- vlm-entry () -> (list any)
+    '((entry_kind in 0 1) (grid_t u32) (llm_h u32) (llm_w u32) (entry_seconds f32) (embed_offset u32) (embed_count u32)))
+
+  ;; Sampling fields that prefill and decode share, bounded as in vlm-validate-sampling-params: the temperature is 0 or
+  ;; a float of at least 1e-6. The float nearest to 1e-6 lies just below it, so the engine refuses that one too.
+  (def- vlm-sampling () -> (list any)
+    '((ignore_eos b) (opt_flags u32) (temperature f32z 1.0e-6 3.4028234663852886e38) (top_p f32 1.0e-45 1.0)))
+
+  ;; VlmPrefillRequest. The override tensor brings a VlmVisManifest, and a row says with expected_media whether it
+  ;; lists the entries it expects.
+  (def- vlm-prefill () -> (list any)
+    `((eng h) (batch_size in 1 8) (emit_first_token b) ,@(vlm-sampling) (vis_epoch u64) (vis_override ten? any bf16)
+      (rep (given vis_override) (model_gen u64) (manifest_epoch u64) (num_media in 0 64) (total_vis_tokens u32)
+           (rep num_media ,@(vlm-entry)) (holds vis_override total_vis_tokens))
+      (set tokens 0)
+      (rep batch_size ,@(vlm-seq) (seq_len in 1 8192) (media_start u32) (media_count in 0 64) (expected_media b)
+           (rep (* expected_media media_count) ,@(vlm-entry)) (set tokens (+ tokens seq_len)))
+      (input_ids ten any i32) (out_first_tokens ten? any i32) (out_logits ten? any f32) (out_row_status ten any u32)
+      (holds input_ids tokens) (holds? out_first_tokens batch_size) (holds? out_logits batch_size)
+      (holds out_row_status batch_size) (apart out_row_status input_ids vis_override)
+      (apart out_first_tokens out_row_status input_ids vis_override)
+      (apart out_logits out_row_status out_first_tokens input_ids vis_override)))
+
+  ;; VlmDecodeRequest.
+  (def- vlm-decode () -> (list any)
+    `((eng h) (batch_size in 1 8) (replay_steps in 0 4096) ,@(vlm-sampling) (rep batch_size ,@(vlm-seq))
+      (out_tokens ten any i32) (out_lens ten any u32) (out_row_status ten any u32)
+      (holds out_tokens (* batch_size replay_steps)) (holds out_lens batch_size) (holds out_row_status batch_size)
+      (apart out_tokens out_lens out_row_status) (apart out_lens out_row_status)))
+
+  ;; VlmWeightManifest: counts and token ids, then the variable parts.
+  (def- vlm-manifest () -> (list any)
+    '((eng h) (num_shards in 1 4294967295) (num_tensors u32) (num_eos_ids in 0 8) (pad_id i32) (image_token_id i32)
+      (video_token_id i32) (rep num_eos_ids (eos_id i32)) (rep num_shards (shard_path s))
+      (rep num_tensors (tensor_name s) (shard_idx u32) (tensor_dtype in 0 2) (file_offset u64) (byte_len u64) (ndim in 0 5)
+           (need (< shard_idx num_shards) "shard_idx past the last shard") (rep 5 (tensor_dim u32)))))
+
+  ;; Engine, sequence, inference and arena planning verbs.
+  (def- vlm-specs () -> (list VerbSpec)
+    (list
+      (make-verbspec "VLM_SMART_RESIZE" "vlm" "vlm_smart_resize" '((h_in u32) (w_in u32) (min_pixels u32) (max_pixels u32)) nil)
+      (make-verbspec "VLM_QUERY_DEVICE_CAPS" "vlm" "vlm_query_device_caps" '((device_id in 0 2147483647)) t)
+      (make-verbspec "VLM_ENGINE_CREATE" "vlm" "vlm_engine_create"
+        `((device_id in 0 2147483647) ,@(vlm-cfg) (opt (rep 18 (expected_plan u64)))) t)
+      (make-verbspec "VLM_ENGINE_DESTROY" "vlm" "vlm_engine_destroy" '((eng h0)) t)
+      (make-verbspec "VLM_ENGINE_LOAD_SAFETENSORS" "vlm" "vlm_engine_load_safetensors" (vlm-manifest) t)
+      (make-verbspec "VLM_ENGINE_LOAD_MODEL_DIR" "vlm" "vlm_engine_load_model_dir" '((eng h) (model_dir s)) t)
+      (make-verbspec "VLM_SEQ_ALLOC" "vlm" "vlm_seq_alloc" '((eng h) (max_slots in 1 32768) (rng_seed u64)) t)
+      (make-verbspec "VLM_SEQ_FREE" "vlm" "vlm_seq_free" `((eng h) ,@(vlm-seq)) t)
+      (make-verbspec "VLM_REQUIRED_ENCODE_BYTES" "vlm" "vlm_engine_required_encode_bytes"
+        `((eng h) (num_media in 1 64) ,@(vlm-media)) t)
+      (make-verbspec "VLM_ENCODE_IMAGES" "vlm" "vlm_engine_encode_images"
+        `((eng h) (num_media in 1 64) (opt_flags u32) ,@(vlm-media) (rgb_in ten any u8) (out_vis ten? any bf16)
+          (holds rgb_in rgb_bytes) (holds? out_vis 1) (apart out_vis rgb_in)) t)
+      (make-verbspec "VLM_PREFILL" "vlm" "vlm_engine_prefill" (vlm-prefill) t)
+      (make-verbspec "VLM_DECODE" "vlm" "vlm_engine_decode" (vlm-decode) t)
+      (make-verbspec "VLM_ARENA_ADD" "vlm" "vlm_as_add_u64" '((a u64) (b u64)) nil)
+      (make-verbspec "VLM_ARENA_MUL" "vlm" "vlm_as_mul_u64" '((a u64) (b u64)) nil)
+      (make-verbspec "VLM_ARENA_ALIGN256" "vlm" "vlm_as_align256_u64" '((n u64)) nil)
+      (make-verbspec "VLM_ARENA_VALIDATE_CONFIG" "vlm" "vlm_as_validate_config" (vlm-cfg) nil)
+      (make-verbspec "VLM_ARENA_SIGLIP_LAYOUT" "vlm" "vlm_as_compute_siglip_work_layout" (vlm-cfg) nil)
+      (make-verbspec "VLM_ARENA_PLAN" "vlm" "vlm_as_compute_arena_plan" (vlm-cfg) nil)
+      (make-verbspec "VLM_ARENA_PLAN_EQ" "vlm" "vlm_as_arena_plan_eq" '((rep 18 (plan_a u64)) (rep 18 (plan_b u64))) nil)
+      (make-verbspec "VLM_ARENA_PRESET_QWEN25" "vlm" "vlm_as_preset_qwen25" '((precision in 0 2)) nil)
+      (make-verbspec "VLM_ARENA_PRESET_SIGLIP" "vlm" "vlm_as_preset_siglip" nil nil)))
+
+  ;; ---- embed: 32 bindings (alien_embed_cuda.h) ----
+
+  ;; AeModelConfig.
+  (def- ae-cfg () -> (list any)
+    '((profile in 1 4) (pool_mode in 0 3) (precision in 0 1) (causal b) (qk_norm b) (has_qkv_bias b) (tie_embeddings b)
+      (l2_normalize b) (num_layers u32) (hidden_size u32) (num_heads u32) (num_kv_heads u32) (head_dim u32)
+      (intermediate_size u32) (vocab_size u32) (max_ctx u32) (pad_id u32) (eos_id u32) (pos_table_rows u32) (rms_eps f32)
+      (rope_theta f32) (v_depth u32) (v_hidden_size u32) (v_intermediate_size u32) (v_num_heads u32) (v_head_dim u32)
+      (v_head_dim_pad u32) (v_patch_size u32) (v_temporal_patch u32) (v_spatial_merge u32) (v_pos_grid_side u32)
+      (v_img_tok_id u32) (v_vis_start_id u32) (v_vis_end_id u32) (rep 3 (v_ds_layers u32)) (v_num_ds_layers in 0 3)
+      (rep 3 (mrope_sec u32)) (out_dim_max u32) (min_allowed_dim u32) (rep 3 (img_mean f32)) (rep 3 (img_std f32))))
+
+  ;; AeRuntimeOpts.
+  (def- ae-opts () -> (list any)
+    '((device_id u32) (flags u32) (max_tokens u32) (max_seqs in 1 4294967295) (max_images u32) (max_raw_patches u32)
+      (max_vis_tokens u32) (rgb_cap_bytes in 0 1073741824)))
+
+  ;; Engine and AeSlotLease, whose slot is one of three.
+  (def- ae-lease () -> (list any) '((eng h) (slot_id in 0 2) (generation u64)))
+
+  ;; Lease and AeBatchDesc.
+  (def- ae-submit () -> (list any)
+    `(,@(ae-lease) (num_seqs in 1 4294967295) (num_tokens u32) (num_images u32) (flags u32) (rgb_used_bytes u64)))
+
+  ;; Presets, the struct API and its flat twin.
+  (def- embed-specs () -> (list VerbSpec)
+    (list
+      (make-verbspec "EMBED_CONFIG_QWEN3_0_6B" "embed" "ae_config_init_qwen3_embed_0_6b" nil nil)
+      (make-verbspec "EMBED_CONFIG_QWEN3_4B" "embed" "ae_config_init_qwen3_embed_4b" nil nil)
+      (make-verbspec "EMBED_CONFIG_ROBERTA_LARGE" "embed" "ae_config_init_roberta_large" nil nil)
+      (make-verbspec "EMBED_CONFIG_SIGLIP2_SO400M_384" "embed" "ae_config_init_siglip2_so400m_384" nil nil)
+      (make-verbspec "EMBED_CONFIG_QWEN3_VL_8B" "embed" "ae_config_init_qwen3_vl_8b" nil nil)
+      (make-verbspec "EMBED_RUNTIME_OPTS_DEFAULT" "embed" "ae_runtime_opts_default" nil nil)
+      (make-verbspec "EMBED_ENGINE_CREATE" "embed" "ae_engine_create" `(,@(ae-cfg) ,@(ae-opts)) t)
+      (make-verbspec "EMBED_LOAD_SAFETENSORS" "embed" "ae_engine_load_safetensors" '((eng h) (dir_path s)) t)
+      (make-verbspec "EMBED_LOAD_SYNTHETIC" "embed" "ae_engine_load_synthetic_test_only" '((eng h) (seed u64)) t)
+      (make-verbspec "EMBED_WARMUP_GRAPHS" "embed" "ae_engine_warmup_graphs" '((eng h)) t)
+      (make-verbspec "EMBED_ACQUIRE_SLOT" "embed" "ae_engine_acquire_slot" '((eng h)) t)
+      (make-verbspec "EMBED_ABORT_SLOT" "embed" "ae_engine_abort_slot" (ae-lease) t)
+      (make-verbspec "EMBED_SUBMIT_SLOT" "embed" "ae_engine_submit_slot" (ae-submit) t)
+      (make-verbspec "EMBED_QUERY_SLOT" "embed" "ae_engine_query_slot" (ae-lease) t)
+      (make-verbspec "EMBED_WAIT_SLOT" "embed" "ae_engine_wait_slot" (ae-lease) t)
+      (make-verbspec "EMBED_RELEASE_SLOT" "embed" "ae_engine_release_slot" (ae-lease) t)
+      (make-verbspec "EMBED_GET_HBM_STATS" "embed" "ae_engine_get_hbm_stats" '((eng h)) t)
+      (make-verbspec "EMBED_ENGINE_DESTROY" "embed" "ae_engine_destroy" '((eng h0)) t)
+      (make-verbspec "EMBED_PICK_LM_BUCKET" "embed" "ae_pick_lm_bucket" '((n_tokens u32)) nil)
+      ;; Profile 2 (RoBERTa) has a config but no engine, and a capacity of 0 keeps its default.
+      (make-verbspec "EMBED_FFI_CREATE_PRESET" "embed" "ae_ffi_create_preset"
+        '((profile_id in 1 4) (precision in 0 1) (max_tokens u32) (max_seqs u32) (max_images u32) (flags u32)
+          (need (not (= profile_id 2)) "profile 2 has no engine")) t)
+      (make-verbspec "EMBED_FFI_LOAD_SAFETENSORS" "embed" "ae_ffi_load_safetensors" '((eng h) (dir_path s)) t)
+      (make-verbspec "EMBED_FFI_LOAD_SYNTHETIC" "embed" "ae_ffi_load_synthetic" '((eng h) (seed u64)) t)
+      (make-verbspec "EMBED_FFI_WARMUP" "embed" "ae_ffi_warmup" '((eng h)) t)
+      (make-verbspec "EMBED_FFI_ACQUIRE_SLOT" "embed" "ae_ffi_acquire_slot" '((eng h)) t)
+      (make-verbspec "EMBED_FFI_ABORT_SLOT" "embed" "ae_ffi_abort_slot" (ae-lease) t)
+      (make-verbspec "EMBED_FFI_SUBMIT_SLOT" "embed" "ae_ffi_submit_slot" (ae-submit) t)
+      (make-verbspec "EMBED_FFI_QUERY_SLOT" "embed" "ae_ffi_query_slot" (ae-lease) t)
+      (make-verbspec "EMBED_FFI_WAIT_SLOT" "embed" "ae_ffi_wait_slot" (ae-lease) t)
+      (make-verbspec "EMBED_FFI_WAIT_SLOT_STATS" "embed" "ae_ffi_wait_slot_stats" (ae-lease) t)
+      (make-verbspec "EMBED_FFI_RELEASE_SLOT" "embed" "ae_ffi_release_slot" (ae-lease) t)
+      (make-verbspec "EMBED_FFI_GET_HBM_STATS" "embed" "ae_ffi_get_hbm_stats" '((eng h)) t)
+      (make-verbspec "EMBED_FFI_DESTROY" "embed" "ae_ffi_destroy" '((eng h0)) t)))
+
+  ;; ---- serve: 49 bindings (alien_serve_cuda.h) ----
+
+  ;; Engine and pipeline slot.
+  (def- as-slot () -> (list any) '((eng h) (slot in 0 1)))
+
+  ;; Fields after the memory share of every create call: KV blocks (0 = automatic) and graph mode.
+  (def- as-create () -> (list any) '((max_kv_blocks in 0 2147483647) (enable_graphs in 0 2)))
+
+  ;; AsTpConfig, or nothing for a single GPU. No device ids means the first tp_size devices.
+  (def- as-tp () -> (list any)
+    '((opt (tp_size in 1 2) (transport_mode in 0 3) (enable_mb_overlap in -1 1) (num_device_ids in 0 2)
+           (need (or (= num_device_ids 0) (= num_device_ids tp_size)) "num_device_ids must be 0 or tp_size")
+           (set last -1)
+           (rep num_device_ids (device_id in 0 63) (need (not (= device_id last)) "device ids repeat") (set last device_id))
+           (ar_cutoff_bytes in 0 2147483647) (timeout_ms in 0 600000)
+           (need (or (= timeout_ms 0) (<= 100 timeout_ms)) "timeout_ms must be 0 or at least 100"))))
+
+  ;; Reference matrix of an AWQ check, whose columns come in groups of 128.
+  (def- as-awq-ref () -> (list any)
+    '((ref_fp32 ten host f32) (rows in 1 2147483647) (cols in 1 2147483647)
+      (shape (= (mod cols 128) 0) "cols must be a multiple of 128") (holds ref_fp32 (* rows cols))))
+
+  ;; as_engine_* bindings, which take the engine pointer.
+  (def- serve-engine-specs () -> (list VerbSpec)
+    (list
+      (make-verbspec "SERVE_ENGINE_CREATE" "serve" "as_engine_create"
+        `((model_dir s) (gpu_mem_util f32 1.0e-45 1.0) ,@(as-create)) t)
+      (make-verbspec "SERVE_ENGINE_DESTROY" "serve" "as_engine_destroy" '((eng h0)) t)
+      (make-verbspec "SERVE_GET_DESC_BUF" "serve" "as_engine_get_desc_buf" (as-slot) t)
+      (make-verbspec "SERVE_GET_RESULT_BUF" "serve" "as_engine_get_result_buf" (as-slot) t)
+      (make-verbspec "SERVE_LAUNCH_STEP" "serve" "as_engine_launch_step" (as-slot) t)
+      (make-verbspec "SERVE_WAIT_STEP" "serve" "as_engine_wait_step" (as-slot) t)
+      (make-verbspec "SERVE_POLL_STEP" "serve" "as_engine_poll_step" (as-slot) t)
+      (make-verbspec "SERVE_COPY_LOGITS_FP32" "serve" "as_engine_copy_logits_fp32"
+        '((eng h) (logit_row in 0 255) (dst ten host f32) (vocab_size in 1 2147483647) (holds dst vocab_size)) t)
+      (make-verbspec "SERVE_VERIFY_AWQ_DEQUANT" "serve" "as_engine_verify_awq_dequant"
+        `((eng h) (layer_idx in 0 2147483647) ,@(as-awq-ref)) t)
+      (make-verbspec "SERVE_VERIFY_FUSED_EPILOGUES" "serve" "as_engine_verify_fused_epilogues" nil t)
+      ;; Without an engine this is the memory still quarantined by failed frees.
+      (make-verbspec "SERVE_GPU_MEM_USED" "serve" "as_engine_gpu_mem_used" '((eng h0)) t)
+      (make-verbspec "SERVE_ENGINE_CREATE_EX" "serve" "as_engine_create_ex"
+        `((model_dir s) (gpu_mem_util f32 1.0e-45 1.0) ,@(as-create) ,@(as-tp)) t)
+      (make-verbspec "SERVE_GET_TP_INFO_ENGINE" "serve" "as_engine_get_tp_info" '((eng h)) t)
+      (make-verbspec "SERVE_VERIFY_TP_PARITY" "serve" "as_engine_verify_tp_parity"
+        '((eng h) (num_hidden_rows in 0 2147483647) (num_logits_rows in 0 2147483647)) t)
+      (make-verbspec "SERVE_VERIFY_AWQ_PROJ" "serve" "as_engine_verify_awq_proj"
+        `((eng h) (layer_idx in 0 2147483647) (proj_id in 0 3) ,@(as-awq-ref)) t)
+      ;; The tensors' sizes depend on the loaded projection, see verify-gemm.
+      (make-verbspec "SERVE_VERIFY_AWQ_GEMM" "serve" "as_engine_verify_awq_gemm"
+        '((eng h) (layer_idx in 0 2147483647) (proj_id in 0 3) (m in 1 512) (x_fp32 ten host f32) (y_out ten host f32)
+          (apart y_out x_fp32)) t)
+      (make-verbspec "SERVE_TP_SELFTEST_INFO" "serve" "as_engine_get_tp_selftest_info" '((eng h)) t)
+      (make-verbspec "SERVE_LAST_STEP_USED_GRAPH" "serve" "as_engine_last_step_used_graph" '((eng h)) t)
+      (make-verbspec "SERVE_GRAPH_CAPTURES" "serve" "as_engine_graph_captures" '((eng h)) t)
+      (make-verbspec "SERVE_TEST_SAMPLE_ROWS" "serve" "as_engine_test_sample_rows"
+        '((logits ten host bf16) (num_rows in 1 256) (vocab_size in 1 2097152) (sample_temp ten host f32)
+          (sample_top_p ten host f32) (sample_top_k ten host i32) (sample_seed ten host u64) (sample_abs_pos ten host i32)
+          (out_sampled_tokens ten host i32) (holds logits (* num_rows vocab_size)) (holds sample_temp num_rows)
+          (holds sample_top_p num_rows) (holds sample_top_k num_rows) (holds sample_seed num_rows)
+          (holds sample_abs_pos num_rows) (holds out_sampled_tokens num_rows)
+          (apart out_sampled_tokens logits sample_temp sample_top_p sample_top_k sample_seed sample_abs_pos)) t)
+      (make-verbspec "SERVE_ENGINE_CLEAR_SEQ_SLOT" "serve" "as_engine_clear_seq_slot" '((eng h) (seq_slot in 0 255)) t)))
+
+  ;; as_ffi_* bindings, which take the same pointer as an integer handle.
+  (def- serve-ffi-specs () -> (list VerbSpec)
+    (list
+      (make-verbspec "SERVE_CREATE" "serve" "as_ffi_create" `((model_dir s) (mem_util_milli in 1 1000) ,@(as-create)) t)
+      (make-verbspec "SERVE_DESTROY" "serve" "as_ffi_destroy" '((eng h0)) t)
+      (make-verbspec "SERVE_GET_INFO" "serve" "as_ffi_get_info" '((eng h) (field_idx in 0 14)) t)
+      ;; Step mode 0 is mixed, 1 pure decode and 2 a cascade.
+      (make-verbspec "SERVE_RESET_STEP" "serve" "as_ffi_reset_step" `(,@(as-slot) (is_pure_decode in 0 2)) t)
+      (make-verbspec "SERVE_SET_PURE_DECODE" "serve" "as_ffi_set_pure_decode" `(,@(as-slot) (is_pure_decode in 0 2)) t)
+      (make-verbspec "SERVE_UNIX_TIME_SEC" "serve" "as_ffi_unix_time_sec" nil nil)
+      (make-verbspec "SERVE_ADD_BLOCK_DELTA" "serve" "as_ffi_add_block_delta"
+        `(,@(as-slot) (seq_slot in 0 255) (logical_blk in 0 2559) (phys_blk in 0 2147483647)) t)
+      ;; The token id only counts without a previous output to read it from.
+      (make-verbspec "SERVE_ADD_TOKEN" "serve" "as_ffi_add_token"
+        `(,@(as-slot) (tok_id i64) (pos in 0 2147483647) (seq_slot in 0 255) (prev_out_idx in -1 255)
+          (need (or (<= 0 prev_out_idx) (in tok_id 0 2147483647)) "tok_id is negative or too large")) t)
+      (make-verbspec "SERVE_ADD_DECODE_ROW" "serve" "as_ffi_add_decode_row"
+        `(,@(as-slot) (seq_slot in 0 255) (kv_len in 1 2147483647)) t)
+      (make-verbspec "SERVE_ADD_PREFILL_SEQ" "serve" "as_ffi_add_prefill_seq"
+        `(,@(as-slot) (seq_slot in 0 255) (tok_off in 0 4096) (tok_len in 1 4096) (kv_len in 1 2147483647)) t)
+      (make-verbspec "SERVE_ADD_LOGITS_ROW" "serve" "as_ffi_add_logits_row"
+        `(,@(as-slot) (tok_idx in 0 4095) (temp_milli in 0 1000000) (top_p_milli in 1 1000) (top_k in 0 2147483647)
+          (seed i64) (abs_pos in 0 2147483647)) t)
+      (make-verbspec "SERVE_LAUNCH" "serve" "as_ffi_launch" (as-slot) t)
+      (make-verbspec "SERVE_WAIT" "serve" "as_ffi_wait" (as-slot) t)
+      (make-verbspec "SERVE_GET_SAMPLED" "serve" "as_ffi_get_sampled" `(,@(as-slot) (out_idx in 0 255)) t)
+      (make-verbspec "SERVE_FFI_GPU_MEM_USED" "serve" "as_ffi_gpu_mem_used" '((eng h0)) t)
+      (make-verbspec "SERVE_MAX_BLOCK_DELTAS" "serve" "as_ffi_max_block_deltas" nil nil)
+      (make-verbspec "SERVE_MAX_BLOCKS_PER_SEQ" "serve" "as_ffi_max_blocks_per_seq" nil nil)
+      (make-verbspec "SERVE_COMPILE_FSM" "serve" "as_ffi_compile_fsm" '((eng h) (schema_json s)) t)
+      (make-verbspec "SERVE_FSM_RELEASE" "serve" "as_ffi_fsm_release" '((eng h) (schema_id in 0 31)) t)
+      ;; Schema -1 unbinds. Initial states -1, -2 and -3 are dead, done and the schema's own start state.
+      (make-verbspec "SERVE_BIND_FSM" "serve" "as_ffi_bind_fsm"
+        `(,@(as-slot) (seq_slot in 0 255) (schema_id in -1 31) (init_state in -3 2147483647)) t)
+      (make-verbspec "SERVE_FSM_START_STATE" "serve" "as_ffi_fsm_start_state" '((eng h) (schema_id in 0 31)) t)
+      ;; A dead or finished state and an unknown token are answers of the automaton, not errors.
+      (make-verbspec "SERVE_FSM_ADVANCE_HOST" "serve" "as_ffi_fsm_advance_host"
+        '((eng h) (schema_id in 0 31) (cur_state i64) (tok_id i64)) t)
+      ;; The engine judges the token and the probability, of which it only takes 1000: a bad one also has to spoil the
+      ;; slot, so that a step short of one draft can't launch.
+      (make-verbspec "SERVE_SPEC_ADD_DRAFT" "serve" "as_ffi_spec_add_draft"
+        `(,@(as-slot) (draft_tok i64) (prob_milli i64)) t)
+      (make-verbspec "SERVE_SPEC_ACCEPTED_CNT" "serve" "as_ffi_spec_get_accepted_cnt" (as-slot) t)
+      (make-verbspec "SERVE_SPEC_ACCEPTED_TOK" "serve" "as_ffi_spec_get_accepted_tok" `(,@(as-slot) (idx in 0 8)) t)
+      (make-verbspec "SERVE_CREATE_TP" "serve" "as_ffi_create_tp"
+        `((model_dir s) (mem_util_milli in 1 1000) ,@(as-create) (tp_size in 1 2) (transport_mode in 0 3)
+          (enable_mb_overlap in -1 1) (default "" (devices_csv s0))) t)
+      (make-verbspec "SERVE_GET_TP_INFO" "serve" "as_ffi_get_tp_info" '((eng h) (field_idx in 0 10)) t)
+      (make-verbspec "SERVE_CLEAR_SEQ_SLOT" "serve" "as_ffi_clear_seq_slot" '((eng h) (seq_slot in 0 255)) t)))
+
+  ;; Every migrated binding, in family order.
+  (def media-verb-specs () -> (list VerbSpec)
+    (append (diffusion-specs)
+            (append (vlm-specs) (append (embed-specs) (append (serve-engine-specs) (serve-ffi-specs))))))
+
+  ;; Finds a verb by exact wire name.
+  (def- spec-of ((specs (list VerbSpec)) (name str)) -> any
+    (cond
+      ((null specs) nil)
+      ((equal (verbspec-name (car specs)) name) (car specs))
+      (t (spec-of (cdr specs) name))))
+
+  ;; Maps an engine status onto the contract codes. Zero stays empty, because a
+  ;; caller that sees a code should be looking at a failure.
+  (def media-status-code ((family str) (status i64)) -> str
+    (cond
+      ((fx= status 0) "")
+      ((or (fx= status -100) (and (equal family "embed") (fx= status -9))) "ERR_SESSION_POISONED")
+      ((or (fx= status -101) (fx= status -200)
+           (and (equal family "diffusion") (or (fx= status -5) (fx= status -6)))
+           (and (equal family "embed") (or (fx= status -4) (fx= status -25)))) "ERR_CUDA")
+      ((or (and (equal family "diffusion") (fx= status -4))
+           (and (equal family "vlm") (fx= status -5))
+           (and (equal family "embed") (or (fx= status -3) (fx= status -6)))) "ERR_OOM")
+      ((or (and (equal family "vlm") (fx= status -2))
+           (and (equal family "embed") (or (fx= status -13) (fx= status -18)))) "ERR_SHAPE")
+      ((or (and (equal family "diffusion") (or (fx= status -2) (fx= status -3)))
+           (and (equal family "vlm") (or (fx= status -4) (fx= status -8)))
+           (and (equal family "embed") (fx<= status -20) (fx>= status -23))) "ERR_NOT_FOUND")
+      ((and (equal family "vlm") (or (fx= status -3) (fx= status -7))) "ERR_INTERNAL")
+      (t "ERR_INVALID_ARG")))
+
+  ;; Allocation family for a symbol the zero-allocation replay gate audits. Host
+  ;; families run 0..6 as the interposer numbered them, and CUPTI families come
+  ;; back offset by ten, so one integer names either side without colliding.
+  (def media-alloc-family ((sym str)) -> i64
+    (cond
+      ((equal sym "malloc") 0)
+      ((equal sym "calloc") 1)
+      ((equal sym "realloc") 2)
+      ((equal sym "posix_memalign") 3)
+      ((equal sym "aligned_alloc") 4)
+      ((equal sym "mmap") 5)
+      ((equal sym "sbrk") 6)
+      ((or (equal sym "cudaHostAlloc") (equal sym "cudaMallocHost")) 12)
+      ((s/contains sym "MallocAsync") 14)
+      ((s/starts-with sym "cudaMalloc") 10)
+      ((s/starts-with sym "cudaFree")
+       (cond
+         ((s/contains sym "Async") 15)
+         ((s/contains sym "Host") 13)
+         (t 11)))
+      ((or (s/starts-with sym "cuMemAlloc") (s/starts-with sym "cuArrayCreate")
+           (s/starts-with sym "cuMipmapped")) (if (s/contains sym "Async") 18 16))
+      ((or (s/starts-with sym "cuMemFree") (s/starts-with sym "cuArrayDestroy"))
+       (if (s/contains sym "Async") 18 17))
+      ((or (s/starts-with sym "cuMemCreate") (s/starts-with sym "cuMemMap")
+           (s/starts-with sym "cuMemUnmap") (s/starts-with sym "cuMemRelease")
+           (s/starts-with sym "cuMemAddress")) 19)
+      (t -1)))
+
+  ;; Size rounded up to the arena's 256 bytes. It may exceed 64 bits, which the caller checks.
+  (def media-align256 ((n int)) -> int (* (/ (+ n 255) 256) 256))
+
+  ;; Language-model bucket table from the embed engine, smallest first.
+  (def- lm-buckets () -> (list i64)
+    (list 64 128 192 256 384 512 768 1024 1536 2048 3072 4096 6144 8192 12288 16384))
+
+  ;; Smallest bucket that holds n tokens, or 0 past the largest bucket.
+  (def- pick-bucket ((buckets (list i64)) (n i64)) -> i64
+    (cond
+      ((null buckets) 0)
+      ((fx>= (car buckets) n) (car buckets))
+      (t (pick-bucket (cdr buckets) n))))
+
+  ;; The embed engine's bucket choice, kept pure so planners can call it off GPU.
+  (def media-pick-lm-bucket ((n i64)) -> i64 (pick-bucket (lm-buckets) n))
+
+  ;; Round half to even for n / f, which is what the reference resize does.
+  (def- round-half-even-div ((n i64) (f i64)) -> i64
+    (let* ((q (fx/ n f)) (r (fxmod n f)) (r2 (fx* r 2)))
+      (cond
+        ((fx< r2 f) q)
+        ((fx> r2 f) (fx+ q 1))
+        ((fx= (fxmod q 2) 0) q)
+        (t (fx+ q 1)))))
+
+  ;; Floor of a nonnegative f64 as an i64.
+  (def- f64-floor-pos ((x f64)) -> i64
+    (let ((v (f64->int x))) (if (fixnump v) (fx+ v 0) 0)))
+
+  ;; Ceiling of a nonnegative f64 as an i64.
+  (def- f64-ceil-pos ((x f64)) -> i64
+    (let ((q (f64-floor-pos x))) (if (f64> x (f64 q)) (fx+ q 1) q)))
+
+  ;; One side of the VLM smart resize: round to multiples of 28, then scale the
+  ;; whole image when that lands outside the pixel budget. -1 rejects the image.
+  (def- smart-resize-side ((h i64) (w i64) (min-px i64) (max-px i64) (want-h bool)) -> i64
+    (let ((mn (if (fx< h w) h w))
+          (mx (if (fx> h w) h w)))
+      (if (or (fx<= h 0) (fx<= w 0) (fx<= min-px 0) (fx< max-px min-px)
+              (fx>= (fx/ (fx- mx 1) 200) mn))
+        -1
+        (let* ((hb0 (fx* (round-half-even-div h 28) 28))
+               (wb0 (fx* (round-half-even-div w 28) 28))
+               (hf (f64 h))
+               (wf (f64 w)))
+          (cond
+            ((and (fx> hb0 0) (fx> wb0 (fx/ max-px hb0)))
+             (let* ((beta (f64sqrt (f64/ (f64* hf wf) (f64 max-px))))
+                    (hb (fx* (f64-floor-pos (f64/ (f64/ hf beta) 28.0)) 28))
+                    (wb (fx* (f64-floor-pos (f64/ (f64/ wf beta) 28.0)) 28))
+                    (v (if want-h hb wb)))
+               (if (fx< v 28) 28 v)))
+            ((or (fx= hb0 0) (fx= wb0 0) (fx<= wb0 (fx/ (fx- min-px 1) hb0)))
+             (let* ((beta (f64sqrt (f64/ (f64 min-px) (f64* hf wf))))
+                    (hb (fx* (f64-ceil-pos (f64/ (f64* hf beta) 28.0)) 28))
+                    (wb (fx* (f64-ceil-pos (f64/ (f64* wf beta) 28.0)) 28)))
+               (if want-h hb wb)))
+            (t (if want-h hb0 wb0)))))))
+
+  ;; Resized (height . width) for a VLM image, or (-1 . -1) when it's rejected.
+  (def media-smart-resize ((h i64) (w i64) (min-px i64) (max-px i64)) -> (pair i64 i64)
+    (cons (smart-resize-side h w min-px max-px t) (smart-resize-side h w min-px max-px nil)))
+
+  ;; ---- Presets ----
+
+  ;; VlmModelConfig of Qwen2.5-VL 7B at a precision, and of SigLIP SO400M at 384 pixels.
+  (def- vlm-qwen25 ((precision int)) -> str
+    (cat "0 " (str precision) " 32 1280 16 80 3420 3424 14 2 2 112 28 3584 18944 28 4 128 152064 0 2048 16 32768 512 16384"
+         " 4096 8192 8 4096 64 4096 2048 67108864 25165824 20971520 3136 12845056"))
+  (def- vlm-siglip () -> str
+    (cat "1 0 27 1152 16 72 4304 4304 14 1 1 384 0 0 0 0 0 0 0 0 0 0 0 27 11664 16 0 16 0 16 4096 0 67108864 25165824"
+         " 20971520 147456 147456"))
+
+  ;; AeModelConfig of an embed preset verb, or nil for another verb.
+  (def- embed-preset ((name str)) -> any
+    (cond
+      ((equal name "EMBED_CONFIG_QWEN3_0_6B")
+       (cat "1 0 0 1 1 0 1 1 28 1024 16 8 128 3072 151669 8192 151643 151643 0 1e-6 1000000 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+            " 0 0 0 0 1024 32 0 0 0 0 0 0"))
+      ((equal name "EMBED_CONFIG_QWEN3_4B")
+       (cat "1 0 0 1 1 0 0 1 36 2560 32 8 128 9728 151669 8192 151643 151643 0 1e-6 1000000 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+            " 0 0 0 0 2560 32 0 0 0 0 0 0"))
+      ((equal name "EMBED_CONFIG_ROBERTA_LARGE")
+       (cat "2 1 0 0 0 1 0 1 24 1024 16 16 64 4096 50265 512 1 2 514 1e-5 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1024 1024"
+            " 0 0 0 0 0 0"))
+      ((equal name "EMBED_CONFIG_SIGLIP2_SO400M_384")
+       (cat "3 3 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 1e-6 0 27 1152 4304 16 72 80 14 1 1 27 0 0 0 0 0 0 0 0 0 0 1152 1152"
+            " 0.5 0.5 0.5 0.5 0.5 0.5"))
+      ((equal name "EMBED_CONFIG_QWEN3_VL_8B")
+       (cat "4 0 0 1 1 0 0 1 36 4096 32 8 128 12288 151936 8704 151643 151645 0 1e-6 5000000 27 1152 4304 16 72 80 16 2 2 48"
+            " 151655 151652 151653 8 16 24 3 24 20 20 4096 64 0.5 0.5 0.5 0.5 0.5 0.5"))
+      (t nil)))
+
+  ;; ---- Dispatch ----
+
+  ;; Checked arena arithmetic in unsigned 64-bit words. Overflow is an error rather than a wrapped slab, which is
+  ;; the whole point of the old add and mul helpers.
+  (def- arena-size ((v int)) -> (pair sym any)
+    (if (<= v 18446744073709551615) (ok (str v)) (err "ERR_OOM" "arena size past 64 bits")))
+
+  ;; Verbs this module can answer itself, because they never needed a GPU: bucket
+  ;; and arena planning, smart resize, presets, limits and allocation families.
+  ;; Anything else returns nil and goes to the bound engine.
+  (def- pure-verb ((name str) (a Args)) -> any
+    (cond
+      ((equal name "EMBED_PICK_LM_BUCKET")
+       (let ((b (media-pick-lm-bucket (small a 'n_tokens))))
+         (if (fx= b 0) (err "ERR_SHAPE" "token count past the largest bucket") (ok (str b)))))
+      ((equal name "VLM_SMART_RESIZE")
+       (let ((r (media-smart-resize (small a 'h_in) (small a 'w_in) (small a 'min_pixels) (small a 'max_pixels))))
+         (if (fx< (car r) 0) (err "ERR_SHAPE" "image geometry rejected by smart resize")
+           (ok (cat (str (car r)) " " (str (cdr r)))))))
+      ((equal name "VLM_ARENA_ALIGN256") (arena-size (media-align256 (args-value a 'n))))
+      ((equal name "VLM_ARENA_ADD") (arena-size (+ (args-value a 'a) (args-value a 'b))))
+      ((equal name "VLM_ARENA_MUL") (arena-size (* (args-value a 'a) (args-value a 'b))))
+      ;; Its schema already applied every rule.
+      ((equal name "VLM_ARENA_VALIDATE_CONFIG") (ok "1"))
+      ((equal name "DIFFUSION_ALLOC_FAMILY")
+       (let* ((sym (car (args-texts a))) (f (media-alloc-family sym)))
+         (if (fx< f 0) (err "ERR_NOT_FOUND" (cat "not an audited allocator: " sym)) (ok (str f)))))
+      ((equal name "SERVE_MAX_BLOCK_DELTAS") (ok "8192"))
+      ((equal name "SERVE_MAX_BLOCKS_PER_SEQ") (ok "2560"))
+      ((equal name "VLM_ARENA_PRESET_SIGLIP") (ok (vlm-siglip)))
+      ((equal name "VLM_ARENA_PRESET_QWEN25") (ok (vlm-qwen25 (args-value a 'precision))))
+      ((equal name "EMBED_RUNTIME_OPTS_DEFAULT") (ok "0 0 16384 256 32 41472 10368 31850496"))
+      (t (let ((p (embed-preset name))) (if (null p) nil (ok p))))))
+
+  ;; A value whose schema keeps it in 32 bits.
+  (def- small ((a Args) (name any)) -> i64
+    (let ((v (args-value a name))) (if (fixnump v) (fx+ v 0) (error "schema value past 32 bits"))))
+
+  ;; Device list of SERVE_CREATE_TP: empty for the first devices, else one id in 0..63 per rank, none twice.
+  ;; Returns "" or what is wrong with it.
+  (def- devices-bad ((csv str) (ranks int)) -> str
+    (let ((ids (if (equal csv "") nil (device-ids (s/split-char csv 44)))))
+      (cond
+        ((equal csv "") "")
+        ((member -1 ids) "argument devices_csv needs device ids 0 to 63 between commas")
+        ((not (= (len ids) ranks)) "argument devices_csv needs one id per rank, or none")
+        ((and (pairp (cdr ids)) (= (car ids) (car (cdr ids)))) "argument devices_csv repeats a device id")
+        (t ""))))
+
+  ;; Device ids of the list's entries, -1 for a bad one.
+  (def- device-ids ((xs (list str))) -> (list int)
+    (if (null xs) nil
+      (let ((v (s/parse-uint (car xs)))) (cons (if (or (null v) (> v 63)) -1 v) (device-ids (cdr xs))))))
+
+  ;; Destroys, slot and schema releases, disarming of the allocation gates and last-error reads
+  ;; stay available on a poisoned session, because teardown is how a caller recovers from one.
+  (def- poison-exempt ((name str)) -> bool
+    (or (s/contains name "DESTROY")
+        (pairp (member name '("DIFFUSION_LAST_ERROR" "DIFFUSION_ALLOC_GUARD_DISARM" "DIFFUSION_CUPTI_DISARM"
+                              "DIFFUSION_CUPTI_HOST_DISARM" "DIFFUSION_CUPTI_UNSUBSCRIBE" "VLM_SEQ_FREE"
+                              "EMBED_ABORT_SLOT" "EMBED_RELEASE_SLOT"
+                              "EMBED_FFI_ABORT_SLOT" "EMBED_FFI_RELEASE_SLOT" "SERVE_FSM_RELEASE")))))
+
+  ;; The shared verb handler. The schema is checked before anything reaches a GPU, the
+  ;; pure verbs are answered here, and the rest goes to the engine by binding name.
+  (def- (dispatch-spec !e) ((engine (fn (SubmodCall) any !e)) (st RtState) (spec VerbSpec) (toks (list str)))
+    -> (pair sym any) (!ffi !e)
+    (let ((name (verbspec-name spec)))
+      (if (and (rtstate-poisoned st) (not (poison-exempt name))) (poisoned-err name)
+        (let ((r (check-args st name (verbspec-schema spec) toks)))
+          (if (eq (car r) 'err) r
+            (let* ((a (cdr r)) (pure (pure-verb name a)) (call (engine-call st name (verbspec-binding spec) a))
+                   (bad (if (equal name "SERVE_CREATE_TP") (devices-bad (nth 1 (args-texts a)) (args-value a 'tp_size)) "")))
+              (cond
+                ((not (equal bad "")) (err "ERR_INVALID_ARG" (cat name ": " bad)))
+                ((not (null pure)) pure)
+                ((and (verbspec-needs-cuda spec) (not (rtstate-is-cuda st)))
+                 (err "ERR_NO_CUDA" (cat name " needs a CUDA context")))
+                ((equal name "SERVE_VERIFY_AWQ_GEMM") (verify-gemm engine st a call))
+                (t (ask-engine engine call)))))))))
+
+  ;; Runs SERVE_VERIFY_AWQ_GEMM, which reads [m, K] floats and writes [m, N]. Its C prototype has neither K nor N, so the
+  ;; engine is asked for them first: "awq-proj-dims" takes the engine, layer and projection and replies "K N", the
+  ;; widths over all ranks.
+  (def- (verify-gemm !e) ((engine (fn (SubmodCall) any !e)) (st RtState) (a Args) (call SubmodCall)) -> (pair sym any) !e
+    (let* ((ids (list (args-value a 'eng) (args-value a 'layer_idx) (args-value a 'proj_id))) (m (args-value a 'm))
+           (toks (list (str (nth 0 ids)) (str (nth 1 ids)) (str (nth 2 ids))))
+           (r (ask-engine engine (make-submodcall "SERVE_VERIFY_AWQ_GEMM" "awq-proj-dims" toks ids nil nil nil
+                                                  (rtstate-device st) (rtstate-stream st))))
+           (kn (if (eq (car r) 'ok) (s/split-char (cdr r) 32) nil))
+           (k (if (fx= (len kn) 2) (s/parse-uint (nth 0 kn)) nil)) (n (if (fx= (len kn) 2) (s/parse-uint (nth 1 kn)) nil)))
+      (cond
+        ((eq (car r) 'err) r)
+        ((or (null k) (null n) (= k 0) (= n 0)) (err "ERR_INTERNAL" "engine returned malformed AWQ projection widths"))
+        ((or (< (args-value a 'x_fp32) (* m k)) (< (args-value a 'y_out) (* m n)))
+         (err "ERR_SHAPE" (cat "SERVE_VERIFY_AWQ_GEMM: x_fp32 needs " (str m) " rows of " (str k) " and y_out " (str m) " of " (str n))))
+        (t (ask-engine engine call)))))
+
+  ;; Dispatches one wire verb. A name this module doesn't serve gives nil, even under one
+  ;; of its prefixes, because the runtime has VLM_* verbs of its own.
+  (def (submods-media-try-dispatch !e) ((engine (fn (SubmodCall) any !e)) (st RtState) (name str) (args (list str)))
+    -> any (!ffi !e)
+    (let ((spec (spec-of (media-verb-specs) name))) (if (null spec) nil (dispatch-spec engine st spec args))))
+
+  ;; Wire names of every verb this module registers.
+  (def- names-of ((specs (list VerbSpec)) (acc (list str))) -> (list str)
+    (if (null specs) (reverse acc) (names-of (cdr specs) (cons (verbspec-name (car specs)) acc))))
+
+  ;; The full verb list, for the wire layer's help and completeness checks.
+  (def submods-media-verb-names () -> (list str) (names-of (media-verb-specs) nil))
+
+  ;; Registers one handler per binding, each closing over its own spec and the engine.
+  (def- (register-specs !e) ((reg VerbRegistry) (engine (fn (SubmodCall) any !e)) (specs (list VerbSpec)))
+    -> VerbRegistry (!ffi !e)
+    (if (null specs)
+      reg
+      (let ((spec (car specs)))
+        (register-specs
+          (verb-register! reg (verbspec-name spec)
+                          (lambda ((st RtState) (args (list str))) -> (pair sym any)
+                            (dispatch-spec engine st spec args)))
+          engine
+          (cdr specs)))))
+
+  ;; Entrypoint the wire layer calls. It claims exact names only.
+  (def (register-submods-media-verbs! !e) ((reg VerbRegistry) (engine (fn (SubmodCall) any !e))) -> VerbRegistry (!ffi !e)
+    (register-specs reg engine (media-verb-specs))))

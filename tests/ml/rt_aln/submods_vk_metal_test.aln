@@ -1,0 +1,841 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/rt_aln/submods_vk_metal_test.aln -- Tests of the Vulkan and Metal backends in ext/ml/rt_aln/submods/.
+;;;
+;;; The pure part checks the struct layouts against literal Khronos registry offsets, the packed bytes, device
+;;; selection, both op planners and the Metal encoder planner. The native part links a driver (the quoted forms at the
+;;; end of this file) against the vendor doubles of submods_gpu_doubles.aln. It needs a C linker and reports a skip
+;;; without one.
+;;;
+;;; Usage: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/submods tests/ml/rt_aln/submods_vk_metal_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import submods_vk_core :as c)
+(import submods_gpu_doubles :as gd)
+
+;; Stops the test when a check fails.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "submods_vk_metal: " label))))
+
+;; Stops the test when two values differ, showing both.
+(def- same ((label str) (got any) (want any)) -> bool
+  (check (cat label ": got " (format-sexp got) ", want " (format-sexp want)) (equal got want)))
+
+;; ---- Khronos layouts ----
+
+;; Struct sizes and field offsets of the Khronos registry on LP64 targets, written out by hand: name, size, sType or
+;; -1, then field and offset pairs.
+(def- registry-rows () -> (list any)
+  '(("VkApplicationInfo" 48 0 "pNext" 8 "pApplicationName" 16 "applicationVersion" 24 "pEngineName" 32 "engineVersion" 40
+     "apiVersion" 44)
+    ("VkInstanceCreateInfo" 64 1 "flags" 16 "pApplicationInfo" 24 "enabledLayerCount" 32 "ppEnabledLayerNames" 40
+     "enabledExtensionCount" 48 "ppEnabledExtensionNames" 56)
+    ("VkDeviceQueueCreateInfo" 40 2 "flags" 16 "queueFamilyIndex" 20 "queueCount" 24 "pQueuePriorities" 32)
+    ("VkDeviceCreateInfo" 72 3 "flags" 16 "queueCreateInfoCount" 20 "pQueueCreateInfos" 24 "enabledLayerCount" 32
+     "ppEnabledLayerNames" 40 "enabledExtensionCount" 48 "ppEnabledExtensionNames" 56 "pEnabledFeatures" 64)
+    ("VkSubmitInfo" 72 4 "waitSemaphoreCount" 16 "pWaitSemaphores" 24 "pWaitDstStageMask" 32 "commandBufferCount" 40
+     "pCommandBuffers" 48 "signalSemaphoreCount" 56 "pSignalSemaphores" 64)
+    ("VkMemoryAllocateInfo" 32 5 "allocationSize" 16 "memoryTypeIndex" 24)
+    ("VkFenceCreateInfo" 24 8 "flags" 16)
+    ("VkBufferCreateInfo" 56 12 "flags" 16 "size" 24 "usage" 32 "sharingMode" 36 "queueFamilyIndexCount" 40
+     "pQueueFamilyIndices" 48)
+    ("VkShaderModuleCreateInfo" 40 16 "flags" 16 "codeSize" 24 "pCode" 32)
+    ("VkPipelineShaderStageCreateInfo" 48 18 "flags" 16 "stage" 20 "module" 24 "pName" 32 "pSpecializationInfo" 40)
+    ("VkComputePipelineCreateInfo" 96 29 "flags" 16 "stage" 24 "layout" 72 "basePipelineHandle" 80 "basePipelineIndex" 88)
+    ("VkPipelineLayoutCreateInfo" 48 30 "flags" 16 "setLayoutCount" 20 "pSetLayouts" 24 "pushConstantRangeCount" 32
+     "pPushConstantRanges" 40)
+    ("VkDescriptorSetLayoutCreateInfo" 32 32 "flags" 16 "bindingCount" 20 "pBindings" 24)
+    ("VkDescriptorPoolCreateInfo" 40 33 "flags" 16 "maxSets" 20 "poolSizeCount" 24 "pPoolSizes" 32)
+    ("VkDescriptorSetAllocateInfo" 40 34 "descriptorPool" 16 "descriptorSetCount" 24 "pSetLayouts" 32)
+    ("VkWriteDescriptorSet" 64 35 "dstSet" 16 "dstBinding" 24 "dstArrayElement" 28 "descriptorCount" 32 "descriptorType" 36
+     "pImageInfo" 40 "pBufferInfo" 48 "pTexelBufferView" 56)
+    ("VkCommandPoolCreateInfo" 24 39 "flags" 16 "queueFamilyIndex" 20)
+    ("VkCommandBufferAllocateInfo" 32 40 "commandPool" 16 "level" 24 "commandBufferCount" 28)
+    ("VkCommandBufferBeginInfo" 32 42 "flags" 16 "pInheritanceInfo" 24)
+    ("VkMemoryBarrier" 24 46 "srcAccessMask" 16 "dstAccessMask" 20)
+    ("VkDescriptorSetLayoutBinding" 24 -1 "binding" 0 "descriptorType" 4 "descriptorCount" 8 "stageFlags" 12
+     "pImmutableSamplers" 16)
+    ("VkPushConstantRange" 12 -1 "stageFlags" 0 "offset" 4 "size" 8)
+    ("VkDescriptorPoolSize" 8 -1 "type" 0 "descriptorCount" 4)
+    ("VkDescriptorBufferInfo" 24 -1 "buffer" 0 "offset" 8 "range" 16)
+    ("VkMemoryRequirements" 24 -1 "size" 0 "alignment" 8 "memoryTypeBits" 16)
+    ("VkExtensionProperties" 260 -1 "extensionName" 0 "specVersion" 256)
+    ("VkQueueFamilyProperties" 24 -1 "queueFlags" 0 "queueCount" 4 "timestampValidBits" 8 "minImageTransferGranularity" 12)
+    ("VkMemoryType" 8 -1 "propertyFlags" 0 "heapIndex" 4)
+    ("VkMemoryHeap" 16 -1 "size" 0 "flags" 8)
+    ("VkPhysicalDeviceMemoryProperties" 520 -1 "memoryTypeCount" 0 "memoryTypes" 4 "memoryHeapCount" 260 "memoryHeaps" 264)
+    ("VkPhysicalDeviceLimits" 504 -1 "maxStorageBufferRange" 28 "maxPushConstantsSize" 32 "maxMemoryAllocationCount" 36
+     "maxComputeSharedMemorySize" 216 "maxComputeWorkGroupCount" 220 "maxComputeWorkGroupInvocations" 232
+     "maxComputeWorkGroupSize" 236 "minMemoryMapAlignment" 304 "timestampPeriod" 424)
+    ("VkPhysicalDeviceProperties" 824 -1 "apiVersion" 0 "driverVersion" 4 "vendorID" 8 "deviceID" 12 "deviceType" 16
+     "deviceName" 20 "pipelineCacheUUID" 276 "limits" 296 "sparseProperties" 800)))
+
+;; Compares the computed layouts and the packed sType words with the registry rows.
+(def- check-layouts ((rows (list any))) -> bool
+  (if (null rows) t
+    (let* ((r (car rows)) (name (at r 0)) (bytes (c/vk-pack name nil)))
+      (same (cat name " size") (c/vk-size name) (at r 1))
+      (same (cat name " packed size") (len bytes) (at r 1))
+      (same (cat name " sType") (bytes-u32-at bytes 0) (if (fx< (at r 2) 0) 0 (at r 2)))
+      (check-offsets name (cdr (cdr (cdr r))))
+      (check-layouts (cdr rows)))))
+
+;; Compares field offsets, and that a value packed into the field lands there.
+(def- check-offsets ((name str) (fs (list any))) -> bool
+  (if (null fs) t
+    (let ((f (car fs)) (o (nth 1 fs)))
+      (same (cat name "." f) (c/vk-off name f) o)
+      (if (member f '("extensionName" "deviceName" "pipelineCacheUUID" "limits" "memoryTypes" "memoryHeaps" "stage")) nil
+        (same (cat name "." f " packed") (bytes-u32-at (c/vk-pack name (list f 77)) o) 77))
+      (check-offsets name (cdr (cdr fs))))))
+
+;; ---- Selection ----
+
+;; Little-endian words as a byte string.
+(def- words ((xs (list int))) -> str (bytes-concat (word-strs xs)))
+
+;; Strings of the words.
+(def- word-strs ((xs (list int))) -> (list str) (if (null xs) nil (cons (bytes-u32 (car xs)) (word-strs (cdr xs)))))
+
+;; One VkExtensionProperties record.
+(def- ext-rec ((name str)) -> str (cat name (s/repeat (bytes-byte 0) (fx- 260 (len name)))))
+
+;; Limits record with the given push constant size, invocations, group sizes and shared memory.
+(def- limits ((pc i64) (inv i64) (sx i64) (sy i64) (shared i64)) -> str
+  (let ((z (lambda ((n i64)) -> str (s/repeat (bytes-byte 0) n))))
+    (cat (z 28) (words (list 1000 pc 4096)) (z 176) (words (list shared 0 70000 8 inv sx sy 64)) (z 256))))
+
+;; Device, extension, queue, memory and limit decisions.
+(def- check-selection () -> bool
+  (let ((exts (cat (ext-rec "VK_KHR_a") (ext-rec "VK_KHR_ab") (ext-rec (s/repeat "x" 256)))))
+    (check "extension found" (c/vk-has-ext exts 3 "VK_KHR_ab"))
+    (check "extension prefix is not a match" (not (c/vk-has-ext exts 3 "VK_KHR_")))
+    (check "extension past the count" (not (c/vk-has-ext exts 1 "VK_KHR_ab")))
+    (check "count past the records" (not (c/vk-has-ext exts 9 "VK_KHR_zz")))
+    (same "first compute family" (c/vk-compute-family (words '(1 1 0 0 0 0 2 0 0 0 0 0 6 4 0 0 0 0)) 3) 2)
+    (same "no compute family" (c/vk-compute-family (words '(1 1 0 0 0 0)) 1) nil)
+    (let ((mem (lambda ((n i64) (fs (list int))) -> str (cat (words (list n)) (words fs) (s/repeat (bytes-byte 0) 260)))))
+      (same "cached memory wins" (c/vk-pick-memory (mem 3 '(1 0 6 0 14 0))) 2)
+      (same "coherent memory" (c/vk-pick-memory (mem 2 '(1 0 6 0 14 0))) 1)
+      (same "no coherent memory" (c/vk-pick-memory (mem 2 '(1 0 2 0))) nil))
+    (same "device ranks" (list (c/vk-dev-score 4198400 2 0 0) (c/vk-dev-score 4198400 1 0 0) (c/vk-dev-score 4198400 3 0 0)
+                               (c/vk-dev-score 4198400 4 0 0) (c/vk-dev-score 4198400 0 0 0) (c/vk-dev-score 4198399 2 0 0)
+                               (c/vk-dev-score 4198400 2 nil 0) (c/vk-dev-score 4198400 2 0 nil)) '(5 4 3 2 1 0 0 0))
+    (same "limits and caps" (c/vk-check-limits (limits 40 256 64 16 2048)) #(4096 65535 65535))
+    (check "limits below the minimum"
+      (and (null (c/vk-check-limits (limits 39 256 64 16 2048))) (null (c/vk-check-limits (limits 40 255 64 16 2048)))
+           (null (c/vk-check-limits (limits 40 256 63 16 2048))) (null (c/vk-check-limits (limits 40 256 64 15 2048)))
+           (null (c/vk-check-limits (limits 40 256 64 16 2047)))))
+    (same "buffer sizes" (list (c/vk-buf-size 0 99) (c/vk-buf-size 17 99) (c/vk-buf-size 97 99) (c/vk-buf-size -1 99))
+          '(16 32 nil nil))
+    (same "device names" (list (c/parse-device-name "cpu") (c/parse-device-name "vulkan:0") (c/parse-device-name "metal:2147483647")
+                               (c/parse-device-name "metal:2147483648") (c/parse-device-name "cpu:0") (c/parse-device-name "metal:")
+                               (c/parse-device-name "metalx") (c/parse-device-name "0") (c/parse-device-name "metal:1:2"))
+          '(("cpu" . 0) ("vulkan" . 0) ("metal" . 2147483647) nil nil nil nil nil nil))
+    (same "sanitized name" (c/sanitize-device-name "A b=c\t~") "A_b_c_~")
+    (same "u64 tokens" (list (c/parse-u64 "18446744073709551615") (c/parse-u64 "18446744073709551616") (c/parse-u64 "-1") (c/parse-u64 ""))
+          '(18446744073709551615 nil nil nil))))
+
+;; ---- Planners ----
+
+;; Status of a Vulkan plan, or (push constants gx gy).
+(def- vplan ((k i64) (h any) (lb any) (p (list int))) -> any
+  (let ((r (c/vk-plan k h lb lb (apply vec (append p (list 0 0 0 0 0 0 0 0 0))) 100 7)))
+    (if (fx= (car r) 0) (list (c/vkplan-pcs (cdr r)) (c/vkplan-gx (cdr r)) (c/vkplan-gy (cdr r))) (car r))))
+
+;; Rows (label kernel handles byte sizes parameters result).
+(def- vplan-rows () -> (list any)
+  '(("add" 0 #(1 2 3) #(260 260 260) (65) ((65) 2 1)) ("add aliased" 1 #(1 1 1) #(4 4 4) (1) ((1) 1 1))
+    ("add empty" 0 #(1 2 3) #(0 0 0) (0) 1) ("add short" 0 #(1 2 3) #(8 4 8) (2) -2) ("add huge" 0 #(1 2 3) #(8 8 8) (2147483648) -7)
+    ("group cap" 0 #(1 2 3) #(99999 99999 99999) (12800) ((12800) 100 1))
+    ("rmsnorm" 2 #(1 2 3) #(24 12 24) (2 3 9) ((2 3 9 1) 2 1)) ("rmsnorm unweighted" 2 #(1 0 1) #(24 16 24) (2 3 9) ((2 3 9 0) 2 1))
+    ("rmsnorm alias" 2 #(1 3 3) #(24 24 24) (2 3 9) -2) ("softmax" 3 #(1 1) #(24 24) (2 3) ((2 3) 2 1))
+    ("rope" 4 #(1 2 3 1) #(32 16 16 32) (2 2 4 5) ((2 2 4 1) 1 1)) ("rope odd" 4 #(1 2 3 4) #(99 99 99 99) (1 1 3) -2)
+    ("rope no positions" 4 #(1 2 3 4) #(99 99 99 99) (1 0 2) -2) ("rope alias" 4 #(1 2 3 3) #(99 99 99 99) (1 1 2) -2)
+    ("gemm" 5 #(1 2 3) #(2040 2040 4624) (34 34 15 1 0) ((34 34 15 1 0) 3 3)) ("gemm y cap" 5 #(1 2 3) #(9999 9999 9999) (200 1 1) ((200 1 1 0 0) 1 7))
+    ("gemm k = 0" 5 #(1 2 3) #(0 0 4) (1 1 0) ((1 1 0 0 0) 1 1)) ("gemm alias" 5 #(1 2 2) #(99 99 99) (1 1 1) -2)
+    ("gemv" 6 #(1 2 3) #(12 24 8) (2 3 1) ((2 3 1) 2 1)) ("q8" 7 #(1 2 3 4) #(12 6 8 8) (2 3) ((2 3) 2 1))
+    ("q8 short weights" 7 #(1 2 3 4) #(12 5 8 8) (2 3) -2) ("embed i64" 8 #(1 2 3) #(24 16 16) (2 2 3 2) ((2 2 3 2) 1 1))
+    ("embed i64 ids short" 8 #(1 2 3) #(24 15 16) (2 2 3 2) -2) ("embed kind" 8 #(1 2 3) #(24 16 16) (0 2 3 3) -2)
+    ("q4" 9 #(1 2 3 4) #(16 4 16 8) (2 4 2) ((2 4 2) 2 1)) ("q4 odd group" 9 #(1 2 3 4) #(99 99 99 99) (1 3 3) -2)
+    ("q4 zero group" 9 #(1 2 3 4) #(99 99 99 99) (1 4 0) -2) ("q4 indivisible" 9 #(1 2 3 4) #(99 99 99 99) (1 6 4) -2)
+    ("sdpa" 10 #(1 2 3 4) #(48 64 64 48) (1 2 1 3 3 8 2 7 1) ((6 2 1 2 3 3 8 2 7 1) 6 1))
+    ("sdpa sk > cap" 10 #(1 2 3 4) #(48 64 64 48) (1 2 1 3 9 8 2 7 1) -2) ("sdpa heads" 10 #(1 2 3 4) #(99 99 99 99) (1 3 2 1 1 1 1) -2)
+    ("to f16 odd" 11 #(1 2) #(12 8) (3) ((3) 1 1)) ("to f16 pair padding" 11 #(1 2) #(12 6) (3) -2) ("to f32" 12 #(1 2) #(8 12) (3) ((3) 1 1))
+    ("cast alias" 12 #(1 1) #(8 12) (3) -2) ("copy" 13 #(1 2) #(40 44) (2 2 1 0 5 1 1 7 2) ((2 2 1 0 5 1 1 7 2) 1 1))
+    ("copy overlap" 13 #(1 2) #(99 99) (1 2 2 0 0 2 0 0 1) -2) ("copy plane overlap" 13 #(1 2) #(99 99) (2 2 1 0 2 1 0 2 2) -2)
+    ("copy source end" 13 #(1 2) #(24 99) (2 2 1 0 5 1 1 7 2) -2) ("copy index range" 13 #(1 2) #(99 99) (2 1 1 0 2147483648 0 0 1 0) -7)
+    ("q4 gemm" 14 #(1 2 3 4) #(32 4 16 16) (2 2 4 2) ((2 2 4 2) 4 1)) ("unknown kernel" 15 #(1 2 3) #(9 9 9) (1) -2)
+    ;; Two negative sizes, whose product alone would pass.
+    ("add negative" 0 #(1 2 3) #(9 9 9) (-1) -2) ("rmsnorm negative" 2 #(1 2 3) #(99 99 99) (-2 -3 9) -2) ("softmax negative" 3 #(1 1) #(99 99) (-2 -3) -2)
+    ("rope negative" 4 #(1 2 3 1) #(99 99 99 99) (-2 2 -4 5) -2) ("gemm negative m n" 5 #(1 2 3) #(99 99 99) (-2 -2 0) -2)
+    ("gemm negative k" 5 #(1 2 3) #(99 99 99) (2 2 -1) -2) ("gemm all negative" 5 #(1 2 3) #(99 99 99) (-1 -1 -1) -2)
+    ("gemv negative" 6 #(1 2 3) #(99 99 99) (-2 -3 1) -2) ("q8 negative" 7 #(1 2 3 4) #(99 99 99 99) (-2 -3) -2)
+    ("embed negative" 8 #(1 2 3) #(99 99 99) (-2 -2 -3 0) -2) ("q4 negative" 9 #(1 2 3 4) #(99 99 99 99) (-2 -4 -2) -2)
+    ("sdpa negative" 10 #(1 2 3 4) #(99 99 99 99) (-1 -2 1 3 3 8 2 7 1) -2) ("cast negative" 11 #(1 2) #(99 99) (-2) -2)
+    ("copy negative" 13 #(1 2) #(99 99) (-2 -2 1 0 5 1 1 7 2) -2) ("q4 gemm negative" 14 #(1 2 3 4) #(99 99 99 99) (-2 -2 4 2) -2)))
+
+;; Runs the Vulkan rows.
+(def- check-vplans ((rows (list any))) -> bool
+  (if (null rows) t
+    (let ((r (car rows)))
+      (same (cat "vk " (at r 0)) (vplan (at r 1) (at r 2) (at r 3) (at r 4)) (at r 5))
+      (check-vplans (cdr rows)))))
+
+;; Status of an MTL plan, or its five numbers.
+(def- mplan ((op i64) (ids any) (dts any) (ns any) (p (list int))) -> any
+  (let ((r (c/mtl-plan op ids dts ns (apply vec (append p (list 0 0 0 0 0 0 0 0 0))))))
+    (if (fx= (car r) 0) (let ((q (cdr r))) (list (c/mtlplan-na q) (c/mtlplan-nb q) (c/mtlplan-nc q) (c/mtlplan-no q) (c/mtlplan-aux q)))
+      (car r))))
+
+;; Rows (label op ids dtypes counts extents result).
+(def- mplan-rows () -> (list any)
+  '(("gemm" 0 #(1 2 3 0) #(0 0 0 0) #(6 12 8 0) (2 4 3) (6 12 0 8 0)) ("gemm alias" 0 #(1 2 1 0) #(0 0 0 0) #(9 9 9 0) (1 1 1) -3)
+    ("gemm short" 0 #(1 2 3 0) #(0 0 0 0) #(6 11 8 0) (2 4 3) -2) ("gemv" 1 #(1 2 3 0) #(0 0 0 0) #(3 6 2 0) (2 3) (3 6 0 2 0))
+    ("q8" 2 #(1 2 3 4) #(0 9 0 0) #(3 6 2 2) (2 3) (3 6 2 2 0)) ("q8 alias" 2 #(1 2 3 3) #(0 9 0 0) #(3 6 2 2) (2 3) -3)
+    ("q4" 3 #(1 2 3 4) #(0 9 0 0) #(4 4 4 2) (2 4 2) (4 4 4 2 0)) ("q4 group" 3 #(1 2 3 4) #(0 9 0 0) #(9 9 9 9) (1 4 3) -4)
+    ("rms" 4 #(1 0 3 0) #(0 0 0 0) #(6 0 6 0) (2 3) (6 3 0 6 0)) ("rms weighted" 4 #(1 2 1 0) #(0 0 0 0) #(6 3 6 0) (2 3) (6 3 0 6 1))
+    ("rms alias" 4 #(1 2 2 0) #(0 0 0 0) #(6 6 6 0) (2 3) -3) ("rms empty" 4 #(1 0 3 0) #(0 0 0 0) #(6 0 6 0) (0 3) 1)
+    ("rope" 5 #(1 2 3 1) #(0 0 0 0) #(8 6 6 8) (2 2 4 1) (8 4 4 8 2)) ("rope cache short" 5 #(1 2 3 1) #(0 0 0 0) #(8 5 6 8) (2 2 4 1) -2)
+    ("rope odd" 5 #(1 2 3 1) #(0 0 0 0) #(9 9 9 9) (1 1 3 0) -4) ("softmax" 6 #(1 1 0 0) #(0 0 0 0) #(6 6 0 0) (2 3) (6 0 0 6 0))
+    ("swiglu" 7 #(1 2 3 0) #(0 0 0 0) #(5 5 5 0) (5) (5 5 0 5 0)) ("add short" 9 #(1 2 3 0) #(0 0 0 0) #(5 5 4 0) (5) -2)
+    ("sdpa" 8 #(1 2 3 4) #(0 0 0 0) #(12 16 16 12) (1 2 1 3 3 8 2) (12 16 16 12 0)) ("sdpa heads" 8 #(1 2 3 4) #(0 0 0 0) #(99 99 99 99) (1 3 2 1 1 1 1) -4)
+    ("sdpa empty" 8 #(1 2 3 4) #(0 0 0 0) #(0 0 0 0) (0 2 1 3 3 8 2) 1) ("embed u32" 10 #(1 2 3 0) #(0 3 0 0) #(6 2 4 0) (2 2 3) (6 2 0 4 0))
+    ("embed i32" 10 #(1 2 3 0) #(0 2 0 0) #(6 2 4 0) (2 2 3) (6 2 0 4 1)) ("embed i64" 10 #(1 2 3 0) #(0 4 0 0) #(6 2 4 0) (2 2 3) (6 2 0 4 2))
+    ("embed f32 ids" 10 #(1 2 3 0) #(0 0 0 0) #(6 2 4 0) (2 2 3) -5) ("cast 16" 11 #(1 2 0 0) #(0 7 0 0) #(3 3 0 0) (3) (3 0 0 3 1))
+    ("cast 32" 11 #(1 2 0 0) #(7 0 0 0) #(3 3 0 0) (3) (3 0 0 3 0)) ("cast same" 11 #(1 2 0 0) #(0 0 0 0) #(3 3 0 0) (3) -5)
+    ("generic gemm" 14 #(1 2 0 0) #(0 0 0 0) #(6 12 0 0) (2 4 3) (6 12 0 8 0)) ("generic negative" 14 #(1 2 0 0) #(0 0 0 0) #(6 12 0 0) (-1 4 3) -2)
+    ("no such op" 13 #(1 2 0 0) #(0 0 0 0) #(6 12 0 0) (1) -2) ("gemm negative pair" 0 #(1 2 3 0) #(0 0 0 0) #(9 9 9 0) (-2 -2 0) -2)
+    ("softmax negative pair" 6 #(1 1 0 0) #(0 0 0 0) #(9 9 0 0) (-2 -3) -2) ("generic negative pair" 14 #(1 2 0 0) #(0 0 0 0) #(9 9 0 0) (-1 -1 0) -2)))
+
+;; Results of rechecking plans against buffer handles and byte sizes: 0 run, 1 no work, -2 refused, -6 missing buffer.
+(def- check-buffers () -> bool
+  (let ((go (lambda ((op i64) (half bool) (p any) (plan any) (hs (list int)) (bytes (list int))) -> i64
+              (c/mtl-check-buffers op half (apply vec (append p '(0 0 0 0 0 0 0 0 0))) (apply make-plan plan) hs bytes))))
+    (same "gemm buffers" (list (go 0 nil '(2 4 3) '(6 12 0 8 0) '(1 2 3) '(24 48 32)) (go 0 t '(2 4 3) '(6 12 0 8 0) '(1 2 3) '(12 24 16))
+                               (go 0 nil '(2 4 3) '(6 12 0 8 0) '(1 2 3) '(24 48 31)) (go 0 nil '(2 4 3) '(6 12 0 8 0) '(1 2 1) '(48 48 48))
+                               (go 0 nil '(2 4 3) '(6 12 0 8 0) '(1 0 3) '(24 48 32)) (go 0 nil '(2 4 3) '(6 12 0 8 0) '(1 2 0) '(24 48 32))
+                               (go 0 nil '(2 4 3) '(6 12 0 8 0) '(1 2) '(24 48))) '(0 0 -2 -2 -6 -6 -6))
+    (same "gemm with another call's plan" (go 0 nil '(2 4 0) '(0 0 0 576460752303423488 0) '(1 2 3) '(0 0 32)) -2)
+    (same "rms weights are optional, its input is not"
+      (list (go 4 nil '(2 3) '(6 3 0 6 0) '(1 0 3) '(24 0 24)) (go 4 nil '(2 3) '(6 3 0 6 1) '(1 2 3) '(24 12 24)) (go 4 nil '(2 3) '(6 3 0 6 0) '(0 0 3) '(24 0 24))
+            (go 4 nil '(0 3) '(0 0 0 0 0) '(1 0 3) '(0 0 0))) '(0 0 -6 1))
+    (same "embed ids by kind" (list (go 10 nil '(2 2 3) '(6 2 0 4 2) '(1 2 3) '(24 16 16)) (go 10 nil '(2 2 3) '(6 2 0 4 2) '(1 2 3) '(24 8 16))
+                                    (go 10 nil '(2 2 3) '(6 2 0 4 0) '(1 2 3) '(24 8 16))) '(0 -2 0))
+    (same "cast directions" (list (go 11 nil '(3) '(3 0 0 3 1) '(1 2) '(12 6)) (go 11 nil '(3) '(3 0 0 3 0) '(1 2) '(6 12)) (go 11 nil '(3) '(3 0 0 3 0) '(1 2) '(12 6))) '(0 0 -2))
+    (same "copy" (list (go 12 nil '(2 1 1 0 5 0 0 1 0) '(6 0 0 2 0) '(1 2) '(24 8)) (go 12 nil '(2 1 1 0 5 0 0 1 0) '(6 0 0 2 0) '(1 1) '(24 24))) '(0 -2))
+    (same "no such op" (go 13 nil '(1) '(1 0 0 1 0) '(1) '(4)) -2)))
+
+;; Plan of five numbers.
+(def- make-plan ((a int) (b int) (cc int) (o int) (x int)) -> c/MtlPlan (c/make-mtlplan a b cc o x))
+
+;; Runs the MTL rows.
+(def- check-mplans ((rows (list any))) -> bool
+  (if (null rows) t
+    (let ((r (car rows)))
+      (same (cat "mtl " (at r 0)) (mplan (at r 1) (at r 2) (at r 3) (at r 4) (at r 5)) (at r 6))
+      (check-mplans (cdr rows)))))
+
+;; Metal encoding of an op as (kernel parameter-words grid threads), or its (code . value).
+(def- enc ((op i64) (half bool) (p (list int)) (f0 bool) (no i64) (aux i64) (sg bool) (split i64)) -> any
+  (let ((r (c/mtl-encode op half (apply vec (append p (list 0 0 0 0 0 0 0 0 0))) f0 nil 5 (c/make-mtlplan 0 0 0 no aux) sg split)))
+    (if (not (fx= (car r) 0)) r
+      (let ((e (cdr r))) (list (c/mtlenc-kernel e) (u32-list (c/mtlenc-params e) 0) (c/mtlenc-grid e) (c/mtlenc-tg e))))))
+
+;; Words of a parameter block.
+(def- u32-list ((b str) (o i64)) -> (list i64)
+  (if (fx>= o (len b)) nil (cons (bytes-u32-at b o) (u32-list b (fx+ o 4)))))
+
+;; Kernel choice, parameter words and grids of the Metal ops.
+(def- check-encodes () -> bool
+  (progn
+    (same "enc gemm" (enc 0 nil '(17 33 8) t 561 0 t 0) '(0 (17 33 8 1 0) #(3 2 1) #(16 16 1)))
+    (same "enc gemm f16 simdgroup" (enc 0 t '(65 64 16) nil 4160 0 t 0) '(17 (65 64 16 0 0) #(1 2 1) #(128 1 1)))
+    (same "enc gemm f32 without simdgroup" (enc 0 nil '(65 64 16) nil 4160 0 nil 0) '(0 (65 64 16 0 0) #(4 5 1) #(16 16 1)))
+    (same "enc gemm k = 0" (enc 0 t '(2 3 0) nil 6 0 t 0) '(2 . 12))
+    (same "enc gemv" (enc 1 t '(5 3) t 5 0 t 0) '(3 (5 3 1 0) #(2 1 1) #(128 1 1)))
+    (same "enc q8" (enc 2 nil '(9 3) nil 9 0 nil 0) '(4 (9 3 1 0) #(2 1 1) #(128 1 1)))
+    (same "enc q4" (enc 3 nil '(9 4 2) nil 9 0 nil 0) '(5 (9 4 1 2) #(2 1 1) #(128 1 1)))
+    (same "enc rms" (enc 4 nil '(3 7) nil 21 1 nil 0) '(6 (3 7 5 1) #(3 1 1) #(256 1 1)))
+    (same "enc rope" (enc 5 nil '(3 2 200 6) t 600 0 nil 0) '(7 (3 2 200 1 6) #(2 1 1) #(256 1 1)))
+    (same "enc softmax" (enc 6 nil '(3 7) nil 21 0 nil 0) '(8 (3 7) #(3 1 1) #(256 1 1)))
+    (same "enc sdpa prefill" (enc 8 nil '(1 8 2 99 99 128 64) t 1 0 nil 0) '(9 (1 8 2 99 99 64 5 1 128 1) #(99 2 1) #(128 1 1)))
+    (same "enc sdpa decode" (enc 8 nil '(1 8 2 1 99 128 64) t 1 0 nil 0) '(9 (1 8 2 1 99 64 5 1 128 4) #(4 2 1) #(128 1 1)))
+    (same "enc sdpa forced split" (enc 8 nil '(1 8 2 1 99 128 64) t 1 0 nil 2) '(9 (1 8 2 1 99 64 5 1 128 2) #(2 2 1) #(128 1 1)))
+    (same "enc sdpa no keys" (enc 8 nil '(1 1 1 1 0 4 2) t 2 0 nil 0) '(2 . 8))
+    (same "enc swiglu" (enc 7 nil '(257) nil 257 0 nil 0) '(10 (257) #(2 1 1) #(256 1 1)))
+    (same "enc add" (enc 9 nil '(256) nil 256 0 nil 0) '(11 (256) #(1 1 1) #(256 1 1)))
+    (same "enc embed" (enc 10 nil '(4 100 9) nil 400 2 nil 0) '(12 (4 100 9 2) #(2 1 1) #(256 1 1)))
+    (same "enc casts" (list (car (enc 11 nil '(5) nil 5 1 nil 0)) (car (enc 11 nil '(5) nil 5 0 nil 0))) '(13 14))
+    (same "enc copy" (enc 12 nil '(2 5 33 1 2 3 4 5 6) nil 9 0 nil 0) '(15 (2 5 33 0 1 0 2 0 3 0 4 0 5 0 6 0) #(2 2 2) #(32 4 1)))
+    (same "enc empty" (enc 9 nil '(0) nil 0 0 nil 0) '(1))
+    (same "metal sizes" (list (c/mtl-round-alloc 0) (c/mtl-round-alloc 17) (c/mtl-round-alloc 4096) (c/mtl-round-alloc 4097)) '(16 32 4096 8192))
+    (same "copy extents" (car (c/mtl-copy-extents #(2 1 1 18446744073709551615 1 0 0 1 0) 9 9)) -7)))
+
+;; Runs the driver of this file at an optimization level.
+(def- drive ((dir str) (cc str) (opt str)) -> bool (!io !fs !exec)
+  (gd/run-driver dir cc opt
+    (append (gd/vulkan-double) (append (gd/metal-double) (append (gd/session-kit) (append (scenarios) (metal-scenarios)))))
+    "VK_METAL_DRIVER_PASSED"))
+
+;; Test entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (progn
+    (check-layouts (registry-rows)) (print "[PASS] Khronos layouts: 32 structs, offsets, sizes, sTypes and packed bytes")
+    (check-selection) (print "[PASS] device, queue, memory, extension and limit selection")
+    (check-vplans (vplan-rows)) (check-mplans (mplan-rows)) (check-buffers) (check-encodes) (print "[PASS] Vulkan, MTL and Metal encoder planners")
+    (let ((cc (sh/which "cc")))
+      (if (null cc) (print "[SKIP] native Vulkan and Metal driver: cc not found")
+        (sh/with-temp-dir "submods_vk" (lambda ((dir str)) -> bool (progn (drive dir cc "-O1") (drive dir cc "-O2"))))))
+    0))
+
+;; ---- Native driver source, as data ----
+
+;; Verb, session and Vulkan driver scenarios.
+(def- scenarios () -> (list any)
+  '(
+    ;; ---- Scenarios ----
+
+    ;; Runs a verb through registration, as the runtime will.
+    (def- go ((st k/RtState) (verb str) (args (list any))) -> any !ffi
+      (k/registry-reply (m/register-submods-vk-metal-verbs! (k/registry-for st verb (strs args)))))
+    (def- runs ((st k/RtState) (verb str) (args (list any)) (dst i64)) -> bool !ffi (same verb (ok! verb (go st verb args)) (str dst)))
+    (def- fails ((st k/RtState) (verb str) (args (list any)) (code str) (part str)) -> bool !ffi
+      (let ((r (go st verb args)))
+        (check (cat verb " " (format-sexp args) " fails with " code " " part ": " (format-sexp r))
+          (and (eq (car r) 'err) (equal (k/rterr-code (cdr r)) code) (s/contains (k/rterr-msg (cdr r)) part)))))
+    (def- nan () -> f64 (f64/ 0.0 0.0))
+    (def- inf () -> f64 (f64/ 1.0 0.0))
+
+    ;; Every tensor verb against hand-computed values. Slots are larger than the op so that a write past it shows.
+    (def- verb-values ((st k/RtState)) -> bool !ffi
+      (let* ((a (slot st 0 '(1 2 3 4 5 6))) (b (slot st 0 '(1 0 0 1 1 1))) (at1 (slot st 0 '(1 4 2 5 3 6))) (bt (slot st 0 '(1 0 1 0 1 1)))
+             (o (slot st 0 '(9 9 9 9 7))) (x (slot st 0 '(3 4 2))) (y (slot st 0 '(9 9 19))) (cs1 (slot st 0 '(1 0))) (sn (slot st 0 '(0 1)))
+             (w8 (slot st 9 '(1 254 3 252 5 250))) (sc (slot st 0 '(0.5 2))) (ha (slot st 7 '(15360 16384))) (hb (slot st 7 '(16896 17408)))
+             (hc (slot st 7 '(1 2 3))) (q (slot st 0 '(1 0))) (k (slot st 0 '(1 0 0 1))) (v (slot st 0 '(2 4 6 8)))
+             (z (slot st 0 '(9 9 9 9))) (w4 (slot st 9 '(154 127))) (tab (slot st 0 '(0 1 2 3 4 5))) (cp (slot st 0 '(-1 -1 -1 -1 -1))))
+        (runs st "MTL_GEMM" (list "f32" a b o 2 2 3 0 0) o) (wants "GEMM" st o '(4 5 10 11 7))
+        (runs st "MTL_GEMM" (list "f32" at1 bt o 2 2 3 1 1) o) (wants "GEMM transposed" st o '(4 5 10 11 7))
+        (runs st "MTL_GEMM" (list "f32" a b o 2 2 0 0 0) o) (wants "GEMM empty sum" st o '(0 0 0 0 7))
+        (runs st "MTL_GEMM" (list "f16" ha hb hc 1 1 2 0 0) hc)
+        (same "GEMM f16" (list (ffi-read-u16 (host st hc) 0) (ffi-read-u16 (host st hc) 2)) '(18816 2))
+        (runs st "MTL_GEMV" (list "f32" x a y 2 3 1) y) (wants "GEMV transposed" st y '(17 44 19))
+        (runs st "MTL_GEMV" (list "f32" cs1 k y 2 2 0) y) (wants "GEMV" st y '(1 0 19))
+        (runs st "MTL_Q8_0_GEMV" (list x w8 sc y 2 3) y) (wants "Q8_0" st y '(0.5 -8 19))
+        (runs st "MTL_Q4_G32_GEMV" (list a w4 sc y 1 4 4) y) (wants "Q4 one group" st y '(10.5 -8 19))
+        (runs st "MTL_Q4_G32_GEMV" (list a w4 sc y 1 4 2) y) (wants "Q4 two groups" st y '(36 -8 19))
+        (runs st "MTL_RMSNORM" (list x 0 y 1 2 "0") y) (wants "RMSNorm" st y '(0.8485281374 1.1313708499 19))
+        (runs st "MTL_RMSNORM" (list x sc y 1 2 "+1.25E1") y) (wants "RMSNorm weighted, eps" st y '(0.3 1.6 19))
+        (runs st "MTL_ROPE" (list x cs1 sn y 1 1 2 1 0) y) (wants "RoPE at offset 1" st y '(-4 3 19))
+        (runs st "MTL_ROPE" (list x cs1 sn y 1 1 2 1 1) y) (wants "RoPE inverse" st y '(4 -3 19))
+        (runs st "MTL_SOFTMAX" (list x y 1 2) y) (wants "softmax" st y '(0.2689414214 0.7310585786 19))
+        (runs st "MTL_SWIGLU" (list x x y 2) y) (wants "SwiGLU" st y '(8.5731671414 15.7122206406 19))
+        (runs st "MTL_SDPA" (list q k v z 1 1 1 1 2 2 2 "1.0" 1) z) (wants "SDPA" st z '(3.0757656855 5.0757656855 9 9))
+        (runs st "MTL_SDPA" (list k k v z 1 1 1 2 1 2 2 "1" 1) z) (wants "SDPA causal, no visible key" st z '(0 0 2 4))
+        (runs st "MTL_SDPA" (list b b v o 1 1 1 3 1 1 1 "1" 1) o) (wants "SDPA causal, first rows see nothing" st o '(0 0 2 0 7))
+        (runs st "MTL_ADD" (list x x x 2) x) (wants "in-place add" st x '(6 8 2))
+        (embeds st tab z)
+        (runs st "MTL_CAST" (list x hc 3) hc) (runs st "MTL_CAST" (list hc y 3) y) (wants "cast round trip" st y '(6 8 2))
+        (runs st "MTL_COPY" (list x cp 1 2 1 1 0 1 1 0 2) cp) (wants "strided copy" st cp '(-1 8 -1 2 -1))
+        (runs st "MTL_ADD" (list x x x 0) x) (runs st "MTL_SOFTMAX" (list x y 0 2) y) (wants "empty ops write nothing" st y '(6 8 2))
+        (rejects st a b o x y w8 hc tab)
+        (drops st (list a b at1 bt o x y cs1 sn w8 sc ha hb hc q k v z w4 tab cp))))
+
+    ;; EMBED with each id type, and an id outside the table.
+    (def- embeds ((st k/RtState) (tab i64) (z i64)) -> bool !ffi
+      (let ((i3 (slot st 2 '(2 0))) (u3 (slot st 3 '(0 1))) (l3 (slot st 4 '(1 2))) (neg (slot st 2 '(0 -1))) (big (slot st 4 '(0 4294967296))) (hi (slot st 3 '(3 0))))
+        (runs st "MTL_EMBED" (list tab i3 z 2 2 3) z) (wants "EMBED i32" st z '(4 5 0 1))
+        (runs st "MTL_EMBED" (list tab u3 z 2 2 3) z) (wants "EMBED u32" st z '(0 1 2 3))
+        (runs st "MTL_EMBED" (list tab l3 z 2 2 3) z) (wants "EMBED i64" st z '(2 3 4 5))
+        (fails st "MTL_EMBED" (list tab neg z 2 2 3) "ERR_INVALID_ARG" "out of range [0, 3)")
+        (fails st "MTL_EMBED" (list tab big z 2 2 3) "ERR_INVALID_ARG" "out of range")
+        (fails st "MTL_EMBED" (list tab hi z 2 2 3) "ERR_INVALID_ARG" "out of range")
+        (wants "rejected EMBED writes nothing" st z '(2 3 4 5))
+        (drops st (list i3 u3 l3 neg big hi))))
+
+    ;; Argument errors, in wire order.
+    (def- rejects ((st k/RtState) (a i64) (b i64) (o i64) (x i64) (y i64) (w8 i64) (hc i64) (tab i64)) -> bool !ffi
+      (let ((cuda (k/slot-add st 0 4 t 4096 4096)))
+        (fails st "MTL_ADD" (list a b o) "ERR_INVALID_ARG" "ERR_PARSE: MTL_ADD expects 4 args, got 3")
+        (fails st "MTL_ADD" (list "x" b o "y") "ERR_INVALID_ARG" "bad handle 'x'")
+        (fails st "MTL_ADD" (list 999999 b o "y") "ERR_NOT_FOUND" "ERR_STALE_HANDLE: stale handle 999999")
+        (fails st "MTL_ADD" (list "18446744073709551615" b o "y") "ERR_NOT_FOUND" "stale handle")
+        (fails st "MTL_ADD" (list a hc o 1) "ERR_INVALID_ARG" "has the wrong dtype")
+        (fails st "MTL_ADD" (list a cuda o 1) "ERR_INVALID_ARG" "device buffer")
+        (fails st "MTL_ADD" (list a b o "-1") "ERR_INVALID_ARG" "bad integer '-1'")
+        (fails st "MTL_ADD" (list a b o 4294966784) "ERR_INVALID_ARG" "too large")
+        (fails st "MTL_ADD" (list a b o 6) "ERR_INVALID_ARG" "out of bounds")
+        (fails st "MTL_GEMM" (list "f64" a b o 1 1 1 0 0) "ERR_INVALID_ARG" "dtype must be f32 or f16")
+        (fails st "MTL_GEMM" (list "f32" a b o 1 1 1 2 0) "ERR_INVALID_ARG" "expected 0 or 1, got '2'")
+        (fails st "MTL_GEMM" (list "f32" a b a 1 1 1 0 0) "ERR_INVALID_ARG" "must not alias")
+        (fails st "MTL_GEMM" (list "f16" a b o 1 1 1 0 0) "ERR_INVALID_ARG" "wrong dtype")
+        (fails st "MTL_RMSNORM" (list x 0 y 1 2 "nan") "ERR_INVALID_ARG" "bad float 'nan'")
+        (fails st "MTL_RMSNORM" (list x 0 y 1 2 "1e99") "ERR_INVALID_ARG" "bad float")
+        (bad-floats st x y '("1 2" "" "-" "." "1e" "1e+" "1.2.3" "0x1" "inf" "1-2"))
+        (fails st "MTL_CAST" (list a o 1) "ERR_INVALID_ARG" "unsupported dtype")
+        (fails st "MTL_EMBED" (list tab a o 1 1 1) "ERR_INVALID_ARG" "unsupported dtype")
+        (fails st "MTL_COPY" (list a o 1 1 1 0 0 0 5 0 0) "ERR_INVALID_ARG" "out of bounds")
+        (fails st "MTL_COPY" (list a a 1 1 1 0 0 0 5 0 0) "ERR_INVALID_ARG" "alias")
+        (fails st "MTL_COPY" (list a o 1 1 1 "18446744073709551616" 0 0 0 0 0) "ERR_INVALID_ARG" "bad integer")
+        (same "an MTL_ name without a verb goes unanswered" (list (go st "MTL_NOPE" nil) (m/submods-vk-metal-try-dispatch st "MTL_NOPE" nil)) '(nil nil))
+        (slot-limits st)
+        (same "unrelated verb" (go st "PING" nil) nil)
+        (same "simdgroup off a Metal session" (go st "MTL_SIMDGROUP" '(1)) (if (null (k/rtstate-metal st)) (cons 'ok "0") (cons 'ok "1")))
+        ;; The foreign slot has no memory of its own to free.
+        (let ((tab (k/rtstate-table st)))
+          (ffi-write-i64 tab (fx+ 72 (fx* 64 (fxand cuda 4095))) 0)
+          (ffi-write-i64 tab 0 (fx- (ffi-read-i64-fx tab 0) 1)) (ffi-write-i64 tab 8 (fx- (ffi-read-i64-fx tab 8) 16)))
+        t))
+
+    ;; Sizes a slot can't have. Four bytes times 2^59 elements wrap to 0 in 61-bit fixnums, and 2^62 elements to 2^61.
+    (def- slot-limits ((st k/RtState)) -> bool !ffi
+      (let ((n (ffi-read-i64-fx (k/rtstate-table st) 0)) (code (lambda ((dt i64) (n int)) -> str (k/rterr-code (cdr (m/slot-new st dt n))))))
+        (same "impossible slots" (list (code 42 1) (code 0 -1) (code 0 576460752303423488) (code 1 288230376151711744) (code 9 4611686018427387904) (code 9 1073741825))
+          '("ERR_DTYPE" "ERR_INVALID_ARG" "ERR_OOM" "ERR_OOM" "ERR_OOM" "ERR_OOM"))
+        (same "and none was kept" (ffi-read-i64-fx (k/rtstate-table st) 0) n)))
+
+    ;; Tokens that are not one finite decimal number.
+    (def- bad-floats ((st k/RtState) (x i64) (y i64) (toks (list str))) -> bool !ffi
+      (if (null toks) t
+        (progn (fails st "MTL_RMSNORM" (list x 0 y 1 2 (car toks)) "ERR_INVALID_ARG" "bad float") (bad-floats st x y (cdr toks)))))
+
+    ;; Special values: NaN and infinite rows, FP16 NaN payloads, overflow and subnormals.
+    (def- special-values ((st k/RtState)) -> bool !ffi
+      (let* ((x (slot st 0 (list 1.0 (nan) (f64- 0.0 (inf)) (f64- 0.0 (inf)) (f64- 0.0 (inf)) 2.0))) (y (slot st 0 '(0 0 0 0 0 0)))
+             (g1 (slot st 0 (list (inf) (f64- 0.0 (inf)) -200 200 0 (nan)))) (one (slot st 0 '(1 1 1 1 1 1)))
+             (zero (slot st 0 '(0 0))) (e (slot st 0 '(65519 65520 6.0e-8 -0.0 0.1 1.0e-30))) (h (slot st 7 '(0 0 0 0 0 0))))
+        (runs st "MTL_SOFTMAX" (list x y 3 2) y) (wants "softmax special rows" st y (list (nan) (nan) (nan) (nan) 0 1))
+        (runs st "MTL_SWIGLU" (list g1 one y 6) y) (wants "SwiGLU special" st y (list (inf) 0 0 200 0 (nan)))
+        (runs st "MTL_RMSNORM" (list zero 0 zero 1 2 "0") zero) (wants "RMSNorm of zeros" st zero (list (nan) (nan)))
+        (runs st "MTL_CAST" (list e h 6) h)
+        (same "FP16 rounding" (list (ffi-read-u16 (host st h) 0) (ffi-read-u16 (host st h) 2) (ffi-read-u16 (host st h) 4)
+                                    (ffi-read-u16 (host st h) 6) (ffi-read-u16 (host st h) 8) (ffi-read-u16 (host st h) 10)) '(31743 31744 1 32768 11878 0))
+        (put-all (host st e) 3 '(2139103232 4288684032) 0) (runs st "MTL_CAST" (list e h 2) h)
+        (same "FP16 NaN payloads" (list (ffi-read-u16 (host st h) 0) (ffi-read-u16 (host st h) 2)) '(32257 65281))
+        (runs st "MTL_CAST" (list h e 2) e) (same "FP32 NaN payloads" (list (ffi-read-u32 (host st e) 0) (ffi-read-u32 (host st e) 4)) '(2143297536 4292878336))
+        (drops st (list x y g1 one zero e h))))
+
+    ;; ---- CPU and Vulkan cross-check ----
+
+    ;; n reproducible values in [-2, 2) with 10 fraction bits.
+    (def- noise ((seed i64) (n i64)) -> (list f64)
+      (if (fx<= n 0) nil
+        (let ((s1 (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))) (cons (f64/ (f64 (fx- (fxmod (fxshr s1 8) 4096) 2048)) 1024.0) (noise s1 (fx- n 1))))))
+    (def- ints ((seed i64) (n i64) (lim i64)) -> (list i64)
+      (if (fx<= n 0) nil (let ((s1 (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))) (cons (fxmod (fxshr s1 8) lim) (ints s1 (fx- n 1) lim)))))
+    ;; Uploads the inputs (dtype values) to both sessions, runs one verb on each and compares the outputs.
+    (def- cross ((x k/RtState) (y k/RtState) (verb str) (head (list any)) (ins (list any)) (on i64) (tail (list any))) -> bool !ffi
+      (let* ((hx (slots-of x ins)) (hy (slots-of y ins)) (ox (slot x 0 (noise 3 on))) (oy (slot y 0 (noise 3 on))))
+        (runs x verb (append head (append hx (cons ox tail))) ox)
+        (runs y verb (append head (append hy (cons oy tail))) oy)
+        (check (cat verb " " (format-sexp tail) " agrees across backends") (near-all (read32 x ox) (read32 y oy) 1.0e-4))
+        (drops x (cons ox hx)) (drops y (cons oy hy))))
+    (def- slots-of ((st k/RtState) (ins (list any))) -> (list i64) !ffi (if (null ins) nil (cons (slot st (at (car ins) 0) (at (car ins) 1)) (slots-of st (cdr ins)))))
+    (def- f ((seed i64) (n i64)) -> (list any) (list 0 (noise seed n)))
+    (def- cross-checks ((x k/RtState) (y k/RtState)) -> bool !ffi
+      (progn
+        (cross x y "MTL_GEMM" '("f32") (list (f 1 85) (f 2 95)) 323 '(17 19 5 0 0)) (cross x y "MTL_GEMM" '("f32") (list (f 1 85) (f 2 95)) 323 '(17 19 5 1 0))
+        (cross x y "MTL_GEMM" '("f32") (list (f 1 85) (f 2 95)) 323 '(17 19 5 0 1)) (cross x y "MTL_GEMM" '("f32") (list (f 1 85) (f 2 95)) 323 '(17 19 5 1 1))
+        (cross x y "MTL_GEMV" '("f32") (list (f 1 7) (f 2 91)) 14 '(13 7 0)) (cross x y "MTL_GEMV" '("f32") (list (f 1 7) (f 2 91)) 14 '(13 7 1))
+        (cross x y "MTL_Q8_0_GEMV" nil (list (f 1 9) (list 9 (ints 2 45 256)) (f 3 5)) 6 '(5 9))
+        (cross x y "MTL_Q4_G32_GEMV" nil (list (f 1 16) (list 9 (ints 2 40 256)) (f 3 20)) 6 '(5 16 4))
+        (cross x y "MTL_RMSNORM" nil (list (f 1 130) (f 2 65)) 131 '(2 65 "1e-5")) (cross x y "MTL_ROPE" nil (list (f 1 40) (f 2 20) (f 3 20)) 41 '(5 3 8 2 0))
+        (cross x y "MTL_ROPE" nil (list (f 1 40) (f 2 20) (f 3 20)) 41 '(5 3 8 2 1)) (cross x y "MTL_SOFTMAX" nil (list (f 1 195)) 196 '(3 65))
+        (cross x y "MTL_SWIGLU" nil (list (f 1 129) (f 2 129)) 130 '(129)) (cross x y "MTL_ADD" nil (list (f 1 129) (f 2 129)) 130 '(129))
+        (cross x y "MTL_SDPA" nil (list (f 1 144) (f 2 168) (f 3 168)) 145 '(2 4 2 3 5 7 6 "0.5" 1))
+        (cross x y "MTL_SDPA" nil (list (f 1 144) (f 2 168) (f 3 168)) 145 '(2 4 2 3 5 7 6 ".5" 0))
+        (cross x y "MTL_EMBED" nil (list (f 1 99) (list 4 (ints 2 13 9))) 144 '(13 11 9))
+        (cross x y "MTL_COPY" nil (list (f 1 60)) 60 '(3 2 4 1 20 5 2 19 6))))
+
+    ;; ---- SPIR-V verifier ----
+
+    ;; Word index of the k-th instruction with opcode op, or 0.
+    (def- find-op ((w i64-vec) (a i64) (op i64) (k i64)) -> i64
+      (cond ((fx>= a (len w)) 0) ((and (fx= (fxand (at w a) 65535) op) (fx= k 0)) a)
+            (t (find-op w (fx+ a (fxshr (at w a) 16)) op (if (fx= (fxand (at w a) 65535) op) (fx- k 1) k)))))
+    ;; Rejects the module w after storing v at word i (counted from the k-th op when op > 0).
+    (def- corrupt ((tab i64-vec) (w i64-vec) (op i64) (k i64) (i i64) (v i64) (want str)) -> bool
+      (let ((a (if (fx= op 0) 0 (find-op w 5 op k))))
+        (check (cat "module has opcode " (str op)) (or (fx= op 0) (fx> a 0)))
+        (let ((got (c/spv-verify (put w (fx+ a i) v) tab))) (check (cat "verifier: got " (format-sexp got) ", want " want) (s/ends-with (or got "accepted") want)))))
+    (def- shorter ((w i64-vec) (n i64)) -> i64-vec (i64-vec-from-list (first-n w 0 n)))
+    (def- first-n ((w i64-vec) (i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons (at w i) (first-n w (fx+ i 1) n))))
+    ;; Swaps two adjacent-in-order instructions of equal length.
+    (def- swapped ((w i64-vec) (a i64) (b i64) (n i64)) -> i64-vec
+      (if (fx= n 0) w (let ((x (at w a)) (y (at w b))) (swapped (put (put w a y) b x) (fx+ a 1) (fx+ b 1) (fx- n 1)))))
+    (def- accepts ((tab i64-vec) (k i64)) -> bool
+      (if (fx>= k 15) t (progn (same (cat "kernel " (str k)) (c/spv-verify (i64-vec-from-list (sp/emit-spv-kernel k)) tab) nil) (accepts tab (fx+ k 1)))))
+    ;; The opcode table equals the one the emitter prints for the C verifier.
+    (def- lut-agrees ((tab i64-vec) (h str) (a i64) (b i64) (op i64)) -> bool
+      (if (fx>= op 256) t
+        (let ((e (at tab op)) (m1 (num-at h a)) (m2 (num-at h b)))
+          (same (cat "opcode " (str op)) (list (fxand e 255) (fxshr e 8)) (list (car m1) (car m2)))
+          (lut-agrees tab h (cdr m1) (cdr m2) (fx+ op 1)))))
+    ;; Next decimal number at or after byte i, with the index past it.
+    (def- num-at ((h str) (i i64)) -> (pair i64 i64) (if (digit-at h i) (num-from h i 0) (num-at h (fx+ i 1))))
+    (def- digit-at ((h str) (i i64)) -> bool (and (fx>= (byte h i) 48) (fx<= (byte h i) 57)))
+    (def- num-from ((h str) (i i64) (n i64)) -> (pair i64 i64) (if (digit-at h i) (num-from h (fx+ i 1) (fx+ (fx* n 10) (fx- (byte h i) 48))) (cons n i)))
+    ;; Module w with a name for member 0 of type id ty before its first decoration. Names come before the types they refer to.
+    (def- with-member-name ((w i64-vec) (ty i64)) -> i64-vec
+      (let ((a (find-op w 5 71 0)))
+        (i64-vec-from-list (append (first-n w 0 a) (append (list 262150 ty 0 120) (first-n w a (len w)))))))
+    (def- verifier () -> bool
+      (let* ((tab (c/spv-op-table)) (w (i64-vec-from-list (sp/emit-spv-kernel 0))) (h (sp/emit-vulkan-spirv-header)) (fin (find-op w 5 56 0)))
+        (accepts tab 0)
+        (lut-agrees tab h (string-find h "{" 0) (string-find h "{" (string-find h "op_idmode" 0)) 0)
+        (corrupt tab w 0 0 0 1 "bad magic") (corrupt tab w 0 0 1 66304 "not SPIR-V 1.0") (corrupt tab w 0 0 4 1 "reserved schema word not 0")
+        (corrupt tab w 0 0 3 1 "bad id bound") (corrupt tab w 0 0 3 6 "out of bound") (corrupt tab w 56 0 0 589880 "bad instruction word count")
+        (corrupt tab w 17 0 0 131272 "unsupported opcode") (corrupt tab w 43 1 2 (at w (fx+ (find-op w 5 43 0) 2)) "result id defined twice (SSA)")
+        (corrupt tab w 71 0 2 2 "runtime array missing ArrayStride") (corrupt tab w 72 1 3 0 "PushConstant block missing Block/Offset")
+        (corrupt tab w 129 0 3 999999 "operand id out of bound") (corrupt tab w 253 0 0 65592 "unbalanced OpFunctionEnd")
+        (corrupt tab w 71 0 1 0 "decoration target out of bound") (corrupt tab w 14 0 0 196625 "section order violation (spec 2.4)")
+        (same "missing OpFunctionEnd" (c/spv-verify (shorter w fin) tab) (cat "word " (str fin) ": missing OpFunctionEnd"))
+        (same "header only" (c/spv-verify (shorter w 4) tab) "word 0: module shorter than header")
+        (same "OpMemberName" (c/spv-verify (with-member-name w (at w (fx+ (find-op w 5 30 0) 1))) tab) nil)
+        (check "OpMemberName of an undefined type" (s/ends-with (or (c/spv-verify (with-member-name (put w 3 (fx+ (at w 3) 1)) (at w 3)) tab) "accepted") "operand id never defined"))
+        (check "missing binding" (s/ends-with (or (c/spv-verify (without-binding w 5) tab) "") "SSBO missing DescriptorSet/Binding"))
+        (let ((y (find-op w 5 129 0)))
+          (check "use before definition" (s/ends-with (or (c/spv-verify (put w (fx+ (find-op w 5 61 0) 3) (at w (fx+ y 2))) tab) "") "use before definition (SSA)")))))
+    ;; Turns the first OpDecorate Binding (33) into a no-op decoration.
+    (def- without-binding ((w i64-vec) (a i64)) -> i64-vec
+      (let ((i (find-op w a 71 0))) (if (fx= (at w (fx+ i 2)) 33) (put w (fx+ i 2) 24) (without-binding w (fx+ i (fxshr (at w i) 16))))))
+
+    ;; ---- Vulkan scenarios ----
+
+    ;; Every advertised name reaches a handler.
+    (def- all-registered ((st k/RtState) (names (list str))) -> bool !ffi
+      (if (null names) t
+        (let ((r (go st (car names) nil)))
+          (check (cat (car names) " is registered") (not (null r)))
+          (all-registered st (cdr names)))))
+    (def- vk-parity () -> bool (!ffi !io)
+      (let* ((b (vk-double-new)) (st (vk-session b t)) (cpu (k/session-new "cpu" "cpu" nil nil nil nil)))
+        (same "device" (k/rtstate-device-name st) "Double_GPU___1")
+        (verb-values cpu) (special-values cpu)
+        (verb-values st) (cross-checks cpu st)
+        (same "Vulkan dispatches in the INFO tail" (m/vk-info-tail st)
+          (cat " vulkan_active_handles=0 vulkan_live_bytes=0 vulkan_dispatches=" (str (g b 40)) " vulkan_available=1 vulkan_device_type=1"))
+        (check "Vulkan ran the verbs" (> (g b 40) 40))
+        (let ((info (ok! "MTL_INFO" (go st "MTL_INFO" nil))))
+          (check (cat "MTL_INFO of Vulkan: " info)
+            (and (s/starts-with info "backend=vulkan device_id=0 device_name=Double_GPU___1 sm_arch=none ") (s/contains info " metal=0 ")
+                 (s/contains info " active_handles=0 active_bytes=0 ") (s/contains info " vulkan_dispatches="))))
+        (let ((info (ok! "MTL_INFO" (go cpu "MTL_INFO" nil))))
+          (check "MTL_INFO of the CPU" (and (s/starts-with info "backend=cpu device_id=0 device_name=cpu ") (not (s/contains info "vulkan")))))
+        (same "INFO is not served here" (m/submods-vk-metal-try-dispatch st "INFO" nil) nil)
+        (check "cuda session is refused"
+          (let ((cs (k/session-new "cuda" "x" nil nil nil nil))) (progn (fails cs "MTL_ADD" '(1 2 3 4) "ERR_INTERNAL" "ERR_NO_METAL") (k/session-end cs))))
+        (generic-gemm b st)
+        (same "verbs" (length (m/submods-vk-metal-verb-names)) 15) (all-registered st (m/submods-vk-metal-verb-names))
+        (k/session-end cpu)
+        (vk-end-session b st "parity")))
+    ;; The runtime's own GEMM on a Vulkan session: taken, declined, and handed back after a failure.
+    (def- generic-gemm ((b int) (st k/RtState)) -> bool !ffi
+      (let* ((x (slot st 0 '(1 2 3 4 5 6))) (y (slot st 0 '(1 0 0 1 1 1))) (hf (slot st 7 '(1 2 3 4 5 6))) (args (strs (list x y 2 2 3 0 0)))
+             (r (m/submods-vk-metal-try-dispatch st "GEMM" args)) (h (s/parse-int-strict (ok! "generic GEMM" r))))
+        (wants "generic GEMM" st h '(4 5 10 11))
+        (same "FP16 is declined" (m/submods-vk-metal-try-dispatch st "GEMM" (strs (list hf hf 1 1 1 0 0))) nil)
+        (same "empty is declined" (m/submods-vk-metal-try-dispatch st "GEMM" (strs (list x y 0 2 3 0 0))) nil)
+        (same "short operand is declined" (m/submods-vk-metal-try-dispatch st "GEMM" (strs (list x y 3 2 3 0 0))) nil)
+        (same "register reference is declined" (m/submods-vk-metal-try-dispatch st "GEMM" (strs (list "$0" y 2 2 3 0 0))) nil)
+        (same "CAST is declined" (m/submods-vk-metal-try-dispatch st "CAST" (strs (list "f16" x))) nil)
+        (same "deterministic mode declines an automatic device"
+          (let ((det (k/session-new "cpu" "x" (k/rtstate-vulkan st) t t nil)))
+            (m/submods-vk-metal-try-dispatch det "GEMM" (strs (list (k/slot-add det 0 6 nil (host st x) 0) (k/slot-add det 0 6 nil (host st y) 0) 2 2 3 0 0)))) nil)
+        (fail-next b "vkEndCommandBuffer" 1 -2)
+        (same "automatic device hands a failed GEMM back" (m/submods-vk-metal-try-dispatch st "GEMM" args) nil)
+        (same "and keeps no slot" (ffi-read-i64-fx (k/rtstate-table st) 0) 4)
+        (drops st (list x y hf h))))
+
+    ;; Opens the double with one injected failure and checks that nothing survives.
+    (def- open-fails ((b int) (name str) (after i64) (status i64) (part str)) -> bool (!ffi !io)
+      (progn
+        (fail-next b name after -3)
+        (let ((r (vk-double-open b)))
+          (check (cat "open with a failing " name) (eq (car r) 'err))
+          (same (cat name " status") (d/drverr-status (cdr r)) status)
+          (check (cat name " message: " (d/drverr-msg (cdr r))) (s/contains (d/drverr-msg (cdr r)) part))
+          (same (cat name " leaves nothing") (g b 8) 0))))
+    (def- vk-open-failures () -> bool (!ffi !io)
+      (let ((b (vk-double-new)))
+        (open-fails b "vkCreateInstance" 1 -1 "vkCreateInstance failed (VkResult -3)") (open-fails b "vkEnumeratePhysicalDevices" 1 -1 "no Vulkan physical device")
+        (open-fails b "vkCreateDevice" 1 -1 "vkCreateDevice failed") (open-fails b "vkCreateCommandPool" 1 -3 "vkCreateCommandPool")
+        (open-fails b "vkAllocateCommandBuffers" 1 -3 "vkAllocateCommandBuffers") (open-fails b "vkCreateFence" 1 -3 "vkCreateFence")
+        (open-fails b "vkCreateDescriptorPool" 1 -3 "vkCreateDescriptorPool") (open-fails b "vkCreateDescriptorSetLayout" 3 -4 "vkCreateDescriptorSetLayout")
+        (open-fails b "vkCreatePipelineLayout" 15 -4 "vkCreatePipelineLayout") (open-fails b "vkCreateShaderModule" 2 -4 "vkCreateShaderModule")
+        (open-fails b "vkCreateComputePipelines" 7 -4 "vkCreateComputePipelines") (open-fails b "vkCreateBuffer" 1 -3 "vkCreateBuffer")
+        (open-fails b "memoryTypeBits" 1 -3 "memory type not allowed") (open-fails b "vkAllocateMemory" 1 -3 "vkAllocateMemory")
+        (open-fails b "vkBindBufferMemory" 1 -3 "vkBindBufferMemory") (open-fails b "vkMapMemory" 1 -3 "vkMapMemory")
+        (fail-next b "" 1 0)
+        (missing b "vkCreateInstance" "Vulkan 1.1 loader required") (missing b "vkCreateDevice" "missing instance entry point vkCreateDevice")
+        (missing b "vkCmdDispatch" "missing device entry point vkCmdDispatch") (missing b "vkDestroyFence" "missing device entry point vkDestroyFence")
+        (cstr! b 384 "")
+        (p! b 88 1) (vk-end-session b (vk-session b nil) "portability extensions") (p! b 88 0)
+        (p! b 104 4)
+        (let ((r (m/vk-session-accept (vk-double-open b) t)))
+          (check "automatic selection skips a CPU device" (and (eq (car r) 'err) (s/contains (k/rterr-msg (cdr r)) "ERR_NO_VULKAN: automatic"))))
+        (vk-end-session b (vk-session b nil) "explicit CPU device")
+        (let ((r (d/vk-open "libm.so.6"))) (check "library without Vulkan" (s/contains (d/drverr-msg (cdr r)) "vkGetInstanceProcAddr missing")))
+        (let ((r (m/vk-session-open "/nonexistent/libvulkan.so" nil)))
+          (same "missing loader" (list (k/rterr-code (cdr r)) (k/rterr-msg (cdr r)))
+            (list "ERR_INTERNAL" "ERR_NO_VULKAN: Vulkan loader not found (/nonexistent/libvulkan.so)")))
+        (same "layouts under failures" (g b 96) 0)))
+    (def- missing ((b int) (name str) (part str)) -> bool (!ffi !io)
+      (progn (cstr! b 384 name)
+             (let ((r (vk-double-open b)))
+               (check (cat "missing " name ": " (format-sexp (cdr r))) (and (eq (car r) 'err) (fx= (d/drverr-status (cdr r)) -1) (s/contains (d/drverr-msg (cdr r)) part)))
+               ;; A driver without vkDestroyFence cannot destroy its fence, but none exists yet at that point.
+               (same (cat "missing " name " leaves nothing") (g b 8) 0))))
+
+    ;; Failures inside a job: the output keeps its bytes and staging buffers are freed.
+    (def- job-fails ((b int) (st k/RtState) (hs (list i64)) (name str) (after i64) (vr i64) (code str)) -> bool (!ffi !io)
+      (let ((before (g b 8)))
+        (fail-next b name after vr)
+        (fails st "MTL_ADD" (append hs '(2)) code (if (equal code "ERR_OOM") "MTL_ADD failed on Vulkan" "ERR_VULKAN: MTL_ADD failed on Vulkan"))
+        (wants (cat name " keeps the output") st (nth 2 hs) '(7 7))
+        (check (cat name " frees staging") (s/starts-with (m/vk-info-tail st) " vulkan_active_handles=0 vulkan_live_bytes="))
+        (same (cat name " objects kept for the GPU") (- (g b 8) before) (if (or (equal name "vkWaitForFences") (fx= vr -4)) 9 0))))
+    (def- vk-job-failures () -> bool (!ffi !io)
+      (let* ((b (vk-double-new)) (st (vk-session b nil)) (x (slot st 0 '(1 2))) (o (slot st 0 '(7 7))) (hs (list x x o)))
+        (job-fails b st hs "vkCreateBuffer" 1 -2 "ERR_OOM") (job-fails b st hs "vkCreateBuffer" 3 -2 "ERR_OOM") (job-fails b st hs "vkMapMemory" 2 -5 "ERR_OOM")
+        (job-fails b st hs "vkAllocateMemory" 2 -2 "ERR_OOM") (job-fails b st hs "vkBindBufferMemory" 3 -2 "ERR_OOM") (job-fails b st hs "memoryTypeBits" 2 -2 "ERR_OOM")
+        (job-fails b st hs "vkResetDescriptorPool" 1 -1 "ERR_INTERNAL") (job-fails b st hs "vkAllocateDescriptorSets" 1 -1 "ERR_INTERNAL")
+        (job-fails b st hs "vkBeginCommandBuffer" 1 -1 "ERR_INTERNAL") (job-fails b st hs "vkEndCommandBuffer" 1 -1 "ERR_INTERNAL")
+        (job-fails b st hs "vkQueueSubmit" 1 -1 "ERR_INTERNAL")
+        (runs st "MTL_ADD" (append hs '(1)) o) (wants "context survives" st o '(2 7))
+        (put-all (host st o) 0 '(7 7) 0)
+        (job-fails b st hs "vkQueueSubmit" 1 -4 "ERR_INTERNAL")
+        (fails st "MTL_ADD" (append hs '(2)) "ERR_INTERNAL" "context lost") (check "lost in INFO" (s/contains (m/vk-info-tail st) "vulkan_available=0"))
+        (drops st (list x o))
+        (vk-end-session b st "lost device")))
+    (def- vk-timeout () -> bool (!ffi !io)
+      (let* ((b (vk-double-new)) (st (vk-session b nil)) (x (slot st 0 '(1 2))) (o (slot st 0 '(7 7))))
+        (job-fails b st (list x x o) "vkWaitForFences" 1 2 "ERR_INTERNAL")
+        (drops st (list x o))
+        (vk-end-session b st "timeout")
+        (reset-failure)))
+    ;; A fence that cannot be reset ends the context, but the finished job's buffers are free again.
+    (def- reset-failure () -> bool (!ffi !io)
+      (let* ((b (vk-double-new)) (st (vk-session b nil)) (x (slot st 0 '(1 2))) (o (slot st 0 '(7 7))))
+        (job-fails b st (list x x o) "vkResetFences" 1 -1 "ERR_INTERNAL")
+        (fails st "MTL_ADD" (list x x o 2) "ERR_INTERNAL" "context lost")
+        (drops st (list x o))
+        (vk-end-session b st "fence reset failure")))
+
+    ;; Status of a driver result, 0 for none.
+    (def- status ((e any)) -> i64 (if (null e) 0 (d/drverr-status e)))
+
+    ;; Buffer handles of the driver itself.
+    (def- vk-handles () -> bool (!ffi !io)
+      (let* ((b (vk-double-new)) (x (cdr (vk-double-open b))) (p (ffi-alloc-buf 64)) (h (cdr (d/vk-alloc x 20))))
+        (ffi-memset p 5 64)
+        (same "upload and download" (list (status (d/vk-upload x h p 20)) (status (d/vk-upload x h p 21)) (status (d/vk-upload x h 0 1)) (status (d/vk-upload x h 0 0))) '(0 -2 -2 0))
+        (ffi-memset p 0 64)
+        (same "download" (status (d/vk-download x h p 20)) 0)
+        (same "bytes" (list (ffi-read-u8 p 0) (ffi-read-u8 p 19) (ffi-read-u8 p 20)) '(5 5 0))
+        (same "free" (list (status (d/vk-free x h)) (status (d/vk-free x h)) (status (d/vk-upload x h p 1)) (status (d/vk-free x 0)) (status (d/vk-free x 1152921504606846976)) (status (d/vk-free x -1)))
+          '(0 -6 -6 -6 -6 -6))
+        (let ((h2 (cdr (d/vk-alloc x 20))))
+          (check "slot reuse changes the handle" (and (not (= h h2)) (= (mod h 4096) (mod h2 4096))))
+          (same "op on a stale handle" (status (d/vk-run-op x 0 (list h2 h h2) #(1 0 0 0 0 0 0 0 0))) -6)
+          (same "Q4 matrix product" (q4-matrix x p) '(10.5 21.0))
+          (d/vk-free x h2))
+        (same "allocation limit" (fill-buffers x 0) 7) (same "active handles" (d/vk-active-handles x) 7)
+        (same "over the storage range" (status (cdr (d/vk-alloc x 1048577))) -3)
+        (ffi-free-buf p 64)
+        (d/vk-close x)
+        (same "handles leave nothing" (g b 8) 0)))
+    ;; Allocates until the driver refuses and returns the count; the double allows 8 and two stay in reserve.
+    (def- fill-buffers ((x d/VkCtx) (n i64)) -> i64 !ffi (let ((r (d/vk-alloc x 4))) (if (eq (car r) 'ok) (fill-buffers x (fx+ n 1)) n)))
+    ;; Kernel 14 has no verb yet, so the driver runs it directly: two rows against one quantized row.
+    (def- q4-matrix ((x d/VkCtx) (p int)) -> (list f64) !ffi
+      (progn
+        (put-all p 0 '(1 2 3 4 2 4 6 8 0.5) 0) (put-all (+ p 36) 9 '(154 127) 0)
+        (check "Q4 matrix job" (null (d/vk-run-job x 14 (list (cons p 32) (cons (+ p 36) 2) (cons (+ p 32) 4)) (+ p 40) 8 #(2 1 4 4 0 0 0 0 0))))
+        (f32s (+ p 40) 0 2)))))
+
+;; Metal scenarios and the driver's main.
+(def- metal-scenarios () -> (list any)
+  '(
+
+    ;; ---- Metal scenarios ----
+
+    ;; Whether slot i sits in binding i of the last recorded pass.
+    (def- bound ((b int) (st k/RtState) (hs (list any)) (i i64)) -> bool !ffi
+      (or (null hs) (and (or (= (car hs) 0) (= (g (g b (fx+ 320 (fx* 8 i))) 8) (host st (car hs)))) (bound b st (cdr hs) (fx+ i 1)))))
+    ;; Runs a verb and compares the recorded pass and the buffer bindings.
+    (def- encodes ((b int) (st k/RtState) (verb str) (args (list any)) (hs (list any)) (dst i64) (want (list any))) -> bool !ffi
+      (progn (runs st verb args dst) (same (cat verb " pass") (pass b) want) (check (cat verb " bindings") (and (= (g b 80) (length hs)) (bound b st hs 0)))))
+    (def- mtl-verbs ((by-ref bool)) -> bool (!ffi !io)
+      (let* ((b (mtl-double-new by-ref)) (st (mtl-session b)) (a (slot st 0 (noise 1 400))) (o (slot st 0 (noise 2 400))) (w (slot st 9 (ints 1 400 256)))
+             (ids (slot st 4 '(1 0 2))) (hf (slot st 7 (ints 2 400 15360))) (ho (slot st 7 (ints 3 400 15360))) (x (slot st 0 (noise 5 400))))
+        (same "Metal device" (k/rtstate-device-name st) "Double_Metal___2")
+        (encodes b st "MTL_GEMM" (list "f32" a x o 17 20 16 0 1) (list a x o) o '("alien_gemm_f32_sg" (17 20 16 0 1) (1 1 1) (128 1 1)))
+        (same "simdgroup off" (go st "MTL_SIMDGROUP" '(0)) (cons 'ok "0"))
+        (encodes b st "MTL_GEMM" (list "f32" a x o 17 20 16 0 1) (list a x o) o '("alien_gemm_f32" (17 20 16 0 1) (2 2 1) (16 16 1)))
+        (same "simdgroup on" (go st "MTL_SIMDGROUP" '(1)) (cons 'ok "1"))
+        (encodes b st "MTL_GEMM" (list "f16" hf hf ho 2 3 4 1 0) (list hf hf ho) ho '("alien_gemm_f16" (2 3 4 1 0) (1 1 1) (16 16 1)))
+        (encodes b st "MTL_GEMV" (list "f16" hf hf ho 5 4 1) (list hf hf ho) ho '("alien_gemv_f16" (5 4 1 0) (2 1 1) (128 1 1)))
+        (encodes b st "MTL_Q8_0_GEMV" (list a w x o 9 4) (list a w x o) o '("alien_q8_0_gemv" (9 4 1 0) (2 1 1) (128 1 1)))
+        (encodes b st "MTL_Q4_G32_GEMV" (list a w x o 9 4 2) (list a w x o) o '("alien_q4_g32_gemv" (9 4 1 2) (2 1 1) (128 1 1)))
+        (encodes b st "MTL_RMSNORM" (list a 0 o 3 5 "0.5") (list a 0 o) o '("alien_rmsnorm_f32" (3 5 1056964608 0) (3 1 1) (256 1 1)))
+        (encodes b st "MTL_RMSNORM" (list a x o 3 5 "0.5") (list a x o) o '("alien_rmsnorm_f32" (3 5 1056964608 1) (3 1 1) (256 1 1)))
+        (encodes b st "MTL_ROPE" (list a x x o 4 2 6 1 1) (list a x x o) o '("alien_rope_f32" (4 2 6 1 1) (1 1 1) (256 1 1)))
+        (encodes b st "MTL_SOFTMAX" (list a o 3 5) (list a o) o '("alien_softmax_f32" (3 5) (3 1 1) (256 1 1)))
+        (encodes b st "MTL_SWIGLU" (list a x o 300) (list a x o) o '("alien_swiglu_f32" (300) (2 1 1) (256 1 1)))
+        (encodes b st "MTL_SDPA" (list a x x o 1 2 1 3 5 7 4 "2" 1) (list a x x o) o '("alien_causal_sdpa_f32" (1 2 1 3 5 4 1073741824 1 7 4) (6 1 1) (128 1 1)))
+        (d/mtl-set-split (or (k/rtstate-metal st) (error "no Metal")) 2)
+        (encodes b st "MTL_SDPA" (list a x x o 1 2 1 3 5 7 4 "2" 0) (list a x x o) o '("alien_causal_sdpa_f32" (1 2 1 3 5 4 1073741824 0 7 2) (3 1 1) (128 1 1)))
+        (encodes b st "MTL_EMBED" (list a ids o 3 100 4) (list a ids o) o '("alien_embed_f32" (3 100 4 2) (2 1 1) (256 1 1)))
+        (encodes b st "MTL_CAST" (list a ho 9) (list a ho) ho '("alien_cast_f32_to_f16" (9) (1 1 1) (256 1 1)))
+        (encodes b st "MTL_CAST" (list hf o 9) (list hf o) o '("alien_cast_f16_to_f32" (9) (1 1 1) (256 1 1)))
+        (encodes b st "MTL_COPY" (list a o 2 3 4 1 50 9 2 60 10) (list a o) o
+          '("alien_copy_strided_f32" (2 3 4 0 1 0 50 0 9 0 2 0 60 0 10 0) (1 1 2) (32 4 1)))
+        (put-all (host st a) 0 '(1 2 3) 0) (put-all (host st x) 0 '(10 20 30) 0) (put-all (host st o) 0 '(5 5 5 5) 0)
+        (encodes b st "MTL_ADD" (list a x o 3) (list a x o) o '("alien_add_f32" (3) (1 1 1) (256 1 1)))
+        (same "add through the shared buffers" (f32s (host st o) 0 4) '(11.0 22.0 33.0 5.0))
+        (runs st "MTL_GEMM" (list "f32" a x o 1 2 0 0 0) o) (same "empty sum is zeroed" (f32s (host st o) 0 3) '(0.0 0.0 33.0))
+        (fails st "MTL_EMBED" (list a ids o 3 100 2) "ERR_INVALID_ARG" "out of range")
+        (rejects-host st a o)
+        (empty-huge b st a x)
+        (run-op-guards b st a x o ids)
+        (metal-generic b st a x hf)
+        (metal-faults b st a x o)
+        (metal-info b st)
+        (drops st (list a o w ids hf ho x))
+        (mtl-end-session b st "Metal verbs")))
+    ;; A host slot without an MTLBuffer cannot be used on a Metal session.
+    (def- rejects-host ((st k/RtState) (a i64) (o i64)) -> bool !ffi
+      (let ((h (k/slot-add st 0 4 nil (host st a) 0)))
+        (fails st "MTL_ADD" (list a h o 1) "ERR_INVALID_ARG" "is not a Metal device buffer")
+        (fails st "MTL_ADD" (list a (k/slot-add st 0 4 nil (host st a) 1152921504606842880) o 1) "ERR_NOT_FOUND" "ERR_STALE_HANDLE: MTL_ADD failed on Metal (-6)")
+        (same "generic GEMM declines a host slot" (m/submods-vk-metal-try-dispatch st "GEMM" (strs (list h a 1 1 1 0 0))) nil)))
+    ;; A product over no terms has a real output size: 2^30 by 2^29 floats are 2^61 bytes, which wrapped to 0 and were then
+    ;; cleared through a 16-byte buffer.
+    (def- empty-huge ((b int) (st k/RtState) (a i64) (x i64)) -> bool !ffi
+      (let* ((n (ffi-read-i64-fx (k/rtstate-table st) 0)) (d0 (g b 48)) (args (strs (list a x 1073741824 536870912 0 0 0)))
+             (r (m/submods-vk-metal-try-dispatch st "GEMM" args)))
+        (same "GEMM K = 0 over 2^59 elements" (list (car r) (k/rterr-code (cdr r))) '(err "ERR_OOM"))
+        (same "allocates and dispatches nothing" (list (ffi-read-i64-fx (k/rtstate-table st) 0) (g b 48)) (list n d0))
+        (let ((h (s/parse-int-strict (ok! "small GEMM K = 0" (m/submods-vk-metal-try-dispatch st "GEMM" (strs (list a x 2 3 0 0 0)))))))
+          (same "a small one is zeros" (read32 st h) '(0.0 0.0 0.0 0.0 0.0 0.0)) (drops st (list h)))))
+    ;; The driver's own checks, for a caller that hands it a plan made for other buffers.
+    (def- run-op-guards ((b int) (st k/RtState) (a i64) (x i64) (o i64) (ids i64)) -> bool !ffi
+      (let* ((mt (or (k/rtstate-metal st) (error "no Metal"))) (dev (lambda ((h i64)) -> int (k/tensorslot-dev-ptr (live-slot st h))))
+             (tiny (cdr (d/mtl-alloc mt 16))) (d0 (g b 48))
+             (run (lambda ((op i64) (hs (list int)) (p any) (pl any)) -> i64 (status (d/mtl-run-op mt op nil hs p nil nil 0 pl)))))
+        (ffi-memset (car (d/mtl-contents mt tiny)) 7 16)
+        (same "zero fill past the output" (run 0 (list (dev a) (dev x) tiny) #(1073741824 536870912 0 0 0 0 0 0 0) (c/make-mtlplan 0 0 0 576460752303423488 0)) -2)
+        (same "zero fill past the output by one" (run 0 (list (dev a) (dev x) tiny) #(1 5 0 0 0 0 0 0 0) (c/make-mtlplan 0 0 0 5 0)) -2)
+        (same "output is untouched" (list (ffi-read-u8 (car (d/mtl-contents mt tiny)) 0) (ffi-read-u8 (car (d/mtl-contents mt tiny)) 15)) '(7 7))
+        (same "required handles" (list (run 9 (list 0 (dev x) (dev o)) #(3 0 0 0 0 0 0 0 0) (c/make-mtlplan 3 3 0 3 0)) (run 9 (list (dev a) (dev x) 0) #(3 0 0 0 0 0 0 0 0) (c/make-mtlplan 3 3 0 3 0))) '(-6 -6))
+        (same "short output" (run 9 (list (dev a) (dev x) tiny) #(5 0 0 0 0 0 0 0 0) (c/make-mtlplan 5 5 0 5 0)) -2)
+        (same "short input" (run 9 (list tiny (dev x) (dev o)) #(5 0 0 0 0 0 0 0 0) (c/make-mtlplan 5 5 0 5 0)) -2)
+        (same "aliased product" (run 0 (list (dev a) (dev x) (dev a)) #(1 1 1 0 0 0 0 0 0) (c/make-mtlplan 1 1 0 1 0)) -2)
+        ;; The ids are 1, 0 and 2, so a table of two rows doesn't have the last one.
+        (same "token id past the table" (run 10 (list (dev a) (dev ids) (dev o)) #(3 100 2 0 0 0 0 0 0) (c/make-mtlplan 200 3 0 300 2)) -2)
+        (same "none of them ran" (g b 48) d0)
+        (same "token ids in the table" (list (run 10 (list (dev a) (dev ids) (dev o)) #(3 100 3 0 0 0 0 0 0) (c/make-mtlplan 300 3 0 300 2)) (- (g b 48) d0)) '(0 1))
+        (same "exact fit" (list (run 0 (list (dev a) (dev x) tiny) #(2 2 0 0 0 0 0 0 0) (c/make-mtlplan 0 0 0 4 0)) (ffi-read-u64 (car (d/mtl-contents mt tiny)) 8)) '(0 0))
+        (null (d/mtl-free mt tiny))))
+    (def- metal-generic ((b int) (st k/RtState) (a i64) (x i64) (hf i64)) -> bool !ffi
+      (let ((h1 (s/parse-int-strict (ok! "generic GEMM" (m/submods-vk-metal-try-dispatch st "GEMM" (strs (list a x 3 2 4 1 0)))))))
+        (same "generic GEMM pass" (pass b) '("alien_gemm_f32" (3 2 4 1 0) (1 1 1) (16 16 1)))
+        (same "generic GEMM output" (let ((r (live-slot st h1))) (list (k/tensorslot-dtype r) (k/tensorslot-numel r))) '(0 6))
+        (let ((h2 (s/parse-int-strict (ok! "generic CAST" (m/submods-vk-metal-try-dispatch st "CAST" (strs (list "f16" a)))))))
+          (same "generic CAST pass" (car (pass b)) "alien_cast_f32_to_f16")
+          (same "generic CAST output" (let ((r (live-slot st h2))) (list (k/tensorslot-dtype r) (k/tensorslot-numel r))) '(7 400))
+          (same "CAST to the same dtype is declined" (m/submods-vk-metal-try-dispatch st "CAST" (strs (list "f32" a))) nil)
+          (same "CAST to i32 is declined" (m/submods-vk-metal-try-dispatch st "CAST" (strs (list "i32" a))) nil)
+          (same "oversized CAST is declined"
+            (m/submods-vk-metal-try-dispatch st "CAST" (strs (list "f16" (k/slot-add st 0 4294966784 nil (host st a) (k/tensorslot-dev-ptr (live-slot st a)))))) nil)
+          (same "mixed GEMM is declined" (m/submods-vk-metal-try-dispatch st "GEMM" (strs (list a hf 1 1 1 0 0))) nil)
+          (drops st (list h1 h2)))))
+    (def- metal-faults ((b int) (st k/RtState) (a i64) (x i64) (o i64)) -> bool !ffi
+      (let ((n (ffi-read-i64-fx (k/rtstate-table st) 0)))
+        (mfail-next b "commit" 1) (fails st "MTL_ADD" (list a x o 3) "ERR_INTERNAL" "ERR_METAL: MTL_ADD failed on Metal (-5): GPU fault")
+        (mfail-next b "computeCommandEncoder" 1) (fails st "MTL_ADD" (list a x o 3) "ERR_INTERNAL" "encoder unavailable")
+        (mfail-next b "commit" 1)
+        (let ((r (m/submods-vk-metal-try-dispatch st "GEMM" (strs (list a x 1 1 1 0 0))))) (check "generic GEMM reports a GPU fault" (and (eq (car r) 'err) (s/contains (k/rterr-msg (cdr r)) "GPU fault"))))
+        (same "and frees its slot" (ffi-read-i64-fx (k/rtstate-table st) 0) n)
+        (same "sync" (m/metal-session-sync st) (cons 'ok ""))
+        (mfail-next b "commit" 1) (check "failed sync" (eq (car (m/metal-session-sync st)) 'err))
+        (runs st "MTL_ADD" (list a x o 3) o)))
+    (def- metal-info ((b int) (st k/RtState)) -> bool !ffi
+      (let ((i1 (ok! "INFO" (m/submods-vk-metal-try-dispatch st "INFO" nil))))
+        (fails st "MTL_INFO" '(1) "ERR_INVALID_ARG" "expects no args")
+        (same "INFO equals MTL_INFO" (ok! "MTL_INFO" (go st "MTL_INFO" nil)) i1)
+        (check (cat "Metal INFO: " i1)
+          (and (s/starts-with i1 "backend=metal device_id=0 device_name=Double_Metal___2 sm_arch=none cublas=0 cublas_gemm_ex=0 cpu_fused=1 metal=1 unified_memory=1 max_buffer_bytes=1048576 simdgroup_matrix=1 simdgroup_enabled=1 metal_kernels=18 metal_active_handles=7 ")
+               (s/contains i1 " session_dir=/tmp cache_dir=/tmp") (not (s/contains i1 "vulkan"))))))
+
+    ;; Buffer pool: exact size classes are reused, accounting balances, and stale handles fail.
+    (def- mtl-pool () -> bool (!ffi !io)
+      (let* ((b (mtl-double-new t)) (x (ok! "Metal double" (mtl-double-open b))) (h (cdr (d/mtl-alloc x 100))) (p (car (d/mtl-contents x h))))
+        (same "logical size" (cdr (d/mtl-contents x h)) 100)
+        (same "live bytes" (d/mtlinfo-live (d/mtl-info x)) 128)
+        (check "free" (null (d/mtl-free x h)))
+        (same "double free" (status (d/mtl-free x h)) -6) (same "stale contents" (d/mtl-contents x h) nil)
+        (let* ((h2 (cdr (d/mtl-alloc x 65))) (i (d/mtl-info x)))
+          (check "pooled buffer is reused under a new handle" (and (= (car (d/mtl-contents x h2)) p) (not (= h h2))))
+          (same "pool counters" (list (d/mtlinfo-pool-hits i) (d/mtlinfo-pool-misses i) (d/mtlinfo-pool-bytes i) (d/mtlinfo-active i)) '(1 1 0 1))
+          (d/mtl-free x h2) (same "pool holds the buffer" (d/mtlinfo-pool-bytes (d/mtl-info x)) 128)
+          (d/mtl-pool-trim x) (same "trim" (d/mtlinfo-pool-bytes (d/mtl-info x)) 0))
+        (let ((z1 (ok! "slot memory" (m/metal-slot-alloc x 40 nil))))
+          (ffi-memset (car z1) 7 40) (check "slot memory returned" (m/metal-slot-free x (cdr z1)))
+          (let ((z2 (ok! "slot memory" (m/metal-slot-alloc x 40 t)))) (same "zeroed reuse" (list (= (car z1) (car z2)) (ffi-read-u64 (car z2) 0) (ffi-read-u64 (car z2) 32)) '(t 0 0))
+            (m/metal-slot-free x (cdr z2)))
+          (same "slot over the maximum" (k/rterr-code (cdr (m/metal-slot-alloc x 1048577 t))) "ERR_OOM"))
+        (same "over the device maximum" (status (cdr (d/mtl-alloc x 1048577))) -3)
+        (mfail-next b "newBufferWithLength:options:" 1) (same "allocation failure" (status (cdr (d/mtl-alloc x 200))) -3)
+        (same "bad split" (status (d/mtl-set-split x 3)) -2)
+        ;; The pool keeps 128 buffers, so the last two go back to Metal when they are freed.
+        (d/mtl-pool-trim x)
+        (let ((n (g b 8)) (hs (allocs x 130)))
+          (same "live buffers" (- (g b 8) n) 130)
+          (frees x hs) (same "a full pool releases" (list (- (g b 8) n) (d/mtlinfo-pool-bytes (d/mtl-info x))) '(128 16384))
+          (d/mtl-pool-trim x) (same "trimmed" (- (g b 8) n) 0))
+        (d/mtl-alloc x 5000)
+        (same "every message, releases included, is sent inside an autorelease pool" (list (g b 16) (g b 96)) '(0 0))
+        (d/mtl-close x) (same "close releases live and pooled buffers" (list (g b 8) (g b 16) (g b 96)) '(0 0 0))))
+    ;; Handles of n buffers of 128 bytes, and freeing a list of them.
+    (def- allocs ((x d/MtlCtx) (n i64)) -> (list int) !ffi (if (fx= n 0) nil (cons (cdr (d/mtl-alloc x 128)) (allocs x (fx- n 1)))))
+    (def- frees ((x d/MtlCtx) (hs (list int))) -> bool !ffi (or (null hs) (progn (check "freed" (null (d/mtl-free x (car hs)))) (frees x (cdr hs)))))
+
+    ;; Init paths: simdgroup fallbacks, strict math on old and new systems, and each failure without a leak.
+    (def- mtl-init-paths () -> bool (!ffi !io)
+      (let ((b (mtl-double-new t)))
+        (sg-state b "" 1 "simdgroup" '(1 1)) (same "math mode" (g b 40) 1)
+        (p! b 88 0) (sg-state b "" 1 "old macOS" '(1 1)) (same "fast math off" (g b 40) 2)
+        (sg-state b "newLibraryWithSource:options:error:" 1 "simdgroup source rejected" '(0 0))
+        (sg-state b "alien_gemm_f16_sg" 1 "one simdgroup kernel missing" '(0 0))
+        (sg-state b "newComputePipelineStateWithFunction:error:" 17 "simdgroup pipeline rejected" '(0 0))
+        (sg-state b "threadExecutionWidth" 18 "simdgroup width" '(0 0))
+        (c-setenv "ALIEN_METAL_NO_SIMDGROUP" "1" 1) (sg-state b "" 1 "simdgroup disabled by the environment" '(1 0)) (c-setenv "ALIEN_METAL_NO_SIMDGROUP" "0" 1)
+        (p! b 32 0) (sg-state b "" 1 "no simdgroup family" '(0 0))
+        (init-fails b "device" 1 -1 "No Metal GPU") (init-fails b "newCommandQueue" 1 -3 "MTLCommandQueue")
+        (init-fails b "newBufferWithLength:options:" 1 -3 "dummy buffer") (init-fails b "newLibraryWithSource:options:error:" 1 -4 "bad MSL")
+        (init-fails b "alien_rope_f32" 1 -4 "Missing MSL function: alien_rope_f32")
+        (init-fails b "newComputePipelineStateWithFunction:error:" 3 -4 "alien_gemv_f32: no pipeline")
+        (init-fails b "threadExecutionWidth" 2 -1 "unsupported for alien_gemm_f16 (simdWidth=16") (init-fails b "maxTotalThreadsPerThreadgroup" 1 -1 "maxTG=64")
+        (same "violations" (g b 96) 0)
+        (let ((r (m/metal-session-open 0)))
+          (check "real Metal opens or reports ERR_NO_METAL" (or (eq (car r) 'ok) (s/starts-with (m/no-metal-line (cdr r)) "ERR_NO_METAL Metal"))))
+        (same "other ordinals" (m/no-metal-line (cdr (m/metal-session-open 1))) "ERR_NO_METAL only metal:0 (the system default GPU) is supported")))
+    (def- sg-state ((b int) (name str) (after i64) (what str) (want (list i64))) -> bool !ffi
+      (progn (mfail-next b name after)
+             (let* ((x (ok! what (mtl-double-open b))) (i (d/mtl-info x)))
+               (same what (list (if (d/mtlinfo-sg-available i) 1 0) (if (d/mtlinfo-sg-enabled i) 1 0)) want)
+               (same (cat what ": enabling") (null (d/mtl-set-simdgroup x t)) (d/mtlinfo-sg-available i))
+               (d/mtl-close x) (same (cat what " leaves nothing") (list (g b 8) (g b 16)) '(0 0)))))
+    (def- init-fails ((b int) (name str) (after i64) (status i64) (part str)) -> bool !ffi
+      (progn (mfail-next b name after)
+             (let ((r (mtl-double-open b)))
+               (check (cat "Metal open with a failing " name ": " (format-sexp r)) (and (eq (car r) 'err) (fx= (d/drverr-status (cdr r)) status) (s/contains (d/drverr-msg (cdr r)) part)))
+               (same (cat name " leaves nothing") (list (g b 8) (g b 16)) '(0 0)))))
+
+    (def main () -> i64 (!ffi !io)
+      (progn
+        (verifier) (vk-parity) (vk-open-failures) (vk-job-failures) (vk-timeout) (vk-handles)
+        (mtl-verbs t) (mtl-verbs nil) (mtl-pool) (mtl-init-paths)
+        (print "VK_METAL_DRIVER_PASSED: SPIR-V runs match the CPU kernels, Vulkan and Metal calls, failures and teardown")
+        0))))

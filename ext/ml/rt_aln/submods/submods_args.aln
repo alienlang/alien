@@ -1,0 +1,301 @@
+;;; ext/ml/rt_aln/submods/submods_args.aln -- Argument schemas of the engine verbs, their checker, and the engine call.
+;;;
+;;; A verb states its C prototype as data: one entry per parameter, in header order, with structs written out field by
+;;; field. The checker parses the wire tokens against it and refuses a call the C entry point would refuse, or whose
+;;; tensors would make it read or write out of bounds. What depends on an engine's loaded model stays with the engine.
+;;;
+;;; The engine is one function that takes a SubmodCall and picks the entry point by its binding. Every dispatch and
+;;; registration function gets it as an argument and never stores it: the compiler can't see the effects of a function
+;;; kept in a struct or map, and would then demand !dyn of the shader emitters' callbacks in the same program.
+;;;
+;;; Parameters:
+;;;   (NAME h)              nonzero handle, lease token or address; h0 also takes 0
+;;;   (NAME i32)            also u32, i64 and u64: any value of the C type
+;;;   (NAME b)              0 or 1
+;;;   (NAME in LO HI)       integer in a closed range
+;;;   (NAME f32)            finite float that fits; f64 likewise, and real is an f64 that may be infinite or NaN.
+;;;                         (NAME f32 LO HI) also bounds the value it rounds to, and (NAME f32z LO HI) takes 0 as well.
+;;;                         The engine gets the rounded value, both among the floats and as a token
+;;;   (NAME s)              nonempty text; s0 may be empty
+;;;   (NAME ten LOC DTYPE)  tensor on host, cuda, session (the session's own side) or any; DTYPE is a name, a list of
+;;;                         names, or raw for void pointers. ten? also takes handle 0, the null pointer
+;;; Structure:
+;;;   (rep COUNT ITEM ...)  the items COUNT times; a name bound in them keeps its last value
+;;;   (opt ITEM ...)        a trailing group that may be missing altogether
+;;;   (rest ITEM ...)       the items until the tokens run out
+;;;   (default TOKEN ITEM)  a last parameter that may be missing, which the engine then gets as TOKEN
+;;; Rules, checked where they stand:
+;;;   (set NAME EXPR)       binds a helper value
+;;;   (need EXPR TEXT)      refuses the call when EXPR is 0; shape and typed do so with ERR_SHAPE and ERR_DTYPE
+;;;   (holds T EXPR)        tensor T has at least EXPR elements, an omitted one having none; holds? skips omitted ones,
+;;;                         and exact wants the same count
+;;;   (apart OUT T ...)     tensor OUT shares no memory with the others
+;;;   (dw T CODE)           tensor T has the dtype of a DW_TYPE_* code
+;;;
+;;; An EXPR is an integer, a name (a tensor's name is its element count) or an operator form, see op-value. It works on
+;;; exact integers, so no size computation can wrap.
+;;;
+;;; Buffer lengths and output pointers of the C prototypes have no parameter here: a tensor brings its length, and
+;;; scalar results are the reply.
+
+(module submods_args
+  (import str :as s)
+  (import submods_contract_shim
+          :only (RtState rtstate-is-cuda rtstate-device rtstate-stream slot-find err ok RtErr rterr-p dtype-bytes
+                 TensorSlot make-tensorslot tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes
+                 tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr))
+  (export Args args-ints args-floats args-texts args-tensors args-value check-args
+          SubmodCall make-submodcall submodcall-verb submodcall-binding submodcall-tokens submodcall-ints
+          submodcall-floats submodcall-texts submodcall-tensors submodcall-device submodcall-stream
+          engine-call ask-engine no-engine)
+
+  ;; Parsed call: integers (tensor handles included), floats, texts and tensors in argument order, values by name,
+  ;; tensors by name, and all tokens as the engine gets them. While parsing, the lists are newest first.
+  (struct Args (ints (list int)) (floats (list f64)) (texts (list str)) (tensors (list TensorSlot))
+    (vals (map any int)) (slots (map any TensorSlot)) (toks (list str)))
+
+  ;; One validated engine call: the verb, the engine entry it goes to, its arguments as tokens and sorted by type, and
+  ;; the session's device and stream. Tensors are resolved, and their handles also appear among ints.
+  (struct SubmodCall (verb str) (binding str) (tokens (list str)) (ints (list int)) (floats (list f64))
+    (texts (list str)) (tensors (list TensorSlot)) (device i64) (stream i64))
+
+  ;; Value of a named integer argument, or element count of a named tensor. A name the schema lacks is a bug.
+  (def args-value ((a Args) (name any)) -> int
+    (let ((v (get (args-vals a) name)))
+      (if (null v) (error (cat "schema has no value named " (format-sexp name))) v)))
+
+  ;; Checks tokens against a schema: (ok . Args) or (err . RtErr).
+  (def check-args ((st RtState) (verb str) (schema (list any)) (toks (list str))) -> (pair sym any) !ffi
+    (walk st verb schema toks (make-args nil nil nil nil (map) (map) nil)))
+
+  ;; Engine call of a parsed verb.
+  (def engine-call ((st RtState) (verb str) (binding str) (a Args)) -> SubmodCall
+    (make-submodcall verb binding (args-toks a) (args-ints a) (args-floats a) (args-texts a) (args-tensors a)
+                     (rtstate-device st) (rtstate-stream st)))
+
+  ;; Reply of the engine to a call. It answers with (ok . str), its payload string alone or (err . RtErr), and with nil
+  ;; when it has no such entry. Anything but the first three is ERR_INTERNAL.
+  (def (ask-engine !e) ((engine (fn (SubmodCall) any !e)) (call SubmodCall)) -> (pair sym any) !e
+    (let ((r (engine call)))
+      (cond
+        ((stringp r) (ok r))
+        ((null r) (err "ERR_INTERNAL" (cat "no engine serves " (submodcall-binding call))))
+        ((and (pairp r) (or (and (eq (car r) 'ok) (stringp (cdr r))) (and (eq (car r) 'err) (rterr-p (cdr r))))) r)
+        (t (err "ERR_INTERNAL" (cat "engine returned a malformed reply for " (submodcall-binding call)))))))
+
+  ;; The engine of a build without one.
+  (def no-engine ((call SubmodCall)) -> any nil)
+
+  ;; Applies the remaining items to the remaining tokens.
+  (def- walk ((st RtState) (verb str) (items (list any)) (toks (list str)) (a Args)) -> (pair sym any) !ffi
+    (if (null items)
+      (if (null toks)
+        (cons 'ok (make-args (reverse (args-ints a)) (reverse (args-floats a)) (reverse (args-texts a))
+                             (reverse (args-tensors a)) (args-vals a) (args-slots a) (reverse (args-toks a))))
+        (err "ERR_INVALID_ARG" (cat verb ": " (str (len toks)) " arguments too many")))
+      (let* ((it (car items)) (rest (cdr items)) (head (car it)) (body (cdr it)))
+        (cond
+          ((eq head 'rep)
+           (let ((n (ev (car body) a)))
+             (walk st verb (if (<= n 0) rest (append (cdr body) (cons (cons 'rep (cons (- n 1) (cdr body))) rest)))
+                   toks a)))
+          ((eq head 'rest) (walk st verb (if (null toks) rest (append body items)) toks a))
+          ((eq head 'opt) (walk st verb (if (null toks) rest (append body rest)) toks a))
+          ((eq head 'default) (walk st verb (cons (nth 1 body) rest) (if (null toks) (list (car body)) toks) a))
+          ((eq head 'set) (walk st verb rest toks (with-value a (car body) (ev (nth 1 body) a))))
+          ((member head '(need shape typed holds holds? exact apart dw))
+           (let ((bad (broken head body a)))
+             (if (null bad) (walk st verb rest toks a) (err (car bad) (cat verb ": " (cdr bad))))))
+          ((null toks) (err "ERR_INVALID_ARG" (cat verb ": missing argument " (format-sexp head))))
+          (t (let ((r (take st head body (car toks) a)))
+               (if (eq (car r) 'ok) (walk st verb rest (cdr toks) (with-token (cdr r) (car body) (car toks)))
+                 (err (car (cdr r)) (cat verb ": " (cdr (cdr r)))))))))))
+
+  ;; ---- Parameters ----
+
+  ;; Refusal of one argument: (bad . (code . text)).
+  (def- bad ((code str) (name any) (text str)) -> (pair sym any)
+    (cons 'bad (cons code (cat "argument " (format-sexp name) " " text))))
+
+  ;; First 40 bytes of a token, for messages.
+  (def- clip ((tok str)) -> str (if (fx> (len tok) 40) (sub tok 0 40) tok))
+
+  ;; Binds a name to a value.
+  (def- with-value ((a Args) (name any) (v int)) -> Args
+    (args-with-vals a (put (args-vals a) name v)))
+
+  ;; Adds the token of a parameter of kind k that was just parsed. One that binary32 rounds is spelled as its rounded
+  ;; value, so that an engine reading it as a double sees what the C float held.
+  (def- with-token ((a Args) (k any) (tok str)) -> Args
+    (args-with-toks a
+      (cons (if (or (not (member k '(f32 f32z))) (f64= (car (args-floats a)) (f64 tok))) tok (str (car (args-floats a))))
+            (args-toks a))))
+
+  ;; Parses one token as parameter name of kind (car how): (ok . Args) or (bad . (code . text)).
+  (def- take ((st RtState) (name any) (how (list any)) (tok str) (a Args)) -> (pair sym any) !ffi
+    (let ((k (car how)))
+      (cond
+        ((member k '(s s0))
+         (if (and (eq k 's) (equal tok "")) (bad "ERR_INVALID_ARG" name "is empty")
+           (cons 'ok (args-with-texts a (cons tok (args-texts a))))))
+        ((member k '(f32 f32z f64 real))
+         (let ((x (parse-float tok k)))
+           (cond
+             ((null x) (bad "ERR_INVALID_ARG" name (cat "isn't a valid float: " (clip tok))))
+             ((and (pairp (cdr how)) (or (f64< x (nth 1 how)) (f64> x (nth 2 how))) (not (and (eq k 'f32z) (f64= x 0.0))))
+              (bad "ERR_INVALID_ARG" name (cat "is out of range: " (clip tok))))
+             (t (cons 'ok (args-with-floats a (cons x (args-floats a))))))))
+        (t
+         (let ((v (s/parse-int-strict tok)) (r (range-of how)))
+           (cond
+             ((null v) (bad "ERR_INVALID_ARG" name (cat "isn't an integer: " (clip tok))))
+             ((or (< v (car r)) (> v (cdr r)))
+              (bad "ERR_INVALID_ARG" name (cat "is outside " (str (car r)) ".." (str (cdr r)) ": " (clip tok))))
+             ((member k '(ten ten?)) (take-tensor st name how v a))
+             (t (cons 'ok (with-value (args-with-ints a (cons v (args-ints a))) name v)))))))))
+
+  ;; Closed range of an integer or handle parameter.
+  (def- range-of ((how (list any))) -> (pair int int)
+    (let ((k (car how)))
+      (cond
+        ((eq k 'in) (cons (nth 1 how) (nth 2 how)))
+        ((eq k 'b) (cons 0 1))
+        ((eq k 'i32) (cons -2147483648 2147483647))
+        ((eq k 'u32) (cons 0 4294967295))
+        ((eq k 'i64) (cons -9223372036854775808 9223372036854775807))
+        ((member k '(u64 h0 ten?)) (cons 0 18446744073709551615))
+        ((member k '(h ten)) (cons 1 18446744073709551615))
+        (t (error (cat "unknown parameter kind " (format-sexp k)))))))
+
+  ;; Resolves a tensor handle and checks its location and dtype. Handle 0 of an optional tensor is an empty slot.
+  (def- take-tensor ((st RtState) (name any) (how (list any)) (h int) (a Args)) -> (pair sym any) !ffi
+    (let ((sl (if (= h 0) (make-tensorslot 0 0 0 0 nil nil 0 0 nil) (slot-find st h))) (loc (nth 1 how)) (dt (nth 2 how)))
+      (cond
+        ((null sl) (bad "ERR_NOT_FOUND" name (cat "is a stale tensor handle: " (str h))))
+        ((and (not (= h 0)) (not (at-loc st loc sl)))
+         (bad "ERR_INVALID_ARG" name (cat "is on the wrong device, wanted " (format-sexp loc))))
+        ((and (not (= h 0)) (not (dtype-in dt (tensorslot-dtype sl))))
+         (bad "ERR_DTYPE" name (cat "has dtype code " (str (tensorslot-dtype sl)) ", wanted " (format-sexp dt))))
+        (t (cons 'ok (make-args (cons h (args-ints a)) (args-floats a) (args-texts a) (cons sl (args-tensors a))
+                                (put (args-vals a) name (tensorslot-numel sl)) (put (args-slots a) name sl) (args-toks a)))))))
+
+  ;; True when a tensor sits where the parameter wants it.
+  (def- at-loc ((st RtState) (loc any) (sl TensorSlot)) -> bool
+    (cond
+      ((eq loc 'any) t)
+      ((eq loc 'cuda) (tensorslot-is-cuda sl))
+      ((eq loc 'host) (not (tensorslot-is-cuda sl)))
+      ((eq loc 'session) (equal (tensorslot-is-cuda sl) (rtstate-is-cuda st)))
+      (t (error (cat "unknown tensor location " (format-sexp loc))))))
+
+  ;; True when a contract dtype code is one of the named dtypes, or anything for raw.
+  (def- dtype-in ((want any) (dt i64)) -> bool
+    (cond
+      ((null want) nil)
+      ((pairp want) (or (fx= (dtype-code (car want)) dt) (dtype-in (cdr want) dt)))
+      (t (or (eq want 'raw) (fx= (dtype-code want) dt)))))
+
+  ;; Contract code of a dtype name.
+  (def- dtype-code ((name any)) -> i64
+    (let ((p (assoc name '((f32 . 0) (f64 . 1) (i32 . 2) (u32 . 3) (i64 . 4) (u64 . 5) (f16 . 7) (bf16 . 8) (u8 . 9)))))
+      (if (null p) (error (cat "unknown dtype name " (format-sexp name))) (cdr p))))
+
+  ;; Contract dtype of a DW_TYPE_* code. The contract has no signed or FP8 bytes, so DW I8, U8 and FP8 are all u8.
+  (def- dw-dtype ((code int)) -> i64
+    (if (and (fixnump code) (fx>= code 1) (fx<= code 11)) (at #(-1 2 3 4 5 0 1 7 8 9 9 9) code) -1))
+
+  ;; Value of a float token as its C type holds it, so rounded to binary32 for f32 and f32z, or nil. Only real takes
+  ;; infinities and NaN.
+  (def- parse-float ((tok str) (kind any)) -> (? f64)
+    (cond
+      ((and (eq kind 'real) (member tok '("inf" "-inf" "nan"))) (f64 tok))
+      ((not (float-token tok 0 0)) nil)
+      (t
+       (let* ((x (f64 tok)) (y (if (member kind '(f32 f32z)) (f32-bits->f64 (f64->f32-bits x)) x)))
+         (if (or (eq kind 'real) (f64= (f64- y y) 0.0)) y nil)))))
+
+  ;; Decimal float grammar as a state machine, because the f64 builtin stops at the first other byte.
+  (def- float-token ((tok str) (i i64) (state i64)) -> bool
+    (if (fx= i (len tok))
+      (or (fx= state 2) (fx= state 4) (fx= state 7))
+      (let* ((b (byte tok i)) (digit (and (fx>= b 48) (fx<= b 57))) (sign (or (fx= b 43) (fx= b 45)))
+             (exp (or (fx= b 101) (fx= b 69)))
+             (next (cond
+                     ((fx= state 0) (cond (sign 1) (digit 2) ((fx= b 46) 3) (t -1)))
+                     ((fx= state 1) (cond (digit 2) ((fx= b 46) 3) (t -1)))
+                     ((fx= state 2) (cond (digit 2) ((fx= b 46) 4) (exp 5) (t -1)))
+                     ((fx= state 3) (if digit 4 -1))
+                     ((fx= state 4) (cond (digit 4) (exp 5) (t -1)))
+                     ((fx= state 5) (cond (sign 6) (digit 7) (t -1)))
+                     (t (if digit 7 -1)))))
+        (and (fx>= next 0) (float-token tok (fx+ i 1) next)))))
+
+  ;; ---- Rules ----
+
+  ;; Why a rule doesn't hold, as (code . text), or nil.
+  (def- broken ((head any) (body (list any)) (a Args)) -> any
+    (cond
+      ((eq head 'need) (if (= (ev (car body) a) 0) (cons "ERR_INVALID_ARG" (nth 1 body)) nil))
+      ((eq head 'shape) (if (= (ev (car body) a) 0) (cons "ERR_SHAPE" (nth 1 body)) nil))
+      ((eq head 'typed) (if (= (ev (car body) a) 0) (cons "ERR_DTYPE" (nth 1 body)) nil))
+      ((eq head 'apart) (shared (car body) (cdr body) a))
+      ((eq head 'dw)
+       (if (or (= (given a (car body)) 0) (fx= (tensorslot-dtype (slot-of a (car body))) (dw-dtype (ev (nth 1 body) a)))) nil
+         (cons "ERR_DTYPE" (cat "tensor " (format-sexp (car body)) " doesn't have the dtype of the call"))))
+      ((and (eq head 'holds?) (= (given a (car body)) 0)) nil)
+      (t (let ((n (args-value a (car body))) (want (ev (nth 1 body) a)))
+           (if (if (eq head 'exact) (= n want) (>= n want)) nil
+             (cons "ERR_SHAPE" (cat "tensor " (format-sexp (car body)) " has " (str n) " elements, needs " (str want))))))))
+
+  ;; Failure when tensor out shares memory with one of the others, or nil.
+  (def- shared ((out any) (others (list any)) (a Args)) -> any
+    (cond
+      ((null others) nil)
+      ((overlap (slot-of a out) (slot-of a (car others)))
+       (cons "ERR_INVALID_ARG" (cat "tensor " (format-sexp out) " must not alias " (format-sexp (car others)))))
+      (t (shared out (cdr others) a))))
+
+  ;; True when two given tensors are the same slot or their byte ranges meet.
+  (def- overlap ((x TensorSlot) (y TensorSlot)) -> bool
+    (if (or (fx= (tensorslot-handle x) 0) (fx= (tensorslot-handle y) 0)) nil
+      (or (fx= (tensorslot-handle x) (tensorslot-handle y))
+          (and (equal (tensorslot-is-cuda x) (tensorslot-is-cuda y))
+               (< (base x) (+ (base y) (tensorslot-nbytes y))) (< (base y) (+ (base x) (tensorslot-nbytes x)))))))
+
+  ;; Address of a tensor on its own device.
+  (def- base ((x TensorSlot)) -> int (if (tensorslot-is-cuda x) (tensorslot-dev-ptr x) (tensorslot-host-ptr x)))
+
+  ;; Tensor bound to a name.
+  (def- slot-of ((a Args) (name any)) -> TensorSlot
+    (or (get (args-slots a) name) (error (cat "schema has no tensor named " (format-sexp name)))))
+
+  ;; 1 when an optional tensor was given, else 0.
+  (def- given ((a Args) (name any)) -> int (if (fx= (tensorslot-handle (slot-of a name)) 0) 0 1))
+
+  ;; Value of an expression.
+  (def- ev ((e any) (a Args)) -> int
+    (cond ((integerp e) e) ((symbolp e) (args-value a e)) (t (op-value (car e) (cdr e) a))))
+
+  ;; Value of an operator form: + and * over any count, - / and mod of two (0 for a zero divisor), comparisons and
+  ;; logic as 1 or 0, (in X LO HI), (if C X Y), and (given T), (bytes T) and (dtype T) of a tensor.
+  (def- op-value ((op any) (xs (list any)) (a Args)) -> int
+    (cond
+      ((eq op '+) (if (null xs) 0 (+ (ev (car xs) a) (op-value op (cdr xs) a))))
+      ((eq op '*) (if (null xs) 1 (* (ev (car xs) a) (op-value op (cdr xs) a))))
+      ((eq op 'and) (cond ((null xs) 1) ((= (ev (car xs) a) 0) 0) (t (op-value op (cdr xs) a))))
+      ((eq op 'or) (cond ((null xs) 0) ((= (ev (car xs) a) 0) (op-value op (cdr xs) a)) (t 1)))
+      ((eq op 'not) (if (= (ev (car xs) a) 0) 1 0))
+      ((eq op 'if) (if (= (ev (car xs) a) 0) (ev (nth 2 xs) a) (ev (nth 1 xs) a)))
+      ((eq op 'given) (given a (car xs)))
+      ((eq op 'bytes) (tensorslot-nbytes (slot-of a (car xs))))
+      ((eq op 'dtype) (tensorslot-dtype (slot-of a (car xs))))
+      (t (let ((x (ev (car xs) a)) (y (ev (nth 1 xs) a)))
+           (cond
+             ((eq op '-) (- x y))
+             ((eq op '/) (if (= y 0) 0 (/ x y)))
+             ((eq op 'mod) (if (= y 0) 0 (mod x y)))
+             ((eq op '=) (if (= x y) 1 0))
+             ((eq op '<) (if (< x y) 1 0))
+             ((eq op '<=) (if (<= x y) 1 0))
+             ((eq op 'in) (if (and (<= y x) (<= x (ev (nth 2 xs) a))) 1 0))
+             (t (error (cat "unknown schema operator " (format-sexp op))))))))))

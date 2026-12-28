@@ -1,0 +1,50 @@
+;;; ext/ml/rt_aln/submods/submods_registry.aln -- One registration, inventory and dispatch surface for the submods verbs.
+;;;
+;;; The wire layer needs only this module. It covers the diffusion, VLM, embed and serve engines, DW-GPU and the DW
+;;; stream, training, MoE, and the MTL_* verbs that run on Metal, Vulkan or the CPU. No two modules share a name, so
+;;; the order in which they are tried never decides a result.
+;;;
+;;; The engine that runs the validated engine verbs is one function argument (see submods_args). It may have any
+;;; effects, and no-engine stands in where there is none.
+;;;
+;;; Only exact names are claimed. The runtime has VLM_* and MOE_* verbs of its own (VLM_PREPARE, MOE_FORWARD and more),
+;;; so a name that isn't ours goes unanswered instead of being refused as an unknown verb of a prefix.
+;;;
+;;; Poisoned-session policy: the wire server's top-level dispatcher enforces the C wire gate (allowing only SHUTDOWN and
+;;; TBE_QUANT_PACK on a poisoned session). When these modules are called directly by internal runtime callers, normal
+;;; compute verbs fail closed with ERR_SESSION_POISONED while explicit teardown/disarm helpers remain callable so local
+;;; resources can still be released.
+;;;
+;;; GEMM, CAST and INFO belong to the runtime. They aren't registered here, but submods-try-dispatch offers them to the
+;;; session's Vulkan or Metal device, so the runtime should ask it before it runs its own.
+;;;
+;;; Build with --lib-dir lib, ext/ml/kernels and ext/ml/rt_aln/submods, plus --link-lib dl.
+
+(module submods_registry
+  (import str :only (sort-strings uniq-sorted))
+  (import submods_args :only (SubmodCall))
+  (import submods_contract_shim :only (RtState VerbRegistry))
+  (import submods_media_serve :only (register-submods-media-verbs! submods-media-verb-names submods-media-try-dispatch))
+  (import submods_dw_train
+          :only (register-submods-dw-train-verbs! submods-dw-train-verb-names submods-dw-train-try-dispatch))
+  (import submods_vk_metal
+          :only (register-submods-vk-metal-verbs! submods-vk-metal-verb-names submods-vk-metal-try-dispatch))
+  (export register-all-submods-verbs! submods-all-verb-names submods-try-dispatch)
+
+  ;; Registers every submods verb. The registry raises an error when a name is already taken, by another
+  ;; submods module or by the caller.
+  (def (register-all-submods-verbs! !e) ((reg VerbRegistry) (engine (fn (SubmodCall) any !e))) -> VerbRegistry (!ffi !e)
+    (register-submods-vk-metal-verbs!
+      (register-submods-dw-train-verbs! (register-submods-media-verbs! reg engine) engine)))
+
+  ;; Every registered verb name once, in byte order.
+  (def submods-all-verb-names () -> (list str)
+    (uniq-sorted
+      (sort-strings (append (submods-media-verb-names) (append (submods-dw-train-verb-names) (submods-vk-metal-verb-names))))))
+
+  ;; Runs a verb in the module that owns it. Returns nil when none does, and for a GEMM, CAST or INFO that the
+  ;; session's GPU doesn't take.
+  (def (submods-try-dispatch !e) ((engine (fn (SubmodCall) any !e)) (st RtState) (verb str) (args (list str))) -> any (!ffi !e)
+    (or (submods-media-try-dispatch engine st verb args)
+        (submods-dw-train-try-dispatch engine st verb args)
+        (submods-vk-metal-try-dispatch st verb args))))

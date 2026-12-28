@@ -1,0 +1,563 @@
+;;; ext/ml/rt_aln/submods/submods_dw_train.aln -- DW-GPU, DW stream, training and MoE verbs.
+;;; Idiomatic Pure Alien host wiring for ext/ml/{dw_gpu,train,moe}/ and the DW stream.
+;;; Native structs, lists and maps carry every call; no byte-slice records, no C-ABI
+;;; marshaling records and no embedded foreign source appear anywhere in this module.
+;;;
+;;; Contract names come from submods_contract_shim. The engine is one function
+;;; argument. It receives a SubmodCall whose tensors are already resolved to
+;;; TensorSlot values, so it never rebuilds a foreign record, and picks the entry
+;;; point by the call's binding. This module fails closed when it has none.
+;;; Scalar DW references run here directly, though.
+;;;
+;;; Each catalog row carries the argument schema of its C prototype (see submods_args).
+;;; Output pointers and byte counts from the old host interfaces don't appear, because
+;;; TensorSlot already carries shape, dtype and byte extent, and results return as
+;;; payload text. Configs and specs arrive field by field in their documented order,
+;;; without the old version, record-size and padding fields; where a C struct holds
+;;; fixed arrays of which only the first n entries count, the n entries come last,
+;;; one record at a time. CUDA streams come from RtState, which keeps every engine on
+;;; the session stream.
+;;;
+;;; The MoE engine's verbs are MOE_ENGINE_*, because the runtime has a MOE_FORWARD
+;;; and further MOE_* verbs of its own.
+
+(module submods_dw_train
+  (import f32_math :as fm)
+  (import submods_args :only (Args args-ints args-value check-args SubmodCall make-submodcall engine-call ask-engine))
+  (import submods_contract_shim
+          :only (RtState rtstate-poisoned rtstate-is-cuda rtstate-device rtstate-stream
+                 err ok poisoned-err VerbRegistry verb-register!))
+  (export VerbSpec verbspec-verb verbspec-binding verbspec-schema submods-dw-train-specs
+          register-submods-dw-train-verbs! submods-dw-train-verb-names
+          submods-dw-train-bindings submods-dw-train-try-dispatch
+          submods-dw-train-ptx-modules submods-dw-train-prepare!)
+
+  ;; Catalog row: verb, original binding, argument schema, CUDA need and gate. A poisoned
+  ;; session refuses the normal gate, and still runs pure and cleanup.
+  (struct VerbSpec (verb str) (binding str) (schema (list any)) (cuda bool) (gate str))
+
+  ;; Rows of the three gates that occur.
+  (def- gpu-row ((verb str) (binding str) (schema (list any))) -> VerbSpec (make-verbspec verb binding schema t "normal"))
+  (def- host-row ((verb str) (binding str) (schema (list any))) -> VerbSpec (make-verbspec verb binding schema nil "normal"))
+  (def- pure-row ((verb str) (binding str) (schema (list any))) -> VerbSpec (make-verbspec verb binding schema nil "pure"))
+  (def- cleanup-row ((verb str) (binding str) (schema (list any))) -> VerbSpec (make-verbspec verb binding schema nil "cleanup"))
+
+  ;; ---- DW-GPU: 46 bindings (alien_dw_gpu_cuda.h and dw_abi_types.h) ----
+
+  ;; DwConfig. Dtypes of this family are DW_TYPE_* codes, which name the I8 and FP8 columns
+  ;; that contract dtypes can't tell from u8.
+  (def- dw-cfg () -> (list any)
+    '((device_id u32) (max_col_slots u32) (max_rows_per_slot u32) (max_col_elem_bytes u32) (max_hash_tables u32)
+      (max_hash_partitions u32) (max_hash_key_bytes u32) (max_groups u32) (max_vec_n u32) (max_vec_d u32)
+      (vec_dtype in 0 11) (max_queries u32) (max_k u32) (max_r u32) (max_nlist u32) (max_m_sub u32) (max_graph_deg u32)
+      (max_upper_levels u32) (max_upper_nodes u32) (max_upper_edges u32) (max_graph_visited_cap u32) (max_itopk u32)
+      (max_search_width u32) (rerank_fp32_enabled b) (ivfpq_build_enabled b) (flags u32) (rep 6 (max_build_rows u64))
+      (staging_bytes u64) (vram_budget_bytes u64)))
+
+  ;; Host vectors of an upload in rows of stride elements. I8 and FP8 vectors come with
+  ;; one scale for all of them or one each, and the other dtypes with none.
+  (def- dw-vectors () -> (list any)
+    '((eng h) (data ten? host raw) (count u32) (dim in 1 4096) (stride_elems u32) (dtype in 5 11) (scales ten? host f32)
+      (scale_count u32) (need (not (or (= dtype 6) (= dtype 10))) "vectors are F32, F16, BF16, I8 or FP8")
+      (dw data dtype) (need (<= dim stride_elems) "stride_elems is below dim")
+      (holds data (* count stride_elems)) (set scaled (or (= dtype 9) (= dtype 11)))
+      (need (or scaled (not (given scales))) "only I8 and FP8 vectors take scales")
+      (need (or (not scaled) (= count 0) (and (given scales) (or (= scale_count count) (= scale_count 1))))
+            "I8 and FP8 vectors need one scale, or one each")
+      (holds? scales scale_count)))
+
+  ;; The same for the FP32 copies that reranking reads.
+  (def- dw-vectors-fp32 () -> (list any)
+    '((eng h) (data ten? host f32) (count u32) (dim in 1 4096) (stride_elems u32)
+      (need (<= dim stride_elems) "stride_elems is below dim") (holds data (* count stride_elems))))
+
+  ;; Prebuilt IVF-PQ index of dim columns. Codes and ids may be missing when every list is empty.
+  (def- dw-ivfpq () -> (list any)
+    '((eng h) (nlist in 1 65536) (m_sub in 1 256) (metric in 0 2) (prenormalized b) (ivf_mode in 0 1)
+      (need (or (< metric 2) prenormalized) "the cosine metric needs prenormalized vectors")
+      (centroids ten host f32) (codebooks ten host f32) (list_row_offsets ten host u32) (list_lengths ten host u32)
+      (codes ten? host u8) (ids ten? host u32) (holds centroids nlist) (set dim (/ centroids nlist))
+      (exact centroids (* nlist dim)) (shape (= (mod dim m_sub) 0) "m_sub doesn't divide the vector width")
+      (exact codebooks (* 256 dim)) (exact list_row_offsets (+ nlist 1)) (exact list_lengths nlist)
+      (exact codes (* ids m_sub))))
+
+  ;; Graph index: the flat base layer alone, or with every array of l_max upper levels.
+  (def- dw-graph () -> (list any)
+    '((eng h) (deg in 32 64) (l_max in 0 32) (n_upper u32) (n_edges u32) (entry_node u32) (adj ten host u32)
+      (level_offsets ten? host u32) (row_ptr ten? host u32) (col_idx ten? host u32) (node_ids ten? host u32)
+      (down_ptr ten? host u32) (need (or (= deg 32) (= deg 64)) "deg must be 32 or 64") (holds adj deg)
+      (exact adj (* deg (/ adj deg)))
+      (need (or (< 0 l_max)
+                (and (= n_upper 0) (= n_edges 0) (< entry_node (/ adj deg)) (not (given level_offsets)) (not (given row_ptr))
+                     (not (given col_idx)) (not (given node_ids)) (not (given down_ptr))))
+            "a flat graph has no upper levels, and its entry_node is a base node")
+      (need (or (= l_max 0)
+                (and (given level_offsets) (given row_ptr) (given node_ids) (given down_ptr) (< entry_node n_upper)
+                     (or (= n_edges 0) (given col_idx))))
+            "upper levels need all their arrays, and an entry_node among them")
+      (shape (or (= l_max 0)
+                 (and (= level_offsets (+ l_max 1)) (= row_ptr (+ n_upper 1)) (= col_idx n_edges) (= node_ids n_upper)
+                      (= down_ptr n_upper)))
+             "upper level arrays don't match l_max, n_upper and n_edges")))
+
+  ;; Handle and lease token of a staging call.
+  (def- dw-lease () -> (list any) '((handle h) (token h)))
+
+  ;; Planning, lifecycle, columns and relational operators.
+  (def- dw-table-rows () -> (list VerbSpec)
+    (list
+      (pure-row "DW_GPU_COMPUTE_PLAN" "dw_compute_plan" (dw-cfg))
+      ;; Two plans of 25 words each.
+      (pure-row "DW_GPU_ARENA_PLAN_EQUAL" "dw_arena_plan_equal" '((rep 25 (plan_a u64)) (rep 25 (plan_b u64))))
+      (gpu-row "DW_GPU_ENGINE_CREATE" "dw_engine_create" (dw-cfg))
+      (cleanup-row "DW_GPU_ENGINE_DESTROY" "dw_engine_destroy" '((eng h0)))
+      (gpu-row "DW_GPU_ENGINE_SYNC" "dw_engine_sync" '((eng h)))
+      (gpu-row "DW_GPU_ENGINE_VRAM_STATS" "dw_engine_get_vram_stats" '((eng h)))
+      (gpu-row "DW_GPU_GRAPH_INVALIDATE" "dw_graph_invalidate" '((eng h)))
+      (gpu-row "DW_GPU_COL_UPLOAD" "dw_col_upload"
+        '((eng h) (col_id u32) (data ten? host raw) (valid_words ten? host u32) (n_rows in 0 2147483646) (dtype in 1 11)
+          (dw data dtype) (holds data n_rows) (holds? valid_words (/ (+ n_rows 31) 32))))
+      ;; An empty column needs no data tensor.
+      (gpu-row "DW_GPU_COL_DOWNLOAD" "dw_col_download"
+        '((eng h) (col_id u32) (out_data ten? host raw) (out_valid ten? host u32) (apart out_valid out_data)))
+      (gpu-row "DW_GPU_COL_SET_DICT_META" "dw_col_set_dict_meta"
+        '((eng h) (col_id u32) (dict_id u64) (is_sorted_dict b) (dict_cardinality u32)
+          (need (or (= dict_id 0) (< 0 dict_cardinality)) "a dictionary needs its cardinality")))
+      (gpu-row "DW_GPU_COL_CLEAR" "dw_col_clear" '((eng h) (col_id u32)))
+      ;; Combine mode 2 (an expression tree) is one the engine never supported.
+      (gpu-row "DW_GPU_FILTER_SCAN" "dw_op_filter_scan"
+        '((eng h) (n_preds in 1 8) (combine_mode in 0 1) (out_idx_col u32) (flags u32) (n_rows u64) (out_cap u64)
+          (rep n_preds (pred_col u32) (op_code in 1 9) (u_lo u64) (u_hi u64) (pred_dict_id u64) (f_lo real) (f_hi real))))
+      (gpu-row "DW_GPU_RADIX_SORT" "dw_op_radix_sort"
+        '((eng h) (in_key_col u32) (in_val_col u32) (out_key_col u32) (out_val_col u32) (has_val b) (sort_flags u32)
+          (exec_flags u32) (n_rows u64)))
+      (gpu-row "DW_GPU_HASH_JOIN_BUILD" "dw_op_hash_join_build"
+        '((eng h) (table_slot u32) (build_key_col u32) (unique_keys b) (exec_flags u32) (n_build u64)))
+      (gpu-row "DW_GPU_HASH_JOIN_PROBE" "dw_op_hash_join_probe"
+        '((eng h) (table_slot u32) (probe_key_col u32) (out_probe_row_col u32) (out_build_row_col u32) (join_mode in 0 3)
+          (exec_flags u32) (n_probe u64) (out_cap u64)))
+      (gpu-row "DW_GPU_HASH_GROUPBY" "dw_op_hash_groupby"
+        '((eng h) (key_col u32) (out_key_col u32) (n_aggs in 1 8) (has_hint b) (nan_policy in 0 1) (exec_flags u32) (n_rows u64)
+          (out_cap u64) (hint_min_bits u64) (hint_max_bits u64)
+          (rep n_aggs (val_col u32) (out_val_col u32) (agg_op in 0 5))))
+      (gpu-row "DW_GPU_TPCH_QUERY" "dw_op_tpch_query"
+        '((eng h) (query_id in 1 5) (exec_flags u32) (rep 12 (in_col u32)) (rep 12 (out_col u32)) (rep 6 (hash_slot u32))
+          (n_rows u64) (out_cap u64)))))
+
+  ;; Vector search.
+  (def- dw-vector-rows () -> (list VerbSpec)
+    (list
+      (gpu-row "DW_GPU_VEC_UPLOAD_BASE" "dw_vec_upload_base" (dw-vectors))
+      (gpu-row "DW_GPU_VEC_UPLOAD_QUERIES" "dw_vec_upload_queries" (dw-vectors))
+      (gpu-row "DW_GPU_VEC_UPLOAD_BASE_FP32" "dw_vec_upload_base_fp32" (dw-vectors-fp32))
+      (gpu-row "DW_GPU_VEC_UPLOAD_QUERIES_FP32" "dw_vec_upload_queries_fp32" (dw-vectors-fp32))
+      (gpu-row "DW_GPU_VEC_DOWNLOAD_RESULTS" "dw_vec_download_results"
+        '((eng h) (dists ten host f32) (ids ten host u32) (holds dists 1) (holds ids 1) (apart ids dists)))
+      (gpu-row "DW_GPU_VEC_EXACT_SEARCH" "dw_vec_exact_search"
+        '((eng h) (n u32) (q u32) (dim u32) (k u32) (r u32) (metric in 0 2) (prenormalized b) (rerank b) (exec_flags u32)))
+      (gpu-row "DW_GPU_VEC_IVFPQ_LOAD_PREBUILT" "dw_vec_ivfpq_load_prebuilt" (dw-ivfpq))
+      (gpu-row "DW_GPU_VEC_IVFPQ_BUILD" "dw_vec_ivfpq_build"
+        '((eng h) (nlist in 1 65536) (m_sub in 1 256) (metric in 0 2) (prenormalized b) (ivf_mode in 0 1) (kmeans_iters u32)
+          (rng_seed u64)))
+      (gpu-row "DW_GPU_VEC_IVFPQ_SEARCH" "dw_vec_ivfpq_search"
+        '((eng h) (n u32) (q u32) (dim u32) (k u32) (r u32) (nprobe u32) (metric in 0 2) (prenormalized b) (rerank b)
+          (fp16_lut_optin b) (exec_flags u32)))
+      (gpu-row "DW_GPU_VEC_GRAPH_LOAD" "dw_vec_graph_load" (dw-graph))
+      (gpu-row "DW_GPU_VEC_GRAPH_SEARCH" "dw_vec_graph_search"
+        '((eng h) (n u32) (q u32) (dim u32) (k u32) (r u32) (itopk u32) (search_width u32) (max_steps u32) (metric in 0 2)
+          (prenormalized b) (rerank b) (seed_mode in 0 1) (exec_flags u32) (rng_seed u64)))))
+
+  ;; Registry handles and exclusive staging leases, then the _aln twins with their tighter ranges.
+  (def- dw-ffi-rows () -> (list VerbSpec)
+    (list
+      (gpu-row "DW_GPU_FFI_ENGINE_CREATE" "dw_ffi_engine_create" (dw-cfg))
+      (cleanup-row "DW_GPU_FFI_ENGINE_DESTROY" "dw_ffi_engine_destroy" '((handle h)))
+      (gpu-row "DW_GPU_FFI_STAGE_ACQUIRE_LEASE" "dw_ffi_stage_acquire_lease" '((handle h)))
+      (cleanup-row "DW_GPU_FFI_STAGE_ABORT_LEASE" "dw_ffi_stage_abort_lease" (dw-lease))
+      (gpu-row "DW_GPU_FFI_STAGE_BEGIN_COL" "dw_ffi_stage_begin_col"
+        `(,@(dw-lease) (col_id u32) (total_rows u64) (dtype in 1 11) (has_valid_mask b)))
+      (gpu-row "DW_GPU_FFI_STAGE_WRITE" "dw_ffi_stage_write" `(,@(dw-lease) (offset u64) (src ten host raw)))
+      (gpu-row "DW_GPU_FFI_STAGE_READ" "dw_ffi_stage_read" `(,@(dw-lease) (offset u64) (dst ten host raw)))
+      (gpu-row "DW_GPU_FFI_STAGE_COMMIT_CHUNK" "dw_ffi_stage_commit_chunk"
+        `(,@(dw-lease) (col_id u32) (row_offset u64) (chunk_rows u64) (is_valid_mask b)))
+      (gpu-row "DW_GPU_FFI_STAGE_FINALIZE_COL" "dw_ffi_stage_finalize_col" `(,@(dw-lease) (col_id u32)))
+      (gpu-row "DW_GPU_FFI_CREATE_REL" "dw_ffi_engine_create_rel_aln"
+        '((device_id u32) (max_cols u32) (max_rows in 0 2147483646) (elem_bytes in 0 16)))
+      (cleanup-row "DW_GPU_FFI_DESTROY" "dw_ffi_engine_destroy_aln" '((handle h)))
+      (gpu-row "DW_GPU_FFI_ACQUIRE_LEASE" "dw_ffi_stage_acquire_lease_aln" '((handle h)))
+      (cleanup-row "DW_GPU_FFI_ABORT_LEASE" "dw_ffi_stage_abort_lease_aln" (dw-lease))
+      (gpu-row "DW_GPU_FFI_STAGE_WRITE_I32" "dw_ffi_stage_write_i32_aln"
+        `(,@(dw-lease) (offset in 0 9223372036854775807) (value i32)))
+      (gpu-row "DW_GPU_FFI_STAGE_READ_I32" "dw_ffi_stage_read_i32_aln" `(,@(dw-lease) (offset in 0 9223372036854775807)))
+      (gpu-row "DW_GPU_FFI_BEGIN_COL" "dw_ffi_stage_begin_col_aln"
+        `(,@(dw-lease) (col_id u32) (total_rows in 0 2147483646) (dtype in 1 11) (has_valid_mask b)))
+      (gpu-row "DW_GPU_FFI_COMMIT_CHUNK" "dw_ffi_stage_commit_chunk_aln"
+        `(,@(dw-lease) (col_id u32) (row_offset in 0 9223372036854775807) (chunk_rows in 0 9223372036854775807)
+          (is_valid_mask b)))
+      (gpu-row "DW_GPU_FFI_FINALIZE_COL" "dw_ffi_stage_finalize_col_aln" `(,@(dw-lease) (col_id u32)))))
+
+  ;; ---- Training: 32 bindings (alien_train_cuda.h) ----
+
+  ;; AtConfig.
+  (def- at-cfg () -> (list any)
+    '((mode in 0 2) (device_id i32) (num_layers i32) (hidden_size i32) (intermediate_size i32) (num_heads i32)
+      (num_kv_heads i32) (head_dim i32) (vocab_size i32) (has_qk_norm b) (tie_word_embeddings b) (ignore_index i32)
+      (batch_size i32) (seq_len i32) (grad_accum_steps i32) (chunk_rows i32) (grpo_prompts i32) (grpo_group_size i32)
+      (lora_rank i32) (ckpt_mode in 0 1) (use_cuda_graph b) (deterministic b) (use_fp8 b) (rope_scale_type in 0 1)
+      (rope_orig_max_pos i32) (lora_alpha f32) (rms_eps f32) (rope_theta f32) (rope_factor f32) (rope_low_freq_fac f32)
+      (rope_high_freq_fac f32) (z_loss_coef f32) (grpo_clip_eps f32) (grpo_beta_kl f32) (weight_decay f32) (adam_beta1 f32)
+      (adam_beta2 f32) (adam_eps f32) (max_grad_norm f32) (vram_budget_bytes u64)))
+
+  ;; AtArenaPlan as the plan verb prints it: 30 words, 34 buffer spans and 9 words.
+  (def- at-plan () -> (list any)
+    '((rep 30 (plan_word u64)) (rep 34 (span_off u64) (span_bytes u64) (buf_id u32) (phase_id u32)) (rep 9 (plan_word u64))))
+
+  ;; Token window of a training step.
+  (def- at-window () -> (list any) '((eng h) (input_ids ten host i32) (targets ten host i32)))
+
+  ;; Token count, learning rate and synchronization after it.
+  (def- at-step () -> (list any)
+    '((num_tokens in 1 576460752303423488) (lr f32 0.0 3.4028234663852886e38) (sync_after b)
+      (holds input_ids num_tokens) (holds targets num_tokens)))
+
+  ;; Preset engine: model, mode, window shape and switches.
+  (def- at-preset () -> (list any)
+    '((preset_id in 0 3) (mode in 0 2) (batch in 1 2147483647) (seq_len in 1 2147483647) (accum in 1 2147483647)
+      (lora_r in 0 2147483647) (ckpt_mode in 0 1) (use_graph b) (det b)
+      (shape (<= (* batch seq_len accum) 2147483647) "the window exceeds 2^31 - 1 tokens")))
+
+  ;; Struct API.
+  (def- train-engine-rows () -> (list VerbSpec)
+    (list
+      (pure-row "TRAIN_COMPUTE_PLAN" "at_compute_plan" (at-cfg))
+      (gpu-row "TRAIN_ENGINE_CREATE" "at_engine_create" `(,@(at-cfg) ,@(at-plan)))
+      (cleanup-row "TRAIN_ENGINE_DESTROY" "at_engine_destroy" '((eng h)))
+      (gpu-row "TRAIN_ENGINE_SYNC" "at_engine_sync" '((eng h)))
+      (gpu-row "TRAIN_ENGINE_VRAM_STATS" "at_engine_get_vram_stats" '((eng h)))
+      (gpu-row "TRAIN_ENGINE_LAST_METRICS" "at_engine_get_last_metrics" '((eng h)))
+      (gpu-row "TRAIN_INIT_WEIGHTS" "at_engine_init_weights" '((eng h) (seed u64)))
+      (gpu-row "TRAIN_LOAD_WEIGHTS_F32" "at_engine_load_weights_f32" '((eng h) (flat_params ten host f32) (holds flat_params 1)))
+      (gpu-row "TRAIN_DUMP_WEIGHTS_F32" "at_engine_dump_weights_f32" '((eng h) (flat_params ten host f32) (holds flat_params 1)))
+      (gpu-row "TRAIN_LOAD_BASE_BF16" "at_engine_load_base_bf16" '((eng h) (base_bf16 ten host bf16) (holds base_bf16 1)))
+      (gpu-row "TRAIN_LOAD_LORA_F32" "at_engine_load_lora_f32" '((eng h) (lora_params ten host f32) (holds lora_params 1)))
+      (gpu-row "TRAIN_DUMP_LORA_F32" "at_engine_dump_lora_f32" '((eng h) (lora_params ten host f32) (holds lora_params 1)))
+      (gpu-row "TRAIN_DUMP_GRADS_F32" "at_engine_dump_grads_f32" '((eng h) (flat_grads ten host f32) (holds flat_grads 1)))
+      (gpu-row "TRAIN_STEP_PRETRAIN" "at_engine_step_pretrain" `(,@(at-window) ,@(at-step)))
+      (gpu-row "TRAIN_STEP_LORA_SFT" "at_engine_step_lora_sft" `(,@(at-window) ,@(at-step)))
+      (gpu-row "TRAIN_STEP_GRPO" "at_engine_step_grpo"
+        `(,@(at-window) (lp_old ten host f32) (advantages ten host f32) ,@(at-step) (holds lp_old num_tokens)
+          (holds advantages num_tokens)))
+      ;; Only a GRPO engine reads the two optional tensors, and it needs both.
+      (gpu-row "TRAIN_STEP_FWD_BWD_ONLY" "at_engine_step_fwd_bwd_only"
+        `(,@(at-window) (lp_old ten? host f32) (advantages ten? host f32) (num_tokens in 1 576460752303423488)
+          (holds input_ids num_tokens) (holds targets num_tokens) (holds? lp_old num_tokens) (holds? advantages num_tokens)))
+      (gpu-row "TRAIN_APPLY_OPTIM_ONLY" "at_engine_apply_optim_only" '((eng h) (lr f32 0.0 3.4028234663852886e38)))
+      (gpu-row "TRAIN_DISCARD_GRADS" "at_engine_discard_grads" '((eng h)))))
+
+  ;; Registry handles and token-bound window leases.
+  (def- train-ffi-rows () -> (list VerbSpec)
+    (list
+      (gpu-row "TRAIN_FFI_CREATE_PRESET" "at_ffi_create_preset" (at-preset))
+      (gpu-row "TRAIN_FFI_CREATE_PRESET_FP8" "at_ffi_create_preset_fp8" `(,@(at-preset) (use_fp8 b)))
+      (cleanup-row "TRAIN_FFI_DESTROY" "at_ffi_destroy" '((handle h)))
+      (gpu-row "TRAIN_FFI_WINDOW_ACQUIRE" "at_ffi_window_acquire" '((handle h)))
+      (cleanup-row "TRAIN_FFI_WINDOW_ABORT" "at_ffi_window_abort" '((handle h) (lease_token h)))
+      (gpu-row "TRAIN_FFI_WINDOW_BUF_PTR" "at_ffi_window_buf_ptr" '((handle h) (lease_token h) (field_id in 0 3)))
+      (gpu-row "TRAIN_FFI_WINDOW_BUF_CAP" "at_ffi_window_buf_cap" '((handle h) (field_id in 0 3)))
+      (gpu-row "TRAIN_FFI_COMMIT_WINDOW" "at_ffi_commit_window"
+        '((handle h) (lease_token h) (num_tokens in 1 576460752303423488) (lr f64 0.0 3.4028234663852886e38) (sync_after b)))
+      (gpu-row "TRAIN_FFI_SYNC" "at_ffi_sync" '((handle h)))
+      (gpu-row "TRAIN_FFI_LAST_METRIC" "at_ffi_last_metric" '((handle h) (field_id in 0 13)))
+      (gpu-row "TRAIN_FFI_VRAM_STAT" "at_ffi_vram_stat" '((handle h) (field_id in 0 6)))
+      (gpu-row "TRAIN_FFI_INIT_WEIGHTS" "at_ffi_init_weights" '((handle h) (seed i64)))
+      (gpu-row "TRAIN_FFI_STEP_SYNTHETIC" "at_ffi_step_synthetic"
+        '((handle h) (step_idx i64) (lr f64 0.0 3.4028234663852886e38) (sync_after b)))))
+
+  ;; ---- MoE: 12 bindings (alien_moe_cuda.h) ----
+
+  ;; AlienMoeConfig with every rule of the engine's validator: widths are multiples of 128,
+  ;; only FP8 has scale modes, and a group router keeps enough experts for top_k.
+  (def- moe-cfg () -> (list any)
+    '((device_id in 0 2147483647) (max_tokens in 1 16384) (num_experts in 1 512) (top_k in 1 16) (hidden_dim in 128 16384)
+      (moe_inter_dim in 0 16384) (shared_inter_dim in 0 16384) (dtype in 0 3) (router_mode in 0 1) (fp8_scale_mode in 0 1)
+      (renorm b) (n_group in 0 16) (topk_group in 0 16) (dispatch_only b) (routed_scaling_factor f32)
+      (norm_eps f32 1.0e-45 3.4028234663852886e38) (shape (<= top_k num_experts) "top_k exceeds num_experts")
+      (shape (and (= (mod hidden_dim 128) 0) (= (mod moe_inter_dim 128) 0) (= (mod shared_inter_dim 128) 0))
+             "dimensions must be multiples of 128")
+      (shape (or dispatch_only (<= 128 moe_inter_dim)) "experts need a moe_inter_dim")
+      (need (or (= fp8_scale_mode 0) (in dtype 1 2)) "only the FP8 dtypes have a scale mode")
+      (need (or (= router_mode 1) (and (= n_group 0) (= topk_group 0))) "the softmax router has no groups")
+      (shape (or (= router_mode 0) (and (= n_group topk_group) (<= n_group 1))
+                 (and (<= 2 n_group) (= (mod num_experts n_group) 0) (<= (* 2 n_group) num_experts) (in topk_group 1 n_group)
+                      (<= top_k (* topk_group (/ num_experts n_group)))))
+             "router groups don't fit num_experts and top_k")))
+
+  ;; Dimensions of packed 4-bit weights.
+  (def- moe-w4-dims () -> (list any)
+    '((num_experts in 1 512) (out_features in 1 131072) (in_features in 128 65536)
+      (shape (= (mod in_features 128) 0) "in_features must be a multiple of 128")))
+
+  ;; AlienMoeWeights. Which spans an engine needs follows from its config, so all may be null here,
+  ;; but the two halves of an expert come together.
+  (def- moe-weights () -> (list any)
+    '((eng h) (w_gate_up ten? cuda (bf16 u8)) (s_gate_up ten? cuda f32) (w_down ten? cuda (bf16 u8)) (s_down ten? cuda f32)
+      (w_shared_gu ten? cuda (bf16 u8)) (s_shared_gu ten? cuda f32) (w_shared_down ten? cuda (bf16 u8))
+      (s_shared_down ten? cuda f32) (router_bias ten? cuda f32)
+      (need (and (= (given w_gate_up) (given w_down)) (= (given s_gate_up) (given s_down))
+                 (= (given w_shared_gu) (given w_shared_down)) (= (given s_shared_gu) (given s_shared_down)))
+            "gate-up and down tensors come in pairs")
+      (need (and (<= (given s_gate_up) (given w_gate_up)) (<= (given s_shared_gu) (given w_shared_gu)))
+            "scales without their weights")))
+
+  ;; What every call on activations shares: at least 128 values per token, the smallest width.
+  (def- moe-logits-rule () -> (list any)
+    '((typed (= (dtype router_logits) (if logits_is_bf16 8 0)) "router_logits doesn't have the dtype logits_is_bf16 says")
+      (holds x_bf16 (* num_tokens 128)) (holds router_logits num_tokens)))
+
+  ;; Standalone router and dispatch with its eight outputs, of which the auxiliary loss is optional.
+  (def- moe-gate () -> (list any)
+    `((eng h) (x_bf16 ten cuda bf16) (router_logits ten cuda (f32 bf16)) (logits_is_bf16 b) (num_tokens in 0 16384)
+      (aux_alpha f32 0.0 9999.9990234375) (topk_idx ten cuda i32) (topk_w ten cuda f32) (counts ten cuda i32)
+      (offsets ten cuda i32) (slot_map ten cuda i32) (w_perm ten cuda f32) (x_perm ten cuda bf16) (aux_loss ten? cuda f32)
+      ,@(moe-logits-rule) (holds topk_idx num_tokens) (holds topk_w num_tokens) (holds counts 1) (holds offsets 2)
+      (holds slot_map num_tokens) (holds w_perm num_tokens) (holds x_perm (* num_tokens 128)) (holds? aux_loss 1)
+      (apart topk_idx x_bf16 router_logits topk_w counts offsets slot_map w_perm x_perm aux_loss)
+      (apart topk_w x_bf16 router_logits counts offsets slot_map w_perm x_perm aux_loss)
+      (apart counts x_bf16 router_logits offsets slot_map w_perm x_perm aux_loss)
+      (apart offsets x_bf16 router_logits slot_map w_perm x_perm aux_loss)
+      (apart slot_map x_bf16 router_logits w_perm x_perm aux_loss) (apart w_perm x_bf16 router_logits x_perm aux_loss)
+      (apart x_perm x_bf16 router_logits aux_loss) (apart aux_loss x_bf16 router_logits)))
+
+  ;; The standalone MoE engine.
+  (def- moe-rows () -> (list VerbSpec)
+    (list
+      (pure-row "MOE_ENGINE_WORKSPACE_BYTES" "alien_moe_workspace_bytes" (moe-cfg))
+      (pure-row "MOE_ENGINE_W4T_BYTES" "alien_moe_w4t_bytes" (moe-w4-dims))
+      ;; Without a workspace tensor the engine allocates its own, and the size must be 0.
+      (gpu-row "MOE_ENGINE_CREATE" "alien_moe_create"
+        `(,@(moe-cfg) (workspace ten? cuda raw) (workspace_bytes u64)
+          (shape (if (given workspace) (in workspace_bytes 1 (bytes workspace)) (= workspace_bytes 0))
+                 "workspace_bytes doesn't fit the workspace")))
+      (gpu-row "MOE_ENGINE_SET_WEIGHTS" "alien_moe_set_weights" (moe-weights))
+      (gpu-row "MOE_ENGINE_LAST_DISPATCH_FLAGS" "alien_moe_last_dispatch_flags" '((eng h)))
+      (gpu-row "MOE_ENGINE_FORWARD" "alien_moe_forward"
+        `((eng h) (x_bf16 ten cuda bf16) (router_logits ten cuda (f32 bf16)) (logits_is_bf16 b) (y_out_bf16 ten cuda bf16)
+          (num_tokens in 0 16384) ,@(moe-logits-rule) (holds y_out_bf16 (* num_tokens 128))
+          (apart y_out_bf16 x_bf16 router_logits)))
+      (gpu-row "MOE_ENGINE_FORWARD_ROUTED" "alien_moe_forward_routed"
+        '((eng h) (x_bf16 ten cuda bf16) (topk_idx ten cuda i32) (topk_w ten cuda f32) (y_out_bf16 ten cuda bf16)
+          (num_tokens in 0 16384) (holds x_bf16 (* num_tokens 128)) (holds topk_idx num_tokens) (holds topk_w num_tokens)
+          (holds y_out_bf16 (* num_tokens 128)) (apart y_out_bf16 x_bf16 topk_idx topk_w)))
+      (gpu-row "MOE_ENGINE_QUERY_FAULT" "alien_moe_query_fault" '((eng h)))
+      (gpu-row "MOE_ENGINE_GATE_DISPATCH" "alien_moe_gate_dispatch" (moe-gate))
+      (gpu-row "MOE_ENGINE_GATE_DISPATCH_ARGS" "alien_moe_gate_dispatch_args" (moe-gate))
+      (gpu-row "MOE_ENGINE_PACK_W4" "alien_moe_pack_w4"
+        `((raw_int4 ten cuda u8) (raw_scales ten cuda f32) (out_w4t ten cuda raw) (out_scales ten cuda f32) ,@(moe-w4-dims)
+          (set codes (* num_experts out_features (/ in_features 2)))
+          (set groups (* num_experts out_features (/ in_features 128)))
+          (holds raw_int4 codes) (holds raw_scales groups) (shape (<= codes (bytes out_w4t)) "out_w4t is too small")
+          (holds out_scales groups) (apart out_w4t out_scales raw_int4 raw_scales) (apart out_scales raw_int4 raw_scales)))
+      (cleanup-row "MOE_ENGINE_DESTROY" "alien_moe_destroy" '((eng h0)))))
+
+  ;; ---- DW stream: 14 bindings (rt_dw_stream.h and rt_ffi_dw.h) ----
+
+  ;; Shape and limits that both configs start with. Sparse offsets are contract i32 or i64,
+  ;; and an absent table or history column has no ids.
+  (def- stream-cfg () -> (list any)
+    '((batch_size in 1 4294967295) (d_dense u32) (n_tables u32) (n_uhm_seqs u32) (uhm_max_len u32) (n_task_labels u32)
+      (backend in 0 2) (repeat b) (sparse_offset_dtype i32)
+      (typed (or (= sparse_offset_dtype 2) (= sparse_offset_dtype 4)) "sparse_offset_dtype must be i32 or i64")
+      (max_sparse_ids u64) (max_uhm_ids u64) (max_frame_bytes in 120 9223372036854775807)
+      (need (or (< 0 n_tables) (= max_sparse_ids 0)) "max_sparse_ids without a table")
+      (need (or (< 0 n_uhm_seqs) (= max_uhm_ids 0)) "max_uhm_ids without a history")
+      (need (or (= sparse_offset_dtype 4) (<= max_sparse_ids 2147483647)) "max_sparse_ids exceeds i32 offsets")))
+
+  ;; The six targets of a batch, all distinct tensors on the session's side. Offsets have at
+  ;; least their leading zero, so they are never optional; the others are when their column is.
+  (def- stream-targets () -> (list any)
+    '((stream h) (dense ten? session bf16) (sparse_offsets ten session (i32 i64)) (sparse_ids ten? session i64)
+      (history ten? session i64) (labels ten? session f32) (weights ten? session f32) (holds sparse_offsets 1)
+      (apart dense sparse_offsets sparse_ids history labels weights) (apart sparse_offsets sparse_ids history labels weights)
+      (apart sparse_ids history labels weights) (apart history labels weights) (apart labels weights)))
+
+  ;; Native stream, scalar references and session API.
+  (def- stream-rows () -> (list VerbSpec)
+    (list
+      (host-row "DW_STREAM_SOURCE_FILE_OPEN" "rt_dw_source_file_open" '((path s)))
+      (host-row "DW_STREAM_SOURCE_FD_OPEN" "rt_dw_source_fd_open" '((fd in 0 2147483647)))
+      ;; No tensor is an empty shard.
+      (host-row "DW_STREAM_SOURCE_MEM_OPEN" "rt_dw_source_mem_open" '((buf ten? host raw)))
+      (host-row "DW_STREAM_CREATE" "rt_dw_stream_create"
+        `((source h) ,@(stream-cfg) (table_rows ten? host u64) (hash_seed u64) (mean ten? host f32) (inv_std ten? host f32)
+          (holds table_rows n_tables) (holds mean d_dense) (holds inv_std d_dense)))
+      (host-row "DW_STREAM_START" "rt_dw_stream_start" '((stream h)))
+      (host-row "DW_STREAM_ACQUIRE_GPU_BATCH" "rt_dw_stream_acquire_gpu_batch" '((stream h)))
+      (cleanup-row "DW_STREAM_RELEASE_GPU_BATCH" "rt_dw_stream_release_gpu_batch" '((stream h) (base h) (sequence u64)))
+      (cleanup-row "DW_STREAM_DESTROY" "rt_dw_stream_destroy" '((stream h)))
+      ;; The three floats travel as bit patterns, so that a NaN keeps its payload.
+      (pure-row "DW_STREAM_DENSE_REF" "rt_dw_dense_ref" '((x_bits u32) (mean_bits u32) (inv_std_bits u32)))
+      (pure-row "DW_STREAM_HASH_REF" "rt_dw_hash_ref" '((id u64) (seed u64) (rows u64)))
+      (pure-row "DW_STREAM_UHM_REF" "rt_dw_uhm_ref" '((max_len in 0 1048576) (rest (hist_id i64))))
+      ;; One f64 tensor holds d_dense means, then as many inverse deviations.
+      (host-row "DW_OPEN" "alien_ml_ffi_dw_open"
+        `((path s) ,@(stream-cfg) (hash_seed u64) (table_rows ten? host u64) (normalization ten? host f64)
+          (need (<= max_frame_bytes 68719476736) "max_frame_bytes exceeds 64 GiB") (exact table_rows n_tables)
+          (exact normalization (* 2 d_dense))))
+      (host-row "DW_NEXT_BATCH" "alien_ml_ffi_dw_next_batch" (stream-targets))
+      (cleanup-row "DW_CLOSE" "alien_ml_ffi_dw_close" '((stream h)))))
+
+  ;; The full catalog. It covers all 46 DW-GPU exports, all 32 training exports,
+  ;; all 12 MoE exports, the 11 native DW stream functions and the 3 session
+  ;; DW functions, which is 104 bindings in total.
+  (def submods-dw-train-specs () -> (list VerbSpec)
+    (append (dw-table-rows)
+            (append (dw-vector-rows)
+                    (append (dw-ffi-rows)
+                            (append (train-engine-rows) (append (train-ffi-rows) (append (moe-rows) (stream-rows))))))))
+
+  ;; PTX modules and kernels the emitters own, in family order. The DW stream
+  ;; kernels come from emit_dw_stream, DW-GPU emits mod1..mod3 for both arches,
+  ;; training emits core/fa2/fp8/fa3_sm90, and MoE emits its four modules.
+  (def submods-dw-train-ptx-modules () -> (list str)
+    (list "dw_stream_dense_preproc_bf16" "dw_stream_jagged_hash_mod"
+          "dw_stream_uhm_trunc_pad" "dw_gpu_mod1" "dw_gpu_mod2" "dw_gpu_mod3"
+          "train_core" "train_fa2" "train_fp8" "train_fa3_sm90"
+          "moe_core" "moe_sm80_bf16" "moe_sm80_quant" "moe_sm90_hopper"))
+
+  ;; Names are returned in catalog order, so callers can diff them against the export maps.
+  (def submods-dw-train-verb-names () -> (list str) (verb-names-of (submods-dw-train-specs)))
+
+  ;; Walk the catalog gathering verb names.
+  (def- verb-names-of ((xs (list VerbSpec))) -> (list str)
+    (if (null xs) nil (cons (verbspec-verb (car xs)) (verb-names-of (cdr xs)))))
+
+  ;; Original host binding names, aligned index for index with the verb names.
+  (def submods-dw-train-bindings () -> (list str) (bindings-of (submods-dw-train-specs)))
+
+  ;; Walk the catalog gathering binding names.
+  (def- bindings-of ((xs (list VerbSpec))) -> (list str)
+    (if (null xs) nil (cons (verbspec-binding (car xs)) (bindings-of (cdr xs)))))
+
+  ;; Find a catalog row by exact verb name.
+  (def- find-spec ((xs (list VerbSpec)) (verb str)) -> (? VerbSpec)
+    (cond
+      ((null xs) nil)
+      ((equal (verbspec-verb (car xs)) verb) (car xs))
+      (t (find-spec (cdr xs) verb))))
+
+  ;; Whether the stream backend of a call exists in this session, as an error reply or nil. AUTO (0)
+  ;; always does. A session stream copies into session tensors, so it can't run on the CPU (1) beside CUDA.
+  (def- backend-bad ((st RtState) (verb str) (a Args)) -> any
+    (if (not (or (equal verb "DW_STREAM_CREATE") (equal verb "DW_OPEN"))) nil
+      (let ((backend (args-value a 'backend)) (cuda (rtstate-is-cuda st)))
+        (cond
+          ((and (= backend 2) (not cuda)) (err "ERR_NO_CUDA" (cat verb ": the CUDA backend needs a CUDA session")))
+          ((and (= backend 1) cuda (equal verb "DW_OPEN"))
+           (err "ERR_INVALID_ARG" "DW_OPEN: the CPU backend doesn't match a CUDA session"))
+          (t nil)))))
+
+  ;; Dense scalar reference: impute non-finite input, clamp, log1p, normalize, clamp again, then bf16 round-to-nearest-even.
+  (def- dense-ref ((xb i64) (mean i64) (inv-std i64)) -> str
+    (let* ((x0 (if (fx= (fxand xb 2139095040) 2139095040) 0.0 (f32-bits->f64 xb)))
+           (x (cond ((f64< x0 0.0) 0.0) ((f64> x0 1000000.0) 1000000.0) (t x0)))
+           (logged (f32-bits->f64 (f64->f32-bits (fm/log1pf x))))
+           (diff (f32-bits->f64 (f64->f32-bits (f64- logged (f32-bits->f64 mean)))))
+           (scaled (f32-bits->f64 (f64->f32-bits (f64* diff (f32-bits->f64 inv-std)))))
+           (clipped (cond ((not (f64= scaled scaled)) -10.0)
+                          ((f64< scaled -10.0) -10.0)
+                          ((f64> scaled 10.0) 10.0)
+                          (t scaled)))
+           (bits (f64->f32-bits clipped)))
+      (str (fxand (fxshr (fx+ (fx+ bits 32767) (fxand (fxshr bits 16) 1)) 16) 65535))))
+
+  ;; MurmurHash3 fmix64 of id xor seed, modulo rows; zero rows return 0 rather than trapping.
+  ;; All three are full unsigned 64-bit words.
+  (def- hash-ref ((id int) (seed int) (rows int)) -> str
+    (if (= rows 0)
+      "0"
+      (let* ((c1 (u64-or (u64-shl 4283543511 32) 3981806797))
+             (c2 (u64-or (u64-shl 3301882366 32) 444984403))
+             (x0 (u64-xor id seed))
+             (x1 (u64* (u64-xor x0 (u64-shr x0 33)) c1))
+             (x2 (u64* (u64-xor x1 (u64-shr x1 33)) c2))
+             (x3 (u64-xor x2 (u64-shr x2 33))))
+        (str (u64-rem x3 rows)))))
+
+  ;; History reference: keep the last min(len, max-len) ids, then zero-pad on the right.
+  (def- uhm-ref ((max-len i64) (ids (list int))) -> str
+    (let ((n (len ids)))
+      (string-join (put-ids (reverse (drop-n (fx- n max-len) ids)) (pad-strings (fx- max-len n) nil)) " ")))
+
+  ;; Drop the first n entries.
+  (def- drop-n ((n i64) (xs (list int))) -> (list int)
+    (if (or (fx<= n 0) (null xs)) xs (drop-n (fx- n 1) (cdr xs))))
+
+  ;; Puts n "0" entries before a list.
+  (def- pad-strings ((n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (pad-strings (fx- n 1) (cons "0" acc))))
+
+  ;; Puts decimal ids, given last first, before a list.
+  (def- put-ids ((xs (list int)) (acc (list str))) -> (list str)
+    (if (null xs) acc (put-ids (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; An argument whose schema keeps it in 32 bits.
+  (def- small ((v int)) -> i64 (if (fixnump v) (fx+ v 0) (error "schema value past 32 bits")))
+
+  ;; The three scalar references run locally, so they need no engine and no device.
+  (def- run-reference ((verb str) (a Args)) -> (? (pair sym any))
+    (let ((xs (args-ints a)))
+      (cond
+        ((equal verb "DW_STREAM_DENSE_REF") (ok (dense-ref (small (nth 0 xs)) (small (nth 1 xs)) (small (nth 2 xs)))))
+        ((equal verb "DW_STREAM_HASH_REF") (ok (hash-ref (nth 0 xs) (nth 1 xs) (nth 2 xs))))
+        ((equal verb "DW_STREAM_UHM_REF") (ok (uhm-ref (small (car xs)) (cdr xs))))
+        (t nil))))
+
+  ;; Poisoned sessions still allow cleanup and pure references, because that's how a caller recovers.
+  (def- (handle-spec !e) ((engine (fn (SubmodCall) any !e)) (st RtState) (spec VerbSpec) (toks (list str)))
+    -> (pair sym any) (!ffi !e)
+    (let ((verb (verbspec-verb spec)))
+      (cond
+        ((and (rtstate-poisoned st) (equal (verbspec-gate spec) "normal")) (poisoned-err verb))
+        ((and (verbspec-cuda spec) (not (rtstate-is-cuda st))) (err "ERR_NO_CUDA" (cat verb " needs a CUDA session")))
+        (t
+         (let ((r (check-args st verb (verbspec-schema spec) toks)))
+           (if (eq (car r) 'err) r
+             (let ((bad (backend-bad st verb (cdr r))) (ref (run-reference verb (cdr r))))
+               (cond ((not (null bad)) bad) ((not (null ref)) ref)
+                     (t (ask-engine engine (engine-call st verb (verbspec-binding spec) (cdr r))))))))))))
+
+  ;; Resolve every emitter module before engines launch, by asking the engine for "ptx-get-fn!".
+  (def (submods-dw-train-prepare! !e) ((engine (fn (SubmodCall) any !e)) (st RtState)) -> (pair sym any) !e
+    (cond
+      ((rtstate-poisoned st) (poisoned-err "PTX_GET_FN"))
+      ((rtstate-is-cuda st) (prepare-modules engine st (submods-dw-train-ptx-modules)))
+      (t (err "ERR_NO_CUDA" "PTX preparation needs a CUDA session"))))
+
+  ;; Stop at the first module the engine can't resolve.
+  (def- (prepare-modules !e) ((engine (fn (SubmodCall) any !e)) (st RtState) (xs (list str))) -> (pair sym any) !e
+    (if (null xs)
+      (ok (str (len (submods-dw-train-ptx-modules))))
+      (let ((r (ask-engine engine (make-submodcall "PTX_GET_FN" "ptx-get-fn!" (list (car xs)) nil nil (list (car xs)) nil
+                                                   (rtstate-device st) (rtstate-stream st)))))
+        (if (eq (car r) 'err) r (prepare-modules engine st (cdr xs))))))
+
+  ;; Dispatch a verb if this module owns it. Any other name gives nil, even under one of the
+  ;; prefixes, because the runtime has MOE_* verbs of its own.
+  (def (submods-dw-train-try-dispatch !e) ((engine (fn (SubmodCall) any !e)) (st RtState) (verb str) (args (list str)))
+    -> any (!ffi !e)
+    (let ((spec (find-spec (submods-dw-train-specs) verb))) (if (null spec) nil (handle-spec engine st spec args))))
+
+  ;; One handler per catalog row, each closing over its own spec and the engine.
+  (def- (register-all !e) ((reg VerbRegistry) (engine (fn (SubmodCall) any !e)) (xs (list VerbSpec))) -> VerbRegistry (!ffi !e)
+    (if (null xs)
+      reg
+      (let ((spec (car xs)))
+        (register-all
+          (verb-register! reg (verbspec-verb spec)
+            (lambda ((st RtState) (args (list str))) -> (pair sym any)
+              (handle-spec engine st spec args)))
+          engine
+          (cdr xs)))))
+
+  ;; Contract entrypoint: installs every verb by its exact name, and nothing else.
+  (def (register-submods-dw-train-verbs! !e) ((reg VerbRegistry) (engine (fn (SubmodCall) any !e))) -> VerbRegistry (!ffi !e)
+    (register-all reg engine (submods-dw-train-specs))))

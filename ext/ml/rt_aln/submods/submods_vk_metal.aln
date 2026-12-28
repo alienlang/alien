@@ -1,0 +1,726 @@
+;;; ext/ml/rt_aln/submods/submods_vk_metal.aln -- MTL_* verbs of the Alien-ML runtime on Metal, Vulkan and the CPU.
+;;;
+;;; The destination-passing MTL_* verbs run on a Metal session through the Metal driver, on a Vulkan session through
+;;; staged Vulkan jobs, and on a CPU session through the reference kernels below, so a client can compare backends. The
+;;; generic GEMM and CAST verbs also run on the GPU of such a session when it can take them. Decisions come from
+;;; submods_vk_core.aln and foreign calls from submods_vk_drv.aln.
+;;;
+;;; Verbs (every handle is caller owned; the reply is the destination handle):
+;;;   MTL_GEMM dt A B C M N K ta tb        dt f32 or f16, C[M,N] = op(A) op(B)
+;;;   MTL_GEMV dt A B Y N K tb             y = a B ([K,N]) or a B^T (tb, [N,K])
+;;;   MTL_Q8_0_GEMV A W S Y N K            W u8 (int8 bits) [N,K], S f32 [N]
+;;;   MTL_Q4_G32_GEMV A W S Y N K gs       W u8 [N,K/2] nibbles, S f32 [N,K/gs]
+;;;   MTL_RMSNORM X W|0 Y rows D eps
+;;;   MTL_ROPE X COS SIN Y rows S D pos bwd    cos and sin [pos+S, D/2]
+;;;   MTL_SOFTMAX X Y rows D
+;;;   MTL_SWIGLU G U O n
+;;;   MTL_SDPA Q K V O B H Hkv Sq Sk Skcap D scale causal   K and V [B,Hkv,Skcap,D]
+;;;   MTL_ADD A B O n
+;;;   MTL_EMBED TABLE IDS O T D V          IDS u32, i32 or i64
+;;;   MTL_CAST X Y n                       f32 to f16 or back, by slot dtypes
+;;;   MTL_COPY SRC DST n0 n1 n2 soff ss0 ss1 doff ds0 ds1   3-D strided f32 copy
+;;;   MTL_SIMDGROUP 0|1                    toggles the simdgroup GEMM, reply is its state
+;;;   MTL_INFO                             backend and device facts as key=value tokens
+;;;
+;;; Build with --lib-dir lib, ext/ml/kernels (shader emitters) and ext/ml/rt_aln/submods, plus --link-lib dl.
+
+(module submods_vk_metal
+  (export slot-new slot-drop
+          register-submods-vk-metal-verbs! submods-vk-metal-verb-names submods-vk-metal-try-dispatch
+          vk-session-open vk-session-accept vk-session-close vk-info-tail
+          metal-session-open metal-session-close metal-session-sync metal-slot-alloc metal-slot-free
+          backend-name no-metal-line)
+  (import str :as s)
+  (import ml.math_pure :as mp)
+  (import submods_vk_core :as c)
+  (import submods_vk_drv :as d)
+  (import submods_contract_shim
+          :only (RtErr make-rterr rterr-msg poisoned-err dtype-bytes
+                 TensorSlot tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes tensorslot-is-cuda
+                 tensorslot-host-ptr tensorslot-dev-ptr
+                 RtState rtstate-backend rtstate-device-name rtstate-poisoned rtstate-vulkan rtstate-vulkan-auto
+                 rtstate-deterministic rtstate-metal session-tail slot-find slot-add slot-forget
+                 rtstate-table VerbRegistry verb-register!))
+
+  ;; ---- Slots ----
+
+  ;; Allocates a slot of n elements with undefined contents on the session's backend: (ok . handle) or (err . RtErr).
+  ;; The byte count stays an exact integer until it's known to be within the backend's limit.
+  (def slot-new ((st RtState) (dt i64) (n int)) -> (pair sym any) !ffi
+    (let ((nb (* n (dtype-bytes dt))) (m (rtstate-metal st)))
+      (cond
+        ((fx= (dtype-bytes dt) 0) (fail "ERR_DTYPE" (cat "unknown dtype code " (str dt))))
+        ((< n 0) (fail "ERR_INVALID_ARG" (cat "negative element count " (str n))))
+        ((= (rtstate-table st) 0) (fail "ERR_INTERNAL" "session has no slot table"))
+        ((> nb (slot-limit m)) (fail "ERR_OOM" (cat "slot of " (str nb) " bytes exceeds the limit of " (str (slot-limit m)))))
+        (t (slot-within st dt (c/to-i64 n) (c/to-i64 nb))))))
+
+  ;; Largest slot in bytes: what the Metal device allows for a buffer, else 1 GiB.
+  (def- slot-limit ((m any)) -> int !ffi
+    (if (null m) 1073741824
+      (let ((lim (d/mtlinfo-max-buffer (d/mtl-info m)))) (if (> lim 1152921504606846975) 1152921504606846975 lim))))
+
+  ;; Allocates a slot whose size of nb bytes was checked.
+  (def- slot-within ((st RtState) (dt i64) (n i64) (nb i64)) -> (pair sym any) !ffi
+    (let* ((m (rtstate-metal st))
+           (r (if (null m) (cons 'ok (cons (ffi-alloc-buf (if (fx< nb 16) 16 nb)) 0)) (metal-slot-alloc m nb nil))))
+      (if (eq (car r) 'err) r
+        (let ((h (slot-add st dt n nil (car (cdr r)) (cdr (cdr r)))))
+          (if (fx> h 0) (cons 'ok h)
+            (progn (free-slot-memory st (car (cdr r)) (cdr (cdr r)) nb) (fail "ERR_OOM" "slot table full")))))))
+
+  ;; Frees the memory slot-new allocated.
+  (def- free-slot-memory ((st RtState) (host int) (dev i64) (nb i64)) -> bool !ffi
+    (let ((m (rtstate-metal st)))
+      (if (null m) (progn (ffi-free-buf host (if (fx< nb 16) 16 nb)) t) (metal-slot-free m dev))))
+
+  ;; Drops a slot that slot-new made; false for a stale handle.
+  (def slot-drop ((st RtState) (h i64)) -> bool !ffi
+    (let ((sl (slot-find st h)))
+      (if (null sl) nil
+        (progn
+          (free-slot-memory st (tensorslot-host-ptr sl) (tensorslot-dev-ptr sl) (tensorslot-nbytes sl))
+          (slot-forget st sl)))))
+
+  ;; Backend of a session: a Vulkan context wins, because its tensors live in host slots.
+  (def backend-name ((st RtState)) -> str (if (null (rtstate-vulkan st)) (rtstate-backend st) "vulkan"))
+
+  ;; ---- Errors ----
+
+  ;; Error reply. The contract has fewer codes than the wire protocol had, so a protocol code that clients match on is
+  ;; kept at the front of the message.
+  (def- fail ((code str) (msg str)) -> (pair sym any)
+    (let ((k (cond
+               ((equal code "ERR_PARSE") "ERR_INVALID_ARG")
+               ((equal code "ERR_STALE_HANDLE") "ERR_NOT_FOUND")
+               ((member code '("ERR_NO_METAL" "ERR_METAL" "ERR_NO_VULKAN" "ERR_VULKAN")) "ERR_INTERNAL")
+               (t code))))
+      (cons 'err (make-rterr k (if (equal k code) msg (cat code ": " msg))))))
+
+  ;; Error reply of a failed driver call. A stale handle and a missing device only have their own code on Metal.
+  (def- drv-fail ((what str) (metal bool) (e d/DrvErr)) -> (pair sym any)
+    (let* ((st (d/drverr-status e))
+           (code (cond
+                   ((or (fx= st -2) (fx= st -7)) "ERR_INVALID_ARG") ((fx= st -3) "ERR_OOM")
+                   ((and metal (fx= st -6)) "ERR_STALE_HANDLE") ((and metal (fx= st -1)) "ERR_NO_METAL")
+                   (metal "ERR_METAL") (t "ERR_VULKAN"))))
+      (fail code (cat what " failed on " (if metal "Metal" "Vulkan") " (" (str st) "): " (d/drverr-msg e)))))
+
+  ;; ---- Session lifecycle ----
+
+  ;; Opens Vulkan through the loader at path ("" probes the usual names): (ok . (context . device name)) or
+  ;; (err . RtErr).
+  (def vk-session-open ((path str) (automatic bool)) -> (pair sym any) !ffi (vk-session-accept (d/vk-open path) automatic))
+
+  ;; Turns the result of a driver open into a session result. Automatic selection only accepts a real GPU; a virtual or
+  ;; CPU device has to be asked for by name.
+  (def vk-session-accept ((r (pair sym any)) (automatic bool)) -> (pair sym any) !ffi
+    (if (eq (car r) 'err)
+      (fail (if (fx= (d/drverr-status (cdr r)) -3) "ERR_OOM" "ERR_NO_VULKAN") (d/drverr-msg (cdr r)))
+      (let* ((x (cdr r)) (ty (d/vkinfo-type (d/vk-info x))))
+        (if (and automatic (not (= ty 1)) (not (= ty 2)))
+          (progn (d/vk-close x) (fail "ERR_NO_VULKAN" "automatic selection found no integrated or discrete GPU"))
+          (cons 'ok (cons x (c/sanitize-device-name (d/vkctx-name x))))))))
+
+  ;; Closes the Vulkan context of a session.
+  (def vk-session-close ((st RtState)) -> bool !ffi
+    (let ((x (rtstate-vulkan st))) (if (null x) nil (d/vk-close x))))
+
+  ;; Opens Metal: (ok . (context . device name)) or (err . RtErr). Only the system default GPU exists.
+  (def metal-session-open ((ordinal i64)) -> (pair sym any) !ffi
+    (if (not (fx= ordinal 0)) (fail "ERR_NO_METAL" "only metal:0 (the system default GPU) is supported")
+      (let ((r (d/mtl-open)))
+        (if (eq (car r) 'err) (fail "ERR_NO_METAL" (d/drverr-msg (cdr r)))
+          (cons 'ok (cons (cdr r) (c/sanitize-device-name (d/mtlctx-name (cdr r)))))))))
+
+  ;; Closes the Metal context of a session, after its slots were freed.
+  (def metal-session-close ((st RtState)) -> bool !ffi
+    (let ((m (rtstate-metal st))) (if (null m) nil (d/mtl-close m))))
+
+  ;; SYNC barrier of a session: (ok . "") once the Metal queue drained, or at once on other backends.
+  (def metal-session-sync ((st RtState)) -> (pair sym any) !ffi
+    (let* ((m (rtstate-metal st)) (e (if (null m) nil (d/mtl-sync m)))) (if (null e) (cons 'ok "") (drv-fail "SYNC" t e))))
+
+  ;; Startup line of a host where Metal was requested but cannot open.
+  (def no-metal-line ((e RtErr)) -> str
+    (let ((m (rterr-msg e))) (cat "ERR_NO_METAL " (if (s/starts-with m "ERR_NO_METAL: ") (sub m 14 (len m)) m))))
+
+  ;; Allocates the shared buffer of a Metal slot: (ok . (host-ptr . dev-ptr)) or (err . RtErr).
+  (def metal-slot-alloc ((m d/MtlCtx) (nbytes i64) (zero bool)) -> (pair sym any) !ffi
+    (let ((r (d/mtl-alloc m nbytes)))
+      (if (eq (car r) 'err) (fail "ERR_OOM" (cat "metal buffer allocation failed: " (d/drverr-msg (cdr r))))
+        (let* ((v (d/mtl-contents m (cdr r))) (p (if (null v) 0 (car v))))
+          (if (= p 0) (progn (d/mtl-free m (cdr r)) (fail "ERR_OOM" "metal buffer has no CPU-visible contents"))
+            (progn (if zero (zero-host p nbytes) nil) (cons 'ok (cons p (cdr r)))))))))
+
+  ;; Zeroes n bytes of any size.
+  (def- zero-host ((p int) (n i64)) -> bool !ffi
+    (cond ((fx<= n 0) t) ((fx<= n 268435456) (progn (ffi-memset p 0 n) t))
+          (t (ffi-memset p 0 268435456) (zero-host (+ p 268435456) (fx- n 268435456)))))
+
+  ;; Returns the buffer of a Metal slot to the pool.
+  (def metal-slot-free ((m d/MtlCtx) (dev-ptr i64)) -> bool !ffi (null (d/mtl-free m dev-ptr)))
+
+  ;; ---- Argument decoding ----
+
+  ;; Decoded call: slots in wire order (nil for absent weights), dtype code, the extents padded to nine words, two flags
+  ;; and the float argument with its binary32 pattern.
+  (struct Call (slots (list any)) (dt i64) (p any) (f0 bool) (f1 bool) (x f64) (bits i64))
+
+  ;; Dtype code a slot kind requires, or -1 for any.
+  (def- kind-dtype ((kind sym) (dt i64)) -> i64
+    (cond ((eq kind 'd) dt) ((eq kind 'b) 9) ((eq kind 'a) -1) (t 0)))
+
+  ;; Looks up a handle token as a slot the device verbs of this session can use: (ok . TensorSlot) or (err . RtErr).
+  (def- slot-arg ((st RtState) (tok str) (want i64)) -> (pair sym any) !ffi
+    (let* ((h (c/parse-u64 tok)) (sl (if (or (null h) (not (fixnump h))) nil (slot-find st h)))
+           (metal (not (null (rtstate-metal st)))))
+      (cond
+        ((null h) (fail "ERR_PARSE" (cat "bad handle '" (clip tok) "'")))
+        ((null sl) (fail "ERR_STALE_HANDLE" (cat "stale handle " (str h))))
+        ((or (tensorslot-is-cuda sl) (and metal (fx= (tensorslot-dev-ptr sl) 0))
+             (and (fx= (tensorslot-host-ptr sl) 0) (fx> (tensorslot-nbytes sl) 0)))
+         (fail "ERR_INVALID_ARG" (cat "handle " (str h) " is not a " (if metal "Metal" "host") " device buffer")))
+        ((and (fx>= want 0) (not (fx= (tensorslot-dtype sl) want)))
+         (fail "ERR_INVALID_ARG" (cat "handle " (str h) " has the wrong dtype")))
+        (t (cons 'ok sl)))))
+
+  ;; First 32 bytes of a token, for messages.
+  (def- clip ((tok str)) -> str (if (fx> (len tok) 32) (sub tok 0 32) tok))
+
+  ;; Finite binary32 value of a decimal token, or nil.
+  (def- parse-f32 ((tok str)) -> (? f64)
+    (if (not (decimal-p tok)) nil (let ((x (r32 (f64 tok)))) (if (finite-p x) x nil))))
+
+  ;; True for a whole decimal number: sign, digits with an optional point, and an optional exponent. The f64 builtin
+  ;; itself stops at the first other byte.
+  (def- decimal-p ((tok str)) -> bool
+    (let* ((a (skip-sign tok 0)) (b (skip-digits tok a)) (dot (fx= (byte-or tok b) 46)) (e (if dot (skip-digits tok (fx+ b 1)) b))
+           (digits (fx- (fx- e a) (if dot 1 0))) (exp (fx= (fxand (byte-or tok e) 223) 69))
+           (x (if exp (skip-sign tok (fx+ e 1)) e)) (end (if exp (skip-digits tok x) e)))
+      (and (fx> digits 0) (or (not exp) (fx> end x)) (fx= end (len tok)))))
+
+  ;; Byte i of a token, or 0 past its end.
+  (def- byte-or ((tok str) (i i64)) -> i64 (if (fx< i (len tok)) (byte tok i) 0))
+
+  ;; Index past an optional sign at i.
+  (def- skip-sign ((tok str) (i i64)) -> i64 (let ((b (byte-or tok i))) (if (or (fx= b 43) (fx= b 45)) (fx+ i 1) i)))
+
+  ;; Index of the first byte at or after i that is not a digit.
+  (def- skip-digits ((tok str) (i i64)) -> i64
+    (let ((b (byte-or tok i))) (if (and (fx>= b 48) (fx<= b 57)) (skip-digits tok (fx+ i 1)) i)))
+
+  ;; Decodes the arguments of verb v in wire order, so the first bad token decides the error: (ok . Call) or
+  ;; (err . RtErr).
+  (def- decode ((st RtState) (v c/MtlVerb) (args (list str))) -> (pair sym any) !ffi
+    (decode-from st (c/mtlverb-schema v) args nil 0 nil nil 0.0))
+
+  ;; The same for the remaining kinds. sl, ps and fs collect slots, extents and flags newest first.
+  (def- decode-from ((st RtState) (kinds (list sym)) (args (list str)) (sl (list any)) (dt i64) (ps (list any)) (fs (list any)) (x f64))
+    -> (pair sym any) !ffi
+    (if (null kinds)
+      (let ((f (reverse fs)))
+        (cons 'ok (make-call (reverse sl) dt (apply vec (pad9 (reverse ps) 0)) (and (pairp f) (car f))
+                             (and (pairp f) (pairp (cdr f)) (car (cdr f))) x (f64->f32-bits x))))
+      (let ((k (car kinds)) (ks (cdr kinds)) (tok (car args)) (more (cdr args)))
+        (cond
+          ((eq k 'dt)
+           (cond ((equal tok "f32") (decode-from st ks more sl 0 ps fs x))
+                 ((equal tok "f16") (decode-from st ks more sl 7 ps fs x))
+                 (t (fail "ERR_PARSE" "dtype must be f32 or f16"))))
+          ((or (eq k 'n) (eq k 'w))
+           (let ((n (c/parse-u64 tok)))
+             (cond ((null n) (fail "ERR_PARSE" (cat "bad integer '" (clip tok) "'")))
+                   ((and (eq k 'n) (> n (c/mtl-max-dim))) (fail "ERR_INVALID_ARG" (cat "extent " (str n) " too large")))
+                   (t (decode-from st ks more sl dt (cons n ps) fs x)))))
+          ((eq k 'g)
+           (if (or (equal tok "0") (equal tok "1")) (decode-from st ks more sl dt ps (cons (equal tok "1") fs) x)
+             (fail "ERR_PARSE" (cat "expected 0 or 1, got '" (clip tok) "'"))))
+          ((eq k 'x)
+           (let ((v (parse-f32 tok)))
+             (if (null v) (fail "ERR_PARSE" (cat "bad float '" (clip tok) "'")) (decode-from st ks more sl dt ps fs v))))
+          ((and (eq k 'o) (equal tok "0")) (decode-from st ks more (cons nil sl) dt ps fs x))
+          (t (let ((r (slot-arg st tok (kind-dtype k dt))))
+               (if (eq (car r) 'err) r (decode-from st ks more (cons (cdr r) sl) dt ps fs x))))))))
+
+  ;; Pads a list with zeros to nine elements.
+  (def- pad9 ((xs (list any)) (i i64)) -> (list any)
+    (cond ((pairp xs) (cons (car xs) (pad9 (cdr xs) (fx+ i 1)))) ((fx< i 9) (cons 0 (pad9 nil (fx+ i 1)))) (t nil)))
+
+  ;; ---- CPU reference kernels ----
+  ;;
+  ;; Sums accumulate in binary64 and round once to the output, matching the Metal kernels' special values.
+
+  ;; Nearest binary32 value.
+  (def- r32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; f32 element i.
+  (def- rf ((p int) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* 4 i)))
+
+  ;; Stores f32 element i.
+  (def- wf ((p int) (i i64) (x f64)) -> bool !ffi (progn (ffi-write-f32 p (fx* 4 i) x) t))
+
+  ;; Element i of an FP32 or FP16 tensor.
+  (def- rh ((p int) (half bool) (i i64)) -> f64 !ffi (if half (f16-bits->f32 (ffi-read-u16 p (fx* 2 i))) (rf p i)))
+
+  ;; Positive infinity.
+  (def- inf () -> f64 (f64/ 1.0 0.0))
+
+  ;; Quiet NaN.
+  (def- qnan () -> f64 (f64/ 0.0 0.0))
+
+  ;; Strided dot product of k elements.
+  (def- dot-from ((a int) (b int) (half bool) (ai i64) (as i64) (bi i64) (bs i64) (k i64) (acc f64)) -> f64 !ffi
+    (if (fx= k 0) acc
+      (dot-from a b half (fx+ ai as) as (fx+ bi bs) bs (fx- k 1) (f64+ acc (f64* (rh a half ai) (rh b half bi))))))
+
+  ;; C[m,n] = op(A) op(B) from output element i. FP16 results round through binary32.
+  (def- cpu-gemm ((a int) (b int) (o int) (half bool) (m i64) (n i64) (k i64) (ta bool) (tb bool) (i i64)) -> bool !ffi
+    (if (fx>= i (fx* m n)) t
+      (let* ((r (fx/ i n)) (q (fx- i (fx* r n)))
+             (v (dot-from a b half (if ta r (fx* r k)) (if ta m 1) (if tb (fx* q k) q) (if tb 1 n) k 0.0)))
+        (if half (ffi-write-u16 o (fx* 2 i) (f32->f16-bits v)) (ffi-write-f32 o (fx* 4 i) v))
+        (cpu-gemm a b o half m n k ta tb (fx+ i 1)))))
+
+  ;; Dot product of an f32 row with k int8 weights.
+  (def- dot-i8 ((a int) (w int) (j i64) (k i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j k) acc
+      (let ((u (ffi-read-u8 w j)))
+        (dot-i8 a w (fx+ j 1) k (f64+ acc (f64* (rf a j) (f64 (if (fx>= u 128) (fx- u 256) u))))))))
+
+  ;; y[i] = s[i] * (a . W[i]) with int8 weights.
+  (def- cpu-q8 ((a int) (w int) (sc int) (y int) (n i64) (k i64) (i i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (progn (wf y i (f64* (r32 (dot-i8 a (+ w (fx* i k)) 0 k 0.0)) (rf sc i))) (cpu-q8 a w sc y n k (fx+ i 1)))))
+
+  ;; Dot product of a[j .. e) with offset-binary nibbles, low nibble first.
+  (def- dot-q4 ((a int) (w int) (j i64) (e i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j e) acc
+      (let* ((b (ffi-read-u8 w (fxshr j 1))) (q (fx- (if (fx= (fxand j 1) 1) (fxshr b 4) (fxand b 15)) 8)))
+        (dot-q4 a w (fx+ j 1) e (f64+ acc (f64* (rf a j) (f64 q)))))))
+
+  ;; Sum over the groups of one row, each scaled by its own factor.
+  (def- q4-row ((a int) (w int) (sc int) (g i64) (ng i64) (gs i64) (acc f64)) -> f64 !ffi
+    (if (fx>= g ng) acc
+      (q4-row a w sc (fx+ g 1) ng gs (f64+ acc (f64* (dot-q4 a w (fx* g gs) (fx* (fx+ g 1) gs) 0.0) (rf sc g))))))
+
+  ;; y[i] = sum over groups g of s[i,g] * (a . W[i,g]) with 4-bit weights.
+  (def- cpu-q4 ((a int) (w int) (sc int) (y int) (n i64) (k i64) (gs i64) (i i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (let ((ng (fx/ k gs)))
+        (wf y i (q4-row a (+ w (fx* i (fx/ k 2))) (+ sc (fx* 4 (fx* i ng))) 0 ng gs 0.0))
+        (cpu-q4 a w sc y n k gs (fx+ i 1)))))
+
+  ;; Sum of squares of k elements.
+  (def- sum-sq ((x int) (j i64) (k i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j k) acc (let ((v (rf x j))) (sum-sq x (fx+ j 1) k (f64+ acc (f64* v v))))))
+
+  ;; Stores one normalized row, optionally weighted (w = 0 for none).
+  (def- scale-row ((x int) (w int) (y int) (inv f64) (j i64) (k i64)) -> bool !ffi
+    (if (fx>= j k) t
+      (let ((v (r32 (f64* (rf x j) inv)))) (wf y j (if (= w 0) v (f64* v (rf w j)))) (scale-row x w y inv (fx+ j 1) k))))
+
+  ;; Row RMSNorm. A zero denominator scales by infinity, as the GPU's rsqrt does, so a zero row becomes NaN.
+  (def- cpu-rmsnorm ((x int) (w int) (y int) (rows i64) (k i64) (eps f64)) -> bool !ffi
+    (if (fx= rows 0) t
+      (let ((den (f64sqrt (f64+ (f64/ (sum-sq x 0 k 0.0) (f64 k)) eps))))
+        (scale-row x w y (f64/ 1.0 den) 0 k)
+        (cpu-rmsnorm (+ x (fx* 4 k)) w (+ y (fx* 4 k)) (fx- rows 1) k eps))))
+
+  ;; Rotates the pairs of one row by the cosines and sines at cs and sn.
+  (def- rope-row ((x int) (cs int) (sn int) (y int) (j i64) (half i64) (bwd bool)) -> bool !ffi
+    (if (fx>= j half) t
+      (let* ((a (rf x j)) (b (rf x (fx+ half j))) (cc (rf cs j)) (ss (rf sn j)))
+        (wf y j (if bwd (f64+ (r32 (f64* a cc)) (r32 (f64* b ss))) (f64- (r32 (f64* a cc)) (r32 (f64* b ss)))))
+        (wf y (fx+ half j) (if bwd (f64- (r32 (f64* b cc)) (r32 (f64* a ss))) (f64+ (r32 (f64* a ss)) (r32 (f64* b cc)))))
+        (rope-row x cs sn y (fx+ j 1) half bwd))))
+
+  ;; Half-split RoPE of row r and up: row r uses cached position pos + r mod s.
+  (def- cpu-rope ((x int) (cs int) (sn int) (y int) (r i64) (rows i64) (s i64) (k i64) (pos i64) (bwd bool)) -> bool !ffi
+    (if (fx>= r rows) t
+      (let ((o (fx* 4 (fx* (fx+ pos (fxmod r s)) (fx/ k 2)))) (ro (fx* 4 (fx* r k))))
+        (rope-row (+ x ro) (+ cs o) (+ sn o) (+ y ro) 0 (fx/ k 2) bwd)
+        (cpu-rope x cs sn y (fx+ r 1) rows s k pos bwd))))
+
+  ;; Row maximum, NaN when the row has one.
+  (def- row-max ((x int) (j i64) (k i64) (m f64)) -> f64 !ffi
+    (if (fx>= j k) m (let ((v (rf x j))) (if (f64= v v) (row-max x (fx+ j 1) k (if (f64< m v) v m)) v))))
+
+  ;; True for a finite value.
+  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Fills k elements with v.
+  (def- fill-row ((y int) (j i64) (k i64) (v f64)) -> bool !ffi (if (fx>= j k) t (progn (wf y j v) (fill-row y (fx+ j 1) k v))))
+
+  ;; Sum of exp(x[j] - m).
+  (def- exp-sum ((x int) (j i64) (k i64) (m f64) (acc f64)) -> f64 !ffi
+    (if (fx>= j k) acc (exp-sum x (fx+ j 1) k m (f64+ acc (mp/exp (f64- (rf x j) m))))))
+
+  ;; Stores exp(x[j] - m) / sum.
+  (def- exp-row ((x int) (y int) (j i64) (k i64) (m f64) (sum f64)) -> bool !ffi
+    (if (fx>= j k) t (progn (wf y j (f64/ (mp/exp (f64- (rf x j) m)) sum)) (exp-row x y (fx+ j 1) k m sum))))
+
+  ;; Row softmax. A row with a NaN or without a finite maximum becomes NaN.
+  (def- cpu-softmax ((x int) (y int) (rows i64) (k i64)) -> bool !ffi
+    (if (fx= rows 0) t
+      (let ((m (row-max x 0 k (f64- 0.0 (inf)))))
+        (if (finite-p m) (exp-row x y 0 k m (exp-sum x 0 k m 0.0)) (fill-row y 0 k (qnan)))
+        (cpu-softmax (+ x (fx* 4 k)) (+ y (fx* 4 k)) (fx- rows 1) k))))
+
+  ;; x * sigmoid(x) in binary32 steps, without overflow on either side.
+  (def- silu32 ((x f64)) -> f64
+    (cond
+      ((not (f64= x x)) x)
+      ((not (finite-p x)) (if (f64< x 0.0) 0.0 x))
+      ((f64< x 0.0) (let ((e (r32 (mp/exp x)))) (r32 (f64/ (r32 (f64* x e)) (r32 (f64+ 1.0 e))))))
+      (t (r32 (f64/ x (r32 (f64+ 1.0 (r32 (mp/exp (f64- 0.0 x))))))))))
+
+  ;; o[i] = silu(g[i]) * u[i].
+  (def- cpu-swiglu ((g int) (u int) (o int) (n i64) (i i64)) -> bool !ffi
+    (if (fx>= i n) t (progn (wf o i (f64* (silu32 (rf g i)) (rf u i))) (cpu-swiglu g u o n (fx+ i 1)))))
+
+  ;; o[i] = a[i] + b[i].
+  (def- cpu-add ((a int) (b int) (o int) (n i64) (i i64)) -> bool !ffi
+    (if (fx>= i n) t (progn (wf o i (f64+ (rf a i) (rf b i))) (cpu-add a b o n (fx+ i 1)))))
+
+  ;; Largest attention score over the keys j .. n-1; NaN for a NaN or +Inf score.
+  (def- score-max ((q int) (ks int) (j i64) (n i64) (k i64) (scale f64) (m f64)) -> f64 !ffi
+    (if (fx>= j n) m
+      (let ((v (f64* (dot-from q (+ ks (fx* 4 (fx* j k))) nil 0 1 0 1 k 0.0) scale)))
+        (if (or (not (f64= v v)) (f64= v (inf))) (qnan) (score-max q ks (fx+ j 1) n k scale (if (f64< m v) v m))))))
+
+  ;; Adds w times one value row to the sums.
+  (def- add-value ((acc int) (v int) (w f64) (i i64) (k i64)) -> bool !ffi
+    (if (fx>= i k) t
+      (progn (ffi-write-f64 acc (fx* 8 i) (f64+ (ffi-read-f64 acc (fx* 8 i)) (f64* w (rf v i)))) (add-value acc v w (fx+ i 1) k))))
+
+  ;; Accumulates the softmax-weighted value rows and returns the weight sum. A -Inf score has no weight.
+  (def- attend ((q int) (ks int) (vs int) (acc int) (j i64) (n i64) (k i64) (scale f64) (m f64) (l f64)) -> f64 !ffi
+    (if (fx>= j n) l
+      (let ((v (f64* (dot-from q (+ ks (fx* 4 (fx* j k))) nil 0 1 0 1 k 0.0) scale)))
+        (if (finite-p v)
+          (let ((w (mp/exp (f64- v m))))
+            (add-value acc (+ vs (fx* 4 (fx* j k))) w 0 k)
+            (attend q ks vs acc (fx+ j 1) n k scale m (f64+ l w)))
+          (attend q ks vs acc (fx+ j 1) n k scale m l)))))
+
+  ;; Stores sums / l and clears the sums for the next row.
+  (def- finish-row ((o int) (acc int) (l f64) (i i64) (k i64)) -> bool !ffi
+    (if (fx>= i k) t
+      (progn (wf o i (f64/ (ffi-read-f64 acc (fx* 8 i)) l)) (ffi-write-f64 acc (fx* 8 i) 0.0) (finish-row o acc l (fx+ i 1) k))))
+
+  ;; Attention of one query over n visible keys: no key gives zeros, and a NaN, +Inf or all -Inf score row gives NaN.
+  (def- sdpa-row ((q int) (ks int) (vs int) (o int) (acc int) (n i64) (k i64) (scale f64)) -> bool !ffi
+    (if (fx= n 0) (fill-row o 0 k 0.0)
+      (let ((m (score-max q ks 0 n k scale (f64- 0.0 (inf)))))
+        (if (finite-p m) (finish-row o acc (attend q ks vs acc 0 n k scale m 0.0) 0 k) (fill-row o 0 k (qnan))))))
+
+  ;; Grouped-query attention from output row r. p holds B H Hkv Sq Sk Skcap D. The causal mask is aligned bottom
+  ;; right: query i sees the first i + Sk - Sq + 1 keys.
+  (def- cpu-sdpa ((q int) (ks int) (vs int) (o int) (acc int) (p any) (scale f64) (causal bool) (r i64) (rows i64)) -> bool !ffi
+    (if (fx>= r rows) t
+      (let* ((h (at p 1)) (hkv (at p 2)) (sq (at p 3)) (sk (at p 4)) (k (at p 6)) (bh (fx/ r sq)) (qi (fxmod r sq))
+             (head (fx+ (fx* (fx/ bh h) hkv) (fx/ (fxmod bh h) (fx/ h hkv)))) (ko (fx* 4 (fx* head (fx* (at p 5) k))))
+             (vis (fx- (fx+ qi (fx+ sk 1)) sq)) (n (cond ((not causal) sk) ((fx< vis 0) 0) ((fx> vis sk) sk) (t vis)))
+             (ro (fx* 4 (fx* r k))))
+        (sdpa-row (+ q ro) (+ ks ko) (+ vs ko) (+ o ro) acc n k scale)
+        (cpu-sdpa q ks vs o acc p scale causal (fx+ r 1) rows))))
+
+  ;; Copies the table rows of ids i and up, which were checked against the table before.
+  (def- cpu-embed ((tab int) (ids int) (o int) (wide bool) (n i64) (k i64) (i i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (let ((id (if wide (ffi-read-i64-fx ids (fx* 8 i)) (ffi-read-u32 ids (fx* 4 i)))) (rb (fx* 4 k)))
+        (ffi-memcpy (+ o (fx* i rb)) (+ tab (fx* id rb)) rb)
+        (cpu-embed tab ids o wide n k (fx+ i 1)))))
+
+  ;; Binary16 pattern of a binary32 pattern. NaN keeps its sign and the top of its payload.
+  (def- half-bits ((u i64)) -> i64
+    (if (fx> (fxand u 2147483647) 2139095040)
+      (fxor (fxor (fxshl (fxshr u 31) 15) 32256) (fxshr (fxand u 8388607) 13))
+      (f32->f16-bits (f32-bits->f64 u))))
+
+  ;; Converts n elements between FP32 and FP16.
+  (def- cpu-cast ((a int) (o int) (to16 bool) (n i64) (i i64)) -> bool !ffi
+    (if (fx>= i n) t
+      (progn
+        (if to16 (ffi-write-u16 o (fx* 2 i) (half-bits (ffi-read-u32 a (fx* 4 i))))
+          (ffi-write-f32 o (fx* 4 i) (f16-bits->f32 (ffi-read-u16 a (fx* 2 i)))))
+        (cpu-cast a o to16 n (fx+ i 1)))))
+
+  ;; Copies the rows of a checked strided copy; p is the nine-word descriptor.
+  (def- cpu-copy ((a int) (o int) (p any) (i i64) (j i64)) -> bool !ffi
+    (cond
+      ((fx>= i (at p 0)) t)
+      ((fx>= j (at p 1)) (cpu-copy a o p (fx+ i 1) 0))
+      (t (ffi-memcpy (+ o (* 4 (+ (at p 6) (* i (at p 7)) (* j (at p 8))))) (+ a (* 4 (+ (at p 3) (* i (at p 4)) (* j (at p 5)))))
+                     (fx* 4 (at p 2)))
+         (cpu-copy a o p i (fx+ j 1)))))
+
+  ;; Host address of slot i of a call, or 0 when absent.
+  (def- host-at ((sl (list any)) (i i64)) -> int
+    (let ((x (nth i sl))) (if (null x) 0 (tensorslot-host-ptr x))))
+
+  ;; Runs a planned op with the reference kernels.
+  (def- run-cpu ((op i64) (cl Call) (pl c/MtlPlan)) -> bool !ffi
+    (let* ((sl (call-slots cl)) (a (host-at sl 0)) (b (host-at sl 1)) (e (host-at sl 2)) (o (host-at sl (fx- (length sl) 1)))
+           (p (call-p cl)) (x (at p 0)) (y (at p 1)) (z (at p 2)) (half (fx= (call-dt cl) 7)) (f0 (call-f0 cl)))
+      (cond
+        ((= (c/mtlplan-no pl) 0) t)
+        ((fx= op 0) (cpu-gemm a b o half x y z f0 (call-f1 cl) 0))
+        ((fx= op 1) (cpu-gemm a b o half 1 x y nil f0 0))
+        ((fx= op 2) (cpu-q8 a b e o x y 0))
+        ((fx= op 3) (cpu-q4 a b e o x y z 0))
+        ((fx= op 4) (cpu-rmsnorm a b o x y (call-x cl)))
+        ((fx= op 5) (cpu-rope a b e o 0 x y z (at p 3) f0))
+        ((fx= op 6) (cpu-softmax a o x y))
+        ((fx= op 7) (cpu-swiglu a b o x 0))
+        ((fx= op 8)
+         (let* ((k (at p 6)) (acc (ffi-alloc-buf (fx* 8 k))))
+           (cpu-sdpa a b e o acc p (call-x cl) f0 0 (fx* x (fx* y (at p 3))))
+           (ffi-free-buf acc (fx* 8 k))
+           t))
+        ((fx= op 9) (cpu-add a b o x 0))
+        ((fx= op 10) (cpu-embed a b o (= (c/mtlplan-aux pl) 2) x y 0))
+        ((fx= op 11) (cpu-cast a o (= (c/mtlplan-aux pl) 1) x 0))
+        (t (cpu-copy a o p 0 0)))))
+
+  ;; ---- Verb execution ----
+
+  ;; Vector of a slot property, 0 for absent slots, padded to four.
+  (def- slot-props ((sl (list any)) (f (fn (TensorSlot) i64 !pure))) -> any
+    (let ((g (lambda ((i i64)) -> i64 (let ((x (if (fx< i (length sl)) (nth i sl) nil))) (if (null x) 0 (f x))))))
+      (vec (g 0) (g 1) (g 2) (g 3))))
+
+  ;; Shape and alias check of a decoded call.
+  (def- plan-call ((op i64) (cl Call)) -> (pair i64 any)
+    (let* ((sl (call-slots cl)) (ids (slot-props sl tensorslot-handle)) (ns (slot-props sl tensorslot-numel)))
+      (if (fx= op 12)
+        (if (fx= (at ids 0) (at ids 1)) (cons -3 nil) (c/mtl-copy-extents (call-p cl) (at ns 0) (at ns 1)))
+        (c/mtl-plan op ids (slot-props sl tensorslot-dtype) ns (call-p cl)))))
+
+  ;; Reason text of a plan status.
+  (def- plan-reason ((rc i64)) -> str
+    (cond ((fx= rc -2) "an extent is out of bounds or destination rows overlap") ((fx= rc -3) "destination must not alias an input")
+          ((fx= rc -4) "invalid shape") ((fx= rc -5) "unsupported dtype") (t "extent overflow")))
+
+  ;; Runs one MTL_* verb: decode, plan, check the token ids of EMBED, then launch on the session's backend.
+  (def- run-verb ((st RtState) (v c/MtlVerb) (args (list str))) -> (pair sym any) !ffi
+    (let ((op (c/mtlverb-op v)) (name (c/mtlverb-name v)) (n (length args)))
+      (cond
+        ((rtstate-poisoned st) (poisoned-err name))
+        ((equal (backend-name st) "cuda") (fail "ERR_NO_METAL" "MTL_* verbs need a --device metal, vulkan or cpu session"))
+        ((not (fx= n (c/mtlverb-nargs v)))
+         (fail "ERR_PARSE" (cat name " expects " (str (c/mtlverb-nargs v)) " args, got " (str n))))
+        (t (let ((r (decode st v args)))
+             (cond
+               ((eq (car r) 'err) r)
+               ((fx= op 13) (set-simdgroup st (call-f0 (cdr r))))
+               (t (let* ((cl (cdr r)) (pr (plan-call op cl)) (rc (car pr)) (p (call-p cl)) (sl (call-slots cl))
+                         (done (cons 'ok (str (tensorslot-handle (nth (c/mtlverb-dst v) sl))))))
+                    (cond
+                      ((fx< rc 0) (fail "ERR_INVALID_ARG" (cat name " rejected: " (plan-reason rc))))
+                      ((fx> rc 0) done)
+                      ((and (fx= op 10)
+                            (null (rtstate-metal st))
+                            (not (d/embed-ids-ok-p (host-at sl 1) (at p 0) (at p 2) (c/to-i64 (c/mtlplan-aux (cdr pr))))))
+                       (fail "ERR_INVALID_ARG" (cat "MTL_EMBED token id out of range [0, " (str (at p 2)) ")")))
+                      (t (let ((e (launch st op name cl (cdr pr)))) (if (null e) done e))))))))))))
+
+  ;; Launches a planned op; returns nil or the error reply. FP16 products of a Vulkan session run on the CPU.
+  (def- launch ((st RtState) (op i64) (name str) (cl Call) (pl c/MtlPlan)) -> any !ffi
+    (let ((m (rtstate-metal st)) (x (rtstate-vulkan st)) (p (call-p cl)) (sl (call-slots cl)) (half (fx= (call-dt cl) 7)))
+      (cond
+        ((not (null m))
+         (let ((e (d/mtl-run-op m op half (dev-handles sl) p (call-f0 cl) (call-f1 cl) (call-bits cl) pl)))
+           (if (null e) nil (drv-fail name t e))))
+        ((and (not (null x)) (or (fx> op 1) (not half)))
+         (let* ((j (c/mtl-vk-job op p (call-f0 cl) (call-f1 cl) (call-bits cl) pl)) (dst (nth (fx- (length sl) 1) sl))
+                (e (d/vk-run-job x (c/vkjob-kernel j) (job-inputs sl j 0) (tensorslot-host-ptr dst)
+                                 (* (c/mtlplan-no pl) (dtype-bytes (tensorslot-dtype dst))) (c/vkjob-params j))))
+           (if (null e) nil (drv-fail name nil e))))
+        (t (run-cpu op cl pl) nil))))
+
+  ;; Metal buffer handles of the slots, 0 for absent ones.
+  (def- dev-handles ((sl (list any))) -> (list int)
+    (if (null sl) nil (cons (if (null (car sl)) 0 (tensorslot-dev-ptr (car sl))) (dev-handles (cdr sl)))))
+
+  ;; Host (address . bytes) of each input slot of a job, nil for absent ones; the last slot is the destination.
+  (def- job-inputs ((sl (list any)) (j c/VkJob) (i i64)) -> (list any)
+    (cond
+      ((null (cdr sl)) nil)
+      ((null (car sl)) (cons nil (job-inputs (cdr sl) j (fx+ i 1))))
+      (t (let ((es (dtype-bytes (tensorslot-dtype (car sl)))))
+           (cons (cons (+ (tensorslot-host-ptr (car sl)) (* es (at (c/vkjob-offs j) i))) (* es (at (c/vkjob-counts j) i)))
+                 (job-inputs (cdr sl) j (fx+ i 1)))))))
+
+  ;; Toggles the simdgroup GEMM. A device without it reports 0 instead of failing.
+  (def- set-simdgroup ((st RtState) (on bool)) -> (pair sym any) !ffi
+    (let ((m (rtstate-metal st)))
+      (if (null m) (cons 'ok "0") (progn (d/mtl-set-simdgroup m on) (cons 'ok (if (d/mtl-simdgroup-active m) "1" "0"))))))
+
+  ;; ---- INFO ----
+
+  ;; Vulkan counters appended to the INFO replies of a Vulkan session, else "".
+  (def vk-info-tail ((st RtState)) -> str !ffi
+    (let ((x (rtstate-vulkan st)))
+      (if (null x) ""
+        (let ((i (d/vk-info x)))
+          (cat " vulkan_active_handles=" (str (d/vkinfo-active i)) " vulkan_live_bytes=" (str (d/vkinfo-live i))
+               " vulkan_dispatches=" (str (d/vkinfo-dispatches i)) " vulkan_available=" (b01 (d/vkinfo-available i))
+               " vulkan_device_type=" (str (d/vkinfo-type i)))))))
+
+  ;; "1" or "0".
+  (def- b01 ((x bool)) -> str (if x "1" "0"))
+
+  ;; Reply of MTL_INFO, and of INFO on a Metal session.
+  (def- info-verb ((st RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((m (rtstate-metal st)) (i (if (null m) nil (d/mtl-info m))) (on (not (null m)))
+           (num (lambda ((v any)) -> str (if on (str v) "0"))) (gpu (or on (not (null (rtstate-vulkan st))))))
+      (if (pairp args) (fail "ERR_PARSE" "MTL_INFO expects no args")
+        (cons 'ok
+          (cat "backend=" (backend-name st) " device_id=0 device_name=" (if gpu (rtstate-device-name st) "cpu")
+               " sm_arch=none cublas=0 cublas_gemm_ex=0 cpu_fused=" (if (equal (rtstate-backend st) "cuda") "0" "1")
+               " metal=" (b01 on) " unified_memory=" (b01 (and on (d/mtlinfo-unified i)))
+               " max_buffer_bytes=" (num (if on (d/mtlinfo-max-buffer i) 0))
+               " simdgroup_matrix=" (b01 (and on (d/mtlinfo-sg-available i)))
+               " simdgroup_enabled=" (b01 (and on (d/mtlinfo-sg-enabled i)))
+               " metal_kernels=" (str (len (c/mtl-kernel-names)))
+               " metal_active_handles=" (num (if on (d/mtlinfo-active i) 0))
+               " metal_live_bytes=" (num (if on (d/mtlinfo-live i) 0))
+               " metal_pool_bytes=" (num (if on (d/mtlinfo-pool-bytes i) 0))
+               " metal_dispatches=" (num (if on (d/mtlinfo-dispatches i) 0))
+               (session-tail st) (vk-info-tail st))))))
+
+  ;; ---- Generic GEMM and CAST on a GPU session ----
+
+  ;; Element count from which a product no longer fits the Vulkan shader index range.
+  (def- vk-extent-ok ((n int)) -> bool (and (> n 0) (<= n 2147483647)))
+
+  ;; GEMM a b M N K ta tb with a fresh output slot. Returns nil when the session's GPU does not take it, which leaves it
+  ;; to the runtime's own GEMM.
+  (def- try-gemm ((st RtState) (args (list str))) -> any !ffi
+    (let* ((ns (map-ints args)) (sa (if (null ns) nil (slot-find st (nth 0 ns)))) (sb (if (null ns) nil (slot-find st (nth 1 ns)))))
+      (if (or (null sa) (null sb) (not (fx= (tensorslot-dtype sa) (tensorslot-dtype sb)))) nil
+        (let* ((m (nth 2 ns)) (n (nth 3 ns)) (k (nth 4 ns)) (dt (tensorslot-dtype sa)) (metal (not (null (rtstate-metal st))))
+               (cl (make-call (list sa sb) dt (vec m n k 0 0 0 0 0 0) (not (= (nth 5 ns) 0)) (not (= (nth 6 ns) 0)) 0.0 0))
+               (r (plan-call 14 cl))
+               (ok (if metal (and (or (fx= dt 0) (fx= dt 7)) (not (fx= (tensorslot-dev-ptr sa) 0)) (not (fx= (tensorslot-dev-ptr sb) 0)))
+                     (and (fx= dt 0) (vk-extent-ok m) (vk-extent-ok n) (vk-extent-ok k)
+                          (not (and (rtstate-vulkan-auto st) (rtstate-deterministic st)))
+                          (not (tensorslot-is-cuda sa)) (not (tensorslot-is-cuda sb))
+                          (not (fx= (tensorslot-host-ptr sa) 0)) (not (fx= (tensorslot-host-ptr sb) 0))))))
+          (if (or (not ok) (not (fx= (car r) 0))) nil (run-fresh st 0 "GEMM" cl dt (cdr r)))))))
+
+  ;; CAST dtype a between FP32 and FP16 on a Metal session, with a fresh output slot; nil when it does not apply.
+  (def- try-cast ((st RtState) (args (list str))) -> any !ffi
+    (let* ((h (c/parse-u64 (nth 1 args))) (sa (if (null h) nil (slot-find st h)))
+           (dt (cond ((equal (car args) "f32") 0) ((equal (car args) "f16") 7) (t -1))))
+      (if (or (null sa) (fx< dt 0) (null (rtstate-metal st)) (fx= (tensorslot-dev-ptr sa) 0)
+              (not (fx= (fx+ dt (tensorslot-dtype sa)) 7)) (> (tensorslot-numel sa) (c/mtl-max-dim)))
+        nil
+        (let ((n (tensorslot-numel sa)))
+          (run-fresh st 11 "CAST" (make-call (list sa) 0 (vec n 0 0 0 0 0 0 0 0) nil nil 0.0 0) dt
+                     (c/make-mtlplan n 0 0 n (if (fx= dt 7) 1 0)))))))
+
+  ;; Allocates the output, launches op into it and replies with its handle. The slot is freed on failure, and an
+  ;; automatically chosen Vulkan device then leaves the op to the CPU by returning nil.
+  (def- run-fresh ((st RtState) (op i64) (name str) (cl Call) (dt i64) (pl c/MtlPlan)) -> any !ffi
+    (let ((r (slot-new st dt (c/mtlplan-no pl))))
+      (if (eq (car r) 'err) r
+        (let* ((h (cdr r)) (so (slot-find st h))
+               (e (if (null so) (fail "ERR_INTERNAL" (cat name ": fresh slot not found"))
+                    (launch st op name (make-call (append (call-slots cl) (list so)) (call-dt cl) (call-p cl) (call-f0 cl)
+                                                  (call-f1 cl) 0.0 0) pl))))
+          (cond
+            ((null e) (cons 'ok (str h)))
+            (t (slot-drop st h) (if (and (null (rtstate-metal st)) (rtstate-vulkan-auto st)) nil e)))))))
+
+  ;; Integers of all tokens, or nil when one is not an integer.
+  (def- map-ints ((args (list str))) -> (list int)
+    (if (null args) nil
+      (let* ((v (s/parse-int-strict (car args))) (r (if (or (null v) (null (cdr args))) nil (map-ints (cdr args)))))
+        (cond ((null v) nil) ((null (cdr args)) (list v)) ((null r) nil) (t (cons v r))))))
+
+  ;; ---- Registration ----
+
+  ;; Verbs this module registers by name.
+  (def submods-vk-metal-verb-names () -> (list str) (append (c/mtl-verb-names) (list "MTL_INFO")))
+
+  ;; Runs the MTL_* verb of a name from mtl-verb-names.
+  (def- run-named ((st RtState) (name str) (args (list str))) -> (pair sym any) !ffi
+    (let ((v (c/mtl-verb name))) (if (null v) (error (cat "no row for verb " name)) (run-verb st v args))))
+
+  ;; Matrix product (MTL_GEMM).
+  (def- mtl-gemm ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_GEMM" args))
+
+  ;; Vector-matrix product (MTL_GEMV).
+  (def- mtl-gemv ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_GEMV" args))
+
+  ;; Q8_0 vector-matrix product (MTL_Q8_0_GEMV).
+  (def- mtl-q8-0-gemv ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_Q8_0_GEMV" args))
+
+  ;; Q4_G32 vector-matrix product (MTL_Q4_G32_GEMV).
+  (def- mtl-q4-g32-gemv ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_Q4_G32_GEMV" args))
+
+  ;; Row RMSNorm (MTL_RMSNORM).
+  (def- mtl-rmsnorm ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_RMSNORM" args))
+
+  ;; Rotary position embedding (MTL_ROPE).
+  (def- mtl-rope ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_ROPE" args))
+
+  ;; Row softmax (MTL_SOFTMAX).
+  (def- mtl-softmax ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_SOFTMAX" args))
+
+  ;; SwiGLU gate (MTL_SWIGLU).
+  (def- mtl-swiglu ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_SWIGLU" args))
+
+  ;; Grouped-query attention (MTL_SDPA).
+  (def- mtl-sdpa ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_SDPA" args))
+
+  ;; Elementwise sum (MTL_ADD).
+  (def- mtl-add ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_ADD" args))
+
+  ;; Token embedding gather (MTL_EMBED).
+  (def- mtl-embed ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_EMBED" args))
+
+  ;; FP32 and FP16 conversion (MTL_CAST).
+  (def- mtl-cast ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_CAST" args))
+
+  ;; Strided copy (MTL_COPY).
+  (def- mtl-copy ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_COPY" args))
+
+  ;; Simdgroup GEMM toggle (MTL_SIMDGROUP).
+  (def- mtl-simdgroup ((st RtState) (args (list str))) -> (pair sym any) !ffi (run-named st "MTL_SIMDGROUP" args))
+
+  ;; Registers every MTL_* verb by its exact name. The generic GEMM, CAST and INFO verbs belong to the runtime, which asks
+  ;; submods-vk-metal-try-dispatch before it runs them.
+  (def register-submods-vk-metal-verbs! ((reg VerbRegistry)) -> VerbRegistry !ffi
+    (let* ((r (verb-register! reg "MTL_GEMM" mtl-gemm))
+           (r (verb-register! r "MTL_GEMV" mtl-gemv))
+           (r (verb-register! r "MTL_Q8_0_GEMV" mtl-q8-0-gemv))
+           (r (verb-register! r "MTL_Q4_G32_GEMV" mtl-q4-g32-gemv))
+           (r (verb-register! r "MTL_RMSNORM" mtl-rmsnorm))
+           (r (verb-register! r "MTL_ROPE" mtl-rope))
+           (r (verb-register! r "MTL_SOFTMAX" mtl-softmax))
+           (r (verb-register! r "MTL_SWIGLU" mtl-swiglu))
+           (r (verb-register! r "MTL_SDPA" mtl-sdpa))
+           (r (verb-register! r "MTL_ADD" mtl-add))
+           (r (verb-register! r "MTL_EMBED" mtl-embed))
+           (r (verb-register! r "MTL_CAST" mtl-cast))
+           (r (verb-register! r "MTL_COPY" mtl-copy))
+           (r (verb-register! r "MTL_SIMDGROUP" mtl-simdgroup)))
+      (verb-register! r "MTL_INFO" info-verb)))
+
+  ;; Runs a verb if this module serves it on this session, else returns nil: its MTL_* verbs always, INFO on Metal, and
+  ;; GEMM and CAST when the session's GPU takes them. A poisoned session keeps the INFO verbs and refuses the rest. Batch
+  ;; register references must be resolved to handles before.
+  (def submods-vk-metal-try-dispatch ((st RtState) (verb str) (args (list str))) -> any !ffi
+    (let ((metal (not (null (rtstate-metal st)))) (vk (not (null (rtstate-vulkan st)))) (n (length args)))
+      (cond
+        ((s/starts-with verb "MTL_")
+         (let ((v (c/mtl-verb verb)))
+           (cond ((not (null v)) (run-verb st v args)) ((equal verb "MTL_INFO") (info-verb st args)) (t nil))))
+        ((and metal (equal verb "INFO") (fx= n 0)) (info-verb st args))
+        ((and (or metal vk) (equal verb "GEMM") (fx= n 7)) (if (rtstate-poisoned st) (poisoned-err verb) (try-gemm st args)))
+        ((and metal (equal verb "CAST") (fx= n 2)) (if (rtstate-poisoned st) (poisoned-err verb) (try-cast st args)))
+        (t nil)))))

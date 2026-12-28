@@ -1,0 +1,457 @@
+;;; tests/ml/rt_aln/submods_gpu_doubles.aln -- Vulkan and Metal doubles for the native tests of ext/ml/rt_aln/submods/.
+;;;
+;;; The drivers call their system library through function pointers, so a test program can play the vendor. The Vulkan
+;;; double runs the emitted SPIR-V on the Alien reference interpreter, and the Objective-C one records what the Metal
+;;; driver sends. Both count live objects and contract violations. They are source forms because FFI callbacks only
+;;; work in an object linked by a C compiler: a test appends its scenarios and a main, and calls run-driver.
+
+(module submods_gpu_doubles
+  (export run-driver vulkan-double metal-double session-kit)
+
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; Writes forms to a source file and returns its path.
+  (def- write-forms ((dir str) (name str) (forms (list any))) -> str !fs
+    (let ((p (sh/path-join dir name))) (progn (write-file p (string-join (map-forms forms) "\n")) p)))
+
+  ;; Compiles forms, links them with the C compiler cc and runs them at an optimization level; the output must contain
+  ;; done. The interpreter's C symbols come from a leaf object. dir is a scratch directory.
+  (def run-driver ((dir str) (cc str) (opt str) (forms (list any)) (done str)) -> bool (!io !fs !exec)
+    (let* ((src (write-forms dir "driver.aln" forms))
+           (leaf (write-forms dir "shape.aln" (shape-leaves)))
+           (obj (cat dir "/driver.o")) (leaf-o (cat dir "/shape.o")) (exe (cat dir "/driver")))
+      (must-run "leaf object" (list "./build/alien" "--alien-s" "--file" leaf "--out-obj" leaf-o))
+      (must-run (cat "driver " opt)
+        (list "./build/alien" opt "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "ext/ml/rt_aln/submods"
+              "--lib-dir" "tests/ml/fixtures" "--file" src "--out-obj" obj))
+      (must-run "link" (list cc obj leaf-o "-o" exe "-lm" "-ldl"))
+      (let ((out (must-run (cat "native driver " opt) (list exe))))
+        (if (s/contains out done) nil (error (cat "driver output: " out)))
+        (print (cat "[PASS] native driver " opt ": " (s/trim out))))))
+
+  ;; Runs a command that must exit 0 and returns its output.
+  (def- must-run ((what str) (args (list str))) -> str !exec
+    (let ((r (sh/exec-cmd args ""))) (if (fx= (at r 0) 0) (at r 1) (error (cat what " (exit " (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Text of each form.
+  (def- map-forms ((fs (list any))) -> (list str) (if (null fs) nil (cons (format-sexp (car fs)) (map-forms (cdr fs)))))
+
+  ;; Typed Alien-S leaves behind the C symbols that m13_vulkan_interp.aln imports.
+  (def- shape-leaves () -> (list any)
+    '(
+      ;; Operand shape of an opcode for the interpreter: bit 1 has a result type, bit 0 has a result id.
+      (def m13vk_op_shape ((op i64)) -> i64
+        (if (or (= op 11) (or (and (>= op 19) (<= op 23)) (or (and (>= op 28) (<= op 30)) (or (= op 32) (or (= op 33) (= op 248))))))
+          (return 1))
+        (if (or (< op 12) (or (and (>= op 14) (<= op 17)) (or (= op 56) (or (= op 62) (or (= op 71) (or (= op 72) (or (= op 224)
+                (or (= op 246) (or (= op 247) (>= op 249))))))))))
+          (return 0))
+        (return 3))
+      ;; Registry entries that only interp-kernel reads, which the driver never calls.
+      (def m13vk_kname ((k i64)) -> i64 (return 0))
+      (def m13vk_words ((k i64)) -> i64 (return 0))
+      (def m13vk_nwords ((k i64)) -> i64 (return 0))
+      (def m13vk_knbind ((k i64)) -> i64 (return 0))
+      (def m13vk_kpcwords ((k i64)) -> i64 (return 0))))
+
+  ;; Imports, foreign memory helpers and the Vulkan double.
+  (def vulkan-double () -> (list any)
+    '(
+      (import str :as s)
+      (import submods_vk_core :as c)
+      (import submods_vk_drv :as d)
+      (import submods_contract_shim :as k)
+      (import submods_vk_metal :as m)
+      (import m13_vulkan_interp :as vi)
+      (import emit_vulkan_spirv :as sp)
+      (extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+      (extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+      (def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "driver: " label))))
+      (def- same ((label str) (got any) (want any)) -> bool
+        (check (cat label ": got " (format-sexp got) ", want " (format-sexp want)) (equal got want)))
+
+      ;; Double state: a page-aligned block that every dispatchable handle points into. Words: 8 live objects, 16 calls until
+      ;; the injected failure, 24 its result, 40 dispatches, 56 pipeline, 64 and 72
+      ;; group counts, 80 commands recorded, 88 offers the portability extensions, 96 violations, 104 device type.
+      ;; Strings: 256 failing function, 384 missing function. The descriptor set is at 512, push constants at 640.
+      (def- g ((b int) (o i64)) -> int !ffi (ffi-read-u64 b o))
+      (def- p! ((b int) (o i64) (v int)) -> bool !ffi (progn (ffi-write-u64 b o v) t))
+      (def- blk ((h int)) -> int (- h (mod h 4096)))
+      (def- cs ((p int)) -> str !ffi (or (ffi-read-cstr p 256) ""))
+      (def- env-blk ((name str)) -> int !ffi (s/parse-int-strict (cs (c-getenv name))))
+      (def- cstr! ((b int) (o i64) (v str)) -> bool !ffi (progn (ffi-write-bytes (+ b o) (fx+ (len v) 1) (cat v (bytes-byte 0))) t))
+      (def- fail-next ((b int) (name str) (after int) (vr i64)) -> bool !ffi (progn (cstr! b 256 name) (p! b 16 after) (ffi-write-i64 b 24 vr) t))
+      (def- tick ((b int) (name str)) -> i64 !ffi
+        (if (not (equal (cs (+ b 256)) name)) 0
+          (let ((n (- (g b 16) 1))) (if (= n 0) (progn (cstr! b 256 "") (ffi-read-i64-fx b 24)) (progn (p! b 16 n) 0)))))
+      (def- live+ ((b int) (n int)) -> bool !ffi (p! b 8 (+ (g b 8) n)))
+      (def- must ((b int) (what str) (ok bool)) -> bool (!ffi !io) (if ok t (progn (print (cat "violation: " what)) (p! b 96 (+ (g b 96) 1)))))
+      (def- u32 ((p int) (o i64)) -> i64 !ffi (ffi-read-u32 p o))
+      (def- typed ((b int) (p int) (st i64) (what str)) -> bool (!ffi !io) (must b what (and (fx= (u32 p 0) st) (= (g p 8) 0))))
+      (def- obj ((b int) (w0 int) (w1 int) (w2 int) (w3 int)) -> int !ffi
+        (let ((p (ffi-alloc-buf 64))) (progn (p! p 0 w0) (p! p 8 w1) (p! p 16 w2) (p! p 24 w3) (live+ b 1) p)))
+      (def- drop ((d int) (h int) (a int)) -> int !ffi (if (= h 0) 0 (progn (live+ (blk d) -1) (ffi-free-buf h 64) 0)))
+
+      (def- vk-instance-version ((p int)) -> i64 !ffi (progn (ffi-write-i32 p 0 4206592) 0))
+      (def- vk-instance-exts ((l int) (n int) (p int)) -> i64 !ffi
+        (if (= (g (env-blk "VK_DOUBLE") 88) 0) (progn (ffi-write-i32 n 0 0) 0)
+          (progn (cstr! p 0 "VK_KHR_surface") (cstr! p 260 "VK_KHR_portability_enumeration") (ffi-write-i32 n 0 2) 5)))
+      (def- vk-device-exts ((pd int) (l int) (n int) (p int)) -> i64 !ffi
+        (if (= (g (blk pd) 88) 0) (progn (ffi-write-i32 n 0 0) 0) (progn (cstr! p 0 "VK_KHR_portability_subset") (ffi-write-i32 n 0 1) 0)))
+      (def- ext-name ((ci int) (cnt i64) (names i64)) -> str !ffi
+        (if (fx= (u32 ci cnt) 0) "" (cs (g (g ci names) 0))))
+      (def- vk-create-instance ((ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (let* ((b (env-blk "VK_DOUBLE")) (r (tick b "vkCreateInstance")) (app (g ci 24)) (port (= (g b 88) 1)))
+          (typed b ci 1 "VkInstanceCreateInfo") (typed b app 0 "VkApplicationInfo")
+          (must b "application info" (and (fx= (u32 app 44) 4198400) (equal (cs (g app 16)) "alien-ml")))
+          (must b "portability flag" (fx= (u32 ci 16) (if port 1 0)))
+          (must b "instance extension" (equal (ext-name ci 48 56) (if port "VK_KHR_portability_enumeration" "")))
+          (if (fx= r 0) (progn (live+ b 1) (p! out 0 (+ b 2048))) nil)
+          r))
+      (def- vk-destroy-instance ((i int) (a int)) -> int !ffi (progn (live+ (blk i) -1) 0))
+      (def- vk-enum-devices ((i int) (n int) (p int)) -> i64 !ffi
+        (let* ((b (blk i)) (r (tick b "vkEnumeratePhysicalDevices")))
+          (p! p 0 (+ b 1024)) (p! p 8 (+ b 1032)) (p! p 16 (+ b 1040)) (ffi-write-i32 n 0 3)
+          r))
+      ;; Device 0 is a discrete GPU without Vulkan 1.1, device 1 the usable one and device 2 a CPU.
+      (def- vk-props ((pd int) (p int)) -> int !ffi
+        (let ((i (mod pd 24)) (b (blk pd)))
+          (ffi-memset p 0 824)
+          (ffi-write-i32 p 0 (if (= (- pd b) 1024) 4194304 4206592)) (ffi-write-i32 p 8 4318) (ffi-write-i32 p 12 77)
+          (ffi-write-i32 p 16 (cond ((= (- pd b) 1024) 2) ((= (- pd b) 1032) (g b 104)) (t 4)))
+          (cstr! p 20 (if (= (- pd b) 1032) "Double GPU = 1" "other"))
+          (ffi-write-i32 p 324 1048576) (ffi-write-i32 p 328 128) (ffi-write-i32 p 332 8) (ffi-write-i32 p 512 32768)
+          (ffi-write-i32 p 516 3) (ffi-write-i32 p 520 65535) (ffi-write-i32 p 528 256) (ffi-write-i32 p 532 256) (ffi-write-i32 p 536 256)
+          0))
+      (def- vk-queues ((pd int) (n int) (p int)) -> int (!ffi !io)
+        (if (= p 0) (progn (ffi-write-i32 n 0 (if (= (g (blk pd) 88) 0) 2 100)) 0)
+          (progn (must (blk pd) "queue record buffer" (fx<= (u32 n 0) 64)) (ffi-memset p 0 48) (ffi-write-i32 p 0 1) (ffi-write-i32 p 4 1) (ffi-write-i32 p 24 6) (ffi-write-i32 p 28 2) (ffi-write-i32 n 0 2) 0)))
+      (def- vk-memory ((pd int) (p int)) -> int !ffi
+        (progn (ffi-memset p 0 520) (ffi-write-i32 p 0 3) (ffi-write-i32 p 4 1) (ffi-write-i32 p 12 6) (ffi-write-i32 p 20 14) 0))
+      (def- vk-create-device ((pd int) (ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (let* ((b (blk pd)) (r (tick b "vkCreateDevice")) (q (g ci 24)))
+          (typed b ci 3 "VkDeviceCreateInfo") (typed b q 2 "VkDeviceQueueCreateInfo")
+          (must b "selected device" (= (- pd b) 1032))
+          (must b "queue request" (and (fx= (u32 ci 20) 1) (fx= (u32 q 20) 1) (fx= (u32 q 24) 1) (f64= (ffi-read-f32 (g q 32) 0) 1.0)))
+          (must b "device extension" (equal (ext-name ci 48 56) (if (= (g b 88) 1) "VK_KHR_portability_subset" "")))
+          (if (fx= r 0) (progn (live+ b 1) (p! out 0 (+ b 2056))) nil)
+          r))
+      (def- vk-destroy-device ((h int) (a int)) -> int !ffi (progn (live+ (blk h) -1) 0))
+      (def- vk-get-queue ((h int) (fam i64) (i i64) (out int)) -> int (!ffi !io)
+        (progn (must (blk h) "queue family" (and (fx= fam 1) (fx= i 0))) (p! out 0 (+ (blk h) 2064)) 0))
+      (def- vk-idle ((h int)) -> i64 !ffi 0)
+
+      ;; Creation with a record of up to four words.
+      (def- made ((b int) (name str) (out int) (w0 int) (w1 int) (w2 int) (w3 int)) -> i64 !ffi
+        (let ((r (tick b name))) (progn (if (fx= r 0) (p! out 0 (obj b w0 w1 w2 w3)) (p! out 0 3735928559)) r)))
+      (def- vk-create-buffer ((h int) (ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (let ((b (blk h)))
+          (typed b ci 12 "VkBufferCreateInfo")
+          (must b "buffer request" (and (fx= (u32 ci 32) 32) (fx= (u32 ci 36) 0) (= (mod (g ci 24) 16) 0)))
+          (made b "vkCreateBuffer" out 0 (g ci 24) 0 0)))
+      (def- vk-requirements ((h int) (buf int) (p int)) -> int !ffi
+        (progn (p! p 0 (* 64 (/ (+ (g buf 8) 63) 64))) (p! p 8 64) (ffi-write-i32 p 16 (if (fx= (tick (blk h) "memoryTypeBits") 0) 7 3)) 0))
+      (def- vk-alloc-memory ((h int) (ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (let* ((b (blk h)) (r (tick b "vkAllocateMemory")) (n (c/to-i64 (g ci 16))))
+          (typed b ci 5 "VkMemoryAllocateInfo") (must b "memory type" (fx= (u32 ci 24) 2))
+          (if (fx= r 0) (let ((p (ffi-alloc-buf n))) (progn (ffi-memset p 171 n) (p! out 0 (obj b p n 0 0)))) (p! out 0 3735928559))
+          r))
+      (def- vk-free-memory ((h int) (mem int) (a int)) -> int !ffi
+        (if (= mem 0) 0 (progn (ffi-free-buf (g mem 0) (c/to-i64 (g mem 8))) (drop h mem 0))))
+      (def- vk-bind-memory ((h int) (buf int) (mem int) (o int)) -> i64 !ffi (progn (p! buf 0 mem) (tick (blk h) "vkBindBufferMemory")))
+      (def- vk-map ((h int) (mem int) (o int) (n int) (fl i64) (out int)) -> i64 (!ffi !io)
+        (let ((r (tick (blk h) "vkMapMemory")))
+          (must (blk h) "whole map" (and (= o 0) (= n 18446744073709551615)))
+          (if (fx= r 0) (progn (live+ (blk h) 1) (p! out 0 (g mem 0))) nil)
+          r))
+      (def- vk-unmap ((h int) (mem int)) -> int !ffi (progn (live+ (blk h) -1) 0))
+      (def- vk-create-shader ((h int) (ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (let* ((b (blk h)) (n (c/to-i64 (g ci 24))) (w (ffi-alloc-buf n)))
+          (typed b ci 16 "VkShaderModuleCreateInfo") (must b "SPIR-V magic" (fx= (u32 (g ci 32) 0) 119734787))
+          (ffi-memcpy w (g ci 32) n)
+          (made b "vkCreateShaderModule" out w (fx/ n 4) 0 0)))
+      (def- all-storage ((p int) (i i64) (n i64)) -> bool !ffi
+        (or (fx= i n) (and (fx= (u32 p 0) i) (fx= (u32 p 4) 7) (fx= (u32 p 8) 1) (fx= (u32 p 12) 32) (all-storage (+ p 24) (fx+ i 1) n))))
+      (def- vk-create-dsl ((h int) (ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (let ((b (blk h)))
+          (typed b ci 32 "VkDescriptorSetLayoutCreateInfo") (must b "bindings" (all-storage (g ci 24) 0 (u32 ci 20)))
+          (made b "vkCreateDescriptorSetLayout" out (u32 ci 20) 0 0 0)))
+      (def- vk-create-layout ((h int) (ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (let ((b (blk h)) (r (g ci 40)))
+          (typed b ci 30 "VkPipelineLayoutCreateInfo")
+          (must b "push constant range" (and (fx= (u32 ci 20) 1) (fx= (u32 ci 32) 1) (fx= (u32 r 0) 32) (fx= (u32 r 4) 0)))
+          (made b "vkCreatePipelineLayout" out (g (g ci 24) 0) (u32 r 8) 0 0)))
+      (def- vk-create-pipeline ((h int) (cache int) (n i64) (ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (let ((b (blk h)) (sm (g ci 48)) (lay (g ci 72)))
+          (typed b ci 29 "VkComputePipelineCreateInfo") (typed b (+ ci 24) 18 "VkPipelineShaderStageCreateInfo")
+          (must b "stage" (and (fx= n 1) (fx= (u32 ci 44) 32) (equal (cs (g ci 56)) "main") (fx= (u32 ci 88) 4294967295)))
+          (made b "vkCreateComputePipelines" out (g sm 0) (g sm 8) lay 0)))
+      (def- vk-create-pool ((h int) (ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (let ((b (blk h)))
+          (typed b ci 33 "VkDescriptorPoolCreateInfo")
+          (must b "descriptor pool" (and (fx= (u32 ci 20) 1) (fx= (u32 ci 24) 1) (fx= (u32 (g ci 32) 0) 7) (fx= (u32 (g ci 32) 4) 4)))
+          (made b "vkCreateDescriptorPool" out 0 0 0 0)))
+      (def- vk-reset-pool ((h int) (pool int) (fl i64)) -> i64 !ffi (tick (blk h) "vkResetDescriptorPool"))
+      (def- vk-alloc-sets ((h int) (ci int) (out int)) -> i64 (!ffi !io)
+        (let ((b (blk h)))
+          (typed b ci 34 "VkDescriptorSetAllocateInfo")
+          (p! out 0 (+ b 512)) (ffi-memset (+ b 512) 0 64)
+          (tick b "vkAllocateDescriptorSets")))
+      (def- vk-update-sets ((h int) (n i64) (w int) (nc i64) (cp int)) -> int (!ffi !io)
+        (if (fx= n 0) 0
+          (let ((b (blk h)) (bi (g w 48)))
+            (typed b w 35 "VkWriteDescriptorSet")
+            (must b "descriptor write" (and (= (g w 16) (+ b 512)) (fx= (u32 w 32) 1) (fx= (u32 w 36) 7) (= (g bi 8) 0) (= (g bi 16) 18446744073709551615)))
+            (p! b (fx+ 512 (fx* 8 (u32 w 24))) (g bi 0))
+            (vk-update-sets h (fx- n 1) (+ w 64) nc cp))))
+      (def- vk-create-cmdpool ((h int) (ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (progn (typed (blk h) ci 39 "VkCommandPoolCreateInfo") (must (blk h) "command pool" (and (fx= (u32 ci 16) 2) (fx= (u32 ci 20) 1)))
+               (made (blk h) "vkCreateCommandPool" out 0 0 0 0)))
+      (def- vk-alloc-cmd ((h int) (ci int) (out int)) -> i64 (!ffi !io)
+        (progn (typed (blk h) ci 40 "VkCommandBufferAllocateInfo") (p! out 0 (+ (blk h) 2072)) (tick (blk h) "vkAllocateCommandBuffers")))
+      (def- vk-begin ((cb int) (ci int)) -> i64 (!ffi !io)
+        (progn (typed (blk cb) ci 42 "VkCommandBufferBeginInfo") (must (blk cb) "one-time submit" (fx= (u32 ci 16) 1)) (p! (blk cb) 80 1) (tick (blk cb) "vkBeginCommandBuffer")))
+      (def- vk-end ((cb int)) -> i64 (!ffi !io)
+        (progn (must (blk cb) "command order" (= (g (blk cb) 80) 7)) (tick (blk cb) "vkEndCommandBuffer")))
+      (def- vk-reset-cmd ((cb int) (fl i64)) -> i64 !ffi (progn (p! (blk cb) 80 0) 0))
+      ;; Recorded commands advance the order word: begin 1, barrier 2, pipeline 3, sets 4, constants 5, dispatch 6, barrier 7.
+      (def- order ((cb int) (from i64)) -> bool (!ffi !io)
+        (progn (must (blk cb) (cat "command " (str from)) (= (g (blk cb) 80) from)) (p! (blk cb) 80 (fx+ from 1))))
+      (def- vk-cmd-barrier ((cb int) (src i64) (dst i64) (dep i64) (n i64) (mb int) (nb i64) (bb int) (ni i64) (ib int)) -> int (!ffi !io)
+        (let* ((b (blk cb)) (pre (= (g b 80) 1)))
+          (typed b mb 46 "VkMemoryBarrier")
+          (must b "barrier" (equal (list src dst n (u32 mb 16) (u32 mb 20)) (if pre (list 18432 2048 1 16448 96) (list 2048 16384 1 64 8192))))
+          (order cb (if pre 1 6))
+          0))
+      (def- vk-cmd-pipeline ((cb int) (pt i64) (h int)) -> int (!ffi !io)
+        (progn (must (blk cb) "bind point" (fx= pt 1)) (order cb 2) (p! (blk cb) 56 h) 0))
+      (def- vk-cmd-sets ((cb int) (pt i64) (lay int) (first i64) (n i64) (sets int) (nd i64) (dy int)) -> int (!ffi !io)
+        (progn (must (blk cb) "set" (and (fx= pt 1) (fx= first 0) (fx= n 1) (= (g sets 0) (+ (blk cb) 512)) (= lay (g (g (blk cb) 56) 16)))) (order cb 3) 0))
+      (def- vk-cmd-push ((cb int) (lay int) (stage i64) (o i64) (n i64) (p int)) -> int (!ffi !io)
+        (progn (must (blk cb) "push constants" (and (fx= stage 32) (fx= o 0) (= n (g lay 8)))) (order cb 4) (ffi-memcpy (+ (blk cb) 640) p n) 0))
+      (def- vk-cmd-dispatch ((cb int) (x i64) (y i64) (z i64)) -> int (!ffi !io)
+        (progn (must (blk cb) "group counts" (and (fx> x 0) (fx<= x 32768) (fx> y 0) (fx<= y 3) (fx= z 1)))
+               (order cb 5) (p! (blk cb) 64 x) (p! (blk cb) 72 y) 0))
+      ;; Barrier 6 is recorded after the dispatch moved the order word to 6.
+      (def- binds-of ((b int) (i i64) (n i64)) -> (list any) !ffi
+        (if (fx>= i n) nil (let* ((mem (g (g b (fx+ 512 (fx* 8 i))) 0))) (cons (cons (g mem 0) (c/to-i64 (g mem 8))) (binds-of b (fx+ i 1) n)))))
+      (def- vk-submit ((q int) (n i64) (si int) (fence int)) -> i64 (!ffi !io)
+        (let* ((b (blk q)) (r (tick b "vkQueueSubmit")) (pl (g b 56)) (lay (g pl 16)) (nb (c/to-i64 (g (g lay 0) 0))))
+          (typed b si 4 "VkSubmitInfo") (must b "submit" (and (fx= n 1) (fx= (u32 si 40) 1) (= (g (g si 48) 0) (+ b 2072)) (= (g fence 0) 0)))
+          (if (not (fx= r 0)) r
+            (let ((e (vi/dispatch (g pl 0) (c/to-i64 (g pl 8)) (binds-of b 0 nb) nb (+ b 640) (c/to-i64 (/ (g lay 8) 4))
+                                  (c/to-i64 (g b 64)) (c/to-i64 (g b 72)) nil)))
+              (must b (cat "SPIR-V run: " (at e 1)) (fx= (at e 0) 0))
+              (p! fence 0 1) (p! b 40 (+ (g b 40) 1))
+              0))))
+      (def- vk-create-fence ((h int) (ci int) (a int) (out int)) -> i64 (!ffi !io)
+        (progn (typed (blk h) ci 8 "VkFenceCreateInfo") (made (blk h) "vkCreateFence" out 0 0 0 0)))
+      (def- vk-wait ((h int) (n i64) (f int) (all i64) (ns int)) -> i64 (!ffi !io)
+        (progn (must (blk h) "fence wait" (and (fx= n 1) (= (g (g f 0) 0) 1) (= ns 120000000000))) (tick (blk h) "vkWaitForFences")))
+      (def- vk-reset-fence ((h int) (n i64) (f int)) -> i64 !ffi (progn (p! (g f 0) 0 0) (tick (blk h) "vkResetFences")))
+
+      ;; Entry point of a name; 0 for the one configured as missing.
+      (def- vk-proc ((h int) (np int)) -> int !ffi
+        (let ((n (cs np)) (b (if (= h 0) (env-blk "VK_DOUBLE") (blk h))))
+          (if (equal n (cs (+ b 384))) 0 (or (vk-proc-a n) (vk-proc-b n) 0))))
+      (def- vk-proc-a ((n str)) -> any !ffi
+        (cond
+          ((equal n "vkGetDeviceProcAddr") (ffi-callback vk-proc ((h c-ptr) (n c-ptr)) -> c-ptr))
+          ((equal n "vkEnumerateInstanceVersion") (ffi-callback vk-instance-version ((p c-ptr)) -> i32))
+          ((equal n "vkEnumerateInstanceExtensionProperties") (ffi-callback vk-instance-exts ((l c-ptr) (n c-ptr) (p c-ptr)) -> i32))
+          ((equal n "vkEnumerateDeviceExtensionProperties") (ffi-callback vk-device-exts ((d c-ptr) (l c-ptr) (n c-ptr) (p c-ptr)) -> i32))
+          ((equal n "vkCreateInstance") (ffi-callback vk-create-instance ((c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkDestroyInstance") (ffi-callback vk-destroy-instance ((i c-ptr) (a c-ptr)) -> c-ptr))
+          ((equal n "vkEnumeratePhysicalDevices") (ffi-callback vk-enum-devices ((i c-ptr) (n c-ptr) (p c-ptr)) -> i32))
+          ((equal n "vkGetPhysicalDeviceProperties") (ffi-callback vk-props ((d c-ptr) (p c-ptr)) -> c-ptr))
+          ((equal n "vkGetPhysicalDeviceQueueFamilyProperties") (ffi-callback vk-queues ((d c-ptr) (n c-ptr) (p c-ptr)) -> c-ptr))
+          ((equal n "vkGetPhysicalDeviceMemoryProperties") (ffi-callback vk-memory ((d c-ptr) (p c-ptr)) -> c-ptr))
+          ((equal n "vkCreateDevice") (ffi-callback vk-create-device ((d c-ptr) (c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkDestroyDevice") (ffi-callback vk-destroy-device ((d c-ptr) (a c-ptr)) -> c-ptr))
+          ((equal n "vkGetDeviceQueue") (ffi-callback vk-get-queue ((d c-ptr) (f u32) (i u32) (o c-ptr)) -> c-ptr))
+          ((equal n "vkDeviceWaitIdle") (ffi-callback vk-idle ((d c-ptr)) -> i32))
+          ((equal n "vkCreateBuffer") (ffi-callback vk-create-buffer ((d c-ptr) (c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkGetBufferMemoryRequirements") (ffi-callback vk-requirements ((d c-ptr) (b u64) (p c-ptr)) -> c-ptr))
+          ((equal n "vkAllocateMemory") (ffi-callback vk-alloc-memory ((d c-ptr) (c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkFreeMemory") (ffi-callback vk-free-memory ((d c-ptr) (m u64) (a c-ptr)) -> c-ptr))
+          ((equal n "vkBindBufferMemory") (ffi-callback vk-bind-memory ((d c-ptr) (b u64) (m u64) (o u64)) -> i32))
+          ((equal n "vkMapMemory") (ffi-callback vk-map ((d c-ptr) (m u64) (o u64) (n u64) (f u32) (p c-ptr)) -> i32))
+          ((equal n "vkUnmapMemory") (ffi-callback vk-unmap ((d c-ptr) (m u64)) -> c-ptr))
+          ((equal n "vkCreateShaderModule") (ffi-callback vk-create-shader ((d c-ptr) (c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          (t nil)))
+      (def- vk-proc-b ((n str)) -> any !ffi
+        (cond
+          ((member n '("vkDestroyBuffer" "vkDestroyShaderModule" "vkDestroyDescriptorSetLayout" "vkDestroyPipelineLayout"
+                       "vkDestroyPipeline" "vkDestroyDescriptorPool" "vkDestroyCommandPool" "vkDestroyFence"))
+           (ffi-callback drop ((d c-ptr) (h u64) (a c-ptr)) -> c-ptr))
+          ((equal n "vkCreateDescriptorSetLayout") (ffi-callback vk-create-dsl ((d c-ptr) (c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkCreatePipelineLayout") (ffi-callback vk-create-layout ((d c-ptr) (c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkCreateComputePipelines") (ffi-callback vk-create-pipeline ((d c-ptr) (h u64) (n u32) (c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkCreateDescriptorPool") (ffi-callback vk-create-pool ((d c-ptr) (c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkResetDescriptorPool") (ffi-callback vk-reset-pool ((d c-ptr) (p u64) (f u32)) -> i32))
+          ((equal n "vkAllocateDescriptorSets") (ffi-callback vk-alloc-sets ((d c-ptr) (c c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkUpdateDescriptorSets") (ffi-callback vk-update-sets ((d c-ptr) (n u32) (w c-ptr) (m u32) (c c-ptr)) -> c-ptr))
+          ((equal n "vkCreateCommandPool") (ffi-callback vk-create-cmdpool ((d c-ptr) (c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkAllocateCommandBuffers") (ffi-callback vk-alloc-cmd ((d c-ptr) (c c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkBeginCommandBuffer") (ffi-callback vk-begin ((c c-ptr) (i c-ptr)) -> i32))
+          ((equal n "vkEndCommandBuffer") (ffi-callback vk-end ((c c-ptr)) -> i32))
+          ((equal n "vkResetCommandBuffer") (ffi-callback vk-reset-cmd ((c c-ptr) (f u32)) -> i32))
+          ((equal n "vkCmdBindPipeline") (ffi-callback vk-cmd-pipeline ((c c-ptr) (p i32) (h u64)) -> c-ptr))
+          ((equal n "vkCmdBindDescriptorSets")
+           (ffi-callback vk-cmd-sets ((c c-ptr) (p i32) (l u64) (f u32) (n u32) (s c-ptr) (m u32) (d c-ptr)) -> c-ptr))
+          ((equal n "vkCmdPushConstants") (ffi-callback vk-cmd-push ((c c-ptr) (l u64) (s u32) (o u32) (n u32) (p c-ptr)) -> c-ptr))
+          ((equal n "vkCmdDispatch") (ffi-callback vk-cmd-dispatch ((c c-ptr) (x u32) (y u32) (z u32)) -> c-ptr))
+          ((equal n "vkCmdPipelineBarrier")
+           (ffi-callback vk-cmd-barrier ((c c-ptr) (s u32) (d u32) (f u32) (n u32) (m c-ptr) (o u32) (b c-ptr) (p u32) (i c-ptr)) -> c-ptr))
+          ((equal n "vkQueueSubmit") (ffi-callback vk-submit ((q c-ptr) (n u32) (s c-ptr) (f u64)) -> i32))
+          ((equal n "vkCreateFence") (ffi-callback vk-create-fence ((d c-ptr) (c c-ptr) (a c-ptr) (o c-ptr)) -> i32))
+          ((equal n "vkWaitForFences") (ffi-callback vk-wait ((d c-ptr) (n u32) (f c-ptr) (a u32) (t u64)) -> i32))
+          ((equal n "vkResetFences") (ffi-callback vk-reset-fence ((d c-ptr) (n u32) (f c-ptr)) -> i32))
+          (t nil)))
+      (def- vk-double-new () -> int !ffi
+        (let ((b (ffi-alloc-buf 65536))) (progn (c-setenv "VK_DOUBLE" (str b) 1) (p! b 104 1) b)))
+      (def- vk-double-open ((b int)) -> (pair sym any) !ffi (d/vk-open-proc (ffi-callback vk-proc ((h c-ptr) (n c-ptr)) -> c-ptr) "double"))))
+
+  ;; The Objective-C runtime and Metal double.
+  (def metal-double () -> (list any)
+    '(
+      ;; ---- Objective-C and Metal double ----
+
+      ;; State block words: 8 live owned objects, 16 open autorelease pools, 24 MTLSize by reference, 32 simdgroup family
+      ;; support, 40 strict math seen, 48 dispatches, 56 calls until the injected failure, 64 last kernel, 72 parameter
+      ;; bytes, 80 bound buffers, 88 respondsToSelector answer, 96 violations. The grid and threads are at 128, parameters at
+      ;; 192 and buffers at 320; the failing selector or function is the string at 384.
+      ;; Objects: kind and three words. Kinds: 1 device, 2 queue, 3 library, 4 function, 5 pipeline, 6 buffer, 7 string,
+      ;; 8 command buffer, 9 encoder, 10 options, 11 dictionary, 12 error, 20 class.
+      (def- mobj ((kind i64) (w1 int) (w2 int) (w3 int)) -> int !ffi (let ((p (ffi-alloc-buf 64))) (progn (p! p 0 kind) (p! p 8 w1) (p! p 16 w2) (p! p 24 w3) p)))
+      (def- own ((kind i64) (w1 int) (w2 int) (w3 int)) -> int !ffi (progn (live+ (env-blk "MTL_DOUBLE") 1) (mobj kind w1 w2 w3)))
+      (def- dup ((x str)) -> int !ffi (let ((p (ffi-alloc-buf (fx+ (len x) 1)))) (progn (ffi-write-bytes p (fx+ (len x) 1) (cat x (bytes-byte 0))) p)))
+      (def- mtl-class ((n int)) -> int !ffi (mobj 20 (dup (cs n)) 0 0))
+      (def- mtl-sel ((n int)) -> int !ffi (dup (cs n)))
+      (def- mtl-push () -> int !ffi (let ((b (env-blk "MTL_DOUBLE"))) (progn (p! b 16 (+ (g b 16) 1)) (+ b 16))))
+      (def- mtl-pop ((p int)) -> int !ffi (let ((b (env-blk "MTL_DOUBLE"))) (progn (p! b 16 (- (g b 16) 1)) 0)))
+      (def- mtl-device () -> int !ffi (if (mfail "device") 0 (own 1 0 0 0)))
+      (def- mfail ((name str)) -> bool !ffi
+        (let ((b (env-blk "MTL_DOUBLE")))
+          (if (not (equal (cs (+ b 384)) name)) nil (let ((n (- (g b 56) 1))) (progn (p! b 56 n) (if (= n 0) (progn (cstr! b 384 "") t) nil))))))
+      (def- mfail-next ((b int) (name str) (after i64)) -> bool !ffi (progn (cstr! b 384 name) (p! b 56 after)))
+
+      ;; objc_msgSend. The words w0 .. w5 only exist when MTLSize arguments are passed by value.
+      (def- mtl-send ((o int) (sel int) (a int) (x int) (y int) (z int) (w0 int) (w1 int) (w2 int) (w3 int) (w4 int) (w5 int)) -> int (!ffi !io)
+        (let ((n (cs sel)) (kind (g o 0)) (b (env-blk "MTL_DOUBLE")))
+          (must b (cat n " outside an autorelease pool") (> (g b 16) 0))
+          (cond
+            ((equal n "dispatchThreadgroups:threadsPerThreadgroup:")
+             (if (= (g b 24) 1) (progn (ffi-memcpy (+ b 128) a 24) (ffi-memcpy (+ b 152) x 24) 0)
+               (progn (p! b 128 w0) (p! b 136 w1) (p! b 144 w2) (p! b 152 w3) (p! b 160 w4) (p! b 168 w5) 0)))
+            ((equal n "release") (progn (if (= kind 6) (ffi-free-buf (g o 8) (c/to-i64 (g o 16))) nil) (live+ b -1) (ffi-free-buf o 64) 0))
+            ((or (= kind 1) (= kind 3)) (device-send b o n a x y))
+            ((or (= kind 8) (= kind 9)) (command-send b o n a x y))
+            ((equal n "commandBuffer") (if (mfail n) 0 (mobj 8 0 0 0)))
+            ((equal n "alloc") (own 10 0 0 0)) ((equal n "init") o)
+            ((equal n "stringWithUTF8String:") (mobj 7 (dup (or (ffi-read-cstr a 1000000) "")) 0 0))
+            ((equal n "UTF8String") (g o 8)) ((equal n "localizedDescription") (mobj 7 (g o 8) 0 0))
+            ((equal n "dictionaryWithObject:forKey:")
+             (progn (must b "preprocessor macro" (and (equal (cs (g a 8)) "1") (equal (cs (g x 8)) "ALIEN_NO_SIMDGROUP_MATRIX"))) (mobj 11 0 0 0)))
+            ((equal n "respondsToSelector:") (progn (must b "math mode selector" (equal (cs a) "setMathMode:")) (+ (g b 88) 256)))
+            ((equal n "setMathMode:") (progn (p! b 40 (if (= (g b 88) 1) 1 9)) (must b "safe math" (= a 0)) 0))
+            ((equal n "setFastMathEnabled:") (progn (p! b 40 (if (= (g b 88) 0) 2 9)) (must b "fast math off" (= a 0)) 0))
+            ((equal n "setPreprocessorMacros:") (progn (p! o 8 1) 0))
+            ((equal n "contents") (g o 8))
+            ((equal n "threadExecutionWidth") (if (mfail n) 16 32)) ((equal n "maxTotalThreadsPerThreadgroup") (if (mfail n) 64 1024))
+            (t (progn (must b (cat "unexpected selector " n) nil) 0)))))
+
+      ;; Messages to the device and the library. A failed creation reports an NSError.
+      (def- device-send ((b int) (o int) (n str) (a int) (x int) (y int)) -> int (!ffi !io)
+        (cond
+          ((equal n "name") (mobj 7 (dup "Double Metal = 2") 0 0))
+          ((equal n "maxBufferLength") 1048576) ((equal n "hasUnifiedMemory") 513)
+          ((equal n "supportsFamily:") (if (= a 2002) (+ 256 (g b 32)) 256))
+          ((equal n "newCommandQueue") (if (mfail n) 0 (own 2 0 0 0)))
+          ((equal n "newBufferWithLength:options:")
+           (progn (must b "shared storage" (= x 0)) (if (mfail n) 0 (own 6 (ffi-alloc-buf (c/to-i64 a)) a 0))))
+          ((equal n "newLibraryWithSource:options:error:")
+           (progn (must b "MSL source" (s/contains (or (ffi-read-cstr (g a 8) 1000000) "") "alien_gemm_f32"))
+                  (if (mfail n) (progn (p! y 0 (mobj 12 (dup "bad MSL") 0 0)) 0) (own 3 (g x 8) 0 0))))
+          ((equal n "newFunctionWithName:") (let ((k (cs (g a 8)))) (if (or (mfail k) (and (s/ends-with k "_sg") (= (g o 8) 1))) 0 (own 4 (dup k) 0 0))))
+          ((equal n "newComputePipelineStateWithFunction:error:")
+           (if (mfail n) (progn (p! x 0 (mobj 12 (dup "no pipeline") 0 0)) 0) (own 5 (g a 8) 0 0)))
+          (t (progn (must b (cat "unexpected device selector " n) nil) 0))))
+
+      ;; Messages to a command buffer or encoder. Committing runs the FP32 add kernel; other kernels are only recorded.
+      (def- command-send ((b int) (o int) (n str) (a int) (x int) (y int)) -> int (!ffi !io)
+        (cond
+          ((equal n "computeCommandEncoder") (if (mfail n) 0 (progn (p! b 80 0) (p! o 8 1) (mobj 9 0 0 0))))
+          ((equal n "setComputePipelineState:") (progn (p! b 64 (g a 8)) 0))
+          ((equal n "setBuffer:offset:atIndex:") (progn (must b "buffer order" (and (= y (g b 80)) (= x 0))) (p! b (fx+ 320 (fx* 8 (c/to-i64 y))) a) (p! b 80 (+ y 1)) 0))
+          ((equal n "setBytes:length:atIndex:") (progn (must b "parameter slot" (= y (g b 80))) (p! b 72 x) (ffi-memcpy (+ b 192) a (c/to-i64 x)) 0))
+          ((equal n "endEncoding") 0)
+          ((equal n "commit")
+           (progn
+             (if (= (g o 8) 1) (progn (p! b 48 (+ (g b 48) 1)) (if (equal (cs (g b 64)) "alien_add_f32") (add-run b 0 (u32 b 192)) nil)) nil)
+             (if (mfail "commit") (p! o 16 (mobj 12 (dup "GPU fault") 0 0)) nil)
+             0))
+          ((equal n "waitUntilCompleted") 0)
+          ((equal n "status") (if (= (g o 16) 0) 4 5)) ((equal n "error") (g o 16))
+          (t (progn (must b (cat "unexpected command selector " n) nil) 0))))
+      (def- add-run ((b int) (i i64) (n i64)) -> bool !ffi
+        (let ((at-buf (lambda ((k i64)) -> int (g (g b (fx+ 320 (fx* 8 k))) 8))))
+          (if (fx>= i n) t
+            (progn (ffi-write-f32 (at-buf 2) (fx* 4 i) (f64+ (ffi-read-f32 (at-buf 0) (fx* 4 i)) (ffi-read-f32 (at-buf 1) (fx* 4 i)))) (add-run b (fx+ i 1) n)))))
+
+      (def- mtl-double-new ((by-ref bool)) -> int !ffi
+        (let ((b (ffi-alloc-buf 4096))) (progn (c-setenv "MTL_DOUBLE" (str b) 1) (p! b 24 (if by-ref 1 0)) (p! b 32 1) (p! b 88 1) b)))
+      (def- mtl-double-open ((b int)) -> (pair sym any) !ffi
+        (d/mtl-open-objc
+          (d/make-objc
+            (ffi-callback mtl-send ((o c-ptr) (s c-ptr) (a u64) (x u64) (y u64) (z u64) (p u64) (q u64) (r u64) (t0 u64) (t1 u64) (t2 u64)) -> u64)
+            (ffi-callback mtl-class ((n c-ptr)) -> c-ptr) (ffi-callback mtl-sel ((n c-ptr)) -> c-ptr) (ffi-callback mtl-push () -> c-ptr)
+            (ffi-callback mtl-pop ((p c-ptr)) -> c-ptr) (ffi-callback mtl-device () -> c-ptr) (= (g b 24) 1))))))
+
+  ;; Session helpers for either double. Slots hold uploaded values, and ending a session checks that its double has no
+  ;; live object left and saw no violation.
+  (def session-kit () -> (list any)
+    '(
+      ;; Slot helpers: upload values of a dtype into a fresh slot and read a slot back.
+      (def- ok! ((label str) (r (pair sym any))) -> any
+        (if (eq (car r) 'ok) (cdr r) (error (cat "driver: " label ": " (k/rterr-code (cdr r)) " " (k/rterr-msg (cdr r))))))
+      (def- live-slot ((st k/RtState) (h i64)) -> k/TensorSlot !ffi (or (k/slot-find st h) (error "driver: no such slot")))
+      (def- slot ((st k/RtState) (dt i64) (xs (list any))) -> i64 !ffi
+        (let ((h (ok! "slot" (m/slot-new st dt (length xs))))) (progn (put-all (k/tensorslot-host-ptr (live-slot st h)) dt xs 0) h)))
+      (def- put-all ((p int) (dt i64) (xs (list any)) (i i64)) -> bool !ffi
+        (if (null xs) t
+          (progn
+            (cond ((fx= dt 0) (ffi-write-f32 p (fx* 4 i) (f64 (car xs)))) ((fx= dt 7) (ffi-write-u16 p (fx* 2 i) (car xs)))
+                  ((fx= dt 9) (ffi-write-u8 p i (car xs))) ((fx= dt 4) (ffi-write-i64 p (fx* 8 i) (car xs)))
+                  (t (ffi-write-bytes (+ p (fx* 4 i)) 4 (bytes-u32 (mod (car xs) 4294967296)))))
+            (put-all p dt (cdr xs) (fx+ i 1)))))
+      (def- host ((st k/RtState) (h i64)) -> int !ffi (k/tensorslot-host-ptr (live-slot st h)))
+      (def- f32s ((p int) (i i64) (n i64)) -> (list f64) !ffi (if (fx>= i n) nil (cons (ffi-read-f32 p (fx* 4 i)) (f32s p (fx+ i 1) n))))
+      (def- read32 ((st k/RtState) (h i64)) -> (list f64) !ffi (f32s (host st h) 0 (k/tensorslot-numel (live-slot st h))))
+      (def- near-all ((a (list f64)) (b (list any)) (tol f64)) -> bool
+        (if (or (null a) (null b)) (and (null a) (null b))
+          (let* ((x (car a)) (y (f64 (car b))) (e (f64- x y)))
+            (and (or (f64= x y) (and (not (f64= x x)) (not (f64= y y))) (and (f64< e tol) (f64< (f64- 0.0 e) tol))) (near-all (cdr a) (cdr b) tol)))))
+      (def- wants ((label str) (st k/RtState) (h i64) (want (list any))) -> bool !ffi
+        (let ((got (read32 st h))) (check (cat label ": got " (format-sexp got) ", want " (format-sexp want)) (near-all got want 2.0e-5))))
+
+      (def- strs ((xs (list any))) -> (list str) (if (null xs) nil (cons (str (car xs)) (strs (cdr xs)))))
+      (def- drops ((st k/RtState) (hs (list i64))) -> bool !ffi (if (null hs) t (progn (check "slot dropped" (m/slot-drop st (car hs))) (drops st (cdr hs)))))
+      ;; Opens a session on the Vulkan double, chosen automatically or by name.
+      (def- vk-session ((b int) (auto bool)) -> k/RtState !ffi
+        (let ((r (ok! "Vulkan session" (m/vk-session-accept (vk-double-open b) auto)))) (k/session-new "cpu" (cdr r) (car r) auto nil nil)))
+      (def- vk-end-session ((b int) (st k/RtState) (what str)) -> bool (!ffi !io)
+        (progn (m/vk-session-close st) (k/session-end st)
+               (same (cat what " leaves no Vulkan object") (g b 8) 0) (same (cat what " keeps the struct layouts") (g b 96) 0)))
+      ;; Opens a session on the Metal double.
+      (def- mtl-session ((b int)) -> k/RtState !ffi
+        (let ((x (ok! "Metal double" (mtl-double-open b)))) (k/session-new "metal" (c/sanitize-device-name (d/mtlctx-name x)) nil nil nil x)))
+      (def- mtl-end-session ((b int) (st k/RtState) (what str)) -> bool (!ffi !io)
+        (progn (m/metal-session-close st) (k/session-end st)
+               (same (cat what " leaves live objects, open pools and violations") (list (g b 8) (g b 16) (g b 96)) '(0 0 0))))
+      ;; Last recorded Metal pass: kernel, parameter words, grid and threads.
+      (def- pass ((b int)) -> (list any) !ffi
+        (list (cs (g b 64)) (words-at (+ b 192) 0 (fx/ (c/to-i64 (g b 72)) 4)) (words8 (+ b 128) 3) (words8 (+ b 152) 3)))
+      (def- words-at ((p int) (i i64) (n i64)) -> (list int) !ffi (if (fx>= i n) nil (cons (u32 p (fx* 4 i)) (words-at p (fx+ i 1) n))))
+      (def- words8 ((p int) (n i64)) -> (list int) !ffi (if (fx= n 0) nil (cons (g p 0) (words8 (+ p 8) (fx- n 1))))))))

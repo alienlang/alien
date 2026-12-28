@@ -1,0 +1,199 @@
+;;; ext/ml/rt_aln/submods/submods_contract_shim.aln -- Frozen Contract v1 stand-in shared by the submods modules.
+;;;
+;;; This is the only place under submods/ that declares contract names: the error payload, dtype codes, tensor slot,
+;;; session state, slot table and verb registry. Once the runtime's own core and wire modules land, delete this file
+;;; and point the imports of submods_media_serve, submods_dw_train and submods_vk_metal at them.
+;;;
+;;; One RtState serves all three modules, so a tensor allocated in a session has the same handle for every verb. It
+;;; holds no engine: that is an argument of every dispatch and registration function (see submods_args).
+;;;
+;;; Handlers take (RtState, args) and return (ok . payload) or (err . RtErr). A prefix handler gets the full request
+;;; as its args, verb first, because it can't know the name otherwise.
+
+(module submods_contract_shim
+  (import str :only (starts-with sort-strings))
+  (export RtErr make-rterr rterr-p rterr-code rterr-msg err ok poisoned-err
+          DT-F32 DT-F64 DT-I32 DT-U32 DT-I64 DT-U64 DT-BOOL DT-F16 DT-BF16 DT-U8 dtype-bytes
+          TensorSlot make-tensorslot tensorslot-handle tensorslot-dtype tensorslot-numel tensorslot-nbytes
+          tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr tensorslot-dev-ptr tensorslot-pinned
+          RtState make-rtstate rtstate-backend rtstate-device-name rtstate-poisoned rtstate-device rtstate-stream
+          rtstate-vulkan rtstate-vulkan-auto rtstate-deterministic rtstate-metal rtstate-table
+          rtstate-session-dir rtstate-cache-dir rtstate-with-poisoned rtstate-with-stream
+          rtstate-is-cuda session-new session-end session-tail slot-find slot-add slot-forget
+          VerbRegistry make-empty-registry registry-for registry-reply registry-verbs registry-prefixes
+          verb-register! verb-register-prefix!)
+
+  ;; ---- Results and dtypes ----
+
+  ;; Error payload: a stable ERR_* code and a message.
+  (struct RtErr (code str) (msg str))
+
+  ;; Error reply of a verb.
+  (def err ((code str) (msg str)) -> (pair sym any) (cons 'err (make-rterr code msg)))
+
+  ;; Success reply of a verb.
+  (def ok ((payload str)) -> (pair sym any) (cons 'ok payload))
+
+  ;; Reply of a verb that a poisoned session refuses.
+  (def poisoned-err ((verb str)) -> (pair sym any)
+    (err "ERR_SESSION_POISONED" (cat verb " refused on a poisoned session")))
+
+  ;; Contract dtype code for f32.
+  (def DT-F32 () -> i64 0)
+  ;; Contract dtype code for f64.
+  (def DT-F64 () -> i64 1)
+  ;; Contract dtype code for i32.
+  (def DT-I32 () -> i64 2)
+  ;; Contract dtype code for u32.
+  (def DT-U32 () -> i64 3)
+  ;; Contract dtype code for i64.
+  (def DT-I64 () -> i64 4)
+  ;; Contract dtype code for u64.
+  (def DT-U64 () -> i64 5)
+  ;; Contract dtype code for bool.
+  (def DT-BOOL () -> i64 6)
+  ;; Contract dtype code for f16.
+  (def DT-F16 () -> i64 7)
+  ;; Contract dtype code for bf16.
+  (def DT-BF16 () -> i64 8)
+  ;; Contract dtype code for u8.
+  (def DT-U8 () -> i64 9)
+
+  ;; Bytes per element of a dtype code, or 0 for a code outside the contract.
+  (def dtype-bytes ((dt i64)) -> i64
+    (cond
+      ((member dt '(1 4 5)) 8)
+      ((member dt '(0 2 3)) 4)
+      ((member dt '(7 8)) 2)
+      ((member dt '(6 9)) 1)
+      (t 0)))
+
+  ;; ---- Session state ----
+
+  ;; Tensor slot; pointers are i64 and 0 is null. A Metal slot is a shared MTLBuffer: host-ptr is its contents and
+  ;; dev-ptr its driver handle.
+  (struct TensorSlot (handle i64) (dtype i64) (numel i64) (nbytes i64) (shape (list i64)) (is-cuda bool) (host-ptr i64)
+    (dev-ptr i64) (pinned bool))
+
+  ;; Session: backend (cpu, cuda, metal or vulkan) and device name, poisoning, CUDA device and stream, driver contexts
+  ;; (nil when closed), the slot table block (0 for none) and two directories.
+  (struct RtState (backend str) (device-name str) (poisoned bool) (device i64) (stream i64)
+    (vulkan any) (vulkan-auto bool) (deterministic bool) (metal any) (table int) (session-dir str) (cache-dir str))
+
+  ;; True for a session with a CUDA context.
+  (def rtstate-is-cuda ((st RtState)) -> bool (equal (rtstate-backend st) "cuda"))
+
+  ;; Slot table block: words for active slots, active bytes, peak bytes and epoch depth, then from byte 64 on 1024
+  ;; records of 64 bytes (generation, in use, dtype, element count, is-cuda, host-ptr, dev-ptr, pinned).
+  (def- table-bytes () -> i64 65600)
+
+  ;; Byte offset of record i.
+  (def- rec-off ((i i64)) -> i64 (fx+ 64 (fx* 64 i)))
+
+  ;; Opens a session around open driver contexts, or neither for the CPU and CUDA.
+  (def session-new ((backend str) (device-name str) (vulkan any) (automatic bool) (deterministic bool) (metal any))
+    -> RtState !ffi
+    (make-rtstate backend device-name nil 0 0 vulkan automatic deterministic metal (ffi-alloc-buf (table-bytes))
+                  "/tmp" "/tmp"))
+
+  ;; Frees the slot table, if any; the slots must have been dropped.
+  (def session-end ((st RtState)) -> bool !ffi
+    (if (= (rtstate-table st) 0) nil (progn (ffi-free-buf (rtstate-table st) (table-bytes)) t)))
+
+  ;; Session part of the INFO replies. A session without a table reports zeros.
+  (def session-tail ((st RtState)) -> str !ffi
+    (let ((g (lambda ((o i64)) -> str (if (= (rtstate-table st) 0) "0" (str (ffi-read-i64-fx (rtstate-table st) o))))))
+      (cat " active_handles=" (g 0) " active_bytes=" (g 8) " peak_bytes=" (g 16) " epoch_depth=" (g 24)
+           " session_dir=" (rtstate-session-dir st) " cache_dir=" (rtstate-cache-dir st))))
+
+  ;; Slot of a live handle, or nil.
+  (def slot-find ((st RtState) (h int)) -> (? TensorSlot) !ffi
+    (let ((tab (rtstate-table st)))
+      (if (or (= tab 0) (not (fixnump h)) (<= h 0)) nil
+        (let* ((hx (fx+ h 0)) (i (fxand hx 4095)) (o (rec-off i)) (g (lambda ((k i64)) -> i64 (ffi-read-i64-fx tab (fx+ o (fx* 8 k))))))
+          (if (or (fx>= i 1024) (fx= (g 1) 0) (not (fx= (g 0) (fx/ hx 4096)))) nil
+            (make-tensorslot hx (g 2) (g 3) (fx* (g 3) (dtype-bytes (g 2))) (list (g 3)) (fx= (g 4) 1) (g 5) (g 6) (fx= (g 7) 1)))))))
+
+  ;; Adds a slot over existing memory and returns its handle. Returns 0 without a table or a free record, for an unknown
+  ;; dtype, and for a negative count or one whose bytes don't fit the table's 61-bit counters.
+  (def slot-add ((st RtState) (dt i64) (n i64) (cuda bool) (host int) (dev int)) -> i64 !ffi
+    (let* ((tab (rtstate-table st)) (i (if (= tab 0) 1024 (free-rec tab 0))) (o (rec-off i))
+           (bytes (if (fx>= i 1024) 0 (+ (ffi-read-i64-fx tab 8) (* n (dtype-bytes dt))))))
+      (if (or (fx>= i 1024) (fx= (dtype-bytes dt) 0) (fx< n 0) (not (fixnump bytes))) 0
+        (let ((gen (fx+ (ffi-read-i64-fx tab o) 1)))
+          (wr8 tab o (list gen 1 dt n (if cuda 1 0) host dev 0))
+          (wr8 tab 0 (list (fx+ (ffi-read-i64-fx tab 0) 1) bytes
+                           (if (fx> bytes (ffi-read-i64-fx tab 16)) bytes (ffi-read-i64-fx tab 16))))
+          (fx+ (fx* gen 4096) i)))))
+
+  ;; Retires a live slot, whose memory the caller owns. Its handle is stale from here on. A slot that was retired before
+  ;; changes nothing and gives nil, also when a newer tensor has its record by now.
+  (def slot-forget ((st RtState) (sl TensorSlot)) -> bool !ffi
+    (let ((tab (rtstate-table st)) (cur (slot-find st (tensorslot-handle sl))))
+      (if (null cur) nil
+        (progn
+          (ffi-write-i64 tab (fx+ (rec-off (fxand (tensorslot-handle cur) 4095)) 8) 0)
+          (wr8 tab 0 (list (fx- (ffi-read-i64-fx tab 0) 1) (fx- (ffi-read-i64-fx tab 8) (tensorslot-nbytes cur))))))))
+
+  ;; Stores consecutive 64-bit words from byte offset o.
+  (def- wr8 ((p int) (o i64) (vs (list int))) -> bool !ffi
+    (if (null vs) t (progn (ffi-write-i64 p o (car vs)) (wr8 p (fx+ o 8) (cdr vs)))))
+
+  ;; First unused record at or after i, or 1024.
+  (def- free-rec ((tab int) (i i64)) -> i64 !ffi
+    (if (or (fx>= i 1024) (fx= (ffi-read-i64-fx tab (fx+ (rec-off i) 8)) 0)) i (free-rec tab (fx+ i 1))))
+
+  ;; ---- Verb registry ----
+  ;;
+  ;; The registry keeps names, not handlers. Storing an effectful handler makes the compiler demand !dyn of every
+  ;; untracked callback in the program, including those of the shader emitters. So a registry carries at most one
+  ;; request, and registering its verb runs the handler on the spot. Without a request it's an inventory.
+
+  ;; The request a registration pass should answer.
+  (struct VerbRequest (st RtState) (verb str) (args (list str)))
+
+  ;; Registered verbs and prefixes, and the request with its reply, nil until a handler answered.
+  (struct VerbRegistry (verbs (map str bool)) (prefixes (map str bool)) (request (? VerbRequest)) (reply any))
+
+  ;; Registry without a request.
+  (def make-empty-registry () -> VerbRegistry (make-verbregistry (map) (map) nil nil))
+
+  ;; Registry whose registration pass answers one request.
+  (def registry-for ((st RtState) (verb str) (args (list str))) -> VerbRegistry
+    (make-verbregistry (map) (map) (make-verbrequest st verb args) nil))
+
+  ;; Reply to the request, or nil when no registered verb or prefix claimed it.
+  (def registry-reply ((reg VerbRegistry)) -> any (verbregistry-reply reg))
+
+  ;; Registered verb names, sorted.
+  (def registry-verbs ((reg VerbRegistry)) -> (list str) (sort-strings (map-keys (verbregistry-verbs reg))))
+
+  ;; Registered prefixes, sorted.
+  (def registry-prefixes ((reg VerbRegistry)) -> (list str) (sort-strings (map-keys (verbregistry-prefixes reg))))
+
+  ;; Verb of the request, or "" for an inventory.
+  (def- request-verb ((reg VerbRegistry)) -> str
+    (let ((q (verbregistry-request reg))) (if (null q) "" (verbrequest-verb q))))
+
+  ;; Runs a handler on the request when it claims it, else keeps the reply so far.
+  (def- (answer !e) ((reg VerbRegistry) (claims bool) (named bool) (h (fn (RtState (list str)) (pair sym any) !e))) -> any !e
+    (let ((q (verbregistry-request reg)))
+      (if (or (null q) (not claims)) (verbregistry-reply reg)
+        (h (verbrequest-st q) (if named (cons (verbrequest-verb q) (verbrequest-args q)) (verbrequest-args q))))))
+
+  ;; Registers the handler of one verb. A second registration of a name is an error, and so is one that comes after a
+  ;; prefix already answered the request in its place.
+  (def (verb-register! !e) ((reg VerbRegistry) (name str) (h (fn (RtState (list str)) (pair sym any) !e))) -> VerbRegistry !e
+    (let ((claims (equal (request-verb reg) name)))
+      (cond
+        ((has (verbregistry-verbs reg) name) (error (cat "verb registered twice: " name)))
+        ((and claims (not (null (verbregistry-reply reg)))) (error (cat "verb registered after its prefix: " name)))
+        (t (make-verbregistry (put (verbregistry-verbs reg) name t) (verbregistry-prefixes reg) (verbregistry-request reg)
+                              (answer reg claims nil h))))))
+
+  ;; Registers the handler of every verb under a prefix that has none of its own. Register the exact verbs first.
+  (def (verb-register-prefix! !e) ((reg VerbRegistry) (prefix str) (h (fn (RtState (list str)) (pair sym any) !e)))
+    -> VerbRegistry !e
+    (if (has (verbregistry-prefixes reg) prefix) (error (cat "prefix registered twice: " prefix))
+      (make-verbregistry (verbregistry-verbs reg) (put (verbregistry-prefixes reg) prefix t) (verbregistry-request reg)
+                         (answer reg (and (null (verbregistry-reply reg)) (starts-with (request-verb reg) prefix)) t h)))))
