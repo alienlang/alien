@@ -1,0 +1,53 @@
+;;; tests/media/jpeg_thumb/regressions_mods/scan_budgets_dc.aln -- Separate-DC-scan progressive 4:2:0 budget regressions.
+
+(module jpeg_thumb.regressions_mods.scan_budgets_dc
+  (export test-m1c-r6-non8-dc-budget)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_color :as jcol)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-img-dims))
+  (import jpeg_thumb.fixtures :only (check-all! def-fx img-sha256-hex))
+  (import jpeg_thumb.parity :only (check-full-sha256 check-direct-dc8-parity))
+
+  ;; Embedded 96x64 progressive 4:2:0 JPEG with separate single-component DC scans (2514 B).
+  (def-fx fx-s4-budget-420
+    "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")
+
+  ;; Verifies separate-DC-scan progressive 4:2:0 work accounting at scales 2 and 4 matches baseline across HW and scalar paths.
+  (def test-m1c-r6-non8-dc-budget () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (raw (fx-s4-budget-420))
+           ;; The probe dispatches 6 markers, the full walk has 29, and the scalar quick exit walks 4 before the rows.
+           (hw (jcol/prog-idct-r5-hw-ok?)) (fee (jpg/jpeg-marker-work))
+           (direct4 (fx+ 78400 (fx* 29 fee)))
+           (b4 (if hw (fx+ 78400 (fx* 35 fee)) (fx+ 117031 (fx* 39 fee))))
+           (pr4 (unwrap-ok (jth/jpeg-decode-scaled-work raw 4 lim b4) "s4_budget_420 s4 budget"))
+           (im4 (car pr4))
+           ;; At 1/2 the SIMD whole-frame decoder gives up at the end, and rows pay for that attempt too.
+           (b2 (if hw (fx+ 201544 (fx* 64 fee)) (fx+ 120487 (fx* 39 fee))))
+           (pr2 (unwrap-ok (jth/jpeg-decode-scaled-work raw 2 lim b2) "s4_budget_420 s2 budget"))
+           (im2 (car pr2)))
+      (check-img-dims im4 24 16 3 "s4_budget_420 s4 dims")
+      (check-img-dims im2 48 32 3 "s4_budget_420 s2 dims")
+      (check-all!
+        ((equal (img-sha256-hex im4 32) "560616662f5afa0746b5ea65c3bf3d79ab945f711ebf4b5483cc87f63087f287") "s4_budget_420 s4 sha256")
+        ((fx= (cdr pr4) 413) "s4_budget_420 s4 rem-work == 413")
+        ((equal (img-sha256-hex im2 32) "c51f9dafdf3adbcface7a9e8ea837e940969f8f3fc2ecedf26d9415b691f23b1") "s4_budget_420 s2 sha256")
+        ((fx= (cdr pr2) 413) "s4_budget_420 s2 rem-work == 413"))
+      (if hw
+        (let ((d4 (unwrap-ok (jpg/jpeg-decode-prog-scaled-r5 raw 4 lim direct4) "s4_budget_420 direct s4")))
+          (check (img/image-equal? im4 (car d4)) "s4_budget_420 direct s4 parity")
+          (check (fx>= (cdr d4) 413) "s4_budget_420 direct s4 rem-work >= 413")
+          (match (jpg/jpeg-decode-prog-scaled-r5 raw 2 lim (fx+ 81856 (fx* 29 fee)))
+            ((res/Ok d2) (check (img/image-equal? im2 (car d2)) "s4_budget_420 direct s2 parity"))
+            ((res/Err e) (check (not (equal e "jpeg: work budget exceeded")) "s4_budget_420 direct s2 not work err"))))
+        0)
+      (check-full-sha256 raw 8 12 8 3 "070d79d9e3e27ccff202d401b27d2ba5e15ab7cdafdfa641e12a1520e2f2b91b" "s4_budget_420 s8")
+      (check-direct-dc8-parity raw "s4_budget_420"))
+    0)
+)

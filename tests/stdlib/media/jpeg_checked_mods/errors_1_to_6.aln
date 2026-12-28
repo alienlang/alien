@@ -1,0 +1,112 @@
+;;; tests/stdlib/media/jpeg_checked_mods/errors_1_to_6.aln -- Error codes -1 .. -6 for bounds, framing, dims, and SOF modes.
+
+(module jpeg_checked_mods.errors_1_to_6
+  (import jpeg_checked :as jc)
+  (import jpeg_checked_mods.fixtures
+          :only (u8-of u8-cat u8-slice enc-gray val mk-dqt mk-dqt16 mk-dht mk-sof1 mk-sos1))
+  (export test-errors-1-to-6)
+
+  (def- i64-all-eq? ((v &i64-vec) (i i64) (n i64) (val i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (i64-vec-ref v i) val)) nil)
+      (t (i64-all-eq? v (fx+ i 1) n val))))
+
+  (def- check-undersized-meta-loop ((ok u8-vec) (k i64)) -> bool
+    (if (fx>= k 12)
+      t
+      (let (((m !i64-vec) (jc/jpeg-validate-into ok 0 146 0 4096 1000 1000 16 100 (i64-vec-make k 170))))
+        (if (and (fx= (i64-vec-len m) k)
+                 (fx= (jc/jpeg-meta-rc m) -1)
+                 (i64-all-eq? m 0 k -1))
+          (check-undersized-meta-loop ok (fx+ k 1))
+          nil))))
+
+  ;; 2. Test error codes -1 .. -6 (bounds/flags/framing/dims/SOF comps/SOF modes).
+  (def test-errors-1-to-6 () -> bool
+    (let* ((ok (enc-gray 42))
+           (soi (u8-of (list 255 216)))
+           (eoi (u8-of (list 255 217)))
+           (dqt (mk-dqt 0 8))
+           (dht-dc (mk-dht 0 0))
+           (dht-ac (mk-dht 1 0))
+           (sos (mk-sos1 1 0 0 63 0))
+           (scan (u8-of (list 128 127)))
+           ;; Exact 16 0xFF fill bytes before DQT (accept) vs 17 fill bytes (-3)
+           (fill16 (u8-cat soi (u8-cat (u8-vec-make 16 255) (u8-slice ok 2 146))))
+           (fill17 (u8-cat soi (u8-cat (u8-vec-make 17 255) (u8-slice ok 2 146))))
+           ;; Trailing polyglot byte after EOI
+           (trail (u8-cat ok (u8-of (list 99))))
+           ;; Stray non-marker garbage before DQT
+           (stray (u8-cat soi (u8-cat (u8-of (list 65)) (u8-slice ok 2 146))))
+           ;; 0xFF 0x00 between segments
+           (ff00 (u8-cat soi (u8-cat (u8-of (list 255 0)) (u8-slice ok 2 146))))
+           ;; Dimensions: 0x1, 1x0, 5000x1 (> max-dim 4096), 2000x2000 (4M > max-pixels 1M)
+           (sof-w0 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 0 1 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+           (sof-h0 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 1 0 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+           (sof-big (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 5000 1 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+           (sof-2k (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 2000 2000 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+           ;; SOF component errors: prec=12 on SOF0 (always -5), prec=12 on SOF2 (+flags 33 ok), prec=16, HV=0, HV=0x51, MCU=11>10, dup CID, Tq=4
+           (sof-p12-bad (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 12 1 1 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+           (sof-p12-ok (u8-cat soi (u8-cat (mk-dqt16 0 8) (u8-cat (mk-sof1 194 12 1 1 17 0) (u8-cat dht-dc (u8-cat (mk-sos1 1 0 0 0 0) (u8-cat scan eoi)))))))
+           (sof-p16 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 16 1 1 17 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+           (sof-hv0 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 1 1 1 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+           (sof-hv5 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 1 1 81 0) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+           (sof-tq4 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 1 1 17 4) (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos (u8-cat scan eoi))))))))
+           (sos3 (u8-of (list 255 218 0 12 3 1 0 2 0 3 0 0 63 0)))
+           (sos4 (u8-of (list 255 218 0 14 4 1 0 2 0 3 0 4 0 0 63 0)))
+           ;; 3 comps with MCU = 3*3 + 1*1 + 1*1 = 11 (> 10 -> -5) vs 4*2 + 1*1 + 1*1 = 10 (accept!)
+           (sof-mcu11 (u8-cat soi (u8-cat dqt (u8-cat (u8-of (list 255 192 0 17 8 0 8 0 8 3 1 51 0 2 17 0 3 17 0))
+                         (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos3 (u8-cat scan eoi))))))))
+           (sof-mcu10 (u8-cat soi (u8-cat dqt (u8-cat (u8-of (list 255 192 0 17 8 0 8 0 8 3 1 66 0 2 17 0 3 17 0))
+                         (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos3 (u8-cat scan eoi))))))))
+           (sof-dup-cid (u8-cat soi (u8-cat dqt (u8-cat (u8-of (list 255 192 0 17 8 0 8 0 8 3 1 17 0 1 17 0 3 17 0))
+                           (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos3 (u8-cat scan eoi))))))))
+           (sof-cmyk (u8-cat soi (u8-cat dqt (u8-cat (u8-of (list 255 192 0 20 8 0 8 0 8 4 1 17 0 2 17 0 3 17 0 4 17 0))
+                        (u8-cat dht-dc (u8-cat dht-ac (u8-cat sos4 (u8-cat scan eoi))))))))
+           ;; SOF mode errors (-6): duplicate SOF0, SOF2 without flag, SOF9 arithmetic, SOF3 lossless, DAC
+           (dup-sof (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 192 8 1 1 17 0) (u8-cat (mk-sof1 192 8 1 1 17 0) eoi)))))
+           (sof9 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 201 8 1 1 17 0) eoi))))
+           (sof3 (u8-cat soi (u8-cat dqt (u8-cat (mk-sof1 195 8 1 1 17 0) eoi))))
+           (dac (u8-cat soi (u8-cat (u8-of (list 255 204 0 4 0 0)) eoi))))
+      (and
+        ;; -1 bad bounds/flags/caps/undersized meta
+        (not (jc/jpeg-flags-valid? -1)) (not (jc/jpeg-flags-valid? 64))
+        (jc/jpeg-flags-valid? 0) (jc/jpeg-flags-valid? 63)
+        (fx= (val ok -1) -1) (fx= (val ok 64) -1)
+        (fx= (jc/jpeg-validate ok -1 146 0 4096 1000 1000 16 100) -1)
+        (fx= (jc/jpeg-validate ok 10 5 0 4096 1000 1000 16 100) -1)
+        (fx= (jc/jpeg-validate ok 0 147 0 4096 1000 1000 16 100) -1)
+        (fx= (jc/jpeg-validate ok 0 146 0 0 1000 1000 16 100) -1)
+        (fx= (jc/jpeg-validate ok 0 146 0 4096 0 1000 16 100) -1)
+        (fx= (jc/jpeg-validate ok 0 146 0 4096 1000 0 16 100) -1)
+        (fx= (jc/jpeg-validate ok 0 146 0 4096 1000 1000 0 100) -1)
+        (fx= (jc/jpeg-validate ok 0 146 0 4096 1000 1000 16 -1) -1)
+        (check-undersized-meta-loop ok 0)
+        ;; -2 missing SOI / truncated / EOF before EOI
+        (fx= (val (u8-of nil) 0) -2)
+        (fx= (val (u8-of (list 255)) 0) -2)
+        (fx= (val soi 0) -2)
+        (fx= (val (u8-of (list 0 0 255 217)) 0) -2)
+        (fx= (val (u8-slice ok 0 132) 0) -2)
+        (fx= (val (u8-slice ok 0 144) 0) -10)
+        (fx= (val (u8-slice ok 0 50) 0) -2)
+        ;; -3 stray garbage, 0xFF 0x00, >16 fill bytes, trailing bytes
+        (fx= (val stray 0) -3) (fx= (val ff00 0) -3)
+        (fx= (val fill16 0) 0) (fx= (val fill17 0) -3)
+        (fx= (val trail 0) -3) (fx= (val trail 2) 0)
+        ;; -4 dims / pixels / decoded bytes caps
+        (fx= (val sof-w0 0) -4) (fx= (val sof-h0 0) -4) (fx= (val sof-big 0) -4)
+        (fx= (jc/jpeg-validate sof-2k 0 (u8-vec-len sof-2k) 0 4096 1000000 67108864 16 65536) -4)
+        (fx= (jc/jpeg-validate sof-2k 0 (u8-vec-len sof-2k) 0 4096 16777216 3999999 16 65536) -4)
+        (fx= (jc/jpeg-validate sof-2k 0 (u8-vec-len sof-2k) 0 4096 4000000 4000000 16 65536) 0)
+        ;; -5 SOF precision / comps / HV / MCU / dup CID / Tq
+        (fx= (val sof-p12-bad 0) -5) (fx= (val sof-p12-bad 32) -5) (fx= (val sof-p12-ok 33) 0)
+        (fx= (val sof-p16 32) -5)
+        (fx= (val sof-hv0 0) -5) (fx= (val sof-hv5 0) -5) (fx= (val sof-tq4 0) -5)
+        (fx= (val sof-mcu11 0) -5) (fx= (val sof-mcu10 0) 0)
+        (fx= (val sof-dup-cid 0) -5)
+        (fx= (val sof-cmyk 0) -5) (fx= (val sof-cmyk 4) 0)
+        ;; -6 duplicate/unsupported SOF modes
+        (fx= (val dup-sof 0) -6) (fx= (val sof9 0) -6) (fx= (val sof3 0) -6) (fx= (val dac 0) -6))))
+)

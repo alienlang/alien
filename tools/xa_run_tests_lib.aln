@@ -1299,6 +1299,18 @@
     "tests/media/tile/png_mods/work_arguments_edges.aln"
     "tests/media/tile/png_mods/work_charge_order.aln"
     "tests/media/tile/png_mods/work_hostile_flat.aln"
+    "tests/game/games_web_static_mods/static_checks_budgets_net.aln"
+    "tests/game/games_web_static_mods/static_checks_html_guards.aln"
+    "tests/game/games_web_static_mods/static_checks_mutator_cli.aln"
+    "tests/media/jpeg_thumb/regressions_mods/scan_budgets_ac_guards.aln"
+    "tests/media/jpeg_thumb/regressions_mods/scan_budgets_ac_helpers.aln"
+    "tests/media/jpeg_thumb/regressions_mods/scan_budgets_cb.aln"
+    "tests/media/jpeg_thumb/regressions_mods/scan_budgets_dc.aln"
+    "tests/media/webp_vp8_enc/modes_mods/loop_filter_adaptive.aln"
+    "tests/media/webp_vp8_enc/modes_mods/loop_filter_entrypoints.aln"
+    "tests/media/webp_vp8_enc/modes_mods/loop_filter_frames.aln"
+    "tests/stdlib/media/jpeg_checked_mods/errors_1_to_6.aln"
+    "tests/stdlib/media/jpeg_checked_mods/errors_7_to_13.aln"
 ))
 
 

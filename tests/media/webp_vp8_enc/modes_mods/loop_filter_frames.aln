@@ -1,0 +1,42 @@
+;;; tests/media/webp_vp8_enc/modes_mods/loop_filter_frames.aln -- Synthetic 128x128 RGB8 frames for adaptive loop-filter checks.
+
+(module webp_vp8_enc.modes_mods.loop_filter_frames
+  (export make-smooth-grad-loop! make-bimodal-ui-loop! make-dense-tex-loop!)
+
+  ;; Builds a smooth 128x128 RGB8 gradient (low AC energy, smooth transitions) for adaptive LPF testing.
+  (def make-smooth-grad-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) buf)
+      ((fx>= x w) (make-smooth-grad-loop! w h 0 (fx+ y 1) buf))
+      (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+                (r (fx+ 60 (fxshr (fx+ x y) 1)))
+                (g (fx+ 80 (fxshr x 1)))
+                (b (fx+ 100 (fxshr y 1)))
+                ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off r) (fx+ off 1) g) (fx+ off 2) b)))
+           (make-smooth-grad-loop! w h (fx+ x 1) y b1)))))
+
+  ;; Builds a bimodal 128x128 RGB8 UI/text frame (flat white background + crisp 1-2px dark strokes).
+  (def make-bimodal-ui-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) buf)
+      ((fx>= x w) (make-bimodal-ui-loop! w h 0 (fx+ y 1) buf))
+      (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+                (in-box (and (fx>= y 32) (fx< y 96) (fx>= x 16) (fx< x 112)))
+                (stroke (and in-box (or (fx= (fxand y 7) 1) (and (fx= (fxand x 5) 1) (fx< (fxand y 7) 5)))))
+                (v (if stroke 24 248))
+                ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off v) (fx+ off 1) v) (fx+ off 2) v)))
+           (make-bimodal-ui-loop! w h (fx+ x 1) y b1)))))
+
+  ;; Builds a dense high-detail 128x128 RGB8 textured frame (high AC density, zero skipped MBs).
+  (def make-dense-tex-loop! ((w i64) (h i64) (x i64) (y i64) (buf !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) buf)
+      ((fx>= x w) (make-dense-tex-loop! w h 0 (fx+ y 1) buf))
+      (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+                (h1 (fxand (fx* (fx+ (fx* x 37) (fx* y 73)) 131) 255))
+                (r (fxand (fx+ (fx* (fxand (fx+ x y) 3) 40) (fxshr h1 1)) 255))
+                (g (fxand (fx+ (fx* (fxand (fx- x y) 3) 45) (fxshr h1 2)) 255))
+                (b (fxand (fx+ (fx* (fxand x 3) 35) (fxshr h1 1)) 255))
+                ((b1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set buf off r) (fx+ off 1) g) (fx+ off 2) b)))
+           (make-dense-tex-loop! w h (fx+ x 1) y b1)))))
+)

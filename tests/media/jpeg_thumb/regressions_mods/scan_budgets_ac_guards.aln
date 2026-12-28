@@ -1,0 +1,83 @@
+;;; tests/media/jpeg_thumb/regressions_mods/scan_budgets_ac_guards.aln -- Direct guard tests for jscan/decode-prog-ac-u8.
+
+(module jpeg_thumb.regressions_mods.scan_budgets_ac_guards
+  (export test-m1c-r5-ac-u8-guards)
+  (import jpeg_scan :as jscan)
+  (import jpeg_thumb.fixtures :only (check-all! run-cases! for-vals!))
+  (import jpeg_thumb.regressions_mods.scan_budgets_ac_helpers
+          :only (mk-ac-u8-ctx check-ac-u8-reject check-ac-u8-scalar-reject))
+
+  ;; Builds a ScanCtx from valid defaults overridden by (field val) pairs for AC-u8 guard tests.
+  (defmacro ac-ctx (d i1 t0 o4 tabs &rest kvs)
+    (let* ((pick (lambda (self key def-val xs)
+                   (cond ((null xs) def-val)
+                         ((eq (car (car xs)) key) (cadr (car xs)))
+                         (t (self self key def-val (cdr xs)))))))
+      `(mk-ac-u8-ctx ,d ,(pick pick 'end 4 kvs) ,(pick pick 'ncomp 3 kvs) ,(pick pick 'ns 1 kvs)
+                     ,(pick pick 'idx i1 kvs) ,(pick pick 'ta t0 kvs) ,(pick pick 'bw o4 kvs)
+                     ,(pick pick 'cbw o4 kvs) ,(pick pick 'cbh o4 kvs) ,(pick pick 'dri 0 kvs)
+                     ,(pick pick 'ss 1 kvs) ,(pick pick 'se 63 kvs) ,(pick pick 'ah 0 kvs)
+                     ,(pick pick 'al 0 kvs) ,(pick pick 'tabs tabs kvs))))
+
+  ;; Asserts malformed ScanCtx overrides are rejected cleanly across ((ov...) pos msg) rows.
+  (defmacro check-ac-bad! (d i1 t0 o4 tabs &rest rows)
+    (let* ((ds `d#) (i1s `i1#) (t0s `t0#) (o4s `o4#) (tbs `tb#)
+           (go (lambda (self xs)
+                 (if (null xs) nil
+                   (let ((r (car xs)))
+                     (cons `(check-ac-u8-reject (ac-ctx ,ds ,i1s ,t0s ,o4s ,tbs ,@(car r)) ,(cadr r) 192 ,(at r 2))
+                           (self self (cdr xs))))))))
+      `(let ((,ds ,d) (,i1s ,i1) (,t0s ,t0) (,o4s ,o4) (,tbs ,tabs))
+         ,@(go go rows))))
+
+  ;; Round-5 H1 direct unit tests for jscan/decode-prog-ac-u8 guards (short/unaligned coef, ctx bounds, stale footer 1->0).
+  (def test-m1c-r5-ac-u8-guards () -> i64 (!io)
+    (let* ((d "abcd")
+           (i1 (i64-vec-make 1 1)) (t0 (i64-vec-make 1 0)) (emp (i64-vec-make 0 0)) (o4 (i64-vec-make 4 1))
+           (tabs (vec (i64-vec-make 2336 0) (i64-vec-make 2336 0) (i64-vec-make 2336 0) (i64-vec-make 2336 0)))
+           (short-tabs (vec (i64-vec-make 100 0) (i64-vec-make 100 0) (i64-vec-make 100 0) (i64-vec-make 100 0)))
+           (good (ac-ctx d i1 t0 o4 tabs)))
+      ;; Short and unaligned coef buffers (0, 63, 64, 188, 191)
+      (run-cases! check-ac-u8-reject
+        (good 0 0 "ac-u8 coef=0")
+        (good 0 63 "ac-u8 coef=63")
+        (good 0 64 "ac-u8 coef=64 stale 1->0")
+        (good 0 188 "ac-u8 coef=188 < 128+64")
+        (good 0 191 "ac-u8 coef=191 unaligned"))
+      ;; Internal scalar bridge rejects undersized allocations and unaligned footers before decoding.
+      (for-vals! clen (0 63 64 65 188 191 193 195) (check-ac-u8-scalar-reject good clen))
+      ;; 128 MiB / 27-bit span predicate checks
+      (check-all!
+        ((jscan/ac-u8-span-ok? 0 134217727 134217727) "ac-u8-span-ok? exact 27-bit max")
+        ((jscan/ac-u8-span-ok? 0 134217727 134217728) "ac-u8-span-ok? exact 128 MiB dn")
+        ((not (jscan/ac-u8-span-ok? 0 134217728 134217728)) "ac-u8-span-ok? rejects end=128 MiB (27-bit pos mask)")
+        ((not (jscan/ac-u8-span-ok? 0 134217727 134217729)) "ac-u8-span-ok? rejects dn>128 MiB (R5 cap)")
+        ((not (jscan/ac-u8-span-ok? 0 134217728 134217729)) "ac-u8-span-ok? rejects end+dn>128 MiB"))
+      (check-ac-u8-scalar-reject (ac-ctx d i1 t0 o4 tabs (end 134217728)) 192)
+      ;; Empty sc-idx/sc-ta, bad ci/ncomp/ta/ac-tab, bad pos/end/ns/dri/ss/se/ah/al, bad geometry
+      (check-ac-bad! d i1 t0 o4 tabs
+        (((idx emp)) 0 "ac-u8 empty idx")
+        (((ta emp)) 0 "ac-u8 empty ta")
+        (((idx (i64-vec-make 1 -1))) 0 "ac-u8 ci=-1")
+        (((idx (i64-vec-make 1 3))) 0 "ac-u8 ci>=ncomp")
+        (((ncomp 5)) 0 "ac-u8 ncomp=5")
+        (((ta (i64-vec-make 1 -1))) 0 "ac-u8 ta=-1")
+        (((ta (i64-vec-make 1 4))) 0 "ac-u8 ta=4")
+        (((tabs short-tabs)) 0 "ac-u8 short ac-tab")
+        (((end 134217728)) 0 "ac-u8 end=134217728")
+        (() -1 "ac-u8 pos=-1")
+        (((end 1)) 2 "ac-u8 end<pos")
+        (((end 99)) 0 "ac-u8 end>len")
+        (((ns 2)) 0 "ac-u8 ns=2")
+        (((dri -1)) 0 "ac-u8 dri=-1")
+        (((ss 0)) 0 "ac-u8 ss=0")
+        (((se 64)) 0 "ac-u8 se=64")
+        (((ss 10) (se 5)) 0 "ac-u8 ss>se")
+        (((ah 2)) 0 "ac-u8 ah!=al+1")
+        (((bw (i64-vec-make 4 0))) 0 "ac-u8 bw=0")
+        (((bw (i64-vec-make 4 4097))) 0 "ac-u8 bw=4097")
+        (((cbw (i64-vec-make 4 2))) 0 "ac-u8 cbw>bw")
+        (((cbh (i64-vec-make 4 0))) 0 "ac-u8 cbh=0")
+        (((bw (i64-vec-make 1 1))) 0 "ac-u8 short bw vec")))
+    0)
+)
