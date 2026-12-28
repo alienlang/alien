@@ -1,0 +1,107 @@
+;;; tests/media/webp_meta_hardening_mods/support.aln -- Byte, RIFF, VP8X, ANMF, VP8L, TIFF and PNG builders shared by the WebP metadata hardening suite.
+
+(module webp_meta_hardening_mods.support
+  (import result :as res)
+  (import png_zlib :as pz)
+  (import deflate :as denc)
+  (export chk is-err-has? is-ok? u8 u16le u16be u24le u32le u32be rep-byte riff-chunk riff-webp mk-vp8x-payload mk-anmf-payload mk-vp8l-payload mk-tiff-ifd png-chunk png-prefix mk-png-iccp-payload mk-png-xmp-payload)
+
+  ;; Appends msg to errs when ok is false.
+  (def chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+    (if ok errs (cons msg errs)))
+
+  ;; True iff Result is Err and its diagnostic contains needle.
+  (def (is-err-has? a) ((r (res/Result a str)) (needle str)) -> bool
+    (match r
+      ((res/Err e) (fx>= (string-find e needle 0) 0))
+      ((res/Ok _) nil)))
+
+  ;; True iff Result is Ok.
+  (def (is-ok? a) ((r (res/Result a str))) -> bool
+    (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; Encodes a single unsigned byte.
+  (def u8 ((v i64)) -> str
+    (bytes-byte (fxand v 255)))
+
+  ;; Encodes a 16-bit little-endian integer.
+  (def u16le ((v i64)) -> str
+    (cat (u8 v) (u8 (fxshr v 8))))
+
+  ;; Encodes a 16-bit big-endian integer.
+  (def u16be ((v i64)) -> str
+    (cat (u8 (fxshr v 8)) (u8 v)))
+
+  ;; Encodes a 24-bit little-endian integer.
+  (def u24le ((v i64)) -> str
+    (cat (u8 v) (cat (u8 (fxshr v 8)) (u8 (fxshr v 16)))))
+
+  ;; Encodes a 32-bit little-endian integer.
+  (def u32le ((v i64)) -> str
+    (bytes-u32 (fxand v 4294967295)))
+
+  ;; Encodes a 32-bit big-endian integer.
+  (def u32be ((v i64)) -> str
+    (cat (u8 (fxshr v 24)) (cat (u8 (fxshr v 16)) (cat (u8 (fxshr v 8)) (u8 v)))))
+
+  ;; Builds a string of n copies of byte b.
+  (def rep-byte ((n i64) (b i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (rep-byte (fx- n 1) b (strbuf-push-byte! sb (fxand b 255)))))
+
+  ;; Wraps payload bytes in a RIFF chunk with FourCC tag and even pad byte.
+  (def riff-chunk ((fourcc str) (payload str)) -> str
+    (let* ((n (len payload))
+           (pad (if (fx= (fxand n 1) 1) (u8 0) "")))
+      (cat fourcc (cat (u32le n) (cat payload pad)))))
+
+  ;; Wraps chunk stream inside an outer RIFF....WEBP envelope.
+  (def riff-webp ((body str)) -> str
+    (cat "RIFF" (cat (u32le (fx+ 4 (len body))) (cat "WEBP" body))))
+
+  ;; Builds a 10-byte VP8X payload with flags and 1-based canvas width/height.
+  (def mk-vp8x-payload ((flags i64) (w i64) (h i64)) -> str
+    (cat (u8 flags) (cat (u24le 0) (cat (u24le (fx- w 1)) (u24le (fx- h 1))))))
+
+  ;; Builds a 16-byte ANMF header plus inner chunk bytes.
+  (def mk-anmf-payload ((fx i64) (fy i64) (fw i64) (fh i64) (dur i64) (fl i64) (inner str)) -> str
+    (cat (u24le (fxshr fx 1))
+         (cat (u24le (fxshr fy 1))
+              (cat (u24le (fx- fw 1))
+                   (cat (u24le (fx- fh 1))
+                        (cat (u24le dur) (cat (u8 fl) inner)))))))
+
+  ;; Builds a minimal 5-byte VP8L header (signature 0x2F + 32-bit packed dims/alpha/version) + body.
+  (def mk-vp8l-payload ((w i64) (h i64) (alpha-bit i64) (ver i64) (body str)) -> str
+    (let ((hd (fxor (fxand (fx- w 1) 16383)
+                    (fxor (fxshl (fxand (fx- h 1) 16383) 14)
+                          (fxor (fxshl (fxand alpha-bit 1) 28)
+                                (fxshl (fxand ver 7) 29))))))
+      (cat (u8 47) (cat (u32le hd) body))))
+
+  ;; Builds a minimal little-endian TIFF/EXIF header with 1 IFD0 entry and explicit next-IFD offset.
+  (def mk-tiff-ifd ((ifd-off i64) (cnt i64) (tag i64) (typ i64) (val i64) (next-ifd i64)) -> str
+    (let* ((hdr (cat "II" (cat (u16le 42) (u32le ifd-off))))
+           (entry (cat (u16le tag) (cat (u16le typ) (cat (u32le 1) (u32le val)))))
+           (ifd (cat (u16le cnt) (cat entry (u32le next-ifd)))))
+      (cat hdr ifd)))
+
+  ;; Wraps payload bytes in a PNG chunk with real IEEE CRC-32 over chunk type + payload.
+  (def png-chunk ((ctype str) (payload str)) -> str
+    (let* ((body (cat ctype payload))
+           (crc (pz/crc32-range 0 body 0 (len body))))
+      (cat (u32be (len payload)) (cat body (u32be crc)))))
+
+  ;; Builds a valid 8-byte PNG signature + 13-byte IHDR for a w x h 8-bit RGBA image.
+  (def png-prefix ((w i64) (h i64)) -> str
+    (cat (u8 137) "PNG" (u8 13) (u8 10) (u8 26) (u8 10)
+         (png-chunk "IHDR" (cat (u32be w) (u32be h) (u8 8) (u8 6) (u8 0) (u8 0) (u8 0)))))
+
+  ;; Builds a valid PNG iCCP chunk payload with real zlib-compressed bytes.
+  (def mk-png-iccp-payload ((name str) (raw str)) -> str
+    (cat name (u8 0) (u8 0) (denc/zlib-compress-level raw 1)))
+
+  ;; Builds a valid uncompressed PNG XMP iTXt chunk payload.
+  (def mk-png-xmp-payload ((xmp str)) -> str
+    (cat "XML:com.adobe.xmp" (u8 0) (u8 0) (u8 0) (u8 0) (u8 0) xmp)))

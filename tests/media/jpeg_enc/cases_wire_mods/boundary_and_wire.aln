@@ -1,0 +1,157 @@
+;;; JPEG encoder boundary dimensions, wire DHT canonical codes, partial bottom and parallel band caps.
+
+(module jpeg_enc.cases_wire_mods.boundary_and_wire
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jd)
+  (import jpeg_enc :as je)
+  (import jpeg_enc.common :as h)
+  (import jpeg_enc.cases_wire_mods.restart :only (be16))
+  (export test-boundary-dims test-wire-dht-and-partial-bottom test-parallel-band-caps)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test 6: Boundary dimension round-trips across 'gray, 'y420, 'y444
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes sum of squared sample errors between two equal-sized contiguous Images.
+  (def- sse-loop ((a u8-vec) (b u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((d (fx- (u8-vec-ref a i) (u8-vec-ref b i))))
+        (sse-loop a b (fx+ i 1) n (fx+ acc (fx* d d))))))
+
+  ;; Round-trips one (w, h, ch, sub, opt) configuration through jpeg-encode-opts and jpeg-decode.
+  (def- chk-rt-one ((w i64) (h i64) (ch i64) (sub sym) (opt bool)) -> i64
+    (let* ((im (h/make-grad-img w h ch))
+           (opts (je/jpeg-enc-opts 85 sub opt 0 1048576))
+           (jpg (match (je/jpeg-encode-opts im opts)
+                  ((res/Ok s) s) ((res/Err e) (error (cat "encode failed " (str w) "x" (str h) ": " e)))))
+           (dec (match (jd/jpeg-decode jpg)
+                  ((res/Ok d) (jd/jpegdecoded-image d))
+                  ((res/Err e) (error (cat "decode failed " (str w) "x" (str h) ": " e)))))
+           (n (fx* (fx* w h) ch))
+           (sse (sse-loop (img/image-bytes im) (img/image-bytes dec) 0 n 0)))
+      (h/chk (and (fx= (img/image-width dec) w) (fx= (img/image-height dec) h) (fx= (img/image-channels dec) ch))
+           (cat "rt dims " (str w) "x" (str h)))
+      ;; At Q85 on synthetic gradient+checkerboard, mean squared error must be small (<= 60.0 -> PSNR >= 30 dB)
+      (h/chk (fx<= sse (fx* n 60)) (cat "rt MSE too high at " (str w) "x" (str h) " sse=" (str sse)))
+      0))
+
+  ;; Runs round-trip checks across all 12 boundary dimensions and all 3 subsampling modes (both opt=nil and opt=t).
+  (def test-boundary-dims ((dims (list (pair i64 i64)))) -> i64
+    (if (null dims)
+      0
+      (let ((w (car (car dims)))
+            (h (cdr (car dims))))
+        (chk-rt-one w h 1 'gray nil)
+        (chk-rt-one w h 1 'gray t)
+        (chk-rt-one w h 3 'y420 nil)
+        (chk-rt-one w h 3 'y420 t)
+        (chk-rt-one w h 3 'y444 nil)
+        (chk-rt-one w h 3 'y444 t)
+        (test-boundary-dims (cdr dims)))))
+
+  ;; Copies n bytes from string s[base..] into i64-vec dst[di..].
+  (def- str-bytes->i64 ((s str) (base i64) (dst !i64-vec) (di i64) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) dst (str-bytes->i64 s base (i64-vec-set dst (fx+ di i) (byte s (fx+ base i))) di (fx+ i 1) n)))
+
+  ;; Sums i64-vec entries v[i..16].
+  (def- sum-bits-16 ((v i64-vec) (i i64) (acc i64)) -> i64
+    (if (fx> i 16) acc (sum-bits-16 v (fx+ i 1) (fx+ acc (i64-vec-ref v i)))))
+
+  ;; Verifies canonical codes for bit-length bl against hv/codes/lens.
+  (def- chk-canon-len ((hv i64-vec) (codes i64-vec) (lens i64-vec) (bl i64) (maxc i64) (j i64) (cnt i64) (c i64) (vi i64)) -> i64
+    (if (fx>= j cnt)
+      0
+      (let ((sv (i64-vec-ref hv vi)))
+        (h/chk (fx< c maxc) "wire DHT codeword < all-1s")
+        (h/chk (fx= (i64-vec-ref codes sv) c) "wire DHT canonical code match")
+        (h/chk (fx= (i64-vec-ref lens sv) bl) "wire DHT canonical len match")
+        (chk-canon-len hv codes lens bl maxc (fx+ j 1) cnt (fx+ c 1) (fx+ vi 1)))))
+
+  ;; Walks bit lengths 1..16 independently verifying canonical codes derived from serialized BITS/HUFFVAL.
+  (def- chk-canon-all ((bits i64-vec) (hv i64-vec) (codes i64-vec) (lens i64-vec) (bl i64) (code i64) (vi i64) (nv i64)) -> i64
+    (if (fx> bl 16)
+      (h/chk (fx= vi nv) "wire DHT consumed all HUFFVAL")
+      (let ((cnt (i64-vec-ref bits bl)))
+        (chk-canon-len hv codes lens bl (fx- (fxshl 1 bl) 1) 0 cnt code vi)
+        (chk-canon-all bits hv codes lens (fx+ bl 1) (fxshl (fx+ code cnt) 1) (fx+ vi cnt) nv))))
+
+  ;; Parses one DHT segment at s[off..], runs jpeg-enc-validate-dht on the serialized BITS/HUFFVAL, and independently
+  ;; verifies canonical codewords match byte-for-byte with zero all-1s codewords.
+  (def- chk-wire-dht-canon ((s str) (off i64) (is-ac bool)) -> i64
+    (let* ((bits (str-bytes->i64 s (fx+ off 5) (i64-vec-make 17 0) 1 0 16))
+           (nv (sum-bits-16 bits 1 0))
+           (hv (str-bytes->i64 s (fx+ off 21) (i64-vec-make nv 0) 0 0 nv))
+           (ht (match (je/jpeg-enc-validate-dht bits hv is-ac)
+                 ((res/Ok t1) t1) ((res/Err e) (error (cat "wire DHT validate failed: " e))))))
+      (chk-canon-all bits hv (je/hufftbl-codes ht) (je/hufftbl-lens ht) 1 0 0 nv)))
+
+  ;; Walks all DHT segments before SOS, verifying canonical code derivation from serialized BITS/HUFFVAL.
+  (def- chk-all-wire-dhts ((s str) (p i64) (n i64) (seen i64)) -> i64
+    (let ((mk (byte s (fx+ p 1)))
+          (seg-len (be16 s (fx+ p 2))))
+      (cond
+        ((fx= mk 218) (h/chk (fx= seen 4) "expected 4 wire DHTs for RGB"))
+        ((fx= mk 196)
+         (let ((id (byte s (fx+ p 4))))
+           (chk-wire-dht-canon s p (fx>= id 16))
+           (chk-all-wire-dhts s (fx+ p (fx+ 2 seg-len)) n (fx+ seen 1))))
+        (t (chk-all-wire-dhts s (fx+ p (fx+ 2 seg-len)) n seen)))))
+
+  ;; Builds the 32x24 alternating (128,128,128) / (220,20,180) RGB8 buffer for partial-bottom 4:2:0 parity.
+  (def- fill-alt-32x24 ((v !u8-vec) (y i64) (x i64)) -> u8-vec
+    (cond
+      ((fx>= y 24) v)
+      ((fx>= x 32) (fill-alt-32x24 v (fx+ y 1) 0))
+      (t (let* ((i (fx* (fx+ (fx* y 32) x) 3))
+                (ev (fx= (fxand y 1) 0))
+                ((v1 !u8-vec) (u8-vec-set v i (if ev 128 220)))
+                ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) (if ev 128 20))))
+           (fill-alt-32x24 (u8-vec-set v2 (fx+ i 2) (if ev 128 180)) y (fx+ x 1))))))
+
+  ;; Verifies wire DHT canonical codes and exact partial-bottom 4:2:0 padding matching libjpeg-turbo 3.1.0 (330 B).
+  (def test-wire-dht-and-partial-bottom () -> i64
+    (let* ((im (match (img/image-make 32 24 3 8 (fill-alt-32x24 (u8-vec-make 2304 0) 0 0))
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+           (j-opt (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 t 0 65536))
+                    ((res/Ok s) s) ((res/Err e) (error e))))
+           (j-fast (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536))
+                     ((res/Ok s) s) ((res/Err e) (error e)))))
+      (h/chk (fx= (len j-opt) 330) (cat "32x24 alternating Q75 opt 4:2:0 must match libjpeg-turbo 330 B, got " (str (len j-opt))))
+      (chk-all-wire-dhts j-opt 2 (len j-opt) 0)
+      (chk-all-wire-dhts j-fast 2 (len j-fast) 0)
+      0))
+
+  ;; Fills a 256x256 high-frequency RGB8 image (top-left of each 8x8 tile is 255, rest 128) for parallel cap tests.
+  (def- fill-hf-256 ((v !u8-vec) (y i64) (x i64)) -> u8-vec
+    (cond
+      ((fx>= y 256) v)
+      ((fx>= x 256) (fill-hf-256 v (fx+ y 1) 0))
+      (t (let* ((i (fx* (fx+ (fx* y 256) x) 3))
+                (hi (and (fx= (fxand x 7) 0) (fx= (fxand y 7) 0)))
+                (c (if hi 255 128))
+                ((v1 !u8-vec) (u8-vec-set v i c))
+                ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) c)))
+           (fill-hf-256 (u8-vec-set v2 (fx+ i 2) c) y (fx+ x 1))))))
+
+  ;; Verifies parallel-band budget gates, early max-output-bytes rejection, and parallel round-trip parity.
+  (def test-parallel-band-caps () -> i64
+    (let* ((im (match (img/image-make 256 256 3 8 (fill-hf-256 (u8-vec-make 196608 0) 0 0))
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+           (r-small (je/jpeg-encode-opts im (je/jpeg-enc-opts 100 'y420 t 0 1024)))
+           (r-fast (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 17 262144)))
+           (r-opt (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 t 17 262144))))
+      (match r-small
+        ((res/Ok _) (error "256x256 Q100 max-out=1024 must fail"))
+        ((res/Err e) (h/chk (equal e "jpeg: encoded output exceeds max-output-bytes") (cat "unexpected err: " e))))
+      (let* ((jf (match r-fast ((res/Ok s) s) ((res/Err e) (error e))))
+             (jo (match r-opt ((res/Ok s) s) ((res/Err e) (error e))))
+             (df (match (jd/jpeg-decode jf) ((res/Ok d) (jd/jpegdecoded-image d)) ((res/Err e) (error e))))
+             (do (match (jd/jpeg-decode jo) ((res/Ok d) (jd/jpegdecoded-image d)) ((res/Err e) (error e)))))
+        (h/chk (equal (img/image-bytes df) (img/image-bytes do))
+             "256x256 parallel opt vs fast must decode identically")
+        0)))
+
+  ;; Reference Y loop for RGB->Y420 pair conversion (exact IJG formula + edge replication).
+)
