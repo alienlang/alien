@@ -5,7 +5,6 @@
   (export init-tables-loop-body eng-create-body open-recovery-body eng-promote-writable-open-w-body eng-finish-open-phase-body eng-validate-ckpt-row-view-body load-table-rows-body load-adrs-tables-body init-rsv-tables-body finish-load-row-seg-body finish-load-rsv-body load-adrs-v1-seg-body eng-load-row-segment-ext-v2-pre-w-body)
 
   (import result :as res)
-  (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
   (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
