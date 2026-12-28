@@ -1,7 +1,7 @@
 ;; Primitive label and autolink scanners for Markdown link recognition.
 (module doc.markdown_links
   (import doc.markdown_text :only (alnum-p alpha-p lower-byte ws-p ctrl-p ascii-punct-p hws-p skip-hws-fwd unescape-md
-    max-url-bytes safe-url-fixedpoint-p))
+    safe-url-fixedpoint-p))
   (export normalize-label scan-link-label-loop scan-autolink-scheme scan-autolink-uri-end scan-email-autolink
     skip-link-ws shortcut-label-valid-p parse-link-dest parse-link-title try-parse-autolink parse-inline-link-tail)
 
@@ -233,10 +233,6 @@
           (parse-link-title-fast s (fx+ pos 1) n (if (fx= c 40) 41 c) (fx= c 40))
           nil))))
 
-  ;; Internal URL safety check matching md-safe-url? for autolink validation.
-  (def- link-url-safe? ((url str)) -> bool
-    (and (fx<= (len url) (max-url-bytes)) (safe-url-fixedpoint-p url 4)))
-
   ;; Parses a safe angle-bracket URI or email autolink at '<' index pos, returning (url, label, next-pos) or nil.
   (def- try-parse-autolink ((s str) (pos i64) (n i64) (last-gt i64)) -> (? (tuple str str i64))
     (if (or (fx>= (fx+ pos 3) n) (fx>= pos last-gt))
@@ -247,14 +243,14 @@
           (let* ((gt (scan-autolink-uri-end s (fx+ colon 1) n (fx+ pos 2048))))
             (if (fx> gt colon)
               (let ((url (sub s (fx+ pos 1) gt)))
-                (if (link-url-safe? url) (vec url url (fx+ gt 1)) nil))
+                (if (safe-url-fixedpoint-p url 4) (vec url url (fx+ gt 1)) nil))
               nil))
           (let* ((start (fx+ pos 1))
                  (gt (scan-email-autolink s start n (fx+ pos 256) start)))
             (if (fx> gt (fx+ pos 3))
               (let* ((addr (sub s start gt))
                      (url (cat "mailto:" addr)))
-                (if (link-url-safe? url) (vec url addr (fx+ gt 1)) nil))
+                (if (safe-url-fixedpoint-p url 4) (vec url addr (fx+ gt 1)) nil))
               nil))))))
 
   ;; Parses the (dest "title") tail of an inline link starting right after '(', returning (url, title, next-pos) or nil.

@@ -3,7 +3,7 @@
 ;; previously committed open bracket is converted into a link/image opener (eliminating all pvec-push churn).
 (module doc.markdown_toks
   (export InlineTok ITokText ITokCode ITokHardBreak ITokSoftBreak ITokDelim ITokLinkOpen ITokLinkClose ITokImgOpen
-    ITokImgClose ITokSimpleLink BrkEntry make-brkentry brkentry-tok-idx brkentry-raw-start brkentry-is-image
+    ITokSimpleLink BrkEntry make-brkentry brkentry-tok-idx brkentry-raw-start brkentry-is-image
     brkentry-id trail-sp count-closers closer-p pending-p text-tok pend-commit close-commit rev-apply-toks
     drop-dead-brks rebuild scan-next-of)
 
@@ -32,7 +32,6 @@
     (ITokLinkOpen (url str) (title str))
     (ITokLinkClose)
     (ITokImgOpen (url str) (title str))
-    (ITokImgClose)
     (ITokSimpleLink (url str) (title str) (label str)))
 
   ;; Open bracket frame pushed on '[' or '![' for O(1) link/image matching and link deactivation. tok-idx >= 0 is the

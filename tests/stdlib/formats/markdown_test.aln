@@ -5,6 +5,7 @@
 
 (import doc.markdown :as md)
 (import doc.markdown_inline :as mdi)
+(import doc.markdown_lines :as mdl)
 (import doc.markdown_text :as mdt)
 (import result :as r)
 (import formats_test_helpers :as th)
@@ -1236,6 +1237,142 @@
     (check-html-parity "[a](/b\\)c&amp;d?e=f \"x \\\"y\\\" &copy; z\")\n"
       (cat "<p><a href=\"/b)c&amp;d?e=f\" title=\"x &quot;y&quot; " (bytes-byte 194) (bytes-byte 169) " z\">a</a></p>\n") "unescape in link")))
 
+;; Checks (source html) rows on both rendering paths.
+(def- check-html-rows ((rows (list (pair str str)))) -> bool
+  (if (null rows) t
+    (and (check-html-parity (car (car rows)) (cdr (car rows)) (format-sexp (car (car rows)))) (check-html-rows (cdr rows)))))
+
+;; Emphasis next to punctuation, with its delimiter in a code span of its body, and '_' and '~' runs that flank both ways.
+(def- t-emphasis-between-punctuation () -> bool
+  (check-html-rows
+    (list
+      (cons "(**a**)\n(*b*), (~~c~~).\n" "<p>(<strong>a</strong>)\n(<em>b</em>), (<del>c</del>).</p>\n")
+      (cons "**a (b)**: c\n" "<p><strong>a (b)</strong>: c</p>\n")
+      (cons "a.**`x`**.b *(c)*d\n" "<p>a.<strong><code>x</code></strong>.b *(c)*d</p>\n")
+      (cons "**4 (`e_*`, `f**`):** g *h `*` i*\n"
+            "<p><strong>4 (<code>e_*</code>, <code>f**</code>):</strong> g <em>h <code>*</code> i</em></p>\n")
+      (cons "*a `b* c` d*\n" "<p><em>a <code>b* c</code> d</em></p>\n")
+      (cons "*a `b* c\n" "<p><em>a `b</em> c</p>\n")
+      (cons "**a ``*`` b**\n" "<p><strong>a <code>*</code> b</strong></p>\n")
+      (cons "._a_. b._c_ (_d_)\n" "<p>.<em>a</em>. b.<em>c</em> (<em>d</em>)</p>\n")
+      (cons "(**a*)*\n" "<p>(<em><em>a</em>)</em></p>\n")
+      (cons "**a [b**](/c)\n" "<p>**a <a href=\"/c\">b**</a></p>\n")
+      (cons "*[a](/x`y)* z `b*\n" "<p><em><a href=\"/x`y\">a</a></em> z `b*</p>\n")
+      (cons "**a)*b\n" "<p>**a)*b</p>\n")
+      (cons "a**\"b\"**c ~\"d\"~e\n" "<p>a**&quot;b&quot;**c ~&quot;d&quot;~e</p>\n"))))
+
+;; Paragraph text: lines that follow each other, indented ones, breaks at the start of a string and trailing blanks.
+(def- t-paragraph-slices () -> bool
+  (check-html-rows
+    (list
+      (cons "1. x\n\na\nb\n  c \t\nd  \t \n" "<ol>\n<li>x</li>\n</ol>\n<p>a\nb\nc \t\nd</p>\n")
+      (cons "> a\n> b\n>  c\nd\n" "<blockquote>\n<p>a\nb\nc\nd</p>\n</blockquote>\n")
+      (cons "a  \n*b*\\\nc\n" "<p>a<br />\n<em>b</em><br />\nc</p>\n")
+      (cons "1. a \n   b&\n" "<ol>\n<li>a\nb&amp;</li>\n</ol>\n")
+      (cons "a\n===\nb\nc\n---\n" "<h1>a</h1>\n<h2>b\nc</h2>\n")
+      (cons "a\nb\n-\n" "<h2>a\nb</h2>\n")
+      (cons "a\nb | c\n--|--\n1 | 2\n"
+            "<p>a</p>\n<table>\n<thead>\n<tr>\n<th>b</th>\n<th>c</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table>\n")
+      (cons "a\n# b\nc\n2. d\n" "<p>a</p>\n<h1>b</h1>\n<p>c\n2. d</p>\n")
+      (cons "a\n* * *\nb\n* c *\n" "<p>a</p>\n<hr />\n<p>b</p>\n<ul>\n<li>c *</li>\n</ul>\n")
+      (cons "a\n**\n***\n" "<p>a\n**</p>\n<hr />\n")
+      (cons "a\n*  * *\nb\n- \t- -\n" "<p>a</p>\n<hr />\n<p>b</p>\n<hr />\n")
+      (cons "- a\n  b\n c\nd\n" "<ul>\n<li>a\nb\nc\nd</li>\n</ul>\n"))))
+
+;; Lazy lines need the state of everything before them: fences, definitions, nested blocks, blank lines and earlier lazy runs.
+(def- t-lazy-line-state () -> bool
+  (check-html-rows
+    (list
+      (cons "- a\nb\n  c\nd\n" "<ul>\n<li>a\nb\nc\nd</li>\n</ul>\n")
+      (cons "- ```\n  a\nb\n" "<ul>\n<li>\n<pre><code>a\n</code></pre>\n</li>\n</ul>\n<p>b</p>\n")
+      (cons "- ~~~\n  a\n  ~~~\n  b\nc\n" "<ul>\n<li>\n<pre><code>a\n</code></pre>\nb\nc</li>\n</ul>\n")
+      (cons "- a\n  ```\n  b\n  ```\nc\n" "<ul>\n<li>a\n<pre><code>b\n</code></pre>\n</li>\n</ul>\n<p>c</p>\n")
+      (cons "- [a]: /b\nc\n" "<ul>\n<li>c</li>\n</ul>\n")
+      (cons "- [a]: /b\n===\n[a]\n" "<ul>\n<li></li>\n</ul>\n<p>===\n<a href=\"/b\">a</a></p>\n")
+      (cons "- a\n===\nb\n" "<ul>\n<li>a\n===\nb</li>\n</ul>\n")
+      (cons "- a\n  ---\nb\n" "<ul>\n<li>\n<h2>a</h2>\n</li>\n</ul>\n<p>b</p>\n")
+      (cons "- [ ] \na\n" "<ul>\n<li><input type=\"checkbox\" disabled=\"\" /> \na</li>\n</ul>\n")
+      (cons "- a\n\n  b\nc\n\n  d\n  e\nf\n" "<ul>\n<li>\n<p>a</p>\n<p>b\nc</p>\n<p>d\ne\nf</p>\n</li>\n</ul>\n")
+      (cons "> ```\n> a\nb\n" "<blockquote>\n<pre><code>a\n</code></pre>\n</blockquote>\n<p>b</p>\n")
+      (cons "> a\n> ```\n> b\n> ```\nc\n"
+            "<blockquote>\n<p>a</p>\n<pre><code>b\n</code></pre>\n</blockquote>\n<p>c</p>\n")
+      (cons "> - a\n>   b\nc\n> d\ne\n" "<blockquote>\n<ul>\n<li>a\nb\nc\nd\ne</li>\n</ul>\n</blockquote>\n")
+      (cons "> a\n>\nb\n" "<blockquote>\n<p>a</p>\n</blockquote>\n<p>b</p>\n")
+      (cons "> a\nb\n> c\nd\n===\n" "<blockquote>\n<p>a\nb\nc\nd\n===</p>\n</blockquote>\n")
+      (cons "- > a\nb\n  > c\nd\n" "<ul>\n<li>\n<blockquote>\n<p>a\nb\nc\nd</p>\n</blockquote>\n</li>\n</ul>\n")
+      (cons "1. a\n10. b\nc\n  - d\n    e\nf\n"
+            "<ol>\n<li>a</li>\n<li>b\nc</li>\n</ol>\n<ul>\n<li>d\ne\nf</li>\n</ul>\n")
+      (cons "- a\n  # b\nc\n" "<ul>\n<li>a\n<h1>b</h1>\n</li>\n</ul>\n<p>c</p>\n")
+      (cons "- a\n  | b\nc | d\n" "<ul>\n<li>a\n| b\nc | d</li>\n</ul>\n")
+      (cons "> - a\nb\n===\nc\n" "<blockquote>\n<ul>\n<li>a\nb</li>\n</ul>\n</blockquote>\n<p>===\nc</p>\n")
+      (cons "- a\n  ```\nb\n" "<ul>\n<li>a\n<pre><code></code></pre>\n</li>\n</ul>\n<p>b</p>\n")
+      (cons "> a\n> ~~~\nb\n" "<blockquote>\n<p>a</p>\n<pre><code></code></pre>\n</blockquote>\n<p>b</p>\n"))))
+
+;; Fenced code: blank lines, indentation, a last line without a line break, longer and indented fences and nested ones.
+(def- t-fence-slices () -> bool
+  (check-html-rows
+    (list
+      (cons "1. x\n\n```\na\n\n b\n   c\n``\n ~~~\n```\n"
+            "<ol>\n<li>x</li>\n</ol>\n<pre><code>a\n\n b\n   c\n``\n ~~~\n</code></pre>\n")
+      (cons "1. x\n\n````\n```\n   ````  \nb\n"
+            "<ol>\n<li>x</li>\n</ol>\n<pre><code>```\n</code></pre>\n<p>b</p>\n")
+      (cons "1. x\n\n```\na\nb" "<ol>\n<li>x</li>\n</ol>\n<pre><code>a\nb\n</code></pre>\n")
+      (cons "\n1. x\n\n   ```\n   a\n\n    b\n   ```\n"
+            "<ol>\n<li>\n<p>x</p>\n<pre><code>a\n\n b\n</code></pre>\n</li>\n</ol>\n")
+      (cons "a\n1. ```\n\n   b\n\n" "<p>a</p>\n<ol>\n<li>\n<pre><code>\nb\n\n</code></pre>\n</li>\n</ol>\n")
+      (cons "1. x\n\n  ```\n  a\n b\n   c\n  ```\n"
+            "<ol>\n<li>x</li>\n</ol>\n<pre><code>a\nb\n c\n</code></pre>\n")
+      (cons "> ```\n> a\n>\n>  b\n> ```\n" "<blockquote>\n<pre><code>a\n\n b\n</code></pre>\n</blockquote>\n")
+      (cons "- a\n\n  ~~~\n\n\tb\n  ~~~\n"
+            "<ul>\n<li>\n<p>a</p>\n<pre><code>\n  b\n</code></pre>\n</li>\n</ul>\n")
+      (cons "1. x\n\n```\n```\n```\n\n"
+            "<ol>\n<li>x</li>\n</ol>\n<pre><code></code></pre>\n<pre><code>\n</code></pre>\n"))))
+
+;; Table cells: padding, tabs, escaped pipes after other backslashes, short and long rows.
+(def- t-table-cell-slices () -> bool
+  (check-html-rows
+    (list
+      (cons "1. x\n\n| a                    | b |\n|:--|--:|\n|          1           | 2 \\| 3 |\n| \\\\| c \\\\\\| d |\n\t| e\\ | f | g |\n|  |\n"
+            "<ol>\n<li>x</li>\n</ol>\n<table>\n<thead>\n<tr>\n<th align=\"left\">a</th>\n<th align=\"right\">b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"left\">1</td>\n<td align=\"right\">2 | 3</td>\n</tr>\n<tr>\n<td align=\"left\">| c \\| d</td>\n<td align=\"right\"></td>\n</tr>\n<tr>\n<td align=\"left\">e\\</td>\n<td align=\"right\">f</td>\n</tr>\n<tr>\n<td align=\"left\"></td>\n<td align=\"right\"></td>\n</tr>\n</tbody>\n</table>\n")
+      (cons "a \\| b | c\n---|---\n\\|\\| | \\|\n|d|\n"
+            "<table>\n<thead>\n<tr>\n<th>a | b</th>\n<th>c</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>||</td>\n<td>|</td>\n</tr>\n<tr>\n<td>d</td>\n<td></td>\n</tr>\n</tbody>\n</table>\n")
+      (cons "1. x\n\na|b\n-|-\n12345678        |\t \t c \t\n"
+            "<ol>\n<li>x</li>\n</ol>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>12345678</td>\n<td>c</td>\n</tr>\n</tbody>\n</table>\n"))))
+
+;; A link reference definition needs ':' after its first unescaped ']'.
+(def- t-ref-def-prefilter () -> bool
+  (check-html-rows
+    (list
+      (cons "[a]\n[a] : /b\n[a\\]: c]: /d\n\n[a\\]: c]\n" "<p>[a]\n[a] : /b\n[a]: c]: /d</p>\n<p>[a]: c]</p>\n")
+      (cons "[a\\]]:/b\n[c]:/d\n\n[a\\]][] [c]\n" "<p><a href=\"/b\">a]</a> <a href=\"/d\">c</a></p>\n")
+      (cons "[a\nb]: /c\n\n[a b]\n" "<p><a href=\"/c\">a b</a></p>\n")
+      (cons "[a][b]: /c\n[b]: /d\n" "<p>[a][b]: /c\n[b]: /d</p>\n")
+      (cons "[a\\]\n\n[c]: /d\n" "<p>[a]</p>\n")
+      (cons "[]: /a\n[ ]: /b\n[\n]: /c\n" "<p>[]: /a\n[ ]: /b\n[\n]: /c</p>\n"))))
+
+;; Runs that flank both ways and a delimiter in a code span stay on the one-pass path; an escaped pipe is not a cell end.
+(def- t-one-pass-emphasis-and-pipes () -> bool
+  (let ((cfg (raw-cfg 64 nil)))
+    (and
+      (check-raw "(**a**)" 0 cfg "(<strong>a</strong>)")
+      (check-raw "**a)**: ~~(b)~~." 0 cfg "<strong>a)</strong>: <del>(b)</del>.")
+      (check-raw "*a `*` b*" 0 cfg "<em>a <code>*</code> b</em>")
+      (check-raw "_a._b" 0 cfg "BAIL")
+      (check (mdl/has-unescaped-pipe-p "\\|a|" 0 4) "pipe after an escaped one")
+      (check (not (mdl/has-unescaped-pipe-p "a\\\\|" 0 4)) "pipe right after a backslash"))))
+
+;; Line splitting: more lines than text of this size usually has, and text around the 1 MiB one-scan limit.
+(def- t-line-splitting () -> bool
+  (let* ((k 5000) (item "<li>a</li>\n") (long (repeat-str "y" 1048563)))
+    (and
+      (check-html-parity (cat "1. x\n\n" (repeat-str "\n" k) "a\n" (repeat-str "\n" k) "b") "<ol>\n<li>x</li>\n</ol>\n<p>a</p>\n<p>b</p>\n" "blank lines")
+      (check-html-parity (cat "x\ny\n\n" (repeat-str "- a\n" k)) (cat "<p>x\ny</p>\n<ul>\n" (repeat-str item k) "</ul>\n") "short lines")
+      (check-html-parity (cat "x\ny\n\n```\n" (repeat-str "a\n" k) "```") (cat "<p>x\ny</p>\n<pre><code>" (repeat-str "a\n" k) "</code></pre>\n") "short code lines")
+      ;; 1048575, 1048576 and 1048577 bytes; the last text has no final line break.
+      (check-html-parity (cat "1. x\n" long "\nz\nabc\n") (cat "<ol>\n<li>x\n" long "\nz\nabc</li>\n</ol>\n") "below 1 MiB")
+      (check-html-parity (cat "1. x\n" long "\nz\nabcd\n") (cat "<ol>\n<li>x\n" long "\nz\nabcd</li>\n</ol>\n") "1 MiB")
+      (check-html-parity (cat "1. x\n" long "\nz\n\nabcde") (cat "<ol>\n<li>x\n" long "\nz</li>\n</ol>\n<p>abcde</p>\n") "above 1 MiB"))))
+
 ;; Entry point: runs all CommonMark + GFM regression checks.
 (def main () -> str
   (if (and (test-autolink-nesting)
@@ -1271,6 +1408,14 @@
            (t-reference-expansion-caps)
            (t-space-reference-breaks)
            (t-url-forms)
-           (t-unescape-runs))
+           (t-unescape-runs)
+           (t-emphasis-between-punctuation)
+           (t-paragraph-slices)
+           (t-lazy-line-state)
+           (t-fence-slices)
+           (t-table-cell-slices)
+           (t-ref-def-prefilter)
+           (t-one-pass-emphasis-and-pipes)
+           (t-line-splitting))
     "ALL_TESTS_PASSED"
     (error "markdown_test failed")))
