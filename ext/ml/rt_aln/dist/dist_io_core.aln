@@ -1,0 +1,1575 @@
+;;; ext/ml/rt_aln/dist/dist_io_core.aln -- Bulk I/O, safetensors, block-quantized decode and the in-process FFI surface,
+;;; in pure Alien.
+;;;
+;;; Two entry points turn these handlers into a wire. A program imports one of them:
+;;;   dist_io_wire.aln        all 42 verbs under their plain names, with the Parquet and Arrow readers.
+;;;   dist_io_wire_mixed.aln  for a program that also has io/register.aln: 34 verbs, safetensors as DIST_SAFETENSORS_*.
+;;; dist_io_columnar.aln holds the readers, and imports this module for the session state they share.
+;;;
+;;; This module owns the session side of the wire protocols that used to live in the host C headers for these areas.
+;;; Every layout and every check that only depends on bytes is in dist_io_wire_fmt.aln. The runtime core is an actor
+;;; that answers the RtState ops by name, plus the small byte boundary listed at RtOps for files, blobs, tensor
+;;; bytes, plan runs and session state. Nothing here knows about pointers beyond passing i64 values back to the ops
+;;; that own them.
+;;;
+;;; Session state is a set of small keys. A verb reads and writes only the keys it needs, so loading one tensor
+;;; does not touch the other tensors of its file, and file images stay shared strings that are never copied.
+;;;
+;;; Core runs one request of a session at a time, as the C runtime does under its lock. Only ffi-scratch-cas may come
+;;; from any thread at any time. RtOps has the details.
+;;;
+;;; Three deliberate limits. PLAN_DECODE_GREEDY runs the plan once per step through rt-plan-run instead of the fused
+;;; fast path, with the same results. A staged upload writes its targets once, when the last part arrives, so an
+;;; abandoned update never leaves a torn tensor. Profile replies carry call counts and zero nanoseconds, because the
+;;; ops offer no clock.
+
+(module dist_io_core
+  (import str :as s)
+  (import dist_io_wire_fmt :as w)
+  (export RtErr make-rterr rterr-code rterr-msg
+          TensorSlot make-tensorslot tensorslot-handle tensorslot-dtype tensorslot-numel
+          tensorslot-nbytes tensorslot-shape tensorslot-is-cuda tensorslot-host-ptr
+          tensorslot-dev-ptr tensorslot-pinned
+          RtOps make-rtops RtState make-rtstate rtstate-ops
+          DT-F32 DT-F64 DT-I32 DT-U32 DT-I64 DT-U64 DT-BOOL DT-F16 DT-BF16 DT-U8
+          arg-i64 arg-u64 arg-f64 arg-str arg-dtype arg-shape arg-tensor
+          dist-io-add-tags dist-io-run-verb dist-io-mixed-id-base dist-io-verb-gate! dist-io-verb-result
+          FileRef fileref-size file-at read-piece unchanged-p kv-get kv-put! key-of state-of state-put! bump-id
+          iostate-next-id iostate-with-next-id iostate-readers iostate-with-readers make-tensor! free-all!
+          dist-io-resolve-path dist-io-mlb1-parse dist-io-mlb1-frame
+          dist-io-qd-quantize dist-io-qd-pack dist-io-qd-gather dist-io-qd-qgemm
+          dist-io-qd-file-read dist-io-qd-pack-file
+          ffi-abi-version ffi-upload ffi-upload-f32 ffi-write ffi-download ffi-download-f32
+          ffi-tensor-view ffi-scratch-cas ffi-free ffi-stats ffi-plan-run
+          ffi-upload-multi ffi-download-multi ffi-upload-async ffi-download-async
+          ffi-pinned-alloc ffi-pinned-free ffi-last-error ffi-code-of)
+
+  ;; One runtime error. Codes are the ones the C runtime sends.
+  (type RtErr w/RtErr)
+  ;; Builds an error.
+  (def make-rterr ((code str) (msg str)) -> w/RtErr (w/make-rterr code msg))
+  ;; Code of an error.
+  (def rterr-code ((e w/RtErr)) -> str (w/rterr-code e))
+  ;; Message of an error.
+  (def rterr-msg ((e w/RtErr)) -> str (w/rterr-msg e))
+
+  ;; The frozen tensor slot shape. Handles are generation-tagged i64 values and raw pointers are i64 too, with 0
+  ;; meaning null.
+  (struct TensorSlot
+    (handle i64) (dtype i64) (numel i64) (nbytes i64) (shape (list i64))
+    (is-cuda bool) (host-ptr i64) (dev-ptr i64) (pinned bool))
+
+  ;; What this module needs from core: the session actor and the path policy. The actor answers the frozen RtState
+  ;; ops (rt-is-cuda, rt-stream, rt-tensor-get, rt-tensor-alloc!, rt-tensor-free!, rt-host-alloc!, rt-host-free!,
+  ;; cu-memcpy-h2d-async and poisoned) under those names, and this byte boundary. A call never names handle 0.
+  ;;
+  ;; Threads: core serializes the requests of a session. It starts a wire verb or an ffi-* call only after the one
+  ;; before it has returned, so a handler may read a key, decide and write it back. rt-scratch-cas! is the exception:
+  ;; it is atomic across threads and needs no turn. rt-ticket-take! is one atomic step as well.
+  ;;
+  ;;   rt-tensor-alloc! (dtype numel shape) -> handle or 0
+  ;;   rt-tensor-get (handle) -> TensorSlot or nil
+  ;;   rt-tensor-read (handle offset count) -> str or nil (syncs device copies)
+  ;;   rt-tensor-write! (handle offset bytes) -> bool, where nil means that no byte of this call was written. A copy
+  ;;     that fails after it started poisons the session
+  ;;   rt-host-write! (pointer offset bytes) -> bool, into memory of rt-host-alloc!
+  ;;   rt-host-free! (pointer) -> bool, nil for an unknown pointer. It does not wait for copies
+  ;;   rt-async-drain! () -> bool, true once every copy queued by cu-memcpy-h2d-async has finished, whichever session
+  ;;     queued it. The tensor ops and rt-plan-run order themselves after queued copies
+  ;;   rt-capturing () -> bool, true during CUDA Graph capture
+  ;;   rt-poison! (message) -> bool, after which poisoned answers true
+  ;;   rt-scratch-cas! (expected wanted) -> bool, one atomic compare-and-swap on the scratch word of the session, which
+  ;;     starts at 0. Core accepts it from any thread, also while a request runs
+  ;;   rt-ticket-take! (buffer ticket) -> bool, one atomic step: true, and remembered, when ticket is above the last
+  ;;     one taken from this shared buffer
+  ;;   rt-ticket-forget! (buffer) -> bool, drops what rt-ticket-take! remembers of a buffer that is gone
+  ;;   rt-path-stat (path follow) -> (kind writable owned place size stamp) or nil when it is missing or unreachable.
+  ;;     kind is 'file, 'dir, 'link or 'other, place is 'session or 'cache by device and inode for those two
+  ;;     directories, stamp changes when a file is replaced or written, and only follow resolves a symlink in the last
+  ;;     component
+  ;;   rt-file-read (path offset count) -> (ok . bytes) or (err . message), descriptor-relative without symlinks
+  ;;   rt-file-write-atomic! (path bytes) -> (ok . t) or (err . message), descriptor-relative without symlinks
+  ;;   rt-ring-geometry () -> (request-offset . request-capacity) of rpc.shm, or nil without a shared-memory ring
+  ;;   rt-blob-read (name offset count) -> str (short at the end) or nil when the blob does not exist
+  ;;   rt-blob-write! (name offset bytes) -> bool
+  ;;   rt-blob-reserve! (name capacity) -> bool; rt-blob-drop! (name) -> bool
+  ;;   rt-plan-run (plan inputs) -> (ok . handles) or (err . RtErr)
+  ;;   rt-state-get (key) -> any or nil; rt-state-put! (key value) -> bool, where nil removes the key. The key
+  ;;     session-files holds the names saved into the session directory as a map from name to t. Every module that
+  ;;     saves files there counts them in it, since the limit of 64 is for the session
+  ;; allowed-roots holds $TMPDIR and $ALIEN_ML_PATH_ROOTS. The filesystem root is never accepted as one.
+  (struct RtOps (core pid) (session-dir str) (allowed-roots (list str)) (unsafe-paths bool))
+
+  ;; A session as this module sees it: just the ops record.
+  (struct RtState (ops RtOps))
+
+  ;; One core operation: send (name args reply-pid) and wait for the answer. The actor makes each op atomic; keeping
+  ;; whole requests apart is core's part of the contract above. No effectful closure enters the program this way.
+  (def- op-call ((st RtState) name args) !actors
+    (progn (send (rtops-core (rtstate-ops st)) (list name args (self))) (recv)))
+
+  ;; Frozen dtype codes.
+  (def DT-F32 () -> i64 0)
+  ;; Binary64.
+  (def DT-F64 () -> i64 1)
+  ;; Signed 32-bit.
+  (def DT-I32 () -> i64 2)
+  ;; Unsigned 32-bit.
+  (def DT-U32 () -> i64 3)
+  ;; Signed 64-bit.
+  (def DT-I64 () -> i64 4)
+  ;; Unsigned 64-bit.
+  (def DT-U64 () -> i64 5)
+  ;; One byte per truth value.
+  (def DT-BOOL () -> i64 6)
+  ;; IEEE half.
+  (def DT-F16 () -> i64 7)
+  ;; Brain float.
+  (def DT-BF16 () -> i64 8)
+  ;; Bytes.
+  (def DT-U8 () -> i64 9)
+
+  ;; Token parsers of the frozen contract. Integers are exact over their whole 64-bit range.
+  (def arg-i64 ((tok str)) -> any (w/arg-i64 tok))
+  ;; Unsigned 64-bit decimal, or nil.
+  (def arg-u64 ((tok str)) -> any (w/arg-u64 tok))
+  ;; Decimal float, or nil.
+  (def arg-f64 ((tok str)) -> any (w/arg-f64 tok))
+  ;; Percent-decoded text, or nil for a bad escape.
+  (def arg-str ((tok str)) -> any (w/arg-str tok))
+  ;; Dtype code, or nil.
+  (def arg-dtype ((tok str)) -> any (w/arg-dtype tok))
+  ;; Shape as (ok . dims), or nil. A scalar is (ok).
+  (def arg-shape ((tok str)) -> any (w/arg-shape tok))
+  ;; Positive fixnum handle, or nil.
+  (def arg-tensor ((tok str)) -> any (w/arg-tensor tok))
+  ;; Parses a whole MLB1 frame into entries, or an error.
+  (def dist-io-mlb1-parse ((buf str)) -> any (w/mlb1-parse buf))
+  ;; Builds an MLB1 frame from entries.
+  (def dist-io-mlb1-frame ((entries (list w/BulkEntry))) -> str (w/mlb1-frame entries))
+
+  ;; -------------------------------------------------------------------------
+  ;; Session state and tensors
+  ;; -------------------------------------------------------------------------
+
+  ;; Small per-session state. files and readers map open ids to their size or kind, writers map ids to (entries .
+  ;; header bytes) and ulbufs map ids to blob names. pending is a staged upload, async the size and token of a
+  ;; joinable download, and pipe the outputs of the last pipelined step. dl-seq stamps the download arena and never
+  ;; restarts.
+  (struct IoState
+    (next-id i64) (files (map i64 i64)) (writers (map i64 any)) (readers (map i64 str)) (ulbufs (map i64 str))
+    (out-ready bool) (pending any) (async any) (pipe any) (dl-seq i64) (token-seq i64)
+    (tensors-loaded i64) (bytes-loaded i64) (bytes-saved i64) (uploads i64) (downloads i64)
+    (prof-up i64) (prof-down i64) (profiling bool))
+
+  ;; A fresh session state.
+  (def- empty-state () -> IoState
+    (make-iostate 1 (map) (map) (map) (map) nil nil nil nil 0 0 0 0 0 0 0 0 0 nil))
+
+  ;; Reads one state key.
+  (def kv-get ((st RtState) (key str)) !actors (op-call st 'rt-state-get (list key)))
+  ;; Writes one state key; nil removes it.
+  (def kv-put! ((st RtState) (key str) v) !actors (op-call st 'rt-state-put! (list key v)))
+  ;; Key of one part of an open file, writer or reader.
+  (def key-of ((kind str) (id i64) (part str)) -> str (cat "dist-io/" kind "/" (str id) "/" part))
+
+  ;; Reads the module state, creating it on first use.
+  (def state-of ((st RtState)) !actors
+    (let ((v (kv-get st "dist-io"))) (if (null v) (empty-state) v)))
+  ;; Stores the module state back.
+  (def state-put! ((st RtState) (io IoState)) !actors (kv-put! st "dist-io" io))
+
+  ;; State with one more id taken. Ids never repeat within a session, so a stale id stays stale.
+  (def bump-id ((io IoState)) -> IoState (iostate-with-next-id io (fx+ (iostate-next-id io) 1)))
+
+  ;; First id of the safetensors files and writers opened as DIST_SAFETENSORS_*. Plain ids count up from 1, here and in
+  ;; io/safetensors.aln, and stay below it, so an id shows which family it belongs to and never names a file of the other.
+  (def dist-io-mixed-id-base () -> i64 1099511627776)
+  ;; Id of the next safetensors file or writer of a family, or nil when no id is left that the verbs of this family accept.
+  ;; Nothing could close a file with any other id. The largest id of all is the largest fixnum, as for w/arg-tensor.
+  (def- fresh-st-id ((io IoState) (mixed bool)) -> any
+    (let* ((n (iostate-next-id io)) (base (dist-io-mixed-id-base)))
+      (cond (mixed (if (and (fx>= n 0) (fx<= n (fx- 1152921504606846975 base))) (fx+ n base) nil))
+            ((and (fx> n 0) (fx< n base)) n)
+            (t nil))))
+  ;; The error of an open or a save when no id is left.
+  (def- no-st-id () (w/errv "ERR_OOM" "no safetensors id is left in this session"))
+
+  ;; True on a CUDA session.
+  (def- cuda-p ((st RtState)) !actors (op-call st 'rt-is-cuda (list)))
+
+  ;; Slot of a live tensor, or nil. Only a positive fixnum can be live.
+  (def- slot-of ((st RtState) h) !actors
+    (if (and (fixnump h) (fx> h 0)) (op-call st 'rt-tensor-get (list h)) nil))
+
+  ;; Allocates a tensor, or returns nil when core cannot.
+  (def- alloc! ((st RtState) (dt i64) (numel i64) shape) !actors
+    (let ((h (op-call st 'rt-tensor-alloc! (list dt numel shape)))) (if (and (fixnump h) (fx> h 0)) h nil)))
+
+  ;; Frees the live tensors of a list.
+  (def free-all! ((st RtState) hs) !actors
+    (if (null hs) t
+      (progn (if (slot-of st (car hs)) (op-call st 'rt-tensor-free! (list (car hs))) nil) (free-all! st (cdr hs)))))
+
+  ;; Writes tensor bytes. Zero bytes need no call.
+  (def- tensor-write! ((st RtState) (h i64) (off i64) (data str)) !actors
+    (or (fx= (len data) 0) (op-call st 'rt-tensor-write! (list h off data))))
+
+  ;; Reads a whole tensor, or nil.
+  (def- tensor-bytes ((st RtState) (slot TensorSlot)) !actors
+    (let ((n (tensorslot-nbytes slot)))
+      (if (fx= n 0) ""
+        (let ((data (op-call st 'rt-tensor-read (list (tensorslot-handle slot) 0 n))))
+          (if (and (stringp data) (fx= (len data) n)) data nil)))))
+
+  ;; The error of a byte copy that the driver or the host refused.
+  (def- copy-error ((st RtState) (what str)) !actors
+    (w/errv (if (cuda-p st) "ERR_CUDA" "ERR_INTERNAL") (cat what " copy failed")))
+
+  ;; Writes (handle bytes from . to) copies in order, all checked before. Returns nil once every copy is done, or
+  ;; else 'clean when the first one was refused and 'torn when bytes had moved.
+  (def- write-all! ((st RtState) xs (moved bool)) !actors
+    (if (null xs) nil
+      (let* ((x (car xs)) (data (nth 1 x)) (from (nth 2 x)) (to (cdr (cdr (cdr x)))) (whole (fx= (fx- to from) (len data))))
+        (cond ((fx= from to) (write-all! st (cdr xs) moved))
+              ((op-call st 'rt-tensor-write! (list (car x) 0 (if whole data (sub data from to)))) (write-all! st (cdr xs) t))
+              (t (if moved 'torn 'clean))))))
+
+  ;; The error of an update in place that stopped. Once some targets have new bytes and others do not, nothing tells
+  ;; them apart, so the session is poisoned, as in C.
+  (def- update-error ((st RtState) (state sym) (what str)) !actors
+    (if (eq state 'clean) (copy-error st what)
+      (let ((msg (cat what " copy failed after some targets were overwritten")))
+        (progn (op-call st 'rt-poison! (list msg)) (w/errv "ERR_SESSION_POISONED" msg)))))
+
+  ;; True when two of the slots share memory. A slot without a known address shares none.
+  (def- overlap-p (slots) -> bool
+    (and (not (null slots)) (or (hits-p (car slots) (cdr slots)) (overlap-p (cdr slots)))))
+  ;; True when a slot shares memory with one of the others.
+  (def- hits-p ((a TensorSlot) slots) -> bool
+    (and (not (null slots))
+         (let* ((b (car slots)) (x (address-of a)) (y (address-of b)))
+           (or (and (fx> x 0) (fx> y 0) (eq (tensorslot-is-cuda a) (tensorslot-is-cuda b)) (fx< x (fx+ y (tensorslot-nbytes b)))
+                    (fx< y (fx+ x (tensorslot-nbytes a))))
+               (hits-p a (cdr slots))))))
+  ;; Address of the memory behind a slot, or 0.
+  (def- address-of ((x TensorSlot)) -> i64 (if (tensorslot-is-cuda x) (tensorslot-dev-ptr x) (tensorslot-host-ptr x)))
+
+  ;; Allocates and fills a tensor. A failed write frees it again.
+  (def make-tensor! ((st RtState) (dt i64) (numel i64) shape (data str) (oom str)) !actors
+    (let ((h (alloc! st dt numel shape)))
+      (cond ((null h) (w/errv oom "tensor allocation failed"))
+            ((tensor-write! st h 0 data) (w/okv h))
+            (t (progn (free-all! st (list h)) (copy-error st "tensor"))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Path guard
+  ;;
+  ;; dist_io_wire_fmt.aln decides what a path may name. This half walks it: every directory below the root must be a
+  ;; real directory, so a symlink cannot leave the root, and a save also checks its target before it reports
+  ;; success. The file ops open descriptor-relative again, which closes the race between this check and the open.
+  ;; -------------------------------------------------------------------------
+
+  ;; Kind of a stat reply, or nil.
+  (def- kind-of (x) (if (pairp x) (car x) nil))
+
+  ;; A path that passed the policy. counted is the file name when the file lies in the session directory itself, where
+  ;; saved files are limited, and nil elsewhere.
+  (struct Place (full str) (counted any))
+
+  ;; Resolves a client path to an absolute one that passed the policy on disk, or an error. Reads also refuse the
+  ;; server's own files, which is stricter than C: no reader has a use for a socket, a ring or a dot-file.
+  (def dist-io-resolve-path ((st RtState) (path str) (writing bool)) !actors
+    (let ((got (resolve st path writing))) (if (w/ok-p got) (w/okv (place-full (cdr got))) got)))
+  ;; Resolves a client path to a Place.
+  (def- resolve ((st RtState) (path str) (writing bool)) !actors
+    (let* ((ops (rtstate-ops st)) (free (rtops-unsafe-paths ops))
+           (plan (w/path-plan path (rtops-session-dir ops) (rtops-allowed-roots ops) free)))
+      (if (not (w/ok-p plan)) plan
+        (let* ((ref (cdr plan)) (root (op-call st 'rt-path-stat (list (w/pathref-root ref) t))))
+          (cond ((not (eq (kind-of root) 'dir)) (w/errv "ERR_IO" (w/msg-walk)))
+                (free (if writing (check-target st ref root nil) (w/okv (make-place path nil))))
+                (t (walk-dirs st ref (w/pathref-root ref) (w/pathref-dirs ref) root
+                              (and writing (eq (nth 3 root) 'cache)) writing)))))))
+
+  ;; Walks one directory per step without following symlinks, then checks the name in the last one.
+  (def- walk-dirs ((st RtState) ref (at-dir str) dirs here (denied bool) (writing bool)) !actors
+    (if (null dirs)
+      (cond ((or denied (w/path-reserved-leaf-p (w/pathref-leaf ref) (eq (nth 3 here) 'session))) (w/bad (w/msg-deny)))
+            (writing (check-target st ref here t))
+            (t (w/okv (make-place (w/pathref-full ref) nil))))
+      (let* ((next (cat at-dir "/" (car dirs))) (x (op-call st 'rt-path-stat (list next nil))))
+        (cond ((not (eq (kind-of x) 'dir)) (w/errv "ERR_IO" (w/msg-walk)))
+              ((w/path-deny-dir (car dirs) (nth 3 x) nil) (w/bad (w/msg-deny)))
+              (t (walk-dirs st ref next (cdr dirs) x (or denied (w/path-deny-dir (car dirs) (nth 3 x) writing)) writing))))))
+
+  ;; Checks a save target: its directory must take a new file, an existing file must be a regular one of ours, and the
+  ;; session directory takes 64 names. A save over one of those names is always fine.
+  (def- check-target ((st RtState) ref dir (guarded bool)) !actors
+    (let* ((x (op-call st 'rt-path-stat (list (w/pathref-full ref) nil))) (leaf (w/pathref-leaf ref))
+           (counted (and guarded (eq (nth 3 dir) 'session))) (saved (if counted (session-files st) (map))))
+      (cond ((not (nth 1 dir)) (w/errv "ERR_IO" "cannot create the output file in its directory"))
+            ((and guarded (pairp x) (not (and (eq (car x) 'file) (nth 2 x)))) (w/errv "ERR_IO" (w/msg-replace)))
+            ((and (fx>= (len (map-keys saved)) 64) (not (has saved leaf)))
+             (w/errv "ERR_IO" "too many files in the session directory (64); use a path under an allowed root"))
+            (t (w/okv (make-place (w/pathref-full ref) (if counted leaf nil)))))))
+  ;; Names this session saved into its own directory.
+  (def- session-files ((st RtState)) !actors (let ((xs (kv-get st "session-files"))) (if (null xs) (map) xs)))
+  ;; Counts a file that was saved.
+  (def- note-saved! ((st RtState) (place Place)) !actors
+    (if (null (place-counted place)) nil (kv-put! st "session-files" (put (session-files st) (place-counted place) t))))
+
+  ;; A regular file as it was when its path was checked.
+  (struct FileRef (path str) (size i64) (stamp any))
+
+  ;; Checks that a resolved path names a regular file.
+  (def file-at ((st RtState) (full str)) !actors
+    (let ((x (op-call st 'rt-path-stat (list full (rtops-unsafe-paths (rtstate-ops st))))))
+      (cond ((or (not (pairp x)) (eq (car x) 'link)) (w/errv "ERR_IO" (w/msg-walk)))
+            ((not (eq (car x) 'file)) (w/bad "not a valid regular file"))
+            (t (w/okv (make-fileref full (nth 4 x) (nth 5 x)))))))
+  ;; True while a file is still the one that was checked.
+  (def unchanged-p ((st RtState) (f FileRef)) !actors
+    (let ((now (file-at st (fileref-path f))))
+      (and (w/ok-p now) (fx= (fileref-size (cdr now)) (fileref-size f)) (equal (fileref-stamp (cdr now)) (fileref-stamp f)))))
+  ;; Resolves a path for reading and checks that it names a regular file.
+  (def- readable ((st RtState) (path str)) !actors
+    (let ((full (dist-io-resolve-path st path nil))) (if (w/ok-p full) (file-at st (cdr full)) full)))
+
+  ;; Reads n bytes at an offset of a checked file, or fails. A short read is an error.
+  (def read-piece ((st RtState) (f FileRef) (off i64) (n i64)) !actors
+    (let ((data (op-call st 'rt-file-read (list (fileref-path f) off n))))
+      (if (and (w/ok-p data) (stringp (cdr data)) (fx= (len (cdr data)) n)) data (w/errv "ERR_IO" (w/msg-walk)))))
+
+  ;; Reads a whole file of low..high bytes as (ok path . bytes). Every open failure reads the same.
+  (def- read-file ((st RtState) (path str) (what str) (low i64) (high i64)) !actors
+    (let* ((got (readable st path)) (size (if (w/ok-p got) (fileref-size (cdr got)) 0))
+           (data (cond ((not (w/ok-p got)) got) ((or (fx< size low) (fx> size high)) (w/bad "not a valid regular file"))
+                   (t (read-piece st (cdr got) 0 size)))))
+      (if (w/ok-p data) (w/okv (cons (fileref-path (cdr got)) (cdr data)))
+        (w/errv (w/rterr-code (cdr data)) (cat what ": " (w/rterr-msg (cdr data)))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Bulk I/O
+  ;;
+  ;; Uploads arrive in a one-shot blob, at the end of the request ring, in a shared arena or in the request line.
+  ;; Shared buffers publish a frame with a ticket in front of it, and tickets only grow, so a frame is taken once.
+  ;; A frame validates as a whole before anything is allocated or written.
+  ;; -------------------------------------------------------------------------
+
+  ;; One parsed upload request. upto is below size for a staged part, and uid names an upload buffer or is zero.
+  (struct UpReq (size i64) (ticket any) (upto i64) (uid any))
+
+  ;; A staged upload between its first and last part. The descriptors are a private snapshot from the first part.
+  (struct Pending (ticket any) (size i64) (into bool) (done i64) (head str))
+
+  ;; Parses the arguments of one lane, or nil.
+  (def- upload-req (args (lane str)) -> any
+    (let* ((n (len args)) (size (if (fx> n 0) (w/arg-u64 (car args)) nil)) (arena (equal lane "arena"))
+           (want (if (equal lane "blob") 1 2)) (shared (or arena (equal lane "ring")))
+           (ticket (if (and shared (fx>= n 2)) (w/arg-u64 (nth 1 args)) 0))
+           (third (if (fx= n 3) (nth 2 args) "")) (tagged (s/starts-with third "@"))
+           (extra (cond ((equal third "") nil) (tagged (w/arg-u64 (sub third 1 (len third)))) (t (w/arg-u64 third)))))
+      (if (or (null size) (< size 8) (> size (w/bulk-cap)) (null ticket) (not (or (fx= n want) (and arena (fx= n 3))))
+              (and (fx= n 3) (or (null extra) (if tagged (= extra 0) (> extra size)))))
+        nil
+        (make-upreq size ticket (if (and (fx= n 3) (not tagged)) extra size) (if tagged extra 0)))))
+
+  ;; True when a request continues the staged upload.
+  (def- continues-p (pend (req UpReq) (into bool)) -> bool
+    (and (pending-p pend) (= (pending-ticket pend) (upreq-ticket req)) (eq (pending-into pend) into)
+         (fx= (pending-size pend) (upreq-size req)) (fx>= (upreq-upto req) (pending-done pend))
+         (or (fx> (upreq-upto req) (pending-done pend)) (fx= (upreq-upto req) (upreq-size req)))))
+
+  ;; Forgets a staged upload.
+  (def- drop-pending! ((st RtState)) !actors
+    (let ((io (state-of st))) (if (null (iostate-pending io)) nil (state-put! st (iostate-with-pending io nil)))))
+
+  ;; One upload verb across lanes.
+  (def- verb-upload ((st RtState) args (into bool) (lane str) (overlap bool)) !actors
+    (let ((req (upload-req args lane)))
+      (if (and req (equal lane "arena") (not overlap) (equal (upreq-uid req) 0)
+               (or (fx< (upreq-upto req) (upreq-size req)) (continues-p (iostate-pending (state-of st)) req into)))
+        (stage-part! st req into)
+        (progn
+          (drop-pending! st)
+          (cond ((null req) (w/errv "ERR_PARSE" "invalid bulk upload size or ticket"))
+                ((and overlap (fx< (upreq-upto req) (upreq-size req)))
+                 (w/errv "ERR_PARSE" "overlap bulk upload takes no staged part"))
+                (t (let ((frame (take-frame! st req lane args)))
+                     (if (w/ok-p frame) (upload-frame! st (cdr frame) into t) frame))))))))
+
+  ;; Takes the frame of a request out of its lane.
+  (def- take-frame! ((st RtState) (req UpReq) (lane str) args) !actors
+    (let ((size (upreq-size req)) (uid (upreq-uid req)))
+      (cond
+        ((equal lane "text")
+         (if (fx> size 65536) (w/bad "bulk text frame exceeds 64 KiB")
+           (let ((frame (w/septet-decode (nth 1 args) size)))
+             (if (null frame) (w/errv "ERR_PARSE" "invalid bulk text frame") (w/okv frame)))))
+        ((equal lane "blob")
+         (let ((data (op-call st 'rt-blob-read (list "bulk-in.bin" 0 (fx+ size 1)))))
+           (progn (op-call st 'rt-blob-drop! (list "bulk-in.bin"))
+                  (if (and (stringp data) (fx= (len data) size)) (w/okv data)
+                    (w/errv "ERR_IO" "missing, truncated or invalid bulk upload blob")))))
+        ((equal lane "ring")
+         (let* ((ring (op-call st 'rt-ring-geometry (list))) (tail (if (pairp ring) (w/ring-tail size (cdr ring)) -1)))
+           (if (fx< tail 0) (w/bad "bulk frame does not fit in the SHM request tail")
+             (shared-frame! st "rpc.shm" (fx+ (car ring) tail) req))))
+        ((equal uid 0) (shared-frame! st "bulk-arena-in.bin" 0 req))
+        (t (let ((name (if (fixnump uid) (get-or (iostate-ulbufs (state-of st)) uid nil) nil)))
+             (if (null name) (w/bad "unknown or released upload buffer") (shared-frame! st name 0 req)))))))
+
+  ;; Reads a ticketed frame at an offset of a shared buffer.
+  (def- shared-frame! ((st RtState) (name str) (off i64) (req UpReq)) !actors
+    (let* ((n (upreq-size req)) (data (op-call st 'rt-blob-read (list name off (fx+ n 8))))
+           (taken (take-ticket! st name (if (and (stringp data) (fx= (len data) (fx+ n 8))) data nil) (upreq-ticket req))))
+      (if (w/ok-p taken) (w/okv (sub data 8 (fx+ n 8))) taken)))
+
+  ;; Accepts a ticket that matches its stamp and is newer than the last one from the same buffer. Core compares and
+  ;; remembers it in one step, so of two requests with one ticket at most one gets through.
+  (def- take-ticket! ((st RtState) (name str) data ticket) !actors
+    (cond ((null data) (w/bad "bulk arena is not reserved"))
+          ((and (= (bytes-u64-at data 0) ticket) (op-call st 'rt-ticket-take! (list name ticket))) (w/okv t))
+          (t (w/bad "stale bulk upload ticket"))))
+
+  ;; Validates the first part of a staged upload and keeps its descriptors.
+  (def- first-part! ((st RtState) (req UpReq) (into bool)) !actors
+    (let* ((name "bulk-arena-in.bin") (size (upreq-size req)) (data (op-call st 'rt-blob-read (list name 0 16)))
+           (taken (take-ticket! st name (if (and (stringp data) (fx= (len data) 16)) data nil) (upreq-ticket req)))
+           (table (if (w/ok-p taken) (w/mlb1-table (sub data 8 16) size) taken)))
+      (if (not (w/ok-p table)) table
+        (let* ((head (op-call st 'rt-blob-read (list name 8 (cdr table))))
+               (descs (if (and (stringp head) (fx= (len head) (cdr table))) (check-descs st (w/mlb1-scan head size into) into)
+                        (w/bad "bulk arena is not reserved"))))
+          (if (w/ok-p descs) (w/okv (make-pending (upreq-ticket req) size into (cdr table) head)) descs)))))
+
+  ;; Acknowledges one part, or applies the whole frame when the last part is in.
+  (def- stage-part! ((st RtState) (req UpReq) (into bool)) !actors
+    (let* ((io (state-of st)) (old (iostate-pending io)) (upto (upreq-upto req)) (size (upreq-size req))
+           (_ (drop-pending! st)) (got (if (continues-p old req into) (w/okv old) (first-part! st req into))))
+      (cond
+        ((not (w/ok-p got)) got)
+        ((fx< upto size)
+         (let ((p (cdr got)))
+           (progn (state-put! st (iostate-with-pending (state-of st)
+                                   (make-pending (pending-ticket p) size into (if (fx> upto (pending-done p)) upto (pending-done p))
+                                     (pending-head p))))
+                  (w/okv ""))))
+        (t (let* ((head (pending-head (cdr got))) (n (len head))
+                  (body (if (fx= n size) "" (op-call st 'rt-blob-read (list "bulk-arena-in.bin" (fx+ 8 n) (fx- size n))))))
+             (if (and (stringp body) (fx= (len body) (fx- size n))) (upload-frame! st (cat head body) into nil)
+               (w/bad "bulk arena is not reserved")))))))
+
+  ;; Turns a scan into (ok . descriptors). An in-place upload also needs distinct live targets of the same dtype and
+  ;; size, and errors come in descriptor order.
+  (def- check-descs ((st RtState) scan (into bool)) !actors
+    (let ((bad-target (if into (check-targets st (car scan) (map) nil) nil)))
+      (cond (bad-target bad-target) ((cdr scan) (cdr scan)) (t (w/okv (car scan))))))
+  ;; First target error, or nil. Two handles may name one piece of memory, so the slots must not overlap either.
+  (def- check-targets ((st RtState) ds (seen map) slots) !actors
+    (if (null ds) (if (overlap-p slots) (w/bad "overlapping bulk upload targets") nil)
+      (let* ((d (car ds)) (h (w/bulkdesc-handle d)) (slot (slot-of st h)))
+        (cond ((null slot) (w/errv "ERR_STALE_HANDLE" "stale bulk upload target"))
+              ((or (not (fx= (tensorslot-dtype slot) (w/bulkdesc-dtype d))) (not (fx= (tensorslot-numel slot) (w/bulkdesc-numel d)))
+                   (not (fx= (tensorslot-nbytes slot) (w/bulkdesc-nbytes d))))
+               (w/bad "invalid bulk upload target"))
+              ((has seen h) (w/bad "duplicate bulk upload target"))
+              (t (check-targets st (cdr ds) (put seen h t) (cons slot slots)))))))
+
+  ;; Validates and applies a frame, then replies with its handles.
+  (def- upload-frame! ((st RtState) (frame str) (into bool) (timed bool)) !actors
+    (let* ((descs (check-descs st (w/mlb1-scan frame (len frame) into) into))
+           (out (if (w/ok-p descs) (apply-descs! st frame (cdr descs) into) descs)))
+      (if (not (w/ok-p out)) out (progn (note-bulk! st t timed) (w/okv (w/ints-str (cdr out)))))))
+
+  ;; Writes checked descriptors, into new tensors unless they name targets. New tensors are all allocated before the
+  ;; first byte moves, and freed again on failure.
+  (def- apply-descs! ((st RtState) (frame str) ds (into bool)) !actors
+    (let ((hs (if into (w/okv (desc-handles ds nil)) (alloc-descs! st ds nil))))
+      (if (not (w/ok-p hs)) hs
+        (let ((left (write-all! st (desc-copies frame ds (cdr hs) nil) nil)))
+          (cond ((null left) hs)
+                (into (update-error st left "bulk"))
+                (t (progn (free-all! st (cdr hs)) (copy-error st "bulk"))))))))
+  ;; Target handles in order.
+  (def- desc-handles (ds acc) (if (null ds) (reverse acc) (desc-handles (cdr ds) (cons (w/bulkdesc-handle (car ds)) acc))))
+  ;; Allocates one tensor per descriptor.
+  (def- alloc-descs! ((st RtState) ds acc) !actors
+    (if (null ds) (w/okv (reverse acc))
+      (let ((h (alloc! st (w/bulkdesc-dtype (car ds)) (w/bulkdesc-numel (car ds)) (list (w/bulkdesc-numel (car ds))))))
+        (if (null h) (progn (free-all! st acc) (w/errv "ERR_OOM" "bulk tensor allocation failed"))
+          (alloc-descs! st (cdr ds) (cons h acc))))))
+  ;; One copy per descriptor.
+  (def- desc-copies ((frame str) ds hs acc)
+    (if (null ds) (reverse acc)
+      (let ((o (w/bulkdesc-off (car ds))))
+        (desc-copies frame (cdr ds) (cdr hs) (cons (cons (car hs) (cons frame (cons o (fx+ o (w/bulkdesc-nbytes (car ds)))))) acc)))))
+
+  ;; Counts one bulk call. The profile leaves out staged, async, inline and fused transfers, as in C.
+  (def- note-bulk! ((st RtState) (upload bool) (timed bool)) !actors
+    (let* ((io (state-of st)) (p (if (and timed (iostate-profiling io)) 1 0)))
+      (state-put! st
+        (if upload (iostate-with-prof-up (iostate-with-uploads io (fx+ (iostate-uploads io) 1)) (fx+ (iostate-prof-up io) p))
+          (iostate-with-prof-down (iostate-with-downloads io (fx+ (iostate-downloads io) 1)) (fx+ (iostate-prof-down io) p))))))
+
+  ;; Slots of a handle list whose frame fits, or an error.
+  (def- describe ((st RtState) hs) !actors (describe-loop st hs (fx+ 8 (fx* 32 (len hs))) nil))
+  ;; Adds one aligned payload per step.
+  (def- describe-loop ((st RtState) hs (end i64) acc) !actors
+    (if (null hs) (w/okv (cons end (reverse acc)))
+      (let ((slot (slot-of st (car hs))) (p (fxand (fx+ end 7) -8)))
+        (cond ((null slot) (w/errv "ERR_STALE_HANDLE" "stale bulk download handle"))
+              ((or (fx> p (w/bulk-cap)) (fx> (tensorslot-nbytes slot) (fx- (w/bulk-cap) p)))
+               (w/errv "ERR_TOO_LARGE" "bulk download exceeds cap"))
+              (t (describe-loop st (cdr hs) (fx+ p (tensorslot-nbytes slot)) (cons slot acc)))))))
+
+  ;; Reads slots into a frame.
+  (def- frame-of ((st RtState) slots acc) !actors
+    (if (null slots) (w/okv (w/mlb1-frame (reverse acc)))
+      (let* ((slot (car slots)) (data (tensor-bytes st slot)))
+        (if (null data) (copy-error st "bulk")
+          (frame-of st (cdr slots)
+            (cons (w/make-bulkentry (tensorslot-dtype slot) (tensorslot-numel slot) (tensorslot-handle slot) data) acc))))))
+
+  ;; Forgets the joinable download. Whoever still holds its token gets an error instead of someone else's bytes.
+  (def- retire-async! ((st RtState)) !actors
+    (let ((io (state-of st))) (if (null (iostate-async io)) nil (state-put! st (iostate-with-async io nil)))))
+
+  ;; Publishes slots in the download arena as (ok size . stamp). The receipt of an earlier async download dies and
+  ;; the new stamp lands before the first byte of the frame, so no older view or token survives the overwrite.
+  (def- publish! ((st RtState) slots) !actors
+    (let* ((_ (retire-async! st)) (io (state-of st)) (stamp (fx+ (iostate-dl-seq io) 1)) (_2 (state-put! st (iostate-with-dl-seq io stamp)))
+           (ok (op-call st 'rt-blob-write! (list "bulk-arena-out.bin" 0 (bytes-u64 stamp)))) (frame (frame-of st slots nil)))
+      (cond ((not (w/ok-p frame)) frame)
+            ((and ok (op-call st 'rt-blob-write! (list "bulk-arena-out.bin" 8 (cdr frame)))) (w/okv (cons (len (cdr frame)) stamp)))
+            (t (w/errv "ERR_IO" "writing the bulk download arena failed")))))
+
+  ;; Downloads into the arena, a blob or the reply. An inline download that does not fit goes to the arena.
+  (def- verb-download ((st RtState) args (mode str)) !actors
+    (let* ((_ (if (equal mode "arena") (retire-async! st) nil)) (hs (w/args-u64 args))
+           (got (cond ((and (equal mode "inline") (null (op-call st 'rt-ring-geometry (list))))
+                       (w/errv "ERR_UNSUPPORTED" "inline bulk download needs the SHM ring"))
+                      ((or (null args) (fx> (len args) (w/bulk-count))) (w/errv "ERR_PARSE" "invalid bulk handle count"))
+                      ((eq hs 'bad) (w/errv "ERR_PARSE" "invalid bulk handle"))
+                      (t (describe st hs)))))
+      (cond
+        ((not (w/ok-p got)) got)
+        ((equal mode "blob")
+         (let ((frame (frame-of st (cdr (cdr got)) nil)))
+           (cond ((not (w/ok-p frame)) frame)
+                 ((progn (op-call st 'rt-blob-drop! (list "bulk-out.bin")) (op-call st 'rt-blob-write! (list "bulk-out.bin" 0 (cdr frame))))
+                  (progn (note-bulk! st nil t) (w/okv (str (len (cdr frame))))))
+                 (t (w/errv "ERR_IO" "writing bulk download blob failed")))))
+        ((and (equal mode "inline") (fx<= (car (cdr got)) 32768))
+         (let ((frame (frame-of st (cdr (cdr got)) nil)))
+           (if (w/ok-p frame) (progn (note-bulk! st nil nil) (w/okv (cat (cdr frame) "."))) frame)))
+        ((not (iostate-out-ready (state-of st))) (w/bad "bulk arena is not reserved"))
+        (t (let ((out (publish! st (cdr (cdr got)))))
+             (if (not (w/ok-p out)) out (progn (note-bulk! st nil t) (w/okv (str (car (cdr out)))))))))))
+
+  ;; Arena download with a token to join it. The bytes land now, so the token only guards against a newer download.
+  (def- verb-download-async ((st RtState) args) !actors
+    (let* ((hs (w/args-u64 args))
+           (got (cond ((or (null args) (fx> (len args) (w/bulk-count))) (w/errv "ERR_PARSE" "invalid bulk handle count"))
+                      ((eq hs 'bad) (w/errv "ERR_PARSE" "invalid bulk handle"))
+                      (t (describe st hs))))
+           (out (cond ((not (w/ok-p got)) got)
+                      ((not (iostate-out-ready (state-of st))) (w/bad "bulk arena is not reserved"))
+                      (t (publish! st (cdr (cdr got)))))))
+      (if (not (w/ok-p out)) out
+        (let* ((_ (note-bulk! st nil nil)) (io (state-of st)) (token (fx+ (iostate-token-seq io) 1)) (size (car (cdr out))))
+          (progn (state-put! st (iostate-with-async (iostate-with-token-seq io token) (cons token size)))
+                 (w/okv (w/ints-str (list size token))))))))
+
+  ;; Joins the async download. A token must be the current one; without a token the reply is its size or zero.
+  (def- verb-download-wait ((st RtState) args) !actors
+    (let* ((async (iostate-async (state-of st))) (want (if (fx= (len args) 1) (w/arg-u64 (car args)) nil)))
+      (cond ((or (fx> (len args) 1) (and (fx= (len args) 1) (or (null want) (= want 0))))
+             (w/errv "ERR_PARSE" "expected DOWNLOAD_MULTI_ARENA_WAIT [token]"))
+            ((and want (or (null async) (not (= want (car async))))) (w/bad "stale or mismatched async download wait token"))
+            (t (progn (retire-async! st)
+                      (w/okv (cond (want (w/ints-str (list (cdr async) (car async)))) (async (str (cdr async))) (t "0"))))))))
+
+  ;; Forgets upload buffers whose file the client removed, so their slots can be used again. The last ticket of such a
+  ;; buffer goes after the buffer itself. Ids never repeat, so no later buffer has the same name.
+  (def- reap-ulbufs! ((st RtState)) !actors
+    (let* ((io (state-of st)) (old (iostate-ulbufs io)) (live (live-ulbufs st (map-keys old) old)))
+      (if (fx= (len (map-keys live)) (len (map-keys old))) nil
+        (progn (state-put! st (iostate-with-ulbufs io live)) (forget-tickets! st (map-keys old) old live)))))
+  ;; Drops the ticket of one removed buffer per step.
+  (def- forget-tickets! ((st RtState) ids (old (map i64 str)) (live (map i64 str))) !actors
+    (if (null ids) nil
+      (progn (if (has live (car ids)) nil (op-call st 'rt-ticket-forget! (list (get-or old (car ids) ""))))
+             (forget-tickets! st (cdr ids) old live))))
+  ;; Drops one missing buffer per step.
+  (def- live-ulbufs ((st RtState) ids (xs (map i64 str))) !actors
+    (if (null ids) xs
+      (let ((x (op-call st 'rt-path-stat (list (cat (rtops-session-dir (rtstate-ops st)) "/" (get-or xs (car ids) "")) nil))))
+        (live-ulbufs st (cdr ids) (if (pairp x) xs (del xs (car ids)))))))
+
+  ;; Reserves the input arena, the output arena or a fresh upload buffer. The optional size is a hint, so every
+  ;; buffer still takes the largest frame.
+  (def- verb-reserve ((st RtState) args) !actors
+    (let* ((what (if (null args) "" (car args))) (n (len args)) (hint (if (fx= n 2) (w/arg-u64 (nth 1 args)) 0))
+           (room (fx+ (w/bulk-cap) 8)))
+      (cond
+        ((or (fx< n 1) (fx> n 2) (null hint) (> hint (w/bulk-cap)) (null (member what '("in" "out" "ulbuf"))))
+         (w/errv "ERR_PARSE" "expected UPLOAD_MULTI_RESERVE in|out|ulbuf [cap]"))
+        ((equal what "ulbuf")
+         (let* ((_ (reap-ulbufs! st)) (io (state-of st)) (uid (iostate-next-id io)) (name (cat "bulk-ulbuf-" (str uid) ".bin")))
+           (if (and (fx< (len (map-keys (iostate-ulbufs io))) 32) (op-call st 'rt-blob-reserve! (list name room)))
+             (progn (state-put! st (iostate-with-ulbufs (bump-id io) (put (iostate-ulbufs io) uid name))) (w/okv (str uid)))
+             (w/errv "ERR_UNSUPPORTED" "bulk upload buffer unavailable"))))
+        ((op-call st 'rt-blob-reserve! (list (cat "bulk-arena-" what ".bin") room))
+         (progn (if (equal what "out") (state-put! st (iostate-with-out-ready (state-of st) t)) nil) (w/okv "")))
+        (t (w/errv "ERR_UNSUPPORTED" "bulk arena unavailable")))))
+
+  ;; Profile counters. reset clears and enables them; a read also stops the count, as in C.
+  (def- verb-profile ((st RtState) args) !actors
+    (let* ((_ (reap-ulbufs! st)) (reset (and (fx= (len args) 1) (equal (car args) "reset"))) (io (state-of st)))
+      (cond ((and (not reset) (not (null args))) (w/errv "ERR_PARSE" "expected UPLOAD_MULTI_PROFILE [reset]"))
+            (reset (progn (state-put! st (iostate-with-profiling (iostate-with-prof-up (iostate-with-prof-down io 0) 0) t)) (w/okv "")))
+            (t (progn (state-put! st (iostate-with-profiling io nil))
+                      (w/okv (cat (str (iostate-prof-up io)) " 0 0 0 0 0 / " (str (iostate-prof-down io)) " 0 0 0 0 0")))))))
+
+  ;; UL_RUN_DL: overwrite targets from an upload buffer, run a plan and download its outputs. sync replies with this
+  ;; step, pipe with the step before it, and drain collects the last one.
+  (def- verb-ul-run-dl ((st RtState) args) !actors
+    (let* ((mode (if (null args) "" (car args))) (n (len args)) (io (state-of st)) (drain (and (equal mode "drain") (fx= n 1)))
+           (ni (if (fx>= n 6) (w/arg-u64 (nth 5 args)) nil)) (inputs (w/args-u64 (w/drop args 6))) (plan (if (fx>= n 6)
+                                                                                                           (w/arg-i64 (nth 4 args)) nil)))
+      (cond
+        ((and (not drain)
+              (or (not (or (equal mode "sync") (equal mode "pipe"))) (null ni) (not (= ni (fx- n 6))) (fx> n (w/bulk-count)) (null plan)
+                (eq inputs 'bad)))
+         (w/errv "ERR_PARSE" "expected UL_RUN_DL sync|pipe <size> <ticket> @<ulbuf> <plan> <ni> <in...> | drain"))
+        ((not (iostate-out-ready io)) (w/bad "bulk arena is not reserved"))
+        (drain (step-reply! st (iostate-pipe io) (w/okv nil)))
+        (t (let ((in (fused-input! st (w/take (cdr args) 3))))
+             (cond ((not (w/ok-p in)) in)
+                   ((equal mode "sync")
+                    (let ((ran (upload-and-run! st (cdr in) plan inputs)))
+                      (if (not (w/ok-p ran)) ran
+                        (let ((out (download-step st (cdr ran)))) (progn (free-all! st (cdr ran)) out)))))
+                   (t (let* ((prev (iostate-pipe io)) (reply (if (null prev) (w/okv "0 0 0") (download-step st prev))))
+                        (step-reply! st prev (if (w/ok-p reply) (pipe-step! st (cdr in) plan inputs reply) reply))))))))))
+
+  ;; Ends a pipeline step: the outputs of the previous step are released whatever happened, and next is (ok reply .
+  ;; outputs) of the step that takes its place, (ok) for a drain, or an error.
+  (def- step-reply! ((st RtState) prev next) !actors
+    (let* ((reply (cond ((not (w/ok-p next)) next) ((pairp (cdr next)) (w/okv (car (cdr next)))) ((null prev) (w/okv "0 0 0"))
+                    (t (download-step st prev))))
+           (_ (free-all! st prev)) (io (state-of st)))
+      (progn (state-put! st (iostate-with-pipe io (if (and (w/ok-p next) (pairp (cdr next))) (cdr (cdr next)) nil))) reply)))
+  ;; Uploads and runs one pipelined step after the previous download is safe.
+  (def- pipe-step! ((st RtState) in plan inputs reply) !actors
+    (let ((ran (upload-and-run! st in plan inputs))) (if (w/ok-p ran) (w/okv (cons (cdr reply) (cdr ran))) ran)))
+
+  ;; Takes and checks the upload frame of a fused request as (ok frame . descriptors). A target the pipeline still
+  ;; has to download is refused.
+  (def- fused-input! ((st RtState) args) !actors
+    (let* ((req (upload-req args "arena")) (frame (if (or (null req) (equal (upreq-uid req) 0)) nil (take-frame! st req "arena" args)))
+           (descs (if (w/ok-p frame) (check-descs st (w/mlb1-scan (cdr frame) (len (cdr frame)) t) t) frame)))
+      (cond ((null frame) (w/errv "ERR_PARSE" "fused bulk run expects <size> <ticket> @<ulbuf>"))
+            ((not (w/ok-p descs)) descs)
+            ((any-member-p (desc-handles (cdr descs) nil) (iostate-pipe (state-of st)))
+             (w/bad "upload target is a pending pipelined output"))
+            (t (w/okv (cons (cdr frame) (cdr descs)))))))
+  ;; True when the lists share a handle.
+  (def- any-member-p (xs ys) -> bool (and (not (null xs)) (or (pairp (member (car xs) ys)) (any-member-p (cdr xs) ys))))
+
+  ;; Overwrites the targets and runs the plan, returning its output handles.
+  (def- upload-and-run! ((st RtState) in plan inputs) !actors
+    (let ((wrote (apply-descs! st (car in) (cdr in) t)))
+      (if (not (w/ok-p wrote)) wrote
+        (let ((ran (run-plan st plan inputs)))
+          (cond ((not (w/ok-p ran)) ran)
+                ((or (null (cdr ran)) (fx> (len (cdr ran)) (w/bulk-count)))
+                 (progn (free-all! st (cdr ran)) (w/bad "fused bulk run needs 1..256 plan outputs")))
+                (t (progn (note-bulk! st t nil) ran)))))))
+
+  ;; Runs a plan and keeps the error core reports. A run that poisoned the session has failed, whatever it returned.
+  ;; Its outputs stay where they are, because the device may still write to them.
+  (def- run-plan ((st RtState) plan inputs) !actors
+    (let* ((ran (op-call st 'rt-plan-run (list plan inputs))) (sick (poison-error st)))
+      (cond (sick sick)
+            ((or (w/ok-p ran) (and (pairp ran) (w/rterr-p (cdr ran)))) ran)
+            (t (w/errv "ERR_INTERNAL" "plan run failed")))))
+
+  ;; Downloads step outputs and formats "<size> <stamp> <n> <handles>".
+  (def- download-step ((st RtState) hs) !actors
+    (let* ((slots (describe st hs)) (out (if (w/ok-p slots) (publish! st (cdr (cdr slots))) slots)))
+      (if (not (w/ok-p out)) out
+        (progn (note-bulk! st nil nil) (w/okv (w/ints-str (cons (car (cdr out)) (cons (cdr (cdr out)) (cons (len hs) hs)))))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Safetensors
+  ;;
+  ;; Opening validates the whole file before any tensor is readable and keeps the image as a private snapshot, so a
+  ;; file that changes later cannot change a load. Each tensor has its own state key and an index key by name.
+  ;; -------------------------------------------------------------------------
+
+  ;; Header of an open file or index: tensors, data bytes, header bytes and shards.
+  (struct StHead (count i64) (data-bytes i64) (header-bytes i64) (shards i64))
+
+  ;; SAFETENSORS_OPEN and SAFETENSORS_OPEN_INDEX. mixed picks the family of the file id.
+  (def- verb-st-open ((st RtState) args (index bool) (mixed bool)) !actors
+    (let* ((what (if index "SAFETENSORS_OPEN_INDEX" "SAFETENSORS_OPEN")) (path (if (fx= (len args) 1) (w/arg-str (car args)) nil)))
+      (cond ((not (fx= (len args) 1)) (w/errv "ERR_PARSE" (cat what ": invalid arguments")))
+            ((or (null path) (equal path "")) (w/bad (cat what ": bad path token")))
+            ((fx>= (len (map-keys (iostate-files (state-of st)))) 16) (w/errv "ERR_OOM" (cat what ": too many open files (max 16)")))
+            (index (open-index! st path mixed))
+            (t (let* ((got (read-file st path what 8 1152921504606846975)) (file (if (w/ok-p got) (w/st-parse (cdr (cdr got)) what) got)))
+                 (if (not (w/ok-p file)) file
+                   (publish-file! st mixed (list (cdr (cdr got))) (w/stfile-entries (cdr file)) (w/stfile-data-bytes (cdr file))
+                     (w/stfile-header-bytes (cdr file)))))))))
+
+  ;; Opens an index and every shard it names, each through the path guard.
+  (def- open-index! ((st RtState) (path str) (mixed bool)) !actors
+    (let* ((got (read-file st path "SAFETENSORS_OPEN_INDEX" 2 104857600)) (pairs (if (w/ok-p got) (w/st-index-parse (cdr (cdr got))) got)))
+      (if (not (w/ok-p pairs)) pairs
+        (let* ((slash (s/last-index-of path "/")) (dir (if (fx< slash 0) "" (sub path 0 (fx+ slash 1)))))
+          (index-loop! st mixed dir (cdr pairs) (map) nil nil 0 0)))))
+
+  ;; Binds one tensor per step, opening its shard on first use. shards maps a shard name to its tensors by name.
+  (def- index-loop! ((st RtState) (mixed bool) (dir str) pairs (shards (map str any)) images acc (data i64) (header i64)) !actors
+    (if (null pairs) (publish-file! st mixed (reverse images) (reverse acc) data header)
+      (let* ((name (car (car pairs))) (shard (cdr (car pairs))) (known (get-or shards shard nil)))
+        (cond
+          ((not (null known))
+           (let ((e (get-or known name nil)))
+             (if (null e) (w/bad (cat "SAFETENSORS_OPEN_INDEX: tensor " name " not found in shard " shard))
+               (index-loop! st mixed dir (cdr pairs) shards images (cons e acc) data header))))
+          ((fx>= (len images) 256) (w/bad "SAFETENSORS_OPEN_INDEX: too many shards in weight_map"))
+          (t (let* ((got (read-file st (cat dir shard) "SAFETENSORS_OPEN_INDEX" 8 1152921504606846975))
+                    (file (if (w/ok-p got) (w/st-parse (cdr (cdr got)) "SAFETENSORS_OPEN_INDEX") got)))
+               (if (not (w/ok-p file)) file
+                 (index-loop! st mixed dir pairs (put shards shard (by-name (w/stfile-entries (cdr file)) (len images) (map)))
+                   (cons (cdr (cdr got)) images) acc
+                              (fx+ data (w/stfile-data-bytes (cdr file))) (fx+ header (w/stfile-header-bytes (cdr file)))))))))))
+  ;; Tensors of one shard by name. An empty shard still answers lookups.
+  (def- by-name (xs (shard i64) (acc (map str any)))
+    (if (null xs) acc (by-name (cdr xs) shard (put acc (w/stentry-name (car xs)) (w/stentry-with-shard (car xs) shard)))))
+
+  ;; Stores a file under a fresh id and formats "<id> <tensors> <data bytes> <header bytes>".
+  (def- publish-file! ((st RtState) (mixed bool) images entries (data i64) (header i64)) !actors
+    (let* ((io (state-of st)) (fid (fresh-st-id io mixed)) (n (len entries)))
+      (if (null fid) (no-st-id)
+        (progn
+          (put-images! st fid images 0)
+          (put-entries! st fid entries 0)
+          (kv-put! st (key-of "st" fid "head") (make-sthead n data header (len images)))
+          (state-put! st (iostate-with-files (bump-id io) (put (iostate-files io) fid n)))
+          (w/okv (w/ints-str (list fid n data header)))))))
+  ;; Stores one image per step.
+  (def- put-images! ((st RtState) (fid i64) images (i i64)) !actors
+    (if (null images) t (progn (kv-put! st (key-of "st" fid (cat "img/" (str i))) (car images))
+                          (put-images! st fid (cdr images) (fx+ i 1)))))
+  ;; Stores one tensor and its name per step.
+  (def- put-entries! ((st RtState) (fid i64) xs (i i64)) !actors
+    (if (null xs) t
+      (progn (kv-put! st (key-of "st" fid (cat "t/" (str i))) (car xs))
+             (kv-put! st (key-of "st" fid (cat "n/" (w/stentry-name (car xs)))) i)
+             (put-entries! st fid (cdr xs) (fx+ i 1)))))
+
+  ;; The open file named by the first argument as (ok id . head).
+  (def- file-of ((st RtState) args (what str)) !actors
+    (let ((fid (if (null args) nil (w/arg-tensor (car args)))))
+      (cond ((null args) (w/errv "ERR_PARSE" (cat what " expects a file id")))
+            ((or (null fid) (not (has (iostate-files (state-of st)) fid))) (w/bad "stale or unknown safetensors file id"))
+            (t (w/okv (cons fid (kv-get st (key-of "st" fid "head"))))))))
+
+  ;; Index of a tensor token, or nil. A literal leading # selects header order, while an encoded one is a name.
+  (def- index-of ((st RtState) (fid i64) (head StHead) (tok str)) !actors
+    (if (s/starts-with tok "#")
+      (let ((i (w/arg-u64 (sub tok 1 (len tok))))) (if (and i (< i (sthead-count head))) i nil))
+      (let ((name (w/arg-str tok))) (if (null name) nil (kv-get st (key-of "st" fid (cat "n/" name)))))))
+  ;; Tensor at an index.
+  (def- entry-at ((st RtState) (fid i64) (i i64)) !actors (kv-get st (key-of "st" fid (cat "t/" (str i)))))
+  ;; Tensor of a token, or nil.
+  (def- entry-of ((st RtState) (fid i64) (head StHead) (tok str)) !actors
+    (let ((i (index-of st fid head tok))) (if (null i) nil (entry-at st fid i))))
+  ;; Image that holds a tensor.
+  (def- image-of ((st RtState) (fid i64) e) !actors (kv-get st (key-of "st" fid (cat "img/" (str (w/stentry-shard e))))))
+  ;; The error of a missing tensor.
+  (def- no-tensor ((name str)) (w/errv "ERR_NOT_FOUND" (cat "tensor " (sub name 0 (if (fx< (len name) 200) (len name) 200)) " not found")))
+
+  ;; SAFETENSORS_LIST: total, next, then i:name:DTYPE:shape:nbytes entries up to the limit or 64 KiB.
+  (def- verb-st-list ((st RtState) args) !actors
+    (let* ((file (file-of st args "SAFETENSORS_LIST")) (nums (if (fx= (len args) 3) (w/args-u64 (cdr args)) 'bad)))
+      (cond ((not (w/ok-p file)) file)
+            ((eq nums 'bad) (w/errv "ERR_PARSE" "SAFETENSORS_LIST: invalid arguments"))
+            (t (let ((n (sthead-count (cdr (cdr file)))))
+                 (if (>= (car nums) n) (w/okv (w/ints-str (list n (car nums))))
+                   (list-loop st (car (cdr file)) n (car nums) (if (> (nth 1 nums) (- n (car nums))) n (+ (car nums) (nth 1 nums))) 65536
+                     nil)))))))
+  ;; Formats one tensor per step while the reply has room.
+  (def- list-loop ((st RtState) (fid i64) (n i64) (i i64) (end i64) (room i64) acc) !actors
+    (let* ((e (if (fx< i end) (entry-at st fid i) nil))
+           (text (if (null e) "" (cat (str i) ":" (w/pct-encode (w/stentry-name e)) ":" (w/stentry-dtype e) ":"
+                                   (w/shape-spec (w/stentry-shape e)) ":"
+                                      (str (fx- (w/stentry-end e) (w/stentry-begin e)))))))
+      (if (or (null e) (fx> (fx+ (len text) 64) room)) (w/okv (string-join (cons (str n) (cons (str i) (reverse acc))) " "))
+        (list-loop st fid n (fx+ i 1) end (fx- room (fx+ (len text) 1)) (cons text acc)))))
+
+  ;; SAFETENSORS_INFO: index, dtype, rank, shape, bytes and file offset.
+  (def- verb-st-info ((st RtState) args) !actors
+    (let* ((file (file-of st args "SAFETENSORS_INFO")) (ok (and (w/ok-p file) (fx= (len args) 2)))
+           (i (if ok (index-of st (car (cdr file)) (cdr (cdr file)) (nth 1 args)) nil)) (e (if (null i) nil
+                                                                                             (entry-at st (car (cdr file)) i))))
+      (cond ((not (w/ok-p file)) file)
+            ((not ok) (w/errv "ERR_PARSE" "SAFETENSORS_INFO: invalid arguments"))
+            ((null e) (w/errv "ERR_NOT_FOUND" "tensor not found"))
+            (t (w/okv (string-join (list (str i) (w/stentry-dtype e) (str (len (w/stentry-shape e))) (w/shape-spec (w/stentry-shape e))
+                                         (str (fx- (w/stentry-end e) (w/stentry-begin e))) (str (w/stentry-off e))) " "))))))
+
+  ;; Counts loaded tensors and bytes.
+  (def- note-load! ((st RtState) (tensors i64) (nbytes i64)) !actors
+    (let ((io (state-of st)))
+      (state-put! st (iostate-with-bytes-loaded (iostate-with-tensors-loaded io (fx+ (iostate-tensors-loaded io) tensors))
+                                                (fx+ (iostate-bytes-loaded io) nbytes)))))
+
+  ;; Checks that a tensor can load into a slot of dtype dt with room elements left: nil, or the error. Conversion
+  ;; exists between f32, bf16 and f16 on a CUDA session only.
+  (def- load-error (e (dt i64) (room int) (cuda bool))
+    (let* ((name (w/stentry-dtype e)) (from (w/st-runtime-dtype name))
+           (same (or (fx= from dt) (and (fx= dt 9) (fx= (w/st-raw-dtype name) 9)))))
+      (cond ((and (not same) (not (and (fx>= from 0) (w/float-dtype-p from) (w/float-dtype-p dt))))
+             (w/errv "ERR_DTYPE" "dtype mismatch for load"))
+            ((> (w/stentry-numel e) room) (w/bad "tensor does not fit slot at offset"))
+            ((or same (fx= (w/stentry-numel e) 0) cuda) nil)
+            (t (w/errv "ERR_UNSUPPORTED" "dtype conversion requires a CUDA session")))))
+  ;; Payload of a tensor in dtype dt.
+  (def- payload-of ((st RtState) (fid i64) e (dt i64)) !actors
+    (let* ((off (w/stentry-off e)) (raw (sub (image-of st fid e) off (fx+ off (fx- (w/stentry-end e) (w/stentry-begin e)))))
+           (from (w/st-raw-dtype (w/stentry-dtype e))))
+      (if (fx= from dt) raw (w/convert-floats raw from dt))))
+
+  ;; SAFETENSORS_LOAD: raw keeps the file dtype, a named dtype converts.
+  (def- verb-st-load ((st RtState) args) !actors
+    (let* ((file (file-of st args "SAFETENSORS_LOAD")) (ok (and (w/ok-p file) (fx= (len args) 3)))
+           (e (if ok (entry-of st (car (cdr file)) (cdr (cdr file)) (nth 1 args)) nil)) (want (if ok (nth 2 args) ""))
+           (dt (cond ((null e) nil) ((equal want "raw") (w/st-raw-dtype (w/stentry-dtype e))) (t (w/arg-dtype want)))))
+      (cond ((not (w/ok-p file)) file)
+            ((not ok) (w/errv "ERR_PARSE" "SAFETENSORS_LOAD: invalid arguments"))
+            ((null e) (no-tensor (nth 1 args)))
+            ((null dt) (w/errv "ERR_PARSE" "bad dtype"))
+            ((fx< dt 0) (w/errv "ERR_DTYPE" (cat (w/stentry-dtype e) " tensors have no runtime dtype")))
+            (t (let ((fail (load-error e dt (w/stentry-numel e) (cuda-p st))))
+                 (if fail fail
+                   (let ((h (make-tensor! st dt (w/stentry-numel e) (w/stentry-shape e) (payload-of st (car (cdr file)) e dt) "ERR_OOM")))
+                     (if (w/ok-p h) (progn (note-load! st 1 (fx- (w/stentry-end e) (w/stentry-begin e))) (w/okv (str (cdr h)))) h))))))))
+
+  ;; SAFETENSORS_LOAD_INTO: a whole tensor at an element offset of an existing slot.
+  (def- verb-st-load-into ((st RtState) args) !actors
+    (let* ((file (file-of st args "SAFETENSORS_LOAD_INTO")) (ok (and (w/ok-p file) (fx= (len args) 4)))
+           (e (if ok (entry-of st (car (cdr file)) (cdr (cdr file)) (nth 1 args)) nil))
+           (nums (if ok (w/args-u64 (w/drop args 2)) 'bad)) (slot (if (eq nums 'bad) nil (slot-of st (car nums)))))
+      (cond ((not (w/ok-p file)) file)
+            ((not ok) (w/errv "ERR_PARSE" "SAFETENSORS_LOAD_INTO: invalid arguments"))
+            ((null e) (no-tensor (nth 1 args)))
+            ((null slot) (w/errv "ERR_STALE_HANDLE" "SAFETENSORS_LOAD_INTO: invalid destination or offset"))
+            (t (let* ((dt (tensorslot-dtype slot)) (off (nth 1 nums))
+                      (fail (load-error e dt (- (tensorslot-numel slot) off) (tensorslot-is-cuda slot))))
+                 (cond ((not (null fail)) fail)
+                       ((tensor-write! st (car nums) (fx* off (w/dtype-width dt)) (payload-of st (car (cdr file)) e dt))
+                        (progn (note-load! st 1 (fx- (w/stentry-end e) (w/stentry-begin e))) (w/okv "")))
+                       (t (copy-error st "tensor"))))))))
+
+  ;; SAFETENSORS_LOAD_SLICE_INTO: a window of a 2-D tensor into a CUDA slot of the same dtype. An empty window is an
+  ;; error, and it is found before any row is visited.
+  (def- verb-st-load-slice ((st RtState) args) !actors
+    (let* ((file (file-of st args "SAFETENSORS_LOAD_SLICE_INTO")) (nums (if (fx= (len args) 7) (w/args-u64 (w/drop args 2)) 'bad)))
+      (cond ((not (w/ok-p file)) file)
+            ((eq nums 'bad) (w/errv "ERR_PARSE" "SAFETENSORS_LOAD_SLICE_INTO: invalid arguments"))
+            (t (let* ((slot (slot-of st (car nums))) (e (if (null slot) nil (entry-of st (car (cdr file)) (cdr (cdr file)) (nth 1 args))))
+                      (win (if (null e) nil (w/quant-window e (cdr nums)))))
+                 (cond ((null slot) (w/errv "ERR_STALE_HANDLE" "SAFETENSORS_LOAD_SLICE_INTO: invalid destination"))
+                       ((null e) (no-tensor (nth 1 args)))
+                       ((or (eq win 'rank) (not (fx= (w/st-runtime-dtype (w/stentry-dtype e)) (tensorslot-dtype slot)))
+                          (not (tensorslot-is-cuda slot)))
+                        (w/errv "ERR_DTYPE" (cat "invalid slice/slot for " (nth 1 args))))
+                       ((or (eq win 'range) (fx> (nth 1 win) (fx/ (tensorslot-numel slot) (nth 3 win))))
+                        (w/bad (cat "invalid slice/slot for " (nth 1 args))))
+                       (t (let ((data (w/st-slice e (image-of st (car (cdr file)) e) (nth 0 win) (nth 1 win) (nth 2 win) (nth 3 win))))
+                            (if (tensor-write! st (car nums) 0 data) (progn (note-load! st 1 (len data)) (w/okv ""))
+                              (copy-error st "tensor"))))))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; W4T quantization of safetensors weights
+  ;;
+  ;; Both verbs compute every byte first and check every slot before the first write, so a refused request leaves
+  ;; its slots alone. The slots are CUDA tensors, as the kernels that read them are.
+  ;; -------------------------------------------------------------------------
+
+  ;; SAFETENSORS_LOAD_QUANT_W4 <fid> <packed> <scales> <codes or 0> <group> <name[@r0:nr:c0:nc]>...
+  (def- verb-st-quant-w4 ((st RtState) args) !actors
+    (let* ((file (file-of st args "SAFETENSORS_LOAD_QUANT_W4")) (hs (if (fx>= (len args) 6) (w/args-u64 (w/take (cdr args) 3)) 'bad))
+           (group (if (eq hs 'bad) nil (w/arg-i64 (nth 4 args)))) (names (w/drop args 5)))
+      (cond ((not (w/ok-p file)) file)
+            ((null group) (w/errv "ERR_PARSE" "SAFETENSORS_LOAD_QUANT_W4: invalid arguments"))
+            ((not (all-live-p st (if (equal (nth 2 hs) 0) (w/take hs 2) hs)))
+             (w/errv "ERR_STALE_HANDLE" "SAFETENSORS_LOAD_QUANT_W4: invalid handle"))
+            ((not (cuda-p st)) (w/errv "ERR_UNSUPPORTED" "SAFETENSORS_LOAD_QUANT_W4 requires a CUDA device"))
+            ((or (null (member group '(32 64 128))) (fx> (len names) 64))
+             (w/bad "invalid group or tensor count for SAFETENSORS_LOAD_QUANT_W4"))
+            (t (let ((q (quant-sources st (car (cdr file)) (cdr (cdr file)) names group t 0 0 0 nil nil)))
+                 (if (not (w/ok-p q)) q
+                   (let* ((n (nth 0 (cdr q))) (k (nth 1 (cdr q))) (codes (nth 2 (cdr q))) (scales (nth 3 (cdr q)))
+                          (packed (w/w4-pack codes n k)))
+                     (write-w4! st (cons (list (nth 0 hs) '(3) packed) (cons (list (nth 1 hs) '(0) scales)
+                                     (if (equal (nth 2 hs) 0) nil (list (list (nth 2 hs) '(3) codes)))))
+                                (len names) (nth 4 (cdr q))))))))))
+
+  ;; SAFETENSORS_LOAD_QUANT_W4_SLICE <fid> <codes> <scales> <group> <r0> <nr> <c0> <nc> <name>
+  (def- verb-st-quant-w4-slice ((st RtState) args) !actors
+    (let* ((file (file-of st args "SAFETENSORS_LOAD_QUANT_W4_SLICE")) (ok (fx= (len args) 9))
+           (hs (if ok (w/args-u64 (w/take (cdr args) 2)) 'bad))
+           (group (if ok (w/arg-i64 (nth 3 args)) nil)) (win (if ok (w/args-u64 (w/take (w/drop args 4) 4)) 'bad)))
+      (cond ((not (w/ok-p file)) file)
+            ((or (eq hs 'bad) (null group) (eq win 'bad)) (w/errv "ERR_PARSE" "SAFETENSORS_LOAD_QUANT_W4_SLICE: invalid arguments"))
+            ((not (all-live-p st hs)) (w/errv "ERR_STALE_HANDLE" "SAFETENSORS_LOAD_QUANT_W4_SLICE: invalid handle"))
+            ((not (cuda-p st)) (w/errv "ERR_UNSUPPORTED" "SAFETENSORS_LOAD_QUANT_W4_SLICE requires a CUDA device"))
+            (t (let ((e (entry-of st (car (cdr file)) (cdr (cdr file)) (nth 8 args))))
+                 (cond ((null e) (no-tensor (nth 8 args)))
+                       ((null (member group '(32 64 128))) (w/bad "group must be 32, 64 or 128"))
+                       (t (let ((q (quant-source st (car (cdr file)) e win group)))
+                            (if (not (w/ok-p q)) q
+                              (write-w4! st (list (list (nth 0 hs) '(2 3) (nth 2 (cdr q))) (list (nth 1 hs) '(0) (nth 3 (cdr q)))) 1
+                                (nth 4 (cdr q))))))))))))
+
+  ;; True when every handle is live.
+  (def- all-live-p ((st RtState) hs) !actors (or (null hs) (and (not (null (slot-of st (car hs)))) (all-live-p st (cdr hs)))))
+
+  ;; Quantizes one window as (ok rows columns codes scales source-bytes). The window is checked before any size is
+  ;; computed from it.
+  (def- quant-source ((st RtState) (fid i64) e window (group i64)) !actors
+    (let ((got (w/w4-window e window group)))
+      (if (not (w/ok-p got)) got
+        (let* ((win (cdr got)) (dt (w/st-runtime-dtype (w/stentry-dtype e)))
+               (data (w/st-slice e (image-of st fid e) (nth 0 win) (nth 1 win) (nth 2 win) (nth 3 win))) (scales (w/w4-scales data dt group)))
+          (if (null scales) (w/bad "non-finite weights found while quantizing")
+            (w/okv (list (nth 1 win) (nth 3 win) (w/w4-codes data dt group scales) scales (len data))))))))
+
+  ;; Quantizes one source per step and joins them by rows. Every source needs rows and the same column count.
+  (def- quant-sources ((st RtState) (fid i64) (head StHead) names (group i64) (first bool) (n i64) (k i64) (nbytes i64) codes scales)
+    !actors
+    (if (null names) (w/okv (list n k (bytes-concat (reverse codes)) (bytes-concat (reverse scales)) nbytes))
+      (let* ((tok (w/quant-tok (car names))) (e (entry-of st fid head (car tok)))
+             (q (if (null e) (w/errv "ERR_NOT_FOUND" (cat "tensor/slice " (car names) " invalid or not found"))
+                  (quant-source st fid e (cdr tok) group))))
+        (cond ((not (w/ok-p q)) q)
+              ((and (not first) (not (fx= (nth 1 (cdr q)) k))) (w/bad "tensors must share K and have rows"))
+              ((fx> (fx+ n (nth 0 (cdr q))) 2147483647) (w/bad "total rows N must stay below 2^31"))
+              (t (quant-sources st fid head (cdr names) group nil (fx+ n (nth 0 (cdr q))) (nth 1 (cdr q)) (fx+ nbytes (nth 4 (cdr q)))
+                                (cons (nth 2 (cdr q)) codes) (cons (nth 3 (cdr q)) scales)))))))
+
+  ;; Writes (handle dtypes bytes) targets after all of them match exactly and share no memory.
+  (def- write-w4! ((st RtState) targets (tensors i64) (nbytes i64)) !actors
+    (if (not (targets-ok-p st targets nil nil)) (w/bad "invalid quant target")
+      (let ((left (write-all! st (whole-copies targets nil) nil)))
+        (if (null left) (progn (note-load! st tensors nbytes) (w/okv "")) (update-error st left "tensor")))))
+  ;; Checks one target per step.
+  (def- targets-ok-p ((st RtState) xs seen slots) !actors
+    (if (null xs) (not (overlap-p slots))
+      (let* ((x (car xs)) (slot (slot-of st (car x))))
+        (and (not (null slot)) (tensorslot-is-cuda slot) (pairp (member (tensorslot-dtype slot) (nth 1 x)))
+             (fx= (tensorslot-nbytes slot) (len (nth 2 x))) (null (member (car x) seen))
+             (targets-ok-p st (cdr xs) (cons (car x) seen) (cons slot slots))))))
+  ;; One copy per target.
+  (def- whole-copies (xs acc)
+    (if (null xs) (reverse acc)
+      (let ((data (nth 2 (car xs)))) (whole-copies (cdr xs) (cons (cons (car (car xs)) (cons data (cons 0 (len data)))) acc)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Safetensors status and writers
+  ;; -------------------------------------------------------------------------
+
+  ;; SAFETENSORS_STAT. There is no clock and no staging buffer here, so those fields are zero.
+  (def- verb-st-stat ((st RtState)) !actors
+    (let ((io (state-of st)))
+      (w/okv (cat "open_files=" (str (len (map-keys (iostate-files io)))) " open_writers=" (str (len (map-keys (iostate-writers io))))
+                  " tensors_loaded=" (str (iostate-tensors-loaded io)) " bytes_loaded=" (str (iostate-bytes-loaded io))
+                  " load_ms=0.000 load_gbps=0.000 bytes_saved=" (str (iostate-bytes-saved io)) " pinned_bytes=0"))))
+
+  ;; Closes an open file. Tensors loaded from it stay live.
+  (def- verb-st-close ((st RtState) args) !actors
+    (let ((file (file-of st args "SAFETENSORS_CLOSE")))
+      (cond ((not (w/ok-p file)) file)
+            ((not (fx= (len args) 1)) (w/errv "ERR_PARSE" "SAFETENSORS_CLOSE: invalid arguments"))
+            (t (let* ((fid (car (cdr file))) (head (cdr (cdr file))) (io (state-of st)))
+                 (progn (drop-entries! st fid (fx- (sthead-count head) 1)) (drop-images! st fid (fx- (sthead-shards head) 1))
+                        (kv-put! st (key-of "st" fid "head") nil)
+                        (state-put! st (iostate-with-files io (del (iostate-files io) fid))) (w/okv "")))))))
+  ;; Removes one tensor and its name per step.
+  (def- drop-entries! ((st RtState) (fid i64) (i i64)) !actors
+    (if (fx< i 0) t
+      (let ((e (entry-at st fid i)))
+        (progn (kv-put! st (key-of "st" fid (cat "n/" (w/stentry-name e))) nil) (kv-put! st (key-of "st" fid (cat "t/" (str i))) nil)
+               (drop-entries! st fid (fx- i 1))))))
+  ;; Removes one image per step.
+  (def- drop-images! ((st RtState) (fid i64) (i i64)) !actors
+    (if (fx< i 0) t (progn (kv-put! st (key-of "st" fid (cat "img/" (str i))) nil) (drop-images! st fid (fx- i 1)))))
+
+  ;; SAFETENSORS_SAVE_BEGIN checks the destination on disk now, so a denied, missing or unwritable path fails before
+  ;; the client sends a tensor.
+  (def- verb-st-save-begin ((st RtState) args (mixed bool)) !actors
+    (let* ((path (if (fx= (len args) 1) (w/arg-str (car args)) nil)) (io (state-of st)))
+      (cond ((not (fx= (len args) 1)) (w/errv "ERR_PARSE" "SAFETENSORS_SAVE_BEGIN: invalid arguments"))
+            ((fx>= (len (map-keys (iostate-writers io))) 4) (w/errv "ERR_OOM" "too many open writers"))
+            ((or (null path) (equal path "")) (w/bad "SAFETENSORS_SAVE_BEGIN: bad path token"))
+            (t (let ((full (dist-io-resolve-path st path t)) (wid (fresh-st-id io mixed)))
+                 (cond ((not (w/ok-p full))
+                        (w/errv (w/rterr-code (cdr full)) (cat "SAFETENSORS_SAVE_BEGIN: " (w/rterr-msg (cdr full)))))
+                       ((null wid) (no-st-id))
+                       (t (progn (kv-put! st (key-of "w" wid "path") path)
+                                 (state-put! st (iostate-with-writers (bump-id io)
+                                                  (put (iostate-writers io) wid (cons 0 0)))) (w/okv (str wid))))))))))
+
+  ;; The writer named by the first argument as (ok id entries . header bytes), after the argument count matched.
+  (def- writer-of ((st RtState) args (want i64) (what str)) !actors
+    (let* ((wid (if (null args) nil (w/arg-tensor (car args)))) (x (if (null wid) nil (get-or (iostate-writers (state-of st)) wid nil))))
+      (cond ((not (fx= (len args) want)) (w/errv "ERR_PARSE" (cat what ": invalid arguments")))
+            ((null x) (w/bad "stale or unknown writer id"))
+            (t (w/okv (cons wid x))))))
+
+  ;; SAFETENSORS_SAVE_ADD <writer> <name[:shape]> <handle>. The shape is checked against the slot at commit.
+  (def- verb-st-save-add ((st RtState) args) !actors
+    (let ((got (writer-of st args 3 "SAFETENSORS_SAVE_ADD")))
+      (if (not (w/ok-p got)) got
+        (let* ((wid (car (cdr got))) (n (car (cdr (cdr got)))) (hmin (cdr (cdr (cdr got)))) (spec (nth 1 args)) (h (w/arg-u64 (nth 2 args)))
+               (colon (s/index-of spec ":")) (name (w/arg-str (if (fx< colon 0) spec (sub spec 0 colon))))
+               (shape (if (fx< colon 0) (w/okv 'slot) (w/arg-shape (sub spec (fx+ colon 1) (len spec)))))
+               (size (if (w/st-name-ok-p name) (fx+ hmin (fx+ (w/st-escaped-len name) 50)) 0)))
+          (cond ((null (slot-of st h)) (w/errv "ERR_STALE_HANDLE" "SAFETENSORS_SAVE_ADD: invalid handle"))
+                ((or (fx= size 0) (null shape)) (w/bad "SAFETENSORS_SAVE_ADD: bad name[:d0xd1...] spec"))
+                ((not (null (kv-get st (key-of "w" wid (cat "n/" name))))) (w/bad "SAFETENSORS_SAVE_ADD: duplicate tensor name"))
+                ((fx>= n 65536) (w/errv "ERR_OOM" "writer holds too many tensors"))
+                ((fx> size 104857600) (w/bad "SAFETENSORS_SAVE_ADD: header would exceed the 100 MiB loader limit"))
+                (t (let ((io (state-of st)))
+                     (progn (kv-put! st (key-of "w" wid (cat "n/" name)) t)
+                            (kv-put! st (key-of "w" wid (cat "e/" (str n))) (list name (cdr shape) h))
+                            (state-put! st (iostate-with-writers io (put (iostate-writers io) wid (cons (fx+ n 1) size))))
+                            (w/okv "")))))))))
+
+  ;; SAFETENSORS_SAVE_COMMIT writes the file atomically. The writer is gone afterwards either way.
+  (def- verb-st-save-commit ((st RtState) args) !actors
+    (let ((got (writer-of st args 1 "SAFETENSORS_SAVE_COMMIT")))
+      (if (not (w/ok-p got)) got
+        (let* ((wid (car (cdr got))) (image (save-image st wid 0 (car (cdr (cdr got))) nil nil)) (path (kv-get st (key-of "w" wid "path")))
+               (_ (drop-writer! st wid (car (cdr (cdr got))))) (place (if (w/ok-p image) (resolve st path t) image)))
+          (cond ((not (w/ok-p image)) image)
+                ((not (w/ok-p place)) (w/errv (w/rterr-code (cdr place)) (cat "SAFETENSORS_SAVE_COMMIT: " (w/rterr-msg (cdr place)))))
+                ((w/ok-p (op-call st 'rt-file-write-atomic! (list (place-full (cdr place)) (cdr image))))
+                 (let ((io (state-of st)))
+                   (progn (note-saved! st (cdr place))
+                     (state-put! st (iostate-with-bytes-saved io (fx+ (iostate-bytes-saved io) (len (cdr image)))))
+                     (w/okv (str (len (cdr image)))))))
+                (t (w/errv "ERR_IO" "SAFETENSORS_SAVE_COMMIT: write failed")))))))
+
+  ;; Collects one tensor per step, then frames the file. Without a shape a tensor is one-dimensional.
+  (def- save-image ((st RtState) (wid i64) (i i64) (n i64) heads datas) !actors
+    (if (fx>= i n)
+      (let ((header (w/st-header (reverse heads)))) (if (w/ok-p header) (w/okv (bytes-concat (cons (cdr header) (reverse datas)))) header))
+      (let* ((x (kv-get st (key-of "w" wid (cat "e/" (str i))))) (slot (slot-of st (nth 2 x))))
+        (if (null slot) (w/errv "ERR_STALE_HANDLE" (cat "tensor " (str i) " of the writer references a freed slot"))
+          (let* ((shape (if (eq (nth 1 x) 'slot) (list (tensorslot-numel slot)) (nth 1 x))) (numel (w/shape-numel shape)))
+            (if (or (null numel) (not (= numel (tensorslot-numel slot))))
+              (w/bad (cat "shape of tensor " (str i) (if (null numel) " is out of range" " does not match its slot")))
+              (let ((data (tensor-bytes st slot)))
+                (if (null data) (copy-error st "tensor")
+                  (save-image st wid (fx+ i 1) n (cons (cons (nth 0 x) (cons (tensorslot-dtype slot) (cons shape (len data)))) heads)
+                    (cons data datas))))))))))
+
+  ;; Removes a writer and its entries.
+  (def- drop-writer! ((st RtState) (wid i64) (n i64)) !actors
+    (let ((io (state-of st)))
+      (progn (drop-saves! st wid (fx- n 1)) (kv-put! st (key-of "w" wid "path") nil)
+        (state-put! st (iostate-with-writers io (del (iostate-writers io) wid))))))
+  ;; Removes one entry and its name per step.
+  (def- drop-saves! ((st RtState) (wid i64) (i i64)) !actors
+    (if (fx< i 0) t
+      (let ((x (kv-get st (key-of "w" wid (cat "e/" (str i))))))
+        (progn (kv-put! st (key-of "w" wid (cat "n/" (nth 0 x))) nil) (kv-put! st (key-of "w" wid (cat "e/" (str i))) nil)
+          (drop-saves! st wid (fx- i 1))))))
+
+  ;; SAFETENSORS_SAVE_ABORT drops a writer without touching the file system.
+  (def- verb-st-save-abort ((st RtState) args) !actors
+    (let ((got (writer-of st args 1 "SAFETENSORS_SAVE_ABORT")))
+      (if (not (w/ok-p got)) got (progn (drop-writer! st (car (cdr got)) (car (cdr (cdr got)))) (w/okv "")))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Block-quantized weights and greedy decode
+  ;;
+  ;; Packed weights use the panel layout of the C kernels, and QGATHER and QGEMM read it back with the same f32
+  ;; arithmetic, so tensors packed by either runtime are interchangeable. These ops report the short codes of
+  ;; rt_qdecode.h (BAD_ARGS, BAD_SHAPE and so on), which the clients match on.
+  ;; -------------------------------------------------------------------------
+
+  ;; Refuses CUDA sessions, which have their own kernels.
+  (def- cpu-only ((what str)) (w/errv "UNSUPPORTED_BACKEND" (cat what " is CPU-only")))
+  ;; Bytes of a source tensor of one dtype, or an error.
+  (def- source-bytes ((st RtState) h (dt i64) (what str)) !actors
+    (let ((slot (slot-of st h)))
+      (cond ((null slot) (w/errv "BAD_HANDLE" (cat "invalid " what " handle")))
+            ((not (fx= (tensorslot-dtype slot) dt)) (w/errv "BAD_DTYPE" (cat what " has the wrong dtype")))
+            (t (let ((data (tensor-bytes st slot))) (if (null data) (copy-error st "tensor") (w/okv data)))))))
+
+  ;; QD_QUANTIZE: f32 weights to raw GGML blocks with the llama.cpp reference rounding.
+  (def dist-io-qd-quantize ((st RtState) (fmt str) src n k) !actors
+    (let* ((cuda (cuda-p st)) (data (if cuda nil (source-bytes st src 0 "QD_QUANTIZE source"))) (f (w/qd-fmt fmt)))
+      (cond ((not (null cuda)) (cpu-only "QD_QUANTIZE"))
+            ((not (w/ok-p data)) data)
+            (t (let ((plan (w/qd-plan f n k 0 "QD_QUANTIZE")))
+                 (cond ((not (w/ok-p plan)) plan)
+                       ((not (fx= (len (cdr data)) (fx* 4 (fx* n k)))) (w/errv "BAD_SHAPE" "QD_QUANTIZE source numel != n*k"))
+                       (t (let ((raw (w/qd-quantize (cdr data) f)))
+                            (if (null raw) (w/errv "NON_FINITE" "NaN or Inf in QD_QUANTIZE source")
+                              (make-tensor! st 9 (len raw) (list (len raw)) raw "OOM"))))))))))
+
+  ;; QD_PACK: raw GGML blocks to packed weights, or to packed fp16 scales. heads undoes the rotary permutation.
+  (def dist-io-qd-pack ((st RtState) (weights bool) (fmt str) src n k heads) !actors
+    (let* ((cuda (cuda-p st)) (data (if cuda nil (source-bytes st src 9 "QD_PACK source"))) (f (w/qd-fmt fmt)))
+      (cond ((not (null cuda)) (cpu-only "QD_PACK"))
+            ((not (w/ok-p data)) data)
+            (t (let ((plan (w/qd-plan f n k heads "QD_PACK")))
+                 (cond ((not (w/ok-p plan)) plan)
+                       ((not (fx= (len (cdr data)) (w/qdplan-raw-n (cdr plan))))
+                        (w/errv "BAD_SHAPE" "QD_PACK source size != n * k/32 blocks"))
+                       (t (let* ((nb (w/qdplan-nb (cdr plan))) (scales (if weights "" (w/qd-pack-scales (cdr data) f n nb heads))))
+                            (cond ((null scales) (w/errv "NON_FINITE" "Inf or NaN fp16 scale in QD_PACK source"))
+                                  (weights (make-tensor! st 9 (w/qdplan-w-n (cdr plan)) (list (w/qdplan-w-n (cdr plan)))
+                                             (w/qd-pack-weights (cdr data) f n nb heads) "OOM"))
+                                  (t (make-tensor! st 7 (w/qdplan-sc-n (cdr plan)) (list (w/qdplan-sc-n (cdr plan))) scales "OOM")))))))))))
+
+  ;; Reads a byte range of a guarded file. The path is the raw token, as in the C op.
+  (def- file-range ((st RtState) (path str) (off i64) (n i64) (what str)) !actors
+    (let ((got (readable st path)))
+      (cond ((not (w/ok-p got)) (w/errv (if (equal (w/rterr-code (cdr got)) "ERR_IO") "IO_ERROR" "BAD_ARGS") (w/rterr-msg (cdr got))))
+            ((or (fx< off 0) (fx> n (fileref-size (cdr got))) (fx> off (fx- (fileref-size (cdr got)) n)))
+             (w/errv "BAD_ARGS" (cat what " range/path rejected")))
+            (t (let ((data (read-piece st (cdr got) off n))) (if (w/ok-p data) data (w/errv "IO_ERROR" (cat what " short read"))))))))
+
+  ;; True for a path of printable bytes.
+  (def- printable-p ((x str) (i i64)) -> bool
+    (if (fx>= i (len x)) (fx> i 0) (and (fx>= (byte x i) 32) (not (fx= (byte x i) 127)) (printable-p x (fx+ i 1)))))
+
+  ;; FILE_READ: a file range as a tensor.
+  (def dist-io-qd-file-read ((st RtState) (path str) off (dtype str) numel) !actors
+    (let* ((dt (w/arg-dtype dtype)) (cuda (cuda-p st)))
+      (cond ((not (null cuda)) (cpu-only "FILE_READ"))
+            ((or (null dt) (not (printable-p path 0)) (< numel 1) (< off 0) (not (fixnump off)))
+             (w/errv "BAD_ARGS" "FILE_READ needs a valid path, offset >= 0, dtype and numel >= 1"))
+            ((> numel (fx/ 68719476736 (w/dtype-width dt))) (w/errv "OVERFLOW" "FILE_READ size overflow or exceeds the slot limit"))
+            (t (let ((data (file-range st path off (fx* numel (w/dtype-width dt)) "FILE_READ")))
+                 (if (w/ok-p data) (make-tensor! st dt numel (list numel) (cdr data) "OOM") data))))))
+
+  ;; CPU_QD_PACK_FILE: pack weights straight from a file range and put the scales into an existing slot. The slot is
+  ;; checked and the weight tensor is complete before the scales move, so a failure leaves the slot as it was.
+  (def dist-io-qd-pack-file ((st RtState) (fmt str) (path str) off n k heads scales) !actors
+    (let* ((cuda (cuda-p st)) (slot (if cuda nil (slot-of st scales))) (f (w/qd-fmt fmt)))
+      (cond
+        ((not (null cuda)) (cpu-only "CPU_QD_PACK_FILE"))
+        ((null slot) (w/errv "ERR_STALE_HANDLE" "stale handle"))
+        ((or (< off 0) (not (fixnump off)) (not (printable-p path 0)))
+         (w/errv "BAD_ARGS" "CPU_QD_PACK_FILE needs valid path and offset >= 0"))
+        ((not (fx= (tensorslot-dtype slot) 7)) (w/errv "BAD_DTYPE" "CPU_QD_PACK_FILE scale slot must be writable f16"))
+        (t (let ((plan (w/qd-plan f n k heads "CPU_QD_PACK_FILE")))
+             (cond ((not (w/ok-p plan)) plan)
+                   ((not (fx= (tensorslot-numel slot) (w/qdplan-sc-n (cdr plan))))
+                    (w/errv "BAD_SHAPE" "CPU_QD_PACK_FILE scale slot numel mismatch"))
+                   (t (let ((raw (file-range st path off (w/qdplan-raw-n (cdr plan)) "CPU_QD_PACK_FILE")))
+                        (if (w/ok-p raw) (pack-into! st (cdr raw) f n heads (cdr plan) scales) raw)))))))))
+  ;; Packs raw blocks, then commits the scales last.
+  (def- pack-into! ((st RtState) (raw str) (f i64) (n i64) (heads i64) plan (scales i64)) !actors
+    (let ((sc (w/qd-pack-scales raw f n (w/qdplan-nb plan) heads)) (wn (w/qdplan-w-n plan)))
+      (if (null sc) (w/errv "NON_FINITE" "Inf or NaN fp16 scale in CPU_QD_PACK_FILE source")
+        (let ((h (make-tensor! st 9 wn (list wn) (w/qd-pack-weights raw f n (w/qdplan-nb plan) heads) "OOM")))
+          (cond ((not (w/ok-p h)) h)
+                ((tensor-write! st scales 0 sc) h)
+                (t (progn (free-all! st (list (cdr h))) (copy-error st "scale"))))))))
+
+  ;; Checked packed weights and scales of an n by k matrix as (ok weights scales . blocks per row).
+  (def- packed-of ((st RtState) (f i64) qw sc n k) !actors
+    (let ((plan (w/qd-plan f n k 0 "ggml packed")) (a (source-bytes st qw 9 "packed weight")) (b (source-bytes st sc 7 "packed scale")))
+      (cond ((not (w/ok-p a)) a) ((not (w/ok-p b)) b) ((not (w/ok-p plan)) plan)
+            ((not (and (fx= (len (cdr a)) (w/qdplan-w-n (cdr plan))) (fx= (len (cdr b)) (fx* 2 (w/qdplan-sc-n (cdr plan))))))
+             (w/errv "BAD_SHAPE" "ggml packed weight/scale size mismatch"))
+            (t (w/okv (cons (cdr a) (cons (cdr b) (w/qdplan-nb (cdr plan)))))))))
+
+  ;; QGATHER: dequantized embedding rows for i32 or i64 ids.
+  (def dist-io-qd-gather ((st RtState) (fmt str) qw sc idx rows cols) !actors
+    (let* ((f (w/qd-fmt fmt)) (slot (slot-of st idx)) (cuda (cuda-p st)))
+      (cond
+        ((not (null cuda)) (cpu-only "QGATHER"))
+        ((fx= f 0) (w/errv "BAD_ARGS" "QGATHER format must be ggml_q8_0 or ggml_q4_0"))
+        ((or (null slot) (not (or (fx= (tensorslot-dtype slot) 2) (fx= (tensorslot-dtype slot) 4))))
+         (w/errv "BAD_DTYPE" "QGATHER ids must be i32 or i64"))
+        (t (let ((packed (packed-of st f qw sc rows cols)) (ids (tensor-bytes st slot)) (wide (fx= (tensorslot-dtype slot) 4))
+                 (n (tensorslot-numel slot)))
+             (cond ((not (w/ok-p packed)) packed)
+                   ((null ids) (copy-error st "tensor"))
+                   ((not (ids-ok-p ids wide 0 n rows)) (w/errv "OOB" "QGATHER index out of bounds"))
+                   (t (let ((p (cdr packed)))
+                        (make-tensor! st 0 (fx* n cols) (list n cols)
+                          (gather-loop ids wide (car p) (car (cdr p)) f (cdr (cdr p)) 0 n (strbuf-new 256)) "OOM")))))))))
+  ;; Id at an index.
+  (def- id-at ((ids str) (wide bool) (i i64)) -> int (if wide (bytes-i64-at ids (fx* i 8)) (w/i32-at ids i)))
+  ;; True when every id names a row.
+  (def- ids-ok-p ((ids str) (wide bool) (i i64) (n i64) (rows i64)) -> bool
+    (or (fx>= i n) (let ((x (id-at ids wide i))) (and (>= x 0) (< x rows) (ids-ok-p ids wide (fx+ i 1) n rows)))))
+  ;; Appends one row per step.
+  (def- gather-loop ((ids str) (wide bool) (qw str) (sc str) (f i64) (nb i64) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let ((x (id-at ids wide i))) (gather-loop ids wide qw sc f nb (fx+ i 1) n (w/qd-row sb qw sc f nb (if (fixnump x) x 0))))))
+
+  ;; QGEMM: f32 activations against packed weights.
+  (def dist-io-qd-qgemm ((st RtState) (fmt str) a qw sc m n k) !actors
+    (let* ((f (w/qd-fmt fmt)) (cuda (cuda-p st)) (data (if cuda nil (source-bytes st a 0 "QGEMM input"))))
+      (cond
+        ((not (null cuda)) (cpu-only "QGEMM"))
+        ((not (w/ok-p data)) data)
+        ((< m 1) (w/errv "BAD_ARGS" "QGEMM invalid args/shape/overflow"))
+        (t (let ((packed (packed-of st f qw sc n k)))
+             (cond ((not (w/ok-p packed)) packed)
+                   ((or (> (* m n) 17179869184) (> (* m k) 17179869184)) (w/errv "OVERFLOW" "QGEMM invalid args/shape/overflow"))
+                   ((not (fx= (len (cdr data)) (fx* 4 (fx* m k)))) (w/errv "BAD_SHAPE" "QGEMM a numel != m*k"))
+                   (t (let ((acts (w/qd-acts (cdr data))) (p (cdr packed)))
+                        (if (null acts) (w/errv "NON_FINITE" "NaN, Inf or fp16-overflowing block in QGEMM activation")
+                          (make-tensor! st 0 (fx* m n) (list m n) (w/qd-gemm acts (car p) (car (cdr p)) f m n (cdr (cdr p))) "OOM"))))))))))
+
+  ;; CPU_QD_PACK_FILE on the wire: format, path, offset, n, k, heads and the scale slot.
+  (def- verb-qd-pack-file ((st RtState) args) !actors
+    (let* ((ok (fx= (len args) 7)) (nums (if ok (list (w/arg-i64 (nth 2 args)) (w/arg-i64 (nth 3 args)) (w/arg-i64 (nth 4 args))
+                                                  (w/arg-i64 (nth 5 args))) nil))
+           (tok (if ok (nth 6 args) "")) (h (w/arg-u64 (if (s/starts-with tok "h:") (sub tok 2 (len tok)) tok))))
+      (cond ((not ok) (w/errv "ERR_PARSE" "CPU_QD_PACK_FILE expects 7 args"))
+            ((pairp (member nil nums)) (w/errv "ERR_PARSE" "bad integer argument"))
+            ((or (< (nth 0 nums) 0) (< (nth 1 nums) 1) (< (nth 2 nums) 1) (< (nth 3 nums) 0)) (w/bad "integer argument out of range"))
+            ((null h) (w/errv "ERR_PARSE" "invalid handle integer"))
+            (t (let ((out (dist-io-qd-pack-file st (nth 0 args) (nth 1 args) (nth 0 nums) (nth 1 nums) (nth 2 nums) (nth 3 nums) h)))
+                 (if (w/ok-p out) (w/okv (str (cdr out))) out))))))
+
+  ;; PLAN_DECODE_GREEDY <plan> <n> <block_size> <meta> <n_kv> <kv...> <n_stop> <ids...>. The reply is a status, a
+  ;; count and the tokens. Status 0 finished, 1 hit a stop id, 2 saw a non-finite probe, 3 ran out of context.
+  (def- verb-decode-greedy ((st RtState) args) !actors
+    (let* ((n (len args)) (steps (if (fx>= n 6) (w/arg-i64 (nth 1 args)) nil)) (bs (if (fx>= n 6) (w/arg-i64 (nth 2 args)) nil))
+           (meta (if (fx>= n 6) (w/arg-u64 (nth 3 args)) nil)) (nkv (if (fx>= n 6) (w/arg-u64 (nth 4 args)) nil))
+           (fits (and nkv (<= nkv (fx- n 6)) (<= nkv 4095))) (kv (if fits (w/args-u64 (w/take (w/drop args 5) nkv)) 'bad))
+           (nstop (if fits (w/arg-u64 (nth (fx+ 5 nkv) args)) nil)) (plan (w/arg-i64 (if (fx= n 0) "" (car args)))) (stops (if fits (signed-all (w/drop args (fx+ 6 nkv)) nil) 'bad)))
+      (cond
+        ((or (null steps) (< steps 1) (> steps 1000000) (null bs) (< bs 1) (> bs 2147483647) (null meta) (eq kv 'bad) (null nstop)
+           (> nstop 64)
+             (not (= n (+ 6 (+ nkv nstop)))) (eq stops 'bad))
+         (w/errv "ERR_PARSE" "PLAN_DECODE_GREEDY <plan> <n> <block_size> <meta> <n_kv> <kv...> <n_stop> <ids...>"))
+        ((cuda-p st) (w/errv "ERR_UNSUPPORTED" "PLAN_DECODE_GREEDY needs the CPU dispatcher"))
+        ((or (null plan) (< plan 1)) (w/bad "PLAN_DECODE_GREEDY needs a live plan returning [probe, logits]"))
+        (t (decode-loop! st plan bs meta kv stops 0 steps nil)))))
+  ;; Every token as an i64, or 'bad.
+  (def- signed-all (toks acc) -> any
+    (if (null toks) (reverse acc) (let ((v (w/arg-i64 (car toks)))) (if (null v) 'bad (signed-all (cdr toks) (cons v acc))))))
+
+  ;; Runs the plan once per step. The metadata is read again each time, so a freed handle fails cleanly. The last
+  ;; requested token ends the loop before the position moves, so a request may end exactly at the context limit.
+  (def- decode-loop! ((st RtState) plan (bs i64) meta kv stops (i i64) (steps i64) acc) !actors
+    (let* ((slot (slot-of st meta)) (live (and (not (null slot)) (fx= (tensorslot-dtype slot) 2) (fx>= (tensorslot-numel slot) 5)
+                                            (not (tensorslot-is-cuda slot))))
+           (ran (if live (run-plan st plan (cons meta kv)) (w/errv "ERR_STALE_HANDLE"
+                                                             "PLAN_DECODE_GREEDY metadata must be live i32 [>= 5]"))))
+      (cond
+        ((not (w/ok-p ran)) ran)
+        ((not (fx= (len (cdr ran)) 2))
+         (progn (free-all! st (cdr ran)) (w/errv "ERR_INTERNAL" "PLAN_DECODE_GREEDY: plan must return [probe, logits]")))
+        (t (let* ((probe (slot-of st (car (cdr ran))))
+                  (data (if (and (not (null probe)) (fx= (tensorslot-dtype probe) 0) (fx= (tensorslot-numel probe) 2))
+                          (tensor-bytes st probe) nil))
+                  (_ (free-all! st (cdr ran))) (tok (if (null data) -1 (probe-token data))) (toks (cons tok acc)))
+             (cond ((fx< tok 0) (w/okv (greedy-reply 2 acc)))
+                   ((pairp (member tok stops)) (w/okv (greedy-reply 1 toks)))
+                   ((fx= (fx+ i 1) steps) (w/okv (greedy-reply 0 toks)))
+                   (t (let ((moved (advance-meta! st slot bs tok)))
+                        (cond ((eq moved 'full) (w/okv (greedy-reply 3 toks)))
+                              ((not (w/ok-p moved)) moved)
+                              (t (decode-loop! st plan bs meta kv stops (fx+ i 1) steps toks)))))))))))
+
+  ;; Token of a probe [-id, witness], or -1 when either value is not finite or the id is out of range.
+  (def- probe-token ((data str)) -> i64
+    (let ((a (f32-bits->f64 (bytes-u32-at data 0))) (b (f32-bits->f64 (bytes-u32-at data 4))))
+      (if (and (w/finite-p a) (w/finite-p b) (not (f64> a 0.0)) (not (f64< a -16777216.0))) (int (f64- 0.0 a)) -1)))
+
+  ;; Moves [token, position, page, offset, block table...] to the next position, or reports a full context.
+  (def- advance-meta! ((st RtState) (slot TensorSlot) (bs i64) (tok i64)) !actors
+    (let* ((data (tensor-bytes st slot)) (pos (if (null data) 0 (fx+ (w/i32-at data 1) 1))) (page (fx/ pos bs)))
+      (cond ((null data) (copy-error st "tensor"))
+            ((or (fx< pos 1) (fx> pos 2147483647) (fx>= page (fx- (tensorslot-numel slot) 4))) 'full)
+            ((tensor-write! st (tensorslot-handle slot) 0 (w/i32-payload (list tok pos (w/i32-at data (fx+ 4 page)) (fxmod pos bs))))
+             (w/okv t))
+            (t (copy-error st "tensor")))))
+
+  ;; "<status> <count> <tokens...>" from tokens in reverse order.
+  (def- greedy-reply ((status i64) toks) -> str (w/ints-str (cons status (cons (len toks) (reverse toks)))))
+
+  ;; -------------------------------------------------------------------------
+  ;; In-process FFI surface
+  ;;
+  ;; The C ABI becomes functions that return (code . value) with the C return codes, and record the last error text.
+  ;; Session creation and tokens belong to core.
+  ;;
+  ;; Every call that touches tensors, plans or pinned memory refuses a poisoned session, and reports the poison when
+  ;; the session breaks during the call. During a CUDA Graph capture all of them but ffi-plan-run fail with
+  ;; ERR_CAPTURE after their arguments passed. A plan run is what a capture records, and core refuses the steps it
+  ;; cannot record. ffi-abi-version, ffi-last-error, ffi-stats and ffi-scratch-cas touch no device and always answer.
+  ;; -------------------------------------------------------------------------
+
+  ;; ABI version, unchanged.
+  (def ffi-abi-version () -> i64 1)
+
+  ;; The last error message of this session, or "".
+  (def ffi-last-error ((st RtState)) !actors
+    (let ((v (kv-get st "dist-io-last-error"))) (if (stringp v) v "")))
+
+  ;; Return code of an error.
+  (def ffi-code-of ((e w/RtErr)) -> i64
+    (let ((c (w/rterr-code e)))
+      (cond ((equal c "ERR_INVALID_ARG") -1) ((equal c "ERR_TOO_LARGE") -4) ((equal c "ERR_OOM") -6) ((equal c "ERR_STALE_HANDLE") -7)
+            ((equal c "ERR_DTYPE") -8) ((or (equal c "ERR_UNSUPPORTED") (equal c "ERR_CAPTURE")) -9)
+            ((equal c "ERR_SESSION_POISONED") -10) ((equal c "ERR_CUDA") -11) (t -5))))
+
+  ;; The poison error, or nil on a healthy session.
+  (def- poison-error ((st RtState)) !actors
+    (if (op-call st 'poisoned (list)) (w/errv "ERR_SESSION_POISONED" "session is poisoned") nil))
+  ;; True while a CUDA session captures a graph.
+  (def- capturing-p ((st RtState)) !actors (and (cuda-p st) (op-call st 'rt-capturing (list))))
+  ;; The error of a call that a graph capture cannot take, or nil outside a capture.
+  (def- capture-error ((st RtState) (what str)) !actors
+    (if (capturing-p st) (w/errv "ERR_CAPTURE" (cat what " is not allowed during CUDA Graph capture")) nil))
+
+  ;; Turns a result into (code . value). A session that is poisoned by now never reports success.
+  (def- ffi-result ((st RtState) got) !actors (let ((sick (poison-error st))) (ffi-reply st (if sick sick got))))
+  ;; Turns a result into (code . value) and records the text of an error.
+  (def- ffi-reply ((st RtState) got) !actors
+    (if (w/ok-p got) (cons 0 (cdr got))
+      (let ((e (cdr got)))
+        (progn (kv-put! st "dist-io-last-error" (cat (w/rterr-code e) " " (w/rterr-msg e))) (cons (ffi-code-of e) nil)))))
+  ;; The error of a handle that is not live.
+  (def- stale-handle () (w/errv "ERR_STALE_HANDLE" "stale handle"))
+
+  ;; Uploads contiguous bytes as a fresh tensor. Without a shape the tensor is one-dimensional. A shape with a
+  ;; negative dimension has no element count, so it never matches.
+  (def ffi-upload ((st RtState) (dt i64) (numel i64) shape (data str)) !actors
+    (let ((sick (poison-error st)) (busy (capture-error st "upload")) (width (w/dtype-width dt)) (dims (if (null shape) (list numel) shape)))
+      (ffi-result st
+        (cond (sick sick)
+              ((fx= width 0) (w/errv "ERR_DTYPE" (cat "unknown dtype code " (str dt))))
+              ((or (fx< numel 0) (fx> numel (fx/ 1152921504606846975 width)) (not (fx= (len data) (fx* numel width)))
+                 (not (equal (w/shape-numel dims) numel)))
+               (w/bad "upload size or shape mismatch"))
+              (busy busy)
+              (t (make-tensor! st dt numel dims data "ERR_OOM"))))))
+
+  ;; Uploads f64 values as f32, rounded to nearest even.
+  (def ffi-upload-f32 ((st RtState) (values (list f64)) shape) !actors (ffi-upload st 0 (len values) shape (w/f32-payload values)))
+
+  ;; Overwrites part of a tensor, checking the extent first.
+  (def ffi-write ((st RtState) h (off i64) (data str)) !actors
+    (let ((sick (poison-error st)) (busy (capture-error st "write")) (slot (slot-of st h)))
+      (ffi-result st
+        (cond (sick sick)
+              ((null slot) (stale-handle))
+              ((or (fx< off 0) (fx> (len data) (tensorslot-nbytes slot)) (fx> off (fx- (tensorslot-nbytes slot) (len data))))
+               (w/bad (cat "write of " (str (len data)) " bytes into a " (str (tensorslot-nbytes slot)) "-byte tensor")))
+              (busy busy)
+              ((tensor-write! st h off data) (w/okv t))
+              (t (copy-error st "tensor"))))))
+
+  ;; Downloads a whole tensor as (slot . bytes).
+  (def ffi-download ((st RtState) h) !actors
+    (let ((sick (poison-error st)) (busy (capture-error st "download")) (slot (slot-of st h)))
+      (ffi-result st
+        (cond (sick sick) ((null slot) (stale-handle)) (busy busy)
+              (t (let ((data (tensor-bytes st slot))) (if (null data) (copy-error st "tensor") (w/okv (cons slot data)))))))))
+
+  ;; Downloads an f32 tensor as f64 values.
+  (def ffi-download-f32 ((st RtState) h) !actors
+    (let ((got (ffi-download st h)))
+      (cond ((not (fx= (car got) 0)) got)
+            ((not (fx= (tensorslot-dtype (car (cdr got))) 0)) (ffi-result st (w/errv "ERR_DTYPE" "tensor is not f32")))
+            (t (cons 0 (w/f32-values (cdr (cdr got))))))))
+
+  ;; A view of a live tensor: its slot, valid until the handle is freed.
+  (def ffi-tensor-view ((st RtState) h) !actors
+    (let ((sick (poison-error st)) (busy (capture-error st "tensor_view")) (slot (slot-of st h)))
+      (ffi-result st (cond (sick sick) ((null slot) (stale-handle)) (busy busy) (t (w/okv slot))))))
+
+  ;; Compare-and-swap on a scratch word, so callers can gate reusable buffers. It is one atomic core op and safe from
+  ;; any thread: of several calls with one expected value at most one succeeds before the word changes again.
+  (def ffi-scratch-cas ((st RtState) (expected i64) (wanted i64)) !actors
+    (if (op-call st 'rt-scratch-cas! (list expected wanted)) t nil))
+
+  ;; Frees a tensor. A capture may have recorded its address, so it refuses, which is stricter than C.
+  (def ffi-free ((st RtState) h) !actors
+    (let ((sick (poison-error st)) (busy (capture-error st "free")) (slot (slot-of st h)))
+      (ffi-result st (cond (sick sick) ((null slot) (stale-handle)) (busy busy) (t (progn (free-all! st (list h)) (w/okv t)))))))
+
+  ;; Session I/O counters as a map.
+  (def ffi-stats ((st RtState)) !actors
+    (let ((io (state-of st)))
+      (cons 0 (put (put (put (put (map) "uploads" (iostate-uploads io)) "downloads" (iostate-downloads io))
+                        "tensors_loaded" (iostate-tensors-loaded io)) "bytes_loaded" (iostate-bytes-loaded io)))))
+
+  ;; Runs a plan in process. A run that poisons the session fails.
+  (def ffi-plan-run ((st RtState) plan inputs) !actors
+    (let ((sick (poison-error st))) (ffi-result st (if sick sick (run-plan st plan inputs)))))
+
+  ;; Multi-tensor upload over the same frame checks as the wire.
+  (def ffi-upload-multi ((st RtState) (frame str) (into bool)) !actors
+    (let* ((sick (poison-error st)) (busy (capture-error st "upload_multi"))
+           (descs (if sick sick (check-descs st (w/mlb1-scan frame (len frame) into) into))))
+      (ffi-result st (cond ((not (w/ok-p descs)) descs) (busy busy) (t (apply-descs! st frame (cdr descs) into))))))
+  ;; Multi-tensor download as one frame.
+  (def ffi-download-multi ((st RtState) hs) !actors
+    (let* ((sick (poison-error st)) (busy (capture-error st "download_multi")) (slots (if sick sick (describe st hs))))
+      (ffi-result st (cond ((not (w/ok-p slots)) slots) (busy busy) (t (frame-of st (cdr (cdr slots)) nil))))))
+
+  ;; Overwrites a whole tensor without waiting for the device. The data must match the tensor exactly. On CUDA the
+  ;; bytes go through pinned memory first and the value is that buffer, which the caller frees with ffi-pinned-free
+  ;; at any time, because the free waits for the copy. On CPU the copy is done on return and the value is 0.
+  (def ffi-upload-async ((st RtState) h (data str)) !actors
+    (let ((sick (poison-error st)) (busy (capture-error st "upload_async")) (slot (slot-of st h)))
+      (ffi-result st
+        (cond (sick sick)
+              ((null slot) (stale-handle))
+              ((not (fx= (len data) (tensorslot-nbytes slot)))
+               (w/bad (cat "write of " (str (len data)) " bytes into a " (str (tensorslot-nbytes slot)) "-byte tensor")))
+              (busy busy)
+              ((fx= (len data) 0) (w/okv 0))
+              ((not (tensorslot-is-cuda slot)) (if (tensor-write! st h 0 data) (w/okv 0) (copy-error st "tensor")))
+              (t (upload-pinned! st slot data))))))
+  ;; Stages bytes in pinned memory and enqueues the copy on the session stream.
+  (def- upload-pinned! ((st RtState) (slot TensorSlot) (data str)) !actors
+    (let ((host (op-call st 'rt-host-alloc! (list (len data) t))))
+      (cond ((or (not (fixnump host)) (fx<= host 0)) (w/errv "ERR_OOM" "pinned allocation failed"))
+            ((and (op-call st 'rt-host-write! (list host 0 data))
+                  (equal (op-call st 'cu-memcpy-h2d-async (list (tensorslot-dev-ptr slot) host (len data) (op-call st 'rt-stream (list))))
+                    0))
+             (w/okv host))
+            (t (let ((late (free-pinned! st host))) (if (w/ok-p late) (w/errv "ERR_CUDA" "cuMemcpyHtoDAsync_v2 failed") late))))))
+  ;; Waits for every queued copy, then frees pinned memory, so no copy reads it afterwards. If the wait fails a copy
+  ;; may still run: the memory stays, and the session is poisoned, as in C.
+  (def- free-pinned! ((st RtState) p) !actors
+    (cond ((not (op-call st 'rt-async-drain! (list)))
+           (let ((msg "draining async copies before pinned_free failed"))
+             (progn (op-call st 'rt-poison! (list msg)) (w/errv "ERR_SESSION_POISONED" msg))))
+          ((op-call st 'rt-host-free! (list p)) (w/okv t))
+          (t (w/bad "unknown or already-freed pinned pointer"))))
+
+  ;; Downloads tensors into the arena and returns "<size> <token>", as the wire verb does.
+  (def ffi-download-async ((st RtState) hs) !actors
+    (let* ((sick (poison-error st)) (busy (capture-error st "download_async")) (slots (if sick sick (describe st hs))))
+      (ffi-result st (cond ((not (w/ok-p slots)) slots) (busy busy) (t (verb-download-async st (w/strs-of hs)))))))
+
+  ;; Pinned host memory through core.
+  (def ffi-pinned-alloc ((st RtState) nbytes) !actors
+    (let ((sick (poison-error st)) (busy (capture-error st "pinned_alloc")))
+      (ffi-result st
+        (cond ((or (not (fixnump nbytes)) (fx< nbytes 1) (fx> nbytes 1099511627776)) (w/bad "bad pinned_alloc size"))
+              (sick sick)
+              (busy busy)
+              (t (let ((p (op-call st 'rt-host-alloc! (list nbytes t))))
+                   (if (and (fixnump p) (fx> p 0)) (w/okv p) (w/errv "ERR_OOM" "pinned host buffer allocation failed"))))))))
+  ;; Frees pinned memory once no queued copy can read it. Zero is a no-op, and an unknown pointer is an error. A
+  ;; poisoned CPU session can still give its memory back, since no device uses it.
+  (def ffi-pinned-free ((st RtState) p) !actors
+    (let ((sick (if (cuda-p st) (poison-error st) nil)) (busy (capture-error st "pinned_free")))
+      (ffi-reply st (cond ((equal p 0) (w/okv t)) (sick sick) (busy busy) (t (free-pinned! st p))))))
+
+  ;; -------------------------------------------------------------------------
+  ;; Dispatch
+  ;; -------------------------------------------------------------------------
+
+  ;; Adds names with the tag of this module to a table from exact names to tags and returns the new table. A name that
+  ;; already has an entry raises, whoever added it.
+  (def dist-io-add-tags ((reg (map str any)) (names (list str))) -> (map str any)
+    (cond ((null names) reg)
+          ((has reg (car names)) (error (cat "verb registered twice: " (car names))))
+          (t (dist-io-add-tags (put reg (car names) 'io) (cdr names)))))
+
+  ;; True for the safetensors verbs.
+  (def- safetensors-p ((verb str)) -> bool (s/starts-with verb "SAFETENSORS_"))
+  ;; True for a safetensors verb whose first argument is a file or writer id.
+  (def- takes-st-id-p ((verb str)) -> bool
+    (and (safetensors-p verb)
+         (null (member verb '("SAFETENSORS_OPEN" "SAFETENSORS_OPEN_INDEX" "SAFETENSORS_SAVE_BEGIN" "SAFETENSORS_STAT")))))
+  ;; Arguments with an id of the other family replaced by 0, which no file or writer has. The handler then reports a
+  ;; stale id at its usual place among its checks.
+  (def- own-args ((verb str) args (mixed bool))
+    (let ((id (if (and (takes-st-id-p verb) (not (null args))) (w/arg-tensor (car args)) nil)))
+      (if (or (null id) (eq (fx>= id (dist-io-mixed-id-base)) mixed)) args (cons "0" (cdr args)))))
+
+  ;; Answers one verb of this module under its plain name, or nil for a name it has no handler for. The entry points
+  ;; check which names a program may use. mixed picks the family of safetensors ids that the verb creates and accepts.
+  ;; As on the C wire, a poisoned session refuses every verb, a CUDA Graph capture refuses the transfers, and a verb
+  ;; that poisons the session never reports success.
+  (def dist-io-run-verb ((st RtState) (verb str) (args (list str)) (mixed bool)) !actors
+    (let ((stop (dist-io-verb-gate! st verb nil)))
+      (if stop stop (dist-io-verb-result st (dispatch-verb st verb (own-args verb args mixed) mixed)))))
+  ;; The error that keeps a verb from starting, or nil when it may run. A verb that may run drops the staged upload it
+  ;; cannot continue. columnar marks a verb of the Parquet and Arrow readers, which need a CPU session.
+  (def dist-io-verb-gate! ((st RtState) (verb str) (columnar bool)) !actors
+    (let* ((bulk (or (s/starts-with verb "UPLOAD_MULTI") (s/starts-with verb "DOWNLOAD_MULTI") (equal verb "UL_RUN_DL")))
+           (sick (poison-error st)) (busy (and (not sick) (or bulk (safetensors-p verb)) (capturing-p st))))
+      (cond (sick sick)
+            (busy (if bulk (w/errv "ERR_CAPTURE" "bulk I/O is not allowed during CUDA Graph capture")
+                    (w/bad (cat verb " is not allowed during CUDA Graph capture"))))
+            ((and columnar (cuda-p st)) (w/errv "ERR_UNSUPPORTED" "columnar reader requires a CPU session"))
+            (t (progn (guard-pending! st verb) nil)))))
+  ;; The reply of a verb that ran, or the poison error when the session broke meanwhile.
+  (def dist-io-verb-result ((st RtState) out) !actors (let ((late (poison-error st))) (if late late out)))
+
+  ;; Abandons a staged upload that this verb cannot continue. Only an in-place one is fenced against other families.
+  (def- guard-pending! ((st RtState) (verb str)) !actors
+    (let ((p (iostate-pending (state-of st))))
+      (if (or (null p) (equal verb (if (pending-into p) "UPLOAD_MULTI_INTO_ARENA" "UPLOAD_MULTI_ARENA"))
+              (and (not (pending-into p)) (not (s/starts-with verb "UPLOAD_MULTI")) (not (s/starts-with verb "DOWNLOAD_MULTI"))
+                (not (equal verb "UL_RUN_DL"))))
+        nil (drop-pending! st))))
+
+  ;; Routes a verb to its handler with its lane and mode.
+  (def- dispatch-verb ((st RtState) (verb str) args (mixed bool)) !actors
+    (cond
+      ((equal verb "UPLOAD_MULTI") (verb-upload st args nil "blob" nil))
+      ((equal verb "UPLOAD_MULTI_INTO") (verb-upload st args t "blob" nil))
+      ((equal verb "UPLOAD_MULTI_RING") (verb-upload st args nil "ring" nil))
+      ((equal verb "UPLOAD_MULTI_INTO_RING") (verb-upload st args t "ring" nil))
+      ((equal verb "UPLOAD_MULTI_TEXT") (verb-upload st args nil "text" nil))
+      ((equal verb "UPLOAD_MULTI_INTO_TEXT") (verb-upload st args t "text" nil))
+      ((equal verb "UPLOAD_MULTI_ARENA") (verb-upload st args nil "arena" nil))
+      ((equal verb "UPLOAD_MULTI_INTO_ARENA") (verb-upload st args t "arena" nil))
+      ((equal verb "UPLOAD_MULTI_INTO_ARENA_OVERLAP") (verb-upload st args t "arena" t))
+      ((equal verb "UPLOAD_MULTI_RESERVE") (verb-reserve st args))
+      ((equal verb "UPLOAD_MULTI_PROFILE") (verb-profile st args))
+      ((equal verb "DOWNLOAD_MULTI") (verb-download st args "blob"))
+      ((equal verb "DOWNLOAD_MULTI_ARENA") (verb-download st args "arena"))
+      ((equal verb "DOWNLOAD_MULTI_INLINE") (verb-download st args "inline"))
+      ((equal verb "DOWNLOAD_MULTI_ARENA_ASYNC") (verb-download-async st args))
+      ((equal verb "DOWNLOAD_MULTI_ARENA_WAIT") (verb-download-wait st args))
+      ((equal verb "UL_RUN_DL") (verb-ul-run-dl st args))
+      ((equal verb "SAFETENSORS_OPEN") (verb-st-open st args nil mixed))
+      ((equal verb "SAFETENSORS_OPEN_INDEX") (verb-st-open st args t mixed))
+      ((equal verb "SAFETENSORS_STAT") (verb-st-stat st))
+      ((equal verb "SAFETENSORS_SAVE_BEGIN") (verb-st-save-begin st args mixed))
+      ((equal verb "SAFETENSORS_SAVE_ADD") (verb-st-save-add st args))
+      ((equal verb "SAFETENSORS_SAVE_COMMIT") (verb-st-save-commit st args))
+      ((equal verb "SAFETENSORS_SAVE_ABORT") (verb-st-save-abort st args))
+      ((equal verb "SAFETENSORS_CLOSE") (verb-st-close st args))
+      ((equal verb "SAFETENSORS_LIST") (verb-st-list st args))
+      ((equal verb "SAFETENSORS_INFO") (verb-st-info st args))
+      ((equal verb "SAFETENSORS_LOAD") (verb-st-load st args))
+      ((equal verb "SAFETENSORS_LOAD_INTO") (verb-st-load-into st args))
+      ((equal verb "SAFETENSORS_LOAD_QUANT_W4") (verb-st-quant-w4 st args))
+      ((equal verb "SAFETENSORS_LOAD_QUANT_W4_SLICE") (verb-st-quant-w4-slice st args))
+      ((equal verb "SAFETENSORS_LOAD_SLICE_INTO") (verb-st-load-slice st args))
+      ((equal verb "PLAN_DECODE_GREEDY") (verb-decode-greedy st args))
+      ((equal verb "CPU_QD_PACK_FILE") (verb-qd-pack-file st args))
+      (t nil))))

@@ -1,0 +1,190 @@
+;;; tests/ml/rt_aln/dist/dist_io_mixed_test.aln -- The verb tables of both I/O wires, and safetensors ids of both families.
+;;;
+;;; Runner: alien-run
+;;; Both wires run on one session here, the hardest case for keeping ids apart: the two families share one table, so
+;;; only the ids themselves tell their files apart. dist_io_unified_import_test.aln repeats the check against
+;;; io/register.aln, which alien-run cannot load.
+;;;
+;;; From the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/dist tests/ml/rt_aln/dist/dist_io_mixed_test.aln
+
+(import dist_io_core :as d)
+(import dist_io_wire :as full)
+(import dist_io_wire_mixed :as mixed)
+(import dist_io_mixed_helper :as h)
+(import str :as s)
+
+;; One request line to the full wire.
+(def- plain (st (line str)) !actors
+  (let ((toks (s/split-ws line))) (full/dist-io-try-dispatch st (car toks) (cdr toks))))
+;; One request line to the mixed wire.
+(def- dist (st (line str)) !actors
+  (let ((toks (s/split-ws line))) (mixed/dist-io-try-dispatch-mixed st (car toks) (cdr toks))))
+;; True for the refusal of an unknown id.
+(def- stale? (got) -> bool
+  (and (pairp got) (eq (car got) 'err) (h/stale? (d/rterr-code (cdr got)) (d/rterr-msg (cdr got)))))
+
+;; Names the mixed wire must have, from those of the full wire.
+(def- expected ((names (list str))) -> (list str)
+  (cond ((null names) nil)
+        ((or (s/starts-with (car names) "PARQUET_") (s/starts-with (car names) "ARROW_")) (expected (cdr names)))
+        (t (cons (if (s/starts-with (car names) "SAFETENSORS_") (cat "DIST_" (car names)) (car names)) (expected (cdr names))))))
+;; True when each name has the tag of the I/O module.
+(def- all-tagged? ((names (list str)) (reg (map str any))) -> bool
+  (or (null names) (and (eq (get-or reg (car names) nil) 'io) (all-tagged? (cdr names) reg))))
+
+;; The tables: the full one keeps every plain name, the mixed one has no name of io/register.aln and no reader.
+(def- tables () -> bool !try
+  (let* ((names (full/dist-io-verb-names)) (mine (mixed/dist-io-verb-names-mixed))
+         (reg (full/dist-io-register-tags! (map))) (reg-mixed (mixed/dist-io-register-tags-mixed! (map))))
+    (h/check "verb counts" (and (fx= (len names) 42) (fx= (len mine) 34)))
+    (h/check "mixed names follow from the plain ones" (equal mine (expected names)))
+    (h/check "plain registration" (and (fx= (len (map-keys reg)) 42) (all-tagged? names reg) (eq (get-or reg "SAFETENSORS_OPEN" nil) 'io)
+                                       (not (has reg "DIST_SAFETENSORS_OPEN"))))
+    (h/check "mixed registration" (and (fx= (len (map-keys reg-mixed)) 34) (all-tagged? mine reg-mixed)
+                                       (eq (get-or reg-mixed "DIST_SAFETENSORS_OPEN" nil) 'io) (not (has reg-mixed "SAFETENSORS_OPEN"))
+                                       (not (has reg-mixed "PARQUET_OPEN")) (not (has reg-mixed "ARROW_OPEN"))))
+    (h/check "a taken name raises"
+      (and (eq (at (xa-try (lambda () (mixed/dist-io-register-tags-mixed! reg))) 0) 'err)
+           (eq (at (xa-try (lambda () (mixed/dist-io-register-tags-mixed! (put (map) "DIST_SAFETENSORS_OPEN" 'x)))) 0) 'err)))))
+
+;; Every verb of the mixed table must answer, if only about its missing arguments.
+(def- all-answered (st (verbs (list str))) !actors
+  (if (null verbs) t (progn (h/check (cat (car verbs) " has a handler") (pairp (dist st (car verbs)))) (all-answered st (cdr verbs)))))
+;; Every one of these names must be unknown to the mixed wire.
+(def- all-foreign (st (verbs (list str))) !actors
+  (if (null verbs) t
+    (progn (h/check (cat (car verbs) " is not a mixed verb") (and (null (mixed/dist-io-verb-owner-mixed (car verbs))) (null (dist st (car verbs)))))
+           (all-foreign st (cdr verbs)))))
+
+;; Request lines, without prefix, that name a file or a writer by id.
+(def- file-lines ((id str)) -> (list str)
+  (list (cat "SAFETENSORS_LIST " id " 0 9") (cat "SAFETENSORS_INFO " id " #0") (cat "SAFETENSORS_LOAD " id " #0 raw")
+        (cat "SAFETENSORS_LOAD_INTO " id " #0 1 0") (cat "SAFETENSORS_LOAD_SLICE_INTO " id " #0 1 0 1 0 1")
+        (cat "SAFETENSORS_LOAD_QUANT_W4 " id " 1 2 0 32 #0") (cat "SAFETENSORS_LOAD_QUANT_W4_SLICE " id " 1 2 32 0 1 0 1 #0")
+        (cat "SAFETENSORS_CLOSE " id)))
+;; The same for writers.
+(def- writer-lines ((id str)) -> (list str)
+  (list (cat "SAFETENSORS_SAVE_ADD " id " x 1") (cat "SAFETENSORS_SAVE_COMMIT " id) (cat "SAFETENSORS_SAVE_ABORT " id)))
+;; Every request must be refused by the full wire.
+(def- plain-refuses (st (lines (list str))) !actors
+  (if (null lines) t (progn (h/check (cat "refused: " (car lines)) (stale? (plain st (car lines)))) (plain-refuses st (cdr lines)))))
+;; Every request must be refused by the mixed wire.
+(def- dist-refuses (st (lines (list str))) !actors
+  (if (null lines) t
+    (progn (h/check (cat "refused: DIST_" (car lines)) (stale? (dist st (cat "DIST_" (car lines))))) (dist-refuses st (cdr lines)))))
+
+;; Both files open at once. Each family lists and closes its own file only, also when an id is moved into the range of
+;; the other family by hand.
+(def- files (st) !actors
+  (let* ((a (h/first-word "open a" (plain st "SAFETENSORS_OPEN /data/a"))) (b (h/first-word "open b" (dist st "DIST_SAFETENSORS_OPEN /data/b"))))
+    (h/check "ids" (and (equal a "1") (fx< (int a) (d/dist-io-mixed-id-base)) (fx> (int b) (d/dist-io-mixed-id-base))))
+    (dist-refuses st (append (file-lines a) (file-lines (h/twin a))))
+    (plain-refuses st (append (file-lines b) (file-lines (h/twin b))))
+    (h/check "plain lists its file" (h/lists? (plain st (cat "SAFETENSORS_LIST " a " 0 9")) "alpha"))
+    (h/check "mixed lists its file" (h/lists? (dist st (cat "DIST_SAFETENSORS_LIST " b " 0 9")) "beta"))
+    (h/check "plain close" (equal (plain st (cat "SAFETENSORS_CLOSE " a)) (cons 'ok "")))
+    (h/check "closed" (stale? (plain st (cat "SAFETENSORS_LIST " a " 0 9"))))
+    (h/check "the other file is still open" (h/lists? (dist st (cat "DIST_SAFETENSORS_LIST " b " 0 9")) "beta"))
+    (h/check "mixed close" (equal (dist st (cat "DIST_SAFETENSORS_CLOSE " b)) (cons 'ok "")))
+    (h/check "both closed" (and (stale? (dist st (cat "DIST_SAFETENSORS_LIST " b " 0 9")))
+                                (s/starts-with (cdr (plain st "SAFETENSORS_STAT")) "open_files=0 ")))))
+
+;; A sharded file gets an id of its family too.
+(def- index-files (st) !actors
+  (let ((a (h/first-word "open index" (plain st "SAFETENSORS_OPEN_INDEX /data/index")))
+        (b (h/first-word "open mixed index" (dist st "DIST_SAFETENSORS_OPEN_INDEX /data/index"))))
+    (dist-refuses st (file-lines a))
+    (plain-refuses st (file-lines b))
+    (h/check "index lists" (and (h/lists? (plain st (cat "SAFETENSORS_LIST " a " 0 9")) "alpha")
+                                (h/lists? (dist st (cat "DIST_SAFETENSORS_LIST " b " 0 9")) "alpha")))))
+
+;; Both writers open at once.
+(def- writers (st) !actors
+  (let ((a (h/first-word "begin a" (plain st "SAFETENSORS_SAVE_BEGIN /data/new-a")))
+        (b (h/first-word "begin b" (dist st "DIST_SAFETENSORS_SAVE_BEGIN /data/new-b"))))
+    (dist-refuses st (append (writer-lines a) (writer-lines (h/twin a))))
+    (plain-refuses st (append (writer-lines b) (writer-lines (h/twin b))))
+    (h/check "plain abort" (equal (plain st (cat "SAFETENSORS_SAVE_ABORT " a)) (cons 'ok "")))
+    (h/check "mixed abort" (equal (dist st (cat "DIST_SAFETENSORS_SAVE_ABORT " b)) (cons 'ok "")))))
+
+;; Sets the counter that the next id comes from.
+(def- preset (st (n i64)) !actors (d/state-put! st (d/iostate-with-next-id (d/state-of st) n)))
+;; True for the refusal of an open or a save that has no id left.
+(def- no-id? (got) -> bool
+  (and (pairp got) (eq (car got) 'err) (equal (d/rterr-code (cdr got)) "ERR_OOM")
+       (equal (d/rterr-msg (cdr got)) "no safetensors id is left in this session")))
+;; An actor in front of the core of a session. It passes every request on and keeps all that the session has stored: each
+;; key with its value, and each request that does more than read, such as an allocation or a blob.
+(def- watch (core (keys (map str any)) others) !actors
+  (let* ((msg (recv)) (op (nth 0 msg)) (args (nth 1 msg)))
+    (cond ((eq op 'stored) (progn (send (nth 2 msg) (list keys others)) (watch core keys others)))
+          ((eq op 'rt-state-put!)
+           (progn (send core msg)
+                  (watch core (if (null (nth 1 args)) (del keys (car args)) (put keys (car args) (nth 1 args))) others)))
+          (t (progn (send core msg)
+                    (watch core keys
+                      (if (member op '(rt-state-get rt-path-stat rt-file-read rt-is-cuda rt-capturing poisoned)) others
+                        (cons (cons op args) others))))))))
+;; The actor that answers a session.
+(def- core-of (st) (match (d/rtstate-ops st) ((d/RtOps core _ _ _) core)))
+;; A new session with a watched core.
+(def- watched ((files (map str str))) -> d/RtState !actors
+  (let ((core (core-of (h/session files)))) (d/make-rtstate (d/make-rtops (spawn (lambda () (watch core (map) nil)) nil) "/tmp/sess" nil t))))
+;; Everything a watched session has stored: open files and writers, file images, tensor tables, names and paths.
+(def- stored (st) !actors (progn (send (core-of st) (list 'stored nil (self))) (recv)))
+
+;; One request line to the wire of a family.
+(def- ask (st (mixed bool) (line str)) !actors (if mixed (dist st (cat "DIST_" line)) (plain st line)))
+;; The last id of a family works and can be closed. After it a request is refused and stores nothing at all. last is that
+;; id and n the counter that gives it. key is a part that every stored file or writer has. After the last plain id the
+;; mixed family still opens files, and after the last mixed id both are done.
+(def- last-id (st (mixed bool) (n i64) (last str) (line str) (close str) (key (pair str str))) !actors
+  (let* ((name (cat (if mixed "DIST_" "") line)) (_ (preset st n)) (id (h/first-word (cat "last id: " name) (ask st mixed line))) (full (stored st)))
+    (h/check (cat "last id: " name) (equal id last))
+    (h/check (cat "the last id is stored: " name) (has (nth 0 full) (d/key-of (car key) (int last) (cdr key))))
+    (h/check (cat "no id after the last: " name) (no-id? (ask st mixed line)))
+    (h/check (cat "a refusal stores nothing: " name) (equal (stored st) full))
+    (if mixed (h/check (cat "no plain id either: " name) (and (no-id? (ask st nil line)) (equal (stored st) full))) nil)
+    (h/check (cat "the last id closes: " name) (equal (ask st mixed (cat close " " id)) (cons 'ok "")))
+    (if mixed nil
+      (h/check (cat "mixed ids go on: " name) (equal (ask st t (cat close " " (h/first-word "mixed" (ask st t line)))) (cons 'ok ""))))))
+;; A counter below the ids of a family gives none either.
+(def- too-low (st (mixed bool) (n i64) (line str)) !actors
+  (let* ((_ (preset st n)) (full (stored st)))
+    (h/check (cat "no id from " (str n) ": " line) (and (no-id? (ask st mixed line)) (equal (stored st) full)))))
+;; Every way to get an id, at both ends of both families.
+(def- id-limits (st (rows list)) !actors
+  (if (null rows) t
+    (let* ((row (car rows)) (line (nth 0 row)) (close (nth 1 row)) (key (nth 2 row)))
+      (last-id st nil 1099511627775 "1099511627775" line close key)
+      (last-id st t 1152920405095219199 "1152921504606846975" line close key)
+      (too-low st nil 0 line)
+      (too-low st t -1 line)
+      (id-limits st (cdr rows)))))
+;; 2^40 itself, the id of a mixed file opened with the counter at 0, belongs to the mixed family.
+(def- first-mixed-id (st) !actors
+  (let* ((_ (preset st 0)) (id (h/first-word "open 2^40" (dist st "DIST_SAFETENSORS_OPEN /data/b"))))
+    (h/check "first mixed id" (equal id "1099511627776"))
+    (plain-refuses st (file-lines id))
+    (h/check "mixed accepts 2^40" (h/lists? (dist st (cat "DIST_SAFETENSORS_LIST " id " 0 9")) "beta"))
+    (h/check "mixed closes 2^40" (equal (dist st (cat "DIST_SAFETENSORS_CLOSE " id)) (cons 'ok "")))))
+
+;; Suite entry point.
+(def xa-cli-main () -> i64 (!io !actors !try)
+  (let ((st (watched (put (put (put (map) "/data/a" (h/st-image "alpha")) "/data/b" (h/st-image "beta"))
+                            "/data/index" "{\"weight_map\":{\"alpha\":\"a\"}}"))))
+    (tables)
+    (all-answered st (mixed/dist-io-verb-names-mixed))
+    (all-foreign st (append '("DIST_SAFETENSORS_NOPE" "DIST_ARROW_OPEN" "DIST_UL_RUN_DL")
+                            (append (h/with-prefix (full/dist-io-verb-names) "SAFETENSORS_")
+                                    (append (h/with-prefix (full/dist-io-verb-names) "PARQUET_") (h/with-prefix (full/dist-io-verb-names) "ARROW_")))))
+    (files st)
+    (index-files st)
+    (writers st)
+    (id-limits st '(("SAFETENSORS_OPEN /data/a" "SAFETENSORS_CLOSE" ("st" . "img/0"))
+                    ("SAFETENSORS_OPEN_INDEX /data/index" "SAFETENSORS_CLOSE" ("st" . "img/0"))
+                    ("SAFETENSORS_SAVE_BEGIN /data/new-a" "SAFETENSORS_SAVE_ABORT" ("w" . "path"))))
+    (first-mixed-id st)
+    (print "[PASS] dist_io_mixed_test: 42 plain and 34 mixed verbs, disjoint file and writer ids")
+    0))

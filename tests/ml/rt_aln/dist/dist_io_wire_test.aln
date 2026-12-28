@@ -21,6 +21,7 @@
 (import data.thrift_compact :as tc)
 (import dist_io_wire_fmt :as w)
 (import dist_io_wire :as d)
+(import dist_io_columnar_fmt :as cf)
 
 ;; ---------------------------------------------------------------------------
 ;; Checks
@@ -364,6 +365,16 @@
 ;; Registry and numerics
 ;; ---------------------------------------------------------------------------
 
+;; True when every name has the tag of the I/O module.
+(def- all-tagged ((names (list str)) (reg (map str any))) -> bool
+  (or (null names) (and (eq (get-or reg (car names) nil) 'io) (all-tagged (cdr names) reg))))
+;; True when every verb gives an answer without arguments, and none says that it is unsupported.
+(def- all-answered (st (verbs (list str))) !actors
+  (or (null verbs)
+      (let ((got (d/dist-io-try-dispatch st (car verbs) nil)))
+        (and (pairp got) (or (eq (car got) 'ok) (not (equal (d/rterr-code (cdr got)) "ERR_UNSUPPORTED")))
+             (all-answered st (cdr verbs))))))
+
 ;; The verb table claims exact names only and refuses to overwrite an entry.
 (def- registry (st) (!actors !try)
   (let* ((names (d/dist-io-verb-names)) (reg (d/dist-io-register-tags! (put (map) "GEMM" 'other))))
@@ -372,6 +383,10 @@
                      (null (d/dist-io-verb-owner "UPLOAD"))))
     (check "unknown verbs fall through" (and (null (rpc st "GEMM 1 2")) (null (rpc st "SAFETENSORS_NOPE 1"))))
     (check "tags" (and (fx= (len (map-keys reg)) 43) (eq (get-or reg "ARROW_OPEN" nil) 'io) (eq (get-or reg "GEMM" nil) 'other)))
+    (check "every plain name is registered" (and (all-tagged names reg) (eq (get-or reg "SAFETENSORS_OPEN" nil) 'io)
+                                                 (eq (get-or reg "PARQUET_OPEN" nil) 'io) (null (get-or reg "DIST_SAFETENSORS_OPEN" nil))))
+    (check "every verb has a handler" (all-answered st names))
+    (check "names of the mixed wire fall through" (null (rpc st "DIST_SAFETENSORS_STAT")))
     (check "duplicate tag raises" (eq (at (xa-try (lambda () (d/dist-io-register-tags! (put (map) "ARROW_OPEN" 'x)))) 0) 'err))
     (check "dtype codes" (and (fx= (d/DT-F32) 0) (fx= (d/DT-U8) 9) (equal (d/arg-dtype "bf16") 8) (null (d/arg-dtype "f8"))))
     (same "u64 tokens" (list (d/arg-u64 "18446744073709551615") (d/arg-u64 "18446744073709551616") (d/arg-u64 "-1") (d/arg-u64 ""))
@@ -1628,22 +1643,22 @@
 ;; view reports at least the bytes it holds.
 (def- decode-room () (!fs-ro)
   (let* ((image (parquet-image)) (n (bytes-u32-at image (fx- (len image) 8))) (at0 (fx- (fx- (len image) 8) n))
-         (o (must "open" (w/pq-open (sub image at0 (fx+ at0 n)) at0))))
-    (check "metadata counts" (fx> (w/opened-held o) n))
+         (o (must "open" (cf/pq-open (sub image at0 (fx+ at0 n)) at0))))
+    (check "metadata counts" (fx> (cf/opened-held o) n))
     (same "text column" (fx>= (least-room o image 2 0) (fx+ 3 24)) t)
     (same "integer column" (fx>= (least-room o image 0 0) 16) t)
     ;; One batch of 1000 rows needs 8000 bytes for values and 1000 for null marks once its frame is loaded.
-    (let* ((head (stream-head 1)) (frame (cat (batch-head 1000 1 8000) (fill 8000 1))) (pre (must "prefix" (w/ar-prefix head (len head))))
-           (sc (w/arframe-schema (must "schema" (w/ar-frame head (car pre) (cdr pre) (len head)))))
-           (src (w/opened-src (must "opened" (w/ar-opened sc (len head) (list 0) (list (len frame)) (list 1000)))))
-           (batch (car (must "load" (w/ar-load src frame (list 0) 0)))) (c (car (w/opened-cols (must "opened" (w/ar-opened sc 0 nil nil nil))))))
-      (fails "marks do not fit" (w/ar-view batch 0 c 999) "ERR_ALLOC")
-      (fails "values do not fit" (w/ar-view batch 0 c 8999) "ERR_ALLOC")
-      (same "all fit" (cdr (must "view" (w/ar-view batch 0 c 9000))) 9000))))
+    (let* ((head (stream-head 1)) (frame (cat (batch-head 1000 1 8000) (fill 8000 1))) (pre (must "prefix" (cf/ar-prefix head (len head))))
+           (sc (cf/arframe-schema (must "schema" (cf/ar-frame head (car pre) (cdr pre) (len head)))))
+           (src (cf/opened-src (must "opened" (cf/ar-opened sc (len head) (list 0) (list (len frame)) (list 1000)))))
+           (batch (car (must "load" (cf/ar-load src frame (list 0) 0)))) (c (car (cf/opened-cols (must "opened" (cf/ar-opened sc 0 nil nil nil))))))
+      (fails "marks do not fit" (cf/ar-view batch 0 c 999) "ERR_ALLOC")
+      (fails "values do not fit" (cf/ar-view batch 0 c 8999) "ERR_ALLOC")
+      (same "all fit" (cdr (must "view" (cf/ar-view batch 0 c 9000))) 9000))))
 ;; Smallest room in which column i of group 0 decodes. All smaller ones must report the limit.
 (def- least-room (o (image str) (i i64) (room i64)) -> i64
-  (let* ((span (must "span" (w/pq-span (w/opened-src o) 0 i)))
-         (view (lambda (most) (w/pq-view (w/opened-src o) 0 i (nth i (w/opened-cols o)) (sub image (car span) (fx+ (car span) (cdr span))) most)))
+  (let* ((span (must "span" (cf/pq-span (cf/opened-src o) 0 i)))
+         (view (lambda (most) (cf/pq-view (cf/opened-src o) 0 i (nth i (cf/opened-cols o)) (sub image (car span) (fx+ (car span) (cdr span))) most)))
          (got (view room)))
     ;; The first view that fits is the whole one, not one that was cut off.
     (if (w/ok-p got)
