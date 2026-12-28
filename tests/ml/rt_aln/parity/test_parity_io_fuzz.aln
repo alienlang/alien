@@ -1,0 +1,920 @@
+;;; tests/ml/rt_aln/parity/test_parity_io_fuzz.aln -- Pure-Alien IO cross-format parity and hostile-input fuzzing
+;;;
+;;; One registry holds every IO module that links together, and each dtype travels the full
+;;; chain: safetensors, GGUF, NPY, NPZ, checkpoint, wire frame, DLPack, then shared memory into a peer state.
+;;; Every hop must give back the same dtype, the same shape and exactly the same bytes, because these formats
+;;; carry payloads rather than values and a NaN payload or a negative zero has no business changing in transit.
+;;;
+;;; Everything runs in this one process through the same production IO registry, NumPy included. The
+;;; suite therefore needs no compiler, no library path and no particular working directory once it has
+;;; been built, and the ZIP checksum checks under test are the very modules linked into this binary.
+;;;
+;;; Two legs use explicit byte carriers when the format lacks a native dtype:
+;;; - NPY_SAVE and NPZ_SAVE must refuse BF16 with ERR_DTYPE. The suite then writes the same bytes as U8
+;;;   with a final extent of two bytes per element and reconstructs BF16 with the original shape.
+;;; - GGUF has no scalar U8 type. A pair of packed q8_0 blocks goes in and comes back as the same U8 bytes
+;;;   without quantization or dequantization.
+;;;
+;;; The fuzz half doesn't spray random bytes and hope. A bit flip inside a safetensors payload is a perfectly
+;;; valid file, so cases that claim to be malformed have to be malformed by construction. Formats that frame
+;;; their payload exactly (safetensors, GGUF, NPY, NPZ, checkpoint) get every proper prefix, oversized counts
+;;; and lengths, trailing bytes and corrupted structure, while the formats that carry a CRC (checkpoint, wire
+;;; frames, NPZ members) additionally get a corrupted byte at every offset. A seeded PRNG picks the corruption
+;;; values and lengths, so the run is reproducible, and every single case must come back as a structured err
+;;; with the live-slot and descriptor counts unchanged.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib tests/ml/run_ml_tests.aln rt_aln
+
+(import cpu.rt_iface :as rt)
+(import io.register :as ireg)
+(import io.wire_codec :as wire)
+(import io.bulk_io :as bulk)
+(import io.checkpoint :as ck)
+(import io.tokenizer_io :as tok)
+(import io.path_guard :as pg)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c x-shm-open "shm_open" ((name c-str) (flags i32) (mode u32)) -> i32)
+(extern-c x-close "close" ((fd i32)) -> i32)
+(extern-c x-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+
+;; One session under test: the combined registry, the producing state, a peer state for shared memory, the
+;; private directory and the shared-memory name derived from it.
+(struct Env (reg rt/VerbRegistry) (st rt/RtState) (peer rt/RtState) (dir str) (shm str))
+
+;; One dtype travelling the chain, with a shape every format in the chain accepts.
+(struct Spec (name str) (dt i64) (shape (list i64)) (seed i64))
+
+;; ---- Assertions and dispatch ----
+
+;; Fails the suite with a named message rather than a later type or pointer error.
+(def- check! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "FAIL: " what))))
+
+;; Sends one direct verb and keeps the raw outcome.
+(def- call! ((e Env) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch (env-reg e) (env-st e) verb args))
+
+;; Sends one direct verb on the peer state, which is how a second process would attach to shared memory.
+(def- peer-call! ((e Env) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch (env-reg e) (env-peer e) verb args))
+
+;; Unwraps a success and keeps the runtime's own diagnostic when the operation fails.
+(def- need ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat "FAIL: " label ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Requires a structured error carrying the exact code the case was built to provoke.
+(def- expect-code ((r (pair sym any)) (code str) (label str)) -> i64
+  (if (eq (car r) 'ok)
+    (error (cat "FAIL: accepted " label ", wanted " code))
+    (check! (equal (rt/rterr-code (cdr r)) code)
+            (cat label ": wanted " code ", got " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Requires the exact code and the exact message. A case built to isolate one check needs this bar,
+;; because a neighbouring check catching the same file for a different reason would otherwise hide
+;; the removal of the check under test.
+(def- expect-error ((r (pair sym any)) (code str) (msg str) (label str)) -> i64
+  (if (eq (car r) 'ok)
+    (error (cat "FAIL: accepted " label ", wanted " code ": " msg))
+    (progn
+      (check! (equal (rt/rterr-code (cdr r)) code)
+              (cat label ": wanted " code ", got " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))
+      (check! (equal (rt/rterr-msg (cdr r)) msg)
+              (cat label ": wanted message " (format-sexp msg) ", got " (format-sexp (rt/rterr-msg (cdr r))))))))
+
+;; Requires a structured error of any class, which is the right bar for a mutated file that may trip the
+;; bounds check, the parser or the checksum depending on where the corruption landed.
+(def- expect-err ((r (pair sym any)) (label str)) -> i64
+  (check! (eq (car r) 'err) (cat "expected structured rejection: " label))
+  (check! (s/starts-with (rt/rterr-code (cdr r)) "ERR_") (cat label ": unstructured error " (rt/rterr-code (cdr r)))))
+
+;; Planned verbs only build a command in the registry, so the caller runs it with the effects it holds.
+(def- plan ((e Env) (verb str) (args (list str))) -> bulk/IoCommand (!ffi !dyn)
+  (need (call! e verb args) verb))
+
+;; Runs one bulk command through its executor.
+(def- bcall! ((e Env) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn !fs !fs-ro)
+  (bulk/run-bulk-io! (env-st e) (plan e verb args)))
+
+;; Runs one checkpoint command through its executor.
+(def- ccall! ((e Env) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn !fs !fs-ro !io !try)
+  (ck/run-checkpoint! (env-st e) (plan e verb args)))
+
+;; Runs one tokenizer command, threading the caller's tokenizer context the way a session has to.
+(def- tcall! ((ctx tok/TokenizerIo) (e Env) (verb str) (args (list str)))
+  -> (pair tok/TokenizerIo (pair sym any)) (!ffi !dyn !fs !fs-ro !try)
+  (tok/run-tokenizer-io! ctx (env-st e) (plan e verb args)))
+
+;; ---- Deterministic randomness and tensor helpers ----
+
+;; A 31-bit linear congruential generator. One seed drives the payloads and every corruption value, so a
+;; failure here reproduces byte for byte on the next run.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fills a byte string from the generator, taking bits well above the weak low end of the sequence.
+(def- rand-go ((n i64) (x i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc)
+    (rand-go (fx- n 1) (lcg x) (cons (bytes-byte (fxand (fxshr x 11) 255)) acc))))
+
+;; Random payload bytes. Pure chance rarely produces a NUL or a 255 in a short payload, yet those are exactly
+;; the bytes a text-minded codec would lose, so both get pinned at the ends.
+(def- rand-bytes ((n i64) (seed i64)) -> str
+  (let ((raw (rand-go n (fx+ seed 77) nil)))
+    (if (fx< n 2) raw (cat (bytes-byte 0) (sub raw 1 (fx- n 1)) (bytes-byte 255)))))
+
+;; The next corruption byte for a step in a sweep: never zero, since XORing with zero wouldn't corrupt anything.
+(def- delta ((seed i64)) -> i64 (fx+ 1 (fxmod (fxshr (lcg seed) 9) 255)))
+
+;; Replaces the byte at an offset with a corrupted one.
+(def- corrupt ((wire str) (i i64) (d i64)) -> str
+  (cat (sub wire 0 i) (bytes-byte (fxxor (byte wire i) d)) (sub wire (fx+ i 1) (len wire))))
+
+;; Splices a field over the bytes at an offset without moving anything after it.
+(def- patch ((wire str) (i i64) (piece str)) -> str
+  (cat (sub wire 0 i) piece (sub wire (fx+ i (len piece)) (len wire))))
+
+;; Live tensor count, which the state keeps in its header. Comparing it around a batch is what turns "the
+;; loader returned an error" into "the loader also gave back whatever it had allocated".
+(def- live ((st rt/RtState)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
+;; Open descriptors of this process. A refused open that forgets its fd shows up here and nowhere else.
+(def- fd-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; Every byte of a live slot.
+(def- slot-bytes ((x rt/TensorSlot)) -> str !ffi
+  (if (fx= (rt/tensorslot-nbytes x) 0) "" (ffi-read-str (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x))))
+
+;; Allocates a tensor holding known bytes and returns its handle.
+(def- alloc! ((st rt/RtState) (dt i64) (shape (list i64)) (raw str)) -> i64 !ffi
+  (rt/tensorslot-handle (need (rt/rt-tensor-alloc-from-bytes! st dt shape raw) "alloc fixture")))
+
+;; The parity assertion itself: dtype, shape, element count and bytes all match what went in.
+(def- same-slot! ((x rt/TensorSlot) (spec Spec) (raw str) (hop str)) -> i64 !ffi
+  (let ((label (cat (spec-name spec) " after " hop)))
+    (check! (fx= (rt/tensorslot-dtype x) (spec-dt spec)) (cat label ": dtype changed to " (rt/dtype-to-str (rt/tensorslot-dtype x))))
+    (check! (equal (rt/tensorslot-shape x) (spec-shape spec)) (cat label ": shape changed to " (format-sexp (rt/tensorslot-shape x))))
+    (check! (fx= (rt/tensorslot-nbytes x) (len raw)) (cat label ": byte count changed"))
+    (check! (equal (slot-bytes x) raw) (cat label ": payload bytes differ"))))
+
+;; Same assertion for a handle, returning the handle so chain legs can read as a pipeline.
+(def- same! ((st rt/RtState) (h i64) (spec Spec) (raw str) (hop str)) -> i64 !ffi
+  (same-slot! (need (rt/rt-tensor-get st h) (cat hop " handle")) spec raw hop)
+  h)
+
+;; Frees a tensor the chain has moved past.
+(def- free! ((st rt/RtState) (h i64)) -> i64 !ffi
+  (need (rt/rt-tensor-free! st h) "free tensor")
+  0)
+
+;; A file in the private directory.
+(def- p ((e Env) (name str)) -> str (cat (env-dir e) "/" name))
+
+;; ---- The cross-format chain ----
+
+;; Safetensors leg, using the streaming writer and a raw load so no dtype conversion can hide a byte change.
+(def- hop-safetensors! ((e Env) (spec Spec) (raw str) (h i64)) -> i64 (!ffi !dyn)
+  (let* ((path (p e (cat (spec-name spec) ".safetensors")))
+         (w (need (call! e "ST_SAVE_BEGIN" (list path)) "ST_SAVE_BEGIN")))
+    (need (call! e "ST_SAVE_ADD" (list w "t" (str h))) "ST_SAVE_ADD")
+    (need (call! e "ST_SAVE_COMMIT" (list w)) "ST_SAVE_COMMIT")
+    (free! (env-st e) h)
+    (let* ((f (car (s/split-ws (need (call! e "ST_OPEN" (list path)) "ST_OPEN"))))
+           (out (int (need (call! e "ST_LOAD" (list f "t" "raw")) "ST_LOAD"))))
+      (check! (s/contains (need (call! e "ST_LIST" (list f "0" "9")) "ST_LIST") ":t:") "ST_LIST names the tensor")
+      (need (call! e "ST_CLOSE" (list f)) "ST_CLOSE")
+      (same! (env-st e) out spec raw "safetensors"))))
+
+;; GGUF leg. U8 has no scalar type here, so it rides as packed q8_0 blocks and comes back as raw U8, while
+;; every other dtype in the chain has a direct wire type and keeps its own shape.
+(def- hop-gguf! ((e Env) (spec Spec) (raw str) (h i64)) -> i64 (!ffi !dyn)
+  (let* ((path (p e (cat (spec-name spec) ".gguf")))
+         (args (if (fx= (spec-dt spec) (rt/DT-U8))
+                 (list path "--quant" "t" (str h) "q8_0" "32,2" "--meta" "chain.dtype" "str" (spec-name spec))
+                 (list path "t" (str h) "--meta" "chain.dtype" "str" (spec-name spec)))))
+    (need (call! e "GGUF_SAVE" args) "GGUF_SAVE")
+    (free! (env-st e) h)
+    (let* ((id (str (need (call! e "GGUF_OPEN" (list path)) "GGUF_OPEN")))
+           (out (need (call! e "GGUF_LOAD" (list id "t")) "GGUF_LOAD")))
+      (check! (equal (need (call! e "GGUF_LIST" (list id)) "GGUF_LIST") (list "t")) "GGUF_LIST names the tensor")
+      (need (call! e "GGUF_CLOSE" (list id)) "GGUF_CLOSE")
+      (same! (env-st e) out spec raw "GGUF"))))
+
+;; Both NumPy writers must refuse a native BF16 tensor before the suite falls back to a byte carrier.
+(def- reject-bf16! ((e Env) (spec Spec) (h i64) (npp str) (nzp str)) -> i64 (!ffi !dyn)
+  (if (fx= (spec-dt spec) (rt/DT-BF16))
+    (progn
+      (expect-code (call! e "NPY_SAVE" (list npp (str h))) "ERR_DTYPE" "NPY_SAVE of BF16")
+      (expect-code (call! e "NPZ_SAVE" (list nzp "t" (str h))) "ERR_DTYPE" "NPZ_SAVE of BF16"))
+    0))
+
+;; NumPy legs run here, through the same registry as everything else. Bulk file IO carries the tensor
+;; into the byte carrier and back out of it, so the bytes the GGUF leg produced are the bytes NumPy
+;; sees and bulk_io stays a real leg of the chain rather than a side check. For BF16 the carrier is U8
+;; with two bytes per element, while every other dtype keeps its own descriptor and shape.
+(def- hop-numpy! ((e Env) (spec Spec) (raw str) (h i64)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (let* ((name (spec-name spec)) (bf16 (fx= (spec-dt spec) (rt/DT-BF16)))
+         (wire (make-spec name (if bf16 (rt/DT-U8) (spec-dt spec))
+                          (if bf16 (append (spec-shape spec) (list 2)) (spec-shape spec)) (spec-seed spec)))
+         (bin (p e (cat name ".in.bin"))) (out-bin (p e (cat name ".out.bin")))
+         (npp (p e (cat name ".npy"))) (nzp (p e (cat name ".npz"))))
+    (reject-bf16! e spec h npp nzp)
+    (check! (fx= (need (bcall! e "BULK_FILE_WRITE" (list (str h) bin "0")) "BULK_FILE_WRITE") (len raw))
+            "bulk write count")
+    (free! (env-st e) h)
+    (let ((src (rt/tensorslot-handle
+                 (need (rt/rt-tensor-alloc! (env-st e) (spec-dt wire) (spec-shape wire) nil) "alloc NumPy carrier"))))
+      (check! (fx= (need (bcall! e "BULK_FILE_READ" (list (str src) bin "0")) "BULK_FILE_READ") (len raw))
+              "bulk carrier read count")
+      (same! (env-st e) src wire raw "bulk carrier")
+      (check! (fx= (need (call! e "NPY_SAVE" (list npp (str src) "2.0")) "NPY_SAVE") (len raw)) "NPY saved count")
+      (free! (env-st e) src))
+    (let ((a (need (call! e "NPY_LOAD" (list npp)) "NPY_LOAD")))
+      (same! (env-st e) a wire raw "NPY")
+      (check! (fx= (need (call! e "NPZ_SAVE" (list nzp "t" (str a))) "NPZ_SAVE") 1) "NPZ entry count")
+      (free! (env-st e) a))
+    (check! (equal (need (call! e "NPZ_LIST" (list nzp)) "NPZ_LIST") (list "t")) "NPZ_LIST names the member")
+    (let ((b (need (call! e "NPZ_LOAD" (list nzp "t")) "NPZ_LOAD")))
+      (same! (env-st e) b wire raw "NPZ")
+      (check! (fx= (need (bcall! e "BULK_FILE_WRITE" (list (str b) out-bin "0")) "BULK_FILE_WRITE") (len raw))
+              "bulk write count after NPZ")
+      (free! (env-st e) b))
+    (let ((out (rt/tensorslot-handle
+                 (need (rt/rt-tensor-alloc! (env-st e) (spec-dt spec) (spec-shape spec) nil) "alloc after NumPy"))))
+      (check! (fx= (need (bcall! e "BULK_FILE_READ" (list (str out) out-bin "0")) "BULK_FILE_READ") (len raw))
+              "bulk read count after NumPy")
+      (same! (env-st e) out spec raw "NPY, NPZ and bulk file IO"))))
+
+;; Checkpoint leg, which also carries resume metadata and checksums every tensor it restores.
+(def- hop-checkpoint! ((e Env) (spec Spec) (raw str) (h i64)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((path (p e (cat (spec-name spec) ".ckpt")))
+         (meta (cat "chain" (bytes-byte 0) (spec-name spec))))
+    (check! (fx= (need (ccall! e "CKPT_SAVE" (list path "7" "2" meta (str h))) "CKPT_SAVE") 1) "checkpoint tensor count")
+    (free! (env-st e) h)
+    (let ((m (need (ccall! e "CKPT_MANIFEST" (list path)) "CKPT_MANIFEST")))
+      (check! (and (fx= (get m "step") 7) (equal (get m "optimizer") meta)) "checkpoint manifest round-trips"))
+    (check! (need (ccall! e "CKPT_VERIFY" (list path)) "CKPT_VERIFY") "checkpoint verifies")
+    (let ((hs (get (need (ccall! e "CKPT_LOAD" (list path)) "CKPT_LOAD") "handles")))
+      (same! (env-st e) (car hs) spec raw "checkpoint"))))
+
+;; Rebuild the tensor from decoded bytes; the generic frame does not carry tensor metadata.
+(def- hop-wire! ((e Env) (spec Spec) (raw str) (h i64)) -> i64 !ffi
+  (let* ((st (env-st e))
+         (body (slot-bytes (need (rt/rt-tensor-get st h) "wire source")))
+         (seq (fx+ 1000 (spec-seed spec)))
+         (frame (need (wire/wire-encode-frame 827609665 seq "TENSOR" body) "wire encode"))
+         (back (need (wire/wire-decode-frame frame) "wire decode")))
+    (check! (and (equal (wire/wireframe-verb back) "TENSOR") (= (wire/wireframe-seq back) seq)) "wire header changed")
+    (free! st h)
+    (same! st (alloc! st (spec-dt spec) (spec-shape spec) (wire/wireframe-payload back)) spec raw "wire frame")))
+
+;; Export the borrowed DLPack view itself to SHM, then release the view and its pinned producer.
+(def- hop-dlpack-shm! ((e Env) (spec Spec) (raw str) (h i64)) -> i64 (!ffi !dyn !try)
+  (let* ((src (need (rt/rt-tensor-get (env-st e) h) "DLPack source"))
+         (id (need (call! e "DLPACK_EXPORT" (list (str h) "1.0")) "DLPACK_EXPORT"))
+         (view (need (call! e "DLPACK_IMPORT" (list (str id))) "DLPACK_IMPORT")))
+    (same-slot! view spec raw "DLPack")
+    (check! (= (rt/tensorslot-host-ptr view) (rt/tensorslot-host-ptr src))
+            (cat (spec-name spec) ": DLPack copied instead of borrowing"))
+    (hop-shm! e spec raw (rt/tensorslot-handle view))
+    (need (call! e "DLPACK_RELEASE" (list (str (rt/tensorslot-handle view)))) "release DLPack view")
+    (need (call! e "DLPACK_RELEASE" (list (str id))) "release DLPack export")
+    (expect-code (call! e "DLPACK_IMPORT" (list (str id))) "ERR_NOT_FOUND" "stale DLPack export")
+    (free! (env-st e) h)))
+
+;; Shared-memory leg into the peer state. Always unlink, even if a parity assertion raises.
+(def- hop-shm! ((e Env) (spec Spec) (raw str) (h i64)) -> i64 (!ffi !dyn !try)
+  (let ((a (str (need (call! e "SHM_CREATE" (list (env-shm e) (str (len raw)))) "SHM_CREATE"))))
+    (unwind-protect
+      (progn
+        (check! (fx= (need (call! e "SHM_EXPORT" (list a (str h))) "SHM_EXPORT") (len raw)) "SHM published count")
+        (let* ((b (str (need (peer-call! e "SHM_ATTACH" (list (env-shm e))) "SHM_ATTACH")))
+               (got (need (peer-call! e "SHM_IMPORT" (list b)) "SHM_IMPORT")))
+          (same-slot! got spec raw "shared memory")
+          (free! (env-peer e) (rt/tensorslot-handle got))
+          (need (peer-call! e "SHM_CLOSE" (list b)) "close consumer mapping"))
+        (need (call! e "SHM_CLOSE" (list a)) "close producer mapping"))
+      (need (call! e "SHM_UNLINK" (list (env-shm e))) "SHM_UNLINK"))
+    (check-shm-absent! e (spec-name spec))))
+
+;; Independently probe the POSIX name after the runtime reports a successful unlink.
+(def- check-shm-absent! ((e Env) (label str)) -> i64 !ffi
+  (let ((fd (x-shm-open (env-shm e) 2 0)))
+    (if (fx>= fd 0) (x-close fd) 0)
+    (check! (fx< fd 0) (cat label ": a /dev/shm object survived"))))
+
+;; Runs one dtype through every leg and insists the state ends the trip with no tensor left over.
+(def- chain! ((e Env) (spec Spec)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((n (fx* (rt/shape-numel (spec-shape spec)) (rt/dtype-size (spec-dt spec))))
+         (raw (rand-bytes n (spec-seed spec))) (before (live (env-st e))))
+    (hop-dlpack-shm! e spec raw
+      (hop-wire! e spec raw
+        (hop-checkpoint! e spec raw
+          (hop-numpy! e spec raw
+            (hop-gguf! e spec raw
+              (hop-safetensors! e spec raw (alloc! (env-st e) (spec-dt spec) (spec-shape spec) raw)))))))
+    (check! (fx= (live (env-st e)) before) (cat (spec-name spec) ": the chain leaked a tensor"))
+    (check! (fx= (live (env-peer e)) 0) (cat (spec-name spec) ": the peer state kept a tensor"))
+    1))
+
+;; Seven dtypes, with shapes chosen so each format sees something worth framing: rank three where the format
+;; allows it, uneven extents, and a U8 payload of exactly two q8_0 blocks.
+(def- chain-all! ((e Env)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let ((specs (list (make-spec "f32" (rt/DT-F32) (list 3 5) 101)
+                     (make-spec "f64" (rt/DT-F64) (list 2 3) 202)
+                     (make-spec "bf16" (rt/DT-BF16) (list 5 3) 303)
+                     (make-spec "f16" (rt/DT-F16) (list 4 7) 404)
+                     (make-spec "i32" (rt/DT-I32) (list 2 2 3) 505)
+                     (make-spec "i64" (rt/DT-I64) (list 3 3) 606)
+                     (make-spec "u8" (rt/DT-U8) (list 68) 707))))
+    (chain-loop! e specs 0)))
+
+;; Folds the chain over the dtype list and counts the dtypes that made it.
+(def- chain-loop! ((e Env) (specs (list Spec)) (n i64)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (if (null specs) n (chain-loop! e (cdr specs) (fx+ n (chain! e (car specs))))))
+
+;; ---- W4 quant-on-load, tokenizers and path confinement ----
+
+;; One weight value. Row one is all zeros on purpose, because a zero group has scale zero and that's the case
+;; where a quantizer that divides before checking produces nonsense codes.
+(def- weight ((i i64)) -> f64
+  (let ((r (fx/ i 256)) (c (fxmod i 256)))
+    (if (fx= r 1) 0.0
+      (f64* (f64 (fx+ r 1)) (nth (fxand c 7) '(-7.0 7.0 -2.5 -1.5 -0.5 0.5 1.5 2.5))))))
+
+;; Packs the weight fixture as little-endian F32.
+(def- weight-bytes ((out !strbuf) (i i64) (n i64)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (weight-bytes (strbuf-push-u32! out (f64->f32-bits (weight i))) (fx+ i 1) n)))
+
+;; A destination slot for a quantizing load.
+(def- dest! ((e Env) (dt i64) (n i64)) -> str !ffi
+  (str (rt/tensorslot-handle (need (rt/rt-tensor-alloc! (env-st e) dt (list n) nil) "alloc W4 destination"))))
+
+;; Bytes behind a handle given as text, which is how the W4 verbs name their destinations.
+(def- bytes-of ((e Env) (h str)) -> str !ffi
+  (slot-bytes (need (rt/rt-tensor-get (env-st e) (int h)) "W4 destination")))
+
+;; W4 isn't a parity format, since quantizing is lossy by design. What's checkable, and what a caller
+;; actually depends on, is that a slice load agrees exactly with the matching rows of a full load and that a
+;; zero row quantizes to the zero code instead of garbage.
+(def- test-w4! ((e Env)) -> i64 (!ffi !dyn)
+  (let* ((path (p e "w4.safetensors"))
+         (src (alloc! (env-st e) (rt/DT-F32) (list 4 256) (weight-bytes (strbuf-new 4096) 0 1024)))
+         (w (need (call! e "ST_SAVE_BEGIN" (list path)) "ST_SAVE_BEGIN")))
+    (need (call! e "ST_SAVE_ADD" (list w "weight" (str src))) "ST_SAVE_ADD")
+    (need (call! e "ST_SAVE_COMMIT" (list w)) "ST_SAVE_COMMIT")
+    (free! (env-st e) src)
+    (let* ((f (car (s/split-ws (need (call! e "ST_OPEN" (list path)) "ST_OPEN"))))
+           (pk (dest! e (rt/DT-U32) 512)) (sc (dest! e (rt/DT-F32) 32)) (cd (dest! e (rt/DT-U8) 512))
+           (cs (dest! e (rt/DT-U8) 256)) (ss (dest! e (rt/DT-F32) 16)))
+      (need (call! e "SAFETENSORS_LOAD_QUANT_W4" (list f pk sc cd "32" "weight")) "W4 full load")
+      (need (call! e "SAFETENSORS_LOAD_QUANT_W4_SLICE" (list f cs ss "32" "1" "2" "0" "256" "weight")) "W4 slice load")
+      (let ((codes (bytes-of e cd)) (scales (bytes-of e sc)))
+        (check! (equal (bytes-of e cs) (sub codes 128 384)) "W4 slice codes differ from the full load")
+        (check! (equal (bytes-of e ss) (sub scales 32 96)) "W4 slice scales differ from the full load")
+        (check! (equal (sub codes 128 256) (s/repeat (bytes-byte 136) 128)) "W4 zero row didn't quantize to the zero code")
+        (check! (fx> (len (bytes-of e pk)) 0) "W4 packed output is empty"))
+      (expect-err (call! e "SAFETENSORS_LOAD_QUANT_W4" (list f pk sc cd "16" "weight")) "W4 group of 16")
+      (expect-err (call! e "SAFETENSORS_LOAD_QUANT_W4_SLICE" (list f cs ss "32" "3" "2" "0" "256" "weight")) "W4 slice past the last row")
+      (need (call! e "ST_CLOSE" (list f)) "ST_CLOSE")
+      (free! (env-st e) (int pk))
+      (free! (env-st e) (int sc))
+      (free! (env-st e) (int cd))
+      (free! (env-st e) (int cs))
+      (free! (env-st e) (int ss))
+      0)))
+
+;; Both tokenizer formats, round-tripping binary text through a tensor, plus the hostile files they're fed
+;; in practice.
+(def- test-tokenizers! ((e Env)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let ((vp (p e "vocab.json")) (mp (p e "merges.txt")) (rp (p e "vocab.tiktoken")))
+    (write-file vp "{\"a\":9,\"b\":7,\"ab\":22,\"aba\":3}")
+    (write-file mp "#version: 0.2\na b\nab a\n")
+    (let* ((loaded (tcall! (tok/tokenizer-io-new) e "TOK_LOAD_BPE" (list vp mp)))
+           (ctx (car loaded)) (id (str (need (cdr loaded) "load BPE")))
+           (enc (need (cdr (tcall! ctx e "TOK_ENCODE" (list id "i32" "ababa"))) "encode BPE"))
+           (h (get enc "handle")))
+      (check! (fx= (need (cdr (tcall! ctx e "TOK_VOCAB_SIZE" (list id))) "vocab size") 4) "BPE vocab size")
+      (check! (equal (need (cdr (tcall! ctx e "TOK_DECODE" (list id (str h)))) "decode BPE") "ababa") "BPE round trip")
+      (free! (env-st e) h)
+      (write-file rp "YQ== 9\nYg== 7\nAA== 13\n/w== 44\n")
+      (let* ((loaded2 (tcall! ctx e "TOK_LOAD_TIKTOKEN" (list rp)))
+             (ctx2 (car loaded2)) (id2 (str (need (cdr loaded2) "load ranked")))
+             (text (cat "ab" (bytes-byte 0) (bytes-byte 255)))
+             (enc2 (need (cdr (tcall! ctx2 e "TOK_ENCODE" (list id2 "i64" text))) "encode ranked"))
+             (h2 (get enc2 "handle")))
+        (check! (equal (need (cdr (tcall! ctx2 e "TOK_DECODE" (list id2 (str h2)))) "decode ranked") text)
+                "ranked binary round trip")
+        (free! (env-st e) h2)
+        (fuzz-tokenizers! ctx2 e vp rp 0)))))
+
+;; Malformed tokenizer files: duplicate and negative ranks, broken base64, missing fields, a merge naming a
+;; token the vocabulary doesn't have, and vocabularies that aren't JSON at all.
+(def- bad-ranked () -> (list str)
+  (list "YQ== 9\nYg== 9\n" "@A== 9\n" "YQ== -1\n" "YQ==\n" "YQ== 9 extra\n" "YQ== nine\n"
+        " 9\n" "YQ== 99999999999999999999\n" (cat "YQ==" (bytes-byte 0) " 9\n") "==== 1\n"))
+
+;; Feeds each malformed file to the loaders and counts the refusals.
+(def- fuzz-tokenizers! ((ctx tok/TokenizerIo) (e Env) (vp str) (rp str) (n i64)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (fuzz-ranked! ctx e rp (bad-ranked)
+    (progn
+      (write-file (p e "merges.txt") "a z\n")
+      (expect-err (cdr (tcall! ctx e "TOK_LOAD_BPE" (list vp (p e "merges.txt")))) "merge for an unknown token")
+      (write-file vp "{\"a\":9,\"a\":7}")
+      (write-file (p e "merges.txt") "a a\n")
+      (expect-err (cdr (tcall! ctx e "TOK_LOAD_BPE" (list vp (p e "merges.txt")))) "duplicate vocabulary entry")
+      (write-file vp "not json at all")
+      (expect-err (cdr (tcall! ctx e "TOK_LOAD_BPE" (list vp (p e "merges.txt")))) "vocabulary that isn't JSON")
+      (fx+ n 3))))
+
+;; One refusal per malformed ranked file.
+(def- fuzz-ranked! ((ctx tok/TokenizerIo) (e Env) (rp str) (cases (list str)) (n i64)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (if (null cases) n
+    (progn
+      (write-file rp (car cases))
+      (expect-err (cdr (tcall! ctx e "TOK_LOAD_TIKTOKEN" (list rp)))
+                  (cat "malformed ranked vocabulary " (format-sexp (car cases))))
+      (fuzz-ranked! ctx e rp (cdr cases) (fx+ n 1)))))
+
+;; The exact refusal for a reserved location, shared by the focused cases and the fuzz batch.
+(def- reserved-msg () -> str
+  "path is outside allowed roots or names a reserved location or dot-file")
+
+;; One reserved leaf under a parent that really exists. Creating the parent matters more than it looks:
+;; over a missing directory, confinement comes back with ERR_IO whether or not the reserved-name check
+;; is there, so the old shape of this case would have passed with the check switched off entirely.
+(def- reserved-case! ((e Env) (leaf str)) -> i64 !ffi
+  (expect-error (pg/path-confine (cat "guard/" leaf) (env-dir e) nil) "ERR_INVALID_ARG" (reserved-msg)
+                (cat "reserved name guard/" leaf)))
+
+;; A confined regular file opens, while a symlink standing in for one doesn't, however it was validated.
+;; Reserved daemon names get a real parent directory and a control case beside them: the same directory
+;; happily confines an ordinary missing leaf, which leaves the reserved-name check as the only thing
+;; that can refuse rt.sock and its neighbours.
+(def- test-path-guard! ((e Env)) -> i64 (!ffi !fs)
+  (let ((link (p e "escape")))
+    (write-file (p e "real.bin") "payload")
+    (check! (fx= (x-symlink (p e "real.bin") link) 0) "create symlink fixture")
+    (let ((ref (need (pg/path-confine "real.bin" (env-dir e) nil) "confine regular file")))
+      (check! (and (pg/path-is-regular-file ref) (equal (pg/pathref-leaf ref) "real.bin")) "confined file identity")
+      (let ((fd (need (pg/path-open-regular ref) "open confined file")))
+        (check! (fx>= fd 0) "confined descriptor")
+        (x-close fd))
+      (pg/path-close! ref))
+    (expect-code (pg/path-confine "escape" (env-dir e) nil) "ERR_IO" "symlink leaf")
+    (check! (sh/mkdir-p (p e "guard")) "create the reserved-name parent directory")
+    (let ((ref (need (pg/path-confine "guard/ordinary.bin" (env-dir e) nil) "confine an ordinary leaf in guard")))
+      (check! (equal (pg/pathref-leaf ref) "ordinary.bin") "the guard directory itself confines fine")
+      (pg/path-close! ref))
+    (reserved-case! e "rt.sock")
+    (reserved-case! e "rpc.shm")
+    (reserved-case! e "bulk-7.bin")
+    (reserved-case! e "b_7.bin")
+    1))
+
+;; ---- Hostile-input fuzzing ----
+
+;; Leak bookkeeping around a whole batch: a loader can refuse every input and still be a problem if it keeps
+;; a slot or a descriptor each time, since that's how a server dies slowly instead of quickly.
+(def- no-leaks! ((e Env) (slots i64) (fds i64) (label str)) -> i64 (!ffi !fs-ro)
+  (check! (fx= (live (env-st e)) slots) (cat label ": refused inputs leaked tensor slots"))
+  (check! (fx= (fd-count) fds) (cat label ": refused inputs leaked descriptors")))
+
+;; Counts a batch and checks it left nothing behind.
+(def- batch ((e Env) (n i64) (slots i64) (fds i64) (label str)) -> i64 (!ffi !fs-ro !io)
+  (no-leaks! e slots fds label)
+  (print (cat "[PASS] fuzz " label ": " (str n) " malformed inputs refused, no slots or descriptors leaked"))
+  n)
+
+;; Safetensors prefixes. The format tiles its data section exactly, so no proper prefix of a valid file is
+;; itself valid, which makes this sweep exhaustive rather than sampled.
+(def- fuzz-st-prefixes! ((e Env) (path str) (wire str) (i i64) (n i64)) -> i64 (!ffi !dyn !fs)
+  (if (fx= i (len wire)) n
+    (progn
+      (write-file path (sub wire 0 i))
+      (expect-err (call! e "ST_OPEN" (list path)) (cat "safetensors prefix of " (str i) " bytes"))
+      (fuzz-st-prefixes! e path wire (fx+ i 1) (fx+ n 1)))))
+
+;; Header lengths an attacker would try: past the file, past the 64 MiB cap, and the top of the u64 range
+;; where a careless addition wraps around and looks small again.
+(def- fuzz-st-lengths! ((e Env) (path str) (wire str) (xs (list int)) (n i64)) -> i64 (!ffi !dyn !fs)
+  (if (null xs) n
+    (progn
+      (write-file path (patch wire 0 (bytes-u64 (car xs))))
+      (expect-err (call! e "ST_OPEN" (list path))
+                  (cat "safetensors oversized header length " (str (car xs))))
+      (fuzz-st-lengths! e path wire (cdr xs) (fx+ n 1)))))
+
+;; Trailing bytes and a header whose first byte isn't the opening brace the JSON parser requires.
+(def- fuzz-st-shapes! ((e Env) (path str) (wire str) (i i64) (seed i64) (n i64)) -> i64 (!ffi !dyn !fs)
+  (if (fx= i 16) n
+    (progn
+      (write-file path (if (fx< i 8)
+                         (cat wire (rand-bytes (fx+ 1 i) seed))
+                         (patch wire 8 (bytes-byte (fx+ 65 (fx- i 8))))))
+      (expect-err (call! e "ST_OPEN" (list path)) (cat "safetensors structural case " (str i)))
+      (fuzz-st-shapes! e path wire (fx+ i 1) (lcg seed) (fx+ n 1)))))
+
+;; GGUF prefixes up to the end of the tensor data, which the directory check catches because every tensor
+;; span has to lie inside the file. Past that point the file is only alignment padding, and a prefix that
+;; keeps the whole payload is a valid GGUF file rather than a malformed one.
+(def- fuzz-gguf-prefixes! ((e Env) (path str) (wire str) (end i64) (i i64) (n i64)) -> i64 (!ffi !dyn !fs)
+  (if (fx= i end) n
+    (progn
+      (write-file path (sub wire 0 i))
+      (expect-err (call! e "GGUF_OPEN" (list path)) (cat "GGUF prefix of " (str i) " bytes"))
+      (fuzz-gguf-prefixes! e path wire end (fx+ i 1) (fx+ n 1)))))
+
+;; GGUF header fields: magic, version, and tensor or metadata counts large enough to overflow a naive
+;; allocation or simply run off the end of the header.
+(def- fuzz-gguf-fields! ((e Env) (path str) (wire str) (i i64) (seed i64) (n i64)) -> i64 (!ffi !dyn !fs)
+  (if (fx= i 32) n
+    (let* ((kind (fxmod i 4)) (step (fx/ i 4))
+           (variant (fx+ (fx* step 256) (fxand (lcg seed) 255))))
+      (write-file path
+        (cond ((fx= kind 0) (corrupt wire (fxmod step 4) (fx+ (if (fx< step 4) 1 128) (fxmod variant 127))))
+              ((fx= kind 1) (patch wire 4 (bytes-u32 (fx+ 4 variant))))
+              ((fx= kind 2) (patch wire 8 (bytes-u64 (+ 1152921504606846976 variant))))
+              (t (patch wire 16 (bytes-u64 (- 18446744073709551615 variant))))))
+      (expect-err (call! e "GGUF_OPEN" (list path)) (cat "GGUF header field case " (str i)))
+      (fuzz-gguf-fields! e path wire (fx+ i 1) (lcg seed) (fx+ n 1)))))
+
+;; Checkpoint prefixes.
+(def- fuzz-ckpt-prefixes! ((e Env) (path str) (wire str) (i i64) (n i64)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (if (fx= i (len wire)) n
+    (progn
+      (write-file path (sub wire 0 i))
+      (expect-err (ccall! e "CKPT_LOAD" (list path)) (cat "checkpoint prefix of " (str i) " bytes"))
+      (fuzz-ckpt-prefixes! e path wire (fx+ i 1) (fx+ n 1)))))
+
+;; A corrupted byte at every offset of a checkpoint. The manifest CRC covers the header and descriptors and
+;; each tensor carries its own, so there's no offset where a flip can hide, and a load that allocated before
+;; noticing has to roll that allocation back.
+(def- fuzz-ckpt-flips! ((e Env) (path str) (wire str) (i i64) (seed i64) (n i64)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (if (fx= i (len wire)) n
+    (progn
+      (write-file path (corrupt wire i (delta seed)))
+      (expect-err (ccall! e "CKPT_LOAD" (list path)) (cat "checkpoint corruption at byte " (str i)))
+      (expect-err (ccall! e "CKPT_VERIFY" (list path)) (cat "checkpoint verify corruption at byte " (str i)))
+      (fuzz-ckpt-flips! e path wire (fx+ i 1) (lcg seed) (fx+ n 1)))))
+
+;; Recomputes a valid manifest CRC over the 36 header bytes before the field and the whole manifest
+;; body the header now describes. Structural cases need this: without it the checksum rejects every
+;; damaged manifest first, and the check the case was built for never runs at all.
+(def- ckpt-fix-crc ((wire str)) -> str
+  (let ((n (fx+ (bytes-u32-at wire 32) (fx* 88 (bytes-u32-at wire 12)))))
+    (patch wire 36 (bytes-u32 (crc32-ieee-str (crc32-ieee-str 0 wire 0 36) wire 40 n)))))
+
+;; Eight little-endian dimension words for one descriptor.
+(def- ckpt-dims ((xs (list i64))) -> str
+  (if (null xs) "" (cat (bytes-u64 (car xs)) (ckpt-dims (cdr xs)))))
+
+;; One structural case through all three readers, with the exact code and message. The manifest verb
+;; goes first on purpose, so a case the loader could only refuse later (an over-capacity count, say)
+;; still fails here rather than passing for the wrong reason.
+(def- ckpt-case! ((e Env) (path str) (wire str) (code str) (msg str) (label str)) -> i64
+  (!ffi !dyn !fs !fs-ro !io !try)
+  (write-file path wire)
+  (expect-error (ccall! e "CKPT_MANIFEST" (list path)) code msg (cat label " (manifest)"))
+  (expect-error (ccall! e "CKPT_VERIFY" (list path)) code msg (cat label " (verify)"))
+  (expect-error (ccall! e "CKPT_LOAD" (list path)) code msg (cat label " (load)"))
+  1)
+
+;; A descriptor for one empty U8 tensor, which stays valid however many copies a manifest holds.
+(def- ckpt-empty-desc () -> str
+  (cat (bytes-u32 (rt/DT-U8)) (bytes-u32 1) (bytes-u64 0) (bytes-u32 0) (bytes-u32 0)
+       (ckpt-dims '(0 0 0 0 0 0 0 0))))
+
+;; A checkpoint image around a chosen metadata length and descriptor block, before its CRC is fixed.
+(def- ckpt-image ((count i64) (meta str) (descs str) (payload str)) -> str
+  (cat "ALNCKPT1" (bytes-u32 1) (bytes-u32 count) (bytes-u64 3) (bytes-u64 1)
+       (bytes-u32 (len meta)) (bytes-u32 0) meta descs payload))
+
+;; Every structural check in the checkpoint reader, isolated. Each file carries a valid manifest CRC
+;; and breaks exactly one rule, and where the format allows it the rest of the file is made consistent
+;; with the damage (a rank of nine over eight dimensions whose product still matches the payload, a
+;; shape that agrees with a byte count running past end of file). Removing any one check therefore
+;; either lets the file load or changes the exact message, and both outcomes fail this suite.
+(def- fuzz-ckpt-structural! ((e Env) (path str) (wire str) (n i64)) -> i64
+  (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((d (fx+ 40 (bytes-u32-at wire 32)))
+         (desc (sub wire d (fx+ d 88)))
+         (payload (sub wire (fx+ d 88) (len wire)))
+         (bad "invalid or truncated checkpoint tensor descriptor")
+         (bounds "unknown version or invalid checkpoint manifest bounds"))
+    (ckpt-case! e path (ckpt-fix-crc (cat wire (bytes-byte 165))) "ERR_CKPT_FORMAT"
+                "unexpected trailing bytes in checkpoint" "checkpoint trailing byte")
+    (ckpt-case! e path
+      (ckpt-fix-crc (patch (patch (patch wire (fx+ d 4) (bytes-u32 1)) (fx+ d 8) (bytes-u64 20))
+                           (fx+ d 24) (ckpt-dims '(5 0 0 0 0 0 0 0))))
+      "ERR_CKPT_FORMAT" bad "checkpoint payload running past end of file")
+    (ckpt-case! e path
+      (ckpt-fix-crc (patch (patch wire (fx+ d 4) (bytes-u32 9))
+                           (fx+ d 24) (ckpt-dims '(2 2 1 1 1 1 1 1))))
+      "ERR_CKPT_FORMAT" bad "checkpoint rank of nine")
+    (ckpt-case! e path (ckpt-fix-crc (patch wire (fx+ d 20) (bytes-u32 1))) "ERR_CKPT_FORMAT" bad
+                "checkpoint reserved word set")
+    (ckpt-case! e path (ckpt-fix-crc (patch wire d (bytes-u32 99))) "ERR_CKPT_FORMAT" bad
+                "checkpoint dtype that doesn't exist")
+    (ckpt-case! e path
+      (ckpt-fix-crc (patch wire (fx+ d 24) (ckpt-dims '(2 2 1 0 0 0 0 0))))
+      "ERR_CKPT_FORMAT" "nonzero checkpoint dimension padding" "checkpoint dimension padding")
+    (ckpt-case! e path
+      (ckpt-fix-crc (patch wire (fx+ d 24) (ckpt-dims '(3 2 0 0 0 0 0 0))))
+      "ERR_CKPT_FORMAT" "checkpoint shape and byte length disagree" "checkpoint shape past its payload")
+    (ckpt-case! e path
+      (ckpt-fix-crc (patch wire (fx+ d 24) (ckpt-dims '(1 2 0 0 0 0 0 0))))
+      "ERR_CKPT_FORMAT" "checkpoint shape and byte length disagree" "checkpoint shape below its payload")
+    (ckpt-case! e path
+      (ckpt-fix-crc (patch wire (fx+ d 24) (bytes-u64 1152921504606846976)))
+      "ERR_CKPT_FORMAT" "checkpoint dimension overflows" "checkpoint dimension past the fixnum range")
+    (ckpt-case! e path (ckpt-fix-crc (patch wire 0 "ALNCKPT2")) "ERR_CKPT_FORMAT" bounds
+                "checkpoint magic from another format")
+    (ckpt-case! e path (ckpt-fix-crc (patch wire 8 (bytes-u32 2))) "ERR_CKPT_FORMAT" bounds
+                "checkpoint version two")
+    (ckpt-case! e path (ckpt-fix-crc (patch wire 16 (bytes-u64 1152921504606846976))) "ERR_CKPT_FORMAT"
+                bounds "checkpoint step past the fixnum range")
+    ;; The count and metadata caps get files that are otherwise completely valid, rather than a
+    ;; flipped field over a body that isn't there. 4097 empty tensors and a mebibyte plus one byte of
+    ;; metadata would both load happily if their cap went away.
+    (ckpt-case! e path (ckpt-fix-crc (ckpt-image 4097 "" (s/repeat (ckpt-empty-desc) 4097) ""))
+                "ERR_CKPT_FORMAT" bounds "checkpoint count of 4097 tensors")
+    (ckpt-case! e path (ckpt-fix-crc (ckpt-image 1 (s/repeat "m" 1048577) desc payload))
+                "ERR_CKPT_FORMAT" bounds "checkpoint metadata one byte past its cap")
+    (fx+ n 14)))
+
+;; Wire frames: every prefix, a corrupted byte at every offset, oversized lengths and trailing bytes. Frames
+;; arrive from a socket here in spirit, so they're the least trusted bytes in the suite.
+(def- fuzz-wire! ((frame str) (i i64) (seed i64) (n i64)) -> i64
+  (cond
+    ((fx< i (len frame))
+     (expect-err (wire/wire-decode-frame (sub frame 0 i)) (cat "wire prefix of " (str i) " bytes"))
+     (expect-err (wire/wire-decode-frame (corrupt frame i (delta seed))) (cat "wire corruption at byte " (str i)))
+     (fuzz-wire! frame (fx+ i 1) (lcg seed) (fx+ n 2)))
+    ((fx< i (fx+ (len frame) 16))
+     (let ((k (fx- i (len frame))))
+       (expect-err (wire/wire-decode-frame
+                     (if (fx< k 8)
+                       (patch frame 12 (cat (bytes-u32 (fx+ 1048576 (fx* k 268435456))) (bytes-u32 4294967295)))
+                       (cat frame (rand-bytes (fx+ 1 k) seed))))
+                   (cat "wire oversized or trailing case " (str k))))
+     (fuzz-wire! frame (fx+ i 1) (lcg seed) (fx+ n 1)))
+    (t n)))
+
+;; Strict argument parsers, which are the other half of the wire surface. These strings are malformed
+;; as syntax (junk suffixes, whitespace, half a float); sizes get their own batch below, since a string
+;; the scanner refuses never reaches a bound.
+(def- fuzz-wire-args! ((cases (list str)) (n i64)) -> i64
+  (if (null cases) n
+    (let ((x (car cases)))
+      (expect-err (wire/parse-f64-strict x) (cat "strict f64 " x))
+      (expect-err (wire/parse-i64-strict x) (cat "strict i64 " x))
+      (expect-err (wire/parse-u64-strict x) (cat "strict u64 " x))
+      (fuzz-wire-args! (cdr cases) (fx+ n 1)))))
+
+;; Overflow, reached through syntactically perfect input. A junk suffix or a stray space trips the
+;; scanner long before any bound, so every string here is a well-formed number or shape whose only
+;; fault is its size, and each one pins the exact code and message. The endpoints on either side get
+;; checked too, because a bound that's one too tight is just as wrong as no bound at all.
+(def- fuzz-overflow! ((n i64)) -> i64 !dyn
+  (check! (= (need (wire/parse-i64-strict "9223372036854775807") "i64 maximum") 9223372036854775807)
+          "i64 maximum changed")
+  (check! (= (need (wire/parse-i64-strict "-9223372036854775808") "i64 minimum") -9223372036854775808)
+          "i64 minimum changed")
+  (check! (= (need (wire/parse-u64-strict "18446744073709551615") "u64 maximum") 18446744073709551615)
+          "u64 maximum changed")
+  (check! (= (need (wire/parse-u64-strict "0xffffffffffffffff") "u64 hex maximum") 18446744073709551615)
+          "u64 hex maximum changed")
+  (check! (equal (need (wire/parse-shape-strict "1152921504606846975") "largest dimension")
+                 (list 1152921504606846975)) "largest dimension changed")
+  (check! (equal (need (wire/parse-shape-strict "1073741823,1073741824") "largest fitting product")
+                 (list 1073741823 1073741824)) "largest fitting shape product changed")
+  (check! (equal (need (wire/parse-shape-strict "1073741823,1073741825") "exact largest product")
+                 (list 1073741823 1073741825)) "a product of exactly 2^60 - 1 should be accepted")
+  (check! (equal (need (wire/parse-shape-strict "0,1152921504606846975") "empty shape")
+                 (list 0 1152921504606846975)) "an empty shape shouldn't be an overflow")
+  (check! (equal (need (wire/parse-shape-strict "1x2x3x4x5x6x7x8") "rank eight") '(1 2 3 4 5 6 7 8))
+          "rank eight changed")
+  (expect-error (wire/parse-i64-strict "9223372036854775808") "ERR_INVALID_ARG" "invalid or out-of-range i64"
+                "i64 one past the maximum")
+  (expect-error (wire/parse-i64-strict "-9223372036854775809") "ERR_INVALID_ARG" "invalid or out-of-range i64"
+                "i64 one past the minimum")
+  (expect-error (wire/parse-i64-strict "+9223372036854775808") "ERR_INVALID_ARG" "invalid or out-of-range i64"
+                "signed i64 one past the maximum")
+  (expect-error (wire/parse-i64-strict "99999999999999999999") "ERR_INVALID_ARG" "invalid or out-of-range i64"
+                "i64 with twenty nines")
+  (expect-error (wire/parse-u64-strict "18446744073709551616") "ERR_INVALID_ARG" "invalid or out-of-range u64"
+                "u64 one past the maximum")
+  (expect-error (wire/parse-u64-strict "+18446744073709551616") "ERR_INVALID_ARG" "invalid or out-of-range u64"
+                "signed u64 one past the maximum")
+  (expect-error (wire/parse-u64-strict "0x10000000000000000") "ERR_INVALID_ARG" "invalid or out-of-range u64"
+                "u64 hex one past the maximum")
+  (expect-error (wire/parse-u64-strict "0xfffffffffffffffff") "ERR_INVALID_ARG" "invalid or out-of-range u64"
+                "u64 with seventeen hex digits")
+  (expect-error (wire/parse-shape-strict "1152921504606846975,2") "ERR_SHAPE" "shape numel overflow"
+                "largest dimension doubled")
+  (expect-error (wire/parse-shape-strict "2,1152921504606846975") "ERR_SHAPE" "shape numel overflow"
+                "shape product overflowing on its last dimension")
+  (expect-error (wire/parse-shape-strict "1073741824x1073741824") "ERR_SHAPE" "shape numel overflow"
+                "two 2^30 dimensions")
+  (expect-error (wire/parse-shape-strict "1048576,1048576,1048576") "ERR_SHAPE" "shape numel overflow"
+                "three 2^20 dimensions")
+  (expect-error (wire/parse-shape-strict "1152921504606846976") "ERR_SHAPE" "invalid or out-of-range dimension"
+                "dimension one past the maximum")
+  (expect-error (wire/parse-shape-strict "2,1152921504606846976") "ERR_SHAPE" "invalid or out-of-range dimension"
+                "later dimension one past the maximum")
+  (expect-error (wire/parse-shape-strict "99999999999999999999") "ERR_SHAPE" "invalid or out-of-range dimension"
+                "dimension with twenty nines")
+  (expect-error (wire/parse-shape-strict "1,1,1,1,1,1,1,1,1") "ERR_SHAPE" "shape rank exceeds 8"
+                "shape of rank nine")
+  (expect-error (wire/parse-f64-strict "1e9999") "ERR_INVALID_ARG" "f64 overflow" "decimal f64 overflow")
+  (expect-error (wire/parse-f64-strict "0x1p1024") "ERR_INVALID_ARG" "f64 overflow" "hex f64 overflow")
+  (fx+ n 18))
+
+;; Hostile paths, one template per way out of a confined root that people actually try, with the generator
+;; varying the suffixes so no case is a repeat of its neighbour.
+(def- hostile-path ((i i64) (tag str)) -> str
+  (let ((kind (fxmod i 10)))
+    (cond ((fx= kind 0) (cat "../x" tag))
+          ((fx= kind 1) (cat "a/../../x" tag))
+          ((fx= kind 2) (cat "x" (bytes-byte 0) tag))
+          ((fx= kind 3) (cat ".secret" tag))
+          ((fx= kind 4) (cat "alien-ml-" tag))
+          ((fx= kind 5) (cat "d" tag "/rt.sock"))
+          ((fx= kind 6) (s/repeat "a" (fx+ 256 i)))
+          ((fx= kind 7) (cat "/etc/passwd" tag))
+          ((fx= kind 8) (cat "x" tag "/"))
+          (t (cat "x" tag "/.")))))
+
+;; Every hostile path has to be refused by confinement, not merely by the lexical check in front of it.
+;; The reserved-name template gets its parent directory created first and pins the exact error, because
+;; a missing parent refuses the path with ERR_IO even when nothing checks the leaf at all.
+(def- fuzz-paths! ((e Env) (i i64) (seed i64) (n i64)) -> i64 (!ffi !fs)
+  (if (fx= i 50) n
+    (let* ((tag (str (fxmod (lcg seed) 100000))) (path (hostile-path i tag)))
+      (if (fx= (fxmod i 10) 5)
+        (progn
+          (check! (sh/mkdir-p (p e (cat "d" tag))) (cat "create the parent of " path))
+          (expect-error (pg/path-confine path (env-dir e) nil) "ERR_INVALID_ARG" (reserved-msg)
+                        (cat "hostile path " (format-sexp path))))
+        (expect-err (pg/path-confine path (env-dir e) nil) (cat "hostile path " (format-sexp path))))
+      (fuzz-paths! e (fx+ i 1) (lcg seed) (fx+ n 1)))))
+
+;; Bad arguments to the verbs that take handles, offsets and names rather than files. A stale or invented
+;; handle must never be dereferenced, and an offset near the top of the range must never wrap into a small one.
+(def- fuzz-args! ((e Env) (h i64)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let ((path (p e "args.bin")))
+    (write-file path "0123456789")
+    (expect-err (bcall! e "BULK_FILE_READ" (list (str h) path "1152921504606846975")) "bulk read at the offset ceiling")
+    (expect-err (bcall! e "BULK_FILE_READ" (list (str h) path "-1")) "bulk read at a negative offset")
+    (expect-err (bcall! e "BULK_FILE_READ" (list "99999" path "0")) "bulk read into an invented handle")
+    (expect-err (bcall! e "BULK_COPY_SLOTS" (list (str h) (str h) "1" "15" "8")) "bulk copy past the slot")
+    (expect-err (call! e "DLPACK_EXPORT" (list "99999")) "DLPack export of an invented handle")
+    (expect-err (call! e "DLPACK_EXPORT" (list (str h) "2.0")) "DLPack version that doesn't exist")
+    (expect-err (call! e "DLPACK_IMPORT" (list "99999")) "DLPack import of an invented export")
+    (expect-err (call! e "SHM_CREATE" (list "/alien_ml_a/b" "64")) "shared-memory name with a slash")
+    (expect-err (call! e "SHM_CREATE" (list "/other_ns" "64")) "shared-memory name outside the namespace")
+    (expect-err (call! e "SHM_CREATE" (list (env-shm e) "1073741825")) "shared-memory capacity past the limit")
+    (expect-err (call! e "SHM_ATTACH" (list (cat (env-shm e) "_absent"))) "attach to a segment that isn't there")
+    (expect-err (call! e "SHM_IMPORT" (list "99999")) "shared-memory import of an invented mapping")
+    (expect-err (call! e "GGUF_SAVE" (list (p e "bad.gguf") "t" "99999")) "GGUF save of an invented handle")
+    (expect-err (ccall! e "CKPT_SAVE" (list (p e "bad.ckpt") "1" "0" "" "99999")) "checkpoint save of an invented handle")
+    14))
+
+;; NPY prefixes and trailing bytes. Both reader verbs see every case, since a metadata verb that waves a
+;; bad file through is a bug even when the loader behind it is careful.
+(def- fuzz-npy! ((e Env) (path str) (wire str) (i i64) (n i64)) -> i64 (!ffi !dyn !fs)
+  (if (fx> i (fx+ (len wire) 8)) n
+    (progn
+      (write-file path (if (fx< i (len wire))
+                         (sub wire 0 i)
+                         (cat wire (rand-bytes (fx+ 1 (fx- i (len wire))) (fx* i 31)))))
+      (expect-err (call! e "NPY_INFO" (list path)) (cat "NPY_INFO case " (str i)))
+      (expect-err (call! e "NPY_LOAD" (list path)) (cat "NPY_LOAD case " (str i)))
+      (fuzz-npy! e path wire (fx+ i 1) (fx+ n 1)))))
+
+;; NPY header fields: magic, version, and a header length that runs past the file.
+(def- fuzz-npy-fields! ((e Env) (path str) (wire str) (i i64) (seed i64) (n i64)) -> i64 (!ffi !dyn !fs)
+  (if (fx= i 24) n
+    (progn
+      (write-file path
+        (cond ((fx< i 8) (corrupt wire (fxmod i 8) (delta seed)))
+              ((fx< i 16) (patch wire 6 (bytes-byte (fx+ 4 (fxmod (lcg seed) 200)))))
+              (t (patch wire 8 (sub (bytes-u32 (fx+ 4096 (fxmod (lcg seed) 60000))) 0 2)))))
+      (expect-err (call! e "NPY_LOAD" (list path)) (cat "NPY header field case " (str i)))
+      (fuzz-npy-fields! e path wire (fx+ i 1) (lcg seed) (fx+ n 1)))))
+
+;; NPZ prefixes. The end-of-directory record sits at the very end, so any truncation loses it.
+(def- fuzz-npz-prefixes! ((e Env) (path str) (wire str) (i i64) (n i64)) -> i64 (!ffi !dyn !fs)
+  (if (fx= i (len wire)) n
+    (progn
+      (write-file path (sub wire 0 i))
+      (expect-err (call! e "NPZ_LOAD" (list path "t")) (cat "NPZ prefix of " (str i) " bytes"))
+      (fuzz-npz-prefixes! e path wire (fx+ i 1) (fx+ n 1)))))
+
+;; A corrupted byte at every payload offset of an archive member. The ZIP checksum is the only thing
+;; standing between these bytes and a tensor, and it runs in this process, so dropping that check from
+;; the linked module turns every case into a successful load.
+(def- fuzz-npz-crc! ((e Env) (path str) (wire str) (base i64) (i i64) (seed i64) (n i64))
+  -> i64 (!ffi !dyn !fs)
+  (if (fx= i 16) n
+    (progn
+      (write-file path (corrupt wire (fx+ base i) (delta seed)))
+      (expect-error (call! e "NPZ_LOAD" (list path "t")) "ERR_FORMAT" "ZIP CRC mismatch"
+                    (cat "NPZ payload corruption at byte " (str i)))
+      (fuzz-npz-crc! e path wire base (fx+ i 1) (lcg seed) (fx+ n 1)))))
+
+;; Hostile NumPy arguments: a version that doesn't exist, a key that climbs out of the archive, an
+;; invented handle and a member that isn't there.
+(def- fuzz-npy-args! ((e Env) (h i64)) -> i64 (!ffi !dyn)
+  (expect-err (call! e "NPY_SAVE" (list (p e "bad.npy") (str h) "4.0")) "NPY version that doesn't exist")
+  (expect-err (call! e "NPZ_SAVE" (list (p e "bad.npz") "../t" (str h))) "NPZ key that climbs out")
+  (expect-err (call! e "NPY_SAVE" (list (p e "bad.npy") "99999")) "NPY save of an invented handle")
+  (expect-err (call! e "NPZ_LOAD" (list (p e "fuzz.npz") "missing")) "NPZ member that isn't there")
+  4)
+
+;; Builds one valid array and one valid archive from the live fixture, then mutates copies of both.
+(def- numpy-fuzz! ((e Env) (h i64) (raw str) (slots i64) (fds i64)) -> i64 (!ffi !dyn !fs !fs-ro !io)
+  (let ((npp (p e "fuzz.npy")) (nzp (p e "fuzz.npz")))
+    (need (call! e "NPY_SAVE" (list npp (str h))) "NPY_SAVE")
+    (need (call! e "NPZ_SAVE" (list nzp "t" (str h))) "NPZ_SAVE")
+    (let* ((npw (read-file npp)) (nzw (read-file nzp)) (base (string-find nzw raw 0)))
+      (check! (fx>= base 0) "NPZ payload located for checksum cases")
+      (let* ((args (batch e (fuzz-npy-args! e h) slots fds "NumPy arguments"))
+             (a (batch e (fuzz-npy-fields! e npp npw 0 33 (fuzz-npy! e npp npw 0 0)) slots fds "NPY"))
+             (b (batch e (fuzz-npz-crc! e nzp nzw base 0 44 (fuzz-npz-prefixes! e nzp nzw 0 0)) slots fds "NPZ")))
+        (fx+ args (fx+ a b))))))
+
+;; Builds one valid file per format, then runs every batch against mutated copies of it. The source tensor
+;; stays live throughout, so the leak checks have a nonzero baseline to compare against.
+(def- fuzz-all! ((e Env)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((spec (make-spec "fuzz" (rt/DT-F32) (list 2 2) 4242)) (raw (rand-bytes 16 4242))
+         (h (alloc! (env-st e) (rt/DT-F32) (list 2 2) raw))
+         (slots (live (env-st e))) (fds (fd-count))
+         (stp (p e "fuzz.safetensors")) (ggp (p e "fuzz.gguf")) (ckp (p e "fuzz.ckpt")))
+    (let ((w (need (call! e "ST_SAVE_BEGIN" (list stp)) "ST_SAVE_BEGIN")))
+      (need (call! e "ST_SAVE_ADD" (list w "t" (str h))) "ST_SAVE_ADD")
+      (need (call! e "ST_SAVE_COMMIT" (list w)) "ST_SAVE_COMMIT"))
+    (need (call! e "GGUF_SAVE" (list ggp "t" (str h))) "GGUF_SAVE")
+    (need (ccall! e "CKPT_SAVE" (list ckp "3" "1" "meta" (str h))) "CKPT_SAVE")
+    (let* ((stw (read-file stp)) (ggw (read-file ggp)) (ckw (read-file ckp))
+           (frame (need (wire/wire-encode-frame 827609665 99 "PING" raw) "wire fixture"))
+           (a (batch e (fuzz-st-shapes! e stp stw 0 11
+                         (fuzz-st-lengths! e stp stw
+                           (list 0 1 67108865 1152921504606846976 18446744073709551615 18446744073709551608 4294967296 999999)
+                           (fuzz-st-prefixes! e stp stw 0 0)))
+                     slots fds "safetensors"))
+           (b (batch e (fuzz-gguf-fields! e ggp ggw 0 22 (fuzz-gguf-prefixes! e ggp ggw (fx+ (string-find ggw raw 0) (len raw)) 0 0)) slots fds "GGUF"))
+           (c (numpy-fuzz! e h raw slots fds))
+           (f (batch e (fuzz-ckpt-structural! e ckp ckw (fuzz-ckpt-flips! e ckp ckw 0 55 (fuzz-ckpt-prefixes! e ckp ckw 0 0))) slots fds "checkpoint"))
+           (g (batch e (fuzz-overflow! (fuzz-wire-args!
+                         (list "" "12x" " 1" "1 " "1_000" "0x" "18446744073709551616x" "--1" "1..2"
+                               "nan(payload)" "infinitude" "1,2" "1e" ".")
+                         (fuzz-wire! frame 0 66 0)))
+                     slots fds "wire frames and arguments"))
+           (i (batch e (fuzz-paths! e 0 77 0) slots fds "path confinement"))
+           (j (batch e (fuzz-args! e h) slots fds "handles, offsets and names")))
+      (free! (env-st e) h)
+      (fx+ a (fx+ b (fx+ c (fx+ f (fx+ g (fx+ i j)))))))))
+
+;; ---- Suite ----
+
+;; The combined IO registry.
+(def- registry! () -> rt/VerbRegistry (!ffi !fs !try !dyn)
+  (ireg/register-io-verbs! (rt/verb-registry-new)))
+
+;; Runs the parity chain, then the modules the chain can't carry, then the fuzz batches. Teardown goes
+;; through io-teardown-all!, and the descriptor count afterwards is the proof that it closed everything.
+(def- suite! ((dir str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((fds (fd-count)) (suffix (sub dir (fx- (len dir) 6) (len dir)))
+         (e (make-env (registry!) (rt/rt-state-new 1) (rt/rt-state-new 1) dir (cat "/alien_ml_io_fuzz_" suffix))))
+    (check! (fx>= (length (rt/verb-names (env-reg e))) 50) "combined registry is missing IO verbs")
+    (let* ((dtypes (chain-all! e))
+           (_w (test-w4! e))
+           (tok-cases (batch e (test-tokenizers! e) 0 fds "tokenizers"))
+           (_p (test-path-guard! e))
+           (fuzz (fx+ tok-cases (fuzz-all! e))))
+      (print (cat "[PASS] parity: " (str dtypes) " dtypes (f32 f64 bf16 f16 i32 i64 u8) byte-identical through "
+                  "safetensors, GGUF, NPY, NPZ, checkpoint, wire frame, DLPack and shared memory; "
+                  "BF16 carried as U8 in NPY and NPZ, U8 carried as GGUF q8_0"))
+      (print "[PASS] W4 quant-on-load slice equals the full load, both tokenizer formats round-trip, confinement refuses symlinks")
+      (check! (fx>= fuzz 1200) (cat "only " (str fuzz) " fuzz cases ran"))
+      (need (ireg/io-teardown-all! (env-st e)) "producer IO teardown")
+      (need (ireg/io-teardown-all! (env-peer e)) "peer IO teardown")
+      (no-leaks! e 0 fds "suite")
+      (check! (fx= (live (env-peer e)) 0) "the suite leaked a peer tensor")
+      (check-shm-absent! e "suite")
+      (rt/rt-state-destroy! (env-peer e))
+      (rt/rt-state-destroy! (env-st e))
+      (print (cat "[PASS] test_parity_io_fuzz: " (str fuzz) " malformed inputs, every one a structured err, "
+                  "no leaked tensors, descriptors or /dev/shm objects"))
+      0)))
+
+;; Use the path guard's private /tmp namespace even when the runner sets TMPDIR elsewhere. The temp
+;; directory helper removes all fixtures on exit, and its cleanup is the suite's only use of !exec:
+;; no compiler or child program takes part in any case.
+(def main () -> i64 (!ffi !dyn !fs !fs-ro !io !exec !try)
+  (sh/with-temp-dir-in "/tmp" "alien_ml_io_fuzz" suite!))
