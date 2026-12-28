@@ -37,18 +37,13 @@
     vec-sidecar-mapped-import-id vec-sidecar-has-mapped-p vec-sidecar-collect-live-checked)
 
   (import result :as res)
+  (import macros :only (let-result))
   (import common_util :as _cu)
   (import db.types :as dbt)
   (import db.vector :as dv)
   (import db_mobile.codec :as cd)
+  (import db_mobile.search_util :as su)
   (import db_mobile.vector_seg_view :as vsv)
-
-  ;; Forward the error payload (the success type can change across a step), evaluate expr once
-  ;; and keep body in tail position.
-  (defmacro with-ok (name expr body)
-    `(match ,expr
-       ((res/Err e#) (res/Err e#))
-       ((res/Ok ,name) ,body)))
 
   ;; Minimum allowed vector dimension (section 8.2).
   (def VEC-MIN-DIM () -> i64 1)
@@ -251,6 +246,14 @@
         (f32-vec-set out1 i 0.0)
         out1)))
 
+  ;; Bind the finite cosine scale in the packing caller without boxing it in a Result.
+  (defmacro with-cosine-scale (n2 inv body)
+    `(let ((norm# ,n2))
+       (if (or (not (vsv/f64-finite-p norm#)) (f64< norm# (VEC-COSINE-MIN-NORM2)))
+         (res/Err (VecDegenerate))
+         (let ((,inv (f64/ 1.0 (det-sqrt norm#))))
+           (if (vsv/f64-finite-p ,inv) ,body (res/Err (VecDegenerate)))))))
+
   ;; Pack L2-normalized canonical f32 lanes into affine !f32-vec (tail-rec).
   (def- pack-f32-scaled ((v (vec f64)) (i i64) (dim i64) (inv f64) (out !f32-vec)) -> f32-vec
     (if (fx>= i dim)
@@ -273,15 +276,11 @@
       ((or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM))) (res/Err (VecBadDim)))
       ((not (fx= (vec-len raw) dim)) (res/Err (VecBadDim)))
       (t
-       (with-ok n2 (check-lanes-norm2 raw 0 dim 0.0)
+       (let-result ((n2 (check-lanes-norm2 raw 0 dim 0.0)))
          (match metric
            ((MetricCosine)
-            (if (or (not (vsv/f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
-              (res/Err (VecDegenerate))
-              (let ((inv (f64/ 1.0 (det-sqrt n2))))
-                (if (not (vsv/f64-finite-p inv))
-                  (res/Err (VecDegenerate))
-                  (res/Ok (pack-f32-scaled raw 0 dim inv (f32-vec-make dim 0.0)))))))
+            (with-cosine-scale n2 inv
+              (res/Ok (pack-f32-scaled raw 0 dim inv (f32-vec-make dim 0.0)))))
            (_ (res/Ok (pack-f32-unscaled raw 0 dim (f32-vec-make dim 0.0)))))))))
 
   ;; Zero-branch IEEE-754 bit-exact lane invalidity bit (bit 63 == 1 iff NaN, +-Inf, |x| > 2^30, or -0.0).
@@ -318,7 +317,7 @@
   (def vec-validate-canon-f32 ((metric VecMetric) (dim i64) (fv f32-vec)) -> (res/Result bool VecErr)
     (if (not (fx= (f32-vec-len fv) dim))
       (res/Err (VecBadDim))
-      (with-ok n2 (check-canon-f32-loop fv 0 dim 0.0 0)
+      (let-result ((n2 (check-canon-f32-loop fv 0 dim 0.0 0)))
         (match metric
           ((MetricCosine) (if (cosine-unit-norm2-p dim n2) (res/Ok t) (res/Err (VecDegenerate))))
           (_ (res/Ok t))))))
@@ -751,7 +750,7 @@
   ;; Set or replace canonical vector for pk with row incarnation token `tok` in O(1):
   ;; checks domain, cosine norm, AND promotion-safe physical bytes (including `ShardMapped` bytes & tombstones).
   (def vec-put ((vs VecSidecar) (pk i64) (raw (vec f64)) (tok VecToken)) -> (res/Result VecSidecar VecErr)
-    (with-ok fv (vec-validate-and-canon (vecsidecar-metric vs) (vecsidecar-dim vs) raw)
+    (let-result ((fv (vec-validate-and-canon (vecsidecar-metric vs) (vecsidecar-dim vs) raw)))
       (let* ((vs0 (vec-delete vs pk))
              (d0 (vecsidecar-delta vs0))
              (next-d-live (fx+ (vecdelta-live-count d0) 1))
@@ -772,29 +771,29 @@
   ;; Shard Promotion (hnsw-build-batch), Delta Compaction & Bounded Shard Rebuild
   ;; ---------------------------------------------------------------------------
 
-  ;; Collect live delta `(slot, pk, vec)` entries up to `cap` in write order, returning `(taken . next-scan-slot)`.
-  (def- collect-delta-live ((d VecDelta) (sl i64) (end-sl i64) (cap i64)
-                            (acc (list (pair i64 (pair i64 f32-vec)))))
-      -> (pair (list (pair i64 (pair i64 f32-vec))) i64)
+  ;; Collect up to `cap` live delta rows in write order and return the next slot to scan.
+  (def- collect-delta-live ((d VecDelta) (sl i64) (end-sl i64) (cap i64) (pm (map i64 PkEntry))
+                            (acc (list (pair i64 (pair VecToken f32-vec)))))
+      -> (pair (list (pair i64 (pair VecToken f32-vec))) i64)
     (cond
       ((or (fx>= sl end-sl) (fx<= cap 0)) (cons (reverse acc) sl))
-      ((has (vecdelta-deleted d) sl) (collect-delta-live d (fx+ sl 1) end-sl cap acc))
-      (t (let* ((cid (fx/ sl (VEC-CHUNK-CAP)))
+      ((has (vecdelta-deleted d) sl) (collect-delta-live d (fx+ sl 1) end-sl cap pm acc))
+      (t (let* ((ch (get (vecdelta-chunks d) (fx/ sl (VEC-CHUNK-CAP))))
                 (off (fxmod sl (VEC-CHUNK-CAP)))
-                (ch (get (vecdelta-chunks d) cid))
                 (pk (vec-ref (deltachunk-pks ch) off))
+                (tok (pkentry-token (get pm pk)))
                 (fv (vec-ref (deltachunk-vecs ch) off)))
-           (collect-delta-live d (fx+ sl 1) end-sl (fx- cap 1) (cons (cons sl (cons pk fv)) acc))))))
+           (collect-delta-live d (fx+ sl 1) end-sl (fx- cap 1) pm
+                              (cons (cons pk (cons tok fv)) acc))))))
 
-  ;; Compact any remaining live delta entries from `sl..end-sl` into a fresh dense VecDelta + updated pk-map.
+  ;; Compact remaining live entries into a dense delta and update their locations.
   (def- compact-rem-delta ((old VecDelta) (sl i64) (end-sl i64) (dim i64)
                            (nd VecDelta) (pm (map i64 PkEntry))) -> (pair VecDelta (map i64 PkEntry))
     (cond
       ((fx>= sl end-sl) (cons nd pm))
       ((has (vecdelta-deleted old) sl) (compact-rem-delta old (fx+ sl 1) end-sl dim nd pm))
-      (t (let* ((cid (fx/ sl (VEC-CHUNK-CAP)))
+      (t (let* ((ch (get (vecdelta-chunks old) (fx/ sl (VEC-CHUNK-CAP))))
                 (off (fxmod sl (VEC-CHUNK-CAP)))
-                (ch (get (vecdelta-chunks old) cid))
                 (pk (vec-ref (deltachunk-pks ch) off))
                 (fv (vec-ref (deltachunk-vecs ch) off))
                 (dp (delta-append nd pk fv dim))
@@ -802,92 +801,69 @@
            (compact-rem-delta old (fx+ sl 1) end-sl dim (car dp)
                               (put pm pk (make-pkentry (LocDelta (cdr dp)) tok)))))))
 
-  ;; Fill affine `!vec i64` of PKs for shard build (O(n), 100% tail-recursive).
-  (def- fill-shard-pks ((es (list (pair i64 (pair i64 f32-vec)))) (i i64) (out (!vec i64))) -> (vec i64)
-    (if (null es) out (fill-shard-pks (cdr es) (fx+ i 1) (vec-set out i (car (cdr (car es)))))))
-
-  ;; Fill affine `!vec f32-vec` of canonical vectors for shard build (O(n), 100% tail-recursive).
-  (def- fill-shard-vecs ((es (list (pair i64 (pair i64 f32-vec)))) (i i64) (out (!vec f32-vec))) -> (vec f32-vec)
-    (if (null es) out (fill-shard-vecs (cdr es) (fx+ i 1) (vec-set out i (cdr (cdr (car es)))))))
-
-  ;; Update pk-map locations for entries promoted into shard `sid` (100% tail-recursive).
-  (def- apply-promote-locs ((es (list (pair i64 (pair i64 f32-vec)))) (sid i64) (slot i64)
-                            (pm (map i64 PkEntry))) -> (map i64 PkEntry)
+  ;; Fill the shard inputs and update PK locations in one pass over canonical rows.
+  (def- fill-shard-rows ((es (list (pair i64 (pair VecToken f32-vec)))) (sid i64) (i i64)
+                         (pks (!vec i64)) (fvs (!vec f32-vec)) (pm (map i64 PkEntry)))
+      -> (values (vec i64) (vec f32-vec) (map i64 PkEntry))
     (if (null es)
-      pm
-      (let* ((pk (car (cdr (car es))))
-             (old-tok (pkentry-token (get pm pk))))
-        (apply-promote-locs (cdr es) sid (fx+ slot 1) (put pm pk (make-pkentry (LocShard sid slot) old-tok))))))
+      (values pks fvs pm)
+      (let* ((e (car es)) (pk (car e)) (tok (car (cdr e))) (fv (cdr (cdr e))))
+        (fill-shard-rows (cdr es) sid (fx+ i 1) (vec-set pks i pk) (vec-set fvs i fv)
+                         (put pm pk (make-pkentry (LocShard sid i) tok))))))
+
+  ;; Build a heap shard from canonical rows while preserving input order and tokens.
+  (def- build-one-shard ((es (list (pair i64 (pair VecToken f32-vec)))) (metric VecMetric) (dim i64)
+                         (sid i64) (pm (map i64 PkEntry))) -> (pair VecShard (map i64 PkEntry))
+    (let ((n (len es)))
+      (bind (pks fvs pm1) (fill-shard-rows es sid 0 (vec-make n 0) (vec-make n (f32-vec-make dim 0.0)) pm)
+        (let ((hnsw (dv/hnsw-build-batch (metric-to-dv metric) dim (VEC-DEFAULT-M) (VEC-DEFAULT-EF-CON) fvs)))
+          (cons (vec-shard-make sid hnsw pks (map) n) pm1)))))
+
+  ;; Drop storage for a delta with no rows to promote.
+  (def- clear-sidecar-delta ((vs VecSidecar)) -> VecSidecar
+    (make-vecsidecar (vecsidecar-metric vs) (vecsidecar-dim vs) (vecsidecar-max-bytes vs)
+                     (vecsidecar-next-shard-id vs) (vecsidecar-live-count vs)
+                     (vecsidecar-shard-alloc-slots vs) (vecsidecar-pk-map vs)
+                     (vecsidecar-shards vs) (empty-vec-delta)))
 
   ;; Promote up to one shard's capacity of live flat-delta entries into a new single-copy immutable HNSW shard,
   ;; compacting all dead delta chunks/tombstones even when delta live count is 0 or partial (section 8.2).
   (def vec-promote-delta ((vs VecSidecar)) -> VecSidecar
     (let* ((d (vecsidecar-delta vs))
            (dlive (vecdelta-live-count d)))
-      (cond
-        ((fx<= dlive 0)
-         (if (fx<= (vecdelta-next-slot d) 0)
-           vs
-           (make-vecsidecar (vecsidecar-metric vs) (vecsidecar-dim vs) (vecsidecar-max-bytes vs)
-                            (vecsidecar-next-shard-id vs) (vecsidecar-live-count vs)
-                            (vecsidecar-shard-alloc-slots vs) (vecsidecar-pk-map vs)
-                            (vecsidecar-shards vs) (empty-vec-delta))))
-        (t
-         (let* ((dim (vecsidecar-dim vs))
-                (cap (vec-shard-cap-for-dim dim))
-                (col (collect-delta-live d 0 (vecdelta-next-slot d) cap nil))
-                (es (car col))
-                (scan-end (cdr col))
-                (n (len es)))
-           (if (fx<= n 0)
-             (make-vecsidecar (vecsidecar-metric vs) dim (vecsidecar-max-bytes vs)
-                              (vecsidecar-next-shard-id vs) (vecsidecar-live-count vs)
-                              (vecsidecar-shard-alloc-slots vs) (vecsidecar-pk-map vs)
-                              (vecsidecar-shards vs) (empty-vec-delta))
-             (let* ((sid (vecsidecar-next-shard-id vs))
-                    (pks (fill-shard-pks es 0 (vec-make n 0)))
-                    (vecs (fill-shard-vecs es 0 (vec-make n (f32-vec-make dim 0.0))))
-                    (hnsw (dv/hnsw-build-batch (metric-to-dv (vecsidecar-metric vs)) dim
-                                               (VEC-DEFAULT-M) (VEC-DEFAULT-EF-CON) vecs))
-                    (sh (vec-shard-make sid hnsw pks (map) n))
-                    (pm1 (apply-promote-locs es sid 0 (vecsidecar-pk-map vs)))
-                    (rem-live (fx- dlive n))
-                    (rem-pr (if (fx<= rem-live 0)
-                              (cons (empty-vec-delta) pm1)
-                              (compact-rem-delta d scan-end (vecdelta-next-slot d) dim (empty-vec-delta) pm1))))
-               (make-vecsidecar (vecsidecar-metric vs) dim (vecsidecar-max-bytes vs) (fx+ sid 1)
-                                (vecsidecar-live-count vs) (fx+ (vecsidecar-shard-alloc-slots vs) n)
-                                (cdr rem-pr) (cons sh (vecsidecar-shards vs)) (car rem-pr)))))))))
+      (if (fx<= dlive 0)
+        (if (fx<= (vecdelta-next-slot d) 0) vs (clear-sidecar-delta vs))
+        (let* ((dim (vecsidecar-dim vs))
+               (cap (vec-shard-cap-for-dim dim))
+               (col (collect-delta-live d 0 (vecdelta-next-slot d) cap (vecsidecar-pk-map vs) nil))
+               (es (car col))
+               (scan-end (cdr col))
+               (n (len es)))
+          (if (fx<= n 0)
+            (clear-sidecar-delta vs)
+            (let* ((sid (vecsidecar-next-shard-id vs))
+                   (built (build-one-shard es (vecsidecar-metric vs) dim sid (vecsidecar-pk-map vs)))
+                   (sh (car built))
+                   (pm1 (cdr built))
+                   (rem-live (fx- dlive n))
+                   (rem-pr (if (fx<= rem-live 0)
+                             (cons (empty-vec-delta) pm1)
+                             (compact-rem-delta d scan-end (vecdelta-next-slot d) dim (empty-vec-delta) pm1))))
+              (make-vecsidecar (vecsidecar-metric vs) dim (vecsidecar-max-bytes vs) (fx+ sid 1)
+                               (vecsidecar-live-count vs) (fx+ (vecsidecar-shard-alloc-slots vs) n)
+                               (cdr rem-pr) (cons sh (vecsidecar-shards vs)) (car rem-pr))))))))
 
-  ;; Collect live `(slot, pk, vec)` entries of one single-copy heap VecShard from its HNSW slab (100% tail-recursive).
-  (def- collect-shard-live ((sh VecShard) (dim i64) (i i64) (n i64) (acc (list (pair i64 (pair i64 f32-vec)))))
-      -> (list (pair i64 (pair i64 f32-vec)))
+  ;; Collect live shard rows in ordinal order with the tokens from the PK map.
+  (def- collect-shard-live ((sh VecShard) (dim i64) (i i64) (n i64) (pm (map i64 PkEntry))
+                            (acc (list (pair i64 (pair VecToken f32-vec)))))
+      -> (list (pair i64 (pair VecToken f32-vec)))
     (cond
       ((fx>= i n) (reverse acc))
-      ((has (vec-shard-deleted sh) i) (collect-shard-live sh dim (fx+ i 1) n acc))
-      (t (let ((pk (vec-ref (vec-shard-pks sh) i))
-               (fv (shard-get-vec sh i dim)))
-           (collect-shard-live sh dim (fx+ i 1) n (cons (cons i (cons pk fv)) acc))))))
-
-  ;; Re-key pk-map locations for rebuilt/merged shard `sid` (100% tail-recursive).
-  (def- rekey-rebuilt-pks ((es (list (pair i64 (pair i64 f32-vec)))) (sid i64) (slot i64) (pm (map i64 PkEntry)))
-      -> (map i64 PkEntry)
-    (if (null es)
-      pm
-      (let* ((pk (car (cdr (car es))))
-             (tok (pkentry-token (get pm pk))))
-        (rekey-rebuilt-pks (cdr es) sid (fx+ slot 1) (put pm pk (make-pkentry (LocShard sid slot) tok))))))
-
-  ;; Build one fresh single-copy heap VecShard from collected live entries (never re-normalizing lanes).
-  (def- build-one-shard ((es (list (pair i64 (pair i64 f32-vec)))) (metric VecMetric) (dim i64)
-                         (sid i64) (pm (map i64 PkEntry))) -> (pair VecShard (map i64 PkEntry))
-    (let* ((n (len es))
-           (pks (fill-shard-pks es 0 (vec-make n 0)))
-           (vecs (fill-shard-vecs es 0 (vec-make n (f32-vec-make dim 0.0))))
-           (hnsw (dv/hnsw-build-batch (metric-to-dv metric) dim (VEC-DEFAULT-M) (VEC-DEFAULT-EF-CON) vecs))
-           (sh (vec-shard-make sid hnsw pks (map) n))
-           (pm1 (rekey-rebuilt-pks es sid 0 pm)))
-      (cons sh pm1)))
+      ((has (vec-shard-deleted sh) i) (collect-shard-live sh dim (fx+ i 1) n pm acc))
+      (t (let* ((pk (vec-ref (vec-shard-pks sh) i))
+                (tok (pkentry-token (get pm pk)))
+                (fv (shard-get-vec sh i dim)))
+           (collect-shard-live sh dim (fx+ i 1) n pm (cons (cons pk (cons tok fv)) acc))))))
 
   ;; Pass 1 of bounded maintenance: drop or rebuild AT MOST ONE heap shard with 0 live or > 25% deleted slots.
   (def- rebuild-one-del-shard ((shs (list VecShard)) (metric VecMetric) (dim i64) (nsid i64)
@@ -905,7 +881,7 @@
               ((fx<= live 0)
                (values t (rev-app-shards acc (cdr shs)) pm nsid (fx- 0 tot)))
               ((fx> (fx* del-c 4) tot)
-               (let* ((es (collect-shard-live sh dim 0 tot nil))
+               (let* ((es (collect-shard-live sh dim 0 tot pm nil))
                       (bp (build-one-shard es metric dim nsid pm))
                       (n (len es)))
                  (values t (rev-app-shards acc (cons (car bp) (cdr shs))) (cdr bp) (fx+ nsid 1) (fx- n tot))))
@@ -927,8 +903,8 @@
             (if (and (fx> comb 0) (fx<= comb cap))
               (let* ((t1 (vec-len (vec-shard-pks s1)))
                      (t2 (vec-len (vec-shard-pks s2)))
-                     (e1 (collect-shard-live s1 dim 0 t1 nil))
-                     (e2 (collect-shard-live s2 dim 0 t2 nil))
+                     (e1 (collect-shard-live s1 dim 0 t1 pm nil))
+                     (e2 (collect-shard-live s2 dim 0 t2 pm nil))
                      (es (append e1 e2))
                      (bp (build-one-shard es metric dim nsid pm))
                      (n (len es)))
@@ -1109,11 +1085,11 @@
         (rescore-shard-cands (cdr cands) pks metric dim rw slab q (cons (make-vechit pk dist) acc)))))
 
   ;; Exact flat scan over live & allowed slots of one heap shard reading directly from its slab (zero copy, tail-rec).
-  (def- scan-shard-exact ((pks (vec i64)) (del (map i64 bool)) (i i64) (n i64) (metric VecMetric) (dim i64) (rw i64)
+  (def- scan-shard-exact ((pks (vec i64)) (del (? (map i64 bool))) (i i64) (n i64) (metric VecMetric) (dim i64) (rw i64)
                           (slab f32-vec) (q f32-vec) (allowed (? (map i64 bool))) (acc (list VecHit))) -> (list VecHit)
     (cond
       ((fx>= i n) acc)
-      ((map-has del i) (scan-shard-exact pks del (fx+ i 1) n metric dim rw slab q allowed acc))
+      ((and (not (null del)) (map-has del i)) (scan-shard-exact pks del (fx+ i 1) n metric dim rw slab q allowed acc))
       (t (let ((pk (vec-ref pks i)))
            (if (or (null allowed) (map-has allowed pk))
              (let ((d (vec-scalar-dist-slab metric dim q slab (fx* i rw))))
@@ -1145,7 +1121,7 @@
                (cond
                  (exact
                   (query-shards-loop (cdr shs) metric dim rw q k ef t allowed
-                                     (scan-shard-exact pks del 0 n metric dim rw slab q allowed acc)))
+                                     (scan-shard-exact pks (if (fx= (map-len del) 0) nil del) 0 n metric dim rw slab q allowed acc)))
                  ((and (null allowed) (fx= (map-len del) 0))
                   (let* ((k-sh (if (fx> k n) n k))
                          (ef-sh (if (fx> ef n) n ef))
@@ -1233,15 +1209,11 @@
   (def- vec-validate-and-canon-mv-reals ((metric VecMetric) (dim i64) (raw str) (qpos i64)) -> (res/Result f32-vec VecErr)
     (if (or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM)))
       (res/Err (VecBadDim))
-      (with-ok n2 (check-mv-lanes-norm2 raw qpos 0 dim 0.0)
+      (let-result ((n2 (check-mv-lanes-norm2 raw qpos 0 dim 0.0)))
         (match metric
           ((MetricCosine)
-           (if (or (not (vsv/f64-finite-p n2)) (f64< n2 (VEC-COSINE-MIN-NORM2)))
-             (res/Err (VecDegenerate))
-             (let ((inv (f64/ 1.0 (det-sqrt n2))))
-               (if (not (vsv/f64-finite-p inv))
-                 (res/Err (VecDegenerate))
-                 (res/Ok (pack-mv-f32-scaled raw qpos 0 dim inv (f32-vec-make dim 0.0)))))))
+           (with-cosine-scale n2 inv
+             (res/Ok (pack-mv-f32-scaled raw qpos 0 dim inv (f32-vec-make dim 0.0)))))
           (_ (res/Ok (pack-mv-f32-unscaled raw qpos 0 dim (f32-vec-make dim 0.0))))))))
 
   ;; Search local vector sidecar `vs` using a pre-canonicalized `f32-vec` query `qv`.
@@ -1249,21 +1221,32 @@
                           (allowed (? (map i64 bool)))) -> (res/Result (list VecHit) VecErr)
     (let* ((shards (vecsidecar-shards vs))
            (d (vecsidecar-delta vs))
-           (end-sl (vecdelta-next-slot d)))
-      (if (and (null shards) (fx= end-sl 0))
-        (res/Ok nil)
-        (let* ((m (vecsidecar-metric vs))
-               (dim (vecsidecar-dim vs))
-               (rw (padded-row-width dim)))
-          (with-ok h1 (query-shards-loop shards m dim rw qv k ef-search exact allowed nil)
-            (let ((tombs (vecdelta-deleted d)))
-              (res/Ok
-                (sort-hits
-                  (if (fx= end-sl 0)
-                    h1
-                    (scan-delta-exact (vecdelta-chunks d) (if (fx= (map-len tombs) 0) nil tombs)
-                      0 end-sl m dim qv allowed h1))
-                  nil k))))))))
+           (end-sl (vecdelta-next-slot d))
+           (single (if (and (not (null shards)) (null (cdr shards)) (fx= end-sl 0)) (car shards) nil))
+           (view (if (null single) nil (vec-shard-view single)))
+           (bitmap (if (null single) nil (vec-shard-ov-bm single))))
+      (cond
+        ((and (null shards) (fx= end-sl 0)) (res/Ok nil))
+        ((and (not (null single)) (not (null view)) (not (null bitmap)))
+         (if (fx<= (vecshard-live-count single) 0)
+           (res/Ok nil)
+           ;; A lone mapped shard returns its hits in the final score and PK order.
+           (match (vsv/vseg-search view bitmap (vec-shard-ov-count single) qv k ef-search exact allowed)
+             ((res/Err _) (res/Err (VecBadSegment)))
+             ((res/Ok hits) (res/Ok (reverse (append-vseg-hits hits nil)))))))
+        (t
+         (let* ((m (vecsidecar-metric vs))
+                (dim (vecsidecar-dim vs))
+                (rw (padded-row-width dim)))
+           (let-result ((h1 (query-shards-loop shards m dim rw qv k ef-search exact allowed nil)))
+             (let ((tombs (vecdelta-deleted d)))
+               (res/Ok
+                 (sort-hits
+                   (if (fx= end-sl 0)
+                     h1
+                     (scan-delta-exact (vecdelta-chunks d) (if (fx= (map-len tombs) 0) nil tombs)
+                       0 end-sl m dim qv allowed h1))
+                   nil k)))))))))
 
   ;; Zero-intermediate search directly from ADMQ tagged `MvReal` bytes at `raw[qpos..qpos+dim*9)`.
   (def vec-search-mv-reals ((vs VecSidecar) (raw str) (qpos i64) (qdim i64) (k i64) (ef-search i64)
@@ -1273,7 +1256,7 @@
       ((not (fx= qdim (vecsidecar-dim vs))) (res/Err (VecBadDim)))
       ((or (fx< qpos 0) (fx> (fx* qdim 9) (fx- (len raw) qpos))) (res/Err (VecBadArg)))
       (t
-       (with-ok qv (vec-validate-and-canon-mv-reals (vecsidecar-metric vs) qdim raw qpos)
+       (let-result ((qv (vec-validate-and-canon-mv-reals (vecsidecar-metric vs) qdim raw qpos)))
          (vec-search-canon vs qv k ef-search exact nil)))))
 
   ;; Search local vector sidecar `vs` for top-k nearest vectors (section 8.3):
@@ -1283,7 +1266,7 @@
     (cond
       ((or (fx< k 1) (fx< ef-search 1)) (res/Err (VecBadArg)))
       (t
-       (with-ok qv (vec-validate-and-canon (vecsidecar-metric vs) (vecsidecar-dim vs) query)
+       (let-result ((qv (vec-validate-and-canon (vecsidecar-metric vs) (vecsidecar-dim vs) query)))
          (vec-search-canon vs qv k ef-search exact allowed)))))
 
   ;; Accumulate Reciprocal Rank Fusion scores `1.0 / (rrf-k + rank)` over the first 100 raw input positions
@@ -1328,31 +1311,7 @@
   (def- tag-to-metric ((t0 i64)) -> (? VecMetric)
     (cond ((fx= t0 1) (MetricL2)) ((fx= t0 2) (MetricIP)) ((fx= t0 3) (MetricCosine)) (t nil)))
 
-  ;; Push signed 61-bit i64 in canonical LE 8-byte two's complement into sb.
-  (def- push-i64-le! ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx>= n 0)
-      (strbuf-push-u64! sb n)
-      (let ((lo (fxand n 4294967295))
-            (hi (fxor (fxand (fxshr n 32) 4294967295) 4026531840)))
-        (strbuf-push-u32! (strbuf-push-u32! sb lo) hi))))
-
-  ;; Decode signed 61-bit i64 at byte offset `off` without BigInt overflow (returns `(values val ok?)`).
-  (def- read-i64-le ((raw str) (off i64)) -> (values i64 bool)
-    (let* ((lo (bytes-u32-at raw off))
-           (hi (bytes-u32-at raw (fx+ off 4)))
-           (top (fxshr hi 28)))
-      (cond
-        ((fx= top 0) (values (fxor lo (fxshl hi 32)) t))
-        ((fx= top 15) (values (fx+ (dbt/DB-I61-MIN) (fxor lo (fxshl (fxand hi 268435455) 32))) t))
-        (t (values 0 nil)))))
-
-  ;; Push canonical f32 lanes of `fv` as exact 4-byte IEEE-754 binary32 LE words into sb (tail-rec).
-  (def- push-lanes-loop! ((fv f32-vec) (i i64) (dim i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i dim)
-      sb
-      (push-lanes-loop! fv (fx+ i 1) dim (strbuf-push-f32! sb (f32-vec-ref fv i)))))
-
-  ;; Lookup canonical `f32-vec` for delta slot `sl` (returns nil if absent).
+  ;; Read a canonical delta row by slot, returning nil when its chunk is absent.
   (def- delta-get-vec ((d VecDelta) (sl i64)) -> (? f32-vec)
     (let* ((cid (fx/ sl (VEC-CHUNK-CAP)))
            (off (fxmod sl (VEC-CHUNK-CAP)))
@@ -1367,98 +1326,42 @@
       (t (find-shard (cdr shs) sid))))
 
   ;; Push `dim` canonical f32 lanes directly from HNSW slab at `base` (zero intermediate f32-vec copy; tail-rec).
-  (def- push-slab-lanes-loop! ((slab f32-vec) (base i64) (i i64) (dim i64) (sb !strbuf)) -> !strbuf
+  (def- push-slab-lanes-loop! ((sb !strbuf) (slab f32-vec) (base i64) (i i64) (dim i64)) -> !strbuf
     (if (fx>= i dim)
       sb
-      (push-slab-lanes-loop! slab base (fx+ i 1) dim (strbuf-push-f32! sb (f32-vec-ref slab (fx+ base i))))))
+      (push-slab-lanes-loop! (strbuf-push-f32! sb (f32-vec-ref slab (fx+ base i))) slab base (fx+ i 1) dim)))
 
-  ;; GF(2) 32x32 matrix-vector product over reflected CRC32C polynomials (tail-rec).
-  (def- gf2-mat-vec ((mat (vec i64)) (v i64) (i i64) (acc i64)) -> i64
-    (if (fx= v 0)
-      acc
-      (gf2-mat-vec mat (fxshr v 1) (fx+ i 1)
-                   (if (fx= (fxand v 1) 1) (fxxor acc (vec-ref mat i)) acc))))
+  ;; Inline the record prefix into the row encoder to keep the buffer affine.
+  (defmacro push-admv-row! (sb pk tok slab base dim)
+    `(let (((prefix# !strbuf)
+            (cd/push-i61! (cd/push-i61! (cd/push-i61! ,sb ,pk) (vectoken-a ,tok)) (vectoken-b ,tok))))
+       (push-slab-lanes-loop! prefix# ,slab ,base 0 ,dim)))
 
-  ;; Fill squared GF(2) 32x32 matrix row-by-row (tail-rec).
-  (def- gf2-mat-sq-loop ((mat (vec i64)) (i i64) (out (!vec i64))) -> (vec i64)
-    (if (fx>= i 32)
-      out
-      (gf2-mat-sq-loop mat (fx+ i 1) (vec-set out i (gf2-mat-vec mat (vec-ref mat i) 0 0)))))
-
-  ;; Square a 32x32 GF(2) matrix.
-  (def- gf2-mat-sq ((mat (vec i64))) -> (vec i64) (gf2-mat-sq-loop mat 0 (vec-make 32 0)))
-
-  ;; Build initial 1-bit Castagnoli (0x82F63B78) zero-extension GF(2) matrix (tail-rec).
-  (def- gf2-init-odd-loop ((i i64) (out (!vec i64))) -> (vec i64)
-    (if (fx>= i 32)
-      out
-      (gf2-init-odd-loop (fx+ i 1) (vec-set out i (fxshl 1 (fx- i 1))))))
-
-  ;; Iterative matrix-squaring loop combining crc1 followed by len2 zero bytes (tail-rec).
-  (def- crc32c-combine-loop ((crc1 i64) (len2 i64) (odd (vec i64))) -> i64
-    (if (fx<= len2 0)
-      crc1
-      (let* ((even (gf2-mat-sq odd))
-             (c1 (if (fx= (fxand len2 1) 1) (gf2-mat-vec even crc1 0 0) crc1))
-             (l1 (fxshr len2 1)))
-        (if (fx<= l1 0)
-          c1
-          (let* ((odd2 (gf2-mat-sq even))
-                 (c2 (if (fx= (fxand l1 1) 1) (gf2-mat-vec odd2 c1 0 0) c1)))
-            (crc32c-combine-loop c2 (fxshr l1 1) odd2))))))
-
-  ;; Combine Castagnoli CRC32C(A) and CRC32C(B) where len(B) == len2, bit-exact with bytes-crc32c(A || B).
-  (def- crc32c-combine ((crc1 i64) (crc2 i64) (len2 i64)) -> i64
-    (if (fx<= len2 0)
-      (fxand crc1 4294967295)
-      (let* ((odd0 (gf2-init-odd-loop 1 (vec-set (vec-make 32 0) 0 2197175160)))
-             (even0 (gf2-mat-sq odd0))
-             (odd1 (gf2-mat-sq even0)))
-        (fxand (fxxor (crc32c-combine-loop (fxand crc1 4294967295) len2 odd1) (fxand crc2 4294967295))
-               4294967295))))
-
-  ;; Encode up to `rem` sorted entries into a small nursery `!strbuf` (zero-copy shard slab read; tail-rec).
-  (def- encode-chunk-loop! ((pks (list i64)) (rem i64) (vs VecSidecar) (dim i64) (rw i64) (cb !strbuf))
-      -> (values (list i64) str)
-    (if (or (null pks) (fx<= rem 0))
-      (values pks (strbuf-to-str cb))
+  ;; Write the live rows in PK order into the pre-sized output buffer.
+  (def- encode-admv-rows! ((pks (list i64)) (vs VecSidecar) (dim i64) (rw i64) (sb !strbuf)) -> !strbuf
+    (if (null pks)
+      sb
       (let* ((pk (car pks))
              (pe (get (vecsidecar-pk-map vs) pk))
              (tok (pkentry-token pe)))
-        (match (pkentry-loc pe)
-          ((LocDelta slot)
-           (let ((fv (delta-get-vec (vecsidecar-delta vs) slot)))
-             (if (null fv)
-               (encode-chunk-loop! (cdr pks) (fx- rem 1) vs dim rw cb)
-               (let* (((cb1 !strbuf) (push-i64-le! cb pk))
-                      ((cb2 !strbuf) (push-i64-le! cb1 (vectoken-a tok)))
-                      ((cb3 !strbuf) (push-i64-le! cb2 (vectoken-b tok)))
-                      ((cb4 !strbuf) (push-lanes-loop! fv 0 dim cb3)))
-                 (encode-chunk-loop! (cdr pks) (fx- rem 1) vs dim rw cb4)))))
-          ((LocShard sid slot)
-           (let ((sh (find-shard (vecsidecar-shards vs) sid)))
-             (if (or (null sh) (vec-shard-mapped-p sh))
-               (encode-chunk-loop! (cdr pks) (fx- rem 1) vs dim rw cb)
-               (let* ((slab (dv/hnsw-flat (vec-shard-hnsw sh)))
-                      (base (fx* slot rw))
-                      ((cb1 !strbuf) (push-i64-le! cb pk))
-                      ((cb2 !strbuf) (push-i64-le! cb1 (vectoken-a tok)))
-                      ((cb3 !strbuf) (push-i64-le! cb2 (vectoken-b tok)))
-                      ((cb4 !strbuf) (push-slab-lanes-loop! slab base 0 dim cb3)))
-                 (encode-chunk-loop! (cdr pks) (fx- rem 1) vs dim rw cb4)))))))))
+        (encode-admv-rows! (cdr pks) vs dim rw
+          (match (pkentry-loc pe)
+            ((LocDelta slot)
+             (let ((fv (delta-get-vec (vecsidecar-delta vs) slot)))
+               (if (null fv) sb (push-admv-row! sb pk tok fv 0 dim))))
+            ((LocShard sid slot)
+             (let ((sh (find-shard (vecsidecar-shards vs) sid)))
+               (if (or (null sh) (vec-shard-mapped-p sh)) sb
+                 (push-admv-row! sb pk tok (dv/hnsw-flat (vec-shard-hnsw sh)) (fx* slot rw) dim)))))))))
 
-  ;; Stream entries in ~32 KiB nursery chunks into ONE pre-sized `!strbuf` while updating Castagnoli CRC32C via
-  ;; `crc32c-combine`, appending the 4-byte CRC in place for a zero-copy final `strbuf-to-str` (tail-rec).
-  (def- stream-encode-chunks! ((pks (list i64)) (batch-n i64) (entry-b i64) (vs VecSidecar) (dim i64) (rw i64)
-                               (crc i64) (sb !strbuf)) -> str
-    (if (null pks)
-      (strbuf-to-str (strbuf-push-u32! sb crc))
-      (bind (rest chunk) (encode-chunk-loop! pks batch-n vs dim rw (strbuf-new (fx* batch-n entry-b)))
-        (let* ((clen (len chunk))
-               (ccrc (if (fx> clen 0) (bytes-crc32c chunk 0 clen) 0))
-               (crc1 (if (fx> clen 0) (crc32c-combine crc ccrc clen) crc))
-               ((sb1 !strbuf) (if (fx> clen 0) (strbuf-push-str! sb chunk) sb)))
-          (stream-encode-chunks! rest batch-n entry-b vs dim rw crc1 sb1)))))
+  ;; Write the common ADMV header before writing rows.
+  (def- push-admv-header! ((sb !strbuf) (metric VecMetric) (dim i64) (count i64)) -> !strbuf
+    (strbuf-push-u32!
+      (strbuf-push-u16!
+        (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! sb "ADMV") (VEC-SEG-VERSION))
+                           (metric-to-tag metric))
+        dim)
+      count))
 
   ;; Encode all live logical vectors of `vs` into canonical 4-byte-lane `ADMV` v1 segment bytes + CRC32C (section 8.4).
   ;; Routes mapped-backed sidecars through `vec-seg-encode-checked` so mapped rows are never omitted.
@@ -1471,54 +1374,44 @@
              (cnt (vecsidecar-live-count vs))
              (dim (vecsidecar-dim vs))
              (rw (padded-row-width dim))
-             (entry-b (fx+ 24 (fx* dim 4)))
-             (batch-n0 (fx/ 32768 entry-b))
-             (batch-n (if (fx< batch-n0 1) 1 batch-n0))
-             (exact-len (fx+ 16 (fx* cnt entry-b)))
-             ((hb0 !strbuf) (strbuf-new 12))
-             ((hb1 !strbuf) (strbuf-push-str! hb0 "ADMV"))
-             ((hb2 !strbuf) (strbuf-push-byte! hb1 (VEC-SEG-VERSION)))
-             ((hb3 !strbuf) (strbuf-push-byte! hb2 (metric-to-tag (vecsidecar-metric vs))))
-             ((hb4 !strbuf) (strbuf-push-u16! hb3 dim))
-             ((hb5 !strbuf) (strbuf-push-u32! hb4 cnt))
-             (hdr (strbuf-to-str hb5))
-             (hcrc (bytes-crc32c hdr 0 12))
-             ((sb0 !strbuf) (strbuf-new exact-len))
-             ((sb1 !strbuf) (strbuf-push-str! sb0 hdr)))
-        (stream-encode-chunks! pks batch-n entry-b vs dim rw hcrc sb1))))
+             (exact-len (fx+ 16 (fx* cnt (fx+ 24 (fx* dim 4)))))
+             ((body !strbuf) (encode-admv-rows! pks vs dim rw
+                               (push-admv-header! (strbuf-new exact-len) (vecsidecar-metric vs) dim cnt)))
+             (crc (let ((unsealed (strbuf-to-str body)))
+                    (bytes-crc32c unsealed 0 (len unsealed)))))
+        (strbuf-to-str (strbuf-push-u32! body crc)))))
 
-  ;; Read `dim` 4-byte IEEE-754 f32 LE words into canonical `f32-vec`, rejecting NaN/Inf, -0.0, and |x| > 2^30,
-  ;; and returning `(f32-vec . f64-squared-norm)` (100% tail-recursive).
-  (def- decode-lanes-loop ((raw str) (off i64) (i i64) (dim i64) (n2 f64) (out !f32-vec))
-      -> (res/Result (pair f32-vec f64) VecErr)
-    (if (fx>= i dim)
-      (res/Ok (cons out n2))
-      (let ((u (bytes-u32-at raw off)))
-        (if (or (fx= u 2147483648) (fx= (fxand u 2139095040) 2139095040))
-          (res/Err (VecBadSegment))
-          (let ((x (bytes-f32-at raw off)))
-            (if (or (not (vsv/f64-finite-p x)) (f64> (vsv/f64-abs x) (VEC-MAX-LANE-MAG)))
-              (res/Err (VecBadSegment))
-              (decode-lanes-loop raw (fx+ off 4) (fx+ i 1) dim (f64+ n2 (f64* x x))
-                                 (f32-vec-set out i x))))))))
+  ;; Validate canonical f32 lanes and keep the left-to-right norm for cosine rows.
+  ;; Negative is reserved for invalid input, since a squared norm cannot be negative.
+  (def- admv-row-norm2 ((raw str) (off i64) (end i64) (cosine bool) (n2 f64)) -> f64
+    (if (fx>= off end)
+      n2
+      (let ((bits (bytes-u32-at raw off)))
+        (cond
+          ((or (fx= bits 2147483648) (fx> (fxand bits 2147483647) 1317011456)) -1.0)
+          (cosine
+           (let ((x (bytes-f32-at raw off)))
+             (admv-row-norm2 raw (fx+ off 4) end cosine (f64+ n2 (f64* x x)))))
+          (t (admv-row-norm2 raw (fx+ off 4) end cosine n2))))))
 
   ;; Decode `rem` entries from `ADMV` body in strictly ascending PK order and check cosine unit-norm invariant.
-  (def- decode-entries-loop ((raw str) (off i64) (rem i64) (metric VecMetric) (dim i64) (has-p bool) (prev-pk i64)
+  (def- decode-entries-loop ((raw str) (off i64) (rem i64) (cosine bool) (dim i64) (has-p bool) (prev-pk i64)
                              (acc (list (pair i64 (pair VecToken f32-vec)))))
       -> (res/Result (list (pair i64 (pair VecToken f32-vec))) VecErr)
     (if (fx<= rem 0)
       (res/Ok (reverse acc))
-      (bind (pk ok0) (read-i64-le raw off)
-        (bind (ta ok1) (read-i64-le raw (fx+ off 8))
-          (bind (tb ok2) (read-i64-le raw (fx+ off 16))
+      (bind (pk ok0) (cd/read-i61 raw off)
+        (bind (ta ok1) (cd/read-i61 raw (fx+ off 8))
+          (bind (tb ok2) (cd/read-i61 raw (fx+ off 16))
             (if (or (not ok0) (not ok1) (not ok2) (and has-p (fx<= pk prev-pk)))
               (res/Err (VecBadSegment))
-              (with-ok pr (decode-lanes-loop raw (fx+ off 24) 0 dim 0.0 (f32-vec-make dim 0.0))
-                (let ((fv (car pr)) (n2 (cdr pr)))
-                  (if (match metric ((MetricCosine) (not (cosine-unit-norm2-p dim n2))) (_ nil))
-                    (res/Err (VecBadSegment))
-                    (decode-entries-loop raw (fx+ off (fx+ 24 (fx* dim 4))) (fx- rem 1) metric dim t pk
-                                         (cons (cons pk (cons (make-vectoken ta tb) fv)) acc)))))))))))
+              (let* ((start (fx+ off 24))
+                     (next (fx+ start (fxshl dim 2)))
+                     (n2 (admv-row-norm2 raw start next cosine 0.0)))
+                (if (or (f64< n2 0.0) (and cosine (not (cosine-unit-norm2-p dim n2))))
+                  (res/Err (VecBadSegment))
+                  (decode-entries-loop raw next (fx- rem 1) cosine dim t pk
+                    (cons (cons pk (cons (make-vectoken ta tb) (bytes-to-f32-vec raw start dim))) acc))))))))))
 
   ;; Decode and CRC-verify `ADMV` v1 logical vector segment bytes, returning `(metric . (dim . entries))`.
   (def vec-seg-decode ((raw str))
@@ -1541,7 +1434,7 @@
                 (let ((need (cd/add-u60 12 (cd/mul-u60 cnt (fx+ 24 (fx* dim 4))))))
                   (if (not (fx= need body-len))
                     (res/Err (VecBadSegment))
-                    (with-ok es (decode-entries-loop raw 12 cnt m dim nil 0 nil)
+                    (let-result ((es (decode-entries-loop raw 12 cnt (match m ((MetricCosine) t) (_ nil)) dim nil 0 nil)))
                       (res/Ok (cons m (cons dim es)))))))))))))
 
   ;; Validate every recovery entry for unique PK, exact dim, canonical lanes, and cosine unit norm (tail-rec).
@@ -1554,24 +1447,8 @@
              (fv (cdr (cdr e))))
         (if (has seen pk)
           (res/Err (VecBadArg))
-          (with-ok _ (vec-validate-canon-f32 metric dim fv)
+          (let-result ((_ (vec-validate-canon-f32 metric dim fv)))
             (validate-dec-entries (cdr es) metric dim (put seen pk t) (fx+ cnt 1)))))))
-
-  ;; Fill affine `!vec i64` of PKs from decoded recovery entries (100% tail-recursive).
-  (def- fill-dec-pks ((es (list (pair i64 (pair VecToken f32-vec)))) (i i64) (out (!vec i64))) -> (vec i64)
-    (if (null es) out (fill-dec-pks (cdr es) (fx+ i 1) (vec-set out i (car (car es))))))
-
-  ;; Fill affine `!vec f32-vec` of canonical vectors from decoded recovery entries (100% tail-recursive).
-  (def- fill-dec-vecs ((es (list (pair i64 (pair VecToken f32-vec)))) (i i64) (out (!vec f32-vec))) -> (vec f32-vec)
-    (if (null es) out (fill-dec-vecs (cdr es) (fx+ i 1) (vec-set out i (cdr (cdr (car es)))))))
-
-  ;; Populate pk-map entries for shard `sid` from decoded recovery entries (100% tail-recursive).
-  (def- fill-dec-pm ((es (list (pair i64 (pair VecToken f32-vec)))) (sid i64) (slot i64) (pm (map i64 PkEntry)))
-      -> (map i64 PkEntry)
-    (if (null es)
-      pm
-      (let* ((e (car es)) (pk (car e)) (tok (car (cdr e))))
-        (fill-dec-pm (cdr es) sid (fx+ slot 1) (put pm pk (make-pkentry (LocShard sid slot) tok))))))
 
   ;; Split leading n entries from decoded list (100% tail-recursive).
   (def- split-dec-entries ((es (list (pair i64 (pair VecToken f32-vec)))) (n i64)
@@ -1590,13 +1467,8 @@
       (let* ((sp (split-dec-entries es cap nil))
              (batch (car sp))
              (rest (cdr sp))
-             (n (len batch))
-             (pks (fill-dec-pks batch 0 (vec-make n 0)))
-             (vecs (fill-dec-vecs batch 0 (vec-make n (f32-vec-make dim 0.0))))
-             (hnsw (dv/hnsw-build-batch (metric-to-dv metric) dim (VEC-DEFAULT-M) (VEC-DEFAULT-EF-CON) vecs))
-             (sh (vec-shard-make nsid hnsw pks (map) n))
-             (pm1 (fill-dec-pm batch nsid 0 pm)))
-        (build-shards-from-dec rest metric dim cap (fx+ nsid 1) pm1 (cons sh acc)))))
+             (built (build-one-shard batch metric dim nsid pm)))
+        (build-shards-from-dec rest metric dim cap (fx+ nsid 1) (cdr built) (cons (car built) acc)))))
 
   ;; Populate pk-map entries for a pre-built heap shard sh using per-PK token map toks, rejecting duplicate live PKs
   ;; and returning (res/Ok (cons live-cnt pm)) or (res/Err (VecBadSegment)) (tail-rec).
@@ -1640,7 +1512,7 @@
                     (not (fx= (dv/hnsw-slot-count h) n))
                     (not (fx= (dv/hnsw-deleted-count h) 0)))
               (res/Err (VecBadSegment))
-              (with-ok pr (fill-shard-pm sh 0 n toks 0 pm)
+              (let-result ((pr (fill-shard-pm sh 0 n toks 0 pm)))
                 (let ((sh-live (car pr)) (pm1 (cdr pr)))
                   (if (or (not (fx= sh-live (vecshard-live-count sh)))
                           (not (fx= (len (vec-shard-deleted sh)) (fx- n sh-live))))
@@ -1704,65 +1576,27 @@
              ((res/Ok mrows) (res/Ok (append (convert-mapped-rows mrows nil) pm-ents)))))
           (_ (res/Ok pm-ents))))))
 
-  ;; Merge two ascending `(pk . (VecToken . f32-vec))` runs (tail-rec).
-  (def- merge-ent-asc ((a (list (pair i64 (pair VecToken f32-vec)))) (b (list (pair i64 (pair VecToken f32-vec))))
-                       (acc (list (pair i64 (pair VecToken f32-vec))))) -> (list (pair i64 (pair VecToken f32-vec)))
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((fx<= (car (car a)) (car (car b))) (merge-ent-asc (cdr a) b (cons (car a) acc)))
-      (t (merge-ent-asc a (cdr b) (cons (car b) acc)))))
+  ;; Compare snapshot entries by ascending PK while keeping equal entries in input order.
+  (def- cmp-entry-pk ((a (pair i64 (pair VecToken f32-vec))) (b (pair i64 (pair VecToken f32-vec)))) -> i64
+    (cond ((fx< (car a) (car b)) -1) ((fx> (car a) (car b)) 1) (t 0)))
 
-  ;; Wrap entries into singleton runs (tail-rec).
-  (def- ents-to-runs ((xs (list (pair i64 (pair VecToken f32-vec))))
-                      (acc (list (list (pair i64 (pair VecToken f32-vec))))))
-      -> (list (list (pair i64 (pair VecToken f32-vec))))
-    (if (null xs) (reverse acc) (ents-to-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Merge adjacent pairs of entry runs (tail-rec).
-  (def- merge-ent-pairs ((rs (list (list (pair i64 (pair VecToken f32-vec)))))
-                         (acc (list (list (pair i64 (pair VecToken f32-vec))))))
-      -> (list (list (pair i64 (pair VecToken f32-vec))))
-    (cond
-      ((null rs) (reverse acc))
-      ((null (cdr rs)) (reverse (cons (car rs) acc)))
-      (t (merge-ent-pairs (cdr (cdr rs)) (cons (merge-ent-asc (car rs) (car (cdr rs)) nil) acc)))))
-
-  ;; Sort `(pk . (VecToken . f32-vec))` entries ascending by pk (tail-rec).
-  (def- sort-ents-asc ((rs (list (list (pair i64 (pair VecToken f32-vec))))))
-      -> (list (pair i64 (pair VecToken f32-vec)))
-    (cond ((null rs) nil) ((null (cdr rs)) (car rs)) (t (sort-ents-asc (merge-ent-pairs rs nil)))))
-
-  ;; Push sorted `(pk . (VecToken . f32-vec))` entries into ADMV body strbuf (tail-rec).
+  ;; Push sorted snapshot entries into the ADMV body.
   (def- push-admv-ents! ((es (list (pair i64 (pair VecToken f32-vec)))) (dim i64) (sb !strbuf)) -> !strbuf
     (if (null es)
       sb
-      (let* ((e (car es)) (pk (car e)) (tok (car (cdr e))) (fv (cdr (cdr e)))
-             ((s1 !strbuf) (push-i64-le! sb pk))
-             ((s2 !strbuf) (push-i64-le! s1 (vectoken-a tok)))
-             ((s3 !strbuf) (push-i64-le! s2 (vectoken-b tok)))
-             ((s4 !strbuf) (push-lanes-loop! fv 0 dim s3)))
-        (push-admv-ents! (cdr es) dim s4))))
+      (let ((e (car es)))
+        (push-admv-ents! (cdr es) dim (push-admv-row! sb (car e) (car (cdr e)) (cdr (cdr e)) 0 dim)))))
 
   ;; Checked `ADMV` v1 encoder supporting `ShardMapped` (validates every live mapped row, fails closed on `VecBadSegment`).
   (def vec-seg-encode-checked ((vs VecSidecar)) -> (res/Result str VecErr)
     (if (not (vec-sidecar-has-mapped-p vs))
       (res/Ok (vec-seg-encode vs))
-      (with-ok ents (vec-sidecar-collect-live-checked vs)
-        (let* ((sorted (sort-ents-asc (ents-to-runs ents nil)))
+      (let-result ((ents (vec-sidecar-collect-live-checked vs)))
+        (let* ((sorted (su/merge-sort-by ents cmp-entry-pk))
                (cnt (len sorted))
                (dim (vecsidecar-dim vs))
                (body-len (fx+ 12 (fx* cnt (fx+ 24 (fx* dim 4)))))
-               ((sb0 !strbuf) (strbuf-new (fx+ body-len 4)))
-               ((sb1 !strbuf) (strbuf-push-u32!
-                                (strbuf-push-u16!
-                                  (strbuf-push-byte!
-                                    (strbuf-push-byte!
-                                      (strbuf-push-str! sb0 "ADMV")
-                                      (VEC-SEG-VERSION))
-                                    (metric-to-tag (vecsidecar-metric vs)))
-                                  dim)
-                                cnt))
+               ((sb1 !strbuf) (push-admv-header! (strbuf-new body-len) (vecsidecar-metric vs) dim cnt))
                (body (strbuf-to-str (push-admv-ents! sorted dim sb1)))
                (crc (bytes-crc32c body 0 body-len)))
           (res/Ok (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) body) crc)))))))
@@ -1776,8 +1610,8 @@
       ((or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM))) (res/Err (VecBadDim)))
       ((fx<= max-bytes 0) (res/Err (VecBadArg)))
       (t
-       (with-ok res0
-           (fold-prebuilt-shards shards (metric-to-dv metric) dim (vec-shard-cap-for-dim dim) toks (map) 0 0 0 (map))
+       (let-result ((res0 (fold-prebuilt-shards shards (metric-to-dv metric) dim
+                                               (vec-shard-cap-for-dim dim) toks (map) 0 0 0 (map))))
          (let* ((live (car (car res0)))
                 (alloc (cdr (car res0)))
                 (msid (car (cdr res0)))
@@ -1796,7 +1630,7 @@
       ((or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM))) (res/Err (VecBadDim)))
       ((fx<= max-bytes 0) (res/Err (VecBadArg)))
       (t
-       (with-ok cnt (validate-dec-entries entries metric dim (map) 0)
+       (let-result ((cnt (validate-dec-entries entries metric dim (map) 0)))
          (let ((est-b (est-physical-bytes dim cnt 0 0)))
            (if (or (fx< est-b 0) (fx> est-b max-bytes))
              (res/Err (VecCapacityExceeded))

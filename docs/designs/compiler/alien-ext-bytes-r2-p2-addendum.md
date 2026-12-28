@@ -41,7 +41,7 @@
 
 - **Exact `ADMH v1` layout reuse (`lib/db_mobile/vector_mods/vector_seg_view.aln` over
   [`vector_seg.aln`](../../../lib/db_mobile/vector_mods/vector_seg.aln) /
-  [`admv-decode`](../../../lib/db_mobile/vector_mods/vector_seg.aln#L1316)):** 80 B header -> canonical `f32`/`f64` vector section
+  [`admh-decode`](../../../lib/db_mobile/vector_mods/vector_seg.aln#L1295)):** 80 B header -> canonical `f32`/`f64` vector section
   -> CSR graph (`levels`, `l0_off`/`l0_nbr`, `up_off`/`up_nbr`) -> PK section (`node_pks` 24 B + strictly-ascending
   `sorted_pk_ord` 12 B) -> tombstone bitmap -> 4 B LE CRC32C trailer.
 - **Fail-closed open (`admh-open-view-ext`):** Length preflight (`84..67,108,864 B`) -> in-place hardware CRC32C -> checked u60 header & section bounds + zero padding gaps -> single-pass `levels` /`up-base` (`40 KiB` `i32-vec` ), exact `tomb_off` popcount, and global `node_pks <-> sorted_pk_ord` bijection certification. Default `certify-lanes = false` validates visited CSR edges (incl. duplicate edges) & lanes lazily;
