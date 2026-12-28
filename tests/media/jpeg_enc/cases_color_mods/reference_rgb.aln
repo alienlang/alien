@@ -1,0 +1,64 @@
+;;; tests/media/jpeg_enc/cases_color_mods/reference_rgb.aln -- Independent scalar RGB to Y420 and YCbCr row references.
+
+(module jpeg_enc.cases_color_mods.reference_rgb
+  (import jpeg_fdct :as fdct)
+  (export ref-rgb-pair-y420 ref-rgb-row-ycc)
+
+  (def- ref-rgb-pair-y! ((s0 u8-vec) (s1 u8-vec) (w i64) (pad-w i64)
+                         (b !u8-vec) (y0-o i64) (y1-o i64) (x i64)) -> !u8-vec
+    (if (fx>= x pad-w)
+      b
+      (let* ((sx (if (fx< x w) x (fx- w 1)))
+             (p (fx* sx 3))
+             ((b1 !u8-vec) (u8-vec-set b (fx+ y0-o x)
+                                       (fdct/rgb-to-y (u8-vec-ref s0 p) (u8-vec-ref s0 (fx+ p 1))
+                                                      (u8-vec-ref s0 (fx+ p 2))))))
+        (ref-rgb-pair-y! s0 s1 w pad-w
+                         (u8-vec-set b1 (fx+ y1-o x)
+                                     (fdct/rgb-to-y (u8-vec-ref s1 p) (u8-vec-ref s1 (fx+ p 1))
+                                                    (u8-vec-ref s1 (fx+ p 2))))
+                         y0-o y1-o (fx+ x 1)))))
+
+  ;; Reference chroma loop for RGB->Y420 pair conversion (exact IJG alternating +1/+2 bias + edge replication).
+  (def- ref-rgb-pair-c! ((s0 u8-vec) (s1 u8-vec) (w i64) (w2 i64) (cw i64)
+                         (b !u8-vec) (cb-o i64) (cr-o i64) (cx i64)) -> u8-vec
+    (if (fx>= cx cw)
+      b
+      (let* ((x0 (if (fx< cx w2) (fxshl cx 1) (fx- w 1)))
+             (x1 (if (fx< cx w2) (fx+ x0 1) (fx- w 1)))
+             (p0 (fx* x0 3)) (p1 (fx* x1 3))
+             (cb00 (fdct/rgb-to-cb (u8-vec-ref s0 p0) (u8-vec-ref s0 (fx+ p0 1)) (u8-vec-ref s0 (fx+ p0 2))))
+             (cb01 (fdct/rgb-to-cb (u8-vec-ref s0 p1) (u8-vec-ref s0 (fx+ p1 1)) (u8-vec-ref s0 (fx+ p1 2))))
+             (cb10 (fdct/rgb-to-cb (u8-vec-ref s1 p0) (u8-vec-ref s1 (fx+ p0 1)) (u8-vec-ref s1 (fx+ p0 2))))
+             (cb11 (fdct/rgb-to-cb (u8-vec-ref s1 p1) (u8-vec-ref s1 (fx+ p1 1)) (u8-vec-ref s1 (fx+ p1 2))))
+             (cr00 (fdct/rgb-to-cr (u8-vec-ref s0 p0) (u8-vec-ref s0 (fx+ p0 1)) (u8-vec-ref s0 (fx+ p0 2))))
+             (cr01 (fdct/rgb-to-cr (u8-vec-ref s0 p1) (u8-vec-ref s0 (fx+ p1 1)) (u8-vec-ref s0 (fx+ p1 2))))
+             (cr10 (fdct/rgb-to-cr (u8-vec-ref s1 p0) (u8-vec-ref s1 (fx+ p0 1)) (u8-vec-ref s1 (fx+ p0 2))))
+             (cr11 (fdct/rgb-to-cr (u8-vec-ref s1 p1) (u8-vec-ref s1 (fx+ p1 1)) (u8-vec-ref s1 (fx+ p1 2))))
+             (bias (fx+ 1 (fxand cx 1)))
+             ((b1 !u8-vec) (u8-vec-set b (fx+ cb-o cx)
+                                       (fxshr (fx+ (fx+ (fx+ cb00 cb01) (fx+ cb10 cb11)) bias) 2))))
+        (ref-rgb-pair-c! s0 s1 w w2 cw
+                         (u8-vec-set b1 (fx+ cr-o cx)
+                                     (fxshr (fx+ (fx+ (fx+ cr00 cr01) (fx+ cr10 cr11)) bias) 2))
+                         cb-o cr-o (fx+ cx 1)))))
+
+  ;; Independent scalar reference for RGB->Y420 pair conversion (exact IJG formula + edge replication).
+  (def ref-rgb-pair-y420 ((s0 u8-vec) (s1 u8-vec) (w i64) (pad-w i64)
+                          (buf !u8-vec) (y0-o i64) (y1-o i64) (cb-o i64) (cr-o i64)) -> u8-vec
+    (ref-rgb-pair-c! s0 s1 w (fxshr w 1) (fxshr pad-w 1)
+                     (ref-rgb-pair-y! s0 s1 w pad-w buf y0-o y1-o 0) cb-o cr-o 0))
+
+  ;; Independent scalar reference for RGB->YCbCr 4:4:4 row conversion with edge replication.
+  (def ref-rgb-row-ycc ((s u8-vec) (w i64) (pad-w i64) (buf !u8-vec)
+                         (y-o i64) (cb-o i64) (cr-o i64) (x i64)) -> u8-vec
+    (if (fx>= x pad-w)
+      buf
+      (let* ((sx (if (fx< x w) x (fx- w 1)))
+             (p (fx* sx 3))
+             (r (u8-vec-ref s p)) (g (u8-vec-ref s (fx+ p 1))) (b (u8-vec-ref s (fx+ p 2)))
+             ((b1 !u8-vec) (u8-vec-set buf (fx+ y-o x) (fdct/rgb-to-y r g b)))
+             ((b2 !u8-vec) (u8-vec-set b1 (fx+ cb-o x) (fdct/rgb-to-cb r g b))))
+        (ref-rgb-row-ycc s w pad-w (u8-vec-set b2 (fx+ cr-o x) (fdct/rgb-to-cr r g b)) y-o cb-o cr-o (fx+ x 1)))))
+
+)

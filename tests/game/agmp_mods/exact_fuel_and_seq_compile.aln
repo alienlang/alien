@@ -1,0 +1,40 @@
+;;; tests/game/agmp_mods/exact_fuel_and_seq_compile.aln -- Golden sequence compilation and AST walk checks.
+
+(module agmp_mods.exact_fuel_and_seq_compile
+  (import result :as r)
+  (import game.agmp_ast :as gast)
+  (import game.agmp_compile :as gcomp)
+  (import agmp_mods.support :only (push-rep-str))
+  (export test-seq-compile-and-walks)
+
+  ;; FNV-1a 32-bit hash of s, for golden compiler output.
+  (def- fnv32 ((s str) (i i64) (h i64)) -> i64
+    (if (fx>= i (len s)) h (fnv32 s (fx+ i 1) (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295))))
+
+  ;; Length and hash of a compile result, or the error code.
+  (def- compile-sig ((x (r/Result str i64))) -> i64
+    (match x
+      ((r/Err rc) rc)
+      ((r/Ok w) (fxor (fxshl (len w) 32) (fnv32 w 0 2166136261)))))
+
+  ;; Sequences of every length compile to their pinned bytes, a bad item anywhere rejects the whole program, and
+  ;; node counts and index bounds see every item of a sequence nested between other operands.
+  (def test-seq-compile-and-walks () -> i64
+    (let* ((n (gast/AgmpNum 1.0))
+           (seq-src "(begin (set-param 0 1.0) (set-param 1 (begin 2.0 3.0 (tel 1))) (begin) (fx 1 2 3.0 4.0 5.0) (param 3))")
+           (long-src (cat "(begin " (cat (strbuf-to-str (push-rep-str (strbuf-new 1280) 300 "(tel 2) ")) ")")))
+           (mixed (gast/AgmpBinOp 1 (gast/AgmpSeq (list n (gast/AgmpUnOp 1 n))) n)))
+      (cond
+        ((not (fx= (compile-sig (gcomp/agmp-compile-source seq-src)) 6105035957676)) 961)
+        ((not (fx= (compile-sig (gcomp/agmp-compile-source long-src)) 38175846146012)) 962)
+        ((not (fx= (compile-sig (gcomp/agmp-compile-ast (gast/AgmpSetParam 0 (gast/AgmpSeq nil))))
+                   (compile-sig (gcomp/agmp-compile-ast (gast/AgmpSetParam 0 (gast/AgmpNum 0.0))))))
+         963)
+        ((not (fx= (compile-sig (gcomp/agmp-compile-source "(begin 1.0 zz 2.0)")) -2)) 964)
+        ((not (fx= (compile-sig (gcomp/agmp-compile-source "(begin 1.0 2.0 zz)")) -2)) 965)
+        ((not (fx= (gast/agmp-expr-nodes mixed) 6)) 966)
+        ((gast/agmp-ast-bounds-ok? (gast/AgmpBinOp 1 (gast/AgmpSeq (list n n)) (gast/AgmpTel 70))) 967)
+        ((gast/agmp-ast-bounds-ok? (gast/AgmpSeq (list n (gast/AgmpTel 70) n))) 968)
+        ((not (gast/agmp-ast-bounds-ok? (gast/AgmpSeq (list (gast/AgmpTel 1) (gast/AgmpParam 2))))) 969)
+        (t 0))))
+)

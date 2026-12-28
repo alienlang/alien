@@ -1,0 +1,88 @@
+;;; tests/media/jpeg_enc/cases_color_mods/reference_strip.aln -- Scalar chroma upsampling and RGB strip rendering references.
+
+(module jpeg_enc.cases_color_mods.reference_strip
+  (export ref-render-strip)
+
+  ;; Clamps i64 value to [0..255].
+  (def- clamp255 ((v i64)) -> i64
+    (cond ((fx< v 0) 0) ((fx> v 255) 255) (t v)))
+
+  ;; Independent scalar reference for libjpeg-turbo YCbCr -> RGB8.
+  (def- ref-ycc-px! ((dst !u8-vec) (off i64) (yv i64) (cb i64) (cr i64)) -> !u8-vec
+    (let* ((dcb (fx- cb 128)) (dcr (fx- cr 128))
+           (r (clamp255 (fx+ yv (fxshr (fx+ (fx* 91881 dcr) 32768) 16))))
+           (g (clamp255 (fx+ yv (fxshr (fx+ (fx+ (fx* -22554 dcb) (fx* -46802 dcr)) 32768) 16))))
+           (b (clamp255 (fx+ yv (fxshr (fx+ (fx* 116130 dcb) 32768) 16))))
+           ((d1 !u8-vec) (u8-vec-set dst off r))
+           ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) g)))
+      (u8-vec-set d2 (fx+ off 2) b)))
+
+  ;; Reads byte (x, y) from a 4-px-per-i32 packed plane with word stride s4.
+  (def- plane-px ((p i32-vec) (s4 i64) (x i64) (y i64)) -> i64
+    (fxand (fxshr (i32-vec-ref p (fx+ (fx* y s4) (fxshr x 2))) (fxshl (fxand x 3) 3)) 255))
+
+  ;; Samples one upsampled chroma value at (x, y) for mode 1 (4:4:4) or 2 (4:2:0).
+  (def- ref-upsample-c ((pl i32-vec) (sc4 i64) (cw i64) (ch i64) (mode i64) (x i64) (y i64)) -> i64
+    (let* ((cx (if (fx= mode 1) x (fxshr x 1)))
+           (cy (if (fx= mode 2) (fxshr y 1) y))
+           (ny (if (fx= mode 2)
+                 (cond
+                   ((fx= (fxand y 1) 0) (if (fx> cy 0) (fx- cy 1) 0))
+                   ((fx< (fx+ cy 1) ch) (fx+ cy 1))
+                   (t cy))
+                 cy)))
+      (cond
+        ((fx= mode 1) (plane-px pl sc4 x y))
+        ((fx<= cw 2) (plane-px pl sc4 cx cy))
+        (t
+         (let ((v0 (fx+ (fx* (plane-px pl sc4 cx cy) 3) (plane-px pl sc4 cx ny))))
+           (if (fx= (fxand x 1) 0)
+             (let ((vl (if (fx= cx 0) v0
+                         (fx+ (fx* (plane-px pl sc4 (fx- cx 1) cy) 3)
+                              (plane-px pl sc4 (fx- cx 1) ny)))))
+               (fxshr (fx+ (fx+ (fx* v0 3) vl) 8) 4))
+             (let ((vr (if (fx>= (fx+ cx 1) cw) v0
+                         (fx+ (fx* (plane-px pl sc4 (fx+ cx 1) cy) 3)
+                              (plane-px pl sc4 (fx+ cx 1) ny)))))
+               (fxshr (fx+ (fx+ (fx* v0 3) vr) 7) 4))))))))
+
+  ;; Samples one 4:2:2 narrow-box upsampled chroma value (libjpeg jdsample.c behavior for cw <= 2).
+  (def- ref-upsample-422-box ((pl i32-vec) (sc4 i64) (x i64) (y i64)) -> i64
+    (plane-px pl sc4 (fxshr x 1) y))
+
+  ;; Samples one 4:2:2 fancy h2v1 upsampled chroma value (3:1 horizontal triangle filter for cw > 2).
+  (def- ref-upsample-422-fancy ((pl i32-vec) (sc4 i64) (cw i64) (x i64) (y i64)) -> i64
+    (let* ((cx (fxshr x 1))
+           (c0 (plane-px pl sc4 cx y)))
+      (cond
+        ((fx= (fxand x 1) 0)
+         (if (fx= cx 0) c0 (fxshr (fx+ (fx+ (fx* c0 3) (plane-px pl sc4 (fx- cx 1) y)) 1) 2)))
+        ((fx>= (fx+ cx 1) cw) c0)
+        (t (fxshr (fx+ (fx+ (fx* c0 3) (plane-px pl sc4 (fx+ cx 1) y)) 2) 2)))))
+
+  ;; Pixel loop for independent scalar reference strip renderer (modes 1=4:4:4, 2=4:2:0, 70=4:2:2-box, 71=4:2:2-fancy).
+  (def- ref-render-strip-loop ((py i32-vec) (pcb i32-vec) (pcr i32-vec) (sy4 i64) (sc4 i64)
+                               (cw i64) (ch i64) (mode i64) (w i64) (h i64)
+                               (dst !u8-vec) (y i64) (x i64)) -> u8-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x w) (ref-render-strip-loop py pcb pcr sy4 sc4 cw ch mode w h dst (fx+ y 1) 0))
+      (t
+       (let ((yv (plane-px py sy4 x y))
+             (cb (cond
+                   ((fx= mode 70) (ref-upsample-422-box pcb sc4 x y))
+                   ((fx= mode 71) (ref-upsample-422-fancy pcb sc4 cw x y))
+                   (t (ref-upsample-c pcb sc4 cw ch mode x y))))
+             (cr (cond
+                   ((fx= mode 70) (ref-upsample-422-box pcr sc4 x y))
+                   ((fx= mode 71) (ref-upsample-422-fancy pcr sc4 cw x y))
+                   (t (ref-upsample-c pcr sc4 cw ch mode x y))))
+             (off (fx* (fx+ (fx* y w) x) 3)))
+         (ref-render-strip-loop py pcb pcr sy4 sc4 cw ch mode w h
+                                (ref-ycc-px! dst off yv cb cr) y (fx+ x 1))))))
+
+  ;; Independent scalar reference for 4:2:0/4:2:2-box/4:2:2-fancy/4:4:4 color strip rendering.
+  (def ref-render-strip ((py i32-vec) (pcb i32-vec) (pcr i32-vec) (sy4 i64) (sc4 i64)
+                          (cw i64) (ch i64) (mode i64) (w i64) (h i64)) -> u8-vec
+    (ref-render-strip-loop py pcb pcr sy4 sc4 cw ch mode w h (u8-vec-make (fx* (fx* w h) 3) 0) 0 0))
+)

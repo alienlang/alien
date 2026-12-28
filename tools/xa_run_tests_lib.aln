@@ -1573,7 +1573,16 @@
       "tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_arith.aln"
       "tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_builders.aln"
       "tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_checks.aln"
-      "tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_regression.aln"))
+      "tests/stdlib/media/gif_webp/vp8l_cases_mods/w7_regression.aln"
+      "tests/game/agmp_mods/exact_fuel_and_seq_clean.aln"
+      "tests/game/agmp_mods/exact_fuel_and_seq_compile.aln"
+      "tests/game/agmp_mods/exact_fuel_and_seq_fuel.aln"
+      "tests/game/v10_wasm_simd/mutants_mods/caller.aln"
+      "tests/game/v10_wasm_simd/mutants_mods/frame_variants.aln"
+      "tests/media/jpeg_enc/cases_color_mods/reference_rgb.aln"
+      "tests/media/jpeg_enc/cases_color_mods/reference_strip.aln"
+      "tests/media/tile_suite/container_mods/parity.aln"
+      "tests/media/tile_suite/container_mods/prealloc.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

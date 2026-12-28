@@ -1,0 +1,86 @@
+;;; tests/game/v10_wasm_simd/mutants_mods/caller.aln -- Decoded caller spans and PTW trap and alias patches.
+
+(module v10_wasm_simd.mutants_mods.caller
+  (import v10_wasm_simd.support :only (bytes-of chk chk-eq-i patch-byte patch-span-nop))
+  (import v10_wasm_simd.parser :only (read-uleb skip-memarg skip-sleb WasmBody-bytes WasmBody-off))
+  (import v10_wasm_simd.decoder :only (assert-export-reaches DecBody-xor-offs decode-blocktype
+          decode-func-body-full get-named-body-info NamedBody-body NamedBody-fidx NamedBody-mod parse-locals))
+  (export build-ptw2-mutants)
+
+  ;; ---- Caller scan and aliasing patches ----
+
+  ;; Decoded caller instruction span (opcode, immediate argument, start/end offsets).
+  (struct CallerIns (op i64) (arg i64) (start i64) (end i64))
+
+  ;; Decode run-ptw2 instructions to locate call bump2-outer and its preceding arg0/arg1 spans.
+  (def- scan-caller-insts ((body str) (p i64) (end i64) (acc (vec CallerIns))) -> (vec CallerIns)
+    (if (fx>= p end)
+      acc
+      (let* ((start p)
+             (op (byte body p))
+             (p1 (fx+ p 1)))
+        (cond
+          ((or (fx= op 2) (fx= op 3) (fx= op 4) (fx= op 6))
+           (let ((rb (decode-blocktype body p1 end)))
+             (scan-caller-insts body (car rb) end (vec-push acc (make-CallerIns op -1 start (car rb))))))
+          ((or (fx= op 16) (fx= op 18) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 12) (fx= op 13))
+           (let ((ra (read-uleb body p1 end)))
+             (scan-caller-insts body (cdr ra) end (vec-push acc (make-CallerIns op (car ra) start (cdr ra))))))
+          ((and (fx>= op 40) (fx<= op 62))
+           (let ((np (skip-memarg body p1 end)))
+             (scan-caller-insts body np end (vec-push acc (make-CallerIns op -1 start np)))))
+          ((fx= op 65)
+           (let ((np (skip-sleb body p1 end 32 nil)))
+             (scan-caller-insts body np end (vec-push acc (make-CallerIns op -1 start np)))))
+          ((fx= op 66)
+           (let ((np (skip-sleb body p1 end 64 nil)))
+             (scan-caller-insts body np end (vec-push acc (make-CallerIns op -1 start np)))))
+          ((fx= op 67) (scan-caller-insts body (fx+ p1 4) end (vec-push acc (make-CallerIns op -1 start (fx+ p1 4)))))
+          ((fx= op 68) (scan-caller-insts body (fx+ p1 8) end (vec-push acc (make-CallerIns op -1 start (fx+ p1 8)))))
+          (t (scan-caller-insts body p1 end (vec-push acc (make-CallerIns op -1 start p1))))))))
+
+  ;; Find index of `call target-fidx` inside decoded caller instruction vector.
+  (def- find-call-idx ((ins (vec CallerIns)) (i i64) (target-fidx i64)) -> i64
+    (cond
+      ((fx>= i (len ins)) -1)
+      ((and (fx= (CallerIns-op (at ins i)) 16) (fx= (CallerIns-arg (at ins i)) target-fidx)) i)
+      (t (find-call-idx ins (fx+ i 1) target-fidx))))
+
+  ;; Build ptw2TrapTwin (bump2-outer__pwf -> unreachable) and ptw2AliasCaller (run-ptw2 passes (v2, v2)).
+  (def build-ptw2-mutants ((ptw2-simd str) (tmp str)) -> (pair str str) !fs
+    (let* ((caller (get-named-body-info ptw2-simd "run-ptw2"))
+           (wrap (get-named-body-info ptw2-simd "bump2-outer"))
+           (twin (get-named-body-info ptw2-simd "bump2-outer__pwf"))
+           (_ (assert-export-reaches (NamedBody-mod wrap) "run_ptw2" (NamedBody-fidx twin)))
+           (wrap-dec (decode-func-body-full (WasmBody-bytes (NamedBody-body wrap))))
+           (_ (chk-eq-i (len (DecBody-xor-offs wrap-dec)) 1 "2-param PTW wrapper must emit 1 i64.xor alias guard"))
+           (twin-b (WasmBody-bytes (NamedBody-body twin)))
+           (tl (read-uleb twin-b 0 (len twin-b)))
+           (tp (car (parse-locals twin-b (cdr tl) (car tl) (len twin-b) nil)))
+           (twin-abs (fx+ (WasmBody-off (NamedBody-body twin)) tp))
+           (twin-span (fx- (fx- (len twin-b) tp) 1))
+           (trap-bytes (patch-byte (patch-span-nop ptw2-simd twin-abs twin-span (bytes-of (list 0)))
+                                   (fx+ (WasmBody-off (NamedBody-body twin)) (fx- (len twin-b) 1)) 11))
+           (caller-b (WasmBody-bytes (NamedBody-body caller)))
+           (cl (read-uleb caller-b 0 (len caller-b)))
+           (cp (car (parse-locals caller-b (cdr cl) (car cl) (len caller-b) nil)))
+           (ins (scan-caller-insts caller-b cp (len caller-b) (vec)))
+           (cidx (find-call-idx ins 0 (NamedBody-fidx wrap)))
+           (_ (chk (fx>= cidx 7) "Expected call to bump2-outer with 6 args in run-ptw2"))
+           (arg1 (at ins (fx- cidx 5)))
+           (arg0-ld (at ins (fx- cidx 6)))
+           (arg0-bs (at ins (fx- cidx 7)))
+           (_ (chk-eq-i (CallerIns-op arg1) 32 "arg1 must be local.get v2"))
+           (_ (chk-eq-i (CallerIns-op arg0-ld) 41 "arg0 must be i64.load v1"))
+           (_ (chk-eq-i (CallerIns-op arg0-bs) 32 "arg0 base must be local.get"))
+           (arg1-bytes (sub caller-b (CallerIns-start arg1) (CallerIns-end arg1)))
+           (arg0-span (fx- (CallerIns-end arg0-ld) (CallerIns-start arg0-bs)))
+           (alias-bytes (patch-span-nop trap-bytes (fx+ (WasmBody-off (NamedBody-body caller)) (CallerIns-start arg0-bs))
+                                        arg0-span arg1-bytes))
+           (trap-p (cat tmp "/ptw2_trap.wasm"))
+           (alias-p (cat tmp "/ptw2_alias.wasm")))
+      (write-file trap-p trap-bytes)
+      (write-file alias-p alias-bytes)
+      (cons trap-p alias-p)))
+
+)

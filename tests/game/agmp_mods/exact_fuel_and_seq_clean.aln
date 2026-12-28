@@ -1,0 +1,32 @@
+;;; tests/game/agmp_mods/exact_fuel_and_seq_clean.aln -- Clamped gameplay leaf and operator result checks.
+
+(module agmp_mods.exact_fuel_and_seq_clean
+  (import result :as r)
+  (import game.agmp_ast :as gast)
+  (import game.agmp_eval :as geval)
+  (export test-leaf-and-result-clean)
+
+  ;; Param 0 of the AGOV frame from evaluating (set-param 0 x) with telemetry lane 1 set to tel1.
+  (def- eval-param0 ((x gast/AgmpExpr) (tel1 f64)) -> f64
+    (let ((tel (f64-vec-set (f64-vec-make 64 0.0) 1 tel1))
+          (zero (f64-vec-make 64 0.0)))
+      (match (geval/agmp-eval-ast (gast/AgmpSetParam 0 x) tel zero 1)
+        ((r/Err _) -99.0)
+        ((r/Ok agov) (bytes-f64-at agov 16)))))
+
+  ;; Leaves and operator results are clamped into the gameplay domain before any comparison sees them.
+  (def test-leaf-and-result-clean () -> i64
+    (let ((big (gast/AgmpNum 2000000.0))
+          (cap (gast/AgmpNum 1000000.0))
+          (z (gast/AgmpNum 0.0)))
+      (cond
+        ((not (f64= (eval-param0 (gast/AgmpBinOp 11 big cap) 0.0) 1.0)) 951)
+        ((not (f64= (eval-param0 (gast/AgmpBinOp 11 (gast/AgmpTel 1) z) 1.0e-40) 1.0)) 952)
+        ((not (f64= (eval-param0 (gast/AgmpBinOp 11 (gast/AgmpTel 1) cap) 5.0e6) 1.0)) 953)
+        ((not (f64= (eval-param0 (gast/AgmpBinOp 11 (gast/AgmpBinOp 3 (gast/AgmpNum 0.001) (gast/AgmpNum 1.0e-28)) z) 0.0) 1.0))
+         954)
+        ((not (f64= (eval-param0 (gast/AgmpBinOp 11 (gast/AgmpLet "a" (gast/AgmpTel 1) (gast/AgmpVar "a")) cap) 3.0e7) 1.0))
+         955)
+        (t 0))))
+
+)

@@ -1,0 +1,68 @@
+;;; tests/game/v10_wasm_simd/mutants_mods/frame_variants.aln -- Frame activity audits and f64x2 comparison patches.
+
+(module v10_wasm_simd.mutants_mods.frame_variants
+  (import v10_wasm_simd.support :only (chk chk-eq-i patch-byte))
+  (import v10_wasm_simd.parser :only (WasmBody-bytes WasmBody-off))
+  (import v10_wasm_simd.decoder :only (assert-export-reaches DecBody-calls DecBody-simd-offs
+          decode-func-body-full get-named-body-info NamedBody-body NamedBody-fidx NamedBody-mod OffIdx OffIdx-off))
+  (import v10_wasm_simd.frames :only (FrameAct-epi-helpers FrameAct-epi-offs FrameAct-fg-gets FrameAct-fg-sets
+          FrameAct-min-pro-off FrameAct-pro-helpers FrameAct-pro-offs get-called-frame-helpers
+          get-frame-activity get-frame-global-indices))
+  (export audit-frame-variants)
+
+  ;; ---- Frame variants ----
+
+  ;; Check whether any offset in list satisfies off > limit.
+  (def- any-off-gt ((xs (list i64)) (limit i64)) -> bool
+    (cond ((null xs) nil) ((fx> (car xs) limit) t) (t (any-off-gt (cdr xs) limit))))
+
+  ;; Check whether every OffIdx in list satisfies off > limit.
+  (def- all-offidx-gt ((xs (list OffIdx)) (limit i64)) -> bool
+    (cond ((null xs) t) ((fx<= (OffIdx-off (car xs)) limit) nil) (t (all-offidx-gt (cdr xs) limit))))
+
+  ;; Check whether any OffIdx in list satisfies off > limit.
+  (def- any-offidx-gt ((xs (list OffIdx)) (limit i64)) -> bool
+    (cond ((null xs) nil) ((fx> (OffIdx-off (car xs)) limit) t) (t (any-offidx-gt (cdr xs) limit))))
+
+  ;; Common frame-variant pre-audit returning (vec named-body dec-body frame-act lt-off abs-lt-off).
+  (def- audit-frame-base ((bytes str) (fn-nm str) (run-nm str) (run-exp str) (loop-nm str) (loop-exp str) (chk-epi bool)) -> (vec any)
+    (let* ((ni (get-named-body-info bytes fn-nm)) (ri (get-named-body-info bytes run-nm))
+           (_ (assert-export-reaches (NamedBody-mod ni) run-exp (NamedBody-fidx ni)))
+           (fgs (get-frame-global-indices (NamedBody-mod ni)))
+           (_ (chk (fx>= (len (map-keys fgs)) 2) (cat fn-nm " >= 2 frame globals")))
+           (r-fr (get-frame-activity (NamedBody-mod ni) (decode-func-body-full (WasmBody-bytes (NamedBody-body ri))) fgs))
+           (_ (chk (and (fx> (len (FrameAct-pro-helpers r-fr)) 0) (or (not chk-epi) (fx> (len (FrameAct-epi-helpers r-fr)) 0)))
+                   (cat "Non-vacuity: " run-nm " calls __wasm_pro*")))
+           (_ (if (fx> (len loop-nm) 0)
+                (let ((li (get-named-body-info bytes loop-nm)))
+                  (assert-export-reaches (NamedBody-mod ni) loop-exp (NamedBody-fidx li))
+                  (assert-export-reaches (NamedBody-mod ni) loop-exp (NamedBody-fidx ni))
+                  (chk (has (DecBody-calls (decode-func-body-full (WasmBody-bytes (NamedBody-body li)))) (NamedBody-fidx ni))
+                       (cat loop-nm " calls " fn-nm))) t))
+           (dec (decode-func-body-full (WasmBody-bytes (NamedBody-body ni))))
+           (fr (get-frame-activity (NamedBody-mod ni) dec fgs))
+           (lt (get (DecBody-simd-offs dec) 73)))
+      (chk-eq-i (len lt) 1 (cat fn-nm " 1 f64x2.lt"))
+      (vec ni dec fr (car lt) (fx+ (WasmBody-off (NamedBody-body ni)) (car lt)))))
+
+  ;; Audit cold/framed/rec modules and write their f64x2.lt -> eq/gt mutated copies.
+  (def audit-frame-variants ((cold-b str) (framed-b str) (rec-b str) (tmp str)) -> (vec str) !fs
+    (let* ((c (audit-frame-base cold-b "find-hit-cold" "run-cold" "run_cold" "cold-loop" "run_cold_loop" t))
+           (f (audit-frame-base framed-b "find-hit-framed" "run-framed" "run_framed" "framed-loop" "run_framed_loop" nil))
+           (r (audit-frame-base rec-b "find-hit-rec" "run-rec" "run_rec" "" "" nil))
+           (c-fr (at c 2)) (f-fr (at f 2)) (r-fr (at r 2))
+           (p-ceq (cat tmp "/cold_mut_eq.wasm")) (p-cgt (cat tmp "/cold_mut_gt.wasm"))
+           (p-feq (cat tmp "/framed_mut_eq.wasm")) (p-fgt (cat tmp "/framed_mut_gt.wasm"))
+           (p-req (cat tmp "/rec_mut_eq.wasm")) (p-rgt (cat tmp "/rec_mut_gt.wasm")))
+      (chk (and (null (get-called-frame-helpers (NamedBody-mod (at c 0)) (at c 1)))
+                (null (FrameAct-fg-gets c-fr)) (null (FrameAct-fg-sets c-fr))) "find-hit-cold 0 frame helpers/globals")
+      (chk (and (fx< (FrameAct-min-pro-off f-fr) (fx- (at f 3) 1))
+                (or (any-off-gt (FrameAct-epi-offs f-fr) (at f 3)) (any-offidx-gt (FrameAct-fg-sets f-fr) (at f 3))))
+           "find-hit-framed prologue before & epilogue after f64x2.lt")
+      (chk (and (fx> (len (FrameAct-pro-offs r-fr)) 0) (fx> (FrameAct-min-pro-off r-fr) (at r 3))
+                (all-offidx-gt (FrameAct-fg-gets r-fr) (at r 3)) (any-offidx-gt (FrameAct-fg-sets r-fr) (FrameAct-min-pro-off r-fr)))
+           "find-hit-rec shrink-wrapped prologue/epilogue after f64x2.lt")
+      (write-file p-ceq (patch-byte cold-b (at c 4) 71)) (write-file p-cgt (patch-byte cold-b (at c 4) 74))
+      (write-file p-feq (patch-byte framed-b (at f 4) 71)) (write-file p-fgt (patch-byte framed-b (at f 4) 74))
+      (write-file p-req (patch-byte rec-b (at r 4) 71)) (write-file p-rgt (patch-byte rec-b (at r 4) 74))
+      (vec p-ceq p-cgt p-feq p-fgt p-req p-rgt))))
