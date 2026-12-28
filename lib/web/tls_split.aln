@@ -4,7 +4,10 @@
 ;;;   - Single-owner FD lifecycle across BOTH H1 and H2:
 ;;;       * Handshake ('hs): acr-tls-accept-fd-opts owns closing cfd on failure -> returns nil directly (zero double-close).
 ;;;       * H1 ('h1): requests synchronous TlsAccH1Active admission from acceptor BEFORE serving; if acceptor is stopping
-;;;         or already stopped, closes cfd cleanly and exits without serving any post-shutdown HTTP/1.1 requests.
+;;;         or already stopped, closes cfd cleanly and exits without serving any post-shutdown HTTP/1.1 requests. Every
+;;;         state a read or write returns has cleanup of its own, so a handler or rendering that raises wipes the keys
+;;;         current then and closes the socket, with no record after it. A stop closes H1 sockets first and kills only
+;;;         an actor still there at the end of its drain.
 ;;;       * H2 ('h2): a guard starts the transport for the coordinator, which then sends TlsAccH2Transferred so acceptor
 ;;;         marks cfd=-1. The transport writer owns the socket. The coordinator exits normally only once the socket is
 ;;;         closed, by the writer or else by itself. The guard ends the connection when the coordinator or the writer
@@ -374,75 +377,106 @@
     (let ((eh (if (equal (srv/h1head-version hd) "HTTP/1.1") (srv/web-serialize-h1-early-hints resp) "")))
       (if (fx= (len eh) 0) wire (cat eh wire))))
 
+  ;; Run the handler for one complete HTTPS/1.1 request and write its response. A keep-alive connection
+  ;; comes back as (state . leftover); nil means the connection is finished and its state spent.
+  (def- (tls-h1-dispatch !e) ((c2 tls/TLSConnection) (hd srv/H1Head) (full str) (cl i64) (bstart i64)
+                               (need-total i64) (handled i64) (max-ka i64) (wall-off-s i64) (peer-addr str) (is-head bool)
+                               (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !e)
+    (let* ((body-s (if (fx= cl 0) "" (sub full bstart need-total)))
+           (leftover (if (fx> (len full) need-total) (sub full need-total (len full)) ""))
+           (meth (srv/h1head-method hd))
+           (ka (and (srv/h1head-keep-alive hd) (fx< (fx+ handled 1) max-ka)))
+           (req (wt/make-webreq (wt/ProtoH1) meth (srv/h1head-path hd) (srv/h1head-raw-query hd)
+                  (srv/h1head-authority hd) (srv/h1head-headers hd) #()
+                  (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes body-s)) peer-addr (tls/acr-tls-peer-cert c2) 0 ""))
+           (resp (funcall handler req (tls-req-env wall-off-s))))
+      (match (wt/webresp-body resp)
+        ((wt/RespAssetId _) (tls-write-err-and-close c2 501 is-head) nil)
+        (_
+         ;; Handler-emitted 1xx/out-of-range statuses would desync H1 framing: fail closed 500.
+         (match (if (wt/resp-status-final-p (wt/webresp-status resp))
+                  (srv/web-serialize-h1-response resp is-head ka)
+                  (res/Err "invalid final status"))
+           ((res/Err _) (tls-write-err-and-close c2 500 is-head) nil)
+           ((res/Ok wire)
+            (let ((c3 (tls/acr-tls-write c2 (with-early-hints hd resp wire))))
+              (cond ((null c3) nil) (ka (cons c3 leftover)) (t (tls/acr-tls-close-notify c3) nil)))))))))
+
+  ;; Read the rest of a request body from c1b, then dispatch it. The state the body read returns is the
+  ;; current one -- a KeyUpdate in it has replaced keys -- so cleanup names that state, not c1b.
+  (def- (tls-h1-body !e) ((c1b tls/TLSConnection) (hd srv/H1Head) (raw str) (cl i64) (bstart i64) (need-total i64)
+                           (handled i64) (max-ka i64) (wall-off-s i64) (peer-addr str) (is-head bool)
+                           (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !e)
+    (let* ((br (if (fx<= need-total (len raw))
+                 (cons c1b (res/Ok raw))
+                 (tls-read-exact c1b (list raw) (len raw) need-total
+                   (sat-add-ns (net/acr-monotonic-ns) 30000000000))))
+           (c2 (car br)))
+      (if (null c2) nil
+        (unwind-protect
+          (match (cdr br)
+            ((res/Err st) (tls-write-err-and-close c2 st is-head) nil)
+            ((res/Ok full) (tls-h1-dispatch c2 hd full cl bstart need-total handled max-ka wall-off-s peer-addr is-head handler)))
+          ;; A handler or rendering that raised leaves c2 current. No record follows then.
+          (tls/acr-tls-release-unspent c2)))))
+
+  ;; Parse one request head read into c1 and serve it, or answer the error the head read reported.
+  (def- (tls-h1-after-head !e) ((c1 tls/TLSConnection) (rr (res/Result (pair str i64) h1/Refusal)) (handled i64) (max-ka i64)
+                                 (max-body i64) (wall-off-s i64) (peer-addr str)
+                                 (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !e)
+    (match rr
+      ((res/Err e)
+       (let ((st (h1/refusal-status e)))
+         (if (fx> st 0) (tls-write-err-and-close c1 st (h1/refusal-head e)) (tls/acr-tls-close-notify c1)))
+       nil)
+      ((res/Ok hp)
+       (let* ((raw (car hp)) (hend (cdr hp)) (is-head (h1/head-line-p raw 0)))
+         (match (srv/web-parse-h1-request raw hend)
+           ((res/Err st) (tls-write-err-and-close c1 st is-head) nil)
+           ((res/Ok hd)
+            (let ((bstart (srv/h1head-body-start hd)) (cl (srv/h1head-content-len hd)))
+              (cond
+                ((or (fx< bstart 0) (fx< cl 0)) (tls-write-err-and-close c1 400 is-head) nil)
+                ((srv/h1head-chunked hd) (tls-write-err-and-close c1 411 is-head) nil)
+                ((fx> cl max-body) (tls-write-err-and-close c1 413 is-head) nil)
+                (t
+                 (let* ((need-total (sat-add-ns bstart cl))
+                        (c1b (if (and (srv/h1head-expect-100 hd) (fx> cl 0) (fx< (len raw) need-total))
+                               (tls/acr-tls-write c1 "HTTP/1.1 100 Continue\r\n\r\n")
+                               c1)))
+                   (if (null c1b) nil
+                     (unwind-protect
+                       (tls-h1-body c1b hd raw cl bstart need-total handled max-ka wall-off-s peer-addr is-head handler)
+                       ;; Defensive: the body cleanup already wipes the newer state every normal handler error
+                       ;; leaves current, so no external input reaches this release alone; kept for nesting safety.
+                       (tls/acr-tls-release-unspent c1b)))))))))))))
+
+  ;; Serve one HTTPS/1.1 request. Release HTTPS connection keys on handler errors, stream aborts, and cooperative
+  ;; stops: every state a TLS read or write returns gets cleanup of its own, so the keys current then are wiped and
+  ;; a record operation that fails or raises releases its own. A forced kill of a handler that is computing or
+  ;; blocked on a backend skips unwind-protect, same as base, tracked as a dedicated follow-up.
+  (def- (serve-tls-h1-one !e) ((conn tls/TLSConnection) (buf str) (handled i64) (max-ka i64) (max-body i64)
+                                (wall-off-s i64) (peer-addr str) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e)))
+    -> (? (pair tls/TLSConnection str)) (!io !fs-ro !e)
+    (let* ((hr (tls-read-head-init conn buf (wt/WEB-MAX-HEADER-BYTES)
+                 (sat-add-ns (net/acr-monotonic-ns) 5000000000)))
+           (c1 (car hr)))
+      (if (null c1) nil
+        (unwind-protect (tls-h1-after-head c1 (cdr hr) handled max-ka max-body wall-off-s peer-addr handler)
+          ;; Defensive: inner body and dispatch cleanups already cover every normal handler error, so no external
+          ;; input reaches this release alone; kept so a later nesting change cannot leak the head state.
+          (tls/acr-tls-release-unspent c1)))))
+
   ;; Serve HTTPS/1.1 keep-alive directly inside the connection supervisor (zero unlinked child actors!).
+  ;; The next request runs outside the last request's cleanup, so keep-alive nests no scopes.
   (def- (serve-tls-h1 !e) ((conn tls/TLSConnection) (buf str) (handled i64) (max-ka i64) (max-body i64) (wall-off-s i64)
                            (peer-addr str) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !e)
-    (let* ((dl-ns (sat-add-ns (net/acr-monotonic-ns) 5000000000))
-           (hr (tls-read-head-init conn buf (wt/WEB-MAX-HEADER-BYTES) dl-ns))
-           (c1 (car hr))
-           (rr (cdr hr)))
-      (if (null c1)
-        nil
-        (match rr
-          ((res/Err e)
-           (let ((st (h1/refusal-status e)))
-             (if (fx> st 0) (tls-write-err-and-close c1 st (h1/refusal-head e)) (tls/acr-tls-close-notify c1)))
-           t)
-          ((res/Ok hp)
-            (let* ((raw (car hp))
-                   (hend (cdr hp))
-                   (is-head (h1/head-line-p raw 0)))
-              (match (srv/web-parse-h1-request raw hend)
-                ((res/Err st) (tls-write-err-and-close c1 st is-head))
-                ((res/Ok hd)
-                  (let ((bstart (srv/h1head-body-start hd))
-                        (cl (srv/h1head-content-len hd)))
-                    (cond
-                      ((or (fx< bstart 0) (fx< cl 0)) (tls-write-err-and-close c1 400 is-head))
-                      ((srv/h1head-chunked hd) (tls-write-err-and-close c1 411 is-head))
-                      ((fx> cl max-body) (tls-write-err-and-close c1 413 is-head))
-                      (t
-                       (let* ((need-total (sat-add-ns bstart cl))
-                              (c1b (if (and (srv/h1head-expect-100 hd) (fx> cl 0) (fx< (len raw) need-total))
-                                     (tls/acr-tls-write c1 "HTTP/1.1 100 Continue\r\n\r\n")
-                                     c1)))
-                         (if (null c1b)
-                           nil
-                           (let* ((br (if (fx<= need-total (len raw))
-                                        (cons c1b (res/Ok raw))
-                                        (tls-read-exact c1b (list raw) (len raw) need-total
-                                          (sat-add-ns (net/acr-monotonic-ns) 30000000000))))
-                                  (c2 (car br)))
-                             (if (null c2)
-                               nil
-                               (match (cdr br)
-                                 ((res/Err st) (tls-write-err-and-close c2 st is-head))
-                                 ((res/Ok full)
-                                   (let* ((body-s (if (fx= cl 0) "" (sub full bstart need-total)))
-                                          (leftover (if (fx> (len full) need-total) (sub full need-total (len full)) ""))
-                                          (meth (srv/h1head-method hd))
-                                          (ka (and (srv/h1head-keep-alive hd) (fx< (fx+ handled 1) max-ka)))
-                                          (req (wt/make-webreq (wt/ProtoH1) meth (srv/h1head-path hd)
-                                                 (srv/h1head-raw-query hd) (srv/h1head-authority hd) (srv/h1head-headers hd)
-                                                 #() (if (fx= cl 0) (wt/ReqEmpty) (wt/ReqBytes body-s))
-                                                 peer-addr (tls/acr-tls-peer-cert c2) 0 ""))
-                                          (resp (funcall handler req (tls-req-env wall-off-s))))
-                                     (match (wt/webresp-body resp)
-                                       ((wt/RespAssetId _) (tls-write-err-and-close c2 501 is-head))
-                                       (_
-                                         ;; Handler-emitted 1xx/out-of-range statuses would desync H1 framing: fail closed 500.
-                                         (match (if (wt/resp-status-final-p (wt/webresp-status resp))
-                                                  (srv/web-serialize-h1-response resp is-head ka)
-                                                  (res/Err "invalid final status"))
-                                           ((res/Err _) (tls-write-err-and-close c2 500 is-head))
-                                           ((res/Ok wire)
-                                             (let ((c3 (tls/acr-tls-write c2 (with-early-hints hd resp wire))))
-                                               (cond
-                                                 ((null c3) nil)
-                                                 (ka
-                                                  (serve-tls-h1 c3 leftover (fx+ handled 1) max-ka max-body wall-off-s peer-addr handler))
-                                                 (t
-                                                  (progn (tls/acr-tls-close-notify c3) t))))))))))))))))))))))))))
+    (let ((nx (serve-tls-h1-one conn buf handled max-ka max-body wall-off-s peer-addr handler)))
+      (if (null nx) t
+        (serve-tls-h1 (car nx) (cdr nx) (fx+ handled 1) max-ka max-body wall-off-s peer-addr handler))))
 
   ;; Consume an ALPN "h2" TLSConnection through the one-shot gt/tls-split-owned handoff (handling owed KeyUpdates).
   ;; On ALPN mismatch, close only if conn is still live via tls/acr-tls-close (zero raw fd bypass). The transport ends
@@ -557,14 +591,16 @@
                              (shut (tls-h2-finish tr cfd nil (if (eq res 'timeout) 0 30000))))
                         (send acc-pid (TlsAccH2Done me (and shut (not (eq res 'timeout)))))
                         t))))))
-            (let (((rep (pid bool)) (self)))
-              (send acc-pid (TlsAccH1Active me rep))
-              (let ((go (recv-match
-                          (ok ok)
-                          ((:after 1000) nil))))
-                (if go (serve-tls-h1 conn "" 0 1000 h1-max-body wall-off-s peer handler) (tls/acr-tls-close-notify conn))
-                (net/acr-tcp-close cfd)
-                t)))))))
+            ;; Admission is part of the connection's life, so an error while waiting for it releases the keys too.
+            (unwind-protect
+              (let (((rep (pid bool)) (self)))
+                (send acc-pid (TlsAccH1Active me rep))
+                (let ((go (recv-match (ok ok) ((:after 1000) nil))))
+                  (if go (serve-tls-h1 conn "" 0 1000 h1-max-body wall-off-s peer handler)
+                    (tls/acr-tls-close-notify conn))
+                  (net/acr-tcp-close cfd)
+                  t))
+              (tls/acr-tls-release-unspent conn)))))))
 
   ;; Stop request descriptor returned by tls-drain-msgs (stop-mode: 0 running, 1 legacy stop, 2 deadline stop,
   ;; 3 deadline stop during which a connection has ended uncleanly).
@@ -642,6 +678,27 @@
          (tls-drain-msgs (car nx) (cdr nx) mode1 dl-ns reply tag)))
       ((:after 0) (make-tlsdrainres mode dl-ns reply tag am h2m))))
 
+  ;; Wipe grace at an acceptor that closed an H1 socket: now + 200 ms after that close, even when the caller
+  ;; deadline is shorter or already elapsed, so the closed H1 actor wakes and wipes its keys. The grace is per
+  ;; acceptor: an acceptor that closed no H1 socket has no grace. With a deadline stop and the inner deadline
+  ;; (caller deadline - 250 ms) later than the grace, only still-running confirmed H1 actors are killed at grace
+  ;; expiry, handshakes and HTTP/2 keep running, and at the inner deadline everything left is killed except
+  ;; guards (h2-end). When the inner deadline is not later than the grace (caller deadline below about 450 ms,
+  ;; or already over), both the H1 kill and the full teardown (tls-force-kill-rem) run at grace expiry, killing
+  ;; remaining handshakes/H2 except h2-end guards. A legacy stop at a graced acceptor kills confirmed H1 actors
+  ;; at grace expiry and again at 6 s, never handshakes; its 6 s drain waits for handshakes and h2-init/h2-end,
+  ;; not established h2.
+  (def- tls-stop-grace-dl () -> i64 !io (sat-add-ns (net/acr-monotonic-ns) 200000000))
+
+  ;; Close the socket of every confirmed 'h1 connection, which wakes its actor if it waits for the socket,
+  ;; and say whether any socket was still open. The actor owns the traffic keys, so it wipes them itself;
+  ;; only an actor still there at the end of a drain is killed.
+  (def- tls-close-h1-sockets ((ks (list (pid sym))) (am (map (pid sym) (pair sym i64))) (closed bool)) -> bool !io
+    (if (null ks) closed
+      (let ((ent (get am (car ks))))
+        (tls-close-h1-sockets (cdr ks) am
+          (or (and (not (null ent)) (eq (car ent) 'h1) (fx>= (cdr ent) 0) (net/acr-tcp-close (cdr ent))) closed)))))
+
   ;; Kill ONLY confirmed 'h1 connection actors; never force-kill 'hs (may hand off to H2!) or 'h2 actors!
   (def- tls-kill-h1-only ((ks (list (pid sym))) (am (map (pid sym) (pair sym i64)))) -> bool !actors
     (if (null ks)
@@ -661,7 +718,7 @@
         (if (not (null ht)) (send (h2track-coord ht) (h2c/H2SrvStopConn)) nil)
         (tls-stop-all-h2 (cdr ks) h2m))))
 
-  ;; Count remaining non-H2 actors ('h1 or in-flight 'hs) still awaiting resolution/DOWN during legacy shutdown.
+  ;; Count remaining non-established-H2 actors ('h1, 'hs, 'h2-init, and 'h2-end) still awaiting resolution/DOWN during legacy shutdown.
   (def- count-non-h2-rem ((ks (list (pid sym))) (am (map (pid sym) (pair sym i64))) (n i64)) -> i64
     (if (null ks)
       n
@@ -763,7 +820,7 @@
       t
       (let ((rem-ms (rem-ms-until dl-ns)))
         (if (fx<= rem-ms 0)
-          (tls-close-rem-h1 (map-keys am) am)
+          (progn (tls-close-rem-h1 (map-keys am) am) (tls-kill-h1-only (map-keys am) am))
           (recv-match
             ((TlsAccH1Active _spid reply) (send reply nil) (tls-shutdown-drain-loop am non-h2-count dl-ns))
             ((TlsAccH2Active _spid reply) (send reply nil) (tls-shutdown-drain-loop am non-h2-count dl-ns))
@@ -783,11 +840,56 @@
                  nil)
                (tls-shutdown-drain-loop (del am from)
                  (if was-non-h2 (fx- non-h2-count 1) non-h2-count) dl-ns)))
-            ((:after rem-ms) (tls-close-rem-h1 (map-keys am) am)))))))
+            ((:after rem-ms) (tls-close-rem-h1 (map-keys am) am) (tls-kill-h1-only (map-keys am) am)))))))
 
-  ;; Drain all killed 'h1 actors AND in-flight 'hs handshakes up to handshake deadline; rejects late 'hs -> 'h1/'h2 transitions!
+  ;; Plain legacy drain at an acceptor that closed no H1 socket: waits the 6 s drain for handshakes and
+  ;; HTTP/2 in set-up or closing (h2-init, h2-end), not for established HTTP/2, with no wipe grace (the
+  ;; grace is per acceptor, so acceptors without a closed H1 socket do not get it). Late 'hs transitions
+  ;; are rejected once draining started.
   (def- tls-shutdown-drain ((am (map (pid sym) (pair sym i64))) (dl-ns i64)) -> bool (!io !actors)
     (tls-shutdown-drain-loop am (count-non-h2-rem (map-keys am) am 0) dl-ns))
+
+  ;; Legacy graced drain at an acceptor that closed an H1 socket: the stop sends TlsAccStop and returns at
+  ;; once; the acceptor drains. The now + 200 ms grace is per acceptor, not for the whole stop: only this
+  ;; acceptor gets it, and acceptors that did not close an H1 socket do not. Still-running confirmed H1
+  ;; actors at grace-dl are killed, while 'hs handshakes and HTTP/2 in set-up or closing (h2-init, h2-end)
+  ;; at that acceptor keep running through the 6 s drain (legacy stop does not wait for established HTTP/2).
+  (def- tls-shutdown-drain-loop-graced ((am (map (pid sym) (pair sym i64))) (non-h2-count i64)
+                                        (grace-dl i64) (full-dl i64) (h1-done bool)) -> bool (!io !actors)
+    (if (fx<= non-h2-count 0)
+      t
+      (let* ((eff (if (fx> full-dl grace-dl) full-dl grace-dl))
+             (rem-full (rem-ms-until eff))
+             (rem-grace (rem-ms-until grace-dl)))
+        (cond
+          ((and (not h1-done) (fx<= rem-grace 0))
+           (progn (tls-kill-h1-only (map-keys am) am) (tls-shutdown-drain-loop-graced am non-h2-count grace-dl eff t)))
+          ((fx<= rem-full 0) (progn (tls-close-rem-h1 (map-keys am) am) (tls-kill-h1-only (map-keys am) am)))
+          (t (let ((tick (if (and (not h1-done) (fx< rem-grace rem-full)) rem-grace rem-full)))
+               (recv-match
+                 ((TlsAccH1Active _spid reply) (send reply nil) (tls-shutdown-drain-loop-graced am non-h2-count grace-dl eff h1-done))
+                 ((TlsAccH2Active _spid reply) (send reply nil) (tls-shutdown-drain-loop-graced am non-h2-count grace-dl eff h1-done))
+                 ((TlsAccH2Transferred spid _ht)
+                  (let ((ent (get am spid)))
+                    (if (null ent)
+                      (tls-shutdown-drain-loop-graced am non-h2-count grace-dl eff h1-done)
+                      (let ((was-non-h2 (not (eq (car ent) 'h2))))
+                        (tls-shutdown-drain-loop-graced (put am spid (cons 'h2 -1))
+                          (if was-non-h2 (fx- non-h2-count 1) non-h2-count) grace-dl eff h1-done)))))
+                 ((TlsAccH2Done _spid _clean) (tls-shutdown-drain-loop-graced am non-h2-count grace-dl eff h1-done))
+                 ((list 'down from reason)
+                  (let* ((ent (get am from))
+                         (was-non-h2 (and (not (null ent)) (not (eq (car ent) 'h2)))))
+                    (if (and was-non-h2 (fx>= (cdr ent) 0) (not (eq reason 'normal)))
+                      (net/acr-tcp-close (cdr ent))
+                      nil)
+                    (tls-shutdown-drain-loop-graced (del am from)
+                      (if was-non-h2 (fx- non-h2-count 1) non-h2-count) grace-dl eff h1-done)))
+                 ((:after tick) (tls-shutdown-drain-loop-graced am non-h2-count grace-dl eff h1-done)))))))))
+
+  ;; Legacy graced drain entry when the stop closed H1 sockets: drain handshakes with the 200 ms H1 grace.
+  (def- tls-shutdown-drain-legacy ((am (map (pid sym) (pair sym i64))) (grace-dl i64) (full-dl i64)) -> bool (!io !actors)
+    (tls-shutdown-drain-loop-graced am (count-non-h2-rem (map-keys am) am 0) grace-dl full-dl nil))
 
   ;; Deadline-bounded drain waiting for ALL 'h1, 'hs, 'h2-init, and 'h2 actors within dl-ns.
   ;; Returns t ONLY when every actor exits cleanly ('normal) before dl-ns and every H2 coordinator confirmed clean stop.
@@ -820,6 +922,43 @@
                (tls-shutdown-drain-deadline (car nx) (cdr nx) dl-ns c1)))
             ((:after rem-ms) (tls-force-kill-rem am h2m)))))))
 
+  ;; Graced deadline drain at an acceptor that closed an H1 socket (an acceptor that closed no H1 socket has
+  ;; no grace): at grace expiry (grace-dl, now + 200 ms after the close) still-running confirmed H1 actors are
+  ;; killed. When the inner deadline (caller deadline - 250 ms) is later than the grace, handshakes and HTTP/2
+  ;; keep running until the inner deadline, where everything left is killed except guards (h2-end). When the
+  ;; inner deadline is not later than the grace (caller deadline below about 450 ms, or already over), the full
+  ;; teardown (tls-force-kill-rem) also runs at grace expiry, killing remaining handshakes/H2 except h2-end
+  ;; guards. Short caller deadlines up to about 450 ms (or already elapsed) can therefore return past the caller
+  ;; deadline while closed H1 actors wipe keys.
+  (def- tls-shutdown-drain-graced ((am (map (pid sym) (pair sym i64)))
+                                   (h2m (map (pid sym) H2Track))
+                                   (grace-dl i64) (full-dl i64) (all-clean bool) (h1-done bool)) -> bool (!io !actors)
+    (if (fx= (len am) 0)
+      all-clean
+      (let* ((eff (if (fx> full-dl grace-dl) full-dl grace-dl))
+             (rem-full (rem-ms-until eff))
+             (rem-grace (rem-ms-until grace-dl)))
+        (cond
+          ((and (not h1-done) (fx<= rem-grace 0))
+           (progn (tls-kill-h1-only (map-keys am) am) (tls-shutdown-drain-graced am h2m grace-dl eff all-clean t)))
+          ((fx<= rem-full 0) (tls-force-kill-rem am h2m))
+          (t (let ((tick (if (and (not h1-done) (fx< rem-grace rem-full)) rem-grace rem-full)))
+               (recv-match
+                 ((TlsAccH1Active _spid reply) (send reply nil) (tls-shutdown-drain-graced am h2m grace-dl eff all-clean h1-done))
+                 ((TlsAccH2Active _spid reply) (send reply nil) (tls-shutdown-drain-graced am h2m grace-dl eff all-clean h1-done))
+                 ((TlsAccH2Transferred spid ht)
+                  (send (h2track-coord ht) (h2c/H2SrvStopConn))
+                  (let ((ent (get am spid)))
+                    (tls-shutdown-drain-graced (if (null ent) am (put am spid (cons 'h2 -1)))
+                      (if (null ent) h2m (put h2m spid ht)) grace-dl eff all-clean h1-done)))
+                 ((TlsAccH2Done _spid clean) (tls-shutdown-drain-graced am h2m grace-dl eff (and all-clean clean) h1-done))
+                 ((list 'down from reason)
+                  (let* ((killed (not (eq reason 'normal)))
+                         (c1 (if (tls-down-unclean-p am from killed) nil all-clean))
+                         (nx (tls-conn-down am h2m from killed)))
+                    (tls-shutdown-drain-graced (car nx) (cdr nx) grace-dl eff c1 h1-done)))
+                 ((:after tick) (tls-shutdown-drain-graced am h2m grace-dl eff all-clean h1-done)))))))))
+
   ;; Multi-acceptor SO_REUSEPORT TLS 1.3 ALPN accept loop with zero double-close and serialized H1/H2 shutdown.
   (def- (tls-acc-loop !e) ((lfd i64) (am (map (pid sym) (pair sym i64)))
                            (h2m (map (pid sym) H2Track)) (cap i64) (cfg tls/TLSServerCfg)
@@ -836,15 +975,29 @@
          (let (((acc-me (pid TlsAccMsg)) (self))
                (rep (tlsdrainres-reply dr)))
            (if (not (null rep)) (send rep (TlsStopLfdClosed (tlsdrainres-tag dr) acc-me)) nil)
-           (tls-kill-h1-only (map-keys am1) am1)
            (tls-stop-all-h2 (map-keys h2m1) h2m1)
-           (let ((ok (tls-shutdown-drain-deadline am1 h2m1 (tlsdrainres-dl-ns dr) (fx= mode 2))))
+           ;; Closing an open H1 socket ends that connection uncleanly. Here, the now + 200 ms grace is per
+           ;; acceptor: closing an H1 socket opens it at this acceptor only, and an acceptor that closed no
+           ;; H1 socket has no grace, even when the caller deadline already elapsed. With a deadline stop and
+           ;; the inner deadline later than the grace, only still-running confirmed H1 actors are killed at grace
+           ;; expiry, handshakes and H2 keep running until the inner deadline, and at the inner deadline everything
+           ;; left is killed except h2-end guards. When the inner deadline is not later than the grace (caller
+           ;; deadline below about 450 ms, or already over), the full teardown (tls-force-kill-rem) also runs at
+           ;; grace expiry, killing remaining handshakes/H2 except h2-end guards. When no H1 socket closed, the
+           ;; plain drain runs.
+           (let* ((closed (tls-close-h1-sockets (map-keys am1) am1 nil))
+                  (ok (if closed
+                        (tls-shutdown-drain-graced am1 h2m1 (tls-stop-grace-dl) (tlsdrainres-dl-ns dr)
+                          (and (fx= mode 2) (not closed)) nil)
+                        (tls-shutdown-drain-deadline am1 h2m1 (tlsdrainres-dl-ns dr) (and (fx= mode 2) (not closed))))))
              (if (not (null rep)) (send rep (TlsStopAck (tlsdrainres-tag dr) acc-me ok)) nil)
              ok)))
         ((fx= mode 1)
          (net/acr-tcp-close lfd)
-         (tls-kill-h1-only (map-keys am1) am1)
-         (tls-shutdown-drain am1 (sat-add-ns (net/acr-monotonic-ns) 6000000000)))
+         (let ((closed (tls-close-h1-sockets (map-keys am1) am1 nil)))
+           (if closed
+             (tls-shutdown-drain-legacy am1 (tls-stop-grace-dl) (sat-add-ns (net/acr-monotonic-ns) 6000000000))
+             (tls-shutdown-drain am1 (sat-add-ns (net/acr-monotonic-ns) 6000000000)))))
         (t
          (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
            (cond
@@ -1048,12 +1201,22 @@
     (stop-tls-pids (tlswebserver-stop-pids srv)))
 
   ;; Bounded deadline stop: sends H2SrvStopConn to all tracked H2 coordinators and waits for all
-  ;; 'h1/'hs/'h2 actors within dl-ns (giving acceptors a 250 ms inner margin for force-kill cleanup).
-  ;; On an already-expired deadline (dl-ns <= now), closes listeners immediately to wake acceptors
-  ;; and grants one bounded 600 ms teardown grace so mode 2 force-tears down active H1/HS/H2 transports
-  ;; before returning nil. Fail-closed: returns t ONLY when every live acceptor confirms clean H1/HS/H2
-  ;; drain via TlsStopAck and exits 'normal before dl-ns. A forced stop can return nil shortly before its last sockets
-  ;; are gone: the system frees a closed one only when a read or write that still uses it has woken up.
+  ;; 'h1/'hs/'h2-init/'h2 actors within the inner deadline (caller deadline - 250 ms, giving acceptors a
+  ;; 250 ms margin for force-kill cleanup). Closing an H1 socket opens a now + 200 ms grace window at that
+  ;; acceptor only (per acceptor: an acceptor that closed no H1 socket has no grace), even when the caller
+  ;; deadline is shorter or already elapsed. When the inner deadline is later than the grace, only still-running
+  ;; confirmed H1 actors are killed at grace expiry, handshakes and HTTP/2 keep running until the inner deadline,
+  ;; and at the inner deadline everything left is killed except guards (h2-end). When the inner deadline is not
+  ;; later than the grace (caller deadline below about 450 ms, or already over), both the H1 kill and the full
+  ;; teardown (tls-force-kill-rem) run at grace expiry, killing remaining handshakes/H2 except h2-end guards,
+  ;; and short caller deadlines up to about 450 ms (or already elapsed) can return past the caller deadline while
+  ;; closed H1 actors wipe keys. A legacy stop at a graced acceptor kills confirmed H1 actors at grace expiry and
+  ;; again at 6 s, never handshakes; its 6 s drain waits for handshakes and h2-init/h2-end, not established h2.
+  ;; On an already-passed deadline (dl-ns <= now), closes listeners immediately to wake acceptors and grants one
+  ;; bounded 600 ms teardown grace so mode 2 force-tears down active H1/HS/H2 transports before returning nil
+  ;; promptly within about 600 ms. Fail-closed: returns t ONLY when every live acceptor confirms clean H1/HS/H2
+  ;; drain via TlsStopAck and exits 'normal before dl-ns. A forced stop can return nil shortly before its last
+  ;; sockets are gone: the system frees a closed one only when a read or write that still uses it has woken up.
   (def tls-web-server-stop-deadline ((srv TlsWebServer) (dl-ns i64)) -> bool (!io !actors)
     (let* ((ps (tlswebserver-stop-pids srv))
            (pend (zip-acc-lfds ps (tlswebserver-lfds srv) (map)))
