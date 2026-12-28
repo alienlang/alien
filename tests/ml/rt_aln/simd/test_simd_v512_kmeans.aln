@@ -1177,4 +1177,4 @@
       ((not (and (sh/exec-p alien) (sh/exec-p verify))) (print "[SKIP-SUITE] simd_v512_kmeans: compiler or verifier not found") 0)
       ((or (null cc) (null nm)) (print "[SKIP-SUITE] simd_v512_kmeans: C linker driver or nm not found") 0)
       (t (sh/with-temp-dir "v512-kmeans" (lambda ((dir str)) -> i64
-           (suite (make-tools alien verify cc nm "ext/ml/rt_aln/cpu/simd_v512_kmeans.als") dir)))))))
+           (suite (make-tools alien verify cc nm "ext/ml/rt_aln/cpu/simd/simd_v512_kmeans.als") dir)))))))

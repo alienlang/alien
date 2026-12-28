@@ -316,9 +316,11 @@
 (def- io-jobs ((xs (list (pair str str))) (root str) (tmp str) (compile? bool)) -> (list (vec any)) !fs
   (if (null xs) nil
     (let* ((name (car (car xs))) (dir (cat tmp "/" name)) (bin (cat dir "/suite"))
+           (io-src (cat "tests/ml/rt_aln/io/" name ".aln"))
+           (src (if (sh/exists-p io-src) io-src (cat "tests/ml/rt_aln/" name ".aln")))
            (argv (if compile?
                    (list (cat root "/build/alien") "-O2" "--lib-dir" "lib" "--lib-dir" "ext/ml/rt_aln"
-                         "--file" (cat "tests/ml/rt_aln/" name ".aln") "--link-exe" bin
+                         "--file" src "--link-exe" bin
                          "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m")
                    (list bin))))
       (if (and compile? (not (sh/mkdir-p dir))) (error (cat "cannot create " dir))

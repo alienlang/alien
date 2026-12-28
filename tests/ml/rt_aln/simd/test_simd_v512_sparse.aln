@@ -575,7 +575,7 @@
 ;; Builds only the libraries not supplied by the caller and tests each optimization level in both modes.
 (def- run-suite! ((alien str) (ld str) (dir str) (so (? str)) (probe-so (? str))) -> i64 (!io !exec !ffi !fs !try !dyn)
   (let ((probe (if (stringp probe-so) probe-so (build-probe! alien ld dir)))
-        (src "ext/ml/rt_aln/cpu/simd_v512_sparse.als"))
+        (src "ext/ml/rt_aln/cpu/simd/simd_v512_sparse.als"))
     (verify-modes!
       (if (stringp so) (list (cons "prebuilt" so))
         (list (cons "-O1" (build-so! alien ld src (cat dir "/kernels-O1") "-O1"))

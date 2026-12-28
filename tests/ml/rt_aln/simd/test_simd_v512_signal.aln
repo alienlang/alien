@@ -488,7 +488,7 @@
 ;; Compiles and independently verifies the object using the compiler's --verify-ir gate.
 (def- verified! ((alien str) (verify str) (opt str) (target str) (obj str)) -> str !exec
   (step! (cat target " " opt " IR verification")
-    (sh/exec-cmd (list alien "--file" "ext/ml/rt_aln/cpu/simd_v512_signal.als" "--target" target opt
+    (sh/exec-cmd (list alien "--file" "ext/ml/rt_aln/cpu/simd/simd_v512_signal.als" "--target" target opt
                        "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" verify "--out-obj" obj) "")))
 
 ;; Uses a child-only environment overlay so cached dispatch cannot conceal the forced path.

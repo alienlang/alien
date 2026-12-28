@@ -919,7 +919,7 @@
   (let* ((host (s/trim (command! '("uname" "-sm")))) (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
          (nm (sh/which "nm")) (alien (sh/getenv-or "ALIEN_CLI_BIN" "build/alien"))
          (verify (sh/getenv-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
-         (src (sh/getenv-or "ALIEN_METRICS_SOURCE" "ext/ml/rt_aln/cpu/simd_v512_metrics.als"))
+         (src (sh/getenv-or "ALIEN_METRICS_SOURCE" "ext/ml/rt_aln/cpu/simd/simd_v512_metrics.als"))
          (scalar-only (equal (env-value "ALIEN_METRICS_SCALAR_ONLY") "1")))
     (cond
       ((not (equal host "Linux x86_64")) (print "[SKIP] SIMD v512 metrics: requires Linux x86-64") 0)
