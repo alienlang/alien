@@ -319,10 +319,12 @@
           (pages-all-plain-nn-p (cdr ps) elem-sz (fx+ tot pn) expect-rows)
           nil))))
 
-  (def- collect-page-vals ((ps (list pqp/Page)) (acc (list str))) -> str
-    (if (null ps) (bytes-concat (reverse acc))
+  ;; Copy verified page payloads directly into the final buffer without per-page slices.
+  (def- collect-page-vals ((ps (list pqp/Page)) (out !strbuf)) -> str
+    (if (null ps) (strbuf-to-str out)
       (let ((pg (car ps)))
-        (collect-page-vals (cdr ps) (cons (sub (pqp/page-buf pg) (pqp/page-val-start pg) (pqp/page-val-end pg)) acc)))))
+        (collect-page-vals (cdr ps)
+          (strbuf-push-slice! out (pqp/page-buf pg) (pqp/page-val-start pg) (pqp/page-val-end pg))))))
 
   ;; Check whether chunk is statically proven non-null (required leaf OR footer null_count == 0).
   (def- chunk-proven-nonnull-p ((ch pqm/Chunk)) -> bool
@@ -412,7 +414,7 @@
                  (if (or (not (null (pqp/scan-dict sc0))) (not (pages-all-plain-nn-p ps elem-sz 0 rows)))
                    nil
                    (let* ((is-one (and (not (null ps)) (null (cdr ps))))
-                          (buf (if is-one (pqp/page-buf (car ps)) (collect-page-vals ps nil)))
+                          (buf (if is-one (pqp/page-buf (car ps)) (collect-page-vals ps (strbuf-new (fx* rows elem-sz)))))
                           (off (if is-one (pqp/page-val-start (car ps)) 0)))
                      (fast-chunk-checked
                        (cond

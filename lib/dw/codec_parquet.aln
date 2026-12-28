@@ -288,22 +288,26 @@
         (let ((w (fx/ i 56)))
           (not (fx= (fxand (fxshr (fx+ (i64-vec-ref bm w) 0) (fx- i (fx* w 56))) 1) 0)))))
 
-  ;; Build AlienDW 56-bit validity bitmap for Parquet Column slice [off..off+n) directly from defs i64-vec.
+  ;; Accumulate one 56-bit word in a scalar, then write it once to the DW bitmap.
   ;; @opt-hot
-  (def- pq-valid-slice-loop ((defs i64-vec) (max-def i64) (off i64) (i i64) (n i64) (bm !i64-vec)) -> i64-vec
-    (cond
-      ((fx>= i n) bm)
-      ((fx= (fx+ (i64-vec-ref defs (fx+ off i)) 0) max-def)
-       (let* ((w (fx/ i 56)) (b (fx- i (fx* w 56))))
-         (pq-valid-slice-loop defs max-def off (fx+ i 1) n
-           (i64-vec-set bm w (fxor (fx+ (i64-vec-ref bm w) 0) (fxshl 1 b))))))
-      (t (pq-valid-slice-loop defs max-def off (fx+ i 1) n bm))))
+  (def- pq-valid-word ((defs i64-vec) (max-def i64) (off i64) (bit i64) (n i64) (word i64)) -> i64
+    (if (fx>= bit n) word
+      (pq-valid-word defs max-def off (fx+ bit 1) n
+        (if (fx= (fx+ (i64-vec-ref defs (fx+ off bit)) 0) max-def)
+          (fxor word (fxshl 1 bit)) word))))
+
+  ;; Fill whole bitmap words in slice order, leaving high padding bits zero.
+  (def- pq-valid-slice-loop ((defs i64-vec) (max-def i64) (off i64) (n i64) (w i64) (bm !i64-vec)) -> i64-vec
+    (if (fx<= n 0) bm
+      (let ((k (if (fx< n 56) n 56)))
+        (pq-valid-slice-loop defs max-def (fx+ off k) (fx- n k) (fx+ w 1)
+          (i64-vec-set bm w (pq-valid-word defs max-def off 0 k 0))))))
 
   ;; Return nil when Parquet column has 0 nulls, else packed 56-bit validity bitmap for slice [off..off+n).
   (def- pq-valid-bm-slice ((col pq/Column) (off i64) (n i64)) -> (? i64-vec)
     (if (fx= (pq/column-null-count col) 0)
       nil
-      (pq-valid-slice-loop (pq/column-defs col) (pqm/leaf-def (pq/column-leaf col)) off 0 n (i64-vec-make (fx/ (fx+ n 55) 56) 0))))
+      (pq-valid-slice-loop (pq/column-defs col) (pqm/leaf-def (pq/column-leaf col)) off n 0 (i64-vec-make (fx/ (fx+ n 55) 56) 0))))
 
   ;; Return backing-array index for slice row i if valid, or -1 if null or negative dict code (ro-fn safe for PWF).
   (def- pq-row-idx ((ix (? i64-vec)) (bm (? i64-vec)) (off i64) (i i64)) -> i64

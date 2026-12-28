@@ -23,6 +23,11 @@
   ;; 1. DwTable -> Apache Arrow IPC (File / Feather v2 & Streaming Formats)
   ;; ---------------------------------------------------------------------------
 
+  ;; Report an Arrow limit or validation message as an export error. Prefixing here lets the
+  ;; callers name the writer's own message literals, so a program stores each text once.
+  (def- unsupported ((m str)) -> (res/Result am/Array s/DwErr)
+    (res/Err (s/DwErrUnsupported (cat "arrow export: " m))))
+
   ;; Map DwType to Arrow DType (returning nil for non-flat types without Arrow mapping here).
   (def- dw-type->arrow-dtype ((ty s/DwType)) -> (? am/DType)
     (match ty
@@ -59,24 +64,29 @@
       ((fx< i 0) acc)
       (t (valid-bitmap->list bm (fx- i 1) (cons (c/dw-valid-get bm i) acc)))))
 
-  ;; DW words hold exactly seven Arrow bytes. Ignore padding in the final word when counting nulls.
-  (def- pack-valid-bytes ((bm i64-vec) (i i64) (n i64) (missing i64) (out !strbuf) (dt am/DType) (data am/Buf))
-                         -> am/Array
+  ;; DW words hold seven Arrow bytes. Ignore padding in the final word when counting nulls.
+  (def- pack-valid-bytes ((bm i64-vec) (i i64) (n i64) (missing i64) (out !strbuf) (dt am/DType)
+                          (b1 am/Buf) (b2 am/Buf)) -> am/Array
     (if (fx>= i n)
-      (let ((valid (if (fx= missing 0) (am/empty-buf) (am/make-buf (strbuf-to-str out) 0 (fxshr (fx+ n 7) 3)))))
-        (am/make-array dt n missing valid data (am/empty-buf) (vec) nil))
+      (am/make-array dt n missing
+                     (if (fx= missing 0) (am/empty-buf) (am/make-buf (strbuf-to-str out) 0 (fxshr (fx+ n 7) 3)))
+                     b1 b2 (vec) nil)
       (let* ((k (if (fx< (fx- n i) 8) (fx- n i) 8))
              (v (fxand (fxshr (i64-vec-ref bm (fx/ i 56)) (fxmod i 56)) (fx- (fxshl 1 k) 1))))
-        (pack-valid-bytes bm (fx+ i 8) n (fx- missing (i64-popcnt v)) (strbuf-push-byte! out v) dt data))))
+        (pack-valid-bytes bm (fx+ i 8) n (fx- missing (i64-popcnt v)) (strbuf-push-byte! out v) dt b1 b2))))
 
-  ;; DW numeric lanes already have the Arrow width and byte order. Validate the buffers like the writer.
-  (def- fixed-array ((dt am/DType) (bm (? i64-vec)) (n i64) (data str)) -> (res/Result am/Array s/DwErr)
-    (let* ((buf (am/make-buf data 0 (string-length data)))
-           (a (if (null bm) (am/make-array dt n 0 (am/empty-buf) buf (am/empty-buf) (vec) nil)
-                (pack-valid-bytes bm 0 n n (strbuf-new (fxshr (fx+ n 7) 3)) dt buf))))
+  ;; Validate constructed arrays through the same validator used by the writer.
+  (def- checked-array ((dt am/DType) (bm (? i64-vec)) (n i64) (b1 am/Buf) (b2 am/Buf))
+                       -> (res/Result am/Array s/DwErr)
+    (let ((a (if (null bm) (am/make-array dt n 0 (am/empty-buf) b1 b2 (vec) nil)
+               (pack-valid-bytes bm 0 n n (strbuf-new (fxshr (fx+ n 7) 3)) dt b1 b2))))
       (match (ar/validate-array a)
         ((res/Ok _) (res/Ok a))
-        ((res/Err msg) (res/Err (s/DwErrUnsupported (cat "arrow export: " msg)))))))
+        ((res/Err msg) (unsupported msg)))))
+
+  ;; DW numeric lanes already have the Arrow width and byte order.
+  (def- fixed-array ((dt am/DType) (bm (? i64-vec)) (n i64) (data str)) -> (res/Result am/Array s/DwErr)
+    (checked-array dt bm n (am/make-buf data 0 (string-length data)) (am/empty-buf)))
 
   ;; Canonicalize NaNs exactly as the writer does, without widening a whole f32 column.
   ;; @opt-hot
@@ -96,19 +106,39 @@
   (def- u8-vec->bool-list ((v u8-vec) (i i64) (acc (list bool))) -> (list bool)
     (if (fx< i 0) acc (u8-vec->bool-list v (fx- i 1) (cons (not (fx= (u8-vec-ref v i) 0)) acc))))
 
-  ;; Extract strings from ChunkStrView/ChunkBytes with explicit bounds checking on offsets!
-  (def- strview->list ((offs i64-vec) (bs str) (i i64) (n i64) (blen i64) (acc (list str)))
-                      -> (res/Result (list str) s/DwErr)
+  ;; Validate each DW offset while emitting normalized Arrow offsets. For oversized arrays,
+  ;; keep checking the source offsets so malformed input retains its original error. An offset
+  ;; is any 64-bit word, and comparing one outside the 61-bit range traps, so test for that first.
+  (def- strview-offsets ((offs i64-vec) (i i64) (n i64) (start i64) (prev i64) (blen i64)
+                         (write bool) (out !strbuf)) -> (? str)
+    (if (fx> i n) (strbuf-to-str out)
+      (let ((x (i64-vec-ref offs i)))
+        (if (or (not (fixnump x)) (fx< x prev) (fx> x blen)) nil
+          (strview-offsets offs (fx+ i 1) n start x blen write
+            (if write (strbuf-push-u32! out (fx- x start)) out))))))
+
+  ;; Use the contiguous DW string payload and build only the Arrow offset and validity buffers.
+  ;; Subtract for the payload size only after the walk has put every offset in [0, blen].
+  (def- strview-array ((dt am/DType) (offs i64-vec) (data str) (bm (? i64-vec)) (n i64))
+                       -> (res/Result am/Array s/DwErr)
     (cond
       ((fx< (i64-vec-len offs) (fx+ n 1))
        (res/Err (s/DwErrCorrupt "ChunkStrView offsets length < rows + 1")))
-      ((fx>= i n) (res/Ok (reverse acc)))
+      ((fx<= n 0)
+       (checked-array dt nil 0 (am/make-buf (bytes-u32 0) 0 4) (am/empty-buf)))
       (t
-       (let ((s0 (i64-vec-ref offs i))
-             (s1 (i64-vec-ref offs (fx+ i 1))))
-         (if (or (fx< s0 0) (fx< s1 s0) (fx> s1 blen))
-           (res/Err (s/DwErrCorrupt "ChunkStrView offset out of bounds"))
-           (strview->list offs bs (fx+ i 1) n blen (cons (sub bs s0 s1) acc)))))))
+       (let* ((start (i64-vec-ref offs 0)) (blen (string-length data)) (fits (fx< n 16777216))
+              (offsets (if (or (not (fixnump start)) (fx< start 0) (fx> start blen)) nil
+                         (strview-offsets offs 1 n start start blen fits (strbuf-push-u32! (strbuf-new 64) 0)))))
+         (cond
+           ((null offsets) (res/Err (s/DwErrCorrupt "ChunkStrView offset out of bounds")))
+           ((fx> n 33554431) (unsupported "arrow: too many entries"))
+           ((not fits) (unsupported "arrow: offsets exceed the 64 MiB string limit"))
+           (t
+            (let ((size (fx- (i64-vec-ref offs n) start)))
+              (if (fx> size 67108864) (unsupported "arrow: binary data exceeds the 64 MiB string limit")
+                (checked-array dt bm n (am/make-buf offsets 0 (string-length offsets))
+                               (am/make-buf data start size))))))))))
 
   ;; Extract strings from ChunkStrDict with explicit dictionary code bounds checking!
   (def- strdict->list ((codes i32-vec) (dict (pvec str)) (bm (? i64-vec)) (i i64) (n i64)
@@ -129,7 +159,7 @@
   (def- wrap-arrow-res ((r (res/Result am/Array str))) -> (res/Result am/Array s/DwErr)
     (match r
       ((res/Ok a) (res/Ok a))
-      ((res/Err msg) (res/Err (s/DwErrUnsupported (cat "arrow export: " msg))))))
+      ((res/Err msg) (unsupported msg))))
 
   ;; Convert one extracted string/bytes list into a validated Arrow binary/UTF-8 array.
   (def- wrap-bin-col ((dt am/DType) (xs-r (res/Result (list str) s/DwErr)) (val-l (? (list bool))))
@@ -147,13 +177,12 @@
            (limit (match col ((c/ChunkI64 _ _) 8388608) ((c/ChunkF64 _ _) 8388608)
                              ((c/ChunkI32 _ _) 16777216) ((c/ChunkF32 _ _) 16777216) (_ 0))))
       (cond
-        ((and (fx> limit 0) (fx> n 33554431)) (res/Err (s/DwErrUnsupported "arrow export: arrow: too many entries")))
-        ((and (fx> limit 0) (fx> n limit)) (res/Err (s/DwErrUnsupported "arrow export: arrow: array data exceeds the 64 MiB string limit")))
+        ((and (fx> limit 0) (fx> n 33554431)) (unsupported "arrow: too many entries"))
+        ((and (fx> limit 0) (fx> n limit)) (unsupported "arrow: array data exceeds the 64 MiB string limit"))
         ((and (not (null valid)) (not (fx= n rows)))
-         (res/Err (s/DwErrUnsupported "arrow export: arrow: validity flag count differs from the value count")))
+         (unsupported "arrow: validity flag count differs from the value count"))
         (t
-         (let ((val-l (if (fx= limit 0) (valid-bitmap->list valid (fx- rows 1) nil) nil)))
-           (match col
+         (match col
              ((c/ChunkI64 d _)
               (fixed-array (match ty (s/DwTsUs (am/TTimestamp 2 nil)) (_ (am/TInt 64 t))) valid n (bytes-from-tvec d 0 n)))
              ((c/ChunkI32 d _)
@@ -163,11 +192,14 @@
                 (fixed-array (am/TFloat 2) valid n
                              (if (f64= sum sum) (bytes-from-tvec d 0 n) (pack-f64 d 0 n (strbuf-new (fx* n 8)))))))
              ((c/ChunkF32 d _) (fixed-array (am/TFloat 1) valid n (pack-f32 d 0 n (strbuf-new (fx* n 4)))))
-             ((c/ChunkBool d _) (wrap-arrow-res (aw/bool-array (u8-vec->bool-list d (fx- rows 1) nil) val-l)))
-             ((c/ChunkStrView offs bs _ _) (wrap-bin-col (am/TUtf8) (strview->list offs bs 0 rows (string-length bs) nil) val-l))
-             ((c/ChunkStrDict codes dict bm) (wrap-bin-col (am/TUtf8) (strdict->list codes dict bm 0 rows (pvec-len dict) nil) val-l))
-             ((c/ChunkBytes offs bs _) (wrap-bin-col (am/TBinary) (strview->list offs bs 0 rows (string-length bs) nil) val-l))
-             (_ (res/Err (s/DwErrUnsupported "unsupported column chunk for Arrow IPC export")))))))))
+             ((c/ChunkBool d _) (wrap-arrow-res (aw/bool-array (u8-vec->bool-list d (fx- rows 1) nil)
+                                                               (valid-bitmap->list valid (fx- rows 1) nil))))
+             ((c/ChunkStrView offs bs _ _) (strview-array (am/TUtf8) offs bs valid rows))
+             ((c/ChunkStrDict codes dict bm)
+              (wrap-bin-col (am/TUtf8) (strdict->list codes dict bm 0 rows (pvec-len dict) nil)
+                            (valid-bitmap->list valid (fx- rows 1) nil)))
+             ((c/ChunkBytes offs bs _) (strview-array (am/TBinary) offs bs valid rows))
+             (_ (res/Err (s/DwErrUnsupported "unsupported column chunk for Arrow IPC export"))))))))
 
   ;; Build batch columns and their matching field indices together, in schema order.
   (def- chunk->arrow-batch ((sc s/DwSchema) (ch c/DwChunk) (ci i64) (nc i64)

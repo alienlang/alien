@@ -9,6 +9,7 @@
 (import result :as res)
 (import sh :as sh)
 (import compress.snappy :as sn)
+(import deflate :as deflate)
 (import data.thrift_compact :as tc)
 (import data.parquet :as pq)
 (import data.parquet_meta :as pqm)
@@ -693,24 +694,26 @@
 (def- mk-2p-f64 ((a0 f64) (a1 f64) (b0 f64)) -> str
   (bytes-concat (list (mk-v1-plain-ph 16 16 2) (lef64 a0) (lef64 a1) (mk-v1-plain-ph 8 8 1) (lef64 b0))))
 
-;; Build a V1 optional PLAIN page with five bit-packed definition groups for 33 rows.
-(def- mk-bitpacked-i32 ((last-byte i64)) -> str
-  (let* ((defs (cat (bytes-byte 11) (bytes-u32 4294967295) (bytes-byte last-byte)))
-         (body (cat (bytes-u32 (len defs)) defs (bytes-from-tvec (i32-vec-make 33 7) 0 33)))
+;; Build an optional V1 PLAIN page with seven full bit-packed groups and one partial group.
+(def- mk-bitpacked-i32 ((full-byte i64) (last-byte i64)) -> str
+  (let* ((defs (cat (bytes-byte 17) (bytes-u32 4294967295) (bytes-byte 255) (bytes-byte 255)
+                    (bytes-byte full-byte) (bytes-byte last-byte)))
+         (body (cat (bytes-u32 (len defs)) defs (bytes-from-tvec (i32-vec-make 57 7) 0 57)))
          (n (len body)))
-    (cat (mk-v1-plain-ph n n 33) body)))
+    (cat (mk-v1-plain-ph n n 57) body)))
 
-;; Check a complete word of levels followed by a partial group and reject a NULL or truncated payload.
+;; Check full words and padding, reject a NULL in either part, and reject a truncated payload.
 (def- test-bitpacked-optional-page () -> bool !io
   (let* ((leaf (pqm/make-leaf (list "x") 0 1 0 1 0 (pqm/NoLogical) -1 -1))
-         (raw (mk-bitpacked-i32 1))
+         (raw (mk-bitpacked-i32 255 129))
          (n (len raw))
-         (ch (pqm/make-chunk leaf 0 33 4 n 4 -1 n (pqm/no-stats) nil -1))
-         (vals (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) raw ch 33)))
+         (ch (pqm/make-chunk leaf 0 57 4 n 4 -1 n (pqm/no-stats) nil -1))
+         (vals (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) raw ch 57)))
     (check "packed definition levels and partial tail"
-      (and (not (null vals)) (fx= (i32-vec-len vals) 33) (fx= (i32-vec-ref vals 32) 7)
-           (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) (mk-bitpacked-i32 0) ch 33))
-           (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) (sub raw 0 (fx- n 1)) ch 33))))))
+      (and (not (null vals)) (fx= (i32-vec-len vals) 57) (fx= (i32-vec-ref vals 56) 7)
+           (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) (mk-bitpacked-i32 127 129) ch 57))
+           (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) (mk-bitpacked-i32 255 128) ch 57))
+           (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) (sub raw 0 (fx- n 1)) ch 57))))))
 
 ;; Multi-page V1 PLAIN round-trip + lockstep streaming + hostile multi-page bomb/overflow regressions.
 (def- test-multipage-plain-and-hostile () -> bool (!io)
@@ -1174,6 +1177,199 @@
                               (res/ok-p (fc/dw-stripe-open sc-s sb (fc/TrustWarehouse)))
                               (res/err-p (fc/dw-stripe-open sc-s sb-bad-p7 (fc/TrustWarehouse)))
                               (res/err-p (fc/dw-stripe-open sc-s sb-bad-hm (fc/TrustWarehouse)))))))))
+
+;; Build a one-column table with an explicit chunk, even when it has no rows.
+(def- arrow-test-table ((ty s/DwType) (col c/DwColChunk) (n i64)) -> c/DwTable
+  (let* ((sc (schema-of (list (s/make-dwcoldef "b" ty t))))
+         (ch (c/make-dwchunk n (pvec-push (pvec-empty) col)))
+         (st (c/make-dwstripe n (pvec-push (pvec-empty) ch) (pvec-empty) (pvec-empty) (pvec-empty))))
+    (c/dw-table-from-stripes sc (pvec-push (pvec-empty) st))))
+
+;; Make a nullable binary fixture with the middle row null.
+(def- arrow-bytes-test-table ((offs i64-vec) (data str)) -> c/DwTable
+  (arrow-test-table (s/DwBytes) (c/ChunkBytes offs data (i64-vec-make 1 5)) 3))
+
+;; Sliced binary backing buffers encode exactly like normalized buffers, including payload in null slots.
+(def- test-arrow-binary-offsets () -> bool !io
+  (let* ((plain (arrow-bytes-test-table (i64-vec-from-list (list 0 2 3 3)) "abc"))
+         (slice (arrow-bytes-test-table (i64-vec-from-list (list 1 3 4 4)) "xabcy"))
+         (bad (arrow-bytes-test-table (i64-vec-from-list (list 1 3 2 4)) "xabcy"))
+         (short (arrow-bytes-test-table (i64-vec-from-list (list 0 1 2)) "abc"))
+         (past-end (arrow-bytes-test-table (i64-vec-from-list (list 0 1 2 4)) "abc"))
+         (doubly-bad (arrow-test-table (s/DwBytes)
+                       (c/ChunkBytes (i64-vec-set (i64-vec-make 58 0) 57 4) "abc" (i64-vec-make 1 0)) 57))
+         (bounds-error (res/Err (s/DwErrCorrupt "ChunkStrView offset out of bounds")))
+         (out (carr/dw-table->arrow-ipc-file plain nil)))
+    (all-ok (list
+      (check "Arrow binary offsets beyond the payload end"
+        (and (equal bounds-error (carr/dw-table->arrow-ipc-file past-end nil))
+             (equal bounds-error (carr/dw-table->arrow-ipc-stream past-end nil))
+             (equal bounds-error (carr/dw-table->arrow-ipc-file doubly-bad nil))))
+      (check "Arrow binary offset normalization and exact malformed-offset errors"
+      (and (res/ok-p out)
+           (equal out (carr/dw-table->arrow-ipc-file slice nil))
+           (equal (carr/dw-table->arrow-ipc-stream plain t) (carr/dw-table->arrow-ipc-stream slice t))
+           (equal bounds-error (carr/dw-table->arrow-ipc-file bad nil))
+           (equal (carr/dw-table->arrow-ipc-file short nil)
+                  (res/Err (s/DwErrCorrupt "ChunkStrView offsets length < rows + 1")))))))))
+
+;; Both exports of a two-row table with these three offsets report the malformed offsets instead of trapping.
+(def- bad-offsets-p ((ty s/DwType) (offs i64-vec)) -> bool
+  (let* ((tbl (arrow-test-table ty (match ty (s/DwBytes (c/ChunkBytes offs "abc" nil))
+                                             (_ (c/ChunkStrView offs "abc" (i64-vec-make 0 0) nil))) 2))
+         (want (res/Err (s/DwErrCorrupt "ChunkStrView offset out of bounds"))))
+    (and (equal want (carr/dw-table->arrow-ipc-file tbl nil)) (equal want (carr/dw-table->arrow-ipc-stream tbl nil)))))
+
+;; Offsets are raw 64-bit words, so a corrupt one can lie outside the 61-bit range that checked arithmetic accepts.
+(def- test-arrow-extreme-offsets () -> bool !io
+  (all-ok (list
+    (check "Arrow binary offsets 0, -1, 2^62"
+      (bad-offsets-p (s/DwBytes) (i64-vec-from-list (list 0 -1 4611686018427387904))))
+    (check "Arrow text offsets 0, -1, 2^62"
+      (bad-offsets-p (s/DwStrView) (i64-vec-from-list (list 0 -1 4611686018427387904))))
+    (check "Arrow binary offsets with only the last one extreme"
+      (and (bad-offsets-p (s/DwBytes) (i64-vec-from-list (list 0 1 4611686018427387904)))
+           (bad-offsets-p (s/DwBytes) (i64-vec-from-list (list 0 1 -4611686018427387904)))))
+    (check "Arrow binary offsets with an extreme start"
+      (and (bad-offsets-p (s/DwBytes) (i64-vec-from-list (list 4611686018427387904 1 2)))
+           (bad-offsets-p (s/DwBytes) (i64-vec-from-list (list -4611686018427387904 1 2))))))))
+
+;; Export n empty binary values, so only the row count can hit a limit.
+(def- empty-values-export ((n i64)) -> (res/Result str s/DwErr)
+  (carr/dw-table->arrow-ipc-file
+    (arrow-test-table (s/DwBytes) (c/ChunkBytes (i64-vec-make (fx+ n 1) 0) "" nil) n) nil))
+
+;; n rows need 4 * (n + 1) offset bytes. 16777215 rows fill the 64 MiB string limit exactly, so the column is built and
+;; only the writer's limit on the whole file stops it. One more row must be refused while the column is built.
+(def- test-arrow-offset-row-cap () -> bool !io
+  (all-ok (list
+    (check "Arrow offsets for 16777215 rows reach the writer"
+      (equal (empty-values-export 16777215)
+             (res/Err (s/DwErrIo "arrow write-file failed: arrow: output exceeds the size limit"))))
+    (check "Arrow offsets for 16777216 rows exceed the string limit"
+      (equal (empty-values-export 16777216)
+             (res/Err (s/DwErrUnsupported "arrow export: arrow: offsets exceed the 64 MiB string limit")))))))
+
+;; Read a successful export back as a zero-row Arrow table.
+(def- zero-arrow-rows-p ((out (res/Result str s/DwErr))) -> bool
+  (match out
+    ((res/Ok b) (equal (carr/dw-arrow-ipc-row-count b) (res/Ok 0)))
+    (_ nil)))
+
+;; Check all four export combinations with a real zero-row chunk.
+(def- test-arrow-empty-variable-width () -> bool !io
+  (let* ((offs (i64-vec-make 1 0))
+         (txt (arrow-test-table (s/DwStrView) (c/ChunkStrView offs "" (i64-vec-make 0 0) nil) 0))
+         (bin (arrow-test-table (s/DwBytes) (c/ChunkBytes offs "" nil) 0)))
+    (all-ok (list
+      (check "zero-row Arrow text file" (zero-arrow-rows-p (carr/dw-table->arrow-ipc-file txt nil)))
+      (check "zero-row Arrow text stream" (zero-arrow-rows-p (carr/dw-table->arrow-ipc-stream txt nil)))
+      (check "zero-row Arrow binary file" (zero-arrow-rows-p (carr/dw-table->arrow-ipc-file bin nil)))
+      (check "zero-row Arrow binary stream" (zero-arrow-rows-p (carr/dw-table->arrow-ipc-stream bin nil)))))))
+
+;; A strbuf can hold one byte past the string constructors' 64 MiB limit, so build the real payload there.
+(def- test-arrow-binary-payload-cap () -> bool !io
+  (let* ((full (bytes-from-tvec (i64-vec-make 8388608 0) 0 8388608))
+         (payload (strbuf-to-str (strbuf-push-byte! (strbuf-push-slice! (strbuf-new 67108865) full 0 67108864) 0)))
+         (offs (i64-vec-from-list (list 0 33554432 67108865)))
+         (tbl (arrow-test-table (s/DwBytes) (c/ChunkBytes offs payload nil) 2))
+         (expected (res/Err (s/DwErrUnsupported "arrow export: arrow: binary data exceeds the 64 MiB string limit"))))
+    (all-ok (list
+      (check "Arrow file rejects a 67108865-byte binary payload"
+        (and (fx= (len payload) 67108865) (equal expected (carr/dw-table->arrow-ipc-file tbl nil))))
+      (check "Arrow stream rejects a 67108865-byte binary payload"
+        (equal expected (carr/dw-table->arrow-ipc-stream tbl nil)))))))
+
+;; Pack raw byte values in order, for hand-built Thrift Compact footers the encoder cannot truncate.
+(def- raw-bytes ((xs (list i64)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (raw-bytes (cdr xs) (strbuf-push-byte! out (car xs)))))
+
+;; One required i32 column whose ColumnMetaData encoding list is exactly encs. With tail, the rest of the
+;; footer follows; without it, the footer ends inside the list, as a truncated file's footer would.
+(def- footer-with-encodings ((encs str) (tail bool)) -> str
+  (let* ((head (raw-bytes (list 21 2 25 44 72 1 116 21 2 0 21 2 37 0 24 1 120 0 22 6 25 28 25 28 60 21 2 25) (strbuf-new 64)))
+         (rest (raw-bytes (list 25 24 1 120 21 0 22 6 22 40 22 40 38 8 0 0 22 40 22 6 0 0) (strbuf-new 32))))
+    (if tail (cat head encs rest) (cat head encs))))
+
+;; A four-entry encoding list whose entry k (0..3) is spelled by v and whose other entries are one zero byte.
+(def- four-encodings ((k i64) (v str)) -> str
+  (let ((zeros (bytes-u32 0))) (cat (bytes-byte 69) (sub zeros 0 k) v (sub zeros k 3))))
+
+;; Open the footer built around encs, or nil when the fast parser declines it.
+(def- open-encodings ((encs str) (tail bool)) -> (? pqm/File)
+  (pff/dw-pq-open-footer-fast (footer-with-encodings encs tail) 24))
+
+;; The parser may take four encodings in one step only when none of those four bytes continues a varint. Set the
+;; continuation bit in byte k alone. A two-byte varint there makes the list one byte longer, so the footer must open
+;; exactly as it does with one-byte entries. A lone 128 there leaves the list one byte short, so its last entry eats
+;; the next field header and the footer must be declined. Skipping byte k's bit gets both answers wrong.
+(def- varint-window-byte-p ((k i64) (want (? pqm/File))) -> bool
+  (and (equal want (open-encodings (four-encodings k (cat (bytes-byte 128) (bytes-byte 1))) t))
+       (null (open-encodings (four-encodings k (bytes-byte 128)) t))))
+
+;; Check every byte of the four-byte window, varints that never end, and the window's own bounds.
+(def- test-footer-varint-window () -> bool !io
+  (let* ((stop (bytes-byte 128)) (stop4 (bytes-u32 2155905152)) (want (open-encodings (four-encodings 0 (bytes-byte 0)) t)))
+    (all-ok (list
+      (check "footer encodings open as four and as eight one-byte varints"
+        (and (not (null want)) (equal want (open-encodings (cat (bytes-byte 133) (bytes-u32 0) (bytes-u32 0)) t))))
+      (check "footer encoding continuation bit in window byte 1" (varint-window-byte-p 0 want))
+      (check "footer encoding continuation bit in window byte 2" (varint-window-byte-p 1 want))
+      (check "footer encoding continuation bit in window byte 3" (varint-window-byte-p 2 want))
+      (check "footer encoding continuation bit in window byte 4" (varint-window-byte-p 3 want))
+      (check "footer declines an encoding varint that never ends or runs past five bytes"
+        (and (null (open-encodings (four-encodings 0 (cat stop4 stop4 (bytes-byte 1))) t))
+             (null (open-encodings (four-encodings 3 (cat stop4 stop4)) t))
+             (null (open-encodings (four-encodings 3 stop) nil))
+             (null (open-encodings (four-encodings 3 stop4) nil))))
+      ;; Six entries, but the footer ends one byte after a five-byte first entry: a four-byte load would overrun it.
+      (check "footer declines an encoding list that ends inside the window"
+        (null (open-encodings (cat (bytes-byte 101) stop4 (bytes-byte 1) (bytes-byte 0)) nil)))))))
+
+;; Build one uncompressed V1 PLAIN page with a correct page CRC, which the streaming decoder declines.
+(def- mk-crc-plain-page ((body str) (nv i64)) -> str
+  (let* ((u (deflate/crc32 body))
+         (crc (if (fx>= u 2147483648) (fx- u 4294967296) u))
+         (n (len body))
+         (dph (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 nv)) 2 (tc/Number 5 0)) 3 (tc/Number 5 3)) 4 (tc/Number 5 3))))
+         (ph (tc/Fields (put (put (put (put (put (map) 1 (tc/Number 5 0)) 2 (tc/Number 5 n)) 3 (tc/Number 5 n))
+                                  4 (tc/Number 5 crc)) 5 dph))))
+    (cat (match (tc/encode ph) ((res/Ok b) b) ((res/Err e) (error e))) body)))
+
+;; CRC pages reach the general scanner, so the joined buffer must start at each page's own payload, not its header.
+(def- test-crc-pages-joined ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((chunk-bytes (bytes-concat (list (mk-crc-plain-page (cat (le4 16909060) (le4 84215045)) 2)
+                                          (mk-crc-plain-page (le4 151521030) 1)
+                                          (mk-crc-plain-page (cat (le4 218891015) (le4 286261000)) 2))))
+         (csz (len chunk-bytes))
+         (leaf (pqm/make-leaf (list "x") 0 1 0 0 0 (pqm/NoLogical) -1 -1))
+         (declined (null (pff/dw-pq-fast-decode-plain-chunk (s/DwI32) chunk-bytes
+                           (pqm/make-chunk leaf 0 5 4 (fx+ 4 csz) 4 -1 csz (pqm/no-stats) nil -1) 5)))
+         (cmd (tc/Fields (put (put (put (put (put (put (put (put (map)
+                1 (tc/Number 5 1)) 2 (tc/Seq 9 5 (list (tc/Number 5 0))))
+                3 (tc/Seq 9 8 (list (tc/Binary "x")))) 4 (tc/Number 5 0))
+                5 (tc/Number 6 5)) 6 (tc/Number 6 csz)) 7 (tc/Number 6 csz))
+                9 (tc/Number 6 4))))
+         (colchunk (tc/Fields (put (map) 3 cmd)))
+         (rg (tc/Fields (put (put (put (map) 1 (tc/Seq 9 12 (list colchunk))) 2 (tc/Number 6 csz)) 3 (tc/Number 6 5))))
+         (sroot (tc/Fields (put (put (map) 4 (tc/Binary "t")) 5 (tc/Number 5 1))))
+         (sleaf (tc/Fields (put (put (put (map) 1 (tc/Number 5 1)) 3 (tc/Number 5 0)) 4 (tc/Binary "x"))))
+         (fmd (tc/Fields (put (put (put (put (map) 1 (tc/Number 5 1)) 2 (tc/Seq 9 12 (list sroot sleaf)))
+                                   3 (tc/Number 6 5)) 4 (tc/Seq 9 12 (list rg)))))
+         (fb (match (tc/encode fmd) ((res/Ok b) b) ((res/Err e) (error e))))
+         (fp (sh/path-join dir "crc_pages.parquet"))
+         (_w (write-file fp (bytes-concat (list "PAR1" chunk-bytes fb (bytes-u32 (len fb)) "PAR1")))))
+    (check "joined CRC pages keep every payload lane in page order"
+      (and declined
+           (match (pqs/dw-parquet-scan-file-uring fp "t" (list 0) nil 1)
+             ((res/Ok pr)
+              (match (pvec-ref (c/dwchunk-cols (pvec-ref (c/dwstripe-chunks (pvec-ref (c/dwtable-stripes (car pr)) 0)) 0)) 0)
+                ((c/ChunkI32 v _)
+                 (and (fx= (i32-vec-len v) 5) (fx= (i32-vec-ref v 0) 16909060) (fx= (i32-vec-ref v 1) 84215045)
+                      (fx= (i32-vec-ref v 2) 151521030) (fx= (i32-vec-ref v 3) 218891015)
+                      (fx= (i32-vec-ref v 4) 286261000)))
+                (_ nil)))
+             (_ nil))))))
 
 ;; Regressions for DwDate32 Arrow/Parquet export+import and Parquet Dec64/TsUs/Date32 slice + footer stats.
 (def- test-date32-parquet-arrow-codecs () -> bool !io
@@ -1646,7 +1842,9 @@
                         (test-footer-opt-pad-and-bounds dir) (test-par-oob-guards)
                         (test-parquet-dict-str-bomb) (test-fast-plan-oob-guards)
                         (test-parquet-and-format-hardening) (test-date32-parquet-arrow-codecs)
-                        (test-arrow-date64-and-type-check) (test-zstd-range-pages)
+                        (test-arrow-date64-and-type-check) (test-arrow-binary-offsets) (test-arrow-extreme-offsets) (test-arrow-offset-row-cap)
+                        (test-arrow-empty-variable-width) (test-arrow-binary-payload-cap)
+                        (test-footer-varint-window) (test-crc-pages-joined dir) (test-zstd-range-pages)
                         (test-v2-pages) (test-v2-hostile) (test-v2-hostile-guards)
                         (test-empty-required-extent dir)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
