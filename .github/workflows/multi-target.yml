@@ -1288,11 +1288,7 @@ jobs:
     needs: [bootstrap-and-crossbuild]
     timeout-minutes: 30
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
+      # No checkout: the sources are the assembled build/xa_*_all.aln files in the archive.
       - name: Install host tools
         run: |
           sudo apt-get update -qq
@@ -1346,6 +1342,22 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # What the steps below read: a64_acr_t_r16 opens src/acr and src/xa_air_rt_w1_num.aln while it runs, and
+          # test-multicore compiles the rest. A listed directory brings the files directly in its parents too.
+          sparse-checkout: |
+            lib
+            src/acr
+            tests/db/storage
+            tests/multicore
+
+      # Name a missing file here. a64_acr_t_r16 passes over an absent runtime source and fails only in a later check.
+      - name: Check that the sparse checkout is complete
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in lib src/acr src/xa_air_rt_w1_num.aln tests/db/storage tests/multicore; do
+            git ls-files -z --error-unmatch -- "$path" | xargs -0 -r stat -c '' -- > /dev/null
+          done
 
       - name: Download cross-target artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1774,6 +1786,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # What the compile step below reads, and the files directly in the parents of these directories. A missing file fails it.
+          sparse-checkout: |
+            lib
+            tests/multi_target/fixtures/leaf_cabi
 
       - name: Install host tools
         run: |
@@ -1877,6 +1893,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The other inputs come from the win64-stock-objs artifact.
+          sparse-checkout: /install.ps1
+          sparse-checkout-cone-mode: false
 
       - name: Download Windows x64 objects
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
