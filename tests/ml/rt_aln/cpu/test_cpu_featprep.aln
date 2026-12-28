@@ -1,0 +1,702 @@
+;;; tests/ml/rt_aln/cpu/test_cpu_featprep.aln -- Pure-Alien featprep verb tests
+;;;
+;;; The hash goldens come from the reference algorithms, not from this
+;;; implementation, and they cover empty, tail and multi-stripe inputs. The
+;;; rest exercises every registered verb in process through the frozen
+;;; registry, together with the error codes clients match on.
+(import cpu.rt_iface :as rt)
+(import cpu.featprep :as fp)
+
+;; Fails loudly with both values, since a bare false helps nobody debug.
+(def- same ((label str) (want any) (got any)) -> bool
+  (if (equal want got) t (error (cat label ": expected " (str want) "; got " (str got)))))
+
+;; Compares float lists within a tolerance far below f32 spacing here.
+(def- close ((label str) (want (list f64)) (got (list f64))) -> bool
+  (cond
+    ((and (null want) (null got)) t)
+    ((or (null want) (null got)) (error (cat label ": length mismatch")))
+    ((let ((d (f64- (car want) (car got))))
+       (f64> (if (f64< d 0.0) (f64- 0.0 d) d) 1.0e-6))
+     (error (cat label ": expected " (str want) "; got " (str got))))
+    (t (close label (cdr want) (cdr got)))))
+
+;; Dispatches one verb through the registry, as the runtime will.
+(def- call ((st rt/RtState) (reg rt/VerbRegistry) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch reg st verb args))
+
+;; Unwraps a successful verb to its handle.
+(def- ok-h ((label str) (r (pair sym any))) -> i64
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": unexpected error " (str (rt/rterr-code (cdr r))) " " (rt/rterr-msg (cdr r))))))
+
+;; Checks a verb failed with the exact protocol error code.
+(def- err-code ((label str) (code str) (r (pair sym any))) -> bool
+  (if (eq (car r) 'err)
+    (same label code (rt/rterr-code (cdr r)))
+    (error (cat label ": expected " code ", got handle " (str (cdr r))))))
+
+;; Looks a handle back up, which also proves the output stayed registered.
+(def- slot-of ((st rt/RtState) (h i64)) -> rt/TensorSlot !ffi
+  (let ((r (rt/rt-tensor-get st h)))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "missing tensor " (str h))))))
+
+;; Allocates a one-dimensional fixture tensor.
+(def- make-tensor ((st rt/RtState) (dt i64) (n i64)) -> rt/TensorSlot !ffi
+  (let ((r (rt/rt-tensor-alloc! st dt (list n) nil)))
+    (if (eq (car r) 'ok) (cdr r) (error "fixture allocation failed"))))
+
+;; Writes exact 64-bit lanes, wrapping signed fixtures to their bits.
+(def- put-words! ((ptr int) (xs (list int)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn (ffi-write-u64 ptr (fx* i 8) (u64 (car xs))) (put-words! ptr (cdr xs) (fx+ i 1)))))
+
+;; Builds an i64 fixture and returns its handle as wire text.
+(def- i64-tensor ((st rt/RtState) (xs (list int))) -> str !ffi
+  (let ((s (make-tensor st (rt/DT-I64) (len xs))))
+    (put-words! (rt/tensorslot-host-ptr s) xs 0)
+    (str (rt/tensorslot-handle s))))
+
+;; Builds a u64 fixture, for forged vocabulary tables.
+(def- u64-tensor ((st rt/RtState) (xs (list int))) -> str !ffi
+  (let ((s (make-tensor st (rt/DT-U64) (len xs))))
+    (put-words! (rt/tensorslot-host-ptr s) xs 0)
+    (str (rt/tensorslot-handle s))))
+
+;; Writes raw bytes for byte-string rows.
+(def- put-bytes! ((ptr int) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn (ffi-write-u8 ptr i (car xs)) (put-bytes! ptr (cdr xs) (fx+ i 1)))))
+
+;; Builds a u8 fixture and returns its handle as wire text.
+(def- u8-tensor ((st rt/RtState) (xs (list i64))) -> str !ffi
+  (let ((s (make-tensor st (rt/DT-U8) (len xs))))
+    (put-bytes! (rt/tensorslot-host-ptr s) xs 0)
+    (str (rt/tensorslot-handle s))))
+
+;; Writes f32 lanes from f64 fixtures, NaN and infinities included.
+(def- put-f32s! ((ptr int) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn (ffi-write-f32 ptr (fx* i 4) (car xs)) (put-f32s! ptr (cdr xs) (fx+ i 1)))))
+
+;; Builds an f32 fixture and returns its handle as wire text.
+(def- f32-tensor ((st rt/RtState) (xs (list f64))) -> str !ffi
+  (let ((s (make-tensor st (rt/DT-F32) (len xs))))
+    (put-f32s! (rt/tensorslot-host-ptr s) xs 0)
+    (str (rt/tensorslot-handle s))))
+
+;; Writes f64 lanes for dense configurations.
+(def- put-f64s! ((ptr int) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn (ffi-write-f64 ptr (fx* i 8) (car xs)) (put-f64s! ptr (cdr xs) (fx+ i 1)))))
+
+;; Builds an f64 fixture and returns its handle as wire text.
+(def- f64-tensor ((st rt/RtState) (xs (list f64))) -> str !ffi
+  (let ((s (make-tensor st (rt/DT-F64) (len xs))))
+    (put-f64s! (rt/tensorslot-host-ptr s) xs 0)
+    (str (rt/tensorslot-handle s))))
+
+;; Reads unsigned 64-bit lanes, which is how raw hashes stay exact.
+(def- read-words ((ptr int) (i i64) (n i64) (acc (list int))) -> (list int) !ffi
+  (if (fx>= i n)
+    (reverse acc)
+    (read-words ptr (fx+ i 1) n (cons (ffi-read-u64 ptr (fx* i 8)) acc))))
+
+;; Reads signed lanes for buckets, vocab indices and packed CSR.
+(def- read-signed ((ptr int) (i i64) (n i64) (acc (list int))) -> (list int) !ffi
+  (if (fx>= i n)
+    (reverse acc)
+    (read-signed ptr (fx+ i 1) n (cons (ffi-read-i64 ptr (fx* i 8)) acc))))
+
+;; Reads f32 lanes widened to f64.
+(def- read-f32s ((ptr int) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n)
+    (reverse acc)
+    (read-f32s ptr (fx+ i 1) n (cons (ffi-read-f32 ptr (fx* i 4)) acc))))
+
+;; Reads exact f32 bits, the only way to see a signed zero.
+(def- read-f32-bits ((ptr int) (i i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i n)
+    (reverse acc)
+    (read-f32-bits ptr (fx+ i 1) n (cons (ffi-read-u32 ptr (fx* i 4)) acc))))
+
+;; Reads f64 lanes for statistics.
+(def- read-f64s ((ptr int) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n)
+    (reverse acc)
+    (read-f64s ptr (fx+ i 1) n (cons (ffi-read-f64 ptr (fx* i 8)) acc))))
+
+;; Fetches an output tensor's unsigned lanes by handle.
+(def- words-of ((st rt/RtState) (h i64)) -> (list int) !ffi
+  (let ((s (slot-of st h))) (read-words (rt/tensorslot-host-ptr s) 0 (rt/tensorslot-numel s) nil)))
+
+;; Fetches an output tensor's signed lanes by handle.
+(def- signed-of ((st rt/RtState) (h i64)) -> (list int) !ffi
+  (let ((s (slot-of st h))) (read-signed (rt/tensorslot-host-ptr s) 0 (rt/tensorslot-numel s) nil)))
+
+;; Fetches an output tensor's f32 lanes by handle.
+(def- f32s-of ((st rt/RtState) (h i64)) -> (list f64) !ffi
+  (let ((s (slot-of st h))) (read-f32s (rt/tensorslot-host-ptr s) 0 (rt/tensorslot-numel s) nil)))
+
+;; A quiet NaN fixture.
+(def- nan () -> f64 (bits->f64 9221120237041090560))
+;; A positive infinity fixture.
+(def- inf () -> f64 (bits->f64 9218868437227405312))
+
+;; Repeats a value, for multi-chunk statistics and oversized arities.
+(def- (repeat a) ((x a) (n i64) (acc (list a))) -> (list a)
+  (if (fx<= n 0) acc (repeat x (fx- n 1) (cons x acc))))
+
+;; Builds an ascending integer range for larger fixtures.
+(def- int-range ((i i64) (n i64) (acc (list int))) -> (list int)
+  (if (fx>= i n) (reverse acc) (int-range (fx+ i 1) n (cons i acc))))
+
+;; Reference goldens for all three hashes over IDs and byte rows, including
+;; empty rows, a 40-byte stripe crossing and the full 64-bit seed range.
+(def- test-hashes ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((ids (i64-tensor st (list 0 1 -1 9 123456789012345)))
+         (off (i64-tensor st (list 0 0 3 8 48 84)))
+         (bytes (u8-tensor st (list 102 111 111 104 101 108 108 111
+                                    0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19
+                                    20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39
+                                    65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84
+                                    85 86 87 88 89 90 48 49 50 51 52 53 54 55 56 57))))
+    (same "murmur32 bytes" (list 0 4138058784 613153351 3463670743 354658091)
+          (words-of st (ok-h "murmur32 bytes" (call st reg "HASH_BYTES" (list "murmur32" "0" off bytes)))))
+    (same "murmur128 bytes"
+          (list 0 16316970633193145697 14688674573012802306 14096360121459048548 11883784643987402026)
+          (words-of st (ok-h "murmur128 bytes" (call st reg "HASH_BYTES" (list "murmur128" "0" off bytes)))))
+    (same "xxh64 bytes"
+          (list 17241709254077376921 3728699739546630719 2794345569481354659
+                17715543491017654761 9698869891826636104)
+          (words-of st (ok-h "xxh64 bytes" (call st reg "HASH_BYTES" (list "xxh64" "0" off bytes)))))
+    (same "murmur32 seeded rows" (list 3637550824 2785833641 2253821336)
+          (let ((o (i64-tensor st (list 0 0 3 8))) (b (u8-tensor st (list 102 111 111 104 101 108 108 111))))
+            (words-of st (ok-h "seeded" (call st reg "HASH_BYTES" (list "murmur32" "17" o b))))))
+    (same "murmur32 ids" (list 1669671676 1392991556 1651860712 1887164919 3825968124)
+          (words-of st (ok-h "murmur32 ids" (call st reg "HASH_IDS" (list "murmur32" "0" ids)))))
+    (same "murmur128 ids"
+          (list 2945182322382062539 19144387141682250 11593587578262711667
+                1960224177162737638 9956788550070715073)
+          (words-of st (ok-h "murmur128 ids" (call st reg "HASH_IDS" (list "murmur128" "0" ids)))))
+    (same "xxh64 ids"
+          (list 3803688792395291579 11468921228449061269 9642548396912002761
+                12757642531347220876 5003376228732448344)
+          (words-of st (ok-h "xxh64 ids" (call st reg "HASH_IDS" (list "xxh64" "0" ids)))))
+    (same "exported murmur3-32-id" 1651860712 (fp/murmur3-32-id 18446744073709551615 0))
+    (same "exported xxh64-id full seed" 6969488659866480985 (fp/xxh64-id 0 18446744073709551615))
+    (same "full-width seed on the wire" (list 6969488659866480985)
+          (words-of st (ok-h "wide seed"
+                             (call st reg "HASH_IDS"
+                                   (list "xxh64" "18446744073709551615" (i64-tensor st (list 0)))))))
+    (same "h: handle prefix" (list 1669671676 1392991556 1651860712 1887164919 3825968124)
+          (words-of st (ok-h "h prefix" (call st reg "HASH_IDS" (list "murmur32" "0" (cat "h:" ids))))))
+    (same "raw hash dtype is u64" (rt/DT-U64)
+          (rt/tensorslot-dtype (slot-of st (ok-h "dtype" (call st reg "HASH_IDS" (list "xxh64" "0" ids))))))
+    (same "empty ids" nil
+          (words-of st (ok-h "empty ids" (call st reg "HASH_IDS" (list "xxh64" "0" (i64-tensor st nil))))))
+    (same "zero rows" nil
+          (words-of st (ok-h "zero rows"
+                             (call st reg "HASH_BYTES" (list "xxh64" "0" (i64-tensor st (list 0)) (u8-tensor st nil))))))
+    t))
+
+;; Bucket reduction by modulo and by mask, byte-form buckets, the wide
+;; murmur32 count that must not truncate, and both cross arities.
+(def- test-buckets ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((ids (i64-tensor st (list 0 1 -1 9 123456789012345)))
+         (a (i64-tensor st (list 9 5 -1 8)))
+         (b (i64-tensor st (list -7 1 0 9)))
+         (c (i64-tensor st (list 1 3 4 9)))
+         (off (i64-tensor st (list 0 0 3 8)))
+         (bytes (u8-tensor st (list 102 111 111 104 101 108 108 111))))
+    (same "odd modulo buckets" (list 580 995 520 881 549)
+          (signed-of st (ok-h "modulo" (call st reg "HASH_BUCKET" (list "xxh64" "23" "997" ids)))))
+    (same "power-of-two mask buckets" (list 74 316 236 158 602)
+          (signed-of st (ok-h "mask" (call st reg "HASH_BUCKET" (list "xxh64" "23" "1024" ids)))))
+    (same "bucket dtype is i64" (rt/DT-I64)
+          (rt/tensorslot-dtype (slot-of st (ok-h "bucket dtype" (call st reg "HASH_BUCKET" (list "xxh64" "23" "7" ids))))))
+    (same "byte-form buckets" (list 657 730 334)
+          (signed-of st (ok-h "byte buckets" (call st reg "HASH_BUCKET" (list "xxh64" "17" "997" off bytes)))))
+    (same "wide murmur32 bucket count keeps the raw hash" (list 1669671676)
+          (signed-of st (ok-h "wide buckets"
+                              (call st reg "HASH_BUCKET" (list "murmur32" "0" "4294967311" (i64-tensor st (list 0)))))))
+    (same "one bucket" (list 0 0 0 0 0)
+          (signed-of st (ok-h "one bucket" (call st reg "HASH_BUCKET" (list "murmur128" "5" "1" ids)))))
+    (same "cross of two" (list 839 264)
+          (let ((h (ok-h "cross2" (call st reg "HASHED_CROSS" (list "23" "997" a b)))))
+            (list (car (signed-of st h)) (at (signed-of st h) 1))))
+    (same "cross of three" 60
+          (car (signed-of st (ok-h "cross3" (call st reg "HASHED_CROSS" (list "23" "256" a b c))))))
+    (same "cross order matters" t
+          (not (equal (signed-of st (ok-h "ab" (call st reg "HASHED_CROSS" (list "23" "997" a b))))
+                      (signed-of st (ok-h "ba" (call st reg "HASHED_CROSS" (list "23" "997" b a)))))))
+    (same "exported bucket mask" 74 (fp/featprep-bucket 17540608038125764682 1024))
+    t))
+
+;; Every hash rejection: syntax first, then buckets, handles and dtypes.
+(def- test-hash-errors ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((ids (i64-tensor st (list 1 2 3)))
+         (floats (f32-tensor st (list 1.0 2.0)))
+         (off (i64-tensor st (list 0 2 1)))
+         (bytes (u8-tensor st (list 65))))
+    (err-code "unknown algorithm" "ERR_PARSE" (call st reg "HASH_IDS" (list "sha1" "0" ids)))
+    (err-code "seed past u64" "ERR_PARSE" (call st reg "HASH_IDS" (list "xxh64" "18446744073709551616" ids)))
+    (err-code "negative seed" "ERR_PARSE" (call st reg "HASH_IDS" (list "xxh64" "-1" ids)))
+    (err-code "murmur seed past u32" "ERR_PARSE" (call st reg "HASH_IDS" (list "murmur32" "4294967296" ids)))
+    (err-code "murmur128 seed past u32" "ERR_PARSE" (call st reg "HASH_IDS" (list "murmur128" "4294967296" ids)))
+    (err-code "missing argument" "ERR_PARSE" (call st reg "HASH_IDS" (list "xxh64" "0")))
+    (err-code "extra argument" "ERR_PARSE" (call st reg "HASH_IDS" (list "xxh64" "0" ids ids)))
+    (err-code "batch register has no batch here" "ERR_PARSE" (call st reg "HASH_IDS" (list "xxh64" "0" "r:0")))
+    (err-code "zero buckets" "ERR_INVALID_ARG" (call st reg "HASH_BUCKET" (list "xxh64" "0" "0" ids)))
+    (err-code "buckets past i64" "ERR_INVALID_ARG"
+              (call st reg "HASH_BUCKET" (list "xxh64" "0" "9223372036854775808" ids)))
+    (err-code "float ids" "ERR_INVALID_ARG" (call st reg "HASH_IDS" (list "xxh64" "0" floats)))
+    (err-code "bytes tensor is not u8" "ERR_INVALID_ARG"
+              (call st reg "HASH_BYTES" (list "xxh64" "0" (i64-tensor st (list 0 3)) ids)))
+    (err-code "non-monotonic byte offsets" "ERR_INVALID_ARG"
+              (call st reg "HASH_BYTES" (list "xxh64" "0" off bytes)))
+    (err-code "float offsets" "ERR_INVALID_ARG" (call st reg "HASH_BYTES" (list "xxh64" "0" floats bytes)))
+    (err-code "stale handle" "ERR_STALE_HANDLE" (call st reg "HASH_IDS" (list "xxh64" "0" "999999")))
+    (err-code "zero handle" "ERR_STALE_HANDLE" (call st reg "HASH_IDS" (list "xxh64" "0" "0")))
+    (err-code "cross needs two columns" "ERR_PARSE" (call st reg "HASHED_CROSS" (list "0" "16" ids)))
+    (err-code "cross takes three at most" "ERR_PARSE"
+              (call st reg "HASHED_CROSS" (list "0" "16" ids ids ids ids)))
+    (err-code "cross length mismatch" "ERR_INVALID_ARG"
+              (call st reg "HASHED_CROSS" (list "0" "16" ids (i64-tensor st (list 1)))))
+    (err-code "cross float column" "ERR_INVALID_ARG" (call st reg "HASHED_CROSS" (list "0" "16" ids floats)))
+    (err-code "cross zero buckets" "ERR_INVALID_ARG" (call st reg "HASHED_CROSS" (list "0" "0" ids ids)))
+    t))
+
+;; Vocabulary thresholding, first-occurrence indices, seeded OOV buckets after
+;; the known IDs, the lookup alias and corrupt-table rejection.
+(def- test-vocab ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((v (i64-tensor st (list 3 9 5 9 -1)))
+         (counts (i64-tensor st (list 1 2 3 5 1)))
+         (table (ok-h "vocab build" (call st reg "VOCAB_BUILD" (list v counts "2"))))
+         (probe (i64-tensor st (list 9 5 -1 8))))
+    (same "vocab table is u64" (rt/DT-U64) (rt/tensorslot-dtype (slot-of st table)))
+    (same "vocab header count" 2 (at (words-of st table) 1))
+    (same "hits and seeded OOV buckets" (list 0 1 5 7)
+          (signed-of st (ok-h "remap" (call st reg "VOCAB_REMAP" (list probe (str table) "7" "23")))))
+    (same "VOCAB_LOOKUP alias" (list 0 1 5 7)
+          (signed-of st (ok-h "lookup" (call st reg "VOCAB_LOOKUP" (list probe (str table) "7" "23")))))
+    (same "OOV stays in range" t
+          (let ((xs (signed-of st (ok-h "oov range"
+                                        (call st reg "VOCAB_REMAP"
+                                              (list (i64-tensor st (list 100 200 300 400 500)) (str table) "4" "0"))))))
+            (and (>= (car xs) 2) (<= (car xs) 5))))
+    (let* ((unit (ok-h "unit counts" (call st reg "VOCAB_BUILD" (list v "none" "1"))))
+           (all (signed-of st (ok-h "unit remap"
+                                    (call st reg "VOCAB_REMAP" (list (i64-tensor st (list 3 9 5 -1)) (str unit) "4" "0"))))))
+      (same "first occurrence order without counts" (list 0 1 2 3) all))
+    (let* ((empty (ok-h "empty vocab" (call st reg "VOCAB_BUILD" (list (i64-tensor st nil) "none" "1"))))
+           (xs (signed-of st (ok-h "empty remap"
+                                   (call st reg "VOCAB_REMAP" (list probe (str empty) "8" "3"))))))
+      (same "empty vocab sends everything to OOV" 4 (len xs)))
+    (let ((strict (ok-h "threshold above unit counts" (call st reg "VOCAB_BUILD" (list v "none" "2")))))
+      (same "unit counts under a threshold of two" 0 (at (words-of st strict) 1)))
+    (let ((zero-min (ok-h "zero threshold" (call st reg "VOCAB_BUILD" (list v counts "0")))))
+      (same "zero threshold keeps every distinct ID" 4 (at (words-of st zero-min) 1)))
+    (let* ((many (ok-h "many ids"
+                       (call st reg "VOCAB_BUILD" (list (i64-tensor st (int-range 0 200 nil)) "none" "1"))))
+           (back (signed-of st (ok-h "many remap"
+                                     (call st reg "VOCAB_REMAP"
+                                           (list (i64-tensor st (reverse (int-range 0 200 nil))) (str many) "4" "0"))))))
+      (same "probing survives collisions" (reverse (int-range 0 200 nil)) back))
+    (err-code "negative count" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_BUILD" (list v (i64-tensor st (list 1 -1 3 5 1)) "0")))
+    (err-code "counts length mismatch" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_BUILD" (list v (i64-tensor st (list 1 2)) "1")))
+    (err-code "negative min-count" "ERR_INVALID_ARG" (call st reg "VOCAB_BUILD" (list v counts "-1")))
+    (err-code "min-count syntax" "ERR_PARSE" (call st reg "VOCAB_BUILD" (list v counts "two")))
+    (err-code "zero OOV even on a hit" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_REMAP" (list probe (str table) "0" "23")))
+    (err-code "OOV past i64" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_REMAP" (list probe (str table) "9223372036854775807" "23")))
+    (err-code "table without the magic" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_REMAP" (list probe (u64-tensor st (repeat 0 34 nil)) "4" "0")))
+    (err-code "table with a corrupt index" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_REMAP"
+                    (list probe
+                          (u64-tensor st (append (list 5066644479222563377 1) (repeat 2 32 nil)))
+                          "4" "0")))
+    (err-code "table with no empty slot" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_REMAP"
+                    (list probe
+                          (u64-tensor st (append (list 5066644479222563377 16)
+                                                  (repeat 1 32 nil)))
+                          "4" "0")))
+    (err-code "float vocab ids" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_BUILD" (list (f32-tensor st (list 1.0)) "none" "1")))
+    (err-code "vocab arity" "ERR_PARSE" (call st reg "VOCAB_REMAP" (list probe (str table) "4")))
+    t))
+
+;; Packed CSR slicing in both directions, with deduplication strictly after
+;; the window and every malformed offset shape rejected.
+(def- test-slice ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((vals (i64-tensor st (list 8 9 7 9 8 5 5 8)))
+         (off (i64-tensor st (list 0 5 5 8))))
+    (same "suffix slice then dedup" (list 0 3 3 5 9 7 8 5 8)
+          (signed-of st (ok-h "suffix dedup" (call st reg "LIST_SLICE" (list vals off "4" "1" "1")))))
+    (same "prefix copy keeps duplicates" (list 0 2 2 4 8 9 5 5)
+          (signed-of st (ok-h "prefix" (call st reg "LIST_SLICE" (list vals off "2" "0" "0")))))
+    (same "prefix dedup can fall short of the limit" (list 0 3 3 5 8 9 7 5 8)
+          (signed-of st (ok-h "prefix dedup" (call st reg "LIST_SLICE" (list vals off "4" "0" "1")))))
+    (same "zero limit keeps the offsets" (list 0 0 0 0)
+          (signed-of st (ok-h "zero limit" (call st reg "LIST_SLICE" (list vals off "0" "0" "0")))))
+    (same "limit past every row copies the CSR" (list 0 5 5 8 8 9 7 9 8 5 5 8)
+          (signed-of st (ok-h "huge limit"
+                              (call st reg "LIST_SLICE" (list vals off "18446744073709551615" "1" "0")))))
+    (same "no rows" (list 0)
+          (signed-of st (ok-h "no rows"
+                              (call st reg "LIST_SLICE" (list (i64-tensor st nil) (i64-tensor st (list 0)) "3" "0" "1")))))
+    (same "signed IDs survive dedup exactly" (list 0 3 -1 -9223372036854775808 7)
+          (signed-of st (ok-h "signed ids"
+                              (call st reg "LIST_SLICE"
+                                    (list (i64-tensor st (list -1 -9223372036854775808 -1 7))
+                                          (i64-tensor st (list 0 4)) "4" "0" "1")))))
+    (same "long row deduplication" (append (list 0 20) (int-range 0 20 nil))
+          (signed-of st (ok-h "long row"
+                              (call st reg "LIST_SLICE"
+                                    (list (i64-tensor st (append (int-range 0 20 nil) (int-range 0 20 nil)))
+                                          (i64-tensor st (list 0 40)) "40" "0" "1")))))
+    (err-code "non-monotonic offsets" "ERR_INVALID_ARG"
+              (call st reg "LIST_SLICE" (list vals (i64-tensor st (list 0 5 4 8)) "2" "0" "0")))
+    (err-code "offsets not starting at zero" "ERR_INVALID_ARG"
+              (call st reg "LIST_SLICE" (list vals (i64-tensor st (list 1 5 5 8)) "2" "0" "0")))
+    (err-code "offsets not ending at the values" "ERR_INVALID_ARG"
+              (call st reg "LIST_SLICE" (list vals (i64-tensor st (list 0 5 5 7)) "2" "0" "0")))
+    (err-code "offset past the values" "ERR_INVALID_ARG"
+              (call st reg "LIST_SLICE" (list vals (i64-tensor st (list 0 9 9 8)) "2" "0" "0")))
+    (err-code "empty offsets" "ERR_INVALID_ARG"
+              (call st reg "LIST_SLICE" (list vals (i64-tensor st nil) "2" "0" "0")))
+    (err-code "last flag out of range" "ERR_INVALID_ARG" (call st reg "LIST_SLICE" (list vals off "2" "2" "0")))
+    (err-code "unique flag out of range" "ERR_INVALID_ARG" (call st reg "LIST_SLICE" (list vals off "2" "0" "2")))
+    (err-code "float values" "ERR_INVALID_ARG"
+              (call st reg "LIST_SLICE" (list (f32-tensor st (list 1.0)) (i64-tensor st (list 0 1)) "2" "0" "0")))
+    (err-code "slice arity" "ERR_PARSE" (call st reg "LIST_SLICE" (list vals off "2" "0")))
+    (err-code "limit syntax" "ERR_PARSE" (call st reg "LIST_SLICE" (list vals off "-2" "0" "0")))
+    t))
+
+;; Welford moments with nonfinite values skipped, chunk merging, derived
+;; variance, and quantile edges including ties and signed zeros.
+(def- test-stats ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((x (f32-tensor st (list 3.0 1.0 (nan) 1.0 5.0 (inf))))
+         (s (read-f64s (rt/tensorslot-host-ptr (slot-of st (ok-h "stats" (call st reg "DENSE_STATS" (list x))))) 0 5 nil)))
+    (same "count mean m2 extremes" (list 4.0 2.5 11.0 1.0 5.0) s)
+    (same "population variance" 2.75 (fp/featprep-variance 4.0 11.0))
+    (close "population stddev" (list 1.6583123951777) (list (fp/featprep-stddev 4.0 11.0)))
+    (same "quantile edges" (list 1.0 3.0 5.0)
+          (f32s-of st (ok-h "edges" (call st reg "QUANTILE_BOUNDARIES" (list x "4")))))
+    (same "one bucket needs no edges" nil
+          (f32s-of st (ok-h "one bucket" (call st reg "QUANTILE_BOUNDARIES" (list x "1")))))
+    (let ((big (f32-tensor st (repeat 5.0 12345 nil))))
+      (same "multi-chunk moments" (list 12345.0 5.0 0.0 5.0 5.0)
+            (read-f64s (rt/tensorslot-host-ptr (slot-of st (ok-h "big stats" (call st reg "DENSE_STATS" (list big))))) 0 5 nil)))
+    (let* ((edge (f32-tensor st (append (repeat 0.0 4096 nil) (list 1.0))))
+           (s3 (read-f64s (rt/tensorslot-host-ptr
+                            (slot-of st (ok-h "chunk edge" (call st reg "DENSE_STATS" (list edge))))) 0 5 nil)))
+      (same "chunk boundary count and extremes" (list 4097.0 0.0 1.0)
+            (list (car s3) (at s3 3) (at s3 4)))
+      (close "chunk boundary mean" (list 0.0002440813) (list (at s3 1))))
+    (let* ((none (f32-tensor st (list (nan) (inf))))
+           (s2 (read-f64s (rt/tensorslot-host-ptr (slot-of st (ok-h "no finite" (call st reg "DENSE_STATS" (list none))))) 0 5 nil)))
+      (same "no finite values" (list 0.0 0.0 0.0) (list (car s2) (at s2 1) (at s2 2)))
+      (same "NaN extremes stay NaN" nil (f64= (at s2 3) (at s2 3)))
+      (same "no finite edges" nil
+            (f32s-of st (ok-h "no edges" (call st reg "QUANTILE_BOUNDARIES" (list none "4"))))))
+    (same "repeated edges collapse" (list 1.0)
+          (f32s-of st (ok-h "ties"
+                            (call st reg "QUANTILE_BOUNDARIES" (list (f32-tensor st (list 1.0 1.0 1.0 1.0)) "4")))))
+    (same "bucket count dwarfing the sample" (list 1.0 2.0)
+          (f32s-of st (ok-h "huge k"
+                            (call st reg "QUANTILE_BOUNDARIES" (list (f32-tensor st (list 2.0 1.0)) "2147483647")))))
+    ;; -0.0 and +0.0 are one value, so they collapse to a single +0.0 edge.
+    ;; Keeping both bit patterns would insert a phantom edge and shift
+    ;; every positive bucket number by one.
+    (same "signed zeros collapse to one +0.0 edge" (list 0)
+          (let* ((h (ok-h "zeros"
+                          (call st reg "QUANTILE_BOUNDARIES" (list (f32-tensor st (list 0.0 -0.0)) "3"))))
+                 (slot (slot-of st h)))
+            (read-f32-bits (rt/tensorslot-host-ptr slot) 0 (rt/tensorslot-numel slot) nil)))
+    (same "signed zeros don't shift positive edges" (list 0.0 1.0)
+          (f32s-of st (ok-h "zero shift"
+                            (call st reg "QUANTILE_BOUNDARIES"
+                                  (list (f32-tensor st (list -1.0 -0.0 0.0 1.0)) "4")))))
+    (same "empty sample edges" nil
+          (f32s-of st (ok-h "empty edges" (call st reg "QUANTILE_BOUNDARIES" (list (f32-tensor st nil) "4")))))
+    (err-code "zero buckets" "ERR_INVALID_ARG" (call st reg "QUANTILE_BOUNDARIES" (list x "0")))
+    (err-code "buckets past i32" "ERR_INVALID_ARG" (call st reg "QUANTILE_BOUNDARIES" (list x "2147483648")))
+    (err-code "stats on ints" "ERR_INVALID_ARG" (call st reg "DENSE_STATS" (list (i64-tensor st (list 1)))))
+    (err-code "edges on ints" "ERR_INVALID_ARG" (call st reg "QUANTILE_BOUNDARIES" (list (i64-tensor st (list 1)) "4")))
+    (err-code "stats arity" "ERR_PARSE" (call st reg "DENSE_STATS" (list x x)))
+    t))
+
+;; Accurate log1p, then fill, clip, log, z-score and min/max columns landing
+;; row-major, which is the transpose downstream kernels expect.
+(def- test-dense ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (close "log1p zero" (list 0.0) (list (fp/featprep-log1p 0.0)))
+  (same "log1p keeps tiny inputs" t (f64> (fp/featprep-log1p 1.0e-16) 0.0))
+  (close "log1p values" (list 0.4054651081081644 0.6931471805599453 1.3862943611198906 4.61512051684126)
+         (list (fp/featprep-log1p 0.5) (fp/featprep-log1p 1.0) (fp/featprep-log1p 3.0) (fp/featprep-log1p 100.0)))
+  (let* ((cfg (f64-tensor st (list 2.0 -1.0 4.0 1.0 0.0 0.0 0.0 0.1
+                                   0.0 -99.0 99.0 0.0 2.0 0.0 4.0 0.1
+                                   0.0 -10.0 10.0 0.0 1.0 1.0 2.0 0.001)))
+         (a (f32-tensor st (list (nan) -7.0 6.0 3.0)))
+         (b (f32-tensor st (list 0.0 2.0 4.0 6.0)))
+         (c (f32-tensor st (list 1.0 3.0 -1.0 5.0)))
+         (out (ok-h "dense" (call st reg "DENSE_TRANSFORM" (list cfg a b c)))))
+    (same "dense output is f32" (rt/DT-F32) (rt/tensorslot-dtype (slot-of st out)))
+    (close "row-major transpose of transformed columns"
+           (list 1.0986123 0.0 0.0
+                 0.0 0.5 1.0
+                 1.6094379 1.0 -1.0
+                 1.3862944 1.5 2.0)
+           (f32s-of st out))
+    (let* ((eps (f64-tensor st (list 0.0 -10.0 10.0 0.0 1.0 0.0 0.0 0.5)))
+           (x (f32-tensor st (list 1.0 -1.0))))
+      (close "epsilon floors a zero scale" (list 2.0 -2.0)
+             (f32s-of st (ok-h "epsilon" (call st reg "DENSE_TRANSFORM" (list eps x))))))
+    (let* ((flat (f64-tensor st (list 0.0 -10.0 10.0 0.0 2.0 3.0 3.0 0.25)))
+           (x (f32-tensor st (list 3.0 4.0))))
+      (close "constant min/max column" (list 0.0 4.0)
+             (f32s-of st (ok-h "constant" (call st reg "DENSE_TRANSFORM" (list flat x))))))
+    (same "identity preserves signed zero" (list 2147483648)
+          (let* ((id (f64-tensor st (list 0.0 -9.0 9.0 0.0 0.0 0.0 0.0 1.0)))
+                 (h (ok-h "identity" (call st reg "DENSE_TRANSFORM" (list id (f32-tensor st (list -0.0)))))))
+            (read-f32-bits (rt/tensorslot-host-ptr (slot-of st h)) 0 1 nil)))
+    (same "zero rows" nil
+          (f32s-of st (ok-h "zero rows"
+                            (call st reg "DENSE_TRANSFORM"
+                                  (list (f64-tensor st (list 0.0 -9.0 9.0 0.0 0.0 0.0 0.0 1.0))
+                                        (f32-tensor st nil))))))
+    (let ((col (f32-tensor st (list 1.0))))
+      (err-code "output past finite f32" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM"
+                      (list (f64-tensor st (list 0.0 -10.0 10.0 0.0 1.0 0.0 0.0 1.0e-100)) col)))
+      (err-code "clip low past high" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM" (list (f64-tensor st (list 0.0 9.0 -9.0 0.0 0.0 0.0 0.0 1.0)) col)))
+      (err-code "log flag out of range" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM" (list (f64-tensor st (list 0.0 -9.0 9.0 2.0 0.0 0.0 0.0 1.0)) col)))
+      (err-code "mode out of range" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM" (list (f64-tensor st (list 0.0 -9.0 9.0 0.0 3.0 0.0 0.0 1.0)) col)))
+      (err-code "zero epsilon" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM" (list (f64-tensor st (list 0.0 -9.0 9.0 0.0 0.0 0.0 0.0 0.0)) col)))
+      (err-code "negative z-score scale" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM" (list (f64-tensor st (list 0.0 -9.0 9.0 0.0 1.0 0.0 -1.0 1.0)) col)))
+      (err-code "min/max inverted" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM" (list (f64-tensor st (list 0.0 -9.0 9.0 0.0 2.0 4.0 0.0 1.0)) col)))
+      (err-code "nonfinite config" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM" (list (f64-tensor st (list (nan) -9.0 9.0 0.0 0.0 0.0 0.0 1.0)) col)))
+      (err-code "config length mismatch" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM" (list (f64-tensor st (list 0.0 -9.0)) col)))
+      (err-code "column length mismatch" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM"
+                      (list (f64-tensor st (list 0.0 -9.0 9.0 0.0 0.0 0.0 0.0 1.0
+                                                 0.0 -9.0 9.0 0.0 0.0 0.0 0.0 1.0))
+                            col (f32-tensor st (list 1.0 2.0)))))
+      (err-code "no columns" "ERR_PARSE" (call st reg "DENSE_TRANSFORM" (list cfg)))
+      (err-code "sixty columns at most" "ERR_PARSE"
+                (call st reg "DENSE_TRANSFORM" (cons cfg (repeat col 61 nil)))))
+    t))
+
+;; Inline payloads in each supported dtype, plus the header, length and byte
+;; rejections clients distinguish.
+(def- test-load-feature ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (same "f32 payload" (list 1.0)
+        (f32s-of st (ok-h "load f32" (call st reg "LOAD_FEATURE" (list "f32" "1" "0000803f")))))
+  (same "i64 payload keeps the sign bit" (list -1)
+        (signed-of st (ok-h "load i64" (call st reg "LOAD_FEATURE" (list "i64" "1" "ffffffffffffffff")))))
+  (same "uppercase hex" (list 255)
+        (let ((h (ok-h "load u8" (call st reg "LOAD_FEATURE" (list "u8" "1" "FF")))))
+          (list (ffi-read-u8 (rt/tensorslot-host-ptr (slot-of st h)) 0))))
+  (same "empty payload has no hex token" 0
+        (rt/tensorslot-numel (slot-of st (ok-h "load empty" (call st reg "LOAD_FEATURE" (list "f64" "0"))))))
+  (err-code "bad hex byte" "ERR_PARSE" (call st reg "LOAD_FEATURE" (list "u8" "1" "0z")))
+  (err-code "short hex" "ERR_PARSE" (call st reg "LOAD_FEATURE" (list "f32" "1" "0000")))
+  (err-code "missing hex" "ERR_PARSE" (call st reg "LOAD_FEATURE" (list "f32" "1")))
+  (err-code "payload past 4096 bytes" "ERR_PARSE" (call st reg "LOAD_FEATURE" (list "u8" "4097" "00")))
+  (err-code "unsupported dtype" "ERR_PARSE" (call st reg "LOAD_FEATURE" (list "i32" "1" "00000000")))
+  (err-code "negative count" "ERR_PARSE" (call st reg "LOAD_FEATURE" (list "u8" "-1")))
+  ;; Size products stay exact, so a count past the fixnum range can't wrap
+  ;; into a small payload and a full-width CSR offset can't pass as a bound.
+  (err-code "I64_MAX payload count can't wrap" "ERR_PARSE"
+            (call st reg "LOAD_FEATURE" (list "f64" "9223372036854775807" "00")))
+  (err-code "I64_MAX CSR offset refuses" "ERR_INVALID_ARG"
+            (call st reg "LIST_SLICE"
+                  (list (i64-tensor st (list 1 2))
+                        (i64-tensor st (list 0 9223372036854775807)) "1" "0" "0")))
+  t)
+
+;; Checks a name is registered without depending on map ordering.
+(def- registered? ((names (list str)) (verb str)) -> bool
+  (cond
+    ((null names) nil)
+    ((equal (car names) verb) t)
+    (t (registered? (cdr names) verb))))
+
+;; True when no live tensor sits at a handle, which is how the cleanup
+;; checks below prove a failed verb kept no output slot.
+(def- no-slot? ((st rt/RtState) (h i64)) -> bool !ffi
+  (let ((r (rt/rt-tensor-get st h)))
+    (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_NOT_FOUND"))))
+
+;; Strict wire scalars, a nonfinite config field, and error-path cleanup.
+;; Handles in one session are handed out in order, so a marker tensor names
+;; the handle a failing verb would have kept if it had leaked its output.
+(def- test-hardening ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((ids (i64-tensor st (list 1 2 3)))
+         (col (f32-tensor st (list 1.0)))
+         (hot (f64-tensor st (list 0.0 -10.0 10.0 0.0 1.0 0.0 0.0 1.0e-100)))
+         (probe (i64-tensor st (list 9 5)))
+         (bad-table (u64-tensor st (append (list 5066644479222563377 1) (repeat 2 32 nil)))))
+    (err-code "seed with a suffix" "ERR_PARSE" (call st reg "HASH_IDS" (list "xxh64" "1x" ids)))
+    (err-code "seed with a space" "ERR_PARSE" (call st reg "HASH_IDS" (list "xxh64" " 1" ids)))
+    (err-code "seed spelled as a float" "ERR_PARSE" (call st reg "HASH_IDS" (list "xxh64" "1.0" ids)))
+    (err-code "unsigned seed with a sign" "ERR_PARSE" (call st reg "HASH_IDS" (list "xxh64" "+1" ids)))
+    (err-code "count past i64" "ERR_PARSE" (call st reg "LOAD_FEATURE" (list "u8" "9223372036854775808")))
+    (err-code "count in exponent form" "ERR_PARSE" (call st reg "LOAD_FEATURE" (list "u8" "1e3")))
+    (err-code "count with a leading plus" "ERR_PARSE" (call st reg "LOAD_FEATURE" (list "u8" "+1" "00")))
+    (err-code "min-count with a leading plus" "ERR_PARSE"
+              (call st reg "VOCAB_BUILD" (list ids "none" "+1")))
+    (err-code "handle at 2^60 is stale" "ERR_STALE_HANDLE"
+              (call st reg "HASH_IDS" (list "xxh64" "0" "1152921504606846976")))
+    (err-code "prefixed handle past 2^60 is stale" "ERR_STALE_HANDLE"
+              (call st reg "HASH_IDS" (list "xxh64" "0" "h:99999999999999999999999999")))
+    (err-code "quantile buckets past the cap" "ERR_INVALID_ARG"
+              (call st reg "QUANTILE_BOUNDARIES" (list col "2147483648")))
+    (err-code "infinite config field" "ERR_INVALID_ARG"
+              (call st reg "DENSE_TRANSFORM"
+                    (list (f64-tensor st (list 0.0 -9.0 (inf) 0.0 0.0 0.0 0.0 1.0)) col)))
+    (let ((marker (rt/tensorslot-handle (make-tensor st (rt/DT-U8) 1))))
+      (err-code "dense output out of range again" "ERR_INVALID_ARG"
+                (call st reg "DENSE_TRANSFORM" (list hot col)))
+      (same "a failed dense transform keeps no slot" t (no-slot? st (fx+ marker 1))))
+    (let ((marker (rt/tensorslot-handle (make-tensor st (rt/DT-U8) 1))))
+      (err-code "corrupt vocab table again" "ERR_INVALID_ARG"
+                (call st reg "VOCAB_REMAP" (list probe bad-table "4" "0")))
+      (same "a failed vocab remap keeps no slot" t (no-slot? st (fx+ marker 1))))
+    t))
+
+;; Forges a vocabulary table from a count and its slot words.
+(def- forged-vocab ((st rt/RtState) (count int) (rest (list int))) -> str !ffi
+  (u64-tensor st (cons 5066644479222563377 (cons count rest))))
+
+;; Exact table limits: four words make the smallest table, small tables
+;; from other builders work, and the count may reach half the capacity
+;; but never pass it.
+(def- test-vocab-limits ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((probe (i64-tensor st (list 1)))
+         ;; Capacity two with count one, where key 1 probes slot zero first.
+         (small (forged-vocab st 1 (list 1 1 0 0)))
+         (one-slot (forged-vocab st 0 (list 0 0)))
+         (half (ok-h "half-full vocab"
+                     (call st reg "VOCAB_BUILD" (list (i64-tensor st (int-range 0 8 nil)) "none" "1"))))
+         (half-words (words-of st half)))
+    (same "small two-slot table hits" (list 0)
+          (signed-of st (ok-h "small remap" (call st reg "VOCAB_REMAP" (list probe small "4" "0")))))
+    (same "four-word empty table sends the probe to OOV" (list 0)
+          (signed-of st (ok-h "one-slot remap" (call st reg "VOCAB_REMAP" (list probe one-slot "1" "0")))))
+    (same "eight IDs fill half of sixteen slots" 34 (len half-words))
+    (same "half-full table still remaps" (int-range 0 8 nil)
+          (signed-of st (ok-h "half remap"
+                              (call st reg "VOCAB_REMAP"
+                                    (list (i64-tensor st (int-range 0 8 nil)) (str half) "4" "0")))))
+    (err-code "header without a slot" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_REMAP" (list probe (forged-vocab st 0 nil) "4" "0")))
+    (err-code "one slot can't hold a count of one" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_REMAP" (list probe (forged-vocab st 1 (list 1 1)) "4" "0")))
+    (err-code "two slots can't hold a count of two" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_REMAP" (list probe (forged-vocab st 2 (list 1 1 2 2)) "4" "0")))
+    (err-code "count just past half the capacity" "ERR_INVALID_ARG"
+              (call st reg "VOCAB_REMAP"
+                    (list probe (forged-vocab st 9 (cdr (cdr half-words))) "4" "0")))
+    t))
+
+;; Borrowed inputs are read-only here. Two crossed columns share one
+;; external buffer at overlapping byte ranges, and the fresh output lands
+;; outside that range with every external word intact.
+(def- test-borrowed ((st rt/RtState) (reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((buf (cdr (rt/rt-host-alloc! st 32)))
+         (_ (put-words! buf (list 10 20 30 40) 0))
+         (a (cdr (rt/rt-tensor-alloc-borrowed! st (rt/DT-I64) (list 3) buf)))
+         (b (cdr (rt/rt-tensor-alloc-borrowed! st (rt/DT-I64) (list 3) (fx+ buf 8))))
+         (out (ok-h "borrowed cross"
+                    (call st reg "HASHED_CROSS"
+                          (list "0" "16" (str (rt/tensorslot-handle a)) (str (rt/tensorslot-handle b))))))
+         (slot (slot-of st out))
+         (ptr (rt/tensorslot-host-ptr slot)))
+    (same "both columns stay borrowed" t
+          (and (rt/rt-tensor-borrowed? st (rt/tensorslot-handle a))
+               (rt/rt-tensor-borrowed? st (rt/tensorslot-handle b))))
+    (same "fresh output doesn't overlap the borrowed bytes" t
+          (or (fx<= (fx+ ptr (rt/tensorslot-nbytes slot)) buf) (fx>= ptr (fx+ buf 32))))
+    (same "borrowed buffer is unchanged" (list 10 20 30 40) (read-words buf 0 4 nil))
+    (rt/rt-tensor-free! st (rt/tensorslot-handle a))
+    (rt/rt-tensor-free! st (rt/tensorslot-handle b))
+    (rt/rt-host-free! st buf)
+    t))
+
+;; Every verb in the list must refuse a poisoned session, even when the
+;; arguments wouldn't survive parsing on a live one.
+(def- poisoned-verbs ((st rt/RtState) (reg rt/VerbRegistry) (verbs (list str))) -> bool (!ffi !dyn)
+  (if (null verbs)
+    t
+    (progn
+      (err-code (cat "poisoned " (car verbs)) "ERR_SESSION_POISONED"
+                (call st reg (car verbs) (list "not-a-handle" "+1" "1152921504606846976")))
+      (poisoned-verbs st reg (cdr verbs)))))
+
+;; A poisoned session through the public dispatcher: every feature verb and
+;; even a registered prefix gets the exact poison error, while an exact
+;; SHUTDOWN still reaches its own handler instead of the SH prefix.
+(def- test-poison () -> bool (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (fp/register-featprep-verbs! (rt/verb-registry-new)))
+         (reg (rt/verb-register-prefix! reg "SH" (lambda (s a) (rt/ok-val "prefix"))))
+         (reg (rt/verb-register! reg "SHUTDOWN" (lambda (s a) (rt/ok-val "bye")))))
+    (rt/rt-set-poisoned! st)
+    (poisoned-verbs st reg
+                    (list "HASH_IDS" "HASH_BYTES" "HASH_BUCKET" "HASHED_CROSS"
+                          "VOCAB_BUILD" "VOCAB_REMAP" "VOCAB_LOOKUP" "DENSE_TRANSFORM"
+                          "DENSE_STATS" "QUANTILE_BOUNDARIES" "LIST_SLICE" "LOAD_FEATURE"))
+    (err-code "poisoned prefix" "ERR_SESSION_POISONED" (call st reg "SH_TEST" nil))
+    (err-code "poisoned unknown verb" "ERR_SESSION_POISONED" (call st reg "NOPE" nil))
+    (same "exact SHUTDOWN is exempt" "bye" (cdr (call st reg "SHUTDOWN" nil)))
+    (rt/rt-state-destroy! st)
+    t))
+
+;; Runs every family against one state and registry, then releases the state.
+(def main () -> i64 (!io !ffi !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (fp/register-featprep-verbs! (rt/verb-registry-new)))
+         (names (rt/verb-names reg)))
+    (same "twelve registered names" 12 (len names))
+    (same "hash verbs registered" t
+          (and (registered? names "HASH_IDS") (registered? names "HASH_BYTES")
+               (registered? names "HASH_BUCKET") (registered? names "HASHED_CROSS")))
+    (same "vocab and slice registered" t
+          (and (registered? names "VOCAB_BUILD") (registered? names "VOCAB_REMAP")
+               (registered? names "VOCAB_LOOKUP") (registered? names "LIST_SLICE")))
+    (same "dense and load registered" t
+          (and (registered? names "DENSE_TRANSFORM") (registered? names "DENSE_STATS")
+               (registered? names "QUANTILE_BOUNDARIES") (registered? names "LOAD_FEATURE")))
+    (err-code "unknown verb" "ERR_UNKNOWN_VERB" (call st reg "NOPE" nil))
+    (test-hashes st reg)
+    (test-buckets st reg)
+    (test-hash-errors st reg)
+    (test-vocab st reg)
+    (test-slice st reg)
+    (test-stats st reg)
+    (test-dense st reg)
+    (test-load-feature st reg)
+    (test-hardening st reg)
+    (test-vocab-limits st reg)
+    (test-borrowed st reg)
+    (test-poison)
+    (rt/rt-state-destroy! st)
+    (print "[PASS] test_cpu_featprep")
+    0))

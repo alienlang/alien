@@ -1,0 +1,835 @@
+;;; tests/ml/rt_aln/cpu/test_cpu_hstu.aln -- Pure-Alien CPU HSTU runtime tests
+;;;
+;;; The suite checks the module the way a caller would use it: every operation goes
+;;; through the verb registry with string arguments. A small independent reference
+;;; covers the forward across masks, bias layouts, and norm modes, while central
+;;; finite differences over every Q, K, V, and bias element pin down the backward.
+;;; Hand-computed cases then guard the masking rules themselves, since a reference
+;;; and an implementation could otherwise share the same misunderstanding.
+
+(import cpu.rt_iface :as rt)
+(import cpu.hstu :as hstu)
+
+(extern-c c-exp "exp" ((x f64)) -> f64)
+
+;; One runtime state with the HSTU verbs registered, shared by a test group.
+(struct Ctx
+  (st rt/RtState) (reg rt/VerbRegistry))
+
+;; Aborts with a message unless the condition held.
+(def- check ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "test_cpu_hstu: " msg))))
+
+;; Absolute value without depending on the module under test.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Larger of two error magnitudes.
+(def- fmax ((a f64) (b f64)) -> f64
+  (if (f64< a b) b a))
+
+;; True when two values agree within an absolute tolerance.
+(def- near ((a f64) (b f64) (tol f64)) -> bool
+  (not (f64> (fabs (f64- a b)) tol)))
+
+;; Dispatches one verb and returns the raw contract pair.
+(def- call-raw ((c Ctx) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch (ctx-reg c) (ctx-st c) verb args))
+
+;; Dispatches one verb that must succeed, returning its output handle and
+;; surfacing the contract error when it does not.
+(def- call ((c Ctx) (verb str) (args (list str))) -> i64 (!ffi !dyn)
+  (let ((r (call-raw c verb args)))
+    (if (eq (car r) 'err)
+      (error (cat "test_cpu_hstu: " verb " failed: "
+                  (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))
+      (cdr r))))
+
+;; True when a verb fails with exactly the expected error code.
+(def- call-err ((c Ctx) (verb str) (args (list str)) (code str)) -> bool (!ffi !dyn)
+  (let ((r (call-raw c verb args)))
+    (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))
+
+;; Host pointer of a live tensor handle.
+(def- ptr-of ((c Ctx) (h i64)) -> i64 !ffi
+  (let ((r (rt/rt-tensor-get (ctx-st c) h)))
+    (if (eq (car r) 'err) (error "test_cpu_hstu: missing tensor") (rt/tensorslot-host-ptr (cdr r)))))
+
+;; Reads one f32 element by handle.
+(def- read-f32 ((c Ctx) (h i64) (i i64)) -> f64 !ffi
+  (ffi-read-f32 (ptr-of c h) (fx* i 4)))
+
+;; Writes one f32 element by handle.
+(def- write-f32 ((c Ctx) (h i64) (i i64) (x f64)) -> i64 !ffi
+  (progn (ffi-write-f32 (ptr-of c h) (fx* i 4) x) 0))
+
+;; Allocates a tensor that must succeed and returns its slot.
+(def- alloc ((c Ctx) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (let ((r (rt/rt-tensor-alloc! (ctx-st c) dt shape nil)))
+    (if (eq (car r) 'err) (error "test_cpu_hstu: allocation failed") (cdr r))))
+
+;; Copies an f64 list into f32 storage.
+(def- fill-f32 ((ptr i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn (ffi-write-f32 ptr (fx* i 4) (car xs)) (fill-f32 ptr (cdr xs) (fx+ i 1)))))
+
+;; Makes an f32 tensor from a flat list.
+(def- make-f32 ((c Ctx) (shape (list i64)) (xs (list f64))) -> i64 !ffi
+  (let ((s (alloc c (rt/DT-F32) shape)))
+    (fill-f32 (rt/tensorslot-host-ptr s) xs 0)
+    (rt/tensorslot-handle s)))
+
+;; Copies integers into i32 or i64 storage, matching the chosen dtype.
+(def- fill-idx ((ptr i64) (dt i64) (xs (list i64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (progn
+      (if (fx= dt (rt/DT-I32))
+        (ffi-write-i32 ptr (fx* i 4) (car xs))
+        (ffi-write-i64 ptr (fx* i 8) (car xs)))
+      (fill-idx ptr dt (cdr xs) (fx+ i 1)))))
+
+;; Makes an i32 or i64 tensor from a flat list.
+(def- make-idx ((c Ctx) (dt i64) (shape (list i64)) (xs (list i64))) -> i64 !ffi
+  (let ((s (alloc c dt shape)))
+    (fill-idx (rt/tensorslot-host-ptr s) dt xs 0)
+    (rt/tensorslot-handle s)))
+
+;; Deterministic pseudo-random value in roughly [-1.3, 1.3]. Distinct seeds keep
+;; Q, K, V, bias, and dO from hiding transposition bugs behind shared values.
+(def- gen-val ((seed i64) (i i64)) -> f64
+  (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) (fx* seed 53)) 19) 9)) 7.0))
+
+;; Builds n generated values in index order.
+(def- gen-list ((n i64) (seed i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (gen-list n seed (fx+ i 1) (cons (gen-val seed i) acc))))
+
+;; Makes a generated f32 tensor.
+(def- make-gen ((c Ctx) (shape (list i64)) (n i64) (seed i64)) -> i64 !ffi
+  (make-f32 c shape (gen-list n seed 0 (list))))
+
+;; List lookup for the handful of table values the hand checks name directly.
+(def- nth-f64 ((xs (list f64)) (i i64)) -> f64
+  (if (fx= i 0) (car xs) (nth-f64 (cdr xs) (fx- i 1))))
+
+;; One attention configuration, in the same order the verbs accept.
+(struct Case
+  (q i64) (k i64) (v i64) (off i64) (rab i64)
+  (b i64) (total i64) (h i64) (d i64) (max-s i64) (code i64)
+  (alpha f64) (norm i64) (causal i64) (window i64) (target i64))
+
+;; The same tensors under different bias and masking flags.
+(def- with-flags ((c Case) (rab i64) (code i64) (norm i64) (causal i64) (window i64) (target i64)) -> Case
+  (make-case (case-q c) (case-k c) (case-v c) (case-off c) rab
+             (case-b c) (case-total c) (case-h c) (case-d c) (case-max-s c) code
+             (case-alpha c) norm causal window target))
+
+;; The same configuration reading offsets from another tensor.
+(def- with-off ((c Case) (off i64)) -> Case
+  (make-case (case-q c) (case-k c) (case-v c) off (case-rab c)
+             (case-b c) (case-total c) (case-h c) (case-d c) (case-max-s c) (case-code c)
+             (case-alpha c) (case-norm c) (case-causal c) (case-window c) (case-target c)))
+
+;; HSTU_FWD argument strings for one case.
+(def- fwd-args ((c Case)) -> (list str)
+  (list (str (case-q c)) (str (case-k c)) (str (case-v c)) (str (case-off c)) (str (case-rab c))
+        (str (case-b c)) (str (case-total c)) (str (case-h c)) (str (case-d c))
+        (str (case-max-s c)) (str (case-code c)) (str (case-alpha c)) (str (case-norm c))
+        (str (case-causal c)) (str (case-window c)) (str (case-target c))))
+
+;; HSTU_BWD argument strings, where dO simply leads the forward list.
+(def- bwd-args ((c Case) (dout i64)) -> (list str)
+  (cons (str dout) (fwd-args c)))
+
+;; Reference SiLU, deliberately written as the textbook formula.
+(def- ref-silu ((x f64)) -> f64 !ffi
+  (f64/ x (f64+ 1.0 (c-exp (f64- 0.0 x)))))
+
+;; Reference offsets read as i64 or i32 according to the tensor itself.
+(def- ref-offset ((c Ctx) (off i64) (i i64)) -> i64 !ffi
+  (let* ((r (rt/rt-tensor-get (ctx-st c) off))
+         (s (cdr r)))
+    (if (fx= (rt/tensorslot-dtype s) (rt/DT-I32))
+      (ffi-read-i32 (rt/tensorslot-host-ptr s) (fx* i 4))
+      (ffi-read-i64-fx (rt/tensorslot-host-ptr s) (fx* i 8)))))
+
+;; Reference bias entry for Toeplitz and dense broadcast layouts.
+(def- ref-bias ((ctx Ctx) (c Case) (b i64) (head i64) (i i64) (j i64)) -> f64 !ffi
+  (let ((code (case-code c)) (m (case-max-s c)))
+    (cond
+      ((fx= code 0) 0.0)
+      ((fx> code 0)
+       (read-f32 ctx (case-rab c)
+                 (fx+ (fx* (if (fx= code 1) 0 head) (fx- (fx* 2 m) 1)) (fx+ (fx- i j) (fx- m 1)))))
+      (t
+       (let* ((hb (if (or (fx= code -2) (fx= code -4)) (case-h c) 1))
+              (bb (fx+ (fx* (if (fx<= code -3) b 0) hb)
+                       (if (or (fx= code -2) (fx= code -4)) head 0))))
+         (read-f32 ctx (case-rab c) (fx+ (fx* (fx+ (fx* bb m) i) m) j)))))))
+
+;; Reference mask: causal, window distance, and target isolation.
+(def- ref-allowed ((c Case) (lb i64) (i i64) (j i64)) -> bool
+  (and (or (fx= (case-causal c) 0) (fx<= j i))
+       (or (fx= (case-window c) 0)
+           (fx< (if (fx> i j) (fx- i j) (fx- j i)) (case-window c)))
+       (or (fx= (case-target c) 0)
+           (let ((t0 (fx- lb (if (fx< (case-target c) lb) (case-target c) lb))))
+             (cond
+               ((fx< i t0) (fx< j t0))
+               ((fx< j t0) t)
+               (t (fx= j i)))))))
+
+;; Reference norm multiplier for one sequence.
+(def- ref-norm ((c Case) (lb i64)) -> f64
+  (cond
+    ((fx= (case-norm c) 0) (f64/ 1.0 (f64 (case-max-s c))))
+    ((fx= (case-norm c) 1) (f64/ 1.0 (f64 lb)))
+    (t 1.0)))
+
+;; Flat [total, H, D] index, spelled out so the reference shares no stride helper.
+(def- elem ((c Case) (token i64) (head i64) (x i64)) -> i64
+  (fx+ (fx* (fx+ (fx* token (case-h c)) head) (case-d c)) x))
+
+;; Reference QK dot product from dimension x onward.
+(def- ref-dot ((ctx Ctx) (c Case) (s0 i64) (head i64) (i i64) (j i64) (x i64) (acc f64)) -> f64 !ffi
+  (if (fx>= x (case-d c))
+    acc
+    (ref-dot ctx c s0 head i j (fx+ x 1)
+             (f64+ acc (f64* (read-f32 ctx (case-q c) (elem c (fx+ s0 i) head x))
+                             (read-f32 ctx (case-k c) (elem c (fx+ s0 j) head x)))))))
+
+;; Reference output element, summing each allowed key separately. The module
+;; accumulates whole rows instead, so agreement checks more than loop spelling.
+(def- ref-elem ((ctx Ctx) (c Case) (b i64) (s0 i64) (lb i64) (head i64) (i i64) (x i64) (j i64) (acc f64)) -> f64 !ffi
+  (cond
+    ((fx>= j lb) acc)
+    ((ref-allowed c lb i j)
+     (let* ((s (f64+ (f64* (case-alpha c) (ref-dot ctx c s0 head i j 0 0.0))
+                     (ref-bias ctx c b head i j)))
+            (w (f64* (ref-silu s) (ref-norm c lb))))
+       (ref-elem ctx c b s0 lb head i x (fx+ j 1)
+                 (f64+ acc (f64* w (read-f32 ctx (case-v c) (elem c (fx+ s0 j) head x)))))))
+    (t (ref-elem ctx c b s0 lb head i x (fx+ j 1) acc))))
+
+;; Worst reference difference across dimensions x onward of one row.
+(def- fwd-dims ((ctx Ctx) (c Case) (out i64) (b i64) (s0 i64) (lb i64) (head i64) (i i64) (x i64) (worst f64)) -> f64 !ffi
+  (if (fx>= x (case-d c))
+    worst
+    (fwd-dims ctx c out b s0 lb head i (fx+ x 1)
+              (fmax worst (fabs (f64- (read-f32 ctx out (elem c (fx+ s0 i) head x))
+                                      (ref-elem ctx c b s0 lb head i x 0 0.0)))))))
+
+;; Worst reference difference across rows i onward.
+(def- fwd-rows ((ctx Ctx) (c Case) (out i64) (b i64) (s0 i64) (lb i64) (head i64) (i i64) (worst f64)) -> f64 !ffi
+  (if (fx>= i lb)
+    worst
+    (fwd-rows ctx c out b s0 lb head (fx+ i 1)
+              (fwd-dims ctx c out b s0 lb head i 0 worst))))
+
+;; Worst reference difference across heads onward.
+(def- fwd-heads ((ctx Ctx) (c Case) (out i64) (b i64) (s0 i64) (lb i64) (head i64) (worst f64)) -> f64 !ffi
+  (if (fx>= head (case-h c))
+    worst
+    (fwd-heads ctx c out b s0 lb (fx+ head 1)
+               (fwd-rows ctx c out b s0 lb head 0 worst))))
+
+;; Worst reference difference across sequences b onward.
+(def- fwd-seqs ((ctx Ctx) (c Case) (out i64) (b i64) (worst f64)) -> f64 !ffi
+  (if (fx>= b (case-b c))
+    worst
+    (let ((s0 (ref-offset ctx (case-off c) b)))
+      (fwd-seqs ctx c out (fx+ b 1)
+                (fwd-heads ctx c out b s0 (fx- (ref-offset ctx (case-off c) (fx+ b 1)) s0) 0 worst)))))
+
+;; Runs HSTU_FWD and asserts every element matches the reference, returning the
+;; worst difference for the final report.
+(def- check-fwd ((ctx Ctx) (c Case) (msg str)) -> f64 (!ffi !dyn)
+  (let* ((out (call ctx "HSTU_FWD" (fwd-args c)))
+         (worst (fwd-seqs ctx c out 0 0.0)))
+    (check (near worst 0.0 0.00001) (cat msg " worst=" (str worst)))
+    worst))
+
+;; Worst difference over a list of forward cases, each named by its position.
+(def- check-fwd-many ((ctx Ctx) (cases (list Case)) (i i64) (worst f64)) -> f64 (!ffi !dyn)
+  (if (null cases)
+    worst
+    (check-fwd-many ctx (cdr cases) (fx+ i 1)
+                    (fmax worst (check-fwd ctx (car cases) (cat "forward case " (str i)))))))
+
+;; Forward coverage: lengths 0, 1, 4, and 2 across two heads, with and without
+;; Toeplitz and dense bias, causal and open masks, windows, targets, every norm
+;; mode, and i32 offsets standing in for i64.
+(def- test-forward ((ctx Ctx)) -> f64 (!ffi !dyn)
+  (let* ((shape (list 7 2 3))
+         (q (make-gen ctx shape 42 1)) (k (make-gen ctx shape 42 2)) (v (make-gen ctx shape 42 3))
+         (off (make-idx ctx (rt/DT-I64) (list 5) (list 0 0 1 5 7)))
+         (off32 (make-idx ctx (rt/DT-I32) (list 5) (list 0 0 1 5 7)))
+         (rab-h (make-gen ctx (list 2 7) 14 4))
+         (rab-1 (make-gen ctx (list 1 7) 7 5))
+         (dense-2 (make-gen ctx (list 1 2 4 4) 32 6))
+         (dense-4 (make-gen ctx (list 4 2 4 4) 128 7))
+         (base (make-case q k v off rab-h 4 7 2 3 4 2 0.5 1 1 0 0)))
+    (check-fwd-many ctx
+                    (list base
+                          (with-flags base -1 0 1 1 0 0)
+                          (with-flags base -1 0 2 0 0 0)
+                          (with-flags base rab-1 1 0 0 0 0)
+                          (with-flags base rab-h 2 0 1 2 0)
+                          (with-flags base rab-h 2 1 0 3 2)
+                          (with-flags base rab-h 2 2 1 0 5)
+                          (with-flags base dense-2 -2 1 1 0 1)
+                          (with-flags base dense-4 -4 0 0 2 0)
+                          (with-off (with-flags base rab-h 2 1 1 3 1) off32))
+                    0 0.0)))
+
+;; Hand-computed masks. Q, K, and alpha make every score exactly one, so each
+;; output is silu(1) times a plain sum of the values its query may read.
+(def- test-mask-sums ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((ones (make-f32 ctx (list 4 1 1) (list 1.0 1.0 1.0 1.0)))
+         (v (make-f32 ctx (list 4 1 1) (list 1.0 2.0 4.0 8.0)))
+         (off (make-idx ctx (rt/DT-I64) (list 2) (list 0 4)))
+         (base (make-case ones ones v off -1 1 4 1 1 4 0 1.0 2 1 0 0))
+         (s (ref-silu 1.0))
+         (causal (call ctx "HSTU_FWD" (fwd-args base)))
+         (open (call ctx "HSTU_FWD" (fwd-args (with-flags base -1 0 2 0 0 0))))
+         (windowed (call ctx "HSTU_FWD" (fwd-args (with-flags base -1 0 2 1 2 0))))
+         (targets (call ctx "HSTU_FWD" (fwd-args (with-flags base -1 0 2 0 0 2)))))
+    (check (and (near (read-f32 ctx causal 0) s 0.000001)
+                (near (read-f32 ctx causal 2) (f64* 7.0 s) 0.000001)
+                (near (read-f32 ctx causal 3) (f64* 15.0 s) 0.000001))
+           "causal sums")
+    (check (near (read-f32 ctx open 0) (f64* 15.0 s) 0.000001) "non-causal sum")
+    (check (and (near (read-f32 ctx windowed 3) (f64* 12.0 s) 0.000001)
+                (near (read-f32 ctx windowed 1) (f64* 3.0 s) 0.000001))
+           "sliding-window sums")
+    (check (and (near (read-f32 ctx targets 0) (f64* 3.0 s) 0.000001)
+                (near (read-f32 ctx targets 2) (f64* 7.0 s) 0.000001)
+                (near (read-f32 ctx targets 3) (f64* 11.0 s) 0.000001))
+           "target-mask sums")))
+
+;; Scalar loss dO . HSTU_FWD for one perturbation, freeing each forward output so
+;; hundreds of finite-difference calls cannot fill the tensor table.
+(def- loss-from ((ctx Ctx) (dout i64) (out i64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n)
+    acc
+    (loss-from ctx dout out (fx+ i 1) n
+               (f64+ acc (f64* (read-f32 ctx dout i) (read-f32 ctx out i))))))
+
+;; Loss of one full forward call.
+(def- loss ((ctx Ctx) (c Case) (dout i64)) -> f64 (!ffi !dyn)
+  (let* ((out (call ctx "HSTU_FWD" (fwd-args c)))
+         (n (fx* (fx* (case-total c) (case-h c)) (case-d c)))
+         (y (loss-from ctx dout out 0 n 0.0)))
+    (rt/rt-tensor-free! (ctx-st ctx) out)
+    y))
+
+;; Worst finite-difference error over one parameter tensor. Central differences
+;; at 0.01 leave truncation far below the tolerance while f32 storage noise,
+;; divided by twice the step, stays smaller still.
+(def- fd-tensor ((ctx Ctx) (c Case) (dout i64) (grads i64) (param i64) (base i64) (i i64) (n i64) (worst f64)) -> f64 (!ffi !dyn)
+  (if (fx>= i n)
+    worst
+    (let ((orig (read-f32 ctx param i)))
+      (write-f32 ctx param i (f64+ orig 0.01))
+      (let ((plus (loss ctx c dout)))
+        (write-f32 ctx param i (f64- orig 0.01))
+        (let ((minus (loss ctx c dout)))
+          (write-f32 ctx param i orig)
+          (fd-tensor ctx c dout grads param base (fx+ i 1) n
+                     (fmax worst (fabs (f64- (read-f32 ctx grads (fx+ base i))
+                                             (f64/ (f64- plus minus) 0.02))))))))))
+
+;; Checks dQ, dK, dV, and dRAB for one case against central differences over
+;; every parameter, then confirms the packed gradient has the promised length.
+(def- check-bwd ((ctx Ctx) (c Case) (dout i64) (bias-n i64) (msg str)) -> f64 (!ffi !dyn)
+  (let* ((n (fx* (fx* (case-total c) (case-h c)) (case-d c)))
+         (grads (call ctx "HSTU_BWD" (bwd-args c dout)))
+         (slot (cdr (rt/rt-tensor-get (ctx-st ctx) grads)))
+         (wq (fd-tensor ctx c dout grads (case-q c) 0 0 n 0.0))
+         (wk (fd-tensor ctx c dout grads (case-k c) n 0 n wq))
+         (wv (fd-tensor ctx c dout grads (case-v c) (fx* 2 n) 0 n wk))
+         (wr (fd-tensor ctx c dout grads (case-rab c) (fx* 3 n) 0 bias-n wv)))
+    (check (fx= (rt/tensorslot-numel slot) (fx+ (fx* 3 n) bias-n)) (cat msg " packed length"))
+    (check (near wr 0.0 0.001) (cat msg " finite differences worst=" (str wr)))
+    wr))
+
+;; Backward coverage in two passes: a causal Toeplitz case where broadcast bias
+;; entries reduce across sequences, and a masked dense-bias case where the window
+;; and target rules zero whole pairs and their gradients must follow.
+(def- test-backward ((ctx Ctx)) -> f64 (!ffi !dyn)
+  (let* ((shape (list 5 2 2))
+         (q (make-gen ctx shape 20 11)) (k (make-gen ctx shape 20 12)) (v (make-gen ctx shape 20 13))
+         (dout (make-gen ctx shape 20 14))
+         (off (make-idx ctx (rt/DT-I64) (list 4) (list 0 3 3 5)))
+         (rab (make-gen ctx (list 2 5) 10 15))
+         (dense (make-gen ctx (list 1 2 3 3) 18 16))
+         (base (make-case q k v off rab 3 5 2 2 3 2 0.5 1 1 0 0))
+         (w1 (check-bwd ctx base dout 10 "toeplitz backward"))
+         (w2 (check-bwd ctx (with-flags base dense -2 0 0 2 1) dout 18 "dense masked backward")))
+    (fmax w1 w2)))
+
+;; Empty batch and empty tokens still allocate correctly shaped outputs.
+(def- test-empty ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((x (make-f32 ctx (list 0 2 3) (list)))
+         (off (make-idx ctx (rt/DT-I64) (list 1) (list 0)))
+         (c (make-case x x x off -1 0 0 2 3 0 0 0.5 1 1 0 0))
+         (out (call ctx "HSTU_FWD" (fwd-args c)))
+         (grads (call ctx "HSTU_BWD" (bwd-args c x))))
+    (check (and (fx= (rt/tensorslot-numel (cdr (rt/rt-tensor-get (ctx-st ctx) out))) 0)
+                (fx= (rt/tensorslot-numel (cdr (rt/rt-tensor-get (ctx-st ctx) grads))) 0))
+           "empty batch")))
+
+;; Writes bf16 values that are already exact, keeping this test about layout and
+;; rounding-once behavior rather than the test's own converter.
+(def- fill-bf16 ((ptr i64) (xs (list f64)) (i i64)) -> i64 !ffi
+  (if (null xs)
+    0
+    (let ((bits (fxshr (f64->f32-bits (car xs)) 16)))
+      (ffi-write-u8 ptr (fx* i 2) (fxand bits 255))
+      (ffi-write-u8 ptr (fx+ (fx* i 2) 1) (fxshr bits 8))
+      (fill-bf16 ptr (cdr xs) (fx+ i 1)))))
+
+;; Makes a bf16 tensor from exact values.
+(def- make-bf16 ((c Ctx) (shape (list i64)) (xs (list f64))) -> i64 !ffi
+  (let ((s (alloc c (rt/DT-BF16) shape)))
+    (fill-bf16 (rt/tensorslot-host-ptr s) xs 0)
+    (rt/tensorslot-handle s)))
+
+;; Reads one bf16 element widened through f32 bits.
+(def- read-bf16 ((c Ctx) (h i64) (i i64)) -> f64 !ffi
+  (let ((ptr (ptr-of c h)))
+    (f32-bits->f64 (fx* (fx+ (ffi-read-u8 ptr (fx* i 2)) (fx* 256 (ffi-read-u8 ptr (fx+ (fx* i 2) 1)))) 65536))))
+
+;; BF16 inputs keep their dtype through the forward and agree with the same values
+;; in f32 to bf16 output precision, while gradients still arrive packed in f32.
+(def- test-bf16 ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((qs (list 0.5 -1.25 2.0 0.25 1.0 -0.5))
+         (ks (list 1.0 0.5 -0.25 1.5 0.75 2.0))
+         (vs (list 1.5 -0.5 0.25 3.0 -1.0 0.5))
+         (off (make-idx ctx (rt/DT-I64) (list 2) (list 0 3)))
+         (f32c (make-case (make-f32 ctx (list 3 1 2) qs) (make-f32 ctx (list 3 1 2) ks)
+                          (make-f32 ctx (list 3 1 2) vs) off -1 1 3 1 2 3 0 0.5 1 1 0 0))
+         (bfc (make-case (make-bf16 ctx (list 3 1 2) qs) (make-bf16 ctx (list 3 1 2) ks)
+                         (make-bf16 ctx (list 3 1 2) vs) off -1 1 3 1 2 3 0 0.5 1 1 0 0))
+         (want (call ctx "HSTU_FWD" (fwd-args f32c)))
+         (got (call ctx "HSTU_FWD" (fwd-args bfc)))
+         (grads (call ctx "HSTU_BWD" (bwd-args bfc (make-bf16 ctx (list 3 1 2) vs))))
+         (want-grads (call ctx "HSTU_BWD" (bwd-args f32c (make-f32 ctx (list 3 1 2) vs)))))
+    (check (fx= (rt/tensorslot-dtype (cdr (rt/rt-tensor-get (ctx-st ctx) got))) (rt/DT-BF16))
+           "bf16 forward dtype")
+    (check (and (near (read-bf16 ctx got 0) (read-f32 ctx want 0) 0.02)
+                (near (read-bf16 ctx got 5) (read-f32 ctx want 5) 0.02)
+                (fx= (rt/tensorslot-dtype (cdr (rt/rt-tensor-get (ctx-st ctx) grads))) (rt/DT-F32))
+                (near (read-f32 ctx grads 5) (read-f32 ctx want-grads 5) 0.000001)
+                (near (read-f32 ctx grads 17) (read-f32 ctx want-grads 17) 0.000001))
+           "bf16 values and f32 gradients")))
+
+;; True when an f32 span is all zero.
+(def- zeros-from ((c Ctx) (h i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (f64= (read-f32 c h i) 0.0)) nil)
+    (t (zeros-from c h (fx+ i 1) n))))
+
+;; True when two f32 spans match exactly, element for element.
+(def- same-from ((c Ctx) (a i64) (ao i64) (b i64) (bo i64) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (f64= (read-f32 c a (fx+ ao i)) (read-f32 c b (fx+ bo i)))) nil)
+    (t (same-from c a ao b bo (fx+ i 1) n))))
+
+;; Layout conversions with lengths 0, 1, 4, and 2: exact round-trip at full width,
+;; then truncation at max_s=3 where the dropped row returns as zero. An i32 payload
+;; confirms the copy is dtype-generic rather than float-shaped.
+(def- test-layout ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((x (make-gen ctx (list 7 3) 21 21))
+         (off (make-idx ctx (rt/DT-I64) (list 5) (list 0 0 1 5 7)))
+         (args (lambda ((h i64) (m i64)) (list (str h) (str off) "4" "7" (str m) "3")))
+         (padded (call ctx "HSTU_JAGGED_TO_PADDED" (args x 4)))
+         (back (call ctx "HSTU_PADDED_TO_JAGGED" (args padded 4)))
+         (cut (call ctx "HSTU_JAGGED_TO_PADDED" (args x 3)))
+         (cut-back (call ctx "HSTU_PADDED_TO_JAGGED" (args cut 3)))
+         (ints (make-idx ctx (rt/DT-I32) (list 7 2) (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14)))
+         (ints-padded (call ctx "HSTU_JAGGED_TO_PADDED" (list (str ints) (str off) "4" "7" "4" "2"))))
+    (check (fx= (rt/tensorslot-numel (cdr (rt/rt-tensor-get (ctx-st ctx) padded))) 48) "padded size")
+    (check (zeros-from ctx padded 0 12) "empty sequence pads to zero")
+    (check (and (same-from ctx x 0 padded 12 0 3) (zeros-from ctx padded 15 24))
+           "length-one row and its padding")
+    (check (same-from ctx x 0 back 0 0 21) "exact jagged round-trip")
+    (check (and (same-from ctx x 3 cut 18 0 9)
+                (same-from ctx x 0 cut-back 0 0 12)
+                (zeros-from ctx cut-back 12 15)
+                (same-from ctx x 15 cut-back 15 0 6))
+           "truncation keeps the head and zeroes the tail")
+    (check (fx= (ffi-read-i32 (ptr-of ctx ints-padded) (fx* 16 4)) 3) "i32 payload rows")))
+
+;; Dense bias from position plus timestamp buckets, checked against hand-picked
+;; entries including bucket clamping at both edges, then fed into HSTU_FWD as a
+;; -4 dense bias so the whole timestamp path faces the reference.
+(def- test-rel-bias ((ctx Ctx)) -> f64 (!ffi !dyn)
+  (let* ((off (make-idx ctx (rt/DT-I64) (list 3) (list 0 3 4)))
+         (pos-vals (list 0.0 0.1 0.2 0.3 0.4 0.5 0.6))
+         (pos (make-f32 ctx (list 1 7) pos-vals))
+         (ts (make-idx ctx (rt/DT-I64) (list 4) (list 0 10 35 100)))
+         (ts-vals (list 1.0 2.0 3.0 4.0 5.0 10.0 20.0 30.0 40.0 50.0))
+         (tsw (make-f32 ctx (list 2 5) ts-vals))
+         (bias (call ctx "HSTU_REL_BIAS"
+                     (list (str off) (str pos) (str ts) (str tsw) "2" "4" "2" "4" "1" "2" "5" "10")))
+         (shape (list 4 2 2))
+         (c (make-case (make-gen ctx shape 16 31) (make-gen ctx shape 16 32) (make-gen ctx shape 16 33)
+                       off bias 2 4 2 2 4 -4 0.5 1 1 0 0)))
+    (check (fx= (rt/tensorslot-numel (cdr (rt/rt-tensor-get (ctx-st ctx) bias))) 64) "dense bias size")
+    ;; b0 h1 i2 j0: position table[5], delta 35 floors to bucket 5 and clamps to 4.
+    (check (near (read-f32 ctx bias 24) (f64+ (nth-f64 pos-vals 5) 50.0) 0.00001) "timestamp bucket high clamp")
+    ;; b0 h1 i0 j2: position table[1], delta -35 floors below the table and clamps to 0.
+    (check (near (read-f32 ctx bias 18) (f64+ (nth-f64 pos-vals 1) 10.0) 0.00001) "timestamp bucket low clamp")
+    ;; b0 h0 i1 j0: position table[4], delta 10 lands one bucket past center.
+    (check (near (read-f32 ctx bias 4) (f64+ (nth-f64 pos-vals 4) 4.0) 0.00001) "timestamp bucket center")
+    (check (and (zeros-from ctx bias 35 36) (zeros-from ctx bias 44 48))
+           "bias padding stays zero")
+    (check-fwd ctx c "timestamp bias forward")))
+
+;; Every registered name is present, and malformed calls fail with contract
+;; errors instead of reading past a tensor: bad offsets in each way offsets can
+;; be bad, mismatched shapes and dtypes, unknown handles, and argument counts.
+(def- test-errors ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((shape (list 4 2 2))
+         (q (make-gen ctx shape 16 41)) (k (make-gen ctx shape 16 42)) (v (make-gen ctx shape 16 43))
+         (off (make-idx ctx (rt/DT-I64) (list 3) (list 0 3 4)))
+         (rab (make-gen ctx (list 2 5) 10 44))
+         (base (make-case q k v off rab 2 4 2 2 3 2 0.5 1 1 0 0))
+         (bad-mono (make-idx ctx (rt/DT-I64) (list 3) (list 0 3 2)))
+         (bad-start (make-idx ctx (rt/DT-I64) (list 3) (list 1 3 4)))
+         (bad-end (make-idx ctx (rt/DT-I64) (list 3) (list 0 3 5)))
+         (bad-neg (make-idx ctx (rt/DT-I64) (list 3) (list 0 -1 4)))
+         (long-seq (make-idx ctx (rt/DT-I64) (list 3) (list 0 4 4)))
+         (names (rt/verb-names (ctx-reg ctx))))
+    (check (fx= (length names) 5) "five verbs registered")
+    (check (call-err ctx "HSTU_NOPE" (list) "ERR_UNKNOWN_VERB") "unknown verb")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-off base bad-mono)) "ERR_INVALID_ARG") "non-monotonic offsets")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-off base bad-start)) "ERR_INVALID_ARG") "offsets not starting at zero")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-off base bad-end)) "ERR_INVALID_ARG") "offsets past total")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-off base bad-neg)) "ERR_INVALID_ARG") "negative offset")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-off base long-seq)) "ERR_INVALID_ARG") "sequence past max_s with bias")
+    (check (call-err ctx "HSTU_JAGGED_TO_PADDED" (list (str q) (str bad-mono) "2" "4" "3" "4") "ERR_INVALID_ARG")
+           "layout rejects bad offsets")
+    (check (call-err ctx "HSTU_FWD" (list (str q) (str k)) "ERR_INVALID_ARG") "argument count")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (make-case 9999 k v off rab 2 4 2 2 3 2 0.5 1 1 0 0)) "ERR_NOT_FOUND")
+           "unknown handle")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-flags base -1 2 1 1 0 0)) "ERR_INVALID_ARG") "bias code without tensor")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-flags base rab 2 1 7 0 0)) "ERR_INVALID_ARG") "invalid causal flag")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (make-case q off v off -1 2 4 2 2 3 0 0.5 1 1 0 0)) "ERR_DTYPE")
+           "mismatched QKV dtype")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (make-case q k v off -1 2 5 2 2 3 0 0.5 1 1 0 0)) "ERR_SHAPE")
+           "numel mismatch")
+    (check (call-err ctx "HSTU_FWD"
+                     (fwd-args (with-flags base (make-gen ctx (list 9) 9 45) 2 1 1 0 0))
+                     "ERR_SHAPE")
+           "bias one element short of its layout")
+    (check (call-err ctx "HSTU_REL_BIAS"
+                     (list (str off) "-1" (str (make-idx ctx (rt/DT-I64) (list 3) (list 0 1 2)))
+                           (str (make-gen ctx (list 5) 5 46)) "2" "4" "2" "4" "0" "1" "5" "10")
+                     "ERR_SHAPE")
+           "timestamp count short of total")
+    (check (call-err ctx "HSTU_REL_BIAS"
+                     (list (str off) "-1" (str (make-idx ctx (rt/DT-I64) (list 4) (list 0 1 2 3)))
+                           (str (make-gen ctx (list 4) 4 47)) "2" "4" "2" "4" "0" "1" "5" "10")
+                     "ERR_SHAPE")
+           "timestamp table short of its buckets")
+    (check (call-err ctx "HSTU_REL_BIAS"
+                     (list (str off) "-1" "-1" "-1" "2" "4" "2" "4" "0" "0" "0" "0") "ERR_INVALID_ARG")
+           "rel bias needs a table")
+    (check (call-err ctx "HSTU_FWD"
+                     (list (str q) (str k) (str v) (str off) "-1" "2" "4" "2" "2" "3" "0"
+                           "0.5junk" "1" "1" "0" "0")
+                     "ERR_INVALID_ARG")
+           "alpha must be a whole float token")))
+
+;; Writes raw 64-bit lanes, for values no fixnum list could carry.
+(def- make-words ((c Ctx) (xs (list int)) (i i64) (s rt/TensorSlot)) -> i64 !ffi
+  (if (null xs)
+    (rt/tensorslot-handle s)
+    (progn
+      (ffi-write-u64 (rt/tensorslot-host-ptr s) (fx* i 8) (car xs))
+      (make-words c (cdr xs) (fx+ i 1) s))))
+
+;; An i64 tensor from exact bit patterns.
+(def- words-tensor ((c Ctx) (xs (list int))) -> i64 !ffi
+  (make-words c xs 0 (alloc c (rt/DT-I64) (list (length xs)))))
+
+;; Full-width i64 offsets and timestamps. A fixnum reader would trap on
+;; every value here, and fixnum timestamp subtraction would wrap a
+;; near-2^64 delta into the wrong bucket edge.
+(def- test-extreme-i64 ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((shape (list 4 2 2))
+         (q (make-gen ctx shape 16 51)) (k (make-gen ctx shape 16 52)) (v (make-gen ctx shape 16 53))
+         (off (make-idx ctx (rt/DT-I64) (list 3) (list 0 3 4)))
+         (rab (make-gen ctx (list 2 5) 10 54))
+         (base (make-case q k v off rab 2 4 2 2 3 2 0.5 1 1 0 0))
+         ;; 0, I64_MAX, 4 keeps both endpoints honest, so only the exact
+         ;; interior check can refuse it.
+         (huge-mid (words-tensor ctx (list 0 9223372036854775807 4)))
+         (huge-neg (words-tensor ctx (list 0 9223372036854775808 4)))
+         (huge-end (words-tensor ctx (list 0 3 9223372036854775807)))
+         (ts (words-tensor ctx (list 9223372036854775808 9223372036854775807)))
+         (tsw (make-f32 ctx (list 1 5) (list 10.0 20.0 30.0 40.0 50.0)))
+         (one (make-idx ctx (rt/DT-I64) (list 2) (list 0 2)))
+         (bias (call ctx "HSTU_REL_BIAS"
+                     (list (str one) "-1" (str ts) (str tsw) "1" "2" "1" "2" "0" "1" "5" "10"))))
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-off base huge-mid)) "ERR_INVALID_ARG")
+           "I64_MAX interior offset refuses, not traps")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-off base huge-neg)) "ERR_INVALID_ARG")
+           "I64_MIN interior offset refuses, not traps")
+    (check (call-err ctx "HSTU_FWD" (fwd-args (with-off base huge-end)) "ERR_INVALID_ARG")
+           "I64_MAX final offset refuses")
+    (check (call-err ctx "HSTU_JAGGED_TO_PADDED" (list (str q) (str huge-mid) "2" "4" "3" "4")
+                     "ERR_INVALID_ARG")
+           "layout refuses a full-width offset too")
+    ;; I64_MIN against I64_MAX: the diagonal sits at center, the older key
+    ;; clamps low, and the newer key clamps high.
+    (check (and (near (read-f32 ctx bias 0) 30.0 0.00001)
+                (near (read-f32 ctx bias 1) 10.0 0.00001)
+                (near (read-f32 ctx bias 2) 50.0 0.00001)
+                (near (read-f32 ctx bias 3) 30.0 0.00001))
+           "extreme timestamp deltas clamp to the right bucket edges")))
+
+;; HSTU_FWD arguments with one alpha token swapped in.
+(def- alpha-args ((q i64) (off i64) (tok str)) -> (list str)
+  (list (str q) (str q) (str q) (str off) "-1" "1" "2" "1" "2" "2" "0" tok "2" "0" "0" "0"))
+
+;; Every token in the list must refuse as an invalid alpha.
+(def- bad-alphas ((ctx Ctx) (q i64) (off i64) (toks (list str))) -> i64 (!ffi !dyn)
+  (if (null toks)
+    0
+    (progn
+      (check (call-err ctx "HSTU_FWD" (alpha-args q off (car toks)) "ERR_INVALID_ARG")
+             (cat "alpha refuses " (car toks)))
+      (bad-alphas ctx q off (cdr toks)))))
+
+;; Finite decimal alpha only, division-first shape checks in each family, an
+;; empty forward beside huge H and D, and an output allocation failure that
+;; keeps no slot. Alpha is the one float scalar on this wire, and the shared
+;; parser rejects overflow to infinity while underflow to zero stays legal.
+(def- test-hardening ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((q (make-gen ctx (list 2 1 2) 4 61))
+         (off (make-idx ctx (rt/DT-I64) (list 2) (list 0 2)))
+         (empty (make-f32 ctx (list 0) (list)))
+         (zero-off (make-idx ctx (rt/DT-I64) (list 1) (list 0)))
+         (huge "1152921504606846975"))
+    (bad-alphas ctx q off
+                (list "inf" "-inf" "infinity" "nan" "NaN" "1e999" "-1e999" "0x1.8p3" "0x10"
+                      "0.5junk" "" "+" "." "1e" "1e+" " 1" "1 " "1,5" "--1"))
+    (check (fx> (call ctx "HSTU_FWD" (alpha-args q off "1e-999")) 0) "alpha underflow to zero is legal")
+    (check (fx> (call ctx "HSTU_FWD" (alpha-args q off ".5")) 0) "alpha without a leading digit")
+    (check (call-err ctx "HSTU_FWD"
+                     (list (str q) (str q) (str q) (str off) "-1" "1" "1125899906842624"
+                           "1125899906842624" "2" "2" "0" "0.5" "2" "0" "0" "0")
+                     "ERR_INVALID_ARG")
+           "attention shape product overflow")
+    (check (call-err ctx "HSTU_JAGGED_TO_PADDED"
+                     (list (str q) (str off) "1000000000" "2" "1000000000" "1000000000")
+                     "ERR_INVALID_ARG")
+           "layout shape product overflow")
+    (check (call-err ctx "HSTU_REL_BIAS"
+                     (list (str off) "-1" (str off) (str q) "1000000000" "2" "1000000000"
+                           "1000000000" "0" "1" "5" "10")
+                     "ERR_INVALID_ARG")
+           "relative-bias shape product overflow")
+    ;; No tokens means no row accumulator, so huge H and D beside an empty
+    ;; Q still produce the empty output rather than a giant scratch request.
+    (let ((out (call ctx "HSTU_FWD"
+                     (list (str empty) (str empty) (str empty) (str zero-off) "-1"
+                           "0" "0" huge huge "0" "0" "0.5" "2" "0" "0" "0"))))
+      (check (fx= (rt/tensorslot-numel (cdr (rt/rt-tensor-get (ctx-st ctx) out))) 0)
+             "empty forward with huge H and D"))
+    ;; Handles in one session are handed out in order, so the marker names
+    ;; the handle a failed layout would have kept if a slot had leaked.
+    (let ((marker (rt/tensorslot-handle (alloc ctx (rt/DT-U8) (list 1)))))
+      (check (call-err ctx "HSTU_JAGGED_TO_PADDED"
+                       (list (str q) (str off) "1" "2" "10000000000" "2") "ERR_OOM")
+             "padded output past the byte cap")
+      (check (let ((r (rt/rt-tensor-get (ctx-st ctx) (fx+ marker 1))))
+               (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_NOT_FOUND")))
+             "a failed layout keeps no slot"))))
+
+;; Positive infinity, for bias masking fixtures.
+(def- pos-inf () -> f64 (bits->f64 9218868437227405312))
+
+;; A quiet NaN, which masking must never hide.
+(def- quiet-nan () -> f64 (bits->f64 9221120237041090560))
+
+;; Infinite and NaN bias. Q and K are zero, so the Toeplitz bias is the
+;; whole score: a -inf off-diagonal is standard pair masking and must
+;; give those pairs weight zero rather than NaN for the whole row, while
+;; a +inf diagonal passes its gradient through whole. Gradients pin the
+;; derivative tails that the forward alone can't see.
+(def- test-infinite-bias ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((zero (make-f32 ctx (list 2 1 1) (list 0.0 0.0)))
+         (v (make-f32 ctx (list 2 1 1) (list 2.0 3.0)))
+         (dout (make-f32 ctx (list 2 1 1) (list 1.0 1.0)))
+         (off (make-idx ctx (rt/DT-I64) (list 2) (list 0 2)))
+         (masked (make-f32 ctx (list 1 3) (list (f64- 0.0 (pos-inf)) 1.0 (f64- 0.0 (pos-inf)))))
+         (deep (make-f32 ctx (list 1 3) (list -1000.0 1.0 -1000.0)))
+         (hot (make-f32 ctx (list 1 3) (list (f64- 0.0 (pos-inf)) (pos-inf) (f64- 0.0 (pos-inf)))))
+         (nanned (make-f32 ctx (list 1 3) (list (f64- 0.0 (pos-inf)) (quiet-nan) (f64- 0.0 (pos-inf)))))
+         (base (make-case zero zero v off masked 1 2 1 1 2 1 1.0 2 0 0 0))
+         (s (ref-silu 1.0))
+         (out (call ctx "HSTU_FWD" (fwd-args base)))
+         (deep-out (call ctx "HSTU_FWD" (fwd-args (with-flags base deep 1 2 0 0 0))))
+         (hot-out (call ctx "HSTU_FWD" (fwd-args (with-flags base hot 1 2 0 0 0))))
+         (nan-out (call ctx "HSTU_FWD" (fwd-args (with-flags base nanned 1 2 0 0 0))))
+         (grads (call ctx "HSTU_BWD" (bwd-args base dout)))
+         (hot-grads (call ctx "HSTU_BWD" (bwd-args (with-flags base hot 1 2 0 0 0) dout)))
+         (nan-grads (call ctx "HSTU_BWD" (bwd-args (with-flags base nanned 1 2 0 0 0) dout))))
+    (check (and (near (read-f32 ctx out 0) (f64* 2.0 s) 0.000001)
+                (near (read-f32 ctx out 1) (f64* 3.0 s) 0.000001))
+           "-inf bias masks pairs at weight zero, not NaN")
+    (check (and (near (read-f32 ctx deep-out 0) (f64* 2.0 s) 0.000001)
+                (near (read-f32 ctx deep-out 1) (f64* 3.0 s) 0.000001))
+           "large finite negative bias masks the same way")
+    ;; Packed [dQ dK dV dRAB]: Q and K are zero, dV keeps the diagonal
+    ;; weight, and only the diagonal bias entry earns (2+3)*silu'(1).
+    (check (and (zeros-from ctx grads 0 4)
+                (near (read-f32 ctx grads 4) s 0.000001)
+                (near (read-f32 ctx grads 5) s 0.000001)
+                (f64= (read-f32 ctx grads 6) 0.0)
+                (near (read-f32 ctx grads 7) 4.6383525593574335 0.00001)
+                (f64= (read-f32 ctx grads 8) 0.0))
+           "-inf bias carries no gradient")
+    (check (and (fx= (ffi-read-u32 (ptr-of ctx hot-out) 0) 2139095040)
+                (fx= (ffi-read-u32 (ptr-of ctx hot-out) 4) 2139095040))
+           "+inf bias gives an infinite row")
+    (check (and (zeros-from ctx hot-grads 0 4)
+                (f64> (read-f32 ctx hot-grads 4) 1.0e30)
+                (f64= (read-f32 ctx hot-grads 6) 0.0)
+                (near (read-f32 ctx hot-grads 7) 5.0 0.000001)
+                (f64= (read-f32 ctx hot-grads 8) 0.0))
+           "+inf bias passes its gradient through whole")
+    (check (and (not (f64= (read-f32 ctx nan-out 0) (read-f32 ctx nan-out 0)))
+                (not (f64= (read-f32 ctx nan-grads 7) (read-f32 ctx nan-grads 7))))
+           "NaN bias stays NaN in both directions")))
+
+;; Degenerate shapes that hold no work. A trillion heads beside an empty
+;; sequence and a trillion zero-column rows both used to spin over heads
+;; or rows that contain nothing; the suite timeout catches any relapse.
+(def- test-degenerate ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((empty (make-f32 ctx (list 0) (list)))
+         (off (make-idx ctx (rt/DT-I64) (list 2) (list 0 0)))
+         (c (make-case empty empty empty off -1 1 0 1000000000000 1 1 0 0.5 2 0 0 0))
+         (out (call ctx "HSTU_FWD" (fwd-args c)))
+         (grads (call ctx "HSTU_BWD" (bwd-args c empty)))
+         (rows (make-idx ctx (rt/DT-I64) (list 2) (list 0 1000000000000)))
+         (args (list (str empty) (str rows) "1" "1000000000000" "1000000000000" "0"))
+         (padded (call ctx "HSTU_JAGGED_TO_PADDED" args))
+         (jagged (call ctx "HSTU_PADDED_TO_JAGGED" args)))
+    (check (and (fx= (rt/tensorslot-numel (cdr (rt/rt-tensor-get (ctx-st ctx) out))) 0)
+                (fx= (rt/tensorslot-numel (cdr (rt/rt-tensor-get (ctx-st ctx) grads))) 0))
+           "a trillion heads beside an empty sequence")
+    (check (and (fx= (rt/tensorslot-numel (cdr (rt/rt-tensor-get (ctx-st ctx) padded))) 0)
+                (fx= (rt/tensorslot-numel (cdr (rt/rt-tensor-get (ctx-st ctx) jagged))) 0))
+           "a trillion zero-column rows in both directions")))
+
+;; Handle spellings and borrowed inputs. "h:" prefixes work in every
+;; family, handles at or past 2^60 are stale however they're spelled, and
+;; Q, K, and V can alias one borrowed buffer because the fresh output
+;; lands outside its bytes.
+(def- test-handles ((ctx Ctx)) -> i64 (!ffi !dyn)
+  (let* ((q (make-gen ctx (list 2 1 2) 4 71))
+         (off (make-idx ctx (rt/DT-I64) (list 2) (list 0 2)))
+         (h (lambda ((x i64)) (cat "h:" (str x))))
+         (out (call ctx "HSTU_FWD"
+                    (list (h q) (h q) (h q) (h off) "-1" "1" "2" "1" "2" "2" "0"
+                          "0.5" "2" "0" "0" "0")))
+         (padded (call ctx "HSTU_JAGGED_TO_PADDED" (list (h q) (h off) "1" "2" "3" "2"))))
+    (check (and (fx> out 0) (fx= (rt/tensorslot-numel (cdr (rt/rt-tensor-get (ctx-st ctx) padded))) 6))
+           "prefixed handles compute")
+    (check (call-err ctx "HSTU_FWD"
+                     (list "1152921504606846976" (str q) (str q) (str off) "-1" "1" "2" "1" "2"
+                           "2" "0" "0.5" "2" "0" "0" "0")
+                     "ERR_STALE_HANDLE")
+           "attention handle at 2^60")
+    (check (call-err ctx "HSTU_JAGGED_TO_PADDED"
+                     (list "h:99999999999999999999999999" (str off) "1" "2" "3" "2")
+                     "ERR_STALE_HANDLE")
+           "layout handle far past 2^60")
+    (check (call-err ctx "HSTU_REL_BIAS"
+                     (list "1152921504606846976" "-1" "-1" "-1" "1" "2" "1" "2" "0" "0" "0" "0")
+                     "ERR_STALE_HANDLE")
+           "relative-bias handle at 2^60")
+    (check (call-err ctx "HSTU_JAGGED_TO_PADDED"
+                     (list (str q) (str off) "h:1" "2" "3" "2") "ERR_INVALID_ARG")
+           "dim with a handle prefix")
+    (let* ((buf (cdr (rt/rt-host-alloc! (ctx-st ctx) 16)))
+           (_w (fill-f32 buf (list 1.0 2.0 3.0 4.0) 0))
+           (x (cdr (rt/rt-tensor-alloc-borrowed! (ctx-st ctx) (rt/DT-F32) (list 2 1 2) buf)))
+           (xh (rt/tensorslot-handle x))
+           (y (call ctx "HSTU_FWD" (fwd-args (make-case xh xh xh off -1 1 2 1 2 2 0 0.5 2 0 0 0))))
+           (slot (cdr (rt/rt-tensor-get (ctx-st ctx) y)))
+           (ptr (rt/tensorslot-host-ptr slot)))
+      (check (or (fx<= (fx+ ptr (rt/tensorslot-nbytes slot)) buf) (fx>= ptr (fx+ buf 16)))
+             "fresh output doesn't overlap the borrowed bytes")
+      (check (and (f64= (ffi-read-f32 buf 0) 1.0) (f64= (ffi-read-f32 buf 12) 4.0)
+                  (rt/rt-tensor-borrowed? (ctx-st ctx) xh))
+             "borrowed Q/K/V buffer is unchanged")
+      (rt/rt-tensor-free! (ctx-st ctx) xh)
+      (rt/rt-host-free! (ctx-st ctx) buf)
+      0)))
+
+;; True when a direct handler call gave the exact poison error.
+(def- poisoned-result ((r (pair sym any))) -> bool
+  (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_SESSION_POISONED")))
+
+;; A poisoned session through the public dispatcher: HSTU verbs and a
+;; registered prefix get the exact poison error, an exact SHUTDOWN still
+;; reaches its own handler, and calling an exported handler directly can't
+;; bypass the gate either.
+(def- test-poison () -> i64 (!ffi !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (hstu/register-hstu-verbs! (rt/verb-registry-new)))
+         (reg (rt/verb-register-prefix! reg "SH" (lambda (s a) (rt/ok-val "prefix"))))
+         (reg (rt/verb-register! reg "SHUTDOWN" (lambda (s a) (rt/ok-val "bye"))))
+         (ctx (make-ctx st reg)))
+    (rt/rt-set-poisoned! st)
+    (check (call-err ctx "HSTU_FWD" (list) "ERR_SESSION_POISONED") "poisoned HSTU_FWD")
+    (check (call-err ctx "HSTU_REL_BIAS" (list) "ERR_SESSION_POISONED") "poisoned HSTU_REL_BIAS")
+    (check (call-err ctx "SH_TEST" (list) "ERR_SESSION_POISONED") "poisoned prefix")
+    (check (call-err ctx "NOPE" (list) "ERR_SESSION_POISONED") "poisoned unknown verb")
+    (check (equal (cdr (call-raw ctx "SHUTDOWN" (list))) "bye") "exact SHUTDOWN is exempt")
+    ;; Every exported handler gates on poison before it reads an argument,
+    ;; so garbage that wouldn't survive parsing still earns the poison error.
+    (check (let ((junk (list "not-a-handle" "+1" "1152921504606846976")))
+             (and (poisoned-result (hstu/hstu-fwd-handler st junk))
+                  (poisoned-result (hstu/hstu-bwd-handler st junk))
+                  (poisoned-result (hstu/hstu-jagged-to-padded-handler st junk))
+                  (poisoned-result (hstu/hstu-padded-to-jagged-handler st junk))
+                  (poisoned-result (hstu/hstu-rel-bias-handler st junk))))
+           "every exported handler honors the poison gate first")
+    (rt/rt-state-destroy! st)))
+
+;; Runs every group and prints the measured worst errors, so a passing run shows
+;; its margins rather than just a marker.
+(def main () -> str (!ffi !io !dyn)
+  (let* ((st (rt/rt-state-new 1))
+         (ctx (make-ctx st (hstu/register-hstu-verbs! (rt/verb-registry-new))))
+         (fwd-worst (test-forward ctx))
+         (rel-worst (test-rel-bias ctx))
+         (fd-worst (test-backward ctx)))
+    (test-mask-sums ctx)
+    (test-empty ctx)
+    (test-bf16 ctx)
+    (test-layout ctx)
+    (test-errors ctx)
+    (test-extreme-i64 ctx)
+    (test-hardening ctx)
+    (test-infinite-bias ctx)
+    (test-degenerate ctx)
+    (test-handles ctx)
+    (test-poison)
+    (print (cat "forward worst reference diff: " (str (fmax fwd-worst rel-worst)) "\n"))
+    (print (cat "backward worst finite-difference diff: " (str fd-worst) "\n"))
+    (rt/rt-state-destroy! st)
+    (print "[PASS] test_cpu_hstu\n")
+    "[PASS] test_cpu_hstu"))

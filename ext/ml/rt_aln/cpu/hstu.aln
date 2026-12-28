@@ -1,0 +1,969 @@
+;;; ext/ml/rt_aln/cpu/hstu.aln -- Pure-Alien CPU HSTU jagged attention runtime
+;;;
+;;; HSTU (Hierarchical Sequential Transduction Unit) replaces softmax with a pointwise
+;;; SiLU gate, so each query/key pair carries its own weight and no row reduction over
+;;; scores ever has to run. That property keeps this module honest and small: the
+;;; forward walks live pairs and accumulates one output row at a time, while the
+;;; backward revisits the same pairs and applies the exact analytical derivative.
+;;; Nothing here materializes a score matrix, and no C kernel, leaf object, or string
+;;; emitter sits underneath -- the only foreign calls are the tensor table in
+;;; cpu.rt_iface and libm exp for the sigmoid.
+;;;
+;;; Math, for sequence b, head h, and an allowed pair (i, j):
+;;;   s    = alpha * (Q[i,h] . K[j,h]) + rab[b,h,i,j]
+;;;   w    = silu(s) * norm, where norm is 1/max_s, 1/L_b, or 1 by norm_mode
+;;;   O[i] = sum over allowed j of w * V[j,h]
+;;; Inputs widen to f64 and every sum stays in f64 until one final store, so results
+;;; do not depend on how many keys a sequence holds beyond the mathematics itself.
+;;;
+;;; Verb arguments arrive as strings under Frozen Contract v1. Handles name tensors,
+;;; -1 marks an absent optional tensor, and each successful verb returns the i64
+;;; handle of a freshly allocated output tensor.
+;;;
+;;;   HSTU_FWD q k v offsets rab B total H D max_s bias_code alpha
+;;;            norm_mode causal window target_len
+;;;   HSTU_BWD dout q k v offsets rab B total H D max_s bias_code alpha
+;;;            norm_mode causal window target_len
+;;;
+;;; Q, K, V, and dO are [total, H, D] in matching f32 or bf16, and offsets is a CSR
+;;; vector of B+1 i32 or i64 entries. The forward output keeps the input dtype, and
+;;; the backward packs f32 gradients as [dQ | dK | dV | dRAB], matching the layout
+;;; callers of the previous CPU runtime already slice apart. A bias_code of 0 means
+;;; no bias, 1 or H selects a Toeplitz relative bias [bias_code, 2*max_s-1] indexed
+;;; by i-j, and -1 through -4 select a dense bias whose batch and head axes broadcast
+;;; as (1,1), (1,H), (B,1), or (B,H) over [max_s, max_s]. Dense bias is what
+;;; HSTU_REL_BIAS produces, so timestamp-aware bias flows through the same path.
+;;;
+;;; Masking composes three independent rules. Causal keeps j <= i. A positive window
+;;; keeps pairs closer than window positions, which gives a causal query at most
+;;; window keys including itself. A positive target_len reserves the tail of each
+;;; sequence for targets: history never reads targets, and a target reads history
+;;; plus itself but never another target, so target-to-target leakage cannot occur.
+;;;
+;;;   HSTU_JAGGED_TO_PADDED x offsets B total max_s cols
+;;;   HSTU_PADDED_TO_JAGGED x offsets B total max_s cols
+;;;   HSTU_REL_BIAS offsets pos_w timestamps ts_w B total H max_s
+;;;                 pos_h ts_h n_buckets bucket_width
+;;;
+;;; The conversions copy whole rows of cols elements in whatever dtype x carries.
+;;; Padding reads as zero, a sequence longer than max_s keeps its first max_s rows,
+;;; and jagged rows past max_s come back as zero because no padded source exists.
+;;; HSTU_REL_BIAS builds a dense f32 bias [B, H, max_s, max_s] from an optional
+;;; relative-position table [pos_h, 2*max_s-1] and an optional timestamp bucket
+;;; table [ts_h, n_buckets], where the bucket for a pair clamps the floored time
+;;; delta over bucket_width, centered at n_buckets/2, into the table.
+;;;
+;;; HSTU_FWD and HSTU_BWD take the arguments of the legacy verbs HSTU_ATTN_FWD
+;;; and HSTU_ATTN_BWD in the same order, then window and target_len, which the
+;;; legacy verbs don't have. They also accept a dense bias with bf16 inputs.
+;;; An absent bias is -1 here and "none" there. HSTU_JAGGED_TO_PADDED and
+;;; HSTU_PADDED_TO_JAGGED have their own argument lists, and HSTU_REL_BIAS has
+;;; no legacy form. This module doesn't register the legacy names, and no
+;;; client sends the new ones yet.
+;;;
+;;; Handles may carry an "h:" prefix. Every verb allocates a fresh output
+;;; tensor and takes no caller-supplied write target, so a borrowed tensor
+;;; can never be written here and no read/write byte range can overlap.
+;;; Borrowed or mutually aliased inputs stay legal because handlers only
+;;; read them.
+
+(module cpu.hstu
+  (import cpu.rt_iface :as rt)
+  (export register-hstu-verbs!
+          hstu-fwd-handler hstu-bwd-handler
+          hstu-jagged-to-padded-handler hstu-padded-to-jagged-handler
+          hstu-rel-bias-handler)
+
+  (extern-c c-exp "exp" ((x f64)) -> f64)
+
+  ;; Largest fixnum the tensor table trusts, shared with cpu.rt_iface shape checks.
+  (def- max-safe () -> i64 1152921504606846975)
+
+  ;; Multiplies non-negative sizes by dividing the bound first, returning -1
+  ;; when the product could overflow. Every size product in this module goes
+  ;; through here or carries the same inline division guard (2*max_s); the
+  ;; fixnum products left in the loops index inside a tensor whose checked
+  ;; element count already matched an allocated slot or a fresh output.
+  (def- checked-mul ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) -1)
+      ((or (fx= a 0) (fx= b 0)) 0)
+      ((fx> a (fx/ (max-safe) b)) -1)
+      (t (fx* a b))))
+
+  ;; Adds non-negative sizes, returning -1 on overflow or a poisoned operand.
+  (def- checked-add ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) -1)
+      ((fx> a (fx- (max-safe) b)) -1)
+      (t (fx+ a b))))
+
+  ;; The exact poisoned-session error. The shared dispatcher already gives
+  ;; it for every verb except an exact SHUTDOWN, and the exported handlers
+  ;; repeat the check first so calling one directly can't bypass it.
+  (def- poison-err ((verb str)) -> (pair sym any)
+    (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+
+  ;; Returns xs[idx] for integer lists, or -1 when the index is out of range.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (cond
+      ((or (null xs) (fx< idx 0)) -1)
+      ((fx= idx 0) (car xs))
+      (t (nth-i64 (cdr xs) (fx- idx 1)))))
+
+  ;; Returns xs[idx] for slot lists, or 0 when the index is out of range.
+  (def- nth-any ((xs (list any)) (idx i64)) -> any
+    (cond
+      ((or (null xs) (fx< idx 0)) 0)
+      ((fx= idx 0) (car xs))
+      (t (nth-any (cdr xs) (fx- idx 1)))))
+
+  ;; Scans handle digits, saturating past the handle range instead of
+  ;; growing an exact integer: a valid token at or past 2^60 reports 'big
+  ;; however many digits it carries, while any other byte reports 'bad.
+  (def- handle-digits ((s str) (i i64) (n i64) (acc i64) (big bool)) -> (pair sym any)
+    (if (fx>= i n)
+      (if big (cons 'big 0) (cons 'ok acc))
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          (cons 'bad 0)
+          (let ((d (fx- c 48)))
+            (if (or big (fx> acc (fx/ (fx- (max-safe) d) 10)))
+              (handle-digits s (fx+ i 1) n acc t)
+              (handle-digits s (fx+ i 1) n (fx+ (fx* acc 10) d) nil)))))))
+
+  ;; Parses a plain or "h:" handle token with an optional minus sign, which
+  ;; keeps -1 available as the absent-tensor marker. A leading plus stays
+  ;; invalid, exactly as the shared integer parser has it.
+  (def- parse-handle ((tok str)) -> (pair sym any)
+    (let* ((body (if (and (fx>= (len tok) 2) (fx= (byte tok 0) 104) (fx= (byte tok 1) 58))
+                   (sub tok 2 (len tok))
+                   tok))
+           (n (len body)))
+      (cond
+        ((fx= n 0) (cons 'bad 0))
+        ((fx= (byte body 0) 45)
+         (if (fx= n 1)
+           (cons 'bad 0)
+           (let ((r (handle-digits body 1 n 0 nil)))
+             (if (eq (car r) 'ok) (cons 'ok (fx- 0 (cdr r))) r))))
+        (t (handle-digits body 0 n 0 nil)))))
+
+  ;; Reads one handle argument. A handle at or past 2^60 names no live
+  ;; tensor, so it earns the stale-handle error rather than a parse error.
+  (def- handle-arg ((args (list str)) (i i64) (verb str)) -> (pair sym any)
+    (let ((tok (rt/arg-str args i (cat "arg " (str i)))))
+      (if (eq (car tok) 'err)
+        tok
+        (let ((r (parse-handle (cdr tok))))
+          (cond
+            ((eq (car r) 'ok) (rt/ok-val (cdr r)))
+            ((eq (car r) 'big) (rt/err-val "ERR_STALE_HANDLE" (cat "stale " verb " handle")))
+            (t (rt/err-val "ERR_INVALID_ARG" (cat "invalid i64 for arg " (str i)))))))))
+
+  ;; Parses n integer arguments, leaving a placeholder at skip (the alpha
+  ;; slot) and reading the first handles positions as tensor handles.
+  ;; Keeping positions aligned lets handlers index one list regardless of layout.
+  (def- parse-ints ((args (list str)) (i i64) (n i64) (skip i64) (handles i64) (verb str)
+                    (acc (list i64))) -> (pair sym any)
+    (cond
+      ((fx>= i n) (rt/ok-val (reverse acc)))
+      ((fx= i skip) (parse-ints args (fx+ i 1) n skip handles verb (cons 0 acc)))
+      (t
+       (let ((r (if (fx< i handles)
+                  (handle-arg args i verb)
+                  (rt/arg-i64 args i (cat "arg " (str i))))))
+         (if (eq (car r) 'err)
+           r
+           (parse-ints args (fx+ i 1) n skip handles verb (cons (cdr r) acc)))))))
+
+  ;; Checks the argument count, then parses the integers in one step.
+  (def- parse-verb-ints ((args (list str)) (n i64) (skip i64) (handles i64) (verb str)) -> (pair sym any)
+    (if (not (fx= (length args) n))
+      (rt/err-val "ERR_INVALID_ARG" (cat verb " expects exactly " (str n) " args"))
+      (parse-ints args 0 n skip handles verb (list))))
+
+  ;; True for one ASCII digit.
+  (def- digit-byte ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 57)))
+
+  ;; First position at or after i that is not a digit.
+  (def- digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (digit-byte (byte s i)))
+      (digits-end s (fx+ i 1) n)
+      i))
+
+  ;; True when position i exists and holds byte c.
+  (def- byte-is ((s str) (i i64) (n i64) (c i64)) -> bool
+    (and (fx< i n) (fx= (byte s i) c)))
+
+  ;; True when a decimal exponent starting at e or E runs cleanly to the end.
+  (def- valid-exponent ((s str) (i i64) (n i64)) -> bool
+    (let* ((j (fx+ i 1))
+           (j (if (or (byte-is s j n 43) (byte-is s j n 45)) (fx+ j 1) j))
+           (k (digits-end s j n)))
+      (and (fx> k j) (fx= k n))))
+
+  ;; True for a whole decimal float token. The shared arg-f64 already
+  ;; requires full consumption and a finite result, so this scan only keeps
+  ;; alpha to the decimal spelling the wire protocol documents, and the
+  ;; validator checks finiteness again before the value reaches a kernel.
+  (def- valid-alpha ((s str)) -> bool
+    (let* ((n (len s))
+           (i0 (if (or (byte-is s 0 n 43) (byte-is s 0 n 45)) 1 0))
+           (i1 (digits-end s i0 n))
+           (dot (byte-is s i1 n 46))
+           (i2 (if dot (digits-end s (fx+ i1 1) n) i1))
+           (digits (fx+ (fx- i1 i0) (if dot (fx- i2 (fx+ i1 1)) 0))))
+      (and (fx> digits 0)
+           (or (fx= i2 n)
+               (and (or (byte-is s i2 n 101) (byte-is s i2 n 69))
+                    (valid-exponent s i2 n))))))
+
+  ;; Resolves handles in order, mapping the -1 "absent" marker to 0.
+  ;; Any other unknown handle fails here, before validation touches a pointer.
+  (def- fetch-slots ((st rt/RtState) (handles (list i64)) (acc (list any))) -> (pair sym any) !ffi
+    (cond
+      ((null handles) (rt/ok-val (reverse acc)))
+      ((fx= (car handles) -1) (fetch-slots st (cdr handles) (cons 0 acc)))
+      (t
+       (let ((r (rt/rt-tensor-get st (car handles))))
+         (if (eq (car r) 'err)
+           r
+           (fetch-slots st (cdr handles) (cons (cdr r) acc)))))))
+
+  ;; Host pointer of a slot, or 0 for an absent tensor.
+  (def- slot-ptr ((s any)) -> i64
+    (if (eq s 0) 0 (rt/tensorslot-host-ptr s)))
+
+  ;; Dtype of a slot, or -1 for an absent tensor so dtype checks reject it.
+  (def- slot-dt ((s any)) -> i64
+    (if (eq s 0) -1 (rt/tensorslot-dtype s)))
+
+  ;; Element count of a slot, or 0 for an absent tensor.
+  (def- slot-numel ((s any)) -> i64
+    (if (eq s 0) 0 (rt/tensorslot-numel s)))
+
+  ;; True when a present slot lives on a device this CPU runtime cannot read.
+  (def- slot-cuda ((s any)) -> bool
+    (if (eq s 0) nil (rt/tensorslot-is-cuda s)))
+
+  ;; True when any resolved slot is a CUDA tensor.
+  (def- any-cuda ((slots (list any))) -> bool
+    (cond
+      ((null slots) nil)
+      ((slot-cuda (car slots)) t)
+      (t (any-cuda (cdr slots)))))
+
+  ;; Reads one signed 64-bit lane from two 32-bit halves. Offsets and
+  ;; timestamps are caller bytes, so an i64 past the 61-bit fixnum range has
+  ;; to come back exact and fail a bounds check (or clamp a bucket) rather
+  ;; than trapping the process on the read.
+  (def- read-i64-exact ((ptr i64) (off i64)) -> int !ffi
+    (let ((v (+ (ffi-read-u32 ptr off) (* (ffi-read-u32 ptr (fx+ off 4)) 4294967296))))
+      (if (>= v 9223372036854775808) (- v 18446744073709551616) v)))
+
+  ;; Reads one i32 or i64 index element at full width, the two offset and
+  ;; timestamp dtypes.
+  (def- read-idx-exact ((ptr i64) (dt i64) (i i64)) -> int !ffi
+    (if (fx= dt (rt/DT-I32))
+      (ffi-read-i32 ptr (fx* i 4))
+      (read-i64-exact ptr (fx* i 8))))
+
+  ;; Narrows an offset the validator already bounded between 0 and total.
+  (def- read-idx ((ptr i64) (dt i64) (i i64)) -> i64 !ffi
+    (let ((v (read-idx-exact ptr dt i)))
+      (if (fixnump v) v 0)))
+
+  ;; True for the index dtypes offsets and timestamps may carry.
+  (def- idx-dtype ((dt i64)) -> bool
+    (or (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-I64))))
+
+  ;; Walks CSR offsets from position i, checking monotonicity and sequence limits.
+  ;; Returns 0 when clean, 1 for a bad endpoint, 2 for a decrease, 3 for a long sequence.
+  (def- offsets-from ((ptr i64) (dt i64) (i i64) (b i64) (prev int) (limit i64)) -> i64 !ffi
+    (if (fx> i b)
+      0
+      (let ((cur (read-idx-exact ptr dt i)))
+        (cond
+          ((< cur prev) 2)
+          ((and (fx>= limit 0) (> (- cur prev) limit)) 3)
+          (t (offsets-from ptr dt (fx+ i 1) b cur limit))))))
+
+  ;; Validates whole CSR offsets: they start at zero and end exactly at total, and
+  ;; monotonicity between those endpoints keeps every boundary inside the tokens.
+  (def- offsets-status ((ptr i64) (dt i64) (b i64) (total i64) (limit i64)) -> i64 !ffi
+    (if (or (not (= (read-idx-exact ptr dt 0) 0)) (not (= (read-idx-exact ptr dt b) total)))
+      1
+      (offsets-from ptr dt 1 b 0 limit)))
+
+  ;; Turns an offsets status into the contract error callers see.
+  (def- offsets-error ((status i64)) -> (pair sym any)
+    (cond
+      ((fx= status 1) (rt/err-val "ERR_INVALID_ARG" "HSTU offsets must start at 0 and end at total"))
+      ((fx= status 2) (rt/err-val "ERR_INVALID_ARG" "HSTU offsets are not monotonic"))
+      (t (rt/err-val "ERR_INVALID_ARG" "HSTU sequence length exceeds max_s"))))
+
+  ;; True when alpha is finite, since an infinite scale has no useful gradient.
+  (def- finite-f64 ((x f64)) -> bool
+    (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
+
+  ;; Logistic sigmoid evaluated on the side where exp cannot overflow.
+  (def- sigmoid ((x f64)) -> f64 !ffi
+    (if (f64< x 0.0)
+      (let ((e (c-exp x)))
+        (f64/ e (f64+ 1.0 e)))
+      (f64/ 1.0 (f64+ 1.0 (c-exp (f64- 0.0 x))))))
+
+  ;; SiLU gate x * sigmoid(x), the pointwise HSTU attention weight. A bias
+  ;; of -inf is the standard way to mask a pair, and the textbook product
+  ;; would turn it into NaN (-inf times a zero sigmoid) and poison the whole
+  ;; row, so large negative scores return the zero weight they mean. NaN
+  ;; stays NaN, because no masking story excuses hiding it.
+  (def- silu ((x f64)) -> f64 !ffi
+    (cond
+      ((not (f64= x x)) x)
+      ((not (f64> x -88.0)) 0.0)
+      (t (f64* x (sigmoid x)))))
+
+  ;; Derivative of SiLU, sigma + x*sigma*(1-sigma), from one sigmoid
+  ;; evaluation. The tails follow the same rule as the gate: a masked pair
+  ;; at or below -88 carries no gradient, a score at or past 88 (a +inf
+  ;; bias included, where x*(1-sigma) would be inf times zero) passes the
+  ;; gradient through whole, and NaN stays NaN.
+  (def- silu-grad ((x f64)) -> f64 !ffi
+    (cond
+      ((not (f64= x x)) x)
+      ((not (f64> x -88.0)) 0.0)
+      ((not (f64< x 88.0)) 1.0)
+      (t (let ((s (sigmoid x)))
+           (f64+ s (f64* x (f64* s (f64- 1.0 s))))))))
+
+  ;; Reads one f32 or bf16 element widened to f64.
+  ;; BF16 is exactly the high half of an f32, so the widening loses nothing.
+  (def- read-val ((ptr i64) (dt i64) (i i64)) -> f64 !ffi
+    (if (fx= dt (rt/DT-F32))
+      (ffi-read-f32 ptr (fx* i 4))
+      (let ((bits16 (fx+ (ffi-read-u8 ptr (fx* i 2)) (fx* 256 (ffi-read-u8 ptr (fx+ (fx* i 2) 1))))))
+        (f32-bits->f64 (fx* bits16 65536)))))
+
+  ;; Rounds an f64 to bf16 bits, nearest with ties to even, keeping NaN a NaN.
+  (def- bf16-bits ((x f64)) -> i64
+    (if (not (f64= x x))
+      32704
+      (let* ((b (f64->f32-bits x))
+             (lsb (fxand (fxshr b 16) 1)))
+        (fxand (fxshr (fx+ b (fx+ 32767 lsb)) 16) 65535))))
+
+  ;; Stores one f64 result as f32 or bf16, rounding exactly once.
+  (def- write-val ((ptr i64) (dt i64) (i i64) (x f64)) -> i64 !ffi
+    (if (fx= dt (rt/DT-F32))
+      (progn (ffi-write-f32 ptr (fx* i 4) x) 0)
+      (let ((bits (bf16-bits x)))
+        (ffi-write-u8 ptr (fx* i 2) (fxand bits 255))
+        (ffi-write-u8 ptr (fx+ (fx* i 2) 1) (fxshr bits 8))
+        0)))
+
+  ;; Everything one attention call needs after validation, so the loops below
+  ;; thread a single value instead of a dozen parallel arguments.
+  (struct Attn
+    (dout i64) (q i64) (k i64) (v i64) (off i64) (bias i64)
+    (dt i64) (off-dt i64)
+    (b i64) (total i64) (h i64) (d i64) (max-s i64) (bias-code i64)
+    (alpha f64) (norm-mode i64) (causal i64) (window i64) (target i64)
+    (n-qkv i64) (total-out i64))
+
+  ;; Element count a bias code requires, or -1 when the code itself is invalid.
+  ;; Dense codes need a real batch; a Toeplitz table stays meaningful without one.
+  (def- bias-numel-for ((code i64) (b i64) (h i64) (max-s i64)) -> i64
+    (cond
+      ((fx= code 0) 0)
+      ((fx< max-s 1) -1)
+      ((fx> code 0)
+       (if (and (or (fx= code 1) (fx= code h)) (fx<= max-s (fx/ (max-safe) 2)))
+         (checked-mul code (fx- (fx* 2 max-s) 1))
+         -1))
+      ((and (fx>= code -4) (fx>= b 1))
+       (let* ((bb (if (fx<= code -3) b 1))
+              (hb (if (or (fx= code -2) (fx= code -4)) h 1)))
+         (checked-mul (checked-mul bb hb) (checked-mul max-s max-s))))
+      (t -1)))
+
+  ;; Validates one normalized attention call and packs it into Attn.
+  ;; slots is [dout q k v offsets rab] and xs follows the HSTU_BWD argument order,
+  ;; with a dummy dout slot standing in for the forward.
+  (def- validate-attn ((st rt/RtState) (slots (list any)) (xs (list i64)) (alpha f64) (is-bwd bool)) -> (pair sym any) !ffi
+    (let* ((b (nth-i64 xs 6)) (total (nth-i64 xs 7)) (h (nth-i64 xs 8)) (d (nth-i64 xs 9))
+           (max-s (nth-i64 xs 10)) (code (nth-i64 xs 11)) (norm (nth-i64 xs 13))
+           (causal (nth-i64 xs 14)) (window (nth-i64 xs 15)) (target (nth-i64 xs 16))
+           (dout (nth-any slots 0)) (q (nth-any slots 1)) (k (nth-any slots 2))
+           (v (nth-any slots 3)) (off (nth-any slots 4)) (rab (nth-any slots 5))
+           (dt (slot-dt q))
+           (n-qkv (checked-mul (checked-mul total h) d))
+           (bias-numel (bias-numel-for code b h max-s))
+           (total-out (checked-add (checked-mul 3 n-qkv) bias-numel)))
+      (cond
+        ((or (fx< b 0) (fx>= b (max-safe)) (fx< total 0) (fx<= h 0) (fx<= d 0) (fx< max-s 0)
+             (fx< norm 0) (fx> norm 2) (and (not (fx= causal 0)) (not (fx= causal 1)))
+             (fx< window 0) (fx< target 0) (not (finite-f64 alpha)))
+         (rt/err-val "ERR_INVALID_ARG" "invalid HSTU dimensions, flags, or alpha"))
+        ((and (fx= norm 0) (fx< max-s 1))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU norm_mode=0 requires max_s >= 1"))
+        ((or (rt/rt-is-cuda st) (any-cuda slots))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU CPU op not supported on CUDA backend"))
+        ((or (and (not (fx= dt (rt/DT-F32))) (not (fx= dt (rt/DT-BF16))))
+             (not (fx= (slot-dt k) dt)) (not (fx= (slot-dt v) dt))
+             (and is-bwd (not (fx= (slot-dt dout) dt))))
+         (rt/err-val "ERR_DTYPE" "HSTU Q/K/V/dO must have matching f32 or bf16 dtype"))
+        ((not (idx-dtype (slot-dt off)))
+         (rt/err-val "ERR_DTYPE" "HSTU offsets must be i64 or i32"))
+        ((or (and (eq rab 0) (not (fx= code 0))) (and (not (eq rab 0)) (fx= code 0)))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU bias tensor and bias_code must arrive together"))
+        ((and (not (eq rab 0)) (not (fx= (slot-dt rab) (rt/DT-F32))))
+         (rt/err-val "ERR_DTYPE" "HSTU bias must be f32"))
+        ((or (fx< n-qkv 0) (fx< total-out 0))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU shape overflow"))
+        ((or (not (fx= (slot-numel q) n-qkv)) (not (fx= (slot-numel k) n-qkv))
+             (not (fx= (slot-numel v) n-qkv)) (and is-bwd (not (fx= (slot-numel dout) n-qkv))))
+         (rt/err-val "ERR_SHAPE" "HSTU Q/K/V/dO numel mismatch"))
+        ((not (fx= (slot-numel off) (fx+ b 1)))
+         (rt/err-val "ERR_SHAPE" "HSTU offsets length must be B+1"))
+        ((fx< bias-numel 0)
+         (rt/err-val "ERR_INVALID_ARG" "invalid HSTU bias_code for these dimensions"))
+        ((and (not (eq rab 0)) (not (fx= (slot-numel rab) bias-numel)))
+         (rt/err-val "ERR_SHAPE" "HSTU bias numel mismatch"))
+        (t
+         (let ((status (offsets-status (slot-ptr off) (slot-dt off) b total (if (fx= code 0) -1 max-s))))
+           (if (not (fx= status 0))
+             (offsets-error status)
+             (rt/ok-val (make-attn (slot-ptr dout) (slot-ptr q) (slot-ptr k) (slot-ptr v)
+                                   (slot-ptr off) (slot-ptr rab) dt (slot-dt off)
+                                   b total h d max-s code alpha norm causal window target
+                                   n-qkv total-out))))))))
+
+  ;; Flat index of a bias entry, for Toeplitz tables and dense broadcasts alike.
+  (def- bias-idx ((c Attn) (b i64) (head i64) (i i64) (j i64)) -> i64
+    (let ((code (attn-bias-code c)) (max-s (attn-max-s c)))
+      (if (fx> code 0)
+        (fx+ (fx* (if (fx= code 1) 0 head) (fx- (fx* 2 max-s) 1))
+             (fx+ (fx- i j) (fx- max-s 1)))
+        (let* ((bb (if (fx<= code -3) b 0))
+               (hb (if (or (fx= code -2) (fx= code -4)) (attn-h c) 1))
+               (hh (if (or (fx= code -2) (fx= code -4)) head 0)))
+          (fx+ (fx* (fx+ (fx* (fx+ (fx* bb hb) hh) max-s) i) max-s) j)))))
+
+  ;; Bias added to one score, or zero when the call carries no bias.
+  (def- bias-val ((c Attn) (b i64) (head i64) (i i64) (j i64)) -> f64 !ffi
+    (if (fx= (attn-bias-code c) 0)
+      0.0
+      (ffi-read-f32 (attn-bias c) (fx* (bias-idx c b head i j) 4))))
+
+  ;; Sequence boundary b read straight from the validated offsets.
+  (def- offset-at ((c Attn) (b i64)) -> i64 !ffi
+    (read-idx (attn-off c) (attn-off-dt c) b))
+
+  ;; First element of one [total, H, D] row.
+  (def- row-base ((c Attn) (token i64) (head i64)) -> i64
+    (fx* (fx+ (fx* token (attn-h c)) head) (attn-d c)))
+
+  ;; True when masking lets query i read key j within a sequence of length lb.
+  ;; Causal, sliding window, and target isolation each get a veto.
+  (def- allowed ((c Attn) (lb i64) (i i64) (j i64)) -> bool
+    (and (or (fx= (attn-causal c) 0) (fx<= j i))
+         (or (fx= (attn-window c) 0)
+             (fx< (if (fx> i j) (fx- i j) (fx- j i)) (attn-window c)))
+         (or (fx= (attn-target c) 0)
+             (let ((t0 (fx- lb (if (fx< (attn-target c) lb) (attn-target c) lb))))
+               (if (fx< i t0)
+                 (fx< j t0)
+                 (or (fx< j t0) (fx= j i)))))))
+
+  ;; Weight normalization for one sequence under the chosen norm mode.
+  (def- norm-scale ((c Attn) (lb i64)) -> f64
+    (cond
+      ((fx= (attn-norm-mode c) 0) (f64/ 1.0 (f64 (attn-max-s c))))
+      ((fx= (attn-norm-mode c) 1) (f64/ 1.0 (f64 lb)))
+      (t 1.0)))
+
+  ;; Dot product of two D-wide rows, accumulated in f64 in index order.
+  (def- dot-from ((c Attn) (p1 i64) (base1 i64) (p2 i64) (base2 i64) (x i64) (acc f64)) -> f64 !ffi
+    (if (fx>= x (attn-d c))
+      acc
+      (dot-from c p1 base1 p2 base2 (fx+ x 1)
+                (f64+ acc (f64* (read-val p1 (attn-dt c) (fx+ base1 x))
+                                (read-val p2 (attn-dt c) (fx+ base2 x)))))))
+
+  ;; Pre-gate score for one pair: scaled QK product plus relative bias.
+  (def- score ((c Attn) (b i64) (head i64) (s0 i64) (i i64) (j i64)) -> f64 !ffi
+    (f64+ (f64* (attn-alpha c)
+                (dot-from c (attn-q c) (row-base c (fx+ s0 i) head)
+                          (attn-k c) (row-base c (fx+ s0 j) head) 0 0.0))
+          (bias-val c b head i j)))
+
+  ;; Zeroes the first n f64 scratch entries before a row reuses them.
+  (def- zero-f64 ((buf i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (ffi-write-f64 buf (fx* i 8) 0.0) (zero-f64 buf (fx+ i 1) n))))
+
+  ;; Adds w * V row into the f64 row accumulator.
+  (def- add-weighted-v ((c Attn) (acc i64) (vbase i64) (w f64) (x i64)) -> i64 !ffi
+    (if (fx>= x (attn-d c))
+      0
+      (progn
+        (ffi-write-f64 acc (fx* x 8)
+                       (f64+ (ffi-read-f64 acc (fx* x 8))
+                             (f64* w (read-val (attn-v c) (attn-dt c) (fx+ vbase x)))))
+        (add-weighted-v c acc vbase w (fx+ x 1)))))
+
+  ;; Folds every allowed key from j onward into one query row.
+  (def- fwd-keys ((c Attn) (acc i64) (b i64) (head i64) (s0 i64) (lb i64) (i i64) (j i64)) -> i64 !ffi
+    (cond
+      ((fx>= j lb) 0)
+      ((allowed c lb i j)
+       (progn
+         (add-weighted-v c acc (row-base c (fx+ s0 j) head)
+                         (f64* (silu (score c b head s0 i j)) (norm-scale c lb)) 0)
+         (fwd-keys c acc b head s0 lb i (fx+ j 1))))
+      (t (fwd-keys c acc b head s0 lb i (fx+ j 1)))))
+
+  ;; Stores a finished f64 row in the output dtype.
+  (def- store-row ((c Attn) (out i64) (acc i64) (base i64) (x i64)) -> i64 !ffi
+    (if (fx>= x (attn-d c))
+      0
+      (progn
+        (write-val out (attn-dt c) (fx+ base x) (ffi-read-f64 acc (fx* x 8)))
+        (store-row c out acc base (fx+ x 1)))))
+
+  ;; Forward rows i onward for one sequence and head.
+  (def- fwd-rows ((c Attn) (out i64) (acc i64) (b i64) (head i64) (s0 i64) (lb i64) (i i64)) -> i64 !ffi
+    (if (fx>= i lb)
+      0
+      (progn
+        (zero-f64 acc 0 (attn-d c))
+        (fwd-keys c acc b head s0 lb i 0)
+        (store-row c out acc (row-base c (fx+ s0 i) head) 0)
+        (fwd-rows c out acc b head s0 lb (fx+ i 1)))))
+
+  ;; Forward heads onward for one sequence.
+  (def- fwd-heads ((c Attn) (out i64) (acc i64) (b i64) (s0 i64) (lb i64) (head i64)) -> i64 !ffi
+    (if (fx>= head (attn-h c))
+      0
+      (progn
+        (fwd-rows c out acc b head s0 lb 0)
+        (fwd-heads c out acc b s0 lb (fx+ head 1)))))
+
+  ;; Forward sequences b onward. An empty sequence skips its heads
+  ;; outright, so a huge H beside L=0 can't spin over heads that hold no
+  ;; tokens at all.
+  (def- fwd-seqs ((c Attn) (out i64) (acc i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (attn-b c))
+      0
+      (let* ((s0 (offset-at c b))
+             (lb (fx- (offset-at c (fx+ b 1)) s0)))
+        (if (fx= lb 0) 0 (fwd-heads c out acc b s0 lb 0))
+        (fwd-seqs c out acc (fx+ b 1)))))
+
+  ;; Adds one gradient term into the f64 gradient buffer.
+  (def- grad-add ((g i64) (i i64) (x f64)) -> i64 !ffi
+    (progn (ffi-write-f64 g (fx* i 8) (f64+ (ffi-read-f64 g (fx* i 8)) x)) 0))
+
+  ;; Spreads one pair's derivatives across D: dQ and dK take the score gradient,
+  ;; while dV takes the forward weight that mixed this key into the output.
+  (def- bwd-dims ((c Attn) (g i64) (ibase i64) (jbase i64) (ds f64) (w f64) (x i64)) -> i64 !ffi
+    (if (fx>= x (attn-d c))
+      0
+      (let ((n (attn-n-qkv c)) (dt (attn-dt c)))
+        (grad-add g (fx+ ibase x) (f64* ds (read-val (attn-k c) dt (fx+ jbase x))))
+        (grad-add g (fx+ (fx+ n jbase) x) (f64* ds (read-val (attn-q c) dt (fx+ ibase x))))
+        (grad-add g (fx+ (fx+ (checked-mul 2 n) jbase) x) (f64* w (read-val (attn-dout c) dt (fx+ ibase x))))
+        (bwd-dims c g ibase jbase ds w (fx+ x 1)))))
+
+  ;; Analytical backward for one allowed pair, recomputing its score rather than
+  ;; trusting anything the forward might have cached.
+  (def- bwd-pair ((c Attn) (g i64) (b i64) (head i64) (s0 i64) (lb i64) (i i64) (j i64)) -> i64 !ffi
+    (if (not (allowed c lb i j))
+      0
+      (let* ((ibase (row-base c (fx+ s0 i) head))
+             (jbase (row-base c (fx+ s0 j) head))
+             (s (score c b head s0 i j))
+             (norm (norm-scale c lb))
+             (w (f64* (silu s) norm))
+             (dw (dot-from c (attn-dout c) ibase (attn-v c) jbase 0 0.0))
+             (ds-raw (f64* (f64* dw norm) (silu-grad s))))
+        (bwd-dims c g ibase jbase (f64* ds-raw (attn-alpha c)) w 0)
+        (if (fx= (attn-bias-code c) 0)
+          0
+          (grad-add g (fx+ (checked-mul 3 (attn-n-qkv c)) (bias-idx c b head i j)) ds-raw)))))
+
+  ;; Backward keys j onward for one query, in the same order the forward read them.
+  (def- bwd-keys ((c Attn) (g i64) (b i64) (head i64) (s0 i64) (lb i64) (i i64) (j i64)) -> i64 !ffi
+    (if (fx>= j lb)
+      0
+      (progn
+        (bwd-pair c g b head s0 lb i j)
+        (bwd-keys c g b head s0 lb i (fx+ j 1)))))
+
+  ;; Backward rows i onward. This fixed b, head, i, j order is what makes the
+  ;; bias reduction reproducible: broadcast entries always sum the same way.
+  (def- bwd-rows ((c Attn) (g i64) (b i64) (head i64) (s0 i64) (lb i64) (i i64)) -> i64 !ffi
+    (if (fx>= i lb)
+      0
+      (progn
+        (bwd-keys c g b head s0 lb i 0)
+        (bwd-rows c g b head s0 lb (fx+ i 1)))))
+
+  ;; Backward heads onward for one sequence.
+  (def- bwd-heads ((c Attn) (g i64) (b i64) (s0 i64) (lb i64) (head i64)) -> i64 !ffi
+    (if (fx>= head (attn-h c))
+      0
+      (progn
+        (bwd-rows c g b head s0 lb 0)
+        (bwd-heads c g b s0 lb (fx+ head 1)))))
+
+  ;; Backward sequences b onward. An empty sequence skips its heads
+  ;; outright and leaves its gradients at zero, for the same huge-H reason
+  ;; the forward skips it.
+  (def- bwd-seqs ((c Attn) (g i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (attn-b c))
+      0
+      (let* ((s0 (offset-at c b))
+             (lb (fx- (offset-at c (fx+ b 1)) s0)))
+        (if (fx= lb 0) 0 (bwd-heads c g b s0 lb 0))
+        (bwd-seqs c g (fx+ b 1)))))
+
+  ;; Converts the f64 gradient buffer to the packed f32 output, rounding once.
+  (def- grad-store ((g i64) (out i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (ffi-write-f32 out (fx* i 4) (ffi-read-f64 g (fx* i 8)))
+        (grad-store g out (fx+ i 1) n))))
+
+  ;; Allocates scratch and output for a validated call, runs it, and frees scratch
+  ;; on every path so a failed allocation cannot leak a tensor or a buffer. A
+  ;; forward with no tokens needs no row accumulator, so a huge D beside an
+  ;; empty Q can't turn an empty result into a giant scratch request.
+  (def- run-attn ((st rt/RtState) (c Attn) (is-bwd bool)) -> (pair sym any) !ffi
+    (let* ((elems (cond
+                    (is-bwd (attn-total-out c))
+                    ((fx= (attn-total c) 0) 0)
+                    (t (attn-d c))))
+           (bytes (checked-mul (if (fx= elems 0) 1 elems) 8)))
+      (if (fx< bytes 0)
+        (rt/err-val "ERR_INVALID_ARG" "HSTU scratch size overflow")
+        (let ((scr-r (rt/rt-host-alloc! st bytes)))
+          (if (eq (car scr-r) 'err)
+            scr-r
+            (let* ((scr (cdr scr-r))
+                   (out-r (if is-bwd
+                            (rt/rt-tensor-alloc! st (rt/DT-F32) (list (attn-total-out c)) nil)
+                            (rt/rt-tensor-alloc! st (attn-dt c)
+                                                 (list (attn-total c) (attn-h c) (attn-d c)) nil))))
+              (if (eq (car out-r) 'err)
+                (progn (rt/rt-host-free! st scr) out-r)
+                (let ((slot (cdr out-r)))
+                  (if is-bwd
+                    (progn
+                      (bwd-seqs c scr 0)
+                      (grad-store scr (rt/tensorslot-host-ptr slot) 0 (attn-total-out c)))
+                    (fwd-seqs c (rt/tensorslot-host-ptr slot) scr 0))
+                  (rt/rt-host-free! st scr)
+                  (rt/ok-val (rt/tensorslot-handle slot))))))))))
+
+  ;; Shared HSTU_FWD and HSTU_BWD entry: parse, normalize to the backward layout,
+  ;; resolve handles, validate once, then run.
+  (def- attn-handler ((st rt/RtState) (args (list str)) (is-bwd bool)) -> (pair sym any) !ffi
+    (if (rt/rt-poisoned? st)
+      (poison-err (if is-bwd "HSTU_BWD" "HSTU_FWD"))
+      (attn-handler-live st args is-bwd)))
+
+  ;; The attention entry for a live session.
+  (def- attn-handler-live ((st rt/RtState) (args (list str)) (is-bwd bool)) -> (pair sym any) !ffi
+    (let* ((n (if is-bwd 17 16))
+           (alpha-i (if is-bwd 12 11))
+           (ints-r (parse-verb-ints args n alpha-i (if is-bwd 6 5) (if is-bwd "HSTU_BWD" "HSTU_FWD"))))
+      (if (eq (car ints-r) 'err)
+        ints-r
+        (let ((alpha-r (let ((tok (rt/arg-str args alpha-i "alpha")))
+                         (if (and (eq (car tok) 'ok) (valid-alpha (cdr tok)))
+                           (rt/arg-f64 args alpha-i "alpha")
+                           (rt/err-val "ERR_INVALID_ARG" "alpha must be a decimal float")))))
+          (if (eq (car alpha-r) 'err)
+            alpha-r
+            (let* ((xs (if is-bwd (cdr ints-r) (cons -1 (cdr ints-r))))
+                   (handles (list (nth-i64 xs 0) (nth-i64 xs 1) (nth-i64 xs 2)
+                                  (nth-i64 xs 3) (nth-i64 xs 4) (nth-i64 xs 5)))
+                   (slots-r (fetch-slots st handles (list))))
+              (if (eq (car slots-r) 'err)
+                slots-r
+                (let ((cfg-r (validate-attn st (cdr slots-r) xs (cdr alpha-r) is-bwd)))
+                  (if (eq (car cfg-r) 'err)
+                    cfg-r
+                    (run-attn st (cdr cfg-r) is-bwd))))))))))
+
+  ;; HSTU_FWD handler under Frozen Contract v1.
+  (def hstu-fwd-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (attn-handler st args nil))
+
+  ;; HSTU_BWD handler under Frozen Contract v1.
+  (def hstu-bwd-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (attn-handler st args t))
+
+  ;; One jagged-to-padded or padded-to-jagged copy after validation.
+  ;; Direction only swaps which side the CSR offsets index, so one loop serves both.
+  (struct Jag
+    (src i64) (off i64) (off-dt i64)
+    (b i64) (total i64) (max-s i64) (cols i64) (esz i64) (to-padded bool))
+
+  ;; Copies rows from position pos onward, stopping at the shorter of the sequence
+  ;; and max_s. Truncation in both directions falls out of that single bound.
+  (def- jag-rows ((c Jag) (dst i64) (b i64) (s0 i64) (pos i64) (lim i64)) -> i64 !ffi
+    (if (fx>= pos lim)
+      0
+      (let* ((row (checked-mul (jag-cols c) (jag-esz c)))
+             (jagged (fx* (fx+ s0 pos) row))
+             (padded (fx* (fx+ (fx* b (jag-max-s c)) pos) row)))
+        (if (jag-to-padded c)
+          (rt/rt-memcpy (fx+ dst padded) (fx+ (jag-src c) jagged) row)
+          (rt/rt-memcpy (fx+ dst jagged) (fx+ (jag-src c) padded) row))
+        (jag-rows c dst b s0 (fx+ pos 1) lim))))
+
+  ;; Converts sequences b onward; fresh calloc memory supplies every zero pad.
+  (def- jag-seqs ((c Jag) (dst i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (jag-b c))
+      0
+      (let* ((s0 (read-idx (jag-off c) (jag-off-dt c) b))
+             (lb (fx- (read-idx (jag-off c) (jag-off-dt c) (fx+ b 1)) s0)))
+        (jag-rows c dst b s0 0 (if (fx< lb (jag-max-s c)) lb (jag-max-s c)))
+        (jag-seqs c dst (fx+ b 1)))))
+
+  ;; Validates and runs one layout conversion in the source dtype.
+  (def- jag-run ((st rt/RtState) (slots (list any)) (xs (list i64)) (to-padded bool)) -> (pair sym any) !ffi
+    (let* ((x (nth-any slots 0)) (off (nth-any slots 1))
+           (b (nth-i64 xs 2)) (total (nth-i64 xs 3)) (max-s (nth-i64 xs 4)) (cols (nth-i64 xs 5))
+           (esz (rt/dtype-size (slot-dt x)))
+           (jagged-n (checked-mul total cols))
+           (padded-n (checked-mul (checked-mul b max-s) cols)))
+      (cond
+        ((or (fx< b 0) (fx>= b (max-safe)) (fx< total 0) (fx< max-s 0) (fx< cols 0))
+         (rt/err-val "ERR_INVALID_ARG" "invalid HSTU layout dimensions"))
+        ((or (rt/rt-is-cuda st) (any-cuda slots))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU CPU op not supported on CUDA backend"))
+        ((fx< esz 0)
+         (rt/err-val "ERR_DTYPE" "HSTU layout input has no valid dtype"))
+        ((not (idx-dtype (slot-dt off)))
+         (rt/err-val "ERR_DTYPE" "HSTU offsets must be i64 or i32"))
+        ((or (fx< jagged-n 0) (fx< padded-n 0) (fx< (checked-mul cols esz) 0))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU shape overflow"))
+        ((not (fx= (slot-numel off) (fx+ b 1)))
+         (rt/err-val "ERR_SHAPE" "HSTU offsets length must be B+1"))
+        ((not (fx= (slot-numel x) (if to-padded jagged-n padded-n)))
+         (rt/err-val "ERR_SHAPE" "HSTU layout input numel mismatch"))
+        (t
+         (let ((status (offsets-status (slot-ptr off) (slot-dt off) b total -1)))
+           (if (not (fx= status 0))
+             (offsets-error status)
+             (let ((out-r (rt/rt-tensor-alloc! st (slot-dt x)
+                                               (if to-padded (list b max-s cols) (list total cols)) nil)))
+               (if (eq (car out-r) 'err)
+                 out-r
+                 (let ((slot (cdr out-r)))
+                   ;; Zero columns hold no bytes, so the copy loop never
+                   ;; runs: huge row counts can't spin over empty rows.
+                   (if (fx= cols 0)
+                     0
+                     (jag-seqs (make-jag (slot-ptr x) (slot-ptr off) (slot-dt off)
+                                         b total max-s cols esz to-padded)
+                               (rt/tensorslot-host-ptr slot) 0))
+                   (rt/ok-val (rt/tensorslot-handle slot)))))))))))
+
+  ;; Shared layout-conversion entry: parse six arguments and resolve two tensors.
+  (def- jag-handler ((st rt/RtState) (args (list str)) (to-padded bool)) -> (pair sym any) !ffi
+    (if (rt/rt-poisoned? st)
+      (poison-err (if to-padded "HSTU_JAGGED_TO_PADDED" "HSTU_PADDED_TO_JAGGED"))
+      (jag-handler-live st args to-padded)))
+
+  ;; The layout entry for a live session.
+  (def- jag-handler-live ((st rt/RtState) (args (list str)) (to-padded bool)) -> (pair sym any) !ffi
+    (let ((ints-r (parse-verb-ints args 6 -1 2 (if to-padded "HSTU_JAGGED_TO_PADDED" "HSTU_PADDED_TO_JAGGED"))))
+      (if (eq (car ints-r) 'err)
+        ints-r
+        (let* ((xs (cdr ints-r))
+               (slots-r (fetch-slots st (list (nth-i64 xs 0) (nth-i64 xs 1)) (list))))
+          (if (eq (car slots-r) 'err)
+            slots-r
+            (jag-run st (cdr slots-r) xs to-padded))))))
+
+  ;; HSTU_JAGGED_TO_PADDED handler under Frozen Contract v1.
+  (def hstu-jagged-to-padded-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (jag-handler st args t))
+
+  ;; HSTU_PADDED_TO_JAGGED handler under Frozen Contract v1.
+  (def hstu-padded-to-jagged-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (jag-handler st args nil))
+
+  ;; One dense relative-bias build after validation. Absent tables keep a zero
+  ;; pointer and a zero head count, which the term helpers read as "no term".
+  (struct Rel
+    (off i64) (off-dt i64) (pos i64) (ts i64) (ts-dt i64) (tsw i64)
+    (b i64) (h i64) (max-s i64) (pos-h i64) (ts-h i64) (buckets i64) (width i64))
+
+  ;; Relative-position term for one pair, from the Toeplitz table when present.
+  (def- rel-pos-term ((c Rel) (head i64) (i i64) (j i64)) -> f64 !ffi
+    (if (fx= (rel-pos-h c) 0)
+      0.0
+      (ffi-read-f32 (rel-pos c)
+                    (fx* (fx+ (fx* (if (fx= (rel-pos-h c) 1) 0 head) (fx- (fx* 2 (rel-max-s c)) 1))
+                              (fx+ (fx- i j) (fx- (rel-max-s c) 1)))
+                         4))))
+
+  ;; Bucket for a time delta: floored division centers "same time" in the table,
+  ;; and clamping means very old or very new keys share the edge buckets. The
+  ;; delta stays exact through the division, because two i64 timestamps can
+  ;; sit almost 2^64 apart and fixnum subtraction would wrap that straight
+  ;; into the wrong edge of the table.
+  (def- ts-bucket ((c Rel) (delta int)) -> i64
+    (let ((raw (+ (fx/ (rel-buckets c) 2) (/ delta (rel-width c)))))
+      (cond
+        ((< raw 0) 0)
+        ((>= raw (rel-buckets c)) (fx- (rel-buckets c) 1))
+        (t (if (fixnump raw) raw 0)))))
+
+  ;; Timestamp term for one pair of tokens, when timestamps and a table arrived.
+  (def- rel-ts-term ((c Rel) (head i64) (s0 i64) (i i64) (j i64)) -> f64 !ffi
+    (if (fx= (rel-ts-h c) 0)
+      0.0
+      (let ((delta (- (read-idx-exact (rel-ts c) (rel-ts-dt c) (fx+ s0 i))
+                      (read-idx-exact (rel-ts c) (rel-ts-dt c) (fx+ s0 j)))))
+        (ffi-read-f32 (rel-tsw c)
+                      (fx* (fx+ (fx* (if (fx= (rel-ts-h c) 1) 0 head) (rel-buckets c))
+                                (ts-bucket c delta))
+                           4)))))
+
+  ;; Fills keys j onward of one bias row. Pairs outside the live sequence keep the
+  ;; zero the allocator gave them, so padding can never leak a learned bias.
+  (def- rel-keys ((c Rel) (out i64) (b i64) (head i64) (s0 i64) (lim i64) (i i64) (j i64)) -> i64 !ffi
+    (if (fx>= j lim)
+      0
+      (let ((idx (fx+ (fx* (fx+ (fx* (fx+ (fx* b (rel-h c)) head) (rel-max-s c)) i) (rel-max-s c)) j)))
+        (ffi-write-f32 out (fx* idx 4)
+                       (f64+ (rel-pos-term c head i j) (rel-ts-term c head s0 i j)))
+        (rel-keys c out b head s0 lim i (fx+ j 1)))))
+
+  ;; Fills bias rows i onward for one sequence and head.
+  (def- rel-rows ((c Rel) (out i64) (b i64) (head i64) (s0 i64) (lim i64) (i i64)) -> i64 !ffi
+    (if (fx>= i lim)
+      0
+      (progn
+        (rel-keys c out b head s0 lim i 0)
+        (rel-rows c out b head s0 lim (fx+ i 1)))))
+
+  ;; Fills heads onward for one sequence, capped at max_s live positions.
+  (def- rel-heads ((c Rel) (out i64) (b i64) (s0 i64) (lb i64) (head i64)) -> i64 !ffi
+    (if (fx>= head (rel-h c))
+      0
+      (progn
+        (rel-rows c out b head s0 (if (fx< lb (rel-max-s c)) lb (rel-max-s c)) 0)
+        (rel-heads c out b s0 lb (fx+ head 1)))))
+
+  ;; Fills sequences b onward of the dense bias, skipping the heads of an
+  ;; empty sequence whose whole block stays at the allocator's zero.
+  (def- rel-seqs ((c Rel) (out i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (rel-b c))
+      0
+      (let* ((s0 (read-idx (rel-off c) (rel-off-dt c) b))
+             (lb (fx- (read-idx (rel-off c) (rel-off-dt c) (fx+ b 1)) s0)))
+        (if (fx= lb 0) 0 (rel-heads c out b s0 lb 0))
+        (rel-seqs c out (fx+ b 1)))))
+
+  ;; True when an optional table head count agrees with the table's presence.
+  (def- table-heads-ok ((present bool) (heads i64) (h i64)) -> bool
+    (if present
+      (or (fx= heads 1) (fx= heads h))
+      (fx= heads 0)))
+
+  ;; Validates and runs HSTU_REL_BIAS, requiring at least one bias source.
+  (def- rel-run ((st rt/RtState) (slots (list any)) (xs (list i64))) -> (pair sym any) !ffi
+    (let* ((off (nth-any slots 0)) (pos (nth-any slots 1))
+           (ts (nth-any slots 2)) (tsw (nth-any slots 3))
+           (b (nth-i64 xs 4)) (total (nth-i64 xs 5)) (h (nth-i64 xs 6)) (max-s (nth-i64 xs 7))
+           (pos-h (nth-i64 xs 8)) (ts-h (nth-i64 xs 9)) (buckets (nth-i64 xs 10)) (width (nth-i64 xs 11))
+           (has-ts (not (eq ts 0)))
+           (out-n (checked-mul (checked-mul b h) (checked-mul max-s max-s))))
+      (cond
+        ((or (fx< b 0) (fx>= b (max-safe)) (fx< total 0) (fx<= h 0) (fx< max-s 1)
+             (fx> max-s (fx/ (max-safe) 2)))
+         (rt/err-val "ERR_INVALID_ARG" "invalid HSTU_REL_BIAS dimensions"))
+        ((or (rt/rt-is-cuda st) (any-cuda slots))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU CPU op not supported on CUDA backend"))
+        ((and (eq pos 0) (not has-ts))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU_REL_BIAS needs a position or timestamp table"))
+        ((or (not (table-heads-ok (not (eq pos 0)) pos-h h))
+             (not (table-heads-ok has-ts ts-h h))
+             (not (eq has-ts (not (eq tsw 0)))))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU_REL_BIAS tables and head counts disagree"))
+        ((and has-ts (or (fx< buckets 1) (fx< width 1)))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU_REL_BIAS buckets and bucket_width must be positive"))
+        ((and (not has-ts) (or (not (fx= buckets 0)) (not (fx= width 0))))
+         (rt/err-val "ERR_INVALID_ARG" "HSTU_REL_BIAS bucket settings need timestamps"))
+        ((not (idx-dtype (slot-dt off)))
+         (rt/err-val "ERR_DTYPE" "HSTU offsets must be i64 or i32"))
+        ((or (and (not (eq pos 0)) (not (fx= (slot-dt pos) (rt/DT-F32))))
+             (and has-ts (not (fx= (slot-dt tsw) (rt/DT-F32))))
+             (and has-ts (not (idx-dtype (slot-dt ts)))))
+         (rt/err-val "ERR_DTYPE" "HSTU_REL_BIAS tables are f32 and timestamps are i32 or i64"))
+        ((fx< out-n 0)
+         (rt/err-val "ERR_INVALID_ARG" "HSTU shape overflow"))
+        ((not (fx= (slot-numel off) (fx+ b 1)))
+         (rt/err-val "ERR_SHAPE" "HSTU offsets length must be B+1"))
+        ((and (not (eq pos 0))
+              (not (fx= (slot-numel pos) (checked-mul pos-h (fx- (fx* 2 max-s) 1)))))
+         (rt/err-val "ERR_SHAPE" "HSTU_REL_BIAS pos_w numel mismatch"))
+        ((or (and has-ts (not (fx= (slot-numel ts) total)))
+             (and has-ts (not (fx= (slot-numel tsw) (checked-mul ts-h buckets)))))
+         (rt/err-val "ERR_SHAPE" "HSTU_REL_BIAS timestamp numel mismatch"))
+        (t
+         (let ((status (offsets-status (slot-ptr off) (slot-dt off) b total -1)))
+           (if (not (fx= status 0))
+             (offsets-error status)
+             (let ((out-r (rt/rt-tensor-alloc! st (rt/DT-F32) (list b h max-s max-s) nil)))
+               (if (eq (car out-r) 'err)
+                 out-r
+                 (let ((slot (cdr out-r)))
+                   (rel-seqs (make-rel (slot-ptr off) (slot-dt off) (slot-ptr pos)
+                                       (slot-ptr ts) (slot-dt ts) (slot-ptr tsw)
+                                       b h max-s pos-h ts-h buckets width)
+                             (rt/tensorslot-host-ptr slot) 0)
+                   (rt/ok-val (rt/tensorslot-handle slot)))))))))))
+
+  ;; HSTU_REL_BIAS handler under Frozen Contract v1.
+  (def hstu-rel-bias-handler ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (rt/rt-poisoned? st)
+      (poison-err "HSTU_REL_BIAS")
+      (rel-bias-live st args)))
+
+  ;; The relative-bias entry for a live session.
+  (def- rel-bias-live ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((ints-r (parse-verb-ints args 12 -1 4 "HSTU_REL_BIAS")))
+      (if (eq (car ints-r) 'err)
+        ints-r
+        (let* ((xs (cdr ints-r))
+               (slots-r (fetch-slots st (list (nth-i64 xs 0) (nth-i64 xs 1)
+                                              (nth-i64 xs 2) (nth-i64 xs 3)) (list))))
+          (if (eq (car slots-r) 'err)
+            slots-r
+            (rel-run st (cdr slots-r) xs))))))
+
+  ;; Registers every HSTU verb. The registry is functional, so callers keep the
+  ;; returned value and dispatch handlers as (st args) -> (pair sym any) !ffi.
+  (def register-hstu-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (rt/verb-register!
+      (rt/verb-register!
+        (rt/verb-register!
+          (rt/verb-register!
+            (rt/verb-register! reg "HSTU_FWD" hstu-fwd-handler)
+            "HSTU_BWD" hstu-bwd-handler)
+          "HSTU_JAGGED_TO_PADDED" hstu-jagged-to-padded-handler)
+        "HSTU_PADDED_TO_JAGGED" hstu-padded-to-jagged-handler)
+      "HSTU_REL_BIAS" hstu-rel-bias-handler)))

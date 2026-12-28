@@ -1,0 +1,1102 @@
+;;; ext/ml/rt_aln/cpu/interact.aln -- Pure-Alien CPU recommendation feature interactions
+;;;
+;;; This module implements the CPU interaction verbs from scratch in idiomatic Alien.
+;;; It doesn't wrap any C header, generated leaf, or string emitter. Tensor storage
+;;; and verb dispatch come only from Frozen Contract v1 in cpu.rt_iface, while every
+;;; kernel below is an ordinary tail-recursive Alien loop over host tensor elements.
+;;;
+;;; Wire protocol (each handler takes RtState plus string args and returns
+;;; (ok . output-handle) or (err . RtErr); handles name live tensors):
+;;;   INTERACT_DOT_FWD dense sparse B T D [tri diag concat]
+;;;   INTERACT_DOT_BWD dout dense sparse B T D [tri diag concat]
+;;;   INTERACT_CROSS_FWD x0 xl w bias B D
+;;;   INTERACT_CROSS_BWD dout x0 xl w bias B D
+;;;   INTERACT_CROSS_V1_FWD x0 xl w bias B D
+;;;   INTERACT_CROSS_V1_BWD dout x0 xl w bias B D
+;;;   INTERACT_POOL_FWD x B F D mode
+;;;   INTERACT_POOL_BWD dout x B F D mode
+;;;   INTERACT_CONCAT_FWD a b B Da Db
+;;;   INTERACT_CONCAT_BWD dout B Da Db
+;;;   INTERACT_GATHER_FWD table idx R B F D
+;;;   INTERACT_GATHER_BWD dout idx R B F D
+;;;   INTERACT_GATHER_DOT_FWD dense table idx R B T D [tri diag concat]
+;;;   INTERACT_GATHER_DOT_BWD dout dense table idx R B T D [tri diag concat]
+;;;
+;;; The legacy dot form has exactly the old CPU meaning: dense is [B,D], sparse
+;;; is [B,T,D], and the result is [B,D+T*(T+1)/2]. The dense row comes first,
+;;; then strict upper-triangle dot products of [dense, sparse rows] in row-major
+;;; pair order. Dot backward returns one packed 1D tensor holding d_dense and
+;;; then d_sparse. Optional flags extend that form without changing it: tri is
+;;; 0 for upper or 1 for lower, diag includes self dots, and concat controls the
+;;; dense prefix. Defaults are upper, no diagonal, and concat.
+;;;
+;;; INTERACT_CROSS is a full DCNv2 cross layer, x0 * (W xl + bias) + xl, with W
+;;; in [out,in] row-major order. INTERACT_CROSS_V1 is the original DCN cross,
+;;; x0 * (w . xl) + bias + xl. A bias handle of 0 means no bias. Cross backward
+;;; packs dx0, dxl, dW (or dw), and dbias. Pool modes are 0 sum, 1 mean, and
+;;; 2 max, with the first maximum receiving a max gradient. Gather indices may
+;;; be i32, u32, or i64 and always get checked before an output allocation.
+;;;
+;;; Dims on the wire are authoritative, as they were in the old runtime. Inputs
+;;; may carry a spare tail, but a tensor that's too small is an ERR_RANGE error.
+;;; Float inputs must agree on f32 or f64. F32 arithmetic rounds every product
+;;; and sum to binary32 in ascending index order, without FMA contraction, so it
+;;; preserves the old scalar result. F64 uses the same deterministic orders.
+;;;
+;;; Handles may carry an "h:" prefix. Every verb allocates a fresh output
+;;; tensor and takes no caller-supplied write target, so a borrowed tensor
+;;; can never be written here and no read/write byte range can overlap.
+;;; Borrowed or mutually aliased inputs stay legal because handlers only
+;;; read them.
+
+(module cpu.interact
+  (import cpu.rt_iface :as rt)
+  (export register-interact-verbs! interact-verb-names)
+
+  ;; Element counts stop here so byte offsets can't overflow the fixnum range.
+  ;; Every size product goes through the division-first checks below (or the
+  ;; scratch byte bound), and the fixnum products left in the kernels index
+  ;; inside a checked plan whose inputs were at least that large and whose
+  ;; output allocation already succeeded.
+  (def- max-elems () -> i64 144115188075855871)
+
+  ;; Returns a + b, or -1 when the sum would leave the safe element range.
+  (def- chk-add ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> a (fx- (max-elems) b))) -1 (fx+ a b)))
+
+  ;; Returns a * b, or -1 when the product would leave the safe element range.
+  (def- chk-mul ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) -1)
+      ((or (fx= a 0) (fx= b 0)) 0)
+      ((fx> a (fx/ (max-elems) b)) -1)
+      (t (fx* a b))))
+
+  ;; Returns a * b * c with the same overflow check at each step.
+  (def- chk-mul3 ((a i64) (b i64) (c i64)) -> i64
+    (chk-mul (chk-mul a b) c))
+
+  ;; True when one wire dimension is nonnegative and inside the safe range.
+  (def- dim-ok? ((x i64)) -> bool
+    (and (fx>= x 0) (fx<= x (max-elems))))
+
+  ;; True when every dimension in xs is safe, which lets callers check them at once.
+  (def- dims-ok? ((xs (list i64))) -> bool
+    (if (null xs) t (and (dim-ok? (car xs)) (dims-ok? (cdr xs)))))
+
+  ;; True when every checked size in xs succeeded instead of returning -1.
+  (def- sizes-ok? ((xs (list i64))) -> bool
+    (if (null xs) t (and (fx>= (car xs) 0) (sizes-ok? (cdr xs)))))
+
+  ;; True when a contract result carries an error rather than a value.
+  (def- err? ((r (pair sym any))) -> bool
+    (eq (car r) 'err))
+
+  ;; The exact poisoned-session error. The shared dispatcher already gives
+  ;; it for every verb except an exact SHUTDOWN, and call-args repeats the
+  ;; check first so no handler can read a poisoned session.
+  (def- poison-err ((verb str)) -> (pair sym any)
+    (rt/err-val "ERR_SESSION_POISONED" (cat "session poisoned: " verb)))
+
+  ;; Builds the CUDA rejection, since this module owns CPU tensors only.
+  (def- cuda-err ((verb str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" (cat "CPU " verb " not supported on CUDA backend")))
+
+  ;; Builds the stale-handle rejection for a missing required tensor.
+  (def- stale-err ((verb str)) -> (pair sym any)
+    (rt/err-val "ERR_STALE_HANDLE" (cat "stale " verb " handle")))
+
+  ;; Builds the dtype rejection for mixed or non-float arithmetic inputs.
+  (def- dtype-err ((verb str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" (cat verb " requires matching f32 or f64 inputs")))
+
+  ;; Builds the dimension rejection for invalid flags or overflowing sizes.
+  (def- dims-err ((verb str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" (cat verb " invalid or overflowing dims")))
+
+  ;; Builds the range rejection for a tensor or index that's too small.
+  (def- range-err ((verb str)) -> (pair sym any)
+    (rt/err-val "ERR_RANGE" (cat verb " input tensor too small")))
+
+  ;; Builds the arity rejection before any handle or dimension parsing starts.
+  (def- arity-err ((verb str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" (cat verb " invalid argument count")))
+
+  ;; Largest handle the tensor table can hold, one below 2^60.
+  (def- max-handle () -> i64 1152921504606846975)
+
+  ;; Scans handle digits, saturating past the handle range instead of
+  ;; growing an exact integer: a valid token at or past 2^60 reports 'big
+  ;; however many digits it carries, while any other byte reports 'bad.
+  (def- handle-digits ((s str) (i i64) (n i64) (acc i64) (big bool)) -> (pair sym any)
+    (if (fx>= i n)
+      (if big (cons 'big 0) (cons 'ok acc))
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          (cons 'bad 0)
+          (let ((d (fx- c 48)))
+            (if (or big (fx> acc (fx/ (fx- (max-handle) d) 10)))
+              (handle-digits s (fx+ i 1) n acc t)
+              (handle-digits s (fx+ i 1) n (fx+ (fx* acc 10) d) nil)))))))
+
+  ;; Parses a plain or "h:" handle token with an optional minus sign. A
+  ;; leading plus stays invalid, exactly as the shared integer parser has it.
+  (def- parse-handle ((tok str)) -> (pair sym any)
+    (let* ((body (if (and (fx>= (len tok) 2) (fx= (byte tok 0) 104) (fx= (byte tok 1) 58))
+                   (sub tok 2 (len tok))
+                   tok))
+           (n (len body)))
+      (cond
+        ((fx= n 0) (cons 'bad 0))
+        ((fx= (byte body 0) 45)
+         (if (fx= n 1)
+           (cons 'bad 0)
+           (let ((r (handle-digits body 1 n 0 nil)))
+             (if (eq (car r) 'ok) (cons 'ok (fx- 0 (cdr r))) r))))
+        (t (handle-digits body 0 n 0 nil)))))
+
+  ;; Reads one handle argument. A handle at or past 2^60 names no live
+  ;; tensor, so it earns the stale-handle error rather than a parse error.
+  (def- handle-arg ((args (list str)) (i i64) (verb str)) -> (pair sym any)
+    (let ((tok (rt/arg-str args i (cat "handle" (str i)))))
+      (if (err? tok)
+        tok
+        (let ((r (parse-handle (cdr tok))))
+          (cond
+            ((eq (car r) 'ok) (rt/ok-val (cdr r)))
+            ((eq (car r) 'big) (stale-err verb))
+            (t (rt/err-val "ERR_INVALID_ARG" (cat "invalid i64 for handle" (str i)))))))))
+
+  ;; Resolves required tensor handles in args[i..k), preserving parse errors.
+  (def- slots-loop ((st rt/RtState) (args (list str)) (verb str) (i i64) (k i64)
+                    (acc (list any))) -> (pair sym any) !ffi
+    (if (fx>= i k)
+      (rt/ok-val (reverse acc))
+      (let ((h (handle-arg args i verb)))
+        (if (err? h)
+          h
+          (let ((s (rt/rt-tensor-get st (cdr h))))
+            (if (err? s)
+              (stale-err verb)
+              (slots-loop st args verb (fx+ i 1) k (cons (cdr s) acc))))))))
+
+  ;; Parses integer arguments in args[i..n), so a handler gets one checked list.
+  (def- ints-loop ((args (list str)) (i i64) (n i64) (acc (list i64))) -> (pair sym any)
+    (if (fx>= i n)
+      (rt/ok-val (reverse acc))
+      (let ((v (rt/arg-i64 args i (cat "arg" (str i)))))
+        (if (err? v) v (ints-loop args (fx+ i 1) n (cons (cdr v) acc))))))
+
+  ;; Parses k leading tensors plus the remaining integers as (slots . ints).
+  (def- read-args ((st rt/RtState) (args (list str)) (verb str) (k i64)) -> (pair sym any) !ffi
+    (let ((ss (slots-loop st args verb 0 k (list))))
+      (if (err? ss)
+        ss
+        (let ((xs (ints-loop args k (length args) (list))))
+          (if (err? xs) xs (rt/ok-val (cons (cdr ss) (cdr xs))))))))
+
+  ;; Cross verbs keep their optional bias handle between the tensors and
+  ;; the dims, so this reader parses that one token as a handle (prefix and
+  ;; stale range included) and leaves the dims strict integers.
+  (def- read-cross-args ((st rt/RtState) (args (list str)) (verb str) (k i64)) -> (pair sym any) !ffi
+    (let ((ss (slots-loop st args verb 0 k (list))))
+      (if (err? ss)
+        ss
+        (let ((h (handle-arg args k verb)))
+          (if (err? h)
+            h
+            (let ((xs (ints-loop args (fx+ k 1) (length args) (list))))
+              (if (err? xs) xs (rt/ok-val (cons (cdr ss) (cons (cdr h) (cdr xs)))))))))))
+
+  ;; Reads a tensor slot's dtype without repeating the long contract name.
+  (def- slot-dt ((s any)) -> i64 (rt/tensorslot-dtype s))
+
+  ;; Reads a tensor slot's host pointer for the kernels below.
+  (def- slot-ptr ((s any)) -> i64 (rt/tensorslot-host-ptr s))
+
+  ;; True when any slot lives on CUDA storage that this CPU module can't touch.
+  (def- any-cuda? ((ss (list any))) -> bool
+    (if (null ss) nil (or (rt/tensorslot-is-cuda (car ss)) (any-cuda? (cdr ss)))))
+
+  ;; True when every slot after the first shares its dtype.
+  (def- same-dt? ((dt i64) (ss (list any))) -> bool
+    (if (null ss) t (and (fx= (slot-dt (car ss)) dt) (same-dt? dt (cdr ss)))))
+
+  ;; Checks CPU placement and one shared f32/f64 dtype, returning that dtype.
+  (def- float-dt ((verb str) (ss (list any))) -> (pair sym any)
+    (let ((dt (slot-dt (car ss))))
+      (cond
+        ((any-cuda? ss) (cuda-err verb))
+        ((not (and (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64))) (same-dt? dt (cdr ss))))
+         (dtype-err verb))
+        (t (rt/ok-val dt)))))
+
+  ;; True when a slot holds at least need elements; spare tails stay legal.
+  (def- big-enough? ((s any) (need i64)) -> bool
+    (fx>= (rt/tensorslot-numel s) need))
+
+  ;; True when paired slots and required counts all satisfy big-enough?.
+  (def- all-big? ((ss (list any)) (needs (list i64))) -> bool
+    (if (null ss) t (and (big-enough? (car ss) (car needs)) (all-big? (cdr ss) (cdr needs)))))
+
+  ;; Wraps a fresh output slot as the wire result, which is its handle.
+  (def- finish ((s any)) -> (pair sym any)
+    (rt/ok-val (rt/tensorslot-handle s)))
+
+  ;; Returns the element size for f32 or f64.
+  (def- esz ((dt i64)) -> i64 (if (fx= dt 0) 4 8))
+
+  ;; Rounds to binary32 in f32 mode and leaves f64 values alone.
+  (def- rnd ((dt i64) (x f64)) -> f64
+    (if (fx= dt 0) (f32-round x) x))
+
+  ;; Adds in the tensor's own precision.
+  (def- fadd ((dt i64) (a f64) (b f64)) -> f64
+    (rnd dt (f64+ a b)))
+
+  ;; Multiplies in the tensor's own precision, never as a fused operation.
+  (def- fmul ((dt i64) (a f64) (b f64)) -> f64
+    (rnd dt (f64* a b)))
+
+  ;; Computes acc + a * b with a separate rounding for the product and sum.
+  (def- fmadd ((dt i64) (acc f64) (a f64) (b f64)) -> f64
+    (fadd dt acc (fmul dt a b)))
+
+  ;; Loads element i from a float tensor, widening f32 values exactly.
+  (def- ld ((dt i64) (p i64) (i i64)) -> f64 !ffi
+    (if (fx= dt 0) (ffi-read-f32 p (fx* i 4)) (ffi-read-f64 p (fx* i 8))))
+
+  ;; Stores element i in a float tensor.
+  (def- st! ((dt i64) (p i64) (i i64) (v f64)) -> i64 !ffi
+    (progn
+      (if (fx= dt 0) (ffi-write-f32 p (fx* i 4) v) (ffi-write-f64 p (fx* i 8) v))
+      0))
+
+  ;; Adds v into element i, which scatter and backward loops use constantly.
+  (def- add-at! ((dt i64) (p i64) (i i64) (v f64)) -> i64 !ffi
+    (st! dt p i (fadd dt (ld dt p i) v)))
+
+  ;; Copies n elements byte for byte, preserving NaN payloads in plain copies.
+  (def- copy-elems! ((dt i64) (dst i64) (di i64) (src i64) (si i64) (n i64)) -> i64 !ffi
+    (if (fx<= n 0)
+      0
+      (rt/rt-memcpy (fx+ dst (fx* di (esz dt))) (fx+ src (fx* si (esz dt)))
+                    (fx* n (esz dt)))))
+
+  ;; Loads one gather index, mapping huge i64 values to -1 instead of trapping.
+  (def- load-idx ((p i64) (dt i64) (i i64)) -> i64 !ffi
+    (cond
+      ((fx= dt (rt/DT-I32)) (ffi-read-i32 p (fx* i 4)))
+      ((fx= dt (rt/DT-U32)) (ffi-read-u32 p (fx* i 4)))
+      (t (let* ((off (fx* i 8)) (lo (ffi-read-u32 p off)) (hi (ffi-read-i32 p (fx+ off 4))))
+           (if (or (fx< hi 0) (fx> hi 33554431)) -1 (fx+ (fx* hi 4294967296) lo))))))
+
+  ;; True when an index tensor uses one of the supported integer dtypes.
+  (def- idx-dt-ok? ((dt i64)) -> bool
+    (or (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-U32)) (fx= dt (rt/DT-I64))))
+
+  ;; Checks indices[i..n) against R rows before any kernel reads a table row.
+  (def- idx-ok? ((p i64) (dt i64) (i i64) (n i64) (rows i64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (let ((v (load-idx p dt i)))
+        (and (fx>= v 0) (fx< v rows) (idx-ok? p dt (fx+ i 1) n rows)))))
+
+  ;; Copies gathered rows [i..n) of width D from table into dst.
+  (def- gather-rows! ((dt i64) (table i64) (idx i64) (idt i64) (dst i64)
+                      (i i64) (n i64) (d i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (copy-elems! dt dst (fx* i d) table (fx* (load-idx idx idt i) d) d)
+        (gather-rows! dt table idx idt dst (fx+ i 1) n d))))
+
+  ;; Adds one width-D source row into a destination row, element by element.
+  (def- add-row! ((dt i64) (dst i64) (di i64) (src i64) (si i64)
+                  (k i64) (d i64)) -> i64 !ffi
+    (if (fx>= k d)
+      0
+      (progn
+        (add-at! dt dst (fx+ di k) (ld dt src (fx+ si k)))
+        (add-row! dt dst di src si (fx+ k 1) d))))
+
+  ;; Scatter-adds source rows [i..n) in ascending order, keeping sums fixed.
+  (def- scatter-rows! ((dt i64) (dst i64) (d0 i64) (idx i64) (idt i64)
+                       (src i64) (s0 i64) (i i64) (n i64) (d i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (add-row! dt dst (fx+ d0 (fx* (load-idx idx idt i) d)) src (fx+ s0 (fx* i d)) 0 d)
+        (scatter-rows! dt dst d0 idx idt src s0 (fx+ i 1) n d))))
+
+  ;; A validated dot problem: shape, flags, pair count, and the two inputs.
+  (struct DotCfg
+    (dt i64) (nb i64) (nt i64) (nd i64) (tri i64) (diag i64) (concat i64)
+    (pairs i64) (out-dim i64) (dense i64) (sparse i64))
+
+  ;; Counts strict or diagonal pairs for T sparse rows plus the dense row.
+  (def- pair-count ((nt i64) (diag i64)) -> i64
+    (let* ((a (if (fx= diag 1) (fx+ nt 1) nt))
+           (b (if (fx= diag 1) (fx+ nt 2) (fx+ nt 1))))
+      (if (fx= (fxmod a 2) 0) (chk-mul (fx/ a 2) b) (chk-mul a (fx/ b 2)))))
+
+  ;; Expands dot integers at off into B T D tri diag concat pairs out-dim sizes.
+  (def- dot-plan ((xs (list i64)) (off i64)) -> (list i64)
+    (let* ((nb (nth off xs)) (nt (nth (fx+ off 1) xs)) (nd (nth (fx+ off 2) xs))
+           (has-flags (fx> (length xs) (fx+ off 3)))
+           (tri (if has-flags (nth (fx+ off 3) xs) 0))
+           (diag (if has-flags (nth (fx+ off 4) xs) 0))
+           (cat-p (if has-flags (nth (fx+ off 5) xs) 1))
+           (pairs (if (dims-ok? (list nt)) (pair-count nt diag) -1))
+           (out-dim (chk-add (if (fx= cat-p 1) nd 0) pairs)))
+      (list nb nt nd tri diag cat-p pairs out-dim
+            (chk-mul nb nd) (chk-mul3 nb nt nd) (chk-mul nb out-dim)
+            (chk-add (chk-mul nb nd) (chk-mul3 nb nt nd)))))
+
+  ;; True when a dot plan has safe dims, 0/1 flags, and no overflowing size.
+  (def- dot-plan-ok? ((pl (list i64))) -> bool
+    (and (dims-ok? (list (nth 0 pl) (nth 1 pl) (nth 2 pl)))
+         (fx<= (nth 3 pl) 1) (fx>= (nth 3 pl) 0)
+         (fx<= (nth 4 pl) 1) (fx>= (nth 4 pl) 0)
+         (fx<= (nth 5 pl) 1) (fx>= (nth 5 pl) 0)
+         (sizes-ok? (list (nth 6 pl) (nth 7 pl) (nth 8 pl) (nth 9 pl) (nth 10 pl) (nth 11 pl)))))
+
+  ;; Builds a DotCfg from a validated plan and its input pointers.
+  (def- dot-cfg ((dt i64) (pl (list i64)) (dense i64) (sparse i64)) -> DotCfg
+    (make-dotcfg dt (nth 0 pl) (nth 1 pl) (nth 2 pl) (nth 3 pl) (nth 4 pl) (nth 5 pl)
+                 (nth 6 pl) (nth 7 pl) dense sparse))
+
+  ;; Loads coordinate k of vector v in one batch; vector 0 is the dense row.
+  (def- vec-ld ((c DotCfg) (b i64) (v i64) (k i64)) -> f64 !ffi
+    (if (fx= v 0)
+      (ld (dotcfg-dt c) (dotcfg-dense c) (fx+ (fx* b (dotcfg-nd c)) k))
+      (ld (dotcfg-dt c) (dotcfg-sparse c)
+          (fx+ (fx* (fx+ (fx* b (dotcfg-nt c)) (fx- v 1)) (dotcfg-nd c)) k))))
+
+  ;; Sums one dot product in ascending k, which fixes the rounding order.
+  (def- dot-k ((c DotCfg) (b i64) (r i64) (col i64) (k i64) (acc f64)) -> f64 !ffi
+    (if (fx>= k (dotcfg-nd c))
+      acc
+      (dot-k c b r col (fx+ k 1)
+             (fmadd (dotcfg-dt c) acc (vec-ld c b r k) (vec-ld c b col k)))))
+
+  ;; Gives the first column in row r for the chosen triangle and diagonal.
+  (def- col-start ((c DotCfg) (r i64)) -> i64
+    (if (fx= (dotcfg-tri c) 0) (fx+ r (if (fx= (dotcfg-diag c) 1) 0 1)) 0))
+
+  ;; Gives the exclusive last column in row r for the chosen triangle.
+  (def- col-end ((c DotCfg) (r i64)) -> i64
+    (if (fx= (dotcfg-tri c) 0)
+      (fx+ (dotcfg-nt c) 1)
+      (fx+ r (if (fx= (dotcfg-diag c) 1) 1 0))))
+
+  ;; Writes pair dots for columns [col..end) of one row, returning the next pair.
+  (def- dot-fwd-cols! ((c DotCfg) (out i64) (b i64) (r i64) (col i64) (p i64)) -> i64 !ffi
+    (if (fx>= col (col-end c r))
+      p
+      (let ((base (fx+ (fx* b (dotcfg-out-dim c)) (if (fx= (dotcfg-concat c) 1) (dotcfg-nd c) 0))))
+        (st! (dotcfg-dt c) out (fx+ base p) (dot-k c b r col 0 0.0))
+        (dot-fwd-cols! c out b r (fx+ col 1) (fx+ p 1)))))
+
+  ;; Writes every pair row in one batch so pair order stays row-major.
+  (def- dot-fwd-rows! ((c DotCfg) (out i64) (b i64) (r i64) (p i64)) -> i64 !ffi
+    (if (fx> r (dotcfg-nt c))
+      p
+      (dot-fwd-rows! c out b (fx+ r 1) (dot-fwd-cols! c out b r (col-start c r) p))))
+
+  ;; Runs dot forward over batches, copying the dense prefix before its pairs.
+  (def- dot-fwd! ((c DotCfg) (out i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (dotcfg-nb c))
+      0
+      (progn
+        (if (fx= (dotcfg-concat c) 1)
+          (copy-elems! (dotcfg-dt c) out (fx* b (dotcfg-out-dim c))
+                       (dotcfg-dense c) (fx* b (dotcfg-nd c)) (dotcfg-nd c))
+          0)
+        (dot-fwd-rows! c out b 0 0)
+        (dot-fwd! c out (fx+ b 1)))))
+
+  ;; Gives the packed-gradient index for coordinate k of vector v.
+  (def- grad-idx ((c DotCfg) (b i64) (v i64) (k i64)) -> i64
+    (if (fx= v 0)
+      (fx+ (fx* b (dotcfg-nd c)) k)
+      (fx+ (chk-mul (dotcfg-nb c) (dotcfg-nd c))
+           (fx+ (fx* (fx+ (fx* b (dotcfg-nt c)) (fx- v 1)) (dotcfg-nd c)) k))))
+
+  ;; Seeds dense gradients from the concat prefix, or zero when it's absent.
+  (def- dot-bwd-seed! ((c DotCfg) (dout i64) (grad i64) (b i64) (k i64)) -> i64 !ffi
+    (cond
+      ((fx>= b (dotcfg-nb c)) 0)
+      ((fx>= k (dotcfg-nd c)) (dot-bwd-seed! c dout grad (fx+ b 1) 0))
+      (t (progn
+           (st! (dotcfg-dt c) grad (fx+ (fx* b (dotcfg-nd c)) k)
+                (if (fx= (dotcfg-concat c) 1)
+                  (ld (dotcfg-dt c) dout (fx+ (fx* b (dotcfg-out-dim c)) k))
+                  0.0))
+           (dot-bwd-seed! c dout grad b (fx+ k 1))))))
+
+  ;; Zeroes elements [i..n), since backward cores also run in host scratch.
+  (def- zero-range! ((dt i64) (p i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (st! dt p i 0.0) (zero-range! dt p (fx+ i 1) n))))
+
+  ;; Adds one pair's gradient to both vectors; a self pair contributes twice.
+  (def- dot-bwd-k! ((c DotCfg) (grad i64) (b i64) (r i64) (col i64)
+                    (g f64) (k i64)) -> i64 !ffi
+    (if (fx>= k (dotcfg-nd c))
+      0
+      (let ((dt (dotcfg-dt c)))
+        (if (fx= r col)
+          (add-at! dt grad (grad-idx c b r k) (fmul dt (fmul dt 2.0 g) (vec-ld c b r k)))
+          (progn
+            (add-at! dt grad (grad-idx c b r k) (fmul dt g (vec-ld c b col k)))
+            (add-at! dt grad (grad-idx c b col k) (fmul dt g (vec-ld c b r k)))))
+        (dot-bwd-k! c grad b r col g (fx+ k 1)))))
+
+  ;; Applies pair gradients for columns [col..end), returning the next pair.
+  (def- dot-bwd-cols! ((c DotCfg) (dout i64) (grad i64) (b i64)
+                       (r i64) (col i64) (p i64)) -> i64 !ffi
+    (if (fx>= col (col-end c r))
+      p
+      (let* ((base (fx+ (fx* b (dotcfg-out-dim c)) (if (fx= (dotcfg-concat c) 1) (dotcfg-nd c) 0)))
+             (g (ld (dotcfg-dt c) dout (fx+ base p))))
+        (dot-bwd-k! c grad b r col g 0)
+        (dot-bwd-cols! c dout grad b r (fx+ col 1) (fx+ p 1)))))
+
+  ;; Applies every pair row in one batch in the same order forward wrote them.
+  (def- dot-bwd-rows! ((c DotCfg) (dout i64) (grad i64) (b i64) (r i64) (p i64)) -> i64 !ffi
+    (if (fx> r (dotcfg-nt c))
+      p
+      (dot-bwd-rows! c dout grad b (fx+ r 1)
+                     (dot-bwd-cols! c dout grad b r (col-start c r) p))))
+
+  ;; Applies pair gradients batch by batch after the caller seeds the buffer.
+  (def- dot-bwd-batches! ((c DotCfg) (dout i64) (grad i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (dotcfg-nb c))
+      0
+      (progn (dot-bwd-rows! c dout grad b 0 0) (dot-bwd-batches! c dout grad (fx+ b 1)))))
+
+  ;; Runs complete dot backward into a packed dense-then-sparse buffer.
+  (def- dot-bwd! ((c DotCfg) (dout i64) (grad i64)) -> i64 !ffi
+    (let ((dense-n (chk-mul (dotcfg-nb c) (dotcfg-nd c))))
+      (dot-bwd-seed! c dout grad 0 0)
+      (zero-range! (dotcfg-dt c) grad dense-n (chk-add dense-n (chk-mul3 (dotcfg-nb c) (dotcfg-nt c) (dotcfg-nd c))))
+      (if (fx= (dotcfg-nd c) 0) 0 (dot-bwd-batches! c dout grad 0))))
+
+  ;; Validates and runs INTERACT_DOT_FWD after wire parsing succeeds.
+  (def- dot-fwd-run ((st rt/RtState) (ss (list any)) (xs (list i64))) -> (pair sym any) !ffi
+    (let ((dtr (float-dt "INTERACT_DOT_FWD" ss)) (pl (dot-plan xs 0)))
+      (cond
+        ((err? dtr) dtr)
+        ((not (dot-plan-ok? pl)) (dims-err "INTERACT_DOT_FWD"))
+        ((not (all-big? ss (list (nth 8 pl) (nth 9 pl)))) (range-err "INTERACT_DOT_FWD"))
+        (t (let ((out (rt/rt-tensor-alloc! st (cdr dtr) (list (nth 0 pl) (nth 7 pl)) nil)))
+             (if (err? out)
+               out
+               (progn
+                 (if (fx> (nth 10 pl) 0)
+                   (dot-fwd! (dot-cfg (cdr dtr) pl (slot-ptr (nth 0 ss)) (slot-ptr (nth 1 ss)))
+                             (slot-ptr (cdr out)) 0)
+                   0)
+                 (finish (cdr out)))))))))
+
+  ;; Validates and runs INTERACT_DOT_BWD after wire parsing succeeds.
+  (def- dot-bwd-run ((st rt/RtState) (ss (list any)) (xs (list i64))) -> (pair sym any) !ffi
+    (let ((dtr (float-dt "INTERACT_DOT_BWD" ss)) (pl (dot-plan xs 0)))
+      (cond
+        ((err? dtr) dtr)
+        ((not (dot-plan-ok? pl)) (dims-err "INTERACT_DOT_BWD"))
+        ((not (all-big? ss (list (nth 10 pl) (nth 8 pl) (nth 9 pl))))
+         (range-err "INTERACT_DOT_BWD"))
+        (t (let ((out (rt/rt-tensor-alloc! st (cdr dtr) (list (nth 11 pl)) nil)))
+             (if (err? out)
+               out
+               (progn
+                 (if (fx> (nth 11 pl) 0)
+                   (dot-bwd! (dot-cfg (cdr dtr) pl (slot-ptr (nth 1 ss)) (slot-ptr (nth 2 ss)))
+                             (slot-ptr (nth 0 ss)) (slot-ptr (cdr out)))
+                   0)
+                 (finish (cdr out)))))))))
+
+  ;; A validated cross layer: dtype, shape, inputs, weight, and optional bias.
+  (struct CrossCfg
+    (dt i64) (nb i64) (nd i64) (x0 i64) (xl i64) (w i64) (bias i64) (has-bias i64))
+
+  ;; Loads cross bias i, treating an absent bias as an exact zero.
+  (def- cross-bias ((c CrossCfg) (i i64)) -> f64 !ffi
+    (if (fx= (crosscfg-has-bias c) 1) (ld (crosscfg-dt c) (crosscfg-bias c) i) 0.0))
+
+  ;; Sums one DCNv2 projection row W[i,:] . xl[b,:] in ascending input order.
+  (def- cross-h ((c CrossCfg) (b i64) (i i64) (j i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j (crosscfg-nd c))
+      acc
+      (let ((dt (crosscfg-dt c)) (d (crosscfg-nd c)))
+        (cross-h c b i (fx+ j 1)
+                 (fmadd dt acc (ld dt (crosscfg-w c) (fx+ (fx* i d) j))
+                        (ld dt (crosscfg-xl c) (fx+ (fx* b d) j)))))))
+
+  ;; Writes DCNv2 outputs [i..n): xl + x0 * (W xl + bias).
+  (def- cross-fwd! ((c CrossCfg) (out i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((dt (crosscfg-dt c)) (d (crosscfg-nd c)) (b (fx/ i d)) (j (fxmod i d))
+             (h (fadd dt (cross-h c b j 0 0.0) (cross-bias c j))))
+        (st! dt out i (fadd dt (ld dt (crosscfg-xl c) i) (fmul dt (ld dt (crosscfg-x0 c) i) h)))
+        (cross-fwd! c out (fx+ i 1) n))))
+
+  ;; Sums dh[b,:] . W[:,j], the matrix part of one DCNv2 dxl element.
+  (def- cross-dxl-sum ((c CrossCfg) (dout i64) (b i64) (j i64) (i i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i (crosscfg-nd c))
+      acc
+      (let* ((dt (crosscfg-dt c)) (d (crosscfg-nd c)) (row (fx+ (fx* b d) i))
+             (dh (fmul dt (ld dt dout row) (ld dt (crosscfg-x0 c) row))))
+        (cross-dxl-sum c dout b j (fx+ i 1)
+                       (fmadd dt acc dh (ld dt (crosscfg-w c) (fx+ (fx* i d) j)))))))
+
+  ;; Writes DCNv2 dx0 elements [i..n), recomputing each projection row.
+  (def- cross-dx0! ((c CrossCfg) (dout i64) (grad i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((dt (crosscfg-dt c)) (d (crosscfg-nd c)) (j (fxmod i d))
+             (h (fadd dt (cross-h c (fx/ i d) j 0 0.0) (cross-bias c j))))
+        (st! dt grad i (fmul dt (ld dt dout i) h))
+        (cross-dx0! c dout grad (fx+ i 1) n))))
+
+  ;; Writes DCNv2 dxl elements, starting each sum with the residual gradient.
+  (def- cross-dxl! ((c CrossCfg) (dout i64) (grad i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((d (crosscfg-nd c)))
+        (st! (crosscfg-dt c) grad (fx+ n i)
+             (cross-dxl-sum c dout (fx/ i d) (fxmod i d) 0 (ld (crosscfg-dt c) dout i)))
+        (cross-dxl! c dout grad (fx+ i 1) n))))
+
+  ;; Sums dW[i,j] over batches in ascending order.
+  (def- cross-dw-sum ((c CrossCfg) (dout i64) (i i64) (j i64) (b i64) (acc f64)) -> f64 !ffi
+    (if (fx>= b (crosscfg-nb c))
+      acc
+      (let* ((dt (crosscfg-dt c)) (d (crosscfg-nd c)) (row (fx+ (fx* b d) i))
+             (dh (fmul dt (ld dt dout row) (ld dt (crosscfg-x0 c) row))))
+        (cross-dw-sum c dout i j (fx+ b 1)
+                      (fmadd dt acc dh (ld dt (crosscfg-xl c) (fx+ (fx* b d) j)))))))
+
+  ;; Writes the DCNv2 weight gradient block after dx0 and dxl.
+  (def- cross-dw! ((c CrossCfg) (dout i64) (grad i64) (i i64) (n i64) (off i64)) -> i64 !ffi
+    (if (fx>= i (chk-mul n n))
+      0
+      (progn
+        (st! (crosscfg-dt c) grad (fx+ off i) (cross-dw-sum c dout (fx/ i n) (fxmod i n) 0 0.0))
+        (cross-dw! c dout grad (fx+ i 1) n off))))
+
+  ;; Sums one bias gradient over batches; dh selects DCNv2 or DCN v1 form.
+  (def- cross-db-sum ((c CrossCfg) (dout i64) (j i64) (b i64) (dh i64) (acc f64)) -> f64 !ffi
+    (if (fx>= b (crosscfg-nb c))
+      acc
+      (let* ((dt (crosscfg-dt c)) (i (fx+ (fx* b (crosscfg-nd c)) j))
+             (g (ld dt dout i)))
+        (cross-db-sum c dout j (fx+ b 1) dh
+                      (fadd dt acc (if (fx= dh 1) (fmul dt g (ld dt (crosscfg-x0 c) i)) g))))))
+
+  ;; Writes a cross bias-gradient block at off, even for an absent bias.
+  (def- cross-db! ((c CrossCfg) (dout i64) (grad i64) (j i64) (off i64) (dh i64)) -> i64 !ffi
+    (if (fx>= j (crosscfg-nd c))
+      0
+      (progn
+        (st! (crosscfg-dt c) grad (fx+ off j) (cross-db-sum c dout j 0 dh 0.0))
+        (cross-db! c dout grad (fx+ j 1) off dh))))
+
+  ;; Sums the DCN v1 scalar w . xl[b,:] in ascending coordinate order.
+  (def- cross-v1-s ((c CrossCfg) (b i64) (j i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j (crosscfg-nd c))
+      acc
+      (let ((dt (crosscfg-dt c)))
+        (cross-v1-s c b (fx+ j 1)
+                    (fmadd dt acc (ld dt (crosscfg-w c) j)
+                           (ld dt (crosscfg-xl c) (fx+ (fx* b (crosscfg-nd c)) j)))))))
+
+  ;; Writes one DCN v1 row from its shared scalar. Its bias isn't under x0.
+  (def- cross-v1-row! ((c CrossCfg) (out i64) (b i64) (j i64) (s f64)) -> i64 !ffi
+    (if (fx>= j (crosscfg-nd c))
+      0
+      (let* ((dt (crosscfg-dt c)) (i (fx+ (fx* b (crosscfg-nd c)) j))
+             (crossed (fmul dt (ld dt (crosscfg-x0 c) i) s))
+             (biased (if (fx= (crosscfg-has-bias c) 1) (fadd dt crossed (cross-bias c j)) crossed)))
+        (st! dt out i (fadd dt biased (ld dt (crosscfg-xl c) i)))
+        (cross-v1-row! c out b (fx+ j 1) s))))
+
+  ;; Runs DCN v1 forward batch by batch.
+  (def- cross-v1-fwd! ((c CrossCfg) (out i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (crosscfg-nb c))
+      0
+      (progn (cross-v1-row! c out b 0 (cross-v1-s c b 0 0.0))
+             (cross-v1-fwd! c out (fx+ b 1)))))
+
+  ;; Sums d(w . xl) for one batch from dout and x0.
+  (def- cross-v1-ds ((c CrossCfg) (dout i64) (b i64) (j i64) (acc f64)) -> f64 !ffi
+    (if (fx>= j (crosscfg-nd c))
+      acc
+      (let* ((dt (crosscfg-dt c)) (i (fx+ (fx* b (crosscfg-nd c)) j)))
+        (cross-v1-ds c dout b (fx+ j 1)
+                     (fmadd dt acc (ld dt dout i) (ld dt (crosscfg-x0 c) i))))))
+
+  ;; Writes one DCN v1 dx0/dxl row from the shared scalar and its gradient.
+  (def- cross-v1-bwd-row! ((c CrossCfg) (dout i64) (grad i64) (b i64)
+                           (j i64) (s f64) (ds f64)) -> i64 !ffi
+    (if (fx>= j (crosscfg-nd c))
+      0
+      (let* ((dt (crosscfg-dt c)) (d (crosscfg-nd c)) (i (fx+ (fx* b d) j))
+             (n (chk-mul (crosscfg-nb c) d)))
+        (st! dt grad i (fmul dt (ld dt dout i) s))
+        (st! dt grad (fx+ n i)
+             (fadd dt (ld dt dout i) (fmul dt ds (ld dt (crosscfg-w c) j))))
+        (cross-v1-bwd-row! c dout grad b (fx+ j 1) s ds))))
+
+  ;; Runs DCN v1 activation backward batch by batch.
+  (def- cross-v1-bwd! ((c CrossCfg) (dout i64) (grad i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (crosscfg-nb c))
+      0
+      (progn
+        (cross-v1-bwd-row! c dout grad b 0 (cross-v1-s c b 0 0.0) (cross-v1-ds c dout b 0 0.0))
+        (cross-v1-bwd! c dout grad (fx+ b 1)))))
+
+  ;; Adds one batch row into dw from that row's shared ds.
+  (def- cross-v1-dw-row! ((c CrossCfg) (grad i64) (b i64) (j i64) (off i64) (ds f64)) -> i64 !ffi
+    (if (fx>= j (crosscfg-nd c))
+      0
+      (let ((dt (crosscfg-dt c)))
+        (add-at! dt grad (fx+ off j)
+                 (fmul dt ds (ld dt (crosscfg-xl c) (fx+ (fx* b (crosscfg-nd c)) j))))
+        (cross-v1-dw-row! c grad b (fx+ j 1) off ds))))
+
+  ;; Folds batches into dw in ascending order, computing ds once per row.
+  ;; Each dw[j] still sums the same terms in the same batch order as a
+  ;; per-element reduction would, so the rounding doesn't move; the work
+  ;; drops from O(B*D^2) to O(B*D) because ds no longer repeats per column.
+  (def- cross-v1-dw-batches! ((c CrossCfg) (dout i64) (grad i64) (b i64) (off i64)) -> i64 !ffi
+    (if (fx>= b (crosscfg-nb c))
+      0
+      (progn
+        (cross-v1-dw-row! c grad b 0 off (cross-v1-ds c dout b 0 0.0))
+        (cross-v1-dw-batches! c dout grad (fx+ b 1) off))))
+
+  ;; Writes the DCN v1 weight gradient block, starting it from zero.
+  (def- cross-v1-dw! ((c CrossCfg) (dout i64) (grad i64) (off i64)) -> i64 !ffi
+    (progn
+      (zero-range! (crosscfg-dt c) grad off (fx+ off (crosscfg-nd c)))
+      (cross-v1-dw-batches! c dout grad 0 off)))
+
+  ;; Resolves an optional bias handle as an empty or one-slot list.
+  (def- optional-slot ((st rt/RtState) (verb str) (h i64)) -> (pair sym any) !ffi
+    (if (fx= h 0)
+      (rt/ok-val (list))
+      (let ((s (rt/rt-tensor-get st h)))
+        (if (err? s) (stale-err verb) (rt/ok-val (list (cdr s)))))))
+
+  ;; Validates a cross call and dispatches its forward or backward kernel.
+  (def- cross-run ((st rt/RtState) (verb str) (v1 i64) (bwd i64)
+                   (ss (list any)) (xs (list i64))) -> (pair sym any) !ffi
+    (let ((bias-r (optional-slot st verb (nth 0 xs))))
+      (if (err? bias-r)
+        bias-r
+        (let* ((bias (cdr bias-r)) (all (append ss bias))
+               (dtr (float-dt verb all)) (nb (nth 1 xs)) (nd (nth 2 xs))
+               (n (chk-mul nb nd)) (wn (if (fx= v1 1) nd (chk-mul nd nd)))
+               (packed (chk-add (chk-add (chk-mul 2 n) wn) nd))
+               (base (if (fx= bwd 1) 1 0)))
+          (cond
+            ((err? dtr) dtr)
+            ((not (and (dims-ok? (list nb nd)) (sizes-ok? (list n wn packed)))) (dims-err verb))
+            ((not (and (all-big? ss (if (fx= bwd 1) (list n n n wn) (list n n wn)))
+                       (or (null bias) (big-enough? (car bias) nd))))
+             (range-err verb))
+            (t (let* ((c (make-crosscfg (cdr dtr) nb nd (slot-ptr (nth base ss))
+                                        (slot-ptr (nth (fx+ base 1) ss))
+                                        (slot-ptr (nth (fx+ base 2) ss))
+                                        (if (null bias) 0 (slot-ptr (car bias)))
+                                        (if (null bias) 0 1)))
+                      (out (rt/rt-tensor-alloc! st (cdr dtr)
+                                                (if (fx= bwd 1) (list packed) (list nb nd)) nil)))
+                 (if (err? out)
+                   out
+                   (let ((p (slot-ptr (cdr out))))
+                     (cond
+                       ((fx= nd 0) 0)
+                       ((fx= bwd 0) (if (fx= v1 1) (cross-v1-fwd! c p 0) (cross-fwd! c p 0 n)))
+                       ((fx= v1 1)
+                        (progn (cross-v1-bwd! c (slot-ptr (nth 0 ss)) p 0)
+                               (cross-v1-dw! c (slot-ptr (nth 0 ss)) p (chk-mul 2 n))
+                               (cross-db! c (slot-ptr (nth 0 ss)) p 0 (fx+ (chk-mul 2 n) nd) 0)))
+                       (t (progn (cross-dx0! c (slot-ptr (nth 0 ss)) p 0 n)
+                                 (cross-dxl! c (slot-ptr (nth 0 ss)) p 0 n)
+                                 (cross-dw! c (slot-ptr (nth 0 ss)) p 0 nd (chk-mul 2 n))
+                                 (cross-db! c (slot-ptr (nth 0 ss)) p 0 (fx+ (chk-mul 2 n) wn) 1))))
+                     (finish (cdr out)))))))))))
+
+  ;; Sums pool feature rows [f..F) for one batch coordinate.
+  (def- pool-sum ((dt i64) (x i64) (b i64) (f i64) (nf i64)
+                  (d i64) (j i64) (acc f64)) -> f64 !ffi
+    (if (fx>= f nf)
+      acc
+      (pool-sum dt x b (fx+ f 1) nf d j
+                (fadd dt acc (ld dt x (fx+ (fx* (fx+ (fx* b nf) f) d) j))))))
+
+  ;; Finds the first maximum feature, so ties and its gradient stay stable.
+  (def- pool-argmax ((dt i64) (x i64) (b i64) (f i64) (nf i64)
+                     (d i64) (j i64) (best i64) (bv f64)) -> i64 !ffi
+    (if (fx>= f nf)
+      best
+      (let ((v (ld dt x (fx+ (fx* (fx+ (fx* b nf) f) d) j))))
+        (if (f64> v bv)
+          (pool-argmax dt x b (fx+ f 1) nf d j f v)
+          (pool-argmax dt x b (fx+ f 1) nf d j best bv)))))
+
+  ;; Computes one pooled value for sum, mean, or max mode.
+  (def- pool-value ((dt i64) (x i64) (b i64) (nf i64) (d i64) (j i64) (mode i64)) -> f64 !ffi
+    (cond
+      ((fx= mode 2)
+       (let ((f (pool-argmax dt x b 1 nf d j 0 (ld dt x (fx+ (fx* (fx* b nf) d) j)))))
+         (ld dt x (fx+ (fx* (fx+ (fx* b nf) f) d) j))))
+      ((fx= mode 1) (rnd dt (f64/ (pool-sum dt x b 0 nf d j 0.0) (f64 nf))))
+      (t (pool-sum dt x b 0 nf d j 0.0))))
+
+  ;; Writes pooled outputs [i..n) from [B,F,D].
+  (def- pool-fwd! ((dt i64) (x i64) (out i64) (i i64) (n i64)
+                   (nf i64) (d i64) (mode i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (st! dt out i (pool-value dt x (fx/ i d) nf d (fxmod i d) mode))
+        (pool-fwd! dt x out (fx+ i 1) n nf d mode))))
+
+  ;; Writes sum or mean pool gradients [i..n) in [B,F,D] order. Every
+  ;; feature row receives the same value, so one pass over the output is
+  ;; already linear in its size.
+  (def- pool-bwd! ((dt i64) (dout i64) (x i64) (grad i64) (i i64) (n i64)
+                   (nf i64) (d i64) (mode i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((j (fxmod i d)) (b (fx/ (fx/ i d) nf))
+             (g (ld dt dout (fx+ (fx* b d) j))))
+        (st! dt grad i (if (fx= mode 1) (rnd dt (f64/ g (f64 nf))) g))
+        (pool-bwd! dt dout x grad (fx+ i 1) n nf d mode))))
+
+  ;; Writes max pool gradients one output column [i..n) at a time, finding
+  ;; that column's first maximum once and crediting only its row. Scanning
+  ;; the features per output element instead would repeat the same argmax
+  ;; F times; this walks the input once, so it stays O(B*F*D). The caller
+  ;; zeroes the gradient first, which supplies every losing row's zero.
+  (def- pool-max-bwd! ((dt i64) (dout i64) (x i64) (grad i64) (i i64) (n i64)
+                       (nf i64) (d i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((b (fx/ i d)) (j (fxmod i d))
+             (f (pool-argmax dt x b 1 nf d j 0 (ld dt x (fx+ (fx* (fx* b nf) d) j)))))
+        (st! dt grad (fx+ (fx* (fx+ (fx* b nf) f) d) j) (ld dt dout i))
+        (pool-max-bwd! dt dout x grad (fx+ i 1) n nf d))))
+
+  ;; Validates and runs a pool forward or backward call.
+  (def- pool-run ((st rt/RtState) (verb str) (bwd i64)
+                  (ss (list any)) (xs (list i64))) -> (pair sym any) !ffi
+    (let* ((dtr (float-dt verb ss)) (nb (nth 0 xs)) (nf (nth 1 xs))
+           (nd (nth 2 xs)) (mode (nth 3 xs)) (xn (chk-mul3 nb nf nd)) (on (chk-mul nb nd)))
+      (cond
+        ((err? dtr) dtr)
+        ((not (and (dims-ok? (list nb nf nd)) (fx>= mode 0) (fx<= mode 2)
+                   (or (fx= mode 0) (fx> nf 0)) (sizes-ok? (list xn on)))) (dims-err verb))
+        ((not (all-big? ss (if (fx= bwd 1) (list on xn) (list xn)))) (range-err verb))
+        (t (let ((out (rt/rt-tensor-alloc! st (cdr dtr)
+                                           (if (fx= bwd 1) (list nb nf nd) (list nb nd)) nil)))
+             (if (err? out)
+               out
+               (progn
+                 (if (fx= bwd 1)
+                   (if (fx= mode 2)
+                     (progn (zero-range! (cdr dtr) (slot-ptr (cdr out)) 0 xn)
+                            (pool-max-bwd! (cdr dtr) (slot-ptr (nth 0 ss)) (slot-ptr (nth 1 ss))
+                                           (slot-ptr (cdr out)) 0 on nf nd))
+                     (pool-bwd! (cdr dtr) (slot-ptr (nth 0 ss)) (slot-ptr (nth 1 ss))
+                                (slot-ptr (cdr out)) 0 xn nf nd mode))
+                   (pool-fwd! (cdr dtr) (slot-ptr (nth 0 ss)) (slot-ptr (cdr out))
+                              0 on nf nd mode))
+                 (finish (cdr out)))))))))
+
+  ;; Copies row blocks for concat forward, preserving each block byte for byte.
+  (def- concat-fwd! ((dt i64) (a i64) (b i64) (out i64) (i i64)
+                     (nb i64) (da i64) (db i64)) -> i64 !ffi
+    (if (fx>= i nb)
+      0
+      (let ((w (fx+ da db)))
+        (copy-elems! dt out (fx* i w) a (fx* i da) da)
+        (copy-elems! dt out (fx+ (fx* i w) da) b (fx* i db) db)
+        (concat-fwd! dt a b out (fx+ i 1) nb da db))))
+
+  ;; Splits concat gradients into packed dA and then dB blocks.
+  (def- concat-bwd! ((dt i64) (dout i64) (grad i64) (i i64)
+                     (nb i64) (da i64) (db i64)) -> i64 !ffi
+    (if (fx>= i nb)
+      0
+      (let ((w (fx+ da db)))
+        (copy-elems! dt grad (fx* i da) dout (fx* i w) da)
+        (copy-elems! dt grad (fx+ (chk-mul nb da) (fx* i db)) dout (fx+ (fx* i w) da) db)
+        (concat-bwd! dt dout grad (fx+ i 1) nb da db))))
+
+  ;; Validates and runs a row-concat forward or backward call.
+  (def- concat-run ((st rt/RtState) (verb str) (bwd i64)
+                    (ss (list any)) (xs (list i64))) -> (pair sym any) !ffi
+    (let* ((dtr (float-dt verb ss))
+           (nb (nth 0 xs))
+           (da (nth 1 xs))
+           (db (nth 2 xs))
+           (an (chk-mul nb da))
+           (bn (chk-mul nb db))
+           (w (chk-add da db))
+           (on (chk-mul nb w)))
+      (cond
+        ((err? dtr) dtr)
+        ((not (and (dims-ok? (list nb da db)) (sizes-ok? (list an bn w on)))) (dims-err verb))
+        ((not (all-big? ss (if (fx= bwd 1) (list on) (list an bn)))) (range-err verb))
+        (t
+         (let ((out (rt/rt-tensor-alloc! st (cdr dtr)
+                                         (if (fx= bwd 1) (list on) (list nb w)) nil)))
+           (if (err? out)
+             out
+             (progn
+               (cond
+                 ((fx= on 0) 0)
+                 ((fx= bwd 1)
+                  (concat-bwd! (cdr dtr) (slot-ptr (nth 0 ss)) (slot-ptr (cdr out)) 0 nb da db))
+                 (t
+                  (concat-fwd! (cdr dtr) (slot-ptr (nth 0 ss)) (slot-ptr (nth 1 ss))
+                               (slot-ptr (cdr out)) 0 nb da db)))
+               (finish (cdr out)))))))))
+
+  ;; Checks float plus index slots for gather-style calls, returning float dtype.
+  (def- gather-dt ((verb str) (floats (list any)) (idx any)) -> (pair sym any)
+    (let ((dtr (float-dt verb floats)))
+      (cond
+        ((err? dtr) dtr)
+        ((rt/tensorslot-is-cuda idx) (cuda-err verb))
+        ((not (idx-dt-ok? (slot-dt idx)))
+         (rt/err-val "ERR_INVALID_ARG" (cat verb " requires i32, u32, or i64 indices")))
+        (t dtr))))
+
+  ;; Validates and runs embedding gather or its scatter-add backward.
+  (def- gather-run ((st rt/RtState) (verb str) (bwd i64)
+                    (ss (list any)) (xs (list i64))) -> (pair sym any) !ffi
+    (let* ((idx (nth 1 ss)) (dtr (gather-dt verb (list (nth 0 ss)) idx))
+           (rows (nth 0 xs)) (nb (nth 1 xs)) (nf (nth 2 xs)) (nd (nth 3 xs))
+           (tn (chk-mul rows nd)) (xn (chk-mul3 nb nf nd)) (in (chk-mul nb nf)))
+      (cond
+        ((err? dtr) dtr)
+        ((not (and (dims-ok? (list rows nb nf nd)) (sizes-ok? (list tn xn in)))) (dims-err verb))
+        ((not (all-big? ss (list (if (fx= bwd 1) xn tn) in))) (range-err verb))
+        ((not (idx-ok? (slot-ptr idx) (slot-dt idx) 0 in rows))
+         (rt/err-val "ERR_RANGE" (cat verb " index out of range")))
+        (t (let ((out (rt/rt-tensor-alloc! st (cdr dtr)
+                                           (if (fx= bwd 1) (list rows nd) (list nb nf nd)) nil)))
+             (if (err? out)
+               out
+               (progn
+                 (if (fx= bwd 1)
+                   (progn (zero-range! (cdr dtr) (slot-ptr (cdr out)) 0 tn)
+                          (scatter-rows! (cdr dtr) (slot-ptr (cdr out)) 0 (slot-ptr idx)
+                                         (slot-dt idx) (slot-ptr (nth 0 ss)) 0 0 in nd))
+                   (gather-rows! (cdr dtr) (slot-ptr (nth 0 ss)) (slot-ptr idx)
+                                 (slot-dt idx) (slot-ptr (cdr out)) 0 in nd))
+                 (finish (cdr out)))))))))
+
+  ;; Allocates n elements of host scratch, dividing the runtime's 64 GiB
+  ;; byte cap by the element size before any byte product exists.
+  (def- scratch-alloc ((st rt/RtState) (n i64) (dt i64)) -> (pair sym any) !ffi
+    (if (or (fx< n 0) (fx> n (fx/ 68719476736 (esz dt))))
+      (rt/err-val "ERR_OOM" "host allocation exceeds 64 GiB limit")
+      (rt/rt-host-alloc! st (fx* n (esz dt)))))
+
+  ;; Frees host scratch blocks that a fused gather-dot call allocated.
+  (def- free-scratch! ((st rt/RtState) (a i64) (b i64)) -> i64 !ffi
+    (progn (rt/rt-host-free! st a) (if (fx= b 0) 0 (rt/rt-host-free! st b)) 0))
+
+  ;; Runs fused gather-dot after validation, freeing scratch on every path.
+  (def- gather-dot-exec ((st rt/RtState) (bwd i64) (ss (list any)) (dt i64)
+                         (rows i64) (pl (list i64))) -> (pair sym any) !ffi
+    (let* ((base (if (fx= bwd 1) 1 0))
+           (dense (nth base ss))
+           (table (nth (fx+ base 1) ss))
+           (idx (nth (fx+ base 2) ss))
+           (sparse-r (scratch-alloc st (nth 9 pl) dt))
+           (grad-r (if (fx= bwd 1) (scratch-alloc st (nth 11 pl) dt)
+                       (rt/ok-val 0))))
+      (cond
+        ((err? sparse-r) (progn (if (err? grad-r) 0 (free-scratch! st 0 (cdr grad-r))) sparse-r))
+        ((err? grad-r) (progn (free-scratch! st (cdr sparse-r) 0) grad-r))
+        (t
+         (let* ((sparse (cdr sparse-r))
+                (scratch (cdr grad-r))
+                (in (chk-mul (nth 0 pl) (nth 1 pl)))
+                (tn (chk-mul rows (nth 2 pl)))
+                (packed (chk-add (nth 8 pl) tn))
+                (out (rt/rt-tensor-alloc! st dt
+                                          (if (fx= bwd 1) (list packed)
+                                              (list (nth 0 pl) (nth 7 pl))) nil)))
+           (if (err? out)
+             (progn (free-scratch! st sparse scratch) out)
+             (let ((p (slot-ptr (cdr out)))
+                   (c (dot-cfg dt pl (slot-ptr dense) sparse)))
+               (gather-rows! dt (slot-ptr table) (slot-ptr idx) (slot-dt idx) sparse 0 in (nth 2 pl))
+               (cond
+                 ((fx= bwd 1)
+                  (progn
+                    (if (fx> (nth 11 pl) 0) (dot-bwd! c (slot-ptr (nth 0 ss)) scratch) 0)
+                    (copy-elems! dt p 0 scratch 0 (nth 8 pl))
+                    (zero-range! dt p (nth 8 pl) packed)
+                    (scatter-rows! dt p (nth 8 pl) (slot-ptr idx) (slot-dt idx)
+                                   scratch (nth 8 pl) 0 in (nth 2 pl))))
+                 ((fx> (nth 10 pl) 0) (dot-fwd! c p 0))
+                 (t 0))
+               (free-scratch! st sparse scratch)
+               (finish (cdr out)))))))))
+
+  ;; Validates fused gather-dot; backward packs d_dense and then d_table.
+  (def- gather-dot-run ((st rt/RtState) (verb str) (bwd i64)
+                        (ss (list any)) (xs (list i64))) -> (pair sym any) !ffi
+    (let* ((base (if (fx= bwd 1) 1 0)) (idx (nth (fx+ base 2) ss))
+           (floats (if (fx= bwd 1) (list (nth 0 ss) (nth 1 ss) (nth 2 ss))
+                       (list (nth 0 ss) (nth 1 ss))))
+           (dtr (gather-dt verb floats idx)) (rows (nth 0 xs)) (pl (dot-plan xs 1))
+           (tn (chk-mul rows (nth 2 pl))) (in (chk-mul (nth 0 pl) (nth 1 pl)))
+           (packed (chk-add (nth 8 pl) tn)))
+      (cond
+        ((err? dtr) dtr)
+        ((not (and (dims-ok? (list rows)) (dot-plan-ok? pl) (sizes-ok? (list tn in packed))))
+         (dims-err verb))
+        ((not (all-big? ss (if (fx= bwd 1) (list (nth 10 pl) (nth 8 pl) tn in)
+                               (list (nth 8 pl) tn in)))) (range-err verb))
+        ((not (idx-ok? (slot-ptr idx) (slot-dt idx) 0 in rows))
+         (rt/err-val "ERR_RANGE" (cat verb " index out of range")))
+        (t (gather-dot-exec st bwd ss (cdr dtr) rows pl)))))
+
+  ;; True when n is one of a verb's accepted argument counts.
+  (def- count-ok? ((xs (list i64)) (n i64)) -> bool
+    (if (null xs) nil (or (fx= (car xs) n) (count-ok? (cdr xs) n))))
+
+  ;; Checks poison before anything else, then arity and CPU state, so a
+  ;; poisoned session can't reach argument parsing or mutation at all.
+  ;; Wire integers come from the shared arg-i64, which admits only a whole
+  ;; decimal token inside the safe fixnum range, and no verb here takes a
+  ;; float scalar at all.
+  (def- call-gate ((st rt/RtState) (args (list str)) (verb str)
+                   (counts (list i64))) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (poison-err verb))
+      ((not (count-ok? counts (length args))) (arity-err verb))
+      ((rt/rt-is-cuda st) (cuda-err verb))
+      (t (rt/ok-val 0))))
+
+  ;; Gates a call, then parses a verb's tensors and integers.
+  (def- call-args ((st rt/RtState) (args (list str)) (verb str) (k i64)
+                   (counts (list i64))) -> (pair sym any) !ffi
+    (let ((g (call-gate st args verb counts)))
+      (if (err? g) g (read-args st args verb k))))
+
+  ;; Gates a cross call, then parses its tensors, bias handle and dims.
+  (def- call-cross-args ((st rt/RtState) (args (list str)) (verb str) (k i64)
+                         (counts (list i64))) -> (pair sym any) !ffi
+    (let ((g (call-gate st args verb counts)))
+      (if (err? g) g (read-cross-args st args verb k))))
+
+  ;; Handler for DLRM dot forward in Frozen Contract v1 form.
+  (def- h-dot-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-args st args "INTERACT_DOT_FWD" 2 (list 5 8))))
+      (if (err? r) r (dot-fwd-run st (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for DLRM dot backward in Frozen Contract v1 form.
+  (def- h-dot-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-args st args "INTERACT_DOT_BWD" 3 (list 6 9))))
+      (if (err? r) r (dot-bwd-run st (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for full DCNv2 cross forward in Frozen Contract v1 form.
+  (def- h-cross-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-cross-args st args "INTERACT_CROSS_FWD" 3 (list 6))))
+      (if (err? r) r (cross-run st "INTERACT_CROSS_FWD" 0 0 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for full DCNv2 cross backward in Frozen Contract v1 form.
+  (def- h-cross-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-cross-args st args "INTERACT_CROSS_BWD" 4 (list 7))))
+      (if (err? r) r (cross-run st "INTERACT_CROSS_BWD" 0 1 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for original DCN cross forward in Frozen Contract v1 form.
+  (def- h-cross-v1-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-cross-args st args "INTERACT_CROSS_V1_FWD" 3 (list 6))))
+      (if (err? r) r (cross-run st "INTERACT_CROSS_V1_FWD" 1 0 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for original DCN cross backward in Frozen Contract v1 form.
+  (def- h-cross-v1-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-cross-args st args "INTERACT_CROSS_V1_BWD" 4 (list 7))))
+      (if (err? r) r (cross-run st "INTERACT_CROSS_V1_BWD" 1 1 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for feature pooling forward in Frozen Contract v1 form.
+  (def- h-pool-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-args st args "INTERACT_POOL_FWD" 1 (list 5))))
+      (if (err? r) r (pool-run st "INTERACT_POOL_FWD" 0 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for feature pooling backward in Frozen Contract v1 form.
+  (def- h-pool-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-args st args "INTERACT_POOL_BWD" 2 (list 6))))
+      (if (err? r) r (pool-run st "INTERACT_POOL_BWD" 1 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for row concat forward in Frozen Contract v1 form.
+  (def- h-concat-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-args st args "INTERACT_CONCAT_FWD" 2 (list 5))))
+      (if (err? r) r (concat-run st "INTERACT_CONCAT_FWD" 0 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for row concat backward in Frozen Contract v1 form.
+  (def- h-concat-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-args st args "INTERACT_CONCAT_BWD" 1 (list 4))))
+      (if (err? r) r (concat-run st "INTERACT_CONCAT_BWD" 1 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for embedding gather forward in Frozen Contract v1 form.
+  (def- h-gather-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-args st args "INTERACT_GATHER_FWD" 2 (list 6))))
+      (if (err? r) r (gather-run st "INTERACT_GATHER_FWD" 0 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for embedding gather backward in Frozen Contract v1 form.
+  (def- h-gather-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-args st args "INTERACT_GATHER_BWD" 2 (list 6))))
+      (if (err? r) r (gather-run st "INTERACT_GATHER_BWD" 1 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for fused gather plus DLRM dot forward in Frozen Contract v1 form.
+  (def- h-gather-dot-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-args st args "INTERACT_GATHER_DOT_FWD" 3 (list 7 10))))
+      (if (err? r) r (gather-dot-run st "INTERACT_GATHER_DOT_FWD" 0 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Handler for fused gather plus DLRM dot backward in Frozen Contract v1 form.
+  (def- h-gather-dot-bwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (call-args st args "INTERACT_GATHER_DOT_BWD" 4 (list 8 11))))
+      (if (err? r) r (gather-dot-run st "INTERACT_GATHER_DOT_BWD" 1 (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Lists every verb this module registers, in protocol order.
+  (def interact-verb-names () -> (list str)
+    (list "INTERACT_DOT_FWD" "INTERACT_DOT_BWD"
+          "INTERACT_CROSS_FWD" "INTERACT_CROSS_BWD"
+          "INTERACT_CROSS_V1_FWD" "INTERACT_CROSS_V1_BWD"
+          "INTERACT_POOL_FWD" "INTERACT_POOL_BWD"
+          "INTERACT_CONCAT_FWD" "INTERACT_CONCAT_BWD"
+          "INTERACT_GATHER_FWD" "INTERACT_GATHER_BWD"
+          "INTERACT_GATHER_DOT_FWD" "INTERACT_GATHER_DOT_BWD"))
+
+  ;; Registers all interaction verbs. The registry is functional, so this
+  ;; returns the extended registry rather than changing the one passed in.
+  (def register-interact-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((r1 (rt/verb-register! reg "INTERACT_DOT_FWD" h-dot-fwd))
+           (r2 (rt/verb-register! r1 "INTERACT_DOT_BWD" h-dot-bwd))
+           (r3 (rt/verb-register! r2 "INTERACT_CROSS_FWD" h-cross-fwd))
+           (r4 (rt/verb-register! r3 "INTERACT_CROSS_BWD" h-cross-bwd))
+           (r5 (rt/verb-register! r4 "INTERACT_CROSS_V1_FWD" h-cross-v1-fwd))
+           (r6 (rt/verb-register! r5 "INTERACT_CROSS_V1_BWD" h-cross-v1-bwd))
+           (r7 (rt/verb-register! r6 "INTERACT_POOL_FWD" h-pool-fwd))
+           (r8 (rt/verb-register! r7 "INTERACT_POOL_BWD" h-pool-bwd))
+           (r9 (rt/verb-register! r8 "INTERACT_CONCAT_FWD" h-concat-fwd))
+           (r10 (rt/verb-register! r9 "INTERACT_CONCAT_BWD" h-concat-bwd))
+           (r11 (rt/verb-register! r10 "INTERACT_GATHER_FWD" h-gather-fwd))
+           (r12 (rt/verb-register! r11 "INTERACT_GATHER_BWD" h-gather-bwd))
+           (r13 (rt/verb-register! r12 "INTERACT_GATHER_DOT_FWD" h-gather-dot-fwd)))
+      (rt/verb-register! r13 "INTERACT_GATHER_DOT_BWD" h-gather-dot-bwd))))
