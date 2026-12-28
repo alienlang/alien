@@ -1,0 +1,57 @@
+;;; tests/db_mobile/playground/pages_scenarios_kit.aln -- Controller step builders and decoded-output readers that the
+;;; scenario modules share.
+
+(module playground.pages_scenarios_kit
+  (import sjson :as j)
+  (import playground.pages_steps :only (arr ex ex2 is-str ja jq jqs ov ref rf step))
+  (export s-out-x base-opts-m small-boot s-ctrl inv s-call-var var-is numf same-json code-is)
+
+  ;; Emit expression expr under the output key computed by key expression kx.
+  (def s-out-x ((kx str) (expr str)) -> str
+    (step "out" kx expr))
+
+  ;; Return the PlaygroundController options literal over manifest env var m and the bundle bytes (no OPFS worker)
+  ;; plus raw members extra.
+  (def base-opts-m ((m str) (extra str)) -> str
+    (cat "{\"manifest\":" (ref m) ",\"coreWasmBytes\":" (ref "core") ",\"fullWasmBytes\":" (ref "full")
+         (if (equal extra ",\"codecWasmBytes\":null") "" (cat ",\"codecWasmBytes\":" (ref "codec")))
+         ",\"preferOpfsWorker\":false" extra "}"))
+
+  ;; Return the PlaygroundController options literal over the bundle manifest and bytes plus raw members extra.
+  (def- base-opts ((extra str)) -> str
+    (base-opts-m "mf" extra))
+
+  ;; Small boot options (40 docs, 16 HNSW vectors).
+  (def small-boot () -> str
+    "{\"initialDocs\":40,\"initialVecDocs\":16}")
+
+  ;; Construct controller c over base options plus extra members.
+  (def s-ctrl ((c str) (extra str)) -> str
+    (step "new" (jq c) (ja (jqs (list "app" "PlaygroundController") nil)) (arr (base-opts extra))))
+
+  ;; Expression invoking method m of env var c with raw JSON args (an un-awaited promise for "all").
+  (def inv ((c str) (m str) (args (list str))) -> str
+    (ex "invoke" (arr (ref c) (jq m) (ja args))))
+
+  ;; Serialize a step calling env function variable fn (not a path) with raw JSON args.
+  (def s-call-var ((as str) (fn str) (args (list str))) -> str
+    (step "call" (jq as) (jq fn) (ja args)))
+
+  ;; Serialize an expression testing env variable v for equality with string s.
+  (def var-is ((v (list str)) (s str)) -> str
+    (ex2 "eq" (rf v) (jq s)))
+
+  ;; Read decoded JSON number x as f64 (NaN when not numeric).
+  (def numf ((x any)) -> f64
+    (cond
+      ((fixnump x) (f64 x))
+      ((f64p x) x)
+      (t (f64/ 0.0 0.0))))
+
+  ;; True when decoded values a and b re-encode to identical JSON.
+  (def same-json ((a any) (b any)) -> bool
+    (and (not (null a)) (equal (j/encode a) (j/encode b))))
+
+  ;; True when output k is an AlienDBError code-check string equal to code.
+  (def code-is ((o any) (k str) (code str)) -> bool
+    (is-str (ov o k) code)))

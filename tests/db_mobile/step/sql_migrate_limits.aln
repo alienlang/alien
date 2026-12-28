@@ -1,0 +1,183 @@
+;;; tests/db_mobile/step/sql_migrate_limits.aln -- Fail-closed SQL limits and syntax, repeated order keys, distinct
+;;; group keys and WHERE operators.
+
+(module step.sql_migrate_limits
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sql_migrate :as sm)
+  (import step.sql_migrate_fixtures :only (expect col local-table put-row commit-ops mk-seeded-engine as-int need-ok
+                                           create query-rows-p sql-error-p sql-counts-p sql-errors-p))
+  (export g3-sql-hardening g5-sql-dos-and-finite g6-sql-repeated-order-key g7-group-key-distinctness
+          g8-where-op-masks)
+
+  ;;; Group 3: Audit regressions (length-prefixed GROUP BY keys, i61 overflow, WHERE op, trailing ';', mixed '*').
+  (def g3-sql-hardening () -> bool
+    (let* ((e0 (mk-seeded-engine))
+           (sep (bytes-byte 31))
+           (e1 (commit-ops e0
+                 (list (put-row 1 20 (dbt/DbText (cat "a" (cat sep "T:b"))) (dbt/DbText "c"))
+                       (put-row 1 21 (dbt/DbText "a") (dbt/DbText (cat "b" (cat sep "T:c")))))))
+           (snap (en/engine-pub-snap e1)))
+      (and
+           ;; 1. Multi-column GROUP BY with embedded 0x1F + "T:" must NOT collide across columns (5 distinct groups).
+           (sql-counts-p snap 1000
+                (list (cons "SELECT region, tier, COUNT(*) FROM users GROUP BY region, tier" 5)
+                      ;; 2. 61-bit signed fixnum boundaries accepted; overflow literals fail closed with SqlBadExpr (5).
+                      (cons "SELECT id FROM users WHERE id <= 1152921504606846975" 5)
+                      (cons "SELECT id FROM users WHERE id >= -1152921504606846976" 5)))
+           (sql-errors-p snap 1000
+                (list (cons "SELECT id FROM users WHERE id = 1152921504606846976" 5)
+                      (cons "SELECT id FROM users WHERE id = -1152921504606846977" 5)
+                      (cons "SELECT id FROM users WHERE id = 2305843009213693953" 5)
+                      (cons "SELECT id FROM users LIMIT 2305843009213693952" 5)
+                      ;; 3. Unsupported WHERE operators fail closed with SqlParseErr (1) instead of silently matching 0 rows.
+                      (cons "SELECT id FROM users WHERE id == 1" 1)
+                      (cons "SELECT id FROM users WHERE id BOGUS 1" 1)
+                      (cons "SELECT id FROM users WHERE id !> 1" 1)
+                      (cons "SELECTED id FROM users" 1)
+                      (cons "SELECT id FROMX users" 1)
+                      ;; 4. Trailing tokens after ';' fail closed with SqlParseErr (1).
+                      (cons "SELECT id FROM users; DROP TABLE users" 1)
+                      (cons "SELECT id FROM users;;" 1)
+                      ;; 5. Mixed wildcard '*' projections fail closed with SqlBadExpr (5) instead of OOB vec-ref -1.
+                      (cons "SELECT *, id FROM users" 5)
+                      (cons "SELECT id, * FROM users" 5))))))
+  ;; Repeat token `tok` separated by `sep` `n` times into sb (tail-rec).
+  (def- repeat-sql-tok ((tok str) (sep str) (n i64) (first bool) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (let (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep))))
+        (repeat-sql-tok tok sep (fx- n 1) nil (strbuf-push-str! s1 tok)))))
+  ;; Build n SqlAggCount(-1) specs for linear-time aggregate folding regression.
+  (def- mk-count-aggs ((n i64) (acc (list sm/SqlAggKind))) -> (list sm/SqlAggKind)
+    (if (fx<= n 0) acc (mk-count-aggs (fx- n 1) (cons (sm/SqlAggCount -1) acc))))
+  ;; Build n identical 2-column rows for aggregate folding regression.
+  (def- mk-agg-rows ((n i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (fx<= n 0) acc (mk-agg-rows (fx- n 1) (cons (vec (dbt/DbInt 1) (dbt/DbInt 2)) acc))))
+
+  ;;; Group 5: Fail-closed SQL DoS caps (query bytes, projections, GROUP BY, WHERE), non-finite SUM, and O(R*A) aggs.
+  (def g5-sql-dos-and-finite () -> bool
+    (let* ((e0 (mk-seeded-engine))
+           (snap (en/engine-pub-snap e0))
+           (cols (repeat-sql-tok "id" "," 260 t (strbuf-new 1024)))
+           (rej-proj (sql-error-p snap (cat "SELECT " cols " FROM users") 1000 4))
+           (rej-gb (sql-error-p snap (cat "SELECT id, COUNT(*) FROM users GROUP BY " cols) 1000 4))
+           (terms (repeat-sql-tok "id = 1" " AND " 260 t (strbuf-new 4096)))
+           (rej-whr (sql-error-p snap (cat "SELECT id FROM users WHERE " terms) 1000 4))
+           (big (repeat-sql-tok "aaaaaaaaaa" "" 6600 t (strbuf-new 66500)))
+           (rej-big (sql-error-p snap (cat "SELECT id FROM users WHERE region = '" big "'") 1000 4))
+           (t-real (local-table 10 "reals" "id" (vec 1 2) (list (col "id" 'i64 nil) (col "x" 'f64 nil))
+                     (vec (val/col-limit-none) (val/col-limit-none))))
+           (re0 (en/createresult-engine (create (list t-real) 1 1 "SALT0001" "re0")))
+           (re1 (commit-ops re0 (list (put-row 10 1 (dbt/DbReal 1.0e308))
+                                      (put-row 10 2 (dbt/DbReal 1.0e308)))))
+           (rsnap (en/engine-pub-snap re1))
+           (rej-inf (sql-error-p rsnap "SELECT SUM(x) FROM reals" 1000 5))
+           (grs (sm/group-rows-multi (mk-agg-rows 200 nil) (list 0) (mk-count-aggs 100 nil)))
+           (agg-ok (and (fx= (len grs) 1)
+                        (equal (vec-ref (sm/sqlgrouprow-aggs (car grs)) 0) (dbt/DbInt 200))
+                        (equal (vec-ref (sm/sqlgrouprow-aggs (car grs)) 99) (dbt/DbInt 200))))
+           (oob-grs (sm/group-rows-multi (list (vec (dbt/DbInt 1))) (list 99 -1)
+                                         (list (sm/SqlAggCount 99) (sm/SqlAggSum 99) (sm/SqlAggMin -1) (sm/SqlAggMax 99))))
+           (oob-ok (and (fx= (len oob-grs) 1)
+                        (equal (vec-ref (sm/sqlgrouprow-keys (car oob-grs)) 0) (dbt/DbNull))
+                        (equal (vec-ref (sm/sqlgrouprow-keys (car oob-grs)) 1) (dbt/DbNull))
+                        (equal (vec-ref (sm/sqlgrouprow-aggs (car oob-grs)) 0) (dbt/DbInt 0))
+                        (equal (vec-ref (sm/sqlgrouprow-aggs (car oob-grs)) 1) (dbt/DbNull))
+                        (equal (vec-ref (sm/sqlgrouprow-aggs (car oob-grs)) 2) (dbt/DbNull))
+                        (equal (vec-ref (sm/sqlgrouprow-aggs (car oob-grs)) 3) (dbt/DbNull)))))
+      (and rej-proj rej-gb rej-whr rej-big rej-inf agg-ok oob-ok)))
+  ;; Verify repeated SELECT items retain their labels and values after sorting.
+  (def- check-order ((snap en/DbSnap) (sql str) (label str) (expected (list (vec dbt/DbVal)))) -> bool
+    (expect (res/Ok sr) (sm/sql-exec-snap snap sql 1000)
+      (and (equal (sm/sqlresult-cols sr) (vec label label))
+           (equal (sm/sqlresult-rows sr) expected))))
+  ;; Successful execution is determined by the Result variant.
+  (def- sql-ok-p ((snap en/DbSnap) (sql str)) -> bool
+    (expect (res/Ok _) (sm/sql-exec-snap snap sql 1000) t))
+  ;; Repeating a plain column or an aggregate, grouped or not, leaves an unambiguous sort key. A wildcard over a self
+  ;; join repeats labels of different columns, and `uid` names two distinct labels, so both stay refused (5).
+  (def g6-sql-repeated-order-key () -> bool
+    (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
+           (col (check-order snap "SELECT id, id FROM users ORDER BY id DESC" "id"
+                  (list (vec (dbt/DbInt 3) (dbt/DbInt 3))
+                        (vec (dbt/DbInt 2) (dbt/DbInt 2))
+                        (vec (dbt/DbInt 1) (dbt/DbInt 1)))))
+           (agg (check-order snap "SELECT COUNT(*), COUNT(*) FROM users GROUP BY region ORDER BY COUNT(*) DESC" "COUNT(*)"
+                  (list (vec (dbt/DbInt 2) (dbt/DbInt 2))
+                        (vec (dbt/DbInt 1) (dbt/DbInt 1)))))
+           (one (check-order snap "SELECT COUNT(*), COUNT(*) FROM users ORDER BY COUNT(*)" "COUNT(*)"
+                  (list (vec (dbt/DbInt 3) (dbt/DbInt 3)))))
+           (self "SELECT * FROM users JOIN users ON users.tier = users.tier")
+           (join " FROM users JOIN orders ON users.id = orders.uid"))
+      (and col agg one
+           (sql-ok-p snap self)
+           (sql-error-p snap (cat self " ORDER BY users.id") 1000 5)
+           (sql-ok-p snap (cat "SELECT uid, uid, oid" join " ORDER BY uid"))
+           (sql-error-p snap (cat "SELECT uid, uid, orders.uid" join " ORDER BY uid") 1000 5))))
+  ;; Direct GROUP BY distinctness, first-seen order, and per-group counts across tagged keys and i61 limits.
+  (def g7-group-key-distinctness () -> bool
+    (let* ((k0 (dbt/DbNull))
+           (k1 (dbt/DbInt 0))
+           (k2 (dbt/DbInt 1))
+           (k3 (dbt/DbInt -1))
+           (k4 (dbt/DbInt -1152921504606846976))
+           (k5 (dbt/DbInt 1152921504606846975))
+           (k6 (dbt/DbText "0"))
+           (k7 (dbt/DbText "I:0"))
+           (k8 (dbt/DbBytes "0"))
+           (k9 (dbt/DbReal 0.0))
+           (k10 (dbt/DbText "1.0"))
+           (k11 (dbt/DbReal 1.0))
+           (rows (list (vec k0) (vec k1) (vec k2) (vec k3) (vec k4) (vec k5)
+                       (vec k6) (vec k7) (vec k8) (vec k9) (vec k10) (vec k11)
+                       (vec k0) (vec k1) (vec k6)))
+           (got (sm/group-rows-multi rows (list 0) (list (sm/SqlAggCount -1))))
+           (want (list (sm/make-sqlgrouprow (vec k0) (vec (dbt/DbInt 2)))
+                       (sm/make-sqlgrouprow (vec k1) (vec (dbt/DbInt 2)))
+                       (sm/make-sqlgrouprow (vec k2) (vec (dbt/DbInt 1)))
+                       (sm/make-sqlgrouprow (vec k3) (vec (dbt/DbInt 1)))
+                       (sm/make-sqlgrouprow (vec k4) (vec (dbt/DbInt 1)))
+                       (sm/make-sqlgrouprow (vec k5) (vec (dbt/DbInt 1)))
+                       (sm/make-sqlgrouprow (vec k6) (vec (dbt/DbInt 2)))
+                       (sm/make-sqlgrouprow (vec k7) (vec (dbt/DbInt 1)))
+                       (sm/make-sqlgrouprow (vec k8) (vec (dbt/DbInt 1)))
+                       (sm/make-sqlgrouprow (vec k9) (vec (dbt/DbInt 1)))
+                       (sm/make-sqlgrouprow (vec k10) (vec (dbt/DbInt 1)))
+                       (sm/make-sqlgrouprow (vec k11) (vec (dbt/DbInt 1))))))
+      (and (fx= (len got) 12) (equal got want))))
+  ;; Extract the first column integer from every row in order.
+  (def- row-first-ints ((rows (list (vec dbt/DbVal)))) -> (list i64)
+    (if (null rows) nil (cons (as-int (vec-ref (car rows) 0)) (row-first-ints (cdr rows)))))
+  ;; Check all (op . expected-ids) WHERE comparison cases over the same snapshot.
+  (def- where-op-cases-p ((snap en/DbSnap) (cases (list (pair str (list i64))))) -> bool
+    (or (null cases)
+        (let* ((c (car cases))
+               (sql (cat "SELECT id FROM cmp_t WHERE v " (car c) " 20 ORDER BY id ASC")))
+          (and (query-rows-p snap sql rows (equal (row-first-ints rows) (cdr c)))
+               (where-op-cases-p snap (cdr cases))))))
+  ;; Table test with values below, equal, and above 20 across all seven WHERE comparison operators.
+  (def g8-where-op-masks () -> bool
+    (let* ((cols (list (dbt/make-coldef "id" 'i64 nil "")
+                       (dbt/make-coldef "v" 'i64 nil "")))
+           (sc (dbt/make-tableschema 1 "cmp_t" 1 "id" cols nil 'local))
+           (tbl (val/make-mobiletable sc (vec 1 2)
+                  (vec (val/col-limit-none) (val/col-limit-none))
+                  (val/SyncLocal) nil 0))
+           (e0 (en/createresult-engine (need-ok (en/eng-create (list tbl) 1 1 2 16777216 0 7 "SALT0008") "eng-create g8")))
+           (e1 (commit-ops e0
+                 (list (cd/OpPut 1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 10))))
+                       (cd/OpPut 1 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt 20))))
+                       (cd/OpPut 1 (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbInt 30)))))))
+           (snap (en/engine-pub-snap e1)))
+      (where-op-cases-p snap
+        (list (cons "=" (list 2))
+              (cons "!=" (list 1 3))
+              (cons "<>" (list 1 3))
+              (cons "<" (list 1))
+              (cons "<=" (list 1 2))
+              (cons ">" (list 3))
+              (cons ">=" (list 2 3)))))))

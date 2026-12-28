@@ -2551,7 +2551,27 @@
       "tests/stdlib/media/vision_regress_mods/windows_wide.aln"
       "tests/stdlib/media/wav_checked_mods/validation_errors_bounds.aln"
       "tests/stdlib/media/wav_checked_mods/validation_errors_fmt.aln"
-      "tests/stdlib/media/wav_checked_mods/validation_errors_framing.aln"))
+      "tests/stdlib/media/wav_checked_mods/validation_errors_framing.aln"
+      "tests/db_mobile/playground/pages_scenarios_bridge_checks.aln"
+      "tests/db_mobile/playground/pages_scenarios_integrity.aln"
+      "tests/db_mobile/playground/pages_scenarios_kit.aln"
+      "tests/db_mobile/playground/pages_scenarios_panel_checks.aln"
+      "tests/db_mobile/playground/pages_scenarios_panels.aln"
+      "tests/db_mobile/playground/pages_scenarios_races.aln"
+      "tests/db_mobile/playground/pages_scenarios_seal.aln"
+      "tests/db_mobile/query/r2_p2_vector_graphs.aln"
+      "tests/db_mobile/query/r2_p2_vector_kit.aln"
+      "tests/db_mobile/query/r2_p2_vector_review.aln"
+      "tests/db_mobile/query/r2_p2_vector_search.aln"
+      "tests/db_mobile/query/r2_p2_vector_segments.aln"
+      "tests/db_mobile/query/r2_p2_vector_simd.aln"
+      "tests/db_mobile/query/r2_p2_vector_state.aln"
+      "tests/db_mobile/step/sql_migrate_fixtures.aln"
+      "tests/db_mobile/step/sql_migrate_joins.aln"
+      "tests/db_mobile/step/sql_migrate_limits.aln"
+      "tests/db_mobile/step/sql_migrate_plans.aln"
+      "tests/db_mobile/step/sql_migrate_rejects.aln"
+      "tests/db_mobile/step/sql_migrate_resume.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)

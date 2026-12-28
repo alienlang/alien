@@ -1,0 +1,138 @@
+;;; tests/db_mobile/query/r2_p2_vector_review.aln -- Review regressions: bounds of mapped reads, bound IDs, preflight,
+;;; serializers, corrupt rows, ties and Plan 2.
+
+(module r2_p2_vector_review
+  (import result :as res)
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vseg)
+  (import db_mobile.vector_seg_view :as vsv)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_full :as fstep)
+  (import r2_p2_vector_kit :only (with-ok fixture-ok first-failure int-error-p vec-error-p cases-pass-p
+                                  patch-u32-crc open-view build-small-admh mk-range-map ordinal-pks))
+  (import r2_p2_vector_state :only (mk-ready-full export-vector reopen-vector reopen-status legacy-admv admv-count-p
+                                    bound-admh-p))
+  (export test-review-regressions)
+
+  ;; Build the L2 fixture with zero-incarnation tokens from its PKs and generated rows.
+  (def- review-index ((pks (vec i64)) (rows (vec (vec f64))) (m i64) (ef i64) (label str)) -> vseg/AdmvIndex
+    (fixture-ok (vseg/admv-index-build 1 1 (vc/MetricL2) 4 m ef pks rows
+                   (review-tokens pks 0 (vec-make (vec-len pks) (vc/make-vectoken 0 0)))) label))
+
+  ;; Preserve each row's PK in its token.
+  (def- review-tokens ((pks (vec i64)) (i i64) (out (!vec vc/VecToken))) -> (vec vc/VecToken)
+    (if (fx>= i (vec-len pks)) out
+      (review-tokens pks (fx+ i 1) (vec-set out i (vc/make-vectoken (vec-ref pks i) 0)))))
+
+  ;; Only the first 40 of the 200 rows are eligible in the Plan 2 fixture.
+  (def- plan2-rows ((i i64) (rows (!vec (vec f64)))) -> (vec (vec f64))
+    (if (fx>= i (vec-len rows)) rows
+      (let ((row (if (fx< i 40) (vec (f64+ 0.1 (f64* 0.001 (f64 i))) 0.0 0.0 0.0)
+                                (vec (f64+ 5.0 (f64* 0.05 (f64 (fx- i 40)))) 1.0 0.0 0.0))))
+        (plan2-rows (fx+ i 1) (vec-set rows i row)))))
+
+  ;; Keep both review fixtures on the mapped, certified search path.
+  (def- review-view ((idx vseg/AdmvIndex) (id str) (label str)) -> vsv/VectorSegView
+    (fixture-ok (open-view (vseg/admv-encode idx) t t id) label))
+
+  ;; Require the complete expected PK sequence, including its length.
+  (def- hit-pks-p ((hits (list vc/VecHit)) (pks (list i64))) -> bool
+    (cond ((null pks) (null hits)) ((null hits) nil)
+          (t (and (fx= (vc/vechit-pk (car hits)) (car pks)) (hit-pks-p (cdr hits) (cdr pks))))))
+
+  ;; Keep dimension, overlay count and overlay length errors on the same query path.
+  (def- view-bounds-p ((view vsv/VectorSegView)) -> bool
+    (let ((bad (f32-vec-make 2 0.0)) (good (f32-vec-make 4 0.0))
+          (bm (u8-vec-make 25 0)) (short (u8-vec-make 1 0)) (err (vsv/VSEG-ERR-BAD-ARG)))
+      (and (int-error-p (vsv/vseg-score-node view bad 0) err)
+           (int-error-p (vsv/vseg-search view bm 0 bad 5 8 nil nil) err)
+           (cases-pass-p (list -1 201)
+             (lambda ((count i64)) -> bool (int-error-p (vsv/vseg-search view bm count good 5 8 nil nil) err)))
+           (int-error-p (vsv/vseg-search view short 0 good 5 8 nil nil) err))))
+
+  ;; Require the complete expected PK sequence of decoded ADMV entries.
+  (def- entry-pks-p ((entries (list (pair i64 (pair vc/VecToken f32-vec)))) (pks (list i64))) -> bool
+    (cond ((null pks) (null entries)) ((null entries) nil)
+          (t (and (fx= (car (car entries)) (car pks)) (entry-pks-p (cdr entries) (cdr pks))))))
+
+  ;; Mapped ordinal order and heap insertion order both differ from the signed ADMV key order.
+  (def- mapped-export-signed-order-p () -> bool
+    (let* ((idx (review-index (vec 9 -8 3) (vec-make 3 (vec 1.0 0.0 0.0 0.0)) 4 16 "signed-index"))
+           (vw (review-view idx "signed-export" "signed-view")))
+      (with-ok ((mapped (vc/vec-sidecar-from-mapped-view vw 4194304))
+                (mixed (vc/vec-put mapped -2 (vec 1.0 0.0 0.0 0.0) (vc/make-vectoken -2 0)))
+                (raw (vc/vec-seg-encode-checked mixed))
+                (dec (vc/vec-seg-decode raw)))
+        (entry-pks-p (cdr (cdr dec)) (list -8 -2 3 9)))))
+
+  ;; Check mapped reads, bound IDs, certification, preflight, serializers, ties and Plan 2.
+  (def test-review-regressions () -> i64
+    (let* ((st0 (mk-ready-full))
+           (raw10 (build-small-admh (vc/MetricL2) 4 10 nil))
+           (vw10 (fixture-ok (open-view raw10 t nil "vec-import-60-1") "vw10"))
+           (qv4 (f32-vec-make 4 0.0))
+           ;; 6a. OOB ordinal accessors return typed errors and never read out-of-bounds sections.
+           (ok-oob (and (int-error-p (vsv/vseg-read-node-pk vw10 -1) 1)
+                        (int-error-p (vsv/vseg-read-node-pk vw10 10) 1)
+                        (int-error-p (vsv/vseg-read-token vw10 10) 1)
+                        (int-error-p (vsv/vseg-read-row-checked vw10 10) 1)
+                        (int-error-p (vsv/vseg-score-node vw10 qv4 -1) 1)
+                        (int-error-p (vsv/vseg-score-node vw10 qv4 10) 1)
+                        (not (vsv/vseg-base-tomb-p vw10 -1))
+                        (not (vsv/vseg-base-tomb-p vw10 10))))
+           ;; Native export rewrites both IDs. A bound tid over u32 requires the inline ADMV fallback.
+           (r-tid77 (reopen-vector st0 33 77 4194304 nil "vec-import-61-33" raw10 t))
+           (st-t77 (fstep/fullstepout-state r-tid77))
+           (exp77-pr (fstep/full-vec-export-admh-with-state st-t77 33))
+           (st-t77-cert (car exp77-pr))
+           (exp77-pr2 (if (null st-t77-cert) (cons nil (res/Err -1))
+                        (fstep/full-vec-export-admh-with-state st-t77-cert 33)))
+           (ok-tid-rw (and (not (null st-t77-cert))
+                           ;; Second clean export hits cached `lanes-certified = t` -> no state update needed!
+                           (null (car exp77-pr2))
+                           (with-ok ((b (cdr exp77-pr)))
+                             (bound-admh-p b 77 33))))
+           (big-tid 4294967299)
+           (r-btid (reopen-vector st-t77 34 big-tid 4194304 nil "vec-import-62-34" raw10 t))
+           (st-btid (fstep/fullstepout-state r-btid))
+           (r-bt25 (export-vector st-btid 34))
+           (ok-big-tid (and (int-error-p (fstep/full-vec-export-admh st-btid 34) -1)
+                            (not (null (legacy-admv (cdr r-bt25))))))
+           ;; 6c. Duplicate active import-id rejected by full-vec-reopen-ext.
+           (r-dup-imp (reopen-vector st-t77 35 1 4194304 nil "vec-import-61-33" raw10 t))
+           (ok-dup-imp (fx= (reopen-status r-dup-imp) (sc/STATUS-BAD-REQUEST)))
+           ;; 6d. Preflight rejects 4096x4096 padded-slab overflow & oversized inline ADMH without allocating.
+           (ok-preflight (and (not (vseg/admv-preflight-admh-p 4096 4096 67108864))
+                              (not (vseg/admv-preflight-admh-p 10000 384 4194274))
+                              (vseg/admv-preflight-admh-p 10000 384 67108864)))
+           ;; 6e. Public serializers: vec-seg-encode works on mapped-only + mixed sidecars; admv-index-from-shard rejects ShardMapped.
+           (vs-m10 (fixture-ok (vc/vec-sidecar-from-mapped-view vw10 4194304) "m10"))
+           (vs-mix (fixture-ok (vc/vec-put vs-m10 999 (vec 0.5 0.5 0.0 0.0) (vc/make-vectoken 999 1)) "mix"))
+           (ok-ser (and (admv-count-p (vc/vec-seg-encode vs-m10) 10) (admv-count-p (vc/vec-seg-encode vs-mix) 11)
+                        (vec-error-p (vseg/admv-index-from-shard 1 1 (vc/MetricL2) 4 (car (vc/vec-sidecar-shards vs-m10)) (map)) 1)
+                        ;; Legacy vec-rebuild-shards leaves mapped sidecar intact without leaking import-id.
+                        (vc/vec-sidecar-has-mapped-p (vc/vec-rebuild-shards vs-m10))))
+           ;; 6f. Corrupt mapped row in vec-sidecar-get / vec-sidecar-token returns Err VecBadSegment.
+           (raw-neg0 (patch-u32-crc raw10 80 2147483648))
+           (vw-neg0 (fixture-ok (open-view raw-neg0 t nil "vec-import-63-1") "neg0"))
+           (vs-neg0 (fixture-ok (vc/vec-sidecar-from-mapped-view vw-neg0 4194304) "vsn"))
+           (pk0 (res/result-unwrap-or (vsv/vseg-read-node-pk vw-neg0 0) -1))
+           (ok-corrupt-get (and (vec-error-p (vc/vec-sidecar-get vs-neg0 pk0) 6)
+                                (vec-error-p (vc/vec-sidecar-token vs-neg0 pk0) 6)))
+           ;; The stored order of these tied rows differs from their expected PK order.
+           (shuf (vec 500 10 400 20 300 30 200 40 100 50))
+           (tie (review-index shuf (vec-make 10 (vec 1.0 0.0 0.0 0.0)) 4 16 "tidx"))
+           (tvw (review-view tie "vec-import-64-1" "tvw"))
+           (tvs (fixture-ok (vc/vec-sidecar-from-mapped-view tvw 4194304) "tvsm"))
+           (ties (with-ok ((hits (vc/vec-search tvs (vec 1.0 0.0 0.0 0.0) 4 16 nil nil)))
+                   (hit-pks-p hits (list 10 20 30 40))))
+           ;; 40/200 eligible, k=5, ef=6 selects Plan 2.
+           (pks (ordinal-pks 0 1 (vec-make 200 0)))
+           (rows (plan2-rows 0 (vec-make 200 (vec 0.0 0.0 0.0 0.0))))
+           (pvw (review-view (review-index pks rows 8 32 "pidx") "vec-import-65-1" "pvw"))
+           (pvs (fixture-ok (vc/vec-sidecar-from-mapped-view pvw 4194304) "pvsm"))
+           (bridge (with-ok ((hits (vc/vec-search pvs (vec 0.1 0.0 0.0 0.0) 5 6 nil (mk-range-map 1 40 (map)))))
+                     (and (fx= (len hits) 5) (fx= (vc/vechit-pk (car hits)) 1)))))
+      (first-failure (list ok-oob ok-tid-rw ok-big-tid ok-dup-imp ok-preflight
+                           ok-ser ok-corrupt-get ties bridge (view-bounds-p pvw)
+                           (mapped-export-signed-order-p)) 1))))

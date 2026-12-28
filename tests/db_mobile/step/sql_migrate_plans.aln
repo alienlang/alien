@@ -1,0 +1,117 @@
+;;; tests/db_mobile/step/sql_migrate_plans.aln -- Migration plan builders, checkpoint and reopen steps, progress checks
+;;; and the one-operation-at-a-time reference.
+
+(module step.sql_migrate_plans
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sql_migrate :as sm)
+  (import step.sql_migrate_fixtures :only (expect col put-row mk-test-tables commit-ops need-ok commit-staged create))
+  (export apply-legacy apply-resumable one-step step nullable-column checkpoint reopen-checkpoint seed-checkpoint
+          reopen-for-migration reopen-saved migrate-one-at-a-time matches-reference add-column expect-fence
+          engine-error-p progress-is complete-progress-p plan-complete legacy-fence-error empty-engine-at-version
+          bad-resumable-plan-p)
+
+  ;; Migration fixtures use the same free-space budget in both modes.
+  (def apply-legacy ((eng en/Engine) (plan (list sm/MigrationStep))) -> (res/Result sm/MigPlanResult sm/MigErr)
+    (sm/migrate-apply-plan eng plan 16777216))
+  ;; Apply until completion or a checkpoint fence.
+  (def apply-resumable ((eng en/Engine) (plan (list sm/MigrationStep))) -> (res/Result sm/MigPlanOutcome sm/MigErr)
+    (sm/migrate-apply-plan-resumable eng plan 16777216))
+  ;; A single named migration step.
+  (defmacro one-step (version name op &rest ops) `(list (step ,version ,name ,op ,@ops)))
+  ;; Construct a migration step with at least one operation.
+  (defmacro step (version name op &rest ops) `(sm/make-migrationstep ,version ,name (list ,op ,@ops)))
+  ;; A nullable column with the specified type and limit.
+  (def nullable-column ((tid i64) (name str) (cid i64) (ty sym) (limit val/ColLimit)) -> sm/MigrateOp
+    (sm/MigAddNullableCol tid (col name ty t) cid limit))
+  ;; Run the checkpoint protocol and keep its segment to model a host reopening from disk.
+  (def checkpoint ((eng en/Engine)) -> (pair en/Engine str)
+    (let* ((id (fx+ (en/engine-last-ckpt-id eng) 1))
+           (ck (need-ok (en/eng-ckpt-start eng id 16777216) "ckpt-start"))
+           (written (need-ok (en/eng-ckpt-seg-written (en/ckptstartresult-engine ck)) "ckpt-written"))
+           (pub (need-ok (en/eng-on-manifest-published written (en/ckptstartresult-manifest-gen ck)) "ckpt-publish")))
+      (cons (en/manifestpubresult-engine pub) (en/ckptstartresult-seg-bytes ck))))
+  ;; Reconstruct an open-phase engine from the genesis and an optional published checkpoint; its log ends at the cut.
+  (def reopen-checkpoint ((genesis str) (published en/Engine) (segment str)) -> en/Engine
+    (let* ((snap (en/engine-dur-snap published)) (cut (en/engine-cut-lsn published)) (logs (en/engine-listed-logs published))
+           (m (sg/make-manifest (en/engine-manifest-gen published) (en/engine-dur-mode published) (en/engine-dur-class published)
+                                16777216 (en/dbsnap-schema-fp snap) (en/dbsnap-schema-version snap) cut cut
+                                (en/engine-active-log-seq published) nil (en/engine-listed-segs published) logs))
+           (scan (rc/make-replayresult nil cut (list (rc/make-closedlog (car logs) cut)) nil))
+           (eng (need-ok (en/eng-open-for-recovery m scan genesis 0 (en/engine-log-sizes published)
+                           (en/engine-selected-slot published) (en/engine-last-ckpt-id published)
+                           (en/engine-last-log-seq published) nil) "open-recovery")))
+      (if (equal segment "") eng (need-ok (en/eng-load-row-segment eng segment) "load-checkpoint"))))
+  ;; Make matching fixtures for plan execution and the operation-by-operation reference.
+  (def seed-checkpoint ((eng en/Engine)) -> (pair en/Engine str)
+    (checkpoint (commit-ops eng
+      (list (put-row 1 1 (dbt/DbText "us") (dbt/DbText "pro"))
+            (put-row 2 10 (dbt/DbInt 1) (dbt/DbInt 100))))))
+  ;; Checkpoint a seeded engine and start open-phase recovery before the first migration.
+  (def reopen-for-migration ((ts (list val/MobileTable))) -> en/Engine
+    (let* ((cr (create ts 1 2 "SALT0001" "eng-create"))
+           (saved (seed-checkpoint (en/createresult-engine cr))))
+      (reopen-saved (en/createresult-genesis-bytes cr) saved)))
+  ;; Reopen at the cut saved by checkpoint, retaining the original genesis.
+  (def reopen-saved ((genesis str) (saved (pair en/Engine str))) -> en/Engine
+    (reopen-checkpoint genesis (car saved) (cdr saved)))
+  ;; Bypass the plan runner for the reference, checkpointing after each operation.
+  (def migrate-one-at-a-time ((eng en/Engine) (ops (list sm/MigrateOp)) (frames (list str)))
+      -> (pair en/Engine (list str))
+    (if (null ops)
+      (cons eng (reverse frames))
+      (match (car ops)
+        ((sm/MigAddNullableCol tid col cid lim)
+         (let* ((staged (need-ok (en/eng-migrate-add-nullable-col eng tid col cid lim 16777216) "reference stage"))
+                (flushed (commit-staged staged "reference append" "reference flush")))
+           (migrate-one-at-a-time (car (checkpoint flushed)) (cdr ops)
+                                 (cons (en/stageresult-frame-bytes staged) frames)))))))
+  ;; Read the complete row set so schema equality alone cannot hide a rebuild error.
+  (def- table-rows ((snap en/DbSnap) (tid i64)) -> (map i64 dbt/DbRow)
+    (need-ok (en/tablesnap-rows-checked (get (en/dbsnap-tables snap) tid)) "read migrated rows"))
+  ;; Compare the whole schema, both row sets, and the exact WAL bytes in append order.
+  (def matches-reference ((eng en/Engine) (frames (list str)) (ref (pair en/Engine (list str)))) -> bool
+    (let ((a (en/engine-pub-snap eng)) (b (en/engine-pub-snap (car ref))))
+      (and (equal frames (cdr ref))
+           (equal (en/dbsnap-schema-bytes a) (en/dbsnap-schema-bytes b))
+           (equal (table-rows a 1) (table-rows b 1))
+           (equal (table-rows a 2) (table-rows b 2)))))
+  ;; Build a nullable integer operation with a stable column ID for the migration fixtures.
+  (def add-column ((tid i64) (name str) (cid i64)) -> sm/MigrateOp
+    (nullable-column tid name cid 'i64 (val/col-limit-none)))
+  ;; Bind the fields only when the runner stops at a rebuild fence.
+  (defmacro expect-fence (call fields check)
+    `(expect (res/Ok (sm/MigPlanCheckpointNeeded ,@fields)) ,call ,check))
+  ;; Require an exact engine error variant from one migration call.
+  (defmacro engine-error-p (code call)
+    `(expect (res/Err (sm/MigEngineErr (,code))) ,call t))
+  ;; Check per-call progress and the actual engine version at the current cut.
+  (def progress-is ((eng en/Engine) (version i64) (applied i64) (frames (list str))
+                     (want-version i64) (want-applied i64) (want-frames i64)) -> bool
+    (and (fx= version want-version)
+         (fx= (en/dbsnap-schema-version (en/engine-pub-snap eng)) version)
+         (fx= applied want-applied)
+         (fx= (len frames) want-frames)))
+  ;; Check the completed variant's version, applied count, frames and engine version.
+  (def complete-progress-p ((r sm/MigPlanResult) (version i64) (applied i64) (frames i64)) -> bool
+    (progress-is (sm/migplanresult-eng r) (sm/migplanresult-version r) (sm/migplanresult-applied r)
+                 (sm/migplanresult-frames r) version applied frames))
+  ;; Require the completed variant before handing the engine to a caller.
+  (def plan-complete ((eng en/Engine) (plan (list sm/MigrationStep))) -> sm/MigPlanResult
+    (match (need-ok (apply-resumable eng plan) "apply resumable plan")
+      ((sm/MigPlanComplete r) r)
+      ((sm/MigPlanCheckpointNeeded _ _ _ _) (error "expected completed plan"))))
+  ;; Check that the old entry point still reports the rebuild fence as an engine error.
+  (def legacy-fence-error ((eng en/Engine) (plan (list sm/MigrationStep))) -> bool
+    (engine-error-p en/EngRebuildFenceRequired (apply-legacy eng plan)))
+  ;; Open an unseeded database at a given genesis version.
+  (def empty-engine-at-version ((version i64)) -> en/Engine
+    (let ((cr (create (mk-test-tables) version 2 "SALT0001" "eng-create")))
+      (reopen-checkpoint (en/createresult-genesis-bytes cr) (en/createresult-engine cr) "")))
+  ;; Assert a bad plan independently of the schema setup used by each test.
+  (def bad-resumable-plan-p ((eng en/Engine) (plan (list sm/MigrationStep))) -> bool
+    (expect (res/Err (sm/MigBadPlan)) (apply-resumable eng plan) t)))

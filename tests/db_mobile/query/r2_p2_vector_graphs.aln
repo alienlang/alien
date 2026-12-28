@@ -1,0 +1,107 @@
+;;; tests/db_mobile/query/r2_p2_vector_graphs.aln -- Hand-written ADMH snapshots, independent of the production
+;;; encoder: near ties, equal distances and rescore margins.
+
+(module r2_p2_vector_graphs
+  (import binfmt_wire :as wire)
+  (import r2_p2_vector_kit :only (with-crc ordinal-pks))
+  (export push-f32-list mk-near-tie-bad-branch-admh mk-equal-dist-tie-admh mk-tie-pk-vec mk-near-orth-tie-admh
+          mk-rescore-margin-admh)
+
+  ;; Write word lists in wire order. These fixtures build raw snapshots independently of the production encoder.
+  (def- push-u32-list ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (push-u32-list (strbuf-push-u32! sb (car xs)) (cdr xs))))
+
+  ;; Write the common ADMH v1 header for a level-zero graph with f32 lanes.
+  (def- push-admh-header ((sb !strbuf) (dim i64) (metric i64) (m i64) (ef i64)
+                         (n i64) (graph-off i64) (pk-off i64) (tomb-off i64)) -> !strbuf
+    (push-u32-list (strbuf-push-str! sb "ADMH")
+                   (list 1 1 1 dim metric m ef 0 0 n n 80 graph-off pk-off tomb-off 0 1 0 0)))
+
+  ;; Append a short hand-picked lane sequence to a crafted snapshot.
+  (def push-f32-list ((sb !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) sb (push-f32-list (strbuf-push-f32! sb (car xs)) (cdr xs))))
+
+  ;; Build the near-tie graph with duplicate edges at ordinal 2.
+  (def mk-near-tie-bad-branch-admh () -> str
+    (let* ((lanes (strbuf-to-str (push-f32-list (strbuf-new 40)
+                    (list 0.0 1.0 1.0000001192092896 10.0 11.0 12.0 13.0 14.0 15.0 16.0))))
+           (pks (ordinal-pks 0 1 (vec-make 10 0))))
+      (flat-admh 0 4 16 1 pks lanes (list 0 2 3) 5 (list 1 2 0 0 0))))
+
+  ;; Helper: push `n` `(pk, 0, 0)` node_pks entries (24 B each) into `sb`.
+  (def- push-tie-node-pks ((sb !strbuf) (pks (vec i64)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (push-tie-node-pks (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb (vec-ref pks i)) 0) 0) pks (fx+ i 1) n)))
+
+  ;; Helper: push sorted `(pk, ord)` pairs (12 B each) into `sb`.
+  (def- push-tie-spo ((sb !strbuf) (pairs (list (pair i64 i64)))) -> !strbuf
+    (if (null pairs) sb
+      (push-tie-spo (strbuf-push-u32! (strbuf-push-u64! sb (car (car pairs))) (cdr (car pairs))) (cdr pairs))))
+
+  ;; Collect the PK/ordinal entries in their original order for stable sorting.
+  (def- pk-ordinals ((pks (vec i64)) (i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx< i 0) acc (pk-ordinals pks (fx- i 1) (cons (cons (vec-ref pks i) i) acc))))
+
+  ;; Append len copies of a u32 field (also used for f32 1.0's wire bits).
+  (def- repeat-u32 ((sb !strbuf) (n i64) (word i64)) -> !strbuf
+    (if (fx<= n 0) sb (repeat-u32 (strbuf-push-u32! sb word) (fx- n 1) word)))
+
+  ;; Append the short runs of zero padding and tombstone bytes.
+  (def- zero-bytes ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (zero-bytes (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Write an independent level-zero f32 fixture. The CSR prefix contains offsets
+  ;; before the final degree sum, which also fills the remaining isolated nodes.
+  (def- flat-admh ((mc i64) (m i64) (ef i64) (dim i64) (pks (vec i64)) (lanes str)
+                   (prefix (list i64)) (edges i64) (nbrs (list i64))) -> str
+    (let* ((n (vec-len pks)) (goff (fx+ 80 (len lanes)))
+           (levels (fxand (fx+ n 3) -4))
+           (graph-end (fx+ goff (fx+ levels (fx* 4 (fx+ n (fx+ edges 2))))))
+           (pk-off (fxand (fx+ graph-end 7) -8))
+           (tomb-off (fx+ pk-off (fx* n 36)))
+           (tombs (fxshr (fx+ n 7) 3))
+           ((header !strbuf) (push-admh-header (strbuf-new (fx+ tomb-off (fx+ tombs 4)))
+                                dim mc m ef n goff pk-off tomb-off))
+           ((offsets !strbuf) (push-u32-list (zero-bytes (strbuf-push-str! header lanes) levels) prefix))
+           ((adj !strbuf) (push-u32-list (repeat-u32 offsets (fx- (fx+ n 1) (len prefix)) edges) nbrs))
+           ((nodes !strbuf) (push-tie-node-pks (zero-bytes (strbuf-push-u32! adj 0) (fx- pk-off graph-end)) pks 0 n))
+           (by-pk (wire/sort-list (pk-ordinals pks (fx- n 1) nil)
+                    (lambda ((a (pair i64 i64)) (b (pair i64 i64))) -> bool (fx<= (car a) (car b))))))
+      (with-crc (strbuf-to-str (zero-bytes (push-tie-spo nodes by-pk) tombs)))))
+
+  ;; Build identical cosine rows with either an entry-only edge set or a second hop.
+  (def mk-equal-dist-tie-admh ((pks (vec i64)) (nbrs0 (list i64)) (n1-to-2 bool)) -> str
+    (let* ((n (vec-len pks)) (d0 (len nbrs0))
+           (lanes (strbuf-to-str (repeat-u32 (strbuf-new (fx* n 4)) n 1065353216))))
+      (if n1-to-2
+        (flat-admh 1 8 32 1 pks lanes (list 0 d0) (fx+ d0 1) (append nbrs0 (list 2)))
+        (flat-admh 1 8 32 1 pks lanes (list 0) d0 nbrs0))))
+
+  ;; Build PKs 100..100+n-1 with an explicit override for one winning ordinal.
+  (def mk-tie-pk-vec ((n i64) (pos i64) (pk i64)) -> (vec i64)
+    (vec-set (ordinal-pks 0 100 (vec-make n 0)) pos pk))
+
+  ;; Add near-orthogonal rows whose cosine distances tie after rounding.
+  (def- near-orth-lanes ((sb !strbuf) (n i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb)
+      (near-orth-lanes (strbuf-push-f32! (strbuf-push-f32! sb -8.673617379884035e-19) 1.0) (fx- n 1))))
+
+  ;; Emit the dim=2 tie fixture with one edge from PK 10 to PK 1.
+  (def mk-near-orth-tie-admh ((pks (vec i64))) -> str
+    (flat-admh 1 8 32 2 pks (near-orth-lanes (strbuf-new 80) 10) (list 0) 1 (list 1)))
+
+  ;; Helper: push `dim` f32 lanes from `v` into `sb` (tail-rec).
+  (def- push-f32-lanes-t ((sb !strbuf) (v f32-vec) (i i64) (dim i64)) -> !strbuf
+    (if (fx>= i dim) sb (push-f32-lanes-t (strbuf-push-f32! sb (f32-vec-ref v i)) v (fx+ i 1) dim)))
+
+  ;; Helper: push `n` vectors for the L2/IP rescore-margin fixture (ord 15 = winner `vw`, 1..14 = `vl`, else `vfar`).
+  (def- push-rescore-vecs-t ((sb !strbuf) (i i64) (n i64) (vw f32-vec) (vl f32-vec) (vfar f32-vec)) -> !strbuf
+    (if (fx>= i n) sb
+      (let ((v (cond ((fx= i 15) vw) ((and (fx>= i 1) (fx<= i 14)) vl) (t vfar))))
+        (push-rescore-vecs-t (push-f32-lanes-t sb v 0 64) (fx+ i 1) n vw vl vfar))))
+
+  ;; Ordinal 15 is the exact f64 winner (PK 1) despite its worse f32 rank.
+  (def mk-rescore-margin-admh ((mc i64) (vw f32-vec) (vl f32-vec) (vfar f32-vec)) -> str
+    (let* ((pks (mk-tie-pk-vec 80 15 1))
+           (lanes (strbuf-to-str (push-rescore-vecs-t (strbuf-new 20480) 0 80 vw vl vfar))))
+      (flat-admh mc 8 32 64 pks lanes (list 0) 15 (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)))))

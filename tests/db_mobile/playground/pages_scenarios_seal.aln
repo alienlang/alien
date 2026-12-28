@@ -1,0 +1,63 @@
+;;; tests/db_mobile/playground/pages_scenarios_seal.aln -- Races of the lazily loaded seal profile, key wiping and
+;;; tamper verdicts: steps and checks.
+
+(module playground.pages_scenarios_seal
+  (import sjson :as j)
+  (import playground.pages_steps :only (arr bind-step call-step cb db-error ex ex2 jq ov ref rf rf-opt s-out step
+                                        try-step))
+  (import playground.pages_scenarios_kit :only (small-boot s-ctrl inv))
+  (export dsl-seal-race checks-seal)
+
+  ;; Serialize a controller toggleSeal invocation expression (on, optional payload text JSON) for "all".
+  (def- toggle-inv ((on bool) (text str)) -> str
+    (inv "sc" "toggleSeal" (if (equal text "") (list (if on "true" "false")) (list (if on "true" "false") text))))
+
+  ;; Expression: true when any byte of env buffer path p is non-zero.
+  (def- any-nonzero ((p (list str))) -> str
+    (ex "some" (arr (rf p) (jq "b") (ex2 "ne" (ref "b") "0"))))
+
+  ;; Expression constructing AlienDBError('handle-poisoned') for a simulated transport failure.
+  (def- poisoned-error () -> str
+    (db-error "handle-poisoned" "simulated transport failure"))
+
+  ;; Seal races on a shared lazy loader: ON / OFF / ON shares ONE profile_seal.wasm load, fresh random keys per
+  ;; activation are zeroed on OFF, strict auth-failed tamper verdicts (a transport failure is rethrown), leading BOMs
+  ;; survive, and an ON / OFF race ends OFF.
+  (def dsl-seal-race ((wd str)) -> (list str)
+    (let
+      ((loader
+         (cb t nil (list (step "set" (arr (jq "lc")) (jq "n") (ex2 "add" (ref "lc" "n") "1"))
+                                  (step "sleep" (ref "lc" "d")))
+                      (ref "seal") nil))
+          (poisoned (cb t nil (list (step "throw_val" (poisoned-error))) "null" nil))
+          (bom "\"\\ufeffLeading BOM preserved\""))
+      (list (bind-step "lc" "{\"n\":0,\"d\":0}")
+            (s-ctrl "sc" (cat ",\"loadSealWasm\":" loader)) (call-step "" (list "sc" "boot") (small-boot))
+            (s-out "seal-boot" (arr (ref "lc" "n") (ref "sc" "sealLoadedBytes")))
+            (step "set" (arr (jq "lc")) (jq "d") "40")
+            (step "all" (jq "tr") (arr (toggle-inv t (jq "Race payload 1")) (toggle-inv nil "") (toggle-inv t (jq "Race payload final"))))
+            (step "set" (arr (jq "lc")) (jq "d") "0")
+            (s-out "seal-race"
+                   (arr (ref "tr" "0" "enabled") (ref "tr" "1" "enabled") (ref "tr" "2" "enabled") (ref "sc" "sealEnabled") (ref "lc" "n") (ref "tr" "2" "readback") (ex "slice" (arr (ref "tr" "2" "sealedEnv") "0" "4"))))
+            (bind-step "k1" (ref "sc" "_sealCfg" "dekAtRest")) (call-step "kc" (list "k1" "slice"))
+            (call-step "t1" (list "sc" "testSealTamper"))
+            (step "set" (arr (jq "sc") (jq "sealedDb")) (jq "syncOpen") poisoned)
+            (try-step "t2" (list "sc" "testSealTamper"))
+            (step "del" (arr (jq "sc") (jq "sealedDb")) (jq "syncOpen"))
+            (call-step "" (list "sc" "toggleSeal") "false")
+            (s-out "seal-keys" (arr (any-nonzero (list "kc")) (ref "t1" "rejected") (ref "t1" "code") (rf-opt (list "t2" "raw" "code") t) (ref "sc" "sealEnabled") (ex "isNull" (ref "sc" "sealedDb")) (ex "isNull" (ref "sc" "_sealCfg")) (any-nonzero (list "k1"))))
+            (call-step "" (list "sc" "toggleSeal") "true" "\"\\ufeffRe-enabled demo payload\"")
+            (bind-step "fk" (ex2 "bufEq" (ref "kc") (ref "sc" "_sealCfg" "dekAtRest")))
+            (call-step "bw" (list "sc" "writeSealedRecord") bom)
+            (step "all" (jq "r2") (arr (toggle-inv t (jq "transient")) (toggle-inv nil "")))
+            (s-out "seal-fresh" (arr (ref "fk") (ex2 "eq" (ref "bw" "readback") bom) (ref "r2" "0" "enabled") (ref "r2" "1" "enabled") (ref "sc" "sealEnabled") (ex "isNull" (ref "sc" "sealedDb"))))
+            (call-step "" (list "sc" "dispose")))))
+
+  ;; Seal race checks over decoded outputs o.
+  (def checks-seal ((o any)) -> (list any)
+    (list (cons "seal-boot" (equal (j/encode (ov o "seal-boot")) "[0,0]"))
+          (cons "seal-race" (equal (j/encode (ov o "seal-race"))
+                                   "[true,false,true,true,1,\"Race payload final\",[65,68,77,69]]"))
+          (cons "seal-keys" (equal (j/encode (ov o "seal-keys"))
+                                   "[true,true,\"auth-failed\",\"handle-poisoned\",false,true,true,false]"))
+          (cons "seal-fresh" (equal (j/encode (ov o "seal-fresh")) "[false,true,true,false,false,true]")))))

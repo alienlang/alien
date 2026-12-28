@@ -1,0 +1,141 @@
+;;; tests/db_mobile/step/sql_migrate_resume.aln -- Plans that complete: validation, idempotent re-runs, and resuming at
+;;; a fence after a close or a crash.
+
+(module step.sql_migrate_resume
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.engine :as en)
+  (import db_mobile.log :as lg)
+  (import db_mobile.sql_migrate :as sm)
+  (import step.sql_migrate_fixtures :only (expect put-row mk-test-tables commit-ops need-ok error-code-p))
+  (import step.sql_migrate_plans :only (apply-legacy apply-resumable one-step step nullable-column checkpoint
+                                        seed-checkpoint reopen-for-migration reopen-saved migrate-one-at-a-time
+                                        matches-reference add-column expect-fence progress-is complete-progress-p
+                                        plan-complete legacy-fence-error empty-engine-at-version
+                                        bad-resumable-plan-p))
+  (export g1-migrations two-migration-steps multi-op-step migrate-empty-tables resume-canonical-column
+          multi-frame-fence)
+
+  ;;; Group 1: Declarative versioned schema migration validation, section 6.9 open-time apply, and idempotent re-run.
+  (def g1-migrations () -> bool
+    (let* ((ro0 (reopen-for-migration (mk-test-tables)))
+           (bio (nullable-column 1 "bio" 4 'str (val/col-limit-bytes 128)))
+           (note (nullable-column 1 "note" 4 'str (val/col-limit-bytes 128)))
+           (m-bad-order (list (step 3 "v3" bio) (step 2 "v2" (add-column 1 "age" 5))))
+           (rej-order (error-code-p 2 (sm/migrate-validate-plan m-bad-order) sm/mig-err-code))
+           (m-jump (one-step 3 "jump_v3" (add-column 1 "jump" 88)))
+           (rej-jump (error-code-p 1 (apply-legacy ro0 m-jump) sm/mig-err-code))
+           (plan (list (step 1 "initial_already_applied" (add-column 1 "skip_me" 99)) (step 2 "add_users_note" note))))
+      (match (apply-legacy ro0 plan)
+        ((res/Err _) nil)
+        ((res/Ok r1)
+         (let ((e1 (sm/migplanresult-eng r1)))
+           (and rej-order rej-jump
+                (fx= (sm/migplanresult-applied r1) 1)
+                (fx= (sm/migplanresult-version r1) 2)
+                (fx= (len (sm/migplanresult-frames r1)) 1)
+                ;; Re-running the same plan is a 100% idempotent no-op (applied = 0, version stays 2).
+                (expect (res/Ok r2) (apply-legacy e1 plan)
+                  (and (fx= (sm/migplanresult-applied r2) 0) (fx= (sm/migplanresult-version r2) 2)
+                       (null (sm/migplanresult-frames r2))))
+                ;; Migrated existing rows now have 4 columns with NULL in the new column.
+                (expect (res/Ok rw) (en/eng-get-row e1 1 1)
+                  (and (not (null rw)) (fx= (vec-len (dbt/dbrow-vals rw)) 4)))))))))
+  ;; Decode the saved WAL frames and replay only those bytes into a fresh recovery engine.
+  (def- replay-migration-frames ((eng en/Engine) (frames (list str))) -> en/Engine
+    (if (null frames)
+      eng
+      (let ((fb (car frames)))
+        (match (lg/adml-next fb 0 (en/engine-active-log-salt eng) (en/engine-next-lsn eng))
+          ((lg/NextFrame fr)
+           (replay-migration-frames
+             (need-ok (en/eng-apply-replay-frame eng (lg/frame-opcode fr) (lg/frame-lsn fr)
+                                                (lg/adml-frame-payload fb fr)) "replay saved frame")
+             (cdr frames)))
+          (_ (error "decode saved frame"))))))
+  ;; Start at the same checkpoint, then resume after close or after replaying the durable WAL.
+  (def two-migration-steps ((cr en/CreateResult) (crash bool)) -> bool
+    (let* ((genesis (en/createresult-genesis-bytes cr))
+           (initial (seed-checkpoint (en/createresult-engine cr)))
+           (eng (reopen-saved genesis initial))
+           (a (add-column 1 "note" 4))
+           (b (add-column 1 "age" 5))
+           (plan (list (sm/make-migrationstep 2 "note" (list a)) (sm/make-migrationstep 3 "age" (list b))))
+           (ref (migrate-one-at-a-time eng (list a b) nil)))
+      (expect-fence (apply-resumable eng plan) (after-first applied version frames)
+        (and (progress-is after-first version applied frames 2 1 1)
+             (legacy-fence-error eng plan)
+             (let* ((replayed (if crash
+                                (replay-migration-frames (reopen-saved genesis initial) frames)
+                                after-first))
+                    (retry (apply-resumable replayed plan))
+                    (saved (checkpoint replayed))
+                    (resume (if crash (car saved) (reopen-saved genesis saved)))
+                    (last (plan-complete resume plan))
+                    (done (plan-complete (sm/migplanresult-eng last) plan)))
+               (and (expect (res/Ok (sm/MigPlanCheckpointNeeded e n v fs)) retry (progress-is e v n fs 2 0 0))
+                    (complete-progress-p last 3 1 1)
+                    (complete-progress-p done 3 0 0)
+                    (matches-reference (sm/migplanresult-eng done) (append frames (sm/migplanresult-frames last)) ref)))))))
+  ;; Check progress at each operation boundary and compare the final result with the reference.
+  (def- check-multi-op ((eng en/Engine) (plan (list sm/MigrationStep)) (ref (pair en/Engine (list str)))
+                        (version i64) (target i64) (frames (list str))) -> bool
+    (match (apply-resumable eng plan)
+      ((res/Ok (sm/MigPlanCheckpointNeeded e n v fs))
+       (and (fx< version target) (progress-is e v n fs version 0 1)
+            (check-multi-op (car (checkpoint e)) plan ref (fx+ version 1) target (append frames fs))))
+      ((res/Ok (sm/MigPlanComplete r))
+       (let ((e (sm/migplanresult-eng r)) (fs (sm/migplanresult-frames r)))
+         (and (fx= version target)
+              (complete-progress-p r target 1 1)
+              (matches-reference e (append frames fs) ref))))
+      (_ nil)))
+  ;; Resume at every operation boundary within a single step, including across tables.
+  (def multi-op-step ((eng en/Engine) (ops (list sm/MigrateOp))) -> bool
+    (let* ((target (fx+ 1 (len ops)))
+           (plan (list (sm/make-migrationstep target "multi-op" ops))))
+      (check-multi-op eng plan (migrate-one-at-a-time eng ops nil) 2 target nil)))
+  ;; Empty tables need no fence, and both entry points return identical results in one call.
+  (def migrate-empty-tables () -> bool
+    (let* ((eng (empty-engine-at-version 1))
+           (ops (list (add-column 1 "note" 4) (add-column 2 "age" 4)))
+           ;; A published step need not describe a contiguous interval or name existing tables.
+           (plan (list (step 1 "historical step" (add-column 99 "old" 4) (add-column 99 "older" 5))
+                       (sm/make-migrationstep 3 "empty tables" ops)))
+           (r (plan-complete eng plan))
+           (legacy (need-ok (apply-legacy eng plan) "legacy one-call migration")))
+      (and (equal legacy r)
+           (complete-progress-p r 3 1 2)
+           (matches-reference (sm/migplanresult-eng r) (sm/migplanresult-frames r)
+                              (migrate-one-at-a-time eng ops nil)))))
+  ;; A canonical schema reload preserves equivalent type aliases and active limits in a partial step.
+  (def resume-canonical-column ((cr en/CreateResult)) -> bool
+    (let* ((genesis (en/createresult-genesis-bytes cr))
+           (initial (seed-checkpoint (en/createresult-engine cr)))
+           (eng (reopen-saved genesis initial))
+           (col (dbt/make-coldef "note" 'text t ""))
+           (note (sm/MigAddNullableCol 1 col 4 (val/make-collimit t 64 nil -1 1)))
+           (age (add-column 1 "age" 5))
+           (plan (one-step 3 "canonical note" note age))
+           (ref (migrate-one-at-a-time eng (list note age) nil)))
+      (expect-fence (apply-resumable eng plan) (e _ _ frames)
+        (let* ((saved (checkpoint e))
+               (reopened (reopen-saved genesis saved))
+               (changed (one-step 3 "changed byte limit" (sm/MigAddNullableCol 1 col 4 (val/col-limit-bytes 65)) age))
+               (r (plan-complete reopened plan)))
+          (and (bad-resumable-plan-p reopened changed)
+               (matches-reference (sm/migplanresult-eng r) (append frames (sm/migplanresult-frames r)) ref))))))
+  ;; Two empty-table operations and one rebuild must return all three WAL frames in append order at the fence.
+  (def multi-frame-fence ((cr en/CreateResult)) -> bool
+    (let* ((saved (checkpoint (commit-ops (en/createresult-engine cr)
+                    (list (put-row 2 10 (dbt/DbInt 1) (dbt/DbInt 100))))))
+           (eng (reopen-saved (en/createresult-genesis-bytes cr) saved))
+           (note (add-column 1 "note" 4)) (extra (add-column 1 "extra" 5))
+           (ship (add-column 2 "ship" 4)) (age (add-column 1 "age" 6))
+           (plan (list (sm/make-migrationstep 3 "users" (list note extra))
+                       (sm/make-migrationstep 4 "orders" (list ship))
+                       (sm/make-migrationstep 5 "finish users" (list age))))
+           (ref (migrate-one-at-a-time eng (list note extra ship) nil)))
+      (expect-fence (apply-resumable eng plan) (e n v frames)
+        (and (progress-is e v n frames 4 2 3) (matches-reference e frames ref))))))

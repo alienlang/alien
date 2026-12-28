@@ -1,0 +1,187 @@
+;;; tests/db_mobile/playground/pages_scenarios_integrity.aln -- Steps for buildTree refusals, module integrity, the
+;;; core bridge, the C-ABI, the in-memory OPFS provider, tampered fetches and empty module sources.
+
+(module playground.pages_scenarios_integrity
+  (import playground.pages_steps :only (alien-code arr bi bind-step call-step cb ex ex2 ja jq jqs out-code ref
+                                        rf-opt s-out step try-step))
+  (import str :as s)
+  (import playground.pages_scenarios_kit :only (base-opts-m))
+  (export dsl-integrity dsl-bridge dsl-cabi dsl-buildtree dsl-opfs dsl-fetch-integrity dsl-empty-src)
+
+  ;; Return a manifest module meta literal for module key with a zeroed SHA-256 digest.
+  (def- zero-meta ((key str)) -> str
+    (cat "{\"bytes\":" (ref "mf" "modules" key "bytes") ",\"sha256\":" (jq (s/repeat "0" 64)) "}"))
+
+  ;; Integrity steps for one module key bound as env var v: accepted, truncated, and digest-mismatched.
+  (def- dsl-integrity-one ((key str) (v str)) -> (list str)
+    (let ((meta (ref "mf" "modules" key))
+          (lbl (jq (cat key ".wasm"))))
+      (list (call-step (cat "ok_" v) (list "app" "verifyWasmIntegrity") (ref v) meta lbl)
+            (s-out (cat "sha_" v)
+                   (ex2 "eq" (ref (cat "ok_" v) "sha256") (ref "mf" "modules" key "sha256")))
+            (try-step (cat "cut_" v) (list "app" "verifyWasmIntegrity") (ex "slice" (arr (ref v) "0" "100")) meta lbl)
+            (out-code (cat "cut_" v) (cat "cut_" v))
+            (try-step (cat "z_" v) (list "app" "verifyWasmIntegrity") (ref v) (zero-meta key) lbl)
+            (out-code (cat "z_" v) (cat "z_" v)))))
+
+  ;; Integrity + load steps: 3 modules, missing metadata, zero pre-verify instantiation, the TOCTOU-immune owned
+  ;; snapshot, already-loaded mismatch, and Wasm manifest validation.
+  (def dsl-integrity () -> (list str)
+    (let ((bad-load (cat "{\"expectedMeta\":" (zero-meta "playground_core") "}")))
+      (append (dsl-integrity-one "profile_full" "full") (dsl-integrity-one "profile_seal" "seal")
+              (dsl-integrity-one "playground_core" "core")
+              (list (try-step "nm" (list "app" "verifyWasmIntegrity") (ref "core") "null" (jq "core"))
+                    (out-code "nometa" "nm")
+                    (call-step "" (list "app" "initPlaygroundCore") "null")
+                    (try-step "hb" (list "app" "ensurePlaygroundCoreLoaded") (cat "{\"bytes\":" (ref "core") ",\"expectedMeta\":" (zero-meta "playground_core")
+                                  "}"))
+                    (out-code "badbytes" "hb")
+                    (call-step "h0" (list "app" "hasPlaygroundCore")) (s-out "has0" (ref "h0"))
+                    (call-step "mut" (list "core" "slice"))
+                    (step "start" (jq "vp") (ja (jqs (list "app" "verifyWasmIntegrity") nil)) (arr (ref "mut") (ref "mf" "modules" "playground_core") (jq "playground_core.wasm")))
+                    (step "set" (arr (jq "mut")) "0" (ex2 "bitxor" (ref "core" "0") "255"))
+                    (step "await" (jq "vr") (ref "vp"))
+                    (s-out "toctou" (ex2 "eq" (ref "vr" "owned" "0") (ref "core" "0")))
+                    (call-step "" (list "app" "ensurePlaygroundCoreLoaded") (cat "{\"bytes\":" (ref "core") ",\"expectedMeta\":"
+                                   (ref "mf" "modules" "playground_core") "}"))
+                    (call-step "h1" (list "app" "hasPlaygroundCore")) (s-out "has1" (ref "h1"))
+                    (try-step "hb2" (list "app" "ensurePlaygroundCoreLoaded") bad-load) (out-code "loaded-bad" "hb2")
+                    (call-step "vm1" (list "app" "validateManifest") (ref "mf"))
+                    (s-out "vm-ok" (ex "isNull" (ref "vm1")))
+                    (call-step "vm2" (list "app" "validateManifest") "{\"schema\":\"wrong\"}")
+                    (s-out "vm-bad" (ex "isNull" (ref "vm2")))))))
+
+  ;; Bridge steps: exact {"$bi"} revival, unit-L2 embeddings, the 140 KiB temporary-span token, scratch-cap parity,
+  ;; the full-u64 ADMC frame, hex previews past 64 KiB, and unknown view refusal.
+  (def dsl-bridge () -> (list str)
+    (list (call-step "rb" (list "JSON" "parse") (jq "{\"a\":\"42n\",\"b\":{\"$bi\":\"42\"},\"c\":{\"$bi\":\"42\",\"x\":1}}") (ref "app" "reviveBig"))
+          (s-out "rb" (arr (ex "typeof" (ref "rb" "a")) (ex "typeof" (ref "rb" "b")) (ref "rb" "b") (ex "typeof" (ref "rb" "c")) (ref "rb" "c" "x")))
+          (call-step "e1" (list "app" "embedText32") (jq "offline encrypted sync")) (s-out "e1" (ref "e1"))
+          (call-step "e2" (list "app" "embedText32") (ex2 "rep" (jq "a") "140000"))
+          (s-out "e2" (ref "e2"))
+          (call-step "e3" (list "app" "embedText32") (ex2 "cat" (ex2 "rep" (jq " ") "131070") (jq "encrypt")))
+          (call-step "e4" (list "app" "embedText32") (jq "encrypt"))
+          (s-out "e34" (arr (ref "e3") (ref "e4")))
+          (call-step "fr" (list "app" "makeSampleAdmcFrame") (bi "9223372036854775815") "1")
+          (s-out "frame" (ref "fr"))
+          (call-step "hx" (list "app" "formatHexPreview") (ref "fr") "16") (s-out "hex" (ref "hx"))
+          (call-step "hz" (list "app" "formatHexPreview") (ex "u8" (ex "fill" "[100000,0]")) "32")
+          (s-out "hexbig" (ref "hz"))
+          (try-step "pv" (list "app" "playgroundView") (jq "nope") "{}") (out-code "view" "pv")))
+
+  ;; Write byte list expr bytes into the raw core instance memory at env pointer p.
+  (def- put-bytes ((p str) (bytes str)) -> (list str)
+    (list (step "new" (jq "vw") (arr (jq "Uint8Array")) (arr (ref "ex" "memory" "buffer") (ref p) (ex "len" bytes)))
+          (call-step "" (list "vw" "set") bytes)))
+
+  ;; Validate byte list expr bytes as text kind n through the raw core C-ABI, emitting the return code under k.
+  (def- validate-steps ((k str) (bytes str) (n str)) -> (list str)
+    (append (put-bytes "p" bytes)
+            (list (call-step "rc" (list "ex" "pg_validate_text_input") n (ref "p") (ex "len" bytes) (ref "o") "512")
+                  (s-out k (ref "rc")))))
+
+  ;; Direct C-ABI steps: ABI v4, invalid UTF-8 refusal, and zero sealed-plaintext copies left in linear memory.
+  (def dsl-cabi () -> (list str)
+    (let ((canary (ex "utf8" (jq "CANARY_SECRET_ZERO_HEAP_COPY_9F3A7C1D_XY")))
+          (mem (ref "ex" "memory" "buffer")))
+      (append
+        (list (step "wasm_mod" (jq "cm") (ref "core")) (step "wasm_inst" (jq "ci") (ref "cm") "{}")
+                    (bind-step "ex" (ref "ci" "exports"))
+                    (call-step "i0" (list "ex" "alien_lib_init")) (call-step "v0" (list "ex" "pg_version"))
+                    (s-out "abi" (arr (ref "i0") (ref "v0")))
+                    (call-step "p" (list "ex" "alien_wasm_alloc") "33792")
+                    (call-step "o" (list "ex" "alien_wasm_alloc") "1024"))
+              (validate-steps "u1" (ex "u8" "[255]") "0") (validate-steps "u2" (ex "u8" "[192,128]") "0")
+              (validate-steps "u3" (ex "u8" "[237,160,128]") "0") (validate-steps "canary" canary "0")
+              (list (call-step "" (list "vw" "fill") "0")
+                    (step "new" (jq "vo") (arr (jq "Uint8Array")) (arr mem (ref "o") (ex "len" canary)))
+                    (call-step "" (list "vo" "fill") "0")
+                    (call-step "mb" (list "Buffer" "from") mem)
+                    (call-step "ix" (list "mb" "indexOf") canary) (s-out "leak" (ref "ix"))
+                    (call-step "" (list "ex" "alien_wasm_free") (ref "o") "1024")
+                    (call-step "" (list "ex" "alien_wasm_free") (ref "p") "33792")))))
+
+  ;; Core render specs buildTree must refuse: foreign tags and namespaces, inline handlers, styles, srcdoc, file inputs,
+  ;; script / data URLs (also behind leading or embedded control characters), and unknown events.
+  (def- refused-specs () -> (list str)
+    (list "{\"g\":\"script\"}" "{\"g\":\"svg\"}" "{\"g\":\"div\",\"at\":{\"onclick\":\"x\"}}"
+          "{\"g\":\"div\",\"at\":{\"style\":\"x\"}}" "{\"g\":\"input\",\"at\":{\"type\":\"file\"}}"
+          "{\"g\":\"span\",\"at\":{\"id\":\" javascript:x\"}}" "{\"g\":\"div\",\"at\":{\"srcdoc\":\"x\"}}"
+          "{\"g\":\"span\",\"at\":{\"aria-label\":\"data:x\"}}"
+          "{\"g\":\"span\",\"at\":{\"id\":\"java\\tscript:x\"}}" "{\"g\":\"p\",\"ns\":\"math\"}"
+          "{\"g\":\"div\",\"ns\":\"\"}" "{\"g\":\"#t\",\"t\":\"x\",\"ns\":\"svg2\"}"
+          "{\"g\":\"svg\",\"ns\":\"svg\",\"k\":[{\"g\":\"foreignObject\"}]}"
+          "{\"g\":\"rect\",\"ns\":\"svg\",\"at\":{\"href\":\"#\"}}"
+          "{\"g\":\"button\",\"a\":\"sync\",\"on\":\"mouseover\"}"))
+
+  ;; Try buildTree on each spec of specs (numbered from i) as bt<i>, collecting the AlienDBError code expressions.
+  (def- refusal-steps ((specs (list str)) (i i64) (steps (list str)) (acc (list str))) -> (pair (list str) (list str))
+    (if (null specs)
+      (cons (reverse steps) (reverse acc))
+      (let ((k (cat "bt" (str i))))
+        (refusal-steps (cdr specs) (fx+ i 1) (cons (try-step k (list "app" "buildTree") (car specs) "null") steps)
+                       (cons (alien-code k) acc)))))
+
+  ;; buildTree refusal steps over the shim's fake document (installed as the global document, then removed).
+  (def dsl-buildtree () -> (list str)
+    (let ((pr (refusal-steps (refused-specs) 0 nil nil))
+          (doc (arr (jq "global"))))
+      (append (list (step "mk" (jq "fdoc") (jq "fake_doc") "{}")
+                    (step "set" doc (jq "document") (ref "fdoc")))
+              (car pr) (list (step "del" doc (jq "document")) (s-out "refused" (ja (cdr pr)))))))
+
+  ;; In-memory OPFS provider steps: geometric-growth append, truncate down / up, and zero-filled regrowth.
+  (def dsl-opfs () -> (list str)
+    (list (call-step "pv" (list "app" "createInMemoryOpfsProvider"))
+          (call-step "rt" (list "pv" "storage" "getDirectory"))
+          (call-step "fh" (list "rt" "getFileHandle") (jq "geom.bin") "{\"create\":true}")
+          (call-step "sh" (list "fh" "createSyncAccessHandle"))
+          (step "for" (jq "i") "0" "200" (arr (call-step "" (list "sh" "write") (ex "u8" (ex "fill" "[64,90]")) (cat "{\"at\":" (ex2 "mul" (ref "i") "64") "}"))))
+          (call-step "z1" (list "sh" "getSize")) (call-step "" (list "sh" "truncate") "100")
+          (call-step "z2" (list "sh" "getSize")) (call-step "" (list "sh" "truncate") "200")
+          (step "new" (jq "ob") (arr (jq "Uint8Array")) "[200]")
+          (call-step "nr" (list "sh" "read") (ref "ob") "{\"at\":0}")
+          (s-out "opfs"
+                 (arr (ref "z1") (ref "z2") (ref "nr") (ref "ob" "99") (ref "ob" "100")))
+          (call-step "" (list "sh" "close"))))
+
+  ;; Uncached integrity failures behind a mock fetch: tampered core / full digests (the tampered full bytes are never
+  ;; cached) and a tampered codec digest with and without codec bytes.
+  (def dsl-fetch-integrity () -> (list str)
+    (let* ((zero (jq (s/repeat "0" 64)))
+           (bad-codec (cat "{\"codec\":" (ex2 "spread" (ref "mf" "codec") (cat "{\"sha256\":" zero "}"))
+                           "}"))
+           (src
+             (ex "cond"
+                 (arr (ex2 "includes" (ref "url") (jq "playground_core")) (ref "core") (ref "full"))))
+           (resp (cat "{\"ok\":true,\"status\":200,\"arrayBuffer\":"
+                      (ex "afn" (arr "[]" "[]" (cat "{\"$r\":[" (ex2 "slice" src "0") ",\"buffer\"]}")))
+                      "}")))
+      (list
+        (step "set" (arr (jq "global")) (jq "fetch") (ex "afn" (arr (arr (jq "url")) "[]" resp)))
+            (call-step "bm" (list "global" "structuredClone") (ref "mf"))
+            (step "set" (ja (jqs (list "bm" "modules" "profile_full") nil)) (jq "sha256") zero)
+            (step "set" (ja (jqs (list "bm" "modules" "playground_core") nil)) (jq "sha256") zero)
+            (step "new" (jq "cb") (ja (jqs (list "app" "PlaygroundController") nil)) (arr (cat "{\"manifest\":" (ref "bm") ",\"coreWasmUrl\":\"mock://core\","
+                                           "\"fullWasmUrl\":\"mock://full\",\"preferOpfsWorker\":false}")))
+            (try-step "f1" (list "cb" "_ensureCoreWasm")) (try-step "f2" (list "cb" "_ensureFullWasmBytes"))
+            (bind-step "bc" (ex2 "spread" (ref "mf") bad-codec))
+            (step "new" (jq "k1") (ja (jqs (list "app" "PlaygroundController") nil)) (arr (base-opts-m "bc" ",\"codecWasmBytes\":null")))
+            (step "new" (jq "k2") (ja (jqs (list "app" "PlaygroundController") nil)) (arr (base-opts-m "bc" "")))
+            (try-step "f4" (list "k1" "_ensureCodecWasm")) (try-step "f5" (list "k2" "_ensureCodecWasm"))
+            (s-out "fetch-int" (arr (rf-opt (list "f1" "raw" "code") t) (rf-opt (list "f2" "raw" "code") t) (ex "isNull" (ref "cb" "_fullWasmBytes")) (rf-opt (list "f4" "raw" "code") t) (rf-opt (list "f5" "raw" "code") t)))
+            (step "set" (arr (jq "global")) (jq "fetch") (ref "fetch")))))
+
+  ;; Steps building controller c over the bundle manifest plus raw members extra, then trying its method m as c + "r".
+  (def- src-try ((c str) (extra str) (m str)) -> (list str)
+    (list (step "new" (jq c) (ja (jqs (list "app" "PlaygroundController") nil)) (arr (cat "{\"manifest\":" (ref "mf") extra "}")))
+          (try-step (cat c "r") (list c m))))
+
+  ;; Empty module sources fail as AlienDBErrors (never a TypeError): an empty full / seal URL is a missing source,
+  ;; while a configured seal loader yielding null or undefined fails integrity.
+  (def dsl-empty-src () -> (list str)
+    (append (src-try "es1" ",\"fullWasmUrl\":\"\"" "_ensureFullWasmBytes")
+            (src-try "es2" ",\"sealWasmUrl\":\"\"" "_loadSealWasmOnce")
+            (src-try "es3" (cat ",\"loadSealWasm\":" (cb t nil nil "null" nil)) "_loadSealWasmOnce")
+            (src-try "es4" (cat ",\"loadSealWasm\":" (cb t nil nil "{\"$undef\":1}" nil)) "_loadSealWasmOnce")
+            (list (s-out "empty-src" (arr (alien-code "es1r") (alien-code "es2r") (alien-code "es3r") (alien-code "es4r")))))))
