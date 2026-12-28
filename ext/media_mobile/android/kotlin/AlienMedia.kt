@@ -38,7 +38,6 @@ object AlienMedia {
         fun xmpUtf8OrNull(): String? = try {
             xmp?.takeUnless { it.isEmpty() }?.decodeToString(throwOnInvalidSequence = true)
         } catch (_: java.nio.charset.CharacterCodingException) { null }
-
     }
 
     private fun toImage(pixels: ByteArray, m: IntArray) =
@@ -47,6 +46,12 @@ object AlienMedia {
     /** A native call gives null or 0 and no exception when the runtime could not run it (out of memory or stack). */
     private fun <T : Any> attached(result: T?): T =
         checkNotNull(result) { "amm_error=8: amm: the runtime could not run this call (out of memory or stack)" }
+
+    /** Runs a native image call that fills the six metadata ints of a DecodedImage. */
+    private fun image(call: (IntArray) -> ByteArray?): DecodedImage {
+        val m = IntArray(6)
+        return toImage(attached(call(m)), m)
+    }
 
     fun abiVersion(): Int = attached(nativeAbiVersion().takeIf { it != 0 })
     fun exifOrientation(data: ByteArray): Int = attached(nativeExifOrientation(data).takeIf { it != 0 })
@@ -58,10 +63,8 @@ object AlienMedia {
      */
     fun shutdown(): Int = nativeShutdown()
 
-    fun decode(data: ByteArray, autoOrient: Boolean = true): DecodedImage {
-        val m = IntArray(6)
-        return toImage(attached(nativeDecode(data, autoOrient, m)), m)
-    }
+    fun decode(data: ByteArray, autoOrient: Boolean = true): DecodedImage =
+        image { nativeDecode(data, autoOrient, it) }
 
     fun encode(pixels: ByteArray, width: Int, height: Int, pixelFormat: Int, format: Int, quality: Int = 75): ByteArray =
         attached(nativeEncode(pixels, width, height, pixelFormat, format, quality))
@@ -74,25 +77,16 @@ object AlienMedia {
                          info[5] != 0, info[6] != 0, info[7])
     }
 
-    fun decodeRegion(data: ByteArray, x: Int, y: Int, width: Int, height: Int): DecodedImage {
-        val m = IntArray(6)
-        return toImage(attached(nativeDecodeRegion(data, x, y, width, height, m)), m)
-    }
+    fun decodeRegion(data: ByteArray, x: Int, y: Int, width: Int, height: Int): DecodedImage =
+        image { nativeDecodeRegion(data, x, y, width, height, it) }
 
     fun extractMeta(data: ByteArray): MediaMeta {
         val slots = attached(nativeExtractMeta(data))
         return MediaMeta(icc = slots[0], exif = slots[1], xmp = slots[2])
     }
 
-    fun decodeThumbnail(
-        data: ByteArray,
-        maxWidth: Int,
-        maxHeight: Int,
-        autoOrient: Boolean = true,
-    ): DecodedImage {
-        val m = IntArray(6)
-        return toImage(attached(nativeDecodeThumbnail(data, maxWidth, maxHeight, autoOrient, m)), m)
-    }
+    fun decodeThumbnail(data: ByteArray, maxWidth: Int, maxHeight: Int, autoOrient: Boolean = true): DecodedImage =
+        image { nativeDecodeThumbnail(data, maxWidth, maxHeight, autoOrient, it) }
 
     /** The embedded preview can show different content from the main image. */
     fun decodeThumbnail(

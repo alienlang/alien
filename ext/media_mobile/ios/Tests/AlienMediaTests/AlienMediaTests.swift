@@ -43,17 +43,27 @@ final class AlienMediaTests: XCTestCase {
     }
 
     private static func expectProfileDisabled(_ ctx: String, _ body: () throws -> Any) {
-        expectErr(ctx, {
-            if case .profileDisabled = $0 { return true }
-            return false
-        }, body)
+        expectErr(ctx, { if case .profileDisabled = $0 { true } else { false } }, body)
     }
 
     private static func expectInvalidArg(_ ctx: String, nonEmpty: Bool = false, _ body: () throws -> Any) {
-        expectErr(ctx, {
-            if case .invalidArg(let m) = $0 { return !nonEmpty || !m.isEmpty }
-            return false
-        }, body)
+        expectErr(ctx, { if case .invalidArg(let m) = $0 { !nonEmpty || !m.isEmpty } else { false } }, body)
+    }
+
+    /// Packed pixels in row order, with one channel array per (x, y).
+    private static func pixels(_ w: Int, _ h: Int, _ pixel: (Int, Int) -> [UInt8]) -> Data {
+        var data = Data()
+        for y in 0..<h { for x in 0..<w { data.append(contentsOf: pixel(x, y)) } }
+        return data
+    }
+
+    /// The typed helpers of one metadata value: presence of ICC, EXIF and XMP, then the derived fields.
+    private static func checkMetaHelpers(_ m: AlienMediaMeta, has: [Bool], total: Int, xmp: String?, orientation: Int32,
+                                         file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual([m.hasIcc, m.hasExif, m.hasXmp], has, file: file, line: line)
+        XCTAssertEqual(m.totalBytes, total, file: file, line: line)
+        XCTAssertEqual(m.xmpString, xmp, file: file, line: line)
+        XCTAssertEqual(m.exifOrientation, orientation, file: file, line: line)
     }
 
     private static func injectJpegMeta(_ jpg: Data, orientation: UInt8, preview: Data? = nil) -> Data {
@@ -125,37 +135,20 @@ final class AlienMediaTests: XCTestCase {
             Self.expectProfileDisabled("probe empty") { try AlienMedia.probe(Data()) }
             return
         }
-        let pngP = try AlienMedia.probe(Self.tinyPng)
-        XCTAssertEqual(pngP.format, .png)
-        XCTAssertEqual(pngP.width, 1)
-        XCTAssertEqual(pngP.height, 1)
-        XCTAssertEqual(pngP.channels, 4)
-        XCTAssertEqual(pngP.bitDepth, 8)
-        XCTAssertFalse(pngP.interlaced)
-        XCTAssertFalse(pngP.progressive)
-        XCTAssertEqual(pngP.orientation, 1)
-
-        let gifP = try AlienMedia.probe(Self.minimalGif)
-        XCTAssertEqual(gifP.format, .gif)
-        XCTAssertEqual(gifP.width, 4)
-        XCTAssertEqual(gifP.height, 3)
-
-        let bmpP = try AlienMedia.probe(Self.minimalBmp)
-        XCTAssertEqual(bmpP.format, .bmp)
-        XCTAssertEqual(bmpP.width, 2)
-        XCTAssertEqual(bmpP.height, 2)
-        XCTAssertEqual(bmpP.channels, 3)
-
-        let jpgP = try AlienMedia.probe(Self.minimalProgressiveJpeg)
-        XCTAssertEqual(jpgP.format, .jpeg)
-        XCTAssertEqual(jpgP.width, 10)
-        XCTAssertEqual(jpgP.height, 6)
-        XCTAssertTrue(jpgP.progressive)
-
-        let animP = try AlienMedia.probe(Self.minimalAnimWebp)
-        XCTAssertEqual(animP.format, .webpAnimated)
-        XCTAssertEqual(animP.width, 5)
-        XCTAssertEqual(animP.height, 4)
+        // Every field of every container, not just the ones that differ.
+        let cases: [(Data, AlienMediaProbe)] = [
+            (Self.tinyPng, AlienMediaProbe(format: .png, width: 1, height: 1, channels: 4, bitDepth: 8,
+                                           interlaced: false, progressive: false, orientation: 1)),
+            (Self.minimalGif, AlienMediaProbe(format: .gif, width: 4, height: 3, channels: 4, bitDepth: 8,
+                                              interlaced: false, progressive: false, orientation: 1)),
+            (Self.minimalBmp, AlienMediaProbe(format: .bmp, width: 2, height: 2, channels: 3, bitDepth: 8,
+                                              interlaced: false, progressive: false, orientation: 1)),
+            (Self.minimalProgressiveJpeg, AlienMediaProbe(format: .jpeg, width: 10, height: 6, channels: 3, bitDepth: 8,
+                                                          interlaced: false, progressive: true, orientation: 1)),
+            (Self.minimalAnimWebp, AlienMediaProbe(format: .webpAnimated, width: 5, height: 4, channels: 4, bitDepth: 8,
+                                                   interlaced: false, progressive: false, orientation: 1)),
+        ]
+        for (data, want) in cases { XCTAssertEqual(try AlienMedia.probe(data), want) }
     }
 
     func testDecodeRegionMatchesFullDecodeAndRejectsOOB() throws {
@@ -164,17 +157,9 @@ final class AlienMediaTests: XCTestCase {
             Self.expectProfileDisabled("region empty") { try AlienMedia.decodeRegion(Data(), x: 0, y: 0, width: 1, height: 1) }
             return
         }
-        let w = 8
-        let h = 4
-        var rgba = Data(count: w * h * 4)
-        for y in 0..<h {
-            for x in 0..<w {
-                let off = (y * w + x) * 4
-                rgba[off] = UInt8((x * 31) & 0xff)
-                rgba[off + 1] = UInt8((y * 63) & 0xff)
-                rgba[off + 2] = UInt8(((x + y) * 19) & 0xff)
-                rgba[off + 3] = 255
-            }
+        let (w, h) = (8, 4)
+        let rgba = Self.pixels(w, h) { x, y in
+            [UInt8((x * 31) & 0xff), UInt8((y * 63) & 0xff), UInt8(((x + y) * 19) & 0xff), 255]
         }
         let encodedPng = try AlienMedia.encode(pixels: rgba, width: w, height: h, pixelFormat: .rgba8, format: .png)
         let full = try AlienMedia.decode(encodedPng)
@@ -186,20 +171,14 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertEqual(reg.orientation, 1)
         XCTAssertFalse(reg.orientationApplied)
         XCTAssertEqual(reg.pixels.count, 5 * 3 * 4)
-        for ry in 0..<3 {
-            for rx in 0..<5 {
-                let srcOff = ((ry + 1) * w + (rx + 2)) * 4
-                let dstOff = (ry * 5 + rx) * 4
-                XCTAssertEqual(reg.pixels[dstOff..<(dstOff + 4)], full.pixels[srcOff..<(srcOff + 4)])
-            }
-        }
+        // Each region row is the five pixels from x=2 of the same row of the full decode.
+        var want = Data()
+        for y in 1...3 { want.append(full.pixels[((y * w + 2) * 4)..<((y * w + 7) * 4)]) }
+        XCTAssertEqual(reg.pixels, want)
         Self.expectInvalidArg("OOB region") { try AlienMedia.decodeRegion(encodedPng, x: 8, y: 0, width: 1, height: 1) }
         var tight = AlienMedia.defaultLimits()
         tight.max_output_bytes = 59
-        Self.expectErr("tight max_output_bytes", {
-            if case .limitExceeded = $0 { return true }
-            return false
-        }) {
+        Self.expectErr("tight max_output_bytes", { if case .limitExceeded = $0 { true } else { false } }) {
             try AlienMedia.decodeRegion(encodedPng, x: 2, y: 1, width: 5, height: 3, limits: tight)
         }
     }
@@ -214,12 +193,7 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertNil(plain.icc)
         XCTAssertNil(plain.exif)
         XCTAssertNil(plain.xmp)
-        XCTAssertFalse(plain.hasIcc)
-        XCTAssertFalse(plain.hasExif)
-        XCTAssertFalse(plain.hasXmp)
-        XCTAssertEqual(plain.totalBytes, 0)
-        XCTAssertNil(plain.xmpString)
-        XCTAssertEqual(plain.exifOrientation, 1)
+        Self.checkMetaHelpers(plain, has: [false, false, false], total: 0, xmp: nil, orientation: 1)
 
         let rgb = Data([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
         let jpg = try AlienMedia.encode(pixels: rgb, width: 2, height: 2, pixelFormat: .rgb8, format: .jpeg, quality: 85)
@@ -228,31 +202,17 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertEqual(meta.exif?.count, 26)
         XCTAssertEqual(meta.exif?.prefix(3), Data([0x49, 0x49, 42]))
         XCTAssertEqual(meta.xmp, Data("<x:xmpmeta/>".utf8))
-        XCTAssertTrue(meta.hasIcc)
-        XCTAssertTrue(meta.hasExif)
-        XCTAssertTrue(meta.hasXmp)
-        XCTAssertEqual(meta.totalBytes, 16 + 26 + "<x:xmpmeta/>".utf8.count)
-        XCTAssertEqual(meta.xmpString, "<x:xmpmeta/>")
-        XCTAssertEqual(meta.exifOrientation, 6)
+        Self.checkMetaHelpers(meta, has: [true, true, true], total: 16 + 26 + "<x:xmpmeta/>".utf8.count,
+                              xmp: "<x:xmpmeta/>", orientation: 6)
     }
 
     func testAlienMediaMetaTypedHelpers() {
         let empty = AlienMediaMeta(icc: nil, exif: nil, xmp: nil)
-        XCTAssertFalse(empty.hasIcc)
-        XCTAssertFalse(empty.hasExif)
-        XCTAssertFalse(empty.hasXmp)
-        XCTAssertEqual(empty.totalBytes, 0)
-        XCTAssertNil(empty.xmpString)
-        XCTAssertEqual(empty.exifOrientation, 1)
+        Self.checkMetaHelpers(empty, has: [false, false, false], total: 0, xmp: nil, orientation: 1)
 
         let beExif = Data([0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0])
         let pop = AlienMediaMeta(icc: Data([1, 2, 3]), exif: beExif, xmp: Data("<x:xmpmeta/>".utf8))
-        XCTAssertTrue(pop.hasIcc)
-        XCTAssertTrue(pop.hasExif)
-        XCTAssertTrue(pop.hasXmp)
-        XCTAssertEqual(pop.totalBytes, 3 + 26 + 12)
-        XCTAssertEqual(pop.xmpString, "<x:xmpmeta/>")
-        XCTAssertEqual(pop.exifOrientation, 8)
+        Self.checkMetaHelpers(pop, has: [true, true, true], total: 3 + 26 + 12, xmp: "<x:xmpmeta/>", orientation: 8)
 
         let bad = AlienMediaMeta(icc: nil, exif: Data([0xff, 0xfe]), xmp: Data([0xff, 0xfe]))
         XCTAssertNil(bad.xmpString)
@@ -278,17 +238,8 @@ final class AlienMediaTests: XCTestCase {
             Self.expectProfileDisabled("thumbnail") { try AlienMedia.decodeThumbnail(Self.tinyPng, maxWidth: 16, maxHeight: 16) }
             return
         }
-        let w = 16
-        let h = 12
-        var rgb = Data(count: w * h * 3)
-        for y in 0..<h {
-            for x in 0..<w {
-                let off = (y * w + x) * 3
-                rgb[off] = UInt8((x * 15) & 0xff)
-                rgb[off + 1] = UInt8((y * 20) & 0xff)
-                rgb[off + 2] = 128
-            }
-        }
+        let (w, h) = (16, 12)
+        let rgb = Self.pixels(w, h) { x, y in [UInt8((x * 15) & 0xff), UInt8((y * 20) & 0xff), 128] }
         let jpg = try AlienMedia.encode(pixels: rgb, width: w, height: h, pixelFormat: .rgb8, format: .jpeg, quality: 90)
         let ori6 = Self.injectJpegMeta(jpg, orientation: 6, preview: jpg)
 
