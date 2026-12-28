@@ -1423,6 +1423,17 @@
       "tests/game/web_kernels_mods/frame_display.aln"
       "tests/game/web_kernels_mods/frame_triangles.aln"
       "tests/game/web_kernels_mods/frame_values.aln"
+      "tests/stdlib/media/dsp/fir_resample_mods/fir_conv.aln"
+      "tests/stdlib/media/dsp/fir_resample_mods/resample.aln"
+      "tests/stdlib/media/ecc_qr_mods/gf_rs_campaign.aln"
+      "tests/stdlib/media/ecc_qr_mods/gf_rs_gf.aln"
+      "tests/stdlib/media/ecc_qr_mods/gf_rs_widths.aln"
+      "tests/stdlib/media/image_mods/orientation_d4_checks.aln"
+      "tests/stdlib/media/image_mods/orientation_exhaustive.aln"
+      "tests/stdlib/media/image_mods/orientation_laws.aln"
+      "tests/stdlib/media/png/zlib_stream_mods/stack_bounds_builders.aln"
+      "tests/stdlib/media/png/zlib_stream_mods/stack_bounds_chunked.aln"
+      "tests/stdlib/media/png/zlib_stream_mods/stack_bounds_r5.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

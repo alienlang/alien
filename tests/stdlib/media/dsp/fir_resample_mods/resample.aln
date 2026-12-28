@@ -1,0 +1,48 @@
+;;; tests/stdlib/media/dsp/fir_resample_mods/resample.aln -- Polyphase resampling purity checks for dsp.fir_resample.
+
+(module dsp.fir_resample_mods.resample
+  (export test-resample)
+  (import ml.math_pure :as mp)
+  (import num.dsp :as dsp)
+  (import num.dsp_core :as dc)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp.fixtures :only (okv err? noise tone max-diff))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Resampling
+  ;; ---------------------------------------------------------------------------
+
+  ;; SNR (dB) of y against the ideal sine of f Hz at rate sr over [lo, hi).
+  (def- sine-snr ((y f64-vec) (f f64) (sr f64) (lo i64) (hi i64)) -> f64
+    (snr-loop y f sr lo hi 0.0 0.0))
+
+  ;; Accumulates signal and error energy.
+  (def- snr-loop ((y f64-vec) (f f64) (sr f64) (i i64) (hi i64) (ps f64) (pe f64)) -> f64
+    (if (fx>= i hi)
+      (f64* 10.0 (dc/dsp-log10 (f64/ ps pe)))
+      (let* ((r (mp/sin (f64/ (f64* (f64* (dc/dsp-two-pi) f) (f64 i)) sr))) (e (f64- (f64-vec-ref y i) r)))
+        (snr-loop y f sr (fx+ i 1) hi (f64+ ps (f64* r r)) (f64+ pe (f64* e e))))))
+
+  ;; Lengths, identity, round trips and 44.1 kHz -> 48 kHz purity.
+  (def test-resample () -> bool
+    (let* ((x (tone 44100 1000.0 44100.0 0))
+           (s1 (okv (dsp/dsp-osc-sine 1000.0 44100.0 44100 0.0) "s1"))
+           (y (okv (dsp/dsp-resample-poly s1 160 147) "rs"))
+           (yp (okv (dsp/dsp-resample-poly-par s1 160 147 8) "rsp"))
+           (ys (okv (dsp/dsp-resample-poly-scipy s1 160 147) "rss"))
+           (w16 (okv (dsp/dsp-osc-sine 440.0 16000.0 16000 0.0) "w16"))
+           (up3 (okv (dsp/dsp-resample-poly w16 3 1) "up3"))
+           (up2 (okv (dsp/dsp-resample-poly (noise 30000 13) 2 1) "up2"))
+           (back (okv (dsp/dsp-resample-poly up3 1 3) "back")))
+      (and (assert! (fx= (f64-vec-len y) 48000) "160/147 output length")
+           (assert! (fx= (f64-vec-len (okv (dsp/dsp-resample-poly (noise 1001 2) 147 160) "dn")) 920) "147/160 output length ceil")
+           (assert! (equal y yp) "parallel resampling bit-identical")
+           (assert! (f64> (sine-snr y 1000.0 48000.0 4000 44000) 120.0) (cat "44.1k -> 48k purity > 120 dB: " (f64->str (sine-snr y 1000.0 48000.0 4000 44000))))
+           (assert! (f64> (sine-snr ys 1000.0 48000.0 4000 44000) 60.0) "scipy-default prototype purity > 60 dB")
+           (assert! (fx= (f64-vec-len up3) 48000) "16k -> 48k length")
+           (assert! (fx= (f64-vec-len up2) 60000) "30k 2/1 resample O(1) stack on Wasm32")
+           (assert! (f64> (sine-snr up3 440.0 48000.0 4000 44000) 120.0) "16k -> 48k purity > 120 dB")
+           (assert! (f64< (max-diff back w16 1000 15000 0.0) 1.0e-6) "3/1 then 1/3 round trip")
+           (assert! (equal (okv (dsp/dsp-resample-poly x 2 2) "id") x) "up = down copies")
+           (assert! (err? (dsp/dsp-resample-poly x 0 1)) "up = 0 rejected")
+           (assert! (err? (dsp/dsp-resample-poly x 5000 1)) "huge factor rejected")))))

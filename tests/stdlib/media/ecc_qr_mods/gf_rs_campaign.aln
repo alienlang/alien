@@ -1,0 +1,60 @@
+;;; tests/stdlib/media/ecc_qr_mods/gf_rs_campaign.aln -- Randomized Reed-Solomon error/erasure campaign for ecc_qr_mods.gf_rs.
+
+(module ecc_qr_mods.gf_rs_campaign
+  (export damaged rs-groups)
+  (import result :as res)
+  (import gf256 :as g)
+  (import reed_solomon :as rs)
+  (import ecc_qr_mods.fixtures :only (hex-sha step random-bytes))
+
+  ;; Injects distinct nonzero symbol errors and records the known-erasure subset.
+  (def- damage ((seed i64) (i i64) (end i64) (er i64) (seen !u8-vec) (w !u8-vec) (es !i64-vec)) -> (pair str i64-vec)
+    (if (fx= i end) (let ((n (len w))) (cons (bytes-from-tvec w 0 n) es))
+      (let* ((p (fxmod seed (len seen))) (next (step seed)))
+        (if (fx> (u8-vec-ref seen p) 0) (damage next i end er seen w es)
+          (let ((b (fxxor (u8-vec-ref w p) (fx+ 1 (fxmod next 255)))))
+            (damage (step next) (fx+ i 1) end er (u8-vec-set seen p 1) (u8-vec-set w p b)
+              (if (fx< i er) (i64-vec-set es i p) es)))))))
+
+  ;; Preserves the clean word and performs one controlled symbol mutation run.
+  (def damaged ((w str) (seed i64) (errors i64) (erasures i64)) -> (pair str i64-vec)
+    (let ((n (len w)))
+      (damage seed 0 (fx+ errors erasures) erasures (u8-vec-make n 0)
+        (u8-vec-copy-str (u8-vec-make n 0) 0 w) (i64-vec-make erasures 0))))
+
+  ;; Tests 500 cases per code, alternating pure error, pure erasure, and mixed patterns.
+  (def- rs-trials ((c rs/RsCodec) (n i64) (k i64) (i i64) (seed i64) (rs-out !strbuf)) -> (res/Result str str)
+    (if (fx= i 500) (res/Ok (strbuf-to-str rs-out))
+      (let* ((nsym (fx- n k)) (radius (fxshr nsym 1)) (r (step seed))
+             (erasures (if (fx= (fxand i 3) 0) 0 (fxmod r (fx+ nsym 1))))
+             (tmax (fxshr (fx- nsym erasures) 1))
+             (errors (case (fxand i 3) ((1) 0) ((3) tmax) (else (fxmod (step r) (fx+ tmax 1)))))
+             (data (random-bytes (step r) k (strbuf-new k))))
+        (match (rs/rs-encode-with c data)
+          ((res/Err e) (res/Err e))
+          ((res/Ok w)
+           (let* ((ok (damaged w r errors erasures)) (bad (damaged w (step (step r)) (fx+ 1 radius) 0)))
+             (match (rs/rs-decode-with c (car ok) (cdr ok))
+               ((res/Err e) (res/Err (cat "recover n=" (str n) " trial=" (str i) " " e)))
+               ((res/Ok payload)
+                (if (not (equal payload data)) (res/Err "in-radius miscorrection")
+                  (match (rs/rs-decode-with c (car bad) (cdr bad))
+                    ((res/Ok _) (res/Err (cat "chosen t+1 vector miscorrected n=" (str n) " i=" (str i))))
+                    (_ (rs-trials c n k (fx+ i 1) (step r) (strbuf-push-str! rs-out w)))))))))))))
+
+  ;; Uses all four dimensions and exercises both fields and first roots across the campaign.
+  (def rs-groups ((i i64) (groups-out !strbuf)) -> (res/Result str str)
+    (if (fx= i 4)
+      (let ((digest (hex-sha (strbuf-to-str groups-out))))
+        (if (equal digest "17be0eb97ec425e41164af8ccc8994b869049896a068e19edfa838a97019a93f")
+          (res/Ok digest) (res/Err (cat "reedsolo transcript mismatch: " digest))))
+      (let ((n (at (vec 255 255 32 15) i)) (k (at (vec 223 239 16 9) i)))
+        (match (g/gf-field (if (fx= (fxand i 1) 0) 285 391))
+          ((res/Err e) (res/Err e))
+          ((res/Ok f)
+           (match (rs/rs-codec f (fx- n k) (if (fx= i 0) 0 (fx* i 21)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok c)
+              (match (rs-trials c n k 0 (fx+ 17497 (fx* i 109)) (strbuf-new (fx* 500 n)))
+                ((res/Err e) (res/Err e))
+                ((res/Ok x) (rs-groups (fx+ i 1) (strbuf-push-str! groups-out (sha256 x)))))))))))))

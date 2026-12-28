@@ -1,0 +1,65 @@
+;;; tests/stdlib/media/image_mods/orientation_d4_checks.aln -- Pixel-level D4 orientation verifiers for image_mods.orientation.
+
+(module image_mods.orientation_d4_checks
+  (export check-img-d4-fmt)
+  (import image :as img)
+  (import media_exif_geom :as eg)
+  (import image_mods.fixtures :only (ok-img fill-det-bytes))
+
+  ;; Compares bpp bytes at sb[soff..] and db[doff..] with zero heap allocation.
+  (def- d4-px-eq? ((sb u8-vec) (soff i64) (db u8-vec) (doff i64) (k i64) (bpp i64)) -> bool
+    (cond
+      ((fx>= k bpp) t)
+      ((fx= (u8-vec-ref sb (fx+ soff k)) (u8-vec-ref db (fx+ doff k)))
+       (d4-px-eq? sb soff db doff (fx+ k 1) bpp))
+      (t nil)))
+
+  ;; Verifies every pixel byte of oriented flat Image dst against eg/d4-map-{x,y} over src.
+  (def- verify-img-d4-exact ((sb u8-vec) (sw i64) (sh i64) (srow i64)
+                             (db u8-vec) (dw i64) (dh i64) (drow i64)
+                             (ori i64) (bpp i64) (dx i64) (dy i64)) -> bool
+    (cond
+      ((fx>= dy dh) t)
+      ((fx>= dx dw) (verify-img-d4-exact sb sw sh srow db dw dh drow ori bpp 0 (fx+ dy 1)))
+      (t
+       (let* ((sx (eg/d4-map-x sw sh ori dx dy))
+              (sy (eg/d4-map-y sw sh ori dx dy))
+              (sp (fx+ (fx* sy srow) (fx* sx bpp)))
+              (dp (fx+ (fx* dy drow) (fx* dx bpp))))
+         (if (d4-px-eq? sb sp db dp 0 bpp)
+           (verify-img-d4-exact sb sw sh srow db dw dh drow ori bpp (fx+ dx 1) dy)
+           nil)))))
+
+  ;; Checks image-apply-orientation across orientations 1..8 for one (w, h, ch, depth) image.
+  (def- check-img-d4-oris ((im img/Image) (ori i64)) -> bool
+    (if (fx> ori 8)
+      t
+      (let* ((sw (img/image-width im))
+             (sh (img/image-height im))
+             (ch (img/image-channels im))
+             (depth (img/image-depth im))
+             (bpp (fx* ch (fxshr depth 3)))
+             (dw (eg/d4-dst-w sw sh ori))
+             (dh (eg/d4-dst-h sw sh ori))
+             (out (img/image-apply-orientation im ori))
+             (inv (img/image-apply-orientation out (eg/d4-inv ori)))
+             (ok (and (fx= (img/image-width out) dw)
+                      (fx= (img/image-height out) dh)
+                      (fx= (img/image-channels out) ch)
+                      (fx= (img/image-depth out) depth)
+                      (eq (img/image-colorspace out) (img/image-colorspace im))
+                      (fx= (img/image-chunk-rows out) 0)
+                      (img/image-equal? im inv)
+                      (verify-img-d4-exact (img/image-bytes im) sw sh (fx* sw bpp)
+                                           (img/image-bytes out) dw dh (fx* dw bpp)
+                                           ori bpp 0 0))))
+        (if ok (check-img-d4-oris im (fx+ ori 1)) nil))))
+
+  ;; Builds a deterministic (w, h, ch, depth) flat Image and checks all 8 EXIF orientations.
+  (def check-img-d4-fmt ((w i64) (h i64) (ch i64) (depth i64)) -> bool
+    (let* ((bpp (fx* ch (fxshr depth 3)))
+           (n (fx* (fx* w h) bpp))
+           (buf (fill-det-bytes (u8-vec-make n 0) 0 n))
+           (im (ok-img (img/image-make w h ch depth buf) "d4-fmt")))
+      (check-img-d4-oris im 1)))
+)
