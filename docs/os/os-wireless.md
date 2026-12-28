@@ -86,7 +86,7 @@ cold-boot Wasm fetch).*
   - **Constant-time & multi-target parity:** **64/64** dual-ISA (`32/32` x86-64 + `32/32` AArch64, `-O1` and
     `-O2`, Level A AIR-L + Level B post-RA MIR) `--ct-check-all` checks passing on
     [`lib/crypto_wl.aln`](../../lib/crypto_wl.aln) (both ISAs wired into `make verify-aliennet`), plus
-    **60/60** dual-ISA (`30/30` x86-64 + `30/30` AArch64) `--ct-check-all` P-256 and P-384 VM checks passing
+    **52/52** dual-ISA (`26/26` x86-64 + `26/26` AArch64, `-O1` and `-O2`) `--ct-check-all` P-256 and P-384 VM checks passing
     on [`lib/crypto_wl_ecc.aln`](../../lib/crypto_wl_ecc.aln) (and covered in
     [`tests/crypto/constant_time/ct_taint_test.aln`](../../tests/crypto/constant_time/ct_taint_test.aln)), plus **15/15** multi-target
     parity runs passing across x86-64 `-O1`, `-O2`, `-O2 GC64K`, AArch64 `-O2` HW and portable fallback

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/crypto/run_verify_crypto.aln -- The canonical cryptography verification gate (`make verify-crypto`)
 ;;;
-;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln [--strict] [--lean-only]
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln [--strict] [--lean-only] | --help
 ;;; Before step 1 of a full run, one checked inventory of tests/crypto/ stops the gate on an unreadable or empty folder,
 ;;; a symlink or other special file, a hidden or nested folder, two suites with one basename, a missing suite or driver, a
 ;;; *_suite.aln that nothing runs, or a differential driver outside openssl_diff/. Its self-test runs first. Later steps
@@ -43,6 +43,8 @@
 ;;;   8. Repository crypto footgun audit, strict pure imports, and Web Live import-size budget.
 ;;; Every [SKIP] line is collected; --strict (or VERIFY_CRYPTO_STRICT=1 via make) turns any skip into a failure.
 ;;; --lean-only runs step 1 only (zero python3; used by `make verify` / `make verify-crypto-lean`).
+;;; --help and -h print the usage and run nothing. Any other argument is an error that exits before any test runs,
+;;; so a flag this script does not have (such as --check-only) can never launch the whole gate by mistake.
 
 (import str :as s)
 (import sh :as sh)
@@ -932,10 +934,26 @@
       ((fx> nskip 0) (print "VERIFY_CRYPTO_OK_WITH_SKIPS (skipped checks above are NOT verified)") 0)
       (t (print "VERIFY_CRYPTO_OK") 0))))
 
-;; Entry point: runs step 1 (--lean-only) or all eight steps from the repo root and returns the gate exit code.
-(def xa-cli-main () (!io !fs !exec !actors !try)
-  (let* ((args (cdr (sys-argv)))
-         (env-strict (sh/getenv "VERIFY_CRYPTO_STRICT"))
+;; What this script accepts on its command line, printed by --help and after an unknown argument.
+(def- usage () -> str
+  (cat "Usage: build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln [--strict] [--lean-only]\n"
+       "       build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln --help\n"
+       "  --strict     Turn any [SKIP] into a failure (VERIFY_CRYPTO_STRICT=1 does the same)\n"
+       "  --lean-only  Run step 1, the Lean proof gate, and nothing else\n"
+       "  -h, --help   Print this usage and exit 0 without running any test\n"
+       "Those are the only arguments. Anything else is an error, and no test runs."))
+
+;; The first argument that is not one of the supported flags, or nil when every argument is supported.
+(def- unknown-arg ((args (list str))) -> (? str)
+  (cond
+    ((null args) nil)
+    ((member (car args) (list "--strict" "--lean-only" "-h" "--help")) (unknown-arg (cdr args)))
+    (t (car args))))
+
+;; The gate itself, for arguments that have already been checked: step 1 (--lean-only) or all eight steps
+;; from the repo root, returning the gate exit code.
+(def- run-gate ((args (list str))) -> i64 (!io !fs !exec !actors !try)
+  (let* ((env-strict (sh/getenv "VERIFY_CRYPTO_STRICT"))
          (strict (if (or (member "--strict" args) (equal env-strict "1")) t nil))
          (lean-only (if (member "--lean-only" args) t nil))
          (root (sh/cwd))
@@ -967,6 +985,18 @@
               (list runner "--lib-dir" "lib" "tests/crypto/crypto_footgun_audit.aln" "--caps")
               "[PASS] Web Live import-size budget")
             (finish-into strict))))))))
+
+;; Entry point: check every argument first, so help and a bad flag both stop here, before the gate runs anything.
+;; An unknown argument wins over --help, because a command line that is partly wrong should not look like a success.
+(def xa-cli-main () (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (bad (unknown-arg args)))
+    (cond
+      ((not (null bad))
+       (progn (print-err (cat "verify-crypto: unknown argument " (format-sexp bad) "; no tests were run"))
+              (print-err (usage))
+              2))
+      ((or (member "--help" args) (member "-h" args)) (progn (print (usage)) 0))
+      (t (run-gate args)))))
 
 ;; Gate-last wrapper for step-extra.
 (def- step-extra-into ((runner str) (alien str) (names (list str)) (g Gate)) -> Gate (!io !fs-ro !exec !try)
