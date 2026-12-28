@@ -1,0 +1,44 @@
+;;; tests/media/wasm_parity/transport_mods/negative_checks.aln -- Wasm transcript mismatch and invalid memory slice self-tests.
+(module wasm_parity.transport_mods.negative_checks
+  (export run-neg-selftest)
+  (import sh :as sh)
+  (import str :as s)
+  (import wasm_parity.transport_mods.probe_builds :only (build-wasm-strict))
+
+  ;; Executes one negative transport self-test case (build wasm, run harness, verify exit 1 and stderr substring).
+  (def- run-neg-case ((alien str) (tmp str) (js str) (rt-bin str)
+                      (stem str) (target str) (caps str) (src-code str) (want str) (diag str)) -> bool (!fs !exec)
+    (let* ((src (sh/path-join tmp (cat stem ".aln")))
+           (wasm (sh/path-join tmp (cat stem ".wasm")))
+           (_ (write-file src src-code))
+           (b (build-wasm-strict alien target "4096" caps src wasm nil))
+           (r (sh/exec-cmd (list rt-bin js target wasm want) "")))
+      (and (= (at b 0) 0) (= (at r 0) 1) (s/contains (at r 2) diag))))
+
+  ;; Runs negative transport cases 2-4 (Addendum Section 9) after case 1 passed engine preflight.
+  ;; Falls back from node to bun and skips these cases if neither engine is present.
+  (def run-neg-selftest ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> (list i64) (!io !fs !exec)
+    (let ((rt-bin (cond ((equal (car node-st) "ok") (cdr node-st))
+                        ((equal (car bun-st) "ok") (cdr bun-st))
+                        (t ""))))
+      (if (fx= (len rt-bin) 0)
+        (progn (print "[SKIP] wasm32 negative transport self-tests (cases 2-4): no node/bun runtime found") (list 0 1))
+        (let* ((mk-web (lambda ((ptr-def str))
+                         (cat "(def main () -> i64 0)\n" ptr-def
+                              "(def get-len () -> i64 27)\n"
+                              "(export-c \"transcript_ptr\" get-ptr () -> i32)\n"
+                              "(export-c \"transcript_len\" get-len () -> i32)\n")))
+               (ok2 (run-neg-case alien tmp js rt-bin "neg_wasi" "wasm32-wasi" "io"
+                                  "(def main () -> i64 !io (print \"MEDIA_WASM_PARITY bad 0000\") 0)\n"
+                                  "MEDIA_WASM_PARITY bad ffff" "transcript mismatch"))
+               (ok3 (run-neg-case alien tmp js rt-bin "neg_web1" "wasm32-web" "ffi"
+                                  (mk-web "(def get-ptr () -> i64 !ffi (let* ((s \"MEDIA_WASM_PARITY bad 0000\\n\") (p (ffi-alloc-buf (len s)))) (ffi-write-bytes p (len s) s) p))\n")
+                                  "MEDIA_WASM_PARITY bad ffff" "transcript mismatch"))
+               (ok4 (run-neg-case alien tmp js rt-bin "neg_web2" "wasm32-web" "none"
+                                  (mk-web "(def get-ptr () -> i64 -54)\n")
+                                  "MEDIA_WASM_PARITY bad 0000" "web invalid slice ptr=-54")))
+          (if (and ok2 ok3 ok4)
+            (progn (print "[PASS] wasm32 negative transport/version self-tests: cases=4") (list 0 0))
+            (progn (print (cat "[FAIL] wasm32 negative self-tests: ok2=" (str ok2)
+                               " ok3=" (str ok3) " ok4=" (str ok4))) (list 1 0)))))))
+)

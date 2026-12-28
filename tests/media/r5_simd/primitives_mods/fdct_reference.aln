@@ -1,0 +1,76 @@
+;;; tests/media/r5_simd/primitives_mods/fdct_reference.aln -- Scalar JPEG forward transform with exact quantization.
+(module r5_simd.primitives_mods.fdct_reference
+  (export ref-fdct-scalar)
+
+  ;; Independent scalar Loeffler FDCT Pass 1 (rows) + Pass 2 (cols) + exact division quant + zigzag (NOT calling R5!).
+  (def- ref-fdct-row ((src u8-vec) (soff i64) (stride i64) (r i64) (ws !i64-vec)) -> !i64-vec
+    (if (fx>= r 8) ws
+      (let* ((rp (fx+ soff (fx* r stride)))
+             (d0 (fx- (u8-vec-ref src rp) 128)) (d1 (fx- (u8-vec-ref src (fx+ rp 1)) 128))
+             (d2 (fx- (u8-vec-ref src (fx+ rp 2)) 128)) (d3 (fx- (u8-vec-ref src (fx+ rp 3)) 128))
+             (d4 (fx- (u8-vec-ref src (fx+ rp 4)) 128)) (d5 (fx- (u8-vec-ref src (fx+ rp 5)) 128))
+             (d6 (fx- (u8-vec-ref src (fx+ rp 6)) 128)) (d7 (fx- (u8-vec-ref src (fx+ rp 7)) 128))
+             (t0 (fx+ d0 d7)) (t7 (fx- d0 d7)) (t1 (fx+ d1 d6)) (t6 (fx- d1 d6))
+             (t2 (fx+ d2 d5)) (t5 (fx- d2 d5)) (t3 (fx+ d3 d4)) (t4 (fx- d3 d4))
+             (t10 (fx+ t0 t3)) (t13 (fx- t0 t3)) (t11 (fx+ t1 t2)) (t12 (fx- t1 t2))
+             (ez1 (fx* (fx+ t12 t13) 4433))
+             (oz1 (fx+ t4 t7)) (oz2 (fx+ t5 t6)) (oz3 (fx+ t4 t6)) (oz4 (fx+ t5 t7))
+             (oz5 (fx* (fx+ oz3 oz4) 9633))
+             (mz1 (fx* oz1 -7373)) (mz2 (fx* oz2 -20995))
+             (mz3 (fx+ (fx* oz3 -16069) oz5)) (mz4 (fx+ (fx* oz4 -3196) oz5))
+             (rb (fxshl r 3))
+             ((w1 !i64-vec) (i64-vec-set ws rb (fxshl (fx+ t10 t11) 2)))
+             ((w2 !i64-vec) (i64-vec-set w1 (fx+ rb 4) (fxshl (fx- t10 t11) 2)))
+             ((w3 !i64-vec) (i64-vec-set w2 (fx+ rb 2) (fxshr (fx+ (fx+ ez1 (fx* t13 6270)) 1024) 11)))
+             ((w4 !i64-vec) (i64-vec-set w3 (fx+ rb 6) (fxshr (fx+ (fx+ ez1 (fx* t12 -15137)) 1024) 11)))
+             ((w5 !i64-vec) (i64-vec-set w4 (fx+ rb 7) (fxshr (fx+ (fx+ (fx* t4 2446) (fx+ mz1 mz3)) 1024) 11)))
+             ((w6 !i64-vec) (i64-vec-set w5 (fx+ rb 5) (fxshr (fx+ (fx+ (fx* t5 16819) (fx+ mz2 mz4)) 1024) 11)))
+             ((w7 !i64-vec) (i64-vec-set w6 (fx+ rb 3) (fxshr (fx+ (fx+ (fx* t6 25172) (fx+ mz2 mz3)) 1024) 11))))
+        (ref-fdct-row src soff stride (fx+ r 1)
+                      (i64-vec-set w7 (fx+ rb 1) (fxshr (fx+ (fx+ (fx* t7 12299) (fx+ mz1 mz4)) 1024) 11))))))
+
+  ;; Independent scalar Loeffler FDCT Pass 2 (cols) in-place on 64-word ws.
+  (def- ref-fdct-col ((c i64) (ws !i64-vec)) -> !i64-vec
+    (if (fx>= c 8) ws
+      (let* ((d0 (i64-vec-ref ws c)) (d1 (i64-vec-ref ws (fx+ c 8)))
+             (d2 (i64-vec-ref ws (fx+ c 16))) (d3 (i64-vec-ref ws (fx+ c 24)))
+             (d4 (i64-vec-ref ws (fx+ c 32))) (d5 (i64-vec-ref ws (fx+ c 40)))
+             (d6 (i64-vec-ref ws (fx+ c 48))) (d7 (i64-vec-ref ws (fx+ c 56)))
+             (t0 (fx+ d0 d7)) (t7 (fx- d0 d7)) (t1 (fx+ d1 d6)) (t6 (fx- d1 d6))
+             (t2 (fx+ d2 d5)) (t5 (fx- d2 d5)) (t3 (fx+ d3 d4)) (t4 (fx- d3 d4))
+             (t10 (fx+ t0 t3)) (t13 (fx- t0 t3)) (t11 (fx+ t1 t2)) (t12 (fx- t1 t2))
+             (ez1 (fx* (fx+ t12 t13) 4433))
+             (oz1 (fx+ t4 t7)) (oz2 (fx+ t5 t6)) (oz3 (fx+ t4 t6)) (oz4 (fx+ t5 t7))
+             (oz5 (fx* (fx+ oz3 oz4) 9633))
+             (mz1 (fx* oz1 -7373)) (mz2 (fx* oz2 -20995))
+             (mz3 (fx+ (fx* oz3 -16069) oz5)) (mz4 (fx+ (fx* oz4 -3196) oz5))
+             ((w1 !i64-vec) (i64-vec-set ws c (fxshr (fx+ (fx+ t10 t11) 2) 2)))
+             ((w2 !i64-vec) (i64-vec-set w1 (fx+ c 32) (fxshr (fx+ (fx- t10 t11) 2) 2)))
+             ((w3 !i64-vec) (i64-vec-set w2 (fx+ c 16) (fxshr (fx+ (fx+ ez1 (fx* t13 6270)) 16384) 15)))
+             ((w4 !i64-vec) (i64-vec-set w3 (fx+ c 48) (fxshr (fx+ (fx+ ez1 (fx* t12 -15137)) 16384) 15)))
+             ((w5 !i64-vec) (i64-vec-set w4 (fx+ c 56) (fxshr (fx+ (fx+ (fx* t4 2446) (fx+ mz1 mz3)) 16384) 15)))
+             ((w6 !i64-vec) (i64-vec-set w5 (fx+ c 40) (fxshr (fx+ (fx+ (fx* t5 16819) (fx+ mz2 mz4)) 16384) 15)))
+             ((w7 !i64-vec) (i64-vec-set w6 (fx+ c 24) (fxshr (fx+ (fx+ (fx* t6 25172) (fx+ mz2 mz3)) 16384) 15))))
+        (ref-fdct-col (fx+ c 1)
+                      (i64-vec-set w7 (fx+ c 8) (fxshr (fx+ (fx+ (fx* t7 12299) (fx+ mz1 mz4)) 16384) 15))))))
+
+  ;; Independent scalar quantize + zigzag into out[64..127] with last-nz at out[0] using true integer division.
+  (def- ref-fdct-quant-loop ((ws &i64-vec) (qnat i64-vec) (zz i64-vec) (k i64) (lnz i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= k 64)
+      (i64-vec-set out 0 lnz)
+      (let* ((nat (i64-vec-ref zz k))
+             (v (i64-vec-ref ws nat))
+             (q (i64-vec-ref qnat nat))
+             (av (if (fx>= v 0) v (fx- 0 v)))
+             (mag (/ (fxshr (fx+ av (fxshl q 2)) 3) q))
+             (qv (if (fx>= v 0) mag (fx- 0 mag)))
+             (nlnz (if (and (not (fx= qv 0)) (fx> k lnz)) k lnz)))
+        (ref-fdct-quant-loop ws qnat zz (fx+ k 1) nlnz (i64-vec-set out (fx+ 64 k) qv)))))
+
+  ;; Independent pure scalar FDCT + division quant + zigzag reference (zero R5 builtin calls).
+  (def ref-fdct-scalar ((src u8-vec) (soff i64) (stride i64) (qnat i64-vec) (zz i64-vec)) -> i64-vec
+    (let* (((w1 !i64-vec) (ref-fdct-row src soff stride 0 (i64-vec-make 64 0)))
+           ((w2 !i64-vec) (ref-fdct-col 0 w1)))
+      (ref-fdct-quant-loop w2 qnat zz 0 0 (i64-vec-make 128 0))))
+
+)

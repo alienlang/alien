@@ -1,0 +1,30 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/run.aln -- Ordered entry point for the progressive JPEG row checks.
+(module jpeg_thumb.prog_rows_mods.run
+  (export main)
+  (import jpeg_thumb.prog_rows_mods.work_limits :only (test-dropped-ac-error-work test-prog-rows-hostile
+                                                       test-marker-budget test-dropped-ac-work))
+  (import jpeg_thumb.prog_rows_mods.row_parity :only (test-prog-rows-exact test-prog-rows-odd))
+  (import jpeg_thumb.prog_rows_mods.scan_prices :only (test-prog-rows-prices test-prog-scan-stop))
+  (import jpeg_thumb.prog_rows_mods.table_retention :only (test-prog-scans-hold test-prog-rows-whole
+                                                           test-prog-whole-tall))
+  (import jpeg_thumb.prog_rows_mods.scalar_retry :only (test-prog-rows-refused))
+  (import jpeg_thumb.prog_rows_mods.phone_thumbnails :only (test-prog-default-thumbs))
+
+  ;; Runs the row suite and returns "MEDIA_JPEG_PROG_ROWS_OK".
+  (def main () -> str (!io)
+    (test-dropped-ac-error-work)
+    (test-prog-rows-exact)
+    (test-prog-rows-odd)
+    (test-prog-rows-prices)
+    (test-prog-scan-stop)
+    (test-prog-scans-hold)
+    (test-prog-rows-whole)
+    (test-prog-whole-tall)
+    (test-prog-rows-refused)
+    (test-prog-rows-hostile)
+    (test-marker-budget)
+    (test-dropped-ac-work)
+    (test-prog-default-thumbs)
+    (print "MEDIA_JPEG_PROG_ROWS_OK")
+    "MEDIA_JPEG_PROG_ROWS_OK")
+)

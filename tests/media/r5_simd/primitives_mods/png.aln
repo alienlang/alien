@@ -1,0 +1,120 @@
+;;; tests/media/r5_simd/primitives_mods/png.aln -- PNG unfilter differential, overlap, and bounds checks.
+(module r5_simd.primitives_mods.png
+  (export test-png)
+  (import media_simd_helpers :as simd)
+  (import r5_simd.common :only (chk chk-err))
+  (import r5_simd.primitives_mods.png_reference :only (ref-png-loop))
+
+  ;; Verify one PNG unfilter case (sentinel bytes before/after dst slice MUST remain 170).
+  (def- test-png-case ((flt i64) (bpp i64) (rb i64) (use-str bool) (raw u8-vec) (prev u8-vec)) -> str
+    (let* ((doff 5)
+           (d0 (u8-vec-make (fx+ rb 13) 170))
+           (prev0 (if (or (fx= flt 0) (fx= flt 1) (fx= flt 5) (fx= flt 6)) (u8-vec-make 0 0) prev))
+           (poff0 (if (or (fx= flt 0) (fx= flt 1) (fx= flt 5) (fx= flt 6)) 0 3))
+           (out (if use-str
+                  (u8-vec-png-unfilter-row flt bpp d0 doff (simd/u8->str raw) 2 prev0 poff0 rb)
+                  (u8-vec-png-unfilter-row flt bpp d0 doff raw 2 prev0 poff0 rb)))
+           (exp (ref-png-loop flt bpp raw 2 prev0 poff0 rb 0 (u8-vec-make rb 0))))
+      (chk (fx= (u8-vec-ref d0 doff) 170) "png shared dst mutated!")
+      (chk (fx= (u8-vec-ref out (fx- doff 1)) 170) "png pre-sentinel clobbered")
+      (chk (fx= (u8-vec-ref out (fx+ doff rb)) 170) (cat "png post-sentinel clobbered bpp=" (str bpp) " rb=" (str rb)))
+      (chk (fx= (u8-vec-ref out (fx+ doff (fx+ rb 1))) 170) "png post+1 sentinel clobbered")
+      (chk (u8-vec-eq-range out doff exp 0 rb) (cat "png mismatch flt=" (str flt) " bpp=" (str bpp) " rb=" (str rb)))
+      (sha256 (simd/u8->str out))))
+
+  ;; Sweep PNG filters 0..6 for one (bpp, rb).
+  (def- test-png-flts ((flt i64) (bpp i64) (rb i64) (raw u8-vec) (prev u8-vec) (sb !strbuf)) -> !strbuf
+    (if (fx> flt 6) sb
+      (test-png-flts (fx+ flt 1) bpp rb raw prev
+        (strbuf-push-str! sb (test-png-case flt bpp rb (fx= (fxand flt 1) 1) raw prev)))))
+
+  ;; Sweep PNG lengths for one bpp.
+  (def- test-png-lens ((ls (list i64)) (bpp i64) (raw u8-vec) (prev u8-vec) (sb !strbuf)) -> !strbuf
+    (if (null ls) sb
+      (test-png-lens (cdr ls) bpp raw prev (test-png-flts 0 bpp (car ls) raw prev sb))))
+
+  ;; Sweep all valid bpp in {1,2,3,4,6,8}.
+  (def- test-png-bpps ((bs (list i64)) (raw u8-vec) (prev u8-vec) (sb !strbuf)) -> str
+    (if (null bs) (strbuf-to-str sb)
+      (test-png-bpps (cdr bs) raw prev
+        (test-png-lens '(0 1 2 3 4 5 6 7 8 9 11 12 15 16 17 31 32 33 63 64 65) (car bs) raw prev sb))))
+
+  ;; Verify exact RFC 2083 Paeth tie-breaking on bpp=1 & bpp=2 (pa==pb, pb==pc, pa==pc, pc<min) + 1920B bpp=1 row.
+  (def- test-png-bpp12-edges () -> str
+    (let* ((p0 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 16 0) 3 10) 4 20) 5 10) 6 255))
+           (p1 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set p0 7 0) 8 128) 9 127) 10 255))
+           (r0 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 16 0) 2 10) 3 0) 4 10) 5 1))
+           (r1 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set r0 6 255) 7 1) 8 254) 9 128))
+           (h-tie1 (test-png-case 4 1 8 nil r1 p1))
+           (h-tie2 (test-png-case 4 2 8 nil r1 p1))
+           (raw1920 (simd/make-rand-u8 1936 77))
+           (prev1920 (simd/make-rand-u8 1936 88))
+           (h-1920 (strbuf-to-str (test-png-flts 0 1 1920 raw1920 prev1920 (strbuf-new 256)))))
+      (sha256 (cat h-tie1 h-tie2 h-1920))))
+
+  ;; Verifies affine !u8-vec dst == raw in-place & forward-overlap gating across flt {1,3,4,5,6} x bpp {2,3,4}.
+  (def- test-png-inplace-one ((flt i64) (bpp i64) (doff i64) (roff i64) (rb i64) (prev u8-vec) (sb !strbuf)) -> !strbuf
+    (let* (((aff !u8-vec) (simd/make-rand-u8-loop 0 64 (fx+ 71 (fx+ (fx* flt 13) bpp)) (u8-vec-make 64 0)))
+           (ref-in (simd/make-rand-u8 64 (fx+ 71 (fx+ (fx* flt 13) bpp))))
+           (out (u8-vec-png-unfilter-row flt bpp aff doff aff roff prev 0 rb))
+           (exp (ref-png-loop flt bpp ref-in roff prev 0 rb 0 (u8-vec-make rb 0))))
+      (chk (u8-vec-eq-range out doff exp 0 rb)
+           (cat "png inplace mismatch flt=" (str flt) " bpp=" (str bpp) " d=" (str doff) " r=" (str roff)))
+      (strbuf-push-str! sb (sha256 (simd/u8->str out)))))
+
+  ;; Sweeps affine in-place (doff==roff) and forward-overlap (doff<roff) layouts across flts and bpps.
+  (def- test-png-inplace-gate ((flts (list i64)) (prev u8-vec) (sb !strbuf)) -> str
+    (if (null flts) (strbuf-to-str sb)
+      (let* ((f (car flts))
+             ((s1 !strbuf) (test-png-inplace-one f 2 4 4 35 prev sb))
+             ((s2 !strbuf) (test-png-inplace-one f 2 0 3 35 prev s1))
+             ((s3 !strbuf) (test-png-inplace-one f 3 4 4 36 prev s2))
+             ((s4 !strbuf) (test-png-inplace-one f 3 0 3 36 prev s3))
+             ((s5 !strbuf) (test-png-inplace-one f 4 4 4 36 prev s4))
+             ((s6 !strbuf) (test-png-inplace-one f 4 0 3 36 prev s5)))
+        (test-png-inplace-gate (cdr flts) prev s6))))
+
+  ;; Test 1: u8-vec-png-unfilter-row parity, exact 2B/3B/4B stores, bpp=1/2 edges, aliasing, apply, and error bounds.
+  (def test-png () -> str (!try)
+    (let* ((raw (simd/make-rand-u8 128 11))
+           (prev (simd/make-rand-u8 128 22))
+           (h1 (test-png-bpps '(1 2 3 4 6 8) raw prev (strbuf-new 4096)))
+           (h-b12 (test-png-bpp12-edges))
+           (h-inp (test-png-inplace-gate '(1 3 4 5 6) prev (strbuf-new 2048)))
+           ;; Apply/closure call test + forward/backward overlap tests.
+           (d0 (u8-vec-make 64 0))
+           (ap (apply u8-vec-png-unfilter-row (list 4 3 d0 0 raw 0 prev 0 36)))
+           (dr (u8-vec-png-unfilter-row 4 3 d0 0 raw 0 prev 0 36))
+           ;; Backward overlap (raw == dst, roff < doff) must clone cleanly!
+           (ov (simd/make-rand-u8 64 33))
+           (ov-res (u8-vec-png-unfilter-row 1 3 ov 6 ov 0 prev 0 30))
+           (ov-exp (ref-png-loop 1 3 ov 0 prev 0 30 0 (u8-vec-make 30 0)))
+           ;; Affine uniquely-owned !u8-vec dst == raw overlap (both backward roff<doff and forward doff<roff, flt=1 and flt=0).
+           ((aff-bwd !u8-vec) (simd/make-rand-u8-loop 0 64 33 (u8-vec-make 64 0)))
+           (aff-bwd-res (u8-vec-png-unfilter-row 1 3 aff-bwd 6 aff-bwd 0 prev 0 30))
+           ((aff-fwd !u8-vec) (simd/make-rand-u8-loop 0 64 33 (u8-vec-make 64 0)))
+           (aff-fwd-res (u8-vec-png-unfilter-row 0 3 aff-fwd 0 aff-fwd 6 prev 0 30))
+           (aff-fwd-exp (ref-png-loop 0 3 ov 6 prev 0 30 0 (u8-vec-make 30 0)))
+           ;; bpp=1 & bpp=2 Hillis-Steele affine dst == raw forward & backward overlap regression.
+           ((aff-b1f !u8-vec) (simd/make-rand-u8-loop 0 64 33 (u8-vec-make 64 0)))
+           (aff-b1f-res (u8-vec-png-unfilter-row 1 1 aff-b1f 0 aff-b1f 7 prev 0 33))
+           (aff-b1f-exp (ref-png-loop 1 1 ov 7 prev 0 33 0 (u8-vec-make 33 0)))
+           ((aff-b2b !u8-vec) (simd/make-rand-u8-loop 0 64 33 (u8-vec-make 64 0)))
+           (aff-b2b-res (u8-vec-png-unfilter-row 1 2 aff-b2b 7 aff-b2b 0 prev 0 33))
+           (aff-b2b-exp (ref-png-loop 1 2 ov 0 prev 0 33 0 (u8-vec-make 33 0))))
+      (chk (u8-vec-eq-range ap 0 dr 0 36) "png apply mismatch")
+      (chk (u8-vec-eq-range ov-res 6 ov-exp 0 30) "png bwd overlap mismatch")
+      (chk (u8-vec-eq-range aff-bwd-res 6 ov-exp 0 30) "png affine bwd overlap mismatch")
+      (chk (u8-vec-eq-range aff-fwd-res 0 aff-fwd-exp 0 30) "png affine fwd overlap mismatch")
+      (chk (u8-vec-eq-range aff-b1f-res 0 aff-b1f-exp 0 33) "png bpp=1 affine fwd overlap mismatch")
+      (chk (u8-vec-eq-range aff-b2b-res 7 aff-b2b-exp 0 33) "png bpp=2 affine bwd overlap mismatch")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 7 3 d0 0 raw 0 prev 0 12)) "png flt=7")
+      (chk-err (lambda () (u8-vec-png-unfilter-row -1 3 d0 0 raw 0 prev 0 12)) "png flt=-1")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 4 5 d0 0 raw 0 prev 0 12)) "png bpp=5")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 4 3 d0 65 raw 0 prev 0 0)) "png doff>dlen")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 4 3 d0 10 raw 0 prev 0 55)) "png exact OOB")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 4 3 d0 1152921504606846975 raw 0 prev 0 1)) "png 2^60-1")
+      (chk-err (lambda () (u8-vec-png-unfilter-row 2 3 d0 0 raw 0 (u8-vec-make 10 0) 0 11)) "png prev short")
+      (sha256 (cat h1 h-b12 h-inp (simd/u8->str ap) (simd/u8->str ov-res) (simd/u8->str aff-bwd-res) (simd/u8->str aff-fwd-res)))))
+
+)

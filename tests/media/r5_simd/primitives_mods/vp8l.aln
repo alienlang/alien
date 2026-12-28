@@ -1,0 +1,80 @@
+;;; tests/media/r5_simd/primitives_mods/vp8l.aln -- VP8L transform, rounding, and predictor edge checks.
+(module r5_simd.primitives_mods.vp8l
+  (export test-vp8l)
+  (import r5_simd.common :only (make-rand-i32 i32->str chk chk-err))
+  (import r5_simd.primitives_mods.vp8l_reference :only (ref-vp8l-loop pack-argb))
+
+  ;; Copy i32-vec into a fresh affine !i32-vec.
+  (def- copy-i32-loop ((src i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32-loop src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Sweep VP8L ops 0..14 for one length px.
+  (def- test-vp8l-ops ((op i64) (px i64) (d0 i32-vec) (prev i32-vec) (sb !strbuf)) -> !strbuf
+    (if (fx> op 14) sb
+      (let* ((out (i32-vec-vp8l-xform op d0 2 prev 1 px))
+             (exp (ref-vp8l-loop op (copy-i32-loop d0 (i32-vec-make (i32-vec-len d0) 0) 0 (i32-vec-len d0))
+                                 2 prev 1 px 0))
+             (s-out (i32->str out))
+             (s-exp (i32->str exp)))
+        (chk (equal s-out s-exp) (cat "vp8l mismatch op=" (str op) " px=" (str px)))
+        (test-vp8l-ops (fx+ op 1) px d0 prev (strbuf-push-str! sb (sha256 s-out))))))
+
+  ;; Sweep VP8L lengths.
+  (def- test-vp8l-lens ((ls (list i64)) (d0 i32-vec) (prev i32-vec) (sb !strbuf)) -> str
+    (if (null ls) (strbuf-to-str sb)
+      (test-vp8l-lens (cdr ls) d0 prev (test-vp8l-ops 0 (car ls) d0 prev sb))))
+
+  ;; Verify VP8L modes 5, 6, 10, 12, 13 on adversarial floor-avg, negative-odd trunc-zero, and [0,255] clamp edges.
+  (def- test-vp8l-ext-edges () -> str
+    (let* (((d0 !i32-vec) (i32-vec-make 10 0))
+           ((d1 !i32-vec) (i32-vec-set (i32-vec-set d0 0 (pack-argb 0 1 254 255)) 1 (pack-argb 0 0 0 0)))
+           ((d2 !i32-vec) (i32-vec-set (i32-vec-set d1 2 (pack-argb 1 255 128 0)) 3 (pack-argb 255 1 127 254)))
+           ((d3 !i32-vec) (i32-vec-set (i32-vec-set d2 4 (pack-argb 10 20 30 40)) 5 (pack-argb 200 210 220 230)))
+           ((p0 !i32-vec) (i32-vec-make 12 0))
+           ;; TL/T/TR values force: (0+1)>>1=0, (254+255)>>1=254, df=-1/-2/-3/-255, df=+1/+2/+3/+255, under/overflow clamp.
+           ((p1 !i32-vec) (i32-vec-set (i32-vec-set p0 0 (pack-argb 1 2 255 0)) 1 (pack-argb 0 1 255 255)))
+           ((p2 !i32-vec) (i32-vec-set (i32-vec-set p1 2 (pack-argb 255 0 255 1)) 3 (pack-argb 0 255 0 254)))
+           ((p3 !i32-vec) (i32-vec-set (i32-vec-set p2 4 (pack-argb 3 4 5 255)) 5 (pack-argb 0 0 0 0)))
+           ((p4 !i32-vec) (i32-vec-set (i32-vec-set p3 6 (pack-argb 255 255 255 255)) 7 (pack-argb 128 129 130 131))))
+      (strbuf-to-str (test-vp8l-ops 5 8 d3 p4 (strbuf-new 512)))))
+
+  ;; Test 2: i32-vec-vp8l-xform (ops 0..13, ties in mode 11, neg-odd mode 13, clamp mode 12, TR bounds, apply).
+  (def test-vp8l () -> str (!try)
+    (let* ((d0 (make-rand-i32 80 44))
+           (prev (make-rand-i32 80 55))
+           (h1 (test-vp8l-lens '(0 1 2 3 4 5 7 8 9 15 16 17 64 65) d0 prev (strbuf-new 4096)))
+           (h-ext (test-vp8l-ext-edges))
+           ;; Explicit Mode 11 tie test: sad(T, TL) == sad(L, TL) MUST pick T!
+           ((td !i32-vec) (i32-vec-make 4 0))
+           ((td1 !i32-vec) (i32-vec-set td 0 (pack-argb 10 20 30 40)))
+           ((td2 !i32-vec) (i32-vec-set td1 1 (pack-argb 1 2 3 4)))
+           ((tp !i32-vec) (i32-vec-make 4 0))
+           ((tp1 !i32-vec) (i32-vec-set tp 0 (pack-argb 10 20 30 40)))
+           ((tp2 !i32-vec) (i32-vec-set tp1 1 (pack-argb 10 20 30 40)))
+           (tie-out (i32-vec-vp8l-xform 11 td2 1 tp2 0 1))
+           ;; Explicit Mode 11 exact tie with L != T: TL=100, L=90 (sad=40), T=110 (sad=40) -> MUST pick T=110!
+           ((m11d !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 (pack-argb 90 90 90 90)) 1 0))
+           ((m11p !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 (pack-argb 100 100 100 100)) 1 (pack-argb 110 110 110 110)))
+           (m11-out (i32-vec-vp8l-xform 11 m11d 1 m11p 0 1))
+           ;; Apply closure test.
+           (ap (apply i32-vec-vp8l-xform (list 11 d0 2 prev 1 16))))
+      (chk (fx= (i32-vec-ref m11-out 1) (pack-argb 110 110 110 110)) "vp8l mode 11 tie must select T!")
+      (chk (equal (i32->str ap) (i32->str (i32-vec-vp8l-xform 11 d0 2 prev 1 16))) "vp8l apply mismatch")
+      ;; TR set {3,5,9,10} exact bounds: plen=5, poff=0, px=4 needs 6 -> MUST fail; px=3 needs 5 -> MUST pass.
+      (chk-err (lambda () (i32-vec-vp8l-xform 3 (i32-vec-make 6 0) 1 (i32-vec-make 5 0) 0 4)) "vp8l op3 TR OOB")
+      (chk-err (lambda () (i32-vec-vp8l-xform 5 (i32-vec-make 6 0) 1 (i32-vec-make 5 0) 0 4)) "vp8l op5 TR OOB")
+      (chk-err (lambda () (i32-vec-vp8l-xform 9 (i32-vec-make 6 0) 1 (i32-vec-make 5 0) 0 4)) "vp8l op9 TR OOB")
+      (chk-err (lambda () (i32-vec-vp8l-xform 10 (i32-vec-make 6 0) 1 (i32-vec-make 5 0) 0 4)) "vp8l op10 TR OOB")
+      (chk-err (lambda () (i32-vec-vp8l-xform 3 (i32-vec-make 6 0) 1 (i32-vec-make 1 0) 0 1)) "vp8l plen<2")
+      (chk-err (lambda () (i32-vec-vp8l-xform 11 (i32-vec-make 6 0) 0 prev 0 2)) "vp8l reads_L doff=0")
+      (chk-err (lambda () (i32-vec-vp8l-xform 14 d0 0 (i32-vec-make 2 0) 2 4)) "vp8l op=14 poff==plen")
+      (chk-err (lambda () (i32-vec-vp8l-xform 15 d0 1 prev 0 2)) "vp8l op=15")
+      ;; Op 14 aliasing test (prev == dst with poff inside [doff..doff+px)): must clone and match reference.
+      (let* ((al-out (i32-vec-vp8l-xform 14 d0 2 d0 5 17))
+             (al-exp (ref-vp8l-loop 14 (copy-i32-loop d0 (i32-vec-make (i32-vec-len d0) 0) 0 (i32-vec-len d0))
+                                    2 d0 5 17 0)))
+        (chk (equal (i32->str al-out) (i32->str al-exp)) "vp8l op=14 aliasing mismatch"))
+      (chk-err (lambda () (i32-vec-vp8l-xform 0 d0 1152921504606846975 prev 0 1)) "vp8l 2^60-1")
+      (sha256 (cat h1 h-ext (i32->str tie-out) (i32->str m11-out) (i32->str ap)))))
+
+)

@@ -1,0 +1,22 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/row_budget.aln -- Progressive row decoder memory and work accounting helpers.
+(module jpeg_thumb.prog_rows_mods.row_budget
+  (export row-need row-spent)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb_geom :as jtg)
+  (import jpeg_thumb.jpeg_seg_helpers :only (unwrap-ok))
+
+  ;; Smallest max-bytes that admits the row decoder: output, planes, and one MCU row of coefficients beside the fixed scratch.
+  (def row-need ((j str) (sc i64)) -> i64 (!io)
+    (let* ((lay (unwrap-ok (jpg/jpeg-probe-sof-layout j 16384 16384) "row layout")) (nf (jpg/jpegsoflayout-ncomp lay)) (mv (jpg/jpegsoflayout-max-v lay))
+           (bh (jpg/jpegsoflayout-comp-bh lay)) (w (jpg/jpegsoflayout-w lay)) (rows (fx/ (i64-vec-ref bh 0) mv)))
+      (fx+ (fx+ (fx* (fx* (jtg/jpeg-scaled-dim w sc) (jtg/jpeg-scaled-dim (jpg/jpegsoflayout-h lay) sc)) nf)
+                (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay) (jpg/jpegsoflayout-comp-bw lay) bh (jpg/jpegsoflayout-max-h lay) sc))
+           (fx+ (jtg/tile-jpeg-scratch-bytes w mv) (fx+ (fx* 16 nf) (fx* 132 (fx/ (jpg/jpegsoflayout-total-blocks lay) rows)))))))
+
+  ;; Work that decoding j at 1/2 takes under row memory.
+  (def row-spent ((j str) (sc i64)) -> i64 (!io)
+    (fx- 536870912 (cdr (unwrap-ok (jth/jpeg-decode-scaled-work j sc (img/image-limits-i64 16384 16384 268435456 (row-need j sc)) 536870912) "row work"))))
+
+)

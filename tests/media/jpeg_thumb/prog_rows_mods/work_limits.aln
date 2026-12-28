@@ -1,0 +1,112 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/work_limits.aln -- Progressive truncation, marker work, and discarded AC budget checks.
+(module jpeg_thumb.prog_rows_mods.work_limits
+  (export test-dropped-ac-error-work test-prog-rows-hostile test-marker-budget test-dropped-ac-work)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err check-work-err check-img-dims rep-byte
+                                             rep-str jpg-seg bytes-of jpg-sof jpg-sos jpg-dri jpg-std-hdr))
+  (import jpeg_thumb.prog_rows_mods.frame_fixture :only (for-vals! make-rowfx))
+  (import jpeg_thumb.prog_rows_mods.jpeg_fixture :only (row-jpeg row-scripts))
+  (import jpeg_thumb.prog_rows_mods.row_budget :only (row-need))
+  (import jpeg_thumb.prog_rows_mods.scan_prices :only (empty-ac-scans))
+
+  ;; Every prefix of a file must fail in strict mode, at full and at row memory.
+  (def- check-prefixes ((j str) (n i64) (low img/ImageLimits)) -> i64 (!io)
+    (if (fx< n 1) 0
+      (let ((s (sub j 0 n)))
+        (for-vals! sc (2 8)
+          (check-err (jth/jpeg-decode-scaled s sc (img/image-default-limits)) (cat "prefix " (str n)))
+          (check-err (jth/jpeg-decode-scaled s sc low) (cat "prefix rows " (str n))))
+        (check-prefixes j (fx- n 1) low))))
+
+  ;; Truncation, a scan count that would pin too many tables, and work limits on files with very many empty scans.
+  (def test-prog-rows-hostile () -> i64 (!io)
+    (let* ((fx (make-rowfx 17 17 1 1 3 2 60)) (j (row-jpeg fx (nth 1 (row-scripts)))) (low (img/image-limits-i64 16384 16384 268435456 (row-need j 2)))
+           ;; One 8x8 block: DC then 4 scans for each of k=1..40, 161 in all. A lone '0' bit codes EOB.
+           (many (cat (jpg-std-hdr t) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0)) (empty-ac-scans 1 40 3) (bytes-of '(255 217))))
+           (need (row-need many 2)))
+      (check-prefixes j (fx- (len j) 1) low)
+      (check-img-dims (unwrap-ok (jth/jpeg-decode-scaled many 2 (img/image-limits-i64 16384 16384 268435456 need)) "161 scans") 4 4 1 "161 scans of one table fit where a row does")
+      (check-work-err (jth/jpeg-decode-scaled-work many 2 (img/image-default-limits) 9000) "161 empty scans are charged"))
+    0)
+
+  ;; Pins the added work of a repeated segment in the progressive marker walk.
+  (def- check-prog-marker-edge ((head str) (seg str) (tail str) (msg str)) -> i64 (!io)
+    (let* ((count 300) (run (rep-str seg count (strbuf-new (fx* count (len seg)))))
+           (raw (cat head run tail))
+           (clean (unwrap-ok (jpg/jpeg-index-prog (cat head tail) 32 32 1000000 1000000 5) msg))
+           (edge (fx+ (fx- 1000000 (jpg/jpegprogparsed-rem-work clean)) (fx* count (fx+ (len seg) 256))))
+           (exact (unwrap-ok (jpg/jpeg-index-prog raw 32 32 1000000 edge 5) msg)))
+      (check (fx= (jpg/jpegprogparsed-rem-work exact) 0) (cat msg " spends exactly the marker work and bytes"))
+      (check-work-err (jpg/jpeg-index-prog raw 32 32 1000000 (fx- edge 1) 5) msg))
+    0)
+
+  ;; Small segments must exhaust dispatch work even when they carry no new decoder state.
+  (def test-marker-budget () -> i64 (!io)
+    (let* ((hdr (jpg-std-hdr t)) (soi (sub hdr 0 2)) (tabs (sub hdr 2 (len hdr)))
+           (dht (jpg-seg 196 "")) (eoi (bytes-of '(255 217))) (gray '(1 1 17 0))
+           (dc (cat (jpg-sof 194 8 8 gray) (jpg-sos '(1 1 0 0 0 0)) (bytes-byte 0)))
+           (ac (cat (jpg-sos '(1 1 0 1 63 0)) (bytes-byte 0) eoi))
+           (base (cat tabs (jpg-sof 192 8 8 gray) (jpg-sos '(1 1 0 0 63 0)) (bytes-byte 0) eoi))
+           (dhts (rep-str dht 300 (strbuf-new 1200)))
+           (clean (unwrap-ok (jpg/jpeg-parse-header (cat soi base) 32 32 1000000 1000000) "baseline header"))
+           (edge (fx+ (fx- 1000000 (cdr clean)) (fx* 300 (fx+ (len dht) 256))))
+           (raw (cat soi dhts base)))
+      (check-prog-marker-edge soi (jpg-dri 0) (cat tabs dc ac) "repeated unchanged DRI")
+      (check-prog-marker-edge soi (cat (bytes-byte 255) dht) (cat tabs dc ac) "fill-byte empty DHT")
+      (check-prog-marker-edge (cat hdr dc) dht ac "empty DHT between scans")
+      (check (fx= (cdr (unwrap-ok (jpg/jpeg-parse-header raw 32 32 1000000 edge) "empty DHT before baseline SOS")) 0)
+             "empty DHT before baseline SOS spends exactly the marker work and bytes")
+      (check-work-err (jpg/jpeg-parse-header raw 32 32 1000000 (fx- edge 1)) "baseline header work limit"))
+    0)
+
+  ;; Times indexing only, excluding fixture allocation, and requires exact remaining work.
+  (def- dropped-ac-index-fast? ((raw str) (work i64)) -> bool (!io)
+    (let* ((start (sys-time-ns))
+           (parsed (unwrap-ok (jpg/jpeg-index-prog raw 8 8 1000000 work 13) "large dropped AC exact budget"))
+           (elapsed (fx- (sys-time-ns) start)))
+      (check (fx= (jpg/jpegprogparsed-rem-work parsed) 0) "large dropped AC spends the fill bytes and stuffed-pair work")
+      (fx< elapsed 40000000)))
+
+  ;; Drops a large AC scan at 1/8, covering bulk fill and the extra debit per stuffed pair.
+  (def test-dropped-ac-work () -> i64 (!io)
+    (let* ((head (cat (jpg-std-hdr t) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-byte 0)
+                      (jpg-sos '(1 1 0 1 63 0)) (bytes-byte 0)))
+           (eoi (bytes-of '(255 217)))
+           (nfill 8388608)
+           (nstuff 32768)
+           (fill (rep-byte nfill 255))
+           (stuff (rep-str (bytes-of '(255 0)) nstuff (strbuf-new (fx* 2 nstuff))))
+           (raw (cat head stuff fill eoi))
+           (budget 1000000)
+           (clean (unwrap-ok (jpg/jpeg-index-prog (cat head eoi) 8 8 1000000 budget 13) "clean dropped AC"))
+           (exact (fx+ (fx- budget (jpg/jpegprogparsed-rem-work clean)) (fx+ nfill (fx* 18 nstuff)))))
+      ;; Retry slow samples to tolerate preemption.
+      (check (or (dropped-ac-index-fast? raw exact) (dropped-ac-index-fast? raw exact) (dropped-ac-index-fast? raw exact))
+             "large dropped AC bulk fill exceeded 40 ms in three runs")
+      (check-work-err (jpg/jpeg-index-prog raw 8 8 1000000 (fx- exact 1) 13) "large dropped AC one unit short")
+      (check-work-err (jpg/jpeg-index-prog raw 8 8 1000000 (fx+ budget (len stuff)) 13) "large dropped AC stops inside fill"))
+    0)
+
+  ;; Missing EOI must not refund the extra work of framing the discarded AC scan.
+  (def test-dropped-ac-error-work () -> i64 (!io)
+    (let* ((head (cat (jpg-std-hdr t) (jpg-sof 194 16 8 '(1 1 17 0))
+                      (jpg-sos '(1 1 0 0 0 0)) (bytes-byte 0) (jpg-dri 1) (jpg-sos '(1 1 0 1 63 0))))
+           (plain (cat head (bytes-of '(1 255 208 1 1))))
+           (stuffed (cat head (bytes-of '(1 255 208 255 0))))
+           (work 1000000)
+           (lim (img/image-default-limits))
+           (plain-index (unwrap-ok (jpg/jpeg-index-prog plain 32 32 work work 13) "truncated plain AC index"))
+           (stuffed-index (unwrap-ok (jpg/jpeg-index-prog stuffed 32 32 work work 13) "truncated stuffed AC index"))
+           (plain-r5 (unwrap-ok (jpg/jpeg-try-prog-scaled-r5 plain 8 lim work) "truncated plain AC fallback"))
+           (stuffed-r5 (unwrap-ok (jpg/jpeg-try-prog-scaled-r5 stuffed 8 lim work) "truncated stuffed AC fallback")))
+      (check (and (fx= (jpg/jpegprogparsed-stop plain-index) 3) (fx= (jpg/jpegprogparsed-stop stuffed-index) 3)
+                  (fx= (fx- (jpg/jpegprogparsed-rem-work plain-index) (jpg/jpegprogparsed-rem-work stuffed-index)) 16))
+             "dropped AC index error retains stuffing work")
+      (check (and (fx= (len (car plain-r5)) 0) (fx= (len (car stuffed-r5)) 0)
+                  (fx= (fx- (cdr plain-r5) (cdr stuffed-r5)) 16))
+             "dropped AC fallback retains stuffing work"))
+    0)
+
+)

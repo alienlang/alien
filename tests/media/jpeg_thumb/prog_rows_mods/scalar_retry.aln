@@ -1,0 +1,119 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/scalar_retry.aln -- Scalar retry parity and work after the native AC decoder refuses a scan.
+(module jpeg_thumb.prog_rows_mods.scalar_retry
+  (export test-prog-rows-refused)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_color :as jcol)
+  (import jpeg_scan :as jscan)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-work-err rep-byte bytes-of jpg-dqt16 jpg-dht
+                                             jpg-dht-1 jpg-sof jpg-sos jpg-dri jpg-std-hdr))
+  (import jpeg_thumb.prog_rows_mods.frame_fixture :only (make-rowfx cdiv for-vals! run-cases!))
+  (import jpeg_thumb.prog_rows_mods.jpeg_fixture :only (row-scripts gray-script row-jpeg))
+  (import jpeg_thumb.prog_rows_mods.row_budget :only (row-need row-spent))
+  (import jpeg_thumb.prog_rows_mods.row_parity :only (eob-over-rst))
+  (import jpeg_thumb.prog_rows_mods.table_retention :only (index))
+
+  ;; A scan of zero bits that changes nothing: Ah=1, Al=0 over the whole band of component ci, n blocks, with restarts. A block is '0' symbols and
+  ;; '0' correction bits. The symbol is EOB (0) or ZRL (240), and a ZRL that runs off the band is what the native decoder refuses.
+  (def- idle-refine ((ci i64) (sym i64) (n i64) (dri i64) (i i64) (sb !strbuf)) -> str
+    (let ((m
+            (cond
+              ((fx= dri 0) n)
+              ((fx< dri (fx- n i)) dri)
+              (t (fx- n i)))))
+      (if (fx>= i n) (cat (jpg-dht 16 '(1) (list sym)) (cat (jpg-sos (list 1 (fx+ ci 1) 0 1 63 16)) (strbuf-to-str sb)))
+        (let (((s1 !strbuf) (strbuf-push-str! sb (rep-byte (fx* 9 m) 0))))
+          (idle-refine ci sym n dri (fx+ i m)
+                       (if (fx>= (fx+ i m) n) s1 (strbuf-push-byte! (strbuf-push-byte! s1 255) (fx+ 208 (fxand (fx/ i dri) 7)))))))))
+
+  ;; Files that the native AC decoder refuses take a second, scalar pass: the same pixels, three times the scan work, and no pass without the work.
+  ;; Hosts without that decoder make one scalar pass at the usual price.
+  ;; At 1/8 only 4:2:0 still reads chroma AC.
+  (def- check-row-refused ((w i64) (h i64) (h0 i64) (v0 i64) (nf i64) (dri i64)) -> i64 (!io)
+    (let* ((fx (make-rowfx w h h0 v0 nf dri 60)) (q (nth 0 (row-scripts))) (ci (fx- (if (fx= nf 1) 1 2) 1)) (g (gray-script q))
+           ;; Everything but the last refinement of component ci.
+           (cut (row-jpeg fx (if (fx= nf 1) (list (nth 0 g) (nth 1 g) (nth 2 g) (nth 3 g) (nth 4 g))
+                               (list (nth 0 q) (nth 1 q) (nth 2 q) (nth 3 q) (nth 4 q) (nth 5 q) (nth 6 q) (nth 7 q) (nth 9 q)))))
+           (body (sub cut 0 (fx- (len cut) 2))) (n (fx* (cdiv w (if (fx= nf 1) 8 (fxshl h0 3))) (cdiv h (if (fx= nf 1) 8 (fxshl v0 3))))) (eoi (bytes-of '(255 217)))
+           (eob (cat body (cat (idle-refine ci 0 n dri 0 (strbuf-new 1024)) eoi))) (zrl (cat body (cat (idle-refine ci 240 n dri 0 (strbuf-new 1024)) eoi))))
+      (for-vals! sc (2 4 8)
+        (let* ((tag (cat "refused " (str (list w h h0 v0 nf dri sc)))) (low (img/image-limits-i64 16384 16384 268435456 (row-need cut sc)))
+               (ref (unwrap-ok (jth/jpeg-decode-scaled cut sc low) tag)) (a (unwrap-ok (jth/jpeg-decode-scaled-work eob sc low 100000000) tag))
+               (b (unwrap-ok (jth/jpeg-decode-scaled-work zrl sc low 100000000) tag)) (spent (fx- 100000000 (cdr b))))
+          (check (and (img/image-equal? ref (car a)) (img/image-equal? ref (car b))) (cat tag " pixels"))
+          ;; With room for whole planes the SIMD decoder of 4:2:0 fails in that scan first, and pays for all bytes up to the end of the input.
+          (if (or (fx= sc 8) (fx= h0 1) (fx= v0 1) (not (jcol/prog-idct-r5-hw-ok?))) 0
+            (let ((left (lambda ((j str)) -> i64 (cdr (unwrap-ok (jth/jpeg-decode-scaled-work j sc (img/image-default-limits) 100000000) tag)))))
+              (check (fx= (fx- (funcall left zrl) (funcall left (cat zrl (rep-byte 1000 0)))) 1000) (cat tag " failed scan is charged to the end"))))
+          (if (and (fx= sc 8) (or (fx= h0 1) (fx= v0 1))) 0
+            (progn
+              (check (if (jcol/prog-ac-r5-hw-ok?) (fx> spent (fx* 2 (fx- 100000000 (cdr a)))) (fx= (cdr a) (cdr b))) (cat tag " second pass is charged"))
+              (check-work-err (jth/jpeg-decode-scaled-work zrl sc low (fx- spent 1)) (cat tag " spent-1")))))))
+    0)
+
+  ;; One row of two 8x8 blocks, each its own restart interval, with coefficient 1 set. In the refinement, block 0 adds a bit to it after the symbol
+  ;; in ref0: EOB ('0', byte 127) or a ZRL that runs off the band ('10', byte 191). Only the first interval is refused.
+  (def- refused-once ((ref0 i64)) -> str
+    (cat (bytes-of '(255 216)) (jpg-dqt16) (jpg-dht-1 0) (jpg-dht 16 '(1 1) '(1 0)) (jpg-dri 1) (jpg-sof 194 16 8 '(1 1 17 0))
+         (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0 255 208 0)) (jpg-sos '(1 1 0 1 2 1)) (bytes-of '(111 255 208 111))
+         (jpg-dht 16 '(1 1) '(0 240)) (jpg-sos '(1 1 0 1 2 16)) (bytes-byte ref0) (bytes-of '(255 208 127 255 217))))
+
+  ;; Four 8x8 blocks whose only AC symbol (run 0, size 1) has a code of 2 or 10 bits, then a refinement that the native decoder refuses.
+  (def- one-coef ((long bool)) -> str
+    (cat (bytes-of '(255 216)) (jpg-dqt16) (jpg-dht-1 0) (jpg-dht 16 (if long '(1 0 0 0 0 0 0 0 0 1) '(1 1)) '(0 1)) (jpg-sof 194 32 8 '(1 1 17 0))
+         (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0)) (jpg-sos '(1 1 0 1 1 1)) (bytes-of (if long '(128 48 6 0 192 31) '(182 223)))
+         (jpg-dht 16 '(1) '(240)) (jpg-sos '(1 1 0 1 1 16)) (bytes-of '(0 255 217))))
+
+  ;; Adds an idle refinement of k=2 to eob-over-rst, coded with symbol sym: a ZRL sends the whole file through the scalar pass.
+  (def- eob-over-rst-with ((w i64) (h i64) (run-bits i64) (sym i64)) -> str
+    (let ((j (eob-over-rst w h run-bits)))
+      (cat (sub j 0 (fx- (len j) 2)) (jpg-dht-1 16) (jpg-sos '(1 1 0 2 2 1)) (bytes-of '(0 255 208 0))
+           (jpg-dht 16 '(1) (list sym)) (jpg-sos '(1 1 0 2 2 16)) (bytes-of '(0 255 208 0 255 217)))))
+
+  ;; Runs the refusal check over layouts, restarts inside MCU rows, and grayscale.
+  (def test-prog-rows-refused () -> i64 (!io)
+    (let* ((big (img/image-default-limits)) (once (unwrap-ok (jth/jpeg-decode-scaled (refused-once 191) 2 big) "refused once"))
+           (clean (unwrap-ok (jth/jpeg-decode-scaled (refused-once 127) 2 big) "not refused")))
+      (check (and (img/image-equal? once clean) (not (fx= (img/image-byte-at clean 0) (img/image-byte-at clean 3)))) "a refusal in one restart interval counts")
+      (let ((long (unwrap-ok (jth/jpeg-decode-scaled (one-coef t) 2 big) "10-bit code")))
+        (check (and (img/image-equal? long (unwrap-ok (jth/jpeg-decode-scaled (one-coef nil) 2 big) "2-bit code"))
+                    (not (fx= (img/image-byte-at long 0) (img/image-byte-at long 3)))) "a 10-bit code is not an end of band"))
+      (check (or (not (jcol/prog-idct-r5-hw-ok?)) (jcol/prog-ac-r5-hw-ok?)) "hosts with the SIMD IDCT use the native AC decoder")
+      ;; The restart falls between two MCU rows, then inside one.
+      (for-vals! sym (0 240)
+        (check (and (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst-with 16 16 63 sym) 2 big) "run of 2, idle scan")
+                                      (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst-with 16 16 127 sym) 2 big) "run of 3, idle scan"))
+                    (img/image-equal? (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst-with 32 8 63 sym) 2 big) "run of 2 in a row")
+                                      (unwrap-ok (jth/jpeg-decode-scaled (eob-over-rst-with 32 8 127 sym) 2 big) "run of 3 in a row")))
+               (cat "restart ends an end-of-band run, last symbol " (str sym))))
+      ;; Two zero bytes leave enough lookahead for the scalar fast EOB count to overrun DRI=2 without the clamp.
+      (let* ((j (cat (jpg-std-hdr nil) (jpg-dht 16 '(1 1) '(0 1)) (jpg-dri 2) (jpg-sof 194 32 8 '(1 1 17 0))
+                     (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0 255 208 0))
+                     (jpg-sos '(1 1 0 1 1 0)) (bytes-of '(0 0 255 208 175 255 217))))
+             (full (unwrap-ok (jpg/jpeg-decode-image j) "single EOBs at a restart")))
+        (check (and (fx= (img/image-byte-at full 16) 131) (fx= (img/image-byte-at full 23) 125)) "one-block EOB count stops at restart"))
+      ;; Ten blocks in five rows: seven empty ones, coded as one run or one by one, then three with a coefficient.
+      (let* ((head (cat (bytes-of '(255 216)) (jpg-dqt16) (jpg-dht-1 0) (jpg-sof 194 16 40 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-of '(0 0))))
+             (run (cat head (jpg-dht 16 '(1 1) '(32 1)) (jpg-sos '(1 1 0 1 1 0)) (bytes-of '(118 223 255 217))))
+             (each (cat head (jpg-dht 16 '(1 1) '(0 1)) (jpg-sos '(1 1 0 1 1 0)) (bytes-of '(1 109 255 217))))
+             (full (unwrap-ok (jpg/jpeg-decode-image run) "run over rows, full")))
+        (check (and (img/image-equal? full (unwrap-ok (jpg/jpeg-decode-image each) "seven EOBs, full"))
+                    (not (fx= (img/image-byte-at full (fx- (fx* 16 40) 1)) (img/image-byte-at full (fx- (fx* 16 40) 8))))) "an end-of-band run crosses block rows, full")
+        ;; Also as a file that the native decoder refuses, so that the scalar one has to stop its count of EOBs at the end of each row.
+        (let* ((idle (cat (jpg-dht-1 16) (cat (jpg-sos '(1 1 0 2 2 1)) (cat (rep-byte 2 0) (cat (jpg-dht 16 '(1) '(240)) (cat (jpg-sos '(1 1 0 2 2 16)) (cat (rep-byte 2 0) (bytes-of '(255 217)))))))))
+               (ref (unwrap-ok (jth/jpeg-decode-scaled run 2 big) "run over rows")))
+          (for-vals! j (each (cat (sub run 0 (fx- (len run) 2)) idle) (cat (sub each 0 (fx- (len each) 2)) idle))
+            (check (img/image-equal? ref (unwrap-ok (jth/jpeg-decode-scaled j 2 big) "seven EOBs")) "an end-of-band run crosses block rows"))))
+      ;; The second pass costs the scans twice more and the rendering once more: 64 for each of two blocks and 32 pixels.
+      (let* ((j (refused-once 191)) (q (jpg/jpegprogparsed-scans (index j 1000000))) (price (fx+ (jscan/rowscan-price (nth 0 q)) (fx+ (jscan/rowscan-price (nth 1 q)) (jscan/rowscan-price (nth 2 q))))))
+        (check (fx= (fx- (row-spent j 2) (row-spent (refused-once 127) 2)) (if (jcol/prog-ac-r5-hw-ok?) (fx+ (fx* 2 price) (fx+ (fx* 2 64) 32)) 0)) "price of the second pass")))
+    (run-cases! check-row-refused
+      (65 41 2 2 3 0)
+      (65 41 2 2 3 5)
+      (33 50 1 1 3 7)
+      (17 49 1 2 3 3)
+      (70 17 4 1 3 1)
+      (43 37 1 1 1 6)))
+
+)

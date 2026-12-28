@@ -1,0 +1,36 @@
+;;; tests/media/runner/suites_mods/record_fields.aln -- Suite path stems and scalar terminal-record fields.
+(module runner.suites_mods.record_fields
+  (export stem field uint? uval)
+  (import runner.support :only (words last-byte))
+
+  ;; The base name of a suite path without directory or extension.
+  (def stem ((path str)) -> str
+    (let* ((slash (last-byte path 47 (fx- (len path) 1)))
+           (start (if (fx< slash 0) 0 (fx+ slash 1)))
+           (dot (last-byte path 46 (fx- (len path) 1)))
+           (end (if (fx< dot start) (len path) dot)))
+      (sub path start end)))
+
+  ;; The value of key=value in a record, or "".
+  (def field ((rec str) (key str)) -> str
+    (field-loop (words rec 0 nil) (cat key "=")))
+
+  ;; The value of the field with prefix pfx in a record.
+  (def- field-loop ((ws (list str)) (pfx str)) -> str
+    (cond ((null ws) "")
+          ((and (fx>= (len (car ws)) (len pfx)) (string-eq-at (car ws) 0 pfx)) (sub (car ws) (len pfx) (len (car ws))))
+          (t (field-loop (cdr ws) pfx))))
+
+  ;; True when x is a decimal integer of at least one digit.
+  (def uint? ((x str)) -> bool
+    (and (fx> (len x) 0) (fx< (len x) 19) (digits? x 0)))
+
+  ;; True when every character of x from i is a decimal digit.
+  (def- digits? ((x str) (i i64)) -> bool
+    (cond ((fx>= i (len x)) t) ((and (fx>= (byte x i) 48) (fx<= (byte x i) 57)) (digits? x (fx+ i 1))) (t nil)))
+
+  ;; The decimal value of a uint? string.
+  (def uval ((x str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len x)) acc (uval x (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte x i) 48)))))
+
+)

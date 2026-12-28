@@ -1,0 +1,72 @@
+;;; tests/media/wasm_parity/transport_mods/probe_matrix.aln -- Pinned transcript checks across the WASI and web SIMD matrices.
+(module wasm_parity.transport_mods.probe_matrix
+  (export run-all-probes)
+  (import sh :as sh)
+  (import str :as s)
+  (import wasm_parity.transport_mods.probe_builds :only (build-wasm-strict run-native-probe))
+  (import wasm_parity.transport_mods.engine_checks :only (run-on-engines any-engine-ok?))
+  (import wasm_parity.transport_mods.progress :only (step!))
+  (import wasm_parity.transport_mods.probe_sources :only (wasi-probe-src web-probe-src))
+
+  ;; All 4 (target simd) cells.
+  (def- wasm-cells () -> (list (list str))
+    (list (list "wasm32-wasi" "simd") (list "wasm32-wasi" "nosimd")
+          (list "wasm32-web" "simd") (list "wasm32-web" "nosimd")))
+
+  ;; Builds and verifies one probe across all 4 cells on Node and Bun; returns failure count.
+  (def- run-probe-cells ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))
+                         (tag str) (wasi-src str) (web-src str) (want str) (cells (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null cells)
+      0
+      (let* ((cell (car cells))
+             (target (nth 0 cell))
+             (simd (equal (nth 1 cell) "simd"))
+             (src (if (equal target "wasm32-wasi") wasi-src web-src))
+             (caps (if (equal target "wasm32-wasi") "io" "ffi"))
+             (out (sh/path-join tmp (cat "p_" tag "_" target "_" (nth 1 cell) ".wasm")))
+             (_ (sh/rm-rf out))
+             (extra (cond (simd nil)
+                          ((equal tag "webp_w9_encode") (list "--wasm-no-simd" "--wasm-no-tail-call"))
+                          (t (list "--wasm-no-simd"))))
+             (b (build-wasm-strict alien target "4096" caps src out extra))
+             (f0 (if (and (= (at b 0) 0) (sh/file-p out))
+                   (run-on-engines node-st bun-st (list js target out want) "wasm32 " (cat " " target " " out) nil)
+                   (progn (print (cat "[FAIL] wasm32 build " tag " " target " " (nth 1 cell) ": " (s/trim (cat (at b 2) (at b 1))))) 1))))
+        (+ f0 (run-probe-cells alien tmp js node-st bun-st tag wasi-src web-src want (cdr cells))))))
+
+  ;; Runs all 39 promoted probes; returns total failure count.
+  (def run-all-probes ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))
+                        (ps (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ps)
+      0
+      (let* ((p (car ps))
+             (tag (nth 0 p))
+             (_ (step! (cat "media wasm32 probe " tag)))
+             (imps (nth 1 p))
+             (expr (nth 2 p))
+             (pinned (nth 3 p))
+             (wasi-src (sh/path-join tmp (cat "src_wasi_" tag ".aln")))
+             (web-src (sh/path-join tmp (cat "src_web_" tag ".aln")))
+             (_ (write-file wasi-src (wasi-probe-src tag imps expr)))
+             (_ (write-file web-src (web-probe-src tag imps expr)))
+             (nat (run-native-probe alien tmp tag wasi-src))
+             (want (cat "MEDIA_WASM_PARITY " tag " " pinned))
+             (f-nat (cond
+                      ((fx= (len nat) 0)
+                       (progn (print (cat "[FAIL] wasm32 native ref " tag ": failed")) 1))
+                      ((not (equal nat want))
+                       (progn (print (cat "[FAIL] wasm32 pinned digest " tag ": want=" want " got=" nat)) 1))
+                      (t 0)))
+             (f-cells (if (= f-nat 0)
+                        (run-probe-cells alien tmp js node-st bun-st tag wasi-src web-src want (wasm-cells))
+                        0))
+             (_ (cond
+                  ((> (+ f-nat f-cells) 0) nil)
+                  ((not (any-engine-ok? node-st bun-st))
+                   (print (cat "[SKIP] wasm32 runtime parity " tag ": no JS engine (build-only verified)")))
+                  ((equal (car node-st) "ok")
+                   (print (cat "[PASS] " want (if (equal (car bun-st) "ok") "" " (Node only)"))))
+                  (t (print (cat "[PASS] " want " (Bun only)"))))))
+        (+ (+ f-nat f-cells) (run-all-probes alien tmp js node-st bun-st (cdr ps))))))
+
+)
