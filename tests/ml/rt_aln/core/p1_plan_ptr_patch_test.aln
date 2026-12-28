@@ -1,0 +1,832 @@
+;;; tests/ml/rt_aln/core/p1_plan_ptr_patch_test.aln -- Native test of ext/ml/rt_aln/core/plan_ptr_patch.aln. Needs no GPU.
+;;; Run from the repository root:
+;;;
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/core/p1_plan_ptr_patch_test.aln \
+;;;     --link-exe /tmp/p1_plan_ptr_patch --link-lib dl && /tmp/p1_plan_ptr_patch
+;;;
+;;; The driver is a double made of ffi-callbacks with the C signatures of cuda.h. It keeps graphs the way CUDA does: adding
+;;; a node or setting its parameters copies them, and a launch runs the copies. Its kernels compute on host memory, so a
+;;; stale address in any node gives a wrong result. Using a destroyed or foreign handle counts as a violation.
+
+(import core.plan_ptr_patch :as pp)
+(import str :as s)
+
+(extern-c x-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c x-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+
+;;; ---- Double state ----
+
+;; Fixed address of the state page, since a callback has no closure. Words: 0 checks, 8 events, 16 violations, 24 live
+;; handles, 32 cuPointerGetAttribute calls, 40 memory type and 48 device it reports, 56 allocations, 64 last stream,
+;; 72 next free device byte. Fault: 80 event code, 88 calls to spare, 96 calls to fail, 104 CUresult; 112 is the
+;; event code of a second kind of call that fails once more with 999 while 120 is 1. The allocations, as
+;; (address, bytes), start at 1024 and the event codes at 8192.
+(def- st () -> i64 35184372088832)
+(def- st-bytes () -> i64 1048576)
+(def- g ((o i64)) -> i64 !ffi (ffi-read-i64-fx (st) o))
+(def- g! ((o i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 (st) o v) v))
+(def- up! ((o i64) (d i64)) -> i64 !ffi (g! o (fx+ (g o) d)))
+(def- rd ((b i64) (o i64)) -> i64 !ffi (ffi-read-i64-fx b o))
+(def- wr! ((b i64) (o i64) (v int)) -> i64 !ffi (progn (ffi-write-u64 b o v) 0))
+(def- alloc ((n i64)) -> i64 !ffi (ffi-alloc-buf n))
+
+;; Counts a check, and stops the test when it fails.
+(def- ok! ((label str) (ok bool)) -> i64 (!io !ffi)
+  (if ok (up! 0 1) (progn (print (cat "[FAIL] " label)) (error (cat "plan_ptr_patch: " label)))))
+(def- same ((label str) (got any) (want any)) -> i64 (!io !ffi)
+  (ok! (cat label ": got " (format-sexp got) ", want " (format-sexp want)) (equal got want)))
+
+;; Event codes: a node update logs its launch index, any other driver call one of these.
+(def- ev-names () -> (list sym) '(create add inst launch exec-destroy graph-destroy set each sync info attr))
+(def- ev-base () -> i64 1000000)
+(def- ev-ix ((name sym) (xs (list sym)) (i i64)) -> i64
+  (cond ((null xs) (error "no such event")) ((eq (car xs) name) i) (t (ev-ix name (cdr xs) (fx+ i 1)))))
+(def- log! ((v i64)) -> i64 !ffi (progn (if (fx< (g 8) 65536) (g! (fx+ 8192 (fx* 8 (g 8))) v) 0) (up! 8 1)))
+;; The events since the last call as ((updated launches, ascending) other calls ...).
+(def- events () -> any !ffi (let ((n (g 8))) (g! 8 0) (split-events n nil nil)))
+(def- split-events ((i i64) (sets (list i64)) (calls (list sym))) -> any !ffi
+  (if (fx= i 0)
+    (cons (s/sort-i64s sets) calls)
+    (let ((v (g (fx+ 8184 (fx* 8 i)))))
+      (if (fx< v (ev-base)) (split-events (fx- i 1) (cons v sets) calls)
+        (split-events (fx- i 1) sets (cons (nth (fx- v (ev-base)) (ev-names)) calls))))))
+
+;; Makes calls of one kind fail: the first spare of them pass, the next n return rc.
+(def- fail! ((name sym) (spare i64) (n i64) (rc i64)) -> i64 !ffi
+  (progn (g! 80 (ev-ix name (ev-names) 0)) (g! 88 spare) (g! 96 n) (g! 104 rc) 0))
+;; Makes the next call of one more kind fail.
+(def- fail-too! ((name sym)) -> i64 !ffi (progn (g! 112 (ev-ix name (ev-names) 0)) (g! 120 1)))
+;; Injected CUresult of this call.
+(def- fault ((k i64)) -> i64 !ffi
+  (cond ((and (fx= (g 120) 1) (fx= (g 112) k)) (progn (g! 120 0) 999))
+        ((or (fx= (g 96) 0) (not (fx= (g 80) k))) 0)
+        ((fx> (g 88) 0) (progn (up! 88 -1) 0))
+        (t (progn (up! 96 -1) (g 104)))))
+;; Logs a call and returns its injected CUresult.
+(def- called ((name sym)) -> i64 !ffi (let ((k (ev-ix name (ev-names) 0))) (log! (fx+ (ev-base) k)) (fault k)))
+;; Counts a violation unless ok holds, and returns 0 or INVALID_HANDLE (400).
+(def- must ((ok bool)) -> i64 !ffi (if ok 0 (progn (up! 16 1) 400)))
+
+;;; ---- Double kernels ----
+
+;; CUfunction values and their parameter sizes: add (out a b u32 n) and scale (out in u32 k u32 n) over u32 elements, pack
+;; (out #(u64 u64 u64)) which stores the sum of a struct, and nop.
+(def- f-add () -> i64 1001)
+(def- f-scale () -> i64 1002)
+(def- f-pack () -> i64 1003)
+(def- f-nop () -> i64 1004)
+(def- sizes-of ((f int)) -> (list i64)
+  (cond ((= f 1001) '(8 8 8 4)) ((= f 1002) '(8 8 4 4)) ((= f 1003) '(8 24)) (t nil)))
+
+;; Snapshot of a launch, 192 bytes: magic, owner graph, function, index, seven dimensions from 32 and parameters every 24
+;; bytes from 64. Offsets into CUDA_KERNEL_NODE_PARAMS_v2 are those of cuda.h.
+(def- snap-bytes () -> i64 192)
+(def- snap! ((r i64) (kp i64)) -> i64 !ffi
+  (let ((f (ffi-read-u64 kp 0)))
+    (must (and (= (rd kp 48) 0) (= (rd kp 56) 0) (= (rd kp 64) 0) (= f (rd kp 0)) (argv-ok (rd kp 40) f)))
+    (wr! r 16 f)
+    (ffi-memcpy (fx+ r 32) (fx+ kp 8) 28)
+    (snap-args! r (rd kp 40) (sizes-of f) 0)))
+;; kernelParams must be NULL for a kernel without parameters, and only then.
+(def- argv-ok ((argv i64) (f int)) -> bool (if (null (sizes-of f)) (fx= argv 0) (fx> argv 0)))
+(def- snap-args! ((r i64) (argv i64) (sizes (list i64)) (i i64)) -> i64 !ffi
+  (if (null sizes)
+    0
+    (let ((p (rd argv (fx* 8 i))))
+      (must (fx= (fxmod p (if (fx= (car sizes) 4) 4 8)) 0))
+      (ffi-memcpy (fx+ r (fx+ 64 (fx* 24 i))) p (car sizes))
+      (snap-args! r argv (cdr sizes) (fx+ i 1)))))
+
+(def- u32 ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* 4 i)))
+(def- add-loop ((o i64) (a i64) (b i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (ffi-write-i32 o (fx* 4 i) (fx+ (u32 a i) (u32 b i))) (add-loop o a b (fx+ i 1) n))))
+(def- scale-loop ((o i64) (a i64) (k i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (ffi-write-i32 o (fx* 4 i) (fx* k (u32 a i))) (scale-loop o a k (fx+ i 1) n))))
+;; Runs a snapshot. Every launch in this test uses the dimensions 2 3 4 5 6 7 and 8 bytes of shared memory.
+(def- run-snap ((r i64)) -> i64 !ffi
+  (let ((f (rd r 16)) (o (rd r 64)))
+    (must (equal (list (u32 r 8) (u32 r 9) (u32 r 10) (u32 r 11) (u32 r 12) (u32 r 13) (u32 r 14)) '(2 3 4 5 6 7 8)))
+    (cond ((fx= f (f-add)) (add-loop o (rd r 88) (rd r 112) 0 (ffi-read-u32 r 136)))
+          ((fx= f (f-scale)) (scale-loop o (rd r 88) (ffi-read-u32 r 112) 0 (ffi-read-u32 r 136)))
+          ((fx= f (f-pack)) (wr! o 0 (fx+ (rd r 88) (fx+ (rd r 96) (rd r 104)))))
+          (t (must (fx= f (f-nop)))))))
+
+;;; ---- Double driver ----
+
+;; Handles are addresses of records whose first word is a magic number while they live. Destroyed records stay allocated, so
+;; a late use is always seen. A graph is (magic, nodes, node addresses from 16), with room for the 16384 launches of the
+;; largest plan, and an executable graph (magic, graph, nodes, snapshots from 64).
+(def- graph-room () -> i64 131088)
+(def- m-graph () -> i64 7001)
+(def- m-exec () -> i64 7002)
+(def- m-node () -> i64 7003)
+(def- live ((h i64) (magic i64)) -> bool !ffi (and (fx> h 4096) (fx= (rd h 0) magic)))
+(def- born! ((magic i64) (n i64)) -> i64 !ffi (let ((p (alloc n))) (wr! p 0 magic) (up! 24 1) p))
+
+(def- d-create ((out i64) (flags i64)) -> i64 !ffi
+  (let ((rc (called 'create))) (if (fx= rc 0) (progn (wr! out 0 (born! (m-graph) (graph-room))) (must (fx= flags 0))) rc)))
+(def- d-add ((out i64) (gr i64) (deps i64) (nd i64) (kp i64)) -> i64 !ffi
+  (let ((rc (called 'add)))
+    (cond ((not (fx= rc 0)) rc)
+          ((not (live gr (m-graph))) (must nil))
+          (t (let* ((n (rd gr 8)) (r (alloc (snap-bytes))))
+               (must (if (fx= n 0) (fx= nd 0) (and (fx= nd 1) (fx= (rd deps 0) (rd gr (fx+ 8 (fx* 8 n)))))))
+               (wr! r 0 (m-node)) (wr! r 8 gr) (wr! r 24 n) (snap! r kp)
+               (wr! gr (fx+ 16 (fx* 8 n)) r) (wr! gr 8 (fx+ n 1)) (wr! out 0 r)
+               0)))))
+(def- copy-nodes ((e i64) (gr i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n)
+    0
+    (progn (ffi-memcpy (fx+ e (fx+ 64 (fx* (snap-bytes) i))) (rd gr (fx+ 16 (fx* 8 i))) (snap-bytes)) (copy-nodes e gr (fx+ i 1) n))))
+(def- d-inst ((out i64) (gr i64) (flags i64)) -> i64 !ffi
+  (let ((rc (called 'inst)))
+    (cond ((not (fx= rc 0)) rc)
+          ((not (live gr (m-graph))) (must nil))
+          (t (let* ((n (rd gr 8)) (e (born! (m-exec) (fx+ 64 (fx* (snap-bytes) n)))))
+               (wr! e 8 gr) (wr! e 16 n) (copy-nodes e gr 0 n) (wr! out 0 e) (must (fx= flags 0)))))))
+(def- run-nodes ((e i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0 (progn (run-snap (fx+ e (fx+ 64 (fx* (snap-bytes) i)))) (run-nodes e (fx+ i 1) n))))
+(def- d-launch ((e i64) (stream i64)) -> i64 !ffi
+  (let ((rc (called 'launch)))
+    (g! 64 stream)
+    (cond ((not (fx= rc 0)) rc) ((live e (m-exec)) (run-nodes e 0 (rd e 16))) (t (must nil)))))
+(def- kill! ((h i64) (magic i64) (rc i64)) -> i64 !ffi
+  (cond ((not (live h magic)) (must nil)) ((not (fx= rc 0)) rc) (t (progn (wr! h 0 0) (up! 24 -1) 0))))
+(def- d-exec-destroy ((e i64)) -> i64 !ffi (kill! e (m-exec) (called 'exec-destroy)))
+(def- d-graph-destroy ((gr i64)) -> i64 !ffi (kill! gr (m-graph) (called 'graph-destroy)))
+;; The node must come from the graph that the executable was made of, and that graph must still exist.
+(def- d-set ((e i64) (r i64) (kp i64)) -> i64 !ffi
+  (if (not (and (live e (m-exec)) (live r (m-node)) (fx= (rd e 8) (rd r 8)) (live (rd r 8) (m-graph))))
+    (must nil)
+    (let ((rc (fault 6)))
+      (log! (rd r 24))
+      (if (fx= rc 0) (snap! (fx+ e (fx+ 64 (fx* (snap-bytes) (rd r 24)))) kp) rc))))
+(def- d-each ((f i64) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (stream i64) (argv i64) (extra i64)) -> i64 !ffi
+  (let ((rc (called 'each)) (r (alloc (snap-bytes))))
+    (g! 64 stream)
+    (must (and (fx= extra 0) (argv-ok argv f)))
+    (wr! r 16 f)
+    (ffi-write-i32 r 32 gx) (ffi-write-i32 r 36 gy) (ffi-write-i32 r 40 gz) (ffi-write-i32 r 44 bx) (ffi-write-i32 r 48 by)
+    (ffi-write-i32 r 52 bz) (ffi-write-i32 r 56 sm)
+    (snap-args! r argv (sizes-of f) 0)
+    (if (fx= rc 0) (run-snap r) nil)
+    (ffi-free-buf r (snap-bytes))
+    rc))
+(def- d-sync ((stream i64)) -> i64 !ffi (progn (g! 64 stream) (called 'sync)))
+(def- d-info ((f i64) (i i64) (off i64) (size i64)) -> i64 !ffi
+  (let ((xs (sizes-of f))) (if (fx< i (length xs)) (progn (wr! off 0 0) (wr! size 0 (nth i xs)) (called 'info)) 1)))
+;; Index of the allocation around v, or -1.
+(def- owner-of ((v i64) (i i64)) -> i64 !ffi
+  (cond ((fx= i (g 56)) -1)
+        ((and (fx>= v (g (fx+ 1024 (fx* 16 i)))) (fx< v (fx+ (g (fx+ 1024 (fx* 16 i))) (g (fx+ 1032 (fx* 16 i)))))) i)
+        (t (owner-of v (fx+ i 1)))))
+(def- d-attr ((out i64) (attr i64) (v i64)) -> i64 !ffi
+  (let ((a (owner-of v 0)))
+    (up! 32 1)
+    (cond ((fx< a 0) 1)
+          ((fx= attr 2) (progn (ffi-write-i32 out 0 (g 40)) 0))
+          ((fx= attr 9) (progn (ffi-write-i32 out 0 (g 48)) 0))
+          ((fx= attr 11) (wr! out 0 (g (fx+ 1024 (fx* 16 a)))))
+          ((fx= attr 12) (wr! out 0 (g (fx+ 1032 (fx* 16 a)))))
+          (t (must nil)))))
+
+;; Defines, for each row (symbol function C types ...), a callback cb-FUNCTION with that C signature, and lookup, which returns
+;; the address of a callback by symbol name and 0 for any other name. A wide value reaches the double as -1.
+(def- cb-name (f) (sym (cat "cb-" (symbol-to-string f))))
+(def- cb-params (types i) (if (null types) nil (cons (list (sym (cat "a" (str i))) (car types)) (cb-params (cdr types) (fx+ i 1)))))
+(def- cb-each (f xs) (if (null xs) nil (cons (funcall f (car xs)) (cb-each f (cdr xs)))))
+(def- cb-def (row)
+  (let ((ps (cb-params (cddr row) 0)))
+    `(def- ,(cb-name (cadr row)) ,(cb-each (lambda (p) (list (car p) 'int)) ps) -> i64 !ffi
+       (,(cadr row) ,@(cb-each (lambda (p) (list 'narrow (car p))) ps)))))
+(def- cb-clause (row)
+  `((equal name ,(car row)) (ffi-callback ,(cb-name (cadr row)) ,(cb-params (cddr row) 0) -> i32)))
+(def- narrow ((v int)) -> i64 (if (fixnump v) v -1))
+(defmacro def-driver (&rest rows)
+  `(progn ,@(cb-each cb-def rows) (def- lookup ((name str)) -> int !ffi (cond ,@(cb-each cb-clause rows) (t 0)))))
+
+(def-driver
+  ("cuGraphCreate" d-create c-ptr u32)
+  ("cuGraphAddKernelNode_v2" d-add c-ptr c-ptr c-ptr u64 c-ptr)
+  ("cuGraphInstantiateWithFlags" d-inst c-ptr c-ptr u64)
+  ("cuGraphLaunch" d-launch c-ptr c-ptr)
+  ("cuGraphExecDestroy" d-exec-destroy c-ptr)
+  ("cuGraphDestroy" d-graph-destroy c-ptr)
+  ("cuGraphExecKernelNodeSetParams_v2" d-set c-ptr c-ptr c-ptr)
+  ("cuLaunchKernel" d-each c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr)
+  ("cuStreamSynchronize" d-sync c-ptr)
+  ("cuFuncGetParamInfo" d-info c-ptr u64 c-ptr c-ptr)
+  ("cuPointerGetAttribute" d-attr c-ptr i32 u64))
+
+;;; ---- Fixtures ----
+
+;; New device allocation of n bytes.
+(def- dev! ((n i64)) -> i64 !ffi
+  (let ((p (g 72)) (i (g 56)))
+    (g! 72 (fx+ p (fxand (fx+ n 511) -256)))
+    (g! (fx+ 1024 (fx* 16 i)) p) (g! (fx+ 1032 (fx* 16 i)) n) (g! 56 (fx+ i 1))
+    p))
+;; Resets the double, keeping the check count and the violations, and opens a context on device 3.
+(def- fresh! () -> pp/PlanCtx !ffi
+  (progn (g! 8 0) (g! 24 0) (g! 32 0) (g! 40 2) (g! 48 3) (g! 56 0) (g! 96 0) (g! 72 (fx+ (st) (st-bytes)))
+         (as-ctx (pp/plan-ctx-open-with lookup 3))))
+(def- as-ctx ((x any)) -> pp/PlanCtx (if (pp/planctx-p x) x (error "context did not open")))
+
+(def- op ((f i64) (args (list pp/PlanArg))) -> pp/PlanOp (pp/make-planop f 2 3 4 5 6 7 8 args))
+(def- in ((i i64)) -> pp/PlanArg (pp/PaIn i 0))
+(def- out ((i i64)) -> pp/PlanArg (pp/PaOut i 0))
+(def- lit ((v i64)) -> pp/PlanArg (pp/PaBytes (bytes-u32 v)))
+(def- u32s ((n i64)) -> pp/PlanBuf (pp/make-planbuf 3 n))
+
+;; An RtDlPtrArg as #(address numel dtype flags), and the usual one of eight u32.
+(def- u8a ((p int)) -> any (vec p 8 3 0))
+(def- rows! ((p i64) (rows (list any))) -> i64 !ffi
+  (if (null rows)
+    0
+    (let ((r (car rows)))
+      (ffi-write-u64 p 0 (at r 0)) (ffi-write-u64 p 8 (at r 1)) (ffi-write-i32 p 16 (at r 2)) (ffi-write-i32 p 20 (at r 3))
+      (rows! (fx+ p 24) (cdr rows)))))
+;; Runs a plan on these rows, on stream 77.
+(def- run-rows ((x pp/PlanCtx) (id int) (ins (list any)) (outs (list any)) (flags i64)) -> i64 !ffi (run-rows-on x id 77 ins outs flags))
+(def- run-rows-on ((x pp/PlanCtx) (id int) (stream int) (ins (list any)) (outs (list any)) (flags i64)) -> i64 !ffi
+  (let* ((ni (length ins)) (no (length outs)) (n (fx+ 24 (fx* 24 (fx+ ni no)))) (p (alloc n)) (q (fx+ p (fx* 24 ni))))
+    (rows! p ins) (rows! q outs)
+    (let ((rc (pp/plan-run-ptrs! x id stream ni p no q flags))) (ffi-free-buf p n) rc)))
+
+;; The plan of most tests over inputs a b c and outputs x y z w: 0 x = a + b, 1 y = 3 c, 2 z = x + c, 3 w = 1000 + 200 + 30.
+(def- demo-ops () -> (list pp/PlanOp)
+  (list (op (f-add) (list (out 0) (in 0) (in 1) (lit 8))) (op (f-scale) (list (out 1) (in 2) (lit 3) (lit 8)))
+        (op (f-add) (list (out 2) (out 0) (in 2) (lit 8)))
+        (op (f-pack) (list (out 3) (pp/PaBytes (cat (bytes-u64 1000) (bytes-u64 200) (bytes-u64 30)))))))
+(def- demo-plan ((x pp/PlanCtx)) -> i64 !ffi
+  (pp/plan-register! x (list (u32s 8) (u32s 8) (u32s 8)) (list (u32s 8) (u32s 8) (u32s 8) (pp/make-planbuf 5 1)) (demo-ops)))
+;; Fills a buffer of eight u32 with v, v+1, ...
+(def- fill! ((p i64) (v i64) (i i64)) -> i64 !ffi (if (fx= i 8) p (progn (ffi-write-i32 p (fx* 4 i) (fx+ v i)) (fill! p v (fx+ i 1)))))
+(def- input! ((v i64)) -> i64 !ffi (fill! (dev! 32) v 0))
+;; Runs the demo plan on addresses (a b c x y z w) with cleared outputs. flags are the run flags.
+(def- demo-run ((x pp/PlanCtx) (id int) (ps (list i64)) (flags i64)) -> i64 !ffi
+  (progn (clear! (cdr (cddr ps)))
+         (run-rows x id (list (u8a (car ps)) (u8a (cadr ps)) (u8a (nth 2 ps)))
+                   (list (u8a (nth 3 ps)) (u8a (nth 4 ps)) (u8a (nth 5 ps)) (vec (nth 6 ps) 1 5 0)) flags)))
+(def- clear! ((ps (list i64))) -> i64 !ffi
+  (if (null (cdr ps)) (wr! (car ps) 0 0) (progn (ffi-memset (car ps) 0 32) (clear! (cdr ps)))))
+;; True when the outputs hold what the plan computes from these inputs.
+(def- demo-good ((ps (list i64)) (i i64)) -> bool !ffi
+  (if (fx= i 8)
+    (fx= (rd (nth 6 ps) 0) 1230)
+    (let ((a (u32 (car ps) i)) (b (u32 (cadr ps) i)) (c (u32 (nth 2 ps) i)))
+      (and (fx= (u32 (nth 3 ps) i) (fx+ a b)) (fx= (u32 (nth 4 ps) i) (fx* 3 c)) (fx= (u32 (nth 5 ps) i) (fx+ c (fx+ a b)))
+           (demo-good ps (fx+ i 1))))))
+(def- demo-ptrs () -> (list i64) !ffi
+  (list (input! 10) (input! 200) (input! 3000) (dev! 32) (dev! 32) (dev! 32) (dev! 8)))
+(def- swap-at ((xs (list i64)) (i i64) (v i64)) -> (list i64)
+  (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (swap-at (cdr xs) (fx- i 1) v))))
+
+;; Runs the demo plan and checks its status, its results and the driver calls it makes.
+(def- step ((what str) (x pp/PlanCtx) (id int) (ps (list i64)) (flags i64) (want any)) -> i64 (!io !ffi)
+  (progn (events)
+         (same (cat what " status") (demo-run x id ps flags) 0)
+         (same (cat what " calls") (events) want)
+         (ok! (cat what " results") (demo-good ps 0))))
+(def- counts ((x pp/PlanCtx) (id int)) -> any !ffi
+  (let ((q (pp/plan-stats x id)))
+    (if (null q)
+      nil
+      (list (pp/planstats-captures q) (pp/planstats-replays q) (pp/planstats-launches q) (pp/planstats-node-sets q)
+            (pp/planstats-eager-runs q) (pp/planstats-quarantined q) (pp/planstats-live q) (pp/planstats-disabled q)))))
+;; Closes the context: nothing may be left alive, and no call may have broken a driver rule.
+(def- finish ((what str) (x pp/PlanCtx) (stuck i64)) -> i64 (!io !ffi)
+  (progn (same (cat what ": graphs left after close") (pp/plan-ctx-close! x) stuck)
+         (if (fx= stuck 0) (same (cat what ": live handles") (g 24) 0) 0)
+         (same (cat what ": violations") (g 16) 0)))
+
+;;; ---- Replay and patching ----
+
+;; The calls that build the demo graph.
+(def- built () -> (list sym) '(create add add add add inst))
+(def- after ((a (list sym)) (b (list sym))) -> any (cons nil (append a b)))
+
+(def- t-replay () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (p2 (swap-at ps 0 (input! 77))) (p3 (swap-at p2 2 (input! 5000)))
+         (p4 (swap-at (swap-at p3 0 (input! 1)) 1 (input! 2))))
+    (step "first run" x id ps 0 (after (built) '(launch sync)))
+    (same "every new address is looked up" (g 32) 28)
+    (step "unchanged" x id ps 0 '(() launch sync))
+    (step "unchanged, async" x id ps 1 '(() launch))
+    (step "patch flag" x id ps 5 '(() launch))
+    (same "unchanged addresses are not looked up" (g 32) 28)
+    (step "a moved" x id p2 0 '((0) launch sync))
+    (same "one lookup" (g 32) 32)
+    (step "c moved" x id p3 0 '((1 2) launch sync))
+    (step "a and b moved, one update" x id p4 0 '((0) launch sync))
+    (step "unchanged again" x id p4 0 '(() launch sync))
+    (step "output x moved" x id (swap-at p4 3 (dev! 32)) 0 '((0 2) launch sync))
+    (step "output w moved" x id (swap-at (swap-at p4 3 (nth 3 p4)) 6 (dev! 8)) 0 '((0 2 3) launch sync))
+    (step "everything back" x id ps 0 '((0 1 2 3) launch sync))
+    (same "counters" (counts x id) '(1 10 11 13 0 0 t nil))
+    (same "stream" (g 64) 77)
+    (finish "replay" x 0)))
+
+;; Launching directly shares the blobs with the graph, so the graph must catch up afterwards.
+(def- t-eager () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (p2 (swap-at ps 1 (input! 9))) (each '(each each each each)))
+    (step "no graph" x id ps 2 (after each '(sync)))
+    (step "no graph, async" x id ps 3 (after each nil))
+    (step "graph" x id ps 0 (after (built) '(launch sync)))
+    (step "moved without graph" x id p2 2 (after each '(sync)))
+    (step "graph catches up" x id p2 0 '((0) launch sync))
+    (step "moved without graph again" x id ps 2 (after each '(sync)))
+    (step "moved on" x id (swap-at ps 2 (input! 4)) 0 '((0 1 2) launch sync))
+    (same "counters" (counts x id) '(1 2 3 4 4 0 t nil))
+    (fail! 'each 2 1 719)
+    (same "third launch fails" (demo-run x id ps 3) -11)
+    (same "waits for the first two" (events) '(() each each each sync))
+    (same "launch error" (pp/plan-error x) '(driver . 719))
+    (same "launch error text" (pp/plan-error-text x) "CUDA call failed (719)")
+    (fail! 'each 0 1 1)
+    (same "first launch fails" (demo-run x id ps 2) -11)
+    (same "waits for the runs before" (events) '(() each sync))
+    (step "works again" x id ps 0 '((1 2) launch sync))
+    (fail! 'each 1 1 719)
+    (fail-too! 'sync)
+    (same "launch and wait fail" (list (demo-run x id ps 2) (pp/plan-error x)) '(-10 (poisoned . 999)))
+    (finish "eager" x 0)))
+
+;; A parameter may point into its buffer: x[2..7] = a[1..6] + b[0..5], whichever way the plan runs.
+(def- t-offsets () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (a (input! 10)) (a2 (input! 70)) (b (input! 500)) (o (dev! 32)) (o2 (dev! 32)) (bs (list (u32s 8) (u32s 8)))
+         (id (pp/plan-register! x bs (list (u32s 8)) (list (op (f-add) (list (pp/PaOut 0 8) (pp/PaIn 0 4) (in 1) (lit 6))))))
+         (go (lambda ((p i64) (q i64) (fl i64)) (ffi-memset q 0 32) (run-rows x id (list (u8a p) (u8a b)) (list (u8a q)) fl) (list (u32 q 1) (u32 q 2) (u32 q 7)))))
+    (same "offsets" (list (go a o 0) (go a2 o 0) (go a2 o2 0) (go a o 2) (go a o 0))
+          '((0 511 521) (0 571 581) (0 571 581) (0 511 521) (0 511 521)))
+    (same "counters" (counts x id) '(1 3 4 3 1 0 t nil))
+    (finish "offsets" x 0)))
+
+;;; ---- Driver refusals ----
+
+;; A refusal at any of the updates replaces the graph within the same run. The mixed graph is not launched.
+(def- t-refusal () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (p2 (swap-at (swap-at ps 2 (input! 50)) 0 (input! 60)))
+         (redo (append (built) '(launch sync))))
+    (demo-run x id ps 0)
+    (refused-step "first update" x id p2 0 (append '(sync exec-destroy graph-destroy) redo) 1)
+    (step "patches again" x id ps 0 '((0 1 2) launch sync))
+    (refused-step "second update" x id p2 1 (append '(sync exec-destroy graph-destroy) redo) 2)
+    (step "new graph replays" x id p2 0 '(() launch sync))
+    (refused-step "third update" x id ps 2 (append '(sync exec-destroy graph-destroy) redo) 3)
+    (same "counters" (counts x id) '(4 2 6 9 0 0 t nil))
+    (fail-too! 'create)
+    (refused-step "update and new graph" x id p2 0 '(sync exec-destroy graph-destroy create each each each each sync) 1)
+    (finish "refusal" x 0)))
+;; Refuses the update after spare ones. sets is how many updates the driver sees in all.
+(def- refused-step ((what str) (x pp/PlanCtx) (id int) (ps (list i64)) (spare i64) (calls (list sym)) (sets i64)) -> i64 (!io !ffi)
+  (progn (events)
+         (fail! 'set spare 1 1)
+         (same (cat what " refused: status") (demo-run x id ps 0) 0)
+         (let ((e (events)))
+           (same (cat what " refused: calls") (cdr e) calls)
+           (same (cat what " refused: updates") (length (car e)) sets))
+         (ok! (cat what " refused: results") (demo-good ps 0))))
+
+;; A handle that the driver keeps is never used again, and is destroyed on close.
+(def- t-quarantine () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (p2 (swap-at ps 0 (input! 5))))
+    (demo-run x id ps 0)
+    (stuck-step "graph refuses to go" x id p2 'graph-destroy 1)
+    (same "one handle beside the live graph" (g 24) 3)
+    (stuck-step "exec refuses to go" x id ps 'exec-destroy 2)
+    (same "two handles beside the live graph" (g 24) 4)
+    (step "still patches" x id p2 0 '((0) launch sync))
+    (same "release" (pp/plan-release! x id) 0)
+    (same "quarantine outlives the plan" (g 24) 2)
+    (events)
+    (finish "quarantine" x 0)
+    (same "only the stuck handles are retried" (events) '(() exec-destroy graph-destroy)))
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)))
+    (demo-run x id ps 0)
+    (fail! 'exec-destroy 0 2 999)
+    (finish "close with a stuck graph" x 1)
+    (same "the driver keeps it" (g 24) 1)))
+;; Both the update and one destroy call fail. The run still succeeds on a new graph.
+(def- stuck-step ((what str) (x pp/PlanCtx) (id int) (ps (list i64)) (kind sym) (n i64)) -> i64 (!io !ffi)
+  (progn (events)
+         (fail-too! kind)
+         (fail! 'set 0 1 1)
+         (same (cat what ": status") (demo-run x id ps 0) 0)
+         (same (cat what ": calls") (events) (cons '(0) (append '(sync exec-destroy graph-destroy) (append (built) '(launch sync)))))
+         (ok! (cat what ": results") (demo-good ps 0))
+         (same (cat what ": set aside") (nth 5 (counts x id)) n)))
+
+;; Without room in quarantine the plan stops building graphs, and stays correct.
+(def- t-quarantine-full () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (p2 (swap-at ps 0 (input! 5))))
+    (demo-run x id ps 0)
+    (same "last graph" (stick x id ps p2 64) 0)
+    (same "64 stuck graphs" (counts x id) '(64 0 64 64 1 64 nil t))
+    (step "launches directly" x id ps 0 '(() each each each each sync))
+    (let ((other (demo-plan x)))
+      (step "so does another plan" x other ps 0 '(() each each each each sync)))
+    (finish "full quarantine" x 0)))
+(def- stick ((x pp/PlanCtx) (id int) (p i64s) (q i64s) (n i64)) -> i64 !ffi
+  (if (fx= n 0)
+    0
+    (progn (fail-too! 'exec-destroy) (fail! 'set 0 1 1)
+           (if (and (fx= (demo-run x id q 0) 0) (demo-good q 0)) (stick x id q p (fx- n 1)) n))))
+(type i64s (list i64))
+
+;; Wherever building fails, the run falls back to plain launches and leaks nothing.
+(def- t-build-failures () -> i64 (!io !ffi)
+  (progn (build-fails 'create 0 '(create)) (build-fails 'add 0 '(create add graph-destroy))
+         (build-fails 'add 3 '(create add add add add graph-destroy)) (build-fails 'inst 0 '(create add add add add inst graph-destroy))))
+(def- build-fails ((kind sym) (spare i64) (calls (list sym))) -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (what (cat "failing " (format-sexp kind))) (each '(each each each each sync)))
+    (fail! kind spare 1 2)
+    (step what x id ps 0 (after calls each))
+    (step (cat what ", next run") x id (swap-at ps 0 (input! 8)) 0 (after each nil))
+    (same (cat what " counters") (counts x id) '(0 0 0 0 2 0 nil t))
+    (finish what x 0)))
+
+(def- t-launch-failures () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)))
+    (demo-run x id ps 0)
+    (events)
+    (fail! 'launch 0 1 700)
+    (same "failed launch" (demo-run x id ps 0) -11)
+    (same "waits, then drops the graph" (events) '(() launch sync exec-destroy graph-destroy))
+    (same "launch reason" (pp/plan-error x) '(driver . 700))
+    (step "next run builds another" x id ps 0 (after (built) '(launch sync)))
+    (fail! 'sync 0 1 700)
+    (same "failed synchronization" (demo-run x id ps 0) -10)
+    (same "synchronization reason" (pp/plan-error x) '(poisoned . 700))
+    (events)
+    (same "poisoned context" (demo-run x id ps 1) -10)
+    (same "takes no plan" (demo-plan x) -10)
+    (same "calls no driver" (events) '(()))
+    (same "releases plans" (pp/plan-release! x id) 0)
+    (finish "launch failures" x 0)))
+
+;; An asynchronous run succeeds and the next one fails at a call of this kind. While the first run may still use the graph,
+;; the graph is neither destroyed nor rebuilt: the stream is waited for, and when that fails too the context is poisoned.
+(def- t-async-failures () -> i64 (!io !ffi)
+  (progn (async-fails 'launch 0 nil '(launch sync)) (async-fails 'set 0 t '(sync)) (async-fails 'each 2 nil '(each sync))
+         (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)))
+           (step "queued" x id ps 1 (after (built) '(launch)))
+           (fail! 'launch 0 1 700)
+           (same "launch after an async run" (list (demo-run x id ps 1) (pp/plan-error x)) '(-11 (driver . 700)))
+           (same "waits before it destroys" (events) '(() launch sync exec-destroy graph-destroy))
+           (step "a good wait does not poison" x id ps 1 (after (built) '(launch)))
+           (finish "async launch failure" x 0))))
+(def- async-fails ((kind sym) (flags i64) (move bool) (calls (list sym))) -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (what (cat "async run, then failing " (format-sexp kind))))
+    (step (cat what ": queued") x id ps 1 (after (built) '(launch)))
+    (fail! kind 0 1 700)
+    (fail-too! 'sync)
+    (same (cat what ": poisons") (list (demo-run x id (if move (swap-at ps 0 (input! 8)) ps) (fx+ flags 1)) (pp/plan-error x)) '(-10 (poisoned . 999)))
+    (same (cat what ": keeps the graph") (list (cdr (events)) (g 24)) (list calls 2))
+    (same (cat what ": later calls") (list (demo-run x id ps 1) (demo-run x id ps 2) (demo-plan x)) '(-10 -10 -10))
+    (same (cat what ": reach no driver") (list (events) (counts x id)) (list '(()) (list 1 0 1 (if move 1 0) 0 0 t nil)))
+    (finish what x 0)
+    (same (cat what ": closed") (list (demo-run x id ps 1) (events)) '(-3 (() exec-destroy graph-destroy)))))
+
+;;; ---- Validation ----
+
+;; Addresses near and past the limits, and other values that do not fit a fixnum.
+(def- top () -> int 1152921504606846976)
+(def- u64-top () -> int 18446744073709551615)
+
+;; Changes field f of argument i of the demo rows to v.
+(def- alter ((rows (list any)) (i i64) (f i64) (v int)) -> (list any)
+  (if (fx= i 0) (cons (put (car rows) f v) (cdr rows)) (cons (car rows) (alter (cdr rows) (fx- i 1) f v))))
+(def- demo-rows ((ps (list i64))) -> (list any)
+  (list (u8a (car ps)) (u8a (cadr ps)) (u8a (nth 2 ps)) (u8a (nth 3 ps)) (u8a (nth 4 ps)) (u8a (nth 5 ps)) (vec (nth 6 ps) 1 5 0)))
+(def- take ((xs any) (n i64)) -> any (if (fx= n 0) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+(def- run7 ((x pp/PlanCtx) (id int) (rows (list any)) (flags i64)) -> i64 !ffi (run-rows x id (take rows 3) (cddr (cdr rows)) flags))
+;; Expects a refusal for this reason at this position that makes no driver call. A replay without updates afterwards
+;; proves that the plan did not change.
+(def- refused ((what str) (x pp/PlanCtx) (id int) (ps (list i64)) (rows (list any)) (why sym) (at-pos i64)) -> i64 (!io !ffi)
+  (progn (events) (g! 32 0)
+         (same (cat what ": status") (run7 x id rows 0) -1)
+         (same (cat what ": reason") (pp/plan-error x) (cons why at-pos))
+         (same (cat what ": driver calls") (list (events) (g 32)) '((()) 0))
+         (step (cat "after " what) x id ps 0 '(() launch sync))))
+
+(def- t-arguments () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (rows (demo-rows ps)) (a (car ps)) (b (cadr ps)) (y (nth 4 ps)) (z (nth 5 ps))
+         (no (lambda (what i f v why) (refused what x id ps (alter rows i f v) why i))))
+    (demo-run x id ps 0)
+    (no "NULL input" 1 0 0 'null-ptr) (no "NULL output" 6 0 0 'null-ptr)
+    (no "last fixnum address" 0 0 (- (top) 4) 'addr-range) (no "address 2^60" 0 0 (top) 'addr-range)
+    (no "address 2^61 + a" 0 0 (+ (* 2 (top)) a) 'addr-range) (no "end of the address space" 3 0 (- (u64-top) 15) 'addr-range)
+    (no "misaligned input" 2 0 (fx+ a 2) 'misaligned) (no "misaligned u64 output" 6 0 (fx+ (nth 6 ps) 4) 'misaligned)
+    (no "empty input" 0 1 0 'zero-size) (no "empty output" 5 1 0 'zero-size)
+    (no "one element more" 0 1 9 'shape) (no "one element less" 4 1 7 'shape) (no "numel -1" 0 1 (u64-top) 'shape)
+    (no "numel 8 + 2^61" 0 1 (+ 8 (* 2 (top))) 'shape) (no "same size, other dtype" 0 2 2 'shape) (no "unknown dtype" 3 2 10 'shape)
+    (no "unknown flag" 0 3 2 'arg-flag) (no "static and unknown flag" 0 3 3 'arg-flag) (no "high flag" 1 3 2147483648 'arg-flag)
+    (no "static output" 3 3 1 'arg-flag)
+    (refused "first of two faults" x id ps (alter (alter rows 1 0 0) 4 0 0) 'null-ptr 1)
+    (no "output on an input" 3 0 a 'alias) (no "output on another output" 5 0 y 'alias)
+    (refused "output over the end of an input" x id ps (alter rows 3 0 (fx+ b 28)) 'alias 3)
+    (refused "output over the start of an input" x id ps (alter rows 4 0 (fx- b 28)) 'alias 1)
+    (refused "outputs share a word" x id ps (alter rows 6 0 (fx+ z 24)) 'alias 6)
+    (finish "arguments" x 0)))
+
+;; Inputs may share memory, and buffers may touch.
+(def- t-sharing () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (a (car ps)) (big (dev! 256)) (_f (fill! big 1 0)) (_h (fill! (fx+ big 32) 90 0)))
+    (demo-run x id ps 0)
+    (step "one buffer for all inputs" x id (swap-at (swap-at ps 1 a) 2 a) 0 '((0 1 2) launch sync))
+    (step "overlapping inputs" x id (swap-at (swap-at (swap-at ps 0 big) 1 (fx+ big 4)) 2 (fx+ big 20)) 0 '((0 1 2) launch sync))
+    (step "adjacent buffers" x id (list big big big (fx+ big 32) (fx+ big 64) (fx+ big 96) (fx+ big 128)) 0 '((0 1 2 3) launch sync))
+    (same "output in place of an input" (demo-run x id (swap-at ps 3 a) 0) -1)
+    (finish "sharing" x 0)))
+
+(def- t-calls () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (id2 (demo-plan x)) (ps (demo-ptrs)) (rows (demo-rows ps)) (p (alloc 256)) (q (fx+ p 72))
+         (_1 (rows! p rows)) (run (lambda (i ni a no b fl) (let ((rc (pp/plan-run-ptrs! x i 77 ni a no b fl))) (cons rc (car (pp/plan-error x))))))
+         (on (lambda ((s int)) (let ((rc (pp/plan-run-ptrs! x id s 3 p 4 q 0))) (cons rc (car (pp/plan-error x)))))))
+    (demo-run x id ps 0)
+    (events) (g! 32 0)
+    (same "NULL inputs" (run id 3 0 4 q 0) '(-1 . null-table)) (same "NULL outputs" (run id 3 p 4 0 0) '(-1 . null-table))
+    (same "counts" (list (run id 2 p 4 q 0) (run id 4 p 3 q 0) (run id 3 p 5 q 0) (run id -1 p 8 q 0)) '((-1 . io-count) (-1 . io-count) (-1 . io-count) (-1 . io-count)))
+    (same "run flags" (list (run id 3 p 4 q 8) (run id 3 p 4 q 15) (run id 3 p 4 q -1)) '((-1 . run-flag) (-1 . run-flag) (-1 . run-flag)))
+    (same "text without an index" (pp/plan-error-text x) "unknown run flag")
+    (same "negative array addresses" (list (run id 3 -8 4 q 0) (run id 3 p 4 -8 0)) '((-1 . null-table) (-1 . null-table)))
+    (same "streams that no handle can have" (list (on -1) (on (* 16 (top))) (on (- (top)))) '((-1 . bad-stream) (-1 . bad-stream) (-1 . bad-stream)))
+    (same "ids never given" (list (run 0 3 p 4 q 0) (run 1 3 p 4 q 0) (run -1 3 p 4 q 0) (run (fx+ id 1024) 3 p 4 q 0) (run (fx+ id2 1) 3 p 4 q 0) (run (u64-top) 3 p 4 q 0))
+          '((-1 . stale-plan) (-1 . stale-plan) (-1 . stale-plan) (-1 . stale-plan) (-1 . stale-plan) (-1 . stale-plan)))
+    (same "no driver call" (list (events) (g 32)) '((()) 0))
+    (step "plan is unchanged" x id ps 0 '(() launch sync))
+    (same "largest stream handle" (list (run-rows-on x id (u64-top) (take rows 3) (cddr (cdr rows)) 0) (g 64)) '(0 -1))
+    (same "release" (pp/plan-release! x id) 0)
+    (same "released plan" (run id 3 p 4 q 0) '(-1 . stale-plan)) (same "released twice" (pp/plan-release! x id) -1)
+    (same "no statistics" (pp/plan-stats x id) nil)
+    (let ((id3 (demo-plan x)))
+      (ok! "the slot gets a new id" (and (not (= id3 id)) (= (mod id3 1024) (mod id 1024))))
+      (same "the old id stays invalid" (run id 3 p 4 q 0) '(-1 . stale-plan))
+      (step "the new plan runs" x id3 ps 0 (after (built) '(launch sync))))
+    (step "so does its neighbor" x id2 ps 0 (after (built) '(launch sync)))
+    (finish "calls" x 0)
+    (same "closed context" (list (run id2 3 p 4 q 0) (demo-plan x) (pp/plan-release! x id2) (pp/plan-stats x id2) (pp/plan-ctx-close! x)) '((-3 . closed) -3 -3 nil -3))
+    (same "its error" (list (pp/plan-error x) (pp/plan-error-text x)) '((closed . -1) "the plan context is closed or belongs to another thread"))))
+
+(def- t-static () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (rows (alter (demo-rows ps) 1 3 1)) (b2 (input! 6)) (moved (alter rows 1 0 b2)))
+    (same "static input" (run7 x id rows 0) 0)
+    (events)
+    (same "stays" (list (run7 x id rows 0) (events)) '(0 (() launch sync)))
+    (same "moved" (list (run7 x id moved 0) (pp/plan-error x) (events)) '(-1 (static-moved . 1) (())))
+    (same "moved, without graph" (list (run7 x id moved 2) (events)) '(-1 (())))
+    (same "another input moves" (list (run7 x id (alter rows 0 0 (input! 4)) 0) (events)) '(0 ((0) launch sync)))
+    (same "no longer called static" (list (run7 x id (alter moved 1 3 0) 0) (events)) '(0 ((0) launch sync)))
+    (same "static from now on" (list (run7 x id moved 0) (events)) '(0 (() launch sync)))
+    (same "back at the old address" (list (run7 x id rows 0) (pp/plan-error x)) '(-1 (static-moved . 1)))
+    (finish "static" x 0)))
+
+;; Addresses that only the driver can judge.
+(def- t-residency () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (id (demo-plan x)) (ps (demo-ptrs)) (host (alloc 64)) (c2 (input! 12)) (short (dev! 28)) (moved (swap-at ps 2 c2))
+         (stray (lambda (what qs i) (events) (same (cat what ": status") (demo-run x id qs 0) -1) (same (cat what ": reason") (pp/plan-error x) (cons 'not-resident i))
+                  (same (cat what ": calls") (events) '(())) (step (cat "after " what) x id ps 0 '(() launch sync)))))
+    (demo-run x id ps 0)
+    (stray "unknown address" (swap-at ps 0 host) 0) (stray "allocation too short" (swap-at ps 3 short) 3)
+    (g! 40 1) (stray "host memory" moved 2) (g! 40 2)
+    (g! 48 0) (stray "other device" moved 2) (g! 48 3)
+    (step "resident" x id moved 0 '((1 2) launch sync))
+    (finish "residency" x 0)))
+
+;;; ---- Registration ----
+
+(def- one-op ((as (list pp/PlanArg))) -> (list pp/PlanOp) (list (op (f-add) as)))
+(def- bufs ((n i64) (acc (list pp/PlanBuf))) -> (list pp/PlanBuf) (if (fx= n 0) acc (bufs (fx- n 1) (cons (pp/make-planbuf 9 1) acc))))
+(def- copies ((x any) (n i64) (acc (list any))) -> (list any) (if (fx= n 0) acc (copies x (fx- n 1) (cons x acc))))
+
+;; ok when these arguments make a plan, else the reason and index.
+(def- reg-try ((x pp/PlanCtx) (ins (list pp/PlanBuf)) (outs (list pp/PlanBuf)) (ops (list pp/PlanOp))) -> any !ffi
+  (if (fx> (pp/plan-register! x ins outs ops) 0) 'ok (pp/plan-error x)))
+(def- t-register () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (b (u32s 8)) (nop (op (f-nop) nil)) (good (list (out 0) (in 0) (in 0) (lit 8)))
+         (buf (lambda (dt n) (reg-try x (list b (pp/make-planbuf dt n)) (list b) (list nop))))
+         (arg (lambda (a) (reg-try x (list b) (list b) (one-op (list (out 0) a (in 0) (lit 8))))))
+         (dims (lambda (o) (reg-try x (list b) (list b) (list nop o)))) (fun (lambda ((f int)) (reg-try x (list b) (list b) (list nop (pp/make-planop f 1 1 1 1 1 1 0 nil)))))
+         (info (lambda (spare rc) (fail! 'info spare 1 rc) (list (reg-try x (list b) (list b) (one-op good)) (pp/plan-error-text x)))))
+    (same "new context" (list (pp/plan-error x) (pp/plan-error-text x)) '((none . -1) "no error"))
+    (same "empty buffer" (buf 3 0) '(zero-size . 1)) (same "negative count" (buf 3 -1) '(shape . 1)) (same "unknown dtype" (list (buf 10 1) (buf -1 1)) '((shape . 1) (shape . 1)))
+    (same "64 GiB" (list (buf 9 68719476736) (buf 4 8589934592)) '(ok ok)) (same "more" (list (buf 9 68719476737) (buf 4 8589934593) (buf 1 (u64-top))) '((too-large . 1) (too-large . 1) (too-large . 1)))
+    (same "bad output" (reg-try x (list b) (list b (pp/make-planbuf 0 0)) (list nop)) '(zero-size . 2))
+    (same "no launches" (reg-try x (list b) (list b) nil) '(bad-op . -1)) (same "launches" (reg-try x nil nil (copies nop 16384 nil)) 'ok) (same "too many launches" (reg-try x nil nil (copies nop 16385 nil)) '(bad-op . -1))
+    (same "buffers" (list (reg-try x (bufs 4096 nil) (bufs 4096 nil) (list nop)) (reg-try x (bufs 4097 nil) nil (list nop)) (reg-try x nil (bufs 4097 nil) (list nop))) '(ok (io-count . -1) (io-count . -1)))
+    (same "parameters" (list (arg (in 0)) (arg (pp/PaIn 0 31)) (arg (pp/PaOut 0 4))) '(ok ok ok))
+    (same "bad parameters" (list (arg (in 1)) (arg (in -1)) (arg (out 1)) (arg (pp/PaIn 0 32)) (arg (pp/PaOut 0 -4)) (arg (pp/PaBytes ""))) (copies '(bad-op . 0) 6 nil))
+    (same "bad dimensions" (list (dims (pp/make-planop 0 1 1 1 1 1 1 0 nil)) (dims (pp/make-planop (f-nop) 0 1 1 1 1 1 0 nil)) (dims (pp/make-planop (f-nop) 1 1 1 1 1 2147483648 0 nil)) (dims (pp/make-planop (f-nop) 1 1 1 1 1 1 -1 nil)))
+          (copies '(bad-op . 1) 4 nil))
+    (same "functions" (list (fun -1) (fun (- (top))) (fun (* 16 (top))) (fun (+ 1 (* 16 (top)))) (fun (u64-top))) '((bad-op . 1) (bad-op . 1) (bad-op . 1) (bad-op . 1) ok))
+    (same "parameter sizes" (list (reg-try x (list b) (list b) (one-op good)) (reg-try x (list b) (list b) (one-op (take good 3))) (reg-try x (list b) (list b) (one-op (append good (list (lit 1))))) (arg (lit 5)) (reg-try x (list b) (list b) (list nop nop (op (f-nop) (list (lit 1))))))
+          '(ok (param-layout . 0) (param-layout . 0) (param-layout . 0) (param-layout . 2)))
+    (same "layout query fails" (list (info 0 400) (info 3 999)) '(((driver . 400) "CUDA call failed (400)") ((driver . 999) "CUDA call failed (999)")))
+    (same "fewer parameters than given" (info 2 1) '((param-layout . 0) "parameters do not match the kernel (0)"))
+    (same "too many parameters" (reg-try x (list b) (list b) (one-op (copies (lit 1) 1025 nil))) '(bad-op . 0)) (same "1024 parameters" (reg-try x (list b) (list b) (one-op (copies (lit 1) 1024 nil))) '(param-layout . 0))
+    (same "parameter bytes" (list (reg-try x nil nil (one-op (list (pp/PaBytes (zeros 32768))))) (reg-try x nil nil (one-op (list (pp/PaBytes (zeros 32769)))))) '((param-layout . 0) (bad-op . 0)))
+    (finish "registration" x 0)))
+(def- zeros ((n i64)) -> str (bytes-from-tvec (u8-vec-make n 0) 0 n))
+
+;; All 1024 slots, their reuse and the ids they give.
+(def- t-slots () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (ids (fill-slots x 1024 nil)))
+    (same "distinct ids" (map-count (map-of ids (map))) 1024)
+    (same "full" (list (small-plan x) (car (pp/plan-error x))) '(-6 plans-full))
+    (pp/plan-release! x (nth 500 ids))
+    (let ((id (small-plan x))) (ok! "a released slot is reused under a new id" (and (fx> id 0) (null (get (map-of ids (map)) id)))))
+    (same "and full again" (small-plan x) -6)
+    (finish "slots" x 0)))
+(def- small-plan ((x pp/PlanCtx)) -> i64 !ffi (pp/plan-register! x nil (list (u32s 8)) (list (op (f-nop) nil))))
+(def- fill-slots ((x pp/PlanCtx) (n i64) (acc (list i64))) -> (list i64) !ffi (if (fx= n 0) acc (fill-slots x (fx- n 1) (cons (small-plan x) acc))))
+(def- map-of ((xs (list i64)) (m map)) -> map (if (null xs) m (map-of (cdr xs) (put m (car xs) t))))
+(def- map-count ((m map)) -> i64 (length (map-keys m)))
+
+(def- t-open () -> i64 (!io !ffi)
+  (progn
+    (same "missing symbols" (each-missing (pp/plan-driver-symbols) nil) (pp/plan-driver-symbols))
+    (same "a library without CUDA" (pp/plan-ctx-open (x-dlopen "libdl.so.2" 2) 0) "cuGraphCreate")
+    (same "library handles" (list (pp/plan-ctx-open -1 0) (pp/plan-ctx-open (* 16 (top)) 0)) (copies "library handle is out of range" 2 nil))
+    (same "devices" (list (open-on -1) (open-on (- (top))) (open-on 2147483648) (open-on (top)) (open-on (* 16 (top))) (open-on 0) (open-on 2147483647))
+          (append (copies "device ordinal is out of range" 5 nil) '(0 0)))))
+;; Opens a context on this device and closes it again, or returns why it did not open.
+(def- open-on ((dev int)) -> any !ffi (let ((x (pp/plan-ctx-open-with lookup dev))) (if (pp/planctx-p x) (pp/plan-ctx-close! (as-ctx x)) x)))
+;; Opens and closes n contexts, each with a plan that has run. Every closed one must be refused, and so must the oldest,
+;; whose handle slot every later context takes over. Returns how many cycles went wrong.
+(def- cycles ((oldest pp/PlanCtx) (n i64) (bad i64)) -> i64 !ffi
+  (if (fx= n 0)
+    bad
+    (let* ((x (as-ctx (pp/plan-ctx-open-with lookup 3))) (id (small-plan x)) (stale (small-plan oldest)) (err (pp/plan-error x)) (shut (pp/plan-ctx-close! x)))
+      (cycles oldest (fx- n 1)
+              (if (and (fx> id 0) (fx= stale -3) (equal err '(none . -1)) (fx= shut 0) (fx= (small-plan x) -3) (fx= (pp/plan-ctx-close! x) -3)
+                       (equal (pp/plan-error oldest) '(closed . -1)))
+                bad
+                (fx+ bad 1))))))
+;; (mapped pages, resident pages, mappings) of this process.
+(def- memory () -> (list i64) !fs-ro
+  (let ((ws (s/split-ws (read-file "/proc/self/statm"))))
+    (list (or (s/parse-uint (car ws)) 0) (or (s/parse-uint (cadr ws)) 0) (length (s/split-lines (read-file "/proc/self/maps"))))))
+;; 10000 contexts must leave no memory behind. One leaked 128-byte header each would add 312 pages.
+(def- t-reopen () -> i64 (!io !ffi !fs-ro)
+  (let* ((oldest (fresh!)) (_c (pp/plan-ctx-close! oldest)) (warm (cycles oldest 2000 0)) (m0 (memory)) (bad (cycles oldest 10000 0)) (m1 (memory))
+         (grown (list (fx- (car m1) (car m0)) (fx- (cadr m1) (cadr m0)) (fx- (nth 2 m1) (nth 2 m0)))))
+    (same "contexts that went wrong" (list warm bad) '(0 0))
+    (ok! (cat "memory " (format-sexp m0) " grew by (mapped pages, resident pages, mappings) " (format-sexp grown)) (and (fx> (car m0) 64) (fx> (cadr m0) 64) (fx> (nth 2 m0) 5) (fx<= (car grown) 64) (fx<= (cadr grown) 64) (fx<= (nth 2 grown) 2)))
+    (let* ((open (open-all nil)) (n (length open)))
+      (same "contexts open at once" n 62)
+      (same "one more" (pp/plan-ctx-open-with lookup 3) "too many open contexts")
+      (same "a stale handle among them" (pp/plan-ctx-close! oldest) -3)
+      (same "all still open" (close-all open 0) 0)
+      (same "room again" (open-on 3) 0))))
+(def- open-all ((acc (list pp/PlanCtx))) -> (list pp/PlanCtx) !ffi
+  (let ((x (pp/plan-ctx-open-with lookup 3))) (if (pp/planctx-p x) (open-all (cons (as-ctx x) acc)) acc)))
+(def- close-all ((xs (list pp/PlanCtx)) (acc i64)) -> i64 !ffi (if (null xs) acc (close-all (cdr xs) (fx+ acc (pp/plan-ctx-close! (car xs))))))
+
+;; What opening reports when each symbol in turn is absent.
+(def- each-missing ((names (list str)) (acc (list any))) -> (list any) !ffi
+  (if (null names)
+    (reverse acc)
+    (each-missing (cdr names) (cons (pp/plan-ctx-open-with (lambda (n) (if (equal n (car names)) 0 (lookup n))) 0) acc))))
+
+;;; ---- Randomized comparison ----
+
+(def- next-rand ((r i64)) -> i64 (fxand (fx+ (fx* r 1103515245) 12345) 2147483647))
+;; Number below n from the high bits of r.
+(def- pick ((r i64) (n i64)) -> i64 (fxmod (fxshr r 12) n))
+(def- rands ((r i64) (n i64) (acc (list i64))) -> (list i64) (if (fx= n 0) acc (let ((q (next-rand r))) (rands q (fx- n 1) (cons q acc)))))
+
+;; Random byte buffers in a small window against a comparison of all pairs. The reported position must be part of a pair.
+(def- ranges ((base i64) (window i64) (sizes (list i64)) (rs (list i64)) (acc (list any))) -> (list any)
+  (if (null sizes) (reverse acc) (ranges base window (cdr sizes) (cdr rs) (cons (cons (fx+ base (pick (car rs) window)) (car sizes)) acc))))
+(def- clash ((a any) (b any)) -> bool (and (fx< (car a) (fx+ (car b) (cdr b))) (fx< (car b) (fx+ (car a) (cdr a)))))
+(def- clashes ((xs (list any)) (nin i64) (i i64) (j i64)) -> bool
+  (cond ((fx= j (length xs)) nil)
+        ((and (not (fx= i j)) (or (fx>= i nin) (fx>= j nin)) (clash (nth i xs) (nth j xs))) t)
+        (t (clashes xs nin i (fx+ j 1)))))
+(def- any-clash ((xs (list any)) (nin i64) (i i64)) -> bool (and (fx< i (length xs)) (or (clashes xs nin i 0) (any-clash xs nin (fx+ i 1)))))
+(def- byte-rows ((xs (list any))) -> (list any) (if (null xs) nil (cons (vec (car (car xs)) (cdr (car xs)) 9 0) (byte-rows (cdr xs)))))
+(def- byte-bufs ((ns (list i64))) -> (list pp/PlanBuf) (if (null ns) nil (cons (pp/make-planbuf 9 (car ns)) (byte-bufs (cdr ns)))))
+(def- drop-n ((xs (list any)) (n i64)) -> (list any) (if (fx= n 0) xs (drop-n (cdr xs) (fx- n 1))))
+;; Returns (accepted . refused) over n rounds.
+(def- alias-loop ((x pp/PlanCtx) (id int) (nin i64) (sizes (list i64)) (base i64) (window i64) (r i64) (n i64) (yes i64) (no i64)) -> (pair i64 i64) (!io !ffi)
+  (if (fx= n 0)
+    (cons yes no)
+    (let* ((rs (rands r (length sizes) nil)) (xs (ranges base window sizes rs nil)) (rows (byte-rows xs)) (bad (any-clash xs nin 0))
+           (rc (run-rows x id (take rows nin) (drop-n rows nin) 2)))
+      (ok! (cat "alias verdict for " (format-sexp xs)) (fx= rc (if bad -1 0)))
+      (if bad (ok! "alias position" (and (eq (car (pp/plan-error x)) 'alias) (clashes xs nin (cdr (pp/plan-error x)) 0))) 0)
+      (alias-loop x id nin sizes base window (next-rand (car rs)) (fx- n 1) (if bad yes (fx+ yes 1)) (if bad (fx+ no 1) no)))))
+(def- t-alias-random () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (base (dev! 4096)) (nop (list (op (f-nop) nil))) (sizes '(9 1 16 5 12 3 7)) (many (copies 5 40 nil))
+         (id (pp/plan-register! x (byte-bufs (take sizes 4)) (byte-bufs (drop-n sizes 4)) nop))
+         (id2 (pp/plan-register! x (byte-bufs (take many 30)) (byte-bufs (drop-n many 30)) nop))
+         (a (alias-loop x id 4 sizes base 160 1 400 0 0)) (b (alias-loop x id2 30 many base 4000 2 120 0 0)))
+    (ok! (cat "both verdicts occur: " (format-sexp (list a b))) (and (fx> (car a) 40) (fx> (cdr a) 40) (fx> (car b) 10) (fx> (cdr b) 10)))
+    (finish "random aliases" x 0)))
+
+;; The largest plan, with its 8192 buffers side by side in descending order.
+(def- column ((p i64) (n i64) (acc (list any))) -> (list any) (if (fx= n 0) acc (column (fx+ p 1) (fx- n 1) (cons (vec p 1 9 0) acc))))
+(def- t-largest () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (p (dev! 8193)) (id (pp/plan-register! x (bufs 4096 nil) (bufs 4096 nil) (list (op (f-nop) nil)))) (ins (column (fx+ p 4096) 4096 nil)))
+    (same "8192 adjacent buffers" (run-rows x id ins (column p 4096 nil) 0) 0)
+    (same "shifted by one" (list (run-rows x id ins (column (fx+ p 1) 4096 nil) 0) (pp/plan-error x)) '(-1 (alias . 4096)))
+    (finish "largest plan" x 0)))
+
+;; The most launches a plan can have, each of them x = a + b, built, patched and replayed as one graph.
+(def- t-most-launches () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (a (input! 10)) (a2 (input! 70)) (b (input! 500)) (o (dev! 32))
+         (id (pp/plan-register! x (list (u32s 8) (u32s 8)) (list (u32s 8)) (copies (op (f-add) (list (out 0) (in 0) (in 1) (lit 8))) 16384 nil)))
+         (go (lambda ((p i64)) (events) (ffi-memset o 0 32) (let ((rc (run-rows x id (list (u8a p) (u8a b)) (list (u8a o)) 0)) (e (events))) (list rc (u32 o 0) (u32 o 7) (length (car e)) (length (cdr e)))))))
+    (same "16384 launches" (list (go a) (go a2) (go a2)) '((0 510 524 0 16388) (0 570 584 16384 2) (0 570 584 0 2)))
+    (same "counters" (counts x id) '(1 2 3 16384 0 0 t nil))
+    (finish "most launches" x 0)))
+
+;; Without outputs no two buffers can clash, so a run where an address moved must not sort them. Both plans have 4096 buffers
+;; in descending order and move one address per run, so the sort is the only large difference between them.
+(def- t-inputs-only () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (p (dev! 4200)) (nop (list (op (f-nop) nil))) (id (pp/plan-register! x (bufs 4096 nil) nil nop)) (id2 (pp/plan-register! x (bufs 4095 nil) (bufs 1 nil) nop))
+         (arr (alloc 98304)) (_r (rows! arr (column p 4096 nil))))
+    (same "4096 inputs" (list (run-split x id arr 4096) (run-split x id2 arr 4095)) '(0 0))
+    (g! 32 0)
+    (let ((t1 (fastest x id 4096 arr p 20 0)) (t2 (fastest x id2 4095 arr p 20 0)))
+      (same "looks up the moved address" (g 32) 160)
+      (ok! (cat "inputs only: " (str t1) " ns, with an output: " (str t2) " ns") (and (fx> t1 0) (fx< (fx* 3 t1) t2))))
+    (rows! arr (copies (vec p 1 9 0) 4096 nil))
+    (same "one address for all" (run-split x id arr 4096) 0)
+    (same "counters" (counts x id) '(1 21 22 0 0 0 t nil))
+    (finish "inputs only" x 0)))
+;; Runs a plan on the 4096 records at arr, the first nin of them as inputs.
+(def- run-split ((x pp/PlanCtx) (id int) (arr i64) (nin i64)) -> i64 !ffi
+  (pp/plan-run-ptrs! x id 77 nin arr (fx- 4096 nin) (fx+ arr (fx* 24 nin)) 1))
+;; Shortest of n runs in ns, or -1 if one failed. Every run moves the first input to another byte above the others.
+(def- fastest ((x pp/PlanCtx) (id int) (nin i64) (arr i64) (p i64) (n i64) (best i64)) -> i64 (!io !ffi)
+  (if (fx= n 0)
+    best
+    (let* ((_m (wr! arr 0 (fx+ p (fx+ 4097 n)))) (t0 (sys-time-ns)) (rc (run-split x id arr nin)) (d (fx- (sys-time-ns) t0)))
+      (if (fx= rc 0) (fastest x id nin arr p (fx- n 1) (if (or (fx= best 0) (fx< d best)) d best)) -1))))
+
+;; Random plans over random addresses. Each launch adds two buffers, among them earlier outputs and its own output.
+(def- n-in () -> i64 4)
+(def- n-out () -> i64 5)
+(def- rand-ops ((r i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx= n 0) acc (let* ((a (next-rand r)) (b (next-rand a)) (c (next-rand b))) (rand-ops c (fx- n 1) (cons (list (pick a (n-out)) (pick b 9) (pick c 9)) acc)))))
+(def- src ((p i64)) -> pp/PlanArg (if (fx< p (n-in)) (in p) (out (fx- p (n-in)))))
+(def- ops-of ((xs (list any))) -> (list pp/PlanOp)
+  (if (null xs) nil (let ((o (car xs))) (cons (op (f-add) (list (out (car o)) (src (cadr o)) (src (nth 2 o)) (lit 8))) (ops-of (cdr xs))))))
+;; What the launches compute for element i, given the values at each position.
+(def- model ((xs (list any)) (v i64-vec)) -> i64-vec
+  (if (null xs) v (let ((o (car xs))) (model (cdr xs) (i64-vec-set v (fx+ (n-in) (car o)) (fxand 4294967295 (fx+ (i64-vec-ref v (cadr o)) (i64-vec-ref v (nth 2 o)))))))))
+(def- values-at ((ps (list i64)) (i i64) (acc (list i64))) -> i64-vec !ffi (if (null ps) (i64-vec-from-list (reverse acc)) (values-at (cdr ps) i (cons (u32 (car ps) i) acc))))
+(def- models ((xs (list any)) (ps (list i64)) (i i64)) -> (list i64-vec) !ffi (if (fx= i 8) nil (cons (model xs (values-at ps i nil)) (models xs ps (fx+ i 1)))))
+(def- agrees ((ps (list i64)) (vs (list i64-vec)) (i i64)) -> bool !ffi (or (null vs) (and (equal (values-at ps i nil) (car vs)) (agrees ps (cdr vs) (fx+ i 1)))))
+;; Launches that use a position whose address differs, added to those still waiting for an update.
+(def- touched ((xs (list any)) (k i64) (old i64-vec) (new i64-vec) (wait (list i64))) -> (list i64)
+  (if (null xs)
+    nil
+    (let* ((o (car xs)) (moved (lambda (p) (not (fx= (i64-vec-ref old p) (i64-vec-ref new p))))) (rest (touched (cdr xs) (fx+ k 1) old new wait)))
+      (if (or (moved (fx+ (n-in) (car o))) (moved (cadr o)) (moved (nth 2 o)) (not (null (member k wait)))) (cons k rest) rest))))
+;; Three buffers for each of nine positions, and a random choice where half of the positions stay.
+(def- pools ((i i64)) -> (list (list i64)) !ffi (if (fx= i 9) nil (cons (list (input! (fx* 7 i)) (input! (fx* 31 i)) (input! (fx* 101 i))) (pools (fx+ i 1)))))
+(def- choose ((pools (list (list i64))) (cur (list i64)) (rs (list i64))) -> (list i64)
+  (if (null pools) nil (cons (if (fx= (pick (car rs) 2) 0) (car cur) (nth (pick (fxshr (car rs) 3) 3) (car pools))) (choose (cdr pools) (cdr cur) (cdr rs)))))
+(def- firsts ((pools (list (list i64)))) -> (list i64) (if (null pools) nil (cons (car (car pools)) (firsts (cdr pools)))))
+(def- rand-rows ((ps (list i64))) -> (list any) (if (null ps) nil (cons (u8a (car ps)) (rand-rows (cdr ps)))))
+(def- move-loop ((x pp/PlanCtx) (id int) (xs (list any)) (pools (list (list i64))) (cur (list i64)) (wait (list i64)) (r i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx= n 0)
+    0
+    (let* ((rs (rands r 10 nil)) (ps (choose pools cur (cdr rs))) (each (fx= (pick (car rs) 4) 0)) (want (models xs ps 0)) (rows (rand-rows ps))
+           (due (touched xs 0 (i64-vec-from-list cur) (i64-vec-from-list ps) wait)) (_e (events)) (rc (run-rows x id (take rows (n-in)) (drop-n rows (n-in)) (if each 3 1))))
+      (same "random run" rc 0)
+      (same "random run: updates" (events) (if each (cons nil (copies 'each (length xs) nil)) (list due 'launch)))
+      (ok! "random run: results" (agrees ps want 0))
+      (move-loop x id xs pools ps (if each due nil) (next-rand (car rs)) (fx- n 1)))))
+(def- t-moves-random ((seed i64)) -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (xs (rand-ops seed (fx+ 3 (pick seed 9)) nil)) (pools (pools 0)) (ps (firsts pools)) (rows (rand-rows ps))
+         (id (pp/plan-register! x (copies (u32s 8) (n-in) nil) (copies (u32s 8) (n-out) nil) (ops-of xs))))
+    (same "random plan" (run-rows x id (take rows (n-in)) (drop-n rows (n-in)) 0) 0)
+    (move-loop x id xs pools ps nil seed 60)
+    (same "one graph" (car (counts x id)) 1)
+    (finish "random moves" x 0)))
+
+;;; ---- C headers ----
+
+;; The numbers this module shares with the C runtime, as they stand in its headers.
+(def- t-headers () -> i64 (!io !ffi !fs-ro)
+  (let* ((dl (read-file "ext/ml/rt_dlpack.h")) (ffi (read-file "ext/ml/rt_ffi_api.h")) (cg (read-file "ext/ml/rt_cuda_cg_patch.h")) (pl (read-file "ext/ml/rt_plan.h"))
+         (has (lambda (text what) (ok! (cat "header has " what) (s/contains text what)))))
+    (has dl "#define RT_DLPACK_ARG_STATIC 1u") (has dl "#define RT_DLPACK_RUN_ASYNC     1u") (has dl "#define RT_DLPACK_RUN_NO_CGRAPH 2u") (has dl "#define RT_DLPACK_RUN_CG_PATCH  4u")
+    (has dl "uint64_t dev_ptr;\n    int64_t numel;\n    int32_t dtype;\n    uint32_t flags;\n} RtDlPtrArg;")
+    (has ffi "#define RT_FFI_E_INVAL (-1)") (has ffi "#define RT_FFI_E_CLOSED (-3)") (has ffi "#define RT_FFI_E_OOM (-6)") (has ffi "#define RT_FFI_E_POISONED (-10)") (has ffi "#define RT_FFI_E_CUDA (-11)")
+    (has cg "sizeof(RtCgKernelParams) == 72") (has cg "#define RT_CGP_MAX_PARAMS 1024") (has cg "#define RT_CGP_MAX_PARAM_BYTES 32768u")
+    (has pl "#define RT_PLAN_MAX_OPS 16384") (has pl "#define RT_PLAN_MAX_IO  4096")))
+
+(def- seeds ((n i64)) -> i64 (!io !ffi) (if (fx= n 0) 0 (progn (t-moves-random (fx* n 7919)) (seeds (fx- n 1)))))
+
+(def main () -> i64 (!io !ffi !fs-ro)
+  (progn
+    (if (= (x-mmap (st) 17825792 3 1048610 -1 0) (st)) nil (error "cannot map the state of the double"))
+    (t-headers) (t-open) (t-replay) (t-eager) (t-offsets) (t-refusal) (t-quarantine) (t-quarantine-full) (t-build-failures) (t-launch-failures) (t-async-failures)
+    (t-arguments) (t-sharing) (t-calls) (t-static) (t-residency) (t-register) (t-slots) (t-reopen) (t-alias-random) (t-largest) (t-most-launches) (t-inputs-only) (seeds 12)
+    (print (cat "P1_PLAN_PTR_PATCH_TEST_PASS " (str (g 0)) " checks"))
+    0))
