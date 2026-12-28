@@ -178,6 +178,17 @@
         (write-rec-out out out-cap out-len
                        (st/enc-creation-rec is-stable (st/make-creationrec mode cls hb ed nm)))))))
 
+;; Both names were matched to the record, including its edition width and name length.
+(def- write-rec-names ((out int) (off i64) (ed str) (nm str)) -> i64 !ffi
+  (let ((ed-ptr (ffi-ptr-add out off))
+        (name-ptr (ffi-ptr-add out (fx+ off 17)))
+        (name-len (len nm)))
+    (ffi-write-bytes ed-ptr 16 ed)
+    (ffi-write-u8 ed-ptr 16 0)
+    (ffi-write-bytes name-ptr name-len nm)
+    (ffi-write-u8 name-ptr name-len 0)
+    (HC-OK)))
+
 ;; Decode ADMK or ADMT record from buf[0..len) and populate AdmCreationRec *out.
 (def- decode-creation-rec ((is-stable bool) (buf int) (len int) (exp-ed int) (exp-nm int) (out int)) -> i64 !ffi
   (if (or (ffi-ptr-null? buf) (ffi-ptr-null? exp-ed) (ffi-ptr-null? exp-nm) (ffi-ptr-null? out)
@@ -194,9 +205,7 @@
               (ffi-write-u8 out 0 (st/creationrec-mode cr))
               (ffi-write-u8 out 1 (st/creationrec-cls cr))
               (ffi-write-u64 out 8 (st/creationrec-heap-budget cr))
-              (write-cstr-fit (ffi-ptr-add out 16) 17 (st/creationrec-ed-id cr))
-              (write-cstr-fit (ffi-ptr-add out 33) 241 (st/creationrec-enc-name cr))
-              (HC-OK))))))))
+              (write-rec-names out 16 ed-s nm-s))))))))
 
 ;; Encode .created (ADMK) record.
 (def hc-admk-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
@@ -241,9 +250,7 @@
             (progn
               (ffi-write-u8 out 0 (st/destroyrec-mode dr))
               (ffi-write-u8 out 1 (st/destroyrec-cls dr))
-              (write-cstr-fit (ffi-ptr-add out 2) 17 (st/destroyrec-ed-id dr))
-              (write-cstr-fit (ffi-ptr-add out 19) 241 (st/destroyrec-enc-name dr))
-              (HC-OK))))))))
+              (write-rec-names out 2 ed-s nm-s))))))))
 
 ;; Encode .write-failed (ADMF) record from AdmWriteFailedRec (0:boot_known, 1:boot_id[129], 130:ed_id[17], 147:enc_name[241]).
 (def hc-admf-encode ((rec int) (out int) (out-cap int) (out-len int)) -> i64 !ffi
@@ -272,9 +279,7 @@
             (progn
               (ffi-write-u8 out 0 (if (st/writefailedrec-boot-known wf) 1 0))
               (write-cstr-fit (ffi-ptr-add out 1) 129 (st/writefailedrec-boot-id wf))
-              (write-cstr-fit (ffi-ptr-add out 130) 17 (st/writefailedrec-ed-id wf))
-              (write-cstr-fit (ffi-ptr-add out 147) 241 (st/writefailedrec-enc-name wf))
-              (HC-OK))))))))
+              (write-rec-names out 130 ed-s nm-s))))))))
 
 ;; Validate common 64 KiB ADMN v1 slot framing, CRC32C, gen in [1..DB_U60_MAX], and durability pair.
 (def- admn-slot-ok-p ((slot int) (len int)) -> bool !ffi

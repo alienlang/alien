@@ -81,9 +81,9 @@
   ;; Map ffi-handle-valid-p status code to ABI error code (0 means valid).
   (def r1-vp-err ((vp i64)) -> i64
     (cond
+      ((fx= vp 1) 0)
       ((fx= vp 2) (sl/ADM-ABI-ERR-BUSY))
       ((fx= vp -1) (sl/ADM-ABI-ERR-POISONED))
-      ((fx= vp 1) 0)
       (t (sl/ADM-ABI-ERR-BAD-HANDLE))))
 
   ;; Fetch an idle R1 slot without taking it; returns (values slot 0) or (values nil err-code).
@@ -183,25 +183,30 @@
                            ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil (sl/ffislot-payload slot))) 1) rlen)
                            (t (sl/ADM-ABI-ERR-POISONED))))))))))))))))
 
+  ;; Resolve handle status on rejected requests while retaining its priority over span errors.
+  (def- r1-exec-error ((h i64) (err i64)) -> i64 !ffi
+    (let ((ve (r1-vp-err (ffi-handle-valid-p h))))
+      (if (fx= ve 0) err ve)))
+
   ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap)
   ;; when it fits (saving an extra FFI call and FfiSlot transition). If cap < rlen, leaves the handle in
-  ;; ResponsePending and returns -rlen so r1-adm-read can drain it cleanly.
+  ;; ResponsePending and returns -(rlen + 64) so r1-adm-read can drain it.
   (def (r1-adm-exec-into s) ((h int) (req-ptr int) (req-len int) (dst int) (cap int)
                              (step-fn (fn (s str) (pair s (pair str bool))))) -> i64 !ffi
     (if (not (fixnump h))
       (sl/ADM-ABI-ERR-RANGE)
-      (let ((ve (r1-vp-err (ffi-handle-valid-p h)))
-            (len-rc (sl/ffi-check-exec-len req-len nil))
-            (cap-rc (sl/ffi-check-read-cap cap)))
+      (let* ((len-rc (sl/ffi-check-exec-len req-len nil))
+             (cap-rc (sl/ffi-check-read-cap cap))
+             (span-err (cond ((fx< len-rc 0) len-rc)
+                             ((fx< cap-rc 0) cap-rc)
+                             ((ffi-ptr-null? req-ptr) (sl/ADM-ABI-ERR-SPAN))
+                             (t 0))))
         (cond
-          ((not (fx= ve 0)) ve)
-          ((fx< len-rc 0) len-rc)
-          ((fx< cap-rc 0) cap-rc)
-          ((ffi-ptr-null? req-ptr) (sl/ADM-ABI-ERR-SPAN))
+          ((not (fx= span-err 0)) (r1-exec-error h span-err))
           (t
            (bind (slot ec) (r1-take-idle h)
              (if (null slot)
-               ec
+               (if (fx= ec (sl/ADM-ABI-ERR-BUSY)) (r1-exec-error h ec) ec)
                (let* ((raw (ffi-read-str req-ptr len-rc))
                       (out (funcall step-fn (sl/ffislot-payload slot) raw))
                       (new-p (car out))
@@ -211,13 +216,9 @@
                  (cond
                    ((or (fx< rlen (pr/ADMP-MIN-BYTES)) (fx> rlen (pr/ADMR-MAX-BYTES)))
                     (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
-                   ((fx< cap-rc rlen)
+                   ((or (fx< cap-rc rlen) (ffi-ptr-null? dst))
                     (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
-                      (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS)))
-                      (sl/ADM-ABI-ERR-POISONED)))
-                   ((and (fx> rlen 0) (ffi-ptr-null? dst))
-                    (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
-                      (sl/ADM-ABI-ERR-SPAN)
+                      (if (fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))) (sl/ADM-ABI-ERR-SPAN))
                       (sl/ADM-ABI-ERR-POISONED)))
                    (t
                     (ffi-write-bytes dst rlen resp)
@@ -262,15 +263,14 @@
     (if (fx> off-pad 2048) (ffi-crc32c sp 65532)
       (fxxor (crc32c-mul (fxxor (ffi-crc32c sp 2048) 4294967295) 3529967469 0) 4294967295)))
 
-  ;; Attempt zero-64KiB-copy direct-pointer OP-OPEN-SELECT on a 65571-byte single-slot ADMQ buffer: verifies both
-  ;; ADMQ and ADMN CRC32C plus trailing zero-padding directly on C memory, reading only the ~300 B manifest prefix.
+  ;; Try direct-pointer OP-OPEN-SELECT on the preflighted 65571-byte single-slot ADMQ buffer. Verify both ADMQ and
+  ;; ADMN CRC32C plus trailing zero-padding in C memory, reading only the ~300 B manifest prefix.
   ;; The zero tail is compared directly. The slot CRC hashes only the first 2 KiB when the prefix fits there, and the
   ;; ADMQ CRC is derived from the verified slot CRC without a second 64 KiB pass.
-  (def- (try-r1-open-select-ptr s) ((st s) (req-ptr int) (len-rc i64)
+  (def- (try-r1-open-select-ptr s) ((st s) (req-ptr int)
                                     (open-sel-fn (fn (s i64 str) (? (pair s (pair str bool))))))
       -> (? (pair s (pair str bool))) !ffi
-    (if (or (not (fx= len-rc 65571))
-            (not (fx= (ffi-read-u32 req-ptr 0) 1364018241))
+    (if (or (not (fx= (ffi-read-u32 req-ptr 0) 1364018241))
             (not (fx= (ffi-read-u32 req-ptr 4) (pr/ADMP-VERSION)))
             (not (fx= (ffi-read-u32 req-ptr 8) 65571))
             (not (fx= (ffi-read-u32 req-ptr 12) (pr/OP-OPEN-SELECT)))
@@ -302,14 +302,18 @@
 
   ;; Shared preflight for R1 exec-into variants (caller already verified `(fixnump h)`).
   (def- (r1-preflight-exec s) ((h i64) (req-ptr int) (req-len int) (cap int)) -> (values (? (sl/FfiSlot s)) i64 i64 i64) !ffi
-    (let ((ve (r1-vp-err (ffi-handle-valid-p h))) (len-rc (sl/ffi-check-exec-len req-len nil))
-          (cap-rc (sl/ffi-check-read-cap cap)))
-      (cond
-        ((not (fx= ve 0)) (values nil ve 0 0))
-        ((fx< len-rc 0) (values nil len-rc 0 0))
-        ((fx< cap-rc 0) (values nil cap-rc 0 0))
-        ((ffi-ptr-null? req-ptr) (values nil (sl/ADM-ABI-ERR-SPAN) 0 0))
-        (t (bind (slot ec) (r1-take-idle h) (values slot ec len-rc cap-rc))))))
+    (let* ((len-rc (sl/ffi-check-exec-len req-len nil))
+           (cap-rc (sl/ffi-check-read-cap cap))
+           (span-err (cond ((fx< len-rc 0) len-rc)
+                           ((fx< cap-rc 0) cap-rc)
+                           ((ffi-ptr-null? req-ptr) (sl/ADM-ABI-ERR-SPAN))
+                           (t 0))))
+      (if (fx= span-err 0)
+        (bind (slot ec) (r1-take-idle h)
+          (if (fx= ec (sl/ADM-ABI-ERR-BUSY))
+            (values nil (r1-exec-error h ec) 0 0)
+            (values slot ec len-rc cap-rc)))
+        (values nil (r1-exec-error h span-err) 0 0))))
 
   ;; Execute one ADMQ request on per-thread R1 handle h into dst[0..cap), with zero-64KiB-copy OP-OPEN-SELECT fast path.
   (def (r1-adm-exec-into-open s) ((h int) (req-ptr int) (req-len int) (dst int) (cap int)
@@ -319,27 +323,31 @@
       (bind (slot ec len-rc cap-rc) (r1-preflight-exec h req-ptr req-len cap)
         (if (null slot) ec
           (let* ((p0 (sl/ffislot-payload slot))
-                 (fast (try-r1-open-select-ptr p0 req-ptr len-rc open-sel-fn))
+                 (fast (and (fx= len-rc 65571) (try-r1-open-select-ptr p0 req-ptr open-sel-fn)))
                  (out (if (not (null fast)) fast (funcall step-fn p0 (ffi-read-str req-ptr len-rc)))))
             (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))))
 
-  ;; Shared completion helper for r1-adm-exec-into* once step output (new-p, resp, pois) is produced.
+  ;; Validate and copy a direct response, or hold it for a later read.
   (def- (r1-finish-exec-into s) ((h i64) (dst int) (cap-rc i64) (new-p s) (resp str) (pois bool)) -> i64 !ffi
     (let ((rlen (len resp)))
       (cond
         ((or (fx< rlen (pr/ADMP-MIN-BYTES)) (fx> rlen (pr/ADMR-MAX-BYTES)))
-         (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
-        ((fx< cap-rc rlen)
+         (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED))
+        ((or (fx< cap-rc rlen) (ffi-ptr-null? dst))
          (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
-           (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))) (sl/ADM-ABI-ERR-POISONED)))
-        ((and (fx> rlen 0) (ffi-ptr-null? dst))
-         (if (fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-PENDING) resp pois new-p)) 1)
-           (sl/ADM-ABI-ERR-SPAN) (sl/ADM-ABI-ERR-POISONED)))
-        (t (ffi-write-bytes dst rlen resp)
-           (cond
-             (pois (progn (ffi-handle-poison h) rlen))
-             ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil new-p)) 1) rlen)
-             (t (sl/ADM-ABI-ERR-POISONED)))))))
+           (if (fx< cap-rc rlen) (fx- 0 (fx+ rlen (sl/ADM-ABI-SHORT-BUF-BIAS))) (sl/ADM-ABI-ERR-SPAN))
+           (sl/ADM-ABI-ERR-POISONED)))
+        (t
+         (ffi-write-bytes dst rlen resp)
+         (cond
+           (pois (ffi-handle-poison h) rlen)
+           ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil new-p)) 1) rlen)
+           (t (sl/ADM-ABI-ERR-POISONED)))))))
+
+  ;; Evaluate the ordinary step once, without a separate runtime call.
+  (defmacro r1-exec-fallback (h dst cap payload raw step-fn)
+    `(let ((out# (funcall ,step-fn ,payload ,raw)))
+       (r1-finish-exec-into ,h ,dst ,cap (car out#) (car (cdr out#)) (cdr (cdr out#)))))
 
   ;; Execute one ADMQ request into dst[0..cap) with zero-64KiB-copy OP-OPEN-SELECT AND zero-GC with-arena OP-WRITE.
   (def (r1-adm-exec-into-fast s w) ((h int) (req-ptr int) (req-len int) (dst int) (cap int)
@@ -351,27 +359,26 @@
       (bind (slot ec len-rc cap-rc) (r1-preflight-exec h req-ptr req-len cap)
         (if (null slot) ec
           (let* ((p0 (sl/ffislot-payload slot))
-                 (fast-os (try-r1-open-select-ptr p0 req-ptr len-rc open-sel-fn)))
+                 (fast-os (and (fx= len-rc 65571) (try-r1-open-select-ptr p0 req-ptr open-sel-fn))))
             (if (not (null fast-os))
               (r1-finish-exec-into h dst cap-rc (car fast-os) (car (cdr fast-os)) (cdr (cdr fast-os)))
               (let ((raw (ffi-read-str req-ptr len-rc)))
-                (if (and (fx>= len-rc 36) (fx= (bytes-u32-at raw 12) (pr/OP-WRITE)))
-                  (bind (nst wst tot wspec) (funcall write-stage-fn p0 raw)
-                    (if (and (fx= wst 0) (not (null nst)) (not (null wspec)))
-                      (if (and (fx>= cap-rc tot) (not (ffi-ptr-null? dst)))
-                        (let ((rlen (with-arena
-                                      (let* ((resp (funcall write-emit-fn wspec)) (rn (len resp)))
-                                        (if (or (fx< rn (pr/ADMP-MIN-BYTES)) (fx> rn cap-rc)) -1
-                                          (progn (ffi-write-bytes dst rn resp) rn))))))
-                          (cond
-                            ((fx< rlen 0) (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
-                            ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil nst)) 1) rlen)
-                            (t (sl/ADM-ABI-ERR-POISONED))))
-                        (r1-finish-exec-into h dst cap-rc nst (funcall write-emit-fn wspec) nil))
-                      (let ((out (funcall step-fn p0 raw)))
-                        (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))
-                  (let ((out (funcall step-fn p0 raw)))
-                    (r1-finish-exec-into h dst cap-rc (car out) (car (cdr out)) (cdr (cdr out))))))))))))
+                (bind (nst wst tot wspec)
+                    (if (and (fx>= len-rc 36) (fx= (bytes-u32-at raw 12) (pr/OP-WRITE)))
+                      (funcall write-stage-fn p0 raw)
+                      (values nil 1 0 nil))
+                  (if (and (fx= wst 0) (not (null nst)) (not (null wspec)))
+                    (if (and (fx>= cap-rc tot) (not (ffi-ptr-null? dst)))
+                      (let ((rlen (with-arena
+                                    (let* ((resp (funcall write-emit-fn wspec)) (rn (len resp)))
+                                      (if (or (fx< rn (pr/ADMP-MIN-BYTES)) (fx> rn cap-rc)) -1
+                                        (progn (ffi-write-bytes dst rn resp) rn))))))
+                        (cond
+                          ((fx< rlen 0) (progn (ffi-handle-poison h) (sl/ADM-ABI-ERR-POISONED)))
+                          ((fx= (ffi-handle-put h (sl/make-ffislot h (sl/ADM-SLOT-IDLE) "" nil nst)) 1) rlen)
+                          (t (sl/ADM-ABI-ERR-POISONED))))
+                      (r1-finish-exec-into h dst cap-rc nst (funcall write-emit-fn wspec) nil))
+                    (r1-exec-fallback h dst cap-rc p0 raw step-fn))))))))))
 
   ;; Shared preflight for direct R1 reads (caller already verified `(fixnump h)`).
   (def- (r1-preflight-slot s) ((h i64) (cap int)) -> (values (? (sl/FfiSlot s)) i64 i64) !ffi

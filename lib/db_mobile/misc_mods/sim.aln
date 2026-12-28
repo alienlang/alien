@@ -42,6 +42,12 @@
        ((res/Err p#) (res/Err (make-simfail (car p#) ,rollback (car (cdr p#)) (SimStoreErr (cdr (cdr p#))))))
        ((res/Ok ,name) ,body)))
 
+  ;; Report a store error in the original, read-only phase of open.
+  (defmacro with-open-read (name fs free expr body)
+    `(match ,expr
+       ((res/Err e#) (res/Err (make-simfail ,fs nil ,free (SimStoreErr e#))))
+       ((res/Ok ,name) ,body)))
+
   ;; Maximum replayed frames bound passed to rc/replay-log-chain (frame count, not heap-budget bytes).
   (def- SIM-MAX-REPLAY-FRAMES () -> i64 1048576)
 
@@ -270,6 +276,15 @@
           ((res/Ok e0)
            (load-recovery-eng fmap (sg/manifest-segs m) rep e0 step1-flushed (sg/manifest-durable-frontier m)))))))
 
+  ;; Recover a read-only SimDb from the inspected edition and replayed log.
+  (def- reopen-ro ((fs st/SimFs) (nm str) (ed str) (free i64) (m sg/Manifest) (slot i64)
+                   (isum rc/InspectSummary) (fmap (map str str)) (rep rc/ReplayResult)
+                   (gc-headroom i64) (step1-flushed bool) (degraded bool)) -> (res/Result SimDb SimFail)
+    (match (build-ro-engine m slot (rc/inspectsummary-max-ckpt-id isum) (rc/inspectsummary-max-log-seq isum)
+                            gc-headroom fmap rep step1-flushed)
+      ((res/Err e) (res/Err (make-simfail fs nil free e)))
+      ((res/Ok eng) (res/Ok (make-simdb fs nm ed eng free degraded)))))
+
   ;; Partition editions under nm into non-garbage `(ed . EdState)` list and garbage-count without writing to disk.
   (def- scan-editions-ro ((fs st/SimFs) (nm str) (eds (list str)) (ng (list (pair str st/EdState))) (ngarb i64))
       -> (pair (list (pair str st/EdState)) i64)
@@ -496,10 +511,7 @@
                           (gc-headroom i64) (require-writable bool)) -> (res/Result SimDb SimFail)
     (if require-writable
       (res/Err (make-simfail fsx nil free (SimStoreErr se)))
-      (match (build-ro-engine m sel-slot (rc/inspectsummary-max-ckpt-id isum)
-               (rc/inspectsummary-max-log-seq isum) gc-headroom fmap rep t)
-        ((res/Err e) (res/Err (make-simfail fsx nil free e)))
-        ((res/Ok ero) (res/Ok (make-simdb fsx nm ed ero free t))))))
+      (reopen-ro fsx nm ed free m sel-slot isum fmap rep gc-headroom t t)))
 
   ;; After admission, stabilize the adapter, flush a fresh log, publish the manifest, fence and clean up (6.8).
   ;; If writes are optional, a failed fence can reopen read-only and failed cleanup can degrade to read-only.
@@ -516,10 +528,7 @@
          (let* ((fs1 (st/simopenres-fs ores1))
                 (free1 (adjust-free-by-delta free0 used0 (sim-name-used-bytes fs1 nm))))
            (if (not (st/simopenres-writable ores1))
-             (match (build-ro-engine m sel-slot (rc/inspectsummary-max-ckpt-id isum)
-                      (rc/inspectsummary-max-log-seq isum) gc-headroom fmap rep nil)
-               ((res/Err e) (res/Err (make-simfail fs1 nil free1 e)))
-               ((res/Ok ero) (res/Ok (make-simdb fs1 nm ed ero free1 t))))
+             (reopen-ro fs1 nm ed free1 m sel-slot isum fmap rep gc-headroom nil t)
              (let* ((mode (en/engine-dur-mode e-loaded))
                     (nl-name (rc/openendplan-new-log-name plan))
                     (nl-hdr (rc/openendplan-new-log-header plan))
@@ -580,12 +589,30 @@
         ;; Only stable editions with optional writes can fall back to read-only here.
         (if (or require-writable is-unstable)
           (res/Err (make-simfail fs-orig nil free-bytes (SimEngErr fence-err)))
-          (match (build-ro-engine m sel-slot (rc/inspectsummary-max-ckpt-id isum)
-                   (rc/inspectsummary-max-log-seq isum) gc-headroom fmap rep nil)
-            ((res/Err e) (res/Err (make-simfail fs-ro nil free-bytes e)))
-            ((res/Ok ero) (res/Ok (make-simdb fs-ro nm ed ero free-bytes t)))))
+          (reopen-ro fs-ro nm ed free-bytes m sel-slot isum fmap rep gc-headroom nil t))
         (run-writable-open-end fs-orig nm ed free-bytes m sel-slot isum fmap rep plan e-loaded
                                gc-headroom require-writable))))
+
+  ;; Validate the writable recovery plan and dry-load it before modifying the filesystem.
+  (def- plan-writable-reopen ((fs-orig st/SimFs) (fs-ro st/SimFs) (nm str) (ed str) (free i64)
+                              (m sg/Manifest) (slot i64) (isum rc/InspectSummary) (fmap (map str str))
+                              (rep rc/ReplayResult) (seq i64) (salt str) (gc-headroom i64)
+                              (require-writable bool) (unstable bool)) -> (res/Result SimDb SimFail)
+    (with-recovery plan (fs-orig nil free)
+        (rc/build-open-end-manifest slot m rep (rc/inspectsummary-max-log-seq isum) seq salt)
+      (if (not (has fmap "genesis.adms"))
+        (res/Err (make-simfail fs-orig nil free (SimRecErr (rc/RecMissingFile))))
+        (let* ((next (rc/openendplan-manifest plan))
+               (files (put fmap (rc/openendplan-new-log-name plan) (rc/openendplan-new-log-header plan)))
+               (lsz (build-log-sizes (sg/manifest-logs next) files (map))))
+          (with-engine eng (fs-orig nil free)
+              (en/eng-open-for-recovery next rep (get fmap "genesis.adms") gc-headroom lsz
+                (rc/openendplan-target-slot plan) (rc/inspectsummary-max-ckpt-id isum) seq nil)
+            (match (load-recovery-eng files (sg/manifest-segs next) rep eng t 0)
+              ((res/Err e) (res/Err (make-simfail fs-orig nil free e)))
+              ((res/Ok loaded)
+               (admit-writable-open-a fs-orig fs-ro nm ed free m slot isum fmap rep plan loaded
+                                      gc-headroom require-writable unstable))))))))
 
   ;; Pure read-only Phase A: inspect, higher-log scan, listed-file read, segment verify, replay, dry-load, & admit!
   (def- reopen-edition ((fs-orig st/SimFs) (fs-ro st/SimFs) (nm str) (ed str) (free-bytes i64)
@@ -595,59 +622,27 @@
     (match (st/sim-list fs-orig nm ed)
       ((st/ListUnreadable) (res/Err (make-simfail fs-orig nil free-bytes (SimStoreErr (st/StorePersistFailed)))))
       ((st/ListOk files)
-       (match (read-bytes-or-empty fs-orig nm ed "manifest.0")
-         ((res/Err se) (res/Err (make-simfail fs-orig nil free-bytes (SimStoreErr se))))
-         ((res/Ok s0)
-          (match (read-bytes-or-empty fs-orig nm ed "manifest.1")
-            ((res/Err se) (res/Err (make-simfail fs-orig nil free-bytes (SimStoreErr se))))
-            ((res/Ok s1)
-             (with-recovery pick (fs-orig nil free-bytes) (rc/open-select s0 s1)
-               (let ((m (sg/slotpick-manifest pick))
-                     (sel-slot (sg/slotpick-slot pick)))
-                 (with-recovery isum (fs-orig nil free-bytes) (rc/inspect-dir m files 256)
-                   (match (check-higher-logs-loop fs-orig nm ed (rc/inspectsummary-suspect-higher-logs isum))
-                     ((res/Err e) (res/Err (make-simfail fs-orig nil free-bytes e)))
-                     ((res/Ok _)
-                      (let ((needed (cons "genesis.adms"
-                                          (collect-seg-names (sg/manifest-segs m)
-                                                             (collect-log-names (sg/manifest-logs m) nil)))))
-                        (match (read-needed-files fs-orig nm ed needed (map))
-                          ((res/Err se) (res/Err (make-simfail fs-orig nil free-bytes (SimStoreErr se))))
-                          ((res/Ok fmap)
-                           (with-recovery _ (fs-orig nil free-bytes) (rc/verify-segments m fmap)
-                             (with-recovery rep
-                                 (fs-orig nil free-bytes) (rc/replay-log-chain m fmap (SIM-MAX-REPLAY-FRAMES))
-                               (let ((max-seq (rc/inspectsummary-max-log-seq isum))
-                                     (max-cid (rc/inspectsummary-max-ckpt-id isum)))
-                                 (if want-ro
-                                   (if require-writable
-                                     (res/Err (make-simfail fs-ro nil free-bytes
-                                                            (SimStoreErr (st/StoreDurabilityUnavailable))))
-                                     (match (build-ro-engine m sel-slot max-cid max-seq gc-headroom fmap rep nil)
-                                       ((res/Err e) (res/Err (make-simfail fs-ro nil free-bytes e)))
-                                       ((res/Ok ero)
-                                        (res/Ok (make-simdb fs-ro nm ed ero free-bytes degraded-ro)))))
-                                   ;; Writable Phase A: validate plan & dry-load BEFORE any disk mutation!
-                                   (with-recovery plan
-                                       (fs-orig nil free-bytes) (rc/build-open-end-manifest sel-slot m rep max-seq
-                                         new-log-seq new-log-salt)
-                                     (if (not (has fmap "genesis.adms"))
-                                       (res/Err (make-simfail fs-orig nil free-bytes (SimRecErr (rc/RecMissingFile))))
-                                       (let* ((nm-m (rc/openendplan-manifest plan))
-                                              (nl-name (rc/openendplan-new-log-name plan))
-                                              (nl-hdr (rc/openendplan-new-log-header plan))
-                                              (fmap-p (put fmap nl-name nl-hdr))
-                                              (lsz (build-log-sizes (sg/manifest-logs nm-m) fmap-p (map)))
-                                              (gen-b (get fmap "genesis.adms")))
-                                         (with-engine e0 (fs-orig nil free-bytes)
-                                             (en/eng-open-for-recovery nm-m rep gen-b gc-headroom lsz
-                                               (rc/openendplan-target-slot plan) max-cid new-log-seq nil)
-                                           (match (load-recovery-eng fmap-p (sg/manifest-segs nm-m) rep e0 t 0)
-                                             ((res/Err e) (res/Err (make-simfail fs-orig nil free-bytes e)))
-                                             ((res/Ok e-loaded)
-                                              (admit-writable-open-a fs-orig fs-ro nm ed free-bytes m sel-slot isum
-                                                fmap rep plan e-loaded gc-headroom require-writable
-                                                is-unstable))))))))))))))))))))))))))
+       (with-open-read s0 fs-orig free-bytes (read-bytes-or-empty fs-orig nm ed "manifest.0")
+         (with-open-read s1 fs-orig free-bytes (read-bytes-or-empty fs-orig nm ed "manifest.1")
+           (with-recovery pick (fs-orig nil free-bytes) (rc/open-select s0 s1)
+             (let ((m (sg/slotpick-manifest pick)) (sel-slot (sg/slotpick-slot pick)))
+               (with-recovery isum (fs-orig nil free-bytes) (rc/inspect-dir m files 256)
+                 (match (check-higher-logs-loop fs-orig nm ed (rc/inspectsummary-suspect-higher-logs isum))
+                   ((res/Err e) (res/Err (make-simfail fs-orig nil free-bytes e)))
+                   ((res/Ok _)
+                    (let ((needed (cons "genesis.adms"
+                                        (collect-seg-names (sg/manifest-segs m)
+                                                           (collect-log-names (sg/manifest-logs m) nil)))))
+                      (with-open-read fmap fs-orig free-bytes (read-needed-files fs-orig nm ed needed (map))
+                        (with-recovery _ (fs-orig nil free-bytes) (rc/verify-segments m fmap)
+                          (with-recovery rep
+                              (fs-orig nil free-bytes) (rc/replay-log-chain m fmap (SIM-MAX-REPLAY-FRAMES))
+                            (if want-ro
+                              (if require-writable
+                                (res/Err (make-simfail fs-ro nil free-bytes (SimStoreErr (st/StoreDurabilityUnavailable))))
+                                (reopen-ro fs-ro nm ed free-bytes m sel-slot isum fmap rep gc-headroom nil degraded-ro))
+                              (plan-writable-reopen fs-orig fs-ro nm ed free-bytes m sel-slot isum fmap rep new-log-seq
+                                                    new-log-salt gc-headroom require-writable is-unstable))))))))))))))))
 
   ;; Reopen without a crash. Delegate garbage and destruction to the adapter; gate unstable editions per storage 5.2.
   ;; Reject degraded stable editions when writes are required. Run read-only admission before stabilization.
