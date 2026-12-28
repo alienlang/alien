@@ -1,0 +1,128 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/lib_objects/lib_shared_rt_throw_gc_test.aln -- GC after a C++ exception crossed nested exports
+;;; Every extern-c call links a node in its own stack frame into the thread's saved-frame chain (TC[70056]), which the GC
+;;; walks to find the roots of older Alien frames. An exception that leaves `--lib-shared-rt` exports discards those
+;;; frames, so the export personality must unlink their nodes. AArch64 used to keep them, and the next collection read
+;;; overwritten stack: SIGSEGV, an endless walk, or lists of the surviving frames left behind.
+;;; The probe throws from C through five nested exports, overwrites the dead stack and collects, first from the host's
+;;; outermost frame, then inside a callback with three live Alien frames above it whose lists must survive.
+;;; Lanes, each at -O0, -O1, -O2 and -Os: a C++ throw on x86-64 and on AArch64 (qemu-aarch64), and a freestanding AArch64
+;;; replay for hosts without a cross C++ library. The replay makes the same personality calls as the unwinder's cleanup
+;;; phase, one per export, then jumps to the catch.
+;;; Usage: [BUILD=build] ./tests/multi_target/lib_objects/lib_shared_rt_throw_gc_test.aln [--no-skip]
+;;; Optional tools (each missing tool prints [SKIP], a failure under --no-skip, ALIEN_NO_SKIP or CI=1): c++, g++ or
+;;; clang++, aarch64-linux-gnu-gcc, qemu-aarch64. Without aarch64-linux-gnu-g++ and its libstdc++ only the replay runs.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (a64-mini-libc-c a64-start-s combined-out env-nonempty find-qemu-a64-or-nil no-skip-mode-p
+                               vec3-chk vec3-new vec3-skip))
+
+;; Export `nest`: hold a 50-element list across the C callback, then allocate enough to collect more than once.
+(def- probe-src () -> str
+  (cat "(extern-c c-cb \"cb\" ((d i64)) -> i64)\n"
+       "(def- build ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (build (fx- n 1) (cons n acc))))\n"
+       "(def- total ((xs (list i64)) (n i64)) -> i64 (if (null xs) n (total (cdr xs) (fx+ n (car xs)))))\n"
+       "(def- churn ((n i64)) -> i64 (if (fx<= n 0) 0 (churn (fx- n (len (build 200 nil))))))\n"
+       "(def nest ((d i64)) -> i64 !ffi\n"
+       "  (let* ((live (build 50 nil)) (r (c-cb d)) (z (churn 400000))) (fx+ (total live r) z)))\n"
+       "(export-c \"nest\" nest ((d i64)) -> i64 :on-error -7)\n"))
+
+;; Host program: a C++ throw, or with `replay` the same unwind in C. Each `nest` level adds 1275 and each catch 1000.
+(def- host-src ((replay bool)) -> str
+  (cat "typedef long I;\n"
+       (if replay "#define C\nI rt_lib_export_eh_personality(I, I, I, I, I);\nstatic void *jb[5];\n" "#define C extern \"C\"\n")
+       "C I nest(I), tg_alien_lib_thread_detach(void), tg_alien_lib_shutdown(void);\n"
+       "static I up = -1;\n"
+       "static I caught(void) {\n  up = 4;\n"
+       (if replay "  if (!__builtin_setjmp(jb))\n    return nest(up);\n" "  try {\n    return nest(up);\n  } catch (I) {\n  }\n")
+       "  for (volatile I *p = (I *)__builtin_alloca(32768), *e = p + 4096; p != e;)\n    *p++ = 4096;\n"
+       "  return 1000 + nest(0);\n}\n"
+       "C I cb(I d) {\n  if (d || up < 0)\n    return d == 9 ? caught() : d ? nest(d - 1) : 0;\n"
+       (if replay
+         "  for (; up >= 0; up--)\n    rt_lib_export_eh_personality(1, 2, 0, 0, 0);\n  __builtin_longjmp(jb, 1);\n"
+         "  throw up = -1;\n")
+       "}\n"
+       "int main(void) {\n"
+       "  return caught() + nest(11) != 8375 || tg_alien_lib_thread_detach() || tg_alien_lib_shutdown();\n}\n"))
+
+;; Run argv for at most 60 s, without a core file for a guest crash.
+(def- run ((argv (list str))) -> (vec any) !exec
+  (sh/exec-timeout 60 nil (append (list "/bin/sh" "-c" "ulimit -c 0; exec \"$0\" \"$@\"") argv) ""))
+
+;; Run the commands in order: "" when all exit 0, else the first failure's status and output.
+(def- run-all ((cmds (list (list str)))) -> str !exec
+  (if (null cmds) ""
+    (let ((r (run (car cmds))))
+      (if (fx= (at r 0) 0) (run-all (cdr cmds)) (cat "rc=" (str (at r 0)) " " (s/trim (combined-out r)))))))
+
+;; Compile the probe module and its shaken runtime at each tier, link both with the argv `link`, and run the program.
+(def- lanes (tiers st alien dir name target link runner) (!io !exec)
+  (if (null tiers) st
+    (let* ((o (lambda (f) (sh/path-join dir f)))
+           (base (list alien "--target" target (car tiers) "--lib"))
+           (err (run-all
+                  (list (append base (list "--lib-shared-rt" "--lib-prefix" "tg_" "--file" (o "probe.aln") "--out-obj" (o "m.o")))
+                        (append base (list "--emit-lib-rt" "--rt-from" (o "m.o") "--out-obj" (o "rt.o")))
+                        (append link (list (o "m.o") (o "rt.o") "-o" (o "host")))
+                        (append runner (list (o "host"))))))
+           (ok (equal err "")))
+      (lanes (cdr tiers) (vec3-chk st ok (cat name " " (car tiers) (if ok "" (cat ": " err)))) alien dir name target link runner))))
+
+;; C++ throw lanes with the compiler `cxx`.
+(def- throw-lanes (st alien dir target cxx runner) (!io !exec)
+  (lanes '("-O0" "-O1" "-O2" "-Os") st alien dir (cat target " C++ throw through 5 exports, then GC") target
+    (append (list cxx "-O0" "-pthread") (if (null runner) nil '("-static")) (list (sh/path-join dir "throw.cc"))) runner))
+
+;; AArch64 lanes under the qemu argv `runner`. Few hosts have a cross C++ library, and the replay covers its absence, so
+;; that skip is shown but never fails a --no-skip run.
+(def- a64-lanes (st alien dir cxx runner) (!io !fs-ro !exec)
+  (replay-lanes
+    (if (null cxx)
+      (progn (print "[SKIP] aarch64-linux C++ throw: no aarch64-linux-gnu-g++ with libstdc++ (the replay covers it)") st)
+      (throw-lanes st alien dir "aarch64-linux" cxx runner))
+    alien dir (sh/which "aarch64-linux-gnu-gcc") runner))
+
+;; Path of the AArch64 cross C++ compiler when it has a static libstdc++, else nil.
+(def- a64-cxx () -> (? str) (!fs-ro !exec)
+  (let ((cxx (sh/which "aarch64-linux-gnu-g++")))
+    (if (and (stringp cxx) (s/contains (combined-out (run (list cxx "-print-file-name=libstdc++.a"))) "/")) cxx nil)))
+
+;; Linker options that bind each pthread import in `fs` to a stub returning 0: one thread never waits or is cancelled.
+(def- stub-opts ((fs (list str)) (acc (list str))) -> (list str)
+  (if (null fs) acc
+    (stub-opts (cdr fs) (cons (cat "-Wl,--defsym=pthread_" (car fs) "=pthread_attr_destroy") acc))))
+
+;; Freestanding AArch64 replay lanes with the cross C compiler `cc`.
+(def- replay-lanes (st alien dir cc runner) (!io !exec)
+  (let ((name "aarch64-linux replayed unwind through 5 exports, then GC"))
+    (if (null cc) (vec3-skip st name "aarch64-linux-gnu-gcc not found")
+      (lanes '("-O0" "-O1" "-O2" "-Os") st alien dir name "aarch64-linux"
+        (append (list cc "-O0" "-w" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-static"
+                  (sh/path-join dir "start.S") (sh/path-join dir "libc.c") (sh/path-join dir "replay.c"))
+          (stub-opts '("cond_destroy" "cond_init" "cond_signal" "cond_wait" "mutex_destroy" "mutex_init" "mutex_lock"
+                       "mutex_unlock" "setcancelstate") nil))
+        runner))))
+
+;; Run every lane in a private temporary directory; the exit status counts the failures, and the skips under --no-skip,
+;; ALIEN_NO_SKIP or CI=1.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (sh/path-join (env-nonempty "BUILD" "build") "alien")) (qemu (find-qemu-a64-or-nil)))
+    (if (not (sh/exec-p alien))
+      (progn (print (cat "[FAIL] " alien " not found (run make compiler tools)")) 1)
+      (sh/with-temp-dir "alien-throw-gc"
+        (lambda ((dir str))
+          (progn
+            (write-file (sh/path-join dir "probe.aln") (probe-src))
+            (write-file (sh/path-join dir "throw.cc") (host-src nil))
+            (write-file (sh/path-join dir "replay.c") (host-src t))
+            (write-file (sh/path-join dir "start.S") (a64-start-s))
+            (write-file (sh/path-join dir "libc.c") (a64-mini-libc-c))
+            (let* ((x64 (or (sh/which "c++") (sh/which "g++") (sh/which "clang++")))
+                   (st1 (if (null x64) (vec3-skip (vec3-new) "x86-64-linux lanes" "c++, g++ or clang++ not found")
+                          (throw-lanes (vec3-new) alien dir "x86-64-linux" x64 nil)))
+                   (st (if (null qemu) (vec3-skip st1 "aarch64-linux lanes" "qemu-aarch64 not found")
+                         (a64-lanes st1 alien dir (a64-cxx) (list qemu))))
+                   (strict (no-skip-mode-p)))
+              (print (cat "lib_shared_rt_throw_gc: PASS=" (str (at st 0)) " FAIL=" (str (at st 1)) " SKIP=" (str (at st 2))))
+              (fx+ (at st 1) (if strict (at st 2) 0)))))))))
