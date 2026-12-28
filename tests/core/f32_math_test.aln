@@ -454,6 +454,94 @@
        (check-golden-fn "gold-hypotf" 18 -1.0e30 2.0e30 -1.0e30 2.0e30 164692623)
        (check-golden-fn "gold-powf" 19 0.05 100.0 -12.0 24.0 49482181)))
 
+;; Verify MPFR 4.2.1 golden checksums in the ranges the interval rounding step decides: subnormal and near-overflow
+;; results, huge-angle reduction, extreme atan2f scales, subnormal hypotf and negative powf bases.
+(def- test-mpfr-wide-ranges () -> bool
+  (and (check-golden-fn "gold-expf-sub" 0 -104.0 16.7 0.0 1.0 69209798)
+       (check-golden-fn "gold-expf-top" 0 87.25 1.5 0.0 1.0 183435658)
+       (check-golden-fn "gold-exp2f-sub" 1 -150.0 24.5 0.0 1.0 98425951)
+       (check-golden-fn "gold-exp2f-top" 1 125.5 2.75 0.0 1.0 140894589)
+       (check-golden-fn "gold-expm1f-top" 2 87.0 2.0 0.0 1.0 533029472)
+       (check-golden-fn "gold-expm1f-tiny" 2 -1.1754943508222875e-38 2.350988701644575e-38 0.0 1.0 123387355)
+       (check-golden-fn "gold-log1pf-tiny" 5 -1.1754943508222875e-38 2.350988701644575e-38 0.0 1.0 382956505)
+       (check-golden-fn "gold-sinf-huge" 6 -1000000000.0 2000000000.0 0.0 1.0 393520193)
+       (check-golden-fn "gold-cosf-huge" 7 -1000000000.0 2000000000.0 0.0 1.0 306658487)
+       (check-golden-fn "gold-tanf-huge" 8 -1000000000.0 2000000000.0 0.0 1.0 334660328)
+       (check-golden-fn "gold-sinf-1e38" 6 1e+30 1e+38 0.0 1.0 442313135)
+       (check-golden-fn "gold-sinf-tiny" 6 -1.1754943508222875e-38 2.350988701644575e-38 0.0 1.0 364973344)
+       (check-golden-fn "gold-tanf-tiny" 8 -1.1754943508222875e-38 2.350988701644575e-38 0.0 1.0 265156688)
+       (check-golden-fn "gold-atanf-tiny" 9 -1.1754943508222875e-38 2.350988701644575e-38 0.0 1.0 354428248)
+       (check-golden-fn "gold-asinf-tiny" 10 -1.1754943508222875e-38 2.350988701644575e-38 0.0 1.0 26373643)
+       (check-golden-fn "gold-sinhf-top" 12 87.0 2.75 0.0 1.0 427788792)
+       (check-golden-fn "gold-sinhf-tiny" 12 -1.1754943508222875e-38 2.350988701644575e-38 0.0 1.0 129140892)
+       (check-golden-fn "gold-coshf-top" 13 87.0 2.75 0.0 1.0 180585533)
+       (check-golden-fn "gold-tanhf-tiny" 14 -1.1754943508222875e-38 2.350988701644575e-38 0.0 1.0 34281379)
+       (check-golden-fn "gold-erff-tiny" 16 -1.1754943508222875e-38 2.350988701644575e-38 0.0 1.0 357558986)
+       (check-golden-fn "gold-atan2f-1e30" 17 -1e+30 2e+30 -1e+30 2e+30 337056021)
+       (check-golden-fn "gold-atan2f-1e-26" 17 -1e-26 2e-26 -1e-26 2e-26 91699081)
+       (check-golden-fn "gold-atan2f-flat" 17 -1e-38 2e-38 1.0 30.0 422515861)
+       (check-golden-fn "gold-atan2f-1e36" 17 -1e+36 2e+36 -1e+36 2e+36 259423771)
+       (check-golden-fn "gold-atan2f-1e-35" 17 -1e-35 2e-35 -1e-35 2e-35 12776328)
+       (check-golden-fn "gold-atan2f-sub" 17 -1e-39 2e-39 -1e-39 2e-39 89287936)
+       (check-golden-fn "gold-hypotf-sub" 18 -1e-39 2e-39 -1e-39 2e-39 490483456)
+       (check-golden-fn "gold-powf-neg^1" 19 -9.0 8.0 1.0 0.0 300081582)
+       (check-golden-fn "gold-powf-neg^2" 19 -9.0 8.0 2.0 0.0 331868098)
+       (check-golden-fn "gold-powf-neg^3" 19 -9.0 8.0 3.0 0.0 535212097)
+       (check-golden-fn "gold-powf-neg^-7" 19 -9.0 8.0 -7.0 0.0 22181505)
+       (check-golden-fn "gold-powf-neg^41" 19 -9.0 8.0 41.0 0.0 131994782)
+       (check-golden-fn "gold-powf-sub" 19 0.0003 0.0003 11.5 1.0 417080131)
+       (check-golden-fn "gold-powf-min" 19 0.00055 1e-05 13.3 0.7 123341639)
+       (check-golden-fn "gold-powf-top" 19 9.5 1.25 37.0 1.5 160845013)))
+
+;; Verify MPFR 4.2.1 results at exact binary32 midpoints of tiny odd functions and at both atan2f fast-path scale edges.
+(def- test-mpfr-midpoints-and-edges () -> bool
+  (and (check-bits "mid-sinhf(2^-53)" (m/sinhf (bits->f64 4371626052800217088)) 4371626053068652544)
+       (check-bits "mid-sinhf(2^-54)" (m/sinhf (bits->f64 4366793338955759616)) 4366793339224195072)
+       (check-bits "mid-sinhf(2^-40)" (m/sinhf (bits->f64 4428188855996252160)) 4428188856264687616)
+       (check-bits "mid-tanhf(2^-54)" (m/tanhf (bits->f64 4367328750652620800)) 4367328750384185344)
+       (check-bits "mid-tanhf(2^-40)" (m/tanhf (bits->f64 4428653133907886080)) 4428653133639450624)
+       (check-bits "mid-tanf(2^-54)" (m/tanf (bits->f64 4367569272579293184)) 4367569272847728640)
+       (check-bits "mid-tanf(2^-40)" (m/tanf (bits->f64 4430147929629523968)) 4430147929897959424)
+       (check-bits "mid-asinf(2^-54)" (m/asinf (bits->f64 4368232457405726720)) 4368232457674162176)
+       (check-bits "mid-asinf(2^-40)" (m/asinf (bits->f64 4430828262112886784)) 4430828262381322240)
+       (check-bits "atan2f(1.5*2^-97,1.25*2^-97)" (m/atan2f (bits->f64 4172585054758764544) (bits->f64 4171459154851921920)) 4606066048888733696)
+       (check-bits "atan2f(-1.25*2^-97,-1.5*2^-97)" (m/atan2f (bits->f64 13394831191706697728) (bits->f64 13395957091613540352)) 13836064281830883328)
+       (check-bits "atan2f(1.5*2^-96,1.25*2^-96)" (m/atan2f (bits->f64 4177088654386135040) (bits->f64 4175962754479292416)) 4606066048888733696)
+       (check-bits "atan2f(-1.25*2^-96,-1.5*2^-96)" (m/atan2f (bits->f64 13399334791334068224) (bits->f64 13400460691240910848)) 13836064281830883328)
+       (check-bits "atan2f(1.5*2^111,1.25*2^111)" (m/atan2f (bits->f64 5109333777251827712) (bits->f64 5108207877344985088)) 4606066048888733696)
+       (check-bits "atan2f(-1.25*2^111,-1.5*2^111)" (m/atan2f (bits->f64 14331579914199760896) (bits->f64 14332705814106603520)) 13836064281830883328)
+       (check-bits "atan2f(1.5*2^112,1.25*2^112)" (m/atan2f (bits->f64 5113837376879198208) (bits->f64 5112711476972355584)) 4606066048888733696)
+       (check-bits "atan2f(-1.25*2^112,-1.5*2^112)" (m/atan2f (bits->f64 14336083513827131392) (bits->f64 14337209413733974016)) 13836064281830883328)
+       ;; The upper limit itself: past 2^112 the degree-9 products of a large ratio overflow f64.
+       (check-bits "atan2f(2^112,1.9*2^113)" (m/atan2f (bits->f64 5111585577065512960) (bits->f64 5120142416250142720)) 4598307151813804032)))
+
+;; Verify MPFR 4.2.1 results so close to a binary32 midpoint that each second-step error bound must reject its f64 try;
+;; a zero bound rounds every one the wrong way. Large sinf, cosf and tanf inputs use the bound after Payne-Hanek.
+(def- test-interval-error-bounds () -> bool
+  (and (check-bits "bound-expf(0x3fe67199)" (m/expf (bits->f64 4610786837496070144)) 4618499643666333696)
+       (check-bits "bound-exp2f(0x3c02a9ad)" (m/exp2f (bits->f64 4575750910214406144)) 4607207382760554496)
+       (check-bits "bound-expm1f(0x3f1a00d5)" (m/expm1f (bits->f64 4603593727200460800)) 4605606079903039488)
+       (check-bits "bound-log1pf(0x3710001b)" (m/log1pf (bits->f64 4531184189583654912)) 4531184168108818432)
+       (check-bits "bound-sinf(0x3f48dcea)" (m/sinf (bits->f64 4605242456160600064)) 4604539319011508224)
+       (check-bits "bound-sinf(0x42d44528)" (m/sinf (bits->f64 4637169008582328320)) 13827204470821355520)
+       (check-bits "bound-cosf(0x3f8626a5)" (m/cosf (bits->f64 4607398836296482816)) 4602665448939454464)
+       (check-bits "bound-tanf(0x48632aa3)" (m/tanf (bits->f64 4687232725248114688)) 13828848328751710208)
+       (check-bits "bound-tanf(f64)" (m/tanf (bits->f64 4603833948955396388)) 4604718323584729088)
+       (check-bits "bound-atanf(0x3e801723)" (m/atanf (bits->f64 4598178399431688192)) 4598000292506632192)
+       (check-bits "bound-asinf(0x3f5a47e1)" (m/asinf (bits->f64 4605855291622293504)) 4607277238793011200)
+       (check-bits "bound-sinhf(0x3f7df258)" (m/sinhf (bits->f64 4607110173155131392)) 4607915884323799040)
+       (check-bits "bound-coshf(0x4288942b)" (m/coshf (bits->f64 4634505855591514112)) 5045989368871780352)
+       (check-bits "bound-tanhf(0x3dee483b)" (m/tanhf (bits->f64 4593048228500340736)) 4593010601902473216)
+       (check-bits "bound-erff(0x3f043a75)" (m/erff (bits->f64 4602827590934200320)) 4602993117900046336)
+       (check-bits "bound-atan2f(0.50203019,1)" (m/atan2f (bits->f64 4602697105532780544) (bits->f64 4607182418800017408)) 4602053187392765952)
+       (check-bits "bound-powf(0.55450737,5.2952085)" (m/powf (bits->f64 4603169777957994496) (bits->f64 4617647893132607488)) 4586508949129265152)
+       (check-bits "bound-hypotf(1.3608444,0.00040277201)" (m/hypotf (bits->f64 4608807517386964992) (bits->f64 4556065455894167552)) 4608807517923835904)))
+
+;; Verify log1pf keeps the sign of the smallest negative f64: MPFR rounds it to -0.0, not +0.0.
+(def- test-log1pf-signed-underflow () -> bool
+  (and (check-bits "log1pf(-2^-1074)" (m/log1pf (bits->f64 9223372036854775809)) 9223372036854775808)
+       (check-bits "log1pf(2^-1074)" (m/log1pf (bits->f64 1)) 0)))
+
 ;; Compare batch f32-vec output bit-for-bit against scalar kernel across all n lanes and fold XOR checksum.
 (def- verify-batch-eq ((fn-id i64) (src f32-vec) (got f32-vec) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
@@ -704,7 +792,9 @@
   (if (and (test-ziv-primitives) (test-specials) (test-binary-specials)
            (test-audit-counterexamples) (test-nan-variants) (test-invtrig-splits)
            (test-branchless-boundaries) (test-boundaries) (test-tmd-points)
-           (test-wide-f64-and-ph) (test-mpfr-golden-checksums) (test-batch-edge-cases)
+           (test-wide-f64-and-ph) (test-mpfr-golden-checksums) (test-mpfr-wide-ranges)
+           (test-mpfr-midpoints-and-edges) (test-interval-error-bounds)
+           (test-log1pf-signed-underflow) (test-batch-edge-cases)
            (fx= (test-batch-parity) 118283699))
     "F32_MATH_OK 118283699 ALL_TESTS_PASSED"
     "FAIL f32_math"))

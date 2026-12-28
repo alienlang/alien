@@ -329,6 +329,88 @@
   (assert-equal "norm join 5" "a/b/c/d/e" (path/normalize-lexical "./a/b/c/d/e"))
   (assert-equal "norm join 7" "/1/2/3/4/5/6/7" (path/normalize-lexical "/1/2/x/../3/4/5/6/7")))
 
+;; Naive byte-at-a-time split of p[i..n), where st is the start of the current segment.
+(def- ref-split ((p str) (st i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (if (fx> i st) (cons (sub p st i) acc) acc)))
+    ((fx= (byte p i) 47) (ref-split p (fx+ i 1) (fx+ i 1) n (if (fx> i st) (cons (sub p st i) acc) acc)))
+    (t (ref-split p st (fx+ i 1) n acc))))
+
+;; Naive segment stack for "." and "..", innermost segment first.
+(def- ref-stack ((segs (list str)) (is-abs bool) (st (list str))) -> (list str)
+  (cond
+    ((null segs) st)
+    ((equal (car segs) ".") (ref-stack (cdr segs) is-abs st))
+    ((not (equal (car segs) "..")) (ref-stack (cdr segs) is-abs (cons (car segs) st)))
+    ((and (null st) is-abs) (ref-stack (cdr segs) is-abs st))
+    ((or (null st) (equal (car st) "..")) (ref-stack (cdr segs) is-abs (cons ".." st)))
+    (t (ref-stack (cdr segs) is-abs (cdr st)))))
+
+;; Reference normalization: split, reduce, then join, with no fast path to share with lib/path.aln.
+(def- ref-normalize ((p str)) -> str
+  (let* ((is-abs (and (fx> (len p) 0) (fx= (byte p 0) 47)))
+         (body (string-join (reverse (ref-stack (ref-split p 0 0 (len p) nil) is-abs nil)) "/")))
+    (cond (is-abs (cat "/" body)) ((equal body "") ".") (t body))))
+
+;; Decodes k as n base-3 digits over the bytes that decide normalization: '/', '.' and an ordinary letter.
+(def- path-case ((k i64) (n i64) (acc str)) -> str
+  (if (fx= n 0)
+    acc
+    (path-case (fx/ k 3) (fx- n 1) (cat acc (sub "/.a" (fxmod k 3) (fx+ 1 (fxmod k 3)))))))
+
+;; Checks one path directly and as a workspace-relative resolve against the reference.
+(def- check-path-case ((p str)) -> bool
+  (progn
+    (assert-equal (cat "ref normalize " p) (ref-normalize p) (path/normalize-lexical p))
+    (assert-equal (cat "ref split " p) (ref-split p 0 0 (len p) nil) (path/split-segments p))
+    (if (and (fx> (len p) 0) (not (fx= (byte p 0) 47)))
+      (let ((want (ref-normalize (cat "/w/" p))))
+        (assert-equal (cat "ref resolve " p)
+                      (if (or (equal want "/w") (and (fx>= (len want) 3) (equal (sub want 0 3) "/w/")))
+                        (cons t want)
+                        (cons nil (cat "path escapes workspace: " p)))
+                      (path/resolve-lexical "/w" p)))
+      t)))
+
+;; Runs every string of n path bytes in five surroundings, so each pattern crosses 8-byte word and tail boundaries.
+(def- check-path-cases ((k i64) (hi i64) (n i64)) -> bool
+  (if (fx>= k hi)
+    t
+    (let ((p (path-case k n "")))
+      (check-path-case p)
+      (check-path-case (cat "abcdef" p))
+      (check-path-case (cat "/abcdefgh/i" p))
+      (check-path-case (cat p "bcdefgh/ij"))
+      (check-path-case (cat "abcdefgh" p "jklmnopqr"))
+      (check-path-cases (fx+ k 1) hi n))))
+
+;; Checks starts-with-p on every length pair up to 26 bytes, with each prefix byte changed in turn.
+(def- check-prefix-cases ((np i64) (at i64)) -> bool
+  (let ((s "abcdefghijklmnopqrstuvwxyz"))
+    (cond
+      ((fx> np 26) t)
+      ((fx>= at np) (progn (assert-true "prefix equal" (path/starts-with-p s (sub s 0 np))) (check-prefix-cases (fx+ np 1) 0)))
+      (t (progn
+           (assert-false "prefix differs" (path/starts-with-p s (cat (sub s 0 at) "#" (sub s (fx+ at 1) np))))
+           (check-prefix-cases np (fx+ at 1)))))))
+
+;; Exhaustive comparison with the naive reference, plus bytes that differ from '/' or '.' only in the high bit.
+(def- test-path-against-reference () -> bool
+  (progn
+    (check-path-cases 0 1 0)
+    (check-path-cases 0 3 1)
+    (check-path-cases 0 9 2)
+    (check-path-cases 0 27 3)
+    (check-path-cases 0 2187 7)
+    (check-path-cases 0 6561 8)
+    (check-prefix-cases 0 0)
+    (check-path-case (cat "abc/" (bytes-byte 175) (bytes-byte 174) "/defgh/ijk"))
+    (check-path-case (cat "abc" (bytes-byte 175) "/" (bytes-byte 174) "defgh/ijk"))
+    (check-path-case "home/user/.config/tool/file.txt")
+    (check-path-case "/work/user/project/src/lib/..")
+    (check-path-case "/work/user/project/src/lib/")
+    (check-path-case "/work/user/project/src//lib/x")))
+
 ;; Tests relative path segment depth tracking and traversal boundary enforcement.
 (def test-path-segs-safe ()
   (assert-true "segs safe normal" (path/segs-safe-p (list "a" "b" "c") 0))
@@ -695,6 +777,7 @@
     (test-path-strip-slash)
     (test-path-split-segments)
     (test-path-normalize-lexical)
+    (test-path-against-reference)
     (test-path-segs-safe)
     (test-path-resolve-lexical-adversarial)
     (test-jsonl-parse-and-encode)
