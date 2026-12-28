@@ -121,25 +121,7 @@
 ;; Compile the Alien smoke tests and use the shared tracked ABI bridge in every native build.
 (def- ios-smoke-prepare ((dir str)) -> (pair i64 (list str)) (!io !exec)
   (let* ((obj (cat dir "/test_ios_smoke.o"))
-         (rc (build-aln-obj "iOS smoke" "tests/touch/c11/test_ios_smoke.aln"
-          "tests/touch/c11/ios_smoke_mods/support.aln"
-          "tests/touch/c11/ios_smoke_mods/apps.aln"
-          "tests/touch/c11/ios_smoke_mods/crafted.aln"
-          "tests/touch/c11/ios_smoke_mods/indexed.aln"
-          "tests/touch/c11/ios_smoke_mods/replay.aln"
-          "tests/touch/c11/ios_smoke_mods/slabs.aln"
-          "tests/touch/unit/wave2a_mods/support.aln"
-          "tests/touch/unit/wave2a_mods/r15.aln"
-          "tests/touch/unit/wave2a_mods/plf.aln"
-          "tests/touch/unit/wave2a_mods/fe_bc.aln"
-          "tests/touch/unit/wave2a_mods/reader_depth.aln"
-          "tests/touch/unit/wave2a_mods/str_prefix.aln"
-          "tests/touch/unit/desktop_host_mods/support.aln"
-          "tests/touch/unit/desktop_host_mods/hardening.aln"
-          "tests/touch/unit/desktop_host_mods/live.aln"
-          "tests/touch/unit/desktop_host_mods/caps_goldens.aln"
-          "tests/touch/unit/desktop_host_mods/dynamic.aln"
-          "tests/touch/unit/desktop_host_mods/pins.aln" "ffi,io,fs,fs-ro" obj)))
+         (rc (build-aln-obj "iOS smoke" "tests/touch/c11/test_ios_smoke.aln" "ffi,io,fs,fs-ro" obj)))
     (cons rc (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_PTHREAD" obj "tests/touch/touch_test_abi.c"))))
 
 ;; Core iOS suite body (dev + release mocks + ASan + cross) using resolved clang.
@@ -751,6 +733,24 @@
       "tests/touch/leaf_s/ios_uikit_parity_refs.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln" "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_d.aln"
       "tests/touch/c11/test_ios_smoke.aln"
+    "tests/touch/c11/ios_smoke_mods/support.aln"
+    "tests/touch/c11/ios_smoke_mods/apps.aln"
+    "tests/touch/c11/ios_smoke_mods/crafted.aln"
+    "tests/touch/c11/ios_smoke_mods/indexed.aln"
+    "tests/touch/c11/ios_smoke_mods/replay.aln"
+    "tests/touch/c11/ios_smoke_mods/slabs.aln"
+    "tests/touch/unit/wave2a_mods/support.aln"
+    "tests/touch/unit/wave2a_mods/r15.aln"
+    "tests/touch/unit/wave2a_mods/plf.aln"
+    "tests/touch/unit/wave2a_mods/fe_bc.aln"
+    "tests/touch/unit/wave2a_mods/reader_depth.aln"
+    "tests/touch/unit/wave2a_mods/str_prefix.aln"
+    "tests/touch/unit/desktop_host_mods/support.aln"
+    "tests/touch/unit/desktop_host_mods/hardening.aln"
+    "tests/touch/unit/desktop_host_mods/live.aln"
+    "tests/touch/unit/desktop_host_mods/caps_goldens.aln"
+    "tests/touch/unit/desktop_host_mods/dynamic.aln"
+    "tests/touch/unit/desktop_host_mods/pins.aln"
       "tests/touch/leaf_s/test_jni_leaf_s.aln"
       "tests/touch/leaf_s/test_android_sdk_leaf_s.aln"
       "tests/touch/leaf_s/android_sdk_leaf_s_fixtures.aln"
