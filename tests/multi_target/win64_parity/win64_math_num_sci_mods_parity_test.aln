@@ -1,0 +1,58 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_math_num_sci_mods_parity_test.aln -- pure-Alien numerical, scientific and
+;;; statistics modules answer known questions on Linux and Windows x64
+;;; The older numerical suites print broad generated transcripts, and a fault both targets share would print
+;;; the same wrong bytes twice in most of those lines. This suite takes the other half of the job. Every named
+;;; claim carries an independently known answer: correctly-rounded binary32 values against Python math rounded
+;;; to binary32, Ziv filter boundaries at N and N+1, shared numerics including non-square shapes and scale
+;;; edges, table kernels against Python sin/cos, erf/erfc/lgamma and distributions against Python references,
+;;; sample moments, quantiles and regression recovery, grid interpolation against closed forms, adaptive
+;;; quadrature against closed forms, Brent roots against known constants, and decimal arithmetic and
+;;; transcendentals against Python decimal at the same precision. Every float carries its decimal text and its
+;;; IEEE bits, so a comparison that passes has agreed on NaN payloads, subnormals and signed zeros as well as
+;;; on ordinary values. Limit edges pair an N that passes with an N+1 that fails, and negative inputs pin the
+;;; exact error text. Each output on Linux at -O1 is compared byte for byte with Linux at -O2 and with a stock
+;;; Windows program at -O1 and -O2. Wine stands in for Windows.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_math_num_sci_mods_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
+;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
+;;; objects are always compiled and checked.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "decimal" "interp" "dist" "core"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_math_num_sci_mods_parity")
+
+;; Negative control: the comparison must refuse damaged copies of the output of each build.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") (h/tampered-ok out)) env (cdr bs)))))
+
+;; The same control through same? itself, which is the comparison the suite actually trusts.
+(def- check-same-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      (check-same-damage
+        (tally3-check st (cat (h/label b) " same? refuses a changed and a cut output") (h/tampering-refused? out))
+        env (cdr bs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map)))
+         (st2 (check-same-damage (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2)) env l1)))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_math_num_sci_mods_parity" (cdr (sys-argv)) 520 suite))
