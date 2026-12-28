@@ -1,0 +1,113 @@
+;;; tests/db_mobile/host/c_core_reopen_proc.aln -- Memory and live threads of this process from /proc, with the checks
+;;; that a thread which cannot be read fails the count.
+
+(module c_core_reopen_proc
+  (import adm_test_ffi :as tf)
+  (import c_core_shared.int_api :as api)
+  (export status-of live-threads thread-base cycles-threads-ok-p check-stat-live threads-settle)
+
+  (extern-c c-ro-usleep "usleep" ((us u32)) -> i32)
+
+  ;; The number after key in /proc/self/status (kB for sizes), or -1.
+  (def status-of ((key str)) -> i64 (!fs-ro !ffi)
+    (let* ((fd (tf/fd-open "/proc/self/status" 0)) (b (tf/xalloc 8192)) (txt (status-text fd b 0)))
+      (tf/fd-close fd) (tf/xfree b)
+      (let ((i (string-find txt key 0))) (if (fx< i 0) -1 (digits txt (fx+ i (len key)) -1)))))
+
+  ;; Reads the rest of fd into the 8192 bytes at b.
+  (def- status-text ((fd i64) (b int) (n i64)) -> str !ffi
+    (let ((r (api/c-read fd (ffi-ptr-add b n) (fx- 8191 n))))
+      (if (> r 0) (status-text fd b (fx+ n (if (fixnump r) r 0))) (ffi-read-str b n))))
+
+  ;; The first decimal number of txt from i on; acc is -1 until its first digit.
+  (def- digits ((txt str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len txt))
+      acc
+      (let ((d (fx- (byte txt i) 48)))
+        (cond ((and (fx>= d 0) (fx<= d 9)) (digits txt (fx+ i 1) (fx+ (fx* 10 (if (fx< acc 0) 0 acc)) d)))
+              ((fx< acc 0) (digits txt (fx+ i 1) acc))
+              (t acc)))))
+
+  ;; What a line of /proc/self/task/<id>/stat says of its thread: 1 it lives, 0 it is on its way out, -1 no such line. Its flags are
+  ;; field 9, the seventh after the name, which may hold spaces and parentheses itself. PF_EXITING is 4. The space after the flags
+  ;; must be there: without it, a short read may have cut them.
+  (def- stat-live ((txt str)) -> i64
+    (let* ((p (last-paren txt (fx- (len txt) 1))) (i (if (fx< p 0) (len txt) (after-spaces txt p 7))) (e (digits-end txt i)))
+      (cond ((or (fx= e i) (fx>= e (len txt)) (not (fx= (byte txt e) 32))) -1)
+            ((fx= (fxand (digits txt i -1) 4) 0) 1)
+            (t 0))))
+
+  ;; The position after the decimal digits of txt that start at i.
+  (def- digits-end ((txt str) (i i64)) -> i64
+    (if (and (fx< i (len txt)) (fx>= (byte txt i) 48) (fx<= (byte txt i) 57)) (digits-end txt (fx+ i 1)) i))
+
+  ;; The position of the last ")" of txt at or before i, or -1.
+  (def- last-paren ((txt str) (i i64)) -> i64 (if (or (fx< i 0) (fx= (byte txt i) 41)) i (last-paren txt (fx- i 1))))
+
+  ;; The position after the next n spaces of txt from i on, or its length.
+  (def- after-spaces ((txt str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i (len txt)) (len txt)) ((fx= n 0) i) (t (after-spaces txt (fx+ i 1) (if (fx= (byte txt i) 32) (fx- n 1) n)))))
+
+  ;; stat-live of thread id of this process. A thread that ended since its directory was listed fails the open with ENOENT or the
+  ;; read with ESRCH (3), and counts as on its way out. Any other failure is -1.
+  (def- task-live ((root str) (id str)) -> i64 !ffi
+    (let ((fd (tf/fd-open (cat root "/" id "/stat") 0)))
+      (if (fx< fd 0)
+        (if (fx= (tf/errno) (tf/enoent)) 0 -1)
+        (let* ((b (tf/xalloc 4096)) (n (api/c-read fd b 4095)) (gone (and (< n 0) (fx= (tf/errno) 3)))
+               (r (cond (gone 0) ((> n 0) (stat-live (ffi-read-str b (tf/i64-of n)))) (t -1))))
+          (tf/fd-close fd) (tf/xfree b)
+          r))))
+
+  ;; k plus the number of threads in ids under root that live, or -2 if one of them cannot be read.
+  (def- count-live ((root str) (ids (list str)) (k i64)) -> i64 !ffi
+    (cond ((null ids) k)
+          ((equal (sub (car ids) 0 1) ".") (count-live root (cdr ids) k))
+          (t (let ((r (task-live root (car ids)))) (if (fx< r 0) -2 (count-live root (cdr ids) (fx+ k r)))))))
+
+  ;; The number of threads under root that are not on their way out, -1 where the system does not list them, or -2 if it
+  ;; lists one whose state cannot be read. Linux marks a thread as exiting before it wakes pthread_join, so a joined thread is
+  ;; never in this number and nothing has to wait for it.
+  (def- live-threads-of ((root str) (rd (pair bool (list str)))) -> i64 !ffi
+    (if (car rd) (count-live root (cdr rd) 0) -1))
+
+  ;; The number of threads of this process that are not on their way out, -1 where the system does not list them, or -2 if it
+  ;; lists one whose state cannot be read.
+  (def live-threads () -> i64 !ffi (live-threads-of "/proc/self/task" (tf/read-dir-checked "/proc/self/task")))
+
+  ;; The number of threads to compare with later: only a system that does not list them (-1) may use the total all instead. A
+  ;; failed read (-2) stays, and fails the comparison.
+  (def thread-base ((live i64) (all i64)) -> i64 (if (fx= live -1) all live))
+
+  ;; True iff the cycle thread gate accepts before/after live counts live and now with fallback total all.
+  (def cycles-threads-ok-p ((live i64) (all i64) (now i64)) -> bool
+    (let ((thr (thread-base live all))) (and (fx> thr 0) (fx= now thr))))
+
+  ;; True iff stat-live refuses the first n bytes of txt and every shorter start of it.
+  (def- cuts-refused ((txt str) (n i64)) -> bool (or (fx< n 0) (and (fx= (stat-live (sub txt 0 n)) -1) (cuts-refused txt (fx- n 1)))))
+
+  ;; Checks stat-live on lines with a hostile thread name, both flag values, and lines that are cut short, also inside the flags.
+  ;; Then checks that both open failure (overlong path) and read failure (EISDIR on a suite-owned temp dir 7/stat) propagate -2
+  ;; through live-threads-of and fail the cycle gate (before-only, after-only, and both) rather than falling back to all.
+  (def check-stat-live ((chk int) (dir str)) -> bool (!io !ffi)
+    (let* ((name "7 (a) R 1 (4) b)") (line (cat name " S 1 7 7 0 -1 4194372 0 0 0")) (n (fx- (len line) 6))
+           (root (cat dir "/stat-live")) (task (cat root "/7")))
+      (tf/chk-ok chk (and (fx= (stat-live (cat name " S 1 7 7 0 -1 4194368 4 4 4")) 1) (fx= (stat-live line) 0))
+                 "the flags of a thread are found after any name")
+      (tf/chk-ok chk (and (fx= (stat-live (sub line 0 (fx+ n 1))) 0) (cuts-refused line n)) "a line cut before or inside the flags is refused")
+      (and (tf/chk-ok chk (and (tf/mkdir-700 root) (tf/mkdir-700 task) (tf/mkdir-700 (cat task "/stat")))
+                      "create the thread stat fixture in the suite directory")
+           (let* ((bad-open (live-threads-of root (cons t (list "." (tf/repeat-byte 120 4096)))))
+                  (bad-read (live-threads-of root (tf/read-dir-checked root)))
+                  (clean (tf/rm-rf-ok root)))
+             (tf/chk-ok chk (and clean (fx= bad-open -2) (fx= bad-read -2) (fx= (live-threads-of root (cons nil nil)) -1)
+                                 (fx= (thread-base -2 5) -2) (fx= (thread-base -1 5) 5) (fx= (thread-base 3 5) 3)
+                                 (not (cycles-threads-ok-p bad-read 5 5)) (not (cycles-threads-ok-p bad-read 5 bad-read))
+                                 (not (cycles-threads-ok-p 5 5 bad-read)) (cycles-threads-ok-p -1 5 5) (cycles-threads-ok-p 3 5 3))
+                        "a listed thread whose stat fails open or read fails the cycle gate")))))
+
+  ;; The number of threads once it is want, or after n more tries 1 ms apart. The kernel wakes pthread_join before it takes the
+  ;; ended thread out of this number, so a read right after a join may still count it. A leaked thread stays in the number.
+  (def threads-settle ((want i64) (n i64)) -> i64 (!fs-ro !ffi)
+    (let ((k (status-of "Threads:")))
+      (if (or (fx= k want) (fx<= n 0)) k (progn (c-ro-usleep 1000) (threads-settle want (fx- n 1)))))))

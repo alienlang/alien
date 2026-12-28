@@ -1,0 +1,116 @@
+;;; tests/db_mobile/host/c_power_suite_rescue.aln -- Rescue opens of the databases that an older build damaged.
+
+(module c_power_suite_rescue
+  (import adm_test_ffi :as tf)
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import posix_fault_engine :as eng)
+  (import c_power_suite_journal :only (Ev ev-path recorded))
+  (import c_power_suite_disk :only (file-seen Disk disk-files dir-of base-of after leftovers restore after-all
+                                    created-disk))
+  (import c_power_suite_sessions :only (Setup setup-e setup-dir setup-seal setup-mode ROWS title prepare-open
+                                        close-if-open try-open run-frame session first-session created))
+  (import c_power_suite_rules :only (Told told-wrote told cut-here nothing))
+  (import c_power_suite_crashes :only (as-before))
+  (export try-opts try-rescue stat rescues)
+
+  (extern-c raw-open-opts "adm_db_open_sealed_with_opts2" ((sh c-ptr) (name c-str) (opts c-ptr) (seal c-ptr) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
+  (extern-c raw-close "adm_db_close" ((db c-ptr)) -> i32)
+
+  ;; Open with options: `rw`, an open-verify option, a segment format and a seal configuration or 0.
+  (def try-opts ((u Setup) (rw i64) (verify i64) (fmt i64) (seal int) (out int)) -> i64 !ffi
+    (let ((o (tf/xalloc 40)))
+      (prepare-open u out)
+      (ffi-write-i32 o 0 40) (ffi-write-i32 o 4 2) (ffi-write-i32 o 8 rw) (ffi-write-i32 o 32 verify) (ffi-write-i32 o 36 fmt)
+      (let ((rc (raw-open-opts (eng/engine-shell (setup-e u)) "power" o seal out (ffi-ptr-add out 8) (ffi-ptr-add out 12)))) (tf/xfree o) rc)))
+  ;; Open for a rescue, with `rw` 1 as an open that must write.
+  (def try-rescue ((u Setup) (rw i64) (out int)) -> i64 !ffi (try-opts u rw 3 0 (setup-seal u) out))
+  ;; Last log number that the open database shows (6) or that its manifest calls durable (7), from its statistics.
+  (def stat ((e eng/Engine) (db int) (i i64)) -> i64 !ffi
+    (if (not (fx= (run-frame e db (tf/finish-admq (pr/OP-STATS) (tf/bytes-of (list 0))) nil) 0)) -1
+      (match (pr/admr-decode (ffi-read-str (eng/engine-buf e) (tf/i64-of (tf/read-size-bounded (eng/engine-n e) 4194304))) 67108864)
+        ((res/Ok m) (match (pr/msg-body m) ((pr/MvList xs) (match (vec-ref xs 0) ((pr/MvList ys) (match (vec-ref ys i) ((pr/MvInt n) n) (_ -1))) (_ -1))) (_ -1)))
+        (_ -1))))
+  ;; Rows that were ever written, in their order: every session writes higher numbers than the ones before it, and each write
+  ;; takes the next log number.
+  (def- in-order ((s Told) (n i64)) -> (list i64) (cond ((fx> n (ROWS)) nil) ((has (told-wrote s) n) (cons n (in-order s (fx+ n 1)))) (t (in-order s (fx+ n 1)))))
+  ;; Row that is wrong when the database shows exactly the first k rows of ns and no other from n on, 0 for none.
+  (def- not-first ((e eng/Engine) (db int) (ns (list i64)) (k i64) (n i64)) -> i64 !ffi
+    (cond ((fx> n (ROWS)) 0)
+          ((and (not (null ns)) (fx= (car ns) n)) (if (if (fx> k 0) (eng/row-is e db n (title n) n) (eng/row-absent e db n)) (not-first e db (cdr ns) (fx- k 1) (fx+ n 1)) n))
+          ((eng/row-absent e db n) (not-first e db ns k (fx+ n 1))) (t n)))
+  (def- NO-RESCUE () -> str "a rescue does not open the database")
+  ;; Open what a power cut left, disk d, for a rescue. Returns the broken rule, or "": it opens, shows the rows of an earlier
+  ;; moment, tells which numbers are lost (`hurt`: at least one, else none), takes no write, and changes no file.
+  (def- check-rescue ((u Setup) (d Disk) (s Told) (hurt bool)) -> str (!io !fs-ro !ffi !try)
+    (restore (setup-dir u) d)
+    (let* ((e (setup-e u)) (out (tf/xalloc 24)) (r (tf/xalloc 40))
+           (ev (cdr (recorded
+                      (lambda ()
+                        (let* ((rc (try-rescue u 0 out)) (db (ffi-read-ptr out 0)) (ok (fx= rc 0)) (k (if ok (stat e db 6) 0)))
+                          (ffi-write-i64 r 0 rc) (ffi-write-i64 r 8 k) (ffi-write-i64 r 16 (if ok (stat e db 7) 0))
+                          (ffi-write-i64 r 24 (if ok (not-first e db (in-order s 1) k 1) 0))
+                          (ffi-write-i64 r 32 (if (and ok (or (not (fx= (ffi-read-i32 out 8) 0)) (eng/write-row e db 9 (title 9) 9 nil))) 1 0))
+                          (if (= db 0) t (fx= (raw-close db) 0)))))))
+           (rc (ffi-read-i64 r 0)) (k (ffi-read-i64 r 8)) (f (ffi-read-i64 r 16)) (bad (ffi-read-i64 r 24)) (wrote (ffi-read-i64 r 32)))
+      (tf/xfree out) (tf/xfree r)
+      (cond ((fx= rc -6) (NO-RESCUE)) ((not (fx= rc 0)) (cat "a rescue does not open: status " (str rc)))
+            ((not (fx= bad 0)) (cat "a rescue up to number " (str k) " is wrong about row " (str bad)))
+            ((not (eq hurt (fx< k f))) (cat "a rescue shows number " (str k) " and says " (str f) " was durable"))
+            ((fx= wrote 1) "a rescue takes a write") ((not (null ev)) (cat "a rescue touches " (ev-path (car ev)))) (t ""))))
+  ;; Totals of rescues: databases that only a rescue opens, those with an unreadable slot, which stay shut, healthy ones, and the
+  ;; first broken rule.
+  (struct Saved (hurt i64) (blank i64) (well i64) (why str))
+  ;; True when a slot of disk d cannot be read: then the other one is older, and says nothing about what was lost. A sealed
+  ;; one hides that, and is only counted.
+  (def- no-slot ((u Setup) (d Disk) (ks (list str))) -> bool
+    (and (not (null ks))
+         (or (not (= (setup-seal u) 0))
+             (and (tf/str-starts-with (base-of (car ks)) "manifest.") (match (sg/admn-decode (file-seen (get (disk-files d) (car ks)))) ((res/Err _) t) (_ nil)))
+             (no-slot u d (cdr ks)))))
+  (def- rescued ((u Setup) (ds (list Disk)) (s Told) (at str) (v Saved)) -> Saved (!io !fs-ro !ffi !try)
+    (if (or (null ds) (not (equal (saved-why v) ""))) v
+      (let* ((d (car ds)) (rc (open-status u d)) (hurt (not (fx= rc 0))) (why (if (and hurt (not (fx= rc -6))) (cat "status " (str rc)) (check-rescue u d s hurt)))
+             (blank (and hurt (equal why (NO-RESCUE)) (no-slot u d (map-keys (disk-files d)))))
+             (all (cond (blank "") ((not (equal why "")) why) ((and hurt (not (fx= (open-as-is u) -6))) "a rescue repairs the files") (t ""))))
+        (rescued u (cdr ds) s at
+                 (make-saved (if (and hurt (not blank)) (fx+ (saved-hurt v) 1) (saved-hurt v)) (if blank (fx+ (saved-blank v) 1) (saved-blank v))
+                             (if hurt (saved-well v) (fx+ (saved-well v) 1)) (if (equal all "") "" (cat at ": " all)))))))
+  ;; Status of an open for writing of disk d, and of the files that are there.
+  (def- open-status ((u Setup) (d Disk)) -> i64 (!io !fs-ro !ffi !try) (restore (setup-dir u) d) (open-as-is u))
+  (def- open-as-is ((u Setup)) -> i64 !ffi
+    (let* ((out (tf/xalloc 24)) (rc (try-open u out))) (close-if-open (ffi-read-ptr out 0)) (tf/xfree out) rc))
+  (def- told-all ((s Told) (evs (list Ev))) -> Told (if (null evs) s (told-all (told s (car evs)) (cdr evs))))
+  ;; Rescue everything that a power cut can leave after events i, i + 1, ... of a session; s knows all rows of its end.
+  (def- rescue-cuts ((u Setup) (d Disk) (evs (list Ev)) (s Told) (i i64) (at str) (v Saved)) -> Saved (!io !fs-ro !ffi !try)
+    (let ((v1 (if (cut-here evs) (rescued u (leftovers d (fx* 17 i)) s (cat at " cut " (str i)) v) v)))
+      (if (null evs) v1 (rescue-cuts u (after d (car evs)) (cdr evs) s (fx+ i 1) at v1))))
+  ;; Kill an older build after events i, i + 1, ... of its first session, let it open and write again, and cut the power
+  ;; everywhere. Such databases do not open any more when their logs have a gap.
+  (def- rescue-kills ((u Setup) (d Disk) (evs (list Ev)) (s Told) (i i64) (v Saved)) -> Saved (!io !fs-ro !ffi !try)
+    (let ((v1 (if (or (not (cut-here evs)) (not (equal (saved-why v) ""))) v
+                (progn (restore (setup-dir u) d)
+                  (let ((ev (as-before (cdr (session u (if (fx= (fxand i 1) 0) (list 7 100 8) (list 200 7)))) d nil))) (rescue-cuts u d ev (told-all s ev) 0 (cat "crash " (str i)) v))))))
+      (if (null evs) v1 (rescue-kills u (after d (car evs)) (cdr evs) (told s (car evs)) (fx+ i 1) v1))))
+  ;; A rescue also leaves the files of an unfinished vector import, which an open for writing removes.
+  (def- keeps-staging ((u Setup) (d Disk)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((dir (cat (dir-of (slot-path (map-keys (disk-files d)))) "/vec_staging")) (f (cat dir "/import-1.tmp")) (out (tf/xalloc 24)) (p (tf/xalloc-bytes "x")))
+      (restore (setup-dir u) d)
+      (tf/mkdir-700 dir)
+      (let* ((made (tf/write-file-exact f p 1)) (rc (try-rescue u 0 out)) (db (ffi-read-ptr out 0)))
+        (close-if-open db)
+        (let ((kept (tf/file-exists-p f)) (usual (open-as-is u)))
+          (tf/xfree out) (tf/xfree p)
+          (and made (fx= rc 0) kept (fx= usual 0) (not (tf/file-exists-p f)))))))
+  (def- slot-path ((ks (list str))) -> str (cond ((null ks) "") ((equal (base-of (car ks)) "manifest.0") (car ks)) (t (slot-path (cdr ks)))))
+  (def rescues ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((d (created-disk (created u))) (r (first-session u))
+           (v (rescue-kills u d (as-before (cdr r) d nil) (nothing) 0 (make-saved 0 0 0 ""))) (out (tf/xalloc 24)) (rc (try-rescue u 1 out)))
+      (print (cat "power: rescue" (if (= (setup-seal u) 0) "" " sealed") (if (fx= (setup-mode u) 1) " normal" " full") ": " (str (saved-hurt v)) " databases that only a rescue opens, " (str (saved-blank v)) " without the last manifest, "
+                  (str (saved-well v)) " healthy ones; " (saved-why v)))
+      (tf/xfree out)
+      (tf/chk-ok chk (fx= rc -1) "power: a rescue never writes")
+      (tf/chk-ok chk (keeps-staging u (after-all d (cdr r))) "power: a rescue leaves the files of a vector import")
+      (tf/chk-ok chk (and (car r) (equal (saved-why v) "")) (cat "power: rescue: " (saved-why v)))
+      (tf/chk-ok chk (and (fx> (saved-hurt v) 20) (fx> (saved-well v) 200)) "power: rescue of damaged and healthy databases"))))

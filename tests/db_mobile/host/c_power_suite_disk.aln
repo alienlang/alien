@@ -1,0 +1,154 @@
+;;; tests/db_mobile/host/c_power_suite_disk.aln -- A model of the disk: what the events of a journal leave after a
+;;; process crash and after a power cut.
+
+(module c_power_suite_disk
+  (import adm_test_ffi :as tf)
+  (import c_power_suite_journal :only (Ev ev-kind ev-path ev-off ev-data))
+  (export File file-seen file-kept Disk disk-files dir-of base-of empty-disk store-root zeros after leftovers
+          restore flushed after-all all-flushed created-disk with-bytes)
+
+  ;; ---------------------------------------------------------------------------
+  ;; What a crash leaves
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bytes that the process sees, bytes at the last flush (nil: never), and whether the directory entry is flushed.
+  (struct File (seen str) (kept (? str)) (entry bool))
+  ;; Files and directories by path, and the removed files whose removal is not flushed yet.
+  (struct Disk (files (map str File)) (dirs (map str bool)) (gone (map str str)))
+
+  ;; Directory part of a path.
+  (def- parent ((p str) (i i64)) -> str
+    (cond ((fx<= i 0) "") ((fx= (char-code-at p (fx- i 1)) 47) (sub p 0 (fx- i 1))) (t (parent p (fx- i 1)))))
+  (def dir-of ((p str)) -> str (parent p (len p)))
+  (def base-of ((p str)) -> str (let ((d (len (dir-of p)))) (sub p (fx+ d 1) (len p))))
+
+  ;; Empty disk, and the exact store directory that is reset between groups and during restore.
+  (def empty-disk () -> Disk (make-disk (map) (map) (map)))
+  (def store-root ((dir str)) -> str (cat dir "/AlienDB-Mobile-v1"))
+
+  ;; Zero bytes.
+  (def zeros ((n i64)) -> str (tf/repeat-byte 0 n))
+  ;; Bytes s with data written at off.
+  (def- splice ((s str) (off i64) (data str)) -> str
+    (let* ((n (len s)) (end (fx+ off (len data))))
+      (cat (if (fx<= off n) (sub s 0 off) (cat s (zeros (fx- off n))))
+           data
+           (if (fx< end n) (sub s end n) ""))))
+
+  ;; Commit entries, created directories and removals below one flushed directory.
+  ;; Keep the source key order, so rebuilding the map does not change replay order.
+  (def- (flush-under a) ((ks (list str)) (dir str) (image (map str a))
+                        (update (fn ((map str a) str) (map str a)))) -> (map str a)
+    (if (null ks) image
+      (let ((p (car ks)))
+        (flush-under (cdr ks) dir (if (equal (dir-of p) dir) (funcall update image p) image) update))))
+
+  ;; The live bytes of a file change without changing its entry or flushed bytes.
+  (def- seen-as ((f File) (bytes str)) -> File (make-file bytes (file-kept f) (file-entry f)))
+
+  ;; Writes, truncation and file flushes only replace one file in the disk image.
+  (def- replace-file ((d Disk) (p str) (f File)) -> Disk
+    (make-disk (put (disk-files d) p f) (disk-dirs d) (disk-gone d)))
+
+  ;; The disk after one event. A flush of a directory, unlike a file flush, commits entries and removals.
+  (def after ((d Disk) (e Ev)) -> Disk
+    (let* ((k (ev-kind e))
+           (p (ev-path e))
+           (fs (disk-files d))
+           (ds (disk-dirs d))
+           (gone (disk-gone d))
+           (f (get-or fs p nil)))
+      (cond ((fx= k 67) (replace-file d p (make-file "" nil nil)))
+            ((fx= k 68) (make-disk fs (put ds p nil) gone))
+            ((and (fx= k 83) (null f))
+             (make-disk (flush-under (map-keys fs) p fs (lambda ((m (map str File)) (name str))
+                          (let ((file (get m name)))
+                            (if (file-entry file) m
+                              (put m name (make-file (file-seen file) (file-kept file) t))))))
+                        (flush-under (map-keys ds) p ds (lambda ((m (map str bool)) (name str)) (put m name t)))
+                        (flush-under (map-keys gone) p gone (lambda ((m (map str str)) (name str)) (del m name)))))
+            ((null f) d)
+            ((fx= k 83) (replace-file d p (make-file (file-seen f) (file-seen f) (file-entry f))))
+            ((fx= k 87) (replace-file d p (seen-as f (splice (file-seen f) (ev-off e) (ev-data e)))))
+            ((fx= k 84)
+             (let ((s (file-seen f)) (n (ev-off e)))
+               (replace-file d p (seen-as f (if (fx<= n (len s)) (sub s 0 n) (cat s (zeros (fx- n (len s)))))))))
+            ((fx= k 85) (make-disk (del fs p) ds (if (file-entry f) (put gone p (or (file-kept f) "")) gone)))
+            (t d))))
+
+  ;; Small hash of a path and a number.
+  (def- pick ((s str) (i i64) (h i64)) -> bool
+    (if (fx>= i (len s)) (fx= (fxand (fxshr h 7) 1) 0) (pick s (fx+ i 1) (fxmod (fx+ (fx* h 257) (char-code-at s i)) 1000003))))
+
+  ;; A disk where everything is flushed.
+  (def- settled ((ks (list str)) (m (map str str)) (acc (map str File))) -> (map str File)
+    (if (null ks) acc (let ((s (get m (car ks)))) (settled (cdr ks) m (put acc (car ks) (make-file s s t))))))
+  ;; Byte i of s, 0 past its end.
+  (def- byte-at ((s str) (i i64)) -> i64 (if (fx< i (len s)) (char-code-at s i) 0))
+  ;; First differing byte in [i, end), going forwards or backwards (end when none).
+  (def- differs ((a str) (b str) (i i64) (end i64) (step i64)) -> i64
+    (if (or (fx= i end) (not (fx= (byte-at a i) (byte-at b i)))) i (differs a b (fx+ i step) end step)))
+  ;; A file of which the device wrote back only the first half of the bytes that differ. It has its new length already.
+  (def- torn ((seen str) (kept str)) -> str
+    (let* ((n (len seen)) (a (differs seen kept 0 n 1)) (b (differs seen kept (fx- n 1) -1 -1)) (m (fx+ a (fx/ (fx+ (fx- b a) 1) 2)))
+           (k (len kept)) (end (if (fx< m k) (if (fx< k n) k n) m)))
+      (if (fx>= a n) seen (cat (sub seen 0 m) (if (fx< m k) (sub kept m end) "") (zeros (fx- n end))))))
+  ;; What a power cut leaves of the files ks: the flushed bytes of flushed entries. The device also wrote back by itself all of
+  ;; the files `whole` and a part of file `part`.
+  (def- remains ((ks (list str)) (m (map str File)) (whole (map str bool)) (part str) (acc (map str str))) -> (map str str)
+    (if (null ks) acc
+      (let* ((p (car ks)) (f (get m p)) (old (or (file-kept f) "")))
+        (remains (cdr ks) m whole part
+                 (cond ((has whole p) (put acc p (file-seen f))) ((equal p part) (put acc p (torn (file-seen f) old))) ((file-entry f) (put acc p old)) (t acc))))))
+  ;; Removed files come back while their removal is not flushed.
+  (def- returned ((ks (list str)) (m (map str str)) (mix i64) (acc (map str str))) -> (map str str)
+    (if (null ks) acc
+      (returned (cdr ks) m mix (if (or (has acc (car ks)) (and (fx> mix 0) (pick (car ks) 0 mix))) acc (put acc (car ks) (get m (car ks)))))))
+  (def- power-cut ((d Disk) (whole (map str bool)) (part str) (mix i64)) -> Disk
+    (let* ((fs (disk-files d)) (m (returned (map-keys (disk-gone d)) (disk-gone d) mix (remains (map-keys fs) fs whole part (map)))))
+      (make-disk (settled (map-keys m) m (map)) (disk-dirs d) (map))))
+  ;; Files that are not flushed.
+  (def- dirty ((ks (list str)) (m (map str File)) (acc (list str))) -> (list str)
+    (if (null ks) acc (dirty (cdr ks) m (if (flushed (get m (car ks))) acc (cons (car ks) acc)))))
+  ;; The files of ds whose bit is set in n.
+  (def- chosen ((ds (list str)) (n i64) (acc (map str bool))) -> (map str bool)
+    (if (null ds) acc (chosen (cdr ds) (fxshr n 1) (if (fx= (fxand n 1) 1) (put acc (car ds) t) acc))))
+  ;; Everything that a power cut can leave: each subset of the unflushed files written back whole (of the first five), and each
+  ;; of them written back in part.
+  (def leftovers ((d Disk) (mix i64)) -> (list Disk)
+    (let ((ds (dirty (map-keys (disk-files d)) (disk-files d) nil)))
+      (parts d ds mix (subsets d ds (fx- (fxshl 1 (if (fx> (len ds) 5) 5 (len ds))) 1) mix nil))))
+  (def- subsets ((d Disk) (ds (list str)) (n i64) (mix i64) (acc (list Disk))) -> (list Disk)
+    (if (fx< n 0) acc (subsets d ds (fx- n 1) mix (cons (power-cut d (chosen ds n (map)) "" (if (fx= n 0) 0 (fx+ mix n))) acc))))
+  (def- parts ((d Disk) (ds (list str)) (mix i64) (acc (list Disk))) -> (list Disk)
+    (if (null ds) acc
+      (let ((f (get (disk-files d) (car ds))))
+        (parts d (cdr ds) mix
+               (if (equal (file-seen f) (or (file-kept f) "")) acc
+                 (cons (power-cut d (map) (car ds) mix) acc))))))
+
+  ;; Make the directories, shortest path first, and write the files.
+  (def- make-dirs ((ks (list str)) (n i64)) -> i64 !ffi
+    (if (fx> n 400) 0 (progn (dirs-of-length ks n) (make-dirs ks (fx+ n 1)))))
+  (def- dirs-of-length ((ks (list str)) (n i64)) -> i64 !ffi
+    (if (null ks) 0 (progn (if (fx= (len (car ks)) n) (tf/mkdir-700 (car ks)) nil) (dirs-of-length (cdr ks) n))))
+  (def- write-files ((ks (list str)) (m (map str File))) -> i64 !ffi
+    (if (null ks) 0
+      (let* ((s (file-seen (get m (car ks)))) (p (tf/xalloc-bytes s)))
+        (if (tf/write-file-exact (car ks) p (len s)) 0 (progn (error (cat "cannot write " (car ks))) 0))
+        (tf/xfree p) (write-files (cdr ks) m))))
+  ;; Replace the store root under container dir by what d holds.
+  (def restore ((dir str) (d Disk)) -> i64 (!fs-ro !ffi !try)
+    (if (tf/rm-rf-ok (store-root dir)) 0 (progn (error "cannot clear the store") 0))
+    (make-dirs (map-keys (disk-dirs d)) 1)
+    (write-files (map-keys (disk-files d)) (disk-files d)))
+
+  ;; True when every byte and the entry of f are flushed.
+  (def flushed ((f File)) -> bool (and (file-entry f) (not (null (file-kept f))) (equal (or (file-kept f) "") (file-seen f))))
+
+  ;; The disk after all events.
+  (def after-all ((d Disk) (evs (list Ev))) -> Disk (if (null evs) d (after-all (after d (car evs)) (cdr evs))))
+  (def all-flushed ((ks (list str)) (m (map str File))) -> bool (or (null ks) (and (flushed (get m (car ks))) (all-flushed (cdr ks) m))))
+  ;; Replay a recorded creation on an initially empty disk.
+  (def created-disk ((c (pair bool (list Ev)))) -> Disk (after-all (empty-disk) (cdr c)))
+  (def with-bytes ((d Disk) (p str) (b str)) -> Disk (replace-file d p (make-file b b t))))

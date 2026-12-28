@@ -1,0 +1,103 @@
+;;; tests/db_mobile/host/c_power_suite_rules.aln -- What the app was told, the order that the writes must keep, and
+;;; power cuts at every point of a session.
+
+(module c_power_suite_rules
+  (import adm_test_ffi :as tf)
+  (import posix_fault_engine :as eng)
+  (import c_power_suite_journal :only (Ev ev-kind ev-path ev-off ev-data))
+  (import c_power_suite_disk :only (File file-seen file-kept Disk disk-files dir-of base-of after leftovers restore
+                                    flushed))
+  (import c_power_suite_sessions :only (Setup setup-e setup-dir setup-seal ROWS title close-if-open try-open))
+  (export Told told-wrote told order-before cut-here Sum make-sum sum-cuts sum-kills sum-opens sum-stable sum-most
+          sum-why empty-sum failed cuts nothing seek-event slot-write-p)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Rules
+  ;; ---------------------------------------------------------------------------
+
+  ;; What the app was told: rows written, rows that must survive a power cut, and the highest manifest generation.
+  (struct Told (wrote (map i64 bool)) (safe (map i64 bool)) (gen i64))
+  (def- all-in ((ks (list i64)) (m (map i64 bool))) -> (map i64 bool) (if (null ks) m (all-in (cdr ks) (put m (car ks) t))))
+  (def told ((s Told) (e Ev)) -> Told
+    (let ((p (ev-path e)) (n (ev-off e)))
+      (cond
+        ((not (fx= (ev-kind e) 77)) s)
+        ((equal p "w") (make-told (put (told-wrote s) n t) (told-safe s) (told-gen s)))
+        ((equal p "f") (make-told (told-wrote s) (all-in (map-keys (told-wrote s)) (told-safe s)) (told-gen s)))
+        ((equal p "v") (make-told (put (told-wrote s) n t) (put (told-safe s) n t) (told-gen s)))
+        ((equal p "g") (make-told (told-wrote s) (told-safe s) (if (fx> n (told-gen s)) n (told-gen s))))
+        (t s))))
+  ;; Name of a file that a slot rests on, but that is not flushed ("" for none): the other slot, a file whose name the
+  ;; manifest holds, and any log or segment that was flushed before or that is not among the files `old`, which the session
+  ;; found. The last two also hold for a sealed manifest, which hides its names.
+  (def- unflushed ((ks (list str)) (m (map str File)) (old (map str File)) (slot str) (bytes str)) -> str
+    (if (null ks) ""
+      (let* ((p (car ks)) (nm (base-of p)) (f (get m p)))
+        (if (and (equal (dir-of p) (dir-of slot)) (not (equal p slot)) (not (flushed f))
+                 (if (tf/str-starts-with nm "manifest.") (fx> (len (file-seen f)) 0)
+                   (or (tf/str-contains bytes nm)
+                       (and (or (tf/str-starts-with nm "log-") (tf/str-starts-with nm "seg-") (tf/str-starts-with nm "reg-")) (or (not (null (file-kept f))) (not (has old p)))))))
+          nm (unflushed (cdr ks) m old slot bytes)))))
+  ;; Broken order at event e on disk d, or "": a slot is written after what it rests on is flushed, and so it is flushed.
+  (def- order-rule ((old (map str File)) (d Disk) (e Ev)) -> str
+    (let* ((p (ev-path e)) (m (disk-files d)) (f (get-or m p nil)) (name (base-of p)) (write (fx= (ev-kind e) 87)))
+      (if (and (tf/str-starts-with name "manifest.") (or write (and (fx= (ev-kind e) 83) (not (null f)))))
+        (let ((s (unflushed (map-keys m) m old p (cond (write (ev-data e)) ((null f) "") (t (file-seen f))))))
+          (if (or (equal s "") (and (not write) (tf/str-starts-with s "manifest."))) ""
+            (cat name (if write " is written" " is flushed") " before " s " is flushed")))
+        "")))
+  ;; First broken order of the events before the first write of a slot, or "".
+  (def order-before ((old (map str File)) (d Disk) (evs (list Ev))) -> str
+    (if (or (null evs) (slot-write-p (car evs))) ""
+      (let ((s (order-rule old d (car evs)))) (if (equal s "") (order-before old (after d (car evs)) (cdr evs)) s))))
+
+  ;; Open the files that a power cut left and compare them with what the app was told. Returns the broken rule, or "".
+  (def- check-open ((u Setup) (d Disk) (s Told)) -> str (!io !fs-ro !ffi !try)
+    (restore (setup-dir u) d)
+    (if (= (setup-seal u) 0) 0 (eng/set-min-generation (setup-seal u) (told-gen s)))
+    (let* ((out (tf/xalloc 24)) (rc (try-open u out)) (db (ffi-read-ptr out 0))
+           (why (if (fx= rc 0) (check-rows (setup-e u) db s 1) (cat "the database does not open: status " (str rc)))))
+      (close-if-open db)
+      (if (= (setup-seal u) 0) 0 (eng/set-min-generation (setup-seal u) 0))
+      (tf/xfree out) why))
+  (def- check-rows ((e eng/Engine) (db int) (s Told) (n i64)) -> str !ffi
+    (cond
+      ((fx> n (ROWS)) "")
+      ((eng/row-is e db n (title n) n) (check-rows e db s (fx+ n 1)))
+      ((not (eng/row-absent e db n)) (cat "row " (str n) " is damaged"))
+      ((has (told-safe s) n) (cat "row " (str n) " is lost"))
+      (t (check-rows e db s (fx+ n 1)))))
+
+  ;; True at a cut worth making: the next event is no mark.
+  (def cut-here ((rest (list Ev))) -> bool (or (null rest) (not (fx= (ev-kind (car rest)) 77))))
+
+  ;; Totals: power cuts, process crashes, opens for writing that wrote a manifest and those that flushed an old file first, the
+  ;; most old files one open flushed, and the first broken rule.
+  (struct Sum (cuts i64) (kills i64) (opens i64) (stable i64) (most i64) (why str))
+  (def empty-sum () -> Sum (make-sum 0 0 0 0 0 ""))
+  (def failed ((s Sum) (at str) (why str)) -> Sum
+    (if (or (equal why "") (not (equal (sum-why s) ""))) s
+      (make-sum (sum-cuts s) (sum-kills s) (sum-opens s) (sum-stable s) (sum-most s) (cat at ": " why))))
+  (def- counted ((s Sum)) -> Sum (make-sum (fx+ (sum-cuts s) 1) (sum-kills s) (sum-opens s) (sum-stable s) (sum-most s) (sum-why s)))
+
+  ;; Check everything in ds that a power cut can leave.
+  (def- check-all ((u Setup) (ds (list Disk)) (told0 Told) (at str) (s Sum)) -> Sum (!io !fs-ro !ffi !try)
+    (if (or (null ds) (not (equal (sum-why s) ""))) s
+      (check-all u (cdr ds) told0 at (failed (counted s) (cat at " with " (str (len ds)) " to go") (check-open u (car ds) told0)))))
+  ;; Cut the power after events i, i + 1, ... of a session on disk d that found the files `old`.
+  (def cuts ((u Setup) (old (map str File)) (d Disk) (evs (list Ev)) (told0 Told) (i i64) (at str) (s Sum)) -> Sum (!io !fs-ro !ffi !try)
+    (let* ((lbl (cat at " cut " (str i)))
+           (s1 (if (not (cut-here evs)) s (check-all u (leftovers d (fx* 17 i)) told0 lbl s))))
+      (if (null evs) s1
+        (cuts u old (after d (car evs)) (cdr evs) (told told0 (car evs)) (fx+ i 1) at
+              (failed s1 lbl (order-rule old d (car evs)))))))
+  (def nothing () -> Told (make-told (map) (map) 0))
+
+  ;; Seek an event, keeping the disk and promises just before it. A mark is consumed; a slot write is not.
+  (def seek-event ((d Disk) (evs (list Ev)) (s Told) (mark (? str))) -> (pair (pair Disk Told) (list Ev))
+    (if (null evs) (cons (cons d s) nil)
+      (let ((e (car evs)))
+        (cond ((if (null mark) (slot-write-p e) (and (fx= (ev-kind e) 77) (equal (ev-path e) mark)))
+               (cons (cons d s) (if (null mark) evs (cdr evs))))
+              (t (seek-event (after d e) (cdr evs) (told s e) mark))))))
+  (def slot-write-p ((e Ev)) -> bool (and (fx= (ev-kind e) 87) (tf/str-starts-with (base-of (ev-path e)) "manifest."))))

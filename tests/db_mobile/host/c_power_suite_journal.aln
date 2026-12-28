@@ -1,0 +1,113 @@
+;;; tests/db_mobile/host/c_power_suite_journal.aln -- The pw_* system calls that the C core uses, and the journal that
+;;; they write.
+
+(module c_power_suite_journal
+  (import adm_test_ffi :as tf)
+  (export JOURNAL Ev ev-kind ev-path ev-off ev-data mark recorded)
+
+  (extern-c raw-readlink "readlink" ((path c-ptr) (out c-ptr) (n u64)) -> i64)
+  (extern-c raw-pwrite "pwrite" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c raw-ftruncate "ftruncate" ((fd i32) (n i64)) -> i32)
+  (extern-c raw-errno "__errno_location" () -> c-ptr)
+  ;; System call n of x86-64 on a name relative to a directory: openat (257), mkdirat (258), unlinkat (263), faccessat (269).
+  (extern-c raw-at "syscall" ((n i64) (dfd i64) (name c-ptr) (a i64) (b i64)) -> i64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Journal of the store's system calls
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bytes of the journal: 0 its length, 8 whether it records, then the records: kind, path length (u16), offset (i64), data
+  ;; length (u32), path, data. Process-wide word 1 holds it, because the C entry points have no context.
+  (def JOURNAL () -> i64 134217728)
+
+  ;; The C core calls the pw_* functions below. They must not allocate on the Alien heap, so they work on raw memory and build
+  ;; a path directly in the journal, where the next record keeps it.
+
+  ;; Address of the next record, and of its path.
+  (def- next-record () -> int !ffi (let ((p (tf/word 1))) (ffi-ptr-add p (fx+ 16 (ffi-read-i64 p 0)))))
+  (def- next-path () -> int !ffi (ffi-ptr-add (next-record) 15))
+  ;; Append a record whose path of np bytes is in place already.
+  (def- keep ((kind i64) (np i64) (off i64) (data int) (n i64)) -> i64 !ffi
+    (let ((p (tf/word 1)))
+      (if (fx= (ffi-read-i64 p 8) 0) 0
+        (let* ((r (next-record)) (end (fx+ (fx+ (ffi-read-i64 p 0) 15) (fx+ np n))))
+          (if (fx> end (fx- (JOURNAL) 4096)) (error "power journal is full") 0)
+          (ffi-write-u8 r 0 kind) (ffi-write-u16 (ffi-ptr-add r 1) 0 np) (ffi-write-i64 (ffi-ptr-add r 3) 0 off)
+          (ffi-write-i32 (ffi-ptr-add r 11) 0 n)
+          (if (fx= n 0) 0 (progn (tf/mem-copy (ffi-ptr-add r (fx+ 15 np)) data n) 0))
+          (ffi-write-i64 p 0 end) 0))))
+
+  ;; Length of a C string.
+  (def- c-len ((p int) (i i64)) -> i64 !ffi (if (fx= (ffi-read-u8 p i) 0) i (c-len p (fx+ i 1))))
+  ;; Write the digits of n so that they end before p + i. Returns where they start.
+  (def- digits ((p int) (i i64) (n i64)) -> i64 !ffi
+    (ffi-write-u8 p (fx- i 1) (fx+ 48 (fxmod n 10)))
+    (if (fx< n 10) (fx- i 1) (digits p (fx- i 1) (fx/ n 10))))
+  ;; Put the path of an open descriptor at the place of the next record's path. Returns its length.
+  (def- fd-path ((fd i64)) -> i64 !ffi
+    (let ((q (ffi-ptr-add (tf/word 1) (fx- (JOURNAL) 64))))
+      (ffi-write-u8 q 40 0)
+      (let* ((at (digits q 40 fd)) (from (ffi-ptr-add q (fx- at 14))))
+        (ffi-write-bytes from 14 "/proc/self/fd/")
+        (let ((n (raw-readlink from (next-path) 1099))) (if (fx< n 0) 0 n)))))
+  ;; The same for the name at address name relative to directory dfd.
+  (def- at-path ((dfd i64) (name int)) -> i64 !ffi
+    (let* ((n (c-len name 0)) (base (if (or (fx= n 0) (fx= (ffi-read-u8 name 0) 47)) 0 (fx+ (fd-path dfd) 1))) (p (next-path)))
+      (if (fx= base 0) 0 (progn (ffi-write-u8 p (fx- base 1) 47) 0))
+      (if (fx= n 0) 0 (progn (tf/mem-copy (ffi-ptr-add p base) name n) 0))
+      (fx+ base n)))
+
+  ;; A file that the open creates is recorded with its path.
+  (def- pw-openat ((dfd i64) (name int) (flags i64) (mode i64)) -> i64 !ffi
+    (let* ((new (and (not (fx= (fxand flags 64) 0)) (not (fx= (raw-at 269 dfd name 0 0) 0))))
+           (fd (raw-at 257 dfd name flags (if (fx= (fxand flags 64) 0) 0 mode))))
+      (if (and new (fx>= fd 0)) (keep 67 (at-path dfd name) 0 0 0) 0)
+      fd))
+  (export-c "pw_openat" pw-openat ((dfd i32) (name c-ptr) (flags i32) (mode u32)) -> i32 :on-error -1)
+  (def- pw-pwrite ((fd i64) (buf int) (n i64) (off i64)) -> i64 !ffi
+    (let ((k (raw-pwrite fd buf n off))) (if (fx> k 0) (keep 87 (fd-path fd) off buf k) 0) k))
+  (export-c "pw_pwrite" pw-pwrite ((fd i32) (buf c-ptr) (n i64) (off i64)) -> i64 :on-error -1)
+  (def- pw-ftruncate ((fd i64) (n i64)) -> i64 !ffi
+    (let ((k (raw-ftruncate fd n))) (if (fx= k 0) (keep 84 (fd-path fd) n 0 0) 0) k))
+  (export-c "pw_ftruncate" pw-ftruncate ((fd i32) (n i64)) -> i32 :on-error -1)
+  ;; True when the bytes from p + i on are s.
+  (def- bytes-are ((p int) (i i64) (s str) (k i64)) -> bool !ffi
+    (or (fx>= k (len s)) (and (fx= (ffi-read-u8 p (fx+ i k)) (char-code-at s k)) (bytes-are p i s (fx+ k 1)))))
+  ;; Start of the last part of the path of n bytes at p.
+  (def- last-part ((p int) (n i64)) -> i64 !ffi (if (or (fx<= n 0) (fx= (ffi-read-u8 p (fx- n 1)) 47)) n (last-part p (fx- n 1))))
+  ;; Word 3 arms a flush failure (EIO): 1 for a manifest slot, n from 2 to 9 for log n, 0 for none.
+  (def- pw-sync ((fd i64)) -> i64 !ffi
+    (let* ((n (tf/i64-of (tf/word 3))) (np (fd-path fd)) (p (next-path)) (b (last-part p np)))
+      (if (and (fx> n 0) (if (fx= n 1) (bytes-are p b "manifest." 0) (and (bytes-are p b "log-" 0) (fx= (ffi-read-u8 p (fx+ b 4)) (fx+ 48 n)) (bytes-are p (fx+ b 5) ".adml" 0))))
+        (progn (ffi-write-i32 (raw-errno) 0 5) -1) (keep 83 np 0 0 0))))
+  (export-c "pw_fsync" pw-sync ((fd i32)) -> i32 :on-error -1)
+  (export-c "pw_fdatasync" pw-sync ((fd i32)) -> i32 :on-error -1)
+  (def- pw-unlinkat ((dfd i64) (name int) (flags i64)) -> i64 !ffi
+    (let ((k (raw-at 263 dfd name flags 0))) (if (fx= k 0) (keep 85 (at-path dfd name) 0 0 0) 0) k))
+  (export-c "pw_unlinkat" pw-unlinkat ((dfd i32) (name c-ptr) (flags i32)) -> i32 :on-error -1)
+  (def- pw-mkdirat ((dfd i64) (name int) (mode i64)) -> i64 !ffi
+    (let ((k (raw-at 258 dfd name mode 0))) (if (fx= k 0) (keep 68 (at-path dfd name) 0 0 0) 0) k))
+  (export-c "pw_mkdirat" pw-mkdirat ((dfd i32) (name c-ptr) (mode u32)) -> i32 :on-error -1)
+
+  ;; Kinds: 67 created, 87 wrote data at off, 84 cut to off bytes, 83 flushed, 85 removed, 68 made a directory, and 77 a
+  ;; mark of the suite: path "w" row off was written, "f" everything written so far is flushed, "v" an open shows row off,
+  ;; "o" the open is over, "g" the app knows manifest generation off.
+  (struct Ev (kind i64) (path str) (off i64) (data str))
+  (def mark ((tag str) (n i64)) -> i64 !ffi (ffi-write-bytes (next-path) (len tag) tag) (keep 77 (len tag) n 0 0))
+
+  ;; Records from byte `at` on, newest first in acc.
+  (def- read-journal ((p int) (at i64) (end i64) (acc (list Ev))) -> (list Ev) !ffi
+    (if (fx>= at end) (reverse acc)
+      (let* ((r (ffi-ptr-add p (fx+ 16 at))) (np (ffi-read-u16 (ffi-ptr-add r 1) 0)) (n (ffi-read-i32 (ffi-ptr-add r 11) 0)))
+        (read-journal p (fx+ (fx+ at 15) (fx+ np n)) end
+          (cons (make-ev (ffi-read-u8 r 0) (ffi-read-str (ffi-ptr-add r 15) np) (ffi-read-i64 (ffi-ptr-add r 3) 0)
+                         (if (fx= n 0) "" (ffi-read-str (ffi-ptr-add r (fx+ 15 np)) n)))
+                acc)))))
+
+  ;; Record what f does.
+  (def recorded ((f (fn () bool (!io !ffi)))) -> (pair bool (list Ev)) (!io !ffi)
+    (let ((p (tf/word 1)))
+      (ffi-write-i64 p 0 0) (ffi-write-i64 p 8 1)
+      (let ((ok (funcall f)))
+        (ffi-write-i64 p 8 0)
+        (cons ok (read-journal p 0 (ffi-read-i64 p 0) nil))))))

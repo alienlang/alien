@@ -1,0 +1,42 @@
+;;; tests/db_mobile/host/c_core_reopen_jobs.aln -- Jobs that the threads of the suite run, and how to start and finish
+;;; them.
+
+(module c_core_reopen_jobs
+  (import adm_test_threads :as th)
+  (import c_core_shared.int_api :as api)
+  (import c_core_reopen_kit :only (shell-new use-and-close visit end-life life until-stopped open-if-shell lives))
+  (import c_core_reopen_library :only (lib-begin lib-error lib-end))
+  (export thread-main start finish on-thread)
+
+  ;; A shell that reads and writes until the cell says stop; 0, or the number of the step that failed.
+  (def- busy-life ((c int)) -> i64 !ffi
+    (let ((sh (shell-new c 0))) (end-life sh (use-and-close c (open-if-shell c sh "a") t))))
+
+  ;; The jobs of the threads: 1 a whole life, 2 create the shell of the context, 3 visit it, 4 destroy it, 5 a busy life,
+  ;; 6 attach and detach the thread until stopped, 7 25 whole lives, 8 to 10 the steps of check-pending.
+  (def- jobs ((job i64) (c int)) -> i64 (!io !ffi !try)
+    (let ((r (case job
+               ((1) (life c 0))
+               ((2) (let ((sh (shell-new c 0))) (ffi-write-ptr c 24 sh) (if (= sh 0) 1 0)))
+               ((3) (visit c (ffi-read-ptr c 24) "a"))
+               ((5) (busy-life c))
+               ((6) (if (until-stopped c 0) 0 6))
+               ((7) (lives c 0 0 25))
+               ((8) (if (lib-begin c) 0 8))
+               ((9) (if (lib-error c) 0 9))
+               ((10) (if (lib-end c) 0 10))
+               (else (if (fx= (api/c-sh-del (ffi-read-ptr c 24)) 0) 0 5)))))
+      (ffi-write-i64 c 32 r)
+      r))
+
+  ;; Body of a thread.
+  (def thread-main ((cell int)) -> i64 (!io !ffi !try) (th/serve cell jobs))
+
+  ;; Starts a job on thread i of pool b with context c.
+  (def start ((b int) (i i64) (job i64) (c int)) -> i64 !ffi (ffi-write-i64 c 32 -1) (th/job-start b i job c))
+
+  ;; Waits for the job of thread i with context c; true iff it succeeded.
+  (def finish ((b int) (i i64) (c int)) -> bool !ffi (and (th/job-finish b i) (fx= (ffi-read-i64 c 32) 0)))
+
+  ;; Runs a job on thread i of pool b; true iff it succeeded.
+  (def on-thread ((b int) (i i64) (job i64) (c int)) -> bool !ffi (start b i job c) (finish b i c)))

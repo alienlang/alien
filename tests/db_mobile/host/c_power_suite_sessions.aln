@@ -1,0 +1,152 @@
+;;; tests/db_mobile/host/c_power_suite_sessions.aln -- Sessions of the engine on real files: create, open, write,
+;;; checkpoint and close, with marks in the journal. Also runs a table of checks, each on a clean store.
+
+(module c_power_suite_sessions
+  (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-set!))
+  (import result :as res)
+  (import db_mobile.proto :as pr)
+  (import posix_fault_engine :as eng)
+  (import c_power_suite_journal :only (Ev mark recorded))
+  (import c_power_suite_disk :only (Disk store-root restore))
+  (export Setup make-setup setup-e setup-dir setup-seal setup-mode setup-level ROWS title prepare-open close-if-open
+          open-as try-open run-frame session session-on first-session created all-shown group-and-clean power-groups)
+
+  (extern-c raw-open "adm_db_open" ((sh c-ptr) (name c-str) (rw i32) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
+  (extern-c raw-open-sealed "adm_db_open_sealed" ((sh c-ptr) (name c-str) (rw i32) (seal c-ptr) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
+  (extern-c raw-close "adm_db_close" ((db c-ptr)) -> i32)
+  (extern-c raw-write "adm_db_write_raw" ((db c-ptr) (req c-ptr) (len u64) (flush i32) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
+  (extern-c raw-exec "adm_db_exec_raw" ((db c-ptr) (req c-ptr) (len u64) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
+  (extern-c raw-store "adm_shell_store" ((shell c-ptr)) -> c-ptr)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sessions
+  ;; ---------------------------------------------------------------------------
+
+  ;; `seal` is a native key configuration or 0, `mode` 1 normal or 2 full durability. The engine starts once per process, so
+  ;; all sessions share one shell. Each forgets the only thing that a shell remembers of an earlier session's flushes.
+  (struct Setup (e eng/Engine) (dir str) (seal int) (mode i64) (level i64))
+  (def- new-process ((u Setup)) -> i64 !ffi
+    (abi-set! "AdmStore" "ancestry_flushed_class" (raw-store (eng/engine-shell (setup-e u))) 0) 0)
+
+  ;; Rows of the suite: number n holds "row-n" and n.
+  (def ROWS () -> i64 9)
+  (def title ((n i64)) -> str (cat "row-" (str n)))
+
+  ;; Start a new process view on the shared shell and clear the three output fields before opening.
+  (def prepare-open ((u Setup) (out int)) -> i64 !ffi (tf/mem-set out 0 24) (new-process u))
+
+  ;; Close an optional handle without asserting success; checks that require a successful close call raw-close themselves.
+  (def close-if-open ((db int)) -> i64 !ffi (if (= db 0) 0 (raw-close db)))
+
+  ;; Open with require_writable rw: the status. At out: the database, or 0; from byte 8 whether it is writable, and from 12
+  ;; whether its durability is degraded.
+  (def open-as ((u Setup) (rw i64) (out int)) -> i64 !ffi
+    (prepare-open u out)
+    (let ((sh (eng/engine-shell (setup-e u))) (w (ffi-ptr-add out 8)) (d (ffi-ptr-add out 12)) (seal (setup-seal u)))
+      (if (= seal 0) (raw-open sh "power" rw out w d) (raw-open-sealed sh "power" rw seal out w d))))
+  (def try-open ((u Setup) (out int)) -> i64 !ffi (open-as u 1 out))
+
+  ;; Send one maintenance request that must succeed.
+  (def- maintain ((e eng/Engine) (db int) (items (vec pr/Mv))) -> bool !ffi
+    (match (pr/admq-encode 70 (pr/MvList items)) ((res/Ok req) (and (fx= (run-frame e db req nil) 0) (reply-ok e))) (_ nil)))
+
+  ;; Issue a request without flushing, using the same engine scratch for every reply.
+  (def run-frame ((e eng/Engine) (db int) (req str) (write bool)) -> i64 !ffi
+    (let* ((p (tf/xalloc-bytes req)) (rp (eng/engine-buf e)) (rl (eng/engine-n e)) (n (len req))
+           (rc (if write (raw-write db p n 0 rp 4194304 rl) (raw-exec db p n rp 4194304 rl))))
+      (tf/xfree p) rc))
+
+  ;; Validate the reply status within the shared output allocation.
+  (def- reply-ok ((e eng/Engine)) -> bool !ffi
+    (tf/admr-ok-status (eng/engine-buf e) (tf/read-size-bounded (eng/engine-n e) 4194304)))
+  ;; Build text index 1 on the titles, and vector index 100 with one vector of row 1, when supported.
+  (def- build-indexes ((u Setup) (e eng/Engine) (db int)) -> bool !ffi
+    (and (or (fx< (setup-level u) 2)
+             (and (maintain e db
+                    (vec (pr/MvInt 10) (pr/MvInt 1) (pr/MvInt 1)
+                         (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvReal 1.5)))))
+                         (pr/MvBool nil) (pr/MvInt 0) (pr/MvBool nil)))
+                  (maintain e db (vec (pr/MvInt 11) (pr/MvInt 1)))))
+         (or (fx< (setup-level u) 3)
+             (and (maintain e db
+                    (vec (pr/MvInt 20) (pr/MvInt 100) (pr/MvInt 2) (pr/MvInt 4)
+                         (pr/MvInt 1048576) (pr/MvInt 1)))
+                  (maintain e db
+                    (vec (pr/MvInt 21) (pr/MvInt 100) (pr/MvInt 1)
+                         (pr/MvList (vec (pr/MvReal 1.0) (pr/MvReal 0.0) (pr/MvReal 0.0) (pr/MvReal 0.0)))
+                         (pr/MvInt 1) (pr/MvInt 0)))))))
+
+  ;; Mark every row that the open database shows.
+  (def- mark-rows ((e eng/Engine) (db int) (n i64)) -> i64 !ffi
+    (if (fx> n (ROWS)) 0 (progn (if (eng/row-is e db n (title n) n) (mark "v" n) 0) (mark-rows e db (fx+ n 1)))))
+
+  ;; Write row 100, which the checks leave out, with a megabyte of text, n times. The 17th write of a session needs a new log.
+  (def- write-big ((e eng/Engine) (db int) (n i64)) -> bool !ffi
+    (or (fx<= n 0)
+        (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-int! (tf/mv-int! (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new 1100000) 3) 1) 3) 2) 1) 2))
+               ((b1 !strbuf) (tf/mv-str! (tf/mv-int! (tf/mv-list! (tf/mv-int! b0 100) 3) 100) (tf/repeat-byte 120 1000000)))
+               (req (tf/finish-admq 16 (strbuf-to-str (tf/mv-int! (tf/mv-int! (tf/mv-int! b1 n) 67108864) 3000)))))
+          (and (fx= (run-frame e db req t) 0) (reply-ok e) (write-big e db (fx- n 1))))))
+
+  ;; One step of a session: writes a row (0 < s < 100), flushes (100), makes a checkpoint (200), builds the local indexes (300),
+  ;; fills the log (400) or makes the write that starts a new one (401). 500 only leaves a mark. Marks what it promised.
+  (def- do-step ((u Setup) (e eng/Engine) (db int) (s i64)) -> bool !ffi
+    (cond
+      ((fx= s 100) (and (>= (eng/flushed-count e db) 0) (progn (mark "f" 0) t)))
+      ((fx= s 200) (and (fx= (eng/checkpoint e db) 0) (progn (mark "f" 0) (mark "g" (tf/i64-of (eng/generation e db))) t)))
+      ((fx= s 300) (build-indexes u e db))
+      ((fx= s 400) (and (write-big e db 16) (progn (mark "full" 0) t)))
+      ((fx= s 401) (write-big e db 1))
+      ((fx= s 500) (mark "stop" 0) t)
+      (t (and (eng/write-row e db s (title s) s nil) (progn (mark "w" s) (if (fx= (setup-mode u) 2) (mark "f" 0) 0) t)))))
+  (def- do-steps ((u Setup) (e eng/Engine) (db int) (xs (list i64))) -> bool !ffi
+    (or (null xs) (and (do-step u e db (car xs)) (do-steps u e db (cdr xs)))))
+
+  ;; Open the database, mark what it shows, run the steps and close it. False when anything fails.
+  (def session ((u Setup) (xs (list i64))) -> (pair bool (list Ev)) (!io !ffi)
+    (recorded
+      (lambda ()
+        (let* ((e (setup-e u)) (out (tf/xalloc 24)) (rc (try-open u out)) (db (ffi-read-ptr out 0)))
+          (if (fx= rc 0) (progn (mark-rows e db 1) (mark "o" 0) (mark "g" (tf/i64-of (eng/generation e db)))) 0)
+          (let* ((ok (and (fx= rc 0) (do-steps u e db xs))) (shut (fx= (close-if-open db) 0)) (flushed (and ok shut)))
+            (if flushed (mark "f" 0) 0) (tf/xfree out) flushed)))))
+
+  ;; Restore the exact disk image before recording a new session on the shared shell.
+  (def session-on ((u Setup) (d Disk) (xs (list i64))) -> (pair bool (list Ev)) (!io !fs-ro !ffi !try)
+    (restore (setup-dir u) d) (session u xs))
+
+  ;; Start with the same first session: flush rows, build indexes, checkpoint twice, and leave the last row for close.
+  (def first-session ((u Setup)) -> (pair bool (list Ev)) (!io !ffi)
+    (session u (list 1 100 300 2 200 3 4 100 5 200 6)))
+
+  ;; Create the database on an empty store.
+  (def created ((u Setup)) -> (pair bool (list Ev)) (!io !ffi)
+    (recorded
+      (lambda ()
+        (new-process u)
+        (eng/create-db-in (setup-e u) "power" "notes" 33554432 (tf/bytes-of (list 1 2 3 4 5 6 7 8)) (setup-seal u) (setup-mode u)))))
+  (def all-shown ((e eng/Engine) (db int) (ns (list i64))) -> bool !ffi (or (null ns) (and (eng/row-is e db (car ns) (title (car ns)) (car ns)) (all-shown e db (cdr ns)))))
+
+  ;; Run a group and report cleanup even if its assertions failed. The next group keeps the same engine and seal.
+  (def group-and-clean ((chk int) (u Setup) (group (fn (int Setup) bool (!io !fs-ro !ffi !try)))) -> bool (!io !fs-ro !ffi !try)
+    (funcall group chk u)
+    (tf/chk-ok chk (tf/rm-rf-ok (store-root (setup-dir u))) "power: clean store"))
+
+  ;; Compile each (group mode) row once; the mode prefix lets a group run in both modes.
+  (def- power-rows (chk e dir seal level rows seen)
+    (if (null rows) nil
+      (let ((r (car rows)))
+        (if (and (pairp r) (symbolp (car r)) (not (null (car r))) (pairp (cdr r))
+                 (or (equal (cadr r) 1) (equal (cadr r) 2)) (null (cddr r)))
+          (let ((key (cat (str (cadr r)) ":" (str (car r)))))
+            (if (has seen key)
+              (error (cat "power-groups: duplicate (group mode): " (str r)))
+              (cons `(group-and-clean ,chk (make-setup ,e ,dir ,seal ,(cadr r) ,level) ,(car r))
+                    (power-rows chk e dir seal level (cdr rows) (put seen key t)))))
+          (error "power-groups: expected (group mode), with mode 1 or 2")))))
+
+  ;; Run every group in table order, not a short-circuiting conjunction.
+  (defmacro power-groups (chk e dir seal level &rest rows)
+    (if (null rows) (error "power-groups: empty table")
+      (cons 'progn (power-rows chk e dir seal level rows (map))))))

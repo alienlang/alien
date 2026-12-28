@@ -1,0 +1,107 @@
+;;; tests/db_mobile/host/c_core_reopen_library.aln -- A shared library of the same core: load, use and unload it
+;;; without leaving thread keys or memory.
+
+(module c_core_reopen_library
+  (import adm_test_ffi :as tf)
+  (import c_core_int_helpers :as h)
+  (import c_core_reopen_kit :only (with-scratch write-ok shell-keep))
+  (import c_core_reopen_proc :only (status-of))
+  (export free-keys lib-shell lib-begin lib-error lib-end check-unload)
+
+  (extern-c c-ro-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+  (extern-c c-ro-dlsym "dlsym" ((lib c-ptr) (nm c-str)) -> c-ptr)
+  (extern-c c-ro-dlclose "dlclose" ((lib c-ptr)) -> i32)
+  (extern-c c-ro-key-new "pthread_key_create" ((out c-ptr) (dtor c-ptr)) -> i32)
+  (extern-c c-ro-key-del "pthread_key_delete" ((key u32)) -> i32)
+
+  ;; How many thread keys this process can still create. The number of the next free key alone would hide a key above it.
+  (def free-keys () -> i64 !ffi
+    (with-scratch ((p (tf/xalloc 4))) (keys-from p 0)))
+
+  ;; Creates keys until none is left, then deletes them; n plus their number.
+  (def- keys-from ((p int) (n i64)) -> i64 !ffi
+    (if (or (fx>= n 4096) (not (fx= (c-ro-key-new p 0) 0)))
+      n
+      (let* ((k (ffi-read-u32 p 0)) (m (keys-from p (fx+ n 1)))) (c-ro-key-del k) m)))
+
+  ;; Calls the function nm of the loaded library lib with one pointer.
+  (def- lib-1 ((lib int) (nm str) (a int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) (c-ro-dlsym lib nm) a))
+
+  ;; A new shell of the loaded library, made by its function nm, or 0.
+  (def lib-shell ((lib int) (c int) (nm str)) -> int !ffi
+    (with-scratch ((out (tf/xalloc 8)))
+      (if (fx= (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (c-ro-dlsym lib nm) (ffi-read-ptr c 0) out) 0)
+        (ffi-read-ptr out 0)
+        0)))
+
+  ;; Database "a", opened in shell sh of the loaded library, or 0.
+  (def- lib-open ((lib int) (c int) (sh int)) -> int !ffi
+    (let* ((out (tf/xalloc 8)) (fl (tf/xalloc 8)) (k (ffi-read-ptr c 8))
+           (rc (cond ((= sh 0) -1)
+                     ((= k 0)
+                      (call-c-fn (c-fn (c-ptr c-str i32 c-ptr c-ptr c-ptr) -> i32) (c-ro-dlsym lib "adm_db_open")
+                                 sh "a" 1 out fl (ffi-ptr-add fl 4)))
+                     (t
+                      (call-c-fn (c-fn (c-ptr c-str i32 c-ptr c-ptr c-ptr c-ptr) -> i32) (c-ro-dlsym lib "adm_db_open_sealed")
+                                 sh "a" 1 k out fl (ffi-ptr-add fl 4)))))
+           (db (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
+      (tf/xfree out) (tf/xfree fl)
+      db))
+
+  ;; One use of the loaded library lib: create a shell, open database "a", write the next row, close, destroy. This thread also
+  ;; opens and closes an engine handle and, if the library has the seal functions, tests them, so it is attached to all runtimes.
+  (def- lib-use ((lib int) (c int)) -> bool !ffi
+    (let* ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)) (pk (ffi-read-i64 c 16)) (req (h/build-write-2col-row pk "row" 1073741824 -1))
+           (rq (tf/xalloc-bytes req)) (sh (lib-shell lib c "adm_shell_create")) (db (lib-open lib c sh))
+           (rc (if (= db 0) -1
+                 (call-c-fn (c-fn (c-ptr c-ptr u64 i32 c-ptr u64 c-ptr) -> i32) (c-ro-dlsym lib "adm_db_write_raw")
+                            db rq (len req) 0 rp 65536 rl)))
+           (wrote (and (fx= rc 0) (write-ok rp rl)))
+           (closed (and (not (= db 0)) (fx= (lib-1 lib "adm_db_close" db) 0)))
+           (ended (and (not (= sh 0)) (fx= (lib-1 lib "adm_shell_destroy" sh) 0)))
+           (h (call-c-fn (c-fn () -> i64) (c-ro-dlsym lib "adm_open_r1"))) (test (c-ro-dlsym lib "adm_seal_self_test"))
+           (attached (and (fx> h 0) (fx= (call-c-fn (c-fn (i64) -> i64) (c-ro-dlsym lib "adm_close_r1") h) 0)
+                          (or (= test 0) (fx= (call-c-fn (c-fn () -> i64) test) 0)))))
+      (ffi-write-i64 c 16 (fx+ pk 1))
+      (tf/xfree rp) (tf/xfree rl) (tf/xfree rq)
+      (and wrote closed ended attached)))
+
+  ;; Loads the library so, uses it and unloads it, n times.
+  (def- load-rounds ((so str) (c int) (n i64)) -> bool !ffi
+    (or (fx= n 0)
+        (let* ((lib (c-ro-dlopen so 2)) (used (and (not (= lib 0)) (lib-use lib c)))
+               (gone (and (not (= lib 0)) (fx= (c-ro-dlclose lib) 0) (= (c-ro-dlopen so 6) 0))))
+          (and used gone (load-rounds so c (fx- n 1))))))
+
+  ;; Job 8: a direct shell of the loaded library with an open database, and an engine handle of this thread.
+  (def lib-begin ((c int)) -> bool !ffi
+    (let* ((lib (ffi-read-ptr c 48)) (sh (shell-keep c (lib-shell lib c "adm_shell_create_direct"))) (db (lib-open lib c sh))
+           (h (call-c-fn (c-fn () -> i64) (c-ro-dlsym lib "adm_open_r1"))))
+      (ffi-write-ptr c 64 db) (ffi-write-i64 c 72 h)
+      (and (not (= db 0)) (fx> h 0))))
+
+  ;; Job 9: a call with this handle that runs out of memory, whose error stays pending.
+  (def lib-error ((c int)) -> bool !ffi
+    (let ((lib (ffi-read-ptr c 48)) (n 4000000))
+      (with-scratch ((req (tf/xalloc n)))
+        (call-c-fn (c-fn (i64 c-ptr i64) -> i64) (c-ro-dlsym lib "adm_step_r1") (ffi-read-i64 c 72) req n))
+      (not (= (call-c-fn (c-fn () -> c-ptr) (c-ro-dlsym lib "alien_last_error")) 0))))
+
+  ;; Job 10: the end of both shells and of the database, on this thread.
+  (def lib-end ((c int)) -> bool !ffi
+    (let* ((lib (ffi-read-ptr c 48)) (r0 (lib-1 lib "adm_db_close" (ffi-read-ptr c 64)))
+           (r1 (call-c-fn (c-fn (i64) -> i64) (c-ro-dlsym lib "adm_close_r1") (ffi-read-i64 c 72)))
+           (r2 (lib-1 lib "adm_shell_destroy" (ffi-read-ptr c 56))) (r3 (lib-1 lib "adm_shell_destroy" (ffi-read-ptr c 24))))
+      (and (fx= r0 0) (fx= r1 0) (fx= r2 0) (fx= r3 0))))
+
+  ;; Unloading the library ends its runtimes, which would leave keys with destructors in unmapped code. Each load of a sealed
+  ;; one leaves the 512 KiB of address space of its key slab, which is wiped but never unmapped.
+  (def check-unload ((chk int) (c int) (so str) (keys i64)) -> bool (!io !fs-ro !ffi)
+    (progn
+      (tf/chk-ok chk (load-rounds so c 1) "load, use and unload the library")
+      (let ((vm (status-of "VmSize:")) (rss (status-of "VmRSS:")))
+        (tf/chk-ok chk (load-rounds so c 20) "20 loads of the library")
+        (tf/chk-ok chk (fx= (free-keys) keys) (cat "an unloaded library leaves no thread key: " (str (fx- keys (free-keys)))))
+        (tf/chk-ok chk (and (fx<= (fx- (status-of "VmSize:") vm) (if (= (ffi-read-ptr c 8) 0) 2048 12288))
+                            (fx<= (fx- (status-of "VmRSS:") rss) 2048))
+                   "an unloaded library leaves no memory")))))

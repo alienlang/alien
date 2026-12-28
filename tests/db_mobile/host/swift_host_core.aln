@@ -1,0 +1,155 @@
+;;; tests/db_mobile/host/swift_host_core.aln -- Swift source of the stand-in core that swift_host_test.aln links in
+;;; place of the engine.
+
+(module swift_host_core
+  (export core-swift core-lifecycle-swift core-rest-swift)
+
+  ;; The stand-in core. `@c @implementation` makes the compiler compare each signature with the header of the real core.
+  (def core-swift () -> str
+    "import Foundation
+public typealias Text = UnsafePointer<CChar>; public typealias Bytes = UnsafePointer<UInt8>
+public typealias Buffer = UnsafeMutablePointer<UInt8>; public typealias Out = UnsafeMutablePointer<Int32>
+public typealias OutLen = UnsafeMutablePointer<Int>; public typealias OutHandle = UnsafeMutablePointer<OpaquePointer?>
+public typealias OutU64 = UnsafeMutablePointer<UInt64>
+/// The core. Handles are addresses that are never used again, and a call with a closed handle, a handle of the other
+/// kind, or a handle from another thread is recorded in `faults` and refused. A name stays locked while it is open.
+final class Core: @unchecked Sendable {
+  struct Db { let shell: OpaquePointer, name: String; var loss: AdmDurabilityLostFn?, context: UnsafeMutableRawPointer? }
+  let lock = NSRecursiveLock(); var shells: [OpaquePointer: pthread_t] = [:], dbs: [OpaquePointer: Db] = [:]
+  var log: [String] = [], faults: [String] = [], options = \"\", losses: [UInt64] = []
+  var closeStatus: Int32 = 0, destroyStatus: Int32 = 0, answerStatus: Int32 = 0, answerLossLsn: UInt64?
+  var request = Data(), reply = Data(), extra: [Int64] = []
+  func handle() -> OpaquePointer { OpaquePointer(UnsafeMutableRawPointer.allocate(byteCount: 16, alignment: 16)) }
+  /// Run body for a live shell, or for a live database of a live shell, on its own thread.
+  func on(_ handle: OpaquePointer?, db isDb: Bool, anyThread: Bool = false, _ name: String = #function, _ body: () -> Int32) -> Int32 {
+    lock.lock(); defer { lock.unlock() }; log.append(String(name.prefix { $0 != \"(\" }))
+    let shell = isDb ? handle.flatMap { dbs[$0]?.shell } : handle
+    guard let shell = shell, let owner = shells[shell] else { faults.append(\"\\(name) with a stale handle\"); return -99 }
+    guard anyThread || pthread_equal(owner, pthread_self()) != 0 else { faults.append(\"\\(name) on another thread\"); return -98 }
+    return body()
+  }
+  /// Record the request, then return the configured reply, native status, and optional durability callback.
+  func answer(_ q: UnsafeRawPointer?, _ n: Int, _ r: Buffer, _ cap: Int, _ len: OutLen,
+              db handle: OpaquePointer? = nil, _ extra: Int64...) -> Int32 {
+    log.append(\"answered\"); request = q.map { Data(bytes: $0, count: n) } ?? Data(); self.extra = extra
+    guard reply.count <= cap else { return ADM_ERR_CAPACITY_EXCEEDED.rawValue }
+    reply.copyBytes(to: r, count: reply.count); len.pointee = reply.count
+    if let handle, let db = dbs[handle], let lsn = answerLossLsn { db.loss?(db.context, lsn, lsn + 1) }
+    return answerStatus
+  }
+}
+let core = Core()
+@_silgen_name(\"test_faults\") public func testFaults() -> [String] { core.lock.withLock { core.faults } }
+@_silgen_name(\"test_live\") public func testLive() -> [Int] { core.lock.withLock { [core.shells.count, core.dbs.count] } }
+@_silgen_name(\"test_count\") public func testCount(_ name: String) -> Int { core.lock.withLock { core.log.filter { $0 == name }.count } }
+@_silgen_name(\"test_options\") public func testOptions() -> String { core.lock.withLock { core.options } }
+@_silgen_name(\"test_fail\") public func testFail(close: Int32, destroy: Int32) { core.lock.withLock { core.closeStatus = close; core.destroyStatus = destroy } }
+@_silgen_name(\"test_reply\") public func testReply(_ reply: Data) { core.lock.withLock { core.reply = reply } }
+@_silgen_name(\"test_reply_status\") public func testReplyStatus(_ s: Int32, _ l: UInt64?) { core.lock.withLock { core.answerStatus = s; core.answerLossLsn = l } }
+@_silgen_name(\"test_request\") public func testRequest() -> (Data, [Int64]) { core.lock.withLock { (core.request, core.extra) } }
+@_silgen_name(\"test_losses\") public func testLosses(_ lsns: [UInt64]) { core.lock.withLock { core.losses = lsns } }
+")
+
+  ;; Native entry points for shell, open/close, observation, and raw execution.
+  (def core-lifecycle-swift () -> str
+    "@c @implementation public func adm_shell_create(_ c: UnsafePointer<AdmConfig>!, _ out: OutHandle!) -> Int32 {
+  core.lock.withLock { let shell = core.handle(); core.shells[shell] = pthread_self(); out.pointee = shell; return 0 }
+}
+/* A destroy frees the shell even when it reports an error, except for LOCKED while a database is open. */
+@c @implementation public func adm_shell_destroy(_ s: OpaquePointer!) -> Int32 {
+  core.on(s, db: false) {
+    if core.dbs.values.contains(where: { $0.shell == s }) { return ADM_ERR_LOCKED.rawValue }
+    core.shells[s] = nil; return core.destroyStatus
+  }
+}
+/// \"a\" is writable, \"ro\" is degraded, \"gone\" does not exist, and \"status-6\" gives the status -6.
+func opened(_ s: OpaquePointer?, _ n: Text, _ options: String, _ out: OutHandle, _ writable: Out, _ degraded: Out,
+            _ name: String = #function) -> Int32 {
+  core.on(s, db: false, name) {
+    let db = String(cString: n); core.options = \"\\(db) \\(options)\"
+    if db == \"gone\" { return ADM_ERR_NOT_FOUND.rawValue }
+    if db.hasPrefix(\"status\") { return Int32(db.dropFirst(6))! }
+    if core.dbs.values.contains(where: { $0.name == db }) { return ADM_ERR_LOCKED.rawValue }
+    let handle = core.handle(); core.dbs[handle] = Core.Db(shell: s!, name: db)
+    out.pointee = handle; writable.pointee = db == \"a\" ? 1 : 0; degraded.pointee = db == \"ro\" ? 1 : 0; return 0
+  }
+}
+func hex(_ p: Bytes?, _ n: Int) -> String { p.map { UnsafeBufferPointer(start: $0, count: n).map { String($0, radix: 16) }.joined(separator: \",\") } ?? \"nil\" }
+@c @implementation public func adm_db_open(_ s: OpaquePointer!, _ n: Text!, _ w: Int32, _ out: OutHandle!, _ a: Out!, _ b: Out!) -> Int32 { opened(s, n, \"\\(w)\", out, a, b) }
+@c @implementation public func adm_db_open_with_opts2(_ s: OpaquePointer!, _ n: Text!, _ o: UnsafePointer<AdmOpenOptsV2>!,
+    _ out: OutHandle!, _ a: Out!, _ b: Out!) -> Int32 {
+  let o = o.pointee
+  guard o.struct_size == MemoryLayout<AdmOpenOptsV2>.size, o.abi_version == ADM_OPEN_OPTS_V2_VERSION else { return ADM_ERR_BAD_ARG.rawValue }
+  return opened(s, n, \"\\(o.require_writable) \\(o.mmap_override) \\(o.open_verify) \\(o.seg_format_override) \"
+    + hex(o.open_defs_mv, o.open_defs_mv_len), out, a, b)
+}
+@c @implementation public func adm_db_open_sealed(_ s: OpaquePointer!, _ n: Text!, _ w: Int32, _ k: UnsafePointer<AdmSealKeyConfig>!,
+    _ out: OutHandle!, _ a: Out!, _ b: Out!) -> Int32 {
+  let k = k.pointee
+  return opened(s, n, \"\\(w) \" + hex(k.db_id, k.db_id_len) + \" \" + hex(k.dek_atrest, k.dek_atrest_len) + \" \\(k.group_id) \"
+    + hex(k.dek_sync, k.dek_sync_len) + \" \\(k.min_generation)\", out, a, b)
+}
+@c @implementation public func adm_db_close(_ h: OpaquePointer!) -> Int32 {
+  core.on(h, db: true) { let db = core.dbs[h]!; if core.closeStatus != 0 { db.loss?(db.context, 7, 9) }
+    core.dbs[h] = nil; return core.closeStatus }
+}
+@c @implementation public func adm_db_set_durability_lost_cb(_ h: OpaquePointer!, _ f: AdmDurabilityLostFn!, _ c: UnsafeMutableRawPointer!) -> Int32 {
+  core.on(h, db: true) { core.dbs[h]!.loss = f; core.dbs[h]!.context = c; return 0 }
+}
+/* Reports the queued losses, each up to the next LSN. */
+@c @implementation public func adm_db_flush(_ h: OpaquePointer!, _ out: OutU64!) -> Int32 {
+  core.on(h, db: true) { let db = core.dbs[h]!; for lsn in core.losses { db.loss?(db.context, lsn, lsn + 1) }; core.losses = []; return 0 }
+}
+@c @implementation public func adm_db_manifest_generation(_ h: OpaquePointer!, _ out: OutU64!) -> Int32 { core.on(h, db: true) { out.pointee = 42; return 0 } }
+/* Check ADMQ framing so a wrongly sliced request is caught. Record which requests reach the native boundary. */
+@c @implementation public func adm_db_exec_raw(_ h: OpaquePointer!, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int, _ len: OutLen!) -> Int32 {
+  core.on(h, db: true) { len.pointee = 0
+    guard n >= 20, q[0] == 0x41, q[3] == 0x51 else { return ADM_ERR_BAD_ARG.rawValue }
+    return core.answer(q, n, r, cap, len, db: h) }
+}
+@c @implementation public func adm_bridge_emit_hint(_ s: Text!, _ t: Text!, _ g: UInt64, _ f: AdmLiveHintFn!, _ c: UnsafeMutableRawPointer!) -> Int32 {
+  core.lock.withLock { core.log.append(\"adm_bridge_emit_hint\") }
+  guard adm_bridge_validate_store_id(s) == 0, adm_bridge_query_tag_valid(t) else { return ADM_ERR_BAD_ARG.rawValue }
+  f?(c, s, t, g); return 0
+}
+@c @implementation public func adm_shell_random_bytes(_ p: UnsafeMutableRawPointer!, _ n: Int) -> Int32 { p.copyMemory(from: Array(1...UInt8(n)), byteCount: n); return 0 }
+")
+
+  ;; Scalar and buffered native entry points for create, write, checkpoint, and sync.
+  (def core-rest-swift () -> str
+    "@c @implementation public func adm_shell_set_mmap_enabled(_ s: OpaquePointer!, _ on: Bool) -> Int32 { core.on(s, db: false) { 0 } }
+@c @implementation public func adm_shell_mmap_enabled(_ s: OpaquePointer!) -> Bool { core.on(s, db: false) { 1 } == 1 }
+@c @implementation public func adm_shell_detect_class(_ s: OpaquePointer!, _ out: Out!) -> Int32 { core.on(s, db: false) { 0 } }
+@c @implementation public func adm_shell_free_space(_ s: OpaquePointer!, _ out: OutU64!) -> Int32 { core.on(s, db: false) { out.pointee = 5000; return 0 } }
+@c @implementation public func adm_db_profile_level(_ s: OpaquePointer!) -> Int32 { core.on(s, db: false) { 3 } }
+@c @implementation public func adm_db_destroy(_ s: OpaquePointer!, _ n: Text!) -> Int32 { core.on(s, db: false) { 0 } }
+@c @implementation public func adm_db_create(_ s: OpaquePointer!, _ n: Text!, _ mode: Int32, _ heap: UInt64, _ q: Bytes!, _ qn: Int,
+    _ r: Buffer!, _ cap: Int, _ len: OutLen!) -> Int32 { core.on(s, db: false) { core.answer(q, qn, r, cap, len, Int64(mode), Int64(heap)) } }
+@c @implementation public func adm_db_create_sealed(_ s: OpaquePointer!, _ n: Text!, _ mode: Int32, _ heap: UInt64,
+    _ k: UnsafePointer<AdmSealKeyConfig>!, _ q: Bytes!, _ qn: Int, _ r: Buffer!, _ cap: Int, _ len: OutLen!) -> Int32 {
+  core.on(s, db: false) { core.answer(q, qn, r, cap, len, Int64(mode), Int64(heap), Int64(k.pointee.dek_atrest[0])) }
+}
+@c @implementation public func adm_db_request_ckpt_cancel(_ h: OpaquePointer!) { _ = core.on(h, db: true, anyThread: true) { 0 } }
+@c @implementation public func adm_db_set_seg_format(_ h: OpaquePointer!, _ format: Int32) -> Int32 { core.on(h, db: true) { 0 } }
+@c @implementation public func adm_db_mapped_segment_count(_ h: OpaquePointer!) -> UInt32 { UInt32(bitPattern: core.on(h, db: true) { 0 }) }
+@c @implementation public func adm_db_maintain_checkpoint(_ h: OpaquePointer!, _ r: Buffer!, _ cap: Int, _ len: OutLen!) -> Int32 {
+  core.on(h, db: true) { core.answer(nil, 0, r, cap, len, db: h) }
+}
+@c @implementation public func adm_db_write_raw(_ h: OpaquePointer!, _ q: Bytes!, _ n: Int, _ flush: Int32, _ r: Buffer!, _ cap: Int,
+    _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(q, n, r, cap, len, db: h, Int64(flush)) } }
+@c @implementation public func adm_db_sync_seal(_ h: OpaquePointer!, _ dir: Int32, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int,
+    _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(q, n, r, cap, len, 1, Int64(dir)) } }
+@c @implementation public func adm_db_sync_open(_ h: OpaquePointer!, _ dir: Int32, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int,
+    _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(q, n, r, cap, len, 2, Int64(dir)) } }
+@c @implementation public func adm_db_sync_step_durable(_ h: OpaquePointer!, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int,
+    _ len: OutLen!) -> Int32 { core.on(h, db: true) { core.answer(q, n, r, cap, len, db: h) } }
+@c @implementation public func adm_db_sync_pass_sealed(_ h: OpaquePointer!, _ peer: Text!, _ pass: Int64, _ trips: Int64, _ r: Buffer!,
+    _ cap: Int, _ len: OutLen!, _ kind: Out!, _ skew: Out!) -> Int32 {
+  core.on(h, db: true) { kind.pointee = 6; skew.pointee = 1; return core.answer(peer, strlen(peer), r, cap, len, pass, trips) }
+}
+@c @implementation public func adm_db_sync_step_sealed(_ h: OpaquePointer!, _ role: Int32, _ peer: Text!, _ q: Bytes!, _ n: Int, _ ms: Int64,
+    _ rows: Int64, _ r: Buffer!, _ cap: Int, _ len: OutLen!, _ kind: Out!, _ skew: Out!) -> Int32 {
+  core.on(h, db: true) { kind.pointee = 5; skew.pointee = 1
+    return core.answer(q, n, r, cap, len, Int64(role), Int64(strlen(peer)), ms, rows) }
+}
+"))

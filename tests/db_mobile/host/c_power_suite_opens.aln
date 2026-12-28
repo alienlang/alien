@@ -1,0 +1,141 @@
+;;; tests/db_mobile/host/c_power_suite_opens.aln -- Opens that must stop or write nothing: failed flushes, torn log
+;;; headers, deferred and read-only opens.
+
+(module c_power_suite_opens
+  (import adm_test_ffi :as tf)
+  (import posix_fault_engine :as eng)
+  (import c_power_suite_journal :only (Ev ev-kind ev-path recorded))
+  (import c_power_suite_disk :only (File file-seen Disk disk-files base-of zeros after restore after-all
+                                    created-disk with-bytes))
+  (import c_power_suite_sessions :only (Setup make-setup setup-e setup-dir setup-seal setup-mode setup-level title
+                                        close-if-open open-as try-open session session-on created all-shown))
+  (import c_power_suite_rules :only (Told told-wrote order-before nothing seek-event slot-write-p))
+  (import c_power_suite_crashes :only (stopped killed-once killed-again))
+  (export flush-fails torn-header deferred read-only)
+
+  (extern-c raw-open "adm_db_open" ((sh c-ptr) (name c-str) (rw i32) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
+  (extern-c raw-close "adm_db_close" ((db c-ptr)) -> i32)
+
+  ;; True when the events write no slot and neither write nor create a log.
+  (def- untouched ((evs (list Ev))) -> bool
+    (or (null evs)
+        (and (not (and (or (fx= (ev-kind (car evs)) 87) (fx= (ev-kind (car evs)) 67))
+                       (or (tf/str-starts-with (base-of (ev-path (car evs))) "manifest.") (tf/str-starts-with (base-of (ev-path (car evs))) "log-"))))
+             (untouched (cdr evs)))))
+  ;; Give f disk d and a shell of its own, since a failed flush locks a database for the rest of its shell.
+  (def- fresh ((chk int) (u Setup) (d Disk) (f (fn (Setup) bool (!io !ffi)))) -> bool (!io !fs-ro !ffi !try)
+    (restore (setup-dir u) d)
+    (let* ((e (eng/shell-open chk (setup-dir u) nil "power: second shell")) (ok (funcall f (make-setup e (setup-dir u) (setup-seal u) (setup-mode u) (setup-level u)))))
+      (tf/set-word! 3 0) (eng/shell-close chk e "power: second shell close") ok))
+  ;; True when an open with require_writable rw has status rc, and a database exactly when that is 0. It is then read-only with
+  ;; degraded durability and shows the rows ns.
+  (def- opens-as ((v Setup) (rw i64) (rc i64) (ns (list i64)) (out int)) -> bool !ffi
+    (let* ((got (open-as v rw out)) (db (ffi-read-ptr out 0))
+           (ok (if (= db 0) (not (fx= rc 0)) (and (fx= rc 0) (fx= (ffi-read-i32 out 8) 0) (fx= (ffi-read-i32 out 12) 1) (all-shown (setup-e v) db ns)))))
+      (close-if-open db)
+      (and ok (fx= got rc))))
+  ;; True when an open of disk d with require_writable rw fails with PERSIST_FAILED and gives no database, because the flush of
+  ;; `what` (word 3 of pw-sync) fails. The next open that does not need to write reads every written row, and one that does gets
+  ;; DURABILITY_UNAVAILABLE. None of the three changes a slot or a log.
+  (def- stops-as ((chk int) (u Setup) (d Disk) (s Told) (what i64) (rw i64)) -> bool (!io !fs-ro !ffi !try)
+    (fresh chk u d
+      (lambda ((v Setup))
+        (let* ((out (tf/xalloc 24)) (ns (map-keys (told-wrote s)))
+               (r (recorded (lambda () (progn (tf/set-word! 3 what)
+                                              (let ((first (opens-as v rw -7 nil out)))
+                                                (tf/set-word! 3 0)
+                                                (and first (opens-as v 0 0 ns out) (opens-as v 1 -8 nil out))))))))
+          (tf/xfree out) (and (car r) (untouched (cdr r)))))))
+  (def- open-stops ((chk int) (u Setup) (d Disk) (s Told) (what i64)) -> bool (!io !fs-ro !ffi !try)
+    (and (stops-as chk u d s what 1) (stops-as chk u d s what 0)))
+  ;; Every file that an open flushes first: the slot that a killed open wrote and did not flush, the log with a killed session's
+  ;; rows, and that log and an older one after two sessions of an older build.
+  (def flush-fails ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((d0 (created-disk (created u))) (e (seek-event d0 (cdr (session u (list 500))) (nothing) nil))
+           (a (killed-once u d0)) (b (killed-again u a)))
+      (tf/chk-ok chk (and (not (null (cdr e))) (open-stops chk u (after (car (car e)) (car (cdr e))) (nothing) 1)) "power: an open stops when the flush of its slot fails")
+      (tf/chk-ok chk (open-stops chk u (car (car a)) (cdr (car a)) 2) "power: an open stops when the flush of its log fails")
+      (tf/chk-ok chk (and (open-stops chk u (car (car b)) (cdr (car b)) 2) (open-stops chk u (car (car b)) (cdr (car b)) 3)) "power: an open stops when the flush of any listed log fails")))
+  ;; Status of an open of disk d with other bytes in file p, 1 for a broken promise. An open that succeeds shows row 1 and deletes
+  ;; the file, and the next open succeeds too. One that fails writes, creates and deletes nothing.
+  (def- open-with ((u Setup) (d Disk) (p str) (bytes str)) -> i64 (!io !fs-ro !ffi !try)
+    (restore (setup-dir u) (with-bytes d p bytes))
+    (let* ((out (tf/xalloc 24)) (r (recorded (lambda () (row-one u out)))) (rc (ffi-read-i32 out 16))
+           (ok (if (fx= rc 0) (and (car r) (not (tf/file-exists-p p)) (row-one u out)) (and (null (cdr r)) (tf/file-exists-p p)))))
+      (tf/xfree out) (if ok rc 1)))
+  ;; True when an open for writing succeeds and shows row 1. Its status goes to byte 16 of out.
+  (def- row-one ((u Setup) (out int)) -> bool !ffi
+    (let* ((rc (try-open u out)) (db (ffi-read-ptr out 0)) (ok (and (fx= rc 0) (eng/row-is (setup-e u) db 1 (title 1) 1))))
+      (close-if-open db)
+      (ffi-write-i32 out 16 rc) ok))
+  ;; First length from k on at which a cut in the write of header h keeps the database shut, -1 for none. The rest of the file
+  ;; is missing or zero.
+  (def- shut-at ((u Setup) (d Disk) (p str) (h str) (k i64)) -> i64 (!io !fs-ro !ffi !try)
+    (let ((n (len h)))
+      (cond ((fx> k n) -1)
+            ((and (fx= (open-with u d p (sub h 0 k)) 0) (fx= (open-with u d p (cat (sub h 0 k) (zeros (fx- n k)))) 0)) (shut-at u d p h (fx+ k 1)))
+            (t k))))
+  ;; The log of ks that m does not have.
+  (def- new-log ((ks (list str)) (m (map str File))) -> str
+    (cond ((null ks) "") ((and (tf/str-starts-with (base-of (car ks)) "log-") (not (has m (car ks)))) (car ks)) (t (new-log (cdr ks) m))))
+  ;; True when an open of disk d with other bytes in file p ends with status rc, and keeps the rules of open-with.
+  (def- gives ((u Setup) (d Disk) (p str) (bytes str) (rc i64)) -> bool (!io !fs-ro !ffi !try) (fx= (open-with u d p bytes) rc))
+  ;; An open is cut while it writes the header of its new log, which no slot names yet: every part of the header may be there.
+  ;; A longer file with a damaged header may hold rows, and stays refused. So does a whole header that is not right for this log:
+  ;; its checksum is good, so no power cut made it.
+  (def torn-header ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((d (created-disk (created u))) (a (session-on u d (list 1))) (d1 (after-all d (cdr a)))
+           (b (session-on u d1 (list 500))) (d2 (car (car (seek-event d1 (cdr b) (nothing) nil)))) (p (new-log (map-keys (disk-files d2)) (disk-files d1)))
+           (h (file-seen (get (disk-files d2) p))) (at (shut-at u d2 p h 0)))
+      (tf/chk-ok chk (and (car a) (car b) (not (equal p "")) (fx= (len h) (if (= (setup-seal u) 0) 36 100))) "power: a new log that no slot names")
+      (tf/chk-ok chk (fx= at -1) (cat "power: a new log with " (str at) " bytes of its header keeps the database shut"))
+      (if (= (setup-seal u) 0) t
+        (progn
+          (tf/chk-ok chk (gives u d2 p (cat (sub h 0 60) (zeros 41)) -6) "power: a longer log with a damaged header is refused")
+          (tf/chk-ok chk (gives u d2 p (cat (sub h 0 96) (bytes-u32 (fxxor (bytes-u32-at h 96) 1))) 0) "power: a header with a wrong checksum is an empty log")
+          (tf/chk-ok chk (gives u d2 p (sub (file-seen (get (disk-files d1) (new-log (map-keys (disk-files d1)) (map)))) 0 100) -6) "power: the header of another log is refused")
+          (tf/chk-ok chk (and (gives u d2 p (header-with h 4 2) -6) (gives u d2 p (header-with h 5 1) -6) (gives u d2 p (header-with h 6 2) -6) (gives u d2 p (header-with h 6 0) -6))
+            "power: a whole header of another version, role or suite is refused")
+          (tf/chk-ok chk (and (gives u d2 p (header-with h 8 (fxxor (byte h 8) 1)) -6) (gives u d2 p (header-with h 80 (fxxor (byte h 80) 1)) -18))
+            "power: a whole header of another database or with a wrong tag is refused")))))
+  ;; Header h with byte i set to b and a checksum that fits.
+  (def- header-with ((h str) (i i64) (b i64)) -> str
+    (let ((x (cat (sub h 0 i) (bytes-byte b) (sub h (fx+ i 1) 96)))) (cat x (bytes-u32 (bytes-crc32c x 0 96)))))
+
+  ;; First filename the events flush, or first slot they write, "" for none.
+  (def- first-name ((evs (list Ev)) (slot bool)) -> str
+    (cond ((null evs) "") ((if slot (slot-write-p (car evs)) (fx= (ev-kind (car evs)) 83)) (base-of (ev-path (car evs))))
+          (t (first-name (cdr evs) slot))))
+  ;; An open after a checkpoint leaves its new log and slot to the first change. That change first flushes the selected slot,
+  ;; and fails before it writes anything when this flush fails.
+  (def deferred ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((d (created-disk (created u))) (a (session-on u d (list 1 200))) (d1 (after-all d (cdr a)))
+           (b (session-on u d1 (list 500 2))) (f (seek-event d1 (cdr b) (nothing) "stop")) (slot (first-name (cdr f) t)) (out (tf/xalloc 24)))
+      (tf/chk-ok chk (and (car a) (car b) (equal (first-name (cdr b) t) slot) (untouched (cdr (recorded (lambda () (progn (restore (setup-dir u) d1) (raw-close (progn (try-open u out) (ffi-read-ptr out 0))) t)))))) "power: a deferred open writes nothing")
+      (tf/chk-ok chk (and (not (equal slot "")) (equal (first-name (cdr f) nil) (if (equal slot "manifest.0") "manifest.1" "manifest.0")) (equal (order-before (disk-files d1) (car (car f)) (cdr f)) "")) "power: the first change flushes the selected slot first")
+      (tf/chk-ok chk
+        (fresh chk u d1
+          (lambda ((v Setup))
+            (let* ((rc (try-open v out)) (db (ffi-read-ptr out 0)) (r (recorded (lambda () (progn (tf/set-word! 3 1) (eng/write-row (setup-e v) db 2 (title 2) 2 nil))))))
+              (tf/set-word! 3 0)
+              (close-if-open db)
+              (and (fx= rc 0) (not (car r)) (untouched (cdr r))))))
+        "power: the first change stops when the flush of the slot fails")
+      (tf/xfree out) t))
+
+  ;; A read-only open shows the row that a killed process left unflushed. It flushes nothing, and calls only the two rows
+  ;; flushed that its manifest calls durable.
+  (def read-only ((chk int) (u Setup)) -> bool (!io !fs-ro !ffi !try)
+    (let* ((d (created-disk (created u))) (a (session-on u d (list 1 3)))
+           (b (stopped u (after-all d (cdr a)) (nothing) (list 2 500) nil)) (out (tf/xalloc 24)))
+      (restore (setup-dir u) (car (car b)))
+      (eng/set-readonly (setup-e u) t)
+      (tf/mem-set out 0 24)
+      (let ((r (recorded
+                 (lambda ()
+                   (let* ((rc (raw-open (eng/engine-shell (setup-e u)) "power" 0 out (ffi-ptr-add out 8) (ffi-ptr-add out 12))) (db (ffi-read-ptr out 0))
+                          (ok (and (fx= rc 0) (fx= (ffi-read-i32 out 8) 0) (eng/row-is (setup-e u) db 2 (title 2) 2) (= (eng/flushed-count (setup-e u) db) 2))))
+                     (close-if-open db)
+                     ok)))))
+        (eng/set-readonly (setup-e u) nil) (tf/xfree out)
+        (tf/chk-ok chk (and (car a) (car r) (equal (first-name (cdr r) nil) "") (untouched (cdr r))) "power: a read-only open flushes nothing and says so")))))

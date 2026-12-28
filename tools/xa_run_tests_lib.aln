@@ -2273,6 +2273,30 @@
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.
+  (def- xrt-fmt-check-test-files-21 () -> (list str)
+    (list
+      "tests/db_mobile/host/c_core_reopen_cycles.aln"
+      "tests/db_mobile/host/c_core_reopen_damage.aln"
+      "tests/db_mobile/host/c_core_reopen_jobs.aln"
+      "tests/db_mobile/host/c_core_reopen_kit.aln"
+      "tests/db_mobile/host/c_core_reopen_library.aln"
+      "tests/db_mobile/host/c_core_reopen_proc.aln"
+      "tests/db_mobile/host/c_core_reopen_statuses.aln"
+      "tests/db_mobile/host/c_core_reopen_threads.aln"
+      "tests/db_mobile/host/c_power_suite_crashes.aln"
+      "tests/db_mobile/host/c_power_suite_disk.aln"
+      "tests/db_mobile/host/c_power_suite_journal.aln"
+      "tests/db_mobile/host/c_power_suite_opens.aln"
+      "tests/db_mobile/host/c_power_suite_rescue.aln"
+      "tests/db_mobile/host/c_power_suite_rules.aln"
+      "tests/db_mobile/host/c_power_suite_sessions.aln"
+      "tests/db_mobile/host/c_power_suite_trailing.aln"
+      "tests/db_mobile/host/swift_host_core.aln"
+      "tests/db_mobile/host/swift_host_driver.aln"
+      "tests/db_mobile/host/swift_host_native.aln"
+      "tests/db_mobile/host/swift_host_typed.aln"
+      "tests/db_mobile/host/swift_host_wire.aln"))
+
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)
     (list
       "ext/db_mobile/core/native_aux/aux_bridge.aln"
@@ -2315,7 +2339,8 @@
     (append (xrt-fmt-check-test-files-19)
     (append (xrt-fmt-check-test-files-20)
     (append (xrt-fmt-check-test-files-12b)
-    (xrt-fmt-check-test-files-native-aux)))))))))))))))))))))))
+    (append (xrt-fmt-check-test-files-21)
+    (xrt-fmt-check-test-files-native-aux))))))))))))))))))))))))
 
   ;; Use the shared library package dispatcher for selector-based jobs.
   (def- pkg-job ((label str) (selectors (list str))) -> XrtLibJobSpec

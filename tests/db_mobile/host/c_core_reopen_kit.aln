@@ -1,0 +1,172 @@
+;;; tests/db_mobile/host/c_core_reopen_kit.aln -- Contexts, shells, databases and whole shell lives that the reopen
+;;; topics share.
+
+(module c_core_reopen_kit
+  (import adm_test_ffi :as tf)
+  (import adm_test_threads :as th)
+  (import c_core_int_helpers :as h)
+  (import adm_abi :only (abi-off))
+  (import c_core_shared.int_api :as api)
+  (export ctx-new ctx-free loop-ops shell-new create-table scratch-free with-scratch db-create db-open db-write
+          write-ok found db-use use-and-close visit end-life life until-stopped open-if-shell lives shell-keep
+          open-to ctx-at)
+
+  (extern-c c-ro-sh-dir "adm_shell_create_direct" ((cfg c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-ro-sh-ops "adm_shell_create_with_ops" ((cfg c-ptr) (ops c-ptr) (out c-ptr)) -> i32)
+  (extern-c c-ro-create-s "adm_db_create_sealed"
+            ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (sc c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c c-ro-open-s "adm_db_open_sealed"
+            ((sh c-ptr) (nm c-str) (rw i32) (sc c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+  (extern-c c-ro-open-r1 "adm_open_r1" () -> i64)
+  (extern-c c-ro-close-r1 "adm_close_r1" ((h i64)) -> i64)
+
+  ;; A context block: 0 AdmConfig, 8 seal keys (0: none), 16 next primary key, 24 a shell, 32 last step that failed, 40 a cell
+  ;; whose word 0 ends the endless jobs and whose word 1 counts their rounds. A context serves one thread at a time. The jobs that
+  ;; use a loaded library keep it in 48, a second shell in 56, a database in 64 and an engine handle in 72.
+  (def ctx-new ((dir str) (sealed bool)) -> int !ffi
+    (let ((c (tf/xalloc 80)) (cfg (tf/xalloc 32)))
+      (ffi-write-ptr cfg 0 (tf/xalloc-cstr (cat dir "/AlienDB-Mobile-v1")))
+      (ffi-write-ptr cfg 8 (tf/xalloc-cstr dir))
+      (ffi-write-ptr c 0 cfg)
+      (ffi-write-i64 c 16 1)
+      (ffi-write-ptr c 40 (th/cell-new))
+      (if sealed
+        (let ((k (tf/xalloc 64)))
+          (ffi-write-ptr k 0 (tf/xalloc-bytes "0123456789abcdef0123456789ABCDEF")) (ffi-write-u64 k 8 32)
+          (ffi-write-ptr k 16 (tf/xalloc-bytes "fedcba9876543210FEDCBA9876543210")) (ffi-write-u64 k 24 32)
+          (ffi-write-ptr c 8 k))
+        nil)
+      c))
+
+  ;; Releases the context block and all it holds.
+  (def ctx-free ((c int)) -> i64 !ffi
+    (let ((cfg (ffi-read-ptr c 0)) (k (ffi-read-ptr c 8)))
+      (th/cell-free (ffi-read-ptr c 40))
+      (tf/xfree (ffi-read-ptr cfg 0)) (tf/xfree (ffi-read-ptr cfg 8)) (tf/xfree cfg)
+      (if (= k 0) 0 (progn (tf/xfree (ffi-read-ptr k 0)) (tf/xfree (ffi-read-ptr k 16)) (tf/xfree k)))
+      (tf/xfree c)))
+
+  ;; The table of the linked engine, which the first shell of the process, one with a worker thread, leaves in word 1 of the suites.
+  (def loop-ops () -> int !ffi (tf/word 1))
+
+  ;; A new shell of the given kind (0 worker thread, 1 direct, 2 serve loop), or 0.
+  (def shell-new ((c int) (kind i64)) -> int !ffi
+    (let* ((out (tf/xalloc 8)) (cfg (ffi-read-ptr c 0))
+           (rc (case kind ((0) (api/c-sh-new cfg out)) ((1) (c-ro-sh-dir cfg out)) (else (c-ro-sh-ops cfg (loop-ops) out))))
+           (sh (if (fx= rc 0) (ffi-read-ptr out 0) 0)))
+      (if (and (fx= kind 0) (not (= sh 0)) (= (loop-ops) 0)) (tf/set-word! 1 (h/engine-ops sh)) 0)
+      (tf/xfree out)
+      sh))
+
+  ;; Create a normal-durability database with an 8 MiB heap, using the caller's native buffers.
+  (def create-table ((sh int) (nm str) (k int) (rq int) (n i64) (rp int) (rl int)) -> bool !ffi
+    (fx= (if (= k 0) (api/c-db-create sh nm 1 8388608 rq n rp 4194304 rl)
+           (c-ro-create-s sh nm 1 8388608 k rq n rp 4194304 rl)) 0))
+
+  ;; Allocate the caller's scratch left to right and free it in the same order after the last operation.
+  ;; The tiny scope is for probes returning normally, not for thread jobs that keep a buffer after returning.
+  (def- native-frees (bindings)
+    (cond
+      ((null bindings) nil)
+      ((pairp bindings)
+       (let ((b (car bindings)))
+         (if (and (pairp b) (symbolp (car b)) (not (null (car b))) (pairp (cdr b)) (null (cddr b)))
+           (cons (list 'scratch-free (car b)) (native-frees (cdr bindings)))
+           (error "with-scratch: expected (symbol expr) binding"))))
+      (t (error "with-scratch: expected a proper binding list"))))
+
+  ;; Keep the macro expansion in this driver's scope.
+  (def scratch-free ((p int)) -> i64 !ffi (tf/xfree p))
+
+  ;; Require at least one scratch buffer before generating the scope and its cleanup.
+  (defmacro with-scratch (bindings &rest body)
+    (if (pairp bindings)
+      (let ((frees (native-frees bindings)))
+        `(let* (,@bindings (result# (progn ,@body))) ,@frees result#))
+      (error "with-scratch: expected a nonempty binding list")))
+
+  ;; Creates database nm with one table; true iff it succeeded.
+  (def db-create ((c int) (sh int) (nm str)) -> bool !ffi
+    (let ((req (h/build-create-2col-ext "notes" "body" 0 0 nil 0 1 1 8388608 1 "saltsalt")))
+      (with-scratch ((rq (tf/xalloc-bytes req)) (rp (tf/xalloc 4194304)) (rl (tf/xalloc 8)))
+        (create-table sh nm (ffi-read-ptr c 8) rq (len req) rp rl))))
+
+  ;; Issue the same writable open from the plain, keyed, and open-with-definitions fixtures.
+  (def- open-native ((sh int) (nm str) (k int) (opts int) (out int) (fl int)) -> i64 !ffi
+    (let ((d (ffi-ptr-add fl 4)))
+      (cond ((not (= k 0)) (c-ro-open-s sh nm 1 k out fl d))
+            ((= opts 0) (api/c-db-open sh nm 1 out fl d))
+            (t (api/c-db-open2 sh nm opts out fl d)))))
+
+  ;; Opens database nm for writing; its handle, or 0.
+  (def db-open ((c int) (sh int) (nm str)) -> int !ffi
+    (with-scratch ((out (tf/xalloc 8)) (fl (tf/xalloc 8)))
+      (if (fx= (open-native sh nm (ffi-read-ptr c 8) 0 out fl) 0) (ffi-read-ptr out 0) 0)))
+
+  ;; Writes row pk; the status of the call, or 1 when the engine refused the row.
+  (def db-write ((db int) (pk i64) (val str)) -> i64 !ffi
+    (let ((req (h/build-write-2col-row pk val 1073741824 -1)))
+      (with-scratch ((rq (tf/xalloc-bytes req)) (rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+        (let ((rc (api/c-db-write db rq (len req) 0 rp 65536 rl)))
+          (cond ((not (fx= rc 0)) rc) ((write-ok rp rl) 0) (t 1))))))
+
+  ;; Native writes are successful only when the reply within the 64 KiB scratch reports success.
+  (def write-ok ((rp int) (rl int)) -> bool !ffi (tf/admr-ok-status rp (tf/read-size-bounded rl 65536)))
+
+  ;; Exact point lookup with the caller's 64 KiB scratch.
+  (def found ((db int) (pk i64) (rp int) (rl int)) -> bool !ffi
+    (let ((got (h/op-get-pk-found db pk rp 65536 rl))) (and (car got) (cdr got))))
+
+  ;; Writes the next row and reads it back.
+  (def db-use ((c int) (db int)) -> bool !ffi
+    (let ((pk (ffi-read-i64 c 16)))
+      (with-scratch ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+        (ffi-write-i64 c 16 (fx+ pk 1))
+        (let* ((wrote (fx= (db-write db pk "row") 0)) (got (found db pk rp rl))) (and wrote got)))))
+
+  ;; Use and close an open database, returning the original open, use or close step code on failure.
+  (def use-and-close ((c int) (db int) (busy bool)) -> i64 !ffi
+    (cond ((= db 0) 2) ((not (if busy (until-stopped c db) (db-use c db))) 3) ((fx= (api/c-db-close db) 0) 0) (t 4)))
+
+  ;; Opens database nm in shell sh, uses it and closes it; 0, or the number of the step that failed.
+  (def visit ((c int) (sh int) (nm str)) -> i64 !ffi
+    (if (= sh 0) 1 (use-and-close c (db-open c sh nm) nil)))
+
+  ;; Destroy a shell only after the earlier steps succeeded; do not mask their failure code.
+  (def end-life ((sh int) (rc i64)) -> i64 !ffi
+    (cond ((not (fx= rc 0)) rc) ((fx= (api/c-sh-del sh) 0) 0) (t 5)))
+
+  ;; A whole life of a shell: create, visit, destroy; 0, or the number of the step that failed.
+  (def life ((c int) (kind i64)) -> i64 !ffi
+    (let ((sh (shell-new c kind))) (end-life sh (visit c sh "a"))))
+
+  ;; Attaches this thread to the engine and detaches it, by the thread_detach entry of the engine table; true iff both succeed.
+  (def- attach-detach () -> bool !ffi
+    (and (fx= (c-ro-close-r1 (c-ro-open-r1)) 0) (fx= (call-c-fn (c-fn () -> i32) (ffi-read-ptr (loop-ops) (abi-off "AdmEngineOps" "thread_detach"))) 0)))
+
+  ;; Uses db, or with db 0 attaches and detaches this thread, until the cell of the context says stop, counting the rounds.
+  (def until-stopped ((c int) (db int)) -> bool !ffi
+    (let ((cell (ffi-read-ptr c 40)))
+      (or (not (= (th/cell-get cell 0) 0))
+          (and (if (= db 0) (attach-detach) (db-use c db))
+               (progn (th/cell-add! cell 1 1) (until-stopped c db))))))
+
+  ;; Failed shell creation leaves no handle to visit.
+  (def open-if-shell ((c int) (sh int) (nm str)) -> int !ffi (if (= sh 0) 0 (db-open c sh nm)))
+
+  ;; Lives i to n - 1 on this thread; the first failing one times 10 plus its step, or 0.
+  (def lives ((c int) (kind i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx= i n) 0 (let ((r (life c kind))) (if (fx= r 0) (lives c kind (fx+ i 1) n) (fx+ (fx* 10 i) r)))))
+
+  ;; Keeps sh as the shell of the context.
+  (def shell-keep ((c int) (sh int)) -> int !ffi (ffi-write-ptr c 24 sh) sh)
+
+  ;; Opens database nm with search definitions; its handle, or the status of the call when that is not 0.
+  (def open-to ((c int) (sh int) (nm str) (defs str)) -> int !ffi
+    (with-scratch ((out (tf/xalloc 8)) (fl (tf/xalloc 8)) (o (api/new-open-opts2 1 0 0 0)) (d (tf/xalloc-bytes defs)))
+      (api/open-defs2! o d (len defs))
+      (let ((rc (open-native sh nm (ffi-read-ptr c 8) (if (fx= (len defs) 0) 0 o) out fl)))
+        (if (fx= rc 0) (ffi-read-ptr out 0) rc))))
+
+  ;; Context i of the list cs.
+  (def ctx-at ((cs (list int)) (i i64)) -> int (let ((c (nth i cs))) c)))
