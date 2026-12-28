@@ -1,0 +1,330 @@
+;;; Calls libalien_embed_cuda.so on the stand-in: presets, refused configurations, the life of a slot and its lease, the
+;;; caller's context, and what a failed driver call leaves behind.
+;;; m34_embed_cuda_pure_aln_test.aln builds it, runs it and pins the number of checks.
+;;; Usage: embed_abi_driver <layout file> <target>
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+(import w36_pure_drivers.c_layout :as c)
+(import cuda_abi_drivers.standin :as g)
+
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-qwen-06b "ae_config_init_qwen3_embed_0_6b" ((cfg c-ptr)) -> void)
+(extern-c c-qwen-4b "ae_config_init_qwen3_embed_4b" ((cfg c-ptr)) -> void)
+(extern-c c-roberta "ae_config_init_roberta_large" ((cfg c-ptr)) -> void)
+(extern-c c-siglip "ae_config_init_siglip2_so400m_384" ((cfg c-ptr)) -> void)
+(extern-c c-qwen-vl "ae_config_init_qwen3_vl_8b" ((cfg c-ptr)) -> void)
+(extern-c c-options "ae_runtime_opts_default" ((opts c-ptr)) -> void)
+(extern-c c-create "ae_engine_create" ((cfg c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c c-weights "ae_engine_load_synthetic_test_only" ((e c-ptr) (seed u64) (err c-ptr)) -> i32)
+(extern-c c-warmup "ae_engine_warmup_graphs" ((e c-ptr) (err c-ptr)) -> i32)
+(extern-c c-acquire "ae_engine_acquire_slot" ((e c-ptr) (lease c-ptr) (view c-ptr) (err c-ptr)) -> i32)
+(extern-c c-hbm "ae_engine_get_hbm_stats" ((e c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c c-destroy "ae_engine_destroy" ((e c-ptr)) -> void)
+(extern-c c-destroy-elsewhere "destroy_elsewhere" ((e c-ptr)) -> i64)
+
+;; The layout of the header, whether structs over 16 bytes go by value on the stack (x86-64) or by address (AArch64), and
+;; the AeError that every call gets.
+(struct Abi (rows (map str (pair i64 i64))) (stacked bool) (err int))
+
+;; ---- C structs ----
+
+;; A block of exactly the size of a type, full of 0x5a, so an output that is not written shows.
+(def- blank ((a Abi) (type str)) -> int !ffi (k/dirty (c/const (Abi-rows a) (cat "sizeof " type)) 90))
+(def- get-in ((a Abi) (p int) (member str)) -> int !ffi (c/get-field (Abi-rows a) p member))
+(def- put-in! ((a Abi) (p int) (member str) (v int)) -> i64 !ffi (c/set-field! (Abi-rows a) p member v))
+(def- status ((a Abi) (name str)) -> i64 (c/const (Abi-rows a) name))
+
+;; A configuration that a preset filled, with each (member . value) of vs changed.
+(def- preset ((a Abi) (kind str) (vs (list (pair str int)))) -> int !ffi
+  (let ((p (blank a "AeModelConfig")))
+    (cond ((equal kind "qwen 0.6b") (c-qwen-06b p)) ((equal kind "qwen 4b") (c-qwen-4b p)) ((equal kind "roberta") (c-roberta p))
+          ((equal kind "siglip") (c-siglip p)) (t (c-qwen-vl p)))
+    (c/fill! (Abi-rows a) p vs)))
+(def- options ((a Abi) (vs (list (pair str int)))) -> int !ffi
+  (let ((p (blank a "AeRuntimeOpts"))) (c-options p) (c/fill! (Abi-rows a) p vs)))
+;; One layer of 256, and room for 128 tokens in 8 sequences.
+(def- one-layer () -> (list (pair str int))
+  (list (cons "AeModelConfig.num_layers" 1) (cons "AeModelConfig.hidden_size" 256) (cons "AeModelConfig.num_heads" 4)
+        (cons "AeModelConfig.num_kv_heads" 2) (cons "AeModelConfig.head_dim" 64) (cons "AeModelConfig.intermediate_size" 512)
+        (cons "AeModelConfig.vocab_size" 512) (cons "AeModelConfig.max_ctx" 128) (cons "AeModelConfig.out_dim_max" 256)))
+(def- small-options ((a Abi) (images i64)) -> int !ffi
+  (options a (list (cons "AeRuntimeOpts.max_tokens" 128) (cons "AeRuntimeOpts.max_seqs" 8) (cons "AeRuntimeOpts.max_images" images)
+                   (cons "AeRuntimeOpts.max_raw_patches" 64) (cons "AeRuntimeOpts.max_vis_tokens" 16))))
+
+;; ---- Calls ----
+
+;; Number of the caller's context.
+(def- CALLER () -> i64 47806)
+;; Whether the caller's context is current again.
+(def- restored? () -> bool !ffi (and (= (g/current) (g/context (CALLER))) (fx= (g/depth) 0)))
+
+;; Checks the status rc of a call against the one called want. The call either left the AeError alone or stored rc in it
+;; with a terminated message, which is empty for AE_OK only. The next call gets a blank one again.
+(def- call! ((a Abi) (what str) (want str) (rc i64)) -> bool !ffi
+  (let* ((err (Abi-err a)) (n (c/const (Abi-rows a) "sizeof AeError")) (at-msg (fx- n 256))
+         (msg (if (k/filled? err 90 0 n) nil (terminated (+ err at-msg) 0))))
+    (k/chk! (cat what ": want " want ", got " (str rc)) (fx= rc (status a want)))
+    (k/chk! (cat what ": error record")
+      (or (k/filled? err 90 0 n)
+          (and (= (get-in a err "AeError.code") rc) (not (null msg)) (equal (fx= (or msg 0) 0) (fx= rc 0)))))
+    (k/fill-byte! err 90 n)
+    t))
+;; Length of the string at p, or nil when its 256 bytes hold no terminator.
+(def- terminated ((p int) (i i64)) -> (? i64) !ffi
+  (cond ((fx= i 256) nil) ((fx= (ffi-read-u8 p i) 0) i) (t (terminated p (fx+ i 1)))))
+
+;; Status of an export that takes an AeSlotLease by value after the engine, then x and y. The 24 bytes go on the stack
+;; behind the register arguments on x86-64, and AArch64 passes the address of a copy.
+(def- leased ((a Abi) (name str) (e int) (lease int) (x int) (y int)) -> i64 !ffi
+  (let ((f (c-dlsym 0 name)))
+    (k/chk! (cat name " resolves") (not (= f 0)))
+    (if (Abi-stacked a)
+      (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 u64 u64 u64 u64 u64) -> i32) f e x y 0 0 0
+                 (ffi-read-u64 lease 0) (ffi-read-u64 lease 8) (ffi-read-u64 lease 16))
+      (k/scope (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) f e (k/copy! (k/buf 24) lease 24) x y)))))
+(def- abort ((a Abi) (e int) (lease int)) -> i64 !ffi (leased a "ae_engine_abort_slot" e lease (Abi-err a) 0))
+(def- release ((a Abi) (e int) (lease int)) -> i64 !ffi (leased a "ae_engine_release_slot" e lease (Abi-err a) 0))
+(def- wait ((a Abi) (e int) (lease int) (stats int)) -> i64 !ffi (leased a "ae_engine_wait_slot" e lease stats (Abi-err a)))
+(def- query ((a Abi) (e int) (lease int) (stats int)) -> i64 !ffi (leased a "ae_engine_query_slot" e lease stats (Abi-err a)))
+;; Submits two tokens of one sequence with those flags and that many RGB bytes.
+(def- submit ((a Abi) (e int) (lease int) (flags i64) (rgb int)) -> i64 !ffi
+  (k/scope
+    (leased a "ae_engine_submit_slot" e lease
+      (c/fill! (Abi-rows a) (blank a "AeBatchDesc")
+        (list (cons "AeBatchDesc.struct_size" (status a "sizeof AeBatchDesc"))
+              (cons "AeBatchDesc.abi_version" (status a "AE_ABI_VERSION"))
+              (cons "AeBatchDesc.num_seqs" 1) (cons "AeBatchDesc.num_tokens" 2) (cons "AeBatchDesc.num_images" 0)
+              (cons "AeBatchDesc.flags" flags) (cons "AeBatchDesc.rgb_used_bytes" rgb)))
+      (Abi-err a))))
+
+;; A slot: its lease and its view.
+(struct Slot (lease int) (view int))
+(def- blank-slot ((a Abi)) -> Slot !ffi (make-Slot (blank a "AeSlotLease") (blank a "AeSlotView")))
+(def- acquire ((a Abi) (e int) (x Slot)) -> i64 !ffi (c-acquire e (Slot-lease x) (Slot-view x) (Abi-err a)))
+;; Writes the sequence of tokens first and 1 to the slot.
+(def- fill-slot! ((a Abi) (x Slot) (first i64)) -> bool !ffi
+  (let ((ints! (lambda ((member str) (i i64) (v i64)) -> any (k/w32! (get-in a (Slot-view x) (cat "AeSlotView." member)) i v))))
+    (ints! "cu_seqlens" 0 0) (ints! "cu_seqlens" 1 2) (ints! "token_ids" 0 first) (ints! "token_ids" 1 1)
+    (ints! "pos_ids" 0 0) (ints! "pos_ids" 1 1) (ints! "out_dims" 0 256)
+    t))
+;; A copy of a lease with one member changed.
+(def- altered ((a Abi) (lease int) (member str) (v int)) -> int !ffi
+  (let ((p (k/copy! (k/buf 24) lease 24))) (put-in! a p member v) p))
+
+;; Creates an engine that must work.
+(def- engine! ((a Abi) (what str) (cfg int) (opts int)) -> int !ffi
+  (k/scope
+    (let ((cell (k/zbuf 8)))
+      (call! a what "AE_OK" (c-create cfg opts cell (Abi-err a)))
+      (k/chk! (cat what ": engine and context") (and (not (= (ffi-read-ptr cell 0) 0)) (restored?)))
+      (ffi-read-ptr cell 0))))
+;; Loads synthetic weights and captures the graphs.
+(def- ready! ((a Abi) (e int) (seed i64)) -> int !ffi
+  (call! a "synthetic weights" "AE_OK" (c-weights e seed (Abi-err a)))
+  (k/chk! "context after the weights" (restored?))
+  (call! a "warmup" "AE_OK" (c-warmup e (Abi-err a)))
+  (k/chk! "context after the warmup" (restored?))
+  e)
+
+;; ---- Checks ----
+
+(def- check-presets ((a Abi)) -> bool !ffi
+  (let ((cfg (preset a "qwen 0.6b" nil)))
+    (k/chk! "0.6B preset"
+      (and (= (get-in a cfg "AeModelConfig.struct_size") (status a "sizeof AeModelConfig"))
+           (= (get-in a cfg "AeModelConfig.abi_version") (status a "AE_ABI_VERSION"))
+           (= (get-in a cfg "AeModelConfig.hidden_size") 1024))))
+  (k/chk! "4B preset" (= (get-in a (preset a "qwen 4b" nil) "AeModelConfig.hidden_size") 2560))
+  (k/chk! "RoBERTa preset" (= (get-in a (preset a "roberta" nil) "AeModelConfig.profile") (status a "AE_PROFILE_ROBERTA_EMBED")))
+  (k/chk! "SigLIP2 preset" (= (get-in a (preset a "siglip" nil) "AeModelConfig.v_head_dim_pad") 80))
+  (k/chk! "8B VL preset" (= (get-in a (preset a "qwen vl" nil) "AeModelConfig.v_num_ds_layers") 3))
+  (k/chk! "default options" (= (get-in a (options a nil) "AeRuntimeOpts.struct_size") (status a "sizeof AeRuntimeOpts"))))
+
+;; Create refuses another ABI version, too little RGB memory, a layer index with its top bit set and a negative section.
+(def- check-refusals ((a Abi)) -> bool !ffi
+  (let ((cell (k/zbuf 8)))
+    (k/each (x (list (vec "AE_ERR_ABI_MISMATCH" "qwen 0.6b" "AeModelConfig.abi_version" 99)
+                     (vec "AE_ERR_INVALID_ARG" "siglip" "AeRuntimeOpts.rgb_cap_bytes" 1024)
+                     (vec "AE_ERR_INVALID_ARG" "qwen vl" "AeModelConfig.v_ds_layers[0]" 2147483648)
+                     (vec "AE_ERR_INVALID_ARG" "qwen vl" "AeModelConfig.mrope_sec[1]" -1)))
+      (let* ((what (cat (at x 1) " with " (at x 2) " " (str (at x 3)))) (change (list (cons (at x 2) (at x 3))))
+             (option? (s/starts-with (at x 2) "AeRuntimeOpts")))
+        (call! a what (at x 0)
+          (c-create (preset a (at x 1) (if option? nil change)) (options a (if option? change nil)) cell (Abi-err a)))
+        (k/chk! (cat what ": no engine") (= (ffi-read-ptr cell 0) 0))))))
+
+(def- check-vision ((a Abi)) -> bool !ffi
+  (c-destroy
+    (engine! a "one-layer VL engine"
+      (preset a "qwen vl"
+        (append (one-layer)
+          (list (cons "AeModelConfig.v_depth" 2) (cons "AeModelConfig.v_ds_layers[0]" 0) (cons "AeModelConfig.v_num_ds_layers" 1)
+                (cons "AeModelConfig.mrope_sec[0]" 12) (cons "AeModelConfig.mrope_sec[1]" 10) (cons "AeModelConfig.mrope_sec[2]" 8))))
+      (small-options a 2)))
+  t)
+
+;; Memory statistics, and their failure when the context cannot be pushed.
+(def- check-statistics ((a Abi) (e int)) -> bool !ffi
+  (let ((hs (blank a "AeHbmStats")))
+    (call! a "memory statistics" "AE_OK" (c-hbm e hs (Abi-err a)))
+    (k/chk! "weights but no KV cache"
+      (and (= (get-in a hs "AeHbmStats.kv_cache_bytes") 0) (> (get-in a hs "AeHbmStats.weights_bytes") 0) (restored?)))
+    (g/fail! (g/PUSH) 0 (g/forever) 201)
+    (call! a "statistics without a push" "AE_ERR_CUDA" (c-hbm e hs (Abi-err a)))
+    (k/chk! "context after a failed push" (restored?))
+    (g/heal! (g/PUSH))
+    t))
+
+;; A lease with a wrong slot or generation is refused by all five exports, also when only high bits differ.
+(def- check-leases ((a Abi) (e int) (done int) (filling int) (stats int)) -> bool !ffi
+  (let ((gen "AeSlotLease.generation") (bad "AE_ERR_INVALID_LEASE"))
+    (call! a "query of the next generation" bad (query a e (altered a done gen (+ (get-in a done gen) 1)) stats))
+    (call! a "abort of slot 4000000002" bad (abort a e (altered a filling "AeSlotLease.slot_id" 4000000002)))
+    (k/each (high (list 4294967296 4611686018427387904))
+      (let ((f (altered a filling gen (+ (get-in a filling gen) high))) (d (altered a done gen (+ (get-in a done gen) high))))
+        (call! a "submit with a high bit" bad (submit a e f 0 0))
+        (call! a "abort with a high bit" bad (abort a e f))
+        (call! a "query with a high bit" bad (query a e d stats))
+        (call! a "wait with a high bit" bad (wait a e d stats))
+        (call! a "release with a high bit" bad (release a e d))))))
+
+;; A slot is submitted, waited for, queried and released, first as a graph and then without one.
+(def- check-slots ((a Abi) (e int) (x0 Slot) (x1 Slot) (x2 Slot)) -> bool !ffi
+  (let ((l0 (Slot-lease x0)) (l1 (Slot-lease x1)) (stats (blank a "AeBatchStats")) (again (blank a "AeBatchStats"))
+        (graph "AeBatchStats.used_graph"))
+    (fill-slot! a x0 5)
+    (call! a "2^63 RGB bytes" "AE_ERR_INVALID_VIS_INDEX" (submit a e l0 0 9223372036854775808))
+    (fill-slot! a x0 9999)
+    (call! a "token 9999" "AE_ERR_INVALID_TOKEN_ID" (submit a e l0 0 0))
+    (fill-slot! a x0 5)
+    (call! a "submit" "AE_OK" (submit a e l0 0 0))
+    (k/chk! "context after submit" (restored?))
+    (call! a "wait" "AE_OK" (wait a e l0 stats))
+    (k/chk! "ran as a graph" (and (= (get-in a stats graph) 1) (restored?)))
+    (call! a "query" "AE_OK" (query a e l0 again))
+    (k/chk! "query agrees with wait" (= (get-in a again graph) 1))
+    (check-leases a e l0 (Slot-lease x2) again)
+    (call! a "release" "AE_OK" (release a e l0))
+    (call! a "second release" "AE_ERR_INVALID_LEASE" (release a e l0))
+    (fill-slot! a x1 5)
+    (call! a "eager submit" "AE_OK" (submit a e l1 (status a "AE_BATCH_FORCE_EAGER") 0))
+    (call! a "eager wait" "AE_OK" (wait a e l1 (k/fill-byte! stats 90 (status a "sizeof AeBatchStats"))))
+    (k/chk! "ran without a graph" (= (get-in a stats graph) 0))
+    ;; Only the slot and the generation of a lease count.
+    (let ((odd (altered a l1 "AeSlotLease.struct_size" 3735928559)))
+      (put-in! a odd "AeSlotLease.abi_version" 3405691582)
+      (put-in! a odd "AeSlotLease.reserved" 305419896)
+      (call! a "query with odd header words" "AE_OK" (query a e odd (k/fill-byte! again 90 (status a "sizeof AeBatchStats"))))
+      (k/chk! "slot 1 ran without a graph" (and (not (= (get-in a odd "AeSlotLease.slot_id") 0)) (= (get-in a again graph) 0))))
+    (call! a "release of slot 1" "AE_OK" (release a e l1))))
+
+;; A wait that fails poisons the engine: it takes no more work, but a slot can still be aborted.
+(def- check-poison ((a Abi) (e int) (x1 Slot) (x2 Slot) (x3 Slot)) -> bool !ffi
+  (call! a "acquire slot 1 again" "AE_OK" (acquire a e x1))
+  (fill-slot! a x1 5)
+  (call! a "submit slot 1 again" "AE_OK" (submit a e (Slot-lease x1) 0 0))
+  (g/fail! (g/EVENT-SYNC) 0 (g/forever) 700)
+  (call! a "failed wait" "AE_ERR_ENGINE_POISONED" (wait a e (Slot-lease x1) (blank a "AeBatchStats")))
+  (g/heal! (g/EVENT-SYNC))
+  (call! a "acquire after poison" "AE_ERR_ENGINE_POISONED" (acquire a e x3))
+  (call! a "submit after poison" "AE_ERR_ENGINE_POISONED" (submit a e (Slot-lease x2) 0 0))
+  (call! a "abort after poison" "AE_OK" (abort a e (Slot-lease x2))))
+
+(def- check-life ((a Abi) (cfg int) (opts int)) -> bool !ffi
+  (let ((e (ready! a (engine! a "one-layer engine" cfg opts) 42))
+        (x0 (blank-slot a)) (x1 (blank-slot a)) (x2 (blank-slot a)) (x3 (blank-slot a)))
+    (k/chk! "one library, two retains and one release so far"
+      (and (fx= (g/seen (g/LOADS)) 1) (fx> (g/seen (g/LAUNCHES)) 0) (fx= (g/seen (g/RETAINS)) 2) (fx= (g/seen (g/RELEASES)) 1)))
+    (check-statistics a e)
+    (call! a "acquire slot 0" "AE_OK" (acquire a e x0))
+    (k/chk! "no RGB memory in a text slot"
+      (and (= (get-in a (Slot-view x0) "AeSlotView.rgb_u8") 0) (= (get-in a (Slot-view x0) "AeSlotView.rgb_cap_bytes") 0)))
+    (call! a "acquire slot 1" "AE_OK" (acquire a e x1))
+    (call! a "acquire slot 2" "AE_OK" (acquire a e x2))
+    (call! a "acquire slot 3" "AE_ERR_NO_FREE_SLOT" (acquire a e x3))
+    (check-slots a e x0 x1 x2)
+    (check-poison a e x1 x2 x3)
+    (k/chk! "destroy in another thread keeps its context" (fx= (c-destroy-elsewhere e) 1))
+    (k/chk! "retains, releases, pushes and pops balance"
+      (and (fx= (g/seen (g/RETAINS)) 2) (fx= (g/seen (g/RELEASES)) 2)
+           (fx= (g/seen (g/PUSHES)) (g/seen (g/POPS))) (fx> (g/seen (g/PUSHES)) 0)))))
+
+;; The fourth graph of a warmup fails. The three before it are destroyed, or kept for the next try when that fails as well.
+(def- check-warmup ((a Abi) (cfg int) (opts int)) -> bool !ffi
+  (let* ((e (engine! a "engine for the warmup" cfg opts))
+         (warmup! (lambda ((what str) (want str)) -> any (call! a what want (c-warmup e (Abi-err a))))))
+    (call! a "weights for the warmup" "AE_OK" (c-weights e 9 (Abi-err a)))
+    (g/fail! (g/EXEC-DEL) 0 (g/forever) 700)
+    (g/fail! (g/GRAPH-INST) 3 (g/forever) 500)
+    (warmup! "failed capture and rollback" "AE_ERR_CAPTURE_FAILED")
+    (k/chk! "three graphs kept" (fx= (g/seen (g/LIVE-EXECS)) 3))
+    (g/heal! (g/GRAPH-INST))
+    (warmup! "retry while graphs cannot be destroyed" "AE_ERR_CAPTURE_FAILED")
+    (k/chk! "no fourth graph" (fx= (g/seen (g/LIVE-EXECS)) 3))
+    (g/heal! (g/EXEC-DEL))
+    (g/fail! (g/GRAPH-INST) 3 (g/forever) 500)
+    (warmup! "failed capture" "AE_ERR_CAPTURE_FAILED")
+    (k/chk! "every graph destroyed" (fx= (g/seen (g/LIVE-EXECS)) 0))
+    (g/heal! (g/GRAPH-INST))
+    (warmup! "warmup after the failures" "AE_OK")
+    (k/chk! "graphs captured" (fx> (g/seen (g/LIVE-EXECS)) 0))
+    (c-destroy e)
+    (k/chk! "destroy frees the graphs" (fx= (g/seen (g/LIVE-EXECS)) 0))))
+
+;; Submits the slot while the context cannot be popped. The failed pop must show even when the batch itself was refused.
+(def- submit-stuck! ((a Abi) (e int) (x Slot) (first i64)) -> bool !ffi
+  (fill-slot! a x first)
+  (g/fail! (g/POP) 0 (g/forever) 201)
+  (call! a "submit without a pop" "AE_ERR_CUDA" (submit a e (Slot-lease x) 0 0))
+  (g/heal! (g/POP))
+  (k/chk! "the engine's context stays current" (and (= (g/current) (g/primary 0)) (fx= (g/depth) 1)))
+  (g/bind! (g/context (CALLER)))
+  t)
+
+(def- check-refused-batch ((a Abi) (cfg int) (opts int)) -> bool !ffi
+  (let ((e (ready! a (engine! a "engine for a refused batch" cfg opts) 7)) (x (blank-slot a)))
+    (call! a "acquire" "AE_OK" (acquire a e x))
+    (submit-stuck! a e x 9999)
+    (call! a "acquire after the failed pop" "AE_ERR_ENGINE_POISONED" (acquire a e (blank-slot a)))
+    (call! a "abort after the failed pop" "AE_OK" (abort a e (Slot-lease x)))
+    (c-destroy e)
+    t))
+
+;; A batch runs although its submit failed. Abort frees the slot only once it knows that the batch has ended.
+(def- check-running-batch ((a Abi) (cfg int) (opts int)) -> bool !ffi
+  (let ((e (ready! a (engine! a "engine for a running batch" cfg opts) 11)) (x (blank-slot a)))
+    (call! a "acquire" "AE_OK" (acquire a e x))
+    (submit-stuck! a e x 5)
+    (g/fail! (g/EVENT-SYNC) 0 (g/forever) 700)
+    (call! a "abort without a synchronize" "AE_ERR_CUDA" (abort a e (Slot-lease x)))
+    (k/chk! "context after that abort" (restored?))
+    (g/heal! (g/EVENT-SYNC))
+    (g/fail! (g/POP) 0 (g/forever) 201)
+    (call! a "abort without a pop" "AE_ERR_CUDA" (abort a e (Slot-lease x)))
+    (g/heal! (g/POP))
+    (g/bind! (g/context (CALLER)))
+    (call! a "abort" "AE_OK" (abort a e (Slot-lease x)))
+    (k/chk! "context after the abort" (restored?))
+    (call! a "second abort" "AE_ERR_INVALID_LEASE" (abort a e (Slot-lease x)))
+    (c-destroy e)
+    t))
+
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (rows (c/load (nth 1 av))))
+    (g/require-names!)
+    (g/bind! (g/context (CALLER)))
+    (k/scope
+      (let* ((a (make-Abi rows (s/starts-with (nth 2 av) "x86-64") (k/dirty (c/const rows "sizeof AeError") 90)))
+             (cfg (preset a "qwen 0.6b" (one-layer))) (opts (small-options a 0)))
+        (check-presets a)
+        (check-refusals a)
+        (check-vision a)
+        (check-life a cfg opts)
+        (check-warmup a cfg opts)
+        (check-refused-batch a cfg opts)
+        (check-running-batch a cfg opts)))
+    (k/chk! "nothing refused or left" (g/clean?))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "EMBED_ABI_OK checks=" (str (k/checks))))
+    0))

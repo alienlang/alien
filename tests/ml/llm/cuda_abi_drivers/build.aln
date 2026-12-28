@@ -1,0 +1,112 @@
+;;; Builds and runs the pure Alien drivers in this directory. The C compiler only links them, and reads the public headers
+;;; for their debugging entries and macros.
+
+(module cuda_abi_drivers.build
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (import cuda_abi_drivers.names :as nm)
+  (export step! host-target standin! leaves! driver! dlclose-driver! layout! run! memcheck!)
+
+  (def- here () -> str "tests/ml/llm/cuda_abi_drivers")
+
+  ;; Runs argv with environment env and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def step! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-timeout 300 nil argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; The compiler's name for the host.
+  (def host-target () -> str !exec
+    (let ((host (s/trim (step! "uname" (list "uname" "-sm")))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux") ((equal host "Linux aarch64") "aarch64-linux")
+            ((equal host "Darwin arm64") "aarch64-apple-darwin") (t (error (cat "no Alien target for " host))))))
+
+  ;; Compiles src for the host to dir/name.o, with the machine code verified. Returns the object.
+  (def- compile! ((alien str) (dir str) (src str) (name str) (flags (list str))) -> str !exec
+    (let ((obj (sh/path-join dir (cat name ".o"))))
+      (step! (cat "compile " name)
+        (append (list alien "--target" (host-target) "-O2" "--verify-ir") (append flags (list "--file" src "--out-obj" obj))))
+      obj))
+
+  ;; Linker flags for the signature symbols that nm -u lists for a leaf object. No C function has one.
+  (def- signatures ((lines (list str))) -> (list str)
+    (cond ((null lines) nil)
+          ((s/contains (car lines) "xa_leafsig_")
+           (cons (cat "-Wl,--defsym=" (car (reverse (s/split-ws (car lines)))) "=0") (signatures (cdr lines))))
+          (t (signatures (cdr lines)))))
+  ;; Compiles the Typed Alien-S file src, which may call the functions imports. Returns the object and linker flags.
+  (def leaves! ((alien str) (dir str) (src str) (name str) (imports str)) -> (list str) !exec
+    (let ((obj (compile! alien dir src name (list "--allow-static-mut" "--allow-extern-leaf" imports))))
+      (cons obj (signatures (s/split-lines (step! "nm" (list "nm" "-u" obj)))))))
+
+  ;; Linker flags that give the functions of the stand-in their C names.
+  (def- renames ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "-Wl,--defsym=" (car names) "=" (string-downcase (car names))) (renames (cdr names)))))
+  ;; Links name to the stand-in, for a program that asks for it that way.
+  (def- alias! ((dir str) (names (list str))) -> bool !exec
+    (if (null names) t
+      (progn (step! "link name" (list "ln" "-sf" "libcuda.so.1" (sh/path-join dir (car names)))) (alias! dir (cdr names)))))
+  ;; Builds the stand-in as dir/libcuda.so.1, which is also every cuBLAS library, and returns its path.
+  (def standin! ((alien str) (cc str) (dir str)) -> str (!fs !fs-ro !exec)
+    (let ((so (sh/path-join dir "libcuda.so.1")) (src (sh/path-join dir "standin.als")))
+      (write-file src (cat (read-file (cat (here) "/libcuda.als")) (read-file (cat (here) "/libcublas.als"))))
+      (step! "link the stand-in"
+        (append (list cc "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack" "-Wl,-soname,libcuda.so.1")
+          (append (leaves! alien dir src "standin"
+                    (cat "write:3,strlen:1,calloc:2,free:1,memcpy:3,memset:3,usleep:1,pthread_once:2,pthread_key_create:2,"
+                         "pthread_getspecific:1,pthread_setspecific:2"))
+                  (append (renames (nm/c-names)) (list "-lpthread" "-o" so)))))
+      (alias! dir (list "libcuda.so" "libcublas.so" "libcublasLt.so" "libcublasLt.so.13"))
+      so))
+
+  ;; Links driver name.aln with the objects and flags link, plus the module directories dirs. Returns the program.
+  (def driver! ((alien str) (cc str) (dir str) (name str) (dirs (list str)) (link (list str))) -> str !exec
+    (let* ((exe (sh/path-join dir name)) (leaves "tests/ml/runtime_leaves")
+           (obj (compile! alien dir (cat (here) "/" name ".aln") name
+                  (append (list "--lib-dir" "lib" "--lib-dir" "tests/ml/llm" "--lib-dir" leaves "--lib-dir" "tests/ml/ffi") dirs)))
+           (state (compile! alien dir (sh/path-join leaves "w18_pure_drivers/driver_state.als") "driver_state"
+                    (list "--allow-static-mut"))))
+      (step! (cat "link " name)
+        (append (list cc obj state) (append link (list (cat "-Wl,-rpath," dir) "-lpthread" "-ldl" "-lm" "-o" exe))))
+      exe))
+
+  ;; Links dlclose_driver.aln with its thread body, but not with the library that it loads. Returns the program.
+  (def dlclose-driver! ((alien str) (cc str) (dir str)) -> str !exec
+    (let ((obj (sh/path-join dir "residency.o")))
+      (step! "compile residency"
+        (list alien "--lib" "--target" (host-target) "-O2" "--verify-ir" "--strict-c-abi" "--lib-prefix" "residency_"
+              "--file" (cat (here) "/residency.aln") "--out-obj" obj))
+      (driver! alien cc dir "dlclose_driver" nil (list obj))))
+
+  ;; Writes the answers to queries about header hdr to dir/name.layout and returns its path. See layout_table.aln.
+  (def layout! ((cc str) (dir str) (hdr str) (name str) (queries (list str))) -> str (!fs !exec)
+    (let ((image (sh/path-join dir (cat name ".debug.so"))) (macros (sh/path-join dir (cat name ".macros")))
+          (out (sh/path-join dir (cat name ".layout"))))
+      (step! "compile the header"
+        (list cc "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-shared" "-fPIC" "-include" hdr "-x" "c" "/dev/null" "-o" image))
+      (write-file macros (step! "list the macros" (list cc "-E" "-dM" "-include" hdr "-x" "c" "/dev/null")))
+      (step! "read the layout"
+        (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                      (cat (here) "/layout_table.aln") image macros out) queries))
+      out))
+
+  ;; Runs argv with extra environment env. It must end with status 0 and print exactly want.
+  (def- expect! ((what str) (dir str) (env (list (pair str str))) (argv (list str)) (want str)) -> bool !exec
+    (let ((r (sh/exec-timeout 600 (cons (cons "LD_LIBRARY_PATH" dir) env) argv "")))
+      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) t
+        (error (cat what " failed (rc=" (str (at r 0)) "), want " want ": " (at r 1) (at r 2))))))
+  (def run! ((dir str) (env (list (pair str str))) (argv (list str)) (want str)) -> bool !exec
+    (expect! (car argv) dir env argv want))
+  ;; Runs argv under Valgrind as well: no error, and no leak of the kinds named. "all" also counts blocks that something
+  ;; still points to, which ld.so always leaves for a library that stays loaded. Returns the note for the suite's summary.
+  (def memcheck! ((dir str) (kinds str) (argv (list str)) (want str)) -> str (!io !fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) (progn (print "[SKIP] Memcheck: valgrind not found") "")
+        (progn
+          (expect! (cat "Memcheck " (car argv)) dir nil
+            (vgs/valgrind-argv (str vg) dir
+              (append (list "--quiet" "--error-exitcode=99" "--leak-check=full" (cat "--show-leak-kinds=" kinds)
+                            (cat "--errors-for-leak-kinds=" kinds))
+                      argv))
+            want)
+          " + Memcheck")))))

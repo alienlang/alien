@@ -1,0 +1,94 @@
+;;; Fills the two caches of the embedding engine from inside: 80 shapes of 2-D position tables and 300 shapes of products.
+;;; A repeated shape must hit, and a driver call that fails must never drop an entry that still owns memory.
+;;; m34_embed_cuda_pure_aln_test.aln links it with the engine's modules and the production CUDA shim.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_abi_drivers.standin :as g)
+(import ae_cuda_ffi :as cu)
+(import ae_gemm :as gm)
+(import ae_state :as as)
+
+;; Status of a table for h by w patches.
+(def- table ((e int) (h i64) (w i64)) -> i64 !ffi (as/ae-ensure-vit-rope-2d e h w))
+(def- entries ((e int)) -> i64 !ffi (ffi-read-i64-fx e (as/ENG_VROPE_N)))
+(def- held-bytes ((e int)) -> int !ffi (ffi-read-u64 e (as/ENG_VROPE_BYTES)))
+(def- poisoned? ((e int)) -> bool !ffi (not (fx= (ffi-read-i32 e (as/ENG_POISON)) 0)))
+
+;; 80 shapes, twice.
+(def- check-growth ((e int)) -> bool !ffi
+  (k/times (pass 0 2)
+    (k/times (i 0 80)
+      (k/chk! (cat "position table " (str i)) (fx= (table e (fx* (fx+ (fxmod i 10) 1) 2) (fx* (fx+ (fx/ i 10) 1) 2)) 0)))
+    (k/chk! (cat "80 tables after pass " (str pass)) (fx= (entries e) 80))))
+
+;; Makes the cache look full, so the next new shape must evict the others, and asks for one.
+(def- evict! ((e int) (what str)) -> bool !ffi
+  (ffi-write-i64 e (as/ENG_VROPE_BYTES) (as/VROPE_MAX_BYTES))
+  (k/chk! what (not (fx= (table e 22 22) 0))))
+
+;; The key of the first entry from i on that still owns memory, or 0.
+(def- owner ((slots int) (i i64) (cap i64)) -> i64 !ffi
+  (let ((p (+ slots (fx* i 24))))
+    (cond ((fx>= i cap) 0)
+          ((or (not (= (ffi-read-ptr p 8) 0)) (not (= (ffi-read-ptr p 16) 0))) (ffi-read-i64-fx p 0))
+          (t (owner slots (fx+ i 1) cap)))))
+
+;; An eviction that cannot synchronize or free fails and keeps what it did not free. After a failed free the engine is
+;; poisoned, and an entry with only half of its memory is never handed out.
+(def- check-eviction ((e int)) -> bool !ffi
+  (let ((bytes (held-bytes e)))
+    (g/fail! (g/STREAM-SYNC) 0 (g/forever) 700)
+    (evict! e "eviction without a synchronize")
+    (k/chk! "all 80 tables kept" (fx= (entries e) 80))
+    (g/heal! (g/STREAM-SYNC))
+    (g/fail! (g/MEM-FREE) 0 (g/forever) 700)
+    (evict! e "eviction without a free")
+    (k/chk! "all 80 tables and their bytes kept, engine poisoned"
+      (and (fx= (entries e) 80) (= (held-bytes e) bytes) (poisoned? e)))
+    (ffi-write-i32 e (as/ENG_POISON) 0)
+    (g/fail! (g/MEM-FREE) 1 1 700)
+    (evict! e "eviction with one failed free")
+    (k/chk! "one table kept, engine poisoned" (and (fx= (entries e) 1) (poisoned? e)))
+    (g/heal! (g/MEM-FREE))
+    (let ((key (owner (ffi-read-ptr e (as/ENG_VROPE_ARR)) 0 (ffi-read-i64-fx e (as/ENG_VROPE_CAP)))))
+      (k/chk! "half a table is still there" (not (fx= key 0)))
+      (k/chk! "half a table is not handed out" (fx= (table e (fxshr key 32) (fxand key 4294967295)) (cu/AE_ERR_ENGINE_POISONED))))
+    (k/chk! "free the cache" (fx= (as/ae-free-vrope-cache e) 0))
+    (k/chk! "no table left" (and (fx= (entries e) 0) (= (held-bytes e) 0)))))
+
+;; An m by 64 by 64 product of operands in the block at p, which must work. Returns how many products cuBLASLt ran: one for
+;; a cached shape, and more for a new one, whose algorithms are timed first.
+(def- product! ((blas int) (p int) (s int) (m i64)) -> i64 !ffi
+  (let ((n (g/seen (g/GEMMS))))
+    (k/chk! (cat "product " (str m)) (fx= (product blas p s m) 0))
+    (fx- (g/seen (g/GEMMS)) n)))
+(def- product ((blas int) (p int) (s int) (m i64)) -> i64 !ffi
+  (gm/ae-blas-gemm-bf16 blas p (+ p 65536) 0 (+ p 131072) m 64 64 s))
+
+;; 300 shapes, twice. A shape for which every algorithm fails is not cached, so the next call times them again.
+(def- check-products ((blas int) (p int) (s int)) -> bool !ffi
+  (k/chk! "start cuBLASLt" (fx= (gm/ae-blas-init blas) 0))
+  (k/times (m 1 301) (k/chk! "new shape" (fx> (product! blas p s m) 1)))
+  (k/times (m 1 301) (k/chk! "cached shape" (fx= (product! blas p s m) 1)))
+  (g/fail! (g/MATMUL) 0 (g/forever) 7)
+  (k/chk! "every algorithm fails" (not (fx= (product blas p s 999) 0)))
+  (g/heal! (g/MATMUL))
+  (k/chk! "the failed shape is new" (fx> (product! blas p s 999) 1))
+  (gm/ae-blas-destroy blas)
+  t)
+
+(def main () -> i64 (!io !ffi)
+  (g/require-names!)
+  (g/bind! (g/primary 0))
+  (let ((e (cu/c-calloc 1 (as/AE_ENG_BYTES))) (s (g/stream!)) (p (g/alloc! 196608)))
+    (as/ae-init-qwen3-vl (+ e (as/ENG_CFG)))
+    (ffi-write-ptr e (as/ENG_SCMP) s)
+    (check-growth e)
+    (check-eviction e)
+    (check-products (+ e (as/ENG_BLAS)) p s)
+    (g/end-stream! s)
+    (g/free! p)
+    (cu/c-free e))
+  (k/chk! "nothing refused or left" (g/clean?))
+  (print (cat "EMBED_CACHE_OK checks=" (str (k/checks))))
+  0)

@@ -1,0 +1,21 @@
+;;; Loads a library in a thread, calls one function of it, closes it and lets the thread end. The exit of the thread runs
+;;; what the library left in its thread-local storage, so the code must still be there. This program does not link the
+;;; library, so nothing else keeps it loaded.
+;;; Usage: dlclose_driver <library> <function> [<argument> <result>]...
+
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+
+(extern-c c-check "residency_check" ((a c-ptr) (end u32)) -> i32)
+
+(def- numbers ((av (list str))) -> (list int)
+  (if (null av) nil (cons (s/parse-int-strict (car av)) (numbers (cdr av)))))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv)) (pairs (numbers (cdr (cdr (cdr av))))) (n (len pairs)))
+    (k/scope
+      (let ((a (k/i64s (append (list (k/cstr (nth 1 av)) (k/cstr (nth 2 av)) (fx/ n 2)) (append pairs (list 0))))))
+        (k/chk! "the thread starts and ends" (fx= (c-check a (fx* 8 (fx+ n 3))) 0))
+        (k/chk! (cat "the library loads, answers and closes, got " (str (ffi-read-u64 a (fx* 8 (fx+ n 3))))) (= (ffi-read-u64 a (fx* 8 (fx+ n 3))) 1))))
+    (print "DLCLOSE_OK")
+    0))

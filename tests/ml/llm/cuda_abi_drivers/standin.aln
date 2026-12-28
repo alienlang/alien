@@ -1,0 +1,129 @@
+;;; The stand-in of libcuda.als and libcublas.als for a driver: its counters, failures and controls by name, and the few
+;;; CUDA calls that a driver makes itself.
+
+(module cuda_abi_drivers.standin
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_abi_drivers.names :as nm)
+  (export require-names! REFUSED LOADS LAUNCHES RETAINS RELEASES PUSHES POPS LIVE-DEV LIVE-HOST CAPTURES LIVE-GRAPHS
+          LIVE-EXECS GEMMS STRIPS DEAD-DESCS LIVE-HANDLES seen clean? PUSH POP LATE-POP STREAM-DEL STREAM-SYNC EVENT-SYNC MEM-FREE GRAPH-INST
+          EXEC-DEL GRAPH-DEL LOAD LAUNCH DESC MATMUL fail! heal! forever primary context bind! current depth handle tagged? thin!
+          node-type! no-heuristic! gate! held? last-device launched? alloc! free! stream! end-stream!)
+
+  (extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+  (extern-c c-count "standin_count" ((k i64)) -> i64)
+  (extern-c c-fail "standin_fail" ((k i64) (skip i64) (n i64) (rc i64)) -> i64)
+  (extern-c c-handle "standin_handle" ((kind i64) (row i64)) -> c-ptr)
+  (extern-c c-bind "standin_bind" ((c c-ptr)) -> i64)
+  (extern-c c-current "standin_current" () -> c-ptr)
+  (extern-c c-depth "standin_depth" () -> i64)
+  (extern-c c-thin "standin_thin" ((on i64)) -> i64)
+  (extern-c c-node-type "standin_node_type" ((v i64)) -> i64)
+  (extern-c c-no-heuristic "standin_no_heuristic" ((mode i64)) -> i64)
+  (extern-c c-gate "standin_gate" ((on i64)) -> i64)
+  (extern-c c-held "standin_held" () -> i64)
+  (extern-c c-last-device "standin_last_device" () -> i64)
+  (extern-c c-size "standin_size" ((i i64)) -> i64)
+  (extern-c c-value "standin_value" ((i i64)) -> u64)
+  (extern-c c-name "standin_name" () -> c-ptr)
+  (extern-c cu-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> i32)
+  (extern-c cu-free "cuMemFree_v2" ((p u64)) -> i32)
+  (extern-c cu-stream "cuStreamCreate" ((out c-ptr) (flags u32)) -> i32)
+  (extern-c cu-end-stream "cuStreamDestroy_v2" ((s c-ptr)) -> i32)
+
+  ;; Finds every function of the stand-in before the first CUDA call. The production shim looks its own up at run time and goes on
+  ;; without a missing one, so a gap would otherwise show up late or not at all.
+  (def require-names! () -> bool !ffi
+    (k/chk! "every function of the stand-in resolves" (found? (nm/c-names))))
+  (def- found? ((names (list str))) -> bool !ffi
+    (cond ((null names) t)
+          ((= (c-dlsym 0 (car names)) 0) (error (cat "the stand-in lacks " (car names))))
+          (t (found? (cdr names)))))
+
+  ;; Counters: refused calls, loaded libraries, launches, retains and releases of primary contexts, pushes and pops, live
+  ;; memory, graph captures, live graphs, products, FP32 heuristics in mode 2, descriptors destroyed twice, and live
+  ;; streams, events, graphs and cuBLASLt objects.
+  (def REFUSED () -> i64 0)
+  (def LOADS () -> i64 1)
+  (def LAUNCHES () -> i64 2)
+  (def RETAINS () -> i64 3)
+  (def RELEASES () -> i64 4)
+  (def PUSHES () -> i64 5)
+  (def POPS () -> i64 6)
+  (def LIVE-DEV () -> i64 7)
+  (def LIVE-HOST () -> i64 8)
+  (def CAPTURES () -> i64 9)
+  (def LIVE-GRAPHS () -> i64 10)
+  (def LIVE-EXECS () -> i64 11)
+  (def GEMMS () -> i64 12)
+  (def STRIPS () -> i64 13)
+  (def DEAD-DESCS () -> i64 14)
+  (def LIVE-HANDLES () -> i64 15)
+  ;; Value of a counter.
+  (def seen ((counter i64)) -> i64 !ffi (c-count counter))
+  ;; Whether the stand-in has refused nothing, all device and pinned memory is free and no handle is live.
+  (def clean? () -> bool !ffi
+    (and (fx= (seen (REFUSED)) 0) (fx= (seen (LIVE-DEV)) 0) (fx= (seen (LIVE-HOST)) 0) (fx= (seen (LIVE-HANDLES)) 0)))
+
+  ;; Failures. LATE-POP pops the context and then reports the failure, while POP leaves it. STREAM-DEL destroys the stream.
+  (def PUSH () -> i64 1)
+  (def POP () -> i64 2)
+  (def LATE-POP () -> i64 3)
+  (def STREAM-DEL () -> i64 4)
+  (def STREAM-SYNC () -> i64 5)
+  (def EVENT-SYNC () -> i64 6)
+  (def MEM-FREE () -> i64 7)
+  (def GRAPH-INST () -> i64 8)
+  (def EXEC-DEL () -> i64 9)
+  (def GRAPH-DEL () -> i64 10)
+  (def LOAD () -> i64 11)
+  (def LAUNCH () -> i64 12)
+  (def DESC () -> i64 13)
+  (def MATMUL () -> i64 14)
+  ;; Lets skip calls through and fails the next n with status rc.
+  (def fail! ((failure i64) (skip i64) (n i64) (rc i64)) -> i64 !ffi (c-fail failure skip n rc))
+  ;; As many calls as come until heal! ends the failure.
+  (def forever () -> i64 -1)
+  (def heal! ((failure i64)) -> i64 !ffi (c-fail failure 0 0 0))
+
+  ;; Handle of a kind and row, which need not exist.
+  (def handle ((kind i64) (row i64)) -> int !ffi (c-handle kind row))
+  ;; Primary context of device d, and context n of the caller, which is on device n mod 2.
+  (def primary ((d i64)) -> int !ffi (c-handle 1 d))
+  (def context ((n i64)) -> int !ffi (c-handle 1 n))
+  ;; Makes c, or no context when it is 0, all that is on the stack of this thread.
+  (def bind! ((c int)) -> i64 !ffi (c-bind c))
+  (def current () -> int !ffi (c-current))
+  (def depth () -> i64 !ffi (c-depth))
+  ;; Whether h has the top byte 0xb4, read as unsigned.
+  (def tagged? ((h int)) -> bool (and (>= h 12970366926827028480) (< h 13042424520864956416)))
+
+  ;; Gives new device memory no host memory behind it while on is 1.
+  (def thin! ((on i64)) -> i64 !ffi (c-thin on))
+  ;; Type of every graph node: 0 is a kernel, 10 allocates memory and 11 frees it.
+  (def node-type! ((v i64)) -> i64 !ffi (c-node-type v))
+  ;; Which heuristics find nothing: 0 none, 1 all and 2 those with a BF16 output.
+  (def no-heuristic! ((mode i64)) -> i64 !ffi (c-no-heuristic mode))
+  ;; Holds every cuEventSynchronize while on is 1, and says whether one is held.
+  (def gate! ((on i64)) -> i64 !ffi (c-gate on))
+  (def held? () -> bool !ffi (fx= (c-held) 1))
+  ;; Device of the last retained primary context.
+  (def last-device () -> i64 !ffi (c-last-device))
+
+  ;; Whether the last launch was of that kernel with those grid, block and shared memory sizes and parameter values.
+  (def launched? ((name str) (sizes (list i64)) (values (list int))) -> bool !ffi
+    (and (equal (k/cstr-at (c-name) 80) name) (sizes? sizes 0) (values? values 0)))
+  (def- sizes? ((want (list i64)) (i i64)) -> bool !ffi
+    (if (null want) (fx= i 7) (and (fx= (c-size i) (car want)) (sizes? (cdr want) (fx+ i 1)))))
+  (def- values? ((want (list int)) (i i64)) -> bool !ffi
+    (or (null want) (and (= (c-value i) (car want)) (values? (cdr want) (fx+ i 1)))))
+
+  ;; What a call that must succeed stores in a cell that held 0x5a bytes.
+  (def- stored! ((what str) (cell int) (rc i64)) -> int !ffi
+    (k/chk! what (and (fx= rc 0) (tagged? (ffi-read-ptr cell 0))))
+    (ffi-read-ptr cell 0))
+  ;; A block of n device bytes.
+  (def alloc! ((n i64)) -> int !ffi (k/scope (let ((cell (k/dirty 8 90))) (stored! "device memory" cell (cu-alloc cell n)))))
+  (def free! ((p int)) -> bool !ffi (k/chk! "free device memory" (fx= (cu-free p) 0)))
+  ;; A stream of the current context.
+  (def stream! () -> int !ffi (k/scope (let ((cell (k/dirty 8 90))) (stored! "stream" cell (cu-stream cell 0)))))
+  (def end-stream! ((s int)) -> bool !ffi (k/chk! "destroy the stream" (fx= (cu-end-stream s) 0))))
