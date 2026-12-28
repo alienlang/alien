@@ -864,7 +864,7 @@
                          "GetModuleFileNameW" "MultiByteToWideChar" "WideCharToMultiByte")
                    t 0 nil))
            (ptrs (w4-pal-ret-scan lines
-                   (list "VirtualAlloc" "socket" "accept" "CreateFileW" "GetStdHandle"
+                   (list "VirtualAlloc" "socket" "accept" "CreateFileW" "ReOpenFile" "GetStdHandle"
                          "TlsGetValue" "GetCommandLineW" "FindFirstFileW")
                    nil 0 nil))
            (_ (if (pairp (cdr ints)) (print (cat "    un-narrowed 32-bit results: " (str (cdr ints)))) nil))
@@ -895,8 +895,8 @@
                   (and (has-substr-p nm "closesocket") (has-substr-p nm "WakeAllConditionVariable")
                        (not (has-substr-p nm "WakeConditionVariable\n")) (not (has-substr-p nm " WakeConditionVariable"))
                        (not (has-substr-p nm "InitializeSRWLock")) (not (has-substr-p nm "InitializeConditionVariable")))))
-           (st5 (tally3-check st4 "win32 PAL: append opens FILE_APPEND_DATA|SYNCHRONIZE (0x100004), append+trunc seeks to EOF"
-                  (and (has-substr-p out "$0x100004") (has-substr-p nm "SetFilePointerEx"))))
+           (st5 (tally3-check st4 "win32 PAL: append opens FILE_APPEND_DATA|SYNCHRONIZE (0x100004), reopens the file in hand with ReOpenFile"
+                  (and (has-substr-p out "$0x100004") (has-substr-p nm "ReOpenFile"))))
            (main-dis (text-after out "<main>:"))
            (main-end (string-find main-dis ">:" 0))
            (main-body (if (fx> main-end 0) (sub main-dis 0 main-end) main-dis)))
@@ -1208,13 +1208,15 @@
     (w4-ansi-imports o (cdr names)
       (if (has-substr-p o (cat (car names) (bytes-byte 0))) (cons (car names) acc) acc))))
 
-;; Compile src for Win64 at each optimization level; true when every compile succeeds.
-(def w4-pal-build ((src str) (objs (list str)) (opts (list str))) -> bool !exec
+;; Compile src for Win64 at each optimization level, as a program or a library; true when every compile succeeds.
+(def w4-pal-build ((src str) (objs (list str)) (opts (list str))) -> bool !exec (w4-win64-build src objs opts nil))
+(def w4-lib-build ((src str) (objs (list str)) (opts (list str))) -> bool !exec (w4-win64-build src objs opts (list "--lib")))
+(def w4-win64-build ((src str) (objs (list str)) (opts (list str)) (more (list str))) -> bool !exec
   (or (null objs)
-      (and (fx= 0 (nth 0 (exec-argv (list "./build/alien" "--target" "x86-64-pc-windows-msvc"
-                                      "--lib-dir" "lib" (car opts) "--file" src
-                                      "--out-obj" (car objs)))))
-           (w4-pal-build src (cdr objs) (cdr opts)))))
+      (and (fx= 0 (nth 0 (exec-argv (append (list "./build/alien" "--target" "x86-64-pc-windows-msvc"
+                                              "--lib-dir" "lib" (car opts) "--file" src
+                                              "--out-obj" (car objs)) more))))
+           (w4-win64-build src (cdr objs) (cdr opts) more))))
 
 ;; Run (command line, cwd, host arguments, stdout) cases; true when every output matches.
 (def w4-pal-runs ((exe str) (obj str) (cases (list (list any))) (acc bool)) -> bool (!io !exec)
@@ -1284,16 +1286,16 @@
   (and (not (null (sys-stat p))) (equal (read-file p) "keep") (null (sys-stat (cat p ".d")))))
 
 ;; Run the direct PAL checks on fixture directory d once per working directory, on a 1 MiB
-;; stack (the Windows default).
-(def w4-pal-direct ((exe str) (d str) (objs (list str)) (cwds (list str)) (acc bool)) -> bool
+;; stack (the Windows default). Command line `types` runs only those of a failed GetFileType and of the open flags.
+(def w4-pal-direct ((exe str) (cmd str) (d str) (objs (list str)) (cwds (list str)) (acc bool)) -> bool
   (!io !exec)
   (if (null cwds)
     acc
     (let* ((r (exec-argv (list "/bin/sh" "-c" "ulimit -s 1024 && exec \"$@\"" "sh"
-                           exe (car objs) "p" (car cwds) d)))
+                           exe (car objs) cmd (car cwds) d)))
            (ok (and (fx= (nth 0 r) 0) (has-substr-p (nth 1 r) "WIN64_PAL_DIRECT_OK")))
            (_ (if ok nil (print (cat "    " (nth 1 r) (nth 2 r))))))
-      (w4-pal-direct exe d (cdr objs) (cdr cwds) (and acc ok)))))
+      (w4-pal-direct exe cmd d (cdr objs) (cdr cwds) (and acc ok)))))
 
 ;; True when expression y occurs in an expression of worklist xs, at any depth.
 (def w4-has-expr-p ((xs (list any)) (y any)) -> bool
@@ -1345,6 +1347,13 @@
          (_ (if ok nil (print (cat "    Linux: " (nth 1 want) (nth 2 want) "    -O1: " (nth 1 r1) (nth 2 r1)
                                    "    -O2: " (nth 1 r2) (nth 2 r2))))))
     (tally3-check st "win64 live: pmap, pmap-vec, pfold, par-let and future run in the caller with Linux results" ok)))
+
+;; Shut down a library, built with each option, whose host still has descriptors for appending. `exe` is the emulated host.
+(def w4-test-pal-shutdown ((st (list i64)) (dir str) (exe str) (d str)) -> (list i64) (!io !exec)
+  (let* ((objs (list (cat dir "/fslib1.obj") (cat dir "/fslib2.obj")))
+         (built (w4-lib-build "tests/multi_target/fixtures/leaf_cabi/w64_fs_threads_lib.aln" objs (list "-O1" "-O2"))))
+    (tally3-check st "win64 PAL live: library shutdown closes the HANDLEs that set the length of an append"
+      (and built (w4-pal-direct exe "shutdown" d objs (list "C:\\" "C:\\") t)))))
 
 ;; Execute Win64 programs against the emulated UTF-16 Win32 API of host_win64_pal.aln: the UCRT
 ;; argv rules, UTF-8 file names through every path builtin, and the PAL stat, path, and cwd
@@ -1428,8 +1437,11 @@
                              (w4-kept-p (cat d "/a" (w4-hex-text "efbfbd" 0 "")))
                              (w4-kept-p (cat d "/a" (w4-hex-text "f09f9880" 0 "")))))))
             (w4-test-win64-par
-              (tally3-check st7 "win64 PAL live: stat structs, FILETIMEs, long paths, leaks"
-                (w4-pal-direct exe d (append objs (append objs objs)) cwds t))
+              (tally3-check
+                (tally3-check (w4-test-pal-shutdown st7 dir exe d) "win64 PAL live: stat structs, FILETIMEs, long paths, appends without a seek or a phantom file, leaks"
+                  (w4-pal-direct exe "p" d (append objs (append objs objs)) cwds t))
+                "win64 PAL live: an append whose GetFileType fails or whose HANDLEs do not tell their file returns the error, closes its HANDLEs and changes no byte, also with truncation; no descriptor is used before it is complete; 256 sets of open flags against Linux"
+                (w4-pal-direct exe "types" d objs (list "C:\\" "C:\\" "C:\\") t))
               dir exe)))))))
 
 ;; Deterministic LCG step for signature generation.

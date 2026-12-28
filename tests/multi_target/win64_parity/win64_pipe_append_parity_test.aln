@@ -1,0 +1,451 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_pipe_append_parity_test.aln -- appending to pipes on Linux and Win64
+;;; Linux writes to a FIFO whatever the append and truncate flags say, and the Linux runs here prove that for
+;;; each flag combination. The Windows child then serves its own single-instance named pipes and mailslots and
+;;; must give the same answers at -O1 and -O2. FILE_APPEND_DATA used to open those pipes and deny every write,
+;;; because the bit means FILE_CREATE_PIPE_INSTANCE there, and a seek before each write failed on a mailslot.
+;;; One instance per server also rules out the obvious repair, since closing a pipe client leaves its instance
+;;; busy until the server disconnects it. The child covers the builtin, message pipes, a link, broken pipes and
+;;; the refusals, plus the disk appends that must not move: another writer between the open and the write, a
+;;; positional write at offset zero, a rotated log, truncation, creation and the errors of a directory and a
+;;; read-only file, and the cut of a log after its unlink. win64_coff_test.aln proves on Linux that such an append never seeks. A second child opens a missing and
+;;; an existing file with every access mode and every set of create, exclusive, truncate and append flags on both targets.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_pipe_append_parity_test.aln [--no-skip]
+;;; Env: WIN64_LINK (executable run as `$WIN64_LINK <obj> <exe>`), WIN64_RUN (Wine, else `wine` on PATH), WINESERVER (else the
+;;; one beside Wine), TMPDIR (parent of the private scratch directory, which also holds the Wine prefix). Without one of these
+;;; tools the Windows checks skip. A skip is a failure with --no-skip, ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP or CI, except that
+;;; CI=true with ALIEN_NO_SKIP=1 allows it: hosted runners have no Wine, and their workflow exports both for every suite.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (exec-argv exec-sh sh-single-quote env-or which-or-empty tally3-check tally3-skip-reason wine-exec wine-server with-private-wine wine-verdict))
+
+;; The Linux child: open a path with the flags it is given, write twice and close it.
+(def- linux-child () -> str
+  (cat
+    ";;; Linux child of win64_pipe_append_parity_test.aln: -- <path> <flags>. Opens the path, writes twice and\n"
+    ";;; closes it, printing what each call gave so that the driver can hold Windows to the same values.\n"
+    "(def xa-cli-main () -> i64 (!io !fs)\n"
+    "  (let* ((args (cli-args)) (fd (fd-open (nth 0 args) (string-to-number (nth 1 args)) 420)))\n"
+    "    (print (format-sexp (list (fx>= fd 0) (if (fx>= fd 0) (fd-write-append fd \"ABC\") fd)\n"
+    "                              (if (fx>= fd 0) (fd-write-append fd \"de\") fd) (if (fx>= fd 0) (fd-close fd) fd))))\n"
+    "    0))\n"))
+
+;; The flag matrix child of both targets: every access mode with every set of create, exclusive, truncate and append
+;; flags, first on a missing and then on an existing file.
+(def- matrix-child () -> str
+  (cat
+    ";;; Flag matrix child of win64_pipe_append_parity_test.aln. Runs in an empty directory and prints one line per open:\n"
+    ";;; flags, whether the file existed, 0 or the error, the text the open left, and then what a write of AB, a read, a\n"
+    ";;; cut to one byte, one more write and the close gave, with the text after each change. `no` stands for any error.\n"
+    ";;; No read-only descriptor is cut, because Wine lets some of them do it and Windows does not.\n"
+    "(def- yes ((r any)) -> any (if (and (integerp r) (< r 0)) 'no r))\n"
+    ";; fd-pread raises when it fails.\n"
+    "(def- got ((r any)) -> any (if (eq (at r 0) 'ok) (at r 1) 'no))\n"
+    "(def- text ((p str)) -> any (!io !fs-ro) (if (null (sys-stat p)) 'none (read-file p)))\n"
+    "(def- probe ((f i64) (there bool)) -> any (!io !fs !fs-ro !try)\n"
+    "  (let* ((p (cat (if there \"old\" \"new\") (str f))) (_f (if there (write-file p \"hello\") nil)) (fd (fd-open p f 420)) (first (text p)))\n"
+    "    (if (fx< fd 0) (list f there fd first)\n"
+    "      (let* ((w (yes (fd-write-append fd \"AB\"))) (mid (text p)) (r (got (xa-try (lambda () (fd-pread fd 9 0))))) (k (if (fx= (fxand f 3) 0) 'ro (yes (fd-ftruncate fd 1)))) (cut (text p))\n"
+    "             (w2 (yes (fd-write-append fd \"C\"))) (cl (fd-close fd)))\n"
+    "        (list f there 0 first w mid r k cut w2 cl (text p))))))\n"
+    "(def- probes ((f i64)) -> i64 (!io !fs !fs-ro !try)\n"
+    "  (if (fx= f 64) 0\n"
+    "    (progn (print (format-sexp (probe f nil))) (print (format-sexp (probe f t))) (probes (fx+ f 1)))))\n"
+    "(def xa-cli-main () -> i64 (!io !fs !fs-ro !try) (probes 0))\n"))
+
+;; The Windows child. It serves its own pipes, so the test needs no second program and no C host.
+(def- win-child () -> str
+  (cat
+    ";;; Windows child of win64_pipe_append_parity_test.aln. Runs in an empty directory and serves its own\n"
+    ";;; single-instance named pipes and mailslots, so no writing case can pass by opening a path a second time.\n"
+    "(import str :as s)\n"
+    "(extern-c w-pipe \"CreateNamedPipeA\" ((name c-str) (open u32) (mode u32) (max u32) (out u32) (in u32) (ms u32) (sa i64)) -> i64)\n"
+    "(extern-c w-ms \"CreateMailslotA\" ((name c-str) (max u32) (ms u32) (sa i64)) -> i64)\n"
+    "(extern-c w-read \"ReadFile\" ((h i64) (buf i64) (n u32) (got i64) (ov i64)) -> i32)\n"
+    "(extern-c w-write \"WriteFile\" ((h i64) (buf i64) (n u32) (got i64) (ov i64)) -> i32)\n"
+    "(extern-c w-close \"CloseHandle\" ((h i64)) -> i32)\n"
+    "(extern-c w-peek \"PeekNamedPipe\" ((h i64) (buf i64) (n u32) (got i64) (avail i64) (left i64)) -> i32)\n"
+    "(extern-c w-msinfo \"GetMailslotInfo\" ((h i64) (a i64) (b i64) (c i64) (d i64)) -> i32)\n"
+    "(extern-c w-err \"GetLastError\" () -> u32)\n"
+    "(extern-c w-pid \"GetCurrentProcessId\" () -> u32)\n"
+    "(extern-c w-link \"CreateSymbolicLinkA\" ((link c-str) (target c-str) (flags u32)) -> i32)\n"
+    "(extern-c w-attrs \"SetFileAttributesA\" ((name c-str) (at u32)) -> i32)\n"
+    "\n"
+    ";; Require got to equal want, counting a mismatch in bad so that one run reports every difference.\n"
+    "(def- same ((bad int) (label str) (got any) (want any)) -> bool (!io !ffi)\n"
+    "  (if (equal got want)\n"
+    "    (progn (print (cat \"ok \" label)) t)\n"
+    "    (progn (print-err (cat \"FAIL \" label \": got \" (format-sexp got) \", want \" (format-sexp want)))\n"
+    "      (ffi-write-i64 bad 0 (fx+ 1 (ffi-read-i64 bad 0)))\n"
+    "      nil)))\n"
+    "\n"
+    ";; Count a Win32 helper call that failed, so that it never passes for an answer of the PAL.\n"
+    "(def- call-ok ((bad int) (what str) (ok bool)) -> bool (!io !ffi)\n"
+    "  (if ok t\n"
+    "    (let ((e (w-err)))\n"
+    "      (print-err (cat \"FAIL \" what \": Win32 error \" (str e)))\n"
+    "      (ffi-write-i64 bad 0 (fx+ 1 (ffi-read-i64 bad 0)))\n"
+    "      nil)))\n"
+    "\n"
+    ";; A name no other run uses: process, time and case.\n"
+    "(def- suffix ((seq i64)) -> str (!io !ffi) (cat (str (w-pid)) \"-\" (str (sys-time-ns)) \"-\" (str seq)))\n"
+    "\n"
+    ";; A single-instance pipe server: open mode 3 serves both ways and 2 only writes; mode 6 keeps messages apart.\n"
+    "(def- serve ((bad int) (name str) (open i64) (mode i64)) -> i64 (!io !ffi)\n"
+    "  (let ((srv (w-pipe name open mode 1 65536 65536 0 0)))\n"
+    "    (call-ok bad \"CreateNamedPipeA\" (not (fx= srv -1)))\n"
+    "    srv))\n"
+    "(def- stop ((bad int) (srv i64)) -> bool (!io !ffi)\n"
+    "  (if (fx= srv -1) nil (call-ok bad \"CloseHandle\" (not (fx= (w-close srv) 0)))))\n"
+    "\n"
+    ";; Bytes the pipe server already holds, or \"\" when it holds none. Never waits for a writer.\n"
+    "(def- drain ((bad int) (srv i64)) -> str (!io !ffi)\n"
+    "  (let ((buf (ffi-alloc-buf 512)))\n"
+    "    (ffi-write-i64 buf 0 0)\n"
+    "    (call-ok bad \"PeekNamedPipe\" (not (fx= (w-peek srv 0 0 0 buf 0) 0)))\n"
+    "    (let* ((avail (ffi-read-u32 buf 0))\n"
+    "           (text (if (fx> avail 0)\n"
+    "                   (progn (ffi-write-i64 buf 8 0)\n"
+    "                     (call-ok bad \"ReadFile\" (not (fx= (w-read srv (ffi-ptr-add buf 16) 400 (ffi-ptr-add buf 8) 0) 0)))\n"
+    "                     (ffi-read-str (ffi-ptr-add buf 16) (ffi-read-u32 buf 8)))\n"
+    "                   \"\")))\n"
+    "      (ffi-free-buf buf 512)\n"
+    "      text)))\n"
+    "\n"
+    ";; How many bytes the pipe server holds.\n"
+    "(def- held ((bad int) (srv i64)) -> i64 (!io !ffi)\n"
+    "  (let ((buf (ffi-alloc-buf 16)))\n"
+    "    (ffi-write-i64 buf 0 0)\n"
+    "    (call-ok bad \"PeekNamedPipe\" (not (fx= (w-peek srv 0 0 0 buf 0) 0)))\n"
+    "    (let ((n (ffi-read-u32 buf 0))) (ffi-free-buf buf 16) n)))\n"
+    "\n"
+    ";; One queued mailslot message, or \"\" when none is queued.\n"
+    "(def- drain-ms ((bad int) (srv i64)) -> str (!io !ffi)\n"
+    "  (let ((buf (ffi-alloc-buf 512)))\n"
+    "    (ffi-write-i64 buf 0 0)\n"
+    "    (call-ok bad \"GetMailslotInfo\" (not (fx= (w-msinfo srv 0 (ffi-ptr-add buf 4) buf 0) 0)))\n"
+    "    (let* ((cnt (ffi-read-u32 buf 0))\n"
+    "           (text (if (and (fx> cnt 0) (fx< cnt 1000))\n"
+    "                   (progn (ffi-write-i64 buf 8 0)\n"
+    "                     (call-ok bad \"ReadFile\" (not (fx= (w-read srv (ffi-ptr-add buf 16) 400 (ffi-ptr-add buf 8) 0) 0)))\n"
+    "                     (ffi-read-str (ffi-ptr-add buf 16) (ffi-read-u32 buf 8)))\n"
+    "                   \"\")))\n"
+    "      (ffi-free-buf buf 512)\n"
+    "      text)))\n"
+    "\n"
+    ";; Write text from a pipe server; returns the byte count.\n"
+    "(def- srv-write ((bad int) (srv i64) (text str)) -> i64 (!io !ffi)\n"
+    "  (let ((buf (ffi-alloc-buf 128)))\n"
+    "    (ffi-write-bytes (ffi-ptr-add buf 16) (len text) text)\n"
+    "    (ffi-write-i64 buf 0 0)\n"
+    "    (call-ok bad \"WriteFile\" (not (fx= (w-write srv (ffi-ptr-add buf 16) (len text) buf 0) 0)))\n"
+    "    (let ((n (ffi-read-u32 buf 0))) (ffi-free-buf buf 128) n)))\n"
+    "\n"
+    ";; Text of a byte vector.\n"
+    "(def- vec-text ((v u8-vec) (i i64) (acc (list str))) -> str\n"
+    "  (if (fx>= i (u8-vec-len v)) (bytes-concat (reverse acc))\n"
+    "    (vec-text v (fx+ i 1) (cons (bytes-byte (u8-vec-ref v i)) acc))))\n"
+    "\n"
+    ";; Open one fresh single-instance byte pipe with flags, write twice and read both writes at the server.\n"
+    "(def- pipe-case ((bad int) (seq i64) (label str) (flags i64)) -> bool (!io !fs !ffi)\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" (suffix seq)))\n"
+    "         (srv (serve bad name 3 0))\n"
+    "         (fd (if (fx= srv -1) -999 (fd-open name flags 420)))\n"
+    "         (w1 (if (fx>= fd 0) (fd-write-append fd \"ABC\") -999))\n"
+    "         (w2 (if (fx>= fd 0) (fd-write-append fd \"de\") -999))\n"
+    "         (got (if (fx= srv -1) \"?\" (drain bad srv)))\n"
+    "         (cl (if (fx>= fd 0) (fd-close fd) -999)))\n"
+    "    (stop bad srv)\n"
+    "    (same bad label (list (fx>= fd 0) w1 w2 got cl) (list t 3 2 \"ABCde\" 0))))\n"
+    "\n"
+    ";; The same for a mailslot, whose writes queue as messages.\n"
+    "(def- ms-case ((bad int) (seq i64) (label str) (flags i64)) -> bool (!io !fs !ffi)\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\mailslot\\\\alien-append-\" (suffix seq)))\n"
+    "         (srv (w-ms name 0 0 0))\n"
+    "         (_s (call-ok bad \"CreateMailslotA\" (not (fx= srv -1))))\n"
+    "         (fd (if (fx= srv -1) -999 (fd-open name flags 420)))\n"
+    "         (w1 (if (fx>= fd 0) (fd-write-append fd \"ABC\") -999))\n"
+    "         (got (if (fx= srv -1) \"?\" (drain-ms bad srv)))\n"
+    "         (cl (if (fx>= fd 0) (fd-close fd) -999)))\n"
+    "    (stop bad srv)\n"
+    "    (same bad label (list (fx>= fd 0) w1 got cl) (list t 3 \"ABC\" 0))))\n"
+    "\n"
+    ";; Create a symbolic link; returns 0 or the Win32 error. Flag 2 lets developer mode stand in for the privilege, and\n"
+    ";; a Windows older than that flag refuses it with error 87, so ask once more without it. BOOLEAN fills one byte.\n"
+    "(def- link-err ((link str) (target str) (flags i64)) -> i64 (!io !ffi)\n"
+    "  (if (fx= (fxand (w-link link target flags) 255) 0)\n"
+    "    (let ((e (w-err))) (if (and (fx= e 87) (fx= flags 2)) (link-err link target 0) e))\n"
+    "    0))\n"
+    "\n"
+    ";; Pipes beyond the plain flag cases: reading back, messages, a link, the builtin and the refusals.\n"
+    "(def- check-pipes ((bad int)) -> bool (!io !fs !fs-ro !ffi !try)\n"
+    "  (pipe-case bad 1 \"pipe plain write\" 1)\n"
+    "  (pipe-case bad 2 \"pipe append\" 33)\n"
+    "  (pipe-case bad 3 \"pipe create append\" 37)\n"
+    "  (pipe-case bad 4 \"pipe append truncate\" 49)\n"
+    "  (pipe-case bad 5 \"pipe create append truncate\" 53)\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" (suffix 6)))\n"
+    "         (srv (serve bad name 3 0))\n"
+    "         (fd (fd-open name 34 0)))\n"
+    "    (same bad \"pipe read-write append descriptor\"\n"
+    "      (list (fx>= fd 0) (at (fd-fstat fd) 3) (fd-pwrite fd \"x\" 0) (fd-fsync fd) (fd-ftruncate fd 0) (fd-size fd))\n"
+    "      (list t 4534 -29 -22 -22 0))\n"
+    "    (same bad \"pipe read-write append talks both ways\"\n"
+    "      (list (srv-write bad srv \"ping\") (vec-text (sys-fd-read-bytes fd 4) 0 nil) (fd-write-append fd \"pong\") (drain bad srv) (fd-close fd))\n"
+    "      (list 4 \"ping\" 4 \"pong\" 0))\n"
+    "    (stop bad srv))\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" (suffix 7)))\n"
+    "         (srv (serve bad name 3 6))\n"
+    "         (fd (fd-open name 33 0)))\n"
+    "    (same bad \"message pipe append keeps its messages\"\n"
+    "      (list (fd-write-append fd \"one\") (fd-write-append fd \"two\") (drain bad srv) (drain bad srv) (fd-close fd))\n"
+    "      (list 3 3 \"one\" \"two\" 0))\n"
+    "    (stop bad srv))\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" (suffix 8)))\n"
+    "         (srv (serve bad name 3 0))\n"
+    "         (r (xa-try (lambda () (append-file name \"XYZ\")))))\n"
+    "    (same bad \"append-file to a pipe\" (list (at r 0) (drain bad srv)) (list 'ok \"XYZ\"))\n"
+    "    (stop bad srv))\n"
+    "  (let* ((tail (suffix 9))\n"
+    "         (name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" tail))\n"
+    "         (srv (serve bad name 3 0))\n"
+    "         (fd (fd-open (cat \"//./PIPE/alien-append-\" tail) 33 0)))\n"
+    "    (same bad \"pipe append through slashes and case\"\n"
+    "      (list (fx>= fd 0) (if (fx>= fd 0) (fd-write-append fd \"sl\") -999) (drain bad srv) (if (fx>= fd 0) (fd-close fd) -999))\n"
+    "      (list t 2 \"sl\" 0))\n"
+    "    (stop bad srv))\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" (suffix 10)))\n"
+    "         (srv (serve bad name 3 0))\n"
+    "         (e (link-err \"pipelink\" name 2))\n"
+    "         (fd (if (fx= e 0) (fd-open \"pipelink\" 33 0) -999)))\n"
+    "    (if (fx= e 1314)\n"
+    "      (print \"SKIP pipe append through a link: this user may not create symbolic links\")\n"
+    "      (same bad \"pipe append through a link\"\n"
+    "        (list e (fx>= fd 0) (if (fx>= fd 0) (fd-write-append fd \"via\") -999) (drain bad srv)\n"
+    "              (if (fx>= fd 0) (fd-close fd) -999))\n"
+    "        (list 0 t 3 \"via\" 0)))\n"
+    "    (stop bad srv))\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" (suffix 11)))\n"
+    "         (srv (serve bad name 3 0))\n"
+    "         (fd (fd-open name 33 0)))\n"
+    "    (same bad \"pipe append empty and large writes\"\n"
+    "      (list (fd-write-append fd \"\") (fd-write-append fd (s/repeat \"x\" 8000)) (held bad srv) (fd-close fd))\n"
+    "      (list 0 8000 8000 0))\n"
+    "    (stop bad srv))\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" (suffix 12)))\n"
+    "         (srv (serve bad name 3 0))\n"
+    "         (nonblock (fd-open name 161 0))\n"
+    "         (fd (fd-open name 33 0)))\n"
+    "    (same bad \"a refused nonblocking append leaves the pipe alone\"\n"
+    "      (list nonblock (fx>= fd 0) (if (fx>= fd 0) (fd-write-append fd \"nb\") -999) (drain bad srv)\n"
+    "            (if (fx>= fd 0) (fd-close fd) -999))\n"
+    "      (list -38 t 2 \"nb\" 0))\n"
+    "    (stop bad srv))\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" (suffix 13)))\n"
+    "         (srv (serve bad name 3 0)))\n"
+    "    (same bad \"an exclusive create still refuses a pipe\" (fd-open name 45 420) -22)\n"
+    "    (stop bad srv))\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" (suffix 14)))\n"
+    "         (srv (serve bad name 3 0))\n"
+    "         (fd (fd-open name 33 0)))\n"
+    "    (stop bad srv)\n"
+    "    (same bad \"a broken pipe reports -32\" (list (fd-write-append fd \"ABC\") (fd-close fd)) (list -32 0)))\n"
+    "  (let* ((name (cat \"\\\\\\\\.\\\\pipe\\\\alien-append-\" (suffix 15)))\n"
+    "         (srv (serve bad name 2 0)))\n"
+    "    (same bad \"an append to a pipe that only its server writes is refused\" (fd-open name 33 0) -13)\n"
+    "    (stop bad srv))\n"
+    "  (ms-case bad 21 \"mailslot plain write\" 1)\n"
+    "  (ms-case bad 22 \"mailslot append\" 33)\n"
+    "  (ms-case bad 23 \"mailslot create append\" 37)\n"
+    "  (ms-case bad 24 \"mailslot append truncate\" 49)\n"
+    "  (ms-case bad 25 \"mailslot create append truncate\" 53)\n"
+    "  t)\n"
+    "\n"
+    ";; Append to a file, unlink it and cut it to one byte through its descriptor. With `held` another reader keeps it open.\n"
+    "(def- gone-case ((bad int) (flags i64) (first str) (held bool)) -> bool (!io !fs !fs-ro !ffi)\n"
+    "  (let* ((_w (write-file \"gone\" first)) (rd (if held (fd-open \"gone\" 0 0) -1)) (fd (fd-open \"gone\" flags 420)))\n"
+    "    (same bad (cat \"an append with flags \" (str flags) \" cuts its unlinked file\")\n"
+    "      (list (fx>= fd 0) (fd-write-append fd \"ABC\") (sys-unlink \"gone\") (sys-stat \"gone\") (fd-ftruncate fd 1) (fd-size fd)\n"
+    "            (fd-write-append fd \"Z\") (fd-size fd) (fd-close fd) (if held (fd-close rd) 0) (sys-stat \"gone\"))\n"
+    "      (list t 3 t nil 0 1 1 2 0 0 nil))))\n"
+    "\n"
+    ";; Devices and disk files: the appends a disk file already owed must not move.\n"
+    "(def- check-disk ((bad int)) -> bool (!io !fs !fs-ro !ffi)\n"
+    "  (let ((fd (fd-open \"NUL\" 33 0)))\n"
+    "    (same bad \"NUL append\" (list (fx>= fd 0) (fd-write-append fd \"ABC\") (fd-close fd)) (list t 3 0)))\n"
+    "  (let ((fd (fd-open \"NUL\" 49 0)))\n"
+    "    (same bad \"NUL append truncate\" (list (fx>= fd 0) (fd-write-append fd \"ABC\") (fd-close fd)) (list t 3 0)))\n"
+    "  (write-file \"log\" \"0123456789\")\n"
+    "  (let ((fd (fd-open \"log\" 33 0)))\n"
+    "    (append-file \"log\" \"oo\")\n"
+    "    (same bad \"a disk append lands after another writer\"\n"
+    "      (list (fd-write-append fd \"XX\") (fd-pwrite fd \"P\" 0) (fd-close fd) (read-file \"log\"))\n"
+    "      (list 2 1 0 \"0123456789ooXXP\")))\n"
+    "  (let ((fd (fd-open \"log\" 34 0)))\n"
+    "    (same bad \"a read-write disk append reads from the start\"\n"
+    "      (list (vec-text (sys-fd-read-bytes fd 4) 0 nil) (fd-write-append fd \"YY\")\n"
+    "            (vec-text (sys-fd-read-bytes fd 4) 0 nil) (fd-close fd) (read-file \"log\"))\n"
+    "      (list \"0123\" 2 \"\" 0 \"0123456789ooXXPYY\")))\n"
+    "  (let ((fd (fd-open \"log\" 49 0)))\n"
+    "    (let ((first (list (fd-size fd) (fd-write-append fd \"ab\"))))\n"
+    "      (append-file \"log\" \"oo\")\n"
+    "      (same bad \"a truncated disk append lands after another writer\"\n"
+    "        (append first (list (fd-write-append fd \"cd\") (fd-close fd) (read-file \"log\")))\n"
+    "        (list 0 2 2 0 \"aboocd\"))))\n"
+    "  (write-file \"cut\" \"hello\")\n"
+    "  (let ((fd (fd-open \"cut\" 54 420)))\n"
+    "    (same bad \"a creating read-write append with truncation starts at zero\"\n"
+    "      (list (fd-size fd) (fd-write-append fd \"AB\") (fd-pwrite fd \"C\" 0) (fd-pread fd 9 0) (fd-fsync fd)\n"
+    "            (fd-close fd) (read-file \"cut\"))\n"
+    "      (list 0 2 1 \"ABC\" 0 0 \"ABC\")))\n"
+    "  (let ((fd (fd-open \"fresh\" 37 420)))\n"
+    "    (same bad \"a creating disk append makes the file\"\n"
+    "      (list (fd-write-append fd \"n\") (fd-close fd) (read-file \"fresh\")) (list 1 0 \"n\")))\n"
+    "  (let ((fd (fd-open \"exclnew\" 45 420)))\n"
+    "    (same bad \"an exclusive disk append makes the file\"\n"
+    "      (list (fx>= fd 0) (fd-write-append fd \"e\") (fd-close fd) (read-file \"exclnew\")) (list t 1 0 \"e\")))\n"
+    "  ;; Two appenders, one of them still open under the old name of a log that was rotated away.\n"
+    "  (let* ((one (fd-open \"race\" 37 420))\n"
+    "         (moved (sys-rename \"race\" \"race.1\"))\n"
+    "         (two (fd-open \"race.1\" 34 0)))\n"
+    "    (same bad \"appenders of a rotated log keep every byte and leave no file at its old name\"\n"
+    "      (list (fx>= one 0) moved (fd-write-append one \"A\") (fd-write-append two \"B\") (fd-write-append two \"C\")\n"
+    "            (fd-write-append one \"D\") (fd-close one) (fd-close two) (read-file \"race.1\") (sys-stat \"race\"))\n"
+    "      (list t t 1 1 1 1 0 0 \"ABCD\" nil)))\n"
+    "  (gone-case bad 50 \"hello\" nil)\n"
+    "  (gone-case bad 49 \"hello\" t)\n"
+    "  (gone-case bad 34 \"\" nil)\n"
+    "  (gone-case bad 33 \"\" t)\n"
+    "  (write-file \"ro\" \"r\")\n"
+    "  (call-ok bad \"SetFileAttributesA\" (not (fx= (w-attrs \"ro\" 1) 0)))\n"
+    "  (same bad \"append refusals keep their errors\"\n"
+    "    (list (fd-open \"fresh\" 45 420) (fd-open \".\" 33 0) (fd-open \"ro\" 33 0) (fd-open \"ro\" 34 0) (fd-open \"ro\" 49 0)\n"
+    "          (fd-open \"none\" 33 0) (fd-open \"none\" 49 0) (sys-stat \"none\") (read-file \"ro\"))\n"
+    "    (list -17 -21 -13 -13 -13 -2 -2 nil \"r\"))\n"
+    "  (call-ok bad \"SetFileAttributesA\" (not (fx= (w-attrs \"ro\" 128) 0)))\n"
+    "  (let ((fd (fd-open \"log\" 32 0)))\n"
+    "    (same bad \"a read-only append does not write\"\n"
+    "      (list (fx>= fd 0) (fx< (fd-write-append fd \"x\") 0) (fd-close fd) (read-file \"log\")) (list t t 0 \"aboocd\")))\n"
+    "  t)\n"
+    "\n"
+    "(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi !try)\n"
+    "  (let ((bad (ffi-alloc-buf 8)))\n"
+    "    (ffi-write-i64 bad 0 0)\n"
+    "    (check-pipes bad)\n"
+    "    (check-disk bad)\n"
+    "    (let ((n (ffi-read-i64 bad 0)))\n"
+    "      (if (fx= n 0) (progn (print \"PASS pipe append child\") 0)\n"
+    "        (progn (print-err (cat (str n) \" failed checks\")) 1)))))\n"))
+
+;; The tools of the Windows half: the linker, Wine, its private prefix, and which of them is missing or "".
+(struct Tools (link str) (wine str) (pfx str) (gap str))
+
+;; Run a program in its own empty directory d, below scratch directory dir, under Wine; (rc out err).
+(def- run-win ((t Tools) (dir str) (d str) (exe str)) -> (list any) (!fs-ro !exec)
+  (wine-exec dir (tools-pfx t) "120" (list "/bin/sh" "-c" "mkdir -p \"$1\" && cd \"$1\" && exec \"$2\" \"$3\"" "sh" d (tools-wine t) exe)))
+
+;; One Linux FIFO per flag combination, with a reader that must receive both writes.
+(def- check-fifos ((st (list i64)) (dir str) (opt str) (bin str) (flags (list str))) -> (list i64) (!io !exec)
+  (if (null flags) st
+    (let* ((d (cat dir "/fifo" opt "-" (car flags)))
+           (r (exec-sh (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d)
+                            " && mkfifo fifo; timeout 30 cat fifo >out & p=$!; timeout 30 " (sh-single-quote bin)
+                            " -- " (sh-single-quote (cat d "/fifo")) " " (car flags)
+                            "; rc=$?; wait $p; printf reader=; cat " (sh-single-quote (cat d "/out")) "; echo; exit $rc")))
+           (ok (and (fx= (nth 0 r) 0) (equal (nth 1 r) "(t 3 2 0)\nreader=ABCde\n"))))
+      (if ok nil (print (cat "    " (nth 1 r) (nth 2 r))))
+      (check-fifos (tally3-check st (cat "Linux " opt " FIFO flags " (car flags)) ok) dir opt bin (cdr flags)))))
+
+;; Build the Linux child at opt and run it against FIFOs and /dev/null.
+(def- check-linux ((st (list i64)) (dir str) (opt str) (src str)) -> (list i64) (!io !exec)
+  (let* ((bin (cat dir "/linux" opt))
+         (b (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--file" src "--bin" bin)))
+         (st1 (tally3-check st (cat "Linux " opt " compiles") (fx= (nth 0 b) 0))))
+    (if (not (fx= (nth 0 b) 0))
+      (progn (print (cat "    " (nth 2 b))) st1)
+      (let* ((st2 (check-fifos st1 dir opt bin (list "1" "33" "37" "49" "53")))
+             (r (exec-sh (cat "timeout 30 " (sh-single-quote bin) " -- /dev/null 33 && timeout 30 "
+                              (sh-single-quote bin) " -- /dev/null 49"))))
+        (tally3-check st2 (cat "Linux " opt " /dev/null append and truncate")
+          (and (fx= (nth 0 r) 0) (equal (nth 1 r) "(t 3 2 0)\n(t 3 2 0)\n")))))))
+
+;; Compile the Windows child at opt, link it and run it in an empty directory.
+(def- check-win ((st (list i64)) (dir str) (opt str) (src str) (t Tools)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((obj (cat dir "/win" opt ".obj")) (exe (cat dir "/win" opt ".exe"))
+         (b (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--target" "x86-64-pc-windows-msvc"
+                             "--file" src "--out-obj" obj)))
+         (st1 (tally3-check st (cat "Win64 " opt " compiles") (fx= (nth 0 b) 0)))
+         (name (cat "Win64 " opt " pipe, mailslot, device and disk appends")))
+    (cond
+      ((not (fx= (nth 0 b) 0)) (progn (print (cat "    " (nth 2 b))) st1))
+      ((not (equal (tools-gap t) "")) (tally3-skip-reason st1 name (cat (tools-gap t) " not found")))
+      (t
+       (let* ((l (exec-argv (list (tools-link t) obj exe)))
+              (r (if (fx= (nth 0 l) 0) (run-win t dir (cat dir "/w" opt) exe) (list 1 "" (nth 2 l))))
+              (ok (and (fx= (nth 0 r) 0) (s/ends-with (nth 1 r) "PASS pipe append child\n"))))
+         (if ok nil (print (cat "    " (nth 1 r) (nth 2 r))))
+         (let ((st2 (tally3-check st1 name ok)))
+           (if (s/contains (nth 1 r) "SKIP pipe append through a link")
+             (tally3-skip-reason st2 (cat "Win64 " opt " pipe append through a link") "no right to create symbolic links")
+             st2)))))))
+
+;; What Windows prints instead of Linux line x for access mode 3, which it always refuses without touching the disk, or nil
+;; when only x will do.
+(def- matrix-refusal ((x any)) -> any
+  (if (fx= (fxand (nth 0 x) 3) 3) (list (nth 0 x) (nth 1 x) -22 (if (nth 1 x) "hello" 'none)) nil))
+
+;; Hold the Windows lines to the Linux ones, both as parsed lists. Returns (as-Linux refused . differences).
+(def- matrix-diffs ((got (list any)) (want (list any)) (same i64) (refused i64) (acc (list str))) -> (list any)
+  (if (or (null got) (null want))
+    (cons same (cons refused (reverse (if (and (null got) (null want)) acc (cons "the number of lines differs" acc)))))
+    (let ((g (car got)) (w (car want)))
+      (cond
+        ((and (equal g w) (null (matrix-refusal w))) (matrix-diffs (cdr got) (cdr want) (fx+ same 1) refused acc))
+        ((equal g (matrix-refusal w)) (matrix-diffs (cdr got) (cdr want) same (fx+ refused 1) acc))
+        (t (matrix-diffs (cdr got) (cdr want) same refused
+             (cons (cat "got " (format-sexp g) ", Linux " (format-sexp w)) acc)))))))
+
+;; The lines that a matrix child printed, as parsed lists, or nil when it failed.
+(def- matrix-lines ((r (list any))) -> (list any) !io
+  (if (fx= (nth 0 r) 0) (car (parse-lisp (cat "(" (nth 1 r) ")")))
+    (progn (print (cat "    " (nth 1 r) (nth 2 r))) nil)))
+
+;; Build the flag matrix child at opt for both targets and hold Windows to what the Linux kernel answers.
+(def- check-matrix ((st (list i64)) (dir str) (opt str) (src str) (t Tools)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((bin (cat dir "/mlin" opt)) (obj (cat dir "/mwin" opt ".obj")) (exe (cat dir "/mwin" opt ".exe")) (d (sh-single-quote (cat dir "/ml" opt)))
+         (b (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--file" src "--bin" bin)))
+         (w (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" obj)))
+         (lin (if (fx= (nth 0 b) 0) (matrix-lines (exec-sh (cat "mkdir -p " d " && cd " d " && timeout 120 " (sh-single-quote bin)))) nil))
+         (st1 (tally3-check (tally3-check st (cat "flag matrix " opt " compiles for both targets") (and (fx= (nth 0 b) 0) (fx= (nth 0 w) 0)))
+                (cat "Linux " opt " answers all 128 flag cases") (fx= (len lin) 128)))
+         (name (cat "Win64 " opt " answers all 128 flag cases as Linux, or refuses access mode 3")))
+    (cond
+      ((not (and (fx= (nth 0 b) 0) (fx= (nth 0 w) 0))) (progn (print (cat "    " (nth 2 b) (nth 2 w))) st1))
+      ((not (equal (tools-gap t) "")) (tally3-skip-reason st1 name (cat (tools-gap t) " not found")))
+      (t
+       (let* ((l (exec-argv (list (tools-link t) obj exe)))
+              (got (if (fx= (nth 0 l) 0) (matrix-lines (run-win t dir (cat dir "/mw" opt) exe)) (progn (print (cat "    " (nth 2 l))) nil)))
+              (r (matrix-diffs got lin 0 0 nil)) (diffs (cdr (cdr r))))
+         (print (cat "    " (str (nth 0 r)) " cases as Linux, " (str (nth 1 r)) " refused"))
+         (if (null diffs) nil (print (cat "    " (s/join-nonempty diffs "\n    "))))
+         (tally3-check st1 name (and (fx= (nth 0 r) 96) (fx= (nth 1 r) 32) (null diffs))))))))
+
+;; One optimization level on both targets.
+(def- check-opt ((st (list i64)) (dir str) (opt str) (srcs (list str)) (t Tools)) -> (list i64) (!io !fs-ro !exec)
+  (check-matrix (check-win (check-linux st dir opt (nth 0 srcs)) dir opt (nth 1 srcs) t) dir opt (nth 2 srcs) t))
+(def- check-both ((dir str) (srcs (list str)) (t Tools)) -> (list i64) (!io !fs-ro !exec)
+  (check-opt (check-opt (list 0 0 0) dir "-O1" srcs t) dir "-O2" srcs t))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-win64-pipe-append"
+    (lambda ((tmp str)) -> i64
+      (let* ((dir (or (sh/realpath-existing tmp) (error (cat "no physical path of " tmp))))
+             (lin (cat dir "/linux_child.aln")) (win (cat dir "/win_child.aln")) (mat (cat dir "/matrix_child.aln")) (srcs (list lin win mat))
+             (_l (write-file lin (linux-child))) (_w (write-file win (win-child))) (_m (write-file mat (matrix-child)))
+             (link (env-or "WIN64_LINK" "")) (wine (env-or "WIN64_RUN" (which-or-empty "wine"))) (server (if (equal wine "") "" (wine-server wine)))
+             (gap (cond ((equal link "") "WIN64_LINK") ((equal wine "") "wine") ((equal server "") "wineserver (WINESERVER)") (t "")))
+             (st (if (equal gap "") (with-private-wine server dir (lambda ((pfx str)) -> (list i64) (check-both dir srcs (make-tools link wine pfx ""))))
+                   (check-both dir srcs (make-tools "" "" "" gap)))))
+        (print (cat "=== win64_pipe_append_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " ==="))
+        (wine-verdict "win64_pipe_append_parity_test" st)))))
