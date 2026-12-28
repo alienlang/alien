@@ -9,6 +9,8 @@
 ;;;   6. F6 bare-CR / LF-reader parity (sse-feed-lf-line, sse-feed-line, sse-feed-chunk, parse-events)
 ;;;   7. F7 OpenAI n > 1 multi-choice accumulation (openai-state-choice, openai-state-choices)
 ;;;   8. A2 bounded-memory chunk streaming (4,096 x 1 KiB events) & A5 sse-flush on chunk state
+;;;   9. Chunk state carry-over (each entry changed alone, invalid UTF-8 split anywhere) and exact field names
+;;;  10. Damaged or incomplete chunk states: which entries a chunk repairs, keeps or leaves alone
 
 (import http.sse :as sse)
 (import net_test_helpers :as th)
@@ -813,6 +815,150 @@
     (th/assert-true "openai-state-choices empty map returns nil" (null (sse/openai-state-choices (map))))
     (th/assert-equal "openai-state-choice empty map returns blank content" "" (get ch0 "content"))))
 
+;; 9. Chunk state carry-over and exact field names
+
+;; Renders events and the retry value as text, so one literal pins every field of every event.
+(def- show-events ((evs list) (retry (? i64)) (acc str)) -> str
+  (if (null evs)
+    (cat acc "retry=" (if (null retry) "-" (str retry)))
+    (let ((ev (car evs)))
+      (show-events (cdr evs) retry (cat acc "[" (get ev "event") "|" (get ev "id") "|" (get ev "data") "]")))))
+
+;; Feeds chunks in order, collecting every event newest first, and renders them with the final retry value.
+(def- show-chunks (chunks st ev-rev) -> str
+  (if (null chunks)
+    (show-events (reverse ev-rev) (sse/sse-state-retry st) "")
+    (let ((step (sse/sse-feed-chunk st (car chunks))))
+      (th/assert-equal "carry last-events" (cdr step) (sse/sse-chunk-events (car step)))
+      (show-chunks (cdr chunks) (car step) (rev-push-list (cdr step) ev-rev)))))
+
+;; Compares the rendered result of feeding chunks into a fresh chunk state with the literal want.
+(def- assert-chunks ((want str) (chunks (list str))) -> bool
+  (th/assert-equal want want (show-chunks chunks (sse/sse-chunk-state-init) nil)))
+
+;; Splits raw at every pair of positions i <= j and requires the same literal result for each three-chunk feed.
+(def- assert-all-splits ((want str) (raw str) (i i64) (j i64)) -> bool
+  (cond
+    ((fx> i (len raw)) t)
+    ((fx> j (len raw)) (assert-all-splits want raw (fx+ i 1) (fx+ i 1)))
+    (t (assert-chunks want (list (sub raw 0 i) (sub raw i j) (sub raw j (len raw))))
+       (assert-all-splits want raw i (fx+ j 1)))))
+
+;; Each state entry must survive chunks that do not mention it and change when exactly one chunk does.
+(def test-chunk-state-carry ()
+  (assert-chunks "[message||a]retry=-" '("data" ": " "a" "\n" "\n"))
+  (assert-chunks "[x|7|a][message|7|b]retry=5" '("id: 7\n" "retry: 5\n" "event: x\n" ": c\n" "data: a\n" "\n" "data: b\n\n"))
+  (assert-chunks "[message|8|a][message|8|b][message||c]retry=9"
+    '("id: 7\nid: 8\n" "retry: 5\nretry: 9\n" "event: x\nevent\n" "data: a\n\n" "retry: 1x\n" "data: b\n\n" "id\n" "data: c\n\n"))
+  (assert-chunks (cat "[message|7|a\n\nb]retry=-") (list "id: 7\n" (cat "id: 8" (bstr '(0)) "\n") "data: a\n" "data\n" "data:b\n" "\n"))
+  (assert-chunks "[message||a\nb\nc][message||d]retry=-" '("data: a\ndata: b\n" "data: c\n\nevent: x\n\nda" "ta: d\n\n"))
+  (assert-chunks "[message||a\nb][message||c\nd\ne]retry=-" '("data: a\ndata: b\n\ndata: c\ndata: d\ndata: e\n\n"))
+  ;; A CR ends its line at once; only an LF that opens the next chunk belongs to it
+  (assert-chunks "[message||a][message||b]retry=-" '("data: a\r" "\r" "data: b\r" "\n" "\n"))
+  (assert-chunks "[message||a][message||b]retry=-" '("data: a\r" "\n\r" "\ndata: b\r\n" "\r"))
+  (assert-chunks "[message||ab]retry=-" '("\r" "data: a" "" "b" "\n\n"))
+  (let ((r (fffd-str)))
+    (assert-all-splits "[e|i|one\ntwo][message|i|three]retry=42"
+      (cat (bom-str) "event: e\r\nid: i\rretry: 42\ndata: one\ndata:two\r\n\r\ndata: three\r\r") 0 0)
+    ;; Each ill-formed group is one replacement per maximal subpart wherever the chunks split it
+    (assert-all-splits (cat "[message||" r r "|" r r "|" r r "|" r r "|" r "|" r "|" r "|" r "!]retry=-")
+      (cat "data:" (bstr '(224 159 124 237 160 124 240 143 124 244 144 124 224 160 124 240 144 128 124 244 143 124 194)) "!\n\n")
+      0 0))
+  ;; A parser state without chunk entries starts a fresh chunk stream
+  (th/assert-equal "carry line state" "[message||q]retry=-"
+    (show-chunks '("data: " "q\n" "\n") (car (sse/sse-feed-line (sse/sse-state-init) "data: dropped")) nil)))
+
+;; Classifies each line and pairs the kind with the value.
+(def- assert-kind ((line str) (kind sym) val) -> bool
+  (th/assert-equal (cat "kind " line) (cons kind val) (sse/parse-chunk-line line)))
+
+;; Only the four exact names are known fields, for the classifier and for both kinds of parser state.
+(def test-exact-field-names ()
+  (assert-kind "data" 'data "")
+  (assert-kind "event:" 'event "")
+  (assert-kind "id:  7\r\n" 'id " 7")
+  (assert-kind "retry: 5\r" 'retry "5")
+  (assert-kind "" 'blank "")
+  (assert-kind "\r\n" 'blank "")
+  (assert-kind "a\r\r" 'other (cons "a\r" ""))
+  (assert-kind "dat: x" 'other (cons "dat" "x"))
+  (assert-kind "datax: x" 'other (cons "datax" "x"))
+  (assert-kind "event2: x" 'other (cons "event2" "x"))
+  (assert-kind "evenx:x" 'other (cons "evenx" "x"))
+  (assert-kind "idx" 'other (cons "idx" ""))
+  (assert-kind "ix: 1" 'other (cons "ix" "1"))
+  (assert-kind "retrx: 1" 'other (cons "retrx" "1"))
+  (assert-kind "Data: x" 'other (cons "Data" "x"))
+  (let ((lines '("dat: x" "datax: x" "event2: x" "evenx:x" "idx: 1" "ix: 1" "retrx: 1" "retry2: 1" "Data: x" "data: ok" "" "")))
+    (assert-chunks "[message||ok]retry=-" (list (string-join lines "\n")))
+    (let ((res (feed-lf-lines-loop lines (sse/sse-state-init) nil)))
+      (th/assert-equal "names lf-line" "[message||ok]retry=-" (show-events (cdr res) (sse/sse-state-retry (car res)) ""))))
+  ;; A bare CR ends the line for the line reader and is one more line end for the LF reader
+  (let ((st (car (sse/sse-feed-line (sse/sse-state-init) "data: x"))))
+    (th/assert-equal "NUL id ignored" "[message|7|x]retry=-"
+      (show-events (list (cdr (sse/sse-feed-line (car (sse/sse-feed-line (car (sse/sse-feed-line st "id: 7")) (cat "id: 8" (bstr '(0))))) ""))) nil ""))
+    (th/assert-equal "bare CR blank line" "[message||x]retry=-" (show-events (list (cdr (sse/sse-feed-line st "\r"))) nil ""))
+    (th/assert-equal "bare CR kept open" nil (cdr (sse/sse-feed-line st "data: y\r")))
+    (th/assert-equal "bare CR closes" "[message||x\ny]retry=-" (show-events (cdr (sse/sse-feed-lf-line st "data: y\r")) nil ""))
+    (th/assert-equal "CRLF is one line end" nil (cdr (sse/sse-feed-lf-line st "data: y\r\n")))))
+
+;; 10. Damaged or incomplete chunk states
+
+;; Builds the parser state inside a chunk state from its five entries.
+(def- parser-st (parts ev-type last-id retry seen)
+  (map "data-parts" parts "event-type" ev-type "last-id" last-id "retry" retry "seen-line" seen))
+
+;; Builds a chunk state without events from its other five entries.
+(def- chunk-st (inner utf8 parts cr bom)
+  (map "sse" inner "utf8-pending" utf8 "line-parts" parts "pending-cr" cr "bom-checked" bom "last-events" nil))
+
+;; Returns the chunk state after feeding one chunk.
+(def- after (st (chunk str)) (car (sse/sse-feed-chunk st chunk)))
+
+;; A chunk state whose parser state is nil or missing keeps its queued line and its held bytes.
+(def- assert-keeps-queue (st) -> bool
+  (let* ((e4b8 (bstr '(228 184)))
+         (x96 (bstr '(150)))
+         (held (put (put st "line-parts" '("data:")) "utf8-pending" e4b8)))
+    (th/assert-equal "queued line kept" "[message||x]retry=-" (show-chunks '("\n\n") (put st "line-parts" '("data: x")) nil))
+    (th/assert-equal "held bytes kept" (cat "[message||" e4b8 x96 "]retry=-") (show-chunks (list (cat x96 "\n\n")) held nil))
+    (th/assert-equal "both kept without a line end"
+      (chunk-st (parser-st nil "" "" nil t) "" (list (cat e4b8 x96) "data:") nil t) (after held x96))))
+
+;; Text without a line end repairs both maps like any other text; a chunk that decodes to nothing leaves them alone.
+(def test-damaged-chunk-states ()
+  (let* ((init (sse/sse-chunk-state-init))
+         (fresh (parser-st nil "" "" nil t))
+         (ready (chunk-st fresh "" nil nil t))
+         (queued (chunk-st fresh "" '("data:") nil t))
+         (held (bstr '(228 184))))
+    ;; The chunk reader strips the BOM itself, so line 1 of its parser state already counts as seen
+    (th/assert-equal "init chunk state" (chunk-st fresh "" nil nil nil) init)
+    (let ((st (after (put init "sse" (put fresh "retry" "wrong")) "data:")))
+      (th/assert-equal "wrong retry reads nil" nil (sse/sse-state-retry st))
+      (th/assert-equal "wrong retry repaired" queued st))
+    (th/assert-equal "wrong entries repaired" queued (after (chunk-st (parser-st "x" 1 nil "5" nil) 7 "x" nil 1) "data:"))
+    (th/assert-equal "missing parser entries filled" queued (after (put ready "sse" (map)) "data:"))
+    ;; One damaged spot at a time in a state that needs no other repair
+    (th/assert-equal "unseen line 1" queued (after (put ready "sse" (put fresh "seen-line" nil)) "data:"))
+    (th/assert-equal "foreign key" queued (after (put ready "x" 1) "data:"))
+    (th/assert-equal "foreign parser key" queued (after (put ready "sse" (put fresh "x" 1)) "data:"))
+    (th/assert-equal "foreign key for sse" queued (after (put (del ready "sse") "x" 1) "data:"))
+    (th/assert-equal "foreign key for event-type" queued (after (put ready "sse" (put (del fresh "event-type") "x" "")) "data:"))
+    (th/assert-equal "foreign key for last-id" queued (after (put ready "sse" (put (del fresh "last-id") "x" "")) "data:"))
+    (th/assert-equal "missing entries filled, others kept" (chunk-st (parser-st '("a") "" "7" nil t) "" '("b") nil t)
+      (after (map "sse" (map "data-parts" '("a") "last-id" "7")) "b"))
+    (th/assert-equal "held bytes repair nothing" (map "sse" 5 "utf8-pending" held "last-events" nil) (after (map "sse" 5) held))
+    ;; C1 and F5 never start a sequence, so they are replaced at once instead of being held
+    (th/assert-equal "C1 not held" (chunk-st fresh "" (list (fffd-str)) nil t) (after ready (bstr '(193))))
+    (th/assert-equal "F5 not held" (chunk-st fresh "" (list (fffd-str)) nil t) (after ready (bstr '(245))))
+    (assert-keeps-queue (map "sse" nil))
+    (assert-keeps-queue (map))
+    ;; A chunk that decodes to nothing keeps the pending CR, so an LF after it still belongs to that CR
+    (th/assert-equal "held bytes keep the CR" (chunk-st fresh held nil t t) (after (after init ":\r") held))
+    (th/assert-equal "BOM keeps the CR" "retry=-"
+      (show-chunks (list (bom-str) "\n") (chunk-st (parser-st '("a") "" "" nil t) "" nil t nil) nil))))
+
 ;; Entry point
 
 ;; Runs all sse regression tests and returns the standard pass marker.
@@ -830,4 +976,7 @@
     (test-exp11-and-exp14)
     (test-openai-stream-stack-safety)
     (test-malformed-state-maps)
+    (test-chunk-state-carry)
+    (test-exact-field-names)
+    (test-damaged-chunk-states)
     "ALL_TESTS_PASSED"))
