@@ -1,4 +1,4 @@
-;;; Slab layout, program binding and portable admission ledger.
+;;; AMPK slab layout, program selection, section read planning and admission ledger.
 
 (def ampk_open_layout ((l (slice u8 mut)) (s (slice u8)) (m (slice u8)) (o (slice u8)) (b (slice u8 mut))) -> i64
   (if (or (< (len m) 176) (< (len o) 44) (< (len s) 104) (< (len l) 296)) (return 4))
@@ -136,6 +136,40 @@
   (let ((slot i64 (- kind 1)))
     (if (u>= slot 4) (return 1))
     (return (if (> (load-u32 idx (+ (shl slot 3) 4)) 0) 1 0))))
+
+(def ampk_open_reads ((sec (slice u8)) (lay (slice u8)) (out (slice u8 mut)) (dst (slice u8 mut))) -> i64
+  (if (or (< (len lay) 256) (< (len out) 3080) (< (len dst) 1024)) (return 0))
+  (let ((i i64 0) (pos i64 1152) (n i64 0) (ns i64 0) (r1 i64 (load-u64 lay 24)))
+    (if (u> (len sec) 512) (return 0))
+    (while (<= i (- (len sec) 32))
+      (let* ((k i64 (load-u32 sec i)) (start i64 (load-u64 sec (+ i 8)))
+             (end i64 (+ start (load-u64 sec (+ i 16)))) (stage i64 2) (base i64 0) (stop i64 start))
+        (while (< pos end)
+          (if (u>= n 128) (return 0))
+          (if (and (= stage 2) (>= pos start))
+            (progn
+              (set! stop end)
+              (set! stage 1)
+              (cond ((= k 1) (set! base (+ (+ r1 (load-u64 lay 216)) 512)))
+                    ((= k 2) (set! base (+ r1 (load-u64 lay 224))))
+                    ((= k 3) (set! stage 4) (set! base (load-u64 lay 88)))
+                    ((= k 4) (set! base (+ r1 (load-u64 lay 232))))
+                    ((= k 5) (set! base (+ r1 (load-u64 lay 240))))
+                    ((= k 6) (set! base (+ r1 (load-u64 lay 248))))
+                    (else (set! stage 3)))))
+          (let ((at0 i64 (+ 8 (* 24 n))) (chunk i64 (- stop pos)))
+            (if (> chunk 67108864) (set! chunk 67108864))
+            (put-u64! out at0 (bit-or n (shl stage 32)))
+            (put-u64! out (+ at0 8) pos)
+            (put-u64! out (+ at0 16) chunk)
+            (put-u64! dst (shl n 3) base)
+            (if (= stage 1) (set! ns (+ ns 1)))
+            (if (or (= stage 1) (= stage 4)) (set! base (+ base chunk)))
+            (set! pos (+ pos chunk))
+            (set! n (+ n 1)))))
+      (set! i (+ i 32)))
+    (put-u64! out 0 (bit-or n (shl ns 32)))
+    (return 1)))
 
 ;; Prefix of ext/ml_mobile/ampk.h ampk_budget_info (88 bytes; total@0, cgroup@24, margin@32).
 (struct-layout BudgetInfo

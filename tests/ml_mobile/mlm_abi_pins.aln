@@ -81,7 +81,8 @@
           "AMPK_TOKENIZER_SCRATCH_BYTES 1572864 AMPK_MIN_WORKER_STACK 65536 AMPK_WEIGHTS_COPY 0 AMPK_WEIGHTS_MAP 1"
           "AMPK_BACKEND_AUTO 0 AMPK_BACKEND_CPU 1 AMPK_BACKEND_METAL_PREFERRED 2 AMPK_BACKEND_METAL_REQUIRED 3"
           "AMPK_METAL_POLICY_ANY 0 AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_MTL_PROF_NONE 0 AMPK_MTL_PROF_STRICT 1"
-          "AMPK_MTL_PROF_FTZ_V1 2 AMPK_ENC_NONE 0"
+          "AMPK_MTL_PROF_FTZ_V1 2 AMPK_ENC_NONE 0 AMPK_MTL_REJ_BUDGET 7"
+          "AMPK_MARGIN_FLOOR 33554432 AMPK_FILE_LIMIT 1099511627776"
           "AMPK_WHISPER_MAX_LANGS 128 AMPK_WPG_IN_PREV 1 AMPK_WPG_HDR_DONE 4 AMPK_WPG_SAMPLED 5"
           "AMPK_VIS_MAX_EDGE 4096 AMPK_VIS_MAX_STRIDE 1048576 AMPK_OP_EMBED 1 AMPK_OP_LAYERNORM 3 AMPK_OP_GELU 11"
           "AMPK_OP_RELU 12 AMPK_OP_SIGMOID 13 AMPK_OP_COPY 14 AMPK_OP_CONCAT 15 AMPK_OP_REFLECT_PAD 16 AMPK_OP_ATTN 20"
@@ -101,7 +102,7 @@
 
   ;; Layouts with no pointer or size_t, equal on every target.
   (def- fixed-structs () -> (list (pair str str))
-    (list (cons "ampk_diag" "16 check 0 4 where 8 8") (cons "ampk_section" "32 offset 8 8 size 16 8")
+    (list (cons "ampk_diag" "16 check 0 4 where 8 8") (cons "ampk_section" "32 kind 0 4 offset 8 8 size 16 8")
           (cons "ampk_fenv_saved" "16 control 0 8 status 8 8") (cons "ampk_cpu_features" "8 dotprod 0 4 i8mm 4 4")
           (cons "ampk_trie_node" "16 first_child 0 4 child_count 4 4 token_id 8 4 edge_byte 12 1 tok_flags 13 1")
           (cons "ampk_sampling"
@@ -141,22 +142,24 @@
                 (cat "64 weights 0 4 max_ctx 4 4 threads 8 4 backend 12 4 memory_ceiling 16 8 margin_bytes 24 8 "
                      "disable_avail_check 32 4 disable_thread_pinning 36 4 max_input 40 4 force_tier 48 8 "
                      "metal_profile_policy 56 4"))
-          (cons "ampk_prefix_info" "576 sec 16 512 idx 528 28 idx[0] 528 4")
+          (cons "ampk_prefix_info" "576 file_size 0 8 count 8 4 sec 16 512 idx 528 28 idx[0] 528 4 idx[3] 540 4 meta 568 8")
           (cons "ampk_ten_ref" "32 dt 0 4 layout 4 4 d0 8 4 rows 12 4 q 16 8 s 24 8")
           (cons "ampk_model"
-                (cat "3792 state 0 4 committed_pos 4 4 eff_ctx 8 4 eff_threads 12 4 has_tok 24 4 slab_base 32 8 "
-                     "slab_size 40 8 weights_base 48 8 weights_size 56 8 pi 104 576 pi.sec 120 512 "
+                (cat "3792 state 0 4 committed_pos 4 4 eff_ctx 8 4 eff_threads 12 4 weights_mode 16 4 ledger_slot 20 4 "
+                     "has_tok 24 4 slab_base 32 8 slab_size 40 8 weights_base 48 8 weights_size 56 8 "
+                     "weights_map_base 64 8 weights_map_size 72 8 owned_bytes 80 8 budget_b 88 8 budget_b_cg 96 8 "
+                     "pi 104 576 pi.sec 120 512 "
                      "pi.sec[0].offset 128 8 pi.sec[0].size 136 8 pi.idx[2] 640 4 "
                      "pi.idx[4] 648 4 pi.meta 672 8 lay 680 296 lay.r3_size 744 8 lay.r5_off 768 8 "
                      "lay.per_thread_scratch 792 8 lay.vis_ws_size 960 8 tok 976 1136 tok.family 992 4 tok.trie 1056 8 tok.trie_nodes 1064 4 "
                      "tok.has_user_defined 1068 4 tok.vocab_idx 1072 8 tok.byte_tok 1084 1024 meta_sec 2112 8 "
                      "tensors_sec 2120 8 plan_sec 2128 8 memplan_sec 2136 8 r2_static 2144 8 r3_kv 2152 8 "
-                     "r4_scratch 2160 8 role_ptr 2176 112 role_ptr[0] 2176 8 role_ptr[12] 2272 8 role_size 2288 112 "
+                     "r4_scratch 2160 8 r0_bounce 2168 8 role_ptr 2176 112 role_ptr[0] 2176 8 role_ptr[12] 2272 8 role_size 2288 112 "
                      "role_size[0] 2288 8 role_size[12] 2384 8 tier 2400 8 pool 2408 8 par_run 2416 8 "
-                     "audio_first_op 2448 4 "
+                     "step_first_op 2440 4 step_op_count 2444 4 audio_first_op 2448 4 "
                      "audio_op_count 2452 4 vad_first_op 2456 4 vad_op_count 2460 4 image_first_op 2464 4 "
-                     "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 wpg.valid 3592 4 step_first_op 2440 4 step_op_count 2444 4 ffi_tok_count 3644 4 ffi_emb_dim 3648 4 "
-                     "metal_stats.fallback_reason 3680 4"))))
+                     "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 wpg.valid 3592 4 ffi_tok_count 3644 4 ffi_emb_dim 3648 4 "
+                     "metal_active 3664 4 metal_obj_created 3668 4 metal_stats 3672 104 metal_stats.fallback_reason 3680 4"))))
 
   ;; Metal qualification, plan-demand and test-override layouts of the 64-bit hosts.
   (def- metal-structs () -> (list (pair str str))

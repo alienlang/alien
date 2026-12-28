@@ -393,7 +393,7 @@
     0
     (let* ((s (car specs))
            (name (nth 0 s)) (src (nth 1 s)) (qdef (nth 2 s))
-           (size-opt (if (equal qdef (validator-defs)) (list "--optimize-size") nil))
+           (size-opt (if (or (s/starts-with src "ext/ml_mobile/open/ampk_open") (equal qdef (validator-defs))) (list "--optimize-size") nil))
            (rc (run (cat "Build ml_mobile " name)
                  (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                "--visibility" "hidden" "--out" (nth 3 s))
@@ -521,6 +521,7 @@
       (let* ((bc (cat dir "/studio_app.ambc"))
              (bin (cat dir "/studio-ml-host"))
              (op-f (cat dir "/mlm_open_native_fits.o")) (op-p (cat dir "/mlm_open_native_proc.o"))
+             (op-r (cat dir "/ampk_open_s.o"))
              (op-m (cat dir "/mlm_metal_meta_native.o")) (op-m3 (cat dir "/mlm_metal_e3_native.o"))
              (op-h3 (cat dir "/mlm_host_e3_native.o")) (ffi-state (cat dir "/ampk_ffi_state_s.o"))
              (view (cat dir "/ampk_validate_plan_s.o"))
@@ -534,11 +535,12 @@
                            "examples/touch/emit_bytecode.aln"
                            "examples/alienpic/studio/studio_app.aln" bc)))
              (op-rc (+ (+ (build-mlm-fs-leaves
-                            (list (list "open_fits.o" "ext/ml_mobile/ampk_open_fits_s.als" "" op-f)
-                                  (list "open_proc.o" "ext/ml_mobile/ampk_open_proc_s.als" "" op-p)
+                            (list (list "open_fits.o" "ext/ml_mobile/open/ampk_open_layout_s.als" "" op-f)
+                                  (list "open_proc.o" "ext/ml_mobile/open/ampk_open_proc_s.als" "" op-p)
+                                  (list "ampk_open_s.o" "ext/ml_mobile/open/ampk_open_s.als" "" op-r)
                                   (list "metal_meta.o" "ext/ml_mobile/ampk_metal_meta_leaf_s.als" "" op-m)
                                   (list "metal_e3.o" "ext/ml_mobile/ampk_metal_e3_s.als" "" op-m3)
-                                  (list "host_e3.o" "ext/ml_mobile/ampk_host_e3_s.als" "" op-h3)
+                                  (list "host_e3.o" "ext/ml_mobile/open/ampk_host_s.als" "" op-h3)
                                   (list "ampk_validate_plan_s.o" (join-validators dir) (validator-defs) view)
                                   (list "tok_native.o" "ext/ml_mobile/leaves/ampk_tok_e9_s.als" "" tok)
                                   (list "xxh64_native.o" "ext/ml_mobile/ampk_xxh64_e11_s.als" "" xxh))
@@ -561,7 +563,7 @@
                                          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
                                          "ext/ml_mobile/ampk_tok.c"
                                          "ext/ml_mobile/ampk_pool.c"
-                                         "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3 ffi-state view tok xxh state
+                                         "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-r op-m op-m3 op-h3 ffi-state view tok xxh state
                                          packed e10-ma e10-sm e10-tx cpu pool
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_host.o")))))

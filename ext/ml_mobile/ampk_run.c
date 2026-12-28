@@ -100,13 +100,18 @@ RUN_MINSIZE int ampk_compute_layout(const ampk_prefix_info *pi, const ampk_open_
     return run_fail(e, ampk_open_layout((void *)lay, sizeof(*lay), (const void *)sizes, sizeof(sizes), pi->meta, AMPK_META_PREFIX_BYTES,
         (const void *)(o ? o : &(ampk_open_opts){0}), sizeof(*o), (void *)bi, bi ? sizeof(*bi) : 0));
 }
-#define I(f,n) (offsetof(ampk_model,f) == offsetof(ampk_model,step_first_op) + (n))
-_Static_assert(I(step_op_count,4) && I(audio_first_op,8) && I(audio_op_count,12) && I(vad_first_op,16) &&
-    I(vad_op_count,20) && I(image_first_op,24) && I(image_op_count,28) && AMPK_P_PROGRAMS==0 && AMPK_PLAN_HEADER==16 &&
+#define P(T, f, o, s) (offsetof(T, f) == (o) && sizeof(((const T *)0)->f) == (s))
+#define IDX offsetof(ampk_model, step_first_op)
+_Static_assert(P(ampk_model, step_first_op, IDX, 4u) && P(ampk_model, step_op_count, IDX + 4u, 4u) &&
+    P(ampk_model, audio_first_op, IDX + 8u, 4u) && P(ampk_model, audio_op_count, IDX + 12u, 4u) &&
+    P(ampk_model, vad_first_op, IDX + 16u, 4u) && P(ampk_model, vad_op_count, IDX + 20u, 4u) &&
+    P(ampk_model, image_first_op, IDX + 24u, 4u) && P(ampk_model, image_op_count, IDX + 28u, 4u) &&
+    AMPK_P_PROGRAMS==0 && AMPK_PLAN_HEADER==16 &&
     AMPK_PROGRAM_ENTRY==16 && AMPK_PG_KIND==0 && AMPK_PG_FIRST==4 && AMPK_PG_COUNT==8 && AMPK_PROG_STEP==1 &&
     AMPK_PROG_AUDIO_ENCODE==2 && AMPK_PROG_VAD_STEP==3 && AMPK_PROG_IMAGE_ENCODE==4 && AMPK_KIND_TEXT==1 &&
     AMPK_KIND_WHISPER==2 && AMPK_KIND_VAD==3 && AMPK_KIND_VISION==4, "ampk_open_programs ABI");
-#undef I
+#undef IDX
+#undef P
 RUN_MINSIZE int ampk_init_roles(ampk_model *m, ampk_err *e) {
     int64_t bad = ampk_run_init(MODEL_FULL(m), m->memplan_sec, (int64_t)m->pi.sec[m->pi.idx[AMPK_SEC_MEMPLAN]].size);
     uint8_t *idx = (uint8_t *)m + offsetof(ampk_model, step_first_op);

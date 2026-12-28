@@ -22,6 +22,21 @@
 
 (extern-c c-verify-hash "ampk_verify_hash" ((rd c-ptr) (err c-ptr)) -> i32)
 (extern-c c-budget "ampk_budget" ((rd c-ptr) (opts c-ptr) (bi c-ptr) (err c-ptr)) -> i32)
+(extern-c c-open-path-raw "ampk_open_path_raw" ((path c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c c-open-fd "ampk_open_fd" ((fd i32) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c c-truncate "truncate" ((path c-ptr) (n i64)) -> i32)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-fread "fread" ((buf c-ptr) (sz u64) (nmemb u64) (fp c-ptr)) -> u64)
+(extern-c c-strstr "strstr" ((hay c-ptr) (needle c-ptr)) -> c-ptr)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-strtol "strtol" ((s c-str) (end c-ptr) (base i32)) -> i64)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-fcntl "fcntl" ((fd i32) (cmd i32)) -> i32)
+(extern-c c-fgets "fgets" ((buf c-ptr) (n i32) (fp c-ptr)) -> c-ptr)
+(extern-c c-fgetc "fgetc" ((fp c-ptr)) -> i32)
+(extern-c c-feof "feof" ((fp c-ptr)) -> i32)
+(extern-c c-strchr "strchr" ((s c-ptr) (ch i32)) -> c-ptr)
+(extern-c c-strtoull "strtoull" ((s c-ptr) (end c-ptr) (base i32)) -> u64)
 (extern-c c-open-reader "ampk_open_reader" ((rd c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
 (extern-c c-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
 (extern-c c-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
@@ -45,6 +60,8 @@
 (extern-c c-ledger-totals "ampk_test_ledger_totals" ((out-res c-ptr) (out-cg c-ptr)) -> void)
 (extern-c c-find-cg2-mount-fd "ampk_test_find_cgroup2_mount_fd"
   ((fd i32) (mnt c-ptr) (mnt-cap u64) (root c-ptr) (root-cap u64)) -> i32)
+(extern-c c-open-probe "ampk_open_probe"
+  ((p c-ptr) (plen i64) (text c-ptr) (tn i64) (path c-ptr) (pn i64) (r i64)) -> i64)
 (extern-c c-open-admit "ampk_open_admit"
   ((tab c-ptr) (tlen i64) (bi c-ptr) (blen i64) (opts c-ptr) (olen i64) (avail u64) (cgh u64) (flags i64)) -> i64)
 (extern-c c-open-ledger-set "ampk_open_ledger_set"
@@ -168,7 +185,7 @@
   0)
 
 ;; Verify force_tier overrides for scalar/neon/dotprod/i8mm/bogus_tier and disable_thread_pinning=1 prefill.
-(def- check-force-tiers ((good-path str) (names (list str)) (feat int) (opts int) (out-m int) (err int)) -> bool (!io !ffi)
+(def- check-force-tiers ((good-path str) (names (list str)) (feat int) (opts int) (out-m int) (err int)) -> bool (!io !fs-ro !ffi)
   (if (null names)
     (let ((ptoks (fc/xalloc 16)))
       (if (= ptoks 0)
@@ -203,7 +220,9 @@
           (fc/write-open-opts opts 0 2 268435456 1)
           (ffi-write-ptr opts 48 tn-p)
           (ffi-write-ptr out-m 0 (ffi-null-ptr))
-          (let* ((rc (c-open-path good-path opts out-m err))
+          (let* ((rc (if supp (c-open-path good-path opts out-m err)
+                       (checked-failed-open (cat "unsupported force_tier " tname)
+                         (lambda () -> i64 (c-open-path good-path opts out-m err)))))
                  (m (ffi-read-ptr out-m 0)))
             (fc/xfree tn-p)
             (cond
@@ -221,7 +240,7 @@
                         nil))))))))))
 
 ;; Verify ampk_verify_hash 1-bit tamper rejection and truncated/oversized forward & seekable reader framing.
-(def- check-stream-framing ((raw int) (fsz i64) (sc int) (rd int) (opts int) (out-m int) (err int)) -> bool (!io !ffi)
+(def- check-stream-framing ((raw int) (fsz i64) (sc int) (rd int) (opts int) (out-m int) (err int)) -> bool (!io !fs-ro !ffi)
   (fc/init-seq-reader sc rd raw fsz)
   (xor-byte0 raw (fx- fsz 1))
   (let ((trc (c-verify-hash rd err)))
@@ -233,19 +252,23 @@
         (ffi-write-i32 opts 12 1)
         (set-seq-lens sc (fx- fsz 1) fsz)
         (ffi-write-ptr out-m 0 (ffi-null-ptr))
-        (let* ((r1 (c-open-reader rd opts out-m err))
+        (let* ((r1 (checked-failed-open "truncated forward reader"
+                  (lambda () -> i64 (c-open-reader rd opts out-m err))))
                (m1 (ffi-read-ptr out-m 0)))
           (fc/close-if-open out-m)
           (set-seq-lens sc fsz (fx- fsz 1))
-          (let* ((r2 (c-open-reader rd opts out-m err))
+          (let* ((r2 (checked-failed-open "oversized forward reader"
+                    (lambda () -> i64 (c-open-reader rd opts out-m err))))
                  (m2 (ffi-read-ptr out-m 0)))
             (fc/close-if-open out-m)
             (init-seek-reader sc rd raw (fx- fsz 1) fsz)
-            (let* ((r3 (c-open-reader rd opts out-m err))
+            (let* ((r3 (checked-failed-open "truncated seekable reader"
+                      (lambda () -> i64 (c-open-reader rd opts out-m err))))
                    (m3 (ffi-read-ptr out-m 0)))
               (fc/close-if-open out-m)
               (init-seek-reader sc rd raw fsz (fx- fsz 1))
-              (let* ((r4 (c-open-reader rd opts out-m err))
+              (let* ((r4 (checked-failed-open "oversized seekable reader"
+                        (lambda () -> i64 (c-open-reader rd opts out-m err))))
                      (m4 (ffi-read-ptr out-m 0)))
                 (fc/close-if-open out-m)
                 (cond
@@ -261,7 +284,7 @@
 
 ;; Verify non-regular FIFO rejection, post-prefix corrupt file rejection, and dotprod features=0 check.
 ;; Uses per-PID temp paths and always unlinks them on both pass and error paths.
-(def- check-path-open-errors ((good-path str) (raw int) (fsz i64) (opts int) (out-m int) (err int)) -> bool (!io !ffi)
+(def- check-path-open-errors ((good-path str) (raw int) (fsz i64) (opts int) (out-m int) (err int)) -> bool (!io !fs-ro !ffi)
   (let* ((fifo (pid-scratch-path good-path ".fifo"))
          (badp (pid-scratch-path good-path ".badfmt"))
          (off (ampk-prefix-bytes)))
@@ -272,7 +295,8 @@
       (progn (print-err "[FAIL] mkfifo setup failed") nil)
       (progn
         (ffi-write-ptr out-m 0 (ffi-null-ptr))
-        (let* ((r-fifo (c-open-path fifo opts out-m err))
+        (let* ((r-fifo (checked-failed-open "FIFO"
+                  (lambda () -> i64 (c-open-path fifo opts out-m err))))
                (m-fifo (ffi-read-ptr out-m 0)))
           (fc/close-if-open out-m)
           (c-unlink fifo)
@@ -284,7 +308,8 @@
                 (xor-byte0 raw off)
                 (if (not wrote)
                   (progn (c-unlink badp) (print-err "[FAIL] badfmt write setup failed") nil)
-                  (let* ((r-bad (c-open-path badp opts out-m err))
+                  (let* ((r-bad (checked-failed-open "post-prefix corrupt file"
+                            (lambda () -> i64 (c-open-path badp opts out-m err))))
                          (m-bad (ffi-read-ptr out-m 0))
                          (dp-t (c-find-tier "dotprod"))
                          (dp-ok (or (= dp-t 0) (fx= (c-tier-supported dp-t 0) 0))))
@@ -351,7 +376,7 @@
 
 ;; Verify invalid-option opens, EMPTY/NO_LOGITS state errors, exact-size tokenize, and unsupported modality stubs.
 (def- check-open-and-stubs ((good-path str) (raw int) (fsz i64) (sc int) (rd int) (opts int) (out-m int)
-                            (err int) (sp int)) -> bool (!io !ffi)
+                            (err int) (sp int)) -> bool (!io !fs-ro !ffi)
   (let* ((out-tok (fc/xalloc 4))
          (v-p (fc/xalloc 4))
          (bad-tok (fc/xalloc 4))
@@ -372,20 +397,24 @@
                (fc/write-open-opts opts 0 1 268435456 1)
                (ffi-write-i32 opts 12 99)
                (ffi-write-ptr out-m 0 (ffi-null-ptr))
-               (let ((r-be (c-open-path good-path opts out-m (ffi-null-ptr))))
+               (let ((r-be (checked-failed-open "unknown backend"
+                         (lambda () -> i64 (c-open-path good-path opts out-m (ffi-null-ptr))))))
                  (fc/close-if-open out-m)
                  (fc/write-open-opts opts 0 1 0 1)
                  (ffi-write-i32 opts 12 1)
-                 (let ((r-c0 (c-open-path good-path opts out-m (ffi-null-ptr))))
+                 (let ((r-c0 (checked-failed-open "missing ceiling"
+                           (lambda () -> i64 (c-open-path good-path opts out-m (ffi-null-ptr))))))
                    (fc/close-if-open out-m)
                    (fc/write-open-opts opts 1 1 268435456 1)
                    (ffi-write-i32 opts 12 1)
                    (set-seq-lens sc fsz fsz)
-                   (let ((r-mr (c-open-reader rd opts out-m err)))
+                   (let ((r-mr (checked-failed-open "MAP on reader"
+                             (lambda () -> i64 (c-open-reader rd opts out-m err)))))
                      (fc/close-if-open out-m)
                      (fc/write-open-opts opts 0 1 268435456 1)
                      (ffi-write-i32 opts 12 3)
-                     (let ((r-mt (c-open-path good-path opts out-m err)))
+                     (let ((r-mt (checked-failed-open "METAL_REQUIRED"
+                               (lambda () -> i64 (c-open-path good-path opts out-m err)))))
                        (fc/close-if-open out-m)
                        (cond
                          ((not (fx= r-be (err-arg))) (progn (print-err "[FAIL] unknown backend allowed") nil))
@@ -571,12 +600,6 @@
          (fc/xfree raw)
          rc)))))
 
-;; Build a synthetic mountinfo string whose cgroup2 line crosses the 4096-byte read() boundary.
-(def- build-mountinfo-text ((dummy str) (n i64) (acc (list str))) -> str
-  (if (fx<= n 0)
-    (bytes-concat (reverse (cons "35 28 0:30 /sub /sys/fs/cgroup/ rw,nosuid - cgroup2 cgroup2 rw" acc)))
-    (build-mountinfo-text dummy (fx- n 1) (cons dummy acc))))
-
 ;; Verify mountinfo cgroup2 parsing when the entry crosses a 4096-byte read() chunk boundary (portable POSIX file FD).
 (def- check-mountinfo-cg2 ((pkg str)) -> bool (!io !fs !ffi)
   (let* ((dummy "22 1 0:21 / /proc rw,nosuid - proc proc rw\n")
@@ -612,9 +635,174 @@
     (fc/xfree tbuf)
     ok))
 
+;; Build a synthetic mountinfo string whose cgroup2 line crosses the 4096-byte read() boundary.
+(def- build-mountinfo-text ((dummy str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat (reverse (cons "35 28 0:30 /sub /sys/fs/cgroup/ rw,nosuid - cgroup2 cgroup2 rw" acc)))
+    (build-mountinfo-text dummy (fx- n 1) (cons dummy acc))))
+
+;; Content of path in a scripted file system, or nil when it cannot be opened.
+(def- fake-file ((files (list (pair str str))) (path str)) -> (? str)
+  (cond ((null files) nil) ((equal (car (car files)) path) (cdr (car files))) (t (fake-file (cdr files) path))))
+
+;; A path component of n bytes.
+(def- long-name ((n i64)) -> str
+  (if (fx= n 0) "" (cat "a" (long-name (fx- n 1)))))
+
+;; The file names of ampk_open.c, by index.
+(def- probe-names () -> (list str)
+  (list "/proc/meminfo" "/proc/self/cgroup" "/proc/self/mountinfo" "/memory.max" "/memory.current"))
+
+;; Drive the headroom probe in rec (128 B, then five 4 KiB buffers and 16 B) as ampk_open.c does, serving its opens and
+;; reads from files, at most chunk bytes per read. cur is what is left of the open file, or nil when none is open, and
+;; "EIO" at the end of a file fails the read that reaches it. Returns the final operation, -1 when the probe does not
+;; finish, or -2 when it opens a second file, uses a closed one, or finishes with one open.
+(def- probe-steps ((rec int) (files (list (pair str str))) (chunk i64) (cur (? str)) (r i64) (left i64)) -> i64 !ffi
+  (let* ((path (+ rec 16512)) (op (c-open-probe rec 8320 (+ rec 8320) 8192 path 4112 r)))
+    (cond
+      ((fx= left 0) -1)
+      ((not (eq (null cur) (or (fx= op 0) (fx= op 1)))) -2)
+      ((fx= op 1)
+       (let ((name (cat (nth (ffi-read-u32 rec 48) (probe-names)) (bytes-byte 0))))
+         (ffi-write-bytes (+ path (ffi-read-u64 rec 56)) (len name) name)
+         (let ((f (fake-file files (str (ffi-read-cstr path 4096)))))
+           (if (null f) (probe-steps rec files chunk nil -2 (fx- left 1)) (probe-steps rec files chunk (str f) 3 (fx- left 1))))))
+      ((fx= op 2)
+       (let* ((text (str cur)) (fault (and (fx>= (len text) 3) (equal (sub text (fx- (len text) 3) (len text)) "EIO"))) (size (if fault (fx- (len text) 3) (len text)))
+              (want (ffi-read-u32 rec 24)) (cap (if (fx< want chunk) want chunk)) (n (if (fx< size cap) size cap)))
+         (if (fx> n 0) (ffi-write-bytes (+ rec (ffi-read-u64 rec 16)) n (sub text 0 n)) nil)
+         (probe-steps rec files chunk (sub text n (len text)) (if (and fault (fx= n 0)) -1 n) (fx- left 1))))
+      ((fx= op 3) (probe-steps rec files chunk nil 0 (fx- left 1)))
+      (t op))))
+
+;; Whether probe pc (0 = host memory, 1 = cgroup v2) over files ends with ok and, when found, the wanted bytes, for
+;; whole-buffer reads and for short reads that split every token.
+(def- probe-is ((rec int) (pc i64) (files (list (pair str str))) (ok i64) (want i64)) -> bool !ffi
+  (let ((one (lambda ((chunk i64)) -> bool
+               (progn
+                 (ffi-memset rec 165 20624)
+                 (ffi-write-u64 rec 0 pc)
+                 (and (fx= (probe-steps rec files chunk nil 0 20000) 0) (= (ffi-read-u64 rec 32) ok)
+                      (or (fx= ok 0) (= (ffi-read-u64 rec 40) want)))))))
+    (and (one 4096) (one 7))))
+
+;; Verify the headroom probe end to end: a mountinfo entry across the 4096-byte read boundary, the tightest limit of
+;; every level up to the mount root, unlimited and unreadable levels, exhausted groups, fail-closed truncation, and read
+;; errors at the start and in the middle of each file.
+(def- check-headroom-probe () -> bool (!io !ffi)
+  (let* ((rec (fc/xalloc 20624)) (dummy "22 1 0:21 / /proc rw,nosuid - proc proc rw\n")
+         (mounts (cons "/proc/self/mountinfo" (build-mountinfo-text dummy (fx/ 4070 (len dummy)) nil)))
+         (self (lambda ((path str)) -> (pair str str) (cons "/proc/self/cgroup" (cat "4:cpu:/x\n0::" path "\n"))))
+         (file (lambda ((dir str) (name str) (v str)) -> (pair str str) (cons (cat "/sys/fs/cgroup" dir "/memory." name) v)))
+         (level (lambda ((dir str) (max str) (used str)) -> (list (pair str str))
+                  (list (file dir "max" max) (file dir "current" used))))
+         (leaf (level "/a/b" "1000\n" "400\n")) (mid (level "/a" "max\n" "900\n")) (top (level "" "5000\n" "4500\n"))
+         (cg (lambda ((path str) (files (list (pair str str))) (ok i64) (want i64)) -> bool
+               (probe-is rec 1 (cons mounts (cons (self path) files)) ok want)))
+         (ok (and (not (= rec 0))
+                  (probe-is rec 0 (list (cons "/proc/meminfo" "MemTotal: 9 kB\nMemAvailable:  2048 kB\n")) 1 2097152)
+                  (probe-is rec 0 (list (cons "/proc/meminfo" "MemTotal: 9 kB\n")) 0 0)
+                  (probe-is rec 0 nil 0 0)
+                  (probe-is rec 0 (list (cons "/proc/meminfo" "EIO")) 0 0)
+                  (probe-is rec 0 (list (cons "/proc/meminfo" "MemAvailable:  2048 kB\nEIO")) 0 0)
+                  (probe-is rec 1 (cons mounts (cons (cons "/proc/self/cgroup" "0::/sub\nEIO") top)) 0 0)
+                  (probe-is rec 1 (append (list (self "/sub") (cons "/proc/self/mountinfo" "EIO")) top) 0 0)
+                  (probe-is rec 1 (append (list (self "/sub") (cons "/proc/self/mountinfo" (cat dummy "EIO"))) top) 0 0)
+                  (cg "/sub/a/b" (append (level "/a/b" "10\nEIO" "4\n") top) 1 500)
+                  (cg "/sub/a/b" (append (level "/a/b" "10\n" "4\nEIO") top) 1 500)
+                  (cg "/sub/a/b" (append leaf mid top) 1 500)
+                  (cg "/sub/a/b" (append leaf mid) 1 600)
+                  (cg "/sub/a/b" (append leaf (list (file "" "max" "5000\n"))) 1 600)
+                  (cg "/sub/a/b" (append mid (level "" "10\n" "11\n")) 1 0)
+                  (cg "/sub/a/b" mid 0 0)
+                  (cg "/sub" top 1 500)
+                  (cg "/subway" top 0 0)
+                  (cg (cat "/sub/" (long-name 4100)) top 1 0)
+                  (cg (cat "/sub/" (long-name 4060)) top 1 0)
+                  (probe-is rec 1 (append (list (self "/sub")) top) 0 0)
+                  (probe-is rec 1 (append (list (self "/sub") (cons "/proc/self/mountinfo" dummy)) top) 0 0)
+                  (probe-is rec 1 (cons mounts (cons (cons "/proc/self/cgroup" "4:cpu:/x\n") top)) 0 0)
+                  (probe-is rec 1 (cons mounts top) 0 0))))
+    (fc/xfree rec)
+    (if ok t (progn (print-err "[FAIL] headroom probe over scripted /proc and cgroup v2 files failed") nil))))
+
+;; F_GETFD drops EBADF for the closed enumeration descriptor. Other errors invalidate the set.
+(def- open-fds ((names (list str)) (errno-p int) (acc (map str bool))) -> (map str bool) !ffi
+  (if (null names) acc
+    (let* ((fd (c-strtol (car names) (ffi-null-ptr) 10))
+           (flags (c-fcntl fd 1)))
+      (cond
+        ((fx>= flags 0) (open-fds (cdr names) errno-p (put acc (car names) t)))
+        ((fx= (ffi-read-i32 errno-p 0) 9) (open-fds (cdr names) errno-p acc))
+        (t (map))))))
+
+;; A maps line may exceed the buffer because of its pathname.
+(def- finish-maps-line ((fp int)) -> bool !ffi
+  (let ((ch (c-fgetc fp)))
+    (cond ((fx= ch 10) t) ((fx< ch 0) nil) (t (finish-maps-line fp)))))
+
+;; Valgrind's translation cache and demand-grown guest stack can change during the comparison.
+;; LD_PRELOAD is on that stack and identifies an instrumented run via the Valgrind preload library.
+(def- valgrind-stack-pointer () -> int !ffi
+  (let ((env (c-getenv "LD_PRELOAD")))
+    (if (and (not (= env 0)) (fx>= (string-find (ffi-read-cstr env 4096) "vgpreload_core-" 0) 0)) env 0)))
+
+;; Count every VMA and sum its end minus start. Skip the rest of an unusually long line.
+(def- map-totals ((fp int) (line int) (end-p int) (vg-stack int) (count i64) (bytes int)) -> (list int) !ffi
+  (if (= (c-fgets line 4096 fp) 0)
+    (if (and (fx> (c-feof fp) 0) (fx> count 0)) (list count bytes) nil)
+    (let* ((start (c-strtoull line end-p 16))
+           (dash (ffi-read-ptr end-p 0)))
+      (if (or (= dash line) (not (fx= (ffi-read-u8 dash 0) 45)))
+        nil
+        (let* ((next (ffi-ptr-add dash 1))
+               (end (c-strtoull next end-p 16))
+               (space (ffi-read-ptr end-p 0)))
+          (cond
+            ((or (= space next) (not (fx= (ffi-read-u8 space 0) 32)) (<= end start))
+             nil)
+            ((or (not (= (c-strchr line 10) 0)) (finish-maps-line fp))
+             (if (and (not (= vg-stack 0))
+                      (or (and (<= start vg-stack) (< vg-stack end))
+                          (and (fx= (ffi-read-u8 space 1) 114)
+                               (fx= (ffi-read-u8 space 2) 119)
+                               (fx= (ffi-read-u8 space 3) 120))))
+               (map-totals fp line end-p vg-stack count bytes)
+               (map-totals fp line end-p vg-stack (fx+ count 1) (+ bytes (- end start)))))
+            (t nil)))))))
+
+;; Capture the descriptor set and both map totals. A missing snapshot is a test failure.
+(def- open-resources () -> (pair (map str bool) (list int)) (!fs-ro !ffi)
+  ;; This runs only on Linux. Resolve the errno accessor at runtime so the harness also links on macOS.
+  (let* ((names (sys-readdir-result "/proc/self/fd"))
+         (errno-fn (c-dlsym 0 "__errno_location"))
+         (errno-p (if (= errno-fn 0) 0 (call-c-fn (c-fn () -> c-ptr) errno-fn)))
+         (fds (if (and (pairp names) (not (= errno-p 0))) (open-fds names errno-p (map)) (map))))
+    (if (fx= (map-len fds) 0) (cons fds nil)
+      (let* ((buf (fc/xalloc 4104))
+             (fp (c-fopen "/proc/self/maps" "rb"))
+             (maps (if (or (= fp 0) (= buf 0)) nil (map-totals fp (ffi-ptr-add buf 8) buf (valgrind-stack-pointer) 0 0))))
+        (fc/fclose-fp fp)
+        (fc/xfree buf)
+        (cons fds maps)))))
+
+;; Compare process resources around an expected failure, before any model or caller-fd cleanup.
+(def- checked-failed-open ((label str) (open-model (fn () i64 !ffi))) -> i64 (!io !fs-ro !ffi)
+  (if (not (fc/is-linux-p)) (open-model)
+    (let* ((before (open-resources)) (rc (open-model)) (after (open-resources)))
+      (cond
+        ((not (and (pairp (cdr before)) (pairp (cdr after))))
+         (print-err (cat "[FAIL] " label " could not snapshot open descriptors and mappings"))
+         -1)
+        ((equal before after) rc)
+        (t
+         (print-err (cat "[FAIL] " label " changed open descriptors or mappings (count, bytes): " (str (cons (map-keys (car before)) (cdr before)))
+                         " -> " (str (cons (map-keys (car after)) (cdr after)))))
+         -1)))))
+
 ;; Verify injected avail/cgroup hooks, double-subtraction, mid-flight cgroup, MAP B_cg oracle, and clean ledger.
 (def- check-admission-hooks ((pkg str) (tot-b int) (mar-b int) (b-cg int) (map-tot int) (map-mwb int) (map-cg int)
-                             (opts int) (out-m1 int) (out-m2 int) (err int)) -> bool (!io !ffi)
+                             (opts int) (out-m1 int) (out-m2 int) (err int)) -> bool (!io !fs-ro !ffi)
   (let* ((av (fc/xalloc 16))
          (cg (fc/xalloc 16))
          (res-p (fc/xalloc 8))
@@ -633,7 +821,7 @@
                (fc/write-open-opts opts 0 2 0 0)
                (ffi-write-ptr out-m1 0 (ffi-null-ptr))
                (ffi-write-ptr out-m2 0 (ffi-null-ptr))
-               (let ((r0 (c-open-path pkg opts out-m1 err)))
+               (let ((r0 (checked-failed-open "below B+M" (lambda () -> i64 (c-open-path pkg opts out-m1 err)))))
                  (fc/close-if-open out-m1)
                  (set-hook-val av (+ tot-b mar-b) 1)
                  (let* ((r1 (c-open-path pkg opts out-m1 err))
@@ -649,12 +837,12 @@
                              (let ((lr1 (ffi-read-u64 res-p 0))
                                    (lc1 (ffi-read-u64 cg-p 0)))
                                (set-hook-val av (- (+ (* 2 tot-b) mar-b) 1) 1)
-                               (let ((r2 (c-open-path pkg opts out-m2 err)))
+                               (let ((r2 (checked-failed-open "double subtraction" (lambda () -> i64 (c-open-path pkg opts out-m2 err)))))
                                  (fc/close-if-open out-m2)
                                  (set-hook-val av 1073741824 1)
                                  (fc/write-open-opts opts 1 2 0 0)
                                  (set-hook-val cg (- (+ (+ b-cg map-cg) m-cg) 1) 1)
-                                 (let ((r3 (c-open-path pkg opts out-m2 err)))
+                                 (let ((r3 (checked-failed-open "cgroup limit" (lambda () -> i64 (c-open-path pkg opts out-m2 err)))))
                                    (fc/close-if-open out-m2)
                                    (set-hook-val cg (+ (+ b-cg map-cg) m-cg) 1)
                                    (let* ((r4 (c-open-path pkg opts out-m2 err))
@@ -831,7 +1019,7 @@
 
 ;; Verify Step 4 rechecks only avail-memory policy after custom reader callbacks (not backend/metal_profile_policy),
 ;; and verify ampk_budget preserves late backend selection after reader callbacks (CPU <-> METAL_REQUIRED).
-(def- check-step4-callback-opts ((raw int) (fsz i64) (opts int) (out-m int) (bi int) (err int)) -> bool (!io !ffi)
+(def- check-step4-callback-opts ((raw int) (fsz i64) (opts int) (out-m int) (bi int) (err int)) -> bool (!io !fs-ro !ffi)
   (let* ((mc (fc/xalloc 48)) (rd (fc/xalloc 32))
          (ok
            (if (or (= mc 0) (= rd 0))
@@ -850,7 +1038,7 @@
                  (ffi-write-i32 opts 12 1)
                  (ffi-write-i32 mc 40 1)
                  (set-seq-lens mc fsz fsz)
-                 (let ((r1 (c-open-reader rd opts out-m err)))
+                 (let ((r1 (checked-failed-open "callback option mutation" (lambda () -> i64 (c-open-reader rd opts out-m err)))))
                    (fc/close-if-open out-m)
                    ;; ampk_budget late selection: CPU (1) -> METAL_REQUIRED (3) must match unmutated METAL_REQUIRED; reverse must return OK
                    (fc/write-open-opts opts 0 1 0 0)
@@ -873,7 +1061,117 @@
     (fc/xfree rd) (fc/xfree mc)
     (if ok t (progn (print-err "[FAIL] Step 4 / ampk_budget callback option mutation parity failed") nil))))
 
-;; Run all direct freestanding Typed Alien-S ampk_open_fits_s.als boundary tests.
+;; Admission hook of a file that changes while it is opened: resize the path at ctx+24 to ctx+16 bytes unless that is 0.
+(def- cb-resize-hook ((ctx int) (out-valid int)) -> int (!ffi)
+  (if (= (ffi-read-u64 ctx 16) 0) nil (c-truncate (ffi-read-ptr ctx 24) (ffi-read-u64 ctx 16)))
+  (cb-read-hook ctx out-valid))
+
+;; What an open may not leave behind: the lowest free descriptor, both ledger totals, and on Linux whether path-p is
+;; still mapped. buf holds 1 MiB.
+(def- open-residue ((path str) (path-p int) (buf int)) -> (list int) (!fs !ffi)
+  (let* ((fd (fc/open-ro path)) (_ (fc/fd-close fd)) (_ (c-ledger-totals buf (+ buf 8)))
+         (res (ffi-read-u64 buf 0)) (cg (ffi-read-u64 buf 8)) (_ (ffi-memset buf 0 1048576))
+         (fp (if (fc/is-linux-p) (c-fopen "/proc/self/maps" "rb") 0))
+         (_ (if (= fp 0) nil (c-fread buf 1 1048575 fp))) (_ (fc/fclose-fp fp)))
+    (list fd res cg (if (= (c-strstr buf path-p) 0) 0 1))))
+
+;; The good package plus an optional section after a 41-byte gap, so that a gap follows WEIGHTS.
+(def- hostile-base ((raw int) (fsz i64)) -> int (!ffi)
+  (let* ((off (fx* 64 (fx/ (fx+ fsz 63) 64))) (p (fc/xalloc (fx+ off 40))) (slot (fx+ 128 (fx* 32 (ffi-read-u32 raw 12)))))
+    (fc/mem-copy p raw fsz)
+    (ffi-write-i32 p 12 (fx+ (ffi-read-u32 raw 12) 1)) (ffi-write-u64 p 16 (fx+ off 40))
+    (ffi-write-i32 p slot 101) (ffi-write-i32 p (fx+ slot 4) 1) (ffi-write-u64 p (fx+ slot 8) off)
+    (ffi-write-u64 p (fx+ slot 16) 40) (ffi-write-i32 p (fx+ slot 24) 6)
+    p))
+
+;; A file of size bytes with one bit of byte flip changed, resized to resize bytes during the open (0 keeps it), and the
+;; message of a COPY and of a MAP open.
+(struct Hostile (label str) (flip i64) (size i64) (resize i64) (copy str) (map str))
+
+;; Every hostile file is AMPK_ERR_FORMAT. The first two gaps precede WEIGHTS and the third follows it.
+(def- hostile-files ((n i64) (weights i64) (gap i64)) -> (list Hostile)
+  (let ((size "invalid package file size") (prefix "prefix validation failed") (changed "file size changed before WEIGHTS mmap"))
+    (list (make-hostile "empty" 0 0 0 size size) (make-hostile "below one prefix" 0 1151 0 size size)
+          (make-hostile "prefix only" 0 1152 0 prefix prefix)
+          (make-hostile "one byte short" 0 (fx- n 1) 0 prefix prefix) (make-hostile "one byte long" 0 (fx+ n 1) 0 prefix prefix)
+          (make-hostile "missing WEIGHTS" 320 n 0 prefix prefix)
+          (make-hostile "structural gap" 14490 n 0 "non-zero structural gap" "non-zero structural gap")
+          (make-hostile "gap before WEIGHTS" (fx- weights 1) n 0 "non-zero gap before WEIGHTS" "non-zero gap before WEIGHTS")
+          (make-hostile "gap after WEIGHTS" gap n 0 "non-zero trailing gap" "non-zero trailing gap")
+          (make-hostile "cut to the prefix" 0 n 1152 "short TOKENIZER read" "short TOKENIZER read")
+          (make-hostile "cut in WEIGHTS" 0 n (fx+ weights 9) "short WEIGHTS read" changed)
+          (make-hostile "cut by one byte" 0 n (fx- n 1) "file size changed during open" changed)
+          (make-hostile "grown by one byte" 0 n (fx+ n 1) "trailing bytes past file size" changed))))
+
+;; Open each hostile file by path, by descriptor and by raw path (mode mod 3), with COPY weights in modes 0 to 2 and MAP
+;; weights in modes 3 to 5: the exact error, no model and no residue.
+(def- hostile-each-p ((cases (list Hostile)) (mode i64) (p int) (path str) (h int) (opts int) (out-m int) (err int)
+                      (buf int)) -> bool (!io !fs !ffi)
+  (if (null cases) t
+    (let* ((c (car cases)) (flip (hostile-flip c)) (by (fxmod mode 3)) (want (if (fx< mode 3) (hostile-copy c) (hostile-map c))) (path-p (ffi-read-ptr h 24))
+           (_ (if (fx= flip 0) nil (xor-byte0 p flip))) (wrote (write-raw-file path p (hostile-size c)))
+           (_ (if (fx= flip 0) nil (xor-byte0 p flip))) (before (open-residue path path-p buf))
+           (fd (if (fx= by 1) (fc/open-ro path) -1))
+           (_ (ffi-write-u64 h 16 (hostile-resize c))) (_ (fc/write-open-opts opts (if (fx< mode 3) 0 1) 1 0 0))
+           (_ (ffi-write-ptr out-m 0 (ffi-null-ptr)))
+           (rc (checked-failed-open (cat "hostile " (hostile-label c) ", mode " (str mode))
+                 (lambda () -> i64
+                   (cond ((fx= by 0) (c-open-path path opts out-m err)) ((fx= by 1) (c-open-fd fd opts out-m err))
+                         (t (c-open-path-raw path-p opts out-m err))))))
+           (none (= (ffi-read-ptr out-m 0) 0)) (msg (fc/err-msg err)) (_ (fc/close-if-open out-m)) (_ (fc/fd-close fd))
+           (after (open-residue path path-p buf)))
+      (if (and wrote none (fx= rc (err-format)) (equal msg want) (equal before after) (equal (cdr after) (list 0 0 0)))
+        (hostile-each-p (cdr cases) mode p path h opts out-m err buf)
+        (progn (print-err (cat "[FAIL] hostile file, " (hostile-label c) ", mode " (str mode) ": rc " (str rc) " \"" msg
+                               "\", want 2 \"" want "\", residue " (str before) " -> " (str after)))
+               nil)))))
+
+;; A good open in each weight mode owns a slab, and with MAP the WEIGHTS mapping, until ampk_close unmaps both. Setting
+;; the protection a page already has changes nothing, and fails once the page is unmapped.
+(def- close-unmaps-p ((mode i64) (path str) (path-p int) (opts int) (out-m int) (err int) (buf int)) -> bool (!io !fs !ffi)
+  (let* ((before (open-residue path path-p buf)) (_ (fc/write-open-opts opts mode 1 0 0)) (_ (ffi-write-ptr out-m 0 (ffi-null-ptr)))
+         (rc (c-open-path path opts out-m err)) (m (ffi-read-ptr out-m 0)))
+    (if (or (not (fx= rc (err-ok))) (= m 0))
+      (progn (print-err (cat "[FAIL] hostile base package does not open: " (fc/err-msg err))) nil)
+      (let* ((w (ffi-read-ptr m 64)) (slab-live (c-mprotect m 4096 3)) (w-live (if (= w 0) -1 (c-mprotect w 4096 1)))
+             (_ (fc/close-model m)) (slab-dead (c-mprotect m 4096 3)) (w-dead (if (= w 0) -1 (c-mprotect w 4096 1)))
+             (after (open-residue path path-p buf)))
+        (if (and (fx= slab-live 0) (fx= w-live (if (fx= mode 1) 0 -1)) (fx= slab-dead -1) (fx= w-dead -1) (equal before after)) t
+          (progn (print-err (cat "[FAIL] ampk_close, mode " (str mode) " left a mapping or a descriptor: " (str before) " -> "
+                                 (str after)))
+                 nil))))))
+
+;; Readers have their own size message, and only a reader can hide bytes past the size it reports.
+(def- hostile-readers-p ((p int) (n i64) (sc int) (rd int) (opts int) (out-m int) (bi int) (err int)) -> bool (!io !fs-ro !ffi)
+  (let* ((_ (fc/write-open-opts opts 0 1 0 0)) (_ (ffi-write-ptr out-m 0 (ffi-null-ptr)))
+         (_ (init-seek-reader sc rd p 1151 1151)) (r1 (c-budget rd opts bi err)) (m1 (fc/err-msg err))
+         (r2 (checked-failed-open "short reader" (lambda () -> i64 (c-open-reader rd opts out-m err)))) (m2 (fc/err-msg err))
+         (_ (init-seek-reader sc rd p (fx+ n 1) n)) (r3 (checked-failed-open "trailing reader bytes" (lambda () -> i64 (c-open-reader rd opts out-m err)))) (m3 (fc/err-msg err))
+         (ok (and (fx= r1 (err-format)) (equal m1 "invalid package size") (fx= r2 (err-format))
+                  (equal m2 "invalid package file size") (fx= r3 (err-format)) (equal m3 "trailing bytes past file size")
+                  (= (ffi-read-ptr out-m 0) 0))))
+    (fc/close-if-open out-m)
+    (if ok t (progn (print-err (cat "[FAIL] hostile reader: \"" m1 "\", \"" m2 "\", \"" m3 "\"")) nil))))
+
+;; Every way a file can disagree with its prefix, before or during the open, and what each failure must release.
+(def- check-hostile-files ((pkg str) (raw int) (fsz i64) (opts int) (out-m int) (bi int) (err int)) -> bool (!io !fs !ffi)
+  (let* ((path (pid-scratch-path pkg ".hostile")) (path-p (fc/xalloc-cstr path)) (h (fc/xalloc 32)) (cg (fc/xalloc 16))
+         (sc (fc/xalloc 32)) (rd (fc/xalloc 32)) (buf (fc/xalloc 1048576)) (p0 (hostile-base raw fsz))
+         (n (ffi-read-u32 p0 16)) (p (fc/xalloc (fx+ n 1))) (_ (fc/mem-copy p p0 n)) (_ (fc/xfree p0))
+         (_ (set-hook-val h 1099511627776 1)) (_ (ffi-write-ptr h 24 path-p))
+         (_ (c-set-avail-hook (ffi-callback cb-resize-hook ((ctx c-ptr) (out-v c-ptr)) -> u64) h))
+         (_ (c-set-cgroup-hook (ffi-callback cb-read-hook ((ctx c-ptr) (out-v c-ptr)) -> u64) cg))
+         (cases (hostile-files n (ffi-read-u32 p 328) fsz))
+         (each (lambda ((mode i64)) -> bool (hostile-each-p cases mode p path h opts out-m err buf)))
+         (ok (and (each 0) (each 1) (each 2) (each 3) (each 4) (each 5)
+                  (hostile-readers-p p n sc rd opts out-m bi err)
+                  (write-raw-file path p n) (progn (ffi-write-u64 h 16 0) t)
+                  (close-unmaps-p 0 path path-p opts out-m err buf) (close-unmaps-p 1 path path-p opts out-m err buf))))
+    (c-set-avail-hook (ffi-null-ptr) (ffi-null-ptr)) (c-set-cgroup-hook (ffi-null-ptr) (ffi-null-ptr)) (c-unlink path)
+    (fc/xfree p) (fc/xfree buf) (fc/xfree rd) (fc/xfree sc) (fc/xfree cg) (fc/xfree h) (fc/xfree path-p)
+    ok))
+
+;; Run all direct freestanding Typed Alien-S open leaf boundary tests.
 (def- check-open-native-bounds () -> bool (!io !ffi)
   (let* ((sb (fc/xalloc 256)) (db (fc/xalloc 128)) (rb (fc/xalloc 128))
          (ob (fc/xalloc 16)) (bi (fc/xalloc 88)) (st (fc/xalloc 1552))
@@ -883,9 +1181,10 @@
                     (check-open-cg-bounds sb db rb)
                     (check-open-admit-bounds bi st)))))
     (fc/xfree st) (fc/xfree bi) (fc/xfree ob) (fc/xfree rb) (fc/xfree db) (fc/xfree sb)
-    (if ok t (progn (print-err "[FAIL] ampk_open_fits_s.als boundary checks failed") nil))))
+    (if ok t (progn (print-err "[FAIL] open leaf boundary checks failed") nil))))
 
-;; --admission mode: verify COPY/MAP budget invariants, ceiling enforcement, hook ledger accounting, and mountinfo regression.
+;; --admission mode: verify COPY/MAP budget invariants, ceiling enforcement, hook ledger accounting, the headroom probe
+;; and hostile files.
 (def- run-admission ((pkg str)) -> i64 (!io !fs !ffi)
   (let ((sf (fc/slurp-file pkg)))
     (if (= (car sf) 0)
@@ -932,10 +1231,10 @@
                               (t
                                (fc/write-open-opts opts 0 2 0 1)
                                (ffi-write-ptr out-m1 0 (ffi-null-ptr))
-                               (let ((r-na (c-open-path pkg opts out-m1 err)))
+                               (let ((r-na (checked-failed-open "missing ceiling" (lambda () -> i64 (c-open-path pkg opts out-m1 err)))))
                                  (fc/close-if-open out-m1)
                                  (fc/write-open-opts opts 0 2 (- tot-b 1) 1)
-                                 (let ((r-cm1 (c-open-path pkg opts out-m1 err)))
+                                 (let ((r-cm1 (checked-failed-open "ceiling below budget" (lambda () -> i64 (c-open-path pkg opts out-m1 err)))))
                                    (fc/close-if-open out-m1)
                                    (c-ledger-totals res-p cg-p)
                                    (cond
@@ -947,9 +1246,11 @@
                                       (progn (print-err "[FAIL] ledger dirty after rejected open") 1))
                                      ((and (check-admission-hooks pkg tot-b mar-b b-cg map-tot map-mwb map-cg opts out-m1 out-m2 err)
                                            (check-mountinfo-cg2 pkg)
+                                           (check-headroom-probe)
+                                           (check-hostile-files pkg raw fsz opts out-m1 bi err)
                                            (check-open-native-bounds)
                                            (check-step4-callback-opts raw fsz opts out-m1 bi err))
-                                      (print "[PASS] admission: budget, ceiling, double-subtraction, mid-flight cgroup limit, mapped B_cg, clean ledger")
+                                      (print "[PASS] admission: budget, ceiling, double-subtraction, mid-flight cgroup limit, mapped B_cg, clean ledger, hostile files")
                                       0)
                                      (t 1)))))))))))))))
         (fc/xfree cg-p)
@@ -1162,7 +1463,18 @@
                                           "O(1) ffi_last_err cache"))))
           (fc/xfree slots) k4)))))
 
-;; Direct Wave E4 leaf tests for host_e3_native.o (validate_opts, mem_is_zero, slab_align,
+;; mem_is_zero over buf[off..off+n) with byte k set, for each k up to n: only a byte past the end may be ignored.
+(def- mem-zero-each-p ((buf int) (off i64) (n i64) (k i64)) -> bool !ffi
+  (if (fx> k n) t
+    (let* ((p (+ buf (fx+ off k))) (_ (ffi-write-u8 p 0 128)) (z (c-e4-mem-zero (+ buf off) n)) (_ (ffi-write-u8 p 0 0)))
+      (and (fx= z (if (fx= k n) 1 0)) (mem-zero-each-p buf off n (fx+ k 1))))))
+
+;; Every length up to 40 at every offset within a word covers the word loop, its tail and unaligned starts.
+(def- mem-zero-all-p ((buf int) (off i64) (n i64)) -> bool !ffi
+  (cond ((fx= off 8) t) ((fx> n 40) (mem-zero-all-p buf (fx+ off 1) 0))
+        (t (and (mem-zero-each-p buf off n 0) (mem-zero-all-p buf off (fx+ n 1))))))
+
+;; Direct Wave E4 leaf tests for ampk_open_s.o and host_e3_native.o (validate_opts, mem_is_zero, slab_align,
 ;; and sampling_bits f32->f64 packing).
 (def- check-e4-open-ffi () -> bool (!io !ffi)
   (let* ((io (fc/xalloc 64)) (opts (fc/xalloc 64)) (out (fc/xalloc 64)))
@@ -1182,7 +1494,7 @@
                (k3 (e3-check-step (and vo3 (fx= (c-e4-val-opts opts 64 7 0) 0)) "e4 validate_opts"))
                ;; 2) mem_is_zero and slab_align.
                (_ (ffi-memset opts 0 64))
-               (mz1 (and (fx= (c-e4-mem-zero opts 0) 1) (fx= (c-e4-mem-zero opts 64) 1)))
+               (mz1 (and (fx= (c-e4-mem-zero opts 0) 1) (fx= (c-e4-mem-zero opts 64) 1) (mem-zero-all-p opts 0 0)))
                (_ (ffi-write-u8 opts 63 1))
                (mz2 (and mz1 (fx= (c-e4-mem-zero opts 64) 0)))
                (sa1 (and mz2 (fx= (c-e4-slab-align 65537 131072 out 24) 1)

@@ -3,6 +3,10 @@
 #define AMPK_META_TAIL_H
 #include "ampk_rt_internal.h"
 AMPK_INTERNAL int64_t ampk_view_tail(const uint8_t *s_base, int64_t s_len, int64_t vocab, int64_t kind);
+static inline int ampk_set_listed_err(ampk_err *e, int code, const char *list, int64_t i) { /* message i of a NUL-separated list */
+    while (i-- > 0) while (*list++) {}
+    return ampk_set_err(e, code, list);
+}
 static inline int ampk_validate_meta_tail(const uint8_t *tail, uint64_t n, uint32_t vocab, uint32_t kind, ampk_err *e) {
     /* The cold error path uses a string pool instead of a table of dynamic pointers. */
     static const char errors[] = "META variable tail truncated\0META variable tail count exceeds section\0"
@@ -10,13 +14,7 @@ static inline int ampk_validate_meta_tail(const uint8_t *tail, uint64_t n, uint3
         "META tail entry out of bounds\0invalid UTF-8 in META tail\0invalid token-id array in META tail\0"
         "META tail token id >= vocab";
     int64_t bad = ampk_view_tail(tail, n, vocab, kind);
-    if (!bad) return AMPK_OK;
-    const char *msg = errors;
-    for (int64_t i = 1; i < bad; i++) {
-        while (*msg) msg++;
-        msg++;
-    }
-    return ampk_set_err(e, AMPK_ERR_FORMAT, msg);
+    return bad ? ampk_set_listed_err(e, AMPK_ERR_FORMAT, errors, bad - 1) : AMPK_OK;
 }
 static inline int ampk_validate_loaded_sections(ampk_model *m, uint8_t *r1, uint64_t meta_end, ampk_err *e) {
     ampk_diag diag;

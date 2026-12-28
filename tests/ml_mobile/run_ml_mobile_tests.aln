@@ -233,7 +233,7 @@
       (t
        (let* ((base (cat dir "/proc_audit"))
               (src (cat dir "/ampk_open_proc_s.als"))
-              (original (read-file "ext/ml_mobile/ampk_open_proc_s.als"))
+              (original (read-file "ext/ml_mobile/open/ampk_open_proc_s.als"))
               (plant "(const-bytes proc_audit_table \"proc audit table\")\n(def ampk_open_proc_audit ((i i64)) -> i64 (return (at proc_audit_table i)))\n")
               (_ (write-file src (cat plant original)))
               (r (sh/exec-cmd (list "make" "ml-mobile-runtime"
@@ -302,8 +302,9 @@
 
 ;; Verify the standalone leaves with their shipping authority and optimization flags.
 (def- verify-typed-leaves ((dir str)) -> i64 (!io !exec)
-  (let ((srcs (list "open_fits" "open_proc" "open_layout" "open_wasm"
-                    "metal_meta_leaf" "metal_e3" "metal_apple_e3" "host_e3"
+  (let ((srcs (list "open/ampk_open_layout_s.als" "open/ampk_open_proc_s.als"
+                    "open/ampk_open_s.als" "open/ampk_host_s.als" "open_layout" "open_wasm"
+                    "metal_meta_leaf" "metal_e3" "metal_apple_e3"
                     "math_e10" "vision_e10" "sample" "scalar" "ops_speech" "ops_vision" "xxh64_e11" "jni"
                     "view_leaf" "plan_leaf" "tokenize_view" "tok_e9" "whisper" "run" "ffi_state")))
     (verify-typed-loop dir srcs 0)))
@@ -312,11 +313,13 @@
   (if (null srcs) fails
     (let* ((name (car srcs))
            (src (cat (cond
+                        ((s/starts-with name "open/") "ext/ml_mobile/")
                         ((equal name "metal_apple_e3") "ext/ml_mobile/metal/")
                         ((member name (list "view_leaf" "plan_leaf" "tokenize_view" "tok_e9" "vision_e10"))
                          "ext/ml_mobile/leaves/")
-                        (t "ext/ml_mobile/")) "ampk_" name "_s.als"))
-           (out (cat dir "/" name ".o"))
+                        (t "ext/ml_mobile/"))
+                     (if (s/starts-with name "open/") name (cat "ampk_" name "_s.als"))))
+           (out (cat dir "/" (s/replace-all name "/" "-") ".o"))
            (fp (member name (list "math_e10" "vision_e10" "sample" "ops_speech" "whisper")))
            (r (cond
                 ((equal name "jni")
@@ -336,7 +339,7 @@
                                       (if fp (list "--allow-fp-simd") nil)) ""))
                 (t (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                               "--file" src "--visibility" "hidden" "--out" out)
-                                      (if (member name (list "view_leaf" "plan_leaf")) (list "--optimize-size") nil)) "")))))
+                                      (if (or (s/starts-with name "open/ampk_open") (member name (list "view_leaf" "plan_leaf"))) (list "--optimize-size") nil)) "")))))
       (if (fx= (at r 0) 0)
         (progn (print (cat "[PASS] Typed Alien-S build " src)) (verify-typed-loop dir (cdr srcs) fails))
         (progn (print-err (cat "[FAIL] Typed Alien-S build " src ": " (at r 2)))

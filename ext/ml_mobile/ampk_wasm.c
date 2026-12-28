@@ -3,6 +3,18 @@
 #include "ampk_rt_internal.h"
 #if defined(__wasm__)
 #include "ampk_meta_tail.h"
+#define P(T, f, o, s) (offsetof(T, f) == (o) && sizeof(((const T *)0)->f) == (s))
+_Static_assert(sizeof(ampk_section)==32 && P(ampk_section, kind, 0u, 4u) &&
+    P(ampk_section, offset, 8u, 8u) && P(ampk_section, size, 16u, 8u) &&
+    AMPK_WASM_MAX_READS==128 && AMPK_WASM_MAX_REQ_BYTES==67108864 &&
+    sizeof(ampk_wasm_read_req)==24 && P(ampk_wasm_read_req, id, 0u, 4u) &&
+    P(ampk_wasm_read_req, stage, 4u, 4u) && P(ampk_wasm_read_req, offset, 8u, 8u) &&
+    P(ampk_wasm_read_req, length, 16u, 8u) && AMPK_WASM_STAGE_STRUCT==1 &&
+    AMPK_WASM_STAGE_GAP==2 && AMPK_WASM_STAGE_OPTIONAL==3 && AMPK_WASM_STAGE_WEIGHTS==4 && AMPK_PREFIX_BYTES==1152 &&
+    AMPK_META_PREFIX_BYTES==512 && AMPK_SLOTS==16 && P(ampk_wasm_reads, count, 0u, 4u) &&
+    P(ampk_wasm_reads, structural_count, 4u, 4u) && P(ampk_wasm_reads, reqs, 8u, 3072u) &&
+    65535ull*65536ull==4294901760ull, "ampk_open_reads ABI");
+#undef P
 AMPK_INTERNAL int64_t ampk_open_reads(const uint8_t *sec_base, int64_t sec_len, const uint8_t *lay_base,
     int64_t lay_len, uint8_t *out_base, int64_t out_len, uint8_t *dst_base, int64_t dst_len);
 typedef struct { ampk_prefix_info pi; ampk_layout lay; ampk_budget_info b; const ampk_tier *tier; } wasm_prep;

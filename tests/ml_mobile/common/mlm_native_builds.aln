@@ -39,7 +39,8 @@
           (sh/exec-cmd (append args
                                (if (equal qdef "") (list "--file" src) (list "--src" src "--quoted-def" qdef))
                                (cond ((member (sh/basename src) (list "ampk_whisper_s.als" "ampk_ops_vision_s.als")) (list "--optimize-size" "--allow-fp-simd"))
-                                     ((or (equal qdef (validator-defs))
+                                     ((or (s/starts-with src "ext/ml_mobile/open/ampk_open")
+                                          (equal qdef (validator-defs))
                                           (equal (sh/basename src) "ampk_xxh64_e11_s.als")) (list "--optimize-size"))
                                      (t nil))
                                flags) "")))))
@@ -161,11 +162,11 @@
       (if (fx= (at r 0) 0) obj (error (cat src ": " (at r 1) (at r 2))))))
 
   ;; Standalone runtime links without open_native_fits.o need its portable layout leaf.
-  (def layout-obj ((src str) (tgt str) (dir str)) -> str !exec
+  (def layout-obj ((_src str) (tgt str) (dir str)) -> str !exec
     (let* ((obj (cat dir "/layout-" tgt ".o"))
            (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--verify-ir" "-Os" "--target" tgt
-                                 "--file" (sh/path-join (sh/dirname src)
-                                   (if (equal tgt "wasm32-none") "ampk_open_wasm_s.als" "ampk_open_layout_s.als"))
+                                 "--file" (if (equal tgt "wasm32-none") "ext/ml_mobile/ampk_open_wasm_s.als"
+                                   "ext/ml_mobile/ampk_open_layout_s.als")
                                  "--out-obj" obj) "")))
       (if (fx= (at r 0) 0) obj (error (cat "slab layout " tgt ": " (at r 1) (at r 2))))))
 
@@ -204,7 +205,7 @@
   ;; Return the freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
   (def fs-member-names () -> (list str)
     (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
-                  "metal_e3_native.o" "host_e3_native.o" "ampk_validate_plan_s.o" "ampk_run_s.o"
+                  "metal_e3_native.o" "host_e3_native.o" "ampk_validate_plan_s.o" "ampk_run_s.o" "ampk_open_s.o"
                   "tok_native.o" "ampk_whisper_s.o" "xxh64_native.o" "pool.o")
             (e10-member-names)))
 
@@ -317,7 +318,7 @@
                       (wt-obj "tok" tgt dir) (wt-obj "xxh64" tgt dir) (wt-obj "run" tgt dir))))
       (if speech (cons (wt-obj "whisper" tgt dir) base) base)))
 
-  ;; Return the ten core portable freestanding native object paths in dir (with Whisper last).
+  ;; Return the core portable freestanding native object paths in dir (with Whisper last).
   (def fs-core-objs ((dir str)) -> (list str)
     (append (text-native-objs dir) (list (cat dir "/ampk_whisper_s.o"))))
 
@@ -326,6 +327,7 @@
     (list (cat dir "/open_native_fits.o") (cat dir "/open_native_proc.o") (cat dir "/metal_meta_native.o")
           (cat dir "/metal_e3_native.o") (cat dir "/host_e3_native.o") (cat dir "/ampk_validate_plan_s.o")
           (cat dir "/tok_native.o") (cat dir "/xxh64_native.o")
+          (cat dir "/ampk_open_s.o")
           (cat dir "/ampk_run_s.o")))
 
   ;; Hosted integration tests link all the same native objects as the archive.
@@ -345,18 +347,20 @@
   (def build-metal-apple-e3-obj ((tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (build-open-leaf-one "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als" "" tgt out))
 
-  ;; Compile only the ten core portable freestanding Typed Alien-S native objects into dir for target tgt.
+  ;; Compile only the core portable freestanding Typed Alien-S native objects into dir for target tgt.
   (def build-fs-core-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((r1 (build-open-leaf-one src "" tgt (cat dir "/open_native_fits.o")))
            (r2 (if (fx= (at r1 0) 0)
-                 (build-open-leaf-one (sh/path-join (sh/dirname src) "ampk_open_proc_s.als") "" tgt (cat dir "/open_native_proc.o")) r1))
+                 (build-open-leaf-one "ext/ml_mobile/open/ampk_open_proc_s.als" "" tgt (cat dir "/open_native_proc.o")) r1))
            (r3 (if (fx= (at r2 0) 0) (build-metal-native-obj msrc tgt (cat dir "/metal_meta_native.o")) r2))
            (r4 (if (fx= (at r3 0) 0) (build-metal-e3-obj tgt (cat dir "/metal_e3_native.o")) r3))
            (r5 (if (fx= (at r4 0) 0)
-                 (build-open-leaf-one "ext/ml_mobile/ampk_host_e3_s.als" ""
+                 (build-open-leaf-one "ext/ml_mobile/open/ampk_host_s.als" ""
                    tgt (cat dir "/host_e3_native.o")) r4))
            (r6 (if (fx= (at r5 0) 0) (build-validators tgt (cat dir "/ampk_validate_plan_s.o")) r5))
-           (r7 (if (fx= (at r6 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) r6))
+           (open (if (fx= (at r6 0) 0)
+                   (build-open-leaf-one "ext/ml_mobile/open/ampk_open_s.als" "" tgt (cat dir "/ampk_open_s.o")) r6))
+           (r7 (if (fx= (at open 0) 0) (build-wt "tok" tgt (cat dir "/tok_native.o")) open))
            (r8 (if (fx= (at r7 0) 0) (build-wt "xxh64" tgt (cat dir "/xxh64_native.o")) r7))
            (r9 (if (fx= (at r8 0) 0) (build-wt "run" tgt (cat dir "/ampk_run_s.o")) r8)))
       (if (fx= (at r9 0) 0) (build-wt "whisper" tgt (cat dir "/ampk_whisper_s.o")) r9)))

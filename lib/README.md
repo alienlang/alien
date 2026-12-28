@@ -1417,17 +1417,17 @@ Typed Alien-S `.als` files under `ext/ml_mobile/`:
   [`ampk_whisper_s.als`](../ext/ml_mobile/ampk_whisper_s.als) handles Whisper META, grammar and timestamp masks.
 - Native FFI bindings & freestanding Typed Alien-S leaves (9): [`ml_mobile.rt`](ml_mobile/rt.aln)
   (generation-checked handle-table FFI over `libampk.a`, `--caps ffi`),
-  [`ml_mobile.open_native`](../ext/ml_mobile/ampk_open_fits_s.als) (freestanding Typed Alien-S `--strict-unpriv` six-region
+  [`ml_mobile.open_native`](../ext/ml_mobile/open/ampk_open_layout_s.als) (freestanding Typed Alien-S `--strict-unpriv` six-region
   slab layout, native and Wasm memory budgets, program indexing and staged Wasm read planning. Native builds
   link the shared leaves, admission ledger and Linux `/proc` parsers into `libampk.a` as `open_native_fits.o`
-  and `open_native_proc.o`),
+  and `open_native_proc.o`. [`ampk_open_s.als`](../ext/ml_mobile/open/ampk_open_s.als) drives native opens),
   [`ml_mobile.jni_native`](../ext/ml_mobile/ampk_jni_s.als) (ABA-safe handles, direct buffer checks and binary64
   sampling validation. Link hidden `jni_native.o` and the bridge's
   [diagnostics leaf](../examples/ml_mobile/android/ampk_jni_s.als) with the
   [Android bridge](../examples/ml_mobile/android/ampk_jni.c), not into `libampk.a`),
   [`ml_mobile.metal_native`](../ext/ml_mobile/ampk_metal_meta_leaf_s.als) (`metal_meta_native.o`),
-  [`ml_mobile_host_native`](../ext/ml_mobile/ampk_host_e3_s.als) (`host_e3_native.o`: pure-integer f32->f64 widening & sampling
-  packing, unified hex codec, admission-ledger/options/slab-align/pool-init helpers, sysfs path
+  [`ml_mobile_host_native`](../ext/ml_mobile/open/ampk_host_s.als) (`host_e3_native.o`: pure-integer f32->f64 widening & sampling
+  packing, unified hex codec, pool initialization, sysfs path
   formatting, `cpu_set_t` extraction, and O(n) big-core tier selection),
   [`ml_mobile.rt_native`](ml_mobile/rt_native.aln) (hosted argument marshaling and temporary buffer lifetimes,
   with the generation-checked handle table and diagnostic key publication in
