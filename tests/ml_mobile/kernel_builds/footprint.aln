@@ -26,7 +26,7 @@
   (def- core-budget () -> i64 92000)
 
   ;; Profile unit predicates (speech/Whisper, vision, shared full-mode attention).
-  (def- speech-unit-p ((path str)) -> bool (or (s/contains path "ampk_ops_speech") (s/contains path "ampk_whisper")))
+  (def- speech-unit-p ((path str)) -> bool (s/contains path "ampk_whisper"))
 
 
   (def- vision-unit-p ((path str)) -> bool (s/contains path "ampk_ops_vision"))

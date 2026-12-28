@@ -124,7 +124,7 @@
     (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
-          "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
+          "ext/ml_mobile/ampk_ops_vision.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
           "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c")))
 
@@ -193,8 +193,10 @@
 ;; Share verified FP/SIMD objects between sanitizer tiers, including the full math ABI for unit tests.
 (def- mlm-fp-jobs ((wd str) (host str) (names (list str))) -> (list any) (!exec !fs-ro)
   (if (null names) nil
-    (let* ((name (car names)) (src (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln")))
-           (qdef (cat "xa-mlm-" name "-e10-src"))
+    (let* ((name (car names)) (speech (equal name "speech"))
+           (src (if speech (list "ext/ml_mobile/ampk_ops_speech_s.als")
+                  (list (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))
+                        "--quoted-def" (cat "xa-mlm-" name "-e10-src"))))
            (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
                          ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))
            (out (sh/path-join wd (cat "mlm_fp_" name ".o")))
@@ -205,7 +207,7 @@
                    (t (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
                                     "--file" (if (equal name "sample") "ext/ml_mobile/ampk_sample_s.als" src)
                                     "--out-obj" out "--target") target
-                              (if (equal name "sample") nil (list "--quoted-def" qdef))))))
+                              (if (or (equal name "sample") (equal name "speech")) nil (list "--quoted-def" qdef))))))
            (job (vec (cat "ml_mobile " name " FP/SIMD build") args nil nil 300)))
       (cons job (mlm-fp-jobs wd host (cdr names))))))
 

@@ -130,6 +130,15 @@
         (cat "CONCAT 5 7\n" (cat (f32s->hex ca nil) (cat "\n" (cat (f32s->hex cb nil) (cat "\n" (f32s->hex cc nil))))))
         (cat "COPY 12\n" (cat (f32s->hex cc nil) (cat "\n" (f32s->hex cp nil)))))))
 
+  ;; Format a CONV1D case with one input row of 16 channels and a width of 1, which the VAD program runs without the pool.
+  (def- conv-one-case ((x (list f64)) (w (list (list f64))) (bias (? (list f64))) (rc i64)) -> str
+    (let* ((c-out (len w)) (out (rs/ref-conv1d (list x) w bias 16 c-out 1 1 0)))
+      (if (fx= (car out) rc) nil (error "ref-conv1d status of a single-row case"))
+      (bytes-concat (list "CONV1D 16 " (str c-out) " 1 1 1 1 " (if (null bias) "0" "1") " 0 " (str rc) "\n"
+                          (f32s->hex x nil) "\n" (mat->hex w nil)
+                          (if (null bias) "" (cat "\n" (f32s->hex bias nil)))
+                          (if (fx= rc 0) (cat "\n" (mat->hex (cdr out) nil)) "")))))
+
   ;; Build STFT_POWER (n=3 static AND n=4 packed twiddles), MEL_LOG (+ NaN weight), CONV1D, and LSTM cases.
   (def- build-dsp-cases () -> (list str)
     (let* ((pcm (car (gen-f32s 1040 0.008 101 nil)))
@@ -157,6 +166,12 @@
            (co-p2 (cdr (rs/ref-conv1d cx cw nil 5 4 3 2 1)))
            ;; NaN in input row 7, which no output frame reads (in 8, k 3, stride 2 -> rows 0..6): still NONFINITE.
            (cx8 (append cx (list (cons (qnan) (cdr (car cx))))))
+           ;; Single-row CONV1D: finite inputs whose last product overflows must fail in the dot product itself.
+           (ox (car (gen-f32s 16 0.05 611 nil)))
+           (ow (car (gen-mat 3 16 0.03 612 nil)))
+           (ob (car (gen-f32s 3 0.05 613 nil)))
+           (ox-ovf (append (car (gen-f32s 15 0.05 614 nil)) (list (rn/r32 1.0e20))))
+           (ow-ovf (list (append (car (gen-f32s 15 0.03 615 nil)) (list (rn/r32 1.0e20)))))
            ;; LSTM unbiased, biased, and gate-overflow negative
            (lx (car (gen-f32s 6 0.08 707 nil)))
            (lh (car (gen-f32s 4 0.06 708 nil)))
@@ -196,6 +211,9 @@
         (cat "CONV1D 5 4 3 2 7 4 0 1 0\n" (cat (mat->hex cx nil) (cat "\n" (cat (mat->hex cw nil) (cat "\n" (mat->hex
             co-p2 nil))))))
         (cat "CONV1D 5 4 3 2 8 3 0 0 5\n" (cat (mat->hex cx8 nil) (cat "\n" (mat->hex cw nil))))
+        (conv-one-case ox ow nil 0)
+        (conv-one-case ox ow ob 0)
+        (conv-one-case ox-ovf ow-ovf nil 5)
         (cat "LSTM 6 4 0 0\n" (cat (f32s->hex lx nil) (cat "\n" (cat (f32s->hex (append lh lc) nil)
                                   (cat "\n" (cat (mat->hex lw nil) (cat "\n" (cat (f32s->hex (car lo0) nil) (cat "\n"
                                       (f32s->hex (cdr lo0) nil))))))))))
@@ -209,6 +227,35 @@
                                        nil))))))))))))
         (cat "LSTM 6 4 0 5\n" (cat (f32s->hex lx-ovf nil) (cat "\n" (cat (f32s->hex (append lh lc) nil) (cat "\n"
             (mat->hex lw-ovf nil)))))))))
+
+  ;; Halve every element.
+  (def- halved ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (halved (cdr xs) (cons (f64* 0.5 (car xs)) acc))))
+
+  ;; Build cases for how the executor splits ops: a packed twiddle table that differs from the built-in one, silent
+  ;; frames before the frame that holds the log-mel maximum, and an LSTM with one neuron past a block of 32.
+  (def- build-split-cases () -> (list str)
+    (let* ((pcm (car (gen-f32s 560 0.008 131 nil)))
+           (hann (rs/hann400))
+           (tw0 (rs/fft400-twiddles))
+           (tw (cons (halved (car tw0) nil) (halved (cdr tw0) nil)))
+           (stft (cdr (rs/ref-stft-power pcm hann tw 2)))
+           (_ (if (equal stft (cdr (rs/ref-stft-power pcm hann nil 2))) (error "packed twiddles match the built-in table") nil))
+           (silent (car (gen-pos-mat 1 201 0.0 132 nil)))
+           (mpw (append silent (append silent (car (gen-pos-mat 1 201 0.001 133 nil)))))
+           (mmw (car (gen-pos-mat 8 201 0.0005 134 nil)))
+           (mout (cdr (rs/ref-mel-log mpw mmw)))
+           (x (car (gen-f32s 5 0.05 135 nil)))
+           (h (car (gen-f32s 33 0.03 136 nil)))
+           (c (car (gen-f32s 33 0.03 137 nil)))
+           (w (car (gen-mat 132 38 0.02 138 nil)))
+           (hc (cdr (rs/ref-lstm x h c w nil 33))))
+      (list
+        (bytes-concat (list "STFT_POWER 2 4 0\n" (f32s->hex pcm nil) "\n" (f32s->hex hann nil) "\n"
+                            (f32s->hex (append (car tw) (cdr tw)) nil) "\n" (mat->hex stft nil)))
+        (bytes-concat (list "MEL_LOG 3 201 8 0\n" (mat->hex mpw nil) "\n" (mat->hex mmw nil) "\n" (mat->hex mout nil)))
+        (bytes-concat (list "LSTM 5 33 0 0\n" (f32s->hex x nil) "\n" (f32s->hex (append h c) nil) "\n" (mat->hex w nil) "\n"
+                            (f32s->hex (car hc) nil) "\n" (f32s->hex (cdr hc) nil))))))
 
   ;; Build FULL_ATTN (>64 tile) and CROSS_KV + CROSS_ATTN (F16 and Q8_0, >64 tile) differential cases.
   (def- build-attn-cases () -> (list str)
@@ -401,7 +448,7 @@
 
   ;; Write all differential op cases to path; returns total case count.
   (def emit-diff-vectors ((path str)) -> i64 !fs
-    (let* ((cases (append (build-elem-cases) (append (build-dsp-cases) (append (build-attn-cases)
+    (let* ((cases (append (build-elem-cases) (append (build-dsp-cases) (build-split-cases) (append (build-attn-cases)
         (build-whisper-rule-cases)))))
            (body (cat "COUNT " (cat (str (len cases)) (cat "\n" (cat (string-join cases "\n") "\n"))))))
       (write-file path body)

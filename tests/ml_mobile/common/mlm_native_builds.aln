@@ -108,13 +108,14 @@
   (def e10-member-names () -> (list str)
     (e10-paths "" (e10-specs-for "all")))
 
+  ;; A direct .als source has an empty quoted definition name.
   ;; Return Wave E10 (src qdef basename) specs for profile ("all", "shipping", "text", "scalar", "vision", "speech").
   (def- e10-specs-for ((prof str)) -> (list (list str))
     (let ((sc (list "ext/ml_mobile/ampk_scalar_s.als" "" "ampk_scalar_s.o"))
           (sm (list "ext/ml_mobile/ampk_sample_s.als" "" "sample_e10_native.o"))
           (ma (list "lib/ml_mobile_mods/ml_mobile_math_native.aln" "xa-mlm-math-e10-src" "math_e10_native.o"))
           (vi (list "lib/ml_mobile_mods/ml_mobile_vision_native.aln" "xa-mlm-vision-e10-src" "vision_e10_native.o"))
-          (sp (list "lib/ml_mobile_mods/ml_mobile_speech_native.aln" "xa-mlm-speech-e10-src" "speech_e10_native.o")))
+          (sp (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "ampk_ops_speech_s.o")))
       (cond
         ((equal prof "scalar") (list sc ma))
         ((equal prof "text") (list sc ma sm))

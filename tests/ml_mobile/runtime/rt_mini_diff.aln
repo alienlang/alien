@@ -129,7 +129,7 @@
              (meta (bind-region e m (k-hdr-meta) 2112 3880))
              (plan (bind-region e m (k-hdr-plan) 2128 4920)))
         (bind-region e m (k-hdr-tensors) 2120 4392)
-        (bind-region e m (k-hdr-memplan) 2136 5528)
+        (wr-u64 (bind-region e m (k-hdr-memplan) 2136 5528) 0 (k-slab-bytes))
         (bind-region e m (k-hdr-r2) 2144 5800)
         (bind-region e m (k-hdr-weights) 48 1185448)
         (ffi-write-ptr m 672 meta)
@@ -220,7 +220,8 @@
             (wr-u64 vp 8 0)
             (wr-u32 vp 16 stride)
             (wr-u32 vp 20 rb)
-            (wr-u32 vp 24 rows)
+            ;; The format keeps the row count of a ROWS_ONE view zero.
+            (wr-u32 vp 24 (if (and (fx= rows 1) (not is-ten)) 0 rows))
             nv)))))
 
   ;; Verify all n-ops view ids in vs[0..n-ops) are < nv.

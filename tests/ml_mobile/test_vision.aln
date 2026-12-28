@@ -661,8 +661,7 @@
 (def- hosted-c-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
       "ext/ml_mobile/ampk_cpu.c"
-        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_speech.c"
-            "ext/ml_mobile/ampk_ops_vision.c"
+        "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_vision.c"
         "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
             "ext/ml_mobile/ampk_run.c"
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
@@ -822,7 +821,7 @@
 ;; Hosted runtime sources of the standalone vision profile: text, full attention and vision (no speech or Whisper).
 (def- vision-c-srcs ((xs (list str))) -> (list str)
   (cond ((null xs) nil)
-        ((or (s/contains (car xs) "ampk_ops_speech") (s/contains (car xs) "ampk_whisper")) (vision-c-srcs (cdr xs)))
+        ((s/contains (car xs) "ampk_whisper") (vision-c-srcs (cdr xs)))
         (t (cons (car xs) (vision-c-srcs (cdr xs))))))
 
 ;; Compile each source to an object with precomputed `flags` and -DAMPK_VISION_STRONG=1 alone: objects or nil.
@@ -1160,7 +1159,7 @@
                 (srcs (list "ext/ml_mobile/ampk_tier_neon.c"
                             "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
                             "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
-                            "ext/ml_mobile/ampk_ops_speech.c" "ext/ml_mobile/ampk_ops_vision.c"
+                            "ext/ml_mobile/ampk_ops_vision.c"
                             "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
                             "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
                             "ext/ml_mobile/ampk_whisper.c" (input-of "a64-bridge") (input-of "nolibc")))
@@ -1248,8 +1247,7 @@
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_run.c" (list "-Oz" "-DAMPK_VISION_STRONG=1"))) dir "wv_"
                       nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_full_attn.c" (list "-O2"))) dir "wf_" nil)
-                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_speech.c" (list "-Oz")) (cons
-                      "ext/ml_mobile/ampk_whisper.c" (list "-Oz"))) dir "wf_" nil)
+                  (wasm-objs cl (list (cons "ext/ml_mobile/ampk_whisper.c" (list "-Oz"))) dir "wf_" nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_ops_vision.c" (list "-Oz"))) dir "wf_" nil)
                   (wasm-objs cl (list (cons "ext/ml_mobile/ampk_wasi.c" (list "-Oz" "-DAMPK_WASI"))) dir "ww_" nil))))
     (if (all-objs-p rs) (car-objs rs nil) nil)))
