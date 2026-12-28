@@ -459,22 +459,183 @@
 (def- craft-stale-zm-kv ((sc s/DwSchema)) -> str
   (craft-raw-kv-stripe sc (bytes-u64 999) (list 42.0) 0 10 42.0 42.0))
 
+;; Write a 2-stripe crafted M2 kv table under wdir/name (two stripes let T=2 take the pread path) and return its path.
+(def- mk-raw-kv-pair ((wdir str) (sc s/DwSchema) (name str) (bs1 str) (bs2 str)) -> str (!io !fs !fs-ro !try)
+  (let* ((tk (pjoin wdir name))
+         (_ck (st/dw-create-table! wdir name sc (f/LOCK-MODE-M2)))
+         (nm1 "s_1_0_0123456789abcdef.alndw")
+         (nm2 "s_1_1_fedcba9876543210.alndw")
+         (_w1 (bytes-write-file bs1 (pjoin (pjoin tk "stripes") nm1) 420))
+         (_w2 (bytes-write-file bs2 (pjoin (pjoin tk "stripes") nm2) 420))
+         (m1 (f/make-dwmanifest 1 100 (f/COMMIT-NON-CDC) 0 0 0 sc (s/dw-pvec-from-list (list nm1 nm2)) (pvec-empty)))
+         (m1bs (match (f/dw-manifest-encode m1) ((res/Ok b) b) ((res/Err _) (error "raw-pair-m1"))))
+         (_wm (bytes-write-file m1bs (pjoin (pjoin tk "snapshots") "v_1.alndwc") 420)))
+    tk))
+
+;; Print Top-N rows as key=lo32:hi32 of the raw sum bits, so -0.0, +0.0 and missing rows all differ.
+(def- topn-bits ((xs (list (pair i64 f64))) (acc str)) -> str
+  (if (null xs)
+    acc
+    (let ((b (bytes-from-tvec (f64-vec-from-list (list (cdr (car xs)))) 0 1)))
+      (topn-bits (cdr xs) (cat acc (str (car (car xs))) "=" (str (bytes-u32-at b 0)) ":" (str (bytes-u32-at b 4)) ";")))))
+
+;; Top-N of kv table tk as topn-bits text, or the error message.
+(def- topn-text ((tk str) (lim i64) (tw i64)) -> str (!io !fs !fs-ro !actors !try)
+  (match (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 lim tw)
+    ((res/Ok xs) (topn-bits xs ""))
+    ((res/Err e) (s/dw-err-msg e))))
+
+;; Raw little-endian bytes of i64 keys ks.
+(def- key-bytes ((ks (list i64)) (acc (list str))) -> str
+  (if (null ks) (bytes-concat (reverse acc)) (key-bytes (cdr ks) (cons (bytes-u64 (car ks)) acc))))
+
+;; Dense sums: groups of only -0.0 and groups that cancel to zero are reported as +0.0 while keys without rows stay absent,
+;; at T=1 and T=2, for every LIMIT around the heap size.
+(def- check-dense-zero-groups ((wdir str) (sc s/DwSchema)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((s1 (craft-raw-kv-stripe sc (key-bytes (list -3 0 2 2 5) nil) (list -0.0 1.5 -0.0 -0.0 -2.0) -3 5 -2.0 1.5))
+         (s2 (craft-raw-kv-stripe sc (key-bytes (list 0 4 -3 5) nil) (list -1.5 -0.0 -0.0 0.5) -3 5 -1.5 0.5))
+         (tk (mk-raw-kv-pair wdir sc "g4_zero" s1 s2))
+         (z4 "-3=0:0;0=0:0;2=0:0;4=0:0;")
+         (all (cat z4 "5=0:3220701184;")))
+    (and (equal (topn-text tk 100 1) all) (equal (topn-text tk 100 2) all)
+         (equal (topn-text tk 5 1) all) (equal (topn-text tk 4 1) z4) (equal (topn-text tk 4 2) z4)
+         (equal (topn-text tk 1 1) "-3=0:0;"))))
+
+;; Dense key bounds: base and hi are accepted; base-1, hi+1, base+-2^19 and raw 64-bit keys fail closed with exact text.
+(def- check-dense-key-edges ((wdir str) (sc s/DwSchema) (ks (list str)) (i i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (if (null ks)
+    t
+    (let* ((good (craft-raw-kv-stripe sc (key-bytes (list 10 20) nil) (list 1.0 2.0) 10 20 1.0 2.0))
+           (bad (craft-raw-kv-stripe sc (cat (key-bytes (list 20 10) nil) (car ks)) (list 4.0 8.0 16.0) 10 20 4.0 16.0))
+           (tk (mk-raw-kv-pair wdir sc (cat "g4_edge" (str i)) good bad)))
+      (and (equal (topn-text tk 9 1) (if (fx= i 0) "20=0:1077280768;10=0:1075970048;" "corrupt: dense key outside stripe zone map bounds"))
+           (equal (topn-text tk 9 2) (if (fx= i 0) "20=0:1077280768;10=0:1075970048;" "corrupt: dense pread key outside stripe zone map bounds"))
+           (check-dense-key-edges wdir sc (cdr ks) (fx+ i 1))))))
+
+;; A page tagged LZ4 whose stored length equals its decoded length still goes through the codec, at T=1 and T=2.
+(def- check-dense-raw-tag ((wdir str) (sc s/DwSchema)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((bad (craft-kv-stripe-codec sc (f/CODEC-LZ4) (key-bytes (list 1 2 3) nil) (list 1.0 2.0 3.0) 1 3 1.0 3.0))
+         (tk (mk-raw-kv-pair wdir sc "g4_tag" bad bad)))
+    (and (th/err-corrupt-p (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 1))
+         (th/err-corrupt-p (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 2)))))
+
+;; One (k, v) chunk from equal-length vectors.
+(def- kv-chunk ((k i64-vec) (v f64-vec)) -> c/DwChunk
+  (c/make-dwchunk (i64-vec-len k) (s/dw-pvec-from-list (list (c/ChunkI64 k nil) (c/ChunkF64 v nil)))))
+
+;; A full dense heap must admit a later NaN. The widest dense span must also retain its last bin.
+(def- check-dense-topn-skip ((wdir str) (sc s/DwSchema)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((ks (i64-vec-from-list (list 0 1 2 3 4 524287)))
+         (vs (f64-vec-from-list (list 5.0 4.0 (s/dw-f64-nan) 1.0 (s/dw-f64-nan) 2.0)))
+         (stripe (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) (kv-chunk ks vs)) 0))
+         (tk (mk-m2-table wdir sc "g4_dense_skip" (pvec-push (pvec-empty) stripe) (f/CODEC-NONE))))
+    (and (match (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 1 1)
+           ((res/Ok (list (cons k v))) (and (fx= k 2) (s/dw-f64-nan-p v)))
+           (_ nil))
+         (match (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 6 1)
+           ((res/Ok (list _ _ _ _ (cons k v) _)) (and (fx= k 524287) (f64= v 2.0)))
+           (_ nil)))))
+
+;; All 32 nonzero keys collide in the 1024-slot sparse hash for every salt: the key's i bits cancel on xor-fold and
+;; leave only bits 42 and up. This makes the emitted order a rotation of 0,2..16,1,17..31 in each hash pass.
+(def- sparse-tie-key ((i i64)) -> i64
+  (fx+ -1152921504606846976 (fx+ (fxshl i 42) (fxshl i 10))))
+
+;; Both lowest tied keys are followed by two increasing keys in the ring. Without testing sparse ties against the heap,
+;; at least one of the two winners is skipped regardless of rotation. The zero key is emitted first by the hash.
+(def- sparse-tie-keys ((i i64) (ks !i64-vec)) -> i64-vec
+  (if (fx= i 32)
+    ks
+    (let ((j (cond ((fx= i 16) 1) ((and (fx> i 0) (fx< i 16)) (fx+ i 1)) (t i))))
+      (sparse-tie-keys (fx+ i 1) (i64-vec-set ks (fx+ i 1) (sparse-tie-key j))))))
+
+;; The sparse tie check also runs with a NaN root, which cannot prune a NaN with a better key.
+(def- check-sparse-topn-ties ((wdir str) (sc s/DwSchema) (name str) (v f64)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((ks (sparse-tie-keys 0 (i64-vec-make 33 0)))
+         (vs (f64-vec-make 33 v))
+         (stripe (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) (kv-chunk ks vs)) 0))
+         (tk (mk-m2-table wdir sc name (pvec-push (pvec-empty) stripe) (f/CODEC-NONE))))
+    (match (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 2 1)
+      ((res/Ok (list (cons k0 v0) (cons k1 v1)))
+       (and (fx= k0 (sparse-tie-key 0)) (fx= k1 (sparse-tie-key 1))
+            (fx= (s/dw-f64-cmp-total v0 v) 0) (fx= (s/dw-f64-cmp-total v1 v) 0)))
+      (_ nil))))
+
+;; Sparse sums add the last chunk of a stripe first ((1 + 1e16) - 1e16 = 0, not 1), and equal sums rank by the smaller key
+;; even when that key comes later.
+(def- check-sparse-order ((wdir str) (sc s/DwSchema)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((big 4000000000)
+         (st (lambda ((xs (list c/DwChunk))) -> c/DwStripe
+               (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (s/dw-pvec-from-list xs) 0)))
+         (v0 (f64-vec-set (f64-vec-set (s/dw-make-f64-vec-mut 2048 0.0) 0 1e16) 2047 -1e16))
+         (s1 (st (list (kv-chunk (i64-vec-make 2048 big) v0)
+                       (kv-chunk (i64-vec-from-list (list big 7)) (f64-vec-from-list (list 1.0 3.0))))))
+         (s2 (st (list (kv-chunk (i64-vec-from-list (list 6 5)) (f64-vec-from-list (list 3.0 3.0))))))
+         (tk (mk-m2-table wdir sc "g4_order" (s/dw-pvec-from-list (list s1 s2)) (f/CODEC-NONE))))
+    (and (equal (topn-text tk 1 1) "5=0:1074266112;")
+         (equal (topn-text tk 2 2) "5=0:1074266112;6=0:1074266112;")
+         (equal (topn-text tk 9 1) "5=0:1074266112;6=0:1074266112;7=0:1074266112;4000000000=0:0;"))))
+
+;; Rows [i..n) of a compressible event stripe: ts 1000 + i, reg 1, amt 2.5, qty 3.
+(def- flat-rows ((i i64) (n i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
+  (if (fx>= i n) (reverse acc) (flat-rows (fx+ i 1) n (cons (mk-row (fx+ 1000 i) i 1 2.5 3) acc))))
+
+;; True iff io_uring Q1 over ts lo..hi counts want rows of flat-rows table tdir with exact sums.
+(def- uring-flat-ok-p ((tdir str) (lo i64) (hi i64) (want i64)) -> bool (!io !fs !fs-ro !try)
+  (match (es/dw-stream-q1-uring tdir (f/LOCK-MODE-M2) 0 2 3 4 lo hi 1 0.0)
+    ((res/Ok r) (and (fx= (es/dwstreamq1res-cnt r) want) (f64= (es/dwstreamq1res-sum-amt r) (f64* 2.5 (f64 want)))
+                     (fx= (es/dwstreamq1res-sum-qty r) (fx* 3 want))))
+    ((res/Err _) nil)))
+
+;; One flipped byte in a raw page fails io_uring Q1 by checksum before any row is used.
+(def- check-uring-crc ((wdir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((sc (ev-sc))
+         (tdir (mk-m2-table wdir sc "g4_urcrc" (s/dw-pvec-from-list (list (mk-st sc (flat-rows 0 200 nil)))) (f/CODEC-NONE)))
+         (m (match (st/dw-open-head-manifest tdir (f/LOCK-MODE-M2)) ((res/Ok x) x) ((res/Err _) (error "urcrc-m"))))
+         (sp (pjoin (pjoin tdir "stripes") (pvec-ref (f/dwmanifest-stripes m) 0)))
+         (bs (read-file sp))
+         (_w (bytes-write-file (cat (sub bs 0 64) (bytes-byte (fxor (byte bs 64) 1)) (sub bs 65 (len bs))) sp 420)))
+    (match (es/dw-stream-q1-uring tdir (f/LOCK-MODE-M2) 0 2 3 4 1050 1149 1 0.0)
+      ((res/Err e) (equal (s/dw-err-msg e) "corrupt: io_uring page CRC32C mismatch"))
+      (_ nil))))
+
+;; io_uring Q1 decodes raw and compressed pages alike, with ts skipped (zone map proves the range) and with ts read.
+(def- check-uring-codecs ((wdir str) (codecs (list i64))) -> bool (!io !fs !fs-ro !try)
+  (if (null codecs)
+    t
+    (let* ((sc (ev-sc))
+           (tdir (mk-m2-table wdir sc (cat "g4_ur" (str (car codecs)))
+                   (s/dw-pvec-from-list (list (mk-st sc (flat-rows 0 200 nil)))) (car codecs))))
+      (and (uring-flat-ok-p tdir 1000 1199 200) (uring-flat-ok-p tdir 1050 1149 100)
+           (check-uring-codecs wdir (cdr codecs))))))
+
 ;; Group 4b: stale/corrupt zone-map key outside [base..base+span) MUST fail closed in dense T=1 and T=2!
 (def- test-stream-stale-zonemap ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((sc (kv-sc))
-         (tk (pjoin wdir "g4_stalezm"))
-         (_ck (st/dw-create-table! wdir "g4_stalezm" sc (f/LOCK-MODE-M2)))
+         (fds0 (len (sys-readdir "/proc/self/fd")))
          (sbs (craft-stale-zm-kv sc))
-         (nm1 "s_1_0_0123456789abcdef.alndw")
-         (nm2 "s_1_1_fedcba9876543210.alndw")
-         (_w1 (bytes-write-file sbs (pjoin (pjoin tk "stripes") nm1) 420))
-         (_w2 (bytes-write-file sbs (pjoin (pjoin tk "stripes") nm2) 420))
-         (m1 (f/make-dwmanifest 1 100 (f/COMMIT-NON-CDC) 0 0 0 sc (s/dw-pvec-from-list (list nm1 nm2)) (pvec-empty)))
-         (m1bs (match (f/dw-manifest-encode m1) ((res/Ok b) b) ((res/Err _) (error "stale-m1"))))
-         (_wm (bytes-write-file m1bs (pjoin (pjoin tk "snapshots") "v_1.alndwc") 420))
+         (tk (mk-raw-kv-pair wdir sc "g4_stalezm" sbs sbs))
          (t1-rej (th/err-corrupt-p (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 1)))
-         (t2-rej (th/err-corrupt-p (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 2))))
-    (th/check "r60-stream-stale-zonemap-failclosed" (and t1-rej t2-rej))))
+         (t2-rej (th/err-corrupt-p (es/dw-stream-group-topn-mmap tk (f/LOCK-MODE-M2) 0 1 5 2)))
+         (edges (check-dense-key-edges wdir sc
+                  (list (bytes-u64 20) (bytes-u64 9) (bytes-u64 21) (bytes-u64 (fx+ 10 524288)) (bytes-u64 (fx- 10 524288))
+                        (cat (bytes-u32 10) (bytes-u32 2147483648)) (cat (bytes-u32 10) (bytes-u32 536870912))) 0)))
+    (th/check "r60-stream-stale-zonemap-failclosed"
+              (and (test-stream-topn-skip wdir) t1-rej t2-rej edges
+                   (check-dense-zero-groups wdir sc) (check-dense-raw-tag wdir sc)
+                   (check-sparse-order wdir sc) (check-uring-crc wdir)
+                   (check-uring-codecs wdir (list (f/CODEC-NONE) (f/CODEC-LZ4) (f/CODEC-DEFLATE) (f/CODEC-SNAPPY)))
+                   ;; Every query above, failed or not, released its stripe descriptor and map.
+                   (fx= (len (sys-readdir "/proc/self/fd")) fds0)
+                   (fx< (string-find (read-file "/proc/self/maps") ".alndw" 0) 0)))))
+
+;; Exercise the exact skip decisions independently of the stale-zone and codec checks.
+(def- test-stream-topn-skip ((wdir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((sc (kv-sc))
+         (dense (th/check "r60-dense-topn-skip-and-max-span" (check-dense-topn-skip wdir sc)))
+         (finite (th/check "r60-sparse-topn-finite-ties" (check-sparse-topn-ties wdir sc "g4_tie" 3.0)))
+         (nan (th/check "r60-sparse-topn-nan-ties" (check-sparse-topn-ties wdir sc "g4_tie_nan" (s/dw-f64-nan)))))
+    (and (fx= dense 1) (fx= finite 1) (fx= nan 1))))
 
 ;; True iff any filename in xs is a valid reader lease filename (l_<ver>_<hex>.flock).
 (def- has-lease-file-p ((xs (list str))) -> bool
@@ -952,10 +1113,11 @@
          (r2 (es/dw-stream-q1-mmap tdir (f/LOCK-MODE-M2) 0 2 3 4 0 9999 1 0.0 2))
          (r3 (es/dw-stream-q1-mmap-verified tdir (f/LOCK-MODE-M2) 0 2 3 4 0 9999 1 0.0 1))
          (r4 (es/dw-stream-q1-mmap-verified tdir (f/LOCK-MODE-M2) 0 2 3 4 0 9999 1 0.0 2))
+         (r5 (es/dw-stream-q1-uring tdir (f/LOCK-MODE-M2) 0 2 3 4 0 9999 1 0.0))
          (no-lease (not (has-lease-file-p (sys-readdir (pjoin tdir "leases")))))
          (sent-ok (recv-match (515151 t) ((:after 100) nil)))
          (no-stray (recv-match (_x nil) ((:after 0) t))))
-    (and (res/err-p r1) (res/err-p r2) (res/err-p r3) (res/err-p r4) no-lease sent-ok no-stray)))
+    (and (res/err-p r1) (res/err-p r2) (res/err-p r3) (res/err-p r4) (res/err-p r5) no-lease sent-ok no-stray)))
 
 ;; Group 11 (R71 MED-1 + Wave 121): sparse non-fixnum raw keys (crafted + 1-byte flip) and raw-page dlen guard fail closed with 0 lease leaks!
 (def- test-r71-sparse-hostile-and-dlen ((wdir str)) -> i64 (!io !fs !fs-ro !actors !try)
