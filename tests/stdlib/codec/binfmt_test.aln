@@ -15,7 +15,6 @@
 (import macho :as macho)
 (import pe :as pe)
 (import binfmt :as bf)
-(import deflate :as dfl)
 
 ;; ---------------------------------------------------------------------------
 ;; Small pure binary-building helpers (LE & BE)
@@ -904,6 +903,15 @@
             145 45 83 255 91 65 45 91 192 87 138 106 253 62 14 115 64 16 115 19 73 200 222 183 237 64 76 219 110 12 158 4 0)
       (strbuf-new 67))))
 
+;; What (deflate/zlib-compress-level (build-dwarf4-line) 1) returned: one fixed-Huffman block, pinned so that this
+;; program does not have to compile the DEFLATE encoder.
+(def- zlib-dwarf4-line () -> str
+  (strbuf-to-str
+    (push-u8-list
+      (list 120 1 179 99 96 96 96 97 80 1 146 140 140 140 191 249 120 65 20 35 136 7 68 250 197 69 201 12 12 137 5 5 122 137
+            57 121 32 17 6 6 78 38 6 1 7 16 131 129 153 147 209 135 137 7 168 28 0 223 50 6 108)
+      (strbuf-new 61))))
+
 ;; Build a synthetic ELF64 LE whose .debug_line section is SHF_COMPRESSED (0x800): Chdr ch_type ctyp, ch_size csz, payload zpay.
 (def- build-elf-compressed-dwarf ((ctyp i64) (csz i64) (zpay str)) -> str
   (let* ((shstrtab (cat (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0)
@@ -1028,7 +1036,7 @@
                                      (mk-shdr64 18 3 0 0 o-sh5 (len shs-h5) 0 0 1 0))))
          ;; M1: SHF_COMPRESSED zlib and zstd .debug_line + corrupt .debug_line warnings + trailing zero padding + CU isolation
          (raw-dl (build-dwarf4-line))
-         (elf-z (build-elf-compressed-dwarf 1 (len raw-dl) (dfl/zlib-compress-level raw-dl 1)))
+         (elf-z (build-elf-compressed-dwarf 1 (len raw-dl) (zlib-dwarf4-line)))
          (elf-zst (build-elf-compressed-dwarf 2 (fx+ (len raw-dl) 8) (zstd-dwarf4-line)))
          (elf-zst-bad (build-elf-compressed-dwarf 2 (fx+ (len raw-dl) 9) (zstd-dwarf4-line)))
          (elf-bd (build-elf-bad-dwarf))

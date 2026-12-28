@@ -11,7 +11,6 @@
 (import data.parquet_write :as pw)
 (import data.thrift_compact :as tc)
 (import data.columnar_wire :as w)
-(import deflate :as z)
 (import result :as r)
 
 ;; A Thrift i32 value.
@@ -32,6 +31,16 @@
   (cond ((fx<= n 0) "") ((fx= n 1) x)
         (t (let ((h (rep x (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h x))))))
 
+;; Bytes of an even-length lowercase hex string.
+(def- unhex ((h str) (i i64) (sb !strbuf)) -> str
+  (let ((nib (lambda ((c i64)) -> i64 (if (fx< c 58) (fx- c 48) (fx- c 87)))))
+    (if (fx>= i (len h)) (strbuf-to-str sb)
+      (unhex h (fx+ i 2) (strbuf-push-byte! sb (fxor (fxshl (funcall nib (byte h i)) 4) (funcall nib (byte h (fx+ i 1)))))))))
+
+;; A fixed zlib stream given in hex. The streams here are pinned so that this program does not have to compile the
+;; DEFLATE encoder; each one is what deflate/zlib-compress-level returned at level 1 unless its comment says otherwise.
+(def- zlib-hex ((h str)) -> str (unhex h 0 (strbuf-new (fxshr (len h) 1))))
+
 ;; A V1 data page: n entries, value encoding e, RLE levels, uncompressed body.
 (def- page-v1 ((n i64) (e i64) (body str)) -> str
   (cat (enc (fields (list (cons 1 (i32f 0)) (cons 2 (i32f (len body))) (cons 3 (i32f (len body)))
@@ -46,13 +55,12 @@
                     (map)))
        body))
 
-;; A V1 data page whose body is zlib-compressed (for GZIP chunks).
-(def- page-v1-z ((n i64) (e i64) (raw str)) -> str
-  (let ((body (z/zlib-compress-level raw 1)))
-    (cat (enc (fields (list (cons 1 (i32f 0)) (cons 2 (i32f (len raw))) (cons 3 (i32f (len body)))
-                            (cons 5 (fields (list (cons 1 (i32f n)) (cons 2 (i32f e)) (cons 3 (i32f 3)) (cons 4 (i32f 3))) (map))))
-                      (map)))
-         body)))
+;; A V1 data page whose body is a zlib stream of raw bytes (for GZIP chunks).
+(def- page-v1-z ((n i64) (e i64) (raw i64) (body str)) -> str
+  (cat (enc (fields (list (cons 1 (i32f 0)) (cons 2 (i32f raw)) (cons 3 (i32f (len body)))
+                          (cons 5 (fields (list (cons 1 (i32f n)) (cons 2 (i32f e)) (cons 3 (i32f 3)) (cons 4 (i32f 3))) (map))))
+                    (map)))
+       body))
 
 ;; A PLAIN dictionary page of n entries whose body is compressed (raw = uncompressed size).
 (def- dict-page-z ((n i64) (raw i64) (body str)) -> str
@@ -119,11 +127,17 @@
          (read-err? budget (bytes-limit 1048576))
          (match (pq/open budget) ((r/Ok f) (r/ok-p (pq/read f))) (_ nil)))))
 
+;; A zlib stream of 4,194,305 zero bytes: one fixed-Huffman block with a literal 0, 16,256 matches of length 258 at
+;; distance 1 (8 matches fill 13 bytes) and one match of length 256.
+(def- zeros-zlib () -> str
+  (cat (zlib-hex "78016318") (rep (zlib-hex "05a360148c8251300a46c12818") 2032) (zlib-hex "e9000003c10001")))
+
 ;; CRITICAL-1 (dictionary): a zlib dictionary page of 4 MiB zeros may claim up to 8 entries per byte; counts past the
 ;; vector cap, and counts that leave no room for 4-byte lengths, fail cleanly before allocating.
 (def- dict-bomb-ok? () -> bool
-  (let* ((raw 4194305) (body (z/zlib-compress-level (rep (bytes-byte 0) raw) 1)) (sch (schema 6 1 nil))
-         (data (page-v1-z 1 0 (rle-run 1 0 t)))
+  (let* ((raw 4194305) (body (zeros-zlib)) (sch (schema 6 1 nil))
+         ;; The 6 bytes of (rle-run 1 0 t).
+         (data (page-v1-z 1 0 6 (zlib-hex "7801636260606062000000160005")))
          (mk (lambda ((n i64)) -> str (let ((d (dict-page-z n raw body)))
                                         (craft sch 6 (list 1) (list (make-cchunk 1 2 (cat d data) (len d))))))))
     (and (read-err? (mk 33554433) (pq/default-limits)) (read-err? (mk 33554432) (pq/default-limits))
@@ -872,19 +886,20 @@
 (def- little-n-in-guards-ok? () -> bool
   (let* ((d-i32-raw (rep (bytes-u32 7) 256))
          (d-i32 (dict-page 256 d-i32-raw))
-         (d-i32-z (dict-page-z 256 (len d-i32-raw) (z/zlib-compress-level d-i32-raw 1)))
+         (d-i32-z (dict-page-z 256 (len d-i32-raw) (zlib-hex "78016367606018c5a361309a0646661a000012d20701")))
          (d-f64-raw (rep (bytes-u64 4607182418800017408) 256))
          (d-f64 (dict-page 256 d-f64-raw))
-         (d-f64-z (dict-page-z 256 (len d-f64-raw) (z/zlib-compress-level d-f64-raw 1)))
+         (d-f64-z (dict-page-z 256 (len d-f64-raw) (zlib-hex "78016300830ff6a3f4683830308ca683d17c309a0f46f3c168393052ca0100b1d72f10")))
          (trunc-dict-body (cat (bytes-byte 8) (bytes-byte 2)))
+         (trunc-dict-page-z (page-v1-z 1 8 (len trunc-dict-body) (zlib-hex "7801e36002000014000b")))
          (f-i32 (craft (schema 1 0 nil) 1 (list 1)
                        (list (make-cchunk 1 0 (cat d-i32 (page-v1 1 8 trunc-dict-body)) (len d-i32)))))
          (f-i32-z (craft (schema 1 0 nil) 1 (list 1)
-                         (list (make-cchunk 1 2 (cat d-i32-z (page-v1-z 1 8 trunc-dict-body)) (len d-i32-z)))))
+                         (list (make-cchunk 1 2 (cat d-i32-z trunc-dict-page-z) (len d-i32-z)))))
          (f-f64 (craft (schema 5 0 nil) 5 (list 1)
                        (list (make-cchunk 1 0 (cat d-f64 (page-v1 1 8 trunc-dict-body)) (len d-f64)))))
          (f-f64-z (craft (schema 5 0 nil) 5 (list 1)
-                         (list (make-cchunk 1 2 (cat d-f64-z (page-v1-z 1 8 trunc-dict-body)) (len d-f64-z)))))
+                         (list (make-cchunk 1 2 (cat d-f64-z trunc-dict-page-z) (len d-f64-z)))))
          ;; Optional V1 INT32 page with 1-byte truncated RLE def-level section followed by value 0x00000001:
          ;; without the all-max? extent check, byte 0x01 from the value section would be misread as def level 1.
          (f-allmax (craft (schema 1 1 nil) 1 (list 1)
