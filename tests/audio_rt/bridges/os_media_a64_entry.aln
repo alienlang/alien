@@ -1,0 +1,125 @@
+;;; tests/audio_rt/bridges/os_media_a64_entry.aln -- Freestanding AArch64 entry for the permit seqlock litmus.
+;;; Typed Alien-S has no entry point and no call that returns on another stack, so this module encodes the few
+;;; instructions that need one: map the shared block and a stack, clone a real thread for the writer, run the
+;;; reader and exit with its verdict. Everything the litmus checks is in os_media_litmus_s.als.
+(module bridges.os_media_a64_entry
+  (import audio_rt.a64_enc :as a)
+  (import audio_rt.obj_common :as oc)
+  (export entry-object pass-status)
+
+  (data Op (Word (w i64)) (Call (sym i64)))
+
+  ;; Exit status of a passing run. A torn snapshot adds 1 and a missing overlap adds 2, so an exit that never
+  ;; reached the verdict can't look like a pass.
+  (def pass-status () -> i64 70)
+
+  ;; The symbols, in the order of the symbol table after its null entry.
+  (def- symbols () -> (list str) (list "_start" "omg_litmus_init" "omg_litmus_reader" "omg_litmus_writer"))
+
+  ;; Load the system call number into x8 and trap with svc #0 (0xD4000001).
+  (def- syscall ((nr i64)) -> (list Op) (list (Word (a/enc-movz 1 8 nr 0)) (Word 3556769793)))
+
+  ;; Load small constants into x0, x1 and so on.
+  (def- args ((reg i64) (vals (list i64))) -> (list Op)
+    (if (null vals) nil (cons (Word (a/enc-movz 1 reg (car vals) 0)) (args (fx+ reg 1) (cdr vals)))))
+
+  ;; Move a register, with x31 as zero.
+  (def- mov ((rd i64) (rn i64)) -> Op (Word (a/enc-orr-reg 1 rd (a/REG-ZR) rn)))
+
+  ;; Branch over skip instructions when x0 holds a Linux error, -4095 to -1.
+  (def- on-error ((skip i64)) -> (list Op)
+    (list (Word (a/enc-adds-imm 1 (a/REG-ZR) 0 4095 0)) (Word (a/enc-bcond (a/CC-CS) (fx+ skip 1)))))
+
+  ;; The writer thread: run the leaf on its own stack, then end only this thread.
+  (def- writer () -> (list Op)
+    (append (list (mov 0 19) (Call 4)) (append (args 0 (list 0)) (syscall 93))))
+
+  ;; A failed mmap or clone ends the process with status 3.
+  (def- failed () -> (list Op) (append (args 0 (list 3)) (syscall 94)))
+
+  ;; The main thread after clone: run the reader and exit with its verdict.
+  (def- reader () -> (list Op)
+    (append (list (mov 0 19) (Call 3) (Word (a/enc-add-imm 1 0 0 (pass-status) 0))) (syscall 94)))
+
+  ;; Clone with VM, FS, FILES, SIGHAND, THREAD and SYSVSEM (0x50F00) and the top of the mapping as the stack.
+  (def- spawn () -> (list Op)
+    (append (list (Word (a/enc-movz 1 0 3840 0)) (Word (a/enc-movk 1 0 5 1)) (Word (a/enc-add-imm 1 1 19 17 1)))
+            (append (args 2 (list 0 0 0)) (syscall 220))))
+
+  ;; Everything from the entry on: x19 keeps the mapping, a page for the block below 64 KiB of stack.
+  (def- program () -> (list Op)
+    (let* ((tail (append (reader) (append (writer) (failed))))
+           (to-writer (fx+ (len (reader)) 3))
+           (cloned (append (spawn)
+                           (append (list (Word (a/enc-cbz 1 0 to-writer)))
+                                   (append (on-error (fx+ (len (reader)) (len (writer)))) tail))))
+           (setup (append (list (mov 19 0)) (append (args 1 (list 25000 500)) (list (Call 2)))))
+           (after (append setup cloned))
+           (map-args (append (args 0 (list 0 4096 3 34 0 0))
+                             (list (Word (a/enc-movk 1 1 1 1)) (Word (a/enc-movn 1 4 0 0))))))
+      (append map-args
+              (append (syscall 222)
+                      (append (on-error (fx- (len after) (len (failed)))) after)))))
+
+  ;; Emit the text, leaving zero displacements in the calls (BL, 0x94000000).
+  (def- push-text! ((out !strbuf) (ops (list Op))) -> !strbuf
+    (if (null ops) out
+      (push-text! (a/emit-u32! out (match (car ops) ((Word w) w) ((Call _) 2483027968))) (cdr ops))))
+
+  ;; Emit one R_AARCH64_CALL26 (283) for each call.
+  (def- push-relocs! ((out !strbuf) (ops (list Op)) (off i64)) -> !strbuf
+    (cond ((null ops) out)
+          (t (match (car ops)
+               ((Word _) (push-relocs! out (cdr ops) (fx+ off 4)))
+               ((Call sym)
+                (let (((o !strbuf) (oc/push-u64! (oc/push-u32! (oc/push-u32! (oc/push-u64! out off) 283) sym) 0)))
+                  (push-relocs! o (cdr ops) (fx+ off 4))))))))
+
+  ;; Emit global symbols. Only _start, the first, is defined, at the start of section 1.
+  (def- push-symbols! ((out !strbuf) (names (list str)) (name-off i64) (sec i64)) -> !strbuf
+    (if (null names) out
+      (let (((o !strbuf) (oc/push-u16! (oc/push-u16! (oc/push-u32! out name-off) 16) sec)))
+        (push-symbols! (oc/push-zeros! o 16) (cdr names) (fx+ name-off (fx+ (len (car names)) 1)) 0))))
+
+  ;; Join the names, each one ending in a zero byte.
+  (def- push-names! ((out !strbuf) (names (list str))) -> !strbuf
+    (if (null names) out (push-names! (strbuf-push-byte! (strbuf-push-str! out (car names)) 0) (cdr names))))
+
+  ;; Section names, which share the string table with the symbols.
+  (def- section-names () -> (list str) (list ".text" ".rela.text" ".symtab" ".strtab"))
+
+  ;; Emit one section header. Name is an offset in the string table.
+  (def- push-section! ((out !strbuf) (name i64) (type i64) (flags i64) (off i64) (size i64) (link i64) (info i64) (align i64) (entry i64)) -> !strbuf
+    (let* (((o1 !strbuf) (oc/push-u64! (oc/push-u32! (oc/push-u32! out name) type) flags))
+           ((o2 !strbuf) (oc/push-u64! (oc/push-u64! (oc/push-u64! o1 0) off) size))
+           ((o3 !strbuf) (oc/push-u32! (oc/push-u32! o2 link) info)))
+      (oc/push-u64! (oc/push-u64! o3 align) entry)))
+
+  ;; The ELF64 header of a relocatable AArch64 object with five sections, the last one holding all names.
+  (def- push-header! ((out !strbuf) (sections i64)) -> !strbuf
+    (let* (((o1 !strbuf) (oc/push-zeros! (oc/push-u32! (strbuf-push-str! (strbuf-push-byte! out 127) "ELF") 65794) 8))
+           ((o2 !strbuf) (oc/push-u32! (oc/push-u16! (oc/push-u16! o1 1) 183) 1))
+           ((o3 !strbuf) (oc/push-u32! (oc/push-u64! (oc/push-zeros! o2 16) sections) 0))
+           ((o4 !strbuf) (oc/push-u16! (oc/push-u16! (oc/push-u16! o3 64) 0) 0)))
+      (oc/push-u16! (oc/push-u16! (oc/push-u16! o4 64) 5) 4)))
+
+  ;; The entry as a relocatable object that defines _start and imports the three litmus leaves.
+  (def entry-object () -> str
+    (let* ((ops (program))
+           (sym-names (strbuf-to-str (push-names! (oc/push-zeros! (strbuf-new 64) 1) (symbols))))
+           (name (len sym-names))
+           (names (strbuf-to-str (push-names! (strbuf-push-str! (strbuf-new 128) sym-names) (section-names))))
+           (relocs (strbuf-to-str (push-relocs! (strbuf-new 96) ops 0)))
+           (text (oc/align-up (fx* 4 (len ops)) 8))
+           (rela-off (fx+ 64 text))
+           (sym-off (fx+ rela-off (len relocs)))
+           (sym-size (fx* 24 (fx+ 1 (len (symbols)))))
+           (str-off (fx+ sym-off sym-size))
+           (sections (oc/align-up (fx+ str-off (len names)) 8))
+           ((o1 !strbuf) (oc/pad-to! (push-text! (push-header! (strbuf-new 1024) sections) ops) rela-off))
+           ((o2 !strbuf) (push-symbols! (oc/push-zeros! (strbuf-push-str! o1 relocs) 24) (symbols) 1 1))
+           ((o3 !strbuf) (oc/push-zeros! (oc/pad-to! (strbuf-push-str! o2 names) sections) 64))
+           ((o4 !strbuf) (push-section! o3 name 1 6 64 text 0 0 4 0))
+           ((o5 !strbuf) (push-section! o4 (fx+ name 6) 4 0 rela-off (len relocs) 3 1 8 24))
+           ((o6 !strbuf) (push-section! o5 (fx+ name 17) 2 0 sym-off sym-size 4 1 8 24)))
+      (strbuf-to-str (push-section! o6 (fx+ name 25) 3 0 str-off (len names) 0 0 1 0)))))

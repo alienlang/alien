@@ -1,0 +1,50 @@
+;;; tests/audio_rt/bridges/os_media_threads.aln -- Second threads for os_media_gate_driver.aln.
+;;; Built as a --lib object, so its callbacks can run on foreign pthreads. The litmus thread runs the Typed
+;;; Alien-S writer. The ring thread produces through the public C API while the driver consumes. Flags that
+;;; cross threads go through the acquire and release leaves in os_media_litmus_s.als.
+
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-writer "omg_litmus_writer" ((ctx c-ptr)) -> i64)
+(extern-c c-load "omg_load_acq" ((p c-ptr) (i i64)) -> i64)
+(extern-c c-store "omg_store_rel" ((p c-ptr) (i i64) (v i64)) -> i64)
+(extern-c c-produce "adsp_os_media_ring_produce" ((ring c-ptr) (tup c-ptr) (src c-ptr) (n u32) (now u64) (block u64)) -> i32)
+
+;; Run the litmus writer over the shared block.
+(def- litmus ((ctx int)) -> int !ffi (c-writer ctx) 0)
+
+;; Offer one block until the ring takes it. Only a full ring is worth another try, so return its last result.
+(def- offer ((ring int) (tup int) (src int)) -> i64 !ffi
+  (let ((rc (c-produce ring tup src 960 1000 20)))
+    (if (fx= rc 3) (offer ring tup src) rc)))
+
+;; Produce blocks seq to n, marking the first, middle and last samples with the sequence number.
+(def- produce ((ring int) (tup int) (src int) (seq i64) (n i64)) -> i64 !ffi
+  (if (fx= seq n) 0
+    (progn
+      (ffi-write-f32 src 0 (f64 (fxand seq 65535)))
+      (ffi-write-f32 src 1920 (f64 (fxand (fx* seq 7) 65535)))
+      (ffi-write-f32 src 3836 (f64 (fxshr seq 16)))
+      (let ((rc (offer ring tup src)))
+        (if (fx= rc 0) (produce ring tup src (fx+ seq 1) n) rc)))))
+
+;; Wait until the driver sets word 0.
+(def- wait-go ((ctl int)) -> i64 !ffi (if (fx= (c-load ctl 0) 0) (wait-go ctl) 0))
+
+;; Ring producer. The control block holds go, a failed result, the block count, then the ring, tuple and
+;; samples pointers. A failed result goes to word 1, so the driver stops instead of waiting for more blocks.
+(def- ring-producer ((ctl int)) -> int !ffi
+  (wait-go ctl)
+  (let ((rc (produce (ffi-read-ptr ctl 24) (ffi-read-ptr ctl 32) (ffi-read-ptr ctl 40) 0 (ffi-read-i64 ctl 16))))
+    (if (not (fx= rc 0)) (c-store ctl 1 rc))
+    0))
+
+;; Start the litmus writer over ctx and store its thread handle at th.
+(def start-litmus ((ctx int) (th int)) -> i64 !ffi
+  (c-create th 0 (ffi-callback litmus ((p c-ptr)) -> c-ptr) ctx))
+
+;; Start the ring producer over ctl and store its thread handle at th.
+(def start-ring ((ctl int) (th int)) -> i64 !ffi
+  (c-create th 0 (ffi-callback ring-producer ((p c-ptr)) -> c-ptr) ctl))
+
+(export-c "omg_start_litmus" start-litmus ((ctx c-ptr) (th c-ptr)) -> i32)
+(export-c "omg_start_ring" start-ring ((ctl c-ptr) (th c-ptr)) -> i32)

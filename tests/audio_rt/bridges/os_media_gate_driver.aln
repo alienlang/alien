@@ -1,0 +1,398 @@
+;;; tests/audio_rt/bridges/os_media_gate_driver.aln -- Runtime checks of the AlienOS os.media gate on the host.
+;;; studio/cross_pillar_test.aln links it with the production gate, the emitted mixer and voice-capture C11
+;;; kernels, os_media_litmus_s.als and os_media_threads.aln. It drives them only through their public C API: expiry
+;;; and retry exhaustion, ring drops and index wrap, the four revocation windows, both kernels, slot scrubbing,
+;;; the seqlock litmus and 50,000 concurrent ring handoffs. It prints ten lines of voice-capture sample bits,
+;;; which the test compares with Wasm, and then X64_GATE_OK. A failed check stops it with a message.
+;;; The offsets below come from adsp_os_media_gate.h. adsp_os_media_gate.c asserts them for every target when it's
+;;; compiled, including every field of the permit tuple and snapshot.
+
+(import audio_rt.f32_exact :as fe)
+
+(extern-c c-memalign "posix_memalign" ((out c-ptr) (align u64) (size u64)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+(extern-c g-permit-init "adsp_os_media_permit_init" ((shm c-ptr)) -> void)
+(extern-c g-publish "adsp_os_media_permit_publish"
+          ((shm c-ptr) (tup c-ptr) (expires u64) (gen u64) (valid u64) (rail u64)) -> void)
+(extern-c g-valid "adsp_os_media_permit_read_valid" ((shm c-ptr) (tup c-ptr) (now u64) (block u64) (snap c-ptr)) -> i32)
+(extern-c g-ring-init "adsp_os_media_ring_init" ((ring c-ptr) (shm c-ptr)) -> i32)
+(extern-c g-occupancy "adsp_os_media_ring_occupancy" ((ring c-ptr)) -> u64)
+(extern-c g-dropped "adsp_os_media_ring_dropped" ((ring c-ptr)) -> u64)
+(extern-c g-produce "adsp_os_media_ring_produce" ((ring c-ptr) (tup c-ptr) (src c-ptr) (n u32) (now u64) (block u64)) -> i32)
+(extern-c g-produce-ex "adsp_os_media_ring_produce_ex"
+          ((ring c-ptr) (tup c-ptr) (src c-ptr) (n u32) (now u64) (block u64) (hook c-ptr) (ctx c-ptr)) -> i32)
+(extern-c g-consume "adsp_os_media_ring_consume"
+          ((ring c-ptr) (tup c-ptr) (now u64) (block u64) (out c-ptr) (n c-ptr) (validity c-ptr)) -> i32)
+(extern-c g-process "adsp_os_media_consume_and_process"
+          ((ring c-ptr) (tup c-ptr) (now u64) (block u64) (far c-ptr) (cap u32) (speaker c-ptr) (send c-ptr) (n c-ptr)
+           (kernel c-ptr) (slab c-ptr) (hook c-ptr) (ctx c-ptr)) -> i32)
+(extern-c mix-max "adsp_os_media_mixer_max_frames" () -> u32)
+(extern-c mix-latency "adsp_os_media_mixer_latency_frames" () -> u32)
+(extern-c mix-bytes "adsp_os_media_mixer_slab_bytes" () -> u32)
+(extern-c mix-align "adsp_os_media_mixer_slab_align" () -> u32)
+(extern-c mix-init "adsp_os_media_mixer_init" ((slab c-ptr) (rate u32)) -> i32)
+(extern-c mix-process "adsp_os_media_mixer_process" ((slab c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
+(extern-c vc-max "adsp_os_media_voice_cap_max_frames" () -> u32)
+(extern-c vc-latency "adsp_os_media_voice_cap_latency_frames" () -> u32)
+(extern-c vc-bytes "adsp_os_media_voice_cap_slab_bytes" () -> u32)
+(extern-c vc-align "adsp_os_media_voice_cap_slab_align" () -> u32)
+(extern-c vc-init "adsp_os_media_voice_cap_init" ((slab c-ptr) (rate u32)) -> i32)
+(extern-c vc-process "adsp_os_media_voice_cap_process" ((slab c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
+(extern-c l-init "omg_litmus_init" ((ctx c-ptr) (last i64) (min-reads i64)) -> i64)
+(extern-c l-reader "omg_litmus_reader" ((ctx c-ptr)) -> i64)
+(extern-c l-load "omg_load_acq" ((p c-ptr) (i i64)) -> i64)
+(extern-c l-store "omg_store_rel" ((p c-ptr) (i i64) (v i64)) -> i64)
+(extern-c start-litmus "omg_start_litmus" ((ctx c-ptr) (th c-ptr)) -> i32)
+(extern-c start-ring "omg_start_ring" ((ctl c-ptr) (th c-ptr)) -> i32)
+
+(defmacro frames () 960)
+(defmacro channel-bytes () 3840)
+(defmacro ring-bytes () 15744)
+(defmacro u64-max () 18446744073709551615)
+(defmacro ring-blocks () 50000)
+
+;; Result codes of the gate.
+(defmacro rc-ok () 0)
+(defmacro rc-muted-pre () 1)
+(defmacro rc-muted-post () 2)
+(defmacro rc-dropped () 3)
+(defmacro rc-empty () 4)
+(defmacro rc-arg () -1)
+
+;; One permit page and ring with their tuple, and the caller's buffers. The words after the tuple take the
+;; frame count, the validity and the hook's own arguments.
+(struct Gate (shm int) (ring int) (tup int) (n int) (validity int) (hook int)
+             (src int) (dst int) (far int) (speaker int) (send int))
+
+;; Stop with a message when a check fails.
+(def- check ((ok bool) (msg str)) -> i64 (if ok 0 (error (cat "FAIL: " msg))))
+
+;; Zeroed memory with at least 128-byte alignment.
+(def- alloc ((bytes i64) (align i64)) -> int !ffi
+  (let* ((a (if (fx< align 128) 128 align))
+         (size (fx* a (fx/ (fx+ bytes (fx- a 1)) a)))
+         (cell (c-calloc 1 8))
+         (rc (c-memalign cell a size))
+         (p (if (fx= rc 0) (ffi-read-ptr cell 0) 0)))
+    (c-free cell)
+    (check (and (not (= p 0)) (= (mod p a) 0)) "aligned allocation")
+    (ffi-memset p 0 size)
+    p))
+
+;; Write the remaining tuple words.
+(def- write-words ((tup int) (words (list i64))) -> i64 !ffi
+  (if (null words) 0 (progn (ffi-write-i64 tup 0 (car words)) (write-words (+ tup 8) (cdr words)))))
+
+;; Lay out one gate in one allocation, with an initialized ring and a permit page that is still revoked.
+(def- new-gate ((words (list i64))) -> Gate !ffi
+  (let* ((b (alloc (fx+ (fx+ (ring-bytes) 512) (fx* 5 (channel-bytes))) 128))
+         (tup (+ b (fx+ 128 (ring-bytes))))
+         (audio (+ b (fx+ 512 (ring-bytes)))))
+    (write-words tup words)
+    (g-permit-init b)
+    (check (fx= (g-ring-init (+ b 128) b) (rc-ok)) "ring init")
+    (make-gate b (+ b 128) tup (+ tup 48) (+ tup 52) (+ tup 56) audio (+ audio (channel-bytes))
+               (+ audio (fx* 2 (channel-bytes))) (+ audio (fx* 3 (channel-bytes))) (+ audio (fx* 4 (channel-bytes))))))
+
+;; Write v, rounded to 32 bits, to every sample of a channel from i on.
+(def- fill ((p int) (v f64) (i i64)) -> i64 !ffi
+  (if (fx= i (frames)) 0 (progn (ffi-write-f32 p (fx* 4 i) v) (fill p v (fx+ i 1)))))
+
+;; True when every sample from i on has exactly these bits.
+(def- all-bits ((p int) (bits i64) (i i64)) -> bool !ffi
+  (or (fx= i (frames)) (and (fx= (ffi-read-u32 p (fx* 4 i)) bits) (all-bits p bits (fx+ i 1)))))
+
+;; True when a channel holds v throughout. For 0.0 that means positive zero.
+(def- holds ((p int) (v f64)) -> bool !ffi (all-bits p (fe/f32-bits v) 0))
+
+;; Publish a permit for the gate's own tuple.
+(def- publish ((g Gate) (expires int) (gen i64) (live i64)) -> i64 !ffi
+  (g-publish (Gate-shm g) (Gate-tup g) expires gen live live) 0)
+
+;; Check the permit against the gate's tuple.
+(def- valid ((g Gate) (now int) (block i64)) -> i64 !ffi (g-valid (Gate-shm g) (Gate-tup g) now block 0))
+
+;; Produce the block in src at time now.
+(def- produce ((g Gate) (now i64)) -> i64 !ffi
+  (g-produce (Gate-ring g) (Gate-tup g) (Gate-src g) (frames) now 20))
+
+;; Consume into dst at time now, leaving the count and validity in the gate. All three outputs first get values
+;; that no check accepts, so an output that this call doesn't write can't pass with what an earlier one left.
+(def- consume ((g Gate) (now i64)) -> i64 !ffi
+  (ffi-memset (Gate-n g) 165 4)
+  (ffi-memset (Gate-validity g) 165 4)
+  (ffi-memset (Gate-dst g) 165 (channel-bytes))
+  (g-consume (Gate-ring g) (Gate-tup g) now 20 (Gate-dst g) (Gate-n g) (Gate-validity g)))
+
+;; Consume one block without a kernel, so the speaker gets far and the send gets the capture.
+(def- pass-through ((g Gate) (now i64) (hook int)) -> i64 !ffi
+  (g-process (Gate-ring g) (Gate-tup g) now 20 (Gate-far g) (frames) (Gate-speaker g) (Gate-send g) (Gate-n g)
+             0 0 hook (Gate-hook g)))
+
+;; True when the last consume reported this validity.
+(def- validity-is ((g Gate) (v i64)) -> bool !ffi (fx= (ffi-read-u32 (Gate-validity g) 0) v))
+
+;; True when the last consume reported this frame count.
+(def- count-is ((g Gate) (n i64)) -> bool !ffi (fx= (ffi-read-u32 (Gate-n g) 0) n))
+
+;; ---- 1. Expiry and retry exhaustion ----
+
+;; Expiry sums that overflow fail, the last covered millisecond passes, and a stalled writer fails closed.
+(def- t-expiry ((g Gate)) -> i64 !ffi
+  (publish g (u64-max) 1 1)
+  (check (fx= (valid g (- (u64-max) 10) 20) 0) "expiry overflow must reject")
+  (publish g 1000 2 1)
+  (check (fx= (valid g 980 20) 1) "exact expiry boundary ok")
+  (check (fx= (valid g 981 20) 0) "past expiry boundary must reject")
+  (ffi-write-u64 (Gate-shm g) 0 1)
+  (check (fx= (valid g 100 20) 0) "odd stalled seq must fail closed")
+  (ffi-write-u64 (Gate-shm g) 0 2)
+  0)
+
+;; ---- 2. Paused consumer, full ring and index wrap ----
+
+;; The level of block b, one of four that differ.
+(def- level ((b i64)) -> f64 (f64* 0.1 (f64 (fx+ b 1))))
+
+;; Fill the ring with blocks b to 3.
+(def- fill-ring ((g Gate) (b i64)) -> i64 !ffi
+  (if (fx= b 4) 0
+    (progn (fill (Gate-src g) (level b) 0)
+           (check (fx= (produce g (fx+ 1000 (fx* 20 b))) (rc-ok)) "produce blocks 0 to 3")
+           (fill-ring g (fx+ b 1)))))
+
+;; Drain blocks b to 3 and check that each one is intact and in order.
+(def- drain-ring ((g Gate) (b i64)) -> i64 !ffi
+  (if (fx= b 4) 0
+    (progn (check (fx= (consume g 1000) (rc-ok)) "consume blocks 0 to 3")
+           (check (and (count-is g (frames)) (validity-is g 1) (holds (Gate-dst g) (level b)))
+                  "queued blocks intact and in order")
+           (drain-ring g (fx+ b 1)))))
+
+;; A full ring drops new blocks and counts them, never overwriting, and indexes wrap at 2^64.
+(def- t-ring ((g Gate)) -> i64 !ffi
+  (publish g 100000 5 1)
+  (fill-ring g 0)
+  (check (and (= (g-occupancy (Gate-ring g)) 4) (= (g-dropped (Gate-ring g)) 0)) "four queued, none dropped")
+  (fill (Gate-src g) 0.99 0)
+  (check (fx= (produce g 1080) (rc-dropped)) "drop the fifth block")
+  (check (fx= (produce g 1100) (rc-dropped)) "drop the sixth block")
+  (check (= (g-dropped (Gate-ring g)) 2) "two blocks dropped")
+  (drain-ring g 0)
+  (check (and (fx= (consume g 1000) (rc-empty)) (count-is g 0) (validity-is g 0)) "drained ring is empty")
+  (ffi-write-u64 (Gate-ring g) 0 (u64-max))
+  (ffi-write-u64 (Gate-ring g) 128 (u64-max))
+  (fill (Gate-src g) 0.42 0)
+  (check (fx= (produce g 1000) (rc-ok)) "produce across the index wrap")
+  (check (= (g-occupancy (Gate-ring g)) 1) "one queued with head 0 and tail 2^64 - 1")
+  (check (and (fx= (consume g 1000) (rc-ok)) (holds (Gate-dst g) 0.42)) "consume across the index wrap")
+  (check (= (g-occupancy (Gate-ring g)) 0) "empty after the wrap"))
+
+;; ---- 3. The four revocation windows ----
+
+;; The hook's arguments are the permit page, the tuple, the next generation and whether to grant again.
+(def- set-hook ((g Gate) (gen i64) (regrant i64)) -> i64 !ffi
+  (let ((h (Gate-hook g)))
+    (ffi-write-ptr h 0 (Gate-shm g)) (ffi-write-ptr h 8 (Gate-tup g))
+    (ffi-write-i64 h 16 gen) (ffi-write-i64 h 24 regrant) 0))
+
+;; Revoke from inside the gate, then grant again under a later generation when asked.
+(def- revoke ((h int)) -> i64 !ffi
+  (let ((shm (ffi-read-ptr h 0)) (tup (ffi-read-ptr h 8)) (gen (ffi-read-i64 h 16)))
+    (g-publish shm tup 0 gen 0 0)
+    (if (not (fx= (ffi-read-i64 h 24) 0)) (g-publish shm tup 100000 (fx+ gen 1) 1 1))
+    0))
+
+;; The next consume must be muted: a whole block of zeros without validity.
+(def- expect-muted ((g Gate) (msg str)) -> i64 !ffi
+  (check (and (fx= (consume g 1000) (rc-muted-pre)) (count-is g (frames)) (validity-is g 0) (holds (Gate-dst g) 0.0)) msg))
+
+;; Revoke before the copy, during it, before the callback, and inside the one block already in flight.
+(def- t-revocation ((g Gate)) -> i64 !ffi
+  (let ((hook (ffi-callback revoke ((p c-ptr)) -> void)))
+    (publish g 0 6 0)
+    (fill (Gate-src g) 0.5 0)
+    (check (fx= (produce g 1000) (rc-muted-pre)) "revoked before the copy")
+    (expect-muted g "block revoked before the copy is zero")
+    (publish g 100000 10 1)
+    (set-hook g 11 1)
+    (check (fx= (g-produce-ex (Gate-ring g) (Gate-tup g) (Gate-src g) (frames) 1000 20 hook (Gate-hook g)) (rc-muted-post))
+           "revoked and granted again during the copy")
+    (expect-muted g "block revoked during the copy is zero")
+    (publish g 100000 20 1)
+    (check (fx= (produce g 1000) (rc-ok)) "produce before the callback revocation")
+    (publish g 0 21 0)
+    (fill (Gate-far g) 0.25 0)
+    (fill (Gate-send g) 0.5 0)
+    (check (fx= (pass-through g 1000 0) (rc-muted-pre)) "revoked before the callback")
+    (check (and (holds (Gate-send g) 0.0) (holds (Gate-speaker g) 0.25)) "zero send and intact speaker after revocation")
+    (publish g 100000 30 1)
+    (check (fx= (produce g 1000) (rc-ok)) "first block in flight")
+    (check (fx= (produce g 1020) (rc-ok)) "second block in flight")
+    (set-hook g 31 0)
+    (check (fx= (pass-through g 1000 hook) (rc-ok)) "the block in flight completes")
+    (check (holds (Gate-send g) 0.5) "the block in flight keeps its samples")
+    (check (fx= (pass-through g 1020 0) (rc-muted-pre)) "the next callback is muted")
+    (check (holds (Gate-send g) 0.0) "the next callback sends zeros")))
+
+;; ---- 4. Mixer ----
+
+;; Point table entries i to n at consecutive channels.
+(def- point ((table int) (audio int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn (ffi-write-ptr table (fx* 8 i) (+ audio (fx* i (channel-bytes)))) (point table audio (fx+ i 1) n))))
+
+;; Fill eight inputs with 0.8 on the left and -0.8 on the right.
+(def- fill-sources ((audio int) (c i64)) -> i64 !ffi
+  (if (fx= c 8) 0
+    (progn (fill (+ audio (fx* c (channel-bytes))) (if (fx= (fxand c 1) 1) -0.8 0.8) 0) (fill-sources audio (fx+ c 1)))))
+
+;; True when both sides are at the limiter's ceiling with the right signs.
+(def- limited ((l int) (r int) (i i64)) -> bool !ffi
+  (or (fx= i (frames))
+      (let ((a (ffi-read-f32 l (fx* 4 i))) (b (ffi-read-f32 r (fx* 4 i))))
+        (and (f64< 0.9 a) (f64< a 0.9501) (f64< b -0.9) (f64< -0.9501 b) (limited l r (fx+ i 1))))))
+
+;; Four loud stereo sources come out limited, without latency.
+(def- t-mixer () -> i64 !ffi
+  (check (and (fx= (mix-max) (frames)) (fx= (mix-latency) 0)) "mixer frame limit and latency")
+  (let* ((slab (alloc (mix-bytes) (mix-align)))
+         (audio (alloc (fx* 10 (channel-bytes)) 128))
+         (table (alloc 80 128))
+         (out (+ audio (fx* 8 (channel-bytes)))))
+    (check (fx= (mix-init slab 48000) 0) "mixer init")
+    (fill-sources audio 0)
+    (point table audio 0 10)
+    (check (fx= (mix-process slab table (+ table 64) (frames)) 0) "mixer process")
+    (check (limited out (+ out (channel-bytes)) 0) "mixer output limited to 0.95")
+    (c-free table) (c-free audio) (c-free slab) 0))
+
+;; ---- 5. Voice capture ----
+
+;; Capture, far end and validity for frame t, with each step rounded as 32-bit C arithmetic rounds it.
+(def- voice-input ((audio int) (t0 i64) (i i64)) -> i64 !ffi
+  (if (fx= i (frames)) 0
+    (let* ((k (fx+ t0 i))
+           (far (fe/f32-round (f64/ (f64- (f64 (fxmod k 160)) 79.5) 320.0)))
+           (tone (fe/f32-round (f64/ (f64- (f64 (fxmod k 68)) 33.5) 96.0)))
+           (echo (fe/f32-round (f64* (fe/f32-round 0.15) far))))
+      (ffi-write-f32 audio (fx* 4 i) (f64+ tone echo))
+      (ffi-write-f32 audio (fx+ (channel-bytes) (fx* 4 i)) far)
+      (ffi-write-f32 audio (fx+ (fx* 2 (channel-bytes)) (fx* 4 i)) 1.0)
+      (voice-input audio t0 (fx+ i 1)))))
+
+;; Count send samples above 1e-4, or return -1 when either output holds a NaN.
+(def- count-sent ((speaker int) (send int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i (frames)) n
+    (let ((a (ffi-read-f32 speaker (fx* 4 i))) (b (ffi-read-f32 send (fx* 4 i))))
+      (cond ((not (and (f64= a a) (f64= b b))) -1)
+            (t (count-sent speaker send (fx+ i 1) (if (or (f64< 0.0001 b) (f64< b -0.0001)) (fx+ n 1) n)))))))
+
+;; Eight lowercase hex digits, starting from the digit at bit shift.
+(def- hex ((u i64) (shift i64)) -> str
+  (if (fx< shift 0) ""
+    (let ((d (fxand (fxshr u shift) 15))) (cat (sub "0123456789abcdef" d (fx+ d 1)) (hex u (fx- shift 4))))))
+
+;; The bits of sample i, with every NaN shown as the default one.
+(def- sample-hex ((p int) (i i64)) -> str !ffi
+  (let ((u (ffi-read-u32 p (fx* 4 i)))) (hex (if (fx> (fxand u 2147483647) 2139095040) 2143289344 u) 28)))
+
+;; Process blocks b to 9 with state carried across them, print their end samples, and count what was sent.
+(def- voice-blocks ((slab int) (table int) (audio int) (b i64) (sent i64)) -> i64 (!ffi !io)
+  (if (fx= b 10) sent
+    (let* ((speaker (+ audio (fx* 3 (channel-bytes)))) (send (+ audio (fx* 4 (channel-bytes))))
+           (_i (voice-input audio (fx* b (frames)) 0))
+           (_p (check (fx= (vc-process slab table (+ table 24) (frames)) 0) "voice capture process"))
+           (n (count-sent speaker send 0 0)))
+      (check (fx>= n 0) "voice capture output has no NaN")
+      (print (cat (sample-hex speaker 0) " " (sample-hex send 0) " " (sample-hex speaker 959) " " (sample-hex send 959)))
+      (voice-blocks slab table audio (fx+ b 1) (fx+ sent n)))))
+
+;; Ten blocks give audible output, and a block without validity sends exact zeros but still plays the far end.
+(def- t-voice () -> i64 (!ffi !io)
+  (check (and (fx= (vc-max) (frames)) (fx= (vc-latency) 608)) "voice capture frame limit and latency")
+  (let* ((slab (alloc (vc-bytes) (vc-align)))
+         (audio (alloc (fx* 5 (channel-bytes)) 128))
+         (table (alloc 40 128)))
+    (check (fx= (vc-init slab 48000) 0) "voice capture init")
+    (point table audio 0 5)
+    (check (fx> (voice-blocks slab table audio 0 0) 1000) "voice capture sent denoised samples")
+    (fill audio 0.7 0) (fill (+ audio (channel-bytes)) 0.3 0) (fill (+ audio (fx* 2 (channel-bytes))) 0.0 0)
+    (check (fx= (vc-process slab table (+ table 24) (frames)) 0) "voice capture process without validity")
+    (check (holds (+ audio (fx* 4 (channel-bytes))) 0.0) "kernel mute sends exact zeros")
+    (let ((last (ffi-read-f32 audio (fx+ (fx* 3 (channel-bytes)) (fx* 4 959)))))
+      (check (and (f64< 0.29999 last) (f64< last 0.30001)) "speaker unaffected by the capture mute"))
+    (c-free table) (c-free audio) (c-free slab) 0))
+
+;; ---- 6. Hardening ----
+
+;; The real kernel behind a function pointer.
+(def- voice-kernel ((slab int) (in int) (out int) (n i64)) -> i64 !ffi (vc-process slab in out n))
+
+;; A zero block length fails closed, a kernel needs a slab, and a consumed slot keeps none of its samples.
+(def- t-hardening ((g Gate)) -> i64 !ffi
+  (publish g 100000 99 1)
+  (check (fx= (valid g 100 0) 0) "zero block length must fail closed")
+  (check (fx= (g-process (Gate-ring g) (Gate-tup g) 100 20 (Gate-far g) (frames) (Gate-speaker g) (Gate-send g) (Gate-n g)
+                         (ffi-callback voice-kernel ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32) 0 0 0)
+              (rc-arg)) "a kernel without a slab is an argument error")
+  (fill (Gate-src g) 0.75 0)
+  (check (fx= (produce g 100) (rc-ok)) "produce before the scrub check")
+  (let ((slot (+ (Gate-ring g) (fx+ 272 (fx* 3864 (fxand (ffi-read-u8 (Gate-ring g) 128) 3))))))
+    (check (holds (+ slot 24) 0.75) "queued slot holds the block")
+    (check (and (fx= (consume g 100) (rc-ok)) (validity-is g 1)) "consume before the scrub check")
+    (check (and (holds (+ slot 24) 0.0) (fx= (ffi-read-u32 slot 20) 0)) "consumed slot must be scrubbed")))
+
+;; ---- 7. Concurrency ----
+
+;; Wait for the thread whose handle is at th.
+(def- join ((th int)) -> i64 !ffi (check (fx= (c-join (ffi-read-u64 th 0) 0) 0) "thread join"))
+
+;; Read snapshots while another thread publishes 80,000 generations.
+(def- t-litmus () -> i64 !ffi
+  (let ((ctx (alloc 640 128)) (th (c-calloc 1 8)))
+    (l-init ctx 80000 1000)
+    (check (fx= (start-litmus ctx th) 0) "start the litmus writer")
+    (let ((verdict (l-reader ctx)))
+      (join th) (c-free th)
+      (check (not (fx= verdict 1)) "x86-64 seqlock torn or mixed-generation snapshot")
+      (check (fx= verdict 0) "x86-64 litmus had too little overlap"))
+    (c-free ctx) 0))
+
+;; Consume blocks seq on, each of which must be next in order with all three of its marks.
+(def- consume-all ((g Gate) (ctl int) (seq i64)) -> i64 !ffi
+  (if (fx= seq (ring-blocks)) 0
+    (let ((rc (consume g 1000)) (dst (Gate-dst g)))
+      (cond
+        ((fx= rc (rc-empty))
+         (progn (check (fx= (l-load ctl 1) 0) "ring stress producer result") (consume-all g ctl seq)))
+        (t (progn
+             (check (and (fx= rc (rc-ok)) (count-is g (frames)) (validity-is g 1)) "ring stress consume")
+             (check (and (f64= (ffi-read-f32 dst 0) (f64 (fxand seq 65535)))
+                         (f64= (ffi-read-f32 dst 1920) (f64 (fxand (fx* seq 7) 65535)))
+                         (f64= (ffi-read-f32 dst 3836) (f64 (fxshr seq 16)))) "ring stress order and samples")
+             (consume-all g ctl (fx+ seq 1))))))))
+
+;; Hand 50,000 blocks from another thread through the four slots.
+(def- t-ring-stress () -> i64 !ffi
+  (let ((g (new-gate (list 9 4 11 12 13 14))) (ctl (alloc 64 128)) (th (c-calloc 1 8)))
+    (publish g 999999 1 1)
+    (ffi-write-i64 ctl 16 (ring-blocks))
+    (ffi-write-ptr ctl 24 (Gate-ring g)) (ffi-write-ptr ctl 32 (Gate-tup g)) (ffi-write-ptr ctl 40 (Gate-src g))
+    (check (fx= (start-ring ctl th) 0) "start the ring producer")
+    (l-store ctl 0 1)
+    (consume-all g ctl 0)
+    (join th) (c-free th)
+    (check (= (g-occupancy (Gate-ring g)) 0) "ring stress ends empty")
+    (c-free ctl) (c-free (Gate-shm g)) 0))
+
+;; Run every group in order. Any failure raises an error, so reaching the last line means all of them passed.
+(def main () -> i64 (!io !ffi)
+  (let ((g (new-gate (list 1 4 10 1 2 1))))
+    (t-expiry g) (t-ring g) (t-revocation g) (t-mixer) (t-voice) (t-hardening g)
+    (c-free (Gate-shm g))
+    (t-litmus) (t-ring-stress)
+    (print "X64_GATE_OK")
+    0))
