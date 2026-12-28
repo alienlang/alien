@@ -1,11 +1,11 @@
 ;;; Give the Android host mocks the heap of Android 11 on arm64: every pointer from malloc and calloc carries the
-;;; 0xb4 top byte, and free takes only a pointer that kept it. The linker's --wrap option routes the libc calls and
-;;; main here. AArch64 ignores the top byte of an address. On x86-64, the android_tbi_s.aln handlers emulate that.
+;;; 0xb4 top byte, and free takes only a pointer that kept it. The linker wraps the libc calls and selects this
+;;; entry point for the tagged tests. AArch64 ignores the top byte; on x86-64, android_tbi_s.aln emulates that.
 
 (extern-c real-malloc "__real_malloc" ((n u64)) -> c-ptr)
 (extern-c real-calloc "__real_calloc" ((n u64) (size u64)) -> c-ptr)
 (extern-c real-free "__real_free" ((p c-ptr)) -> void)
-(extern-c real-main "__real_main" () -> i32)
+(extern-c run-drivers "jni_test_main" () -> i32)
 (extern-c c-dlsym "dlsym" ((scope c-ptr) (name c-str)) -> c-ptr)
 (extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
 (extern-c c-state "jni_test_state" () -> c-ptr)
@@ -59,7 +59,7 @@
 (def tagged-main () -> i64 (!io !ffi)
   (if (not (and (install 11 "ag_tbi_on_fault") (install 7 "ag_tbi_on_fault") (install 5 "ag_tbi_on_step")))
     (progn (print-err "[FAIL] android_tagged_heap: sigaction") 1)
-    (let* ((st (c-state)) (_ (ffi-write-i64 st 112 1)) (_0 (ffi-write-i64 st 64 0)) (rc (real-main)) (live (live-blocks 0)))
+    (let* ((st (c-state)) (_ (ffi-write-i64 st 112 1)) (_0 (ffi-write-i64 st 64 0)) (rc (run-drivers)) (live (live-blocks 0)))
       (cond
         ((not (fx= live 0))
          (print-err (cat "[FAIL] android_tagged_heap: " (str live) " blocks not freed through a tagged pointer"))

@@ -342,7 +342,7 @@ Description: Genuinely irreducible arch boot/IRQ/HAL assembly & Apple ObjC/UIKit
       74 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/boot_x64/kvm_boot_policy.h | signals=[arch_boot_asm_mmio]
       72 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/boot_x64/kvm_boot_warm_cpu.h | signals=[arch_boot_asm_mmio]
       66 LOC | OS & XR  | examples_browser_c_mjs | examples/alien_browser/mobile/smoke_v18.c | signals=[none]
-      66 LOC | Mobile   | tests_mobile_c         | tests/game/test_android_jni_lifecycle.c | signals=[bss/data_static(6),host_sdk_objc_jni]
+      66 LOC | Mobile   | tests_mobile_c         | tests/game/test_android_jni_lifecycle.c (deleted after this inventory; see tests/game/android_jni_callbacks_s.aln and tests/game/test_android_gles3_draw_driver.aln)
       62 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/desktop_hw/desktop_hw_abi.h | signals=[none]
       57 LOC | Mobile   | ext_touch_ch           | ext/touch/ios/AMUIKitMockRuntime.h | signals=[host_sdk_objc_jni]
       56 LOC | OS & XR  | examples_alien_os_c    | examples/alien_os/unified_x64/user_start.S | signals=[syscall/os/threading,arch_boot_asm_mmio]

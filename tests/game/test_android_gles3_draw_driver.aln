@@ -11,6 +11,8 @@
 (extern-c c-gl-draw "ag_gles3_draw_gl" ((ren c-ptr) (w i32) (h i32)) -> void)
 (extern-c c-gl-destroy "ag_gles3_destroy_gl" ((ren c-ptr)) -> void)
 (extern-c c-gl-destroy-cpu "ag_gles3_destroy_cpu" ((ren c-ptr)) -> void)
+(extern-c c-test-jni "jni_test_run" () -> i32)
+(extern-c c-test-gles3 "jni_test_draw" () -> i32)
 
 ;; Read one word from the recorder.
 (def- wd ((p int) (o i64)) -> i64 !ffi (ffi-read-i64-fx p o))
@@ -316,3 +318,11 @@
           1)))))
 
 (export-c "test_android_gles3_draw" main () -> i32 :on-error 1)
+
+;; Run both C-ABI entries in order, even when the JNI check fails.
+(def- run-drivers () -> i64 !ffi
+  (let* ((jni (c-test-jni))
+         (gles3 (c-test-gles3)))
+    (if (and (fx= jni 0) (fx= gles3 0)) 0 1)))
+
+(export-c "jni_test_main" run-drivers () -> i32 :on-error 1)

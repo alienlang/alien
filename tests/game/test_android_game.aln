@@ -13,28 +13,31 @@
       (error (cat (car argv) " exited " (str (at r 0)) "\n" (at r 1) (at r 2))))))
 
 ;; Link the same bridge and drivers with or without sanitizer interposition.
-(def- link-with ((cc str) (wd str) (bridge str) (name str) (rt str) (flags (list str))) -> str (!exec !try)
+(def- link-with ((cc str) (wd str) (bridge str) (name str) (rt str) (entry str) (flags (list str))) -> str (!exec !try)
   (let ((bin (sh/path-join wd name)))
-    (checked (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-rdynamic")
+    (checked (append (list cc "-rdynamic" (cat "-Wl,--defsym=main=" entry) "-Wl,--defsym=jni_test_draw=test_android_gles3_draw")
                      (append flags
-                             (list "tests/game/test_android_jni_lifecycle.c"
-                                   bridge (sh/path-join wd "ag.o") (sh/path-join wd "callbacks.o") (sh/path-join wd "gles3_draw.o")
+                             (list bridge (sh/path-join wd "ag.o") (sh/path-join wd "callbacks.o") (sh/path-join wd "gles3_draw.o")
                                    rt "-pthread" "-lm" "-ldl" "-o" bin))))
     bin))
 
-;; Link the lifecycle driver and its game ABI fixture.
-(def- link-mocks ((cc str) (wd str) (bridge str) (name str) (flags (list str))) -> str (!exec !try)
-  (link-with cc wd bridge name (sh/path-join wd "runtime.o")
-             (append flags (list (sh/path-join wd "fixture.o") (sh/path-join wd "jni_lifecycle.o")))))
+;; Link the interposed heap only for the tagged cases. x86-64 also needs the signal handlers that emulate
+;; Top Byte Ignore.
+(def- tagged-heap-flags ((wd str) (arch (? str))) -> (list str)
+  (if (null arch) nil
+    (append (list "-Wl,--wrap=malloc,--wrap=calloc,--wrap=free"
+                  "-Wl,--defsym=__wrap_malloc=tagged_malloc,--defsym=__wrap_calloc=tagged_calloc"
+                  "-Wl,--defsym=__wrap_free=tagged_free"
+                  (sh/path-join wd "tagged_heap.o"))
+            (if (equal arch "x86-64") (list (sh/path-join wd "tbi.o")) nil))))
 
-;; Put the drivers on a heap whose pointers carry the 0xb4 tag of arm64 Android. x86-64 also needs the
-;; signal handlers that emulate Top Byte Ignore.
-(def- tagged-heap-flags ((wd str) (arch str)) -> (list str)
-  (append (list "-Wl,--wrap=malloc,--wrap=calloc,--wrap=free,--wrap=main"
-                "-Wl,--defsym=__wrap_malloc=tagged_malloc,--defsym=__wrap_calloc=tagged_calloc"
-                "-Wl,--defsym=__wrap_free=tagged_free,--defsym=__wrap_main=tagged_main"
-                (sh/path-join wd "tagged_heap.o"))
-          (if (equal arch "x86-64") (list (sh/path-join wd "tbi.o")) nil)))
+;; Link the lifecycle driver and its game ABI fixture.
+(def- link-mocks ((cc str) (wd str) (bridge str) (name str) (flags (list str)) (tagged-arch (? str))) -> str (!exec !try)
+  (link-with cc wd bridge name (sh/path-join wd "runtime.o") (if (null tagged-arch) "jni_test_main" "tagged_main")
+             (append flags
+                     (append (list "-Wl,--defsym=alien_lib_init=jni_test_init" "-Wl,--defsym=jni_test_run=test_android_jni_lifecycle"
+                                   (sh/path-join wd "fixture.o") (sh/path-join wd "jni_lifecycle.o"))
+                             (tagged-heap-flags wd tagged-arch)))))
 
 ;; Compile either the shipped JNI entry point or its one-site fault injection.
 (def- compile-bridge ((src str) (out str) (target str)) -> i64 (!exec !try)
@@ -58,7 +61,7 @@
 ;; Retain the sanitizer regression test for a one-byte-short JNI allocation.
 (def- check-asan ((cc str) (wd str) (src str) (bridge str) (target str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((flags (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-no-pie"))
-         (bin (link-mocks cc wd bridge "asan" flags))
+         (bin (link-mocks cc wd bridge "asan" flags nil))
          (_ (run-mocks nil bin "test_android_jni_lifecycle" nil))
          (_ (print "[PASS] Android JNI and GLES3 ASan+UBSan mocks"))
          (orig (read-file src))
@@ -68,7 +71,7 @@
     (if (equal orig mutated) (error "JNI short-buffer mutation did not match the bridge") 0)
     (write-file mut-src mutated)
     (compile-bridge mut-src mut-obj target)
-    (let* ((mut-bin (link-mocks cc wd mut-obj "asan-mutant" flags))
+    (let* ((mut-bin (link-mocks cc wd mut-obj "asan-mutant" flags nil))
            (r (sh/exec-timeout 120 (list (cons "ASAN_OPTIONS" "detect_leaks=0")) (list mut-bin) "")))
       (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "heap-buffer-overflow"))
         (progn (print "[PASS] Android JNI short-buffer mutant caught by ASan (1/1)") 0)
@@ -76,7 +79,7 @@
 
 ;; Compile a single planted source fault and require a named behavioral failure.
 (def- check-fault ((cc str) (wd str) (jni str) (target str) (file str)
-                   (old str) (new str) (name str) (expected str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+                   (old str) (new str) (name str) (expected str) (tagged-arch (? str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((mut-dir (sh/path-join wd name))
          (_ (sh/mkdir-p mut-dir))
          (orig (read-file file))
@@ -87,7 +90,7 @@
     (write-file mut-jni (if (equal file jni) changed (read-file jni)))
     (if (not (equal file jni)) (write-file (sh/path-join mut-dir (sh/basename file)) changed) 0)
     (compile-bridge mut-jni mut-obj target)
-    (let ((r (sh/exec-timeout 120 nil (list (link-mocks cc wd mut-obj (cat name "-test") flags)) "")))
+    (let ((r (sh/exec-timeout 120 nil (list (link-mocks cc wd mut-obj (cat name "-test") nil tagged-arch)) "")))
       (if (and (fx= (at r 0) 1) (s/contains (at r 2) expected))
         (progn (print (cat "[PASS] Android mutant caught: " name)) 0)
         (error (cat "Fault was not caught: " name "\n" (at r 1) (at r 2)))))))
@@ -102,7 +105,7 @@
     (check-fault cc wd jni target gles "(progn (gl-delete-program program) 0)" "0"
                  "gles3-link-unwind" "GLES3 setup transcript: program link" nil)
     (check-fault cc wd jni target jni "(gles/init-gl ren) 0)) (gles/destroy-cpu ren)" "(gles/init-gl ren) 0))"
-                 "gl-init-unwind" "[FAIL] android_tagged_heap: 6 blocks" (tagged-heap-flags wd arch))))
+                 "gl-init-unwind" "[FAIL] android_tagged_heap: 6 blocks" arch)))
 
 ;; Drop one entry check each: the sound and display-list length limits, the program and viewport checks of a
 ;; draw, and the exception check on a finished frame.
@@ -122,31 +125,30 @@
 ;; Require the lifecycle to pass on tagged heap pointers, and to fail when any one of the three handle
 ;; signatures goes back to a checked i64.
 (def- check-tagged-handles ((cc str) (wd str) (bridge str) (arch str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((flags (tagged-heap-flags wd arch))
-         (src "ext/game/android/jni/alien_game_jni.aln")
+  (let* ((src "ext/game/android/jni/alien_game_jni.aln")
          (target (cat arch "-linux")))
-    (run-mocks nil (link-mocks cc wd bridge "tagged" flags) "test_android_jni_lifecycle"
+    (run-mocks nil (link-mocks cc wd bridge "tagged" nil arch) "test_android_jni_lifecycle"
                (list "[PASS] test_android_jni_lifecycle heap failures:" "[PASS] android_tagged_heap:"))
     (check-fault cc wd src target src "(cls c-ptr)) -> c-ptr :on-error 0" "(cls c-ptr)) -> i64 :on-error 0"
-                 "i64-gl-init" "[FAIL] test_android_jni_lifecycle: nativeGlInit" flags)
+                 "i64-gl-init" "[FAIL] test_android_jni_lifecycle: nativeGlInit" arch)
     (check-fault cc wd src target src "(handle c-ptr) (data" "(handle i64) (data"
-                 "i64-gl-draw" "[FAIL] test_android_jni_lifecycle: nativeGlDrawAgdl" flags)
+                 "i64-gl-draw" "[FAIL] test_android_jni_lifecycle: nativeGlDrawAgdl" arch)
     (check-fault cc wd src target src "(handle c-ptr)) -> void" "(handle i64)) -> void"
-                 "i64-gl-destroy" "[FAIL] test_android_jni_lifecycle: nativeGlDestroy deletes" flags)))
+                 "i64-gl-destroy" "[FAIL] test_android_jni_lifecycle: nativeGlDestroy deletes" arch)))
 
 ;; Compile the game entry that a CMake build would link.
 (def- compile-game ((src str) (out str) (target str)) -> i64 (!exec !try)
   (checked (list "build/alien" "--target" target "--lib" "--lib-shared-rt" "-O2" "--strict-types" "--verify-ir"
                  "--lib-dir" "lib" "--file" src "--out-obj" out)))
 
-;; Link the bridge to a real game entry. The game library supplies alien_lib_init, so the C stub takes another name.
+;; Link the bridge to a real game entry that supplies alien_lib_init.
 (def- link-native ((cc str) (wd str) (bridge str) (arch str) (game str) (name str)) -> str (!exec !try)
   (let ((rt (sh/path-join wd (cat name "-runtime.o"))) (driver (sh/path-join wd "native_game.o")))
     (checked (list "build/alien" "--target" (cat arch "-linux") "--lib" "--emit-lib-rt" "--rt-from" game
                    "--rt-from" bridge "--rt-from" driver "--rt-from" (sh/path-join wd "gles3_draw.o")
                    "--rt-from" (sh/path-join wd "tagged_heap.o") "--out-obj" rt))
-    (link-with cc wd bridge name rt
-               (append (list "-Dalien_lib_init=stub_lib_init" "-Dtest_android_jni_lifecycle=test_android_native_game"
+    (link-with cc wd bridge name rt "tagged_main"
+               (append (list "-Wl,--defsym=jni_test_run=test_android_native_game"
                              game driver (sh/path-join wd "state.o"))
                        (tagged-heap-flags wd arch)))))
 
@@ -184,7 +186,7 @@
                    "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" (sh/path-join wd "ag.o")))
     (checked (list "build/alien" "--target" fs-target "-O2" "--verify-ir"
                    "--file" "tests/game/ag_render_fixture_s.aln" "--out-obj" (sh/path-join wd "fixture.o")))
-    (checked (list "build/alien" "--alien-s" "--target" target "-O2" "--verify-ir" "--allow-extern-object"
+    (checked (list "build/alien" "--alien-s" "--target" target "-O2" "--verify-ir" "--allow-static-mut" "--allow-extern-object"
                    (cat "mock_exception_clear:0:8:linker,mock_get_array_length:0:8:linker,mock_new_byte_array:0:8:linker,"
                         "mock_get_byte_region:0:8:linker,mock_set_byte_region:0:8:linker,mock_set_short_region:0:8:linker,"
                         "mock_exception_check:0:8:linker")
@@ -226,8 +228,8 @@
         (let* ((d (sh/path-join wd "aarch64")) (bridge (sh/path-join d "bridge.o")))
           (sh/mkdir-p d)
           (compile-mocks d "aarch64")
-          (run-mocks (list qemu) (link-mocks cc d bridge "mocks" (list "-static")) "test_android_jni_lifecycle" nil)
-          (run-mocks (list qemu) (link-mocks cc d bridge "tagged" (cons "-static" (tagged-heap-flags d "aarch64")))
+          (run-mocks (list qemu) (link-mocks cc d bridge "mocks" (list "-static") nil) "test_android_jni_lifecycle" nil)
+          (run-mocks (list qemu) (link-mocks cc d bridge "tagged" (list "-static") "aarch64")
                      "test_android_jni_lifecycle"
                      (list "[PASS] test_android_jni_lifecycle heap failures:" "[PASS] android_tagged_heap:"))
           (print "[PASS] Android AArch64 QEMU: lifecycle, GLES3 and tagged-heap programs")
@@ -239,7 +241,7 @@
          (src "ext/game/android/jni/alien_game_jni.aln")
          (bridge (sh/path-join wd "bridge.o")))
     (compile-mocks wd arch)
-    (run-mocks nil (link-mocks cc wd bridge "mocks" nil) "test_android_jni_lifecycle" nil)
+    (run-mocks nil (link-mocks cc wd bridge "mocks" nil nil) "test_android_jni_lifecycle" nil)
     ;; The tagged programs run before the planted faults, because only their heap can fail an allocation
     ;; and a bridge that uses the null buffer should be reported by that run, not by a mutant binary.
     (check-tagged-handles cc wd bridge arch)
@@ -258,7 +260,7 @@
         (check-asan (cdr san) wd src bridge target)
         (progn (print "[SKIP] Android mocks ASan+UBSan: sanitizer compiler unavailable") 0)))))
 
-;; The hosted mocks use ELF64, the LP64 JNI layout and a native C ABI caller.
+;; The hosted mocks use ELF64 and call the bridge through the LP64 JNI ABI.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
          (machine (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
