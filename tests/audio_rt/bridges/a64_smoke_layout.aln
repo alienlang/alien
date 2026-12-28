@@ -1,0 +1,73 @@
+;;; tests/audio_rt/bridges/a64_smoke_layout.aln -- Record layouts that the AArch64 smoke driver
+;;; (a64_smoke_driver.aln) and its machine boundary (a64_smoke_abi.aln) address by byte offset.
+;;; `(offset-of "record" "field")` expands to the number in the tables below, and an unknown name stops the
+;;; compile. platform_cert_test.aln checks every row of `leaf-records` against the header generated from
+;;; a64_smoke_s.aln, and every row of `shim-records` against Clang's layout of the C headers.
+(module bridges.a64_smoke_layout
+  (export offset-of leaf-records shim-records vtable-slots)
+
+  ;; Rows for consecutive fields of `width` bytes each, ending with the record's size.
+  (def- run-of ((width i64) (names (list str)) (at-off i64)) -> (list (pair str i64))
+    (if (null names) (list (cons "SIZEOF" at-off))
+      (cons (cons (car names) at-off) (run-of width (cdr names) (fx+ at-off width)))))
+
+  ;; Fields of `struct adsp_kernel_vtable`, whose names are also the suffixes of a kernel's entries.
+  (def vtable-slots () -> (list str)
+    (list "abi_version" "layout_hash" "slab_bytes" "slab_align" "max_frames" "channels_in"
+          "channels_out" "latency_frames" "ring_capacity" "init" "param_set" "table_set" "bank_set"
+          "prefault" "position" "ring_push_n" "process" "process_interleaved"))
+
+  ;; Every field of the four records of a64_smoke_s.aln.
+  (def leaf-records () -> (list (pair str (list (pair str i64))))
+    (list (cons "smokecall" (run-of 8 (list "kind" "kernel" "arg" "want" "msg" "dump0" "dump1" "pad") 0))
+          (cons "smokesaved" (run-of 8 (list "x19" "x20" "x21" "x22" "x23" "x24" "x25" "x26" "x27" "x28"
+                                             "d8" "d9" "d10" "d11" "d12" "d13" "d14" "d15") 0))
+          (cons "smokeregs" (list (cons "loaded" 0) (cons "after" 144) (cons "sp_before" 288) (cons "sp_after" 296)
+                                  (cons "x18_before" 304) (cons "x18_after" 312) (cons "SIZEOF" 320)))
+          (cons "smokebt" (run-of 8 (list "lo" "hi" "caller" "hits" "ok" "bad") 0))))
+
+  ;; The `struct adsp_*` fields the driver reads or writes, from ext/audio_rt/native/adsp_gate.h,
+  ;; apple/adsp_coreaudio.h and android/adsp_aaudio.h.
+  (def shim-records () -> (list (pair str (list (pair str i64))))
+    (list (cons "kernel_vtable" (run-of 8 (vtable-slots) 0))
+          (cons "gate" (run-of 4 (list "word" "ready" "ever_opened") 0))
+          (cons "shim_stats" (list (cons "callbacks_admitted" 0) (cons "min_callback_frames" 88)
+                                   (cons "max_callback_frames" 92) (cons "SIZEOF" 96)))
+          (cons "ca_buffer" (list (cons "num_channels" 0) (cons "data_byte_size" 4) (cons "data" 8) (cons "SIZEOF" 16)))
+          (cons "ca_buffer_list" (list (cons "num_buffers" 0) (cons "buffers" 8) (cons "SIZEOF" 16)))
+          (cons "ca_ctx" (list (cons "gate" 0)))
+          (cons "ca_platform_ops" (list (cons "SIZEOF" 32)))
+          (cons "ca_manager" (list (cons "stats" 40) (cons "active_ctx" 136) (cons "active_unit" 144) (cons "SIZEOF" 208)))
+          (cons "aa_stream_info" (run-of 4 (list "format" "sample_rate" "channel_count" "performance_mode" "sharing_mode"
+                                                 "frames_per_burst" "buffer_capacity" "buffer_size" "xrun_probe_result") 0))
+          (cons "aa_ctx" (list (cons "gate" 0)))
+          (cons "aa_platform_ops" (list (cons "user" 0) (cons "get_xrun_count" 56) (cons "SIZEOF" 64)))
+          (cons "aa_manager" (list (cons "stats" 72) (cons "last_info" 168) (cons "active_stream" 216) (cons "SIZEOF" 288)))))
+
+  ;; System records, which have no header on every host. The emulated and SDK lanes exercise them.
+  ;; Darwin and glibc place sa_flags differently, AudioBufferList holds its buffers inline, and arm64
+  ;; Darwin's mcontext starts with a 16-byte __es.
+  (def- system-records () -> (list (pair str (list (pair str i64))))
+    (list (cons "timespec" (list (cons "tv_sec" 0) (cons "tv_nsec" 8)))
+          (cons "itimerval" (list (cons "it_interval.tv_usec" 8) (cons "it_value.tv_usec" 24) (cons "SIZEOF" 32)))
+          (cons "darwin_sigaction" (list (cons "sa_sigaction" 0) (cons "sa_flags" 12)))
+          (cons "glibc_sigaction" (list (cons "sa_sigaction" 0) (cons "sa_flags" 136)))
+          (cons "darwin_ucontext" (list (cons "uc_mcontext" 48)))
+          (cons "darwin_mcontext" (list (cons "__ss.__fp" 248) (cons "__ss.__pc" 272)))
+          (cons "AudioTimeStamp" (list (cons "mFlags" 56) (cons "SIZEOF" 64)))
+          (cons "AudioBufferList" (list (cons "mNumberBuffers" 0) (cons "mBuffers" 8)))))
+
+  ;; What `links` in a64_smoke_abi.aln fills: four vtables, the sampler record and its signal handler.
+  (def- link-records () -> (list (pair str (list (pair str i64))))
+    (list (cons "links" (list (cons "vtables" 0) (cons "bt_state" 576) (cons "handler" 584) (cons "SIZEOF" 592)))))
+
+  ;; Value of `key` in `rows`, or a compile error that names it.
+  (def- find-row (rows key) -> any
+    (cond ((null rows) (error (cat "a64_smoke_layout: no " (str key))))
+          ((equal (car (car rows)) key) (cdr (car rows)))
+          (t (find-row (cdr rows) key))))
+
+  ;; Byte offset of a field, or a record's size for "SIZEOF", as a literal.
+  (defmacro offset-of (record field)
+    (find-row (find-row (append (leaf-records) (append (shim-records) (append (system-records) (link-records)))) record)
+              field)))

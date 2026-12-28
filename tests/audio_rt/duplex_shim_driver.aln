@@ -5,6 +5,7 @@
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-sin "sin" ((x f64)) -> f64)
 (extern-c c-yield "sched_yield" () -> i32)
@@ -27,10 +28,13 @@
 (extern-c c-w9-salign "adsp_w9_aec_16k_slab_align" () -> u32)
 (extern-c c-w9-init "adsp_w9_aec_16k_init" ((s c-ptr) (sr u32)) -> i32)
 
+(extern-c b-setup "dup_setup" ((interpose i32)) -> i32)
+(extern-c b-pack-vt "dup_pack_vt" ((v c-ptr) (k i32)) -> void)
+(extern-c b-pack-fn "dup_pack_fn" ((k i32)) -> c-ptr)
 (extern-c b-rt-scope "dup_rt_scope" ((enter i32)) -> void)
 (extern-c b-fn "dup_fn" ((k i32)) -> c-ptr)
 (extern-c b-get-vt "dup_get_vt" ((is-w9 i32)) -> c-ptr)
-(extern-c b-gate-open "dup_gate_open" ((g c-ptr)) -> i32)
+(extern-c b-gate-open "adsp_gate_open" ((g c-ptr)) -> i32)
 (extern-c b-prod-try "adsp_producer_try_enter" ((pg c-ptr)) -> i32)
 (extern-c b-fifo-start-prod "dup_fifo_start_prod" ((f c-ptr) (total u32)) -> c-ptr)
 (extern-c b-fifo-join-prod "dup_fifo_join_prod" ((h c-ptr) (abort-it i32)) -> void)
@@ -111,7 +115,7 @@
 (def- b-slab-free ((is-w9 i64) (s int) (ml i64)) -> i64 !ffi
   (progn (c-slab-free s (if (fx= is-w9 0) 16400 (c-w9-sbytes)) ml) 0))
 
-;; Pure-Alien ABI-locked struct sizes (pinned by _Static_assert in the runner header boundary).
+;; Pure-Alien ABI-locked struct sizes (checked against Clang record layouts by the runner).
 (def- b-sizeof ((w i64)) -> i64
   (cond ((fx= w 0) 384) ((fx= w 1) 96) ((fx= w 2) 48) ((fx= w 3) 320)
         ((fx= w 4) 112) ((fx= w 5) 400) ((fx= w 6) 336) (t 0)))
@@ -671,13 +675,53 @@
       (progn (print "[PASS] test_duplex_h3_m2_m5_regressions (H3 drift drop, M2 non-disconn fault, M5 stats+ownership+gate)") 0)
       1)))
 
-;; Entry point executing all 6 section 8.5 full-duplex certification suites.
+;; Exercise both real constructors for one pair, destroying each successful context.
+(def- check-pack-case ((k i64) (vt int) (slab int) (aa int) (ca int) (ops int)
+                       (cf int) (ff int) (sf int)) -> i64 (!io !ffi)
+  (b-pack-vt vt k)
+  (let* ((nilp (ffi-null-ptr))
+         (valid (fx= k 3))
+         (a (c-aa-dup-init aa vt slab 48000 64 1 1 1 1 nilp ops 64 0 0 cf ff sf nilp nilp))
+         (c (c-ca-dup-init ca vt slab 48000 64 1 1 1 1 (b-pack-fn 1) nilp ff sf nilp nilp)))
+    (if (fx= a 0) (c-aa-destroy aa))
+    (if (fx= c 0) (c-ca-destroy ca))
+    (fx+ (chk (equal (fx= a 0) valid) (cat "AAudio channel-count packing case " (str k)))
+         (chk (equal (fx= c 0) valid) (cat "CoreAudio channel-count packing case " (str k))))))
+
+;; Reject pairs (65539, 2), (3, 65538), (131075, 0) and accept control (3, 2).
+(def- test-channel-packing () -> i64 (!io !ffi)
+  (let* ((vt (c-calloc 1 144)) (slab (zalloc128 128))
+         (aa (zalloc128 (b-sizeof 5))) (ca (zalloc128 (b-sizeof 3)))
+         (ops (c-calloc 1 32))
+         (cf (zalloc128 (b-sizeof 0))) (ff (zalloc128 (b-sizeof 0))) (sf (zalloc128 (b-sizeof 0)))
+         (cb (c-calloc 64 4)) (fb (c-calloc 64 4)) (sb (c-calloc 64 4))
+         (ready (and (not (= vt 0)) (not (= slab 0)) (not (= aa 0)) (not (= ca 0)) (not (= ops 0))
+                     (fx= (c-fifo-init cf cb 64 1) 0) (fx= (c-fifo-init ff fb 64 1) 0)
+                     (fx= (c-fifo-init sf sb 64 1) 0)))
+         (fails (if ready
+                  (progn
+                    (ffi-write-ptr ops 8 (b-pack-fn 0))
+                    (fx+ (fx+ (check-pack-case 0 vt slab aa ca ops cf ff sf)
+                              (check-pack-case 1 vt slab aa ca ops cf ff sf))
+                         (fx+ (check-pack-case 2 vt slab aa ca ops cf ff sf)
+                              (check-pack-case 3 vt slab aa ca ops cf ff sf))))
+                  (chk nil "channel-count packing setup"))))
+    (c-free sb) (c-free fb) (c-free cb) (c-free sf) (c-free ff) (c-free cf)
+    (c-free ops) (c-free ca) (c-free aa) (c-free slab) (c-free vt)
+    (if (fx= fails 0)
+      (progn (print "[PASS] test_duplex_channel_packing (three bad pairs and positive control on both constructors)") 0)
+      1)))
+
+;; Run all seven certification suites with the linked native adapters.
 (def main () -> i64 (!io !ffi)
-  (let* ((f1 (test-spsc-fifo-stress))
-         (f2 (test-coreaudio-duplex))
-         (f3 (test-aaudio-accounting))
-         (f4 (test-aaudio-hardening))
-         (f5 (test-duplex-guard-pins))
-         (f6 (test-h3-m2-m5))
-         (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6)))))
-    (if (fx= tot 0) (progn (print "ALL DUPLEX SHIM TESTS PASSED!") 0) 1)))
+  (if (fx= (b-setup (if (= (c-getenv "ALIEN_DUPLEX_REQUIRE_RT") 0) 0 1)) 0)
+    (chk nil "initialize native vtables and requested RT interposer")
+    (let* ((pack (test-channel-packing))
+           (f1 (test-spsc-fifo-stress))
+           (f2 (test-coreaudio-duplex))
+           (f3 (test-aaudio-accounting))
+           (f4 (test-aaudio-hardening))
+           (f5 (test-duplex-guard-pins))
+           (f6 (test-h3-m2-m5))
+           (tot (fx+ pack (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) (fx+ f5 f6))))))
+      (if (fx= tot 0) (progn (print "ALL DUPLEX SHIM TESTS PASSED!") 0) 1))))

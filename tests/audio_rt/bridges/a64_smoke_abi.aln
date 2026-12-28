@@ -1,0 +1,288 @@
+;;; tests/audio_rt/bridges/a64_smoke_abi.aln -- AArch64 machine boundary of a64_smoke_driver.aln.
+;;; Builds one relocatable object, ELF64 or Mach-O, from Alien's instruction encoders. It holds what
+;;; neither hosted Alien nor Typed Alien-S can express: a call that loads and captures every
+;;; callee-saved register, raw FPCR/FPSR moves, the frame-recording W3 loop, the SIGPROF handler, and
+;;; the link-time addresses of the hidden kernel entries. platform_cert_test.aln links the same code
+;;; on every platform and plants each `Fault` in it.
+(module bridges.a64_smoke_abi
+  (import audio_rt.a64_enc :as a)
+  (import audio_rt.obj_common :as oc)
+  (import audio_rt.obj_elf :as oe)
+  (import audio_rt.obj_macho :as om)
+  (import bridges.a64_smoke_layout :only (offset-of vtable-slots))
+  (import result :as res)
+  (export kernel-symbols imports Context make-Context darwin-context stub-context
+          Fault make-Fault no-fault emit-elf emit-macho)
+
+  ;; Byte offsets the SIGPROF handler follows: the mcontext pointer in the ucontext, then the
+  ;; interrupted pc and x29 in the mcontext.
+  (struct Context (mcontext i64) (pc i64) (fp i64))
+
+  ;; Instructions to plant after the captured call and after the handler loads x29 into x3, and whether
+  ;; the captured call puts the caller's x18 back.
+  (struct Fault (after-call (list i64)) (after-frame (list i64)) (restore-x18 bool))
+
+  ;; A symbol address materialized by the ADRP and ADD at words `at` and `at + 1`.
+  (struct Ref (at i64) (sym str))
+
+  ;; One exported function: its instructions and the symbols they address.
+  (struct Func (name str) (ops (list i64)) (refs (list Ref)))
+
+  ;; Darwin arm64: ucontext_t.uc_mcontext, then __ss.__pc and __ss.__fp.
+  (def darwin-context () -> Context
+    (make-Context (offset-of "darwin_ucontext" "uc_mcontext") (offset-of "darwin_mcontext" "__ss.__pc")
+                  (offset-of "darwin_mcontext" "__ss.__fp")))
+
+  ;; The stand-in SDK passes a ucontext that holds only a pointer to `{ fp, pc }`.
+  (def stub-context () -> Context (make-Context 0 8 0))
+
+  ;; The production boundary.
+  (def no-fault () -> Fault (make-Fault nil nil t))
+
+  ;; Prefix each vtable slot with one kernel's name, ahead of `rest`.
+  (def- entries ((kernel str) (names (list str)) (rest (list str))) -> (list str)
+    (if (null names) rest
+      (cons (cat kernel "_" (car names)) (entries kernel (cdr names) rest))))
+
+  ;; The 72 kernel entries that fill four consecutive 144-byte vtables, in the kernel order of the
+  ;; parity plan in a64_smoke_s.aln.
+  (def kernel-symbols () -> (list str)
+    (entries "adsp_w1_biquad8" (vtable-slots)
+      (entries "adsp_w2_svf16" (vtable-slots)
+        (entries "adsp_w3_synth64" (vtable-slots)
+          (entries "adsp_w6_comp_lim" (vtable-slots) nil)))))
+
+  ;; The sampler record and leaf that the SIGPROF handler addresses.
+  (def- bt-state () -> str "smoke_bt_words")
+  (def- bt-sample () -> str "adsp_s_smoke_bt_sample")
+
+  ;; Register-to-register move, including SP.
+  (def- mov ((rd i64) (rn i64)) -> i64 (a/enc-add-imm 1 rd rn 0 0))
+
+  ;; Step the Rt field of an x19 load or store down to x18, which the encoders refuse by design.
+  (def- with-x18 ((x19-op i64)) -> i64 (fx- x19-op 1))
+
+  ;; ADRP and ADD of a relocated symbol address into `rd`.
+  (def- address ((rd i64)) -> (list i64)
+    (list (a/enc-adrp rd 0) (a/enc-add-imm 1 rd rd 0 0)))
+
+  ;; `blr xn` and `br xn`. The kernel encoder has no indirect branches.
+  (def- blr ((rn i64)) -> i64 (fx+ 3594452992 (fx* 32 rn)))
+  (def- br ((rn i64)) -> i64 (fx+ 3592355840 (fx* 32 rn)))
+
+  ;; `adr rd, #(4 * words)` for a label ahead in the same function.
+  (def- adr-ahead ((rd i64) (words i64)) -> i64 (fx+ 268435456 (fx+ (fx* 32 words) rd)))
+
+  ;; x19..x28 and d8..d15 in nine pairs at `base + off`, in the order of SmokeSaved.
+  (def- pairs ((gpr (fn (i64 i64 i64 i64) i64)) (fp (fn (i64 i64 i64 i64) i64))
+               (base i64) (off i64) (i i64)) -> (list i64)
+    (if (fx= i 9) nil
+      (let* ((g (fx< i 5))
+             (reg (if g (fx+ 19 (fx* 2 i)) (fx- (fx* 2 i) 2)))
+             (at-off (fx+ off (fx* 16 i))))
+        (cons (if g (gpr reg (fx+ reg 1) base at-off) (fp reg (fx+ reg 1) base at-off))
+              (pairs gpr fp base off (fx+ i 1))))))
+
+  ;; int32 call(fn, a0, a1, a2, a3, regs): load the sentinels in `regs`, call `fn`, and record what
+  ;; survived. The 176-byte frame holds the frame record at 0, the caller's registers at 16 and `regs`
+  ;; at 160. x29 points at the frame record, so a stack walk during the call reaches the caller, and it
+  ;; finds the frame again, so a kernel that moves sp is recorded instead of crashing.
+  (def- call-fn ((fault Fault)) -> Func
+    (let ((sp (a/REG-SP)))
+      (make-Func "adsp_a64_smoke_call"
+        (append
+          (list (a/enc-stp-pre 29 30 sp -176) (mov 29 sp) (a/enc-str-imm 1 5 sp 160))
+          (pairs a/enc-stp-off a/enc-stp-d-off sp 16 0)
+          (list (mov 9 0) (mov 10 5) (mov 0 1) (mov 1 2) (mov 2 3) (mov 3 4)
+                (mov 11 sp) (a/enc-str-imm 1 11 10 (offset-of "smokeregs" "sp_before"))
+                (with-x18 (a/enc-str-imm 1 19 10 (offset-of "smokeregs" "x18_before"))))
+          (pairs a/enc-ldp-off a/enc-ldp-d-off 10 (offset-of "smokeregs" "loaded") 0)
+          (list (blr 9))
+          (Fault-after-call fault)
+          (list (a/enc-ldr-imm 1 10 29 160))
+          (pairs a/enc-stp-off a/enc-stp-d-off 10 (offset-of "smokeregs" "after") 0)
+          (list (mov 11 sp) (a/enc-str-imm 1 11 10 (offset-of "smokeregs" "sp_after"))
+                (with-x18 (a/enc-str-imm 1 19 10 (offset-of "smokeregs" "x18_after"))))
+          (if (Fault-restore-x18 fault) (list (with-x18 (a/enc-ldr-imm 1 19 10 (offset-of "smokeregs" "x18_before")))) nil)
+          (list (mov sp 29))
+          (pairs a/enc-ldp-off a/enc-ldp-d-off sp 16 0)
+          (list (a/enc-ldp-post 29 30 sp 176) (a/enc-ret 30)))
+        nil)))
+
+  ;; int32 bt_run(process, slab, outs, reps, state): publish this frame as the caller the sampler
+  ;; expects, then render 128-frame blocks until `reps` are done or one fails.
+  (def- run-fn () -> Func
+    (let ((sp (a/REG-SP)))
+      (make-Func "adsp_a64_smoke_bt_run"
+        (list (a/enc-stp-pre 29 30 sp -48) (mov 29 sp)
+              (a/enc-stp-off 19 20 sp 16) (a/enc-stp-off 21 22 sp 32)
+              (mov 19 0) (mov 20 1) (mov 21 2) (mov 22 3)
+              (a/enc-str-imm 1 29 4 (offset-of "smokebt" "caller")) (a/enc-movz 0 0 0 0)
+              (a/enc-cbz 0 22 8)
+              (mov 0 20) (a/enc-movz 1 1 0 0) (mov 2 21) (a/enc-movz 0 3 128 0) (blr 19)
+              (a/enc-sub-imm 0 22 22 1 0) (a/enc-cbz 0 0 -7)
+              (a/enc-ldp-off 19 20 sp 16) (a/enc-ldp-off 21 22 sp 32)
+              (a/enc-ldp-post 29 30 sp 48) (a/enc-ret 30))
+        nil)))
+
+  ;; void handler(sig, info, ucontext): pass the interrupted pc, x29 and its frame record to the
+  ;; sampler leaf, which decides whether the record may be read. Nothing here allocates or locks.
+  (def- handler ((ctx Context) (fault Fault)) -> (list i64)
+    (let* ((tail (append (Fault-after-frame fault) (list (mov 4 3)) (address 0)
+                         (list (a/enc-movz 1 1 (offset-of "smokebt" "SIZEOF") 0) (a/enc-movz 1 5 16 0))
+                         (address 9) (list (br 9))))
+           (body (append (list (a/enc-ldr-imm 1 2 9 (Context-pc ctx)) (a/enc-ldr-imm 1 3 9 (Context-fp ctx))) tail)))
+      (append (list (a/enc-cbz 1 2 (fx+ (len body) 3)) (a/enc-ldr-imm 1 9 2 (Context-mcontext ctx))
+                    (a/enc-cbz 1 9 (fx+ (len body) 1)))
+              body (list (a/enc-ret 30)))))
+
+  ;; Store the address of each of `names` through x0, one word apart.
+  (def- store-addresses ((names (list str)) (i i64)) -> (list i64)
+    (if (null names) nil
+      (append (address 9) (list (a/enc-str-imm 1 9 0 (fx* 8 i))) (store-addresses (cdr names) (fx+ i 1)))))
+
+  ;; The relocated ADRP pairs of `store-addresses`, which come every third word.
+  (def- address-refs ((names (list str)) (i i64)) -> (list Ref)
+    (if (null names) nil
+      (cons (make-Ref (fx* 3 i) (car names)) (address-refs (cdr names) (fx+ i 1)))))
+
+  ;; void links(out[74]): the kernel entries, the sampler record, and the handler. The handler follows
+  ;; the return inside this function, so its address needs no relocation.
+  (def- links-fn ((ctx Context) (fault Fault)) -> Func
+    (let* ((names (append (kernel-symbols) (list (bt-state))))
+           (n (len names))
+           (ops (handler ctx fault))
+           (start (fx+ (fx* 3 n) 3))
+           (state-at (fx+ start (fx+ 6 (len (Fault-after-frame fault))))))
+      (make-Func "adsp_a64_smoke_links"
+        (append (store-addresses names 0)
+                (list (adr-ahead 9 3) (a/enc-str-imm 1 9 0 (offset-of "links" "handler")) (a/enc-ret 30))
+                ops)
+        (append (address-refs names 0)
+                (list (make-Ref state-at (bt-state)) (make-Ref (fx+ state-at 4) (bt-sample)))))))
+
+  ;; Every exported function, in link order.
+  (def- functions ((ctx Context) (fault Fault)) -> (list Func)
+    (list (call-fn fault)
+          (run-fn)
+          (make-Func "adsp_a64_smoke_read_fpcr" (list (a/enc-mrs-fpcr 0) (a/enc-ret 30)) nil)
+          (make-Func "adsp_a64_smoke_read_fpsr" (list (a/enc-mrs-fpsr 0) (a/enc-ret 30)) nil)
+          (make-Func "adsp_a64_smoke_write_fp" (list (a/enc-msr-fpcr 0) (a/enc-msr-fpsr 1) (a/enc-ret 30)) nil)
+          (links-fn ctx fault)))
+
+  ;; Relocation pairs for the references of a function that starts at byte `base`.
+  (def- relocs ((refs (list Ref)) (base i64) (rest (list oe/ObjReloc))) -> (list oe/ObjReloc)
+    (if (null refs) rest
+      (let ((o (fx+ base (fx* 4 (Ref-at (car refs))))) (sym (Ref-sym (car refs))))
+        (cons (oe/make-objreloc o sym (oe/R-AARCH64-ADR-PREL-PG-HI21) 0)
+              (cons (oe/make-objreloc (fx+ o 4) sym (oe/R-AARCH64-ADD-ABS-LO12-NC) 0)
+                    (relocs (cdr refs) base rest))))))
+
+  ;; Concatenate the instructions of all functions.
+  (def- all-ops ((fns (list Func))) -> (list i64)
+    (if (null fns) nil (append (Func-ops (car fns)) (all-ops (cdr fns)))))
+
+  ;; Exported text symbols, starting at byte `base`.
+  (def- fn-syms ((fns (list Func)) (base i64)) -> (list oe/ObjSym)
+    (if (null fns) nil
+      (let ((n (fx* 4 (len (Func-ops (car fns))))))
+        (cons (oe/make-objsym (Func-name (car fns)) (oe/SEC-TEXT) base n t) (fn-syms (cdr fns) (fx+ base n))))))
+
+  ;; Relocations of all functions, starting at byte `base`.
+  (def- fn-relocs ((fns (list Func)) (base i64)) -> (list oe/ObjReloc)
+    (if (null fns) nil
+      (relocs (Func-refs (car fns)) base (fn-relocs (cdr fns) (fx+ base (fx* 4 (len (Func-ops (car fns)))))))))
+
+  ;; One-byte constant that stands in for each imported symbol until `open-elf` or `open-macho`.
+  (def- placeholders ((names (list str)) (i i64)) -> (list oe/ObjSym)
+    (if (null names) nil
+      (cons (oe/make-objsym (car names) (oe/SEC-RODATA) i 1 nil) (placeholders (cdr names) (fx+ i 1)))))
+
+  ;; Every symbol another object defines.
+  (def imports () -> (list str) (append (kernel-symbols) (list (bt-state) (bt-sample))))
+
+  ;; Keep the 4-byte name of each of `n` symbol entries at `off` and replace the other fields with `rest`.
+  (def- undefine ((obj str) (off i64) (n i64) (rest str) (out !strbuf)) -> !strbuf
+    (if (fx= n 0) out
+      (undefine obj (fx+ off (fx+ 4 (len rest))) (fx- n 1) rest
+                (strbuf-push-str! (strbuf-push-str! out (sub obj off (fx+ off 4))) rest))))
+
+  ;; `n` zero bytes behind byte `first`.
+  (def- tagged-zeros ((first i64) (n i64)) -> str
+    (strbuf-to-str (oc/push-zeros! (strbuf-push-byte! (strbuf-new (fx+ n 1)) first) n)))
+
+  ;; Four little-endian bytes per word.
+  (def- words ((vals (list i64)) (out !strbuf)) -> !strbuf
+    (if (null vals) out (words (cdr vals) (oc/push-u32! out (car vals)))))
+
+  ;; Replace the bytes of `obj` at `off` with `new`.
+  (def- splice ((obj str) (off i64) (new str)) -> str
+    (cat (sub obj 0 off) new (sub obj (fx+ off (len new)) (len obj))))
+
+  ;; File offset of the first ELF section header of type SHT_SYMTAB from `shdr` on.
+  (def- symtab-header ((obj str) (shdr i64)) -> i64
+    (if (fx= (oc/read-u32-le obj (fx+ shdr 4)) 2) shdr (symtab-header obj (fx+ shdr 64))))
+
+  ;; Turn the placeholders, the only named locals, into undefined globals. They directly follow the
+  ;; null, $x and $d entries, so the section's first-global index drops to 3.
+  (def- open-elf ((obj str)) -> str
+    (let* ((hdr (symtab-header obj (oc/read-u32-le obj 40)))
+           (off (fx+ (oc/read-u32-le obj (fx+ hdr 24)) 72))
+           (n (len (imports)))
+           (globals (strbuf-to-str (undefine obj off n (tagged-zeros 16 19) (strbuf-new (fx* n 24))))))
+      (splice (splice obj off globals) (fx+ hdr 44) (strbuf-to-str (words (list 3) (strbuf-new 4))))))
+
+  ;; Renumber the symbols of `left` relocations at `at-off` after the first `n` symbols moved behind the
+  ;; `defs` others. A relocation is its address, then the symbol number in the low 24 bits of a word.
+  (def- renumber ((obj str) (at-off i64) (left i64) (n i64) (defs i64) (out !strbuf)) -> !strbuf
+    (if (fx= left 0) out
+      (let* ((w (oc/read-u32-le obj (fx+ at-off 4)))
+             (moved (if (fx< (fxand w 16777215) n) (fx+ w defs) (fx- w n))))
+        (renumber obj (fx+ at-off 8) (fx- left 1) n defs (words (list (oc/read-u32-le obj at-off) moved) out)))))
+
+  ;; The same for Mach-O, whose symbol table must list locals, then defined externals, then undefined
+  ;; ones. The placeholders move behind the exports, and the relocations and LC_DYSYMTAB (at 312)
+  ;; follow. No symbol is left in __TEXT,__const (header at 184), so it becomes empty and the segment
+  ;; ends where it starts. LC_SYMTAB is at 288 and the __TEXT,__text header at 104.
+  (def- open-macho ((obj str)) -> str
+    (let* ((u32 (lambda ((o i64)) -> i64 (oc/read-u32-le obj o)))
+           (bytes (lambda ((vals (list i64))) -> str (strbuf-to-str (words vals (strbuf-new 24)))))
+           (n (len (imports)))
+           (defs (fx- (u32 300) n))
+           (syms (u32 296))
+           (undefs (strbuf-to-str (undefine obj syms n (tagged-zeros 1 11) (strbuf-new (fx* n 16)))))
+           (exported (sub obj (fx+ syms (fx* n 16)) (fx+ syms (fx* (fx+ n defs) 16))))
+           (relocs (strbuf-to-str (renumber obj (u32 160) (u32 164) n defs (strbuf-new (fx* 8 (u32 164))))))
+           (end (bytes (list (u32 216) 0))))
+      (if (not (and (fx= (u32 32) 25) (fx= (u32 288) 2) (fx= (u32 312) 11)))
+        (error "a64_smoke_abi: unexpected Mach-O load commands")
+        (let* ((o1 (splice obj syms (cat exported undefs)))
+               (o2 (splice o1 (u32 160) relocs))
+               (o3 (splice o2 320 (bytes (list 0 0 0 defs defs n))))
+               (o4 (splice o3 224 (bytes (list 0 0)))))
+          (splice (splice o4 64 end) 80 end)))))
+
+  ;; Build the object with `write` from text, constants, symbols and relocations. The shared writers
+  ;; demand closed objects, as a release kernel must be, so imports start as local constants.
+  (def- build ((ctx Context) (fault Fault)
+               (write (fn (str str (list oe/ObjSym) (list oe/ObjReloc)) (res/Result str str)))) -> (res/Result str str)
+    (let* ((fns (functions ctx fault))
+           (ops (all-ops fns)))
+      (write (strbuf-to-str (a/emit-insns! (strbuf-new (fx* 4 (len ops))) ops))
+             (tagged-zeros 0 (fx- (len (imports)) 1))
+             (append (placeholders (imports) 0) (fn-syms fns 0))
+             (fn-relocs fns 0))))
+
+  ;; Emit the boundary for Android or Linux.
+  (def emit-elf ((ctx Context) (fault Fault)) -> (res/Result str str)
+    (match (build ctx fault (lambda ((text str) (data str) (syms (list oe/ObjSym)) (rels (list oe/ObjReloc))) -> (res/Result str str)
+                              (oe/emit-elf64-reloc text data 16 syms rels)))
+      ((res/Ok obj) (res/Ok (open-elf obj)))
+      ((res/Err m) (res/Err m))))
+
+  ;; Emit the boundary for Apple platform `plat` of audio_rt.obj_macho.
+  (def emit-macho ((plat i64) (ctx Context) (fault Fault)) -> (res/Result str str)
+    (match (build ctx fault (lambda ((text str) (data str) (syms (list oe/ObjSym)) (rels (list oe/ObjReloc))) -> (res/Result str str)
+                              (om/emit-macho64-reloc plat text data 16 syms rels)))
+      ((res/Ok obj) (res/Ok (open-macho obj)))
+      ((res/Err m) (res/Err m)))))

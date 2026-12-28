@@ -2,14 +2,14 @@
 ;;; hosted certification smoke driver (tests/audio_rt/a64_smoke_driver.aln).
 ;;; The leaves own the deterministic signal, the 512-frame parity plan, the hostile FPCR/FPSR words,
 ;;; the callee-saved sentinels and each call's verdict, block formatting, render-energy sums,
-;;; --w3-size parsing, and all frame-pointer backtrace state. C keeps only what Typed Alien-S
-;;; cannot express: kernel function-pointer tables, the instructions that load and capture
-;;; callee-saved registers and FPCR/FPSR, SDK structs and calls, slab allocation, signal
-;;; registration, stdio, and main. No leaf runs inside the hostile FPCR/FPSR window, so that
+;;; --w3-size parsing, and all frame-pointer backtrace state. tests/audio_rt/bridges/a64_smoke_abi.aln
+;;; encodes what Typed Alien-S cannot express: kernel entry addresses, the signal handler, and the
+;;; instructions that load and capture callee-saved registers and FPCR/FPSR. The hosted driver makes
+;;; the SDK, slab, signal and stdio calls. No leaf runs inside the hostile FPCR/FPSR window, so that
 ;;; window spans only captured kernel calls.
 ;;; Compiled with `--alien-s --hidden --allow-fp-simd -O2 --verify-ir --emit-struct-defs` by
 ;;; platform_cert_test.aln and checked against the original C formulas by
-;;; tests/audio_rt/apple/a64_smoke_leaf_s_test.aln. The C harnesses use the generated record structs.
+;;; tests/audio_rt/apple/a64_smoke_leaf_s_test.aln, whose C driver uses the generated record structs.
 
 ;; Exact binary32 bits of `(m - 7.5) * 0.1` for m in 0..15, computed in binary64 and rounded once.
 (const-table sig_bits (array u32 16)
@@ -27,7 +27,7 @@
     (return 0)))
 
 ;; One 64-byte plan entry: kind, kernel, argument, expected return code, message id, and dump slots.
-;; The C harnesses read it through the generated `smokecall` struct and pin every offset.
+;; The hosted driver reads the same words by byte offset.
 (struct-layout SmokeCall (kind i64) (kernel i64) (arg i64) (want i64) (msg i64) (dump0 i64) (dump1 i64) (pad i64))
 
 ;; Write plan entry `e` and return `e + 1`.
@@ -48,7 +48,7 @@
 ;; Kernels run W1 biquad8, W2 svf16, W3 synth64, W6 comp_lim. Each gets an init at 48000 and
 ;; four 128-frame blocks, and W1 also gets the 999-frame error call between them, so the error
 ;; exit faces the same callee-saved and hostile-FP checks as the success exits. Expected codes
-;; are ADSP_OK (0) and ADSP_ERR_ARG (-2), pinned by static assertions in the C ABI binding.
+;; are ADSP_OK (0) and ADSP_ERR_ARG (-2) of ext/audio_rt/adsp_abi.h.
 (def adsp_s_smoke_plan ((p (slice u8 mut))) -> i64
   (if (< (len p) 1344) (return -1))
   (let ((e i64 0) (ki i64 0) (nd i64 0))
@@ -83,7 +83,7 @@
 
 ;; Callee-saved registers in capture order, and the 320-byte record of one captured call: the
 ;; sentinels to load, the survivors, then sp and x18 before and after. The capture assembly
-;; addresses the record by number, and a64_smoke_native.h pins those numbers to this layout.
+;; addresses the record by number, and platform_cert_test.aln checks those numbers against this layout.
 (struct-layout SmokeSaved
   (x19 i64) (x20 i64) (x21 i64) (x22 i64) (x23 i64) (x24 i64) (x25 i64) (x26 i64) (x27 i64) (x28 i64)
   (d8 i64) (d9 i64) (d10 i64) (d11 i64) (d12 i64) (d13 i64) (d14 i64) (d15 i64))
@@ -226,7 +226,7 @@
     (return 2))
   (return 1))
 
-;; Backtrace state words, shared with the C harness, which stores CALLER and prints the counts:
+;; Backtrace state words, shared with the driver's W3 loop, which stores CALLER, and its count report:
 ;; kernel start and end, caller frame pointer, body hits, good chains, bad chains.
 (struct-layout SmokeBt (lo i64) (hi i64) (caller i64) (hits i64) (ok i64) (bad i64))
 
