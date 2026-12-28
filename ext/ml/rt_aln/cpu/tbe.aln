@@ -558,6 +558,30 @@
                          (f32-round (f64* lr (f32-round (f64/ g denom))))
                          (f32-round (f64* g step))))))
 
+  ;; Moves an f32 row by the shared step, rounding the product before the subtraction.
+  (def- step-f32! ((w i64) (g i64) (step f64) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (progn
+        (f32-set! w d (f64- (f32-ref w d) (f32-round (f64* (f32-ref g d) step))))
+        (step-f32! w g step (fx+ d 1) dim))))
+
+  ;; Moves a bfloat16 row by the shared step, then rounds the updated weight to storage precision.
+  (def- step-bf16! ((w i64) (g i64) (step f64) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (let ((x (f64- (bf16-ref w d) (f32-round (f64* (f32-ref g d) step)))))
+        (ffi-write-u16 w (fxshl d 1) (f32->bf16-bits x))
+        (step-bf16! w g step (fx+ d 1) dim))))
+
+  ;; Moves a binary16 row by the shared step, then rounds the updated weight to storage precision.
+  (def- step-f16! ((w i64) (g i64) (step f64) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (let ((x (f64- (f16-ref w d) (f32-round (f64* (f32-ref g d) step)))))
+        (ffi-write-u16 w (fxshl d 1) (f32->f16-bits x))
+        (step-f16! w g step (fx+ d 1) dim))))
+
   ;; Philox words for columns d..d+3 of a global row; tag separates the two 16-bit formats.
   (def- row-noise ((kind sym) (row i64) (d i64) (key (pair i64 i64))) -> (list i64)
     (ph/philox-4x32-10 (list (fxshr d 2) (fxand row 4294967295) (fxshr row 32)
@@ -596,7 +620,12 @@
                  (step (f32-round (f64/ lr denom)))
                  (finite (f64= (f64- step step) 0.0))
                  (exact (or (not finite) (and (f64= step 0.0) (not (f64= lr 0.0))))))
-            (update-columns! kind w g lr denom step exact row (update-key u) nil 0 dim))
+            (cond
+              ((or exact (not (null (update-key u))))
+               (update-columns! kind w g lr denom step exact row (update-key u) nil 0 dim))
+              ((eq kind 'f32) (step-f32! w g step 0 dim))
+              ((eq kind 'bf16) (step-bf16! w g step 0 dim))
+              (t (step-f16! w g step 0 dim))))
           0))))
 
   ;; Updates the rows of slots i..n, which are distinct, from their accumulated gradients.
