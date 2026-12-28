@@ -1,0 +1,211 @@
+;;; tests/web/gates/web_auth_ct_eq_probe.aln -- program that web_auth_ct_eq_test.aln compiles, runs and checks.
+;;; It calls each function of web.auth and web.oidc that compares a secret, through the public API. For each one it prints a
+;;; line with the outcome, a verdict or the whole error text, for the matching value, for every changed value and for every
+;;; value of another length. Changed values are the matching one with one byte changed, for each byte, and with all bytes
+;;; changed. They all have to give the same outcome, or the program raises.
+;;; The argument names the modules it was compiled with: shipped, opposite-ct-eq or opposite-all-zero.
+
+(import result :as res)
+(import crypto :as crypto)
+(import web.types :as wt)
+(import web.auth :as auth)
+(import web.oidc :as oidc)
+
+;; Fixed inputs. The verifier is that of RFC 7636 Appendix B, so its challenge is known.
+(def- key32 () -> str "0123456789abcdef0123456789ABCDEF")
+(def- key64 () -> str (cat (key32) "fedcba9876543210FEDCBA9876543210"))
+(def- iss () -> str "https://id.example.com")
+(def- state () -> str "s-0123456789abcdefXYZ")
+(def- nonce () -> str "n-0123456789abcdef")
+(def- verifier () -> str "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+(def- challenge () -> str "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+
+;; Unpadded Base64url of s.
+(def- b64 ((s str)) -> str (crypto/base64url-nopad-encode s))
+
+;; Characters that are allowed in a state, a nonce, a verifier and the tokens here.
+(def- abc () -> str "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+;; Change k of byte b: for a text the k-th next character, k = 1..65; else one bit, one half or all bits, k = 1..11.
+(def- other-byte ((b i64) (k i64) (text bool)) -> i64
+  (cond (text (byte (abc) (fxmod (fx+ (bytes-find-byte (abc) 0 b) k) 66)))
+        ((fx<= k 8) (fxxor b (fxshl 1 (fx- k 1))))
+        (t (fxxor b (cond ((fx= k 9) 15) ((fx= k 10) 240) (t 255))))))
+
+;; Append change k of the bytes of s from i on.
+(def- other-bytes ((s str) (i i64) (k i64) (text bool) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb) (other-bytes s (fx+ i 1) k text (strbuf-push-byte! sb (other-byte (byte s i) k text)))))
+
+;; s with change k of byte i, or of every byte when i is the length of s.
+(def- change ((s str) (i i64) (k i64) (text bool)) -> str
+  (if (fx= i (len s)) (other-bytes s 0 k text (strbuf-new (fx+ i 1)))
+    (cat (sub s 0 i) (bytes-byte (other-byte (byte s i) k text)) (sub s (fx+ i 1) (len s)))))
+
+;; A value that ct-eq reports as equal to the text s. A function that compares twice gets one for the comparison that is
+;; not looked at.
+(def- twin ((s str) (opp bool)) -> str (if opp (change s (len s) 1 t) s))
+
+;; ---- Outcomes ----
+
+;; Text of a verdict.
+(def- yes ((b bool)) -> str (if b "yes" "no"))
+
+;; "ok" or the error text.
+(def- (outcome a) ((r (res/Result a str))) -> str (match r ((res/Ok _) "ok") ((res/Err e) e)))
+
+;; Raise unless got is want.
+(def- same ((what str) (got str) (want str)) -> i64 (if (equal got want) 1 (error (cat "PROBE_DIFFERS " what ": " got))))
+
+;; Offer s with every change of byte i, and so on to the change of all bytes. Every outcome has to be want. The number of values.
+(def- changes ((what str) (f (fn (str) str)) (s str) (text bool) (want str) (i i64) (k i64) (n i64)) -> i64
+  (cond ((fx> i (len s)) n)
+        ((fx> k (if text 65 11)) (changes what f s text want (fx+ i 1) 1 n))
+        (t (changes what f s text want i (fx+ k 1) (fx+ n (same what (funcall f (change s i k text)) want))))))
+
+;; Offer each shorter prefix of s from k bytes on, and s with one more character.
+(def- lengths ((what str) (f (fn (str) str)) (s str) (want str) (k i64) (n i64)) -> i64
+  (if (fx>= k (len s)) (fx+ n (same what (funcall f (cat s "A")) want))
+    (lengths what f s want (fx+ k 1) (fx+ n (same what (funcall f (sub s 0 k)) want)))))
+
+;; Print the outcomes of f for the matching value s, for its changes, and for other lengths from lo bytes on unless lo < 0.
+(def- offer ((what str) (s str) (text bool) (lo i64) (f (fn (str) str))) -> i64 !io
+  (let ((want (funcall f (change s 0 1 text))) (more (funcall f (cat s "A"))))
+    (print (cat what ": " (funcall f s) "; " (str (changes what f s text want 0 1 0)) " changed: " want
+                (if (fx< lo 0) "" (cat "; " (str (lengths what f s more lo 0)) " other lengths: " more))))
+    0))
+
+;; ---- CSRF ----
+
+;; The nonce part of every CSRF token here.
+(def- csrf-nonce () -> str (b64 "csrf-nonce-16byte"))
+
+;; Tag of the CSRF token under key, computed without web.auth.
+(def- csrf-tag ((key str)) -> str (crypto/hmac-sha256 key (cat "aw-csrf-v2|sess-1|" (csrf-nonce))))
+
+;; CSRF token with this tag.
+(def- csrf-tok ((tag str)) -> str (cat (csrf-nonce) "." (b64 tag)))
+
+;; Verdict of csrf-verify.
+(def- csrf ((key str) (cookie str) (tok str)) -> str (yes (auth/csrf-verify key "sess-1" cookie tok)))
+
+;; Status and body of a POST through csrf-middleware. The record is made directly, so that only the middleware checks key.
+(def- csrf-post ((key str) (cookie str) (tok str)) -> str
+  (let* ((cfg (auth/make-csrfcfg key "__Host-csrf" "x-csrf-token" "https://app.example.com"))
+         (next (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "passed")))
+         (hdrs (list (cons "origin" "https://app.example.com") (cons "cookie" (cat "__Host-csrf=" cookie)) (cons "x-csrf-token" tok)))
+         (req (wt/make-webreq (wt/ProtoH1) "POST" "/x" "" "app.example.com" hdrs (vec) (wt/ReqEmpty) "10.0.0.1" "" 0 "r"))
+         (resp (funcall (funcall (auth/csrf-middleware cfg (lambda ((_r wt/WebReq)) -> (? str) "sess-1")) next)
+                        req (wt/make-reqenv 1700000000 1700000000000 "n" nil "" ""))))
+    (cat (str (wt/webresp-status resp)) " " (match (wt/webresp-body resp) ((wt/RespBytes b) b) (_ "?")))))
+
+;; ---- Tokens ----
+
+;; Claims that web.auth and web.oidc both accept, with this nonce.
+(def- claims ((n str)) -> str
+  (cat "{\"iss\":\"" (iss) "\",\"sub\":\"u\",\"aud\":\"client-abc\",\"exp\":1700000600,\"iat\":1699999990,\"nonce\":\"" n "\"}"))
+
+;; Signed part of a token.
+(def- signed-part ((alg str) (n str)) -> str (cat (b64 (cat "{\"alg\":\"" alg "\",\"typ\":\"JWT\"}")) "." (b64 (claims n))))
+
+;; Outcome of jwt-verify-hs256 for a token with this tag.
+(def- jwt ((key str) (tag str)) -> str
+  (outcome (auth/jwt-verify-hs256 key (cat (signed-part "HS256" (nonce)) "." (b64 tag)) 1700000000 (iss) "client-abc")))
+
+;; ID Token policy.
+(def- cfg () -> oidc/OidcVerifyCfg (oidc/make-oidcverifycfg (iss) "client-abc" (nonce) 1700000000 30 nil 3600))
+
+;; Outcome of oidc-verify-id-token for a token with this signed part and tag.
+(def- id-token ((part str) (tag str) (key oidc/OidcKey)) -> str
+  (outcome (oidc/oidc-verify-id-token (cat part "." (b64 tag)) key (cfg))))
+
+;; Outcome for an ID Token with this nonce whose signature a hook has accepted, so only the claims decide.
+(def- id-nonce ((n str)) -> str
+  (outcome (oidc/oidc-verify-id-token-with-hook (cat (signed-part "RS256" n) ".c2ln") (list "RS256")
+             (lambda ((_a str) (_k (? str)) (_i str) (_s str)) -> (res/Result bool str) (res/Ok t)) (cfg))))
+
+;; ---- State, PKCE and reuse ----
+
+;; Outcome of a callback that carries this state.
+(def- callback ((st str)) -> str (outcome (oidc/oidc-validate-callback (cat "code=abc&state=" st) (state))))
+
+;; Verdict of pkce-verify-s256.
+(def- pkce ((v str) (c str)) -> str (yes (auth/pkce-verify-s256 v c)))
+
+;; Outcome of oidc-build-auth-url for these request secrets.
+(def- auth-url ((st str) (n str) (v str)) -> str
+  (match (oidc/oidc-parse-discovery
+           (cat "{\"issuer\":\"" (iss) "\",\"authorization_endpoint\":\"" (iss) "/a\",\"token_endpoint\":\"" (iss) "/t\",\"jwks_uri\":\"" (iss) "/j\"}") (iss))
+    ((res/Err e) (error (cat "PROBE_SETUP " e)))
+    ((res/Ok d)
+     (match (oidc/oidc-client-cfg-build "client-abc" "https://app.example.com/cb" nil)
+       ((res/Err e) (error (cat "PROBE_SETUP " e)))
+       ((res/Ok c) (outcome (oidc/oidc-build-auth-url c d st n v)))))))
+
+;; ---- Callers ----
+
+;; Every call of ct-eq that sees a secret. opp says that ct-eq gives the opposite answer for equal lengths. In the last three
+;; lines the third value has another length, so that only the comparison of the two others decides.
+(def- eq-callers ((opp bool)) -> i64 !io
+  (let* ((k (key32)) (tag (csrf-tag k)) (tok (csrf-tok (if opp (change tag 32 11 nil) tag))) (v (verifier))
+         (p256 (signed-part "HS256" (twin (nonce) opp))) (p512 (signed-part "HS512" (twin (nonce) opp))))
+    (offer "auth-ct-eq" k nil 0 (lambda ((x str)) -> str (yes (auth/auth-ct-eq k x))))
+    (offer "csrf-verify tag" tag nil 0 (lambda ((x str)) -> str (csrf k (twin (csrf-tok x) opp) (csrf-tok x))))
+    (offer "csrf-verify cookie" tok t 0 (lambda ((x str)) -> str (csrf k x tok)))
+    (offer "csrf-middleware cookie" tok t 0 (lambda ((x str)) -> str (csrf-post k x tok)))
+    (offer "pkce challenge" (challenge) t 0 (lambda ((x str)) -> str (pkce v x)))
+    (offer "jwt HS256 tag" (crypto/hmac-sha256 k (signed-part "HS256" (nonce))) nil 1 (lambda ((x str)) -> str (jwt k x)))
+    (offer "callback state" (state) t 0 callback)
+    (offer "id token nonce" (nonce) t 0 id-nonce)
+    (offer "id token HS256 tag" (crypto/hmac-sha256 k p256) nil 1 (lambda ((x str)) -> str (id-token p256 x (oidc/OidcKeyHs256 k))))
+    (offer "id token HS512 tag" (crypto/hmac-sha512 (key64) p512) nil 1
+           (lambda ((x str)) -> str (id-token p512 x (oidc/OidcKeyHs512 (key64)))))
+    (offer "reuse verifier as state" v t 42 (lambda ((x str)) -> str (auth-url x (nonce) v)))
+    (offer "reuse verifier as nonce" v t 42 (lambda ((x str)) -> str (auth-url (state) x v)))
+    (offer "reuse state as nonce" (state) t 20 (lambda ((x str)) -> str (auth-url (state) x v)))))
+
+;; Every call of secret-all-zero-p in web.auth, and the two that go through webauth/jwt-hmac-secret-error. The matching value
+;; is the key of 32 zero bytes; each token is made with the key that is offered.
+(def- zero-callers () -> i64 !io
+  (let ((zero (zeros 32 (strbuf-new 32))) (tok (lambda ((k str)) -> str (csrf-tok (csrf-tag k)))))
+    (offer "key of csrf-cfg-build" zero nil -1
+           (lambda ((k str)) -> str (outcome (auth/csrf-cfg-build k "__Host-csrf" "x-csrf-token" "https://app.example.com"))))
+    (offer "key of csrf-token-make" zero nil -1 (lambda ((k str)) -> str (outcome (auth/csrf-token-make k "sess-1" "csrf-nonce-16byte"))))
+    (offer "key of csrf-verify" zero nil -1 (lambda ((k str)) -> str (csrf k (funcall tok k) (funcall tok k))))
+    (offer "key of csrf-middleware" zero nil -1 (lambda ((k str)) -> str (csrf-post k (funcall tok k) (funcall tok k))))
+    (offer "key of jwt-sign-hs256" zero nil -1 (lambda ((k str)) -> str (outcome (auth/jwt-sign-hs256 k (claims (nonce))))))
+    (offer "key of jwt-verify-hs256" zero nil -1
+           (lambda ((k str)) -> str (jwt k (crypto/hmac-sha256 k (signed-part "HS256" (nonce))))))))
+
+;; n zero bytes.
+(def- zeros ((n i64) (sb !strbuf)) -> str (if (fx<= n 0) (strbuf-to-str sb) (zeros (fx- n 1) (strbuf-push-byte! sb 0))))
+
+;; ---- More values for the shipped modules ----
+
+;; Pairs of equal changes in two bytes, which would cancel if the comparison combined the differences by XOR.
+(def- pairs ((s str) (i i64) (j i64) (n i64)) -> i64
+  (cond ((fx>= i (len s)) n)
+        ((fx>= j (len s)) (pairs s (fx+ i 1) (fx+ i 2) n))
+        (t (pairs s i (fx+ j 1) (fx+ n (same "auth-ct-eq pairs" (yes (auth/auth-ct-eq s (change (change s i 11 nil) j 11 nil))) "no"))))))
+
+;; auth-ct-eq for all lengths from 1 to 40, in both orders.
+(def- eq-sweep ((n i64) (acc i64)) -> i64
+  (if (fx> n 40) acc
+    (let* ((s (sub (cat (key64) (state)) 0 n)) (ab (lambda ((x str)) -> str (yes (auth/auth-ct-eq s x)))) (ba (lambda ((x str)) -> str (yes (auth/auth-ct-eq x s)))))
+      (eq-sweep (fx+ n 1)
+        (+ acc (same "auth-ct-eq" (funcall ab (sub (cat s "x") 0 n)) "yes") (pairs s 0 1 0)
+           (changes "auth-ct-eq" ab s nil "no" 0 1 0) (lengths "auth-ct-eq" ab s "no" 0 0)
+           (changes "auth-ct-eq" ba s nil "no" 0 1 0) (lengths "auth-ct-eq" ba s "no" 0 0))))))
+
+;; Run what fits the modules.
+(def xa-cli-main () -> i64 !io
+  (let* ((args (sys-argv)) (mode (if (fx= (length args) 2) (nth 1 args) "")))
+    (cond ((equal mode "opposite-ct-eq") (eq-callers t))
+          ((equal mode "opposite-all-zero") (zero-callers))
+          ((equal mode "shipped")
+           (eq-callers nil)
+           (zero-callers)
+           (offer "pkce verifier" (verifier) t 0 (lambda ((x str)) -> str (pkce x (challenge))))
+           (print (cat "auth-ct-eq empty: " (yes (auth/auth-ct-eq "" "")) "; sweep: " (str (eq-sweep 1 0))))
+           (print (cat "reuse of all three: " (auth-url (verifier) (verifier) (verifier))))
+           0)
+          (t (error "PROBE_USAGE shipped | opposite-ct-eq | opposite-all-zero")))))

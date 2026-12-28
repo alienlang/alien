@@ -1,0 +1,333 @@
+#!/usr/bin/env alien-run
+;;; tests/web/gates/web_auth_ct_eq_test.aln -- checks how web.auth and web.oidc compare secrets: CSRF tokens and tags, the tags
+;;; of HS256 tokens and ID Tokens, PKCE challenges, the callback state, the ID Token nonce, and the check that the state, the
+;;; nonce and the PKCE verifier differ from one another.
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/web/gates/web_auth_ct_eq_test.aln
+;;; All parts compile web_auth_ct_eq_probe.aln with the modules under lib/, for x86-64 and AArch64 at -O1 and -O2.
+;;; 1. Static: alien-ir-verify --ct-check on web.auth/auth-ct-eq, web.oidc/secret-reuse-verdicts, webauth/secret-all-zero-p,
+;;; crypto/ct-eq and ct/ct-eq has to pass with exit code 0. With copies of web.auth and web.oidc that use equal instead of
+;;; ct-eq, it has to report the first two with exit code 1. The report has to have the expected lines and no others, in order.
+;;; 2. Results: the probe offers each caller the matching value, that value with each byte and with all bytes changed, and
+;;; values of other lengths. The outcomes, verdicts or whole error texts, have to be those of the table below.
+;;; 3. Callers: the callers also parse and decode their input, so --ct-check cannot pass for them. The probe therefore runs
+;;; again with copies of crypto and ct whose ct-eq gives the opposite answer for texts of equal length. Each caller then has
+;;; to refuse the matching value and to accept every changed one. A caller that compares the whole value or a part of it in
+;;; another way, instead of ct-eq or in addition, gives another outcome for one of them. A copy of webauth with the opposite
+;;; secret-all-zero-p checks the callers of that function in the same way.
+;;; Scope: lengths and verdicts are public. The static part reads compiler dumps at -O1 and -O2; -Os is not covered. Parsing,
+;;; decoding and the checks of the character set of a value are not covered, and nothing here is a statement about timing.
+;;; Only the callers in the table are checked. A comparison added elsewhere, or a new function that nothing here calls, is not
+;;; noticed, and neither is code that reads a secret without a change of the outcome.
+;;; iss, aud, azp, client_id, alg, typ, and the names of headers, cookies and parameters are public and compared with
+;;; equal. jwt-verify-hs256 compares the public header of a token with auth-ct-eq; a change of that is not noticed here.
+;;; rate-limiter-check looks up the key of its caller in a map, so that key must not be a secret.
+;;; Neither module reads at_hash or c_hash.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; ---- Reports of alien-ir-verify --ct-check ----
+
+;; A checked function with its secret parameters, and whether the check has to pass.
+(struct Row (spec str) (ok bool))
+
+;; Trim bytes up to 32 from the end of t[i..j).
+(def- trim-end ((t0 str) (i i64) (j i64)) -> str
+  (if (and (fx> j i) (fx<= (byte t0 (fx- j 1)) 32)) (trim-end t0 i (fx- j 1)) (sub t0 i j)))
+
+;; Trim bytes up to 32 from both ends of t, starting at i.
+(def- trim ((t0 str) (i i64)) -> str
+  (if (and (fx< i (len t0)) (fx<= (byte t0 i) 32)) (trim t0 (fx+ i 1)) (trim-end t0 i (len t0))))
+
+;; The trimmed lines of out from i on without empty ones. Text after the last newline is a line too.
+(def- lines-of ((out str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len out)) (reverse acc)
+    (let* ((k (string-find out "\n" i)) (e (if (fx< k 0) (len out) k)) (ln (trim (sub out i e) 0)))
+      (lines-of out (fx+ e 1) (if (equal ln "") acc (cons ln acc))))))
+
+;; "#0:str,#1:str" for the parameters "0s,1s" of a spec.
+(def- secret-field ((ps (list str))) -> str
+  (if (null ps) ""
+    (cat "#" (sub (car ps) 0 (fx- (len (car ps)) 1)) ":str" (if (null (cdr ps)) "" ",") (secret-field (cdr ps)))))
+
+;; The whole first line of the report for r on arch at opt (O1 or O2).
+(def- header ((r Row) (arch str) (opt str)) -> str
+  (let* ((spec (row-spec r)) (k (string-find spec ":" 0)) (level (if (row-ok r) "pass" "fail")))
+    (cat "CT-CHECK " (if (row-ok r) "PASS" "FAIL") " [" (if (equal arch "aarch64") "a64-" "") opt "] " spec " levelA=" level " levelB=" level
+         " isa=" arch " opt=-" opt " fn=" (sub spec 0 k) " secret=" (secret-field (s/split-str (sub spec (fx+ k 1) (len spec)) ",")))))
+
+;; First lines for rows at opt, in front of rest.
+(def- headers ((rows (list Row)) (arch str) (opt str) (rest (list str))) -> (list str)
+  (if (null rows) rest (cons (header (car rows) arch opt) (headers (cdr rows) arch opt rest))))
+
+;; Number of rows that have to pass, added to n.
+(def- passing ((rows (list Row)) (n i64)) -> i64
+  (if (null rows) n (passing (cdr rows) (if (row-ok (car rows)) (fx+ n 1) n))))
+
+;; The last line of a report for rows.
+(def- summary ((rows (list Row)) (arch str)) -> str
+  (let* ((n (fx* 2 (len rows))) (p (fx* 2 (passing rows 0))))
+    (cat "CT-CHECK SUMMARY " (if (fx= p n) "PASS" "FAIL") ": " (str p) " of " (str n) " checks passed, " (str (fx- n p)) " failed (isa=" arch
+         ", -O1 and -O2, Level A AIR-L + Level B post-RA MIR)")))
+
+;; The text of ln between pre and post, or "" when ln does not start with pre and end with post.
+(def- between ((ln str) (pre str) (post str)) -> str
+  (if (and (fx> (len ln) (fx+ (len pre) (len post))) (s/starts-with ln pre) (s/ends-with ln post))
+    (sub ln (len pre) (fx- (len ln) (len post))) ""))
+
+;; True when ln is the class line of cls, with a hint.
+(def- class-p ((ln str) (cls str)) -> bool (not (equal (between ln (cat "class: " cls "; hint: ") "") "")))
+
+;; The function that a first line names.
+(def- fn-of ((ln str)) -> str (let ((k (fx+ (string-find ln " fn=" 0) 4))) (sub ln k (string-find ln " " k))))
+
+;; True when ls starts with the three violations that a call of equal in function f gives, each with its class line: the call
+;; at level A, the same call at level B in the machine function xfn_<n>, and that this function does not return.
+(def- violations-p ((ls (list str)) (f str)) -> bool
+  (if (fx< (len ls) 6) nil
+    (let* ((call (between (nth 2 ls) (cat "violation: [B] " f " (xfn_") " \"rt_b_str_eq\"): call to unaudited runtime helper rt_b_str_eq (fail closed)"))
+           (k (string-find call "): inst " 0)) (n (if (fx< k 0) "" (sub call 0 k))))
+      (and (not (equal (between (nth 0 ls) (cat "violation: [A] " f ": block ") ": call to non-CT-summarized function rt_b_str_eq with secret input") ""))
+           (s/digits-p n)
+           (equal (nth 4 ls)
+                  (cat "violation: [B] xfn_" n ": never returns under the parameter kind spec (spec letter does not match the parameter's "
+                       "runtime type guard?) (fail closed)"))
+           (class-p (nth 1 ls) "unaudited call") (class-p (nth 3 ls) "unaudited call") (class-p (nth 5 ls) "unmodeled (fail closed)")))))
+
+;; "" when the lines ls are exactly those of the first lines want, in this order, with the violations of each row that
+;; fails, and then end; else what is wrong.
+(def- problem ((ls (list str)) (want (list str)) (end str)) -> str
+  (cond
+    ((null ls) "the report ends too early")
+    ((null want) (cond ((not (equal (car ls) end)) (cat "not the summary: " (car ls))) ((null (cdr ls)) "") (t (cat "text after the summary: " (cadr ls)))))
+    ((not (equal (car ls) (car want))) (cat "not the expected line: " (car ls)))
+    ((s/starts-with (car ls) "CT-CHECK PASS ") (problem (cdr ls) (cdr want) end))
+    ((violations-p (cdr ls) (fn-of (car ls))) (problem (cdr (cddr (cddr (cddr ls)))) (cdr want) end))
+    (t (cat "not the expected violations below: " (car ls)))))
+
+;; "" when out is exactly the report for rows on arch.
+(def- report-problem ((out str) (rows (list Row)) (arch str)) -> str
+  (problem (lines-of out 0 nil) (headers rows arch "O1" (headers rows arch "O2" nil)) (summary rows arch)))
+
+;; The lines xs, each with pre before it and post after it.
+(def- joined ((xs (list str)) (pre str) (post str)) -> str
+  (if (null xs) "" (cat pre (car xs) post (joined (cdr xs) pre post))))
+
+;; The violations of the row that fails in a sample.
+(def- sample-violations () -> (list str)
+  (list "violation: [A] m/leaky: block entry: call to non-CT-summarized function rt_b_str_eq with secret input" "class: unaudited call; hint: h"
+        "violation: [B] m/leaky (xfn_12): inst 3 (9 \"rt_b_str_eq\"): call to unaudited runtime helper rt_b_str_eq (fail closed)"
+        "class: unaudited call; hint: h"
+        (cat "violation: [B] xfn_12: never returns under the parameter kind spec (spec letter does not match the parameter's "
+             "runtime type guard?) (fail closed)")
+        "class: unmodeled (fail closed); hint: h"))
+
+;; The rows of a sample. The first one fails.
+(def- sample-rows () -> (list Row) (list (make-row "m/leaky:0s,1s" nil) (make-row "m/fine:0s,2s" t)))
+
+;; A sample report on arch.
+(def- sample ((arch str)) -> (list str)
+  (let ((a (car (sample-rows))) (b (cadr (sample-rows))))
+    (append (cons (header a arch "O1") (sample-violations))
+      (append (list (header b arch "O1"))
+        (append (cons (header a arch "O2") (sample-violations)) (list (header b arch "O2") (summary (sample-rows) arch)))))))
+
+;; The parser accepts text, or refuses it when good is nil.
+(def- sample-ok ((what str) (text str) (good bool)) -> i64
+  (let ((p (report-problem text (sample-rows) "aarch64")))
+    (if (eq good (equal p "")) 1 (error (cat "FAIL: report parser: " what ": " p)))))
+
+;; Every fault below, put into a good report, is refused. The number of cases.
+(def- test-parser () -> i64
+  (let* ((good (joined (sample "aarch64") "" "\n")) (end (cat (summary (sample-rows) "aarch64") "\n")) (vs (sample-violations))
+         (a (cat (nth 0 vs) "\n" (nth 1 vs) "\n")) (b (cat (nth 2 vs) "\n" (nth 3 vs) "\n")) (c (cat (nth 4 vs) "\n" (nth 5 vs) "\n"))
+         (fine1 (cat (header (cadr (sample-rows)) "aarch64" "O1") "\n")) (fine2 (cat (header (cadr (sample-rows)) "aarch64" "O2") "\n"))
+         (bad (lambda ((what str) (from str) (to str)) -> i64
+                (let ((k (string-find good from 0)))
+                  (if (fx< k 0) (error (cat "FAIL: report parser: no text " from))
+                    (sample-ok what (cat (sub good 0 k) to (sub good (fx+ k (len from)) (len good))) nil))))))
+    (+ (sample-ok "good" good t)
+       (sample-ok "blanks" (joined (sample "aarch64") " \t " "\t \r\n\r\n") t)
+       (sample-ok "no newline at the end" (sub good 0 (fx- (len good) 1)) t)
+       (sample-ok "text after the end" (cat good "x") nil)
+       (sample-ok "empty" "" nil)
+       (sample-ok "other target" (joined (sample "x86-64") "" "\n") nil)
+       (funcall bad "no summary" end "")
+       (funcall bad "two summaries" end (cat end end))
+       (funcall bad "other count" "2 of 4" "3 of 4")
+       (funcall bad "other isa" "isa=aarch64" "isa=x86-64")
+       (funcall bad "other level" "opt=-O1" "opt=-O2")
+       (funcall bad "other function" "fn=m/leaky" "fn=m/fine")
+       (funcall bad "other parameter" "secret=#0:str,#1:str" "secret=#0:str")
+       (funcall bad "level A passes" "levelA=fail" "levelA=pass")
+       (funcall bad "level B skipped" "levelB=pass" "levelB=skipped")
+       (funcall bad "more text in a row" "secret=#0:str,#2:str" "secret=#0:str,#2:str x")
+       (funcall bad "row twice" fine1 (cat fine1 fine1))
+       (funcall bad "row twice at the end" fine2 (cat fine2 fine1))
+       (funcall bad "row missing" fine2 "")
+       (funcall bad "row in the place of another" fine2 fine1)
+       (funcall bad "row of another function" fine1 (cat fine1 (header (make-row "m/other:0s" t) "aarch64" "O1") "\n"))
+       (funcall bad "error line" "violation: [A] m/leaky" "error: m/leaky")
+       (funcall bad "violation in a row that passes" fine1 (cat fine1 a))
+       (funcall bad "violation twice" a (cat a a))
+       (funcall bad "violation twice at level B" c (cat c c))
+       (funcall bad "violations in another order" (cat a b) (cat b a))
+       (funcall bad "no violation of level A" a "")
+       (funcall bad "no violation of level B" b "")
+       (funcall bad "no last violation" c "")
+       (funcall bad "one more violation" c (cat c "violation: [A] m/leaky: block entry: secret branch condition (br c0)\nclass: secret branch; hint: h\n"))
+       (funcall bad "violation of another function" "[A] m/leaky" "[A] m/fine")
+       (funcall bad "violation of another function at level B" "[B] m/leaky" "[B] m/fine")
+       (funcall bad "violation of another machine function" "[B] xfn_12" "[B] xfn_13")
+       (funcall bad "violation with another helper" "function rt_b_str_eq" "function rt_b_equal")
+       (funcall bad "no class line" "class: unaudited call; hint: h\n" "")
+       (funcall bad "class without a name" "class: unaudited call" "class: ")
+       (funcall bad "class of another kind" "class: unaudited call" "class: secret branch"))))
+
+;; ---- Expected output of the probe ----
+
+;; A caller in the probe: its name, the outcome for the matching value, how many changed values there are and their outcome,
+;; and how many values of other lengths there are, which give the same outcome, or 0 when it gets none. A binary value of k
+;; bytes has 11 (k + 1) changes and a text of k characters 65 (k + 1), of which the last 11 or 65 change all bytes.
+(struct Caller (name str) (right str) (n i64) (changed str) (more i64))
+
+;; The lines for xs. With opposite answers the outcomes for the matching value and for the changed ones are exchanged. A value
+;; of another length keeps its outcome, because the lengths are compared before.
+(def- caller-text ((xs (list Caller)) (opp bool)) -> str
+  (if (null xs) ""
+    (let ((x (car xs)))
+      (cat (caller-name x) ": " (if opp (caller-changed x) (caller-right x)) "; " (str (caller-n x)) " changed: " (if opp (caller-right x) (caller-changed x))
+           (if (fx= (caller-more x) 0) "" (cat "; " (str (caller-more x)) " other lengths: " (caller-changed x))) "\n" (caller-text (cdr xs) opp)))))
+
+;; The calls of ct-eq that see a secret.
+(def- eq-callers () -> (list Caller)
+  (let ((csrf "403 Forbidden: invalid CSRF token") (tag "oidc: id_token rejected: webauth: JWT signature mismatch")
+        (reuse "oidc: PKCE code_verifier must not be reused as state or nonce"))
+    (list (make-caller "auth-ct-eq" "yes" 363 "no" 33) (make-caller "csrf-verify tag" "yes" 363 "no" 33) (make-caller "csrf-verify cookie" "yes" 4420 "no" 68)
+          (make-caller "csrf-middleware cookie" "200 passed" 4420 csrf 68) (make-caller "pkce challenge" "yes" 2860 "no" 44)
+          (make-caller "jwt HS256 tag" "ok" 363 "auth-jwt: JWT signature mismatch" 32)
+          (make-caller "callback state" "ok" 1430 "oidc: callback state mismatch (CSRF refused)" 22)
+          (make-caller "id token nonce" "ok" 1235 "oidc: nonce mismatch (replay refused)" 19)
+          (make-caller "id token HS256 tag" "ok" 363 tag 32) (make-caller "id token HS512 tag" "ok" 715 tag 64)
+          (make-caller "reuse verifier as state" reuse 2860 "ok" 2) (make-caller "reuse verifier as nonce" reuse 2860 "ok" 2)
+          (make-caller "reuse state as nonce" "oidc: state must not be reused as nonce" 1430 "ok" 2))))
+
+;; The calls of secret-all-zero-p in web.auth, and those of webauth/jwt-hmac-secret-error. The matching value is all zero.
+(def- zero-callers () -> (list Caller)
+  (let ((csrf "csrf: secret must not be all zero") (jwt "auth-jwt: HS256 secret must not be all zero"))
+    (list (make-caller "key of csrf-cfg-build" csrf 363 "ok" 0) (make-caller "key of csrf-token-make" csrf 363 "ok" 0)
+          (make-caller "key of csrf-verify" "no" 363 "yes" 0)
+          (make-caller "key of csrf-middleware" "403 Forbidden: CSRF origin check failed" 363 "200 passed" 0)
+          (make-caller "key of jwt-sign-hs256" jwt 363 "ok" 0) (make-caller "key of jwt-verify-hs256" jwt 363 "ok" 0))))
+
+;; What the probe prints for mode.
+(def- probe-text ((mode str)) -> str
+  (cond ((equal mode "opposite-ct-eq") (caller-text (eq-callers) t))
+        ((equal mode "opposite-all-zero") (caller-text (zero-callers) t))
+        (t (cat (caller-text (eq-callers) nil) (caller-text (zero-callers) nil) (caller-text (list (make-caller "pkce verifier" "yes" 2860 "no" 44)) nil)
+                "auth-ct-eq empty: yes; sweep: 31340\n"
+                "reuse of all three: oidc: PKCE code_verifier must not be reused as state or nonce\n"))))
+
+;; ---- Copies of modules ----
+
+;; Write a copy of lib/<name>.aln to dir/<sub-dir>/<mod>.aln with every from replaced by to. A copy without a change fails the job
+;; that uses it, because that job expects the effect of the change.
+(def- write-copy ((dir str) (sub-dir str) (name str) (mod str) (from str) (to str)) -> bool (!fs !fs-ro)
+  (let ((src (read-file (cat "lib/" name ".aln"))) (out (cat dir "/" sub-dir "/" mod ".aln")))
+    (sh/mkdir-p (sh/dirname out))
+    (write-file out (s/replace-all src from to))))
+
+;; Write the copies that compare with equal, and those whose ct-eq or secret-all-zero-p gives the opposite answer. ct-eq still
+;; refuses unequal lengths, so that a caller with several comparisons can be led to each of them.
+(def- write-copies ((dir str)) -> bool (!fs !fs-ro)
+  (let* ((eq-head "(def ct-eq ((a str) (b str)) -> bool") (zero-head "(def secret-all-zero-p ((secret str)) -> bool")
+         (eq-new (cat eq-head " (and (fx= (len a) (len b)) (not (ct-eq-shipped a b))))\n\n  (def- ct-eq-shipped ((a str) (b str)) -> bool"))
+         (zero-new (cat zero-head " (not (all-zero-shipped secret)))\n\n  (def- all-zero-shipped ((secret str)) -> bool")))
+    (write-copy dir "equal" "web/auth" "web/auth" "(crypto/ct-eq " "(equal ")
+    (write-copy dir "equal" "web/oidc" "web/oidc" "(ct/ct-eq " "(equal ")
+    (write-copy dir "opposite-ct-eq" "crypto" "crypto" eq-head eq-new)
+    (write-copy dir "opposite-ct-eq" "ct" "ct" eq-head eq-new)
+    (write-copy dir "opposite-all-zero" "secret_mods/webauth" "webauth" zero-head zero-new)))
+
+;; ---- Jobs ----
+
+;; A job for sh/run-parallel: label, command, environment, directory and time limit in seconds.
+(type job (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
+
+;; Its result: label, exit code, stdout, stderr and milliseconds.
+(type result (tuple str i64 str str i64))
+
+;; What a job has to show: its exit code, and "" from the check of its output.
+(struct Want (code i64) (check (fn (str) str)))
+
+;; The program of all parts.
+(def- probe () -> str "tests/web/gates/web_auth_ct_eq_probe.aln")
+
+;; The checked functions; the two that the copies with equal change pass unless leaky.
+(def- rows ((leaky bool)) -> (list Row)
+  (list (make-row "web.auth/auth-ct-eq:0s,1s" (not leaky)) (make-row "web.oidc/secret-reuse-verdicts:0s,1s,2s" (not leaky))
+        (make-row "webauth/secret-all-zero-p:0s" t) (make-row "crypto/ct-eq:0s,1s" t) (make-row "ct/ct-eq:0s,1s" t)))
+
+;; "--ct-check spec" for each row.
+(def- ct-args ((xs (list Row))) -> (list str) (if (null xs) nil (cons "--ct-check" (cons (row-spec (car xs)) (ct-args (cdr xs))))))
+
+;; Check of part 1 on arch.
+(def- static-job ((ivf str) (comp str) (dir str) (arch str) (leaky bool)) -> (pair job Want)
+  (cons (vec (cat "static check (" arch ", -O1 and -O2" (if leaky ", with equal: 4 reports)" ")"))
+             (append (list ivf "--compiler" comp "--arch" arch "--file" (probe) "--lib-dir" (if leaky (cat dir "/equal") "lib") "--lib-dir" "lib")
+                     (ct-args (rows leaky)))
+             nil nil 580)
+        (make-want (if leaky 1 0) (lambda ((out str)) -> str (report-problem out (rows leaky) arch)))))
+
+;; Job that builds the probe with the modules of mode and runs it, under qemu unless that is "".
+(def- run-job ((alien str) (dir str) (qemu str) (arch str) (opt str) (mode str)) -> (pair job Want)
+  (let ((bin (cat dir "/probe-" mode "-" arch opt)) (want (probe-text mode)))
+    (cons (vec (cat "callers, " mode " (" arch ", " opt ")")
+               (append (list "/bin/sh" "-c" "b=$1; q=$2; m=$3; shift 3; \"$@\" --bin \"$b\" >&2 && ${q:+\"$q\"} \"$b\" \"$m\"" "sh" bin qemu mode alien opt
+                             "--strict-types" "--caps" "io" "--file" (probe))
+                       (append (if (equal mode "shipped") nil (list "--lib-dir" (cat dir "/" mode)))
+                               (append (list "--lib-dir" "lib") (if (equal arch "aarch64") (list "--target" "aarch64-linux") nil))))
+               nil nil 580)
+          (make-want 0 (lambda ((out str)) -> str (if (equal out want) "" "the output is not the expected text"))))))
+
+;; The runs of parts 2 and 3 on arch at the levels opts.
+(def- run-jobs ((alien str) (dir str) (qemu str) (arch str) (opts (list str))) -> (list (pair job Want))
+  (if (null opts) nil
+    (cons (run-job alien dir qemu arch (car opts) "shipped")
+      (cons (run-job alien dir qemu arch (car opts) "opposite-ct-eq")
+        (cons (run-job alien dir qemu arch (car opts) "opposite-all-zero") (run-jobs alien dir qemu arch (cdr opts)))))))
+
+;; The jobs of pairs.
+(def- jobs-of ((xs (list (pair job Want)))) -> (list job) (if (null xs) nil (cons (car (car xs)) (jobs-of (cdr xs)))))
+
+;; What the job named label has to show.
+(def- want-of ((label str) (xs (list (pair job Want)))) -> Want
+  (cond ((null xs) (error (cat "FAIL: no job " label))) ((equal (at (car (car xs)) 0) label) (cdr (car xs))) (t (want-of label (cdr xs)))))
+
+;; Print a verdict for each result and count the failures.
+(def- judge ((rs (list result)) (xs (list (pair job Want))) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let* ((r (car rs)) (w (want-of (at r 0) xs)) (static (s/starts-with (at r 0) "static"))
+           (why (if (fx= (at r 1) (want-code w)) (funcall (want-check w) (if static (cat (at r 2) (at r 3)) (at r 2))) "wrong exit code")))
+      (print (if (equal why "") (cat "[PASS] " (at r 0)) (cat "[FAIL] " (at r 0) ": " why "; exit " (str (at r 1)) "\n" (at r 2) (at r 3))))
+      (judge (cdr rs) xs (if (equal why "") bad (fx+ bad 1))))))
+
+;; Run all jobs, at most four at a time, and print the verdict of the suite.
+(def- run-all ((ivf str) (comp str) (alien str) (dir str) (cases i64)) -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let* ((_w (write-copies dir)) (qemu (sh/find-qemu-aarch64)) (cpus (sh/nproc)) (opts (list "-O1" "-O2"))
+         (static (list (static-job ivf comp dir "x86-64" nil) (static-job ivf comp dir "aarch64" nil)
+                       (static-job ivf comp dir "x86-64" t) (static-job ivf comp dir "aarch64" t)))
+         (xs (append static (append (run-jobs alien dir "" "x86-64" opts) (if (null qemu) nil (run-jobs alien dir qemu "aarch64" opts)))))
+         (rs (sh/run-parallel (cond ((fx< cpus 1) 1) ((fx< cpus 4) cpus) (t 4)) (jobs-of xs))))
+    (if (null qemu) (print "[SKIP] web_auth_ct_eq_test: 6 runs on AArch64: qemu-aarch64 not found") nil)
+    (cond ((or (fx> (judge rs xs 0) 0) (not (fx= (len rs) (len xs)))) 1)
+          (t (print (cat "PASS web_auth_ct_eq_test: " (str (len xs)) " jobs and " (str cases) " parser cases, skipped=" (if (null qemu) "6" "0"))) 0))))
+
+;; Check the parser, find the tools and run the jobs.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((cases (test-parser)) (ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler"))
+        (alien (sh/realpath-existing "build/alien")))
+    (if (or (null ivf) (null comp) (null alien) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)) (not (sh/safe-exe-p alien)))
+      (progn (tk/skip-suite! "web_auth_ct_eq_test" "build/alien-ir-verify, build/alien-compiler or build/alien not found or not safe to run") 0)
+      (sh/with-temp-dir "web-auth-ct-eq" (lambda ((dir str)) -> i64 (run-all ivf comp alien dir cases))))))
