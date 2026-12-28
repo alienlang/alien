@@ -1,0 +1,390 @@
+;;; Program layout, access bounds, guards, packing and the call-level scheduler, for
+;;; win64_audio_rt_parity_test.aln. The numeric anchor is the stereo gain-and-mix kernel advanced
+;;; one frame at known inputs: 2.5 and 4.0 in binary32. Limit edges pin ABI status codes, the
+;;; batch grammar, region access past the last element, and bank coefficient bounds.
+
+(import ar_show :as w)
+(import audio_rt.sched :as sc)
+(import audio_rt.layout :as lay)
+(import audio_rt.bounds :as bnd)
+(import audio_rt.check :as chk)
+(import audio_rt.guards :as grd)
+(import audio_rt.pack_common :as pk)
+(import audio_rt.internal_helpers :as ih)
+(import audio_rt.gain_kernel :as gk)
+(import audio_rt.eval :as ev)
+(import audio_rt.ir :as ir)
+(import audio_rt.xfade :as xf)
+(import result :as res)
+
+;; The gain-and-mix program in the fused profile.
+(def- prog () -> sc/Program (gk/gain-mix-program "gm" t))
+
+;; Float stored at params index i of an initialized scheduler state.
+(def- param-val ((st sc/SchedState) (i i64)) -> f64
+  (let ((v (or (ev/slab-get (sc/schedstate-slab st) "params") (error "no params"))))
+    (match (vec-ref v i) ((ev/VF x) x) (_ (error "not a float")))))
+
+;; ABI status constants from the specification.
+(def- abi-cases () -> str
+  (let* ((p (prog))
+         (ps (sc/program-params p))
+         (bad (sc/program-build
+                (ir/make-kernel "bad" 0 4 2 (list 44100 48000 96000) 6 16 8 t 16384
+                  (list (ir/make-region "params" (ir/EF32) 2 16 (ir/KParam) "")
+                        (ir/make-region "params" (ir/EF32) 2 16 (ir/KParam) ""))
+                  (list (ir/make-step "mix" (ir/SKFrame) 4 2 (list (ir/SOut 0 (ir/XF32 0))))))
+                0 nil nil nil nil nil nil nil nil nil)))
+    (cat
+    (w/check "abi version" (sc/ABI-VERSION) 1)
+    (w/check "ok" (sc/ADSP-OK) 0)
+    (w/check "err slab" (sc/ADSP-ERR-SLAB) -1)
+    (w/check "err arg" (sc/ADSP-ERR-ARG) -2)
+    (w/check "err full" (sc/ADSP-ERR-FULL) -3)
+    (w/check "err malformed" (sc/ADSP-ERR-MALFORMED) -4)
+    (w/check "err unstable" (sc/ADSP-ERR-UNSTABLE) -5)
+    (w/check "ev param" (sc/EV-PARAM) 1)
+    (w/check "ev param group" (sc/EV-PARAM-GROUP) 2)
+    (w/check "ev bank" (sc/EV-BANK) 3)
+    (w/check "ev bank coef" (sc/EV-BANK-COEF) 4)
+    (w/check "ev custom base" (sc/EV-CUSTOM-BASE) 16)
+    (w/check "stat rejected calls" (sc/STAT-REJECTED-CALLS) 0)
+    (w/check "stat malformed" (sc/STAT-MALFORMED-EVENTS) 1)
+    (w/check "stat late" (sc/STAT-LATE-EVENTS) 2)
+    (w/check "stat rejected banks" (sc/STAT-REJECTED-BANKS) 3)
+    (w/check "stat count" (sc/STAT-COUNT) 5)
+    (w/check "program valid" (sc/program-violations p) (list))
+    (w/check "program unfused valid" (sc/program-violations (gk/gain-mix-program "gm" nil)) (list))
+    (w/check "program latency" (sc/program-latency p) 0)
+    (w/check "program params" (len ps) 2)
+    (w/check "program param0 name" (sc/paramspec-name (car ps)) "gain_a")
+    (w/check "program param1 name" (sc/paramspec-name (car (cdr ps))) "gain_b")
+    (w/check "program param0 def" (sc/paramspec-def (car ps)) 1.0)
+    (w/check "program param1 def" (sc/paramspec-def (car (cdr ps))) 0.5)
+    (w/check "program bad violations" (sc/program-violations bad)
+      (list
+        "max_frames must be in 1 .. 4096" "region 'params': duplicate name"
+        "region '_adsp_io_in': the element count must be positive and fit its area"
+        "region '_adsp_io_out': the element count must be positive and fit its area"
+        "mix (frame step): output port 1 is not written on every path"
+        "max_frames must be from 1 to 4096" "step_wires length must equal the number of steps"
+        "out_wires length must equal channels_out")))))
+
+;; Parameter clamping, including NaN fallback and f32 rounding.
+(def- clamp-cases () -> str
+  (let ((ps (car (sc/program-params (prog)))))
+    (cat
+      (w/check "clamp hi" (sc/clamp-param ps 3.0) 2.0)
+      (w/check "clamp lo" (sc/clamp-param ps -1.0) 0.0)
+      (w/check "clamp nan to def" (sc/clamp-param ps (w/nan)) 1.0)
+      (w/check "clamp inside" (sc/clamp-param ps 1.25) 1.25)
+      (w/check-bits "clamp 0.1 rounds f32" (sc/clamp-param ps 0.1) 4591870180174331904)
+      (w/check "clamp exact lo" (sc/clamp-param ps 0.0) 0.0)
+      (w/check "clamp exact hi" (sc/clamp-param ps 2.0) 2.0))))
+
+;; Bank coefficient validation with a real biquad section.
+(def- bank-cases () -> str
+  (let* ((b (sc/make-bankspec 0 "b" "a" "t" "p" "s" 5 5 t 100.0 0.001 t (list 0 1 2 3 4) nil nil 0 0))
+         (good (list 0.015505288 0.031010576 0.015505288 -1.6299355 0.69195665))
+         (flat (sc/make-bankspec 0 "b" "a" "t" "p" "s" 4 4 nil 100.0 0.001 nil (list 0 1 2 3) nil nil 0 0)))
+    (cat
+      (w/check "bank stable" (sc/validate-bank-f32 b good) t)
+      (w/check "bank short" (sc/validate-bank-f32 b (list 0.0 0.0)) nil)
+      (w/check "bank over bound" (sc/validate-bank-f32 b (list 200.0 0.0 0.0 0.0 0.0)) nil)
+      (w/check "bank unstable" (sc/validate-bank-f32 b (list 0.0 0.0 0.0 5.0 0.0)) nil)
+      (w/check "bank nan" (sc/validate-bank-f32 b (list (w/nan) 0.0 0.0 0.0 0.0)) nil)
+      (w/check "flat bank ok" (sc/validate-bank-f32 flat (list 1.0 -1.0 0.5 0.0)) t)
+      (w/check "flat bank over" (sc/validate-bank-f32 flat (list 101.0 0.0 0.0 0.0)) nil))))
+
+;; Batch grammar classification and validation.
+(def- batch-cases () -> str
+  (let ((p (prog))
+        (single (sc/make-event 1 0 1 7 0 1.5))
+        (head (sc/make-event 2 1 0 7 2 0.0))
+        (mem1 (sc/make-event 1 2 0 7 0 0.5))
+        (badflag (sc/make-event 1 1 0 7 1 1.0)))
+    (cat
+      (w/check "class empty" (sc/classify-unit p nil) (sc/ClsBad))
+      (w/check "class single" (sc/classify-unit p (list single)) (sc/ClsGood 1 7))
+      (w/check "class group" (sc/classify-unit p (list head mem1)) (sc/ClsGood 2 7))
+      (w/check "class bad kind" (sc/classify-unit p (list badflag)) (sc/ClsBad))
+      (w/check "batch empty" (sc/validate-batch p nil) nil)
+      (w/check "batch single" (sc/validate-batch p (list single)) t)
+      (w/check "batch group" (sc/validate-batch p (list head mem1)) t)
+      (w/check "batch truncated" (sc/validate-batch p (list head)) nil)
+      (w/check "batch bad" (sc/validate-batch p (list badflag)) nil))))
+
+;; View of one scheduler event as data with float bits, so every field is judged.
+(def- ev-view ((e sc/Event)) -> (list any)
+  (list (sc/event-kind e) (sc/event-flags e) (sc/event-target e) (sc/event-when e)
+        (sc/event-group e) (f64->bits (sc/event-value e))))
+
+;; Push `n` one-event singles (distinct `when`) onto `st`, threading the state.
+(def- push-many ((p sc/Program) (st sc/SchedState) (n i64)) -> sc/SchedState
+  (if (fx<= n 0) st
+    (push-many p (cdr (sc/sched-ring-push-n p st (list (sc/make-event 1 0 0 n 0 0.0)))) (fx- n 1))))
+
+;; `n` ones in a list, for frame-length channel inputs.
+(def- ones ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (ones (fx- n 1) (cons 1.0 acc))))
+
+;; Four channels of `n` samples, matching the gain-mix channel count.
+(def- good-in-n ((n i64)) -> (list (list f64))
+  (let ((c (ones n nil))) (list c c c c)))
+
+;; Call-level scheduler: init, param set, ring push and one process frame.
+(def- sched-cases () -> str
+  (let* ((p (prog))
+         (empty (sc/sched-empty p))
+         (bad (sc/sched-init p empty 999))
+         (ini (sc/sched-init p empty 44100))
+         (st (cdr ini))
+         (good-in (list (list 1.0) (list 2.0) (list 3.0) (list 4.0)))
+         (biquad-bank (sc/make-bankspec 0 "b" "a" "t" "p" "s" 5 5 t 100.0 0.001 t (list 0 1 2 3 4) nil nil 0 0))
+         (bq (sc/program-build (sc/program-kernel p) 0 (sc/program-params p) nil (list biquad-bank) nil
+               (sc/program-step-wires p) (sc/program-out-wires p) nil (sc/program-consts p) nil))
+         (bq-st (cdr (sc/sched-init bq (sc/sched-empty bq) 44100)))
+         (unstable (list 0.0 0.0 0.0 5.0 0.0))
+         (stable (list 0.015505288 0.031010576 0.015505288 -1.6299355 0.69195665))
+         (full-st (push-many p st 64)))
+    (cat
+      (w/check "empty init flag" (sc/schedstate-init empty) nil)
+      (w/check "init bad rate" (car bad) -2)
+      (w/check "init bad keeps state" (sc/schedstate-init (cdr bad)) nil)
+      (w/check "init ok rate" (car ini) 0)
+      (w/check "position empty" (sc/sched-position empty) (cons -1 0))
+      (w/check "position init" (sc/sched-position st) (cons 0 0))
+      (w/check "param uninit" (car (sc/sched-param-set p empty 0 1.0)) -1)
+      (w/check "param bad id hi" (car (sc/sched-param-set p st 5 1.0)) -2)
+      (w/check "param bad id edge" (car (sc/sched-param-set p st 2 1.0)) -2)
+      (w/check "param bad id neg" (car (sc/sched-param-set p st -1 1.0)) -2)
+      (w/check "param clamp hi code" (car (sc/sched-param-set p st 0 3.0)) 0)
+      (w/check "param clamp hi val" (param-val (cdr (sc/sched-param-set p st 0 3.0)) 0) 2.0)
+      (w/check "param nan code" (car (sc/sched-param-set p st 0 (w/nan))) 0)
+      (w/check "param nan uses def" (param-val (cdr (sc/sched-param-set p st 0 (w/nan))) 0) 1.0)
+      (let* ((set (sc/sched-param-set p st 0 1.5))
+             (st15 (cdr set)))
+        (cat
+          (w/check "param nondef code" (car set) 0)
+          (w/check "param nondef val" (param-val st15 0) 1.5)
+          (w/check "param bad preserves code" (car (sc/sched-param-set p st15 9 0.0)) -2)
+          (w/check "param bad preserves val" (param-val (cdr (sc/sched-param-set p st15 9 0.0)) 0) 1.5)
+          (w/check "param nan resets to def" (param-val (cdr (sc/sched-param-set p st15 0 (w/nan))) 0) 1.0)
+          (w/check "param1 nan uses def" (param-val (cdr (sc/sched-param-set p st15 1 (w/nan))) 1) 0.5)))
+      (w/check "table no tables" (car (sc/sched-table-set p st 0 (list 1.0))) -2)
+      (w/check "bank no banks" (car (sc/sched-bank-set p st 0 (list 1.0))) -2)
+      (w/check "bank set unstable" (car (sc/sched-bank-set bq bq-st 0 unstable)) -5)
+      (w/check "bank set stable" (car (sc/sched-bank-set bq bq-st 0 stable)) 0)
+      (w/check "ring empty" (car (sc/sched-ring-push-n p st (list))) -2)
+      (w/check "ring over group" (car (sc/sched-ring-push-n p st (list
+        (sc/make-event 1 0 0 7 0 0.0) (sc/make-event 1 0 0 7 0 0.0) (sc/make-event 1 0 0 7 0 0.0)
+        (sc/make-event 1 0 0 7 0 0.0) (sc/make-event 1 0 0 7 0 0.0) (sc/make-event 1 0 0 7 0 0.0)
+        (sc/make-event 1 0 0 7 0 0.0) (sc/make-event 1 0 0 7 0 0.0) (sc/make-event 1 0 0 7 0 0.0)))) -2)
+      (w/check "ring malformed" (car (sc/sched-ring-push-n p st (list (sc/make-event 1 1 0 7 1 1.0)))) -4)
+      (let ((pushed (sc/sched-ring-push-n p st (list (sc/make-event 1 0 1 7 0 2.5)))))
+        (cat
+          (w/check "ring ok" (car pushed) 0)
+          (w/check "ring prod advanced" (sc/schedstate-prod (cdr pushed)) 1)
+          (w/check "ring event fields" (ev-view (vec-ref (sc/schedstate-ring (cdr pushed)) 0))
+            (list 1 0 1 7 0 4612811918334230528))
+          (w/check "ring untouched slot" (ev-view (vec-ref (sc/schedstate-ring (cdr pushed)) 1))
+            (list 0 0 0 0 0 0))))
+      (w/check "ring prod 63" (sc/schedstate-prod (push-many p st 63)) 63)
+      (w/check "ring 63 not full"
+        (car (sc/sched-ring-push-n p (push-many p st 63) (list (sc/make-event 1 0 0 7 0 0.0)))) 0)
+      (w/check "ring prod 64" (sc/schedstate-prod full-st) 64)
+      (w/check "ring full" (car (sc/sched-ring-push-n p full-st (list (sc/make-event 1 0 0 7 0 0.0)))) -3)
+      (w/check "process uninit" (sc/schedout-status (sc/sched-process p empty good-in 1)) -1)
+      (w/check "process neg frames" (sc/schedout-status (sc/sched-process p st good-in -1)) -2)
+      (w/check "process over max" (sc/schedout-status (sc/sched-process p st (good-in-n 129) 129)) -2)
+      (w/check "process max frames ok" (sc/schedout-status (sc/sched-process p st (good-in-n 128) 128)) 0)
+      (w/check "process wrong chans" (sc/schedout-status (sc/sched-process p st (list (list 1.0)) 1)) -2)
+      (w/check "process zero frames" (sc/schedout-status (sc/sched-process p st (list) 0)) 0)
+      (let ((out (sc/sched-process p st good-in 1)))
+        (cat
+          (w/check "process ok" (sc/schedout-status out) 0)
+          (w/check "process outs" (sc/schedout-outs out) (list (list 2.5) (list 4.0)))
+          (w/check "pos advanced" (sc/sched-position (sc/schedout-state out)) (cons 0 1))
+          (w/check "process keeps def" (param-val (sc/schedout-state out) 0) 1.0)))
+      (let* ((set (sc/sched-param-set p st 0 2.0))
+             (out (sc/sched-process p (cdr set) good-in 1)))
+        (cat
+          (w/check "process nondef ok" (sc/schedout-status out) 0)
+          (w/check "process nondef outs" (sc/schedout-outs out) (list (list 3.5) (list 6.0)))
+          (w/check "process nondef kept" (param-val (sc/schedout-state out) 0) 2.0))))))
+
+;; Layout constants, placement offsets and violation queries.
+(def- layout-cases () -> str
+  (let* ((p (prog))
+         (k (sc/program-kernel p))
+         (l (lay/kernel-layout k))
+         (pr (or (lay/layout-find l "params") (error "no params")))
+         (tr (or (lay/layout-find l "trim") (error "no trim"))))
+    (cat
+      (w/check "hdr magic" (lay/HDR-MAGIC) 1347634241)
+      (w/check "hdr bytes" (lay/HDR-BYTES) 384)
+      (w/check "hdr prod" (lay/HDR-PROD-OFF) 128)
+      (w/check "hdr cons" (lay/HDR-CONS-OFF) 256)
+      (w/check "hdr pos" (lay/HDR-POS-OFF) 260)
+      (w/check "slab min align" (lay/SLAB-MIN-ALIGN) 128)
+      (w/check "slab max bytes" (lay/SLAB-MAX-BYTES) 67108864)
+      (w/check "const max bytes" (lay/CONST-MAX-BYTES) 16777216)
+      (w/check "region min align" (lay/REGION-MIN-ALIGN) 16)
+      (w/check "params offset" (lay/placed-offset pr) 384)
+      (w/check "params const flag" (lay/placed-const-p pr) nil)
+      (w/check "trim offset" (lay/placed-offset tr) 0)
+      (w/check "trim const flag" (lay/placed-const-p tr) t)
+      (w/check "slab bytes" (lay/layout-slab-bytes l) 5888)
+      (w/check "const bytes" (lay/layout-const-bytes l) 16)
+      (w/check "slab align" (lay/layout-slab-align l) 128)
+      (w/check "slab violations" (lay/layout-violations (ir/kernel-regions k) l) (list))
+      (w/check "dup layout violations"
+        (lay/layout-violations
+          (list (ir/make-region "a" (ir/EF32) 1 16 (ir/KParam) "")
+                (ir/make-region "a" (ir/EF32) 1 16 (ir/KParam) ""))
+          (lay/layout-of
+            (list (ir/make-region "a" (ir/EF32) 1 16 (ir/KParam) "")
+                  (ir/make-region "a" (ir/EF32) 1 16 (ir/KParam) ""))))
+        (list "region 'a': duplicate name"))
+      (w/check "layout hash" (lay/layout-hash l) 332245870569979028)
+      (w/check "rehash hash" (lay/layout-hash (lay/layout-rehash l)) 332245870569979028)
+      (let ((stale (lay/make-layout (lay/layout-placed l) (lay/layout-slab-bytes l) (lay/layout-slab-align l)
+                      (lay/layout-const-bytes l) (lay/layout-const-align l) 0)))
+        (cat
+          (w/check "stale layout hash" (lay/layout-hash stale) 0)
+          (w/check "rehash corrects stale" (lay/layout-hash (lay/layout-rehash stale)) 332245870569979028)))
+      (w/check "layout description"
+        (lay/layout-description (lay/layout-placed l) (lay/layout-slab-bytes l)
+          (lay/layout-slab-align l) (lay/layout-const-bytes l) (lay/layout-const-align l))
+        "adsp-layout-v1\nheader:1347634241:0:4:8:16:128:256:260:384\nslab:5888:128\nconst:16:16\nparams:param:f32:2:16:@s384\n_adsp_io_in:io:f32:512:16:@s400\n_adsp_io_out:io:f32:256:16:@s2448\n_adsp_ring:ring:i64:192:16:@s3472\n_adsp_ev_stage:event_stage:i64:96:16:@s5008\n_adsp_stats:stats:i64:5:16:@s5776\n_adsp_sched:state:i32:1:16:_sched@s5824\ntrim:const:f32:4:16:@c0\n"))))
+
+;; Access bounds, ranges and step checks.
+(def- bounds-cases () -> str
+  (let* ((p (prog)) (k (sc/program-kernel p)) (st (car (ir/kernel-steps k)))
+         (vi (bnd/make-varinfo "i" 10 nil)))
+    (cat
+      (w/check "int min" (bnd/INT32-MIN) -2147483648)
+      (w/check "int max" (bnd/INT32-MAX) 2147483647)
+      (w/check "byte limit" (bnd/BYTE-LIMIT) 134217728)
+      (w/check "mask f32" (chk/mask-of (ir/TF32)) (ir/TMask))
+      (w/check "mask f32x4" (chk/mask-of (ir/TF32x4)) (ir/TMask4))
+      (w/check "mask mask" (chk/mask-of (ir/TMask)) (ir/TMask))
+      (w/check "step check clean" (chk/step-check k st) (list))
+      (w/check "kernel check clean" (chk/kernel-check-violations k) (list))
+      (w/check "step bounds clean" (bnd/step-violations k st) (list))
+      (w/check "kernel bounds clean" (bnd/kernel-bounds-violations k) (list))
+      (let* ((bad-k (ir/make-kernel "bad" 128 4 2 (list 44100) 6 16 8 t 16384
+                    (list (ir/make-region "params" (ir/EF32) 2 16 (ir/KParam) ""))
+                    (list (ir/make-step "n" (ir/SKFrame) 4 2
+                      (list (ir/SOut 0 (ir/XLoad (ir/TF32) "nope" (ir/IConst 0)))
+                            (ir/SOut 1 (ir/XF32 0)))))))
+             (bad-st (car (ir/kernel-steps bad-k))))
+        (cat
+          (w/check "step check found" (chk/step-check bad-k bad-st)
+            (list "n (frame step): unknown region 'nope'"))
+          (w/check "kernel check found" (chk/kernel-check-violations bad-k)
+            (list "n (frame step): unknown region 'nope'"))
+          (w/check "step bounds found" (bnd/step-violations bad-k bad-st)
+            (list "n (frame step): unknown region 'nope'"))
+          (w/check "kernel bounds found" (bnd/kernel-bounds-violations bad-k)
+            (list "n (frame step): unknown region 'nope'"))))
+      (w/check "guards clean" (grd/guard-violations k nil) (list))
+      (let* ((ung (ir/make-kernel "gu" 128 0 0 (list 44100) 6 16 8 t 0
+                    (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n"))
+                    (list (ir/make-step "n" (ir/SKFrame) 0 0
+                      (list (ir/SStore (ir/TF32) "s" (ir/IConst 0) (ir/XLoad (ir/TF32) "s" (ir/IConst 0)))))))))
+        (cat
+          (w/check "guards unguarded write" (grd/guard-violations ung nil)
+            (list "unguarded write to cyclic float state 's' (section 5.3)"))
+          (let ((g (ir/make-kernel "gu2" 128 0 0 (list 44100) 6 16 8 t 0
+                      (list (ir/make-region "s" (ir/EF32) 1 16 (ir/KState) "n"))
+                      (list (ir/make-step "n" (ir/SKFrame) 0 0
+                        (list (ir/SStore (ir/TF32) "s" (ir/IConst 0)
+                          (ir/XGuard (ir/TF32) (ir/XLoad (ir/TF32) "s" (ir/IConst 0)) (ir/XF32 0)))))))))
+            (w/check "guards guarded write" (grd/guard-violations g nil) (list)))))
+      (match (bnd/iexpr-range (list vi) (ir/IAdd (ir/IConst 2) (ir/IVar "i")))
+        ((res/Ok r) (cat
+          (w/check "range lo" (bnd/range-lo r) 2)
+          (w/check "range hi" (bnd/range-hi r) 11)))
+        ((res/Err e) (error e)))
+      (w/check "stride const" (bnd/iexpr-stride (ir/IConst 8)) 8)
+      (w/check "stride add" (bnd/iexpr-stride (ir/IAdd (ir/IConst 8) (ir/IConst 4))) 4)
+      (w/check "align const" (bnd/access-align 16 4 (ir/IConst 8)) 16)
+      (w/check "access past end" (bnd/access-violations k nil "t" (ir/TF32) "params" (ir/IConst 2))
+        (list "t: index into 'params' can reach 2 with 1 lanes, past its 2 elements"))
+      (w/check "access unknown region" (bnd/access-violations k nil "t" (ir/TF32) "nope" (ir/IConst 0))
+        (list "t: unknown region 'nope'"))
+      (w/check "access wrong elem" (bnd/access-violations k nil "t" (ir/TI32) "params" (ir/IConst 0))
+        (list "t: a i32 access to f32 region 'params'"))
+      (w/check "access in bounds" (bnd/access-violations k nil "t" (ir/TF32) "params" (ir/IConst 1)) (list)))))
+
+;; Little-endian packing tables for constants and banks.
+(def- pack-cases () -> str
+  (let* ((p (prog))
+         (cts (pk/const-init-tables p (sc/program-consts p) nil))
+         (b (sc/make-bankspec 0 "b" "a" "t" "p" "s" 5 5 t 100.0 0.001 t (list 0 1 2 3 4) nil nil 0 0)))
+    (cat
+      (w/check "pack f32 hex" (w/hex (pk/ro-pack-f32s (list 1.0 2.0))) "0000803f00000040")
+      (w/check "pack u32 hex" (w/hex (pk/ro-pack-u32s (list 0 4294967295))) "00000000ffffffff")
+      (w/check "pack vals i32" (w/hex (pk/ro-pack-vals (ir/EI32) (list (ev/VI 7) (ev/VI 8)))) "0700000008000000")
+      (w/check "halves 1" (pk/u64-halves 1) (cons 1 0))
+      (w/check "halves 2^64+5" (pk/u64-halves 18446744073709551621) (cons 5 0))
+      (w/check "u64 halves max" (pk/u64-halves 18446744073709551615) (cons 4294967295 4294967295))
+      (w/check "trim table count" (len cts) 1)
+      (w/check "trim table name" (car (car cts)) "Lconst_trim")
+      (w/check "trim table align" (car (cdr (car cts))) 16)
+      (w/check "trim table bytes" (w/hex (cdr (cdr (car cts)))) "0000803f0000803f0000000000000000")
+      (w/check "bank l2p name" (car (car (pk/bank-l2p-tables (list b) nil))) "Lbank_l2p_0")
+      (w/check "bank l2p align" (car (cdr (car (pk/bank-l2p-tables (list b) nil)))) 16)
+      (w/check "bank l2p bytes" (w/hex (cdr (cdr (car (pk/bank-l2p-tables (list b) nil)))))
+        "0000000001000000020000000300000004000000")
+      (w/check "startup empty" (pk/startup-tables p) (list)))))
+
+;; IR query helpers over the gain step and crossfade region substitution.
+(def- helper-cases () -> str
+  (let* ((p (prog)) (k (sc/program-kernel p)) (st (car (ir/kernel-steps k)))
+         (sub (xf/step-subst-regions st "params" "params2" "trim" "trim2"))
+         (dstep (ir/make-step "d" (ir/SKFrame) 0 0
+                   (list (ir/SDelayWrite "d0" (ir/XF32 0)))))
+         (sstep (ir/make-step "s" (ir/SKFrame) 0 0
+                   (list (ir/SStore (ir/TF32) "st" (ir/IConst 0) (ir/XLoad (ir/TF32) "st" (ir/IConst 0))))))
+         (sk (ir/make-kernel "sk" 128 0 0 (list 44100) 6 16 8 t 0
+                (list (ir/make-region "st" (ir/EF32) 1 16 (ir/KState) "n")) (list sstep)))
+         (lstep (ir/make-step "l" (ir/SKFrame) 0 0
+                   (list (ir/SFor "i" 4 (list (ir/SOut 0 (ir/XF32 0))))))))
+    (cat
+      (w/check "uses params" (xf/step-uses-region st "params") t)
+      (w/check "uses trim" (xf/step-uses-region st "trim") t)
+      (w/check "uses missing" (xf/step-uses-region st "nope") nil)
+      (w/check "uses delay" (xf/step-uses-delay st) nil)
+      (w/check "uses delay found" (xf/step-uses-delay dstep) t)
+      (w/check "bank steps params" (xf/bank-step-indices k "params") (list 0))
+      (w/check "state regs none" (xf/step-state-regions k st) (list))
+      (w/check "state regs found" (xf/step-state-regions sk sstep) (list "st"))
+      (w/check "other step none" (xf/any-other-step-uses-region (ir/kernel-steps k) "params" 0 0) nil)
+      (w/check "other step found"
+        (xf/any-other-step-uses-region
+          (list st (ir/make-step "m" (ir/SKFrame) 4 2 (list (ir/SOut 0 (ir/XLoad (ir/TF32) "params" (ir/IConst 0))))))
+          "params" 0 0) t)
+      (w/check "subst uses new" (xf/step-uses-region sub "params2") t)
+      (w/check "subst uses old" (xf/step-uses-region sub "params") nil)
+      (w/check "subst trim new" (xf/step-uses-region sub "trim2") t)
+      (w/check "find region kind" (ir/rkind-name (ir/region-kind (or (ir/kernel-find-region k "params") (error "no")))) "param")
+      (w/check "missing region" (ir/kernel-find-region k "nope") nil)
+      (w/check "assoc hit" (ih/assoc-offset (list (cons "a" 3) (cons "b" 5)) "b") 5)
+      (w/check "assoc miss" (ih/assoc-offset (list (cons "a" 3)) "z") -1)
+      (w/check "uses var" (ih/iexpr-uses-var-p (ir/IAdd (ir/IVar "i") (ir/IConst 1)) "i") t)
+      (w/check "uses var miss" (ih/iexpr-uses-var-p (ir/IAdd (ir/IVar "i") (ir/IConst 1)) "j") nil)
+      (w/check "no loops" (ih/count-stmt-loops (ir/step-body st) 0) 0)
+      (w/check "loops found" (ih/count-stmt-loops (ir/step-body lstep) 0) 1)
+      (w/check "no delays" (ih/used-delays-stmts (ir/step-body st) nil) (list))
+      (w/check "delays found" (ih/used-delays-stmts (ir/step-body dstep) nil) (list "d0"))
+      (w/check "show symbol" (w/show 'a) "'a")
+      (w/check "show symbol list" (w/show (list 'a 1)) "('a 1)")
+      (w/check "show str symbol differ" (w/same? (list "a") (list 'a)) nil))))
+
+;; Print every case and assert the exact total so a dropped group or case fails.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((cases (cat (abi-cases) (clamp-cases) (bank-cases) (batch-cases) (sched-cases)
+                    (layout-cases) (bounds-cases) (pack-cases) (helper-cases))))
+    (w/finish (cat cases (w/check "total cases" (w/count-lines cases) 198)))))

@@ -117,6 +117,7 @@
     "acr_lib_mobile_test.aln"
     "freestanding_lib_and_air_opt_test.aln"
     "win64_compress_codecs_parity_test.aln"
+    "win64_audio_rt_parity_test.aln"
     "win64_web_net_parity_test.aln"
     "win64_http_ws_live_parity_test.aln"
     "win64_acr_otp_parity_test.aln"
