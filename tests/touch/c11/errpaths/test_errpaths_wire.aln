@@ -21,6 +21,9 @@
 (extern-abi c-host-mac "am_reload_host_mac")
 (extern-abi c-prebody "am_reload_check_prebody")
 (extern-abi c-hot-reload "am_app_hot_reload")
+(extern-abi c-hot-reload-auth "am_app_hot_reload_authenticated")
+(extern-c c-hmac-wipe "am_reload_s_hmac_wipe"
+  ((pad c-ptr) (pn i64) (inner c-ptr) (in0 i64) (work c-ptr) (wn i64) (tail c-ptr) (tn i64)) -> i64)
 
 ;; A module whose init returns the one-byte string "a", so its pool has padding.
 (def- str-module () -> (pair int i64) (!io !ffi)
@@ -670,6 +673,32 @@
     (progn (fc/wr-u8! p i (fx+ base i))
            (reload-test-bytes! p base (fx+ i 1) n))))
 
+;; Changing any byte must be detected and consume the challenge without changing the sequence.
+(def- check-mac-bytes ((auth int) (nh int) (req int) (tag int) (seq int) (i i64)) -> i64 (!io !ffi)
+  (if (= i 32) 0
+    (let ((byte (fc/rd-u8 tag i)))
+      (fc/wr-u8! tag i (fxxor byte 1))
+      (c-challenge auth nh)
+      (ec/eq! (c-verify-req auth req 140 0 0 0 0) -28 "every MAC byte is checked before sequence")
+      (ec/eq! (abi-field "AmReloadAuth" "last_reload_seq" auth) seq "bad MAC leaves the sequence alone")
+      (fc/wr-u8! tag i byte)
+      (ec/eq! (c-verify-req auth req 140 0 0 0 0) -28 "bad MAC spends the challenge")
+      (check-mac-bytes auth nh req tag seq (fx+ i 1)))))
+
+;; All four keyed scratch regions must be erased, without writing the bytes around them.
+(def- check-hmac-wipe () -> i64 (!io !ffi)
+  (let ((buf (fc/xalloc 456)) (want (fc/xalloc 456)))
+    (ffi-memset buf 165 456) (ffi-memset want 165 456)
+    (ffi-memset (fc/ptr-add want 1) 0 64)
+    (ffi-memset (fc/ptr-add want 67) 0 32)
+    (ffi-memset (fc/ptr-add want 101) 0 288)
+    (ffi-memset (fc/ptr-add want 391) 0 64)
+    (ec/eq! (c-hmac-wipe (fc/ptr-add buf 1) 64 (fc/ptr-add buf 67) 32
+                         (fc/ptr-add buf 101) 288 (fc/ptr-add buf 391) 64) 0 "wipe returns zero")
+    (ec/ok! (equal (fc/bytes-to-hex buf 456) (fc/bytes-to-hex want 456)) "wipe erases the pad, inner hash, work and tail")
+    (fc/xfree want) (fc/xfree buf)
+    0))
+
 ;; Known answers independently computed over the documented wire bytes. A bad
 ;; MAC must beat a stale sequence, and neither failure can advance the sequence.
 (def- check-reload-macs () -> i64 (!io !ffi)
@@ -704,11 +733,45 @@
     (ec/eq! (abi-field "AmReloadAuth" "last_reload_seq" auth) seq "the unsigned sequence was stored")
     (c-challenge auth nonce)
     (ec/eq! (c-verify-req auth req 140 0 0 0 0) -29 "the same sequence cannot be accepted twice")
-    (fc/wr-u8! tag 31 0)
-    (c-challenge auth nonce)
-    (ec/eq! (c-verify-req auth req 140 0 0 0 0) -28 "bad final MAC byte wins over stale sequence")
-    (ec/eq! (abi-field "AmReloadAuth" "last_reload_seq" auth) seq "rejected MAC cannot store a sequence")
+    (check-mac-bytes auth nonce req tag seq 0)
     (fc/xfree n) (fc/xfree out) (fc/xfree req) (fc/xfree nonce) (fc/xfree key) (fc/xfree auth)
+    0))
+
+;; The request is not restrict-qualified. The C ABI publishes the verified sequence even if out_ambc overwrites it,
+;; and signs a reload result with the original nonce and sequence even if the patch envelope overwrites them.
+(def- check-reload-auth-alias () -> i64 (!io !ffi)
+  (let* ((app (fc/c-am-create-cfg 63 (fc/c-slab-preset 1))) (auth (fc/xalloc (abi-size "AmReloadAuth")))
+         (key (fc/xalloc 32)) (nh (fc/xalloc 16)) (req (fc/xalloc 140)) (seq-out (fc/xalloc 8))
+         (me (fc/xalloc (abi-size "AmMeasureEnvelope"))) (mac (fc/xalloc 32)) (want (fc/xalloc 32))
+         (max-seq 18446744073709551615) (body (fc/ptr-add req 60)) (tag (fc/ptr-add req 28)))
+    (ffi-memset key 1 32) (ffi-memset nh 2 16) (ffi-memset req 3 16)
+    (fc/wr-u32! req 24 80)
+    (ffi-write-u64 req 16 max-seq)
+    (c-client-mac key nh req max-seq body 80 tag)
+    (c-auth-init auth key) (c-challenge auth nh)
+    (ec/eq! (c-verify-req auth req 140 (fc/ptr-add req 16) 0 seq-out 0) 0 "verify with overlapping output")
+    (ec/eq! (fc/rd-u64 seq-out 0) max-seq "out_seq is the verified sequence, not the just-written pointer")
+    (ffi-write-u64 req 16 0)
+    (c-client-mac key nh req 0 body 80 tag)
+    (c-challenge auth nh)
+    (ec/eq! (c-verify-req auth req 140 0 0 seq-out 0) -29 "max sequence cannot wrap to zero")
+    (ec/eq! (fc/rd-u64 seq-out 0) max-seq "stale request leaves the outputs alone")
+    (ec/eq! (abi-field "AmReloadAuth" "last_reload_seq" auth) max-seq "stale request leaves the sequence alone")
+    (ec/eq! (c-verify-req auth req 140 0 0 0 0) -28 "stale request spends the challenge")
+    (ffi-write-u64 req 16 max-seq)
+    (c-client-mac key nh req max-seq body 80 tag)
+    (c-host-mac key nh req max-seq -1 want)
+    (c-auth-init auth key) (c-challenge auth nh)
+    (ec/eq! (c-hot-reload-auth app auth req 140 0 0 req me mac) -1 "verified reload into an unloaded app")
+    (ec/eq! (fc/rd-u64 req 0) 0 "reload clears the overlapping patch envelope")
+    (ec/ok! (equal (fc/bytes-to-hex mac 32) (fc/bytes-to-hex want 32)) "host MAC signs the original request")
+    (ec/eq! (abi-field "AmReloadAuth" "last_reload_seq" auth) max-seq "verified reload spends the sequence even on runtime failure")
+    (ffi-memset mac 1 32)
+    (ec/eq! (c-hot-reload-auth app auth req 140 0 0 req me mac) -28 "second dispatch requires a challenge")
+    (ffi-memset want 0 32)
+    (ec/ok! (equal (fc/bytes-to-hex mac 32) (fc/bytes-to-hex want 32)) "unverified dispatch leaves no host MAC")
+    (fc/c-am-destroy app)
+    (fc/xfree want) (fc/xfree mac) (fc/xfree me) (fc/xfree seq-out) (fc/xfree req) (fc/xfree nh) (fc/xfree key) (fc/xfree auth)
     0))
 
 ;; Hot-reload image m into app with the events of e, or with none when e is 0, from a buffer of exactly their length.
@@ -763,6 +826,8 @@
       (let ((next (fc/c-app-get app 15)))
         (abi-set "AmApp" "next_view_epoch" app 4294967040)
         (refused-reload! app m 0 -18 "reload view epoch exhausted")
+        ;; The entry guard must win before inspecting the non-viewport event left in e.
+        (refused-reload! app m e -18 "view epoch exhausted before viewport admission")
         (abi-set "AmApp" "next_view_epoch" app next))
       (let ((ce (fc/c-am-ce app)))
         (abi-set "AmApp" "committed_code_epoch" app 4294967040)
@@ -795,7 +860,7 @@
     (fc/xfree out) (fc/xfree sc)
     0))
 
-;; All thirteen independent wire groups, with no app or output buffer shared between workers.
+;; All fifteen independent wire groups, with no app or output buffer shared between workers.
 (def- check-case ((k i64)) -> i64 (!io !ffi)
   (cond ((fx= k 0) (check-bytecode)) ((fx= k 1) (check-bc-immediates))
         ((fx= k 2) (check-vm-types)) ((fx= k 3) (check-vm-invoke))
@@ -803,10 +868,11 @@
         ((fx= k 6) (check-patch-reader)) ((fx= k 7) (check-effects))
         ((fx= k 8) (check-events)) ((fx= k 9) (check-delta))
         ((fx= k 10) (check-reload-auth)) ((fx= k 11) (check-reload-macs))
+        ((fx= k 12) (check-hmac-wipe)) ((fx= k 13) (check-reload-auth-alias))
         (t (check-reload-viewport))))
 
 ;; Entrypoint: every hostile wire case in a bounded native pool, with the same final verdict and return.
 (def main () -> i64 (!io !ffi)
-  (ec/run-cases "wire" 13 check-case)
+  (ec/run-cases "wire" 15 check-case)
   (print "[PASS] errpaths wire")
   0)
