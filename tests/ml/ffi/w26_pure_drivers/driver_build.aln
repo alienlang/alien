@@ -1,0 +1,84 @@
+;;; tests/ml/ffi/w26_pure_drivers/driver_build.aln -- Compiles, links and runs the hosted Alien drivers of native ML code.
+
+(module w26_pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (export driver-obj! leaf-obj! leaf-sig-flags leaf-alias-flags link-driver! run-exact! memcheck!)
+
+  ;; Runs argv and requires status 0; label names the step in the error.
+  (def- step! ((label str) (argv (list str))) -> str (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1)
+        (error (cat label " exited " (str (at r 0)) ": " (at r 1) (at r 2))))))
+
+  ;; Turns directories into --lib-dir arguments.
+  (def- lib-dirs ((ds (list str))) -> (list str)
+    (if (null ds) nil (append (list "--lib-dir" (car ds)) (lib-dirs (cdr ds)))))
+
+  ;; Compiles the hosted program src with IR verification to dir/name.o and returns that path.
+  (def driver-obj! ((alien str) (dir str) (name str) (src str) (libs (list str))) -> str (!io !exec)
+    (let ((obj (sh/path-join dir (cat name ".o"))))
+      (step! (cat "compile " src)
+             (append (list alien "--verify-ir" "--target" (ch/host-target) "-O2" "--lib-dir" "lib"
+                           "--lib-dir" "tests/ml/ffi")
+                     (append (lib-dirs libs) (list "--file" src "--out-obj" obj))))
+      obj))
+
+  ;; Compiles Typed Alien-S leaves src to dir/name.o with flags. Leaves carry the numeric loops and the static words of a driver.
+  (def leaf-obj! ((alien str) (dir str) (name str) (src str) (flags (list str))) -> str (!io !exec)
+    (let ((obj (sh/path-join dir (cat name ".o"))))
+      (step! (cat "compile " src)
+             (append (list alien "--alien-s" "--target" (ch/host-target) "-O2" "--allow-fp-simd" "--verify-ir")
+                     (append flags (list "--file" src "--out-obj" obj))))
+      obj))
+
+  ;; End of the C name that starts at i.
+  (def- name-end ((o str) (i i64)) -> i64
+    (let ((c (if (fx< i (len o)) (byte o i) 0)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95))
+        (name-end o (fx+ i 1))
+        i)))
+
+  ;; Signature marks named in object bytes o, from position i.
+  (def- sig-names ((o str) (i i64) (acc (list str))) -> (list str)
+    (let ((k (string-find o "xa_leafsig_" i)))
+      (if (fx< k 0) (reverse acc)
+        (let ((e (name-end o k))) (sig-names o e (cons (sub o k e) acc))))))
+
+  ;; Linker flags that define the signature marks of the C library functions obj imports. Only a leaf module can define
+  ;; one, so libc needs them from the link line. anchor is any symbol of the image.
+  (def leaf-sig-flags ((obj str) (anchor str)) -> (list str) (!fs-ro !exec)
+    (sig-flags (sig-names (read-file obj) 0 nil) anchor (s/contains (ch/host-target) "apple") nil))
+  (def- sig-flags ((ns (list str)) (anchor str) (apple bool) (acc (list str))) -> (list str)
+    (if (null ns) acc
+      (sig-flags (cdr ns) anchor apple
+                 (cons (if apple (cat "-Wl,-alias,_" anchor ",_" (car ns)) (cat "-Wl,--defsym=" (car ns) "=" anchor)) acc))))
+
+  ;; Linker flags that export each lower-case leaf under its C name in names.
+  (def leaf-alias-flags ((names (list str))) -> (list str) !exec (alias-flags names (s/contains (ch/host-target) "apple") nil))
+  (def- alias-flags ((names (list str)) (apple bool) (acc (list str))) -> (list str)
+    (if (null names) (reverse acc)
+      (let* ((n (car names)) (l (bytes-ascii-downcase n)))
+        (alias-flags (cdr names) apple (cons (if apple (cat "-Wl,-alias,_" l ",_" n) (cat "-Wl,--defsym=" n "=" l)) acc)))))
+
+  ;; Links objects and flags into dir/name with the C compiler as the linker driver.
+  (def link-driver! ((cc str) (dir str) (name str) (inputs (list str))) -> str (!io !exec)
+    (let ((exe (sh/path-join dir name)))
+      (step! (cat "link " name) (append (list cc "-o" exe) (append inputs (list "-lm" "-ldl" "-lpthread"))))
+      exe))
+
+  ;; Runs argv and requires status 0 and exactly the line marker on stdout.
+  (def run-exact! ((argv (list str)) (marker str)) -> bool (!io !exec)
+    (let ((r (sh/exec-cmd argv "")))
+      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) marker)) t
+        (error (cat (string-join argv " ") " exited " (str (at r 0)) ", want 0 and " marker ": " (at r 1) (at r 2))))))
+
+  ;; The same run under Memcheck with leak checks. Without valgrind it prints a skip line and returns nil.
+  (def memcheck! ((exe str) (marker str)) -> bool (!io !fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg)
+        (progn (print (cat "[SKIP] Memcheck of " (sh/basename exe) ": valgrind not found")) nil)
+        (run-exact! (list "env" "-u" "DEBUGINFOD_URLS" (str vg) "--quiet" "--error-exitcode=99" "--leak-check=full"
+                          "--errors-for-leak-kinds=definite,indirect,possible" exe)
+                    marker)))))

@@ -1,0 +1,376 @@
+;;; tests/ml/ffi/host_leaves/w26_pure_drivers/c8b_caller_driver.aln -- Host program that runs the five Wave C8B command
+;;; dispatchers of ext/ml/alien_ml_rt.c against a fake CUDA driver. m18_c8b_audio_omni_tts_fs_test.aln builds and runs it.
+;;;
+;;; The fake driver records every launch and host-to-device copy. Device slot k starts at address k << 24, so a launch
+;;; parameter names its slot. Production is compiled with trapping UBSan, and c8b_rt_names.aln supplies its private names.
+
+(import w26_pure_drivers.native_mem :only (must! alloc zalloc release release-all! copy! put-bytes! c-text c-text-at ld ldn ldu
+                                                 sto! stoi! stob!))
+(import str :as s)
+(import w26_pure_drivers.c8b_rt_names :only (rt))
+
+(extern-c rt-at "c8b_rt_at" ((i i32)) -> i64)
+(extern-c word "drv_word" ((i i64)) -> i64)
+(extern-c word-set "drv_word_set" ((i i64) (v i64)) -> i64)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+
+;; Words of this driver: 0 the launch record, 1 the copy record, 2 the number of device slots handed out.
+;; The launch record holds the launch count, function index, gx, gy, gz, bx and shared memory bytes, then two parameters.
+(def- launch-bytes () -> i64 72)
+;; The copy record holds the copy count, then the byte count and first four bytes of up to four copies.
+(def- copy-bytes () -> i64 72)
+
+;; Fields of the last launch.
+(def- l-n () -> int !ffi (ld (word 0) 0))
+(def- l-fn () -> int !ffi (ld (word 0) 8))
+(def- l-gx () -> int !ffi (ld (word 0) 16))
+(def- l-gy () -> int !ffi (ld (word 0) 24))
+(def- l-gz () -> int !ffi (ld (word 0) 32))
+(def- l-bx () -> int !ffi (ld (word 0) 40))
+(def- l-smem () -> int !ffi (ld (word 0) 48))
+(def- l-p ((i i64)) -> int !ffi (ld (word 0) (fx+ 56 (fx* i 8))))
+
+;; Copies since the last command, with the size and first word of copy i.
+(def- h-n () -> int !ffi (ld (word 1) 0))
+(def- h-sz ((i i64)) -> int !ffi (ld (word 1) (fx+ 8 (fx* i 16))))
+(def- h-w0 ((i i64)) -> int !ffi (ld (word 1) (fx+ 16 (fx* i 16))))
+
+;; cuMemcpyHtoD_v2 of the fake driver. A copy past the fourth is only counted, and the caller of the command rejects it.
+(def- fake-h2d ((d int) (src int) (n int)) -> i64 !ffi
+  (let* ((r (word 1)) (k (ldn r 0)))
+    (if (fx< k 4) (progn (sto! r (fx+ 8 (fx* k 16)) n) (sto! r (fx+ 16 (fx* k 16)) (ldu src 0))) 0)
+    (sto! r 0 (fx+ k 1))
+    0))
+
+;; cuLaunchKernel of the fake driver. Function handles are index + 1.
+(def- fake-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (q int) (p int) (x int)) -> i64 !ffi
+  (let ((r (word 0)))
+    (sto! r 0 (fx+ (ldn r 0) 1))
+    (sto! r 8 (- f 1))
+    (sto! r 16 gx) (sto! r 24 gy) (sto! r 32 gz) (sto! r 40 bx) (sto! r 48 smem)
+    (sto! r 56 (ldu (ld p 0) 0)) (sto! r 64 (ldu (ld p 8) 0))
+    0))
+
+;; Production state and the reply buffers that every command shares.
+(struct Ctx (st int) (ec int) (eb int) (pl int))
+
+;; Error code and message of the last command.
+(def- ec-of ((c Ctx)) -> str !ffi (c-text-at (ctx-ec c)))
+(def- eb-of ((c Ctx)) -> str !ffi (c-text-at (ctx-eb c)))
+
+;; Allocates a CUDA slot of n elements and returns its handle text.
+(def- slot! ((c Ctx) (dt i64) (n i64)) -> str !ffi
+  (let* ((k (fx+ (word 2) 1)) (sl (+ (ctx-st c) (fx+ (rt "RtState.slots") (fx* k (rt "sizeof(RtSlot)")))))
+         (nb (fx* n (call-c-fn (c-fn (i32) -> i64) (rt "&rt_dtype_size") dt))))
+    (word-set 2 k)
+    (must! "slot budget" (fx< k 96))
+    (stob! sl (rt "RtSlot.in_use") 1)
+    (sto! sl (rt "RtSlot.gen") 1)
+    (stob! sl (rt "RtSlot.is_cuda") 1)
+    (stoi! sl (rt "RtSlot.dtype") dt)
+    (sto! sl (rt "RtSlot.numel") n)
+    (sto! sl (rt "RtSlot.nbytes") nb)
+    (sto! sl (rt "RtSlot.alloc_bytes") nb)
+    (sto! sl (rt "RtSlot.dev_ptr") (fx* k 16777216))
+    (str (call-c-fn (c-fn (i32 u64) -> u64) (rt "&rt_make_handle") k 1))))
+
+;; Low 32 bits of the device address of slot k.
+(def- dev ((k i64)) -> i64 (fxand (fx* k 16777216) 4294967295))
+
+;; Stores the addresses of the strings ps in the array at a from index i.
+(def- store-args! ((a int) (ps (list int)) (i i64)) -> bool !ffi
+  (if (null ps) t (progn (sto! a (fx* i 8) (car ps)) (store-args! a (cdr ps) (fx+ i 1)))))
+(def- c-texts ((xs (list str))) -> (list int) !ffi (if (null xs) nil (cons (c-text (car xs)) (c-texts (cdr xs)))))
+
+;; Dispatches the verb at address v with args exactly like the daemon: the tokens are {id, EXT, verb, args...}.
+(def- run-at! ((c Ctx) (d int) (v int) (args (list str))) -> i64 !ffi
+  (let* ((id (c-text "1")) (ext (c-text "EXT")) (ps (c-texts args)) (n (fx+ 3 (length args))) (toks (alloc (fx* n 8))))
+    (store-args! toks (append (list id ext v) ps) 0)
+    (c-memset (ctx-ec c) 0 64)
+    (c-memset (ctx-eb c) 0 512)
+    (c-memset (word 0) 0 (launch-bytes))
+    (c-memset (word 1) 0 (copy-bytes))
+    (let ((rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32)
+                         d (ctx-st c) v toks n (ctx-pl c) 256 (ctx-ec c) (ctx-eb c) 512)))
+      (must! "at most four copies per command" (<= (h-n) 4))
+      (release-all! (append (list toks id ext) ps))
+      rc)))
+(def- run! ((c Ctx) (d int) (verb str) (args (list str))) -> i64 !ffi
+  (let* ((v (c-text verb)) (rc (run-at! c d v args))) (release v) rc))
+
+;; A command that must fail with code, must succeed, or must be left to another dispatcher.
+(def- fails! ((c Ctx) (d int) (verb str) (args (list str)) (code str)) -> bool !ffi
+  (let ((rc (run! c d verb args)))
+    (must! (cat verb " " (string-join args " ") ": want " code ", got " (str rc) " " (ec-of c) " (" (eb-of c) ")")
+           (and (fx= rc -1) (equal (ec-of c) code)))))
+(def- okay! ((c Ctx) (d int) (verb str) (args (list str))) -> bool !ffi
+  (let ((rc (run! c d verb args)))
+    (must! (cat verb " " (string-join args " ") ": got " (str rc) " " (ec-of c) " (" (eb-of c) ")") (fx= rc 1))))
+(def- passes! ((c Ctx) (d int) (verb str)) -> bool !ffi
+  (must! (cat verb " must fall through") (fx= (run! c d verb nil) 0)))
+
+;; The last message must contain or equal want.
+(def- says! ((c Ctx) (want str)) -> bool !ffi (must! (cat "message " (eb-of c) " lacks " want) (s/contains (eb-of c) want)))
+(def- says-only! ((c Ctx) (want str)) -> bool !ffi (must! (cat "message " (eb-of c) " is not " want) (equal (eb-of c) want)))
+(def- invalid! ((c Ctx) (d int) (verb str) (args (list str)) (msg str)) -> bool !ffi
+  (fails! c d verb args "ERR_INVALID_ARG")
+  (says! c msg))
+
+;; The five dispatchers.
+(def- c1d () -> int !ffi (rt "&rt_cuda_conv1d_try_dispatch"))
+(def- tts () -> int !ffi (rt "&rt_cuda_tts_try_dispatch"))
+(def- wh () -> int !ffi (rt "&rt_cuda_whisper_try_dispatch"))
+(def- omni () -> int !ffi (rt "&rt_cuda_omni_try_dispatch"))
+(def- ot () -> int !ffi (rt "&rt_cuda_omni_talker_try_dispatch"))
+
+;; CPU state: arity errors outrank a missing backend exactly where the pre-port dispatchers put them.
+(def- test-cpu-precedence! ((c Ctx)) -> bool !ffi
+  (fails! c (c1d) "C1D_CONV" '("1") "ERR_PARSE")
+  (fails! c (c1d) "C1D_PREPARE" nil "ERR_NO_CUDA")
+  (fails! c (tts) "TTS_GEMV" '("1") "ERR_PARSE")
+  (fails! c (tts) "TTS_SILU" '("1" "2") "ERR_NO_CUDA")
+  (fails! c (omni) "OMNI_NOPE" nil "ERR_PARSE")
+  (fails! c (omni) "OMNI_LOAD_W4" '("1" "2" "3") "ERR_PARSE")
+  (fails! c (omni) "OMNI_LOAD_W4" '("1" "2" "3" "n") "ERR_UNSUPPORTED")
+  (fails! c (ot) "OT_SAMPLE" '("1") "ERR_PARSE")
+  (fails! c (ot) "OT_PREPARE" nil "ERR_NO_CUDA")
+  (passes! c (c1d) "C1D_NOPE")
+  (passes! c (tts) "TTS_NOPE")
+  (passes! c (ot) "OT_NOPE")
+  ;; WHISPER_*: host verbs check arity first, kernel verbs (known or not) check the module first.
+  (fails! c (wh) "WHISPER_PREPARE" '("x") "ERR_PARSE")
+  (fails! c (wh) "WHISPER_MEL_TABLES" '("1") "ERR_PARSE")
+  (fails! c (wh) "WHISPER_WAV_LOAD_F32" '("1") "ERR_PARSE")
+  (fails! c (wh) "WHISPER_ZERO" '("1" "2") "ERR_INVALID_ARG")
+  (fails! c (wh) "WHISPER_ZERO" '("0") "ERR_INVALID_ARG")
+  (fails! c (wh) "WHISPER_PREPARE" nil "ERR_NO_CUDA")
+  (fails! c (wh) "WHISPER_NOPE" nil "ERR_NO_CUDA")
+  (fails! c (wh) "WHISPER_" nil "ERR_NO_CUDA")
+  (fails! c (wh) "WHISPER_DFT_POWER" '("1") "ERR_NO_CUDA")
+  (fails! c (wh) "WHISPER_DFT_POWER" '("1" "2" "3") "ERR_NO_CUDA"))
+
+;; Runs prefix pfx plus filler in the last 32 bytes before the unmapped page at top.
+(def- scan-one! ((c Ctx) (top int) (d int) (pfx str) (want i64)) -> bool !ffi
+  (let ((v (- top 32)))
+    (c-memset v 65 32)
+    (put-bytes! v pfx)
+    (must! (cat "bounded scan of " pfx) (fx= (run-at! c d v nil) want))))
+
+;; A verb with no NUL before an unmapped page: scanning past the longest known verb faults.
+(def- test-bounded-verb-scan! ((c Ctx)) -> bool !ffi
+  (let* ((pg (c-sysconf (rt "_SC_PAGESIZE"))) (m (c-mmap 0 (fx* 2 pg) 3 (rt "MAP_PRIVATE | MAP_ANON") -1 0)) (top (+ m pg)))
+    (must! "guard page" (and (not (= m 18446744073709551615)) (not (= m 0)) (fx= (c-mprotect top pg 0) 0)))
+    (c-memset m 65 pg)
+    (scan-one! c top (c1d) "C1D_" 0)
+    (scan-one! c top (tts) "TTS_" 0)
+    (scan-one! c top (wh) "WHISPER_" 0)
+    (scan-one! c top (omni) "OMNI_" -1)
+    (scan-one! c top (ot) "OT_" 0)
+    (must! "munmap" (fx= (c-munmap m (fx* 2 pg)) 0))))
+
+;; n handles of fresh slots of 2^20 elements.
+(def- slots! ((c Ctx) (dt i64) (n i64)) -> (list str) !ffi
+  (if (fx= n 0) nil (let ((h (slot! c dt 1048576))) (cons h (slots! c dt (fx- n 1))))))
+
+;; C1D_CONV over the first eleven slots with a workspace handle, padding and output channels.
+(def- conv ((s11 (list str)) (ws str) (pad str) (oc str)) -> (list str)
+  (append s11 (list ws "256" "256" "64" "192" "3" "1" pad oc "1" "3")))
+
+;; Convolution dispatch: launch geometry, parameter bytes and the first message for every rejected operand.
+(def- test-c1d! ((c Ctx)) -> bool !ffi
+  (let* ((b (fx+ (word 2) 1)) (ss (slots! c (rt "DT_F32") 12)) (h (lambda ((i i64)) -> str (nth i ss)))
+         (s11 (list (h 0) (h 1) (h 2) (h 3) (h 4) (h 5) (h 6) (h 7) (h 8) (h 9) (h 10))) (d (c1d)) (st (ctx-st c)))
+    (stoi! st (rt "RtState.cu.c1d_force_tile") 0)
+    (okay! c d "C1D_CONV" (conv s11 "0" "2" "64"))
+    (must! "C1D_CONV launch"
+           (and (= (l-n) 1) (= (l-fn) (rt "RT_C1D_FN_K32")) (= (l-gx) 2) (= (l-gy) 2) (= (l-gz) 1) (= (l-bx) 256)
+                (= (l-smem) 70144)))
+    (must! "C1D_CONV operands" (and (= (l-p 0) (dev b)) (= (l-p 1) (dev (fx+ b 1)))))
+    (invalid! c d "C1D_CONV" (conv s11 "0" "3" "64") "C1D_CONV: need 1<=T,L<=2^26")
+    (invalid! c d "C1D_CONV" (conv s11 "999999" "3" "64") "need 1<=T,L<=2^26")
+    (invalid! c d "C1D_CONV" (conv s11 "999999" "2" "64") "C1D_CONV: slot dtype/size mismatch")
+    (invalid! c d "C1D_CONV" (conv s11 "0" "2" "7") "even oc dividing N")
+    (invalid! c d "C1D_CONV" (conv s11 (h 0) "2" "64") "ws aliases an operand")
+    (stoi! st (rt "RtState.cu.c1d_max_smem") 64)
+    (invalid! c d "C1D_CONV" (conv s11 "0" "2" "64") "too large for shared memory")
+    (stoi! st (rt "RtState.cu.c1d_max_smem") 163840)
+    (okay! c d "C1D_FINAL" (list (h 0) (h 1) "100" "64" (h 2) (h 3)))
+    (must! "C1D_FINAL launch" (and (= (l-fn) (rt "RT_C1D_FN_FINAL")) (= (l-gx) 13)))
+    (invalid! c d "C1D_FINAL" (list (h 0) (h 0) "100" "64" (h 2) (h 3)) "C1D_FINAL: slot dtype/size/aliasing mismatch")
+    (okay! c d "C1D_WATTN" (list (h 0) (h 1) "32" "4" "16" "0.125"))
+    (must! "C1D_WATTN launch" (and (= (l-fn) (rt "RT_C1D_FN_WATTN")) (= (l-gx) 32) (= (l-bx) 128)))
+    (invalid! c d "C1D_WATTN" (list (h 0) (h 1) "32" "4" "16" "0") "finite scale>0")
+    (let ((res (lambda ((y2 str) (na str)) -> (list str)
+                 (list (h 0) (h 1) (h 2) (h 3) (h 4) (h 5) (h 6) (h 7) na (h 9) y2 "129" "96" "7" "3" "18"))))
+      (okay! c d "C1D_RES" (res (h 10) (h 8)))
+      (must! "C1D_RES launch" (and (= (l-fn) (rt "RT_C1D_FN_RES")) (= (l-gx) 3)))
+      (invalid! c d "C1D_RES" (res (h 7) (h 8)) "C1D_RES: y2 aliases x")
+      (invalid! c d "C1D_RES" (res (h 10) "0") "na/nib together"))))
+
+;; One TTS verb: a single launch of function fn with first parameter p0, then a rejected first handle.
+(def- tts-verb! ((c Ctx) (verb str) (fn i64) (args (list str)) (p0 i64)) -> bool !ffi
+  (okay! c (tts) verb args)
+  (must! (cat verb " launch") (and (= (l-n) 1) (= (l-fn) fn) (= (l-p 0) p0)))
+  (invalid! c (tts) verb (cons "999999" (cdr args)) verb))
+
+;; TTS dispatch. The nine device verbs use fewer than three slots, so the third descriptor must read as zero.
+(def- test-tts! ((c Ctx)) -> bool !ffi
+  (let* ((b (word 2)) (n 1048576) (f (slot! c (rt "DT_F32") n)) (g (slot! c (rt "DT_F32") n)) (p (slot! c (rt "DT_BF16") n))
+         (q (slot! c (rt "DT_BF16") n)) (i (slot! c (rt "DT_I32") n)) (j (slot! c (rt "DT_I32") n)) (d (tts)))
+    (tts-verb! c "TTS_ADVANCE" (rt "RT_TTS_FN_ADVANCE") (list i j "4") (dev (fx+ b 5)))
+    (tts-verb! c "TTS_SILU" (rt "RT_TTS_FN_SILU") (list p "1000") (dev (fx+ b 3)))
+    (tts-verb! c "TTS_SWIGLU" (rt "RT_TTS_FN_SWIGLU") (list p q "8" "16") (dev (fx+ b 3)))
+    (tts-verb! c "TTS_CODEC_ATTN" (rt "RT_TTS_FN_CODEC_ATTN") (list f g "32" "4" "16" "0.125") (dev (fx+ b 1)))
+    (tts-verb! c "TTS_SWIGLU_F32" (rt "RT_TTS_FN_SWIGLU_F32") (list f g "8" "16") (dev (fx+ b 1)))
+    (tts-verb! c "TTS_GELU" (rt "RT_TTS_FN_GELU") (list f "1000") (dev (fx+ b 1)))
+    (tts-verb! c "TTS_CONV_WPREP" (rt "RT_TTS_FN_CONV_WPREP") (list f g "8" "16" "3") (dev (fx+ b 1)))
+    (tts-verb! c "TTS_COPY_COLS" (rt "RT_TTS_FN_COPY_COLS") (list f "2" g "4" "8" "16" "3") (fx+ (dev (fx+ b 1)) 8))
+    (tts-verb! c "TTS_BF16_TO_F32" (rt "RT_TTS_FN_BF16_TO_F32") (list p f "1000") (dev (fx+ b 3)))
+    (invalid! c d "TTS_CODEC_ATTN" (list f g "32" "4" "16" "-1") "TTS_CODEC_ATTN")
+    (okay! c d "TTS_ROPE_TABLE" (list f g "128" "64" "10000" "f32"))
+    (must! "rope f32 copies" (and (= (h-n) 2) (= (h-sz 0) 32768) (= (h-sz 1) 32768) (= (h-w0 0) 1065353216) (= (h-w0 1) 0)))
+    (okay! c d "TTS_ROPE_TABLE" (list p q "128" "64" "10000" "bf16"))
+    (must! "rope bf16 copies" (and (= (h-n) 2) (= (h-sz 0) 16384) (= (h-w0 0) 1065369472) (= (h-w0 1) 0)))
+    (fails! c d "TTS_ROPE_TABLE" (list f g "128" "64" "1" "f32") "ERR_INVALID_ARG")
+    (okay! c d "TTS_RESAMPLE_TAPS" (list f))
+    (must! "resample taps copy" (and (= (h-n) 1) (= (h-sz 0) 512)))
+    (okay! c d "TTS_SET_I32" (list i "0" "7" "8" "9" "10"))
+    (must! "set i32 copy" (and (= (h-n) 1) (= (h-sz 0) 16) (= (h-w0 0) 7)))
+    (let ((tab (slot! c (rt "DT_U64") 640)))
+      (okay! c d "TTS_MEGA_TABLE" (list tab "0" f g))
+      (must! "mega table copy" (and (= (h-n) 1) (= (h-sz 0) 16) (= (h-w0 0) (dev (fx+ b 1)))))
+      (okay! c d "TTS_MEGA_TABLE" (list tab "638" f g))
+      (fails! c d "TTS_MEGA_TABLE" (list tab "639" f g) "ERR_INVALID_ARG")
+      (fails! c d "TTS_MEGA_TABLE" (list tab "2147483647" f g) "ERR_INVALID_ARG")
+      (fails! c d "TTS_MEGA_TABLE" (list tab "-1" f g) "ERR_INVALID_ARG"))))
+
+;; Index of the safetensors dtype named F32.
+(def- st-f32 ((k i64)) -> i64 !ffi
+  (let ((row (+ (rt "&rt_st_dtypes") (fx* k (rt "sizeof(rt_st_dtypes[0])")))))
+    (if (equal (c-text-at (ld row (rt "RtStDtypeInfo.name"))) "F32") k (st-f32 (fx+ k 1)))))
+
+;; Tensor k of the fake file: F32, 128 by 256, 131072 bytes.
+(def- st-tensor! ((t0 int) (k i64) (dt i64)) -> int !ffi
+  (let ((e (+ t0 (fx* k (rt "sizeof(RtStTensor)")))))
+    (stob! e (rt "RtStTensor.rank") 2)
+    (stob! e (rt "RtStTensor.dtype") dt)
+    (sto! e (rt "RtStTensor.shape") 128)
+    (sto! e (fx+ (rt "RtStTensor.shape") 8) 256)
+    (sto! e (rt "RtStTensor.end") 131072)))
+
+;; OMNI_LOAD_W4 checks tensors in name order: malformed #0 beats missing #9, missing #9 beats malformed #2 after it.
+(def- test-load-w4! ((c Ctx) (f str) (h str)) -> bool !ffi
+  (let* ((st (ctx-st c)) (ss (call-c-fn (c-fn (c-ptr) -> c-ptr) (rt "&rt_st_state") st))
+         (t0 (zalloc (fx* 3 (rt "sizeof(RtStTensor)"))))
+         (by (zalloc 12)) (pool (zalloc 4)) (dt (st-f32 0)) (d (omni))
+         (load! (lambda ((file str) (names (list str)) (code str)) -> bool
+                  (fails! c d "OMNI_LOAD_W4" (append (list file f h) names) code))))
+    (must! "safetensors state" (not (= ss 0)))
+    (stob! ss (rt "RtStState.files[0].in_use") 1)
+    (sto! ss (rt "RtStState.files[0].tensors") t0)
+    (stoi! ss (rt "RtStState.files[0].n") 3)
+    (sto! ss (rt "RtStState.files[0].by_name") by)
+    (sto! ss (rt "RtStState.files[0].name_pool") pool)
+    (st-tensor! t0 0 dt)
+    (st-tensor! t0 1 dt)
+    (stob! (st-tensor! t0 2 dt) (rt "RtStTensor.rank") 1)
+    (load! "1" '("#9") "ERR_NOT_FOUND")
+    (load! "1" '("#0" "#9") "ERR_NOT_FOUND")
+    (says! c "tensor 1 not found")
+    (load! "1" '("#2" "#9") "ERR_INVALID_ARG")
+    (load! "1" '("#0" "#9" "#2") "ERR_NOT_FOUND")
+    (load! "1" '("#0" "#2" "#9") "ERR_INVALID_ARG")
+    (load! "7" '("#0") "ERR_INVALID_ARG")
+    (sto! (+ t0 (rt "sizeof(RtStTensor)")) (fx+ (rt "RtStTensor.shape") 8) 512)
+    (load! "1" '("#0" "#1" "#9") "ERR_INVALID_ARG")
+    (says! c "sharing K")
+    (release-all! (list (call-c-fn (c-fn (c-ptr) -> c-ptr) (rt "&rt_st_side_take") st) t0 by pool))))
+
+;; Whisper, Omni and Omni-Talker dispatch.
+(def- test-whisper-omni-talker! ((c Ctx)) -> bool !ffi
+  (let* ((b (word 2)) (n 1048576) (f (slot! c (rt "DT_F32") n)) (g (slot! c (rt "DT_F32") n)) (h (slot! c (rt "DT_F32") n))
+         (p (slot! c (rt "DT_BF16") n)) (i (slot! c (rt "DT_I32") n)) (st (ctx-st c)))
+    ;; With the module loaded, unknown WHISPER_* falls through and wrong arity is ERR_INVALID_ARG.
+    (passes! c (wh) "WHISPER_NOPE")
+    (fails! c (wh) "WHISPER_DFT_POWER" '("1") "ERR_INVALID_ARG")
+    (fails! c (wh) "WHISPER_POS_SET" '("999999" "1") "ERR_INVALID_ARG")
+    (says-only! c "WHISPER_POS_SET bad args")
+    (let ((ws (ld st (rt "RtState.wh_state"))))
+      (sto! st (rt "RtState.wh_state") 0)
+      (stob! st (rt "RtState.cu.is_capturing") 1)
+      (fails! c (wh) "WHISPER_NOPE" nil "ERR_CAPTURE")
+      (fails! c (wh) "WHISPER_DFT_POWER" '("1") "ERR_CAPTURE")
+      (stob! st (rt "RtState.cu.is_capturing") 0)
+      (sto! st (rt "RtState.wh_state") ws))
+    (okay! c (wh) "WHISPER_MEL_TABLES" (list f g))
+    (must! "whisper mel copies" (and (= (h-n) 2) (= (h-sz 0) 643200) (= (h-sz 1) 102912)))
+    (okay! c (omni) "OMNI_MEL_FILTERS" (list f "400" "128" "16000" "8000"))
+    (must! "omni mel copy" (and (= (h-n) 1) (= (h-sz 0) 102912)))
+    (fails! c (omni) "OMNI_VIT_POS" (list f "999999" "2" "2" "2" "4" "8") "ERR_INVALID_ARG")
+    (says-only! c "OMNI_VIT_POS expects x pos grid_h grid_w merge side D")
+    (fails! c (omni) "OMNI_VIT_POS" (list f g "0" "2" "2" "4" "8") "ERR_INVALID_ARG")
+    (says-only! c "OMNI_VIT_POS: dims/dtype/shape/aliasing mismatch")
+    (okay! c (ot) "OT_ROUTE_ROWS" (list p "16" "8" "4" i f g "8"))
+    (must! "OT_ROUTE_ROWS launch"
+           (and (= (l-n) 1) (= (l-fn) (rt "RT_OT_FN_ROUTE_ROWS")) (= (l-gx) 2) (= (l-p 0) (dev (fx+ b 4))) (= (l-p 1) 16)))
+    (invalid! c (ot) "OT_ROUTE_ROWS" (list p "16" "8" "4" i f f "8") "OT_ROUTE_ROWS: invalid dims")
+    (invalid! c (ot) "OT_MOE_ROUTE" (list p p p p "8" "8" "4" "0" i f g "0") "OT_MOE_ROUTE: parse/slot error")
+    (test-load-w4! c f h)))
+
+;; Function handles 1, 2, ... in the n-byte pointer array at p.
+(def- fill-fns! ((p int) (n i64) (i i64)) -> bool !ffi
+  (if (fx>= (fx* i 8) n) t (progn (sto! p (fx* i 8) (fx+ i 1)) (fill-fns! p n (fx+ i 1)))))
+
+;; A loaded module state of size bytes with its context, module and function handles.
+(def- module-state! ((size i64) (ctx-o i64) (mod-o i64) (fn-o i64) (fn-n i64)) -> int !ffi
+  (let ((m (zalloc size))) (sto! m ctx-o 16) (sto! m mod-o 32) (fill-fns! (+ m fn-o) fn-n 0) m))
+
+;; Installs the fake driver and the module states in st and returns the module states.
+(def- load-modules! ((st int)) -> (list int) !ffi
+  (let ((ts (module-state! (rt "sizeof(RtTtsState)") (rt "RtTtsState.owner_ctx") (rt "RtTtsState.mod") (rt "RtTtsState.fn")
+                           (rt "sizeof(((RtTtsState *)0)->fn)")))
+        (ws (module-state! (rt "sizeof(RtWhisperState)") (rt "RtWhisperState.owner_ctx") (rt "RtWhisperState.mod")
+                           (rt "RtWhisperState.fn") (rt "sizeof(((RtWhisperState *)0)->fn)")))
+        (os (module-state! (rt "sizeof(RtOmniState)") (rt "RtOmniState.owner_ctx") (rt "RtOmniState.mod") (rt "RtOmniState.fn")
+                           (rt "sizeof(((RtOmniState *)0)->fn)")))
+        (os2 (module-state! (rt "sizeof(RtOtState)") (rt "RtOtState.owner_ctx") (rt "RtOtState.mod") (rt "RtOtState.fn")
+                            (rt "sizeof(((RtOtState *)0)->fn)"))))
+    (stob! st (rt "RtState.is_cuda") 1)
+    (stob! st (rt "RtState.cu.loaded") 1)
+    (sto! st (rt "RtState.cu.ctx") 16)
+    (put-bytes! (+ st (rt "RtState.sm_arch")) "sm_80")
+    (sto! st (rt "RtState.cu.cuMemcpyHtoD_v2") (ffi-callback fake-h2d ((d u64) (s c-ptr) (n u64)) -> i32))
+    (sto! st (rt "RtState.cu.cuLaunchKernel")
+          (ffi-callback fake-launch
+                        ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (q c-ptr) (p c-ptr)
+                         (x c-ptr))
+                        -> i32))
+    (sto! st (rt "RtState.cu.c1d_mod") 32)
+    (fill-fns! (+ st (rt "RtState.cu.c1d_fn")) (rt "sizeof(((RtState *)0)->cu.c1d_fn)") 0)
+    (sto! st (rt "RtState.tts_state") ts)
+    (sto! st (rt "RtState.wh_state") ws)
+    (sto! st (rt "RtState.omni_state") os)
+    (sto! st (rt "RtState.ot_state") os2)
+    (stoi! st (rt "RtState.cu.c1d_max_smem") 163840)
+    (stoi! st (rt "RtState.cu.c1d_sms") 108)
+    (list ts ws os os2)))
+
+;; Runs CPU checks before installing the fake driver and loading the mock modules.
+(def main () -> i64 (!io !ffi)
+  (let ((c (make-ctx (zalloc (rt "sizeof(RtState)")) (zalloc 64) (zalloc 512) (zalloc 256))) (lr (zalloc (launch-bytes)))
+        (hr (zalloc (copy-bytes))))
+    (word-set 0 lr)
+    (word-set 1 hr)
+    (test-cpu-precedence! c)
+    (let ((mods (load-modules! (ctx-st c))))
+      (test-bounded-verb-scan! c)
+      (test-c1d! c)
+      (test-tts! c)
+      (test-whisper-omni-talker! c)
+      (release-all! (append mods (list lr hr (ctx-ec c) (ctx-eb c) (ctx-pl c) (ctx-st c)))))
+    (print "C8B_CALLER_OK")
+    0))

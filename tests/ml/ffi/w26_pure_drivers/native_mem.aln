@@ -1,0 +1,77 @@
+;;; tests/ml/ffi/w26_pure_drivers/native_mem.aln -- C memory for the hosted Alien drivers of native ML code.
+;;;
+;;; Every buffer is its own malloc or calloc block of the exact size that the test names, so Memcheck reports a
+;;; read or write one byte past either end. Drivers free what they allocate.
+
+(module w26_pure_drivers.native_mem
+  (export must! alloc zalloc release release-all! copy! same-bytes? put-bytes! c-text c-text-at ld ldn ldp ldi ldu ldb ldh sto!
+          stoi! stob! stoh!
+          f32r le)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memcpy "memcpy" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+  ;; Stops the driver at the first failed check. The label names the check.
+  (def must! ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "[FAIL] " label))))
+
+  ;; Uninitialized block of n bytes, for outputs. Zero bytes still get a block, because C callers pass a real address.
+  (def alloc ((n int)) -> int !ffi
+    (let ((p (c-malloc (if (> n 0) n 1)))) (if (= p 0) (error "[FAIL] malloc") p)))
+
+  ;; Zeroed block of n bytes, for inputs.
+  (def zalloc ((n int)) -> int !ffi
+    (let ((p (c-calloc 1 (if (> n 0) n 1)))) (if (= p 0) (error "[FAIL] calloc") p)))
+
+  ;; Frees one block; address 0 is allowed.
+  (def release ((p int)) -> bool !ffi (c-free p) t)
+
+  ;; Frees every block of ps.
+  (def release-all! ((ps (list int))) -> bool !ffi
+    (if (null ps) t (progn (release (car ps)) (release-all! (cdr ps)))))
+
+  ;; Copies n bytes from s to d and returns d.
+  (def copy! ((d int) (s int) (n int)) -> int !ffi (if (> n 0) (c-memcpy d s n) d))
+
+  ;; True when n bytes at a and b agree.
+  (def same-bytes? ((a int) (b int) (n int)) -> bool !ffi (or (<= n 0) (fx= (c-memcmp a b n) 0)))
+
+  ;; Writes the bytes of s at p, which has room for them.
+  (def put-bytes! ((p int) (s str)) -> int !ffi (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) 0) p)
+
+  ;; NUL-terminated copy of s in its own exact block.
+  (def c-text ((s str)) -> int !ffi (put-bytes! (zalloc (fx+ (len s) 1)) s))
+
+  ;; Text of the NUL-terminated string at p; empty for address 0.
+  (def c-text-at ((p int)) -> str !ffi (let ((s (ffi-read-cstr p 1048576))) (if (null s) "" s)))
+
+  ;; Signed 64-bit load at p + o, and the same load for a count or an offset, which must fit a fixnum.
+  (def ld ((p int) (o i64)) -> int !ffi (ffi-read-i64 p o))
+  (def ldn ((p int) (o i64)) -> i64 !ffi (ffi-read-i64-fx p o))
+
+  ;; Unsigned 64-bit load for addresses, handles, sizes and counters. AArch64 can tag the top byte of a heap address, and a
+  ;; signed load would then give a negative number, which no pointer argument accepts.
+  (def ldp ((p int) (o i64)) -> int !ffi (ffi-read-u64 p o))
+
+  ;; Signed 32-bit, unsigned 32-bit, byte and unsigned 16-bit loads.
+  (def ldi ((p int) (o i64)) -> i64 !ffi (ffi-read-i32 p o))
+  (def ldu ((p int) (o i64)) -> i64 !ffi (ffi-read-u32 p o))
+  (def ldb ((p int) (o i64)) -> i64 !ffi (ffi-read-u8 p o))
+  (def ldh ((p int) (o i64)) -> i64 !ffi (ffi-read-u16 p o))
+
+  ;; Stores of the same widths. sto! takes any signed or unsigned 64-bit value; stoi! any 32-bit one.
+  (def sto! ((p int) (o i64) (v int)) -> int !ffi
+    (if (< v 0) (ffi-write-i64 p o v) (ffi-write-u64 p o v)) p)
+  (def stoi! ((p int) (o i64) (v i64)) -> int !ffi
+    (ffi-write-i32 p o (if (fx> v 2147483647) (fx- v 4294967296) v)) p)
+  (def stob! ((p int) (o i64) (v i64)) -> int !ffi (ffi-write-u8 p o v) p)
+  (def stoh! ((p int) (o i64) (v i64)) -> int !ffi (ffi-write-u16 p o v) p)
+
+  ;; x rounded once to binary32, which is what a C cast or an f32 operation on f32 inputs returns.
+  (def f32r ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; a <= b as C compares doubles: false when either is NaN.
+  (def le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b))))

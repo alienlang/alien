@@ -1,17 +1,17 @@
 ;;; tests/ml/ffi/host_leaves/m18_c8b_conv1d_ref_leaves.aln -- Test-only Typed Alien-S reference model and corpus for the
 ;;; eight c8b_c1d_* leaves in ext/ml/kernels/rt_tail_mods/rt_c8b_conv1d_leaves.aln. Never linked into the runtime.
 ;;;
-;;; c8bt_c1d_case(i, rec) fills one case and returns its operation, or 0 after the last case. The C shim in
-;;; m18_c8b_audio_omni_tts_fs_fixtures.aln makes the real C-ABI call. c8bt_c1d_check(rec, rc) judges the result.
+;;; c8bt_c1d_case(i, rec) fills one case and returns its operation, or 0 after the last case. The host program
+;;; w26_pure_drivers/c8b_diff_driver.aln makes the real C-ABI call. c8bt_c1d_check(rec, rc) judges the result.
 ;;;   Operations: 1 classify, 2 force tile, 3 smem, 4 pick, 5 CONV plan, 6 FINAL plan, 7 WATTN plan, 8 RES plan.
 ;;;   Cases: 9 verbs, 4 tile strings, 38 smem, 1080 pick shapes, 20 CONV, 8 other plans, 63 hostile (1222 total).
 ;;;
 ;;; The model follows the pre-port C code, not the production leaves: ceil works on IEEE bits, split limits are
-;;; closed form and tile sizes are packed. The shim also pins a digest computed by the original C model, so a code
+;;; closed form and tile sizes are packed. The host program also pins a digest computed by the original C model, so a code
 ;;; generation fault shared by both Alien-S objects cannot cancel out.
 ;;; Built with build_fs_leaf_obj.aln (hidden, fp-simd). That builder refuses .rodata, so strings are integer words.
 
-;; Record layouts, pinned to C1dCase in the C shim (920 bytes).
+;; Record layouts, which the host program repeats as offsets (920 bytes).
 (def xa-c8bt-c1d-layout-src ()
   '(
     ;; Call arguments, expected return, compared word count, writable output bytes and expected words (168 bytes).

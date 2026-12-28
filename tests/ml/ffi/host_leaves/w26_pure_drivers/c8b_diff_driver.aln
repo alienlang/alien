@@ -1,0 +1,555 @@
+;;; tests/ml/ffi/host_leaves/w26_pure_drivers/c8b_diff_driver.aln -- Host program that calls the 27 planner and classifier
+;;; leaves of Wave C8B through their C ABI. m18_c8b_audio_omni_tts_fs_test.aln builds and runs it.
+;;;
+;;; The test-only leaves m18_c8b_conv1d_ref_leaves.aln, m18_c8b_tts_oracle_leaves.aln and m18_c8b_audio_omni_ref_leaves.aln
+;;; build the cases and judge the results. This program makes the calls, computes the libm references and pins two digests
+;;; that the pre-port C models produced.
+;;;
+;;; Canary runs hand a leaf the middle of a larger patterned block. Each accepted call then runs again on exact blocks,
+;;; where Memcheck sees a read or write one byte past the end, and must give the same bytes.
+
+(import w26_pure_drivers.native_mem :only (must! alloc zalloc release release-all! copy! same-bytes? ld ldn f32r le))
+
+(extern-c libm-pow "pow" ((x f64) (y f64)) -> f64)
+(extern-c libm-cos "cos" ((x f64)) -> f64)
+(extern-c libm-sin "sin" ((x f64)) -> f64)
+(extern-c libm-log "log" ((x f64)) -> f64)
+(extern-c libm-exp "exp" ((x f64)) -> f64)
+
+(extern-c c1d-classify "c8b_c1d_classify_verb" ((s c-ptr) (n i64) (na i64)) -> i64)
+(extern-c c1d-tile "c8b_c1d_parse_force_tile" ((s c-ptr) (n i64)) -> i64)
+(extern-c c1d-smem "c8b_c1d_smem_bk" ((ti i64) (k i64) (dil i64) (bk i64)) -> i64)
+(extern-c c1d-pick "c8b_c1d_pick"
+          ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64) (o c-ptr) (n i64)) -> i64)
+(extern-c c1d-conv "c8b_c1d_plan_conv" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (n i64)) -> i64)
+(extern-c c1d-final "c8b_c1d_plan_final" ((a i64) (b i64) (s c-ptr) (sn i64) (o c-ptr) (n i64)) -> i64)
+(extern-c c1d-wattn "c8b_c1d_plan_wattn" ((a i64) (b i64) (c i64) (d i64) (s c-ptr) (sn i64) (o c-ptr) (n i64)) -> i64)
+(extern-c c1d-res "c8b_c1d_plan_res"
+          ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (s c-ptr) (sn i64) (o c-ptr) (n i64)) -> i64)
+(extern-c c1d-case "c8bt_c1d_case" ((i i64) (r c-ptr) (n i64)) -> i64)
+(extern-c c1d-check "c8bt_c1d_check" ((r c-ptr) (n i64) (rc i64)) -> i64)
+
+(extern-c tts-rope "c8b_tts_fill_rope_table"
+          ((mp i64) (hf i64) (theta i64) (bf i64) (c c-ptr) (cn i64) (s c-ptr) (sn i64)) -> i64)
+(extern-c tts-taps "c8b_tts_fill_resample_taps" ((o c-ptr) (n i64)) -> i64)
+(extern-c tts-reg-find "c8b_tts_mega_reg_find" ((r c-ptr) (n i64) (live i64) (tab i64) (create i64)) -> i64)
+(extern-c tts-table-plan "c8b_tts_mega_table_plan" ((na i64) (off i64) (numel i64)) -> i64)
+(extern-c tts-mega-prep "c8b_tts_mega_prep"
+          ((d c-ptr) (dn i64) (f c-ptr) (fn i64) (reg i64) (o c-ptr) (n i64)) -> i64)
+(extern-c tts-spec "c8b_tts_verb_spec_by_id" ((id i64) (o c-ptr) (n i64)) -> i64)
+(extern-c tts-pack "c8b_tts_pack_args"
+          ((sp c-ptr) (spn i64) (iv c-ptr) (ivn i64) (a i64) (b i64) (c i64) (d i64) (e i64) (o c-ptr) (n i64)) -> i64)
+(extern-c tts-classify "c8b_tts_classify_verb" ((s c-ptr) (sn i64) (na i64) (o c-ptr) (n i64)) -> i64)
+(extern-c canary-fill "tts_test_fill_canary" ((b c-ptr) (n i64) (seed i64)) -> i64)
+(extern-c canary-check "tts_test_check_canary" ((b c-ptr) (n i64) (lo i64) (hi i64) (seed i64)) -> i64)
+(extern-c verb-info "tts_test_verb_info" ((i i64) (name c-ptr) (nn i64) (m c-ptr) (mn i64)) -> i64)
+(extern-c bad-verb-info "tts_test_bad_verb_info" ((i i64) (name c-ptr) (nn i64)) -> i64)
+(extern-c spec-check "tts_test_check_spec"
+          ((id i64) (na i64) (rc i64) (b c-ptr) (n i64) (off i64) (cap i64) (seed i64) (mode i64)) -> i64)
+(extern-c f32-tol-check "tts_test_check_f32_tol" ((g c-ptr) (gn i64) (r c-ptr) (rn i64) (n i64) (tol i64)) -> i64)
+(extern-c bf16-check "tts_test_check_bf16_match" ((f c-ptr) (fn i64) (b c-ptr) (bn i64) (n i64)) -> i64)
+(extern-c rope-bad-case "tts_test_rope_bad_case" ((i i64) (m c-ptr) (n i64)) -> i64)
+(extern-c table-case "tts_test_mega_table_case" ((i i64) (m c-ptr) (n i64)) -> i64)
+(extern-c reg-case "tts_test_mega_reg_case" ((i i64) (t c-ptr) (tn i64) (m c-ptr) (n i64)) -> i64)
+(extern-c prep-build "tts_test_mega_prep_build"
+          ((i i64) (d c-ptr) (dn i64) (f c-ptr) (fn i64) (m c-ptr) (n i64)) -> i64)
+(extern-c prep-check "tts_test_mega_prep_check"
+          ((i i64) (rc i64) (d c-ptr) (dn i64) (f c-ptr) (fn i64) (b c-ptr) (bn i64) (off i64) (cap i64) (seed i64)) -> i64)
+(extern-c pack-build "tts_test_pack_args_build" ((i i64) (iv c-ptr) (ivn i64) (m c-ptr) (n i64)) -> i64)
+(extern-c pack-check "tts_test_pack_args_check"
+          ((i i64) (rc i64) (sp c-ptr) (spn i64) (iv c-ptr) (ivn i64) (b c-ptr) (bn i64) (off i64) (seed i64)) -> i64)
+(extern-c tts-fold "tts_test_fold" ((h i64) (rc i64) (b c-ptr) (n i64)) -> i64)
+
+(extern-c wh-mel "c8b_wh_fill_mel_tables" ((d c-ptr) (dn i64) (f c-ptr) (fn i64)) -> i64)
+(extern-c wh-wav "c8b_wh_decode_wav_pcm"
+          ((s c-ptr) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (o c-ptr) (on i64)) -> i64)
+(extern-c wh-classify "c8b_wh_classify_verb" ((s c-ptr) (n i64) (na i64) (o c-ptr) (on i64)) -> i64)
+(extern-c om-wav "c8b_om_decode_wav_pcm" ((s c-ptr) (n i64) (a i64) (b i64) (c i64) (o c-ptr) (on i64)) -> i64)
+(extern-c om-mel "c8b_om_fill_mel_filters" ((a i64) (b i64) (c i64) (d i64) (o c-ptr) (on i64)) -> i64)
+(extern-c om-ninc "c8b_om_audio_pos_ninc" ((d i64)) -> i64)
+(extern-c om-classify "c8b_om_classify_verb" ((s c-ptr) (n i64) (na i64) (o c-ptr) (on i64)) -> i64)
+(extern-c om-expert "c8b_om_check_moe_expert"
+          ((s c-ptr) (n i64) (a i64) (b i64) (c i64) (w c-ptr) (wn i64) (o c-ptr) (on i64)) -> i64)
+(extern-c om-w4 "c8b_om_plan_w4_tensors" ((s c-ptr) (n i64) (a i64) (o c-ptr) (on i64)) -> i64)
+(extern-c ot-floats "c8b_ot_check_floats" ((a i64) (b i64) (c i64) (d i64)) -> i64)
+(extern-c ot-classify "c8b_ot_classify_verb" ((s c-ptr) (n i64) (na i64) (o c-ptr) (on i64)) -> i64)
+(extern-c ao-case "c8bt_ao_case" ((i i64) (r c-ptr) (n i64)) -> i64)
+(extern-c ao-check "c8bt_ao_check" ((r c-ptr) (n i64) (rc i64)) -> i64)
+(extern-c ao-mel "c8bt_ao_mel" ((omni i64) (fb c-ptr) (n i64) (hz c-ptr) (hn i64)) -> i64)
+
+;; Bits of x as a C float argument.
+(def- fb ((x f64)) -> i64 (f64->f32-bits x))
+
+;; Smallest and largest int64_t, which hostile cases pass.
+(def- i64-min () -> int -9223372036854775808)
+(def- i64-max () -> int 9223372036854775807)
+
+;; The part of an area of cap bytes that a call with length n may touch, or other for a hostile length.
+(def- span ((n int) (other int) (cap i64)) -> int (if (and (>= n 0) (<= n cap)) n other))
+
+;; Two copies of n bytes at p: a fresh exact block with the same content.
+(def- twin ((p int) (n int)) -> int !ffi (copy! (alloc n) p n))
+
+;; ---------------------------------------------------------------------------
+;; Conv1D: the reference leaf builds and judges every case
+;; ---------------------------------------------------------------------------
+
+;; Record layout of C8btCase plus its areas: ten arguments at 0, the wanted result at 80, input bytes at 168,
+;; twelve slots at 280 and 64 output bytes at 856.
+(def- c1d-rec () -> i64 920)
+
+;; Bytes of input, slots and output that operation op names for record r. An operation without an area gives 0.
+(def- c1d-in-n ((op i64) (r int)) -> int !ffi (cond ((fx<= op 2) (span (ld r 0) 112 112)) ((fx= op 5) 112) (t 0)))
+(def- c1d-slot-n ((op i64) (r int)) -> int !ffi
+  (cond ((fx= op 5) 576) ((fx= op 6) (span (ld r 16) 576 576)) ((fx= op 7) (span (ld r 32) 576 576))
+        ((fx= op 8) (span (ld r 48) 576 576)) (t 0)))
+(def- c1d-out-n ((op i64)) -> i64
+  (cond ((or (fx= op 4) (fx= op 8)) 16) ((fx= op 5) 64) ((or (fx= op 6) (fx= op 7)) 8) (t 0)))
+
+;; The C ABI call of operation op with arguments at r and the given areas.
+(def- c1d-call ((op i64) (r int) (in int) (sl int) (o int)) -> int !ffi
+  (let ((a (lambda ((i i64)) -> int (ld r (fx* i 8)))))
+    (cond
+      ((fx= op 1) (c1d-classify in (a 0) (a 1)))
+      ((fx= op 2) (c1d-tile in (a 0)))
+      ((fx= op 3) (c1d-smem (a 0) (a 1) (a 2) (a 3)))
+      ((fx= op 4) (c1d-pick (a 0) (a 1) (a 2) (a 3) (a 4) (a 5) (a 6) (a 7) (a 8) (a 9) o 16))
+      ((fx= op 5) (c1d-conv in 112 sl 576 o 64))
+      ((fx= op 6) (c1d-final (a 0) (a 1) sl (a 2) o 8))
+      ((fx= op 7) (c1d-wattn (a 0) (a 1) (a 2) (a 3) sl (a 4) o 8))
+      ((fx= op 8) (c1d-res (a 0) (a 1) (a 2) (a 3) (a 4) (a 5) sl (a 6) o 16))
+      (t (i64-min)))))
+
+;; Runs case i in the record, where the reference checks every output byte, and again on exact blocks.
+(def- c1d-run! ((i i64) (op i64) (r int)) -> int !ffi
+  (let* ((in (twin (+ r 168) (c1d-in-n op r))) (sl (twin (+ r 280) (c1d-slot-n op r))) (o (twin (+ r 856) (c1d-out-n op)))
+         (rc (c1d-call op r (+ r 168) (+ r 280) (+ r 856)))
+         (bad (c1d-check r (c1d-rec) rc)))
+    (if (not (= bad 0))
+      (error (cat "[FAIL] C1D case " (str i) " op " (str op) ": check " (str bad) ", rc " (str rc) " want " (str (ld r 80)))))
+    (let ((rc2 (c1d-call op r in sl o)))
+      (if (not (and (= rc rc2) (same-bytes? o (+ r 856) (c1d-out-n op)) (same-bytes? in (+ r 168) (c1d-in-n op r))
+                    (same-bytes? sl (+ r 280) (c1d-slot-n op r))))
+        (error (cat "[FAIL] C1D case " (str i) " op " (str op) " differs on exact blocks: rc " (str rc2) " want " (str rc)))))
+    (release-all! (list in sl o))
+    rc))
+
+;; One FNV-1a style step over a signed 64-bit word.
+(def- c1d-mix ((h int) (v int)) -> int (u64* (u64-xor h (u64 v)) 1099511628211))
+
+;; Every case from i on. Returns the case count and the digest of all smem and pick results.
+(def- c1d-cases! ((i i64) (r int) (h int)) -> (pair i64 int) !ffi
+  (let ((op (c1d-case i r (c1d-rec))))
+    (if (fx= op 0)
+      (cons i h)
+      (let ((rc (c1d-run! i op r)))
+        (c1d-cases! (fx+ i 1) r (if (or (fx= op 3) (fx= op 4)) (c1d-mix (c1d-mix h rc) (ld r 864)) h))))))
+
+;; All conv1d cases. The digest was recorded from the pre-port C model, compiled as C: 0x04e4d84a93ebfc5c.
+(def- test-conv1d! () -> bool !ffi
+  (let* ((r (zalloc (c1d-rec))) (got (c1d-cases! 0 r 14695981039346656037)))
+    (must! (cat "conv1d case count " (str (car got))) (fx= (car got) 1222))
+    (must! (cat "conv1d digest " (str (cdr got))) (= (cdr got) 352644485662637148))
+    (release r)))
+
+;; ---------------------------------------------------------------------------
+;; TTS: RoPE and resample tables against libm
+;; ---------------------------------------------------------------------------
+
+;; 128 positions by 64 frequencies.
+(def- rope-n () -> i64 8192)
+
+;; f32 cos and sin of the f32 angle inv * p, for frequency f from position p on.
+(def- rope-ref-col! ((c int) (s int) (f i64) (inv f64) (p i64)) -> bool !ffi
+  (if (fx>= p 128) t
+    (let ((ang (f32r (f64* inv (f64 p)))) (o (fx* (fx+ (fx* p 64) f) 4)))
+      (ffi-write-f32 c o (libm-cos ang))
+      (ffi-write-f32 s o (libm-sin ang))
+      (rope-ref-col! c s f inv (fx+ p 1)))))
+(def- rope-ref! ((c int) (s int) (f i64)) -> bool !ffi
+  (if (fx>= f 64) t
+    (progn (rope-ref-col! c s f (f32r (f64/ 1.0 (libm-pow 1000000.0 (f64/ (f64 (fx* 2 f)) 128.0)))) 0)
+           (rope-ref! c s (fx+ f 1)))))
+
+;; The full table in both element types against libm.
+(def- test-rope-full! () -> bool !ffi
+  (let* ((n (rope-n)) (fn (fx* n 4)) (hn (fx* n 2)) (gc (alloc fn)) (gs (alloc fn)) (rc (alloc fn)) (rs (alloc fn))
+         (bc (alloc hn))
+         (bs (alloc hn)) (tol (fb 2.0e-6)))
+    (must! "rope f32" (= (tts-rope 128 64 (fb 1000000.0) 0 gc fn gs fn) 0))
+    (must! "rope bf16" (= (tts-rope 128 64 (fb 1000000.0) 1 bc hn bs hn) 0))
+    (rope-ref! rc rs 0)
+    (must! "rope cos vs libm" (= (f32-tol-check gc fn rc fn n tol) 0))
+    (must! "rope sin vs libm" (= (f32-tol-check gs fn rs fn n tol) 0))
+    (must! "rope bf16 cos" (= (bf16-check gc fn bc hn n) 0))
+    (must! "rope bf16 sin" (= (bf16-check gs fn bs hn n) 0))
+    (release-all! (list gc gs rc rs bc bs))))
+
+;; Sixteen hostile, short or misaligned requests must return -1 and leave both blocks alone.
+(def- rope-bad! ((i i64) (m int) (a int) (b int)) -> bool !ffi
+  (if (fx= i 16) (must! "rope bad case count" (= (rope-bad-case 16 m 48) 0))
+    (let ((sa (fx+ 2 (fxmod i 4))) (sb (fx+ 3 (fxmod i 3))))
+      (must! "rope bad case" (= (rope-bad-case i m 48) 1))
+      (canary-fill a 96 sa)
+      (canary-fill b 96 sb)
+      (must! (cat "rope bad case accepted " (str i))
+             (= (tts-rope (ld m 0) (ld m 8) (ld m 16) (ld m 24) (+ a 8) (ld m 32) (+ b 8) (ld m 40)) -1))
+      (must! (cat "rope bad case wrote cos " (str i)) (= (canary-check a 96 0 0 sa) 0))
+      (must! (cat "rope bad case wrote sin " (str i)) (= (canary-check b 96 0 0 sb) 0))
+      (rope-bad! (fx+ i 1) m a b))))
+
+;; A 4 by 3 table at each alignment 0..15. Offset 0 records the reference in rc and rs; the others must match it.
+(def- rope-align! ((off i64) (bf i64) (a int) (b int) (rc int) (rs int)) -> bool !ffi
+  (if (fx= off 16) t
+    (let ((nb (if (fx= bf 1) 24 48)) (tag (cat "rope align " (str off) " bf " (str bf))))
+      (canary-fill a 96 5)
+      (canary-fill b 96 2)
+      (must! tag (= (tts-rope 4 3 (fb 10000.0) bf (+ a off) (fx+ nb 8) (+ b off) (fx+ nb 8)) 0))
+      (must! (cat tag " canary") (and (= (canary-check a 96 off (fx+ off nb) 5) 0)
+                                      (= (canary-check b 96 off (fx+ off nb) 2) 0)))
+      (if (fx= off 0) (progn (copy! rc a nb) (copy! rs b nb) 0) 0)
+      (must! (cat tag " bytes") (and (same-bytes? (+ a off) rc nb) (same-bytes? (+ b off) rs nb)))
+      (let ((xc (alloc nb)) (xs (alloc nb)))
+        (must! (cat tag " exact") (= (tts-rope 4 3 (fb 10000.0) bf xc nb xs nb) 0))
+        (must! (cat tag " exact bytes") (and (same-bytes? xc rc nb) (same-bytes? xs rs nb)))
+        (release-all! (list xc xs)))
+      (rope-align! (fx+ off 1) bf a b rc rs))))
+
+;; Unnormalized windowed-sinc taps of phase ph in f64, and their sum.
+(def- taps-raw! ((tmp int) (ph i64) (i i64) (sum f64)) -> f64 !ffi
+  (if (fx>= i 64) sum
+    (let* ((pi 3.14159265358979323846) (fc (f64/ 7600.0 24000.0))
+           (dt (f64- (f64+ (f64* 0.5 (f64 ph)) 31.0) (f64 i)))
+           (arg (f64* (f64* (f64* 2.0 pi) fc) dt))
+           (sinc (if (f64= dt 0.0) 1.0 (f64/ (libm-sin arg) arg)))
+           (adt (if (f64< dt 0.0) (f64- 0.0 dt) dt))
+           (win (if (f64< adt 32.0) (f64+ 0.5 (f64* 0.5 (libm-cos (f64/ (f64* pi dt) 32.0)))) 0.0))
+           (v (f64* (f64* (f64* 2.0 fc) sinc) win)))
+      (ffi-write-f64 tmp (fx* i 8) v)
+      (taps-raw! tmp ph (fx+ i 1) (f64+ sum v)))))
+(def- taps-norm! ((ref int) (tmp int) (ph i64) (i i64) (sum f64)) -> bool !ffi
+  (if (fx>= i 64) t
+    (progn (ffi-write-f32 ref (fx* (fx+ (fx* ph 64) i) 4) (f64/ (ffi-read-f64 tmp (fx* i 8)) sum))
+           (taps-norm! ref tmp ph (fx+ i 1) sum))))
+
+;; Lengths below 512 bytes must be refused.
+(def- taps-short! ((ns (list i64)) (b int)) -> bool !ffi
+  (if (null ns) t
+    (progn (canary-fill b 560 5)
+           (must! (cat "taps length " (str (car ns)))
+                  (and (= (tts-taps (+ b 11) (car ns)) -1) (= (canary-check b 560 0 0 5) 0)))
+           (taps-short! (cdr ns) b))))
+
+;; The 128 taps at each alignment 0..15, with and without spare room.
+(def- taps-align! ((off i64) (b int) (ref int)) -> bool !ffi
+  (if (fx= off 16) t
+    (progn
+      (canary-fill b 560 (fxmod off 6))
+      (must! (cat "taps align " (str off))
+             (and (= (tts-taps (+ b off) (if (fx= (fxand off 1) 1) 528 512)) 0)
+                  (= (canary-check b 560 off (fx+ off 512) (fxmod off 6)) 0)))
+      (must! (cat "taps vs libm " (str off)) (= (f32-tol-check (+ b off) 512 ref 512 128 (fb 1.0e-6)) 0))
+      (taps-align! (fx+ off 1) b ref))))
+
+;; Resample taps for 24 kHz to 16 kHz against libm.
+(def- test-taps! () -> bool !ffi
+  (let ((ref (alloc 512)) (tmp (alloc 512)) (b (alloc 560)) (x (alloc 512)))
+    (taps-norm! ref tmp 0 0 (taps-raw! tmp 0 0 0.0))
+    (taps-norm! ref tmp 1 0 (taps-raw! tmp 1 0 0.0))
+    (taps-short! (list -1 0 1 256 511) b)
+    (taps-align! 0 b ref)
+    (must! "taps exact block" (and (= (tts-taps x 512) 0) (= (f32-tol-check x 512 ref 512 128 (fb 1.0e-6)) 0)))
+    (release-all! (list ref tmp b x))))
+
+;; Table checks. Folds the twelve BF16 cosine and sine pairs into h.
+(def- test-tts-tables! ((h int)) -> int !ffi
+  (test-rope-full!)
+  (let ((m (alloc 48)) (a (alloc 96)) (b (alloc 96)) (rc (alloc 48)) (rs (alloc 48)) (bc (alloc 24)) (bs (alloc 24)))
+    (rope-bad! 0 m a b)
+    (rope-align! 0 0 a b rc rs)
+    (rope-align! 0 1 a b bc bs)
+    (must! "rope small bf16 cos" (= (bf16-check rc 48 bc 24 12) 0))
+    (must! "rope small bf16 sin" (= (bf16-check rs 48 bs 24 12) 0))
+    (test-taps!)
+    (let ((h2 (tts-fold (tts-fold h 0 bc 24) 0 bs 24)))
+      (release-all! (list m a b rc rs bc bs))
+      h2)))
+
+;; ---------------------------------------------------------------------------
+;; TTS: megacache, verb descriptors and packed launch arguments
+;; ---------------------------------------------------------------------------
+
+;; Registry case at offsets 0..7. The copy ends at the end of its block, so a read past the 64 bytes is visible.
+(def- reg-align! ((i i64) (off i64) (tabs int) (m int)) -> bool !ffi
+  (if (fx= off 8) t
+    (let ((p (alloc (fx+ off 64))))
+      (copy! (+ p off) tabs 64)
+      (must! (cat "mega registry case " (str i) " offset " (str off))
+             (= (tts-reg-find (+ p off) (ld m 0) (ld m 8) (ld m 16) (ld m 24)) (ld m 32)))
+      (release p)
+      (reg-align! i (fx+ off 1) tabs m))))
+(def- reg-cases! ((i i64) (tabs int) (m int) (h int)) -> int !ffi
+  (if (fx= i 9) (progn (must! "mega registry case count" (= (reg-case 9 tabs 80 m 40) 0)) h)
+    (progn (must! "mega registry case" (= (reg-case i tabs 80 m 40) 1))
+           (reg-align! i 0 tabs m)
+           (reg-cases! (fx+ i 1) tabs m (tts-fold h (ld m 32) tabs 0)))))
+
+;; The twenty table plans.
+(def- table-cases! ((i i64) (m int) (h int)) -> int !ffi
+  (if (fx= i 20) (progn (must! "mega table case count" (= (table-case 20 m 32) 0)) h)
+    (progn (must! "mega table case" (= (table-case i m 32) 1))
+           (let ((rc (tts-table-plan (ld m 0) (ld m 8) (ld m 16))))
+             (must! (cat "mega table case " (str i) " rc " (str rc)) (= rc (ld m 24)))
+             (table-cases! (fx+ i 1) m (tts-fold h rc m 0))))))
+
+;; One prep call in the middle of a canary block of 224 bytes; an accepted one runs again on an exact block of 160.
+(def- prep-run! ((i i64) (off i64) (cap int) (seed i64) (d int) (dn int) (f int) (fn int) (reg int) (b int)) -> int !ffi
+  (canary-fill b 224 seed)
+  (let ((rc (tts-mega-prep d dn f fn reg (+ b off) cap)))
+    (must! (cat "mega prep case " (str i) " offset " (str off) " cap " (str cap))
+           (= (prep-check i rc d 144 f 20 b 224 off cap seed) 0))
+    (if (>= rc 0)
+      (let ((x (alloc 160)))
+        (must! (cat "mega prep exact " (str i)) (and (= (tts-mega-prep d dn f fn reg x 160) rc) (same-bytes? x (+ b off) 160)))
+        (release x))
+      t)
+    rc))
+(def- prep-align! ((i i64) (off i64) (d int) (f int) (m int) (b int) (h int)) -> int !ffi
+  (if (fx= off 16) h
+    (let ((rc (prep-run! i off (ld m 24) (fxmod (fx+ i off) 6) d (ld m 0) f (ld m 8) (ld m 16) b)))
+      (prep-align! i (fx+ off 1) d f m b (if (fx= off 0) (tts-fold h rc b (if (< rc 0) 0 160)) h)))))
+(def- prep-cases! ((i i64) (d int) (f int) (m int) (b int) (h int)) -> int !ffi
+  (if (fx= i 15) (progn (must! "mega prep case count" (= (prep-build 15 d 144 f 20 m 32) 0)) h)
+    (progn (must! "mega prep case" (= (prep-build i d 144 f 20 m 32) 1))
+           (prep-cases! (fx+ i 1) d f m b (prep-align! i 0 d f m b h)))))
+(def- prep-short! ((ns (list i64)) (d int) (f int) (b int)) -> bool !ffi
+  (if (null ns) t (progn (prep-run! 0 7 (car ns) 5 d 144 f 20 74 b) (prep-short! (cdr ns) d f b))))
+
+;; Registry, table and prep cases in the order of the pinned digest.
+(def- test-mega! ((h int)) -> int !ffi
+  (let* ((tabs (alloc 80)) (m (alloc 40)) (d (alloc 144)) (f (alloc 20)) (b (alloc 224))
+         (h1 (reg-cases! 0 tabs m h)) (h2 (table-cases! 0 m h1)) (h3 (prep-cases! 0 d f m b h2)))
+    (must! "mega prep case 0" (= (prep-build 0 d 144 f 20 m 32) 1))
+    (prep-short! (list -1 0 7 159) d f b)
+    (release-all! (list tabs m d f b))
+    h3))
+
+;; The two calls that fill a descriptor at p: by id when nm is 0, otherwise by the nl bytes of the name at nm.
+(def- spec-call ((id int) (nm int) (nl i64) (na int) (p int) (n int)) -> int !ffi
+  (if (= nm 0) (tts-spec id p n) (tts-classify nm nl na p n)))
+
+;; Runs a descriptor call of n bytes at offset off of the 160-byte canary block b and judges it. Lengths from 0 run again
+;; on an exact block, which must get the same result and bytes. id is the descriptor id, or the verb index for a name.
+(def- spec-run! ((tag str) (nm int) (nl i64) (id int) (na int) (off i64) (n int) (seed i64) (mode i64) (b int)) -> bool !ffi
+  (canary-fill b 160 seed)
+  (let* ((n1 (span n 0 96)) (x (twin (+ b off) n1)) (rc (spec-call id nm nl na (+ b off) n)))
+    (if (not (= (spec-check id na rc b 160 off n seed mode) 0))
+      (error (cat "[FAIL] " tag " id " (str id) " na " (str na) " offset " (str off) " length " (str n) " rc " (str rc))))
+    (if (>= n 0)
+      (if (not (and (= (spec-call id nm nl na x n) rc) (same-bytes? x (+ b off) n1)))
+        (error (cat "[FAIL] " tag " differs on an exact block: id " (str id) " length " (str n)))))
+    (release x)))
+
+;; Every descriptor id in 6..32 at 32 offsets and 18 lengths.
+(def- spec-lens! ((id i64) (off i64) (li i64) (ns (list i64)) (b int)) -> bool !ffi
+  (if (null ns) t
+    (progn (spec-run! "verb spec" 0 0 id 0 off (car ns) (fxmod (fx+ (fx+ id off) li) 6) 0 b)
+           (spec-lens! id off (fx+ li 1) (cdr ns) b))))
+(def- spec-offs! ((id i64) (off i64) (b int)) -> bool !ffi
+  (cond ((fx> id 32) t)
+        ((fx= off 32) (spec-offs! (fx+ id 1) 0 b))
+        (t (spec-lens! id off 0 (list -64 -1 0 1 7 8 15 16 31 32 55 56 57 63 64 65 80 96) b) (spec-offs! id (fx+ off 1) b))))
+
+;; Seven ids outside the table, each at four lengths.
+(def- bad-ids! ((ids (list int)) (bi i64) (li i64) (ns (list i64)) (b int)) -> bool !ffi
+  (cond ((null ids) t)
+        ((null ns) (bad-ids! (cdr ids) (fx+ bi 1) 0 (list -1 0 56 64) b))
+        (t (let ((id (car ids)))
+             (spec-run! "bad verb id" 0 0 id 0 (fxand (fx+ bi li) 15) (car ns) 5 0 b)
+             (bad-ids! ids bi (fx+ li 1) (cdr ns) b)))))
+
+;; Verb idx with name block nm of length nl: its lowest arity at 32 offsets, then ten arities at eleven lengths.
+(def- verb-offs! ((idx i64) (nm int) (nl i64) (na int) (off i64) (b int)) -> bool !ffi
+  (if (fx= off 32) t
+    (progn (spec-run! "classify" nm nl idx na off 64 (fxmod (fx+ idx off) 6) 1 b)
+           (verb-offs! idx nm nl na (fx+ off 1) b))))
+(def- verb-lens! ((idx i64) (nm int) (nl i64) (nas (list int)) (ni i64) (li i64) (ns (list i64)) (b int)) -> bool !ffi
+  (cond ((null nas) t)
+        ((null ns) (verb-lens! idx nm nl (cdr nas) (fx+ ni 1) 0 (clens) b))
+        (t (let ((na (car nas)) (k (fx+ (fx+ idx ni) li)))
+             (spec-run! "classify" nm nl idx na (fxand k 31) (car ns) (fxmod k 6) 1 b)
+             (verb-lens! idx nm nl nas ni (fx+ li 1) (cdr ns) b)))))
+(def- clens () -> (list i64) (list -64 -1 0 1 7 55 56 63 64 65 80))
+
+;; Classifies all 35 verbs. Each name has its own block without a terminator.
+(def- verbs! ((idx i64) (name int) (m int) (b int)) -> bool !ffi
+  (if (fx= idx 35) t
+    (let ((nl (verb-info idx name 32 m 24)))
+      (must! (cat "verb name " (str idx)) (fx> nl 0))
+      (let ((nm (twin name nl)) (lo (ldn m 8)) (hi (ldn m 16)))
+        (verb-offs! idx nm nl lo 0 b)
+        (verb-lens! idx nm nl (list lo (fx/ (fx+ lo hi) 2) hi 5 (fx- lo 1) (fx+ hi 1) -1 999 (i64-min) (i64-max)) 0 0 (clens) b)
+        (release nm))
+      (verbs! (fx+ idx 1) name m b))))
+
+;; Ten unknown names, then the last one with length -1.
+(def- bad-verbs! ((i i64) (name int) (b int)) -> bool !ffi
+  (if (fx= i 10)
+    (spec-run! "negative verb length" name -1 -1 0 3 64 5 1 b)
+    (let ((nl (bad-verb-info i name 32)))
+      (must! (cat "bad verb name " (str i)) (fx>= nl 0))
+      (let ((nm (twin name nl)))
+        (spec-run! "bad verb" nm nl -1 0 7 64 5 1 b)
+        (release nm))
+      (bad-verbs! (fx+ i 1) name b))))
+
+;; Packs descriptor sp and integers iv with the arguments of case record m into n bytes at p.
+(def- pack-call ((sp int) (iv int) (m int) (p int) (n int)) -> int !ffi
+  (tts-pack sp (ld m 8) iv (ld m 16) (ld m 24) (ld m 32) (ld m 40) (ld m 48) (ld m 56) p n))
+
+;; One packed argument case at 16 offsets. The descriptor and the integers must stay unchanged.
+(def- pack-align! ((i i64) (off i64) (sp int) (iv int) (m int) (osp int) (oiv int) (b int) (h int)) -> int !ffi
+  (if (fx= off 16) h
+    (let* ((seed (fxmod (fx+ i off) 6)) (tag (cat "pack args case " (str i) " offset " (str off)))
+           (_ (canary-fill b 224 seed)) (rc (pack-call sp iv m (+ b off) (ld m 64))))
+      (must! (cat tag " changed an input") (and (same-bytes? osp sp 64) (same-bytes? oiv iv 96)))
+      (must! tag (= (pack-check i rc osp 64 oiv 96 b 224 off seed) 0))
+      (if (>= rc 0)
+        (let ((x (alloc 144)))
+          (must! (cat tag " exact") (and (= (pack-call sp iv m x 144) rc) (same-bytes? x (+ b off) 144)))
+          (release x))
+        t)
+      (pack-align! i (fx+ off 1) sp iv m osp oiv b (if (fx= off 0) (tts-fold h rc b (if (< rc 0) 0 144)) h)))))
+(def- pack-cases! ((i i64) (sp int) (iv int) (m int) (b int) (h int)) -> int !ffi
+  (if (fx= i 24) (progn (must! "pack args case count" (= (pack-build 24 iv 96 m 72) 0)) h)
+    (progn
+      (must! "pack args case" (= (pack-build i iv 96 m 72) 1))
+      (must! "pack args descriptor" (= (tts-spec (ld m 0) sp 64) 0))
+      (let* ((osp (twin sp 64)) (oiv (twin iv 96)) (h1 (pack-align! i 0 sp iv m osp oiv b h)))
+        (release-all! (list osp oiv))
+        (pack-cases! (fx+ i 1) sp iv m b h1)))))
+
+;; All TTS checks. The digest covers the pre-port C formulas: registry, table, prep, packing and the
+;; BF16 pairs. It is 0x0f02a6df48e10c4b.
+(def- test-tts! () -> bool !ffi
+  (let* ((b (alloc 160)) (name (alloc 32)) (m (alloc 24)) (h1 (test-mega! -3750763034362895579)))
+    (spec-offs! 6 0 b)
+    (bad-ids! (list (i64-min) -1 0 5 33 100 (i64-max)) 0 0 (list -1 0 56 64) b)
+    (verbs! 0 name m b)
+    (bad-verbs! 0 name b)
+    (let* ((sp (alloc 64)) (iv (alloc 96)) (pm (alloc 72)) (ar (alloc 224))
+           (h2 (test-tts-tables! (pack-cases! 0 sp iv pm ar h1))))
+      (must! (cat "tts digest " (str h2)) (= h2 1081610338452966475))
+      (release-all! (list b name m sp iv pm ar)))))
+
+;; ---------------------------------------------------------------------------
+;; Whisper, Omni and Omni-Talker
+;; ---------------------------------------------------------------------------
+
+;; Record layout of AoArgs plus its areas: nine arguments at 0, the wanted result at 72, 96 input bytes at 80, 32 bytes of
+;; words at 176, 64 expected bytes at 208, 64 output bytes at 272 and an 8-byte guard.
+(def- ao-rec () -> i64 344)
+
+;; Bytes of input, words and output that operation op names for record r.
+(def- ao-in-n ((op i64) (r int)) -> int !ffi (cond ((fx<= op 5) (span (ld r 0) 96 96)) ((fx= op 7) 96) ((fx= op 8) 80) (t 0)))
+(def- ao-out-n ((op i64) (r int)) -> int !ffi
+  (cond ((fx<= op 2) 32) ((fx= op 3) 64) ((fx= op 4) (span (ld r 64) 64 64)) ((or (fx= op 5) (fx= op 6)) (span (ld r 32) 64 64))
+        ((fx= op 7) 48) ((fx= op 8) 24) (t 0)))
+
+;; The C ABI call of operation op with arguments at r and the given areas.
+(def- ao-call ((op i64) (r int) (in int) (w int) (o int)) -> int !ffi
+  (let ((a (lambda ((i i64)) -> int (ld r (fx* i 8)))))
+    (cond
+      ((fx= op 1) (wh-classify in (a 0) (a 1) o 32))
+      ((fx= op 2) (om-classify in (a 0) (a 1) o 32))
+      ((fx= op 3) (ot-classify in (a 0) (a 1) o 64))
+      ((fx= op 4) (wh-wav in (a 0) (a 1) (a 2) (a 3) (a 4) (a 5) (a 6) (a 7) o (a 8)))
+      ((fx= op 5) (om-wav in (a 0) (a 1) (a 2) (a 3) o (a 4)))
+      ((fx= op 6) (om-mel (a 0) (a 1) (a 2) (a 3) o (a 4)))
+      ((fx= op 7) (om-expert in 96 (a 0) (a 1) (a 2) w 32 o 48))
+      ((fx= op 8) (om-w4 in 80 (a 0) o 24))
+      ((fx= op 9) (ot-floats (a 0) (a 1) (a 2) (a 3)))
+      ((fx= op 10) (om-ninc (a 0)))
+      (t (i64-min)))))
+
+;; All 214 cases, each in its record and again on exact blocks.
+(def- ao-cases! ((i i64) (r int)) -> bool !ffi
+  (if (fx= i 214) (must! "audio case count" (= (ao-case 214 r (ao-rec)) 0))
+    (let* ((op (ao-case i r (ao-rec))) (tag (cat "[FAIL] audio case " (str i) " op " (str op))))
+      (if (or (fx< op 1) (fx> op 10)) (error tag))
+      (let* ((nin (ao-in-n op r)) (no (ao-out-n op r)) (nw (if (fx= op 7) 32 0)) (in (twin (+ r 80) nin))
+             (w (twin (+ r 176) nw))
+             (o (twin (+ r 272) no)) (rc (ao-call op r (+ r 80) (+ r 176) (+ r 272))) (bad (ao-check r (ao-rec) rc)))
+        (if (not (= bad 0)) (error (cat tag ": check " (str bad) ", rc " (str rc) " want " (str (ld r 72)))))
+        (if (not (and (= (ao-call op r in w o) rc) (same-bytes? o (+ r 272) no) (same-bytes? in (+ r 80) nin)
+                      (same-bytes? w (+ r 176) nw)))
+          (error (cat tag " differs on exact blocks")))
+        (release-all! (list in w o)))
+      (ao-cases! (fx+ i 1) r))))
+
+;; |a - b| <= tol in f32 arithmetic, false for NaN.
+(def- f32-near? ((a f64) (b f64) (tol f64)) -> bool
+  (let ((d (f32r (f64- a b)))) (and (le d tol) (le (f64- 0.0 tol) d))))
+
+;; Whisper DFT entry (k, n) from 201 * 400 real and as many imaginary rows, against the Hann-windowed libm values.
+(def- dft-check! ((dft int) (k i64) (n i64) (tol f64)) -> bool !ffi
+  (cond
+    ((fx= k 201) t)
+    ((fx= n 400) (dft-check! dft (fx+ k 1) 0 tol))
+    (t (let* ((two-pi 6.283185307179586476925286766559)
+              (hann (f64* 0.5 (f64- 1.0 (libm-cos (f64/ (f64* two-pi (f64 n)) 400.0)))))
+              (ang (f64/ (f64* (f64* two-pi (f64 k)) (f64 n)) 400.0))
+              (re (ffi-read-f32 dft (fx* 4 (fx+ (fx* k 400) n)))) (im (ffi-read-f32 dft (fx* 4 (fx+ (fx* (fx+ 201 k) 400) n)))))
+         (if (not (and (f32-near? re (f32r (f64* hann (libm-cos ang))) tol)
+                       (f32-near? im (f32r (f64* (f64- 0.0 hann) (libm-sin ang))) tol)))
+           (error (cat "[FAIL] whisper DFT k " (str k) " n " (str n))))
+         (dft-check! dft k (fx+ n 1) tol)))))
+
+;; Slaney mel scale as the Omni reference states it.
+(def- hz2mel ((f f64)) -> f64 !ffi
+  (if (le 1000.0 f) (f64+ 15.0 (f64* (libm-log (f64/ f 1000.0)) (f64/ 27.0 (libm-log 6.4)))) (f64/ (f64* 3.0 f) 200.0)))
+(def- mel2hz ((m f64)) -> f64 !ffi
+  (if (le 15.0 m) (f64* 1000.0 (libm-exp (f64* (f64/ (libm-log 6.4) 27.0) (f64- m 15.0)))) (f64/ (f64* 200.0 m) 3.0)))
+
+;; 130 mel breakpoints in Hz: the Whisper form of the scale, then the Omni form.
+(def- wh-hz! ((hz int) (i i64)) -> bool !ffi
+  (if (fx= i 130) t
+    (let* ((f-sp (f64/ 200.0 3.0)) (min-log (f64/ 1000.0 f-sp)) (step (f64/ (libm-log 6.4) 27.0))
+           (m-max (f64+ min-log (f64/ (libm-log (f64/ 8000.0 1000.0)) step))) (m (f64/ (f64* m-max (f64 i)) 129.0)))
+      (ffi-write-f64 hz (fx* i 8) (if (f64< m min-log) (f64* f-sp m) (f64* 1000.0 (libm-exp (f64* step (f64- m min-log))))))
+      (wh-hz! hz (fx+ i 1)))))
+(def- om-hz! ((hz int) (i i64)) -> bool !ffi
+  (if (fx= i 130) t
+    (let ((m0 (hz2mel 0.0)) (m1 (hz2mel 8000.0)))
+      (ffi-write-f64 hz (fx* i 8) (mel2hz (f64+ m0 (f64/ (f64* (f64- m1 m0) (f64 i)) 129.0))))
+      (om-hz! hz (fx+ i 1)))))
+
+;; Position increment for widths d, 4d, ... up to 1280.
+(def- ninc-check! ((d i64)) -> bool !ffi
+  (if (fx> d 1280) t
+    (let ((nb (om-ninc d)) (want (f32r (f64- 0.0 (f64/ (libm-log 10000.0) (f64 (fx- (fx/ d 2) 1)))))))
+      (must! (cat "audio position increment " (str d))
+             (and (>= nb 0) (f32-near? (f32-bits->f64 (fxand nb 4294967295)) want (f32r 1.0e-7))))
+      (ninc-check! (fx* d 4)))))
+
+;; libm supplies independent DFT values, mel breakpoints and position increments for both layouts.
+(def- test-audio-libm! () -> bool !ffi
+  (let ((dft (alloc 643200)) (fb1 (alloc 102912)) (hz (alloc 1040)) (ob (alloc 102912)))
+    (must! "whisper mel tables" (= (wh-mel dft 643200 fb1 102912) 0))
+    (dft-check! dft 0 0 (f32r 2.0e-6))
+    (wh-hz! hz 0)
+    (must! "whisper mel filters vs libm" (= (ao-mel 0 fb1 25728 hz 130) 0))
+    (must! "omni mel filters" (= (om-mel 400 128 16000 8000 ob 102912) 0))
+    (om-hz! hz 0)
+    (must! "omni mel filters vs libm" (= (ao-mel 1 ob 25728 hz 130) 0))
+    (ninc-check! 64)
+    (release-all! (list dft fb1 hz ob))))
+
+;; Runs each ABI group before reporting success.
+(def main () -> i64 (!io !ffi)
+  (test-conv1d!)
+  (test-tts!)
+  (let ((r (zalloc (ao-rec)))) (ao-cases! 0 r) (release r))
+  (test-audio-libm!)
+  (print "C8B_DIFF_OK")
+  0)
