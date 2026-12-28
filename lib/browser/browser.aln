@@ -6,7 +6,7 @@
   (export RenderResult renderresult-doc renderresult-report renderresult-amlb renderresult-tile-hashes renderresult-png browser-load-aml browser-load-amlb browser-render-aml-to-png)
 
   (import result :as res)
-  (import ttf :as ttf)
+  (import ttf0 :as ttf)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.aml_ast :as ast)

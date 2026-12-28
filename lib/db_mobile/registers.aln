@@ -30,7 +30,6 @@
 
   (import result :as res)
   (import db_mobile.scalar :as sl)
-  (import db_mobile.codec :as cd)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
 
@@ -249,7 +248,7 @@
   (def- push-canon-val! ((sb !strbuf) (v dbt/DbVal)) -> !strbuf
     (match v
       ((dbt/DbNull) (strbuf-push-byte! sb 0))
-      ((dbt/DbInt n) (cd/push-i61! (strbuf-push-byte! sb 1) n))
+      ((dbt/DbInt n) (sl/dbm-push-i61! (strbuf-push-byte! sb 1) n))
       ((dbt/DbReal r) (strbuf-push-f64! (strbuf-push-byte! sb 2) (val/canonicalize-f64 r)))
       ((dbt/DbBool b) (strbuf-push-byte! (strbuf-push-byte! sb 3) (if b 1 0)))
       ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 4) (len s)) s))
@@ -674,7 +673,7 @@
     (let* ((lr (cellrow-live cr))
            (lv (livereg-ver lr))
            (cids (map-keys (cellrow-cols cr)))
-           ((s0 !strbuf) (cd/push-i61! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "RDGC") tid) (cellrow-pk cr)))
+           ((s0 !strbuf) (sl/dbm-push-i61! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "RDGC") tid) (cellrow-pk cr)))
            ((s1 !strbuf) (if (regver-bottom-p lv)
                            (strbuf-push-byte! s0 0)
                            (strbuf-push-byte! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! s0 1)
@@ -687,8 +686,8 @@
   ;; Canonical 120-bit row digest for a RowGranRow (trailing DbNulls dropped; explicit 0x00/0x01 presence tag).
   (def row-gran-digest ((tid i64) (rr RowGranRow)) -> RowDigest
     (let* ((rv (rowgranrow-ver rr))
-           ((s0 !strbuf) (cd/push-i61! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "RDGR") tid)
-                                    (rowgranrow-pk rr)))
+           ((s0 !strbuf) (sl/dbm-push-i61! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 64) "RDGR") tid)
+                                           (rowgranrow-pk rr)))
            ((s1 !strbuf) (if (regver-bottom-p rv)
                            (strbuf-push-byte! s0 0)
                            (let* (((sa !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-byte! s0 1)

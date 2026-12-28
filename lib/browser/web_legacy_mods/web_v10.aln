@@ -7,7 +7,7 @@
 
   (import result :as res)
   (import common_util :as _cu)
-  (import ttf :as ttf)
+  (import ttf0 :as ttf)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.media_strict :as ms)

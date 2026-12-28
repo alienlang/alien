@@ -205,7 +205,7 @@
                             (has fuz-cl "compress_xxh") (has fuz-cl "db_mobile.codec")
                             (has fuz-cl "png") (has sec-cl "internal_util")
                             (has sec-cl "archive_crc") (has sec-cl "compress_xxh")
-                            (has sec-cl "db_mobile.codec")))
+                            (has sec-cl "db_mobile.codec") (has reg-cl "db_mobile.codec")))
                    "modcap-excludes-single-helper-imports" p)))
     p))
 

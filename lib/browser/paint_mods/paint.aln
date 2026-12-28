@@ -9,7 +9,7 @@
   (import result :as res)
   (import raster :as r)
   (import png_enc :as penc)
-  (import ttf :as ttf)
+  (import ttf0 :as ttf)
   (import browser.verify_sec :as vs)
   (import browser.bitmap_types :as bt)
   (import browser.limits :as lim)

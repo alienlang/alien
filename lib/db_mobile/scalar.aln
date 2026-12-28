@@ -6,7 +6,7 @@
     DBM-U60-MAX DBM-I61-MIN
     dbm-add-u60 dbm-u60-valid-p dbm-i61-valid-p dbm-f64-finite-p dbm-neg-zero-p
     dbm-ascii-span-p dbm-utf8-range-p dbm-utf8-valid-p
-    dbm-err dbm-rev-append dbm-str-mem-p dbm-cat3 dbm-append-u32)
+    dbm-err dbm-rev-append dbm-str-mem-p dbm-cat3 dbm-append-u32 dbm-push-i61!)
 
   (import result :as res)
 
@@ -29,6 +29,11 @@
     (let* (((s0 !strbuf) (strbuf-new (fx+ (len s) 4)))
            ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-str! s0 s) u)))
       (strbuf-to-str s1)))
+
+  ;; Append a signed 61-bit integer as one canonical little-endian word. It lives here so that registers, sync_codec and
+  ;; the browser modules above them need not load the whole db_mobile.codec for it.
+  (def dbm-push-i61! ((sb !strbuf) (n i64)) -> !strbuf
+    (strbuf-push-u64! sb (fx+ n 0)))
 
   ;; True iff finite f64 r is IEEE-754 negative zero (-0.0), purely in f64 without pulling f64->bits or BigInt cmp.
   (def dbm-neg-zero-p ((r f64)) -> bool

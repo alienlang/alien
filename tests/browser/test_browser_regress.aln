@@ -33,7 +33,7 @@
 (import browser.legacy_html :as lh)
 (import browser.decode :as dec)
 (import browser.pdf_view :as pv)
-(import browser.web_v10 :as w10)
+(import browser.media_strict :as ms)
 (import browser.bipc :as bp)
 (import browser.net_cache :as nc)
 (import browser.sec_url :as u)
@@ -84,7 +84,7 @@
 (import browser.web_media_cold :as wmcold)
 (import html5 :as h5)
 (import html5_dom :as hd)
-(import ttf :as ttf)
+(import ttf0 :as ttf)
 (import browser.js_dom_v10 :as jd10)
 (import browser.a11y :as a11y)
 (import browser.aml_bin :as abin)
@@ -1285,20 +1285,20 @@
          (pdf-links-doc (when-ok (doc (pv/pdf-open-and-lower (make-shared-200-links-2p-pdf) (u/make-urlpolicy t nil nil 524288) lims))
                           (fx= (len (pv/pdfviewdoc-safe-links doc)) 256)))
          (p (check (and pdf-ok pdf-uri-cap pdf-arr-cap pdf-split-ok pdf-links-cap pdf-links-doc) "v10-pdf-view-annots-amplification-capped" p))
-         ;; 3. FLAC 32-bit wasted=31 61-bit shift-left wraparound rejected fail-closed by web_v10,
+         ;; 3. FLAC 32-bit wasted=31 61-bit shift-left wraparound rejected fail-closed by media_strict,
          ;;    and unfinalized piped RF64 silence returns ok=true with 0 frames.
          (flac-wrap (reg-unhex
                       (cat "664c614380000022001000100000000000000ac441f0000000103b5d3c7d207e37dceeedd301e35e2e58"
                            "fff8690e000f4d1100000002879fffffffe0000000400000008000000100000002000000040000000800"
                            "00001000000020000000400000008000000100000002000000040000000800000000c03c")
                       0 240 (strbuf-new 120)))
-         (fl-rej-pcm (when-err (e (w10/web-decode-audio-wav-pcm flac-wrap)) (fx>= (string-find e "ERR_AUDIO_FLAC" 0) 0)))
-         (fl-rej-json (fx>= (string-find (w10/web-decode-audio-wav-json flac-wrap) "\"ok\":false" 0) 0))
+         (fl-rej-pcm (when-err (e (ms/decode-audio-pcm-strict flac-wrap)) (fx>= (string-find e "ERR_AUDIO_FLAC" 0) 0)))
+         (fl-rej-json (fx>= (string-find (ms/decode-audio-json-strict flac-wrap) "\"ok\":false" 0) 0))
          (rf64-pipe (cat (reg-unhex "52463634ffffffff57415645647336341c000000" 0 40 (strbuf-new 20))
                          (rep-str (bytes-byte 0) 28 (strbuf-new 28))
                          (reg-unhex "666d7420100000000100020080bb000000ee02000400100064617461ffffffff" 0 64 (strbuf-new 32))
                          (rep-str (bytes-byte 0) 4096 (strbuf-new 4096))))
-         (rf64-pipe-json (w10/web-decode-audio-wav-json rf64-pipe))
+         (rf64-pipe-json (ms/decode-audio-json-strict rf64-pipe))
          (rf64-pipe-ok (and (fx>= (string-find rf64-pipe-json "\"ok\":true" 0) 0)
                             (fx>= (string-find rf64-pipe-json "\"frames\":0" 0) 0)))
          (p (check (and fl-rej-pcm fl-rej-json rf64-pipe-ok) "v10-flac-wasted-shift-wrap-rejected" p)))

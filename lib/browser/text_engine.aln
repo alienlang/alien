@@ -7,7 +7,7 @@
   (import result :as res)
   (import common_util :as _cu)
   (import unicode :as uc)
-  (import ttf :as ttf)
+  (import ttf0 :as ttf)
   (import browser.verify_sec :as vs)
   (import browser.layout :as lay)
   (import browser.paint :as pt)

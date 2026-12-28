@@ -62,7 +62,7 @@
 (import browser.legacy_html :as lh)
 (import browser.net_cache :as nc)
 (import browser.pdf_view :as pv)
-(import browser.web_v10 :as w10)
+(import browser.media_strict :as ms)
 (import browser.web_media :as wm)
 (import db_mobile.log :as adml)
 (import db_mobile.sync :as dbsync)
@@ -86,7 +86,7 @@
 (import browser.web_v15 :as w15)
 (import browser.js_regex :as rx)
 (import browser.js_dom_v15 :as jd15)
-(import browser.web_v16 :as w16)
+(import browser.web_v16_sel :as wsel)
 (import browser.web_v16_fx :as w16fx)
 (import browser.web_v17 :as w17)
 (import browser.js_dom_v16 :as jd16)
@@ -1155,11 +1155,11 @@
 
 ;; Validate a hostile WAV byte buffer through sec-audio-pcm-ok without crashing.
 (def- fuzz-wav-bytes-safe? ((raw str)) -> bool
-  (let ((j (w10/web-decode-audio-wav-json raw)))
+  (let ((j (ms/decode-audio-json-strict raw)))
     (and (fx> (len j) 2)
          (or (fx>= (string-find j "\"ok\":false" 0) 0)
              (and (fx>= (string-find j "\"ok\":true" 0) 0)
-                  (ok-or (pcm (w10/web-decode-audio-wav-pcm raw)) (fx>= (len pcm) 0) t))))))
+                  (ok-or (pcm (ms/decode-audio-pcm-strict raw)) (fx>= (len pcm) 0) t))))))
 
 ;; Arm 0 of Phase 15: Zstd bomb/window/seq ratio kernel differential + hostile Zstd byte fuzzing.
 (def- fuzz-v10-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
@@ -1338,8 +1338,8 @@
                                       (and (fx<= (pt/bitmapasset-w bm) 4096) (fx<= (pt/bitmapasset-h bm) 4096))
                                       t))
                             (flac-m (mutate-str seed-flac r2))
-                            (flac-ok (and (fx> (len (w10/web-decode-audio-wav-json flac-m)) 0)
-                                          (no-crash? (w10/web-decode-audio-wav-pcm flac-m)))))
+                            (flac-ok (and (fx> (len (ms/decode-audio-json-strict flac-m)) 0)
+                                          (no-crash? (ms/decode-audio-pcm-strict flac-m)))))
                        (and jpg-ok flac-ok))
                      t)))
     (and diff-ok edge-ok media-ok)))
@@ -1760,10 +1760,10 @@
       (and (or (fx= gok 0) (fx<= (fx* c r) 2048)) (or (fx= sok 0) (fx= sok 1))))
     (let* ((dx (fx- (fxand s1 131071) 65536)) (dy (fx- (fxand s2 131071) 65536))
            (rx (fx* dx 65536)) (ry (fx* dy 65536))
-           (sr (w16/v16-scroll-step-admit 50 50 100 100 65536 0 0 65536 (* 65536 65536) rx ry 0 0 rx ry)))
-      (and (w16/v16-norm2-128-le? rx ry rx ry)
-           (in-rng? (w16/scrollstepres-sx sr) 0 100)
-           (in-rng? (w16/scrollstepres-sy sr) 0 100)))
+           (sr (wsel/v16-scroll-step-admit 50 50 100 100 65536 0 0 65536 (* 65536 65536) rx ry 0 0 rx ry)))
+      (and (wsel/v16-norm2-128-le? rx ry rx ry)
+           (in-rng? (wsel/scrollstepres-sx sr) 0 100)
+           (in-rng? (wsel/scrollstepres-sy sr) 0 100)))
     (let* ((a (fx- (fxand s1 1048575) 524288)) (d (fx- (fxand s2 1048575) 524288))
            (tok (vs/sec-css-transform-ok (fxand s3 15) a 0 0 d (fx* (fx- (fxand s1 65535) 32768) 65536) 0))
            (q (w16fx/v16-div-floor (fx- (fxand s1 1023) 512) (fx+ 1 (fxand s2 63)))))
@@ -1782,8 +1782,8 @@
       (if (and (fx= is-rd 1) (fx= tnt 1)) (fx= cok 0) (or (fx= cok 0) (fx<= (fx* w0 h0) 262144))))
     (if (not (fx= (fxand i 4095) 7))
       t
-      (let* ((_ (w16/v16-media-query-matches? "(prefers-color-scheme: dark) and (min-width: 600px)" (fx+ 200 (fxand s1 2047)) (fxand s2 3)))
-             (_ (w16/v16-supports-matches? "(display: grid)"))
+      (let* ((_ (wsel/v16-media-query-matches? "(prefers-color-scheme: dark) and (min-width: 600px)" (fx+ 200 (fxand s1 2047)) (fxand s2 3)))
+             (_ (wsel/v16-supports-matches? "(display: grid)"))
              (sp (jd16/v16-sanitize-attr "a" "href" "javascript:alert(1)" "https://fuzz.example/"))
              (aw (jd16/v16-validate-async-await "if (x) { await y(); }")))
         (and (res/err-p sp) (res/err-p aw))))))
