@@ -1,0 +1,819 @@
+;;; Standalone vector segment lifecycle for the mobile database core: import by mapping or
+;;; by heap, rebuild, drop, and certified export.
+;;;
+;;; Staged Pure-Alien module exercised by the scripted native auxiliary suite.
+;;; adm_core.c owns production execution.
+;;;
+;;; This is the Pure Alien home of `adm_db_vec_reopen_file`, `adm_db_vec_rebuild`,
+;;; `adm_db_vec_drop`, `adm_db_vec_export_file`, `adm_host_vec_consume_pending_bind`,
+;;; `adm_hc_encode_vec_meta`, and `vec_heap_prepare`, together with their private
+;;; classification and commit helpers. The decision leaves were already Typed Alien-S, so
+;;; what moves here is the order around them: reserve a heap slot before mapping, clear the
+;;; one-use binding whatever the engine answers, fall back to the heap only for address
+;;; space trouble, and revoke a new token only when the engine explicitly aborted.
+;;;
+;;; That last rule is the module in miniature. A trap or an unreadable receipt may hide a
+;;; commit, so the mapping stays recorded and the handle poisons rather than letting
+;;; cleanup pull bytes out from under the engine. Platform work (staging, mapping,
+;;; registration, revocation, transport) arrives through one host record, and the state
+;;; value carries admission as well as the tables, because refunds are part of the answer.
+(module aux_vec
+  (export
+    VecMapped make-vecmapped vecmapped-kind vecmapped-name vecmapped-stage vecmapped-sid
+    vecmapped-byte-len vecmapped-tok
+    VecHeapEntry make-vecheapentry vecheapentry-sid vecheapentry-bytes
+    PendingBind make-pendingbind pendingbind-tok pendingbind-inc pendingbind-name pending-bind-new
+    VecState make-vecstate vecstate-direct-owner vecstate-profile-level vecstate-lifecycle
+    vecstate-thread-started vecstate-engine-handle vecstate-vec-api vecstate-sealed vecstate-writable
+    vecstate-open-deferred vecstate-ckpt-publish vecstate-use-r1 vecstate-mmap-override
+    vecstate-mmap-enabled vecstate-mmap-active vecstate-incarnation vecstate-import-seq
+    vecstate-reserved-bytes vecstate-shell-reserved vecstate-shell-budget vecstate-shell-slots
+    vecstate-shell-max-slots vecstate-mapped vecstate-mapped-cap vecstate-heap vecstate-heap-cap
+    vecstate-heap-retained vecstate-heap-extra vecstate-store-poisoned vecstate-pending-bind
+    vecstate-with-direct-owner vecstate-with-profile-level vecstate-with-lifecycle
+    vecstate-with-thread-started vecstate-with-engine-handle vecstate-with-vec-api vecstate-with-sealed
+    vecstate-with-writable vecstate-with-open-deferred vecstate-with-ckpt-publish vecstate-with-use-r1
+    vecstate-with-mmap-override vecstate-with-mmap-enabled vecstate-with-mmap-active
+    vecstate-with-incarnation vecstate-with-import-seq vecstate-with-reserved-bytes
+    vecstate-with-shell-reserved vecstate-with-shell-budget vecstate-with-shell-slots
+    vecstate-with-shell-max-slots vecstate-with-mapped vecstate-with-mapped-cap vecstate-with-heap
+    vecstate-with-heap-cap vecstate-with-heap-retained vecstate-with-heap-extra
+    vecstate-with-store-poisoned vecstate-with-pending-bind vec-state-new
+    VecStage make-vecstage vecstage-status vecstage-fd vecstage-file-size vecstage-stage-name
+    VecEngineReply make-vecenginereply vecenginereply-rpc vecenginereply-supported
+    vecenginereply-rc vecenginereply-last-error vecenginereply-bytes
+    VecHost make-vechost vechost-materialize vechost-jetsam-available vechost-open-and-stage
+    vechost-close-fd vechost-unlink-staged vechost-alloc-ok vechost-read-heap vechost-va-reserve
+    vechost-va-release vechost-mmap-file vechost-register-ext vechost-munmap vechost-va-quarantine
+    vechost-mark-unmap-quar vechost-page-size vechost-revoke vechost-vec-ext-supported
+    vechost-vec-reopen-ext vechost-vec-op vechost-serve-vec vechost-read-engine
+    vechost-export-preflight vechost-export-engine vechost-export-commit
+    vechost-with-materialize vechost-with-jetsam-available vechost-with-open-and-stage
+    vechost-with-close-fd vechost-with-unlink-staged vechost-with-alloc-ok vechost-with-read-heap
+    vechost-with-va-reserve vechost-with-va-release vechost-with-mmap-file vechost-with-register-ext
+    vechost-with-munmap vechost-with-va-quarantine vechost-with-mark-unmap-quar vechost-with-page-size
+    vechost-with-revoke vechost-with-vec-ext-supported vechost-with-vec-reopen-ext vechost-with-vec-op
+    vechost-with-serve-vec vechost-with-read-engine vechost-with-export-preflight
+    vechost-with-export-engine vechost-with-export-commit
+    VecResult make-vecresult vecresult-state vecresult-status vecresult-live vecresult-shards
+    vec-encode-meta vec-consume-pending-bind vec-bind-incarnation-reply vec-heap-prepare
+    db-vec-reopen-file db-vec-rebuild db-vec-drop db-vec-export-file)
+
+  (import aux_obs :as aux)
+
+  ;; One recorded mapping. Kind 1 is an engine-owned staging copy, kind 2 the caller's own
+  ;; immutable file, and only kind 1 may ever be unlinked by the engine.
+  (struct VecMapped (kind i64) (name str) (stage str) (sid i64) (byte-len i64) (tok i64))
+
+  ;; Bytes retained for one heap-backed shard, including its 64 KiB working allowance.
+  (struct VecHeapEntry (sid i64) (bytes i64))
+
+  ;; The one-use owner binding a mapping hands to the engine. Consuming it clears the name
+  ;; and leaves the ids, exactly as the thread-local C record does.
+  (struct PendingBind (tok i64) (inc i64) (name (? str)))
+
+  ;; No binding is waiting.
+  (def pending-bind-new () -> PendingBind (make-pendingbind 0 0 nil))
+
+  ;; The handle, shell admission, and vector tables one operation moves. Lifecycle uses the
+  ;; C numbers, mapped and heap rows keep C order (a replacement swaps the last row into
+  ;; the hole, then appends), and capacities show the allocations already made.
+  (struct VecState
+    (direct-owner bool) (profile-level i64) (lifecycle i64) (thread-started bool)
+    (engine-handle i64) (vec-api bool) (sealed bool) (writable bool) (open-deferred bool)
+    (ckpt-publish bool) (use-r1 bool) (mmap-override i64) (mmap-enabled bool) (mmap-active bool)
+    (incarnation i64) (import-seq i64) (reserved-bytes i64) (shell-reserved i64) (shell-budget i64)
+    (shell-slots i64) (shell-max-slots i64) (mapped (list VecMapped)) (mapped-cap i64)
+    (heap (list VecHeapEntry)) (heap-cap i64) (heap-retained i64) (heap-extra i64)
+    (store-poisoned bool) (pending-bind PendingBind))
+
+  ;; A live full-profile handle with direct transport and mapping available. The database
+  ;; reservation is generous by default so a heap import is not refused for unrelated
+  ;; reasons, and adapters set the real numbers.
+  (def vec-state-new () -> VecState
+    (make-vecstate t 3 0 t 1 t nil t nil nil t 0 t t 7 0 67108864 0 268435456 1 8 nil 0 nil 0 0 0 nil
+                   (pending-bind-new)))
+
+  ;; A staged import or an export destination: a status, an opaque descriptor, a size, and
+  ;; the staging name or destination leaf.
+  (struct VecStage (status i64) (fd i64) (file-size i64) (stage-name str))
+
+  ;; One engine or transport answer. Rpc is the transport status, supported says whether the
+  ;; entry point exists at all, rc is the ABI result or byte count, and last-error is the
+  ;; runtime trap flag the C code reads after every call.
+  (struct VecEngineReply (rpc i64) (supported bool) (rc i64) (last-error bool) (bytes str))
+
+  ;; Platform and engine effects, kept at the smallest useful grain so this module owns the
+  ;; decisions between them. Read-heap answers the exact bytes only when the file also ends
+  ;; there, serve-vec returns a status with its hint, and the engine calls receive the
+  ;; newest state, which is how a mapping's pending binding reaches the engine.
+  (struct (VecHost !e)
+    (materialize (fn (VecState) (pair VecState i64) !e))
+    (jetsam-available (fn () i64 !e))
+    (open-and-stage (fn (VecState str bool i64 i64) VecStage !e))
+    (close-fd (fn (i64) i64 !e))
+    (unlink-staged (fn (str) i64 !e))
+    (alloc-ok (fn (i64) bool !e))
+    (read-heap (fn (i64 i64) (? str) !e))
+    (va-reserve (fn (i64) (pair i64 i64) !e))
+    (va-release (fn (i64) i64 !e))
+    (mmap-file (fn (i64 i64) (pair i64 i64) !e))
+    (register-ext (fn (i64 i64 i64 i64) i64 !e))
+    (munmap (fn (i64 i64) bool !e))
+    (va-quarantine (fn (i64 i64 i64) i64 !e))
+    (mark-unmap-quar (fn () i64 !e))
+    (page-size (fn () i64 !e))
+    (revoke (fn (i64 bool) (pair i64 i64) !e))
+    (vec-ext-supported (fn () bool !e))
+    (vec-reopen-ext (fn (VecState str i64) VecEngineReply !e))
+    (vec-op (fn (VecState i64 i64 str str) VecEngineReply !e))
+    (serve-vec (fn (VecState i64 str i64 str i64) (pair i64 i64) !e))
+    (read-engine (fn (VecState i64) VecEngineReply !e))
+    (export-preflight (fn (VecState str) VecStage !e))
+    (export-engine (fn (VecState i64 i64) VecEngineReply !e))
+    (export-commit (fn (i64 str str) i64 !e)))
+
+  ;; What a public vector call leaves behind, counters included even when revocation fails.
+  (struct VecResult (state VecState) (status i64) (live i64) (shards i64))
+
+  ;; One operation's working record, the value form of the C argument block.
+  (struct VecArg
+    (mode i64) (sid i64) (fd i64) (file-size i64) (meta str) (imp str) (stage str) (kind i64)
+    (copy bool) (tok i64) (held i64) (rpc i64) (fallback bool) (poison bool) (abort bool)
+    (revoked-clean bool) (status i64) (body str))
+
+  ;; The 36-byte vector metadata header plus the import id, or nil when the capacity cannot
+  ;; hold them. Capacity itself stays bounded at 64 KiB, flags lose everything above 32
+  ;; bits, and the id reads as a C string.
+  (def vec-encode-meta ((cap i64) (inc i64) (sid i64) (tid i64) (max-bytes i64) (flags i64)
+                        (imp (? str))) -> (? str)
+    (if (or (null imp) (fx< cap 36) (fx> cap 65536))
+      nil
+      (let ((name (aux/aux-cstr imp)))
+        (if (fx> (len name) (fx- cap 36))
+          nil
+          (let* (((a !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-new cap) inc) sid))
+                 ((b !strbuf) (strbuf-push-u64! (strbuf-push-u64! a tid) max-bytes)))
+            (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! b (fxand flags 4294967295)) name)))))))
+
+  ;; Spend the pending binding on one engine check. The name clears whatever happens, and
+  ;; the answer is 1 only for the exact token, incarnation, and import id the mapping
+  ;; registered, with the id under 96 bytes after the fixed metadata header.
+  (def vec-consume-pending-bind ((pending PendingBind) (tok i64) (inc i64) (meta (? str)))
+      -> (pair PendingBind i64)
+    (let* ((name (pendingbind-name pending))
+           (cleared (make-pendingbind (pendingbind-tok pending) (pendingbind-inc pending) nil))
+           (ok (and (not (null name)) (not (null meta)) (fx> tok 0) (fx> inc 0)
+                    (fx> (len meta) 36) (fx= tok (pendingbind-tok pending))
+                    (fx= inc (pendingbind-inc pending))
+                    (let ((n (fx- (len meta) 36)))
+                      (and (fx> n 0) (fx< n 96) (equal (aux/aux-cstr name) (sub meta 36 (len meta))))))))
+      (cons cleared (if ok 1 0))))
+
+  ;; Classify the incarnation binding an open performs: a transport failure, 1 when the
+  ;; vector API answered, 0 only for the transport's explicit unsupported reply, and a
+  ;; mapped ABI error for anything else.
+  (def vec-bind-incarnation-reply ((direct bool) (st i64) (rc i64)) -> i64
+    (cond ((not (fx= st 0)) st)
+          ((fx= rc 0) 1)
+          ((fx= rc (if direct -15 -4)) 0)
+          (t (aux/aux-map-abi-err rc))))
+
+  ;; True iff sid already has a heap row.
+  (def- heap-has-p ((xs (list VecHeapEntry)) (sid i64)) -> bool
+    (and (not (null xs)) (or (fx= (vecheapentry-sid (car xs)) sid) (heap-has-p (cdr xs) sid))))
+
+  ;; Make room for a heap row before an import, and say whether the import may proceed. A
+  ;; mapping reserves a fallback slot until the table fills; at 448 rows a mapping still
+  ;; proceeds, while a heap import proceeds only as a replacement.
+  (def vec-heap-prepare ((s VecState) (sid i64) (mapped bool)) -> (pair VecState bool)
+    (let ((cnt (len (vecstate-heap s))) (cap (vecstate-heap-cap s)))
+      (cond ((or (fx> cnt cap) (fx> cap 448)) (cons s nil))
+            ((fx< cnt cap) (cons s t))
+            ((fx< cnt 448)
+             (let ((ncap (aux/aux-next-pow2-cap cap (fx+ cnt 1) 8 448)))
+               (if (fx<= ncap 0) (cons s nil) (cons (vecstate-with-heap-cap s ncap) t))))
+            (t (cons s (or mapped (heap-has-p (vecstate-heap s) sid)))))))
+
+  ;; Grow the mapped table to hold need rows, under the same 448-row ceiling.
+  (def- vec-ensure-mapped ((s VecState) (need i64)) -> (pair VecState bool)
+    (if (fx<= need (vecstate-mapped-cap s))
+      (cons s t)
+      (let ((ncap (aux/aux-next-pow2-cap (vecstate-mapped-cap s) need 8 448)))
+        (if (fx<= ncap 0) (cons s nil) (cons (vecstate-with-mapped-cap s ncap) t)))))
+
+  ;; Reserve bytes against the shell budget and the jetsam headroom, all or nothing.
+  (def- (vec-admit !e) ((host (VecHost !e)) (s VecState) (bytes i64)) -> (pair VecState bool) !e
+    (if (and (fx<= (vecstate-shell-slots s) (vecstate-shell-max-slots s)) (fx>= bytes 0)
+             (fx<= (vecstate-shell-reserved s) (fx- (vecstate-shell-budget s) bytes))
+             (fx<= bytes (funcall (vechost-jetsam-available host))))
+      (cons (vecstate-with-shell-reserved s (fx+ (vecstate-shell-reserved s) bytes)) t)
+      (cons s nil)))
+
+  ;; Refund bytes, never below zero.
+  (def- vec-release ((s VecState) (bytes i64)) -> VecState
+    (vecstate-with-shell-reserved
+      s (if (fx>= (vecstate-shell-reserved s) bytes) (fx- (vecstate-shell-reserved s) bytes) 0)))
+
+  ;; Poison the store and the lifecycle together, which is what stops later cleanup from
+  ;; revoking a backing the engine may still reference.
+  (def- vec-poison ((s VecState)) -> VecState
+    (vecstate-with-lifecycle (vecstate-with-store-poisoned s t) 5))
+
+  ;; The first 95 bytes of a name, as the mapped rows store it.
+  (def- vec-trunc95 ((s str)) -> str
+    (let ((name (aux/aux-cstr s)))
+      (if (fx> (len name) 95) (sub name 0 95) name)))
+
+  ;; Rows with one more at the end.
+  (def- mapped-append ((xs (list VecMapped)) (x VecMapped)) -> (list VecMapped)
+    (reverse (cons x (reverse xs))))
+
+  ;; Record a mapping, failing closed at 448 rows or for a token that is not real.
+  (def- vec-record-mapped ((s VecState) (kind i64) (name str) (stage str) (sid i64)
+                           (byte-len i64) (tok i64)) -> (pair VecState bool)
+    (let ((cnt (len (vecstate-mapped s))))
+      (if (or (fx<= tok 0) (fx>= cnt 448))
+        (cons s nil)
+        (let ((grown (vec-ensure-mapped s (fx+ cnt 1))))
+          (if (not (cdr grown))
+            (cons s nil)
+            (cons (vecstate-with-mapped
+                    (car grown)
+                    (mapped-append (vecstate-mapped s)
+                                   (make-vecmapped kind (vec-trunc95 name) (vec-trunc95 stage)
+                                                   sid byte-len tok)))
+                  t))))))
+
+  ;; Record the operation's own mapping.
+  (def- vec-record-arg ((s VecState) (a VecArg)) -> (pair VecState bool)
+    (vec-record-mapped s (vecarg-kind a) (vecarg-imp a) (if (vecarg-copy a) (vecarg-stage a) "")
+                       (vecarg-sid a) (vecarg-file-size a) (vecarg-tok a)))
+
+  ;; Revoke one token. Only a clean revoke lets a staging copy be unlinked, an unmap failure
+  ;; or transport failure quarantines the edition, and every failure reports UNMAP_FAILED.
+  (def- (vec-revoke !e) ((host (VecHost !e)) (tok i64) (on-worker bool) (stage (? str))) -> i64 !e
+    (if (fx<= tok 0)
+      0
+      (let* ((r (funcall (vechost-revoke host) tok on-worker))
+             (rpc (car r)) (rc (cdr r))
+             (plan (cond ((not (fx= rpc 0)) -21) ((fx= rc 0) 0) ((fx= rc -13) -21) (t -1))))
+        (cond ((fx= plan -21) (let ((_ (funcall (vechost-mark-unmap-quar host)))) -21))
+              ((not (fx= plan 0)) -21)
+              (t (let ((_ (if (and (not (null stage)) (fx> (len stage) 0))
+                            (funcall (vechost-unlink-staged host) stage)
+                            0)))
+                   0))))))
+
+  ;; The row named by name, with its position.
+  (def- mapped-find ((xs (list VecMapped)) (name str) (i i64)) -> (? (pair VecMapped i64))
+    (if (null xs) nil
+      (let ((row (car xs)))
+        (match row
+          ((VecMapped _ row-name _ _ _ _)
+           (if (equal row-name name) (cons row i) (mapped-find (cdr xs) name (fx+ i 1))))))))
+
+  ;; Rows without position i, the last row swapped into the hole.
+  (def- mapped-swap-drop ((xs (list VecMapped)) (i i64)) -> (list VecMapped)
+    (let ((last (car (reverse xs))))
+      (mapped-drop-at xs i 0 last (fx- (len xs) 1))))
+
+  ;; The swap-drop walk itself.
+  (def- mapped-drop-at ((xs (list VecMapped)) (i i64) (j i64) (last VecMapped) (end i64))
+      -> (list VecMapped)
+    (cond ((or (null xs) (fx>= j end)) nil)
+          ((fx= j i) (cons last (mapped-drop-at (cdr xs) i (fx+ j 1) last end)))
+          (t (cons (car xs) (mapped-drop-at (cdr xs) i (fx+ j 1) last end)))))
+
+  ;; Revoke and forget one mapping by name, before anything unlinks it. A name the table
+  ;; does not hold is already done, and a failed revoke keeps the row.
+  (def- (vec-revoke-named !e) ((host (VecHost !e)) (s VecState) (name str)) -> (pair VecState i64) !e
+    (let ((found (mapped-find (vecstate-mapped s) name 0)))
+      (if (null found)
+        (cons s 0)
+        (let* ((row (car found))
+               (st (vec-revoke host (vecmapped-tok row) nil
+                               (if (fx= (vecmapped-kind row) 1) (vecmapped-stage row) nil))))
+          (if (not (fx= st 0))
+            (cons s st)
+            (cons (vecstate-with-mapped s (mapped-swap-drop (vecstate-mapped s) (cdr found))) 0))))))
+
+  ;; Shared preflight: owner thread, full profile, liveness, vector API, optional sealed
+  ;; refusal, and deferred materialization when the operation asks for it.
+  (def- (vec-preflight !e) ((host (VecHost !e)) (s VecState) (materialize bool) (reject-sealed bool))
+      -> (pair VecState i64) !e
+    (cond ((not (vecstate-direct-owner s)) (cons s -5))
+          ((fx< (vecstate-profile-level s) 3) (cons s -17))
+          ((not (fx= (vecstate-lifecycle s) 0)) (cons s -13))
+          ((or (not (vecstate-thread-started s)) (fx< (vecstate-engine-handle s) 1)
+               (not (vecstate-vec-api s)))
+           (cons s -12))
+          ((and reject-sealed (vecstate-sealed s)) (cons s -1))
+          ((and materialize (vecstate-open-deferred s)) (funcall (vechost-materialize host) s))
+          (t (cons s 0))))
+
+  ;; Classify an engine reply in the 512-byte receipt buffer. A trap is not an abort, an ABI
+  ;; error or a nonzero receipt status is, and an unreadable receipt asks for poison.
+  (def- vec-classify ((a VecArg) (reply VecEngineReply)) -> (pair VecArg i64)
+    (let* ((arc (vecenginereply-rc reply))
+           (raw (if (and (fx>= arc 0) (fx<= arc 512) (fx<= arc (len (vecenginereply-bytes reply))))
+                  (sub (vecenginereply-bytes reply) 0 arc)
+                  ""))
+           (parsed (if (vecenginereply-last-error reply) nil (aux/aux-parse-admr-header raw)))
+           (base (vecarg-with-poison (vecarg-with-abort a nil) nil)))
+      (cond ((vecenginereply-last-error reply) (cons (vecarg-with-status base -14) 1))
+            ((fx< arc 0)
+             (cons (vecarg-with-abort
+                     (vecarg-with-status base (if (fx= arc -15) -12 (aux/aux-map-abi-err arc))) t)
+                   -1))
+            ((or (fx> arc 512) (null parsed))
+             (cons (vecarg-with-poison (vecarg-with-status base -14) t) -1))
+            ((not (fx= (aux/admrreply-status parsed) 0))
+             (cons (vecarg-with-abort
+                     (vecarg-with-status (vecarg-with-body base (aux/admrreply-body parsed))
+                                         (aux/aux-map-vec-status (aux/admrreply-status parsed)))
+                     t)
+                   -1))
+            (t (cons (vecarg-with-status (vecarg-with-body base (aux/admrreply-body parsed)) 0) 0)))))
+
+  ;; Run heap reopen, rebuild, or drop on whichever transport the shell uses. The serve
+  ;; loop hints first and the reply is then read, and any mismatch there poisons the handle.
+  (def- (vec-exec !e) ((host (VecHost !e)) (s VecState) (a VecArg) (heap str))
+      -> (pair VecState (pair VecArg i64)) !e
+    (if (vecstate-use-r1 s)
+      (let ((reply (funcall (vechost-vec-op host) s (vecarg-mode a) (vecarg-sid a) (vecarg-meta a) heap)))
+        (cond ((not (fx= (vecenginereply-rpc reply) 0))
+               (cons s (cons a (vecenginereply-rpc reply))))
+              ((not (vecenginereply-supported reply)) (cons s (cons a -17)))
+              (t (let ((classified (vec-classify a reply)))
+                   (if (vecarg-poison (car classified))
+                     (cons (vec-poison s) (cons (car classified) -14))
+                     (cons s (cons (car classified) (vecarg-status (car classified)))))))))
+      (let* ((op (cond ((fx= (vecarg-mode a) 0) 23) ((fx= (vecarg-mode a) 1) 24) (t 25)))
+             (served (funcall (vechost-serve-vec host) s op heap
+                      (if (fx= (vecarg-mode a) 0) (vecarg-file-size a) (vecarg-sid a))
+                      (if (fx= (vecarg-mode a) 0) (vecarg-meta a) "") 0))
+             (st (car served)) (hint (cdr served)))
+        (cond ((not (fx= st 0)) (cons s (cons a st)))
+              ((fx< hint 0) (cons s (cons a (aux/aux-map-abi-err hint))))
+              ((or (fx< hint 21) (fx> hint 512)) (cons (vec-poison s) (cons a -14)))
+              (t (let* ((read (funcall (vechost-read-engine host) s 512))
+                        (rst (vecenginereply-rpc read))
+                        (raw (if (and (fx>= (vecenginereply-rc read) 0)
+                                      (fx<= (vecenginereply-rc read) (len (vecenginereply-bytes read))))
+                               (sub (vecenginereply-bytes read) 0 (vecenginereply-rc read))
+                               ""))
+                        (parsed (aux/aux-parse-admr-header raw)))
+                   (if (or (not (fx= rst 0)) (not (fx= (vecenginereply-rc read) hint)) (null parsed))
+                     (cons (vec-poison s) (cons a (if (fx= rst 0) -14 rst)))
+                     (cons s (cons (vecarg-with-body a (aux/admrreply-body parsed))
+                                   (aux/aux-map-vec-status (aux/admrreply-status parsed)))))))))))
+
+  ;; Unmap a live mapping the registry refused, or quarantine its address space and the
+  ;; edition when even that fails.
+  (def- (vec-unmap-raw !e) ((host (VecHost !e)) (base i64) (size i64) (res i64)) -> i64 !e
+    (if (funcall (vechost-munmap host) base size)
+      (let ((_ (funcall (vechost-va-release host) res))) -11)
+      (let* ((page (let ((p (funcall (vechost-page-size host)))) (if (fx>= p 4096) p 4096)))
+             (rounded (fxand (fx+ size (fx- page 1)) (fx- 0 page)))
+             (_q (funcall (vechost-va-quarantine host) res base (fx+ base rounded)))
+             (_m (funcall (vechost-mark-unmap-quar host))))
+        -21)))
+
+  ;; The mapping callback itself: reserve address space, map, register, bind, call, and
+  ;; revoke only on an explicit abort. Every early failure records whether the heap may
+  ;; still try, which is true for address-space trouble and nothing else.
+  (def- (vec-mmap-call !e) ((host (VecHost !e)) (s VecState) (a VecArg)) -> (pair VecState VecArg) !e
+    (if (not (funcall (vechost-vec-ext-supported host)))
+      (cons s (vecarg-with-status a -17))
+      (let ((reserved (funcall (vechost-va-reserve host) (vecarg-file-size a))))
+        (if (not (fx= (car reserved) 0))
+          (cons s (vecarg-with-status (vecarg-with-fallback a t) -11))
+          (let* ((res (cdr reserved))
+                 (mapped (funcall (vechost-mmap-file host) (vecarg-fd a) (vecarg-file-size a)))
+                 (base (car mapped)))
+            (if (fx= base 0)
+              (let ((_ (funcall (vechost-va-release host) res)))
+                (cons s (vecarg-with-status (vecarg-with-fallback a (fx= (cdr mapped) 12))
+                                            (if (fx= (cdr mapped) 12) -11 -16))))
+              (let ((tok (funcall (vechost-register-ext host) base (vecarg-file-size a)
+                          (vecstate-incarnation s) res)))
+                (if (fx<= tok 0)
+                  (let ((st (vec-unmap-raw host base (vecarg-file-size a) res)))
+                    (cons s (vecarg-with-status (vecarg-with-fallback a (fx= st -11)) st)))
+                  (let* ((bound (vecstate-with-pending-bind
+                                  s (make-pendingbind tok (vecstate-incarnation s) (vecarg-imp a))))
+                         (reply (funcall (vechost-vec-reopen-ext host) bound (vecarg-meta a) tok))
+                         (s1 (vecstate-with-pending-bind
+                               s (make-pendingbind tok (vecstate-incarnation s) nil)))
+                         (rpc (vecenginereply-rpc reply)))
+                    (if (not (fx= rpc 0))
+                      (cons s1 (vecarg-with-tok (vecarg-with-rpc a rpc) tok))
+                      (let ((a1 (car (vec-classify a reply))))
+                        (if (not (vecarg-abort a1))
+                          (cons s1 (vecarg-with-tok a1 tok))
+                          (let ((st (vec-revoke host tok t (if (vecarg-copy a1) (vecarg-stage a1) nil))))
+                            (if (fx= st 0)
+                              (cons s1 (vecarg-with-revoked-clean a1 t))
+                              (cons s1 (vecarg-with-status (vecarg-with-tok a1 tok) -21))))))))))))))))
+
+  ;; Apply the mapping verdict. A fallback keeps the descriptor open for the heap, a token
+  ;; that may be committed gets recorded even on failure, and an unrevoked staging copy is
+  ;; unlinked unless unmapping itself failed.
+  (def- (vec-try-mmap !e) ((host (VecHost !e)) (s VecState) (a VecArg))
+      -> (pair VecState (pair VecArg i64)) !e
+    (let* ((called (vec-mmap-call host s a)) (s1 (car called)) (a1 (cdr called)))
+      (if (and (fx= (vecarg-rpc a1) 0) (vecarg-fallback a1))
+        (cons s1 (cons a1 0))
+        (let* ((_c (funcall (vechost-close-fd host) (vecarg-fd a1)))
+               (plan (cond ((not (fx= (vecarg-rpc a1) 0))
+                            (cons (vecarg-rpc a1) (if (fx> (vecarg-tok a1) 0) 3 1)))
+                           ((vecarg-poison a1) (cons -14 (if (fx> (vecarg-tok a1) 0) 7 5)))
+                           ((not (fx= (vecarg-status a1) 0))
+                            (cons (vecarg-status a1)
+                                  (cond ((and (not (vecarg-revoked-clean a1)) (fx> (vecarg-tok a1) 0)) 3)
+                                        ((and (fx= (vecarg-tok a1) 0) (not (vecarg-revoked-clean a1))
+                                              (not (fx= (vecarg-status a1) -21))
+                                              (vecarg-copy a1)
+                                              (fx> (len (vecarg-stage a1)) 0))
+                                         9)
+                                        (t 1))))
+                           (t (cons 0 1))))
+               (recorded (if (fx> (fxand (cdr plan) 2) 0) (car (vec-record-arg s1 a1)) s1))
+               (s2 (if (fx> (fxand (cdr plan) 4) 0) (vec-poison recorded) recorded))
+               (_u (if (fx> (fxand (cdr plan) 8) 0) (funcall (vechost-unlink-staged host) (vecarg-stage a1)) 0)))
+          (cons s2 (cons (vecarg-with-fd a1 -1) (car plan)))))))
+
+  ;; Peak and retained bytes for a heap import, or nil when the file or reservation cannot
+  ;; fit. The peak counts the file beside its retained allowance, because both exist while
+  ;; the engine reads.
+  (def- vec-heap-budget ((s VecState) (size i64) (max-bytes i64)) -> (? (pair i64 i64))
+    (if (or (fx< size 0) (fx> size max-bytes)
+            (fx> size (fxshr (fx- (aux/AUX-U60-MAX) 65536) 1)))
+      nil
+      (let* ((retain (fx+ size 65536))
+             (peak (fx+ size retain))
+             (rem (if (fx> (vecstate-reserved-bytes s) (vecstate-heap-retained s))
+                    (fx- (vecstate-reserved-bytes s) (vecstate-heap-retained s))
+                    0)))
+        (if (and (not (fx= (vecstate-reserved-bytes s) 0)) (fx> peak rem))
+          nil
+          (cons retain peak)))))
+
+  ;; The heap path: prepare, admit the peak, read exactly the file and no more, then refund
+  ;; the file bytes on success or the whole peak on failure. The descriptor closes and the
+  ;; staging copy goes away before the engine is called, as in C.
+  (def- (vec-try-heap !e) ((host (VecHost !e)) (s VecState) (a VecArg) (max-bytes i64))
+      -> (pair VecState (pair VecArg i64)) !e
+    (let* ((prepared (vec-heap-prepare s (vecarg-sid a) nil))
+           (budget (if (cdr prepared) (vec-heap-budget (car prepared) (vecarg-file-size a) max-bytes) nil))
+           (amounts (if (null budget) (cons 0 0) budget))
+           (admitted (if (null budget) (cons (car prepared) nil) (vec-admit host (car prepared) (cdr amounts))))
+           (s1 (car admitted))
+           (allocated (and (cdr admitted) (funcall (vechost-alloc-ok host) (vecarg-file-size a))))
+           (s2 (if (and (cdr admitted) (not allocated) (not (null budget)))
+                 (vec-release s1 (cdr amounts))
+                 s1))
+           (bytes (if allocated (funcall (vechost-read-heap host) (vecarg-fd a) (vecarg-file-size a)) nil))
+           (_c (if (fx>= (vecarg-fd a) 0) (funcall (vechost-close-fd host) (vecarg-fd a)) 0))
+           (_u (if (and (vecarg-copy a) (fx> (len (vecarg-stage a)) 0)) (funcall (vechost-unlink-staged host) (vecarg-stage a)) 0))
+           (a1 (vecarg-with-stage (vecarg-with-fd a -1) "")))
+      (cond ((not allocated) (cons s2 (cons a1 -11)))
+            ((null bytes)
+             (cons (vec-release s2 (cdr amounts)) (cons a1 -16)))
+            (t (let* ((ran (vec-exec host s2 a1 bytes))
+                      (s3 (car ran)) (a2 (car (cdr ran))) (st (cdr (cdr ran))))
+                 (cons (vec-release s3 (if (fx= st 0) (vecarg-file-size a) (cdr amounts)))
+                       (cons (if (fx= st 0) (vecarg-with-held a2 (car amounts)) a2) st)))))))
+
+  ;; The heap row for sid, with its position.
+  (def- heap-find ((xs (list VecHeapEntry)) (sid i64) (i i64)) -> (? (pair VecHeapEntry i64))
+    (if (null xs) nil
+      (let ((row (car xs)))
+        (match row
+          ((VecHeapEntry row-sid _) (if (fx= row-sid sid) (cons row i) (heap-find (cdr xs) sid (fx+ i 1))))))))
+
+  ;; Heap rows without position i, the last row swapped into the hole.
+  (def- heap-swap-drop ((xs (list VecHeapEntry)) (i i64)) -> (list VecHeapEntry)
+    (heap-drop-at xs i 0 (car (reverse xs)) (fx- (len xs) 1)))
+
+  ;; The heap swap-drop walk.
+  (def- heap-drop-at ((xs (list VecHeapEntry)) (i i64) (j i64) (last VecHeapEntry) (end i64))
+      -> (list VecHeapEntry)
+    (cond ((or (null xs) (fx>= j end)) nil)
+          ((fx= j i) (cons last (heap-drop-at (cdr xs) i (fx+ j 1) last end)))
+          (t (cons (car xs) (heap-drop-at (cdr xs) i (fx+ j 1) last end)))))
+
+  ;; Record a preflighted heap replacement, or drop the shard when bytes is negative. The
+  ;; previous reservation refunds once, retained and extra bytes saturate on the way down,
+  ;; and a table that cannot take the new row changes nothing at all.
+  (def- vec-heap-record ((s VecState) (sid i64) (bytes i64)) -> (pair VecState bool)
+    (let* ((cnt (len (vecstate-heap s)))
+           (found (heap-find (vecstate-heap s) sid 0))
+           (old (if (null found) 0 (vecheapentry-bytes (car found))))
+           (retained (if (fx>= (vecstate-heap-retained s) old) (fx- (vecstate-heap-retained s) old) 0))
+           (refund (if (fx>= (vecstate-heap-extra s) old) old (vecstate-heap-extra s)))
+           (extra (fx- (vecstate-heap-extra s) refund))
+           (ncnt (if (null found) cnt (fx- cnt 1))))
+      (cond ((or (fx> cnt (vecstate-heap-cap s)) (fx> (vecstate-heap-cap s) 448)) (cons s nil))
+            ((and (fx>= bytes 0) (or (fx>= ncnt (vecstate-heap-cap s)) (fx>= ncnt 448))) (cons s nil))
+            ((or (fx> bytes (fx- (aux/AUX-U60-MAX) retained))
+                 (fx> bytes (fx- (aux/AUX-U60-MAX) extra))) (cons s nil))
+            (t (let* ((rows (if (null found) (vecstate-heap s) (heap-swap-drop (vecstate-heap s) (cdr found))))
+                      (s1 (vec-release
+                            (vecstate-with-heap-extra
+                              (vecstate-with-heap-retained (vecstate-with-heap s rows) retained) extra)
+                            refund)))
+                 (if (fx< bytes 0)
+                   (cons s1 t)
+                   (cons (vecstate-with-heap-extra
+                           (vecstate-with-heap-retained
+                             (vecstate-with-heap
+                               s1 (reverse (cons (make-vecheapentry sid bytes) (reverse rows))))
+                             (fx+ retained bytes))
+                           (fx+ extra bytes))
+                         t)))))))
+
+  ;; A decoded receipt: two counters in wire order and the retired import id.
+  (struct VecReceipt (a i64) (b i64) (retired str))
+
+  ;; Decode a receipt with exact end of body. Reopen and rebuild carry two counters, drop
+  ;; carries one true boolean, and no retired id reaches 96 bytes.
+  (def- vec-parse-receipt ((body str) (mode i64)) -> (? VecReceipt)
+    (cond
+      ((or (fx= mode 0) (fx= mode 1))
+       (if (not (fx= (aux/aux-mv-list-count body 0) 3))
+         nil
+         (let ((a (aux/aux-mv-int body 5)))
+           (if (null a)
+             nil
+             (let ((b (aux/aux-mv-int body (cdr a))))
+               (if (null b)
+                 nil
+                 (let ((name (aux/aux-mv-span body (cdr b) 5)))
+                   (if (or (null name) (not (fx= (cdr name) (len body))) (fx>= (len (car name)) 96)
+                           (if (fx= mode 0)
+                             (or (fx< (car a) 0) (fx< (car b) 0) (fx> (car b) 1))
+                             (or (fx< (car a) 0) (fx> (car a) 4294967295) (fx< (car b) 0))))
+                     nil
+                     (make-vecreceipt (car a) (car b) (car name))))))))))
+      ((fx= mode 2)
+       (if (not (fx= (aux/aux-mv-list-count body 0) 2))
+         nil
+         (let ((ok (aux/aux-mv-bool body 5)))
+           (if (null ok)
+             nil
+             (let ((name (aux/aux-mv-span body (cdr ok) 5)))
+               (if (or (null name) (not (fx= (cdr name) (len body))) (not (fx= (car ok) 1))
+                       (fx>= (len (car name)) 96))
+                 nil
+                 (make-vecreceipt 1 0 (car name))))))))
+      (t nil)))
+
+  ;; The old vector mapping for sid, if the table holds one.
+  (def- mapped-vec-for ((xs (list VecMapped)) (sid i64)) -> (? VecMapped)
+    (cond ((null xs) nil)
+          ((and (or (fx= (vecmapped-kind (car xs)) 1) (fx= (vecmapped-kind (car xs)) 2))
+                (fx= (vecmapped-sid (car xs)) sid))
+           (car xs))
+          (t (mapped-vec-for (cdr xs) sid))))
+
+  ;; Validate the receipt against the table before any insert or swap-drop. The retired id
+  ;; names exactly the old mapping for this shard, and it is empty only when there is none.
+  (def- vec-parse-commit ((s VecState) (a VecArg)) -> (? VecReceipt)
+    (let ((receipt (vec-parse-receipt (vecarg-body a) (vecarg-mode a))))
+      (if (or (null receipt) (fx> (len (vecstate-mapped s)) 448))
+        nil
+        (let ((old (mapped-vec-for (vecstate-mapped s) (vecarg-sid a))))
+          (if (if (null old)
+                (fx= (len (vecreceipt-retired receipt)) 0)
+                (and (fx> (len (vecreceipt-retired receipt)) 0)
+                     (equal (vecmapped-name old) (vecreceipt-retired receipt))))
+            receipt
+            nil)))))
+
+  ;; Plan the commit as action bits, preserving a possibly live token on every malformed
+  ;; answer and refunding only the new heap hold. Bits: 1 poison, 2 record, 4 revoke new,
+  ;; 8 drop heap, 16 retain heap, 32 refund, 64 retire old.
+  (def- vec-commit-plan ((a VecArg) (receipt (? VecReceipt))) -> i64
+    (let ((fail (fxor (if (fx> (vecarg-tok a) 0) 3 1) (if (fx> (vecarg-held a) 0) 32 0))))
+      (if (or (null receipt) (fx> (vecarg-mode a) 2) (fx< (vecarg-tok a) 0) (fx< (vecarg-held a) 0))
+        fail
+        (let ((retire (if (fx> (len (vecreceipt-retired receipt)) 0) 64 0)))
+          (cond
+            ((fx= (vecarg-mode a) 0)
+             (cond ((or (fx> (vecreceipt-b receipt) 1)
+                        (and (fx= (vecreceipt-b receipt) 0) (not (fx= (vecreceipt-a receipt) 0))))
+                    fail)
+                   ((or (and (fx= (vecarg-tok a) 0) (fx= (vecarg-held a) 0))
+                        (and (fx> (vecarg-tok a) 0) (fx> (vecarg-held a) 0)))
+                    fail)
+                   ((fx> (vecarg-tok a) 0) (fxor retire (if (fx= (vecreceipt-b receipt) 0) 12 10)))
+                   (t (fxor retire (if (fx= (vecreceipt-b receipt) 0) 40 16)))))
+            ((or (not (fx= (vecarg-tok a) 0)) (not (fx= (vecarg-held a) 0))) fail)
+            ((and (fx= (vecarg-mode a) 1) (fx> (vecreceipt-a receipt) 4294967295)) fail)
+            ((and (fx= (vecarg-mode a) 2)
+                  (or (not (fx= (vecreceipt-a receipt) 1)) (not (fx= (vecreceipt-b receipt) 0))))
+             fail)
+            (t (fxor retire 8)))))))
+
+  ;; Commit a verified operation. Recording or retaining can still turn a good receipt into
+  ;; poison, an empty snapshot releases its own backing, and the counters come back even
+  ;; when retiring the old mapping fails.
+  (def- (vec-commit !e) ((host (VecHost !e)) (s VecState) (a VecArg)) -> VecResult !e
+    (let* ((receipt (vec-parse-commit s a))
+           (plan0 (vec-commit-plan a receipt))
+           (recorded (if (fx> (fxand plan0 2) 0) (vec-record-arg s a) (cons s t)))
+           (plan1 (if (cdr recorded) plan0 (fxor plan0 1)))
+           (retained (if (fx> (fxand plan1 16) 0)
+                       (vec-heap-record (car recorded) (vecarg-sid a) (vecarg-held a))
+                       (cons (car recorded) t)))
+           (plan (if (cdr retained) plan1 (fxor plan1 33)))
+           (s1 (if (fx> (fxand plan 32) 0) (vec-release (car retained) (vecarg-held a)) (car retained))))
+      (if (fx> (fxand plan 1) 0)
+        (make-vecresult (vec-poison s1) -14 0 0)
+        (let* ((revoked (if (fx> (fxand plan 4) 0)
+                          (vec-revoke host (vecarg-tok a) nil (if (vecarg-copy a) (vecarg-stage a) nil))
+                          0))
+               (s2 (if (and (fx> (fxand plan 4) 0) (not (fx= revoked 0))) (car (vec-record-arg s1 a)) s1))
+               (s3 (if (fx> (fxand plan 8) 0) (car (vec-heap-record s2 (vecarg-sid a) -1)) s2))
+               (retired (if (and (fx> (fxand plan 64) 0) (not (null receipt)))
+                          (vec-revoke-named host s3 (vecreceipt-retired receipt))
+                          (cons s3 0)))
+               (live (cond ((null receipt) 0) ((fx= (vecarg-mode a) 1) (vecreceipt-b receipt))
+                           (t (vecreceipt-a receipt))))
+               (shards (cond ((null receipt) 0) ((fx= (vecarg-mode a) 1) (vecreceipt-a receipt))
+                             (t (vecreceipt-b receipt)))))
+          (make-vecresult (car retired) (if (fx= revoked 0) (cdr retired) revoked) live shards)))))
+
+  ;; A fresh operation record for one shard and mode.
+  (def- vec-arg-new ((mode i64) (sid i64)) -> VecArg
+    (make-vecarg mode sid -1 0 "" "" "" 0 nil 0 0 0 nil nil nil nil 0 ""))
+
+  ;; Import one standalone vector file, by mapping when the handle allows it and by heap
+  ;; otherwise. Copy mode needs a writable unsealed database, an in-place import may be
+  ;; sealed or read-only, and the import sequence is spent even when staging fails.
+  (def (db-vec-reopen-file !e) ((host (VecHost !e)) (state (? VecState)) (sid i64) (tid i64)
+                                (path (? str)) (max-bytes i64) (flags i64)) -> VecResult !e
+    (if (or (null state) (null path) (fx= (len (aux/aux-cstr path)) 0)
+            (fx< sid 1) (fx> sid (aux/AUX-U60-MAX)) (fx< tid 0) (fx> tid (aux/AUX-U60-MAX))
+            (fx< max-bytes 1) (fx> max-bytes (aux/AUX-U60-MAX)) (not (fx= (fxand flags -4) 0)))
+      (make-vecresult (if (null state) (vec-state-new) state) -1 0 0)
+      (let ((pre (vec-preflight host state nil nil)))
+        (if (not (fx= (cdr pre) 0))
+          (make-vecresult (car pre) (cdr pre) 0 0)
+          (let ((s (car pre)))
+            (cond
+              ((vecstate-ckpt-publish s) (make-vecresult s -20 0 0))
+              (t (let ((mat (if (vecstate-open-deferred s) (funcall (vechost-materialize host) s) (cons s 0))))
+                   (if (not (fx= (cdr mat) 0))
+                     (make-vecresult (car mat) (cdr mat) 0 0)
+                     (vec-reopen-ready host (car mat) sid tid (aux/aux-cstr path) max-bytes flags))))))))))
+
+  ;; Reopen after preflight and materialization: plan the backing, make room, stage the
+  ;; file, try the mapping, fall back only when address space said so, and commit.
+  (def- (vec-reopen-ready !e) ((host (VecHost !e)) (s VecState) (sid i64) (tid i64) (path str)
+                               (max-bytes i64) (flags i64)) -> VecResult !e
+    (let* ((copy (fx= (fxand flags 1) 0))
+           (want (and (vecstate-use-r1 s)
+                      (or (and (vecstate-sealed s) (not (fx= (vecstate-mmap-override s) 2))
+                               (vecstate-mmap-enabled s))
+                          (and (not (vecstate-sealed s)) (vecstate-mmap-active s))))))
+      (cond
+        ((and copy (or (not (vecstate-writable s)) (vecstate-sealed s))) (make-vecresult s -1 0 0))
+        ((and want (fx>= (len (vecstate-mapped s)) 448)) (make-vecresult s -11 0 0))
+        (t (let* ((ensured (if want (vec-ensure-mapped s (fx+ (len (vecstate-mapped s)) 1)) (cons s t)))
+                  (prepared (if (cdr ensured) (vec-heap-prepare (car ensured) sid want) (cons s nil))))
+             (if (not (cdr prepared))
+               (make-vecresult (car ensured) -11 0 0)
+               (let* ((seq (vecstate-import-seq (car prepared)))
+                      (s1 (vecstate-with-import-seq (car prepared) (fx+ seq 1)))
+                      (imp (cat "vec-import-" (cat (str seq) (cat "-" (str sid)))))
+                      (meta (vec-encode-meta 256 (vecstate-incarnation s1) sid tid max-bytes flags imp)))
+                 (if (null meta)
+                   (make-vecresult s1 -1 0 0)
+                   (let ((staged (funcall (vechost-open-and-stage host) s1 path copy seq sid)))
+                     (if (not (fx= (vecstage-status staged) 0))
+                       (make-vecresult s1 (vecstage-status staged) 0 0)
+                       (let* ((a (make-vecarg 0 sid (vecstage-fd staged) (vecstage-file-size staged)
+                                              meta imp (vecstage-stage-name staged) (if copy 1 2)
+                                              copy 0 0 0 nil nil nil nil 0 ""))
+                              (mapped (if want (vec-try-mmap host s1 a) (cons s1 (cons a 0))))
+                              (heaped (if (and (fx= (cdr (cdr mapped)) 0)
+                                               (or (not want) (vecarg-fallback (car (cdr mapped)))))
+                                        (vec-try-heap host (car mapped) (car (cdr mapped)) max-bytes)
+                                        mapped)))
+                         (if (fx= (cdr (cdr heaped)) 0)
+                           (vec-commit host (car heaped) (car (cdr heaped)))
+                           (make-vecresult (car heaped) (cdr (cdr heaped)) 0 0)))))))))))))
+
+  ;; Rebuild or drop one shard through the shared receipt commit.
+  (def- (vec-rebuild-or-drop !e) ((host (VecHost !e)) (state (? VecState)) (sid i64) (rebuild bool))
+      -> VecResult !e
+    (if (or (null state) (fx< sid 1) (fx> sid (aux/AUX-U60-MAX)))
+      (make-vecresult (if (null state) (vec-state-new) state) -1 0 0)
+      (let ((pre (vec-preflight host state t nil)))
+        (if (not (fx= (cdr pre) 0))
+          (make-vecresult (car pre) (cdr pre) 0 0)
+          (let ((ran (vec-exec host (car pre) (vec-arg-new (if rebuild 1 2) sid) "")))
+            (if (fx= (cdr (cdr ran)) 0)
+              (vec-commit host (car ran) (car (cdr ran)))
+              (make-vecresult (car ran) (cdr (cdr ran)) 0 0)))))))
+
+  ;; Rebuild one shard and return its live and shard counters.
+  (def (db-vec-rebuild !e) ((host (VecHost !e)) (state (? VecState)) (sid i64)) -> VecResult !e
+    (vec-rebuild-or-drop host state sid t))
+
+  ;; Drop one shard, retiring its mapping and heap row with the receipt.
+  (def (db-vec-drop !e) ((host (VecHost !e)) (state (? VecState)) (sid i64)) -> VecResult !e
+    (vec-rebuild-or-drop host state sid nil))
+
+  ;; First export capacity: the current mapping, then the heap reservation, then 4 MiB,
+  ;; never above the 64 MiB snapshot ceiling.
+  (def- vec-export-cap ((s VecState) (sid i64)) -> i64
+    (let* ((mapped (mapped-vec-sized (vecstate-mapped s) sid))
+           (heap (if (null mapped) (heap-find (vecstate-heap s) sid 0) nil))
+           (hint (cond ((not (null mapped)) (vecmapped-byte-len mapped))
+                       ((not (null heap)) (vecheapentry-bytes (car heap)))
+                       (t 0))))
+      (cond ((and (null mapped) (fx<= hint 0)) 4194304)
+            ((fx> hint 67108864) 67108864)
+            (t hint))))
+
+  ;; The first vector mapping for sid that carries bytes.
+  (def- mapped-vec-sized ((xs (list VecMapped)) (sid i64)) -> (? VecMapped)
+    (cond ((null xs) nil)
+          ((and (or (fx= (vecmapped-kind (car xs)) 1) (fx= (vecmapped-kind (car xs)) 2))
+                (fx= (vecmapped-sid (car xs)) sid) (not (fx= (vecmapped-byte-len (car xs)) 0)))
+           (car xs))
+          (t (mapped-vec-sized (cdr xs) sid))))
+
+  ;; Classify one export answer: 0 with bytes to commit, 1 with a needed capacity, or a
+  ;; negative AdmStatus. Anything under 84 bytes is not a snapshot.
+  (def- vec-export-classify ((rc i64) (cap i64)) -> (pair i64 i64)
+    (cond ((fx< rc -64)
+           (let ((need (fx- -64 rc)))
+             (cons 1 (if (and (fx>= need 1) (fx<= need 67108864)) need 0))))
+          ((and (fx>= rc 84) (fx<= rc cap)) (cons 0 0))
+          ((fx= rc -15) (cons -12 0))
+          ((fx= rc -14) (cons -6 0))
+          ((fx= rc -8) (cons -20 0))
+          ((fx< rc 0) (cons (aux/aux-map-abi-err rc) 0))
+          (t (cons -2 0))))
+
+  ;; Export attempts, where only the first short buffer may resize. The original reservation
+  ;; stays held on a shrink, a repeated short buffer is IO, and every exit refunds the hold
+  ;; and closes the parent descriptor.
+  (def- (vec-export-loop !e) ((host (VecHost !e)) (s VecState) (sid i64) (pfd i64) (leaf str)
+                              (attempt i64) (cap i64) (extra i64) (held i64)) -> VecResult !e
+    (let ((admitted (if (fx= extra 0) (cons s t) (vec-admit host s extra))))
+      (if (not (cdr admitted))
+        (vec-export-done host s pfd held -11)
+        (let* ((s1 (car admitted)) (held1 (fx+ held extra)))
+          (if (not (funcall (vechost-alloc-ok host) cap))
+            (vec-export-done host s1 pfd held1 -11)
+            (let ((reply (funcall (vechost-export-engine host) s1 sid cap)))
+              (if (not (fx= (vecenginereply-rpc reply) 0))
+                (vec-export-done host s1 pfd held1 (vecenginereply-rpc reply))
+                (let* ((rc (cond ((and (vecstate-use-r1 s1) (not (vecenginereply-supported reply))) -15)
+                                 ((and (vecstate-use-r1 s1) (vecenginereply-last-error reply)) -7)
+                                 (t (vecenginereply-rc reply))))
+                       (classified (vec-export-classify rc cap))
+                       (next (cond ((or (fx> attempt 1) (fx< held1 1) (fx> held1 67108864)) -1)
+                                   ((and (fx= (car classified) 0) (fx< (len (vecenginereply-bytes reply)) rc)) -2)
+                                   ((fx<= (car classified) 0) (car classified))
+                                   ((not (fx= (car classified) 1)) -1)
+                                   ((fx= attempt 1) -16)
+                                   ((or (fx< (cdr classified) 1) (fx> (cdr classified) 67108864)) -11)
+                                   (t (cdr classified)))))
+                  (cond
+                    ((fx< next 0) (vec-export-done host s1 pfd held1 next))
+                    ((fx= next 0)
+                     (vec-export-done host s1 pfd held1
+                                      (funcall (vechost-export-commit host) pfd leaf
+                                       (sub (vecenginereply-bytes reply) 0 rc))))
+                    (t (vec-export-loop host s1 sid pfd leaf (fx+ attempt 1) next
+                                        (if (fx> next held1) (fx- next held1) 0) held1)))))))))))
+
+  ;; The export exit every failure shares.
+  (def- (vec-export-done !e) ((host (VecHost !e)) (s VecState) (pfd i64) (held i64) (st i64))
+      -> VecResult !e
+    (let ((_ (funcall (vechost-close-fd host) pfd)))
+      (make-vecresult (if (fx> held 0) (vec-release s held) s) st 0 0)))
+
+  ;; Export one certified snapshot through the store's atomic destination. Sealed handles
+  ;; are refused before the destination is touched, and a deferred handle is not
+  ;; materialized just to export.
+  (def (db-vec-export-file !e) ((host (VecHost !e)) (state (? VecState)) (sid i64) (path (? str)))
+      -> VecResult !e
+    (if (or (null state) (null path) (fx= (len (aux/aux-cstr path)) 0)
+            (fx< sid 1) (fx> sid 4294967295))
+      (make-vecresult (if (null state) (vec-state-new) state) -1 0 0)
+      (let ((pre (vec-preflight host state nil t)))
+        (if (not (fx= (cdr pre) 0))
+          (make-vecresult (car pre) (cdr pre) 0 0)
+          (let* ((s (car pre)) (dest (funcall (vechost-export-preflight host) s (aux/aux-cstr path))))
+            (if (not (fx= (vecstage-status dest) 0))
+              (make-vecresult s (vecstage-status dest) 0 0)
+              (let ((cap (vec-export-cap s sid)))
+                (vec-export-loop host s sid (vecstage-fd dest) (vecstage-stage-name dest) 0 cap cap 0)))))))))

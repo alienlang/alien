@@ -107,7 +107,10 @@
        (chk "file override" (not (sr/suite-flags-ok-p (list "--file" "x.aln"))))
        (chk "caps without a value" (not (sr/suite-flags-ok-p (list "--caps"))))
        (chk "caps swallowing a flag" (not (sr/suite-flags-ok-p (list "--caps" "--run" "main"))))
-       (chk "gc-size not a number" (not (sr/suite-flags-ok-p (list "--gc-size" "1x"))))))
+       (chk "gc-size not a number" (not (sr/suite-flags-ok-p (list "--gc-size" "1x"))))
+       (chk "absolute library path" (sr/suite-flags-ok-p (list "--lib-dir" "/modules")))
+       (chk "relative library path" (not (sr/suite-flags-ok-p (list "--lib-dir" "modules"))))
+       (chk "library path swallowing a flag" (not (sr/suite-flags-ok-p (list "--lib-dir" "--run" "main"))))))
 
 ;; A shebang script suite whose entry point evaluates body (an i64 expression that prints the result).
 (def- script-suite ((body str)) -> str

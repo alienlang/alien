@@ -6,8 +6,8 @@
 ;;; A suite is a readable regular `*_test.aln` file in the directory. Its kind is fixed by its first line: a script
 ;;; suite starts with the `#!/usr/bin/env alien-run` shebang and runs with build/alien-run; any other suite runs its
 ;;; `main` with build/alien and the caller's compiler flags, which must come from a small allowlist (optimization
-;;; level, --strict-types, --caps and --gc-size) so they can never change the file or entry point that runs. Such a
-;;; suite is capability-free only if the caller passes --caps none (the AlienDB Mobile runner does). Either way its
+;;; level, --strict-types, --caps, --gc-size and absolute --lib-dir) so they can never change the file or entry point
+;;; that runs. A suite is capability-free only if the caller passes --caps none (the AlienDB Mobile runner does). Its
 ;;; exit status must be 0, no [FAIL] or [SKIP-SUITE] line may appear, and its last printed stdout line must be exactly
 ;;; 0. Each suite runs in its own temporary directory (its cwd and TMPDIR, as a physical path), with absolute paths,
 ;;; under a 300-second limit; when no trusted `timeout` executable exists, nothing runs and the result is an explicit
@@ -68,7 +68,7 @@
          (not (suite-script-p ";; #!/usr/bin/env alien-run\n(def main () -> i64 0)\n"))))
 
   ;; True iff flags is an allowed list of compiler flags for non-shebang suites: -O1, -O2, --strict-types,
-  ;; --caps <value> and --gc-size <digits>; nothing that names a file, an entry point or an execution mode.
+  ;; --caps <value>, --gc-size <digits> and --lib-dir <absolute path>; nothing that names a suite or entry point.
   (def suite-flags-ok-p ((flags (list str))) -> bool
     (cond
       ((null flags) t)
@@ -77,6 +77,8 @@
       ((and (equal (car flags) "--caps") (not (null (cdr flags))) (not (s/starts-with (car (cdr flags)) "-")))
        (suite-flags-ok-p (cdr (cdr flags))))
       ((and (equal (car flags) "--gc-size") (not (null (cdr flags))) (s/digits-p (car (cdr flags))))
+       (suite-flags-ok-p (cdr (cdr flags))))
+      ((and (equal (car flags) "--lib-dir") (not (null (cdr flags))) (s/starts-with (car (cdr flags)) "/"))
        (suite-flags-ok-p (cdr (cdr flags))))
       (t nil)))
 
@@ -194,9 +196,13 @@
   ;; The shell script of one wasm-mode job: expand macros and resolve imports directly on the original suite path,
   ;; validate and append the entry wrapper via wasm-wrap.aln, compile to a .wasm outside the job dir with the
   ;; caller's flags and the shipped Web flags (preserving compiler stdout), then run under Node's WASI loader.
+  ;; Expansion accepts only the import flags. Keep those after the sentinel as the allowlisted flags are consumed.
   (def- wasm-job-script () -> str
     (cat "a=$1 r=$2 l=$3 f=$4 e=$5 w=$6 o=$7 n=$8 m=$9; shift 9; ws=$1 c=$2; shift 2; "
-         "\"$a\" --lib-dir \"$l\" --expand-macros --file \"$f\" --out \"$e\" && "
+         "expand() { while [ \"$1\" != -- ]; do case \"$1\" in "
+         "--lib-dir) set -- \"$@\" \"$1\" \"$2\"; shift 2 ;; --caps|--gc-size) shift 2 ;; *) shift ;; esac; done; "
+         "shift; \"$a\" --lib-dir \"$l\" \"$@\" --expand-macros --file \"$f\" --out \"$e\"; }; "
+         "expand \"$@\" -- && "
          "\"$r\" \"$ws\" \"$e\" \"$w\" \"$c\" && "
          "\"$a\" --lib-dir \"$l\" \"$@\" --target wasm32-wasi -O2 --wasm-no-eh --file \"$w\" --out-obj \"$o\" && "
          "exec \"$n\" --no-warnings \"$m\" \"$o\""))
@@ -220,8 +226,8 @@
                ""))
         ((suite-script-p (sh/read-file-or file ""))
          (cons (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") file) ""))
-        (t (cons (append (cons (sh/path-join root "build/alien") flags)
-                         (list "--lib-dir" (sh/path-join root "lib") "--file" file "--run" "main"))
+        (t (cons (append (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib"))
+                         (append flags (list "--file" file "--run" "main")))
                  "")))))
 
   ;; Build one job: a private directory (named by the suite's index, so any valid filename fits) as cwd and TMPDIR,
