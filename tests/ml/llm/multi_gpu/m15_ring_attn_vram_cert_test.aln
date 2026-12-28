@@ -77,7 +77,7 @@
 ;; Part 1: Analytical Peak VRAM Projections Across All 5 A100 Benchmark Cells
 ;; ---------------------------------------------------------------------------
 
-;; Llama-1B-class benchmark model matching bench/ml/bench_msl_8gpu_cp_ring_oss.aln.
+;; Llama-1B-class benchmark model matching bench/ml/msl/bench_msl_8gpu_cp_ring_oss.aln.
 (def- bench-model () -> pt/PtModel
   (pt/make-ptmodel 'llama 32000 2048 16 16 8 5632 131072 500000.0 0.00001))
 

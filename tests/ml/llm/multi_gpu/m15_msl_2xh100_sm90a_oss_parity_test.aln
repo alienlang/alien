@@ -42,6 +42,35 @@
         ((and (not (f64< b c)) (not (f64< a b))) b)
         (t c)))
 
+;; Fails when a moved source keeps un-migrated text or loses migrated text.
+;; Checking this before any move undo keeps the undo from masking a regression.
+(def- msl-text! ((path str) (src str) (needle str) (want bool)) -> bool
+  (if (if want (s/contains src needle) (not (s/contains src needle)))
+    t
+    (error (cat "FAILED: moved source " path (if want " lacks migrated text " " keeps un-migrated text ") needle))))
+
+;; Returns the source with this move's location strings restored to the ones the
+;; archived results file recorded, so its hash allows the move and no other change.
+;; The msl-text! checks run first, because undoing the move would otherwise hide
+;; a source that had slipped back to its old path.
+(def- recorded-bytes ((path str)) -> str !fs-ro
+  (let ((src (read-file path)))
+    (msl-text! path src "bench/ml/bench_msl_" nil)
+    (msl-text! path src "\"bench\", \"ml\", \"bench_msl_" nil)
+    (msl-text! path src "bench/ml/msl/bench_msl_" t)
+    (if (equal path "bench/ml/msl/bench_msl_2xh100_sm90a_oss.py")
+      (msl-text! path src "\"bench\", \"ml\", \"msl\", \"bench_msl_" t)
+      t)
+    (s/replace-all (s/replace-all src "bench/ml/msl/bench_msl_" "bench/ml/bench_msl_") "\"bench\", \"ml\", \"msl\", \"bench_msl_" "\"bench\", \"ml\", \"bench_msl_")))
+
+;; Computes SHA-256 of a moved source as its results file recorded it.
+(def- recorded-sha256! ((path str)) -> str (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (list "sha256sum") (recorded-bytes path)))
+         (rc (at r 0))
+         (out (s/trim (str (at r 1)))))
+    (check! (cat "sha256sum ok for " path) (fx= rc 0))
+    (car (s/split-ws out))))
+
 ;; Computes SHA-256 hex digest of a file via sha256sum.
 (def- sha256-file! ((path str)) -> str (!io !fs-ro !exec !try)
   (let* ((r (sh/exec-cmd (list "sha256sum" path) nil))
@@ -93,18 +122,34 @@
     (check! "trials == 3" (fx= (sj/jget-int prov "trials" 0) 3))
     (check! "aggregation == median" (equal (str (sj/jget-str prov "aggregation" "")) "median"))
     (check! "active_handles == 0" (fx= (sj/jget-int prov "active_handles" -1) 0))
-    (check! "aln_script_sha256 matches"
-            (equal (str (sj/jget-str prov "aln_script_sha256" "")) (sha256-file! "bench/ml/bench_msl_2xh100_sm90a_oss.aln")))
-    ;; The archived run predates the switch to the byte-identical Alien emitter.
-    ;; Pin the entire historical result AND its successor driver. Any fresh run
-    ;; must name its actual driver; never relabel measurements we didn't make.
-    (let ((recorded (str (sj/jget-str prov "py_script_sha256" "")))
-          (driver (sha256-file! "bench/ml/bench_msl_2xh100_sm90a_oss.py")))
-      (check! "py_script_sha256 matches live or pinned historical run"
-        (or (equal recorded driver)
-            (and (equal recorded "fcfc0791625fef4c32ba5d10023f80f153c405f7f7400d432781e8fd1d185b6a")
-                 (equal driver "0601f4e322abbfc71a90b953471a680d61aa656d697898f9c7826229fdad6c52")
-                 (equal (sha256-file! jpath) "bc81ecf8cd8773cdde67c434bf1b19dd1968d40a4b7a1f09cdb75bc388ed5a32")))))
+    ;; Provenance carries two scalar script hashes and no path keys or test hash,
+    ;; so the keys can't date this receipt the way script_sha256 does elsewhere.
+    ;; The archived run predates the switch to the byte-identical Alien emitter,
+    ;; and its whole results file stays pinned below: that exact file gets the
+    ;; checked move undo plus its pinned successor driver, while any other file
+    ;; is a fresh run and must hash both bench/ml/msl/ sources raw on disk. A
+    ;; mixed pair matches neither branch, and relabeled measurements can't pass.
+    (let* ((aln-path "bench/ml/msl/bench_msl_2xh100_sm90a_oss.aln")
+           (py-path "bench/ml/msl/bench_msl_2xh100_sm90a_oss.py")
+           (aln-recorded (str (sj/jget-str prov "aln_script_sha256" "")))
+           (py-recorded (str (sj/jget-str prov "py_script_sha256" ""))))
+      (if (equal (sha256-file! jpath) "bc81ecf8cd8773cdde67c434bf1b19dd1968d40a4b7a1f09cdb75bc388ed5a32")
+        (progn
+          (check! "historical aln_script_sha256 matches move undo" (equal aln-recorded (recorded-sha256! aln-path)))
+          (check! "historical py_script_sha256 stays pinned"
+                  (equal py-recorded "fcfc0791625fef4c32ba5d10023f80f153c405f7f7400d432781e8fd1d185b6a"))
+          (check! "successor driver matches move undo"
+                  (equal (recorded-sha256! py-path) "0601f4e322abbfc71a90b953471a680d61aa656d697898f9c7826229fdad6c52")))
+        (progn
+          (check! "fresh provenance has exactly 5 fields" (and (mapp prov) (fx= (map-len prov) 5)))
+          (check! "fresh provenance keys present"
+                  (and (not (null (get-or prov "trials" nil)))
+                       (not (null (get-or prov "aggregation" nil)))
+                       (not (null (get-or prov "active_handles" nil)))
+                       (not (null (get-or prov "aln_script_sha256" nil)))
+                       (not (null (get-or prov "py_script_sha256" nil)))))
+          (check! "fresh aln_script_sha256 matches raw source" (equal aln-recorded (sha256-file! aln-path)))
+          (check! "fresh py_script_sha256 matches raw source" (equal py-recorded (sha256-file! py-path))))))
     (check! "dist_pg_info world=2" (str-has pgi "world=2"))
     (check! "dist_pg_info p2p=1" (str-has pgi "p2p=1"))
     (check! "dist_pg_info oneshot=1" (str-has pgi "oneshot=1"))

@@ -48,6 +48,14 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
   lists stay byte for byte the same, so their own usage text and the commands they write into new results still show the
   old path. The exception is a Python baseline that finds the repository or another script from its own path. It has to
   change with the move, so its recorded digest matches only the version at the measured commit.
+  - The MSL sources in `bench/ml/msl/` instead changed their location strings when they moved, so each parity
+    test accepts exactly one full `script_sha256` key set and fails on a mixed, incomplete or padded one. The
+    archived set keeps the old `bench/ml/bench_msl_*` keys, and the test first rejects any source that still
+    carries an old path or repository-root depth. Only then does the test undo the move's own strings to check
+    the recorded digest, alongside a pinned historical test hash. A fresh `--merge` keys the current
+    `bench/ml/msl/bench_msl_*` paths, and the test hashes those files raw on disk plus the live test source.
+    Two mergers still emit bare filenames, so there the pinned historical test hash alone picks the archived
+    branch, and the 2x H100 result carries scalar hashes, so its pinned whole file picks that branch.
 - **Sources That Stay in `bench/ml/`:** The H100 infer cert requires `bench_a100_pt_infer.py` at its recorded path, and
   that script reads `bench_a100_pt_vs_aln_infer.aln` from its own folder. The A100 W4A16 result records a digest of
   `m15_w4a16_llama3_8b_oss_parity_test.aln`, which names the paths of both `bench_a100_w4a16_llama3_8b_oss` files. The
