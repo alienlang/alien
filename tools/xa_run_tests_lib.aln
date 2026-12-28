@@ -1337,6 +1337,15 @@
       "tests/game/test_saucer_breaker_mods/packets.aln"
       "tests/game/test_saucer_breaker_mods/sim.aln"
       "tests/game/test_saucer_breaker_mods/worlds.aln"
+      "tests/media/jpeg_enc/cases_fast_mods/decoder_baseline.aln"
+      "tests/media/jpeg_enc/cases_fast_mods/decoder_entropy.aln"
+      "tests/media/jpeg_thumb/prog_rows_mods/scan_empty_ac.aln"
+      "tests/media/jpeg_thumb/prog_rows_mods/scan_markers.aln"
+      "tests/media/jpeg_thumb/prog_rows_mods/scan_work_prices.aln"
+      "tests/media/png_rows_mods/damage_late_streams.aln"
+      "tests/media/png_rows_mods/damage_late_symbols.aln"
+      "tests/media/w5_camera/cases_b_mods/lut_parity_buffers.aln"
+      "tests/media/w5_camera/cases_b_mods/lut_parity_oracle.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

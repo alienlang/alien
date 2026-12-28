@@ -1,0 +1,46 @@
+;;; tests/media/w5_camera/cases_b_mods/lut_parity_buffers.aln -- Builds non-affine LUTs and checks fast buffer and plan parity.
+
+(module w5_camera.cases_b_mods.lut_parity_buffers
+  (import result :as res)
+  (import media_lut :as mlut)
+  (import w5_camera.common :as h)
+  (import w5_camera.cases_b_mods.lut_parity_oracle :only (check-lut-parity-go))
+  (export fill-nonaffine-lut! check-lut-fast-size)
+
+  ;; Fills deterministic non-affine Q8 LUT entries for grid size n.
+  (def fill-nonaffine-lut! ((v !i32-vec) (i i64) (tot i64) (seed i64)) -> i32-vec
+    (if (fx>= i tot)
+      v
+      (let ((ns (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+        (fill-nonaffine-lut! (i32-vec-set v i (fxmod ns 65281)) (fx+ i 1) tot ns))))
+
+  ;; Runs lut_fast_parity for one grid size n on both rgb8 (ch=3) and rgba8 (ch=4), through lut-apply-buf! and through
+  ;; lut-apply-plan! of (lut-plan lut); an invalid channel count (ch=2) or a buffer one byte short must leave it unchanged.
+  (def check-lut-fast-size ((n i64)) -> bool
+    (let* ((tot (fx* 3 (fx* n (fx* n n))))
+           (es (fill-nonaffine-lut! (i32-vec-make tot 0) 0 tot (fx+ 1000 n)))
+           (npx 256)
+           (orig3 (h/synth-u8 (fx* npx 3) (fx+ 50 n)))
+           (orig4 (h/synth-u8 (fx* npx 4) (fx+ 90 n))))
+      (match (mlut/lut-from-entries n es)
+        ((res/Err _) nil)
+        ((res/Ok lut)
+         (let* (((b3 !u8-vec) (u8-vec-copy (u8-vec-make (fx* npx 3) 0) 0 orig3 0 (fx* npx 3)))
+                ((b4 !u8-vec) (u8-vec-copy (u8-vec-make (fx* npx 4) 0) 0 orig4 0 (fx* npx 4)))
+                (o3 (mlut/lut-apply-buf! lut b3 0 (fx* npx 3) npx 1 3))
+                (o4 (mlut/lut-apply-buf! lut b4 0 (fx* npx 4) npx 1 4))
+                (bbad (mlut/lut-apply-buf! lut (u8-vec-copy (u8-vec-make (fx* npx 3) 0) 0 orig3 0 (fx* npx 3)) 0 (fx* npx 3) npx 1 2))
+                (plan (mlut/lut-plan lut))
+                (q3 (mlut/lut-apply-plan! plan (u8-vec-copy (u8-vec-make (fx* npx 3) 0) 0 orig3 0 (fx* npx 3)) 0 (fx* npx 3) npx 1 3))
+                (q4 (mlut/lut-apply-plan! plan (u8-vec-copy (u8-vec-make (fx* npx 4) 0) 0 orig4 0 (fx* npx 4)) 0 (fx* npx 4) npx 1 4))
+                (qbad (mlut/lut-apply-plan! plan (u8-vec-copy (u8-vec-make (fx* npx 3) 0) 0 orig3 0 (fx* npx 3)) 0 (fx* npx 3) npx 1 2))
+                (nshort (fx- (fx* npx 3) 1))
+                (qshort (mlut/lut-apply-plan! plan (u8-vec-copy (u8-vec-make nshort 0) 0 orig3 0 nshort) 0 (fx* npx 3) npx 1 3)))
+           (and (check-lut-parity-go es n orig3 o3 0 npx 3)
+                (check-lut-parity-go es n orig4 o4 0 npx 4)
+                (equal (bytes-from-tvec bbad 0 (fx* npx 3)) (bytes-from-tvec orig3 0 (fx* npx 3)))
+                (check-lut-parity-go es n orig3 q3 0 npx 3)
+                (check-lut-parity-go es n orig4 q4 0 npx 4)
+                (equal (bytes-from-tvec qbad 0 (fx* npx 3)) (bytes-from-tvec orig3 0 (fx* npx 3)))
+                (equal (bytes-from-tvec qshort 0 nshort) (bytes-from-tvec orig3 0 nshort))))))))
+)

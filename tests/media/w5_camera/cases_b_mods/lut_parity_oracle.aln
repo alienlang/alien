@@ -1,0 +1,62 @@
+;;; tests/media/w5_camera/cases_b_mods/lut_parity_oracle.aln -- Checks each RGB or RGBA pixel against a scalar 3D LUT reference.
+
+(module w5_camera.cases_b_mods.lut_parity_oracle
+  (import media_geom :as mg)
+  (export check-lut-parity-go)
+
+  ;; Reference P8 scalar LUT evaluation for one RGB triple via Lean-proved mg/lut-* roots.
+  (def- lut-ref-rgb ((entries i32-vec) (n i64) (r i64) (g i64) (b i64)) -> i64
+    (let* ((s-g (fx* n 3))
+           (s-b (fx* n s-g))
+           (pr (mg/lut-pos r n))
+           (pg (mg/lut-pos g n))
+           (pb (mg/lut-pos b n))
+           (ir (mg/lut-idx pr n))
+           (ig (mg/lut-idx pg n))
+           (ib (mg/lut-idx pb n))
+           (fr (mg/lut-frac pr ir))
+           (fg (mg/lut-frac pg ig))
+           (fb (mg/lut-frac pb ib))
+           (w0 (mg/lut-tet-w0 fr fg fb))
+           (w1 (mg/lut-tet-w1 fr fg fb))
+           (w2 (mg/lut-tet-w2 fr fg fb))
+           (w3 (mg/lut-tet-w3 fr fg fb))
+           (c0 (fx+ (fx* ir 3) (fx+ (fx* ig s-g) (fx* ib s-b))))
+           (c3 (fx+ c0 (fx+ 3 (fx+ s-g s-b))))
+           (c1
+             (cond
+               ((fx>= fr fg) (if (fx>= fr fb) (fx+ c0 3) (fx+ c0 s-b)))
+               ((fx>= fg fb) (fx+ c0 s-g))
+               (t (fx+ c0 s-b))))
+           (c2
+             (cond
+               ((fx>= fr fg)
+                (if (fx>= fg fb) (fx+ c0 (fx+ 3 s-g)) (fx+ c0 (fx+ 3 s-b))))
+               ((fx>= fr fb) (fx+ c0 (fx+ 3 s-g)))
+               (t (fx+ c0 (fx+ s-g s-b)))))
+           (or0 (mg/lut-tet-interp w0 (i32-vec-ref entries c0) w1 (i32-vec-ref entries c1)
+                                   w2 (i32-vec-ref entries c2) w3 (i32-vec-ref entries c3)))
+           (og0 (mg/lut-tet-interp w0 (i32-vec-ref entries (fx+ c0 1)) w1 (i32-vec-ref entries (fx+ c1 1))
+                                   w2 (i32-vec-ref entries (fx+ c2 1)) w3 (i32-vec-ref entries (fx+ c3 1))))
+           (ob0 (mg/lut-tet-interp w0 (i32-vec-ref entries (fx+ c0 2)) w1 (i32-vec-ref entries (fx+ c1 2))
+                                   w2 (i32-vec-ref entries (fx+ c2 2)) w3 (i32-vec-ref entries (fx+ c3 2)))))
+      (fxor or0 (fxor (fxshl og0 8) (fxshl ob0 16)))))
+
+  ;; Checks fast lut-apply-buf! output against Lean-proved mg/lut-* across all pixels in orig.
+  (def check-lut-parity-go ((entries i32-vec) (n i64) (orig u8-vec) (out u8-vec)
+                             (i i64) (npx i64) (ch i64)) -> bool
+    (if (fx>= i npx)
+      t
+      (let* ((pi (fx* i ch))
+             (r (u8-vec-ref orig pi))
+             (g (u8-vec-ref orig (fx+ pi 1)))
+             (b (u8-vec-ref orig (fx+ pi 2)))
+             (ref (lut-ref-rgb entries n r g b))
+             (ok (and (fx= (u8-vec-ref out pi) (fxand ref 255))
+                      (fx= (u8-vec-ref out (fx+ pi 1)) (fxand (fxshr ref 8) 255))
+                      (fx= (u8-vec-ref out (fx+ pi 2)) (fxshr ref 16))
+                      (if (fx= ch 4)
+                        (fx= (u8-vec-ref out (fx+ pi 3)) (u8-vec-ref orig (fx+ pi 3)))
+                        t))))
+        (if ok (check-lut-parity-go entries n orig out (fx+ i 1) npx ch) nil))))
+)

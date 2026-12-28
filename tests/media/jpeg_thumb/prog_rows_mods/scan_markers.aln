@@ -1,0 +1,46 @@
+;;; tests/media/jpeg_thumb/prog_rows_mods/scan_markers.aln -- Checks progressive scan stops, table markers, and marker search budgets.
+
+(module jpeg_thumb.prog_rows_mods.scan_markers
+  (import result :as res)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_scan :as jscan)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers
+    :only (check check-work-err check-err-sub rep-byte bytes-of jpg-sof jpg-sos jpg-std-hdr))
+  (import jpeg_thumb.prog_rows_mods.frame_fixture :only (run-cases! for-vals!))
+  (export test-prog-scan-stop)
+
+  ;; Marker search from offset 0 with lim, the last offset that the work pays for, and rw fill bytes.
+  (def- check-stop ((d (list i64)) (lim i64) (rw i64) (want i64)) -> i64 (!io)
+    (let ((s (bytes-of d)))
+      (check (fx= (jscan/scan-stop s 0 (len s) lim rw) want) (cat "scan stop " (str (list d lim rw want))))))
+
+  ;; The end of a scan is found past stuffing, fill bytes, TEM and restart markers, and never past what the work pays for.
+  (def test-prog-scan-stop () -> i64 (!io)
+    ;; Table segments after the image: an empty DQT or DHT is fine, an empty DRI is not.
+    (for-vals! mk (219 196)
+      (check (match (jpg/jpeg-check-table-seg mk "" 0 0 7) ((res/Ok rw) (fx= rw 7)) ((res/Err _) nil)) (cat "empty table segment " (str mk))))
+    (check-err-sub (jpg/jpeg-check-table-seg 221 "" 0 0 7) "DRI" "empty DRI")
+    (run-cases! check-stop
+      ('(1 2 3 255 217) 99 99 3)
+      ('(1 2 3 255 217) 3 99 3)
+      ('(1 2 3 255 217) 2 99 -3)
+      ('(1 255 0 2 255 218) 99 99 4)
+      ('(1 255 1 2 255 218) 99 99 4)
+      ('(1 255 208 2 255 215 255 196) 99 99 6)
+      ('(1 255 208 2 255 215 255 196) 5 99 -3)
+      ('(1 255 255 255 217) 99 99 1)
+      ('(1 255 255 255 217) 99 4 1)
+      ('(1 255 255 255 217) 99 3 -3)
+      ('(1 2 3) 99 99 3)
+      ('(1 2 255) 99 99 3)
+      ('(1 2 3 4) 2 99 -3)
+      ('(1 2 3 4) 3 99 -3)
+      ('(255 255 255 255) 1 99 -3))
+    (let ((j (cat (jpg-std-hdr t) (jpg-sof 194 8 8 '(1 1 17 0)) (jpg-sos '(1 1 0 0 0 0)) (bytes-byte 0)
+                  (jpg-sos '(1 1 0 1 63 0)) (rep-byte 2000 255))))
+      (check-work-err (jpg/jpeg-index-prog j 16384 16384 1000000 8000 7) "index runs out of work in fill bytes at EOF")
+      (check-work-err (jth/jpeg-decode-scaled-work j 2 (img/image-default-limits) 15000) "strict thumbnail runs out of work in fill bytes at EOF"))
+    0)
+)

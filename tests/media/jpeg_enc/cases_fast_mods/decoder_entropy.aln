@@ -1,0 +1,33 @@
+;;; tests/media/jpeg_enc/cases_fast_mods/decoder_entropy.aln -- Packs and stuffs baseline JPEG entropy bytes and emits zero blocks.
+
+(module jpeg_enc.cases_fast_mods.decoder_entropy
+  (export w40-put-bits w40-flush-bits w40-zero-blks)
+
+  (def w40-put-bits ((acc str) (bb i64) (bc i64) (v i64) (nb i64)) -> (values str i64 i64)
+    (if (fx<= nb 0)
+      (values acc bb bc)
+      (let* ((nb1 (fx- nb 1))
+             (bb1 (fxor (fxshl bb 1) (fxand (fxshr v nb1) 1)))
+             (bc1 (fx+ bc 1)))
+        (if (fx= bc1 8)
+          (let* ((s1 (cat acc (bytes-byte bb1)))
+                 (s2 (if (fx= bb1 255) (cat s1 (bytes-byte 0)) s1)))
+            (w40-put-bits s2 0 0 v nb1))
+          (w40-put-bits acc bb1 bc1 v nb1)))))
+
+  ;; Pads and flushes remaining JPEG bits with 1-bits (and 0xFF 0x00 stuffing if 0xFF).
+  (def w40-flush-bits ((acc str) (bb i64) (bc i64)) -> str
+    (if (fx= bc 0)
+      acc
+      (let* ((pad (fx- 8 bc))
+             (b (fxor (fxshl bb pad) (fx- (fxshl 1 pad) 1)))
+             (s1 (cat acc (bytes-byte b))))
+        (if (fx= b 255) (cat s1 (bytes-byte 0)) s1))))
+
+  ;; Emits n zero blocks (2 zero bits each: 1-bit DC cat 0 + 1-bit AC EOB).
+  (def w40-zero-blks ((n i64) (s str) (bb i64) (bc i64)) -> (values str i64 i64)
+    (if (fx<= n 0)
+      (values s bb bc)
+      (bind ((s1 str) (b1v i64) (c1 i64)) (w40-put-bits s bb bc 0 2)
+        (w40-zero-blks (fx- n 1) s1 b1v c1))))
+)
