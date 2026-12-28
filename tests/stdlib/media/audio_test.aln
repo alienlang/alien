@@ -160,6 +160,30 @@
 (def- riff ((chunks str)) -> str
   (cat "RIFF" (le32 (fx+ 4 (len chunks))) "WAVE" chunks))
 
+;; Checks exact double bit patterns, including canonical quiet NaNs.
+(def- wav-f64-matches ((v f64-vec) (expected (list int)) (i i64)) -> bool
+  (if (null expected)
+    (fx= i (f64-vec-len v))
+    (and (u64= (f64->bits (f64-vec-ref v i)) (car expected))
+         (wav-f64-matches v (cdr expected) (fx+ i 1)))))
+
+;; Writes raw double words without the encoder's NaN canonicalization.
+(def- wav-f64-words ((words (list int)) (sb !strbuf)) -> str
+  (if (null words) (strbuf-to-str sb)
+    (wav-f64-words (cdr words) (strbuf-push-u64! sb (car words)))))
+
+;; Exercises both signs of subnormals, zeros, infinities and raw NaN payloads.
+(def- test-wav-f64-bits () -> bool
+  (let* ((finite (list 0 9223372036854775808 1 9223372036854775809 4503599627370495
+                       4503599627370496 9218868437227405311 9218868437227405312 18442240474082181120))
+         (raw (append finite (list 9218868437227405313 18444492273895866369)))
+         (expected (append finite (list 9221120237041090560 9221120237041090560)))
+         (fmt (cat (bytes-of (list 3 0)) (sub (fmt-body 1 8000 64) 2 16)))
+         (data (wav-f64-words raw (strbuf-new 88))))
+    (match (wav/wav-decode (riff (cat (chunk "fmt " fmt) (chunk "data" data))))
+      ((res/Ok p) (wav-f64-matches (pcm/pcm-fsamples p) expected 0))
+      (_ nil))))
+
 ;; Chunk walking: LIST/JUNK/odd-size chunks before and after, data before fmt, streaming size, RF64 ds64.
 (def- test-wav-chunks () -> bool
   (let* ((pcm-data (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 6) 1) 65535) 300)))
@@ -934,6 +958,7 @@
   (cond
     ((not (test-checksums)) "FAIL: test-checksums")
     ((not (test-wav-formats)) "FAIL: test-wav-formats")
+    ((not (test-wav-f64-bits)) "FAIL: test-wav-f64-bits")
     ((not (test-wav-chunks)) "FAIL: test-wav-chunks")
     ((not (test-wav-errors)) "FAIL: test-wav-errors")
     ((not (test-flac-handmade)) "FAIL: test-flac-handmade")
