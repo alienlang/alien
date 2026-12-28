@@ -6424,9 +6424,9 @@
     (ra run-opt-fallback-dual "query.datalog_ast" "lib/query/datalog_ast.aln")
     (ra run-opt-fallback-dual "query.datalog_parse" "lib/query/datalog_parse.aln")
     (ra run-modes "datalog 62 oracles + unify + SLD --strict-types --caps none" "tests/stdlib/data/datalog_test.aln" strict
-      "ALL_TESTS_PASSED 155 checks DIGEST=56ea8764b707dbf469fc598c69660ba10815d0bbe61ec5d8146892fc79678892" all)
+      "ALL_TESTS_PASSED 170 checks DIGEST=2306c0033d2a7ee7910465be6594059a2bc093050352f67f7a26d5288976243c" all)
     (rat run-a64-cases "datalog" "tests/stdlib/data/datalog_test.aln" ("main")
-      "ALL_TESTS_PASSED 155 checks DIGEST=56ea8764b707dbf469fc598c69660ba10815d0bbe61ec5d8146892fc79678892")
+      "ALL_TESTS_PASSED 170 checks DIGEST=2306c0033d2a7ee7910465be6594059a2bc093050352f67f7a26d5288976243c")
     (ra run-modes "datalog_w8h --strict-types --caps none" "tests/stdlib/data/datalog_w8h_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-a64 "datalog_w8h" "tests/stdlib/data/datalog_w8h_test.aln")
     (rat run-pure-wasm32-compact "datalog_w8h" "tests/stdlib/data/datalog_w8h_test.aln")
