@@ -1,0 +1,25 @@
+;;; tests/stdlib/media/vision_oracle_mods/oracle_python_scipy.aln -- Optional scipy.ndimage cross-check and the final pass record.
+
+(module vision_oracle_mods.oracle_python_scipy
+  (export oracle-py-scipy)
+
+  ;; Skips the cross-check when scipy is absent, then prints the record that the runner requires.
+  (def oracle-py-scipy () -> str
+    (cat
+      "try:\n"
+      "    import scipy.ndimage as ndi\n"
+      "    sg = ndi.gaussian_filter(src.astype(np.float64), sigma=2.0, mode='nearest', truncate=3.0)\n"
+      "    got_c = np.fromfile(os.path.join(d, 'gauss_clamp.f64'), dtype='<f8').reshape(h, w)\n"
+      "    assert float(np.max(np.abs(sg - got_c))) < 1e-11\n"
+      "    se1 = ndi.grey_erosion(src, size=(3,3), mode='nearest')\n"
+      "    sd1 = ndi.grey_dilation(src, size=(3,3), mode='nearest')\n"
+      "    assert np.array_equal(np.fromfile(os.path.join(d, 'erode1.u8'), dtype=np.uint8).reshape(h, w), se1)\n"
+      "    assert np.array_equal(np.fromfile(os.path.join(d, 'dilate1.u8'), dtype=np.uint8).reshape(h, w), sd1)\n"
+      "    sl4, sn4 = ndi.label(mask > 0)\n"
+      "    sl8, sn8 = ndi.label(mask > 0, structure=np.ones((3,3), dtype=int))\n"
+      "    assert np.array_equal(np.fromfile(os.path.join(d, 'cc4_labels.i32'), dtype='<i4').reshape(64,64), sl4)\n"
+      "    assert np.array_equal(np.fromfile(os.path.join(d, 'cc8_labels.i32'), dtype='<i4').reshape(64,64), sl8)\n"
+      "    print('[PASS] oracle scipy.ndimage cross-check (gaussian_filter, grey_erosion/dilation, label 4/8)')\n"
+      "except ImportError:\n"
+      "    print('[SKIP] exp_vision scipy.ndimage cross-check: scipy not installed')\n"
+      "print('VISION_ORACLE_PASSED')\n")))

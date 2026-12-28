@@ -1,0 +1,68 @@
+;;; tests/media/sdk_contract_mods/ffi_contracts_wire.aln -- Wire limits, span ranges, format codes and error classification.
+
+(module sdk_contract_mods.ffi_contracts_wire
+  (import result :as res)
+  (import media_ffi_common :as mc)
+  (import sdk_contract_mods.common :only (chk))
+  (export test-ffi-common-contracts)
+
+  ;; Appends a 32-bit little-endian unsigned word into sb.
+  (def- push-u32le! ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-byte!
+        (strbuf-push-byte!
+          (strbuf-push-byte! sb (fxand v 255))
+          (fxand (fxshr v 8) 255))
+        (fxand (fxshr v 16) 255))
+      (fxand (fxshr v 24) 255)))
+
+  ;; Appends a 64-bit little-endian unsigned word into sb.
+  (def- push-u64le! ((sb !strbuf) (v i64)) -> !strbuf
+    (push-u32le! (push-u32le! sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+
+  ;; Builds a 56-byte wire limits string with u64 fields (mw mh mpx mb mfr minb) and u32 fields (flags moutb).
+  (def- mk-wire-lim ((mw i64) (mh i64) (mpx i64) (mb i64) (mfr i64) (minb i64) (flags i64) (moutb i64)) -> str
+    (let* (((sb !strbuf) (push-u64le! (strbuf-new 56) mw))
+           ((sb !strbuf) (push-u64le! sb mh))
+           ((sb !strbuf) (push-u64le! sb mpx))
+           ((sb !strbuf) (push-u64le! sb mb))
+           ((sb !strbuf) (push-u64le! sb mfr))
+           ((sb !strbuf) (push-u64le! sb minb))
+           ((sb !strbuf) (push-u32le! sb flags))
+           ((sb !strbuf) (push-u32le! sb moutb)))
+      (strbuf-to-str sb)))
+
+  ;; Tests pure media_ffi_common wire-limits boundaries, span disjointness, format codes, and error classification.
+  (def test-ffi-common-contracts ((errs (list str))) -> (list str)
+    (let* ((u60-max (fx- (fxshl 1 60) 1))
+           (u60-over (fxshl 1 60))
+           (ok-u60 (mc/parse-wire-limits (mk-wire-lim 2048 2048 u60-max u60-max 16 8388608 1 8388608)))
+           (bad-u60 (mc/parse-wire-limits (mk-wire-lim 2048 2048 u60-over 16777216 16 8388608 1 8388608)))
+           (bad-mw (mc/parse-wire-limits (mk-wire-lim 4294967296 2048 4194304 16777216 16 8388608 1 8388608)))
+           (bad-flags (mc/parse-wire-limits (mk-wire-lim 2048 2048 4194304 16777216 16 8388608 3 8388608)))
+           (bad-mfr (mc/parse-wire-limits (mk-wire-lim 2048 2048 4194304 16777216 0 8388608 1 8388608)))
+           (e0 (chk (res/ok-p ok-u60) "wire-lim: 2^60-1 must pass" errs))
+           (e1 (chk (res/err-p bad-u60) "wire-lim: 2^60 must fail" e0))
+           (e2 (chk (res/err-p bad-mw) "wire-lim: >u32 max_width must fail" e1))
+           (e3 (chk (res/err-p bad-flags) "wire-lim: reserved flag bits must fail" e2))
+           (e4 (chk (res/err-p bad-mfr) "wire-lim: max_frames=0 must fail" e3))
+           (e5 (chk (and (mc/span-range-ok? 1024 64)
+                         (not (mc/span-range-ok? 0 64))
+                         (not (mc/span-range-ok? 1024 268435457))
+                         (not (mc/span-range-ok? 4294967290 10))
+                         (mc/spans-disjoint? 100 50 150 50)
+                         (not (mc/spans-disjoint? 100 50 149 50))
+                         (not (mc/spans-disjoint? 100 50 100 50)))
+                    "span range/disjoint contract mismatch" e4))
+           (e6 (chk (and (fx= (mc/probe-fmt-code 'png) 1) (fx= (mc/probe-fmt-code 'webp-ll) 2)
+                         (fx= (mc/probe-fmt-code 'webp-vp8) 3) (fx= (mc/probe-fmt-code 'jpeg) 4)
+                         (fx= (mc/probe-fmt-code 'gif) 5) (fx= (mc/probe-fmt-code 'bmp) 6)
+                         (fx= (mc/probe-fmt-code 'webp-anim) 7)
+                         (fx= (mc/classify-decode-err "unsupported format" nil) -2)
+                         (fx= (mc/classify-decode-err "ROI out of bounds" t) -1)
+                         (fx= (mc/classify-decode-err "exceeds limit" nil) -3)
+                         (fx= (mc/classify-decode-err "bad stream" nil) -4)
+                         (fx= (mc/classify-encode-err "output budget exceeded") -3)
+                         (fx= (mc/classify-encode-err "encoder error") -6))
+                    "probe/error code contract mismatch" e5)))
+      e6)))

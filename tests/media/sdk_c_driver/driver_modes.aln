@@ -1,0 +1,64 @@
+;;; tests/media/sdk_c_driver/driver_modes.aln -- Guard self-check and planted memory faults selected by --neg-* arguments.
+
+(module sdk_c_driver.driver_modes
+  (export run-neg-check)
+  (import sdk_c_driver.support :only (e-ok chk zalloc free-all ptr@))
+  (import sdk_c_driver.context :only (redzone-off redzone-bytes redzone-byte slot-cap asan-addr-poisoned-p write-canary
+          canary-ok-p redzone-ok-p poison-all-guards checked-slot-index))
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c ctx-ptr-get "sdkb_ctx_ptr_get" () -> i64)
+  (extern-c amm-shutdown "amm_shutdown" () -> i32)
+  (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
+
+  ;; Negative self-check (--neg-oob-check): proves that (a) all 5 internal DriverCtx guards and the 64-byte
+  ;; trailing redzone are ASan-poisoned when ASan is loaded, (b) canary and trailing redzone corruption is caught,
+  ;; and (c) out-of-bounds slot indices are rejected cleanly (exits 2 with zero leaked allocations).
+  (def- neg-oob-check () -> i64 (!io !ffi)
+    (let* ((ctx (ctx-ptr-get))
+           (has-asan (not (ffi-ptr-null? (ptr@ ctx 312))))
+           (asan-hit (if has-asan
+                       (and (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 328))
+                            (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 904))
+                            (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 1480))
+                            (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 2056))
+                            (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 2632))
+                            (asan-addr-poisoned-p ctx (ffi-ptr-add ctx (redzone-off)))
+                            (not (asan-addr-poisoned-p ctx (ffi-ptr-add ctx 344))))
+                       t))
+           (_ma (if (and has-asan asan-hit) (print-err "NEG_OOB_ASAN_POISON_DETECTED") nil))
+           (_u (poison-all-guards ctx 0))
+           (_c0 (ffi-write-u8 ctx 328 0))
+           (guard-caught (not (canary-ok-p ctx 328)))
+           (_r0 (write-canary ctx 328))
+           (_c1 (ffi-write-u8 ctx (redzone-off) 0))
+           (rz-caught (not (redzone-ok-p ctx (redzone-off) 0 (redzone-bytes))))
+           (_r1 (ffi-write-u8 ctx (redzone-off) (redzone-byte)))
+           (_p (poison-all-guards ctx 1))
+           (canary-caught (and guard-caught rz-caught))
+           (_mc (if canary-caught (print-err "NEG_OOB_CANARY_CAUGHT") nil))
+           (oob-hi (checked-slot-index (slot-cap)))
+           (oob-lo (checked-slot-index -1)))
+      (if (and asan-hit canary-caught (fx< oob-hi 0) (fx< oob-lo 0))
+        2
+        (progn (print-err "FAIL neg-oob: expected DriverCtx ASan/canary/slot-bounds guards to catch OOB") 0))))
+
+  ;; Planted fault (--neg-uninit-check): passes 64 uninitialised bytes to the SDK, which must branch on them. The clean
+  ;; shutdown leaves that as the only error for Memcheck to report; the process exits 0 whatever those bytes hold.
+  (def- neg-uninit-check () -> i64 (!io !ffi)
+    (let* ((in (c-malloc 64)) (ori (zalloc 1)))
+      (amm-exif in 64 ori)
+      (chk (= (amm-shutdown) (e-ok)) "shutdown")
+      (free-all (list in ori))
+      0))
+
+  ;; Planted fault (--neg-leak-check): drops the only pointer to a 40-byte block. The process itself exits 0.
+  (def- neg-leak-check () -> i64 !ffi
+    (progn (c-malloc 40) 0))
+
+  ;; Runs planted-fault mode name and returns its exit status, or -1 when name is not one.
+  (def run-neg-check ((name str)) -> i64 (!io !ffi)
+    (cond ((equal name "--neg-oob-check") (neg-oob-check))
+          ((equal name "--neg-uninit-check") (neg-uninit-check))
+          ((equal name "--neg-leak-check") (neg-leak-check))
+          (t -1))))

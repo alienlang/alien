@@ -1,0 +1,25 @@
+;;; tests/media/sdk_c_driver/driver_dispatch.aln -- Default suite order for one build profile, ending in shutdown.
+
+(module sdk_c_driver.driver_dispatch
+  (export run-default)
+  (import sdk_c_driver.support :only (e-ok chk))
+  (import sdk_c_driver.validation :only (test-abi-and-validation test-profile-decode-only))
+  (import sdk_c_driver.full_profile :only (test-profile-full post-shutdown-full pre-shutdown-meta))
+  (import sdk_c_driver.lifecycle :only (test-s1-tls-and-clean-shutdown))
+  (import sdk_c_driver.driver_checks :only (test-worker-result test-host-alloc test-diagnostic-as-input
+          test-admission-errors))
+
+  (extern-c amm-shutdown "amm_shutdown" () -> i32)
+
+  ;; Default suite: validation, profile suite, then S1 (AMM_TESTING) or a plain clean shutdown.
+  (def run-default ((png int) (vp8 int) (prof i64) (testing bool)) -> i64 (!io !ffi)
+    (progn
+      (test-worker-result)
+      (test-host-alloc)
+      (test-diagnostic-as-input png prof)
+      (test-admission-errors png prof)
+      (test-abi-and-validation png vp8)
+      (let ((psm (if (fx= prof 0) (progn (test-profile-decode-only png) 0)
+                     (progn (test-profile-full testing) (pre-shutdown-meta)))))
+        (if testing (test-s1-tls-and-clean-shutdown png) (chk (= (amm-shutdown) (e-ok)) "shutdown"))
+        (if (fx>= prof 1) (post-shutdown-full psm) 0)))))
