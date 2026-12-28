@@ -463,7 +463,12 @@
   ;; True when v is a canonical value of element type el: an f32 element holds an f64 equal to an f32 (or a NaN), and integer elements hold exact integers in their signed range.
   (def- canonical-p ((el ir/Elem) (v Val)) -> bool
     (match v
-      ((VF x) (match el ((ir/EF32) (or (not (f64= x x)) (f64= (fe/f32-round x) x))) ((ir/EF64) t) (_ nil)))
+      ((VF x)
+        (match el
+          ((ir/EF32)
+            (or (f64= x 0.0) (not (f64= x x)) (f64= (fe/f32-round x) x)))
+          ((ir/EF64) t)
+          (_ nil)))
       ((VI i) (match el
                 ((ir/EI16) (and (<= -32768 i) (<= i 32767)))
                 ((ir/EI32) (and (<= -2147483648 i) (<= i 2147483647)))
@@ -473,7 +478,22 @@
 
   ;; True when every element of v from i on is canonical for el.
   (def- all-canonical-p ((el ir/Elem) (v (vec Val)) (i i64)) -> bool
-    (or (fx>= i (vec-len v)) (and (canonical-p el (vec-ref v i)) (all-canonical-p el v (fx+ i 1)))))
+    (let ((n (vec-len v)))
+      (if (equal el (ir/EF32)) (all-canonical-f32 v i n) (all-canonical-n el v i n))))
+
+  ;; True when every element of v from i on is canonical for el, with length n.
+  (def- all-canonical-n ((el ir/Elem) (v (vec Val)) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (canonical-p el (vec-ref v i)) (all-canonical-n el v (fx+ i 1) n))))
+
+  ;; True when every VF element from i on is an f32 value (NaN counts), others fail.
+  (def- all-canonical-f32 ((v (vec Val)) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((match (vec-ref v i)
+         ((VF y) (or (f64= y 0.0) (not (f64= y y)) (f64= (fe/f32-round y) y)))
+         (_ nil))
+       (all-canonical-f32 v (fx+ i 1) n))
+      (t nil)))
 
   ;; The first region whose storage is missing, of the wrong length, or holds a noncanonical value, or "".
   (def- slab-error ((rs (list ir/Region)) (slab Slab)) -> str

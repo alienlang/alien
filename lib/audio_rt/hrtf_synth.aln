@@ -115,10 +115,25 @@
   (def- fill-sinc-itd ((dst !f64-vec) (i i64) (n i64) (d-samp f64) (acc-sum f64)) -> (pair f64-vec f64)
     (if (fx>= i n)
       (cons dst acc-sum)
-      (let* ((dt (f64- (f64 i) d-samp))
+      (let* ((c (f64->int d-samp))
+             (lo0 (fx- c 13))
+             (lo
+               (cond
+                 ((fx< lo0 0) 0)
+                 ((fx>= lo0 n) n)
+                 (t lo0)))
+             (hi0 (fx+ c 13))
+             (hi (if (fx>= hi0 n) (fx- n 1) hi0)))
+        (fill-sinc-window dst lo hi d-samp acc-sum))))
+
+  ;; Fill taps lo..hi from the zeroed buffer; outside stays +0.0 so the sum matches the full scan.
+  (def- fill-sinc-window ((dst !f64-vec) (lo i64) (hi i64) (d-samp f64) (acc-sum f64)) -> (pair f64-vec f64)
+    (if (fx> lo hi)
+      (cons dst acc-sum)
+      (let* ((dt (f64- (f64 lo) d-samp))
              (w (blackman-at dt 12.0))
              (v (if (f64= w 0.0) 0.0 (f64* (sinc dt) w))))
-        (fill-sinc-itd (f64-vec-set dst i v) (fx+ i 1) n d-samp (f64+ acc-sum v)))))
+        (fill-sinc-window (f64-vec-set dst lo v) (fx+ lo 1) hi d-samp (f64+ acc-sum v)))))
 
   ;; Scale every sample of `v` by `g`.
   (def- scale-vec ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (g f64)) -> f64-vec

@@ -31,9 +31,18 @@
   (def slice-f64 ((src f64-vec) (off i64) (n i64)) -> !f64-vec
     (copy-f64-slice (f64-vec-make n 0.0) 0 src off 0 n))
 
-  ;; Copy `src[i..n)` into `dst` one element at a time, which beats `copy-f64-slice` on the short vectors of most bands.
+  ;; Scalar tail for `clone-f64`.
+  (def- clone-f64-tail ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (clone-f64-tail src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Copy `src[i..n)` into `dst` two elements at a time, which beats `copy-f64-slice` on the short vectors of most bands.
   (def clone-f64 ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst (clone-f64 src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+    (if (fx> (fx+ i 2) n)
+      (clone-f64-tail src dst i n)
+      (let* (((d0 !f64-vec) (f64-vec-set dst i (f64-vec-ref src i))))
+        (clone-f64 src (f64-vec-set d0 (fx+ i 1) (f64-vec-ref src (fx+ i 1))) (fx+ i 2) n))))
 
   ;; Sanitize PCM sample: maps NaN to 0.0 and clamps Inf/extreme magnitudes to [-1e4, 1e4].
   (def sanitize-pcm ((x f64)) -> f64
