@@ -1,4 +1,4 @@
-;;; Host FFI, pool and open leaves.
+;;; AMPK host FFI and worker-pool arithmetic.
 
 ;; Compact unified hex validator & decoder (stops immediately at NUL/bad char; 0 OOB traps):
 ;; mode 0 = check exact n=arg hex chars + trailing NUL (0=ok, 1=bad_char, 2=len_mismatch),
@@ -45,44 +45,6 @@
                 (set! dp (+ dp 4))))
             (set! hp (+ hp 1)))
           (return 0))))))
-
-;; Handle ops under the caller lock: mode 0 allocates (handle, or 0 when full); acquire (1) and close (2) return
-;; the model pointer, or 1=invalid/2=stale/3=busy. No pointer is below 4, so tagged addresses stay valid.
-(def ampk_ffi_e3_slot_op ((slots (slice u8 mut)) (arg i64) (mode i64)) -> i64
-  (if (= mode 0)
-    (let ((i i64 0) (off i64 0))
-      (if (= arg 0) (return 0))
-      (while (and (<= (+ off 24) (len slots)) (< off 1048576))
-        (if (and (>= off 0) (<= off 1048576) (<= (+ off 24) (len slots)))
-          (if (and (= (load-u64 slots off) 0) (= (load-u32 slots (+ off 12)) 0)
-                   (= (load-u32 slots (+ off 16)) 0))
-            (let ((g i64 (load-u32 slots (+ off 8))))
-              (if (= g 0) (set! g 1))
-              (put-u32! slots (+ off 8) (bit-and g 4294967295))
-              (put-u64! slots off arg)
-              (return (bit-or (shl g 7) (+ i 1))))))
-        (set! i (+ i 1))
-        (set! off (+ off 24)))
-      (return 0)))
-  (if (<= arg 0) (return 1))
-  (let ((slot i64 (- (bit-and arg 127) 1)) (gen i64 (shr arg 7)))
-    (if (or (< slot 0) (= gen 0)) (return 1))
-    (let ((off i64 (* slot 24)))
-      (if (and (>= off 0) (<= off 1048576) (<= (+ off 24) (len slots)))
-        (let ((m i64 (load-u64 slots off))
-              (sg i64 (load-u32 slots (+ off 8)))
-              (busy i64 (load-u32 slots (+ off 12))))
-          (if (or (= m 0) (!= sg gen)) (return 2))
-          (if (!= busy 0) (return 3))
-          (if (= mode 2)
-            (progn
-              (put-u64! slots off 0)
-              (if (>= sg 16777215)
-                (put-u32! slots (+ off 16) 1)
-                (put-u32! slots (+ off 8) (bit-and (+ sg 1) 4294967295))))
-            (put-u32! slots (+ off 12) 1))
-          (return m)))
-      (return 1))))
 
 ;; Format "/sys/devices/system/cpu/cpu<id><sfx>" into out[0..cap) (cap >= 40).
 (def ampk_pool_e3_fmt_sysfs ((out (slice u8 mut)) (sfx (slice u8)) (cpu i64)) -> i64
@@ -162,35 +124,6 @@
             (set! i (+ i 1)) (set! fi8 (+ fi8 8)) (set! ci4 (+ ci4 4)))
           (return (if (and (>= picked need) (< picked n)) 1 0)))))))
 
-;; Validate ampk_open_opts (LP64 64 B: backend@12, memory_ceiling@16, disable_avail@32, policy@56).
-;; flags: bit0=policy, bit1=backend, bit2=disable_avail_check.
-;; Fails closed (-1) on short slice; otherwise 0=OK, 1=backend, 2=policy, 3=ios, 4=ceil.
-(def ampk_open_e4_validate_opts ((opts (slice u8)) (flags i64) (is-phys-ios i64)) -> i64
-  (if (< (len opts) 64) (return -1))
-  (if (and (!= (bit-and flags 2) 0) (> (load-u32 opts 12) 3)) (return 1))
-  (if (and (!= (bit-and flags 1) 0) (> (load-u32 opts 56) 1)) (return 2))
-  (if (and (!= (bit-and flags 4) 0) (!= (load-u32 opts 32) 0))
-    (progn
-      (if (!= is-phys-ios 0) (return 3))
-      (if (= (load-u64 opts 16) 0) (return 4))))
-  (return 0))
-
-;; Return 1 iff every byte in buf[0..len) is 0 (used by forward-order cursor zero-gap verifier).
-(def ampk_open_e4_mem_is_zero ((buf (slice u8))) -> i64
-  (let ((n i64 (len buf)) (i i64 0))
-    (while (< i n)
-      (if (!= (at buf i) 0) (return 0))
-      (set! i (+ i 1)))
-    (return 1)))
-
-;; Compute 64 KiB aligned static slab bounds: out24 = { aligned@0, lead@8, trail@16 }.
-(def ampk_open_e4_slab_align ((raw-p i64) (slab-sz i64) (out24 (slice u8 mut))) -> i64
-  (if (< (len out24) 24) (return 0))
-  (let ((al i64 (bit-and (+ raw-p 65535) -65536)))
-    (let ((lead i64 (- al raw-p)) (trail i64 (- (+ raw-p (+ slab-sz 65536)) (+ al slab-sz))))
-      (put-u64! out24 0 al) (put-u64! out24 8 lead) (put-u64! out24 16 trail)
-      (return 1))))
-
 ;; Pack the validated pool spin budget, letting huge stack sizes reach pthread; 0 rejects the arguments.
 (def ampk_pool_e4_init_cfg ((mem-addr i64) (eff-t i64) (stack-b i64) (avail-cpus i64)) -> i64
   (if (or (= mem-addr 0) (> eff-t 64) (!= (bit-and mem-addr 63) 0)
@@ -239,49 +172,6 @@
           (return (if (<= (+ off 4) bn) (load-u32 buf off) -1)))))
     (return -1)))
 
-;; Stream mountinfo line scanner over rbuf[0..rn) into line[0..cap) using st16 = {pos@0, llen@4, ovf@8, out_len@12}.
-;; Pass empty rbuf (rn=0) at EOF to flush any trailing non-overflow non-empty line. Returns 1 when a complete line
-;; is ready in line[0..out_len) (NUL-terminated), 0 when rbuf is exhausted or invalid.
-(def ampk_open_e6_scan_line ((rbuf (slice u8)) (line (slice u8 mut)) (st16 (slice u8 mut))) -> i64
-  (let ((rn i64 (len rbuf))
-        (cap i64 (len line)))
-    (if (or (< rn 0) (< cap 2) (< (len st16) 16) (> rn 1048576) (> cap 1048576)) (return 0))
-    (let ((pos i64 (load-u32 st16 0))
-          (llen i64 (load-u32 st16 4))
-          (ovf i64 (load-u32 st16 8)))
-      (if (= rn 0)
-        (progn
-          (put-u32! st16 4 0) (put-u32! st16 8 0)
-          (if (and (= ovf 0) (> llen 0) (< llen cap))
-            (progn
-              (put! line llen 0) (put-u32! st16 12 (bit-and llen 4294967295))
-              (return 1)))
-          (put-u32! st16 12 0)
-          (return 0)))
-      (while (< pos rn)
-        (let ((c i64 (at rbuf pos)))
-          (set! pos (+ pos 1))
-          (cond
-            ((= c 10)
-             (progn
-               (put-u32! st16 0 (bit-and pos 4294967295))
-               (put-u32! st16 4 0) (put-u32! st16 8 0)
-               (if (and (= ovf 0) (> llen 0) (< llen cap))
-                 (progn
-                   (put! line llen 0) (put-u32! st16 12 (bit-and llen 4294967295))
-                   (return 1)))
-               (set! llen 0) (set! ovf 0)))
-            ((< (+ llen 1) cap)
-             (progn
-               (if (and (>= llen 0) (< llen cap)) (put! line llen c))
-               (set! llen (+ llen 1))))
-            (t (set! ovf 1)))))
-      (put-u32! st16 0 (bit-and pos 4294967295))
-      (put-u32! st16 4 (bit-and llen 4294967295))
-      (put-u32! st16 8 (bit-and ovf 4294967295))
-      (put-u32! st16 12 0)
-      (return 0))))
-
 ;; Two-phase bounded spin-budget check:
 ;; now_ns==0 -> 0 (keep spinning), 1 (expired), or 2 (sample monotonic clock and re-call with now_ns!=0).
 ;; now_ns!=0 -> records initial *t0 when 0, returns 1 iff now_ns < *t0 or (now_ns - *t0) >= budget_ns (unsigned).
@@ -298,34 +188,6 @@
   (let ((t0 i64 (load-u64 t0-buf 0)))
     (if (= t0 0) (progn (put-u64! t0-buf 0 now-ns) (return 0)))
     (return (if (or (u< now-ns t0) (not (u< (- now-ns t0) budget-ns))) 1 0))))
-
-;; Step cgroup v2 path dir[0..cur) up one parent component, stopping at mount root dlen; returns next cur or -1.
-(def ampk_open_e7_cg_parent ((dir (slice u8)) (cur i64) (dlen i64)) -> i64
-  (let ((dn i64 (len dir)))
-    (if (or (< dlen 0) (<= cur dlen) (> cur dn) (> dn 65536)) (return -1))
-    (while (and (> cur dlen) (> cur 0) (<= cur dn))
-      (if (= (at dir (- cur 1)) 47) (break))
-      (set! cur (- cur 1)))
-    (return (if (> cur dlen) (- cur 1) cur))))
-
-;; Compute 64 KiB-aligned stack_b (io16@0) and 64 B-aligned r0_struct (io16@8) with 0 divisions.
-;; Reads mt=io16@0, rt=io16@8; clamps eff=(rt==0||rt>mt)?mt:rt; fails closed (0) on short io16 or u64 wrap.
-(def ampk_open_e8_prep_sizing ((pmin i64) (base-stack i64) (m-sz i64) (pool-sz i64)
-                               (io16 (slice u8 mut))) -> i64
-  (if (< (len io16) 16) (return 0))
-  (let ((smin i64 (if (u< base-stack pmin) pmin base-stack))
-        (mt i64 (load-u64 io16 0))
-        (rt i64 (load-u64 io16 8)))
-    (if (or (u< -65536 smin) (u< -64 m-sz) (u< -64 pool-sz)) (return 0))
-    (let ((stack-b i64 (bit-and (+ smin 65535) -65536))
-          (eff i64 (if (or (= rt 0) (u< mt rt)) mt rt))
-          (m-al i64 (bit-and (+ m-sz 63) -64))
-          (p-al i64 (bit-and (+ pool-sz 63) -64)))
-      (let ((r0 i64 (+ m-al (if (u< 1 eff) p-al 0))))
-        (if (u< r0 m-al) (return 0))
-        (put-u64! io16 0 stack-b)
-        (put-u64! io16 8 r0)
-        (return 1)))))
 
 ;; Validate media capability & argument bounds (0=OK, 1=UNSUPPORTED, 2=ARG; 0 divisions):
 ;; mode 0 = Whisper (kind==2, flag1=pcm_in, ptr_nz=hex, 1<=n<=lim),

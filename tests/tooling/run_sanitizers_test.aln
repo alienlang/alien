@@ -209,7 +209,8 @@
                      "--visibility" "hidden" "--out" (sh/path-join wd out-name))
                (if (equal qdef "") (list "--file" src) (list "--src" src "--quoted-def" qdef))
                (cond ((member (sh/basename src) (list "ampk_whisper_s.als" "ampk_ops_vision_s.als")) (list "--optimize-size" "--allow-fp-simd"))
-                     ((or (equal qdef (mlm-validator-defs))
+                     ((or (s/starts-with src "ext/ml_mobile/open/ampk_open")
+                          (equal qdef (mlm-validator-defs))
                           (equal src "ext/ml_mobile/leaves/ampk_view_leaf_s.als")
                           (equal src "ext/ml_mobile/ampk_xxh64_e11_s.als")) (list "--optimize-size"))
                      (t nil)))
@@ -880,6 +881,7 @@
                                        (append srcs (mlm-fp-objs wd (mlm-fp-names))
                                                (list (sh/path-join wd "mlm_open_native_fits.o")
                                                      (sh/path-join wd "mlm_open_native_proc.o")
+                                                     (sh/path-join wd "mlm_ampk_open_s.o")
                                                      (sh/path-join wd "mlm_metal_meta_native.o")
                                                      (sh/path-join wd "mlm_metal_e3_native.o")
                                                      (sh/path-join wd "mlm_host_e3_native.o")
@@ -978,10 +980,10 @@
                                (cons (dbm-engine-spec wd)
                                (cons (dbm-conf-spec wd)
                                (cons (mlm-fs-leaf-spec wd "ml_mobile open_native_fits.o build"
-                                                       "ext/ml_mobile/ampk_open_fits_s.als" ""
+                                                       "ext/ml_mobile/open/ampk_open_layout_s.als" ""
                                                        "mlm_open_native_fits.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile open_native_proc.o build"
-                                                       "ext/ml_mobile/ampk_open_proc_s.als" ""
+                                                       "ext/ml_mobile/open/ampk_open_proc_s.als" ""
                                                        "mlm_open_native_proc.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile metal_meta_native.o build"
                                                        "ext/ml_mobile/ampk_metal_meta_leaf_s.als" ""
@@ -990,7 +992,7 @@
                                                        "ext/ml_mobile/ampk_metal_e3_s.als" ""
                                                        "mlm_metal_e3_native.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile host_e3_native.o build"
-                                                       "ext/ml_mobile/ampk_host_e3_s.als" ""
+                                                       "ext/ml_mobile/open/ampk_host_s.als" ""
                                                        "mlm_host_e3_native.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile ampk_view_s.o build"
                                                        "ext/ml_mobile/leaves/ampk_view_leaf_s.als" ""
@@ -1024,7 +1026,9 @@
                                                "ext/ml_mobile/ampk_xxh64_e11_s.als" ""
                                                "mlm_xxh64_native.o")
                                              (mlm-fs-leaf-spec wd "ml_mobile ampk_validate_plan_s.o build"
-                                               (mlm-join-validators wd) (mlm-validator-defs) "mlm_ampk_validate_plan_s.o"))
+                                               (mlm-join-validators wd) (mlm-validator-defs) "mlm_ampk_validate_plan_s.o")
+                                             (mlm-fs-leaf-spec wd "ml_mobile ampk_open_s.o build"
+                                               "ext/ml_mobile/open/ampk_open_s.als" "" "mlm_ampk_open_s.o"))
                                        (mlm-fp-jobs wd (dbm-host-target) (mlm-fp-names))
                                        (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)

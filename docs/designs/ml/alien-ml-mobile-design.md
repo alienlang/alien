@@ -74,13 +74,15 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 ## 7. The Executor
 
 - **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,run,pool,tok,audio,image,wasm,wasi}.c`, `ampk_tier_{neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
-  - 10 zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
+  - 11 zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32).
     Every symbol is hidden except the seven C entry points of the validators:
-    - 7 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
-      - `open_native_{fits,proc}.o` and `metal_meta_native.o` from `ampk_open_{fits,proc}_s.als` and
+    - 8 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):
+      - `open_native_{fits,proc}.o` and `metal_meta_native.o` from `ext/ml_mobile/open/ampk_open_{layout,proc}_s.als` and
         `ampk_metal_meta_leaf_s.als` in `ext/ml_mobile/`.
-      - `metal_e3_native.o` and `host_e3_native.o` from `ampk_{metal,host}_e3_s.als` in the same directory.
+      - `ampk_open_s.o` runs the native open sequence and `open_native_proc.o` handles Linux headroom probing.
+        `ampk_open.c` executes the requested OS calls and reader callbacks, admits under the ledger lock and closes.
+      - `metal_e3_native.o` from `ampk_metal_e3_s.als` and `host_e3_native.o` from `open/ampk_host_s.als`.
         Apple `metal_apple_e3_native.o` uses `ext/ml_mobile/metal/ampk_metal_apple_e3_s.als`.
       - `ampk_validate_plan_s.o`, one module joined from three sources. `ext/ml_mobile/ampk_validate_plan_s.als` holds
         the C entry points of `ampk_validate.h` and `ampk_plan.h` (`ampk_validate_{prefix,tensors,plan,plan_ops,plan_full}`,

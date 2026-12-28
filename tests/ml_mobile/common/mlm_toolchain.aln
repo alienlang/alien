@@ -64,7 +64,7 @@
 
   ;; Host C linker system-library flags matching Alien --link-exe for an object compiled for `host-alien-target`.
   (def host-link-libs () -> (list str) (!io !exec)
-    (if (equal (car (host-os-arch)) "Darwin") (list "-lpthread" "-lm") (list "-pthread")))
+    (if (equal (car (host-os-arch)) "Darwin") (list "-lpthread" "-lm") (list "-pthread" "-ldl")))
 
   ;; The native architecture flags of a unit on this host for feature set feat ("" / "dotprod" / "i8mm").
   (def host-isa-feat ((feat str)) -> (list str) (!io !exec)

@@ -676,7 +676,7 @@
 ;; Pin the native tensor and pool inputs independently of the scratch differential.
 (def- native-pins () -> (list (pair str str))
   (list (cons "ext/ml_mobile/leaves/ampk_view_leaf_s.als" "f92fba10d2fb9c2c895b965b15bfb119f7595c130d145964fbcd4988203f5ace")
-        (cons "ext/ml_mobile/ampk_host_e3_s.als" "a9877c8c28a549d16dd0fc80a32fad62cdc3e952418d22488cd1c842d742310f")))
+        (cons "ext/ml_mobile/open/ampk_host_s.als" "a9877c8c28a549d16dd0fc80a32fad62cdc3e952418d22488cd1c842d742310f")))
 
 ;; Pin Q8 through q8-0-dot-row-bits and all its callees, excluding unrelated GEMV and unpacked i32 paths.
 (def- pinned-source ((path str) (src str)) -> str
@@ -685,7 +685,7 @@
      (let ((end (string-find src "  ;; Row loop for q8-0-gemv!" 0))) (if (fx> end 0) (sub src 0 end) "")))
     ((equal path "lib/ml_mobile/ampk_defs.aln") (defs-source src))
     ((equal path "ext/ml_mobile/leaves/ampk_view_leaf_s.als") (tensor-source src))
-    ((equal path "ext/ml_mobile/ampk_host_e3_s.als")
+    ((equal path "ext/ml_mobile/open/ampk_host_s.als")
      (source-group (cat src "\n") "(def ampk_pool_e11_plan " "(def ampk_pool_e11_plan " 0))
     (t src)))
 

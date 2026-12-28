@@ -2630,13 +2630,14 @@ MLM_TYPED_UNITS := cpu-tiers pool
 MLM_FS_MINOS := $(if $(DARWIN_HOST),--platform macos --minos $(MACOS_MINOS),)
 MLM_WT_TARGET := $(if $(DARWIN_HOST),aarch64-apple-none,$(MLM_FS_TARGET))
 MLM_WT_SRCS := $(MLM_DIR)/leaves/ampk_tok_e9_s.als $(MLM_DIR)/ampk_xxh64_e11_s.als
-MLM_NATIVE_TYPED := open_fits metal_meta_leaf metal_e3 host_e3
-MLM_OPEN_PROC_SRC := $(MLM_DIR)/ampk_open_proc_s.als
+MLM_NATIVE_TYPED := metal_meta_leaf metal_e3
+MLM_OPEN_DIR := $(MLM_DIR)/open
+MLM_OPEN_PROC_SRC := $(MLM_OPEN_DIR)/ampk_open_proc_s.als
 # Audit ELF on every host and preserve dead-strip metadata when emitting Mach-O.
 define MLM_TYPED_BUILD
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln \
 		--file $(1) --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) \
-		$(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/$(2).o
+		$(MLM_FS_MINOS) --visibility hidden $(3) --out $(MLM_BUILD)/$(2).o
 endef
 MLM_ISA :=
 MLM_ISA_DOTPROD :=
@@ -2719,7 +2720,7 @@ $(MLM_BUILD)/ampk_validate_plan_s.o: $(MLM_VALIDATORS) ext/ml/kernels/build_fs_l
 $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
 	$(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c \
 	$(wildcard $(MLM_DIR)/*.h $(MLM_DIR)/include/*.h) \
-	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) \
+	$(MLM_NATIVE_TYPED:%=$(MLM_DIR)/ampk_%_s.als) $(MLM_OPEN_PROC_SRC) $(addprefix $(MLM_OPEN_DIR)/,ampk_open_layout_s.als ampk_open_s.als ampk_host_s.als) \
 	$(MLM_BUILD)/ampk_validate_plan_s.o $(MLM_DIR)/ampk_run_s.als $(MLM_DIR)/ampk_scalar_s.als $(MLM_DIR)/ampk_tier_scalar_s.als \
 	$(MLM_DIR)/ampk_sample_s.als $(MLM_DIR)/build_scalar.aln $(MLM_DIR)/ampk_ops_speech_s.als $(MLM_DIR)/ampk_ops_vision_s.als $(MLM_DIR)/text/ampk_ops_text_s.als \
 	$(MLM_DIR)/ampk_ffi_state_s.als $(MLM_DIR)/build_ffi_state.aln \
@@ -2733,11 +2734,12 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_dotprod.c -o $(MLM_BUILD)/ampk_tier_dotprod.o
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
 	$(CC) $(MLM_CFLAGS) $(MLM_ISA) -frounding-math -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
-	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_open_fits_s.als,open_native_fits)
-	$(call MLM_TYPED_BUILD,$(MLM_OPEN_PROC_SRC),open_native_proc)
+	$(call MLM_TYPED_BUILD,$(MLM_OPEN_DIR)/ampk_open_layout_s.als,open_native_fits,--optimize-size)
+	$(call MLM_TYPED_BUILD,$(MLM_OPEN_PROC_SRC),open_native_proc,--optimize-size)
+	$(call MLM_TYPED_BUILD,$(MLM_OPEN_DIR)/ampk_open_s.als,ampk_open_s,--optimize-size)
 	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_metal_meta_leaf_s.als,metal_meta_native)
 	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_metal_e3_s.als,metal_e3_native)
-	$(call MLM_TYPED_BUILD,$(MLM_DIR)/ampk_host_e3_s.als,host_e3_native)
+	$(call MLM_TYPED_BUILD,$(MLM_OPEN_DIR)/ampk_host_s.als,host_e3_native)
 	build/alien-run --lib-dir lib $(MLM_DIR)/build_scalar.aln $(MLM_FP_TARGET) $(MLM_BUILD)/ampk_scalar_s.o \
 		$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),)
 	build/alien --alien-s --allow-fp-simd --target $(MLM_FP_TARGET) --hidden -Os --verify-ir \
@@ -2774,7 +2776,7 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 		$(MLM_BUILD)/open_native_fits.o $(MLM_BUILD)/open_native_proc.o $(MLM_BUILD)/metal_meta_native.o \
 		$(MLM_BUILD)/metal_e3_native.o $(MLM_BUILD)/host_e3_native.o $(MLM_BUILD)/ampk_validate_plan_s.o \
 		$(MLM_BUILD)/ampk_run_s.o $(MLM_BUILD)/ampk_scalar_s.o $(MLM_BUILD)/sample_e10_native.o $(MLM_BUILD)/ampk_ops_speech_s.o $(MLM_BUILD)/ampk_ops_vision_s.o $(MLM_BUILD)/ampk_ops_text_s.o \
-		$(MLM_BUILD)/ampk_ffi_state_s.o \
+		$(MLM_BUILD)/ampk_ffi_state_s.o $(MLM_BUILD)/ampk_open_s.o \
 		$(MLM_TYPED_UNITS:%=$(MLM_BUILD)/%.o) $(MLM_BUILD)/math_e10_native.o \
 		$(MLM_BUILD)/tok_native.o $(MLM_BUILD)/ampk_whisper_s.o $(MLM_BUILD)/xxh64_native.o
 
