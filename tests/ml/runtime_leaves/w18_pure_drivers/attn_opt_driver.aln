@@ -1,0 +1,444 @@
+;;; Checks of the 29 optimizer guard, DLRM interaction and Kimi leaves of rt_w10c_cuda_attn_opt_leaves_{a,b,c}.aln through
+;;; their C ABI: results and plans at the values that once went wrong, bit-exact optimizer steps against attn_opt_refs.als,
+;;; then hostile and random arguments. m18_w10c_cuda_attn_opt_fs_test.aln builds it, runs it as it is and under Valgrind, and
+;;; pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w18_pure_drivers.attn_opt_steps :as o)
+
+;; Parameters of a leaf with the kinds ks, named from ns: s is a byte slice, i a 64-bit word.
+(def- leaf-params ((ks (list any)) (ns (list any)) (c bool)) -> (list any)
+  (cond
+    ((null ks) nil)
+    ((and c (eq (car ks) 's))
+     (cons (list (car ns) 'c-ptr) (cons (list (sym (cat (str (car ns)) "n")) 'i64) (leaf-params (cdr ks) (cdr ns) c))))
+    (t (cons (list (car ns) (if c 'i64 'int)) (leaf-params (cdr ks) (cdr ns) c)))))
+
+;; Arguments for the C function: a slice is its address and the size its block claims.
+(def- leaf-args ((ks (list any)) (ns (list any))) -> (list any)
+  (cond
+    ((null ks) nil)
+    ((eq (car ks) 's) (cons (car ns) (cons (list 'claimed (car ns)) (leaf-args (cdr ks) (cdr ns)))))
+    (t (cons (car ns) (leaf-args (cdr ks) (cdr ns))))))
+
+;; Bytes that block p claims, for the code that leaf writes.
+(def- claimed ((p int)) -> int !ffi (k/size p))
+
+;; (leaf name "symbol" kind ...): declares the C function as name* and a function name that takes each slice as one block.
+(defmacro leaf (name symbol &rest ks)
+  (let ((ns '(a b c d e f g h p q r)) (raw (sym (cat (str name) "*"))))
+    `(progn
+       (extern-c ,raw ,symbol ,(leaf-params ks ns t) -> i64)
+       (def- ,name ,(leaf-params ks ns nil) -> int !ffi (,raw ,@(leaf-args ks ns))))))
+
+(leaf og-verb "w10c_og_classify_verb" s i)
+(leaf og-parse "w10c_og_parse_cmd" i s s i s)
+(leaf og-config "w10c_og_validate_cfg" s i i)
+(leaf og-plan "w10c_og_plan_op" i i s i s s)
+(leaf og-nonfinite "w10c_og_cpu_nonfinite" s i i)
+(leaf og-scalars "w10c_og_adamw_scalars" s s i s)
+(leaf og-adagrad "w10c_og_cpu_adagrad" s s s s s i i)
+(leaf og-advance "w10c_og_cpu_step_advance" s i i)
+(leaf og-poll-query "w10c_og_poll_query" i i i s s)
+(leaf og-poll-next "w10c_og_poll_next" i s)
+(leaf bmm-parse "w10c_ibmm_parse_verb" s s s i i i s)
+(leaf bmm-room "w10c_ibmm_capture_room" i i i i s)
+(leaf bmm-graph-ws "w10c_ibmm_graph_ws_plan" i i i i i i s s)
+(leaf bmm-eager-ws "w10c_ibmm_eager_ws_plan" i i i i i i s)
+(leaf bmm-plan "w10c_ibmm_bmm_plan" i i i i i i s s)
+(leaf bmm-chunk "w10c_ibmm_chunk_step" i i i i i i s)
+(leaf bmm-copy2d "w10c_ibmm_copy2d_plan" i i i i i i i i i s s)
+(leaf bmm-sharded "w10c_ibmm_sharded_plan" i i i i i i i i s s)
+(leaf bmm-a2a "w10c_ibmm_a2a_plan" i i s s)
+(leaf km-verb "w10c_km_classify_verb" s i s)
+(leaf km-scale-name "w10c_km_scale_name" s i s)
+(leaf km-scale-shape "w10c_km_scale_shape_ok" i i i i i i)
+(leaf km-stage "w10c_km_stage_plan" i i i i i s)
+(leaf km-fp8 "w10c_km_fp8_op_plan" i i i s s)
+(leaf km-window "w10c_km_load_window_plan" i i i i i s s)
+(leaf km-moe "w10c_km_load_moe_plan" s s s)
+(leaf km-expert "w10c_km_expert_name" i i i s)
+(leaf km-route "w10c_km_route_plan" s i s)
+(leaf km-embed "w10c_km_moe_embed_plan" i s s s)
+
+;; x rounded to a 32-bit float.
+(def- r32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; Bits of a double as the C code passes them.
+(def- bits ((x f64)) -> int (f64->bits x))
+
+;; Tensor type and flags of an operand slot, with an owner that shows aliasing. og-slot marks presence at another bit.
+(def- slot-meta ((dtype i64) (owner i64)) -> i64 (fx+ dtype (fx+ 768 (fx* 65536 owner))))
+(def- og-meta ((dtype i64) (owner i64)) -> i64 (fx+ dtype (fx+ 4096 (fx* 65536 owner))))
+
+;; An operand slot: device address, bytes, elements and meta word.
+(def- slot ((ptr int) (nbytes int) (numel int) (meta i64)) -> (list int) (list ptr nbytes numel meta))
+
+;; A block that holds the slots ss.
+(def- slots ((ss (list (list int)))) -> int !ffi (k/i64s (slot-words ss)))
+(def- slot-words ((ss (list (list int)))) -> (list int) (if (null ss) nil (append (car ss) (slot-words (cdr ss)))))
+
+;; ---------------------------------------------------------------------------
+;; Optimizer guard
+;; ---------------------------------------------------------------------------
+
+;; Every verb, an unknown one, a wrong argument count and a verb of another family.
+(def- check-og-verbs () -> bool !ffi
+  (k/each ((row (list any)) '(("GRAD_FINITE_INIT" 4 1) ("GRAD_FINITE_CHECK" 5 2) ("ADAMW_STEP_GUARDED" 14 3)
+                              ("ROWWISE_ADAGRAD_GUARDED" 12 4)
+                 ("GRAD_GUARD_STEP_ADVANCE" 7 5) ("GRAD_GUARD_SCALE_SET" 5 6) ("GRAD_FINITE_POLL_ASYNC" 4 7)
+                 ("GRAD_FINITE_POLL_READ" 4 8) ("GRAD_FINITE_POLL_WAIT" 4 9) ("GRAD_FINITE_INFO" 3 10) ("GRAD_FINITE_BAD" 4 -1)
+                 ("GRAD_FINITE_INIT" 3 -2) ("OTHER_OP" 4 0)))
+    (k/scope
+      (k/chk! (cat "guard verb " (nth 0 row)) (= (og-verb (k/bytes-of (nth 0 row)) (nth 1 row)) (nth 2 row))))))
+
+;; AdamW tokens where the last two are handle references, then validation, which fills in the bias terms.
+(def- check-og-config ((cfg int)) -> bool !ffi
+  (let ((cmd (k/buf 88)) (spans (k/u32s '(0 2 2 2 4 2 6 2 8 2 10 3 13 3 16 4 20 4 24 4 28 4 32 4))))
+    (k/chk! "AdamW tokens"
+      (and (= (og-parse 3 (k/bytes-of "10203040500.10.90.991e-80.01h:60h:70") spans 12 cmd) 1)
+           (= (ffi-read-ptr cmd 8) 10) (= (ffi-read-ptr cmd 48) 60) (= (ffi-read-ptr cmd 56) 70) (= (k/w cmd 8) 3)))
+    (k/chk! "configuration"
+      (and (= (og-config cfg 2 0) 0) (fx= (ffi-read-u8 cfg 77) 1) (= (og-config cfg 3 0) 1) (= (og-config cfg 4 0) 1)))))
+
+;; A rate of 1 + 2^-27 and a decay of 1 - 2^-27 give a factor of exactly zero, unless the product is fused.
+(def- check-unfused-decay ((cfg int)) -> bool !ffi
+  (let ((c (o/twin cfg)) (sc (k/dirty 40 90)) (e 7.450580596923828e-9))
+    (k/f64! c 0 (f64+ 1.0 e)) (k/f64! c 4 (f64- 1.0 e))
+    (k/chk! "decay is not fused" (and (= (og-scalars 0 c 0 sc) 1) (fx= (k/w32 sc 7) 0)))))
+
+;; Whether the 16-bit gradient words vs of kind have a value that is not finite.
+(def- half-nonfinite ((vs (list i64)) (kind i64)) -> int !ffi
+  (k/scope
+    (let ((g (k/buf (fx* 2 (len vs)))))
+      (k/times (i 0 (len vs)) (ffi-write-u16 g (fx* 2 i) (nth i vs)))
+      (og-nonfinite g kind (len vs)))))
+
+;; The scan for infinities and NaNs in its unrolled body and in its tail, for all three gradient types.
+(def- check-nonfinite () -> bool !ffi
+  (let* ((g (k/buf 76))
+         (halves (lambda ((h i64)) -> (list i64)
+                                  (list 16256 49024 16384 0 16128 16448 16000 48896 15360 h 16256))))
+    (k/times (i 0 19) (k/f32! g i (f64* 0.25 (f64 (fx- i 9)))))
+    (k/chk! "finite F32" (= (og-nonfinite g 0 19) 0))
+    (k/each ((row (list any)) '((0 2143289345) (7 2139095040) (8 2143289345) (15 2139095040) (16 2143289345) (18 2139095040)))
+      (k/scope
+        (let ((bad (o/twin g)))
+          (k/w32! bad (nth 0 row) (nth 1 row))
+          (k/chk! "poisoned F32" (= (og-nonfinite bad 0 19) 1)))))
+    (k/chk! "finite halves" (and (= (half-nonfinite (halves 16640) 1) 0) (= (half-nonfinite (halves 16640) 2) 0)))
+    (k/chk! "infinite BF16" (= (half-nonfinite (halves 32640) 1) 1))
+    (k/chk! "infinite F16" (= (half-nonfinite (halves 31744) 2) 1))))
+
+;; One Adagrad step of the leaf and of the reference from the same weights w, row sums s and gradient g of the given kind.
+;; Both must leave the same bytes. A scale of nil leaves the gradient alone.
+(def- check-adagrad ((what str) (cfg int) (w int) (s int) (g int) (kind i64) (inv any)) -> bool !ffi
+  (k/scope
+    (let ((w1 (o/twin w)) (s1 (o/twin s)) (w2 (o/twin w)) (s2 (o/twin s)))
+      (o/ref-adagrad! cfg w1 s1 g kind inv)
+      (k/chk! (cat what " runs")
+        (= (og-adagrad w2 g s2 cfg (k/buf 128) (if (null inv) 0 (f64->f32-bits inv)) (if (null inv) kind (fx+ kind 16))) 1))
+      (k/chk! (cat what " is bit-exact") (and (o/same-rows? w1 w2) (o/same-rows? s1 s2))))))
+
+;; Rows of 77 weights, which end between two lanes, with F32 and scaled F16 gradients. BF16 runs in the C code instead.
+(def- check-adagrad-rows ((cfg int)) -> bool !ffi
+  (let ((w (k/buf 924)) (s (k/f32s '(0.1 0.2 0.3))) (g32 (k/buf 924)) (g16 (k/buf 462)))
+    (k/times (i 0 231)
+      (k/f32! w i (r32 (f64+ 0.5 (r32 (f64* (f64 (fxmod i 17)) (r32 0.1))))))
+      (k/f32! g32 i (r32 (f64* (f64 (fx- (fxmod i 19) 9)) (r32 0.07))))
+      (ffi-write-u16 g16 (fx* 2 i) (fx+ 14336 (fxand i 63))))
+    (check-adagrad "Adagrad F32" cfg w s g32 0 0.5)
+    (check-adagrad "Adagrad F16" cfg w s g16 2 0.5)
+    (let ((any-block (o/twin cfg)))
+      (k/chk! "Adagrad leaf refuses BF16" (= (og-adagrad any-block any-block any-block any-block any-block 0 1) -1)))))
+
+;; 64 rows of 77 random gradients between 2^-8 and 2^8, whose sums depend on the order of the additions.
+(def- check-adagrad-order () -> bool !ffi
+  (k/scope
+    (let ((n 4928) (g (k/buf 19712)) (w (k/zbuf 19712)))
+      (k/times (i 0 n) (k/f32! g i (f64/ (f64 (fx- (k/below64 131072) 65536)) (f64 (fxshl 256 (k/below64 16))))))
+      (check-adagrad "Adagrad on random F32" (o/config '(0.01 0.0 0.0 0.000001 0.01) 0 64 77) w (k/zbuf 256) g 0 nil))))
+
+;; Every F16 word as the only gradient of its row, once with a weight of -0 and once with an infinite weight that decays.
+(def- check-adagrad-halves () -> bool !ffi
+  (k/scope
+    (let ((n 65536) (g (k/buf 131072)) (s (k/zbuf 262144)) (w (k/buf 262144)))
+      (k/times (i 0 n) (ffi-write-u16 g (fx* 2 i) i))
+      (k/each ((row (list any)) '((0.0 2147483648) (1.0 2139095040)))
+        (k/times (i 0 n) (k/w32! w i (nth 1 row)))
+        (check-adagrad "Adagrad on every F16" (o/config (list 1.0 0.0 0.0 1.0 (nth 0 row)) 0 n 1) w s g 2 nil)))))
+
+;; Rows of 37 mostly subnormal F16 gradients.
+(def- check-adagrad-subnormals () -> bool !ffi
+  (k/scope
+    (let ((wg (o/subnormal-rows)))
+      (check-adagrad "Adagrad on subnormal F16" (o/config '(0.01 0.0 0.0 0.000001 0.01) 0 3 37) (car wg) (k/f32s '(0.25 0.5 0.75))
+                     (cdr wg)
+                     2 0.5))))
+
+;; Short and missing buffers are refused.
+(def- check-og-refusals ((cfg int)) -> bool !ffi
+  (k/chk! "short gradient" (= (og-nonfinite (k/f32s '(-2.25)) 0 19) -1))
+  (k/chk! "scalars without a state" (= (og-scalars 0 cfg 1 (k/buf 40)) -1))
+  (k/chk! "Adagrad without buffers" (= (og-adagrad 0 0 0 cfg 0 0 0) -1))
+  (k/chk! "advance without a state" (= (og-advance 0 0 0) -1)))
+
+;; The step state after one step, and the ring of poll tickets.
+(def- check-og-state () -> bool !ffi
+  (let ((st (k/f64s '(0.0 1.0 1.0))) (ring (k/zbuf 128)) (at (k/dirty 8 90)) (next (k/dirty 24 90)))
+    (k/chk! "step state"
+      (and (= (og-advance st (bits 0.75) (bits 0.95)) 1) (f64= (ffi-read-f64 st 0) 1.0)
+           (f64< (k/magnitude (f64- (ffi-read-f64 st 8) 0.75)) 1e-12)))
+    (k/w! ring 3 3)
+    (k/chk! "poll query" (and (= (og-poll-query 3 3 1 ring at) 0) (= (k/w at 0) 3) (= (og-poll-query 2 3 1 ring at) 3)))
+    (k/chk! "next poll" (and (= (og-poll-next 15 next) 1) (k/same-words? next '(16 0 15))))))
+
+;; Plans of a check and of an AdamW step whose empty tensors share an owner.
+(def- check-og-plans ((cfg int)) -> bool !ffi
+  (let* ((plan (k/buf 80)) (flag (slot 8192 4 1 (og-meta 2 2)))
+         (check (lambda ((ptr int) (nbytes int)) -> any
+                  (og-plan 1 0 (slots (list (slot ptr nbytes 4 (og-meta 0 1)) flag)) 2 cfg plan)))
+         (empty (lambda ((owner i64)) -> any (slot 0 0 0 (og-meta 0 owner)))))
+    (k/chk! "check plan" (and (= (check 4096 16) 0) (= (k/w plan 2) 0) (= (k/w plan 3) 4)))
+    (k/chk! "check plan with too few bytes" (= (check 4096 12) -1))
+    (k/chk! "check plan without an address" (= (check 0 16) -1))
+    (k/chk! "empty tensors that alias"
+      (= (og-plan 2 0 (slots (list (empty 99) (empty 98) (empty 99) (empty 97) (slot 8192 4 1 (og-meta 2 96)) (slot 0 0 0 0)
+                                   (slot 0 0 0 0)))
+                  7 cfg plan) -3))))
+
+;; ---------------------------------------------------------------------------
+;; DLRM interaction
+;; ---------------------------------------------------------------------------
+
+;; Parses an interaction verb and the token 4096 out of ntoks, where -1 stands for tokens that did not fit.
+(def- parse-bmm ((verb str) (ntoks i64) (cmd int)) -> int !ffi
+  (bmm-parse (k/bytes-of verb) (k/bytes-of "4096") (k/u32s '(0 4)) ntoks 1 0 cmd))
+
+;; With missing tokens some verbs are left to later dispatchers, and the others are errors.
+(def- check-bmm-verbs () -> bool !ffi
+  (let ((cmd (k/buf 120)))
+    (k/chk! "prepare verb" (and (= (parse-bmm "INTERACT_BMM_PREPARE" 4 cmd) 1) (= (k/w cmd 6) 4096)))
+    (k/each ((row (list any)) '(("INTERACT_BMM_PREPARE" -1 -1) ("INTERACT_BMM_FWD" 2 -1) ("DLRM_INTERACT_FWD" -1 0)
+                                ("COPY_2D_SLICE" -1 0)
+                   ("COPY_2D_SLICE_BF16" 2 0)))
+      (k/chk! (cat "tokens of " (nth 0 row)) (= (parse-bmm (nth 0 row) (nth 1 row) cmd) (nth 2 row))))))
+
+;; Workspaces of captured graphs and of eager calls.
+(def- check-bmm-workspaces () -> bool !ffi
+  (let ((ws (k/i64s '(100 16384 8192 200 32768 16384))) (plan (k/buf 40)))
+    (k/chk! "capture room" (= (bmm-room 200 4096 4096 2 ws) 16384))
+    (k/chk! "graph workspace reused" (and (= (bmm-graph-ws 100 4096 0 0 2 0 ws plan) 0) (= (k/w plan 1) 0)))
+    (k/chk! "graph workspace promoted" (and (= (bmm-graph-ws 300 4096 4096 8192 2 0 ws plan) 1) (= (k/w plan 1) 2)))
+    (k/chk! "eager workspace aligned" (and (= (bmm-eager-ws 300 0 0 0 0 0 plan) 1) (= (k/w plan 2) 512)))))
+
+;; Forward and backward plans for a batch of 2 with 4 features of dimension 8 and 6 pairs.
+(def- check-bmm-plans () -> bool !ffi
+  (let* ((plan (k/buf 72)) (feats (slot 4096 2048 64 (slot-meta 0 1)))
+         (fwd (lambda ((numel i64) (owner i64)) -> any
+                (bmm-plan 0 0 2 4 8 6 (slots (list feats (slot 8192 64 6 (slot-meta 2 2)) (slot 12288 64 6 (slot-meta 2 3))
+                                                   (slot 16384 2048 numel (slot-meta 0 owner)))) plan)))
+         (bwd (lambda ((owner i64)) -> any
+                (bmm-plan 1 0 2 4 8 6 (slots (list feats (slot 8192 2048 28 (slot-meta 0 2))
+                                                   (slot 12288 2048 64 (slot-meta 0 owner)))) plan))))
+    (k/chk! "forward plan" (and (= (fwd 28 4) 0) (= (k/w plan 1) 128)))
+    (k/chk! "forward output aliases its input" (= (fwd 28 1) -3))
+    (k/chk! "forward output is short" (= (fwd 20 4) -3))
+    (k/chk! "backward plan" (= (bwd 3) 0))
+    (k/chk! "backward output aliases the features" (= (bwd 1) -3))
+    (k/chk! "backward output aliases the gradient" (= (bwd 2) -3))))
+
+;; Kernel launches of at most 65535 rows, up to the largest batch and past the largest offset.
+(def- check-bmm-chunks () -> bool !ffi
+  (let ((ch (k/buf 32)) (big 1125899906842624))
+    (k/chk! "first chunk" (and (= (bmm-chunk 0 70000 4 8 6 4 ch) 1) (= (k/w ch 0) 65535)))
+    (k/chk! "last chunk of 2^31 - 1 rows" (and (= (bmm-chunk 2147450880 2147483647 1 1 0 4 ch) 1) (= (k/w ch 0) 32767)))
+    (k/chk! "chunk offset overflows" (= (bmm-chunk big (fx+ big 1) 1048576 1 0 4 ch) -1))))
+
+;; Slice copies, sharded packing and the all-to-all exchange, with a tensor of 2^63 bytes per rank and a short one.
+(def- check-bmm-transfers () -> bool !ffi
+  (let* ((plan (k/buf 56)) (one (f64->f32-bits 1.0))
+         (two (lambda ((nbytes int) (numel int)) -> any (slots (list (slot 4096 nbytes numel (slot-meta 0 1))
+                                                                     (slot 16384 nbytes numel (slot-meta 0 2))))))
+         (xs (two 4096 1024)))
+    (k/chk! "slice copy" (and (= (bmm-copy2d 0 4 16 0 16 0 8 one 1 xs plan) 0) (= (k/w plan 0) 1)))
+    (k/chk! "sharded pack" (and (= (bmm-sharded 1 2 4 2 8 4 0 one xs plan) 0) (= (k/w plan 2) 1)))
+    (k/chk! "all-to-all" (and (= (bmm-a2a 4 1 xs plan) 0) (= (k/w plan 5) 1024) (= (k/w plan 6) 7)))
+    (k/chk! "all-to-all overflows" (= (bmm-a2a 3 0 (two (k/u64max) 6917529027641081856) plan) -1))
+    (k/chk! "all-to-all with too few bytes" (= (bmm-a2a 3 0 (two 256 300) plan) -1))))
+
+;; ---------------------------------------------------------------------------
+;; Kimi FP8
+;; ---------------------------------------------------------------------------
+
+;; Verbs, tensor names, scale shapes and staging.
+(def- check-km-names () -> bool !ffi
+  (let ((args (k/dirty 8 90)) (name (k/buf 64)) (expert (k/buf 128)) (plan (k/buf 64)))
+    (k/chk! "route verb" (and (= (km-verb (k/bytes-of "KIMI_ROUTE") 14 args) 5) (= (k/w args 0) 11)))
+    (k/chk! "scale name" (and (= (km-scale-name (k/bytes-of "a.weight") 2 name) 18)
+                              (equal (k/cstr-at name 64) "a.weight_scale_inv")))
+    (k/chk! "scale shapes" (and (= (km-scale-shape 257 128 0 2 3 1) 1) (= (km-scale-shape 257 128 0 2 2 1) 0)))
+    (k/chk! "stage plan" (and (= (km-stage 128 128 0 256 1 plan) 1) (= (k/w plan 4) 2) (= (k/w plan 7) 32)))
+    (k/chk! "stage plan with negative work" (= (km-stage 0 4294967296 0 8589934592 0 plan) 0))
+    (k/chk! "expert name"
+      (and (> (km-expert 7 42 2 expert) 0) (equal (k/cstr-at expert 128) "model.layers.7.mlp.experts.42.down_proj.weight")))))
+
+;; Conversion of a 128 by 128 FP8 tensor to BF16: a host tensor, a missing address and an output of 2 bytes are refused.
+(def- check-km-fp8 () -> bool !ffi
+  (let* ((plan (k/buf 80)) (u8 (fx+ 9 768))
+         (run (lambda ((ptr i64) (meta i64) (nbytes i64)) -> any
+                (km-fp8 0 128 128 (slots (list (slot ptr 16384 16384 meta) (slot 36864 64 1 768) (slot 40960 nbytes 16384 776)))
+                        plan))))
+    (k/chk! "FP8 plan" (and (= (run 4096 u8 32768) 0) (= (k/w plan 0) 1) (= (k/w plan 1) 0)))
+    (k/chk! "FP8 plan of a host tensor" (= (run 4096 (fx+ 9 512) 32768) -2))
+    (k/chk! "FP8 plan without an address" (= (run 0 u8 32768) -2))
+    (k/chk! "FP8 plan with a short output" (= (run 4096 u8 2) -2))))
+
+;; Plans a window of rows by cols at element off of the tensor s.
+(def- window ((rows i64) (cols i64) (off int) (s (list int)) (plan int)) -> int !ffi
+  (km-window 0 rows 0 cols off (slots (list s)) plan))
+
+;; A window of a BF16 tensor. Offsets and addresses that wrap, no address and a host tensor are refused.
+(def- check-km-windows () -> bool !ffi
+  (let ((plan (k/buf 80)))
+    (k/chk! "window plan" (and (= (window 128 128 0 (slot 40960 32768 16384 776) plan) 1) (= (k/w plan 6) 16)))
+    (k/each ((row (list any)) (list (list "window offset wraps" 4 4 2305843009213693952
+                                          (slot 40960 32768 4611686018427387904 768))
+                       (list "window address wraps to zero" 4 4 8 (slot 18446744073709551600 32768 16384 776))
+                       (list "window end wraps" 4 4 8 (slot 18446744073709551584 32768 16384 776))
+                       (list "window without an address" 128 128 0 (slot 0 32768 16384 768))
+                       (list "window of a host tensor" 128 128 0 (slot 40960 32768 16384 520))))
+      (k/chk! (nth 0 row) (= (window (nth 1 row) (nth 2 row) (nth 3 row) (nth 4 row) plan) 0)))))
+
+;; Loading of experts, routing and embedding. Routing refuses results that overlap each other or the logits.
+(def- check-km-plans () -> bool !ffi
+  (let* ((plan (k/buf 80)) (dims (k/i64s '(4 16 4 2 4 1)))
+         (route (lambda ((weights i64)) -> any
+                  (km-route dims (bits 2.5) (slots (list (slot 4096 1024 64 768) (slot 8192 1024 16 768) (slot 12288 1024 16 770)
+                                                         (slot weights 1024 16 768)))))))
+    (k/chk! "expert load plan"
+      (and (= (km-moe (k/i64s '(0 2 0 128 0 256 128))
+                      (slots (list (slot 65536 65536 16384 771) (slot 196608 65536 16384 768) (slot 327680 65536 16384 771)
+                                   (slot 458752 65536 16384 768))) plan) 0)
+           (= (k/w plan 0) 4096)))
+    (k/chk! "route plan" (= (route 16384) 0))
+    (k/chk! "route weights overlap the indices" (= (route 12288) -2))
+    (k/chk! "route weights overlap the logits" (= (route 4096) -2))
+    (k/chk! "embedding plan"
+      (and (= (km-embed 4 (k/i64s '(4 16 0 32)) (slots (list (slot 4096 2048 512 776) (slot 12288 64 4 770)
+                                                             (slot 16384 256 64 776))) plan) 0)
+           (= (k/w plan 7) 2)))))
+
+;; ---------------------------------------------------------------------------
+;; Hostile and random arguments
+;; ---------------------------------------------------------------------------
+
+;; Every leaf with no buffer at all, a length of -1 and the ends of the integer range.
+(def- check-hostile () -> bool !ffi
+  (let ((lo (k/imin)) (hi (k/imax)))
+    (og-verb* 0 -1 -5) (og-parse* 3 0 -1 0 -1 -1 0 -1) (og-config* 0 -1 0 0) (og-plan* 2 1 0 -1 7 0 -1 0 -1)
+    (og-nonfinite* 0 -1 0 hi) (og-scalars* 0 -1 0 -1 3 0 -1) (og-adagrad* 0 -1 0 -1 0 -1 0 -1 0 -1 0 0) (og-advance* 0 -1 0 0)
+    (og-poll-query* lo hi 1 0 -1 0 -1) (og-poll-next* hi 0 -1)
+    (bmm-parse* 0 -1 0 -1 0 -1 -1 0 0 0 -1) (bmm-room* 0 0 0 33 0 -1) (bmm-graph-ws* 0 hi 0 0 -1 -1 0 -1 0 -1)
+    (bmm-eager-ws* hi 0 0 0 0 0 0 -1) (bmm-plan* 0 0 hi hi 1 0 0 -1 0 -1) (bmm-chunk* -1 10 4 8 6 4 0 -1)
+    (bmm-copy2d* 0 hi hi 0 0 0 1 2139095040 1 0 -1 0 -1) (bmm-sharded* 1 65536 1 1 1 1 0 2143289345 0 -1 0 -1) 
+    (bmm-a2a* 0 -1 0 -1 0 -1)
+    (km-verb* 0 -1 -1 0 -1) (km-scale-name* 0 hi 2 0 -1) (km-scale-shape* hi hi 0 2 1 1) (km-stage* hi hi 0 128 1 0 -1)
+    (km-fp8* 1 hi 128 0 -1 0 -1) (km-window* 0 hi 0 4 hi 0 -1 0 -1) (km-moe* 0 -1 0 -1 0 -1) (km-expert* -1 hi 9 0 -1)
+    (km-route* 0 -1 lo 0 -1) (km-embed* 99 0 -1 0 -1 0 -1)
+    t))
+
+;; A random block of up to hi bytes. One in eight claims a negative length and one in eight is empty.
+(def- span ((hi i64)) -> int !ffi
+  (let* ((r (k/next64)) (low (k/low8 r)))
+    (k/claiming (cond ((fx= (fxand low 7) 0) (fx- -1 (fxand low 31))) ((fx= (fxand low 7) 1) 0) (t (mod r (fx+ hi 1)))))))
+
+;; Bits of v from bit at on, under the mask m.
+(def- field ((v int) (at i64) (m i64)) -> i64 (fxand (fxshr (k/low32 v) at) m))
+
+;; Round it of the optimizer leaves with the random words a and b.
+(def- fuzz-og ((it i64) (a int) (b int)) -> bool !ffi
+  (og-verb (span 32) (field a 0 31))
+  (og-parse (fx+ (fxmod it 9) 1) (span 128) (span 128) (field a 0 15) (span 100))
+  (og-config (span 96) (fxmod it 6) (fxand it 1))
+  (og-plan (fxmod it 7) (fxand it 1) (span 256) (fx+ (fxmod it 7) 1) (span 96) (span 96))
+  (og-nonfinite (span 128) (fxmod it 3) (fx- (field a 0 63) 4))
+  (og-scalars (span 32) (span 96) (fxand it 3) (span 48))
+  (let ((both (k/claiming 160)))
+    (og-adagrad* both (k/below64 129) (span 128) 128 (k/claiming 64) 64 (k/claiming 96) (k/below64 97) both (k/below64 161) a
+                 (fxand it 31)))
+  (og-advance (span 32) a b)
+  (og-poll-query a b (fxand it 1) (span 144) (span 16))
+  (og-poll-next a (span 32))
+  t)
+
+;; Round it of the interaction leaves with the random words a to d.
+(def- fuzz-bmm ((it i64) (a int) (b int) (c int) (d int)) -> bool !ffi
+  (let ((odd (fxand it 1)))
+    (bmm-parse (span 32) (span 128) (span 128) (field a 0 15) (field b 0 7) c (span 140))
+    (bmm-room a b c (fx- (fxmod it 36) 2) (span 512))
+    (bmm-graph-ws a b c d (fx- (fxmod it 34) 1) (fx- (fxmod it 36) 1) (span 512) (span 64))
+    (bmm-eager-ws a b c odd (fxand (fxshr it 1) 1) (fx- (fxmod it 35) 1) (span 64))
+    (bmm-plan odd (fx* 4 (fxand it 2)) (field a 0 127) (field b 0 127) (field c 0 127) (field d 0 127) (span 160) (span 96))
+    (bmm-chunk (field a 0 63) (field b 0 127) (field c 0 31) (field d 0 31) (fxand it 31) (fx+ 2 (fx* 2 odd)) (span 48))
+    (bmm-copy2d (fx* 8 odd) (field a 0 31) (field b 0 63) (field c 0 31) (field d 0 63) (fxand it 31) (field a 8 31) b odd
+                (span 96) (span 80))
+    (bmm-sharded odd (field a 0 15) (field b 0 31) (field c 0 15) (field d 0 15) (field a 8 63) (field b 8 15) c (span 96)
+                 (span 80))
+    (bmm-a2a (fx- (field a 0 15) 2) (fx- (field b 0 15) 2) (span 96) (span 80))
+    t))
+
+;; Round it of the Kimi leaves with the random words a to d.
+(def- fuzz-km ((it i64) (a int) (b int) (c int) (d int)) -> bool !ffi
+  (km-verb (span 32) (field a 0 31) (span 16))
+  (km-scale-name (span 64) (fxand it 3) (span 80))
+  (km-scale-shape a b (fxand it 3) (fxand it 3) c d)
+  (km-stage a b c d (fxand it 1) (span 80))
+  (km-fp8 (fxand it 1) (field a 0 1023) (field b 0 1023) (span 160) (span 96))
+  (km-window (field a 0 255) (field b 0 255) (field c 0 255) (field d 0 255) (fxand it 63) (span 48) (span 96))
+  (km-moe (span 72) (span 160) (span 96))
+  (km-expert (field a 0 255) (field b 0 255) (fxmod it 4) (span 100))
+  (km-route (span 64) a (span 160))
+  (km-embed (fxmod it 6) (span 64) (span 320) (span 96))
+  t)
+
+;; 2000 rounds over all 29 leaves. Every slice is a block of the size it claims, so Valgrind sees any access outside.
+(def- check-fuzz () -> bool !ffi
+  (k/seed64! 11400714819323198485)
+  (k/times (it 0 2000)
+    (k/scope
+      (let* ((a (k/next-i64)) (b (k/next-i64)) (c (k/next-i64)) (d (k/next-i64)))
+        (fuzz-og it a b)
+        (fuzz-bmm it a b c d)
+        (fuzz-km it a b c d)))))
+
+;; Every group in turn. The runner pins the count in the last line.
+(def main () -> i64 (!io !ffi)
+  (k/scope
+    (let ((cfg (o/config '(0.001 0.75 0.95 1e-8 0.01) 3 3 77)))
+      (check-og-verbs)
+      (check-og-config cfg)
+      (check-unfused-decay cfg)
+      (check-nonfinite)
+      (check-adagrad-rows cfg)
+      (check-og-refusals cfg)
+      (check-og-state)
+      (check-og-plans cfg)
+      (check-adagrad-order)
+      (check-adagrad-halves)
+      (check-adagrad-subnormals)))
+  (k/scope
+    (check-bmm-verbs)
+    (check-bmm-workspaces)
+    (check-bmm-plans)
+    (check-bmm-chunks)
+    (check-bmm-transfers))
+  (k/scope
+    (check-km-names)
+    (check-km-fp8)
+    (check-km-windows)
+    (check-km-plans))
+  (check-hostile)
+  (check-fuzz)
+  (print (cat "ATTN_OPT_LEAVES_OK checks=" (str (k/checks))))
+  0)

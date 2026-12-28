@@ -97,6 +97,7 @@
     (let ((r (assoc c '(("void" . void) ("bool" . bool) ("int" . i32) ("unsigned" . u32) ("uint32_t" . u32) ("int64_t" . i64)
                         ("uint64_t" . u64) ("size_t" . u64) ("unsigned long long" . u64) ("float" . f32) ("CUdeviceptr" . u64)
                         ("ncclResult_t" . i32) ("ncclDataType_t" . i32) ("ncclComm_t" . c-ptr) ("CUstream" . c-ptr) ("CUevent" . c-ptr)
+                        ("CUmodule" . c-ptr) ("RtDtype" . i32) ("int32_t" . i32)
                         ("CUfunction" . c-ptr) ("CUresult" . i32) ("cublasStatus_t" . i32) ("RtLtEpilogue" . i32) ("RtLtHandle" . c-ptr)
                         ("RtLtOp" . c-ptr) ("RtLtLayout" . c-ptr) ("RtLtPreference" . c-ptr)))))
       (cond (r (cdr r)) ((equal (sub c (fx- (len c) 1) (len c)) "*") 'c-ptr) (t (error (cat "c_abi: no FFI type for " c))))))

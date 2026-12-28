@@ -55,7 +55,13 @@
       "RtFp8CacheKey.n" "RtFp8CacheKey.k" "RtFp8CacheKey.a_cu_dt" "RtFp8CacheKey.b_cu_dt" "RtFp8CacheKey.c_cu_dt"
       "RtFp8CacheKey.d_cu_dt" "RtSlot.is_cuda" "RtSlot.dtype" "RtSlot.dev_ptr" "RtSlot.in_use" "RtSlot.gen"
       "RtSlot.numel" "RtSlot.nbytes" "RtSlot.alloc_bytes" "RtSlot.host_ptr" "RtFp8ScratchNode.ptr"
-      "RtFp8ScratchNode.bytes"))
+      "RtFp8ScratchNode.bytes" "RtState.sm_arch" "RtState.cublas.loaded" "RtState.cublas.handle"
+      "RtState.cublas.cublasGemmStridedBatchedEx" "RtState.cu.sampling_teardown" "RtState.cu.cuModuleLoadDataEx"
+      "RtState.cu.cuModuleUnload" "RtState.cu.cuModuleGetFunction" "RtState.cu.cuMemsetD32Async"
+      "RtState.cu.cuMemcpyDtoDAsync_v2" "RtState.cu.cuMemAlloc_v2" "RtState.cu.cuMemFree_v2" "RtState.cu.cuStreamSynchronize"
+      "RtState.cu.cuEventCreate" "RtState.cu.cuEventDestroy_v2" "RtOgCfg.inv_lit" "RtOgCfg.has_inv_lit" "RtOgAdamArgs.p"
+      "RtOgAdamArgs.g" "RtOgAdamArgs.m" "RtOgAdamArgs.v" "RtOgAdamArgs.flag" "RtOgAdamArgs.state" "RtOgAdamArgs.inv"
+      "RtOgAdagradArgs.w" "RtOgAdagradArgs.g" "RtOgAdagradArgs.s" "RtOgAdagradArgs.flag"))
 
   ;; C constants the drivers use.
   (def- const-rows () -> (list str)
@@ -65,7 +71,8 @@
       "RT_LT_GELU" "RT_LT_GELU_BIAS" "RT_LT_SILU" "RT_LT_SILU_BIAS" "RT_LT_BGRADB" "RT_LT_DRELU_BGRAD"
       "RT_SYM_MODE_ON" "RT_SYM_MODE_OFF" "RT_SYM_MODE_AUTO" "RT_FP8_LT_OUTER_VEC_VER" "DT_F32" "RT_LT_RELU_AUX_BIAS"
       "RT_LT_DESC_AUX_LD" "RT_LT_DESC_BIAS_POINTER" "RT_LT_DESC_AUX_POINTER" "RT_LT_BGRADA" "FE_INVALID"
-      "FE_ALL_EXCEPT" "RT_SYM_STATS_N" "DT_I64" "NAME_MAX + 1" "sizeof(RtCudaGraph)" "sizeof(RtLtAlgo)"
+      "FE_ALL_EXCEPT" "RT_SYM_STATS_N" "DT_I64" "DT_I32" "DT_F64" "DT_F16" "DT_U8" "NAME_MAX + 1"
+      "sizeof(RtCudaGraph)" "sizeof(RtLtAlgo)"
       "sizeof(RtLtStreamBufs)" "sizeof(RtLtTbktState)" "sizeof(RtLtReapOut)" "sizeof(RtLtEntry)"
       "sizeof(RtLtHeuristic)" "sizeof(RtLtKey)" "sizeof(RtLtSweepState)" "sizeof(RtLtDescGeom)" "sizeof(RtLtVerbOut)"
       "sizeof(RtLtDescAttr)" "sizeof(RtLtDescLay)" "sizeof(RtLtFamily)" "sizeof(RtFp8PoolState)"
@@ -73,7 +80,8 @@
       "sizeof(RtFp4LtEntry)" "sizeof(RtLtLeaseCore)" "sizeof(RtLtTokSpan)" "sizeof(RtFp8CacheKey)"
       "sizeof(struct RtCublasLt)" "sizeof(RtState)" "sizeof(RtSlot)" "sizeof(RtFp8ScratchNode)"
       "sizeof(RtFp8LtEngine)" "sizeof(RtLtScratch)" "sizeof(RtDistGroup)" "sizeof(RtNcclP2pApi)" "sizeof(RtPathRef)"
-      "sizeof(k_rt_rv2_fns[0])" "sizeof(k_rt_rv2_fns)" "sizeof(CudaApi)"))
+      "sizeof(k_rt_rv2_fns[0])" "sizeof(k_rt_rv2_fns)" "sizeof(CudaApi)" "sizeof(RtOgCfg)"
+      "sizeof(RtOgAdamArgs)" "sizeof(RtOgAdagradArgs)"))
 
   ;; Objects of the runtime whose address a driver needs.
   (def- object-rows () -> (list str) '("&g_nccl_p2p" "k_rt_rv2_fns"))
@@ -107,6 +115,24 @@
       ("rt_fp8_alloc_prep_nt" "bool"
        ("RtState *" "RtFp8LtEngine *" "CUstream" "RtFp8StreamSlot *" "const RtFp8GemmDesc *" "const RtFp8PlanOut *" "int"
         "uint64_t *" "bool" "uint64_t" "CUdeviceptr *" "CUdeviceptr *" "CUdeviceptr *" "char *" "char *" "size_t"))
+      ("rt_og_try_dispatch" "int"
+       ("RtState *" "const char *" "char **" "int" "char *" "size_t" "char *" "char *" "size_t"))
+      ("rt_cuda_interact_bmm_try_dispatch" "int"
+       ("RtState *" "const char *" "char **" "int" "char *" "size_t" "char *" "char *" "size_t"))
+      ("rt_cuda_kimi_try_dispatch" "int"
+       ("RtState *" "const char *" "char **" "int" "char *" "size_t" "char *" "char *" "size_t"))
+      ("rt_og_adamw" "bool" ("RtState *" "const RtOgAdamArgs *" "const RtOgCfg *" "uint64_t *" "char *" "char *" "size_t"))
+      ("rt_og_adagrad" "bool" ("RtState *" "const RtOgAdagradArgs *" "const RtOgCfg *" "uint64_t *" "char *" "char *" "size_t"))
+      ("rt_interact_bmm_fwd" "bool"
+       ("RtState *" "RtDtype" "RtSlot *" "RtSlot *" "RtSlot *" "RtSlot *" "int32_t" "int32_t" "int32_t" "int32_t" "char *" "char *"
+        "size_t"))
+      ("rt_interact_bmm_bwd" "bool"
+       ("RtState *" "RtDtype" "RtSlot *" "RtSlot *" "RtSlot *" "int32_t" "int32_t" "int32_t" "int32_t" "char *" "char *" "size_t"))
+      ("rt_interact_bmm_copy_2d_slice_scaled" "bool"
+       ("RtState *" "RtDtype" "RtSlot *" "RtSlot *" "int32_t" "int64_t" "int64_t" "int64_t" "int64_t" "int32_t" "float" "bool"
+        "char *" "char *" "size_t"))
+      ("rt_og_chain_teardown" "void" ("RtState *")) ("rt_cuda_interact_bmm_teardown" "void" ("void *"))
+      ("rt_km_cleanup" "void" ("RtState *"))
       ("alien_time_candidate" "float"
        ("RtState *" "const RtLtStreamBufs *" "const RtLtEntry *" "RtSlot *const *" "const RtLtHeuristic *" "CUevent" "CUevent"))
       ("alien_exec_launch" "int"
@@ -140,6 +166,14 @@
       ("RtState.cu.cuEventElapsedTime" "CUresult" ("float *" "CUevent" "CUevent"))
       ("RtState.cu.cuLaunchKernel" "CUresult"
        ("CUfunction" "unsigned" "unsigned" "unsigned" "unsigned" "unsigned" "unsigned" "unsigned" "CUstream" "void **" "void **"))
+      ("RtState.cu.cuModuleLoadDataEx" "CUresult" ("CUmodule *" "const void *" "unsigned" "CUjit_option *" "void **"))
+      ("RtState.cu.cuModuleUnload" "CUresult" ("CUmodule"))
+      ("RtState.cu.cuModuleGetFunction" "CUresult" ("CUfunction *" "CUmodule" "const char *"))
+      ("RtState.cu.cuMemsetD32Async" "CUresult" ("CUdeviceptr" "unsigned" "size_t" "CUstream"))
+      ("RtState.cu.cuMemcpyDtoDAsync_v2" "CUresult" ("CUdeviceptr" "CUdeviceptr" "size_t" "CUstream"))
+      ("RtState.cu.cuMemAlloc_v2" "CUresult" ("CUdeviceptr *" "size_t")) ("RtState.cu.cuMemFree_v2" "CUresult" ("CUdeviceptr"))
+      ("RtState.cu.cuStreamSynchronize" "CUresult" ("CUstream"))
+      ("RtState.cu.cuEventCreate" "CUresult" ("CUevent *" "unsigned")) ("RtState.cu.cuEventDestroy_v2" "CUresult" ("CUevent"))
       ("struct RtCublasLt.event_query" "CUresult" ("CUevent"))
       ("struct RtCublasLt.matmul" "cublasStatus_t"
        ("RtLtHandle" "RtLtOp" "const void *" "const void *" "RtLtLayout" "const void *" "RtLtLayout" "const void *" "const void *"

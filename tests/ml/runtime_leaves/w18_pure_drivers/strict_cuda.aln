@@ -1,0 +1,244 @@
+;;; A strict stand-in for the CUDA driver and cuBLAS functions that the runtime calls through its session. It gives out
+;;; addresses and handles that are no host addresses and accepts nothing else: a kernel must come from a live module, every
+;;; device address must lie in a block that was granted or allocated, and each kernel parameter is read through its own cell,
+;;; with the size its kernel declares. A violation ends the process.
+;;;
+;;; The state is in tallies, which callbacks from C can reach.
+
+(module w18_pure_drivers.strict_cuda
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w18_pure_drivers.c_abi :as c)
+  (export install! grant! launches products memsets copies waits trace settled?)
+
+  ;; Kernels by name with the kinds of their parameters: p a device address, z one that may be null, i and f 32 bits, q and d
+  ;; 64 bits. No test launches a kernel without kinds.
+  (def- kernels () -> (list (pair str str))
+    '(("alien_og_finite_check" . "pqqiiip") ("alien_og_adamw" . "ppppqipzzzfiidddffffffff") ("alien_og_adagrad" . "")
+      ("alien_og_step_advance" . "") ("alien_bmm_triu_pack_f32" . "pppppiiii") ("alien_bmm_triu_pack_bf16" . "")
+      ("alien_bmm_triu_unpack_sym_f32" . "ppiiii") ("alien_bmm_triu_unpack_sym_bf16" . "")
+      ("alien_bmm_add_dense_skip_f32" . "ppiiii")
+      ("alien_bmm_add_dense_skip_bf16" . "") ("alien_copy_2d_slice_scaled_f32" . "ppiqqqqif")
+      ("alien_copy_2d_slice_scaled_bf16" . "")
+      ("alien_sharded_unpack_f32" . "") ("alien_sharded_unpack_bf16" . "") ("alien_sharded_pack_scaled_f32" . "")
+      ("alien_sharded_pack_scaled_bf16" . "")))
+
+  ;; Calls accepted so far, by kind.
+  (def launches () -> int !ffi (k/tally 0))
+  ;; Products.
+  (def products () -> int !ffi (k/tally 1))
+  ;; Fills.
+  (def memsets () -> int !ffi (k/tally 2))
+  ;; Copies between device blocks.
+  (def copies () -> int !ffi (k/tally 3))
+  ;; Waits for a stream.
+  (def waits () -> int !ffi (k/tally 4))
+  ;; A hash over every call and its arguments without the host addresses. Equal traces have equal hashes.
+  (def trace () -> int !ffi (k/tally 5))
+
+  ;; Adds v to the hash.
+  (def- note! ((v int)) -> int !ffi (k/tally! 5 (mod (+ (* (k/tally 5) 1000003) v) 2305843009213693951)))
+
+  ;; Counts a call of kind i after its arguments were checked. The result is CUDA_SUCCESS.
+  (def- done! ((i i64)) -> i64 !ffi (progn (note! i) (k/tally! i (+ (k/tally i) 1)) 0))
+
+  ;; The table of device blocks with an address and a size each. Tally 7 is their number. A tally is a signed word, so tally 6
+  ;; has the address of the table less 2^63, which fits for every address, also one with a tag in its top byte.
+  (def- blocks () -> int !ffi (+ (k/tally 6) 9223372036854775808))
+  ;; Makes the block at p that table.
+  (def- blocks! ((p int)) -> int !ffi (k/tally! 6 (- p 9223372036854775808)))
+
+  ;; Adds the n bytes at device address p to the table and returns p.
+  (def- add-block! ((p int) (n int)) -> int !ffi
+    (let ((i (k/low8 (k/tally 7))))
+      (k/hook-chk! "room for device blocks" (fx< i 64))
+      (k/w! (blocks) (fx* 2 i) p)
+      (k/w! (blocks) (fx+ (fx* 2 i) 1) n)
+      (k/tally! 7 (fx+ i 1))
+      p))
+
+  ;; Lets kernels use the n bytes from device address p on.
+  (def grant! ((p int) (n int)) -> int !ffi (add-block! p n))
+
+  ;; Index below i of the device block that holds the n bytes at p, or -1.
+  (def- block-of ((table int) (i i64) (p int) (n int)) -> i64 !ffi
+    (if (fx= i 0) -1
+      (let ((at (ffi-read-ptr table (fx* 16 (fx- i 1)))))
+        (if (and (<= at p) (<= (+ p n) (+ at (k/w table (fx- (fx* 2 i) 1))))) (fx- i 1) (block-of table (fx- i 1) p n)))))
+
+  ;; Checks n device bytes at p and adds the address to the hash.
+  (def- device! ((what str) (p int) (n int)) -> int !ffi
+    (k/hook-chk! what (and (> n 0) (fx>= (block-of (blocks) (k/low8 (k/tally 7)) p n) 0)))
+    (note! p))
+
+  ;; Checks that p can be a host address: outside every device block and above the first 64 KB, which no process maps.
+  (def- host! ((what str) (p int)) -> bool !ffi
+    (k/hook-chk! what (and (>= p 65536) (fx< (block-of (blocks) (k/low8 (k/tally 7)) p 1) 0))))
+
+  ;; Handles: module m, or event e, is a multiple of 65536 past its base. Tallies 8 and 9 have the bits of the live ones, 10
+  ;; and 11 how many were made.
+  (def- module-base () -> i64 93458488360960)
+  ;; Base of the events.
+  (def- event-base () -> i64 112150186033152)
+
+  ;; Number of handle h of the kind at base, which must be live. live is the tally with its bits.
+  (def- number-of ((what str) (h int) (base i64) (live i64)) -> i64 !ffi
+    (let ((i (if (and (>= h base) (< h (+ base 3932160)) (= (mod h 65536) 0)) (k/low32 (/ (- h base) 65536)) 60)))
+      (k/hook-chk! what (and (fx< i 60) (= (mod (u64-shr (k/tally live) i) 2) 1)))
+      i))
+
+  ;; Makes a handle of the kind at base and stores it at out.
+  (def- make! ((out int) (base i64) (live i64) (made i64)) -> i64 !ffi
+    (let ((i (k/low32 (k/tally made))))
+      (host! "cell for a new handle" out)
+      (k/hook-chk! "room for handles" (fx< i 60))
+      (k/tally! made (fx+ i 1))
+      (k/tally! live (+ (k/tally live) (u64-shl 1 i)))
+      (ffi-write-u64 out 0 (fx+ base (fx* 65536 i)))
+      (note! i)
+      0))
+
+  ;; Ends a live handle.
+  (def- end! ((what str) (h int) (base i64) (live i64)) -> i64 !ffi
+    (let ((i (number-of what h base live)))
+      (k/tally! live (- (k/tally live) (u64-shl 1 i)))
+      (note! i)
+      0))
+
+  ;; Loads a module from an image without options.
+  (def- on-load ((out int) (image int) (n i64) (opts int) (vals int)) -> i64 !ffi
+    (host! "module image" image)
+    (k/hook-chk! "module options" (and (fx= n 0) (= opts 0) (= vals 0)))
+    (make! out (module-base) 8 10))
+  ;; Unloads a live module.
+  (def- on-unload ((m int)) -> i64 !ffi (end! "unload of a live module" m (module-base) 8))
+
+  ;; Position of the kernel called name.
+  (def- kernel-index ((name str) (ks (list (pair str str))) (i i64)) -> i64
+    (cond ((null ks) -1) ((equal (car (car ks)) name) i) (t (kernel-index name (cdr ks) (fx+ i 1)))))
+
+  ;; Handle of a kernel: 16 bytes per kernel past the handle of its module.
+  (def- on-function ((out int) (m int) (name int)) -> i64 !ffi
+    (host! "cell for a kernel" out)
+    (number-of "kernel of a live module" m (module-base) 8)
+    (let ((i (kernel-index (k/cstr-at name 64) (kernels) 0)))
+      (k/hook-chk! (cat "kernel " (k/cstr-at name 64)) (fx>= i 0))
+      (ffi-write-u64 out 0 (+ m (fx* 16 (fx+ i 1))))
+      (note! i)
+      0))
+
+  ;; Reads parameter i of kernel name through its cell, by its kind.
+  (def- check-parameters ((name str) (kinds str) (params int) (i i64)) -> bool !ffi
+    (if (fx>= i (len kinds)) t
+      (let* ((cell (ffi-read-ptr params (fx* 8 i))) (kind (sub kinds i (fx+ i 1)))
+             (_host (host! (cat "cell of a parameter of " name) cell))
+             (v (if (or (equal kind "i") (equal kind "f")) (ffi-read-u32 cell 0) (ffi-read-u64 cell 0))))
+        (if (or (equal kind "p") (and (equal kind "z") (not (= v 0)))) (device! (cat "address for " name) v 1) (note! v))
+        (check-parameters name kinds params (fx+ i 1)))))
+
+  ;; Launches a kernel of a live module on the default stream, with its parameters behind params.
+  (def- on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (stream int) (params int)
+                   (extra int)) -> i64 !ffi
+    (let* ((at (k/low32 (mod f 65536))) (i (fx- (fx/ at 16) 1)))
+      (number-of "launch from a live module" (- f at) (module-base) 8)
+      (k/hook-chk! "kernel handle" (and (fx= (fxmod at 16) 0) (fx>= i 0) (fx< i (len (kernels)))))
+      (k/hook-chk! "launch grid" (and (fx> gx 0) (fx> gy 0) (fx> gz 0) (fx> bx 0) (fx> by 0) (fx> bz 0)))
+      (k/hook-chk! "launch options" (and (fx= shared 0) (= stream 0) (= extra 0)))
+      (host! "kernel parameters" params)
+      (let ((row (nth i (kernels))))
+        (k/hook-chk! (cat "launch of " (car row)) (fx> (len (cdr row)) 0))
+        (note! i) (note! gx) (note! gy) (note! gz) (note! bx) (note! by) (note! bz)
+        (check-parameters (car row) (cdr row) params 0))
+      (done! 0)))
+
+  ;; Fills n 32-bit words.
+  (def- on-memset ((d int) (v i64) (n int) (stream int)) -> i64 !ffi
+    (k/hook-chk! "fill on the default stream" (= stream 0))
+    (device! "filled block" d (* 4 n)) (note! v) (note! n)
+    (done! 2))
+  ;; Copies n bytes.
+  (def- on-copy ((d int) (s int) (n int) (stream int)) -> i64 !ffi
+    (k/hook-chk! "copy on the default stream" (= stream 0))
+    (device! "copy target" d n) (device! "copy source" s n) (note! n)
+    (done! 3))
+  ;; Waits for the default stream.
+  (def- on-wait ((stream int)) -> i64 !ffi (progn (k/hook-chk! "wait for the default stream" (= stream 0)) (done! 4)))
+
+  ;; Allocates n bytes. Block i starts at i times 2^36 past 2^45, and tally 12 counts the live ones.
+  (def- on-alloc ((out int) (n int)) -> i64 !ffi
+    (host! "cell for a device address" out)
+    (k/hook-chk! "size of a device block" (and (> n 0) (< n 68719476736)))
+    (ffi-write-u64 out 0 (add-block! (+ 35184372088832 (* 68719476736 (k/tally 7))) n))
+    (k/tally! 12 (+ (k/tally 12) 1))
+    (note! n)
+    0)
+  ;; Frees an allocated block by its first address.
+  (def- on-free ((p int)) -> i64 !ffi
+    (let* ((table (blocks)) (i (block-of table (k/low8 (k/tally 7)) p 1)))
+      (k/hook-chk! "free of an allocated block" (and (>= p 35184372088832) (fx>= i 0) (= (ffi-read-ptr table (fx* 16 i)) p)))
+      (k/w! table (fx+ (fx* 2 i) 1) 0)
+      (k/tally! 12 (- (k/tally 12) 1))
+      (note! i)
+      0))
+
+  ;; Checks that arm64 addresses with a tag in their top byte work like any others, as the table and as a block that is found
+  ;; and freed. The table is empty again after that.
+  (def- check-tagged! ((table int)) -> int !ffi
+    (let ((tagged 12970366926827094016))
+      (blocks! tagged)
+      (k/hook-chk! "tagged address of the table" (= (blocks) tagged))
+      (blocks! table)
+      (add-block! tagged 16)
+      (k/tally! 12 1)
+      (on-free tagged)
+      (k/tally! 7 0)))
+
+  ;; Makes an event.
+  (def- on-event ((out int) (flags i64)) -> i64 !ffi (progn (note! flags) (make! out (event-base) 9 11)))
+  ;; Records a live event on the default stream.
+  (def- on-record ((ev int) (stream int)) -> i64 !ffi
+    (k/hook-chk! "event on the default stream" (= stream 0))
+    (note! (number-of "record of a live event" ev (event-base) 9))
+    0)
+  ;; Destroys a live event.
+  (def- on-event-end ((ev int)) -> i64 !ffi (end! "end of a live event" ev (event-base) 9))
+
+  ;; Batched product of the F32 blocks a and b with the factors 1 and 0. A callback has 16 parameters at most, so the ones for
+  ;; the result are not seen here.
+  (def- on-product ((h int) (ta i64) (tb i64) (m i64) (n i64) (inner i64) (alpha int) (a int) (at i64) (lda i64) (sa int) (b int)
+                    (bt i64)
+                    (ldb i64) (sb int) (beta int)) -> i64 !ffi
+    (k/hook-chk! "cuBLAS handle" (= h (cublas-handle)))
+    (k/hook-chk! "product shape" (and (fx> m 0) (fx> n 0) (fx> inner 0) (fx> lda 0) (fx> ldb 0) (> sa 0) (> sb 0)))
+    (host! "factor of the product" alpha) (host! "factor of the result" beta)
+    (k/hook-chk! "factors" (and (fx= (ffi-read-u32 alpha 0) 1065353216) (fx= (ffi-read-u32 beta 0) 0)))
+    (device! "left operand" a (* 4 sa)) (device! "right operand" b (* 4 sb))
+    (k/each ((v int) (list ta tb m n inner at lda sa bt ldb sb)) (note! v))
+    (done! 1))
+
+  ;; The handle of the cuBLAS library.
+  (def- cublas-handle () -> i64 130841883705345)
+
+  ;; Puts the functions into the session st, which then has CUDA and cuBLAS on an A100. table is a zeroed block of 1024 bytes.
+  (def install! ((st int) (table int)) -> int !ffi
+    (check-tagged! table)
+    (k/copy! (c/c-in st "RtState.sm_arch") (k/cstr "sm_80") 6)
+    (c/c-fill! st "RtState" "is_cuda" 1 "cu.loaded" 1 "cublas.loaded" 1 "cublas.handle" (cublas-handle)
+               "cu.cuModuleLoadDataEx" (c/c-callback "RtState.cu.cuModuleLoadDataEx" on-load)
+               "cu.cuModuleUnload" (c/c-callback "RtState.cu.cuModuleUnload" on-unload)
+               "cu.cuModuleGetFunction" (c/c-callback "RtState.cu.cuModuleGetFunction" on-function)
+               "cu.cuLaunchKernel" (c/c-callback "RtState.cu.cuLaunchKernel" on-launch)
+               "cu.cuMemsetD32Async" (c/c-callback "RtState.cu.cuMemsetD32Async" on-memset)
+               "cu.cuMemcpyDtoDAsync_v2" (c/c-callback "RtState.cu.cuMemcpyDtoDAsync_v2" on-copy)
+               "cu.cuMemAlloc_v2" (c/c-callback "RtState.cu.cuMemAlloc_v2" on-alloc)
+               "cu.cuMemFree_v2" (c/c-callback "RtState.cu.cuMemFree_v2" on-free)
+               "cu.cuStreamSynchronize" (c/c-callback "RtState.cu.cuStreamSynchronize" on-wait)
+               "cu.cuEventCreate" (c/c-callback "RtState.cu.cuEventCreate" on-event)
+               "cu.cuEventRecord" (c/c-callback "RtState.cu.cuEventRecord" on-record)
+               "cu.cuEventDestroy_v2" (c/c-callback "RtState.cu.cuEventDestroy_v2" on-event-end)
+               "cublas.cublasGemmStridedBatchedEx"
+               (ffi-callback on-product ((h c-ptr) (ta i32) (tb i32) (m i32) (n i32) (inner i32) (alpha c-ptr) (a c-ptr) (at i32)
+                                         (lda i32)
+                                         (sa int) (b c-ptr) (bt i32) (ldb i32) (sb int) (beta c-ptr)) -> i32)))
+
+  ;; Whether every module, event and allocated block is gone.
+  (def settled? () -> bool !ffi (and (= (k/tally 8) 0) (= (k/tally 9) 0) (= (k/tally 12) 0))))

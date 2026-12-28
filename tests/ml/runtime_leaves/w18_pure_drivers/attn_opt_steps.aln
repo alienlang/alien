@@ -1,0 +1,48 @@
+;;; Configurations, reference steps and awkward gradients that both optimizer guard drivers use.
+
+(module w18_pure_drivers.attn_opt_steps
+  (import w18_pure_drivers.driver_kit :as k)
+  (export config ref-adagrad! ref-adamw! subnormal-rows twin same-rows?)
+
+  (extern-c c-adagrad "attn_ref_adagrad"
+    ((w c-ptr) (wn i64) (g c-ptr) (gn i64) (s c-ptr) (sn i64) (c c-ptr) (cn i64) (t c-ptr) (tn i64) (kind i64) (scaled i64)
+     (inv f32)) -> i64)
+  (extern-c c-adamw "attn_ref_adamw"
+    ((p c-ptr) (pn i64) (g c-ptr) (gn i64) (m c-ptr) (mn i64) (v c-ptr) (vn i64) (c c-ptr) (cn i64) (kind i64) (n i64)
+     (inv f32)) -> i64)
+
+  ;; An optimizer configuration of 80 bytes: rate, betas, epsilon, weight decay, then the step, rows and columns.
+  (def config ((fs (list f64)) (step i64) (rows i64) (cols i64)) -> int !ffi
+    (let ((c (k/zbuf 80)))
+      (k/times (i 0 5) (k/f64! c i (nth i fs)))
+      (k/w! c 5 step) (k/w! c 6 rows) (k/w! c 7 cols)
+      c))
+
+  ;; Floats in block p.
+  (def- floats ((p int)) -> int !ffi (/ (k/size p) 4))
+
+  ;; Reference Adagrad step on the weights w and row sums s with gradients of kind (0 F32, 1 BF16, 2 F16), each times inv
+  ;; unless that is nil.
+  (def ref-adagrad! ((cfg int) (w int) (s int) (g int) (kind i64) (inv any)) -> i64 !ffi
+    (c-adagrad w (floats w) g (k/size g) s (floats s) cfg 80 (k/buf 256) 64 kind (if (null inv) 0 1) (if (null inv) 1.0 inv)))
+
+  ;; Reference AdamW step number n on p with the moments m and v, every gradient times inv.
+  (def ref-adamw! ((cfg int) (p int) (g int) (m int) (v int) (kind i64) (n i64) (inv f64)) -> i64 !ffi
+    (c-adamw p (floats p) g (k/size g) m (floats m) v (floats v) cfg 80 kind n inv))
+
+  ;; Weights and F16 gradients for 3 rows of 37: one gradient in ten is normal, one is zero and the rest are subnormal.
+  (def subnormal-rows () -> (pair int int) !ffi
+    (let ((w (k/buf 444)) (g (k/buf 222)))
+      (k/times (i 0 111)
+        (let ((sign (fx* 32768 (fxand i 1))) (r (fxmod i 10)))
+          (k/f32! w i (f64+ -0.5 (f64* 0.0625 (f64 (fxmod i 19)))))
+          (ffi-write-u16 g (fx* 2 i)
+            (fx+ sign (cond ((fx= r 0) (fx+ 14336 (fxand i 63))) ((fx= r 1) 0) (t (fx+ 1 (fxmod (fx* i 37) 1023))))))))
+      (cons w g)))
+
+  ;; A new block with the bytes of p.
+  (def twin ((p int)) -> int !ffi (let ((n (k/low32 (k/size p)))) (k/copy! (k/buf n) p n)))
+
+  ;; Whether the blocks a and b have the same size and the same bytes.
+  (def same-rows? ((a int) (b int)) -> bool !ffi
+    (and (= (k/size a) (k/size b)) (k/same-bytes? a b (k/low32 (k/size a))))))
