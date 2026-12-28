@@ -675,9 +675,42 @@
       (sweep-hex-byte 3 0)
       (sweep-hex-value 0))))
 
+;; Exercise short, packed, signed, zero, and slow number paths with both exponent spellings.
+(def- test-exponent-guards ((rows (list any)))
+  (if (null rows) t
+    (let* ((prefix (car (car rows)))
+           (want (cons t (cdr (car rows))))
+           (trailing (cons nil (cat "trailing characters at offset " (str (len prefix))))))
+      (assert-equal (cat prefix "e5") want (json/parse (cat prefix "e5")))
+      (assert-equal (cat prefix "E5") want (json/parse (cat prefix "E5")))
+      (assert-equal (cat prefix "e5 with padding") want (json/parse (cat prefix "e5    ")))
+      (assert-equal (cat prefix "E5 with padding") want (json/parse (cat prefix "E5    ")))
+      (assert-equal (cat prefix " with A suffix") trailing (json/parse (cat prefix "A5")))
+      (assert-equal (cat prefix " with high-byte suffix") trailing (json/parse (cat prefix (bytes-byte 229) "5")))
+      (test-exponent-guards (cdr rows)))))
+
+;; Cut the escape at every byte and check the diagnostic once all four hex digits are present.
+(def- test-escape-cuts ((end i64))
+  (if (fx> end 7) t
+    (let* ((doc "\"\\u0041\"")
+           (prefix (sub doc 0 end))
+           (complete (fx= end 7))
+           (json-error (cons nil (if complete "unterminated JSON string" "invalid \\uXXXX escape")))
+           (sjson-error (cons 'err (if complete "sjson: unterminated string" "sjson: invalid \\uXXXX escape at offset 1"))))
+      (assert-equal (cat "JSON window ending at " (str end)) json-error (json/parse-range doc 0 end))
+      (assert-equal (cat "JSON prefix ending at " (str end)) json-error (json/parse prefix))
+      (assert-equal (cat "validator prefix ending at " (str end)) nil (scan/json-valid-p prefix))
+      (assert-equal (cat "SJSON prefix ending at " (str end)) sjson-error (sjson/decode prefix))
+      (test-escape-cuts (fx+ end 1)))))
+
 ;; Runs every regression and returns the success marker.
 (def main () (!io !try)
   (progn
+    (test-escape-cuts 3)
+    (test-exponent-guards '(("0" . 0.0) ("1" . 100000.0) ("12" . 1200000.0)
+                            ("-0" . -0.0) ("-5" . -500000.0) ("-12" . -1200000.0)
+                            ("1234567890" . 123456789000000.0) ("1.5" . 150000.0)))
+    (assert-equal "capital exponent in array" (cons t (vec 100000.0)) (json/parse "[1E5]"))
     (test-size-limit)
     (test-shape-budget)
     (test-range-bounded)
