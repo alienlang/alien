@@ -4,12 +4,11 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool))
+(import bridges.leaf_suite_helpers :only (host-target plant! cmd-ok))
 
 ;; Run one tool and print both diagnostics on failure.
 (def- run-ok ((cmd (list str))) -> bool (!exec !io)
-  (let ((r (sh/exec-cmd cmd "")))
-    (if (= (at r 0) 0) t
-      (progn (print-err (cat "[FAIL] " (car cmd) "\n" (at r 1) (at r 2))) nil))))
+  (cmd-ok (cat "[FAIL] " (car cmd) "\n") cmd))
 
 ;; Emit and independently verify the exact machine code in the object, under strict unprivileged MIR rules.
 (def- compile-checked ((build str) (target str) (src str) (obj str)) -> bool (!exec !io)
@@ -111,25 +110,12 @@
     -> i64 (!exec !io !fs)
   (if (null rows)
     (progn (print (cat "[OK] oboe leaf mutation kills: " (str kills) "/" (str (len (mutations))))) 0)
-    (let* ((row (car rows)) (old (nth 1 row)) (at-old (string-find source old 0))
-           (src (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")))
-      (if (or (< at-old 0) (>= (string-find source old (+ at-old (len old))) 0))
-        (progn (print-err (cat "[FAIL] non-unique mutation site: " (car row))) 1)
-        (progn
-          (write-file src (s/replace-all source old (nth 2 row)))
-          (if (and (compile-checked build target src obj) (run-parity dir obj t))
-            (progn (print (cat "[OK] killed: " (car row)))
-                   (kill-mutations build target dir source (cdr rows) (+ kills 1)))
-            (progn (print-err (cat "[FAIL] mutant survived or could not run: " (car row))) 1)))))))
-
-;; Select the platform for linking and running the portable differential driver.
-(def- host-target () -> str !exec
-  (let ((os (s/trim (at (sh/exec-cmd '("uname" "-s") "") 1)))
-        (arch (s/trim (at (sh/exec-cmd '("uname" "-m") "") 1))))
-    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
-          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
-          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
-          (t ""))))
+    (let* ((row (car rows)) (src (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")))
+      (write-file src (plant! (cat "non-unique mutation site: " (car row)) source (nth 1 row) (nth 2 row)))
+      (if (and (compile-checked build target src obj) (run-parity dir obj t))
+        (progn (print (cat "[OK] killed: " (car row)))
+               (kill-mutations build target dir source (cdr rows) (+ kills 1)))
+        (progn (print-err (cat "[FAIL] mutant survived or could not run: " (car row))) 1)))))
 
 ;; Verify the two Linux targets even when the test runs on Darwin.
 (def- verify-and-test ((root str) (build str) (target str) (dir str)) -> i64 (!exec !io !fs !fs-ro)
@@ -167,6 +153,6 @@
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((root (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") (sh/cwd) "."))
          (build (sh/path-join root "build"))
-         (target (host-target)))
+         (target (host-target t)))
     (sh/with-temp-dir "oboe-host-leaf"
       (lambda ((dir str)) -> i64 (verify-and-test root build target dir)))))
