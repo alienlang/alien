@@ -302,59 +302,66 @@
 
   ;; Return the list of issued-key entries for (dom-id, domain-gen).
   (def- key-dom-entries ((kt FlowKeyTable) (dom-id i64) (domain-gen i64)) -> (list FlowKeyEntry)
-    (get-or (flowkeytable-by-dom kt) (cs/net-dom-gen-key dom-id domain-gen) nil))
+    (get (flowkeytable-by-dom kt) (cs/net-dom-gen-key dom-id domain-gen)))
 
   ;; Return the number of issued-key entries currently stored for (dom-id, domain-gen).
   (def flow-key-table-count ((kt FlowKeyTable) (dom-id i64) (domain-gen i64)) -> i64
     (len (key-dom-entries kt dom-id domain-gen)))
 
-  ;; Find an entry by idem-key in a domain generation's list, or nil if absent.
-  (def- find-entry-by-key ((xs (list FlowKeyEntry)) (k str)) -> (? FlowKeyEntry)
-    (cond
-      ((null xs) nil)
-      ((equal (flowkeyentry-idem-key (car xs)) k) (car xs))
-      (t (find-entry-by-key (cdr xs) k))))
+  ;; Find the first entry with this idem-key.
+  (def- find-entry-by-key ((xs (list FlowKeyEntry)) (key str)) -> (? FlowKeyEntry)
+    (if (null xs)
+      nil
+      (let ((e (car xs)))
+        (if (equal (flowkeyentry-idem-key e) key) e (find-entry-by-key (cdr xs) key)))))
 
   ;; Look up an entry by idem-key in (dom-id, domain-gen)'s issued-key table.
   (def flow-key-table-find ((kt FlowKeyTable) (dom-id i64) (domain-gen i64)
                             (idem-key str)) -> (? FlowKeyEntry)
     (find-entry-by-key (key-dom-entries kt dom-id domain-gen) idem-key))
 
-  ;; Find an entry by entry-id in a domain generation's list, or nil if absent.
-  (def- find-entry-by-id ((xs (list FlowKeyEntry)) (eid i64)) -> (? FlowKeyEntry)
-    (cond
-      ((null xs) nil)
-      ((fx= (flowkeyentry-entry-id (car xs)) eid) (car xs))
-      (t (find-entry-by-id (cdr xs) eid))))
+  ;; Find the first entry with this ID; nil unless it is in the given state and bound to (op-id, op-gen).
+  (def- find-bound-entry ((xs (list FlowKeyEntry)) (eid i64) (state i64) (op-id i64) (op-gen i64))
+    -> (? FlowKeyEntry)
+    (if (null xs)
+      nil
+      (let ((e (car xs)))
+        (cond
+          ((not (fx= (flowkeyentry-entry-id e) eid)) (find-bound-entry (cdr xs) eid state op-id op-gen))
+          ((and (fx= (flowkeyentry-state e) state)
+                (fx= (flowkeyentry-op-id e) op-id)
+                (fx= (flowkeyentry-op-gen e) op-gen))
+           e)
+          (t nil)))))
 
   ;; Find the entry-id of the oldest PUBLISHED entry (smallest pub-seq), or 0 if none is PUBLISHED.
   (def- oldest-published-id ((xs (list FlowKeyEntry)) (best-id i64) (best-seq i64)) -> i64
     (if (null xs)
       best-id
       (let ((e (car xs)))
-        (if (and (fx= (flowkeyentry-state e) (FLOW-KEY-PUBLISHED))
-                 (or (fx= best-id 0) (fx< (flowkeyentry-pub-seq e) best-seq)))
-          (oldest-published-id (cdr xs) (flowkeyentry-entry-id e) (flowkeyentry-pub-seq e))
+        (if (fx= (flowkeyentry-state e) (FLOW-KEY-PUBLISHED))
+          (let ((seq (flowkeyentry-pub-seq e)))
+            (if (or (fx< seq best-seq) (fx= best-id 0))
+              (oldest-published-id (cdr xs) (flowkeyentry-entry-id e) seq)
+              (oldest-published-id (cdr xs) best-id best-seq)))
           (oldest-published-id (cdr xs) best-id best-seq)))))
 
-  ;; Remove the entry with entry-id == target from xs.
-  (def- remove-entry-by-id ((xs (list FlowKeyEntry)) (target i64)
-                            (acc-rev (list FlowKeyEntry))) -> (list FlowKeyEntry)
-    (cond
-      ((null xs) (reverse acc-rev))
-      ((fx= (flowkeyentry-entry-id (car xs)) target)
-       (remove-entry-by-id (cdr xs) target acc-rev))
-      (t (remove-entry-by-id (cdr xs) target (cons (car xs) acc-rev)))))
-
-  ;; Replace the entry with entry-id == (flowkeyentry-entry-id upd) in xs.
-  (def- replace-entry ((xs (list FlowKeyEntry)) (upd FlowKeyEntry)
-                       (acc-rev (list FlowKeyEntry))) -> (list FlowKeyEntry)
+  ;; Replace every entry whose ID is target with upd, or remove it when upd is nil.
+  (def- edit-entry-by-id ((xs (list FlowKeyEntry)) (target i64) (upd (? FlowKeyEntry))
+                          (acc-rev (list FlowKeyEntry))) -> (list FlowKeyEntry)
     (if (null xs)
       (reverse acc-rev)
       (let ((e (car xs)))
-        (if (fx= (flowkeyentry-entry-id e) (flowkeyentry-entry-id upd))
-          (replace-entry (cdr xs) upd (cons upd acc-rev))
-          (replace-entry (cdr xs) upd (cons e acc-rev))))))
+        (cond
+          ((not (fx= (flowkeyentry-entry-id e) target))
+           (edit-entry-by-id (cdr xs) target upd (cons e acc-rev)))
+          ((null upd) (edit-entry-by-id (cdr xs) target upd acc-rev))
+          (t (edit-entry-by-id (cdr xs) target upd (cons upd acc-rev)))))))
+
+  ;; Store the domain list xs with entry target replaced by upd (removed when nil).
+  (defmacro store-entry-edit (kt dk xs target upd next-pub-seq)
+    `(make-flowkeytable (flowkeytable-next-entry-id ,kt) ,next-pub-seq
+                        (put (flowkeytable-by-dom ,kt) ,dk (edit-entry-by-id ,xs ,target ,upd nil))))
 
   ;; True iff entry matches the full Section 4.4 retry identity tuple.
   (def- entry-identity-match-p ((e FlowKeyEntry) (dom-id i64) (space-id i64) (obj-id i64)
@@ -369,6 +376,15 @@
          (fx= (flowkeyentry-port e) port)
          (equal (flowkeyentry-flow-path e) flow-path)))
 
+  ;; Carry forward the immutable identity and nonce when changing the entry state.
+  (def- transition-entry ((e FlowKeyEntry) (state i64) (prev-state i64)
+                          (op-id i64) (op-gen i64) (key str) (pub-seq i64)) -> FlowKeyEntry
+    (make-flowkeyentry (flowkeyentry-entry-id e) state prev-state op-id op-gen key
+                       (flowkeyentry-nonce e) (flowkeyentry-dom-id e)
+                       (flowkeyentry-space-id e) (flowkeyentry-obj-id e)
+                       (flowkeyentry-cid e) (flowkeyentry-method e) (flowkeyentry-host e)
+                       (flowkeyentry-port e) (flowkeyentry-flow-path e) pub-seq))
+
   ;; Reserve a FREE slot (evicting the oldest PUBLISHED entry if full) for a new intent at F1b.
   ;; Fails with ERR_LIMIT when all 64 entries are RESERVED or IN-FLIGHT (Section 4.4).
   (def flow-key-reserve-new ((kt FlowKeyTable) (dom-id i64) (domain-gen i64) (op-id i64) (op-gen i64)
@@ -376,27 +392,20 @@
                              (host str) (port i64) (flow-path str))
     -> (res/Result (pair FlowKeyTable FlowKeyEntry) str)
     (let* ((dk (cs/net-dom-gen-key dom-id domain-gen))
-           (xs (get-or (flowkeytable-by-dom kt) dk nil))
-           (cnt (len xs))
-           (eid (flowkeytable-next-entry-id kt)))
-      (cond
-        ((not (fx= (len nonce) 16)) (res/Err "ERR_ARG"))
-        ((fx< cnt (FLOW-MAX-KEYS-PER-DOM))
-         (let* ((e (make-flowkeyentry eid (FLOW-KEY-RESERVED) (FLOW-KEY-FREE) op-id op-gen
-                                      "" nonce dom-id space-id obj-id cid method host port flow-path 0))
-                (kt2 (make-flowkeytable (fx+ eid 1) (flowkeytable-next-pub-seq kt)
-                                        (put (flowkeytable-by-dom kt) dk (cons e xs)))))
-           (res/Ok (cons kt2 e))))
-        (t
-         (let ((evict-id (oldest-published-id xs 0 0)))
-           (if (fx= evict-id 0)
-             (res/Err "ERR_LIMIT")
-             (let* ((xs1 (remove-entry-by-id xs evict-id nil))
-                    (e (make-flowkeyentry eid (FLOW-KEY-RESERVED) (FLOW-KEY-FREE) op-id op-gen
-                                          "" nonce dom-id space-id obj-id cid method host port flow-path 0))
-                    (kt2 (make-flowkeytable (fx+ eid 1) (flowkeytable-next-pub-seq kt)
-                                            (put (flowkeytable-by-dom kt) dk (cons e xs1)))))
-               (res/Ok (cons kt2 e)))))))))
+           (xs (get (flowkeytable-by-dom kt) dk))
+           (full (fx>= (len xs) (FLOW-MAX-KEYS-PER-DOM))))
+      (if (not (fx= (len nonce) 16))
+        (res/Err "ERR_ARG")
+        (let ((evict-id (if full (oldest-published-id xs 0 0) 0)))
+          (if (and full (fx= evict-id 0))
+            (res/Err "ERR_LIMIT")
+            (let* ((entries (if full (edit-entry-by-id xs evict-id nil nil) xs))
+                   (eid (flowkeytable-next-entry-id kt))
+                   (e (make-flowkeyentry eid (FLOW-KEY-RESERVED) (FLOW-KEY-FREE) op-id op-gen
+                                         "" nonce dom-id space-id obj-id cid method host port flow-path 0))
+                   (kt2 (make-flowkeytable (fx+ eid 1) (flowkeytable-next-pub-seq kt)
+                                           (put (flowkeytable-by-dom kt) dk (cons e entries)))))
+              (res/Ok (cons kt2 e))))))))
 
   ;; Disjoint retry lookup at F1b (Section 4.4):
   ;; 1. Absent -> ERR_STALE; 2. Identity tuple differs -> flow_refused;
@@ -406,7 +415,7 @@
                                (host str) (port i64) (flow-path str))
     -> (res/Result (pair FlowKeyTable FlowKeyEntry) str)
     (let* ((dk (cs/net-dom-gen-key dom-id domain-gen))
-           (xs (get-or (flowkeytable-by-dom kt) dk nil))
+           (xs (get (flowkeytable-by-dom kt) dk))
            (e (find-entry-by-key xs retry-of)))
       (cond
         ((null e) (res/Err "ERR_STALE"))
@@ -420,10 +429,7 @@
                        (flowkeyentry-entry-id e) (FLOW-KEY-RESERVED) (FLOW-KEY-PUBLISHED)
                        op-id op-gen (flowkeyentry-idem-key e) (flowkeyentry-nonce e)
                        dom-id space-id obj-id cid method host port flow-path (flowkeyentry-pub-seq e)))
-                (xs2 (replace-entry xs upd nil))
-                (kt2 (make-flowkeytable (flowkeytable-next-entry-id kt)
-                                        (flowkeytable-next-pub-seq kt)
-                                        (put (flowkeytable-by-dom kt) dk xs2))))
+                (kt2 (store-entry-edit kt dk xs (flowkeyentry-entry-id e) upd (flowkeytable-next-pub-seq kt))))
            (res/Ok (cons kt2 upd))))
         (t (res/Err "ERR_STALE")))))
 
@@ -432,71 +438,41 @@
                                 (entry-id i64) (op-id i64) (op-gen i64)
                                 (idem-key str)) -> (res/Result FlowKeyTable str)
     (let* ((dk (cs/net-dom-gen-key dom-id domain-gen))
-           (xs (get-or (flowkeytable-by-dom kt) dk nil))
-           (e (find-entry-by-id xs entry-id)))
-      (if (or (null e)
-              (not (fx= (flowkeyentry-state e) (FLOW-KEY-RESERVED)))
-              (not (fx= (flowkeyentry-op-id e) op-id))
-              (not (fx= (flowkeyentry-op-gen e) op-gen)))
+           (xs (get (flowkeytable-by-dom kt) dk))
+           (e (find-bound-entry xs entry-id (FLOW-KEY-RESERVED) op-id op-gen)))
+      (if (null e)
         (res/Err "ERR_STATE")
-        (let* ((upd (make-flowkeyentry
-                      (flowkeyentry-entry-id e) (FLOW-KEY-IN-FLIGHT) (flowkeyentry-prev-state e)
-                      op-id op-gen idem-key (flowkeyentry-nonce e)
-                      (flowkeyentry-dom-id e) (flowkeyentry-space-id e) (flowkeyentry-obj-id e)
-                      (flowkeyentry-cid e) (flowkeyentry-method e) (flowkeyentry-host e)
-                      (flowkeyentry-port e) (flowkeyentry-flow-path e) (flowkeyentry-pub-seq e)))
-               (xs2 (replace-entry xs upd nil)))
-          (res/Ok (make-flowkeytable (flowkeytable-next-entry-id kt)
-                                     (flowkeytable-next-pub-seq kt)
-                                     (put (flowkeytable-by-dom kt) dk xs2)))))))
+        (let ((upd (transition-entry e (FLOW-KEY-IN-FLIGHT) (flowkeyentry-prev-state e)
+                                     op-id op-gen idem-key (flowkeyentry-pub-seq e))))
+          (res/Ok (store-entry-edit kt dk xs entry-id upd (flowkeytable-next-pub-seq kt)))))))
 
   ;; Revert a RESERVED entry back to FREE (new intent) or PUBLISHED (retry) on failure or net-close
   ;; before F2 (Section 4.4). No-op if entry is absent or no longer RESERVED for (op-id, op-gen).
   (def flow-key-revert-reserved ((kt FlowKeyTable) (dom-id i64) (domain-gen i64)
                                  (entry-id i64) (op-id i64) (op-gen i64)) -> FlowKeyTable
     (let* ((dk (cs/net-dom-gen-key dom-id domain-gen))
-           (xs (get-or (flowkeytable-by-dom kt) dk nil))
-           (e (find-entry-by-id xs entry-id)))
-      (if (or (null e)
-              (not (fx= (flowkeyentry-state e) (FLOW-KEY-RESERVED)))
-              (not (fx= (flowkeyentry-op-id e) op-id))
-              (not (fx= (flowkeyentry-op-gen e) op-gen)))
+           (xs (get (flowkeytable-by-dom kt) dk))
+           (e (find-bound-entry xs entry-id (FLOW-KEY-RESERVED) op-id op-gen)))
+      (if (null e)
         kt
-        (let ((xs2 (if (fx= (flowkeyentry-prev-state e) (FLOW-KEY-PUBLISHED))
-                     (replace-entry xs
-                       (make-flowkeyentry
-                         (flowkeyentry-entry-id e) (FLOW-KEY-PUBLISHED) (FLOW-KEY-PUBLISHED)
-                         0 0 (flowkeyentry-idem-key e) (flowkeyentry-nonce e)
-                         (flowkeyentry-dom-id e) (flowkeyentry-space-id e) (flowkeyentry-obj-id e)
-                         (flowkeyentry-cid e) (flowkeyentry-method e) (flowkeyentry-host e)
-                         (flowkeyentry-port e) (flowkeyentry-flow-path e) (flowkeyentry-pub-seq e))
-                       nil)
-                     (remove-entry-by-id xs entry-id nil))))
-          (make-flowkeytable (flowkeytable-next-entry-id kt)
-                             (flowkeytable-next-pub-seq kt)
-                             (put (flowkeytable-by-dom kt) dk xs2))))))
+        (let ((upd (if (fx= (flowkeyentry-prev-state e) (FLOW-KEY-PUBLISHED))
+                     (transition-entry e (FLOW-KEY-PUBLISHED) (FLOW-KEY-PUBLISHED)
+                                       0 0 (flowkeyentry-idem-key e) (flowkeyentry-pub-seq e))
+                     nil)))
+          (store-entry-edit kt dk xs entry-id upd (flowkeytable-next-pub-seq kt))))))
 
   ;; Transition an IN-FLIGHT entry to PUBLISHED on transport retirement (every path, Section 4.4).
   (def flow-key-mark-published ((kt FlowKeyTable) (dom-id i64) (domain-gen i64)
                                 (entry-id i64) (op-id i64) (op-gen i64)) -> FlowKeyTable
     (let* ((dk (cs/net-dom-gen-key dom-id domain-gen))
-           (xs (get-or (flowkeytable-by-dom kt) dk nil))
-           (e (find-entry-by-id xs entry-id)))
-      (if (or (null e)
-              (not (fx= (flowkeyentry-state e) (FLOW-KEY-IN-FLIGHT)))
-              (not (fx= (flowkeyentry-op-id e) op-id))
-              (not (fx= (flowkeyentry-op-gen e) op-gen)))
+           (xs (get (flowkeytable-by-dom kt) dk))
+           (e (find-bound-entry xs entry-id (FLOW-KEY-IN-FLIGHT) op-id op-gen)))
+      (if (null e)
         kt
         (let* ((pseq (flowkeytable-next-pub-seq kt))
-               (upd (make-flowkeyentry
-                      (flowkeyentry-entry-id e) (FLOW-KEY-PUBLISHED) (FLOW-KEY-PUBLISHED)
-                      0 0 (flowkeyentry-idem-key e) (flowkeyentry-nonce e)
-                      (flowkeyentry-dom-id e) (flowkeyentry-space-id e) (flowkeyentry-obj-id e)
-                      (flowkeyentry-cid e) (flowkeyentry-method e) (flowkeyentry-host e)
-                      (flowkeyentry-port e) (flowkeyentry-flow-path e) pseq))
-               (xs2 (replace-entry xs upd nil)))
-          (make-flowkeytable (flowkeytable-next-entry-id kt) (fx+ pseq 1)
-                             (put (flowkeytable-by-dom kt) dk xs2))))))
+               (upd (transition-entry e (FLOW-KEY-PUBLISHED) (FLOW-KEY-PUBLISHED)
+                                      0 0 (flowkeyentry-idem-key e) pseq)))
+          (store-entry-edit kt dk xs entry-id upd (fx+ pseq 1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Pure F0..F6 Step Machine: Helpers, F0, F1a, F1b (Sections 4.4, 4.5)
@@ -942,11 +918,9 @@
   (def- ctx-key-reserved-p ((kt FlowKeyTable) (ctx FlowCtx)) -> bool
     (let* ((caller (flowctx-caller ctx))
            (xs (key-dom-entries kt (cs/netcaller-dom-id caller) (cs/netcaller-domain-gen caller)))
-           (e (find-entry-by-id xs (flowctx-key-entry-id ctx))))
-      (and (not (null e))
-           (fx= (flowkeyentry-state e) (FLOW-KEY-RESERVED))
-           (fx= (flowkeyentry-op-id e) (flowctx-op-id ctx))
-           (fx= (flowkeyentry-op-gen e) (flowctx-op-gen ctx)))))
+           (e (find-bound-entry xs (flowctx-key-entry-id ctx) (FLOW-KEY-RESERVED)
+                                (flowctx-op-id ctx) (flowctx-op-gen ctx))))
+      (not (null e))))
 
   ;; Evaluate live os-net-flow-allowed-core for F2 joint commit (Sections 3.3, 4.4).
   (def- f2-flow-allowed-p ((st cs/NetBrokerState) (slot cs/NetCapRecord) (p cs/NetPrincipal)

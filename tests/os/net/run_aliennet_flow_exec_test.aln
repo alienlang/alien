@@ -1021,6 +1021,60 @@
                   "T13b: closing concurrent op2 preserves op1 slot-locator; closing final op1 cleans slot-locator" ok)))
     ok))
 
+;; Reject both forms of index disagreement, then clear both indexes on close.
+(def- check-cursor-indexes ((fs fss/FsStore) (fxs fex/FlowExecState) (stream i64)) -> bool !io
+  (let* ((cmd (abi/FsRead 1 1 stream 1))
+         (k (fex/os-net-flow-exec-op-key 1 1))
+         (auth (fex/flowexecstate-broker-auth fxs))
+         (now (fex/flowexecstate-now-ms fxs))
+         (locators (fex/flowexecstate-slot-locators fxs))
+         (cursors (fex/flowexecstate-cursors fxs))
+         (reservations (fex/flowexecstate-resv-op-keys fxs))
+         (wrong-reverse (fex/make-flowexecstate auth now locators cursors
+                          (put reservations stream (fex/os-net-flow-exec-op-key 2 1))))
+         (wrong-stream (fx+ stream 1))
+         (bad-reverse (fex/os-net-flow-exec-cmd fs wrong-reverse cmd))
+         (wrong-forward (fex/make-flowexecstate auth now locators cursors (map wrong-stream k)))
+         (bad-forward (fex/os-net-flow-exec-cmd fs wrong-forward (abi/FsRead 1 1 wrong-stream 1)))
+         (closed (fex/os-net-flow-exec-cmd fs fxs (abi/FsClose 1 1 stream)))
+         (next (at closed 1))
+         (ok (chk (match (at bad-reverse 2) ((abi/FsFailed c) (equal c "ERR_STATE")) (_ nil))
+                  "read rejects a reverse index owned by another operation" t))
+         (ok (chk (match (at bad-forward 2) ((abi/FsFailed c) (equal c "ERR_STATE")) (_ nil))
+                  "read rejects a forward cursor for another reservation" ok)))
+    (chk (and (match (at closed 2) ((abi/FsClosed) t) (_ nil))
+              (not (has (fss/fsstore-broker-resvs (at closed 0)) stream))
+              (not (has (fex/flowexecstate-resv-op-keys next) stream))
+              (not (has (fex/flowexecstate-cursors next) k)))
+         "close removes the reservation from the store and both executor indexes" ok)))
+
+;; EOF still requires a live reservation after the cursor reaches the object size.
+(def- test-read-eof-liveness () -> bool !io
+  (let* ((now 1000)
+         (pv (provision-test-fs "photo" now))
+         (fs (at pv 0))
+         (cap (at pv 4))
+         (slot (acc-fs/caprecord-slot-id cap))
+         (epoch (acc-fs/caprecord-slot-epoch cap))
+         (fex0 (res/ok-val (fex/os-net-flow-exec-init fs 1 now)))
+         (owner (fex/os-net-flow-exec-cmd fs fex0 (abi/FsOwnerLookup (fss/fsstore-boot-id fs) 6 1 slot)))
+         (held (res/ok-val (fss/os-fs-broker-acquire-gates-id fs (at pv 1) 6 0)))
+         (pre (fex/os-net-flow-exec-cmd (car held) (at owner 1) (abi/FsPreflight 1 1 slot epoch 16)))
+         (pref (match (at pre 2) ((abi/FsPreflightOk p) p) (_ (error "EOF test preflight"))))
+         (open (fex/os-net-flow-exec-cmd (at pre 0) (at pre 1) (abi/FsOpen 1 1 slot epoch 16 pref)))
+         (stream (match (at open 2) ((abi/FsOpened id _ _ _ _ _ _) id) (_ (error "EOF test open"))))
+         (ready (fsw/fsoutcome-store (fss/os-fs-broker-release-gates-id (at open 0) (cdr held))))
+         (rd (fex/os-net-flow-exec-cmd ready (at open 1) (abi/FsRead 1 1 stream 5)))
+         (cmd (abi/FsRead 1 1 stream 1))
+         (live (fex/os-net-flow-exec-cmd (at rd 0) (at rd 1) cmd))
+         (revoked (fss/os-fs-store-del-resv (at rd 0) stream))
+         (stale (fex/os-net-flow-exec-cmd revoked (at rd 1) cmd)))
+    (chk (and (match (at rd 2) ((abi/FsChunk s) (equal s "photo")) (_ nil))
+              (match (at live 2) ((abi/FsEnd) t) (_ nil))
+              (match (at stale 2) ((abi/FsFailed c) (equal c "ERR_REVOKED")) (_ nil)))
+         "EOF succeeds for a live reservation and fails after revocation"
+         (check-cursor-indexes (at rd 0) (at rd 1) stream))))
+
 ;; Read HTTP/1.1 PUT request head + want-body bytes over hybrid TLS 1.3.
 (def- tls-read-put-body ((c tls/TLSConnection) (acc str) (want-body i64))
     -> (pair tls/TLSConnection str) !io
@@ -1193,6 +1247,7 @@
            (ok (and (test-low-findings-regressions) ok))
            (ok (and (test-cr2-host-loop-regressions) ok))
            (ok (and (test-concurrent-slot-and-truncated-read) ok))
+           (ok (and (test-read-eof-liveness) ok))
            (ok (and (run-live-acr-flow-child) ok)))
       (if ok
         (progn (print "[PASS] run_aliennet_flow_exec_test") 0)

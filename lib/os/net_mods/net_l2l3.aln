@@ -450,13 +450,12 @@
            (not (equal ip ifc-ip))
            (fx>= (acc/os-net-zone-v4 (byte ip 0) (byte ip 1) (byte ip 2) (byte ip 3)) 2))))
 
-  ;; Accumulate 16-bit big-endian words from s[i..end) into RFC 1071 ones'-complement sum
-  ;; using inline 32-bit/16-bit big-endian loads.
+  ;; Accumulate big-endian words with carries deferred to csum-fold.
+  ;; Keeping 32-bit words intact saves per-word folding and fits i64 for a 64 MiB string.
   (def- csum-add-loop ((s str) (i i64) (end i64) (sum i64)) -> i64
     (cond
       ((fx<= (fx+ i 4) end)
-       (let ((w (bytes-u32be-at s i)))
-         (csum-add-loop s (fx+ i 4) end (fx+ (fx+ sum (fxshr w 16)) (fxand w 65535)))))
+       (csum-add-loop s (fx+ i 4) end (fx+ sum (bytes-u32be-at s i))))
       ((fx<= (fx+ i 2) end)
        (csum-add-loop s (fx+ i 2) end (fx+ sum (bytes-u16be-at s i))))
       ((fx< i end) (fx+ sum (fxshl (byte s i) 8)))
@@ -487,11 +486,10 @@
       (if (or (fx< (len src-ip) 4) (fx< (len dst-ip) 4)
               (fx< off 0) (fx< udp-len 0) (fx> off ulen) (fx> udp-len (fx- ulen off)))
         65535
-        (let* ((s0 (csum-add-loop src-ip 0 4 0))
-               (s1 (csum-add-loop dst-ip 0 4 s0))
-               (s2 (fx+ (fx+ s1 (IPV4-PROTO-UDP)) udp-len))
-               (s3 (csum-add-loop udp-buf off (fx+ off udp-len) s2))
-               (c (fxxor (csum-fold s3) 65535)))
+        (let* ((addrs (fx+ (bytes-u32be-at src-ip 0) (bytes-u32be-at dst-ip 0)))
+               (seed (fx+ addrs (fx+ (IPV4-PROTO-UDP) udp-len)))
+               (sum (csum-add-loop udp-buf off (fx+ off udp-len) seed))
+               (c (fxxor (csum-fold sum) 65535)))
           (if (and for-tx (fx= c 0)) 65535 c)))))
 
   ;; Compute the 16-bit RFC 1071 checksum of an ICMPv4 message at buf[off..off+n).
@@ -577,26 +575,34 @@
   ;; 4. Ethernet II Codec & Zero Padding (Sections 6.6, 7.1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Parse and validate a received Ethernet II frame against LinkFacts (Section 6.6).
-  ;; Enforces 14..1514 B length, drops VLAN/QinQ tags, and permits only own MAC or broadcast for ARP.
+  ;; Check the destination and type in place, then copy out the fields of an accepted frame.
+  ;; Only v2 admits IPv6, sent to our own address or to a 33:33 multicast address.
+  (def- eth-parse-checked ((frame str) (n i64) (own str) (v2 bool)) -> (res/Result EthFrame str)
+    (let* ((etype (bytes-u16be-at frame 12))
+           (dst-lo (bytes-u32-at frame 0))
+           (dst-hi (bytes-u16-at frame 4))
+           (ipv6 (and v2 (fx= etype (ETH-TYPE-IPV6))))
+           ((why (? str))
+            (cond
+              ((or (fx= etype (ETH-TYPE-VLAN)) (fx= etype (ETH-TYPE-QINQ))) "eth_vlan")
+              ((and (fx= dst-lo (bytes-u32-at own 0)) (fx= dst-hi (bytes-u16-at own 4)))
+               (if (or ipv6 (fx= etype (ETH-TYPE-IPV4)) (fx= etype (ETH-TYPE-ARP))) nil "eth_type"))
+              ((or (and (fx= etype (ETH-TYPE-ARP)) (fx= dst-lo 4294967295) (fx= dst-hi 65535))
+                   (and ipv6 (fx= (fxand dst-lo 65535) 13107)))
+               nil)
+              (t "eth_dst"))))
+      (if (null why)
+        (res/Ok (make-ethframe (sub frame 0 6) (sub frame 6 12) etype (sub frame 14 n) n))
+        (res/Err why))))
+
+  ;; Parse a v1 Ethernet frame, guarding frame length before the interface address.
   (def l2l3-eth-parse ((frame str) (facts LinkFacts)) -> (res/Result EthFrame str)
-    (let ((n (len frame)))
+    (let ((n (len frame))
+          (own (linkfacts-mac facts)))
       (cond
         ((or (fx< n (ETH-MIN-RX-LEN)) (fx> n (ETH-MAX-FRAME-LEN))) (res/Err "eth_len"))
-        ((not (l2l3-mac-valid-p (linkfacts-mac facts))) (res/Err "eth_ifc_mac"))
-        (t
-          (let ((dst (sub frame 0 6))
-                (src (sub frame 6 12))
-                (etype (bytes-u16be-at frame 12)))
-            (cond
-              ((or (fx= etype (ETH-TYPE-VLAN)) (fx= etype (ETH-TYPE-QINQ))) (res/Err "eth_vlan"))
-              ((equal dst (linkfacts-mac facts))
-               (if (or (fx= etype (ETH-TYPE-IPV4)) (fx= etype (ETH-TYPE-ARP)))
-                 (res/Ok (make-ethframe dst src etype (sub frame 14 n) n))
-                 (res/Err "eth_type")))
-              ((and (l2l3-mac-broadcast-p dst) (fx= etype (ETH-TYPE-ARP)))
-               (res/Ok (make-ethframe dst src etype (sub frame 14 n) n)))
-              (t (res/Err "eth_dst"))))))))
+        ((not (l2l3-mac-valid-p own)) (res/Err "eth_ifc_mac"))
+        (t (eth-parse-checked frame n own nil)))))
 
   ;; Append a 6-byte MAC string into sb using inlined 4+2 byte stores (zero runtime call).
   (def- push-mac6 ((sb !strbuf) (mac str)) -> !strbuf
@@ -1307,33 +1313,14 @@
   ;; 10. v2 Extensions: IPv4 TCP (proto 6) & EtherType 0x86dd Seam (Zero os.net_ipv6)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff 6-byte MAC begins with the IPv6 multicast prefix 33:33 (RFC 2464 Section 7).
-  (def- mac-ipv6-mcast-p ((mac str)) -> bool
-    (and (fx= (len mac) 6) (fx= (byte mac 0) 51) (fx= (byte mac 1) 51)))
-
-  ;; Parse Ethernet II frame for v2: admits IPv4, ARP, and IPv6 (0x86dd, own or 33:33:: multicast);
-  ;; drops VLAN/QinQ and foreign MACs without importing os.net_ipv6.
+  ;; Parse a v2 Ethernet frame, admitting IPv6 and guarding the interface address first.
   (def l2l3-eth-parse-v2 ((frame str) (facts LinkFacts)) -> (res/Result EthFrame str)
-    (let ((n (len frame)))
+    (let ((n (len frame))
+          (own (linkfacts-mac facts)))
       (cond
-        ((not (l2l3-mac-valid-p (linkfacts-mac facts))) (res/Err "eth_ifc_mac"))
+        ((not (l2l3-mac-valid-p own)) (res/Err "eth_ifc_mac"))
         ((or (fx< n (ETH-MIN-RX-LEN)) (fx> n (ETH-MAX-FRAME-LEN))) (res/Err "eth_len"))
-        (t
-          (let ((dst (sub frame 0 6))
-                (src (sub frame 6 12))
-                (etype (bytes-u16be-at frame 12)))
-            (cond
-              ((or (fx= etype (ETH-TYPE-VLAN)) (fx= etype (ETH-TYPE-QINQ))) (res/Err "eth_vlan"))
-              ((equal dst (linkfacts-mac facts))
-               (if (or (fx= etype (ETH-TYPE-IPV4)) (fx= etype (ETH-TYPE-ARP))
-                       (fx= etype (ETH-TYPE-IPV6)))
-                 (res/Ok (make-ethframe dst src etype (sub frame 14 n) n))
-                 (res/Err "eth_type")))
-              ((and (l2l3-mac-broadcast-p dst) (fx= etype (ETH-TYPE-ARP)))
-               (res/Ok (make-ethframe dst src etype (sub frame 14 n) n)))
-              ((and (mac-ipv6-mcast-p dst) (fx= etype (ETH-TYPE-IPV6)))
-               (res/Ok (make-ethframe dst src etype (sub frame 14 n) n)))
-              (t (res/Err "eth_dst"))))))))
+        (t (eth-parse-checked frame n own t)))))
 
   ;; Parse IPv4 packet for v2 admitting ICMP (1), TCP (6, tlen >= 40), and UDP (17, tlen >= 28).
   (def l2l3-ipv4-parse-v2 ((eth-payload str) (facts LinkFacts)) -> (res/Result Ipv4Packet str)

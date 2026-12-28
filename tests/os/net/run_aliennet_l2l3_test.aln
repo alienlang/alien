@@ -202,8 +202,49 @@
          (ok (chk (is-err-eq (l2/l2l3-eth-parse f-bcast-arp bad-mac-facts) "eth_ifc_mac")
                   "eth v1 drop invalid interface MAC" ok))
          (ok (chk (is-err-eq (l2/l2l3-eth-parse-v2 f-bcast-arp bad-mac-facts) "eth_ifc_mac")
-                  "eth v2 drop invalid interface MAC" ok)))
+                  "eth v2 drop invalid interface MAC" ok))
+         (runt (repeat-byte 0 13))
+         (ok (chk (is-err-eq (l2/l2l3-eth-parse runt bad-mac-facts) "eth_len")
+                  "eth v1 reports invalid length before invalid interface MAC" ok))
+         (ok (chk (is-err-eq (l2/l2l3-eth-parse-v2 runt bad-mac-facts) "eth_ifc_mac")
+                  "eth v2 reports invalid interface MAC before invalid length" ok)))
     (if ok (progn (print "[PASS] Ethernet II: length bounds, dst/broadcast ARP-only, VLAN/QinQ and ethertype drops") t) nil)))
+
+;; Outcome of one Ethernet parse: "ok" when every field matches the bytes sent, else the error code.
+(def- eth-outcome ((v2 bool) (facts l2/LinkFacts) (dst str) (etype i64)) -> str
+  (let* ((src (l2/l2l3-mac-bytes 82 84 0 18 52 86))
+         (body (repeat-byte 7 46))
+         (frame (cat dst src (bytes-byte (fxshr etype 8)) (bytes-byte (fxand etype 255)) body)))
+    (match (if v2 (l2/l2l3-eth-parse-v2 frame facts) (l2/l2l3-eth-parse frame facts))
+      ((res/Err e) e)
+      ((res/Ok f) (if (equal f (l2/make-ethframe dst src etype body (len frame))) "ok" "fields")))))
+
+;; Outcomes for one destination as IPv4, ARP, IPv6, VLAN and an unknown type, in that order.
+(def- eth-row ((v2 bool) (facts l2/LinkFacts) (dst str)) -> (list str)
+  (list (eth-outcome v2 facts dst (l2/ETH-TYPE-IPV4)) (eth-outcome v2 facts dst (l2/ETH-TYPE-ARP))
+        (eth-outcome v2 facts dst (l2/ETH-TYPE-IPV6)) (eth-outcome v2 facts dst (l2/ETH-TYPE-VLAN))
+        (eth-outcome v2 facts dst 34958)))
+
+;; Verify the v1 and v2 outcome of every destination class for IPv4, ARP, IPv6, VLAN and an unknown type.
+(def- test-ethernet-dst-type-matrix () -> bool !io
+  (let* ((facts (test-facts))
+         (own (l2/linkfacts-mac facts))
+         (near-lo (l2/l2l3-mac-bytes (byte own 0) (byte own 1) (byte own 2) (fxxor (byte own 3) 1) (byte own 4) (byte own 5)))
+         (near-hi (l2/l2l3-mac-bytes (byte own 0) (byte own 1) (byte own 2) (byte own 3) (byte own 4) (fxxor (byte own 5) 1)))
+         (mcast6 (l2/l2l3-mac-bytes 51 51 0 0 0 1))
+         (near-bcast (l2/l2l3-mac-bytes 255 255 255 255 255 254))
+         (near-mcast6 (l2/l2l3-mac-bytes 51 50 0 0 0 1))
+         (foreign (list "eth_dst" "eth_dst" "eth_dst" "eth_vlan" "eth_dst"))
+         (ok (chk (equal (eth-row nil facts own) (list "ok" "ok" "eth_type" "eth_vlan" "eth_type")) "eth v1 own" t))
+         (ok (chk (equal (eth-row t facts own) (list "ok" "ok" "ok" "eth_vlan" "eth_type")) "eth v2 own" ok))
+         (ok (chk (equal (eth-row nil facts (l2/l2l3-broadcast-mac)) (list "eth_dst" "ok" "eth_dst" "eth_vlan" "eth_dst")) "eth v1 broadcast" ok))
+         (ok (chk (equal (eth-row t facts (l2/l2l3-broadcast-mac)) (list "eth_dst" "ok" "eth_dst" "eth_vlan" "eth_dst")) "eth v2 broadcast" ok))
+         (ok (chk (equal (eth-row nil facts mcast6) foreign) "eth v1 33:33 multicast" ok))
+         (ok (chk (equal (eth-row t facts mcast6) (list "eth_dst" "eth_dst" "ok" "eth_vlan" "eth_dst")) "eth v2 33:33 multicast" ok))
+         (ok (chk (and (equal (eth-row t facts near-lo) foreign) (equal (eth-row t facts near-hi) foreign) (equal (eth-row t facts near-bcast) foreign)
+                       (equal (eth-row t facts near-mcast6) foreign))
+                  "eth v2 near misses" ok)))
+    (if ok (progn (print "[PASS] Ethernet II: v1 and v2 outcomes for every destination class and type") t) nil)))
 
 ;; Verify zero-padding from logical length with a dirty 1536 B reused TX buffer for UDP and ARP.
 (def- test-reused-buffer-padding () -> bool !io
@@ -645,6 +686,10 @@
          (ffff-seg (match (l2/l2l3-udp-build src-ip dst-ip 40001 7 zero-pay 1500)
                      ((res/Ok u) u) ((res/Err _) "")))
          (ok (chk (fx= (bytes-u16be-at ffff-seg 6) 65535) "UDP TX computed checksum 0 sent as 0xffff" ok))
+         (wire-zero (set-u16be-at ffff-seg 6 0))
+         (ok (chk (and (fx= (l2/l2l3-udp-checksum src-ip dst-ip wire-zero 0 10 nil) 0)
+                       (fx= (l2/l2l3-udp-checksum src-ip dst-ip wire-zero 0 10 t) 65535))
+                  "UDP checksum maps computed zero only for TX" ok))
          (ffff-ip (l2/make-ipv4packet src-ip dst-ip 17 64 1 16384 (fx+ 20 (len ffff-seg)) ffff-seg))
          (ok (chk (res/ok-p (l2/l2l3-udp-parse ffff-ip 1500)) "UDP RX accepts valid 0xffff checksum" ok))
          ;; Zero checksum on RX dropped.
@@ -885,6 +930,14 @@
                   "l2l3-ipv4-to-u32 fails closed to 0 on non-4-byte strings without OOB trap" ok)))
     (if ok (progn (print "[PASS] UDP RX MTU - 28 boundary & ARP/ICMP sliding 1 s rate windows") t) nil)))
 
+;; Verify carry folding for a long, unaligned span and its odd trailing byte.
+(def- test-inet-checksum-long-span () -> bool !io
+  (let ((s (cat "x" (repeat-byte 255 1472) (bytes-byte 1))))
+    (chk (and (fx= (l2/l2l3-inet-checksum s 1 1472) 0)
+              (fx= (l2/l2l3-inet-checksum s 1 1473) 65279)
+              (fx= (l2/l2l3-inet-checksum s 1 1474) 65535))
+         "internet checksum folds carry and checks the unaligned span" t)))
+
 ;; Standalone test runner entrypoint.
 (def xa-cli-main () -> i64 !io
   (let* ((ok0 (test-abi-err-codes))
@@ -898,7 +951,9 @@
          (ok8 (test-icmp-rules))
          (ok9 (test-udp-and-checksum-edges))
          (ok10 (test-rx-normalization-and-dispatch))
-         (ok11 (test-udp-rx-mtu-and-sliding-rate)))
-    (if (and ok0 ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11)
+         (ok11 (test-udp-rx-mtu-and-sliding-rate))
+         (ok12 (test-inet-checksum-long-span))
+         (ok13 (test-ethernet-dst-type-matrix)))
+    (if (and ok0 ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13)
       (progn (print "[PASS] run_aliennet_l2l3_test: all ABI, L2/L3/UDP, A.3.3 vector, padding, ARP & RX norm checks OK") 0)
       1)))

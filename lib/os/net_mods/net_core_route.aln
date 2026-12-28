@@ -316,35 +316,35 @@
                    (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 0)
                    (fx= (v6-hextet b 6) 0) (fx= (v6-hextet b 7) 1)))))
 
-  ;; Compare top rem bits of 16-byte addresses a and b starting at byte index i.
+  ;; Compare whole words directly, masking the last word when it is partial.
   (def- v6-prefix-eq-loop ((a str) (b str) (i i64) (rem i64)) -> bool
-    (cond
-      ((fx<= rem 0) t)
-      ((fx>= rem 8)
-       (and (fx= (byte a i) (byte b i)) (v6-prefix-eq-loop a b (fx+ i 1) (fx- rem 8))))
-      (t
-       (let ((mask (fxand 255 (fxshl 255 (fx- 8 rem)))))
-         (fx= (fxand (byte a i) mask) (fxand (byte b i) mask))))))
+    (let ((diff (fxxor (bytes-u32be-at a i) (bytes-u32be-at b i))))
+      (if (fx<= rem 32)
+        (fx= (fxshr diff (fx- 32 rem)) 0)
+        (and (fx= diff 0) (v6-prefix-eq-loop a b (fx+ i 4) (fx- rem 32))))))
 
-  ;; True iff all host bits after rem-pfx in 16-byte address b are zero (subnet-router anycast).
-  (def- v6-host-zero-loop ((b str) (i i64) (rem-pfx i64)) -> bool
-    (cond
-      ((fx>= i 16) t)
-      ((fx>= rem-pfx 8) (v6-host-zero-loop b (fx+ i 1) (fx- rem-pfx 8)))
-      ((fx<= rem-pfx 0) (and (fx= (byte b i) 0) (v6-host-zero-loop b (fx+ i 1) 0)))
-      (t
-       (let ((hmask (fx- (fxshl 1 (fx- 8 rem-pfx)) 1)))
-         (and (fx= (fxand (byte b i) hmask) 0) (v6-host-zero-loop b (fx+ i 1) 0))))))
+  ;; True iff the masked word at i and every later word of 16-byte address b are zero.
+  (def- v6-host-zero-loop ((b str) (i i64) (mask i64)) -> bool
+    (or (fx>= i 16)
+        (and (fx= (fxand (bytes-u32be-at b i) mask) 0)
+             (v6-host-zero-loop b (fx+ i 4) 4294967295))))
 
-  ;; True iff 16-byte IPv6 target lies in prefix (own, plen) with plen in 1..128.
+  ;; True iff target lies in a 1..128-bit prefix. Check the leading byte
+  ;; (both leading bytes when covered) before the word loop.
   (def os-net-ipv6-on-link-p ((target str) (own str) (plen i64)) -> bool
-    (and (fx= (len target) 16) (fx= (len own) 16) (fx>= plen 1) (fx<= plen 128)
-         (v6-prefix-eq-loop target own 0 plen)))
+    (cond
+      ((fx<= plen 0) nil)
+      ((or (fx> plen 128) (not (fx= (len target) 16)) (not (fx= (len own) 16))) nil)
+      ((if (fx>= plen 16)
+         (fx= (bytes-u16-at target 0) (bytes-u16-at own 0))
+         (or (fx< plen 8) (fx= (byte target 0) (byte own 0))))
+       (or (fx= plen 8) (v6-prefix-eq-loop target own 0 plen)))
+      (t nil)))
 
   ;; True iff 16-byte IPv6 target has all-zero host bits for prefix plen (subnet-router anycast).
   (def os-net-ipv6-subnet-anycast-p ((target str) (plen i64)) -> bool
     (and (fx= (len target) 16) (fx>= plen 1) (fx< plen 128)
-         (v6-host-zero-loop target 0 plen)))
+         (v6-host-zero-loop target (fxshl (fxshr plen 5) 2) (fxshr 4294967295 (fxand plen 31)))))
 
   ;; Scan certified native interfaces for IPv6 own/link-local/anycast deny and on-link membership.
   ;; Skips has_v6 = 0 and unassigned p2p WWAN rows; assigned p2p WWAN acts as /128 own-address deny
