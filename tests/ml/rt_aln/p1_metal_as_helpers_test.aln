@@ -1,5 +1,5 @@
 ;;; Builds the freestanding Metal helpers for both Linux targets, links the native
-;;; object without a runtime, and exercises the seven exports through their C ABI.
+;;; object without a runtime, and exercises the ten exports through their C ABI.
 (import sh :as sh)
 (import str :as s)
 
@@ -44,7 +44,8 @@
       (expect! checks "dynamic export names and types"
         '(("mtl_as_alloc_slot" "T") ("mtl_as_make_handle" "T") ("mtl_as_plan_op" "T")
           ("mtl_as_pool_can_admit" "T") ("mtl_as_pool_find" "T") ("mtl_as_resolve_slot" "T")
-          ("mtl_as_round_alloc" "T")) rows))
+          ("mtl_as_round_alloc" "T") ("w5a_md_metal_copy3d_check" "T")
+          ("w5a_md_metal_embed_ids_ok" "T") ("w5a_md_metal_sdpa_auto_split" "T")) rows))
     (expect! checks "DSO undefined symbols" "" (run! (list nm "-D" "-u" so)))
     so))
 
@@ -287,6 +288,55 @@
     (ffi-free-buf req 200)
     (ffi-free-buf out 88)))
 
+;; Checks the split thresholds on both sides, rounding up, and products above u64.
+(def- split-cases! ((checks int) (lib int)) -> any (!io !ffi)
+  (let ((split (dl-sym lib "w5a_md_metal_sdpa_auto_split")))
+    (for-each (lambda (v)
+      (expect! checks (cat "sdpa split " (str v)) (at v 2)
+        (call-c-fn (c-fn (i64 i64) -> i64) split (at v 0) (at v 1))))
+      '((0 0 4) (1 1 4) (1 159 4) (1 160 1) (4 160 1) (637 1 1) (636 1 2) (319 1 2) (318 1 4) (5 80 1) (5 79 2)
+        (3 80 2) (3 79 4) (-1 1 1) (-1 0 4) (0 -1 4) (16 4611686018427387904 1) (2 -1 1)))))
+
+;; Checks copy extents, error order, u64 overflow and destination overlap. Rows are
+;; (n0 n1 n2 src-off src-s0 src-s1 dst-off dst-s0 dst-s1 bytes src-elems dst-elems status).
+(def- copy-cases! ((checks int) (lib int) (c int)) -> any (!io !ffi)
+  (let ((check (dl-sym lib "w5a_md_metal_copy3d_check")))
+    (for-each (lambda (v)
+      ;; Each write also clears the next u32, which the following one fills; the padding word at 12 is ignored.
+      (ffi-write-i64 c 0 (at v 0)) (ffi-write-i64 c 4 (at v 1)) (ffi-write-i64 c 8 (at v 2)) (ffi-write-i64 c 12 4294967295)
+      (write-words! c 16 (list (at v 3) (at v 4) (at v 5) (at v 6) (at v 7) (at v 8)))
+      (expect! checks (cat "copy3d " (str v)) (at v 12)
+        (call-c-fn (c-fn (c-ptr i64 i64 i64) -> i64) check c (at v 9) (at v 10) (at v 11))))
+      '((2 3 4 0 12 4 0 12 4 64 24 24 0) (2 3 4 0 12 4 0 12 4 65 24 24 0) (2 3 4 0 12 4 0 12 4 63 24 24 -2)
+        (2 3 4 0 12 4 0 12 4 -64 24 24 -2) (2 3 4 0 12 4 0 12 4 64 23 24 -2) (2 3 4 0 12 4 0 12 4 64 24 23 -2)
+        (2 3 4 1 12 4 0 12 4 64 24 24 -2) (2 3 4 0 12 4 1 12 4 64 24 24 -2)
+        (2 3 4 0 12 4 0 11 4 64 24 24 -2) (2 3 4 0 12 4 0 12 3 64 24 24 -2) (2 3 4 0 0 0 0 12 4 64 4 24 0)
+        (1 1 4 0 -1 -1 0 -1 -1 64 4 4 0) (1 3 4 0 0 4 0 0 4 64 12 12 0) (2 1 4 0 4 0 0 4 0 64 8 8 0)
+        (2 1 4 0 4 0 0 3 0 64 8 8 -2)
+        (0 3 4 -1 -1 -1 -1 -1 -1 64 0 0 0) (2 0 4 0 12 4 0 12 4 64 0 0 0) (2 3 0 0 12 4 0 12 4 64 0 0 0)
+        (1 1 4294966783 0 0 0 0 0 0 64 4294966783 4294966783 0) (1 1 4294966784 0 0 0 0 0 0 64 -1 -1 -7)
+        (4294966784 1 1 0 0 0 0 0 0 64 -1 -1 -7) (1 4294966784 1 0 0 0 0 0 0 64 -1 -1 -7)
+        (3 1 1 0 -1 0 0 1 0 64 -1 -1 -7) (1 3 1 0 0 -1 0 0 1 64 -1 -1 -7) (3 1 1 0 1 0 0 -1 0 64 -1 -1 -7)
+        (1 3 1 0 0 1 0 0 -1 64 -1 -1 -7) (2 1 1 -1 1 0 0 1 0 64 -1 -1 -7) (1 2 1 -1 0 1 0 0 1 64 -1 -1 -7)
+        (1 1 2 -1 0 0 0 0 0 64 -1 -1 -7) (1 1 1 -1 0 0 0 0 0 64 -1 -1 -2) (1 1 1 -2 0 0 -2 0 0 64 -1 -1 0)
+        (1 1 2 0 0 0 -1 0 0 64 1 -1 -2) (1 1 2 0 0 0 -1 0 0 64 2 -1 -7)))))
+
+;; Checks ID widths, signs, vocabulary bounds and byte spans on an unaligned ID array.
+(def- embed-cases! ((checks int) (lib int) (buf int)) -> any (!io !ffi)
+  (let ((check (dl-sym lib "w5a_md_metal_embed_ids_ok")) (ids (+ buf 1)))
+    (for-each (lambda (v)
+      (write-words! ids 0 (at v 0))
+      (expect! checks (cat "embed ids " (str v)) (at v 5)
+        (call-c-fn (c-fn (c-ptr i64 i64 i64 i64) -> i64) check ids (at v 1) (at v 2) (at v 3) (at v 4))))
+      '(((30064771075) 8 2 8 0 1) ((30064771075) 8 2 7 0 0) ((30064771075) 8 1 4 0 1) ((30064771075) 7 2 8 0 0)
+        ((30064771075) 8 2 8 1 1) ((30064771075) 8 3 8 0 0) ((4294967295) 4 1 4294967295 0 0)
+        ((4294967294) 4 1 4294967295 0 1) ((2147483648) 4 1 4294967295 0 1) ((2147483648) 4 1 4294967295 1 0)
+        ((2147483647) 4 1 4294967295 1 1) ((2147483647) 4 1 2147483647 1 0) ((0) 4 1 0 0 0)
+        ((7 3) 16 2 8 2 1) ((7 3) 16 2 7 2 0) ((3 7) 16 2 7 2 0) ((3 7) 15 2 8 2 0) ((-1) 8 1 4294967295 2 0)
+        ((4294967296) 8 1 4294967295 2 0) ((0) 8 1 4294967296 2 0) ((0) 8 1 -1 0 0)
+        ((9) 8 0 0 2 1) ((9) -8 0 -1 0 1) ((9) 8 0 9 3 0) ((9) 8 0 9 -1 0) ((0) 8 -1 9 0 0)
+        ((0) -8 1 9 2 0) ((0) -4 1 9 0 0) ((0) 8 2305843009213693952 9 2 0) ((0) 8 4611686018427387904 9 0 0)))))
+
 ;; Loads the audited DSO and calls each export via its exact native C signature.
 (def- exercise! ((checks int) (so str)) -> any (!io !ffi)
   (let ((lib (dl-open so 2)) (buf (ffi-alloc-buf 4104)))
@@ -296,6 +346,9 @@
     (resolve-cases! checks lib buf)
     (pool-cases! checks lib buf)
     (planner! checks lib)
+    (split-cases! checks lib)
+    (copy-cases! checks lib buf)
+    (embed-cases! checks lib buf)
     (ffi-free-buf buf 4104)
     (expect! checks "dlclose" 0 (dl-close lib))))
 
@@ -314,6 +367,6 @@
            (let ((checks (ffi-alloc-buf 8)))
              (ffi-write-i64 checks 0 0)
              (exercise! checks (build! checks dir (cat arch "-linux") ld nm))
-             (print (cat "[PASS] Metal helpers: " (str (ffi-read-i64 checks 0)) " checks; 7 exports; 0 undefined symbols"))
+             (print (cat "[PASS] Metal helpers: " (str (ffi-read-i64 checks 0)) " checks; 10 exports; 0 undefined symbols"))
              (ffi-free-buf checks 8)
              0)))))))

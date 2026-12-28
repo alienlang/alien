@@ -4,7 +4,7 @@
  * are uninitialized. Compiles with -fobjc-arc or MRC on macOS arm64;
  * unavailable C11 stubs elsewhere. Handle/slot/pool/rounding and 15-op
  * validation/planning run in freestanding Typed Alien-S
- * (ext/ml/kernels/rt_vk_metal_leaves.aln).
+ * (ext/ml/rt_aln/core/metal_as_helpers.als).
  * ------------------------------------------------------------------------- */
 
 #define RT_METAL_NO_INLINE_STUBS 1
@@ -195,7 +195,7 @@ RtMetalStatus rt_metal_init(RtMetalCtx **out_ctx, char *errbuf, size_t errsz) {
 #ifndef ALIEN_ML_HAVE_C1_METAL_LEAVES
     if (errbuf && errsz > 0)
         snprintf(errbuf, errsz, "Metal build misconfigured: compiled without -DALIEN_ML_HAVE_C1_METAL_LEAVES and "
-                 "rt_vk_metal_leaves.o (a build error, not a missing Metal device)");
+                 "metal_as_helpers.o (a build error, not a missing Metal device)");
     return RT_METAL_ERR_UNAVAILABLE;
 #else
     @autoreleasepool {

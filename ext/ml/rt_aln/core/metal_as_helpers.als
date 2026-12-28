@@ -1,4 +1,4 @@
-;;; Freestanding C-ABI helpers for rt_metal_ops.m.
+;;; Freestanding C-ABI helpers for rt_metal_ops.m (mtl_as_*) and rt_metal_ops.h (w5a_md_metal_*).
 ;;; The slice ABI is (pointer, signed byte length); size and generation words are unsigned bit patterns.
 
 ;; Finds the first unused complete slot among the 4096 representable indices.
@@ -314,3 +314,60 @@
       ((= kind 13) (call-leaf plan_cast req out 4 2))
       ((= kind 14) (call-leaf plan_cast req out 2 4))
       (else -2)))))
+
+;;; Helpers behind the inline functions of rt_metal_ops.h. The w5a_md_ names are the ABI that header already
+;;; declares, so a build picks its provider at link time and must link exactly one.
+
+;; Simdgroups per SDPA query row: 1 when ceil(rows/4)*bh_kv reaches 160 threadgroups, 2 when ceil(rows/2)*bh_kv
+;; does, else 4. A product above u64 counts as reaching it.
+(def w5a_md_metal_sdpa_auto_split ((rows_per_kv i64) (bh_kv i64)) -> i64
+  (let ((q4 i64 (+ (shr rows_per_kv 2) (if (!= (bit-and rows_per_kv 3) 0) 1 0)))
+        (q2 i64 (+ (shr rows_per_kv 1) (bit-and rows_per_kv 1))))
+    (if (or (!= (umulh q4 bh_kv) 0) (u>= (* q4 bh_kv) 160)) (return 1))
+    (if (or (!= (umulh q2 bh_kv) 0) (u>= (* q2 bh_kv) 160)) (return 2))
+    (return 4)))
+
+;; Checks that off + m0*s0 + m1*s1 + m2, the last index a copy touches, fits u64 (-7) and is below elems (-2).
+(def- copy_last_ok ((off i64) (m0 i64) (s0 i64) (m1 i64) (s1 i64) (m2 i64) (elems i64)) -> i64
+  (if (or (!= (umulh m0 s0) 0) (!= (umulh m1 s1) 0)) (return -7))
+  (let* ((a i64 (+ off (* m0 s0))) (b i64 (+ a (* m1 s1))) (last i64 (+ b m2)))
+    (if (or (u< a off) (u< b a) (u< last b)) (return -7))
+    (return (if (u>= last elems) -2 0))))
+
+;; Validates RtMetalCopy3D: u32 n0/n1/n2 at 0/4/8, u64 src off/s0/s1 at 16/24/32 and dst off/s0/s1 at 40/48/56.
+;; Source errors precede destination errors, and rows or planes that overlap in the destination are invalid.
+(def w5a_md_metal_copy3d_check ((c (slice u8)) (src_elems i64) (dst_elems i64)) -> i64
+  (if (< (len c) 64) (return -2))
+  (let ((n0 i64 (load-u32 c 0)) (n1 i64 (load-u32 c 4)) (n2 i64 (load-u32 c 8))
+        (ds0 i64 (load-u64 c 48)) (ds1 i64 (load-u64 c 56)))
+    (if (or (= n0 0) (= n1 0) (= n2 0)) (return 0))
+    (if (or (= (call-leaf dim_ok n0) 0) (= (call-leaf dim_ok n1) 0) (= (call-leaf dim_ok n2) 0)) (return -7))
+    (let* ((m0 i64 (- n0 1)) (m1 i64 (- n1 1)) (m2 i64 (- n2 1))
+           (src i64 (call-leaf copy_last_ok (load-u64 c 16) m0 (load-u64 c 24) m1 (load-u64 c 32) m2 src_elems)))
+      (if (!= src 0) (return src))
+      (let ((dst i64 (call-leaf copy_last_ok (load-u64 c 40) m0 ds0 m1 ds1 m2 dst_elems)))
+        (if (!= dst 0) (return dst)))
+      (if (and (u> n1 1) (u< ds1 n2)) (return -2))
+      (if (and (u> n0 1) (u< ds0 (+ (* m1 ds1) n2))) (return -2))
+      (return 0))))
+
+;; Returns 1 when all t_cnt little-endian IDs (kind 0 u32, 1 i32, 2 i64) are in [0, vocab), else 0.
+;; One unsigned compare also rejects negatives: vocab fits u32, and the i32 limit is capped at 2^31.
+(def w5a_md_metal_embed_ids_ok ((ids (slice u8)) (t_cnt i64) (vocab i64) (kind i64)) -> i64
+  (if (or (< t_cnt 0) (< kind 0) (> kind 2)) (return 0))
+  (if (= t_cnt 0) (return 1))
+  (if (or (u> vocab 4294967295) (< (len ids) 0)) (return 0))
+  (let ((n i64 (len ids)) (i i64 0))
+    (if (= kind 2)
+      (let ()
+        (if (> t_cnt (shr n 3)) (return 0))
+        (while (< i t_cnt)
+          (if (u>= (load-u64 ids (shl i 3)) vocab) (return 0))
+          (set! i (+ i 1)))
+        (return 1)))
+    (if (> t_cnt (shr n 2)) (return 0))
+    (let ((lim i64 (if (and (= kind 1) (> vocab 2147483648)) 2147483648 vocab)))
+      (while (< i t_cnt)
+        (if (>= (load-u32 ids (shl i 2)) lim) (return 0))
+        (set! i (+ i 1))))
+    (return 1)))
