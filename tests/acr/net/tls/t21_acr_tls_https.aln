@@ -433,7 +433,9 @@
          (_o (proc-write srv "pong\n"))
          (c6 (expect-read "openssl-ku-server-answered-request" c5 "pong\n")))
     (tls/acr-tls-close c6)
-    (proc-write srv "Q\n")
+    ;; Closing stdin ends a server that is still waiting for console input. Writing "Q" instead races
+    ;; the exit that the close_notify already causes, and the write fails when the server wins.
+    (proc-write srv nil)
     (assert-ok "openssl-ku-s_server-exit" (fx= (proc-wait srv) 0))
     (print "  openssl s_server KeyUpdate (k, K, client-requested): PASS") t))
 
@@ -717,6 +719,15 @@
 ;; Count this process's open descriptors.
 (def- open-fd-count () -> i64 !fs-ro (len (sys-readdir "/proc/self/fd")))
 
+;; Wait until the descriptor count falls back to base, or tries run out, and return the last count.
+;; A crashed handler's socket closes on the reactor, shortly after the client sees the failure, so a
+;; count taken at once can still include it without anything having leaked.
+(def- await-fd-count ((base i64) (tries i64)) -> i64 (!fs-ro !actors)
+  (let ((n (open-fd-count)))
+    (if (or (fx<= n base) (fx<= tries 0))
+      n
+      (progn (recv-match ((:after 10) t)) (await-fd-count base (fx- tries 1))))))
+
 ;; Issue n sequential requests to the crashing handler, returning t only if every one gets no body.
 (def- crash-requests ((port i64) (pin str) (n i64)) -> bool (!io !fs-ro)
   (or (fx= n 0)
@@ -766,7 +777,7 @@
          (t0 (sys-time-ns))
          (crashed (crash-requests port pin 4))
          (ms (/ (- (sys-time-ns) t0) 1000000))
-         (fds1 (open-fd-count)))
+         (fds1 (await-fd-count fds0 200)))
     (assert-ok "https-warm" (equal warm "pong"))
     (assert-ok "https-crash-no-body" crashed)
     (assert-ok (cat "https-crash-closes-promptly (" (str ms) " ms for 4)") (< ms 8000))

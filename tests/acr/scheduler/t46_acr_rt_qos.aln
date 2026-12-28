@@ -53,15 +53,24 @@
   (print msg)
   t)
 
-;; Spin iterations that take roughly ms milliseconds on this host (measured once in main); the probe
-;; result is checked so the timed spin is never dead code.
+;; Fastest of tries timed spins of probe iterations, in nanoseconds; every result is checked so no
+;; probe is dead code. The fastest probe wins because a scheduling pause can only make a probe slower,
+;; and a spin count measured during a pause would make every later blocker finish far too early.
+(def- calibrate-probe ((probe i64) (tries i64) (best i64)) -> i64 !io
+  (if (fx<= tries 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (r (work probe))
+           (dt (fx- (sys-time-ns) t0)))
+      (assert-ok "calibration spin result" (and (fx>= r 0) (fx= r (spin-loop probe 0))))
+      (calibrate-probe probe (fx- tries 1) (if (or (fx<= best 0) (and (fx> dt 0) (fx< dt best))) dt best)))))
+
+;; Spin iterations that take roughly ms milliseconds on this host. The probe is long enough that timer
+;; noise cannot dominate it, unlike a single sub-millisecond spin.
 (def- calibrate ((ms i64)) -> i64 !io
-  (let* ((probe 200000)
-         (t0 (sys-time-ns))
-         (r (work probe))
-         (dt (fx- (sys-time-ns) t0))
+  (let* ((probe 2000000)
+         (dt (calibrate-probe probe 5 0))
          (per-ms (if (fx<= dt 0) probe (fx/ (fx* probe 1000000) dt))))
-    (assert-ok "calibration spin result" (and (fx>= r 0) (fx= r (spin-loop probe 0))))
     (if (fx< (fx* per-ms ms) 1000) 1000 (fx* per-ms ms))))
 
 ;; Insert v into an ascending list.
@@ -267,6 +276,31 @@
         ((qos/QosFailed _ id _) (collect-ids s quiet-ms (cons (cons id ':failed) acc)))
         (_ (collect-ids s quiet-ms acc))))))
 
+;; Collect exactly n terminal replies, waiting up to 60 s for each. A quiet period alone cannot collect
+;; them, because a blocker that takes longer than the quiet period under load looks like no reply at all.
+(def- collect-ids-n ((s Sched) (n i64) (acc (list (pair i64 sym)))) -> (list (pair i64 sym)) (!io !actors)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let (((rep (? (qos/QosReply i64))) (qos/qos-await s -1 60000)))
+      (if (null rep)
+        (error "t46_acr_rt_qos FAIL: scheduler reply timeout")
+        (match rep
+          ((qos/QosDone _ id lane _ _ _) (collect-ids-n s (fx- n 1) (cons (cons id lane) acc)))
+          ((qos/QosFailed _ id _) (collect-ids-n s (fx- n 1) (cons (cons id ':failed) acc)))
+          (_ (collect-ids-n s n acc)))))))
+
+;; Collect the n replies a phase owes, then anything else that arrives within quiet-ms, so a stray or
+;; duplicate reply still shows up in the result.
+(def- collect-ids-all ((s Sched) (n i64) (quiet-ms i64)) -> (list (pair i64 sym)) (!io !actors)
+  (append (collect-ids-n s n nil) (collect-ids s quiet-ms nil)))
+
+;; Poll scheduler stats until key reaches want, or about 10 s pass.
+(def- wait-sched-stat ((s Sched) (key str) (want i64) (tries i64)) -> bool (!io !actors)
+  (cond
+    ((fx= (get-or (qos/qos-stats s) key -1) want) t)
+    ((fx<= tries 0) nil)
+    (t (progn (sleep-ms 5) (wait-sched-stat s key want (fx- tries 1))))))
+
 ;; Ids of collected (id . outcome) pairs.
 (def- ids-of ((xs (list (pair i64 sym))) (acc (list i64))) -> (list i64)
   (if (null xs) (reverse acc) (ids-of (cdr xs) (cons (car (car xs)) acc))))
@@ -291,7 +325,7 @@
   (let* (((s Sched) (qos/qos-sched-start-opts 2 1 5 8 work))
          (nl 40)
          (nh 30)
-         (_lows (submit-n s ':low (fx* ms-spin 4) nl nil))
+         (_lows (submit-n s ':low (fx* ms-spin 10) nl nil))
          (_hs (submit-spaced s (fx/ ms-spin 20) nh 2))
          (got (collect s (fx+ nl nh) nil))
          (hi (lane-lat got ':high nil))
@@ -316,16 +350,19 @@
            "us, low p50=" (str (fx/ p50l 1000)) "us under " (str nl) "x:low flood, pinned=" (str (get-or st "pinned" 0)) ")"))))
 
 ;; With one general worker, a continuous :high flood still lets every :low task through (burst share),
-;; and under a :normal flood an aged :low head alternates with :normal (aging).
+;; and under a :normal flood an aged :low head alternates with :normal (aging). Each blocker runs far
+;; longer than the flood takes to submit, so the whole flood is queued before the worker picks again;
+;; a blocker that finishes mid-submission lets the low tasks drain as ordinary work, and then neither
+;; the burst share nor aging has to engage.
 (def- test-starvation ((ms-spin i64)) -> bool (!io !fs-ro !exec !try !actors)
-  (let* (((s Sched) (qos/qos-sched-start-opts 1 0 5 4 work))
-         (_blk (qos/qos-submit s ':high (fx* ms-spin 10)))
+  (let* (((s Sched) (qos/qos-sched-start-opts 1 0 200 4 work))
+         (_blk (qos/qos-submit s ':high (fx* ms-spin 500)))
          (_lows (submit-n s ':low (fx/ ms-spin 5) 10 nil))
          (_his (submit-n s ':high (fx/ ms-spin 5) 200 nil))
          (got (collect s 211 nil))
          (lows-early (before-last got ':low ':high 0 0))
          (st (qos/qos-stats s))
-         (_blk2 (qos/qos-submit s ':normal (fx* ms-spin 10)))
+         (_blk2 (qos/qos-submit s ':normal (fx* ms-spin 500)))
          (_lows2 (submit-n s ':low (fx/ ms-spin 5) 10 nil))
          (_nms (submit-n s ':normal (fx/ ms-spin 5) 100 nil))
          (got2 (collect s 111 nil))
@@ -354,7 +391,7 @@
 ;; check worker results are the real spin values.
 (def- test-reprio ((ms-spin i64)) -> bool (!io !fs-ro !exec !try !actors)
   (let* (((s Sched) (qos/qos-sched-start-opts 1 0 100000 1000 work))
-         (_blk (qos/qos-submit s ':high (fx* ms-spin 20)))
+         (_blk (qos/qos-submit s ':high (fx* ms-spin 250)))
          (ids (submit-n s ':low 1000 3 nil))
          (moved (qos/qos-set-priority s (nth 2 ids) ':high))
          (missing (qos/qos-set-priority s 4242424 ':high))
@@ -382,10 +419,8 @@
 ;; only general worker is still busy with a long blocker.
 (def- test-reprio-wakeup ((ms-spin i64)) -> bool (!io !fs-ro !exec !try !actors)
   (let* (((s Sched) (qos/qos-sched-start-opts 1 1 100000 1000 work))
-         (blk (qos/qos-submit s ':normal (fx* ms-spin 400)))
-         (_ (sleep-ms 20))
+         (blk (qos/qos-submit s ':normal (fx* ms-spin 500)))
          (lo (qos/qos-submit s ':low 1000))
-         (_q (sleep-ms 20))
          (st0 (qos/qos-stats s))
          (t0 (sys-time-ns))
          (moved (qos/qos-set-priority s lo ':high))
@@ -403,8 +438,7 @@
 ;; The lane cap bounds both submission and reprioritization into a full lane.
 (def- test-lane-cap ((ms-spin i64)) -> bool (!io !fs-ro !exec !try !actors)
   (let* (((s Sched) (qos/qos-sched-start-capped 1 0 100000 1000 2 work))
-         (blk (qos/qos-submit s ':normal (fx* ms-spin 100)))
-         (_ (sleep-ms 10))
+         (blk (qos/qos-submit s ':normal (fx* ms-spin 250)))
          (h1 (qos/qos-submit s ':high 10))
          (h2 (qos/qos-submit s ':high 10))
          (lo (qos/qos-submit s ':low 10))
@@ -412,7 +446,7 @@
          (h3 (qos/qos-submit s ':high 10))
          ((rej (? (qos/QosReply i64))) (qos/qos-await s h3 5000))
          (st (qos/qos-stats s))
-         (outs (collect-ids s 2000 nil))
+         (outs (collect-ids-all s 4 2000))
          (ids (sort-asc (ids-of outs nil) nil)))
     (assert-ok "reprio into full lane refused" (not moved))
     (assert-ok "reprio_rejected counted" (fx= (get-or st "reprio_rejected" 0) 1))
@@ -448,17 +482,17 @@
     (assert-ok "50 ids, all distinct" (and (fx= (len all) 50) (strictly-asc all)))
     ;; Running task abandoned by a qos-call timeout: no stray reply afterwards.
     (let* ((t0 (sys-time-ns))
-           (late (qos/qos-call s ':normal (fx* ms-spin 150) 10))
+           (late (qos/qos-call s ':normal (fx* ms-spin 250) 10))
            (el (ms-since t0)))
       (assert-ok "qos-call timed out" (and (null late) (fx< el 5000)))
-      (sleep-ms 300)
+      (assert-ok "abandoned task finished" (wait-sched-stat s "abandoned" 0 2000))
       (assert-ok "no stray reply after abandoned call" (null (qos/qos-await s -1 50))))
     ;; Queued task canceled by a qos-call timeout.
-    (let* ((b1 (qos/qos-submit s ':normal (fx* ms-spin 150)))
-           (b2 (qos/qos-submit s ':normal (fx* ms-spin 150)))
+    (let* ((b1 (qos/qos-submit s ':normal (fx* ms-spin 250)))
+           (b2 (qos/qos-submit s ':normal (fx* ms-spin 250)))
            (late2 (qos/qos-call s ':low 5 10))
            (st (qos/qos-stats s))
-           (outs (collect-ids s 1000 nil)))
+           (outs (collect-ids-all s 2 1000)))
       (assert-ok "queued qos-call timed out" (null late2))
       (assert-ok "queued call canceled" (fx= (get-or st "canceled" 0) 1))
       (assert-ok "only blockers reply" (equal (sort-asc (ids-of outs nil) nil) (sort-asc (list b1 b2) nil)))
@@ -466,7 +500,7 @@
     ;; Stop with queued and running work: one outcome per id, nothing afterwards.
     (let* ((ids (submit-n s ':normal (fx* ms-spin 5) 30 nil))
            (stopped (qos/qos-sched-stop s))
-           (outs (collect-ids s 500 nil))
+           (outs (collect-ids-all s 30 500))
            (got (sort-asc (ids-of outs nil) nil))
            (t1 (sys-time-ns))
            (after (qos/qos-submit s ':high 1))
@@ -989,15 +1023,14 @@
 ;; Only a task's submitter may move it between lanes; another actor's qos-set-priority is refused.
 (def- test-reprio-owner ((ms-spin i64)) -> bool (!io !fs-ro !exec !try !actors)
   (let* (((s Sched) (qos/qos-sched-start-opts 1 0 100000 1000 work))
-         (blk (qos/qos-submit s ':normal (fx* ms-spin 100)))
-         (_ (sleep-ms 10))
+         (blk (qos/qos-submit s ':normal (fx* ms-spin 250)))
          (lo (qos/qos-submit s ':low 1000))
          ((boss (pid CallRep)) (self))
          (_h (spawn (lambda () (send boss (CallDone (if (qos/qos-set-priority s lo ':high) 1 0) 0))) nil))
          (other (recv-match ((CallDone v _) v) ((:after 30000) -1)))
          (st (qos/qos-stats s))
          (mine (qos/qos-set-priority s lo ':normal))
-         (outs (collect-ids s 2000 nil)))
+         (outs (collect-ids-all s 2 2000)))
     (assert-ok "another actor cannot reprioritize a task" (fx= other 0))
     (assert-ok "foreign reprio leaves the task on its lane" (and (fx= (get-or st "queued.low" -1) 1)
                                                                 (fx= (get-or st "queued.high" -1) 0)))
@@ -1010,8 +1043,7 @@
 ;; reading as an empty lane) and reports a non-negative wait.
 (def- test-future-stamp ((ms-spin i64)) -> bool (!io !fs-ro !exec !try !actors)
   (let* (((s Sched) (qos/qos-sched-start-opts 1 0 5 8 work))
-         (blk (qos/qos-submit s ':normal (fx* ms-spin 50)))
-         (_ (sleep-ms 10))
+         (blk (qos/qos-submit s ':normal (fx* ms-spin 125)))
          ((me (pid (qos/QosReply i64))) (self))
          (_f (send s (qos/QosSubmit 77 ':high 321 me (fx+ (sys-time-ns) 1000000000000))))
          (id (recv-match ((qos/QosSubmitted r2 i ok) :when (fx= r2 77) (if ok i -1)) ((:after 5000) -1)))
@@ -1020,7 +1052,7 @@
     (assert-ok "future-stamped submit admitted" (fx> id 0))
     (assert-ok "future-stamped task runs" (fx= (rep-val rep) (work 321)))
     (assert-ok "reported wait never negative" (fx>= (rep-wait rep) 0))
-    (assert-ok "blocker completes" (fx= (rep-val b) (work (fx* ms-spin 50))))
+    (assert-ok "blocker completes" (fx= (rep-val b) (work (fx* ms-spin 125))))
     (finish-sched "future stamp sched stop" s "  future submit stamp clamped (task served, wait >= 0)")))
 
 ;; Arbitrarily deep payload for the wire-depth regressions.
