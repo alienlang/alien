@@ -1,0 +1,63 @@
+;;; Known-answer rows: print the text that the library computed, then compare it with an independent vector.
+;;; Every mismatch is reported under its own label, so one fault cannot hide another label.
+(module kat
+  (import str :as s)
+  (export Row row finish pattern refusal csv yn hex)
+
+  ;; One named result, as computed.
+  (struct Row (label str) (got str))
+  ;; Short constructor for the tables of the programs.
+  (def row ((label str) (got str)) -> Row (make-row label got))
+
+  ;; Lowercase hexadecimal text of a byte string, after its length.
+  (def hex ((raw str)) -> str (cat (str (len raw)) ":" (s/bytes-to-hex raw)))
+
+  ;; Decimal integers joined with commas.
+  (def csv ((xs (list i64))) -> str
+    (cond ((null xs) "") ((null (cdr xs)) (str (car xs))) (t (cat (str (car xs)) "," (csv (cdr xs))))))
+
+  ;; A decision as a letter.
+  (def yn ((x bool)) -> str (if x "y" "n"))
+
+  ;; Deterministic input bytes; the reference program repeats this formula, and no library code is involved.
+  (def pattern ((seed i64) (n i64)) -> str (strbuf-to-str (pattern-go seed 0 n (strbuf-new n))))
+
+  ;; Append byte i, which mixes a shifted square with a linear term so that neighboring chunks differ.
+  (def- pattern-go ((seed i64) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb
+      (pattern-go seed (fx+ i 1) n
+        (strbuf-push-byte! sb (fxand (fxxor (fxshr (fx* i (fx+ i seed)) 3) (fx* (fx+ i seed) 29)) 255)))))
+
+  ;; Error text of a computation that must stop, or what it returned instead.
+  (def refusal ((f (fn () str))) -> str !try
+    (let ((r (xa-try f)))
+      (if (eq (at r 0) 'err) (cat "error:" (str (at r 1))) (cat "accepted:" (str (at r 1))))))
+
+  ;; Print each row; returns how many differ from their vector.
+  (def- report ((rows (list Row)) (wants (map str str)) (bad i64)) -> i64 !io
+    (if (null rows) bad
+      (let* ((label (row-label (car rows))) (got (row-got (car rows)))
+             (want (if (has wants label) (get wants label) (error (cat "missing label " label " in the vectors"))))
+             (ok (equal got want)))
+        (progn
+          (print (if ok (cat label " = " got) (cat "assertion " label ": got " got "; want " want)))
+          (report (cdr rows) wants (if ok bad (fx+ bad 1)))))))
+
+  ;; The set of row labels; a label that comes twice stops the program.
+  (def- labels ((rows (list Row)) (seen (map str bool))) -> (map str bool)
+    (if (null rows) seen
+      (let ((label (row-label (car rows))))
+        (if (has seen label) (error (cat "duplicate label " label)) (labels (cdr rows) (put seen label t))))))
+
+  ;; The vectors from the first one that has no row.
+  (def- unchecked ((wants (list str)) (seen (map str bool))) -> (list str)
+    (if (or (null wants) (not (has seen (car wants)))) wants (unchecked (cdr wants) seen)))
+
+  ;; Only a run that checked every vector exactly once and without a mismatch ends with the completion marker of the harness.
+  ;; A duplicate or missing label stops the program before its first row; a row without a vector stops it at that row.
+  (def finish ((rows (list Row)) (wants (map str str))) -> i64 !io
+    (let ((left (unchecked (map-keys wants) (labels rows (map)))))
+      (cond
+        ((not (null left)) (error (cat "missing label " (car left))))
+        ((fx> (report rows wants 0) 0) 1)
+        (t (progn (print "complete") 0))))))

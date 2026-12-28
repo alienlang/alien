@@ -1,0 +1,94 @@
+;;; Page reconciliation of db_mobile.hybrid_search: request tickets, precedence, windows, held keys and overflow.
+(import db_mobile.hybrid_search :as h)
+(import kat :as k)
+(import known :as v)
+
+;; A row that the server confirmed.
+(def- hit ((key str) (value str)) -> (h/HybridHit str) (h/make-hybridhit key value nil))
+;; A local edit that the server has not confirmed.
+(def- edit ((key str) (value str)) -> (h/HybridHit str) (h/make-hybridhit key value t))
+
+;; The ticket of the page on the screen.
+(def- ticket () -> h/HybridQuery (h/make-hybridquery 7 "fir tree" "notes" 20))
+
+;; Rows in order, with a star after each pending one.
+(def- rows ((hs (list (h/HybridHit str)))) -> str
+  (if (null hs) ""
+    (let ((x (car hs)))
+      (cat " " (h/hybridhit-key x) "=" (h/hybridhit-value x) (if (h/hybridhit-pending x) "*" "") (rows (cdr hs))))))
+
+;; The three lists of a page, or the word for a reply that is out of date.
+(def- page ((p (? (h/HybridPage str)))) -> str
+  (if (null p) "stale"
+    (cat "hits" (rows (h/hybridpage-hits p)) "; hydrate" (rows (h/hybridpage-hydrate p)) "; overflow" (rows (h/hybridpage-overflow p)))))
+
+;; What a reply for another ticket does: the predicate, then both merges with rows that would otherwise show.
+(def- reply ((issued h/HybridQuery)) -> str
+  (let ((local (list (hit "k3" "l3"))) (remote (list (hit "k5" "r5"))))
+    (cat (k/yn (h/hybrid-current-p (ticket) issued)) " " (page (h/hybrid-merge (ticket) issued local remote 4))
+      " | " (page (h/hybrid-merge-held (ticket) issued local remote (map "k5" t) 4)))))
+
+;; Two pending edits, one of them for a key that comes twice, and three confirmed rows, one of them for that key too.
+(def- local-page () -> (list (h/HybridHit str))
+  (list (hit "k6" "l6") (hit "k2" "l2") (edit "k4" "e4") (edit "k9" "e9") (edit "k4" "late") (hit "k8" "l8") (hit "k6" "again")))
+;; Seven ranked rows: stale copies of both edits, a repeated key, a pending row, which only a local page may have, and new rows.
+(def- remote-page () -> (list (h/HybridHit str))
+  (list (hit "k5" "r5") (hit "k4" "old") (hit "k9" "older") (hit "k2" "r2") (hit "k5" "twice") (edit "k7" "forged") (hit "k3" "r3")))
+
+;; Merge the two pages with a window.
+(def- window ((limit i64)) -> str (page (h/hybrid-merge (ticket) (ticket) (local-page) (remote-page) limit)))
+;; Merge them with keys whose remote rows may be out of date.
+(def- held ((keys (map str bool)) (limit i64)) -> str
+  (page (h/hybrid-merge-held (ticket) (ticket) (local-page) (remote-page) keys limit)))
+;; Merge without remote rows.
+(def- offline ((limit i64)) -> str (page (h/hybrid-merge (ticket) (ticket) (local-page) nil limit)))
+
+;; A page of n rows whose keys repeat after m of them.
+(def- many ((tag str) (i i64) (n i64) (m i64) (step i64)) -> (list (h/HybridHit str))
+  (if (fx>= i n) nil
+    (let ((key (cat "q" (str (fxmod (fx* i step) m)))))
+      (cons (h/make-hybridhit key (cat tag (str i)) (and (equal tag "l") (fx= (fxmod i 5) 2))) (many tag (fx+ i 1) n m step)))))
+
+;; Each stale ticket differs from the current one in one field.
+(def- tickets () -> (list k/Row)
+  (list
+    (k/row "ticket-same" (reply (h/make-hybridquery 7 "fir tree" "notes" 20)))
+    (k/row "ticket-epoch" (reply (h/make-hybridquery 8 "fir tree" "notes" 20)))
+    (k/row "ticket-text" (reply (h/make-hybridquery 7 "fir trees" "notes" 20)))
+    (k/row "ticket-scope" (reply (h/make-hybridquery 7 "fir tree" "notez" 20)))
+    (k/row "ticket-cursor" (reply (h/make-hybridquery 7 "fir tree" "notes" 21)))
+    (k/row "ticket-fields" (let ((q (h/make-hybridquery 13 "elm" "tasks" 40)))
+      (cat (k/csv (list (h/hybridquery-epoch q) (h/hybridquery-cursor q))) " " (h/hybridquery-text q) " " (h/hybridquery-scope q))))))
+
+;; How many rows each list of a page has, before the page itself; one edit and one confirmed remote row compete for the window.
+(def- one-each ((limit i64)) -> str
+  (let ((p (h/hybrid-merge (ticket) (ticket) (list (edit "k4" "e4")) (list (hit "k5" "r5")) limit)))
+    (if (null p) "stale"
+      (cat (k/csv (list (len (h/hybridpage-hits p)) (len (h/hybridpage-hydrate p)) (len (h/hybridpage-overflow p)))) " " (page p)))))
+
+;; Windows around the number of rows and around each boundary between the three groups of rows.
+(def- windows () -> (list k/Row)
+  (list
+    (k/row "window-8-has-room" (window 8))
+    (k/row "window-7-fits" (window 7))
+    (k/row "window-6-drops-one" (window 6))
+    (k/row "window-5-remote-fits" (window 5))
+    (k/row "window-4-overflows-one" (window 4))
+    (k/row "window-2-edits-fill" (window 2))
+    (k/row "window-1-protects-edit" (window 1))
+    (k/row "window-0-hides-only-hits" (one-each 0))
+    (k/row "window-negative-hydrates" (window -3))))
+
+;; Held keys stop remote rows only; a page without remote rows is local; a long page with repeats stays linear and exact.
+(def- fences () -> (list k/Row)
+  (list
+    (k/row "held-k5-k3" (held (map "k5" t "k3" t) 9))
+    (k/row "held-value-false" (held (map "k3" nil) 9))
+    (k/row "held-only-local-key" (held (map "k8" t) 9))
+    (k/row "offline-3-of-5" (offline 3))
+    (k/row "offline-window-negative" (offline -3))
+    (k/row "long-pages" (page (h/hybrid-merge (ticket) (ticket) (many "l" 0 90 61 7) (many "r" 0 120 83 11) 75)))))
+
+;; All rows of the module.
+(def xa-cli-main () -> i64 (!io)
+  (k/finish (append (tickets) (windows) (fences)) (v/hybrid-want)))
