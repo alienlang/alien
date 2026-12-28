@@ -637,15 +637,13 @@
   ;; nobody ties with takes its own rank directly, which is most values in most samples, so the run
   ;; machinery only runs where there is a run.
   (def- midranks ((xs &f64-vec) (ord i32-vec) (i i64) (size i64) (v !f64-vec)) -> f64-vec
-    (cond
-      ((fx= i size) v)
-      ((or (fx= (fx+ i 1) size)
-           (not (f64= (f64-vec-ref xs (i32-vec-ref ord (fx+ i 1))) (f64-vec-ref xs (i32-vec-ref ord i)))))
-       (midranks xs ord (fx+ i 1) size (f64-vec-set v (i32-vec-ref ord i) (f64 (fx+ i 1)))))
-      (t (let* ((val (f64-vec-ref xs (i32-vec-ref ord i)))
-                (end (tie-end xs ord val (fx+ i 1) size))
-                (r (f64+ (f64 (fx+ i 1)) (f64* 0.5 (f64 (fx- (fx- end i) 1))))))
-           (midranks xs ord end size (fill-rank ord i end r v))))))
+    (if (fx= i size) v
+      (let* ((id (i32-vec-ref ord i)) (val (f64-vec-ref xs id)))
+        (if (or (fx= (fx+ i 1) size) (not (f64= (f64-vec-ref xs (i32-vec-ref ord (fx+ i 1))) val)))
+          (midranks xs ord (fx+ i 1) size (f64-vec-set v id (f64 (fx+ i 1))))
+          (let* ((end (tie-end xs ord val (fx+ i 1) size))
+                 (r (f64+ (f64 (fx+ i 1)) (f64* 0.5 (f64 (fx- (fx- end i) 1))))))
+            (midranks xs ord end size (fill-rank ord i end r v)))))))
 
   ;; Midranks of one sample: a stable index sort (merge or radix by size and order), then one tie-run scan.
   (def- ranks-of ((xs &f64-vec) (size i64)) -> f64-vec
