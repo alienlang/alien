@@ -584,15 +584,18 @@
     ;; Bags without indices still give zeros, in half width too.
     (golden e "EMBEDDING_BAG empty bags" (ok e "EMBEDDING_BAG" (list (made e "bf16" 30 3 1.0) none (ints e "i32" (list 0 0 0)) "none" "1" "2" "3" "1"))
             (list 0.0 0.0 0.0 0.0 0.0 0.0) 0.0)
-    ;; The zeroed half-width output fits the allocation cap; a D * 4 scratch row would not.
-    (let* ((width "18000000000") (empty-off (ints e "i32" (list 0 0)))
-           (out (ok e "EMBEDDING_BAG" (list (tensor e "bf16" nil) none empty-off "none" "0" "1" width "0")))
+    ;; An empty half-width bag allocates only its zeroed output and skips the D * 4 scratch row.
+    ;; D = 2.5e18 overflows D * 4 (which would fail earlier with ERR_OOM if scratch were requested)
+    ;; while reaching alloc!'s 64 GiB slot cap (ALLOC_FAIL) without committing multi-GiB RAM on CI.
+    (let* ((empty-off (ints e "i32" (list 0 0)))
+           (out (ok e "EMBEDDING_BAG" (list (tensor e "bf16" nil) none empty-off "none" "0" "1" "65536" "0")))
            (slot (slot e out)))
-      (check e (and (fx= (rt/tensorslot-numel slot) 18000000000)
-                    (equal (rt/tensorslot-shape slot) (list 1 18000000000))) "empty half-width bag at D = 18e9")
+      (check e (and (fx= (rt/tensorslot-numel slot) 65536)
+                    (equal (rt/tensorslot-shape slot) (list 1 65536))) "empty half-width bag shape")
       (check e (and (fx= (ffi-read-u16 (rt/tensorslot-host-ptr slot) 0) 0)
-                    (fx= (ffi-read-u16 (rt/tensorslot-host-ptr slot) 35999999998) 0)) "empty huge output is zeroed")
+                    (fx= (ffi-read-u16 (rt/tensorslot-host-ptr slot) 131070) 0)) "empty half-width output is zeroed")
       (rt/rt-tensor-free! (env-st e) (int out))
+      (err e "ALLOC_FAIL" "EMBEDDING_BAG" (list (tensor e "bf16" nil) none empty-off "none" "0" "1" "2500000000000000000" "0"))
       0)))
 
 ;; Truncation, padding and exact 64-bit pads in both layout directions.
