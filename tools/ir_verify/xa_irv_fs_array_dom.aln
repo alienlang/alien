@@ -22,7 +22,7 @@
 (def xad-max () -> any 9223372036854775807)
 (def- xad-2p64 () -> any 18446744073709551616)
 ;; Stands for "no bound": beyond every sum of products a form may hold.
-(def- xad-inf () -> any 1606938044258990275541962092341162602522202993782792835301376)
+(def xad-inf () -> any 1606938044258990275541962092341162602522202993782792835301376)
 
 (def xad-fk (k) -> any (cons k nil))
 (def xad-fs (s) -> any (cons 0 (list (cons s 1))))
@@ -127,16 +127,126 @@
       (if (or (>= b need) (fx<= d 0) (null (cdr f))) b (xad-lb-rels st f need d (at st 4) b)))))
 (def- xad-lb-rels ((st vec) f need (d i64) gs best) -> any
   (if (or (null gs) (>= best need)) best
-    (xad-lb-rels st f need d (cdr gs) (xad-lb-g st f need d (car gs) (cdr f) best))))
-(def- xad-lb-g ((st vec) f need (d i64) g ts best) -> any
-  (if (or (null ts) (>= best need)) best
-    (let* ((cf (cdr (car ts))) (cg (xad-coef (cdr g) (car (car ts)))))
-      (xad-lb-g st f need d g (cdr ts)
-        (if (or (= cg 0) (not (eq (> cg 0) (> cf 0)))) best
+    (xad-lb-rels st f need d (cdr gs) (xad-lb-g st f need d (car gs) (cdr f) (cdr (car gs)) 0 0 best))))
+;; Try the symbols that terms `ts` of the form and `us` of relation `g` share. The difference depends only on the two
+;; coefficients of a symbol, not on which one it is, so a symbol with those of the one before it, `pf` and `pg`, adds nothing.
+(def- xad-lb-g ((st vec) f need (d i64) g ts us pf pg best) -> any
+  (cond
+    ((or (null ts) (null us) (>= best need)) best)
+    ((< (car (car ts)) (car (car us))) (xad-lb-g st f need d g (cdr ts) us pf pg best))
+    ((> (car (car ts)) (car (car us))) (xad-lb-g st f need d g ts (cdr us) pf pg best))
+    (t (let ((cf (cdr (car ts))) (cg (cdr (car us))))
+      (xad-lb-g st f need d g (cdr ts) (cdr us) cf cg
+        (if (or (and (= cf pf) (= cg pg)) (not (eq (> cg 0) (> cf 0)))) best
           (let* ((ag (xad-abs cg)) (h (xad-f+ (xad-scale f ag) g (- 0 (xad-abs cf)))) (b2 (xad-lb st h (* need ag) (if (fx> (xav-list-len (cdr h)) 4) 0 (fx- d 1))))
                  (b (if (= ag 1) b2 (xad-cdiv b2 ag))))
-            (if (> b best) b best)))))))
+            (if (> b best) b best))))))))
 (def xad-ub ((st vec) f need (d i64)) -> any (if (null f) (xad-inf) (- 0 (xad-lb st (xad-scale f -1) (- 0 need) d))))
+
+;;; A join asks for hundreds of bounds of the same two states. `xad-lbx` finds what `xad-lb` finds without a limit, but looks
+;;; only at relations that share a symbol with the form, and never searches the same terms twice. (It may find a better bound
+;;; for terms that `xad-lb` gives up on because there are more than four.) Its context is `#(state index memo memo-1 searches)`,
+;;; where `index` maps a symbol to `#(relations singles others)`:
+;;;   relations  `(coefficient . relation)` for each relation that uses the symbol
+;;;   singles    `(coefficient . bound)` for each coefficient that they give it: the best lower bound of `coefficient * symbol`
+;;;              from one of them and the bounds of its other symbols
+;;;   others     other symbol -> `(coefficient-of-other coefficient . relation)` for each relation that uses both
+;;; `memo` maps `(depth . terms)`, and `memo-1` the terms at depth 1, to the best bound of those terms. A constant moves a bound
+;;; without changing the search, so forms that differ only in it share an entry. `searches` counts the bounds that were not in
+;;; a memo.
+;;;
+;;; `others` has an entry for every pair of symbols in a relation, so a long relation, such as a comparison of the sum of 512
+;;; bytes, costs more to index than the index saves. When a relation has more than `xad-long` terms, `memo` is nil, `index` only
+;;; tells which symbols have a relation, and `xad-lb` does all searches. It also does those of a longer form.
+(def xad-long () -> i64 16)
+(def xad-index ((st vec)) -> vec
+  (if (xad-long-rel-p (at st 4)) (vec st (xad-add-gs (at st 4) (map)) nil nil 0) (vec st (xad-index-rels (reverse (at st 4)) (at st 3) (map)) (map) (map) 0)))
+(def- xad-longer-p (ts (n i64)) -> bool (cond ((null ts) nil) ((fx<= n 0) t) (t (xad-longer-p (cdr ts) (fx- n 1)))))
+(def- xad-long-rel-p (gs) -> bool (cond ((null gs) nil) ((xad-longer-p (cdr (car gs)) (xad-long)) t) (t (xad-long-rel-p (cdr gs)))))
+(def- xad-plain-p ((cx vec) f) -> bool (or (null (at cx 2)) (and (pairp f) (xad-longer-p (cdr f) (xad-long)))))
+(def- xad-add-gs (gs (m map)) -> map (if (null gs) m (xad-add-gs (cdr gs) (xad-add-ts (cdr (car gs)) m))))
+;; Record in memo `i` that the bound of `k` is `v`.
+(def- xad-learn ((cx vec) (i i64) k v) -> vec
+  (vec (at cx 0) (at cx 1) (if (fx= i 2) (put (at cx 2) k v) (at cx 2)) (if (fx= i 3) (put (at cx 3) k v) (at cx 3)) (fx+ (at cx 4) 1)))
+(def- xad-index-rels (gs (bn map) (m map)) -> map (if (null gs) m (xad-index-rels (cdr gs) bn (xad-index-ts (cdr (car gs)) (car gs) bn m))))
+(def- xad-index-ts (ts g (bn map) (m map)) -> map
+  (if (null ts) m
+    (let* ((s (car (car ts))) (c (cdr (car ts))) (h (xad-f+ (cons 0 (list (cons s c))) g -1)) (u (xad-ilb bn (cdr h) (car h))) (o (get-or m s nil)))
+      (xad-index-ts (cdr ts) g bn
+        (put m s (vec (cons (cons c g) (if (null o) nil (at o 0))) (xad-best (if (null o) nil (at o 1)) c u nil)
+                      (xad-index-others (cdr g) s (cons c g) (if (null o) (map) (at o 2)))))))))
+(def- xad-best (us c u acc) -> list
+  (cond ((null us) (cons (cons c u) acc)) ((= (car (car us)) c) (xad-rev-onto acc (if (> u (cdr (car us))) (cons (cons c u) (cdr us)) us)))
+        (t (xad-best (cdr us) c u (cons (car us) acc)))))
+(def- xad-index-others (ts s p (m map)) -> map
+  (cond ((null ts) m) ((= (car (car ts)) s) (xad-index-others (cdr ts) s p m))
+        (t (let ((y (car (car ts)))) (xad-index-others (cdr ts) s p (put m y (cons (cons (cdr (car ts)) p) (get-or m y nil))))))))
+;; Best lower bound of `f` from up to `d` relations, and the context with what the search learned.
+(def xad-lbx ((cx vec) f (d i64)) -> (pair any vec)
+  (cond
+    ((null f) (cons (- 0 (xad-inf)) cx))
+    ((or (fx<= d 0) (null (cdr f))) (cons (xad-ilb (at (at cx 0) 3) (cdr f) (car f)) cx))
+    ((xad-plain-p cx f) (cons (xad-lb (at cx 0) f (xad-inf) d) cx))
+    (t (let* ((ts (cdr f)) (k (if (fx= d 1) ts (cons d ts))) (o (get-or (at cx (if (fx= d 1) 3 2)) k nil)))
+         (cond
+           ((not (null o)) (cons (+ (car f) o) cx))
+           ((fx= d 1) (let* ((b (xad-ilb (at (at cx 0) 3) ts 0)) (v (xad-lbx-1 cx ts b ts b))) (cons (+ (car f) v) (xad-learn cx 3 k v))))
+           ((and (pairp (cdr ts)) (null (cdr (cdr ts))) (not (xad-near-p (at cx 1) (car (car ts)) (car (car (cdr ts))) d)))
+            (let* ((r (xad-lbx-apart cx (list (car ts)) (cdr ts) d d nil))) (cons (+ (car f) (car r)) (xad-learn (cdr r) 2 k (car r)))))
+           (t (let* ((r (xad-lbx-ts cx (cons 0 ts) d ts (xad-ilb (at (at cx 0) 3) ts 0))))
+                (cons (+ (car f) (car r)) (xad-learn (cdr r) 2 k (car r))))))))))
+;; True when `d` relations or fewer link symbols `x` and `y`, each sharing a symbol with the next.
+(def- xad-near-p ((ix map) x y (d i64)) -> bool
+  (let* ((o (get-or ix x nil)) (os (if (null o) nil (at o 2))))
+    (cond ((null o) nil) ((has os y) t) ((fx<= d 1) nil)
+          (t (map-fold (lambda ((a bool) z _v) -> bool (or a (xad-near-p ix z y (fx- d 1)))) nil os)))))
+;; Terms `xs` and `ys` that no `d` relations link: each relation improves one side only, so the best bound is the best sum over
+;; the ways to divide the depth.
+(def- xad-lbx-apart ((cx vec) xs ys (i i64) (d i64) best) -> (pair any vec)
+  (if (fx< i 0) (cons best cx)
+    (let* ((a (xad-lbx cx (cons 0 xs) i)) (b (xad-lbx (cdr a) (cons 0 ys) (fx- d i))) (v (+ (car a) (car b)))) (xad-lbx-apart (cdr b) xs ys (fx- i 1) d (if (or (null best) (> v best)) v best)))))
+;; Depth 1 for terms `fs` with interval bound `b`. A relation that cancels one symbol of the form replaces that symbol's own
+;; bound, so of those with one coefficient only the best counts. The result is better than that only when another symbol has
+;; the same sign in the form and in the relation, and then the relation is subtracted.
+(def- xad-lbx-1 ((cx vec) fs b ts best) -> any
+  (if (null ts) best
+    (let* ((bn (at (at cx 0) 3)) (s (car (car ts))) (c (cdr (car ts))) (x (get-or (at cx 1) s nil)))
+      (xad-lbx-1 cx fs b (cdr ts)
+        (if (null x) best
+          (let ((i (get-or bn s nil)))
+            (xad-lbx-1p bn (cons 0 fs) s c (at x 2) fs
+              (xad-lbx-1s (- b (* c (cond ((null i) (if (> c 0) (xad-min) (xad-max))) ((> c 0) (car i)) (t (cdr i))))) c (at x 1) best))))))))
+(def- xad-lbx-1s (rest c us best) -> any
+  (cond ((null us) best) ((not (eq (> (car (car us)) 0) (> c 0))) (xad-lbx-1s rest c (cdr us) best))
+        (t (let ((v (+ rest (xad-cdiv1 (* (xad-abs c) (cdr (car us))) (xad-abs (car (car us))))))) (xad-lbx-1s rest c (cdr us) (if (> v best) v best))))))
+(def- xad-lbx-1p ((bn map) f s c (os map) ts best) -> any
+  (cond ((null ts) best) ((= (car (car ts)) s) (xad-lbx-1p bn f s c os (cdr ts) best))
+        (t (xad-lbx-1p bn f s c os (cdr ts) (xad-lbx-1g bn f c (> (cdr (car ts)) 0) (get-or os (car (car ts)) nil) best)))))
+(def- xad-lbx-1g ((bn map) f cf (pos bool) ps best) -> any
+  (if (null ps) best
+    (let ((p (cdr (car ps))))
+      (xad-lbx-1g bn f cf pos (cdr ps)
+        (if (not (and (eq (> (car p) 0) (> cf 0)) (eq (> (car (car ps)) 0) pos))) best
+          (let* ((h (xad-cancel f cf p)) (v (xad-cdiv1 (xad-ilb bn (cdr h) (car h)) (xad-abs (car p))))) (if (> v best) v best)))))))
+(def- xad-cdiv1 (a b) -> any (if (= b 1) a (xad-cdiv a b)))
+;; `f`, scaled by the coefficient of `p = (coefficient . relation)`, minus the multiple of the relation that cancels `cf`.
+(def- xad-cancel (f cf p) -> any (let ((ag (xad-abs (car p)))) (xad-f+ (if (= ag 1) f (xad-scale f ag)) (cdr p) (- 0 (xad-abs cf)))))
+(def- xad-lbx-ts ((cx vec) f (d i64) ts best) -> (pair any vec)
+  (if (null ts) (cons best cx)
+    (let* ((x (get-or (at cx 1) (car (car ts)) nil)) (r (if (null x) (cons best cx) (xad-lbx-gs cx f d (cdr (car ts)) (at x 0) best)))) (xad-lbx-ts (cdr r) f d (cdr ts) (car r)))))
+(def- xad-lbx-gs ((cx vec) f (d i64) cf gs best) -> (pair any vec)
+  (cond
+    ((null gs) (cons best cx))
+    ((not (eq (> (car (car gs)) 0) (> cf 0))) (xad-lbx-gs cx f d cf (cdr gs) best))
+    (t (let* ((h (xad-cancel f cf (car gs))) (r (xad-lbx cx h (if (fx> (xav-list-len (cdr h)) 4) 0 (fx- d 1)))) (b (xad-cdiv1 (car r) (xad-abs (car (car gs))))))
+         (xad-lbx-gs (cdr r) f d cf (cdr gs) (if (> b best) b best))))))
+;; The same, but stops at the first depth `k <= d` whose bound reaches `need`: a deeper search never finds a lower one.
+(def- xad-lbx-to ((cx vec) f need (k i64) (d i64)) -> (pair any vec)
+  (if (xad-plain-p cx f) (cons (xad-lb (at cx 0) f need d) cx)
+    (let ((r (xad-lbx cx f k))) (if (or (fx>= k d) (>= (car r) need)) r (xad-lbx-to (cdr r) f need (fx+ k 1) d)))))
+(def- xad-ubx ((cx vec) f (d i64)) -> (pair any vec)
+  (if (null f) (cons (xad-inf) cx) (let ((r (xad-lbx cx (xad-scale f -1) d))) (cons (- 0 (car r)) (cdr r)))))
+
 ;; Best lower and upper bounds of `f`, rounded to its residue modulo the common factor of its coefficients.
 (def xad-lo ((st vec) f) -> any
   (let ((b (xad-lb st f (xad-inf) 3)) (g (if (null f) 1 (xad-terms-gcd (cdr f) 0)))) (if (<= g 1) b (+ (car f) (* g (xad-cdiv (- b (car f)) g))))))
@@ -510,34 +620,38 @@
 (def- xad-next-th (th x best) -> any (cond ((null th) best) ((and (>= (car th) x) (< (car th) best)) (xad-next-th (cdr th) x (car th))) (t (xad-next-th (cdr th) x best))))
 (def- xad-prev-th (th x best) -> any (cond ((null th) best) ((and (<= (car th) x) (> (car th) best)) (xad-prev-th (cdr th) x (car th))) (t (xad-prev-th (cdr th) x best))))
 ;; Joined bounds of symbol `s`, widened to thresholds `th` when it was already bounded in `a`: a join symbol at level 1, any
-;; other symbol (whose bounds change only with the path) at level 2.
-(def- xad-join-bnd ((bn map) s (a vec) (b vec) (aa map) (ab map) (wide i64) th) -> map
+;; other symbol (whose bounds change only with the path) at level 2. Accumulator `#(bounds context-a context-b)`.
+(def- xad-join-bnd ((w vec) s (aa map) (ab map) (wide i64) th) -> vec
   (let ((fa (xad-subst (xad-fs s) aa)) (fb (xad-subst (xad-fs s) ab)))
-    (if (or (null fa) (null fb)) bn
-      (let* ((la (xad-lb a fa (xad-inf) 2)) (ha (xad-ub a fa (- 0 (xad-inf)) 2)) (lb (xad-lb b fb (xad-inf) 2)) (hb (xad-ub b fb (- 0 (xad-inf)) 2))
-             (w (and (fx>= wide (if (>= s 1099511627776) 1 2)) (not (has aa s))))
-             (lo (if (< lb la) (if w (xad-prev-th th lb (xad-min)) lb) la)) (hi (if (> hb ha) (if w (xad-next-th th hb (xad-max)) hb) ha))
+    (if (or (null fa) (null fb)) w
+      (let* ((r1 (xad-lbx (at w 1) fa 2)) (r2 (xad-ubx (cdr r1) fa 2)) (r3 (xad-lbx (at w 2) fb 2)) (r4 (xad-ubx (cdr r3) fb 2))
+             (la (car r1)) (ha (car r2)) (lb (car r3)) (hb (car r4))
+             (wd (and (fx>= wide (if (>= s 1099511627776) 1 2)) (not (has aa s))))
+             (lo (if (< lb la) (if wd (xad-prev-th th lb (xad-min)) lb) la)) (hi (if (> hb ha) (if wd (xad-next-th th hb (xad-max)) hb) ha))
              (lo1 (if (> lo (xad-min)) lo (xad-min))) (hi1 (if (< hi (xad-max)) hi (xad-max))))
-        (if (and (= lo1 (xad-min)) (= hi1 (xad-max))) bn (put bn s (cons lo1 hi1)))))))
+        (vec (if (and (= lo1 (xad-min)) (= hi1 (xad-max))) (at w 0) (put (at w 0) s (cons lo1 hi1))) (cdr r2) (cdr r4))))))
 ;; Add template `ts >= -c` with the best constant proven on both sides. A template that came from a comparison (`keep`)
 ;; stays even while symbol bounds imply it, because widening may take those bounds away. One that every pair of 64-bit
-;; values satisfies is dropped, and so is a new one that the bounds and one kept relation imply.
-(def- xad-join-rel (gs ts (a vec) (b vec) (aa map) (ab map) (bn map) (keep bool)) -> any
-  (let* ((f (cons 0 ts)) (fa (xad-subst f aa)) (fb (xad-subst f ab)))
-    (if (or (null fa) (null fb) (pairp (xad-find-rel gs ts))) gs
-      (let* ((ca (xad-lb a fa (xad-inf) 2)) (triv (xad-ilb (if keep (map) bn) ts 0)))
-        (if (or (<= ca triv) (and (not keep) (< ca -2305843009213693952))) gs
-          (let* ((cb (xad-lb b fb ca 3)) (c (if (< cb ca) cb ca)))
-            (if (or (<= c triv) (and (not keep) (or (< c -2305843009213693952) (>= (xad-lb (xad-mk (xad-mk a 3 bn) 4 gs) f c 1) c)))) gs (cons (cons (- 0 c) ts) gs))))))))
-(def- xad-join-rels (gs xs (a vec) (b vec) (aa map) (ab map) (bn map) th (keep bool)) -> any
-  (if (null xs) gs
+;; values satisfies is dropped, and so is a new one that the bounds and one kept relation imply. Accumulator
+;; `#(relations context-a context-b terms)`, where `terms` holds the terms of each relation.
+(def- xad-join-rel ((w vec) ts (aa map) (ab map) (bn map) (keep bool)) -> vec
+  (let* ((gs (at w 0)) (f (cons 0 ts)) (fa (xad-subst f aa)) (fb (xad-subst f ab)))
+    (if (or (null fa) (null fb) (has (at w 3) ts)) w
+      (let* ((ra (xad-lbx (at w 1) fa 2)) (ca (car ra)) (triv (xad-ilb (if keep (map) bn) ts 0)))
+        (if (or (<= ca triv) (and (not keep) (< ca -2305843009213693952))) (vec gs (cdr ra) (at w 2) (at w 3))
+          (let* ((rb (xad-lbx-to (at w 2) fb ca 0 3)) (c (if (< (car rb) ca) (car rb) ca)))
+            (if (or (<= c triv) (and (not keep) (or (< c -2305843009213693952) (>= (xad-lb (xad-mk (xad-mk (at (at w 1) 0) 3 bn) 4 gs) f c 1) c))))
+              (vec gs (cdr ra) (cdr rb) (at w 3)) (vec (cons (cons (- 0 c) ts) gs) (cdr ra) (cdr rb) (put (at w 3) ts t)))))))))
+(def- xad-join-rels ((w vec) xs (aa map) (ab map) (bn map) th (keep bool)) -> vec
+  (if (null xs) w
     (xad-join-rels
       ;; Widening moves a weakened constant to the next lower threshold, and drops the relation below the last one.
       (if (pairp th)
-        (let* ((f (car xs)) (c (xad-lb b (xad-subst (cons 0 (cdr f)) ab) (- 0 (car f)) 3)))
-          (if (>= c (- 0 (car f))) (cons f gs) (let ((c1 (xad-prev-th th c (xad-min)))) (if (= c1 (xad-min)) gs (cons (cons (- 0 c1) (cdr f)) gs)))))
-        (xad-join-rel gs (cdr (car xs)) a b aa ab bn keep))
-      (cdr xs) a b aa ab bn th keep)))
+        (let* ((f (car xs)) (r (xad-lbx-to (at w 2) (xad-subst (cons 0 (cdr f)) ab) (- 0 (car f)) 0 3)) (c (car r)) (gs (at w 0)))
+          (vec (if (>= c (- 0 (car f))) (cons f gs) (let ((c1 (xad-prev-th th c (xad-min)))) (if (= c1 (xad-min)) gs (cons (cons (- 0 c1) (cdr f)) gs))))
+            (at w 1) (cdr r) (at w 3)))
+        (xad-join-rel w (cdr (car xs)) aa ab bn keep))
+      (cdr xs) aa ab bn th keep)))
 ;; Relations of `b` rewritten to the join symbols: `s` holding `x + rest` turns a relation over `x` into one over `s`.
 (def- xad-rewrite (gs s f acc) -> any
   (if (or (null gs) (null f) (null (cdr f))) acc
@@ -593,13 +707,18 @@
       (xad-new-links (if (and (pairp f) (pairp (cdr f)) (xad-no-phi-p f j) (equal f (xad-raw b (at p 3)))) (put lk (xad-key j (at p 0) (at p 1)) (vec 'wrap f)) lk) (cdr ps) a b j))))
 (def- xad-join-facts ((a map) (b map)) -> map (map-fold (lambda ((m map) k _v) -> map (if (has b k) (put m k t) m)) (map) a))
 
-;; True when every bound and relation of `a` holds in `b` (whose forms for `a`'s join symbols are in `al`).
-(def- xad-bnds-in-p ((a vec) (b vec) (al map)) -> bool
-  (map-fold (lambda ((ok bool) s v) -> bool
-              (and ok (let ((f (xad-subst (xad-fs s) al))) (and (>= (xad-lb b f (car v) 2) (car v)) (<= (xad-ub b f (cdr v) 2) (cdr v))))))
-    t (at a 3)))
-(def- xad-rels-in-p (gs (b vec) (al map)) -> bool
-  (cond ((null gs) t) ((>= (xad-lb b (xad-subst (car gs) al) 0 3) 0) (xad-rels-in-p (cdr gs) b al)) (t nil)))
+;; True when every bound and relation of `a` holds in `b` (whose forms for `a`'s join symbols are in `al`), and the context of
+;; `b` afterwards.
+(def- xad-bnds-in-p ((a vec) (cb vec) (al map)) -> (pair bool vec)
+  (map-fold (lambda ((w (pair bool vec)) s v) -> (pair bool vec)
+              (if (not (car w)) w
+                (let* ((f (xad-subst (xad-fs s) al)) (r (xad-lbx-to (cdr w) f (car v) 0 2)))
+                  (if (< (car r) (car v)) (cons nil (cdr r))
+                    (let ((q (xad-lbx-to (cdr r) (xad-scale f -1) (- 0 (cdr v)) 0 2))) (cons (>= (car q) (- 0 (cdr v))) (cdr q)))))))
+    (cons t cb) (at a 3)))
+(def- xad-rels-in-p (gs (cb vec) (al map)) -> (pair bool vec)
+  (if (null gs) (cons t cb)
+    (let ((r (xad-lbx-to cb (xad-subst (car gs) al) 0 0 3))) (if (>= (car r) 0) (xad-rels-in-p (cdr gs) (cdr r) al) (cons nil (cdr r))))))
 
 ;; Join `b` into the state `a` stored at label `j`; returns `a` itself when `b` adds nothing. `wide` above 0 moves
 ;; changed bounds to thresholds `th` and only keeps relations; `newp` allows new relations.
@@ -613,31 +732,31 @@
          (lk (xad-join-links a b j al))
          (fx (xad-join-facts (at a 6) (at b 6)))
          (cc (if (and (equal (at a 2) (at b 2)) (xad-cc-no-phi-p (at a 2) j 8)) (at a 2) nil))
-         (fl (fxor (at a 7) (fxand (at b 7) (fx- -1 (at a 7))))))
-    (if (and (not (at sr 2)) (fx= (map-len lk) (map-len (at a 5))) (fx= (map-len fx) (map-len (at a 6))) (equal cc (at a 2)) (fx= fl (at a 7))
-             (xad-bnds-in-p a b abx) (xad-rels-in-p (at a 4) b abx))
-      a
+         (fl (fxor (at a 7) (fxand (at b 7) (fx- -1 (at a 7)))))
+         (same (and (not (at sr 2)) (fx= (map-len lk) (map-len (at a 5))) (fx= (map-len fx) (map-len (at a 6))) (equal cc (at a 2)) (fx= fl (at a 7))))
+         (ib (if same (xad-bnds-in-p a (xad-index b) abx) (cons nil (xad-index b))))
+         (ir (if (car ib) (xad-rels-in-p (at a 4) (cdr ib) abx) ib)))
+    (if (car ir) a
       (let* ((nm (xad-name-pend (xad-sort-pend (xad-fix-pend (at sr 1) (at a 3) (at b 3) nil) nil) a b j al (vec (at rr 0) (at sr 0) nil (map) abx)))
              (regs (at nm 0))
              (slots (at nm 1))
              (aa (at nm 3))
              (ab (at nm 4))
              (live (xad-val-syms slots (xad-val-syms regs (map))))
-             (bn
-               (map-fold
-                 (lambda ((m map) s _v) -> map
-                   (cond
-                     ((has (at a 3) s) (xad-join-bnd m s a b aa ab wide th))
-                     ((has aa s) (xad-join-bnd m s a b aa ab wide th))
-                     (t m)))
-                 (map)
+             (ca (xad-index a))
+             ;; A symbol may have no bound of its own, only one that follows from a relation with a symbol that is dropped here. For
+             ;; example, `n = m` and `m >= 176`, where `m` named a register that was written again. Widening adds no bounds.
+             (w0
+               (map-fold (lambda ((w vec) s _v) -> vec (if (or (has (at a 3) s) (has aa s) (and (fx= wide 0) (has (at ca 1) s))) (xad-join-bnd w s aa ab wide th) w))
+                 (vec (map) ca (cdr ir))
                  (map-fold (lambda ((m map) s _v) -> map (put m s t)) live aa)))
+             (bn (at w0 0))
              (ns (map-keys ab))
-             (g1 (xad-join-rels nil (xad-project (at a 4) live 12) a b aa ab bn (if (fx> wide 0) th nil) t))
-             (g2 (if (or (fx> wide 0) (not newp)) g1
-                   (xad-join-rels (if (null qs) (xad-join-rels g1 (xad-rewrites ns (at b 4) ab (xad-project (at b 4) live 12)) a b aa ab bn nil t) g1)
-                         (xad-all-pairs (if (null qs) ns (map-keys aa)) (if (null qs) (xad-interesting live a b) qs) nil) a b aa ab bn nil nil)))
-             (r (vec regs slots cc bn (xad-take (reverse g2) 48 nil) (xad-new-links lk (at sr 1) a b j) fx fl)))
+             (w1 (xad-join-rels (vec nil (at w0 1) (at w0 2) (map)) (xad-project (at a 4) live 12) aa ab bn (if (fx> wide 0) th nil) t))
+             (w2 (if (or (fx> wide 0) (not newp)) w1
+                   (xad-join-rels (if (null qs) (xad-join-rels w1 (xad-rewrites ns (at b 4) ab (xad-project (at b 4) live 12)) aa ab bn nil t) w1)
+                     (xad-all-pairs (if (null qs) ns (map-keys aa)) (if (null qs) (xad-interesting live a b) qs) nil) aa ab bn nil nil)))
+             (r (vec regs slots cc bn (xad-take (reverse (at w2 0)) 48 nil) (xad-new-links lk (at sr 1) a b j) fx fl)))
         (if (equal r a) a r)))))
 
 ;; Symbols compared by condition record `c`.

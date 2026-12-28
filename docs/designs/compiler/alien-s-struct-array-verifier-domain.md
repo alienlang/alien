@@ -58,7 +58,10 @@ A form with a bound of its own is not a signed number: `x + 31` may exceed `2^63
 rule that needs the sign or order of a word first proves that its form stays in the signed range.
 
 A proof of `e >= 0` uses the bounds and adds nonnegative multiples of relations. The search depth and the size of the
-forms it visits are limited. Failing to find a proof rejects the program.
+forms it visits are limited. Failing to find a proof rejects the program. A join asks for hundreds of bounds of the same two
+states, so it indexes their relations by symbol and remembers the bound of every form that it has searched. That changes the
+time, not the rules. The index has an entry for every pair of symbols in a relation, so a state with a relation of more than 16
+symbols, such as a compared sum of many bytes, is searched without it.
 
 ## What Instructions Do
 
@@ -137,6 +140,10 @@ and the register.
   as that value; elsewhere it stays a symbol, because it says which other values are equal.
 - **Dead symbols:** before a symbol that no register or slot uses is dropped, each relation that bounds it from below is
   added to each that bounds it from above, so `x <= s` and `s <= y` still give `x <= y`.
+- **Bounds that follow from a dead symbol:** a comparison bounds only the symbol that it names. If `s = n` and `s >= 176`, then
+  `n` has no bound of its own, and dropping `s` would lose the fact. So a join also states the bounds that each live symbol gets
+  from its relations. This happens when a helper loads something into the register that held the length of its slice. Once a label
+  is widened, no bound is added.
 - **Relations:** each candidate relation is evaluated on both sides, and the weaker constant is kept. A candidate can come
   from anywhere because it is always proven on both sides.
 - **Provenance:** a pointer that meets a number or a pointer into another object becomes a hard-tainted number. Taint is
@@ -185,6 +192,8 @@ and the register.
   and every caller of a function that may leave a label address or any tainted value, hard or soft, in a register or on
   the stack. A callee that was not verified yet, in a call cycle, counts as one that may. The compiler writes a header row
   for each slice of a function that has a row, a struct, a label, or a system-register read, or calls one with such a read.
+- **Which functions are analyzed:** those that must verify, and everything they call, callees first. The rest of the module is
+  skipped, because no result of its analysis would be used. So one function with an array field doesn't make the whole module slow.
 - **External leaf:** an extern object, pointer table, or `link-range` may go only to an argument authorized by the `:bM`
   mask on the verifier's command line, with its length in the next register and proven in range. A slice whose address is in
   the last argument register and whose length is on the stack is rejected. A `:borrowed` struct pointer (`:pN`, or a borrowed
@@ -228,6 +237,9 @@ and the register.
     address of an object.
   - Random straight-line code, run in the transfer functions and in the interpreter side by side. After each instruction,
     every form, bound, relation, and link must hold for the concrete values.
+- `--selftest` also runs `tests/ir_verify/xa_irv_tests_fs_array.aln`: helpers that reuse the register of a slice length, with
+  their unchecked variants, which functions of a module are analyzed, modules at the limit on calling contexts, and random states
+  on which the bound searches must agree with a direct one and with known values.
 - `alien_s_s3_struct_array_flow_test.aln` holds forged MIR with exact diagnostics, the same shapes with the missing check
   present, and valid sources.
 - `alien_s_s3_struct_array_fuzz_test.aln` generates valid sources, which must compile, verify, and run on both targets at
@@ -243,6 +255,7 @@ and the register.
   above `-O1`.
 - A recursive function with a `(ptr S)` parameter (`--allow-bounded-recursion`) is rejected. Each level leaves copies of saved registers
   deeper on the stack, so the exit state never repeats. For the same reason calling contexts may nest at most 64 deep.
+  At most 4,096 of them may be built from the states of callers. The default entry that each function has does not count.
 - After an external leaf or the kernel got a stack address, a number that it returned may not be passed to a slice parameter while a
   tracked pointer is spilled. Compare it with a small bound first. After that, any call out of the module forgets the spilled values,
   but the stack checks already keep valid sources from passing on the address of a `local-buf`.

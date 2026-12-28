@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Faster and more precise checks of Alien-S struct arrays:** `--verify-ir` took about 40 seconds for some modules in which one
+  leaf used `field-at` and others were large, and now takes less than one. It also accepts an AArch64 helper that checks the length
+  of a slice and then reuses its register, which it used to reject with a slice bounds error.
 - **Thumbnails of progressive JPEG photos work inside the default 16 MiB.** The scaled decoder walks the file once, then
   moves all scans forward together one MCU row at a time, so a 12 or 48 megapixel photo needs one row of coefficients
   and gives the same pixels as libjpeg-turbo. At 1/8 the 48 megapixel test photo takes about half the instructions of

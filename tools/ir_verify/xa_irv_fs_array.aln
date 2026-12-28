@@ -625,26 +625,28 @@
 ;; so its function is always checked itself, and that check rejects the jump.
 (def- xav-arr-has-ind-p ((insts list)) -> bool
   (cond ((null insts) nil) ((or (equal (car (car insts)) 60) (eq (car (car insts)) 'br)) t) (t (xav-arr-has-ind-p (cdr insts)))))
-;; Verify the functions named by `order` (callees first). `lbls` records whether each may leave a label address behind.
-(def- xav-arr-verify-fns (order (fm map) (m vec) (hdrs map) (memo map) (lbls map)) -> str
-  (if (null order) ""
+;; Verify the functions named by `order` (callees first). `lbls` records whether each may leave a label address behind. A
+;; function without anything to check is analyzed only as the callee of one that has something. Returns `(error . memo)`.
+(def- xav-arr-verify-fns (order (fm map) (m vec) (hdrs map) (memo map) (lbls map)) -> (pair str map)
+  (if (null order) (cons "" memo)
     (let* ((fn (car order)) (fe (get fm fn)) (insts (nth 4 fe)) (x64 (at m 1)) (hd (get hdrs fn)) (aas (get-or (at (at m 3) 1) fn nil))
            (er (xav-arr-chk-rows aas (car hd) fn))
            (need (or (pairp (car hd)) (pairp (cdr hd)) (pairp aas) (xav-arr-insts-has-8a-lbl-p insts x64) (xav-arr-reads-sys-p insts) (xav-arr-has-ind-p insts) (xav-arr-calls-lbl-p insts x64 fn fm lbls))))
-      (if (not (equal er "")) er
-        (let* ((r (xas-verify m fn memo)) (res (cdr r)) (lb (put lbls fn (and need (xas-leaks-label-p res)))))
-          (cond
-            ((not need) (xav-arr-verify-fns (cdr order) fm m hdrs (car r) lb))
-            ((not (equal (at res 1) "")) (at res 1))
-            (t (xav-arr-verify-fns (cdr order) fm m hdrs (car r) lb))))))))
+      (cond
+        ((not (equal er "")) (cons er memo))
+        ((not need) (xav-arr-verify-fns (cdr order) fm m hdrs memo (put lbls fn nil)))
+        (t (let* ((r (xas-verify m fn memo)) (res (cdr r)))
+             (if (not (equal (at res 1) "")) (cons (at res 1) (car r)) (xav-arr-verify-fns (cdr order) fm m hdrs (car r) (put lbls fn (xas-leaks-label-p res))))))))))
 (def- xav-arr-fent-map ((fents list) (m map)) -> map (if (null fents) m (xav-arr-fent-map (cdr fents) (put m (str (nth 0 (car fents))) (car fents)))))
+;; Verify the functions `fents` with headers `hdrs`; returns the first error and the memo, which names every analyzed function.
+(def xav-arr-verify-mod ((fents list) (x64 bool) (meta vec) (sd-rows map) (ext-m any) (hdrs map)) -> (pair str map)
+  (let ((fm (xav-arr-fent-map fents (map))) (o (xav-sd-call-order-pub fents x64)))
+    (xav-arr-verify-fns (if (null o) (map-keys fm) o) fm (xas-module fents x64 meta sd-rows ext-m hdrs) hdrs (map) (map))))
 ;; Verify all functions of the dump; returns the `xav-arr-check-fents` vector with the first error in slot 3.
 (def- xav-arr-verify-fents ((fents list) (x64 bool) (meta vec) (sd-rows map) (ext-m any)) -> vec
   (let ((c (xav-arr-check-fents fents x64 meta (map) (map) (map) nil nil)))
     (if (or (not (equal (at c 3) "")) (not (xav-arr-any-8a-p fents x64 meta))) c
-      (let* ((fm (xav-arr-fent-map fents (map))) (o (xav-sd-call-order-pub fents x64))
-             (er (xav-arr-verify-fns (if (null o) (map-keys fm) o) fm (xas-module fents x64 meta sd-rows ext-m (at c 5)) (at c 5) (map) (map))))
-        (vec (at c 0) (at c 1) (at c 2) er (at c 4) (at c 5))))))
+      (vec (at c 0) (at c 1) (at c 2) (car (xav-arr-verify-mod fents x64 meta sd-rows ext-m (at c 5))) (at c 4) (at c 5)))))
 
 ;;; ============================================================================
 ;;; 4. Staged ELF64 Object Audit (A4 Payload + Relocs & A5 `.rela.text` + `xa_dsig_*`)
