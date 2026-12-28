@@ -1,0 +1,48 @@
+;;; ext/ml/rt_aln/dist/dist_io_wire_mixed.aln -- The I/O wire for a program that also has io/register.aln: 34 verbs, none
+;;; of which io/register.aln answers.
+;;;
+;;; Two groups of dist_io_wire.aln change here:
+;;;   safetensors        15 verbs, named DIST_SAFETENSORS_*. io/register.aln owns the plain names, and a plain name is
+;;;                      not a verb of this module.
+;;;   Parquet and Arrow  8 verbs, left out, because dist_io_columnar.aln does not compile next to io/register.aln. Their
+;;;                      names are not in the table, so a dispatcher reports them as unknown.
+;;;
+;;; Both sides keep their own files. Ids of files and writers opened here start at dist-io-mixed-id-base, far above the
+;;; ids of the plain verbs, and each side refuses the other's ids as stale.
+;;;
+;;; Import dist_io_core.aln next to this module for the session types and the ffi-* functions. A program without
+;;; io/register.aln wants dist_io_wire.aln.
+
+(module dist_io_wire_mixed
+  (import str :as s)
+  (import dist_io_core :as d)
+  (export dist-io-verb-names-mixed dist-io-verb-owner-mixed dist-io-register-tags-mixed! dist-io-try-dispatch-mixed)
+
+  ;; Every verb this module answers, in family order.
+  (def dist-io-verb-names-mixed () -> (list str)
+    '("UPLOAD_MULTI" "UPLOAD_MULTI_INTO" "UPLOAD_MULTI_RING" "UPLOAD_MULTI_INTO_RING"
+      "UPLOAD_MULTI_TEXT" "UPLOAD_MULTI_INTO_TEXT" "UPLOAD_MULTI_ARENA"
+      "UPLOAD_MULTI_INTO_ARENA" "UPLOAD_MULTI_INTO_ARENA_OVERLAP"
+      "UPLOAD_MULTI_RESERVE" "UPLOAD_MULTI_PROFILE"
+      "DOWNLOAD_MULTI" "DOWNLOAD_MULTI_ARENA" "DOWNLOAD_MULTI_INLINE"
+      "DOWNLOAD_MULTI_ARENA_ASYNC" "DOWNLOAD_MULTI_ARENA_WAIT" "UL_RUN_DL"
+      "DIST_SAFETENSORS_OPEN" "DIST_SAFETENSORS_OPEN_INDEX" "DIST_SAFETENSORS_STAT"
+      "DIST_SAFETENSORS_SAVE_BEGIN" "DIST_SAFETENSORS_SAVE_ADD" "DIST_SAFETENSORS_SAVE_COMMIT"
+      "DIST_SAFETENSORS_SAVE_ABORT" "DIST_SAFETENSORS_CLOSE" "DIST_SAFETENSORS_LIST"
+      "DIST_SAFETENSORS_INFO" "DIST_SAFETENSORS_LOAD" "DIST_SAFETENSORS_LOAD_INTO"
+      "DIST_SAFETENSORS_LOAD_QUANT_W4" "DIST_SAFETENSORS_LOAD_QUANT_W4_SLICE"
+      "DIST_SAFETENSORS_LOAD_SLICE_INTO"
+      "PLAN_DECODE_GREEDY" "CPU_QD_PACK_FILE"))
+
+  ;; Tag of this module for a verb it answers, or nil. Only exact names match.
+  (def dist-io-verb-owner-mixed ((verb str)) -> (? sym) (if (null (member verb (dist-io-verb-names-mixed))) nil 'io))
+
+  ;; Adds every verb with its tag to a table from exact names to tags and returns the new table. A name that already
+  ;; has an entry raises, whoever added it.
+  (def dist-io-register-tags-mixed! ((reg (map str any))) -> (map str any)
+    (d/dist-io-add-tags reg (dist-io-verb-names-mixed)))
+
+  ;; Answers one verb, or nil when the verb is not this module's.
+  (def dist-io-try-dispatch-mixed ((st d/RtState) (verb str) (args (list str))) !actors
+    (if (null (dist-io-verb-owner-mixed verb)) nil
+      (d/dist-io-run-verb st (if (s/starts-with verb "DIST_") (sub verb 5 (len verb)) verb) args t))))

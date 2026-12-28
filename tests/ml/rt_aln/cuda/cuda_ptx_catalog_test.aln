@@ -7,7 +7,10 @@
 ;;;
 ;;; Covers the full key list, the .target and a pinned kernel of each module, module shape, agreement between the signature parser and a
 ;;; raw count of entry markers, known kernel signatures, the parser on hand-written PTX, and every error path.
-;;; plan_recsys must equal, byte for byte, the text that ext/ml/rt_cuda_plan_ops.h joins from the generated C macros.
+;;; plan_recsys must define the 69 kernels frozen here, in order, and equal, byte for byte, the PTX its emitters generate
+;;; for their C macros, joined in the frozen order. It must also equal the module that the shipped C runtime loads, which
+;;; ext/ml/rt_cuda_plan_ops.h joins from the same macros. Drop t-plan-recsys-c together with that header; the frozen
+;;; checks read no C.
 ;;; The audit reads the export lists in ext/ml/kernels and fails when an emitter is neither catalogued nor listed here
 ;;; as part of another module. Not checked: that ptxas accepts the PTX, or what the kernels compute.
 ;;;
@@ -325,7 +328,33 @@
            "u32" "u32" "u32" "u32" "u32" "u32" "u32" "u32" "u32" "f32"))
   (chk "emission is deterministic" (equal (c/ptx-catalog-emit "batch_copy") (c/ptx-catalog-emit "batch_copy"))))
 
-;; ---- plan_recsys against the C module ----
+;; ---- plan_recsys against its frozen manifest ----
+
+;; Every kernel of plan_recsys, in module order. Frozen from the names the C runtime looked up in this module.
+(def- plan-recsys-kernels () -> (list str)
+  '("alien_pr_tbe_fwd" "alien_pr_tbe_insert" "alien_pr_tbe_assign" "alien_pr_tbe_accum" "alien_pr_tbe_adagrad"
+    "alien_pr_tbe_quant_fwd" "alien_pr_interact_fwd" "alien_pr_interact_bwd" "alien_pr_gemm_epi"
+    "alien_pr_p2j_bsearch" "alien_pr_hstu_fwd" "alien_pr_hstu_dq" "alien_pr_hstu_dkv" "alien_pr_interact_fwd_smem"
+    "alien_pr_interact_bwd_smem" "alien_topk_f32_radix" "alien_plan_batch_copy" "alien_tbe_fwd_v4" "alien_tbe_fwd_v8"
+    "alien_tbe_bwd_owner" "alien_tbe_bwd_keys" "alien_tbe_rs_hist" "alien_tbe_rs_scan" "alien_tbe_rs_scatter"
+    "alien_tbe_bwd_heads" "alien_tbe_bwd_update_v4" "alien_tbe_bwd_update_v8" "alien_tbe_bwd_long_v4"
+    "alien_tbe_bwd_long_v8" "alien_tbe_fwd_bf16" "alien_tbe_fwd_f16" "alien_tbe_bwd_update_v4_bf16"
+    "alien_tbe_bwd_update_v8_bf16" "alien_tbe_bwd_update_v4_f16" "alien_tbe_bwd_update_v8_f16"
+    "alien_tbe_bwd_long_v4_bf16" "alien_tbe_bwd_long_v8_bf16" "alien_tbe_bwd_long_v4_f16" "alien_tbe_bwd_long_v8_f16"
+    "alien_cr8_silu_ip" "alien_pr_tbe_adagrad_sr" "alien_tbe_bwd_update_v4_bf16_sr" "alien_tbe_bwd_update_v8_bf16_sr"
+    "alien_tbe_bwd_update_v4_f16_sr" "alien_tbe_bwd_update_v8_f16_sr" "alien_tbe_bwd_long_v4_bf16_sr"
+    "alien_tbe_bwd_long_v8_bf16_sr" "alien_tbe_bwd_long_v4_f16_sr" "alien_tbe_bwd_long_v8_f16_sr"
+    "alien_hstu_ff_fwd_r2" "alien_hstu_ff_fwd_r4" "alien_hstu_ff_fwd_r8" "alien_hstu_ff_dq_r2" "alien_hstu_ff_dq_r4"
+    "alien_hstu_ff_dq_r8" "alien_hstu_ff_dkv_r2" "alien_hstu_ff_dkv_r4" "alien_hstu_ff_dkv_r8" "alien_hstu_ff_dbrel"
+    "alien_hstu_ff_dbdense" "alien_hstu_ff_prep" "alien_hstu_tc_fwd_t2" "alien_hstu_tc_fwd_t4" "alien_hstu_tc_dq_t2"
+    "alien_hstu_tc_dq_t4" "alien_hstu_tc_dkv_t2" "alien_hstu_tc_dkv_t4" "alien_topk_f32_stage1"
+    "alien_topk_f32_merge"))
+
+;; The generated C macros whose text makes up plan_recsys, in module order.
+(def- plan-recsys-parts () -> (list str)
+  '("RT_CUDA_PLAN_RECSYS_CORE_PTX" "RT_CUDA_TOPK_F32_PTX_SRC" "RT_CUDA_BCOPY_PTX_SRC" "RT_CUDA_TBE_F32_PTX_SRC"
+    "RT_CUDA_TBE_HALF_PTX_SRC" "RT_CUDA_CR8_EW_PTX_SRC" "RT_CUDA_TBE_SR_PTX_SRC" "RT_CUDA_HSTU_FF_PTX_SRC"
+    "RT_CUDA_HSTU_TC_PTX_SRC" "RT_CUDA_TOPK_FAST_PTX_SRC"))
 
 ;; Appends the text of the C string literals from i up to the end of the macro (a line without a trailing backslash).
 (def- c-text ((src str) (i i64) (n i64) (quoted bool) (sb !strbuf)) -> str
@@ -339,16 +368,17 @@
          (c-text src (fx+ i 2) n t (strbuf-push-byte! sb (if (fx= e 110) 10 e)))))
       (t (c-text src (fx+ i 1) n t (strbuf-push-byte! sb b))))))
 
-;; Text of macro name in src: its string literals, or the texts of the macros it lists. The first definition counts.
+;; Text of macro name in src: its string literals, or the texts of the macros it lists. The first definition counts, and
+;; only one may have literals that go on over several lines, as every emitted kernel has.
 (def- macro-text ((src str) (name str)) -> str
   (let* ((mark (cat "#define " name " "))
          (p (string-find src mark 0))
          (_ (chk (cat "C macro " name) (fx>= p 0)))
-         (a (fx+ p (len mark)))
-         (e (string-find src "\n" a)))
+         (a (fx+ p (len mark))))
     (if (fx= (byte src a) 92)
-      (c-text src a (len src) nil (strbuf-new 65536))
-      (macro-texts src (s/split-ws (sub src a e)) nil))))
+      (progn (chk (cat "one C macro " name) (fx= (occurs src (cat mark "\\") 0 0) 1))
+             (c-text src a (len src) nil (strbuf-new 65536)))
+      (macro-texts src (s/split-ws (sub src a (string-find src "\n" a))) nil))))
 
 ;; Joined text of several macros.
 (def- macro-texts ((src str) (names (list str)) (acc (list str))) -> str
@@ -356,28 +386,45 @@
     (string-join (reverse acc) "")
     (macro-texts src (cdr names) (cons (macro-text src (car names)) acc))))
 
-;; Checks plan_recsys against the initializer of RT_CUDA_PLAN_RECSYS_PTX, expanded with the macros of the generated C
-;; headers. Those come first, so their definitions win over the empty fallbacks in the hand-written headers.
-(def- t-plan-recsys () -> bool !fs-ro
-  (let* ((h (read-file "ext/ml/rt_cuda_plan_ops.h"))
-         (mark "RT_CUDA_PLAN_RECSYS_PTX[] =")
-         (a (fx+ (string-find h mark 0) (len mark)))
-         (parts (s/split-ws (sub h a (string-find h ";" a))))
-         (_n (chk (cat "C module parts: " (string-join parts " ")) (fx= (length parts) 7)))
-         (src (string-join
-                (list (pops/emit-plan-ops-ptx-header) (tbef/emit-tbe-fast-ptx-header) (hstuf/emit-hstu-fast-ptx-header)
-                      (tkf/emit-topk-fast-ptx-header) (read-file "ext/ml/rt_cuda_tbe_fast.h")
-                      (read-file "ext/ml/rt_cuda_hstu_fast.h"))
-                "\n"))
-         (want (macro-texts src parts nil))
-         (got (cdr (c/ptx-catalog-emit "plan_recsys"))))
-    (chk "plan_recsys has 69 entries" (fx= (length (c/ptx-catalog-parse-entries got)) 69))
+;; The C headers that the emitters generate for the parts of plan_recsys.
+(def- emitted-headers () -> str
+  (cat (pops/emit-plan-ops-ptx-header) "\n" (tbef/emit-tbe-fast-ptx-header) "\n" (hstuf/emit-hstu-fast-ptx-header) "\n"
+       (tkf/emit-topk-fast-ptx-header) "\n"))
+
+;; Names of the entries, in module order.
+(def- entry-names ((sigs (list any))) -> (list str)
+  (if (null sigs) nil (cons (c/ptxentrysig-name (car sigs)) (entry-names (cdr sigs)))))
+
+;; Checks plan_recsys against the frozen kernels and the frozen order of the text its emitters generate.
+(def- t-plan-recsys ((emitted str) (got str)) -> bool
+  (let* ((want (macro-texts emitted (plan-recsys-parts) nil))
+         (names (entry-names (c/ptx-catalog-parse-entries got))))
+    (chk "the manifest has 69 kernels" (fx= (length (plan-recsys-kernels)) 69))
+    (chk (cat "plan_recsys lacks kernel " (str (first-missing (plan-recsys-kernels) names)))
+         (null (first-missing (plan-recsys-kernels) names)))
+    (chk (cat "plan_recsys kernel not in the manifest: " (str (first-missing names (plan-recsys-kernels))))
+         (null (first-missing names (plan-recsys-kernels))))
+    (chk "plan_recsys kernel order" (equal names (plan-recsys-kernels)))
     (chk "plan_recsys_core has 15 entries"
          (fx= (length (c/ptx-catalog-parse-entries (cdr (c/ptx-catalog-emit "plan_recsys_core")))) 15))
     (chk "plan_recsys declares each .extern .shared array right before its group"
          (and (fx= (occurs got ".extern " 0 0) 3)
               (has? got ".extern .shared .align 16 .b8 smem_hff[];\n\n.visible .entry alien_hstu_ff_fwd_r2(")
               (has? got ".extern .shared .align 16 .b8 smem_htc[];\n\n.visible .entry alien_hstu_tc_fwd_t2(")))
+    (chk (cat "plan_recsys equals the emitted text: " (str (len got)) " and " (str (len want)) " bytes") (equal got want))))
+
+;; Checks plan_recsys against the initializer of RT_CUDA_PLAN_RECSYS_PTX, the module that the C runtime loads. The
+;; emitted macros come first in the text, so they win over the empty fallbacks in the hand-written headers.
+(def- t-plan-recsys-c ((emitted str) (got str)) -> bool !fs-ro
+  (let* ((h (read-file "ext/ml/rt_cuda_plan_ops.h"))
+         (mark "RT_CUDA_PLAN_RECSYS_PTX[] =")
+         (p (string-find h mark 0))
+         (_p (chk "rt_cuda_plan_ops.h defines RT_CUDA_PLAN_RECSYS_PTX" (fx>= p 0)))
+         (a (fx+ p (len mark)))
+         (parts (s/split-ws (sub h a (string-find h ";" a))))
+         (_n (chk (cat "C module parts: " (string-join parts " ")) (fx= (length parts) 7)))
+         (want (macro-texts (cat emitted (read-file "ext/ml/rt_cuda_tbe_fast.h") "\n" (read-file "ext/ml/rt_cuda_hstu_fast.h") "\n")
+                            parts nil)))
     (chk (cat "plan_recsys equals the C module: " (str (len got)) " and " (str (len want)) " bytes") (equal got want))))
 
 ;; ---- parser on hand-written PTX ----
@@ -583,7 +630,10 @@
          (_x (t-swap-check))
          (audited (t-audit))
          (_s (t-known))
-         (_c (t-plan-recsys))
+         (emitted (emitted-headers))
+         (recsys (cdr (c/ptx-catalog-emit "plan_recsys")))
+         (_c (t-plan-recsys emitted recsys))
+         (_h (t-plan-recsys-c emitted recsys))
          (mods (check-modules want))
          (_w (t-swaps mods)))
     (cat "PASS cuda_ptx_catalog_test: " (str (length mods)) " PTX modules, " (str (entry-total mods 0)) " entries, "

@@ -1,0 +1,53 @@
+;;; tests/ml/rt_aln/dist/dist_io_mixed_helper.aln -- What the two suites of the mixed I/O wire share: a small core actor,
+;;; safetensors images and checks on replies. dist_io_mixed_test.aln and dist_io_unified_import_test.aln import it.
+
+(module dist_io_mixed_helper
+  (import dist_io_core :as d)
+  (import str :as s)
+  (export check with-prefix st-image session first-word stale? lists? twin)
+
+  ;; Fails the suite with a named message.
+  (def check ((name str) (ok bool)) -> bool (if ok t (error (cat "DIST_IO_MIXED_TEST FAILED: " name))))
+
+  ;; Names that start with a prefix.
+  (def with-prefix ((names (list str)) (prefix str)) -> (list str)
+    (cond ((null names) nil)
+          ((s/starts-with (car names) prefix) (cons (car names) (with-prefix (cdr names) prefix)))
+          (t (with-prefix (cdr names) prefix))))
+
+  ;; A safetensors file with one U8 tensor of eight bytes.
+  (def st-image ((name str)) -> str
+    (let ((head (cat "{\"" name "\":{\"dtype\":\"U8\",\"shape\":[8],\"data_offsets\":[0,8]}}")))
+      (cat (bytes-u64 (len head)) head "abcdefgh")))
+
+  ;; A core that keeps session keys, serves files by path and takes every other path for a directory. It answers nil to
+  ;; everything else: a healthy CPU session without tensors.
+  (def- core ((files (map str str)) (keys (map str any))) !actors
+    (let* ((msg (recv)) (op (nth 0 msg)) (args (nth 1 msg)) (reply (nth 2 msg)))
+      (cond ((eq op 'rt-state-get) (progn (send reply (get-or keys (car args) nil)) (core files keys)))
+            ((eq op 'rt-state-put!)
+             (progn (send reply t) (core files (if (null (nth 1 args)) (del keys (car args)) (put keys (car args) (nth 1 args))))))
+            ((eq op 'rt-path-stat)
+             (let ((data (get-or files (car args) nil)))
+               (progn (send reply (if (null data) (list 'dir t t nil 0 0) (list 'file t t nil (len data) 1))) (core files keys))))
+            ((eq op 'rt-file-read)
+             (let ((data (get-or files (car args) "")))
+               (progn (send reply (cons 'ok (sub data (nth 1 args) (fx+ (nth 1 args) (nth 2 args))))) (core files keys))))
+            (t (progn (send reply nil) (core files keys))))))
+  ;; A session over the files, with the path policy off.
+  (def session ((files (map str str))) -> d/RtState !actors
+    (d/make-rtstate (d/make-rtops (spawn (lambda () (core files (map))) nil) "/tmp/sess" nil t)))
+
+  ;; First word of a successful reply, such as an id.
+  (def first-word ((name str) got) -> any
+    (cond ((not (pairp got)) (check (cat name ": no reply") nil))
+          ((eq (car got) 'err) (check (cat name ": " (d/rterr-code (cdr got)) " " (d/rterr-msg (cdr got))) nil))
+          (t (car (s/split-ws (cdr got))))))
+  ;; True for the reply that lists one tensor, of this name.
+  (def lists? (got (tensor str)) -> bool
+    (and (pairp got) (eq (car got) 'ok) (equal (cdr got) (cat "1 1 0:" tensor ":U8:8:8"))))
+  ;; True for the refusal of an unknown id, given the code and the message of an error.
+  (def stale? ((code str) (msg str)) -> bool (and (equal code "ERR_INVALID_ARG") (s/starts-with msg "stale or unknown ")))
+  ;; The id with the same number in the other family.
+  (def twin ((id str)) -> str
+    (let ((n (int id)) (base (d/dist-io-mixed-id-base))) (str (if (fx>= n base) (fx- n base) (fx+ n base))))))

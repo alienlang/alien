@@ -1,0 +1,121 @@
+;;; tests/ml/rt_aln/dist/dist_io_unified_import_test.aln -- One program with io/register.aln and
+;;; dist/dist_io_wire_mixed.aln.
+;;;
+;;; Both modules answer safetensors verbs, and io/register.aln stores closures with effects, which the compiler rejects
+;;; next to the columnar libraries. This suite fails to build when dist_io_wire_mixed.aln imports those libraries, and
+;;; fails to run when the two verb tables share a name or one side accepts a file or writer id of the other.
+;;; dist_io_wire_test.aln tests what the verbs do.
+;;;
+;;; alien-run cannot run it, or any other program with io/register.aln: io/dlpack.aln uses call-c-fn, which needs a
+;;; linked executable. dist_io_mixed_test.aln has the checks that need no linking. From the repository root, with -O1,
+;;; -O2 or -Os:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --lib-dir ext/ml/rt_aln/dist \
+;;;     --file tests/ml/rt_aln/dist/dist_io_unified_import_test.aln --link-exe /tmp/unified \
+;;;     --link-lib dl --link-lib pthread --link-lib m
+
+(import cpu.rt_iface :as rt)
+(import io.register :as io)
+(import dist_io_core :as d)
+(import dist_io_wire_mixed :as mixed)
+(import dist_io_mixed_helper :as h)
+(import str :as s)
+
+(extern-c x-unlink "unlink" ((path c-str)) -> i32)
+
+;; Adds names to a tag table, each with the same tag.
+(def- tag-all ((names (list str)) (tag sym) (acc (map str any))) -> (map str any)
+  (if (null names) acc (tag-all (cdr names) tag (put acc (car names) tag))))
+
+;; True when every name has the tag.
+(def- all-tagged? ((names (list str)) (tag sym) (reg (map str any))) -> bool
+  (or (null names) (and (eq (get-or reg (car names) nil) tag) (all-tagged? (cdr names) tag reg))))
+
+;; Registers names on the runtime's own registry, which raises for a name it already has.
+(def- register-all ((reg rt/VerbRegistry) (names (list str))) -> rt/VerbRegistry
+  (if (null names) reg (register-all (rt/verb-register! reg (car names) nil) (cdr names))))
+
+;; Both modules in one table, in either order, without a collision. Only names with a handler in this program count.
+(def- tables () -> i64 (!ffi !dyn !try)
+  (let* ((host (io/register-io-verbs! (rt/verb-registry-new))) (io-names (rt/verb-names host))
+         (names (map-keys (mixed/dist-io-register-tags-mixed! (map))))
+         (table (mixed/dist-io-register-tags-mixed! (tag-all io-names 'host (map)))) (total (fx+ (len io-names) (len names))))
+    (h/check "dist verbs" (and (fx= (len names) 34) (fx= (len (h/with-prefix names "DIST_SAFETENSORS_")) 15)
+                               (null (h/with-prefix names "SAFETENSORS_")) (null (h/with-prefix names "PARQUET_"))
+                               (null (h/with-prefix names "ARROW_"))))
+    (h/check "io first" (and (fx= (len (map-keys table)) total) (all-tagged? io-names 'host table) (all-tagged? names 'io table)))
+    (h/check "plain names stay with io/register.aln" (eq (get-or table "SAFETENSORS_OPEN" nil) 'host))
+    (h/check "the runtime's registry" (fx= (len (rt/verb-names (register-all host names))) total))
+    (h/check "dist first" (fx= (len (rt/verb-names (io/register-io-verbs! (register-all (rt/verb-registry-new) names)))) total))
+    total))
+
+;; One request line to io/register.aln, as (ok . text) or (err . RtErr).
+(def- host-rpc ((reg rt/VerbRegistry) (host rt/RtState) (line str)) -> (pair sym any) (!ffi !dyn)
+  (let ((toks (s/split-ws line))) (rt/verb-dispatch reg host (car toks) (cdr toks))))
+;; One request line to the mixed wire.
+(def- dist (st (line str)) !actors
+  (let ((toks (s/split-ws line))) (mixed/dist-io-try-dispatch-mixed st (car toks) (cdr toks))))
+;; The id in a reply of io/register.aln.
+(def- host-id ((name str) (got (pair sym any))) -> str
+  (if (eq (car got) 'ok) (car (s/split-ws (cdr got))) (error (cat name ": " (rt/rterr-code (cdr got)) " " (rt/rterr-msg (cdr got))))))
+;; True when io/register.aln refused an unknown id.
+(def- host-stale? ((got (pair sym any))) -> bool
+  (and (eq (car got) 'err) (h/stale? (rt/rterr-code (cdr got)) (rt/rterr-msg (cdr got)))))
+;; True when the mixed wire refused an unknown id.
+(def- dist-stale? (got) -> bool
+  (and (pairp got) (eq (car got) 'err) (h/stale? (d/rterr-code (cdr got)) (d/rterr-msg (cdr got)))))
+
+;; Both files open at once: each side refuses the id of the other and lists and closes its own file only. Both count
+;; their files from one, so without separate ranges the two ids would be equal. The file on disk loses its name once
+;; it is open.
+(def- files ((reg rt/VerbRegistry) (host rt/RtState) st (path str)) -> bool (!ffi !dyn !actors)
+  (let* ((a (host-id "open a" (host-rpc reg host (cat "SAFETENSORS_OPEN " path))))
+         (_ (x-unlink path)) (b (h/first-word "open b" (dist st "DIST_SAFETENSORS_OPEN /data/b"))))
+    (h/check "both are the first file of their side" (equal b (h/twin a)))
+    (h/check "dist refuses the plain id" (and (dist-stale? (dist st (cat "DIST_SAFETENSORS_LIST " a " 0 9")))
+                                              (dist-stale? (dist st (cat "DIST_SAFETENSORS_INFO " a " #0")))
+                                              (dist-stale? (dist st (cat "DIST_SAFETENSORS_LOAD " a " #0 raw")))
+                                              (dist-stale? (dist st (cat "DIST_SAFETENSORS_CLOSE " a)))))
+    (h/check "plain refuses the dist id" (and (host-stale? (host-rpc reg host (cat "SAFETENSORS_LIST " b " 0 9")))
+                                              (host-stale? (host-rpc reg host (cat "SAFETENSORS_INFO " b " #0")))
+                                              (host-stale? (host-rpc reg host (cat "SAFETENSORS_LOAD " b " #0 raw")))
+                                              (host-stale? (host-rpc reg host (cat "SAFETENSORS_CLOSE " b)))))
+    (h/check "plain lists its file" (h/lists? (host-rpc reg host (cat "SAFETENSORS_LIST " a " 0 9")) "alpha"))
+    (h/check "dist lists its file" (h/lists? (dist st (cat "DIST_SAFETENSORS_LIST " b " 0 9")) "beta"))
+    (h/check "plain close" (eq (car (host-rpc reg host (cat "SAFETENSORS_CLOSE " a))) 'ok))
+    (h/check "the dist file is still open" (h/lists? (dist st (cat "DIST_SAFETENSORS_LIST " b " 0 9")) "beta"))
+    (h/check "dist close" (equal (dist st (cat "DIST_SAFETENSORS_CLOSE " b)) (cons 'ok "")))
+    (h/check "both closed" (and (host-stale? (host-rpc reg host (cat "SAFETENSORS_LIST " a " 0 9")))
+                                (dist-stale? (dist st (cat "DIST_SAFETENSORS_LIST " b " 0 9")))))))
+
+;; Both writers open at once.
+(def- writers ((reg rt/VerbRegistry) (host rt/RtState) st (path str)) -> bool (!ffi !dyn !actors)
+  (let ((a (host-id "begin a" (host-rpc reg host (cat "SAFETENSORS_SAVE_BEGIN " path))))
+        (b (h/first-word "begin b" (dist st "DIST_SAFETENSORS_SAVE_BEGIN /data/new"))))
+    (h/check "writer ids are refused" (and (dist-stale? (dist st (cat "DIST_SAFETENSORS_SAVE_ABORT " a)))
+                                           (dist-stale? (dist st (cat "DIST_SAFETENSORS_SAVE_COMMIT " a)))
+                                           (host-stale? (host-rpc reg host (cat "SAFETENSORS_SAVE_ABORT " b)))
+                                           (host-stale? (host-rpc reg host (cat "SAFETENSORS_SAVE_COMMIT " b)))))
+    (h/check "each side drops its writer" (and (eq (car (host-rpc reg host (cat "SAFETENSORS_SAVE_ABORT " a))) 'ok)
+                                               (eq (car (dist st (cat "DIST_SAFETENSORS_SAVE_ABORT " b))) 'ok)))))
+
+;; Both modules answer in the same process, each under its own names. path is a fresh name for the file that
+;; io/register.aln reads from disk.
+(def- dispatches ((path str)) -> bool (!ffi !dyn !try !fs !actors)
+  (let* ((reg (io/register-io-verbs! (rt/verb-registry-new))) (host (rt/rt-state-new 1))
+         (st (h/session (put (map) "/data/b" (h/st-image "beta")))) (mine (dist st "DIST_SAFETENSORS_STAT")))
+    (h/check "io/register.aln answers" (eq (car (host-rpc reg host "SAFETENSORS_STAT")) 'ok))
+    (h/check "dist_io_wire_mixed.aln answers" (and (eq (car mine) 'ok) (s/starts-with (cdr mine) "open_files=0 ")))
+    (h/check "other names fall through" (and (null (dist st "SAFETENSORS_STAT")) (null (dist st "SAFETENSORS_OPEN /data/b"))
+                                             (null (dist st "PARQUET_OPEN 61")) (null (dist st "DIST_ARROW_OPEN 61"))))
+    (write-file path (h/st-image "alpha"))
+    (files reg host st path)
+    (writers reg host st (cat path ".new"))
+    (h/check "teardown" (eq (car (io/io-teardown-all! host)) 'ok))
+    (h/check "destroy" (fx= (rt/rt-state-destroy! host) 0))))
+
+;; Suite entry point.
+(def xa-cli-main () -> i64 (!io !ffi !dyn !try !fs !actors)
+  (let ((total (tables)))
+    (dispatches (cat "/tmp/alien_ml_dist_io_" (str (sys-time-ns)) ".safetensors"))
+    (print (cat "[PASS] dist_io_unified_import_test: " (str total) " verbs in one table, 0 collisions, disjoint ids"))
+    0))

@@ -1,0 +1,279 @@
+;;; ext/ml/rt_aln/dist/dist_io_columnar.aln -- Parquet and Arrow readers of the I/O wire.
+;;;
+;;; The readers live apart because the columnar libraries (data.parquet, data.arrow_ipc and the codecs below them)
+;;; call function values from inside pmap workers. The compiler rejects that in a program where closures with effects
+;;; escape, and io/register.aln stores such closures in its verb registry. So dist_io_wire.aln imports this module,
+;;; and dist_io_wire_mixed.aln, the entry point next to io/register.aln, does not.
+
+(module dist_io_columnar
+  (import str :as s)
+  (import dist_io_core :as d)
+  (import dist_io_wire_fmt :as w)
+  (import dist_io_columnar_fmt :as c)
+  (export dist-io-columnar-verb-p dist-io-run-columnar-verb)
+
+  ;; -------------------------------------------------------------------------
+  ;; Parquet and Arrow readers
+  ;;
+  ;; Opening reads the metadata of a file by ranges and keeps the borders of its groups. A read fetches the column
+  ;; chunks or the record batch it needs, decodes and caches the columns, and stops at the border. The client asks
+  ;; again from the row after the ones it got.
+  ;;
+  ;; One limit of 256 MiB covers all a reader holds at a time: metadata, bytes read from the file, decoded values,
+  ;; cached columns and outputs. Every step checks its size before it reads or builds anything. When columns that a
+  ;; read does not need leave too little room, the cache is dropped and the read starts over.
+  ;;
+  ;; The path is resolved once, at open. Later reads use that path and refuse a file that has changed since.
+  ;; -------------------------------------------------------------------------
+
+  ;; An open file with the format's index of it, its schema, the end row of each group and the bytes they hold.
+  (struct Reader (file d/FileRef) (src any) (cols (list c/Col)) (ends i64-vec) (held i64))
+  ;; Decoded columns of one group by index, and the bytes they hold.
+  (struct Cached (group i64) (cost i64) (views (map i64 any)))
+
+  ;; Reads n bytes at an offset of a file. Ranges over 16 MiB arrive in pieces.
+  (def- read-range ((st d/RtState) (f d/FileRef) (off i64) (n i64)) !actors
+    (cond ((fx= n 0) (w/okv "")) ((fx<= n 16777216) (d/read-piece st f off n)) (t (read-pieces st f off n (strbuf-new n)))))
+  ;; Appends one piece per step.
+  (def- read-pieces ((st d/RtState) (f d/FileRef) (off i64) (left i64) (sb !strbuf)) !actors
+    (if (fx= left 0) (w/okv (strbuf-to-str sb))
+      (let* ((n (if (fx< left 16777216) left 16777216)) (got (d/read-piece st f off n)))
+        (if (w/ok-p got) (read-pieces st f (fx+ off n) (fx- left n) (strbuf-push-str! sb (cdr got))) got))))
+
+  ;; Opens a reader. The path travels hex-encoded.
+  (def- verb-columnar-open ((st d/RtState) args (kind str)) !actors
+    (let ((path (if (fx= (len args) 1) (s/hex-to-bytes (car args)) nil)))
+      (if (or (null path) (equal path "") (fx>= (len path) 4096) (fx>= (bytes-find-byte path 0 0) 0))
+        (w/bad "invalid columnar command or projection")
+        (let ((full (d/dist-io-resolve-path st path nil)) (io (d/state-of st)))
+          (cond ((not (w/ok-p full)) full)
+                ((fx>= (len (map-keys (d/iostate-readers io))) 8) (w/errv "ERR_ALLOC" "too many open columnar readers"))
+                (t (let* ((file (d/file-at st (cdr full))) (rid (d/iostate-next-id io))
+                          (got (cond ((not (w/ok-p file)) file) ((equal kind "PARQUET") (parquet-open st (cdr file)))
+                                 (t (arrow-open st (cdr file))))))
+                     (cond ((not (w/ok-p file)) (w/errv (w/rterr-code (cdr file)) (cat kind "_OPEN: " (w/rterr-msg (cdr file)))))
+                           ((not (d/unchanged-p st (cdr file))) (changed-error))
+                           ((not (w/ok-p got)) got)
+                           (t (let ((o (cdr got)))
+                                (progn
+                                  (d/kv-put! st (d/key-of "rd" rid "head")
+                                    (make-reader (cdr file) (c/opened-src o) (c/opened-cols o) (c/opened-ends o) (c/opened-held o)))
+                                  (d/state-put! st (d/iostate-with-readers (d/bump-id io) (put (d/iostate-readers io) rid kind)))
+                                  (w/okv (str rid)))))))))))))
+  ;; The error of a file that is not the one the reader opened.
+  (def- changed-error () (w/errv "ERR_IO" "columnar input changed while open"))
+
+  ;; Opens a Parquet file from its footer.
+  (def- parquet-open ((st d/RtState) (f d/FileRef)) !actors
+    (let ((size (d/fileref-size f)))
+      (if (fx< size 12) (c/metadata-error)
+        (let* ((head (read-range st f 0 4)) (tail (if (w/ok-p head) (read-range st f (fx- size 8) 8) head))
+               (at (if (w/ok-p tail) (c/pq-footer (cdr head) (cdr tail) size) tail))
+               (foot (if (w/ok-p at) (read-range st f (car (cdr at)) (cdr (cdr at))) at)))
+          (if (w/ok-p foot) (c/pq-open (cdr foot) (car (cdr at))) foot)))))
+
+  ;; Opens an Arrow file, which has a magic number and a footer, or a stream, which starts with its schema.
+  (def- arrow-open ((st d/RtState) (f d/FileRef)) !actors
+    (let* ((size (d/fileref-size f)) (head (if (fx< size 6) (c/metadata-error) (read-range st f 0 6))))
+      (cond ((not (w/ok-p head)) head) ((equal (cdr head) "ARROW1") (arrow-file st f size)) (t (arrow-stream st f size)))))
+  ;; Opens an Arrow file from its footer and the record batches the footer names.
+  (def- arrow-file ((st d/RtState) (f d/FileRef) (size i64)) !actors
+    (let* ((tail (if (fx< size 18) (c/metadata-error) (read-range st f (fx- size 10) 10)))
+           (at (if (w/ok-p tail) (c/ar-tail (cdr tail) size) tail))
+           (data (if (w/ok-p at) (read-range st f (car (cdr at)) (cdr (cdr at))) at)) (foot (if (w/ok-p data) (c/ar-footer (cdr data)) data)))
+      (if (not (w/ok-p foot)) foot
+        (scan-batches! st f (cdr foot) (c/ar-footer-schema (cdr foot)) (len (cdr data)) (car (cdr at)) 8 0 0 nil nil nil))))
+  ;; Opens an Arrow stream from its schema message on.
+  (def- arrow-stream ((st d/RtState) (f d/FileRef) (size i64)) !actors
+    (let ((got (arrow-frame st f 0 size)))
+      (cond ((not (w/ok-p got)) got)
+            ((not (and (fx= (c/arframe-kind (cdr got)) 1) (fx= (c/arframe-body (cdr got)) 0))) (c/metadata-error))
+            (t (let ((meta (c/arframe-meta (cdr got)))) (scan-batches! st f nil (c/arframe-schema (cdr got)) meta size meta 0 0 nil nil nil))))))
+
+  ;; Reads the message at pos without its body. Most messages arrive with the first 4 KiB.
+  (def- arrow-frame ((st d/RtState) (f d/FileRef) (pos i64) (end i64)) !actors
+    (let* ((left (fx- end pos)) (head (read-range st f pos (if (fx< left 4096) left 4096)))
+           (pre (if (w/ok-p head) (c/ar-prefix (cdr head) left) head)))
+      (if (not (w/ok-p pre)) pre
+        (let* ((p (car (cdr pre))) (n (cdr (cdr pre))) (data (if (fx<= (fx+ p n) (len (cdr head))) head (read-range st f pos (fx+ p n)))))
+          (if (w/ok-p data) (c/ar-frame (cdr data) p n left) data)))))
+
+  ;; Indexes one record batch per step: the blocks of a footer, or messages until the stream ends. An end mark in
+  ;; front of more bytes is an error, as in C.
+  (def- scan-batches! ((st d/RtState) (f d/FileRef) foot schema (meta i64) (end i64) (pos i64) (i i64) (row i64) offs sizes ends) !actors
+    (if (if (null foot) (fx>= pos end) (fx>= i (c/ar-blocks foot))) (c/ar-opened schema meta (reverse offs) (reverse sizes) (reverse ends))
+      (let* ((blk (if (null foot) (w/okv (cons pos nil)) (c/ar-block foot i pos end))) (got (if (w/ok-p blk) (arrow-frame st f (car (cdr blk)) end) blk)))
+        (if (not (w/ok-p got)) got
+          (let* ((x (cdr got)) (at (car (cdr blk))) (lens (cdr (cdr blk))) (size (fx+ (c/arframe-meta x) (c/arframe-body x)))
+                 (rows (fx+ row (c/arframe-rows x))))
+            (cond ((fx= (c/arframe-kind x) 0)
+                   (if (and (null foot) (fx= (fx+ at size) end)) (c/ar-opened schema meta (reverse offs) (reverse sizes) (reverse ends))
+                     (c/metadata-error)))
+                  ((not (fx= (c/arframe-kind x) 3)) (c/ar-kind-error))
+                  ((fx>= i 65536) (c/count-error))
+                  ((and lens (not (and (fx= (car lens) (c/arframe-meta x)) (fx= (cdr lens) (c/arframe-body x))))) (c/metadata-error))
+                  (t (scan-batches! st f foot schema meta end (fx+ at size) (fx+ i 1) rows (cons at offs) (cons size sizes)
+                       (cons rows ends)))))))))
+
+  ;; The reader named by the first argument as (ok id . reader). A Parquet id never answers an Arrow verb.
+  (def- reader-of ((st d/RtState) args (enough bool) (kind str)) !actors
+    (let ((rid (if (and enough (not (null args))) (w/arg-u64 (car args)) nil)))
+      (cond ((or (null rid) (= rid 0)) (w/bad "invalid columnar command or projection"))
+            ((not (and (fixnump rid) (equal (get-or (d/iostate-readers (d/state-of st)) rid "") kind)))
+             (w/errv "ERR_STALE_HANDLE" "unknown columnar reader"))
+            (t (w/okv (cons rid (d/kv-get st (d/key-of "rd" rid "head"))))))))
+
+  ;; Rows of a reader.
+  (def- row-count ((rd Reader)) -> i64
+    (let ((n (len (reader-ends rd)))) (if (fx= n 0) 0 (i64-vec-ref (reader-ends rd) (fx- n 1)))))
+
+  ;; SCHEMA: rows, column count, then hex name, dtype and list flag per column.
+  (def- verb-columnar-schema ((st d/RtState) args (kind str)) !actors
+    (let ((got (reader-of st args (fx= (len args) 1) kind)))
+      (if (not (w/ok-p got)) got
+        (let ((rd (cdr (cdr got))))
+          (w/okv (string-join (cons (str (row-count rd)) (cons (str (len (reader-cols rd))) (c/schema-tokens (reader-cols rd)))) " "))))))
+
+  ;; CLOSE drops the reader. Tensors it returned stay live.
+  (def- verb-columnar-close ((st d/RtState) args (kind str)) !actors
+    (let ((got (reader-of st args (fx= (len args) 1) kind)))
+      (if (not (w/ok-p got)) got
+        (let ((rid (car (cdr got))) (io (d/state-of st)))
+          (progn (d/kv-put! st (d/key-of "rd" rid "cache") nil) (d/kv-put! st (d/key-of "rd" rid "head") nil)
+                 (d/state-put! st (d/iostate-with-readers io (del (d/iostate-readers io) rid))) (w/okv ""))))))
+
+  ;; READ_BATCH <reader> <row> <want> <projection>... Replies "rows matrix width" and one handle triple per
+  ;; projection that is not part of the matrix.
+  (def- verb-columnar-batch ((st d/RtState) args (kind str)) !actors
+    (let ((got (reader-of st args (fx>= (len args) 4) kind)))
+      (if (not (w/ok-p got)) got
+        (let* ((rid (car (cdr got))) (rd (cdr (cdr got))) (row (w/arg-u64 (nth 1 args))) (want (w/arg-u64 (nth 2 args)))
+               (rows (row-count rd)))
+          (if (or (null row) (null want) (= want 0) (> want 1048576) (> row rows) (fx> (len args) 67))
+            (w/bad "invalid columnar command or projection")
+            (let ((ps (projections (w/drop args 3) (reader-cols rd) nil)))
+              (cond ((not (w/ok-p ps)) ps)
+                    ((= row rows) (w/okv "0 0 0"))
+                    (t (let* ((ends (reader-ends rd)) (g (c/group-of ends row))
+                              (off (if (fx= g 0) row (fx- row (i64-vec-ref ends (fx- g 1)))))
+                              (left (fx- (i64-vec-ref ends g) row)) (page (fx- 65536 (fxand off 65535)))
+                              (room (if (and (equal kind "PARQUET") (fx> left page)) page left)))
+                         (read-group! st rid kind rd g off (if (fx< room want) room want) (cdr ps)))))))))))
+  ;; Parses every projection, stopping at the first error.
+  (def- projections (toks cols acc) -> any
+    (if (null toks) (w/okv (reverse acc))
+      (let ((p (c/parse-projection (car toks) cols))) (if (w/ok-p p) (projections (cdr toks) cols (cons (cdr p) acc)) p))))
+
+  ;; Projects rows [off, off+n) of group g. All bytes are ready before the first tensor is allocated.
+  (def- read-group! ((st d/RtState) (rid i64) (kind str) (rd Reader) (g i64) (off i64) (n i64) ps) !actors
+    (let* ((key (d/key-of "rd" rid "cache")) (old (d/kv-get st key)) (hit (and (not (null old)) (fx= (cached-group old) g)))
+           (cached (if hit old (make-cached g 0 (map)))) (_ (if (or hit (null old)) nil (d/kv-put! st key nil)))
+           (first (project-group st kind rd g off n ps cached))
+           (got (if (and (c/memory-error-p first) (spare-p (map-keys (cached-views cached)) (missing ps (map) nil)))
+                  (progn (d/kv-put! st key nil) (project-group st kind rd g off n ps (make-cached g 0 (map)))) first)))
+      (cond ((not (d/unchanged-p st (reader-file rd))) (progn (d/kv-put! st key nil) (changed-error)))
+            ((not (w/ok-p got)) got)
+            (t (let* ((dense (car (cdr got))) (rest (car (cdr (cdr got)))) (width (len dense)) (now (cdr (cdr (cdr got))))
+                      (_2 (d/kv-put! st key now))
+                      (outs (if (fx= width 0) rest (cons (list 0 (fx* n width) (list n width) (c/interleave dense n)) rest)))
+                      (hs (make-outputs! st outs nil)))
+                 (if (not (w/ok-p hs)) hs
+                   (w/okv (cat (str n) " " (if (fx= width 0) "0" (str (car (cdr hs)))) " " (str width)
+                               (triples ps (reader-cols rd) rest (if (fx= width 0) (cdr hs) (cdr (cdr hs))))))))))))
+
+  ;; Decodes what the cache lacks and computes every output as (ok dense outs . cached).
+  (def- project-group ((st d/RtState) (kind str) (rd Reader) (g i64) (off i64) (n i64) ps (cached Cached)) !actors
+    (let* ((need (missing ps (cached-views cached) nil)) (room (fx- (c/reader-cap) (fx+ (reader-held rd) (cached-cost cached))))
+           (now (cond ((null need) (w/okv cached)) ((equal kind "PARQUET") (parquet-views st rd g need room cached))
+                  (t (arrow-views st rd g need room cached)))))
+      (if (not (w/ok-p now)) now
+        (let ((parts (project-all (reader-cols rd) (cached-views (cdr now)) off n ps
+                       (fx- (c/reader-cap) (fx+ (reader-held rd) (cached-cost (cdr now)))) nil nil)))
+          (if (w/ok-p parts) (w/okv (cons (car (cdr parts)) (cons (cdr (cdr parts)) (cdr now)))) parts)))))
+  ;; Columns the projections need and the cache lacks, each once.
+  (def- missing (ps (views (map i64 any)) acc)
+    (if (null ps) (reverse acc)
+      (let ((i (c/projection-col (car ps)))) (missing (cdr ps) views (if (or (has views i) (pairp (member i acc))) acc (cons i acc))))))
+  ;; True when the cache holds a column the projections do not need, so that dropping it makes room.
+  (def- spare-p (cols need) -> bool (and (not (null cols)) (or (null (member (car cols) need)) (spare-p (cdr cols) need))))
+  ;; Cache with one more view, from (view . cost).
+  (def- cache-view ((c Cached) (i i64) got) -> Cached
+    (make-cached (cached-group c) (fx+ (cached-cost c) (cdr got)) (put (cached-views c) i (car got))))
+
+  ;; Reads and decodes one column chunk per step. A chunk that does not fit is refused before it is read.
+  (def- parquet-views ((st d/RtState) (rd Reader) (g i64) need (room i64) (cached Cached)) !actors
+    (if (null need) (w/okv cached)
+      (let* ((i (car need)) (span (c/pq-span (reader-src rd) g i)) (n (if (w/ok-p span) (cdr (cdr span)) 0))
+             (data (cond ((not (w/ok-p span)) span) ((fx> n room) (c/memory-error)) (t (read-range st (reader-file rd) (car (cdr span)) n))))
+             (v (if (w/ok-p data) (c/pq-view (reader-src rd) g i (nth i (reader-cols rd)) (cdr data) (fx- room n)) data)))
+        (if (w/ok-p v) (parquet-views st rd g (cdr need) (fx- room (cdr (cdr v))) (cache-view cached i (cdr v))) v))))
+  ;; Reads one record batch and packs the columns it needs. The batch counts until the last of them is packed.
+  (def- arrow-views ((st d/RtState) (rd Reader) (g i64) need (room i64) (cached Cached)) !actors
+    (let* ((span (c/ar-span (reader-src rd) g)) (n (cdr span))
+           (data (if (fx> n room) (c/memory-error) (read-range st (reader-file rd) (car span) n)))
+           (batch (if (w/ok-p data) (c/ar-load (reader-src rd) (cdr data) need (fx- room n)) data)))
+      (if (w/ok-p batch) (pack-views (car (cdr batch)) (reader-cols rd) need 0 (fx- (fx- room n) (cdr (cdr batch))) cached) batch)))
+  ;; Packs one column per step.
+  (def- pack-views (batch cols need (at i64) (room i64) (cached Cached)) -> any
+    (if (null need) (w/okv cached)
+      (let ((v (c/ar-view batch at (nth (car need) cols) room)))
+        (if (w/ok-p v) (pack-views batch cols (cdr need) (fx+ at 1) (fx- room (cdr (cdr v))) (cache-view cached (car need) (cdr v))) v))))
+
+  ;; Computes every output as (ok dense-columns . tensors), where a tensor is (dtype numel shape bytes). Each one is
+  ;; charged to the room before it is built.
+  (def- project-all (cols (views (map i64 any)) (off i64) (n i64) ps (room i64) dense outs) -> any
+    (if (null ps) (w/okv (cons (reverse dense) (reverse outs)))
+      (let* ((p (car ps)) (i (c/projection-col p)) (c (nth i cols)) (v (get-or views i nil)) (mode (c/projection-mode p))
+             (left (fx- room (c/projection-cost c v off n p))))
+        (cond
+          ((fx< left 0) (c/memory-error))
+          ((or (equal mode "dense") (equal mode "prep"))
+           (let ((x (c/project-dense c v off n p))) (if (w/ok-p x) (project-all cols views off n (cdr ps) left (cons (cdr x) dense) outs) x)))
+          ((equal mode "raw")
+           (let ((x (c/project-raw c v off n)))
+             (if (w/ok-p x) (project-all cols views off n (cdr ps) left dense
+                              (cons (list (w/arg-dtype (c/col-dtype c)) n (list n 1) (cdr x)) outs)) x)))
+          (t (let ((x (c/project-csr c v off n p)))
+               (if (not (w/ok-p x)) x
+                 (let ((k (fx/ (len (car (cdr x))) 8)))
+                   (project-all cols views off n (cdr ps) left dense
+                     (cons (list 4 (fx+ n 1) (list (fx+ n 1)) (cdr (cdr x))) (cons (list 4 k (list k) (car (cdr x))) outs)))))))))))
+
+  ;; Allocates one output per step, or frees them all.
+  (def- make-outputs! ((st d/RtState) outs acc) !actors
+    (if (null outs) (w/okv (reverse acc))
+      (let* ((x (car outs)) (h (d/make-tensor! st (nth 0 x) (nth 1 x) (nth 2 x) (nth 3 x) "ERR_ALLOC")))
+        (if (w/ok-p h) (make-outputs! st (cdr outs) (cons (cdr h) acc)) (progn (d/free-all! st acc) h)))))
+
+  ;; Reply text " handle count offsets" for each projection outside the matrix. A raw column has no offsets.
+  (def- triples (ps cols outs hs) -> str (string-join (triple-loop ps cols outs hs nil) ""))
+  ;; Accumulates one triple per step.
+  (def- triple-loop (ps cols outs hs acc)
+    (if (null ps) (reverse acc)
+      (let ((mode (c/projection-mode (car ps))))
+        (cond ((or (equal mode "dense") (equal mode "prep")) (triple-loop (cdr ps) cols outs hs acc))
+              ((equal mode "raw") (triple-loop (cdr ps) cols (cdr outs) (cdr hs)
+                                    (cons (cat " " (str (car hs)) " " (str (nth 1 (car outs))) " 0") acc)))
+              (t (triple-loop (cdr ps) cols (cdr (cdr outs)) (cdr (cdr hs))
+                   (cons (cat " " (str (car hs)) " " (str (nth 1 (car outs))) " " (str (nth 1 hs))) acc)))))))
+
+  ;; True for a verb of the readers.
+  (def dist-io-columnar-verb-p ((verb str)) -> bool
+    (not (null (member verb '("PARQUET_OPEN" "PARQUET_SCHEMA" "PARQUET_CLOSE" "PARQUET_READ_BATCH"
+                              "ARROW_OPEN" "ARROW_SCHEMA" "ARROW_CLOSE" "ARROW_READ_BATCH")))))
+
+  ;; Answers one reader verb. The readers follow the same rules for poisoned sessions and staged uploads as every other
+  ;; verb, and refuse a CUDA session.
+  (def dist-io-run-columnar-verb ((st d/RtState) (verb str) (args (list str))) !actors
+    (let ((stop (d/dist-io-verb-gate! st verb t))) (if stop stop (d/dist-io-verb-result st (columnar-verb st verb args)))))
+  ;; Routes a reader verb to its handler.
+  (def- columnar-verb ((st d/RtState) (verb str) args) !actors
+    (cond
+      ((equal verb "PARQUET_OPEN") (verb-columnar-open st args "PARQUET"))
+      ((equal verb "PARQUET_SCHEMA") (verb-columnar-schema st args "PARQUET"))
+      ((equal verb "PARQUET_CLOSE") (verb-columnar-close st args "PARQUET"))
+      ((equal verb "PARQUET_READ_BATCH") (verb-columnar-batch st args "PARQUET"))
+      ((equal verb "ARROW_OPEN") (verb-columnar-open st args "ARROW"))
+      ((equal verb "ARROW_SCHEMA") (verb-columnar-schema st args "ARROW"))
+      ((equal verb "ARROW_CLOSE") (verb-columnar-close st args "ARROW"))
+      (t (verb-columnar-batch st args "ARROW")))))
