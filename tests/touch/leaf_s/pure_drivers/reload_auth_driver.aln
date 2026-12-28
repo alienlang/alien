@@ -1,0 +1,249 @@
+;;; Drives am_reload_auth_s.als by its C ABI: known MACs for both directions, the session's bytes, every refusal of a
+;;; request, and the signed reply to a reload. The pins are from Python's hmac and hashlib over the wire bytes that
+;;; am_runtime.h documents. The exit code is 0, or the number of the check that failed. The first 16 hashes, up to check 4,
+;;; are those of two client MACs, a reply MAC, a verified request and a reload with its reply.
+(import probe_host :only (alloc fence quit))
+
+(extern-c c-init "am_reload_auth_init" ((auth c-ptr) (key c-ptr)) -> void)
+(extern-c c-challenge "am_reload_challenge" ((auth c-ptr) (nonce c-ptr)) -> void)
+(extern-c c-client-mac "am_reload_client_mac"
+  ((key c-ptr) (nh c-ptr) (nc c-ptr) (seq i64) (ambc c-ptr) (n u32) (out c-ptr)) -> void)
+(extern-c c-host-mac "am_reload_host_mac" ((key c-ptr) (nh c-ptr) (nc c-ptr) (seq i64) (status i32) (out c-ptr)) -> void)
+(extern-c c-prebody "am_reload_check_prebody" ((hdr c-ptr) (n u64) (out-len c-ptr)) -> i32)
+(extern-c c-verify "am_reload_verify_request"
+  ((auth c-ptr) (req c-ptr) (n u64) (ambc c-ptr) (ambc-len c-ptr) (seq c-ptr) (nonce c-ptr)) -> i32)
+(extern-c c-reload "am_app_hot_reload_authenticated"
+  ((app c-ptr) (auth c-ptr) (req c-ptr) (n u64) (vp c-ptr) (vp-len u64) (patch c-ptr) (measure c-ptr) (mac c-ptr)) -> i32)
+(extern-c c-hashes "am_test_hash_calls" () -> i64)
+(extern-c c-fill "am_probe_fill" ((s c-ptr) (n i64) (v i64)) -> i64)
+(extern-c c-copy "am_probe_copy" ((s c-ptr) (n i64) (b c-ptr) (bn i64)) -> i64)
+(extern-c c-same "am_probe_same" ((s c-ptr) (n i64) (b c-ptr) (bn i64)) -> i64)
+(extern-c c-ramp "am_probe_ramp" ((s c-ptr) (n i64)) -> i64)
+
+;; One block for each argument, and copies to compare with.
+(type space (vec i64))
+(def- auth ((s space)) -> i64 (at s 0))
+(def- key ((s space)) -> i64 (at s 1))
+(def- nonce ((s space)) -> i64 (at s 2))
+(def- req ((s space)) -> i64 (at s 3))
+(def- out ((s space)) -> i64 (at s 4))
+(def- patch ((s space)) -> i64 (at s 5))
+(def- was ((s space)) -> i64 (at s 6))
+
+;; The byte that a hexadecimal digit pair stands for.
+(def- digit ((c i64)) -> i64 (if (fx< c 58) (fx- c 48) (fx- c 87)))
+(def- pair-at ((s str) (i i64)) -> i64 (fx+ (fx* 16 (digit (byte s (fx* 2 i)))) (digit (byte s (fx+ (fx* 2 i) 1)))))
+
+;; Whether the bytes at p are the ones of a hexadecimal string.
+(def- hex-from? ((p i64) (want str) (i i64)) -> bool !ffi
+  (or (fx= (fx* 2 i) (len want)) (and (fx= (ffi-read-u8 p i) (pair-at want i)) (hex-from? p want (fx+ i 1)))))
+(def- hex? ((p i64) (want str)) -> bool !ffi (hex-from? p want 0))
+
+;; Whether n bytes at p all have the value v.
+(def- all? ((p i64) (n i64) (v i64)) -> bool !ffi
+  (or (fx= n 0) (and (fx= (ffi-read-u8 p (fx- n 1)) v) (all? p (fx- n 1) v))))
+
+;; Consecutive byte values from v on.
+(def- count-up ((p i64) (n i64) (v i64)) -> i64 !ffi
+  (if (fx= n 0) 0 (progn (ffi-write-u8 p 0 v) (count-up (fx+ p 1) (fx- n 1) (fx+ v 1)))))
+
+;; Set the sequence number to 2^63 + low, whose sign bit must not matter.
+(def- set-seq ((s space) (low i64)) -> i64 !ffi
+  (progn (c-fill (fx+ (req s) 16) 8 0) (ffi-write-u8 (req s) 16 low) (ffi-write-u8 (req s) 23 128) 0))
+(def- set-mac ((s space) (low i64)) -> i64 !ffi
+  (progn
+    (set-seq s low)
+    (c-client-mac (key s) (nonce s) (req s) (if (fx= low 5) -9223372036854775803 -9223372036854775802)
+                  (fx+ (req s) 60) 80 (fx+ (req s) 28))
+    0))
+
+;; Verify the request without outputs, or right after a new challenge.
+(def- verify ((s space) (n i64)) -> i64 !ffi (c-verify (auth s) (req s) n 0 0 0 0))
+(def- fresh ((s space) (n i64)) -> i64 !ffi (progn (c-challenge (auth s) (nonce s)) (verify s n)))
+
+;; Check 1: the MACs of a request and of two replies, and a clean run of the hash count. A size and a status are 32 bits.
+(def- macs? ((s space)) -> bool !ffi
+  (progn
+    (set-mac s 5)
+    (c-host-mac (key s) (nonce s) (req s) -9223372036854775803 -28 (out s))
+    (and (hex? (fx+ (req s) 28) "f70cee3a48a957988ab4118c47cc908d592a3caaf909a4f11b029c7c19ab240e")
+         (hex? (out s) "681fce42ef2aa9f2047cb2954dc4f49b136fc75bc501a5ab6ae6cb43eb189b1a")
+         (fx= (c-hashes) 5))))
+
+;; Check 2: a session holds the key at 0, the nonce at 32, the sequence at 48 and the open challenge at 56, and nothing else.
+;; A null argument changes nothing.
+(def- session? ((s space)) -> bool !ffi
+  (let ((a (auth s)))
+    (c-fill a 64 165)
+    (c-init 0 (key s))
+    (c-init a 0)
+    (c-challenge a 0)
+    (c-challenge 0 (nonce s))
+    (and (all? a 64 165)
+         (progn (c-init a (key s)) (fx= (c-same a 32 (key s) 32) 1))
+         (all? (fx+ a 32) 32 0)
+         (fx= (verify s 140) -28)
+         (progn (c-challenge a (nonce s)) (fx= (c-same (fx+ a 32) 16 (nonce s) 16) 1))
+         (fx= (ffi-read-u8 a 56) 1)
+         (all? (fx+ a 48) 8 0)
+         (all? (fx+ a 57) 7 0))))
+
+;; Check 3: a good request gives its body, size, sequence and client nonce, stores the sequence and spends the challenge.
+(def- accepts? ((s space)) -> bool !ffi
+  (let ((o (out s)) (r (req s)) (a (auth s)))
+    (c-challenge a (nonce s))
+    (c-fill o 40 165)
+    (and (fx= (c-verify a r 140 o (fx+ o 8) (fx+ o 16) (fx+ o 24)) 0)
+         (fx= (ffi-read-i64-fx o 0) (fx+ r 60))
+         (fx= (ffi-read-i32 o 8) 80)
+         (all? (fx+ o 12) 4 165)
+         (hex? (fx+ o 16) "0500000000000080")
+         (fx= (c-same (fx+ o 24) 16 r 16) 1)
+         (hex? (fx+ a 48) "0500000000000080")
+         (fx= (ffi-read-u8 a 56) 0))))
+
+;; Check 4: a reload gets the verified body and the caller's other arguments, and its status is signed.
+(def- reloads? ((s space)) -> bool !ffi
+  (let ((p (patch s)) (o (out s)))
+    (set-mac s 6)
+    (c-challenge (auth s) (nonce s))
+    (c-fill p 64 0)
+    (and (fx= (c-reload 4096 (auth s) (req s) 140 8192 12 p 16384 o) 2)
+         (fx= (ffi-read-i64-fx p 0) 1) (fx= (ffi-read-i64-fx p 8) 4096) (fx= (ffi-read-i64-fx p 16) (fx+ (req s) 60))
+         (fx= (ffi-read-i64-fx p 24) 80) (fx= (ffi-read-i64-fx p 32) 8192) (fx= (ffi-read-i64-fx p 40) 12)
+         (fx= (ffi-read-i64-fx p 48) 16384)
+         (hex? o "cc2b3a3e53949bee8f59d0eee880ba44b0feb00bd1b400c7cd0c8ae2971bb5d1")
+         (fx= (c-hashes) 16))))
+
+;; Check 5: a request that is not verified never reaches the reload and clears the reply. Without a place for a reply, a good
+;; one still reloads.
+(def- keeps-out? ((s space)) -> bool !ffi
+  (let ((p (patch s)) (o (out s)))
+    (c-fill o 32 165)
+    (and (fx= (c-reload 4096 (auth s) (req s) 140 0 0 p 16384 o) -28)
+         (all? o 32 0)
+         (fx= (ffi-read-i64-fx p 0) 1)
+         (progn (c-init (auth s) (key s)) (c-challenge (auth s) (nonce s))
+                (fx= (c-reload 4096 (auth s) (req s) 140 0 0 p 16384 0) 2))
+         (fx= (ffi-read-i64-fx p 0) 2))))
+
+;; Check 6: each wrong byte of the MAC is noticed, spends the challenge and leaves the sequence alone. The request is also a
+;; replay, so -28 and not -29 shows that the MAC comes first.
+(def- wrong-macs? ((s space) (i i64)) -> bool !ffi
+  (or (fx= i 32)
+      (let* ((p (fx+ (req s) (fx+ 28 i))) (b (ffi-read-u8 p 0)))
+        (ffi-write-u8 p 0 (fxxor b 128))
+        (let ((rc (fresh s 140)))
+          (ffi-write-u8 p 0 b)
+          (and (fx= rc -28) (fx= (verify s 140) -28) (hex? (fx+ (auth s) 48) "0600000000000080") (wrong-macs? s (fx+ i 1)))))))
+
+;; Check 7: the same sequence, and an older one with a good MAC, are too old. A refused request writes no output.
+(def- replays? ((s space)) -> bool !ffi
+  (and (fx= (fresh s 140) -29)
+       (progn (set-mac s 5) (fx= (fresh s 140) -29))
+       (progn (c-challenge (auth s) (nonce s)) (c-fill (out s) 40 165)
+              (fx= (c-verify (auth s) (req s) 140 (out s) (fx+ (out s) 8) (fx+ (out s) 16) (fx+ (out s) 24)) -29))
+       (all? (out s) 40 165)
+       (hex? (fx+ (auth s) 48) "0600000000000080")))
+
+;; Store an advertised body size, whose bits above 2^24 are in `top`.
+(def- set-size ((s space) (n i64) (top i64)) -> i64 !ffi
+  (progn (ffi-write-i32 (req s) 24 n) (ffi-write-u8 (req s) 27 top) 0))
+
+;; Copy the first n bytes of the request to the end of readable memory, so that a read behind them ends the process.
+(def- at-end ((s space) (end i64) (n i64)) -> i64 !ffi
+  (let ((p (fx- end n))) (if (fx= n 0) 0 (c-copy p n (req s) n)) p))
+(def- cut-prebody ((s space) (end i64) (n i64)) -> i64 !ffi (c-prebody (at-end s end n) n (out s)))
+(def- cut-verify ((s space) (end i64) (n i64)) -> i64 !ffi
+  (progn (c-challenge (auth s) (nonce s)) (c-verify (auth s) (at-end s end n) n 0 0 0 0)))
+
+;; Every shorter request is refused without a look behind its end.
+(def- cuts? ((s space) (end i64) (n i64)) -> bool !ffi
+  (or (fx= n 140)
+      (and (fx= (cut-prebody s end n) (if (fx< n 60) -1 0)) (fx= (cut-verify s end n) -1) (cuts? s end (fx+ n 1)))))
+
+;; Check 8: requests that end where readable memory does, first each part of a good one, then all of it.
+(def- edges? ((s space)) -> bool !ffi
+  (let ((end (fence)))
+    (set-mac s 6)
+    (c-init (auth s) (key s))
+    (and (cuts? s end 0) (fx= (cut-verify s end 140) 0))))
+
+;; Check 9: the header alone. A body has 80 bytes to 4 MiB, and only a good size is stored.
+(def- prebody-is? ((s space) (n i64) (top i64) (rc i64)) -> bool !ffi
+  (progn
+    (set-size s n top)
+    (c-fill (out s) 8 165)
+    (and (fx= (c-prebody (req s) 60 (out s)) rc)
+         (if (fx= rc 0) (fx= (ffi-read-i32 (out s) 0) n) (all? (out s) 4 165))
+         (all? (fx+ (out s) 4) 4 165))))
+(def- prebody? ((s space)) -> bool !ffi
+  (and (prebody-is? s 80 0 0) (prebody-is? s 79 0 -1) (prebody-is? s 0 0 -1) (prebody-is? s 4194304 0 0)
+       (prebody-is? s 4194305 0 -1) (prebody-is? s 80 128 -1) (prebody-is? s 80 255 -1)
+       (progn (set-size s 80 0) (fx= (c-prebody (req s) 59 (out s)) -1))
+       (fx= (c-prebody 0 60 (out s)) -1) (fx= (c-prebody (req s) 60 0) 0)))
+
+;; Check 10: a request whose body is not exactly there spends the challenge too. A null argument does not.
+(def- sizes? ((s space)) -> bool !ffi
+  (and (fx= (fresh s 139) -1) (fx= (verify s 140) -28) (fx= (fresh s 141) -1) (fx= (fresh s 59) -1) (fx= (fresh s 60) -1)
+       (progn (c-challenge (auth s) (nonce s)) (fx= (c-verify (auth s) 0 140 0 0 0 0) -1))
+       (fx= (ffi-read-u8 (auth s) 56) 1)
+       (fx= (c-verify 0 (req s) 140 0 0 0 0) -1)))
+
+;; Make the request whole again and open a new session for it.
+(def- renew ((s space)) -> i64 !ffi
+  (progn (count-up (req s) 16 32) (set-size s 80 0) (set-mac s 6) (c-init (auth s) (key s)) (c-challenge (auth s) (nonce s)) 0))
+
+;; Check 12: an output that lies in the request changes neither the sequence nor the nonce that the caller gets.
+(def- overlaps? ((s space)) -> bool !ffi
+  (let ((o (out s)) (r (req s)))
+    (renew s)
+    (and (fx= (c-verify (auth s) r 140 (fx+ r 16) 0 o (fx+ o 8)) 0)
+         (hex? o "0600000000000080")
+         (progn (renew s) (fx= (c-verify (auth s) r 140 r 0 (fx+ r 8) (fx+ o 8)) 0))
+         (hex? (fx+ o 8) "202122232425262728292a2b2c2d2e2f"))))
+
+;; Whether the reply may go to `to`, a place in the request, and is still the one in `want`.
+(def- replies-into? ((s space) (to i64) (want i64)) -> bool !ffi
+  (progn (renew s)
+         (and (fx= (c-reload 4096 (auth s) (req s) 140 0 0 (out s) 16384 to) 2) (fx= (c-same to 32 want 32) 1))))
+
+;; Check 13: a reload that writes its patch envelope over the request still gets a reply for the request as it came, and so
+;; does one whose reply goes over the request's nonce, its MAC or its body.
+(def- signs-original? ((s space)) -> bool !ffi
+  (let ((o (out s)) (r (req s)) (want (patch s)))
+    (renew s)
+    (c-host-mac (key s) (nonce s) r -9223372036854775802 2 want)
+    (and (fx= (c-reload 4096 (auth s) r 140 0 0 r 16384 o) 2)
+         (fx= (ffi-read-i64-fx r 8) 4096)
+         (fx= (c-same o 32 want 32) 1)
+         (replies-into? s r want) (replies-into? s (fx+ r 28) want) (replies-into? s (fx+ r 60) want))))
+
+;; The number of the first check that fails, or 0. No check may change the key or the host's nonce.
+(def- first-failure ((s space)) -> i64 !ffi
+  (cond ((not (macs? s)) 1)
+        ((not (session? s)) 2)
+        ((not (accepts? s)) 3)
+        ((not (reloads? s)) 4)
+        ((not (keeps-out? s)) 5)
+        ((not (wrong-macs? s 0)) 6)
+        ((not (replays? s)) 7)
+        ((not (edges? s)) 8)
+        ((not (prebody? s)) 9)
+        ((not (sizes? s)) 10)
+        ((not (overlaps? s)) 12)
+        ((not (signs-original? s)) 13)
+        ((not (and (fx= (c-same (key s) 32 (was s) 32) 1) (fx= (c-same (nonce s) 16 (fx+ (was s) 32) 16) 1))) 11)
+        (t 0)))
+
+(def main () -> i64 !ffi
+  (let ((s (vec (alloc 64) (alloc 32) (alloc 16) (alloc 140) (alloc 64) (alloc 64) (alloc 48))))
+    (count-up (key s) 32 1)
+    (count-up (nonce s) 16 16)
+    (c-fill (req s) 140 0)
+    (count-up (req s) 16 32)
+    (ffi-write-u8 (req s) 24 80)
+    (c-ramp (fx+ (req s) 60) 80)
+    (c-copy (was s) 32 (key s) 32)
+    (c-copy (fx+ (was s) 32) 16 (nonce s) 16)
+    (quit (first-failure s))))

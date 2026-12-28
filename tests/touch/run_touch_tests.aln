@@ -778,6 +778,7 @@
       "tests/touch/leaf_s/test_core_leaf_s.aln"
       "tests/touch/leaf_s/test_runtime_leaf_s.aln"
       "tests/touch/leaf_s/test_reload_leaf_s.aln"
+      "tests/touch/leaf_s/test_reload_auth_s.aln"
           "tests/touch/leaf_s/layout_cases/audit.aln"
           "tests/touch/leaf_s/layout_cases/driver.aln"
           "tests/touch/leaf_s/layout_cases/forged_cases.aln"
@@ -790,6 +791,8 @@
           "tests/touch/leaf_s/reload_cases/reload_fixture.aln"
           "tests/touch/leaf_s/reload_cases/reload_oracle_cases.aln"
           "tests/touch/leaf_s/reload_cases/reload_walkers.aln"
+          "tests/touch/leaf_s/reload_cases/refuse_sha.als"
+          "tests/touch/leaf_s/reload_cases/wiped_sha.als"
       "tests/touch/leaf_s/test_codec_leaf_s.aln"
       "tests/touch/leaf_s/pure_drivers/android_pin_driver.aln"
       "tests/touch/leaf_s/pure_drivers/android_pin_pointer.als"
@@ -807,6 +810,8 @@
       "tests/touch/leaf_s/pure_drivers/native/layout_host.aln"
       "tests/touch/leaf_s/pure_drivers/native/layout_main.aln"
       "tests/touch/leaf_s/pure_drivers/wasm/layout_host.aln"
+      "tests/touch/leaf_s/pure_drivers/reload_auth_driver.aln"
+      "tests/touch/leaf_s/pure_drivers/reload_auth_probe.als"
       "tests/touch/leaf_s/pure_drivers/residue_driver.aln"
       "tests/touch/leaf_s/pure_drivers/runtime_leaf_cases.als"
       "tests/touch/leaf_s/pure_drivers/runtime_leaf_driver.aln"
@@ -2450,6 +2455,8 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_layout_v2_leaf_s.aln")))
          (f7f (run "AMDP Typed Alien-S leaf parity and sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_reload_leaf_s.aln")))
+         (fauth (run "Reload handshake: MACs, refusals, refused hashes and planted faults"
+                  (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_reload_auth_s.aln")))
          (f7g (run "am_reconcile Typed Alien-S leaf suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/leaf_s"
                       "tests/touch/leaf_s/test_reconcile_leaf_s.aln")))
@@ -2457,7 +2464,7 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_vm_leaf_s.aln")))
          (ftag (run "Core and Android leaves and engine on the 0xb4-tagged heap of Android 11 on arm64, with planted sign checks"
                  (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/c11/tagged_heap/test_arm64_tagged_heap.aln"))))
-    (+ f7i f7f f7g f7h ftag)))
+    (+ f7i f7f fauth f7g f7h ftag)))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;
