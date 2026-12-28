@@ -2,7 +2,7 @@
 
 (module lean_mutant.claims_mods.verdicts
   (export sorry-tainted? rejected?)
-  (import lean_replay :as lr)
+  (import refute.lean_claims :as lc)
   (import str :as s)
   (import verify_mutants :as vm)
   (import lean_mutant.model :only (JobResult out-of))
@@ -15,6 +15,6 @@
   ;; Whether Lean rejected the theorem of generated file `path`, which starts after `ctx-text`. A timeout, a limit, a
   ;; missing module, or an error before the theorem says nothing about it, although Lean exits with status 1 for most.
   (def rejected? ((r JobResult) (path str) (ctx-text str) (lines i64)) -> bool
-    (and (fx= (at r 1) 1) (not (lr/over-memory? (out-of r)))
+    (and (fx= (at r 1) 1) (not (lc/limited? (out-of r) path))
          (vm/diag-hits-target-error? (out-of r) path (len (s/split-lines ctx-text)) (fx+ (len (s/split-lines ctx-text)) lines))))
 )

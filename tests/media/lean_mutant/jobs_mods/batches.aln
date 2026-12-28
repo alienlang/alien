@@ -1,12 +1,13 @@
 ;;; Batches checks and support for lean_mutant.jobs.
 
 (module lean_mutant.jobs_mods.batches
-  (export jobs-for clean-slices write-sealed checker-batch compile-batch verdict-batch audit-batch)
+  (export jobs-for clean-slices write-sealed write-ties tied-batch tie-batch checker-batch compile-batch verdict-batch audit-batch)
+  (import lean_replay :as lr)
   (import verify_mutants :as vm)
-  (import lean_mutant.model :only (Case Case-id Case-thm Ctx Ctx-suite Ctx-ext Ctx-tmp Results each keep-if ext-rel control-case fueled?))
+  (import lean_mutant.model :only (Case Case-id Case-thm Suite-proof-mod Ctx Ctx-suite Ctx-ext Ctx-tmp Ctx-proof Results each keep-if ext-rel control-case fueled?))
   (import lean_mutant.jobs_mods.snapshots :only (put-file))
-  (import lean_mutant.claims :only (forgeries blank-twins))
-  (import lean_mutant.jobs_mods.execution :only (stale-job regen-job olean-job slice-path case-dir read-regen proof-dir file-job refute-job audit-job result-of))
+  (import lean_mutant.claims :only (forgeries blank-twins claims-source))
+  (import lean_mutant.jobs_mods.execution :only (stale-job regen-job olean-job slice-path case-dir read-regen proof-dir lean-job file-job refute-job audit-job result-of))
 
   ;; Map a job builder over cases.
   (def jobs-for ((cs (list Case)) (kind str) (mk (fn (str Case) any))) -> (list any)
@@ -38,6 +39,23 @@
       (let ((new (if (seals? ctx (car cs)) (vm/seal-lean-fuel (read-regen ctx (car cs))) "")))
         (if (equal new "") 0 (progn (put-file (sealed-dir ctx (car cs)) (ext-rel (Ctx-suite ctx)) new) 0))
         (write-sealed ctx (cdr cs)))))
+
+  ;; The claim of a mutant comes from the contract. Over the extraction that refutes it, Lean has to accept it as the type of
+  ;; the theorem in the whole proof file, whose proofs are skipped there. So the claim says the same as the theorem there.
+  (def- tied-dir ((ctx Ctx) (c Case)) -> str (cat (case-dir ctx c) "/tied"))
+  (def- proof-file ((ctx Ctx)) -> str (cat (Suite-proof-mod (Ctx-suite ctx)) ".lean"))
+  (def write-ties ((ctx Ctx) (cs (list Case))) -> bool (!fs !try) (put-ties ctx cs (lr/skipped-module (string-join (Ctx-proof ctx) "\n"))))
+  (def- put-ties ((ctx Ctx) (cs (list Case)) (proof str)) -> bool (!fs !try)
+    (or (null cs)
+        (and (put-file (tied-dir ctx (car cs)) (proof-file ctx) proof)
+             (put-file (tied-dir ctx (car cs)) "Tie.lean" (claims-source ctx (list (Case-thm (car cs)))))
+             (put-ties ctx (cdr cs) proof))))
+  (def tied-batch ((ctx Ctx) (cs (list Case))) -> (list any)
+    (jobs-for cs "tied" (lambda ((id str) (c Case))
+                          (let ((dir (tied-dir ctx c)) (m (Suite-proof-mod (Ctx-suite ctx))))
+                            (lean-job ctx id (verdict-dir ctx c) 300 (list "--threads=1" "-R" dir "-o" (cat dir "/" m ".olean") (cat dir "/" m ".lean")))))))
+  (def tie-batch ((ctx Ctx) (cs (list Case))) -> (list any)
+    (jobs-for cs "tie" (lambda ((id str) (c Case)) (file-job ctx id (cat (tied-dir ctx c) ":" (verdict-dir ctx c)) (cat (tied-dir ctx c) "/Tie.lean")))))
 
   ;; Cases that need a sealed extraction.
   (def- sealing ((ctx Ctx) (cs (list Case))) -> (list Case) (keep-if (lambda ((c Case)) (seals? ctx c)) cs nil))

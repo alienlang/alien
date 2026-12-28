@@ -5,6 +5,7 @@
 (import devtools.mod_path :as mp)
 (import judged :as ju)
 (import lean_replay :as lr)
+(import refute.clean_proof :as cp)
 (import sh :as sh)
 (import str :as s)
 (import verify_mutants :as vm)
@@ -809,8 +810,9 @@
 ;; Universal validator claims. The fifth column refutes the quantified statement on the edit.
 (def- validator-claims () -> (list (list str))
   (list
-    (list "M318_arguments_iff" "arguments_iff" "(>= mp 0)" "t"
-      (at-point "h 0 0 0 0 1 (-1) 0"))
+    ;; Without this bound a caller could not show that its recursion ends, and the edited source would have no extraction.
+    (list "M318_arguments_iff" "arguments_iff" "(<= flags 31)" "(< flags 31)"
+      (at-point "h 0 0 0 31 1 0 0"))
     (list "M319_invalid_arguments" "invalid_arguments" "(record m -1 0 0 -1 -1 0 0 0)" "(record m -1 1 0 -1 -1 0 0 0)"
       (at-point "h [] 0 1 0 1 0 0 (by decide +kernel)"))
     (list "M320_prefix_rollback" "prefix_rollback" "(if (> msgs 0) 4 0)" "(if (>= msgs 0) 4 0)"
@@ -1106,6 +1108,11 @@
        (progn (print-err (cat "[FAIL] mysql mutants: needle not unique in lib/checked_mods/mysql_checked.aln: " bad-n)) nil))
       (t t))))
 
+;; Every public theorem of the proof file about shipped code needs a fault, and the message names the ones without.
+(def- each-refuted? ((path str) (proof str) (names (list str))) -> bool (!io !fs-ro !try)
+  (let ((why (cp/unrefuted path proof names))) (or (equal why "") (progn (print-err (cat "[FAIL] " why)) nil))))
+(def- targets-of ((ms (list (list str)))) -> (list str) (if (null ms) nil (cons (nth 1 (car ms)) (targets-of (cdr ms)))))
+
 ;; Parse `--lean <path>` CLI argument or fall back to `sh/find-lean`.
 (def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
   (cond
@@ -1133,8 +1140,20 @@
     ((equal (car args) flag) t)
     (t (has-flag? (cdr args) flag))))
 
+;; The source has to give the committed extraction, every public theorem has to be proved from the standard axioms, whether
+;; or not a fault refutes it, and no counterexample may work on clean code.
+(def- proof-holds? ((lean-bin str) (base-dir str) (proof str) (roots str) (jobs i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((e0 (cp/stale "lib/mysql_checked.aln" "MysqlCheckedExtracted" roots "bench/verify/mysql_checked/MysqlCheckedExtracted.lean"
+                       (sh/path-join base-dir "fresh")))
+         (e1 (if (equal e0 "") (cp/problem lean-bin base-dir (sh/path-join base-dir "proof/MysqlCheckedProof.lean") proof "MysqlCheckedProof") e0))
+         (e (if (equal e1 "") (cp/held lean-bin base-dir (sh/path-join base-dir "held") (list "-j1") jobs (cases-of proof (mysql-mutants))) e1)))
+    (if (equal e "")
+      (progn (print "[PASS] positive control: the source gives the committed extraction, MysqlCheckedProof.lean is proved from the standard axioms, and no counterexample works on it") t)
+      (progn (print-err (cat "[FAIL] positive control: " e)) nil))))
+
 ;; Precompile shared `.olean` files once and verify unmutated `MysqlCheckedProof.lean` compiles cleanly.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str) (roots str) (jobs i64)) -> bool
+    (!io !fs !fs-ro !exec !actors !try)
   (let* ((lp (cat "LEAN_PATH=" base-dir))
          (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true"
                                 "-o" (sh/path-join base-dir "AlienPrelude.olean")
@@ -1153,7 +1172,7 @@
                (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true" proof-file) "")
                r2)))
     (if (fx= (at r3 0) 0)
-      (progn (print "[PASS] positive control: unmutated MysqlCheckedProof.lean compiles cleanly") t)
+      (proof-holds? lean-bin base-dir (sh/read-file-or proof-file "") roots jobs)
       (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
 
 ;; Name declared by a theorem or definition line, or the empty string for options and other commands.
@@ -1197,25 +1216,15 @@
           (isolate (cdr bs) target (if (and keep (> (len name) 0)) (cat need "\n" (string-join xs "\n")) need)
                    (lay xs keep acc)))))))
 
-;; First colon outside every bracket: the end of the theorem's binders.
-(def- colon ((text str) (i i64) (depth i64)) -> i64
-  (if (>= i (len text)) -1
-    (let ((c (byte text i)))
-      (cond ((or (= c 40) (= c 91) (= c 123)) (colon text (+ i 1) (+ depth 1)))
-            ((or (= c 41) (= c 93) (= c 125)) (colon text (+ i 1) (- depth 1)))
-            ((and (= c 58) (= depth 0)) i) (t (colon text (+ i 1) depth))))))
-
-;; The statement of the target, quantifiers included, with its refutation. lean_replay.aln compiles the statement before any
-;; text of the catalog and lets the kernel check the finished refutation in a clean process. In particular, a failed
-;; tactic or stuck reduction alone can never count as a semantic kill. Without the target the case has no claim.
+;; The claim of theorem `target`, which lean_replay.aln takes from the theorem in the whole proof file, with its
+;; refutation. The kernel checks the finished refutation in a clean process. In particular, a failed tactic or stuck
+;; reduction alone can never count as a semantic kill.
 (def- counterexample ((target str) (proof str) (script str)) -> lr/Case
-  (let* ((decl (cat "\ntheorem " target " ")) (i (string-find proof decl 0)) (b (+ i (len decl)))
-         (c (if (< i 0) -1 (colon proof b 0))) (e (if (< c 0) -1 (string-find proof " := by" c)))
-         (binders (if (> e 0) (s/trim (sub proof b c)) "")))
-    (lr/make-Case (if (> e 0) (sub proof 0 (+ i 1)) "") "MysqlCheckedProof"
-      (list (lr/make-Row target
-              (if (> e 0) (cat (if (= (len binders) 0) "" (cat "forall " binders ", ")) (sub proof (+ c 1) e)) "")
-              (cat "  revert h\n  " script))) proof)))
+  (lr/make-Case "" "MysqlCheckedProof" (list (lr/make-Row target "" (cat "  revert h\n  " script))) proof))
+;; The counterexample of each fault, by its label.
+(def- cases-of ((proof str) (ms (list (list str)))) -> (list (pair str lr/Case))
+  (if (null ms) nil
+    (cons (cons (car (car ms)) (counterexample (nth 1 (car ms)) proof (refutation (car ms)))) (cases-of proof (cdr ms)))))
 
 ;; Closed regression theorems are decidable; quantified claims carry an explicit refutation script. This file
 ;; stays ASCII, so scripts spell Lean's anonymous-constructor brackets as `<(` and `)>`.
@@ -1228,26 +1237,15 @@
 (def- refuted-case? ((why str)) -> bool !io (or (= (len why) 0) (progn (print-err (cat "[FAIL] " why)) nil)))
 
 ;; Store an independent module and proof per worker. No shared mutable compiler input.
-(def- prepare ((dir str) (ms (list (list str))) (src str) (decls (list (pair str (list str))))) -> bool (!io !fs !try)
+(def- prepare ((dir str) (ms (list (list str))) (src str) (proof str) (decls (list (pair str (list str))))) -> bool (!io !fs !try)
   (or (null ms)
       (let* ((m (car ms)) (root (sh/path-join dir (car m)))
              (pin (isolate decls (nth 1 m) "" nil)))
         (bind ((ok bool) (body str)) (replace-unique src (nth 2 m) (nth 3 m))
           (and ok (sh/mkdir-p root) (sh/write-atomic (sh/path-join root "mysql_checked.aln") body 420)
                (sh/write-atomic (sh/path-join root "MysqlCheckedProof.lean") pin 420)
-               (refuted-case? (lr/write-case (sh/path-join root "Counterexample.lean") (counterexample (nth 1 m) pin (refutation m))))
-               (prepare dir (cdr ms) src decls))))))
-
-;; Lean name of the typed companion of a manifest root.
-(def- typed-name ((root str)) -> str
-  (cat (s/replace-all (s/replace-all (s/replace-all root "/" "_") "-" "_") "?" "_p") "_typed"))
-
-;; Extract only the functions the isolated proof names; the extractor adds their callees. The unmutated
-;; full extraction and proof are checked first, so this narrows the work, not the claim.
-(def- needed-roots ((roots (list str)) (pin str) (acc str)) -> str
-  (if (null roots) acc
-    (needed-roots (cdr roots) pin
-      (if (mentions? pin (typed-name (car roots)) 0) (if (= (len acc) 0) (car roots) (cat acc "," (car roots))) acc))))
+               (refuted-case? (lr/write-case (sh/path-join root "Counterexample.lean") (counterexample (nth 1 m) proof (refutation m))))
+               (prepare dir (cdr ms) src proof decls))))))
 
 ;; Compile and execute the same unit suite for each edited module, in the pure sandbox and under a hard
 ;; process limit. Keep all Lean dependencies on the isolated path, with the mutant's own module first.
@@ -1262,7 +1260,7 @@
            (cmd (case phase
                   (0 (list "/usr/bin/timeout" "-k" "5" "100" "./build/alien" "--strict-types" "--caps" "none" "--lib-dir" root "--file" "tests/stdlib/checked/mysql_checked_test.aln" "--run" "main"))
                   (1 (list "./build/alien" "--expand-macros" "--lib-dir" root "--file" entry "--out" exp))
-                  (2 (list "./build/alien-lean" "--file" exp "--roots" (needed-roots (s/split-str roots ",") (sh/read-file-or proof "") "") "--module" "MysqlCheckedExtracted"
+                  (2 (list "./build/alien-lean" "--file" exp "--roots" roots "--module" "MysqlCheckedExtracted"
                            "--typed" "--import-prelude" "--out" ext))
                   (3 (list lean "-j1" "-R" root "-M" "12000" "-DwarningAsError=true" "-o" ol ext))
                   (4 (lr/replay-file lean (list "-j1") (sh/path-join root "Counterexample.lean")))
@@ -1298,15 +1296,15 @@
 
 ;; Destroy each batch immediately; peak temporary disk use is independent of catalog size. Returns whether no
 ;; batch failed, and the names of the killed mutants of all batches before that, with those in done.
-(def- batches ((base str) (ms (list (list str))) (src str) (decls (list (pair str (list str)))) (idx (map str (pair i64 i64)))
+(def- batches ((base str) (ms (list (list str))) (src str) (proof str) (decls (list (pair str (list str)))) (idx (map str (pair i64 i64)))
                (lean str) (roots str) (workers i64) (done (list str))) -> (pair bool (list str)) (!io !fs !exec !actors !try)
   (if (null ms) (cons t done)
       (let* ((batch (ju/batch-of ms workers))
              (names (sh/with-temp-dir "mysql-batch"
                (lambda ((dir str))
-                 (if (prepare dir batch src decls) (phases dir base batch lean roots 0 idx workers) nil)))))
+                 (if (prepare dir batch src proof decls) (phases dir base batch lean roots 0 idx workers) nil)))))
         (if (null names) (cons nil done)
-          (batches base (ju/after-batch ms workers) src decls idx lean roots workers (append names done))))))
+          (batches base (ju/after-batch ms workers) src proof decls idx lean roots workers (append names done))))))
 
 ;; Compile a genuine negative control and reject its error outside the pinned span.
 (def- negative ((base str) (lean str)) -> bool (!fs !exec !try)
@@ -1325,12 +1323,12 @@
                                      "MysqlCheckedExtracted"))
          (z (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/stdlib/checked/mysql_checked_test.aln" "--run" "main") "")))
     (if (not (and (= (at z 0) 0) (s/contains (at z 1) "MYSQL_CHECKED_OK ALL_TESTS_PASSED")
-         (> (len roots) 0) (validate-mutant-catalog ms idx src)))
+         (> (len roots) 0) (validate-mutant-catalog ms idx src) (each-refuted? proof (sh/read-file-or proof "") (targets-of ms))))
       (cons nil nil)
       (sh/with-temp-dir "mysql-control"
         (lambda ((base str))
-          (if (and (build-positive-control lean base proof) (negative base lean))
-            (batches base ms src (blocks lines "" nil nil) idx lean roots workers nil)
+          (if (and (build-positive-control lean base proof roots workers) (negative base lean))
+            (batches base ms src (sh/read-file-or proof "") (blocks lines "" nil nil) idx lean roots workers nil)
             (cons nil nil)))))))
 
 ;; The standard gate always runs all 510000 fuzz inputs and the whole catalog.

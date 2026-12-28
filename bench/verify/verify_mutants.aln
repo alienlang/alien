@@ -34,7 +34,7 @@
           extract-cli-args check-refute-axioms-ok? seal-lean-fuel seal-lean-fuel-native prune-lean-fuel-native diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
           diag-hit-spans-snippet sanitize-json-str
           parse-manifest extract-aln-imports filter-mutants suite-passed? suite-exit-code report->json
-          format-summary print-report slice-report->json slice-summary print-slice-report discover-lean run-mutant-suite run-trimmed-suite run-suite-with trim-program alien-simp-sha256
+          format-summary print-report slice-report->json slice-summary print-slice-report discover-lean run-mutant-suite run-trimmed-suite run-strict-suite run-suite-with trim-program alien-simp-sha256
           resource-failure? proof-kill-snippet clean-control? kill-verdict witness-term? witness-list-error judge-mutant lean-env)
 
   ;; Single unique substring edit against a relative file ("" targets the suite source file).
@@ -58,7 +58,7 @@
   ;; Internal execution context bundling resolved binaries, Lean path, control signature index, and controls.
   (struct RunCtx (suite MutantSuite) (opts RunOpts) (alien str) (alen str) (lean str) (lver str)
                  (roots str) (base str) (oracle-p bool) (ctrl-sigs (map str (map str str)))
-                 (ctrl-pruned (map str PrunedCtrl)) (trimmer str))
+                 (ctrl-pruned (map str PrunedCtrl)) (trimmer str) (rule sym))
   ;; Column-aware 1-indexed line / 0-indexed column theorem span (`hi-col = -1` means full end of line `hi`) (Sol H1).
   (struct ThmSpan (lo i64) (lo-col i64) (hi i64) (hi-col i64))
   ;; Prepared per-mutant workspace metadata shared across parallel execution stages. args are more Lean options for the proof.
@@ -1379,7 +1379,8 @@
   (def- global-poison-patterns () -> (list str)
     (list "unknown module" "no such file" "incompatible header" "unknown namespace" "function expected at"
           "unknown tactic" "unexpected token" "unexpected identifier" "unexpected end of input"
-          "expected '" "expected command" "declaration uses `sorry`" "declaration uses 'sorry'"
+          "expected '" "expected `" "expected command" "expected token" "expected term" "unterminated " "missing end of " "invalid escape sequence"
+          "missing exponent" "declaration uses `sorry`" "declaration uses 'sorry'"
           "uses `sorry`" "uses 'sorry'"))
   ;; True iff lowercased line lo carries a Lean resource/solver/tactic limit, timeout, or recursion-exhaustion diagnostic (Opus M1/L2/Sol H1).
   (def- line-timeout-poison? ((lo str)) -> bool
@@ -2688,7 +2689,7 @@
              (ms2 (put ms-map id tot))
              (diag (cat (str (at r 2)) (str (at r 3))))
              (spn (PrepItem-span p))
-             (snip (diag-hit-col-snippet diag (PrepItem-proof-path p) spn)))
+             (snip (proof-kill-snippet rc diag (PrepItem-proof-path p) spn thm (RunCtx-rule ctx))))
         (cond
           ((fx= rc 0) (collect-proof-loop ctx (cdr preps) (cdr res) ms2
             (put outs id (make-MutantOutcome id thm "survived" tot "mutant survived Lean proof gate")) refs snips))
@@ -3314,7 +3315,7 @@
         (bind ((pok bool) (csigs (map str (map str str))) (pruned (map str PrunedCtrl)) (perr str)) (run-positive-control ctx ms)
           (if (not pok) (mk-fail-rep suite (RunCtx-lver ctx) tot t0 perr)
             (let ((ctx2 (make-RunCtx suite (RunCtx-opts ctx) (RunCtx-alien ctx) (RunCtx-alen ctx) (RunCtx-lean ctx)
-                          (RunCtx-lver ctx) (RunCtx-roots ctx) (RunCtx-base ctx) (RunCtx-oracle-p ctx) csigs pruned (RunCtx-trimmer ctx))))
+                          (RunCtx-lver ctx) (RunCtx-roots ctx) (RunCtx-base ctx) (RunCtx-oracle-p ctx) csigs pruned (RunCtx-trimmer ctx) (RunCtx-rule ctx))))
               (bind ((p0 (list PrepItem)) (o0 (map str MutantOutcome))) (prep-workspaces dir ctx2 pidx ms 0 nil (make-map))
                 (bind ((p1 (list PrepItem)) (m1 (map str i64)) (o1 (map str MutantOutcome)))
                   (collect-ok-stage "expand" p0 (run-par 'expand ctx2 p0) (make-map) o0)
@@ -3335,8 +3336,13 @@
   ;; The same for a suite of this repository: one in `trimmed-suites` runs its mutants on trimmed proof files.
   (def run-trimmed-suite ((suite MutantSuite) (opts RunOpts)) -> SuiteReport (!io !fs !exec !actors !try)
     (run-suite-with suite opts (if (member (MutantSuite-name suite) (trimmed-suites)) (trim-program) "")))
+  ;; The same, but a proof error counts only by rule 'strict of `proof-kill-snippet`: never when Lean ran into a limit anywhere.
+  (def run-strict-suite ((suite MutantSuite) (opts RunOpts)) -> SuiteReport (!io !fs !exec !actors !try)
+    (run-suite-by suite opts (if (member (MutantSuite-name suite) (trimmed-suites)) (trim-program) "") 'strict))
   ;; The same with this text of the program for trimmed proof files, or "" for none. The self-test passes broken ones.
   (def run-suite-with ((suite MutantSuite) (opts RunOpts) (trimmer str)) -> SuiteReport (!io !fs !exec !actors !try)
+    (run-suite-by suite opts trimmer 'span))
+  (def- run-suite-by ((suite MutantSuite) (opts RunOpts) (trimmer str) (rule sym)) -> SuiteReport (!io !fs !exec !actors !try)
     (let* ((t0 (sys-time-ns))
            (alien (if (fx> (len (RunOpts-alien-bin opts)) 0) (RunOpts-alien-bin opts) (sh/abs-path "build/alien")))
            (alen (if (fx> (len (RunOpts-alien-lean-bin opts)) 0) (RunOpts-alien-lean-bin opts) (sh/abs-path "build/alien-lean")))
@@ -3365,5 +3371,5 @@
                              (t (sh/with-temp-dir "verify-mutants"
                                   (lambda ((dir str))
                                     (run-stages-in-dir dir
-                                      (make-RunCtx suite opts alien alen lean-bin lver roots (sh/path-join dir "base") ora-p (make-map) (make-map) trimmer)
+                                      (make-RunCtx suite opts alien alen lean-bin lver roots (sh/path-join dir "base") ora-p (make-map) (make-map) trimmer rule)
                                       pidx ms t0))))))))))))))))

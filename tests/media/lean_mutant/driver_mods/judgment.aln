@@ -9,7 +9,7 @@
                               ext-rel out-of control-case brief slot-keys extract-error fueled?))
   (import lean_mutant.claims :only (forgeries classify blank-twins claim-context refute-body))
   (import lean_mutant.claims_mods.verdicts :only (rejected?))
-  (import lean_mutant.jobs :only (slice-path case-dir read-regen result-of audited))
+  (import lean_mutant.jobs :only (slice-path case-dir read-regen result-of audited first-failure))
 
   ;; True iff line declares the generated definition name, also behind one attribute list.
   (def- def-line? ((ln str) (name str)) -> bool
@@ -50,11 +50,18 @@
         (append (if (and (fueled? new) (not (fueled? (Ctx-ext ctx)))) (list "the first recursion with fuel") nil)
           (vm/diff-extracted-sigs-for-proof (Ctx-sigs ctx) (vm/extract-lean-def-sigs new) (list (string-join (Ctx-proof ctx) "\n")))))))
 
+  ;; A kill also needs the tie between its claim and the theorem over the edited code. It cannot compile without the proof file.
+  (def- tied-verdict ((ctx Ctx) (rs Results) (c Case)) -> (values str str) (!fs-ro !try)
+    (bind ((v str) (why str)) (classify ctx c (slice-path ctx (Case-thm c)) (evidence-of ctx rs c (cat "refute:" (Case-id c))))
+      (let ((e (first-failure rs (list (cat "tie:" (Case-id c))))))
+        (if (or (not (equal v "KILLED")) (equal e "")) (values v why)
+          (values "INVALID" (cat "the claim is not the type of its theorem over the edited code: " e))))))
+
   ;; Classify and print every case, returning (values killed survived invalid).
   (def- tally-mutants ((ctx Ctx) (rs Results) (cs (list Case)) (k i64) (sv i64) (inv i64)) -> (values i64 i64 i64) (!io !fs-ro !try)
     (if (null cs) (values k sv inv)
       (let ((c (car cs)))
-        (bind ((v str) (why str)) (classify ctx c (slice-path ctx (Case-thm c)) (evidence-of ctx rs c (cat "refute:" (Case-id c))))
+        (bind ((v str) (why str)) (tied-verdict ctx rs c)
           (print (cat "[" v "] " (Case-id c) " -> " (Case-thm c)
                       (if (equal v "KILLED") (cat " (" (Case-def-name c) " changed, proof broke, Not TargetClaim proved)") (cat ": " why))))
           (cond ((equal v "KILLED") (tally-mutants ctx rs (cdr cs) (fx+ k 1) sv inv))

@@ -9,9 +9,10 @@
 (module lean_text
   (import result)
   (import macros :as m)
+  (import str :as s)
   (export Theorem make-Theorem theorem-private theorem-module theorem-name
           EnvAudit envaudit-constants envaudit-theorems
-          split-on lines-of strip-code check-source count-visibility undeclared misplaced theorem-homes
+          split-on lines-of strip-code code-mask blank check-source hook-error count-visibility undeclared misplaced theorem-homes
           lean-version env-program check-env check-axioms-report)
 
   ;; One declared theorem: visibility, module and fully qualified user-facing name.
@@ -92,14 +93,14 @@
       ((string-eq-at s i "-/") (comment-end s (fx+ i 2) (fx- d 1)))
       (t (comment-end s (fx+ i 1) d))))
 
-  ;; A text of k newlines, built by doubling, so the work is linear in k.
-  (def- newline-run ((k i64)) -> str
-    (if (fx= k 0) "" (let ((h (newline-run (fx/ k 2)))) (cat h h (if (fx= (fxand k 1) 1) "\n" "")))))
+  ;; A text of k times c, built by doubling, so the work is linear in k.
+  (def- run-of ((c str) (k i64)) -> str
+    (if (fx= k 0) "" (let ((h (run-of c (fx/ k 2)))) (cat h h (if (fx= (fxand k 1) 1) c "")))))
 
   ;; Newlines of s from i to e, which keep the line numbers of that range once it is blanked. No byte past e is read, so
   ;; blanking a whole file stays linear.
   (def- newlines-in ((s str) (i i64) (e i64) (k i64)) -> str
-    (if (fx>= i e) (newline-run k) (newlines-in s (fx+ i 1) e (if (fx= (byte s i) 10) (fx+ k 1) k))))
+    (if (fx>= i e) (run-of "\n" k) (newlines-in s (fx+ i 1) e (if (fx= (byte s i) 10) (fx+ k 1) k))))
 
   ;; True iff c is an ASCII digit.
   (def- digit-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
@@ -116,15 +117,16 @@
       (t 'other)))
 
   ;; Step over the string literal at i. An interpolation hole or raw string could end elsewhere, so both are refused.
-  (def- skip-string ((s str) (i i64) (acc (list str)) (from i64)) -> (Result str str)
+  (def- skip-string ((s str) (i i64) (acc (list str)) (from i64) (even bool)) -> (Result str str)
     (let* ((q (string-end s (fx+ i 1)))
            (before (if (fx> i 0) (byte s (fx- i 1)) 0)))
       (cond
         ((fx= q -1) (at-line s i "unclosed string"))
         ((or (fx= before 114) (fx= before 35)) (at-line s i "raw strings are not supported"))
         ((fx< q 0) (at-line s i "a brace in a string could be an interpolation"))
+        (even (strip-loop s (fx+ q 1) (fx+ q 1) 'other (cons (run-of (blank) (fx- (fx+ q 1) i)) (cons (sub s from i) acc)) t))
         (t (strip-loop s (fx+ q 1) (fx+ q 1) 'other
-                       (cons (newlines-in s i q 0) (cons "\"\" " (cons (sub s from i) acc))))))))
+                       (cons (newlines-in s i q 0) (cons "\"\" " (cons (sub s from i) acc))) nil)))))
 
   ;; Index of the newline that ends the line of i, or the length.
   (def- line-end ((s str) (i i64)) -> i64
@@ -133,29 +135,38 @@
   ;; Step over the comment at i: to the end of its line, or past its closing marker. Lean never reads the character after
   ;; an opening `/-` as part of a marker, so `/-/- -/` is one closed comment. In `/--` and `/-!` that character is the
   ;; third one of the opener.
-  (def- skip-comment ((s str) (i i64) (prev sym) (acc (list str)) (from i64)) -> (Result str str)
+  (def- skip-comment ((s str) (i i64) (prev sym) (acc (list str)) (from i64) (even bool)) -> (Result str str)
     (let ((e (if (fx= (byte s i) 47) (comment-end s (fx+ i 3) 1) (line-end s i))))
       (cond
         ((not (eq prev 'gap)) (at-line s i "a comment must follow a space"))
         ((fx< e 0) (at-line s i "unclosed comment"))
-        (t (strip-loop s e e 'gap (cons (newlines-in s i e 0) (cons " " (cons (sub s from i) acc))))))))
+        (even (strip-loop s e e 'gap (cons (run-of (blank) (fx- e i)) (cons (sub s from i) acc)) t))
+        (t (strip-loop s e e 'gap (cons (newlines-in s i e 0) (cons " " (cons (sub s from i) acc))) nil)))))
 
-  ;; Copy code and blank comments and literals. from starts the pending slice and prev is the kind before i.
-  (def- strip-loop ((s str) (i i64) (from i64) (prev sym) (acc (list str))) -> (Result str str)
+  ;; What stands for a byte of a comment or a literal in `code-mask`. No Lean source holds it outside of those.
+  (def blank () -> str (s/hex-to-bytes "01"))
+  ;; Copy code and blank comments and literals. from starts the pending slice and prev is the kind before i. With even
+  ;; every blanked byte becomes one `blank`, newlines too.
+  (def- strip-loop ((s str) (i i64) (from i64) (prev sym) (acc (list str)) (even bool)) -> (Result str str)
     (if (fx>= i (len s))
       (Ok (bytes-concat (reverse (cons (sub s from (len s)) acc))))
       (let* ((c (byte s i)) (c1 (byte-or s (fx+ i 1))) (e (if (fx= c 39) (char-end s i) -1)))
         (cond
-          ((and (or (fx= c 45) (fx= c 47)) (fx= c1 45)) (skip-comment s i prev acc from))
-          ((fx= c 34) (skip-string s i acc from))
+          ((and (or (fx= c 45) (fx= c 47)) (fx= c1 45)) (skip-comment s i prev acc from even))
+          ((fx= c 34) (skip-string s i acc from even))
           ((and (fx= c 194) (or (fx= c1 171) (fx= c1 187))) (at-line s i "quoted names are not supported"))
-          ((and (fx= c 39) (or (eq prev 'word) (fx< e 0))) (strip-loop s (fx+ i 1) from prev acc))
+          ((and (fx= c 39) (or (eq prev 'word) (fx< e 0))) (strip-loop s (fx+ i 1) from prev acc even))
           ((and (fx= c 39) (not (or (eq prev 'gap) (eq prev 'open)))) (at-line s i "ambiguous quote"))
-          ((fx= c 39) (strip-loop s e e 'other (cons " 0 " (cons (sub s from i) acc))))
-          (t (strip-loop s (fx+ i (cp-len c)) from (next-kind c prev) acc))))))
+          ((fx= c 39) (strip-loop s e e 'other (cons (if even (run-of (blank) (fx- e i)) " 0 ") (cons (sub s from i) acc)) even))
+          (t (strip-loop s (fx+ i (cp-len c)) from (next-kind c prev) acc even))))))
 
   ;; Lean source with comments and literals blanked and line numbers kept, or the first text that cannot be read safely.
-  (def strip-code ((s str)) -> (Result str str) (strip-loop s 0 0 'gap nil))
+  (def strip-code ((s str)) -> (Result str str) (strip-loop s 0 0 'gap nil nil))
+  ;; The same source with every byte of a comment or a literal replaced by `blank`, so that each offset is the one in `s`
+  ;; and each newline that is left ends a line of code.
+  (def code-mask ((s str)) -> (Result str str)
+    (if (holds-blank-p s) (Err "a control character") (strip-loop s 0 0 'gap nil t)))
+  (def- holds-blank-p ((s str)) -> bool (fx>= (bytes-find-byte s 0 1) 0))
 
   ;; ---- Words ----
 
@@ -220,17 +231,18 @@
     (let ((c (byte-before code b))) (or (fx= c 91) (fx= c 44) (equal last "local") (equal last "scoped"))))
 
   ;; Refuse the first forbidden word from i, and every `#command` except #print. Non-ASCII letters separate words, so
-  ;; they cannot hide one. last is the word before i.
-  (def- check-words ((code str) (i i64) (last str) (bad (map str bool))) -> (Result bool str)
+  ;; they cannot hide one. last is the word before i. names is true for text that may call a variable init.
+  (def- check-words ((code str) (i i64) (last str) (bad (map str bool)) (names bool)) -> (Result bool str)
     (let* ((b (word-start code i)) (e (word-end code b)) (w (sub code b e)))
       (cond
         ((fx>= b (len code)) (Ok t))
         ((or (has bad w) (hook-word-p w)) (at-line code b (cat "forbidden word " w)))
         ((glued-number-p w) (at-line code b (cat "ambiguous number " w)))
-        ((and (equal w "init") (init-attribute-p code b last)) (at-line code b "forbidden attribute init"))
-        ((and (fx> b 0) (fx= (byte code (fx- b 1)) 35) (not (equal w "print")))
+        ((and (equal w "init") (not names) (init-attribute-p code b last)) (at-line code b "forbidden attribute init"))
+        ;; With names, `0#8` is a bit vector. No command starts with a digit.
+        ((and (fx> b 0) (fx= (byte code (fx- b 1)) 35) (not (equal w "print")) (not (and names (digit-p (byte w 0)))))
          (at-line code b (cat "forbidden command #" w)))
-        (t (check-words code e w bad)))))
+        (t (check-words code e w bad names)))))
 
   ;; True iff c belongs to a dotted name: a word byte, a dot, `!`, `?` or part of a non-ASCII letter.
   (def- name-byte-p ((c i64)) -> bool (or (word-byte-p c) (fx= c 46) (fx= c 33) (fx= c 63) (fx>= c 128)))
@@ -330,11 +342,19 @@
   ;; Theorems declared by the source of module md, which may import only the modules in earlier.
   (def check-source ((md str) (src str) (earlier (list str))) -> (Result (list Theorem) str)
     (m/let-result ((code (strip-code src))
-                   (_w (check-words code 0 "" (forbidden-words)))
+                   (_w (check-words code 0 "" (forbidden-words) nil))
                    (_a (check-attributes code 0))
                    (ws (Ok (names code 0 nil)))
                    (_i (check-imports ws earlier)))
       (theorems-loop ws md nil nil nil)))
+
+  ;; What stripped code holds that makes Lean run a declaration, read later text another way or skip a proof, or "". The
+  ;; refutation gates use this. Their proof files choose linters and have variables called init and stop. That is safe:
+  ;; the list of attributes refuses `@[init]` in every spelling, and what the tactic `stop` skips rests on `sorryAx`,
+  ;; which their axiom report refuses.
+  (def hook-error ((code str)) -> str
+    (match (m/let-result ((_w (check-words code 0 "" (del (del (forbidden-words) "linter") "stop") t))) (check-attributes code 0))
+      ((Ok _t) "") ((Err why) why)))
 
   ;; Number of theorems whose private flag equals want.
   (def count-visibility ((xs (list Theorem)) (want bool) (k i64)) -> i64

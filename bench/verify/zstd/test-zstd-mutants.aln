@@ -7,7 +7,7 @@
 ;;; `ZstdSeqFrameProof.lean`) (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`, `--quiet`).
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
-(import lean_replay :as lr)
+(import refute.checked_refute :as ck)
 (import sh :as sh)
 (import verify_mutants :as vm)
 (import zstd_counterexamples :as zc)
@@ -171,45 +171,26 @@
     "ZstdFrameExtracted" "bench/verify/zstd/ZstdSeqFrameProof.lean" ""
     (list "--no-macro-cache") (list "--import-prelude" "--typed") (list "-DwarningAsError=true") ms))
 
-;; Every statement that the refutations take from the contract is the type of its theorem in the proof file.
-(def- rows-of ((ms (list vm/MutantSpec))) -> (list lr/Row)
-  (if (null ms) nil (append (lr/text-rows (vm/MutantSpec-refute (car ms))) (rows-of (cdr ms)))))
-(def- bound? ((lean-opt str) (tables bool) (proof str) (ms (list vm/MutantSpec))) -> bool (!io !fs !fs-ro !exec !try)
-  (bind ((ok bool) (lean str) (why str)) (vm/discover-lean lean-opt "4.36.0")
-    (let* ((v "bench/verify/") (ext (if tables "ZstdFseExtracted" "ZstdFrameExtracted"))
-           (ns (if tables "ZstdFseHuffProof" "ZstdSeqFrameProof"))
-           (e (if (not ok) why
-                (sh/with-temp-dir "zstd-bound"
-                  (lambda ((dir str))
-                    (lr/bindings-error lean dir
-                      (list (cons "AlienPrelude" (cat v "AlienPrelude.lean"))
-                            (cons "AlienTypedPrelude" (cat v "AlienTypedPrelude.lean"))
-                            (cons "AlienSimp" (cat v "AlienSimp.lean")) (cons ext (cat v "zstd/" ext ".lean")))
-                      (lr/bound-text proof ns (cat "AlienPrelude " ext "\n" (lr/value-model)) (rows-of ms)
-                                     (if tables 27 15))))))))
-      (if (equal e "") t (progn (print-err (cat "[FAIL] zstd statements: " e)) nil)))))
-
-;; Reuse the identical staging and extraction manifest for proof diagnostics and independent public refutations.
-(def- claim-gate ((opts vm/RunOpts) (tables bool)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((base (if tables (make-fse-suite nil) (make-frame-suite nil)))
-         (stem (if tables "ZstdFseHuff" "ZstdSeqFrame"))
+;; The public claims and the controls of one proof file. lean_claims.aln takes each claim from the theorem itself.
+(def- claim-gate ((opts vm/RunOpts) (tables bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((base (if tables (make-fse-suite nil) (make-frame-suite nil))) (faults (if tables (zc/fse) (zc/frame)))
          (proof (sh/read-file-or (vm/MutantSuite-proof-file base) ""))
-         (contract (sh/read-file-or (cat "bench/verify/zstd/" stem "Contract.txt") ""))
-         (ms (if tables (zc/fse contract) (zc/frame contract)))
-         (suite (vm/make-MutantSuite (cat (vm/MutantSuite-name base) "_claims") "4.36.0"
+         (suite (vm/make-MutantSuite (cat (vm/MutantSuite-name base) "_controls") "4.36.0"
                   (vm/MutantSuite-prelude base) (vm/MutantSuite-source base) (vm/MutantSuite-copy-libs base)
                   (vm/MutantSuite-roots-file base) (vm/MutantSuite-roots-module base) ""
                   (vm/MutantSuite-extracted-mod base) "" (zc/prefix proof tables)
                   (vm/MutantSuite-expand-args base) (vm/MutantSuite-extract-args base)
-                  (vm/MutantSuite-lean-args base) ms))
-         (r (vm/run-trimmed-suite suite opts)) (bound (bound? (vm/RunOpts-lean-bin opts) tables proof ms)))
-    (if (or (not bound) (vm/RunOpts-json-out opts))
-      (if (and bound (fx= (vm/SuiteReport-killed r) (if tables (len (zc/fse contract)) (len (zc/frame contract))))) 0
-        (progn (print-err (cat "[FAIL] " stem " public statement refutations")) 1))
-      (vm/print-report r opts))))
+                  (vm/MutantSuite-lean-args base) (zc/controls faults))))
+    (bind ((ok bool) (lean str) (why str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
+      (cond ((not ok) (progn (print-err (cat "[FAIL] zstd statements: " why)) 1))
+            ((not (ck/run-public base (zc/rows faults) (if tables "" (zc/examples)) (if tables 27 15) "build/alien-lean" lean (vm/RunOpts-jobs opts))) 1)
+            (t (let ((r (vm/run-trimmed-suite suite opts)))
+                 (cond ((not (vm/RunOpts-json-out opts)) (vm/print-report r opts))
+                       ((fx= (vm/SuiteReport-killed r) (len faults)) 0)
+                       (t (progn (print-err (cat "[FAIL] " (vm/MutantSuite-name suite))) 1)))))))))
 
 ;; Main CLI entry point: a full run checks the public claims and all original proof-file mutants.
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (bind ((ok bool) (opts vm/RunOpts) (err str))
     (vm/parse-cli-opts (cdr (sys-argv)) (default-jobs))
     (if (not ok)

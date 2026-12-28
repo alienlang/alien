@@ -93,4 +93,16 @@
     ("J79_large_hdr_cap_rejects"
       "(h ([101, 121, 74, 104, 98, 71, 99, 105, 79, 105, 74, 73, 85, 122, 73, 49, 78, 105, 74, 57, 46, 101, 51, 48,
       46, 65, 65]) 0 27 0 1 100 100 2000000 100 100 8!!!!!!!!!!!!!!!!!)")
-    ("J80_compact_scratch_from_shorter_part" "h.2.2.2.2.2.1")))
+    ("J80_compact_scratch_from_shorter_part" "h.2.2.2.2.2.1"))
+  (scripts
+    ("J65_scratch_new_cap_16m_m1"
+"  have e : jwt_checked_jwt_scratch_new_typed 16777216 = aU8VecMakeTyped 1 0 := by
+    unfold jwt_checked_jwt_scratch_new_typed
+    split
+    . rename_i q
+      exact absurd q (by decide)
+    . rfl
+  rw [e] at k
+  revert k
+  decide +kernel
+")))

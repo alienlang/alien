@@ -27,6 +27,7 @@
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 (import devtools.mod_path :as mp)
 (import lean_replay :as lr)
+(import refute.clean_proof :as cp)
 (import sh :as sh)
 (import str :as s)
 (import mp4_checked :as mc)
@@ -107,17 +108,6 @@
         (s/contains d "interrupted") (s/contains d "unknown module") (s/contains d "no such file")
         (s/contains d "unexpected token") (s/contains d "unexpected identifier")
         (s/contains d "unknown identifier") (s/contains d "declaration uses"))))
-
-;; Bind each counterexample to its theorem on the control, before trying it on a different extraction.
-(def- controls ((src str) (ms (list (list str))) (seen (map str bool)) (acc (list str))) -> str
-  (if (null ms)
-    (cat src "\nnamespace Mp4CheckedProof\nopen AlienPrelude AlienTypedPrelude Mp4CheckedExtracted\n"
-         (string-join acc "\n") "\nend Mp4CheckedProof\n")
-    (let* ((m (car ms)) (name (nth 2 m)) (claim (mr/claim-of (mr/case-for src name (car m)))))
-      (cond ((equal claim "") "")
-            ((get-or seen name nil) (controls src (cdr ms) seen acc))
-            (else (controls src (cdr ms) (put seen name t)
-                    (cons (cat "example : " claim " := @" name) acc)))))))
 
 ;; Copy required production lib/*.aln modules into a scratch directory.
 (def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
@@ -1053,6 +1043,11 @@
       "mp4_checked_get_u8_typed (mp4_checked_mp4_encode_min_into_typed [] 0 0 (List.replicate 154 9) 0) 152" "9")
     (list "M86_copy_u8_payload_shift" "mp4_checked_get_u8_typed (mp4_checked_mp4_encode_min_typed [7] 0 1) 152" "7")))
 
+;; Every public theorem of the proof file about shipped code needs a fault, and the message names the ones without.
+(def- each-refuted? ((path str) (proof str) (names (list str))) -> bool (!io !fs-ro !try)
+  (let ((why (cp/unrefuted path proof names))) (or (equal why "") (progn (print-err (cat "[FAIL] " why)) nil))))
+(def- targets-of ((ms (list (list str)))) -> (list str) (if (null ms) nil (cons (nth 2 (car ms)) (targets-of (cdr ms)))))
+
 ;; ============================================================================
 ;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
 ;; ============================================================================
@@ -1087,11 +1082,17 @@
     ((equal (car args) flag) t)
     (t (has-flag? (cdr args) flag))))
 
-;; Build AlienPrelude.olean, AlienTypedPrelude.olean, Mp4CheckedExtracted.olean and verify Mp4CheckedProof.lean.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((lp (cat "LEAN_PATH=" base-dir))
-         (checked (sh/path-join base-dir "Mp4CheckedProof.lean"))
-         (body (controls (sh/read-file-or proof-file "") (mp4-mutants) (make-map) nil))
+;; The counterexample of each fault, by its label.
+(def- cases-of ((proof str) (ms (list (list str)))) -> (list (pair str lr/Case))
+  (if (null ms) nil
+    (cons (cons (car (car ms)) (mr/case-for proof (nth 2 (car ms)) (car (car ms)))) (cases-of proof (cdr ms)))))
+
+;; Compile the preludes and the committed extraction in `base-dir`. Then the source has to give that extraction, every
+;; public theorem has to be proved from the standard axioms, and no counterexample may work on clean code.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str) (roots str) (jobs i64)) -> bool
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((lp (cat "LEAN_PATH=" base-dir)) (proof (sh/read-file-or proof-file ""))
+         (ext "bench/verify/mp4_checked/Mp4CheckedExtracted.lean")
          (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true"
                                 "-o" (sh/path-join base-dir "AlienPrelude.olean")
                                 "bench/verify/AlienPrelude.lean") ""))
@@ -1102,15 +1103,15 @@
                r0))
          (r2 (if (fx= (at r1 0) 0)
                (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "Mp4CheckedExtracted.olean")
-                                  "bench/verify/mp4_checked/Mp4CheckedExtracted.lean") "")
+                                  "-o" (sh/path-join base-dir "Mp4CheckedExtracted.olean") ext) "")
                r1))
-         (r3 (if (and (fx= (at r2 0) 0) (fx> (len body) 0) (sh/write-atomic checked body 420))
-               (sh/exec-timeout 300 nil (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true" checked) "")
-               (vec 1 (at r2 1) (at r2 2)))))
-    (if (and (fx= (at r3 0) 0) (not (s/contains (cat (at r3 1) (at r3 2)) "sorry")))
-      (progn (print "[PASS] positive control: unmutated Mp4CheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+         (e0 (if (fx= (at r2 0) 0) "" (cat (at r2 1) (at r2 2))))
+         (e1 (if (equal e0 "") (cp/stale "lib/checked_media_mods/mp4_checked.aln" "Mp4CheckedExtracted" roots ext (sh/path-join base-dir "fresh")) e0))
+         (e2 (if (equal e1 "") (cp/problem lean-bin base-dir (sh/path-join base-dir "proof/Mp4CheckedProof.lean") proof "Mp4CheckedProof") e1))
+         (e3 (if (equal e2 "") (cp/held lean-bin base-dir (sh/path-join base-dir "held") (list "-j1") jobs (cases-of proof (mp4-mutants))) e2)))
+    (if (equal e3 "")
+      (progn (print "[PASS] positive control: the source gives the committed extraction, Mp4CheckedProof.lean is proved from the standard axioms, and no counterexample works on it") t)
+      (progn (print-err (cat "[FAIL] positive control: " e3)) nil))))
 
 ;; Prepare one mutant scratch workspace (copy lib/mp4_checked.aln, inject unique fault).
 (def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
@@ -1241,8 +1242,9 @@
     (check-proof-kills-loop lean-bin dir proof-file thm-idx ms rs)))
 
 ;; The clean proof compiles, and the kernel replay refuses forged proofs that Lean itself accepts.
-(def- controls-pass? ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (and (build-positive-control lean-bin base-dir proof-file)
+(def- controls-pass? ((lean-bin str) (base-dir str) (proof-file str) (roots str) (jobs i64)) -> bool
+    (!io !fs !fs-ro !exec !actors !try)
+  (and (build-positive-control lean-bin base-dir proof-file roots jobs)
        (let ((e (lr/self-test lean-bin base-dir)))
          (if (equal e "") t (progn (print-err (cat "[FAIL] " e)) nil)))))
 
@@ -1252,12 +1254,12 @@
   (let* ((ms (mp4-mutants))
          (n-ms (length ms))
          (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx))
+    (if (not (and (validate-mutant-catalog ms thm-idx) (each-refuted? proof-file (sh/read-file-or proof-file "") (targets-of ms))))
       1
       (sh/with-temp-dir "mp4-mutants"
         (lambda ((dir str))
           (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (controls-pass? lean-bin base-dir proof-file)))
+            (if (not (and (sh/mkdir-p base-dir) (controls-pass? lean-bin base-dir proof-file roots jobs)))
               1
               (let ((f-prep (prep-all-mutants dir ms)))
                 (if (fx> f-prep 0)
@@ -1290,6 +1292,7 @@
          (fuzz-iters (parse-fuzz-iters-arg args))
          (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
     (cond
+      ((and fuzz-only mutants-only) (progn (print-err "[FAIL] --fuzz-only and --mutants-only together leave nothing to run") 2))
       ((not (fx= fuzz-rc 0)) fuzz-rc)
       (fuzz-only 0)
       (else

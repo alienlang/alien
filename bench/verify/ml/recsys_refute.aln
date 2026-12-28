@@ -6,7 +6,7 @@
   (import str :as s)
   (import verify_mutants :as vm)
   (import ml_lean_rejection :as mlr)
-  (export controls case-for control-case clean-refutations? valid-inventory?)
+  (export case-for clean-refutations? valid-inventory? targets)
 
   (type Witness (tuple str str i64))
 
@@ -51,7 +51,11 @@
   (def- count-targets ((xs (list Witness)) (seen (map str bool))) -> (map str bool)
     (if (null xs) seen (count-targets (cdr xs) (put seen (at (car xs) 0) t))))
 
-  ;; Every control assignment below must also elaborate against the actual clean declaration.
+  ;; Theorems that the given faults refute.
+  (def targets ((ids (list str))) -> (list str) (map-keys (targets-of ids (make-map))))
+  (def- targets-of ((ids (list str)) (seen (map str bool))) -> (map str bool)
+    (if (null ids) seen (targets-of (cdr ids) (count-targets (tests (int (sub (car ids) 0 2))) seen))))
+
   (def- inventory ((ids (list str)) (seen (map str bool)) (n i64)) -> bool
     (if (null ids) (and (fx= n 42) (fx= (map-len seen) 42))
       (let ((xs (tests (int (sub (car ids) 0 2)))))
@@ -61,44 +65,17 @@
   (def valid-inventory? ((ids (list str))) -> bool
     (and (fx= (length ids) 26) (inventory ids (make-map) 0)))
 
-  ;; One claim, with the committed statement, and its counterexample.
-  (def- row ((src str) (w Witness)) -> lr/Row
+  ;; One claim, the type of its theorem, and its counterexample.
+  (def- row ((w Witness)) -> lr/Row
     (let ((side " (by first | decide +kernel | exact And.intro (by decide +kernel) (by decide +kernel))"))
-      (lr/make-Row (at w 0) (mlr/statement src (at w 0))
+      (lr/make-Row (at w 0) ""
         (cat "  have k := @h " (at w 1) (s/repeat side (at w 2)) "\n  revert k\n  decide +kernel"))))
-  (def- rows ((src str) (xs (list Witness))) -> (list lr/Row)
-    (if (null xs) nil (cons (row src (car xs)) (rows src (cdr xs)))))
+  (def- rows ((xs (list Witness))) -> (list lr/Row)
+    (if (null xs) nil (cons (row (car xs)) (rows (cdr xs)))))
 
-  ;; The statements against their theorems, in the scope that the refutations use.
-  (def- restated ((rs (list lr/Row))) -> str
-    (if (null rs) ""
-      (cat "example : " (lr/Row-statement (car rs)) " := @" (lr/Row-name (car rs)) "\n" (restated (cdr rs)))))
-
-  ;; Recheck each restatement against the original proof, without running any refutation script.
-  (def- positive ((src str) (n i64)) -> str
-    (if (fx= n 0) "" (cat (restated (rows src (tests n))) (positive src (fx- n 1)))))
-
-  ;; A successful clean run is silent. An altered or missing signature is fatal.
-  (def controls ((src str)) -> str
-    (cat src "\nnamespace RecSysServingKernelProofs\nopen AlienPrelude AlienTypedPrelude RecSysServingKernelExtracted\n"
-         "set_option linter.unusedVariables false\n" (positive src 26) "end RecSysServingKernelProofs\n"))
-
-  ;; Copy complete definitions only. Do not import the failed proofs into the counterexample module.
-  (def- defs ((src str) (mark str)) -> str
-    (let* ((p (string-find src (cat "\n" mark) 0)) (q (if (fx< p 0) -1 (string-find src "\n\n" p))))
-      (if (or (fx< p 0) (fx<= q p)) "\n#check MissingServingDefinition\n" (cat (sub src p q) "\n"))))
-
-  ;; The claims of a fault over the current proof text and the generated native functions.
-  (def- case-of ((src str) (rs (list lr/Row))) -> lr/Case
-    (lr/make-Case
-      (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\nimport RecSysServingKernelExtracted\n"
-           "\nnamespace RecSysServingKernelProofs\nopen AlienPrelude AlienTypedPrelude RecSysServingKernelExtracted\n"
-           "set_option linter.unusedVariables false\n" (mlr/model) (defs src "abbrev safeMulP ") (defs src "def Size ")
-           (defs src "def dot ") (defs src "def zeroPad "))
-      "RecSysServingKernelProofs" rs src))
-  (def case-for ((src str) (id str)) -> lr/Case (case-of src (rows src (tests (int (sub id 0 2))))))
-  ;; A claim that holds, with inputs that refute it once a row before it has changed the order of the integers.
-  (def control-case ((src str)) -> lr/Case (case-of src (list (row src (vec "safe_mul_product" "1 1" 3)))))
+  ;; The claims of a fault: theorems of the proof file `src`, over the current extraction.
+  (def case-for ((src str) (id str)) -> lr/Case
+    (lr/make-Case (mlr/model) "RecSysServingKernelProofs" (rows (tests (int (sub id 0 2)))) src))
 
   ;; A zero status with missing or non-standard axiom reports is not evidence.
   (def clean-refutations? ((src str) (id str) (out str)) -> bool

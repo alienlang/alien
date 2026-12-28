@@ -194,7 +194,10 @@
      (list "O91_valid_ge_neg1"
        "(h [] [] 0 0 0 0 0 0 0 0 0 0).1")
      (list "O92_enc_wrap_reject_65307"
-       "(h [] (List.replicate 65025 0) 0 0 0 0 0 0 4294967295 4294967295 0 0).2.1!!!!!!!!!!!!!")
+       "(h [] (List.replicate 65025 0) 0 0 0 0 0 0 4294967295 4294967295 0 0).2.1!!!!!!!!!!!!!"
+       (cat "  have e : ogg_checked_ogg_encode_page_typed 0 4294967295 4294967295 0 0 (List.replicate 65025 0) = [] := by\n"
+            "    unfold ogg_checked_ogg_encode_page_typed\n    dsimp only\n    exact ite_eq_left (by decide +kernel)\n"
+            "  rw [e] at k\n  revert k\n  decide +kernel\n"))
      (list "O93_err_msg_neg1"
        "(h [] [] 0 0 0 0 0 0 0 0 0 0).2.2.1")
      (list "O94_err_msg_neg7"

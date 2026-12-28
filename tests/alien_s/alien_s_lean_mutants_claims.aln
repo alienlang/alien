@@ -7,6 +7,10 @@
   (export result-helpers hal-helpers fs-helpers hamt-rows pvec-rows num-rows hal-rows isr-rows fs-rows)
 
   ;; Slices of any signed length or with an odd base, and Boolean views of claims that only assert an existing result.
+  ;; The clean loops run a million times, so evaluation of the clean claim never ends. The edited ones stop at three, which
+  ;; one step from there shows. `first` leaves the proof at the first error, before that evaluation.
+  (def- stops-early ((loop str) (term str)) -> str
+    (cat "(by\n    first\n      | (have early : " loop " idle := rfl\n         exact " term "))"))
   (def result-helpers () -> str
     (cat "def sized (n : Int) : Slice := { base := 0#64, len := sWord n, data := fun _ => 0 }\n"
          "def skewed (n : Nat) : Slice := { base := 1#64, len := BitVec.ofNat 64 n, data := fun _ => 0 }\n"
@@ -139,11 +143,12 @@
            "congrArg flagOf (h 0 (replies 0#64) (window 4 0) idle (by decide) (by decide) (by decide))")
       (vec "hal_a64_gic_dist_enable_loop_0~bound" "gic_dist_enable_timeout_returns_neg2"
            "(while (and (< s1 1000000) (= ok1 0))" "(while (and (< s1 3) (= ok1 0))"
-           (cat "match h (window 4 0) (replies 2147483648#64) idle (by decide) (by decide) (fun | () => by"
+           (stops-early "hal_a64_gic_dist_enable_loop_0 1 (replies 2147483648#64) (window 4 0) 0#64 3#64 idle = SRes.ok (Flow.next (0#64, 3#64))"
+             (cat "match h (window 4 0) (replies 2147483648#64) idle (by decide) (by decide) (fun | () => by"
                 " decide) with\n"
                 "      | .intro _ (.intro polls (.intro hl (.intro _ e))) =>\n"
                 "        show _ = 1000003 from (congrArg (fun r => (eventsOf r).length) e).trans (by simp"
-                " [eventsOf, idle, hl])"))
+                " [eventsOf, idle, hl])")))
       (vec "hal_a64_gic_dist_enable~groups" "gic_dist_enable_readback1_mismatch"
            "(if (!= (bit-and v1 7) 0) (return -3))" "(if (!= (bit-and v1 7) 0) (return -2))"
            "congrArg valueOf (h (window 4 0) (replies 1#64) idle (by decide) (by decide) (by decide) (by decide))")
@@ -171,11 +176,12 @@
                 " decide) (by decide))"))
       (vec "hal_a64_gic_redist_wake_loop_1~bound" "gic_redist_wake_asleep_timeout"
            "(while (and (< spins 1000000) (= awake 0))" "(while (and (< spins 3) (= awake 0))"
-           (cat "match h (window 131072 0) 4#64 (replies 4#64) idle (by decide) (by decide) (by decide) (fun |"
+           (stops-early "hal_a64_gic_redist_wake_loop_1 1 (replies 4#64) 0#64 (window 131072 0) 0#64 3#64 idle = SRes.ok (Flow.next (0#64, 3#64))"
+             (cat "match h (window 131072 0) 4#64 (replies 4#64) idle (by decide) (by decide) (by decide) (fun |"
                 " () => by decide) with\n"
                 "      | .intro _ (.intro polls (.intro hl (.intro _ e))) =>\n"
                 "        show _ = 1000005 from (congrArg (fun r => (eventsOf r).length) e).trans (by simp"
-                " [eventsOf, idle, hl])"))
+                " [eventsOf, idle, hl])")))
       (vec "hal_a64_gic_redist_wake_loop_0~enabled" "gic_redist_wake_matching_frame_succeeds"
            "(= (bit-and (mmio-load-u32 gicr (+ frame 65792)) 1) 0)"
            "(= (bit-and (mmio-load-u32 gicr (+ frame 65792)) 1) 1)"
@@ -205,10 +211,11 @@
            "congrArg valueOf (h (skewed 116) (replies 0#64) idle (by decide) (by decide))")
       (vec "hal_a64_virtio_reset_slot_loop_0~bound" "virtio_reset_slot_timeout" "(while (< spins 1000000)"
            "(while (< spins 3)"
-           (cat "match h (window 116 0) (replies 1#64) idle (by decide) (by decide) (fun | () => by decide) with\n"
+           (stops-early "hal_a64_virtio_reset_slot_loop_0 1 (replies 1#64) (window 116 0) 3#64 idle = SRes.ok (Flow.next 3#64)"
+             (cat "match h (window 116 0) (replies 1#64) idle (by decide) (by decide) (fun | () => by decide) with\n"
                 "      | .intro polls (.intro hl (.intro _ e)) =>\n"
                 "        show _ = 1000002 from (congrArg (fun r => (eventsOf r).length) e).trans (by simp"
-                " [eventsOf, idle, hl])"))
+                " [eventsOf, idle, hl])")))
       (vec "hal_a64_gic_eoi~mask" "gic_eoi_valid_exact_trace" "(bit-and intid 16777215)" "(bit-and intid 1023)"
            "congrArg eventsOf (h 1024#64 (replies 0#64) idle (by decide) (by decide) (by decide))")
       (vec "hal_a64_gic_cpu_init~readback" "gic_cpu_init_sre_readback_abort"

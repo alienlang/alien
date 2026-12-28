@@ -7,10 +7,15 @@
 ;;; compiled module as data, replays it through the kernel, and alone reports the statement and its axioms.
 ;;; Extracted recursion takes fuel and gives a fixed answer when it runs out, which the compiled code never does. So the
 ;;; refutation of a mutant is checked over definitions that answer an unknown value there.
+;;; The statement comes from the contract. Over each edited extraction Lean also has to accept it as the type of the theorem
+;;; in the whole proof file, whose proofs are skipped there, and has to reject the script over the clean extraction.
 ;;; Callers choose an edit and a tactic script only: the Lean goal and the required outcome follow from a closed case
 ;;; kind, and the case constructor is private, so no caller can earn KILLED by proving some other statement.
 
 (module lean_mutant_helpers
+  (import lean_replay :as lr)
+  (import refute.clean_proof :as cp)
+  (import refute.lean_claims :as lc)
   (import sh :as sh)
   (import str :as s)
   (import verify_mutants :as vm)
@@ -211,6 +216,15 @@
             (cat acc "def Claim_" thm " : Prop :=" (frozen-prop (Ctx-contract ctx) thm) "\ntheorem control_" thm
                  " [AValModel] : Claim_" thm " := " (LeanSuite-proof-mod (Ctx-suite ctx)) "." thm "\n\n"))))))
 
+  ;; The proof file with its proofs skipped, and a file that states the claim of a case and takes the theorem as its proof.
+  ;; Both are compiled over the edited extraction, so the contract cannot say anything else there than the theorem does.
+  (def- write-tie ((ctx Ctx) (lc LeanCase) (dir str)) -> bool (!fs !fs-ro !try)
+    (let ((pm (LeanSuite-proof-mod (Ctx-suite ctx))))
+      (and (sh/mkdir-p dir)
+           (sh/write-atomic (sh/path-join dir (cat pm ".lean"))
+             (lr/skipped-module (sh/read-file-or (sh/path-join (Ctx-root ctx) (proof-rel (Ctx-suite ctx))) "")) 420)
+           (sh/write-atomic (sh/path-join dir "Tie.lean") (cat (lean-header ctx pm) (control-claims ctx (list lc) (make-map) "") "end Refute\n") 420))))
+
   ;; Text of the generated definition `name` up to the next blank line, or "" when absent.
   (def- def-block ((ext str) (name str)) -> str
     (let* ((i (string-find ext (cat "\ndef " name " ") 0)))
@@ -349,7 +363,7 @@
   ;; First proof error inside lines lo..hi of `path` when Lean rejected that file with exit 1, or "". A parse error, a
   ;; timeout or an unknown name is no verdict on the proof and also yields "".
   (def- rejection ((path str) (lo i64) (hi i64) (res JobResult)) -> str
-    (if (fx= (at res 1) 1) (vm/diag-hit-snippet (at res 2) path lo hi) ""))
+    (if (and (fx= (at res 1) 1) (not (lc/limited? (cat (at res 2) (at res 3)) path))) (vm/diag-hit-snippet (at res 2) path lo hi) ""))
 
   ;; That error for the theorem of a case, which fills its file after the frozen context.
   (def- refute-hit ((ctx Ctx) (r Run) (res JobResult)) -> str
@@ -422,7 +436,8 @@
                                    (sh/mkdir-p (sh/path-join dir "olean"))
                                    (sh/write-atomic (sh/path-join dir "olean/Refute.lean") (refute-source ctx lc) 420)
                                    (sh/write-atomic (sh/path-join dir "olean/Audit.lean")
-                                                    (audit-source ctx lc (sh/path-join dir "olean")) 420)))
+                                                    (audit-source ctx lc (sh/path-join dir "olean")) 420)
+                                   (write-tie ctx lc (sh/path-join dir "tied"))))
                          (settle r "INVALID" "snapshot write failed"))
                         (t r))
                   acc))))))
@@ -449,6 +464,11 @@
                       ((and (not (equal new old)) (sh/mkdir-p (sealed-dir r)) (sh/write-atomic file new 420)) r)
                       (t (settle r "INVALID" "cannot write the sealed extraction")))
                 acc)))))
+  (def- mutant? ((r Run)) -> bool (match (LeanCase-kind (Run-lc r)) ((SemanticKill) t) (_ nil)))
+  ;; Require Lean to reject the refutation over the clean extraction, where the claim is a proved theorem.
+  (def- judge-held ((r Run) (res JobResult) (hit str)) -> Run
+    (if (or (not (mutant? r)) (not (equal hit ""))) r
+      (settle r "INVALID" (cat "its refutation must fail on clean code, exit " (str (at res 1)) ": " (brief (at res 2) (at res 3))))))
   ;; A stage that a case does not need.
   (def- idle-spec ((id str)) -> any (vec id (list "true") nil nil 10))
 
@@ -484,13 +504,28 @@
                                     (idle-spec (run-id r))))
                            (lambda ((r Run) (res JobResult)) -> Run (judge-ok "sealed extraction" r res)) (seal-runs ctx r4 nil)))
            (r5 (run-stage jobs (lambda ((r Run)) (funcall refute r (funcall sealed r)))
-                          (lambda ((r Run) (res JobResult)) -> Run (judge-refute r res (refute-hit ctx r res))) r5a)))
+                          (lambda ((r Run) (res JobResult)) -> Run (judge-refute r res (refute-hit ctx r res))) r5a))
+           (tied (lambda ((r Run)) -> str (sh/path-join (Run-dir r) "tied"))) (pm (LeanSuite-proof-mod suite))
+           (r6 (run-stage jobs (lambda ((r Run))
+                                 (if (mutant? r)
+                                   (lean-spec ctx (run-id r) (funcall sealed r)
+                                     (list "-R" (funcall tied r) "-o" (sh/path-join (funcall tied r) (cat pm ".olean")) (sh/path-join (funcall tied r) (cat pm ".lean"))))
+                                   (idle-spec (run-id r))))
+                          (lambda ((r Run) (res JobResult)) -> Run (judge-ok "the proof file over the edited extraction" r res)) r5))
+           (r7 (run-stage jobs (lambda ((r Run))
+                                 (if (mutant? r) (lean-spec ctx (run-id r) (cat (funcall tied r) ":" (funcall sealed r)) (list (sh/path-join (funcall tied r) "Tie.lean")))
+                                   (idle-spec (run-id r))))
+                          (lambda ((r Run) (res JobResult)) -> Run (judge-ok "the claim as the type of its theorem over the edited extraction" r res)) r6))
+           (r8 (run-stage jobs (lambda ((r Run))
+                                 (if (mutant? r) (lean-spec ctx (run-id r) (cat (sh/path-join (Ctx-tmp ctx) "clean") ":" base) (list (sh/path-join (funcall out r) "Refute.lean")))
+                                   (idle-spec (run-id r))))
+                          (lambda ((r Run) (res JobResult)) -> Run (judge-held r res (refute-hit ctx r res))) r7)))
       (run-stage jobs (lambda ((r Run))
                         (lean-spec ctx (run-id r) (if (fuel-only? r) (funcall path r) (funcall sealed r))
                           (list (sh/path-join (funcall out r) "Audit.lean"))))
                  (lambda ((r Run) (res JobResult)) -> Run (judge-audit r res))
         (run-stage jobs (lambda ((r Run)) (if (fuel-only? r) (funcall refute r (funcall path r)) (idle-spec (run-id r))))
-                        (lambda ((r Run) (res JobResult)) -> Run (judge-ok "refutation from exhausted fuel" r res)) r5))))
+                        (lambda ((r Run) (res JobResult)) -> Run (judge-ok "refutation from exhausted fuel" r res)) r8))))
 
   ;; Copy the production library, checkers and committed Lean files into the disposable base snapshot.
   (def- copy-base ((root str) (tmp str) (suite LeanSuite)) -> bool (!fs !exec)
@@ -526,7 +561,30 @@
     (if (null mods) (reverse (cons (olean-step ctx (sh/path-join (Ctx-tmp ctx) "olean") "LeanMutantTactics") acc))
       (prelude-steps ctx (cdr mods) (cons (olean-step ctx (sh/path-join (Ctx-root ctx) "bench/verify") (car mods)) acc))))
 
-  ;; Clean baseline: checker passes, regeneration is byte-identical, the proof compiles, and each frozen claim is proved.
+  ;; Control of the tie. A proof file has its own copy of an extracted function under the same name, and its theorem is about
+  ;; that copy. The contract reads the same but means the extracted function. Both hold on clean code. After an edit the
+  ;; statement of the contract is false and the theorem is not, so that kill must not count. Without the copy it must.
+  (def- tie-control ((ctx Ctx)) -> str (!io !fs !fs-ro !exec !actors !try)
+    (cond ((not (equal (tie-of ctx "own" "") "")) (cat "tie control: " (tie-of ctx "own" "")))
+          ((s/contains (tie-of ctx "copy" "def value (x : Int) : Int := x + 1\n") "ype mismatch") "")
+          (t "tie control: a statement about another function than the theorem's is accepted")))
+  (def- tie-of ((ctx Ctx) (name str) (copy str)) -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((root (sh/path-join (Ctx-tmp ctx) (cat "tie-" name))) (src (sh/path-join root "bench/verify/tie")) (dir (sh/path-join root "tied"))
+           (suite (make-LeanSuite "tie" "tie" "TieExtracted" "TieProof" "" nil nil nil "" nil nil nil nil))
+           (thm "theorem value_spec (x : Int) :\n    value x = x + 1")
+           (mini (make-Ctx suite root (Ctx-tmp ctx) (Ctx-lean ctx) 1 "" thm (make-map)))
+           (path (cat dir ":" (sh/path-join (Ctx-tmp ctx) "olean")))
+           (build (lambda ((from str) (m str)) (cons m (lean-spec ctx m path (list "-R" from "-o" (sh/path-join dir (cat m ".olean")) (sh/path-join from (cat m ".lean")))))))
+           (ok (and (sh/mkdir-p src) (sh/mkdir-p dir)
+                    (sh/write-atomic (sh/path-join src "TieExtracted.lean") "import AlienPrelude\nnamespace TieExtracted\ndef value (x : Int) : Int := x + 2\nend TieExtracted\n" 420)
+                    (sh/write-atomic (sh/path-join src "TieProof.lean")
+                      (cat "import TieExtracted\nnamespace TieProof\nopen TieExtracted\n" copy thm " := by rfl\nend TieProof\n") 420)
+                    (write-tie mini (kill "value" "" "value_spec" "" "" "") dir))))
+      (if (not ok) "cannot write its files"
+        (control-steps (list (funcall build src "TieExtracted") (funcall build dir "TieProof") (cons "Tie" (lean-spec ctx "Tie" path (list (sh/path-join dir "Tie.lean")))))))))
+
+  ;; Clean baseline: checker passes, regeneration is byte-identical, every public theorem is proved from the standard axioms,
+  ;; and each frozen claim is one of them.
   (def- clean-control ((ctx Ctx) (cases (list LeanCase))) -> str (!io !fs !fs-ro !exec !actors !try)
     (let* ((suite (Ctx-suite ctx)) (tmp (Ctx-tmp ctx)) (base (sh/path-join tmp "base")) (clean (sh/path-join tmp "clean"))
            (em (LeanSuite-ext-mod suite)) (pm (LeanSuite-proof-mod suite)) (ctl (sh/path-join clean "Control.lean"))
@@ -543,12 +601,14 @@
                   (append (list (cons "clean checker" (script-spec ctx "clean" base (LeanSuite-checker suite)))
                                 (cons "clean re-extraction" (script-spec ctx "regen" base (LeanSuite-regen suite))))
                     (append (prelude-steps ctx (LeanSuite-preludes suite) nil)
-                      (list (funcall build "clean extraction" em) (funcall build "clean proof" pm)
-                            (cons "frozen claims" (lean-spec ctx "claims" path (list ctl)))))))))
-      (cond ((not (equal why "")) why)
+                      (list (funcall build "clean extraction" em))))))
+           ;; This also leaves the compiled proof module for the frozen claims.
+           (whole (if (equal why "") (cp/problem (Ctx-lean ctx) path (sh/path-join clean (cat pm ".lean")) (sh/read-file-or (sh/path-join dir (cat pm ".lean")) "") pm) why))
+           (bound (if (equal whole "") (control-step "frozen claims" (lean-spec ctx "claims" path (list ctl))) whole)))
+      (cond ((not (equal bound "")) bound)
             ((not (equal (sh/read-file-or (sh/path-join base (ext-rel suite)) "") (Ctx-ext ctx)))
              "clean re-extraction is not byte-identical")
-            (t ""))))
+            (t (tie-control ctx)))))
 
   ;; Keep the cases whose identifiers `--only` selected.
   (def- select-cases ((cases (list LeanCase)) (only (list str)) (acc (list LeanCase))) -> (list LeanCase)
@@ -730,7 +790,9 @@
              (escaping (LeanSuite-cases suite) "") (escaping (LeanSuite-controls suite) "")
              (unpaired (LeanSuite-controls suite) (LeanSuite-cases suite))
              (if (fx= (len ids) (len (map-keys (name-set ids (make-map))))) "" "repeated case identifier\n")
+             (cp/unrefuted (proof-rel suite) (sh/read-file-or (sh/path-join root (proof-rel suite)) "") (targets-of (LeanSuite-cases suite)))
              (manifest-gap suite sources roots (root-names (s/split-lines ext) nil))))))
+  (def- targets-of ((cases (list LeanCase))) -> (list str) (if (null cases) nil (cons (case-thm (car cases)) (targets-of (cdr cases)))))
 
   ;; Outcome of one simulated compile (with proof error `hit`) or audit for a case of the given kind; "" stays live.
   (def- refute-of ((lc LeanCase) (kind CaseKind) (rc i64) (hit str)) -> str

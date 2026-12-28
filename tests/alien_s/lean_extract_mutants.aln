@@ -12,13 +12,14 @@
 ;;; Used by bench/verify/{audio_rt,browser,interlock,privacy}/test-*-mutants.aln; attacked by lean_extract_mutants_test.aln.
 
 (module lean_extract_mutants
+  (import refute.clean_proof :as cp)
   (import sh :as sh)
   (import str :as s)
   (import verify_mutants :as vm)
   (import verify_mutants_guard :as vmg)
   (import lean_source_manifest :as m)
   (import lean_mutant_gate :as g)
-  (export Proof make-Proof Extract make-Extract Row exports export-roots outcomes table-errors refuse run-family)
+  (export Proof make-Proof Proof-file Proof-helpers Extract make-Extract Row exports export-roots outcomes table-errors refuse run-family)
 
   ;; A committed proof file: its namespace, the marker lines between which an inline extraction sits ("" for none), Lean
   ;; files besides the extraction that it imports, Lean helpers for refutations, and `(names . reason)` for the public
@@ -230,6 +231,11 @@
   ;; Imports of a generated file for one module.
   (def- header ((p Proof) (m Extract)) -> str
     (cat (imports (preludes (list m)) nil) (imports (Proof-modules p) nil) "import " (Extract-ext m) "\n"))
+  ;; Imports for the whole proof file, which may use every module.
+  (def- full-header ((p Proof) (ms (list Subject))) -> str
+    (cat (imports (preludes (extracts ms)) nil) (imports (Proof-modules p) nil) (ext-imports ms)))
+  (def- extracts ((ms (list Subject))) -> (list Extract) (if (null ms) nil (cons (car (car ms)) (extracts (cdr ms)))))
+  (def- ext-imports ((ms (list Subject))) -> str (if (null ms) "" (cat "import " (Extract-ext (car (car ms))) "\n" (ext-imports (cdr ms)))))
 
   ;; Write and queue one frozen slice with its claim per targeted theorem of a module against `lp`.
   (def- slice-claims-at ((ctx g/Ctx) (p Proof) (m Subject) (thms (list str)) (text str) (lp str) (write? bool)
@@ -265,18 +271,25 @@
              (sdir (cat (clean-dir ctx m) "/sealed")) (sfile (cat sdir "/" (Extract-ext m) ".lean")))
         (cond
           ((or (equal old "") (equal new "")) (values (cat "cannot seal fuel of clean extraction: " (Extract-file m)) nil nil))
-          ((equal new old) (prep-sealed-clean ctx p (cdr mods) jobs fueled))
+          ;; A module without fuel is its own sealed form. The whole proof file imports it beside the sealed ones.
+          ((equal new old)
+           (prep-sealed-clean ctx p (cdr mods) (cons (compile-job ctx (pre-dir ctx) (lean-file (clean-dir ctx m) m) (Extract-ext m) (sealed-ext-dir ctx)) jobs) fueled))
           ((and (sh/mkdir-p sdir) (sh/write-atomic sfile new 420))
            (prep-sealed-clean ctx p (cdr mods)
              (cons (compile-job ctx (pre-dir ctx) sfile (Extract-ext m) (sealed-ext-dir ctx)) jobs) (cons sub fueled)))
           (t (values (cat "cannot write sealed clean extraction: " (Extract-file m)) nil nil))))))
+  (def- recursive? ((p Proof) (mods (list Subject))) -> bool (!fs-ro !try)
+    (and (pairp mods)
+         (let ((txt (committed p (car (car mods))))) (or (not (equal (vm/seal-lean-fuel txt) txt)) (recursive? p (cdr mods))))))
   ;; Replay targeted frozen clean claims against isolated fuel-sealed clean extractions (strictly excluding unsealed `ext-dir`).
   (def- sealed-clean-control ((ctx g/Ctx) (p Proof) (mods (list Subject)) (cs (list g/Case)) (text str))
       -> (? str) (!io !fs !fs-ro !exec !actors !try)
     (bind ((err (? str)) (sjobs (list g/JobSpec)) (fmods (list Subject))) (prep-sealed-clean ctx p mods nil nil)
       (cond
         (err err)
-        ((null sjobs) nil)
+        ;; A refutation over one module could rest on the exhausted fuel of another, which is sealed only in native form.
+        ((and (pairp (cdr mods)) (recursive? p mods)) "a family of several modules may not have recursion")
+        ((null fmods) (g/control ctx sjobs))
         (t (let* ((slp (cat (sealed-ext-dir ctx) ":" (sup-dir ctx) ":" (pre-dir ctx)))
                   (why (or (g/control ctx sjobs)
                            (check-claims ctx (all-claims-at ctx p fmods cs text slp nil nil) nil))))
@@ -308,7 +321,17 @@
   (def- claim-jobs ((claims (list (pair str g/JobSpec))) (acc (list g/JobSpec))) -> (list g/JobSpec)
     (if (null claims) (reverse acc) (claim-jobs (cdr claims) (cons (cdr (car claims)) acc))))
 
-  ;; Clean baseline: the source extracts to the committed text, that text and the proof file compile, and each targeted
+  ;; The proof file and the Lean files of its suite that it imports, each as a whole. Their text may switch nothing off, a
+  ;; second Lean process has the kernel check every declaration again, and no theorem, private or not, may rest on anything but
+  ;; the standard axioms, also one that no fault names. nil when all hold.
+  (def- unproved ((ctx g/Ctx) (p Proof) (files (list str)) (path str)) -> (? str) (!fs !exec !try)
+    (if (null files) nil
+      (let* ((f (car files)) (ns (if (equal f (Proof-file p)) (Proof-ns p) (stem f)))
+             (why (cp/problem (g/Ctx-lean ctx) path (cat (proof-dir ctx) "/checked/" (sh/basename f)) (sh/read-file-or (g/in-root ctx f) "") ns)))
+        (if (equal why "") (unproved ctx p (cdr files) path) (cat f ": " why)))))
+
+  ;; Clean baseline: the source extracts to the committed text, that text and the proof file compile, the proofs hold on the
+  ;; standard axioms in a second Lean process, and each targeted
   ;; theorem proves the claim its refutations negate (including over isolated fuel-sealed clean extractions). nil when all passes.
   (def- clean-control ((ctx g/Ctx) (p Proof) (mods (list Subject)) (ms (list Extract)) (cs (list g/Case)) (text str)) -> (? str)
       (!io !fs !fs-ro !exec !actors !try)
@@ -323,6 +346,7 @@
           (g/control ctx (append (module-jobs ctx (Proof-modules p) nil)
                            (jobs-of ms (lambda ((m Extract)) -> g/JobSpec
                                          (compile-job ctx (pre-dir ctx) (lean-file (clean-dir ctx m) m) (Extract-ext m) (ext-dir ctx))) nil)))
+          (unproved ctx p (append (Proof-modules p) (list (Proof-file p))) path)
           (check-claims ctx (all-claims ctx p mods cs text nil) (list (compile-job ctx path lean (stem lean) (proof-dir ctx))))
           (check-claims ctx (list (committed-claim ctx p (car mods) cs text)) nil)
           (sealed-clean-control ctx p mods cs text)
@@ -340,7 +364,7 @@
               (cond ((not ok) (g/settle r "INVALID" "edit does not match exactly one occurrence"))
                     ((and (sh/mkdir-p (cat dir "olean")) (sh/write-atomic (cat dir (sh/basename (vm/MutantEdit-file e))) body 420)
                           (sh/write-atomic (cat dir "olean/Frozen.lean") (cat head (g/control-source (g/Case-target c) text (g/case-thm c))) 420)
-                          (g/write-proofs c text head (cat dir "olean"))) r)
+                          (g/write-proofs c text (full-header p ms) (cat dir "olean"))) r)
                     (t (g/settle r "INVALID" "cannot write the case files"))))
             acc)))))
 
@@ -369,7 +393,7 @@
       (!io !fs !fs-ro !exec !actors !try)
     (let* ((id (lambda ((r g/Run)) -> str (g/case-id (g/Run-c r))))
            (path (lambda ((r g/Run)) -> str (cat (g/Run-dir r) "/olean:" (ext-dir ctx) ":" (sup-dir ctx) ":" (pre-dir ctx))))
-           (sealed-base (lambda ((_r g/Run)) -> str (cat (sup-dir ctx) ":" (pre-dir ctx))))
+           (sealed-base (lambda ((_r g/Run)) -> str (cat (sealed-ext-dir ctx) ":" (sup-dir ctx) ":" (pre-dir ctx))))
            (lean (lambda ((r g/Run) (path str) (f str)) -> g/JobSpec
                    (g/lean-spec ctx (funcall id r) path (list (cat (g/Run-dir r) "/olean/" f)))))
            (replay (lambda ((r g/Run) (f str)) -> g/JobSpec
@@ -398,7 +422,8 @@
                  (lambda ((r g/Run) (res g/Result)) -> g/Run (g/judge-refuted r res))))
            (r5 (g/stage ctx r4 (lambda ((r g/Run)) -> g/JobSpec (funcall replay r "Holds.lean"))
                  (lambda ((r g/Run) (res g/Result)) -> g/Run (g/judge-holds r res)))))
-      (g/confirm-fuel ctx r5 (lambda ((r g/Run)) -> str (lean-file (g/Run-dir r) (module-of ms r))) sealed-base)))
+      (g/confirm-clean ctx (g/confirm-fuel ctx r5 (lambda ((r g/Run)) -> str (lean-file (g/Run-dir r) (module-of ms r))) sealed-base)
+        (lambda ((_r g/Run)) -> str (cat (ext-dir ctx) ":" (sup-dir ctx) ":" (pre-dir ctx))))))
 
   ;; ---- Runs ----
 

@@ -85,6 +85,15 @@
                  (s/contains (out-of both) "of 1 theorems for 1 faults; 1 other faults are only required to break a proof"))
           "" (cat "a slice with both kinds of faults, " (brief both)))))))
 
+;; A slice of a suite with a fuzzer that leaves the fuzzer out has done less than a whole one, so it gets no receipt.
+(def- partial-error ((lean str)) -> str (!exec !fs-ro)
+  (let ((r (sh/exec-timeout 900 nil
+             (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify" "bench/verify/run-mutants.aln" "--suite" "gif" "--lean" lean
+                   "--jobs" "1" "--shard" "0" "--shards" "100" "--mutants-only") "")))
+    (if (and (fx= (at r 0) 0) (s/contains (out-of r) "no receipt, because --mutants-only left the runtime gate out")
+             (not (s/contains (out-of r) "[MUTANT-SLICE]"))) ""
+      (cat "a slice without its fuzzer, " (brief r)))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) 4)
     (bind ((sok bool) (suite (? vm/MutantSuite)) (serr str)) (vm/parse-manifest (sh/read-file-or (cat (dir) "mutants.sexp") ""))
@@ -94,9 +103,11 @@
                 ((or (not sok) (null suite) (null cl) (not found)) (print-err (cat "[FAIL] mutant slices: " serr (if found "" ver))) 1)
                 (t (let* ((ms (vm/MutantSuite-mutants suite))
                           (e1 (parts-error ms cl)) (e2 (if (equal e1 "") (catalog-error ms cl lean) e1))
-                          (e3 (if (equal e2 "") (proof-error lean) e2)) (e4 (if (equal e3 "") (run-error lean (vm/RunOpts-jobs opts)) e3)))
-                     (if (not (equal e4 "")) (progn (print-err (cat "[FAIL] mutant slices: " e4)) 1)
+                          (e3 (if (equal e2 "") (proof-error lean) e2)) (e4 (if (equal e3 "") (run-error lean (vm/RunOpts-jobs opts)) e3))
+                          (e5 (if (equal e4 "") (partial-error lean) e4)))
+                     (if (not (equal e5 "")) (progn (print-err (cat "[FAIL] mutant slices: " e5)) 1)
                        (progn (print "[PASS] mutant slices: any number of slices holds each fault once, cut before the kinds part")
                               (print "[PASS] mutant slices: a slice refuses a catalog that lost a counterexample of another slice")
                               (print "[PASS] mutant slices: a slice of either kind refuses a proof file with an axiom")
-                              (print "[PASS] mutant slices: an empty slice is an error, one with both kinds has a receipt") 0))))))))))
+                              (print "[PASS] mutant slices: an empty slice is an error, one with both kinds has a receipt")
+                              (print "[PASS] mutant slices: a slice that leaves its fuzzer out has no receipt") 0))))))))))

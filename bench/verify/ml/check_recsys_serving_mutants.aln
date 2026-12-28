@@ -17,6 +17,7 @@
 (import sh :as sh)
 (import recsys_refute :as rr)
 (import ml_lean_rejection :as mlr)
+(import refute.clean_proof :as cp)
 
 ;; Shipped source the gate mutates in scratch copies.
 (def- source-path () -> str "lib/ml/recsys_serve_mods/recsys_serving_contracts.aln")
@@ -104,7 +105,7 @@
          (_w (write-file aln src))
          (proof (read-file (proof-path)))
          (_p (write-file (sh/path-join dir "RecSysServingKernelProofs.lean")
-                         (if (equal id "0-clean") (rr/controls proof) proof)))
+                         proof))
          (e0 (if (equal id "0-clean") "" (lr/write-case (sh/path-join dir "Probe.lean") (rr/case-for proof id))))
          (e1 (run-or-error (list (sh/abs-path "build/alien") "--expand-macros" "--no-macro-cache" "--file" aln
                                  "--lib-dir" "lib" "--out" expanded) nil)))
@@ -215,22 +216,29 @@
          (n (if (null v) nil (s/parse-pos-int v))))
     (if (null n) 4 n)))
 
-;; A row that redefines `<=` for the claim after it must be refused, with and without the check of its text.
-(def- hijack-error ((lean str) (tmp str)) -> str (!io !fs !exec !try)
-  (lr/hijack-error lean (cat (sh/path-join tmp "0-clean") ":" (sh/path-join tmp "shared")) (sh/path-join tmp "hijack")
-    (rr/control-case (read-file (proof-path)))
-    (cat " instance (priority := high) : LE Int := LE.mk (fun _ _ => False)\n"
-         " instance (priority := high) (a b : Int) : Decidable (a <= b) := isFalse id\n")))
+;; No counterexample may work on clean code.
+(def- held-error ((lean str) (tmp str) (jobs i64) (ids (list str))) -> str (!io !fs !fs-ro !exec !actors !try)
+  (cp/held lean (cat (sh/path-join tmp "0-clean") ":" (sh/path-join tmp "shared")) (sh/path-join tmp "held") (list "-j1") jobs
+    (cases-of (read-file (proof-path)) ids)))
+(def- cases-of ((proof str) (ids (list str))) -> (list (pair str lr/Case))
+  (if (null ids) nil (cons (cons (car ids) (rr/case-for proof (car ids))) (cases-of proof (cdr ids)))))
+
+;; Every public theorem must be proved from the standard axioms, whether or not a fault refutes it.
+(def- clean-proof-error ((lean str) (tmp str)) -> str (!fs !exec !try)
+  (cp/problem lean (cat (sh/path-join tmp "0-clean") ":" (sh/path-join tmp "shared"))
+    (sh/path-join tmp "0-proof/RecSysServingKernelProofs.lean") (read-file (proof-path)) "RecSysServingKernelProofs"))
 
 ;; Preludes once, then extractions, then proofs and probes in parallel batches.
 (def- run-batch ((tmp str) (lean str) (jobs i64) (src str)) -> i64
-  (!io !fs !exec !actors !try)
+  (!io !fs !fs-ro !exec !actors !try)
   (let* ((bad (bad-anchor src (mutants)))
          (ids (mutant-ids (mutants) nil))
          (all (cons "0-clean" ids)))
     (cond
       ((not (and (mlr/controls?) (rr/valid-inventory? ids)))
        (progn (print-err "[FAIL] serving claim inventory or diagnostic controls") 1))
+      ((not (equal (cp/unrefuted (proof-path) (read-file (proof-path)) (rr/targets ids)) ""))
+       (progn (print-err (cat "[FAIL] " (cp/unrefuted (proof-path) (read-file (proof-path)) (rr/targets ids)))) 1))
       ((fx> (len bad) 0)
        (progn (print-err (cat "[FAIL] mutant anchor is not exact: " bad)) 1))
       (t
@@ -243,7 +251,8 @@
            (let* ((ext (sh/run-parallel jobs
                          (jobs-for lean tmp all "RecSysServingKernelExtracted.lean" t nil)))
                   (e3 (extraction-error ext all))
-                  (ee (if (equal e3 "") (hijack-error lean tmp) e3)))
+                  (e4 (if (equal e3 "") (clean-proof-error lean tmp) e3))
+                  (ee (if (equal e4 "") (held-error lean tmp jobs ids) e4)))
              (if (fx> (len ee) 0)
                (progn (print-err (cat "[FAIL] " ee)) 1)
                (let* ((specs (append
@@ -263,7 +272,7 @@
                    1))))))))))
 
 ;; Entry point: fail closed without lean, the shipped source, or the proofs.
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (lean-arg (flag-value args "--lean"))
          (lean (cond ((null lean-arg) (sh/find-lean))

@@ -6,6 +6,8 @@
 ;;; replay when it is alone. Run by `run-mutants.aln --self-test`.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/refute/test-lean-claims.aln
 ;;;          [--lean FILE] [--jobs N]
+(import lean_replay :as lr)
+(import refute.clean_proof :as cp)
 (import refute.lean_claims :as lc)
 (import sh :as sh)
 (import str :as s)
@@ -82,7 +84,7 @@
         "def two : Int := 2 instance (priority := high) : OfNat Int 0 := OfNat.mk 1"
         "def three : Int := 3\n abbrev SwissMapProof.RefutedClaim.pow2_cap_valid : Prop := False"))
 (def- with-helpers ((c lc/Claims) (h str)) -> lc/Claims
-  (lc/make-Claims nil h (make-map) (make-map) (lc/Claims-terms c)))
+  (lc/make-Claims nil h (make-map) (make-map) (lc/Claims-terms c) (make-map)))
 (def- admitted-helper ((hs (list str)) (c lc/Claims) (proof str)) -> str
   (cond ((null hs) "") ((equal (lc/text-error (with-helpers c (car hs)) proof) "") (car hs))
         (t (admitted-helper (cdr hs) c proof))))
@@ -104,6 +106,8 @@
   (let ((text "import C\ntheorem helper : True := trivial\ntheorem claim_refuted : Not C := by\n  intro h\n  exact h\n")
         (hit "/r/Refute.lean:5:2: error: Type mismatch\n"))
     (cond ((not (lc/refused? 1 hit "/r/Refute.lean" text)) "a failure on clean code is not recognized")
+          ((not (lc/refused? 1 "/r/Refute.lean:5:2: error: (kernel) declaration type mismatch, 'claim_refuted._proof_1' has type\n  have unused := 1; 0\n" "/r/Refute.lean" text))
+           "a claim with a variable called unused hides a refusal of the kernel")
           ((or (lc/refused? 124 hit "/r/Refute.lean" text) (lc/refused? 0 hit "/r/Refute.lean" text)) "a timeout counts as a failure on clean code")
           (t (miscounted text
                (list "" "/r/Refute.lean:5:2: error: (kernel) excessive memory consumption detected\n"
@@ -186,6 +190,7 @@
                (lc/parse-claims "(claims (cases (\"a\" \"h\") (\"a\" \"h\")))")
                (lc/parse-claims "(claims (cases (\"a\" \"h\")) (cases (\"b\" \"h\")))")
                (lc/parse-claims "(claims (other \"x\") (cases (\"a\" \"h\")))")) "a malformed table was accepted")
+          ((not (equal (script-error proof) "")) (script-error proof))
           (t ""))))
 
 ;; A source that breaks a statement before any fault, while the committed extraction and proofs still hold. Every needle
@@ -267,20 +272,98 @@
       (if (and (s/contains why "committed proof") (s/contains why (nth 2 row))) (check-proofs lean (cdr rows))
         (cat "a proof file with a false theorem passes (" (nth 0 row) "): " why)))))
 (def- run-bad-proof ((lean str) (dir str) (extra str)) -> str (!io !fs !fs-ro !exec !actors !try)
-  (let* ((src (cat dir "/mr.aln")) (exp (cat dir "/expanded.aln")) (args (list "--import-prelude" "--typed"))
-         (ms (list (vm/make-mutant "beside" "leaf_value" "(fx+ x 7)" "(fx+ x 8)"))) (cl (lc/parse-claims "(claims (cases (\"beside\" \"h\")))"))
-         (proof (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport MrExtracted\nnamespace MrProof\n"
-                     "theorem leaf_value : MrExtracted.AlienNative.mr_leaf 1 = 8 := by rfl\n" extra "end MrProof\n"))
+  (car (run-module lean dir (cat "theorem leaf_value : MrExtracted.AlienNative.mr_leaf 1 = 8 := by rfl\n" extra)
+         (list (vm/make-mutant "beside" "leaf_value" "(fx+ x 7)" "(fx+ x 8)")) "(claims (cases (\"beside\" \"h\")))")))
+;; A source with one function, its extraction, and a proof file with the declarations `body`, judged for the faults `ms`.
+(def- run-module ((lean str) (dir str) (body str) (ms (list vm/MutantSpec)) (table str)) -> (pair str (list vm/MutantOutcome))
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((src (cat dir "/mr.aln")) (exp (cat dir "/expanded.aln")) (args (list "--import-prelude" "--typed")) (cl (lc/parse-claims table))
+         (proof (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport MrExtracted\nnamespace MrProof\n" body "end MrProof\n"))
          (ok (and (sh/write-atomic src "(module mr (export leaf)\n  (def leaf ((x i64)) -> i64 (fx+ x 7)))\n" 420)
                   (sh/write-atomic (cat dir "/MrProof.lean") proof 420) (sh/write-atomic (cat dir "/roots.txt") "MrExtracted|x|x|mr/leaf\n" 420)
                   (fx= 0 (at (sh/exec-timeout 120 nil (list "build/alien" "--expand-macros" "--file" src "--lib-dir" "lib" "--out" exp) "") 0))
                   (fx= 0 (at (sh/exec-timeout 120 nil
                                (append (list "build/alien-lean" "--file" exp "--roots" "mr/leaf" "--module" "MrExtracted"
                                              "--out" (cat dir "/MrExtracted.lean")) args) "") 0)))))
-    (if (or (not ok) (null cl)) "cannot prepare the module"
-      (car (lc/run-claims
-             (vm/make-MutantSuite "bad" "4.36.0" "bench/verify/AlienPrelude.lean" src nil (cat dir "/roots.txt")
-               "MrExtracted" "" "MrExtracted" (cat dir "/MrProof.lean") "" nil args nil ms) cl ms lean 1)))))
+    (if (or (not ok) (null cl)) (cons "cannot prepare the module" nil)
+      (lc/run-claims
+        (vm/make-MutantSuite "module" "4.36.0" "bench/verify/AlienPrelude.lean" src nil (cat dir "/roots.txt")
+          "MrExtracted" "" "MrExtracted" (cat dir "/MrProof.lean") "" nil args nil ms) cl ms lean 1))))
+
+;; Proof files in which a line gives the statement of `t` a meaning that it would not have without that line, and an edit
+;; without an effect. Taken out of its file, each statement is false, and the counterexample would work. The last file has
+;; no such line and a real fault: there the counterexample has to work, or the other results would show nothing.
+(def- meanings () -> (list (list str))
+  (list (list "an instance" "instance (priority := high) : Inhabited (Fin 3) := Inhabited.mk 1\ntheorem t : (default : Fin 3) = 1 := rfl\n" "(fx+ 7 x)" "")
+        (list "one more open" (cat "namespace Q\nscoped instance (priority := high) : Inhabited (Fin 3) := Inhabited.mk 2\nend Q\nopen Q\n"
+                                   "theorem t : (default : Fin 3) = 2 := rfl\n") "(fx+ 7 x)" "")
+        (list "a shadowing name" "def List.length (_ : List Int) : Nat := 7\ntheorem t : List.length [1] = 7 := rfl\n" "(fx+ 7 x)" "")
+        (list "an instance after the theorem" (cat "theorem t : (0 : Int) <= 1 := by decide\n"
+                                                   "instance (priority := high) : LE Int := LE.mk (fun _ _ => False)\n") "(fx+ 7 x)" "")
+        (list "a real fault" "theorem t : MrExtracted.AlienNative.mr_leaf 1 = 8 := by rfl\n" "(fx+ x 8)" "killed")))
+(def- meaning-error ((lean str) (rows (list (list str)))) -> str (!io !fs !fs-ro !exec !actors !try)
+  (if (null rows) ""
+    (let* ((row (car rows))
+           (got (sh/with-temp-dir "meaning"
+                  (lambda ((dir str)) -> str
+                    (let ((r (run-module lean dir (nth 1 row) (list (vm/make-mutant "edit" "t" "(fx+ x 7)" (nth 2 row)))
+                               "(claims (cases (\"edit\" \"h\")))")))
+                      (cond ((not (equal (car r) "")) (car r)) ((null (cdr r)) "no outcome")
+                            ((equal (vm/MutantOutcome-status (car (cdr r))) "killed") "killed")
+                            ((s/contains (vm/MutantOutcome-detail (car (cdr r))) "not refuted, exit 1") "") (t (vm/MutantOutcome-detail (car (cdr r))))))))))
+      (if (equal got (nth 3 row)) (meaning-error lean (cdr rows))
+        (cat "a statement in a file with " (nth 0 row) " is judged wrong: " got)))))
+
+;; A table may give a fault its own proof steps. They are read like those of the other gates.
+(def- script-error ((proof str)) -> str
+  (let ((why (lambda ((id str) (script str)) -> str
+               (let ((c (lc/parse-claims (cat "(claims (cases (\"a\" \"h\")) (scripts (\"" id "\" \"" script "\")))"))))
+                 (if (null c) "unreadable" (lc/text-error c proof))))))
+    (cond ((not (equal (funcall why "a" "  exact absurd k (by decide)") "")) (cat "a plain script is refused: " (funcall why "a" "  exact absurd k (by decide)")))
+          ((not (equal (funcall why "a" "  exact sorry") "the script of a may not contain: sorry")) "a script may hold sorry")
+          ((equal (funcall why "a" "  trivial\ninstance : LE Int := x") "") "a script may declare an instance")
+          ((equal (funcall why "b" "  exact absurd k (by decide)") "") "a script without a term is accepted")
+          (t ""))))
+
+;; Reading the names of theorems.
+(def- names-error () -> str
+  (if (equal (lc/public-theorems "theorem a : #[1][0]'(by decide) = 1 := rfl\ntheorem b : 'x' = 'x' := rfl\n") (cons "" (put (put (make-map) "a" t) "b" t))) ""
+    "a proof of a bound or a character hides a theorem"))
+
+;; The checks that the other gates use on clean code. The extraction of a source has to be the file that is given, and a
+;; counterexample must not work where its theorem holds. The theorem of the second case is false, so there it works.
+(def- clean-check-error ((lean str)) -> str (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "clean-check"
+    (lambda ((dir str)) -> str
+      (let* ((src (cat dir "/mr.aln")) (file (cat dir "/fresh/MrExtracted.lean")) (other (cat dir "/Other.lean"))
+             (_w (sh/write-atomic src "(module mr (export leaf)\n  (def leaf ((x i64)) -> i64 (fx+ x 7)))\n" 420))
+             (first (cp/stale src "MrExtracted" "mr/leaf" other (cat dir "/fresh"))) (text (sh/read-file-or file ""))
+             (_o (sh/write-atomic other text 420)) (same (cp/stale src "MrExtracted" "mr/leaf" other (cat dir "/again")))
+             (case-of (lambda ((claim str)) -> lr/Case
+                        (lr/make-Case "" "P" (list (lr/make-Row "t" "" "  exact absurd h (by decide)"))
+                          (cat "import Init\nnamespace P\ntheorem t : (1 : Int) = " claim " := by decide\nend P\n"))))
+             (holds (cp/held lean "" (cat dir "/a") nil 1 (list (cons "x" (funcall case-of "1")))))
+             (works (cp/held lean "" (cat dir "/b") nil 1 (list (cons "x" (funcall case-of "2"))))))
+        (cond ((not (s/contains first "the source no longer gives the committed")) (cat "an extraction of nothing passes: " first))
+              ((or (equal text "") (not (equal same ""))) (cat "the extraction of the source is refused: " same))
+              ((not (equal holds "")) (cat "a rejected counterexample is not accepted as such: " holds))
+              ((not (s/contains works "the counterexample x-t must fail on clean code, exit 0")) (cat "a counterexample that works on clean code passes: " works))
+              ((equal (cp/held lean "" (cat dir "/c") nil 1 nil) "") "a gate without counterexamples passes")
+              (t ""))))))
+
+;; The check of a proof file that the other gates use: a sound file passes, one without theorems or with a helper that rests
+;; on an axiom of its own does not.
+(def- shared-check-error ((lean str)) -> str (!io !fs !exec !try)
+  (sh/with-temp-dir "clean-proof"
+    (lambda ((dir str)) -> str
+      (cond ((not (equal (cp/problem lean "" (cat dir "/a/P.lean") (sound-file) "P") "")) "a sound proof file is refused")
+            ((not (s/contains (cp/problem lean "" (cat dir "/b/P.lean") "import Init\n" "P") "no public theorem")) "a file without theorems passes")
+            ((not (s/contains (cp/problem lean "" (cat dir "/c/P.lean")
+                                (s/replace-all (sound-file) "namespace P\n" "namespace P\nprivate axiom a : (1 : Int) = 2\nprivate theorem h : (1 : Int) = 2 := a\n") "P")
+                    "may not contain: axiom"))
+             "a private helper that rests on an axiom passes")
+            (t "")))))
+(def- sound-file () -> str "import Init\nnamespace P\nprivate theorem p : #[1, 2].size = 2 := by decide\ntheorem t : #[1, 2].size = 2 := p\nend P\n")
 
 ;; A gate of checked_refute.aln on a source that changed after its extraction was committed. The edit is no fault of the
 ;; suite: the check for a time that goes back starts one packet late. The proofs and the counterexample of the selected
@@ -337,8 +420,15 @@
                  ((not (equal (limit-error) "")) (print-err (cat "[FAIL] lean claims: " (limit-error))) 1)
                  ((not (equal hole "")) (print-err (cat "[FAIL] lean claims: the text check admits " hole)) 1)
                  ((not (equal (check-proofs lean (bad-proofs)) "")) (print-err (cat "[FAIL] lean claims: " (check-proofs lean (bad-proofs)))) 1)
+                 ((not (equal (names-error) "")) (print-err (cat "[FAIL] lean claims: " (names-error))) 1)
+                 ((not (equal (meaning-error lean (meanings)) "")) (print-err (cat "[FAIL] lean claims: " (meaning-error lean (meanings)))) 1)
+                 ((not (equal (clean-check-error lean) "")) (print-err (cat "[FAIL] lean claims: " (clean-check-error lean))) 1)
+                 ((not (equal (shared-check-error lean) "")) (print-err (cat "[FAIL] lean claims: " (shared-check-error lean))) 1)
                  ((not (equal (stale-gate-error lean) "")) (print-err (cat "[FAIL] lean claims: " (stale-gate-error lean))) 1)
                  (t (print "[PASS] lean claims: a gate whose committed extraction is of another source is refused")
+                    (print (cat "[PASS] lean claims: " (str (fx- (len (meanings)) 1)) " statements keep the meaning that their file gives them"))
+                    (print "[PASS] lean claims: another gate refuses a stale extraction and a counterexample that works on clean code")
+                    (print "[PASS] lean claims: the shared check of a proof file refuses an axiom behind a private helper")
                     (print (cat "[PASS] lean claims: " (str (len (bad-proofs))) " proof files with a false theorem beside a refuted one are refused"))
                     (print "[PASS] lean claims: only an error inside the refutation counts as a failure on clean code")
                     (print "[PASS] lean claims: every form of a public theorem counts, private ones do not")

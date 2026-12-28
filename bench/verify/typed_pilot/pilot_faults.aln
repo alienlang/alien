@@ -3,7 +3,7 @@
   (import lean_replay :as lr)
   (import str :as s)
   (export Fault make-Fault Fault-suite Fault-id Fault-file Fault-old Fault-new Fault-tests Test make-Test Test-name
-          Test-args test part premises base-faults claims rows case-for control-case controls rounding)
+          Test-args test part premises base-faults claims rows case-for rounding)
 
   ;; Keep the declaration list, control checks and reports in the same order.
   (def- (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
@@ -99,62 +99,18 @@
               "(def fse-symbol ((entry i64)) -> i64 (fxand entry 127))"
               (list (test "fse_entry_roundtrip" "128 0 0" 3)))))))
 
-  ;; Find the conclusion colon outside grouped parameters. These headers contain no literal delimiters.
-  (def- colon ((txt str) (i i64) (depth i64)) -> i64
-    (if (or (fx>= i (len txt)) (fx< depth 0)) -1
-      (case (byte txt i)
-        (40 (colon txt (fx+ i 1) (fx+ depth 1))) (41 (colon txt (fx+ i 1) (fx- depth 1)))
-        (58 (if (fx= depth 0) i (colon txt (fx+ i 1) depth)))
-        (else (colon txt (fx+ i 1) depth)))))
-
-  ;; Skip local assignments such as `let bits := ...`; only the proof itself ends the statement.
-  (def- proof-start ((txt str) (i i64)) -> i64
-    (let ((p (string-find txt " :=" i)))
-      (cond ((fx< p 0) -1)
-            ((or (string-eq-at txt p " := by") (string-eq-at txt p " :=\n") (string-eq-at txt p " := bf_of")) p)
-            (else (proof-start txt (fx+ p 3))))))
-
-  ;; Quantify exactly the frozen header. Every such type is checked against its actual declaration on clean code.
-  (def- statement ((src str) (tc Test)) -> str
-    (let* ((head (cat "\ntheorem " (Test-name tc))) (inline (string-find src (cat head " ") 0))
-           (mark (cat head (if (fx< inline 0) "\n" " "))) (loc (string-find src mark 0))
-           (start (fx+ loc (len mark))) (sep (colon src start 0))
-           (end (if (fx< sep 0) -1 (proof-start src (fx+ sep 1)))))
-      (if (or (fx< loc 0) (fx< sep start) (fx<= end sep) (fx>= (string-find src mark start) 0)) ""
-        (let ((args (s/trim (cat (Test-section tc) (sub src start sep)))))
-          (cat (if (fx> (len args) 0) (cat "forall " args ", ") "") (sub src (fx+ sep 1) end))))))
-
-  ;; True when ln starts a declaration that a statement may mention: context lines and definitions, never a proof.
-  (def- context-line? ((ln str)) -> bool
-    (or (s/starts-with ln "import ") (s/starts-with ln "namespace ") (s/starts-with ln "open ")
-        (s/starts-with ln "def ") (s/starts-with ln "private def ") (s/starts-with ln "private abbrev ")))
-
-  ;; Copy whole definitions. A line that starts with neither a blank nor a match arm begins the next declaration.
-  (def- definitions ((lines (list str)) (keep bool) (acc (list str))) -> str
-    (if (null lines) (string-join (reverse acc) "\n")
-      (let* ((ln (car lines)) (more (or (equal ln "") (s/starts-with ln " ") (s/starts-with ln "|")))
-             (k (if more keep (context-line? ln))))
-        (definitions (cdr lines) k (if k (cons ln acc) acc)))))
-
-  ;; No proof lemma can enter a probe's scope. The rounding pilot keeps all its definitions in its first section.
-  (def- preamble ((src str) (suite str)) -> str
-    (if (equal suite "F32Math")
-      (let ((end (string-find src "/-! ## Section 2:" 0))) (if (fx< end 0) "" (sub src 0 end)))
-      (definitions (s/split-lines src) nil nil)))
-
-  ;; The same explicit AVal instance instantiates the universally quantified model, not an extra assumption.
+  ;; One claim, the type of the theorem of that name, and its counterexample. A claim about every model of
+  ;; unmodelled values takes one explicit model as its first argument, not as an extra assumption.
   (def- row ((src str) (tc Test)) -> lr/Row
-    (let* ((stmt (statement src tc))
-           ;; A private abbreviation for a user-defined range has no Decidable instance until unfolded.
-           (range (s/contains stmt "I61"))
+    ;; A private abbreviation for a user-defined range has no Decidable instance until unfolded.
+    (let* ((range (s/contains src "abbrev I61 "))
            (admit (lambda ((txt str)) -> str
-                    (if range (s/replace-all txt "(by decide +kernel)"
-                                "(by first | decide +kernel | unfold I61 inFix61; decide +kernel)") txt)))
-           (model (if (s/starts-with stmt "forall [AValModel]")
-                    " (AValModel.mk (fun _ x => x) (fun _ => false) (fun _ _ => false))" "")))
-      (lr/make-Row (Test-name tc) stmt
-        (cat "  have k := (@h" model " " (funcall admit (Test-args tc)) ")" (funcall admit (Test-proj tc))
-             "\n  revert k\n  try dsimp only\n" (if range "  try unfold I61 inFix61\n" "") "  decide +kernel"))))
+                    (if range (s/replace-all txt "(by decide +kernel)" "(by first | decide +kernel | unfold I61 inFix61; decide +kernel)") txt)))
+           ;; A claim about every model takes the model first. This step alone may fail, so that Lean's error is that of the claim.
+           (model "  try specialize @h (AValModel.mk (fun _ x => x) (fun _ => false) (fun _ _ => false))\n"))
+      (lr/make-Row (Test-name tc) ""
+        (cat (if (s/contains src "AValModel") model "") "  have k := (@h " (funcall admit (Test-args tc)) ")" (funcall admit (Test-proj tc)) "\n"
+             "  revert k\n  try dsimp only\n" (if range "  try unfold I61 inFix61\n" "") "  decide +kernel"))))
 
   ;; The claims that one fault refutes. The baseline and pilot have different source files, so each one's own headers
   ;; count, not a shared model.
@@ -163,23 +119,6 @@
   ;; The public theorems one fault refutes.
   (def claims ((f Fault)) -> (list str) (each (lambda ((tc Test)) (Test-name tc)) (Fault-tests f)))
 
-  ;; Claims of a fault, over the definitions of the proof file and independent of its rejected proofs.
+  ;; Claims of a fault: theorems of the proof file `src`, over the current extraction.
   (def case-for ((src str) (f Fault)) -> lr/Case
-    (lr/make-Case (cat (preamble src (Fault-suite f)) "\nset_option linter.unusedVariables false\n")
-      (cat (Fault-suite f) "TypedPilot") (rows src f) src))
-  ;; A claim that holds, with inputs that refute it once a row before it has changed `AVal.nil`.
-  (def control-case ((src str)) -> lr/Case
-    (case-for src (ziv "control" "" "" (list (test "ziv_low_safe_rejects_invalid_err" "0 Q27" 5)))))
-  ;; The statements against their theorems, in the scope that the refutations use.
-  (def- restated ((rs (list lr/Row))) -> str
-    (if (null rs) ""
-      (cat "example : " (lr/Row-statement (car rs)) " := @" (lr/Row-name (car rs)) "\n" (restated (cdr rs)))))
-
-  ;; Reopen the namespace in the clean module so private abbreviations still have their original meaning.
-  (def controls ((src str) (suite str) (fs (list Fault))) -> str
-    (cat src "\nnamespace " suite "TypedPilot\nopen AlienPrelude AlienTypedPrelude AlienSimp " suite "TypedExtracted\n"
-         "set_option linter.unusedVariables false\n"
-         (string-join (each (lambda ((f Fault))
-           (if (equal (Fault-suite f) suite)
-             (restated (rows src f)) "")) fs) "\n")
-         "\nend " suite "TypedPilot\n")))
+    (lr/make-Case "" (cat (Fault-suite f) "TypedPilot") (rows src f) src)))

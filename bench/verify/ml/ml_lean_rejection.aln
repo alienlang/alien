@@ -1,52 +1,49 @@
-;;; Shared by the serving and launch gates: read a frozen statement from its proof file, accept only a normal rejection
-;;; of the named theorem, and refute the claims of a launch fault.
+;;; Shared by the serving and launch gates: accept only a normal rejection of the named theorem, and refute the claims of
+;;; a launch fault. lean_replay.aln takes every claim from the theorem itself.
 (module ml_lean_rejection
   (import lean_replay :as lr)
+  (import refute.clean_proof :as cp)
   (import sh :as sh)
   (import str :as s)
   (import verify_mutants :as vm)
-  (export rejected? controls? statement model applied-row refute! refute-bridge!)
-
-  ;; Closed statement of public theorem `name`. Both proof files have grouped binders, one `) :` before the conclusion
-  ;; and a final `:= by`. An unknown or repeated name yields text that Lean rejects.
-  (def statement ((src str) (name str)) -> str
-    (let* ((mark (cat "\ntheorem " name " ")) (p (string-find src mark 0)) (a (fx+ p (len mark)))
-           (colon (string-find src ") :" a)) (end (string-find src " := by" a)))
-      (if (or (fx< p 0) (fx<= colon a) (fx<= end colon) (fx>= (string-find src mark a) 0))
-        "MissingServingStatement"
-        (cat "forall " (sub src a (fx+ colon 1)) "," (sub src (fx+ colon 3) end)))))
+  (export rejected? controls? model applied-row refute! refute-bridge! held! all-refuted! clean-proof!)
 
   ;; Bridge theorems hold for every model of unmodelled values, so one concrete model is enough to refute them.
   (def model () -> str (lr/value-model))
 
-  ;; Launch gates: claim `ty` of theorem `name`, for every value model when `inst` is not "", contradicted by the
-  ;; concrete `args`. Reverting the specialized implication makes `decide` check the hypotheses as well.
-  (def applied-row ((name str) (inst str) (ty str) (args str)) -> lr/Row
-    (lr/make-Row name (if (equal inst "") ty (cat "forall " inst (sub ty 7 (len ty))))
-      (cat (if (equal (s/trim args) "") "" (cat "  specialize h" args "\n"))
-           "  revert h\n  try unfold Fix\n  try unfold AlienTypedPrelude.alienInFix61I64\n"
+  ;; Launch gates: the claim of theorem `name`, contradicted by the concrete `args`. Reverting the specialized implication
+  ;; makes `decide` check the hypotheses as well. A claim about every value model takes the one of `model`.
+  (def applied-row ((name str) (args str)) -> lr/Row
+    (lr/make-Row name ""
+      (cat "  have k := h" args "\n  revert k\n  try unfold Fix\n  try unfold AlienTypedPrelude.alienInFix61I64\n"
            "  try unfold AlienTypedPrelude.alienInFix61\n"
            "  decide +kernel")))
-  ;; Refute all rows over the modules in `dir`, or raise an error. `head` is text up to a point in `ns`, cut from `src`.
-  (def refute! ((lean str) (dir str) (src str) (head str) (ns str) (rows (list lr/Row))) -> bool (!fs !exec !try)
-    (let* ((file (cat dir "/Refute.lean")) (c (lr/make-Case head ns rows src)) (e (lr/write-case file c)))
+  ;; No row may refute its claim on clean code: `src` over the clean modules in `dir`. Otherwise raise an error.
+  (def held! ((lean str) (dir str) (src str) (ns str) (rows (list lr/Row))) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let ((why (cp/held lean dir (cat dir "/held") (list "-j1") 4 (list (cons "clean" (lr/make-Case (model) ns rows src))))))
+      (if (equal why "") t (error why))))
+  ;; Raise an error that names the public theorems of proof file `path` without a row. Each of `apps` starts with a name.
+  (def all-refuted! ((path str) (proof str) (apps (list str))) -> bool (!fs-ro !try)
+    (let ((why (cp/unrefuted path proof (heads apps)))) (if (equal why "") t (error why))))
+  (def- heads ((apps (list str))) -> (list str) (if (null apps) nil (cons (car (s/split-ws (car apps))) (heads (cdr apps)))))
+  ;; Refute all rows about the theorems of `src` over the modules in `dir`, or raise an error.
+  (def refute! ((lean str) (dir str) (src str) (ns str) (rows (list lr/Row))) -> bool (!fs !exec !try)
+    (let* ((file (cat dir "/Refute.lean")) (c (lr/make-Case (model) ns rows src)) (e (lr/write-case file c)))
       (if (not (equal e "")) (error (cat "Refute: " e))
         (let* ((r (sh/exec-timeout 900 (list (cons "LEAN_PATH" dir)) (lr/replay-file lean (list "-j1") file) ""))
                (out (cat (at r 1) "\n" (at r 2))))
           (if (and (fx= (at r 0) 0) (vm/check-refute-axioms-ok? out (lr/refuted-names c))) t
             (error (cat "Refute: " out)))))))
 
+  ;; Compile the committed proof module `mod` in `dir`, whose theorems are in a namespace of that name, or raise an error
+  ;; unless each of them is proved from the standard axioms.
+  (def clean-proof! ((lean str) (dir str) (mod str) (proof str)) -> bool (!fs !exec !try)
+    (let ((why (cp/problem lean dir (cat dir "/" mod ".lean") proof mod))) (if (equal why "") t (error (cat mod ": " why)))))
+
   ;; Refute the generated bridge theorem of `name` in the generated module `mixed`, whose two halves come from different
   ;; sources. The claim is that theorem as generated, for all inputs, and `args` are the inputs from the fault, or "".
   (def refute-bridge! ((lean str) (dir str) (mixed str) (ns str) (name str) (args str)) -> bool (!fs !exec !try)
-    (let* ((full (cat name "_aval_bridge")) (mark (cat "\ntheorem " full " "))
-           (p (string-find mixed mark 0)) (a (fx+ p (len mark)))
-           (colon (string-find mixed ":\n" a)) (end (string-find mixed " := by" a)))
-      (if (or (fx< p 0) (fx< colon a) (fx<= end colon)) (error (cat "missing bridge: " full))
-        (let ((binders (s/trim (sub mixed a colon))) (goal (sub mixed (fx+ colon 1) end)))
-          (refute! lean dir mixed (sub mixed 0 (fx+ p 1)) (cat ns ".AlienNative")
-            (list (applied-row full "" (if (equal binders "") goal (cat "forall " binders "," goal))
-                    (cat " " args))))))))
+    (refute! lean dir mixed (cat ns ".AlienNative") (list (applied-row (cat name "_aval_bridge") (cat " " args)))))
 
   ;; A diagnostic anywhere in the replay can invalidate a genuine-looking earlier failure.
   (def- invalid? ((d str)) -> bool

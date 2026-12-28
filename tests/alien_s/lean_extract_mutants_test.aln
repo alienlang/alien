@@ -303,6 +303,56 @@
             (vec "real_fault" "KILLED" "refuted")))
     lean jobs))
 
+;; A section before the theorem with an order of its own, in which nothing is at most anything. It has ended where the
+;; theorem stands, so the theorem still speaks of the usual order, and an edit without an effect leaves it true. A gate that
+;; copies the statement behind a published instance finds it false. The real fault in the same file has to be killed.
+(def- scope-attack ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "scope-attack"
+    (lambda ((dir str)) -> i64
+      (let* ((p (privacy "none")) (file (cat dir "/PrivacySafety.lean")) (txt (sh/read-file-or (lx/Proof-file p) ""))
+             (at0 (string-find txt "\n/-- P1 (Owner-Only Isolation)" 0))
+             (own (cat "\nsection\nlocal instance (priority := high) : LE Int := LE.mk (fun _ _ => False)\nend\n")))
+        (if (or (fx< at0 0) (not (sh/write-atomic file (cat (sub txt 0 at0) own (sub txt at0 (len txt))) 420)))
+          (progn (print "[FAIL] scope attack: no place for the section") 1)
+          (staged (lx/make-Proof file "PrivacySafety" (cons "" "") nil (lx/Proof-helpers p) nil)
+            (list (policy (list (same-id "ended_instance" "(show False from (h 1 0 0 5 5 0 1 0 (by decide) (by decide) (by decide)).2.1)")
+                                (vec "real_fault" "P1_owner_only_requires_owner" "(fx>= id 1)" "(fx>= id 0)" "h 1 0 0 0 0 0 1 0" "valid_id_bounds")) nil))
+            (list (vec "ended_instance" "INVALID" "refutation failed for another reason") (vec "real_fault" "KILLED" "refuted"))
+            lean jobs))))))
+
+;; Text at the end of a proof file, or of a file that it imports, which hides that something false was never proved. Lean
+;; accepts each with exit status 0, and no fault names the theorem. The clean control has to refuse the suite, although the
+;; real fault in its table would be killed.
+(def- hidden-lies () -> (list (tuple str str str))
+  (list (vec "private sorry" "set_option warn.sorry false in\nprivate theorem hidden : (1 : Int) = 2 := sorry\n" "set_option warn.sorry")
+        (vec "kernel off" "theorem forged : (1 : Int) = 2 := by set_option debug.skipKernelTC true in decide +kernel\n" "skipKernelTC")
+        (vec "axiom behind a support theorem" "axiom own : (1 : Int) = 2\ntheorem support : (1 : Int) = 2 := own\n" "axiom")))
+;; A copy of `file` in `dir` with `txt` before the end of its namespace `ns`, or "".
+(def- with-lie ((dir str) (file str) (ns str) (txt str)) -> str (!fs !try)
+  (let* ((old (sh/read-file-or file "")) (at0 (string-find old (cat "\nend " ns) 0)) (new (cat dir "/" (sh/basename file))))
+    (if (and (fx>= at0 0) (sh/write-atomic new (cat (sub old 0 at0) "\n" txt (sub old at0 (len old))) 420)) new "")))
+;; 0 when the clean control refuses this suite and says why, else 1.
+(def- refuses-lie ((l (tuple str str str)) (what str) (p lx/Proof) (ms (list lx/Extract)) (lean str) (jobs i64)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (lx/outcomes p ms nil nil lean jobs
+    (lambda ((why (? str)) (rs (list g/Run))) -> i64
+      (let ((ok (and why (s/contains why ": clean proof: the proof file may not contain: ") (s/contains why (at l 2)))))
+        (print (cat (if ok "[PASS] " "[FAIL] ") (at l 0) " in " what (if ok " refused" (cat ": " (or why (g/outcome-text rs))))))
+        (if ok 0 1)))))
+;; Number of lies in `ls` that a suite accepts, in its proof file and in the file that the interlock proofs import.
+(def- lie-attacks ((ls (list (tuple str str str))) (lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (null ls) 0
+    (let* ((l (car ls)) (bad (sh/with-temp-dir "lie" (lambda ((dir str)) -> i64 (lie-attack l dir lean jobs)))))
+      (fx+ bad (lie-attacks (cdr ls) lean jobs)))))
+(def- lie-attack ((l (tuple str str str)) (dir str) (lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((p (privacy "none")) (q (interlock "none" ""))
+         (own (with-lie dir (lx/Proof-file p) "PrivacySafety" (at l 1))) (part (with-lie dir "bench/verify/interlock/InterlockFsm.lean" "InterlockFsm" (at l 1)))
+         (fault (vec "real_fault" "P1_owner_only_requires_owner" "(fx>= id 1)" "(fx>= id 0)" "h 1 0 0 0 0 0 1 0" "valid_id_bounds"))
+         (frame (vec "real_fault" "extracted_replay_accepts_strictly_fresh" "((fx> seq high-water) 1)" "((fx> seq high-water) 0)" "h 0 0 1" "")))
+    (fx+ (refuses-lie l "the proof file" (lx/make-Proof own "PrivacySafety" (cons "" "") nil (lx/Proof-helpers p) nil) (list (policy (list fault) nil)) lean jobs)
+         (refuses-lie l "an imported file" (lx/make-Proof (lx/Proof-file q) "EmbeddedKitProofs" (cons "" "") (list part) "" nil)
+           (append (other-modules) (list (frames (list frame) nil))) lean jobs))))
+
 ;; Native mutual fuel exhaustion vs fuel-free native leaf kill in the same typed module.
 (def- native-fuel-attacks ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "native-fuel-attack"
@@ -559,7 +609,7 @@
 ;; Run all parts; returns the exit code.
 (def- run-all ((lean str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((ts (tables)) (bad1 (run-tables ts 0)) (bad2 (browser-attacks lean jobs)) (bad3 (frame-attacks lean jobs))
-         (bad4 (fx+ (fx+ (fuel-attacks lean jobs) (fx+ (native-fuel-attacks lean jobs) (native-rev-fuel-attack lean jobs)))
+         (bad4 (fx+ (fx+ (fx+ (fx+ (scope-attack lean jobs) (lie-attacks (hidden-lies) lean jobs)) (fuel-attacks lean jobs)) (fx+ (native-fuel-attacks lean jobs) (native-rev-fuel-attack lean jobs)))
                     (fx+ (pruned-unit) (fx+ (pruned-live lean jobs) (idle-attacks lean jobs))))) (bad5 (fx+ (browser-tables) (signal-stops-suite)))
          (bad (fx+ (fx+ bad1 bad2) (fx+ bad3 (fx+ bad4 bad5)))))
     (print (cat (if (fx= bad 0) "[PASS] " "[FAIL] ") "lean_extract_mutants_test: " (str (fx+ (len ts) 2)) " bad tables refused, their attacks past the table checks judged on the stages, "

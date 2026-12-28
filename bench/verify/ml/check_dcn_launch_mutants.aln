@@ -142,7 +142,7 @@
     (let* ((app (car apps)) (name (car (s/split-ws app))) (sig (signature proof name))
            (rest (rows proof (cdr apps) bridge)))
       (if (eq (not (equal (at sig 0) "")) bridge)
-        (cons (mlr/applied-row name (at sig 0) (at sig 1) (sub app (len name) (len app))) rest)
+        (cons (mlr/applied-row name (sub app (len name) (len app))) rest)
         rest))))
 
 ;; Require distinct, Lean-resolved names and the canonical gate's full count.
@@ -166,13 +166,13 @@
 ;; A clean module must also replay after the last fault.
 (def- replay! ((runner str) (dir str) (lean str) (proof str) (clean str)) -> bool (!fs !exec !try)
   (if (not (equal (extract runner dir) clean)) (error "DCN extraction drift")
-    (and (compile! lean dir "DcnLaunchExtracted" clean) (compile! lean dir "DcnLaunchProofs" proof))))
+    (and (compile! lean dir "DcnLaunchExtracted" clean) (mlr/clean-proof! lean dir "DcnLaunchProofs" proof))))
 
 ;; Compile the fresh mutant and the checked refutations. A bridge divergence
 ;; takes the complete native section from that same fresh extraction.
-(def- refute! ((dir str) (lean str) (proof str) (pre str) (ext str) (claims (list lr/Row))) -> bool (!fs !exec !try)
+(def- refute! ((dir str) (lean str) (proof str) (ext str) (claims (list lr/Row))) -> bool (!fs !exec !try)
   (or (null claims)
-      (and (compile! lean dir "DcnLaunchExtracted" ext) (mlr/refute! lean dir proof pre "DcnLaunchProofs" claims))))
+      (and (compile! lean dir "DcnLaunchExtracted" ext) (mlr/refute! lean dir proof "DcnLaunchProofs" claims))))
 
 ;; The unchanged proofs must also fail inside the indicated declaration, not
 ;; merely somewhere in the module. Only accept an ordinary Lean error exit.
@@ -191,7 +191,7 @@
   (mlr/refute-bridge! lean dir mixed "DcnLaunchExtracted" (cat "ml_cuda_dcn_tc_dyn_dcn_tc_dyn_" name) ""))
 
 ;; Run serially, sharing the three immutable prelude oleans across all cases.
-(def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
+(def- faults! ((runner str) (dir str) (lean str) (proof str) (clean str)
                (ms (list (tuple str str str str (list str))))) -> bool (!io !fs !exec !try)
   (if (null ms) (replay! runner dir lean proof clean)
     (let* ((m (car ms)) (src (mp/locate "." (cat "lib/ml/" (at m 0) ".aln"))) (path (cat dir "/" src)) (original (read-file src))
@@ -200,14 +200,14 @@
            (_r (write-file path original))
            (tag "namespace AlienNative") (mixed (cat (car (s/split-str clean tag)) tag (nth 1 (s/split-str ext tag))))
            (apps (at m 4)) (target (at m 3)))
-      (if (and (not (equal ext clean)) (refute! dir lean proof pre ext (rows proof apps nil))
+      (if (and (not (equal ext clean)) (refute! dir lean proof ext (rows proof apps nil))
                (fails-at-p dir lean proof target)
                (cond
                  ((equal target "dyn_warps") (auto-bridge! lean dir mixed "block"))
                  ((equal target "dyn_stage") (auto-bridge! lean dir mixed "smem_bytes"))
                  ((s/starts-with (at m 1) "(def dcn-tc-dyn-general-block ") (auto-bridge! lean dir mixed "general_block"))
-                 (t (refute! dir lean proof pre mixed (rows proof apps t)))))
-        (progn (print (cat "[KILLED] " target ": " (string-join apps "; "))) (faults! runner dir lean proof pre clean (cdr ms)))
+                 (t (refute! dir lean proof mixed (rows proof apps t)))))
+        (progn (print (cat "[KILLED] " target ": " (string-join apps "; "))) (faults! runner dir lean proof clean (cdr ms)))
         (error (cat "not killed in " target))))))
 
 ;; Seed regular files only, never links back into the checkout.
@@ -216,13 +216,11 @@
     (progn (sh/mkdir-p (sh/dirname (cat dir "/" (car files)))) (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
 
 ;; Build one fresh registry runner, audit the proof census and seed the scratch tree.
-(def- run! ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
-  (let* ((p "bench/verify/ml/DcnLaunchProofs.lean") (proof (read-file p)) (apps (applications (cases)))
+(def- run! ((dir str) (lean str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((p "bench/verify/ml/DcnLaunchProofs.lean") (proof (read-file p)) (apps (applications (cases))) (_all (mlr/all-refuted! p proof apps))
          (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--build-only" "bench/verify/run_verify.aln") ""))
          (runner (s/trim (at r 1))) (scan (sh/exec-cmd (list runner "--scan-lean-file" p) ""))
          (open-names "open AlienPrelude AlienTypedPrelude AlienSimp DcnLaunchExtracted\n")
-         (pre (cat "import DcnLaunchExtracted\nimport AlienSimp\n" open-names
-                   "namespace DcnLaunchProofs\n" (nth 1 (s/split-str (car (s/split-str proof "private theorem")) open-names)) (mlr/model)))
          (clean (read-file "bench/verify/ml/DcnLaunchExtracted.lean")))
     (if (not (and (fx= (at r 0) 0) (fx= (at scan 0) 0) (unique-p apps (map)) (fx= (len apps) 74)
                   (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "DCN claim coverage mismatch")
@@ -238,11 +236,12 @@
         (compile! lean dir "AlienSimp" (read-file "bench/verify/AlienSimp.lean"))
         (replay! runner dir lean proof clean)
         (compile! lean dir "Claims" (cat "import DcnLaunchProofs\nopen DcnLaunchProofs\n" open-names (clean-claims proof apps)))
-        (faults! runner dir lean proof pre clean (cases))
+        (mlr/held! lean dir proof "DcnLaunchProofs" (append (rows proof apps nil) (rows proof apps t)))
+        (faults! runner dir lean proof clean (cases))
         (print (cat "[PASS] DCN launch: " (str (len (cases))) " production faults; " (str (len apps)) " checked claims + 3 generated bridges; 8 wiring faults; clean replay")) 0))))
 
 ;; Honor the same Lean override as the other ML gates.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (lean (cond ((null args) (sh/find-lean))
                      ((and (fx= (len args) 2) (equal (car args) "--lean") (sh/safe-exe-p (nth 1 args))) (nth 1 args))

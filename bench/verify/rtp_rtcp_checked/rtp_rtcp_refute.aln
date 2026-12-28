@@ -213,7 +213,7 @@
        "  rw [witnessErrBufs_eq] at k\n  revert k\n  decide +kernel\n")
      (list "R100_rtp_seq_read_off3"
        "h"
-       "  rw [witnessEncBufs_eq] at k\n  revert k\n  decide +kernel\n")))
+       "  rw [witnessEncBufs_eq] at k\n  dsimp only at k\n  have q := k.2.2.2.2.2\n  revert q\n  decide +kernel\n")))
 
   ;; Fault id, contradicting term, and a script where evaluation alone does not settle it.
   (def cases () -> (list (list str)) (append (cases-a) (cases-b))))

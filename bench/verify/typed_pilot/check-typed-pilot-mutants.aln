@@ -6,6 +6,7 @@
 (import pilot_more_faults :as pm)
 (import verify_mutants :as vm)
 (import lean_replay :as lr)
+(import refute.clean_proof :as cp)
 (import sh :as sh)
 (import str :as s)
 
@@ -63,8 +64,7 @@
              (if (and (fx= (at r 0) 0) (not (s/contains (cat (at r 1) (at r 2)) "sorry")))
                (preludes ctx (cdr mods)) (fail (cat name ": " (at r 1) (at r 2)))))))))
 
-;; Stage the exact extraction and proof used by each job, for one fault or for none. The clean control additionally
-;; typechecks each frozen claim.
+;; Stage the exact extraction and proof used by each job, for one fault or for none.
 (def- stage ((ctx Context) (suite str) (id str) (faults (list pf/Fault))) -> bool (!io !fs !try)
   (let* ((dir (cat (Context-work ctx) "/" id)) (mod (extracted suite))
          (src (sh/read-file-or (source ctx (pilot suite)) "")) (ext (sh/read-file-or (source ctx mod) ""))
@@ -72,7 +72,7 @@
     (or (and (fx> (len src) 0) (fx> (len ext) 0) (sh/mkdir-p dir)
              (or (null faults) (not (equal ext (sh/read-file-or base ""))))
              (sh/write-atomic (cat dir "/" mod ".lean") ext 420)
-             (sh/write-atomic (cat dir "/Proof.lean") (if (null faults) (pf/controls src suite (all-faults)) src) 420)
+             (sh/write-atomic (cat dir "/Proof.lean") src 420)
              (or (null faults) (equal (lr/write-case (cat dir "/Probe.lean") (pf/case-for src (car faults))) "")))
         (fail (cat id ": unchanged, missing or unwritable extraction or proof, or refused claims")))))
 
@@ -168,8 +168,12 @@
   (if (pairp suites)
     (let ((lines (s/split-lines (sh/read-file-or (source ctx (pilot (car suites))) ""))))
       (covered? ctx fs (cdr suites) (append (public-names (car suites) lines) acc)))
-    (or (equal (s/sort-strings acc) (s/sort-strings (append (refuted fs) (each-in "ZstdFse" (support)))))
-        (fail "the fault catalog and the support list do not match the public theorems"))))
+    (let ((known (append (refuted fs) (each-in "ZstdFse" (support)))))
+      (or (equal (s/sort-strings acc) (s/sort-strings known))
+          (fail (cat "the fault catalog and the support list do not match the public theorems. Without a fault: "
+                     (string-join (apart acc known) ", ") ". Not in the files: " (string-join (apart known acc) ", ")))))))
+(def- apart ((xs (list str)) (ys (list str))) -> (list str)
+  (cond ((null xs) nil) ((member (car xs) ys) (apart (cdr xs) ys)) (t (cons (car xs) (apart (cdr xs) ys)))))
 
 ;; Only a clean kernel refutation of each named statement contributes to the count.
 (def- names-of ((ctx Context) (f pf/Fault)) -> (list str) (!fs-ro !try)
@@ -184,12 +188,24 @@
                     (audit ctx (cdr fs) (cdr rs) (fx+ n (length names))))
              (fail (cat "no refutation for " (at r 0) ": " (s/trunc out 1500 "..."))))))))
 
-;; A row that redefines `AVal.nil` for the claim after it must be refused, with and without the check of its text.
-(def- hijack-refused? ((ctx Context)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((work (Context-work ctx))
-         (e (lr/hijack-error (Context-lean ctx) (cat work "/clean-F32Math:" work "/pre") (cat work "/hijack")
-              (pf/control-case (sh/read-file-or (source ctx (pilot "F32Math")) "")) " abbrev AVal.nil := AVal.int 7\n")))
-    (or (equal e "") (fail e))))
+;; No counterexample may work on clean code.
+(def- held? ((ctx Context) (suites (list str))) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (or (null suites)
+      (let* ((s (car suites)) (work (Context-work ctx)) (src (sh/read-file-or (source ctx (pilot s)) ""))
+             (e (cp/held (Context-lean ctx) (cat work "/clean-" s ":" work "/pre") (cat work "/held-" s) (list "-j1") (Context-jobs ctx)
+                  (cases-of src s (all-faults)))))
+        (and (or (equal e "") (fail (cat s ": " e))) (held? ctx (cdr suites))))))
+(def- cases-of ((src str) (suite str) (fs (list pf/Fault))) -> (list (pair str lr/Case))
+  (cond ((null fs) nil) ((not (equal (pf/Fault-suite (car fs)) suite)) (cases-of src suite (cdr fs)))
+        (else (cons (cons (pf/Fault-id (car fs)) (pf/case-for src (car fs))) (cases-of src suite (cdr fs))))))
+
+;; Every public theorem must be proved from the standard axioms, whether or not a fault refutes it.
+(def- proofs-hold? ((ctx Context) (suites (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (or (null suites)
+      (let* ((s (car suites)) (work (Context-work ctx)) (ns (cat s "TypedPilot"))
+             (e (cp/problem (Context-lean ctx) (cat work "/clean-" s ":" work "/pre") (cat work "/proof-" s "/" ns ".lean")
+                  (sh/read-file-or (source ctx (pilot s)) "") ns)))
+        (and (or (equal e "") (fail (cat s ": " e))) (proofs-hold? ctx (cdr suites))))))
 
 ;; Check the frozen proof separately from the counterexamples. A broken helper alone is insufficient.
 (def- run ((ctx Context) (candidate str)) -> bool (!io !fs !fs-ro !exec !try !actors)
@@ -200,8 +216,8 @@
          (sh/mkdir-p (cat (Context-work ctx) "/pre"))
          (preludes ctx (list "AlienPrelude" "AlienTypedPrelude" "AlienSimp"))
          (let ((e (lr/self-test (Context-lean ctx) (Context-work ctx)))) (or (equal e "") (fail e)))
-         (check c1 (sh/run-parallel n c1) nil) (check c2 (sh/run-parallel n c2) nil)
-         (hijack-refused? ctx) (prepare ctx fs) (check m1 (sh/run-parallel n m1) nil)
+         (check c1 (sh/run-parallel n c1) nil) (check c2 (sh/run-parallel n c2) nil) (proofs-hold? ctx suites)
+         (held? ctx suites) (prepare ctx fs) (check m1 (sh/run-parallel n m1) nil)
          (check m2 (sh/run-parallel n m2) t) (audit ctx fs (sh/run-parallel n m3) 0))))
 
 ;; Use the same candidate/trusted-root split as verify-typed-pilot's existing freshness and parity checks.

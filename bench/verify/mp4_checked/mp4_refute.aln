@@ -1,9 +1,9 @@
-;;; Kernel counterexamples for the MP4 production mutants. Only specialize the claim in the proof file;
-;;; never import a failed proof or infer a counterexample from the failure of a private helper.
+;;; Kernel counterexamples for the MP4 production mutants. They only specialize the claim, which lean_replay.aln takes
+;;; from the theorem itself, and never infer a kill from the failure of a private helper.
 (module mp4_refute
   (import lean_replay :as lr)
   (import str :as s)
-  (export case-for claim-of)
+  (export case-for)
 
   ;; Project the indicated conjunct of a specialized theorem, counting from one.
   (def- part ((args str) (k i64)) -> str
@@ -122,38 +122,19 @@
       (88 "((h [] (List.replicate 152 0) 0 0 0).2.2 rfl (by decide +kernel)).2")
       (89 "(h [7] (List.replicate 156 170) 0 1 0).2.1 153 (by decide) (by decide)") (else "")))
 
-  ;; One claim over the extraction, after `defs`, committed text that its proof needs.
-  (def- claim-case ((src str) (defs str) (name str) (stmt str) (tactics str)) -> lr/Case
-    (lr/make-Case (cat "import Mp4CheckedExtracted\nnamespace Mp4CheckedProof\n"
-                       "open AlienPrelude AlienTypedPrelude Mp4CheckedExtracted\n" defs)
-      "Mp4CheckedProof" (list (lr/make-Row name stmt tactics)) src))
+  ;; The first line of a witness proof names the lists that its chosen buffers are equal to.
+  (def- choices ((src str) (name str)) -> str
+    (let* ((p (string-find src (cat "\ntheorem " name) 0)) (r (string-find src "\n  rw [show witness_mp4_" p)) (e (string-find src "\n" (fx+ r 1))))
+      (if (or (fx< p 0) (fx< r p) (fx< e r)) "" (sub src r e))))
 
-
-  ;; Reuse the proof's private input declarations and choice equation, not its proof of the claim.
-  (def- ground ((src str) (name str) (start i64) (stop i64) (body str)) -> lr/Case
-    (let* ((p (s/last-index-of (sub src 0 start) "\nprivate theorem witness_mp4_"))
-           (q (string-find src "\n/--" p)) (r (string-find src "\n  rw [show witness_mp4_" stop))
-           (e (string-find src "\n" (fx+ r 1))))
-      (if (and (fx>= p 0) (fx< p q) (fx< q start) (fx< stop r) (fx< r e))
-        (claim-case src (sub src p q) name body (cat "  revert h" (sub src r e) "\n  decide +kernel"))
-        (claim-case src "" name "" ""))))
-
-  ;; Detect the proof delimiter, not a local let-binding. The two supported layouts are checked on the clean file.
-  (def- case-at ((src str) (name str) (i i64)) -> lr/Case
-    (let* ((mark (cat "\ntheorem " name)) (p (string-find src mark 0)) (b (fx+ p (len mark)))
-           (sep (string-find src " :\n" b)) (q (string-find src " := by\n" sep))
-           (short (string-find src " :=\n" sep)) (end (if (and (fx> short sep) (fx< short q)) short q)))
-      (if (or (fx< p 0) (fx< sep b) (fx<= end sep) (fx>= (string-find src mark b) 0)) (claim-case src "" name "" "")
-        (let ((goal (sub src (fx+ sep 2) end))
-              ;; The copy loop's nonnegativity premise is implicit in omega's proof terms.
-              (args (s/replace-all (s/trim (sub src b sep)) "(hi :" "(_hi :")))
-          (if (fx>= i 90) (ground src name p end goal)
-            (let ((term (cond ((fx<= i 25) (scalar i)) ((fx<= i 53) (framing i)) ((fx<= i 65) (tables i))
-                              ((fx<= i 79) (tree i)) (else (encoder i)))))
-              (claim-case src "" name (cat "forall " args "," goal) (cat "  have k := " term "\n  revert k\n  decide +kernel"))))))))
-
-  ;; The claim that a mutant refutes. Without a statement or a counterexample the case is empty, and `write-case` refuses it.
+  ;; The claim that a mutant refutes is the type of the theorem in the proof file `src`. Without a counterexample the row
+  ;; is empty, and `write-case` refuses it.
   (def case-for ((src str) (name str) (label str)) -> lr/Case
-    (case-at src name (int (sub label 1 (string-find label "_" 0)))))
-  ;; Its statement.
-  (def claim-of ((c lr/Case)) -> str (lr/Row-statement (car (lr/Case-rows c)))))
+    (let* ((i (int (sub label 1 (string-find label "_" 0))))
+           (term (cond ((fx<= i 25) (scalar i)) ((fx<= i 53) (framing i)) ((fx<= i 65) (tables i))
+                       ((fx<= i 79) (tree i)) (else (encoder i)))))
+      (lr/make-Case "" "Mp4CheckedProof"
+        (list (lr/make-Row name ""
+                (cond ((fx>= i 90) (cat "  revert h" (choices src name) "\n  decide +kernel"))
+                      ((equal term "") "") (else (cat "  have k := " term "\n  revert k\n  decide +kernel")))))
+        src))))

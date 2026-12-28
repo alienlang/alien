@@ -1,7 +1,7 @@
 ;;; Snapshots, parallel jobs, the clean baseline, and mutant preparation and batches for the Lean mutant harness.
 
 (module lean_mutant.jobs
-  (export read-rel read-contract read-sources put-file start-proof finish-proof slice-path case-dir read-regen file-job refute-job run-jobs result-of audited target-thms first-failure compile-base clean-extraction contract-thms put-clean-proof full-proof-error slice-error clean-refute-error replay-error put-controls prepare prepare-twins write-slices jobs-for write-sealed checker-batch compile-batch verdict-batch audit-batch)
+  (export read-rel read-contract read-sources put-file start-proof finish-proof slice-path case-dir read-regen file-job refute-job run-jobs result-of audited target-thms first-failure compile-base clean-extraction contract-thms put-clean-proof full-proof-error slice-error clean-refute-error replay-error put-controls prepare prepare-twins write-slices jobs-for write-sealed write-ties tied-batch tie-batch checker-batch compile-batch verdict-batch audit-batch)
   (import lean_mutant.model :only (Suite Case Ctx JobResult Results))
   (import lean_mutant.jobs_mods.snapshots :as m1)
   (import lean_mutant.jobs_mods.execution :as m2)
@@ -98,6 +98,15 @@
 
   ;; Forwards write-sealed to the batches module.
   (def write-sealed ((ctx Ctx) (cs (list Case))) -> i64 (!fs !fs-ro !try) (m5/write-sealed ctx cs))
+
+  ;; Forwards write-ties to the batches module.
+  (def write-ties ((ctx Ctx) (cs (list Case))) -> bool (!fs !try) (m5/write-ties ctx cs))
+
+  ;; Forwards tied-batch to the batches module.
+  (def tied-batch ((ctx Ctx) (cs (list Case))) -> (list any) (m5/tied-batch ctx cs))
+
+  ;; Forwards tie-batch to the batches module.
+  (def tie-batch ((ctx Ctx) (cs (list Case))) -> (list any) (m5/tie-batch ctx cs))
 
   ;; Forwards checker-batch to the batches module.
   (def checker-batch ((ctx Ctx) (cs (list Case))) -> (list any) (m5/checker-batch ctx cs))

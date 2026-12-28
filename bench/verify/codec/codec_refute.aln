@@ -1,44 +1,10 @@
-;;; Attach checked contradictions of the public statements to the codec's existing concrete oracle pairs.
+;;; Counterexamples of the codec gate: one table for its public theorems, which checked_refute.aln judges, and one
+;;; contradiction for each oracle of the gate, an equation about the edited function at one point.
 (module codec_refute
   (import lean_replay :as lr)
   (import verify_mutants :as vm)
   (import str :as s)
-  (export head head-error with-claims rows control-rows oracle-error)
-
-  ;; Reuse the exact proof-side specifications, including the termination proof for the wire decoder.
-  ;; These are consecutive declaration blocks, not copies of the implementation under test.
-  (def- block ((src str) (a str) (b str)) -> str
-    (let* ((lo (string-find src (cat "\n" a) 0)) (hi (if (fx< lo 0) -1 (string-find src (cat "\n" b) (fx+ lo 1)))))
-      (if (and (fx>= lo 0) (fx> hi lo)) (sub src lo hi) "\n#check MissingCodecSpecification\n")))
-
-  ;; Supply the dependencies used by the public types, but no theorem about production behavior.
-  (def- definitions ((src str)) -> str
-    ;; Keep the original linter scope: the equation names are consumed by the decoder termination proof.
-    (cat (block src "set_option linter.unusedVariables " "private theorem ")
-         (block src "def copyMatchBytewise " "private theorem ")
-         (block src "def lz4ExtList " "private theorem ")
-         (block src "def lz4SeqBytes " "private theorem ")
-         (block src "def lz4ReadExt " "private theorem ")
-         (block src "private theorem lz4ReadExt_lt " "private theorem ")
-         (block src "def lz4PlanBytes " "private theorem ")
-         (block src "def rfc8878Dist " "theorem ") "\n"))
-
-  ;; The only top-level term proof here is the periodicity theorem. Do not stop at let-bindings in a type.
-  (def- claim ((src str) (name str)) -> str
-    (let* ((mark (cat "\ntheorem " name " ")) (p (string-find src mark 0)) (start (fx+ p (len mark)))
-           (term (equal name "extracted_bytes_match_periodic_exact"))
-           (stop (string-find src (if term " :=\n" " := by") start)))
-      (if (or (fx< p 0) (fx<= stop start) (fx>= (string-find src mark start) 0)) "MissingCodecClaim"
-        (let* ((hdr (sub src start stop)) (sep (string-find hdr ") :\n" 0)))
-          (cond ((s/starts-with hdr ":") (sub hdr 1 (len hdr)))
-                ((s/starts-with hdr "[AValModel] :") (cat "forall [AValModel]," (sub hdr 13 (len hdr))))
-                ((fx< sep 0) "MissingCodecBinders")
-                (else (cat "forall " (sub hdr 0 (fx+ sep 1)) "," (sub hdr (fx+ sep 3) (len hdr)))))))))
-
-  ;; One claim and the term that applies it to concrete inputs, with what else the tactics need first.
-  (def- refute ((src str) (name str) (term str)) -> (list lr/Row) (refute-after src name "" term))
-  (def- refute-after ((src str) (name str) (before str) (term str)) -> (list lr/Row)
-    (list (lr/make-Row name (claim src name) (cat before "  have k := " term "\n  revert k\n  decide +kernel"))))
+  (export with-points public-rows oracle-error control-rows)
 
   ;; The table states what the edited function returns at the point of the oracle, as `theorem X : statement := by proof`.
   ;; Those two parts, and the statement of the oracle, which says what the shipped function returns.
@@ -47,7 +13,6 @@
       (if (or (fx< i 0) (fx< j i)) "MissingCodecPoint" (sub txt (fx+ i 3) j))))
   (def- proved ((txt str)) -> str (let ((j (string-find txt " := by " 0))) (if (fx< j 0) "" (sub txt (fx+ j 7) (len txt)))))
   ;; Both values of the function at that point, as a refutation of the oracle. Its own claim quantifies the value model.
-  ;; The oracle is text of the table, so it never shares a module with the claim of a theorem.
   (def- point ((m vm/MutantSpec)) -> (list lr/Row)
     (let* ((ora (vm/MutantSpec-oracle m)) (ref (vm/MutantSpec-refute m)) (model (s/contains ora " [AValModel] :"))
            (one " (AValModel.mk (fun _ x => x) (fun _ => false) (fun _ _ => false))"))
@@ -56,86 +21,51 @@
                 (cat "  have r : " (if model (cat "forall [AValModel], " (stated ref) " := by intro i; ") (cat (stated ref) " := by "))
                      (proved ref) "\n  have a := " (if model (cat "@h" one) "h") "\n  have b := " (if model (cat "@r" one) "r")
                      "\n  rw [a] at b\n  revert b\n  decide"))))))
-
-  ;; Distinguish a concrete bad-token example from the quantified match and sequence guarantees.
-  (def- witnesses ((src str) (id str) (ref str)) -> (list lr/Row)
-    (let ((range "(by intro b hb; change Membership.mem (_ : List Int) b at hb; simp at hb; omega)")
-          (d " (by decide +kernel)"))
-      (cond
-        ((equal id "M1")
-         (append (refute src "extracted_check_match_meta_iff" "h 16 8 0 4 65535 4 16")
-              (refute src "extracted_bad_tokens_rejected" "h.1")))
-        ((equal id "M4")
-         (refute src "aval_check_lit_span_no_wrap"
-           "@h (AValModel.mk (fun _ x => x) (fun _ => false) (fun _ _ => false))"))
-        ((equal id "M6")
-         (append (refute src "extracted_bytes_match_periodic_exact"
-                (cat "h [65,66] " range " 1 1 1" (s/repeat d 4)))
-              (refute src "extracted_check_seq_token_preserves_prefix"
-                (cat "h [65,66] " range " 1 0 1 1 4 1 4" d))))
-        ((equal id "M8")
-         (refute src "lz4_wire_roundtrip_exact"
-           (cat "h (List.replicate 16 65) [4,4,8,4,0,0] 2 " range d)))
-        ((equal id "M11") (refute src "extracted_lz4_write_ext_255_nonzero" "h"))
-        ((equal id "M12")
-         (refute-after src "extracted_zstd_atomic_step_rfc8878" (cat "  have r : " (stated ref) " := by " (proved ref) "\n")
-           (cat "h [65,65,65,65] " range " 0 1 4 3 1 4 8 1024 1025 1\n  dsimp only at k\n  rw [r] at k")))
-        ((equal id "M13")
-         (append (refute src "extracted_zstd_resolve_dist_rfc8878" "h 1 0 1 4 8")
-              (refute src "extracted_zstd_resolve_dist_nonpos_zero" (cat "h 1 0 1 4 8" d))))
-        ((equal id "M16") (refute src "extracted_check_lit_span_iff" "h 8 7 1"))
-        ((equal id "M17")
-         (refute src "extracted_lz4_size_exact_and_bounded" (cat "h [65] [1,0,0] 1 " range d d)))
-        (else nil))))
-
-  ;; A refutation of the whole claim may require more roots than the original point oracle.
-  (def- bind-claims ((src str) (ms (list vm/MutantSpec))) -> (list vm/MutantSpec)
+  ;; The mutants with those rows in place of the text of the table.
+  (def with-points ((ms (list vm/MutantSpec))) -> (list vm/MutantSpec)
     (if (null ms) nil
-      (let* ((m (car ms)) (id (vm/MutantSpec-id m)) (claims (witnesses src id (vm/MutantSpec-refute m))))
-        (cons (vm/make-MutantSpec id (vm/MutantSpec-target-thm m) (vm/MutantSpec-edits m) (if (null claims) (vm/MutantSpec-roots m) "")
-                (vm/MutantSpec-oracle m) (lr/rows-text (if (null claims) (point m) claims)))
-              (bind-claims src (cdr ms))))))
+      (let* ((m (car ms)) (rows (point m)))
+        (cons (vm/make-MutantSpec (vm/MutantSpec-id m) (vm/MutantSpec-target-thm m) (vm/MutantSpec-edits m) (vm/MutantSpec-roots m)
+                (vm/MutantSpec-oracle m) (if (null rows) "" (lr/rows-text rows)))
+              (with-points (cdr ms))))))
 
-  ;; What every claim of the gate stands behind: the definitions `wire` of the gate, which hold the imports, and the
-  ;; specifications of the proof file, for the public claims. No row brings text of its own.
-  (def head ((wire str) (src str)) -> str (cat wire (definitions src)))
-  ;; Why the specifications do not stand word for word in the proof file, or "".
-  (def head-error ((src str)) -> str
-    (lr/case-error (lr/make-Case (cat "import CodecEmitExtracted\n" (definitions src)) "" (list (lr/make-Row "x" "True" "  exact h")) src)))
+  ;; Fault, public theorem and the term that contradicts it. The oracles are concrete bad tokens. These are the quantified
+  ;; match and sequence guarantees.
+  (def- witnesses () -> (list (list str))
+    (list (list "M1" "extracted_check_match_meta_iff" "h 16 8 0 4 65535 4 16")
+          (list "M1" "extracted_bad_tokens_rejected" "h.1")
+          (list "M4" "aval_check_lit_span_no_wrap" "h")
+          (list "M6" "extracted_bytes_match_periodic_exact" "h [65,66]! 1 1 1!!!!")
+          (list "M6" "extracted_check_seq_token_preserves_prefix" "h [65,66]! 1 0 1 1 4 1 4!")
+          (list "M8" "lz4_wire_roundtrip_exact" "h (List.replicate 16 65) [4,4,8,4,0,0] 2!!")
+          (list "M11" "extracted_lz4_write_ext_255_nonzero" "h")
+          (list "M12" "extracted_zstd_atomic_step_rfc8878" "h [65,65,65,65]! 0 1 4 3 1 4 8 1024 1025 1")
+          (list "M13" "extracted_zstd_resolve_dist_rfc8878" "h 1 0 1 4 8")
+          (list "M13" "extracted_zstd_resolve_dist_nonpos_zero" "h 1 0 1 4 8!")
+          (list "M16" "extracted_check_lit_span_iff" "h 8 7 1")
+          (list "M17" "extracted_lz4_size_exact_and_bounded" "h [65] [1,0,0] 1!!!")))
+  (def- edit-of ((id str) (ms (list vm/MutantSpec))) -> (? vm/MutantEdit)
+    (cond ((null ms) nil) ((equal (vm/MutantSpec-id (car ms)) id) (car (vm/MutantSpec-edits (car ms)))) (t (edit-of id (cdr ms)))))
+  (def- each-row ((ws (list (list str))) (ms (list vm/MutantSpec))) -> (list (list str))
+    (if (null ws) nil
+      (let* ((w (car ws)) (e (edit-of (car w) ms)))
+        (cons (list (cat (car w) "_" (nth 1 w)) (nth 1 w) "" (if e (vm/MutantEdit-needle e) "") (if e (vm/MutantEdit-repl e) "") (nth 2 w))
+              (each-row (cdr ws) ms)))))
+  ;; Rows for `run-public`. Two faults are here only: one rejects a valid final byte, one overestimates a token by a byte.
+  (def public-rows ((ms (list vm/MutantSpec))) -> (list (list str))
+    (each-row (witnesses)
+      (append ms (list (vm/make-mutant "M16" "" "(<= lit-len (- n pos))" "(< lit-len (- n pos))")
+                       (vm/make-mutant "M17" "" "(base (+ (+ 1 ll-ext) ll))" "(base (+ (+ 2 ll-ext) ll))")))))
 
-  ;; Control: an oracle that ends early and then redefines `<=` must be refused, and no mutant may refute its oracle beside
-  ;; a public claim. "" when both hold.
-  (def oracle-error ((ms (list vm/MutantSpec))) -> str
+  ;; A claim that holds, with inputs that refute it once a row before it has changed the literal 0.
+  (def control-rows () -> (list lr/Row)
+    (list (lr/make-Row "resolve" "codec_emit_zstd_resolve_dist_typed 1 (-1) 1 4 8 = 0" "  have k := h\n  revert k\n  decide +kernel")))
+  ;; Control: an oracle that ends early and then redefines `<=` must be refused. "" when it is.
+  (def oracle-error () -> str
     (let ((evil (vm/make-oracle-mutant "M13" "kill_m13" "" "" ""
                   (cat "theorem kill_m13: codec_emit_zstd_resolve_dist_typed 1 0 1 4 8 = 0 := rfl -- : "
                        "codec_emit_zstd_resolve_dist_typed 1 0 1 4 8 = 0\n"
                        " instance (priority := high) : LE Int := LE.mk (fun _ _ => True)\n"
                        " instance (priority := high) (a b : Int) : Decidable (a <= b) := isTrue trivial -- := by rfl")
                   "theorem refute_m13 : codec_emit_zstd_resolve_dist_typed 1 0 1 4 8 = 8 := by rfl")))
-      (cond ((equal (lr/case-error (lr/make-Case "import MutantExtracted\n" "" (point evil) "")) "") "an oracle with a declaration is accepted")
-            ((mixed? ms) "a table equation stands beside a public claim")
-            (t ""))))
-  (def- mixed? ((ms (list vm/MutantSpec))) -> bool
-    (and (pairp ms)
-         (let ((rs (lr/text-rows (vm/MutantSpec-refute (car ms)))))
-           (or (not (fx= (length (public (vm/MutantSpec-target-thm (car ms)) rs)) (if (named? (vm/MutantSpec-target-thm (car ms)) rs) 0 (length rs))))
-               (mixed? (cdr ms))))))
-  (def- named? ((name str) (rs (list lr/Row))) -> bool
-    (and (pairp rs) (or (equal (lr/Row-name (car rs)) name) (named? name (cdr rs)))))
-
-  ;; The rows that refute a public theorem. The others refute the oracle of their own mutant.
-  (def rows ((ms (list vm/MutantSpec))) -> (list lr/Row)
-    (if (null ms) nil
-      (append (public (vm/MutantSpec-target-thm (car ms)) (lr/text-rows (vm/MutantSpec-refute (car ms)))) (rows (cdr ms)))))
-  (def- public ((point str) (rs (list lr/Row))) -> (list lr/Row)
-    (cond ((null rs) nil) ((equal (lr/Row-name (car rs)) point) (public point (cdr rs))) (t (cons (car rs) (public point (cdr rs))))))
-  ;; A claim that holds, with inputs that refute it once a row before it has changed the literal 0.
-  (def control-rows ((src str)) -> (list lr/Row) (refute src "extracted_zstd_resolve_dist_nonpos_zero" "h 1 (-1) 1 4 8 (by decide +kernel)"))
-
-  ;; Reject a valid final byte, or overestimate the token size by one byte. Neither is an overflow oracle.
-  (def with-claims ((src str) (ms (list vm/MutantSpec))) -> (list vm/MutantSpec)
-    (bind-claims src (append ms
-      (list (vm/make-oracle-mutant "M16" "literal_endpoint" "" "(<= lit-len (- n pos))" "(< lit-len (- n pos))"
-              "theorem literal_endpoint : codec_emit_check_lit_span_typed 8 7 1 = true := by rfl" "")
-            (vm/make-oracle-mutant "M17" "token_size" "" "(base (+ (+ 1 ll-ext) ll))" "(base (+ (+ 2 ll-ext) ll))"
-              "theorem token_size : codec_emit_lz4_seq_size_typed 1 0 = 2 := by rfl" ""))))))
+      (if (equal (lr/case-error (lr/make-Case "import MutantExtracted\n" "" (point evil) "")) "") "an oracle with a declaration is accepted" ""))))

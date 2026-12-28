@@ -524,7 +524,7 @@
            (args (sub app (len name) (len app)))
            (rest (rows proof (cdr apps) bridge)))
       (if (eq (s/ends-with name "_bridge") bridge)
-        (cons (mlr/applied-row name (at sig 0) (at sig 1) args) rest)
+        (cons (mlr/applied-row name args) rest)
         rest))))
 
 ;; Require distinct, Lean-resolved names and the canonical gate's full count.
@@ -551,13 +551,13 @@
 ;; A clean module must also replay after the last fault.
 (def- replay! ((runner str) (dir str) (lean str) (proof str) (clean str)) -> bool (!fs !exec !try)
   (if (not (equal (extract runner dir) clean)) (error "FlashAttention extraction drift")
-    (and (compile! lean dir "FlashAttnLaunchExtracted" clean) (compile! lean dir "FlashAttnLaunchProofs" proof))))
+    (and (compile! lean dir "FlashAttnLaunchExtracted" clean) (mlr/clean-proof! lean dir "FlashAttnLaunchProofs" proof))))
 
 ;; Compile the fresh mutant and the checked refutations. A bridge divergence
 ;; takes the complete native section from that same fresh extraction.
-(def- refute! ((dir str) (lean str) (proof str) (pre str) (ext str) (claims (list lr/Row))) -> bool (!fs !exec !try)
+(def- refute! ((dir str) (lean str) (proof str) (ext str) (claims (list lr/Row))) -> bool (!fs !exec !try)
   (or (null claims)
-      (and (compile! lean dir "FlashAttnLaunchExtracted" ext) (mlr/refute! lean dir proof pre "FlashAttnLaunchProofs" claims))))
+      (and (compile! lean dir "FlashAttnLaunchExtracted" ext) (mlr/refute! lean dir proof "FlashAttnLaunchProofs" claims))))
 
 ;; The unchanged proofs must also fail inside the indicated declaration, not
 ;; merely somewhere in the module. Only accept an ordinary Lean error exit.
@@ -576,7 +576,7 @@
   (mlr/refute-bridge! lean dir mixed "FlashAttnLaunchExtracted" "ml_cuda_flash_attn_plan_ln_bwd_nb" ""))
 
 ;; Every row has to change a live plan or admission result as well as a checked proposition.
-(def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
+(def- faults! ((runner str) (dir str) (lean str) (proof str) (clean str)
                (ms (list (tuple str str str str str (list str))))) -> bool (!io !fs !exec !try)
   (if (null ms) (and (clean! dir) (replay! runner dir lean proof clean))
     (let* ((m (car ms)) (src (mp/locate "." (cat "lib/ml/" (at m 0) ".aln"))) (path (cat dir "/" src)) (original (read-file src))
@@ -584,11 +584,11 @@
            (ext (extract runner dir)) (_r (write-file path original)) (tag "namespace AlienNative")
            (mixed (cat (car (s/split-str clean tag)) tag (nth 1 (s/split-str ext tag))))
            (apps (at m 5)) (target (at m 4)))
-      (if (and (not (equal ext clean)) (refute! dir lean proof pre ext (rows proof apps nil))
+      (if (and (not (equal ext clean)) (refute! dir lean proof ext (rows proof apps nil))
                (fails-at-p dir lean proof target)
                (if (s/starts-with (at m 1) "(def ln-bwd-nb") (auto-bridge! lean dir mixed)
-                 (refute! dir lean proof pre mixed (rows proof apps t))))
-        (progn (print (cat "[KILLED] " target ": " (string-join apps "; "))) (faults! runner dir lean proof pre clean (cdr ms)))
+                 (refute! dir lean proof mixed (rows proof apps t))))
+        (progn (print (cat "[KILLED] " target ": " (string-join apps "; "))) (faults! runner dir lean proof clean (cdr ms)))
         (error (cat "not killed in " target))))))
 
 ;; Seed regular files only, never links back into the checkout.
@@ -597,13 +597,11 @@
     (progn (sh/mkdir-p (sh/dirname (cat dir "/" (car files)))) (write-file (cat dir "/" (car files)) (read-file (car files))) (copy-files! dir (cdr files)))))
 
 ;; Build one fresh registry runner, audit the proof census and seed the scratch tree.
-(def- run! ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
-  (let* ((p "bench/verify/ml/FlashAttnLaunchProofs.lean") (proof (read-file p)) (apps (applications (cases)))
+(def- run! ((dir str) (lean str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((p "bench/verify/ml/FlashAttnLaunchProofs.lean") (proof (read-file p)) (apps (applications (cases))) (_all (mlr/all-refuted! p proof apps))
          (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--build-only" "bench/verify/run_verify.aln") ""))
          (runner (s/trim (at r 1))) (scan (sh/exec-cmd (list runner "--scan-lean-file" p) ""))
          (open-names "open AlienPrelude AlienTypedPrelude AlienSimp FlashAttnLaunchExtracted\n")
-         (pre (cat "import FlashAttnLaunchExtracted\nimport AlienSimp\n" open-names
-                   "namespace FlashAttnLaunchProofs\n" (nth 1 (s/split-str (car (s/split-str proof "private theorem")) open-names)) (model)))
          (clean (read-file "bench/verify/ml/FlashAttnLaunchExtracted.lean")))
     (if (not (and (fx= (at r 0) 0) (fx= (at scan 0) 0) (unique-p apps (map)) (fx= (len apps) 75)
                   (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "FlashAttention claim coverage mismatch")
@@ -620,12 +618,13 @@
         (replay! runner dir lean proof clean)
         (parity! dir lean)
         (compile! lean dir "Claims" (cat "import FlashAttnLaunchProofs\n" open-names "open FlashAttnLaunchProofs\n" (model) (clean-claims proof apps)))
-        (faults! runner dir lean proof pre clean (cases))
+        (mlr/held! lean dir proof "FlashAttnLaunchProofs" (append (rows proof apps nil) (rows proof apps t)))
+        (faults! runner dir lean proof clean (cases))
         (print (cat "[PASS] FlashAttention launch: " (str (len (cases))) " production faults; " (str (len apps)) " checked claims + 1 generated bridge; "
                     (str (len (wirings))) " wiring faults; clean replay")) 0))))
 
 ;; Honor the same Lean override as the other ML gates.
-(def xa-cli-main () -> i64 (!io !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (lean (cond ((null args) (sh/find-lean))
                      ((and (fx= (len args) 2) (equal (car args) "--lean") (sh/safe-exe-p (nth 1 args))) (nth 1 args))

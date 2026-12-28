@@ -1,0 +1,126 @@
+;;; bench/verify/refute/clean_proof.aln -- What a committed proof file must show on clean code before its faults count.
+;;; That a proof file compiles shows little: an axiom of its own, a silenced `sorry` or a proof that the kernel never saw
+;;; compiles too. So its text may not switch anything off, a second Lean process has the kernel check each of its
+;;; declarations again, none of its theorems may rest on anything but the standard axioms, and Lean must report the axioms
+;;; of every public one. The work is done by `write-proof` of lean_replay.aln. Run it in every run, also for theorems that
+;;; have a counterexample: that a statement is false for faulty code does not show that it is proved for clean code.
+(module refute.clean_proof
+  (import devtools.mod_path :as mp)
+  (import lean_replay :as lr)
+  (import refute.lean_claims :as lc)
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (export problem linked-theorems unrefuted stale held rejected-in?)
+
+  ;; Public theorems of proof file `path` with text `proof` that are about extracted code, or nil when they cannot be read.
+  ;; Those that are not stand in the list of the provenance gate, which writes it from Lean and lets it only shrink.
+  (def linked-theorems ((path str) (proof str)) -> (list str) (!fs-ro !try)
+    (without (map-keys (cdr (lc/public-theorems proof))) path
+      (s/split-lines (sh/read-file-or "bench/verify/provenance/unlinked_theorems.txt" ""))))
+  (def- without ((names (list str)) (path str) (lines (list str))) -> (list str)
+    (cond ((null names) nil)
+          ((listed? (cat path " ") (cat "." (car names)) lines) (without (cdr names) path lines))
+          (t (cons (car names) (without (cdr names) path lines)))))
+  (def- listed? ((head str) (tail str) (lines (list str))) -> bool
+    (and (pairp lines) (or (and (s/starts-with (car lines) head) (s/ends-with (car lines) tail)) (listed? head tail (cdr lines)))))
+
+  ;; "" when each of these theorems is one of `names`, the theorems that some fault refutes. Otherwise the ones that are
+  ;; missing, so that a new theorem about shipped code fails until it has a counterexample.
+  (def unrefuted ((path str) (proof str) (names (list str))) -> str (!fs-ro !try)
+    (let* ((why (car (lc/public-theorems proof))) (left (others (linked-theorems path proof) names)))
+      (cond ((not (equal why "")) (cat path ": " why)) ((null left) "")
+            (t (cat "no fault refutes these public theorems of " path ": " (string-join (s/sort-strings left) ", "))))))
+  (def- others ((xs (list str)) (names (list str))) -> (list str)
+    (cond ((null xs) nil) ((member (car xs) names) (others (cdr xs) names)) (t (cons (car xs) (others (cdr xs) names)))))
+
+  (def- full-names ((ns str) (names (list str))) -> (list str)
+    (if (null names) nil (cons (cat ns "." (car names)) (full-names ns (cdr names)))))
+
+  ;; Why proof file `text`, with its theorems in namespace `ns`, may not count, or "". It is written to `file` and compiled
+  ;; beside it, over the modules in `path`. Folders are made as needed.
+  (def problem ((lean str) (path str) (file str) (text str) (ns str)) -> str (!fs !exec !try)
+    (let* ((read (lc/public-theorems text)) (names (full-names ns (map-keys (cdr read))))
+           (e (cond ((not (equal (car read) "")) (car read)) ((null names) "it has no public theorem")
+                    ((sh/mkdir-p (sh/dirname file)) (lr/write-proof file text names)) (t "no folder for it"))))
+      (if (not (equal e "")) (cat "clean proof: " e)
+        (let* ((r (sh/exec-timeout 900 (list (cons "LEAN_PATH" path)) (lr/replay-file lean (list "--threads=1") file) ""))
+               (out (cat (at r 1) "\n" (at r 2))))
+          (cond ((not (fx= (at r 0) 0)) (cat "clean proof, exit " (str (at r 0)) ": " (s/trunc (s/trim out) 900 "...")))
+                ((vm/check-refute-axioms-ok? out names) "")
+                (t (cat "clean proof: a public theorem has no clean axiom report: " (s/trunc (s/trim out) 900 "..."))))))))
+
+  ;; Why the committed extraction `file` of module `mod` is not what `source` gives now, or "". A gate that proves the
+  ;; theorems over the committed file and extracts its faults anew would otherwise compare two sources. The work is done
+  ;; in `dir`, a folder of its own.
+  (def stale ((source str) (mod str) (roots str) (file str) (dir str)) -> str (!fs !exec !try)
+    (let* ((exp (cat dir "/expanded.aln")) (new (cat dir "/" mod ".lean"))
+           (r1 (if (sh/mkdir-p dir)
+                 (sh/exec-timeout 300 nil (list "build/alien" "--expand-macros" "--no-macro-cache" "--file" (mp/locate "." source)
+                                                "--lib-dir" "lib" "--out" exp) "")
+                 (vec 1 "" "no folder")))
+           (r2 (if (fx= (at r1 0) 0)
+                 (sh/exec-timeout 300 nil (list "build/alien-lean" "--file" exp "--roots" roots "--module" mod "--typed"
+                                                "--import-prelude" "--out" new) "")
+                 r1))
+           (got (sh/read-file-or new "")))
+      (cond ((not (fx= (at r2 0) 0)) (cat "clean extraction, exit " (str (at r2 0)) ": " (s/trunc (cat (at r2 1) (at r2 2)) 600 "...")))
+            ((and (not (equal got "")) (equal got (sh/read-file-or file ""))) "")
+            (t (cat "the source no longer gives the committed " file ", so its proofs say nothing about this source")))))
+
+  ;; Why some counterexample also works on clean code, where its claim is a proved theorem, or "". Each row of each case is
+  ;; tried alone over the clean modules in `path`, in a folder below `dir`, and Lean has to reject it inside its theorem.
+  (def held ((lean str) (path str) (dir str) (flags (list str)) (jobs i64) (cases (list (pair str lr/Case)))) -> str
+      (!io !fs !fs-ro !exec !actors !try)
+    (let* ((rows (single-rows cases nil)) (e (cond ((not (judged-right?)) "a timeout or an error elsewhere counts as a rejection")
+                                                   ((null rows) "no counterexample") (t (write-rows dir rows)))))
+      (if (not (equal e "")) (cat "counterexamples on clean code: " e)
+        (accepted dir (sh/run-parallel jobs (row-jobs lean path dir flags rows))))))
+  (def- single-rows ((cases (list (pair str lr/Case))) (acc (list (pair str lr/Case)))) -> (list (pair str lr/Case))
+    (if (null cases) (reverse acc)
+      (single-rows (cdr cases) (each-row (car (car cases)) (cdr (car cases)) (lr/Case-rows (cdr (car cases))) acc))))
+  (def- each-row ((id str) (c lr/Case) (rows (list lr/Row)) (acc (list (pair str lr/Case)))) -> (list (pair str lr/Case))
+    (if (null rows) acc
+      (each-row id c (cdr rows)
+        (cons (cons (cat id "-" (lr/Row-name (car rows))) (lr/make-Case (lr/Case-head c) (lr/Case-ns c) (list (car rows)) (lr/Case-source c)))
+              acc))))
+  (def- row-file ((dir str) (id str)) -> str (cat dir "/" id "/Refute.lean"))
+  (def- write-rows ((dir str) (rows (list (pair str lr/Case)))) -> str (!fs !try)
+    (if (null rows) ""
+      (let* ((file (row-file dir (car (car rows)))) (e (if (sh/mkdir-p (sh/dirname file)) (lr/write-case file (cdr (car rows))) "no folder")))
+        (if (equal e "") (write-rows dir (cdr rows)) (cat (car (car rows)) ": " e)))))
+  (def- row-jobs ((lean str) (path str) (dir str) (flags (list str)) (rows (list (pair str lr/Case))))
+      -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+    (if (null rows) nil
+      (cons (vec (car (car rows)) (lr/replay-file lean flags (row-file dir (car (car rows)))) (list (cons "LEAN_PATH" path)) nil 600)
+            (row-jobs lean path dir flags (cdr rows)))))
+  (def- accepted ((dir str) (rs (list (tuple str i64 str str i64)))) -> str (!fs-ro !try)
+    (if (null rs) ""
+      (let* ((r (car rs)) (file (row-file dir (at r 0))) (log (cat (at r 2) (at r 3))))
+        (if (rejected? (at r 1) log file (sh/read-file-or file "")) (accepted dir (cdr rs))
+          (cat "the counterexample " (at r 0) " must fail on clean code, exit " (str (at r 1)) ": " (s/trunc (s/trim log) 900 "..."))))))
+
+  ;; Lean itself rejects the refutation in `file`, whose text is `text`, with exit status 1 and an error inside its
+  ;; theorem. A timeout, a crash, a limit or an error elsewhere proves nothing.
+  (def- rejected? ((rc i64) (log str) (file str) (text str)) -> bool (rejected-in? "\ntheorem refute_" rc log file text))
+  ;; The same for the theorem that starts with `mark`.
+  (def rejected-in? ((mark str) (rc i64) (log str) (file str) (text str)) -> bool
+    (let ((p (string-find text mark 0)))
+      (and (fx= rc 1) (fx>= p 0) (not (lc/limited? log file))
+           (vm/diag-hits-target-error? log file (length (s/split-lines (sub text 0 (fx+ p 2)))) (length (s/split-lines text))))))
+  ;; Results that must not count as a rejection of a theorem on lines 3 to 5 of `R/Refute.lean`, and one that must.
+  (def- judged-right? () -> bool
+    (let ((text "import C\n\ntheorem refute_x (h : claim_x) : False := by\n  delta claim_x at h\n  exact h\n")
+          (hit "R/Refute.lean:5:2: error: Type mismatch\n"))
+      (and (rejected? 1 hit "R/Refute.lean" text) (rejected? 1 "/w/a.timeout/Refute.lean:5:2: error: Type mismatch\n" "/w/a.timeout/Refute.lean" text) (not (rejected? 124 hit "R/Refute.lean" text)) (not (rejected? 0 hit "R/Refute.lean" text))
+           (none-rejected? text
+             (list "" "R/Refute.lean:5:2: error: (kernel) excessive memory consumption detected\n"
+                   "R/Refute.lean:5:2: error: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached\n"
+                   "R/Refute.lean:5:2: error: `simp` failed: maximum number of steps exceeded\n" "R/Refute.lean:5:2: error: `grind` failed\n"
+                   (cat hit "R/Refute.lean:5:9: error: (deterministic) timeout at `whnf`\n")
+                   "R/Refute.lean:1:0: error: unknown module prefix 'C'\n" "R/RefuteAudit.lean:4:2: error: Type mismatch\n"
+                   "R/RefuteAudit.lean:5:2: error: audit: missing theorem: refute_x\n"
+                   "R/Refute.lean:5:2: error: unexpected token 'end'; expected term\n"
+                   "R/Refute.lean:5:2: error: expected token\n" "R/Refute.lean:5:2: error: unterminated string literal\n")))))
+  (def- none-rejected? ((text str) (logs (list str))) -> bool
+    (or (null logs) (and (not (rejected? 1 (car logs) "R/Refute.lean" text)) (none-rejected? text (cdr logs))))))

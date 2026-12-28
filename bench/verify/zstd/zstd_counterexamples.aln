@@ -3,22 +3,23 @@
   (import lean_replay :as lr)
   (import verify_mutants :as vm)
   (import str :as s)
-  (export prefix fse frame)
+  (export prefix fse frame controls rows examples)
 
-  ;; Empty tables, and an entropy state and a sequence block over them, as terms for the counterexamples. They are inputs
-  ;; of the table, so they never enter the module of the claims.
+  ;; Empty tables, and an entropy state and a sequence block over them, as terms for the controls and by name for the
+  ;; counterexamples. They are inputs of the table, so they never enter the module of the claims.
   (def- empty-tree () -> str "(ZstdHuffHuff.mk 0 .nil .nil .nil)")
   (def- empty-table () -> str "(ZstdFseFse.mk 0 [])")
   (def- tables3 () -> str (cat (empty-table) " " (empty-table) " " (empty-table)))
   (def- entropy () -> str (cat "(ZstdSeqEntropy.mk " (empty-tree) " " (tables3) " 1 4 8 .nil)"))
   (def- limited () -> str (cat "(ZstdSeqSeqblock.mk 0 0 false 0 [] [] .nil 0 " (empty-tree) " " (tables3) " .nil 0 true)"))
+  (def examples () -> str (cat "def noEntropy := " (entropy) "\ndef atLimit := " (limited) "\n"))
 
-  ;; The oracle and counterexample share the proof's actual RFC definitions, never a fresh model of production.
+  ;; The controls use the proof's actual RFC definitions, never a fresh model of production.
   (def- block ((src str) (start str) (stop str)) -> str
     (let* ((a (string-find src (cat "\ndef " start " ") 0)) (b (if (fx< a 0) -1 (string-find src stop (fx+ a 1)))))
       (if (and (fx>= a 0) (fx> b a)) (cat (sub src a b) "\n") "\n#check MissingZstdSpec\n")))
 
-  ;; Specializing an AVal claim to a concrete model suffices to disprove its universal quantification.
+  ;; What the controls stand behind, with one concrete model of unmodelled values.
   (def prefix ((proof str) (tables bool)) -> str
     (let ((mod (if tables "ZstdFseExtracted" "ZstdFrameExtracted")))
       (cat "import AlienPrelude\nimport " mod "\nopen AlienPrelude " mod "\n"
@@ -32,150 +33,153 @@
              (cat (block proof "rfcWindowSize" "\ntheorem ") (block proof "rfcRepeatStep" "\ntheorem ")
                   (block proof "packedCdStep" "\ntheorem "))))))
 
-  ;; Contracts are separated by blank lines. Retain the complete conclusion, including all local lets.
-  (def- claim ((xs (list str)) (name str)) -> str
-    (if (null xs) "MissingZstdClaim"
-      (let* ((head (cat "theorem " name)) (txt (cat (s/trim (car xs)) " ")))
-        (if (not (and (s/starts-with txt head) (member (byte txt (len head)) (list 32 10)))) (claim (cdr xs) name)
-          (let* ((hdr (s/trim (sub txt (len head) (len txt)))) (pos (string-find hdr ") :\n" 0)))
-            (cond ((s/starts-with hdr ":") (sub hdr 1 (len hdr)))
-                  ((fx< pos 0) "MissingZstdBinders")
-                  (else (cat "forall " (sub hdr 0 (fx+ pos 1)) "," (sub hdr (fx+ pos 3) (len hdr))))))))))
+  ;; A claim and the term that contradicts it: inputs, n premises that the kernel evaluates, and the conjunct.
+  (def- refute ((name str) (args str) (n i64) (proj str)) -> (list (list str))
+    (list (list name (cat "(h " args (s/repeat "!" n) ")" proj))))
 
-  ;; Verify every side condition on the counterexample, then decide the contradiction in the kernel.
-  (def- refute ((xs (list str)) (name str) (args str) (n i64) (proj str)) -> (list lr/Row)
-    (list (lr/make-Row name (claim xs name)
-            (cat "  have k := (h " args (s/repeat " (by decide +kernel)" n) ")" proj
-                 "\n  revert k\n  try dsimp only\n  decide +kernel"))))
-
-  ;; Check a control on the production function as well as the independent refutation of the public statement.
-  (def- fault ((id str) (file str) (old str) (new str) (ok str) (ref (list lr/Row))) -> vm/MutantSpec
-    (vm/make-MutantSpec id (cat "check_" id) (list (vm/make-MutantEdit file old new)) ""
-      (cat "theorem check_" id " : " ok " := by decide +kernel") (lr/rows-text ref)))
+  ;; An edit, a control on the production function that must fail under it, and the public theorems that it contradicts.
+  (struct Fault (id str) (file str) (old str) (new str) (ok str) (refs (list (list str))))
+  (def- fault ((id str) (file str) (old str) (new str) (ok str) (refs (list (list str)))) -> Fault
+    (make-Fault id file old new ok refs))
+  ;; The controls, for verify_mutants.aln.
+  (def controls ((fs (list Fault))) -> (list vm/MutantSpec)
+    (if (null fs) nil
+      (let ((f (car fs)))
+        (cons (vm/make-MutantSpec (Fault-id f) (cat "check_" (Fault-id f)) (list (vm/make-MutantEdit (Fault-file f) (Fault-old f) (Fault-new f))) ""
+                (cat "theorem check_" (Fault-id f) " : " (Fault-ok f) " := by decide +kernel")
+                (lr/evaluated-rows (cat "check_" (Fault-id f)) (Fault-ok f)))
+              (controls (cdr fs))))))
+  ;; The public claims, for `run-public` of checked_refute.aln.
+  (def rows ((fs (list Fault))) -> (list (list str))
+    (if (null fs) nil (append (rows-of (car fs) (Fault-refs (car fs))) (rows (cdr fs)))))
+  (def- rows-of ((f Fault) (refs (list (list str)))) -> (list (list str))
+    (if (null refs) nil
+      (cons (list (cat (Fault-id f) "_" (car (car refs))) (car (car refs)) (Fault-file f) (Fault-old f) (Fault-new f) (cadr (car refs)))
+            (rows-of f (cdr refs)))))
 
   ;; Mutate a field boundary at a time. A bad packed base breaks both packing and the dictionary entry law.
-  (def fse ((contract str)) -> (list vm/MutantSpec)
-    (let ((xs (s/split-str contract "\n\n")) (f "zstd_fse.aln"))
+  (def fse () -> (list Fault)
+    (let ((f "zstd_fse.aln"))
       (list
         (fault "symbol" f "(def fse-symbol ((entry i64)) -> i64 (fxand entry 255))"
           "(def fse-symbol ((entry i64)) -> i64 (fxand entry 127))" "zstd_fse_fse_symbol_typed 128 = 128"
-          (refute xs "fse_entry_roundtrip" "128 0 0" 3 ""))
+          (refute "fse_entry_roundtrip" "128 0 0" 3 ""))
         ;; The boxed and typed forms share one source. They differ only once a result leaves the fixnum range.
         (fault "unpack" f "(def fse-symbol ((entry i64)) -> i64 (fxand entry 255))"
           "(def fse-symbol ((entry i64)) -> i64 (* entry 2))" "zstd_fse_fse_symbol (.int 255) = .int 255"
-          (refute xs "fse_unpack_aval_bridge" "1152921504606846975" 2 ""))
+          (refute "fse_unpack_aval_bridge" "1152921504606846975" 2 ""))
         (fault "alphabet" f "((fx= kind 0) (and (fx>= symbols 1) (fx<= symbols 36)))"
           "((fx= kind 0) (and (fx>= symbols 1) (fx<= symbols 37)))" "zstd_fse_valid_fse_kind_p_typed 0 37 = false"
-          (append (refute xs "valid_fse_kind_iff" "0 37" 2 "") (refute xs "valid_fse_kind_rejects_oversized" "0 37" 3 "")))
+          (append (refute "valid_fse_kind_iff" "0 37" 2 "") (refute "valid_fse_kind_rejects_oversized" "0 37" 3 "")))
         (fault "match" f "(if (fx< x 32) (fxshl (fx+ x 3) 5)" "(if (fx< x 32) (fxshl (fx+ x 4) 5)"
-          "zstd_fse_match_code (.int 0) = .int 96" (refute xs "match_code_matches_rfc8878" "0" 1 ""))
+          "zstd_fse_match_code (.int 0) = .int 96" (refute "match_code_matches_rfc8878" "0" 1 ""))
         (fault "literal_base" f "(fxshl base 4) (fxor (fxshl ew 13)" "(fxshl base 5) (fxor (fxshl ew 13)"
-          "zstd_fse_pack_len_entry_typed 0 1 0 = 16" (refute xs "pack_len_entry_exact" "0 1 0 0" 4 ""))
+          "zstd_fse_pack_len_entry_typed 0 1 0 = 16" (refute "pack_len_entry_exact" "0 1 0 0" 4 ""))
         (fault "offset_base" f "(fxshl base 9) (fxor (fxshl ob 18)" "(fxshl base 8) (fxor (fxshl ob 18)"
-          "zstd_fse_pack_off_entry_typed 0 0 1 = 262656" (refute xs "pack_off_entry_exact" "0 0 1 0" 3 ""))
+          "zstd_fse_pack_off_entry_typed 0 0 1 = 262656" (refute "pack_off_entry_exact" "0 0 1 0" 3 ""))
         (fault "decorate" f "(fx>= sym 32)) 0 (pack-off-entry sym w b)" "(fx> sym 32)) 0 (pack-off-entry sym w b)"
           "zstd_fse_decorate_entry (.int 0) (.int 32) (.int 1) = .int 0"
-          (refute xs "decorate_entry_rejects_oob_symbol" "0 32 1" 3 ""))
+          (refute "decorate_entry_rejects_oob_symbol" "0 32 1" 3 ""))
         (fault "step" f "(if (fx<= next top) next (step-to next step mask top))"
           "(if (fx<= next (fx+ top 1)) next (step-to next step mask top))"
           "zstd_fse_step_to 2 (.int 0) (.int 1) (.int 1) (.int 0) = .int 0"
-          (refute xs "step_to_returns_in_bounds" "2 0 1 1 0 1" 5 ""))
+          (refute "step_to_returns_in_bounds" "2 0 1 1 0 1" 5 ""))
         (fault "zero_width" f "(if (or (fx<= n 0) (fx> n 32) (fx< bit 0)) 0"
           "(if (or (fx<= n 0) (fx> n 32) (fx< bit 0)) 1"
           "zstd_fse_bits_at 1 (.str []) (.int 0) (.int 0) (.int 0) = .int 0"
-          (refute xs "extracted_bits_at_zero_returns_zero" "1 [] 0 0" 2 ""))
+          (refute "extracted_bits_at_zero_returns_zero" "1 [] 0 0" 2 ""))
         (fault "packed_base" f "(fxshl base 16) (fxshl bl 42)" "(fxshl base 17) (fxshl bl 42)"
           "zstd_fse_pack_len_1280_typed 0 1 0 = 65536"
-          (append (refute xs "pack_len_1280_exact" "0 1 0 0" 4 "")
-               (refute xs "wbt_rodata_entry_pack_exact" "5 3 0 0 0" 7 ".2.2.2.2.2.2.1")))
+          (append (refute "pack_len_1280_exact" "0 1 0 0" 4 "")
+               (refute "wbt_rodata_entry_pack_exact" "5 3 0 0 0" 7 ".2.2.2.2.2.2.1")))
         (fault "decorate_limit" f "(fx>= sym 36)) 0 (pack-len-1280" "(fx>= sym 36)) 1 (pack-len-1280"
           "zstd_fse_decorate_entry_1280 (.int 36) (.int 0) = .int 0"
-          (refute xs "extracted_decorate_entry_1280_exact" "" 0 ".2.2.2.1"))
+          (refute "extracted_decorate_entry_1280_exact" "" 0 ".2.2.2.1"))
         (fault "negative_slack" "" "(if (fx< md 0) 0 (quad4-x1-min" "(if (fx< md 0) 1 (quad4-x1-min"
-          "zstd_huff_quad4_x1_nb_typed (-1) 0 0 = 0" (refute xs "extracted_quad4_x1_nb_neg_zero" "(-1) 0 0" 2 ""))
+          "zstd_huff_quad4_x1_nb_typed (-1) 0 0 = 0" (refute "extracted_quad4_x1_nb_neg_zero" "(-1) 0 0" 2 ""))
         (fault "slot" "" "(fxor 1073741824 (fxor (fxshl s1 6) nb))" "(fxor 1073741824 (fxor (fxshl s1 6) 0))"
           "zstd_huff_pack_tab3_word_typed 11 0 0 0 1 = 1073741835"
-          (refute xs "pack_tab3_slot_exact"
-            "(fun _ => 11) 11 0 (by decide) (by decide) (by decide) (by intro i _; decide)" 0 ""))
+          (refute "pack_tab3_slot_exact"
+            "(fun _ => 11) 11 0!!!!" 0 ""))
         (fault "max_log" f "((fx= kind 1) 8)" "((fx= kind 1) 9)" "zstd_fse_max_log_for_kind_typed 1 = 8"
-          (refute xs "extracted_max_log_for_kind_sound" "1" 1 ""))
+          (refute "extracted_max_log_for_kind_sound" "1" 1 ""))
         (fault "even_step" f "(fxshr size 3)) 3)" "(fxshr size 3)) 2)" "zstd_fse_fse_spread_step_typed 16 = 13"
-          (refute xs "extracted_fse_spread_step_coprime" "4" 2 ""))
+          (refute "extracted_fse_spread_step_coprime" "4" 2 ""))
         (fault "literal_table" f "(at #(513 577 641" "(at #(514 577 641" "zstd_fse_literal_code (.int 16) = .int 513"
-          (refute xs "literal_code_matches_rfc8878" "16" 1 ""))
+          (refute "literal_code_matches_rfc8878" "16" 1 ""))
         (fault "third_symbol" "" "(fxshl s3 22) (fxor (fxshl s2 14)" "(fxshl s3 21) (fxor (fxshl s2 14)"
           "zstd_huff_pack_tab3_word_typed 1 0 0 1 3 = -1069547519"
-          (refute xs "extracted_pack_tab3_word_sound" "1 0 0 1 3" 9 ""))
+          (refute "extracted_pack_tab3_word_sound" "1 0 0 1 3" 9 ""))
         ;; A bound of one instead of two changes nothing, because the rank must also be even. Zero does pass.
         (fault "no_leaves" "" "(fx>= rank1 2)" "(fx>= rank1 0)" "zstd_huff_huff_gap_valid_p_typed 0 2 = false"
-          (refute xs "extracted_huff_gap_valid_kraft_complete" "[2] 2 0" 6 ".1"))
+          (refute "extracted_huff_gap_valid_kraft_complete" "[2] 2 0" 6 ".1"))
         (fault "length_lut" f "70368744179713 79164837201921" "70368744179714 79164837201921"
           "aVecRef zstd_fse_len_code_1280_vec (.int 16) = .int 70368744179713"
-          (refute xs "extracted_len_code_1280_lut_exact" "" 0 ".1 16"))
+          (refute "extracted_len_code_1280_lut_exact" "" 0 ".1 16"))
         (fault "default_lut" f "#(516 1049092 4398048608901" "#(517 1049092 4398048608901"
           "aVecRef zstd_fse_default_lut_1280_vec (.int 0) = .int 516"
-          (refute xs "extracted_default_lut_1280_exact" "" 0 ".1 0"))
+          (refute "extracted_default_lut_1280_exact" "" 0 ".1 0"))
         (fault "depth_ten" "" "((fx= sh 54) 1310)" "((fx= sh 54) 1456)" "zstd_huff_quad4_x1_mult_typed 54 = 1310"
-          (refute xs "extracted_quad4_x1_nb_floor_safe" "10 1048576 1073741824" 4 ""))
+          (refute "extracted_quad4_x1_nb_floor_safe" "10 1048576 1073741824" 4 ""))
         (fault "table_offset" f "(defmacro fse-wbt-base (sz) `(fxshl ,sz 3))" "(defmacro fse-wbt-base (sz) `(fxshl ,sz 2))"
           "zstd_fse_fse_wbt_off_fn_typed 32 1 = 260"
-          (refute xs "extracted_wbt_rodata_bijection_and_bounds" "5 1 0" 5 ".2.2.2.2.2.2.2.2.2.1"))
+          (refute "extracted_wbt_rodata_bijection_and_bounds" "5 1 0" 5 ".2.2.2.2.2.2.2.2.2.1"))
         (fault "sentinel" f "(defmacro fse-hi-sentinel () 549755813888)" "(defmacro fse-hi-sentinel () 274877906944)"
           "zstd_fse_fse_hi_test_sentinel_typed 274877906944 = false"
-          (refute xs "extracted_fse_hi_sentinel_and_mask_disjoint" "0 0 8192 0 0 0 0" 7 ""))
+          (refute "extracted_fse_hi_sentinel_and_mask_disjoint" "0 0 8192 0 0 0 0" 7 ""))
         (fault "burst_count" "" "(fxshr (fx- mo# 3) 4)" "(fxshr (fx- mo# 3) 3)"
           "zstd_huff_quad4_x2_no0_fn_typed 19 = 1"
-          (refute xs "extracted_tab3_burst_lane_disjoint" "19 16 0 0 0 1 1 1 1 1" 8 ""))
+          (refute "extracted_tab3_burst_lane_disjoint" "19 16 0 0 0 1 1 1 1 1" 8 ""))
         (fault "short_code" f "(defmacro fse-prob-short (half left) `(fx- (fx- (fxshl ,half 1) 2) ,left))"
           "(defmacro fse-prob-short (half left) `(fx- (fx- (fxshl ,half 1) 1) ,left))"
           "zstd_fse_fse_prob_nb_fn_typed 1 1 1 = 2"
-          (refute xs "extracted_normalized_fast_sc_zero_run_bit_budget" "1 1 0" 2 ".2.2.2.2.2.1")))))
+          (refute "extracted_normalized_fast_sc_zero_run_bit_budget" "1 1 0" 2 ".2.2.2.2.2.1")))))
 
   ;; A wrong repeat distance breaks both RFC agreement and the reserved zero-distance case.
-  (def frame ((contract str)) -> (list vm/MutantSpec)
-    (let ((xs (s/split-str contract "\n\n")) (f "zstd_seq.aln"))
+  (def frame () -> (list Fault)
+    (let ((f "zstd_seq.aln"))
       (list
         (fault "window" "" "(fxshr base 3) (fxand wd 7)" "(fxshr base 2) (fxand wd 7)"
           "zstd_window_size (.int 1) = .int 1152"
-          (append (refute xs "window_size_exact_and_bounds" "1" 1 "") (refute xs "window_size_aval_bridge" "1" 1 "")))
+          (append (refute "window_size_exact_and_bounds" "1" 1 "") (refute "window_size_aval_bridge" "1" 1 "")))
         (fault "hint" f "((fx< hint 0) 0) ((fx> hint 67108864)" "((fx< hint 0) hint) ((fx> hint 67108864)"
-          "zstd_seq_clamp_hint_typed (-1) = 0" (refute xs "clamp_hint_bounds" "(-1)" 2 ""))
+          "zstd_seq_clamp_hint_typed (-1) = 0" (refute "clamp_hint_bounds" "(-1)" 2 ""))
         (fault "short_frame" "" "(if (fx> (fx+ p 8) send) -1" "(if (fx> (fx+ p 8) send) 0"
           "zstd_skip_frame_in (.str []) (.int 0) (.int 0) = .int (-1)"
-          (refute xs "skip_frame_in_safety" "[] 0 0" 3 ".1"))
+          (refute "skip_frame_in_safety" "[] 0 0" 3 ".1"))
         (fault "limit" f "(if (seqblock-output-limit sb) (SStopped (out/OutputLimit))"
           "(if (seqblock-output-limit sb) (SDecoded \"\" 0 0 0)"
           (cat "Ne (zstd_seq_block_limit_typed " (limited) ") (.zstd_seq_sdecoded [] 0 0 0)")
-          (refute xs "block_limit_never_decodes" (cat (limited) " [] 0 0 0") 0 ""))
+          (refute "block_limit_never_decodes" "atLimit [] 0 0 0" 0 ""))
         (fault "finish" "" "(if last (seq/Finish end budget)" "(if (not last) (seq/Finish end budget)"
           (cat "zstd_after_block_typed true 1 " (entropy) " 2 = .zstd_seq_finish 1 2")
-          (refute xs "after_block_iff_finish" (cat "true 1 " (entropy) " 2") 0 ".1"))
+          (refute "after_block_iff_finish" "true 1 noEntropy 2" 0 ".1"))
         (fault "ceiling" "" "\n    (if one 131072 (b/min-size win 131072))"
           "\n    (if one 131071 (b/min-size win 131072))"
           "zstd_block_max_for_frame_typed true 1 = 131072"
-          (refute xs "extracted_block_max_for_frame_exact" "true 1" 1 ""))
+          (refute "extracted_block_max_for_frame_exact" "true 1" 1 ""))
         (fault "dictionary" "" "((and typed (not (fx= id 0))) 1)" "((and typed (not (fx= id 0))) 0)"
           "zstd_validate_frame_params_typed true true 1 1 1 1 1 1 = 1"
-          (refute xs "extracted_validate_frame_params_sound" "true true 1 1 1 1 1 1" 6 ".1"))
+          (refute "extracted_validate_frame_params_sound" "true true 1 1 1 1 1 1" 6 ".1"))
         (fault "charge" f "(e (fx- e0 (if empty 1 0)))" "(e (fx- e0 (if empty 0 0)))"
           "zstd_seq_charge_work_ok_p_typed false true 0 0 = false"
-          (refute xs "extracted_charge_work_ok_sound" "false true 0 0" 2 ".1"))
+          (refute "extracted_charge_work_ok_sound" "false true 0 0" 2 ".1"))
         (fault "repeat" f "((fx= rep 3) d) (t (fx- a 1))" "((fx= rep 3) d) (t (fx- a 0))"
           "zstd_seq_resolve_offset_dist_typed 3 4 1 4 8 = 0"
-          (append (refute xs "extracted_repeat_step_matches_rfc8878" "3 0 1 4 8" 6 "")
-               (refute xs "extracted_repeat_offset_zero_case_caught" "4 8" 2 "")))
+          (append (refute "extracted_repeat_step_matches_rfc8878" "3 0 1 4 8" 6 "")
+               (refute "extracted_repeat_offset_zero_case_caught" "4 8" 2 "")))
         (fault "error_result" f "((1) (SInvalid \"zstd: truncated sequence bits\"))" "((1) (SDecoded \"\" 0 0 0))"
           (cat "aIsDataTag \"__data_19:zstd_seq/streamemit:zstd_seq/sdecoded\" "
                "(zstd_seq_seq_err (.int 1) .nil) = false")
-          (refute xs "extracted_seq_err_never_succeeds" "1 .nil" 2 ".2"))
+          (refute "extracted_seq_err_never_succeeds" "1 .nil" 2 ".2"))
         (fault "reserved" f "((fx= kind 3) 1)" "((fx= kind 4) 1)"
           "zstd_validate_block_header_typed 3 0 0 0 0 0 = 1"
-          (refute xs "extracted_validate_block_header_sound" "3 0 0 0 0 0" 6 ""))
+          (refute "extracted_validate_block_header_sound" "3 0 0 0 0 0" 6 ""))
         ;; Repeat distances share one word in 28-bit fields, so a wider one would corrupt its neighbour.
         (fault "leaf_width" f "(fx< c 268435456)" "(fx< c 536870912)"
           "zstd_seq_can_enter_leaf_p_typed 2 0 0 0 268435456 0 0 0 = false"
-          (refute xs "extracted_can_enter_leaf_guarantees_packed_cd_sound" "2 0 0 0 268435456 0 0 0 1 0" 11 ".1"))
+          (refute "extracted_can_enter_leaf_guarantees_packed_cd_sound" "2 0 0 0 268435456 0 0 0 1 0" 11 ".1"))
         (fault "growth_cap" f "((fx> dbl 67239936) (if (fx> req 67239936) req 67239936))"
           "((fx> dbl 33554432) (if (fx> req 33554432) req 33554432))"
           "zstd_seq_next_u8_cap_typed 67108864 0 = 67239936"
-          (refute xs "extracted_next_u8_cap_amortized" "67108864 0" 2 ""))))))
+          (refute "extracted_next_u8_cap_amortized" "67108864 0" 2 ""))))))

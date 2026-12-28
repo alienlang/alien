@@ -1,6 +1,7 @@
 ;;; Invoked by test-f32-math-mutants.aln with the pilot witness module on the search path.
-;;; Reuse inputs only: the types and all mathematical definitions come from F32MathProof itself.
+;;; Reuse inputs only: every claim is the type of its theorem in F32MathProof.
 (import lean_replay :as lr)
+(import refute.checked_refute :as ck)
 (import pilot_faults :as pf)
 (import verify_mutants :as vm)
 (import sh :as sh)
@@ -16,53 +17,48 @@
         ((equal id "truncate") "f32_math_ziv_round_bits (AVal.int H28) = AVal.int G29")
         (else "MissingControl")))
 
-;; Each invalid input or surviving statement must fail the entire group, even if the control was rejected.
-(def- cases ((src str) (fs (list pf/Fault))) -> (list vm/MutantSpec)
+;; An oracle that survives its edit fails the entire group.
+(def- cases ((fs (list pf/Fault))) -> (list vm/MutantSpec)
   (if (null fs) nil
-    (let* ((f (car fs)) (id (pf/Fault-id f)) (name (cat "control_" id))
-           (ora (cat "theorem " name " : " (control id) " := by decide +kernel"))
-           (ref (lr/rows-text (pf/rows src f))))
-      (cons (vm/make-oracle-mutant id name "" (pf/Fault-old f) (pf/Fault-new f) ora ref) (cases src (cdr fs))))))
+    (let* ((f (car fs)) (id (pf/Fault-id f)) (name (cat "control_" id)))
+      (cons (vm/make-oracle-mutant id name "" (pf/Fault-old f) (pf/Fault-new f)
+              (cat "theorem " name " : " (control id) " := by decide +kernel") (lr/evaluated-rows name (control id)))
+            (cases (cdr fs))))))
+;; One row for each public theorem that a fault contradicts. `!` stands for a premise that the kernel evaluates.
+(def- claim-rows ((fs (list pf/Fault))) -> (list (list str))
+  (if (null fs) nil (append (test-rows (car fs) (pf/Fault-tests (car fs))) (claim-rows (cdr fs)))))
+(def- test-rows ((f pf/Fault) (ts (list pf/Test))) -> (list (list str))
+  (if (null ts) nil
+    (let ((name (pf/Test-name (car ts))))
+      (cons (append (list (cat (pf/Fault-id f) "_" name) name "" (pf/Fault-old f) (pf/Fault-new f)
+                          (cat "h " (s/replace-all (pf/Test-args (car ts)) " (by decide +kernel)" "!")))
+                    ;; These functions take the bits of an f64 as `int`, which has no limit. Evaluation by the kit would
+                    ;; allow only numbers of 61 bits.
+                    (if (member name (list "ziv_raw_bits_ok_iff" "ziv_scalar_bits_no_overflow" "ziv_scalar_bits_select_refines_rne"))
+                      (list "  revert k\n  decide +kernel") nil))
+            (test-rows f (cdr ts))))))
 
-;; Include the original constants and the two RNE definitions, but never import a proof of the statement.
+;; Include the original constants and one value model, but never import a proof of the statement.
 (def- prefix ((src str)) -> str
   (let ((a (string-find src "open AlienPrelude\n" 0)) (b (string-find src "\nprivate theorem wrap_of_bounds " 0)))
-    (if (or (fx< a 0) (fx<= b a)) ""
-      (cat "import AlienPrelude\nimport F32MathExtracted\n" (sub src a b) "\n" (lr/value-model)))))
-
-;; The definitions before the statements stand word for word in the proof file.
-(def- committed? ((pfx str) (src str)) -> bool !io
-  (let ((e (lr/case-error (lr/make-Case pfx "" (rows-of src (pf/rounding)) src))))
-    (or (equal e "") (progn (print-err (cat "[FAIL] f32_math definitions: " e)) nil))))
-
-;; Every statement that the refutations copy from the proof file is the type of its theorem.
-(def- rows-of ((src str) (fs (list pf/Fault))) -> (list lr/Row)
-  (if (null fs) nil (append (pf/rows src (car fs)) (rows-of src (cdr fs)))))
-(def- bound? ((lean-opt str) (src str)) -> bool (!io !fs !fs-ro !exec !try)
-  (bind ((ok bool) (lean str) (why str)) (vm/discover-lean lean-opt "4.36.0")
-    (let* ((v "bench/verify/")
-           (e (if (not ok) why
-                (sh/with-temp-dir "f32-bound"
-                  (lambda ((dir str))
-                    (lr/bindings-error lean dir
-                      (list (cons "AlienPrelude" (cat v "AlienPrelude.lean"))
-                            (cons "AlienTypedPrelude" (cat v "AlienTypedPrelude.lean"))
-                            (cons "F32MathExtracted" (cat v "f32_math/F32MathExtracted.lean")))
-                      (lr/bound-text src "F32MathProof" "AlienPrelude F32MathExtracted" (rows-of src (pf/rounding)) 18)))))))
-      (if (equal e "") t (progn (print-err (cat "[FAIL] f32_math statements: " e)) nil)))))
+    (if (or (fx< a 0) (fx<= b a)) "" (cat "import AlienPrelude\nimport F32MathExtracted\n" (sub src a b) "\n" (lr/value-model)))))
 
 ;; Use the same sliced extraction adapter and roots as the main proof-file gate.
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) 4)
     (if (not ok) (progn (print-err err) 2)
-      (let* ((src (sh/read-file-or "bench/verify/f32_math/F32MathProof.lean" "")) (pfx (prefix src))
+      (let* ((proof "bench/verify/f32_math/F32MathProof.lean") (pfx (prefix (sh/read-file-or proof "")))
+             (adapter (sh/abs-path "bench/verify/f32_math/test-f32-math-mutants.aln"))
              (cfg (vm/make-RunOpts (vm/RunOpts-lean-bin opts) (vm/RunOpts-jobs opts) nil nil
-                    (vm/RunOpts-quiet opts) (vm/RunOpts-alien-bin opts)
-                    (sh/abs-path "bench/verify/f32_math/test-f32-math-mutants.aln")))
-             (suite (vm/make-MutantSuite "f32_math_claims" "4.36.0" "bench/verify/AlienPrelude.lean"
-                      "lib/algorithms_mods/f32_math.aln" nil "bench/verify/f32_math/f32_math_roots.txt" "F32MathExtracted" ""
-                      "F32MathExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude")
-                      (list "-DwarningAsError=true") (cases src (pf/rounding)))))
-        (if (or (equal pfx "") (not (committed? pfx src)) (not (bound? (vm/RunOpts-lean-bin opts) src)))
-          (progn (print-err "[FAIL] F32MathProof definitions or statements") 1)
-          (vm/print-report (vm/run-mutant-suite suite cfg) cfg))))))
+                    (vm/RunOpts-quiet opts) (vm/RunOpts-alien-bin opts) adapter))
+             (suite (lambda ((name str) (file str) (flags (list str)) (ms (list vm/MutantSpec))) -> vm/MutantSuite
+                      (vm/make-MutantSuite name "4.36.0" "bench/verify/AlienPrelude.lean"
+                        "lib/algorithms_mods/f32_math.aln" nil "bench/verify/f32_math/f32_math_roots.txt" "F32MathExtracted" ""
+                        "F32MathExtracted" file (if (equal file "") pfx "") (list "--no-macro-cache") flags
+                        (list "-DwarningAsError=true") ms))))
+        (bind ((found bool) (lean str) (why str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
+          (cond ((or (not found) (equal pfx "")) (progn (print-err (cat "[FAIL] F32MathProof definitions, or no Lean: " why)) 1))
+                ((not (ck/run-public (funcall suite "f32_math" proof (list "--import-prelude" "--typed") nil) (claim-rows (pf/rounding)) "" 18
+                                     adapter lean (vm/RunOpts-jobs opts)))
+                 1)
+                (t (vm/print-report (vm/run-strict-suite (funcall suite "f32_math_oracles" "" (list "--import-prelude") (cases (pf/rounding))) cfg) cfg))))))))

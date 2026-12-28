@@ -246,29 +246,42 @@ bytes. [`lean_claims.aln`](../bench/verify/refute/lean_claims.aln) does this in 
    fuel contradicts those, so `claims.sexp` lists them under `fuel-bounds`, and the runner pins their number.
 3. It compiles the committed proof file against that extraction. Lean skips the proofs there (`debug.proofAsSorry`),
    but still checks every definition and statement. The claim is `type_of% @theorem`, so there is no second copy of a
-   statement that could drift.
+   statement that could drift, and no `instance`, `open` or name in the file can give it another meaning. The switches that
+   keep the proofs of needed lemmas stand between whole commands. Comments, strings and characters stay as they are.
 4. In a module of its own it proves the negation of the claim.
    [`RefuteKit.lean.in`](../bench/verify/refute/RefuteKit.lean.in) evaluates the claim. It is not trusted for the
    proof: it only builds a term that the kernel checks. The kit also refuses an input that the source could not pass to
    a shipped function: an integer outside the 61-bit range, or a buffer entry that does not fit its element type. No
-   later step repeats that check, and it skips an argument that depends on a quantified variable.
+   later step repeats that check, and it skips an argument that depends on a quantified variable. A row with proof steps of
+   its own (`scripts`) does not go through the kit, so nobody checks its inputs either.
 5. In a clean process, [`lean_replay.aln`](../bench/verify/lean_replay.aln) checks the compiled declarations again in
    the kernel, compares the type with the claim and allows only Lean's three standard axioms. A row therefore cannot
    switch the kernel off, print a report of its own or use a skipped proof.
 
 Before that, the runner extracts the unedited source and requires the committed extraction, so that a stale one cannot
-hide a statement that is already false. The first row must also fail there. Counterexamples cover 1,780 faults and
-every public theorem of these suites except two arithmetic facts about `swiss_map`, which use no shipped code. The
+hide a statement that is already false. Every row must also fail there, where its theorem is proved, with an error inside
+its own proof: a missing module does not count, and neither does a limit of time, steps, size or memory. (The shared engine
+has a check of its own for the inline equations of codec, f32 and Zstd. There a limit after a real error still counts.) Counterexamples
+cover 1,780 faults and every public theorem of these suites except two arithmetic facts about `swiss_map`, which use no shipped code. The
 runner refuses a public theorem that has neither a counterexample nor a listed reason, and it pins both numbers for
 each suite. A table may also hold helper definitions and lemmas for its rows, as the one for TLS 1.3 does. Their text
 is checked against a list of forbidden words, they may declare only with `def` and `theorem`, and the replay in step 5
 covers them too.
 
+That a statement is false for faulty code does not show that it is proved for the clean code. So every run also checks the
+committed proof file, whichever faults it judges. Its text may hold no `axiom`, `sorry`, native evaluation or option such as
+`debug.skipKernelTC`. A second Lean process has the kernel check each declaration again and refuses a theorem, private or
+public, that rests on anything but the three standard axioms.
+[`clean_proof.aln`](../bench/verify/refute/clean_proof.aln) does the same for the gates of MySQL, RESP, MP4, the typed
+pilot, recommendation serving, MXFP4, DCN, DLRM, FlashAttention launch and the databases.
+
 Counterexamples that are checked at the same time share 12 GB. A case that fails within its share runs again with fewer
-others, at last alone with the full amount.
+others, at last alone with the full amount. A slice that leaves out the fuzzer of its suite (`--mutants-only`) has done
+less than CI asks of a slice, so it prints no receipt.
 
 The other 192 faults of these suites, and all faults of the other suites here, only have to break a proof: Lean no
-longer accepts the proof of the target theorem. That shows that the proof depends on the shipped code at this place. It
+longer accepts the proof of the target theorem. For those 192 an error does not count when Lean ran into any limit in the
+same run (`run-strict-suite`). That shows that the proof depends on the shipped code at this place. It
 does not show that the statement is false for the mutant. Neither kind of kill shows that the theorems cover every
 fault. Theorems in `*Extracted.lean` files are generated and have no mutants of their own. Five more suites (Mach-O,
 PE, Snappy, SQLite and XZ) refuse a public theorem that no fault names.
@@ -276,28 +289,47 @@ PE, Snappy, SQLite and XZ) refuse a public theorem that no fault names.
 Nine other checked codecs (Brotli, EBML, MP4, network packets, Ogg, Parquet, PCAP, RTP/RTCP and TIFF) keep their own
 gates, and their kills are semantic: the kernel proves that the committed statement is false for the edited source, on
 one concrete input for each mutant. Eight of them share
-[`checked_refute.aln`](../bench/verify/refute/checked_refute.aln).
+[`checked_refute.aln`](../bench/verify/refute/checked_refute.aln), which hands their tables to `lean_claims.aln`. So do the
+codec, f32 and Zstd gates with their public theorems. Each of the eight also makes an edit without an effect, which no
+counterexample may refute.
 
-Many gates refute statements with text from a table, and Lean accepts more than a proof there: `debug.skipKernelTC` lets
-a false step through without an axiom, and an `instance` between two statements changes what the second one says.
-[`lean_replay.aln`](../bench/verify/lean_replay.aln) therefore compiles the statements first, in a module that holds only
-committed or generated text and one fixed value model. A row of the table may hold only proof steps and names that the
-committed text uses, no declaration. A second Lean process then checks the compiled refutations in the kernel again and
-requires the exact type `claim -> False`. Each Lean process may use 12 GB. A check that reaches the limit exits like a
-failed proof, so it counts as an infrastructure error.
+The other gates that refute statements write their own proof steps. They go through
+[`lean_replay.aln`](../bench/verify/lean_replay.aln), which takes the claim from the theorem in the same way: it compiles the
+whole committed file with the proofs skipped, in a module of its own, and a table cannot bring a statement or a line that
+stands before one. The module gets a name that no other folder holds, and its folder comes first in the search path. A row
+of the table may hold only proof steps and names that the committed text uses, no declaration: `debug.skipKernelTC` lets a
+false step through without an axiom, and an `instance` between two statements changes what the second one says. A second
+Lean process then checks the compiled statements and refutations in the kernel again and requires the exact type
+`claim -> False`. Each Lean process may use 12 GB. A check that reaches the limit exits like a failed proof, so it counts as
+an infrastructure error. On clean code each of these gates also tries every row, which has to fail there.
 
-- These gates go through that module: the 23 checked codec suites above, the nine codecs above, MySQL, RESP, codec,
-  f32, Zstd, typed pilot, recommendation serving, MXFP4, DCN, DLRM and FlashAttention launch, vault, Alien-S,
-  interlock, browser, privacy and voice allocation.
+- These gates go through `lean_replay.aln`: MP4, MySQL, RESP, typed pilot, recommendation serving, MXFP4, DCN, DLRM and
+  FlashAttention launch. The gates that use `lean_claims.aln`, and those of vault, Alien-S, interlock, browser, privacy
+  and voice allocation, share its audit. All of them take the claim from the theorem in the whole proof file, try every
+  counterexample on clean code, and check the whole proof file, with the files of its suite that it imports, as described above.
+- An MP4 fault needs both: the kernel refutes its statement, and Lean rejects the committed proof without running into a
+  limit. Where only a lemma of the proof fails, the runner also needs a listed call whose value the fault changes.
+- The gates of AlienDB, AlienDB Mobile, media, touch, touch kit and game take the statement from a contract file. For each
+  edit, Lean has to accept that statement as the type of the theorem in the whole proof file, over the edited extraction.
+  So a contract cannot speak of another function than the theorem does. A control of the AlienDB gates tries just that.
+  They try every counterexample on clean code too.
+- In all of these gates a public theorem about shipped code fails by name until some fault refutes it. The provenance gate
+  keeps the list of the theorems that use no shipped code, and that list may only shrink.
+- Seven rows compare inputs so large, or loops so long, that the clean code cannot be evaluated in time: `T108` of TLS 1.3,
+  `O92` of Ogg, `m97` of the network packets, `J65` of JWT and the three `bound` rows of the Alien-S hardware loops. They first show one
+  small fact about the edited function. Lean rejects them on clean code at that step, and does not evaluate the rest.
 - The tables of vault, Alien-S, interlock, browser, privacy and voice allocation may add helper declarations. They stand
   beside the proof, not beside the statement, and the kernel checks them again too.
-- The typed pilot takes the binders of a `variable` line from its table. Its clean control compares each statement with the
-  theorem.
 - Eight codec faults refute only an equation of their table, in a module without any theorem's statement. No theorem is
   credited for them.
 - The database, media, touch and game gates, the binding gates for ACR, web, OpenTelemetry and playground, and the
   bound decisions of `check-bound-extraction.aln` have an audit of their own that compiles the statements first and checks
-  the refutation in the kernel again.
+  the refutation in the kernel again. The database and touch kit gates also make the answer of exhausted fuel unknown, and
+  each has a control edit that loops forever and must not count.
+- The gates for MQTT, PostgreSQL, PDF, Arrow, tensor shapes and cryptography compile the clean proof file but do not ask in
+  that run which axioms its theorems rest on. The quantization gate compares the extracted block of its proof file, but its
+  fault run does not check the theorems there. The training planner gate takes any exit status 1 of Lean as the rejection of
+  one of its two faults.
 - The MQTT and PostgreSQL gates negate closed statements of their proof files. No text from a table reaches Lean, so there
   is no second check.
 - The cryptography gate refutes a clause of each theorem in a file of its own and proves that the theorem implies that
@@ -329,10 +361,13 @@ either, every mutant runs. The Arrow IPC and PDF runners take the same options; 
 such as Ogg, MP4 and EBML, ignore the variable and run every mutant. A slice refuses to combine with `--only`, `--all` or
 `--fuzz-only`, and `make check` and `make verify` refuse to start while the variable is set.
 
-- **Every slice:** the check of the whole catalog, extraction, the clean proof and the fuzz budget or ELF corpus. The Arrow IPC
-  and PDF runners also run all `#print axioms` queries of their proof files in every slice.
-- **Split over the slices:** the mutants and the 22 runtime kills of Arrow IPC. The suites of `run-mutants.aln` also split the
-  `#print axioms` queries that they add for the theorems their mutants aim at. Only a complete set of slices covers all of them.
+- **Every slice:** the check of the whole catalog, with a counterexample or a stated reason for every public theorem of the
+  suites that have them; extraction; the clean proof, with the axioms of every public theorem; the clean control of the
+  counterexamples, if the slice has any; and the fuzz budget or ELF corpus. The Arrow IPC and PDF runners run all
+  `#print axioms` queries of their proof files in every slice.
+- **Split over the slices:** the mutants and the 22 runtime kills of Arrow IPC. A slice is taken from the whole list first.
+  Then its mutants part into those with a counterexample and those that only have to break a proof, so a slice may hold one
+  kind alone.
 - **Reports:** `--json` has `shard` and `shards`, with 0 and 1 for a whole suite. Without it, the summary line names the slice, and a
   slice that killed all of its mutants ends with a receipt such as `[MUTANT-SLICE] elf 0/3 killed 66 of 196`. With `--json` the
   receipt goes to stderr.
@@ -4418,8 +4453,8 @@ the approved recovery process.
     edits, with at least one pinned to each of the 61 companion theorems. Every edit must fail at run time, fail
     the proof of its pinned theorem inside that theorem's own source lines, and admit a kernel proof that the
     pinned statement is false on the mutant, quantifiers included. The lemmas used by the pinned proof must
-    still check, so a cascade never counts. Per edit, only the functions named by the isolated proof and their
-    callees are extracted again. Two edits weaken the limit on 64-bit integers and stop at the runtime's checked
+    still check, so a cascade never counts. Per edit, all
+    roots are extracted again, and the statement comes from the whole proof file over that extraction. Two edits weaken the limit on 64-bit integers and stop at the runtime's checked
     61-bit range error instead of an assertion. The unmodified full proof must pass first. Fuzzing covers
     500,000 generated streams, checked against an independent model, and 10,000 raw slices.
   - **Usage:** Import `mysql_checked` as `q`. Pass `(q/mysql-meta-new)` once, then reuse the returned record in

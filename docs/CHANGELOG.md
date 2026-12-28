@@ -15,9 +15,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   kit, game, codec, f32, Zstd, typed pilot, recommendation serving and MXFP4 proofs now has a source fault that contradicts
   it.
 - In the gates of these suites, and in the MySQL, RESP and launch geometry gates, a counterexample can no longer switch
-  the kernel off or change what a statement means. The statements are compiled first, in a module of their own that
-  holds no text of a refutation, and a clean Lean process checks every finished refutation and its exact statement
-  again. The binding gates check their refutations in the kernel a second time too.
+  the kernel off or change what a statement means. The statement is the type of the theorem in the whole proof file. In
+  the AlienDB, AlienDB Mobile, media, touch, touch kit and game gates it comes from a contract file, and Lean checks for
+  every fault that it is that type. The statement is compiled first, in a module of its own that holds no text of a
+  refutation, and a clean Lean process checks every finished refutation and its exact statement again. Lean also has to
+  reject every counterexample on the unedited source. A new public theorem over extracted code fails these gates by name
+  until a fault contradicts it. The binding gates check their refutations in the kernel a second time too.
 - **A `db.pager` opened during a vacuum keeps its rows:** a process that opened a pager while another one vacuumed it could get the
   old `pager.db`, lock it after the vacuum had closed it, and commit into a file that was already replaced. It answered ok, and
   the rows were gone at the next open. The vacuum now locks the new file before it renames it, and an open takes the file that

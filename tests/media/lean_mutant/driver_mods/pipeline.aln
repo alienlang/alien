@@ -1,13 +1,14 @@
 (module lean_mutant.driver_mods.pipeline
   (export run-with find-lean)
+  (import refute.clean_proof :as cp)
   (import sh :as sh)
   (import str :as s)
   (import verify_mutants :as vm)
-  (import lean_mutant.model :only (Case Case-id Suite Suite-tag Suite-fuel Ctx make-Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-jobs
+  (import lean_mutant.model :only (Case Case-id Suite Suite-tag Suite-cases Suite-fuel Ctx make-Ctx Ctx-suite Ctx-root Ctx-tmp Ctx-jobs
                               Ctx-sources Ctx-proof Results ext-rel proof-rel control-case all-cases case-ids first-text slot-files suite-error))
   (import lean_mutant.claims :only (tactics-source forgeries claims-source blank-twins self-check))
   (import lean_mutant.jobs :only (read-rel read-contract read-sources put-file start-proof finish-proof file-job
-                              run-jobs target-thms first-failure compile-base clean-extraction contract-thms put-clean-proof case-dir refute-job jobs-for write-sealed full-proof-error
+                              run-jobs target-thms first-failure compile-base clean-extraction contract-thms put-clean-proof case-dir refute-job jobs-for write-sealed write-ties tied-batch tie-batch full-proof-error
                               slice-error clean-refute-error replay-error put-controls prepare prepare-twins write-slices
                               checker-batch compile-batch verdict-batch audit-batch))
   (import lean_mutant.driver_mods.judgment :only (distinct-error control-error fuel-error summarize))
@@ -48,7 +49,8 @@
   ;; Compile the mutated extractions, then check and audit every generated proof on them.
   (def- run-verdicts ((ctx Ctx) (thms (list str)) (cs (list Case)) (n i64) (r1 Results)) -> Results (!io !fs !fs-ro !exec !actors !try)
     (let* ((_s (write-sealed ctx cs)) (r2 (run-jobs n (compile-batch ctx thms cs) r1)) (rv (run-jobs n (verdict-batch ctx cs) r2))
-           (ra (run-jobs n (audit-batch ctx rv cs) rv)) (fs (Suite-fuel (Ctx-suite ctx)))
+           (ms (Suite-cases (Ctx-suite ctx))) (rt (if (write-ties ctx ms) (run-jobs n (tie-batch ctx ms) (run-jobs n (tied-batch ctx ms) rv)) rv))
+           (ra (run-jobs n (audit-batch ctx rt cs) rt)) (fs (Suite-fuel (Ctx-suite ctx)))
            (rf (run-jobs n (jobs-for fs "exhausted" (lambda ((id str) (c Case)) (refute-job ctx id (case-dir ctx c) (case-dir ctx c)))) ra)))
       (run-jobs n (jobs-for fs "audit:exhausted" (lambda ((id str) (c Case)) (file-job ctx id (case-dir ctx c) (cat (case-dir ctx c) "/Audit.lean")))) rf)))
 
@@ -69,7 +71,8 @@
   ;; Run the whole gate in temporary directory ctx.tmp.
   (def- run-in ((ctx Ctx) (t0 i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((su (Ctx-suite ctx)) (cs (all-cases su)) (thms (target-thms cs nil)) (bad (suite-error su (Ctx-sources ctx)))
-           (e0 (if (equal bad "") (self-check ctx) bad))
+           (gap (cp/unrefuted (proof-rel su) (string-join (Ctx-proof ctx) "\n") (target-thms (Suite-cases su) nil)))
+           (e0 (if (equal bad "") (if (equal gap "") (self-check ctx) gap) bad))
            (e1 (if (and (equal e0 "") (sh/mkdir-p (cat (Ctx-tmp ctx) "/base"))) (prepare-all ctx thms cs) e0)))
       (if (not (equal e1 "")) (fail ctx e1)
         (bind ((rs Results) (e2 str)) (run-stages ctx thms cs)

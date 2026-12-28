@@ -9,6 +9,7 @@
 ;;;      target-pinned oracle rejection, and constructive refutation witness proof on Lean 4.36.0).
 
 (import lean_replay :as lr)
+(import refute.checked_refute :as ck)
 (import sh :as sh)
 (import str :as s)
 (import verify_mutants :as vm)
@@ -236,43 +237,46 @@
                   0)))))))))
 
 ;; Main CLI entry point running Gate 8a runtime/GC checks, M4 dual-oracle, and 15 parallel Lean 4.36.0 mutants.
-;; Every statement that the refutations copy from the proof file is the type of its theorem.
-(def- bound? ((lean-opt str) (src str) (ms (list vm/MutantSpec))) -> bool (!io !fs !fs-ro !exec !try)
+;; The public theorems. lean_claims.aln takes each claim from the theorem itself and checks CodecEmitProof.lean on every
+;; run: its text, each declaration in the kernel, and the axioms of every public theorem.
+(def- public? ((lean-opt str) (jobs i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (bind ((ok bool) (lean str) (why str)) (vm/discover-lean lean-opt "4.36.0")
-    (let* ((v "bench/verify/")
-           (e0 (cat (cr/oracle-error ms) (cr/head-error src)))
-           (e (if (or (not ok) (not (equal e0 ""))) (cat why e0)
-                (sh/with-temp-dir "codec-bound"
-                  (lambda ((dir str))
-                    (let ((e1 (lr/bindings-error lean dir
-                                (list (cons "AlienPrelude" (cat v "AlienPrelude.lean"))
-                                      (cons "AlienTypedPrelude" (cat v "AlienTypedPrelude.lean"))
-                                      (cons "AlienSimp" (cat v "AlienSimp.lean"))
-                                      (cons "CodecEmitExtracted" (cat v "codec/CodecEmitExtracted.lean")))
-                                (lr/bound-text src "CodecEmitProof"
-                                  "AlienPrelude AlienTypedPrelude AlienSimp CodecEmitExtracted" (cr/rows ms) 12))))
-                      ;; A row that redefines the literal 0 for the claim after it must be refused, with and without
-                      ;; the check of its text.
-                      (if (not (equal e1 "")) e1
-                        (lr/hijack-error lean dir (cat dir "/hijack")
-                          (lr/make-Case (cat "import AlienPrelude\nimport CodecEmitExtracted\n"
-                                             "open AlienPrelude CodecEmitExtracted\n") "" (cr/control-rows src) "")
-                          " instance (priority := high) : OfNat Int 0 := OfNat.mk 1\n"))))))))
-      (if (equal e "") t (progn (print-err (cat "[FAIL] codec statements: " e)) nil)))))
+    (let ((e (if ok (cr/oracle-error) why))
+          (suite (vm/make-MutantSuite "codec_emit" "4.36.0" "" "lib/algorithms_mods/codec_emit.aln" nil "bench/verify/codec/codec_roots.txt"
+                   "CodecEmitExtracted" "" "CodecEmitExtracted" "bench/verify/codec/CodecEmitProof.lean" "" (list "--no-macro-cache")
+                   (list "--import-prelude" "--typed") nil nil)))
+      (if (not (equal e "")) (progn (print-err (cat "[FAIL] codec statements: " e)) nil)
+        (and (hijack-refused? lean) (ck/run-public suite (cr/public-rows (codec-mutants)) "" 12 "build/alien-lean" lean jobs))))))
 
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+;; A row that redefines the literal 0 for the claim after it must be refused, with and without the check of its text.
+(def- hijack-refused? ((lean str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((e (sh/with-temp-dir "codec-hijack"
+             (lambda ((dir str)) -> str
+               (let* ((mods (list "AlienPrelude" "AlienTypedPrelude" "AlienSimp")) (e1 (compile-mods lean dir "bench/verify/" mods))
+                      (e2 (if (equal e1 "") (compile-mods lean dir "bench/verify/codec/" (list "CodecEmitExtracted")) e1)))
+                 (if (not (equal e2 "")) e2
+                   (lr/hijack-error lean dir (cat dir "/hijack")
+                     (lr/make-Case (cat "import AlienPrelude\nimport CodecEmitExtracted\nopen AlienPrelude CodecEmitExtracted\n") "" (cr/control-rows) "")
+                     " instance (priority := high) : OfNat Int 0 := OfNat.mk 1\n")))))))
+    (if (equal e "") t (progn (print-err (cat "[FAIL] codec control: " e)) nil))))
+(def- compile-mods ((lean str) (dir str) (from str) (mods (list str))) -> str (!fs !exec !try)
+  (if (null mods) ""
+    (let ((r (sh/exec-timeout 600 (list (cons "LEAN_PATH" dir))
+               (list lean "-M" "12000" "-DwarningAsError=true" "-o" (cat dir "/" (car mods) ".olean") (cat from (car mods) ".lean")) "")))
+      (if (fx= (at r 0) 0) (compile-mods lean dir from (cdr mods)) (cat (car mods) ": " (at r 1) (at r 2))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) 4)
     (if (not ok)
       (progn (print-err (cat "[FAIL] codec mutants: " err)) 2)
       (let* ((_ (run-runtime-gates (sh/abs-path "build/alien") (vm/RunOpts-json-out opts)))
-             (claims (sh/read-file-or "bench/verify/codec/CodecEmitProof.lean" ""))
              (suite (vm/make-MutantSuite
                       "codec_emit" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/algorithms_mods/codec_emit.aln"
                       nil "bench/verify/codec/codec_roots.txt" "CodecEmitExtracted" ""
-                      "MutantExtracted" "" (cr/head (lean-wire-prefix) claims)
+                      "MutantExtracted" "" (lean-wire-prefix)
                       (list "--no-macro-cache") (list "--import-prelude" "--typed")
-                      nil (cr/with-claims claims (codec-mutants))))
-             (rc (if (bound? (vm/RunOpts-lean-bin opts) claims (vm/MutantSuite-mutants suite))
-                   (vm/print-report (vm/run-mutant-suite suite opts) opts) 1)))
+                      nil (cr/with-points (codec-mutants))))
+             (rc (if (public? (vm/RunOpts-lean-bin opts) (vm/RunOpts-jobs opts))
+                   (vm/print-report (vm/run-strict-suite suite opts) opts) 1)))
         (if (and (fx= rc 0) (not (vm/RunOpts-json-out opts))) (print "test-codec-mutants: PASS") 0)
         rc))))

@@ -188,4 +188,4 @@
                           (list "--no-macro-cache") (list "--import-prelude" "--typed")
                           (list "-DwarningAsError=true") (f32-math-mutants))))
             (if (or (pairp (vm/RunOpts-only-ids opts2)) (fx= (public-claims opts2) 0))
-              (vm/print-report (vm/run-trimmed-suite suite opts2) opts2) 1)))))))
+              (vm/print-report (vm/run-strict-suite suite opts2) opts2) 1)))))))

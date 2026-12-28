@@ -319,11 +319,13 @@
                        (vm/RunOpts-quiet opts) (vm/RunOpts-alien-bin opts) (vm/RunOpts-alien-lean-bin opts)))))
 
 ;; Print the report and, for a slice that killed all of its mutants, the receipt that the CI job looks for. A run with --json
-;; prints it to stderr, so that a part of a suite never passes for the whole one in a log.
-(def- finish-slice ((e Entry) (opts vm/RunOpts) (sl (pair i64 i64)) (rep vm/SuiteReport)) -> i64 !io
+;; prints it to stderr, so that a part of a suite never passes for the whole one in a log. `partial` is true when the
+;; runtime gate of the suite was left out: such a run has done less than a slice owes and gets no receipt.
+(def- finish-slice ((e Entry) (opts vm/RunOpts) (sl (pair i64 i64)) (partial bool) (rep vm/SuiteReport)) -> i64 !io
   (let ((rc (vm/print-slice-report rep opts (car sl) (cdr sl))))
     (if (and (fx= rc 0) (fx> (cdr sl) 1))
-      (let ((line (sp/slice-receipt (Entry-key e) (car sl) (cdr sl) (vm/SuiteReport-killed rep) (Entry-count e))))
+      (let ((line (if partial (cat "[INFO] " (Entry-name e) ": no receipt, because --mutants-only left the runtime gate out")
+                    (sp/slice-receipt (Entry-key e) (car sl) (cdr sl) (vm/SuiteReport-killed rep) (Entry-count e)))))
         (if (vm/RunOpts-json-out opts) (print-err line) (print line))) nil)
     rc))
 
@@ -358,21 +360,21 @@
       (fx/ (fx- (sys-time-ns) t0) 1000000) t (in-order (mutant-ids kept nil) all nil) "")))
 
 ;; Faults with a counterexample are judged by it: the kernel refutes the statement of their theorem. The others only
-;; have to break the proof. Both runs check the committed proofs on clean code, with the axioms of every public theorem.
+;; have to break the proof, and never by a limit of Lean. Both runs check the committed proofs on clean code, with the axioms of every public theorem.
 (def- run-suite ((e Entry) (suite vm/MutantSuite) (kept (list vm/MutantSpec)) (opts vm/RunOpts)) -> vm/SuiteReport
     (!io !fs !fs-ro !exec !actors !try)
-  (let* ((t0 (sys-time-ns)) (c (or (claims-of e) (lc/make-Claims nil "" (make-map) (make-map) (make-map))))
+  (let* ((t0 (sys-time-ns)) (c (or (claims-of e) (lc/make-Claims nil "" (make-map) (make-map) (make-map) (make-map))))
          (claimed (lc/with-claim c kept)) (others (lc/without-claim c kept))
          (jobs (vm/RunOpts-jobs opts)) (n (if (fx< jobs 1) 1 jobs))
          (rest (vm/make-RunOpts (vm/RunOpts-lean-bin opts) n (mutant-ids others nil) (vm/RunOpts-json-out opts)
                  (vm/RunOpts-quiet opts) "" "")))
-    (if (null claimed) (vm/run-trimmed-suite suite opts)
+    (if (null claimed) (if (null (claims-of e)) (vm/run-trimmed-suite suite opts) (vm/run-strict-suite suite opts))
       (bind ((ok bool) (lean str) (ver str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
         (let ((r (if ok (lc/run-claims suite c claimed lean n) (cons ver nil))))
           (if (not (equal (car r) ""))
             (vm/make-SuiteReport (Entry-name e) ver (len kept) 0 0 1 (fx/ (fx- (sys-time-ns) t0) 1000000) nil nil
               (cat "counterexamples: " (car r)))
-            (let ((rep (if (pairp others) (vm/run-trimmed-suite suite rest)
+            (let ((rep (if (pairp others) (vm/run-strict-suite suite rest)
                          (vm/make-SuiteReport (Entry-name e) ver 0 0 0 0 0 t nil ""))))
               (print-share e opts (cdr r) (len others))
               (if (vm/SuiteReport-positive-ok rep) (joined e kept (cdr r) rep t0) rep))))))))
@@ -402,7 +404,7 @@
                (t (let ((part (slice-opts e suite opts sl)))
                     (bind ((_ok bool) (mine (list vm/MutantSpec)) (_err str))
                       (vm/filter-mutants (vm/MutantSuite-mutants suite) (vm/RunOpts-only-ids part))
-                      (finish-slice e opts sl (run-suite e suite mine part))))))))))))
+                      (finish-slice e opts sl (and mo (eq (Entry-gate e) 'fuzz)) (run-suite e suite mine part))))))))))))
 
 ;; With a suite selector, --list shows individual mutant IDs and pinned targets.
 (def- list-ids ((ms (list vm/MutantSpec))) -> i64 !io

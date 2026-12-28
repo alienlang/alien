@@ -89,4 +89,13 @@ theorem zeros_words : SliceWordsU60 zeros 1094 :=
     ("T101_bit60_has_compares_one" "h.2.2.2.2.2.2.2.2")
     ("T102_key_update_bad_value_code" "(h [1]).2.2.2.2.2")
     ("T103_hs_overrun_code_m2" "(h [] [20,0,0,32,0] 0 0 0 5 zeros zeros_clean).2.2.2.2")
-    ("T108_seen_clear_keeps_old_bits" "(h (List.replicate 2187 1)!).1.2 1")))
+    ("T108_seen_clear_keeps_old_bits" "(h (List.replicate 2187 1)!).1.2 1"))
+  (scripts
+    ("T108_seen_clear_keeps_old_bits"
+"  have e : tls13_checked_tls13_seen_clear_typed (List.replicate 2187 1) = List.replicate 2187 1 := by
+    unfold tls13_checked_tls13_seen_clear_typed
+    split <;> rfl
+  rw [e] at k
+  revert k
+  decide +kernel
+")))

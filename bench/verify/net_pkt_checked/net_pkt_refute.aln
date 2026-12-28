@@ -216,7 +216,10 @@
        "(h 0 0 0 0 0 0 0 [] (List.replicate 42 0)!!!!!!!!!!!!).2.2.2.2.2.2.2.2.1")
      (list "m97_enc_alloc_bad_cap"
        (cat "(h 0 0 0 0 0 65507 0 1 1 1 65507 (List.replicate 65507 0) (List.replicate 65549 0) (List.replicate 10"
-            " 0)!!!!!!!!!!!!!!!!!!!!).2.2.1"))
+            " 0)!!!!!!!!!!!!!!!!!!!!).2.2.1")
+       (cat "  have e : net_pkt_checked_net_pkt_encode_eth_ipv4_udp_typed 0 0 0 0 (List.replicate 65507 0) 0 65507 = [] := by\n"
+            "    unfold net_pkt_checked_net_pkt_encode_eth_ipv4_udp_typed\n    dsimp only\n    exact ite_eq_left (by decide +kernel)\n"
+            "  rw [e] at k\n  revert k\n  decide +kernel\n"))
      (list "m98_udp_sport_offset"
        (cat "((((h (List.replicate 6 0 ++ [1, 0, 0, 0, 1]) (List.replicate 10 0) 4 0 17 0 0 2 10 0 0 0 0 2 "
             "true).2.2.1!).2!).1!).2!!"))

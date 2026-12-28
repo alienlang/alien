@@ -20,6 +20,7 @@
 (import lean_replay :as lr)
 (import sh :as sh)
 (import ml_lean_rejection :as mlr)
+(import refute.clean_proof :as cp)
 (import verify_mutants :as vm)
 
 ;; Shipped source the gate mutates in scratch copies.
@@ -163,15 +164,17 @@
          "    | (intro p; apply h\n       all_goals try first | exact p | exact p.1 | exact p.2 | exact p.2.1 | exact p.2.2\n"
          "       all_goals first | " side ")\n")))
 
-;; Rows for the claims of one case. A probe alone only negates text written in this file, so each claim must also derive
-;; False from the statement in the proof module.
-(def- claim-rows ((proof str) (claims (list (tuple str str)))) -> (list lr/Row)
+;; Rows for the claims of one case. A probe alone only negates text written in this file, so each row must also derive
+;; False from its claim, the type of the theorem in the proof module.
+(def- claim-rows ((claims (list (tuple str str)))) -> (list lr/Row)
   (if (null claims) nil
     (let* ((name (at (car claims) 0)) (probe (at (car claims) 1)))
-      (cons (lr/make-Row name (mlr/statement proof name)
+      (cons (lr/make-Row name ""
               (cat "  have n" (sub probe (len "example") (len probe)) "\n" (specialize)))
-            (claim-rows proof (cdr claims))))))
-(def- case-of ((proof str) (rows (list lr/Row))) -> lr/Case (lr/make-Case (probe-header proof) "" rows proof))
+            (claim-rows (cdr claims))))))
+(def- case-of ((proof str) (rows (list lr/Row))) -> lr/Case (lr/make-Case (mlr/model) "OcpMxfpCdna4Proofs" rows proof))
+(def- cases-of ((proof str) (ms (list (tuple str str str str (list (tuple str str)))))) -> (list (pair str lr/Case))
+  (if (null ms) nil (cons (cons (at (car ms) 0) (case-of proof (claim-rows (at (car ms) 4)))) (cases-of proof (cdr ms)))))
 
 ;; Skip a nested `/- ... -/` block comment, as the m13 driver does.
 (def- skip-block ((src str) (i i64) (n i64) (depth i64)) -> i64
@@ -496,14 +499,6 @@
   (cat "import OcpMxfpCdna4Proofs\n"
        (check-claims-lines (qualify-claims (claim-names (mutants) nil) nil) nil) "\n"))
 
-;; On the clean replay, the statement text each probe assumes must be the theorem's own type.
-(def- bound-statements ((proof str) (names (list str)) (acc (list str))) -> str
-  (if (null names)
-    (cat "open AlienPrelude AlienTypedPrelude OcpMxfpCdna4Extracted OcpMxfpCdna4Proofs\n"
-         "set_option linter.unusedVariables false\n" (string-join (reverse acc) "\n") "\n")
-    (bound-statements proof (cdr names)
-      (cons (cat "example : " (mlr/statement proof (car names)) " := @OcpMxfpCdna4Proofs." (car names)) acc))))
-
 ;; First claimed name Lean didn't print as a theorem at a line start in out,
 ;; or "" when every one did. The caller prefixes a newline to out, and a
 ;; universe-polymorphic theorem prints as `theorem name.{u}`, hence the
@@ -516,20 +511,6 @@
          (s/contains out (cat "\ntheorem " (car names) ".{")))
      (unprinted-theorem out (cdr names)))
     (t (car names))))
-
-;; Definitions that occur in the statements: the one-line abbreviations and the size bound.
-(def- statement-defs ((lines (list str)) (acc (list str))) -> str
-  (if (null lines) (string-join (reverse acc) "\n")
-    (statement-defs (cdr lines)
-      (if (or (s/starts-with (car lines) "abbrev ") (s/starts-with (car lines) "def Size ")) (cons (car lines) acc) acc))))
-
-;; Imports and the proof module's own definitions, so a probe reads each statement as the theorem does.
-(def- probe-header ((proof str)) -> str
-  (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\n"
-       "import OcpMxfpCdna4Extracted\n"
-       "open AlienPrelude AlienTypedPrelude OcpMxfpCdna4Extracted\n"
-       "set_option linter.unusedVariables false\n"
-       (statement-defs (s/split-lines proof) nil) "\n" (mlr/model)))
 
 ;; Run one command and return "" on success or its output on failure.
 (def- run-or-error ((argv (list str)) (env (list (pair str (? str))))) -> str (!fs-ro !exec !try)
@@ -564,7 +545,7 @@
          (expanded (sh/path-join dir "expanded.aln"))
          (_w (write-file aln src))
          (_p (write-file (sh/path-join dir "OcpMxfpCdna4Proofs.lean") proof))
-         (e0 (if (null claims) "" (lr/write-case (sh/path-join dir "Probe.lean") (case-of proof (claim-rows proof claims)))))
+         (e0 (if (null claims) "" (lr/write-case (sh/path-join dir "Probe.lean") (case-of proof (claim-rows claims)))))
          (e1 (run-or-error (list (sh/abs-path "build/alien") "--expand-macros" "--no-macro-cache" "--file" aln
                                  "--lib-dir" "lib" "--out" expanded) nil)))
     (if (fx> (len (cat e0 e1)) 0)
@@ -602,7 +583,7 @@
       e2
       (progn
         (write-file (sh/path-join (sh/path-join tmp "0-clean") "CheckClaims.lean")
-                    (cat (check-claims-source) (bound-statements proof (claim-names (mutants) nil) nil)))
+                    (check-claims-source))
         (write-file (sh/path-join (sh/path-join tmp "0-neg-section") "CheckClaims.lean")
                     (check-claims-source))
         ""))))
@@ -678,7 +659,7 @@
            (named (mlr/rejected? (at proof 1) out file (car range) (cdr range)))
            (claims (claim-names-of (at m 4) nil))
            (ok (and named (fx= (at probe 1) 0)
-                    (vm/check-refute-axioms-ok? (cat (at probe 2) "\n" (at probe 3)) (lr/refuted-names (case-of text (claim-rows text (at m 4)))))))
+                    (vm/check-refute-axioms-ok? (cat (at probe 2) "\n" (at probe 3)) (lr/refuted-names (case-of text (claim-rows (at m 4)))))))
            (status (cond (ok "[KILLED] ") ((fx= (at proof 1) 0) "[SURVIVED] ") (else "[INVALID] "))))
       (print (cat status (at m 0) " -> " (at m 1)
                   " proof rc=" (str (at proof 1)) " named-theorem-error=" (str named)
@@ -737,18 +718,20 @@
             (s/trunc (s/trim (cat (at neg 2) (at neg 3))) 600 "...")))
       (t ""))))
 
-;; A row that redefines `<=` for the claim after it must be refused, with and without the check of its text.
-(def- hijack-error ((lean str) (tmp str) (proof str)) -> str (!io !fs !exec !try)
-  (let ((goal "0 <= (ueClamp (Int64.ofInt 300)).toInt /\\ (ueClamp (Int64.ofInt 300)).toInt <= 254"))
-    (lr/hijack-error lean (cat (sh/path-join tmp "0-clean") ":" (sh/path-join tmp "shared")) (sh/path-join tmp "hijack")
-      (case-of proof (claim-rows proof (list (vec "ue8m0_clamp_range" (cat "example : Not (" goal ") := by decide")))))
-      (cat " instance (priority := high) : LE Int := LE.mk (fun _ _ => False)\n"
-           " instance (priority := high) (a b : Int) : Decidable (a <= b) := isFalse id\n"))))
+;; No counterexample may work on clean code.
+(def- held-error ((lean str) (tmp str) (jobs i64) (proof str)) -> str (!io !fs !fs-ro !exec !actors !try)
+  (cp/held lean (cat (sh/path-join tmp "0-clean") ":" (sh/path-join tmp "shared")) (sh/path-join tmp "held") (list "-j1") jobs
+    (cases-of proof (mutants))))
+
+;; Every public theorem must be proved from the standard axioms, whether or not a fault refutes it.
+(def- clean-proof-error ((lean str) (tmp str) (proof str)) -> str (!fs !exec !try)
+  (cp/problem lean (cat (sh/path-join tmp "0-clean") ":" (sh/path-join tmp "shared"))
+    (sh/path-join tmp "0-proof/OcpMxfpCdna4Proofs.lean") proof "OcpMxfpCdna4Proofs"))
 
 ;; Preludes once, then extractions, then proofs and probes, then CheckClaims
 ;; against both replays, each phase in parallel batches.
 (def- run-batch ((tmp str) (lean str) (jobs i64) (src str)) -> i64
-  (!io !fs !exec !actors !try)
+  (!io !fs !fs-ro !exec !actors !try)
   (let* ((proof-src (read-file (proof-path)))
          (neg (coverage-negative-control tmp proof-src))
          (cov (if (fx> (len neg) 0) neg (coverage-error (proof-path) proof-src)))
@@ -772,7 +755,8 @@
            (let* ((ext (sh/run-parallel jobs
                          (jobs-for lean tmp all "OcpMxfpCdna4Extracted.lean" t nil)))
                   (e3 (extraction-error ext all))
-                  (ee (if (equal e3 "") (hijack-error lean tmp proof-src) e3)))
+                  (e4 (if (equal e3 "") (clean-proof-error lean tmp proof-src) e3))
+                  (ee (if (equal e4 "") (held-error lean tmp jobs proof-src) e4)))
              (if (fx> (len ee) 0)
                (progn (print-err (cat "[FAIL] " ee)) 1)
                (let* ((specs (append
@@ -803,7 +787,7 @@
                           (fx= (car killed) 35) (fx= (cdr killed) 57)) 0 1))))))))))
 
 ;; Entry point: fail closed without lean, the shipped source, or the proofs.
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
          (lean-arg (flag-value args "--lean"))
          (lean (cond ((null lean-arg) (sh/find-lean))

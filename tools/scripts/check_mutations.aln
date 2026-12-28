@@ -145,11 +145,9 @@
        "theorem tail : sl_f_typed 1 = 2 \\/ True := by simp\nnamespace Tail\ndef tail : Nat := 0\n"))
 
 ;; Proof file with syntax that may not be in a trimmed one. The two targets behind an indented `open scoped` hold for the mutant
-;; only with, and only without, the instance that it opens. Two others look for a way in the file, and one is behind an attribute.
+;; only with, and only without, the instance that it opens. Two others look for a way in the file.
 (def- refused-proof-text () -> str
   (cat "import AlienPrelude\nimport SlExtracted\nopen SlExtracted\n"
-       "attribute [local irreducible] sl_g_typed in\ntheorem shielded : 1 = 1 := by rfl\n"
-       "theorem after_shield : sl_f_typed 1 = 2 \\/ sl_g_typed 1 = 6 := by first | exact Or.inl (by rfl) | exact Or.inr (by rfl)\n"
        "class Pick where val : Nat\nclass Skip where val : Nat\ninstance : Pick := Pick.mk 0\ninstance : Skip := Skip.mk 1\n"
        "namespace Other\nscoped instance (priority := high) : Pick := Pick.mk 1\nscoped instance (priority := high) : Skip := Skip.mk 0\nend Other\n"
        "theorem before_pick : 1 = 1 := Eq.refl 1\n  open scoped Other in\n"
@@ -162,6 +160,11 @@
 (def- refused-proof-more () -> str
   (cat "theorem before_skip : 1 = 1 := Eq.refl 1\n  open scoped Other in\n"
        "theorem without_open : sl_f_typed 1 = 2 \\/ Skip.val = 1 := by first | exact Or.inl (by rfl) | exact Or.inr (by rfl)\n"))
+
+;; Proof file with an attribute command. The check of the clean proof refuses it before anything could be trimmed.
+(def- attribute-proof-text () -> str
+  (cat "import AlienPrelude\nimport SlExtracted\nopen SlExtracted\nattribute [local irreducible] sl_g_typed in\ntheorem shielded : 1 = 1 := by rfl\n"
+       "theorem after_shield : sl_f_typed 1 = 2 \\/ sl_g_typed 1 = 6 := by first | exact Or.inl (by rfl) | exact Or.inr (by rfl)\n"))
 
 ;; Proof file whose targets run a program that asks whether the proof of `spare` is a real one, and whether `spare2.eq_1` is there.
 (def- program-proof-text () -> str
@@ -177,16 +180,18 @@
        "  `(tactic| first | exact (fun _ => Or.inr trivial) $i | rfl)\nend AlienSimp\n"))
 (def- macro-proof-text () -> str
   (cat "import AlienPrelude\nimport AlienSimp\nimport SlExtracted\nopen SlExtracted\ntheorem spare (n : Nat) (h : n < 2) : n < 5 := by omega\n"
-       "theorem by_macro : sl_f_typed 1 = 2 \\/ True := by first | exact Or.inl (by rfl) | alien_omega\n"))
+       "theorem by_other : sl_f_typed 1 = 2 \\/ True := by first | exact Or.inl (by rfl) | alien_omega\n"))
 
 ;; Check trimmed proofs with real Lean on small suites.
 (def- self-test-trims ((opts vm/RunOpts)) -> i64 (!io !fs !exec !actors !try)
   (sh/with-temp-dir "check-mutations-trim"
     (lambda ((dir str)) -> i64
-      (let* ((src (sh/path-join dir "sl.aln")) (good (sh/path-join dir "SlProof.lean")) (refused (sh/path-join dir "SlRefusedProof.lean")) (program (sh/path-join dir "SlProgramProof.lean")) (skip (sh/path-join dir "SlSkipProof.lean")) (native (sh/path-join dir "SlNativeProof.lean"))
+      (let* ((src (sh/path-join dir "sl.aln")) (good (sh/path-join dir "SlProof.lean")) (refused (sh/path-join dir "SlRefusedProof.lean")) (program (sh/path-join dir "SlProgramProof.lean")) (skip (sh/path-join dir "SlSkipProof.lean")) (shield (sh/path-join dir "SlShieldProof.lean")) (limit (sh/path-join dir "SlLimitProof.lean")) (native (sh/path-join dir "SlNativeProof.lean"))
              (mini (sh/path-join dir "mini.aln")) (mini-proof (sh/path-join dir "MiniProof.lean"))
              (wrote (and (sh/write-atomic src "(module sl (export f g)\n  (def f ((x i64)) -> i64 (+ x 1))\n  (def g ((x i64)) -> i64 (+ x 5)))\n" 420)
-                         (sh/write-atomic good (trim-proof-text) 420) (sh/write-atomic refused (refused-proof-text) 420) (sh/write-atomic program (program-proof-text) 420)
+                         (sh/write-atomic good (trim-proof-text) 420) (sh/write-atomic refused (refused-proof-text) 420) (sh/write-atomic shield (attribute-proof-text) 420)
+                         (sh/write-atomic limit (cat "import AlienPrelude\nimport SlExtracted\nopen SlExtracted\ntheorem f_at_1 : sl_f_typed 1 = 2 := by rfl\n"
+                                                     "theorem later : sl_f_typed 1 = 2 := by first | rfl | fail \"maximum recursion depth has been reached\"\n") 420) (sh/write-atomic program (program-proof-text) 420)
                          (sh/write-atomic native (cat "import AlienPrelude\nimport SlExtracted\n-- AlienNative\nopen SlExtracted\ntheorem other : 1 = 1 := by exact rfl\ntheorem f_at_1 : sl_f_typed 1 = 2 := by rfl\n") 420)
                          (sh/write-atomic skip (cat (refused-proof-text) (refused-proof-more)) 420)
                          (sh/write-atomic mini "(module mini (export add1)\n  (def add1 ((x i64)) -> i64 (+ x 1)))\n" 420)
@@ -212,14 +217,16 @@
           (fx+ (st-trims "a file with other syntax runs whole"
                  (vm/run-trimmed-suite
                    (suite "self-test-trims" refused
-                     (list (vm/make-mutant "SCOPED" "after_shield" f-at f-bad) (vm/make-mutant "OPEN" "with_open" f-at f-bad)
+                     (list (vm/make-mutant "OPEN" "with_open" f-at f-bad)
                            (vm/make-mutant "SEARCH" "finds_alt" f-at f-bad) (vm/make-mutant "SIMP" "by_simp" f-at f-bad))) opts)
-                 (list "SCOPED=survived [whole proof]" "OPEN=survived [whole proof]" "SEARCH=survived [whole proof]" "SIMP=survived [whole proof]") "")
+                 (list "OPEN=survived [whole proof]" "SEARCH=survived [whole proof]" "SIMP=survived [whole proof]") "")
           (fx+ (st-trims "a kill in a file with other syntax" (vm/run-trimmed-suite (suite "self-test-trims" skip (list (vm/make-mutant "SKIP" "without_open" f-at f-bad))) opts)
                  (list "SKIP=killed [whole proof]") "")
-          (fx+ (st-trims "a file with programs runs whole"
+          (fx+ (st-trims "a file with an attribute command is refused"
+                 (vm/run-trimmed-suite (suite "self-test-trims" shield (list (vm/make-mutant "SCOPED" "after_shield" f-at f-bad))) opts) nil "may not contain: attribute")
+          (fx+ (st-trims "a file with programs is refused"
                  (vm/run-trimmed-suite (suite "self-test-trims" program (list (vm/make-mutant "ASKS" "asks" f-at f-bad) (vm/make-mutant "LOOKS" "looks" f-at f-bad))) opts)
-                 (list "ASKS=survived [whole proof]" "LOOKS=survived [whole proof]") "")
+                 nil "may not contain: run_tac")
           (fx+ (st-trims "a file that names AlienNative runs whole" (vm/run-trimmed-suite (suite "self-test-trims" native kill) opts) (list "KILL=killed [whole proof]") "")
           (fx+ (st-trims "a suite with two lists of roots runs whole"
                  (vm/run-trimmed-suite (suite "self-test-trims" good (cons (vm/make-MutantSpec "ROOTS" "f_at_1" (list (vm/make-MutantEdit "" f-at f-bad)) "sl/g,sl/f" "" "") kill)) opts)
@@ -228,7 +235,7 @@
                  (vm/run-trimmed-suite
                    (vm/make-MutantSuite "self-test-trims" "4.36.0" "bench/verify/AlienPrelude.lean" src nil "" "" "sl/f" "SlExtracted" "" "import AlienPrelude\nimport SlExtracted\nopen SlExtracted\n"
                      (list "--no-macro-cache") (list "--import-prelude") nil
-                     (list (vm/make-oracle-mutant "ORACLE" "o1" "sl/f" "(+ x 1)" "(+ x 9)" "theorem o1 : sl_f_typed 5 = 6 := by rfl" "theorem r_o1 : sl_f_typed 5 = 14 := by rfl"))) opts)
+                     (list (vm/make-oracle-mutant "ORACLE" "o1" "sl/f" "(+ x 1)" "(+ x 9)" "theorem o1 : sl_f_typed 5 = 6 := by rfl" "((\"o1\" \"sl_f_typed 5 = 6\" \"  revert h\\n  decide +kernel\"))"))) opts)
                  (list "ORACLE=killed") "")
           (fx+ (st-check (cat "alien-simp-sha256 is the digest of bench/verify/AlienSimp.lean; read the macros there again before you change it, got "
                               (crypto/sha256-hex (sh/read-file-or "bench/verify/AlienSimp.lean" "")))
@@ -236,9 +243,13 @@
           (fx+ (st-trims "a proof with another AlienSimp runs whole"
                  (vm/run-trimmed-suite
                    (vm/make-MutantSuite "self-test-trims" "4.36.0" (sh/path-join other "AlienPrelude.lean") src nil "" "" "sl/f,sl/g" "SlExtracted" macro-proof ""
-                     (list "--no-macro-cache") (list "--import-prelude" "--typed") nil (list (vm/make-mutant "MACRO" "by_macro" f-at f-bad))) opts)
+                     (list "--no-macro-cache") (list "--import-prelude" "--typed") nil (list (vm/make-mutant "MACRO" "by_other" f-at f-bad))) opts)
                  (list "MACRO=survived [whole proof]") "")
           (fx+ (st-trims "a suite that is not on the list runs on the whole proof" (vm/run-trimmed-suite (suite "self-test-whole" good kill) opts) (list "KILL=killed [whole proof]") "")
+          ;; The mutant breaks `f_at_1`, and a later theorem reports a limit. That counts only without the strict rule.
+          (fx+ (st-trims "a limit behind the target" (vm/run-trimmed-suite (suite "self-test-whole" limit kill) opts) (list "KILL=killed [whole proof]") "")
+          (fx+ (st-trims "a limit behind the target under the strict rule" (vm/run-strict-suite (suite "self-test-whole" limit kill) opts) (list "KILL=infra_error [whole proof]") "")
+          (fx+ (st-trims "the strict rule" (vm/run-strict-suite (suite "self-test-whole" good kill) opts) (list "KILL=killed [whole proof]") "")
           (fx+ (st-trims "run-mutant-suite never trims" (vm/run-mutant-suite (suite "self-test-trims" good kill) opts) (list "KILL=killed [whole proof]") "")
           (fx+ (bind ((ok bool) (rep (? vm/SuiteReport)) (err str)) (run-manifest (selftest-manifest "self-test-trims" mini mini-proof "M_KILL" "(+ x 2)") opts)
                  (if (or (not ok) (null rep)) (st-check (cat "manifest of a suite on the list: " err) nil)
@@ -251,7 +262,7 @@
                  (vm/run-suite-with (suite "self-test-trims" good kill) opts (broken-trimmer lost public)) (list "KILL=killed [whole proof]") "")
           (st-trims "a copy that lost a modifier stops the suite"
                  (vm/run-suite-with (suite "self-test-trims" good kill) opts (s/replace-all (broken-trimmer lost public) " || !c.structEq s then" " then")) nil
-                 "trimmed proofs do not declare the same as the whole proof")))))))))))))))))))))
+                 "trimmed proofs do not declare the same as the whole proof")))))))))))))))))))))))))
 
 ;; The program for trimmed proofs with one piece of its text replaced, or "" when that is not there once, which no check takes.
 (def- broken-trimmer ((old str) (new str)) -> str

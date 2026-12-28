@@ -14,6 +14,7 @@
 
 (module lean_mutant_gate
   (import lean_replay :as lr)
+  (import refute.clean_proof :as cp)
   (import sh :as sh)
   (import str :as s)
   (import verify_mutants :as vm)
@@ -25,7 +26,7 @@
           case-id case-thm case-edit settle live? stage judge-ok judge-frozen judge-refuted judge-holds failed-in? first-bad-claim first-failure
           start-runs control build-preludes lean-spec replay-spec replay-control write-proofs olean-spec tmp-env in-root print-runs tally outcome-text
           control-source committed-control text-errors rebind-errors id-errors repeat-errors check-spec
-          some-fuel confirm-fuel)
+          some-fuel confirm-fuel confirm-clean)
 
   ;; One extracted module: committed Lean file, frozen proof file, reviewed production sources, extraction arguments, and
   ;; the Lean helpers its refutations use. `siblings` lists `(check-id . module)` of other extractions of the same sources.
@@ -250,22 +251,26 @@
   ;; Last step of a refutation: the instantiated conclusion evaluates to false.
   (def- final-step () -> str "\n  exact absurd k (by decide +kernel)")
 
-  ;; Module of the claim of a case: the context of its theorem and the claim, all of it committed text.
+  ;; Module of the claim of a case: the whole proof file with its proofs skipped, and the claim, which is the type of the
+  ;; theorem there. No statement is copied, so no instance, `open` or name can give the claim another meaning.
   (def- claim-source ((c Case) (proof str) (head str)) -> str
-    (let* ((tg (Case-target c)) (ns (Target-ns tg)) (thm (case-thm c)) (context (claim-context (proof-chunks proof ns) thm)))
-      (lr/publish (cat head context "\nend " ns "\n" (claim-mark) (claim-scope tg proof context) (claim-def proof thm) "end " ns "\n"))))
+    (let ((ns (Target-ns (Case-target c))))
+      (lr/claim-module (cat head proof) (cat (Target-helpers (Case-target c)) "\n" (Case-term c) "\n" (Case-holds c)) (cat ns ".FrozenClaim") (cat ns "." (case-thm c)))))
   ;; Start of a module that imports the claim from `mod`, in the scope of the claim and with the helpers of the table.
   (def- proof-opening ((c Case) (proof str) (mod str)) -> str
     (let* ((tg (Case-target c)) (context (claim-context (proof-chunks proof (Target-ns tg)) (case-thm c))))
       (cat "import " mod "\nnamespace " (Target-ns tg) "\n" (open-lines (s/split-lines context) nil)
-           "set_option linter.all false\n" (Target-helpers tg) "\n")))
+           "set_option linter.all false\n" (model-text proof) (Target-helpers tg) "\n")))
+  ;; A theorem about every value model has the model as its first argument. The claim is refuted for one, and proved for all.
+  (def- for-model ((proof str) (step str)) -> str (if (equal (model-text proof) "") "" step))
 
   ;; Kernel obligation: the frozen claim is false once its definitions come from the mutated extraction. The case term
   ;; instantiates the claim; its premises must then evaluate to true and its conclusion to false. A control's term must
   ;; be an equation as written, so an undischarged premise cannot stand in for a claim that holds.
   (def- refute-source ((c Case) (proof str) (mod str)) -> str
     (cat (proof-opening c proof mod)
-         "theorem frozen_claim_refuted : _root_.Not FrozenClaim := by\n  intro h\n  delta FrozenClaim at h\n  have k"
+         "theorem frozen_claim_refuted : _root_.Not FrozenClaim := by\n  intro h\n  delta FrozenClaim at h\n"
+         (for-model proof "  try replace h := @h claimModel\n") "  have k"
          (if (equal (Case-expect c) "UNREFUTED") " : _ = _ := " " := ")
          (Case-term c) "\n  repeat replace k := k (by decide)" (final-step) "\nend " (Target-ns (Case-target c)) "\n"))
 
@@ -274,7 +279,7 @@
   ;; discard it, so the proof of the whole claim is what counts.
   (def- holds-source ((c Case) (proof str) (mod str)) -> str
     (cat (proof-opening c proof mod)
-         "theorem frozen_claim_holds : FrozenClaim := by\n  delta FrozenClaim\n  " (Case-holds c)
+         "theorem frozen_claim_holds : FrozenClaim := by\n  delta FrozenClaim\n" (for-model proof "  try intro (_ : AValModel)\n") "  " (Case-holds c)
          "\n\ntheorem term_uses_claim {FrozenClaim : Prop} (h : FrozenClaim) : True := by\n  fail_if_success\n    have k : _ = _ := " (Case-term c)
          "\n  trivial\nend " (Target-ns (Case-target c)) "\n"))
 
@@ -286,11 +291,12 @@
   ;; module of its own. `head` holds the imports. The helpers of the table stand beside the proof, not beside the claim, so
   ;; the kernel checks them again and none of them can change what the claim says.
   (def write-proofs ((c Case) (proof str) (head str) (dir str)) -> bool (!fs !try)
-    (let* ((ns (Target-ns (Case-target c))) (claim (cat ns ".FrozenClaim")) (fuel (some-fuel proof))
+    (let* ((ns (Target-ns (Case-target c))) (claim (cat ns ".FrozenClaim")) (fuel (some-fuel-in proof (case-thm c)))
            (refuted (list (lr/make-Goal (cat ns ".frozen_claim_refuted") claim "refutes")))
            (mod (lambda ((name str)) -> str (lr/claims-module (cat dir "/" name ".lean"))))
            (holds (list (lr/make-Goal (cat ns ".frozen_claim_holds") claim "proves") (lr/make-Goal (cat ns ".term_uses_claim") claim "uses"))))
       (and (put-proof c dir head "Refute" proof (refute-source c proof (funcall mod "Refute")) refuted)
+           (sh/mkdir-p (cat dir "/held")) (put-proof c (cat dir "/held") head "Refute" proof (refute-source c proof (funcall mod "held/Refute")) refuted)
            (sh/mkdir-p (cat dir "/fuel")) (put-proof c (cat dir "/fuel") head "Fuel" fuel (refute-source c fuel (funcall mod "fuel/Fuel")) refuted)
            (put-proof c dir head "Holds" proof (holds-source c proof (funcall mod "Holds")) holds))))
 
@@ -479,6 +485,24 @@
   ;; Proof text for the sealed refutation. "Some amount of fuel f'" includes none at all, where the real definitions give
   ;; their fixed answer; the refutation over those has dealt with it, so here f' starts at one.
   (def some-fuel ((text str)) -> str (s/replace-all text " f' " " (f' + 1) "))
+  ;; The same in the statement of theorem `thm` alone.
+  (def- some-fuel-in ((proof str) (thm str)) -> str
+    (let* ((i (string-find proof (cat "\ntheorem " thm) 0)) (e (if (fx< i 0) -1 (proof-start proof i))))
+      (if (fx< e 0) proof (cat (sub proof 0 i) (some-fuel (sub proof i e)) (sub proof e (len proof))))))
+
+  ;; Every counterexample also runs over the clean extraction in `path`, where its claim is a proved theorem. Lean has to
+  ;; reject it inside its theorem. One that works there says nothing about the edit, and one that hits a limit shows nothing.
+  (def confirm-clean ((ctx Ctx) (rs (list Run)) (path (fn (Run) str))) -> (list Run) (!io !fs !fs-ro !exec !actors !try)
+    (stage ctx (reopen rs)
+      (lambda ((r Run)) -> JobSpec (replay-spec ctx (case-id (Run-c r)) (funcall path r) (held-file r)))
+      (lambda ((r Run) (res Result)) -> Run (judge-clean r (held-file r) res))))
+  (def- held-file ((r Run)) -> str (cat (Run-dir r) "/olean/held/Refute.lean"))
+  (def- reopen ((rs (list Run))) -> (list Run)
+    (if (null rs) nil (cons (if (equal (Run-status (car rs)) "KILLED") (settle (car rs) "" "") (car rs)) (reopen (cdr rs)))))
+  (def- judge-clean ((r Run) (file str) (res Result)) -> Run (!fs-ro !try)
+    (if (cp/rejected-in? "\ntheorem frozen_claim_refuted " (at res 1) (cat (at res 2) "\n" (at res 3)) file (sh/read-file-or file ""))
+      (settle r "KILLED" (cat (case-thm (Run-c r)) " refuted"))
+      (settle r "INVALID" (cat "its counterexample must fail on clean code, exit " (str (at res 1)) ": " (brief res)))))
 
   ;; Confirm a kill whose refutation also holds over the sealed definitions.
   (def- judge-sealed ((r Run) (res Result)) -> Run (!fs-ro !try)
@@ -800,8 +824,10 @@
            (r6 (stage ctx r5
                  (lambda ((r Run)) -> JobSpec (replay-spec ctx (funcall id r) (funcall path r) (funcall work r "Holds.lean")))
                  (lambda ((r Run) (res Result)) -> Run (judge-holds r res)))))
-      (confirm-fuel ctx r6 (lambda ((r Run)) -> str (sh/path-join (Run-dir r) (ext-rel suite (run-target r))))
-        (lambda ((_r Run)) -> str (sh/path-join (Ctx-tmp ctx) "olean")))))
+      (confirm-clean ctx
+        (confirm-fuel ctx r6 (lambda ((r Run)) -> str (sh/path-join (Run-dir r) (ext-rel suite (run-target r))))
+          (lambda ((_r Run)) -> str (sh/path-join (Ctx-tmp ctx) "olean")))
+        (lambda ((r Run)) -> str (cat (sh/path-join (Ctx-tmp ctx) (cat "clean/" (Target-tag (run-target r)))) ":" pre)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Clean control
@@ -1156,11 +1182,25 @@
   (def text-errors ((root str) (text str) (tgs (list Target)) (cs (list Case))) -> (list str) (!fs-ro !try)
     (append (id-errors (case-ids cs nil) (make-map) nil) (append (repeat-errors root cs (make-map) nil) (helper-errors tgs (term-errors cs (lr/known-words (cat text "\n" (helper-texts tgs))) nil)))))
 
+  ;; Public theorems about shipped code that no fault refutes, one message for each proof file. A file whose first line
+  ;; marks it as a design specification has none, which the provenance gate checks.
+  (def- theorem-gaps ((root str) (rels (list str)) (names (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null rels) (reverse acc)
+      (let* ((txt (sh/read-file-or (sh/path-join root (car rels)) ""))
+             (why (if (s/starts-with txt "-- @alien-proof: design-spec\n") "" (cp/unrefuted (car rels) txt names))))
+        (theorem-gaps root (cdr rels) names (if (equal why "") acc (cons why acc))))))
+  (def- all-proofs ((suite Suite) (tgs (list Target)) (acc (map str bool))) -> (list str)
+    (if (null tgs) (map-keys acc)
+      (all-proofs suite (cdr tgs) (name-set (proof-rels suite (s/split-ws (Target-proof (car tgs))) nil) acc))))
+  (def- case-thms ((cs (list Case)) (acc (list str))) -> (list str) (if (null cs) acc (case-thms (cdr cs) (cons (case-thm (car cs)) acc))))
+
   ;; Problems found before anything runs: the case tables, then the source manifest.
   (def- static-errors ((root str) (suite Suite)) -> (list str) (!fs-ro !try)
     (append (text-errors root (committed-text root suite (Suite-targets suite)) (Suite-targets suite)
               (append (Suite-cases suite) (Suite-controls suite)))
-      (append (target-rebinds root suite (Suite-targets suite) nil) (manifest-errors root suite (Suite-targets suite) nil))))
+      (append (target-rebinds root suite (Suite-targets suite) nil)
+        (append (theorem-gaps root (all-proofs suite (Suite-targets suite) (make-map)) (case-thms (Suite-cases suite) nil) nil)
+                (manifest-errors root suite (Suite-targets suite) nil)))))
   ;; Extractions and proof files of the targets.
   (def- committed-text ((root str) (suite Suite) (tgs (list Target))) -> str (!fs-ro !try)
     (if (null tgs) ""

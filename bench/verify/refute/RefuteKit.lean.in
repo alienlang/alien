@@ -72,6 +72,12 @@ theorem chosen_slots (n : Nat) (h : Exists fun xs : List Int => xs.length = n) :
       . exact h i (by omega) (by omega)
     . intro h i _ _; exact h i)
 
+/-- An integer with a property that only numbers of a range can have. -/
+@[reducible] def somewhere (p : Int -> Prop) (d : Decidable (forall i, p i -> False)) : Decidable (Exists p) :=
+  match d with
+  | isTrue h => isFalse fun e => e.elim h
+  | isFalse h => isTrue (Classical.byContradiction fun n => h fun i hi => n (Exists.intro i hi))
+
 /-- A conclusion that mentions the proof of its premise. -/
 @[reducible] def dependent (p : Prop) (q : p -> Prop) (dp : Decidable p) (dq : forall h, Decidable (q h)) :
     Decidable (forall h, q h) :=
@@ -86,7 +92,8 @@ partial def bounds (i e : Expr) (lo hi : Option Expr) : Prod (Option Expr) (Opti
   let free (a : Expr) := !a.containsFVar i.fvarId! && !a.hasLooseBVars
   let next (a : Expr) := mkIntAdd a (mkIntLit 1)
   match e with
-  | .forallE _ p b _ =>
+  | .forallE n p b bi =>
+    if let (``And, #[p1, p2]) := p.getAppFnArgs then bounds i (.forallE n p1 (.forallE n p2 b bi) bi) lo hi else
     let (l, u) := match p.getAppFnArgs with
       | (``LE.le, #[_, _, a, b]) | (``GE.ge, #[_, _, b, a]) =>
         if b == i && free a then (some a, none) else if a == i && free b then (none, some (next b)) else (none, none)
@@ -132,6 +139,10 @@ partial def procedure (e : Expr) : MetaM Expr := do
     | (``Or, #[a, b]) => return <- mkAppOptM ``instDecidableOr #[a, b, <- procedure a, <- procedure b]
     | (``Not, #[a]) => return <- mkAppOptM ``instDecidableNot #[a, <- procedure a]
     | (``Iff, #[a, b]) => return <- mkAppOptM ``instDecidableIff #[a, b, <- procedure a, <- procedure b]
+    | (``Exists, #[t, p]) =>
+      if t.isConstOf ``Int then
+        let nowhere := .forallE `i t (.forallE `h (mkApp p (.bvar 0)).headBeta (mkConst ``False) .default) .default
+        return <- mkAppOptM ``somewhere #[p, <- procedure nowhere]
     | _ => pure ()
     if let .some i <- (try trySynthInstance (<- mkAppM ``Decidable #[e]) catch _ => pure .none) then return i
     if (<- matchMatcherApp? e).isSome || e.isAppOf ``ite || e.isAppOf ``dite then
@@ -466,7 +477,9 @@ def fits (lo hi : Int) (xs : List Int) : Bool := xs.all fun x => decide (lo <= x
 
 /-- Check that the closed integer or list of integers `e` stays in range `r`. -/
 def inRange (e : Expr) (r : Prod Int Int) (place : MessageData) : MetaM Unit := do
-  let e := (<- plain e).1
+  -- An entry of a buffer that is chosen by its length alone can be anything. Its other entries are checked.
+  let e := (<- plain e).1.replace fun x =>
+    if x.isAppOfArity ``slot 2 then some (.lam `i (mkConst ``Nat) (mkIntLit 0) .default) else none
   let int := mkConst ``Int
   let xs := if (<- inferType e).isConstOf ``Int then mkApp3 (mkConst ``List.cons [.zero]) int e
     (mkApp (mkConst ``List.nil [.zero]) int) else e
