@@ -1,0 +1,46 @@
+;;; tests/stdlib/media/raster/coverage_mods/paint.aln -- Gradient interpolation, source-over compositing and clip rectangles.
+
+(module raster.coverage_mods.paint
+  (export test-gradients-compositing-clip)
+  (import raster :as r)
+  (import media_stdlib_helpers :only (assert!))
+  (import raster.common :only (ok-cv canvas-area near? inear?))
+
+  ;; Tests linear/radial gradients, Porter-Duff source-over compositing, and clip rectangles.
+  (def test-gradients-compositing-clip () -> bool
+    (let* ((lim (r/raster-default-limits))
+           (stops (list (r/grad-stop 0.0 (r/rgb 255 0 0))
+                        (r/grad-stop 0.5 (r/rgb 0 255 0))
+                        (r/grad-stop 1.0 (r/rgb 0 0 255))))
+           (p-full (r/path-rect (r/path-empty) 0.0 0.0 100.0 20.0))
+           (cv-lg (ok-cv (r/canvas-render-scene 100 20 (r/rgba 0 0 0 0)
+                           (list (r/DrawFill p-full 'nonzero (r/paint-linear 0.0 0.0 100.0 0.0 stops 'pad) nil)) lim) "lg"))
+           (c0 (r/canvas-pixel-at cv-lg 0 10))
+           (c50 (r/canvas-pixel-at cv-lg 50 10))
+           (c99 (r/canvas-pixel-at cv-lg 99 10))
+           (p-sq (r/path-rect (r/path-empty) 0.0 0.0 100.0 100.0))
+           (cv-rg (ok-cv (r/canvas-render-scene 100 100 (r/rgba 0 0 0 0)
+                           (list (r/DrawFill p-sq 'nonzero
+                                             (r/paint-radial 50.0 50.0 50.0 50.0 50.0 stops 'pad) nil)) lim) "rg"))
+           (rc0 (r/canvas-pixel-at cv-rg 50 50))
+           (rc99 (r/canvas-pixel-at cv-rg 99 50))
+           (cv-pd (ok-cv (r/canvas-render-scene 20 20 (r/rgba 0 0 255 128)
+                           (list (r/DrawFill (r/path-rect (r/path-empty) 0.0 0.0 20.0 20.0) 'nonzero
+                                             (r/paint-solid (r/rgba 255 0 0 128)) nil)) lim) "pd"))
+           (pd (r/canvas-pixel-at cv-pd 10 10))
+           (cv-cl (ok-cv (r/canvas-render-scene 40 40 (r/rgba 0 0 0 0)
+                           (list (r/DrawFill (r/path-rect (r/path-empty) 0.0 0.0 40.0 40.0) 'nonzero
+                                             (r/paint-solid (r/rgb 255 255 255)) (r/clip-rect 10 10 30 30)))
+                           lim) "cl")))
+      (and (assert! (and (fx> (r/color-r c0) 245) (fx< (r/color-b c0) 10)) "linear grad start red")
+           (assert! (and (fx> (r/color-g c50) 240) (fx< (r/color-r c50) 15)) "linear grad mid green")
+           (assert! (and (fx> (r/color-b c99) 245) (fx< (r/color-r c99) 10)) "linear grad end blue")
+           (assert! (fx> (r/color-r rc0) 245) "radial grad center red")
+           (assert! (fx> (r/color-b rc99) 240) "radial grad rim blue")
+           (assert! (and (inear? (r/color-a pd) 192 1) (inear? (r/color-r pd) 170 2)
+                         (inear? (r/color-b pd) 85 2)) "Porter-Duff 50% red over 50% blue")
+           (assert! (fx= (r/color-a (r/canvas-pixel-at cv-cl 15 15)) 255) "inside clip painted")
+           (assert! (fx= (r/color-a (r/canvas-pixel-at cv-cl 5 15)) 0) "outside clip untouched")
+           (assert! (near? (canvas-area cv-cl) 400.0 0.01) "clipped area exact 20x20"))))
+
+)

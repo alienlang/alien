@@ -1,0 +1,85 @@
+;;; tests/media/jni_fault_mods/support_refs.aln -- Context offsets, exception sequencing and Java local references.
+
+(module jni_fault_mods.support_refs
+  (export o-pending o-unchecked o-refs o-live-refs o-blocks o-profile o-exact o-data-len o-ints-len o-preview two31
+          arg-data arg-ints enter ref-slot ref-index live-ref-p need-ref need-range ref-result void-result)
+  (import jni_paths :only (g s! add! bad pick tr))
+
+  ;; Context block: +0 function table (so the block is the JNIEnv), then the counters below and those of jni_paths.aln, the
+  ;; function table at 8192, the SDK buffers at 12288, the SDK error text at 12800, the reference table at 13312 and the
+  ;; buffer table at 14336.
+  (def o-pending () -> i64 8)
+  (def o-unchecked () -> i64 16)
+  (def o-refs () -> i64 40)
+  (def o-live-refs () -> i64 48)
+  (def o-blocks () -> i64 56)
+  (def o-profile () -> i64 88)
+  (def o-exact () -> i64 96)
+  (def o-data-len () -> i64 104)
+  (def o-ints-len () -> i64 112)
+  ;; Requested preview bit for the extended thumbnail entry, or -1 for other entries.
+  (def o-preview () -> i64 120)
+  (def two31 () -> i64 2147483648)
+  ;; Java references handed out by the model start here. The three arguments below are caller-owned references.
+  (def- ref-base () -> i64 4096)
+  (def arg-data () -> i64 16)
+  (def arg-ints () -> i64 32)
+
+  ;; Checks the rules for a JNI call that is not allowed while an exception is pending or unchecked.
+  (def enter ((c int) (name str)) -> i64 !ffi
+    (progn
+      (if (fx= (g c (o-pending)) 1) (bad c (cat name " with a pending exception")) nil)
+      (if (fx> (g c (o-unchecked)) 0) (bad c (cat name " before ExceptionCheck")) nil)
+      (s! c (o-unchecked) 1)))
+
+  ;; Table word of reference k: 0 once deleted, else 1 plus the array length (0 for a class).
+  (def ref-slot ((k i64)) -> i64 (fx+ 13312 (fx* 8 k)))
+
+  ;; Creates a live local reference to an array of n elements.
+  (def- new-ref ((c int) (n i64)) -> i64 !ffi
+    (let ((k (g c (o-refs))))
+      (if (fx>= k 128) (error "jni_fault: too many references") nil)
+      (s! c (ref-slot k) (fx+ n 1))
+      (s! c (o-refs) (fx+ k 1))
+      (add! c (o-live-refs) 1)
+      (fx+ (ref-base) k)))
+
+  ;; Index of a reference made on this path, or -1.
+  (def ref-index ((c int) (r int)) -> i64 !ffi
+    (if (and (fixnump r)
+          (fx>= r (ref-base))
+          (fx< r (fx+ (ref-base) (g c (o-refs)))))
+      (fx- r (ref-base))
+      -1))
+
+  ;; True for a caller-owned argument or a live reference of this path.
+  (def live-ref-p ((c int) (r int)) -> bool !ffi
+    (or (= r (arg-data)) (= r (arg-ints))
+        (let ((k (ref-index c r))) (and (fx>= k 0) (fx> (g c (ref-slot k)) 0)))))
+
+  ;; Fails the path when a call uses NULL or a deleted reference.
+  (def need-ref ((c int) (r int)) -> i64 !ffi
+    (if (live-ref-p c r) 0 (bad c "dead reference")))
+
+  ;; Fails the path when elements off..off+n-1 are not all inside array r. A caller's array has length 0 until the bridge
+  ;; asks for its length.
+  (def need-range ((c int) (r int) (off i64) (n i64)) -> i64 !ffi
+    (let* ((k (ref-index c r))
+           (size (cond ((= r (arg-data)) (g c (o-data-len))) ((= r (arg-ints)) (g c (o-ints-len)))
+                       ((fx>= k 0) (fx- (g c (ref-slot k)) 1)) (t -1))))
+      (if (and (fx>= off 0) (fx>= n 0) (fx<= (fx+ off n) size)) 0 (bad c "outside the Java array"))))
+
+  ;; Outcome of a call that returns a reference to n elements: success, plain NULL, exception with NULL, or exception with a
+  ;; reference.
+  (def ref-result ((c int) (n i64)) -> i64 !ffi
+    (let ((k (pick c 4)))
+      (if (fx>= k 2) (s! c (o-pending) 1) nil)
+      (let ((r (if (or (fx= k 0) (fx= k 3)) (new-ref c n) 0)))
+        (tr c (cat "->" (str r) (if (fx>= k 2) "!" "") ";"))
+        r)))
+
+  ;; Outcome of a void call: success or an exception.
+  (def void-result ((c int)) -> i64 !ffi
+    (if (fx= (pick c 2) 1) (progn (s! c (o-pending) 1) (tr c "!;")) (tr c ";")))
+
+)

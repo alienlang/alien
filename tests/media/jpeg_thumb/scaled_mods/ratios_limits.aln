@@ -1,0 +1,75 @@
+;;; tests/media/jpeg_thumb/scaled_mods/ratios_limits.aln -- Scaled entropy minimums, layout fallback and rejection checks.
+
+(module jpeg_thumb.scaled_mods.ratios_limits
+  (export test-scaled-entropy-min test-scaled-ratio-rejections)
+  (import image :as img)
+  (import jpeg :as jpg)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-work-err check-err-sub check-img-dims
+                                           rep-byte bytes-of jpg-sof jpg-sos jpg-std-hdr))
+  (import jpeg_thumb.fixtures :only (run-cases! for-vals! build-custom-sof-jpeg))
+  (import jpeg_thumb.scaled_mods.ratios_pixels :only (ratio-jpeg))
+
+  ;; Pins header admission independently of scan validation or scaled dispatch.
+  (def- check-ratio-layout-rejected ((j str) (tag str)) -> i64 (!io)
+    (let ((lay (unwrap-ok (jpg/jpeg-probe-sof-layout j 16384 16384) tag)))
+      (check (not (jpg/jpegsoflayout-fast-layout lay)) (cat tag " fast layout"))))
+
+  ;; Unsupported but valid layouts return the full 33x25 image for every reduced scale.
+  (def- check-ratio-fallback ((j str) (lim img/ImageLimits) (tag str)) -> i64 (!io)
+    (check-ratio-layout-rejected j tag)
+    (for-vals! sc (2 4 8)
+      (check-img-dims (unwrap-ok (jth/jpeg-decode-scaled j sc lim) tag) 33 25 3 (cat tag " full decode")))
+    0)
+
+  ;; With one-bit DC and EOB codes, each block needs two bits. The short case starts with an invalid
+  ;; Huffman code in a stuffed FF byte, so a missed preflight produces a different error.
+  (def- check-scaled-entropy-min ((w i64) (h i64) (ch i64) (comps (list i64)) (scan (list i64))
+                                    (need i64) (tag str)) -> i64 (!io)
+    (let* ((hdr (cat (jpg-std-hdr t) (jpg-sof 192 w h comps) (jpg-sos scan)))
+           (eoi (bytes-of '(255 217)))
+           (exact (cat hdr (rep-byte need 0) eoi))
+           (short (cat hdr (bytes-of '(255 0)) (rep-byte (fx- need 2) 0) eoi))
+           (lim (img/image-default-limits)))
+      (for-vals! sc (2 4 8)
+        (check-img-dims (unwrap-ok (jth/jpeg-decode-scaled exact sc lim) tag)
+                        (fx/ (fx+ w (fx- sc 1)) sc) (fx/ (fx+ h (fx- sc 1)) sc) ch tag)
+        (check-err-sub (jth/jpeg-decode-scaled short sc lim) "truncated entropy-coded scan" (cat tag " below entropy minimum"))))
+    0)
+
+  ;; Counts ten visible grayscale blocks and nine interleaved color blocks, with ceil(blocks/4) entropy bytes.
+  (def test-scaled-entropy-min () -> i64 (!io)
+    (run-cases! check-scaled-entropy-min
+      (33 9 1 '(1 1 68 0) '(1 1 0 0 63 0) 3 "gray entropy minimum")
+      (17 1 3 '(3 1 49 0 2 49 0 3 49 0) '(3 1 0 2 0 3 0 0 63 0) 3 "color entropy minimum"))
+    0)
+
+  ;; Keeps unsupported ratios on full decode and preserves structural and dimension errors.
+  (def test-scaled-ratio-rejections () -> i64 (!io)
+    (let* ((lim (img/image-default-limits))
+           (fractional (build-custom-sof-jpeg 192 33 25 3 3 1 2 1 2 1))
+           (over-mcu (build-custom-sof-jpeg 192 33 25 3 2 2 2 2 2 2))
+           (near-width (build-custom-sof-jpeg 192 16384 1 3 1 2 1 2 1 2))
+           (scan (string-find near-width (bytes-of '(255 218)) 0))
+           (short-scan (sub near-width 0 (fx+ scan 16)))
+           (over-width (build-custom-sof-jpeg 192 16385 1 3 1 2 1 2 1 2))
+           (two-comps (cat (jpg-std-hdr t) (jpg-sof 192 33 25 '(2 1 18 0 2 18 0))))
+           (restarts (ratio-jpeg 2 1 1 2 2))
+           (rst (string-find restarts (bytes-of '(255 208)) 0))
+           (bad-rst (cat (sub restarts 0 (fx+ rst 1)) (bytes-byte 209) (sub restarts (fx+ rst 2) (len restarts))))
+           (prog (build-custom-sof-jpeg 194 33 25 3 1 2 1 2 1 2)))
+      (check-ratio-layout-rejected prog "grouped SOF2")
+      (check-ratio-layout-rejected over-mcu "oversized MCU")
+      (run-cases! check-ratio-fallback
+        (fractional lim "fractional sampling")
+        ((build-custom-sof-jpeg 192 33 25 3 2 1 1 1 2 1) lim "unequal chroma widths")
+        ((build-custom-sof-jpeg 192 33 25 3 1 2 1 1 1 2) lim "unequal chroma heights")
+        ((build-custom-sof-jpeg 192 33 25 3 4 2 1 1 1 1) lim "10-block 4:1:0"))
+      (for-vals! sc (2 4 8)
+        (check-err-sub (jth/jpeg-decode-scaled over-mcu sc lim) "exceeds 10 blocks per MCU" "oversized MCU")
+        (check-err-sub (jth/jpeg-decode-scaled short-scan sc lim) "truncated entropy" "truncated scan at max width")
+        (check-err-sub (jth/jpeg-decode-scaled over-width sc lim) "image dimensions exceed limit" "oversized width")
+        (check-err-sub (jth/jpeg-decode-scaled two-comps sc lim) "unsupported component count" "unsupported count")
+        (check-err-sub (jth/jpeg-decode-scaled bad-rst sc lim) "restart" "wrong restart marker")
+        (check-work-err (jth/jpeg-decode-scaled-work restarts sc lim 4096) "grouped scan work limit")))
+    0))

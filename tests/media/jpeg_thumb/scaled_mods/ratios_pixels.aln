@@ -1,0 +1,94 @@
+;;; tests/media/jpeg_thumb/scaled_mods/ratios_pixels.aln -- Grouped baseline fixtures and reduced-scale pixel digests.
+
+(module jpeg_thumb.scaled_mods.ratios_pixels
+  (export ratio-jpeg test-scaled-ratios)
+  (import image :as img)
+  (import jpeg_thumb :as jth)
+  (import jpeg_thumb.jpeg_seg_helpers :only (check unwrap-ok check-err-sub check-img-dims
+                                           jpg-dqt16 jpg-dht jpg-sof jpg-sos jpg-dri))
+  (import jpeg_thumb.fixtures :only (run-cases! for-vals! jpg-stream img-sha256-hex))
+
+  ;; Packs the DC Huffman code and amplitude into one byte. Limit is 2^category.
+  (def- ratio-dc-byte ((delta i64) (limit i64)) -> i64
+    (if (or (fx<= delta (fx- 0 limit)) (fx>= delta limit))
+      (ratio-dc-byte delta (fxshl limit 1))
+      (fx+ (fx- 256 (fxshl limit 1)) (if (fx< delta 0) (fx+ delta (fx- limit 1)) delta))))
+
+  ;; Emits distinct DC values at every block coordinate in the encoded MCU order.
+  (def- ratio-entropy! ((shape (vec i64)) (cols i64) (rows i64) (dri i64)
+                          (mcu i64) (ci i64) (bx i64) (by i64) (dc !i64-vec) (dst !strbuf)) -> str
+    (cond
+      ((fx= mcu (fx* cols rows)) (strbuf-to-str dst))
+      ((fx= ci 3)
+       (let ((next (fx+ mcu 1)))
+         (if (and (fx> dri 0) (fx= (fxmod next dri) 0) (fx< next (fx* cols rows)))
+           (ratio-entropy! shape cols rows dri next 0 0 0 (i64-vec-make 3 0)
+                           (strbuf-push-byte! (strbuf-push-byte! dst 255) (fx+ 208 (fxand (fx- (fx/ next dri) 1) 7))))
+           (ratio-entropy! shape cols rows dri next 0 0 0 dc dst))))
+      (t
+       (let* ((off (if (fx= ci 0) 0 2))
+              (hi (vec-ref shape off)) (vi (vec-ref shape (fx+ off 1)))
+              (x (fx+ (fx* (fxmod mcu cols) hi) bx)) (y (fx+ (fx* (fx/ mcu cols) vi) by))
+              (index (fx+ x (fx* 8 y)))
+              (val (case ci (0 (fx- index 20)) (1 (fx- -3 index)) (else (fx+ index 5))))
+              ((dst1 !strbuf) (strbuf-push-byte! dst (ratio-dc-byte (fx- val (i64-vec-ref dc ci)) 1)))
+              ;; AC code 100000, one sign bit, EOB 0. Each block is byte-aligned.
+              (ac (fx+ 128 (fxshl (fxand (fx+ (fx+ x y) ci) 1) 1)))
+              (end-x (fx= (fx+ bx 1) hi)) (end-c (and end-x (fx= (fx+ by 1) vi))))
+         (ratio-entropy! shape cols rows dri mcu (if end-c (fx+ ci 1) ci)
+                         (if end-x 0 (fx+ bx 1)) (cond (end-c 0) (end-x (fx+ by 1)) (t by))
+                         (i64-vec-set dc ci val) (strbuf-push-byte! dst1 ac))))))
+
+  ;; Builds a 33x25 baseline fixture with nonconstant DC and AC in every component.
+  (def ratio-jpeg ((rh i64) (rv i64) (ch i64) (cv i64) (dri i64)) -> str
+    (let* ((yh (fx* rh ch)) (yv (fx* rv cv))
+           (yhv (fx+ (fxshl yh 4) yv)) (chv (fx+ (fxshl ch 4) cv))
+           (cols (fx/ (fx+ 32 (fx* 8 yh)) (fx* 8 yh)))
+           (rows (fx/ (fx+ 24 (fx* 8 yv)) (fx* 8 yv)))
+           (scan (ratio-entropy! (vec yh yv ch cv) cols rows dri 0 0 0 0 (i64-vec-make 3 0) (strbuf-new 256))))
+      (jpg-stream (jpg-dqt16) (jpg-dht 0 '(1 1 1 1 1 1 1 1) '(7 6 5 4 3 2 1 0))
+                  (jpg-dht 16 '(1 0 0 0 0 1) '(0 1)) (jpg-sof 192 33 25 (list 3 1 yhv 0 2 chv 0 3 chv 0))
+                  (if (fx> dri 0) (jpg-dri dri) "") (jpg-sos '(3 1 0 2 0 3 0 0 63 0)) scan)))
+
+  ;; Checks strict and lenient reduced pixels against independently decoded RGB digests.
+  (def- check-ratio-pixels ((rh i64) (rv i64) (ch i64) (cv i64) (dri i64) (digests (vec str))) -> i64 (!io)
+    (let* ((lim (img/image-default-limits)) (grouped (ratio-jpeg rh rv ch cv dri))
+           (no-eoi (sub grouped 0 (fx- (len grouped) 2)))
+           (tag (cat "ratio " (str (list rh rv ch cv dri)))))
+      (for-vals! i (0 1 2)
+        (let* ((sc (fxshl 2 i)) (want (vec-ref digests i))
+               (got (unwrap-ok (jth/jpeg-decode-scaled grouped sc lim) tag))
+               (soft (unwrap-ok (jth/jpeg-decode-scaled-lenient no-eoi sc lim) tag))
+               (w (fx/ (fx+ 32 sc) sc)) (h (fx/ (fx+ 24 sc) sc)))
+          (check-img-dims got w h 3 tag)
+          (check-img-dims soft w h 3 tag)
+          (check (equal (img-sha256-hex got 32) want) (cat tag " pixels at 1/" (str sc)))
+          (check (equal (img-sha256-hex soft 32) want) (cat tag " lenient pixels at 1/" (str sc)))
+          (check-err-sub (jth/jpeg-decode-scaled no-eoi sc lim) "missing EOI" tag)
+          (check-err-sub (jth/jpeg-decode-scaled (sub grouped 0 (fx- (len grouped) 7)) sc lim) "truncated entropy" tag))))
+    0)
+
+  ;; Covers every legal common multiplier for the supported baseline ratios.
+  (def test-scaled-ratios () -> i64 (!io)
+    ;; SHA-256 of RGB pixels from libjpeg-turbo 3.2.0 (Pillow JPEG draft at 1/2, 1/4, 1/8).
+    (let ((s444 (vec "aed00f794392569c07d01ade7f12cacbfd3742656fd094edbbab6c7124a90392"
+                     "f3902ec072ee448c2a994229f414b1f0e7a952c1722258113ba9032af3d63b43"
+                     "52d25412663b4eb65abd3d9b2053eeca0c1fdca430053ea2abdd928db30c2dda"))
+          (s422 (vec "e855ddc749939e56546cd07b63d419608dd6a49e6998e98d6b8f1fd88d44a31e"
+                     "58c40f3c1978b8b85797d69fb552a5cf0410d4a365ab91e87522bce1e93bf808"
+                     "ffd1dde8ee366cdaa01ef9cf98cb27c7d0c1c86a350fb129b4a6d8f3556ab514"))
+          (s440 (vec "57e151fe4ad4867164674bfd5825d10705ae197a5112bf15e611e27389c4c512"
+                     "19a5121cec8eb94251f9f25bfb3a201eee51c6242262dda2817303cbd251ff31"
+                     "1a191bab732c58689fc7c7343099458ebd4109ce0553fbf3eb101f1ed5e303a9")))
+      (run-cases! check-ratio-pixels
+        (1 1 1 2 0 s444)
+        (1 1 1 3 2 s444)
+        (1 1 2 1 2 s444)
+        (1 1 3 1 0 s444)
+        (2 1 1 2 2 s422)
+        (2 1 2 1 0 s422)
+        (1 2 1 2 0 s440)
+        (1 2 2 1 2 s440)))
+    0)
+
+)
