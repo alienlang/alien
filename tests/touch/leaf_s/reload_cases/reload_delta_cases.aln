@@ -1,0 +1,79 @@
+;;; Run serialized AMDP cases against the linked, live C ABI. The outer suite builds the corpus and selects
+;;; the runtime and leaves; this driver never reimplements their validation.
+(import reload_fixture :only (alloc native release))
+(extern-c c-atoi "atoi" ((s c-str)) -> i32)
+(extern-c apply-delta "am_bc_apply_delta"
+  ((b c-ptr) (bn u64) (p c-ptr) (pn u64) (out c-ptr) (cap u64) (n c-ptr)) -> i32)
+(extern-c base-layout "am_reload_s_base" ((b c-ptr) (bn i64) (layout c-ptr)) -> i64)
+(extern-c constants "am_reload_s_consts" ((p c-ptr) (pn i64) (strings i64)) -> i64)
+(extern-c patch-words "am_reload_s_patch_words"
+  ((p c-ptr) (pn i64) (pos i64) (fns c-ptr) (fn-bytes i64) (count i64) (words i64) (offsets c-ptr)) -> i64)
+
+;; Check a leaf before the higher-level hash or later guards can hide a wrong status.
+(def- direct ((b int) (bn i64) (p int) (pn i64) (mode i64) (wk int)) -> i64 !ffi
+  (let ((offsets (ffi-ptr-add wk 64)))
+    (ffi-memset offsets 0 16384)
+    (cond ((= mode 0) (base-layout b bn wk))
+          ((= mode 1) (constants p pn 1))
+          ((< mode 200) (patch-words p pn 4 (ffi-ptr-add b 52) 24 (- mode 2) 2 offsets))
+          ((not (= (base-layout b bn wk) 0)) 249)
+          (t (patch-words p pn 4 (ffi-ptr-add b (ffi-read-i32 wk 28)) (* (ffi-read-i32 wk 8) 12)
+               (- mode 200) (ffi-read-i32 wk 12) offsets)))))
+
+;; Encode every output byte, including the padding beyond the advertised capacity.
+(def- hex-output ((b str) (i i64) (hex !strbuf)) -> str
+  (if (= i (len b)) (strbuf-to-str hex)
+    (let ((n (byte b i)) (digits "0123456789abcdef"))
+      (hex-output b (+ i 1) (strbuf-push-byte! (strbuf-push-byte! hex (byte digits (fxshr n 4))) (byte digits (fxand n 15)))))))
+
+;; Verify the untouched suffix without constructing another output buffer.
+(def- sentinel? ((b str) (i i64)) -> bool
+  (or (= i (len b)) (and (= (byte b i) 165) (sentinel? b (+ i 1)))))
+
+;; Return 254 on an out-of-bounds write or a length accidentally published on failure.
+(def- output-check ((out int) (cap i64) (n i64) (rc i64)) -> i64 (!ffi !io)
+  (let ((got (ffi-read-str out 256)))
+    (if (or (< n 0) (> n cap) (and (not (= rc 0)) (not (= n 0)))
+            (not (sentinel? got cap))) 254
+      (progn (print (cat (str rc) " " (str n) " " (hex-output got 0 (strbuf-new 512)))) 0))))
+
+;; Execute one numbered row. An optional single-row probe pins bounds traps to their fault fixture.
+(def- run-row ((b str) (pos i64) (end i64) (bn i64) (cap i64) (want i64) (i i64) (raw bool) (wk int) (out int))
+  -> i64 (!ffi !io)
+  (let* ((split (+ pos bn)) (base (native (sub b pos split))) (patch (native (sub b split end)))
+         (n (ffi-ptr-add wk 16448)))
+    (ffi-memset out 165 256)
+    (ffi-write-i64 n 0 999)
+    (let ((rc (if raw (direct base bn patch (- end split) cap wk)
+                (apply-delta base bn patch (- end split) out cap n))))
+      (release patch) (release base)
+      (cond ((and (or raw (not (= want 1))) (not (= rc want)))
+             (print-err (cat "case " (str i) ": got " (str rc) ", expected " (str want))) i)
+            (raw 0)
+            (t (output-check out cap (ffi-read-i64 n 0) rc))))))
+
+;; Walk rows in order unless a trap probe selects exactly one row. Reject incomplete or empty fixtures.
+(def- run-rows ((b str) (p i64) (i i64) (raw bool) (selected i64) (wk int) (out int)) -> i64 (!ffi !io)
+  (cond
+    ((= p (len b)) (if (or (= i 1) (> selected 0)) 255 0))
+    ((> (+ p 16) (len b)) 253)
+    (t
+     (let* ((bn (bytes-u32-at b p)) (pn (bytes-u32-at b (+ p 4)))
+            (cap (bytes-u32-at b (+ p 8))) (w (bytes-u32-at b (+ p 12)))
+            (want (if (< w 2147483648) w (- w 4294967296))) (end (+ p 16 bn pn)))
+       (if (or (> end (len b)) (> cap 256)) 253
+         (let ((rc (if (or (= selected 0) (= i selected)) (run-row b (+ p 16) end bn cap want i raw wk out) 0)))
+           (if (or (> rc 0) (= i selected)) rc (run-rows b end (+ i 1) raw selected wk out))))))))
+
+;; Link this main unchanged against the historical runtime and each current or mutated object.
+(def main () -> i64 (!ffi !fs !fs-ro !io)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((or (null args) (> (len args) 3)) 250)
+      ;; Keep the output in a separate exact-sized block so ASan sees a write at byte 256.
+      (t (let* ((workspace (ffi-alloc-buf 16456)) (out (alloc 256))
+                (selected (if (= (len args) 3) (c-atoi (at args 2)) 0))
+                (rc (run-rows (read-file (car args)) 0 1 (>= (len args) 2) selected workspace out)))
+           (release out)
+           (ffi-free-buf workspace 16456)
+           rc)))))
