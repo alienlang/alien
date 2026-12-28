@@ -1116,7 +1116,24 @@
       "tests/touch/unit/wave1a_mods/admission.aln"
       "tests/touch/unit/wave1a_mods/scroll.aln"
       "tests/touch/unit/wave1a_mods/hardening.aln"
-    ))
+    
+      "tests/media/meta_test.aln"
+      "tests/media/meta_mods/adversarial.aln"
+      "tests/media/meta_mods/fixtures.aln"
+      "tests/media/meta_mods/jpeg_orientation.aln"
+      "tests/media/meta_mods/png_webp.aln"
+      "tests/media/core_boundary/core_boundary_test.aln"
+      "tests/media/core_boundary/mods/harness_model.aln"
+      "tests/media/core_boundary/mods/harness_scenarios.aln"
+      "tests/media/r5_simd/pixel_rows_mods/color_rows.aln"
+      "tests/media/r5_simd/pixel_rows_mods/decode_resize.aln"
+      "tests/media/r5_simd/pixel_rows_mods/dispatch_audit.aln"
+      "tests/media/r5_simd/pixel_rows_mods/extended_neon.aln"
+      "tests/stdlib/media/image_mods/conversions_pnm.aln"
+      "tests/stdlib/media/image_mods/core_resize.aln"
+      "tests/stdlib/media/image_mods/fixtures.aln"
+      "tests/stdlib/media/image_mods/ops_fast_paths.aln"
+      "tests/stdlib/media/image_mods/orientation.aln"))
 
   ;; Native auxiliary staged core modules and tests for formatter check.
   (def- xrt-fmt-check-test-files-native-aux () -> (list str)

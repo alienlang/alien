@@ -1,0 +1,64 @@
+;;; Shared Result unwrappers, synthetic RGB images, and deterministic pixel buffers for the image suite.
+
+(module image_mods.fixtures
+  (export ok-img is-err? is-f32-err? is-str-err? is-i64-err? near-f64? make-rgb copy-sub fill-det-bytes)
+  (import result :as res)
+  (import image :as img)
+
+  ;; Unwraps an Ok Image or raises with tag (tests only).
+  (def ok-img ((r (res/Result img/Image str)) (tag str)) -> img/Image
+    (match r
+      ((res/Ok im) im)
+      ((res/Err e) (error (cat tag ": unexpected Err: " e)))))
+
+  ;; True iff r is an Err result.
+  (def is-err? ((r (res/Result img/Image str))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; True iff an f32-vec Result is Err.
+  (def is-f32-err? ((r (res/Result f32-vec str))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; True iff a str Result is Err.
+  (def is-str-err? ((r (res/Result str str))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; True iff an i64 Result is Err.
+  (def is-i64-err? ((r (res/Result i64 str))) -> bool
+    (match r ((res/Ok _) nil) ((res/Err _) t)))
+
+  ;; True iff |a - b| <= eps.
+  (def near-f64? ((a f64) (b f64) (eps f64)) -> bool
+    (let ((d (f64- a b)))
+      (and (not (f64< d (f64- 0.0 eps))) (not (f64> d eps)))))
+
+  ;; Builds a synthetic deterministic RGB 8-bit image of size w x h.
+  (def- fill-rgb-loop ((v !u8-vec) (w i64) (h i64) (x i64) (y i64)) -> u8-vec
+    (cond
+      ((fx>= y h) v)
+      ((fx>= x w) (fill-rgb-loop v w h 0 (fx+ y 1)))
+      (t (let* ((off (fx* (fx+ (fx* y w) x) 3))
+                (r (fxand (fx+ (fx* x 13) (fx* y 7)) 255))
+                (g (fxand (fx+ (fx* x 5) (fx* y 19)) 255))
+                (b (fxand (fx+ (fx* x 23) (fx* y 3)) 255))
+                ((v1 !u8-vec) (u8-vec-set v off r))
+                ((v2 !u8-vec) (u8-vec-set v1 (fx+ off 1) g)))
+           (fill-rgb-loop (u8-vec-set v2 (fx+ off 2) b) w h (fx+ x 1) y)))))
+
+  ;; Constructs a deterministic w x h 8-bit RGB test image.
+  (def make-rgb ((w i64) (h i64)) -> img/Image
+    (ok-img (img/image-make w h 3 8 (fill-rgb-loop (u8-vec-make (fx* (fx* w h) 3) 0) w h 0 0)) "make-rgb"))
+
+  ;; Copies n bytes from src[soff..] into affine dst[doff..], returning frozen u8-vec.
+  (def copy-sub ((src u8-vec) (soff i64) (dst !u8-vec) (doff i64) (n i64)) -> u8-vec
+    (if (fx<= n 0)
+      dst
+      (copy-sub src (fx+ soff 1) (u8-vec-set dst doff (u8-vec-ref src soff)) (fx+ doff 1) (fx- n 1))))
+
+  ;; Fills a deterministic flat pixel buffer of length n with unique position-dependent bytes.
+  (def fill-det-bytes ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n)
+      v
+      (let ((b (fxand (fx+ (fx* i 37) (fx+ (fxshr i 5) 19)) 255)))
+        (fill-det-bytes (u8-vec-set v i b) (fx+ i 1) n))))
+)

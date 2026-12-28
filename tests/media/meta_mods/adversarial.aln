@@ -1,0 +1,134 @@
+;;; Adversarial PNG bombs and metadata hardening checks for the metadata suite.
+
+(module meta_mods.adversarial
+  (export test-adversarial-png test-adversarial-meta-hardening)
+  (import result :as res)
+  (import deflate :as z)
+  (import media_meta :as mm)
+  (import meta_mods.fixtures :only (chk u32be u16le u24le u32le rep-byte mk-png-chunk mk-png-chunk-bad-crc
+          png-insert-after-ihdr mk-webp-chunk mk-webp-riff mk-icc mk-tiff-orient is-err? mk-empty-dyn-flood-zlib))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Test Group 7: Adversarial PNG bombs, empty-block flood, bad CRC, trailing zlib, missing IEND
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a valid 100 MiB (104,857,600 B) zlib bomb from 100 x 1 MiB zero chunks.
+  (def- mk-100m-bomb-go ((z1m str) (k i64) (pb i64) (pc i64) (ad i64) (acc (list str))) -> str
+    (let* ((is-last (fx= k 1))
+           (ch (z/deflate-compress-chunk z1m 1 is-last pb pc))
+           (ad2 (z/adler32-update ad z1m))
+           (acc2 (cons (z/deflatechunk-bytes ch) acc)))
+      (if is-last
+        (cat (cat (bytes-byte 120) (bytes-byte 1)) (cat (bytes-concat (reverse acc2)) (u32be ad2)))
+        (mk-100m-bomb-go z1m (fx- k 1) (z/deflatechunk-pending-bits ch) (z/deflatechunk-pending-cnt ch) ad2 acc2))))
+
+  ;; Tests PNG 100 MiB zlib bomb, empty-dynamic-block flood, bad CRC, trailing zlib bytes, missing IEND, and extract scratch cap.
+  (def test-adversarial-png ((base-png str) (errs (list str))) -> (list str)
+    (let* ((lim (mm/meta-default-limits))
+           (iccp-hdr (cat "ICC" (cat (bytes-byte 0) (bytes-byte 0))))
+           ;; True 100 MiB (104,857,600 B) zlib bomb vs 4 MiB default max-icc-bytes cap
+           (z-100m (mk-100m-bomb-go (rep-byte 0 1048576) 100 0 0 1 nil))
+           (p-bomb (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr z-100m))))
+           (e1 (chk (match (mm/media-extract-meta p-bomb lim)
+                      ((res/Err msg) (equal msg "meta: inflated metadata exceeds limit"))
+                      ((res/Ok _) nil))
+                    "png-iccp-100m-zlib-bomb" errs))
+           ;; Empty-dynamic-block flood: 64 empty dynamic blocks pass; 66 fail with inflate work budget exceeded
+           (p-dyn64 (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr (mk-empty-dyn-flood-zlib 64)))))
+           (p-flood (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr (mk-empty-dyn-flood-zlib 66)))))
+           (e2 (chk (and (match (mm/media-extract-meta p-dyn64 lim)
+                           ((res/Ok m) (equal (mm/mediameta-icc m) ""))
+                           ((res/Err _) nil))
+                         (match (mm/media-extract-meta p-flood lim)
+                           ((res/Err msg) (equal msg "meta: inflate work budget exceeded"))
+                           ((res/Ok _) nil)))
+                    "png-iccp-empty-dyn-flood" e1))
+           ;; Bad CRC on iCCP, eXIf, iTXt
+           (z-small (z/zlib-compress-level (mk-icc 128 "RGB " 9) 1))
+           (p-bad-crc1 (png-insert-after-ihdr base-png (mk-png-chunk-bad-crc "iCCP" (cat iccp-hdr z-small))))
+           (p-bad-crc2 (png-insert-after-ihdr base-png (mk-png-chunk-bad-crc "eXIf" (mk-tiff-orient 1 t))))
+           (itxt-hdr (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))
+           (p-bad-crc3 (png-insert-after-ihdr base-png (mk-png-chunk-bad-crc "iTXt" (cat itxt-hdr "<x/>"))))
+           (e3 (chk (and (is-err? (mm/media-extract-meta p-bad-crc1 lim))
+                         (is-err? (mm/media-extract-meta p-bad-crc2 lim))
+                         (is-err? (mm/media-extract-meta p-bad-crc3 lim)))
+                    "png-bad-crc-reject" e2))
+           ;; Trailing bytes after valid zlib stream in iCCP
+           (p-trail (png-insert-after-ihdr base-png (mk-png-chunk "iCCP" (cat iccp-hdr (cat z-small "X")))))
+           (e4 (chk (is-err? (mm/media-extract-meta p-trail lim)) "png-iccp-trailing-zlib" e3))
+           ;; Missing IEND (strip last 12 bytes)
+           (p-no-iend (sub base-png 0 (fx- (len base-png) 12)))
+           (e5 (chk (and (is-err? (mm/media-extract-meta p-no-iend lim))
+                         (is-err? (mm/media-inject-meta p-no-iend (mm/make-mediameta nil nil "<x/>") 'verbatim lim)))
+                    "png-missing-iend" e4))
+           ;; Duplicate iCCP / eXIf / XMP iTXt rejected on extract
+           (iccp-c (mk-png-chunk "iCCP" (cat iccp-hdr z-small)))
+           (exif-c (mk-png-chunk "eXIf" (mk-tiff-orient 1 t)))
+           (xmp-c (mk-png-chunk "iTXt" (cat itxt-hdr "<x/>")))
+           (e6 (chk (and (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat iccp-c iccp-c)) lim))
+                         (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat exif-c exif-c)) lim))
+                         (is-err? (mm/media-extract-meta (png-insert-after-ihdr base-png (cat xmp-c xmp-c)) lim)))
+                    "png-duplicate-meta-reject" e5))
+           ;; Extract scratch preflight: zlen + 3*cap + 262144 exact vs 1-under
+           (p-small (png-insert-after-ihdr base-png iccp-c))
+           (cap-s 1024)
+           (zlen-s (fx- (len iccp-c) 17))
+           (wm-ext (fx+ zlen-s (fx+ (fx* 3 cap-s) 262144)))
+           (lim-ext-ok (mm/make-metalimits cap-s 1048576 1048576 67108864 67108864 wm-ext 2147483648))
+           (lim-ext-no (mm/make-metalimits cap-s 1048576 1048576 67108864 67108864 (fx- wm-ext 1) 2147483648))
+           (e7 (chk (and (not (is-err? (mm/media-extract-meta p-small lim-ext-ok)))
+                         (is-err? (mm/media-extract-meta p-small lim-ext-no)))
+                    "png-extract-scratch-exact" e6)))
+      e7))
+
+  ;; Adversarial hardening checks: duplicate/misplaced WebP VP8X, compressed PNG iTXt scratch cap, duplicate JPEG SOI.
+  (def test-adversarial-meta-hardening ((base-jpg str) (base-png str) (errs (list str))) -> (list str)
+    (let* ((lim (mm/meta-default-limits))
+           (vp8x-ok (mk-webp-chunk "VP8X" (cat (bytes-byte 0) (cat (rep-byte 0 3) (cat (u24le 3) (u24le 1))))))
+           (vp8x-bad (mk-webp-chunk "VP8X" (cat (bytes-byte 2) (cat (rep-byte 0 3) (cat (u24le 999) (u24le 999))))))
+           (vp8-c (mk-webp-chunk "VP8 " (cat (rep-byte 0 3) (cat (bytes-byte 157) (cat (bytes-byte 1) (cat (bytes-byte 42) (cat (u16le 4) (u16le 2))))))))
+           ;; Duplicate VP8X and misplaced VP8X after VP8 must be rejected on both extract and inject.
+           (w-dup-vp8x (mk-webp-riff (cat vp8x-ok (cat vp8x-bad vp8-c))))
+           (w-mis-vp8x (mk-webp-riff (cat vp8-c vp8x-bad)))
+           (m-xmp (mm/make-mediameta nil nil "<x/>"))
+           (e1 (chk (and (is-err? (mm/media-extract-meta w-dup-vp8x lim))
+                         (is-err? (mm/media-inject-meta w-dup-vp8x m-xmp 'verbatim lim))
+                         (is-err? (mm/media-extract-meta w-mis-vp8x lim))
+                         (is-err? (mm/media-inject-meta w-mis-vp8x m-xmp 'verbatim lim)))
+                    "webp-dup-or-misplaced-vp8x-reject" errs))
+           ;; Compressed PNG iTXt XMP must include zlen in working-memory budget before slicing/inflating.
+           (xmp-body (cat "<xmp>" (cat (rep-byte 65 400) "</xmp>")))
+           (z-xmp (z/zlib-compress-level xmp-body 1))
+           (itxt-z-hdr (cat "XML:com.adobe.xmp" (cat (bytes-byte 0) (cat (bytes-byte 1) (cat (bytes-byte 0) (cat (bytes-byte 0) (bytes-byte 0)))))))
+           (p-zxmp (png-insert-after-ihdr base-png (mk-png-chunk "iTXt" (cat itxt-z-hdr z-xmp))))
+           (cap-x 1024)
+           (wm-x (fx+ (len z-xmp) (fx+ (fx* 3 cap-x) 262144)))
+           (lim-x-ok (mm/make-metalimits 4194304 1048576 cap-x 67108864 67108864 wm-x 2147483648))
+           (lim-x-no (mm/make-metalimits 4194304 1048576 cap-x 67108864 67108864 (fx- wm-x 1) 2147483648))
+           (e2 (chk (and (not (is-err? (mm/media-extract-meta p-zxmp lim-x-ok)))
+                         (is-err? (mm/media-extract-meta p-zxmp lim-x-no)))
+                    "png-itxt-compressed-scratch-exact" e1))
+           ;; Duplicate JPEG SOI (0xFF 0xD8 followed by 0xFF 0xD8 0x00 0x02) must be rejected on extract and inject.
+           (j-dup-soi (cat (cat (bytes-byte 255) (bytes-byte 216))
+                           (cat (cat (bytes-byte 255) (bytes-byte 216))
+                                (cat (cat (bytes-byte 0) (bytes-byte 2))
+                                     (sub base-jpg 2 (len base-jpg))))))
+           (e3 (chk (and (is-err? (mm/media-extract-meta j-dup-soi lim))
+                         (is-err? (mm/media-inject-meta j-dup-soi m-xmp 'verbatim lim)))
+                    "jpeg-dup-soi-reject" e2))
+           ;; VP8L non-zero version_number (RFC 9649 3.1) and image-less / ALPH-only WebP must be rejected on inject.
+           (vp8l-v1-c (mk-webp-chunk "VP8L" (cat (bytes-byte 47) (cat (u32le (fxshl 1 29)) (bytes-byte 0)))))
+           (vp8l-v1 (mk-webp-riff vp8l-v1-c))
+           (vp8l-v7 (mk-webp-riff (mk-webp-chunk "VP8L" (cat (bytes-byte 47) (cat (u32le (fxshl 7 29)) (bytes-byte 0))))))
+           (w-vp8x-v1 (mk-webp-riff (cat vp8x-ok vp8l-v1-c)))
+           (w-no-img (mk-webp-riff (mk-webp-chunk "EXIF" "abcd")))
+           (w-alph-only (mk-webp-riff (cat vp8x-ok (cat (mk-webp-chunk "ALPH" "abcd") (mk-webp-chunk "EXIF" "abcd")))))
+           (m-empty (mm/make-mediameta nil nil nil))
+           (e4 (chk (and (is-err? (mm/media-inject-meta vp8l-v1 m-xmp 'verbatim lim))
+                         (is-err? (mm/media-inject-meta vp8l-v7 m-xmp 'verbatim lim))
+                         (is-err? (mm/media-inject-meta w-vp8x-v1 m-xmp 'verbatim lim))
+                         (is-err? (mm/media-inject-meta w-no-img m-empty 'verbatim lim))
+                         (is-err? (mm/media-inject-meta w-alph-only m-xmp 'verbatim lim)))
+                    "webp-vp8l-version-and-empty-img-reject" e3)))
+      e4))
+)
