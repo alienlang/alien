@@ -539,6 +539,14 @@
                                 (objstm-objects d (car stms) data first (objstm-pairs data 0 first 0 count -1 nil) m))
                               (fx+ used w)))))))))
 
+  ;; First offset at or after p where needle lies wholly before end, or -1 (0 <= p and end <= (len s)). The search
+  ;; stays inside [p, end) and copies nothing, so probing many objects cannot rescan the file or churn the heap.
+  (def- find-within ((s str) (needle str) (p i64) (end i64)) -> i64
+    (let* ((k (len needle)) (stop (fx- end k)))
+      (if (or (fx<= k 0) (fx> p stop)) -1
+        (let ((q (bytes-find-byte-in s p (fx+ stop 1) (byte needle 0))))
+          (cond ((fx< q 0) -1) ((string-eq-at s q needle) q) (t (find-within s needle (fx+ q 1) end)))))))
+
   ;; Object streams found by the repair scan (stream objects with /Type /ObjStm).
   (def- repaired-objstms ((d Doc) (ks (list i64)) (acc (list i64))) -> (list i64)
     (if (null ks) (reverse acc)
@@ -546,7 +554,7 @@
         (repaired-objstms d (cdr ks)
                           (match e
                             ((XAt off _) (let ((s (doc-src d)))
-                                           (if (fx>= (string-find (sub s off (if (fx< (fx+ off 512) (len s)) (fx+ off 512) (len s))) "ObjStm" 0) 0)
+                                           (if (fx>= (find-within s "ObjStm" off (if (fx< (fx+ off 512) (len s)) (fx+ off 512) (len s))) 0)
                                              (cons (car ks) acc) acc)))
                             (_ acc))))))
 
@@ -563,7 +571,7 @@
 
   ;; Header version ("1.7"), or "" when there is no %PDF- header in the first 1 KiB.
   (def- header-version ((s str)) -> str
-    (let ((p (string-find (sub s 0 (if (fx< (len s) 1024) (len s) 1024)) "%PDF-" 0)))
+    (let ((p (find-within s "%PDF-" 0 (if (fx< (len s) 1024) (len s) 1024))))
       (if (fx< p 0) "" (let ((e (po/scan-regular s (fx+ p 5) (len s)))) (sub s (fx+ p 5) (if (fx> (fx- e p) 16) (fx+ p 16) e))))))
 
   ;; Opens a document under the given limits; with repair, broken or missing cross-reference data falls back to the rebuild scan and a cyclic or broken /Prev chain keeps the sections read so far.

@@ -1,7 +1,8 @@
 ;;; pdf round-70 regressions (Neon-Rev audit of the round-68 work): streams whose decode fails after doing the
 ;;; work, which used to cost nothing against the per-pass budget, and writer inputs that reached the 64 MiB string
-;;; limit instead of returning an error. Timed cases must return the expected prefix within the per-case budget
-;;; (best of three; 5 ms natively, 250 ms emulated) where the earlier code took 67 ms to 1.1 s or decompressed
+;;; limit instead of returning an error. Timed cases must return the expected prefix on every run, with the best
+;;; run inside a per-case ceiling sized for a loaded shared runner (25 ms for the small cases natively, 250 ms
+;;; emulated; see the runner note below) where the earlier code took 67 ms to 1.1 s or decompressed
 ;;; gigabytes: a Form XObject whose stream fails the per-stream cap drawn 1,200 times (1.2 GiB decompressed, then
 ;;; (Ok "")), 64 cross-reference streams that decode 1 MiB each and then fail as too short, one bad-predictor
 ;;; /ToUnicode shared by 64 fonts, 64 bad-predictor /ObjStm objects, a DEFLATE stream truncated just under the
@@ -154,16 +155,24 @@
 ;; Repair-scan candidates
 ;; ---------------------------------------------------------------------------
 
-;; Repair: 1,000 "<< /Root 1 0 R /Length 1 0 R >>stream" candidates whose indirect /Length points at an
-;; unterminated string running to the end of the file (PoC 4B).
+;; Repair: 4,000 "<< /Root 1 0 R /Length 1 0 R >>stream" candidates whose indirect /Length points at an
+;; unterminated string running to the end of the file (PoC 4B). The candidate counts here and below are four
+;; times the original PoCs, matching the loaded-runner ceiling: a scan that stops charging candidates, or
+;; rescans the file for each of them, grows with the square of the count and lands hundreds of milliseconds
+;; out, while the healthy scan stays a few milliseconds.
 (def- synth-length () -> str
-  (cat "%PDF-1.7\n1 0 obj(\n" (th/join-indexed (lambda ((k i64)) -> str (cat (str (fx+ k 2)) " 0 obj<</Root 1 0 R /Length 1 0 R>>stream\n")) 0 1000 nil)
+  (cat "%PDF-1.7\n1 0 obj(\n" (th/join-indexed (lambda ((k i64)) -> str (cat (str (fx+ k 2)) " 0 obj<</Root 1 0 R /Length 1 0 R>>stream\n")) 0 4000 nil)
        (th/rep " " 32768)))
 
-;; Repair: 2,000 "<< /Root 1 0 R >>stream" candidates before 900 KB of spaces and one "endstream" (PoC 4A).
+;; Repair: a real catalog plus 8,000 "<< /Root 1 0 R >>stream" candidates before 4 MB of spaces and one
+;; "endstream" (PoC 4A). The catalog lets repair finish, so the object-stream probe runs over every object,
+;; and the long tail is what separates that probe at 512 bytes per object from one that searches to the end
+;; of the file for each of them.
 (def- synth-copy () -> str
-  (cat "%PDF-1.7\n" (th/join-indexed (lambda ((k i64)) -> str (cat (str (fx+ k 1)) " 0 obj<</Root 1 0 R>>stream\n")) 0 2000 nil)
-       (th/rep " " 921600) "endstream\n"))
+  (cat "%PDF-1.7\n" (th/pdf-object 1 "<< /Type /Catalog /Pages 2 0 R >>")
+       (th/pdf-object 2 "<< /Type /Pages /Kids [] /Count 0 >>")
+       (th/join-indexed (lambda ((k i64)) -> str (cat (str (fx+ k 3)) " 0 obj<</Root 1 0 R>>stream\n")) 0 8000 nil)
+       (th/rep " " 4194304) "endstream\n"))
 
 ;; One page whose resources name 1,000 image XObjects; each /Length lands in a 512 KiB run of spaces and the file
 ;; holds no "endstream", so the probe after the declared length used to scan the rest of the file (PoC 4C).
@@ -290,29 +299,45 @@
 ;; Runner
 ;; ---------------------------------------------------------------------------
 
-;; Runs a thunk under xa-try three times; returns its result text (or "RAISED <msg>") and the best wall time in ns.
-(def- timed ((f (fn () str))) -> (values str i64) (!io !try)
-  (let* ((t0 (sys-time-ns)) (a (attempt f)) (t1 (sys-time-ns)) (_b (attempt f)) (t2 (sys-time-ns)) (_c (attempt f)) (t3 (sys-time-ns)))
-    (values a (min3 (fx- t1 t0) (fx- t2 t1) (fx- t3 t2)))))
-
-;; Smallest of three.
-(def- min3 ((a i64) (b i64) (c i64)) -> i64 (let ((m (if (fx< a b) a b))) (if (fx< c m) c m)))
+;; Timing: the expected result is the strict part of every case here, because the limits themselves charge the
+;; work (a decode that stops being charged returns text, not the limit error, however fast it runs). Wall time
+;; is the second line, against a regression that keeps the result and loses the bound, and a shared CI runner
+;; running several compiler jobs on four cores can stretch a millisecond of work several fold. So a case runs
+;; at least lo times and keeps its best time, with extra runs up to hi while that best time sits in the jitter
+;; window between the budget and four budgets. A wrong result fails on the run that produced it, and a case
+;; that's slow on every run still fails, and it stops retrying once even its best run reaches four budgets.
+;; Planted regressions measure the gap on a fast idle core: an uncharged repair budget takes 0.25 s against
+;; 25 ms, an unbounded object-stream probe takes 0.42 s against 50 ms, quadratic page lookups take 0.34 s and
+;; up against 160 ms, and an eagerly built page map takes 0.7 s to 17 s. The repair candidates quadrupled and
+;; the outline and annotation counts doubled along with the ceilings, which keeps those gaps wide.
+(def- timed-loop ((want str) (f (fn () str)) (budget i64) (lo i64) (hi i64) (done i64) (got str) (best i64)) -> (values str i64) (!io !try)
+  (if (and (fx>= done lo) (or (fx>= done hi) (fx< best budget) (fx>= best (fx* budget 4))))
+    (values got best)
+    (let* ((t0 (sys-time-ns)) (g (attempt f)) (ns (fx- (sys-time-ns) t0)))
+      (if (not (string-eq-at g 0 want))
+        (values g ns)
+        (timed-loop want f budget lo hi (fx+ done 1) g (if (or (fx< best 0) (fx< ns best)) ns best))))))
 
 ;; One run under xa-try.
 (def- attempt ((f (fn () str))) -> str !try
   (let ((res (xa-try f)))
     (if (eq (vec-ref res 0) 'ok) (let ((v (vec-ref res 1))) (if (stringp v) v "OK")) (cat "RAISED " (format-sexp (vec-ref res 1))))))
 
-;; Checks one case: the result must start with want and take under the budget (ns).
-(def- check ((name str) (want str) (f (fn () str)) (budget i64)) -> bool (!io !try)
-  (bind ((got str) (ns i64)) (timed f)
-    (let ((ok (and (string-eq-at got 0 want) (fx< ns budget))))
-      (if ok t (progn (print (cat "FAIL " name ": got " (if (fx> (len got) 160) (sub got 0 160) got) " in " (str (fx/ ns 1000)) " us")) nil)))))
+;; Reports one timed outcome: true when the result starts with want and the best time is under the budget (ns).
+(def- verdict ((name str) (want str) (got str) (ns i64) (budget i64)) -> bool !io
+  (let ((ok (and (string-eq-at got 0 want) (fx< ns budget))))
+    (if ok t
+      (progn (print (cat "FAIL " name ": got " (if (fx> (len got) 160) (sub got 0 160) got) " in " (str (fx/ ns 1000))
+                         " us (budget " (str (fx/ budget 1000)) " us)"))
+             nil))))
 
-;; Checks one case that builds tens of megabytes: one run only, under the budget (ns).
-(def- check-once ((name str) (want str) (f (fn () str)) (budget i64)) -> bool (!io !try)
-  (let* ((t0 (sys-time-ns)) (got (attempt f)) (ns (fx- (sys-time-ns) t0)) (ok (and (string-eq-at got 0 want) (fx< ns budget))))
-    (if ok t (progn (print (cat "FAIL " name ": got " (if (fx> (len got) 160) (sub got 0 160) got) " in " (str (fx/ ns 1000)) " us")) nil))))
+;; Checks one case: three runs, up to seven while the best time is only jitter past the budget (ns).
+(def- check ((name str) (want str) (f (fn () str)) (budget i64)) -> bool (!io !try)
+  (bind ((got str) (ns i64)) (timed-loop want f budget 3 7 0 "" -1) (verdict name want got ns budget)))
+
+;; Checks one case that builds tens of megabytes: one run when it passes, up to three while it's only jitter slow.
+(def- check-big ((name str) (want str) (f (fn () str)) (budget i64)) -> bool (!io !try)
+  (bind ((got str) (ns i64)) (timed-loop want f budget 1 3 0 "" -1) (verdict name want got ns budget)))
 
 ;; Adds n genuinely distinct opacity states in (0, 1) to w.
 (def- distinct-opacities ((k i64) (n i64) (w pw/Writer)) -> pw/Writer
@@ -539,15 +564,70 @@
                     "trailer\n<< /Size 3 /Root 1 0 R /XRefStm " (th/pdf-offset xstm-off) " /Prev " (th/pdf-offset sec1-off) " >>\n")))
     (cat header o1 o2 xs sec1 sec2 "startxref\n" (str sec2-off) "\n%%EOF\n")))
 
-;; Every case under a per-case budget in ns (the writer cases, which build tens of megabytes, get 20 to 400 budgets).
-(def- run-all ((b i64)) -> str (!io !try)
+;; Exact escaping across the eight-byte run path: runs just under, at and past one and two groups, runs after and
+;; before plain text, tab and backslash runs, and an octal run, which must stay on the scalar path.
+(def- escape-runs-ok () -> str
+  (if (and (equal (po/escape-literal (th/rep "(" 7)) (cat "(" (th/rep "\\(" 7) ")"))
+           (equal (po/escape-literal (th/rep "(" 8)) (cat "(" (th/rep "\\(" 8) ")"))
+           (equal (po/escape-literal (th/rep "(" 9)) (cat "(" (th/rep "\\(" 9) ")"))
+           (equal (po/escape-literal (th/rep ")" 17)) (cat "(" (th/rep "\\)" 17) ")"))
+           (equal (po/escape-literal (cat "ab" (th/rep "(" 16) "cd" (th/rep ")" 3))) (cat "(ab" (th/rep "\\(" 16) "cd" (th/rep "\\)" 3) ")"))
+           (equal (po/escape-literal (th/rep (bytes-byte 9) 8)) (cat "(" (th/rep "\\t" 8) ")"))
+           (equal (po/escape-literal (th/rep "\\" 9)) (cat "(" (th/rep "\\\\" 9) ")"))
+           (equal (po/escape-literal (th/rep (bytes-byte 1) 8)) (cat "(" (th/rep "\\001" 8) ")"))
+           (equal (po/escape-literal (cat (th/rep "(" 8) (bytes-byte 1) (th/rep "(" 8)))
+                  (cat "(" (th/rep "\\(" 8) "\\001" (th/rep "\\(" 8) ")")))
+    "OK"
+    "BAD: escape-literal run mismatch"))
+
+;; The %PDF- header search stays inside the first 1 KiB without copying it: decoy percent signs don't match, a
+;; header ending exactly at byte 1024 opens, and one crossing that boundary doesn't.
+(def- header-boundary-ok ((lim po/Limits)) -> str
+  (let* ((body (cat (th/pdf-object 1 "<< /Type /Catalog /Pages 2 0 R >>")
+                    (th/pdf-object 2 "<< /Type /Pages /Kids [] /Count 0 >>") "%%EOF\n"))
+         (decoys "%PX %PDF %PD- ")
+         (fits (cat decoys (th/rep " " (fx- 1019 (len decoys))) "%PDF-1.7\n" body))
+         (crosses (cat (th/rep " " 1020) "%PDF-1.7\n" body)))
+    (cond ((not (equal (open-read fits lim) "OK 0")) (cat "BAD: header at byte 1019 gave " (open-read fits lim)))
+          ((not (equal (open-read crosses lim) "pdf: missing %PDF header")) "BAD: header crossing 1 KiB matched")
+          (t "OK"))))
+
+;; A file with no cross-reference data whose page tree (objects 2 and 4) lives inside an object stream, padded
+;; so the "ObjStm" of that stream's dictionary ends at byte end of the object. Only the repair scan's 512-byte
+;; window can find the stream, so the page exists exactly when the keyword fits inside it.
+(def- objstm-recovery ((end i64)) -> str
+  (let* ((o2 "<< /Type /Pages /Kids [4 0 R] /Count 1 >>")
+         (o4 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>")
+         (pairs (cat "2 0 4 " (str (fx+ (len o2) 1)) " "))
+         (data (cat pairs o2 " " o4))
+         (head "3 0 obj\n<< /Pad (")
+         (mid ") /Type /")
+         (pad (th/rep "x" (fx- (fx- end 6) (fx+ (len head) (len mid))))))
+    (cat "%PDF-1.7\n" (th/pdf-object 1 "<< /Type /Catalog /Pages 2 0 R >>")
+         head pad mid "ObjStm /N 2 /First " (str (len pairs)) " /Length " (str (len data)) " >>\nstream\n" data
+         "\nendstream\nendobj\n%%EOF\n")))
+
+;; Repair recovers the object stream above when "ObjStm" ends at byte 512 of its object, and doesn't when the
+;; keyword ends one byte later, which pins both the probe and its window.
+(def- objstm-recovery-ok ((lim po/Limits)) -> str
+  (let ((fits (open-read (objstm-recovery 512) lim)) (crosses (open-read (objstm-recovery 513) lim)))
+    (cond ((not (equal fits "OK 1")) (cat "BAD: ObjStm ending at byte 512 gave " fits))
+          ((not (equal crosses "OK 0")) (cat "BAD: ObjStm ending at byte 513 gave " crosses))
+          (t "OK"))))
+
+;; Every case under a per-case budget in ns. b is the budget unit that the scale and writer cases multiply, while
+;; small floors the cases that do a millisecond or two of work, since one scheduling pause dwarfs their run time
+;; on a loaded runner. m keeps that floor for the exact checks without loosening them under emulation, where
+;; four units already exceed it. Only ceilings that sat within about four times the measured work moved: the
+;; small reader cases, the page-lookup scale cases, and the UTF-16 and dash writer cases.
+(def- run-all ((b i64) (small i64)) -> str (!io !try)
   (let* ((fb (form-bomb)) (xf (xrefstm-fail)) (xt (xrefstm-total)) (cb (cmap-bad-predictor)) (osb (objstm-bad-predictor))
          (ct (cmap-truncated)) (sl (synth-length)) (sc (synth-copy)) (lt (length-tail)) (nh (no-header))
          (big-content (th/rep "q Q\n" 16777215)) (big-text (th/rep "a" 34000000)) (big-uri (th/rep "(" 40000000)) (bomb (over-stream))
          (p32 (th/rep "(" 33554432)) (p33 (th/rep "(" 33000000)) (c17 (th/rep (bytes-byte 1) 17000000)) (a64 (th/rep "a" 67108850))
          (dash (reals -12345678901234.5678 3500000 nil))
-         (lim (tight))
-         (sc-p 20000) (sc-b 5000) (sc-nd 1500)
+         (lim (tight)) (m (if (fx> (fx* b 4) small) (fx* b 4) small))
+         (sc-p 20000) (sc-b 10000) (sc-nd 1500)
          (sc-doc (match (rd/open (scale-pdf sc-p sc-b sc-nd)) ((r/Ok d) d) ((r/Err e) (error e))))
          (sc-ps (match (rd/pages sc-doc) ((r/Ok ps) ps) ((r/Err _) (vec))))
          (sc-miss (at sc-ps (fx- sc-p 2)))
@@ -555,123 +635,128 @@
          (cyc-prev (cyclic-prev-pdf))
          (dup-xstm (dup-xrefstm-pdf))
          (all (list (check "R70 HIGH-1 Form stream past the stream cap drawn 1,200 times" "pdf: decoded content exceeds limit"
-                           (lambda () -> str (first-text fb lim)) b)
+                           (lambda () -> str (first-text fb lim)) small)
                     (check "R70 HIGH-2 64 /XRefStm streams decoding 1 MiB each and failing" "pdf: decoded cross-reference streams exceed limit"
-                           (lambda () -> str (strict-read xf lim)) b)
+                           (lambda () -> str (strict-read xf lim)) small)
                     (check "R70 HIGH-2 one bad-predictor /ToUnicode shared by 64 fonts" "pdf: decoded content exceeds limit"
-                           (lambda () -> str (first-text cb (tight-total 131072))) b)
-                    (check "R70 HIGH-2 64 bad-predictor /ObjStm objects" "OK 0" (lambda () -> str (open-read osb (tight-total 262144))) b)
+                           (lambda () -> str (first-text cb (tight-total 131072))) small)
+                    (check "R70 HIGH-2 64 bad-predictor /ObjStm objects" "OK 0" (lambda () -> str (open-read osb (tight-total 262144))) small)
                     (check "R70 HIGH-2 truncated DEFLATE /ToUnicode shared by 64 fonts" "pdf: decoded content exceeds limit"
-                           (lambda () -> str (first-text ct lim)) b)
-                    (check "R70 HIGH-3 1,000 repair candidates with an indirect /Length" "pdf: no document catalog found"
-                           (lambda () -> str (open-read sl lim)) b)
-                    (check "R70 HIGH-3 2,000 repair candidates before 900 KB of spaces" "pdf: document catalog is not a dictionary"
-                           (lambda () -> str (open-read sc lim)) b)
+                           (lambda () -> str (first-text ct lim)) small)
+                    (check "R70 HIGH-3 4,000 repair candidates with an indirect /Length" "pdf: no document catalog found"
+                           (lambda () -> str (open-read sl lim)) small)
+                    (check "R70 HIGH-3 8,000 repair candidates before 4 MB of spaces" "OK 0"
+                           (lambda () -> str (open-read sc lim)) (fx* small 2))
                     (check "R70 HIGH-3 1,000 /Length values in a 512 KiB whitespace tail" "OK 0"
-                           (lambda () -> str (image-read lt lim)) b)
+                           (lambda () -> str (image-read lt lim)) small)
                     (check "R70 LOW-2 one cross-reference stream past the total limit (open-strict)"
-                           "pdf: decoded cross-reference streams exceed limit" (lambda () -> str (strict-read xt (tight-total 1024))) b)
-                    (check "R70 LOW-2 4 MB without a %PDF header" "pdf: missing %PDF header" (lambda () -> str (open-read nh lim)) b)
-                    (check-once "R70 MED-1 writer page content at the string limit" "pdf: output exceeds limit"
+                           "pdf: decoded cross-reference streams exceed limit" (lambda () -> str (strict-read xt (tight-total 1024))) small)
+                    (check "R70 LOW-2 4 MB without a %PDF header" "pdf: missing %PDF header" (lambda () -> str (open-read nh lim)) small)
+                    (check-big "R70 MED-1 writer page content at the string limit" "pdf: output exceeds limit"
                                 (lambda () -> str (writer-content big-content)) (fx* b 20))
-                    (check-once "R70 MED-1 34 MB UTF-16 Title" "pdf: output exceeds limit" (lambda () -> str (writer-info big-text)) (fx* b 100))
-                    (check-once "R70 MED-1 34 MB UTF-16 bookmark title" "pdf: output exceeds limit"
-                                (lambda () -> str (writer-bookmark big-text)) (fx* b 100))
-                    (check-once "R70 MED-1 40 MB link URI escaped twofold" "pdf: output exceeds limit"
+                    (check-big "R70 MED-1 34 MB UTF-16 Title" "pdf: output exceeds limit" (lambda () -> str (writer-info big-text)) (fx* b 200))
+                    (check-big "R70 MED-1 34 MB UTF-16 bookmark title" "pdf: output exceeds limit"
+                                (lambda () -> str (writer-bookmark big-text)) (fx* b 200))
+                    (check-big "R70 MED-1 40 MB link URI escaped twofold" "pdf: output exceeds limit"
                                 (lambda () -> str (writer-link big-uri)) (fx* b 100))
-                    (check "R70 LOW-1 PDF 2.0 UTF-8 byte-order mark round trip" "OK" (lambda () -> str (utf8-bom-roundtrip)) (fx* b 4))
-                    (check "R70 Flate tolerant fallbacks" "OK" (lambda () -> str (flate-tolerance bomb)) (fx* b 4))
-                    (check-once "R72 MED-1 text of 32 MiB of '('" "pdf: output exceeds limit"
+                    (check "R70 LOW-1 PDF 2.0 UTF-8 byte-order mark round trip" "OK" (lambda () -> str (utf8-bom-roundtrip)) m)
+                    (check "R70 Flate tolerant fallbacks" "OK" (lambda () -> str (flate-tolerance bomb)) m)
+                    (check-big "R72 MED-1 text of 32 MiB of '('" "pdf: output exceeds limit"
                                 (lambda () -> str (werr (pw/text 0.0 0.0 p32 (pw/new-writer)))) (fx* b 100))
-                    (check-once "R72 MED-1 text-raw of 17 MB of octal escapes" "pdf: output exceeds limit"
+                    (check-big "R72 MED-1 text-raw of 17 MB of octal escapes" "pdf: output exceeds limit"
                                 (lambda () -> str (werr (pw/text-raw 0.0 0.0 c17 (pw/new-writer)))) (fx* b 100))
-                    (check-once "R72 MED-1 text-spaced of 32 MiB of '('" "pdf: output exceeds limit"
+                    (check-big "R72 MED-1 text-spaced of 32 MiB of '('" "pdf: output exceeds limit"
                                 (lambda () -> str (werr (pw/text-spaced 0.0 0.0 p32 1.0 (pw/new-writer)))) (fx* b 100))
-                    (check-once "R72 MED-1 text of 64 MiB minus 14 bytes" "pdf: output exceeds limit"
+                    (check-big "R72 MED-1 text of 64 MiB minus 14 bytes" "pdf: output exceeds limit"
                                 (lambda () -> str (werr (pw/text 0.0 0.0 a64 (pw/new-writer)))) (fx* b 100))
-                    (check-once "R72 MED-1 text of 32 MiB of '(' under a 1 KiB cap" "pdf: output exceeds limit"
+                    (check-big "R72 MED-1 text of 32 MiB of '(' under a 1 KiB cap" "pdf: output exceeds limit"
                                 (lambda () -> str (werr (pw/text 0.0 0.0 p32 (capped 1024)))) (fx* b 100))
-                    (check-once "R72 MED-1 text of 32 MiB of '(' on a failed writer" "pdf: earlier"
+                    (check-big "R72 MED-1 text of 32 MiB of '(' on a failed writer" "pdf: earlier"
                                 (lambda () -> str (werr (pw/text 0.0 0.0 p32 (pw/fail "pdf: earlier" (pw/new-writer))))) (fx* b 100))
-                    (check-once "R72 MED-1 bar-chart title of 32 MiB of '('" "pdf: output exceeds limit"
+                    (check-big "R72 MED-1 bar-chart title of 32 MiB of '('" "pdf: output exceeds limit"
                                 (lambda () -> str (werr (pl/bar-chart 50.0 50.0 300.0 200.0 p32 (list 1.0 2.0) (list "a" "b") (pw/new-writer))))
                                 (fx* b 100))
-                    (check-once "R72 MED-1 33,000,000 '(' (66,000,002 escaped bytes) still fit" "OK"
+                    (check-big "R72 MED-1 33,000,000 '(' (66,000,002 escaped bytes) still fit" "OK"
                                 (lambda () -> str (werr (pw/text-raw 0.0 0.0 p33 (pw/new-writer)))) (fx* b 400))
-                    (check "R72 MED-1 text-raw and text-spaced size checks agree with emit" "OK" (lambda () -> str (text-boundaries)) (fx* b 4))
-                    (check-once "R72 set-dash of 3.5M lengths" "pdf: output exceeds limit"
-                                (lambda () -> str (werr (pw/set-dash dash 0.0 (pw/new-writer)))) (fx* b 200))
-                    (check-once "R72 set-dash of 3.5M lengths under a 1 KiB cap" "pdf: output exceeds limit"
+                    (check "R72 MED-1 text-raw and text-spaced size checks agree with emit" "OK" (lambda () -> str (text-boundaries)) m)
+                    (check-big "R72 set-dash of 3.5M lengths" "pdf: output exceeds limit"
+                                (lambda () -> str (werr (pw/set-dash dash 0.0 (pw/new-writer)))) (fx* b 400))
+                    (check-big "R72 set-dash of 3.5M lengths under a 1 KiB cap" "pdf: output exceeds limit"
                                 (lambda () -> str (werr (pw/set-dash dash 0.0 (capped 1024)))) (fx* b 100))
                     (check "R72 120 opacity states count against a 4 KiB cap" "pdf: output exceeds limit"
-                           (lambda () -> str (werr (opacities 0 120 (capped 4096)))) b)
+                           (lambda () -> str (werr (opacities 0 120 (capped 4096)))) small)
                     (check "R306 LZW rejects invalid EarlyChange 9999" "pdf: invalid LZW EarlyChange"
                            (lambda () -> str (match (pf/lzw-decode (cat (bytes-byte 4) (bytes-byte 17) (bytes-byte 1)) 9999 1024)
-                                               ((r/Ok _) "OK") ((r/Err e) e))) b)
+                                               ((r/Ok _) "OK") ((r/Err e) e))) small)
                     (check "R306 LZW rejects invalid EarlyChange -1" "pdf: invalid LZW EarlyChange"
                            (lambda () -> str (match (pf/lzw-decode (cat (bytes-byte 4) (bytes-byte 17) (bytes-byte 1)) -1 1024)
-                                               ((r/Ok _) "OK") ((r/Err e) e))) b)
+                                               ((r/Ok _) "OK") ((r/Err e) e))) small)
                     (check "R306 ASCIIHex stops at max-out before scanning tail" "pdf: decoded stream exceeds limit"
                            (lambda () -> str (match (pf/asciihex-decode "4142434445464748ZZ" 2)
-                                               ((r/Ok _) "OK") ((r/Err e) e))) b)
+                                               ((r/Ok _) "OK") ((r/Err e) e))) small)
                     (check "R576 LZW accepts EarlyChange 0" "-----A---B"
                            (lambda () -> str (match (pf/lzw-decode (cat (bytes-byte 128) (bytes-byte 11) (bytes-byte 96) (bytes-byte 80) (bytes-byte 34)
                                                                          (bytes-byte 12) (bytes-byte 12) (bytes-byte 133) (bytes-byte 1)) 0 100)
-                                               ((r/Ok s) s) ((r/Err e) e))) b)
+                                               ((r/Ok s) s) ((r/Err e) e))) small)
                     (check "R576 ASCIIHex output of exactly max-out bytes" "AB"
-                           (lambda () -> str (match (pf/asciihex-decode "4142" 2) ((r/Ok s) s) ((r/Err e) e))) b)
+                           (lambda () -> str (match (pf/asciihex-decode "4142" 2) ((r/Ok s) s) ((r/Err e) e))) small)
                     (check "R576 ASCIIHex one byte over max-out" "pdf: decoded stream exceeds limit"
-                           (lambda () -> str (match (pf/asciihex-decode "414243" 2) ((r/Ok s) s) ((r/Err e) e))) b)
+                           (lambda () -> str (match (pf/asciihex-decode "414243" 2) ((r/Ok s) s) ((r/Err e) e))) small)
                     (check "R576 ASCIIHex odd final digit over max-out" "pdf: decoded stream exceeds limit"
-                           (lambda () -> str (match (pf/asciihex-decode "414" 1) ((r/Ok s) s) ((r/Err e) e))) b)
+                           (lambda () -> str (match (pf/asciihex-decode "414" 1) ((r/Ok s) s) ((r/Err e) e))) small)
                     (check "R576 ASCIIHex negative max-out" "pdf: decoded stream exceeds limit"
-                           (lambda () -> str (match (pf/asciihex-decode "" -1) ((r/Ok s) s) ((r/Err e) e))) b)
+                           (lambda () -> str (match (pf/asciihex-decode "" -1) ((r/Ok s) s) ((r/Err e) e))) small)
                     (check "pdf_obj 18-digit integer 999999999999999990 exact" "999999999999999990"
                            (lambda () -> str (match (po/parse-object "999999999999999990")
-                                               ((r/Ok (po/PInt v)) (str v)) (_ "BAD"))) b)
+                                               ((r/Ok (po/PInt v)) (str v)) (_ "BAD"))) small)
                     (check "pdf_obj negative 18-digit integer -999999999999999990 exact" "-999999999999999990"
                            (lambda () -> str (match (po/parse-object "-999999999999999990")
-                                               ((r/Ok (po/PInt v)) (str v)) (_ "BAD"))) b)
+                                               ((r/Ok (po/PInt v)) (str v)) (_ "BAD"))) small)
                     (check "pdf_obj 19-digit integer saturates to 10^18 - 1" "999999999999999999"
                            (lambda () -> str (match (po/parse-object "1000000000000000000")
-                                               ((r/Ok (po/PInt v)) (str v)) (_ "BAD"))) b)
+                                               ((r/Ok (po/PInt v)) (str v)) (_ "BAD"))) small)
                     (check "pdf_obj number-token rejects out-of-bounds and negative offsets" "OK"
                            (lambda () -> str (if (and (not (po/number-token "1" 10 20))
                                                       (not (po/number-token "1" -1 1))
                                                       (not (po/number-token "1" 0 5))
                                                       (po/number-token "1" 0 1))
-                                               "OK" "BAD")) b)
+                                               "OK" "BAD")) small)
                     (check "pdf_write set-opacity deduplicates distinct/NaN/-0.0/clamped pairs" "OK"
-                           (lambda () -> str (opacity-dedup-ok)) (fx* b 2))
+                           (lambda () -> str (opacity-dedup-ok)) m)
                     (check "pdf_write 8000 distinct opacity states stay linear O(M)" "OK"
                            (lambda () -> str (werr (distinct-opacities 0 8000 (pw/add-page 612.0 792.0 (pw/new-writer))))) (fx* b 16))
-                    (check "pdf_read 20000-page x 5000 outlines stay linear O(P+B)" "OK"
-                           (lambda () -> str (if (outlines-target? (rd/outlines sc-doc sc-ps) (fx- sc-p 1) 0 sc-b) "OK" "BAD")) (fx* b 16))
-                    (check "pdf_read 20000-page x 5000 page-annots stay linear O(P+A)" "OK"
-                           (lambda () -> str (if (annots-target? (rd/page-annots sc-doc sc-ps sc-last) (fx- sc-p 1) 0 sc-b) "OK" "BAD")) (fx* b 16))
-                    (check "pdf_read 20000-page x 5000 page-annots-scan stay linear O(P+A)" "OK"
-                           (lambda () -> str (if (annots-target? (rd/annotscan-annots (rd/page-annots-scan sc-doc sc-ps sc-last (fx+ sc-b 10) (rd/annotscan-empty))) (fx- sc-p 1) 0 sc-b) "OK" "BAD")) (fx* b 16))
-                    (check "pdf_read 20000-page x 5000 unresolved links stay linear O(P+A)" "OK"
-                           (lambda () -> str (if (annots-target? (rd/page-annots sc-doc sc-ps sc-miss) -1 0 sc-b) "OK" "BAD")) (fx* b 16))
+                    (check "pdf_read 20000-page x 10000 outlines stay linear O(P+B)" "OK"
+                           (lambda () -> str (if (outlines-target? (rd/outlines sc-doc sc-ps) (fx- sc-p 1) 0 sc-b) "OK" "BAD")) (fx* b 32))
+                    (check "pdf_read 20000-page x 10000 page-annots stay linear O(P+A)" "OK"
+                           (lambda () -> str (if (annots-target? (rd/page-annots sc-doc sc-ps sc-last) (fx- sc-p 1) 0 sc-b) "OK" "BAD")) (fx* b 32))
+                    (check "pdf_read 20000-page x 10000 page-annots-scan stay linear O(P+A)" "OK"
+                           (lambda () -> str (if (annots-target? (rd/annotscan-annots (rd/page-annots-scan sc-doc sc-ps sc-last (fx+ sc-b 10) (rd/annotscan-empty))) (fx- sc-p 1) 0 sc-b) "OK" "BAD")) (fx* b 32))
+                    (check "pdf_read 20000-page x 10000 unresolved links stay linear O(P+A)" "OK"
+                           (lambda () -> str (if (annots-target? (rd/page-annots sc-doc sc-ps sc-miss) -1 0 sc-b) "OK" "BAD")) (fx* b 32))
                     (check "pdf_read AnnotScan caches lazy PageIdx across 1500 pages" "OK"
                            (lambda () -> str (scan-threaded-ok sc-doc sc-ps 0 sc-nd (fx- sc-p 1) (rd/annotscan-empty))) (fx* b 16))
                     (check "pdf_read 20000-page per-page early-dest /Annots stay linear O(P)" "OK"
-                           (lambda () -> str (scan-early-pages-ok sc-doc sc-ps (fx+ sc-nd 500) (fx+ sc-nd 4500))) (fx* b 40))
+                           (lambda () -> str (scan-early-pages-ok sc-doc sc-ps (fx+ sc-nd 500) (fx+ sc-nd 4500))) (fx* b 80))
                     (check "pdf_read 20000-page per-page 36x early-dest /Annots stay linear O(P)" "OK"
                            (lambda () -> str (scan-early36-pages-ok sc-doc sc-ps sc-nd (fx+ sc-nd 500))) (fx* b 16))
                     (check "pdf_read 20000-page per-page non-dest /Annots stay linear O(P)" "OK"
                            (lambda () -> str (scan-null-pages-ok sc-doc sc-ps (fx+ sc-nd 4500) (fx- sc-p 2))) (fx* b 16))
                     (check "pdf_read pageidx lazy threshold, duplicate-ps first-match, ps-switch" "OK"
-                           (lambda () -> str (pageidx-correctness-ok)) (fx* b 4))
+                           (lambda () -> str (pageidx-correctness-ok)) m)
+                    (check "pdf_obj escape-literal eight-byte escape runs exact" "OK" (lambda () -> str (escape-runs-ok)) small)
+                    (check "pdf_read %PDF header search bounded to the first 1 KiB" "OK"
+                           (lambda () -> str (header-boundary-ok lim)) small)
+                    (check "pdf_read repair recovers an /ObjStm page tree inside the 512-byte window" "OK"
+                           (lambda () -> str (objstm-recovery-ok lim)) small)
                     (check "pdf_read strict cyclic /Prev chain rejected via O(1) hash set" "pdf: cyclic /Prev chain"
-                           (lambda () -> str (match (rd/open-strict cyc-prev lim) ((r/Ok _) "OK") ((r/Err e) e))) b)
+                           (lambda () -> str (match (rd/open-strict cyc-prev lim) ((r/Ok _) "OK") ((r/Err e) e))) small)
                     (check "pdf_read /XRefStm done hash set skips duplicate stream decode" "OK"
-                           (lambda () -> str (match (rd/open-strict dup-xstm (tight-total 1000)) ((r/Ok _) "OK") ((r/Err e) e))) b)))
+                           (lambda () -> str (match (rd/open-strict dup-xstm (tight-total 1000)) ((r/Ok _) "OK") ((r/Err e) e))) small)))
          (ok (th/count-true all 0)))
     (if (fx= ok (length all)) (cat "PDF_R70_OK ALL_TESTS_PASSED cases=" (str (length all))) (cat "FAIL " (str (fx- (length all) ok)) " R70 cases"))))
 
-;; Entry point: 5 ms per case.
-(def main () -> str (!io !try) (run-all 5000000))
+;; Entry point: a 5 ms budget unit, with a 25 ms floor for the small cases.
+(def main () -> str (!io !try) (run-all 5000000 25000000))
 
-;; Entry point for emulated targets (qemu-aarch64): the same cases with a 250 ms budget per case.
-(def main-emulated () -> str (!io !try) (run-all 250000000))
+;; Entry point for emulated targets (qemu-aarch64): a 250 ms budget unit, which already covers the floor.
+(def main-emulated () -> str (!io !try) (run-all 250000000 250000000))

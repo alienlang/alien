@@ -2863,7 +2863,7 @@
       (run-a64-file repo-dir alien tmp-dir nil "[SKIP] pdf_hostile aarch64 -O2: qemu-aarch64 not found" "pdf_hostile_a64" "pdf_hostile build aarch64 -O2" (list "-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "io,try,fs-ro") "tests/stdlib/formats/pdf_hostile_test.aln" "pdf_hostile aarch64 -O2 (qemu-aarch64)" "main-emulated" "ALL_TESTS_PASSED")
       (run-modes repo-dir alien "pdf_r68 amplification regressions (< 5 ms)" "tests/stdlib/formats/pdf_r68_regress_test.aln"
         (list "--strict-types" "--caps" "io,try,fs-ro") "PDF_R68_OK ALL_TESTS_PASSED" (all-modes))
-      (run-modes repo-dir alien "pdf_r70 failed-decode and writer-limit regressions (< 5 ms)" "tests/stdlib/formats/pdf_r70_regress_test.aln"
+      (run-modes repo-dir alien "pdf_r70 failed-decode and writer-limit regressions (loaded-runner ceilings)" "tests/stdlib/formats/pdf_r70_regress_test.aln"
         (list "--strict-types" "--caps" "io,try,fs-ro") "PDF_R70_OK ALL_TESTS_PASSED" (all-modes))
       (run-peak-live-cases-rt repo-dir alien tmp-dir "pdf_r68 1M q operators and 500k shown strings" "tests/stdlib/formats/pdf_r68_regress_test.aln"
         (list "--strict-types" "--caps" "io,try,fs-ro") (list "mem-qstack" "mem-chunks") "PDF_R68_MEM_OK" (mem-limits 16777216 4294967296 0) (all-modes))
