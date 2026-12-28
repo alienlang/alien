@@ -65,6 +65,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - The package runner can list the resolved sections of each shard and rejects exclusions that match no selected
   rows. The CI coverage gate checks reachability and full recipes for the targets that cover excluded library suites.
+- **Docs-only CI fast path:** A push to `main` skips the full matrix only when nothing but the changelog, reports or agent
+  guides changed since the last commit whose full matrix was green. Before, a docs push that replaced a waiting code push
+  could turn CI green for code that never ran. Other docs, tags and anything the check can't tell run the full matrix.
 
 - CPU Safetensors requires every shape prefix to fit in an unsigned 64-bit integer, even when a later zero
   makes the tensor empty, and returns a normal error when a save header exceeds 64 MiB. New CPU tests cover
