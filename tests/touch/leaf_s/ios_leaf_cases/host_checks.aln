@@ -3,8 +3,8 @@
 (module ios_leaf_cases.host_checks
   (import sh :as sh)
   (import str :as s)
-  (import ios_uikit_leaf_s_fixtures_b :as ufxb)
-  (import ios_uikit_leaf_s_fixtures_c :as ufxc)
+  (import uikit_fix_b.gesture_wire :as gesture)
+  (import uikit_fix_b.mock_mutants :only (mutant-matcher-selftest))
   (import ios_leaf_s_common)
   (import ios_publish.ios_publish_wrapper :as pubwrap)
   (import ios_scalar.host_driver :as drv)
@@ -178,8 +178,8 @@
                  (r-mock (cond ((fx< r-oom 0) -1)
                                ((null objs) (unit-gate "mock and gesture driver build" pc))
                                (t (run-mock-check cc root wd objs (if (= r-san 0) san-fl nil)))))
-                 (r-wire (if (fx>= r-mock 0)
-                           (ufxb/gesture-wire-check cc root wd (prefix-paths root (mock-host-srcs)) objs (fx= r-san 0))
+                 (r-wire (if (and (fx>= r-mock 0) (fx>= (mutant-matcher-selftest) 0))
+                           (gesture/gesture-wire-check cc root wd (prefix-paths root (mock-host-srcs)) objs (fx= r-san 0))
                            -1))
                  (r-wrap (if (fx>= r-wire 0) (pubwrap/wrapper-check cc root wd obj) -1))
                  (r-a64 (if (fx>= r-wrap 0) (run-a64-cross-check root wd) -1)))
@@ -192,7 +192,7 @@
                -1)
               ((not (fx= (leaf-mutant-loop (sh/path-join root "build/alien") cc wd
                                            (read-file (sh/path-join root "lib/touch/am_ios_leaf_s.aln")) drv
-                                           (cons (pending-mutant) (ufxc/presentation-mutants)) nil 0 0) 0)) -1)
+                                           (list (pending-mutant)) 0 0) 0)) -1)
               (t (progn (print (s/trim (at e-o2 1)))
                         (fx+ (fx+ r-mock (fx+ r-wire r-wrap)) (fx+ r-so (fx+ r-san (fx+ r-vg (fx+ r-oom r-a64)))))))))
           (progn (print "[SKIP] test_ios_leaf_s (host C11 checks): no C compiler found") 1)))))

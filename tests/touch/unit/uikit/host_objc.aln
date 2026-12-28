@@ -1,0 +1,225 @@
+;;; Compile the shipped Objective-C of the iOS host for Linux and run it (tests/touch/c11/uikit/ios_host_objc.aln), then once more with each
+;;; fault planted in the shipped source. Needs clang, which has the ARC runtime interface that c11/objc/model.aln implements.
+(module uikit.host_objc
+  (import sh :as sh)
+  (import str :as s)
+  (import uikit.objc_faults :as f)
+  (import uikit.objc_sdk :as sdk)
+  (import uikit.tally :as tally)
+  (export run-objc)
+
+  (type Sources (map str str))
+
+  ;; ---- Cutting ----
+
+  (def- path-of ((name str)) -> str
+    (cat (if (equal name "AMTouchKitAdapter.h") "ext/touch_kit/ios/" "ext/touch/ios/") name))
+  (def- read-all ((names (list str)) (m Sources)) -> Sources !fs-ro
+    (if (null names) m (read-all (cdr names) (map-put m (car names) (read-file (path-of (car names)))))))
+
+  ;; The text of source `name` from its first `head` up to the next `tail`, or an error, so that a moved part can't go missing.
+  (def- span ((src Sources) (name str) (head str) (tail str)) -> str
+    (let* ((t (map-get-or src name "")) (a (string-find t head 0)) (b (if (< a 0) -1 (string-find t tail (+ a (len head))))))
+      (if (< b 0) (error (cat "UIKit host source: " name " has no " head " .. " tail)) (cat (sub t a b) "\n"))))
+  ;; A definition that ends with a brace in the first column.
+  (def- block ((src Sources) (name str) (head str)) -> str (cat (span src name head "\n}\n") "}\n"))
+
+  ;; The shipped Objective-C fragments, as (file . text).
+  (def- parts ((src Sources)) -> (list (pair str str))
+    (let ((m "AMUIKitHost.m") (p "AMUIKitHostPresent.h") (k "AMTouchKitAdapter.h"))
+      (list
+        (cons "types.inc"
+          (cat (span src m "enum { AMG_SLOTS" "_Static_assert(AM_VIEW_BOX") (span src m "@interface AMUIKitNativeFactory" "@protocol AMTextStyle")
+               (span src m "@interface AMUIKitNode :" "static const UIViewAutoresizing AMFlexible")))
+        (cons "functions.inc"
+          (cat (span src m "static const UIViewAutoresizing AMFlexible" "static char nodeIdKey;") (span src m "static void onMain(" "static void applyVisualProps(")
+               (block src m "static void dropModals(") (block src m "static void syncAccessibility(") (block src m "static NSString *S(") (block src m "static void focusIfDesired(")
+               (span src "AMUIKitHostChrome.h" "enum { AMC_ID_MASK" "/* Cached (font") (span src "AMUIKitHostChrome.h" "static NSCache<NSString *, UIImage *> *photoAssetCache(" "/* Writes c (mode 0")
+               (block src m "static uint64_t cancelImageLoad(") (span src m "static AMUIKitNode *imageGenOwner(" "static int ui_str(")
+               (block src p "static UIButton *dismissControl(") (block src p "static BOOL nodeHasChromeNav(") (block src p "static UIView *addPresChrome(")
+               (block src p "static void pushOverlay(")
+               (span src p "@interface AMUIKitSheetDelegate" "/* iOS 16+ native") (block src p "static int ui_present(")))
+        ;; Everything but the gesture recognizers, whose slots source_contracts.aln checks.
+        (cons "bind.inc" (cat (span src m "  int64_t gb = am_uikit_s_bind(" "  } else if (gb > 255) {") "  }\n"))
+        (cons "image.inc" (cat "  if (0) ;\n" (span src m "  else if (p == AM_PROP_IMAGE_PLACEHOLDER" "  } else if (p == AM_PROP_A11Y_LABEL)") "  }\n"))
+        (cons "burst.inc" (span src "AMUIKitHostChrome.h" "  if (CHROME_ID(n) == AMC_HEART_BURST && n.kind" "}\n"))
+        (cons "label.inc" (span src m "    n->_label = x.length" "  } else if (p == AM_PROP_A11Y_ROLE)"))
+        (cons "text.inc" (span src m "      lb.text = x;" "    }\n"))
+        (cons "traits.inc" (span src m "    syncAccessibility(n);\n    if (n.kind == AM_VIEW_TEXT &&" "  }\n"))
+        (cons "decode.inc" (span src m "  NSString *x = S(s, z);" "  if (p == AM_PROP_TEXT) {"))
+        (cons "role.inc" (span src m "      n->_role = (uint8_t)am_uikit_s_a11y_role" "    }\n    syncAccessibility(n);"))
+        (cons "config.inc" (span src m "    n.nativeConfig = x;" "  }\n  return AM_OK;"))
+        (cons "methods.inc"
+          (cat (span src m "- (void)setAllowedImageHosts:" "- (void)registerNativeViewKind:") (span src m "- (void)registerNativeEffectService:" "- (void)registerStandardNativeEffects") (span src m "- (void)dispatchCommittedEffects {" "- (void)textFieldDidBegin")
+               (span src m "- (NSInteger)topPresentationTag {" "#include \"AMUIKitHostAnim.h\"") (span src m "- (void)dealloc {" "@end")))
+        (cons "kit.inc"
+          (cat (span src k "@protocol AMTouchKitDismissOrigin" "@interface AMTouchKitCtrlBox") (span src k "@interface AMTouchKitViewController :" "static inline BOOL tkHeapLess(")
+               (span src k "- (void)tkCancelHeadTimer" "- (void)tkRescheduleHeadTimer") (span src k "- (void)invalidateRuntimeInstance {" "- (void)setAllowedNativeServices:(NSSet<NSString *> *)services {")
+               (span src k "- (AMTouchKitOriginTag *)tkTag:" "- (void)tkStampPresentedController:") (span src k "- (AMTouchKitOriginTag *)tkSyncPlainOverlayTags {" "- (void)viewDidLayoutSubviews")
+               (span src k "- (void)tkFlushPendingInput {" "- (void)attachSheetDelegate:(UIPresentationController *)pc {") (span src k "- (AMTouchKitOriginTag *)tkFindOriginTagForView:" "@end\n#endif"))))))
+
+  ;; A separate entry for each ui_* statement group. The parameters supply its original lexical context.
+  (def- node-part ((name str) (args str) (locals (list str)) (includes (list str)) (tail str)) -> str
+    (cat "int am_test_" name "(" args ") {\n" (string-join locals ";\n") (if (null locals) "" ";\n")
+         (inc-lines includes) tail "\n}\n"))
+
+  ;; Include fragments in the same order as their declarations and callers.
+  (def- inc-lines ((xs (list str))) -> str
+    (if (null xs) "" (cat "#include \"" (car xs) "\"\n" (inc-lines (cdr xs)))))
+
+  ;; Clang owns ARC and UIKit declarations; test behavior and the runtime are Alien.
+  (def- translation-unit () -> str
+    (let ((n "AMUIKitNode *n") (vc "AMUIKitViewController *vc"))
+      (cat (sdk/declarations) (inc-lines (list "types.inc"))
+           "BOOL presentNativeSheet(AMUIKitViewController *, AMUIKitNode *, uint32_t, uint32_t);\n"
+           (inc-lines (list "functions.inc"))
+           "int am_test_present(void *c, const AmIosPresentation *es, uint32_t depth, uint32_t ep) { return ui_present(c, es, (uint8_t)depth, ep); }\n"
+           (node-part "bind" (cat vc ", " n ", uint32_t ev, uint32_t hd") (list "double gc[7]" "uint64_t incarnation = 0" "uint32_t gen = 0, jump = 0") (list "bind.inc") "syncAccessibility(n); return AM_OK;")
+           (node-part "image" (cat vc ", " n ", NSString *x, uint32_t p") (list "NSData *d = utf8(x)" "const uint8_t *b = d.bytes" "uint16_t bl = (uint16_t)d.length") (list "image.inc") "return AM_OK;")
+           (node-part "redirect" "AMUIKitCallbackProxy *cb, NSURLRequest *rq, void (^done)(NSURLRequest *)" nil nil
+                      "[cb URLSession:nil task:nil willPerformHTTPRedirection:nil newRequest:rq completionHandler:done]; return AM_OK;")
+           (node-part "burst" n nil (list "burst.inc") "return AM_OK;")
+           (node-part "label" (cat n ", NSString *x") nil (list "label.inc") "return AM_OK;")
+           (node-part "text" (cat n ", NSString *x") (list "UILabel *lb = (UILabel *)n.view") (list "text.inc") "return AM_OK;")
+           (node-part "traits" (cat n ", uint32_t mask") (list "n->_ps[AM_PROP_A11Y_TRAITS] = mask") (list "traits.inc") "return AM_OK;")
+           (node-part "config" (cat vc ", " n ", NSString *x") nil (list "config.inc") "return AM_OK;")
+           (node-part "role" (cat n ", NSString *bytes, uint32_t len")
+                      (list "const uint8_t *s = bytes.bytes" "uint16_t z = (uint16_t)len")
+                      (list "decode.inc" "role.inc") "syncAccessibility(n); return bl;")
+           "@implementation AMUIKitViewController\n" (inc-lines (list "methods.inc")) "@end\n" (inc-lines (list "kit.inc")) "@end\n")))
+
+  ;; Expose shipped functions directly to the Alien FFI, without a native function pointer table.
+  (def- expose ((text str) (signatures (list str))) -> str
+    (if (null signatures) text
+      (expose (s/replace-all text (cat "static " (car signatures) "(") (cat (car signatures) "(")) (cdr signatures))))
+
+  ;; ---- Flags ----
+
+  ;; Constants of the SDK with the values that AMUIKitHost.m asserts for them. The accessibility traits and the rest only have to differ.
+  (def- constants () -> (list (pair str str))
+    (list (cons "NO" "0") (cons "YES" "1") (cons "NSUTF8StringEncoding" "4") (cons "NSTextAlignmentCenter" "1") (cons "UIViewAutoresizingFlexibleWidth" "2")
+          (cons "UIViewAutoresizingFlexibleHeight" "16") (cons "UIControlStateNormal" "0") (cons "UIControlEventTouchUpInside" "64")
+          (cons "UIControlEventValueChanged" "4096") (cons "NSASCIIStringEncoding" "1") (cons "NSQualityOfServiceUserInitiated" "25") (cons "NSHTTPCookieAcceptPolicyNever" "1")
+          (cons "UIImageRenderingModeAlwaysTemplate" "2") (cons "UIImpactFeedbackStyleLight" "0") (cons "UIImpactFeedbackStyleMedium" "1") (cons "UIImpactFeedbackStyleHeavy" "2")
+          (cons "UIAccessibilityTraitNone" "0") (cons "UIAccessibilityTraitUpdatesFrequently" "1024") (cons "UIAccessibilityTraitStaticText" "1") (cons "UIAccessibilityTraitButton" "2") (cons "UIAccessibilityTraitLink" "4") (cons "UIAccessibilityTraitImage" "8")
+          (cons "UIAccessibilityTraitHeader" "16") (cons "UIAccessibilityTraitSearchField" "32") (cons "UIAccessibilityTraitNotEnabled" "64") (cons "UIAccessibilityTraitSelected" "128")
+          (cons "CGAffineTransformIdentity" "1") (cons "NSEC_PER_MSEC" "1000000") (cons "DISPATCH_TIME_NOW" "0") (cons "OBJC_ASSOCIATION_RETAIN_NONATOMIC" "1")))
+
+  ;; Scalar types, and classes and protocols that the parts only name.
+  (def- aliases () -> (list (pair str str))
+    (append
+      (list (cons "nil" "((id)0)") (cons "CGRectMake(x,y,w,h)" "((CGRect){{w}})")
+            (cons "UIAccessibilityIsReduceMotionEnabled()" "NO") (cons "NSCAssert(c,...)" "((void)(c))") (cons "SKIP(...)" "((void)0)") (cons "CGAffineTransformMake(...)" "0") (cons "dispatch_queue_create(...)" "((id)0)")
+            (cons "BOOL" "bool") (cons "CGFloat" "double") (cons "CFTimeInterval" "double") (cons "CGAffineTransform" "double") (cons "NSInteger" "long") (cons "NSUInteger" "size_t")
+            (cons "NSTextAlignment" "long") (cons "UIViewAutoresizing" "long") (cons "UIImpactFeedbackStyle" "long") (cons "UIAccessibilityTraits" "uint64_t") (cons "UIViewContentMode" "long") (cons "UIImageSymbolWeight" "long") (cons "dispatch_source_t" "id") (cons "dispatch_queue_t" "id")
+            (cons "NSAttributedStringKey" "id") (cons "NSArray" "NSMutableArray") (cons "NSSet" "NSMutableArray") (cons "NSMutableSet" "NSMutableArray") (cons "NSDictionary" "NSMutableDictionary")
+            (cons "applyFrame" "SKIP") (cons "animateNav" "SKIP") (cons "attachPresentedBody" "SKIP") (cons "calloc" "am_test_calloc"))
+      (append (same "NSObject" (list "NSURLSessionTaskDelegate" "UITextFieldDelegate" "UIScrollViewDelegate" "UISheetPresentationControllerDelegate"))
+              (same "UIView" (list "UIImage" "UIImageView" "UIImageSymbolConfiguration" "UIViewPropertyAnimator" "NSBundle" "NSError" "NSURLRequest" "NSURLResponse" "NSURLSessionTask" "NSURLSessionConfiguration"
+                                   "UIColor" "UITextField" "UIScrollView" "UIGestureRecognizer" "UIRefreshControl" "UIVisualEffectView" "UIPresentationController" "UISelectionFeedbackGenerator"
+                                   "UIImpactFeedbackGenerator" "NSThread" "NSNotificationCenter" "NSNumber" "NSException" "NSURLSession" "NSURLSessionDataTask" "CADisplayLink")))))
+  (def- same ((to str) (names (list str))) -> (list (pair str str)) (if (null names) nil (cons (cons (car names) to) (same to (cdr names)))))
+  (def- defines ((xs (list (pair str str)))) -> (list str) (if (null xs) nil (cons (cat "-D" (car (car xs)) "=" (cdr (car xs))) (defines (cdr xs)))))
+
+  ;; Names that Alien can't export, or that the objects only refer to, and what they stand for.
+  (def- link-names () -> (list str)
+    (append
+      (list "-Wl,--defsym=_NSConcreteStackBlock=am_objc_isa,--defsym=_NSConcreteGlobalBlock=am_objc_isa+8,--defsym=__objc_exec_class=am_objc_register"
+            "-Wl,--defsym=_Block_object_assign=am_objc_byref_assign,--defsym=_Block_object_dispose=am_objc_byref_dispose,--defsym=__gnustep_objc_personality_v0=abort"
+            "-Wl,--wrap=am_app_step,--defsym=__wrap_am_app_step=am_test_capture_step")
+      (class-names (list "NSObject" "UIView" "UIControl" "UIButton" "UILabel" "UIViewController" "NSString" "NSData" "NSMutableArray" "NSMutableDictionary" "NSCache" "NSOperationQueue" "NSHTTPURLResponse" "NSURL"))))
+  (def- class-names ((xs (list str))) -> (list str) (if (null xs) nil (cons (cat "-Wl,--defsym=__objc_class_name_" (car xs) "=0") (class-names (cdr xs)))))
+
+  ;; ---- Jobs ----
+
+  (def- write-parts ((dir str) (xs (list (pair str str)))) -> i64 !fs
+    (if (null xs) 0 (progn (write-file (cat dir "/" (car (car xs))) (cdr (car xs))) (write-parts dir (cdr xs)))))
+
+  ;; Substitute only the rebuilt UIKit leaf for a mutation in policy moved out of Objective-C.
+  (def- swap-leaf ((xs (list str)) (obj str)) -> (list str)
+    (cond ((null xs) (error "UIKit host: no leaf object to replace"))
+          ((s/ends-with (car xs) "/am_uikit_leaf_s.o") (cons obj (cdr xs)))
+          (t (cons (car xs) (swap-leaf (cdr xs) obj)))))
+
+  ;; Build a probe in `dir` from the sources `src` and run it through `runner`. Status 255 means that it did not build. A header in
+  ;; `changed` comes before the shipped one, also for the reconciler, which is copied next to it.
+  (def- job ((dir str) (id str) (cc (list str)) (inputs (list str)) (src Sources) (changed str) (runner (list str)))
+    -> (tuple str (list str) (? (list (pair str str))) (? str) i64) (!fs !fs-ro !exec)
+    (let* ((d (cat dir "/" id)) (rec "am_ios_reconciler.c") (leaf? (s/ends-with changed ".aln"))
+           (obj (cat d "/leaf.o")) (path (cat d "/" changed))
+           (link (if leaf? (swap-leaf inputs obj) inputs)))
+      (sh/mkdir-p (cat d "/UIKit")) (write-file (cat d "/UIKit/UIKit.h") "")
+      (write-parts d (parts src))
+      (write-file (cat d "/types.inc")
+        (expose (read-file (cat d "/types.inc")) (list "bool node_map_reserve_insert" "void node_map_add" "void node_map_erase"
+                    "AMUIKitNode *node_map_next" "AMUIKitNode *node_map_get")))
+      (write-file (cat d "/functions.inc")
+        (expose (read-file (cat d "/functions.inc")) (list "void bindSheetDismissal" "void focusIfDesired"
+ "NSCache<NSString *, UIImage *> *photoAssetCache"
+                    "void mountNativeHostedViewIfReady" "void destroyNativeHostedView" "void syncAccessibility")))
+      (write-file (cat d "/host.m") (translation-unit))
+      (write-file (cat d "/" rec) (read-file (path-of rec)))
+      (if (or leaf? (s/ends-with changed ".h")) (write-file path (map-get-or src changed "")) nil)
+      (vec id
+        (append (if leaf?
+                  (list "/bin/sh" "-c" "ALIEN_POOL_MAX_WORKERS=1 build/alien --alien-s --hidden -O2 --allow-fp-simd --file \"$1\" --out-obj \"$2\" || exit 255; shift 2; exec \"$@\"" "sh" path obj) nil)
+          (list "/bin/sh" "-c" (cat "exe=$1; shift; \"$@\" -o \"$exe\" || exit 255; exec " (string-join (append runner (list "\"$exe\"")) " ")) "sh" (cat d "/probe"))
+          (append cc
+            (append (list "-std=gnu11" "-w" "-pthread" "-fobjc-arc" "-fblocks" "-fexceptions" "-fobjc-exceptions" "-fobjc-runtime=gnustep-1.9" "-Xclang" "-fobjc-dispatch-method=legacy"
+                          (cat "-I" d) "-Iext/touch/core" "-Iext/touch/ios")
+              (append (defines (constants)) (append (defines (aliases)) (append (link-names) (append (list (cat d "/host.m") (cat d "/" rec)) (append link (list "-lm")))))))))
+        nil nil 300)))
+
+  ;; Sources with fault `row` planted at its only site.
+  (def- planted ((src Sources) (row (vec str))) -> Sources
+    (let* ((file (at row 1)) (t (map-get-or src file "")) (old (at row 2)) (pos (string-find t old 0)))
+      (if (or (< pos 0) (>= (string-find t old (+ pos 1)) 0)) (error (cat "UIKit host fault site: " (at row 0))) nil)
+      (map-put src file (cat (sub t 0 pos) (at row 3) (sub t (+ pos (len old)) (len t))))))
+  (def- fault-jobs ((rows (list (vec str))) (dir str) (cc str) (inputs (list str)) (src Sources) (i i64)) -> (list (tuple str (list str) (? (list (pair str str))) (? str) i64)) (!fs !fs-ro !exec)
+    (if (null rows) nil
+      (cons (job dir (str i) (list cc "-O1") inputs (planted src (car rows)) (at (car rows) 1) nil) (fault-jobs (cdr rows) dir cc inputs src (+ i 1)))))
+  (def- wanted ((rows (list (vec str))) (i i64)) -> (list (pair str i64))
+    (if (null rows) nil (cons (cons (str i) (if (equal (at (car rows) 4) "crash") -3 (or (s/parse-pos-int (at (car rows) 4)) -1))) (wanted (cdr rows) (+ i 1)))))
+
+  ;; A result counts as status -2 when the probe did not name the check that it exited with, or -3 when that was a segmentation fault.
+  (def- seen ((rs (list (tuple str i64 str str i64)))) -> (list (pair str i64))
+    (if (null rs) nil
+      (let* ((r (car rs)) (st (at r 1)) (said (s/ends-with (s/trim (at r 3)) (cat "UIKIT HOST FAIL " (str st)))))
+        (cons (cons (at r 0) (cond ((or (= st 0) said) st) ((= st 139) -3) (t -2))) (seen (cdr rs))))))
+  ;; Include the first build diagnostic when a failed compile would otherwise just print a status.
+  (def- tell ((xs (list str)) (rs (list (tuple str i64 str str i64)))) -> i64 !io
+    (if (null xs) 0
+      (progn (print-err (cat "[FAIL] UIKit host Objective-C: " (car xs)))
+             (if (null (cdr xs)) (print-first-build-error rs) (tell (cdr xs) rs)))))
+  (def- print-first-build-error ((rs (list (tuple str i64 str str i64)))) -> i64 !io
+    (cond ((null rs) 0) ((= (at (car rs) 1) 255) (print-err (at (car rs) 3)) 0) (t (print-first-build-error (cdr rs)))))
+
+  ;; Flags of the sanitizer pass, and whether this compiler can link them at all.
+  (def- san-flags () -> (list str) (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
+  (def- can-sanitize? ((cc str) (dir str)) -> bool !exec
+    (= (at (sh/exec-cmd (cons cc (append (san-flags) (list "-x" "c" "-" "-o" (cat dir "/san")))) "int main(void) { return 0; }\n") 0) 0))
+
+  ;; Mode "plain" runs the shipped code once, and under Valgrind if there is one; "san" runs it with address and undefined checks; "faults"
+  ;; plants each fault, which has to end at its own check.
+  (def run-objc ((mode str) (cc str) (inputs (list str))) -> i64 (!fs !fs-ro !exec !io !actors !try)
+    (let ((src (read-all (list "AMUIKitHost.m" "AMUIKitHostPresent.h" "AMUIKitHostChrome.h" "AMTouchKitAdapter.h" "am_ios_reconciler_events.h" "am_uikit_leaf_s.aln") (map)))
+          (faults (equal mode "faults")) (san (equal mode "san")) (vg (if (equal mode "plain") (sh/which "valgrind") nil)))
+      (sh/with-temp-dir "ios-uikit-objc"
+        (lambda ((dir str)) -> i64
+          (if (and san (not (can-sanitize? cc dir)))
+            (progn (print "[SKIP] UIKit host Objective-C ASan+UBSan: this clang cannot link the sanitizers") 0)
+            (let* ((rows (if faults (f/objc-faults) nil))
+                   (memcheck (if (null vg) nil (list vg "-q" "--error-exitcode=253" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all")))
+                   (jobs (if faults (fault-jobs rows dir cc inputs src 0) (list (job dir "shipped" (append (list cc "-O1" "-g") (if san (san-flags) nil)) inputs src "" memcheck))))
+                   (rs (sh/run-parallel 8 jobs))
+                   (bad (tally/problems (if faults (wanted rows 0) (list (cons "shipped" 0))) (seen rs))))
+              (cond ((not (null bad)) (tell bad rs) (if faults nil (print-err (at (car rs) 3))) 1)
+                    (faults (print (cat "[PASS] UIKit host Objective-C: " (str (len rows)) " faults caught by running the shipped code")) 0)
+                    (t (report (s/trim (at (car rs) 2)) (and (null vg) (equal mode "plain")))))))))))
+  ;; The probe has to end with the line that `ios_host_objc.aln` prints after its last case.
+  (def- report ((out str) (no-valgrind bool)) -> i64 !io
+    (print out)
+    (if no-valgrind (print "[SKIP] UIKit host Objective-C Memcheck: valgrind not found") nil)
+    (if (s/ends-with out "[PASS] UIKit host Objective-C: every case ran") 0
+      (progn (print-err "[FAIL] UIKit host Objective-C: the probe stopped before its last case") 1)))
+)

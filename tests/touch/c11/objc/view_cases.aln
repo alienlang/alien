@@ -1,0 +1,50 @@
+;;; tests/touch/c11/objc/view_cases.aln -- Two statements of the shipped host that act on UIKit once: the refresh control of a list, and
+;;; the entry animation of a presented card. Also which nav screens get the default bar.
+
+(module objc.view_cases
+  (import objc.model :as m)
+  (import objc.probe :as p)
+  (import touch_ffi_core :as fc)
+  (export view-cases)
+
+  ;; Bind a list to pull-to-refresh. A new handler keeps the control that is there, the control spins if the list is refreshing
+  ;; (property 20), and no handler takes it away.
+  (def- refresh ((k i64)) -> i64 (!io !ffi)
+    (let* ((c (p/new-vc "AMUIKitViewController" 0)) (n (p/node k "UIScrollView")) (v (p/get n "view")) (on (m/calls "beginRefreshing")) (off (m/calls "endRefreshing"))
+           (control (lambda () -> int (p/get n "refreshControl"))) (bind! (lambda ((hd i64)) -> i64 (p/bind-event c n 12 hd))) (handler (lambda () -> i64 (fc/rd-u32 (m/ivar n "_handlers") 48))))
+      (bind! 5)
+      (let ((first (control)))
+        (p/ck! 248 (and (not (= first 0)) (= (p/get v "refreshControl") first) (= (m/prop first "target") c) (= (m/calls "beginRefreshing") on) (= (handler) 5)))
+        (bind! 6) (p/ck! 249 (and (= (control) first) (= (handler) 6))))
+      (bind! 0) (p/ck! 250 (and (= (control) 0) (= (p/get v "refreshControl") 0) (= (- (m/calls "endRefreshing") off) 1)))
+      (fc/wr-u32! (m/ivar n "_ps") 80 1) (bind! 7) (p/ck! 251 (and (not (= (control) 0)) (= (- (m/calls "beginRefreshing") on) 1)))
+      (m/release! n) (m/release! c)))
+
+  ;; Present one alert over screen 88. It fades in with one animation, or is there at once when the host holds animations back.
+  (def- alert ((quiet bool)) -> i64 (!io !ffi)
+    (let* ((mark (m/pool-push)) (hm (p/host-of 1)) (c (p/new-vc "AMUIKitViewController" (car hm))) (e (fc/xalloc 32)) (runs (m/calls "startAnimation")) (laid (m/calls "layoutIfNeeded")))
+      (p/commit! (car hm) 0 2)
+      (p/set! c "setSuppressAnimations:" (if quiet 1 0))
+      (ffi-memset e 0 32) (fc/wr-u32! e 0 88) (fc/wr-u32! e 4 1) (fc/wr-u8! e 8 3)
+      (p/ck! 252 (= (p/ui-present c e 1 1) 0))
+      (let ((n (if quiet 0 1)) (top (m/item (p/get c "modalViews") 0)))
+        (p/ck! 252 (and (not (= top 0)) (= (- (m/calls "startAnimation") runs) n) (= (- (m/calls "layoutIfNeeded") laid) n) (= (m/prop top "alpha") n))))
+      (fc/xfree e) (p/drop-vc! c) (m/pool-pop! mark) (p/free-host! hm)))
+
+  ;; Present one nav screen. It gets the default bar beside its root, unless the root (own 1) or a child of it (2) is chrome:nav.
+  (def- bar ((own i64)) -> i64 (!io !ffi)
+    (let* ((mark (m/pool-push)) (hm (p/host-of 1)) (c (p/new-vc "AMUIKitViewController" (car hm))) (e (fc/xalloc 32))
+           (n (p/map-get (m/ivar c "_nodes") 1)) (kid (p/node 0 "UIView")))
+      (p/set! (if (= own 1) n kid) "setChromeBits:" (if (= own 0) 0 2)) (p/set! (p/get n "children") "addObject:" kid) (m/release! kid)
+      (p/commit! (car hm) 0 1)
+      (ffi-memset e 0 32) (fc/wr-u32! e 0 88) (fc/wr-u32! e 4 1) (fc/wr-u8! e 8 1)
+      (p/ck! 165 (and (= (p/ui-present c e 1 1) 0) (= (m/items (m/item (p/get c "modalViews") 0)) (if (= own 0) 2 1))))
+      (fc/xfree e) (p/drop-vc! c) (m/pool-pop! mark) (p/free-host! hm)))
+
+  ;; Run every case. Nothing may outlive them.
+  (def view-cases () -> i64 (!io !ffi)
+    (let ((before (m/live)) (mark (m/pool-push)))
+      (refresh 8) (refresh 9) (alert nil) (alert t) (bar 0) (bar 1) (bar 2) (m/pool-pop! mark)
+      (p/ck! 38 (= (m/live) before))
+      (print "[PASS] UIKit host views: one refresh control for each list, an animated and an immediate alert, the default nav bar") 0))
+)

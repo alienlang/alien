@@ -1,0 +1,215 @@
+;;; Build and execute the real typed leaves. Batch faults by cloning just each changed leaf and its callers.
+(module uikit.leaf_replay
+  (import sh :as sh)
+  (import str :as s)
+  (import uikit.leaf_faults :as f)
+  (import uikit.publish_faults :as pub)
+  (import uikit.tally :as tally)
+  (export run-leaves run-aarch64 hosted-object)
+
+  ;; The freestanding AArch64 probe needs only Linux brk and exit.
+  (def- arm64-syscalls () -> str
+    "\n(def- uk_os ((op i64) (a i64)) -> i64 (return (a64-svc0 (if (= op 0) 214 93) a 0 0 0)))\n")
+
+  ;; The two raw Linux calls used by the freestanding probe (brk and exit).
+  (def- os-leaf () -> (pair str str) !exec
+    (let ((r (sys-exec (list "uname" "-m") "")))
+      (cond
+        ((and (= (car r) 0) (equal (cadr r) "aarch64\n"))
+         (cons "aarch64-none" (arm64-syscalls)))
+        ((and (= (car r) 0) (equal (cadr r) "x86_64\n"))
+         (cons "x86-64-none" "\n(def- uk_os ((op i64) (a i64)) -> i64 (return (x64-syscall0 (if (= op 0) 12 60) a)))\n"))
+        (t (error "UIKit leaves: need a Linux x86-64 or AArch64 host")))))
+
+  ;; Expose each column-zero definition as (name . source), without the surrounding comments.
+  (def- defs ((src str) (i i64) (acc (list (pair str str)))) -> (list (pair str str))
+    (let ((at (string-find src "\n(" i)))
+      (if (< at 0) (reverse acc)
+        (let* ((end (string-find src "\n(" (+ at 2)))
+               (op (string-find src " " (+ at 2)))
+               (start (+ op 1))
+               (stop (string-find src " " start))
+               (tag (sub src (+ at 2) op)))
+          (if (or (equal tag "def") (equal tag "def-"))
+            (let ((body (sub src (+ at 1) (if (< end 0) (len src) end))))
+              (defs src (+ at 2) (cons (cons (sub src start stop) body) acc)))
+            (defs src (+ at 2) acc))))))
+
+  ;; Index caller relationships from actual call-leaf forms, not comments.
+  (def- call-names ((ast any) (pending (list any)) (acc (list str))) -> (list str)
+    (cond
+      ((pairp ast)
+       (if (eq (car ast) 'call-leaf) (call-names (cdr ast) pending (cons (str (cadr ast)) acc))
+         (call-names (car ast) (cons (cdr ast) pending) acc)))
+      ((null pending) acc)
+      (t (call-names (car pending) (cdr pending) acc))))
+
+  ;; Fold a list from left to right without growing the stack.
+  (def- (fold-list a b) ((f (fn (b a) b)) (acc b) (xs (list a))) -> b
+    (if (null xs) acc (fold-list f (funcall f acc (car xs)) (cdr xs))))
+
+  ;; Keep definitions matching a mutation site or affected name.
+  (def- (filter a) ((p (fn (a) bool)) (xs (list a))) -> (list a)
+    (cond ((null xs) nil) ((funcall p (car xs)) (cons (car xs) (filter p (cdr xs))))
+          (t (filter p (cdr xs)))))
+
+  ;; A reverse call graph supports copying only functions transitively affected by each fault.
+  (def- callers ((xs (list (pair str str))) (acc (map str (list str)))) -> (map str (list str))
+    (if (null xs) acc
+      (let* ((d (car xs)) (name (car d))
+             (next (fold-list (lambda ((g (map str (list str))) (callee str)) -> (map str (list str))
+                            (map-put g callee (cons name (map-get-or g callee nil))))
+                          acc (call-names (car (parse-lisp (cdr d))) nil nil))))
+        (callers (cdr xs) next))))
+
+  ;; Map over the selected live definitions in source order.
+  (def- (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+  ;; Follow callers once, naming each copy with a per-fault suffix.
+  (def- affected ((todo (list str)) (g (map str (list str))) (seen (map str str)) (suffix str)) -> (map str str)
+    (if (null todo) seen
+      (let ((n (car todo)))
+        (if (map-has seen n) (affected (cdr todo) g seen suffix)
+          (affected (append (map-get-or g n nil) (cdr todo)) g (map-put seen n (cat n suffix)) suffix)))))
+
+  ;; Rewrite the definition name and calls to cloned descendants. All other calls reach the shipped leaf.
+  ;; A callee can end at a space, a parenthesis or a line break, wherever the formatter puts its arguments.
+  (def- clone ((body str) (name str) (names (map str str))) -> str
+    (let* ((op (string-find body " " 0))
+           (form (parse-lisp body))
+           (cs (call-names (car form) nil nil)))
+      (fold-list (lambda ((text str) (callee str)) -> str
+               (let ((n (map-get-or names callee "")))
+                 (if (equal n "") text
+                   (fold-list (lambda ((out str) (end str)) -> str
+                                (s/replace-all out (cat "(call-leaf " callee end) (cat "(call-leaf " n end)))
+                              text (list " " ")" "\n")))))
+             (cat (sub body 0 (+ op 1)) (map-get-or names name name) (sub body (+ op 1 (len name)) (len body))) cs)))
+
+  ;; Require one live mutation site and a path from that leaf to the test entry.
+  (def- variant ((row (vec str)) (ds (list (pair str str))) (g (map str (list str))) (i i64)) -> (pair str str)
+    (let* ((target (at row 2)) (old (at row 3)) (new (at row 4))
+           (hits (filter (lambda ((d (pair str str))) -> bool (equal (car d) target)) ds))
+           (d (if (= (len hits) 1) (car hits) (error (cat "UIKit mutation site: " (at row 0)))))
+           (body (cdr d)) (j (string-find body old 0))
+           (suffix (cat "_fault_" (str i))) (names (affected (list target) g (map) suffix)))
+      (if (or (< j 0) (>= (string-find body old (+ j 1)) 0) (not (map-has names "uk_checks")))
+        (error (cat "UIKit mutation is ambiguous or unreachable: " (at row 0))) nil)
+      (cons
+        (string-join
+          (map-list (lambda ((x (pair str str))) -> str
+                      (clone (if (equal (car x) target) (s/replace-all (cdr x) old new) (cdr x)) (car x) names))
+                    (filter (lambda ((x (pair str str))) -> bool
+                              (and (not (equal (car x) "uk_entry")) (map-has names (car x)))) ds)) "\n")
+        (cat "(if (!= (call-leaf uk_checks" suffix ") " (at row 1) ") (return (call-leaf uk_os 1 " (str i) ")))"))))
+
+  ;; Split a fixed mutation corpus into small independent compilations.
+  (def- chunks ((xs (list (vec str))) (n i64) (part (list (vec str))) (acc (list (list (vec str))))) -> (list (list (vec str)))
+    (cond ((null xs) (reverse (if (null part) acc (cons (reverse part) acc))))
+          ((= n 0) (chunks xs 20 nil (cons (reverse part) acc)))
+          (t (chunks (cdr xs) (- n 1) (cons (car xs) part) acc))))
+
+  ;; A shard verifies an exact check ID per mutant. Exit 1..20 points to a surviving or misattributed row.
+  (def- shard-text ((xs (list (vec str))) (ds (list (pair str str))) (g (map str (list str)))
+                    (i i64) (bodies (list str)) (tests (list str))) -> str
+    (if (null xs)
+      (cat "\n" (string-join (reverse bodies) "\n") "\n(def uk_shard () -> i64\n"
+           (string-join (reverse tests) "\n") "\n(return (call-leaf uk_os 1 0)))\n")
+      (let ((v (variant (car xs) ds g i)))
+        (shard-text (cdr xs) ds g (+ i 1) (cons (car v) bodies) (cons (cdr v) tests)))))
+
+  ;; Emit only Typed Alien-S; a failed compilation, signal or timeout must not look like a killing check.
+  (def- job ((dir str) (target str) (tag str) (entry str) (text str)) -> (tuple str (list str) (? (list (pair str str))) (? str) i64) !fs
+    (let ((src (sh/path-join dir (cat tag ".als"))) (exe (sh/path-join dir tag)))
+      (write-file src text)
+      (vec tag (list "/bin/sh" "-c" "ulimit -v 524288; ALIEN_POOL_MAX_WORKERS=1 \"$@\" || exit 255; chmod +x \"$0\" && exec \"$0\"" exe
+                     "build/alien" "--alien-s" "--target" target "--allow-syscall" "--allow-fp-simd" (if (equal tag "baseline") "-O2" "-O1")
+                     "--file" src "--entry" entry "--out-elf" exe) nil nil 60)))
+
+  ;; Save each independent shard and retain its row order for failure diagnostics.
+  (def- jobs ((xs (list (list (vec str)))) (dir str) (target str) (text str)
+              (ds (list (pair str str))) (g (map str (list str))) (i i64))
+    -> (list (tuple str (list str) (? (list (pair str str))) (? str) i64)) !fs
+    (if (null xs) nil
+      (cons (job dir target (str i) "uk_shard" (cat text (shard-text (car xs) ds g 1 nil nil)))
+            (jobs (cdr xs) dir target text ds g (+ i 1)))))
+
+  ;; A program fault changes the text of the shipped leaves, `leaves`, and gets a job of its own.
+  (def- program-jobs ((rows (list (vec str))) (dir str) (target str) (leaves str) (text str)) -> (list (tuple str (list str) (? (list (pair str str))) (? str) i64)) !fs
+    (if (null rows) nil
+      (let* ((row (car rows)) (old (at row 2)) (pos (string-find leaves old 0)))
+        (if (or (< pos 0) (>= (string-find leaves old (+ pos 1)) 0)) (error (cat "UIKit mutation site: " (at row 0))) nil)
+        (cons (let ((j (job dir target (cat "p" (str (len rows))) "uk_entry" (cat (sub leaves 0 pos) (at row 3) (sub leaves (+ pos (len old)) (len leaves)) (sub text (len leaves) (len text))))))
+                (vec (at row 0) (at j 1) nil nil 60))
+              (program-jobs (cdr rows) dir target leaves text)))))
+  ;; A trap is an illegal instruction. The shell reports it as 132, a plain wait as -4.
+  (def- program-wants ((rows (list (vec str)))) -> (list (pair str i64))
+    (if (null rows) nil (cons (cons (at (car rows) 0) (or (s/parse-pos-int (at (car rows) 1)) 132)) (program-wants (cdr rows)))))
+
+  ;; Every job has to exit 0: the baseline when all checks pass, a shard when each of its faults failed its own check.
+  (def- wants ((n i64) (i i64)) -> (list (pair str i64)) (if (= i n) nil (cons (cons (str i) 0) (wants n (+ i 1)))))
+  (def- statuses ((rs (list (tuple str i64 str str i64)))) -> (list (pair str i64))
+    (if (null rs) nil (cons (cons (at (car rs) 0) (if (= (at (car rs) 1) -4) 132 (at (car rs) 1))) (statuses (cdr rs)))))
+  ;; Print what jobs with an unexpected status said, with the row that a shard stopped at.
+  (def- expected ((want (list (pair str i64))) (id str)) -> i64 (cond ((null want) 0) ((equal (car (car want)) id) (cdr (car want))) (t (expected (cdr want) id))))
+  (def- show-failed ((rs (list (tuple str i64 str str i64))) (want (list (pair str i64))) (parts (list (list (vec str))))) -> i64 !io
+    (if (null rs) 0
+      (let* ((r (car rs)) (st (at r 1)) (i (or (s/parse-pos-int (at r 0)) -1)) (part (if (or (< i 0) (>= i (len parts))) nil (nth i parts))))
+        (if (= (cdr (car (statuses (list r)))) (expected want (at r 0))) nil
+          (print-err (cat "[FAIL] UIKit leaf " (at r 0) " exit " (str st) ": " (if (and (> st 0) (<= st (len part))) (at (nth (- st 1) part) 0) (at r 2)) (at r 3))))
+        (show-failed (cdr rs) want parts))))
+  (def- tell ((xs (list str))) -> i64 !io (if (null xs) 0 (progn (print-err (cat "[FAIL] UIKit leaves: " (car xs))) (tell (cdr xs)))))
+
+  (def- shipped-leaves () -> str !fs-ro
+    (cat "\n" (read-file "ext/touch/ios/am_uikit_leaf_s.aln") "\n" (read-file "lib/touch/am_ios_leaf_s.aln")
+         "\n" (read-file "ext/touch/ios/am_uikit_node_index.als")))
+  ;; Use the exact same leaf bodies and test cases for host and emulated execution.
+  (def- baseline-source ((syscalls str)) -> str !fs-ro
+    (cat (shipped-leaves) "\n" (read-file "tests/touch/unit/ios_uikit_cases.als")
+         "\n" (read-file "tests/touch/unit/uikit/publish_cases.als") "\n" (read-file "tests/touch/unit/uikit/edge_cases.als")
+         "\n" (read-file "tests/touch/unit/uikit/grid_cases.als") syscalls))
+
+  ;; Build the same cases as an object for a C program: uk_hosted(m) runs them in the heap block at m, of 168 KiB, and returns the first
+  ;; failed check. Memcheck then sees each access to the block. The names get a prefix, since the program links the shipped leaves too.
+  (def hosted-object ((target str) (out str)) -> i64 (!fs !fs-ro !exec !io)
+    (let ((src (cat out ".als")))
+      (write-file src (cat (baseline-source "\n(static-i64 uk_block 0)\n(def- uk_os ((op i64) (a i64)) -> i64 (return (if (and (= op 0) (= a 0)) (static-get uk_block) a)))\n")
+                           "\n(def uk_hosted ((m i64)) -> i64 (static-set! uk_block m) (return (call-leaf uk_checks)))\n"))
+      (let ((r (sys-exec (list "build/alien" "--alien-s" "--allow-static-mut" "--allow-fp-simd" "--sym-prefix" "cases_" "--target" target "-O2" "--file" src "--out-obj" out) "")))
+        (if (= (car r) 0) 0 (progn (print-err (cat "[FAIL] UIKit cases object: " (cadr r) (nth 2 r))) 1)))))
+
+  ;; On a non-AArch64 machine, exercise the same cases with QEMU if it is installed. QEMU refuses a file that is not executable.
+  (def run-aarch64 () -> i64 (!fs !fs-ro !exec !io !actors !try)
+    (let ((qemu (sh/find-qemu-aarch64)))
+      (if (null qemu) (progn (print "[SKIP] UIKit AArch64 parity: qemu-aarch64 not found") 77)
+        (sh/with-temp-dir "ios-uikit-aarch64"
+          (lambda ((dir str)) -> i64
+            (let* ((src (sh/path-join dir "parity.als")) (exe (sh/path-join dir "parity"))
+                   (_ (write-file src (baseline-source (arm64-syscalls))))
+                   (build (sys-exec (list "build/alien" "--alien-s" "--target" "aarch64-none" "--allow-syscall" "--allow-fp-simd"
+                                         "-O2" "--file" src "--entry" "uk_entry" "--out-elf" exe) ""))
+                   (run (if (= (car build) 0) (progn (sh/chmod "755" exe) (sys-exec (list qemu exe) "")) build)))
+              (if (= (car run) 0) (progn (print "[PASS] UIKit AArch64 parity") 0)
+                (progn (print-err (cat "[FAIL] UIKit AArch64 parity: " (if (= (car build) 0) "run " "build ") (str (car run)) " " (nth 1 run) (nth 2 run))) 1))))))))
+
+  ;; Compile the baseline from unmodified files and optionally replay the old typed-leaf corpus.
+  (def run-leaves ((mutate bool)) -> i64 (!fs !fs-ro !exec !io !actors !try)
+    (sh/with-temp-dir "ios-uikit-pure"
+      (lambda ((dir str)) -> i64
+        (let* ((os (os-leaf))
+               (text (baseline-source (cdr os)))
+               (rows (if mutate (append (f/leaf-faults) (pub/publish-leaf-faults)) nil))
+               (programs (if mutate (f/program-faults) nil))
+               (parts (chunks rows 20 nil nil))
+               (ds (if mutate (defs text 0 nil) nil))
+               (g (callers ds (map)))
+               (_ (tally/self-test))
+               (_1 (if (and mutate (or (null rows) (null programs))) (error "UIKit leaves: no faults to replay") nil))
+               (all (cons (job dir (car os) "baseline" "uk_entry" text) (append (jobs parts dir (car os) text ds g 0) (program-jobs programs dir (car os) (shipped-leaves) text))))
+               (rs (sh/run-parallel 6 all))
+               (want (cons (cons "baseline" 0) (append (wants (len parts) 0) (program-wants programs))))
+               (bad (tally/problems want (statuses rs))))
+          (if (null bad)
+            (progn (print (cat "[PASS] UIKit: UIKit, node-index and reconciler leaf checks" (if mutate (cat ", " (str (+ (len rows) (len programs))) " typed faults caught") ""))) 0)
+            (progn (show-failed rs want parts) (tell bad) 1)))))))

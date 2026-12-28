@@ -1,0 +1,113 @@
+;;; Replay faults under the native UIKit probe: in the iOS host's C, in its engine, in the mock UIKit under it, and in the NULL guards of its leaves. This part needs a C compiler
+;;; and the objects that run_touch_tests.aln built.
+(module uikit.host_replay
+  (import sh :as sh)
+  (import str :as s)
+  (import uikit.abi_faults :as abi)
+  (import uikit.publish_faults :as pub)
+  (import uikit.tally :as tally)
+  (export run-host)
+
+  (type Job (tuple str (list str) (? (list (pair str str))) (? str) i64))
+
+  ;; `text` with `old` replaced by `new` at its only site from offset `from`.
+  (def- planted ((label str) (text str) (from i64) (old str) (new str)) -> str
+    (let ((pos (if (< from 0) -1 (string-find text old from))))
+      (if (< pos 0) (error (cat "UIKit fault site: " label)) nil)
+      (cat (sub text 0 pos) new (sub text (+ pos (len old)) (len text)))))
+  (def- once ((label str) (text str) (old str)) -> i64
+    (let ((pos (string-find text old 0)))
+      (if (or (< pos 0) (>= (string-find text old (+ pos 1)) 0)) (error (cat "UIKit fault site: " label)) 0)))
+
+  ;; Compile command of the probe with the reconciler C file `rec`. Status 255 means that it did not build.
+  (def- build ((dir str) (cc str) (rec str) (inputs (list str))) -> (list str)
+    (append (list "/bin/sh" "-c" "exe=$1; part=$2; shift 2; \"$@\" -o \"$exe\" || exit 255; exec \"$exe\" $part" "sh" (cat dir "/probe"))
+      (append (list cc "-std=c11" "-O1" "-w" "-pthread" "-Iext/touch/core" "-Iext/touch/ios" rec) inputs)))
+  ;; Pass argument `part` to the probe.
+  (def- with-part ((argv (list str)) (part str)) -> (list str)
+    (append (list (nth 0 argv) (nth 1 argv) (nth 2 argv) (nth 3 argv) (nth 4 argv) part) (nthcdr 5 argv)))
+  (def- nthcdr ((n i64) (xs (list str))) -> (list str) (if (= n 0) xs (nthcdr (- n 1) (cdr xs))))
+
+  ;; A fault in one of the host's C files. The reconciler includes the event header from its own directory, so it moves along.
+  (def- c-jobs ((rows (list (vec str))) (part str) (dir str) (cc str) (inputs (list str))) -> (list Job) (!fs !fs-ro)
+    (if (null rows) nil
+      (let* ((row (car rows)) (label (at row 0)) (name (at row 1)) (d (cat dir "/" part "_" (str (len rows)))) (_ (sh/mkdir-p d))
+             (text (read-file (cat "ext/touch/ios/" name))) (_1 (once label text (at row 2)))
+             (rec (cat d "/am_ios_reconciler.c")))
+        (write-file rec (read-file "ext/touch/ios/am_ios_reconciler.c"))
+        (write-file (cat d "/" name) (planted label text 0 (at row 2) (at row 3)))
+        (cons (vec label (with-part (build d cc rec inputs) (cat "--" part)) nil nil 120)
+              (c-jobs (cdr rows) part dir cc inputs)))))
+
+  ;; A faulty leaf takes the place of the shipped object with this name in the link.
+  (def- swap ((inputs (list str)) (name str) (obj str)) -> (list str)
+    (cond ((null inputs) (error (cat "UIKit host: no object " name))) ((s/ends-with (car inputs) name) (cons obj (cdr inputs))) (t (cons (car inputs) (swap (cdr inputs) name obj)))))
+  ;; Compile leaf text `src` into d, link it for `name` and run this part of the probe.
+  (def- leaf-job ((label str) (src str) (name str) (part str) (d str) (target str) (cc str) (inputs (list str))) -> Job !fs
+    (let ((file (cat d "/leaf.als")) (obj (cat d "/leaf.o")))
+      (sh/mkdir-p d) (write-file file src)
+      (vec label
+        (append (list "/bin/sh" "-c" "ALIEN_POOL_MAX_WORKERS=1 build/alien --alien-s --hidden --target \"$1\" -O2 --allow-fp-simd --file \"$2\" --out-obj \"$3\" || exit 255; shift 3; exec \"$@\""
+                      "sh" target file obj)
+          (with-part (build d cc "ext/touch/ios/am_ios_reconciler.c" (swap inputs name obj)) part))
+        nil nil 120)))
+  ;; Compile the probe again over a faulty mock and run its publication part. The compiler looks for modules beside the entry file first,
+  ;; so the faulty module there wins over the shipped one.
+  (def- mock-jobs ((rows (list (vec str))) (mock str) (target str) (dir str) (cc str) (inputs (list str))) -> (list Job) (!fs !fs-ro)
+    (if (null rows) nil
+      (let* ((row (car rows)) (label (at row 0)) (d (cat dir "/mock_" (str (len rows)))) (entry (cat d "/ios_uikit_boundary.aln")) (obj (cat d "/probe.o")))
+        (once label mock (at row 2))
+        (sh/mkdir-p (cat d "/touch"))
+        (write-file (cat d "/touch/ios_mock_ffi.aln") (planted label mock 0 (at row 2) (at row 3)))
+        (write-file entry (read-file "tests/touch/c11/uikit/ios_uikit_boundary.aln"))
+        (cons (vec label
+                (append (list "/bin/sh" "-c" "ALIEN_POOL_MAX_WORKERS=1 build/alien --no-macro-cache --target \"$1\" --lib-dir lib --lib-dir tests/touch/c11 --strict-types --caps ffi,io,try -O2 --file \"$2\" --out-obj \"$3\" || exit 255; shift 3; exec \"$@\""
+                              "sh" target entry obj)
+                  (with-part (build d cc "ext/touch/ios/am_ios_reconciler.c" (swap inputs "/probe.o" obj)) "--publication"))
+                nil nil 120)
+              (mock-jobs (cdr rows) mock target dir cc inputs)))))
+  (def- engine-jobs ((rows (list (vec str))) (leaf str) (target str) (dir str) (cc str) (inputs (list str))) -> (list Job) !fs
+    (if (null rows) nil
+      (let ((row (car rows)))
+        (once (at row 0) leaf (at row 2))
+        (cons (leaf-job (at row 0) (planted (at row 0) leaf 0 (at row 2) (at row 3)) "/am_ios_leaf_s.o" (cat "--" (at row 1)) (cat dir "/engine_" (str (len rows))) target cc inputs)
+              (engine-jobs (cdr rows) leaf target dir cc inputs)))))
+  (def- slice-jobs ((rows (list (vec str))) (leaf str) (target str) (dir str) (cc str) (inputs (list str))) -> (list Job) !fs
+    (if (null rows) nil
+      (let ((row (car rows)))
+        (cons (leaf-job (at row 0) (planted (at row 0) leaf (string-find leaf (cat "\n(def " (at row 1) " ") 0) (at row 2) (at row 3)) "/am_uikit_leaf_s.o"
+                (cat "--null-slice " (at row 4)) (cat dir "/slice_" (str (len rows))) target cc inputs)
+              (slice-jobs (cdr rows) leaf target dir cc inputs)))))
+
+  ;; What each job should exit with: the check of its row.
+  (def- wants ((rows (list (vec str))) (base i64)) -> (list (pair str i64))
+    (if (null rows) nil (cons (cons (at (car rows) 0) (+ base (or (s/parse-pos-int (at (car rows) 4)) 0))) (wants (cdr rows) base))))
+  ;; What the shipped probe prints last. Without it the probe stopped early, whatever its status.
+  (def- finished? ((out str)) -> bool (s/ends-with (cat "\n" out) "\n[PASS] UIKit native boundary: every case ran\n"))
+  ;; A status counts only with the message of its check, and a success of the shipped probe only with its last line. A leaf that lost a NULL
+  ;; guard may also crash, since its call runs alone.
+  (def- seen ((rs (list (tuple str i64 str str i64))) (want (list (pair str i64)))) -> (list (pair str i64))
+    (if (null rs) nil
+      (let* ((r (car rs)) (st (at r 1)) (w (cdr (car want))) (said (s/ends-with (s/trim (at r 3)) (cat "UIKIT ABI FAIL " (str st)))))
+        (cons (cons (at r 0) (cond ((and (= st 0) (= w 0) (not (finished? (at r 2)))) -2) ((or (= st 0) said) st) ((and (>= w 60) (< w 80) (or (= st -11) (= st 139))) w) (t -2))) (seen (cdr rs) (cdr want))))))
+  (def- tell ((xs (list str))) -> i64 !io (if (null xs) 0 (progn (print-err (cat "[FAIL] UIKit host fault: " (car xs))) (tell (cdr xs)))))
+
+  ;; Run the shipped pair, which has to pass, beside every planted fault, which has to fail its own check.
+  (def run-host ((cc str) (target str) (inputs (list str))) -> i64 (!fs !fs-ro !exec !io !actors !try)
+    (sh/with-temp-dir "ios-uikit-host"
+      (lambda ((dir str)) -> i64
+        (let* ((shipped (vec "shipped" (with-part (build dir cc "ext/touch/ios/am_ios_reconciler.c" inputs) "") nil nil 120))
+               (mock (read-file "lib/touch/host_mods/ios_mock_ffi.aln"))
+               (jobs (cons shipped (append (c-jobs (pub/publish-host-faults) "publication" dir cc inputs)
+                                     (append (mock-jobs (pub/mock-faults) mock target dir cc inputs)
+                                       (append (c-jobs (abi/event-faults) "events" dir cc inputs)
+                                         (append (engine-jobs (pub/engine-faults) (read-file "lib/touch/am_ios_leaf_s.aln") target dir cc inputs)
+                                           (slice-jobs (abi/slice-faults) (read-file "ext/touch/ios/am_uikit_leaf_s.aln") target dir cc inputs)))))))
+               (_ (if (or (null (pub/publish-host-faults)) (null (pub/mock-faults)) (null (pub/engine-faults)) (null (abi/event-faults)) (null (abi/slice-faults))) (error "UIKit host: no faults to replay") nil))
+               (want (cons (cons "shipped" 0)
+                       (append (wants (pub/publish-host-faults) 0)
+                         (append (wants (pub/mock-faults) 0) (append (wants (abi/event-faults) 0) (append (wants (pub/engine-faults) 0) (wants (abi/slice-faults) 60)))))))
+               (bad (tally/problems want (seen (sh/run-parallel 6 jobs) want))))
+          (if (null bad) (progn (print (cat "[PASS] UIKit host: " (str (len (cdr want))) " faults caught by the native probe")) 0)
+            (progn (tell bad) 1))))))
+)

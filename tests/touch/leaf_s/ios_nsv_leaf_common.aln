@@ -28,7 +28,7 @@
       (if (or (equal target "") (null cc))
         (progn (print (cat "[SKIP] test_ios_leaf_s (" stem "): no host target or C compiler")) 1)
         (let* ((alien (sh/path-join root "build/alien"))
-               (rel (if (or (equal stem "ios_publish_cases") (equal stem "ios_engine_cases")) (cat "ios_publish/" stem) stem))
+               (rel (if (equal stem "ios_engine_cases") (cat "ios_publish/" stem) stem))
                (drv (sh/path-join wd (cat stem ".o")))
                (bin (sh/path-join wd stem))
                (co (sh/exec-cmd (list alien "--no-macro-cache" "--target" target "--lib-dir" (sh/path-join root "lib")
@@ -45,7 +45,7 @@
             ((not (fx= (at vr 0) 0))
              (progn (print-err (cat "[FAIL] " stem ":\n" (at vr 1) (at vr 2))) -1))
             ((not (fx= (common/leaf-mutant-loop alien cc wd
-                                                (read-file (sh/path-join root leaf-src)) drv mutants nil from 0) 0)) -1)
+                                                (read-file (sh/path-join root leaf-src)) drv mutants from 0) 0)) -1)
             (t (progn (print (s/trim (at rr 1)))
                       (if (null vg)
                         (progn (print (cat "[SKIP] test_ios_leaf_s (" stem ", Valgrind): valgrind not found")) 1)
@@ -84,48 +84,6 @@
         (let* ((a (cases-check root wd "ios_nsv_cases" o src (nsv-mutants) 400))
                (b (if (fx< a 0) -1 (cases-check root wd "ios_nsv_c_cases" o src (nsv-object-mutants) 450))))
           (if (fx< b 0) -1 (fx+ a b))))))
-
-  ;; Faults in publication, discard, pass-2 dispatch and the reserve bounds, in the same form for
-  ;; ios_publish_cases.aln. Its oracle is the C those leaves replaced, so a fault has to show as a difference
-  ;; in a tree, in the arrays a side would free, or in a plan.
-  (def- publish-mutants () -> (list (vec str))
-    (list
-          (vec "index half full" "1" "(<= need (shr cap 1))" "(< need (shr cap 1))")
-          (vec "index growth" "1" "(* need 2) 16 2147483648 8" "need 16 2147483648 8")
-          (vec "children already owned" "2" "(and (= owns 1) (<= n cap))" "(<= n cap)")
-          (vec "borrowed children with room" "2" "(if (<= n cap) (return (+ cap 4294967296)))"
-               "(if (<= n cap) (return 0))")
-          (vec "children cap" "2" "cap n 4 65536 4" "cap n 4 65537 4")
-          (vec "deferred opcodes" "3" "(and (>= k 13) (<= k 15))" "(and (>= k 13) (<= k 14))")
-          (vec "field property boundary" "3" "(> next (ptr-load-u32 n 11))" "(>= next (ptr-load-u32 n 11))")
-          (vec "property slot guard" "3" "(> a (ptr-load-u32 cand 22))" "(> a (+ (ptr-load-u32 cand 22) 1))")
-          (vec "scroll bind boundary" "4" "(>= next (ptr-load-u32 n 11))" "(> next (ptr-load-u32 n 11))")
-          (vec "bind incarnation" "4" "(ptr-put-i64! meta 1 (call-leaf ios_w64 n 42))"
-               "(ptr-put-i64! meta 1 0)")
-          (vec "lazy scroll generation" "4" "(ptr-put-i64! meta 2 (if (= lazy 1) (ptr-load-u32 n 40) 0))"
-               "(ptr-put-i64! meta 2 (ptr-load-u32 n 40))")
-          (vec "bind jump sequence" "4"
-               "(ptr-put-i64! meta 3 (if (= lazy 1) (ptr-load-u32 n 41) (ptr-load-u32 n 13)))"
-               "(ptr-put-i64! meta 3 (ptr-load-u32 n 41))")
-          (vec "dense discard" "5" "(>= cnt (shr cap 2))" "(>= cnt (shr cap 1))")
-          (vec "field claim check" "5" "(= (call-leaf ios_idx tr 8 0 (ptr-load-u32 n 5) 0) id)" "(= 1 1)")
-          (vec "discard clears the root" "5" "(ptr-put-u32! tr 22 0) (ptr-put-u32! tr 7 0) (ptr-put-u32! tr 24 0)"
-               "(ptr-put-u32! tr 22 0) (ptr-put-u32! tr 7 0)")
-          (vec "index count on erase" "5" "(bit-and (- (ptr-load-u32 tr (+ w 3)) 1) 4294967295)"
-               "(ptr-load-u32 tr (+ w 3))")
-          (vec "erased child array" "6" "(return kids)" "(return 0)")
-          (vec "replaced child array" "6" "(set! retire (bit-and (shr (ptr-load-u32 n 18) 8) 255))"
-               "(set! retire 0)")
-          (vec "erased field claim" "7"
-               "(if (= kind 6) (set! ign (call-leaf ios_idx tr 8 2 (ptr-load-u32 n 5) 0)))\n      (if (= kind 9)"
-               "(if (= kind 7) (set! ign (call-leaf ios_idx tr 8 2 (ptr-load-u32 n 5) 0)))\n      (if (= kind 9)")
-          (vec "new field claim" "7" "(if (= kind 6) (set! ign (call-leaf ios_idx live 8 1"
-               "(if (= kind 7) (set! ign (call-leaf ios_idx live 8 1")
-          (vec "new list claim" "7" "(if (= kind 9) (set! ign (call-leaf ios_idx live 12 1"
-               "(if (= kind 8) (set! ign (call-leaf ios_idx live 12 1")
-          (vec "published roots" "7" "(while (<= i 33)" "(while (< i 33)")
-          (vec "published node marks" "7" "(set! ign (call-leaf ios_commit d))" "(set! ign 0)")
-          (vec "whole tree swap" "8" "(while (< i 40)" "(while (< i 39)")))
 
   ;; Faults in the host engine, in the same form for ios_engine_cases.aln. Each has to show in a request trace, a status, a
   ;; host word or the count of live allocations.
@@ -174,16 +132,12 @@
           (vec "scale of a failed viewport" "85" "(ptr-put-u32! w 83 (ptr-load-u32 w 84))" "(ptr-put-u32! w 84 0)")
           (vec "viewport insets" "83" "(if (< r 4) 85 91)" "(if (< r 4) 85 90)")))
 
-  ;; Run the native-service, publication and engine corpora against their shipped leaves.
+  ;; Run the native-service and engine corpora against their shipped leaves. Publication runs in the UIKit suite.
   (def nsv-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((n (native-service-cases root wd))
-           (p (if (fx< n 0) -1
-                (cases-check root wd "ios_publish_cases"
-                             (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
-                             "lib/touch/am_ios_leaf_s.aln" (publish-mutants) 500)))
-           (g (if (fx< p 0) -1
+           (g (if (fx< n 0) -1
                 (cases-check root wd "ios_engine_cases"
                              (sh/path-join wd (cat "am_ios_leaf_s_" (common/host-target) ".o"))
                              "lib/touch/am_ios_leaf_s.aln" (engine-mutants) 600))))
-      (if (fx< g 0) -1 (fx+ n (fx+ p g)))))
+      (if (fx< g 0) -1 (fx+ n g))))
 )

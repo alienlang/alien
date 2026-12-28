@@ -1,0 +1,38 @@
+;;; Judge a batch of jobs. A replay that ran nothing, lost a job or saw an unexpected status must fail.
+(module uikit.tally
+  (export settle problems self-test)
+
+  ;; A process keeps only the low 8 bits of its status, so a failure that is a multiple of 256 would read as success.
+  (def settle ((status i64)) -> i64 (if (and (not (= status 0)) (= (fxand status 255) 0)) 254 status))
+
+  ;; How many results belong to job `id`, and the last such status.
+  (def- hits ((rs (list (pair str i64))) (id str) (n i64) (last i64)) -> (pair i64 i64)
+    (cond ((null rs) (cons n last)) ((equal (car (car rs)) id) (hits (cdr rs) id (+ n 1) (cdr (car rs)))) (t (hits (cdr rs) id n last))))
+  (def- listed ((want (list (pair str i64))) (id str)) -> bool
+    (and (not (null want)) (or (equal (car (car want)) id) (listed (cdr want) id))))
+  (def- strangers ((rs (list (pair str i64))) (want (list (pair str i64)))) -> (list str)
+    (cond ((null rs) nil) ((listed want (car (car rs))) (strangers (cdr rs) want))
+          (t (cons (cat "job " (car (car rs)) " was never asked for") (strangers (cdr rs) want)))))
+  (def- each-problem ((want (list (pair str i64))) (rs (list (pair str i64)))) -> (list str)
+    (if (null want) nil
+      (let* ((w (car want)) (h (hits rs (car w) 0 0)) (rest (each-problem (cdr want) rs)))
+        (cond ((not (= (car h) 1)) (cons (cat "job " (car w) " ran " (str (car h)) " times") rest))
+              ((not (= (settle (cdr h)) (cdr w))) (cons (cat "job " (car w) " exited " (str (cdr h)) ", not " (str (cdr w))) rest))
+              (t rest)))))
+
+  ;; What is wrong with results `rs` (id . status) for the jobs `want` (id . expected status). Each job counts once, in any order.
+  (def problems ((want (list (pair str i64))) (rs (list (pair str i64)))) -> (list str)
+    (append (if (null want) (list "no jobs to judge") nil) (append (each-problem want rs) (strangers rs want))))
+
+  ;; Fail unless `problems` accepts a good batch and rejects each way to lose a failure.
+  (def self-test () -> i64
+    (let ((want (list (cons "baseline" 0) (cons "0" 0))))
+      (if (and (null (problems want (list (cons "0" 0) (cons "baseline" 0))))
+               (not (null (problems nil nil)))
+               (not (null (problems want (list (cons "baseline" 0)))))
+               (not (null (problems want (list (cons "baseline" 256) (cons "0" 0)))))
+               (not (null (problems want (list (cons "baseline" 0) (cons "0" 0) (cons "0" 1)))))
+               (not (null (problems want (list (cons "baseline" 0) (cons "0" 0) (cons "1" 0)))))
+               (= (settle 256) 254) (= (settle 512) 254) (= (settle 0) 0) (= (settle 7) 7))
+        0 (error "uikit tally: a lost job or a wrapped status passed"))))
+)

@@ -1,0 +1,548 @@
+;;; tests/touch/c11/objc/model.aln -- The Objective-C runtime and the part of UIKit that the shipped iOS host needs on
+;;; Linux. Classes that the host implements keep their own methods. Every other message is answered here: a setter stores a
+;;; property, a getter reads it, and the messages with a meaning of their own are in the `answer-` functions. References
+;;; are counted as ARC asks, so a cycle or a missing release shows in `live`.
+
+(module objc.model
+  (import touch_ffi_core :as fc)
+  (export class-of retain start! finish! live made-count item items pool-push pool-pop! release! send new-obj text text-of link! put! prop ivar block-of
+          pump! pending calls lookup-class copy-block lasting ship! off-main! last-cost styles styles! image-side! image)
+
+  (extern-c c-strcmp "strcmp" ((a c-ptr) (b c-ptr)) -> i32)
+  (extern-c c-module "am_objc_module" () -> c-ptr)
+  (extern-c c-utf8-ok "am_ios_s_utf8_ok" ((p c-ptr) (n i64) (nul i64)) -> i64)
+  (extern-c c-marks "am_objc_marks" () -> c-ptr)
+
+  ;; ---- State ----
+
+  ;; The state block, in slot 15 of touch_test_abi.c: 0 classes, 1 live objects, 2 autorelease pool, 3 its length, 4 weak
+  ;; slots, 5 queue head, 6 queue tail, 7 message counts, 8 next lookup, 9 interned text, 10 blocks, 11 objects made, 16.. lookup results, 96 lasting objects, 97 shipped files,
+  ;; 98 whether the caller is off the main thread, 99 haptic styles so far, 100 cost of the last cached object, 101 side of a decoded image.
+  (def- word ((i i64)) -> int !ffi (ffi-read-u64 (fc/c-slot-get-u64 15) (* 8 i)))
+  (def- word! ((i i64) (v int)) -> i64 !ffi (ffi-write-u64 (fc/c-slot-get-u64 15) (* 8 i) v) 0)
+  (def- ld ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (* 8 i)))
+  (def- st! ((p int) (i i64) (v int)) -> i64 !ffi (ffi-write-u64 p (* 8 i) v) 0)
+  (def- fx ((v int)) -> i64 (if (fixnump v) v (error "objc model: a number out of range")))
+
+  ;; A list cell {next, a, b, c} at the head of state list i.
+  (def- cell! ((i i64) (a int) (b int) (c int)) -> int !ffi
+    (let ((p (fc/c-calloc 1 32))) (st! p 0 (word i)) (st! p 1 a) (st! p 2 b) (st! p 3 c) (word! i p) p))
+  ;; The first cell from p whose text a equals the C string k, or 0.
+  (def- cell-of ((p int) (k int)) -> int !ffi
+    (if (or (= p 0) (= (c-strcmp (ld p 1) k) 0)) p (cell-of (ld p 0) k)))
+  ;; Free a cell list, with the memory that its a words own if `own` holds.
+  (def- free-cells ((p int) (own bool)) -> i64 !ffi
+    (if (= p 0) 0
+      (let ((n (ld p 0))) (if own (fc/c-free (ld p 1)) 0) (fc/c-free p) (free-cells n own))))
+
+  (def- cstr ((p int)) -> str !ffi (or (ffi-read-cstr p 4096) ""))
+  (def- strdup ((t str)) -> int !ffi
+    (let ((p (fc/c-calloc 1 (+ (len t) 1)))) (if (> (len t) 0) (ffi-write-bytes p (len t) t) nil) p))
+
+  ;; ---- Classes: {isa, super, name, version, info, size, ivars, methods, .., 14 ivar offsets} ----
+
+  ;; Superclass of a UIKit or Foundation class that the tests tell apart.
+  (def- super-name ((n str)) -> str
+    (cond ((equal n "NSObject") "") ((equal n "UIButton") "UIControl") ((equal n "UITextField") "UIControl")
+          ((or (equal n "UIControl") (equal n "UILabel") (equal n "UIScrollView") (equal n "UIImageView")) "UIView")
+          (t "NSObject")))
+
+  (def- class-cell ((p int) (n str)) -> int !ffi
+    (if (or (= p 0) (equal (cstr (ld (ld p 1) 2)) n)) p (class-cell (ld p 0) n)))
+  ;; The class called n, made on first use unless the host implements it. A made class has no methods of its own.
+  (def- class-of ((n str)) -> int !ffi
+    (let ((c (class-cell (word 0) n)))
+      (if (not (= c 0)) (ld c 1)
+        (let ((k (fc/c-calloc 1 296)) (up (super-name n)))
+          (st! k 2 (strdup n)) (st! k 4 1) (st! k 5 40)
+          (st! k 0 (ffi-ptr-add k 144)) (st! k 22 2) ;; the metaclass follows the class
+          (cell! 0 k 1 0)
+          (if (equal up "") 0 (st! k 1 (class-of up)))
+          k))))
+  (def lookup-class ((n int)) -> int !ffi (class-of (cstr n)))
+
+  ;; Shift the ivars of a compiled class by the size of its superclass.
+  (def- place-ivars ((k int) (base i64) (i i64) (n i64)) -> i64 !ffi
+    (if (= i n) 0
+      (let* ((iv (ffi-ptr-add (ld k 6) (+ 24 (* 24 i)))) (off (+ base (fc/rd-i32 iv 0))))
+        (fc/wr-i32! iv 0 off) (fc/wr-i32! (ld (ld k 14) i) 0 off)
+        (place-ivars k base (+ i 1) n))))
+  ;; Bind the superclass name of a compiled class to its class, once, and return the instance size.
+  (def- bind-class ((k int)) -> i64 !ffi
+    (let ((size (ffi-read-i64-fx k 40)))
+      (if (> size 0) size
+        (let* ((up (class-of (cstr (ld k 1)))) (base (bind-class up)))
+          (if (= (ld k 6) 0) 0 (place-ivars k base 0 (fc/rd-i32 (ld k 6) 0)))
+          (st! k 1 up) (st! (ld k 0) 1 (ld up 0)) (st! k 5 (- base size))
+          (- base size)))))
+  (def- add-classes ((tab int) (i i64) (n i64)) -> i64 !ffi
+    (if (= i n) 0 (progn (cell! 0 (ld tab (+ 3 i)) 0 0) (add-classes tab (+ i 1) n))))
+  (def- bind-all ((p int)) -> i64 !ffi (if (= p 0) 0 (progn (bind-class (ld p 1)) (bind-all (ld p 0)))))
+
+  ;; Method called n in the lists of class k or a superclass, or 0.
+  (def- in-list ((l int) (n int) (i i64)) -> int !ffi
+    (cond ((= l 0) 0) ((= i (fc/rd-i32 l 8)) (in-list (ld l 0) n 0))
+          ((= (c-strcmp (ld l (+ 2 (* 3 i))) n) 0) (ld l (+ 4 (* 3 i)))) (t (in-list l n (+ i 1)))))
+  (def- method-of ((k int) (n int)) -> int !ffi
+    (if (= k 0) 0 (let ((m (in-list (ld k 7) n 0))) (if (= m 0) (method-of (ld k 1) n) m))))
+
+  ;; ---- Objects: {payload[4]}, after {weak-key cells, associations, count}. Text is {0, bytes, length} and never counted ----
+
+  ;; What p is: 0 text or a class, 1 an object, 2 a block that stays where it is, 3 a block on the stack, 4 a copied block.
+  (def- sort-of ((p int)) -> i64 !ffi
+    (let* ((isa (ld p 0)) (m (c-marks)) (d (- isa m)))
+      (cond ((= isa 0) 0) ((= d 0) 3) ((= d 8) 2) ((= d 16) 4) ((= (mod (/ (ld isa 4) 2) 2) 1) 0) (t 1))))
+  (def- count-of ((p int)) -> i64 !ffi (ffi-read-i64-fx p -8))
+  (def- count! ((p int) (n i64)) -> i64 !ffi (ffi-write-i64 p -8 n) 0)
+  (def live () -> i64 !ffi (fx (word 1)))
+  ;; Objects and copied blocks made so far.
+  (def made-count () -> i64 !ffi (fx (word 11)))
+  (def- alloc ((n i64) (isa int)) -> int !ffi
+    (let ((p (ffi-ptr-add (fc/c-calloc 1 (+ n 24)) 24))) (st! p 0 isa) (count! p 1) (word! 1 (+ (word 1) 1)) (word! 11 (+ (word 11) 1)) p))
+
+  (def retain ((p int)) -> int !ffi
+    (if (= p 0) 0 (let ((k (sort-of p))) (if (or (= k 1) (= k 4)) (count! p (+ (count-of p) 1)) 0) p)))
+  (def release! ((p int)) -> i64 !ffi
+    (if (= p 0) 0
+      (let ((k (sort-of p)))
+        (cond ((not (or (= k 1) (= k 4))) 0)
+              ((> (count-of p) 1) (count! p (- (count-of p) 1)))
+              ((= k 4) (drop-block p))
+              (t (count! p 1000000) (clear-weak (word 4) p) (send p "dealloc" 0 0 0 0) 0)))))
+
+  ;; Weak slots are cells of list 4. A slot reads 0 as soon as its object starts to go.
+  (def- clear-weak ((c int) (p int)) -> i64 !ffi
+    (if (= c 0) 0 (progn (if (= (ld (ld c 1) 0) p) (st! (ld c 1) 0 0) 0) (clear-weak (ld c 0) p))))
+  ;; The host keeps its caches and queues in static variables, which own them until the process ends. They don't count as live, and
+  ;; `finish!` lets go of them, so that Memcheck still sees every other reference to what they hold.
+  (def- last! ((p int)) -> int !ffi (cell! 96 p 0 0) (word! 1 (- (word 1) 1)) p)
+  (def- drop-lasting ((c int)) -> i64 !ffi (if (= c 0) 0 (progn (word! 1 (+ (word 1) 1)) (release! (ld c 1)) (drop-lasting (ld c 0)))))
+  ;; Lasting object `i`, the newest first, or 0.
+  (def lasting ((i i64)) -> int !ffi (nth-cell (word 96) i))
+  (def- nth-cell ((c int) (i i64)) -> int !ffi (cond ((= c 0) 0) ((= i 0) (ld c 1)) (t (nth-cell (ld c 0) (- i 1)))))
+
+  (def- drop-slot ((before int) (c int) (slot int)) -> i64 !ffi
+    (cond ((= c 0) 0) ((not (= (ld c 1) slot)) (drop-slot c (ld c 0) slot))
+          (t (if (= before 0) (word! 4 (ld c 0)) (st! before 0 (ld c 0))) (fc/c-free c))))
+  (def store-weak ((slot int) (p int)) -> int !ffi
+    (drop-slot 0 (word 4) slot) (st! slot 0 p) (if (= p 0) 0 (cell! 4 slot 0 0)) p)
+  (def store-strong ((slot int) (p int)) -> i64 !ffi
+    (let ((old (ld slot 0))) (retain p) (st! slot 0 p) (release! old)))
+
+  ;; Properties of an object are cells {next, name, value, kind}: kind 0 plain, 1 strong, 2 weak. UIKit's own references up the
+  ;; tree and to targets and delegates are weak.
+  (def- kind-for ((name str) (kind i64)) -> i64
+    (if (and (= kind 1) (or (equal name "superview") (equal name "target") (equal name "delegate"))) 2 kind))
+  (def- props ((p int)) -> int !ffi (ffi-read-u64 p -24))
+  (def- prop-value ((c int)) -> int !ffi (if (= c 0) 0 (ld c 2)))
+  (def- set-prop ((p int) (name int) (v int) (kind i64)) -> i64 !ffi
+    (let ((c (cell-of (props p) name)))
+      (cond
+        ((= c 0)
+         (let ((d (fc/c-calloc 1 32)))
+           (st! d 0 (props p)) (st! d 1 (strdup (cstr name))) (st! d 3 (kind-for (cstr name) kind))
+           (ffi-write-u64 p -24 d) (set-prop p name v kind)))
+        ((= (ld c 3) 1) (store-strong (ffi-ptr-add c 16) v))
+        ((= (ld c 3) 2) (store-weak (ffi-ptr-add c 16) v) 0)
+        (t (st! c 2 v)))))
+  (def- with-name ((name str) (f (fn (int) int (!ffi)))) -> int !ffi
+    (let* ((n (strdup name)) (r (funcall f n))) (fc/c-free n) r))
+  (def prop ((p int) (name str)) -> int !ffi (with-name name (lambda ((n int)) -> int (prop-value (cell-of (props p) n)))))
+  (def put! ((p int) (name str) (v int)) -> i64 !ffi (with-name name (lambda ((n int)) -> int (set-prop p n v 0))) 0)
+  (def link! ((p int) (name str) (v int)) -> i64 !ffi (with-name name (lambda ((n int)) -> int (set-prop p n v 1))) 0)
+  (def- free-props ((c int)) -> i64 !ffi
+    (if (= c 0) 0
+      (let ((n (ld c 0)))
+        (cond ((= (ld c 3) 1) (release! (ld c 2))) ((= (ld c 3) 2) (store-weak (ffi-ptr-add c 16) 0) 0) (t 0))
+        (fc/c-free (ld c 1)) (fc/c-free c) (free-props n))))
+
+  ;; Associated objects, one per key, in the same form.
+  (def- assoc-cell ((c int) (key int)) -> int !ffi (if (or (= c 0) (= (ld c 1) key)) c (assoc-cell (ld c 0) key)))
+  (def assoc ((p int) (key int)) -> int !ffi (if (= p 0) 0 (prop-value (assoc-cell (ffi-read-u64 p -16) key))))
+  (def assoc! ((p int) (key int) (v int) (policy i64)) -> i64 !ffi
+    (if (= p 0) 0
+      (let ((c (assoc-cell (ffi-read-u64 p -16) key)))
+        (if (= c 0)
+          (let ((d (fc/c-calloc 1 32))) (st! d 0 (ffi-read-u64 p -16)) (st! d 1 key) (ffi-write-u64 p -16 d) (assoc! p key v policy))
+          (store-strong (ffi-ptr-add c 16) v)))))
+  (def- free-assoc ((c int)) -> i64 !ffi
+    (if (= c 0) 0 (let ((n (ld c 0))) (release! (ld c 2)) (fc/c-free c) (free-assoc n))))
+
+  ;; Run the ivar destructors that ARC generated for class k and its superclasses.
+  (def- destroy-ivars ((p int) (k int)) -> i64 !ffi
+    (if (= k 0) 0
+      (let ((m (with-name ".cxx_destruct" (lambda ((n int)) -> int (in-list (ld k 7) n 0)))))
+        (if (= m 0) 0 (progn (call-c-fn (c-fn (c-ptr c-ptr) -> void) m p 0) 0))
+        (destroy-ivars p (ld k 1)))))
+  ;; NSObject's dealloc. Bytes belong to text and data, items to everything else.
+  (def- dealloc ((p int)) -> i64 !ffi
+    (destroy-ivars p (ld p 0)) (free-props (props p)) (free-assoc (ffi-read-u64 p -16))
+    (if (raw-bytes? p) 0 (progn (cut-items p 0) 0))
+    (if (= (ld p 1) 0) 0 (fc/c-free (ld p 1)))
+    (word! 1 (- (word 1) 1)) (fc/c-free (ffi-ptr-add p -24)))
+
+  ;; ---- Text, data and lists ----
+
+  (def- name-of ((k int)) -> str !ffi (if (= k 0) "" (cstr (ld k 2))))
+  (def- text? ((p int)) -> bool !ffi (or (= (ld p 0) 0) (equal (name-of (ld p 0)) "NSString")))
+  (def- raw-bytes? ((p int)) -> bool !ffi (or (text? p) (equal (name-of (ld p 0)) "NSData")))
+  (def- size-of ((p int)) -> i64 !ffi (fc/rd-u32 p 16))
+  (def- same-text ((a int) (b int)) -> bool !ffi
+    (and (not (= b 0)) (= (size-of a) (size-of b)) (or (= (size-of a) 0) (= (fc/c-memcmp (ld a 1) (ld b 1) (size-of a)) 0))))
+  (def- same? ((a int) (b int)) -> bool !ffi
+    (or (= a b) (and (not (= b 0)) (text? a) (text? b) (same-text a b))))
+  ;; Fill p with a copy of n bytes and a NUL.
+  (def- fill ((p int) (src int) (n i64)) -> int !ffi
+    (let ((b (fc/c-calloc 1 (+ n 1)))) (if (> n 0) (progn (ffi-memcpy b src n) 0) 0) (st! p 1 b) (st! p 2 n) p))
+  (def- text-cell ((c int) (t str)) -> int !ffi (if (or (= c 0) (equal (text-of (ld c 1)) t)) c (text-cell (ld c 0) t)))
+  ;; The constant string t. It lives until `finish!`.
+  (def text ((t str)) -> int !ffi
+    (let ((c (text-cell (word 9) t)))
+      (if (not (= c 0)) (ld c 1)
+        (let ((p (fc/c-calloc 1 24))) (st! p 1 (strdup t)) (st! p 2 (len t)) (cell! 9 p 0 0) p))))
+  (def text-of ((p int)) -> str !ffi (if (or (= p 0) (= (size-of p) 0)) "" (ffi-read-str (ld p 1) (size-of p))))
+
+  ;; Items {address, count, room} of a list, of a view's subviews, or of a dictionary (key, value, key, value).
+  (def- items ((p int)) -> i64 !ffi (fx (ld p 2)))
+  (def- item ((p int) (i i64)) -> int !ffi (if (and (>= i 0) (< i (items p))) (ld (ld p 1) i) 0))
+  (def- add-item ((p int) (v int)) -> i64 !ffi
+    (let ((n (items p)))
+      (if (= n (fx (ld p 3)))
+        (let ((b (fc/c-calloc (+ 8 (* 2 n)) 8)))
+          (if (= n 0) 0 (progn (ffi-memcpy b (ld p 1) (* 8 n)) (fc/c-free (ld p 1))))
+          (st! p 1 b) (st! p 3 (+ 8 (* 2 n))) 0)
+        0)
+      (st! (ld p 1) n (retain v)) (st! p 2 (+ n 1))))
+  ;; Release the items from index n on, last first.
+  (def- cut-items ((p int) (n i64)) -> i64 !ffi
+    (let ((c (items p)))
+      (if (<= c n) 0
+        (let ((v (item p (- c 1)))) (st! (ld p 1) (- c 1) 0) (st! p 2 (- c 1)) (release! v) (cut-items p n)))))
+  (def- find-item ((p int) (v int) (i i64) (by i64)) -> i64 !ffi
+    (cond ((>= i (items p)) -1) ((if (= by 2) (same? v (item p i)) (= v (item p i))) i) (t (find-item p v (+ i by) by))))
+  (def- has-item? ((p int) (v int) (i i64)) -> bool !ffi (and (< i (items p)) (or (same? v (item p i)) (has-item? p v (+ i 1)))))
+  (def- remove-item ((p int) (v int)) -> i64 !ffi
+    (let ((i (find-item p v 0 1)) (n (items p)))
+      (if (< i 0) 0
+        (progn (ffi-memmove (ffi-ptr-add (ld p 1) (* 8 i)) (ffi-ptr-add (ld p 1) (* 8 (+ i 1))) (* 8 (- (- n i) 1)))
+               (st! p 2 (- n 1)) (release! v)))))
+
+  ;; ---- Autorelease pool ----
+
+  (def autorelease ((p int)) -> int !ffi
+    (if (= p 0) 0 (let ((n (fx (word 3)))) (st! (word 2) n p) (word! 3 (+ n 1)) (if (= n 8191) (error "objc model: pool") p))))
+  (def pool-push () -> i64 !ffi (fx (word 3)))
+  (def pool-pop! ((mark i64)) -> i64 !ffi
+    (let ((n (- (fx (word 3)) 1)))
+      (if (< n mark) 0 (progn (word! 3 n) (release! (ld (word 2) n)) (pool-pop! mark)))))
+
+  ;; ---- Blocks: {isa, flags, invoke, descriptor {_, size, copy, dispose}, captures} ----
+
+  (def- block-flags ((b int)) -> i64 !ffi (fc/rd-u32 b 8))
+  (def- flag? ((flags i64) (bit i64)) -> bool (not (= (fxand flags bit) 0)))
+  (def copy-block ((b int)) -> int !ffi
+    (if (or (= b 0) (not (= (sort-of b) 3))) (retain b)
+      (let* ((d (ld b 3)) (n (ffi-read-i64-fx d 8)) (p (alloc n (+ (c-marks) 16))))
+        (ffi-memcpy (ffi-ptr-add p 8) (ffi-ptr-add b 8) (- n 8))
+        (if (flag? (block-flags b) 33554432) (progn (call-c-fn (c-fn (c-ptr c-ptr) -> void) (ld d 2) p b) 0) 0)
+        p)))
+  (def- drop-block ((b int)) -> i64 !ffi
+    (if (flag? (block-flags b) 33554432) (progn (call-c-fn (c-fn (c-ptr) -> void) (ld (ld b 3) 3) b) 0) 0)
+    (word! 1 (- (word 1) 1)) (fc/c-free (ffi-ptr-add b -24)))
+  ;; A block that calls the C function f, which gets the block first. It lives until `finish!`.
+  (def block-of ((f int)) -> int !ffi
+    (let ((b (fc/c-calloc 1 32))) (st! b 0 (+ (c-marks) 8)) (fc/wr-u32! b 8 268435456) (st! b 2 f) (cell! 10 b 0 0) b))
+
+  ;; A `__block` variable {isa, forwarding, flags, size, ..}: bits 1..8 of the flags count its owners once it is on the heap.
+  (def- byref-assign ((dst int) (src int) (kind i64)) -> i64 !ffi
+    (if (not (flag? kind 8)) (st! dst 0 (if (= kind 7) (copy-block src) (retain src)))
+      (let* ((v (ld src 1)) (fl (fc/rd-u32 v 16)))
+        (if (flag? fl 16777216) (progn (fc/wr-u32! v 16 (+ fl 2)) (st! dst 0 v))
+          (let ((h (fc/c-calloc 1 (fc/rd-u32 v 20))))
+            (ffi-memcpy h v (fc/rd-u32 v 20)) (fc/wr-u32! h 16 (+ fl 16777220)) (st! h 1 h) (st! v 1 h) (st! dst 0 h))))))
+  (def- byref-dispose ((p int) (kind i64)) -> i64 !ffi
+    (if (not (flag? kind 8)) (release! p)
+      (let* ((v (ld p 1)) (fl (fc/rd-u32 v 16)))
+        (cond ((not (flag? fl 16777216)) 0) ((= (fxand fl 254) 2) (fc/c-free v)) (t (fc/wr-u32! v 16 (- fl 2)))))))
+
+  ;; ---- The main queue ----
+
+  (def- enqueue ((q int) (b int)) -> i64 !ffi (enqueue-at 0 q b))
+  (def- enqueue-at ((ns int) (q int) (b int)) -> i64 !ffi
+    (let ((c (fc/c-calloc 1 32)))
+      (st! c 1 (copy-block b)) (st! c 2 ns)
+      (if (= (word 5) 0) (word! 5 c) (st! (word 6) 0 c)) (word! 6 c)))
+  (def pending () -> i64 !ffi (count-cells (word 5) 0))
+  (def- count-cells ((c int) (n i64)) -> i64 !ffi (if (= c 0) n (count-cells (ld c 0) (+ n 1))))
+  ;; Run the oldest queued block. Returns its delay in nanoseconds, or -1 when nothing is queued.
+  (def pump! () -> i64 !ffi
+    (let ((c (word 5)))
+      (if (= c 0) -1
+        (let ((b (ld c 1)) (ns (fx (ld c 2))))
+          (word! 5 (ld c 0)) (fc/c-free c)
+          (call-c-fn (c-fn (c-ptr) -> void) (ld b 2) b)
+          (release! b) ns))))
+
+  ;; ---- Messages ----
+
+  ;; Count a message that has no effect here.
+  (def- note ((name int)) -> int !ffi
+    (let ((c (cell-of (word 7) name))) (if (= c 0) (cell! 7 (strdup (cstr name)) 1 0) (progn (st! c 2 (+ (ld c 2) 1)) c))))
+  ;; How often such a message was sent.
+  (def calls ((name str)) -> i64 !ffi (fx (with-name name (lambda ((n int)) -> int (prop-value (cell-of (word 7) n))))))
+
+  (def- class? ((p int)) -> bool !ffi (and (not (= (ld p 0) 0)) (= (mod (/ (ld (ld p 0) 4) 2) 2) 1)))
+  (def- isa-of ((p int)) -> int !ffi
+    (cond
+      ((= (ld p 0) 0) (class-of "NSString"))
+      ((= (sort-of p) 1) (ld p 0))
+      (t 0)))
+  (def- under? ((k int) (c int)) -> bool !ffi (and (not (= k 0)) (or (= k c) (under? (ld k 1) c))))
+  (def- bool ((b bool)) -> int (if b 1 0))
+  (def new-obj ((name str)) -> int !ffi (new-of (class-of name)))
+  (def- new-of ((k int)) -> int !ffi
+    (let ((p (alloc (fx (ld k 5)) k)) (n (name-of k))) (if (or (equal n "NSCache") (equal n "NSOperationQueue")) (last! p) p)))
+  (def- made ((name str) (src int) (n i64)) -> int !ffi (fill (new-obj name) src n))
+
+  ;; Label of a view, as its class's getter returns it: one that was set, else the text that UIKit computes. Property
+  ;; `suffixes` marks a class that decorates a set label, and `hides` one that keeps it where UIView's getter sees nothing.
+  (def- label ((v int)) -> int !ffi
+    (let ((l (prop v "accessibilityLabel")))
+      (cond ((= l 0) (prop v "computed")) ((= (prop v "suffixes") 1) (text (cat (text-of l) " [custom]"))) (t l))))
+  (def- base-label ((v int) (cmd int)) -> int !ffi (if (= (prop v "hides") 1) 0 (prop v "accessibilityLabel")))
+  (def- window ((v int)) -> int !ffi (cond ((= v 0) 0) ((= (prop v "attached") 1) v) (t (window (prop v "superview")))))
+  (def- inside? ((v int) (up int)) -> bool !ffi (and (not (= v 0)) (or (= v up) (inside? (prop v "superview") up))))
+
+  ;; Messages to any object or class.
+  (def- answer-object ((p int) (n str) (a int)) -> (? int) !ffi
+    (cond ((or (equal n "new") (equal n "alloc")) (new-of p)) ((equal n "init") p) ((equal n "class") (if (class? p) p (isa-of p)))
+          ((equal n "copy") (copy-block p)) ((equal n "dealloc") (dealloc p)) ((equal n "isEqual:") (bool (same? p a)))
+          ((equal n "isEqualToString:") (bool (same? p a))) ((equal n "isKindOfClass:") (bool (under? (isa-of p) a)))
+          ((equal n "isMainThread") (bool (= (word 98) 0)))
+          ((equal n "instanceMethodForSelector:") (ffi-callback base-label ((v c-ptr) (cmd c-ptr)) -> c-ptr))
+          (t nil)))
+  ;; Messages to text and data. Text that is not UTF-8 makes no object.
+  (def- answer-bytes ((p int) (n str) (a int) (b int)) -> (? int) !ffi
+    (cond ((equal n "length") (size-of p)) ((or (equal n "bytes") (equal n "UTF8String")) (ld p 1))
+          ((equal n "dataUsingEncoding:") (autorelease (made "NSData" (ld p 1) (size-of p))))
+          ((equal n "initWithBytes:length:encoding:") (if (= (c-utf8-ok a (fx b) 0) 1) (fill p a (fx b)) (progn (release! p) 0)))
+          ((equal n "hasPrefix:") (bool (= (string-find (text-of p) (text-of a) 0) 0)))
+          ((equal n "substringFromIndex:") (autorelease (made "NSString" (ffi-ptr-add (ld p 1) (fx a)) (- (size-of p) (fx a)))))
+          (t nil)))
+  ;; Messages to classes that make an object. As ARC expects of every name but new, alloc, copy and init, the caller does not own the
+  ;; answer: the pool does. A named color is its own name.
+  (def- answer-class ((p int) (n str) (a int) (b int)) -> (? int) !ffi
+    (cond ((equal n "dataWithBytes:length:") (autorelease (made "NSData" a (fx b))))
+          ((equal n "setWithArray:") (let ((out (new-obj "NSMutableArray"))) (if (= a 0) 0 (copy-items a out 0)) (autorelease out)))
+          ((equal n "setWithCapacity:") (autorelease (last! (new-obj "NSMutableArray"))))
+          ((equal n "URLWithString:") (let ((u (new-obj "NSURL"))) (link! u "url" a) (autorelease u)))
+          ((equal n "ephemeralSessionConfiguration") (autorelease (new-obj "NSURLSessionConfiguration")))
+          ((equal n "sessionWithConfiguration:delegate:delegateQueue:") (let ((u (new-obj "NSURLSession"))) (link! u "callbacks" b) (autorelease u)))
+          ((equal n "mainBundle") p)
+          ((equal n "pathForResource:ofType:") (if (shipped? (word 97) a (text-of b)) (text (cat (text-of a) "." (text-of b))) 0))
+          ((equal n "imageNamed:") (if (shipped? (word 97) a "") (image (text-of a) "named") 0))
+          ((equal n "imageWithContentsOfFile:") (image (text-of a) "file"))
+          ((equal n "imageWithData:") (image "" "data"))
+          ((equal n "systemImageNamed:withConfiguration:")
+           (let ((g (image (text-of a) "symbol"))) (put! g "points" (prop b "points")) (put! g "weight" (prop b "weight")) g))
+          ((and (> (len n) 5) (equal (sub n (- (len n) 5) (len n)) "Color")) (text n))
+          (t nil)))
+
+  ;; An image that the pool owns, with its name and where it comes from.
+  (def image ((name str) (from str)) -> int !ffi
+    (let ((g (new-obj "UIImage"))) (link! g "name" (text name)) (link! g "from" (text from)) (put! g "CGImage" 1) (autorelease g)))
+  ;; Put resource `name` in the app: a file of this type, or a named image for "".
+  (def ship! ((name str) (type str)) -> i64 !ffi (cell! 97 (text name) (text type) 0) 0)
+  (def- shipped? ((c int) (name int) (type str)) -> bool !ffi
+    (and (not (= c 0)) (or (and (same? name (ld c 1)) (equal (text-of (ld c 2)) type)) (shipped? (ld c 0) name type))))
+  (def last-cost () -> i64 !ffi (fx (word 100)))
+  ;; Width and height of every image decoded from data.
+  (def image-side! ((n i64)) -> i64 !ffi (word! 101 n))
+  (def- image-side ((g int)) -> int !ffi (word 101))
+  ;; Whether [NSThread isMainThread] says no.
+  (def off-main! ((off bool)) -> i64 !ffi (word! 98 (if off 1 0)))
+  ;; The haptics since the last reset, one decimal digit each: 1 to 3 for an impact of style 0 to 2, and 9 for a selection.
+  (def styles () -> i64 !ffi (fx (word 99)))
+  (def styles! () -> i64 !ffi (word! 99 0))
+  (def- add-style ((d int)) -> i64 !ffi (word! 99 (mod (+ (* 10 (word 99)) (mod d 1000)) 1000000)))
+
+  ;; Messages to lists and dictionaries.
+  (def- answer-items ((p int) (n str) (a int) (b int) (c int)) -> (? int) !ffi
+    (cond ((equal n "count") (items p)) ((equal n "addObject:") (add-item p a) 0) ((equal n "containsObject:") (bool (has-item? p a 0)))
+          ((equal n "lastObject") (item p (- (items p) 1)))
+          ((equal n "firstObject") (item p 0)) ((equal n "objectAtIndexedSubscript:") (item p (fx a)))
+          ((equal n "removeLastObject") (cut-items p (- (items p) 1)) 0) ((equal n "removeAllObjects") (cut-items p 0) 0)
+          ((or (equal n "objectForKeyedSubscript:") (equal n "objectForKey:")) (let ((i (find-item p a 0 2))) (if (< i 0) 0 (item p (+ i 1)))))
+          ((equal n "setObject:forKey:cost:") (word! 100 c) (answer-items p "setObject:forKeyedSubscript:" a b 0))
+          ((or (equal n "setObject:forKeyedSubscript:") (equal n "setObject:forKey:"))
+           (let ((i (find-item p b 0 2)))
+             (if (< i 0) (progn (add-item p b) (add-item p a)) (store-strong (ffi-ptr-add (ld p 1) (* 8 (+ i 1))) a)) 0))
+          ((equal n "countByEnumeratingWithState:objects:count:")
+           (if (not (= (ld a 0) 0)) 0 (progn (st! a 0 1) (st! a 1 (ld p 1)) (st! a 2 (c-marks)) (items p))))
+          (t nil)))
+  ;; Copy every item of list `a` into `out`, in order.
+  (def- copy-items ((a int) (out int) (i i64)) -> i64 !ffi
+    (if (>= i (items a)) 0 (progn (add-item out (item a i)) (copy-items a out (+ i 1)))))
+  ;; Host of URL text s, without user and port, or "" when there is no scheme.
+  (def- url-host ((s str)) -> str
+    (let ((k (string-find s "://" 0)))
+      (if (< k 0) ""
+        (let* ((rest (sub s (+ k 3) (len s))) (auth (sub rest 0 (stop-at rest "/"))) (at-sign (string-find auth "@" 0)) (host (sub auth (+ at-sign 1) (len auth))))
+          (sub host 0 (stop-at host ":"))))))
+  (def- stop-at ((s str) (mark str)) -> i64 (let ((i (string-find s mark 0))) (if (< i 0) (len s) i)))
+  ;; Messages to URLs and sessions. Slot 31 counts the reads of `absoluteString`, so that a test can tell whether a refused URL was read.
+  (def- answer-url ((p int) (n str) (a int) (b int)) -> (? int) !ffi
+    (cond ((equal n "host") (let ((h (url-host (text-of (prop p "url"))))) (if (equal h "") 0 (text h))))
+          ((equal n "absoluteString") (fc/c-slot-inc 31) (prop p "url"))
+          ((equal n "dataTaskWithURL:completionHandler:")
+           (let ((u (new-obj "NSURLSessionDataTask")) (done (copy-block b))) (link! u "url" a) (link! u "done" done) (release! done) (autorelease u)))
+          (t nil)))
+  ;; Messages to views. A view keeps its subviews and knows its superview; a button keeps its target and action.
+  (def- answer-view ((p int) (n str) (a int) (b int)) -> (? int) !ffi
+    (cond ((equal n "initWithStyle:") (add-style (+ (mod a 256) 1)) p) ((equal n "selectionChanged") (add-style 9) nil)
+          ;; A layer shows the image of its view until the system drops the contents. `writes` counts the images set.
+          ((equal n "setImage:") (link! p "image" a) (link! p "contents" a) (put! p "writes" (+ (prop p "writes") 1)) 0)
+          ((equal n "imageWithRenderingMode:") (put! p "template" (bool (= a 2))) p)
+          ((equal n "imageByPreparingForDisplay") (image (text-of (prop p "name")) (cat "prepared " (text-of (prop p "from")))))
+          ((equal n "addOperationWithBlock:") (enqueue 0 a) 0)
+          ((equal n "startAnimation") (let ((b (prop p "animations"))) (call-c-fn (c-fn (c-ptr) -> void) (ld b 2) b) nil))
+          ((equal n "accessibilityLabel") (label p)) ((equal n "window") (window p)) ((equal n "isDescendantOfView:") (bool (inside? p a)))
+          ((equal n "addSubview:") (send a "removeFromSuperview" 0 0 0 0) (add-item p a) (link! a "superview" p) 0)
+          ((equal n "removeFromSuperview")
+           (let ((up (prop p "superview"))) (link! p "superview" 0) (put! p "attached" 0) (if (= up 0) 0 (progn (remove-item up p) 0))))
+          ;; A text field takes the focus, or refuses it (1), or leaves its window meanwhile (2).
+          ((equal n "becomeFirstResponder")
+           (let ((how (fx (prop p "refuses")))) (if (= how 2) (put! p "attached" 0) 0) (if (= how 0) (progn (put! p "isFirstResponder" 1) 1) 0)))
+          ((equal n "resignFirstResponder") (put! p "isFirstResponder" 0) 1)
+          ((equal n "layer") p) ((equal n "addTarget:action:forControlEvents:") (link! p "target" a) (put! p "action" b) 0)
+          (t nil)))
+
+  ;; Property name of a setter message, or "" for any other message.
+  (def- setter-key ((n str)) -> str
+    (let ((k (len n)))
+      (if (and (> k 4) (= (string-find n "set" 0) 0) (= (string-find n ":" 0) (- k 1)))
+        (let ((c (- (byte n 3) 65))) (cat (sub "abcdefghijklmnopqrstuvwxyz" c (+ c 1)) (sub n 4 (- k 1)))) "")))
+  ;; Letter of the first argument in type string y, which starts "<return><size>@0:8".
+  (def- arg-type ((y str)) -> i64
+    (let ((i (skip-digits y (+ (string-find y ":" 0) 1)))) (if (< i (len y)) (byte y i) 0)))
+  (def- skip-digits ((y str) (i i64)) -> i64
+    (if (and (< i (len y)) (>= (byte y i) 48) (<= (byte y i) 57)) (skip-digits y (+ i 1)) i))
+  ;; An integer argument, cut to the width of its type: the caller leaves the rest of the register undefined.
+  (def- narrow ((v int) (ty i64)) -> int
+    (cond ((or (= ty 99) (= ty 66) (= ty 67)) (mod v 256)) ((or (= ty 105) (= ty 73)) (mod v 4294967296)) (t v)))
+
+  ;; The method of every message that no compiled class implements and that passes no floating-point value first.
+  (def- answer ((p int) (cmd int) (a int) (b int) (c int)) -> int !ffi
+    (let* ((n (cstr (ld cmd 0)))
+           (key (setter-key n)))
+      (or (answer-object p n a)
+        (cond
+          ((class? p) (answer-class p n a b))
+          ((raw-bytes? p) (answer-bytes p n a b))
+          (t nil))
+        (if (class? p) nil (or (answer-url p n a b) (answer-view p n a b) (answer-items p n a b c)))
+        (cond ((not (equal key ""))
+               (let ((ty (if (= (ld cmd 1) 0) 0 (arg-type (cstr (ld cmd 1)))))) (if (= ty 64) (link! p key a) (put! p key (narrow a ty))) 0))
+              ((= (string-find n "init" 0) 0) p)
+              ((and (not (class? p)) (< (string-find n ":" 0) 0) (not (= (cell-of (props p) (ld cmd 0)) 0))) (prop p n))
+              (t (note (ld cmd 0)) 0)))))
+  ;; Its forms for a floating-point result and for a floating-point first argument, where `a` is the first integer argument. Sizes
+  ;; are never compared, so every view and image is 390 points wide.
+  (def- answer-f64 ((p int) (cmd int)) -> f64 !ffi 390.0)
+  (def- take-f64 ((p int) (cmd int) (x f64) (a int)) -> int !ffi
+    (let ((n (cstr (ld cmd 0))))
+      (cond ((equal n "configurationWithPointSize:weight:")
+             (let ((c (new-obj "UIImageSymbolConfiguration"))) (put! c "points" (f64->int x)) (put! c "weight" a) (autorelease c)))
+            ((equal n "initWithDuration:dampingRatio:animations:") (let ((b (copy-block a))) (link! p "animations" b) (release! b) p))
+            (t p))))
+  (def- nothing ((p int)) -> int 0)
+
+  (def- method-for ((p int) (cmd int)) -> int !ffi
+    (let* ((y (if (= (ld cmd 1) 0) "" (cstr (ld cmd 1)))) (r (if (equal y "") 0 (byte y 0))) (a (if (equal y "") 0 (arg-type y))))
+      (cond ((or (= r 100) (= r 123)) (ffi-callback answer-f64 ((p c-ptr) (cmd c-ptr)) -> f64))
+            ((or (= a 100) (= a 102) (= a 123)) (ffi-callback take-f64 ((p c-ptr) (cmd c-ptr) (x f64) (a c-ptr)) -> c-ptr))
+            (t (ffi-callback answer ((p c-ptr) (cmd c-ptr) (a c-ptr) (b c-ptr) (c c-ptr)) -> c-ptr)))))
+  (def- imp-of ((p int) (k int) (cmd int)) -> int !ffi
+    (if (= p 0) (ffi-callback nothing ((p c-ptr)) -> c-ptr)
+      (let ((m (method-of k (ld cmd 0)))) (if (= m 0) (method-for p cmd) m))))
+  ;; Results of the last 16 lookups, {_, _, _, _, method} each: a call reads its own before any other lookup reuses it.
+  (def- result ((m int)) -> int !ffi
+    (let* ((i (mod (fx (word 8)) 16)) (r (ffi-ptr-add (fc/c-slot-get-u64 15) (+ 128 (* 40 i))))) (word! 8 (+ i 1)) (st! r 4 m) r))
+  (def- lookup ((at int) (cmd int) (from int)) -> int !ffi
+    (let ((p (ld at 0))) (result (imp-of p (if (or (= p 0) (not (or (= (sort-of p) 1) (class? p)))) 0 (ld p 0)) cmd))))
+  (def- lookup-super ((at int) (cmd int)) -> int !ffi (result (imp-of (ld at 0) (ld at 1) cmd)))
+
+  ;; Send message n with up to four integer arguments.
+  (def send ((p int) (n str) (a int) (b int) (c int) (d int)) -> int !ffi
+    (if (= p 0) 0
+      (let* ((cmd (fc/c-calloc 1 16)) (name (strdup n)) (_ (st! cmd 0 name))
+             (m (imp-of p (if (or (= (sort-of p) 1) (class? p)) (ld p 0) 0) cmd))
+             (r (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr c-ptr) -> c-ptr) m p cmd a b c d)))
+        (fc/c-free name) (fc/c-free cmd) r)))
+
+  ;; Address of instance variable n of p.
+  (def ivar ((p int) (n str)) -> int !ffi (with-name n (lambda ((k int)) -> int (ivar-in p (ld p 0) k))))
+  (def- ivar-in ((p int) (k int) (n int)) -> int !ffi
+    (if (= k 0) (error "objc model: no such ivar")
+      (let ((o (if (= (ld k 6) 0) -1 (ivar-at (ld k 6) n 0)))) (if (< o 0) (ivar-in p (ld k 1) n) (ffi-ptr-add p o)))))
+  (def- ivar-at ((l int) (n int) (i i64)) -> i64 !ffi
+    (cond ((= i (fc/rd-i32 l 0)) -1) ((= (c-strcmp (ld l (+ 1 (* 3 i))) n) 0) (fc/rd-i32 l (+ 24 (* 24 i)))) (t (ivar-at l n (+ i 1)))))
+
+  ;; ---- Start and end ----
+
+  (def start! () -> i64 !ffi
+    (let ((tab (ld (c-module) 3)))
+      (fc/c-slot-set-u64 15 (fc/c-calloc 1 1024)) (word! 2 (fc/c-calloc 8192 8))
+      (add-classes tab 0 (fc/rd-u16 tab 16)) (bind-all (word 0))))
+  (def- free-classes ((c int)) -> i64 !ffi
+    (if (= c 0) 0 (let ((n (ld c 0))) (if (= (ld c 2) 1) (progn (fc/c-free (ld (ld c 1) 2)) (fc/c-free (ld c 1))) 0) (fc/c-free c) (free-classes n))))
+  (def- free-texts ((c int)) -> i64 !ffi (if (= c 0) 0 (progn (fc/c-free (ld (ld c 1) 1)) (free-texts (ld c 0)))))
+  (def finish! () -> i64 !ffi
+    (drop-lasting (word 96)) (free-cells (word 96) nil) (free-cells (word 97) nil)
+    (free-classes (word 0)) (fc/c-free (word 2)) (free-cells (word 7) t) (free-texts (word 9)) (free-cells (word 9) t)
+    (free-cells (word 10) t) (fc/c-free (fc/c-slot-get-u64 15)) (fc/c-slot-set-u64 15 0))
+
+  ;; ---- What clang calls ----
+
+  (def- set-copy ((p int) (cmd int) (v int) (off i64)) -> i64 !ffi
+    (let* ((slot (ffi-ptr-add p off)) (old (ld slot 0))) (st! slot 0 (copy-block v)) (release! old)))
+  (def- init-weak ((slot int) (p int)) -> int !ffi (store-weak slot p))
+  (def- drop-weak ((slot int)) -> i64 !ffi (store-weak slot 0) 0)
+  (def- copy-weak ((dst int) (src int)) -> i64 !ffi (store-weak dst (ld src 0)) 0)
+  (def- load-weak ((slot int)) -> int !ffi (retain (ld slot 0)))
+  (def- once ((flag int) (b int)) -> i64 !ffi (if (= (ld flag 0) 0) (progn (st! flag 0 1) (call-c-fn (c-fn (c-ptr) -> void) (ld b 2) b) 0) 0))
+  (def- main-queue () -> int 0)
+  (def- deadline ((from i64) (ns i64)) -> i64 (+ from ns))
+  (def- never ((p int)) -> int (error "objc model: an exception or a changed list"))
+  (def- ignore ((p int)) -> i64 0)
+  (export-c "objc_retain" retain ((p c-ptr)) -> c-ptr)
+  (export-c "objc_retainAutoreleasedReturnValue" retain ((p c-ptr)) -> c-ptr)
+  (export-c "objc_release" release! ((p c-ptr)) -> void)
+  (export-c "objc_autoreleaseReturnValue" autorelease ((p c-ptr)) -> c-ptr)
+  (export-c "objc_storeStrong" store-strong ((slot c-ptr) (p c-ptr)) -> void)
+  (export-c "objc_storeWeak" store-weak ((slot c-ptr) (p c-ptr)) -> c-ptr)
+  (export-c "objc_initWeak" init-weak ((slot c-ptr) (p c-ptr)) -> c-ptr)
+  (export-c "objc_destroyWeak" drop-weak ((slot c-ptr)) -> void)
+  (export-c "objc_copyWeak" copy-weak ((dst c-ptr) (src c-ptr)) -> void)
+  (export-c "objc_loadWeakRetained" load-weak ((slot c-ptr)) -> c-ptr)
+  (export-c "objc_retainBlock" copy-block ((b c-ptr)) -> c-ptr)
+  (export-c "objc_setProperty_nonatomic_copy" set-copy ((p c-ptr) (cmd c-ptr) (v c-ptr) (off i64)) -> void)
+  (export-c "objc_getAssociatedObject" assoc ((p c-ptr) (key c-ptr)) -> c-ptr)
+  (export-c "objc_setAssociatedObject" assoc! ((p c-ptr) (key c-ptr) (v c-ptr) (policy i64)) -> void)
+  (export-c "objc_lookup_class" lookup-class ((n c-ptr)) -> c-ptr)
+  (export-c "objc_msg_lookup_sender" lookup ((at c-ptr) (cmd c-ptr) (from c-ptr)) -> c-ptr)
+  (export-c "objc_slot_lookup_super" lookup-super ((at c-ptr) (cmd c-ptr)) -> c-ptr)
+  (export-c "am_objc_byref_assign" byref-assign ((dst c-ptr) (src c-ptr) (kind i32)) -> void)
+  (export-c "am_objc_byref_dispose" byref-dispose ((p c-ptr) (kind i32)) -> void)
+  (export-c "objc_begin_catch" never ((p c-ptr)) -> c-ptr)
+  (export-c "objc_end_catch" never ((p c-ptr)) -> c-ptr)
+  (export-c "objc_exception_rethrow" never ((p c-ptr)) -> c-ptr)
+  (export-c "objc_enumerationMutation" never ((p c-ptr)) -> c-ptr)
+  (export-c "dispatch_get_main_queue" main-queue () -> c-ptr)
+  (export-c "dispatch_once" once ((flag c-ptr) (b c-ptr)) -> void)
+  (export-c "CGImageGetWidth" image-side ((g c-ptr)) -> u64)
+  (export-c "CGImageGetHeight" image-side ((g c-ptr)) -> u64)
+  (export-c "dispatch_time" deadline ((from i64) (ns i64)) -> i64)
+  (export-c "dispatch_async" enqueue ((q c-ptr) (b c-ptr)) -> void)
+  (export-c "dispatch_after" enqueue-at ((ns c-ptr) (q c-ptr) (b c-ptr)) -> void)
+  (export-c "dispatch_source_cancel" ignore ((p c-ptr)) -> void))

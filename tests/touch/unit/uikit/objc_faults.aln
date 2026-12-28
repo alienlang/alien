@@ -1,0 +1,777 @@
+;;; Faults in the shipped Objective-C of the iOS host. host_objc.aln plants each one, builds the host again and runs it.
+(module uikit.objc_faults
+  (export objc-faults)
+
+  ;; Each row has a description, the source file, the text at the only site, the faulty text, and the check that has to fail
+  ;; or "crash" for a segmentation fault.
+  (def- rows-1 () -> (list (vec str))
+    (list
+      (vec "sheet delegate is the host" "AMUIKitHostPresent.h"
+        "  sp.delegate = d;"
+        "  sp.delegate = (id)vc;"
+        "3")
+      (vec "sheet delegate not retained" "AMUIKitHostPresent.h"
+        "if (sp) objc_setAssociatedObject(sp, &key, d, OBJC_ASSOCIATION_RETAIN_NONATOMIC);"
+        ""
+        "3")
+      (vec "sheet depth dropped" "AMUIKitHostPresent.h"
+        "((uint64_t)ep << 32) | i;"
+        "((uint64_t)ep << 32);"
+        "4")
+      (vec "sheet sends the live epoch" "AMUIKitHostPresent.h"
+        "epoch:(uint32_t)(_token >> 32)"
+        "epoch:am_ios_host_view_epoch(_host.alienHost)"
+        "5")
+      (vec "stale epoch admitted" "am_ios_reconciler_events.h"
+        "AM_EV_NAV_POP, 0, 0, ep, ts"
+        "AM_EV_NAV_POP, 0, 0, h->w[W_EPOCH], ts"
+        "5")
+      (vec "depth bound dropped" "am_ios_reconciler_events.h"
+        "ts, 0, depth, 0"
+        "ts, 0, depth > h->w[33] ? h->w[33] : depth, 0"
+        "6")
+      (vec "sheet delegate holds the host" "AMUIKitHostPresent.h"
+        "__weak AMUIKitViewController *_host;"
+        "AMUIKitViewController *_host;"
+        "8")
+      (vec "overlay ancestry dropped" "AMUIKitHost.m"
+        "if (!overlay || ![sender isDescendantOfView:overlay]) return;\n  (void)"
+        "if (!overlay) return;\n  (void)"
+        "10")
+      (vec "overlay screen id ignored" "AMUIKitHost.m"
+        "am_uikit_s_dismiss(_presIds, (int64_t)_modalViews.count, sender.tag)"
+        "(sender.tag & 15) - 1"
+        "11")
+      (vec "Dismiss stale slot" "AMUIKitHostPresent.h"
+        "dismissControl(vc, tag, n ?"
+        "dismissControl(vc, n ? 0 : tag, n ?"
+        "13")
+      (vec "Back stale slot" "AMUIKitHostPresent.h"
+        "dismissControl(vc, tag, n ?"
+        "dismissControl(vc, n ? tag : 0, n ?"
+        "14")
+      (vec "backdrop stale slot" "AMUIKitHostPresent.h"
+        "dismissControl(vc, tag, @\"\")"
+        "dismissControl(vc, 0, @\"\")"
+        "15")
+      (vec "TouchKit loses overlay tag" "AMTouchKitAdapter.h"
+        "top ? [self tkSyncPlainOverlayTags]"
+        "top ? objc_getAssociatedObject(self.topPresentationOverlay, kAMTouchKitOriginTagKey)"
+        "16")
+      (vec "TouchKit skips queue" "AMTouchKitAdapter.h"
+        "[self tkFlushPendingInput];"
+        ""
+        "16")
+      (vec "TouchKit sender checked only after drain" "AMTouchKitAdapter.h"
+        "if (![self tkLive:t from:origin over:overlay hosted:hosted at:at]) return NO;\n  [self tkFlushPendingInput];"
+        "[self tkFlushPendingInput];"
+        "81")
+      (vec "TouchKit ignores window" "AMTouchKitAdapter.h"
+        "[(UIView *)origin window] && "
+        ""
+        "81")
+      (vec "TouchKit stale tag" "AMTouchKitAdapter.h"
+        " || (top && [(UIView *)sender tag] != top)"
+        ""
+        "21")
+      (vec "TouchKit wrong ancestor" "AMTouchKitAdapter.h"
+        "[origin isDescendantOfView:t.owningView]"
+        "1"
+        "82")
+      (vec "TouchKit provider veto" "AMTouchKitAdapter.h"
+        "(provider && provider() != t.screenId) || "
+        ""
+        "23")
+      (vec "TouchKit reset" "AMTouchKitAdapter.h"
+        " || t.instanceId != self.activeInstanceId"
+        ""
+        "26")
+      (vec "TouchKit reused id" "AMTouchKitAdapter.h"
+        "overlay != self.topPresentationOverlay || "
+        ""
+        "27")
+      (vec "TouchKit provider asked for a detached sender" "AMTouchKitAdapter.h"
+        "[self tkFlushPendingInput];\n  if (![self tkLive:t from:origin over:overlay hosted:hosted at:at]) return NO;\n  "
+        "[self tkFlushPendingInput];\n  "
+        "89")
+      (vec "TouchKit pop depth" "AMTouchKitAdapter.h"
+        " || (top & 15) != t.resultingDepth + 1L"
+        ""
+        "29")
+      (vec "TouchKit screen 0 unstamped" "AMTouchKitAdapter.h"
+        "if (ex || !ep"
+        "if (ex || !sid || !ep"
+        "56")))
+
+  (def- rows-2 () -> (list (vec str))
+    (list
+      (vec "TouchKit screen 0 refused" "AMTouchKitAdapter.h"
+        "|| !t.viewEpoch"
+        "|| !t.screenId || !t.viewEpoch"
+        "56")
+      (vec "TouchKit commits epoch for view epoch" "AMTouchKitAdapter.h"
+        "viewEpoch:self.presentationEpoch];"
+        "viewEpoch:am_ios_host_view_epoch(self.alienHost)];"
+        "60")
+      (vec "TouchKit provider overrides host tag" "AMTouchKitAdapter.h"
+        "top && ((top >> 4)"
+        "overlay && ((top >> 4)"
+        "61")
+      (vec "TouchKit screen 0 on empty stack" "AMTouchKitAdapter.h"
+        "(!provider || !t.screenId)"
+        "(!provider)"
+        "65")
+      (vec "TouchKit refuses provider stack" "AMTouchKitAdapter.h"
+        " && (!provider || !t.screenId)"
+        ""
+        "66")
+      (vec "TouchKit rebinds a stale origin" "AMTouchKitAdapter.h"
+        "if (ex || !ep"
+        "ex.instanceId = self.activeInstanceId; if (ex || !ep"
+        "67")
+      (vec "TouchKit checks sender only before drain" "AMTouchKitAdapter.h"
+        "[self tkFlushPendingInput];"
+        "[self tkFlushPendingInput];\n  origin = nil;"
+        "71")
+      (vec "TouchKit checks sender before provider" "AMTouchKitAdapter.h"
+        "(provider && provider() != t.screenId) || ![self tkLive:t from:origin over:overlay hosted:hosted at:at]"
+        "![self tkLive:t from:origin over:overlay hosted:hosted at:at] || ((provider && provider() != t.screenId) || 0)"
+        "73")
+      (vec "TouchKit removed sheet falls back to provider" "AMTouchKitAdapter.h"
+        "(hosted || top ?"
+        "(top ?"
+        "72")
+      (vec "TouchKit ignores a stack presented by the drain" "AMTouchKitAdapter.h"
+        "top && ((top >> 4)"
+        "hosted && ((top >> 4)"
+        "94")
+      (vec "TouchKit stale origin epoch" "AMTouchKitAdapter.h"
+        "hosted || top ? self.presentationEpoch"
+        "hosted || top ? (self.presentationEpoch ? t.viewEpoch : 0)"
+        "88")
+      (vec "TouchKit nil sheet reads as programmatic" "AMTouchKitAdapter.h"
+        "!sc || sc != self.topPresentationSheet || self"
+        "sc != self.topPresentationSheet || self"
+        "87")
+      (vec "TouchKit retired sheet allocates an origin" "AMTouchKitAdapter.h"
+        "!sc || sc != self.topPresentationSheet || self"
+        "!sc || self"
+        "77")
+      (vec "TouchKit non-top sheet admitted" "AMTouchKitAdapter.h"
+        " || self.topPresentationOverlay || !top"
+        " || !top"
+        "91")
+      (vec "TouchKit stale sheet depth allocates" "AMTouchKitAdapter.h"
+        " || (top & 15) != depth + 1L"
+        ""
+        "92")
+      (vec "TouchKit stale sheet instance allocates" "AMTouchKitAdapter.h"
+        " || inst != self.activeInstanceId || ep"
+        " || ep"
+        "78")
+      (vec "TouchKit stale sheet epoch allocates" "AMTouchKitAdapter.h"
+        " || ep != self.presentationEpoch"
+        ""
+        "93")
+      (vec "TouchKit stamps a nil view" "AMTouchKitAdapter.h"
+        " || !view"
+        ""
+        "84")
+      (vec "TouchKit foreign sheet pops the host overlay" "AMTouchKitAdapter.h"
+        "t.owningView == (overlay ?: self.topPresentationSheet.view ?: t.owningView)"
+        "1"
+        "97")
+      (vec "TouchKit foreign sheet pops the host native sheet" "AMTouchKitAdapter.h"
+        "overlay ?: self.topPresentationSheet.view ?: t.owningView"
+        "overlay ?: t.owningView"
+        "98")
+      (vec "TouchKit refuses app-owned buttons" "AMTouchKitAdapter.h"
+        "(top && [(UIView *)sender tag] != top)"
+        "(![(UIView *)sender tag] || [(UIView *)sender tag] != top)"
+        "100")
+      (vec "TouchKit app button reads only itself" "AMTouchKitAdapter.h"
+        ": [self tkFindOriginTagForView:sender]"
+        ": objc_getAssociatedObject(sender, kAMTouchKitOriginTagKey)"
+        "100")
+      (vec "TouchKit app stack pinned to the presentation epoch" "AMTouchKitAdapter.h"
+        "am_ios_host_view_epoch(self.alienHost))"
+        "self.presentationEpoch)"
+        "66")
+      (vec "TouchKit stale app origin epoch" "AMTouchKitAdapter.h"
+        ": am_ios_host_view_epoch(self.alienHost))"
+        ": t.viewEpoch)"
+        "103")))
+
+  (def- rows-3 () -> (list (vec str))
+    (list
+      (vec "TouchKit refuses non-button senders" "AMTouchKitAdapter.h"
+        "isKindOfClass:UIView.class] || (top"
+        "isKindOfClass:UIButton.class] || (top"
+        "106")
+      (vec "TouchKit sends the presentation epoch" "AMTouchKitAdapter.h"
+        "(uint32_t)(at >> 32),"
+        "t.viewEpoch,"
+        "108")
+      (vec "TouchKit two-argument pop pins the committed epoch" "AMTouchKitAdapter.h"
+        "originViewEpoch:self.topPresentationTag ? "
+        "originViewEpoch:0 ? "
+        "112")
+      (vec "TouchKit two-argument pop pins the presentation epoch" "AMTouchKitAdapter.h"
+        "originViewEpoch:self.topPresentationTag ? "
+        "originViewEpoch:1 ? "
+        "114")
+      (vec "stock sheet identity dropped" "AMUIKitHost.m"
+        "!sc || sc != self.topPresentationSheet || inst"
+        "inst"
+        "74")
+      (vec "sheet instance not bound" "AMUIKitHostPresent.h"
+        "d->_inst = vc.activeInstanceId;"
+        ""
+        "75")
+      (vec "TouchKit sheet swipe not serialized" "AMTouchKitAdapter.h"
+        "[self tkPopOrigin:[self tkTag:(uint32_t)(top >> 4) depth:depth epoch:ep view:nil instance:inst] from:sc];"
+        "(void)sc; (void)inst; am_ios_host_send_dismiss_modal(self.alienHost, ep, depth, 0);"
+        "75")
+      (vec "TouchKit sheet replaced by the drain admitted" "AMTouchKitAdapter.h"
+        "origin == self.topPresentationSheet;"
+        "origin != nil;"
+        "79")
+      (vec "push epoch not recorded" "AMUIKitHostPresent.h"
+        "vc->_presEpochs[i] = ep; /* kept"
+        "/* kept"
+        "16")
+      (vec "getter reads the bottom entry" "AMUIKitHost.m"
+        "_presEpochs[n - 1]"
+        "_presEpochs[0]"
+        "116")
+      (vec "kept entries restamped" "AMUIKitHostPresent.h"
+        "dropModals(vc, keep);"
+        "dropModals(vc, keep);\n  for (NSUInteger k = 0; k < keep; k++) vc->_presEpochs[k] = ep;"
+        "117")
+      (vec "dropped entry keeps its epoch" "AMUIKitHost.m"
+        "vc->_presEpochs[vc.modalViews.count] = 0;"
+        ""
+        "117")
+      (vec "title-only commit restamped" "AMUIKitHostPresent.h"
+        "dropModals(vc, keep);"
+        "dropModals(vc, keep);\n  for (NSUInteger k = 0; (pl & 0x100) && depth == keep && k < keep; k++) vc->_presEpochs[k] = ep;"
+        "118")
+      (vec "TouchKit ignores a frame committed during the drain" "AMTouchKitAdapter.h"
+        "at != ((uint64_t)am_ios_host_view_epoch(self.alienHost) << 32 | am_ios_host_frame_seq(self.alienHost))"
+        "(at >> 32) != am_ios_host_view_epoch(self.alienHost)"
+        "120")
+      (vec "TouchKit captures the frame after the drain" "AMTouchKitAdapter.h"
+        "[self tkFlushPendingInput];"
+        "[self tkFlushPendingInput];\n  at = (at >> 32 << 32) | am_ios_host_frame_seq(self.alienHost);"
+        "120")
+      (vec "TouchKit ignores a frame committed by the provider" "AMTouchKitAdapter.h"
+        "(provider && provider() != t.screenId) || ![self tkLive:t from:origin over:overlay hosted:hosted at:at]"
+        "(provider && provider() != t.screenId) || ![self tkLive:t from:origin over:overlay hosted:hosted at:((uint64_t)am_ios_host_view_epoch(self.alienHost) << 32 | am_ios_host_frame_seq(self.alienHost))]"
+        "121")
+      (vec "node map get reads bucket 0" "AMUIKitHost.m"
+        "return i >= 0 ? map->entries[i].value : nil;"
+        "return i > 0 ? map->entries[i].value : nil;" "207")
+      (vec "node map erase checks the hole key" "AMUIKitHost.m"
+        "if (hole < 0 || !map->entries[hole].key) return;" "if (hole < 0) return;" "202")
+      (vec "node map erase pulls the value" "AMUIKitHost.m"
+        "    map->entries[hole].value = map->entries[i].value;" "    map->entries[i].value = map->entries[hole].value;" "201")
+      (vec "node map erase clears the last hole value" "AMUIKitHost.m"
+        "  map->entries[hole].value = nil;\n  --map->count;" "  --map->count;" "201")
+      (vec "node map walk advances" "AMUIKitHost.m"
+        "*i = k < 0 ? map->cap : (uint32_t)k + 1;" "*i = k < 0 ? map->cap : (uint32_t)k;" "203")
+      (vec "node map walk ends" "AMUIKitHost.m"
+        "return k < 0 ? nil : map->entries[k].value;" "return k <= 0 ? nil : map->entries[k].value;" "206")
+      (vec "node map OOM fails the insert" "AMUIKitHost.m"
+        "if (!entries) return cap == 0;" "if (!entries) return cap >= 0;" "207")
+      (vec "tap without UIKit route" "AMUIKitHost.m"
+        "  if (hd && (ev != AM_EV_TAP || gb > 0)) n->_bindings |= 1U << ev;\n  else n->_bindings &= ~(1U << ev);"
+        "  if (hd && (ev != AM_EV_TAP || gb >= 0)) n->_bindings |= 1U << ev;\n  else n->_bindings &= ~(1U << ev);"
+        "134")))
+
+  (def- rows-4 () -> (list (vec str))
+    (list
+      (vec "implicit tap keeps static text" "am_uikit_leaf_s.aln"
+        "(set! base (bit-or role (bit-and base (bit-xor replaceable -1))))"
+        "(set! base (bit-or role (if (= row 0) base (bit-and base (bit-xor replaceable -1)))))" "135")
+      (vec "hidden chip caption" "AMUIKitHost.m"
+        "      if (child.kind == AM_VIEW_TEXT && !child.view.accessibilityElementsHidden) name = ((UILabel *)child.view).text;\n    }"
+        "      if (child.kind == AM_VIEW_TEXT && 1) name = ((UILabel *)child.view).text;\n    }"
+        "143")
+      (vec "child weight accumulates" "AMUIKitHost.m"
+        "    if (n.parent) n.parent->_nested += weight - n->_weight;\n    n->_weight = weight;"
+        "    if (n.parent) n.parent->_nested += weight;\n    n->_weight = weight;"
+        "150")
+      (vec "ancestor misses a stop" "AMUIKitHost.m"
+        "    if (weight == n->_weight) break;\n    if (n.parent) n.parent->_nested += weight - n->_weight;"
+        "    if ((uint32_t)weight == (uint32_t)n->_weight) break;\n    if (n.parent) n.parent->_nested += weight - n->_weight;"
+        "157")
+      (vec "passive text blocks the caption" "am_uikit_leaf_s.aln"
+        "(= (bit-and nested 4294967295) 0) (!= (bit-and bindings 4) 0)"
+        "(= nested 0) (!= (bit-and bindings 4) 0)" "139")
+      (vec "hosted own label not saved" "AMUIKitHost.m"
+        "  if (op == 3) {\n    hv.accessibilityLabel = nil; /* a subclass may store its own */"
+        "  if (op == 4) {\n    hv.accessibilityLabel = nil; /* a subclass may store its own */"
+        "176")
+      (vec "hosted computed label frozen" "AMUIKitHost.m"
+        "    n->_hostLabel = stored || ![now isEqual:hv.accessibilityLabel] ? [now copy] : nil;\n  }"
+        "    n->_hostLabel = [now copy];\n  }"
+        "177")
+      (vec "hosted label equal to its text lost" "AMUIKitHost.m"
+        "    n->_hostLabel = stored || ![now isEqual:hv.accessibilityLabel] ? [now copy] : nil;\n  }"
+        "    n->_hostLabel = ![now isEqual:hv.accessibilityLabel] ? [now copy] : nil;\n  }"
+        "177")
+      (vec "hosted subclass label lost" "AMUIKitHost.m"
+        "    n->_hostLabel = stored || ![now isEqual:hv.accessibilityLabel] ? [now copy] : nil;\n  }"
+        "    n->_hostLabel = stored ? [now copy] : nil;\n  }"
+        "176")
+      (vec "hosted subclass suffix taken for a change" "AMUIKitHost.m"
+        "  NSString *stored = hv ? storedLabel(hv) : nil, *now = stored ?: hv.accessibilityLabel;\n  int64_t op = am_uikit_s_host_label(hv != nil, label != nil, [n->_appliedLabel isEqual:heldLabel(hv, n->_hostBase)]);"
+        "  NSString *stored = hv ? storedLabel(hv) : nil, *now = hv.accessibilityLabel;\n  int64_t op = am_uikit_s_host_label(hv != nil, label != nil, [n->_appliedLabel isEqual:heldLabel(hv, n->_hostBase)]);"
+        "190")
+      (vec "hosted own change overwritten" "AMUIKitHost.m"
+        "  int64_t op = am_uikit_s_host_label(hv != nil, label != nil, [n->_appliedLabel isEqual:heldLabel(hv, n->_hostBase)]);\n  if (op == 3) {"
+        "  int64_t op = am_uikit_s_host_label(hv != nil, label != nil, n->_appliedLabel != nil);\n  if (op == 3) {"
+        "182")
+      (vec "hosted backup outlives restore" "AMUIKitHost.m"
+        "  if (op < 2) n->_hostLabel = nil;\n}"
+        "  \n}"
+        "177")
+      (vec "hosted dispose keeps node label" "AMUIKitHost.m"
+        "      if ([applied isEqual:heldLabel(hv, base)]) hv.accessibilityLabel = own;\n    });"
+        "      if ([applied isEqual:heldLabel(hv, base)]) ;\n    });"
+        "187")
+      (vec "hosted dispose drops own label" "AMUIKitHost.m"
+        "    NSString *applied = n->_appliedLabel, *own = n->_hostLabel;\n    if (applied) onMain(^{"
+        "    NSString *applied = n->_appliedLabel, *own = NULL;\n    if (applied) onMain(^{"
+        "187")
+      (vec "hosted dispose overwrites own change" "AMUIKitHost.m"
+        "      if ([applied isEqual:heldLabel(hv, base)]) hv.accessibilityLabel = own;\n    });"
+        "      if (YES) hv.accessibilityLabel = own;\n    });"
+        "187")
+      (vec "hosted dispose misses subclass suffix" "AMUIKitHost.m"
+        "      if ([applied isEqual:heldLabel(hv, base)]) hv.accessibilityLabel = own;\n    });"
+        "      if ([applied isEqual:hv.accessibilityLabel]) hv.accessibilityLabel = own;\n    });"
+        "187")
+      (vec "hosted cleared label resurrected" "AMUIKitHost.m"
+        "static NSString *heldLabel(UIView *hv, BOOL base) { return base ? storedLabel(hv) : hv.accessibilityLabel; }\n/* Relabel the hosted view, or hand back its own label unless the view has since set another. */"
+        "static NSString *heldLabel(UIView *hv, BOOL base) { return storedLabel(hv) ? storedLabel(hv) : hv.accessibilityLabel; }\n/* Relabel the hosted view, or hand back its own label unless the view has since set another. */"
+        "191")
+      (vec "hosted dispose resurrects cleared label" "AMUIKitHost.m"
+        "      if ([applied isEqual:heldLabel(hv, base)]) hv.accessibilityLabel = own;\n    });"
+        "      if ([applied isEqual:(storedLabel(hv) ?: hv.accessibilityLabel)]) hv.accessibilityLabel = own;\n    });"
+        "192")
+      (vec "hosted applied label not read back" "AMUIKitHost.m"
+        "  n->_appliedLabel = op & 2 ? [heldLabel(hv, n->_hostBase) copy] : nil;\n  if (op < 2) n->_hostLabel = nil;"
+        "  n->_appliedLabel = op & 2 ? [label copy] : nil;\n  if (op < 2) n->_hostLabel = nil;"
+        "193")
+      (vec "hosted read flag never set" "AMUIKitHost.m"
+        "  n->_hostBase = op & 2 && storedLabel(hv);\n  n->_appliedLabel = op & 2 ? [heldLabel(hv, n->_hostBase) copy] : nil;"
+        "  n->_hostBase = 0;\n  n->_appliedLabel = op & 2 ? [heldLabel(hv, n->_hostBase) copy] : nil;"
+        "191")
+      (vec "hosted label owner swapped" "AMUIKitHost.m"
+        "  if (op) hv.accessibilityLabel = op & 2 ? label : n->_hostLabel;\n  n->_hostBase = op & 2 && storedLabel(hv);"
+        "  if (op) hv.accessibilityLabel = op & 2 ? n->_hostLabel : label;\n  n->_hostBase = op & 2 && storedLabel(hv);"
+        "174")
+      (vec "hosted rename forgotten" "AMUIKitHost.m"
+        "  n->_appliedLabel = op & 2 ? [heldLabel(hv, n->_hostBase) copy] : nil;\n  if (op < 2) n->_hostLabel = nil;"
+        "  n->_appliedLabel = nil;\n  if (op < 2) n->_hostLabel = nil;"
+        "176")
+      (vec "hosted label change ignored" "AMUIKitHost.m"
+        "    syncAccessibility(n);\n    nameHosted(n, n->_label);\n  } else if (p == AM_PROP_A11Y_ROLE) {"
+        "    syncAccessibility(n);\n  } else if (p == AM_PROP_A11Y_ROLE) {"
+        "174")
+      (vec "hosted mount unlabelled" "AMUIKitHost.m"
+        "  n.nativeHostedView = hv;\n  nameHosted(n, n->_label);\n}"
+        "  n.nativeHostedView = hv;\n}"
+        "174")))
+
+  (def- rows-5 () -> (list (vec str))
+    (list
+      (vec "hosted update sees node label" "AMUIKitHost.m"
+        "    nameHosted(n, nil); /* the block may set its own */\n    @try {"
+        "    /* the block may set its own */\n    @try {"
+        "176")
+      (vec "hosted update drops node label" "AMUIKitHost.m"
+        "      f.updateBlock(n.nativeHostedView, x);\n      nameHosted(n, n->_label);\n    } @catch (NSException *ex) { (void)ex; destroyNativeHostedView(vc, n); }\n  }"
+        "      f.updateBlock(n.nativeHostedView, x);\n    } @catch (NSException *ex) { (void)ex; destroyNativeHostedView(vc, n); }\n  }"
+        "176")
+      (vec "hosted destroy keeps node label" "AMUIKitHost.m"
+        "  nameHosted(n, nil);\n  AMUIKitNativeFactory *f = vc.nativeViewFactories[n.nativeKind];\n  n.nativeHostedView = nil;"
+        "  AMUIKitNativeFactory *f = vc.nativeViewFactories[n.nativeKind];\n  n.nativeHostedView = nil;"
+        "180")
+      (vec "chip caption refresh" "AMUIKitHost.m"
+        "      lb.text = x;\n      if (n.parent.children.count == 1) syncAccessibility(n.parent);\n    }"
+        "      lb.text = x;\n    }"
+        "142")
+      (vec "overlay native sheet route" "AMUIKitHostPresent.h"
+        "    if (r != 2 || !presentNativeSheet(vc, n, i, ep))\n      pushOverlay(vc, n, &es[i], i, route[i]);"
+        "    if (r != 2)\n      pushOverlay(vc, n, &es[i], i, route[i]);"
+        "119")
+      (vec "host HTTP / storage route dropped" "AMUIKitHost.m"
+        "    if (er == 2 || er == 4) { /* HTTP / storage are unsupported, but their pending slot needs a receipt. */\n      int32_t deny = er == 4 ? AM_ERR_POLICY_DENIED : 0;"
+        "    if (er == 2) { /* HTTP / storage are unsupported, but their pending slot needs a receipt. */\n      int32_t deny = er == 4 ? AM_ERR_POLICY_DENIED : 0;"
+        "212")
+      (vec "denial sent as timer" "AMUIKitHost.m"
+        "      int32_t deny = er == 4 ? AM_ERR_POLICY_DENIED : 0;\n      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ec[3] * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{"
+        "      int32_t deny = er == 4 ? 0 : 0;\n      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ec[3] * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{"
+        "212")
+      (vec "denial status" "AMUIKitHost.m"
+        "      int32_t deny = er == 4 ? AM_ERR_POLICY_DENIED : 0;\n      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ec[3] * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{"
+        "      int32_t deny = er == 4 ? AM_ERR_UNAVAILABLE : 0;\n      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ec[3] * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{"
+        "212")
+      (vec "denial effect id" "AMUIKitHost.m"
+        "        deliverReceipt(weakSelf, deny ? AM_EV_EFFECT_RESULT : AM_EV_TIMER, eid, codeEpoch, deny, nil, 0, 0, 3);\n      });"
+        "        deliverReceipt(weakSelf, deny ? AM_EV_EFFECT_RESULT : AM_EV_TIMER, eid + 1U, codeEpoch, deny, nil, 0, 0, 3);\n      });"
+        "212")
+      (vec "denial code epoch" "AMUIKitHost.m"
+        "        deliverReceipt(weakSelf, deny ? AM_EV_EFFECT_RESULT : AM_EV_TIMER, eid, codeEpoch, deny, nil, 0, 0, 3);\n      });"
+        "        deliverReceipt(weakSelf, deny ? AM_EV_EFFECT_RESULT : AM_EV_TIMER, eid, codeEpoch + 1U, deny, nil, 0, 0, 3);\n      });"
+        "212")
+      (vec "timer denied as HTTP" "AMUIKitHost.m"
+        "      int32_t deny = er == 4 ? AM_ERR_POLICY_DENIED : 0;\n      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ec[3] * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{"
+        "      int32_t deny = er ? AM_ERR_POLICY_DENIED : 0;\n      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ec[3] * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{"
+        "213")
+      (vec "denial drops the rest of the batch" "AMUIKitHost.m"
+        "        deliverReceipt(weakSelf, deny ? AM_EV_EFFECT_RESULT : AM_EV_TIMER, eid, codeEpoch, deny, nil, 0, 0, 3);\n      });\n      continue;\n    }"
+        "        deliverReceipt(weakSelf, deny ? AM_EV_EFFECT_RESULT : AM_EV_TIMER, eid, codeEpoch, deny, nil, 0, 0, 3);\n      });\n      break;\n    }"
+        "212")
+      (vec "TouchKit takes the view epoch that the drain started" "AMTouchKitAdapter.h"
+        "  [self tkFlushPendingInput];\n  if (!"
+        "  [self tkFlushPendingInput];\n  at = ((uint64_t)am_ios_host_view_epoch(self.alienHost) << 32 | am_ios_host_frame_seq(self.alienHost));\n  if (!"
+        "25")
+      (vec "batch stops at turn 257" "AMUIKitHost.m"
+        "    if (!er) continue;\n    uint32_t eid"
+        "    static int turns; if (++turns > 256) break;\n    if (!er) continue;\n    uint32_t eid"
+        "212")
+      (vec "second answer of a service sent" "AMUIKitHost.m"
+        "        if (completed) return;\n"
+        ""
+        "215")))
+
+  (def- rows-6 () -> (list (vec str))
+    (list
+      (vec "focus of a field that does not wait" "AMUIKitHost.m"
+        "(!direct && vc->_pendingFocus != n)"
+        "(!direct && !vc->_pendingFocus)"
+        "224")
+      (vec "focus retry needs a window" "AMUIKitHost.m"
+        "  if (direct && vc->_pendingFocus == n) {"
+        "  if (direct && vc->_pendingFocus == n && tf.window) {"
+        "222")
+      (vec "focus retry only without a window" "AMUIKitHost.m"
+        "  if (direct && vc->_pendingFocus == n) {"
+        "  if (direct && want && !tf.window) {"
+        "222")
+      (vec "focus retried for ever" "AMUIKitHost.m"
+        "{ focusIfDesired(owner, wn, NO); }"
+        "{ focusIfDesired(owner, wn, YES); }"
+        "223")
+      (vec "focus taken by a window change" "AMUIKitHost.m"
+        "  if (action == 1) [tf resignFirstResponder];"
+        "  if (!want && tf.isFirstResponder) [tf resignFirstResponder];"
+        "227")
+      (vec "focused field still waits" "AMUIKitHost.m"
+        "vc->_pendingFocus = tf.isFirstResponder ? nil : n;"
+        "vc->_pendingFocus = nil;"
+        "221")
+      (vec "byte order mark kept" "AMUIKitHost.m"
+        "b = bom ? s + 3 : s;"
+        "b = s;"
+        "231")
+      (vec "byte order mark misread" "AMUIKitHost.m"
+        "s[2] == 0xBF ?"
+        "s[2] == 0xBE ?"
+        "231")
+      (vec "byte order mark counted" "AMUIKitHost.m"
+        "(uint16_t)(z - bom) : 0;"
+        "(uint16_t)z : 0;"
+        "231")
+      (vec "role from bytes that are not UTF-8" "AMUIKitHost.m"
+        "bl = x.length ? (uint16_t)(z - bom) : 0;"
+        "bl = (uint16_t)(z - bom);"
+        "233")
+      (vec "role before the byte order mark" "AMUIKitHost.m"
+        "am_uikit_s_a11y_role(b, bl)"
+        "am_uikit_s_a11y_role(s, z)"
+        "231")))
+
+  (def- rows-7 () -> (list (vec str))
+    (list
+      (vec "deep link gate gone" "AMUIKitHost.m"
+        "if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;"
+        "if (!_alienHost || !host) return NO;"
+        "235")
+      (vec "deep link without a list admitted" "AMUIKitHost.m"
+        "if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;"
+        "if (!_alienHost || !host || (_allowedDeepLinkHostSet && ![_allowedDeepLinkHostSet containsObject:host])) return NO;"
+        "235")
+      (vec "deep link with an empty list admitted" "AMUIKitHost.m"
+        "if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;"
+        "if (!_alienHost || !host || !_allowedDeepLinkHostSet || (_allowedDeepLinkHostSet.count && ![_allowedDeepLinkHostSet containsObject:host])) return NO;"
+        "236")
+      (vec "deep link asks the image list" "AMUIKitHost.m"
+        "if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;"
+        "if (!_alienHost || !host || ![_allowedImageHostSet containsObject:host]) return NO;"
+        "235")
+      (vec "deep link host only has to be named" "AMUIKitHost.m"
+        "if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;"
+        "if (!_alienHost || !host || !_allowedDeepLinkHostSet.count) return NO;"
+        "237")
+      (vec "deep link read before the gate" "AMUIKitHost.m"
+        "if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;"
+        "NSUInteger early = url.absoluteString.length; if (!_alienHost || !host || !early || ![_allowedDeepLinkHostSet containsObject:host]) return NO;"
+        "235")
+      (vec "deep link list kept when it is taken away" "AMUIKitHost.m"
+        "_allowedDeepLinkHostSet = hosts ? [NSSet setWithArray:hosts] : nil;"
+        "if (hosts) _allowedDeepLinkHostSet = [NSSet setWithArray:hosts];"
+        "235")
+      (vec "deep link left in the queue" "AMUIKitHost.m"
+        "  (void)am_ios_host_drain_deep_link(_alienHost, 0);\n"
+        ""
+        "238")
+      (vec "deep link effects left behind" "AMUIKitHost.m"
+        "  (void)am_ios_host_drain_deep_link(_alienHost, 0);\n  [self dispatchCommittedEffects];"
+        "  (void)am_ios_host_drain_deep_link(_alienHost, 0);"
+        "238")
+      (vec "deep link route is always the root" "AMUIKitHost.m"
+        "const uint8_t *path = sl ? rb + sl : (const uint8_t *)\"/\";\n  size_t pathLen = sl ? rd.length - (size_t)sl : 1U;"
+        "const uint8_t *path = (const uint8_t *)\"/\";\n  size_t pathLen = 1U;"
+        "239")
+      (vec "haptic styles swapped" "AMUIKitHost.m"
+        "{UIImpactFeedbackStyleLight, UIImpactFeedbackStyleMedium,\n                                             UIImpactFeedbackStyleHeavy}"
+        "{UIImpactFeedbackStyleLight, UIImpactFeedbackStyleHeavy,\n                                             UIImpactFeedbackStyleMedium}"
+        "217")
+      (vec "selection sent as an impact" "AMUIKitHost.m"
+        "if (ec[3] == 3) [["
+        "if (ec[3] > 3) [["
+        "217")
+      (vec "timer delay in nanoseconds" "AMUIKitHost.m"
+        "ec[3] * NSEC_PER_MSEC"
+        "ec[3]"
+        "218")
+      (vec "first batch queued" "AMUIKitHost.m"
+        "if (++_effectBatches == 1) run();"
+        "if (++_effectBatches == 0) run();"
+        "217")
+      (vec "nested batch run at once" "AMUIKitHost.m"
+        "if (++_effectBatches == 1) run();\n  else dispatch_async(dispatch_get_main_queue(), run);"
+        "++_effectBatches;\n  run();"
+        "240")
+      (vec "finished batch still counted" "AMUIKitHost.m"
+        "@finally { --vc->_effectBatches; }"
+        "@finally { }"
+        "217")
+      (vec "busy receipt retried for ever" "AMUIKitHost.m"
+        "flags, retries - 1);"
+        "flags, retries);"
+        "243")
+      (vec "busy receipt dropped" "AMUIKitHost.m"
+        "if (retries) dispatch_async("
+        "if (retries > 3) dispatch_async("
+        "243")
+      (vec "late answer handled off the main thread" "AMUIKitHost.m"
+        "  if ([NSThread isMainThread]) callback();\n  else dispatch_async(dispatch_get_main_queue(), callback);"
+        "  callback();"
+        "246")))
+
+  (def- rows-8 () -> (list (vec str))
+    (list
+      (vec "empty URI clears an icon" "AMUIKitHost.m"
+        "(n.isIcon ? 2 : 0) | (uri && am_ios"
+        "(uri && am_ios"
+        "129")
+      (vec "symbols share the photo cache" "AMUIKitHostChrome.h"
+        "if (!sfCache) sfCache = newCache(64, nil);"
+        "if (!sfCache) sfCache = photoAssetCache();"
+        "126")
+      (vec "symbols never cached" "AMUIKitHostChrome.h"
+        "  if (tmpl) [sfCache setObject:tmpl forKey:key];\n"
+        ""
+        "126")
+      (vec "burst role at icon size" "AMUIKitHostChrome.h"
+        "sfTemplate(@\"heart.fill\", YES)"
+        "sfTemplate(@\"heart.fill\", NO)"
+        "2")
+      (vec "burst icon at icon size" "AMUIKitHost.m"
+        "sfTemplate(key, CHROME_ID(n) == AMC_HEART_BURST)"
+        "sfTemplate(key, NO)"
+        "2")
+      (vec "icon keeps the photo's clipping" "AMUIKitHost.m"
+        "iv.clipsToBounds = n->_clips = !n.isIcon;"
+        "iv.clipsToBounds = n->_clips = YES;"
+        "125")
+      (vec "icon without a tint" "AMUIKitHost.m"
+        "  iv.tintColor = !n.isIcon ? nil : chromeTint"
+        "  iv.tintColor = n.isIcon ? nil : chromeTint"
+        "125")
+      (vec "named image not cached" "AMUIKitHost.m"
+        "  if (named) cachePhoto(named, k);\n"
+        ""
+        "123")
+      (vec "same image written again" "AMUIKitHost.m"
+        "(iv.image != hit || iv.layer.contents == nil));"
+        "1);"
+        "124")
+      (vec "dropped layer contents stay empty" "AMUIKitHost.m"
+        "(iv.image != hit || iv.layer.contents == nil));"
+        "iv.image != hit);"
+        "124")
+      (vec "missing asset leaves the old image" "AMUIKitHost.m"
+        "((hit || clearOnMiss) &&"
+        "(hit &&"
+        "130")
+      (vec "file photo taken from the named images" "AMUIKitHost.m"
+        "loadBundledImageOffMain(vc, n, iv, key, (r & 7) == 2);"
+        "loadBundledImageOffMain(vc, n, iv, key, YES);"
+        "133")
+      (vec "superseded image delivered" "AMUIKitHost.m"
+        "n.imageRequestGen == gen ? n : nil;"
+        "gen ? n : nil;"
+        "36")
+      (vec "placeholder covers the image" "AMUIKitHost.m"
+        "(!placeholder || (!siv.image && !sn.isIcon &&"
+        "(!placeholder || (!sn.isIcon &&"
+        "40")
+      (vec "replaced placeholder shown" "AMUIKitHost.m"
+        "!sn.isIcon && [sn.imagePlaceholder isEqualToString:key])"
+        "!sn.isIcon)"
+        "39")
+      (vec "next photos not fetched" "AMUIKitHost.m"
+        "  if (decodeBundledOffMain(vc, n, assetKey, NO)) prefetchBundledPhotoSiblings(assetKey);"
+        "  (void)decodeBundledOffMain(vc, n, assetKey, NO);"
+        "195")
+      (vec "image without a list downloaded" "AMUIKitHost.m"
+        "if (!url.host || ![vc.allowedImageHostSet containsObject:url.host]) {"
+        "if (!url.host || (vc.allowedImageHostSet && ![vc.allowedImageHostSet containsObject:url.host])) {"
+        "197")
+      (vec "image from any host downloaded" "AMUIKitHost.m"
+        "if (!url.host || ![vc.allowedImageHostSet containsObject:url.host]) {"
+        "if (!url.host || !vc.allowedImageHostSet) {"
+        "197")
+      (vec "cached image shown before the gate" "AMUIKitHost.m"
+        "  if (!url.host || ![vc.allowedImageHostSet containsObject:url.host]) {"
+        "  UIImage *early = [photoAssetCache() objectForKey:x];\n  if (early) { iv.image = early; return; }\n  if (!url.host || ![vc.allowedImageHostSet containsObject:url.host]) {"
+        "197")
+      (vec "download shown without its checks" "AMUIKitHost.m"
+        "if (err || sc != 200 || dl == 0 || dl > (4U << 20) || !am_uikit_s_img_gate(data.bytes, (int64_t)dl, 0, sc, 0))"
+        "if (err || dl == 0)"
+        "33")
+      (vec "failed download shown" "AMUIKitHost.m"
+        "if (err || sc != 200"
+        "if (sc != 200"
+        "33")
+      (vec "download of a huge image shown" "AMUIKitHost.m"
+        "        if (cost <= 0) return;\n"
+        ""
+        "33")
+      (vec "cached download fetched again" "AMUIKitHost.m"
+        "  if (cached) { iv.image = cached; return; }\n"
+        ""
+        "35")
+      (vec "old download not cancelled" "AMUIKitHost.m"
+        "  [n.imageTask cancel];\n"
+        ""
+        "36")
+      (vec "redirect to any host followed" "AMUIKitHost.m"
+        " && u.host &&\n            [self.controller.allowedImageHostSet containsObject:u.host];"
+        ";"
+        "1")
+      (vec "redirect without https followed" "AMUIKitHost.m"
+        "ud && am_ios_valid_image_uri(ud.bytes, ud.length) &&\n            (am_uikit_s_img_src(ud.bytes, (int64_t)ud.length, 5, 0) & 7) == 5 && u.host"
+        "ud && u.host"
+        "1")))
+
+  (def- rows-9 () -> (list (vec str))
+    (list
+      (vec "second mount of a hosted view" "AMUIKitHost.m"
+        "if (n.nativeMounted || !n.nativeKind.length) return;"
+        "if (!n.nativeKind.length) return;"
+        "209")
+      (vec "no mount after a destroy" "AMUIKitHost.m"
+        "  n.nativeMounted = NO;\n"
+        ""
+        "210")
+      (vec "missing update block called" "AMUIKitHost.m"
+        "    if (!f.updateBlock) return AM_OK;\n"
+        ""
+        "crash")
+      (vec "missing update block takes the label back" "AMUIKitHost.m"
+        "if (!f.updateBlock) return AM_OK;"
+        "if (!f.updateBlock) { nameHosted(n, nil); return AM_OK; }"
+        "219")
+      (vec "icon with a role stays passive" "AMUIKitHost.m"
+        "(n.isIcon && !n->_role ? 1 : 2)"
+        "(n.isIcon ? 1 : 2)"
+        "228")
+      (vec "icon without a role active" "AMUIKitHost.m"
+        "(n.isIcon && !n->_role ? 1 : 2)"
+        "2"
+        "139")
+      (vec "disabled field takes the focus" "AMUIKitHost.m"
+        "visible = tf.window && tf.enabled;"
+        "visible = tf.window != nil;"
+        "229")
+      (vec "refresh control made again" "AMUIKitHost.m"
+        "ev == AM_EV_REFRESH && n.refreshControl, gc)"
+        "0, gc)"
+        "249")
+      (vec "refresh control kept without a handler" "AMUIKitHost.m"
+        "((UIScrollView *)n.view).refreshControl = n.refreshControl = nil;"
+        "n.refreshControl = nil;"
+        "250")
+      (vec "alert animated against the motion rule" "AMUIKitHostPresent.h"
+        "  if (!animate) return;\n"
+        ""
+        "252")
+      (vec "alert never animated" "AMUIKitHostPresent.h"
+        "  if (!animate) return;\n"
+        "  return;\n"
+        "252")))
+
+  (def- rows-10 () -> (list (vec str))
+    (list
+      (vec "image trait gone" "AMUIKitHost.m"
+        "UIAccessibilityTraitButton, UIAccessibilityTraitImage,\n"
+        "UIAccessibilityTraitButton, 0,\n"
+        "136")
+      (vec "updates-frequently trait gone" "AMUIKitHost.m"
+        "UIAccessibilityTraitUpdatesFrequently, UIAccessibilityTraitSearchField,"
+        "0, UIAccessibilityTraitSearchField,"
+        "136")
+      (vec "selected trait gone" "AMUIKitHost.m"
+        "UIAccessibilityTraitNotEnabled, UIAccessibilityTraitSelected};"
+        "UIAccessibilityTraitNotEnabled, 0};"
+        "137")
+      (vec "disabled property unheard" "AMUIKitHost.m"
+        "(PS_HAS(n, AM_PROP_ENABLED) && !PS_VAL(n, AM_PROP_ENABLED)) ||"
+        "0 ||"
+        "138")
+      (vec "caption on a hidden parent" "AMUIKitHost.m"
+        "(plan & 1) && name.length ? name : n->_label;"
+        "name.length ? name : n->_label;"
+        "144")
+      (vec "hosted view not added" "AMUIKitHost.m"
+        "  [n.view addSubview:hv];\n"
+        ""
+        "174")
+      (vec "native config not kept" "AMUIKitHost.m"
+        "    n.nativeConfig = x;\n"
+        "    n.nativeConfig = x; n.nativeConfig = nil;\n"
+        "209")
+      (vec "missing hosted view destroyed" "AMUIKitHost.m"
+        "  if (!hv) return;\n  nameHosted(n, nil);"
+        "  nameHosted(n, nil);"
+        "164")
+      (vec "default bar over chrome:nav" "AMUIKitHostPresent.h"
+        "if (!nav || !nodeHasChromeNav(n))"
+        "if (1)"
+        "165")
+      (vec "default bar over a child's chrome:nav" "AMUIKitHostPresent.h"
+        "    if (CHROME_ID(c) == AMC_NAV)\n      return YES;\n"
+        ""
+        "165")))
+
+  ;; Every fault of the presentation, accessibility, node map, effect, focus, deep-link and image code.
+  (def objc-faults () -> (list (vec str))
+    (append (rows-1) (rows-2) (rows-3) (rows-4) (rows-5) (rows-6) (rows-7) (rows-8) (rows-9) (rows-10)))
+)

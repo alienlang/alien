@@ -7,7 +7,6 @@
   (import sh :as sh)
   (import str :as s)
   (import ios_leaf_s_common)
-  (import ios_uikit_leaf_s_fixtures_b :as ufxb)
   (export wrapper-check)
 
   ;; Compile the Alien driver once into wd. It calls the mock library by its C symbols, so a mutant mock object is
@@ -58,7 +57,7 @@
            (srcs (list (driver-obj root wd) (sh/path-join dir "am_ios_reconciler.c")))
            (cr (sh/exec-cmd (cons cc (append flags (append (list "-Wl,--gc-sections,--wrap=free,--defsym=__wrap_free=touch_count_free") (append inc
                                      (append srcs (append objs (list "-lpthread" "-lm" "-o" exe))))))) "")))
-      (if (fx= (at cr 0) 0) (ufxb/mutant-run-raw (list exe)) (list 0 "" (at cr 2)))))
+      (if (fx= (at cr 0) 0) (run-raw (list exe)) (list 0 "" (at cr 2)))))
 
   ;; Compile leaf source `src` to `o`; true when it was tried. A leaf that does not compile leaves no object to link.
   (def- leaf-build ((root str) (dir str) (src str) (o str)) -> bool (!fs !exec)

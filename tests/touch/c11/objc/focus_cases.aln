@@ -1,0 +1,72 @@
+;;; tests/touch/c11/objc/focus_cases.aln -- Which text field gets the keyboard, and which bytes name an accessibility role.
+
+(module objc.focus_cases
+  (import objc.model :as m)
+  (import objc.probe :as p)
+  (import touch_ffi_core :as fc)
+  (export focus-cases)
+
+  ;; ---- Focus ----
+
+  ;; Property 32 of node n is AM_PROP_FOCUSED. `want!` stores it as ui_i32 does and then focuses.
+  (def- want! ((vc int) (n int) (on i64)) -> i64 !ffi (fc/wr-u32! (m/ivar n "_ps") 128 on) (p/set-focus vc n 1))
+  (def- pending ((vc int)) -> int !ffi (ffi-read-u64 (m/ivar vc "_pendingFocus") 0))
+  (def- focused? ((n int)) -> bool !ffi (= (p/get (p/get n "view") "isFirstResponder") 1))
+  (def- set-view! ((n int) (key str) (v int)) -> i64 !ffi (m/put! (p/get n "view") key v))
+
+  ;; A field that refuses the keyboard (how 1), or loses its window over it (2), waits and gets one retry from the main queue, but the
+  ;; retry never queues another. A later call for the waiting field works, and one for any other field does nothing.
+  (def- refused ((vc int) (n int) (other int) (how i64)) -> i64 (!io !ffi)
+    (set-view! n "refuses" how)
+    (want! vc n 1) (p/ck! 221 (and (not (focused? n)) (= (pending vc) n)))
+    (if (= how 2) (set-view! n "attached" 1) 0)
+    (set-view! n "refuses" 1) (p/ck! 222 (>= (m/pump!) 0))
+    (p/ck! 223 (and (= (m/pump!) -1) (= (pending vc) n) (not (focused? n))))
+    (set-view! n "refuses" 0) (fc/wr-u32! (m/ivar other "_ps") 128 1)
+    (p/set-focus vc other 0) (p/ck! 224 (and (not (focused? other)) (= (pending vc) n)))
+    (p/set-focus vc n 0) (p/ck! 225 (and (focused? n) (= (pending vc) 0) (= (m/pump!) -1)))
+    (want! vc n 0) (p/ck! 226 (and (not (focused? n)) (= (pending vc) 0))))
+
+  (def- focus () -> i64 (!io !ffi)
+    (let* ((vc (p/new-vc "AMUIKitViewController" 0)) (a (p/node 6 "UIView")) (b (p/node 6 "UIView")))
+      (set-view! a "attached" 1) (set-view! b "attached" 1)
+      (want! vc a 1) (p/ck! 220 (and (focused? a) (= (pending vc) 0) (= (m/pump!) -1)))
+      (want! vc a 0) (p/ck! 226 (not (focused? a)))
+      (refused vc a b 1) (refused vc a b 2)
+      ;; A disabled field in a window waits until it is enabled.
+      (set-view! a "enabled" 0) (want! vc a 1) (m/pump!) (p/ck! 229 (and (not (focused? a)) (= (pending vc) a)))
+      (set-view! a "enabled" 1) (p/set-focus vc a 0) (p/ck! 229 (focused? a)) (want! vc a 0)
+      ;; Only a property write takes the keyboard away. While a field waits, a call for a change of window must not.
+      (set-view! a "refuses" 1) (want! vc a 1) (m/pump!)
+      (set-view! a "isFirstResponder" 1) (fc/wr-u32! (m/ivar a "_ps") 128 0) (p/set-focus vc a 0)
+      (p/ck! 227 (and (focused? a) (= (pending vc) 0)))
+      (m/release! a) (m/release! b) (m/release! vc)))
+
+  ;; ---- Roles ----
+
+  ;; SDK role row that `text` names, plus 10000 for each byte that the leaves get to read. One byte order mark before the text does
+  ;; not count, and text that is not UTF-8 (after byte `last`) is empty.
+  (def- role-of ((text str) (bom i64) (last i64)) -> i64 (!io !ffi)
+    (let* ((n (len text)) (buf (fc/xalloc 32)) (d (p/node 4 "UILabel")) (s (fc/alloc-bytes-from-str text)))
+      (put-marks buf 0 bom)
+      (ffi-memcpy (ffi-ptr-add buf (* 3 bom)) s n)
+      (if (< last 0) 0 (fc/wr-u8! buf (+ (* 3 bom) n) last))
+      (let* ((data (p/ask (m/class-of "NSData") "dataWithBytes:length:" buf 32 0 0)) (bytes (p/set-role d data (+ (* 3 bom) n (if (< last 0) 0 1))))
+             (r (+ (* 10000 bytes) (ffi-read-u8 (m/ivar d "_role") 0)))) (m/release! d) (fc/xfree s) (fc/xfree buf) r)))
+  (def- put-marks ((buf int) (i i64) (n i64)) -> i64 !ffi
+    (if (= i n) 0
+      (progn (fc/wr-u8! buf (* 3 i) 239) (fc/wr-u8! buf (+ (* 3 i) 1) 187) (fc/wr-u8! buf (+ (* 3 i) 2) 191) (put-marks buf (+ i 1) n))))
+  (def- roles () -> i64 (!io !ffi)
+    (p/ck! 230 (and (= (role-of "button" 0 -1) 60001) (= (role-of "link" 0 -1) 40004) (= (role-of "text" 0 -1) 40005) (= (role-of "search" 0 -1) 60007)
+                    (= (role-of "header" 0 -1) 60003) (= (role-of "image" 0 -1) 50002) (= (role-of "progressbar" 0 -1) 110006) (= (role-of "card" 0 -1) 40000) (= (role-of "" 0 -1) 0)))
+    (p/ck! 231 (and (= (role-of "button" 1 -1) 60001) (= (role-of "link" 1 -1) 40004) (= (role-of "progressbar" 1 -1) 110006)))
+    (p/ck! 232 (and (= (role-of "button" 2 -1) 90000) (= (role-of "" 1 -1) 0)))
+    (p/ck! 233 (= (role-of "button" 0 255) 0)))
+
+  (def focus-cases () -> i64 (!io !ffi)
+    (let ((none (m/live)) (mark (m/pool-push)))
+      (focus) (roles) (m/pool-pop! mark)
+      (p/ck! 234 (= (m/live) none))
+      (print "[PASS] UIKit host focus and roles: refused, detached and queued fields, byte order marks")
+      0))
+)

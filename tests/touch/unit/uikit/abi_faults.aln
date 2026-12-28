@@ -1,0 +1,93 @@
+;;; Faults under the native UIKit probe (tests/touch/c11/uikit/ios_uikit_boundary.aln). host_replay.aln plants each one, links the probe again
+;;; and runs the part that covers it.
+(module uikit.abi_faults
+  (export event-faults slice-faults)
+
+  ;; (description, source file, text at its only site, faulty text, check that has to fail) in what the host's C API answers, and in the
+  ;; events that it sends.
+  (def event-faults () -> (list (vec str))
+    (list
+      (vec "send_gesture a1 / a2 order" "am_ios_reconciler_events.h"
+        "a[0], a[1], a[2], a[3], NULL, 0);"
+        "a[0], a[2], a[1], a[3], NULL, 0);"
+        "82")
+      (vec "send_gesture a4" "am_ios_reconciler_events.h"
+        "a[0], a[1], a[2], a[3], NULL, 0);"
+        "a[0], a[1], a[2], 0, NULL, 0);"
+        "82")
+      (vec "send_gesture velocity" "am_ios_reconciler_events.h"
+        "a[0], a[1], a[2], a[3], NULL, 0);"
+        "a[0], INT64_C(1) << 32 | (uint32_t)a[1], a[2], a[3], NULL, 0);"
+        "88")
+      (vec "send_pan velocity" "am_ios_reconciler_events.h"
+        "INT64_C(1) << 32 | "
+        ""
+        "82")
+      (vec "send_gesture refresh admitted" "am_ios_reconciler_events.h"
+        "1U << AM_EV_REFRESH |"
+        "0U |"
+        "81")
+      (vec "send_gesture double tap admitted" "am_ios_reconciler_events.h"
+        " | 1U << AM_EV_DOUBLE_TAP;"
+        ";"
+        "81")
+      (vec "send_gesture scroll refused" "am_ios_reconciler_events.h"
+        "const uint32_t evs = 1U << AM_EV_TAP |"
+        "const uint32_t evs = 1U << AM_EV_SCROLL | 1U << AM_EV_TAP |"
+        "81")
+      (vec "send_gesture event bound" "am_ios_reconciler_events.h"
+        "ev > AM_EV_KIND_MAX_UI || !((evs >> ev) & 1U)"
+        "!((evs >> (ev & 31)) & 1U)"
+        "84")
+      (vec "send_gesture arguments before owner" "am_ios_reconciler_events.h"
+        "  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n  if (!a ||"
+        "  if (!a) return AM_ERR_INVALID;\n  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n  if ("
+        "53")
+      (vec "read_effects clears its output first" "am_ios_reconciler_events.h"
+        "int am_ios_host_read_effects(AmIosHost *h, const uint8_t **b, uint32_t *n) { int rc"
+        "int am_ios_host_read_effects(AmIosHost *h, const uint8_t **b, uint32_t *n) { if (h) *b = NULL, *n = 0; int rc"
+        "53")
+      (vec "read_effects clears its output without a host" "am_ios_reconciler_events.h"
+        "int am_ios_host_read_effects(AmIosHost *h, const uint8_t **b, uint32_t *n) { int rc"
+        "int am_ios_host_read_effects(AmIosHost *h, const uint8_t **b, uint32_t *n) { if (!h) *n = 0; int rc"
+        "42")
+      (vec "load_bytecode input before owner" "am_ios_reconciler.c"
+        "{ int rc = host_ready_guard(h, b && n); return rc != AM_OK ? rc : am_app_load_bytecode(h->app, b, n); }"
+        "{ int rc = h && b && n ? host_ready_guard(h, true) : AM_ERR_INVALID; return rc != AM_OK ? rc : am_app_load_bytecode(h->app, b, n); }"
+        "53")
+      (vec "load_bytecode empty input" "am_ios_reconciler.c"
+        "host_ready_guard(h, b && n)"
+        "host_ready_guard(h, b || !n)"
+        "48")
+      (vec "varlist_window clears its output first" "am_ios_reconciler.c"
+        "  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n  if (!out) return AM_ERR_INVALID;\n"
+        "  if (h && out) *out = (AmVarListWindow){0};\n  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n  if (!out) return AM_ERR_INVALID;\n"
+        "53")
+      (vec "varlist_window output before owner" "am_ios_reconciler.c"
+        "  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n  if (!out) return AM_ERR_INVALID;\n"
+        "  if (!out) return AM_ERR_INVALID;\n  int rc = owner_status(h);\n  if (rc != AM_OK) return rc;\n"
+        "53")
+      (vec "no host reads as another thread" "am_ios_reconciler.c"
+        "return !h ? AM_ERR_INVALID : (on_owner_thread(h) ? AM_OK : AM_ERR_THREAD);"
+        "return h && on_owner_thread(h) ? AM_OK : AM_ERR_THREAD;"
+        "40")))
+
+  ;; (description, leaf, guard, faulty guard, number of the call in the probe). Without its guard a leaf answers wrongly or crashes. The
+  ;; image gate has a guard too, but its answer is the same without it, because img_magic_ok checks again.
+  (def slice-faults () -> (list (vec str))
+    (list
+      (vec "image source" "am_uikit_s_img_src" "(slice-null? s)" "(= 0 1)" "0")
+      (vec "image signature" "am_uikit_s_img_magic_ok" "(slice-null? d)" "(= 0 1)" "1")
+      (vec "UTF-8 clamp" "am_uikit_s_utf8_clamp" "(slice-null? s)" "(= 0 1)" "3")
+      (vec "UTF-8 clamp, length below zero" "am_uikit_s_utf8_clamp" "(<= n 0)" "(= n 0)" "3")
+      (vec "UTF-8 clamp, limit below zero" "am_uikit_s_utf8_clamp" "(<= max_bytes 0)" "(= max_bytes 0)" "3")
+      (vec "chrome role" "am_uikit_s_chrome_bits" "(slice-null? r)" "(= 0 1)" "4")
+      (vec "accessibility role" "am_uikit_s_a11y_role" "(slice-null? s)" "(= 0 1)" "5")
+      (vec "deep link" "am_uikit_s_deep_link" "(slice-null? r)" "(= 0 1)" "6")
+      (vec "deep link host" "am_uikit_s_deep_route" "(slice-null? h)" "(= 0 1)" "7")
+      (vec "photo key" "am_uikit_s_photo_key" "(slice-null? k)" "(= 0 1)" "8")
+      (vec "next photo" "am_uikit_s_photo_next" "(slice-null? out)" "(= 0 1)" "9")
+      (vec "symbol name" "am_uikit_s_sf_symbol" "(slice-null? name)" "(= 0 1)" "10")
+      (vec "symbol output" "am_uikit_s_sf_symbol" "(slice-null? out)" "(= 0 1)" "11")
+      (vec "effect records" "am_uikit_s_amef_next" "(slice-null? b)" "(= 0 1)" "12")))
+)

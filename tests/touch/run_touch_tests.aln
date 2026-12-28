@@ -268,8 +268,12 @@
     (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f6c (+ f7 (+ f8 (+ f8b (+ f8c (+ f8d (+ f9 (+ f10 (+ f11
       (+ f12 (+ f13 f14)))))))))))))))))))
 
-;; Run a check. Exit 77 with its [SKIP] line means a tool is missing, and only that skip gets reported.
-(def- run-or-skip ((label str) (argv (list str)) (skip str)) -> i64 (!io !exec)
+;; True when `out` holds one of the lines in `skips`.
+(def- says-any? ((out str) (skips (list str))) -> bool
+  (and (not (null skips)) (or (s/contains out (car skips)) (says-any? out (cdr skips)))))
+
+;; Run a check. Exit 77 with one of its [SKIP] lines means a tool is missing, and only those skips get reported.
+(def- run-or-skip ((label str) (argv (list str)) (skips (list str))) -> i64 (!io !exec)
   (let* ((_ (print (cat "\n=== " label " ===")))
          (r (sh/exec-timed argv ""))
          (rc (at r 0))
@@ -280,7 +284,7 @@
     (if (> (len err) 0) (print-err err) nil)
     (cond
       ((= rc 0) (progn (print (cat "[PASS] " label " (" (str ms) " ms)")) 0))
-      ((and (= rc 77) (s/contains out skip)) 0)
+      ((and (= rc 77) (says-any? out skips)) 0)
       (t (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)")) 1)))))
 
 ;; Compile desktop JNI libraries and run both Java suites against dev and release.
@@ -424,7 +428,7 @@
          (f17 (if (and (= f1 0) (= f4 0))
                 (run-or-skip "Android host after R8 -Xcheck:jni"
                   (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/android/rules_test.aln" "--jni" dev-dir classes)
-                  "[SKIP] rules_test JVM run:") 1))
+                  (list "[SKIP] rules_test JVM run:")) 1))
          (f18 (if (= (+ f1 f2) 0)
                 (ig/run-ime (cat dir "/ime") javac java
                   (list (cat assets "/r15_textfield.ambc") (cat assets "/measure_resume.ambc") (cat assets "/insets_effect.ambc")
@@ -622,17 +626,6 @@
       "tests/touch/leaf_s/helpers/layout_wasm_entry.aln"
       "tests/touch/leaf_s/core_cases/host_checks.aln"
       "tests/touch/leaf_s/core_cases/replay_cross.aln"
-      "tests/touch/leaf_s/uikit_cases/driver_refs.aln"
-      "tests/touch/leaf_s/uikit_cases/driver_checks.aln"
-      "tests/touch/leaf_s/uikit_cases/driver_checks_b.aln"
-      "tests/touch/leaf_s/uikit_cases/parity.aln"
-      "tests/touch/leaf_s/uikit_cases/source_scans.aln"
-      "tests/touch/leaf_s/uikit_cases/effect_capacity.aln"
-      "tests/touch/leaf_s/uikit_fixtures/list_geometry.aln"
-      "tests/touch/leaf_s/uikit_fixtures/view_slots.aln"
-      "tests/touch/leaf_s/uikit_fixtures/presentation.aln"
-      "tests/touch/leaf_s/uikit_fixtures/image_routes.aln"
-      "tests/touch/leaf_s/uikit_fixtures/prop_write.aln"
       "tests/touch/run_touch_tests.aln"
       "tests/touch/touch_native_support.aln"
       "tests/touch/test_touch_cli.aln"
@@ -818,7 +811,6 @@
       "tests/touch/ios_sdk/uikit_double.aln"
       "tests/touch/leaf_s/ios_leaf_s_common.aln"
       "tests/touch/leaf_s/ios_tree_cases.aln"
-      "tests/touch/leaf_s/ios_publish/ios_publish_cases.aln"
       "tests/touch/leaf_s/ios_publish/ios_publish_host_cases.aln"
       "tests/touch/leaf_s/ios_publish/ios_publish_wrapper.aln"
       "tests/touch/leaf_s/ios_publish/ios_engine_cases.aln"
@@ -836,22 +828,43 @@
       "tests/touch/leaf_s/ios_scalar/receipt_lowering.aln"
       "tests/touch/leaf_s/ios_nsv_c_cases.aln"
       "tests/touch/leaf_s/ios_nsv_leaf_common.aln"
-      "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln"
-      "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln"
-      "tests/touch/leaf_s/uikit_fix_a/chrome_anim.aln"
-      "tests/touch/leaf_s/uikit_fix_a/gestures_lists.aln"
-      "tests/touch/leaf_s/uikit_fix_a/symbols_nav.aln"
       "tests/touch/leaf_s/uikit_fix_b/gesture_wire.aln"
       "tests/touch/leaf_s/uikit_fix_b/mock_mutants.aln"
-      "tests/touch/leaf_s/ios_uikit_parity_refs.aln"
-      "tests/touch/leaf_s/uikit_parity_mods/w13e_refs.aln"
-      "tests/touch/leaf_s/uikit_parity_mods/w13e_checks.aln"
-      "tests/touch/leaf_s/uikit_parity_mods/w13j.aln"
-      "tests/touch/leaf_s/uikit_parity_mods/math.aln"
-      "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln" "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_d.aln"
-      "tests/touch/leaf_s/uikit_fixtures_c/effects_accessibility.aln"
-      "tests/touch/leaf_s/uikit_fixtures_c/presentation_write.aln"
-      "tests/touch/leaf_s/uikit_fixtures_c/wave13t.aln"
+      "tests/touch/leaf_s/ios_view_pool_cases.aln"
+      "tests/touch/run_ios_uikit_native.aln"
+      "tests/touch/unit/test_ios_uikit_pure.aln"
+      "tests/touch/unit/ios_uikit_cases.als"
+      "tests/touch/unit/uikit/abi_faults.aln"
+      "tests/touch/unit/uikit/edge_cases.als"
+      "tests/touch/unit/uikit/grid_cases.als"
+      "tests/touch/unit/uikit/host_objc.aln"
+      "tests/touch/unit/uikit/host_pins.aln"
+      "tests/touch/unit/uikit/host_replay.aln"
+      "tests/touch/unit/uikit/leaf_faults.aln"
+      "tests/touch/unit/uikit/leaf_replay.aln"
+      "tests/touch/unit/uikit/objc_faults.aln"
+      "tests/touch/unit/uikit/objc_sdk.aln"
+      "tests/touch/unit/uikit/publish_cases.als"
+      "tests/touch/unit/uikit/publish_faults.aln"
+      "tests/touch/unit/uikit/source_contracts.aln"
+      "tests/touch/unit/uikit/source_replay.aln"
+      "tests/touch/unit/uikit/tally.aln"
+      "tests/touch/c11/objc/boot.als"
+      "tests/touch/c11/objc/deep_link_cases.aln"
+      "tests/touch/c11/objc/effect_cases.aln"
+      "tests/touch/c11/objc/focus_cases.aln"
+      "tests/touch/c11/objc/host_fixture.aln"
+      "tests/touch/c11/objc/image_cases.aln"
+      "tests/touch/c11/objc/label_cases.aln"
+      "tests/touch/c11/objc/model.aln"
+      "tests/touch/c11/objc/probe.aln"
+      "tests/touch/c11/objc/sheet_cases.aln"
+      "tests/touch/c11/objc/view_cases.aln"
+      "tests/touch/c11/threads/build.aln"
+      "tests/touch/c11/threads/host_contract.aln"
+      "tests/touch/c11/threads/owner.als"
+      "tests/touch/c11/uikit/ios_host_objc.aln"
+      "tests/touch/c11/uikit/ios_uikit_boundary.aln"
       "tests/touch/c11/test_ios_smoke.aln"
     "tests/touch/c11/ios_smoke_mods/support.aln"
     "tests/touch/c11/ios_smoke_mods/apps.aln"
@@ -925,7 +938,6 @@
       "tests/touch/leaf_s/helpers/load_fake_id2.als"
       "tests/touch/leaf_s/helpers/load_fake_missing.als"
       "tests/touch/leaf_s/helpers/load_fake_onload.als"
-      "tests/touch/leaf_s/helpers/ios_uikit_leaf_s_parity_fixtures.aln"
       "tests/touch/leaf_s/helpers/jvm_startup.aln"
       "tests/touch/fixtures/r15_textfield.aln"
       "tests/touch/fixtures/r72_mcache_thrash.aln"
@@ -2041,7 +2053,7 @@
 (def- kotlin-turn-runner-suite ((root str)) -> i64 (!io !exec)
   (run-or-skip "Generated Kotlin AlienTurnRunner queued close, errors, and interruption"
     (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_kotlin_turn_runner.aln" (cat root "/kotlin_turn_runner"))
-    "[SKIP] Kotlin AlienTurnRunner probe:"))
+    (list "[SKIP] Kotlin AlienTurnRunner probe:")))
 
 ;; Shard 1 (disjoint scratch root/phase0, cli, kotlin_turn_runner): Phase 0, Wave 1C, CLI, web bundler, Kotlin & host sources.
 (def- run-shard-1 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -2075,11 +2087,14 @@
          (f7 (ios-suite ios assets))
          (f7b (run "iOS Typed Alien-S reconciler leaf 7-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s.aln")))
-         (f7c (run "iOS Typed Alien-S UIKit leaf ABI, parity and mutation suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s_uikit.aln")))
+         (f7c (run-or-skip "iOS Typed Alien-S UIKit leaf ABI, parity and mutation suite"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s_uikit.aln" "--mutants")
+                (list "[SKIP] UIKit Objective-C: clang not found" "[SKIP] iOS native checks: requested C compiler not found")))
          (f7d (run "iOS SDK app on an Objective-C and UIKit double, with mutants"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/ios_sdk/test_ios_sdk_app.aln"))))
-    (+ f1 (+ f40 (+ f7 (+ f7b (+ f7c f7d)))))))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/ios_sdk/test_ios_sdk_app.aln")))
+         (f7e (run "iOS UIKit pure checks without a C compiler"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_ios_uikit_pure.aln"))))
+    (+ f1 (+ f40 (+ f7 (+ f7b (+ f7c (+ f7d f7e))))))))
 
 ;; Shard 5 (scratch root/android, wave3, studio, desktop): Android, Wave 3, Studio v12 and Desktop host.
 (def- run-shard-5 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)

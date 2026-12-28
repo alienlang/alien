@@ -1,0 +1,397 @@
+;;; UIKit ABI checks that require real pointers and a linked host: NULL slices, who may call the host, gesture bytes, effect capacity
+;;; and publication. host_replay.aln plants faults in the code under them.
+(import objc.host_fixture :as fx)
+(import threads.host_contract :as contract)
+(import touch_ffi_core :as fc)
+(import touch_ios_ffi :as ios)
+(import touch.ios_mock_ffi :as mf)
+(import touch_abi :only (abi-field abi-size abi-set call-member extern-abi))
+
+(extern-c img-src "am_uikit_s_img_src" ((p c-ptr) (n i64) (flags i64) (fit i64)) -> i64)
+(extern-c img-magic "am_uikit_s_img_magic_ok" ((p c-ptr) (n i64)) -> i64)
+(extern-c img-gate "am_uikit_s_img_gate" ((p c-ptr) (n i64) (mode i64) (a i64) (b i64)) -> i64)
+(extern-c utf8-clamp "am_uikit_s_utf8_clamp" ((p c-ptr) (n i64) (most i64)) -> i64)
+(extern-c chrome-bits "am_uikit_s_chrome_bits" ((p c-ptr) (n i64)) -> i64)
+(extern-c a11y-role "am_uikit_s_a11y_role" ((p c-ptr) (n i64)) -> i64)
+(extern-c deep-link "am_uikit_s_deep_link" ((p c-ptr) (n i64)) -> i64)
+(extern-c deep-route "am_uikit_s_deep_route" ((p c-ptr) (n i64) (h c-ptr) (hn i64)) -> i64)
+(extern-c photo-key "am_uikit_s_photo_key" ((p c-ptr) (n i64)) -> i64)
+(extern-c photo-next "am_uikit_s_photo_next" ((pk i64) (off i64) (out c-ptr) (n i64)) -> i64)
+(extern-c sf-symbol "am_uikit_s_sf_symbol" ((p c-ptr) (n i64) (burst i64) (out c-ptr) (room i64)) -> i64)
+(extern-c gesture "am_ios_host_send_gesture"
+  ;; The native u8 parameter occupies the low bits of this register; test values stay in 0..255.
+  ((h c-ptr) (ev i32) (id u32) (hd u32) (epoch u32) (args c-ptr) (ts u32)) -> i32)
+(extern-c effect-next "am_uikit_s_amef_next" ((b c-ptr) (n i64) (c c-ptr)) -> i64)
+(extern-c present "am_ios_s_present" ((b c-ptr) (n i64) (roots c-ptr) (entries c-ptr)) -> i64)
+(extern-c leaf-cases "cases_uk_hosted" ((m c-ptr)) -> i64)
+(extern-c event-write "am_ios_s_amev_write"
+  ((b c-ptr) (n i64) (text c-ptr) (len i64) (hdr c-ptr) (rec c-ptr)) -> i64)
+
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-abi host-create "am_ios_host_create")
+
+;; Report check `id` and exit with it unless `ok`.
+(def- ck! ((id i64) (ok bool)) -> i64 (!io !ffi)
+  (if ok 0 (progn (print-err (cat "UIKIT ABI FAIL " (str id))) (c-exit id) 1)))
+
+;; A safe Alien-S slice can't be NULL, so only these calls reach a leaf's NULL guard. Leaf `i` is named before its call, for a fault
+;; that crashes there. Each one has to refuse a NULL slice of any length, and a length below zero.
+(def- null-slice ((i i64) (b int) (cur int)) -> i64 (!io !ffi)
+  (let ((is (lambda ((name str) (got i64) (want i64)) -> bool
+              (or (= got want) (progn (print-err (cat name " answers " (str got) ", not " (str want))) nil)))))
+    (cond ((= i 0) (ck! 60 (and (is "img_src" (img-src 0 1 0 0) -1) (is "img_src" (img-src 0 0 0 0) 44) (is "img_src" (img-src b -1 0 0) -1))))
+          ((= i 1) (ck! 61 (and (is "img_magic_ok" (img-magic 0 16) 0) (is "img_magic_ok" (img-magic 0 0) 0) (is "img_magic_ok" (img-magic b -1) 0))))
+          ((= i 2) (ck! 62 (and (is "img_gate" (img-gate 0 16 0 200 0) 0) (is "img_gate" (img-gate b -1 0 200 0) 0))))
+          ((= i 3) (ck! 63 (and (is "utf8_clamp" (utf8-clamp 0 4 2) 0) (is "utf8_clamp" (utf8-clamp 0 0 4) 0) (is "utf8_clamp" (utf8-clamp b -1 4) 0) (is "utf8_clamp" (utf8-clamp b 4 -1) 0))))
+          ((= i 4) (ck! 64 (and (is "chrome_bits" (chrome-bits 0 11) 0) (is "chrome_bits" (chrome-bits 0 0) 0) (is "chrome_bits" (chrome-bits b -1) 0))))
+          ((= i 5) (ck! 65 (and (is "a11y_role" (a11y-role 0 5) 0) (is "a11y_role" (a11y-role 0 0) 0) (is "a11y_role" (a11y-role b -1) 0))))
+          ((= i 6) (ck! 66 (and (is "deep_link" (deep-link 0 9) -1) (is "deep_link" (deep-link 0 0) -1) (is "deep_link" (deep-link b -1) -1))))
+          ((= i 7) (ffi-write-i64 b 0 3400000511170344040)
+                   (ck! 67 (and (is "deep_route" (deep-route b 9 0 1) -1) (is "deep_route" (deep-route b 8 0 0) 0) (is "deep_route" (deep-route 0 9 b 1) -1))))
+          ((= i 8) (ck! 68 (and (is "photo_key" (photo-key 0 8) -1) (is "photo_key" (photo-key 0 0) -1) (is "photo_key" (photo-key b -1) -1))))
+          ((= i 9) (ck! 69 (and (is "photo_next" (photo-next 4294967303 0 0 16) -1) (is "photo_next" (photo-next 4294967303 0 b -1) -1))))
+          ((= i 10) (ck! 70 (and (is "sf_symbol" (sf-symbol 0 1 0 b 32) -1) (is "sf_symbol" (sf-symbol 0 0 0 b 32) 335872008))))
+          ((= i 11) (ck! 71 (and (is "sf_symbol" (sf-symbol b 1 0 0 32) -1) (is "sf_symbol" (sf-symbol b -1 0 b 32) -1))))
+          ((= i 12) (ck! 72 (and (is "amef_next" (effect-next 0 16 cur) -1) (is "amef_next" (effect-next b -1 cur) -1))))
+          (t 0))))
+(def- null-slices ((i i64) (b int) (cur int)) -> i64 (!io !ffi)
+  (if (= i 13) (progn (print "[PASS] UIKit NULL slices: 12 leaves refuse them") 0) (progn (null-slice i b cur) (null-slices (+ i 1) b cur))))
+
+;; The answers of the leaves to the n bytes at b, folded into one number. An effect batch is read to its end.
+(def- answers ((b int) (n i64) (cur int) (out int)) -> i64 !ffi
+  (let ((mix (lambda ((h i64) (v i64)) -> i64 (mod (+ (* h 31) (mod v 1000003)) 1000003))))
+    (ffi-memset cur 0 56)
+    (let* ((h (funcall mix (funcall mix (funcall mix 7 (img-src b n 0 0)) (img-src b n 5 2)) (img-magic b n)))
+           (h1 (funcall mix (funcall mix (funcall mix h (utf8-clamp b n (- n 1))) (utf8-clamp b n (+ n 1))) (chrome-bits b n)))
+           (h2 (funcall mix (funcall mix (funcall mix h1 (a11y-role b n)) (deep-link b n)) (photo-key b n))))
+      (funcall mix (funcall mix h2 (records b n cur 0)) (present b n out (ffi-ptr-add out 32))))))
+(def- records ((b int) (n i64) (cur int) (h i64)) -> i64 !ffi
+  (let ((r (effect-next b n cur)))
+    (if (< r 0) h (records b n cur (mod (+ (* h 31) r (mod (fc/rd-i64-fx cur 24) 1000003)) 1000003)))))
+
+;; Give the leaves the first n bytes of `from` in a heap block of just that size, for every n, so that Memcheck reports a read past the
+;; end. The answers must also be those for the same bytes with others after them.
+(def- cut-inputs ((from int) (n i64) (total i64) (wide int) (cur int) (out int)) -> i64 (!io !ffi)
+  (if (> n total) 0
+    (let ((b (fc/xalloc n)))
+      (ffi-memcpy b from n) (ffi-memset wide 1 64) (ffi-memcpy wide from n)
+      (ck! 73 (= (answers b n cur out) (answers wide n cur out)))
+      (fc/xfree b)
+      (cut-inputs from (+ n 1) total wide cur out))))
+(def- cut-texts ((texts (list str)) (wide int) (cur int) (out int)) -> i64 (!io !ffi)
+  (if (null texts) 0
+    (let ((s (fc/alloc-bytes-from-str (car texts))))
+      (cut-inputs s 1 (len (car texts)) wide cur out) (fc/xfree s)
+      (cut-texts (cdr texts) wide cur out))))
+;; Bytes given as 64-bit words: an effect batch of a timer, a haptic and a service, a PNG up to its data chunk, and a stack of two screens.
+(def- put-words ((p int) (i i64) (ws (list i64))) -> int !ffi (if (null ws) p (progn (ffi-write-i64 p (* 8 i) (car ws)) (put-words p (+ i 1) (cdr ws)))))
+(def- check-cut-inputs () -> i64 (!io !ffi)
+  (let ((wide (fc/xalloc 128)) (cur (fc/xalloc 56)) (out (fc/xalloc 288)) (p (fc/xalloc 64)))
+    (cut-texts (list "icon:heart" "bundle:///a" "https://a.b/c" "chrome:heart_burst" "progressbar" "photo_0123" "A\xC3\xA9") wide cur out)
+    (cut-inputs (put-words p 0 (list 1178946881 3 5 8589934593 77309411329 1099511628034 12884901894 725361664)) 1 60 wide cur out)
+    (cut-inputs (put-words p 0 (list 727905341920923785 5927942488114331648 0 0 5279152998137593856 84)) 1 45 wide cur out)
+    (fc/xfree p)
+    (let ((two (fc/xalloc 26)))
+      (ffi-memset two 0 26) (fc/wr-u8! two 0 2) (fc/wr-u8! two 1 7) (fc/wr-u8! two 5 1) (fc/wr-u8! two 9 1) (fc/wr-u8! two 10 3)
+      (fc/wr-u8! two 15 8) (fc/wr-u8! two 19 2) (fc/wr-u8! two 23 2)
+      (cut-inputs two 1 26 wide cur out)
+      (ck! 74 (= (present two 26 out (ffi-ptr-add out 32)) 2))
+      (fc/xfree two))
+    (fc/xfree out) (fc/xfree cur) (fc/xfree wide)
+    (print "[PASS] UIKit cut inputs: every length of 10 inputs in a heap block of its own")
+    0))
+
+;; Run every case of the leaves, with the 14000 publication scenarios, in one heap block.
+(def- check-leaf-cases () -> i64 (!io !ffi)
+  (let* ((m (fc/xalloc 172032)) (first (leaf-cases m)))
+    (if (= first 0) nil (print-err (cat "UIKit leaf check " (str first) " failed")))
+    (ck! 75 (= first 0))
+    (fc/xfree m)
+    (print "[PASS] UIKit leaf cases and 14000 publication scenarios on the heap")
+    0))
+
+;; The previous per-gesture dispatcher is the independent reference for the generic path.
+(def- send-reference ((h int) (ev i64) (id i64) (hd i64) (ep i64) (w (vec i64))) -> i64 !ffi
+  (let ((a (at w 0)) (b (at w 1)) (c (at w 2)) (vx (at w 3)) (vy (at w 4)) (ph (at w 5)))
+    (cond ((= ev 2) (ios/c-ios-send-tap h id hd ep 0))
+          ((= ev 3) (ios/c-ios-send-lp h id hd ep 0))
+          ((= ev 11) (ios/c-ios-send-swipe h id hd ep a (if (< c 0) (+ c 4294967296) c) b 120 0))
+          ((= ev 12) (ios/c-ios-send-refresh h id hd ep a 0))
+          ((= ev 15) (ios/c-ios-send-pinch h id hd ep c a b ph 0))
+          ((= ev 16) (ios/c-ios-send-pan h id hd ep a b vx vy ph 0))
+          ((= ev 17) (ios/c-ios-send-dtap h id hd ep a b 0))
+          (t -1))))
+
+;; Build the four AMEV-order words independently of am_ios_host_send_gesture.
+(def- wire-words ((ev i64) (w (vec i64)) (p int)) -> i64 !ffi
+  (let ((a (at w 0)) (b (at w 1)) (c (at w 2)) (vx (at w 3)) (vy (at w 4)) (ph (at w 5)))
+    (cond ((= ev 11) (fc/wr-i32! p 0 a) (fc/wr-i32! p 4 c) (fc/wr-i32! p 8 b) (fc/wr-i32! p 12 120))
+          ((= ev 12) (fc/wr-i32! p 0 a))
+          ((= ev 15) (fc/wr-i32! p 0 c) (fc/wr-i32! p 4 a) (fc/wr-i32! p 8 b) (fc/wr-i32! p 12 ph))
+          ((= ev 16) (fc/wr-i32! p 0 a) (fc/wr-u32! p 4 (if (or (= ph 0) (= ph 3)) 0 (+ (* 65536 (fxand vx 65535)) (fxand vy 65535))))
+                     (fc/wr-i32! p 8 b) (fc/wr-i32! p 12 ph))
+          ((= ev 17) (fc/wr-i32! p 0 a) (fc/wr-i32! p 8 b))
+          (t 0))
+    0))
+
+;; Mount all four historical view kinds and install recognizer bindings with the public patch API.
+(def- mount-kinds ((w int) (kinds (list i64)) (id i64)) -> i64 !ffi
+  (if (null kinds) 0
+    (progn
+      (fc/c-am-pw-create w id (car kinds))
+      (if (= id 3) (fc/c-am-pw-list-window w 3 1 0 0 0 640 0 0 0 1 0) 0)
+      (fc/c-am-pw-bind w id 2 102) (fc/c-am-pw-bind w id 3 103)
+      (fc/c-am-pw-bind w id 11 111) (fc/c-am-pw-bind w id 12 112)
+      (fc/c-am-pw-bind w id 15 115) (fc/c-am-pw-bind w id 16 116) (fc/c-am-pw-bind w id 17 117)
+      (mount-kinds w (cdr kinds) (+ id 1)))))
+
+;; Deterministic signed/unsigned edge values plus a distributed ramp, and stale handler and epoch inputs.
+(def- wire-loop ((h int) (args int) (got int) (want int) (i i64) (sent i64)) -> i64 (!io !ffi)
+  (if (= i 60000) sent
+    (let* ((ev (mod i 21)) (id (+ 1 (mod (fxshr i 2) 4)))
+           (hd (+ 100 ev (if (= (mod i 17) 0) 1 0))) (ep (if (= (mod i 19) 0) 8 7))
+           (w (vec (- (mod (* i 16000057) 4294967296) 2147483648)
+                   (- (mod (* i 13000089) 4294967296) 2147483648)
+                   (- (mod (* i 29000063) 4294967296) 2147483648)
+                   (- (mod (* i 787) 65536) 32768) (- (mod (* i 391) 65536) 32768) (mod i 4))))
+      (ffi-memset args 0 16)
+      (wire-words ev w args)
+      (fc/c-slot-set 29 0)
+      (let* ((rc (send-reference h ev id hd ep w)) (n (fc/c-slot-get 29)))
+        (ffi-memcpy want got n)
+        (fc/c-slot-set 29 0)
+        (ck! 81 (= (gesture h ev id hd ep args 0) rc))
+        (ck! 82 (and (= (fc/c-slot-get 29) n) (= (fc/c-memcmp want got n) 0)))
+        (wire-loop h args got want (+ i 1) (+ sent (if (> n 0) 1 0)))))))
+
+;; Pan of view 1 in every phase. send_gesture passes its caller's velocity on, and send_pan drops it in the first and the last phase.
+(def- pan-velocity ((h int) (args int) (got int) (ph i64)) -> i64 (!io !ffi)
+  (if (= ph 4) 0
+    (progn
+      (fc/wr-i32! args 0 5) (fc/wr-i32! args 4 458760) (fc/wr-i32! args 8 6) (fc/wr-i32! args 12 ph)
+      (ck! 88 (and (= (gesture h 16 1 116 7 args 0) -15) (= (fc/rd-u32 got 44) 458760)))
+      (ck! 89 (and (= (ios/c-ios-send-pan h 1 116 7 5 6 7 8 ph 0) -15) (= (fc/rd-u32 got 44) (if (or (= ph 0) (= ph 3)) 0 458760))))
+      (pan-velocity h args got (+ ph 1)))))
+
+;; Invalid event numbers must not read a handler slot or reach the transport.
+(def- invalid-gestures ((h int) (args int) (ev i64)) -> i64 (!io !ffi)
+  (if (= ev 256) 0
+    (progn
+      (ck! 84 (= (gesture h ev 1 0 7 args 0) -1))
+      (invalid-gestures h args (+ ev 1)))))
+
+;; Commit empty frames up to the third.
+(def- each-frame ((h int) (w int) (patch int) (seq i64)) -> i64 (!io !ffi)
+  (if (= seq 4) 0
+    (progn (fc/c-am-pw-begin w patch 1024 0)
+           (ck! 80 (= (ios/ios-apply-pw h w 0 7 seq) 0))
+           (each-frame h w patch (+ seq 1)))))
+
+;; Compare both return values and every byte reaching the real application ingress.
+(def- check-wire () -> i64 (!io !ffi)
+  (let* ((hm (ios/ios-make-host 2 0 1)) (h (car hm))
+         (w (fc/xalloc (abi-size "AmPw"))) (patch (fc/xalloc 1024))
+         (got (fc/xalloc 128)) (want (fc/xalloc 128)) (args (fc/xalloc 16)))
+    (fc/c-am-pw-begin w patch 1024 0)
+    (mount-kinds w (list 5 8 9 7) 1)
+    (let ((rc (ios/ios-apply-pw h w 1 7 1)))
+      (fc/require! (= rc 0) (cat "UIKit wire mount: " (str rc))))
+    ;; Events have to name the frame that the user saw, here the third.
+    (each-frame h w patch 2)
+    (ck! 80 (= (ios/c-ios-fseq h) 3))
+    (fc/c-slot-set-u64 28 got) (fc/c-slot-set 14 -15)
+    (ck! 83 (> (wire-loop h args got want 0 0) 10000))
+    (ck! 80 (= (fc/rd-u32 got 12) 3))
+    (pan-velocity h args got 0)
+    (fc/c-slot-set 29 0)
+    (ck! 85 (and (= (gesture h 2 1 102 7 0 0) -1) (= (gesture 0 2 1 102 7 args 0) -1)))
+    (ck! 86 (= (gesture h 6 2 106 7 args 0) -1))
+    (invalid-gestures h args 19)
+    (ck! 87 (= (fc/c-slot-get 29) 0))
+    (fc/c-slot-set 28 0)
+    (ios/c-ios-destroy h) (ios/c-mock-free (cdr hm)) (fc/xfree args) (fc/xfree want)
+    (fc/xfree got) (fc/xfree patch) (fc/xfree w)
+    (print "[PASS] UIKit gesture wire: 60000 AMEV comparisons, invalid inputs and NULL")
+    0))
+
+;; Inject the timer acknowledgement via the shipped AMEV writer and host ingress.
+(def- receipt-timer ((h int) (id i64) (ep i64)) -> i64 (!io !ffi)
+  (let ((hdr (fc/xalloc 32)) (rec (fc/xalloc 80)) (b (fc/xalloc 128)))
+    (ffi-write-i64 hdr 8 (ios/c-ios-ve h)) (ffi-write-i64 hdr 16 (ios/c-ios-fseq h)) (ffi-write-i64 hdr 24 1)
+    (ffi-write-i64 rec 0 8) (ffi-write-i64 rec 40 id) (ffi-write-i64 rec 56 ep)
+    (let* ((n (event-write b 128 0 0 hdr rec)) (rc (if (> n 0) (ios/c-ios-step-raw h b n) -1)))
+      (fc/xfree b) (fc/xfree hdr) (fc/xfree rec) rc)))
+
+;; Validate each AMEF row independently, then return a receipt through the real host if needed.
+(def- consume-effects ((h int) (b int) (n i64) (cur int) (mode i64) (epoch i64) (i i64)) -> i64 (!io !ffi)
+  (let ((r (effect-next b n cur)) (count (if (< mode 2) 1 7)))
+    (if (= i count)
+      (progn (fc/require! (and (= r -1) (= (fc/rd-i64-fx cur 0) n) (= (fc/rd-i64-fx cur 40) 0))
+               "UIKit AMEF trailing record") 0)
+      (let* ((j (if (< mode 2) mode i)) (kind (at (vec 4 5 2 1 3 6 4) j))
+             (id (fc/rd-i64-fx cur 8)) (payload (fc/rd-i64-fx cur 16)))
+        (fc/require! (and (= r (at (vec 4 4 0 2 3 1 4) j)) (> id 0) (>= payload 24) (<= payload n)
+                          (= (fc/rd-u8 b (- payload 4)) kind) (= (fc/rd-i64-fx cur 48) epoch)) "UIKit AMEF cursor route")
+        (cond ((= kind 1) (fc/require! (= (fc/rd-i64-fx cur 24) 0) "UIKit timer delay"))
+              ((= kind 3) (fc/require! (= (fc/rd-i64-fx cur 24) 0) "UIKit haptic style"))
+              ((= kind 6) (fc/require! (= (fc/rd-i64-fx cur 24) 12) "UIKit native service length"))
+              (t 0))
+        (cond ((or (= kind 4) (= kind 5) (= kind 6))
+               (fc/require! (and (= (ios/c-ios-send-eff-res h id -25 epoch 0 0 0) 0) (= (fc/c-slot-get 27) id)) "UIKit AMEF denial"))
+              ((= kind 1) (fc/require! (= (receipt-timer h id epoch) 0) "UIKit AMEF timer"))
+              (t 0))
+        (consume-effects h b n cur mode epoch (+ i 1))))))
+
+;; Snapshot and ack the effect stream before sending any callbacks, then confirm no async slot leaked.
+(def- effect-turns ((h int) (p int) (mode i64) (turn i64) (nturn i64)) -> i64 (!io !ffi)
+  (if (= turn nturn) 0
+    (let* ((app (ios/c-ios-app h)) (bp (fc/xalloc 8)) (np (fc/xalloc 4)) (b (fc/xalloc 512)) (cur (fc/xalloc 56)))
+      (fc/require! (and (= (ios/c-ios-enq-dl h p 3) 0) (= (ios/c-ios-drain-dl h (+ 20 turn)) 0)
+                        (= (ios/c-ios-read-eff h bp np) 0)) "UIKit AMEF turn capacity")
+      (let ((n (fc/rd-u32 np 0)) (src (ffi-read-ptr bp 0)))
+        (fc/require! (and (not (= src 0)) (> n 0) (<= n 512)) "UIKit AMEF stream span")
+        (ffi-memcpy b src n)
+        (fc/require! (= (ios/c-ios-ack-eff h) 0) "UIKit AMEF ack")
+        (consume-effects h b n cur mode (fc/c-am-ce app) 0)
+        (fc/require! (= (abi-field "AmApp" "pending_async_count" app) 0) "UIKit async slot leaked"))
+      (fc/xfree cur) (fc/xfree b) (fc/xfree np) (fc/xfree bp)
+      (effect-turns h p mode (+ turn 1) nturn))))
+
+;; 257 turns exceed the stock 256 async slots, and one mixed batch tests all delivery classes at once.
+(def- check-effects ((mode i64)) -> i64 (!io !ffi)
+  (if (= mode 3) 0
+    (let* ((hm (ios/ios-make-host 2 63 1)) (h (car hm)) (path (fc/alloc-bytes-from-str "/fx")) (app (fx/boot-effects h mode))
+           (turns (if (< mode 2) 257 1)))
+      (effect-turns h path mode 0 turns)
+      (fc/require! (and (= (fc/c-slot-get 25) (if (< mode 2) 257 4))
+                        (= (fc/c-slot-get 26) (if (< mode 2) 0 1))) "UIKit effect receipt count")
+      (ios/c-ios-destroy h) (ios/c-mock-free (cdr hm)) (fc/xfree app) (fc/xfree path)
+      (check-effects (+ mode 1)))))
+
+;; Callback `i` of an AMUIKitOps, a struct of 17 pointers in header order. touch_abi.aln pins its size and members, and a
+;; wrong number below fails the check that uses it.
+(def- op-at ((ops int) (i i64)) -> int !ffi (ffi-read-ptr ops (* 8 i)))
+(def- call-child ((ops int) (i i64) (m int) (p i64) (id i64) (at i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u32 u32 u32) -> i32) (op-at ops i) m p id at))
+
+;; Record what the host sends before the mock sees it: scroll provenance in slots 19..21, then the string and i32 property
+;; counts in 22 and 23. Slot 16 holds the mock's own callbacks. Callbacks have no narrow parameters, so the u8 and u16 ones are
+;; declared u32 and cut to their width here.
+(def- rec-bind ((m int) (id i64) (ev i64) (hd i64) (ep i64) (inc int) (gen i64) (jump i64)) -> i64 !ffi
+  (fc/c-slot-set-u64 19 inc) (fc/c-slot-set 20 gen) (fc/c-slot-set 21 jump)
+  (call-c-fn (c-fn (c-ptr u32 u8 u32 u32 u64 u32 u32) -> i32) (op-at (fc/c-slot-get-u64 16) 13) m id (fxand ev 255) hd ep inc gen jump))
+(def- rec-str ((m int) (id i64) (p i64) (text int) (n i64)) -> i64 !ffi
+  (fc/c-slot-inc 22)
+  (ios/c-call-set-prop-str (op-at (fc/c-slot-get-u64 16) 9) m id (fxand p 65535) text (fxand n 65535)))
+(def- rec-i32 ((m int) (id i64) (p i64) (v i64)) -> i64 !ffi
+  (fc/c-slot-inc 23)
+  (call-member "AMUIKitOps" "set_prop_i32" (op-at (fc/c-slot-get-u64 16) 8) m id (fxand p 65535) v))
+
+;; True when the mock view `p` has exactly the children `ids`, in order.
+(def- kids? ((m int) (p i64) (ids (list i64))) -> bool !ffi
+  (let ((v (ios/c-mock-find m p)))
+    (and (not (= v 0)) (= (ios/c-mock-view-get v 4) (len ids)) (kids-from? v ids 0))))
+(def- kids-from? ((v int) (ids (list i64)) (i i64)) -> bool !ffi
+  (or (null ids) (and (= (ios/c-mock-view-child v i) (car ids)) (kids-from? v (cdr ids) (+ i 1)))))
+
+;; The mock vtable itself: order, tap alias, measurement bounds, and move versus remove.
+(def- check-mock-ops ((ops int) (m int) (text int)) -> i64 (!io !ffi)
+  (let ((create (op-at ops 1)) (w (fc/xalloc 8)) (field (lambda ((id i64)) -> i64 (ios/c-mock-view-get (ios/c-mock-find m 2) id))))
+    (ck! 101 (and (= (ios/c-call-create-view create m 1 1) 0) (= (ios/c-call-create-view create m 2 4) 0)
+                  (= (ios/c-call-create-view create m 3 4) 0) (= (ios/c-call-create-view create m 4 4) 0)
+                  (= (call-child ops 4 m 1 2 0) 0) (= (call-child ops 4 m 1 3 1) 0) (= (call-child ops 4 m 1 4 0) 0)
+                  (kids? m 1 (list 4 2 3))))
+    (ck! 102 (and (= (call-child ops 11 m 2 41 3) 0) (= (field 12) 41) (= (ios/c-mock-view-handler (ios/c-mock-find m 2) 2) 41)))
+    (ck! 103 (and (= (ios/c-call-measure-text (op-at ops 12) m 0 400 224 500 2 text 10 w (ffi-ptr-add w 4)) 0)
+                  (= (fc/rd-i32 w 0) 500) (= (fc/rd-i32 w 4) 560)))
+    (ck! 104 (and (= (call-child ops 6 m 1 4 2) 0) (kids? m 1 (list 2 3 4))
+                  (= (call-c-fn (c-fn (c-ptr u32 u32) -> i32) (op-at ops 5) m 1 3) 0) (kids? m 1 (list 2 4))))
+    (ck! 105 (and (= (ios/c-call-set-prop-str (op-at ops 9) m 2 100 text 5) 0) (= (field 9) 5)))
+    (ck! 106 (and (= (ios/c-call-set-frame (op-at ops 7) m 2 11 22 33 44) 0) (= (field 5) 11) (= (field 6) 22)))
+    (fc/xfree w)))
+
+;; Create child `id` of kind `k` under `p`. A text field also gets its field id.
+(def- add ((w int) (p i64) (id i64) (k i64) (at i64)) -> i64 !ffi
+  (fc/c-am-pw-create w id k) (fc/c-am-pw-insert-child w p id at)
+  (if (= k 6) (fc/c-am-pw-set-i32 w id 16 id) 0))
+(def- add-labels ((w int) (id i64)) -> i64 !ffi
+  (if (= id 40) 0 (progn (add w 3 id 4 (- id 9)) (add-labels w (+ id 1)))))
+
+;; Finish the patch in w, apply it with the envelope env, and count what the host frees meanwhile.
+(def- send ((h int) (w int) (env int) (flags i64) (epoch i64) (seq i64)) -> i64 !ffi
+  (fc/c-am-pw-finish w flags epoch seq)
+  (ffi-write-ptr env 16 (ffi-read-ptr w 0)) (fc/wr-u32! env 24 (fc/rd-u32 w 12))
+  (fc/c-slot-set 18 0) (fc/c-slot-set 17 1)
+  (let ((rc (if (= (abi-field "AmPw" "overflow" w) 0) (ios/c-ios-apply-patch h env 0) -999)))
+    (fc/c-slot-set 17 0)
+    rc))
+
+;; Patches that publish, reject and reset a tree through the real reconciler. Leaf cases cannot see whether the C frees
+;; the arrays publication parked, skips a deferred op, or passes a scroll bind its provenance in the right order.
+(def- check-host-trees ((h int) (m int) (w int) (buf int) (env int) (text int)) -> i64 (!io !ffi)
+  (let ((begin (lambda () -> i64 (fc/c-am-pw-begin w buf 8192 0)))
+        (live? (lambda ((n i64)) -> bool (= (ios/c-ios-live-count h) n))))
+    (begin) (fc/c-am-pw-create w 1 1) (fc/c-am-pw-set-root w 1)
+    (add w 1 2 1 0) (add w 1 3 1 1) (add w 2 4 6 0) (add w 3 5 1 0) (add w 5 6 4 0)
+    (fc/c-am-pw-set-str w 4 100 text 2) (fc/c-am-pw-set-i32 w 4 13 1)
+    (add w 1 41 9 2) (fc/c-am-pw-frame w 41 0 0 100 640) (fc/c-am-pw-bind w 41 6 55)
+    (fc/c-am-pw-list-window w 41 41 0 0 0 640 0 0 0 7 9)
+    (ck! 201 (and (= (send h w env 1 1 1) 0) (live? 7) (kids? m 1 (list 2 3 41))))
+    (ck! 202 (and (= (ios/c-mock-view-get (ios/c-mock-find m 4) 9) 2) (= (fc/c-slot-get 22) 1) (= (fc/c-slot-get 23) 2)))
+    (ck! 203 (and (not (= (fc/c-slot-get-u64 19) 0)) (= (fc/c-slot-get 20) 7) (= (fc/c-slot-get 21) 9)))
+    (begin) (add-labels w 10) (fc/c-am-pw-move-child w 1 3 0)
+    (fc/c-am-pw-remove-child w 2 4) (fc/c-am-pw-destroy w 4) (add w 2 40 6 0)
+    (fc/c-am-pw-remove-child w 5 6) (fc/c-am-pw-destroy w 6) (fc/c-am-pw-remove-child w 3 5) (fc/c-am-pw-destroy w 5)
+    (fc/c-am-pw-set-str w 40 100 text 2) (fc/c-am-pw-set-i32 w 40 13 1)
+    (fc/c-am-pw-frame w 41 0 0 100 640) (fc/c-am-pw-list-window w 41 41 0 0 0 640 0 0 0 8 10)
+    (ck! 204 (and (= (send h w env 0 1 2) 0) (live? 35) (kids? m 1 (list 3 2 41))))
+    (let ((v (ios/c-mock-find m 3)))
+      (ck! 205 (and (= (ios/c-mock-view-get v 4) 30) (= (ios/c-mock-view-child v 29) 39) (= (ios/c-mock-find m 5) 0))))
+    (ck! 206 (= (fc/c-slot-get 18) 9))
+    ;; A rejected patch discards its stage, so the next valid one starts clean.
+    (begin) (fc/c-am-pw-create w 60 4) (fc/c-am-pw-destroy w 99)
+    (ck! 207 (and (= (send h w env 0 1 3) -1) (live? 35)))
+    (begin) (add w 1 60 4 3)
+    (ck! 208 (and (= (send h w env 0 1 3) 0) (live? 36)))
+    ;; A full reset swaps the trees, and the stage it leaves behind has to work again.
+    (begin) (fc/c-am-pw-create w 1 1) (fc/c-am-pw-set-root w 1) (add w 1 2 4 0)
+    (ck! 209 (and (= (send h w env 1 2 1) 0) (live? 2) (kids? m 1 (list 2)) (= (ios/c-mock-find m 41) 0)))
+    (begin) (add w 1 3 4 1)
+    (ck! 210 (and (= (send h w env 0 2 2) 0) (live? 3) (kids? m 1 (list 2 3))))))
+
+;; What surrounds publication: first the mock vtable on its own, then a real host over it.
+(def- check-publication () -> i64 (!io !ffi)
+  (let* ((n (abi-size "AMUIKitOps")) (base (fc/xalloc n)) (ops (fc/xalloc n)) (m (ios/c-mock-new))
+         (w (fc/xalloc (abi-size "AmPw"))) (buf (fc/xalloc 8192)) (env (fc/xalloc 72)) (text (fc/alloc-bytes-from-str "aaaaaaaaaa")))
+    (mf/mock-ops! base) (ffi-memcpy ops base n)
+    (check-mock-ops base m text)
+    (ios/c-mock-init m)
+    (fc/c-slot-set-u64 16 base) (fc/c-slot-set 22 0) (fc/c-slot-set 23 0)
+    (ffi-write-ptr ops 64 (ffi-callback rec-i32 ((m c-ptr) (id u32) (p u32) (v i32)) -> i32))
+    (ffi-write-ptr ops 72 (ffi-callback rec-str ((m c-ptr) (id u32) (p u32) (text c-ptr) (n u32)) -> i32))
+    (ffi-write-ptr ops 104 (ffi-callback rec-bind ((m c-ptr) (id u32) (ev u32) (hd u32) (ep u32) (inc u64) (gen u32) (jump u32)) -> i32))
+    (let ((h (host-create 0 ops m)))
+      (ck! 200 (not (= h 0)))
+      (check-host-trees h m w buf env text)
+      (ios/c-ios-destroy h))
+    (fc/xfree text) (fc/xfree env) (fc/xfree buf) (fc/xfree w) (ios/c-mock-free m) (fc/xfree ops) (fc/xfree base)
+    (print "[PASS] UIKit publication: mock vtable, deferred ops, bind provenance, parked frees, rejected and reset trees")
+    0))
+
+;; The number that decimal text t holds.
+(def- digits ((t0 str) (i i64) (v i64)) -> i64 (if (= i (len t0)) v (digits t0 (+ i 1) (+ (* v 10) (- (byte t0 i) 48)))))
+
+;; Without an argument run everything. Fault replay names one part, so that no other can mask the fault: --null-slice I,
+;; --publication or --events. Only a full run prints the last line, which its callers require: an exit status of 0 alone can't tell
+;; them that every check ran.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv))) (part (if (null args) "" (car args))) (b (fc/xalloc 64)) (cur (fc/xalloc 56)))
+    (cond ((equal part "--null-slice") (null-slice (digits (cadr args) 0 0) b cur))
+          ((equal part "--publication") (check-publication))
+          ((equal part "--events") (contract/check-contract ck!) (check-wire))
+          (t (null-slices 0 b cur) (check-cut-inputs) (check-leaf-cases) (contract/check-contract ck!) (check-publication) (check-wire) (check-effects 0)
+             (print "[PASS] UIKit effect capacity: 257 HTTP + 257 storage turns and mixed batch, pending=0")
+             (print "[PASS] UIKit native boundary: every case ran")
+             0))
+    (fc/xfree cur) (fc/xfree b)
+    0))

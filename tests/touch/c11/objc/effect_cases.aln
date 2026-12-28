@@ -1,0 +1,141 @@
+;;; tests/touch/c11/objc/effect_cases.aln -- The shipped dispatchCommittedEffects, dispatchBatch and deliverReceipt over a real
+;;; app. Every turn commits effects, the batch routes them, and the receipts go back through the queue. The app has 256 slots for
+;;; pending effects, so a batch that leaves one receipt out per turn, or stops at turn 257, can't pass.
+
+(module objc.effect_cases
+  (import objc.host_fixture :as fx)
+  (import objc.model :as m)
+  (import objc.probe :as p)
+  (import touch_abi :only (abi-field))
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (export effect-cases)
+
+  ;; Ids of the committed effects that need a denial, in the order in which their receipts come: the native service answers during
+  ;; the batch, HTTP and storage on the queue. Fills ids from i and returns the count.
+  (def- wanted ((b int) (n i64) (at i64) (native bool) (ids int) (i i64)) -> i64 !ffi
+    (if (>= at n) i
+      (let ((kind (fc/rd-u8 b (+ at 4))) (next (+ at (+ 8 (fc/rd-u16 b (+ at 6))))))
+        (if (if native (= kind 6) (or (= kind 4) (= kind 5)))
+          (progn (ffi-write-i64 ids (* 8 i) (fc/rd-u32 b at)) (wanted b n next native ids (+ i 1)))
+          (wanted b n next native ids i)))))
+  ;; Run what is queued. Returns how many blocks ran.
+  (def- run-queue ((n i64)) -> i64 !ffi (if (< (m/pump!) 0) n (run-queue (+ n 1))))
+
+  ;; One turn: commit, dispatch, drain the queue. 211 is a commit that finds no free slot, 212 a receipt that is missing, doubled or
+  ;; for another effect, and 213 a slot still in use.
+  (def- turns ((c int) (h int) (path int) (want int) (got int) (n i64)) -> i64 (!io !ffi)
+    (if (= n 0) 0
+      (let ((bp (fc/xalloc 8)) (np (fc/xalloc 4)) (mark (m/pool-push)))
+        (p/ck! 211 (and (= (ios/c-ios-enq-dl h path 3) 0) (= (ios/c-ios-drain-dl h (+ 20 n)) 0) (= (ios/c-ios-read-eff h bp np) 0)))
+        (let* ((b (ffi-read-ptr bp 0)) (size (fc/rd-u32 np 0)) (k (wanted b size 16 nil want (wanted b size 16 t want 0))))
+          (fc/c-slot-set 25 0)
+          (p/get c "dispatchCommittedEffects") (run-queue 0)
+          (p/ck! 212 (and (> k 0) (= (fc/c-slot-get 25) k) (= (fc/c-memcmp want got (* 8 k)) 0)))
+          (p/ck! 213 (= (abi-field "AmApp" "pending_async_count" (ios/c-ios-app h)) 0)))
+        (m/pool-pop! mark) (fc/xfree bp) (fc/xfree np)
+        (turns c h path want got (- n 1)))))
+
+  ;; 257 turns with one HTTP effect (mode 0) or one storage effect (mode 1), then one batch with every kind (mode 2), which also runs
+  ;; its timer and its haptic once.
+  (def- mode-turns ((mode i64)) -> i64 (!io !ffi)
+    (let* ((hm (ios/ios-make-host 2 63 1)) (h (car hm)) (app (fx/boot-effects h mode)) (c (p/new-vc "AMUIKitViewController" h))
+           (path (fc/alloc-bytes-from-str "/fx")) (want (fc/xalloc 128)) (got (fc/xalloc 128)) (taps (m/calls "impactOccurred")))
+      (let ((d (m/new-obj "NSMutableDictionary"))) (p/set! c "setNativeEffectHandlers:" d) (m/release! d))
+      (fc/c-slot-set-u64 13 got)
+      (turns c h path want got (if (< mode 2) 257 1))
+      (p/ck! 214 (and (= (fc/c-slot-get 26) (if (= mode 2) 1 0)) (= (- (m/calls "impactOccurred") taps) (if (= mode 2) 1 0))))
+      (if (= mode 2) (served c h path got) 0)
+      (fc/c-slot-set-u64 13 0)
+      (p/drop-vc! c) (ios/c-ios-destroy h) (ios/c-mock-free (cdr hm)) (fc/xfree app) (fc/xfree path) (fc/xfree want) (fc/xfree got)))
+
+  ;; A registered service gets the body and answers through the block, twice. Only its first answer becomes a receipt, so six events
+  ;; reach the app: the link, the timer and four results (215).
+  (def- serve ((b int) (id i64) (service int) (body int) (done int)) -> i64 !ffi
+    (if (and (equal (m/text-of service) "native.share") (equal (m/text-of body) "{}")) (fc/c-slot-inc 12) 0)
+    (answer done) (answer done))
+  (def- answer ((done int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr i32 c-ptr) -> void) (ffi-read-ptr done 16) done -25 (m/text "")) 0)
+  (def- served ((c int) (h int) (path int) (got int)) -> i64 (!io !ffi)
+    (p/ask c "registerNativeEffectService:handler:" (m/text "native.share")
+           (m/block-of (ffi-callback serve ((b c-ptr) (id u32) (service c-ptr) (body c-ptr) (done c-ptr)) -> i64)) 0 0)
+    (fc/c-slot-set 12 0) (fc/c-slot-set 25 0) (fc/c-slot-set 11 0)
+    (let ((mark (m/pool-push)))
+      (p/ck! 211 (and (= (ios/c-ios-enq-dl h path 3) 0) (= (ios/c-ios-drain-dl h 900) 0)))
+      (p/get c "dispatchCommittedEffects") (run-queue 0) (m/pool-pop! mark))
+    (p/ck! 215 (and (= (fc/c-slot-get 12) 1) (= (fc/c-slot-get 11) 6) (= (fc/c-slot-get 25) 4) (= (abi-field "AmApp" "pending_async_count" (ios/c-ios-app h)) 0))))
+
+  ;; ---- One controller for each case ----
+
+  ;; Slot 2 has the controller, 3 a completion block that a service keeps, 5 the host and 6 the route. Slot 7 counts the calls to
+  ;; `nest`, 8 the haptics and 9 the open batches that it saw.
+  (def- num ((i i64)) -> i64 !ffi (fc/c-slot-get i))
+  (def- vc () -> int !ffi (fc/c-slot-get-u64 2))
+  (def- impacts () -> i64 !ffi (m/calls "impactOccurred"))
+  (def- batches () -> int !ffi (ffi-read-u64 (m/ivar (vc) "_effectBatches") 0))
+  (def- unsettled () -> i64 !ffi (abi-field "AmApp" "pending_async_count" (ios/c-ios-app (fc/c-slot-get-u64 5))))
+  ;; Commit the effects of one more link, and dispatch them.
+  (def- commit! () -> bool !ffi (let ((h (fc/c-slot-get-u64 5))) (and (= (ios/c-ios-enq-dl h (fc/c-slot-get-u64 6) 3) 0) (= (ios/c-ios-drain-dl h 910) 0))))
+  (def- turn! () -> i64 (!io !ffi) (p/ck! 211 (commit!)) (p/get (vc) "dispatchCommittedEffects") 0)
+
+  ;; Run f with a fresh controller over an app that answers in `mode`, where `service` handles "native.share" unless it is 0.
+  (def- with-app ((mode i64) (service int) (f (fn () i64 (!io !ffi)))) -> i64 (!io !ffi)
+    (let* ((hm (ios/ios-make-host 2 63 1)) (h (car hm)) (app (fx/boot-effects h mode)) (c (p/new-vc "AMUIKitViewController" h))
+           (path (fc/alloc-bytes-from-str "/fx")) (mark (m/pool-push)))
+      (p/with c "setNativeEffectHandlers:" (m/new-obj "NSMutableDictionary"))
+      (if (= service 0) 0 (p/ask c "registerNativeEffectService:handler:" (m/text "native.share") (m/block-of service) 0 0))
+      (fc/c-slot-set-u64 2 c) (fc/c-slot-set-u64 5 h) (fc/c-slot-set-u64 6 path) (fc/c-slot-set 7 0) (m/styles!)
+      (f)
+      (m/pool-pop! mark) (p/drop-vc! c) (ios/c-ios-destroy h) (ios/c-mock-free (cdr hm)) (fc/xfree app) (fc/xfree path)))
+
+  ;; Four haptics in style order 0, 1, 2, 3: an impact of each style and then a selection. The first batch runs before the dispatch returns.
+  (def- haptics () -> i64 (!io !ffi)
+    (let ((taps (impacts)))
+      (turn!) (p/ck! 217 (and (= (m/styles) 1239) (= (- (impacts) taps) 3) (= (m/pending) 0) (= (batches) 0)))))
+
+  ;; A timer of 50 ms goes on the queue 50 million nanoseconds ahead.
+  (def- timers () -> i64 (!io !ffi) (turn!) (p/ck! 218 (= (m/pump!) 50000000)) (run-queue 0))
+
+  ;; While its batch runs, the service commits another turn and dispatches that. The new batch has to wait for the queue.
+  (def- nest ((b int) (id i64) (service int) (body int) (done int)) -> i64 !ffi
+    (if (= (fc/c-slot-inc 7) 1)
+      (progn (commit!) (p/get (vc) "dispatchCommittedEffects") (fc/c-slot-set 8 (impacts)) (fc/c-slot-set-u64 9 (batches)) 0) 0)
+    (answer done))
+  (def- nested () -> i64 (!io !ffi)
+    (let ((taps (impacts)))
+      (turn!)
+      (p/ck! 240 (and (= (num 7) 1) (= (- (num 8) taps) 1) (= (num 9) 2)))
+      (p/ck! 241 (and (= (- (impacts) taps) 1) (= (batches) 1)))
+      (run-queue 0) (p/ck! 242 (and (= (num 7) 2) (= (- (impacts) taps) 2) (= (batches) 0) (= (unsettled) 0)))))
+
+  ;; While slot 28 holds a buffer, every event ends there and the host reports that it is busy.
+  (def- busy! ((b int)) -> i64 !ffi (fc/c-slot-set-u64 28 b) (fc/c-slot-set 14 -21) (fc/c-slot-set 11 0))
+  (def- run-some ((most i64) (n i64)) -> i64 !ffi (if (or (= n most) (< (m/pump!) 0)) n (run-some most (+ n 1))))
+  ;; A receipt that finds the host busy is sent again from the queue, three times and no more. One that gets through settles its effect.
+  (def- retries () -> i64 (!io !ffi)
+    (let ((b (fc/xalloc 128)))
+      (turn!) (busy! b) (p/ck! 243 (and (= (run-some 9 0) 4) (= (num 11) 4) (= (m/pending) 0) (= (unsettled) 1)))
+      (busy! 0) (turn!) (busy! b) (p/ck! 244 (and (= (run-some 2 0) 2) (= (num 11) 2) (= (m/pending) 1) (= (unsettled) 2)))
+      (busy! 0) (p/ck! 245 (and (= (run-some 9 0) 1) (= (num 11) 1) (= (unsettled) 1)))
+      (fc/xfree b)))
+
+  ;; A service that answers later from another thread. Its receipt waits for the main queue.
+  (def- keep ((b int) (id i64) (service int) (body int) (done int)) -> i64 !ffi (fc/c-slot-set-u64 3 (m/retain done)))
+  (def- off-main () -> i64 (!io !ffi)
+    (turn!) (run-queue 0) (fc/c-slot-set 11 0)
+    (let ((left (unsettled)))
+      (m/off-main! t) (answer (fc/c-slot-get-u64 3)) (m/off-main! nil)
+      (p/ck! 246 (and (= (num 11) 0) (= (m/pending) 1) (= (unsettled) left)))
+      (run-queue 0) (p/ck! 247 (and (= (num 11) 1) (= (unsettled) (- left 1)) (= (unsettled) 0))))
+    (m/release! (fc/c-slot-get-u64 3)))
+
+  ;; Run every case. Nothing may outlive them.
+  (def effect-cases () -> i64 (!io !ffi)
+    (let ((before (m/live)) (mark (m/pool-push)))
+      (mode-turns 0) (mode-turns 1) (mode-turns 2)
+      (with-app 3 0 haptics) (with-app 4 0 timers) (with-app 0 0 retries)
+      (with-app 2 (ffi-callback nest ((b c-ptr) (id u32) (service c-ptr) (body c-ptr) (done c-ptr)) -> i64) nested)
+      (with-app 2 (ffi-callback keep ((b c-ptr) (id u32) (service c-ptr) (body c-ptr) (done c-ptr)) -> i64) off-main)
+      (m/pool-pop! mark)
+      (p/ck! 216 (and (= (m/live) before) (= (m/pending) 0)))
+      (print "[PASS] UIKit host effects: 257 HTTP and 257 storage turns, a mixed and a nested batch, every haptic, busy retries, late answers, no slot left") 0))
+)

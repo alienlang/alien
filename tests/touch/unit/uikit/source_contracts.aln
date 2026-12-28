@@ -1,0 +1,312 @@
+;;; What the parts of the iOS host that Linux can't run must say: UIKit calls around the leaves in AMUIKitHost.m, its headers and the
+;;; SDK app. These rows only compare source text. They run nothing and catch no fault by themselves; objc_faults.aln and abi_faults.aln
+;;; have the faults that run.
+(module uikit.source_contracts
+  (export source-contracts)
+
+  ;; (label, source file, head of the function to look in or "" for the whole file, fragments in order). $name stands for any identifier,
+  ;; the same one throughout the row, so that renaming a local breaks nothing. White space matches any other white space.
+  (def- rows-1 () -> (list (vec str))
+    (list
+      (vec "sendViewportRequestReset" "AMUIKitHost.m" "- (int)sendViewportRequestReset:"
+        "am_ios_host_send_viewport_reset"
+        "[self dispatchCommittedEffects];"
+        "am_ios_host_drain_deep_link("
+        "[self dispatchCommittedEffects];")
+      (vec "sampleScroll" "AMUIKitHost.m" "- (void)sampleScroll:(AMUIKitNode *)n retry:"
+        "am_ios_host_send_scroll_provenance("
+        "if ($rc == AM_OK) [self dispatchCommittedEffects];"
+        "N(self, $n.nodeId) != $n")
+      (vec "controlChanged" "AMUIKitHost.m" "- (void)controlChanged:"
+        "am_ios_host_send_text_change("
+        "if ($rc == AM_OK)"
+        "[self dispatchCommittedEffects];"
+        "if (N(self, $n.nodeId) != $n) return;")
+      (vec "detachNode" "AMUIKitHost.m" "static void detachNode("
+        "if ($vc->_pendingFocus == $n) $vc->_pendingFocus = nil;"
+        "UITextField *)$v).delegate = nil;"
+        "UIScrollView *)$v).delegate = nil;"
+        "if ($v.isFirstResponder) [$v resignFirstResponder];"
+        "objc_setAssociatedObject($v, &nodeIdKey, nil"
+        "[$v removeFromSuperview];")
+      (vec "ui_reset" "AMUIKitHost.m" "static int ui_reset("
+        "detachNode($v, $n);")
+      (vec "ui_destroy" "AMUIKitHost.m" "static int ui_destroy("
+        "detachNode($v, $n);"
+        "resetPooledView($n.view, $pool);"
+        "[$pl addObject:$n.view];")
+      (vec "ui_create" "AMUIKitHost.m" "static int ui_create("
+        "popPooled("
+        "UIAccessibilityTraitStaticText"
+        "UIAccessibilityTraitImage"
+        "syncAccessibility($n);")
+      (vec "ui_insert" "AMUIKitHost.m" "static int ui_insert("
+        "$b.parent = $a;"
+        "$a->_nested += $b->_weight;"
+        "syncAccessibility($a);")
+      (vec "ui_remove" "AMUIKitHost.m" "static int ui_remove("
+        "$a->_nested -= $b->_weight;"
+        "syncAccessibility($a);"
+        "$b.parent = nil;")
+      (vec "ui_str" "AMUIKitHost.m" "static int ui_str("
+        "$n->_label = $x.length ? $x : nil;"
+        "syncAccessibility($n);"
+        "$n->_role = 0;"
+        "$n->_role = (uint8_t)am_uikit_s_a11y_role($b, $bl);"
+        "syncAccessibility($n);")
+      (vec "ui_i32" "AMUIKitHost.m" "static int ui_i32("
+        "$p == AM_PROP_FOCUSED && $x && PS_VAL($n, AM_PROP_FOCUSED)"
+        "am_uikit_s_prop_state("
+        "else $v.userInteractionEnabled = $b;\n    syncAccessibility($n);"
+        "focusIfDesired($vc, $n, NO);"
+        "focusIfDesired($vc, $n, YES);"
+        "$op == AM_PROP_A11Y_TRAITS) {"
+        "syncAccessibility($n);")
+      (vec "ui_bind" "AMUIKitHost.m" "static int ui_bind("
+        "if ($hd && ($ev != AM_EV_TAP || $gb > 0)) $n->_bindings |= 1U << $ev;"
+        "else $n->_bindings &= ~(1U << $ev);"
+        "syncAccessibility($n);"
+        "if ($gb == 5) focusIfDesired($vc, $n, NO);")
+      (vec "textFieldDidBeginEditing" "AMUIKitHost.m" ""
+        "textFieldDidBeginEditing:(UITextField *)$field { (void)$field; _pendingFocus = nil; }")
+      (vec "textFieldDidBeginEditing" "AMUIKitHost.m" "- (void)viewDidAppear:"
+        "focusIfDesired(self, _pendingFocus, NO);")
+      (vec "ui_i32" "AMUIKitHost.m" ""
+        "else if ($op == AM_PROP_FOCUSED) {\n    focusIfDesired($vc, $n, YES);")
+      (vec "ui_i32" "AMUIKitHost.m" ""
+        "am_uikit_s_prop_write($p, $x, $n.kind, $n.chromeBits, $ps | ($ps == 2 && $v.layer.animationKeys.count")
+      (vec "ui_i32" "AMUIKitHost.m" ""
+        "($n.isIcon ? 32 : 0) | ($n->_handlers[AM_EV_TEXT_CHANGE] ? 64 : 0) |")
+      (vec "ui_i32" "AMUIKitHost.m" ""
+        "($n.chromeTinted ? 128 : 0) | ($n.blurView ? 256 : 0));")
+      (vec "applyChromeRole" "AMUIKitHostChrome.h" ""
+        "am_uikit_s_chrome_bits($b, $bl);")
+      (vec "nodeTransform" "AMUIKitHost.m" ""
+        "static CGAffineTransform nodeTransform(AMUIKitNode *$n) {\n  const uint32_t *$xf = $n->_ps + AM_PROP_SCALE_Q8;\n  return am_uikit_build_transform((int32_t)$xf[1], (int32_t)$xf[2], (int32_t)$xf[3], (int32_t)$xf[0]);\n}")
+      (vec "applyTransform" "AMUIKitHost.m" ""
+        "CGAffineTransform $target = nodeTransform($n);")
+      (vec "ui_i32" "AMUIKitHost.m" ""
+        "if ($r <= 0) return AM_OK;\n  int64_t $op = $r & 255, $arg = $r >> 16;")))
+  (def- rows-2 () -> (list (vec str))
+    (list
+      (vec "ui_i32" "AMUIKitHost.m" ""
+        "BOOL $b = ($r >> 8) & 1, $alt = ($r >> 9) & 1;")
+      (vec "ui_i32" "AMUIKitHost.m" ""
+        "$vc.suppressCallbacks = $wasSuppressed || ($r & 1024);")
+      (vec "ui_i32" "AMUIKitHost.m" ""
+        "else if ($op == AM_PROP_FONT_SIZE_Q4)\n    applyFont($vc, $n);")
+      (vec "ui_i32" "AMUIKitHost.m" ""
+        "else if ($op == AM_PROP_SCALE_Q8)\n    applyTransform($vc, $n);")
+      (vec "ui_i32" "AMUIKitHost.m" ""
+        "[$vc.modalViews containsObject:$v.superview]) $v.superview.tag = $arg;")
+      (vec "ui_reset" "AMUIKitHost.m" ""
+        "dropModals($v, 0);")
+      (vec "presentNativeSheet" "AMUIKitHostPresent.h" ""
+        "bindSheetDismissal($sp, $vc, $ep, $i);")
+      (vec "defined" "AMUIKitHost.m" ""
+        "static int reloadTail(AMUIKitViewController *$vc, int $rc) {\n  if ($rc == AM_OK) {\n    [$vc clearDevErrorHud];\n    [$vc dispatchCommittedEffects];\n  } else if ($rc != AM_ERR_THREAD) {\n    [$vc showDevErrorHud:[NSString $stringWithFormat:@\"reload failed (rc=%d)\", $rc]];\n  }\n  return $rc;\n}")
+      (vec "reloadBytes" "AMUIKitHost.m" ""
+        "int $rc = load();\n  [CATransaction commit];\n  return reloadTail($vc, $rc);\n}")
+      (vec "hotReloadDiffWithBytecodeData" "AMUIKitHost.m" ""
+        "return reloadBytes(self, $d, ^{ return am_ios_host_hot_reload_diff(_alienHost,")
+      (vec "hotReloadLiveWithBytecodeData" "AMUIKitHost.m" ""
+        "return reloadBytes(self, $d, ^{ return am_ios_host_hot_reload_live(_alienHost,")
+      (vec "hotReloadDeltaAmdp" "AMUIKitHost.m" ""
+        "$rc = [self hotReloadLiveWithBytecodeData:$patched flags:$flags];")
+      (vec "hotReloadReplayTapeWithBytecodeData" "AMUIKitHost.m" ""
+        "int $rc = reloadTail(self, am_ios_host_tape_replay_reload(_alienHost,")
+      (vec "pressFeedback" "AMUIKitHost.m" ""
+        "am_uikit_s_feedback($phase, $n->_ps, $n.kind, $n.chromeBits, $f, $o);")
+      (vec "touchFired" "AMUIKitHost.m" ""
+        "am_uikit_s_bound_fire($k, $g.state, $gv, (uint32_t *)(void *)$q, $n->_handlers);")
+      (vec "touchFired" "AMUIKitHost.m" ""
+        "if (($ev & 0x10000) && N(self, $n.nodeId) == $n && $n.view == $tapped) pressFeedback($tapped, $n, 2);")
+      (vec "ui_bind" "AMUIKitHost.m" ""
+        "else if ($gb == 6) {\n    [$n.refreshControl endRefreshing];\n    ((UIScrollView *)$n.view).refreshControl = $n.refreshControl = nil;\n  } else if ($gb == 7 || $gb == 8) {\n    UIRefreshControl *$rc = [UIRefreshControl new];\n    [$rc addTarget:$vc action:@selector(touchFired:) forControlEvents:UIControlEventValueChanged];\n    ((UIScrollView *)$n.view).refreshControl = $n.refreshControl = $rc;\n    if ($gb == 8) [$rc beginRefreshing];\n  } else if ($gb > 255) {")
+      (vec "ui_create" "AMUIKitHost.m" ""
+        "Class $cls[7] = {UIView.class, UILabel.class, UIButton.class, UITextField.class, UISwitch.class,\n                  UIImageView.class, UIScrollView.class};")
+      (vec "ui_create" "AMUIKitHost.m" ""
+        "(void)am_uikit_s_list_state($n->_ls, 0, NULL, ($cp & 512) != 0, 0, 0);")
+      (vec "showPlaceholder" "AMUIKitHost.m" ""
+        "if (!applyCachedPhoto($iv, $k, YES, YES) && $k.length)")
+      (vec "loadBundledImageOffMain" "AMUIKitHost.m" ""
+        "int64_t $hit = applyCachedPhoto($iv, $assetKey, $tryNamed, NO);")
+      (vec "withSuppressedCallbacks" "AMUIKitHost.m" ""
+        "BOOL $wasSuppressed = $vc.suppressCallbacks;\n  $vc.suppressCallbacks = YES;\n  body();\n  $vc.suppressCallbacks = $wasSuppressed;\n}")))
+  (def- rows-3 () -> (list (vec str))
+    (list
+      (vec "applyPendingText" "AMUIKitHost.m" ""
+        "withSuppressedCallbacks($vc, ^{ $tf.text = $n.pendingText; });")
+      (vec "controlChanged" "AMUIKitHost.m" ""
+        "withSuppressedCallbacks(self, ^{ $f.text = $n.committedText ?: @\"\"; });")
+      (vec "applyVisualProps" "AMUIKitHost.m" ""
+        "UICubicTimingParameters")
+      (vec "registerStandardNativeEffects" "AMUIKitHost.m" ""
+        "for (NSString *$svc in @[ @\"native.clipboard\", @\"native.open_url\", @\"native.share\" ])")
+      (vec "ui_bind" "AMUIKitHost.m" ""
+        "int64_t $pr = (($gb >> 12) & 15) - 1, $ci = ($gb >> 8) & 15;")
+      (vec "touchFired" "AMUIKitHost.m" ""
+        "UIPanGestureRecognizer *$pg = $k == 3 ? (UIPanGestureRecognizer *)$g : nil;")
+      (vec "touchFired" "AMUIKitHost.m" ""
+        "CGFloat $sc = $k == 2 ? ((UIPinchGestureRecognizer *)$g).scale : 1.0;")
+      (vec "hotReloadReplayTapeWithBytecodeData" "AMUIKitHost.m" ""
+        "AmTapeReplayReport $rep = {.failed_turn_idx = -1};")
+      (vec "primaryScrollView" "AMUIKitHost.m" ""
+        "- (UIScrollView *)$primaryScrollView {\n  AMUIKitNode *$n;\n  for (uint32_t $i = 0; ($n = node_map_next(&_nodes, &$i));)\n    if ($n.kind == AM_VIEW_SCROLL_VIEW || $n.kind == AM_VIEW_LAZY_LIST)\n      return (UIScrollView *)$n.view;\n  return nil;\n}")
+      (vec "ui_scroll" "AMUIKitHostPresent.h" ""
+        "if (!$n || ($n.kind != AM_VIEW_SCROLL_VIEW && $n.kind != AM_VIEW_LAZY_LIST))")
+      (vec "enum" "AMUIKitHostChrome.h" ""
+        "static NSCache *newCache(NSUInteger $count, NSString *$name) {")
+      (vec "varlistWindowForScrollYQ4" "AMUIKitHostAnim.h" ""
+        "return am_ios_host_varlist_window(_alienHost, $scrollYQ4, $viewportHQ4, $overscan, $outWindow);")
+      (vec "am_uikit_projection_checks" "app_scene.aln" ""
+        "(step (s-visible-step b (+ b 40) (ffi-read-f64 b 72)")
+      (vec "runScrollBenchmarkWhenReady" "app_scene.aln" ""
+        "((not (= (s-sort-samples samples (runs)) 0)) 0)")
+      (vec "runScrollBenchmarkWhenReady" "app_scene.aln" ""
+        "(scroll-turns s 0 (warmup))")
+      (vec "runScrollBenchmarkWhenReady" "app_scene.aln" ""
+        "(scroll-turns s 0 (turns-per-run))")
+      (vec "onAnimDisplayLink" "AMUIKitHostAnim.h" ""
+        "$v.transform = nodeTransform($node);")
+      (vec "run_dev_reload" "am_ios_reconciler.c" ""
+        "$rc = owned_host_ready($h, $kind == 2 ?")
+      (vec "host_ready_guard" "am_ios_reconciler.c" ""
+        "return $rc != AM_OK ? $rc : owned_host_ready($h, $valid);")
+      (vec "touchFired" "AMUIKitHost.m" ""
+        "am_ios_host_send_gesture(_alienHost, (uint8_t)$ev, $n.nodeId, (uint32_t)($ev >> 24), viewEpoch(self), $q, 0);")
+      (vec "syncChromeLayout" "AMUIKitHostChrome.h" ""
+        "if ($cf >= 3) {\n    $n.blurView.layer.cornerRadius = $io[4];\n    $n.blurView.clipsToBounds = YES;\n  }")
+      (vec "ui_destroy" "AMUIKitHost.m" ""
+        "if ($pl && $pl.count < 64 && $n.view.subviews.count == 0 && $n.chromeRole.length == 0) {")))
+  (def- rows-4 () -> (list (vec str))
+    (list
+      (vec "walkDescendantColors" "AMUIKitHostChrome.h" ""
+        "($cn.isIcon ? 4 : 0) |\n                           ($cn.kind == AM_VIEW_BUTTON ? 8 : 0);")
+      (vec "ui_scroll" "AMUIKitHostPresent.h" ""
+        "snapScroll($vc, $n, $s, $y, NULL);")
+      (vec "ui_str" "AMUIKitHost.m" "static int ui_str("
+        "else if ($p == AM_PROP_IMAGE_PLACEHOLDER && $n.kind == AM_VIEW_IMAGE) {"
+        "$n.imagePlaceholder = $x;"
+        "} else if (($p == AM_PROP_ASSET_ID || $p == AM_PROP_IMAGE_URI) && $n.kind == AM_VIEW_IMAGE) {"
+        "BOOL $uri = $p == AM_PROP_IMAGE_URI;"
+        "($uri && am_ios_valid_image_uri($b, $bl) ? 4 : 0)"
+        "int64_t $r = am_uikit_s_img_src($b, $bl, $f, PS_VAL($n, AM_PROP_IMAGE_FIT));"
+        "if ($r <= 0)\n      return AM_OK;"
+        "NSString *$key = $off ? [$x substringFromIndex:$off] : $x;"
+        "$n.isIcon = ($r & 7) == 1;"
+        "$n->_source = $x, $n->_sourceProp = $p;"
+        "if ($n->_label) syncAccessibility($n);")
+      (vec "walker skips |8 subtrees" "AMUIKitHostChrome.h" ""
+        "if (!($st & 8))\n      walkDescendantColors($vc, $sub, $c, $restore);\n  }")
+      (vec "walker button kind flag" "AMUIKitHostChrome.h" ""
+        "($cn.kind == AM_VIEW_BUTTON ? 8 : 0);\n    int64_t $cls = $restore || ($nf & 2) ? 0 : [$sub isKindOfClass:UIButton.class] ? 1")
+      (vec "walker restore mode" "AMUIKitHostChrome.h" ""
+        "int64_t $st = am_uikit_s_tint_step($cls, $nf, $restore ? 1 : 0);\n    if (($st & 7) == 1)")
+      (vec "delta cap reads both lengths" "AMUIKitHost.m" ""
+        "int64_t $cap = am_uikit_s_delta_cap((int64_t)$baseAmbc.length, (int64_t)$amdp.length, AM_BC_MAX_BYTES);\n  if (!_alienHost || $cap < 0) return AM_ERR_INVALID;")
+      (vec "delta cap checks the host" "AMUIKitHost.m" ""
+        "if (!_alienHost || $cap < 0) return AM_ERR_INVALID;\n  NSMutableData *$patched = [NSMutableData dataWithLength:(NSUInteger)$cap];")
+      (vec "recognizer guard swipe class" "AMUIKitHost.m" ""
+        "if ($g && $ci == 5) /* the leaf binds exactly the four swipe slots */\n        ((UISwipeGestureRecognizer *)$g).direction = (UISwipeGestureRecognizerDirection)$gc[3 + $k];")
+      (vec "snapScroll stops before resizing" "AMUIKitHostPresent.h" ""
+        "withSuppressedCallbacks($vc, ^{\n    stopNativeScroll($s);\n    if ($size && !CGSizeEqualToSize($s.contentSize, *$size))\n      $s.contentSize = *$size;\n    double $py = am_uikit_s_scroll_offset($y, $n->_ls[AML_BASE], $n->_ls[AML_PARKED], $s.contentSize.height,")
+      (vec "ui_window snaps the committed offset" "AMUIKitHostPresent.h" ""
+        "snapScroll($vc, $n, $s, $n->_ls[AML_COMMITTED], &$size);\n  if ($wp & 2)")
+      (vec "refresh begin before attach" "AMUIKitHost.m" ""
+        "((UIScrollView *)$n.view).refreshControl = $n.refreshControl = $rc;\n    if ($gb == 8) [$rc beginRefreshing];\n  } else if ($gb > 255) { /* leaf-pinned: class 1..5, slots and peer < AMG_SLOTS */")
+      (vec "clear tint restores only a tinted role" "AMUIKitHostChrome.h" ""
+        "else if ($oldBits & AMC_TINTED)\n    restoreTintedChromeSubtree($vc, $n);\n}")
+      (vec "walker restore sends no class query" "AMUIKitHostChrome.h" ""
+        "int64_t $cls = $restore || ($nf & 2) ? 0 : [$sub isKindOfClass:UIButton.class] ? 1\n                  : [$sub isKindOfClass:UIImageView.class] ? 2 : [$sub isKindOfClass:UILabel.class] ? 3 : 0;")
+      (vec "deep link path offset" "AMUIKitHost.m" ""
+        "const uint8_t *$path = $sl ? $rb + $sl : (const uint8_t *)\"/\";\n  size_t pathLen = $sl ? $rd.length - (size_t)$sl : 1U;\n  if (!am_ios_valid_deep_link_route($path, pathLen)) return NO;")
+      (vec "blur rounds the glass pill" "AMUIKitHostChrome.h" ""
+        "}\n  if ($cf >= 3) {\n    $n.blurView.layer.cornerRadius = $io[4];\n    $n.blurView.clipsToBounds = YES;")
+      (vec "blur keeps the glass pill border" "AMUIKitHostChrome.h" ""
+        "int64_t $cf = am_uikit_s_chrome_frame_v2(CHROME_ID($n), $io);\n  if ($cf == 3) {\n    $n.blurView.layer.cornerCurve = kCACornerCurveContinuous;\n    $n.blurView.layer.borderWidth = 0.5;")
+      (vec "blur frame after the leaf" "AMUIKitHostChrome.h" ""
+        "$n.blurView.frame = CGRectMake($io[0], $io[1], $io[2], $io[3]);\n}")
+      (vec "create button factory" "AMUIKitHost.m" ""
+        "UIView *$v = (($cp >> 4) & 7) == 2 ? [UIButton buttonWithType:UIButtonTypeCustom]\n                                    : popPooled($vc->_pools[($cp >> 7) & 3], $cls[($cp >> 4) & 7]);")
+      (vec "create pool bits" "AMUIKitHost.m" ""
+        ": popPooled($vc->_pools[($cp >> 7) & 3], $cls[($cp >> 4) & 7]);\n  UIControl *$control = (UIControl *)$v;")))
+  (def- rows-5 () -> (list (vec str))
+    (list
+      (vec "photo named write" "AMUIKitHost.m" ""
+        "BOOL $write = ($named && !$clearOnMiss) || (($hit || $clearOnMiss) && ($iv.image != $hit || $iv.layer.contents == nil));\n  if ($write) $iv.image = $hit;")
+      (vec "photo cache insert" "AMUIKitHost.m" ""
+        "if ($named) cachePhoto($named, $k);\n  UIImage *$hit = $named ?: $im;")
+      (vec "effect error mapping" "AMUIKitHost.m" ""
+        "BOOL $clipboard = [$svc isEqualToString:@\"native.clipboard\"], $openUrl = [$svc isEqualToString:@\"native.open_url\"];"
+        "if ($clipboard) {"
+        "if ($openUrl) {")
+      (vec "list state order" "AMUIKitHost.m" ""
+        "enum { AML_PARKED, AML_BASE, AML_CONTENT_H, AML_LIST_ID, AML_INC, AML_GEN, AML_JUMP, AML_WIN_JUMP, AML_COMMITTED, AML_N };")
+      (vec "recognizer, button and refresh slots" "AMUIKitHost.m" ""
+        "enum { AMG_SLOTS = 9, AMG_BUTTON = 9, AMG_REFRESH = 10 };")
+      (vec "overlay nav motion gate" "AMUIKitHostPresent.h" ""
+        "BOOL $animate = ($r & 4) && ($nav || !UIAccessibilityIsReduceMotionEnabled());")
+      (vec "effect open failure" "AMUIKitHost.m" ""
+        "done($ok ? AM_OK : AM_ERR_UNAVAILABLE, @\"\");\n      }];")
+      (vec "scroll batch offset" "app_scene.aln" ""
+        "(scroll-turn s (fx+ (mod i (turns-per-run)) 1) (turns-per-run))")
+      (vec "suppression restore" "AMUIKitHost.m" ""
+        "}\n  $vc.suppressCallbacks = $wasSuppressed;\n  return AM_OK;\n}\nstatic NSString *S(const uint8_t *s, uint16_t $n) {\n  return $n ? [[NSString alloc] initWithBytes:s length:$n encoding:NSUTF8StringEncoding] ?: @\"\" : @\"\";")
+      (vec "write z bias" "AMUIKitHost.m" ""
+        "$parent.nonzeroChildZCount += (NSUInteger)$arg - 1U;\n    if ($parent) ui_place($parent, $n, [$parent.children indexOfObjectIdenticalTo:$n]);")
+      (vec "deep link fail closed" "AMUIKitHost.m" "- (BOOL)handleDeepLinkURL:"
+        "if (!_alienHost || !host || ![_allowedDeepLinkHostSet containsObject:host]) return NO;"
+        "NSString *$raw = url.absoluteString;")
+      (vec "deep link nil allowlist" "AMUIKitHost.m" "- (void)setAllowedDeepLinkHosts:"
+        "_allowedDeepLinkHostSet = hosts ? [NSSet setWithArray:hosts] : nil;")))
+
+  ;; Guards, ownership and outputs in code that host_objc.aln does run, where its cases see no difference without them.
+  (def- rows-6 () -> (list (vec str))
+    (list
+      (vec "header-only batch" "AMUIKitHost.m" "- (void)dispatchCommittedEffects {"
+        "|| $len <= AM_AMEF_HDR_SIZE) return;")
+      (vec "service receipt has its status and text" "AMUIKitHost.m" "- (void)dispatchBatch:"
+        "NSData *$d = utf8($detail);"
+        "deliverReceipt($weak, AM_EV_EFFECT_RESULT, $eid, $epoch, $status, $d, $len, 0, 3);")
+      (vec "receipt owner, follow-up turn and quarantine" "AMUIKitHost.m" "static void deliverReceipt("
+        "__weak AMUIKitViewController *$owner = $vc;"
+        "if ($retries) dispatch_async("
+        "deliverReceipt($owner,"
+        "if ($rc == AM_OK || $flags) { [$vc dispatchCommittedEffects]; return; }"
+        "$flags = AM_EV_FLAG_QUARANTINE_ASYNC;")
+      (vec "focus retry holds nothing" "AMUIKitHost.m" "static void focusIfDesired("
+        "__weak AMUIKitNode *$wn = $n;"
+        "__weak AMUIKitViewController *$owner = $vc;"
+        "focusIfDesired($owner, $wn, NO);")
+      (vec "node map add to a full table" "AMUIKitHost.m" "static void node_map_add("
+        "if ($i < 0) return;")
+      (vec "node map erase keeps the node to its end" "AMUIKitHost.m" "static void node_map_erase("
+        "__attribute__((objc_precise_lifetime, unused)) AMUIKitNode *$removed = $map->entries[$hole].value;"
+        "$map->entries[$hole].value = nil;")
+      (vec "presentation epoch bound" "AMUIKitHost.m" "- (uint32_t)presentationEpoch {"
+        "return $n && $n <= AM_IOS_MAX_PRESENT_DEPTH ? _presEpochs[$n - 1] : 0;")
+      (vec "trait table starts with none" "AMUIKitHost.m" "static void syncAccessibility("
+        "const int64_t $traits[] = {UIAccessibilityTraitNone, UIAccessibilityTraitButton,")
+      (vec "mount without a view" "AMUIKitHost.m" "static void mountNativeHostedViewIfReady("
+        "UIView *$hv = nil;"
+        "if (!$hv) return;"
+        "[$n.view addSubview:$hv];")
+      (vec "throwing update tears the view down" "AMUIKitHost.m" "static int ui_str("
+        "@try {"
+        "$f.updateBlock($n.nativeHostedView, $x);"
+        "} @catch (NSException *$ex) { (void)$ex; destroyNativeHostedView($vc, $n); }")
+      (vec "deep link refused by the leaf" "AMUIKitHost.m" "- (BOOL)handleDeepLinkURL:"
+        "int64_t $sl = am_uikit_s_deep_route($rb, (int64_t)$rd.length, $hd.bytes, (int64_t)$hd.length);"
+        "if ($sl < 0) return NO;")
+      (vec "window output after the owner check" "am_ios_reconciler.c" "int am_ios_host_varlist_window("
+        "int $rc = owner_status($h);\n  if ($rc != AM_OK) return $rc;"
+        "*$out = (AmVarListWindow){0};")
+      (vec "reload outputs after the owner check" "am_ios_reconciler.c" "static int run_dev_reload("
+        "int $rc = owner_status($h);\n  if ($rc != AM_OK) return $rc;"
+        "if ($kind == 2 && $mac) am_memset($mac, 0, 32);"
+        "am_memset($rep, 0, sizeof(AmTapeReplayReport))")))
+
+  (def source-contracts () -> (list (vec str))
+    (append (rows-1) (append (rows-2) (append (rows-3) (append (rows-4) (append (rows-5) (rows-6)))))))
+)

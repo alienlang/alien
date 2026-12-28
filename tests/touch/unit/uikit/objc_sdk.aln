@@ -1,0 +1,47 @@
+;;; Linux Clang needs only the types and selectors of the UIKit calls made by the extracted host.
+;;; These declarations have no behavior; c11/objc/model.aln implements the messages the probe observes.
+(module uikit.objc_sdk
+  (import str :as s)
+  (export declarations)
+
+  ;; Print Objective-C declarations from a list of SDK signature rows.
+  (def- (render a) ((f (fn (a) str)) (rows (list a)) (acc (list str))) -> str
+    (if (null rows) (string-join (reverse acc) "") (render f (cdr rows) (cons (funcall f (car rows)) acc))))
+
+  ;; Print one interface from its parent, property groups and method declarations.
+  (def- interface ((name str) (parent str) (props (list (pair str str))) (methods (list str))) -> str
+    (cat "@interface " name (if (equal parent "") "" (cat " : " parent)) "\n"
+         (render (lambda ((p (pair str str))) -> str (cat "@property" (car p) " " (cdr p) ";\n")) props nil)
+         "\n" (string-join methods ";\n") (if (null methods) "" ";\n") "@end\n"))
+
+  ;; Apple SDK selectors needed by the Linux probe, grouped by their return ABI.
+  (def declarations () -> str
+    (cat "#include <stdlib.h>\n#include \"am_ios_leaf_s.h\"\n"
+         "typedef void (^dispatch_block_t)(void);\ntypedef struct { union { double width, height; } size; } CGRect;\ntypedef struct { union { double width, height; }; } CGSize;\n"
+         "typedef long dispatch_once_t;\ntypedef void *CGImageRef;\n@class NSURL;\n@protocol NSObject @end\n"
+         (interface "NSObject" "" nil (list "+ new" "+ alloc" "+ (Class)class" "+ (void *)instanceMethodForSelector:(SEL)s" "- copy" "- init" "- (BOOL)isEqual:o" "- (BOOL)isKindOfClass:(Class)c"))
+         (interface "UIView" "NSObject"
+           (list (cons "(class)" "UIView *systemBackgroundColor, *secondarySystemBackgroundColor, *labelColor, *systemBlueColor, *whiteColor, *mainBundle, *ephemeralSessionConfiguration, *defaultCenter") (cons "(class)" "long isMainThread")
+                 (cons "" "UIView *layer, *window, *superview, *tintColor, *backgroundColor, *text, *accessibilityLabel, *lastObject, *firstObject, *view, *viewIfLoaded, *presentingViewController, *presentedViewController, *delegate, *image, *contents, *name, *refreshControl")
+                 (cons "" "NSURL *URL") (cons "" "CGImageRef CGImage") (cons "" "CGSize size") (cons "" "double scale")
+                 (cons "" "long tag, count, length, textAlignment, autoresizingMask, accessibilityTraits, enabled, isAccessibilityElement, accessibilityElementsHidden, accessibilityViewIsModal, cornerRadius, alpha, transform, contentMode, clipsToBounds, statusCode")
+                 (cons "" "long removeFromSuperview, removeLastObject, removeAllObjects, selectionChanged, impactOccurred, invalidateAndCancel, layoutIfNeeded, isFirstResponder, becomeFirstResponder, resignFirstResponder, startAnimation, invalidate, cancel, resume, beginRefreshing, endRefreshing")
+                 (cons "" "long HTTPCookieAcceptPolicy, qualityOfService, maxConcurrentOperationCount") (cons "" "id URLCache")
+                 (cons "" "const void *bytes") (cons "" "CGRect frame, bounds"))
+           (list "+ colorWithWhite:(double)w alpha:(double)a" "+ dataWithBytes:(const void *)b length:(long)n" "- initWithFrame:(CGRect)f" "- initWithStyle:(long)s"
+                 "- initWithBytes:(const void *)b length:(long)n encoding:(long)e" "- dataUsingEncoding:(long)e" "- addSubview:v" "- (BOOL)isDescendantOfView:v"
+                 "- setTitle:t forState:(long)s" "- setTitleColor:c forState:(long)s" "- addTarget:t action:(SEL)a forControlEvents:(long)e" "- addObject:o" "- (BOOL)containsObject:o" "+ setWithArray:(id)a" "- removeObserver:o"
+                 "- objectAtIndexedSubscript:(long)i" "- objectForKeyedSubscript:k" "- setObject:o forKeyedSubscript:k" "- dismissViewControllerAnimated:(BOOL)a completion:c"
+                 "+ imageNamed:n" "+ imageWithContentsOfFile:p" "+ imageWithData:d" "+ systemImageNamed:n withConfiguration:c" "+ configurationWithPointSize:(double)s weight:(long)w"
+                 "- imageWithRenderingMode:(long)m" "- imageByPreparingForDisplay" "- pathForResource:n ofType:t" "- (BOOL)hasPrefix:s" "- (BOOL)isEqualToString:s" "- substringFromIndex:(long)i"
+                 "- objectForKey:k" "- setObject:o forKey:k" "- setObject:o forKey:k cost:(long)c" "+ setWithCapacity:(long)n" "- addOperationWithBlock:(dispatch_block_t)b"
+                 "+ sessionWithConfiguration:c delegate:d delegateQueue:q" "- dataTaskWithURL:u completionHandler:(void (^)(id, id, id))b"
+                 "- removeTarget:t action:(SEL)a forControlEvents:(long)e" "- initWithDuration:(double)s dampingRatio:(double)d animations:(dispatch_block_t)b"))
+         (render (lambda ((name str)) -> str (interface name "UIView" nil nil))
+                 (s/split-char "UIControl UIButton UILabel UIViewController NSString NSConstantString NSData NSMutableArray<T> NSMutableDictionary<A,B> NSOperationQueue NSHTTPURLResponse" " ") nil)
+         (interface "NSCache<A,B>" "UIView" (list (cons "" "long countLimit, totalCostLimit")) nil)
+         (interface "NSURL" "NSObject" (list (cons "" "NSString *host, *absoluteString")) (list "+ URLWithString:(NSString *)s" "- initWithString:(NSString *)s"))
+         "id objc_getAssociatedObject(id, const void *), dispatch_get_main_queue(void);\nlong dispatch_time(long, long);\nsize_t CGImageGetWidth(CGImageRef), CGImageGetHeight(CGImageRef);\n"
+         "void objc_setAssociatedObject(id, const void *, id, long), dispatch_async(id, id), dispatch_after(long, id, id), dispatch_source_cancel(id), dispatch_once(dispatch_once_t *, dispatch_block_t);\n"
+         "#define __APPLE__ 1\n#include \"AMUIKitHost.h\"\n#undef __APPLE__\n"))
+)

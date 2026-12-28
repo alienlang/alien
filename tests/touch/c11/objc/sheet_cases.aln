@@ -1,0 +1,407 @@
+;;; tests/touch/c11/objc/sheet_cases.aln -- Sheets, overlays and buttons that leave a presentation: the shipped
+;;; AMUIKitSheetDelegate, ui_present, dismissSheet and dismissPresentation, and TouchKit's origin-checked pop, over a real
+;;; reconciler host. An origin can be valid, stale before the tap, or go stale while queued input drains or the app's screen
+;;; provider runs. Each check exits with its own number.
+
+(module objc.sheet_cases
+  (import objc.model :as m)
+  (import objc.probe :as p)
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (export sheet-cases)
+
+  ;; ---- What happens in between ----
+
+  ;; Slot 2 has the controller, 3 the view that a change moves, 4 its other parent, 5 the reconciler host, 7 the change to make,
+  ;; 8 the screen that the provider reports, 9 the calls to it, 10 the drains, 11 the events sent, 12 the last native sheet.
+  (def- slot ((i i64)) -> int !ffi (fc/c-slot-get-u64 i))
+  (def- num ((i i64)) -> i64 !ffi (fc/c-slot-get i))
+  (def- change! ((k i64)) -> i64 !ffi (fc/c-slot-set 7 k))
+
+  (def- vc () -> int !ffi (slot 2))
+  (def- modals () -> int !ffi (p/get (vc) "modalViews"))
+  (def- sheets () -> int !ffi (p/get (vc) "presentedSheets"))
+  (def- word-at ((name str) (i i64)) -> int !ffi (ffi-ptr-add (m/ivar (vc) name) (* 4 i)))
+  (def- screen! ((i i64) (id i64)) -> i64 !ffi (fc/wr-u32! (word-at "_presIds" i) 0 id))
+  (def- stamp! ((ep i64) (i i64)) -> i64 !ffi (if (= i 8) 0 (progn (fc/wr-u32! (word-at "_presEpochs" i) 0 ep) (stamp! ep (+ i 1)))))
+  (def- instance () -> int !ffi (ffi-read-u64 (m/ivar (vc) "_activeInstanceId") 0))
+  (def- instance! ((v int)) -> i64 !ffi (ffi-write-u64 (m/ivar (vc) "_activeInstanceId") 0 v) 0)
+  (def- next-instance! () -> i64 !ffi (p/get (vc) "invalidateRuntimeInstance") 0)
+  ;; Make list l hold a and b, or fewer where they are 0.
+  (def- hold! ((l int) (a int) (b int)) -> i64 !ffi
+    (m/retain a) (p/get l "removeAllObjects") (if (= a 0) 0 (p/set! l "addObject:" a)) (if (= b 0) 0 (p/set! l "addObject:" b)) (m/release! a))
+  (def- hold-new! ((l int) (keep i64)) -> i64 !ffi
+    (let ((o (m/new-obj "UIViewController")) (a (if (= keep 1) (m/item l 0) 0)))
+      (if (= a 0) (hold! l o 0) (hold! l a o)) (m/release! o)))
+
+  ;; One incremental frame that presents a native sheet for screen 701: same view epoch, next frame.
+  (def- commit-sheet () -> i64 (!io !ffi)
+    (p/commit! (slot 5) 0 1) (present! (list 701 2) 1 (ios/c-ios-ve (slot 5))) 0)
+
+  ;; Change number k of the state that an origin depends on.
+  (def- make-change ((k i64)) -> i64 (!io !ffi)
+    (cond ((= k 1) (screen! 1 (+ (fc/rd-u32 (word-at "_presIds" 1) 0) 1)))
+          ((or (= k 2) (= k 16)) (p/commit! (slot 5) (+ (ios/c-ios-ve (slot 5)) 1) 2))
+          ((= k 3) (next-instance!))
+          ((= k 4) (let ((v (p/view "UIView" t))) (hold! (modals) (m/item (modals) 0) v) (m/release! v)))
+          ((= k 5) (p/get (modals) "removeLastObject") 0)
+          ((or (= k 6) (= k 8)) (m/put! (slot 3) "attached" 0))
+          ((= k 7) (m/link! (slot 3) "superview" (slot 4)))
+          ((= k 9) (m/put! (slot 3) "attached" 1))
+          ((or (= k 11) (= k 15)) (p/get (modals) "removeAllObjects") 0)
+          ((= k 12) (hold-new! (sheets) 0))
+          ((= k 13) (p/get (modals) "removeLastObject") (p/get (sheets) "removeAllObjects") 0)
+          ((= k 14) (hold-new! (modals) 0) (hold-new! (modals) 1))
+          ((or (= k 17) (= k 18)) (commit-sheet)) (t 0)))
+  (def- drain ((b int)) -> i64 (!io !ffi)
+    (fc/c-slot-inc 10) (let ((k (num 7))) (if (or (= k 8) (= k 15) (= k 16) (= k 18)) 0 (make-change k))))
+  (def- top-screen ((b int)) -> i64 (!io !ffi)
+    (fc/c-slot-inc 9) (let ((k (num 7))) (if (or (= k 8) (= k 15) (= k 16) (= k 18)) (make-change k) 0)) (num 8))
+  ;; The provider reports screen s, or there is none for -1.
+  (def- supply! ((s i64)) -> i64 !ffi
+    (fc/c-slot-set 8 s)
+    (p/set! (vc) "setTkCommittedTopScreenProvider:" (if (< s 0) 0 (m/block-of (ffi-callback top-screen ((b c-ptr)) -> u32)))))
+
+  ;; Stand in for the only part of ui_present that needs iOS 16: a presented controller with the shipped dismissal delegate.
+  (def- native-sheet ((c int) (n int) (i i64) (ep i64)) -> bool (!io !ffi)
+    (let ((sc (m/new-obj "UIViewController")) (pc (m/new-obj "UIPresentationController")) (o (m/new-obj "NSObject")))
+      (m/link! pc "presentedViewController" sc)
+      (p/bind-sheet pc c ep i)
+      (p/set! (p/get c "presentedSheets") "addObject:" sc) (p/set! (p/get c "modalViews") "addObject:" o)
+      (m/release! sc) (m/release! o) (m/release! (slot 12)) (fc/c-slot-set-u64 12 pc) t))
+  (export-c "presentNativeSheet" native-sheet ((c c-ptr) (n c-ptr) (i u32) (ep u32)) -> bool)
+
+  ;; Present entries (screen kind ...) at view epoch ep through ui_present. Entry i has root node i + 1.
+  (def- fill ((b int) (xs (list i64)) (i i64)) -> i64 !ffi
+    (if (null xs) i
+      (let ((e (ffi-ptr-add b (* 32 i))))
+        (fc/wr-u32! e 0 (car xs)) (fc/wr-u32! e 4 (+ i 1)) (fc/wr-u8! e 8 (cadr xs)) (fill b (cddr xs) (+ i 1)))))
+  (def- present! ((xs (list i64)) (n i64) (ep i64)) -> bool (!io !ffi)
+    (let ((b (fc/xalloc 256))) (fill b xs 0) (let ((rc (p/ui-present (vc) b n ep))) (fc/xfree b) (= rc 0))))
+
+  ;; ---- Taps and what they cost ----
+
+  (def- tap ((b int)) -> i64 !ffi (p/set! (vc) "dismissPresentation:" b))
+  (def- attempt ((pc int)) -> i64 !ffi (p/set! (vc) "presentationControllerDidAttemptToDismiss:" pc))
+  (def- swipe ((pc int)) -> i64 !ffi (p/set! (p/get pc "delegate") "presentationControllerDidAttemptToDismiss:" pc))
+  (def- pop? ((screen i64) (depth i64) (ep i64)) -> bool !ffi
+    (p/told? (vc) "requestSerializedOriginPop:resultingDepth:originViewEpoch:" screen depth ep 0))
+  (def- pop-now? ((screen i64) (depth i64)) -> bool !ffi (p/told? (vc) "requestSerializedOriginPop:resultingDepth:" screen depth 0 0))
+  (def- stamp-view ((v int) (screen i64) (depth i64) (ep i64)) -> int !ffi
+    (p/ask (vc) "stampOriginTagOnView:screenId:resultingDepth:viewEpoch:" v screen depth ep))
+  (def- sync-overlay () -> int !ffi (p/get (vc) "tkSyncPlainOverlayTags"))
+  (def- button-in ((up int) (tag i64)) -> int !ffi
+    (let ((b (p/view "UIButton" nil))) (p/set! up "addSubview:" b) (p/set! b "setTag:" tag) (m/release! b) b))
+  (def- tag-of ((screen i64)) -> i64 (+ (* 16 screen) 2))
+
+  ;; Events sent, drains, provider calls, and objects made since `mark`: an origin that is refused at once allocates nothing.
+  (def- now () -> (vec i64) !ffi (vec (num 11) (num 10) (num 9) (m/made-count)))
+  (def- cost? ((a (vec i64)) (sent i64) (drained i64) (asked i64) (made i64)) -> bool !ffi
+    (let ((b (now)))
+      (and (= (- (at b 0) (at a 0)) sent) (or (< drained 0) (= (- (at b 1) (at a 1)) drained)) (or (< asked 0) (= (- (at b 2) (at a 2)) asked))
+           (or (< made 0) (= (- (at b 3) (at a 3)) made)))))
+  (def- once? ((a (vec i64))) -> bool !ffi (cost? a 1 -1 -1 -1))
+  (def- free? ((a (vec i64))) -> bool !ffi (cost? a 0 0 0 0))
+  ;; The last event was a pop to this depth at this view epoch.
+  (def- sent? ((depth i64) (ep i64)) -> bool !ffi
+    (let ((b (slot 28))) (and (= (fc/rd-u8 b 20) 7) (= (fc/rd-u32 b 44) depth) (= (fc/rd-u32 b 52) ep))))
+
+  ;; Run f with a controller of class c over a host at view epoch ep that presents two screens. Its stacks are empty.
+  (def- with-vc ((c str) (ep i64) (f (fn (int) i64 (!io !ffi)))) -> i64 (!io !ffi)
+    (let* ((mark (m/pool-push)) (hm (p/host-of ep)) (v (p/new-vc c (car hm))))
+      (fc/c-slot-set-u64 2 v) (fc/c-slot-set-u64 5 (car hm)) (change! 0)
+      (if (equal c "AMTouchKitViewController") (progn (supply! -1) (p/set! v "setTkFlushPendingQueue:" (m/block-of (ffi-callback drain ((b c-ptr)) -> i64)))) 0)
+      (let ((buf (fc/xalloc 128)))
+        (fc/c-slot-set-u64 28 buf)
+        (f v)
+        (m/release! (slot 12)) (fc/c-slot-set-u64 12 0) (fc/c-slot-set-u64 28 0) (fc/xfree buf))
+      (p/drop-vc! v) (m/pool-pop! mark) (p/free-host! hm)))
+  (def- kit ((ep i64) (f (fn (int) i64 (!io !ffi)))) -> i64 (!io !ffi) (with-vc "AMTouchKitViewController" ep f))
+  ;; Two hand-made screens, 88 below 22, where the top is overlay b or, for 0, a native sheet's placeholder.
+  (def- stack! ((a int) (b int) (ep i64)) -> i64 !ffi
+    (screen! 0 88) (screen! 1 22) (stamp! ep 0)
+    (let ((o (m/new-obj "NSObject"))) (hold! (modals) (if (= a 0) o a) (if (= b 0) o b)) (m/release! o)))
+  (def- on-window () -> int !ffi (p/view "UIView" t))
+  ;; A presented controller whose view is v, and its presentation controller.
+  (def- sheet-of ((v int)) -> int !ffi
+    (let ((sc (m/new-obj "UIViewController")) (pc (m/new-obj "UIPresentationController")))
+      (if (= v 0) 0 (m/link! sc "view" v)) (m/link! pc "presentedViewController" sc) (m/release! sc) pc))
+  (def- shown ((pc int)) -> int !ffi (p/get pc "presentedViewController"))
+  (def- show-view! ((pc int) (v int)) -> i64 !ffi (m/link! (shown pc) "view" v))
+
+  ;; ---- The stock controller ----
+
+  ;; The delegate is its own object with the epoch and depth of its sheet, holds the host weakly and dies with the sheet.
+  (def- stock-sheet () -> i64 (!io !ffi)
+    (let ((before (m/live)) (pc (sheet-of 0)))
+      (with-vc "AMUIKitViewController" 7
+        (lambda ((v int)) -> i64
+          (let ((sc (shown pc)) (h (slot 5)) (a (now)))
+            (m/link! v "sheet" pc) (hold! (sheets) sc 0)
+            (p/bind-sheet pc v 7 1) (swipe pc)
+            (p/ck! 3 (once? a)) (p/ck! 4 (sent? 1 7))
+            (p/commit! h 8 2) (swipe pc) (p/ck! 5 (once? a))
+            (p/bind-sheet pc v 8 3) (swipe pc) (p/ck! 6 (once? a))
+            (p/bind-sheet pc v 8 1) (hold-new! (sheets) 0) (swipe pc) (p/ck! 74 (once? a))
+            (hold! (sheets) sc 0) 0)))
+      (let ((a (now))) (swipe pc) (p/ck! 7 (free? a)))
+      (m/release! pc) (p/ck! 8 (= (m/live) before))))
+
+  ;; A stock overlay button pops only from inside the live overlay, with that overlay's screen in its tag.
+  (def- stock-overlay () -> i64 (!io !ffi)
+    (with-vc "AMUIKitViewController" 9
+      (lambda ((v int)) -> i64
+        (let* ((low (on-window)) (up (on-window)) (b (button-in up (tag-of 22))) (a (now)))
+          (stack! low up 9)
+          (tap b) (p/ck! 9 (and (once? a) (sent? 1 9)))
+          (m/link! b "superview" low) (tap b) (p/ck! 10 (once? a))
+          (m/link! b "superview" up) (p/set! b "setTag:" (tag-of 23)) (tap b) (p/ck! 11 (once? a))
+          (stack! low 0 9) (p/set! b "setTag:" (tag-of 22)) (tap b) (p/ck! 12 (once? a))
+          (m/release! low) (m/release! up)))))
+
+  ;; ---- TouchKit ----
+
+  ;; Tap control k (0 Dismiss, 1 Back, 2 backdrop) that ui_present made for `screen`, with the state intact and then changed.
+  (def- chrome-tap ((k i64) (screen i64) (z i64)) -> i64 (!io !ffi)
+    (kit 31
+      (lambda ((v int)) -> i64
+        (p/ck! 56 (present! (list 88 1 screen (if (= k 1) 1 3)) 2 31))
+        (let* ((low (m/item (modals) 0)) (ov (m/item (modals) 1)) (card (m/item ov (- (m/items ov) 1)))
+               (b (if (= k 2) (m/item ov 0) (m/item card 1))) (born (instance)) (root (p/get v "view")) (up (p/get b "superview"))
+               (act (m/prop b "action")) (a (now)))
+          (p/ck! (+ 13 z k) (and (p/told? b "isKindOfClass:" (m/class-of "UIButton") 0 0 0) (= (p/get b "target") v)
+                                 (equal (ffi-read-cstr (ffi-read-ptr act 0) 64) "dismissPresentation:") (= (p/get b "tag") (tag-of screen))))
+          (m/retain ov) (tap b)
+          (p/ck! (+ 16 z k) (cost? a 1 1 0 1)) (p/ck! (+ 19 z) (sent? 1 31))
+          (if (= screen 0) 0 (stale-taps b ov low root up born screen))
+          (m/release! ov)))))
+
+  ;; Every way for that tap to be stale: before it (20 to 22, 81, 82), by the provider's veto (23), or by a change in the drain.
+  (def- stale-taps ((b int) (ov int) (low int) (root int) (up int) (born int) (screen i64)) -> i64 (!io !ffi)
+    (let ((a (now)))
+      (m/put! root "attached" 0) (fc/c-slot-set-u64 3 root) (change! 9) (tap b) (m/put! root "attached" 1) (p/ck! 81 (free? a))
+      (m/link! b "superview" low) (fc/c-slot-set-u64 3 b) (fc/c-slot-set-u64 4 up) (change! 7) (tap b) (p/ck! 82 (free? a))
+      (m/link! b "superview" up) (change! 0)
+      (m/put! root "attached" 0) (tap b) (m/put! root "attached" 1) (p/ck! 20 (free? a))
+      (p/set! b "setTag:" (- (tag-of screen) 16)) (tap b) (p/set! b "setTag:" (tag-of screen)) (p/ck! 21 (free? a))
+      (m/link! b "superview" low) (tap b) (m/link! b "superview" up) (p/ck! 22 (free? a))
+      (supply! 88) (tap b) (p/ck! 23 (cost? a 0 1 1 -1)) (supply! -1)
+      (change-taps b ov low born screen 1)
+      (let ((c (now)))
+        (p/ck! 29 (not (pop? screen 0 31))) (p/ck! 30 (pop? screen 1 31)) (p/ck! 31 (cost? c 1 1 0 -1)))))
+  (def- change-taps ((b int) (ov int) (low int) (born int) (screen i64) (k i64)) -> i64 (!io !ffi)
+    (if (= k 6) 0
+      (let ((a (now)))
+        (change! k) (tap b) (change! 0) (p/ck! (+ 23 k) (cost? a 0 1 0 -1))
+        (fc/wr-u32! (word-at "_presIds" 1) 0 screen) (instance! born) (hold! (modals) low ov)
+        (if (= (ios/c-ios-ve (slot 5)) 31) 0 (p/commit! (slot 5) 31 2))
+        (change-taps b ov low born screen (+ k 1)))))
+
+  ;; An origin stamped just before its epoch commits, senders that the drain or the provider detaches, a new runtime instance,
+  ;; the host's tag against the provider's, screen 0, an app-owned stack, and a swipe on a stamped sheet.
+  (def- revalidate () -> i64 (!io !ffi)
+    (kit 30
+      (lambda ((v int)) -> i64
+        (let* ((low (on-window)) (ov (on-window)) (b (button-in ov (tag-of 22))) (h (slot 5)))
+          (stack! low ov 31) (sync-overlay) (p/commit! h 31 2)
+          (let ((a (now))) (tap b) (p/ck! 60 (and (once? a) (sent? 1 31))))
+          (supply! 22) (fc/c-slot-set-u64 4 low) (detached-by b ov 6)
+          (change! 0) (next-instance!)
+          (let ((a (now))) (tap b) (p/ck! 67 (free? a)))
+          (stack! low 0 31)
+          (let ((a (now)))
+            (p/ck! 61 (and (not (pop? 22 0 31)) (cost? a 0 0 0 -1))) (p/ck! 62 (and (pop? 22 1 31) (once? a)))
+            (supply! 33) (p/ck! 63 (not (pop? 33 1 31))))
+          (screen! 1 0) (supply! 0)
+          (let ((a (now))) (p/ck! 64 (and (not (pop? 0 0 31)) (pop? 0 1 31) (once? a))))
+          (p/get (modals) "removeAllObjects")
+          (let ((a (now)))
+            (p/ck! 65 (not (pop? 0 0 31))) (supply! -1) (p/ck! 65 (and (not (pop? 0 0 31)) (= (num 11) (at a 0))))
+            (supply! 44) (p/ck! 66 (pop? 44 0 31)))
+          (supply! -1) (stack! low 0 31)
+          (let ((root (on-window)))
+            (let ((pc (sheet-of root)))
+              (stamp-view root 22 1 31)
+              (let ((a (now)))
+                (attempt pc) (p/ck! 69 (once? a))
+                (change! 6) (fc/c-slot-set-u64 3 root) (attempt pc)
+                (p/ck! 70 (once? a)) (m/put! root "attached" 1) (change! 0) (next-instance!))
+              (let ((a (now))) (attempt pc) (p/ck! 68 (free? a)))
+              (m/release! pc) (m/release! root)))
+          (m/release! low) (m/release! ov)))))
+  ;; Changes 6 (detach the overlay), 7 (move the button) and 8 (detach it from the provider). Only 8 gets to ask the provider.
+  (def- detached-by ((b int) (ov int) (k i64)) -> i64 (!io !ffi)
+    (if (= k 9) 0
+      (let ((a (now)))
+        (change! k) (fc/c-slot-set-u64 3 (if (= k 7) b ov)) (tap b)
+        (p/ck! (+ 65 k) (= (num 11) (at a 0))) (p/ck! 89 (= (- (num 9) (at a 2)) (if (= k 8) 1 0)))
+        (m/put! ov "attached" 1) (m/link! b "superview" ov)
+        (detached-by b ov (+ k 1)))))
+
+  ;; A native sheet that the host presented: the swipe is serialized and bound to that sheet, runtime instance, epoch and depth.
+  (def- kit-sheet () -> i64 (!io !ffi)
+    (kit 31
+      (lambda ((v int)) -> i64
+        (let* ((low (on-window)) (pc (sheet-of 0)) (sc (shown pc)))
+          (stack! low 0 31) (hold! (sheets) sc 0) (p/bind-sheet pc v 31 1)
+          (let ((a (now)))
+            (swipe pc) (p/ck! 75 (and (cost? a 1 1 0 1) (sent? 1 31))))
+          (supply! 88) (let ((a (now))) (swipe pc) (p/ck! 76 (= (num 11) (at a 0)))) (supply! -1)
+          (hold-new! (sheets) 0) (let ((a (now))) (swipe pc) (p/ck! 77 (free? a))) (hold! (sheets) sc 0)
+          (let ((born (instance)))
+            (next-instance!) (let ((a (now))) (swipe pc) (p/ck! 78 (free? a))) (instance! born))
+          (change! 12) (let ((a (now))) (swipe pc) (p/ck! 79 (cost? a 0 1 0 -1))) (hold! (sheets) sc 0)
+          (change! 13) (let ((a (now))) (swipe pc) (p/ck! 80 (= (num 11) (at a 0)))) (stack! low 0 31) (hold! (sheets) sc 0)
+          (supply! 22) (change! 11)
+          (let ((a (now))) (p/ck! 72 (and (not (pop? 22 1 31)) (cost? a 0 1 0 -1))))
+          (change! 0) (supply! -1)
+          (let* ((b (p/view "UIButton" t)) (a (now)))
+            (tap b) (p/ck! 83 (and (= (sync-overlay) 0) (free? a)))
+            (stack! low 0 31)
+            (let ((c (now))) (p/ck! 84 (and (= (sync-overlay) 0) (= (stamp-view 0 22 1 31) 0) (free? c))))
+            (m/release! b))
+          (m/release! pc) (m/release! low)))))
+
+  ;; Refusals that must cost nothing (no drain, no question to the provider, no origin made), then stacks that change on the way.
+  (def- guards () -> i64 (!io !ffi)
+    (kit 31
+      (lambda ((v int)) -> i64
+        (let* ((ov (on-window)) (b (button-in ov (tag-of 22))) (pc (sheet-of 0)) (sc (shown pc)))
+          (supply! 22) (stack! 0 ov 31) (hold! (sheets) sc 0)
+          (let ((a (now))) (dismiss-none) (p/ck! 85 (free? a)))
+          (stack! 0 0 31) (hold-new! (sheets) 0) (let ((a (now))) (dismiss-none) (p/ck! 86 (free? a)))
+          (p/get (sheets) "removeAllObjects") (let ((a (now))) (dismiss-none) (p/ck! 87 (free? a)))
+          (hold! (sheets) sc 0) (stack! 0 ov 31)
+          (bound-swipe pc 31 0 90) (bound-swipe pc 31 1 91) (stack! 0 0 31) (bound-swipe pc 31 0 92) (bound-swipe pc 30 1 93)
+          (p/bind-sheet pc v 31 1) (let ((a (now))) (swipe pc) (p/ck! 96 (cost? a 1 1 1 1)))
+          (stack! 0 ov 31) (sync-overlay) (stamp! 32 0) (let ((a (now))) (tap b) (p/ck! 88 (free? a)))
+          (p/get (modals) "removeAllObjects") (p/get (sheets) "removeAllObjects") (supply! 44) (stamp! 31 0) (change! 14)
+          (let ((a (now))) (p/ck! 94 (and (not (pop? 44 0 31)) (cost? a 0 1 0 -1))))
+          (stack! 0 0 31) (supply! 22) (change! 15)
+          (let ((a (now))) (p/ck! 95 (and (not (pop? 22 1 31)) (cost? a 0 1 1 -1))))
+          (m/release! pc) (m/release! ov)))))
+  (def- dismiss-none () -> int !ffi (p/ask (vc) "dismissSheet:instance:epoch:depth:" 0 (p/get (vc) "activeInstanceId") 31 1))
+  (def- bound-swipe ((pc int) (ep i64) (depth i64) (id i64)) -> i64 (!io !ffi)
+    (p/bind-sheet pc (vc) ep depth) (let ((a (now))) (swipe pc) (p/ck! id (free? a))))
+
+  ;; An app's own sheet whose view has the same screen, depth, epoch and instance as the host's top view can't pop it, over an
+  ;; overlay (97) or a native sheet (98). The host's top view still can (99).
+  (def- foreign () -> i64 (!io !ffi)
+    (kit 31
+      (lambda ((v int)) -> i64
+        (let* ((ov (on-window)) (own (on-window)) (custom (on-window)) (pc (sheet-of 0)) (sc (m/new-obj "UIViewController")))
+          (m/link! sc "view" own) (supply! 22) (stack! 0 ov 31)
+          (stamp-view custom 22 1 31) (stamp-view own 22 1 31) (sync-overlay)
+          (show-view! pc custom) (let ((a (now))) (attempt pc) (p/ck! 97 (free? a)))
+          (show-view! pc ov) (let ((a (now))) (attempt pc) (p/ck! 99 (cost? a 1 1 1 0)))
+          (stack! 0 0 31) (hold! (sheets) sc 0)
+          (show-view! pc custom) (let ((a (now))) (attempt pc) (p/ck! 98 (free? a)))
+          (show-view! pc own) (let ((a (now))) (attempt pc) (p/ck! 99 (cost? a 1 1 1 0)))
+          (m/release! sc) (m/release! pc) (m/release! ov) (m/release! own) (m/release! custom)))))
+
+  (def- no-pop ((x int) (id i64)) -> i64 (!io !ffi) (let ((a (now))) (tap x) (p/ck! id (free? a))))
+  (def- owned-pop ((x int) (id i64)) -> i64 (!io !ffi) (let ((a (now))) (tap x) (p/ck! id (and (cost? a 1 1 1 0) (sent? 0 31)))))
+
+  ;; An app-owned stack, where the host presents nothing. A button stamped on an ancestor (100) or itself (101) pops once; one
+  ;; without a stamp, with a stale epoch or off screen costs nothing, and none can pop what the host presented (105).
+  (def- owned () -> i64 (!io !ffi)
+    (kit 31
+      (lambda ((v int)) -> i64
+        (let* ((root (on-window)) (stale (on-window)) (b (button-in root 0)) (old (button-in stale 0)) (own (p/view "UIButton" t)) (bare (p/view "UIButton" t)))
+          (stamp-view root 44 0 31) (stamp-view own 44 0 31) (stamp-view stale 44 0 30) (supply! 44)
+          (owned-pop b 100) (owned-pop own 101) (no-pop bare 102) (no-pop old 103)
+          (m/put! root "attached" 0) (no-pop b 104)
+          (let ((ov (on-window)) (mine (on-window)) (sc (m/new-obj "UIViewController")))
+            (m/link! b "superview" mine) (stamp-view mine 22 1 31) (stack! 0 ov 31) (sync-overlay) (supply! 22)
+            (no-pop b 105) (p/set! b "setTag:" (tag-of 22)) (no-pop b 105)
+            (stack! 0 0 31) (hold! (sheets) sc 0) (no-pop b 105) (p/set! b "setTag:" 0) (no-pop b 105)
+            (m/link! b "superview" 0)
+            (m/release! sc) (m/release! mine) (m/release! ov))
+          (m/release! root) (m/release! stale) (m/release! own) (m/release! bare)))))
+
+  ;; A commit that leaves the presentation alone moves only the view epoch, and its overlay and sheet still pop, with that newer
+  ;; epoch. A commit during the drain (110) or from the provider (111) refuses the tap.
+  (def- current () -> i64 (!io !ffi)
+    (kit 31
+      (lambda ((v int)) -> i64
+        (let* ((ov (on-window)) (plain (p/view "UIView" nil)) (b (button-in ov (tag-of 22))) (mine (on-window)) (other (m/new-obj "NSObject")) (h (slot 5)))
+          (p/set! ov "addSubview:" plain) (p/set! plain "setTag:" (tag-of 22)) (stack! 0 ov 31) (sync-overlay)
+          (let ((a (now))) (tap plain) (p/ck! 106 (and (cost? a 1 1 0 0) (sent? 1 31))))
+          (p/commit! h 32 2) (let ((a (now))) (tap b) (p/ck! 108 (and (cost? a 1 1 0 0) (sent? 1 32))))
+          (change! 2) (let ((a (now))) (tap b) (p/ck! 110 (cost? a 0 1 0 -1)))
+          (supply! 22) (change! 16) (let ((a (now))) (tap b) (p/ck! 111 (cost? a 0 1 1 -1))) (change! 0) (supply! -1)
+          (let* ((pc (sheet-of 0)) (sc (shown pc)))
+            (stack! 0 0 31) (hold! (sheets) sc 0) (p/bind-sheet pc v 31 1)
+            (let ((a (now))) (swipe pc) (p/ck! 109 (and (cost? a 1 1 0 -1) (sent? 1 (ios/c-ios-ve h)))))
+            (m/release! pc))
+          (p/get (modals) "removeAllObjects") (p/get (sheets) "removeAllObjects") (supply! 44) (p/commit! h 31 2) (stamp-view mine 44 0 31)
+          (let ((a (now))) (tap mine) (p/ck! 107 (and (cost? a 1 1 1 0) (sent? 0 31))))
+          (let ((a (now))) (tap other) (p/ck! 107 (free? a)))
+          (m/release! other) (m/release! mine) (m/release! plain) (m/release! ov)))))
+
+  ;; The request without an epoch takes the presentation's own on a host stack (112, refused in 113 when stale) and the committed
+  ;; one on an app-owned stack (114).
+  (def- two-arguments () -> i64 (!io !ffi)
+    (kit 32
+      (lambda ((v int)) -> i64
+        (stack! 0 0 31)
+        (let ((a (now))) (p/ck! 112 (and (pop-now? 22 1) (cost? a 1 1 0 -1) (sent? 1 32))))
+        (let ((a (now))) (p/ck! 113 (and (not (pop-now? 22 0)) (not (pop? 22 1 32)) (cost? a 0 0 0 -1))))
+        (change! 2) (let ((a (now))) (p/ck! 113 (and (not (pop-now? 22 1)) (cost? a 0 1 0 -1))))
+        (supply! 22) (change! 16) (let ((a (now))) (p/ck! 113 (and (not (pop-now? 22 1)) (cost? a 0 1 1 -1))))
+        (p/get (modals) "removeAllObjects") (change! 0) (supply! 44)
+        (let ((a (now))) (p/ck! 114 (and (pop-now? 44 0) (once? a) (sent? 0 (ios/c-ios-ve (slot 5)))))))))
+
+  (def- back ((i i64)) -> int !ffi (let ((ov (m/item (modals) i))) (m/item (m/item ov (- (m/items ov) 1)) 1)))
+  (def- show ((ep i64) (xs (list i64)) (n i64)) -> bool (!io !ffi)
+    (if (= (ios/c-ios-ve (slot 5)) ep) 0 (p/commit! (slot 5) ep 2)) (present! xs n ep))
+  (def- level-pop ((b int) (id i64) (depth i64) (ep i64)) -> i64 (!io !ffi)
+    (sync-overlay) (let ((a (now))) (tap b) (p/ck! id (and (once? a) (sent? depth ep)))))
+
+  ;; Kept screens keep the epoch that pushed them, so the lower Back button still works after a push and pop (115 to 117) and a
+  ;; title change (118). A rebuild retires the old button and the old sheet (119).
+  (def- levels () -> i64 (!io !ffi)
+    (kit 31
+      (lambda ((v int)) -> i64
+        (let ((h (slot 5)))
+          (p/ck! 115 (and (show 31 (list 88 1) 1) (= (m/items (modals)) 1))) (sync-overlay)
+          (p/ck! 115 (and (show 32 (list 88 1 22 1) 2) (= (m/items (modals)) 2)))
+          (level-pop (back 1) 116 1 32) (p/ck! 116 (= (p/get v "presentationEpoch") 32))
+          (p/ck! 117 (and (show 33 (list 88 1) 1) (= (m/items (modals)) 1)))
+          (level-pop (back 0) 117 0 33) (p/ck! 117 (= (fc/rd-u32 (word-at "_presEpochs" 1) 0) 0))
+          (p/ck! 118 (show 34 (list 88 1) 1)) (level-pop (back 0) 118 0 34)
+          (let ((old (m/retain (back 0))))
+            (p/ck! 119 (show 35 (list 33 1) 1)) (let ((a (now))) (tap old) (p/ck! 119 (= (num 11) (at a 0)))) (m/release! old))
+          (p/set! v "setUiProfile:" 2)
+          (p/ck! 119 (and (show 36 (list 44 2) 1) (= (m/items (sheets)) 1)))
+          (let ((stale (m/retain (slot 12))))
+            (let ((a (now))) (swipe stale) (p/ck! 119 (and (once? a) (sent? 0 36))))
+            (p/ck! 119 (and (show 37 (list 44 2) 1) (= (m/items (sheets)) 1)))
+            (let ((a (now))) (swipe stale) (p/ck! 119 (free? a))) (m/release! stale))
+          (p/ck! 119 (and (present! nil 0 37) (= (m/items (modals)) 0) (= (fc/rd-u32 (word-at "_presEpochs" 0) 0) 0)
+                          (= (p/get v "presentationEpoch") 0)))))))
+
+  ;; An app-owned stack whose drain (120) or provider (121) commits a frame that presents a native sheet for the same screen at the
+  ;; same epoch. The old tap must not pop that sheet, and the sheet's own swipe still does (122).
+  (def- late-frame ((by i64)) -> i64 (!io !ffi)
+    (kit 1
+      (lambda ((v int)) -> i64
+        (let* ((h (slot 5)) (own (on-window)) (b (button-in own 0)))
+          (p/set! v "setUiProfile:" 2) (stamp-view own 701 0 1) (supply! 701) (change! (+ 17 by))
+          (let ((a (now)))
+            (tap b)
+            (p/ck! (+ 120 by) (and (= (num 11) (at a 0)) (= (m/items (modals)) 1) (= (m/items (sheets)) 1) (= (ios/c-ios-ve h) 1) (= (ios/c-ios-fseq h) 2))))
+          (change! 0)
+          (let ((a (now))) (swipe (slot 12)) (p/ck! 122 (and (once? a) (sent? 0 1))))
+          (m/release! own)))))
+
+  ;; Run every case. Nothing may outlive them.
+  (def sheet-cases () -> i64 (!io !ffi)
+    (let ((before (m/live)))
+      (stock-sheet) (stock-overlay)
+      (chrome-tap 0 4294967295 0) (chrome-tap 1 4294967295 0) (chrome-tap 2 4294967295 0)
+      (chrome-tap 0 0 40) (chrome-tap 1 0 40) (chrome-tap 2 0 40)
+      (revalidate) (kit-sheet) (guards) (foreign) (owned) (current) (two-arguments) (levels) (late-frame 0) (late-frame 1)
+      (p/ck! 32 (= (m/live) before))
+      (print "[PASS] UIKit host presentation: stock and TouchKit dismissal, stale and late origins, no leak") 0))
+)

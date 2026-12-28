@@ -2,7 +2,8 @@
 ;;; tests/touch/leaf_s/test_ios_leaf_s.aln -- 7-target ELF64 + Mach-O64 binary audit, AArch64 x18/x28
 ;;; disassembly check, C99/C11 --emit-header parity, 3-mode shared-library 0 JUMP_SLOT + hidden-
 ;;; visibility check, and exhaustive ASan/UBSan + Valgrind unit suite for `lib/touch/am_ios_leaf_s.aln` (Wave 4C),
-;;; plus the staged-tree cases of ios_tree_cases.aln with their mutants, the host contracts over touch.ios_mock (ASan/UBSan) and freestanding clang AArch64 cross-compile + ld.lld -r checks.
+;;; plus the staged-tree cases of ios_tree_cases.aln with their mutants, the UIKit leaf's 7-target audit and header, recycled-view defaults,
+;;; the host contracts over touch.ios_mock (ASan/UBSan) and freestanding clang AArch64 cross-compile + ld.lld -r checks.
 ;;; The Alien drivers in ios_scalar/ cover host contracts and allocation-failure retries.
 ;;; ios_leaf_cases/ contains the pending and tree mutants and the host checks for shared-library
 ;;; visibility, mock parity, AArch64 cross-compile and GCC levels.
@@ -13,6 +14,7 @@
 (import str :as s)
 (import ios_leaf_s_common)
 (import ios_nsv_leaf_common :as nsv)
+(import ios_view_pool_cases :as pool)
 (import ios_leaf_cases.mutants :only (tree-mutants))
 (import ios_leaf_cases.host_checks :only (run-host-checks gcc-check))
 
@@ -20,6 +22,116 @@
 (def- tree-cases-check ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
   (nsv/cases-check root wd "ios_tree_cases" (sh/path-join wd (cat "am_ios_leaf_s_" (host-target) ".o"))
                    "lib/touch/am_ios_leaf_s.aln" (tree-mutants) 100))
+
+;; Drop spaces and line breaks, which the checked-in header wraps differently.
+(def- packed ((text str)) -> str
+  (s/replace-all (s/replace-all text " " "") "\n" ""))
+
+;; Leaf names of the UIKit declarations in `lines`.
+(def- uikit-names ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((a (s/index-of (car lines) "am_uikit_s_")))
+      (uikit-names (cdr lines) (if (fx< a 0) acc (cons (sub (car lines) a (s/index-of (car lines) "(")) acc))))))
+
+;; The names in `xs` that are not in `gone`.
+(def- without ((xs (list str)) (gone (list str))) -> (list str)
+  (cond ((null xs) nil) ((member (car xs) gone) (without (cdr xs) gone)) (t (cons (car xs) (without (cdr xs) gone)))))
+
+;; Index full semicolon-terminated prototypes, retaining wrapped parameters but not leading comments.
+(def- packed-set ((parts (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null parts) acc
+    (let* ((piece (car parts))
+           (ios (s/last-index-of piece "\nint64_t am_ios_s_"))
+           (uikit (s/last-index-of piece "\nint64_t am_uikit_s_"))
+           (i (cond ((>= ios 0) ios) ((>= uikit 0) uikit) (t (s/last-index-of piece "\ndouble am_uikit_s_"))))
+           (next (if (< i 0) acc (map-put acc (cat (packed (sub piece (+ i 1) (len piece))) ";") t))))
+      (packed-set (cdr parts) next))))
+
+;; Test the exact prototype multiset, rejecting both missing and duplicate declarations.
+(def- undeclared ((lines (list str)) (header (map str bool)) (acc (list str))) -> (list str)
+  (if (null lines) (append (map-keys header) acc)
+    (let ((key (packed (car lines))))
+      (if (map-has header key) (undeclared (cdr lines) (map-del header key) acc)
+        (undeclared (cdr lines) header (cons (car lines) acc))))))
+
+;; AMUIKitHost.m asserts the layout of AmHeroRect, AmAnimOut and AmAnimHandle, which the leaves write by offset, where only UIKit builds.
+;; Cut those assertions out, with an empty answer when they moved.
+(def- anim-asserts ((root str)) -> str !fs-ro
+  (let* ((host (read-file (sh/path-join root "ext/touch/ios/AMUIKitHost.m"))) (end "#undef AMH_F\n") (a (string-find host "#define AMH_F(" 0)) (b (string-find host end 0)))
+    (if (or (< a 0) (< b a)) "" (sub host a (+ b (len end))))))
+
+;; Parse shipped and compiler-produced declarations jointly, each header twice. C11 also has to accept the shipped animation assertions.
+(def- uikit-joint-headers ((root str) (wd str)) -> i64 (!io !fs-ro !exec)
+  (let ((cc (or (find-tool "clang") (find-tool "gcc"))) (cxx (or (find-tool "clang++") (find-tool "g++"))))
+    (if (null cc) (progn (print "[SKIP] UIKit joint header check: clang or gcc not found") 1)
+      (let* ((heads (list "-include" (sh/path-join root "ext/touch/ios/am_ios_leaf_s.h")
+                          "-include" (sh/path-join wd "am_uikit_node_index_x86-64-linux.h")
+                          "-include" (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h")
+                          "-include" (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h")))
+             (args (append (list "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" (sh/path-join root "ext/touch/core")))
+                           (append heads (append heads (list "-")))))
+             (c99 (sh/exec-cmd (append (list cc "-x" "c" "-std=c99") args) ""))
+             (asserts (anim-asserts root))
+             (c11 (sh/exec-cmd (append (list cc "-x" "c" "-std=c11" "-include" "stddef.h" "-include" (sh/path-join root "ext/touch/core/am_anim.h")) args) asserts))
+             (cpp (if (null cxx) (list 0 "" "") (sh/exec-cmd (append (list cxx "-x" "c++" "-std=c++20") args) ""))))
+        (cond ((equal asserts "") (print-err "[FAIL] UIKit joint headers: AMUIKitHost.m has no AMH_F assertions") -1)
+              ((not (and (= (at c99 0) 0) (= (at c11 0) 0) (= (at cpp 0) 0)))
+               (print-err (cat "[FAIL] UIKit joint headers: " (at c99 2) (at c11 2) (at cpp 2))) -1)
+              ((null cxx) (print "[SKIP] UIKit joint C++20 header check: clang++ or g++ not found") 1)
+              (t (print "[OK] UIKit joint C99/C11/C++20 header check with the shipped animation layout assertions") 0))))))
+
+;; Compile the real UIKit host against the Apple SDK when available.
+(def- uikit-objc-check ((root str)) -> i64 (!io !exec)
+  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))) (xcrun (find-tool "xcrun")))
+    (if (or (not (equal os "Darwin")) (null xcrun))
+      (progn (print "[SKIP] UIKit host syntax check: Apple iOS SDK required") 1)
+      (let ((r (sh/exec-cmd (list xcrun "--sdk" "iphoneos" "clang" "-target" "arm64-apple-ios17.0" "-fobjc-arc"
+                                  "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                  (cat "-I" (sh/path-join root "ext/touch/core"))
+                                  (cat "-I" (sh/path-join root "ext/touch/ios"))
+                                  (sh/path-join root "ext/touch/ios/AMUIKitHost.m")) "")))
+        (if (= (at r 0) 0) (progn (print "[OK] UIKit host iphoneos ARC syntax check") 0)
+          (progn (print-err (cat "[FAIL] UIKit host syntax check: " (at r 2))) -1))))))
+
+;; Run the same compiled Alien-S behavior checks on AArch64 when QEMU is available.
+(def- uikit-qemu-check ((root str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--no-cache" "--lib-dir" (sh/path-join root "lib")
+                              (sh/path-join root "tests/touch/unit/test_ios_uikit_pure.aln") "--qemu-aarch64") ""))
+         (rc (at r 0)))
+    (if (not (equal (at r 1) "")) (print (s/trim (at r 1))) nil)
+    (cond ((= rc 0) 0) ((= rc 77) 1) (t (print-err (at r 2)) -1))))
+
+;; The UIKit leaf builds for every target with exactly the hidden symbols that am_ios_leaf_s.h declares, both leaves'
+;; declarations match that header, and a recycled view keeps nothing from its last use.
+(def- uikit-abi-check ((root str) (alien str) (wd str) (specs (list (vec any)))) -> i64 (!io !fs-ro !exec)
+  (let* ((ios (sh/path-join root "ext/touch/ios"))
+         (text (lambda ((name str)) -> str (read-file (sh/path-join ios name))))
+         (header (text "am_ios_leaf_s.h"))
+         (declared (proto-lines (s/split-lines header) nil))
+         (all-names (uikit-names declared nil))
+         (index-names (list "am_uikit_s_node_index" "am_uikit_s_map_cap"))
+         (idx (leaf-targets alien (sh/path-join ios "am_uikit_node_index.als") wd specs
+                index-names t))
+         (built (if (< idx 0) -1 (leaf-targets alien (sh/path-join ios "am_uikit_leaf_s.aln") wd specs (without all-names index-names) t)))
+         (skips (if (fx< built 0) -1 (audit-targets wd "am_uikit_leaf_s_" specs 0)))
+         (emitted (if (fx< skips 0) nil
+                    (append (proto-lines (s/split-lines (read-file (sh/path-join wd "am_ios_leaf_s_x86-64-linux.h"))) nil)
+                            (proto-lines (s/split-lines (read-file (sh/path-join wd "am_uikit_leaf_s_x86-64-linux.h"))) nil)
+                            (proto-lines (s/split-lines (read-file (sh/path-join wd "am_uikit_node_index_x86-64-linux.h"))) nil))))
+         (declared-set (packed-set (s/split-char header ";") (map)))
+         (gone (undeclared emitted declared-set nil)))
+    (cond
+      ((fx< skips 0) -1)
+      ((or (not (= (len all-names) 65)) (not (null gone))
+           (not (= (len emitted) (len declared))) (not (= (len emitted) (len declared-set))))
+       (progn (print-err (cat "[FAIL] am_ios_leaf_s.h declares " (str (len declared)) " leaves, the build "
+                              (str (len emitted)) ", mismatched: " (str gone))) -1))
+      ((fx< (pool/view-pool-check (text "AMUIKitHost.m") (text "AMUIKitHostChrome.h")
+                                  (cat (text "AMUIKitHostPresent.h") (text "AMUIKitHostAnim.h"))) 0) -1)
+      (t
+       (print (cat "[OK] test_ios_leaf_s am_ios_leaf_s.h declares the " (str (len emitted)) " built leaves"))
+       (let ((headers (uikit-joint-headers root wd)) (qemu (uikit-qemu-check root)) (objc (uikit-objc-check root)))
+         (if (or (< headers 0) (< qemu 0) (< objc 0)) -1 (+ skips headers qemu objc)))))))
 
 ;; Run the reconciler ABI, host, sanitizer and compiler checks in a private directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -37,15 +149,16 @@
                (s2 (if (fx>= s1b 0)
                      (audit-targets wd "am_ios_leaf_s_" specs 0)
                      -1))
-               (s3 (if (fx>= s2 0) (run-host-checks root wd hdr) -1))
+               (s2b (if (fx>= s2 0) (uikit-abi-check root alien wd specs) -1))
+               (s3 (if (fx>= s2b 0) (run-host-checks root wd hdr) -1))
                (s3b (if (fx>= s3 0) (tree-cases-check root wd) -1))
                (s3c (if (fx>= s3b 0) (nsv/nsv-cases-check root wd) -1))
                (s4 (if (fx>= s3c 0) (gcc-check root wd) -1)))
           (cond
-            ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s3 0) (fx< s3b 0) (fx< s3c 0) (fx< s4 0)) 1)
-            ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s3 (fx+ s3b (fx+ s3c s4)))))) 0)
+            ((or (fx< s1 0) (fx< s1b 0) (fx< s2 0) (fx< s2b 0) (fx< s3 0) (fx< s3b 0) (fx< s3c 0) (fx< s4 0)) 1)
+            ((fx= (fx+ s1 (fx+ s1b (fx+ s2 (fx+ s2b (fx+ s3 (fx+ s3b (fx+ s3c s4))))))) 0)
              (progn (print (cat "[PASS] test_ios_leaf_s (7 ELF64+Mach-O64 targets, 0 UND, 30 hidden, 0 x18/x28,"
-                                " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + host contracts + publish faults + AArch64 C11 + GCC)"))
+                                " 0 JUMP_SLOT, ASan/UBSan + Valgrind + OOM + host contracts + publish faults + UIKit ABI + AArch64 C11 + GCC)"))
                     (print "TOUCH_IOS_LEAF_S_OK") 0))
             (t (progn (print "[PASS-WITH-SKIPS] test_ios_leaf_s (7 targets; see [SKIP] lines above)")
                       (print "TOUCH_IOS_LEAF_S_OK") 0))))))))

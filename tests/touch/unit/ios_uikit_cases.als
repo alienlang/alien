@@ -1,0 +1,895 @@
+;;; Expected results for the shipped iOS leaves am_uikit_leaf_s.aln and am_ios_leaf_s.aln. test_ios_uikit_pure.aln
+;;; compiles this file in one module with both and adds uk_os, so no C compiler or linker takes part. Each group
+;;; returns 0 or the id of its first failed check, and the process exits with that id.
+
+;; Typed views of scratch addresses.
+(def- pf ((a i64)) -> (values (ptr f64 mut) i64) (return (values a 0)))
+(def- pw ((a i64)) -> (values (ptr u32 mut) i64) (return (values a 0)))
+(def- pq ((a i64)) -> (values (ptr i64 mut) i64) (return (values a 0)))
+(def- ph ((a i64)) -> (values (ptr u16 mut) i64) (return (values a 0)))
+(def- pb ((a i64)) -> (values (ptr u8 mut) i64) (return (values a 0)))
+
+;; Store four doubles at element i.
+(def- f4 ((p (ptr f64 mut)) (i i64) (a f64) (b f64) (c f64) (d f64)) -> i64
+  (ptr-put-f64! p i a) (ptr-put-f64! p (+ i 1) b) (ptr-put-f64! p (+ i 2) c) (ptr-put-f64! p (+ i 3) d)
+  (return 0))
+
+;; 1 when the four doubles at element i are within 1e-9 of the expected ones.
+(def- is4 ((p (ptr f64)) (i i64) (a f64) (b f64) (c f64) (d f64)) -> i64
+  (if (= (f64-lt (f64-abs (f64- (ptr-load-f64 p i) a)) 0.000000001) 0) (return 0))
+  (if (= (f64-lt (f64-abs (f64- (ptr-load-f64 p (+ i 1)) b)) 0.000000001) 0) (return 0))
+  (if (= (f64-lt (f64-abs (f64- (ptr-load-f64 p (+ i 2)) c)) 0.000000001) 0) (return 0))
+  (return (f64-lt (f64-abs (f64- (ptr-load-f64 p (+ i 3)) d)) 0.000000001)))
+
+;; 1 when the four words at element i equal the expected u32 values.
+(def- iw4 ((p (ptr u32)) (i i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (return (if (and (= (ptr-load-u32 p i) a) (= (ptr-load-u32 p (+ i 1)) b)
+                   (= (ptr-load-u32 p (+ i 2)) c) (= (ptr-load-u32 p (+ i 3)) d)) 1 0)))
+
+;; Units, color, text measurement and enum plans.
+(def- t_units ((m i64)) -> i64
+  (if (or (!= (call-leaf am_uikit_s_q4 1.5) 24) (!= (call-leaf am_uikit_s_q4 -0.03125) -1)) (return 1))
+  (if (or (!= (call-leaf am_uikit_s_q4 (f64/ 0.0 0.0)) 0) (!= (call-leaf am_uikit_s_q4 1.0e12) 2147483647)) (return 1))
+  (if (!= (call-leaf am_uikit_s_q4 -1.0e12) -2147483648) (return 1))
+  (if (or (!= (call-leaf am_uikit_s_weight_idx 900) 5) (!= (call-leaf am_uikit_s_weight_idx 600) 3)
+          (!= (call-leaf am_uikit_s_weight_idx 400) 1) (!= (call-leaf am_uikit_s_weight_idx 300) 0)) (return 2))
+  (if (or (!= (call-leaf am_uikit_s_rgba_dark 0x0000FFFF) 1) (!= (call-leaf am_uikit_s_rgba_dark 0xFF0000FF) 0)) (return 3))
+  (if (!= (call-leaf am_uikit_s_measure_pack 10.2 50.0 20.0 2 1000) (bit-or (shl 176 32) 640)) (return 4))
+  (if (!= (call-leaf am_uikit_s_measure_pack 10.2 50.0 20.0 0 100) (bit-or (shl 100 32) 800)) (return 4))
+  (if (or (!= (call-leaf am_uikit_s_ui_enum 2 4) 768) (!= (call-leaf am_uikit_s_ui_enum 3 4) 7)
+          (!= (call-leaf am_uikit_s_ui_enum 4 4) 3) (!= (call-leaf am_uikit_s_ui_enum 6 2) 7)
+          (!= (call-leaf am_uikit_s_ui_enum 6 9) 2) (!= (call-leaf am_uikit_s_ui_enum 9 0) -1)) (return 5))
+  (if (or (!= (call-leaf am_uikit_s_img_cost 10.0 20.0 2.0) 3200) (!= (call-leaf am_uikit_s_img_cost -1.0 5.0 1.0) 1))
+    (return 6))
+  (let-mv ((f (ptr f64 mut)) (z i64)) (call-leaf pf m)
+    (let-mv ((w (ptr u32 mut)) (y i64)) (call-leaf pw (+ m 256))
+      (call-leaf f4 f 0 1.5 -2.0 0.0 0.03125)
+      (if (or (!= (call-leaf am_uikit_s_q4_vec f w 4) 4) (= (call-leaf iw4 w 0 24 4294967264 0 1) 0)) (return 7))
+      (if (!= (call-leaf am_uikit_s_q4_vec f w 65) -1) (return 7))
+      (if (or (!= (call-leaf am_uikit_s_rgba_unit 0xFF000080 f) 63)
+              (= (call-leaf is4 f 0 1.0 0.0 0.0 0.50196078431372548) 0)) (return 8))
+      (call-leaf am_uikit_s_xform 32 -16 2880 128 f)
+      (if (= (call-leaf is4 f 0 2.0 -1.0 3.141592653589793 0.5) 0) (return 9))))
+  (return 0))
+
+;; Safe areas, frames, cards, chrome and hero geometry in points.
+(def- t_geometry ((m i64)) -> i64
+  (if (= (f64-eq (call-leaf am_uikit_s_kb_inset 390.0 844.0 508.0 390.0 336.0) 336.0) 0) (return 10))
+  (if (= (f64-eq (call-leaf am_uikit_s_kb_inset 390.0 844.0 508.0 300.0 336.0) 0.0) 0) (return 10))
+  (if (= (f64-eq (call-leaf am_uikit_s_scroll_offset 1600 0 0 1000.0 500.0) 100.0) 0) (return 11))
+  (if (= (f64-eq (call-leaf am_uikit_s_scroll_offset 160000 0 0 1000.0 500.0) 500.0) 0) (return 11))
+  (if (= (f64-eq (call-leaf am_uikit_s_scroll_offset 1600 0 1 1000.0 500.0) 0.0) 0) (return 11))
+  (let-mv ((f (ptr f64 mut)) (z i64)) (call-leaf pf m)
+    (call-leaf f4 f 0 10.0 20.0 100.0 50.0)
+    (ptr-put-f64! f 4 5.0)
+    (call-leaf am_uikit_s_frame_geom f)
+    (if (or (= (call-leaf is4 f 0 100.0 50.0 60.0 40.0) 0) (= (call-leaf is4 f 2 60.0 40.0 110.0 65.0) 0)) (return 12))
+    ;; A sheet insets by (20, 48); its title and dismiss button stay inside the card.
+    (call-leaf f4 f 0 390.0 844.0 0.0 0.0)
+    (if (or (!= (call-leaf am_uikit_s_pres_layout 2 f) 66066) (= (call-leaf is4 f 0 20.0 48.0 350.0 748.0) 0)
+            (= (call-leaf is4 f 4 0.35 16.0 0.9 0.34) 0)) (return 13))
+    (call-leaf f4 f 0 350.0 748.0 0.0 0.0)
+    (if (or (!= (call-leaf am_uikit_s_pres_layout 18 f) 0) (= (call-leaf is4 f 0 20.0 8.0 250.0 44.0) 0)
+            (= (call-leaf is4 f 4 270.0 8.0 72.0 44.0) 0) (= (call-leaf is4 f 8 0.0 56.0 350.0 692.0) 0)) (return 14))
+    (call-leaf f4 f 0 390.0 844.0 0.0 0.0)
+    (call-leaf am_uikit_s_pres_layout 3 f)
+    (if (or (= (call-leaf is4 f 0 35.0 302.0 320.0 240.0) 0) (!= (call-leaf am_uikit_s_pres_layout 4 f) -1)) (return 15))
+    ;; A nav bar grows under the status bar. A wide tab bar floats as a capsule.
+    (call-leaf f4 f 0 0.0 0.0 390.0 56.0)
+    (ptr-put-f64! f 4 47.0)
+    (if (or (!= (call-leaf am_uikit_s_chrome_frame_v2 2 f) 1) (= (call-leaf is4 f 0 0.0 -47.0 390.0 103.0) 0)) (return 16))
+    (call-leaf f4 f 0 0.0 0.0 390.0 50.0)
+    (if (or (!= (call-leaf am_uikit_s_chrome_frame_v2 3 f) 3) (= (call-leaf is4 f 1 4.0 366.0 42.0 21.0) 0)) (return 16))
+    (if (or (!= (call-leaf am_uikit_s_chrome_style 3 0 f) 103297) (= (call-leaf is4 f 3 0.14 14.0 4.0 0.0) 0)) (return 17))
+    (if (or (!= (call-leaf am_uikit_s_chrome_style 10 1 f) 22560) (!= (call-leaf am_uikit_s_chrome_style 12 0 f) -1)) (return 17))
+    ;; A clipping ancestor halves the visible rect and its alpha, then the window decides.
+    (call-leaf f4 f 0 0.0 0.0 100.0 100.0)
+    (ptr-put-f64! f 4 1.0)
+    (let-mv ((a (ptr f64 mut)) (y i64)) (call-leaf pf (+ m 128))
+      (call-leaf f4 a 0 50.0 50.0 100.0 100.0)
+      (if (or (!= (call-leaf am_uikit_s_visible_step f a 0.5 2) 0) (= (call-leaf is4 f 1 50.0 50.0 50.0 0.5) 0)) (return 18))
+      (if (or (!= (call-leaf am_uikit_s_visible_step f a 1.0 6) 1) (!= (call-leaf am_uikit_s_visible_step f a 1.0 1) -1)
+              (!= (call-leaf am_uikit_s_visible_step f a 1.0 8) -2)) (return 18))
+      (call-leaf f4 a 0 300.0 0.0 10.0 10.0)
+      (if (!= (call-leaf am_uikit_s_visible_step f a 1.0 2) -1) (return 18))
+      (call-leaf f4 a 0 3.0 1.0 2.0 9.0)
+      (if (or (!= (call-leaf am_uikit_s_sort_samples a 3) 0) (= (call-leaf is4 a 0 1.0 2.0 3.0 9.0) 0)
+              (!= (call-leaf am_uikit_s_sort_samples a 65) -1)) (return 19))))
+  (return 0))
+
+;; Animation timing, springs, tick outputs, slots and press feedback.
+(def- t_motion ((m i64)) -> i64
+  (let-mv ((f (ptr f64 mut)) (z i64)) (call-leaf pf m)
+    (ptr-put-f64! f 0 1.0)
+    (if (or (!= (call-leaf am_uikit_s_anim_dt_us 1.0078125 f) 7812) (!= (call-leaf am_uikit_s_anim_dt_us 0.5 f) 8333)
+            (!= (call-leaf am_uikit_s_anim_dt_us 9.0 f) 33333) (!= (call-leaf am_uikit_s_anim_dt_us 9.000244140625 f) 1000))
+      (return 20))
+    (ptr-put-f64! f 3 33333.0)
+    (if (or (!= (call-leaf am_uikit_s_anim_plan 250 2 0 f) 1)
+            (= (call-leaf is4 f 0 0.25 631.654681669719 43.228314913396 33333.0) 0)) (return 21))
+    (if (or (!= (call-leaf am_uikit_s_anim_plan 250 2 2 f) 3) (!= (call-leaf am_uikit_s_anim_plan 250 0 0 f) 2)
+            (!= (call-leaf am_uikit_s_anim_plan 250 0 4 f) 0) (!= (call-leaf am_uikit_s_anim_plan 300 0 6 f) 2)
+            (= (f64-eq (ptr-load-f64 f 0) 0.15) 0)) (return 21))
+    ;; A push slides in from the right over a parallax underlay. Reduce motion turns the transition off.
+    (if (or (!= (call-leaf am_uikit_s_nav_anim 0 2 400.0 f) 205) (= (call-leaf is4 f 2 400.0 0.0 0.0 -96.0) 0)) (return 22))
+    (if (or (!= (call-leaf am_uikit_s_nav_anim 1 2 400.0 f) 209) (= (call-leaf is4 f 2 0.0 400.0 -96.0 0.0) 0)
+            (!= (call-leaf am_uikit_s_nav_anim 0 1 400.0 f) 291) (!= (call-leaf am_uikit_s_nav_anim 4 2 400.0 f) 0))
+      (return 22))
+    (if (or (!= (call-leaf am_uikit_s_press_plan 0 0 f) 4) (= (call-leaf is4 f 0 0.65 1.0 0.96 0.09) 0)
+            (!= (call-leaf am_uikit_s_press_plan 0 1 f) 1) (!= (call-leaf am_uikit_s_press_plan 2 16 f) 6)
+            (!= (call-leaf am_uikit_s_press_plan 2 0 f) 0) (!= (call-leaf am_uikit_s_press_plan 1 9 f) 3)) (return 23))
+    (let-mv ((h (ptr u16 mut)) (y i64)) (call-leaf ph (+ m 1024))
+      (let-mv ((st (ptr i64 mut)) (x i64)) (call-leaf pq (+ m 512))
+        (let-mv ((one (ptr u16 mut)) (v i64)) (call-leaf ph (+ m 600))
+          (let-mv ((r (ptr u32 mut)) (u i64)) (call-leaf pw (+ m 640))
+            (let-mv ((xf (ptr u32 mut)) (s i64)) (call-leaf pw (+ m 704))
+              (call-leaf am_uikit_s_anim_slot h st one 0)
+              (ptr-put-u16! one 0 5) (ptr-put-u16! one 1 9)
+              (if (or (!= (call-leaf am_uikit_s_anim_slot h st one 2) 1) (!= (ptr-load-i64 st 0) 32)
+                      (!= (ptr-load-u16 h 11) 9)) (return 24))
+              ;; Hero progress 1.0 on slot 5, settled: the slot retires.
+              (ptr-put-u32! r 1 (bit-or 32 (bit-or 65536 (shl 5 24)))) (ptr-put-u32! r 2 256)
+              (if (or (!= (call-leaf am_uikit_s_anim_out r h st xf f) 4) (= (f64-eq (ptr-load-f64 f 0) 1.0) 0)
+                      (!= (ptr-load-i64 st 0) 0) (!= (ptr-load-u16 h 10) 65535)) (return 25))
+              (if (!= (call-leaf am_uikit_s_anim_out r h st xf f) 0) (return 25))
+              (ptr-put-u32! r 1 8) (ptr-put-u32! r 2 512)
+              (if (or (!= (call-leaf am_uikit_s_anim_out r h st xf f) 1) (= (f64-eq (ptr-load-f64 f 0) 1.0) 0)) (return 26))
+              (ptr-put-u32! r 1 25) (ptr-put-u32! r 2 4294967279)
+              (if (or (!= (call-leaf am_uikit_s_anim_out r h st xf f) 3) (!= (ptr-load-u32 xf 2) 4294967279)) (return 26))
+              (ptr-put-u16! one 1 0)
+              (if (!= (call-leaf am_uikit_s_anim_slot h st one 1) 0) (return 24))))))))
+  (let-mv ((o (ptr f64 mut)) (t1 i64)) (call-leaf pf (+ m 256))
+    (let-mv ((g (ptr f32)) (t2 i64)) (call-leaf hero_rect m)
+      (call-leaf am_uikit_s_hero_geom g o)
+      (if (or (= (call-leaf is4 o 0 100.0 50.0 60.0 45.0) 0) (= (call-leaf is4 o 2 60.0 45.0 0.0 1.0) 0)) (return 27))))
+  (return 0))
+
+;; Hero rect {10, 20, 100, 50}, radius -1 and opacity 2 as floats at address a.
+(def- hero_rect ((a i64)) -> (values (ptr f32) i64)
+  (let-mv ((w (ptr u32 mut)) (z i64)) (call-leaf pw a)
+    (ptr-put-u32! w 0 0x41200000) (ptr-put-u32! w 1 0x41A00000) (ptr-put-u32! w 2 0x42C80000)
+    (ptr-put-u32! w 3 0x42480000) (ptr-put-u32! w 4 0xBF800000) (ptr-put-u32! w 5 0x40000000))
+  (return (values a 0)))
+
+;; Names, roles, links and image sources.
+(def- t_names ((m i64)) -> i64
+  (local-buf out 64)
+  (if (or (!= (call-leaf am_uikit_s_chrome_bits (bytes "chrome:tabbar")) 2307)
+          (!= (call-leaf am_uikit_s_chrome_bits (bytes "chrome:heart_burst")) 11)
+          (!= (call-leaf am_uikit_s_chrome_bits (bytes "chrome:fab")) 4361)
+          (!= (call-leaf am_uikit_s_chrome_bits (bytes "chrome:nope")) 0)) (return 30))
+  (if (or (!= (call-leaf am_uikit_s_a11y_role (bytes "button")) 1) (!= (call-leaf am_uikit_s_a11y_role (bytes "progressbar")) 6)
+          (!= (call-leaf am_uikit_s_a11y_role (bytes "search")) 7) (!= (call-leaf am_uikit_s_a11y_role (bytes "buttom")) 0))
+    (return 31))
+  (if (or (!= (call-leaf am_uikit_s_a11y_traits 1 1 8 16 0) 9) (!= (call-leaf am_uikit_s_a11y_traits 25 0 8 16 1) 1)
+          (!= (call-leaf am_uikit_s_a11y_traits 8 2 8 16 1) 16)) (return 32))
+  ;; Text stops VoiceOver, a hidden node does not, and a tappable row groups its passive children.
+  (if (or (!= (call-leaf am_uikit_s_element 4 0 0 0 0 0) 8589934593) (!= (call-leaf am_uikit_s_element 5 0 0 0 0 4) 3)
+          (!= (call-leaf am_uikit_s_element 4 4 0 0 0 0) 0) (!= (call-leaf am_uikit_s_element 0 0 2 8589934592 2 4) 3)
+          (!= (call-leaf am_uikit_s_element 0 0 2 8589934592 0 4) 2) (!= (call-leaf am_uikit_s_element 0 0 1 0 2 0) 3)
+          (!= (call-leaf am_uikit_s_element 0 0 1 2 2 4) 2)) (return 33))
+  ;; A control or a role without a name never merges its children, and a plain box passes their text up.
+  (if (or (!= (call-leaf am_uikit_s_element 0 0 1 1 0 0) 2) (!= (call-leaf am_uikit_s_element 0 0 2 8589934592 2 0) 2)
+          (!= (call-leaf am_uikit_s_element 0 0 1 0 3 0) 2) (!= (call-leaf am_uikit_s_element 0 0 1 0 0 0) 0)
+          (!= (call-leaf am_uikit_s_element 0 0 1 8589934592 0 0) 8589934592)
+          (!= (call-leaf am_uikit_s_element 0 0 1 0 3 4) 2)) (return 39))
+  (if (or (!= (call-leaf am_uikit_s_host_label 1 1 0) 3) (!= (call-leaf am_uikit_s_host_label 1 1 1) 2)
+          (!= (call-leaf am_uikit_s_host_label 1 0 1) 1) (!= (call-leaf am_uikit_s_host_label 0 1 1) 0)
+          (!= (call-leaf am_uikit_s_host_label 1 0 0) 0)) (return 34))
+  (if (or (!= (call-leaf am_uikit_s_deep_route (bytes "https://a.io/x") (bytes "a.io")) 12)
+          (!= (call-leaf am_uikit_s_deep_route (bytes "https://a.io") (bytes "a.io")) 0)
+          (!= (call-leaf am_uikit_s_deep_route (bytes "https://b.io/x") (bytes "a.io")) -1)
+          (!= (call-leaf am_uikit_s_deep_route (bytes "https://a.io.b/x") (bytes "a.io")) -1)
+          (!= (call-leaf am_uikit_s_deep_link (bytes "http://a.io/xy")) -1)
+          (!= (call-leaf am_uikit_s_deep_link (bytes "https://a.io/x?y")) -1)
+          (!= (call-leaf am_uikit_s_deep_link (bytes "https://u@a.io/")) -1)) (return 35))
+  (if (or (!= (call-leaf am_uikit_s_sf_symbol (bytes "home.fill") 0 out) (+ (+ 18 (shl 10 8)) (+ (shl 6 16) (shl 20 24))))
+          (!= (slice-memcmp out 0 (bytes "sf:house.fill:20:6") 0 18) 0)) (return 36))
+  (if (or (!= (call-leaf am_uikit_s_sf_symbol (bytes "zap") 1 out) (+ (+ 11 (shl 3 8)) (+ (shl 5 16) (shl 68 24))))
+          (!= (slice-memcmp out 0 (bytes "sf:zap:68:5") 0 11) 0)) (return 36))
+  (let ((pk i64 (call-leaf am_uikit_s_photo_key (bytes "photo_07"))))
+    (if (or (!= pk (+ 7 (+ (shl 2 32) (shl 1 40)))) (!= (call-leaf am_uikit_s_photo_key (bytes "photo_x")) -1)) (return 37))
+    (if (or (!= (call-leaf am_uikit_s_photo_next pk 1 out) 8) (!= (slice-memcmp out 0 (bytes "photo_08") 0 8) 0)
+            (!= (call-leaf am_uikit_s_photo_next pk 1001 out) -1)) (return 37)))
+  (if (or (!= (call-leaf am_uikit_s_img_src (bytes "icon:home") 0 0) 1305) (!= (call-leaf am_uikit_s_img_src (bytes "x") 0 0) 42)
+          (!= (call-leaf am_uikit_s_img_src (bytes "") 0 0) 44) (!= (call-leaf am_uikit_s_img_src (bytes "https://a/b") 5 0) 5)
+          (!= (call-leaf am_uikit_s_img_src (bytes "https://a/b") 1 0) 4) (!= (call-leaf am_uikit_s_img_src (bytes "bundle://k") 5 0) 2307)
+          (!= (call-leaf am_uikit_s_img_src (bytes "") 3 0) 0)) (return 38))
+  (return 0))
+
+;; Argument that am_uikit_s_amef_next reads from a packet with one effect of `kind`, or -9 for the wrong route.
+(def- effect_arg ((b (slice u8 mut)) (c (ptr i64 mut)) (kind i64) (text (slice u8)) (route i64)) -> i64
+  (slice-memset! b 0 0 64)
+  (put! b 12 1) (put! b 20 kind) (put! b 22 (len text))
+  (slice-memcpy! b 24 text 0 (len text))
+  (ptr-put-i64! c 0 0) (ptr-put-i64! c 3 55)
+  (return (if (= (call-leaf am_uikit_s_amef_next b c) route) (ptr-load-i64 c 3) -9)))
+
+;; Image magic, UTF-8 clamps and AMEF records built in a local buffer.
+(def- t_bytes ((m i64)) -> i64
+  (local-buf b 64)
+  (put-u64! b 0 0x0A1A0A0D474E5089)
+  (put-u32! b 12 0x54414449)
+  (if (or (!= (call-leaf am_uikit_s_img_magic_ok b) 1) (!= (call-leaf am_uikit_s_img_gate b 0 200 0) 1)
+          (!= (call-leaf am_uikit_s_img_gate b 0 404 0) 0)) (return 40))
+  ;; An animation chunk ahead of IDAT rejects the PNG.
+  (put-u32! b 12 0x4C546361)
+  (if (!= (call-leaf am_uikit_s_img_magic_ok b) 0) (return 40))
+  (put-u32! b 0 0x00FFD8FF)
+  (if (!= (call-leaf am_uikit_s_img_magic_ok b) 1) (return 40))
+  (if (or (!= (call-leaf am_uikit_s_img_gate b 1 4096 4096) 67108864) (!= (call-leaf am_uikit_s_img_gate b 1 4097 1) 0)) (return 41))
+  (put-u32! b 0 0x00A9C361)
+  (if (or (!= (call-leaf am_uikit_s_utf8_clamp b 2) 1) (!= (call-leaf am_uikit_s_utf8_clamp b 3) 3)
+          (!= (call-leaf am_uikit_s_utf8_clamp b 0) 0)) (return 42))
+  ;; Three records under epoch 7: a 25 ms timer, a heavy haptic and a native call.
+  (slice-memset! b 0 0 64)
+  (put! b 8 7) (put! b 12 3)
+  (put! b 16 5) (put! b 20 1) (put! b 22 3) (slice-memcpy! b 24 (bytes " 25") 0 3)
+  (put! b 27 6) (put! b 31 3) (put! b 33 5) (slice-memcpy! b 35 (bytes "heavy") 0 5)
+  (put! b 40 8) (put! b 44 6) (put! b 46 7) (slice-memcpy! b 48 (bytes "clip
+hi") 0 7)
+  (let-mv ((c (ptr i64 mut)) (z i64)) (call-leaf pq m)
+    (ptr-put-i64! c 0 0)
+    (if (or (!= (call-leaf am_uikit_s_amef_next b c) 2) (!= (ptr-load-i64 c 1) 5) (!= (ptr-load-i64 c 3) 25)
+            (!= (ptr-load-i64 c 6) 7)) (return 43))
+    (if (or (!= (call-leaf am_uikit_s_amef_next b c) 3) (!= (ptr-load-i64 c 3) 2)) (return 44))
+    (if (or (!= (call-leaf am_uikit_s_amef_next b c) 1) (!= (ptr-load-i64 c 3) 4) (!= (ptr-load-i64 c 4) 7)) (return 45))
+    (if (!= (call-leaf am_uikit_s_amef_next b c) -1) (return 45))
+    (if (or (!= (call-leaf effect_arg b c 1 (bytes "99999999") 2) 86400000) (!= (call-leaf effect_arg b c 1 (bytes "9x") 2) 0)
+            (!= (call-leaf effect_arg b c 4 (bytes "{}") 4) 0) (!= (call-leaf effect_arg b c 5 (bytes "{}") 4) 0)) (return 46))
+    (if (or (!= (call-leaf effect_arg b c 3 (bytes "medium") 3) 1) (!= (call-leaf effect_arg b c 3 (bytes "medial") 3) 0)
+            (!= (call-leaf effect_arg b c 3 (bytes "selection") 3) 3) (!= (call-leaf effect_arg b c 3 (bytes "selectiox") 3) 0))
+      (return 47)))
+  (return 0))
+
+;; Presentation entry i: {screen id, root, kind} in the 32-byte AmIosPresentation layout.
+(def- entry ((e (ptr u32 mut)) (i i64) (id i64) (kind i64)) -> i64
+  (ptr-put-u32! e (shl i 3) id) (ptr-put-u32! e (+ (shl i 3) 1) (+ id 100)) (ptr-put-u32! e (+ (shl i 3) 2) kind)
+  (return 0))
+
+;; Navigation stack diffs, the native sheet route and stale dismiss buttons.
+(def- t_present ((m i64)) -> i64
+  (let-mv ((e (ptr u32 mut)) (z i64)) (call-leaf pw m)
+    (let-mv ((ids (ptr u32 mut)) (y i64)) (call-leaf pw (+ m 512))
+      (let-mv ((rt (ptr u8 mut)) (x i64)) (call-leaf pb (+ m 600))
+        (call-leaf entry e 0 11 1) (call-leaf entry e 1 22 1)
+        (ptr-put-u32! ids 0 11) (ptr-put-u32! ids 1 22)
+        (if (or (!= (call-leaf am_uikit_s_nav_plan e 2 ids 1 1 0) 1) (!= (call-leaf am_uikit_s_nav_plan e 1 ids 2 2 0) 2)
+                (!= (call-leaf am_uikit_s_nav_plan e 2 ids 1 1 1) 0)) (return 50))
+        (if (or (!= (call-leaf am_uikit_s_pres_plan e 2 ids 1 1 rt) 257) (!= (ptr-load-u8 rt 1) 5)
+                (!= (call-leaf am_uikit_s_pres_plan e 1 ids 2 1 rt) 513)) (return 51))
+        ;; A sheet over a changed root rebuilds, and only the new top entry animates.
+        (call-leaf entry e 1 22 2) (ptr-put-u32! ids 0 99)
+        (if (or (!= (call-leaf am_uikit_s_pres_plan e 2 ids 1 3 rt) 1024) (!= (ptr-load-u8 rt 0) 1) (!= (ptr-load-u8 rt 1) 6))
+          (return 52))
+        (if (or (!= (call-leaf am_uikit_s_pres_plan e 2 ids 1 1 rt) 1024) (!= (ptr-load-u8 rt 1) 7)
+                (!= (call-leaf am_uikit_s_pres_plan e 9 ids 1 1 rt) -1)) (return 52))
+        (if (or (!= (call-leaf am_uikit_s_dismiss ids 2 354) 1) (!= (call-leaf am_uikit_s_dismiss ids 2 338) -1)
+                (!= (call-leaf am_uikit_s_dismiss ids 1 354) -1) (!= (call-leaf am_uikit_s_dismiss ids 2 0) -1)
+                (!= (call-leaf am_ios_s_modal_tag ids 2) 354)) (return 53)))))
+  (return 0))
+
+;; Property diffing, routing to UIKit setters, revisions and focus.
+(def- t_props ((m i64)) -> i64
+  (let-mv ((s (ptr u32 mut)) (z i64)) (call-leaf pw m)
+    (call-leaf am_uikit_s_prop_state s 1 0 0)
+    (if (or (= (call-leaf iw4 s 0 0 0 255 224) 0) (!= (ptr-load-u32 s 21) 2) (!= (ptr-load-u32 s 23) 256)) (return 60))
+    (if (or (!= (call-leaf am_uikit_s_prop_state s 0 3 224) 1) (!= (call-leaf am_uikit_s_prop_state s 0 3 224) 0)
+            (!= (call-leaf am_uikit_s_prop_state s 0 8 9) 1) (!= (call-leaf am_uikit_s_prop_state s 0 8 9) 2)) (return 61))
+    (call-leaf am_uikit_s_prop_state s 4 1 0)
+    (if (!= (call-leaf am_uikit_s_prop_state s 0 8 9) 1) (return 61))
+    (if (or (!= (call-leaf am_uikit_s_prop_state s 0 9 5) 5) (!= (call-leaf am_uikit_s_prop_state s 0 9 5) 0)
+            (!= (call-leaf am_uikit_s_prop_state s 0 9 0) 9)) (return 62))
+    (if (!= (call-leaf am_uikit_s_prop_state s 3 0 0) 0) (return 63))
+    ;; Feedback skips a pop while the app moves the view itself.
+    (let-mv ((f (ptr f64 mut)) (y i64)) (call-leaf pf (+ m 256))
+      (if (or (!= (call-leaf am_uikit_s_feedback 2 s 7 0 0 f) 6) (!= (call-leaf am_uikit_s_feedback 2 s 0 0 0 f) 0)
+              (!= (call-leaf am_uikit_s_feedback 2 s 0 4096 0 f) 6)) (return 64))
+      (call-leaf am_uikit_s_prop_state s 0 24 16)
+      (if (or (!= (call-leaf am_uikit_s_prop_state s 3 0 0) 1) (!= (call-leaf am_uikit_s_feedback 2 s 7 0 0 f) 0)) (return 64)))
+    (ptr-put-u32! s 0 0) (ptr-put-u32! s 1 0) (ptr-put-u32! s 2 0)
+    (call-leaf am_uikit_s_text_state s 0 8)
+    (if (or (!= (call-leaf am_uikit_s_text_state s 1 1) 1) (!= (call-leaf am_uikit_s_text_state s 1 0) 3)) (return 65))
+    (call-leaf am_uikit_s_text_state s 2 3)
+    (if (!= (call-leaf am_uikit_s_text_state s 1 0) 0) (return 65))
+    ;; A local edit newer than the pending text wins.
+    (ptr-put-u32! s 0 10) (call-leaf am_uikit_s_text_state s 0 9)
+    (if (!= (call-leaf am_uikit_s_text_state s 1 0) 2) (return 65)))
+  (if (or (!= (call-leaf am_uikit_s_text_rev 4 7 10) 8) (!= (call-leaf am_uikit_s_text_rev 4 6 70000) 0)
+          (!= (call-leaf am_uikit_s_text_rev 4294967038 0 1) -1)) (return 66))
+  (if (or (!= (call-leaf am_uikit_s_focus 0 1 1 1) 1) (!= (call-leaf am_uikit_s_focus 1 0 1 0) 2)
+          (!= (call-leaf am_uikit_s_focus 1 1 0 0) 3) (!= (call-leaf am_uikit_s_focus 1 0 0 0) 0)) (return 69))
+  (if (or (!= (call-leaf am_uikit_s_view_slot 7 1 1) 4) (!= (call-leaf am_uikit_s_view_slot 7 0 2) 5)
+          (!= (call-leaf am_uikit_s_view_slot 6 0 1) 0) (!= (call-leaf am_uikit_s_view_slot 5 0 0) 1)) (return 70))
+  (if (or (!= (call-leaf am_uikit_s_tint_step 1 0 0) 9) (!= (call-leaf am_uikit_s_tint_step 2 1 0) 0)
+          (!= (call-leaf am_uikit_s_tint_step 2 5 0) 2) (!= (call-leaf am_uikit_s_tint_step 3 3 0) 8)
+          (!= (call-leaf am_uikit_s_tint_step 0 9 1) 12)) (return 71))
+  (if (or (!= (call-leaf am_uikit_s_delta_cap 100 50 1000000) 4296) (!= (call-leaf am_uikit_s_delta_cap 900 50 1000) 1000)
+          (!= (call-leaf am_uikit_s_delta_cap 0 50 1000) -1)) (return 72))
+  (return 0))
+
+;; Recognizer plans and the event arguments each one fires.
+(def- t_gestures ((m i64)) -> i64
+  (let-mv ((g (ptr f64 mut)) (z i64)) (call-leaf pf m)
+    (let-mv ((q (ptr u32 mut)) (y i64)) (call-leaf pw (+ m 256))
+      (let-mv ((s (ptr u32 mut)) (x i64)) (call-leaf pw (+ m 512))
+        (if (or (!= (call-leaf am_uikit_s_gesture_bind 2 4 g) 8464) (!= (call-leaf am_uikit_s_gesture_bind 2 5 g) 0)
+                (!= (call-leaf am_uikit_s_gesture_bind 11 0 g) 1349) (!= (call-leaf am_uikit_s_gesture_bind 17 0 g) 69905)
+                (= (f64-eq (ptr-load-f64 g 0) 2.0) 0)) (return 80))
+        (call-leaf am_uikit_s_prop_state s 1 0 0)
+        (if (or (!= (call-leaf am_uikit_s_bind 2 5 1 s 0 g) 3) (!= (call-leaf am_uikit_s_bind 4 6 1 s 0 g) 5)
+                (!= (call-leaf am_uikit_s_bind 12 8 0 s 1 g) 6) (!= (call-leaf am_uikit_s_bind 12 9 1 s 0 g) 7)
+                (!= (call-leaf am_uikit_s_bind 19 0 1 s 0 g) -1)) (return 81))
+        (ptr-put-u32! s 20 1)
+        (if (!= (call-leaf am_uikit_s_bind 12 9 1 s 0 g) 8) (return 81))
+        ;; Location (10, 20), translation (3, -4), velocity (100.5, -40000) points, pinch scale 2.
+        (call-leaf f4 g 0 10.0 20.0 3.0 -4.0) (call-leaf f4 g 4 100.5 -40000.0 2.0 0.0)
+        (if (or (!= (call-leaf am_uikit_s_gesture_fire_v2 1 3 g q) 17) (= (call-leaf iw4 q 0 160 0 320 0) 0)) (return 82))
+        (if (or (!= (call-leaf am_uikit_s_gesture_fire_v2 3 2 g q) 16)
+                (= (call-leaf iw4 q 0 48 (bit-or (shl 101 16) 32769) 4294967232 1) 0)) (return 83))
+        (call-leaf am_uikit_s_gesture_fire_v2 3 1 g q)
+        (if (= (call-leaf iw4 q 0 0 0 0 0) 0) (return 83))
+        (call-leaf am_uikit_s_gesture_fire_v2 2 1 g q)
+        (if (= (call-leaf iw4 q 0 256 160 320 0) 0) (return 84))
+        (ptr-put-f64! g 6 3.0)
+        (if (or (!= (call-leaf am_uikit_s_gesture_fire_v2 2 2 g q) 15) (!= (ptr-load-u32 q 0) 384)) (return 84))
+        (if (or (!= (call-leaf am_uikit_s_gesture_fire_v2 5 3 g q) 11) (= (call-leaf iw4 q 0 4294966272 1 0 120) 0)) (return 85))
+        (if (or (!= (call-leaf am_uikit_s_gesture_fire_v2 4 1 g q) 3) (!= (call-leaf am_uikit_s_gesture_fire_v2 4 2 g q) 0)
+                (!= (call-leaf am_uikit_s_gesture_fire_v2 10 0 g q) 12) (!= (ptr-load-u32 q 0) 1024)
+                (!= (call-leaf am_uikit_s_gesture_fire_v2 11 0 g q) -1)) (return 86))
+        ;; Only a bound event leaves the view.
+        (ptr-put-u32! s 2 9) (ptr-put-u32! s 17 0)
+        (if (or (!= (call-leaf am_uikit_s_bound_fire 0 3 g q s) (bit-or (shl 9 24) 65538))
+                (!= (call-leaf am_uikit_s_bound_fire 1 3 g q s) 0)) (return 87)))))
+  (return 0))
+
+;; Lazy list window over 100 rows of 50 points, scroll samples and z order.
+(def- t_lists ((m i64)) -> i64
+  (let-mv ((st (ptr i64 mut)) (z i64)) (call-leaf pq m)
+    (let-mv ((w (ptr i64 mut)) (y i64)) (call-leaf pq (+ m 128))
+      (let-mv ((io (ptr f64 mut)) (x i64)) (call-leaf pf (+ m 256))
+        (let ((i i64 0)) (while (< i 9) (ptr-put-i64! w i 0) (set! i (+ i 1))))
+        (ptr-put-i64! w 0 4) (ptr-put-i64! w 1 (shl 20 32)) (ptr-put-i64! w 2 800) (ptr-put-i64! w 3 80000)
+        (call-leaf am_uikit_s_list_state st 0 w 0 0 0)
+        (call-leaf f4 io 0 390.0 800.0 0.0 0.0) (call-leaf f4 io 2 0.0 0.0 0.0 0.0)
+        (if (or (!= (call-leaf am_uikit_s_list_window st w 48 io) 1) (= (call-leaf is4 io 1 800.0 390.0 5000.0 0.0) 0)) (return 90))
+        (if (!= (call-leaf am_uikit_s_list_window st w 48 io) 0) (return 90))
+        ;; Rows 0..20 end at 1000 points, so an 800-point view at 201 leaves them.
+        (ptr-put-f64! io 5 200.0)
+        (if (!= (call-leaf am_uikit_s_list_window st w 48 io) 0) (return 91))
+        (ptr-put-f64! io 5 201.0)
+        (if (!= (call-leaf am_uikit_s_list_window st w 48 io) 1) (return 91))
+        (if (or (!= (call-leaf am_uikit_s_list_state st 5 w 1000000 12800 0) 1) (!= (ptr-load-i64 st 8) 67200)
+                (!= (call-leaf am_uikit_s_list_state st 6 w 9 0 0) 9) (!= (call-leaf am_uikit_s_list_state st 3 w 0 0 0) -1))
+          (return 92))
+        (ptr-put-f64! io 1 0.0)
+        (if (!= (call-leaf am_uikit_s_list_window st w 48 io) 3) (return 93))
+        (if (!= (call-leaf am_uikit_s_list_state st 5 w 0 0 0) 0) (return 93))))
+    (ptr-put-i64! st 0 0) (ptr-put-i64! st 1 0)
+    (if (or (!= (call-leaf am_uikit_s_scroll_sample st 3 5000 4000 1000) 1) (!= (ptr-load-i64 st 2) 3000)
+            (!= (call-leaf am_uikit_s_scroll_sample st 3 -5 4000 1000) 2) (!= (ptr-load-i64 st 2) 0)
+            (!= (call-leaf am_uikit_s_scroll_sample st 4 0 4000 1000) 1)) (return 94))
+    (ptr-put-i64! st 1 4294967039)
+    (if (!= (call-leaf am_uikit_s_scroll_sample st 4 0 4000 1000) -1) (return 94))
+    ;; Child 1 at z 1 goes above sibling 0 at z 0 and below sibling 3 at z 3.
+    (call-leaf am_uikit_s_z_place st 1 -1 0 0)
+    (ptr-put-i64! st 4 1)
+    (call-leaf am_uikit_s_z_place st 1 0 0 4) (call-leaf am_uikit_s_z_place st 1 1 1 4)
+    (call-leaf am_uikit_s_z_place st 1 2 5 4) (call-leaf am_uikit_s_z_place st 1 3 3 4)
+    (if (or (!= (ptr-load-i64 st 0) 0) (!= (ptr-load-i64 st 2) 3)) (return 95)))
+  (return 0))
+
+;; Node map: 30 colliding keys go in, every second one comes out, and the rest stay reachable.
+(def- t_nodes ((m i64)) -> i64
+  (if (or (!= (call-leaf am_uikit_s_map_cap 0 0) 16) (!= (call-leaf am_uikit_s_map_cap 7 16) 0)
+          (!= (call-leaf am_uikit_s_map_cap 8 16) 32) (!= (call-leaf am_uikit_s_map_cap 1 3) -1)) (return 100))
+  (local-buf e 516)
+  (slice-memset! e 0 0 516)
+  (let ((i i64 1) (n i64 0))
+    ;; Probe must return an empty bucket, not -1 (which is not a writable index).
+    (if (!= (call-leaf am_uikit_s_node_index e 1 16 1 0) 0) (return 103))
+    (while (<= i 30)
+      (put-u32! e (shl (call-leaf am_uikit_s_node_index e 32 16 (* i 977) 0) 4) (* i 977))
+      (set! i (+ i 1)))
+    (set! i 2)
+    (while (<= i 30)
+      (let ((hole i64 (call-leaf am_uikit_s_node_index e 32 16 (* i 977) 0)))
+        (while (>= hole 0) (set! hole (call-leaf am_uikit_s_node_index e 32 16 hole 1))))
+      (set! i (+ i 2)))
+    (set! i 1)
+    (while (<= i 30)
+      (let ((k i64 (load-u32 e (shl (call-leaf am_uikit_s_node_index e 32 16 (* i 977) 0) 4))))
+        (if (!= k (if (= (bit-and i 1) 1) (* i 977) 0)) (return 101)))
+      (set! i (+ i 1)))
+    (set! i (call-leaf am_uikit_s_node_index e 32 16 0 2))
+    (while (>= i 0) (set! n (+ n 1)) (set! i (call-leaf am_uikit_s_node_index e 32 16 (+ i 1) 2)))
+    (if (!= n 15) (return 102)))
+  (return 0))
+
+;; Append entry i of an AM_BP_PRESENT_STACK payload at p with a title of n bytes, and return its end.
+(def- stack_put ((b (ptr u8 mut)) (p i64) (i i64) (n i64)) -> i64
+  (let ((k i64 0))
+    (ptr-put-u8! b 0 (+ i 1))
+    (while (< k 4)
+      (ptr-put-u8! b (+ p k) (bit-and (shr (- 4294967295 i) (* 8 k)) 255))
+      (ptr-put-u8! b (+ p (+ 4 k)) (bit-and (shr (+ 0x80402010 i) (* 8 k)) 255))
+      (set! k (+ k 1)))
+    (ptr-put-u8! b (+ p 8) (+ 1 (mod i 3)))
+    (ptr-put-u8! b (+ p 9) (bit-and n 255)) (ptr-put-u8! b (+ p 10) (shr n 8))
+    (return (+ p (+ 11 n)))))
+
+;; The reconciler decodes a present stack of up to eight entries and rejects bad kinds, sizes and duplicate roots.
+(def- t_stack ((m i64)) -> i64
+  (let-mv ((b (ptr u8 mut)) (z i64)) (call-leaf pb (+ m 4096))
+    (let-mv ((r (ptr u32 mut)) (y i64)) (call-leaf pw m)
+      (let-mv ((e (ptr u32 mut)) (x i64)) (call-leaf pw (+ m 512))
+        (let ((i i64 0) (p i64 1))
+          (while (< i 8)
+            (let* ((n i64 (if (= i 1) 300 0)) (end i64 (call-leaf stack_put b p i n)) (o i64 (shl i 3)))
+              (if (!= (call-leaf am_ios_s_present b end r e) (+ i 1)) (return 110))
+              (if (or (!= (ptr-load-u32 r i) (+ 0x80402010 i)) (!= (ptr-load-u32 e o) (- 4294967295 i))) (return 111))
+              (if (or (!= (ptr-load-u32 e (+ o 2)) (+ 1 (mod i 3))) (!= (ptr-load-u32 e (+ o 6)) n)) (return 112))
+              (if (!= (bit-or (ptr-load-u32 e (+ o 4)) (shl (ptr-load-u32 e (+ o 5)) 32))
+                      (if (= n 0) 0 (+ (+ m 4096) (+ p 11)))) (return 113))
+              (if (!= (call-leaf am_ios_s_present b (- end 1) r e) -1) (return 114))
+              (if (or (!= (call-leaf am_ios_s_modal_tag r (+ i 1)) (bit-or (shl (+ 0x80402010 i) 4) (+ i 1)))
+                      (!= (call-leaf am_ios_s_check_present r i (+ 0x80402010 i) 2) 0)) (return 115))
+              (set! p end))
+            (set! i (+ i 1)))
+          (if (or (!= (call-leaf am_ios_s_modal_tag r 9) 0) (!= (call-leaf am_ios_s_modal_tag r 0) 0)) (return 116))
+          (call-leaf stack_put b p 8 0)
+          (if (!= (call-leaf am_ios_s_present b (+ p 11) r e) -1) (return 117)))
+        (call-leaf stack_put b 1 0 0) (call-leaf stack_put b 12 1 0)
+        (ptr-put-u8! b 20 4)
+        (if (!= (call-leaf am_ios_s_present b 23 r e) -1) (return 118))
+        (ptr-put-u8! b 20 0)
+        (if (!= (call-leaf am_ios_s_present b 23 r e) -1) (return 119))
+        (ptr-put-u8! b 20 1) (ptr-put-u8! b 16 0x10)
+        (if (!= (call-leaf am_ios_s_present b 23 r e) -1) (return 120))
+        (ptr-put-u8! b 16 0) (ptr-put-u8! b 17 0) (ptr-put-u8! b 18 0) (ptr-put-u8! b 19 0)
+        (if (!= (call-leaf am_ios_s_present b 23 r e) -1) (return 123))
+        ;; Claiming a detached root (role 4) sets its role byte and keeps the rest. No root changes role.
+        (let ((old i64 0) (role i64 0) (ok i64 0))
+          (while (< old 25)
+            (set! role (mod old 5))
+            (set! ok (if (and (or (= role 1) (= role 3)) (or (= (/ old 5) 4) (= (/ old 5) role))) 1 0))
+            (ptr-put-u32! r 1 0) (ptr-put-u32! r 4 (bit-or 0xffac0006 (shl (/ old 5) 8)))
+            (if (!= (call-leaf am_ios_s_node_op r e role 7) (- ok 1)) (return 121))
+            (if (!= (ptr-load-u32 r 4) (bit-or 0xffac0006 (shl (if (= ok 1) role (/ old 5)) 8))) (return 122))
+            (set! old (+ old 1)))))))
+  (return 0))
+
+;; Plan tables: AmViewKind 0..13 -> am_uikit_s_kind_bits_v2, then rows of (prop value kind chrome flags result).
+(const-table KINDS (array i64 14) (398 398 398 398 155 33 49 348 96 608 64 390 384 384))
+(const-table ROUTES (array i64 168)
+  (15 1 4 0 1 65537      15 1 6 0 1 66049     15 1 0 0 1 0          11 1 6 0 1 513
+   11 1 6 0 65 769       11 1 10 0 1 769      11 1 0 0 1 257        1 255 0 1 1 769
+   1 0 0 0 2 0           1 0 0 256 1 0        1 0 0 0 512 -1        5 8 0 0 1 769
+   5 8 0 0 129 257       5 8 0 5 1 513        5 8 0 6 1 769         6 0 0 512 1 0
+   12 1 0 0 1 257        12 1 0 2048 1 1      14 2 4 0 1 1          14 2 5 0 1 0
+   17 9 8 0 1 1025       18 1 7 0 1 131073    18 1 7 0 33 0         20 1 8 0 1 257
+   27 0 0 0 1 0          30 4 6 0 1 769       30 4 5 0 1 0          31 4 6 0 1 458753))
+(const-table WRITES (array i64 54)
+  (24 1 0 0 1 23         26 1 0 0 1 23        9 0 0 0 5 131081      10 1 10 0 1 1290
+   22 4 0 0 1 278        4 700 0 0 1 3        21 200 0 0 1 13107221 1 0 0 0 512 -1
+   32 1 6 0 1 288))
+
+;; Each kind, property route and final write must match its table.
+(def- t_tables ((m i64)) -> i64
+  (let ((i i64 0))
+    (while (< i 14)
+      (if (!= (call-leaf am_uikit_s_kind_bits_v2 i) (at KINDS i)) (return 130))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i 168)
+      (if (!= (call-leaf am_uikit_s_prop_route (at ROUTES i) (at ROUTES (+ i 1)) (at ROUTES (+ i 2)) (at ROUTES (+ i 3))
+                (at ROUTES (+ i 4))) (at ROUTES (+ i 5))) (return 131))
+      (set! i (+ i 6)))
+    (set! i 0)
+    (while (< i 54)
+      (if (!= (call-leaf am_uikit_s_prop_write (at WRITES i) (at WRITES (+ i 1)) (at WRITES (+ i 2)) (at WRITES (+ i 3))
+                (at WRITES (+ i 4))) (at WRITES (+ i 5))) (return 132))
+      (set! i (+ i 6))))
+  (if (or (!= (call-leaf am_uikit_s_view_slot 6 0 3) 3) (!= (call-leaf am_uikit_s_view_slot 0 0 4) -1)) (return 133))
+  (if (or (!= (call-leaf am_uikit_s_tint_step 3 0 0) 3) (!= (call-leaf am_uikit_s_tint_step 4 0 0) -1)
+          (!= (call-leaf am_uikit_s_tint_step 0 2 0) -1)) (return 134))
+  (if (or (!= (call-leaf am_uikit_s_delta_cap 100 1001 1000) -1) (!= (call-leaf am_uikit_s_delta_cap 1 1 1099511627777) -1))
+    (return 135))
+  (if (or (!= (call-leaf am_uikit_s_map_cap 1073741824 2147483648) -1) (!= (call-leaf am_uikit_s_map_cap -1 16) -1)
+          (!= (call-leaf am_uikit_s_map_cap 4294967296 16) -1) (!= (call-leaf am_uikit_s_map_cap 0 4294967296) -1)) (return 136))
+  (if (!= (call-leaf am_uikit_s_focus 0 0 1 1) 0) (return 137))
+  (return 0))
+
+;; Image source limits.
+(def- t_sources ((m i64)) -> i64
+  (local-buf big 65536)
+  (if (or (!= (call-leaf am_uikit_s_img_src big 0 0) -1) (!= (call-leaf am_uikit_s_img_src (bytes "x") 16 0) -1)
+          (!= (call-leaf am_uikit_s_img_src (bytes "") 1 0) 4) (!= (call-leaf am_uikit_s_img_src (bytes "bundle://") 5 0) 4)
+          (!= (call-leaf am_uikit_s_img_src (bytes "x") 8 0) 26) (!= (call-leaf am_uikit_s_img_src (bytes "x") 8 2) 10)) (return 138))
+  (return 0))
+
+;; Symbol limits: 247 bytes, and a name that only starts a table row is not that row.
+(def- t_symbols ((m i64)) -> i64
+  (local-buf long 248)
+  (local-buf out 320)
+  (if (or (!= (call-leaf am_uikit_s_sf_symbol long 0 out) -1)
+          (!= (call-leaf am_uikit_s_sf_symbol (bytes "heart.fil") 0 out) (+ (+ 17 (shl 9 8)) (+ (shl 5 16) (shl 20 24))))) (return 139))
+  (return 0))
+
+;; Limits of the frame, transition and visibility plans.
+(def- t_geometry_edges ((m i64)) -> i64
+  (let-mv ((f (ptr f64 mut)) (z i64)) (call-leaf pf m)
+    (let-mv ((a (ptr f64 mut)) (y i64)) (call-leaf pf (+ m 1024))
+      (call-leaf f4 f 0 10.0 20.0 -4.0 50.0)
+      (ptr-put-f64! f 4 0.0)
+      (call-leaf am_uikit_s_frame_geom f)
+      (if (= (call-leaf is4 f 2 8.0 45.0 10.0 70.0) 0) (return 140))
+      ;; The nav bar clears its unused card fields.
+      (call-leaf f4 f 0 390.0 844.0 9.0 9.0) (call-leaf f4 f 4 9.0 9.0 9.0 9.0) (call-leaf f4 f 7 9.0 9.0 9.0 9.0)
+      (if (or (!= (call-leaf am_uikit_s_pres_layout 1 f) 16777730) (= (call-leaf is4 f 0 0.0 0.0 390.0 56.0) 0)
+              (= (call-leaf is4 f 4 0.0 0.0 0.0 0.0) 0) (= (call-leaf is4 f 7 0.0 0.0 0.0 0.0) 0)) (return 141))
+      (call-leaf f4 f 0 0.0 0.0 390.0 100.0) (call-leaf f4 f 4 0.0 1.0 9.0 0.0)
+      (if (or (!= (call-leaf am_uikit_s_chrome_frame_v2 4 f) 4) (= (f64-eq (ptr-load-f64 f 4) 9.0) 0)) (return 142))
+      (if (or (!= (call-leaf am_uikit_s_chrome_frame_v2 3 f) 3) (= (f64-eq (ptr-load-f64 f 4) 26.0) 0)) (return 142))
+      (call-leaf am_uikit_s_nav_anim 1 2 400.0 f)
+      (if (= (call-leaf is4 f 6 0.3 0.94 0.0 0.0) 0) (return 143))
+      (call-leaf am_uikit_s_gesture_bind 3 0 f)
+      (if (= (call-leaf is4 f 0 1.0 0.5 8.0 2.0) 0) (return 144))
+      ;; Faded to half a percent, then clipped by an ancestor that only touches it.
+      (call-leaf f4 f 0 0.0 0.0 100.0 100.0) (call-leaf f4 a 0 100.0 0.0 10.0 10.0)
+      (ptr-put-f64! f 4 1.0)
+      (if (!= (call-leaf am_uikit_s_visible_step f a 0.005 0) -1) (return 145))
+      (ptr-put-f64! f 4 1.0)
+      (if (!= (call-leaf am_uikit_s_visible_step f a 1.0 2) -1) (return 145))
+      ;; Equal samples keep their order: 0.0 stays ahead of -0.0.
+      (ptr-put-f64! a 0 0.0) (ptr-put-f64! a 1 -0.0)
+      (call-leaf am_uikit_s_sort_samples a 2)
+      (if (= (f64-gt (f64/ 1.0 (ptr-load-f64 a 0)) 0.0) 0) (return 146))
+      (if (!= (call-leaf am_uikit_s_sort_samples a 64) 0) (return 146))))
+  (return 0))
+
+;; Presentation routes, dismiss tags and the hash index at their limits.
+(def- t_present_edges ((m i64)) -> i64
+  (let-mv ((e (ptr u32 mut)) (z i64)) (call-leaf pw m)
+    (let-mv ((ids (ptr u32 mut)) (y i64)) (call-leaf pw (+ m 512))
+      (let-mv ((rt (ptr u8 mut)) (x i64)) (call-leaf pb (+ m 600))
+        (let ((i i64 0))
+          (while (< i 9) (call-leaf entry e i (+ i 11) 1) (ptr-put-u32! ids i (+ i 11)) (set! i (+ i 1))))
+        ;; A two-screen push animates both and leaves the kept route alone.
+        (ptr-put-u8! rt 0 77)
+        (if (or (!= (call-leaf am_uikit_s_pres_plan e 3 ids 1 1 rt) 257) (!= (ptr-load-u8 rt 0) 77)
+                (!= (ptr-load-u8 rt 1) 5) (!= (ptr-load-u8 rt 2) 5)) (return 150))
+        (if (or (!= (call-leaf am_uikit_s_pres_plan e 3 ids 1 5 rt) 1024) (!= (call-leaf am_uikit_s_pres_plan e 2 ids 9 1 rt) 1024))
+          (return 151))
+        ;; Swapping the top screen for an alert neither animates nor goes native.
+        (call-leaf entry e 1 99 3)
+        (if (or (!= (call-leaf am_uikit_s_pres_plan e 2 ids 2 3 rt) 1024) (!= (ptr-load-u8 rt 1) 3)) (return 152))
+        (ptr-put-u32! ids 1 0x80000016)
+        (if (or (!= (call-leaf am_uikit_s_dismiss ids 2 (bit-or (shl 0x80000016 4) 2)) 1)
+                (!= (call-leaf am_uikit_s_dismiss ids 9 (bit-or (shl 0x80000016 4) 2)) -1)) (return 153)))))
+  ;; The entry after the table is a sentinel, and keys 977 and 70001 start in buckets 22 and 8.
+  (local-buf table 528)
+  (slice-memset! table 0 0 528)
+  (put-u32! table 512 7)
+  (if (or (!= (call-leaf am_uikit_s_node_index table 32 16 977 0) 22) (!= (call-leaf am_uikit_s_node_index table 32 16 70001 0) 8)) (return 154))
+  (if (or (!= (call-leaf am_uikit_s_node_index table 3 16 1 0) -1) (!= (call-leaf am_uikit_s_node_index table 32 16 4294967296 0) -1)
+          (!= (call-leaf am_uikit_s_node_index table 32 16 32 1) -1) (!= (load-u32 table 512) 7)
+          (!= (call-leaf am_uikit_s_node_index table 32 16 0 2) -1)) (return 155))
+  (put-u32! table 496 28)
+  (if (!= (call-leaf am_uikit_s_node_index table 32 16 0 2) 31) (return 156))
+  (local-buf short 499)
+  (if (!= (call-leaf am_uikit_s_node_index short 32 16 31 2) -1) (return 155))
+  (return 0))
+
+;; Event, revision and property state at their limits.
+(def- t_state_edges ((m i64)) -> i64
+  (let-mv ((g (ptr f64 mut)) (z i64)) (call-leaf pf m)
+    (let-mv ((q (ptr u32 mut)) (y i64)) (call-leaf pw (+ m 256))
+      (let-mv ((s (ptr u32 mut)) (x i64)) (call-leaf pw (+ m 512))
+        (call-leaf am_uikit_s_prop_state s 1 0 0)
+        (if (or (!= (call-leaf am_uikit_s_bind 6 9 1 s 0 g) 1) (!= (call-leaf am_uikit_s_bind 12 8 1 s 1 g) 0)
+                (!= (call-leaf am_uikit_s_bind 2 4 1 s 0 g) 8464)) (return 160))
+        ;; An app opacity survives press feedback, which restores alpha 1 otherwise.
+        (if (or (!= (call-leaf am_uikit_s_feedback 1 s 0 0 8 g) 5) (!= (call-leaf am_uikit_s_feedback 1 s 0 0 4 g) -1)) (return 161))
+        (call-leaf am_uikit_s_prop_state s 0 8 9) (call-leaf am_uikit_s_prop_state s 0 5 32)
+        (if (!= (call-leaf am_uikit_s_feedback 1 s 0 0 8 g) 4) (return 161))
+        (call-leaf am_uikit_s_prop_state s 4 4 0)
+        (if (or (!= (call-leaf am_uikit_s_prop_state s 0 8 9) 1) (!= (call-leaf am_uikit_s_prop_state s 0 5 32) 1)) (return 162))
+        ;; A cancelled pan keeps its distance and drops its velocity. Up and down swipes carry signed distances.
+        (call-leaf f4 g 0 10.0 20.0 3.0 -4.0) (call-leaf f4 g 4 100.0 200.0 2.0 0.0)
+        (call-leaf am_uikit_s_gesture_fire_v2 3 4 g q)
+        (if (= (call-leaf iw4 q 0 48 0 4294967232 3) 0) (return 163))
+        (call-leaf am_uikit_s_gesture_fire_v2 7 3 g q)
+        (if (= (call-leaf iw4 q 0 0 3 4294966272 120) 0) (return 164))
+        (call-leaf am_uikit_s_gesture_fire_v2 8 3 g q)
+        (if (or (= (call-leaf iw4 q 0 0 4 1024 120) 0) (!= (call-leaf am_uikit_s_gesture_fire_v2 9 0 g q) 2)) (return 164))
+        ;; An unbound pinch still records its start scale.
+        (ptr-put-u32! s 15 0)
+        (if (or (!= (call-leaf am_uikit_s_bound_fire 2 1 g q s) 0) (= (f64-eq (ptr-load-f64 g 7) 2.0) 0)) (return 165))
+        (ptr-put-u32! s 0 8) (ptr-put-u32! s 1 0) (ptr-put-u32! s 2 8)
+        (if (!= (call-leaf am_uikit_s_text_state s 1 0) 2) (return 166)))))
+  ;; A handle that overlaps the table is read before the table changes.
+  (let-mv ((h (ptr u16 mut)) (z i64)) (call-leaf ph (+ m 1024))
+    (let-mv ((o (ptr u16 mut)) (y i64)) (call-leaf ph (+ m 1042))
+      (let-mv ((st (ptr i64 mut)) (x i64)) (call-leaf pq m)
+        (ptr-put-u16! h 9 5) (ptr-put-u16! h 10 77)
+        (if (or (!= (call-leaf am_uikit_s_anim_slot h st o 1) 1) (!= (ptr-load-u16 h 10) 5) (!= (ptr-load-u16 h 11) 77)) (return 167))
+        ;; Epochs compare as u32, and of two equal siblings the later one is the neighbour.
+        (ptr-put-i64! st 0 3) (ptr-put-i64! st 1 5)
+        (if (!= (call-leaf am_uikit_s_scroll_sample st 4294967299 0 4000 1000) 6) (return 168))
+        (call-leaf am_uikit_s_z_place st 2 -1 0 0) (ptr-put-i64! st 4 0)
+        (call-leaf am_uikit_s_z_place st 2 0 0 3) (call-leaf am_uikit_s_z_place st 2 1 0 3)
+        (if (!= (ptr-load-i64 st 0) 1) (return 169)))))
+  (return 0))
+
+;; List windows at the surface limit, after a jump and with a negative row height.
+(def- t_list_edges ((m i64)) -> i64
+  (let-mv ((st (ptr i64 mut)) (z i64)) (call-leaf pq m)
+    (let-mv ((w (ptr i64 mut)) (y i64)) (call-leaf pq (+ m 128))
+      (let-mv ((io (ptr f64 mut)) (x i64)) (call-leaf pf (+ m 256))
+        (let ((i i64 0)) (while (< i 9) (ptr-put-i64! w i 0) (set! i (+ i 1))))
+        (ptr-put-i64! w 1 (shl 20 32)) (ptr-put-i64! w 2 800) (ptr-put-i64! w 3 80000) (ptr-put-i64! w 7 (shl 3 32))
+        (call-leaf am_uikit_s_list_state st 0 w 0 0 0)
+        (call-leaf f4 io 0 390.0 800.0 0.0 0.0) (call-leaf f4 io 2 0.0 0.0 0.0 0.0)
+        (call-leaf am_uikit_s_list_window st w 48 io)
+        ;; A later scroll_to does not make the same window jump again.
+        (call-leaf am_uikit_s_list_state st 4 w 0 4 0)
+        (if (!= (call-leaf am_uikit_s_list_window st w 48 io) 0) (return 170))
+        (ptr-put-i64! w 2 4294966496)
+        (if (!= (call-leaf am_uikit_s_list_window st w 48 io) 1) (return 171))
+        (ptr-put-i64! w 3 100000000)
+        (call-leaf am_uikit_s_list_window st w 16 io)
+        (if (= (f64-eq (ptr-load-f64 io 3) 4194304.0) 0) (return 172)))))
+  (return 0))
+
+;; Focus model words: 0 first responder, 1 in a window, 2 wanted, 3 become detaches the window, 4 retry queued,
+;; 5 number of UIKit calls, 6..9 those calls (32 become, 33 queue a retry, 34 resign).
+(def- focus_call ((p (ptr i64 mut)) (op i64)) -> i64
+  (if (and (= op 32) (!= (ptr-load-i64 p 3) 0)) (ptr-put-i64! p 1 0))
+  (let ((n i64 (ptr-load-i64 p 5)))
+    (if (< n 4) (ptr-put-i64! p (+ 6 n) op))
+    (ptr-put-i64! p 5 (+ n 1)))
+  (return 0))
+
+;; focusIfDesired as the leaf plans it, for a property write (direct 1) or the queued retry (direct 0).
+(def- focus_plan ((p (ptr i64 mut)) (direct i64)) -> i64
+  (let* ((want i64 (ptr-load-i64 p 2)) (visible i64 (bit-and want (ptr-load-i64 p 1)))
+         (act i64 (call-leaf am_uikit_s_focus want direct visible (ptr-load-i64 p 0))))
+    (if (= act 1) (call-leaf focus_call p 34))
+    (if (= act 2) (call-leaf focus_call p 32))
+    (if (= act 3) (progn (ptr-put-i64! p 4 1) (call-leaf focus_call p 33))))
+  (return 0))
+
+;; The field moves, focuses, unfocuses or goes away before its queued retry runs. Bits 0..3 of e: alive, window, first,
+;; wanted. The old block only ever became first responder. cov[0] and cov[1] count unwanted and wanted live retries.
+(def- focus_retry ((old (ptr i64 mut)) (new (ptr i64 mut)) (cov (ptr i64 mut)) (e i64)) -> i64
+  (let ((alive i64 (bit-and e 1)) (window i64 (bit-and (shr e 1) 1)) (first i64 (bit-and (shr e 2) 1)) (want i64 (ptr-load-i64 old 2)))
+    (set! want (bit-and (shr e 3) 1))
+    (ptr-put-i64! old 0 first) (ptr-put-i64! new 0 first) (ptr-put-i64! old 1 window) (ptr-put-i64! new 1 window)
+    (ptr-put-i64! old 2 want) (ptr-put-i64! new 2 want)
+    (ptr-put-i64! cov want (+ (ptr-load-i64 cov want) alive))
+    (if (and (= alive 1) (= want 1) (= window 1) (= first 0)) (call-leaf focus_call old 32))
+    (if (= alive 1) (call-leaf focus_plan new 0)))
+  (return 0))
+
+;; 1 when two focus models agree in every word.
+(def- focus_same ((a (ptr i64)) (b (ptr i64))) -> i64
+  (let ((i i64 0))
+    (while (< i 10) (if (!= (ptr-load-i64 a i) (ptr-load-i64 b i)) (return 0)) (set! i (+ i 1))))
+  (return 1))
+
+;; Every focus write against the code the leaf replaced, then every state its queued retry can find.
+(def- t_focus ((m i64)) -> i64
+  (let-mv ((old (ptr i64 mut)) (z i64)) (call-leaf pq m)
+    (let-mv ((new (ptr i64 mut)) (y i64)) (call-leaf pq (+ m 128))
+      (let-mv ((cov (ptr i64 mut)) (x i64)) (call-leaf pq (+ m 256))
+        (ptr-put-i64! cov 0 0) (ptr-put-i64! cov 1 0)
+        (let ((s i64 0) (i i64 0))
+          (while (< s 512)
+            (set! i 0)
+            (while (< i 10)
+              (ptr-put-i64! old i (if (< i 4) (bit-and (shr s i) 1) 0))
+              (ptr-put-i64! new i (ptr-load-i64 old i))
+              (set! i (+ i 1)))
+            (let ((want i64 (bit-and (shr s 4) 1)) (first i64 (bit-and s 1)) (window i64 (bit-and (shr s 1) 1)))
+              (ptr-put-i64! old 2 want) (ptr-put-i64! new 2 want)
+              (if (and (= want 1) (= window 0)) (progn (ptr-put-i64! old 4 1) (call-leaf focus_call old 33)))
+              (if (and (= want 1) (= window 1) (= first 0)) (call-leaf focus_call old 32))
+              (if (and (= want 0) (= first 1)) (call-leaf focus_call old 34)))
+            (call-leaf focus_plan new 1)
+            (if (= (call-leaf focus_same old new) 0) (return 175))
+            (if (= (ptr-load-i64 old 4) 1) (call-leaf focus_retry old new cov (shr s 5)))
+            (if (= (call-leaf focus_same old new) 0) (return 176))
+            (set! s (+ s 1))))
+        ;; Both kinds of live retry must have run, or the comparison above proves nothing about them.
+        (if (or (= (ptr-load-i64 cov 0) 0) (= (ptr-load-i64 cov 1) 0)) (return 176)))))
+  (return 0))
+
+;; Every accessibility and chrome role word end to end, and where each starts. The last word is empty.
+(const-bytes ROLE_WORDS
+  "buttonimageheaderlinktextprogressprogressbarchrome:rootchrome:navchrome:tabbarchrome:glass_pillchrome:tab_activechrome:chipchrome:chip_activechrome:action_btnchrome:fabchrome:cardchrome:heart_burst")
+(const-table ROLE_AT (array i64 20) (0 6 11 17 21 25 33 44 55 65 78 95 112 123 141 158 168 179 197 197))
+
+;; Next xorshift64 value of the state at p, without its low bit so that it is never negative.
+(def- draw ((p (ptr i64 mut))) -> i64
+  (let ((x i64 (ptr-load-i64 p 0)))
+    (set! x (bit-xor x (shl x 13))) (set! x (bit-xor x (shr x 7))) (set! x (bit-xor x (shl x 17)))
+    (ptr-put-i64! p 0 x)
+    (return (shr x 1))))
+
+;; One code point of k + 1 UTF-8 bytes from the draw c, written at s[i..].
+(def- put_scalar ((s (slice u8 mut)) (i i64) (k i64) (c i64)) -> i64
+  (if (= k 0) (progn (put! s i (+ 32 (mod c 95))) (return 0)))
+  (let ((v i64 (if (= k 1) (+ 128 (mod c 1920)) (if (= k 2) (+ 2048 (mod c 63488)) (+ 65536 (mod c 1048576)))))
+        (lead i64 (if (= k 1) 192 (if (= k 2) 224 240))) (j i64 k))
+    (if (and (= k 2) (>= v 55296) (<= v 57343)) (set! v (- v 4096)))
+    (while (> j 0) (put! s (+ i j) (bit-or 128 (bit-and v 63))) (set! v (shr v 6)) (set! j (- j 1)))
+    (put! s i (bit-and (bit-or lead v) 255)))
+  (return 0))
+
+;; Role-shaped text: a role word or a prefix of one, then up to three code points inserted between scalars or appended.
+;; Returns its byte length, with its UTF-16 length in the high half.
+(def- role_text ((s (slice u8 mut)) (p (ptr i64 mut))) -> i64
+  (let* ((w i64 (mod (call-leaf draw p) 19)) (n i64 (- (at ROLE_AT (+ w 1)) (at ROLE_AT w))) (u i64 0) (todo i64 0))
+    (if (= (mod (call-leaf draw p) 4) 0)
+      (let ((cut i64 (mod (call-leaf draw p) 24))) (if (< cut n) (set! n cut))))
+    (slice-memcpy! s 0 ROLE_WORDS (at ROLE_AT w) n)
+    (set! u n)
+    (set! todo (mod (call-leaf draw p) 4))
+    (while (> todo 0)
+      (let* ((k i64 (mod (call-leaf draw p) 4)) (c i64 (call-leaf draw p)) (tail i64 (mod (call-leaf draw p) 2))
+             (pos i64 (if (= tail 1) n (mod (call-leaf draw p) (+ n 1)))))
+        ;; The next scalar boundary, so the text stays valid UTF-8.
+        (while (and (< pos n) (= (bit-and (at s pos) 192) 128)) (set! pos (+ pos 1)))
+        (slice-memmove! s (+ pos (+ k 1)) s pos (- n pos))
+        (call-leaf put_scalar s pos k c)
+        (set! n (+ n (+ k 1))) (set! u (+ u (if (= k 3) 2 1))))
+      (set! todo (- todo 1)))
+    (return (bit-or n (shl u 32)))))
+
+;; Role-shaped text is valid UTF-8 of the drawn UTF-16 length, and no text outside the old NSString length gates is a role.
+(def- t_roles ((m i64)) -> i64
+  (local-buf s 48)
+  (let-mv ((p (ptr i64 mut)) (z i64)) (call-leaf pq m)
+    (let-mv ((b (ptr u8 mut)) (y i64)) (call-leaf pb (+ m 64))
+      (ptr-put-i64! p 0 0x1E3779B97F4A7C15)
+      (let ((it i64 0))
+        (while (< it 20000)
+          (let* ((r i64 (call-leaf role_text s p)) (n i64 (bit-and r 4294967295)) (u i64 (shr r 32)) (i i64 0) (seen i64 0))
+            (while (< i n)
+              (let ((c i64 (at s i)))
+                (ptr-put-u8! b i c)
+                (if (!= (bit-and c 192) 128) (set! seen (+ seen (if (>= c 240) 2 1)))))
+              (set! i (+ i 1)))
+            (if (or (= (call-leaf am_ios_s_utf8_ok b n 0) 0) (!= seen u)) (return 177))
+            (slice-sub x s 0 n)
+            (if (and (or (< u 4) (> u 11)) (!= (call-leaf am_uikit_s_a11y_role x) 0)) (return 178))
+            (if (and (or (< u 8) (> u 23)) (!= (call-leaf am_uikit_s_chrome_bits x) 0)) (return 178)))
+          (set! it (+ it 1))))))
+  (return 0))
+
+;; The SDK trait table in a deliberately non-native order, with static text in bit 63.
+(const-table SDK_TRAITS (array i64 10)
+  (0 8796093022208 4 2251799813685248 4096 -9223372036854775808 2147483648 16 140737488355328 524288))
+
+;; Check role replacement against every subset of the SDK traits and one unknown bit.
+(def- t_project ((ui (ptr i64 mut))) -> i64
+  (let ((bits i64 0) (base i64 0) (i i64 0) (row i64 0) (flags i64 0) (want i64 0) (role i64 0)
+        (roles i64 -9221111440948064236))
+    (while (< i 10) (ptr-put-i64! ui i (at SDK_TRAITS i)) (set! i (+ i 1)))
+    (while (< bits 1024)
+      (set! base (if (>= bits 512) 2305843009213693952 0))
+      (set! i 1)
+      (while (< i 10)
+        (if (!= (bit-and bits (shl 1 (- i 1))) 0) (set! base (bit-or base (at SDK_TRAITS i))))
+        (set! i (+ i 1)))
+      (set! row 0)
+      (while (< row 8)
+        (set! flags 0)
+        (while (< flags 64)
+          (set! role (at SDK_TRAITS (if (!= row 0) row (bit-and flags 1))))
+          (set! want (if (= role 0) base (bit-or role (bit-and base (bit-xor roles -1)))))
+          (if (!= (bit-and flags 4) 0) (set! want (bit-or want (at SDK_TRAITS 3))))
+          (if (!= (bit-and flags 8) 0) (set! want (bit-or want (at SDK_TRAITS 9))))
+          (if (!= (bit-and flags 32) 0) (set! want (bit-or want (at SDK_TRAITS 8))))
+          (if (!= (call-leaf am_uikit_s_a11y_project base row (shl (bit-and flags 3) 2) (bit-and (shr flags 2) 7) ui (shr flags 5)) want)
+            (return 179))
+          (set! flags (+ flags 1)))
+        (set! row (+ row 1)))
+      (set! bits (+ bits 1)))
+    (if (!= (call-leaf am_uikit_s_a11y_project (at SDK_TRAITS 5) -1 4 0 ui 0) (at SDK_TRAITS 1)) (return 179))
+    (if (!= (call-leaf am_uikit_s_a11y_project (at SDK_TRAITS 5) 8 0 0 ui 0) (at SDK_TRAITS 5)) (return 179)))
+  (return 0))
+
+;; Passive descendants in the high word do not stop a single caption; active descendants in the low word do.
+(def- t_caption () -> i64
+  (let ((bit i64 0) (children i64 0) (binding i64 0) (one i64 0) (want i64 0))
+    (while (< bit 64)
+      (set! one (shl 1 bit))
+      (set! children 0)
+      (while (< children 5)
+        (set! binding 0)
+        (while (< binding 8)
+          (set! want (if (and (>= bit 32) (= children 1) (>= binding 4)) 1 0))
+          (if (!= (call-leaf am_uikit_s_a11y_caption children one binding) want) (return 180))
+          (if (!= (call-leaf am_uikit_s_a11y_caption children (bit-or one 4294967296) binding) want) (return 180))
+          (set! binding (+ binding 2)))
+        (set! children (+ children 1)))
+      (set! bit (+ bit 1))))
+  (return 0))
+
+;; Get zeroed scratch from brk and return the first failed check (zero on success).
+(def- uk_checks () -> i64
+  (let* ((start i64 (call-leaf uk_os 0 0))
+         (m i64 (bit-and (+ start 4095) -4096)) (r i64 0))
+    (if (!= (call-leaf uk_os 0 (+ m 163840)) (+ m 163840)) (return 255))
+    (set! r (call-leaf t_units m))
+    (if (= r 0) (set! r (call-leaf t_geometry m)))
+    (if (= r 0) (set! r (call-leaf t_motion m)))
+    (if (= r 0) (set! r (call-leaf t_names m)))
+    (if (= r 0) (set! r (call-leaf t_bytes m)))
+    (if (= r 0) (set! r (call-leaf t_present m)))
+    (if (= r 0) (set! r (call-leaf t_props m)))
+    (if (= r 0) (set! r (call-leaf t_gestures m)))
+    (if (= r 0) (set! r (call-leaf t_lists m)))
+    (if (= r 0) (set! r (call-leaf t_nodes m)))
+    (if (= r 0) (set! r (call-leaf t_stack m)))
+    (if (= r 0) (set! r (call-leaf t_tables m)))
+    (if (= r 0) (set! r (call-leaf t_sources m)))
+    (if (= r 0) (set! r (call-leaf t_symbols m)))
+    (if (= r 0) (set! r (call-leaf t_geometry_edges m)))
+    (if (= r 0) (set! r (call-leaf t_present_edges m)))
+    (if (= r 0) (set! r (call-leaf t_state_edges m)))
+    (if (= r 0) (set! r (call-leaf t_list_edges m)))
+    (if (= r 0) (set! r (call-leaf t_focus m)))
+    (if (= r 0) (set! r (call-leaf t_roles m)))
+    (if (= r 0) (set! r (call-leaf t_publish m)))
+    (if (= r 0) (set! r (call-leaf t_edges m)))
+    (if (and (= r 0) (!= (call-leaf g_check m) 0)) (set! r 107))
+    (if (!= (call-leaf uk_os 0 start) start) (return 255))
+    (return r)))
+
+;; Exhaust every RGB input. Integer luma is exact except on the threshold, where IEEE-754 decides the tie.
+(def- uk_color_domain () -> i64
+  (let ((c i64 0))
+    (while (< c 16777216)
+      (let* ((r i64 (shr c 16)) (g i64 (bit-and (shr c 8) 255)) (b i64 (bit-and c 255))
+             (y i64 (+ (+ (* 299 r) (* 587 g)) (* 114 b)))
+             (ref i64 (if (!= y 71400) (if (< y 71400) 1 0)
+                        (f64-lt (f64+ (f64+ (f64* 0.299 (f64/ (i64->f64 r) 255.0))
+                                            (f64* 0.587 (f64/ (i64->f64 g) 255.0)))
+                                      (f64* 0.114 (f64/ (i64->f64 b) 255.0))) 0.28))))
+        (if (!= (call-leaf am_uikit_s_rgba_dark (+ (shl c 8) (bit-and c 255))) ref) (return 173)))
+      (set! c (+ c 1))))
+  (return 0))
+
+;; One million magnitudes and both signs: compare quarter-unit offsets around Q4 rounding boundaries.
+(def- uk_q4_domain () -> i64
+  (let ((i i64 0))
+    (while (< i 1000000)
+      (let* ((whole i64 (bit-and (* i 40503) 2147483647)) (fraction i64 (bit-and i 3))
+             (rounded i64 (+ whole (if (>= fraction 2) 1 0)))
+             (pos i64 (if (> rounded 2147483647) 2147483647 rounded))
+             (x f64 (f64/ (i64->f64 (+ (* whole 4) fraction)) 64.0)))
+        (if (or (!= (call-leaf am_uikit_s_q4 x) pos)
+                (!= (call-leaf am_uikit_s_q4 (f64- 0.0 x)) (- 0 rounded))) (return 174)))
+      (set! i (+ i 1))))
+  (return 0))
+
+;; Exit with check id r. A process keeps the low 8 bits of its status, so a multiple of 256 would read as success.
+(def- uk_exit ((r i64)) -> i64
+  (return (call-leaf uk_os 1 (if (and (!= r 0) (= (bit-and r 255) 0)) 254 r))))
+
+;; Run the exhaustive domains once, not once per cloned mutation.
+(def uk_entry () -> i64
+  (let ((r i64 (call-leaf uk_checks)))
+    (if (= r 0)
+      (let-mv ((p (ptr i64 mut)) (z i64)) (call-leaf pq (call-leaf uk_os 0 0))
+        (let ((base i64 (call-leaf uk_os 0 0)))
+          (if (!= (call-leaf uk_os 0 (+ base 4096)) (+ base 4096)) (return (call-leaf uk_exit 255)))
+          (set! r (call-leaf t_project p))
+          (if (!= (call-leaf uk_os 0 base) base) (return (call-leaf uk_exit 255))))))
+    (if (= r 0) (set! r (call-leaf t_caption)))
+    (if (= r 0) (set! r (call-leaf uk_color_domain)))
+    (if (= r 0) (set! r (call-leaf uk_q4_domain)))
+    (return (call-leaf uk_exit r))))

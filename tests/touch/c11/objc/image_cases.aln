@@ -1,0 +1,149 @@
+;;; tests/touch/c11/objc/image_cases.aln -- Which image the shipped host shows: ui_str's image properties, the photo and symbol caches,
+;;; decoding off the main thread, downloads behind the host allowlist, and the heart-burst symbol. The queue runs only when a case says so.
+
+(module objc.image_cases
+  (import objc.model :as m)
+  (import objc.probe :as p)
+  (import touch_ffi_core :as fc)
+  (export image-cases)
+
+  (extern-c c-redirect "am_test_redirect" ((callbacks c-ptr) (request c-ptr) (done c-ptr)) -> i32)
+
+  ;; ---- Image nodes ----
+
+  ;; An image node with this id in the controller's map.
+  (def- image-node ((c int) (id i64)) -> int (!io !ffi)
+    (let ((n (p/node 7 "UIImageView")) (table (m/ivar c "_nodes")))
+      (p/set! n "setNodeId:" id) (fc/require! (p/map-reserve table) "UIKit node map") (p/map-add table id n) (m/release! n) n))
+  (def- view-of ((n int)) -> int !ffi (p/get n "view"))
+  (def- shown ((n int)) -> int !ffi (m/prop (view-of n) "image"))
+  (def- writes ((n int)) -> int !ffi (m/prop (view-of n) "writes"))
+  (def- asset! ((c int) (n int) (x str)) -> i64 !ffi (p/set-image c n 102 x))
+  (def- uri! ((c int) (n int) (x str)) -> i64 !ffi (p/set-image c n 106 x))
+  (def- place! ((c int) (n int) (x str)) -> i64 !ffi (p/set-image c n 107 x))
+  ;; Image g has this name and comes from there.
+  (def- is? ((g int) (name str) (from str)) -> bool !ffi
+    (and (not (= g 0)) (equal (m/text-of (m/prop g "name")) name) (equal (m/text-of (m/prop g "from")) from)))
+  (def- cached ((key str)) -> int !ffi (p/ask (p/photos) "objectForKey:" (m/text key) 0 0 0))
+  (def- run-queue ((n i64)) -> i64 !ffi (if (< (m/pump!) 0) n (run-queue (+ n 1))))
+  ;; Content mode and clipping of the view, and whether the node is an icon.
+  (def- framed? ((n int) (mode i64) (clips i64) (icon i64)) -> bool !ffi
+    (let ((v (view-of n))) (and (= (m/prop v "contentMode") mode) (= (m/prop v "clipsToBounds") clips) (= (p/flag n "isIcon") icon))))
+
+  ;; ---- Assets and symbols ----
+
+  ;; A named asset fills its view and goes to the photo cache with its size in bytes. Showing it again writes nothing, unless the
+  ;; system has dropped the contents of the layer.
+  (def- assets ((c int) (n int)) -> i64 (!io !ffi)
+    (asset! c n "cat") (p/ck! 123 (and (is? (shown n) "cat" "named") (framed? n 2 1 0) (= (cached "cat") (shown n)) (= (m/last-cost) 92537640000)))
+    (asset! c n "cat") (p/ck! 124 (= (writes n) 1))
+    (m/link! (view-of n) "contents" 0) (asset! c n "cat") (p/ck! 124 (= (writes n) 2)))
+
+  ;; An icon is a symbol at 20 points in the label color. Symbols have a cache of their own, so neither a photo under a symbol's key
+  ;; nor a symbol among the photos can show up. An empty URI leaves an icon alone, but takes a photo away.
+  (def- symbols ((c int) (n int)) -> i64 (!io !ffi)
+    (let ((photos (m/items (p/photos))))
+      (asset! c n "icon:heart")
+      (let ((g (shown n)))
+        (p/ck! 125 (and (is? g "heart" "symbol") (= (m/prop g "points") 20) (= (m/prop g "weight") 5) (= (m/prop g "template") 1) (framed? n 1 0 1)
+                        (equal (m/text-of (m/prop (view-of n) "tintColor")) "labelColor")))
+        (p/ck! 126 (and (= (m/items (p/photos)) photos) (not (= (m/lasting 0) (p/photos))) (= (m/items (m/lasting 0)) 2) (= (p/get (m/lasting 0) "countLimit") 64)))
+        (let ((seen (writes n))) (asset! c n "icon:heart") (p/ck! 126 (and (= (shown n) g) (= (writes n) seen))))
+        (p/ask (p/photos) "setObject:forKey:" (cached "cat") (m/text "sf:star:20:5") 0 0)
+        (asset! c n "icon:star") (p/ck! 127 (is? (shown n) "star" "symbol"))
+        (uri! c n "") (p/ck! 129 (and (is? (shown n) "star" "symbol") (framed? n 1 0 1))))
+      (asset! c n "cat") (uri! c n "") (p/ck! 130 (and (= (shown n) 0) (framed? n 2 1 0)))))
+
+  ;; The heart burst shows its symbol at 68 points, whether its role or its asset asks for it.
+  (def- bursts ((c int) (n int)) -> i64 (!io !ffi)
+    (p/set! n "setChromeBits:" 11) (p/burst n) (p/ck! 2 (and (is? (shown n) "heart.fill" "symbol") (= (m/prop (shown n) "points") 68) (= (m/prop (shown n) "weight") 6)))
+    (asset! c n "icon:heart") (p/ck! 2 (= (m/prop (shown n) "points") 68))
+    (p/set! n "setChromeBits:" 0) (asset! c n "cat") (p/burst n) (p/ck! 2 (is? (shown n) "cat" "named")))
+
+  ;; ---- Files ----
+
+  ;; A placeholder decodes on the queue and fills only a view that is still empty. A file asset does too, and the next three photos
+  ;; follow it into the cache. A later request for the same node wins over a decode that is still running.
+  (def- files ((c int) (n int) (late int)) -> i64 (!io !ffi)
+    (place! c n "wait") (p/ck! 131 (and (= (shown n) 0) (= (m/pending) 1)))
+    (run-queue 0) (p/ck! 131 (is? (shown n) "wait.jpg" "prepared file"))
+    ;; Superseded before the decode, which then does nothing, and between the decode and its delivery.
+    (place! c late "slow") (asset! c late "cat") (run-queue 0) (p/ck! 132 (and (is? (shown late) "cat" "named") (= (cached "slow") 0)))
+    (uri! c late "") (place! c late "slow") (m/pump!) (asset! c late "cat") (run-queue 0)
+    (p/ck! 132 (and (is? (shown late) "cat" "named") (is? (cached "slow") "slow.jpg" "prepared file")))
+    ;; The same request can get another placeholder, or a heart burst, while the first placeholder decodes.
+    (place! c late "") (uri! c late "") (p/ck! 39 (= (shown late) 0)) (place! c late "one") (place! c late "two") (run-queue 0) (p/ck! 39 (is? (shown late) "two.jpg" "prepared file"))
+    (place! c late "") (uri! c late "") (place! c late "three") (p/set! late "setChromeBits:" 11) (p/burst late) (run-queue 0)
+    (p/ck! 40 (is? (shown late) "heart.fill" "symbol")) (p/set! late "setChromeBits:" 0)
+    (uri! c n "bundle://photo_007") (p/ck! 133 (is? (shown n) "wait.jpg" "prepared file"))
+    (run-queue 0) (p/ck! 133 (and (is? (shown n) "photo_007.jpg" "prepared file") (framed? n 2 1 0)))
+    (p/ck! 195 (and (is? (cached "photo_008") "photo_008.jpg" "prepared file") (= (cached "photo_009") 0) (is? (cached "photo_010") "photo_010.png" "prepared file")))
+    (asset! c n "old") (asset! c n "new") (run-queue 0) (p/ck! 196 (is? (shown n) "new.jpg" "prepared file")))
+
+  ;; ---- Downloads ----
+
+  (def- allow! ((c int) (host str)) -> i64 !ffi (let ((a (p/list-of))) (p/set! a "addObject:" (m/text host)) (p/set! c "setAllowedImageHosts:" a) (m/release! a)))
+  (def- task ((n int)) -> int !ffi (p/get n "imageTask"))
+  ;; Finish a download with n bytes of a JPEG (or of zeros), this status, and an error if `failed`. `kind` is the class of the response.
+  (def- finish ((t0 int) (kind str) (status i64) (magic i64) (n i64) (failed bool)) -> i64 (!io !ffi)
+    (let* ((b (fc/xalloc n)) (resp (m/new-obj kind)) (done (m/prop t0 "done")) (mark (m/pool-push)))
+      (ffi-memset b 0 n) (if (= magic 0) 0 (progn (fc/wr-u8! b 0 255) (fc/wr-u8! b 1 216) (fc/wr-u8! b 2 255)))
+      (m/put! resp "statusCode" status)
+      (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> void) (ffi-read-ptr done 16) done (p/ask (m/class-of "NSData") "dataWithBytes:length:" b n 0 0) resp (if failed resp 0))
+      (m/pool-pop! mark) (m/release! resp) (fc/xfree b)))
+
+  ;; Without a list, or from a host that is not on it, a URL gets the placeholder and no request, even when its image is cached.
+  (def- denied ((c int) (n int) (url str)) -> i64 (!io !ffi)
+    (asset! c n "cat") (uri! c n url) (p/ck! 197 (and (= (task n) 0) (is? (shown n) "wait.jpg" "prepared file")))
+    (allow! c "example.org") (uri! c n url) (p/ck! 197 (and (= (task n) 0) (is? (shown n) "wait.jpg" "prepared file"))))
+
+  ;; An answer that is not a small JPEG or PNG with status 200 changes nothing. A good one is cached and shown.
+  (def- fetched ((c int) (n int) (other int) (url str)) -> i64 (!io !ffi)
+    (let ((sent (m/calls "resume")))
+      (allow! c "img.example.org") (uri! c n url)
+      (let ((t0 (task n)))
+        (p/ck! 198 (and (not (= t0 0)) (equal (m/text-of (m/prop (m/prop t0 "url") "url")) url) (= (- (m/calls "resume") sent) 1)))
+        (m/image-side! 64)
+        (finish t0 "NSHTTPURLResponse" 404 1 16 nil) (finish t0 "NSURLResponse" 200 1 16 nil) (finish t0 "NSHTTPURLResponse" 200 0 16 nil)
+        (finish t0 "NSHTTPURLResponse" 200 1 16 t) (finish t0 "NSHTTPURLResponse" 200 1 4194305 nil)
+        (m/image-side! 5000) (finish t0 "NSHTTPURLResponse" 200 1 16 nil) (m/image-side! 64)
+        (p/ck! 33 (and (= (m/pending) 0) (= (cached url) 0)))
+        (finish t0 "NSHTTPURLResponse" 200 1 16 nil) (p/ck! 34 (and (= (m/last-cost) 16384) (is? (shown n) "wait.jpg" "prepared file")))
+        (run-queue 0) (p/ck! 34 (and (is? (shown n) "" "prepared data") (= (cached url) (shown n))))
+        (uri! c other url) (p/ck! 35 (and (= (shown other) (shown n)) (= (task other) 0) (= (- (m/calls "resume") sent) 1))))))
+
+  ;; A node that has moved on keeps its new image. The late download only goes to the cache.
+  (def- stale ((c int) (n int) (url str)) -> i64 (!io !ffi)
+    (uri! c n url)
+    (let ((t0 (m/retain (task n))) (cut (m/calls "cancel")))
+      (asset! c n "cat") (p/ck! 36 (and (= (task n) 0) (= (- (m/calls "cancel") cut) 1)))
+      (finish t0 "NSHTTPURLResponse" 200 1 16 nil) (run-queue 0) (p/ck! 36 (and (is? (shown n) "cat" "named") (not (= (cached url) 0))))
+      (m/release! t0)))
+
+  ;; A redirect needs https and a host on the list. Slot 4 has the request that the session may follow.
+  (def- follow ((b int) (request int)) -> i64 !ffi (fc/c-slot-set-u64 4 request))
+  (def- redirects ((c int)) -> i64 (!io !ffi)
+    (let ((done (m/block-of (ffi-callback follow ((b c-ptr) (request c-ptr)) -> i64))) (r (m/new-obj "NSURLRequest")))
+      (let ((to? (lambda ((url str)) -> bool
+                   (m/link! r "URL" (p/ask (m/class-of "NSURL") "URLWithString:" (m/text url) 0 0 0)) (fc/c-slot-set-u64 4 1)
+                   (c-redirect (m/prop (p/get c "imageSession") "callbacks") r done) (= (fc/c-slot-get-u64 4) r))))
+        (p/ck! 1 (and (to? "https://img.example.org/b.png") (not (to? "https://example.org/b.png")) (not (to? "http://img.example.org/b.png")) (not (to? "bundle://photo_007"))))
+        (p/set! c "setAllowedImageHosts:" 0) (p/ck! 1 (not (to? "https://img.example.org/b.png"))))
+      (m/release! r)))
+
+  ;; Empty every cache and queue that the host keeps for good.
+  (def- empty-lasting ((i i64)) -> i64 !ffi (let ((o (m/lasting i))) (if (= o 0) i (progn (p/get o "removeAllObjects") (empty-lasting (+ i 1))))))
+  (def- ship-files ((names (list str)) (type str)) -> i64 !ffi (if (null names) 0 (progn (m/ship! (car names) type) (ship-files (cdr names) type))))
+
+  ;; Run every case. Nothing may outlive them but the empty caches.
+  (def image-cases () -> i64 (!io !ffi)
+    (ship-files (list "cat" "photo_007") "") (ship-files (list "wait" "slow" "one" "two" "three" "photo_007" "photo_008" "old" "new") "jpg") (ship-files (list "photo_010") "png")
+    (let* ((before (m/live)) (mark (m/pool-push)) (c (p/new-vc "AMUIKitViewController" 0)) (n (image-node c 21)) (late (image-node c 22)) (url "https://img.example.org/a.png"))
+      (assets c n) (symbols c n) (files c n late) (bursts c late)
+      (denied c n url) (fetched c n late url) (stale c n "https://img.example.org/late.png") (redirects c)
+      ;; The list is gone again, and the cached download with it.
+      (p/set! c "setAllowedImageHosts:" 0) (denied c n url)
+      (m/release! c) (m/pool-pop! mark) (empty-lasting 0)
+      (p/ck! 37 (and (= (m/live) before) (= (m/pending) 0)))
+      (print "[PASS] UIKit host images: assets, symbols, files, downloads and redirects behind the allowlist, separate caches, no leak") 0))
+)

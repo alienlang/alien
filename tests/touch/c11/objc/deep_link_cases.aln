@@ -1,0 +1,54 @@
+;;; tests/touch/c11/objc/deep_link_cases.aln -- The shipped handleDeepLinkURL: over a real app. Only a host on the allowlist gets
+;;; through, and the text of a refused URL is never read. Without a list, or with an empty one, no host does.
+
+(module objc.deep_link_cases
+  (import objc.host_fixture :as fx)
+  (import objc.model :as m)
+  (import objc.probe :as p)
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (export deep-link-cases)
+
+  ;; Hand the array of `hosts` to the setter named `setter`.
+  (def- allow! ((c int) (setter str) (hosts (list str))) -> i64 !ffi
+    (let ((a (p/list-of))) (add-all a hosts) (p/set! c setter a) (m/release! a)))
+  (def- add-all ((a int) (hosts (list str))) -> i64 !ffi
+    (if (null hosts) 0 (progn (p/set! a "addObject:" (m/text (car hosts))) (add-all a (cdr hosts)))))
+
+  ;; Open `url`. A refused one reads no text, sends the app nothing and leaves nothing queued. An admitted one reads its text once,
+  ;; sends one event, and dispatches the effects of that turn, which are three impacts, before it returns.
+  (def- open! ((id i64) (c int) (h int) (url str) (admit bool)) -> i64 (!io !ffi)
+    (let ((mark (m/pool-push)) (taps (m/calls "impactOccurred")))
+      (fc/c-slot-set 31 0) (fc/c-slot-set 11 0)
+      (let ((ok (p/told? c "handleDeepLinkURL:" (p/ask (m/class-of "NSURL") "URLWithString:" (m/text url) 0 0 0) 0 0 0)) (n (if admit 1 0)))
+        (p/ck! id (and (equal ok admit) (= (fc/c-slot-get 31) n) (= (fc/c-slot-get 11) n) (= (- (m/calls "impactOccurred") taps) (* 3 n))
+                       (= (ios/c-ios-pending-dl h) 0))))
+      (m/pool-pop! mark)))
+
+  ;; The event that `url` sends ends with `route`. Slot 28 keeps that event from the app.
+  (def- routed ((c int) (h int) (url str) (route str)) -> i64 (!io !ffi)
+    (let ((b (fc/xalloc 128)) (want (fc/alloc-bytes-from-str route)) (mark (m/pool-push)))
+      (fc/c-slot-set-u64 28 b) (fc/c-slot-set 14 0) (fc/c-slot-set 29 0)
+      (p/told? c "handleDeepLinkURL:" (p/ask (m/class-of "NSURL") "URLWithString:" (m/text url) 0 0 0) 0 0 0)
+      (let ((n (- (fc/c-slot-get 29) (len route))))
+        (p/ck! 239 (and (> n 0) (= (fc/c-memcmp (ffi-ptr-add b n) want (len route)) 0))))
+      (fc/c-slot-set-u64 28 0) (m/pool-pop! mark) (fc/xfree want) (fc/xfree b)))
+
+  ;; Run every case. Nothing may outlive them.
+  (def deep-link-cases () -> i64 (!io !ffi)
+    (let* ((before (m/live)) (mark (m/pool-push)) (hm (ios/ios-make-host 2 63 1)) (h (car hm)) (app (fx/boot-effects h 3)) (c (p/new-vc "AMUIKitViewController" h)))
+      ;; No list yet. The list for images doesn't count.
+      (open! 235 c h "https://good/home" nil)
+      (allow! c "setAllowedImageHosts:" (list "good")) (open! 235 c h "https://good/home" nil)
+      (allow! c "setAllowedDeepLinkHosts:" nil) (open! 236 c h "https://good/home" nil)
+      (allow! c "setAllowedDeepLinkHosts:" (list "other" "good.evil"))
+      (open! 237 c h "https://good/home" nil) (open! 237 c h "https://other@good/home" nil) (open! 237 c h "good" nil)
+      (allow! c "setAllowedDeepLinkHosts:" (list "other" "good"))
+      (open! 238 c h "https://good/home" t) (open! 238 c h "https://good" t)
+      (routed c h "https://good/home/tab_2" "/home/tab_2")
+      ;; Taking the list away closes the gate again.
+      (p/set! c "setAllowedDeepLinkHosts:" 0) (open! 235 c h "https://good/home" nil)
+      (p/drop-vc! c) (m/pool-pop! mark) (ios/c-ios-destroy h) (ios/c-mock-free (cdr hm)) (fc/xfree app)
+      (p/ck! 199 (= (m/live) before))
+      (print "[PASS] UIKit host deep links: no list, an empty list and other hosts are refused unread, an allowed host reaches the app")
+      0)))

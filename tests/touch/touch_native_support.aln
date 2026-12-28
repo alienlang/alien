@@ -4,7 +4,7 @@
   (import valgrind_support :as vgs)
   (import str :as s)
   (import san_probe :as sp)
-  (export core-srcs java-srcs run valgrind audit-no-reload audit-object cross-loop find-clang ios-asan
+  (export core-srcs java-srcs run run-to-line valgrind audit-no-reload audit-object cross-loop find-clang ios-asan ios-asan-to-line
           layout-leaf-build core-leaf-objs anim-obj core-link core-rel-link release-srcs aot-only-srcs
           jni-core-link jni-core-rel-link ios-adapter find-java-bin parent-dir c11-warning-gate ubsan-valgrind
           build-aln-obj find-clang-tool dbm-host-alien-target)
@@ -39,7 +39,11 @@
       "ext/touch/android/src/main/java/com/alien/touch/HeadlessAndroidBackend.java"))
 
   ;; Surface complete child diagnostics with elapsed wall-clock ms and normalize each gate to zero or one failure.
-  (def run ((label str) (argv (list str))) -> i64 (!io !exec)
+  (def run ((label str) (argv (list str))) -> i64 (!io !exec) (run-to-line label argv ""))
+
+  ;; The same for a program that prints `last` after its final check: a success without that last line on stdout is a failure, because the
+  ;; program stopped early. An empty `last` asks for no line.
+  (def run-to-line ((label str) (argv (list str)) (last str)) -> i64 (!io !exec)
     (progn
       (print (cat "\n=== " label " ==="))
       (let* ((r (sh/exec-timed argv ""))
@@ -49,9 +53,11 @@
              (ms (at r 3)))
         (if (> (len out) 0) (print out) nil)
         (if (> (len err) 0) (print-err err) nil)
-        (if (= rc 0)
-          (progn (print (cat "[PASS] " label " (" (str ms) " ms)")) 0)
-          (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)")) 1)))))
+        (cond
+          ((not (= rc 0)) (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)")) 1)
+          ((not (or (equal last "") (s/ends-with (cat "\n" out) (cat "\n" last "\n"))))
+           (print-err (cat "[FAIL] " label " (rc=0, but stdout does not end with: " last ")")) 1)
+          (t (print (cat "[PASS] " label " (" (str ms) " ms)")) 0)))))
 
   ;; Run a binary under Valgrind, or report the optional host tool explicitly.
   (def valgrind ((label str) (argv (list str))) -> i64 (!io !exec !fs-ro)
@@ -117,10 +123,15 @@
                            (append flags (list "-c" src "-o" obj))))))
         (cross-loop label target define pic (cdr sources) dir (+ index 1) f))))
 
-  ;; Return the clang binary path from PATH or nil. Used as a preflight probe
+  ;; Return the clang that $CLANG names, else the one on PATH, or nil. Used as a preflight probe
   ;; so every clang-dependent gate transparently prints [SKIP] on hosts where
   ;; no C compiler is installed instead of appearing as a compilation failure.
-  (def find-clang () -> (? str) (!exec !fs-ro) (sh/which "clang"))
+  ;; $CLANG is a name to look up or an absolute path, which gets the checks of a PATH entry. A value that fails them is an error, so a
+  ;; typo can't turn into a skip.
+  (def find-clang () -> (? str) (!exec !fs-ro)
+    (let* ((v (sh/getenv-or "CLANG" "")) (name (if (equal v "") "clang" v))
+           (hit (if (s/contains name "/") (if (sh/safe-exe-p name) name nil) (sh/which name))))
+      (if (and (null hit) (not (equal v ""))) (error (cat "CLANG is not a usable compiler: " v)) hit)))
 
   ;; Keep the sanitizer preflight and the real build on the same instrumentation.
   (def- asan-flags () -> (list str)
@@ -131,13 +142,18 @@
   ;; programs (ALIEN_ML_SAN_CC, ALIEN_ML_SANITIZER_CC, clang, gcc, cc), or report [SKIP] when none can.
   (def ios-asan ((label str) (bin str) (srcs (list str)) (args (list str)))
     -> i64 (!io !fs-ro !exec)
+    (ios-asan-to-line label bin srcs args ""))
+
+  ;; The same for a fixture that has to end with the line `last`, as in run-to-line.
+  (def ios-asan-to-line ((label str) (bin str) (srcs (list str)) (args (list str)) (last str))
+    -> i64 (!io !fs-ro !exec)
     (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
       (if (eq (car san) 'ok)
         (let ((rc (run (cat label " ASan+UBSan compile")
                     (cons (cdr san) (append (asan-flags)
                                       (append (list "-Iext/touch/core" "-Iext/touch/ios" "-pthread")
                                               (append srcs (list "-o" bin))))))))
-          (if (= rc 0) (run (cat label " ASan+UBSan execute") (cons bin args)) 1))
+          (if (= rc 0) (run-to-line (cat label " ASan+UBSan execute") (cons bin args) last) 1))
         (progn (print (cat "[SKIP] " label " ASan+UBSan: " (cdr san))) 0))))
 
   ;; Compile the flex and wrap placement leaf for the selected target.

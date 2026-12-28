@@ -1,0 +1,94 @@
+;;; tests/touch/c11/objc/host_fixture.aln -- What the two native UIKit probes share: a tap on the events that reach the
+;;; runtime, a count of the host's frees, and an app that answers each deep link with effects.
+
+(module objc.host_fixture
+  (import touch_ffi_core :as fc)
+  (import touch_ios_ffi :as ios)
+  (import touch_vnode_helper :as vh)
+  (import touch_abi :only (abi-size abi-set))
+  (export boot-effects)
+
+  (extern-c real-step "__real_am_app_step" ((app c-ptr) (ev c-ptr) (n u64) (p c-ptr) (m c-ptr)) -> i32)
+
+  ;; Count each event of the real host in slot 11. While slot 28 holds a buffer, keep the event there instead of passing it on: its
+  ;; length goes to slot 29, and slot 14 has the status to return.
+  (def- capture-step ((app int) (ev int) (n int) (p int) (m int)) -> i64 !ffi
+    (let ((out (fc/c-slot-get-u64 28)))
+      (fc/c-slot-inc 11)
+      (cond ((= out 0) (real-step app ev n p m))
+            ((or (< n 0) (> n 128)) -1)
+            (t (ffi-memcpy out ev n) (fc/c-slot-set-u64 29 n) (fc/c-slot-get 14)))))
+  (export-c "am_test_capture_step" capture-step ((app c-ptr) (ev c-ptr) (n u64) (p c-ptr) (m c-ptr)) -> i32)
+
+  ;; The host's C is built with -Dfree=am_test_count_free. Count its non-null frees in slot 18 while slot 17 is set.
+  (def- count-free ((p int)) -> i64 !ffi
+    (if (and (= (fc/c-slot-get 17) 1) (not (= p 0))) (fc/c-slot-inc 18) 0)
+    (fc/c-free p))
+  (export-c "am_test_count_free" count-free ((p c-ptr)) -> void)
+
+  ;; An AOT fixture emits one HTTP or storage effect, or all kinds in sequence for the mixed turn.
+  ;; The dedicated haptic mode emits four haptics in style order 0, 1, 2, 3.
+  (def- make-effect ((ctx int) (err int) (j i64)) -> int (!io !ffi)
+    (let* ((k (at (vec 4 5 2 1 3 6 4) j)) (s (at (vec "https://example.invalid/" "k" "x" "0" "light" "native.share\n{}" "") j))
+           (p (fc/alloc-bytes-from-str s)) (v (fc/c-rt-mk-str ctx p (len s) err)))
+      (fc/xfree p)
+      (fc/c-rt-mk-effect ctx k v err)))
+  (def- make-haptic ((ctx int) (err int) (i i64)) -> int (!io !ffi)
+    (let* ((s (at (vec "light" "medium" "heavy" "selection") i))
+           (p (fc/alloc-bytes-from-str s)) (v (fc/c-rt-mk-str ctx p (len s) err)))
+      (fc/xfree p)
+      (fc/c-rt-mk-effect ctx 3 v err)))
+  (def- make-timer ((ctx int) (err int)) -> int (!io !ffi)
+    (let* ((p (fc/alloc-bytes-from-str "50")) (v (fc/c-rt-mk-str ctx p 2 err)))
+      (fc/xfree p)
+      (fc/c-rt-mk-effect ctx 1 v err)))
+
+  ;; Convert the fixed fixture into the runtime effect vector.
+  (def- fill-effects ((ctx int) (err int) (vals int) (mode i64) (n i64) (i i64)) -> i64 (!io !ffi)
+    (if (= i n) 0
+      (progn (ffi-write-u64 vals (* i 8) (cond ((= mode 3) (make-haptic ctx err i)) ((= mode 4) (make-timer ctx err)) (t (make-effect ctx err (if (< mode 2) mode i)))))
+             (fill-effects ctx err vals mode n (+ i 1)))))
+
+  ;; Count a denied effect in slot 25 and a timer in slot 26. The denied id goes to slot 27, and to the array in slot 13 if any.
+  (def- observe-receipt ((ctx int) (ev int) (k i64) (err int)) -> i64 (!io !ffi)
+    (cond ((= k 9)
+           (let ((n (fc/c-slot-inc 25)) (ids (fc/c-slot-get-u64 13)))
+             (fc/require! (= (fc/val-to-i59 (fc/c-rt-struct-get ctx ev 4 err)) -25) "UIKit denied effect status")
+             (fc/c-slot-set-u64 27 (fc/val-to-i59 (fc/c-rt-struct-get ctx ev 3 err)))
+             (if (= ids 0) 0 (progn (ffi-write-u64 ids (* 8 (- n 1)) (fc/c-slot-get-u64 27)) 0))))
+          ((= k 8) (fc/c-slot-inc 26)) (t 0)))
+
+  ;; Deep links emit effects; receipt events update only the counters used by the test.
+  (def- fx-update ((ctx int) (st int) (ev int) (out int)) -> i64 (!io !ffi)
+    (let* ((err (fc/xalloc 4)) (vals (fc/xalloc 56)) (kind (fxand (fc/c-rt-struct-tag-of ctx ev err) 65535))
+           (mode (fc/c-slot-get 24)) (n (cond ((< mode 2) 1) ((= mode 3) 4) ((= mode 4) 1) (t 7)))
+           (ef (if (= kind 14)
+                 (progn (fill-effects ctx err vals mode n 0) (fc/c-rt-mk-vec ctx vals n err))
+                 (progn (observe-receipt ctx ev kind err) (fc/k-nil)))))
+      (ffi-write-u64 out 0 (fc/c-rt-mk-pair ctx st ef err))
+      (let ((rc (fc/rd-i32 err 0))) (fc/xfree vals) (fc/xfree err) rc)))
+
+  ;; The fixture uses a single stable root and an i59 state.
+  (def- fx-view ((ctx int) (st int) (out int)) -> i64 (!io !ffi)
+    (let ((err (fc/xalloc 4)))
+      (ffi-write-u64 out 0 (vh/t-mk-vnode ctx err 0 1 (vh/sty-wh -1 -1) nil nil nil nil (fc/k-nil)))
+      (let ((rc (fc/rd-i32 err 0))) (fc/xfree err) rc)))
+  ;; Set the fixture's initial state.
+  (def- fx-init ((ctx int) (out int)) -> i64 !ffi (ffi-write-u64 out 0 (fc/val-from-i59 0)) 0)
+
+  ;; Start the app in host h: each deep link then emits one HTTP effect (mode 0), one storage effect (mode 1), or seven effects
+  ;; of every kind (mode 2). Returns the vtable, to free after the host.
+  (def boot-effects ((h int) (mode i64)) -> int (!io !ffi)
+    (let* ((n (abi-size "AmAotVTable")) (vt (fc/xalloc (+ n 3))) (desc (ffi-ptr-add vt n)))
+      (fc/wr-u8! desc 2 2)
+      (fc/c-slot-set 24 mode) (fc/c-slot-set 25 0) (fc/c-slot-set 26 0)
+      (abi-set "AmAotVTable" "abi_version" vt 1) (abi-set "AmAotVTable" "cap_mask" vt 63)
+      (abi-set "AmAotVTable" "schema_hash" vt (fc/c-am-schema-hash desc 3))
+      (abi-set "AmAotVTable" "schema_desc" vt desc) (abi-set "AmAotVTable" "schema_desc_len" vt 3)
+      (ffi-write-ptr vt 32 (ffi-callback fx-init ((ctx c-ptr) (out c-ptr)) -> i32))
+      (ffi-write-ptr vt 40 (ffi-callback fx-update ((ctx c-ptr) (st u64) (ev u64) (out c-ptr)) -> i32))
+      (ffi-write-ptr vt 48 (ffi-callback fx-view ((ctx c-ptr) (st u64) (out c-ptr)) -> i32))
+      (fc/require! (and (= (fc/c-am-reg-aot (ios/c-ios-app h) vt) 0)
+                        (= (ios/c-ios-send-vp-insets h 6240 12800 0 0 0 0 0 32 nil 10) 0)) "UIKit effect app boot")
+      vt))
+)

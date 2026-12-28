@@ -1,0 +1,291 @@
+;;; tests/touch/c11/objc/label_cases.aln -- Accessibility of the shipped iOS host: syncAccessibility over trees that change, the
+;;; label that a NATIVE node lends to its hosted view, through mount, update, unmount and dealloc, and the node map that dealloc
+;;; walks. Check numbers continue those of sheet_cases.aln.
+
+(module objc.label_cases
+  (import objc.model :as m)
+  (import objc.probe :as p)
+  (import touch_ffi_core :as fc)
+  (export label-cases node-cases)
+
+  ;; ---- Nodes ----
+
+  ;; 64-bit and 32-bit instance variables of node n.
+  (def- num ((n int) (name str)) -> int !ffi (ffi-read-u64 (m/ivar n name) 0))
+  (def- num! ((n int) (name str) (v int)) -> i64 !ffi (ffi-write-u64 (m/ivar n name) 0 v) 0)
+  (def- nested ((n int)) -> i64 !ffi (fc/rd-u32 (m/ivar n "_nested") 0))
+  (def- bindings ((n int)) -> i64 !ffi (fc/rd-u32 (m/ivar n "_bindings") 0))
+  (def- view-of ((n int)) -> int !ffi (p/get n "view"))
+  (def- stop? ((n int)) -> bool !ffi (p/yes? (view-of n) "isAccessibilityElement"))
+  (def- traits ((n int)) -> i64 !ffi (fc/rd-i64-fx (m/ivar n "_intrinsic") 0) (int-of (p/get (view-of n) "accessibilityTraits")))
+  (def- int-of ((v int)) -> i64 (if (fixnump v) v -1))
+  (def- label-of ((v int)) -> int !ffi (p/get v "accessibilityLabel"))
+  ;; A label reads as text t, or is unset for "".
+  (def- says? ((v int) (t str)) -> bool !ffi (let ((l (label-of v))) (if (equal t "") (= l 0) (and (not (= l 0)) (equal (m/text-of l) t)))))
+  (def- name! ((n int) (t str)) -> i64 !ffi (p/set-label n (if (equal t "-") 0 (m/text t))))
+  (def- text-node ((t str)) -> int !ffi (let ((n (p/node 4 "UILabel"))) (m/link! (view-of n) "text" (m/text t)) n))
+  (def- icon! ((n int) (on i64)) -> i64 !ffi (p/set! n "setIsIcon:" on))
+  (def- role! ((n int) (role i64)) -> i64 !ffi (ffi-write-u8 (m/ivar n "_role") 0 role) (p/sync n))
+
+  ;; What ui_insert and ui_remove do with the accessibility weight of child c of p.
+  (def- attach ((up int) (c int)) -> i64 !ffi
+    (p/set! c "setParent:" up) (p/set! (p/get up "children") "addObject:" c)
+    (num! up "_nested" (+ (num up "_nested") (num c "_weight"))) (p/sync up))
+  (def- detach ((up int) (c int)) -> i64 !ffi
+    (p/get (p/get up "children") "removeLastObject")
+    (num! up "_nested" (- (num up "_nested") (num c "_weight"))) (p/sync up) (p/set! c "setParent:" 0))
+  (def- drop-all ((xs (list int))) -> i64 !ffi (if (null xs) 0 (progn (m/release! (car xs)) (drop-all (cdr xs)))))
+
+  ;; ---- Traits and captions ----
+
+  ;; A tap makes text and buttons buttons for VoiceOver, keeps unrelated traits (512) and yields to a role. Only kinds that can
+  ;; take a tap get the binding, and a disabled control says so.
+  (def- traits-of ((k i64) (cls str) (own i64) (taps bool) (stops bool)) -> i64 (!io !ffi)
+    (let ((n (p/node k cls)))
+      (num! n "_intrinsic" (+ own 512)) (p/bind-tap n 91)
+      (p/ck! 134 (and (= (bindings n) (if taps 4 0)) (equal (stop? n) stops)))
+      (p/ck! 135 (= (traits n) (+ 512 (if taps 2 own))))
+      (role! n 4) (p/ck! 136 (= (traits n) (+ 516 (if (= own 256) 256 0))))
+      (role! n 2) (p/ck! 136 (= (traits n) (+ 520 (if (= own 256) 256 0))))
+      (role! n 6) (p/ck! 136 (= (traits n) (+ 1536 (if (= own 256) 256 0))))
+      (ffi-write-u8 (m/ivar n "_role") 0 0) (p/bind-tap n 0)
+      (p/ck! 137 (and (= (bindings n) 0) (= (traits n) (+ 512 own))))
+      ;; Selected by its traits property, then disabled by property 11 alone.
+      (p/set-traits n 2) (p/ck! 137 (= (traits n) (+ 640 own))) (p/set-traits n 0)
+      (fc/wr-u32! (m/ivar n "_ps") 0 1024) (p/sync n) (p/ck! 138 (= (traits n) (+ 576 own))) (fc/wr-u32! (m/ivar n "_ps") 0 0)
+      (m/put! (view-of n) "enabled" 0) (p/sync n) (p/ck! 138 (= (traits n) (+ 512 own (if (p/told? (view-of n) "isKindOfClass:" (m/class-of "UIControl") 0 0 0) 64 0))))
+      (m/release! n)))
+
+  ;; A tappable parent p speaks for passive content only when a single name covers it. Tree 0 has a labelled icon, 1 one caption,
+  ;; 2 an icon in a box and a caption, 3 an unlabelled photo and two captions, 4 a caption in a box.
+  (def- caption-tree ((tree i64)) -> i64 (!io !ffi)
+    (let* ((n (p/node 0 "UIView")) (box (p/node 0 "UIView")) (icon (p/node 7 "UIImageView")) (title (text-node "Home")) (below (text-node "Details")) (v (view-of n)))
+      (icon! icon (if (= tree 3) 0 1))
+      (if (= tree 0) (progn (name! icon "Menu") (name! n "Menu")) 0) (p/sync icon) (p/sync title) (p/sync below)
+      (cond ((= tree 0) (attach n icon)) ((= tree 1) (attach n title))
+            ((= tree 2) (attach box icon) (attach n box) (attach n title))
+            ((= tree 3) (attach n icon) (attach n title) (attach n below))
+            (t (attach box title) (attach n box)))
+      (p/bind-tap n 7)
+      (p/ck! 139 (and (= (num n "_weight") 1) (equal (stop? n) (< tree 2))))
+      (cond ((= tree 0) (p/ck! 140 (says? v "Menu")))
+            ((= tree 1)
+             (p/ck! 141 (says? v "Home")) (p/set-text title (m/text "Next")) (p/ck! 142 (says? v "Next"))
+             (p/set-traits title 4) (p/ck! 143 (and (not (stop? n)) (says? v "")))
+             (p/set-traits title 0) (p/ck! 144 (and (stop? n) (says? v "Next")))
+             ;; A hidden parent is no stop, so it doesn't carry its caption either.
+             (p/set-traits n 4) (p/ck! 144 (and (not (stop? n)) (says? v ""))) (p/set-traits n 0)
+             (p/set-text title (m/text "")) (p/ck! 145 (and (not (stop? n)) (says? v ""))))
+            (t
+             (p/ck! 146 (and (says? v "") (stop? title)))
+             (role! n 1) (p/ck! 147 (not (stop? n)))
+             (name! n "Open") (p/ck! 148 (stop? n))
+             (p/bind-tap title 8) (p/ck! 149 (and (not (stop? n)) (= (nested n) 1)))
+             (p/bind-tap title 0) (p/ck! 150 (and (stop? n) (= (nested n) 0)))))
+      (drop-all (list n box icon title below))))
+
+  ;; A container of images speaks its own label, and any other stop inside keeps its own turn. `row` has kind k and five stars.
+  (def- star-row ((k i64)) -> i64 (!io !ffi)
+    (let* ((card (p/node 0 "UIView")) (row (p/node k "UIView")) (v (view-of row)) (box (p/node 0 "UIView")))
+      (add-stars row 5) (attach card row)
+      (p/ck! 151 (and (not (stop? row)) (says? v "") (= (nested card) 0)))
+      (name! row "Rated 4.4 of 5")
+      (p/ck! 152 (and (stop? row) (says? v "Rated 4.4 of 5"))) (p/ck! 153 (not (any-stop? (p/get row "children") 0)))
+      (name! card "Venue") (p/ck! 154 (and (not (stop? card)) (stop? row)))
+      (name! row "") (p/ck! 155 (and (not (stop? row)) (stop? card)))
+      (name! row "Rated 5 of 5") (role! row 3) (p/ck! 156 (and (stop? row) (= (fxand (traits row) 255) 16)))
+      (add-each row box 0)
+      (let ((star (m/item (p/get row "children") 0)))
+        (p/bind-tap star 3) (p/ck! 162 (and (not (stop? row)) (= (nested row) 1)))
+        (p/bind-tap star 0) (p/ck! 163 (and (stop? row) (= (nested row) 0))))
+      (drop-all (list card row box))))
+  (def- add-stars ((row int) (n i64)) -> i64 !ffi
+    (if (= n 0) 0 (let ((s (p/node 7 "UIImageView"))) (p/sync s) (attach row s) (m/release! s) (add-stars row (- n 1)))))
+  (def- any-stop? ((l int) (i i64)) -> bool !ffi (and (< i (m/items l)) (or (stop? (m/item l i)) (any-stop? l (+ i 1)))))
+
+  ;; Add to `row`, directly and then inside `box`: a labelled photo, a labelled icon, text, a button, a field, a switch, a list and a
+  ;; native view.
+  (def- add-each ((row int) (box int) (i i64)) -> i64 (!io !ffi)
+    (if (= i 16) 0
+      (let* ((c (fxand i 7)) (x (p/node (at (vec 7 7 4 5 6 10 9 12) c) (at (vec "UIImageView" "UIImageView" "UILabel" "UIButton" "UITextField" "UIControl" "UIScrollView" "UIView") c))))
+        (icon! x (if (= c 1) 1 0)) (if (< c 2) (name! x "Star") 0) (p/sync x)
+        (if (> i 7) (progn (attach box x) (attach row box)) (attach row x))
+        (p/ck! 157 (and (not (stop? row)) (equal (stop? x) (< c 6))))
+        (p/bind-tap row 9) (p/ck! 158 (equal (stop? row) (or (= c 1) (= c 2)))) (p/bind-tap row 0)
+        (p/set-traits x 4) (p/ck! 159 (and (stop? row) (not (stop? x))))
+        (p/set-traits x 0) (p/ck! 160 (not (stop? row)))
+        (if (> i 7) (progn (detach row box) (detach box x)) (detach row x))
+        (p/ck! 161 (and (stop? row) (= (num row "_nested") 0) (= (num box "_nested") 0)))
+        (m/release! x)
+        (add-each row box (+ i 1)))))
+
+  ;; The label of an icon is passive, so that a tappable parent may speak for it (weight 1 << 32). A role makes the icon a stop of its
+  ;; own (weight 1), which a photo is without one.
+  (def- icon-role () -> i64 (!io !ffi)
+    (let* ((n (p/node 7 "UIImageView")) (weighs? (lambda ((w int)) -> bool (and (stop? n) (= (num n "_weight") w)))))
+      (icon! n 1) (name! n "Star") (p/ck! 228 (weighs? 4294967296))
+      (role! n 2) (p/ck! 228 (weighs? 1)) (role! n 0) (p/ck! 228 (weighs? 4294967296))
+      (icon! n 0) (p/sync n) (p/ck! 228 (weighs? 1)) (m/release! n)))
+
+  ;; ---- Hosted views ----
+
+  ;; Slot 1 counts the views handed out. Slot 2 has the view that the factory hands out, 3 the label that its update block sets or 0, and 4 the label that a block saw.
+  (def- create ((b int) (kind int) (config int) (c int) (emit int)) -> int !ffi (fc/c-slot-inc 1) (fc/c-slot-get-u64 2))
+  (def- update ((b int) (v int) (config int)) -> i64 !ffi
+    (fc/c-slot-set-u64 4 (label-of v)) (let ((l (fc/c-slot-get-u64 3))) (if (= l 0) 0 (p/set! v "setAccessibilityLabel:" l))))
+  (def- destroy ((b int) (v int)) -> i64 !ffi (fc/c-slot-set-u64 4 (label-of v)))
+  (def- saw? ((t str)) -> bool !ffi (let ((l (fc/c-slot-get-u64 4))) (if (equal t "") (= l 0) (and (not (= l 0)) (equal (m/text-of l) t)))))
+  (def- update-sets! ((t str)) -> i64 !ffi (fc/c-slot-set-u64 3 (if (equal t "") 0 (m/text t))) (fc/c-slot-set-u64 4 0))
+
+  ;; A controller whose factory "map" hands out the view in slot 2.
+  (def- map-host () -> int (!io !ffi)
+    (let ((v (p/new-vc "AMUIKitViewController" 0)) (f (m/new-obj "AMUIKitNativeFactory")) (d (m/new-obj "NSMutableDictionary")))
+      (p/set! f "setCreateBlock:" (m/block-of (ffi-callback create ((b c-ptr) (kind c-ptr) (config c-ptr) (c c-ptr) (emit c-ptr)) -> c-ptr)))
+      (p/set! f "setUpdateBlock:" (m/block-of (ffi-callback update ((b c-ptr) (v c-ptr) (config c-ptr)) -> i64)))
+      (p/set! f "setDestroyBlock:" (m/block-of (ffi-callback destroy ((b c-ptr) (v c-ptr)) -> i64)))
+      (p/ask d "setObject:forKeyedSubscript:" f (m/text "map") 0 0)
+      (p/set! v "setNativeViewFactories:" d) (m/release! f) (m/release! d) v))
+  (def- map-node () -> int !ffi (let ((n (p/node 12 "UIView"))) (p/set! n "setNativeKind:" (m/text "map")) n))
+  (def- host! ((v int) (n int) (map int)) -> i64 !ffi (fc/c-slot-set-u64 2 map) (p/mount v n))
+  (def- lent? ((n int)) -> bool !ffi (not (= (num n "_appliedLabel") 0)))
+  (def- kept ((n int)) -> str !ffi (m/text-of (num n "_hostLabel")))
+
+  ;; A hosted view whose own label is set (0), computed by UIKit (1), missing (2), set to the text that UIKit computes too (3), kept by a
+  ;; subclass where UIView's getter misses it (4), or decorated by a subclass (5).
+  (def- own-map ((own i64)) -> int !ffi
+    (let ((v (p/view "UIView" nil)))
+      (m/put! v "hides" (if (= own 4) 1 0)) (m/put! v "suffixes" (if (= own 5) 1 0))
+      (if (or (= own 1) (= own 2)) 0 (relabel v "Map")) (if (or (= own 1) (= own 3)) (m/link! v "computed" (m/text "Map")) 0) v))
+  (def- relabel ((v int) (t str)) -> i64 !ffi (p/set! v "setAccessibilityLabel:" (if (equal t "") 0 (m/text t))))
+  (def- stored ((v int)) -> str !ffi (m/text-of (m/prop v "accessibilityLabel")))
+
+  ;; The node's label reaches the hosted view through every order of mount, relabel, update and unmount. The view gets its own back, or
+  ;; keeps the one that it has set since.
+  (def- hosted ((own i64) (named-first bool)) -> i64 (!io !ffi)
+    (let* ((c (map-host)) (map (own-map own)) (was (m/text-of (label-of map))) (kept-at (stored map)) (n (map-node)) (w (view-of n)))
+      (update-sets! "")
+      (if named-first (progn (name! n "Map of Xenoterra") (p/ck! 170 (and (not (lent? n)) (equal (kept n) "")))) 0)
+      (host! c n map)
+      (if named-first 0
+        (progn
+          (p/ck! 171 (and (says? map was) (equal (stored map) kept-at) (not (lent? n))))
+          (p/set-config c n 0) (p/ck! 172 (and (saw? was) (equal (stored map) kept-at)))
+          (name! n "") (p/ck! 173 (equal (stored map) kept-at)) (name! n "Map of Xenoterra")))
+      (p/ck! 174 (and (says? map "Map of Xenoterra") (= (p/get map "superview") w) (not (p/yes? w "isAccessibilityElement"))))
+      (name! n "Map of Yavin") (p/ck! 175 (says? map "Map of Yavin"))
+      (p/set-config c n 0) (p/ck! 176 (and (says? map "Map of Yavin") (saw? was)))
+      (if (= (m/prop map "computed") 0) 0 (m/link! map "computed" (m/text "Globe")))
+      (name! n "-") (p/ck! 177 (and (equal (stored map) kept-at) (not (lent? n)) (equal (kept n) "")))
+      (p/ck! 178 (says? map (if (= own 1) "Globe" kept-at)))
+      (name! n "Map of Xenoterra") (relabel map "Favorited") (name! n "-") (p/ck! 182 (and (says? map "Favorited") (not (lent? n)) (equal (kept n) "")))
+      (name! n "Map of Xenoterra") (relabel map "Favorite") (name! n "Map of Yavin") (p/ck! 183 (and (says? map "Map of Yavin") (equal (kept n) "Favorite")))
+      (relabel map "Favorited") (p/set-config c n 0) (p/ck! 184 (and (saw? "Favorited") (says? map "Map of Yavin")))
+      (relabel map "") (name! n "-") (p/ck! 185 (equal (stored map) ""))
+      (name! n "Map of Xenoterra") (update-sets! "Atlas") (p/set-config c n 0) (p/ck! 179 (and (says? map "Map of Xenoterra") (equal (kept n) "Atlas")))
+      (p/unmount c n) (p/ck! 180 (and (saw? "Atlas") (= (p/get n "nativeHostedView") 0) (not (lent? n)) (= (p/get map "superview") 0)))
+      (let ((next (map-node)))
+        (host! c next map) (p/ck! 181 (says? map "Atlas"))
+        (name! next "Map of Yavin") (relabel map "Favorited") (p/unmount c next) (p/ck! 186 (and (saw? "Favorited") (says? map "Favorited")))
+        (m/release! next))
+      (m/release! n) (m/release! map) (m/release! c)))
+
+  ;; A node mounts one view until that is destroyed, and then the next. A kind without an update block leaves the view alone.
+  (def- remounted () -> i64 (!io !ffi)
+    (let* ((c (map-host)) (map (own-map 0)) (n (map-node)))
+      (fc/c-slot-set 1 0) (update-sets! "") (name! n "Map of Xenoterra") (host! c n map) (host! c n map)
+      (p/set-config c n (m/text "{}")) (p/ck! 209 (and (= (fc/c-slot-get 1) 1) (equal (m/text-of (p/get n "nativeConfig")) "{}")))
+      (p/unmount c n) (host! c n map) (p/ck! 210 (and (= (fc/c-slot-get 1) 2) (= (p/get n "nativeHostedView") map)))
+      (p/set! (p/ask (p/get c "nativeViewFactories") "objectForKeyedSubscript:" (m/text "map") 0 0 0) "setUpdateBlock:" 0)
+      (p/set-config c n 0) (p/ck! 219 (and (says? map "Map of Xenoterra") (lent? n) (saw? "Map")))
+      ;; A factory that hands out no view leaves the node empty, and there is nothing to destroy.
+      (let ((empty (map-node)))
+        (host! c empty 0) (fc/c-slot-set-u64 4 1) (p/unmount c empty)
+        (p/ck! 164 (and (= (fc/c-slot-get-u64 4) 1) (= (m/items (view-of empty)) 0))) (fc/c-slot-set-u64 4 0) (m/release! empty))
+      (m/release! n) (m/release! map) (m/release! c)))
+
+  ;; The host goes away while the app keeps its hosted views: each gets its own label back, and the next host starts from that.
+  (def- disposed ((own i64) (self bool)) -> i64 (!io !ffi)
+    (let* ((c (map-host)) (a (own-map own)) (b (own-map own)) (table (m/ivar c "_nodes")) (want (cond (self "Favorited") ((or (= own 1) (= own 2)) "") (t "Map"))))
+      (update-sets! "")
+      (hang c table 21 a "" self) (hang c table 22 b "Map of Xenoterra" self)
+      (m/release! c)
+      (after-host a want own) (after-host b want own)
+      (m/release! a) (m/release! b)))
+  (def- hang ((c int) (table int) (id i64) (map int) (label str) (self bool)) -> i64 (!io !ffi)
+    (let ((n (map-node)))
+      (p/set! n "setNodeId:" id) (host! c n map) (if (equal label "") 0 (name! n label)) (if self (relabel map "Favorited") 0)
+      (fc/require! (p/map-reserve table) "UIKit node map") (p/map-add table id n) (m/release! n)))
+  (def- after-host ((map int) (want str) (own i64)) -> i64 (!io !ffi)
+    (p/ck! 187 (equal (stored map) want))
+    (let ((c (map-host)) (n (map-node)))
+      (host! c n map) (p/ck! 188 (and (equal (stored map) want) (not (lent? n))))
+      (name! n "Map of Yavin") (p/ck! 189 (equal (stored map) "Map of Yavin"))
+      (name! n "-") (p/ck! 190 (equal (stored map) want))
+      (m/release! n) (m/release! c)))
+
+  ;; A view that drops its label while it carries the node's keeps it dropped, whether the node (191) or the host (192) goes first. A
+  ;; subclass that hides and decorates its label ends with its own (193, 194).
+  (def- ended ((host-first bool) (n int) (c int)) -> i64 (!io !ffi)
+    (if host-first
+      (let ((table (m/ivar c "_nodes"))) (p/set! n "setNodeId:" 21) (fc/require! (p/map-reserve table) "UIKit node map") (p/map-add table 21 n) (m/release! c))
+      (progn (name! n "-") (m/release! c))))
+  (def- held ((host-first bool) (id i64)) -> i64 (!io !ffi)
+    (let ((c (map-host)) (map (p/view "UIView" nil)) (n (map-node)))
+      (relabel map "Atlas") (m/link! map "computed" (m/text "Map")) (name! n "Map") (host! c n map)
+      (relabel map "") (ended host-first n c) (m/link! map "computed" (m/text "Globe"))
+      (p/ck! id (and (equal (stored map) "") (says? map "Globe")))
+      (m/release! n) (m/release! map)))
+  (def- hidden ((own bool) (host-first bool) (id i64)) -> i64 (!io !ffi)
+    (let ((c (map-host)) (map (p/view "UIView" nil)) (n (map-node)))
+      (m/put! map "hides" 1) (m/put! map "suffixes" 1) (m/link! map "computed" (m/text "Globe")) (if own (relabel map "Map") 0)
+      (host! c n map) (name! n "Map of Xenoterra") (name! n "Map of Yavin") (p/ck! 193 (says? map "Map of Yavin [custom]"))
+      (ended host-first n c) (p/ck! id (equal (stored map) (if own "Map [custom]" "")))
+      (m/release! n) (m/release! map)))
+
+  ;; ---- Node map ----
+
+  ;; Insert keys 977 i for i up to n, erase the odd ones, and find and walk the rest.
+  (def node-cases () -> i64 (!io !ffi)
+    (let* ((none (m/live)) (v (p/new-vc "AMUIKitViewController" 0)) (table (m/ivar v "_nodes")) (before (m/live)) (mark (m/pool-push)) (at (fc/xalloc 4)))
+      ;; Eight nodes need a bigger table. Without memory for it the insert is refused and the old table stays.
+      (map-fill table 101 104) (fc/c-slot-set 19 1)
+      (p/ck! 207 (and (not (p/map-reserve table)) (= (fc/rd-u32 table 8) 16) (= (fc/rd-u32 table 12) 8) (map-found? table 101 104 nil))) (fc/c-slot-set 19 0)
+      (erase-range table 101 104) (map-fill table 1 60) (p/ck! 200 (and (= (fc/rd-u32 table 12) 64) (= (fc/rd-u32 table 8) 128) (map-found? table 1 60 nil)))
+      (map-thin table 1 60) (m/pool-pop! mark) (p/ck! 201 (and (= (fc/rd-u32 table 12) 34) (= (m/live) (+ before 90)) (map-found? table 1 60 t)))
+      (p/map-erase table 977) (p/ck! 202 (= (fc/rd-u32 table 12) 34))
+      (p/ck! 203 (= (map-walk table at 0) 34))
+      (p/map-erase table 1) (map-thin table 2 60) (p/ck! 205 (= (fc/rd-u32 table 12) 3))
+      ;; Key 34 starts in bucket 0, which the walk must not take for its end.
+      (let ((d (p/node 0 "UIView")))
+        (p/map-reserve table) (p/map-add table 34 d) (p/ck! 206 (and (= (p/map-get table 34) d) (= (fc/rd-u32 (ffi-read-ptr table 0) 0) 34)))
+        (fc/wr-u32! at 0 0) (p/ck! 206 (= (map-walk table at 0) 4)) (m/release! d))
+      (fc/xfree at) (m/release! v) (m/pool-pop! mark) (p/ck! 208 (= (m/live) none))))
+  (def- map-fill ((table int) (i i64) (n i64)) -> i64 (!io !ffi)
+    (if (> i n) 0
+      (let ((d (p/node 0 "UIView")))
+        (p/set! d "setNodeId:" (* 977 i)) (fc/require! (p/map-reserve table) "UIKit node map") (p/map-add table (* 977 i) d) (m/release! d) (map-fill table (+ i 1) n))))
+  (def- erase-range ((table int) (i i64) (n i64)) -> i64 !ffi (if (> i n) 0 (progn (p/map-erase table (* 977 i)) (erase-range table (+ i 1) n))))
+  (def- map-thin ((table int) (i i64) (n i64)) -> i64 !ffi (if (> i n) 0 (progn (p/map-erase table (* 977 i)) (map-thin table (+ i 2) n))))
+  (def- map-found? ((table int) (i i64) (n i64) (thin bool)) -> bool !ffi
+    (or (> i n)
+        (let ((d (p/map-get table (* 977 i))))
+          (and (if (and thin (= (fxand i 1) 1)) (= d 0) (and (not (= d 0)) (= (mod (p/get d "nodeId") 4294967296) (* 977 i)))) (map-found? table (+ i 1) n thin)))))
+  ;; Number of nodes that the walk visits, or -1 if it does not end.
+  (def- map-walk ((table int) (at int) (n i64)) -> i64 !ffi (cond ((> n 200) -1) ((= (p/map-next table at) 0) n) (t (map-walk table at (+ n 1)))))
+
+  (def- each-own ((i i64)) -> i64 (!io !ffi)
+    (if (= i 6) 0
+      (let ((mark (m/pool-push)))
+        (if (< i 5) (progn (hosted i nil) (hosted i t)) 0) (disposed i nil) (disposed i t) (m/pool-pop! mark) (each-own (+ i 1)))))
+
+  ;; Run every case. Nothing may outlive them.
+  (def label-cases () -> i64 (!io !ffi)
+    (let ((before (m/live)) (mark (m/pool-push)))
+      (traits-of 4 "UILabel" 1 t t) (traits-of 5 "UIButton" 2 t t) (traits-of 6 "UITextField" 32 nil t) (traits-of 10 "UIControl" 256 nil t) (traits-of 11 "UIView" 0 nil nil)
+      (caption-tree 0) (caption-tree 1) (caption-tree 2) (caption-tree 3) (caption-tree 4)
+      (star-row 0) (star-row 1) (star-row 2) (star-row 3)
+      (each-own 0) (held nil 191) (held t 192) (hidden nil nil 193) (hidden nil t 194) (hidden t nil 193) (hidden t t 194) (icon-role) (remounted)
+      (m/pool-pop! mark)
+      (p/ck! 204 (= (m/live) before))
+      (print "[PASS] UIKit host accessibility: traits, captions, groups, lent labels, node map, no leak") 0))
+)
