@@ -16,6 +16,7 @@
   (import result :as res)
   (import acr_net :as net)
   (import acr_supervisor :as sup)
+  (import base64 :as b64)
   (import crypto :as crypto)
   (import json :as json)
   (import db.types :as dbt)
@@ -201,8 +202,23 @@
   ;; Streams are opt-in; a disabled app has no broker actor.
   (def mvc-app-broker ((h MvcAppHandle)) -> (? stream/StreamBroker) (mvcservices-broker (runtime-services (mvcapphandle-runtime h))))
 
+  ;; Base64url character of a standard Base64 character: '+' to '-', '/' to '_', any other c unchanged. Written without a
+  ;; branch or table lookup on c.
+  (def- token-char ((c i64)) -> i64
+    (fx+ c (fx+ (fxand (fxshr (fx- (fxxor c 43) 1) 60) 2) (fxand (fxshr (fx- (fxxor c 47) 1) 60) 48))))
+
+  ;; Append the Base64url characters of s[i..n) to out.
+  (def- token-chars ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out) (token-chars s (fx+ i 1) n (strbuf-push-byte! out (token-char (byte s i))))))
+
+  ;; Unpadded Base64url of secret bytes, the same text as crypto/base64url-nopad-encode. The length is public. The static
+  ;; check in tests/mvc/mvc_token_mint_ct_test.aln reads compiler dumps at -O1 and -O2 of a copy of this code for x86-64
+  ;; and AArch64. -Os is not covered, and this is no guarantee about timing.
+  (def- token-encode ((raw str)) -> str
+    (let ((n (fx/ (fx+ (fx* 4 (len raw)) 2) 3))) (token-chars (b64/base64-encode-ct raw) 0 n (strbuf-new n))))
+
   ;; CSPRNG failures propagate; callers must not substitute deterministic bytes.
-  (def- random-id ((n i64)) -> str !fs-ro (crypto/base64url-nopad-encode (sys-random-bytes n)))
+  (def- random-id ((n i64)) -> str !fs-ro (token-encode (sys-random-bytes n)))
 
   ;; Keep the try-vector conversion local to each concrete, data-only result type.
   (defmacro guarded (type body)

@@ -1,0 +1,233 @@
+#!/usr/bin/env alien-run
+;;; tests/mvc/mvc_token_mint_ct_test.aln -- how MVC turns random bytes into token text: random-id in lib/mvc/app.aln
+;;; (stream grants, runtime tags, temporary file names), and dev-token-mint and dev-token-match-p in lib/mvc/telemetry.aln
+;;; (the per-boot dev token, and the comparison with the token that a client sends to /mvc/_dev/auth).
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/mvc/mvc_token_mint_ct_test.aln
+;;; Both parts use one small module. The whole functions are cut out of the two source files, and only the calls of
+;;; sys-random-bytes are replaced, by a parameter. The test also requires that init-dev-token and telemetry-handle-dev-auth
+;;; still use the two telemetry functions as they are, with nothing added to the token or to the comparison. The reader must
+;;; find exactly the expected functions in each text, and no second definition of them in the module.
+;;; 1. Static check: alien-ir-verify --ct-check on x86-64 and AArch64 at -O1 and -O2, with the random bytes and both
+;;; compared tokens secret. Copies with one leak each must fail on both targets, at -O1 and at -O2, with exit code 1 and
+;;; the expected reason. A timeout or a tool error does not count as a reported leak.
+;;; 2. Output: random-id gives the same text as crypto/base64url-nopad-encode, which it used before, and the dev token is
+;;; lowercase hex. Inputs: all 1-byte and 2-byte strings, all 3-byte groups (random-id), all byte pairs in both halves of
+;;; a 4-byte word (dev token), and lengths 0 to 300. Runs at -O1 and -O2 on x86-64, and on AArch64 when qemu-aarch64 is
+;;; found.
+;;; Not checked:
+;;; - the random number generator, and how its bytes reach the encoder;
+;;; - what happens to the finished text: map lookups of grants by their ID, JSON, the dev token file, cookies, the network;
+;;; - trimming the header of the dev token, and the comparisons in lib/mvc/telemetry_core.aln;
+;;; - tokens that other modules make, such as sessions, live grants and the mail and auth flows;
+;;; - -Os, and timing. The static check reads compiler dumps of the module described here, which is close to but not the
+;;; same as the shipped code. A pass is no guarantee about timing.
+;;; Treated as public: lengths, and the result of the comparison.
+
+(import sh :as sh)
+(import str :as s)
+
+;; src with the one occurrence of from replaced by to; raises when it is missing or repeated.
+(def- swap-once ((src str) (from str) (to str)) -> str
+  (let ((k (string-find src from 0)))
+    (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+      (error (cat "mvc_token_mint_ct_test: text missing or repeated: " from))
+      (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
+
+;; Text of src from the one occurrence of from up to the next occurrence of to; raises when either is missing.
+(def- cut-out ((src str) (from str) (to str)) -> str
+  (let* ((a (string-find src from 0)) (b (if (fx< a 0) -1 (string-find src to a))))
+    (if (or (fx< b 0) (fx>= (string-find src from (fx+ a 1)) 0))
+      (error (cat "mvc_token_mint_ct_test: section missing or repeated: " from))
+      (sub src a b))))
+
+;; The text x itself, once src is known to contain it exactly once.
+(def- present ((src str) (x str)) -> str (let ((_ (swap-once src x x))) x))
+
+;; The forms that the reader finds in x; nil when it finds an error.
+(def- forms-of ((x str)) -> any (let ((r (try-parse-lisp x))) (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; The forms in fs that define name, whatever their keyword.
+(def- defs-of (fs name) -> any
+  (cond ((not (pairp fs)) nil)
+        ((and (pairp (car fs)) (pairp (cdr (car fs))) (let ((n (cadr (car fs)))) (equal (if (pairp n) (car n) n) name)))
+         (cons (car fs) (defs-of (cdr fs) name)))
+        (t (defs-of (cdr fs) name))))
+
+;; True when each form in fs is a function, and is the only definition of its name in the module forms mod. The compiler takes
+;; the last of two definitions, so a second one would replace the one that is checked here.
+(def- live-p (mod fs) -> bool
+  (cond ((null fs) t)
+        ((and (pairp (car fs)) (or (eq (car (car fs)) 'def) (eq (car (car fs)) 'def-)) (pairp (cdr (car fs)))
+              (equal (defs-of mod (cadr (car fs))) (list (car fs)))) (live-p mod (cdr fs)))
+        (t nil)))
+
+;; The text x of src; raises unless src is one module and x is n whole functions of it that are not defined again.
+(def- live ((src str) (x str) (n i64)) -> str
+  (let ((m (forms-of src)) (fs (forms-of x)))
+    (if (and (pairp m) (null (cdr m)) (pairp fs) (fx= (len fs) n) (live-p (car m) fs)) x
+      (error (cat "mvc_token_mint_ct_test: expected whole functions that are defined once, count " (str n) ": " x)))))
+
+;; The function of src whose header is head, with the header pub, up to the empty line after it; raises when that text is not
+;; exactly this one function, also when another form starts on its last line. The line break before head keeps a copy in a
+;; comment from matching.
+(def- cut-def ((src str) (head str) (pub str)) -> str
+  (let ((from (cat "\n  " head))) (cat (swap-once (live src (cut-out src from "\n\n") 1) from (cat "  " pub)) "\n")))
+
+;; Raise unless init-dev-token stores and returns exactly what dev-token-mint gives, and telemetry-handle-dev-auth compares
+;; the token of the header by dev-token-match-p. Each text must be in that function: a copy elsewhere does not count.
+(def- check-callers ((tel str)) -> i64
+  (let ((_m (present (cut-def tel "(def- init-dev-token (" "(def- init-dev-token (")
+                     (cat "\n      (let ((tok (dev-token-mint)))\n"
+                          "        (match (write-dev-token-atomic dev-token-path tok) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok tok))))))\n")))
+        (_c (present (cut-def tel "(def telemetry-handle-dev-auth (" "(def telemetry-handle-dev-auth (")
+                     (cat "\n         (let ((hdrs (wt/req-headers-all req \"x-mvc-dev-token\")) (expected (telemetryhandle-dev-token h)))\n"
+                          "           (if (and (not (null hdrs)) (null (cdr hdrs))\n"
+                          "                    (fx>= (len expected) (tc/TEL-MIN-BEARER-TOKEN-BYTES))\n"
+                          "                    (dev-token-match-p (wt/trim-ows (car hdrs)) expected))\n"))))
+    0))
+
+;; Module token_mint: the shipped encoders and the shipped comparison, with the random bytes as a parameter.
+(def- mint-module () -> str !fs-ro
+  (let* ((app (read-file "lib/mvc/app.aln")) (tel (read-file "lib/mvc/telemetry.aln")) (_ (check-callers tel)))
+    (cat "(module token_mint\n  (export random-id dev-token-mint dev-token-match-p)\n"
+         (present app "  (import base64 :as b64)\n") (present tel "  (import crypto :as crypto)\n")
+         (swap-once (swap-once (live app (cut-out app "  ;; Base64url character of a standard" "  ;; Keep the try-vector conversion") 4)
+                               "(def- random-id ((n i64)) -> str !fs-ro" "(def random-id ((raw str)) -> str")
+                    "(sys-random-bytes n)" "raw")
+         (swap-once (cut-def tel "(def- dev-token-mint () -> str !fs-ro" "(def dev-token-mint ((raw str)) -> str")
+                    "(sys-random-bytes 32)" "raw")
+         (cut-def tel "(def- dev-token-match-p ((got str) (expected str)) -> bool"
+                  "(def dev-token-match-p ((got str) (expected str)) -> bool")
+         ")\n")))
+
+;; Functions that must pass, with their secret parameters.
+(def- pass-specs () -> (list str)
+  (list "token_mint/random-id:0s" "token_mint/dev-token-mint:0s" "token_mint/dev-token-match-p:0s,1s"))
+
+;; Leaks put into copies of the module: (spec that must fail, text, replacement, reason that the -O1 and the -O2 row must
+;; both give). The first is the code before the change. The last one fails because the runtime helper behind equal is not
+;; audited and the verifier rejects any secret passed to it, not because it found a branch on a secret in there.
+(def- leaks () -> (list (tuple str str str str))
+  (list (vec "token_mint/random-id:0s" "(token-encode raw)" "(crypto/base64url-nopad-encode raw)" "class: secret memory index")
+        (vec "token_mint/random-id:0s" "(b64/base64-encode-ct raw)" "(b64/base64-encode raw)" "class: secret memory index")
+        (vec "token_mint/random-id:0s" "(token-char (byte s i))"
+             "(byte \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_\" (fxand (byte s i) 63))" "class: secret memory index")
+        (vec "token_mint/random-id:0s" "(if (fx>= i n) (strbuf-to-str out)"
+             "(if (or (fx>= i n) (fx= (byte s i) 43)) (strbuf-to-str out)" "class: secret branch")
+        (vec "token_mint/dev-token-mint:0s" "(crypto/hex-encode raw)"
+             "(bytes-byte (byte \"0123456789abcdef\" (fxand (byte raw 0) 15)))" "class: secret memory index")
+        (vec "token_mint/dev-token-match-p:0s,1s" "(crypto/ct-eq got expected)" "(equal got expected)" "class: unaudited call")))
+
+;; Program that keeps the checked functions alive.
+(def- check-driver () -> str
+  (cat "(import token_mint :as m)\n(def xa-cli-main () -> i64 !io\n  (let ((k (str (sys-argv))))\n"
+       "    (print (m/random-id k)) (print (m/dev-token-mint k)) (print (m/dev-token-match-p k (cat k k))) 0))\n"))
+
+;; Program that compares the text of both encoders with references and prints PARITY_OK.
+(def- parity-driver () -> str
+  (cat "(import token_mint :as m)\n(import crypto :as c)\n"
+       ;; The bytes of the 3-byte groups g..e-1, and of the 4-byte word with v and its complement.
+       "(def- groups ((g i64) (e i64) (out !strbuf)) -> str\n  (if (fx>= g e) (strbuf-to-str out)\n"
+       "    (groups (fx+ g 1) e (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out (fxshr g 16)) (fxand (fxshr g 8) 255)) (fxand g 255)))))\n"
+       "(def- word ((v i64)) -> str (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (fxor v (fxshl (fxxor v 65535) 16)))))\n"
+       ;; n bytes that depend on the position, the length and a seed.
+       "(def- bytes-of ((i i64) (n i64) (seed i64) (out !strbuf)) -> str\n  (if (fx>= i n) (strbuf-to-str out)\n"
+       "    (bytes-of (fx+ i 1) n seed (strbuf-push-byte! out (fxand (fx+ (fx* i (fx+ 167 (fx* 2 seed))) (fx* n (fx+ seed 31))) 255)))))\n"
+       "(def- hex-ref ((s str) (i i64) (out !strbuf)) -> str\n  (if (fx>= i (len s)) (strbuf-to-str out)\n"
+       "    (hex-ref s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte \"0123456789abcdef\" (fxshr (byte s i) 4)))\n"
+       "                                            (byte \"0123456789abcdef\" (fxand (byte s i) 15))))))\n"
+       "(def- id-ok ((s str)) -> bool (equal (m/random-id s) (c/base64url-nopad-encode s)))\n"
+       "(def- hex-ok ((s str)) -> bool (equal (m/dev-token-mint s) (hex-ref s 0 (strbuf-new (fx* 2 (len s))))))\n"
+       "(def- all-groups ((g i64)) -> bool (cond ((fx>= g 16777216) t) ((id-ok (groups g (fx+ g 16384) (strbuf-new 49152))) (all-groups (fx+ g 16384))) (t nil)))\n"
+       "(def- all-pairs ((v i64)) -> bool\n  (cond ((fx>= v 65536) t)\n"
+       "        ((and (id-ok (sub (word v) 0 2)) (hex-ok (sub (word v) 0 2)) (hex-ok (word v))) (all-pairs (fx+ v 1))) (t nil)))\n"
+       "(def- all-bytes ((v i64)) -> bool (cond ((fx>= v 256) t) ((and (id-ok (bytes-byte v)) (hex-ok (bytes-byte v))) (all-bytes (fx+ v 1))) (t nil)))\n"
+       "(def- all-lengths ((n i64) (seed i64)) -> bool\n  (cond ((fx>= seed 8) t) ((fx> n 300) (all-lengths 0 (fx+ seed 1)))\n"
+       "        ((let ((s (bytes-of 0 n seed (strbuf-new n)))) (and (id-ok s) (hex-ok s))) (all-lengths (fx+ n 1) seed)) (t nil)))\n"
+       ;; Fixed texts: RFC 4648 section 10 without padding, and the two characters that differ from standard Base64.
+       "(def- fixed () -> bool\n  (and (equal (m/random-id \"\") \"\") (equal (m/random-id \"f\") \"Zg\") (equal (m/random-id \"fo\") \"Zm8\")\n"
+       "       (equal (m/random-id \"foobar\") \"Zm9vYmFy\") (equal (m/random-id (cat (bytes-byte 251) (bytes-byte 255) (bytes-byte 191))) \"-_-_\")\n"
+       "       (equal (m/dev-token-mint \"foobar\") \"666f6f626172\") (m/dev-token-match-p \"abcd\" \"abcd\") (not (m/dev-token-match-p \"abcd\" \"abce\"))\n"
+       "       (not (m/dev-token-match-p \"abcd\" \"abc\"))))\n"
+       "(def xa-cli-main () -> i64 !io\n  (let ((bad (cond ((not (fixed)) \"fixed texts\") ((not (all-lengths 0 0)) \"lengths\") ((not (all-bytes 0)) \"bytes\")\n"
+       "                   ((not (all-pairs 0)) \"pairs\") ((not (all-groups 0)) \"groups\") (t \"\"))))\n"
+       "    (if (equal bad \"\") (progn (print \"PARITY_OK\") 0) (progn (print (cat \"differs: \" bad)) 1))))\n"))
+
+;; Print one verdict line; 1 when it failed.
+(def- verdict ((ok bool) (what str) (out str)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") what (if ok "" (cat "\n" out)))) (if ok 0 1)))
+
+;; "--ct-check spec" pairs.
+(def- ct-args ((specs (list str))) -> (list str)
+  (if (null specs) nil (cons "--ct-check" (cons (car specs) (ct-args (cdr specs))))))
+
+;; Run a command with a limit of ten minutes: (exit code . output).
+(def- run ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd (append (list "timeout" "-k" "5" "600") argv) nil))) (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Run the static check on the module in dir/lib.
+(def- verify ((ivf str) (comp str) (dir str) (lib str) (arch str) (specs (list str))) -> (pair i64 str) !exec
+  (run (append (list ivf "--compiler" comp "--arch" arch "--file" (cat dir "/check.aln") "--lib-dir" (cat dir "/" lib) "--lib-dir" "lib")
+               (ct-args specs))))
+
+;; True when out has a failing row of spec for the optimization level that tag names, and the lines up to the next row give
+;; the reason why and no error of the tool.
+(def- leak-row-p ((out str) (tag str) (spec str) (why str)) -> bool
+  (let* ((k (string-find out (cat "CT-CHECK FAIL [" tag "] " spec " levelA=fail levelB=fail ") 0))
+         (e (if (fx< k 0) -1 (string-find out "\nCT-CHECK " k))))
+    (and (fx>= e 0) (let ((row (sub out k e))) (and (s/contains row why) (not (s/contains row "  error: ")))))))
+
+;; Number of leaking copies k.. that are not reported at both -O1 and -O2 on one target. A failed check ends with exit code 1;
+;; any other code, such as 124 after a timeout, means that the check did not finish.
+(def- check-leaks ((ivf str) (comp str) (dir str) (arch str) (xs (list (tuple str str str str))) (k i64) (bad i64)) -> i64 (!io !exec)
+  (if (null xs) bad
+    (let* ((spec (at (car xs) 0)) (why (at (car xs) 3)) (r (verify ivf comp dir (cat "leak" (str k)) arch (list spec)))
+           (pre (if (equal arch "aarch64") "a64-" ""))
+           (ok (and (fx= (car r) 1) (leak-row-p (cdr r) (cat pre "O1") spec why) (leak-row-p (cdr r) (cat pre "O2") spec why)
+                    (s/contains (cdr r) "CT-CHECK SUMMARY FAIL: 0 of 2 checks passed, 2 failed"))))
+      (check-leaks ivf comp dir arch (cdr xs) (fx+ k 1)
+        (fx+ bad (verdict ok (cat "leaking copy " (str k) " reported by " spec " (" arch ", -O1 and -O2)")
+                          (cat "exit code " (str (car r)) "\n" (cdr r))))))))
+
+;; Failures of the static check on one target.
+(def- check-arch ((ivf str) (comp str) (dir str) (arch str)) -> i64 (!io !exec)
+  (let* ((n (str (fx* 2 (len (pass-specs))))) (r (verify ivf comp dir "lib" arch (pass-specs)))
+         (ok (and (fx= (car r) 0) (s/contains (cdr r) (cat "CT-CHECK SUMMARY PASS: " n " of " n " checks passed")))))
+    (check-leaks ivf comp dir arch (leaks) 0 (verdict ok (cat n " static checks (" arch ", -O1 and -O2)") (cdr r)))))
+
+;; Build the output comparison for one target and level and run it, behind the emulator when there is one: 1 unless it passes.
+(def- check-parity ((alien str) (dir str) (target str) (level str) (emu (list str))) -> i64 (!io !exec)
+  (let* ((bin (cat dir "/parity-" target level))
+         (b (run (list alien "--strict-types" level "--target" target "--lib-dir" (cat dir "/lib") "--lib-dir" "lib" "--file" (cat dir "/parity.aln")
+                       "--bin" bin)))
+         (r (if (fx= (car b) 0) (run (append emu (list bin "--call" "xa-cli-main"))) b)))
+    (verdict (and (fx= (car r) 0) (s/contains (cdr r) "PARITY_OK")) (cat "same text (" target ", " level ")") (cdr r))))
+
+;; Write src as dir/lib-dir/token_mint.aln.
+(def- write-module ((dir str) (lib str) (src str)) -> i64 (!fs !fs-ro)
+  (let ((d (cat dir "/" lib))) (sh/mkdir-p d) (write-file (cat d "/token_mint.aln") src) 0))
+
+;; Write the leaking copies as leak0, leak1, ...
+(def- write-leaks ((dir str) (src str) (xs (list (tuple str str str str))) (k i64)) -> i64 (!fs !fs-ro)
+  (if (null xs) k
+    (let ((_w (write-module dir (cat "leak" (str k)) (swap-once src (at (car xs) 1) (at (car xs) 2))))) (write-leaks dir src (cdr xs) (fx+ k 1)))))
+
+;; The output comparison on both targets; AArch64 is skipped, visibly, without qemu-aarch64.
+(def- check-text ((alien str) (dir str) (qemu (? str))) -> i64 (!io !exec)
+  (fx+ (fx+ (check-parity alien dir "x86-64-linux" "-O1" nil) (check-parity alien dir "x86-64-linux" "-O2" nil))
+       (if (null qemu) (progn (print "[SKIP] same text (aarch64-linux): qemu-aarch64 not found") 0)
+         (fx+ (check-parity alien dir "aarch64-linux" "-O1" (list qemu)) (check-parity alien dir "aarch64-linux" "-O2" (list qemu))))))
+
+;; Build the fixture in a temporary directory and run both parts. Fails when a tool of this repository is missing.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")) (alien (sh/realpath-existing "build/alien"))
+        (qemu (sh/find-qemu-aarch64)))
+    (if (or (null ivf) (null comp) (null alien))
+      (progn (print "[FAIL] mvc_token_mint_ct_test: build/alien, build/alien-compiler or build/alien-ir-verify not found") 1)
+      (sh/with-temp-dir "mvc-token-mint-ct"
+        (lambda ((dir str)) -> i64
+          (let* ((src (mint-module)) (_m (write-module dir "lib" src)) (_l (write-leaks dir src (leaks) 0))
+                 (_c (write-file (cat dir "/check.aln") (check-driver))) (_p (write-file (cat dir "/parity.aln") (parity-driver)))
+                 (bad (fx+ (check-text alien dir qemu) (fx+ (check-arch ivf comp dir "x86-64") (check-arch ivf comp dir "aarch64")))))
+            (if (not (fx= bad 0)) 1
+              (progn (print (if (null qemu) "MVC_TOKEN_MINT_CT_PASSED-WITH-SKIPS" "MVC_TOKEN_MINT_CT_PASSED")) 0))))))))
