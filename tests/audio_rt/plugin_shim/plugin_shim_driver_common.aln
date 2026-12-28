@@ -1,0 +1,37 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_common.aln -- Shared checks and signal helpers for the plugin shim suites.
+
+(module plugin_shim.plugin_shim_driver_common
+  (export chk f64-near popcnt-u64 all-finite-2 stereo-energy)
+
+  ;; Fail-fast assertion returning 0 on pass or printing failure and returning 1.
+  (def chk ((ok bool) (msg str)) -> i64 !io
+    (if ok 0 (progn (print-err (cat "[FAIL] plugin_shim_driver: " msg)) 1)))
+
+  (def f64-near ((a f64) (b f64)) -> bool
+    (let ((d (f64- a b))) (and (f64> d -0.000000001) (f64< d 0.000000001))))
+
+  (def- f32-finite-bits-p ((u i64)) -> bool
+    (not (fx= (fxand u 2139095040) 2139095040)))
+
+  ;; Population count of an unsigned 64-bit integer (handles full 0..2^64-1 range via BigInt/i64).
+  (def- popcnt-u64-loop ((x int) (acc i64)) -> i64
+    (if (= x 0) acc (popcnt-u64-loop (/ x 2) (fx+ acc (if (= (mod x 2) 1) 1 0)))))
+
+  (def popcnt-u64 ((x int)) -> i64 (popcnt-u64-loop x 0))
+
+  ;; Check all n float samples in two stereo buffers are finite.
+  (def all-finite-2 ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((and (f32-finite-bits-p (ffi-read-u32 a (fx* i 4))) (f32-finite-bits-p (ffi-read-u32 b (fx* i 4))))
+       (all-finite-2 a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; Sum of squares across stereo buffers of length n.
+  (def stereo-energy ((a int) (b int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx>= i n)
+      acc
+      (let ((x (ffi-read-f32 a (fx* i 4))) (y (ffi-read-f32 b (fx* i 4))))
+        (stereo-energy a b (fx+ i 1) n (f64+ acc (f64+ (f64* x x) (f64* y y)))))))
+
+)

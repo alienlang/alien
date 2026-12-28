@@ -1,0 +1,150 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_leaves_decode.aln -- CLAP event decode parity and WASAPI leaf suite.
+
+(module plugin_shim.plugin_shim_driver_leaves_decode
+  (import plugin_shim.plugin_shim_driver_common :only (chk))
+  (import plugin_shim.plugin_shim_driver_leaves_fp :only (lf-all lf-au-bufs lf-au-hz lf-au-params lf-au-voices lf-fp lf-sum))
+  (export test-plugin-leaves)
+
+  ;; Build one CLAP event over a filler byte, in the shape its type uses. Fields the
+  ;; decoder must ignore keep the filler, so reading one changes a checked word.
+  (def- lf-ev ((e int) (sz i64) (sp i64) (ty i64) (a16 i64) (a20 i64) (c22 i64) (k24 i64) (c26 i64) (k28 i64)
+               (v32 f64) (v48 f64)) -> i64 !ffi
+    (ffi-memset e 60 64) (ffi-write-i32 e 0 sz) (ffi-write-u16 e 8 sp) (ffi-write-u16 e 10 ty)
+    (ffi-write-i32 e 16 a16)
+    (if (fx= ty 4)
+      (progn (ffi-write-i32 e 20 a20) (ffi-write-u16 e 26 c26) (ffi-write-u16 e 28 k28))
+      (progn (ffi-write-u16 e 22 c22) (ffi-write-u16 e 24 k24)))
+    (ffi-write-f64 e 32 v32) (ffi-write-f64 e 48 v48)
+    0)
+
+  ;; Decode one event and compare the result and all four output words.
+  (def- lf-dec ((e int) (o int) (sz i64) (want i64) (o0 int) (o1 int) (o2 int) (o3 int)) -> bool !ffi
+    (and (fx= (lf-decode e sz o 32) want) (= (ffi-read-i64 o 0) o0) (= (ffi-read-i64 o 8) o1)
+         (= (ffi-read-u64 o 16) o2) (= (ffi-read-i64 o 24) o3)))
+
+  ;; Independent decode checks, then every type, space, size and field pattern
+  ;; against the Win32 copy byte for byte over a filler output.
+  (def- lf-decode-all () -> bool !ffi
+    (let ((m (c-calloc 1 256)))
+      (if (= m 0)
+        nil
+        (let* ((e m)
+               (o (ffi-ptr-add m 64))
+               (ow (ffi-ptr-add m 128))
+               (named
+                 (and (progn (lf-ev e 40 0 0 4294967295 0 3 60 0 0 0.9 0.0)
+                             (and (fx= (lf-decode e 40 o 32) 2) (fx= (ffi-read-i64 o 0) 196668)
+                                  (fx= (ffi-read-i64 o 8) -1) (= (ffi-read-u64 o 16) (f64->bits 0.9))
+                                  (fx= (ffi-read-i64 o 24) 60)))
+                      (progn (lf-ev e 40 0 1 7 0 2 65535 0 0 0.0 0.0)
+                             (and (fx= (lf-decode e 40 o 32) 3) (fx= (ffi-read-i64 o 0) 196607)
+                                  (fx= (ffi-read-i64 o 8) 7) (fx= (ffi-read-i64 o 24) -1)))
+                      (progn (lf-ev e 40 0 2 2147483648 0 65535 9 0 0 0.0 0.0)
+                             (and (fx= (lf-decode e 40 o 32) 3) (fx= (ffi-read-i64 o 0) 4294901769)
+                                  (fx= (ffi-read-i64 o 8) -2147483648)))
+                      (progn (lf-ev e 40 0 4 0 4294967294 0 0 65535 65535 0.25 0.0)
+                             (and (fx= (lf-decode e 40 o 32) 4) (fx= (ffi-read-i64 o 0) 4294967295)
+                                  (fx= (ffi-read-i64 o 8) -2) (fx= (ffi-read-i64 o 24) -1)))
+                      (progn (lf-ev e 56 0 5 4294967295 0 0 0 0 0 0.0 2.0)
+                             (and (fx= (lf-decode e 56 o 32) 1) (fx= (ffi-read-i64 o 0) 4294967295)))
+                      (progn (lf-ev e 40 0 4 0 42 0 0 5 64 0.5 0.0)
+                             (and (fx= (lf-decode e 40 o 32) 4) (fx= (ffi-read-i64 o 0) 327744)
+                                  (fx= (ffi-read-i64 o 8) 42) (= (ffi-read-u64 o 16) (f64->bits 0.5))))
+                      (progn (lf-ev e 40 0 4 1 42 0 0 5 64 0.5 0.0) (fx= (lf-decode e 40 o 32) 0))
+                      (progn (lf-ev e 56 0 5 133 0 0 0 0 0 0.0 0.75)
+                             (and (lf-dec e o 56 1 133 0 (f64->bits 0.75) 0)
+                                  (fx= (lf-decode e 55 o 32) 0) (fx= (lf-decode e 56 o 31) 0)))))
+               (szs (list 0 15 16 39 40 55 56 64))
+               (a16s (list 0 2147483649 4294967295))
+               (parity (lf-all 384 (lambda ((i i64)) -> bool
+                                     (let ((ty (fx/ i 48)) (sp (fx/ (mod i 48) 24))
+                                           (si (fx/ (mod i 24) 3)) (x (mod i 3)))
+                                       (ffi-memset o 165 32) (ffi-memset ow 165 32)
+                                       (lf-ev e (nth si szs) sp ty (nth x a16s)
+                                              (if (fx= x 1) 0 (fx+ 4294901760 x))
+                                              (if (fx= x 2) 65535 (fx* x 9)) (fx+ 32767 x)
+                                              (if (fx= x 1) 65535 (fx+ x 1)) (fx- 32768 x)
+                                              -0.0 (f64/ 1.0 (f64 (fx+ x 1))))
+                                       (and (fx= (lf-decode e (nth si szs) o 32) (w32-decode e (nth si szs) ow 32))
+                                            (fx= (c-memcmp o ow 32) 0)))))))
+          (c-free m)
+          (and named parity)))))
+
+  ;; True when `n` bytes at `p` all hold the filler.
+  (def- lf-filler ((p int) (n i64) (v i64)) -> bool !ffi
+    (lf-all n (lambda ((i i64)) -> bool (fx= (ffi-read-u8 p i) v))))
+
+  ;; Exact f32 samples at `p`, in the order given.
+  (def- lf-samples ((p int) (want (list f64))) -> bool !ffi
+    (lf-all (len want) (lambda ((i i64)) -> bool (f64= (ffi-read-f32 p (fx* i 4)) (nth i want)))))
+
+  ;; The capture pack cases: result and the samples a short, offset,
+  ;; silent or refused packet must leave. A refused slice keeps its filler.
+  (def- lf-pack ((m int)) -> bool !ffi
+    (let* ((da m) (raw (ffi-ptr-add m 128))
+           (_ (lf-all 8 (lambda ((i i64)) -> bool
+                          (ffi-write-f32 raw (fx* i 4) (nth i (list 0.25 -0.5 0.75 0.5 -0.125 0.875 0.0 -1.0))) t)))
+           (meta (fx+ 768 65536))
+           (cases (list (list 24 16 meta 8589934592 0) (list 24 32 meta 8589934593 0)
+                        (list 24 16 (fx+ meta 1) 8589934592 1) (list 24 16 (fx+ meta 2) 8589934592 1)
+                        (list 24 16 (fx+ meta 4) 8589934592 1) (list 24 0 (fx+ meta 131072) 8589934592 1)
+                        (list 24 8 meta 8589934592 1) (list 12 16 meta 8589934592 -1)
+                        (list 24 16 (fx+ 8448 65536) 8589934592 -1) (list 24 16 meta 70373039144960 -1))))
+      (lf-all 10 (lambda ((i i64)) -> bool
+                   (let* ((c (nth i cases)) (rp (if (fx> (nth 1 c) 0) raw 0)))
+                     (ffi-memset da 165 32)
+                     (let ((ra (lf-pack-cap da (nth 0 c) rp (nth 1 c) (nth 2 c) (nth 3 c))))
+                       (and (fx= ra (nth 4 c))
+                            (cond
+                              ((fx= i 0) (lf-samples da (list 0.25 -0.5 1.0 0.75 0.5 1.0)))
+                              ((fx= i 1) (lf-samples da (list 0.75 0.5 1.0 -0.125 0.875 1.0)))
+                              ((fx= i 6) (lf-samples da (list 0.0 0.0 0.0 0.0 0.0 0.0)))
+                              ((fx= i 7) (lf-filler da 32 165))
+                              (t t)))))))))
+
+  ;; The chunk fixup cases on the same terms, including the refused ones.
+  (def- lf-fixup ((m int)) -> bool !ffi
+    (let ((ba m)
+          (cases (list (list 48 771 4 4 1) (list 48 259 2 4 2) (list 48 771 0 4 4) (list 48 3 1 4 0)
+                       (list 48 289 0 4 0) (list 48 259 0 16385 0) (list 8 259 0 4 0))))
+      (lf-all 7 (lambda ((i i64)) -> bool
+                  (let ((c (nth i cases)))
+                    (if (fx< i 4)
+                      (lf-all 12 (lambda ((k i64)) -> bool (ffi-write-f32 ba (fx* k 4) 1.0) t))
+                      (progn (ffi-memset ba 90 48) t))
+                    (let ((ra (lf-chunk ba (nth 0 c) (nth 1 c) (nth 2 c) (nth 3 c))))
+                      (and (fx= ra (nth 4 c))
+                           (cond
+                             ((fx= i 0) (and (f64= (ffi-read-f32 ba 0) 1.0) (f64= (ffi-read-f32 ba 8) 0.0) (f64= (ffi-read-f32 ba 20) 1.0)))
+                             ((fx= i 1) (and (f64= (ffi-read-f32 ba 20) 1.0) (f64= (ffi-read-f32 ba 24) 0.0) (f64= (ffi-read-f32 ba 44) 0.0)))
+                             ((fx>= i 4) (lf-filler ba 48 90))
+                             (t t)))))))))
+
+  ;; WASAPI leaves: expected capacities, how many of the whole init grid the leaf
+  ;; accepts, and the byte cases above.
+  (def- lf-wasapi () -> bool !ffi
+    (let ((m (c-calloc 1 256)))
+      (if (= m 0)
+        nil
+        (let* ((sms (list 0 1 2)) (hvs (list 0 1)) (cis (list -1 0 1 3 32 33))
+               (cos (list 0 2 32 33)) (pfs (list 0 1 5 7 15 31))
+               (want (and (fx= (lf-fifo-cap 0) 0) (fx= (lf-fifo-cap -1) 0) (fx= (lf-fifo-cap 1) 256)
+                          (fx= (lf-fifo-cap 64) 256) (fx= (lf-fifo-cap 65) 512) (fx= (lf-fifo-cap 16384) 65536)
+                          (fx= (lf-fifo-cap 16385) 0) (fx= (lf-avail 0 256 64) 192)
+                          (fx= (lf-avail 0 256 300) 0) (fx= (lf-avail 1 256 300) 256)))
+               (init (fx= (lf-sum 864 (lambda ((i i64)) -> i64
+                                        (let ((a (nth (fx/ i 288) sms)) (b (nth (fx/ (mod i 288) 144) hvs))
+                                              (c (nth (fx/ (mod i 144) 24) cis)) (d (nth (fx/ (mod i 24) 6) cos))
+                                              (e (nth (mod i 6) pfs)))
+                                          (lf-init-ok a b c d e)))) 70))
+               (bytes (and (lf-pack m) (lf-fixup m))))
+          (c-free m)
+          (and want init bytes)))))
+
+  ;; The whole leaf suite, in the order the C driver ran it.
+  (def test-plugin-leaves ((tgt str) (vg bool)) -> i64 (!io !ffi)
+    (fx+ (lf-fp tgt vg)
+         (chk (and (lf-au-bufs) (lf-au-voices) (lf-au-hz) (lf-au-params) (lf-decode-all) (lf-wasapi))
+              "plugin leaves AUv3 buffers, voices, frequencies and params, CLAP decode Win32 parity, WASAPI leaves")))
+
+)

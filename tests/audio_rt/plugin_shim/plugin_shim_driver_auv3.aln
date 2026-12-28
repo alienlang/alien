@@ -1,0 +1,113 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_auv3.aln -- AUv3 adapter env over the C render helper.
+
+(module plugin_shim.plugin_shim_driver_auv3
+  (import plugin_shim.layout :as ly)
+  (import plugin_shim.plugin_shim_driver_state :only (put-param put-plugin-desc))
+  (export b-auv3-new b-auv3-free b-auv3-alloc b-auv3-dealloc b-auv3-masks au-ev b-auv3-render)
+
+  ;; ---- AUv3 adapter env `{ad, desc, reused_ptr[2], reused_bytes[2]}` over the C render helper ----
+
+  ;; Allocate + init an AUv3 adapter over kernel vtable `k` in a 48-byte env: W3 (6 params 128..133, 64-voice note map), or W1 (0) without either.
+  (def b-auv3-new ((k i64)) -> int !ffi
+    (let* ((env (c-calloc 1 48)) (d (c-calloc 1 512)) (ad (c-calloc 1 (ly/size "adsp_auv3_adapter"))))
+      (if (or (= env 0) (= d 0) (= ad 0))
+        (progn (c-free ad) (c-free d) (c-free env) 0)
+        (auv3-new-on env d ad k))))
+
+  ;; Fill the W3 descriptor block `d`, bind `ad`/`d` into `env`, and init the adapter (freeing all on failure).
+  (def- auv3-new-on ((env int) (d int) (ad int) (k i64)) -> int !ffi
+    (progn
+      (put-param d 0 128 (ffi-ptr-add d 240) "svf_g" 0.01 1.5 0.25)
+      (put-param d 1 129 (ffi-ptr-add d 256) "svf_k" 0.1 2.0 0.8)
+      (put-param d 2 130 (ffi-ptr-add d 272) "atk" 0.0001 1.0 0.01)
+      (put-param d 3 131 (ffi-ptr-add d 288) "dec" 0.0001 1.0 0.002)
+      (put-param d 4 132 (ffi-ptr-add d 304) "sus" 0.0 1.0 0.7)
+      (put-param d 5 133 (ffi-ptr-add d 320) "rel" 0.0001 1.0 0.005)
+      (ffi-write-bytes (ffi-ptr-add d 424) 31 "org.alien.auv3.w3") (ffi-write-bytes (ffi-ptr-add d 456) 15 "W3 AUv3")
+      (put-plugin-desc (ffi-ptr-add d 336) (ffi-ptr-add d 368) (ffi-ptr-add d 424) (ffi-ptr-add d 456) (if (fx= k 0) 0 6) d)
+      (if (fx= k 0) (ffi-write-ptr d 408 (ffi-null-ptr)))
+      (ffi-write-ptr env 0 ad) (ffi-write-ptr env 8 d)
+      (if (fx= (c-auv3-init ad (s-vt k) (ffi-ptr-add d 368) 500000000) 1)
+        env
+        (progn (c-free ad) (c-free d) (c-free env) 0))))
+
+  (def b-auv3-free ((env int)) -> i64 !ffi
+    (c-auv3-destroy (ffi-read-ptr env 0)) (c-free (ffi-read-ptr env 0)) (c-free (ffi-read-ptr env 8)) (c-free env) 0)
+
+  ;; Forget renderer-assigned reused output buffers (they belong to the active context).
+  (def- auv3-forget ((env int)) -> i64 !ffi
+    (ffi-memset (ffi-ptr-add env 16) 0 32) 0)
+
+  (def b-auv3-alloc ((env int) (sr i64) (hm i64)) -> i64 !ffi
+    (auv3-forget env) (c-auv3-alloc (ffi-read-ptr env 0) sr hm))
+
+  (def b-auv3-dealloc ((env int)) -> i64 !ffi
+    (auv3-forget env) (c-auv3-dealloc (ffi-read-ptr env 0)) 0)
+
+  ;; Read the active context's voice block {active_voice_mask, pending_note_off_mask} into `act`/`pend`.
+  (def b-auv3-masks ((env int) (act int) (pend int)) -> i64 !ffi
+    (let ((ctx (ffi-read-ptr (ffi-read-ptr env 0) (ly/off "adsp_auv3_adapter" "active_ctx"))))
+      (ffi-write-u64 act 0 (if (= ctx 0) 0 (ffi-read-u64 ctx (ly/off "adsp_auv3_active_ctx" "voices.active_voice_mask"))))
+      (ffi-write-u64 pend 0 (if (= ctx 0) 0 (ffi-read-u64 ctx (ly/off "adsp_auv3_active_ctx" "voices.pending_note_off_mask"))))
+      0))
+
+  ;; Fill a 40-byte AURenderEvent node (`ty` 1 param / 8 MIDI) linked to `nxt`.
+  (def au-ev ((e int) (nxt int) (ts int) (ty i64) (addr i64) (pv f64) (m0 i64) (m1 i64) (m2 i64)) -> i64 !ffi
+    (ffi-write-ptr e 0 nxt) (ffi-write-i64 e 8 ts) (ffi-write-u8 e 16 ty) (ffi-write-u16 e 18 (if (fx= ty 8) 3 0))
+    (ffi-write-i64 e 24 addr) (ffi-write-f32 e 32 pv) (ffi-write-u8 e 36 m0) (ffi-write-u8 e 37 m1) (ffi-write-u8 e 38 m2)
+    0)
+
+  ;; Build the 300-param (addr 128 = 0.3) + MIDI Note-Off chain of 301 nodes in `ch`.
+  (def- au-chain ((ch int) (i i64) (ts int)) -> i64 !ffi
+    (cond
+      ((fx= i 300) (au-ev (ffi-ptr-add ch 12000) (ffi-null-ptr) ts 8 0 0.0 128 60 0))
+      (t (progn (au-ev (ffi-ptr-add ch (fx* 40 i)) (ffi-ptr-add ch (fx* 40 (fx+ i 1))) ts 1 128 0.3 0 0 0)
+                (au-chain ch (fx+ i 1) ts)))))
+
+  ;; Render from inside the gate, as the Objective-C block does around its input pull: the plain locked entry point
+  ;; (mode 4), or the context one after a truncated event list. `gap` is scratch for the gate. Returns -99 when closed.
+  (def- auv3-locked ((ad int) (mode i64) (ts int) (nf i64) (gap int) (ol int)) -> i64 !ffi
+    (let* ((ctx (ffi-read-ptr ad (ly/off "adsp_auv3_adapter" "active_ctx")))
+           (gate (if (= ctx 0) 0 (+ ctx (ly/off "adsp_auv3_active_ctx" "gate")))))
+      (if (or (= ctx 0) (not (fx= (c-gate-enter gate gap) 0)))
+        -99
+        (let ((rc (if (fx= mode 4) (c-auv3-locked ad ctx ts nf 0 0 ol) (c-auv3-ctx ad ctx ts nf 0 1 0 ol))))
+          (c-gate-exit gate)
+          rc))))
+
+  ;; Render modes: 0 host bufs, 1 MIDI Note-On (NULL mData; saves reused), 2 301-ev chain (reuses), 3 bad ch1,
+  ;; 4 locked (host bufs), 5 render_ctx suffix_overflow (reuses), 6 empty (reuses 1024 B); writes info[3].
+  (def b-auv3-render ((env int) (mode i64) (ts int) (nf i64) (info int)) -> i64 !ffi
+    (let* ((ad (ffi-read-ptr env 0))
+           (m (c-calloc 1 (fx+ 2144 12040)))
+           (ob (if (= m 0) 0 (ffi-ptr-add m 16))) (ev (if (= m 0) 0 (ffi-ptr-add m 48)))
+           (hb (if (= m 0) 0 (ffi-ptr-add m 96))) (ch (if (= m 0) 0 (ffi-ptr-add m 2144)))
+           (bytes (fx* 4 (if (fx<= nf 256) nf 256))))
+      (if (or (= m 0) (= (ffi-read-ptr ad (ly/off "adsp_auv3_adapter" "active_ctx")) 0))
+        (progn (c-free m) -99)
+        (progn
+          (ffi-write-i32 m 0 2) (ffi-write-ptr m 8 ob) (ffi-write-i32 ob 0 1) (ffi-write-i32 ob 16 1)
+          (cond
+            ((or (fx= mode 0) (fx= mode 4))
+             (progn (ffi-write-i32 ob 4 bytes) (ffi-write-ptr ob 8 hb)
+                    (ffi-write-i32 ob 20 bytes) (ffi-write-ptr ob 24 (ffi-ptr-add hb 1024))))
+            ((or (fx= mode 2) (fx= mode 5) (fx= mode 6))
+             (progn (ffi-write-ptr ob 8 (ffi-read-ptr env 16)) (ffi-write-i32 ob 4 (ffi-read-u64 env 32))
+                    (ffi-write-ptr ob 24 (ffi-read-ptr env 24)) (ffi-write-i32 ob 20 (ffi-read-u64 env 40))))
+            ((fx= mode 3) (progn (ffi-write-ptr ob 24 hb) (ffi-write-i32 ob 20 16)))
+            (t 0))
+          (let ((rc (cond
+                      ((fx= mode 1) (progn (au-ev ev (ffi-null-ptr) ts 8 0 0.0 144 60 100) (c-auv3-render ad ts nf ev (ffi-null-ptr) m)))
+                      ((fx= mode 2) (progn (au-chain ch 0 ts) (c-auv3-render ad ts nf ch (ffi-null-ptr) m)))
+                      ((or (fx= mode 4) (fx= mode 5)) (auv3-locked ad mode ts nf ev m))
+                      (t (c-auv3-render ad ts nf (ffi-null-ptr) (ffi-null-ptr) m)))))
+            (if (and (fx= mode 1) (fx= rc 0))
+              (progn (ffi-write-ptr env 16 (ffi-read-ptr ob 8)) (ffi-write-u64 env 32 (ffi-read-u32 ob 4))
+                     (ffi-write-ptr env 24 (ffi-read-ptr ob 24)) (ffi-write-u64 env 40 (ffi-read-u32 ob 20))))
+            (ffi-write-i32 info 0 (if (= (ffi-read-ptr ob 8) 0) 0 1))
+            (ffi-write-i32 info 4 (if (= (ffi-read-ptr ob 24) 0) 0 1))
+            (ffi-write-i32 info 8 (ffi-read-u32 ob 4))
+            (c-free m)
+            rc)))))
+
+)

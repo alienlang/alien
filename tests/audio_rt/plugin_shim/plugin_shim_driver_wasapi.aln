@@ -1,0 +1,108 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_wasapi.aln -- WASAPI mock COM objects over the real C shim.
+
+(module plugin_shim.plugin_shim_driver_wasapi
+  (import plugin_shim.layout :as ly)
+  (export b-wasapi-new b-wasapi-init b-wasapi-start b-wasapi-pump b-wasapi-stop b-wasapi-destroy b-wasapi-set b-wasapi-get)
+
+  ;; ---- WASAPI mock COM objects (`ffi-callback` vtables) over the real C shim ----
+  ;; env: render ctl @0 {vtbl, buf_fr, pad, started, fail_start}, capture ctl @32, bad render ctl @64,
+  ;; render client @96 {vtbl, last_wr, fail_rel, buf[2048] @+16}, capture client @8320
+  ;; {vtbl, pkt_fr, pkt_fl, has_pkt, null_raw, pkt[1024] @+24}, vtables @12448, shim @12576.
+
+  (def- cb-gbs ((s int) (o int)) -> i64 !ffi (ffi-write-i32 o 0 (ffi-read-u32 s 8)) 0)
+  (def- cb-gpd ((s int) (o int)) -> i64 !ffi (ffi-write-i32 o 0 (ffi-read-u32 s 12)) 0)
+  (def- cb-st ((s int)) -> i64 !ffi (if (= (ffi-read-u32 s 20) 0) (progn (ffi-write-i32 s 16 1) 0) -2147467259))
+  (def- cb-sp ((s int)) -> i64 !ffi (ffi-write-i32 s 16 0) 0)
+  (def- cb-rs ((s int)) -> i64 !ffi 0)
+  (def- cb-rg ((s int) (n i64) (o int)) -> i64 !ffi
+    (if (fx> n 1024) -2147467259 (progn (ffi-write-ptr o 0 (ffi-ptr-add s 16)) 0)))
+  (def- cb-rr ((s int) (n i64) (fl i64)) -> i64 !ffi
+    (if (= (ffi-read-u32 s 12) 0) (progn (ffi-write-i32 s 8 n) 0) -2147467259))
+  (def- cb-cn ((s int) (o int)) -> i64 !ffi
+    (ffi-write-i32 o 0 (if (fx> (ffi-read-i32 s 16) 0) (ffi-read-u32 s 8) 0)) 0)
+  (def- cb-cg ((s int) (o int) (nf int) (fl int) (d int) (q int)) -> i64 !ffi
+    (if (fx<= (ffi-read-i32 s 16) 0)
+      -2147467259
+      (progn
+        (ffi-write-ptr o 0 (if (= (ffi-read-u32 s 20) 0) (ffi-ptr-add s 24) (ffi-null-ptr)))
+        (ffi-write-i32 nf 0 (ffi-read-u32 s 8)) (ffi-write-i32 fl 0 (ffi-read-u32 s 12))
+        (if (not (= d 0)) (ffi-write-u64 d 0 0)) (if (not (= q 0)) (ffi-write-u64 q 0 0))
+        0)))
+  (def- cb-cr ((s int) (n i64)) -> i64 !ffi
+    (let ((h (ffi-read-i32 s 16))) (if (fx> h 0) (ffi-write-i32 s 16 (fx- h 1))) 0))
+
+  ;; Write the audio-client vtable at `v` (bad = NULL get_current_padding).
+  (def- put-ac-vtbl ((v int) (bad bool)) -> i64 !ffi
+    (ffi-write-ptr v 0 (ffi-callback cb-gbs ((s c-ptr) (o c-ptr)) -> i32))
+    (ffi-write-ptr v 8 (if bad (ffi-null-ptr) (ffi-callback cb-gpd ((s c-ptr) (o c-ptr)) -> i32)))
+    (ffi-write-ptr v 16 (ffi-callback cb-st ((s c-ptr)) -> i32))
+    (ffi-write-ptr v 24 (ffi-callback cb-sp ((s c-ptr)) -> i32))
+    (ffi-write-ptr v 32 (ffi-callback cb-rs ((s c-ptr)) -> i32))
+    0)
+
+  ;; Allocate the mock env + shim: render/capture ctl 300 frames (render pad 44), render & capture clients.
+  (def b-wasapi-new () -> int !ffi
+    (let ((e (c-calloc 1 (fx+ 12576 (ly/size "adsp_wasapi_shim")))))
+      (if (= e 0) 0 (wasapi-new-on e))))
+
+  ;; Install the mock COM vtables and objects into the zeroed env `e`.
+  (def- wasapi-new-on ((e int)) -> int !ffi
+    (let ((v (ffi-ptr-add e 12448)))
+      (put-ac-vtbl v nil) (put-ac-vtbl (ffi-ptr-add v 40) t)
+      (ffi-write-ptr v 80 (ffi-callback cb-rg ((s c-ptr) (n u32) (o c-ptr)) -> i32))
+      (ffi-write-ptr v 88 (ffi-callback cb-rr ((s c-ptr) (n u32) (fl u32)) -> i32))
+      (ffi-write-ptr v 96 (ffi-callback cb-cn ((s c-ptr) (o c-ptr)) -> i32))
+      (ffi-write-ptr v 104 (ffi-callback cb-cg ((s c-ptr) (o c-ptr) (nf c-ptr) (fl c-ptr) (d c-ptr) (q c-ptr)) -> i32))
+      (ffi-write-ptr v 112 (ffi-callback cb-cr ((s c-ptr) (n u32)) -> i32))
+      (ffi-write-ptr e 0 v) (ffi-write-i32 e 8 300) (ffi-write-i32 e 12 44)
+      (ffi-write-ptr e 32 v) (ffi-write-i32 e 40 300)
+      (ffi-write-ptr e 64 (ffi-ptr-add v 40)) (ffi-write-i32 e 72 300)
+      (ffi-write-ptr e 96 (ffi-ptr-add v 80)) (ffi-write-ptr e 8320 (ffi-ptr-add v 96))
+      e))
+
+  (def b-wasapi-init ((e int) (bad i64) (wcap i64) (share i64) (hv i64)) -> i64 !ffi
+    (c-wasapi-init (ffi-ptr-add e 12576) (s-vt 0) (ffi-ptr-add e (if (fx= bad 1) 64 0)) (ffi-ptr-add e 96)
+                   (if (fx= wcap 1) (ffi-ptr-add e 32) (ffi-null-ptr)) (if (fx= wcap 1) (ffi-ptr-add e 8320) (ffi-null-ptr))
+                   share hv 500000000))
+
+  (def b-wasapi-start ((e int) (sr i64)) -> i64 !ffi (c-wasapi-start (ffi-ptr-add e 12576) sr))
+  (def b-wasapi-pump ((e int)) -> i64 !ffi (c-wasapi-pump (ffi-ptr-add e 12576)))
+  (def b-wasapi-stop ((e int)) -> i64 !ffi (c-wasapi-stop (ffi-ptr-add e 12576)))
+  (def b-wasapi-destroy ((e int)) -> i64 !ffi (c-wasapi-destroy (ffi-ptr-add e 12576)) 0)
+
+  ;; Fill the first 512 capture samples with 1.0 for samples 0..1 and 0.0 otherwise.
+  (def- fill-pkt ((e int) (i i64)) -> i64 !ffi
+    (if (fx>= i 512) 0 (progn (ffi-write-f32 e (fx+ 8344 (fx* 4 i)) (if (fx< i 2) 1.0 0.0)) (fill-pkt e (fx+ i 1)))))
+
+  ;; Set mock field `fld`: 0 render fail_start, 1 render pad, 2 release fail, 3 pkt frames, 4 pkt flags,
+  ;; 5 pending packets, 6 NULL raw, 7 fill packet samples.
+  (def b-wasapi-set ((e int) (fld i64) (val i64)) -> i64 !ffi
+    (cond
+      ((fx= fld 0) (ffi-write-i32 e 20 val))
+      ((fx= fld 1) (ffi-write-i32 e 12 val))
+      ((fx= fld 2) (ffi-write-i32 e 108 val))
+      ((fx= fld 3) (ffi-write-i32 e 8328 val))
+      ((fx= fld 4) (ffi-write-i32 e 8332 val))
+      ((fx= fld 5) (ffi-write-i32 e 8336 val))
+      ((fx= fld 6) (ffi-write-i32 e 8340 val))
+      ((fx= fld 7) (fill-pkt e 0))
+      (t 0))
+    0)
+
+  ;; Snapshot 9 u64 diagnostics + 3 f32 samples (render buf[0], frame-0/frame-1 validity channel).
+  (def b-wasapi-get ((e int) (o9 int) (of3 int)) -> i64 !ffi
+    (let* ((sh (ffi-ptr-add e 12576)) (ctx (ffi-read-ptr sh (ly/off "adsp_wasapi_shim" "active_ctx")))
+           (ci (if (= ctx 0) 0 (ffi-read-u32 ctx (ly/off "adsp_wasapi_active_ctx" "channels_in"))))
+           (cb (if (= ctx 0) 0 (ffi-read-ptr ctx (ly/off "adsp_wasapi_active_ctx" "in_chunk_buf")))))
+      (ffi-write-u64 o9 0 (ffi-read-u32 e 48)) (ffi-write-u64 o9 8 (if (= ctx 0) 0 1))
+      (ffi-write-u64 o9 16 (ffi-read-u32 e 104))
+      (ffi-write-u64 o9 24 (if (= ctx 0) 0 (ffi-read-u32 ctx (ly/off "adsp_wasapi_active_ctx" "last_clean_frames"))))
+      (ffi-write-u64 o9 32 (if (= ctx 0) 0 (ffi-read-u32 ctx (ly/off "adsp_wasapi_active_ctx" "last_discontinuity_frames"))))
+      (ffi-write-u64 o9 40 (ffi-read-u64 sh (ly/off "adsp_wasapi_shim" "stats.ts_discontinuities"))) (ffi-write-u64 o9 48 (ffi-read-u64 sh (ly/off "adsp_wasapi_shim" "stats.gap_frames_marked")))
+      (ffi-write-u64 o9 56 (ffi-read-u64 sh (ly/off "adsp_wasapi_shim" "stats.frames_rendered"))) (ffi-write-u64 o9 64 ci)
+      (ffi-write-f32 of3 0 (ffi-read-f32 e 112))
+      (ffi-write-f32 of3 4 (if (fx> ci 0) (ffi-read-f32 cb (fx* 4 (fx- ci 1))) -1.0))
+      (ffi-write-f32 of3 8 (if (fx> ci 0) (ffi-read-f32 cb (fx* 4 (fx- (fx* 2 ci) 1))) -1.0))
+      0))
+
+)

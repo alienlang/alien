@@ -1,0 +1,148 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_auv3_cases.aln -- AUv3 render helper and call-split suites.
+
+(module plugin_shim.plugin_shim_driver_auv3_cases
+  (import plugin_shim.plugin_shim_driver_auv3 :only (au-ev b-auv3-alloc b-auv3-dealloc b-auv3-free b-auv3-masks b-auv3-new b-auv3-render))
+  (import plugin_shim.plugin_shim_driver_clap_cases_a :only (chan-at fill-zigzag same-frames))
+  (import plugin_shim.plugin_shim_driver_common :only (chk stereo-energy))
+  (export test-auv3-render test-auv3-calls)
+
+  ;; 4x AUv3 deallocate/re-allocate cycle check.
+  (def- auv3-realloc-loop ((ad int) (i i64)) -> bool !ffi
+    (if (fx>= i 4)
+      t
+      (progn
+        (b-auv3-dealloc ad)
+        (if (fx= (b-auv3-alloc ad 48000 512) 1) (auv3-realloc-loop ad (fx+ i 1)) nil))))
+
+  ;; Test C: AUv3 render helper (INT64_MIN/MAX clamp, mData==NULL, 301-ev chain, bad ch1, locked, suffix_overflow).
+  (def test-auv3-render () -> i64 (!io !ffi)
+    (let* ((ad (b-auv3-new 1))
+           (act-p (c-calloc 1 8)) (pend-p (c-calloc 1 8)) (info (c-calloc 3 4)))
+      (if (or (= ad 0) (= act-p 0) (= pend-p 0) (= info 0))
+        (progn (if (not (= ad 0)) (b-auv3-free ad) 0) (c-free info) (c-free pend-p) (c-free act-p)
+               (chk (fx= 1 0) "auv3 alloc"))
+        (let* ((i64-max 9223372036854775807)
+               (i64-min (- 0 9223372036854775808))
+               (alloc-ok (fx= (b-auv3-alloc ad 48000 512) 1)))
+          (if (not alloc-ok)
+            (progn (b-auv3-free ad) (c-free info) (c-free pend-p) (c-free act-p)
+                   (chk (fx= 1 0) "auv3 init+allocate"))
+            (let* ((e1 (chk (and (fx= (c-auv3-clamp i64-max 128 128 i64-max) 0)
+                                 (fx= (c-auv3-clamp (- i64-max 10) 128 128 i64-max) 0)
+                                 (fx= (c-auv3-clamp i64-min 128 128 i64-min) 0)
+                                 (fx= (c-auv3-clamp i64-min 128 128 (+ i64-min 135)) 7)
+                                 (fx= (c-auv3-clamp i64-min 128 128 i64-max) 127)) "auv3 INT64_MIN/MAX clamping"))
+                   (r1 (b-auv3-render ad 1 i64-max 256 info))
+                   (_ (b-auv3-masks ad act-p pend-p))
+                   (e2 (chk (and (fx= r1 0) (fx= (ffi-read-u32 info 0) 1) (fx= (ffi-read-u32 info 4) 1)
+                                 (fx= (ffi-read-u32 info 8) 1024) (= (ffi-read-u64 act-p 0) 1)) "auv3 mData==NULL + INT64_MAX"))
+                   (r2 (b-auv3-render ad 2 i64-min 256 info))
+                   (_ (b-auv3-masks ad act-p pend-p))
+                   (p2 (ffi-read-u64 pend-p 0))
+                   (r2r (b-auv3-render ad 6 0 128 info))
+                   (_ (b-auv3-masks ad act-p pend-p))
+                   (p2r (ffi-read-u64 pend-p 0))
+                   (a2r (ffi-read-u64 act-p 0))
+                   (r2d (b-auv3-render ad 0 0 128 info))
+                   (e3 (chk (and (fx= r2 0) (= p2 1) (fx= r2r 0) (= p2r 0) (= a2r 0) (fx= r2d 0))
+                            "auv3 301-ev chain + 1024B reuse drain + host bufs"))
+                   (r3 (b-auv3-render ad 3 0 128 info))
+                   (e4 (chk (and (fx= r3 -50) (fx= (ffi-read-u32 info 0) 0) (fx= (ffi-read-u32 info 8) 0)) "auv3 bad ch1 leaves ch0 NULL"))
+                   (r4 (b-auv3-render ad 4 0 128 info))
+                   (r5a (b-auv3-render ad 1 0 128 info))
+                   (_ (b-auv3-masks ad act-p pend-p))
+                   (a5 (ffi-read-u64 act-p 0))
+                   (r5b (b-auv3-render ad 5 0 128 info))
+                   (_ (b-auv3-masks ad act-p pend-p))
+                   (e5 (chk (and (fx= r4 0) (fx= r5a 0) (= a5 1) (fx= r5b 0) (= (ffi-read-u64 pend-p 0) 1)) "auv3 locked + suffix_overflow"))
+                   (e6 (chk (auv3-realloc-loop ad 0) "auv3 4x realloc"))
+                   (_ (b-auv3-free ad))
+                   (fails (fx+ (fx+ e1 e2) (fx+ (fx+ e3 e4) (fx+ e5 e6)))))
+              (c-free info) (c-free pend-p) (c-free act-p)
+              fails))))))
+
+  ;; A list of the two buffers a and b at offset o of m.
+  (def- au-list ((m int) (o i64) (a int) (b int) (bytes i64)) -> i64 !ffi
+    (ffi-write-i32 m o 2) (ffi-write-ptr m (fx+ o 8) (ffi-ptr-add m (fx+ o 16))) (ffi-write-i32 m (fx+ o 16) 1) (ffi-write-i32 m (fx+ o 20) bytes) (ffi-write-ptr m (fx+ o 24) a)
+    (ffi-write-i32 m (fx+ o 32) 1) (ffi-write-i32 m (fx+ o 36) bytes) (ffi-write-ptr m (fx+ o 40) b) 0)
+  ;; Renders n frames from sample time i on with the event chain ev and the input il/ir (0 for none). The host gives its own output buffers l and r,
+  ;; or none, in which case the adapter's are copied out.
+  (def- au-part ((env int) (i i64) (n i64) (ev int) (il int) (ir int) (l int) (r int) (own bool)) -> bool !ffi
+    (let ((m (c-calloc 1 128)))
+      (if (= m 0) nil
+        (let* ((from (lambda ((b int)) -> int (+ b (fx* i 4)))) (bytes (fx* 4 n))
+               (_ (au-list m 0 (if own (funcall from l) (ffi-null-ptr)) (if own (funcall from r) (ffi-null-ptr)) bytes)) (_ (if (= il 0) 0 (au-list m 64 (funcall from il) (funcall from ir) bytes)))
+               (rc (c-auv3-render (ffi-read-ptr env 0) i n ev (if (= il 0) (ffi-null-ptr) (ffi-ptr-add m 64)) m)))
+          (if (and (fx= rc 0) (not own)) (progn (ffi-memcpy (funcall from l) (ffi-read-ptr m 24) bytes) (ffi-memcpy (funcall from r) (ffi-read-ptr m 40) bytes) 0) 0)
+          (c-free m)
+          (fx= rc 0)))))
+  (def- au-parts ((env int) (sizes (list i64)) (i i64) (il int) (ir int) (l int) (r int) (own bool)) -> bool !ffi
+    (or (null sizes) (and (au-part env i (car sizes) (ffi-null-ptr) il ir l r own) (au-parts env (cdr sizes) (fx+ i (car sizes)) il ir l r own))))
+  (def- au-fresh ((env int)) -> bool !ffi (fx= (b-auv3-alloc env 48000 512) 1))
+  ;; Frames of calls of the given sizes that equal those in the third and fourth buffer.
+  (def- au-equal ((env int) (sizes (list i64)) (m int) (own bool)) -> i64 !ffi
+    (let ((l2 (chan-at m 4)) (r2 (chan-at m 5)))
+      (ffi-memset l2 0 2048)
+      (if (and (au-fresh env) (au-parts env sizes 0 (chan-at m 0) (chan-at m 1) l2 r2 own)) (same-frames (chan-at m 2) (chan-at m 3) l2 r2 0 256 0) -1)))
+  ;; The kernel takes 128 frames at most. A longer call with input sounds the same as short ones, in the host's buffers and in the adapter's.
+  (def- au-blocks ((m int)) -> i64 (!io !ffi)
+    (let ((env (b-auv3-new 0)))
+      (if (= env 0) (chk nil "auv3 W1 init")
+        (let* ((il (chan-at m 0)) (ir (chan-at m 1)) (l (chan-at m 2)) (r (chan-at m 3)) (_ (fill-zigzag il ir 0 256)) (short (and (au-fresh env) (au-parts env (list 100 100 56) 0 il ir l r t))) (last (stereo-energy l r 200 256 0.0))
+               (n1 (au-equal env (list 256) m t)) (n2 (au-equal env (list 27 229) m t)) (n3 (au-equal env (list 256) m nil)))
+          (b-auv3-free env)
+          (chk (and short (f64> last 0.01) (fx= n1 256) (fx= n2 256) (fx= n3 256)) (cat "auv3 long call in blocks: " (str n1) ", " (str n2) " and " (str n3) " of 256 frames"))))))
+  ;; A note at frame k of a call of 256 sounds the same as one at the start of a second call that begins there.
+  (def- au-note-same ((env int) (k i64) (m int)) -> bool !ffi
+    (let* ((l (chan-at m 0)) (r (chan-at m 1)) (l2 (chan-at m 2)) (r2 (chan-at m 3)) (ev (chan-at m 4)) (_ (au-ev ev (ffi-null-ptr) k 8 0 0.0 144 60 100)) (none (ffi-null-ptr))
+           (one (and (au-fresh env) (au-part env 0 256 ev 0 0 l r t))) (two (and (au-fresh env) (au-part env 0 k none 0 0 l2 r2 t) (au-part env k (fx- 256 k) ev 0 0 l2 r2 t))))
+      (and one two (f64> (stereo-energy l r k 256 0.0) 0.00001) (f64< (stereo-energy l r 0 k 0.0) 0.0000000001) (fx= (same-frames l r l2 r2 0 256 0) 256))))
+  ;; Blocks of 128 frames without events.
+  (def- au-quiet ((env int) (i i64) (n i64) (l int) (r int)) -> bool !ffi
+    (or (fx= n 0) (and (au-part env 0 128 (ffi-null-ptr) 0 0 l r t) (au-quiet env i (fx- n 1) l r))))
+  ;; Filter and resonance.
+  (def- au-turn ((ad int) (g f64) (k f64)) -> bool !ffi
+    (let* ((ok1 (and (fx= (c-auv3-set-off ad 128 g) 1) (fx= (c-auv3-set-off ad 129 k) 1)))
+           (out (c-calloc 1 8))
+           (ok2 (and (not (= out 0)) (fx= (c-auv3-get ad 128 out) 1) (f64= (ffi-read-f64 out 0) g)
+                     (fx= (c-auv3-get ad 129 out) 1) (f64= (ffi-read-f64 out 0) k)
+                     (fx= (c-auv3-get ad 999999 out) 0))))
+      (if (not (= out 0)) (c-free out))
+      (and ok1 ok2)))
+  ;; A voice starts, and filter and resonance change n blocks later, or, when the queue refuses events for these n blocks, before them.
+  (def- au-turned ((env int) (n i64) (refuse bool) (ev int) (l int) (r int)) -> bool !ffi
+    (let* ((ad (ffi-read-ptr env 0)) (low (au-turn ad 0.25 0.8))
+           (on (and (au-fresh env) (au-part env 0 128 ev 0 0 l r t))) (_ (b-set-fail-rp (if refuse 1 0))) (early (if refuse (au-turn ad 0.05 1.7) t)) (held (au-quiet env 0 n l r)) (_ (b-set-fail-rp 0))
+           (late (if refuse t (au-turn ad 0.05 1.7))) (after (au-quiet env 0 3 l r)))
+      (and low on early held late after)))
+  (def- au-kept ((env int) (n i64) (m int)) -> i64 !ffi
+    (let* ((l (chan-at m 0)) (r (chan-at m 1)) (l2 (chan-at m 2)) (r2 (chan-at m 3)) (ev (chan-at m 4)) (_ (au-ev ev (ffi-null-ptr) 0 8 0 0.0 144 60 100)) (a (au-turned env n nil ev l r)) (b (au-turned env n t ev l2 r2)))
+      (if (and a b (f64> (stereo-energy l r 0 128 0.0) 0.0001)) (same-frames l r l2 r2 0 128 0) -1)))
+  ;; Active and pending voices, 1 and 2 for the first voice.
+  (def- au-voices ((env int) (m int)) -> i64 !ffi (let ((a (chan-at m 7)) (b (ffi-ptr-add (chan-at m 7) 8))) (b-auv3-masks env a b) (fx+ (ffi-read-u32 a 0) (fx* 2 (ffi-read-u32 b 0)))))
+  ;; A block with the events ev leaves the voices as wanted.
+  (def- au-step ((env int) (m int) (ev int) (want i64)) -> bool !ffi (and (au-part env 0 128 ev 0 0 (chan-at m 0) (chan-at m 1) t) (fx= (au-voices env m) want)))
+  ;; A note-off that the queue refuses stays pending through further refusals and goes out as soon as the queue takes it.
+  (def- au-off-kept ((env int) (m int)) -> bool !ffi
+    (let* ((on (chan-at m 4)) (off (chan-at m 5)) (none (ffi-null-ptr)) (_ (au-ev on none 0 8 0 0.0 144 60 100)) (_ (au-ev off none 0 8 0 0.0 128 60 0))
+           (a (and (au-fresh env) (au-step env m on 1)))
+           (_ (b-set-fail-rp 1)) (b (and (au-step env m off 3) (au-step env m none 3) (au-step env m none 3))) (_ (b-set-fail-rp 0)) (c (au-step env m none 0)))
+      (and a b c)))
+  ;; Of a chain of 2,049 events, the last one is not looked at. Every voice is let go in case it was a note-off.
+  (def- long-chain ((ch int) (i i64)) -> i64 !ffi (if (fx= i 2049) 0 (progn (au-ev (ffi-ptr-add ch (fx* 40 i)) (if (fx= i 2048) (ffi-null-ptr) (ffi-ptr-add ch (fx* 40 (fx+ i 1)))) 0 1 128 0.3 0 0 0) (long-chain ch (fx+ i 1)))))
+  (def- au-past-scan ((env int) (m int)) -> bool !ffi
+    (let ((ch (c-calloc 2049 40)) (on (chan-at m 4)))
+      (if (= ch 0) nil
+        (let* ((_ (au-ev on (ffi-null-ptr) 0 8 0 0.0 144 60 100)) (_ (long-chain ch 0)) (l (chan-at m 0)) (r (chan-at m 1)) (a (and (au-fresh env) (au-part env 0 128 on 0 0 l r t) (fx= (au-voices env m) 1)))
+               (b (and (au-part env 0 128 ch 0 0 l r t) (fx= (au-voices env m) 3))))
+          (c-free ch) (and a b)))))
+  (def test-auv3-calls () -> i64 (!io !ffi)
+    (let ((m (c-calloc 2048 4)) (env (b-auv3-new 2)))
+      (if (or (= m 0) (= env 0)) (chk nil "auv3 calls alloc")
+        (let* ((e1 (au-blocks m)) (a (au-note-same env 40 m)) (b (au-note-same env 168 m)) (e2 (chk (and a b) (cat "auv3 notes inside a call: " (str a) " " (str b)))) (n1 (au-kept env 1 m)) (n2 (au-kept env 2 m))
+               (e3 (chk (and (fx= n1 128) (fx= n2 128)) (cat "auv3 parameters kept through a full queue: " (str n1) " and " (str n2) " of 128 frames")))
+               (e4 (chk (au-off-kept env m) "auv3 note-off kept through a full queue")) (e5 (chk (au-past-scan env m) "auv3 event past the scan limit")))
+          (b-auv3-free env) (c-free m)
+          (fx+ e1 (fx+ (fx+ e2 e3) (fx+ e4 e5)))))))
+
+)

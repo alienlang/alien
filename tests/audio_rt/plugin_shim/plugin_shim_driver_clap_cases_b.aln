@@ -1,0 +1,83 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_clap_cases_b.aln -- Sixty-four slot params, ring push faults, and held parameters.
+
+(module plugin_shim.plugin_shim_driver_clap_cases_b
+  (import plugin_shim.plugin_shim_driver_clap_cases_a :only (chan-at same-frames))
+  (import plugin_shim.plugin_shim_driver_clap_native :only (b-clap-act b-clap-deact b-clap-destroy b-clap-pget))
+  (import plugin_shim.plugin_shim_driver_common :only (chk f64-near stereo-energy))
+  (import plugin_shim.plugin_shim_driver_events :only (b-clap-proc-evs))
+  (import plugin_shim.plugin_shim_driver_state :only (b-clap-hostile b-create-s64))
+  (export test-clap-slots64)
+
+  ;; Runs n blocks without events. l and r end up with the last one.
+  (def- run-blocks ((p int) (n i64) (l int) (r int)) -> bool !ffi
+    (or (fx= n 0) (and (fx= (b-clap-proc-evs p l r 0 0 0 0 0 0.0 0) 1) (run-blocks p (fx- n 1) l r))))
+  ;; Slots 0 and 1 are the pitches of the first two voices. Both voices start, and both pitches change n blocks later, or, when the queue refuses
+  ;; events for these n blocks, before them. Three more blocks follow.
+  (def- pitches ((p int) (a f64) (b f64)) -> bool !ffi (and (fx= (c-clap-set-off p 0 a) 1) (fx= (c-clap-set-off p 1 b) 1)))
+  (def- two-voices ((p int) (n i64) (refuse bool) (l int) (r int)) -> bool !ffi
+    (let* ((low (pitches p 0.01 0.01)) (on (and (fx= (b-clap-act p 48000.0 1 128) 1) (fx= (b-clap-proc-evs p l r 5 2 0 1 60 0.8 0) 1)))
+           (_ (b-set-fail-rp (if refuse 1 0))) (early (if refuse (pitches p 0.05 0.07) t)) (held (run-blocks p n l r)) (_ (b-set-fail-rp 0))
+           (late (if refuse t (pitches p 0.05 0.07))) (after (run-blocks p 3 l r)))
+      (b-clap-deact p)
+      (and low on early held late after)))
+  ;; Parameters set while the queue refuses events are kept, and take effect when it takes them again.
+  (def- slots64-held ((p int)) -> i64 (!io !ffi)
+    (let ((m (c-calloc 1024 4)))
+      (if (= m 0) (chk nil "slots64 held alloc")
+        (let* ((l (chan-at m 0)) (r (chan-at m 1)) (l2 (chan-at m 2)) (r2 (chan-at m 3))
+               (late1 (two-voices p 1 nil l r)) (kept1 (two-voices p 1 t l2 r2)) (loud (stereo-energy l r 0 128 0.0)) (n1 (same-frames l r l2 r2 0 128 0))
+               (late2 (two-voices p 2 nil l r)) (kept2 (two-voices p 2 t l2 r2)) (n2 (same-frames l r l2 r2 0 128 0)))
+          (c-free m)
+          (chk (and late1 kept1 late2 kept2 (f64> loud 0.0001) (fx= n1 128) (fx= n2 128)) (cat "parameters kept through a full queue: " (str n1) " and " (str n2) " of 128 frames, energy " (str loud)))))))
+
+  ;; Test B: Param slots 32..63 + forced ring_push_n error preserving mask + hostile streams.
+  (def- test-clap-slots64-on ((dm int)) -> i64 (!io !ffi)
+    (let* ((p (b-create-s64 dm))
+           (dv-p (c-calloc 1 8)) (ol (c-calloc 128 4)) (or-b (c-calloc 128 4)))
+      (if (or (= p 0) (= dv-p 0) (= ol 0) (= or-b 0))
+        (progn (if (not (= p 0)) (b-clap-destroy p) 0) (c-free or-b) (c-free ol) (c-free dv-p)
+               (chk (fx= 1 0) "slots64 alloc/create"))
+        (let ((act (b-clap-act p 48000.0 1 128)))
+          (if (not (fx= act 1))
+            (progn (b-clap-destroy p) (c-free or-b) (c-free ol) (c-free dv-p)
+                   (chk (fx= 1 0) "slots64 activate"))
+            (let* ((s32 (c-clap-set-off p 32 0.11)) (s47 (c-clap-set-off p 47 0.22)) (s63 (c-clap-set-off p 63 0.33))
+                   (g32 (b-clap-pget p 32 dv-p)) (v32 (ffi-read-f64 dv-p 0))
+                   (g47 (b-clap-pget p 47 dv-p)) (v47 (ffi-read-f64 dv-p 0))
+                   (g63 (b-clap-pget p 63 dv-p)) (v63 (ffi-read-f64 dv-p 0))
+                   (e1 (chk (and (fx= s32 1) (fx= s47 1) (fx= s63 1) (fx= g32 1) (fx= g47 1) (fx= g63 1)
+                                 (f64-near v32 0.11) (f64-near v47 0.22) (f64-near v63 0.33)) "slots 32/47/63 readback"))
+                   ;; Turn on voices 0 & 1 together in one batch callback (kind=5: nid=1 key=60 & nid=2 key=64)
+                   (on01 (b-clap-proc-evs p ol or-b 5 2 0 1 60 0.8 0))
+                   (e2 (chk (and (fx= on01 1) (= (c-clap-act-mask p) 3)) "voices 0 & 1 active in one batch"))
+                   ;; Fault-inject ring_push_n on Note Off -> bit 0 preserved across 2 more chunks, then drains!
+                   (_ (b-set-fail-rp 1))
+                   (off0 (b-clap-proc-evs p ol or-b 1 1 1 1 60 0.0 0))
+                   (pm0 (c-clap-pend-mask p))
+                   (fk1 (b-clap-proc-evs p ol or-b 0 0 0 0 0 0.0 0)) (pm1 (c-clap-pend-mask p))
+                   (fk2 (b-clap-proc-evs p ol or-b 0 0 0 0 0 0.0 0)) (pm2 (c-clap-pend-mask p))
+                   (_ (b-set-fail-rp 0))
+                   (clr (b-clap-proc-evs p ol or-b 0 0 0 0 0 0.0 0))
+                   (e3 (chk (and (fx= off0 1) (= pm0 1) (fx= fk1 1) (= pm1 1) (fx= fk2 1) (= pm2 1)
+                                 (fx= clr 1) (= (c-clap-pend-mask p) 0) (= (c-clap-act-mask p) 2)) "ring_push_n fault mask preservation"))
+                   ;; Hostile streams (mode 0 overshoot, mode 1 INT64_MAX wrap)
+                   (hs0 (b-clap-hostile p 0 0)) (hl0 (b-clap-hostile p 0 1))
+                   (hs1 (b-clap-hostile p 1 0)) (hl1 (b-clap-hostile p 1 1))
+                   (g32b (b-clap-pget p 32 dv-p)) (v32b (ffi-read-f64 dv-p 0))
+                   (e4 (chk (and (fx= hs0 0) (fx= hl0 0) (fx= hs1 0) (fx= hl1 0)
+                                 (fx= g32b 1) (f64-near v32b 0.11)) "hostile streams fail closed"))
+                   (_ (b-clap-deact p))
+                   (e5 (slots64-held p))
+                   (_ (b-clap-destroy p))
+                   (fails (fx+ (fx+ e1 e2) (fx+ (fx+ e3 e4) e5))))
+              (c-free or-b) (c-free ol) (c-free dv-p)
+              fails))))))
+
+  ;; Run Test B over a caller-owned 4 KiB descriptor block freed after the plugin is destroyed.
+  (def test-clap-slots64 () -> i64 (!io !ffi)
+    (let ((dm (c-calloc 1 4096)))
+      (if (= dm 0)
+        (chk (fx= 1 0) "slots64 descriptor alloc")
+        (let ((r (test-clap-slots64-on dm))) (c-free dm) r))))
+
+)

@@ -1,0 +1,223 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_clap_cases_a.aln -- Loadable CLAP plugin W1/W3/W5 suite and block-split helpers.
+
+(module plugin_shim.plugin_shim_driver_clap_cases_a
+  (import plugin_shim.plugin_shim_driver_clap_native :only (b-clap-act b-clap-close b-clap-deact b-clap-desc-id b-clap-destroy b-clap-open b-clap-pget b-clap-pt2v b-clap-reset s-clap-process))
+  (import plugin_shim.plugin_shim_driver_common :only (all-finite-2 chk f64-near popcnt-u64 stereo-energy))
+  (import plugin_shim.plugin_shim_driver_events :only (b-clap-create b-clap-flush1 b-clap-pause-race b-clap-pinfo b-clap-proc-audio b-clap-proc-evs mk-note proc-events proc-new proc-outs))
+  (import plugin_shim.plugin_shim_driver_state :only (b-clap-load b-clap-ms-new b-clap-save))
+  (export test-clap-so fill-zigzag chan-at same-frames calls)
+
+  ;; W1 16-cycle activate/in-place/data64-reject/deactivate loop.
+  (def- w1-cycle-loop ((p int) (bl int) (br int) (cm int) (cyc i64)) -> i64 (!io !ffi)
+    (if (fx>= cyc 16)
+      0
+      (let* ((a-ok (fx= (b-clap-act p 48000.0 1 512) 1))
+             (_ (ffi-memset bl 0 1024)) (_ (ffi-memset br 0 1024))
+             (_ (ffi-write-f32 bl 0 1.0)) (_ (ffi-write-f32 br 0 -1.0))
+             (_ (ffi-write-u64 cm 0 3))
+             (st1 (b-clap-proc-audio p 256 bl br bl br cm 0))
+             (cm1 (ffi-read-u64 cm 0))
+             (v0 (ffi-read-f32 bl 0)) (v1 (ffi-read-f32 br 0))
+             (nz (and (or (f64> v0 0.0) (f64< v0 0.0)) (or (f64> v1 0.0) (f64< v1 0.0))))
+             (st64 (b-clap-proc-audio p 64 bl br bl br cm 1))
+             (_ (b-clap-deact p))
+             (e (chk (and a-ok (fx= st1 1) (= cm1 0) nz (fx= st64 0)) "W1 cycle in-place + data64 reject")))
+        (if (fx= e 0) (w1-cycle-loop p bl br cm (fx+ cyc 1)) 1))))
+
+  ;; Input frame i: a fixed zigzag with no short period.
+  (def fill-zigzag ((l int) (r int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-f32 l (fx* i 4) (f64- (f64/ (f64 (fxmod (fx* i 37) 101)) 101.0) 0.5))
+             (ffi-write-f32 r (fx* i 4) (f64- (f64/ (f64 (fxmod (fx* i 53) 103)) 103.0) 0.5))
+             (fill-zigzag l r (fx+ i 1) n))))
+  (def chan-at ((m int) (k i64)) -> int !ffi (ffi-ptr-add m (fx* k 1024)))
+  ;; Frames in which two stereo buffers have the same bits.
+  (def same-frames ((a int) (b int) (c int) (d int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n) acc
+      (same-frames a b c d (fx+ i 1) n
+        (if (and (fx= (ffi-read-u32 a (fx* i 4)) (ffi-read-u32 c (fx* i 4))) (fx= (ffi-read-u32 b (fx* i 4)) (ffi-read-u32 d (fx* i 4)))) (fx+ acc 1) acc))))
+  ;; Processes consecutive calls of the given sizes from frame i on, all in one activation.
+  (def calls ((p int) (sizes (list i64)) (i i64) (il int) (ir int) (ol int) (or-b int)) -> bool !ffi
+    (or (null sizes)
+        (let* ((n (car sizes)) (from (lambda ((b int)) -> int (+ b (fx* i 4)))))
+          (and (fx= (b-clap-proc-audio p n (funcall from il) (funcall from ir) (funcall from ol) (funcall from or-b) (ffi-null-ptr) 0) 1)
+               (calls p (cdr sizes) (fx+ i n) il ir ol or-b)))))
+  (def- filtered ((p int) (sizes (list i64)) (il int) (ir int) (ol int) (or-b int)) -> bool !ffi
+    (let* ((a (b-clap-act p 48000.0 1 512)) (ok (calls p sizes 0 il ir ol or-b))) (b-clap-deact p) (and (fx= a 1) ok)))
+  ;; The kernel takes 128 frames at most, so the plugin cuts a longer call. It sounds the same as calls that need no cut.
+  (def- w1-blocks ((p int)) -> i64 (!io !ffi)
+    (let ((m (c-calloc 2048 4)))
+      (if (= m 0) (chk nil "W1 blocks alloc")
+        (let* ((il (chan-at m 0)) (ir (chan-at m 1)) (l (chan-at m 2)) (r (chan-at m 3)) (l2 (chan-at m 4)) (r2 (chan-at m 5))
+               (_ (fill-zigzag il ir 0 256)) (short (filtered p (list 100 100 56) il ir l r)) (last (stereo-energy l r 200 256 0.0))
+               (long (filtered p (list 256) il ir l2 r2)) (n1 (same-frames l r l2 r2 0 256 0))
+               (_ (ffi-memset l2 0 2048)) (odd (filtered p (list 27 229) il ir l2 r2)) (n2 (same-frames l r l2 r2 0 256 0)))
+          (c-free m)
+          (chk (and short long odd (f64> last 0.01) (fx= n1 256) (fx= n2 256)) (cat "W1 long call in blocks: " (str n1) " and " (str n2) " of 256 frames"))))))
+
+  ;; Plays n frames into l and r from frame i on, with a note that starts at frame `at-frame` of the call, or without one when that is negative.
+  (def- clap-part ((p int) (i i64) (n i64) (at-frame i64) (l int) (r int)) -> bool !ffi
+    (let ((pb (proc-new)))
+      (if (= pb 0) nil
+        (progn
+          (proc-outs pb n (+ l (fx* i 4)) (+ r (fx* i 4)))
+          (if (fx>= at-frame 0) (progn (mk-note (ffi-ptr-add pb 224) 0 at-frame 7 0 60 0.8) (ffi-write-ptr pb 0 (ffi-ptr-add pb 224)) (proc-events pb pb 1)) 0)
+          (let ((st (s-clap-process p pb))) (c-free pb) (fx= st 1))))))
+  ;; A note at frame k of a call of 256 sounds the same as one at the start of a second call that begins there. The plugin is activated anew.
+  (def- clap-on ((p int)) -> bool !ffi (fx= (b-clap-act p 48000.0 1 256) 1))
+  (def- clap-note-same ((p int) (k i64) (m int)) -> bool !ffi
+    (let* ((l (chan-at m 0))
+           (r (chan-at m 1))
+           (l2 (chan-at m 2))
+           (r2 (chan-at m 3))
+
+           (one (and (clap-on p) (clap-part p 0 256 k l r)))
+           (_ (b-clap-deact p))
+           (two
+             (and (clap-on p)
+               (clap-part p 0 k -1 l2 r2)
+               (clap-part p k (fx- 256 k) 0 l2 r2)))
+           (_ (b-clap-deact p)))
+      (and one two (f64> (stereo-energy l r k 256 0.0) 0.00001) (f64< (stereo-energy l r 0 k 0.0) 0.0000000001) (fx= (same-frames l r l2 r2 0 256 0) 256))))
+  ;; In the first and in the second block of a call.
+  (def- clap-note-times ((p int)) -> i64 (!io !ffi)
+    (let ((m (c-calloc 1024 4)))
+      (if (= m 0) (chk nil "W3 note times alloc")
+        (let* ((_ (b-clap-deact p)) (a (clap-note-same p 64 m)) (b (clap-note-same p 168 m)) (on (b-clap-act p 48000.0 1 128)))
+          (c-free m) (chk (and a b (fx= on 1)) (cat "W3 notes inside a call: " (str a) " " (str b)))))))
+
+  ;; Verify W3 parameter slots 0..5 map to IDs 128..133.
+  (def- check-w3-slots ((p int) (cp int) (idp int) (s i64)) -> bool !ffi
+    (if (fx>= s 6)
+      t
+      (let ((ok (fx= (b-clap-pinfo p s cp idp) 1)))
+        (if (and ok (fx= (ffi-read-u32 idp 0) (fx+ 128 s)))
+          (check-w3-slots p cp idp (fx+ s 1))
+          nil))))
+
+  ;; Push 64 voices in 4 batches of 16 Note-On events.
+  (def- push-64-voices ((p int) (ol int) (or-b int) (b i64)) -> bool !ffi
+    (cond
+      ((fx>= b 4) t)
+      ((fx= (b-clap-proc-evs p ol or-b 3 16 0 (fx+ 1000 (fx* b 16)) (fx* b 16) 0.8 0) 1)
+       (push-64-voices p ol or-b (fx+ b 1)))
+      (t nil)))
+
+  ;; Drain 64 pending note-offs monotonically across 4 chunks.
+  (def- drain-4-steps ((p int) (ol int) (or-b int) (step i64) (prev-pop i64)) -> bool !ffi
+    (if (fx>= step 4)
+      t
+      (let* ((st (b-clap-proc-evs p ol or-b 0 0 0 0 0 0.0 0))
+             (cur (popcnt-u64 (c-clap-pend-mask p))))
+        (if (and (fx= st 1) (fx< cur prev-pop))
+          (drain-4-steps p ol or-b (fx+ step 1) cur)
+          nil))))
+
+  ;; Test A: Real loadable `.so` CLAP plugin (W1 biquad8, W5 freeverb, W3 synth64 + pause race).
+  (def test-clap-so ((so-path str)) -> i64 (!io !ffi)
+    (let* ((cnt-p (c-calloc 1 4)) (id-p (c-calloc 1 4)) (cm-p (c-calloc 1 8)) (dv-p (c-calloc 1 8))
+           (bl (c-calloc 256 4)) (br (c-calloc 256 4)) (il (c-calloc 128 4)) (ir (c-calloc 128 4))
+           (all-ok (not (or (= cnt-p 0) (= id-p 0) (= cm-p 0) (= dv-p 0) (= bl 0) (= br 0) (= il 0) (= ir 0))))
+           (h (if all-ok (b-clap-open so-path cnt-p) 0))
+           (nan-v (f64/ 0.0 0.0))
+           (u64-max 18446744069414584320) ;; computed below as 2^64 - 1
+           (all64 (+ u64-max 4294967295))
+           (e0 (chk (and all-ok (not (= h 0)) (fx= (ffi-read-u32 cnt-p 0) 3)) "fixture alloc + dlopen CLAP .so + 3 plugins")))
+      (if (not (fx= e0 0))
+        (progn (b-clap-close h) (c-free ir) (c-free il) (c-free br) (c-free bl) (c-free dv-p) (c-free cm-p) (c-free id-p) (c-free cnt-p) 1)
+        (let* (;; W1 biquad8
+               (id0 (b-clap-desc-id h 0))
+               (p1 (b-clap-create h id0))
+               (e1 (chk (and (equal id0 "org.alien.audio_rt.w1_biquad8") (not (= p1 0))
+                             (fx= (b-clap-act p1 nan-v 1 512) 0) (fx= (b-clap-act p1 0.1 1 512) 0)) "W1 create + bad SR reject"))
+               (e2 (if (fx= e1 0) (fx+ (w1-cycle-loop p1 bl br cm-p 0) (w1-blocks p1)) 1))
+               (_ (if (not (= p1 0)) (b-clap-destroy p1) 0))
+               ;; W5 freeverb
+               (id2 (b-clap-desc-id h 2))
+               (p5 (b-clap-create h id2))
+               (ms (b-clap-ms-new))
+               (e3
+                 (if (or (= p5 0) (= ms 0))
+                   (progn (if (not (= p5 0)) (b-clap-destroy p5) 0) (c-free ms) (chk (fx= 1 0) "W5 create + mem_stream"))
+                   (let* ((pi5 (b-clap-pinfo p5 0 cnt-p id-p))
+                          (_ (b-clap-flush1 p5 0 0.85))
+                          (g5a (b-clap-pget p5 0 dv-p)) (v5a (ffi-read-f64 dv-p 0))
+                          (sv5 (b-clap-save p5 ms))
+                          (off5 (c-clap-set-off p5 0 0.1))
+                          (tr5 (b-clap-load p5 ms 24))
+                          (g5b (b-clap-pget p5 0 dv-p)) (v5b (ffi-read-f64 dv-p 0))
+                          (tnan (b-clap-pt2v p5 0 "NaN" dv-p))
+                          (tinf (b-clap-pt2v p5 0 "inf" dv-p))
+                          (ld5 (b-clap-load p5 ms 0))
+                          (g5c (b-clap-pget p5 0 dv-p)) (v5c (ffi-read-f64 dv-p 0))
+                          (act5 (b-clap-act p5 48000.0 1 256))
+                          (fl5 (b-clap-flush1 p5 0 0.6))
+                          (g5d (b-clap-pget p5 0 dv-p)) (v5d (ffi-read-f64 dv-p 0))
+                          (_ (ffi-memset il 0 512)) (_ (ffi-memset ir 0 512))
+                          (_ (ffi-write-f32 il 0 1.0)) (_ (ffi-write-f32 ir 0 1.0))
+                          (pr5 (if (fx= act5 1) (b-clap-proc-audio p5 128 il ir bl br (ffi-null-ptr) 0) -1)))
+                     (if (fx= act5 1) (b-clap-deact p5) 0)
+                     (b-clap-destroy p5) (c-free ms)
+                     (chk (and (equal id2 "org.alien.audio_rt.w5_freeverb") (fx= pi5 1) (fx>= (ffi-read-u32 cnt-p 0) 4)
+                               (fx= g5a 1) (f64-near v5a 0.85) (fx= sv5 1) (fx= off5 1) (fx= tr5 0)
+                               (fx= g5b 1) (f64-near v5b 0.1) (fx= tnan 0) (fx= tinf 0)
+                               (fx= ld5 1) (fx= g5c 1) (f64-near v5c 0.85) (fx= act5 1) (fx= fl5 0) (fx= g5d 1) (f64-near v5d 0.6) (fx= pr5 1))
+                          "W5 flush + state save/trunc/restore + process"))))
+               ;; W3 synth64
+               (id1 (b-clap-desc-id h 1))
+               (p3 (b-clap-create h id1))
+               (w3-fails
+                 (if (= p3 0)
+                   (chk (fx= 1 0) "W3 create")
+                   (let* ((pi3 (b-clap-pinfo p3 0 cnt-p id-p))
+                          (act3 (b-clap-act p3 48000.0 1 128))
+                          (e4 (chk (and (equal id1 "org.alien.audio_rt.w3_synth64") (fx= pi3 1)
+                                        (fx= (ffi-read-u32 cnt-p 0) 6) (check-w3-slots p3 cnt-p id-p 0)
+                                        (fx= act3 1)) "W3 6 params + activate")))
+                     (if (not (fx= act3 1))
+                       (progn (b-clap-destroy p3) (if (fx= e4 0) 1 e4))
+                       (let* (;; Call 1: Note On
+                              (s3-1 (b-clap-proc-evs p3 bl br 1 1 0 100 60 0.9 0))
+                              (e5 (chk (and (fx= s3-1 1) (= (c-clap-act-mask p3) 1) (= (c-clap-pend-mask p3) 0)) "W3 Note On"))
+                              ;; Call 2: 300 automation events
+                              (s3-2 (b-clap-proc-evs p3 bl br 2 300 0 0 0 0.0 128))
+                              (en2 (stereo-energy bl br 0 128 0.0))
+                              (e6 (chk (and (fx= s3-2 1) (= (c-clap-act-mask p3) 1) (= (c-clap-pend-mask p3) 0)
+                                            (f64> en2 0.000001)) "W3 300 auto events keep held note alive"))
+                              ;; Call 3: 300 auto + Note Off at 300; Call 4: drain
+                              (s3-3 (b-clap-proc-evs p3 bl br 4 300 1 100 60 0.0 128))
+                              (pm3 (c-clap-pend-mask p3))
+                              (s3-4 (b-clap-proc-evs p3 bl br 0 0 0 0 0 0.0 0))
+                              (e7 (chk (and (fx= s3-3 1) (= pm3 1) (fx= s3-4 1)
+                                            (= (c-clap-pend-mask p3) 0) (= (c-clap-act-mask p3) 0)) "W3 Note Off @300 + drain"))
+                              ;; A Note Off past the 2,048 events that are looked at: every voice is let go, whatever the note
+                              (s3-5 (b-clap-proc-evs p3 bl br 1 1 0 100 60 0.9 0))
+                              (s3-6 (b-clap-proc-evs p3 bl br 4 2048 1 999 72 0.0 129))
+                              (pm-cap (c-clap-pend-mask p3))
+                              (s3-7 (b-clap-proc-evs p3 bl br 0 0 0 0 0 0.0 0))
+                              (e7b (chk (and (fx= s3-5 1) (fx= s3-6 1) (= pm-cap 1) (fx= s3-7 1)
+                                             (= (c-clap-pend-mask p3) 0) (= (c-clap-act-mask p3) 0)) "W3 Note Off past the scan limit"))
+                              ;; Call 5: 64 voices + 10,000-event burst + 4 monotonic drain steps
+                              (p64-ok (push-64-voices p3 bl br 0))
+                              (am64 (c-clap-act-mask p3))
+                              (s10k (b-clap-proc-evs p3 bl br 4 9999 1 1000 36 0.0 129))
+                              (pm64 (c-clap-pend-mask p3))
+                              (dr-ok (drain-4-steps p3 bl br 0 64))
+                              (e8 (chk (and p64-ok (= am64 all64) (fx= s10k 1) (= pm64 all64) dr-ok
+                                            (= (c-clap-pend-mask p3) 0) (= (c-clap-act-mask p3) 0)) "W3 64v + 10k burst + 4-step drain"))
+                              ;; NaN Note On velocity + reset + paused load-before-enter race
+                              (snan (b-clap-proc-evs p3 bl br 1 1 0 200 62 nan-v 0))
+                              (fin-ok (all-finite-2 bl br 0 128))
+                              (note-ok (fx= (clap-note-times p3) 0))
+                              (_ (b-clap-reset p3))
+                              (am-rst (c-clap-act-mask p3)) (pm-rst (c-clap-pend-mask p3))
+                              (race-st (b-clap-pause-race p3))
+                              (_ (b-clap-destroy p3))
+                              (e9 (chk (and note-ok (fx= snan 1) fin-ok (= am-rst 0) (= pm-rst 0) (fx= race-st 0)) "W3 NaN vel + reset + pause race")))
+                         (fx+ e4 (fx+ (fx+ e5 e6) (fx+ (fx+ e7 e7b) (fx+ e8 e9)))))))))
+               (_ (b-clap-close h))
+               (fails (fx+ (fx+ e1 e2) (fx+ e3 w3-fails))))
+          (c-free ir) (c-free il) (c-free br) (c-free bl) (c-free dv-p) (c-free cm-p) (c-free id-p) (c-free cnt-p)
+          fails))))
+
+)

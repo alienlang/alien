@@ -1,0 +1,218 @@
+;;; tests/audio_rt/plugin_shim/plugin_shim_driver_leaves_fp.aln -- Plugin leaves floating point and AUv3 buffer checks.
+
+(module plugin_shim.plugin_shim_driver_leaves_fp
+  (import plugin_shim.plugin_shim_driver_common :only (chk))
+  (export lf-all lf-sum lf-au-bufs lf-au-voices lf-au-hz lf-au-params lf-fp)
+
+  ;; ---- Plugin leaves called directly, with the CLAP _WIN32 copies beside them ----
+  ;; The leaves are the hidden Typed Alien-S object the adapters link, and the w32
+  ;; symbols come from a translation unit compiled with the Win32 inline leaves
+  ;; turned on, so the CLAP parity is between the two shipped implementations.
+  ;; The WASAPI plugin leaves get expected values, since the shim's own leaves
+  ;; are covered by windows/wasapi_leaf_s_test.aln.
+  ;; Layouts follow the headers, which the real C adapters pin with static
+  ;; assertions in the same link.
+
+  ;; Check `f` for every index below `n`, stopping at the first failure.
+  (def- lf-all-from ((i i64) (n i64) (f (fn (i64) bool !ffi))) -> bool !ffi
+    (cond ((fx>= i n) t) ((funcall f i) (lf-all-from (fx+ i 1) n f)) (t nil)))
+  (def lf-all ((n i64) (f (fn (i64) bool !ffi))) -> bool !ffi (lf-all-from 0 n f))
+
+  ;; Sum `f` over every index below `n`.
+  (def- lf-sum-from ((i i64) (n i64) (acc i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi
+    (if (fx>= i n) acc (lf-sum-from (fx+ i 1) n (fx+ acc (funcall f i)) f)))
+  (def lf-sum ((n i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi (lf-sum-from 0 n 0 f))
+
+  ;; The seventeen bit patterns the clamp grid crosses: quiet and signaling NaNs
+  ;; with payloads, both zeros, both infinities, subnormals and the finite ends.
+  (def- lf-grid () -> (list int)
+    (list 9221120237041090561 18443366373989024035 9218868437227405313 9223372036854775808 0
+          9218868437227405312 18442240474082181120 1 9223372036854775809 4607182418800017408
+          13830554455654793216 4598175219545276416 4621256167635550208 13849694754071117824
+          13845191154443747328 9218868437227405311 18442240474082181119))
+
+  ;; Total-order key of a bit pattern, where negative values count down from zero.
+  (def- lf-key ((b int)) -> int
+    (if (>= b 9223372036854775808) (- 0 (u64-and b 9223372036854775807)) b))
+
+  ;; Independent integer reference for the clamp. A NaN value takes the default, and
+  ;; a NaN bound simply doesn't bind, so no floating comparison decides anything.
+  (def- lf-ref-clamp ((v int) (lo int) (hi int) (df int)) -> int
+    (cond
+      ((> (u64-and v 9223372036854775807) 9218868437227405312) df)
+      ((and (<= (u64-and lo 9223372036854775807) 9218868437227405312) (< (lf-key v) (lf-key lo))) lo)
+      ((and (<= (u64-and hi 9223372036854775807) 9218868437227405312) (> (lf-key v) (lf-key hi))) hi)
+      (t v)))
+
+  ;; One clamp call against the reference, on bit patterns throughout.
+  (def- lf-clamp-ok ((v int) (lo int) (hi int) (df int)) -> bool !ffi
+    (= (f64->bits (lf-clamp (bits->f64 v) (bits->f64 lo) (bits->f64 hi) (bits->f64 df))) (lf-ref-clamp v lo hi df)))
+
+  ;; Signaling NaNs and subnormals must come back bit for bit without raising
+  ;; FE_INVALID. On x86-64 Linux the driver also sets DAZ and FTZ in MXCSR through
+  ;; the floating environment first, since a floating clamp would flush subnormals
+  ;; there while the integer one must not. A runtime zero divided by itself proves
+  ;; bit zero is the host FE_INVALID before the driver trusts a clear flag, except
+  ;; under Valgrind, which models neither exception raising nor DAZ and FTZ. The
+  ;; clamp grid and the clear flag still run there, for its memory checking.
+  (def- lf-snan ((tgt str) (vg bool)) -> bool !ffi
+    (let ((env (c-calloc 8 8)))
+      (if (= env 0)
+        nil
+        (let* ((x86 (equal tgt "x86-64-linux"))
+               (_ (c-fe-clear 1))
+               (pin (f64->bits (f64/ (ffi-read-f64 env 32) (ffi-read-f64 env 32))))
+               (pinned (and (not (= pin 0)) (or vg (not (fx= (c-fe-test 1) 0)))))
+               (got (if x86 (c-fe-get env) 0))
+               (old (ffi-read-i32 env 28))
+               (put (if x86 (progn (ffi-write-i32 env 28 (fxor old 32832)) (c-fe-set env)) 0))
+               (_ (c-fe-clear 1))
+               (sn (list 9218868437227405313 18442240474082181121 1 9223372036854775809
+                         4503599627370495 9227875636482146303))
+               (grid (lf-all 216 (lambda ((i i64)) -> bool
+                                   (let ((a (fx/ i 36)) (b (fx/ (mod i 36) 6)) (c (mod i 6)))
+                                     (lf-clamp-ok (nth a sn) (nth b sn) (nth c sn) (nth (mod (fx+ a b) 6) sn))))))
+               (extra (= (f64->bits (lf-clamp (bits->f64 9223372036854775809) 0.0 1.0 0.5)) 0))
+               (inv (c-fe-test 1))
+               (back (if x86 (progn (ffi-write-i32 env 28 old) (c-fe-set env)) 0)))
+          (c-free env)
+          (and pinned (fx= got 0) (fx= put 0) grid extra (fx= inv 0) (fx= back 0))))))
+
+  ;; Sample rates: only a rate inside the range rounds to an integer, and the Win32
+  ;; copy must agree on NaN, infinities, ties and the subnormal end.
+  (def- lf-rates () -> bool !ffi
+    (let ((srv (list (bits->f64 9221120237041090560) (bits->f64 18442240474082181120) (bits->f64 9218868437227405312)
+                     -1.0 0.0 0.5 0.9999999999 1.0 1.4999999999 1.5 44099.5 44100.0 44100.49999999999
+                     44100.5 48000.0 383999.5 384000.0 384000.00000000006 1.0e300 4.9e-324)))
+      (and (lf-all 20 (lambda ((i i64)) -> bool
+                        (let* ((v (nth i srv))
+                               (want (if (and (or (f64> v 1.0) (f64= v 1.0)) (or (f64< v 384000.0) (f64= v 384000.0))) (int (f64+ v 0.5)) 0)))
+                          (and (= (lf-clap-sr v) want) (= (w32-clap-sr v) want)))))
+           (fx= (lf-clap-sr 44100.5) 44101) (fx= (lf-clap-sr 384000.0) 384000) (fx= (lf-clap-sr 0.99) 0))))
+
+  ;; The f64 event fill refuses a short slice untouched, then writes every field of
+  ;; the 24-byte event, including NaN payloads, for each grid pattern.
+  (def- lf-fill-ev () -> bool !ffi
+    (let ((ev (c-calloc 1 24)))
+      (if (= ev 0)
+        nil
+        (let* ((_ (ffi-memset ev 165 24))
+               (short (and (fx= (lf-fill ev 23 7 9 1.0) 0) (fx= (fxand (ffi-read-u32 ev 0) 65535) 42405)))
+               (g (lf-grid))
+               (full (lf-all 17 (lambda ((i i64)) -> bool
+                                  (and (fx= (lf-fill ev 24 8589934591 -1 (bits->f64 (nth i g))) 1)
+                                       (fx= (fxand (ffi-read-u32 ev 0) 65535) 1) (fx= (fxshr (ffi-read-u32 ev 0) 16) 0)
+                                       (fx= (ffi-read-u32 ev 4) 4294967295) (fx= (ffi-read-u32 ev 8) 4294967295)
+                                       (fx= (ffi-read-u32 ev 12) 0) (= (ffi-read-u64 ev 16) (nth i g)))))))
+          (c-free ev)
+          (and short full)))))
+
+  ;; Pitch and velocity against the plain arithmetic, bit for bit.
+  (def- lf-midi () -> bool !ffi
+    (let ((hz (list 8.175798915643707 13.75 440.0 4186.009044809578 12543.853951415977 0.0 -1.5 1.0e308))
+          (srs (list -1 0 1 22050 44100 48000 96000 384000 4294967295)))
+      (and (lf-all 216 (lambda ((i i64)) -> bool
+                         (let* ((h (nth (fx/ i 27) hz)) (sr (nth (fx/ (mod i 27) 3) srs)) (dt (mod i 3))
+                                (want (if (and (not (fx= dt 0)) (fx> sr 0)) (f64/ h (f64 sr)) h)))
+                           (= (f64->bits (lf-pitch h sr dt)) (f64->bits want)))))
+           (lf-all-from -2 300 (lambda ((v i64)) -> bool
+                                 (= (f64->bits (lf-vel v)) (f64->bits (f64/ (f64 (fxand v 127)) 127.0)))))
+           (f64= (lf-vel 127) 1.0) (f64= (lf-vel 0) 0.0))))
+
+  ;; Every floating leaf: the full clamp grid, the signaling phase, then the rest.
+  (def lf-fp ((tgt str) (vg bool)) -> i64 (!io !ffi)
+    (let ((g (lf-grid)))
+      (chk (and (lf-all 83521 (lambda ((i i64)) -> bool
+                                (lf-clamp-ok (nth (fx/ i 4913) g) (nth (fx/ (mod i 4913) 289) g)
+                                             (nth (fx/ (mod i 289) 17) g) (nth (mod i 17) g))))
+                (lf-snan tgt vg) (lf-midi) (lf-rates) (lf-fill-ev))
+           "plugin leaves clamp, sNaN and DAZ/FTZ, pitch, velocity, sample rate, event fill")))
+
+  ;; AUv3 input validation and output preparation. A bad later buffer must leave the
+  ;; earlier one exactly as the host gave it, since the render can't half-commit.
+  (def lf-au-bufs () -> bool !ffi
+    (let ((m (c-calloc 1 256)))
+      (if (= m 0)
+        nil
+        (let* ((dummy (ffi-ptr-add m 128)) (s0 (ffi-ptr-add m 160)) (s1 (ffi-ptr-add m 192))
+               (_ (ffi-write-i32 m 0 1)) (_ (ffi-write-i32 m 4 16)) (_ (ffi-write-ptr m 8 dummy))
+               (_ (ffi-write-i32 m 16 1)) (_ (ffi-write-i32 m 20 16)) (_ (ffi-write-ptr m 24 dummy))
+               (ok (fx= (lf-au-check m 32 2 16) 1))
+               (_ (ffi-write-ptr m 24 (ffi-null-ptr)))
+               (null-data (fx= (lf-au-check m 32 2 16) 0))
+               (_ (ffi-write-ptr m 24 dummy)) (_ (ffi-write-i32 m 20 12))
+               (short-bytes (fx= (lf-au-check m 32 2 16) 0))
+               (_ (ffi-write-i32 m 20 16))
+               (short-slice (and (fx= (lf-au-check m 16 2 16) 0) (fx= (lf-au-check m 32 33 16) 0)))
+               (out (ffi-ptr-add m 64)) (ptrs (ffi-ptr-add m 96))
+               (_ (ffi-write-ptr ptrs 0 s0)) (_ (ffi-write-ptr ptrs 8 s1))
+               (_ (ffi-write-i32 out 0 1)) (_ (ffi-write-i32 out 16 1))
+               (_ (ffi-write-i32 out 20 8)) (_ (ffi-write-ptr out 24 dummy))
+               (atomic (and (fx= (lf-au-prep out 32 ptrs 16 2 16) 0)
+                            (= (ffi-read-ptr out 8) 0) (fx= (ffi-read-u32 out 4) 0)))
+               (_ (ffi-write-i32 out 20 16))
+               (prep (and (fx= (lf-au-prep out 32 ptrs 8 2 16) 0) (fx= (lf-au-prep out 32 ptrs 16 2 16) 1)
+                          (= (ffi-read-ptr out 8) s0) (fx= (ffi-read-u32 out 4) 16))))
+          (c-free m)
+          (and ok null-data short-bytes short-slice atomic prep)))))
+
+  ;; The sixty-fifth voice steals the oldest one, and a freed voice wins over age.
+  (def lf-au-voices () -> bool !ffi
+    (let ((vb (c-calloc 1 792)))
+      (if (= vb 0)
+        nil
+        (let* ((fill (lf-all 64 (lambda ((i i64)) -> bool
+                                  (let ((v (lf-au-alloc vb 792 64)))
+                                    (and (fx= v i) (fx= (lf-au-commit vb 792 v (fxand i 127)) 1))))))
+               (steal (fx= (lf-au-alloc vb 792 64) 0))
+               (_ (lf-au-commit vb 792 0 99))
+               (next (fx= (lf-au-alloc vb 792 64) 1))
+               (_ (ffi-write-u64 vb 0 (u64-and (ffi-read-u64 vb 0) 18446744073709420543)))
+               (freed (fx= (lf-au-alloc vb 792 64) 17)))
+          (c-free vb)
+          (and fill steal next freed)))))
+
+  ;; All 128 MIDI frequencies bit for bit, and near the equal-tempered value the
+  ;; math library computes, so a wrong table can't hide behind its own pattern.
+  (def lf-au-hz () -> bool !ffi
+    (let ((b12 (list 4620792183673502038 4621065866467184239 4621355823286651681 4621663021835835236
+                     4621988487361335931 4622333306074090172 4622698628774497769 4623085674693111295
+                     4623495735559704718 4623930179914301440 4624390457674549410 4624878104974686490)))
+      (lf-all 128 (lambda ((k i64)) -> bool
+                    (let* ((got (lf-au-midi-hz k)) (hz (bits->f64 got)))
+                      (and (= got (+ (nth (mod k 12) b12) (* (fx/ k 12) 4503599627370496)))
+                           (not (f64> (c-fabs (f64- hz (f64* 440.0 (c-pow 2.0 (f64/ (f64 (fx- k 69)) 12.0)))))
+                                  (f64* 1.0e-11 hz)))))))))
+
+  ;; AUv3 parameter set and get: clamping, NaN to the default, a missing id, the
+  ;; count sentinel past 64, and short slices that must touch nothing.
+  (def lf-au-params () -> bool !ffi
+    (let ((m (c-calloc 1 1024)))
+      (if (= m 0)
+        nil
+        (let* ((pm (ffi-ptr-add m 800)) (out (ffi-ptr-add m 960))
+               (_ (ffi-write-i32 pm 0 10)) (_ (ffi-write-f64 pm 16 -2.0))
+               (_ (ffi-write-f64 pm 24 4.0)) (_ (ffi-write-f64 pm 32 0.5))
+               (_ (ffi-write-i32 pm 40 20)) (_ (ffi-write-f64 pm 64 1.0)) (_ (ffi-write-f64 pm 72 0.25))
+               (_ (ffi-write-u64 m 688 6172840429334713770))
+               (sentinel (and (fx= (lf-au-pset m 696 pm 80 65 999 1.5) 0)
+                              (= (ffi-read-u64 m 688) 6172840429334713770)
+                              (fx= (lf-au-pget m 696 pm 80 65 999 out 8) 0)))
+               (short (and (fx= (lf-au-pset m 695 pm 80 2 10 1.5) 0)
+                           (fx= (lf-au-pget m 687 pm 80 2 10 out 8) 0)
+                           (fx= (lf-au-pget m 696 pm 80 2 10 out 7) 0)))
+               (_ (ffi-memset (ffi-ptr-add m 688) 0 8))
+               (round (and (fx= (lf-au-pset m 696 pm 80 2 10 2.25) 1)
+                           (fx= (lf-au-pget m 696 pm 80 2 10 out 8) 1) (f64= (ffi-read-f64 out 0) 2.25)
+                           (= (ffi-read-u64 m 688) 1)))
+               (hi (and (fx= (lf-au-pset m 696 pm 80 2 10 (bits->f64 9218868437227405312)) 1)
+                        (progn (lf-au-pget m 696 pm 80 2 10 out 8) (f64= (ffi-read-f64 out 0) 4.0))))
+               (lo (and (fx= (lf-au-pset m 696 pm 80 2 10 (bits->f64 18442240474082181120)) 1)
+                        (progn (lf-au-pget m 696 pm 80 2 10 out 8) (f64= (ffi-read-f64 out 0) -2.0))))
+               (nan (and (fx= (lf-au-pset m 696 pm 80 2 10 (bits->f64 9221120237041090560)) 1)
+                         (progn (lf-au-pget m 696 pm 80 2 10 out 8) (f64= (ffi-read-f64 out 0) 0.5))))
+               (missing (fx= (lf-au-pget m 696 pm 80 2 777 out 8) 0)))
+          (c-free m)
+          (and sentinel short round hi lo nan missing)))))
+
+)
