@@ -3120,11 +3120,11 @@
          (_restore (hyg-replace path edited orig)))
     r))
 
-;; Bind a template in the AArch64 runner's cfg-regression let*.
+;; Bind a template in the AArch64 runner's make-ctx let*, where idx is in scope.
 (def- hyg-acr-probe (repo cmd env-base tmpl) -> (vec any) (!io !fs !exec !try)
-  (let ((anchor "(let* ((sh-pair (or (parse-shard-spec (get opts \"shard\")) (cons 0 1))))"))
+  (let ((anchor "(let* ((qemu (resolve-qemu (get opts \"qemu\")))"))
     (hyg-acr-edit repo cmd env-base "tests/acr/run-acr-a64-tests.aln" anchor
-      (cat "(let* ((probe (len `" tmpl ")) (sh-pair (or (parse-shard-spec (get opts \"shard\")) (cons 0 1))))"))))
+      (cat "(let* ((probe (len `" tmpl ")) (qemu (resolve-qemu (get opts \"qemu\")))"))))
 
 ;; Verify check-test-hygiene follows the compiler's explicit vector quasiquote templates (`__xa_vec_lit` elements are
 ;; walked one by one): an unquoted fixture lookup after a leading quasiquote or unquote element is active and its
@@ -4127,6 +4127,202 @@
               (not (fx= (at r-p3 0) 0)) (s/contains (at r-p3 2) "verifiability results missing"))
          "update-bench-docs fails closed on partial stdlib/verif state while skipping absent scratch roots" f1)))
 
+;; Stub compiler, CLI and qemu for the AArch64 unit-pool checks, returning their directory. The compiler writes
+;; whatever ELF path it's given, the CLI passes or fails the CFG fixture by mode, and qemu either reports the
+;; fixture named by its binary or sleeps after recording its pid, so the signal check knows exactly what to look for.
+(def- a64-stub-tools ((tdir str)) -> str (!fs !exec)
+  (let* ((dir (sh/path-join tdir "a64pool"))
+         (_mk (sh/mkdir-p dir))
+         (comp (sh/path-join dir "compiler"))
+         (cli (sh/path-join dir "alien"))
+         (qemu (sh/path-join dir "qemu-aarch64")))
+    (write-file comp
+      (cat "#!/bin/sh\n"
+           "while [ $# -gt 0 ]; do if [ \"$1\" = --out-elf ]; then printf stub > \"$2\"; fi; shift; done\n"
+           "exit 0\n"))
+    (write-file cli
+      (cat "#!/bin/sh\n"
+           "if [ \"$A64_STUB_MODE\" = fail ]; then echo 'FAIL stub cli'; exit 1; fi\n"
+           "prev=; for a in \"$@\"; do if [ \"$prev\" = --file ]; then b=${a##*/}; echo \"PASS ${b%.aln} stub\"; exit 0; fi; prev=$a; done\n"
+           "echo 'PASS t_w11a_cfg_http_tls stub'\n"
+           "echo 'PASS t12_links_supervisor stub'\n"))
+    (write-file qemu
+      (cat "#!/bin/sh\n"
+           "if [ \"$A64_STUB_MODE\" = sleep ]; then echo $$ > \"$A64_MARKERS/$$\"; exec sleep 30; fi\n"
+           "if [ \"$A64_STUB_MODE\" = wait ]; then sleep 30 >/dev/null 2>&1 </dev/null & echo $! > \"$A64_MARKERS/$!\"; sleep 1; fi\n"
+           "if [ \"$A64_STUB_MODE\" = nolog ]; then rm -f ${1%/*}/log; fi\n"
+           "case $A64_STUB_MODE:$1 in readonly:*t01*O1*) chmod 555 ${1%/*} ;; esac\n"
+           "if [ \"$A64_STUB_MODE\" = prero ]; then sleep 0.5; for d in ${1%/*}/../u0*; do if [ ! -e \"$d/log\" ]; then chmod 555 \"$d\"; break; fi; done; fi\n"
+           "b=${1##*/}; b=${b%_a64}; echo \"PASS ${b%_O*} stub\"\n"))
+    (sh/chmod "755" comp)
+    (sh/chmod "755" cli)
+    (sh/chmod "755" qemu)
+    dir))
+
+;; The runner argv shared by the pool checks, with stub tools from dir.
+(def- a64-runner-argv ((alien-run str) (dir str)) -> (list str)
+  (list alien-run "--lib-dir" "lib" "tests/acr/run-acr-a64-tests.aln" "--qemu" (sh/path-join dir "qemu-aarch64")
+        "--acr-compiler" (sh/path-join dir "compiler") "--cli" (sh/path-join dir "alien")))
+
+;; A shell harness that SIGTERMs the whole process group of a sleeping parallel run six times over, which is
+;; what a supervisor or `timeout` does. Several passes matter here: one pass can slip through by timing, while
+;; a pool that dies on its broken capture pipe leaves units or scratch behind on essentially every pass.
+(def- a64-sigterm-script () -> str
+  (cat "#!/bin/sh\n"
+       "root=$1; shift\n"
+       "for pass in 1 2 3 4 5 6; do\n"
+       "  markers=$root/markers$pass; tmp=$root/sigtmp$pass\n"
+       "  mkdir -p \"$markers\" \"$tmp\"\n"
+       "  TMPDIR=$tmp A64_STUB_MODE=sleep A64_MARKERS=$markers setsid \"$@\" >\"$tmp.out\" 2>&1 &\n"
+       "  top=$!\n"
+       "  n=0; while [ $n -lt 100 ] && [ -z \"$(ls \"$markers\")\" ]; do sleep 0.2; n=$((n + 1)); done\n"
+       "  sleep 1\n"
+       "  [ -n \"$(ls \"$markers\")\" ] || { echo NO-UNITS; kill -KILL -$top; exit 0; }\n"
+       "  kill -TERM -$top\n"
+       "  n=0\n"
+       "  while [ $n -lt 100 ]; do\n"
+       "    left=\n"
+       "    for f in \"$markers\"/*; do kill -0 \"$(cat \"$f\")\" 2>/dev/null && left=1; done\n"
+       "    [ -z \"$(ls \"$tmp\")\" ] || left=1\n"
+       "    [ -z \"$left\" ] && break\n"
+       "    sleep 0.1; n=$((n + 1))\n"
+       "  done\n"
+       "  if [ -n \"$left\" ]; then echo \"LEFT pass=$pass tmp=$(ls \"$tmp\")\"; exit 0; fi\n"
+       "done\n"
+       "echo CLEAN\n"))
+
+
+;; One acceptance scenario: SIGKILL the pool while units run or during the handover, or SIGTERM the
+;; launcher or the runner. CLEAN means no recorded qemu or leaked pid, no pool process, and no scratch within 2 s.
+(def- a64-scenario-script () -> str
+  (cat
+       "#!/bin/sh\n"
+       "kind=$1; tmp=$2; markers=$3; shift 3\n"
+       "mkdir -p \"$tmp\" \"$markers\"\n"
+       "mode=sleep; case $kind in handover|rc|gone) mode=wait ;; esac\n"
+       "TMPDIR=$tmp A64_STUB_MODE=$mode A64_MARKERS=$markers setsid \"$@\" >\"$tmp.out\" 2>&1 &\n"
+       "top=$!\n"
+       "n=0; pool=\n"
+       "while [ $n -lt 100 ] && [ -z \"$pool\" ]; do pool=$(pgrep -f \"a64-pool.sh 4 $tmp\" | head -1); sleep 0.1; n=$((n + 1)); done\n"
+       "[ -n \"$pool\" ] || { echo NO-POOL; exit 0; }\n"
+       "owner=$(ps -o ppid= -p $pool | tr -d ' ')\n"
+       "n=0; while [ $n -lt 100 ] && [ -z \"$(ls \"$markers\")\" ]; do sleep 0.1; n=$((n + 1)); done\n"
+       "case $kind in\n"
+       "  running) sleep 1; kill -KILL $pool ;;\n"
+       "  handover) kill -STOP $pool; sleep 2; ls $tmp/*/units-*/*/rc >/dev/null 2>&1 || { echo NO-RC; kill -KILL $pool; exit 0; }; kill -KILL $pool ;;\n"
+       "  rc) n=0; while [ $n -lt 200 ] && ! ls $tmp/*/units-*/*/rc >/dev/null 2>&1; do sleep 0.02; n=$((n + 1)); done; ls $tmp/*/units-*/*/rc >/dev/null 2>&1 || { echo NO-RC; kill -KILL $top; exit 0; }; kill -KILL $pool ;;\n"
+       "  gone) wrapper=$(pgrep -f \"$tmp/.*a64-pool.sh unit\" | head -1); kill -STOP $wrapper; kill -KILL $pool; rm -rf $tmp/*/units-*/*u001*; sleep 2; kill -CONT $wrapper ;;\n"
+       "  launcher) sleep 1; kill -TERM $top ;;\n"
+       "  runner) sleep 1; kill -TERM $owner ;;\n"
+       "esac\n"
+       "n=0\n"
+       "while [ $n -lt 20 ]; do\n"
+       "  left=\n"
+       "  for f in \"$markers\"/*; do kill -0 \"$(cat \"$f\")\" 2>/dev/null && left=1; done\n"
+       "  pgrep -f \"$tmp/.*a64-pool\" >/dev/null && left=1\n"
+       "  [ -z \"$(ls \"$tmp\")\" ] || left=1\n"
+       "  [ -z \"$left\" ] && break\n"
+       "  sleep 0.1; n=$((n + 1))\n"
+       "done\n"
+       "if [ -z \"$left\" ]; then echo CLEAN; else echo \"LEFT kind=$kind tmp=$(ls \"$tmp\") procs=$(pgrep -f \"$tmp\" | tr '\\n' ' ')\"; fi\n"
+       "wait $top 2>/dev/null; exit 0\n"))
+
+;; The AArch64 unit pool end to end with stub tools: repeated process-group SIGTERM leaves no units, unit
+;; logs can't be overwritten by the summary when stdout is a regular file, a CFG-only pass exits 0, and a
+;; failing unit still counts alongside a passing one.
+(def- run-a64-pool-group ((alien str) (alien-run str) (tdir str) env-base (fail i64)) -> i64 (!io !fs !exec !try)
+  (if (not (sh/dir-p "/proc"))
+    (progn (print "[SKIP] AArch64 unit pool checks: /proc not available") fail)
+    (let* ((dir (a64-stub-tools tdir))
+           (base (a64-runner-argv alien-run dir))
+           (bins (list "--jobs" "4" "--unit" "u001-t01_basic_ping_pong" "--unit" "u002-t01_basic_ping_pong"
+                       "--unit" "u006-t03_forced_budget1_stress" "--unit" "u012-t10_pool_fsgsbase_churn"))
+           (cfg (sh/exec-env env-base (append base (list "--jobs" "4" "--unit" "cfg-o1-t_w11a_cfg_http_tls")) ""))
+           (f1 (chk (and (fx= (at cfg 0) 0) (s/contains (at cfg 1) "[PASS] t_w11a_cfg_http_tls"))
+                    "AArch64 pool: a passing CFG-only run exits 0" fail))
+           (t0 (sys-time-ns))
+           (one (sh/exec-env env-base (append base (list "--jobs" "4" "--unit" "u001-t01_basic_ping_pong")) ""))
+           (one-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (f1b (chk (and (fx= (at one 0) 0) (fx< one-ms 2000))
+                     (cat "AArch64 pool: one stub unit finishes in " (str one-ms) " ms, under 2 seconds") f1))
+           (bad (sh/exec-env (append env-base (list (cons "A64_STUB_MODE" "fail")))
+                  (append base (list "--jobs" "4" "--unit" "u001-t01_basic_ping_pong" "--unit" "u016-t12_links_supervisor")) ""))
+           (f2 (chk (and (fx= (at bad 0) 1) (s/contains (at bad 1) "PASS=1 FAIL=1"))
+                    "AArch64 pool: a failing unit isn't lost beside a passing one" f1b))
+           ;; The redirect check runs a directly compiled runner, with no alien-run pipe to hide offset clashes.
+           (direct (sh/path-join dir "runner"))
+           (built (sh/exec-env env-base
+                    (list alien "--lib-dir" "lib" "--lib-dir" "tests/acr" "--file" "tests/acr/run-acr-a64-tests.aln"
+                          "--out-elf" direct) ""))
+           (out (sh/path-join dir "redirected.log"))
+           (redir (sh/exec-env env-base
+                    (append (list "/bin/sh" "-c" "out=$1; shift; exec \"$@\" >\"$out\" 2>&1" "_" out direct
+                                  "--qemu" (sh/path-join dir "qemu-aarch64")
+                                  "--acr-compiler" (sh/path-join dir "compiler")
+                                  "--cli" (sh/path-join dir "alien")) bins) ""))
+           (text (sh/read-file-or out ""))
+           (f3 (chk (and (fx= (at built 0) 0) (fx= (at redir 0) 0) (s/contains text "[INFO] Preflight:")
+                         (s/contains text "t01_basic_ping_pong [aarch64 O1]")
+                         (s/contains text "t03_forced_budget1_stress") (s/contains text "t10_pool_fsgsbase_churn")
+                         (s/contains text "PASS=4 FAIL=0"))
+                    "AArch64 pool: regular-file stdout keeps every log and the summary" f2))
+           (script (sh/path-join dir "sigterm.sh"))
+           (_ws (write-file script (a64-sigterm-script)))
+           (_ch (sh/chmod "755" script))
+           (sig (sh/exec-env env-base
+                  (append (list "/bin/sh" script dir) base bins) ""))
+           (f4 (chk (s/contains (at sig 1) "CLEAN")
+                    "AArch64 pool: process-group SIGTERM leaves no units or scratch (6 passes)" f3))
+           (ro (sh/exec-env (append env-base (list (cons "A64_STUB_MODE" "readonly")))
+                 (append base (list "--work-dir" (sh/path-join dir "ro-work")) bins) ""))
+           (_cw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" (sh/path-join dir "ro-work")) ""))
+           (f5 (chk (and (fx= (at ro 0) 1) (s/contains (at ro 1) "PASS=3 FAIL=1")
+                         (s/contains (at ro 1) "t10_pool_fsgsbase_churn"))
+                    "AArch64 pool: an unwritable unit folder fails only its own unit" f4))
+           (kscript (sh/path-join dir "scenario.sh"))
+           (_kw (write-file kscript (a64-scenario-script)))
+           (_kc (sh/chmod "755" kscript))
+           (missing (sh/exec-env (append env-base (list (cons "A64_STUB_MODE" "nolog")))
+                      (append base (list "--jobs" "4" "--unit" "u001-t01_basic_ping_pong")) ""))
+           (f6 (chk (and (fx= (at missing 0) 0) (s/contains (at missing 1) "PASS=1 FAIL=0"))
+                    "AArch64 pool: a missing log file doesn't change a passing result" f5))
+           (running (sh/exec-env env-base
+                      (append (list "/bin/sh" kscript "running" (sh/path-join dir "run-tmp") (sh/path-join dir "run-markers")) base bins) ""))
+           (f7 (chk (s/contains (at running 1) "CLEAN")
+                    "AArch64 pool: SIGKILL while units run leaves 0 processes after 2 seconds" f6))
+           (hand (sh/exec-env env-base
+                   (append (list "/bin/sh" kscript "handover" (sh/path-join dir "hand-tmp") (sh/path-join dir "hand-markers")) base
+                           (list "--jobs" "4" "--unit" "u001-t01_basic_ping_pong")) ""))
+           (f8 (chk (s/contains (at hand 1) "CLEAN")
+                    "AArch64 pool: SIGKILL during the handover leaves 0 processes after 2 seconds" f7))
+           (rckill (sh/exec-env env-base
+                     (append (list "/bin/sh" kscript "rc" (sh/path-join dir "rc-tmp") (sh/path-join dir "rc-markers")) base
+                             (list "--jobs" "4" "--unit" "u001-t01_basic_ping_pong")) ""))
+           (f8b (chk (s/contains (at rckill 1) "CLEAN")
+                     "AArch64 pool: SIGKILL right after rc appears leaves 0 processes after 2 seconds" f8))
+           (prero (sh/exec-env (append env-base (list (cons "A64_STUB_MODE" "prero")))
+                    (append base (list "--work-dir" (sh/path-join dir "prero-work") "--jobs" "2" "--unit" "u001-t01_basic_ping_pong" "--unit" "u002-t01_basic_ping_pong" "--unit" "u006-t03_forced_budget1_stress" "--unit" "u012-t10_pool_fsgsbase_churn")) ""))
+           (_pw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" (sh/path-join dir "prero-work")) ""))
+           (f8c (chk (and (fx= (at prero 0) 1) (s/contains (at prero 1) "PASS=3 FAIL=1"))
+                     "AArch64 pool: a folder unwritable before its unit starts doesn't hide healthy results" f8b))
+           (wide (sh/exec-env env-base (append base (list "--jobs" "32" "--unit" "u001-t01_basic_ping_pong" "--unit" "u002-t01_basic_ping_pong" "--unit" "u006-t03_forced_budget1_stress" "--unit" "u008-t05_monitor_crash_isolation" "--unit" "u009-t06_first_class_bclos" "--unit" "u010-t07_multicore_mn_scale" "--unit" "u012-t10_pool_fsgsbase_churn" "--unit" "u013-t11_dirty_io_nonblocking" "--unit" "u015-t31_acr_shm_ring_dio" "--unit" "u017-t13_tcp_epoll_reactor" "--unit" "u018-t14_kill_during_io" "--unit" "u019-t15_acr_par_future" "--unit" "u020-t_pmap_adopted_capture" "--unit" "u021-t16_acr_http" "--unit" "u022-t17_acr_net_udp_dns_v6" "--unit" "u023-t18_acr_proc_readline" "--unit" "u024-t19_acr_bugs_regress" "--unit" "u025-t_bug_m4_acr_concurrency" "--unit" "u027-t20_acr_dist_nodes" "--unit" "u028-t21_acr_tls_https" "--unit" "u029-t22_acr_wave_t7_types" "--unit" "u030-t21_tc_lifetime_stress" "--unit" "u031-t24_acr_kill_handles_http_regress" "--unit" "u032-t25_reactor_dio_handoff" "--unit" "u033-t26_acr_strict_libs" "--unit" "u034-t27_recv_match_tco" "--unit" "u035-t28_acr_tls_ca_p256" "--unit" "u036-t_huntlib_supervisor" "--unit" "u037-t_huntlib_net_dns" "--unit" "u038-t_huntlib_http" "--unit" "u039-t_huntlib_tls" "--unit" "u040-t_hunta64_guard_frame" "--unit" "u041-t29_acr_ws_https" "--unit" "u042-t30_acr_dist_v2" "--unit" "u043-t_hunt2a_kill_io_hang" "--unit" "u044-t_hunt2a_kill_read_hang" "--unit" "u045-t_hunt2b_http_te_token" "--unit" "u046-t_hunt2b_tls_empty_ca" "--unit" "u047-t_hunt2b_tls_sni_crlf" "--unit" "u048-t_hunt2b_tls_san_ipv6_dns")) ""))
+           (f8d (chk (and (fx= (at wide 0) 0) (s/contains (at wide 1) "PASS=40 FAIL=0"))
+                     "AArch64 pool: --jobs 32 finishes 40 stub units without hanging" f8c))
+           (dollar (sh/exec-env env-base (append base (list "--work-dir" (sh/path-join dir "a64$test")) bins) ""))
+           (f8e (chk (and (fx= (at dollar 0) 0) (s/contains (at dollar 1) "PASS=4 FAIL=0"))
+                     "AArch64 pool: a dollar sign in --work-dir isn't expanded" f8d))
+           (gone (sh/exec-env env-base
+                   (append (list "/bin/sh" kscript "gone" (sh/path-join dir "gone-tmp") (sh/path-join dir "gone-markers")) base
+                           (list "--jobs" "4" "--unit" "u001-t01_basic_ping_pong")) ""))
+           (f8f (chk (s/contains (at gone 1) "CLEAN")
+                     "AArch64 pool: a deleted unit folder after pool death doesn't leak its child" f8e))
+           (launch (sh/exec-env env-base
+                     (append (list "/bin/sh" kscript "launcher" (sh/path-join dir "launch-tmp") (sh/path-join dir "launch-markers")) base bins) ""))
+           (runr (sh/exec-env env-base
+                   (append (list "/bin/sh" kscript "runner" (sh/path-join dir "runner-tmp") (sh/path-join dir "runner-markers")) base bins) "")))
+      (chk (and (s/contains (at launch 1) "CLEAN") (s/contains (at runr 1) "CLEAN"))
+           "AArch64 pool: SIGTERM to the launcher or the runner leaves 0 processes" f8f))))
+
 ;; Entry point creating an isolated scratch directory and executing the CLI/tool regression groups.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
@@ -4215,7 +4411,8 @@
              (f50p (hyg-group alien-run tdir "hyg_paths" env-base f50a))
              (f50b (hyg-group alien-run tdir "hyg_acr" env-base f50p))
              (f50 (hyg-group alien-run tdir "hyg_acr_tbl" env-base f50b))
-             (f50m (run-mt-ci-selection-checks alien-run tdir env-base f50))
+             (f50c (run-a64-pool-group alien alien-run tdir env-base f50))
+             (f50m (run-mt-ci-selection-checks alien-run tdir env-base f50c))
              (f51 (run-lean-emit-prelude-conflict-checks alien-lean tdir env-base f50m))
              (f51w (run-win64-compare-checks alien-run tdir env-base f51))
              (f51a (run-win64-bench-args-checks alien-run env-base f51w))
