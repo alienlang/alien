@@ -840,10 +840,10 @@
 
 ;; AlienOS PAL core, lifecycle (zero pthread or worker-pool symbols), HW probes, and deferred zero-worker
 ;; future/force overrides (no worker-pool dispatch/spawn path; par_run, pmap_vec, and pfold share the sequential
-;; loops in xa_air_rt_w2_par_pool.aln via (impl (alienos (progn)) ...)). Stored as a quoted AST list so its forms
-;; add zero string bytes to compiler .data and are evaluated only when targeting alienos.
+;; loops in xa_air_rt_w2_par_pool.aln via (impl (alienos (progn)) ...)). Packed, so its forms take no compiler .bss and
+;; are rebuilt only when targeting alienos.
 (def- xa-air-rt-pal-alienos-defs ()
-  '(
+  (xa-air-rt-packed '(
     (routine "rt_alienos_pal_set_ctx"((ctx i64))->(i64)(attrs noguard no-tc)($x14(== ctx 0)-1)(call-void"rt_lib_lock_acquire")($x11(!=(load-acq i64(i64->ptr(sym-addr"rt_lib_init_state"))0)0)(call-void"rt_lib_lock_release")(ret -1))(let-mv((old i64)(ok b1))(cas i64(i64->ptr(sym-addr"rt_aos_pal_ctx"))0 0 ctx)(call-void"rt_lib_lock_release")(ret(if ok 0 -1))))
     (routine "rt_aos_tc_get"()->(i64)(attrs noguard no-tc)(let((ctx i64(load-acq i64(i64->ptr(sym-addr"rt_aos_pal_ctx"))0))(sp ptr(alloca 8)))(ret(call-ext-raw"alienos_pal_tc_get"0 ctx(ptr->i64 sp)))))
     (routine "rt_aos_tc_set"((tc i64))->(i64)(attrs noguard no-tc)(let((ctx i64(load-acq i64(i64->ptr(sym-addr"rt_aos_pal_ctx"))0))(sp ptr(alloca 8)))(ret(call-ext-raw"alienos_pal_tc_set"0 ctx(ptr->i64 sp)tc))))
@@ -892,7 +892,7 @@
     (routine "rt_w1f_media_hw_flags"()->(i64)(attrs noguard no-tc)(impl(x86-64(let*((p ptr(i64->ptr(sym-addr"rt_media_hw_flags")))(cur i64(load-acq i64 p 0)))($x14(!= cur 0)cur)($x9(v(call"rt_media_hw_probe"0))(store-rel i64 p 0 v)(ret v))))(portable(ret 1))))
     (routine "rt_b_future"((thunk val))->(val)($x11(!=(and(val->i64 thunk)7)4)(call-void"rt_err_notfn")(ret(nil)))($x9(fp(call"rt_alloc"24))($x45 fp 0 6320)($x45 fp 16 1)(call-void"rt_rem_slot"(+ fp 8)(val->i64 thunk))(ret(i64->val(or fp 5)))))
     (routine "rt_b_force"((fut val))->(val)($x9(w(val->i64 fut))($x11(or(!=(and w 7)5)(!=(and($x6(- w 5)0)248)176))(call-void"rt_fatal_str"(data"rt_d_w2p_msg_not_fut"))(ret(nil)))($x9(st(load-acq i64(i64->ptr(- w 5))16))($x14(== st 0)(load val(i64->ptr(- w 5))8))(if(== st 2)(let((av ptr(alloca 8)))(store val av 0(load val(i64->ptr(- w 5))8))(call-void"rt_b_error"1 av)(ret(nil))))(let*((th val(load val(i64->ptr(- w 5))8))(res val(call"rt_w2p_try_fresh_arena"th))(rp ptr(i64->ptr(-(val->i64 res)5)))(tag val(load val rp 16))(payload val(load val rp 24))(ok i64(call"rt_w2p_is_ok_sym"tag))(sv val(if(!= ok 0)payload(if(==(and(val->i64 payload)7)2)payload(call"rt_b_format_sexp"payload))))(fobj0 i64(-(val->i64 fut)5)))(call-void"rt_rem_slot"(+ fobj0 8)(val->i64 sv))($x48 fobj0 16(if(!= ok 0)0 2))($x14(!= ok 0)sv)(let((av ptr(alloca 8)))(store val av 0 sv)(call-void"rt_b_error"1 av)(ret(nil)))))))
-  ))
+  )))
 
 ;; Return all AlienOS PAL override routines (lazy when `lazy-p` is non-nil, else eagerly expanded).
 (def xa-air-rt-pal-alienos-routines-opt (lazy-p)
