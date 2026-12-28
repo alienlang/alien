@@ -278,8 +278,33 @@ jobs:
             chmod +x build/alien-compiler build/alien build/alien-run
           else
             echo "[INFO] docs-fast: exact cold-toolchain cache miss; bootstrapping fresh tools from HEAD"
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq build-essential
+            # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+            # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+            # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+            get() {
+              local o=$1; shift
+              sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+                -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+            }
+            copy_sources() {
+              sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+                sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                  -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+            }
+            apt_install() {
+              local d=/var/lib/apt/ci-main o='' known=''
+              if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+                echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+                o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+                if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                  echo 'apt: that failed too, using the original sources without a time limit'
+                  o=''
+                  [ -n "$known" ] || sudo apt-get update -qq
+                fi
+              fi
+              sudo apt-get $o install -y -qq "$@"
+            }
+            apt_install build-essential
             make -j"$(nproc)" bootstrap
           fi
           export PATH="$PWD/build:$PATH"
@@ -532,8 +557,33 @@ jobs:
 
       - name: Install C compiler
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential
 
       - name: Check whether exact-hash cold docs-toolchain cache entry already exists (lookup-only)
         id: cold-docs-lookup
@@ -732,8 +782,33 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential bubblewrap clang lld llvm qemu-user strace unzip xz-utils zstd \
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential bubblewrap clang lld llvm qemu-user strace unzip xz-utils zstd \
             gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           ./tools/scripts/setup-deps.sh --check || true
           command -v qemu-aarch64
@@ -966,8 +1041,33 @@ jobs:
 
       - name: Install host tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang gdb llvm qemu-user strace zstd
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential clang gdb llvm qemu-user strace zstd
           command -v qemu-aarch64
 
       - name: Download Linux x86-64 toolchain
@@ -1025,8 +1125,33 @@ jobs:
 
       - name: Install host tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential clang llvm qemu-user strace zstd
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential clang llvm qemu-user strace zstd
           command -v qemu-aarch64
 
       - name: Download Linux x86-64 toolchain
@@ -1079,8 +1204,33 @@ jobs:
 
       - name: Install host tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq build-essential util-linux valgrind zstd
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install build-essential util-linux valgrind zstd
 
       - name: Download Linux x86-64 toolchain
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1749,8 +1899,33 @@ jobs:
       # No checkout: the sources are the assembled build/xa_*_all.aln files in the archive.
       - name: Install host tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install zstd
 
       - name: Download Linux x86-64 toolchain
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1831,8 +2006,33 @@ jobs:
 
       - name: Install host C/C++ toolchain
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq gcc g++ make
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install gcc g++ make
 
       - name: Run stock and ACR static ELFs natively on ARM64 silicon
         shell: bash
@@ -2402,8 +2602,33 @@ jobs:
 
       - name: Install host tools
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd
+          # Same text in every job. A stalled mirror costs one or two minutes: a download with a time limit, then one from the main
+          # Ubuntu archive with its own copy of the sources and its own index. If both fail, the plain commands finish the work
+          # without a limit; the sources and the index they use were never changed. An index that was read is not read again.
+          get() {
+            local o=$1; shift
+            sudo timeout -k 5 60 apt-get -q -o APT::Update::Error-Mode=any -o Acquire::http::Timeout=10 \
+              -o Acquire::https::Timeout=10 -o Acquire::Retries=1 $o "$@"
+          }
+          copy_sources() {
+            sudo rm -rf "$1" && sudo mkdir -p "$1/lists/partial" && sudo cp -rLp /etc/apt "$1/etc" &&
+              sudo find "$1/etc" -type f \( -name '*.list' -o -name '*.sources' -o -name '*mirrors*.txt' \) \
+                -exec sed -i "s#//azure\.#//#g; s#/etc/apt/#$1/etc/#g" {} +
+          }
+          apt_install() {
+            local d=/var/lib/apt/ci-main o='' known=''
+            if ! { get '' update && known=1 && get '' -y -d install "$@"; }; then
+              echo 'apt: download failed or was too slow, trying the main Ubuntu archive'
+              o="-o Dir::Etc=$d/etc -o Dir::State::lists=$d/lists"
+              if ! { copy_sources "$d" && get "$o" update && get "$o" -y -d install "$@"; }; then
+                echo 'apt: that failed too, using the original sources without a time limit'
+                o=''
+                [ -n "$known" ] || sudo apt-get update -qq
+              fi
+            fi
+            sudo apt-get $o install -y -qq "$@"
+          }
+          apt_install zstd
 
       - name: Download Linux x86-64 toolchain
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

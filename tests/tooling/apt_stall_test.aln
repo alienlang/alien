@@ -1,0 +1,226 @@
+#!/usr/bin/env alien-run
+;;; tests/tooling/apt_stall_test.aln -- The package steps of the CI workflow survive a stalled mirror
+;;;
+;;; Nine jobs of .github/workflows/multi-target.yml carry the same shell functions around `apt_install`. The test checks
+;;; that each copy is the reviewed text, by its digest, that its call can fail the step, and that no other job calls apt
+;;; itself. The cases then show that the text does what it should, with a stand-in for sudo that plays apt-get against the
+;;; regional mirror and the main archive and counts seconds instead of waiting. What it knows about apt was measured with the
+;;; real one: apt asks a silent archive again until it answers, a plain `update` that gets no answer ends with 0 and one
+;;; that gets errors with 100, and an `update` drops the index of an archive that the sources no longer name.
+;;; Usage: ./tests/tooling/apt_stall_test.aln
+
+(import crypto :as crypto)
+(import sh :as sh)
+(import str :as s)
+
+;; SHA-256 of the reviewed functions, without the indentation of their first line. A new text needs a review first.
+(def- helper-pin () -> str
+  "f8e6a85c4943706d8f4a4ea7e234fdb3fcb2d2ab6455865f3b251b416a17a18b")
+
+;; Jobs that carry the functions, in the order of the workflow.
+(def- copy-jobs () -> (list str)
+  (list "docs-fast" "cold-bootstrap-x64" "core-and-mt" "linux-acr" "linux-acr-a64" "linux-perf-guard-opt-hot" "arm-host-crossbuild"
+        "linux-aarch64" "win64-stock-crossbuild"))
+
+;; Jobs that may call apt-get directly, because a digest of their whole text is pinned elsewhere.
+(def- plain-jobs () -> (list str)
+  (list "bootstrap-and-crossbuild" "linux-domain-suites" "lean-provenance-gate" "ci-summary"))
+
+;; The stand-in for sudo. AZURE and MAIN hold the second from which the archive answers, then the seconds for the index and
+;; for the packages. There `x` is an error at once and `s` one silent connection. A fourth word is the second from which the
+;; index is an error. The archive in use is the mirror as long as one source names it. Without a limit apt gives up after
+;; 1000 s. The file `unsafe` tells that the sources below /etc/apt were changed or that a time limit could end dpkg.
+(def- sudo-text () -> str
+  "#!/usr/bin/env bash
+limit=0; timed=
+if [ \"$1\" = timeout ]; then limit=$4; timed=1; shift 4; fi
+set -- \"${@//\\/etc\\/apt/$LAB/apt}\"; set -- \"${@//\\/var\\/lib\\/apt\\/ci-main/$LAB/ci-main}\"
+[ \"$1\" = apt-get ] || exec \"$@\"
+diff -r \"$LAB/before\" \"$LAB/apt\" > /dev/null || : > \"$LAB/unsafe\"
+etc=$LAB/apt; lists=$LAB/lists; args=\" $* \"; now=$(cat \"$LAB/now\"); host=main; spec=$MAIN
+for a; do case $a in Dir::Etc=*) etc=${a#*=} ;; Dir::State::lists=*) lists=${a#*=} ;; esac; done
+files=$(grep -rhos --include='*.list' --include='*.sources' 'mirror+file:[^ ]*' \"$etc\" | cut -d: -f2)
+if grep -rqs --include='*.list' --include='*.sources' --include='*.txt' '//azure\\.' \"$etc/sources.list\" \"$etc/sources.list.d\" $files
+then host=azure; spec=$AZURE; fi
+spend() {
+  if [ \"$limit\" -gt 0 ]; then
+    if [ \"$1\" -gt \"$limit\" ]; then echo $((now + limit)) > \"$LAB/now\"; exit 124; fi
+    limit=$((limit - $1))
+  fi
+  now=$((now + $1)); echo \"$now\" > \"$LAB/now\"
+}
+load() {
+  n=$1
+  case \"$n$args\" in x*) exit 100 ;; s*http::Timeout=10*) n=11 ;; s*) n=31 ;; esac
+  if [ \"$now\" -lt \"$from\" ]; then
+    if [ \"$limit\" = 0 ] && [ $((from - now)) -gt 1000 ]; then spend 1000; exit \"$2\"; fi
+    spend $((from - now))
+  fi
+  spend \"$n\"
+}
+set -- $spec; from=$1
+case \"$args\" in
+  *' update '*)
+    [ \"$now\" -lt \"${4:-99999}\" ] || exit 100
+    case \"$args\" in *Error-Mode=any*) bad=100 ;; *) bad=0 ;; esac
+    load \"$2\" \"$bad\"; rm -f \"$lists\"/index.*; : > \"$lists/index.$host\" ;;
+  *)
+    [ -f \"$lists/index.$host\" ] || exit 100
+    case \"$args\" in *' nosuch '*) exit 100 ;; esac
+    if [ ! -f \"$LAB/debs\" ]; then load \"$3\" 100; echo \"$host\" > \"$LAB/debs\"; fi
+    case \"$args\" in *' -d '*) ;; *) [ -z \"$timed\" ] || : > \"$LAB/unsafe\"; cp \"$LAB/debs\" \"$LAB/installed\" ;; esac ;;
+esac
+")
+
+;; Runs the step in a new $LAB and prints its exit code, the archive the packages came from, the seconds and `unsafe` if
+;; that file exists. A key ring below /etc/apt has a hard link.
+(def- lab-text () -> str
+  "set -eu
+rm -rf \"$LAB\"; mkdir -p \"$LAB/lists\" \"$LAB/apt/sources.list.d\" \"$LAB/apt/keyrings\"; cd \"$LAB/apt\"; echo 0 > ../now
+echo \"deb mirror+file:$LAB/apt/apt-mirrors.txt noble main\" > sources.list
+echo 'URIs: http://azure.archive.ubuntu.com/ubuntu/ https://azure.ports.ubuntu.com/' > sources.list.d/ubuntu.sources
+printf 'http://azure.archive.ubuntu.com/ubuntu/\\tpriority:1\\nhttp://archive.ubuntu.com/ubuntu/\\tpriority:2\\n' > apt-mirrors.txt
+echo 'key //azure. //azure.' > ../key; ln ../key keyrings/a.gpg; echo '//azure.' > sources.list.d/a.list.ci.orig
+cp -a . ../before; rc=0; bash \"$STEP\" > ../log 2>&1 || rc=$?
+out=none; [ ! -f ../installed ] || out=$(cat ../installed)
+diff -r ../before . > /dev/null && [ keyrings/a.gpg -ef ../key ] || : > ../unsafe
+echo \"$rc $out $(cat ../now)$([ ! -f ../unsafe ] || echo ' unsafe')\"
+")
+
+;; Rows are (name mirror main-archive packages wanted).
+(def- cases () -> (list (list str))
+  (list (list "healthy mirror" "0 2 6" "0 2 6" "zstd" "0 azure 8")
+        (list "one silent connection for the index" "0 s 6" "0 2 6" "zstd" "0 azure 17")
+        (list "one package that stops halfway" "0 2 s" "0 2 6" "zstd" "0 azure 13")
+        (list "mirror silent for 330 s" "330 2 6" "0 2 6" "zstd" "0 main 68")
+        (list "mirror silent for 990 s" "990 2 6" "0 2 6" "zstd" "0 main 68")
+        (list "the same with two installs in one step" "990 2 6" "0 2 6" "zstd\napt_install make" "0 main 130")
+        (list "slow packages, main archive gone" "0 2 70" "0 x x" "zstd" "0 azure 132")
+        (list "slow packages, main archive silent" "0 2 70" "9999 2 6" "zstd" "0 azure 192")
+        (list "slow packages, index gone later, main archive without packages" "0 2 70 30" "0 2 x" "zstd" "0 azure 134")
+        (list "slow index, main archive without packages" "0 70 6" "0 2 x" "zstd" "0 azure 138")
+        (list "both silent for 200 s" "200 2 6" "200 2 6" "zstd" "0 azure 208")
+        (list "both silent for good" "9999 2 6" "9999 2 6" "zstd" "100 none 1120")
+        (list "both answer with errors" "0 x x" "0 x x" "zstd" "100 none 0")
+        (list "unknown package" "0 2 6" "0 2 6" "zstd nosuch" "100 none 4")))
+
+;; Faults that the cases must report even if someone pins them. Rows are (name old new).
+(def- faults () -> (list (list str))
+  (list (list "a time limit for the install itself" " -d install" " install") (list "a failed install passes" "apt_install() {\n" "apt_install() {\n  set +e\n")
+        (list "an unset variable" "known=''" "known") (list "both archives share one index" " -o Dir::State::lists=$d/lists" "")
+        (list "the index is read again although it is there" "[ -n \"$known\" ] || " "")))
+
+;; The step runs like in the jobs, with one more command behind the call. First of rows, in order, whose outcome with the functions text differs from the wanted one, or nil. Prints when say.
+(def- first-miss ((dir str) (text str) (rows (list (list str))) (say bool)) -> (? str) (!io !fs !exec)
+  (if (null rows)
+    nil
+    (let* ((row (car rows)) (step (cat dir "/step")) (lab (cat dir "/lab")))
+      (write-file step (cat "set -euo pipefail\n" text "apt_install " (nth 3 row) "\ntrue\n"))
+      (let* ((r (sh/exec-cmd (list "env" (cat "PATH=" dir "/bin:/usr/bin:/bin") (cat "LAB=" lab) (cat "STEP=" step) (cat "AZURE=" (nth 1 row))
+                                   (cat "MAIN=" (nth 2 row)) "bash" "-c" (lab-text)) ""))
+             (got (s/trim (cat (at r 1) (at r 2)))))
+        (if (equal got (nth 4 row))
+          (progn (if say (print (cat "[OK] " (car row) ": " got)) nil) (first-miss dir text (cdr rows) say))
+          (cat (car row) ": got `" got "`, want `" (nth 4 row) "`"))))))
+
+;; Number of faults that no case reports.
+(def- check-faults ((dir str) (text str) (rows (list (list str))) (fails i64)) -> i64 (!io !fs !exec)
+  (if (null rows)
+    fails
+    (let* ((row (car rows)) (bad (s/replace-all text (nth 1 row) (nth 2 row)))
+           (seen (and (not (equal bad text)) (not (null (first-miss dir bad (cases) nil))))))
+      (if seen (print (cat "[OK] reported: " (car row))) (print-err (cat "[FAIL] not reported: " (car row))))
+      (check-faults dir text (cdr rows) (if seen fails (fx+ fails 1))))))
+
+;; Line l without its first n characters when they are blank. A line that is indented less stays as it is.
+(def- dedent ((l str) (n i64)) -> str
+  (if (and (fx>= (len l) n) (s/blank-p (sub l 0 n))) (sub l n (len l)) l))
+
+;; Text of the copy that lines start with, up to its call of apt_install, and the lines from there on.
+(def- take-copy ((lines (list str)) (n i64) (acc (list str))) -> (pair str (list str))
+  (if (or (null lines) (s/starts-with (s/trim (car lines)) "apt_install "))
+    (cons (string-join (reverse acc) "") lines)
+    (take-copy (cdr lines) n (cons (cat (dedent (car lines) n) "\n") acc))))
+
+;; The command that lines start with, joined over its `\` line ends and without a comment, and the lines after it.
+(def- take-call ((lines (list str)) (acc str)) -> (pair str (list str))
+  (cond
+    ((null lines) (cons acc nil))
+    ((s/ends-with (car lines) "\\") (take-call (cdr lines) (cat acc (sub (car lines) 0 (fx- (len (car lines)) 1)))))
+    (t (cons (cat acc (car (s/split-str (car lines) " #"))) (cdr lines)))))
+
+;; True when x from i on holds only blanks and the characters of package names and versions, so no operator can hide a failure.
+(def- plain-words-p ((x str) (i i64)) -> bool
+  (or (fx>= i (len x)) (and (s/contains "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 +-._=:~" (sub x i (fx+ i 1))) (plain-words-p x (fx+ i 1)))))
+
+;; True when one of words, after a blank in place of each mark in marks, runs apt.
+(def- calls-apt-p ((x str) (marks (list str))) -> bool
+  (if (pairp marks)
+    (calls-apt-p (s/replace-all x (car marks) " ") (cdr marks))
+    (let ((w (cat " " (s/replace-all (s/replace-all x "\t" " ") "bin/apt" " apt") " ")))
+      (or (s/contains w " apt ") (s/contains w " apt-get ") (s/contains w "apt_install")))))
+
+;; Everything wrong with the package steps in lines, in front of bad. jobs are those that still have to carry a copy. tail tells
+;; whether the step so far may ignore a failure (`soft`), has its copy (`copy`) or neither.
+(def- problems ((lines (list str)) (job str) (jobs (list str)) (tail str) (bad (list str))) -> (list str)
+  (if (null lines)
+    (if (null jobs) (reverse bad) (reverse (cons (cat "no copy, or not in this order: " (string-join jobs " ")) bad)))
+    (let* ((l (car lines)) (x (s/trim l)) (rest (cdr lines)) (soft (s/contains x "continue-on-error: true")))
+      (cond
+        ((s/starts-with x "# Same text in every job.")
+         (let* ((r (take-copy lines (fx- (len l) (len (s/trim-left l))) nil)) (c (take-call (cdr r) "")) (h (crypto/sha256-hex (car r)))
+                (why (cond ((not (equal h (helper-pin))) (cat "the functions changed; review them, then set helper-pin to " h))
+                           ((not (plain-words-p (car c) 0)) (cat "more than package names in: " (s/trim (car c))))
+                           ((equal tail "soft") "the step may ignore a failure") ((or (null jobs) (not (equal job (car jobs)))) "a copy that copy-jobs does not name here"))))
+           (problems (cdr c) job (if (null jobs) nil (cdr jobs)) "copy" (if (null why) bad (cons (cat job ": " why) bad)))))
+        ((or (equal x "") (s/starts-with x "#")) (problems rest job jobs tail bad))
+        ((and (s/starts-with l "  ") (not (s/starts-with l "   ")) (not (equal job (car (s/split-char x 58)))))
+         (problems lines (car (s/split-char x 58)) jobs "" bad))
+        ((and (not (member job (plain-jobs))) (calls-apt-p x (list ";" "|" "&" "(" ")" "{" "}" "\"" "'" "`" "$")))
+         (problems rest job jobs tail (cons (cat job ": calls apt without the functions: " x) bad)))
+        ((and soft (equal tail "copy")) (problems rest job jobs tail (cons (cat job ": the step may ignore a failure") bad)))
+        ((or soft (and (s/starts-with x "set +e") (not (equal tail "copy")))) (problems rest job jobs "soft" bad))
+        (t (problems rest job jobs (if (s/starts-with l "      - ") "" tail) bad))))))
+
+;; Changed workflows. Rows are (name workflow bad): only those with bad may have a problem.
+(def- workflows ((yml str)) -> (list any)
+  (let* ((zstd "          apt_install zstd\n") (head "        run: |\n          # Same text") (i (string-find yml "# Same text" 0)) (j (string-find yml "make -j" i))
+         (call (lambda ((new str)) -> str (s/replace-all yml zstd (cat "          " new "\n")))) (step (lambda ((new str)) -> str (s/replace-all yml head new))))
+    (list (list "versions, an architecture and a comment" (call "apt_install zstd=1.5.5-1 \\\n            libc6:arm64 # both") nil)
+          (list "another step that may fail" (cat yml "\n  other:\n    steps:\n      - run: 'true'\n        continue-on-error: true\n") nil)
+          (list "changed functions" (s/replace-all yml "timeout -k 5 60" "timeout -k 5 90") t) (list "a job without its copy" (cat (sub yml 0 i) (sub yml j (len yml))) t)
+          (list "a call whose failure is ignored" (call "apt_install zstd || true") t) (list "the same on the next line" (call "apt_install zstd \\\n            || true") t)
+          (list "a call as a condition" (call "if apt_install zstd; then :; fi") t) (list "a second call" (call "apt_install zstd\n          apt_install make || true") t)
+          (list "a step that may fail" (step (cat "        continue-on-error: true\n" head)) t)
+          (list "set +e before the functions" (step "        run: |\n          set +e\n          # Same text") t)
+          (list "apt in one more job" (cat yml "\n  other: # one more\n    steps:\n      - run: sudo apt install -y zstd\n") t))))
+
+;; Number of rows of workflows that are judged wrongly.
+(def- check-workflows ((yml str) (rows (list any)) (fails i64)) -> i64 !io
+  (if (null rows)
+    fails
+    (let* ((row (car rows)) (new (nth 1 row)) (bad (pairp (problems (s/split-lines new) "" (copy-jobs) "" nil))) (ok (and (not (equal new yml)) (equal bad (nth 2 row)))))
+      (if ok (print (cat (if bad "[OK] reported: " "[OK] accepted: ") (car row))) (print-err (cat "[FAIL] judged wrongly: " (car row))))
+      (check-workflows yml (cdr rows) (if ok fails (fx+ fails 1))))))
+
+;; Run the cases and the faults with the functions text in a new folder. Number of failures.
+(def- check-text ((text str)) -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "apt-stall"
+    (lambda (dir)
+      (sh/mkdir-p (cat dir "/bin"))
+      (write-file (cat dir "/bin/sudo") (sudo-text))
+      (sh/chmod "755" (cat dir "/bin/sudo"))
+      (let ((miss (first-miss dir text (cases) t)))
+        (if (null miss)
+          (check-faults dir text (faults) 0)
+          (progn (print-err (cat "[FAIL] " miss)) 1))))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((yml (read-file ".github/workflows/multi-target.yml")) (bad (problems (s/split-lines yml) "" (copy-jobs) "" nil)))
+    (cond
+      ((pairp bad) (print-err (cat "[FAIL] " (string-join bad "; "))) 1)
+      ((null (sh/which "bash")) (print "[SKIP] apt_stall_test: bash not found") 0)
+      (t
+       (let* ((i (string-find yml "# Same text" 0)) (indent (fx- i (fx+ 1 (s/last-index-of (sub yml 0 i) "\n"))))
+              (text (car (take-copy (s/split-lines (sub yml (fx- i indent) (len yml))) indent nil))))
+         (if (fx= (fx+ (check-workflows yml (workflows yml) 0) (check-text text)) 0) (progn (print "APT_STALL_PASSED") 0) 1))))))
