@@ -1,0 +1,29 @@
+;;; tests/media/webp_anim_enc_mods/boundaries_refusals_cum_dur.aln -- Cumulative duration INT32_MAX ceiling checks.
+
+(module webp_anim_enc_mods.boundaries_refusals_cum_dur
+  (import result :as res)
+  (import image :as img)
+  (import webp_anim_enc :as anim)
+  (import webp_anim_enc_mods.fixtures :only (mk-solid-rgba))
+  (export test-cum-dur)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Cumulative duration boundary and budget/negative refusal tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds n copies of a 1x1 frame with duration d, plus a final frame with duration d-last.
+  (def- mk-dur-frames ((im img/Image) (n i64) (d i64) (acc (list anim/AnimFrameSpec))) -> (list anim/AnimFrameSpec)
+    (if (fx<= n 0)
+      acc
+      (mk-dur-frames im (fx- n 1) d (cons (anim/anim-frame-spec im 0 0 d nil nil nil 75) acc))))
+
+  ;; Tests cum_dur == 2147483647 pass vs 2147483648 refuse.
+  (def test-cum-dur () -> i64
+    (let* ((im1 (mk-solid-rgba 1 1 10 20 30 255))
+           (opts (anim/webp-anim-enc-default-opts 1 1))
+           ;; 128 * 16777215 = 2147483520; + 127 = 2147483647 (INT32_MAX).
+           (ok-frs (mk-dur-frames im1 128 16777215 (list (anim/anim-frame-spec im1 0 0 127 nil nil nil 75))))
+           (bad-frs (mk-dur-frames im1 128 16777215 (list (anim/anim-frame-spec im1 0 0 128 nil nil nil 75)))))
+      (fx+ (match (anim/webp-encode-anim ok-frs opts) ((res/Err _) 1) ((res/Ok _) 0))
+           (match (anim/webp-encode-anim bad-frs opts) ((res/Err _) 0) ((res/Ok _) 1)))))
+)

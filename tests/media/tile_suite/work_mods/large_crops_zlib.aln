@@ -1,0 +1,33 @@
+;;; tests/media/tile_suite/work_mods/large_crops_zlib.aln -- Fixed-Huffman zero-zlib stream builder for tile_suite.work.
+
+(module tile_suite.work_mods.large_crops_zlib
+  (export make-zero-zlib)
+  (import tile.helpers :only (adler32-zeros u32be))
+
+  ;; Large crops and scratch limits
+
+  ;; Flushes remaining bits in fixed-Huffman zero-zlib stream and appends Adler-32.
+  (def- zero-zlib-flush ((n i64) (b i64) (c i64) (sb !strbuf)) -> str
+    (if (fx<= c 0)
+      (cat (strbuf-to-str sb) (u32be (adler32-zeros n)))
+      (zero-zlib-flush n (fxshr b 8) (fx- c 8) (strbuf-push-byte! sb (fxand b 255)))))
+
+  ;; Drains full bytes from (b, c) into sb and continues zero-zlib-go.
+  (def- zero-zlib-drain ((n i64) (rem i64) (b i64) (c i64) (sb !strbuf)) -> str
+    (if (fx< c 8)
+      (zero-zlib-go n rem b c sb)
+      (zero-zlib-drain n rem (fxshr b 8) (fx- c 8) (strbuf-push-byte! sb (fxand b 255)))))
+
+  ;; Emits fixed-Huffman distance-1 len-258 matches / literal-0 bytes for rem remaining zeros.
+  (def- zero-zlib-go ((n i64) (rem i64) (b i64) (c i64) (sb !strbuf)) -> str
+    (cond
+      ((fx<= rem 0) (zero-zlib-flush n b (fx+ c 7) sb))
+      ((fx>= rem 258) (zero-zlib-drain n (fx- rem 258) (fxor b (fxshl 163 c)) (fx+ c 13) sb))
+      (t (zero-zlib-drain n (fx- rem 1) (fxor b (fxshl 12 c)) (fx+ c 8) sb))))
+
+  ;; Emits a minimal valid fixed-Huffman zlib stream decompressing to n zero bytes (uses distance-1 len-258 matches).
+  (def make-zero-zlib ((n i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 65536))
+           ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb0 120) 156)))
+      (zero-zlib-go n (fx- n 1) (fxor 3 (fxshl 12 3)) 11 sb1)))
+)
