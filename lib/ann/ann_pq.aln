@@ -297,13 +297,13 @@
       m
       (le-mask s b (fx+ i 1) w v (if (f64< v (f64-vec-ref s (fx+ b i))) m (fxor m (fxshl 1 i))))))
 
-  ;; Records at asgn[i] the first index in s[j..k) not above v (0 when absent).
-  (def- put-first-le! ((s &f64-vec) (j i64) (k i64) (v f64) (i i64) (asgn !i32-vec)) -> !i32-vec
+  ;; Records the first centroid with the minimum distance, scanning masks in centroid order.
+  ;; Finite f32 training values and their residuals give distances below 1e308.
+  (def- put-min! ((s &f64-vec) (j i64) (k i64) (v f64) (i i64) (asgn !i32-vec)) -> !i32-vec
     (let ((m (le-mask s j 0 (imin 56 (fx- k j)) v 0)))
-      (cond
-        ((not (fx= m 0)) (i32-vec-set asgn i (fx+ j (i64-ctz m))))
-        ((fx>= (fx+ j 56) k) (i32-vec-set asgn i 0))
-        (t (put-first-le! s (fx+ j 56) k v i asgn)))))
+      (if (fx= m 0)
+        (put-min! s (fx+ j 56) k v i asgn)
+        (i32-vec-set asgn i (fx+ j (i64-ctz m))))))
 
   ;; Accumulates centroid rows [0..k) into mean vector mu[0..d).
   (def- cents-mean-loop! ((cents f64-vec) (k i64) (d i64) (c i64) (j i64) (mu !f64-vec)) -> !f64-vec
@@ -341,7 +341,8 @@
   (def- make-cent-slab ((cents f64-vec) (k i64) (d i64) (want-slab bool)) -> CentSlab
     (let* ((stride (h/ann-row-stride d))
            (use-soa (or (fx<= k 48) (fx<= (fx* k d) 32768)))
-           (soa (if use-soa (soa-of cents 1 k d) (f64-vec-make 0 0.0))))
+           ;; A single column already has the layout required for SoA reads.
+           (soa (if use-soa (if (fx= d 1) cents (soa-of cents 1 k d)) (f64-vec-make 0 0.0))))
       (if (and use-soa (not want-slab))
         (make-centslab cents soa (f32-vec-make 0 0.0) soa 1.0 0.0 k d stride)
         (let* ((mu (div-vec! (cents-mean-loop! cents k d 0 0 (f64-vec-make d 0.0)) (f64 k) 0 d))
@@ -425,7 +426,7 @@
     (if (fx>= i n)
       asgn
       (let* (((s1 !f64-vec) (soa-dists! s 0 soa 0 a32 a64 (fx+ (fx* i row) off) k d nil))
-             ((asgn1 !i32-vec) (put-first-le! s1 0 k (lut-sub-min s1 0 k 1.0e308) i asgn)))
+             ((asgn1 !i32-vec) (put-min! s1 0 k (lut-sub-min s1 0 k 1.0e308) i asgn)))
         (assign-soa! a32 a64 row off soa k d (fx+ i 1) n s1 asgn1))))
 
   ;; Exact-certified nearest-centroid assignment of rows [i..n) by centered f32 slab scan plus f64 verification.
@@ -442,11 +443,12 @@
              ((asgn1 !i32-vec) (put-certified! s1 p1 cs qn2 s2 (if ok 0 8) 0 1.0e308 i asgn)))
         (assign-slab! a32 a64 row off cs (fx+ i 1) n ei eu p1 s1 qf1 asgn1))))
 
-  ;; Assigns n rows (lanes i*row+off of a32 or a64) to their exact nearest centroid (ties to the lowest id).
+  ;; Assigns rows to their nearest centroid, with ties to the lowest ID.
+  ;; With one centroid the zero-filled assignments are already complete.
   (def- assign-rows ((a32 f32-vec) (a64 f64-vec) (row i64) (off i64) (cs CentSlab) (n i64)) -> i32-vec
     (let ((k (centslab-k cs)) (d (centslab-d cs)) (soa (centslab-soa cs)))
       (if (fx> (f64-vec-len soa) 0)
-        (assign-soa! a32 a64 row off soa k d 0 n (f64-vec-make k 0.0) (i32-vec-make n 0))
+        (assign-soa! a32 a64 row off soa k d 0 (if (fx= k 1) 0 n) (f64-vec-make k 0.0) (i32-vec-make n 0))
         (assign-slab! a32 a64 row off cs 0 n (i32-vec-make 0 0) (u8-vec-make 0 0) (f64-vec-make d 0.0)
           (f64-vec-make 548 0.0) (f32-vec-make (centslab-stride cs) 0.0) (i32-vec-make n 0)))))
 
@@ -626,10 +628,11 @@
                ((not (fx= (fxmod tot d) 0)) (res/Err "pq: data length not divisible by dim"))
                ((not (h/ann-vec-finite? data)) (res/Err "pq: non-finite vector entry"))
                (t
-                (let* ((n (fx/ tot d)) (dsub (fx/ d m)) (stride (h/ann-row-stride d)) (clanes (fx* (fx* m ks) dsub)))
+                (let* ((n (fx/ tot d)) (dsub (fx/ d m)) (stride (h/ann-row-stride d)) (clanes (fx* ks d)))
                   (cond
                     ((fx> n max-v) (res/Err "pq: vector count exceeds AnnLimits max-vecs"))
-                    ((or (not (h/ann-fits-mul? n d max-l)) (not (h/ann-fits-mul? n m max-l)) (fx> clanes max-l))
+                    ;; The validated lane count is n*d and bounds n*m.
+                    ((or (fx> tot max-l) (fx> clanes max-l))
                      (res/Err "pq: allocation exceeds AnnLimits max-lanes"))
                     ((fx= n 0)
                      (res/Ok (make-pqindex 0 d stride m dsub ks (f64-vec-make clanes 0.0) (u8-vec-make 0 0)
@@ -1594,7 +1597,7 @@
                ((not (fx= (fxmod tot d) 0)) (res/Err "ivfpq: data length not divisible by dim"))
                ((not (h/ann-vec-finite? data)) (res/Err "ivfpq: non-finite vector entry"))
                (t
-                (let* ((n (fx/ tot d)) (dsub (fx/ d m)) (stride (h/ann-row-stride d)) (clanes (fx* (fx* m ks) dsub)))
+                (let* ((n (fx/ tot d)) (dsub (fx/ d m)) (stride (h/ann-row-stride d)) (clanes (fx* ks d)))
                   (cond
                     ((fx> n max-v) (res/Err "ivfpq: vector count exceeds AnnLimits max-vecs"))
                     ((or (not (h/ann-fits-mul? n d max-l)) (not (h/ann-fits-mul? nl stride max-l))
