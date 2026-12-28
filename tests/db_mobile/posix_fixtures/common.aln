@@ -1,0 +1,72 @@
+;;; Deterministic table generation, boot id samples and C literals shared by the POSIX fixtures.
+(module posix_fixtures.common
+  (import str :as s)
+  (export w-lcg w-join s-cstr s-byte s-boots s-boot-draw z-cap)
+
+  ;; One step of a 31-bit LCG so every generated table is deterministic.
+  (def w-lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+  ;; Concatenate xs in order through one strbuf.
+  (def w-join ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (w-join (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Three-digit C octal escape for byte c.
+  (def- s-oct ((c i64)) -> str
+    (cat "\\" (str (fx/ c 64)) (str (fxmod (fx/ c 8) 8)) (str (fxmod c 8))))
+
+  ;; Push s[i..) onto sb as C literal bytes: printable ASCII except '"', '\\', and '?' (trigraphs) verbatim, the rest
+  ;; as octal escapes; one pass, O(len s).
+  (def- s-esc ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str (strbuf-push-byte! sb 34))
+      (let ((c (char-code-at s i)))
+        (s-esc s (fx+ i 1)
+               (if (or (fx< c 32) (fx> c 126) (fx= c 34) (fx= c 92) (fx= c 63))
+                 (strbuf-push-str! sb (s-oct c))
+                 (strbuf-push-byte! sb c))))))
+
+  ;; C string literal for any byte string s (embedded NULs included), or NULL.
+  (def s-cstr ((s (? str))) -> str
+    (if (null s) "NULL" (s-esc s 0 (strbuf-push-byte! (strbuf-new (fx+ 2 (fx* 4 (len s)))) 34))))
+
+  ;; One-byte string holding byte c.
+  (def s-byte ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+
+  ;; Boot id templates: separators, the reserved "unknown" in several cases and near misses, real boot ids, the
+  ;; 127/128/129-byte length edges, bad ASCII bytes, an embedded NUL, and non-ASCII bytes.
+  (def s-boots () -> (vec any)
+    (vec "" "." ".." "..." ".a" "a." "-" "_" ":" "a" "Z" "9" "unknown" "UNKNOWN" "UnKnOwN" "unknoWn" "unknow"
+         "unknownn" "xunknown" "unknown." "nknown" "6f1c2b9e-3d4a-4e5f-8a7b-0c1d2e3f4a5b" "boot_A:1.2-3"
+         (s/repeat "a" 127) (s/repeat "b" 128) (s/repeat "c" 129) "a b" "a/b" "a?b" "a\"b" "a@b" "a[b" "a`b" "a{b"
+         (cat "a" (s-byte 0) "b") (s-byte 0) (cat (s-byte 195) (s-byte 169)) (cat "ok" (s-byte 255))
+         (cat (s/repeat "d" 127) (s-byte 47))))
+
+  ;; Mutate boot template t0 by LCG state x: keep, replace, delete, insert, truncate, or flip one byte's ASCII case;
+  ;; replacement bytes are any of 0..255 (1 in 4) or the boot-id edge alphabet.
+  (def- s-mutate ((t0 str) (x i64)) -> str
+    (let* ((n (len t0)) (al "aZ09._:-/ ?@[`{~unkowUNKOW") (op (fxmod (fx/ x 8) 6))
+           (p (fxmod (fx/ x 64) (fx+ n 1))) (q (fx/ x 4096)) (j (fxmod q (len al)))
+           (ch (if (fx= (fxmod q 4) 0) (s-byte (fxmod (fx/ q 4) 256)) (sub al j (fx+ j 1)))))
+      (cond
+        ((or (fx= op 0) (fx= n 0)) t0)
+        ((and (fx= op 1) (fx< p n)) (cat (sub t0 0 p) ch (sub t0 (fx+ p 1) n)))
+        ((and (fx= op 2) (fx< p n)) (cat (sub t0 0 p) (sub t0 (fx+ p 1) n)))
+        ((fx= op 3) (cat (sub t0 0 p) ch (sub t0 p n)))
+        ((fx= op 4) (sub t0 0 p))
+        ((fx< p n) (cat (sub t0 0 p) (s-byte (fxxor (char-code-at t0 p) 32)) (sub t0 (fx+ p 1) n)))
+        (t t0))))
+
+  ;; Boot id drawn from LCG state x: a template, mutated once or (1 in 3) twice.
+  (def s-boot-draw ((bv (vec any)) (x i64)) -> str
+    (let* ((x1 (w-lcg x)) (x2 (w-lcg x1)) (m (s-mutate (at bv (fxmod (fx/ x 8) (len bv))) x1)))
+      (if (fx= (fxmod (fx/ x2 8) 3) 0) (s-mutate m x2) m)))
+
+  ;; Output capacity k as (C literal, Alien proxy) for a name of nl bytes: 0 the exact name + NUL fit, 1 one byte
+  ;; short, then the real 160-byte C buffer, the 320-byte bridge buffer, the 16 / 15 floor edges, 0, -1, and extremes.
+  (def z-cap ((k i64) (nl i64)) -> (vec any)
+    (cond
+      ((fx= k 0) (vec (str (fx+ nl 1)) (fx+ nl 1)))
+      ((fx= k 1) (vec (str nl) nl))
+      (t (at (vec (vec "160" 160) (vec "320" 320) (vec "16" 16) (vec "15" 15) (vec "0" 0) (vec "-1" -1)
+                  (vec "INT64_MIN" -1000000000) (vec "INT64_MAX" 1000000000))
+             (fx- k 2))))))
