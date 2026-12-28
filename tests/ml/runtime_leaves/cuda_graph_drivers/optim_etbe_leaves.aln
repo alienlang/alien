@@ -1,0 +1,139 @@
+;;; Oracles for the 20 optimizer and embedding table exports of rt_w11_optim_etbe_leaves.aln.
+
+(module cuda_graph_drivers.optim_etbe_leaves
+  (import str :as s)
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (export check-optimizer check-restore check-tables fuzz)
+
+  (extern-c graphs-live "w11_oe_opt_graphs_live" ((graphs c-ptr) (gl i64) (stride i64) (off i64) (n i64) (mask i64)) ->
+    i64)
+  (extern-c reap "w11_oe_opt_reap_pick"
+    ((zombies c-ptr) (zl i64) (n i64) (graphs c-ptr) (gl i64) (stride i64) (off i64) (count i64) (out c-ptr) (ol i64))
+    -> i64)
+  (extern-c zombie-grow "w11_oe_opt_zombie_grow" ((n i64) (cap i64) (size i64)) -> i64)
+  (extern-c find-free "w11_oe_opt_find_free_list" ((lists c-ptr) (ll i64) (stride i64) (off i64) (n i64)) -> i64)
+  (extern-c list-add "w11_oe_opt_list_add_check" ((a i64) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c list-wd "w11_oe_opt_list_wd_check" ((a i64) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c train-sm "w11_oe_opt_train_sm_ok" ((kind i64) (sm c-ptr) (n i64) (cap i64)) -> i64)
+  (extern-c restore "w11_oe_opt_restore_parse"
+    ((n i64) (one i64) (text c-ptr) (tl i64) (spans c-ptr) (sl i64) (image c-ptr) (il i64) (tail c-ptr) (al i64)) ->
+    i64)
+  (extern-c slot-check "w11_oe_opt_state_slot_check" ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)
+  (extern-c step-check "w11_oe_opt_step_check" ((a i64) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c slot-desc "w11_oe_etbe_slot_desc" ((live i64) (a i64) (b i64) (n i64) (at i64) (out c-ptr) (ol i64)) -> i64)
+  (extern-c nccl-pg "w11_oe_etbe_nccl_pg_check" ((a i64) (b i64) (c i64)) -> i64)
+  (extern-c queue-op "w11_oe_etbe_dckpt_qop"
+    ((op i64) (states c-ptr) (sl i64) (stride i64) (a i64) (b i64) (out c-ptr) (ol i64)) -> i64)
+  (extern-c pinned-cap "w11_oe_etbe_pinned_cap" ((has0 i64) (cap0 i64) (has1 i64) (cap1 i64)) -> i64)
+  (extern-c snap-args "w11_oe_etbe_snap_args_check" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)
+  (extern-c apply-args "w11_oe_etbe_apply_args_check" ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)
+  (extern-c shard-args "w11_oe_etbe_shard_args_check" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> i64)
+  (extern-c shard-slots "w11_oe_etbe_shard_slots_check" ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)
+  (extern-c devbuf "w11_oe_etbe_devbuf_plan" ((need i64) (cap i64) (a i64) (b i64)) -> i64)
+  (extern-c ln-args "w11_oe_etbe_ln_args_check" ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)
+
+  ;; A result of reap: how many blocks go free, and how many wait.
+  (def- reaped ((freed i64) (left i64)) -> i64 (fx+ freed (fxshl left 32)))
+
+  ;; Eight graph slots of 16 bytes, of which only slot 3 is in use.
+  (def- graphs () -> int !ffi (let ((p (k/zbuf 128))) (ffi-write-u8 p 48 1) p))
+
+  ;; Address, size and graph mask of 33 blocks of 256 bytes that graph 2 kept.
+  (def- zombies33 () -> int !ffi
+    (let ((p (k/buf 792)))
+      (k/times (i 0 33) (k/w! p (fx* 3 i) (fx* 256 (fx+ i 1))) (k/w! p (fx+ (fx* 3 i) 1) 256)
+        (k/w! p (fx+ (fx* 3 i) 2) 4))
+      p))
+
+  ;; Deferred frees, which come from the tail once a batch of 32 is full, and lists of weights.
+  (def check-optimizer () -> bool !ffi
+    (let ((g (graphs)) (z (k/i64s '(256 64 4 512 128 8))) (out (k/zbuf 48)) (z33 (zombies33)) (batch (k/buf 512))
+          (lists (k/zbuf 40))
+          (tiny (k/zbuf 1)) (two62 4611686018427387904))
+      (ffi-write-u8 lists 8 1)
+      (ffi-write-u8 lists 16 1)
+      (x/want! ((graphs-live g 128 16 0 8 8) 1) ((graphs-live g 128 16 0 8 4) 0)
+               ((reap z 48 2 g 128 16 0 8 out 48) (reaped 1 1))
+               ((k/w out 0) 256) ((k/w out 1) 64) ((k/w z 0) 512)
+               ((zombie-grow 0 0 24) 16) ((zombie-grow 16 16 24) 32) ((zombie-grow 1 16 24) 0)
+               ((zombie-grow 1073741824 1073741824 24) -1)
+               ((find-free lists 40 8 0 5) 3) ((list-add 10 3 1 5) 3) ((list-add 9 3 1 5) -2) ((list-add 3 3 1 5) -1)
+               ((list-add 4 two62 4 4) -2)
+               ((reap z33 792 33 g 128 16 0 8 batch 512) (reaped 32 0)) ((k/w batch 0) 256) ((k/w batch 2) 8448)
+               ((k/w batch 62) 768)
+               ((reap z33 24 1 g 128 16 0 8 batch 512) (reaped 1 0)) ((k/w batch 0) 512)
+               ((list-wd 8 0 1 5) 3) ((list-wd 8 1 1 5) -2) ((train-sm 0 (k/bytes-of "sm_90a") 6 31) 1)
+               ((train-sm 0 (k/bytes-of "sm_75") 5 31) 0) ((train-sm 1 (k/bytes-of "sm_90") 5 31) 0))
+      (x/want! ((reap tiny 1 2305843009213693952 tiny 1 8 0 8 tiny 1) -1)
+               ((reap tiny 1 576460752303423488 tiny 1 8 0 8 tiny 1) -1)
+               ((reap tiny 1 2147483648 tiny 1 8 0 8 tiny 1) -1) ((graphs-live tiny 1 (k/imax) 1 8 255) 0)
+               ((find-free tiny 1 (k/imax) 1 8) -1)
+               ((slot-check 5 0 64 1 1) 1) ((slot-check 21 0 64 1 1) 0) ((step-check 21 11 0 2) 0)
+               ((step-check 21 11 0 4) -2)
+               ((step-check 22 10 0 4) 0))))
+
+  ;; Fields 5 to 20 of a dumped optimizer state: lengths, and floats and doubles as hexadecimal bits.
+  (def- dumped () -> (list str)
+    (list "3feccccccccccccd" "3fefae147ae147ae" "45800000" "3f50624dd2f1a9fc" "5" "2000" "4000000000000000"
+          "3fe0000000000000" "0"
+          "40800000" "40000000" "0" "3f800000" "0000000000000000" "0" "2"))
+
+  ;; Where each of the texts starts and ends in their concatenation, as a table of 21 pairs that begins with five
+  ;; unused ones.
+  (def- spans ((texts (list str))) -> int !ffi (let ((p (k/zbuf 168))) (put-spans! p 5 0 texts) p))
+  (def- put-spans! ((p int) (i i64) (at i64) (texts (list str))) -> bool !ffi
+    (if (null texts) t
+      (progn (k/w32! p (fx* 2 i) at) (k/w32! p (fx+ (fx* 2 i) 1) (len (car texts)))
+        (put-spans! p (fx+ i 1) (fx+ at (len (car texts))) (cdr texts)))))
+
+  ;; Restores the first n fields of text, a concatenation with the table sp, to an image of 256 bytes and a tail of
+  ;; three words.
+  (def- restores ((n i64) (one int) (text str) (sp int) (image int) (tail int)) -> i64 !ffi
+    (k/scope (restore n one (k/bytes-of text) (len text) sp 168 image 256 tail 24)))
+
+  ;; Fields of the image, all arities, padded numbers, and a refusal that stores nothing.
+  (def check-restore () -> bool !ffi
+    (let* ((fields (dumped)) (text (string-join fields "")) (sp (spans fields)) (image (k/dirty 257 165))
+           (tail (k/i64s '(9 9 9))) (one 1065353216)
+           (n (len text)) (sp17 (k/copy! (k/buf 168) sp 168)) (image2 (k/dirty 256 90)) (tail2 (k/i64s '(7 7 7))))
+      (x/want! ((restores 21 one text sp image tail) 1) ((k/w32 image 12) 1065353216)
+               ((k/w32 image 13) (x/hx "45800000")) ((k/w32 image 14) 5)
+               ((k/w32 image 15) 2000) ((ffi-read-u64 image 32) (+ (* 16 (x/hx "3fecccccccccccc")) 13))
+               ((ffi-read-u64 image 88) (+ (* 16 (x/hx "3f50624dd2f1a9f")) 12)) ((k/same-words? tail '(0 0 2)) t)
+               ((ffi-read-u8 image 256) 165)
+               ((restores 14 one text sp image tail) 1))
+      (k/w32! sp17 30 n) (k/w32! sp17 31 1) (k/w32! sp17 32 (fx+ n 1)) (k/w32! sp17 33 8)
+      (x/want! ((restores 17 one (cat text "13f800000") sp17 image tail) 1) ((k/w tail 0) 1)
+               ((k/w32 image 6) 1065353216)
+               ((restores 18 one text sp image tail) 1) ((restores 20 one text sp image tail) 1)
+               ((restores 15 one text sp image tail) 0)
+               ((restores 14 4294967296 text sp image tail) 0))
+      (k/w32! sp 14 n) (k/w32! sp 15 77)
+      (x/want! ((restores 21 one (cat text "0x" (s/repeat "0" 67) "3f800000") sp image tail) 1))
+      (k/w32! sp 21 0)
+      (x/want! ((restores 21 one text sp image2 tail2) 0) ((k/filled? image2 90 0 256) t)
+               ((k/same-words? tail2 '(7 7 7)) t))))
+
+  ;; Descriptors, queues, sizes and argument checks of the elastic embedding table.
+  (def check-tables () -> bool !ffi
+    (let ((desc (k/i64s '(0 0 0 3735928559))) (states (k/zbuf 8)) (out (k/zbuf 16)))
+      (x/want! ((slot-desc 1 1 8 1024 4096 desc 24) 1) ((k/same-words? desc '(2051 1024 4096 3735928559)) t)
+               ((slot-desc 0 1 8 1024 4096 desc 24) 1) ((k/same-words? desc '(0 0 0 3735928559)) t)
+               ((slot-desc 0 1 8 1 1 desc 23) 0)
+               ((nccl-pg 62 4 4) 0) ((nccl-pg 63 4 4) -1) ((nccl-pg 62 4 2) -3)
+               ((queue-op 0 states 8 0 0 0 out 16) -1) ((queue-op 1 states 8 0 0 1 out 16) 1)
+               ((k/same-words? out '(0 1)) t)
+               ((k/i32-at states 0) 1) ((queue-op 1 states 8 0 2 0 out 16) -1) ((queue-op 0 states 8 0 1 0 out 16) 1)
+               ((k/same-words? out '(1 0)) t))
+      (x/want! ((pinned-cap 1 4096 1 2048) 2048) ((pinned-cap 0 4096 1 2048) 0) ((snap-args 143 0 4 10 64 128 0) 0)
+               ((snap-args 144 0 4 10 64 129 0) -1) ((apply-args 140 64 1 128 0) 0) ((apply-args 140 64 1 128 1) -2)
+               ((shard-args 1 14 16 64 8 0 16) 1) ((shard-args 1 14 16 64 8 0 17) 0) ((shard-slots 3 8 3 8 0) 1)
+               ((shard-slots 3 8 3 0 0) 0)
+               ((shard-slots 3 8 3 8 1) 0) ((devbuf 100 256 1 1) 0) ((devbuf 300 256 1 1) -1) ((devbuf 300 256 1 0) 512)
+               ((devbuf 0 0 0 0) -2)
+               ((devbuf (k/imax) 0 0 0) -2) ((ln-args 0 14 8 64 1) 1) ((ln-args 0 14 8 64 0) 0)
+               ((ln-args 1 13 8 64 0) 1))))
+
+  ;; The capacity of two pinned buffers is that of the smaller one.
+  (def fuzz ((a i64) (b i64)) -> bool !ffi (x/want! ((pinned-cap 1 a 1 b) (if (fx< a b) a b)))))

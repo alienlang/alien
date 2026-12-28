@@ -6,12 +6,12 @@
 ;;;           49 negative mutated-object self-tests (21 ELF64 + 28 Mach-O 64 with exact error-tag checks),
 ;;;           explicit per-module 6-name export manifests (disjoint 12-name union), per-TU 100% live callers (W10D 12/12 + W4A 16/16 CGP + 13/13 SH)
 ;;;           at -O2 & native -O2, Darwin host portability, and 0 dynamic .so/.dylib leaks
-;;;   Gate 3: Bitwise C-reference oracles on all 12 w10d_* leaves + hostile fuzz & H1/M1/M2 regressions +
-;;;           real C-header mock-CUDA dispatch under Clang -O2 trapping UBSan, gated -mfma rerun, & Valgrind
+;;;   Gate 3: Bitwise oracles on all 15 w10d_* leaves + hostile fuzz + the static functions of both headers in the
+;;;           real runtime with a fake CUDA, under Clang -O2 trapping UBSan, gated -mfma rerun, & Valgrind.
+;;;           The drivers are pure Alien: see cuda_graph_drivers/run_driver.aln
 ;;;   Gate 4: Live standalone --backend cpu daemon + two-sided roundtrip smoke + 0 active handle leaks
 ;;;   Gate 5: Comment/string-aware balanced paren-depth def/def- <= 150 LOC & file <= 1,500 LOC self-check
 (import sh :as sh)
-(import valgrind_support :as vgs)
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -640,19 +640,21 @@
         "w4a_sh_plan_state" "w4a_sh_fill_blocks" "w4a_sh_gemm_cache_plan"))
 
 ;; Gate 1: Fail-Closed #error on Both Target Headers.
-(def- gate1-fail-closed! ((cc str) (dir str)) -> bool (!io !fs !exec)
-  (let* ((f1 (sh/path-join dir "fc_shampoo.c")) (f2 (sh/path-join dir "fc_cgpatch.c"))
-         (o1 (sh/path-join dir "fc_shampoo.o")) (o2 (sh/path-join dir "fc_cgpatch.o"))
-         (_w1 (write-file f1 "#define ALIEN_ML_HAVE_W4A_LEAVES 1\n#include \"rt_cuda_shampoo.h\"\n"))
-         (_w2 (write-file f2 "#define ALIEN_ML_HAVE_W4A_LEAVES 1\n#include \"rt_cuda_cg_patch.h\"\n"))
-         (r1 (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-E" f1 "-o" o1) ""))
-         (r2 (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-E" f2 "-o" o2) "")))
-    (check! (cat "rt_cuda_shampoo.h must #error without ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES: " (at r1 2))
-            (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES")))
-    (check! (cat "rt_cuda_cg_patch.h must #error without ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES: " (at r2 2))
-            (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES")))
-    (print "[PASS] Gate 1: both rt_cuda_shampoo.h and rt_cuda_cg_patch.h fail closed with #error without -DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES")
-    t))
+(def- check-refused! ((cc str) (hdr str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-DALIEN_ML_HAVE_W4A_LEAVES=1" "-E" "-include" hdr "-x" "c" "/dev/null") "")))
+    (check! (cat hdr " must #error without ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES: " (at r 2))
+            (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES")))))
+
+(def- gate1-fail-closed! ((cc str)) -> bool (!io !exec)
+  (check-refused! cc "rt_cuda_shampoo.h")
+  (check-refused! cc "rt_cuda_cg_patch.h")
+  (print "[PASS] Gate 1: both rt_cuda_shampoo.h and rt_cuda_cg_patch.h fail closed with #error without -DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES")
+  t)
+
+;; Command that builds and runs a driver of cuda_graph_drivers/, or compiles an Alien-S file for the host.
+(def- driver-argv ((args (list str))) -> (list str) (!fs-ro !exec)
+  (append (list (find-bin "build/alien-run" "alien-run") "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+                "--lib-dir" "tests/ml/w31_pure_drivers" "tests/ml/runtime_leaves/cuda_graph_drivers/run_driver.aln") args))
 
 ;; Gate 2: Dual-Target Parsers, 49 Negative Mutants, 100% Per-TU Liveness, 0 .so Leaks.
 (def- build-leaf! ((ar str) (alien str) (comp str) (vf str) (src str) (out str)
@@ -714,27 +716,25 @@
                              all-w10d (syms-to-map (collect-host-syms! darwin so nil "w10d_" nil nil) (map)))))
     o-o2))
 
+;; Links two leaves into a fresh library next to one public function, which proves that the symbol listing works.
 (def- check-so-leaks! ((cc str) (darwin bool) (dir str) (w10d-a str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((pc (sh/path-join dir "w10d_vis_probe.c"))
+  (let* ((probe (sh/path-join dir "export_probe.o"))
          (so (sh/path-join dir (if darwin "libw10d_vis_probe.dylib" "libw10d_vis_probe.so")))
-         (_w (write-file pc (cat "#include <stdint.h>\n"
-                                 "extern int64_t w10d_sh_plan_norm_launch(int64_t, int64_t);\n"
-                                 "extern int64_t w10d_cgp_validate_params(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);\n"
-                                 "__attribute__((visibility(\"default\"))) int64_t ml_w10d_vis_sentinel(void) {\n"
-                                 "  uint8_t out[8] = {0}; uint64_t off[1] = {0}, sz[1] = {8};\n"
-                                 "  return w10d_sh_plan_norm_launch(4, 0) +\n"
-                                 "         w10d_cgp_validate_params((const uint8_t *)off, 8, (const uint8_t *)sz, 8, 1, out, 8);\n}\n")))
+         (rp (sh/exec-cmd (driver-argv (list "object" "tests/ml/runtime_leaves/w18_pure_drivers/export_probe.als" probe)) ""))
+         (_p (check! (cat "visibility probe build failed: " (at rp 2)) (fx= (at rp 0) 0)))
          (argv (if darwin
-                 (list cc "-std=c11" "-O2" "-fPIC" "-dynamiclib" "-fvisibility=hidden"
-                       pc w10d-a "-Wl,-unexported_symbol,_w10d_*" "-o" so)
-                 (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-fvisibility=hidden"
-                       pc w10d-a "-Wl,-z,defs" "-Wl,--exclude-libs,libw10d_leaves.a" "-o" so)))
+                 (list cc "-dynamiclib" probe "-Wl,-u,_w10d_sh_plan_norm_launch" "-Wl,-u,_w10d_cgp_validate_params"
+                       w10d-a "-Wl,-unexported_symbol,_w10d_*" "-o" so)
+                 (list cc "-shared" probe "-Wl,-u,w10d_sh_plan_norm_launch" "-Wl,-u,w10d_cgp_validate_params"
+                       w10d-a "-Wl,-z,defs" "-Wl,--exclude-libs,libw10d_leaves.a" "-o" so)))
          (r (sh/exec-cmd argv ""))
          (_c (check! (cat "fresh visibility probe .so build failed: " (at r 2)) (fx= (at r 0) 0)))
-         (sentinel (collect-host-syms! darwin so t "ml_w10d_vis_sentinel" nil t))
+         (sentinel (collect-host-syms! darwin so t "leaf_export_probe" nil t))
+         (linked (syms-to-map (collect-host-syms! darwin so nil "w10d_" nil t) (map)))
          (leaks (collect-host-syms! darwin so t "w10d_" nil t)))
     (check! (cat "visibility sentinel not exported from fresh .so: " (str sentinel))
-            (equal sentinel (list "ml_w10d_vis_sentinel")))
+            (equal sentinel (list "leaf_export_probe")))
+    (assert-all-present! "fresh .so" (list "w10d_sh_plan_norm_launch" "w10d_cgp_validate_params") linked)
     (check! (cat "leaked w10d_* dynamic symbols in fresh .so: " (str leaks)) (null leaks))
     (let ((pso (if (and darwin (sh/file-p "ext/ml/build/libalien_ml_rt.dylib"))
                  "ext/ml/build/libalien_ml_rt.dylib" "ext/ml/build/libalien_ml_rt.so")))
@@ -778,494 +778,6 @@
                 "15/15 W10D + 16/16 W4A-CGP + 11/11 W4A-SH live (-O2 & native -O2), 0 dynamic leaks"))
     (cons w10d-a rt-o)))
 
-;; Gate 3: Bitwise C-Reference Oracle + Hostile Fuzz + Real C-Header Mock-CUDA.
-(def- gate3-c-part1 () -> str
-  (cat
-    "#define _POSIX_C_SOURCE 200809L\n#include <math.h>\n#include <float.h>\n#include <limits.h>\n"
-    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdbool.h>\n"
-    "#define CHK(c, m) do { if (!(c)) { fprintf(stderr, \"FAIL: %s (line %d)\\n\", (m), __LINE__); return 1; } } while (0)\n"
-    "extern int64_t w10d_sh_graft_rate(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);\n"
-    "extern int64_t w10d_sh_plan_adam_v3_launch(int64_t, int64_t, int64_t, int64_t, int64_t);\n"
-    "extern int64_t w10d_sh_plan_norm_launch(int64_t, int64_t);\n"
-    "extern int64_t w10d_sh_plan_root_cfg(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);\n"
-    "extern int64_t w10d_sh_plan_block_addrs(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);\n"
-    "extern int64_t w10d_sh_plan_step_dispatch(int64_t, int64_t, int64_t, int64_t, int64_t);\n"
-    "extern int64_t w10d_sh_cpu_adam_step(uint8_t *, int64_t, uint8_t *, int64_t, const uint8_t *, int64_t,\n"
-    "  uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, const uint8_t *, int64_t, int64_t);\n"
-    "extern int64_t w10d_sh_cpu_rowwise_adagrad(uint8_t *, int64_t, uint8_t *, int64_t, const uint8_t *,\n"
-    "  int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t);\n"
-    "extern int64_t w10d_sh_cpu_block(uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t,\n"
-    "  uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t);\n"
-    "extern int64_t w10d_cgp_check_addr_site(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);\n"
-    "extern int64_t w10d_cgp_validate_params(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);\n"
-    "extern int64_t w10d_cgp_record_site(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);\n"
-    "extern int64_t w10d_cgp_compact_sites(uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t);\n"
-    "extern int64_t w10d_cgp_finalize_buf_counts(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t);\n"
-    "extern int64_t w10d_cgp_retarget_nonkernel(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);\n"
-    "static uint32_t f32b(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }\n"
-    "static uint64_t f64b(double x) { uint64_t u; memcpy(&u, &x, 8); return u; }\n"
-    "static uint64_t g_rng = UINT64_C(0x9e3779b97f4a7c15);\n"
-    "static uint64_t rnd64(void) { uint64_t x = g_rng; x ^= x >> 12; x ^= x << 25; x ^= x >> 27; g_rng = x; return x * UINT64_C(0x2545f4914f6cdd1d); }\n"
-    "typedef struct { size_t index, offset; unsigned nr, nc; } ShBlk;\n"
-    "static int test_shampoo_oracles(void) {\n"
-    "  /* 1. w10d_sh_graft_rate bitwise C-reference oracle */\n"
-    "  double ncases[][2] = {{4.0,9.0},{0.0,1.0},{1e-12,1e-6},{1e30,1e-20},{INFINITY,1.0},{-1.0,1.0},{1.0,-1.0},{1e300,0.0}};\n"
-    "  float lrs[] = {0.5f, 0.0f, 1e10f, 1e38f}; float epss[] = {1.0f, 1e-8f, 1e-30f, 1e-6f};\n"
-    "  for (int i = 0; i < 8; ++i) {\n"
-    "    float lr = lrs[i & 3], eps = epss[i & 3], got = 0.f;\n"
-    "    double ref = -(double)lr * sqrt(ncases[i][0]) / (sqrt(ncases[i][1]) + (double)eps);\n"
-    "    int64_t want_rc = (!isfinite(ref) || fabs(ref) > FLT_MAX) ? -5 : 0;\n"
-    "    int64_t got_rc = w10d_sh_graft_rate((const uint8_t *)ncases[i], 16, (int64_t)f32b(lr), (int64_t)f32b(eps), (uint8_t *)&got, 4);\n"
-    "    CHK(got_rc == want_rc, \"graft_rate rc oracle\");\n"
-    "    if (want_rc == 0) CHK(f32b(got) == f32b((float)ref), \"graft_rate bitwise oracle\");\n"
-    "  }\n"
-    "  CHK(w10d_sh_graft_rate(NULL, 16, 0, 0, (uint8_t *)lrs, 4) == -1 && w10d_sh_graft_rate((const uint8_t *)ncases[0], 15, 0, 0, (uint8_t *)lrs, 4) == -1, \"graft hostile\");\n"
-    "  /* 2. w10d_sh_plan_adam_v3_launch oracle */\n"
-    "  CHK(w10d_sh_plan_adam_v3_launch(0x1000, 0, 1, 0, 7) == 0, \"adam_v3 noop\");\n"
-    "  CHK(w10d_sh_plan_adam_v3_launch(0x1000, 100, 0, 1, 7) == 1, \"adam_v3 v1 delegate\");\n"
-    "  CHK(w10d_sh_plan_adam_v3_launch(0x1000, 100, 1, 1, 7) == (2 | (1 << 4)), \"adam_v3 tw 1-blk\");\n"
-    "  CHK(w10d_sh_plan_adam_v3_launch(0x1000, 999999, 1, 4096, 7) == (3 | (1024 << 4) | ((int64_t)8192 << 20)), \"adam_v3 tw clamped\");\n"
-    "  CHK(w10d_sh_plan_adam_v3_launch((int64_t)(UINT64_MAX - 4096), 100, 1, 2, 7) == -1, \"adam_v3 reduce wrap\");\n"
-    "  CHK(w10d_sh_plan_adam_v3_launch(0x1000, -1, 1, 1, 7) == -1 && w10d_sh_plan_adam_v3_launch(0x1000, 100, 1, 1, 3) == -1, \"adam_v3 invalid\");\n"
-    "  /* 8208 B reduction buffer: base + 8208 must not wrap u64. */\n"
-    "  CHK(w10d_sh_plan_adam_v3_launch((int64_t)(UINT64_MAX - 8192), 100, 1, 2, 7) == -1, \"adam_v3 wrap max-8192\");\n"
-    "  CHK(w10d_sh_plan_adam_v3_launch((int64_t)(UINT64_MAX - 8207), 100, 1, 2, 7) == -1, \"adam_v3 wrap max-8207\");\n"
-    "  CHK(w10d_sh_plan_adam_v3_launch((int64_t)(UINT64_MAX - 8208), 100, 1, 2, 7) == (3 | (2 << 4) | ((int64_t)8192 << 20)), \"adam_v3 last base\");\n"
-    "  /* 3. w10d_sh_plan_norm_launch oracle */\n"
-    "  CHK(w10d_sh_plan_norm_launch(0, 0) == 1 && w10d_sh_plan_norm_launch(1, 3) == 1 && w10d_sh_plan_norm_launch(50, 2) == 50, \"norm ok\");\n"
-    "  CHK(w10d_sh_plan_norm_launch(5000, 0) == 1024 && w10d_sh_plan_norm_launch(-1, 0) == -1 && w10d_sh_plan_norm_launch(4, 4) == -1, \"norm bounds\");\n"
-    "  /* 4. w10d_sh_plan_root_cfg bitwise oracle */\n"
-    "  uint64_t rp[10] = {0}; double rc3[3] = {0};\n"
-    "  CHK(w10d_sh_plan_root_cfg(0x10000, 0x20000, 256, 16, 4, (int64_t)1 << 32, (uint8_t *)rp, 80, (uint8_t *)rc3, 24) == 0, \"root_cfg ok\");\n"
-    "  for (int i = 0; i < 7; ++i) CHK(rp[i] == (uint64_t)0x10000 + (uint64_t)i * 256u * 8u, \"root_cfg ptrs\");\n"
-    "  CHK(rp[7] == 0x20000 + 8192u && (uint32_t)rp[8] == 64u && (uint32_t)(rp[8] >> 32) == 4u && (uint32_t)rp[9] == 256u && (uint32_t)(rp[9] >> 32) == 17u, \"root_cfg meta\");\n"
-    "  CHK(f64b(rc3[0]) == f64b(-0.125) && f64b(rc3[1]) == f64b(1.25) && f64b(rc3[2]) == f64b(16.0 * 1e-20), \"root_cfg f64 bitwise\");\n"
-    "  CHK(w10d_sh_plan_root_cfg((int64_t)(UINT64_MAX - 16), 0x20000, 256, 16, 4, 0, (uint8_t *)rp, 80, (uint8_t *)rc3, 24) == -1, \"root_cfg wrap\");\n"
-    "  CHK(w10d_sh_plan_root_cfg(0x10000, 0x20000, 10, 16, 4, 0, (uint8_t *)rp, 80, (uint8_t *)rc3, 24) == -1, \"root_cfg pitch<nn\");\n"
-    "  CHK(w10d_sh_plan_root_cfg(0x10000, (int64_t)(UINT64_MAX - 8192), 256, 16, 4, 0, (uint8_t *)rp, 80, (uint8_t *)rc3, 24) == -1, \"root_cfg reduce wrap\");\n"
-    "  CHK(w10d_sh_plan_root_cfg(0x10000, (int64_t)(UINT64_MAX - 8208), 256, 16, 4, 0, (uint8_t *)rp, 80, (uint8_t *)rc3, 24) == 0 && rp[7] == UINT64_MAX - 16u, \"root_cfg last reduce\");\n"
-    "  /* 5. w10d_sh_plan_block_addrs bitwise oracle */\n"
-    "  ShBlk blk = { 64, 512, 8, 16 }; uint64_t offs[4] = { 1024, 2048, 3072, 4096 }, ba[16] = {0};\n"
-    "  CHK(w10d_sh_plan_block_addrs((const uint8_t *)&blk, 24, (const uint8_t *)offs, 32, 0x10000, 0x40000, 0x80000, 256, (uint8_t *)ba, 128) == 0, \"block_addrs ok\");\n"
-    "  const uint64_t want_ba[16] = { 0x10200, 0x10600, 0x10a00, 0x10e00, 0x40000, 0x40400, 0x40800, 0x40c00,\n"
-    "                                 0x41000, 0x41400, 0x41800, 0x42000, 0x82000, 256, 1024, 128 };\n"
-    "  for (int i = 0; i < 16; ++i) CHK(ba[i] == want_ba[i], \"block_addrs ba[0..15] exact\");\n"
-    "  CHK(w10d_sh_plan_block_addrs((const uint8_t *)&blk, 24, (const uint8_t *)offs, 32, (int64_t)(UINT64_MAX-8), 0x40000, 0x80000, 256, (uint8_t *)ba, 128) == -1, \"block_addrs wrap\");\n"
-    "  CHK(w10d_sh_plan_block_addrs((const uint8_t *)&blk, 24, (const uint8_t *)offs, 32, 0x10000, 0x40000, (int64_t)(UINT64_MAX - 8192), 256, (uint8_t *)ba, 128) == -1, \"block_addrs reduce wrap\");\n"
-    "  CHK(w10d_sh_plan_block_addrs((const uint8_t *)&blk, 24, (const uint8_t *)offs, 32, 0x10000, 0x40000, (int64_t)(UINT64_MAX - 8208), 256, (uint8_t *)ba, 128) == 0 && ba[12] == UINT64_MAX - 16u, \"block_addrs last reduce\");\n"
-    "  /* 6. w10d_sh_plan_step_dispatch oracle */\n"
-    "  CHK(w10d_sh_plan_step_dispatch(0, 0, 32, 0, 13000) == 0 && w10d_sh_plan_step_dispatch(0, 0, 32, 0, 12999) == 1 && w10d_sh_plan_step_dispatch(0, 0, 32, 0, -1) == 1, \"lt_start\");\n"
-    "  CHK(w10d_sh_plan_step_dispatch(0, 4, 31, 0, 0) == 1 && w10d_sh_plan_step_dispatch(0, 4, 31, 1, 0) == 3 && w10d_sh_plan_step_dispatch(0, 4, 28, 1, 0) == 2, \"step_dispatch ok\");\n"
-    "  CHK(w10d_sh_plan_step_dispatch(-1, 4, 31, 0, 0) == -1 && w10d_sh_plan_step_dispatch(0, 4, 29, 0, 0) == -1 && w10d_sh_plan_step_dispatch(0, 4, 31, 2, 0) == -1, \"step_dispatch reject\");\n"
-    "  CHK(w10d_sh_plan_step_dispatch(0, -1, 31, 0, 0) == -1 && w10d_sh_plan_step_dispatch(0, INT64_MIN, 28, 0, 0) == -1, \"step_dispatch count<0\");\n"
-    "  /* 6b. CPU math: BM fmaf, AMSGrad -0.0 bit, LIVE F16 subnormal decode/narrow & hostile fuzz */\n"
-    "#define CA(w,wl,s,sl,g,gl,m,v,vm,vml,a,al,c) w10d_sh_cpu_adam_step((uint8_t*)(w),wl,(uint8_t*)(s),sl,\\\n"
-    "  (const uint8_t*)(g),gl,(uint8_t*)(m),wl,(uint8_t*)(v),wl,(uint8_t*)(vm),vml,(const uint8_t*)(a),al,c)\n"
-    "#define CS(w,wl,a,al,i,il,g,gl,r,rl) w10d_sh_cpu_rowwise_adagrad((uint8_t*)(w),wl,(uint8_t*)(a),al,\\\n"
-    "  (const uint8_t*)(i),il,(const uint8_t*)(g),gl,(const uint8_t*)(r),rl)\n"
-    "#define CB(o,ol,a,al,s,sl,sc,scl,b,bl,ar,arl,cp,lm) w10d_sh_cpu_block((uint8_t*)(o),ol,(const uint8_t*)(a),al,\\\n"
-    "  (uint8_t*)(s),sl,(uint8_t*)(sc),scl,(const uint8_t*)(b),bl,(const uint8_t*)(ar),arl,cp,lm)\n"
-    "  float fa[12]={1.f,0.f,ldexpf(1025.f,-24),1.f,1.f,1.f,0.f,1.f,0.f,1.f,1.f,1.f};\n"
-    "  float fw[4]={1.f,2.f,3.f,4.f}, fg[4]={ldexpf(1047553.f,-30),1.f,1.f,1.f}, fm[4]={1.f,0,0,0}, fv[4]={0};\n"
-    "  uint16_t fsh[4]={0}; float ref_p=fmaf(fa[2],fg[0],fm[0]);\n"
-    "  CHK(CA(fw,16,NULL,0,fg,16,fm,fv,NULL,0,fa,48,1)==0 && f32b(fm[0])==f32b(ref_p), \"fmaf +err\");\n"
-    "  fa[2]=ldexpf(1.f+ldexpf(1.f,-15),-24); fg[0]=1.f-ldexpf(1.f,-15); fm[0]=1.f+ldexpf(1.f,-23);\n"
-    "  float ref_n=fmaf(fa[2],fg[0],fm[0]);\n"
-    "  CHK(CA(fw,16,NULL,0,fg,16,fm,fv,NULL,0,fa,48,1)==0 && f32b(fm[0])==f32b(ref_n), \"fmaf -err\");\n"
-    "  CHK(CA(NULL,16,NULL,0,fg,16,fm,fv,NULL,0,fa,48,1)==-1 &&\n"
-    "      CA(fw,16,fsh,2,fg,16,fm,fv,NULL,0,fa,48,4|(1LL<<40))==-1, \"cpu_adam hostile\");\n"
-    "  uint32_t sreq[8]={2,2,1,0,0,f32b(0.1f),f32b(0.25f),f32b(0.01f)}, sids[1]={0};\n"
-    "  float sw[4]={1.f,2.f,3.f,4.f}, sa[2]={0}, sg[2]={0.5f,-0.5f}, sd0=fmaf(0.01f,1.f,0.5f);\n"
-    "  float sd1=fmaf(0.01f,2.f,-0.5f), sna=(float)(((double)sd0*sd0+(double)sd1*sd1)/2.0);\n"
-    "  float srt=-0.1f/(sqrtf(sna)+0.25f), sw0=fmaf(srt,sd0,1.f), sw1=fmaf(srt,sd1,2.f);\n"
-    "  CHK(CS(sw,16,sa,8,sids,4,sg,8,sreq,32)==0 && f32b(sa[0])==f32b(sna) && sa[1]==0 &&\n"
-    "      f32b(sw[0])==f32b(sw0) && f32b(sw[1])==f32b(sw1) && CS(NULL,16,sa,8,sids,4,sg,8,sreq,32)==-1\n"
-    "      && CS(sw,-1,sa,8,sids,4,sg,8,sreq,32)==-1 && CS(sw,8,sa,8,sids,4,sg,8,sreq,32)==-1, \"cpu_sparse\");\n"
-    "  float ra1[1]={81.f}, ro1[1]={0}, ra2[4]={0x1.7431c6p+1f,0,0,0x1.296f6ep+1f}, ro2[4]={0}; double rbuf2[28]={0};\n"
-    "  CHK(CB(ro1,4,ra1,4,NULL,0,rbuf2,56,NULL,0,NULL,0,1|(4LL<<16)|(1LL<<24),256)==0 && f32b(ro1[0])==f32b(1.f/3.f)\n"
-    "      && CB(NULL,4,ra1,4,NULL,0,rbuf2,56,NULL,0,NULL,0,1|(4LL<<16),256)==-1\n"
-    "      && CB(NULL,16,fg,16,rbuf2,56,rbuf2,56,&blk,24,fa,48,4|(64LL<<32),0)==-1\n"
-    "      && CB(ro2,16,ra2,16,NULL,0,rbuf2,sizeof(rbuf2),NULL,0,NULL,0,2|(2LL<<16)|(64LL<<24),256)==0\n"
-    "      && f32b(ro2[0])==0x3f16209eu, \"cpu_root+block\");\n"
-    "  float szw=-0.0f, szg=-0.0f, szm=-0.0f, szv=0.0f;\n"
-    "  float sza[12]={0.f,0.999f,1.f,0.001f,1.f,0.001f,1e-3f,1e-8f,0.f,1.f,0.f,0.f};\n"
-    "  CHK(CA(&szw,4,NULL,0,&szg,4,&szm,&szv,NULL,0,sza,48,1)==0 && f32b(szm)==0x80000000u && f32b(szw)==0u, \"sz\");\n"
-    "  float amw=1.f, amg=0x1.6a09e6p-75f, amm=0.f, amv=0.f, amvm=0.f; uint32_t vb=0x80000005u; memcpy(&amv,&vb,4);\n"
-    "  float ama[12]={0.9f,0.2f,0.1f,0.8f,0.1f,0.8f,1e-3f,1e-8f,1e-5f,1.f,0.1f,0.01f};\n"
-    "  CHK(CA(&amw,4,NULL,0,&amg,4,&amm,&amv,&amvm,4,ama,48,1LL|(1LL<<41))==0\n"
-    "      && f32b(amv)==0x80000000u && f32b(amvm)==0x80000000u, \"AMSGrad -0.0 bit\");\n"
-    "  uint32_t breq[8]={2,2,1,1,1,f32b(0.1f),f32b(0.25f),f32b(0.01f)};\n"
-    "  uint16_t bw[4]={0x3f80u,0x4000u,0x4040u,0x4080u}, bg[2]={0x3f00u,0xbf00u}; float bacc[2]={0};\n"
-    "  uint32_t u0=f32b(sw0), u1=f32b(sw1);\n"
-    "  uint16_t bw0=(uint16_t)((u0+0x7fffu+((u0>>16)&1u))>>16), bw1=(uint16_t)((u1+0x7fffu+((u1>>16)&1u))>>16);\n"
-    "  CHK(CS(bw,8,bacc,8,sids,4,bg,4,breq,32)==0 && f32b(bacc[0])==f32b(sna) && bacc[1]==0.f &&\n"
-    "      bw[0]==bw0 && bw[1]==bw1 && bw[2]==0x4040u && bw[3]==0x4080u, \"bf16 fast\");\n"
-    "  uint16_t h16w[8]={1,2,0x0200u,0x03ffu,0x8001u,0x83ffu,0x0400u,0};\n"
-    "  uint16_t h16g[8]={1,0x8001u,0x0100u,0x03ffu,0x8200u,0,0x3c00u,0x8000u};\n"
-    "  float h16acc[1]={0}, h32w[8]={0}, h32acc[1]={0}; double rsq=0.0;\n"
-    "  uint32_t hr2[8]={1,8,1,2,2,f32b(0.5f),f32b(1e-6f),0u}, hr0[8]={1,8,1,0,2,f32b(0.5f),f32b(1e-6f),0u};\n"
-    "  for (int i=0;i<8;++i){int e=(h16g[i]>>10)&31,f=h16g[i]&1023;\n"
-    "    double dv=e?ldexp((double)(1024+f),e-25):ldexp((double)f,-24); if(h16g[i]&0x8000u)dv=-dv; rsq+=dv*dv;}\n"
-    "  float racc=(float)(rsq/8.0), rrt=-0.5f/(sqrtf(racc)+1e-6f);\n"
-    "  CHK(CS(h16w,16,h16acc,4,sids,4,h16g,16,hr2,32)==0 && f32b(h16acc[0])==f32b(racc)\n"
-    "      && h16w[0]==0x8000u && h16w[1]==0x0003u && CS(h32w,32,h32acc,4,sids,4,h16g,16,hr0,32)==0\n"
-    "      && f32b(h32acc[0])==f32b(racc) && f32b(h32w[0])==f32b(fmaf(rrt,ldexpf(1.f,-24),0.f))\n"
-    "      && f32b(h32w[3])==f32b(fmaf(rrt,ldexpf(1023.f,-24),0.f)), \"LIVE F16 subnormal\");\n"
-    "  uint8_t fz0[128]={0}, fz1[128]={0}, fz2[128]={0}, fz3[128]={0};\n"
-    "  for (int t=0;t<128;++t){int64_t l1=(int64_t)(rnd64()%136)-8, l2=(int64_t)(rnd64()%136)-8;\n"
-    "    l1=(l1>128)?-1:l1; l2=(l2>128)?-1:l2;\n"
-    "    (void)CA(t&1?fz0:NULL,l1,fz1,l2,fz2,l1,fz3,fz0,NULL,0,fa,l2,(int64_t)(rnd64()&0x3ff00000007ULL));\n"
-    "    (void)CS(fz0,l1,fz1,l2,fz2,l2,fz3,l2,sreq,l1);\n"
-    "    (void)CB(fz0,l1,fz1,l2,NULL,0,fz2,l1,NULL,0,NULL,0,(int64_t)(rnd64()&0x1fffffULL),256);\n"
-    "    (void)CB(fz0,l1,fz1,l2,fz2,l1,fz3,l2,&blk,l1,fa,l2,(int64_t)rnd64(),(int64_t)(rnd64()%80)-4);}\n"
-    "#undef CA\n#undef CS\n#undef CB\n  return 0;\n}\n"))
-
-(def- gate3-c-part2 () -> str
-  (cat
-    "typedef struct { uint64_t lo, last; int32_t idx, pad; } Iv;\n"
-    "typedef struct { int32_t node; uint32_t where; int32_t buf, pad; uint64_t delta; } Site;\n"
-    "typedef struct { uint64_t base, span, limit; uint8_t cand, p0; uint16_t p1; uint32_t p2; } Desc;\n"
-    "static int test_cgp_oracles_and_hostile(void) {\n"
-    "  /* 7. w10d_cgp_validate_params */\n"
-    "  uint64_t off[3] = {0, 8, 16}, sz[3] = {8, 8, 16}, blob = 0;\n"
-    "  CHK(w10d_cgp_validate_params((const uint8_t *)off, 24, (const uint8_t *)sz, 24, 3, (uint8_t *)&blob, 8) == 1 && blob == 32, \"params ok\");\n"
-    "  sz[1] = 0; CHK(w10d_cgp_validate_params((const uint8_t *)off, 24, (const uint8_t *)sz, 24, 3, (uint8_t *)&blob, 8) == 0, \"params sz=0\");\n"
-    "  sz[1] = 32768; off[1] = 1; CHK(w10d_cgp_validate_params((const uint8_t *)off, 24, (const uint8_t *)sz, 24, 3, (uint8_t *)&blob, 8) == 0, \"params >32768\");\n"
-    "  CHK(w10d_cgp_validate_params(NULL, 0, NULL, 0, -1, (uint8_t *)&blob, 8) == -1 && w10d_cgp_validate_params(NULL, 0, NULL, 0, 1024, (uint8_t *)&blob, 8) == 0, \"params neg/1024\");\n"
-    "  /* 8. w10d_cgp_check_addr_site + Astra M1 n_iv <= 0 / bad P checks */\n"
-    "  Desc dsc[2] = {{0x1000, 256, 128, 1, 0, 0, 0}, {0x2000, 256, 128, 1, 0, 0, 0}};\n"
-    "  uint8_t ok[2] = {1, 1}; uint64_t delta = 0;\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x1010, 32, 0, 2, 2, (uint8_t *)&delta, 8) == 1 && delta == 0x10, \"check_addr ok\");\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x1070, 32, 0, 2, 2, (uint8_t *)&delta, 8) == 2, \"check_addr kill oob\");\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x1010, (int64_t)UINT64_MAX, 0, 2, 2, (uint8_t *)&delta, 8) == 2, \"check_addr wrap\");\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x1010, 32, -1, 2, 2, (uint8_t *)&delta, 8) == 0, \"check_addr nomatch\");\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x1010, 32, 0, -1, 2, (uint8_t *)&delta, 8) == -1, \"M1 n_iv=-1\");\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x1010, 32, 0, 0, 2, (uint8_t *)&delta, 8) == -1, \"M1 n_iv=0\");\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x1010, 32, 0, 3, 2, (uint8_t *)&delta, 8) == -1, \"M1 n_iv>P\");\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x1010, 32, 0, 2, 3, (uint8_t *)&delta, 8) == -1, \"M1 bad P=3\");\n"
-    "  /* kparam kill uses extent 0: below-limit records, at/after limit or below base kills. */\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x107f, 0, 0, 2, 2, (uint8_t *)&delta, 8) == 1 && delta == 127, \"kparam last byte\");\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x1080, 0, 0, 2, 2, (uint8_t *)&delta, 8) == 2, \"kparam at limit\");\n"
-    "  CHK(w10d_cgp_check_addr_site((const uint8_t *)dsc, sizeof(dsc), ok, 2, 0x0fff, 0, 0, 2, 2, (uint8_t *)&delta, 8) == 2, \"kparam below base\");\n"
-    "  /* 9. w10d_cgp_record_site exact record + hostile metadata */\n"
-    "  Site sites[8]; memset(sites, 0xa5, sizeof(sites));\n"
-    "  CHK(w10d_cgp_record_site((uint8_t *)sites, sizeof(sites), 3, 7, 4294967295, 2, 0x123) == 1, \"record ok\");\n"
-    "  CHK(sites[3].node == 7 && sites[3].where == 4294967295u && sites[3].buf == 2 && sites[3].pad == 0 && sites[3].delta == 0x123, \"record exact\");\n"
-    "  CHK((uint32_t)sites[2].node == 0xa5a5a5a5u && (uint32_t)sites[4].node == 0xa5a5a5a5u, \"record neighbors untouched\");\n"
-    "  CHK(w10d_cgp_record_site((uint8_t *)sites, sizeof(sites), 8, 0, 0, 0, 0) == 0 && w10d_cgp_record_site(NULL, 0, 0, 0, 0, 0, 0) == 0, \"record full\");\n"
-    "  CHK(w10d_cgp_record_site((uint8_t *)sites, sizeof(sites), -1, 0, 0, 0, 0) == -1, \"record ns=-1\");\n"
-    "  CHK(w10d_cgp_record_site((uint8_t *)sites, sizeof(sites), INT64_MAX, 0, 0, 0, 0) == -1, \"record ns=INT64_MAX\");\n"
-    "  CHK(w10d_cgp_record_site((uint8_t *)sites, sizeof(sites), 0, -1, 0, 0, 0) == -1, \"record node=-1\");\n"
-    "  CHK(w10d_cgp_record_site((uint8_t *)sites, sizeof(sites), 0, 0, -1, 0, 0) == -1, \"record where=-1\");\n"
-    "  CHK(w10d_cgp_record_site((uint8_t *)sites, sizeof(sites), 0, 0, 4294967296, 0, 0) == -1, \"record where>u32\");\n"
-    "  CHK(w10d_cgp_record_site((uint8_t *)sites, sizeof(sites), 0, 0, 0, -1, 0) == -1, \"record b=-1\");\n"
-    "  /* 10. w10d_cgp_compact_sites: mixed live/dead from a nonzero start offset */\n"
-    "  Site cs[6] = {{0, 0, 0, 0, 10}, {0, 8, 1, 0, 11}, {1, 0, 0, 0, 12}, {1, 8, 2, 0, 13}, {1, 16, 1, 0, 14}, {1, 24, 0, 0, 15}};\n"
-    "  const Site cwant[5] = {{0, 0, 0, 0, 10}, {0, 8, 1, 0, 11}, {1, 0, 0, 0, 12}, {1, 8, 2, 0, 13}, {1, 24, 0, 0, 15}};\n"
-    "  uint8_t cok[3] = {1, 0, 1};\n"
-    "  CHK(w10d_cgp_compact_sites((uint8_t *)cs, sizeof(cs), cok, 3, 2, 6) == 5 && memcmp(cs, cwant, sizeof(cwant)) == 0, \"compact mixed from 2\");\n"
-    "  CHK(w10d_cgp_compact_sites((uint8_t *)cs, sizeof(cs), cok, 3, 5, 5) == 5 && w10d_cgp_compact_sites((uint8_t *)cs, sizeof(cs), cok, 3, 6, 5) == -1, \"compact empty/inverted\");\n"
-    "  /* 11. w10d_cgp_finalize_buf_counts */\n"
-    "  uint8_t ok2[3] = {1, 1, 1}; int32_t cnt2[3] = {0};\n"
-    "  Site fs[2] = {{0, 0, 0, 0, 0}, {1, 0, 2, 0, 8}};\n"
-    "  CHK(w10d_cgp_finalize_buf_counts((const uint8_t *)fs, sizeof(fs), ok2, 3, (uint8_t *)cnt2, sizeof(cnt2), 3, 2) == 2 && ok2[0]==1 && ok2[1]==0 && ok2[2]==1 && cnt2[0]==1 && cnt2[1]==0 && cnt2[2]==1, \"finalize ok\");\n"
-    "  CHK(w10d_cgp_finalize_buf_counts((const uint8_t *)fs, sizeof(fs), ok2, 3, (uint8_t *)cnt2, sizeof(cnt2), -1, 2) == -1, \"finalize nbuf=-1\");\n"
-    "  /* 12. w10d_cgp_retarget_nonkernel + Astra M2/Opus L6 atomic u64-wrap preflight */\n"
-    "  uint8_t nodes[344 * 3] = {0}; int32_t nt1 = 1, nt2 = 2, nt0 = 0; uint64_t fblob = 0x1234;\n"
-    "  memcpy(nodes + 8, &nt1, 4); memcpy(nodes + 344 + 8, &nt2, 4); memcpy(nodes + 688 + 8, &nt0, 4); memcpy(nodes + 688 + 88, &fblob, 8);\n"
-    "  Site rs[3] = {{0, 0, 0, 0, 0x10}, {1, 0, 0, 0, 0x20}, {2, 0, 0, 0, 0x30}};\n"
-    "  uint8_t snap[344 * 3]; memcpy(snap, nodes, sizeof(nodes));\n"
-    "  CHK(w10d_cgp_retarget_nonkernel((const uint8_t *)rs, sizeof(rs), nodes, sizeof(nodes), 0, 3, (int64_t)(UINT64_MAX - 7u), 3) == -1, \"M2 wrap reject\");\n"
-    "  CHK(memcmp(nodes, snap, sizeof(nodes)) == 0, \"M2 zero mutations on wrap\");\n"
-    "  Site rs_kwrap[2] = {{0, 0, 0, 0, 4}, {2, 0, 0, 0, 16}};\n"
-    "  CHK(w10d_cgp_retarget_nonkernel((const uint8_t *)rs_kwrap, sizeof(rs_kwrap), nodes, sizeof(nodes), 0, 2, (int64_t)(UINT64_MAX - 7u), 3) == -1, \"M2 kernel wrap reject\");\n"
-    "  CHK(memcmp(nodes, snap, sizeof(nodes)) == 0, \"M2 zero mutations on kernel wrap\");\n"
-    "  CHK(w10d_cgp_retarget_nonkernel((const uint8_t *)rs, sizeof(rs), nodes, sizeof(nodes), 0, 3, 0x9000, 3) == 1, \"retarget mixed ok\");\n"
-    "  uint64_t got_mc = 0, got_ms = 0; memcpy(&got_mc, nodes + 152, 8); memcpy(&got_ms, nodes + 344 + 304, 8);\n"
-    "  CHK(got_mc == 0x9010 && got_ms == 0x9020 && nodes[12] == 1 && nodes[344 + 12] == 1, \"retarget patched vals\");\n"
-    "  /* 256-round hostile fuzz across all w10d_cgp_* (negative/null/short/wrap, 0 traps) */\n"
-    "  for (int t = 0; t < 256; ++t) {\n"
-    "    (void)w10d_cgp_record_site((uint8_t *)sites, (int64_t)(rnd64() % (sizeof(sites) + 8)) - 8, (int64_t)(rnd64() % 12) - 2, (int64_t)rnd64(), (int64_t)rnd64(), (int64_t)(rnd64() % 6) - 2, (int64_t)rnd64());\n"
-    "    (void)w10d_cgp_check_addr_site((const uint8_t *)dsc, (int64_t)(rnd64() % 80) - 4, ok, (int64_t)(rnd64() % 4) - 1, (int64_t)rnd64(), (int64_t)rnd64(), (int64_t)(rnd64() % 6) - 2, (int64_t)(rnd64() % 6) - 2, (int64_t)(rnd64() & 7), (uint8_t *)&delta, (int64_t)(rnd64() % 12) - 2);\n"
-    "    (void)w10d_cgp_compact_sites((uint8_t *)sites, (int64_t)(rnd64() % 100) - 5, ok, (int64_t)(rnd64() % 4) - 1, (int64_t)(rnd64() % 5) - 2, (int64_t)(rnd64() % 5) - 2);\n"
-    "    (void)w10d_cgp_finalize_buf_counts((const uint8_t *)fs, (int64_t)(rnd64() % 60) - 4, ok2, (int64_t)(rnd64() % 5) - 1, (uint8_t *)cnt2, (int64_t)(rnd64() % 16) - 2, (int64_t)(rnd64() % 5) - 2, (int64_t)(rnd64() % 5) - 2);\n"
-    "    (void)w10d_cgp_retarget_nonkernel((const uint8_t *)rs, (int64_t)(rnd64() % 80) - 5, nodes, (int64_t)(rnd64() % 1100) - 5, (int64_t)(rnd64() % 5) - 2, (int64_t)(rnd64() % 5) - 2, (int64_t)rnd64(), (int64_t)(rnd64() % 5) - 2);\n"
-    "  }\n"
-    "  return 0;\n}\n"
-    "int main(void) {\n"
-    "  if (test_shampoo_oracles() != 0) return 1;\n"
-    "  if (test_cgp_oracles_and_hostile() != 0) return 2;\n"
-    "  printf(\"W10D_GATE3_CABI_OK\\n\"); return 0;\n}\n"))
-
-;; Real C-header mock-CUDA oracle exercising rt_cuda_cg_patch.h create/retarget/commit end to end.
-(def- gate3b-cg-src () -> str
-  (cat
-    "#define _POSIX_C_SOURCE 200809L\n#define main rt_daemon_main\n#include \"ext/ml/alien_ml_rt.c\"\n"
-    "#undef main\n#include \"ext/ml/rt_cuda_shampoo.h\"\n"
-    "#define OCHK(c, m) do { if (!(c)) { fprintf(stderr, \"ORACLE FAIL: %s (line %d)\\n\", (m), __LINE__); return 1; } } while (0)\n"
-    "static uint64_t g_kv[4] = { 0x10000, 0x30008, 0x30100, 0x20000 };\n"
-    "static void *g_kargv[4] = { &g_kv[0], &g_kv[1], &g_kv[2], &g_kv[3] };\n"
-    "static int g_kn_sets = 0, g_mc_sets = 0, g_ms_sets = 0;\n"
-    "static uint64_t g_set_kv[4], g_mc_src = 0, g_mc_dst = 0, g_ms_dst = 0;\n"
-    "static CUresult m_get_nodes(CUgraph g, RtCgNode *ns, size_t *n) { (void)g; *n = 4; if (ns) { ns[0]=(RtCgNode)2; ns[1]=(RtCgNode)1; ns[2]=(RtCgNode)3; ns[3]=(RtCgNode)4; } return CUDA_SUCCESS; }\n"
-    "static CUresult m_node_type(RtCgNode nd, int *t) { uintptr_t id = (uintptr_t)nd; *t = id==1?RT_CGN_KERNEL : id==2?RT_CGN_MEMCPY : id==3?RT_CGN_MEMSET : RT_CGN_HOST; return CUDA_SUCCESS; }\n"
-    "static CUresult m_kn_get(RtCgNode nd, RtCgKernelParams *kp) { (void)nd; memset(kp,0,sizeof(*kp)); kp->func=(CUfunction)1; kp->kernel_params=g_kargv; return CUDA_SUCCESS; }\n"
-    "static CUresult m_kn_set(CUgraphExec ex, RtCgNode nd, const RtCgKernelParams *kp) { (void)ex; (void)nd; g_kn_sets++; for (int i = 0; i < 4; ++i) memcpy(&g_set_kv[i], kp->kernel_params[i], 8); return CUDA_SUCCESS; }\n"
-    "static CUresult m_fn_pinfo(CUfunction f, size_t i, size_t *o, size_t *s) { (void)f; if (i>=4) return 1; *o=i*8; *s=8; return CUDA_SUCCESS; }\n"
-    "static CUresult m_mc_get(RtCgNode nd, RtCgMemcpy3D *m) { (void)nd; memset(m,0,sizeof(*m)); m->src_type=RT_CG_MEM_DEVICE; m->src_dev=0x10020; m->dst_type=RT_CG_MEM_DEVICE; m->dst_dev=0x20010; m->width_bytes=16; m->height=1; m->depth=1; return CUDA_SUCCESS; }\n"
-    "static CUresult m_mc_set(CUgraphExec ex, RtCgNode nd, const RtCgMemcpy3D *m, CUcontext c) { (void)ex; (void)nd; (void)c; g_mc_sets++; g_mc_src=(uint64_t)m->src_dev; g_mc_dst=(uint64_t)m->dst_dev; return CUDA_SUCCESS; }\n"
-    "static CUresult m_ms_get(RtCgNode nd, RtCgMemsetParams *m) { (void)nd; memset(m,0,sizeof(*m)); m->dst=0x20040; m->element_size=4; m->width=8; m->height=1; return CUDA_SUCCESS; }\n"
-    "static CUresult m_ms_set(CUgraphExec ex, RtCgNode nd, const RtCgMemsetParams *m, CUcontext c) { (void)ex; (void)nd; (void)c; g_ms_sets++; g_ms_dst=(uint64_t)m->dst; return CUDA_SUCCESS; }\n"
-    "/* Real rt_cuda_cg_patch.h: nonzero compaction start, one buffer killed by a kernel param, retarget + commit. */\n"
-    "static int test_cg_patch(void) {\n"
-    "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); OCHK(st != NULL, \"alloc st\");\n"
-    "  RtCgPatchApi api = {0};\n"
-    "  api.get_nodes = m_get_nodes; api.node_type = m_node_type; api.kn_get = m_kn_get; api.kn_set = m_kn_set;\n"
-    "  api.fn_pinfo = m_fn_pinfo; api.mc_get = m_mc_get; api.mc_set = m_mc_set; api.ms_get = m_ms_get; api.ms_set = m_ms_set;\n"
-    "  RtCgpBufDesc bufs[3] = {{0x10000, 4096, 4096, true}, {0x20000, 4096, 4096, true}, {0x30000, 4096, 16, true}};\n"
-    "  RtCgPatch *p = rt_cgp_create_with_api(st, &api, (CUgraph)0xdead, bufs, 3);\n"
-    "  OCHK(p != NULL && p->ok[0] && p->ok[1] && !p->ok[2], \"cgp create ok, buf2 killed\");\n"
-    "  static const RtCgpSite want[5] = {{0, 0, 0, 0x20}, {1, 0, 0, 0}, {0, 1, 1, 0x10}, {1, 24, 1, 0}, {2, 0, 1, 0x40}};\n"
-    "  OCHK(p->n_sites == 5 && p->n_nodes == 3 && p->count[0] == 2 && p->count[1] == 3 && p->count[2] == 0 && p->first[0] == 0 && p->first[1] == 2, \"cgp site index\");\n"
-    "  for (int i = 0; i < 5; ++i)\n"
-    "    OCHK(p->sites[i].node == want[i].node && p->sites[i].where == want[i].where && p->sites[i].buf == want[i].buf && p->sites[i].delta == want[i].delta, \"cgp exact sites\");\n"
-    "  OCHK(!rt_cgp_retarget(p, 0, UINT64_MAX - 7u) && p->cur[0] == 0x10000, \"cgp wraparound rejected cleanly\");\n"
-    "  OCHK(!rt_cgp_retarget(p, 2, 0x70000), \"cgp dead buf retarget rejected\");\n"
-    "  OCHK(rt_cgp_retarget(p, 0, 0x50000) && rt_cgp_retarget(p, 1, 0x60000), \"cgp retarget ok\");\n"
-    "  OCHK(rt_cgp_commit(st, p, (CUgraphExec)0xbeef), \"cgp commit ok\");\n"
-    "  OCHK(g_kn_sets == 1 && g_mc_sets == 1 && g_ms_sets == 1, \"cgp 3 node sets\");\n"
-    "  OCHK(g_set_kv[0] == 0x50000 && g_set_kv[1] == 0x30008 && g_set_kv[2] == 0x30100 && g_set_kv[3] == 0x60000, \"cgp kernel params\");\n"
-    "  OCHK(g_mc_src == 0x50020 && g_mc_dst == 0x60010 && g_ms_dst == 0x60040, \"cgp patched addrs\");\n"
-    "  rt_cgp_free(st, p);\n"
-    "  g_kargv[1] = NULL;\n"
-    "  OCHK(rt_cgp_create_with_api(st, &api, (CUgraph)0xdead, bufs, 3) == NULL, \"cgp null kernel param fails closed\");\n"
-    "  g_kargv[1] = &g_kv[1];\n"
-    "  free(st);\n"
-    "  return 0;\n"
-    "}\n"))
-
-;; Mock-CUDA kernel identity/args/grid trace oracle for rt_cuda_shampoo.h.
-(def- gate3b-sh-src () -> str
-  (cat
-    "/* Mock CUDA/cuBLASLt trace: kernel identity, grid, block shape and every argument, in launch order. */\n"
-    "typedef struct { int fn; unsigned grid; uint64_t v[10]; } Ent;\n"
-    "static Ent g_tr[128], g_want[128];\n"
-    "static int g_ntr = 0, g_nwant = 0, g_bad = 0, g_frees = 0, g_reads8 = 0, g_op_seq = 0, g_op_tr[64][2];\n"
-    "static uint64_t g_next_dev = 0x1000000;\n"
-    "static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }\n"
-    "static uint64_t dbits(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }\n"
-    "static Ent *tr_push(int fn, unsigned grid) {\n"
-    "  if (g_ntr >= 128) { g_bad = 1; g_ntr = 0; }\n"
-    "  Ent *e = &g_tr[g_ntr++]; e->fn = fn; e->grid = grid; return e;\n"
-    "}\n"
-    "static CUresult m_sh_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **a, void **x) {\n"
-    "  static const char *const fmt[RT_SH_NKERNELS] = { [RT_SH_NORM] = \"qqdddd\", [RT_SH_MATRIX] = \"qqddqq\", [RT_SH_GRAFT] = \"qqqqdp\",\n"
-    "    [RT_SH_TILE] = \"qqdddddd\", [RT_SH_ADAM_TW_MAX] = \"qqqqqqddp\", [RT_SH_ADAM_TW_REDUCE] = \"qqd\", [RT_SH_ADAM_TW_APPLY] = \"qqqqqqqddp\" };\n"
-    "  int fn = (int)((uintptr_t)f - 100u);\n"
-    "  if (fn < 0 || fn >= RT_SH_NKERNELS || !fmt[fn] || gy != 1 || gz != 1 || bx != 256 || by != 1 || bz != 1 || sm != 0 || s != (CUstream)0x77 || x) { g_bad = 1; return 1; }\n"
-    "  Ent *e = tr_push(fn, gx);\n"
-    "  for (int i = 0; fmt[fn][i]; ++i) {\n"
-    "    if (fmt[fn][i] == 'q') memcpy(&e->v[i], a[i], 8);\n"
-    "    else if (fmt[fn][i] == 'd') { uint32_t u; memcpy(&u, a[i], 4); e->v[i] = u; }\n"
-    "    else { const rt_shampoo_adam_args *p = (const rt_shampoo_adam_args *)a[i]; e->v[i] = fbits(p->lr) | ((uint64_t)fbits(p->c2) << 32); }\n"
-    "  }\n"
-    "  return CUDA_SUCCESS;\n"
-    "}\n"
-    "static CUresult m_alloc(CUdeviceptr *out, size_t n) { (void)n; *out = (CUdeviceptr)g_next_dev; g_next_dev += 0x1000000; return CUDA_SUCCESS; }\n"
-    "static CUresult m_free(CUdeviceptr d) { (void)d; g_frees++; return CUDA_SUCCESS; }\n"
-    "static CUresult m_set8(CUdeviceptr d, unsigned char c, size_t n, CUstream s) { (void)d; (void)n; (void)s; if (c) g_bad = 1; return CUDA_SUCCESS; }\n"
-    "static CUresult m_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }\n"
-    "static CUresult m_dtoh(void *dst, CUdeviceptr src, size_t n) {\n"
-    "  Ent *e = tr_push(-2, 0); e->v[0] = (uint64_t)src; e->v[1] = n;\n"
-    "  double d[2] = { 4.0, 9.0 };\n"
-    "  if (n == 8) d[0] = (g_reads8++ & 1) ? 0.0 : 16.0;\n"
-    "  memcpy(dst, d, n <= sizeof(d) ? n : sizeof(d));\n"
-    "  return CUDA_SUCCESS;\n"
-    "}\n"
-    "static cublasStatus_t m_op_create(rt_shampoo_lt_op *o, cublasComputeType_t c, cudaDataType_t t) {\n"
-    "  (void)c; (void)t; int id = ++g_op_seq; if (id < 64) { g_op_tr[id][0] = g_op_tr[id][1] = 0; }\n"
-    "  *o = (rt_shampoo_lt_op)(uintptr_t)id; return CUBLAS_STATUS_SUCCESS; }\n"
-    "static cublasStatus_t m_op_destroy(rt_shampoo_lt_op o) { (void)o; return CUBLAS_STATUS_SUCCESS; }\n"
-    "static cublasStatus_t m_op_set(rt_shampoo_lt_op o, int k, const void *v, size_t n) {\n"
-    "  int id=(int)(uintptr_t)o, val=0; if (n==4 && v) memcpy(&val, v, 4);\n"
-    "  if (id>0 && id<64 && (k==RT_SH_LT_TRANSA || k==RT_SH_LT_TRANSB)) g_op_tr[id][k==RT_SH_LT_TRANSA?0:1]=val;\n"
-    "  return CUBLAS_STATUS_SUCCESS; }\n"
-    "static cublasStatus_t m_lay_create(rt_shampoo_lt_layout *l, cudaDataType_t t, uint64_t r, uint64_t c, int64_t d)\n"
-    "  { (void)t; (void)r; (void)c; (void)d; *l = (rt_shampoo_lt_layout)0x1; return CUBLAS_STATUS_SUCCESS; }\n"
-    "static cublasStatus_t m_lay_destroy(rt_shampoo_lt_layout l) { (void)l; return CUBLAS_STATUS_SUCCESS; }\n"
-    "static cublasStatus_t m_lt_destroy(rt_shampoo_lt_handle h) { (void)h; return CUBLAS_STATUS_SUCCESS; }\n"
-    "static cublasStatus_t m_matmul(rt_shampoo_lt_handle h, rt_shampoo_lt_op op, const void *al, const void *a,\n"
-    "    rt_shampoo_lt_layout la, const void *b, rt_shampoo_lt_layout lb, const void *be, const void *c,\n"
-    "    rt_shampoo_lt_layout lc, void *d, rt_shampoo_lt_layout ld, const rt_shampoo_lt_algo *alg, void *ws,\n"
-    "    size_t wsz, CUstream s) {\n"
-    "  (void)h; (void)al; (void)la; (void)lb; (void)be; (void)lc; (void)ld; (void)alg; (void)ws; (void)wsz; (void)s;\n"
-    "  if (c != d) { g_bad = 1; } int id = (int)(uintptr_t)op;\n"
-    "  int tc = (id > 0 && id < 64) ? ((g_op_tr[id][0] == CUBLAS_OP_T) + (g_op_tr[id][1] == CUBLAS_OP_T)) : -1;\n"
-    "  Ent *e = tr_push(-1, 0); e->v[0] = (uint64_t)(uintptr_t)b; e->v[1] = (uint64_t)(uintptr_t)a;\n"
-    "  e->v[2] = (uint64_t)(uintptr_t)c;\n"
-    "  e->v[3] = (uint64_t)(tc & 7) | ((uint64_t)(g_op_tr[id][0] & 3) << 4) | ((uint64_t)(g_op_tr[id][1] & 3) << 8);\n"
-    "  return CUBLAS_STATUS_SUCCESS; }\n"))
-
-;; Expected launch traces and main().
-(def- gate3b-want-src () -> str
-  (cat
-    "static void want_push(int fn, unsigned grid, const uint64_t *v, size_t n) {\n"
-    "  Ent *e = &g_want[g_nwant++ % 128]; e->fn = fn; e->grid = grid; memcpy(e->v, v, n * sizeof(*v));\n"
-    "}\n"
-    "#define EX(f, gr, ...) do { const uint64_t x_[] = { __VA_ARGS__ }; want_push((f), (gr), x_, sizeof(x_) / sizeof(x_[0])); } while (0)\n"
-    "#define GEMM(a, b, c) EX(-1, 0, (a), (b), (c), 0)\n"
-    "#define GEMMT(a, b, c, tr) EX(-1, 0, (a), (b), (c), (tr))\n"
-    "#define READ(src, n) EX(-2, 0, (src), (n))\n"
-    "static void want_root(uint64_t out, uint64_t a, uint64_t r, uint64_t s, uint64_t sum, float eps) {\n"
-    "  EX(RT_SH_MATRIX, 1, a, r, 4, 4, dbits(0), dbits(eps)); EX(RT_SH_NORM, 1, r, sum, 16, 3, 0, 0); READ(sum, 8);\n"
-    "  EX(RT_SH_MATRIX, 1, r, r + 3 * s, 4, 1, dbits(0.125), dbits(0));\n"
-    "  EX(RT_SH_MATRIX, 1, 0, r + s, 4, 3, dbits(0), dbits(0));\n"
-    "  EX(RT_SH_MATRIX, 1, r + 3 * s, r + 2 * s, 4, 1, dbits(-0.125), dbits(1.25));\n"
-    "  GEMM(r + s, r + 2 * s, r); GEMM(r + 2 * s, r + 2 * s, r + 4 * s);\n"
-    "  GEMM(r + 4 * s, r + 3 * s, r + 5 * s); GEMM(r + 5 * s, r + 4 * s, r + 6 * s);\n"
-    "  EX(RT_SH_NORM, 1, r + 6 * s, sum, 16, 3, 5, 0); READ(sum, 8);\n"
-    "  EX(RT_SH_MATRIX, 1, r, out, 4, 2, dbits(0.5 * pow(4.0, -0.25)), dbits(0)); }\n"
-    "static int tr_check(const char *what) {\n"
-    "  if (g_bad || g_ntr != g_nwant) { fprintf(stderr, \"FAIL %s len %d!=%d\\n\", what, g_ntr, g_nwant); return 1; }\n"
-    "  for (int i = 0; i < g_ntr; ++i) if (memcmp(&g_tr[i], &g_want[i], sizeof(Ent)) != 0) {\n"
-    "    fprintf(stderr, \"FAIL %s[%d] fn=%d want %d\\n\", what, i, g_tr[i].fn, g_want[i].fn); return 1; }\n"
-    "  memset(g_tr, 0, sizeof(g_tr)); memset(g_want, 0, sizeof(g_want)); g_ntr = g_nwant = 0; return 0; }\n"
-    "static int test_cuda_launches(rt_cuda_shampoo_t *mcu) {\n"
-    "  const uint64_t R = mcu->reduce, pw = fbits(0.01f) | ((uint64_t)fbits(1.f - 0.99f) << 32);\n"
-    "  rt_adam_clippy_v3_options_t ao = {{0.01f,0.9f,0.99f,1e-8f,0.01f,1.f,0.1f,0.01f,1u}, 1u, 0u};\n"
-    "  OCHK(rt_cuda_adam_clippy_v3_step(mcu,0x1000,0,0x2000,0x3000,0x4000,0,1024u,0,&ao)==0, \"v3 3p\");\n"
-    "  EX(RT_SH_ADAM_TW_MAX, 4, 0x1000, 0x2000, 0x3000, 0x4000, 0, R, 1024, 0, pw);\n"
-    "  EX(RT_SH_ADAM_TW_REDUCE, 1, R, R + 8192, 4);\n"
-    "  EX(RT_SH_ADAM_TW_APPLY, 4, 0x1000, 0, 0x2000, 0x3000, 0x4000, 0, R + 8192, 1024, 0, pw);\n"
-    "  OCHK(rt_cuda_adam_clippy_v3_step(mcu,0x1000,0x1800,0x2000,0x3000,0x4000,0x4800,256u,1,&ao)==0, \"v3 2p\");\n"
-    "  EX(RT_SH_ADAM_TW_MAX, 1, 0x1000, 0x2000, 0x3000, 0x4000, 0x4800, R, 256, 1, pw);\n"
-    "  EX(RT_SH_ADAM_TW_APPLY, 1, 0x1000, 0x1800, 0x2000, 0x3000, 0x4000, 0x4800, R, 256, 1, pw);\n"
-    "  OCHK(rt_cuda_grad_norm_sq(mcu, 0x5000, 0x2000, 1024u, 0) == 0, \"cuda norm 2-pass\");\n"
-    "  EX(RT_SH_NORM, 4, 0x2000, R, 1024, 0, 0, 0); EX(RT_SH_NORM, 1, R, 0x5000, 4, 3, 0, 1);\n"
-    "  return tr_check(\"adam/norm\"); }\n"
-    "/* Two 4x4 blocks: nonzero block index/offset, all address words from an independent C layout reference. */\n"
-    "static int test_cuda_shampoo_step(rt_cuda_shampoo_t *mcu) {\n"
-    "  rt_cuda_shampoo_state_t *s = NULL;\n"
-    "  OCHK(rt_shampoo_state_init(&s, mcu, 4u, 8u, 4u, 0u, 1u) == RT_SHAMPOO_OK && s != NULL, \"gpu shampoo init\");\n"
-    "  OCHK(s->count == 2 && s->tiles[1].index == 4 && s->tiles[1].offset != 0 && s->pitch >= 16, \"gpu shampoo blocks\");\n"
-    "  const uint64_t W = 0x9000000, G = 0xa000000, sum = mcu->reduce + 8192, S = s->pitch * 8u, st4 = s->pitch * 4u;\n"
-    "  rt_shampoo_options_t so = {0.01f, 0.9f, 0.99f, 1e-6f, 0.01f, RT_SHAMPOO_ADAM, 1u};\n"
-    "  const uint64_t pw = fbits(so.lr) | ((uint64_t)fbits(1.f - so.beta2) << 32);\n"
-    "  const float rate = (float)(-(double)so.lr * sqrt(4.0) / (sqrt(9.0) + (double)so.eps)), decay = so.lr * so.weight_decay;\n"
-    "  OCHK(rt_cuda_shampoo_step(s, W, G, &so) == RT_SHAMPOO_OK && s->step == 1, \"gpu shampoo step\");\n"
-    "  for (size_t i = 0; i < s->count; ++i) {\n"
-    "    size_t offs[4];\n"
-    "    rt_shampoo_block_layout(4u, 4u, offs);\n"
-    "    const uint64_t l = s->dev_state + s->tiles[i].offset, r = l + offs[0], m = l + offs[1], v = l + offs[2];\n"
-    "    const uint64_t g = s->dev_scratch, li = g + st4, ri = li + st4, tmp = ri + st4, pre = tmp + st4;\n"
-    "    const uint64_t graft = pre + st4, gd = graft + st4, root = gd + S, base = s->tiles[i].index * 4u;\n"
-    "    EX(RT_SH_TILE, 1, G + base, g, 4, 4, 8, 0, fbits(0), fbits(0));\n"
-    "    EX(RT_SH_TILE, 1, g, gd, 4, 4, 4, 2, fbits(0), fbits(0));\n"
-    "    GEMMT(gd, gd, l, 1u | (1u << 4)); GEMMT(gd, gd, r, 1u | (1u << 8));\n"
-    "    want_root(li, l, root, S, sum, so.eps);\n"
-    "    want_root(ri, r, root, S, sum, so.eps);\n"
-    "    GEMM(li, g, tmp); GEMM(tmp, ri, pre);\n"
-    "    EX(RT_SH_GRAFT, 1, g, m, v, graft, 16, pw);\n"
-    "    EX(RT_SH_NORM, 1, graft, sum, 16, 0, 0, 0);\n"
-    "    EX(RT_SH_NORM, 1, pre, sum + 8, 16, 0, 0, 0);\n"
-    "    READ(sum, 16);\n"
-    "    EX(RT_SH_TILE, 1, W + base, pre, 4, 4, 8, 1, fbits(rate), fbits(-decay));\n"
-    "  }\n"
-    "  OCHK(tr_check(\"gpu shampoo\") == 0, \"gpu shampoo trace\");\n"
-    "  rt_shampoo_state_destroy(s);\n"
-    "  OCHK(g_frees == 2, \"gpu shampoo frees\");\n"
-    "  return 0;\n"
-    "}\n"
-    "int main(void) {\n"
-    "  if (test_cg_patch() != 0) return 1;\n"
-    "  rt_cuda_shampoo_t mcu = {0};\n"
-    "  mcu.cuLaunchKernel = m_sh_launch; mcu.reduce = 0x100000; mcu.stream = (CUstream)0x77;\n"
-    "  mcu.cuMemAlloc_v2 = m_alloc; mcu.cuMemFree_v2 = m_free; mcu.cuMemsetD8Async = m_set8;\n"
-    "  mcu.cuStreamSynchronize = m_sync; mcu.cuMemcpyDtoH_v2 = m_dtoh;\n"
-    "  for (int i = 0; i < RT_SH_NKERNELS; ++i) mcu.fn[i] = (CUfunction)(uintptr_t)(100 + i);\n"
-    "  mcu.lt.handle = (rt_shampoo_lt_handle)0x1; mcu.lt.destroy = m_lt_destroy;\n"
-    "  mcu.lt.op_create = m_op_create; mcu.lt.op_destroy = m_op_destroy; mcu.lt.op_set = m_op_set;\n"
-    "  mcu.lt.layout_create = m_lay_create; mcu.lt.layout_destroy = m_lay_destroy; mcu.lt.matmul = m_matmul;\n"
-    "  if (test_cuda_launches(&mcu) != 0) return 2;\n"
-    "  if (test_cuda_shampoo_step(&mcu) != 0) return 3;\n"
-    "  rt_shampoo_lt_close(&mcu);\n"
-    "  /* CPU paths of the same header. */\n"
-    "  rt_adam_clippy_v3_options_t ao={{0.01f,0.9f,0.99f,1e-8f,0.01f,1.f,0.1f,0.01f,1u},1u,0u};\n"
-    "  float w[8]={1,-2,3,-4,.5f,-.5f,2,-1}, g[8]={.2f,-.3f,.4f,-.1f,.5f,-.2f,.1f,.3f}, m[8]={0}, v[8]={0};\n"
-    "  rt_cuda_shampoo_state_t *shs=NULL; float sw[16], sg[16];\n"
-    "  for (int i=0;i<16;++i){sw[i]=(float)(i+1)*0.1f; sg[i]=(float)((i%5)-2)*0.25f;}\n"
-    "  rt_shampoo_options_t so={0.01f,0.9f,0.99f,1e-6f,0.01f,RT_SHAMPOO_ADAM,0u};\n"
-    "  OCHK(rt_cpu_adam_clippy_v3_step(w,NULL,g,m,v,NULL,8u,RT_SHAMPOO_F32,&ao)==0 &&\n"
-    "       rt_shampoo_state_init(&shs,NULL,4u,4u,2u,0u,1u)==0 && shs && rt_cpu_shampoo_step(shs,sw,sg,&so)==0,\n"
-    "       \"shampoo cpu\");\n"
-    "  rt_shampoo_state_destroy(shs); if (test_cpu_hdr_pins(&so) != 0) { return 4; }\n"
-    "  printf(\"W10D_GATE3B_ORACLE_OK\\n\"); return 0; }\n"))
-
-;; Extra CPU header pins (AMSGrad -0.0, V3 TW/EW, M1 m==v alias, M3 BF16 status, L1 F16 -25 & 5x5 DGEMM).
-(def- gate3b-cpu-src () -> str
-  (cat
-    "static int test_cpu_hdr_pins(const rt_shampoo_options_t *so) {\n"
-    "  float m1w=1.f, m1g=0x1.6a09e6p-75f, m1m=0, m1v=0, m1vm=0; uint32_t vb=0x80000005u; memcpy(&m1v,&vb,4);\n"
-    "  uint16_t m1sh=0; rt_adam_clippy_options_t m1o={1e-3f,0.9f,0.2f,1e-8f,0.01f,1.f,0.1f,0.01f,1u};\n"
-    "  OCHK(rt_cpu_adam_clippy_step(&m1w,&m1sh,&m1g,&m1m,&m1v,&m1vm,1u,RT_SHAMPOO_F32,&m1o)==0 &&\n"
-    "       fbits(m1v)==0x80000000u && fbits(m1vm)==0x80000000u && m1sh==0x3f80u, \"hdr AMSGrad -0.0\");\n"
-    "  float wa[2]={1,100}, wb[2]={1,100}, gg[2]={10,.01f}, ma[2]={0}, va[2]={0}, mb[2]={0}, vb2[2]={0};\n"
-    "  rt_adam_clippy_v3_options_t v3tw={{.5f,.9f,.99f,1e-8f,0,1,.01f,.001f,1u},1u,0u}, v3ew={v3tw.base,0u,0u};\n"
-    "  OCHK(rt_cpu_adam_clippy_v3_step(wa,NULL,gg,ma,va,NULL,2u,RT_SHAMPOO_F32,&v3tw)==0 &&\n"
-    "       rt_cpu_adam_clippy_v3_step(wb,NULL,gg,mb,vb2,NULL,2u,RT_SHAMPOO_F32,&v3ew)==0 &&\n"
-    "       fbits(wa[1])!=fbits(wb[1]), \"hdr V3 TW vs EW\");\n"
-    "  uint16_t fw16[4]={1,0x03ffu,0x8001u,0x0400u}, fg16[4]={1,0x0200u,0x8001u,0x3c00u}; float facc[1]={0};\n"
-    "  uint32_t fidx[1]={0}; float rm[4]={16,0,0,81}, rop2[4]={0}, rop4[4]={0}, mw[24], mg[24];\n"
-    "  OCHK(rt_cpu_rowwise_adagrad(fw16,facc,fidx,fg16,1u,4u,1u,RT_SHAMPOO_F16,RT_SHAMPOO_F16,.5f,1e-6f,0)==0 &&\n"
-    "       fw16[0]==0 && fw16[1]==0x01ffu && fw16[2]==0x8000u && fw16[3]==0xbc00u &&\n"
-    "       rt_cpu_shampoo_inv_root_f32(rop2,rm,2u,2u,64u)==0 && rt_cpu_shampoo_inv_root_f32(rop4,rm,2u,4u,64u)==0 &&\n"
-    "       fabsf(rop2[0]-.25f)<1e-5f && fabsf(rop4[0]-.5f)<1e-5f && fabsf(rop4[3]-1.f/3.f)<1e-5f, \"hdr F16+root\");\n"
-    "  rt_cuda_shampoo_state_t *ms=NULL; for (int i=0;i<24;++i){mw[i]=1.f+(float)i*.05f; mg[i]=(i&1)?-.2f:.3f;}\n"
-    "  OCHK(rt_shampoo_state_init(&ms,NULL,4u,6u,2u,0u,1u)==0 && ms && rt_cpu_shampoo_step(ms,mw,mg,so)==0 &&\n"
-    "       fabsf(mw[23]-2.15f)>1e-6f, \"hdr 4x6 block\"); rt_shampoo_state_destroy(ms);\n"
-    "  float alw=1, alw0=0, alg=.5f, als=.25f, als0=.25f;\n"
-    "  rt_adam_clippy_options_t alo={.001f,.9f,.999f,1e-8f,0,1,1,1,1u};\n"
-    "  OCHK(rt_cpu_adam_clippy_step(&alw,NULL,&alg,&als,&als,NULL,1u,0,&alo)==0 && fbits(alw)==0x3f7ff522u &&\n"
-    "       fbits(als)==0x3e8cc986u && rt_cpu_adam_clippy_step(&alw0,NULL,&alg,&als0,&als0,NULL,1u,0,&alo)==0 &&\n"
-    "       fbits(alw0)==0xb92de0abu && fbits(als0)==0x3e8cc986u, \"M1 alias m==v\");\n"
-    "  float bfw[2]={1,-2}, bfm[2]={0}, bfv[2]={0}, bfvm[2]={0}; uint16_t bfg[2]={0x3f00u,0xbf00u}, bfsh[2]={0};\n"
-    "  OCHK(rt_cpu_adam_clippy_step(bfw,bfsh,bfg,bfm,bfv,bfvm,2u,1,&m1o)==0 && bfsh[0]!=0 && bfvm[0]>0 &&\n"
-    "       rt_cpu_adam_clippy_v3_step(bfw,bfsh,bfg,bfm,bfv,bfvm,2u,1,&v3tw)==0, \"M3 BF16 CPU Adam\");\n"
-    "  uint16_t ew[2]={1,1}, eg[2]={1,1}, em[3]={0}; float ea[1]={0}, g32[3];\n"
-    "  uint32_t u25[3]={0x33000001u,0x33000000u,0x32ffffffu};\n"
-    "  for (int i=0;i<3;++i){float tf; memcpy(&tf,&u25[i],4); g32[i]=-tf;}\n"
-    "  OCHK(rt_cpu_rowwise_adagrad(ew,ea,fidx,eg,1,2,1,2,2,.499f,1,0)==0 && ew[0]==1 && fbits(ea[0])==0x27800000u\n"
-    "       && (ea[0]=0, rt_cpu_rowwise_adagrad(em,ea,fidx,g32,1,3,1,2,0,1,1,0))==0\n"
-    "       && em[0]==1 && em[1]==0 && em[2]==0, \"L1 F16 -25\");\n"
-    "  float a5[25]={0}, o5[25]={0}, q5[25]={0}, r5[25]={0};\n"
-    "  for (int i=0;i<5;++i) for (int j=0;j<5;++j) a5[i*5+j]=(i==j)?(4.f+(float)i):((i-j==1||j-i==1)?.5f:.1f);\n"
-    "  OCHK(rt_cpu_shampoo_inv_root_f32(o5,a5,5u,4u,64u)==0, \"L1 5x5 root ok\");\n"
-    "  for (int i=0;i<5;++i) for (int j=0;j<5;++j) for (int k=0;k<5;++k) q5[i*5+j]+=o5[i*5+k]*o5[k*5+j];\n"
-    "  for (int i=0;i<5;++i) for (int j=0;j<5;++j) for (int k=0;k<5;++k) r5[i*5+j]+=q5[i*5+k]*q5[k*5+j];\n"
-    "  for (int i=0;i<5;++i) for (int j=0;j<5;++j) { float s=0; for (int k=0;k<5;++k) s+=r5[i*5+k]*a5[k*5+j];\n"
-    "    OCHK(fabsf(s-(i==j?1.f:0.f))<1e-4f, \"L1 5x5 root DGEMM remainder row\"); }\n"
-    "  /* N=16/32, +1-byte grad (16-aligned base): FMA==leaf, F32/BF16 EW/TW + v_max, trapping UBSan. */\n"
-    "  float fw1[32], fw2[32], fm1[32], fm2[32], fv1[32], fv2[32], fvm1[32], fvm2[32], fg32[32];\n"
-    "  uint16_t ag16[32], fsh1[32], fsh2[32]; _Alignas(16) uint8_t ub[129];\n"
-    "  for (int mode=0; mode<8; ++mode) { int dt=mode&1, tw=(mode>>1)&1, n=(mode&4)?32:16;\n"
-    "    rt_adam_clippy_v3_options_t fo={{0.01f,0.9f,0.99f,1e-8f,0.01f,1.f,0.1f,0.01f,3u},(uint32_t)tw,0u};\n"
-    "    rt_shampoo_adam_args fa=rt_shampoo_adam_constants(0.01f,0.9f,0.99f,1e-8f,0.01f,1.f,0.1f,0.01f,3u);\n"
-    "    for (int i=0;i<32;++i){ fw1[i]=fw2[i]=(float)(i-16)*0.25f; fg32[i]=(float)((i%7)-3)*0.125f;\n"
-    "      uint32_t gu=fbits(fg32[i]); ag16[i]=(uint16_t)((gu+0x7fffu+((gu>>16)&1u))>>16); fsh1[i]=fsh2[i]=0;\n"
-    "      fm1[i]=fm2[i]=(float)(i-8)*.01f; fv1[i]=fv2[i]=.001f*(float)(i+1); fvm1[i]=fvm2[i]=.002f*(float)(32-i);}\n"
-    "    const void *gp=dt?(const void*)ag16:(const void*)fg32; memcpy(ub+1,gp,dt?64:128);\n"
-    "    int64_t cdt=(int64_t)n|((int64_t)dt<<32)|((int64_t)tw<<36)|((int64_t)dt<<40)|(1LL<<41);\n"
-    "    OCHK(rt_cpu_adam_clippy_v3_step(fw1,dt?fsh1:NULL,ub+1,fm1,fv1,fvm1,(uint32_t)n,dt,&fo)==0 &&\n"
-    "         w10d_sh_cpu_adam_step((uint8_t*)fw2,128,(uint8_t*)(dt?fsh2:NULL),dt?64:0,(const uint8_t*)gp,dt?64:128,\n"
-    "         (uint8_t*)fm2,128,(uint8_t*)fv2,128,(uint8_t*)fvm2,128,(const uint8_t*)&fa,48,cdt)==0 &&\n"
-    "         memcmp(fw1,fw2,128)==0 && memcmp(fm1,fm2,128)==0 && memcmp(fv1,fv2,128)==0 &&\n"
-    "         memcmp(fvm1,fvm2,128)==0 && (!dt || memcmp(fsh1,fsh2,64)==0), \"fma==leaf 0-ULP\"); }\n"
-    "  for (int k=0;k<4;++k){int n=15+(k>>1); rt_adam_clippy_v3_options_t zo={m1o,(uint32_t)(k&1),0u};\n"
-    "    for (int i=0;i<n;++i){fw1[i]=1; fg32[i]=m1g; fm1[i]=fvm1[i]=0; memcpy(&fv1[i],&vb,4);}\n"
-    "    OCHK(rt_cpu_adam_clippy_v3_step(fw1,NULL,fg32,fm1,fv1,fvm1,(uint32_t)n,0,&zo)==0,\"sz 15/16 rc\");\n"
-    "    for (int i=0;i<n;++i) OCHK(fbits(fv1[i])==0x80000000u&&fbits(fvm1[i])==0x80000000u,\"AMSGrad -0 15/16\"); }\n"
-    "  return 0; }\n"))
-
 ;; Darwin's runtime references the Objective-C Metal backend even for CPU-only probes.
 (def- metal-link! ((cc str) (dir str) (defs (list str))) -> (list str) (!io !exec)
   (let* ((obj (sh/path-join dir "rt_metal_ops.o"))
@@ -1279,62 +791,41 @@
   (let* ((r (sh/exec-cmd (list "uname" "-m") ""))
          (g (sh/exec-cmd (list "grep" "-Eq" "^flags.*[[:space:]]fma([[:space:]]|$)" "/proc/cpuinfo") "")))
     (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64") (fx= (at g 0) 0))))
-;; One Gate 3b trapping-UBSan build and run, so plain and -mfma differ only by extra and the output path.
-(def- gate3b-ubsan! ((label str) (ubcc str) (extra (list str)) (osrc str) (w10d-a str) (bin str)
-                     (w2-defs (list str)) (other-flags (list str))) -> bool (!io !exec)
-  (let* ((argv (append (list ubcc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math") extra
-                       (list "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
-                             "-fsanitize=undefined" "-fsanitize-trap=undefined" "-I." "-Iext/ml")
-                       w2-defs (list osrc w10d-a) other-flags (list "-o" bin "-pthread" "-ldl" "-lm")))
-         (rb (sh/exec-cmd argv ""))
-         (_c (check! (cat label " build failed rc=" (str (at rb 0)) ": " (at rb 2)) (fx= (at rb 0) 0)))
-         (rr (sh/exec-cmd (list bin) "")))
-    (check! (cat label " run failed rc=" (str (at rr 0)) ": " (at rr 2))
-            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W10D_GATE3B_ORACLE_OK")))))
-(def- gate3-abi-fuzz-valgrind! ((cc str) (dir str) (w10d-a str) (rt-o str)
-                                (w2-defs (list str)) (other-flags (list str))) -> str (!io !fs !exec)
-  (let* ((clang (sh/which "clang")) (ubcc (if (null clang) cc (str clang)))
-         (csrc (sh/path-join dir "w10d_gate3.c")) (ub-bin (sh/path-join dir "w10d_gate3_ubsan"))
-         (vg-bin (sh/path-join dir "w10d_gate3_vg")) (osrc (sh/path-join dir "w10d_gate3b_oracle.c"))
-         (oub (sh/path-join dir "w10d_gate3b_ubsan")) (ovg (sh/path-join dir "w10d_gate3b_vg"))
-         (_w1 (write-file csrc (cat (gate3-c-part1) (gate3-c-part2))))
-         (rb1 (sh/exec-cmd (list ubcc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
-                                 "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                 csrc w10d-a "-o" ub-bin "-lm") ""))
-         (_c1 (check! (cat "Clang UBSan Gate 3 build failed: " (at rb1 2)) (fx= (at rb1 0) 0)))
-         (rr1 (sh/exec-cmd (list ub-bin) ""))
-         (_r1 (check! (cat "Clang UBSan Gate 3 run failed: " (at rr1 2))
-                      (and (fx= (at rr1 0) 0) (s/contains (at rr1 1) "W10D_GATE3_CABI_OK"))))
-         (_w2 (write-file osrc (cat (gate3b-cg-src) (gate3b-sh-src) (gate3b-cpu-src) (gate3b-want-src))))
-         (_ro (gate3b-ubsan! "Clang UBSan Gate 3b oracle" ubcc nil osrc w10d-a oub w2-defs other-flags))
-         (vg (sh/which "valgrind")))
-    (if (and (not (null clang)) (x86-fma-host?))
-      (progn (gate3b-ubsan! "Clang UBSan Gate 3b -mfma oracle" (str clang) (list "-mfma") osrc w10d-a
-                            (sh/path-join dir "w10d_gate3b_ubsan_fma") w2-defs other-flags)
-             (print "[PASS] Gate 3b -mfma: same parity/signed-zero/unaligned-grad oracle, Clang -O2 trapping UBSan"))
+;; Gate 3: Pure Alien Drivers for the Leaves and for the Static Functions of Both Headers.
+;; Compiler flags for the runtime under test with the static functions of both headers. extra selects a sanitizer or CPU.
+(def- runtime-flags ((w2-defs (list str)) (extra (list str))) -> (list str)
+  (append (list "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math") extra
+          (list "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." "-Iext/ml" "-Dmain=rt_daemon_main") w2-defs
+          (list "-include" "ext/ml/alien_ml_rt.c" "-include" "ext/ml/rt_cuda_shampoo.h")))
+
+;; Checks that each of the parallel jobs ended with status 0.
+(def- check-jobs! ((jobs (list any))) -> bool !io
+  (if (null jobs) t
+    (let ((j (car jobs)))
+      (check! (cat (str (at j 0)) " failed rc=" (str (at j 1)) ": " (str (at j 2)) (str (at j 3))) (fx= (at j 1) 0))
+      (check-jobs! (cdr jobs)))))
+
+(def- gate3-drivers! ((cc str) (dir str) (w10d-a str) (rt-o str) (w2-defs (list str)) (other-flags (list str))) -> str (!io !fs-ro !exec !actors !try)
+  (let* ((clang (sh/which "clang")) (vg (not (null (sh/which "valgrind")))) (fma (and (not (null clang)) (x86-fma-host?)))
+         (ubsan (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+         (leaves (lambda ((mode str)) -> any
+                   (vec (cat "Gate 3 leaf driver (" mode ")")
+                        (driver-argv (list dir "shampoo_leaves_driver" mode mode cc "--link" w10d-a)) nil nil 600)))
+         (runtime (lambda ((tag str) (mode str) (use-cc str) (extra (list str))) -> any
+                    (vec (cat "Gate 3b runtime driver (" tag ")")
+                         (driver-argv (append (list dir "shampoo_runtime_driver" tag mode use-cc) (runtime-flags w2-defs extra)
+                                              (list "--link" w10d-a) other-flags)) nil nil 900)))
+         (jobs (append (list (leaves "run") (runtime "ubsan" "run" (if (null clang) cc (str clang)) ubsan))
+                       (if fma (list (runtime "ubsan-fma" "run" (str clang) (cons "-mfma" ubsan))) nil)
+                       (if vg (list (leaves "memcheck") (runtime "valgrind" "memcheck" cc nil)) nil)))
+         (rt-bin (sh/path-join dir "alien_ml_rt_w10d_cpu")))
+    (check-jobs! (sh/run-parallel 3 jobs))
+    (if fma (print "[PASS] Gate 3b -mfma: same parity/signed-zero/unaligned-grad oracle, Clang -O2 trapping UBSan")
       (print "[SKIP] Gate 3b -mfma: needs Clang on x86_64 with fma in /proc/cpuinfo flags"))
-    (if (not (null vg))
-      (let* ((rb2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" csrc w10d-a "-o" vg-bin "-lm") ""))
-             (_c2 (check! (cat "Valgrind Gate 3 build failed: " (at rb2 2)) (fx= (at rb2 0) 0)))
-             (vga (vgs/valgrind-argv (str vg) dir (list "--error-exitcode=1" "--leak-check=full" "--show-leak-kinds=all" "--quiet")))
-             (rv1 (sh/exec-cmd (append vga (list vg-bin)) ""))
-             (_v1 (check! (cat "Valgrind Gate 3 failed: " (at rv1 2))
-                          (and (fx= (at rv1 0) 0) (s/contains (at rv1 1) "W10D_GATE3_CABI_OK"))))
-             (rb3 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
-                                             "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-I." "-Iext/ml")
-                                       (append w2-defs (append (list osrc w10d-a)
-                                                               (append other-flags (list "-o" ovg "-pthread" "-ldl" "-lm"))))) ""))
-             (_c3 (check! (cat "Valgrind Gate 3b oracle build failed: " (at rb3 2)) (fx= (at rb3 0) 0)))
-             (rv2 (sh/exec-cmd (append vga (list ovg)) "")))
-        (check! (cat "Valgrind Gate 3b oracle failed: " (at rv2 2))
-                (and (fx= (at rv2 0) 0) (s/contains (at rv2 1) "W10D_GATE3B_ORACLE_OK")))
-        (print "[PASS] Gate 3: 12/12 C-ABI bitwise oracles + M1/M2/u64-wrap hostile fuzz + mock-CUDA kernel identity/args/grid oracle under Clang -O2 trapping UBSan (-Werror) & Valgrind Memcheck (0 errors, 0 leaks)"))
-      (progn
-        (print "[SKIP] Gate 3 Valgrind Memcheck: valgrind not found on PATH")
-        (print "[PASS] Gate 3: 12/12 C-ABI bitwise oracles + M1/M2/u64-wrap hostile fuzz + mock-CUDA kernel identity/args/grid oracle under Clang -O2 trapping UBSan (-Werror)")))
-    (let* ((rt-bin (sh/path-join dir "alien_ml_rt_w10d_cpu"))
-           (rrt (sh/exec-cmd (append (list cc "-O2" rt-o w10d-a)
-                                     (append other-flags (list "-o" rt-bin "-pthread" "-ldl" "-lm"))) "")))
+    (if vg nil (print "[SKIP] Gate 3 Valgrind Memcheck: valgrind not found on PATH"))
+    (print (cat "[PASS] Gate 3: 15/15 C-ABI bitwise oracles + hostile fuzz + kernel identity/args/grid trace of the real runtime "
+                "under -O2 trapping UBSan (-Werror)" (if vg " & Valgrind Memcheck (0 errors, 0 leaks)" "")))
+    (let ((rrt (sh/exec-cmd (append (list cc "-O2" rt-o w10d-a) other-flags (list "-o" rt-bin "-pthread" "-ldl" "-lm")) "")))
       (check! (cat "standalone alien_ml_rt.c link failed: " (at rrt 2)) (fx= (at rrt 0) 0))
       rt-bin)))
 
@@ -1489,12 +980,12 @@
       (progn (print "[SKIP] m18_w10d_cuda_shampoo_cg_fs_test: no C11 compiler found") 0)
       (sh/with-temp-dir "m18_w10d_sh_cg_"
         (lambda (dir)
-          (gate1-fail-closed! (str cc) dir)
+          (gate1-fail-closed! (str cc))
           (let* ((darwin (darwin-host?)) (ldir (sh/path-join dir "rt_leaves")) (_mk (sh/mkdir-p ldir))
                  (w2f (ok-val! "emit w2+w4 leaves" (rb/emit-ptx-overlays-into "." ldir "w2+w4")))
                  (_sc (check-selector-closure! ldir w2f)) (w2-defs (filter-flags w2f t nil nil))
                  (other-flags (append (filter-flags w2f nil t nil)
                                       (if darwin (metal-link! (str cc) dir w2-defs) nil)))
                  (g2 (gate2-verify! (str cc) darwin dir ldir w2-defs))
-                 (rt-bin (gate3-abi-fuzz-valgrind! (str cc) dir (car g2) (cdr g2) w2-defs other-flags)))
+                 (rt-bin (gate3-drivers! (str cc) dir (car g2) (cdr g2) w2-defs other-flags)))
             (gate4-cpu-daemon! rt-bin) (gate5-caps!) (print "M18_W10D_CUDA_SHAMPOO_CG_FS_OK") 0))))))

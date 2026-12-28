@@ -1,0 +1,105 @@
+;;; Drives the static functions of the CUDA optimizer, embedding table, distributed graph and KV transfer headers in the
+;;; real runtime, against a fake CUDA and NCCL whose functions are Alien callbacks. No CUDA library is involved.
+;;; C types: RtEtbeState RtOptimZombie RtOptimCtx RtState RtDistGraph RtDistGroup RtOsChan RtWork RtKvXferState
+;;; C types: RtKvxGeomOut RtKvXferHdr RtKvXferFtr RtLlama3Model
+;;; C fields: RtState cgraphs[0] is_cuda cu.loaded cu.is_mock cu.stream cu.cuEventCreate cu.cuEventDestroy_v2
+;;; C fields: RtState cu.cuThreadExchangeStreamCaptureMode cu.cuGraphLaunch cu.cuStreamSynchronize poisoned
+;;; C fields: RtState cu.is_capturing streams_state llama3_model cu.cuLaunchKernel slots[0] cu.ctx cu.cuMemcpyHtoD_v2
+;;; C fields: RtState cu.cuMemcpyHtoDAsync_v2 cu.cuMemcpyDtoH_v2
+;;; C fields: RtCudaGraph in_use exec
+;;; C fields: RtEtbeDeltaSlot pinned_buf pinned_cap
+;;; C fields: RtEtbeState dslots[0]
+;;; C fields: RtOptimZombie dev alloc graph_mask
+;;; C fields: RtOptimCtx zombies n_zombies cap_zombies
+;;; C fields: RtDistGraph pg declared n_marks has_replay_marks n marks used coll_pg sparse_any sparse_lw used_gen[0]
+;;; C fields: RtDistGraph fin_commit
+;;; C fields: g_dg_pending on pg
+;;; C fields: RtDistGraphState tried env cuEventRecordWithFlags
+;;; C fields: RtNcclApi loaded ncclCommAbort ncclAllReduce
+;;; C fields: RtNcclP2pApi tried ncclCommAbort cuStreamQuery cuEventQuery ncclCommGetAsyncError ncclGroupStart
+;;; C fields: RtNcclP2pApi ncclGroupEnd p2p_ok ncclSend ncclRecv
+;;; C fields: RtDistGroup active pg_id is_nccl world_size nccl_comm timeout_ms send_fd recv_fd graph_req fx_graph_ok
+;;; C fields: RtDistGroup aborted graph_seq owner
+;;; C fields: RtOsChan state gen hctl
+;;; C fields: RtKvXferState kv_stream owner pending_pg_mask async_pending async_pg tail[0] stage_buf dev_ptrs dev_offs
+;;; C fields: RtKvXferState dev_lens fn_copy_segs ready ctx stage_cap dev_hdr total_bytes xfer_count
+;;; C fields: RtWork stream done
+;;; C fields: RtKvxGeomOut layer_total_bytes payload_bytes pipe_bytes
+;;; C fields: RtLlama3Model shape.layers world shape.kv shape.dh kv_dtype pg_id rank batch spec blocks capacity
+;;; C fields: RtLlama3Model shape.dim shape.vocab tokens.dev_ptr logits_handle layer[0] input_tokens[0]
+;;; C fields: RtLlama3Layer keys.nbytes values.nbytes keys.dev_ptr values.dev_ptr
+;;; C fields: RtSlot in_use gen is_cuda dev_ptr
+;;; C fields: RtKvXferFtr first_tok
+;;; C constants: ncclFloat32 DT_F32 RT_OS_READY L3T_KV_BF16
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.expect :as x)
+(import cuda_graph_drivers.runtime_calls :as rc)
+(import cuda_graph_drivers.dist_graph_runtime :as dg)
+(import cuda_graph_drivers.kv_transfer_runtime :as kv)
+
+(extern-c graphs-alive "c_rt_optim_graphs_live" ((st c-ptr) (mask u64)) -> bool)
+(extern-c reap-zombies "c_rt_optim_reap_zombies" ((st c-ptr) (cx c-ptr)) -> void)
+(extern-c smaller-cap "c_rt_etbe_pinned_cap" ((s c-ptr)) -> u64)
+(extern-c os-errname "c_rt_os_errname" ((e u32)) -> c-ptr)
+(extern-c shm-basic-ok "c_rt_dist_shm_name_basic_ok" ((name c-str)) -> bool)
+(extern-c text-len "c_rt_kvx_bounded_len" ((text c-str) (cap i64)) -> i64)
+(extern-c parse-all "c_rt_kvx_parse_ints" ((args c-ptr) (bounds c-ptr) (n i32) (out c-ptr)) -> bool)
+(extern-c parse-xf "c_rt_xf_int" ((text c-str) (lo i32) (hi i32) (out c-ptr)) -> bool)
+(extern-c begin-decl "c_rt_cgraph_begin_decl" ((st c-ptr) (pg i32) (code c-ptr) (msg c-ptr) (n u64)) -> bool)
+
+;; Address of graph slot i of the session.
+(def- cgraph ((st int) (i i64)) -> int !ffi (c/elem st "RtState.cgraphs" i))
+
+;; Which optimizer graphs live, and the smaller of two pinned buffers.
+(def- check-callers ((st int)) -> bool !ffi
+  (c/put! (cgraph st 2) "RtCudaGraph.in_use" 1)
+  (let ((etbe (c/new "RtEtbeState")))
+    (c/fields! (c/elem etbe "RtEtbeState.dslots" 0) "RtEtbeDeltaSlot" ("pinned_buf" 1) ("pinned_cap" 4096))
+    (c/fields! (c/elem etbe "RtEtbeState.dslots" 1) "RtEtbeDeltaSlot" ("pinned_buf" 1) ("pinned_cap" 1024))
+    (x/want! ((graphs-alive st 4) t) ((graphs-alive st 8) nil) ((smaller-cap etbe) 1024))))
+
+;; Names, numbers and texts that the headers hand to their leaves. A sign may only lead, and only once.
+(def- check-texts ((st int)) -> bool !ffi
+  (let ((out (k/zbuf 8)))
+    (x/want! ((k/cstr-at (os-errname 1) 64) "host abort") ((k/cstr-at (os-errname 3) 64) "channel poisoned")
+             ((shm-basic-ok "/alien-os-0") t)
+             ((shm-basic-ok "/bad/name") nil) ((text-len "hello" 16) 5)
+             ((parse-all (rc/argv '("0000000000000000000003" "-7")) (k/i64s '(0 10 -10 0)) 2 out) t)
+             ((k/i32-at out 0) 3) ((k/i32-at out 1) -7)
+             ((rc/call (lambda ((_reply int) (code int) (msg int)) -> any (begin-decl st -1 code msg 256)) 0)
+              '(nil "" "ERR_UNSUPPORTED")))
+    (k/each (bad '("+3" "0-5" "00-7" "0-0" "-0-5"))
+      (x/same! (cat "batch parse of " bad) (parse-all (rc/argv (list bad)) (k/i64s '(-500 500)) 1 out) nil)
+      (x/same! (cat "single parse of " bad) (parse-xf bad -500 500 (k/zbuf 4)) nil))))
+
+;; Reaps n deferred frees, where graph (mask i) keeps number i. Leaves those that graph 2, which is alive, keeps.
+(def- check-reaping ((st int) (n i64) (alloc i64) (every i64) (left i64)) -> bool !ffi
+  (let ((zs (k/zbuf (fx* n (c/size "RtOptimZombie")))) (cx (c/new "RtOptimCtx")))
+    (k/times (i 0 n)
+      (c/fields! (c/item zs "RtOptimZombie" i) "RtOptimZombie" ("dev" (fx* 256 (fx+ i 1))) ("alloc" alloc)
+                 ("graph_mask" (if (and (fx> every 0) (fx= (fxmod i every) 0)) 4 8))))
+    (c/fields! cx "RtOptimCtx" ("zombies" zs) ("n_zombies" n) ("cap_zombies" n))
+    (reap-zombies st cx)
+    (x/want! ((c/get cx "RtOptimCtx.n_zombies") left) ((c/get cx "RtOptimCtx.zombies") zs))
+    (k/times (i 0 left) (x/same! (cat "survivor " (str i))
+                                 (c/get (c/item zs "RtOptimZombie" i) "RtOptimZombie.graph_mask") 4))))
+
+;; Every header on one session. The distributed graph checks leave their fake functions in it.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((av (sys-argv)))
+    (k/scope
+      (c/load-facts! (nth 1 av))
+      (let ((st (c/new "RtState")))
+        (check-callers st)
+        (dg/check-declaration st)
+        (dg/check-session st (equal (sub (nth 2 av) 0 7) "aarch64"))
+        (check-texts st)
+        (check-reaping st 40 0 2 20)
+        (check-reaping st 33 256 0 0)
+        (kv/check-transfers))))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS graph_runtime_driver")
+  0)

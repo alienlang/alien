@@ -1,0 +1,123 @@
+;;; Oracles for the CUDA graph patching leaves of rt_w10d_cuda_shampoo_cg_leaves_b.aln. A site is where a graph node holds
+;;; an address: node, place, buffer, padding and the distance from the start of the buffer.
+
+(module cuda_graph_drivers.cg_patch_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_graph_drivers.expect :as x)
+  (export check-planners check-sites check-retarget fuzz)
+
+  (extern-c check-addr "w10d_cgp_check_addr_site"
+    ((desc c-ptr) (dl i64) (ok c-ptr) (okl i64) (base i64) (extent i64) (b i64) (count i64) (leaves i64) (delta c-ptr)
+     (ol i64)) -> i64)
+  (extern-c check-params "w10d_cgp_validate_params"
+    ((offs c-ptr) (ol i64) (sizes c-ptr) (sl i64) (n i64) (blob c-ptr) (bl i64)) -> i64)
+  (extern-c record "w10d_cgp_record_site"
+    ((sites c-ptr) (sl i64) (at i64) (node i64) (where i64) (b i64) (delta i64)) -> i64)
+  (extern-c compact "w10d_cgp_compact_sites" ((sites c-ptr) (sl i64) (ok c-ptr) (okl i64) (first i64) (count i64)) ->
+    i64)
+  (extern-c finalize "w10d_cgp_finalize_buf_counts"
+    ((sites c-ptr) (sl i64) (ok c-ptr) (okl i64) (counts c-ptr) (cl i64) (buffers i64) (count i64)) -> i64)
+  (extern-c retarget "w10d_cgp_retarget_nonkernel"
+    ((sites c-ptr) (sl i64) (nodes c-ptr) (nl i64) (first i64) (count i64) (target i64) (n i64)) -> i64)
+
+  ;; A block with the sites rows, each (node where buffer delta).
+  (def- sites ((rows (list (list i64)))) -> int !ffi (k/i64s (site-words rows)))
+
+  ;; Three 64-bit words for each site.
+  (def- site-words ((rows (list (list i64)))) -> (list int)
+    (if (null rows) nil
+      (let ((r (car rows)))
+        (cons (fx+ (nth 0 r) (fxshl (nth 1 r) 32)) (cons (nth 2 r) (cons (nth 3 r) (site-words (cdr rows))))))))
+
+  ;; A block with the bytes vs.
+  (def- bytes ((vs (list i64))) -> int !ffi
+    (let ((p (k/buf (len vs)))) (k/times (i 0 (len vs)) (ffi-write-u8 p i (nth i vs))) p))
+
+  ;; Whether the bytes at p are vs.
+  (def- bytes? ((p int) (vs (list i64))) -> bool !ffi (k/same-bytes? p (bytes vs) (len vs)))
+
+  ;; Two buffers of 256 bytes at 0x1000 and 0x2000, whose first 128 bytes may be patched.
+  (def- two-buffers () -> int !ffi (k/i64s '(4096 256 128 1 8192 256 128 1)))
+
+  ;; Parameter blobs, and whether an address with its extent is inside the patchable part of its buffer. An extent of
+  ;; 0 is a kernel parameter: from the base up to the last byte it is a site, and elsewhere it kills the buffer.
+  (def check-planners () -> bool !ffi
+    (k/scope
+      (let ((offs (k/i64s '(0 8 16))) (sizes (k/i64s '(8 8 16))) (blob (k/zbuf 8)))
+        (x/want! ((check-params offs 24 sizes 24 3 blob 8) 1) ((k/w blob 0) 32))
+        (k/w! sizes 1 0)
+        (x/want! ((check-params offs 24 sizes 24 3 blob 8) 0))
+        (k/w! sizes 1 32768)
+        (k/w! offs 1 1)
+        (x/want! ((check-params offs 24 sizes 24 3 blob 8) 0) ((check-params 0 0 0 0 -1 blob 8) -1)
+                 ((check-params 0 0 0 0 1024 blob 8) 0)))
+      (let ((desc (two-buffers)) (ok (bytes '(1 1))) (delta (k/zbuf 8)))
+        (x/want! ((check-addr desc 64 ok 2 4112 32 0 2 2 delta 8) 1) ((k/w delta 0) 16)
+                 ((check-addr desc 64 ok 2 4208 32 0 2 2 delta 8) 2) ((check-addr desc 64 ok 2 4112 -1 0 2 2 delta 8) 2)
+                 ((check-addr desc 64 ok 2 4112 32 -1 2 2 delta 8) 0)
+                 ((check-addr desc 64 ok 2 4112 32 0 -1 2 delta 8) -1)
+                 ((check-addr desc 64 ok 2 4112 32 0 0 2 delta 8) -1)
+                 ((check-addr desc 64 ok 2 4112 32 0 3 2 delta 8) -1)
+                 ((check-addr desc 64 ok 2 4112 32 0 2 3 delta 8) -1)
+                 ((check-addr desc 64 ok 2 4223 0 0 2 2 delta 8) 1) ((k/w delta 0) 127)
+                 ((check-addr desc 64 ok 2 4224 0 0 2 2 delta 8) 2)
+                 ((check-addr desc 64 ok 2 4095 0 0 2 2 delta 8) 2)))))
+
+  ;; Recording into a table of eight, refused numbers, compaction from site 2 on, and the counts of each buffer.
+  (def check-sites () -> bool !ffi
+    (k/scope
+      (let ((table (k/dirty 192 165)) (max32 4294967295))
+        (x/want! ((record table 192 3 7 max32 2 291) 1)
+                 ((k/same-bytes? (+ table 72) (sites (list (list 7 max32 2 291))) 24) t)
+                 ((k/filled? table 165 0 72) t) ((k/filled? table 165 96 192) t)
+                 ((record table 192 8 0 0 0 0) 0) ((record 0 0 0 0 0 0 0) 0) ((record table 192 -1 0 0 0 0) -1)
+                 ((record table 192 (k/imax) 0 0 0 0) -1) ((record table 192 0 -1 0 0 0) -1)
+                 ((record table 192 0 0 -1 0 0) -1)
+                 ((record table 192 0 0 (fx+ max32 1) 0 0) -1) ((record table 192 0 0 0 -1 0) -1)))
+      (let ((six (sites '((0 0 0 10) (0 8 1 11) (1 0 0 12) (1 8 2 13) (1 16 1 14) (1 24 0 15)))) (ok (bytes '(1 0 1))))
+        (x/want! ((compact six 144 ok 3 2 6) 5)
+                 ((k/same-bytes? six (sites '((0 0 0 10) (0 8 1 11) (1 0 0 12) (1 8 2 13) (1 24 0 15))) 120) t)
+                 ((compact six 144 ok 3 5 5) 5) ((compact six 144 ok 3 6 5) -1)))
+      (let ((two (sites '((0 0 0 0) (1 0 2 8)))) (ok (bytes '(1 1 1))) (counts (k/zbuf 12)))
+        (x/want! ((finalize two 48 ok 3 counts 12 3 2) 2) ((bytes? ok '(1 0 1)) t)
+                 ((k/same-bytes? counts (k/i32s '(1 0 1)) 12) t)
+                 ((finalize two 48 ok 3 counts 12 -1 2) -1)))))
+
+  ;; Three nodes of 344 bytes: a copy, a memset, and a kernel with its parameter blob at 0x1234.
+  (def- three-nodes () -> int !ffi
+    (let ((p (k/zbuf 1032)))
+      (ffi-write-i32 p 8 1) (ffi-write-i32 p 352 2) (k/w! (+ p 776) 0 4660)
+      p))
+
+  ;; New addresses for the nodes. When one of them would wrap, no node may change.
+  (def check-retarget () -> bool !ffi
+    (k/scope
+      (let ((mixed (sites '((0 0 0 16) (1 0 0 32) (2 0 0 48)))) (kernel-wraps (sites '((0 0 0 4) (2 0 0 16))))
+            (nodes (three-nodes))
+            (before (three-nodes)))
+        (x/want! ((retarget mixed 72 nodes 1032 0 3 (x/below-wrap 7) 3) -1) ((k/same-bytes? nodes before 1032) t)
+                 ((retarget kernel-wraps 48 nodes 1032 0 2 (x/below-wrap 7) 3) -1) ((k/same-bytes? nodes before 1032) t)
+                 ((retarget mixed 72 nodes 1032 0 3 36864 3) 1) ((ffi-read-u64 nodes 152) 36880)
+                 ((ffi-read-u64 nodes 648) 36896)
+                 ((ffi-read-u8 nodes 12) 1) ((ffi-read-u8 nodes 356) 1)))))
+
+  ;; 256 rounds of random numbers and lengths, which may claim a bit more than each buffer has. No call may trap.
+  (def fuzz () -> bool !ffi
+    (k/scope
+      (let ((table (k/dirty 192 165)) (desc (two-buffers)) (ok (bytes '(1 1))) (ok3 (bytes '(1 1 1))) (delta (k/zbuf 8))
+            (counts (k/zbuf 12))
+            (two (sites '((0 0 0 0) (1 0 2 8)))) (mixed (sites '((0 0 0 16) (1 0 0 32) (2 0 0 48))))
+            (nodes (three-nodes)))
+        (k/times (i 0 256)
+          (record table (x/star-below 200 8) (x/star-below 12 2) (any) (any) (x/star-below 6 2) (any))
+          (check-addr desc (x/star-below 80 4) ok (x/star-below 4 1) (any) (any) (x/star-below 6 2) (x/star-below 6 2)
+                      (x/star-below 8 0)
+                      delta (x/star-below 12 2))
+          (compact table (x/star-below 100 5) ok (x/star-below 4 1) (x/star-below 5 2) (x/star-below 5 2))
+          (finalize two (x/star-below 60 4) ok3 (x/star-below 5 1) counts (x/star-below 16 2) (x/star-below 5 2)
+                    (x/star-below 5 2))
+          (retarget mixed (x/star-below 80 5) nodes (x/star-below 1100 5) (x/star-below 5 2) (x/star-below 5 2) (any)
+                    (x/star-below 5 2))))))
+
+  ;; Any 64-bit word.
+  (def- any () -> int !ffi (x/s64 (x/next-star!))))

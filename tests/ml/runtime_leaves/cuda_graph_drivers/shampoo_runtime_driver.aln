@@ -1,0 +1,46 @@
+;;; Drives the static functions of ext/ml/rt_cuda_cg_patch.h and ext/ml/rt_cuda_shampoo.h in the real runtime, against a
+;;; fake CUDA and cuBLASLt whose functions are Alien callbacks. No CUDA library is involved.
+;;; C types: RtCgKernelParams RtCgMemcpy3D RtCgMemsetParams RtCgPatchApi RtCgpBufDesc RtCgpSite RtState
+;;; C types: rt_cuda_shampoo_t rt_adam_clippy_v3_options_t rt_shampoo_options_t rt_shampoo_block
+;;; C fields: RtCgKernelParams func kernel_params
+;;; C fields: RtCgMemcpy3D src_type src_dev dst_type dst_dev width_bytes height depth
+;;; C fields: RtCgMemsetParams dst element_size width height
+;;; C fields: RtCgPatchApi get_nodes node_type kn_get kn_set fn_pinfo mc_get mc_set ms_get ms_set
+;;; C fields: RtCgpBufDesc base span limit cand
+;;; C fields: RtCgPatch sites ok first count n_sites n_nodes cur
+;;; C fields: RtCgpSite node where buf delta
+;;; C fields: rt_shampoo_adam_args lr c2
+;;; C fields: rt_cuda_shampoo_t fn[0] reduce stream lt.handle cuLaunchKernel cuMemAlloc_v2 cuMemFree_v2 cuMemsetD8Async
+;;; C fields: rt_cuda_shampoo_t cuStreamSynchronize cuMemcpyDtoH_v2 lt.destroy lt.op_create lt.op_destroy lt.op_set
+;;; C fields: rt_cuda_shampoo_t lt.layout_create lt.layout_destroy lt.matmul
+;;; C fields: rt_adam_clippy_v3_options_t base.lr base.beta1 base.beta2 base.eps base.weight_decay base.grad_scale
+;;; C fields: rt_adam_clippy_v3_options_t base.gamma1 base.gamma2 base.step flags
+;;; C fields: rt_shampoo_options_t lr beta1 beta2 eps weight_decay root_iterations
+;;; C fields: rt_cuda_shampoo_state_t step tiles pitch dev_state dev_scratch count
+;;; C fields: rt_shampoo_block offset index
+;;; C constants: RT_CGN_KERNEL RT_CGN_MEMCPY RT_CGN_MEMSET RT_CGN_HOST RT_SH_NORM RT_SH_MATRIX RT_SH_GRAFT RT_SH_TILE
+;;; C constants: RT_SH_ADAM_TW_MAX RT_SH_ADAM_TW_REDUCE RT_SH_ADAM_TW_APPLY RT_SH_LT_TRANSA RT_SH_LT_TRANSB CUBLAS_OP_T
+;;; C constants: RT_SH_NKERNELS RT_SHAMPOO_BF16 RT_SHAMPOO_F16
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.c_fields :as c)
+(import cuda_graph_drivers.cg_patch_runtime :as cg)
+(import cuda_graph_drivers.shampoo_launches :as launches)
+(import cuda_graph_drivers.cpu_shampoo_runtime :as cpu)
+
+;; Runs the graph patcher, the GPU step on the fake device, and the CPU steps of the same header.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (c/load-facts! (nth 1 (sys-argv)))
+    (cg/check-patch)
+    (launches/check-launches)
+    (cpu/check-steps)
+    (cpu/check-pins)
+    (cpu/check-half-floats)
+    (cpu/check-fifth-root)
+    (cpu/check-parity)
+    (cpu/check-signed-zeros))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS shampoo_runtime_driver")
+  0)

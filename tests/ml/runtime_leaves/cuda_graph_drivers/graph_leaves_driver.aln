@@ -1,0 +1,27 @@
+;;; Exact oracles for all 64 exports of the leaves that the CUDA optimizer, embedding table, distributed graph, FP8, KV
+;;; transfer and CUDA graph headers share, through their C ABI. Then 256 rounds of random arguments with guard words.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_graph_drivers.optim_etbe_leaves :as oe)
+(import cuda_graph_drivers.dist_graph_leaves :as dg)
+(import cuda_graph_drivers.kv_graph_leaves :as fk)
+
+;; One round of all three families for the xorshift64 word r.
+(def- fuzz-round ((round i64) (r int)) -> bool !ffi
+  (let ((a (fxand (k/low32 r) 65535)) (b (fxshr (k/low32 r) 16)))
+    (k/scope
+      (oe/fuzz a b)
+      (fk/fuzz a b)
+      (dg/fuzz round a b))))
+
+;; Runs every family, then the random rounds.
+(def main () -> i64 (!io !ffi)
+  (k/scope (oe/check-optimizer) (oe/check-restore) (oe/check-tables))
+  (k/scope (dg/check-graphs) (dg/check-one-shot) (dg/check-gates) (dg/check-state) (dg/check-plans))
+  (k/scope (fk/check-gates) (fk/check-waits) (fk/check-integers))
+  (k/seed64! 4997138055282415)
+  (k/times (i 0 256) (fuzz-round i (k/next64)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat (str (k/checks)) " checks"))
+  (print "PASS graph_leaves_driver")
+  0)
