@@ -1,0 +1,14 @@
+;;; JDK flags for the short javac and java runs of the Android mutant loops. Startup dominates each of those runs, so C1
+;;; and the serial collector save most of their CPU time. The classes and the -Xcheck:jni checks stay the same.
+
+(module helpers.jvm_startup
+  (export fast-java-flags fast-javac-flags)
+
+  ;; Stop at C1 and start no parallel collector threads.
+  (def fast-java-flags () -> (list str)
+    (list "-XX:TieredStopAtLevel=1" "-XX:+UseSerialGC"))
+
+  ;; fast-java-flags for the JVM that runs javac.
+  (def fast-javac-flags () -> (list str)
+    (list "-J-XX:TieredStopAtLevel=1" "-J-XX:+UseSerialGC"))
+)

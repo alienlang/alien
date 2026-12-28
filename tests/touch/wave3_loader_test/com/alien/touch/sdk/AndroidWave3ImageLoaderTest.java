@@ -4,15 +4,10 @@ import android.content.Context;
 import android.content.res.Resources;
 import android.graphics.BitmapFactory;
 import android.os.Handler;
-import com.alien.touch.AlienImageLruCache;
-import com.alien.touch.AlienImageLruCache.Key;
-import com.alien.touch.AlienImageLruCache.Snapshot;
+import com.alien.touch.AlienImageLruCache.*;
 import com.alien.touch.AlienViewBackend.MeasuredSize;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
+import java.util.*;
+import java.util.concurrent.*;
 
 /** Multi-threaded JVM regression suite for AndroidWave3ImageLoader & TextMeasureCache. */
 public final class AndroidWave3ImageLoaderTest {
@@ -26,17 +21,17 @@ public final class AndroidWave3ImageLoaderTest {
 
     private static Snapshot snap(AndroidWave3ImageLoader l) { synchronized (l.getCache()) { return l.getCache().snapshot(); } }
 
+    private static void await(String w, Callable<Boolean> ok) throws Exception {
+        for (long d = System.nanoTime() + 60_000_000_000L; !ok.call(); Thread.sleep(1)) check(System.nanoTime() < d, "hang: " + w);
+    }
+
     private static void waitIdle(AndroidWave3ImageLoader l) throws Exception {
-        for (int i = 0; i < 400 && snap(l).activeJobs != 0; i++) Thread.sleep(5);
+        await("idle", () -> snap(l).activeJobs == 0 && ((ThreadPoolExecutor) l.executor).getActiveCount() == 0);
     }
 
     private static void settle(AndroidWave3ImageLoader l) throws Exception {
-        for (int round = 0; round < 6; round++) {
-            waitIdle(l); drainMain();
-            if (snap(l).activeJobs == 0 && Handler.MAIN_QUEUE.isEmpty()) break;
-            Thread.sleep(10);
-        }
-        drainMain();
+        long d = System.nanoTime() + 60_000_000_000L;
+        for (waitIdle(l); !Handler.MAIN_QUEUE.isEmpty(); waitIdle(l)) { check(System.nanoTime() < d, "hang: settle"); drainMain(); }
     }
 
     /** The key of a source that is side x side, like the target. */
@@ -58,7 +53,7 @@ public final class AndroidWave3ImageLoaderTest {
         String name = k.canonicalSource.substring(9);
         CountDownLatch entered = new CountDownLatch(1), gate = new CountDownLatch(1);
         Resources.entered.put(name, entered); Resources.gates.put(name, gate);
-        check(enq(l, nid, k, got, pin) && entered.await(5, TimeUnit.SECONDS), name + " entered");
+        check(enq(l, nid, k, got, pin) && entered.await(60, TimeUnit.SECONDS), name + " entered");
         return gate;
     }
 
@@ -169,7 +164,7 @@ public final class AndroidWave3ImageLoaderTest {
                     Key k = key(l, "oom", 48); BitmapFactory.srcSide = 64;
                     enq(l, 601L, k, got, true); settle(l);
                     BitmapFactory.hook = stage -> {};
-                    for (int i = 0; bug != null && uncaught.isEmpty() && i < 400; i++) Thread.sleep(5);
+                    await(label, () -> bug == null || !uncaught.isEmpty());
                     check(counts(l).equals("0 0 0 1 1 0.0") && uncaught.remove(label) == (bug != null) && uncaught.isEmpty(), label);
                     check(at.equals("decode") || BitmapFactory.last.isRecycled(), label + " keeps the unscaled bitmap");
                     enq(l, 602L, k, got, true); settle(l);

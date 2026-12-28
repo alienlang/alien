@@ -115,7 +115,12 @@
                                (str n)))
                -1))))
 
-  ;; Compile leaf source text src (hidden Alien-S, host target), link with unit C in wd, and run `unit_mutant ev`.
+  ;; The mutants change only the leaf, so compile the unit C in wd once to the object that every run links.
+  (def- build-unit-obj ((cc str) (wd str)) -> (list any) !exec
+    (sys-exec (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" (cat "-I" wd) "-c"
+                    (sh/path-join wd "am_android_leaf_unit.c") "-o" (sh/path-join wd "unit_mutant_c.o")) ""))
+
+  ;; Compile leaf source text src (hidden Alien-S, host target), link with the unit object, and run `unit_mutant ev`.
   (def- run-unit-ev ((alien str) (cc str) (htgt str) (wd str) (src str)) -> (list any) (!fs !exec)
     (let* ((ma (sh/path-join wd "mutant.aln"))
            (mo (sh/path-join wd "mutant.o"))
@@ -123,8 +128,7 @@
            (_ (write-file ma src))
            (c1 (sys-exec (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file" ma "--out-obj" mo) ""))
            (c2 (if (= (car c1) 0)
-                 (sys-exec (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" (cat "-I" wd)
-                                 (sh/path-join wd "am_android_leaf_unit.c") mo "-o" mb) "")
+                 (sys-exec (list cc (sh/path-join wd "unit_mutant_c.o") mo "-o" mb) "")
                  c1)))
       (if (= (car c2) 0) (sys-exec (list mb "ev") "") (list -1 "" (nth 2 c2)))))
 
@@ -152,9 +156,10 @@
                                  (if (equal first last) "" (cat " or line " (str (cdr lines)))) ")\n" (cadr r) err))
                  (leaf-mutants alien cc htgt wd lsrc usrc (cdr ms) (+ bad 1)))))))
 
-  ;; Unmutated leaf baseline must pass `unit ev` with raw exit 0 and empty stdout / stderr.
+  ;; Build the unit object; the unmutated leaf baseline must then pass `unit ev` with raw exit 0 and empty stdout / stderr.
   (def- check-baseline ((alien str) (cc str) (htgt str) (wd str) (lsrc str)) -> i64 (!io !fs !exec)
-    (let ((r (run-unit-ev alien cc htgt wd lsrc)))
+    (let* ((c (build-unit-obj cc wd))
+           (r (if (= (car c) 0) (run-unit-ev alien cc htgt wd lsrc) c)))
       (if (and (= (car r) 0) (equal (cadr r) "") (equal (nth 2 r) ""))
         (progn (print "[OK] test_android_leaf_s (unmutated `unit ev` baseline: raw exit 0, empty stdout / stderr)") 0)
         (progn (print-err (cat "[FAIL] test_android_leaf_s unmutated `unit ev` baseline: raw exit " (str (car r))

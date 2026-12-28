@@ -956,12 +956,20 @@
         (vec "VoiceOver unnamed group" "361" "(= children 0) (= semantic 1)" "(>= children 0) (= semantic 1)")
         (vec "VoiceOver role as name" "361" "(= semantic 2)) 3 2" "(>= semantic 2)) 3 2")))
 
-;; Mutation gate over uikit-mutant-specs against the sampled hosted parity driver (compiled once to an object).
+;; Compiler and flags of the sampled driver for the mutation gate. A leaf mutant links one -O2 object. A host mutant
+;; recompiles the whole driver, so it uses -O0, which takes a tenth of the time.
+(def- uikit-mutant-cc ((cc str) (opt str)) -> (list str) (list cc "-std=c11" opt "-ffp-contract=off" "-w"))
+
+;; Mutation gate over uikit-mutant-specs against the sampled hosted parity driver (compiled once per level to an object).
 (def- uikit-mutant-check ((root str) (alien str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((drv-o (sh/path-join wd "uikit_drv_lite_mut.o"))
+         (host-o (sh/path-join wd "uikit_drv_lite_host_mut.o"))
+         (drv-c (sh/path-join wd "uikit_drv_lite.c"))
          (inc (list (cat "-I" (sh/path-join root "ext/touch/core")) (cat "-I" (sh/path-join root "ext/touch/ios"))))
-         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-w")
-                                  (append inc (list "-c" (sh/path-join wd "uikit_drv_lite.c") "-o" drv-o))) ""))
+         (r2 (sh/exec-cmd (append (uikit-mutant-cc cc "-O2") (append inc (list "-c" drv-c "-o" drv-o))) ""))
+         (rc (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (append (uikit-mutant-cc cc "-O0") (append inc (list "-c" drv-c "-o" host-o))) "")
+               r2))
          (src (read-file (sh/path-join root "ext/touch/ios/am_uikit_leaf_s.aln")))
          (idx-src (read-file (sh/path-join root "ext/touch/ios/am_uikit_node_index.als")))
          (idx-o (node-obj wd (host-target)))
@@ -971,7 +979,8 @@
       ((fx< st 0) -1)
       ((not (fx= (at rc 0) 0))
        (progn (print-err (cat "[FAIL] uikit mutant driver build:\n" (at rc 2))) -1))
-      ((fx< (uikit-mutant-baseline cc wd drv-o) 0) -1)
+      ((fx< (uikit-mutant-baseline cc wd "-O2" drv-o) 0) -1)
+      ((fx< (uikit-mutant-baseline cc wd "-O0" host-o) 0) -1)
       ((not (fx= (leaf-mutant-loop-with alien cc wd src drv-o (list idx-o)
                                   (append (append (effect-mutants) (ufxb/uikit-mutant-specs))
                                           (append (ufxb/uikit-w13j-mutants)
@@ -980,7 +989,7 @@
                                                                     (append (ufxc/uikit-write-mutants) (a11y-leaf-mutants)))))) t 0 0) 0)) -1)
       ((not (fx= (leaf-mutant-loop-with alien cc wd idx-src drv-o (list ui-o)
                                         (ufxb/uikit-node-mutants) t 400 0) 0)) -1)
-      ((fx= (uikit-host-mutant-loop cc wd inc (read-file (sh/path-join wd "uikit_drv_lite.c"))
+      ((fx= (uikit-host-mutant-loop cc wd inc (read-file drv-c)
                                     (append (ufxb/uikit-host-mutant-specs)
                                             (append (ufxb/uikit-w13j-host-mutants)
                                                     (append (ufxb/uikit-w13n-host-mutants)
@@ -1003,8 +1012,7 @@
          (_w (if ok-src (write-file m-c (s/replace-all drv old (at sp 3))) nil))
          (leaf (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")))
          (rb (if ok-src
-               (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-w")
-                                    (append inc (list m-c leaf (node-obj wd (host-target)) "-lm" "-o" m-x)))
+               (sh/exec-cmd (append (uikit-mutant-cc cc "-O0") (append inc (list m-c leaf (node-obj wd (host-target)) "-lm" "-o" m-x)))
                             "")
                (list 1 "" "mutation site not unique or bad check id")))
          (rr (if (fx= (at rb 0) 0) (ufxb/mutant-run-raw (list m-x)) (list 0 "[PASS] uikit_leaf_s parity" "")))
@@ -1025,19 +1033,19 @@
     (uikit-host-mutant-loop cc wd inc drv (cdr xs) (fx+ i 1)
                             (fx+ bad (if (fx< (uikit-host-mutant-one cc wd inc drv (car xs) i) 0) 1 0)))))
 
-;; Unmutated baseline in the exact mutant config: links the -O2 driver object against the pristine host leaf and runs
+;; Unmutated baseline in the exact mutant config: links the driver object for opt against the pristine host leaf and runs
 ;; it via raw sys-exec; 0 only on raw exit 0 with the [PASS] line and no "UIKIT PARITY FAIL" line, else -1.
-(def- uikit-mutant-baseline ((cc str) (wd str) (drv-o str)) -> i64 (!io !exec)
-  (let* ((exe (sh/path-join wd "uikit_mut_base"))
+(def- uikit-mutant-baseline ((cc str) (wd str) (opt str) (drv-o str)) -> i64 (!io !exec)
+  (let* ((exe (sh/path-join wd (cat "uikit_mut_base" opt)))
          (rl (sh/exec-cmd (list cc drv-o (sh/path-join wd (cat "am_uikit_leaf_s_" (host-target) ".o")) (node-obj wd (host-target)) "-lm" "-o" exe)
                           ""))
          (rr (if (fx= (at rl 0) 0) (ufxb/mutant-run-raw (list exe)) (list -1 "" (at rl 2)))))
     (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "[PASS] uikit_leaf_s parity")
              (fx= (len (ufxb/mutant-fail-lines (s/split-char (at rr 1) "\n") nil)) 0))
-      (progn (print (cat "[OK] test_ios_leaf_s uikit mutant baseline (unmutated, -O2 mutant driver): "
+      (progn (print (cat "[OK] test_ios_leaf_s uikit mutant baseline (unmutated, " opt " mutant driver): "
                          (s/trim (at rr 1))))
              0)
-      (progn (print-err (cat "[FAIL] uikit mutant baseline (unmutated leaf, -O2 mutant driver) exit " (str (at rr 0))
+      (progn (print-err (cat "[FAIL] uikit mutant baseline (unmutated leaf, " opt " mutant driver) exit " (str (at rr 0))
                              ":\n" (at rr 1) (at rr 2)))
              -1))))
 

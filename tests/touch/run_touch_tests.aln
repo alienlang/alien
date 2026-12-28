@@ -701,6 +701,7 @@
       "tests/touch/leaf_s/helpers/android_leaf_s_fixture_macros.aln"
       "tests/touch/leaf_s/helpers/android_leaf_s_host_probes.aln"
       "tests/touch/leaf_s/helpers/ios_uikit_leaf_s_parity_fixtures.aln"
+      "tests/touch/leaf_s/helpers/jvm_startup.aln"
       "tests/touch/fixtures/r15_textfield.aln"
       "tests/touch/fixtures/r72_mcache_thrash.aln"
       "tests/touch/fixtures/measure_resume.aln"
@@ -1771,7 +1772,7 @@
     (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_kotlin_turn_runner.aln" (cat root "/kotlin_turn_runner"))
     "[SKIP] Kotlin AlienTurnRunner probe:"))
 
-;; Shard 1 (disjoint scratch root/s1): Phase 0, Wave 1C, CLI integration, web bundler, Kotlin turn runner & host sources.
+;; Shard 1 (disjoint scratch root/phase0, cli, kotlin_turn_runner): Phase 0, Wave 1C, CLI, web bundler, Kotlin & host sources.
 (def- run-shard-1 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((phase0-dir (cat root "/phase0"))
          (_ (sh/mkdir-p phase0-dir))
@@ -1790,16 +1791,12 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/android/rules_test.aln"))))
     (+ f2 (+ f3 (+ f3m (+ f12 (+ f41 (+ f43 (+ f44 f45)))))))))
 
-;; Shard 2 (disjoint scratch root/s2): Wave 1 smoke, size budgets, iOS, Android, Wave 3, Desktop host & Studio v12.
+;; Shard 2 (scratch root/wave1, ios): Wave 1 smoke, size budgets and iOS.
 (def- run-shard-2 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wave1 (cat root "/wave1"))
          (ios (cat root "/ios"))
-         (android (cat root "/android"))
-         (studio (cat root "/s2_studio"))
          (_ (sh/mkdir-p wave1))
          (_ (sh/mkdir-p ios))
-         (_ (sh/mkdir-p android))
-         (_ (sh/mkdir-p studio))
          (f1 (run "Wave 1A/1B smoke, checked counter, and differential fuzz"
                (list "build/alien-run" "--no-cache" "tests/touch/run_touch_smoke.aln" wave1)))
          (f40 (run "Binary-size ceilings, Wasm IP hygiene & zero-core-bloat gate"
@@ -1808,12 +1805,18 @@
          (f7b (run "iOS Typed Alien-S reconciler leaf 7-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s.aln")))
          (f7c (run "iOS Typed Alien-S UIKit leaf ABI, parity and mutation suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s_uikit.aln")))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_ios_leaf_s_uikit.aln"))))
+    (+ f1 (+ f40 (+ f7 (+ f7b f7c))))))
+
+;; Shard 5 (scratch root/android, wave3, studio, desktop): Android, Wave 3, Studio v12 and Desktop host.
+(def- run-shard-5 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((android (cat root "/android"))
+         (studio (cat root "/studio"))
+         (_ (sh/mkdir-p android))
+         (_ (sh/mkdir-p studio))
          (f8 (android-suite android assets))
          (f8b (run "Android Typed Alien-S JNI leaf 4-target/ABI/sanitizer suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_jni_leaf_s.aln")))
-         (f8c (run "Android SDK Typed Alien-S leaf 4-target/ABI/sanitizer/JVM suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_sdk_leaf_s.aln")))
          (f8d (+ (run "Android Typed Alien-S host leaf 4-target/header/sanitizer/fuzz suite"
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/tooling" "tests/touch/leaf_s/test_android_leaf_s.aln"))
                  (run "Android Typed Alien-S reconciler wire planning and mutation suite"
@@ -1821,9 +1824,20 @@
          (f23 (wave3-suite (cat root "/wave3") assets))
          (f37 (studio-bridge-suite studio))
          (f42 (desktop-suite (cat root "/desktop") assets)))
-    (+ f1 (+ f40 (+ f7 (+ (+ f7b f7c) (+ f8 (+ f8b (+ f8c (+ f8d (+ f23 (+ f37 f42))))))))))))
+    (+ f8 (+ f8b (+ f8d (+ f23 (+ f37 f42)))))))
 
-;; Shard 3 (disjoint scratch root/s3): Wave 2 FE/AOT, purity hygiene, C11 warnings/sanitizers, ARM64 fuzz & diff-reload.
+;; Shard 6 (scratch root/native_codegen): the suite that `make test-touch-native-codegen` runs on its own.
+(def- run-shard-6 ((root str)) -> i64 (!io !exec)
+  (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security"
+    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln"
+          (cat root "/native_codegen"))))
+
+;; Shard 7 (private scratch): the Android SDK leaf with its JVM mutants.
+(def- run-shard-7 () -> i64 (!io !exec)
+  (run "Android SDK Typed Alien-S leaf 4-target/ABI/sanitizer/JVM suite"
+    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_sdk_leaf_s.aln")))
+
+;; Shard 3 (disjoint scratch root/wave2a, wave2-aot, pure, r15_s3): Wave 2 FE/AOT, purity hygiene, C11 warnings/sanitizers, ARM64 fuzz & diff-reload.
 (def- run-shard-3 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wave2a (cat root "/wave2a"))
          (wave2-aot (cat root "/wave2-aot"))
@@ -1846,7 +1860,21 @@
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_codec_leaf_s.aln")))
          (f7d (run "am_anim slot-pool Typed Alien-S leaf 8-target/ABI/sanitizer/qemu/Wasm32 suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_anim_leaf_s.aln")))
-         (fw (run "Wasm bridge differential parity, object audits and mutations"
+         (f9 (hygiene pure))
+         (f10 (c11-warning-gate r15))
+         (f11 (r15-sanitizer-suite r15 assets))
+         (f14 (r72-mcache-suite r15 assets))
+         (f24 (+ (run "Wave 3 direct ARM64 AOT minimal emitter"
+                   (list "build/alien-run" "--no-cache" "tests/touch/aot/test_aot_arm64_minimal.aln" (cat root "/aot_arm64")))
+                 (arm64-struct-vec-qemu-suite (cat root "/aot_arm64_qemu"))))
+         (f26 (diff-reload-suite r15))
+         (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
+                (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
+    (+ f4 f5 f7c fruntime fcodec f7d f9 f10 f11 f14 f24 f26 f28)))
+
+;; Shard 8 (private scratch): Wasm bridge, layout, reload, reconcile and VM leaves with their mutants.
+(def- run-shard-8 () -> i64 (!io !exec)
+  (let* ((fw (run "Wasm bridge differential parity, object audits and mutations"
                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/web" "tests/touch/leaf_s/test_wasm_bridge.aln")))
          (f7e (run "am_layout flex and wrap placement Typed Alien-S leaf suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_layout_leaf_s.aln")))
@@ -1858,18 +1886,8 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/touch/leaf_s"
                       "tests/touch/leaf_s/test_reconcile_leaf_s.aln")))
          (f7h (run "am_vm AMBC verifier Typed Alien-S leaf suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_vm_leaf_s.aln")))
-         (f9 (hygiene pure))
-         (f10 (c11-warning-gate r15))
-         (f11 (r15-sanitizer-suite r15 assets))
-         (f14 (r72-mcache-suite r15 assets))
-         (f24 (+ (run "Wave 3 direct ARM64 AOT minimal emitter"
-                   (list "build/alien-run" "--no-cache" "tests/touch/aot/test_aot_arm64_minimal.aln" (cat root "/aot_arm64")))
-                 (arm64-struct-vec-qemu-suite (cat root "/aot_arm64_qemu"))))
-         (f26 (diff-reload-suite r15))
-         (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
-                (list "build/alien-run" "--no-cache" "tests/touch/aot/test_r80_arm64_m4_fuzz.aln" (cat root "/r80_arm64_m4")))))
-    (+ fw fruntime fcodec f4 f5 f7c f7d f7e f7i f7f f7g f7h f9 f10 f11 f14 f24 f26 f28)))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_vm_leaf_s.aln"))))
+    (+ fw f7e f7i f7f f7g f7h)))
 
 ;; Shard 4 (disjoint scratch root/r15_s4, root/r48_s4, root/s4_sub): parity, UI v1, MVC, inc_compile, anim, layout_v2, DB.
 ;; Disjointness invariant: root/assets is written ONLY by emit-fixtures before any shard starts and read-only thereafter;
@@ -1927,21 +1945,21 @@
          (f38 (run "AlienPic embedded AlienDB (db.store) + ADML v1 WAL crash recovery"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/alienpic/mvc/test_alienpic_db.aln")))
          (f39 (varlist-prim-e2e-suite s4))
-         (f40 (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln" (cat s4 "/native_codegen"))))
          (f41 (run "Pure-Alien Touch iteration GIF & Full-HD video compositor suite" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/tooling/test_render_iteration_gif_video.aln")))
          (f43 (errpaths-suite s4))
          (f44 (allocfail-suite s4))
          (f42 (run "C engine bench drivers self-check (engine_leaf_test, injected faults, exact latencies)" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "bench/touch/run_touch_bench.aln" "--self-check" (cat s4 "/bench_drivers")))))
-    (+ f13 (+ (+ f15 f15b) (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 (+ f41 (+ f42 (+ f43 f44)))))))))))))))))))))))))))
+    (+ f13 (+ (+ f15 f15b) (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f41 (+ f42 (+ f43 f44))))))))))))))))))))))))))
 
-;; Run all 4 shards sequentially (--inner mode) after building shared AMBC fixtures once.
+;; Run all 8 shards sequentially (--inner mode) after building shared AMBC fixtures once.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((assets (cat root "/assets"))
          (_ (sh/mkdir-p root))
          (f6 (emit-fixtures assets)))
     (if (not (= f6 0))
       f6
-      (+ (run-shard-1 root) (+ (run-shard-2 root assets) (+ (run-shard-3 root assets) (run-shard-4 root)))))))
+      (+ (run-shard-1 root) (+ (run-shard-2 root assets) (+ (run-shard-3 root assets) (+ (run-shard-4 root)
+                                (+ (run-shard-5 root assets) (run-shard-6 root) (run-shard-7) (run-shard-8)))))))))
 
 ;; Scan lines from a shard log, printing them and collecting distinct [SKIP] lines.
 (def- collect-skips-lines ((lns (list str)) (seen (map str bool)) (acc (list str))) -> (pair (map str bool) (list str)) !io
@@ -2006,8 +2024,9 @@
         (t (print-err (cat "[FAIL] " status "; log: " path))))
       (report-shards (cdr results) root limit (+ failed (if (= rc 0) 0 1)) (car s1) (cdr s1)))))
 
-;; Runs shared fixture generation once, then executes all 4 disjoint test shards respecting jobs (1..4),
-;; printing shard log paths upfront and counting distinct [SKIP] lines so skips are never hidden.
+;; Runs shared fixture generation once, then executes all 8 disjoint test shards respecting jobs (1..4), the long
+;; ones first so that none is left running alone at the end. Prints shard log paths upfront and counts distinct [SKIP]
+;; lines so skips are never hidden.
 (def- run-counted ((root str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !try !actors)
   (let* ((t0 (sys-time-ns))
          (assets (cat root "/assets"))
@@ -2017,10 +2036,12 @@
       (progn (print-err "\n[FAIL] AlienTouch consolidated suite: fixture generation failed") 1)
       (let* ((bin (car (sys-argv)))
              (limit (if (equal (sh/getenv "ALIEN_TOUCH_SLOW_HOST") "1") 1800 360))
-             (_ (print (cat "[INFO] Running 4 Touch test shards (jobs=" (str jobs) ", limit=" (str limit)
-                            "s each); live logs: " root "/shard-{1,2,3,4}.log")))
-             (specs (list (shard-job bin root "1" limit) (shard-job bin root "2" limit)
-                          (shard-job bin root "3" limit) (shard-job bin root "4" limit)))
+             (_ (print (cat "[INFO] Running 8 Touch test shards (jobs=" (str jobs) ", limit=" (str limit)
+                            "s each); live logs: " root "/shard-{1,2,3,4,5,6,7,8}.log")))
+             (specs (list (shard-job bin root "6" limit) (shard-job bin root "5" limit)
+                          (shard-job bin root "2" limit) (shard-job bin root "8" limit)
+                          (shard-job bin root "7" limit) (shard-job bin root "4" limit)
+                          (shard-job bin root "3" limit) (shard-job bin root "1" limit)))
              (report (report-shards (sh/run-parallel jobs specs) root limit 0 (map) nil))
              (failed-shards (car report))
              (skips (cdr report))
@@ -2032,7 +2053,7 @@
                            " failed shard(s) in " (str wall-s) "s (logs: " root "/shard-*.log)"))
            1)
           ((null skips)
-           (print (cat "\n[PASS] AlienTouch consolidated Wave 1 + Wave 2 suite: all 4 shards passed, 0 skipped ("
+           (print (cat "\n[PASS] AlienTouch consolidated Wave 1 + Wave 2 suite: all 8 shards passed, 0 skipped ("
                        (str wall-s) "s)"))
            0)
           (t
@@ -2053,6 +2074,10 @@
                        ((equal k "2") (run-shard-2 root assets))
                        ((equal k "3") (run-shard-3 root assets))
                        ((equal k "4") (run-shard-4 root))
+                       ((equal k "5") (run-shard-5 root assets))
+                       ((equal k "6") (run-shard-6 root))
+                       ((equal k "7") (run-shard-7))
+                       ((equal k "8") (run-shard-8))
                        (t 2))))
          (if (= fails 0) 0 1)))
       ((and (= (len args) 2) (equal (car args) "--inner"))

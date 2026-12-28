@@ -3,6 +3,7 @@
 
 (module helpers.android_leaf_s_host_probes
   (import helpers.android_leaf_s_fixture_macros :only (sjoin code! host-mutants! stale-rows!))
+  (import helpers.jvm_startup :as jdk)
   (import sh :as sh)
   (import str :as s)
   (export build-leaf-so jni-clean host-mutant-runs host-probe-java check-host-probe turn-probe-java check-turn-probe
@@ -535,10 +536,12 @@
              (pj (sh/path-join dir (cat (at pc 0) ".java")))
              (_w (write-file pj (read-file probe)))
              (js (staged-paths-loop dir srcs nil))
-             (jc (sh/exec-cmd (append (list javac "-d" cls pj) js) ""))
+             (jc (sh/exec-cmd (cons javac (append (jdk/fast-javac-flags) (append (list "-d" cls pj) js))) ""))
              (r (if (= (at jc 0) 0)
-                  (sh/exec-cmd (list java "-Xcheck:jni" (cat "-Djava.library.path=" (sh/path-join wd (at pc 1))) "-cp"
-                                     cls (cat "com.alien.touch." (at pc 0))) "")
+                  (sh/exec-cmd (cons java
+                                     (append (jdk/fast-java-flags)
+                                             (list "-Xcheck:jni" (cat "-Djava.library.path=" (sh/path-join wd (at pc 1)))
+                                                   "-cp" cls (cat "com.alien.touch." (at pc 0))))) "")
                   jc))
              (want (cat "[FAIL] " (at pc 0) " " (at m 3))))
         (if (and ok (= (at jc 0) 0) (= (at r 0) 1) (equal (at r 1) (cat want "\n")) (equal (at r 2) ""))
