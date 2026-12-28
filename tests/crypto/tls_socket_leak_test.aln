@@ -256,6 +256,113 @@
     (same h0 what)
     1))
 
+;; ---- 4b. Abort (non-blocking cancel) ----
+;; acr-tls-abort! closes only the generation-tagged handle: a reader or writer blocked on a 10 s budget wakes
+;; with nil in under 500 ms and its owner wipes its own keys. A second abort, a scrubbed handle and a stale
+;; handle all return nil without touching a freshly opened socket. Every blocked actor sends "ready" first, so
+;; the abort very likely happens after it entered its blocking call (after ready + 20 ms pause).
+
+;; Blocked-writer loop: the peer never reads, so writes block or keep sending until the abort makes one fail.
+(def- abort-write-loop ((c tls/TLSConnection) (big str) (left i64) (dl i64)) -> str !io
+  (if (fx<= left 0) "done-not-blocked"
+    (let ((w (tls/acr-tls-write-deadline c big dl)))
+      (if (null w) "nil" (abort-write-loop w big (fx- left 1) dl)))))
+
+;; A reader blocked with a 10 s budget is woken in under 500 ms by acr-tls-abort! from this actor; its result
+;; is exactly nil, never 'eof and never data.
+(def- abort-read ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "abort wakes a blocked reader") (h0 (held-now)) (p (ends e)) (me (self)) (c (ends-cli p)))
+    (spawn (lambda () (progn (send me (make-done "ready" nil)) (send me (make-done "reader" (if (null (tls/acr-tls-read c 10000)) nil c))))) nil)
+    (let* ((r0 (recv-match ((Done w _) w) ((:after 5000) (error "reader never entered its call"))))
+           (_ (check (equal r0 "ready") (cat what ": got " r0))) (o (progn (pause 20) nil)) (t0 (net/acr-monotonic-ns))
+           (_ (check (tls/acr-tls-abort! c) (cat what ": abort!")))
+           (d (recv-match ((Done w x) (make-done w x)) ((:after 5000) (error "reader still blocked"))))
+           (dt (fx- (net/acr-monotonic-ns) t0)))
+      (check (equal (done-what d) "reader") (cat what ": got " (done-what d)))
+      (check (null (done-conn d)) (cat what ": result not nil"))
+      (check (fx< dt 500000000) (cat what ": woke in " (str dt) " ns"))
+      (check (fx= (live (slots-of c)) 0) (cat what ": keys left, live " (str (live (slots-of c)))))
+      (check (null (tls/acr-tls-abort! c)) (cat what ": second abort!"))
+      (check (null (tls/acr-tls-abort! (tls/acr-tls-scrub c))) (cat what ": scrubbed abort!"))
+      (let ((late (need (net/acr-tcp-listen-opt 0) "fresh socket")))
+        (check (null (tls/acr-tls-abort! c)) (cat what ": stale abort!"))
+        (check (net/acr-tcp-close (car late)) (cat what ": fresh socket harmed")))
+      (tls/acr-tls-close (ends-srv p))
+      (same h0 what)
+      1)))
+
+;; A writer blocked with a 10 s deadline is woken in under 500 ms by acr-tls-abort! from this actor.
+(def- abort-write ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "abort wakes a blocked writer") (h0 (held-now)) (p (ends e)) (me (self)) (c (ends-cli p))
+         (big (tc/zero-bytes 200000)) (dl (fx+ (net/acr-monotonic-ns) 10000000000)))
+    (spawn (lambda () (progn (send me (make-done "ready" nil)) (send me (make-done (abort-write-loop c big 50 dl) nil)))) nil)
+    (let* ((r0 (recv-match ((Done w _) w) ((:after 5000) (error "writer never entered its call"))))
+           (_ (check (equal r0 "ready") (cat what ": got " r0))) (o (progn (pause 20) nil)) (t0 (net/acr-monotonic-ns))
+           (_ (check (tls/acr-tls-abort! c) (cat what ": abort!")))
+           (w (recv-match ((Done w _) w) ((:after 5000) (error "writer still blocked"))))
+           (dt (fx- (net/acr-monotonic-ns) t0)))
+      (check (equal w "nil") (cat what ": writer ended " w))
+      (check (fx< dt 500000000) (cat what ": woke in " (str dt) " ns"))
+      (check (fx= (live (slots-of c)) 0) (cat what ": keys left, live " (str (live (slots-of c)))))
+      (check (null (tls/acr-tls-abort! c)) (cat what ": second abort!"))
+      (tls/acr-tls-close (ends-srv p))
+      (same h0 what)
+      1)))
+
+;; Both duplex halves are woken by one acr-tls-duplex-abort! of the pair, leaving no live keys.
+(def- abort-duplex ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "abort wakes both duplex halves") (h0 (held-now)) (p (ends e)) (me (self))
+         (halves (need (tls/acr-tls-handoff-duplex (ends-cli p)) "duplex halves")) (tx (car halves)) (rx (cdr halves))
+         (big (tc/zero-bytes 200000)) (dl (fx+ (net/acr-monotonic-ns) 10000000000)))
+    (spawn (lambda () (progn (send me (make-done "ready" nil)) (send me (make-done (abort-write-loop tx big 50 dl) nil)))) nil)
+    (spawn (lambda () (progn (send me (make-done "ready" nil)) (send me (make-done (if (null (tls/acr-tls-read-duplex rx -1 (lambda () t))) "nil" "ok") nil)))) nil)
+    (let* ((r0 (recv-match ((Done w _) w) ((:after 5000) (error "writer never entered its call"))))
+           (r1 (recv-match ((Done w _) w) ((:after 5000) (error "reader never entered its call"))))
+           (_ (check (and (equal r0 "ready") (equal r1 "ready")) (cat what ": got " r0 " " r1)))
+           (o (progn (pause 20) nil)) (t0 (net/acr-monotonic-ns))
+           (_ (check (tls/acr-tls-duplex-abort! halves) (cat what ": duplex-abort!")))
+           (w1 (recv-match ((Done w _) w) ((:after 5000) (error "first half still blocked"))))
+           (w2 (recv-match ((Done w _) w) ((:after 5000) (error "second half still blocked"))))
+           (dt (fx- (net/acr-monotonic-ns) t0)))
+      (check (and (equal w1 "nil") (equal w2 "nil")) (cat what ": halves ended " w1 " " w2))
+      (check (fx< dt 500000000) (cat what ": woke in " (str dt) " ns"))
+      (check (fx= (fx+ (live (slots-of tx)) (live (slots-of rx))) 0)
+        (cat what ": keys left, live " (str (fx+ (live (slots-of tx)) (live (slots-of rx))))))
+      (check (null (tls/acr-tls-duplex-abort! halves)) (cat what ": second duplex-abort!"))
+      (tls/acr-tls-close (ends-srv p))
+      (same h0 what)
+      1)))
+
+;; The TX half scrubs first while the RX half is still live and blocked: duplex-abort! still cancels via the RX half.
+(def- abort-duplex-scrubbed-tx ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "duplex-abort with TX scrubbed") (h0 (held-now)) (p (ends e)) (me (self))
+         (halves (need (tls/acr-tls-handoff-duplex (ends-cli p)) "duplex halves"))
+         (tx (tls/acr-tls-scrub (car halves))) (rx (cdr halves)))
+    (spawn (lambda () (progn (send me (make-done "ready" nil)) (send me (make-done (if (null (tls/acr-tls-read-duplex rx -1 (lambda () t))) "nil" "ok") nil)))) nil)
+    (let* ((r0 (recv-match ((Done w _) w) ((:after 5000) (error "reader never entered its call"))))
+           (_ (check (equal r0 "ready") (cat what ": got " r0))) (o (progn (pause 20) nil)) (t0 (net/acr-monotonic-ns))
+           (_ (check (tls/acr-tls-duplex-abort! (cons tx rx)) (cat what ": duplex-abort!")))
+           (w (recv-match ((Done w _) w) ((:after 5000) (error "reader still blocked"))))
+           (dt (fx- (net/acr-monotonic-ns) t0)))
+      (check (equal w "nil") (cat what ": reader ended " w))
+      (check (fx< dt 500000000) (cat what ": woke in " (str dt) " ns"))
+      (check (fx= (live (slots-of rx)) 0) (cat what ": keys left, live " (str (live (slots-of rx)))))
+      (check (null (tls/acr-tls-duplex-abort! (cons tx rx))) (cat what ": second duplex-abort!"))
+      (tls/acr-tls-close (ends-srv p))
+      (same h0 what)
+      1)))
+
+;; Aborting an idle connection does not wipe: its keys stay live until the owner scrubs or closes it.
+(def- abort-idle ((e Env)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((what "abort of an idle connection keeps keys") (h0 (held-now)) (p (ends e)) (c (ends-cli p)))
+    (check (fx= (live (slots-of c)) 4) (cat what ": before, live " (str (live (slots-of c)))))
+    (check (tls/acr-tls-abort! c) (cat what ": abort!"))
+    (check (fx= (live (slots-of c)) 4) (cat what ": abort wiped keys, live " (str (live (slots-of c)))))
+    (check (fx= (live (slots-of (tls/acr-tls-scrub c))) 0) (cat what ": scrub left " (str (live (slots-of c))) " keys"))
+    (tls/acr-tls-close (ends-srv p))
+    (same h0 what)
+    1))
+
 ;; ---- 5. Success ----
 
 ;; Calls that succeed keep the socket and the keys: writes across a key change, updates and reads both ways, then the end.
@@ -324,12 +431,14 @@
                           (op-cases e (list 'update 'write 'last 'read) 1 0)
                           (op-cases e (list 'update 'write 'write-long 'deadline 'last 'notify 'close 'read) -1 0)
                           (duplex-case e 0) (duplex-case e 1) (duplex-case e 2) (duplex-case e 3) (duplex-case e 4)
-                          (duplex-nil e nil nil) (duplex-nil e t nil) (duplex-nil e t t) (half-close e) (duplex-writer e) (https-cases e) (good e)))))
+                          (duplex-nil e nil nil) (duplex-nil e t nil) (duplex-nil e t t) (half-close e) (duplex-writer e)
+                          (abort-read e) (abort-write e) (abort-duplex e) (abort-duplex-scrubbed-tx e)
+                          (abort-idle e) (https-cases e) (good e)))))
       (print (cat "TLS_SOCKET_LEAK_OK " (str n) " cases"))
       0)))
 
 ;; Marker with the full count. Update it when cases change.
-(def- marker () -> str "TLS_SOCKET_LEAK_OK 58 cases")
+(def- marker () -> str "TLS_SOCKET_LEAK_OK 63 cases")
 
 ;; Build this file with the actor runtime at one optimization level and run it.
 (def- run-level ((dir str) (opt str)) -> bool (!io !fs-ro !exec)
