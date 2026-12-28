@@ -1,0 +1,116 @@
+;;; tests/ml/c_headers/neon_metal.aln -- The C functions of ext/ml/rt_neon_ops.h and ext/ml/rt_metal_ops.h that the two drivers in
+;;; tests/ml/fixtures/ call, with the types these drivers were written for, as prototypes.aln writes them.
+
+(module c_headers.neon_metal
+  (import str :as s)
+  (import c_headers.prototypes :as p)
+  (export neon-driver-names metal-driver-names check-headers! check-driver!)
+
+  ;; Functions that both drivers call: name, result and parameters.
+  (def- shared-rows () -> (list (list str))
+    '(
+      ("rt_neon_has_dotprod" "bool" "")
+      ("rt_neon_gemv_f32" "void" "&f32 &f32 *f32 i64 i64 bool")
+      ("rt_neon_gemm_f32" "void" "&f32 &f32 *f32 i64 i64 i64 bool bool")
+      ("rt_neon_q8_0_gemv_f32" "void" "&f32 &i8 &f32 *f32 i64 i64")
+      ("rt_neon_q4_g32_gemv_f32" "void" "&f32 &u8 &f32 *f32 i64 i64 i64")
+      ("rt_neon_rmsnorm_f32" "void" "&f32 &f32 *f32 i64 i64 f32")
+      ("rt_neon_softmax_f32" "void" "&f32 *f32 i64 i64")
+      ("rt_neon_silu_mul_f32" "void" "&f32 &f32 *f32 i64")
+      ("rt_neon_rope_f32" "void" "&f32 &f32 &f32 *f32 i64 i64 i64 bool")
+      ("rt_neon_paged_attn_head_f32" "void" "&f32 &f32 &f32 &i32 i64 i64 i64 i64 i64 f32 *f32")
+      ("rt_metal_msl_source" "&char" "")
+      ("rt_metal_kernel_count" "int" "")
+      ("rt_metal_is_available" "bool" "")
+      ("rt_metal_init" "status" "**ctx *char size")
+      ("rt_metal_destroy" "void" "*ctx")
+      ("rt_metal_active_handles" "u64" "&ctx")
+      ("rt_metal_alloc" "status" "*ctx size *u64")
+      ("rt_metal_free" "status" "*ctx u64")
+      ("rt_metal_upload" "status" "*ctx u64 &void size")
+      ("rt_metal_download" "status" "*ctx u64 *void size")
+      ("rt_metal_softmax_f32" "status" "*ctx u64 u64 u32 u32")
+      ("rt_metal_last_error" "&char" "&ctx")
+      ("rt_metal_gemm_f32" "status" "*ctx u64 u64 u64 u32 u32 u32 bool bool")
+      ("rt_metal_q8_0_gemv" "status" "*ctx u64 u64 u64 u64 u32 u32")
+      ("rt_metal_q4_g32_gemv" "status" "*ctx u64 u64 u64 u64 u32 u32 u32")
+      ("rt_metal_rmsnorm_f32" "status" "*ctx u64 u64 u64 u32 u32 f32")
+      ("rt_metal_rope_f32" "status" "*ctx u64 u64 u64 u64 u32 u32 u32 bool")
+      ("rt_metal_causal_sdpa_f32" "status" "*ctx u64 u64 u64 u64 u32 u32 u32 u32 u32 u32 f32 bool")
+      ("rt_metal_swiglu_f32" "status" "*ctx u64 u64 u64 u32")))
+
+  ;; Functions that only m13_neon_parity_driver.aln calls.
+  (def- neon-rows () -> (list (list str))
+    '(
+      ("rt_neon_q8_0_gemm_f32" "void" "&f32 &i8 &f32 *f32 i64 i64 i64")
+      ("rt_neon_sdot_i8_row" "i32" "&i8 &i8 i64")
+      ("rt_neon_sdot_i8_row_i64" "i64" "&i8 &i8 i64")
+      ("rt_neon_q8_sdot_gemm_f32" "void" "&i8 &f32 &i8 &f32 *f32 i64 i64 i64")
+      ("rt_neon_q8_sdot_gemv_f32" "void" "&i8 f32 &i8 &f32 *f32 i64 i64")
+      ("rt_neon_quantize_row_q8_s8" "bool" "&f32 *i8 i64 *f32")
+      ("rt_neon_q4_g32_gemm_f32" "void" "&f32 &u8 &f32 *f32 i64 i64 i64 i64")
+      ("rt_neon_q4_g32_sdot_gemv_f32" "void" "&i8 &f32 &u8 &f32 *f32 i64 i64")
+      ("rt_neon_layernorm_f32" "void" "&f32 &f32 &f32 *f32 i64 i64 f32")
+      ("rt_neon_silu_f32" "void" "&f32 *f32 i64")
+      ("rt_neon_gelu_f32" "void" "&f32 *f32 i64")
+      ("rt_neon_gelu_tanh_f32" "void" "&f32 *f32 i64")
+      ("rt_neon_silu_scalar_f32" "f32" "f32")
+      ("rt_neon_gelu_scalar_f32" "f32" "f32")
+      ("rt_neon_gelu_tanh_scalar_f32" "f32" "f32")
+      ("rt_neon_rope_interleaved_f32" "void" "&f32 &f32 &f32 *f32 i64 i64 i64 bool")
+      ("rt_neon_paged_attn_dot4_f32" "void" "&f32 &f32 &f32 &f32 &f32 i64 *f32 *f32 *f32 *f32")
+      ("rt_neon_paged_attn_dot_f32" "f32" "&f32 &f32 i64")
+      ("rt_metal_kernel_name" "&char" "int")))
+
+  ;; Functions that only m13_metal_full_driver.aln calls.
+  (def- metal-rows () -> (list (list str))
+    '(
+      ("rt_metal_info" "status" "&ctx *info")
+      ("rt_metal_pool_trim" "status" "*ctx")
+      ("rt_metal_set_simdgroup" "status" "*ctx bool")
+      ("rt_metal_simdgroup_active" "bool" "&ctx")
+      ("rt_metal_set_sdpa_split" "status" "*ctx u32")
+      ("rt_metal_gemm_f16" "status" "*ctx u64 u64 u64 u32 u32 u32 bool bool")
+      ("rt_metal_gemv_f32" "status" "*ctx u64 u64 u64 u32 u32 bool")
+      ("rt_metal_gemv_f16" "status" "*ctx u64 u64 u64 u32 u32 bool")
+      ("rt_metal_rope_ex_f32" "status" "*ctx u64 u64 u64 u64 u32 u32 u32 u32 bool")
+      ("rt_metal_sdpa_strided_f32" "status" "*ctx u64 u64 u64 u64 u32 u32 u32 u32 u32 u32 u32 f32 bool")
+      ("rt_metal_add_f32" "status" "*ctx u64 u64 u64 u32")
+      ("rt_metal_embed_f32" "status" "*ctx u64 u64 u64 u32 u32 u32 id-kind")
+      ("rt_metal_cast_f32_to_f16" "status" "*ctx u64 u64 u32")
+      ("rt_metal_cast_f16_to_f32" "status" "*ctx u64 u64 u32")
+      ("rt_metal_copy3d_check" "status" "&copy3d u64 u64")
+      ("rt_metal_copy_strided_f32" "status" "*ctx u64 u64 &copy3d")
+      ("rt_metal_embed_ids_ok" "bool" "&void u32 u32 id-kind")))
+
+  (def- names ((rows (list (list str)))) -> (list str) (if (null rows) nil (cons (car (car rows)) (names (cdr rows)))))
+  (def neon-driver-names () -> (list str) (names (append (shared-rows) (neon-rows))))
+  (def metal-driver-names () -> (list str) (names (append (shared-rows) (metal-rows))))
+
+  ;; Row of function nm.
+  (def- row-of ((rows (list (list str))) (nm str)) -> (list str)
+    (cond ((null rows) (error (cat "no prototype of " nm))) ((equal (car (car rows)) nm) (car rows)) (t (row-of (cdr rows) nm))))
+  (def- row ((nm str)) -> (list str) (row-of (append (shared-rows) (append (neon-rows) (metal-rows))) nm))
+
+  ;; Fails unless c, the preprocessed headers, declares each function of nms with the types above.
+  (def- check-prototypes! ((c str) (nms (list str))) -> bool
+    (if (null nms) t
+      (let ((want (prototype (car nms))) (got (p/prototype-of c (car nms))))
+        (if (equal got want) nil (error (cat "C declares " (car nms) " as (" got "), but the drivers expect (" want ")")))
+        (check-prototypes! c (cdr nms)))))
+  (def- prototype ((nm str)) -> str (let ((r (row nm))) (cat (nth 1 r) " " (nth 2 r))))
+
+  ;; check-prototypes!, and the members of the two structs that the drivers read or write.
+  (def check-headers! ((c str) (nms (list str))) -> bool
+    (check-prototypes! c nms)
+    (p/check-members! c "RtMetalInfo"
+      (list "char device_name[128]" "bool simdgroup_matrix" "bool simdgroup_enabled" "bool unified_memory" "uint64_t pool_hits"
+            "uint64_t active_handles" "uint64_t live_bytes" "uint64_t pool_cached_buffers" "uint64_t pool_cached_bytes"
+            "uint64_t max_buffer_bytes"))
+    (p/check-members! c "RtMetalCopy3D" (list "uint32_t n0, n1, n2" "uint64_t src_off, src_s0, src_s1" "uint64_t dst_off, dst_s0, dst_s1")))
+
+  ;; Fails unless driver source src declares each function of nms once, under its name with "c_" in front, with matching types, and no
+  ;; other "c_rt_" function. Returns how many declarations it compared.
+  (def check-driver! ((src str) (nms (list str))) -> i64 (p/check-externs! (p/externs-of src "c_rt_" (length nms)) (second-names nms)))
+  (def- second-names ((nms (list str))) -> (list (pair str str))
+    (if (null nms) nil (cons (cons (cat "c_" (car nms)) (prototype (car nms))) (second-names (cdr nms))))))

@@ -1,0 +1,123 @@
+;;; tests/ml/c_headers/prototypes.aln -- Reads the prototypes and struct members of preprocessed C headers, and compares them with
+;;; the extern-c declarations of an Alien program, so that a changed parameter fails a build and never passes a wrong argument.
+;;;
+;;; A type is written as in Alien, with one sign in front for each pointer: "&" to constant data or "*" to other data. So "**ctx" is a
+;;; pointer to a pointer, and "*&f32" a pointer to a pointer to constant floats. ctx, info, copy3d, status and id-kind are the RtMetal
+;;; types of these names, and session is RtFfiState.
+
+(module c_headers.prototypes
+  (import str :as s)
+  (export prototype-of check-members! check-externs! externs-of)
+
+  ;; ---- C types ----
+
+  ;; Name used above for C type name w, or nil.
+  (def- base-type ((w str)) -> (? str)
+    (map-get-or (map "float" "f32" "double" "f64" "int8_t" "i8" "uint8_t" "u8" "int32_t" "i32" "uint32_t" "u32" "int64_t" "i64"
+                     "uint64_t" "u64" "size_t" "size" "bool" "bool" "_Bool" "bool" "int" "int" "void" "void" "char" "char"
+                     "RtMetalCtx" "ctx" "RtMetalInfo" "info" "RtMetalCopy3D" "copy3d" "RtMetalStatus" "status" "RtMetalIdKind" "id-kind"
+                     "RtFfiState" "session")
+                w nil))
+
+  ;; Words of C text c with each "*" as a word of its own, and without storage classes and attributes.
+  (def- words ((c str)) -> (list str) (plain (s/split-ws (s/replace-all c "*" " * "))))
+  (def- plain ((ws (list str))) -> (list str)
+    (cond ((null ws) nil)
+          ((or (member (car ws) (list "static" "inline" "extern")) (s/starts-with (car ws) "__attribute__")) (plain (cdr ws)))
+          (t (cons (car ws) (plain (cdr ws))))))
+
+  ;; Type of the words of a declaration that may end in a name, or nil when they are none.
+  (def- type-of ((ws (list str))) -> (? str)
+    (let* ((const (and ws (equal (car ws) "const"))) (rest (if const (cdr ws) ws)) (base (if (null rest) nil (base-type (car rest)))))
+      (if (null base) nil (pointers (cdr rest) base const))))
+  ;; Type ty behind the pointers that the words ws add. const tells whether a "const" on either side of ty applies to it. An array, or
+  ;; more than a name behind the pointers, gives nil.
+  (def- pointers ((ws (list str)) (ty str) (const bool)) -> (? str)
+    (cond ((null ws) ty)
+          ((equal (car ws) "const") (pointers (cdr ws) ty t))
+          ((equal (car ws) "*") (pointers (cdr ws) (cat (if const "&" "*") ty) nil))
+          ((or (cdr ws) (s/contains (car ws) "[")) nil)
+          (t ty)))
+
+  ;; Types of the comma-separated parameters ps joined by spaces, or nil when one of them is no declaration.
+  (def- param-types ((ps (list str)) (acc (list str))) -> (? str)
+    (if (null ps) (string-join (reverse acc) " ")
+      (let ((ty (type-of (words (car ps))))) (if (null ty) nil (param-types (cdr ps) (cons ty acc))))))
+
+  ;; ---- Prototypes in preprocessed C ----
+
+  ;; Start of the declaration or statement that offset k of c is in.
+  (def- start-of ((c str) (k i64)) -> i64
+    (if (or (fx= k 0) (member (byte c (fx- k 1)) (list 59 123 125))) k (start-of c (fx- k 1))))
+
+  ;; Offset from i on where "nm(" starts in c and no longer name ends in it, or -1.
+  (def- find-name ((c str) (nm str) (i i64)) -> i64
+    (let ((k (string-find c (cat nm "(") i)))
+      (if (and (fx> k 0) (name-byte? (byte c (fx- k 1)))) (find-name c nm (fx+ k 1)) k)))
+  (def- name-byte? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 36)))
+
+  ;; Every "RESULT PARAMETERS" that c declares or defines for function nm from offset i on. A call has no types and is skipped.
+  (def- declared ((c str) (nm str) (i i64)) -> (list str)
+    (let ((k (find-name c nm i)))
+      (if (fx< k 0) nil
+        (let* ((a (fx+ k (fx+ (len nm) 1))) (z (string-find c ")" a)) (ret (type-of (words (sub c (start-of c k) k))))
+               (ps (s/trim (sub c a z))) (tys (if (equal ps "void") "" (param-types (s/split-str ps ",") nil))) (more (declared c nm z)))
+          (if (or (null ret) (null tys)) more (cons (cat ret " " tys) more))))))
+
+  ;; "RESULT PARAMETERS" of function nm in c, the headers as "cc -E -P" prints them. All its declarations have to agree.
+  (def prototype-of ((c str) (nm str)) -> str
+    (let ((all (declared c nm 0)))
+      (if (and all (all-equal? (cdr all) (car all))) (car all)
+        (error (cat "no single prototype of " nm ": (" (string-join all "), (") ")")))))
+  ;; True when each of xs is want.
+  (def- all-equal? ((xs (list str)) (want str)) -> bool (or (null xs) (and (equal (car xs) want) (all-equal? (cdr xs) want))))
+
+  ;; Fails unless the struct that c names with typedef nm has each declaration of ms, such as "uint32_t n0, n1".
+  (def check-members! ((c str) (nm str) (ms (list str))) -> bool
+    (let* ((z (string-find c (cat "} " nm ";") 0)) (a (if (fx< z 0) (error (cat "no struct " nm)) (body-start c z))))
+      (each-member! nm (flat (sub c a z)) ms)))
+  (def- body-start ((c str) (k i64)) -> i64 (cond ((fx= k 0) 0) ((fx= (byte c k) 123) (fx+ k 1)) (t (body-start c (fx- k 1)))))
+  ;; Text of declarations with one space between words and around commas and semicolons, and bool for _Bool.
+  (def- flat ((c str)) -> str
+    (cat " " (string-join (s/split-ws (s/replace-all (s/replace-all (s/replace-all c "_Bool" "bool") ";" " ; ") "," " , ")) " ") " "))
+  (def- each-member! ((nm str) (body str) (ms (list str))) -> bool
+    (cond ((null ms) t)
+          ((s/contains body (flat (cat (car ms) ";"))) (each-member! nm body (cdr ms)))
+          (t (error (cat "struct " nm " has no member \"" (car ms) "\"")))))
+
+  ;; ---- Declarations of a driver ----
+
+  ;; What extern-c calls type ty.
+  (def- ffi-type ((ty str)) -> str
+    (cond ((or (s/starts-with ty "&") (s/starts-with ty "*")) "c-ptr") ((member ty (list "int" "status" "id-kind")) "i32") ((equal ty "size") "u64") (t ty)))
+  (def- ffi-types ((tys (list str))) -> (list str) (if (null tys) nil (cons (ffi-type (car tys)) (ffi-types (cdr tys)))))
+  ;; Types of the parameters ps of an extern-c form.
+  (def- given ((ps (list any))) -> (list str) (if (null ps) nil (cons (str (nth 1 (car ps))) (given (cdr ps)))))
+
+  ;; Adds the extern-c forms among fs, and in the modules among them, to acc when their symbols start with prefix. A symbol that acc
+  ;; already has is an error, so that no declaration hides another.
+  (def- externs ((fs (list any)) (prefix str) (acc (map str str))) -> (map str str)
+    (cond ((null fs) acc)
+          ((and (pairp (car fs)) (equal (str (car (car fs))) "module")) (externs (cdr fs) prefix (externs (cdr (car fs)) prefix acc)))
+          ((and (pairp (car fs)) (equal (str (car (car fs))) "extern-c") (s/starts-with (nth 2 (car fs)) prefix))
+           (let* ((f (car fs)) (nm (nth 2 f)))
+             (if (map-get-or acc nm nil) (error (cat "the driver declares " nm " twice")) nil)
+             (externs (cdr fs) prefix (put acc nm (string-join (cons (str (nth 5 f)) (given (nth 3 f))) " ")))))
+          (t (externs (cdr fs) prefix acc))))
+
+  ;; Symbol -> "RESULT PARAMETERS" of the extern-c forms of Alien source src for symbols that start with prefix. Any number of them but
+  ;; want is an error, so that a declaration that this reader doesn't find, or that nobody expects, never counts as checked.
+  (def externs-of ((src str) (prefix str) (want i64)) -> (map str str)
+    (let* ((have (externs (parse-lisp src) prefix (map))) (n (length (map-keys have))))
+      (if (fx= n want) have (error (cat "found " (str n) " extern-c declarations of " prefix " functions, not " (str want))))))
+
+  ;; Fails unless each declaration in have, from externs-of, has the types of its function in protos, given as (symbol . prototype).
+  ;; Returns how many it compared.
+  (def check-externs! ((have (map str str)) (protos (list (pair str str)))) -> i64 (compare! (map-keys have) have protos))
+  (def- compare! ((nms (list str)) (have (map str str)) (protos (list (pair str str)))) -> i64
+    (if (null nms) 0
+      (let* ((nm (car nms)) (proto (or (assoc nm protos) (error (cat "the driver declares " nm ", which nobody expects"))))
+             (want (string-join (ffi-types (s/split-ws (cdr proto))) " ")) (got (map-get-or have nm "nothing")))
+        (if (equal got want) nil (error (cat "the driver declares " nm " as (" got "), but C needs (" want ")")))
+        (fx+ 1 (compare! (cdr nms) have protos))))))

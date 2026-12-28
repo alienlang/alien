@@ -1,0 +1,148 @@
+;;; tests/ml/ffi/inproc/plan_drivers/plan_libcuda_check.aln -- Checks that plan_libcuda.als refuses what a driver library refuses: handles
+;;; with a changed bit, of another kind or already destroyed, addresses outside a live block, null and foreign host addresses, captures
+;;; that never began, and every call without a context. The context lives twice, and the second time all starts as the first time. Each
+;;; refusal is one fault, so standin-selftest! in plan_build.aln compares the two reports of the library with the refusals here.
+
+(extern-c cu-retain "cuDevicePrimaryCtxRetain" ((out c-ptr) (dev i32)) -> u32)
+(extern-c cu-current "cuCtxSetCurrent" ((ctx u64)) -> u32)
+(extern-c cu-release "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> u32)
+(extern-c cu-stream "cuStreamCreate" ((out c-ptr) (flags u32)) -> u32)
+(extern-c cu-stream-end "cuStreamDestroy_v2" ((s u64)) -> u32)
+(extern-c cu-sync "cuStreamSynchronize" ((s u64)) -> u32)
+(extern-c cu-event "cuEventCreate" ((out c-ptr) (flags u32)) -> u32)
+(extern-c cu-event-end "cuEventDestroy_v2" ((e u64)) -> u32)
+(extern-c cu-module "cuModuleLoadDataEx" ((out c-ptr) (image c-str) (n u32) (keys c-ptr) (vals c-ptr)) -> u32)
+(extern-c cu-module-end "cuModuleUnload" ((m u64)) -> u32)
+(extern-c cu-function "cuModuleGetFunction" ((out c-ptr) (m u64) (name c-str)) -> u32)
+(extern-c cu-launch "cuLaunchKernel"
+  ((f u64) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (smem u32) (s u64) (args c-ptr) (extra c-ptr)) -> u32)
+(extern-c cu-alloc "cuMemAlloc_v2" ((out c-ptr) (n u64)) -> u32)
+(extern-c cu-free "cuMemFree_v2" ((p u64)) -> u32)
+(extern-c cu-set "cuMemsetD8Async" ((p u64) (v u32) (n u64) (s u64)) -> u32)
+(extern-c cu-to-host "cuMemcpyDtoH_v2" ((to c-ptr) (p u64) (n u64)) -> u32)
+(extern-c cu-to-device "cuMemcpyHtoD_v2" ((p u64) (from c-ptr) (n u64)) -> u32)
+(extern-c cu-pin "cuMemHostAlloc" ((out c-ptr) (n u64) (flags u32)) -> u32)
+(extern-c cu-unpin "cuMemFreeHost" ((p c-ptr)) -> u32)
+(extern-c cu-begin "cuStreamBeginCapture_v2" ((s u64) (mode u32)) -> u32)
+(extern-c cu-end "cuStreamEndCapture" ((s u64) (g c-ptr)) -> u32)
+(extern-c cu-graph-end "cuGraphDestroy" ((g u64)) -> u32)
+(extern-c cu-instantiate "cuGraphInstantiateWithFlags" ((out c-ptr) (g u64) (flags u64)) -> u32)
+(extern-c cu-replay "cuGraphLaunch" ((g u64) (s u64)) -> u32)
+
+;; Checks that call what returned status want.
+(def- gives! ((what str) (want i64) (rc i64)) -> bool (if (fx= rc want) t (error (cat what " returned " (str rc) ", not " (str want)))))
+
+;; Handle that call what stored in out with status rc, which must have the top byte 0xb4.
+(def- made! ((what str) (rc i64) (out int)) -> int !ffi
+  (gives! what 0 rc)
+  (let ((h (ffi-read-u64 out 0)))
+    (if (= (/ h 72057594037927936) 180) h (error (cat what " gave a handle without the top byte 0xb4: " (str h))))))
+
+;; h without its top byte, as code that loses the tag would pass it.
+(def- untagged ((h int)) -> int (mod h 72057594037927936))
+
+;; The first block is at 0xb400000000010000. Accesses past its end, below it and after it is freed fail.
+(def- check-memory! ((out int) (s int)) -> bool !ffi
+  (let ((p (made! "cuMemAlloc" (cu-alloc out 100) out)) (to (ffi-alloc-buf 100)))
+    (if (= p (+ (* 180 72057594037927936) 65536)) nil (error (cat "the first block is at " (str p))))
+    (gives! "cuMemsetD8Async" 0 (cu-set p 7 100 s))
+    (gives! "cuMemcpyDtoH" 0 (cu-to-host to (+ p 99) 1))
+    (if (fx= (ffi-read-u8 to 0) 7) nil (error "wrong byte"))
+    (gives! "one byte too many" 1 (cu-to-host to p 101))
+    (gives! "the last byte past the end" 1 (cu-to-host to (+ p 1) 100))
+    (gives! "one byte too low" 1 (cu-to-host to (- p 1) 1))
+    (gives! "address without its tag" 1 (cu-to-host to (untagged p) 1))
+    (gives! "freeing inside a block" 1 (cu-free (+ p 1)))
+    (gives! "a copy to null" 1 (cu-to-host 0 p 1))
+    (gives! "a copy from null" 1 (cu-to-device p 0 1))
+    (gives! "an allocation without a result" 1 (cu-alloc 0 1))
+    (gives! "cuMemFree" 0 (cu-free p))
+    (gives! "use after free" 1 (cu-to-host to p 1))
+    (gives! "double free" 1 (cu-free p))
+    (ffi-free-buf to 100)
+    t))
+
+;; Only a pinned block that is still there can be freed.
+(def- check-pinned! ((out int)) -> bool !ffi
+  (gives! "cuMemHostAlloc" 0 (cu-pin out 100 0))
+  (let ((p (ffi-read-ptr out 0)))
+    (ffi-memset p 7 100)
+    (gives! "pinning without a result" 1 (cu-pin 0 100 0))
+    (gives! "unpinning null" 1 (cu-unpin 0))
+    (gives! "unpinning a foreign block" 1 (cu-unpin out))
+    (gives! "unpinning inside a block" 1 (cu-unpin (+ p 1)))
+    (gives! "cuMemFreeHost" 0 (cu-unpin p))
+    (gives! "double unpin" 1 (cu-unpin p))))
+
+;; Destroyed handles, handles of another kind and calls during a capture fail, and so does the end of a capture that s didn't begin.
+(def- check-handles! ((out int) (s int)) -> bool !ffi
+  (let ((e (made! "cuEventCreate" (cu-event out 0) out)) (m (made! "cuModuleLoadDataEx" (cu-module out "" 0 0 0) out)))
+    (gives! "an event as a stream" 400 (cu-sync e))
+    (gives! "a stream as an event" 400 (cu-event-end s))
+    (gives! "a stream without its tag" 400 (cu-sync (untagged s)))
+    (gives! "cuEventDestroy" 0 (cu-event-end e))
+    (gives! "double destroy" 400 (cu-event-end e))
+    (let ((f (made! "cuModuleGetFunction" (cu-function out m "no_such_kernel") out)))
+      (gives! "an unknown kernel" 1 (cu-launch f 1 1 1 1 1 1 0 s 0 0))
+      (gives! "cuModuleUnload" 0 (cu-module-end m))
+      (gives! "a kernel of an unloaded module" 400 (cu-launch f 1 1 1 1 1 1 0 s 0 0))
+      (gives! "an unloaded module" 400 (cu-function out m "alien_vec_add_f32")))
+    (gives! "the end of no capture" 400 (cu-end s out))
+    (gives! "the end of no capture on the null stream" 400 (cu-end 0 out))
+    (let ((other (made! "cuStreamCreate" (cu-stream out 0) out)))
+      (gives! "cuStreamBeginCapture" 0 (cu-begin s 0))
+      (gives! "synchronizing during a capture" 900 (cu-sync s))
+      (gives! "the end of a capture on another stream" 400 (cu-end other out))
+      (gives! "cuStreamDestroy" 0 (cu-stream-end other)))
+    (let ((g (made! "cuStreamEndCapture" (cu-end s out) out)))
+      (gives! "a second end of the capture" 400 (cu-end s out))
+      (gives! "cuGraphDestroy" 0 (cu-graph-end g))
+      (gives! "a destroyed graph" 400 (cu-graph-end g)))))
+
+;; Without a context nothing else works.
+(def- check-no-context! ((out int)) -> bool !ffi
+  (gives! "a stream without a context" 201 (cu-stream out 0))
+  (gives! "the null stream without a context" 201 (cu-sync 0))
+  (gives! "an event without a context" 201 (cu-event out 0))
+  (gives! "a module without a context" 201 (cu-module out "" 0 0 0))
+  (gives! "memory without a context" 201 (cu-alloc out 100))
+  (gives! "pinned memory without a context" 201 (cu-pin out 100 0))
+  (gives! "a capture without a context" 201 (cu-begin 0 0))
+  (gives! "a replay without a context" 201 (cu-replay 0 0))
+  (gives! "a release without a context" 201 (cu-release 0)))
+
+;; Leaves a stream that is captured, a block, a pinned block, a graph and its executable copy to the last release.
+(def- leave! ((out int) (s int)) -> bool !ffi
+  (made! "cuMemAlloc" (cu-alloc out 100) out)
+  (gives! "cuMemHostAlloc" 0 (cu-pin out 100 0))
+  (gives! "cuStreamBeginCapture" 0 (cu-begin s 0))
+  (made! "cuGraphInstantiateWithFlags" (cu-instantiate out (made! "cuStreamEndCapture" (cu-end s out) out) 0) out)
+  (gives! "cuStreamBeginCapture" 0 (cu-begin s 0)))
+
+;; One life of the context, from its first retain to its last release. Returns its handle.
+(def- life! ((out int)) -> int !ffi
+  (check-no-context! out)
+  (gives! "retaining device 1" 101 (cu-retain out 1))
+  (let* ((ctx (made! "cuDevicePrimaryCtxRetain" (cu-retain out 0) out)) (s (made! "cuStreamCreate" (cu-stream out 0) out)))
+    (if (= (made! "a second retain" (cu-retain out 0) out) ctx) nil (error "a second retain gave another context"))
+    (gives! "releasing device 1" 101 (cu-release 1))
+    (gives! "the first of two releases" 0 (cu-release 0))
+    (gives! "cuCtxSetCurrent" 0 (cu-current ctx))
+    (gives! "a stream as a context" 400 (cu-current s))
+    (check-memory! out s)
+    (check-pinned! out)
+    (check-handles! out s)
+    (gives! "cuStreamDestroy" 0 (cu-stream-end s))
+    (gives! "a destroyed stream" 400 (cu-sync s))
+    (leave! out (made! "cuStreamCreate" (cu-stream out 0) out))
+    (gives! "cuDevicePrimaryCtxRelease" 0 (cu-release 0))
+    (gives! "a released context" 400 (cu-current ctx))
+    ctx))
+
+(def main () -> i64 (!io !ffi)
+  (let* ((out (ffi-alloc-buf 8)) (first (life! out)))
+    (if (= (life! out) first) nil (error "the second life gave the context another handle"))
+    (check-no-context! out)
+    (ffi-free-buf out 8)
+    (print "[PASS] plan_libcuda refuses stale, foreign and changed handles and addresses")
+    0))

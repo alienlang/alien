@@ -1,0 +1,106 @@
+;;; tests/ml/ffi/inproc/plan_drivers/plan_driver.aln -- Runs compiled plans in this process through libalien_ml_rt.so: single runs,
+;;; repeats, reused outputs, refused calls, pinned memory and synchronous I/O.
+;;;
+;;; Usage: plan_driver MODE
+;;;   1  the CPU backend
+;;;   2  the CUDA backend with its time limits, or a line [SKIP] without CUDA
+;;;   3  the CUDA backend without time limits
+
+(import plan_api :as a)
+(import w18_pure_drivers.driver_kit :as k)
+(import plan_drivers.calls :as c)
+(import plan_drivers.gpu_checks :as g)
+
+;; Adds input 0 and input 1.
+(def- sum-plan () -> str "INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1")
+
+;; The tensors of the CPU checks: inputs a and b, output o, and a plan that adds the inputs.
+(struct Cpu (st int) (a int) (b int) (o int) (plan i64))
+
+;; A run that makes its output, and one that writes into o without making a tensor. Returns the tensors alive after the first.
+(def- check-runs ((x Cpu)) -> int !ffi
+  (let* ((st (cpu-st x)) (ins (c/words (list (cpu-a x) (cpu-b x)))) (outs (k/dirty 16 90)) (n (c/count-of)) (reuse (c/words (list (cpu-o x)))))
+    (c/need! "plan_run_handles" (c/ok1? (c/run st (cpu-plan x) ins 2 outs 2 n 0) n 1))
+    (c/same-floats! "dl out" st (c/handle-at outs 0) (list 11.0 22.0 33.0 44.0))
+    (c/free! st (list (c/handle-at outs 0)))
+    (let ((live (c/live-handles st)) (n2 (c/count-of)))
+      (c/need! "reuse_outs" (c/ok1? (c/run st (cpu-plan x) ins 2 reuse 1 n2 (a/reuse-outs)) n2 1))
+      (c/need! "reuse zero handle churn" (and (= (c/live-handles st) live) (= (c/handle-at reuse 0) (cpu-o x))))
+      (c/same-floats! "reuse values" st (cpu-o x) (list 11.0 22.0 33.0 44.0))
+      live)))
+
+;; Word low with the top byte 0xb4, as tagged addresses on ARM64 have it. Read as signed it is negative.
+(def- tagged ((low i64)) -> int (+ (* 180 72057594037927936) low))
+
+;; Calls that the runtime has to refuse.
+(def- check-refusals ((x Cpu)) -> bool !ffi
+  (let* ((st (cpu-st x)) (p (cpu-plan x)) (ins (c/words (list (cpu-a x) (cpu-b x)))) (outs (k/dirty 16 90)) (n (c/count-of)))
+    (c/fails! "bad pid 0" (a/e-inval) (c/run st 0 ins 2 outs 2 n 0))
+    (c/fails! "unknown pid" (a/e-inval) (c/run st 9999 ins 2 outs 2 n 0))
+    (c/fails! "input mismatch" (a/e-inval) (c/run st p ins 1 outs 2 n 0))
+    (let ((need (c/count-of)))
+      (c/fails! "max_out overflow" (a/e-overflow) (c/run st p ins 2 outs 0 need 0))
+      (c/need! "max_out overflow: outputs needed" (fx= (k/i32-at need 0) 1)))
+    (c/fails! "bad flags" (a/e-inval) (c/run st p ins 2 outs 2 n 99))
+    (c/fails! "neg handle" (a/e-stale) (c/run st p (c/words (list (c/minus-one) (cpu-b x))) 2 outs 2 n 0))
+    (c/fails! "tagged handle" (a/e-stale) (c/run st p (c/words (list (tagged 65536) (cpu-b x))) 2 outs 2 n 0))
+    (let ((ints (c/upload-as! st (a/dt-i32) (k/i32s (list 0 0 0 0)) 4)))
+      (c/fails! "reuse dtype mismatch" (a/e-dtype) (c/run st p ins 2 (c/words (list ints)) 1 n (a/reuse-outs)))
+      (c/free! st (list ints)))))
+
+;; Three steps with inputs of their own. A repeat that fails in the middle leaves no output and no tensor.
+(def- check-repeats ((x Cpu) (live int)) -> bool !ffi
+  (let* ((st (cpu-st x)) (a (cpu-a x)) (b (cpu-b x)) (n (c/count-of)) (bad (c/count-of)) (outs (k/dirty 8 90)))
+    (c/need! "repeat per_step"
+      (c/ok1? (c/repeat st (cpu-plan x) 3 (c/words (list a b b b a a)) 2 (c/words (list (cpu-o x))) 1 n (a/reuse-outs)) n 1))
+    (c/same-floats! "repeat final values" st (cpu-o x) (list 2.0 4.0 6.0 8.0))
+    (c/fails! "cpu mid-repeat error" (a/e-stale) (c/repeat st (cpu-plan x) 3 (c/words (list a b (c/minus-one) b a a)) 2 outs 1 bad 0))
+    (c/need! "cpu mid-repeat zeroes outs" (and (fx= (k/i32-at bad 0) 0) (= (c/handle-at outs 0) 0)))
+    (c/need! "cpu mid-repeat zero leak" (= (c/live-handles st) live))))
+
+;; Pinned blocks, and one call that copies input 0 in, runs the plan and copies the output out. One block is left for destroy.
+(def- check-pinned-io ((x Cpu) (live int)) -> bool !ffi
+  (let* ((st (cpu-st x)) (_z (c/fails! "pinned 0 bytes" (a/e-inval) (c/pin st 0 (k/dirty 8 90))))
+         (in (c/pin! "pinned alloc in" st 16)) (out (c/pin! "pinned alloc out" st 16)) (_left (c/pin! "pinned alloc destroy-cleanup" st 64))
+         (ins (c/words (list (cpu-a x) (cpu-b x)))) (host-in (c/words (list in 0))) (in-bytes (c/words (list 16 0)))
+         (host-out (c/words (list out))) (got (k/dirty 8 90)) (n (c/count-of)))
+    (k/copy! in (k/f32s (list 5.0 6.0 7.0 8.0)) 16)
+    (k/fill-byte! out 90 16)
+    (c/need! "sync_io cpu"
+      (c/ok1? (c/sync-io st (cpu-plan x) ins host-in in-bytes 2 (c/words (list (cpu-o x))) host-out (c/words (list 16)) got 1 n (a/reuse-outs)) n 1))
+    (c/need! "sync_io cpu values" (and (= (c/handle-at got 0) 16) (k/same-bytes? out (k/f32s (list 15.0 26.0 37.0 48.0)) 16)))
+    (c/fails! "sync_io cap overflow" (a/e-overflow)
+      (c/sync-io st (cpu-plan x) ins host-in in-bytes 2 (c/words (list 0)) host-out (c/words (list 4)) got 1 n 0))
+    (c/need! "sync_io overflow zero leak" (= (c/live-handles st) live))
+    (c/need! "pinned free in" (fx= (c/unpin st in) (a/ok)))
+    (c/fails! "pinned double free" (a/e-inval) (c/unpin st in))
+    (c/need! "pinned free out" (fx= (c/unpin st out) (a/ok)))))
+
+;; Handle of a new tensor with the floats vs.
+(def- tensor! ((st int) (vs (list f64))) -> int !ffi (c/upload! st (k/f32s vs) (len vs)))
+
+;; All checks on the CPU backend.
+(def- check-cpu () -> bool !ffi
+  (let ((st (c/open! "cpu")))
+    (c/need! "cpu create" (not (= st 0)))
+    (let* ((x (make-cpu st (tensor! st (list 1.0 2.0 3.0 4.0)) (tensor! st (list 10.0 20.0 30.0 40.0)) (tensor! st (list 0.0 0.0 0.0 0.0))
+                        (c/plan! st (sum-plan))))
+           (live (check-runs x)))
+      (check-refusals x)
+      (check-repeats x live)
+      (check-pinned-io x live)
+      (c/free! st (list (cpu-a x) (cpu-b x) (cpu-o x)))
+      (c/need! "cpu active_handles == 0" (= (c/live-handles st) 0))
+      (c/close! st))))
+
+;; An unknown mode is an error, so that no run without checks can pass.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((mode (nth 1 (sys-argv))))
+    (k/scope
+      (cond ((equal mode "1") (check-cpu))
+            ((equal mode "2") (g/check-gpu t))
+            ((equal mode "3") (g/check-gpu nil))
+            (t (error "usage: plan_driver 1|2|3"))))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "[PASS] plan_driver mode=" mode " checks=" (str (k/checks))))
+    0))

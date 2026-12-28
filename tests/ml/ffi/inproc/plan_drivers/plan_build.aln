@@ -1,0 +1,98 @@
+;;; tests/ml/ffi/inproc/plan_drivers/plan_build.aln -- Builds the plan driver and its stand-in for the CUDA driver library, and runs the
+;;; driver. m13_cr12_inproc_plan_test.aln uses it from the root of the repository.
+
+(module plan_drivers.plan_build
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (export must! host-target driver-objects! sanitizer-works? link-driver! standin! standin-selftest! run-on-standin! memcheck-argv)
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def must! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; The compiler's name for the host.
+  (def host-target () -> str !exec
+    (let ((host (s/trim (must! "uname" (list "uname" "-sm")))))
+      (cond ((equal host "Linux x86_64") "x86-64-linux")
+            ((equal host "Linux aarch64") "aarch64-linux")
+            ((equal host "Darwin arm64") "aarch64-apple-darwin")
+            (t (error (cat "[REFUSED] no Alien object target for " host))))))
+
+  (def- here ((name str)) -> str (cat "tests/ml/ffi/inproc/plan_drivers/" name))
+
+  ;; Compiles src for the host with flags to obj, and returns obj.
+  (def- object! ((src str) (obj str) (flags (list str))) -> str !exec
+    (must! (cat "compile " src) (append (list "build/alien" "--target" (host-target) "-O2") flags (list "--file" src "--out-obj" obj)))
+    obj)
+
+  ;; Flags that let cc read the runtime's API header alone.
+  (def- api-header () -> (list str) (list "-std=c11" "-I." "-include" "ext/ml/rt_ffi_api.h" "-x" "c" "/dev/null"))
+
+  ;; Compiles the driver into dir and returns its objects. The constants come from the API header, and so does the check of the
+  ;; types that calls.aln declares, whose report is printed.
+  (def driver-objects! ((cc str) (dir str)) -> (list str) (!io !fs !exec)
+    (let ((header (sh/path-join dir "rt_ffi_api.i")) (macros (sh/path-join dir "rt_ffi_api.macros")))
+      (write-file header (must! "preprocess rt_ffi_api.h" (append (list cc "-E" "-P") (api-header))))
+      (write-file macros (must! "list macros of rt_ffi_api.h" (append (list cc "-E" "-dM") (api-header))))
+      (print (s/trim (must! "read rt_ffi_api.h"
+                 (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/ml" "--lib-dir" "tests/ml/w31_pure_drivers" (here "api_facts.aln")
+                       header macros (sh/path-join dir "plan_api.aln")))))
+      (list (object! (here "plan_driver.aln") (sh/path-join dir "plan_driver.o")
+              (list "--verify-ir" "--lib-dir" "lib" "--lib-dir" dir "--lib-dir" "tests/ml/ffi/inproc" "--lib-dir" "tests/ml/runtime_leaves"))
+            (object! "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" (sh/path-join dir "driver_state.o")
+              (list "--allow-static-mut" "--verify-ir")))))
+
+  ;; True when cc links an Alien program with ASan and UBSan and that program runs.
+  (def sanitizer-works? ((cc str) (dir str)) -> bool (!fs !exec)
+    (let ((src (sh/path-join dir "asan_probe.aln")) (exe (sh/path-join dir "asan_probe")))
+      (write-file src "(def main () -> i64 0)\n")
+      (let* ((obj (object! src (cat exe ".o") nil))
+             (r (sh/exec-cmd (list cc "-fsanitize=address,undefined" "-fno-sanitize-recover=all" obj "-o" exe) "")))
+        (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list exe) "") 0) 0)))))
+
+  ;; Links objs with the libalien_ml_rt.so in lib-dir to exe, and returns exe.
+  (def link-driver! ((cc str) (objs (list str)) (lib-dir str) (exe str)) -> str !exec
+    (must! (cat "link " exe) (append (cons cc objs) (list "-L" lib-dir "-lalien_ml_rt" (cat "-Wl,-rpath," lib-dir) "-o" exe "-lm")))
+    exe)
+
+  ;; ---- The stand-in for libcuda, on Linux ----
+
+  ;; A linker definition of each symbol in the lines of `nm -u` that stands for the types of an extern-leaf, which no C library has.
+  (def- signatures ((lines (list str))) -> (list str)
+    (if (null lines) nil
+      (let ((k (string-find (car lines) "xa_leafsig_" 0)) (more (signatures (cdr lines))))
+        (if (fx< k 0) more (cons (cat "-Wl,--defsym=" (s/trim (sub (car lines) k (len (car lines)))) "=0") more)))))
+
+  ;; Builds the library into dir and returns its path.
+  (def standin! ((cc str) (dir str)) -> str !exec
+    (let ((lib (sh/path-join dir "plan_libcuda.so"))
+          (obj (object! (here "plan_libcuda.als") (sh/path-join dir "plan_libcuda.o")
+                 (list "--allow-static-mut" "--allow-extern-c" "--allow-fp-simd" "--trap-mode" "inline"))))
+      (must! "link plan_libcuda.so"
+        (append (list cc "-shared" "-Wl,-z,defs" obj) (signatures (s/split-lines (must! "nm" (list "nm" "-u" obj)))) (list "-o" lib)))
+      lib))
+
+  ;; Checks that the library refuses every handle and address that it should. Returns the line that says so. The library's own reports
+  ;; have to count each refusal of plan_libcuda_check.aln up to its first and its second last release, 41 and 83, and the stream, two
+  ;; blocks and two graphs that it leaves each time.
+  (def standin-selftest! ((cc str) (dir str) (lib str)) -> str !exec
+    (let ((exe (sh/path-join dir "plan_libcuda_check"))
+          (obj (object! (here "plan_libcuda_check.aln") (sh/path-join dir "plan_libcuda_check.o") (list "--verify-ir" "--lib-dir" "lib"))))
+      (must! "link plan_libcuda_check" (list cc obj lib (cat "-Wl,-rpath," dir) "-o" exe))
+      (let* ((r (sh/exec-cmd (list exe) "")) (counted? (lambda ((n str)) -> bool (s/contains (at r 2) (cat " faults=00000000000000" n " live=0000000000000005 ")))))
+        (if (and (fx= (at r 0) 0) (counted? "29") (counted? "53")) (s/trim (at r 1))
+          (error (cat "plan_libcuda_check failed or its faults are miscounted (rc=" (str (at r 0)) "): " (at r 1) (at r 2)))))))
+
+  ;; Runs argv, a driver in mode 3, on the library, without cuBLAS. Neither a fault nor anything left alive is allowed. Returns its
+  ;; report and its output.
+  (def run-on-standin! ((lib str) (argv (list str))) -> str !exec
+    (let* ((r (sh/exec-env (list (cons "ALIEN_ML_ALLOW_MOCK" "1") (cons "ALIEN_ML_CUDA_LIB" lib) (cons "ALIEN_ML_NO_CUBLAS" "1")) argv ""))
+           (all (cat (at r 2) (at r 1))))
+      (if (and (fx= (at r 0) 0) (s/contains all " faults=0000000000000000 live=0000000000000000 ") (s/contains all "[PASS] plan_driver mode=3")) all
+        (error (cat "plan driver on the libcuda stand-in failed (rc=" (str (at r 0)) "): " all)))))
+
+  ;; argv under the Valgrind binary vg: no error and no block left.
+  (def memcheck-argv ((vg str) (dir str) (argv (list str))) -> (list str) (!fs-ro !exec)
+    (vgs/valgrind-argv vg dir (append (list "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all" "--quiet") argv))))

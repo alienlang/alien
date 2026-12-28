@@ -1,0 +1,64 @@
+;;; tests/ml/core/regressions/rt_delay_proxy.aln -- Stands in for alien-ml-rt, relays its line protocol one request at a time and
+;;; holds chosen requests back, so that a client sees a slow daemon.
+;;;
+;;; It starts the real daemon with its own arguments and announces a socket of its own in the daemon's session folder. The
+;;; file PROGRAM.conf beside the program says what to do, one value a line (m10_audit_fixes_r14_test.aln writes it): the real
+;;; daemon, the verbs to delay, milliseconds of the first delay and of each later one, and optionally a trigger file. With
+;;; one, only a request that finds and removes that file is delayed, which holds across restarts of the proxy.
+
+(import str :as s)
+
+(struct Plan (rt str) (verbs (list str)) (first-ms i64) (next-ms i64) (trigger str))
+
+;; Number in line i of the configuration.
+(def- number ((ls (list str)) (i i64)) -> i64 (or (s/parse-int-strict (nth i ls)) (error (cat "not a number: " (nth i ls)))))
+
+(def- load-plan ((path str)) -> Plan !fs-ro
+  (let ((ls (s/split-lines (read-file path))))
+    (make-plan (nth 0 ls) (s/split-ws (nth 1 ls)) (number ls 2) (number ls 3) (or (nth 4 ls) ""))))
+
+;; True when request line has one of verbs as a word.
+(def- asks? ((line str) (verbs (list str))) -> bool
+  (and (not (null verbs)) (or (s/contains line (cat " " (car verbs) " ")) (asks? line (cdr verbs)))))
+
+;; True when a request with a verb to delay is to wait. Removing a file succeeds for one caller only.
+(def- hold? ((p Plan)) -> bool !fs (or (equal (plan-trigger p) "") (sys-unlink (plan-trigger p))))
+
+;; One line from fd without its line feed, or nil once the other side is gone.
+(def- line-from ((fd i64)) -> (? str) (!net !try)
+  (let ((r (xa-try (lambda () (unix-read-line fd))))) (if (eq (at r 0) 'ok) (at r 1) nil)))
+;; Sends line text to fd; nil once the other side is gone.
+(def- send-to ((fd i64) (text str)) -> any (!net !try)
+  (let ((r (xa-try (lambda () (unix-write fd (cat text "\n")))))) (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Relays requests from client c to daemon d until one side closes. seen counts the delays so far; returns the new count,
+;; or -1 after a shutdown request.
+(def- relay ((p Plan) (c i64) (d i64) (seen i64)) -> i64 (!fs !net !actors !try)
+  (let ((ask (line-from c)))
+    (if (null ask) seen
+      (let* ((n (if (and (asks? ask (plan-verbs p)) (hold? p)) (fx+ seen 1) seen)) (last (s/contains ask " SHUTDOWN")))
+        (if (fx> n seen) (recv-timeout (if (fx= n 1) (plan-first-ms p) (plan-next-ms p))) nil)
+        (let* ((sent (send-to d ask)) (reply (if (null sent) nil (line-from d))) (told (if (null reply) nil (send-to c reply))))
+          (cond (last -1) ((null told) n) (t (relay p c d n))))))))
+
+;; Serves one client after the other on lfd until a shutdown request or until the daemon at sock is gone.
+(def- serve ((p Plan) (lfd i64) (sock str) (seen i64)) -> bool (!fs !net !actors !try)
+  (let* ((c (unix-accept lfd)) (r (xa-try (lambda () (unix-connect sock)))) (d (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (if (or (null d) (fx< d 0)) (unix-close c)
+      (let ((n (relay p c d seen)))
+        (unix-close d)
+        (unix-close c)
+        (if (fx< n 0) t (serve p lfd sock n))))))
+
+;; Announces the proxy's socket the way the daemon announced its own, and ends when the daemon has.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((av (sys-argv)) (p (load-plan (cat (car av) ".conf"))) (daemon (proc-spawn (cons (plan-rt p) (cdr av))))
+         (ready (s/split-ws (or (proc-read-line daemon) ""))))
+    (if (not (and (fx= (len ready) 4) (equal (car ready) "READY"))) 5
+      (let* ((sock (cat (nth 2 ready) "/proxy.sock")) (lfd (or (unix-listen sock) (error (cat "cannot listen on " sock)))))
+        (print (string-join (list "READY" sock (nth 2 ready) (nth 3 ready)) " "))
+        (serve p lfd (nth 1 ready) 0)
+        (unix-close lfd)
+        (sys-unlink sock)
+        (proc-wait daemon)
+        0))))
