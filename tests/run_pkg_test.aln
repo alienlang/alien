@@ -6222,7 +6222,8 @@
         ("pendq-alloc") "H2WS_PENDQ_ALLOC_OK" (mem 4194304 33554432 0) all)
       (ra run-modes "h2_ws_hostile crafted attacks + 100,000 mutants + Go/Node oracles" "tests/stdlib/net/h2_ws_hostile_test.aln"
         ("--strict-types" "--caps" "io,try,fs-ro,fs,exec") "H2WS_HOSTILE_OK ALL_TESTS_PASSED" all)
-      (rat run-h2ws-hostile-a64) (rat run-checked-codec "http2_checked" "tests/stdlib/net/http2_checked_test.aln" "HTTP2_CHECKED_OK ALL_TESTS_PASSED")))
+      (rat run-h2ws-hostile-a64) (rat run-checked-codec "http2_checked" "tests/stdlib/net/http2_checked_test.aln" "HTTP2_CHECKED_OK ALL_TESTS_PASSED")
+      (rat run-checked-codec "hpack_checked" "tests/stdlib/net/http2/hpack_checked_test.aln" "HPACK_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "jwt" '((rat run-checked-codec "jwt_checked" "tests/stdlib/net/jwt_checked_test.aln" "JWT_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "ssh_checked" '((rat run-checked-codec "ssh_checked" "tests/stdlib/net/ssh_checked_test.aln" "SSH_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "elf_checked" '((rat run-checked-codec "elf_checked" "tests/stdlib/codec/elf_checked_test.aln" "ELF_CHECKED_OK ALL_TESTS_PASSED")))
