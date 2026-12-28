@@ -1,0 +1,327 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; tests/ml/rt_aln/wire/p3_client_verb_typos_test.aln -- Client commands the runtime does not know or cannot serve.
+;;;
+;;; Two misspelled verbs made the clients that sent them fail with "unknown verb": one read VRAM use in the Whisper and
+;;; Qwen3-TTS engines, the other moved tile-local ids to global ones in tiled flat vector search. This checks:
+;;;   1. No client, runtime or test source under lib/ml, ext/ml, tests/ml or bench/ml holds either misspelling.
+;;;   2. The VRAM readers send one INFO and return total - free, or 0 when either count is missing or unusable.
+;;;   3. Tiled flat search sends exact commands, makes tile ids global, fills the merge slots a short tile leaves empty,
+;;;      and refuses ids or replies that would give wrong neighbours. Its id transfers do not grow with the query count.
+;;; No device: the commands go to an in-process stand-in for the runtime.
+;;;
+;;; Usage (from the repo root): alien-run --lib-dir lib tests/ml/rt_aln/wire/p3_client_verb_typos_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import ml.gpu_rag_serve :as rag)
+(import ml.ml_run_util :as mru)
+(import ml.qwen3_tts_serve :as tts)
+(import ml.runtime :as rt)
+(import ml.whisper_serve :as wh)
+
+;; Raises with the failed check's name.
+(def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "p3_client_verb_typos: " label))))
+
+;; Runs f on each case.
+(def- each ((cases (list any)) (f (fn (any) any (!io !fs !fs-ro !net !exec !actors !try)))) -> bool
+    (!io !fs !fs-ro !net !exec !actors !try)
+  (if (null cases) t (progn (funcall f (car cases)) (each (cdr cases) f))))
+
+;;; ---- 1. Source scan ----
+
+;; The misspellings, split so that this file does not match itself.
+(def- bad-pool () -> str (cat "POOL" "_STATS"))
+(def- bad-bin () -> str (cat "EW" "_BIN"))
+
+;; True for a byte of an upper-case verb name.
+(def- verb-byte? ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95)))
+
+;; True when w occurs in x from i on as a whole verb name, so CU_ and ARY neighbours do not count.
+(def- has-verb? ((x str) (w str) (i i64)) -> bool
+  (let ((p (string-find x w i)))
+    (if (fx< p 0) nil
+      (let ((e (fx+ p (len w))))
+        (if (and (or (fx= p 0) (not (verb-byte? (byte x (fx- p 1)))))
+                 (or (fx= e (len x)) (not (verb-byte? (byte x e)))))
+          t
+          (has-verb? x w (fx+ p 1)))))))
+
+;; True for a source file that can hold a command.
+(def- source? ((name str)) -> bool
+  (or (s/ends-with name ".aln") (s/ends-with name ".als") (s/ends-with name ".c") (s/ends-with name ".h")
+      (s/ends-with name ".m") (s/ends-with name ".py")))
+
+;; Scan result: files read and the paths that hold a misspelling.
+(struct Scan (files i64) (bad (list str)))
+
+;; Scans every source below dir, skipping build outputs and symlinks.
+(def- scan-dir ((dir str) (names (list str)) (r Scan)) -> Scan !fs-ro
+  (if (null names) r
+    (let* ((n (car names)) (p (sh/path-join dir n)) (st (sys-lstat p)) (kind (if st (fxand (nth 2 st) 61440) 0)))
+      (scan-dir dir (cdr names)
+        (cond
+          ((or (s/starts-with n ".") (equal n "build")) r)
+          ((fx= kind 16384) (scan-tree p r))
+          ((and (fx= kind 32768) (source? n))
+           (let ((x (read-file p)))
+             (make-scan (fx+ (scan-files r) 1)
+                        (if (or (has-verb? x (bad-pool) 0) (has-verb? x (bad-bin) 0)) (cons p (scan-bad r)) (scan-bad r)))))
+          (t r))))))
+
+;; Scans one directory. A missing one is an error, so running elsewhere cannot pass.
+(def- scan-tree ((dir str) (r Scan)) -> Scan !fs-ro
+  (let ((names (sys-readdir-result dir)))
+    (if (integerp names) (error (cat "p3_client_verb_typos: cannot read " dir " (run from the repo root)")) (scan-dir dir names r))))
+
+;; Runs the scan, after checking that the matcher finds what it should and nothing else.
+(def- check-sources! () -> bool (!io !fs-ro)
+  (check "matcher finds a misspelling"
+    (and (has-verb? (cat "(cat \"" (bad-bin) " add \")") (bad-bin) 0) (has-verb? (bad-pool) (bad-pool) 0)
+         (has-verb? (cat "CU_" (bad-pool) " " (bad-pool)) (bad-pool) 0)))
+  (check "matcher skips the real verbs"
+    (not (or (has-verb? "\"CU_POOL_STATS\"" (bad-pool) 0) (has-verb? "POP_EW_BINARY EW_BINARY add" (bad-bin) 0))))
+  (let ((r (scan-tree "bench/ml" (scan-tree "tests/ml" (scan-tree "ext/ml" (scan-tree "lib/ml" (make-scan 0 nil)))))))
+    (check (cat "misspelled verb in " (string-join (scan-bad r) ", ")) (null (scan-bad r)))
+    (check "scan read the tree" (fx> (scan-files r) 1000))
+    (print (cat "[PASS] no misspelled verb in " (str (scan-files r)) " sources"))
+    t))
+
+;;; ---- Stand-in runtime ----
+
+;; Hex of one byte of x, from bit sh on.
+(def- hex-byte ((x i64) (sh i64)) -> str (s/bytes-to-hex (bytes-byte (fxand (fxshr x sh) 255))))
+
+;; Little-endian hex of 32-bit ints, as UPLOAD_INLINE and DOWNLOAD_INLINE carry them.
+(def- i32-hex ((xs (list i64))) -> str
+  (if (null xs) ""
+    (cat (hex-byte (car xs) 0) (hex-byte (car xs) 8) (hex-byte (car xs) 16) (hex-byte (car xs) 24) (i32-hex (cdr xs)))))
+
+;; True for a verb that creates a buffer.
+(def- creates? ((verb str)) -> bool (or (equal verb "ALLOC") (equal verb "FILL") (equal verb "UPLOAD_INLINE")))
+
+;; Reply to one command. h is the next unused buffer handle and ids holds the id buffers still to be downloaded. A
+;; download beyond those gets a reply the client rejects.
+(def- reply ((cmd str) (verb str) (info str) (h i64) (ids (list (list i64)))) -> str
+  (cond
+    ((equal verb "INFO") info)
+    ((equal verb "PING") "PONG")
+    ((creates? verb) (str h))
+    ((equal verb "ANN_TOPK_PLAN") "1 4")
+    ((equal verb "DOWNLOAD_INLINE")
+     (if (null ids) (cat "unexpected " cmd) (cat "INLINE " (str (fx* 4 (length (car ids)))) " " (i32-hex (car ids)))))
+    ((or (equal verb "EPOCH_PUSH") (equal verb "EPOCH_POP")) "0")
+    (t "")))
+
+;; Serves commands until the client closes, then sends the log to the parent. Every new buffer gets its own handle, which
+;; the log shows after the command. SHM_INIT is refused, which keeps the session on the socket.
+(def- serve ((fd i64) (info str) (ids (list (list i64))) (h i64) (log (list str)) (parent pid)) -> i64 (!io !net !actors !try)
+  (let ((rl (xa-try (lambda () (unix-read-line-bounded fd 262144 10000)))))
+    (if (or (not (eq (at rl 0) 'ok)) (null (at rl 1)) (fx= (len (at rl 1)) 0))
+      (progn (xa-try (lambda () (unix-close fd))) (send parent (reverse log)) 0)
+      (let* ((line (s/rstrip-nl (at rl 1))) (toks (s/split-ws line)) (rid (nth 1 toks)) (verb (nth 2 toks))
+             (cmd (sub line (fx+ 4 (len rid)) (len line))) (new (creates? verb)))
+        (unix-write-bounded fd
+          (if (equal verb "SHM_INIT") (cat "ERR " rid " shm_disabled\n")
+            (let ((p (reply cmd verb info h ids))) (cat "OK " rid (if (equal p "") "" " ") p "\n")))
+          10000)
+        (serve fd info (if (equal verb "DOWNLOAD_INLINE") (cdr ids) ids) (if new (fx+ h 1) h)
+               (cons (if new (cat cmd " -> " (str h)) cmd) log) parent)))))
+
+;; Accepts the client and serves it.
+(def- accept-one ((lfd i64) (info str) (ids (list (list i64))) (parent pid)) -> i64 (!io !net !actors !try)
+  (serve (unix-accept lfd) info ids 101 nil parent))
+
+;; Commands after the session start and before its shutdown.
+(def- body-log ((log (list str)) (acc (list str)) (on bool)) -> (list str)
+  (cond ((or (null log) (and on (s/starts-with (car log) "SHUTDOWN"))) (reverse acc))
+        ((equal (car log) "PING") (body-log (cdr log) nil t))
+        (t (body-log (cdr log) (if on (cons (car log) acc) acc) on))))
+
+;; Runs body on a session with the stand-in: its result and the commands it sent.
+(def- with-runtime! ((info str) (ids (list (list i64))) (body (fn (rt/RtSession) any (!io !fs !fs-ro !net !try))))
+    -> (pair any (list str)) (!io !fs !fs-ro !net !exec !actors !try)
+  (sh/with-temp-dir "p3_verbs"
+    (lambda ((dir str)) -> any
+      (let* ((sock (sh/path-join dir "rt.sock")) (helper (sh/path-join dir "ready.sh"))
+             (_w (write-file helper (cat "#!/bin/sh\nprintf 'READY %s %s cuda\\n' '" sock "' '" dir "'\nexec cat >/dev/null\n")))
+             (_c (sh/exec-cmd (list "chmod" "+x" helper) ""))
+             (lfd (unix-listen sock)) (_s (spawn accept-one (list lfd info ids (self))))
+             (sess (mru/must "p3_client_verb_typos: " "start" (rt/rt-start helper "cuda")))
+             (_p (rt/rt-ping sess))
+             (r (xa-try (lambda () (funcall body sess))))
+             (_q (xa-try (lambda () (rt/rt-stop sess))))
+             (log (recv)))
+        (xa-try (lambda () (unix-close lfd)))
+        (if (eq (at r 0) 'ok) (cons (at r 1) (body-log log nil nil)) (error (str (at r 1))))))))
+
+;;; ---- 2. VRAM in use ----
+
+;; Checks one INFO reply against the expected use for all three readers.
+(def- check-vram! ((label str) (info str) (want i64)) -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((r (with-runtime! info nil
+             (lambda ((q rt/RtSession)) -> any
+               (list (wh/wh-vram-used-bytes! q) (tts/tts-vram-used! q) (mru/vram-used-bytes! q "test"))))))
+    (check (cat label ": value") (equal (car r) (list want want want)))
+    (check (cat label ": one INFO each") (equal (cdr r) '("INFO" "INFO" "INFO")))))
+
+;; Usable counts give total - free. For the rest, a reader that took a bad count for 0 would return the other one.
+(def- check-vram-all! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (check-vram! "80 GiB device" "backend=cuda vram_free=64424509440 vram_total=85899345920 cu_pool_bytes=7" 21474836480)
+  (check-vram! "all in use" "vram_free=0 vram_total=85899345920" 85899345920)
+  (check-vram! "largest fixnum" "vram_free=0 vram_total=1152921504606846975" 1152921504606846975)
+  (check-vram! "nothing in use" "vram_free=5 vram_total=5" 0)
+  (check-vram! "no device" "backend=cpu vram_free=0 vram_total=0" 0)
+  (each '(("keys absent" . "backend=cpu") ("no free" . "vram_total=100") ("no total" . "vram_free=100")
+          ("free above total" . "vram_free=9 vram_total=5")
+          ("empty free" . "vram_free= vram_total=100") ("empty total" . "vram_free=1 vram_total=")
+          ("junk free" . "vram_free=12x vram_total=100") ("junk total" . "vram_free=1 vram_total=x100")
+          ("hex free" . "vram_free=0x10 vram_total=100") ("fractional total" . "vram_free=1 vram_total=9.5")
+          ("negative free" . "vram_free=-1 vram_total=100") ("negative total" . "vram_free=1 vram_total=-100")
+          ("both negative" . "vram_free=-9 vram_total=-5") ("sign only" . "vram_free=- vram_total=100")
+          ("u64 max total" . "vram_free=1 vram_total=18446744073709551615")
+          ("u64 max free" . "vram_free=18446744073709551615 vram_total=100")
+          ("u64 max twice" . "vram_free=18446744073709551615 vram_total=18446744073709551615")
+          ("just above fixnum" . "vram_free=1 vram_total=1152921504606846976")
+          ("40 digits" . "vram_free=1 vram_total=1000000000000000000000000000000000000000"))
+    (lambda ((c any)) -> any (check-vram! (car c) (cdr c) 0)))
+  (print "[PASS] VRAM readers send INFO and return total - free, or 0 for unusable counts")
+  t)
+
+;;; ---- 3. Tiled flat search ----
+
+;; Commands of kind verb, in order.
+(def- only ((log (list str)) (verb str)) -> (list str)
+  (cond ((null log) nil)
+        ((s/starts-with (car log) (cat verb " ")) (cons (car log) (only (cdr log) verb)))
+        (t (only (cdr log) verb))))
+
+;; Searches n rows in tiles of tile rows for q queries and the best k. Buffers 7, 8, 9 and 10 are the vectors, the
+;; queries, the scores out and the ids out.
+(def- search! ((n i64) (tile i64) (q i64) (k i64) (ids (list (list i64)))) -> (pair any (list str))
+    (!io !fs !fs-ro !net !exec !actors !try)
+  (with-runtime! "backend=cuda" ids
+    (lambda ((sess rt/RtSession)) -> any (rag/rag-flat-search! sess (rag/rag-flat-new n 128 7 tile) 8 q k 9 10))))
+
+;; Checks that a search succeeds and returns its log.
+(def- search-ok! ((label str) (n i64) (tile i64) (q i64) (k i64) (ids (list (list i64)))) -> (list str)
+    (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((r (search! n tile q k ids)))
+    (check (cat label " succeeds: " (format-sexp (car r))) (equal (car r) '(ok . t)))
+    (cdr r)))
+
+;; Checks that a search fails with msg and neither uploads ids nor merges.
+(def- search-err! ((label str) (msg str) (n i64) (tile i64) (q i64) (k i64) (ids (list (list i64)))) -> (list str)
+    (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((r (search! n tile q k ids)))
+    (check (cat label ": " (format-sexp (car r))) (and (eq (car (car r)) 'err) (s/contains (str (cdr (car r))) msg)))
+    (check (cat label ": no result written") (and (null (only (cdr r) "UPLOAD_INLINE")) (null (only (cdr r) "ANN_TOPK_MERGE_F32"))))
+    (cdr r)))
+
+;; Every command of a search for two queries and K=2 in tiles of 1500000, 1500000 and 2 rows. Each buffer has its own
+;; handle, so using one in place of another changes the log.
+(def- check-tiles! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((log (search-ok! "three tiles" 3000002 1500000 2 2
+               '((4 1499999 0 -1) (1 0 2147483647 1499999) (1 0 -1 2147483647)))))
+    (check (cat "three tiles: commands " (format-sexp log)) (equal log (list
+      "EPOCH_PUSH" "ANN_TOPK_PLAN 2 1500000 2"
+      "ALLOC f32 3000000 -> 101" "ALLOC f32 4 -> 102" "ALLOC i32 4 -> 103"
+      "FILL f32 12 0xff800000 -> 104" "ALLOC f32 4 -> 105" "ALLOC i32 4 -> 106"
+      "XFORM_GEMM 8 7 101 1 2 1500000 128 0 1 -1 -1 -1 -1 -1 -1 1.0 0.0"
+      "ANN_TOPK_F32 101 105 106 102 103 2 1500000 2" "SV_COPY 104+0 105+0 2" "SV_COPY 104+6 105+2 2" "DOWNLOAD_INLINE 106"
+      "XFORM_GEMM 8 7+192000000 101 1 2 1500000 128 0 1 -1 -1 -1 -1 -1 -1 1.0 0.0"
+      "ANN_TOPK_F32 101 105 106 102 103 2 1500000 2" "SV_COPY 104+2 105+0 2" "SV_COPY 104+8 105+2 2" "DOWNLOAD_INLINE 106"
+      "XFORM_GEMM 8 7+384000000 101 1 2 2 128 0 1 -1 -1 -1 -1 -1 -1 1.0 0.0"
+      "ANN_TOPK_F32 101 105 106 102 103 2 2 2" "SV_COPY 104+4 105+0 2" "SV_COPY 104+10 105+2 2" "DOWNLOAD_INLINE 106"
+      (cat "UPLOAD_INLINE i32 12 "
+           (i32-hex '(4 1499999 1500001 1500000 3000001 3000000  0 -1 2147483647 2999999 -1 2147483647)) " -> 107")
+      "ANN_TOPK_MERGE_F32 104 107 9 10 2 6 2" "EPOCH_POP 0"))))
+  (print "[PASS] tiled flat search sends the exact commands and keeps the no-result ids")
+  t)
+
+;; Tiles with fewer than K rows ask for what they have, into an id buffer of that size. The other slots keep id -1 and
+;; the -inf that FILL gave the scores.
+(def- check-short-tiles! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((log (search-ok! "one-row last tile" 3000001 1500000 2 2 '((4 3 2 1) (1 0 5 6) (0 0)))))
+    (check "one-row last tile: buffers" (equal (append (only log "ALLOC") (only log "FILL"))
+      '("ALLOC f32 3000000 -> 101" "ALLOC f32 4 -> 102" "ALLOC i32 4 -> 103" "ALLOC f32 4 -> 105" "ALLOC i32 4 -> 106"
+        "ALLOC i32 2 -> 107" "FILL f32 12 0xff800000 -> 104")))
+    (check "one-row last tile: top-K" (equal (only log "ANN_TOPK_F32")
+      '("ANN_TOPK_F32 101 105 106 102 103 2 1500000 2" "ANN_TOPK_F32 101 105 106 102 103 2 1500000 2"
+        "ANN_TOPK_F32 101 105 107 102 103 2 1 1")))
+    (check "one-row last tile: scores" (equal (only log "SV_COPY")
+      '("SV_COPY 104+0 105+0 2" "SV_COPY 104+6 105+2 2" "SV_COPY 104+2 105+0 2" "SV_COPY 104+8 105+2 2"
+        "SV_COPY 104+4 105+0 1" "SV_COPY 104+10 105+1 1")))
+    (check "one-row last tile: id reads" (equal (only log "DOWNLOAD_INLINE")
+      '("DOWNLOAD_INLINE 106" "DOWNLOAD_INLINE 106" "DOWNLOAD_INLINE 107")))
+    (check "one-row last tile: merge" (equal (append (only log "UPLOAD_INLINE") (only log "ANN_TOPK_MERGE_F32"))
+      (list (cat "UPLOAD_INLINE i32 12 " (i32-hex '(4 3 1500001 1500000 3000000 -1  2 1 1500005 1500006 3000000 -1)) " -> 108")
+            "ANN_TOPK_MERGE_F32 104 108 9 10 2 6 2"))))
+  (let ((log (search-ok! "every tile below K" 5 2 1 3 '((1 0) (0 1) (0)))))
+    (check "every tile below K: plan and top-K" (equal (append (only log "ANN_TOPK_PLAN") (only log "ANN_TOPK_F32"))
+      '("ANN_TOPK_PLAN 1 2 2" "ANN_TOPK_F32 101 105 106 102 103 1 2 2" "ANN_TOPK_F32 101 105 106 102 103 1 2 2"
+        "ANN_TOPK_F32 101 105 107 102 103 1 1 1")))
+    (check "every tile below K: scores" (equal (only log "SV_COPY")
+      '("SV_COPY 104+0 105+0 2" "SV_COPY 104+3 105+0 2" "SV_COPY 104+6 105+0 1")))
+    (check "every tile below K: ids" (equal (only log "UPLOAD_INLINE")
+      (list (cat "UPLOAD_INLINE i32 9 " (i32-hex '(1 0 -1 2 3 -1 4 -1 -1)) " -> 108")))))
+  (print "[PASS] tiles with fewer than K rows are padded")
+  t)
+
+;; K outside 1..min(N, 128) is refused before anything is planned, whatever the tile size. The largest K still works.
+(def- check-k-range! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (each '((4 2 5) (4 4 5) (4 2 0) (4 4 0) (4 2 -1) (300 100 129) (300 300 129) (0 4 1))
+    (lambda ((c any)) -> any
+      (let* ((n (car c)) (tile (nth 1 c)) (k (nth 2 c)) (label (cat "N=" (str n) " tile=" (str tile) " K=" (str k)))
+             (log (search-err! label (cat "K=" (str k) " is not in 1..min(N, 128) for N=" (str n)) n tile 1 k nil)))
+        (check (cat label ": nothing sent") (equal log '("EPOCH_PUSH" "EPOCH_POP 0"))))))
+  (search-ok! "K=N in two tiles" 4 2 1 4 '((1 0) (0 1)))
+  (search-ok! "K=N in one tile" 4 4 1 4 nil)
+  (search-ok! "K=128 in one tile" 300 300 1 128 nil)
+  (print "[PASS] K outside 1..min(N, 128) is refused for every tile size")
+  t)
+
+;; Ids outside their tile, ids that leave i32, and replies with too few or too many ids.
+(def- check-bad-ids! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (each '(("id = rows, first tile" (0 1500000 1 2)) ("id = rows, later tile" (0 1 2 3) (0 1 2 1500000))
+          ("id -2" (0 1 2 3) (-2 1 2 3)) ("least i32" (0 1 2 3) (0 -2147483648 2 3))
+          ("just below the marker" (0 1 2 3) (0 1 2147483646 3)) ("id = rows, short tile" (0 1 2 3) (0 1 2 3) (0 1)))
+    (lambda ((c any)) -> any (search-err! (car c) " is outside its " 3000001 1500000 2 2 (cdr c))))
+  (each '(("no ids" ()) ("one id short" (0 1 2)) ("one id over" (0 1 2 3 4)) ("one query short" (0 1 2 3) (0 1))
+          ("short tile with K ids per query" (0 1 2 3) (0 1 2 3) (0 -1 0 -1)))
+    (lambda ((c any)) -> any (search-err! (car c) " tile ids, got " 3000001 1500000 2 2 (cdr c))))
+  (check "largest i32 id" (equal (only (search-ok! "largest i32 id" 3000000000 1500000000 1 1 '((5) (647483646))) "UPLOAD_INLINE")
+    (list (cat "UPLOAD_INLINE i32 2 " (i32-hex '(5 2147483646)) " -> 107"))))
+  (search-err! "id reaches the marker" "id 2147483647 does not fit in i32" 3000000000 1500000000 1 1 '((5) (647483647)))
+  (search-err! "id above i32" "id 2999999999 does not fit in i32" 3000000000 1500000000 1 1 '((5) (1499999999)))
+  (print "[PASS] bad tile ids and wrong reply lengths are errors")
+  t)
+
+;; Commands that carry ids to or from the host.
+(def- id-transfers ((log (list str))) -> (list i64)
+  (list (length (only log "DOWNLOAD_INLINE")) (length (only log "UPLOAD_INLINE"))
+        (length (only log "SV_GET_I32")) (length (only log "SV_SET_I32"))))
+
+;; Ids for n queries.
+(def- zeros ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0 acc))))
+
+;; One id read per tile and one write per search for 1 and for 32 queries. A search with too many candidates for that
+;; write stops before its first tile.
+(def- check-transfers! () -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (each '(1 32) (lambda ((q i64)) -> any
+    (let ((log (search-ok! (cat (str q) " queries") 20 10 q 1 (list (zeros q nil) (zeros q nil)))))
+      (check (cat (str q) " queries: id transfers " (format-sexp (id-transfers log))) (equal (id-transfers log) '(2 1 0 0))))))
+  (check "too many candidates: no tile searched"
+    (null (only (search-err! "too many candidates" "exceed 16777216" 3000000 1000000 65535 128 nil) "XFORM_GEMM")))
+  (print "[PASS] id transfers do not grow with the number of queries")
+  t)
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (check-sources!)
+  (check-vram-all!)
+  (check-tiles!)
+  (check-short-tiles!)
+  (check-k-range!)
+  (check-bad-ids!)
+  (check-transfers!)
+  (print "P3_CLIENT_VERB_TYPOS_PASSED")
+  0)

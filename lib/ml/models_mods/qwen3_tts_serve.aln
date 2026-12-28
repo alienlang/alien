@@ -19,6 +19,7 @@
   (import ml.safetensors :as st)
   (import ml.cuda_graph :as cg)
   (import ml.cuda_cublaslt :as lt)
+  (import ml.ml_run_util :as mru)
   (export TtsConfig make-ttsconfig ttsconfig-tl ttsconfig-td ttsconfig-tv ttsconfig-cl ttsconfig-cd ttsconfig-cv
           ttsconfig-spk tts-parse-config tts-config-tiny
           TtsTok tts-load-tokenizer tts-encode tts-prompt-ids tts-prompt-rows
@@ -225,17 +226,7 @@
       (_cu/dl-i32-go v 0 (if (fx< n (i32-vec-len v)) n (i32-vec-len v)) nil)))
 
   ;; Driver-reported VRAM in use (total - free bytes).
-  (def tts-vram-used! ((sess rt/RtSession)) -> i64 (!io !net !try)
-    (let* ((toks (s/split-ws (tts-call! sess "POOL_STATS")))
-           (fr (kv-int toks "driver_free_bytes=")) (tot (kv-int toks "driver_total_bytes=")))
-      (if (fx> tot fr) (fx- tot fr) 0)))
-
-  ;; Finds key=int in a token list (0 when absent).
-  (def- kv-int ((toks (list str)) (pfx str)) -> i64
-    (cond ((null toks) 0)
-          ((s/starts-with (car toks) pfx)
-           (let ((v (s/parse-int-strict (sub (car toks) (len pfx) (len (car toks)))))) (if (null v) 0 v)))
-          (t (kv-int (cdr toks) pfx))))
+  (def tts-vram-used! ((sess rt/RtSession)) -> i64 (!io !net !try) (mru/vram-used-bytes! sess "qwen3_tts_serve"))
 
   ;; Qwen2 byte-level BPE tokenizer (vocab.json + merges.txt)
 

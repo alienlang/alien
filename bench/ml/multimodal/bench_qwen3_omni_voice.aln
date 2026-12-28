@@ -17,6 +17,7 @@
 (import sjson :as sj)
 (import ml.runtime :as rt)
 (import ml.llama3_serve :as l3)
+(import ml.ml_run_util :as mru)
 (import ml.qwen3_omni_enc :as oe)
 (import ml.qwen3_omni_serve :as om)
 (import ml.qwen3_omni_talker :as ot)
@@ -40,12 +41,7 @@
 (def median ((xs (list f64))) -> f64 (let ((m (s/median-f64 xs))) (if (null m) -1.0 m)))
 
 ;; Driver-level used bytes and allocator peak bytes.
-(def kv-int (toks pfx)
-  (cond ((null toks) 0)
-        ((s/starts-with (car toks) pfx) (let ((v (s/parse-int-strict (sub (car toks) (len pfx) (len (car toks)))))) (if (null v) 0 v)))
-        (t (kv-int (cdr toks) pfx))))
-(def driver-used (sess) (!io !net !try)
-  (let ((toks (s/split-ws (l3/l3-call! sess "POOL_STATS")))) (fx- (kv-int toks "driver_total_bytes=") (kv-int toks "driver_free_bytes="))))
+(def driver-used (sess) (!io !net !try) (mru/vram-used-bytes! sess "bench_qwen3_omni_voice"))
 (def alloc-peak (sess) (!io !net !try)
   (let ((v (map-get-or (must "info" (rt/rt-info sess)) "peak_bytes" nil))) (if (null v) 0 (s/parse-int-strict v))))
 

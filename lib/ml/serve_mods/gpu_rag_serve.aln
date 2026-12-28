@@ -493,15 +493,19 @@
             (l3/l3-call! sess (mru/j (list "ANN_TOPK_F32" scores ov oi pv pi q n k)))))
         (flat-bench-loop! sess gid q-bf16 db scores pv pi ov oi q n d k (fx- rem 1)))))
 
-  ;; Exact tiled BF16 inner-product Top-K search over N vectors.
+  ;; Exact tiled BF16 inner-product Top-K search over N vectors. A tile with fewer than K rows gives all its rows, and
+  ;; the rest of its K merge slots stay at score -inf and id -1, which the merge skips. Needs 1 <= K <= min(N, 128),
+  ;; the runtime's own limit, whatever the tile size.
   (def rag-flat-search! ((sess rt/RtSession) (idx RagFlatIndex) (q-bf16 i64) (q i64) (k i64)
-                         (out-val i64) (out-idx i64)) -> (pair sym any) (!io !net !try)
+                         (out-val i64) (out-idx i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
     (let* ((_e (rt/rt-epoch-push sess))
            (r (xa-try (lambda ()
                         (let* ((n (ragflatindex-n idx)) (d (ragflatindex-d idx)) (db (ragflatindex-db idx))
+                               (_k (if (and (fx>= k 1) (fx<= k n) (fx<= k 128)) t
+                                     (error (cat "gpu_rag_serve: K=" (str k) " is not in 1..min(N, 128) for N=" (str n)))))
                                (tn (let ((t0 (ragflatindex-tile-n idx))) (if (fx> t0 n) n t0)))
-                               (ntiles (fx/ (fx+ n (fx- tn 1)) tn))
-                               (plan (s/split-ws (l3/l3-call! sess (mru/j (list "ANN_TOPK_PLAN" q tn k)))))
+                               (ntiles (fx/ (fx+ n (fx- tn 1)) tn)) (kt (if (fx< tn k) tn k))
+                               (plan (s/split-ws (l3/l3-call! sess (mru/j (list "ANN_TOPK_PLAN" q tn kt)))))
                                (pe (s/parse-int-strict (nth 1 plan))) (scores (l3/l3-alloc! sess "f32" (fx* q tn)))
                                (pv (l3/l3-alloc! sess "f32" pe)) (pi (l3/l3-alloc! sess "i32" pe)))
                           (if (fx= ntiles 1)
@@ -509,43 +513,70 @@
                               (ok! "flat gemm" (xf/xf-gemm! sess q-bf16 db scores 1 q n d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
                               (l3/l3-call! sess (mru/j (list "ANN_TOPK_F32" scores out-val out-idx pv pi q n k)))
                               t)
-                            (let* ((m-tot (fx* ntiles k))
-                                   (mv (l3/l3-alloc! sess "f32" (fx* q m-tot)))
-                                   (mi (l3/l3-alloc! sess "i32" (fx* q m-tot)))
-                                   (tv (l3/l3-alloc! sess "f32" (fx* q k)))
-                                   (ti (l3/l3-alloc! sess "i32" (fx* q k))))
-                              (flat-tile-loop! sess q-bf16 db scores pv pi tv ti mv mi q n d tn k 0 0 ntiles)
+                            (let* ((m-tot (fx* ntiles k)) (m-all (merge-slots q m-tot))
+                                   (mv (ok! "merge scores" (rt/rt-fill sess "f32" m-all (f64/ -1.0 0.0))))
+                                   (tv (l3/l3-alloc! sess "f32" (fx* q kt)))
+                                   (ti (l3/l3-alloc! sess "i32" (fx* q kt)))
+                                   ((ids !i32-vec) (flat-tile-loop! sess q-bf16 db scores pv pi tv ti mv (i32-vec-make m-all -1)
+                                                                    q n d tn k kt 0 0 ntiles))
+                                   (mi (ok! "merge ids" (rt/rt-upload-i32 sess ids))))
                               (l3/l3-call! sess (mru/j (list "ANN_TOPK_MERGE_F32" mv mi out-val out-idx q m-tot k)))
                               t))))))
            (_p (rt/rt-epoch-pop sess nil)))
       (if (eq (at r 0) 'ok) (cons 'ok t) (cons 'err (str (at r 1))))))
 
-  ;; Loops over tiles of db[off..off+cur), computing tile Top-K and shifting indices by +off.
-  (def- flat-tile-loop! ((sess rt/RtSession) (q-bf16 i64) (db i64) (scores i64) (pv i64) (pi i64)
-                         (tv i64) (ti i64) (mv i64) (mi i64)
-                         (q i64) (n i64) (d i64) (tn i64) (k i64) (off i64) (tile i64) (ntiles i64))
-    -> bool (!io !net !try)
-    (if (fx>= off n) t
-      (let* ((rem (fx- n off)) (cur (if (fx< rem tn) rem tn)))
-        (ok! "flat tile gemm" (xf/xf-gemm! sess q-bf16 (xf/xf-at db (fx* off d)) scores 1 q cur d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
-        (l3/l3-call! sess (mru/j (list "ANN_TOPK_F32" scores tv ti pv pi q cur k)))
-        (copy-tile-rows! sess tv ti mv mi q k ntiles tile off 0)
-        (flat-tile-loop! sess q-bf16 db scores pv pi tv ti mv mi q n d tn k (fx+ off cur) (fx+ tile 1) ntiles))))
+  ;; Merge slots of q queries with m-tot candidates each. Raises above the 2^24 ids that one i32 upload can carry, before
+  ;; any tile is searched.
+  (def- merge-slots ((q i64) (m-tot i64)) -> i64
+    (if (fx> m-tot (fx/ 16777216 q))
+      (error (cat "gpu_rag_serve: " (str q) " queries x " (str m-tot) " candidates exceed 16777216; search fewer queries at once"))
+      (fx* q m-tot)))
 
-  ;; Copies each query's K tile candidates into [Q, ntiles*K], adjusting indices by tile base offset.
-  (def- copy-tile-rows! ((sess rt/RtSession) (tv i64) (ti i64) (mv i64) (mi i64)
-                         (q i64) (k i64) (ntiles i64) (tile i64) (off i64) (qi i64)) -> bool (!io !net !try)
+  ;; Searches the tiles of db from row off on. The scores of each tile go to mv on the device and its ids, made global, to
+  ;; the host copy of the merge ids, which is returned. Per tile that is one id download, whatever the number of queries.
+  (def- flat-tile-loop! ((sess rt/RtSession) (q-bf16 i64) (db i64) (scores i64) (pv i64) (pi i64)
+                         (tv i64) (ti i64) (mv i64) (ids !i32-vec)
+                         (q i64) (n i64) (d i64) (tn i64) (k i64) (kt i64) (off i64) (tile i64) (ntiles i64))
+    -> !i32-vec (!io !fs-ro !net !try)
+    (if (fx>= off n) ids
+      (let* ((rem (fx- n off)) (cur (if (fx< rem tn) rem tn)) (tk (if (fx< cur kt) cur kt))
+             (th (if (fx= tk kt) ti (l3/l3-alloc! sess "i32" (fx* q tk)))) (m-tot (fx* ntiles k)) (dst (fx* tile k)))
+        (ok! "flat tile gemm" (xf/xf-gemm! sess q-bf16 (xf/xf-at db (fx* off d)) scores 1 q cur d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (l3/l3-call! sess (mru/j (list "ANN_TOPK_F32" scores tv th pv pi q cur tk)))
+        (copy-tile-scores! sess tv mv q tk m-tot dst 0)
+        (let (((ids1 !i32-vec) (shift-ids (ok! "tile ids" (rt/rt-download-i32 sess th)) ids q tk cur off m-tot dst)))
+          (flat-tile-loop! sess q-bf16 db scores pv pi tv ti mv ids1 q n d tn k kt (fx+ off cur) (fx+ tile 1) ntiles)))))
+
+  ;; Copies each query's tk tile scores into its row of the [Q, m-tot] merge scores, from column dst on.
+  (def- copy-tile-scores! ((sess rt/RtSession) (tv i64) (mv i64) (q i64) (tk i64) (m-tot i64) (dst i64) (qi i64))
+    -> bool (!io !net !try)
     (if (fx>= qi q) t
-      (let ((dst-off (fx+ (fx* qi (fx* ntiles k)) (fx* tile k)))
-            (src-off (fx* qi k)))
-        (l3/l3-call! sess (mru/j (list "SV_COPY" (cat (str mv) "+" (str dst-off)) (cat (str tv) "+" (str src-off)) k)))
-        (if (fx= off 0)
-          (l3/l3-call! sess (mru/j (list "SV_COPY" (cat (str mi) "+" (str dst-off)) (cat (str ti) "+" (str src-off)) k)))
-          (let* ((off-h (l3/l3-call! sess (cat "FILL i32 " (str k) " " (str off))))
-                 (sum-h (l3/l3-call! sess (cat "EW_BIN add " (str (slice-i32! sess ti src-off k)) " " off-h))))
-            (l3/l3-call! sess (mru/j (list "SV_COPY" (cat (str mi) "+" (str dst-off)) sum-h k)))
-            (l3/l3-call! sess (cat "FREE " off-h)) (l3/l3-call! sess (cat "FREE " sum-h))))
-        (copy-tile-rows! sess tv ti mv mi q k ntiles tile off (fx+ qi 1)))))
+      (progn
+        (l3/l3-call! sess (mru/j (list "SV_COPY" (cat (str mv) "+" (str (fx+ (fx* qi m-tot) dst)))
+                                       (cat (str tv) "+" (str (fx* qi tk))) tk)))
+        (copy-tile-scores! sess tv mv q tk m-tot dst (fx+ qi 1)))))
+
+  ;; Writes the [Q, tk] ids of a tile of rows rows into the [Q, m-tot] merge ids from column dst on, adding the tile's
+  ;; first row off. Done on the host because EW_BINARY is CPU-only and CUDA_VEC_BIN takes only f32, which cannot hold ids
+  ;; above 2^24 exactly. Raises unless there are exactly tk ids per query.
+  (def- shift-ids ((v i32-vec) (ids !i32-vec) (q i64) (tk i64) (rows i64) (off i64) (m-tot i64) (dst i64)) -> !i32-vec
+    (if (fx= (i32-vec-len v) (fx* q tk)) (shift-ids-go v ids tk rows off m-tot dst 0)
+      (error (cat "gpu_rag_serve: expected " (str (fx* q tk)) " tile ids, got " (str (i32-vec-len v))))))
+
+  ;; Loop of shift-ids.
+  (def- shift-ids-go ((v i32-vec) (ids !i32-vec) (tk i64) (rows i64) (off i64) (m-tot i64) (dst i64) (i i64)) -> !i32-vec
+    (if (fx>= i (i32-vec-len v)) ids
+      (let* ((at-i (fx+ (fx+ (fx* (fx/ i tk) m-tot) dst) (fxmod i tk)))
+             ((ids1 !i32-vec) (put ids at-i (global-id (i32-vec-ref v i) rows off))))
+        (shift-ids-go v ids1 tk rows off m-tot dst (fx+ i 1)))))
+
+  ;; Global id of tile row x. The "no result" ids -1 and 2147483647 stay as they are. Raises on any other id outside the
+  ;; tile, and on a global id that is no longer a valid i32 id.
+  (def- global-id ((x i64) (rows i64) (off i64)) -> i64
+    (cond ((or (fx= x -1) (fx= x 2147483647)) x)
+          ((or (fx< x 0) (fx>= x rows)) (error (cat "gpu_rag_serve: tile id " (str x) " is outside its " (str rows) " rows")))
+          ((fx>= (fx+ x off) 2147483647) (error (cat "gpu_rag_serve: id " (str (fx+ x off)) " does not fit in i32")))
+          (t (fx+ x off))))
 
   ;; Extracts a temporary i32 slice of length k from src at offset off.
   (def- slice-i32! ((sess rt/RtSession) (src i64) (off i64) (k i64)) -> i64 (!io !net !try)
