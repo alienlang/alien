@@ -1,0 +1,208 @@
+;;; tests/ir_verify/xa_irv_tests_fs_array.aln -- Regression tests for the S3-8a MIR verifier, run by `--selftest`:
+;;;   1. A helper that reuses the register of its slice length keeps the bound that a comparison proved for the slice, across
+;;;      selects, labels, and loops. The same helpers with a missing or weaker check are rejected.
+;;;   2. A module is only analyzed as far as its struct-array functions reach, a long chain of helpers still verifies, and only the
+;;;      entries that callers make count as calling contexts.
+;;;   3. The bound searches find what a direct one finds, never more than a witness allows, in a bounded number of steps.
+;;; Dump texts spell double quotes as `'`.
+
+;;; ---- 1. Bounds That Outlive Their Register ----
+
+(def- xaj-q ((s str) (i i64) (acc list)) -> str
+  (let ((j (string-find s "'" i))) (if (fx< j 0) (bytes-concat (reverse (cons (sub s i (len s)) acc))) (xaj-q s (fx+ j 1) (cons (bytes-byte 34) (cons (sub s i j) acc))))))
+;; Audit error of dump text `txt`, or "".
+(def- xaj-run ((txt str) (x64 bool)) -> str
+  (let ((r (try-parse-lisp (xaj-q txt 0 nil))))
+    (if (not (and (vecp r) (eq (at r 0) 'ok) (pairp (at r 1)))) "parse error" (cdr (xav-sd-audit (car (at r 1)) (vec t nil nil (if x64 "x86-64-none" "aarch64-none") t nil nil nil))))))
+(def- xaj-xf ((nm str) (body str) (hdr str)) -> str (cat " ('xfn:" nm "' 0 0 t ((0 'xfn:" nm "') " body ") " hdr ")"))
+(def- xaj-af ((nm str) (body str) (hdr str)) -> str (cat " ('" nm "' 0 0 t ((lbl '" nm "') " body ") " hdr ")"))
+(def- xaj-xd ((fns str) (rows str)) -> str (cat "(xa-air-mir-dump 'x64-alien-s' nil nil (" fns ") (s3-8a-meta (slice-params " rows ")))"))
+(def- xaj-ad ((fns str) (rows str)) -> str (cat "(xa-air-a64-mir-dump-v2 'a64-alien-s' nil nil (" fns ") (s3-8a-meta (slice-params " rows ")))"))
+(def- xaj-oob () -> str "A2/A3 slice access not proven within enclosing slice bounds [0, len)")
+
+;; Case `#(label x64 want dump)`: helper `g` with code `body`, tail-called with the slice that `f` got.
+(def- xaj-x ((tag str) (want str) (body str)) -> vec (vec (cat tag "-x64") t want (xaj-xd (cat (xaj-xf "g" body "nil") (xaj-xf "f" "(7 'xfn:g')" "(s3-8a-pp (sp (0 1 0)))")) "('xfn:f' (0 1 0))")))
+(def- xaj-a ((tag str) (want str) (body str)) -> vec (vec (cat tag "-a64") nil want (xaj-ad (cat (xaj-af "g" body "nil") (xaj-af "f" "(b 'g')" "(s3-8a-pp (sp (0 1 0)))")) "('f' (0 1 0))")))
+;; The same when `f` got two slices and passes the address of the first with the length of the second.
+(def- xaj-a2 ((tag str) (want str) (body str)) -> vec
+  (vec (cat tag "-a64") nil want (xaj-ad (cat (xaj-af "g" body "nil") (xaj-af "f" "(mov-rr 1 3) (b 'g')" "(s3-8a-pp (sp (0 1 0) (2 3 0)))")) "('f' (0 1 0) (2 3 0))")))
+(def- xaj-x2 ((tag str) (want str) (body str)) -> vec
+  (vec (cat tag "-x64") t want (xaj-xd (cat (xaj-xf "g" body "nil") (xaj-xf "f" "(1 6 1) (7 'xfn:g')" "(s3-8a-pp (sp (0 1 0) (2 3 0)))")) "('xfn:f' (0 1 0) (2 3 0))")))
+
+;; `g` returns unless its length is at least `k`, and loads a word at offset 108 into the length register. `mid` joins two
+;; states, and then `g` loads a word at offset `o`.
+(def- xaj-ab ((k i64) (mid str) (o i64)) -> str (cat "(cmp-i 1 " (str k) ") (bcond 'lt' 2) (ldur-w 1 0 108) " mid " (ldur-w 0 0 " (str o) ") (ret) (lbl 2) (movn 0 2 0) (ret)"))
+(def- xaj-xb ((k i64) (mid str) (o i64)) -> str (cat "(10 6 " (str k) ") (5 'l' 2) (135 6 7 108) " mid " (135 0 7 " (str o) ") (21) (0 2) (4 0 -3) (21)"))
+(def- xaj-mids () -> (list (vec any))
+  (list
+    (vec "select" "(cmp-i 1 0) (csel 1 1 31 'hi')" "(163 11 11) (28 6 6) (76 'e' 6 11)")
+    (vec "label" "(cbz 1 3) (movz 1 7 0) (lbl 3)" "(28 6 6) (5 'e' 3) (4 6 7) (0 3)")
+    (vec "loop" "(lbl 3) (sub-i 1 1 1) (cbnz 1 3)" "(0 3) (12 6 1) (28 6 6) (5 'ne' 3)")
+    (vec "nested-loops" "(lbl 3) (movz 2 9 0) (lbl 4) (sub-i 2 2 1) (cbnz 2 4) (sub-i 1 1 1) (cbnz 1 3)" "(0 3) (4 2 9) (0 4) (12 2 1) (28 2 2) (5 'ne' 4) (12 6 1) (28 6 6) (5 'ne' 3)")))
+(def- xaj-kept (ms acc) -> (list (vec any))
+  (if (null ms) acc
+    (let* ((n (at (car ms) 0)) (a (at (car ms) 1)) (x (at (car ms) 2)) (no (xaj-oob)))
+      (xaj-kept (cdr ms)
+        (append
+          (list (xaj-a (cat n "-last-word") "" (xaj-ab 176 a 172)) (xaj-x (cat n "-last-word") "" (xaj-xb 176 x 172))
+                (xaj-a (cat n "-past-end") no (xaj-ab 176 a 173)) (xaj-x (cat n "-past-end") no (xaj-xb 176 x 173))
+                (xaj-a (cat n "-weaker-check") no (xaj-ab 175 a 172)) (xaj-x (cat n "-weaker-check") no (xaj-xb 175 x 172))
+                (xaj-a2 (cat n "-other-length") no (xaj-ab 176 a 172)) (xaj-x2 (cat n "-other-length") no (xaj-xb 176 x 172)))
+          acc)))))
+;; Only one path into the join, or none, has the check, or the load that reuses the register comes before it.
+(def- xaj-lost () -> (list (vec any))
+  (let ((no (xaj-oob)))
+    (list
+      (xaj-a "one-path" no "(cbz 2 3) (cmp-i 1 176) (bcond 'lt' 2) (lbl 3) (movz 1 0 0) (ldur-w 0 0 172) (ret) (lbl 2) (ret)")
+      (xaj-x "one-path" no "(28 2 2) (5 'e' 3) (10 6 176) (5 'l' 2) (0 3) (163 6 6) (135 0 7 172) (21) (0 2) (21)")
+      (xaj-a "both-paths" "" "(cbz 2 3) (cmp-i 1 176) (bcond 'lt' 2) (movz 1 5 0) (b 4) (lbl 3) (cmp-i 1 200) (bcond 'lt' 2) (movz 1 0 0) (lbl 4) (ldur-w 0 0 172) (ret) (lbl 2) (ret)")
+      (xaj-x "both-paths" "" "(28 2 2) (5 'e' 3) (10 6 176) (5 'l' 2) (4 6 5) (7 4) (0 3) (10 6 200) (5 'l' 2) (163 6 6) (0 4) (135 0 7 172) (21) (0 2) (21)")
+      (xaj-a "weaker-path" no "(cbz 2 3) (cmp-i 1 176) (bcond 'lt' 2) (movz 1 5 0) (b 4) (lbl 3) (cmp-i 1 175) (bcond 'lt' 2) (movz 1 0 0) (lbl 4) (ldur-w 0 0 172) (ret) (lbl 2) (ret)")
+      (xaj-x "weaker-path" no "(28 2 2) (5 'e' 3) (10 6 176) (5 'l' 2) (4 6 5) (7 4) (0 3) (10 6 175) (5 'l' 2) (163 6 6) (0 4) (135 0 7 172) (21) (0 2) (21)")
+      (xaj-a "reused-first" no "(movz 1 200 0) (cmp-i 1 176) (bcond 'lt' 2) (cmp-i 2 0) (csel 1 1 31 'hi') (ldur-w 0 0 172) (ret) (lbl 2) (ret)")
+      (xaj-x "reused-first" no "(4 6 200) (10 6 176) (5 'l' 2) (163 11 11) (28 2 2) (76 'e' 6 11) (135 0 7 172) (21) (0 2) (21)")
+      (xaj-a "wrong-branch" no "(cmp-i 1 176) (bcond 'ge' 2) (ldur-w 1 0 8) (cmp-i 1 0) (csel 1 1 31 'hi') (ldur-w 0 0 172) (ret) (lbl 2) (ret)")
+      (xaj-x "unsigned-check" no "(10 6 176) (5 'b' 2) (163 6 6) (28 2 2) (5 'e' 3) (4 6 7) (0 3) (135 0 7 172) (21) (0 2) (21)"))))
+
+;; A loop that loads the byte at its index and continues with that byte as the next index, from two places. The first
+;; compares it with the length, and what the loop head knows by then must still be compared with the second.
+(def- xaj-back () -> (list (vec any))
+  (let ((no (xaj-oob))
+        (a (lambda ((c str)) -> str (cat "(cmp-i 1 1) (bcond 'lt' 2) (movz 2 0 0) (lbl 3) (ldr-rb 4 0 2 0) (cbnz 3 4) (mov-rr 2 4) (cmp-r 2 1) (bcond 'hs' 2) (b 3) (lbl 4) (mov-rr 2 4) " c " (b 3) (lbl 2) (ret)")))
+        (x (lambda ((c str)) -> str (cat "(10 6 1) (5 'l' 2) (163 2 2) (0 3) (40 0 7 2 0) (28 1 1) (5 'ne' 4) (1 2 0) (22 2 6) (5 'ae' 2) (7 3) (0 4) (1 2 0) " c " (7 3) (0 2) (21)"))))
+    (list (xaj-a "back-edge" "" (funcall a "(cmp-r 2 1) (bcond 'hs' 2)")) (xaj-x "back-edge" "" (funcall x "(22 2 6) (5 'ae' 2)"))
+          (xaj-a "back-edge-unchecked" no (funcall a "")) (xaj-x "back-edge-unchecked" no (funcall x "")))))
+
+;;; ---- 2. How Far the Analysis Goes ----
+
+;; Helpers `h<i>` to `h<n-1>`, each called by the one before it.
+(def- xaj-chain ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (xaj-chain (fx+ i 1) n (cat acc (xaj-xf (cat "h" (str i)) (if (fx= (fx+ i 1) n) "(4 0 7) (21)" (cat "(12 4 8) (9 'xfn:h" (str (fx+ i 1)) "') (11 4 8) (21)")) "nil")))))
+;; `f` checks that its slice has 16 bytes, calls `h0`, and loads the word at offset `o`.
+(def- xaj-deep ((tag str) (n i64) (o i64) (want str)) -> vec
+  (vec tag t want (xaj-xd (cat (xaj-chain 0 n "") (xaj-xf "f" (cat "(10 6 16) (5 'l' 'rt_prim_oob') (18 3) (1 3 7) (9 'xfn:h0') (2 0 3 " (str o) ") (19 3) (21)") "(s3-8a-pp (sp (0 1 0)))")) "('xfn:f' (0 1 0))")))
+;; Names of the functions that verifying the module of `f` and its helper `h` analyzes: not `g`, which has no struct arrays, nor
+;; `k`, which only `g` calls.
+(def- xaj-reached () -> str
+  (let* ((fn (lambda ((nm str) is) -> list (cons nm (cons 0 (cons 0 (cons t (cons is (cons nil nil))))))))
+         (fs (list (funcall fn "xfn:k" '((0 "xfn:k") (4 0 1) (21))) (funcall fn "xfn:h" '((0 "xfn:h") (4 0 2) (21))) (funcall fn "xfn:g" '((0 "xfn:g") (12 4 8) (9 "xfn:k") (9 "xfn:h") (11 4 8) (21)))
+                   (funcall fn "xfn:f" '((0 "xfn:f") (12 4 8) (9 "xfn:h") (11 4 8) (21)))))
+         (hs (put (put (put (put (map) "xfn:k" (cons nil nil)) "xfn:h" (cons nil nil)) "xfn:g" (cons nil nil)) "xfn:f" (cons nil (list (vec 0 1 nil)))))
+         (r (xav-arr-verify-mod fs t (vec (map) (map) (map) (map) (map) nil nil (map) (map) nil) (map) nil hs))
+         (got (lambda ((nm str)) -> str (if (has (cdr r) (xas-fn-key nm)) (cat " " nm) ""))))
+    (cat (car r) (funcall got "xfn:f") (funcall got "xfn:h") (funcall got "xfn:g") (funcall got "xfn:k"))))
+
+;; Helpers `h<i>` to `h<n-1>`, which `f` calls one after another, and `n` calls of `k`, each with a pointer that no header row
+;; covers and another number, so each needs an entry of its own.
+(def- xaj-many ((i i64) (n i64) (x64 bool) (acc (pair list list))) -> (pair str str)
+  (if (fx>= i n) (cons (bytes-concat (car acc)) (bytes-concat (cdr acc)))
+    (let ((h (cat "h" (str i))))
+      (xaj-many (fx+ i 1) n x64
+        (if x64 (cons (cons (xaj-xf h "(4 0 7) (21)" "nil") (car acc)) (cons (cat "(9 'xfn:" h "') ") (cdr acc)))
+          (cons (cons (xaj-af h "(movz 0 7 0) (ret)" "nil") (car acc)) (cons (cat "(bl '" h "') ") (cdr acc))))))))
+(def- xaj-ctxs ((i i64) (n i64) (x64 bool) acc) -> str
+  (if (fx>= i n) (bytes-concat acc)
+    (xaj-ctxs (fx+ i 1) n x64 (cons (if x64 (cat "(1 7 3) (4 2 " (str i) ") (9 'xfn:k') ") (cat "(mov-rr 0 19) (movz 2 " (str i) " 0) (bl 'k') ")) acc))))
+(def- xaj-count ((tag str) (x64 bool) (helpers i64) (ctxs i64) (want str)) -> vec
+  (let* ((m (xaj-many 0 helpers x64 (cons nil nil))) (c (cat (cdr m) (xaj-ctxs 0 ctxs x64 nil))))
+    (if x64
+      (vec (cat tag "-x64") t want
+        (xaj-xd (cat (car m) (xaj-xf "k" "(1 0 2) (28 7 7) (21)" "nil") (xaj-xf "f" (cat "(18 3) (1 3 7) " c "(19 3) (21)") "(s3-8a-pp (sp (0 1 0)))")) "('xfn:f' (0 1 0))"))
+      (vec (cat tag "-a64") nil want
+        (xaj-ad (cat (car m) (xaj-af "k" "(mov-rr 3 2) (cbz 0 2) (lbl 2) (movz 0 0 0) (ret)" "nil") (xaj-af "f" (cat "(mov-rr 19 0) " c "(movz 0 0 0) (ret)") "(s3-8a-pp (sp (0 1 0)))")) "('f' (0 1 0))")))))
+(def- xaj-counts () -> (list (vec any))
+  (let ((n (xas-max-contexts)) (e "k: too many calling contexts"))
+    (list (xaj-count "helpers" t n 0 "") (xaj-count "helpers" nil n 0 "") (xaj-count "helpers-and-contexts" t n n "") (xaj-count "helpers-and-contexts" nil n n "")
+          (xaj-count "contexts" t 1 (fx+ n 1) e) (xaj-count "contexts" nil 1 (fx+ n 1) e))))
+
+;; Helpers named like the counters that the table of analyses also holds. `f` tail-calls helper `nm`, and that one `k`, which loads a word at offset `o` after a check for 176 bytes. The stack address that `nm` passes in
+;; another register makes `k` need an entry built from the state of `nm`, even while `nm` is analyzed from its default entry.
+(def- xaj-named ((nm str) (o i64) (want str)) -> vec
+  (vec (cat "helper-named-" nm) nil want
+    (xaj-ad (cat (xaj-af "k" (xaj-ab 176 "(mov-rr 3 2)" o) "nil") (xaj-af nm "(add-i 2 31 0) (b 'k')" "nil") (xaj-af "f" (cat "(b '" nm "')") "(s3-8a-pp (sp (0 1 0)))")) "('f' (0 1 0))")))
+(def- xaj-names (ns (acc (list (vec any)))) -> (list (vec any))
+  (if (null ns) acc (xaj-names (cdr ns) (cons (xaj-named (car ns) 172 "") (cons (xaj-named (car ns) 173 (xaj-oob)) acc)))))
+
+;;; ---- 3. The Bound Search ----
+
+;; The search as its rules state it: for each relation and each symbol of the form that it can cancel, the bound of what is left.
+(def- xaj-coef (ts y) -> any (cond ((null ts) 0) ((= (car (car ts)) y) (cdr (car ts))) (t (xaj-coef (cdr ts) y))))
+(def- xaj-abs (x) -> any (if (< x 0) (- 0 x) x))
+(def- xaj-lb ((st vec) f (d i64)) -> any (let ((b (xad-lb st f (xad-inf) 0))) (if (or (fx<= d 0) (null (cdr f))) b (xaj-lb-gs st f d (at st 4) b))))
+(def- xaj-lb-gs ((st vec) f (d i64) gs best) -> any (if (null gs) best (xaj-lb-gs st f d (cdr gs) (xaj-lb-ts st f d (car gs) (cdr f) best))))
+(def- xaj-lb-ts ((st vec) f (d i64) g ts best) -> any
+  (if (null ts) best
+    (let* ((cf (cdr (car ts))) (cg (xaj-coef (cdr g) (car (car ts)))))
+      (xaj-lb-ts st f d g (cdr ts)
+        (if (<= (* cf cg) 0) best
+          (let* ((h (xad-f+ (xad-f+ (xad-fk 0) f (xaj-abs cg)) g (- 0 (xaj-abs cf)))) (b (- 0 (/ (- 0 (xaj-lb st h (if (fx> (xav-list-len (cdr h)) 4) 0 (fx- d 1)))) (xaj-abs cg)))))
+            (if (> b best) b best)))))))
+
+;; Up to three terms over symbols `1..n`, sorted, and their value when each symbol `y` has the value `vs[y]`.
+(def- xaj-terms ((s i64) (n i64) (i i64) (y i64) acc) -> any
+  (if (or (fx>= i 3) (fx> y n)) (reverse acc) (xaj-terms (xaz-s s 5) n (fx+ i 1) (fx+ y (fx+ 1 (xaz-n (fx+ s 3) n))) (cons (cons y (nth (xaz-n (fx+ s 2) 8) '(1 -1 1 -1 1 -1 4 -8))) acc))))
+(def- xaj-value (ts (vs map) acc) -> any (if (null ts) acc (xaj-value (cdr ts) vs (+ acc (* (cdr (car ts)) (get vs (car (car ts))))))))
+;; A term for each symbol `y` to `n`, nearly all with coefficient 1, so that the difference of two such sums may be short.
+(def- xaj-sum ((s i64) (y i64) (n i64) acc) -> any
+  (if (fx> y n) (reverse acc) (xaj-sum (xaz-s s 41) (fx+ y 1) n (cons (cons y (case (xaz-n s 24) (0 -1) (1 2) (else 1))) acc))))
+;; `k` random relations that hold for `vs`, some of them exactly.
+(def- xaj-rels ((s i64) (n i64) (k i64) (vs map) acc) -> any
+  (if (fx<= k 0) acc
+    (let ((ts (xaj-terms (xaz-s s 11) n 0 (fx+ 1 (xaz-n (fx+ s 1) n)) nil)))
+      (xaj-rels (xaz-s s 13) n (fx- k 1) vs (if (null (cdr ts)) acc (cons (cons (+ (xaz-n (fx+ s 17) 4) (- 0 (xaj-value ts vs 0))) ts) acc))))))
+(def- xaj-vals ((s i64) (y i64) (n i64) (vs map)) -> map
+  (if (fx> y n) vs (xaj-vals (xaz-s s 19) (fx+ y 1) n (put vs y (* (- (xaz-n s 2001) 1000) (if (fx= (xaz-n (fx+ s 1) 5) 0) 4611686018427387 1))))))
+(def- xaj-bnds ((s i64) (y i64) (n i64) (vs map) (bn map)) -> map
+  (if (fx> y n) bn
+    (let* ((v (get vs y)) (lo (if (fx= (xaz-n s 3) 0) (xad-min) (- v (xaz-n (fx+ s 1) 40)))) (hi (if (fx= (xaz-n (fx+ s 2) 3) 0) (xad-max) (+ v (xaz-n (fx+ s 3) 40)))))
+      (xaj-bnds (xaz-s s 23) (fx+ y 1) n vs (if (and (= lo (xad-min)) (= hi (xad-max))) bn (put bn y (cons lo hi)))))))
+;; Compare the searches on `k` random forms at depths 1 to 3, sharing one context; returns `(context . error)`. With `long`, half
+;; of the forms are sums of all symbols.
+(def- xaj-forms ((s i64) (n i64) (k i64) (st vec) (vs map) (cx vec) (long bool)) -> (pair vec str)
+  (if (fx<= k 0) (cons cx "")
+    (let* ((ts (if (and long (fx= (fxand k 1) 0)) (xaj-sum (xaz-s s 29) 1 n nil) (xaj-terms (xaz-s s 29) n 0 (fx+ 1 (xaz-n (fx+ s 1) n)) nil))) (f (cons (xaz-n (fx+ s 2) 100) ts)) (d (fx+ 1 (xaz-n (fx+ s 3) 3)))
+           (r (xad-lbx cx f d)) (want (xaj-lb st f d)) (v (xaj-value ts vs (car f))))
+      (cond
+        ((not (= (xad-lb st f (xad-inf) d) want)) (cons cx (cat "plain bound of " (format-sexp f) " is not " (str want))))
+        ((not (eq (>= (xad-lb st f v d) v) (>= want v))) (cons cx (cat "plain bound of " (format-sexp f) " depends on its limit")))
+        ((< (car r) want) (cons cx (cat "bound " (str (car r)) " of " (format-sexp f) " is below " (str want))))
+        ((> (car r) v) (cons cx (cat "bound " (str (car r)) " of " (format-sexp f) " excludes the value " (str v))))
+        ;; Terms that the plain search stops at for their number may still be bounded one side at a time.
+        ((and (> (car r) want) (not (= (car r) (car (xad-lbx (xad-index st) f d))))) (cons cx (cat "bound of " (format-sexp f) " depends on earlier searches")))
+        (t (xaj-forms (xaz-s s 31) n (fx- k 1) st vs (cdr r) long))))))
+;; Every third state has one relation over 20 symbols, which is too long for the index.
+(def- xaj-states ((s i64) (n i64)) -> str
+  (if (fx<= n 0) ""
+    (let* ((long (fx= (fxmod n 3) 0)) (m (if long 20 10)) (vs (xaj-vals s 1 m (map))) (g (xaj-sum (fx+ s 5) 1 m nil)) (gs (xaj-rels (fx+ s 9) m 24 vs nil))
+           (st (vec (map) (map) nil (xaj-bnds (fx+ s 7) 1 m vs (map)) (if long (cons (cons (- (xaz-n (fx+ s 3) 4) (xaj-value g vs 0)) g) gs) gs) (map) (map) 0))
+           (r (xaj-forms s m 60 st vs (xad-index st) long)))
+      (if (equal (cdr r) "") (xaj-states (xaz-s s 37) (fx- n 1)) (cat "bound search: " (cdr r))))))
+;; All 552 differences of two symbols in one dense state, as a join asks for them, leave one entry each, as do
+;; the 24 symbols and their negations. The depth-1 searches on the way are shared. Returns the number of entries of both memos and
+;; of the searches that ran: a search that ran twice makes the last one larger than the sum of the others.
+(def- xaj-pairs ((x i64) (y i64) (n i64) (cx vec)) -> vec
+  (cond ((fx> x n) cx) ((fx> y n) (xaj-pairs (fx+ x 1) 1 n cx)) ((fx= x y) (xaj-pairs x (fx+ y 1) n cx))
+        (t (xaj-pairs x (fx+ y 1) n (cdr (xad-lbx cx (cons 0 (if (fx< x y) (list (cons x 1) (cons y -1)) (list (cons y -1) (cons x 1)))) 2))))))
+(def- xaj-ring ((y i64) (n i64) acc) -> any
+  (if (fx> y n) acc
+    (let ((e (lambda ((k i64)) -> list (let* ((z (fx+ 1 (fxmod (fx+ y k) n))) (a (if (fx< y z) y z)) (b (if (fx< y z) z y))) (list 3 (cons a 1) (cons b -1)))))) (xaj-ring (fx+ y 1) n (cons (funcall e 0) (cons (funcall e 6) acc))))))
+(def- xaj-work () -> vec
+  (let ((cx (xaj-pairs 1 1 24 (xad-index (vec (map) (map) nil (map) (xaj-ring 1 24 nil) (map) (map) 0))))) (vec (map-len (at cx 2)) (map-len (at cx 3)) (at cx 4))))
+
+;;; ---- Driver ----
+
+(def- xaj-cases ((cs (list (vec any))) (n i64)) -> (pair bool str)
+  (if (null cs) (cons t (cat "fs-array " (str n) "/" (str n)))
+    (let* ((c (car cs)) (want (at c 2)) (got (xaj-run (at c 3) (at c 1))))
+      (if (if (equal want "") (equal got "") (fx>= (string-find got want 0) 0)) (xaj-cases (cdr cs) (fx+ n 1))
+        (cons nil (cat "fs-array self-test " (at c 0) " expected '" want "', got '" got "'"))))))
+;; Run the tests above and a small sample of the fuzzer.
+(def xaj-selftest () -> (pair bool str)
+  (let* ((r (xaj-cases (append (append (xaj-kept (xaj-mids) nil) (append (append (xaj-lost) (xaj-back)) (list (xaj-deep "deep-helpers" 200 8 "") (xaj-deep "deep-helpers-past-end" 200 9 (xaj-oob))))) (append (xaj-counts) (xaj-names '("#contexts" "#depth") nil))) 0)) (g (xaj-reached)) (b (xaj-states 1 150)) (w (xaj-work)))
+    (cond
+      ((not (car r)) r)
+      ((not (equal g " xfn:f xfn:h")) (cons nil (cat "fs-array self-test: verifying xfn:f analyzed" g)))
+      ((not (equal b "")) (cons nil b))
+      ((not (and (fx= (at w 0) 600) (fx> (at w 1) 0) (fx<= (at w 1) 600) (fx= (at w 2) (fx+ (at w 0) (at w 1)))))
+       (cons nil (cat "fs-array self-test: 552 bounds took " (str (at w 2)) " searches for " (str (at w 0)) " and " (str (at w 1)) " entries")))
+      (t (let ((z (xaz-cli "1:2000"))) (cons (car z) (cat (cdr r) " bound-searches=" (str (at w 2)) "; " (cdr z))))))))

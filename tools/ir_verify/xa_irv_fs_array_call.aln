@@ -6,7 +6,8 @@
 ;;; caller's binding of its symbols and objects are kept separate, so results are shared between equal entries.
 ;;; Result of an analysis: `#(exit-state-or-nil err forwarded usable effects)`; an unproven bound leaves the exit usable, and
 ;;; `effects` are the state flags 8 to 128 and 1024 of every path. `forwarded` maps each object handed to code outside the module
-;;; to true when no authorization covers it. Memo: key -> `#(done result)` or `#(busy assumed-exit used assumed-effects)`.
+;;; to true when no authorization covers it. Memo: key -> `#(done result)` or `#(busy assumed-exit used assumed-effects)`. The
+;;; key of a default entry comes from `xas-fn-key`. "#depth" and "#contexts" count the nested analyses and the other entries.
 ;;; Pure, xas- namespace.
 
 (def- xas-arg-reg ((gi i64) (x64 bool)) -> i64
@@ -50,6 +51,9 @@
 
 ;;; ---- Analysis with Memo and Recursion ----
 
+;; Key of the default entry of function `nm`. No name makes it equal to a counter, which has no `|`, or to the key of another
+;; entry, which ends with a parenthesis.
+(def xas-fn-key ((nm str)) -> str (cat nm "|"))
 (def- xas-memo-get ((memo map) (key str)) -> any (get-or memo key nil))
 ;; Final pass over narrowed states `xs`, retried once after one more narrowing pass. `lx` is the last lax worklist.
 (def- xas-settle ((m vec) (fe vec) (st0 vec) (strict bool) (lx vec) (p i64)) -> (pair vec vec)
@@ -93,6 +97,8 @@
        (if (fx>= round 8) (let ((r (vec nil (cat nm ": recursion with tracked pointers does not reach a fixpoint") (map) nil 1272))) (cons (put memo key (vec 'done r)) r))
          (xas-analyze m nm st0 key strict memo j fx (fx+ round 1))))
       (t (let ((r (vec x (at w 6) (at (if ok w lx) 7) use fx))) (cons (put (at w 3) key (vec 'done r)) r))))))
+;; Most entries built from the state of a caller that the analysis of one module may have.
+(def xas-max-contexts () -> i64 4096)
 ;; Look up or compute an analysis; returns `(memo . result)`.
 (def- xas-result ((m vec) (nm str) (st0 vec) (key str) (memo map)) -> (pair map vec)
   (let ((h (xas-memo-get memo key)))
@@ -101,10 +107,12 @@
       ((vecp h) (cons (put memo key (vec 'busy (at h 1) t (at h 3))) (vec (at h 1) "" (map) t (at h 3))))
       ;; A recursive function can leave stale values deeper on the stack at each level, so every level gets a context of its own.
       ((fx>= (get-or memo "#depth" 0) 64) (cons memo (vec nil (cat nm ": calling contexts nest too deeply") (map) nil 1272)))
-      ((fx>= (map-len memo) 4096) (cons memo (vec nil (cat nm ": too many calling contexts") (map) nil 1272)))
-      (t (let* ((n (get-or memo "#depth" 0)) (r (xas-analyze m nm st0 key nil (put memo "#depth" (fx+ n 1)) nil 0 0))) (cons (put (car r) "#depth" n) (cdr r)))))))
+      ;; Each function has one default entry, so only the entries that callers make need a limit.
+      ((and (not (equal key (xas-fn-key nm))) (fx>= (get-or memo "#contexts" 0) (xas-max-contexts))) (cons memo (vec nil (cat nm ": too many calling contexts") (map) nil 1272)))
+      (t (let* ((n (get-or memo "#depth" 0)) (m1 (if (equal key (xas-fn-key nm)) memo (put memo "#contexts" (fx+ (get-or memo "#contexts" 0) 1)))) (r (xas-analyze m nm st0 key nil (put m1 "#depth" (fx+ n 1)) nil 0 0)))
+           (cons (put (car r) "#depth" n) (cdr r)))))))
 (def- xas-default ((m vec) (nm str) (memo map)) -> (pair map vec)
-  (let ((fe (get (at m 0) nm))) (xas-result m nm (xas-entry fe (at m 1) (get-or (at m 5) nm -1)) nm memo)))
+  (let ((fe (get (at m 0) nm))) (xas-result m nm (xas-entry fe (at m 1) (get-or (at m 5) nm -1)) (xas-fn-key nm) memo)))
 
 ;;; ---- Argument Checks ----
 
@@ -633,9 +641,24 @@
     (vec (map-fold (lambda ((a map) nm f) -> map (let ((h (get-or hdrs nm nil))) (put a nm (xas-fn f x64 meta (car h) (cdr h))))) (map) fm)
          x64 ext-m meta sd-rows (xas-live-masks (if (null o) (map-keys fm) o) fm x64 sums0 (map)))))
 
+;; `((name . nil) ...)` for each function of the module that instructions `iv` call, in front of `acc`.
+(def- xas-callees ((iv vec) (i i64) (x64 bool) (fm map) acc) -> list
+  (if (fx>= i (vec-len iv)) acc
+    (let ((tg (at (xas-ctl (at iv i) x64) 1))) (xas-callees iv (fx+ i 1) x64 fm (if (and (stringp tg) (has fm tg)) (cons (cons tg nil) acc) acc)))))
+;; Analyze the functions on `stack`, and first what they call, from their default entries. A call would do it anyway, but each
+;; nested analysis counts as one more calling context, and a chain of helpers may be longer than their limit. The second part of
+;; an entry says that its callees are done.
+(def- xas-callees-first ((m vec) stack (seen map) (memo map)) -> map
+  (if (null stack) memo
+    (let ((nm (car (car stack))))
+      (cond
+        ((cdr (car stack)) (xas-callees-first m (cdr stack) seen (car (xas-default m nm memo))))
+        ((or (has seen nm) (has memo (xas-fn-key nm))) (xas-callees-first m (cdr stack) seen memo))
+        (t (xas-callees-first m (xas-callees (at (get (at m 0) nm) 0) 0 (at m 1) (at m 0) (cons (cons nm t) (cdr stack))) (put seen nm t) memo))))))
 ;; Verify function `nm` from its header with array rows enforced; returns `(memo . result)`.
 (def xas-verify ((m vec) (nm str) (memo map)) -> (pair map vec)
-  (let ((r (xas-analyze m nm (xas-entry (get (at m 0) nm) (at m 1) (get-or (at m 5) nm -1)) nm t (del memo nm) nil 0 0))) (cons (car r) (cdr r))))
+  (let* ((fe (get (at m 0) nm)) (mm (xas-callees-first m (xas-callees (at fe 0) 0 (at m 1) (at m 0) nil) (put (map) nm t) memo)))
+    (xas-analyze m nm (xas-entry fe (at m 1) (get-or (at m 5) nm -1)) (xas-fn-key nm) t (del mm (xas-fn-key nm)) nil 0 0)))
 ;; True when a function may leave a data-label address, or any value that is not provably unrelated to one, in a register, an
 ;; FP/SIMD register, or the stack. An untouched entry register is the caller's own.
 (def xas-leaks-label-p ((r vec)) -> bool

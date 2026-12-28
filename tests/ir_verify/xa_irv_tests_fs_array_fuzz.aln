@@ -13,8 +13,8 @@
 (def- xaz-mix ((x i64)) -> i64
   (let* ((a (fxand (fx* (fxand x 1073741823) 268435399) 1152921504606846975)) (b (fxxor (fxand a 1073741823) (fxshr a 29))))
     (fxand (fxxor b (fxshr (fx* (fxand b 1073741823) 178956971) 27)) 1073741823)))
-(def- xaz-s ((s i64) (k i64)) -> i64 (xaz-mix (fx+ (fx* (xaz-mix s) 31) (fx+ (fx* k 7919) 17))))
-(def- xaz-n ((s i64) (n i64)) -> i64 (fxmod (fxshr (xaz-mix (fx+ s 77)) 3) n))
+(def xaz-s ((s i64) (k i64)) -> i64 (xaz-mix (fx+ (fx* (xaz-mix s) 31) (fx+ (fx* k 7919) 17))))
+(def xaz-n ((s i64) (n i64)) -> i64 (fxmod (fxshr (xaz-mix (fx+ s 77)) 3) n))
 (def- xaz-p ((s i64) (pct i64)) -> bool (fx< (xaz-n s 100) pct))
 (def- xaz-pick ((s i64) (xs list)) -> any (nth (xaz-n s (xav-list-len xs)) xs))
 

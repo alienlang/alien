@@ -1837,7 +1837,7 @@
                           (let* ((vr0 (xav-run-validator-tests))
                                  (wr (xwf-self-test))
                                  (sd (xav-sd-selftest))
-                                 (fa (xaz-cli "1:2000"))
+                                 (fa (xaj-selftest))
                                  (vr (cond
                                        ((not (car vr0)) vr0) ((not (car wr)) wr) ((not (car sd)) sd) ((not (car fa)) fa)
                                        (t (cons t (cat (cdr vr0) "; " (cdr wr) "; " (cdr sd) "; " (cdr fa)))))))
