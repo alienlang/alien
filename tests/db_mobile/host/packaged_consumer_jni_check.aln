@@ -156,6 +156,20 @@
            (args (if (fx< (len c) 4) nil (cons (cadr c) (d/drop 4 c)))))
       (compare sym "C" args "Kotlin" (if (null k) nil (cdr k)))))
 
+  ;; Exports that need a Kotlin declaration: all but the rows of c-only.
+  (def- kotlin-bound ((cs (list (list str))) (skip (list str))) -> (list (list str))
+    (cond ((null cs) nil)
+          ((member (car (car cs)) skip) (kotlin-bound (cdr cs) skip))
+          (t (cons (car cs) (kotlin-bound (cdr cs) skip)))))
+
+  ;; Rows of c-only that the bridge doesn't export or that Kotlin declares.
+  (def- c-only-errors ((skip (list str)) (cs (list str)) (kts (list str))) -> (list str)
+    (if (null skip) nil
+      (let ((x (car skip)) (rest (c-only-errors (cdr skip) cs kts)))
+        (cond ((not (member x cs)) (cons (cat x ": in c-only, not in adm_jni.c") rest))
+              ((member x kts) (cons (cat x ": in c-only, but declared in AlienDB.kt") rest))
+              (t rest)))))
+
   ;; ---- All checks ----
 
   ;; Top-level forms of source text, without the `(module name ...)` around them.
@@ -170,15 +184,18 @@
   ;; Append the errors that f finds in each of xs.
   (def- (collect a) ((f (fn (a) (list str))) (xs (list a))) -> (list str) (if (null xs) nil (append (f (car xs)) (collect f (cdr xs)))))
 
-  ;; Differences between the declarations of the Alien sources, the preprocessed adm_jni.c and the Kotlin class. All
-  ;; three must have the same 34 native methods. Signatures are only compared once every name set agrees.
+  ;; Differences between the declarations of the Alien sources, the preprocessed adm_jni.c and the Kotlin class. The
+  ;; first two must have the same 34 native methods, and Kotlin all of them but c-only. Signatures are only compared once
+  ;; every name set agrees.
   (def abi-errors ((c-text str) (kt str) (sources (list str))) -> (list str)
     (let* ((forms (all-forms sources)) (slots (slot-forms forms))
            (ts (d/c-tokens c-text)) (fns (d/c-functions ts)) (table (d/c-table ts)) (natives (c-natives fns))
            (kts (d/kt-natives (d/kt-tokens kt) (a/jni-owner)))
            (kt-names (d/each (lambda ((n str)) -> str (cat (a/jni-prefix) n)) (names kts)))
            (mine (alien-natives forms))
-           (sets (append (same-names "adm_jni.c" (names natives) "AlienDB.kt" kt-names)
+           (skip (d/each (lambda ((n str)) -> str (cat (a/jni-prefix) n)) (a/c-only))) (bound (kotlin-bound natives skip))
+           (sets (append (c-only-errors skip (names natives) kt-names)
+                         (same-names "adm_jni.c" (names bound) "AlienDB.kt" kt-names)
                          (same-names "adm_jni.c" (names natives) "the driver" mine)
                          (same-names "the bridge's JNI calls" (s/uniq-sorted (s/sort-strings (d/c-env-calls ts)))
                                      "the mock table" (d/each (lambda ((f any)) -> str (nth 1 f)) slots))
@@ -187,4 +204,4 @@
       (if (pairp sets) sets
         (append (collect (lambda ((f any)) -> (list str) (form-errors f fns)) forms)
                 (collect (lambda ((f any)) -> (list str) (slot-errors f table)) slots)
-                (collect (lambda ((c (list str))) -> (list str) (native-errors c kts)) natives))))))
+                (collect (lambda ((c (list str))) -> (list str) (native-errors c kts)) bound))))))
