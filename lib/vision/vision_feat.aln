@@ -899,6 +899,19 @@
            (harris-corners-stream src cfg y nrn rbase hy nhe hslot sn 0 0
                                   kh k thresh s0 s1 s2 tb3 hxx hyy hxy vbuf rm1 cand hp sz))))))
 
+  ;; True when every byte in rows [y0, y1) of src equals first (flat strip: Sobel zero, Harris zero).
+  (def- harris-rows-flat-go ((src u8-vec) (first i64) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((fx= (u8-vec-ref src i) first) (harris-rows-flat-go src first (fx+ i 1) end))
+      (t nil)))
+
+  ;; True when rows [y0, y1) are byte-constant (Harris response all +0.0, no corners above thresh).
+  (def- harris-rows-flat? ((src u8-vec) (w i64) (y0 i64) (y1 i64)) -> bool
+    (if (fx>= y0 y1)
+      t
+      (harris-rows-flat-go src (u8-vec-ref src (fx* y0 w)) (fx+ (fx* y0 w) 1) (fx* y1 w))))
+
   ;; Fused single-strip streaming Harris corner detector returning compact top-cap candidates from rows [y0, y1).
   (def- harris-corners-tile ((src u8-vec) (w i64) (h i64) (y0 i64) (y1 i64) (kh f64-vec) (r i64)
                              (k f64) (thresh f64) (nms-r i64) (cap i64)) -> f64-vec
@@ -940,14 +953,24 @@
                (max-sw (c/min-i64 w (fx+ rw (fxshl r 1))))
                (srow-n (if r5-p 276 (fx+ max-sw 2)))
                (max-rst (if r5-p 264 (fx+ rw 8)))
-               (max-tst (if r5-p 2248 (c/max-i64 2312 (fx+ (fx+ rw (fxshl r 1)) 8)))))
-          (harris-corners-stream src cfg cy0 rn0 rn0 hy0 he0 0 sn0 0 0 kh k thresh
-                                 (f64-vec-make srow-n 0.0) (f64-vec-make srow-n 0.0) (f64-vec-make srow-n 0.0)
-                                 (f64-vec-make (fx* 3 max-tst) 0.0)
-                                 (f64-vec-make (fx* slots max-rst) 0.0) (f64-vec-make (fx* slots max-rst) 0.0)
-                                 (f64-vec-make (fx* slots max-rst) 0.0)
-                                 (f64-vec-make (if r5-p 25368 1) 0.0) (f64-vec-make (fx* nslots max-rst) 0.0)
-                                 (f64-vec-make 130 0.0) (f64-vec-make 64 0.0) 0)))))
+               (max-tst (if r5-p 2248 (c/max-i64 2312 (fx+ (fx+ rw (fxshl r 1)) 8))))
+               (check-y0 (c/max-i64 0 (fx- (fx- rn0 r) 1)))
+               (check-y1 (c/min-i64 h (fx+ (fx+ rn-end r) 1)))
+               ((ps0 !f64-vec) (f64-vec-make srow-n 0.0))
+               ((ps1 !f64-vec) (f64-vec-make srow-n 0.0))
+               ((ps2 !f64-vec) (f64-vec-make srow-n 0.0))
+               ((ptbuf !f64-vec) (f64-vec-make (fx* 3 max-tst) 0.0))
+               ((phxx !f64-vec) (f64-vec-make (fx* slots max-rst) 0.0))
+               ((phyy !f64-vec) (f64-vec-make (fx* slots max-rst) 0.0))
+               ((phxy !f64-vec) (f64-vec-make (fx* slots max-rst) 0.0))
+               ((pvbuf !f64-vec) (f64-vec-make (if r5-p 25368 1) 0.0))
+               ((prmap !f64-vec) (f64-vec-make (fx* nslots max-rst) 0.0))
+               ((pcand !f64-vec) (f64-vec-make 130 0.0))
+               ((php !f64-vec) (f64-vec-make 64 0.0)))
+          (if (and (c/f64-ge thresh 0.0) (f64= (f64* k 0.0) 0.0) (harris-rows-flat? src w check-y0 check-y1))
+            (f64-vec-make 0 0.0)
+            (harris-corners-stream src cfg cy0 rn0 rn0 hy0 he0 0 sn0 0 0 kh k thresh
+                                   ps0 ps1 ps2 ptbuf phxx phyy phxy pvbuf prmap pcand php 0))))))
 
   ;; Shared fused single-fork Harris corner detector with bounded top-K streaming min-heap (<= 100,000 corners).
   (def- harris-corners-impl ((g c/GrayImg) (sigma f64) (k f64) (thresh f64) (nms-r i64) (max-corners i64)
