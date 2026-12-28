@@ -204,6 +204,11 @@
                      (match (uc/nfd dirty37) ((res/Ok r) (fx= (len r) (len dirty37))) (_ nil))))
                  8000000000))))
 
+;; A malformed tail in the same dirty segment takes precedence over Hangul expansion past the byte cap.
+(def- nfkd-limit-error-order? () -> bool
+  (let ((s (cat (rep "a" 67108860) (u (list 44033)) (bytes-byte 255))))
+    (equal (uc/nfkd s) (res/Err "unicode: invalid UTF-8 at byte 67108863"))))
+
 ;; Runs the throughput and hostile-input gates.
 (def main () -> str !io
   (let* ((m (mixed))
@@ -211,4 +216,4 @@
          (a (rep "The quick brown fox jumps over the lazy dog. " 23302))
          (fast (throughput? m d a))
          (safe (hostile?)))
-    (if (and fast safe) "UNICODE_SCALE_OK" "FAIL unicode scale or hostile-input gate")))
+    (if (and fast safe (nfkd-limit-error-order?)) "UNICODE_SCALE_OK" "FAIL unicode scale or hostile-input gate")))

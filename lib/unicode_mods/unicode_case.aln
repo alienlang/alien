@@ -1011,6 +1011,38 @@
   ;; Titlecasing
   ;; ---------------------------------------------------------------------------
 
+  ;; Changes only mapped ASCII letters, copying untouched spans on demand. A non-ASCII byte
+  ;; returns the empty sentinel so the caller restarts on the full Unicode word boundaries.
+  (def- title-ascii-scan ((s str) (n i64) (i i64) (prev i64) (seen i64) (copied i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (if (fx= copied 0) s (strbuf-to-str (strbuf-push-slice! out s copied n)))
+      (let* ((b (byte s i)) (lo (fxor b 32)) (j (fx+ i 1)))
+        (cond
+          ((fx>= b 128) "")
+          ((and (fx>= lo 97) (fx<= lo 122))
+           (let ((m (if (fx= seen 0) (fxand b 223) lo)))
+             (if (fx= m b)
+               (title-ascii-scan s n j 1 1 copied out)
+               (title-ascii-scan s n j 1 1 j
+                 (strbuf-push-byte!
+                   (u/flush-prefix s n i copied 27 out) m)))))
+          (t
+           ;; Pack the next word class and seen bit. ASCII punctuation may join equal word classes.
+           (let ((st
+                  (cond
+                   ((and (fx>= b 48) (fx<= b 57)) (fxor 4 (if (fx> prev 0) seen 0)))
+                   ((fx= b 95) (fxor 6 (if (fx> prev 0) seen 0)))
+                   ;; ASCII MidLetter/MidNumLetQ: apostrophe, period and colon.
+                   ((and (fx= prev 1) (fx<= b 58) (fx= (fxand (fxshr 288301294651703296 b) 1) 1) (fx< j n)
+                         (let ((lo (fxor (byte s j) 32))) (and (fx>= lo 97) (fx<= lo 122))))
+                    (fxor 2 seen))
+                   ;; ASCII MidNum/MidNumLetQ: apostrophe, comma, period and semicolon.
+                   ((and (fx= prev 2) (fx<= b 59) (fx= (fxand (fxshr 576549262989459456 b) 1) 1) (fx< j n)
+                         (let ((b2 (byte s j))) (and (fx>= b2 48) (fx<= b2 57))))
+                    (fxor 4 seen))
+                   (t 0))))
+             (title-ascii-scan s n j (fxshr st 1) (fxand st 1) copied out)))))))
+
   ;; Titlecases s from byte i (self-tail-recursive for O(1) Wasm32 stack): ws holds word boundaries still ahead and
   ;; seen whether the current word already had a Cased code point.
   (def- tloop ((s str) (n i64) (tk bool) (i i64) (copied i64) (ws (list i64)) (seen bool) (out !strbuf)) -> (res/Result str str)
@@ -1019,9 +1051,9 @@
       ((and (pairp ws) (fx= (car ws) i)) (tloop s n tk i copied (cdr ws) nil out))
       ((and (fx< (byte s i) 128) (not tk))
        (let* ((b (byte s i))
-              (upper (and (fx>= b 65) (fx<= b 90)))
-              (letter (or upper (and (fx>= b 97) (fx<= b 122))))
-              (m (cond ((not letter) b) (seen (if upper (fx+ b 32) b)) (upper b) (t (fx- b 32)))))
+              (lo (fxor b 32))
+              (letter (and (fx>= lo 97) (fx<= lo 122)))
+              (m (cond ((not letter) b) (seen lo) (t (fxand b 223)))))
          (cond
            ((fx= m b) (tloop s n nil (fx+ i 1) copied ws (or seen letter) out))
            ((not (fits? (strbuf-len out) copied i 1)) (res/Err (u/limit-error)))
@@ -1030,8 +1062,7 @@
        (let ((d (u/dec s i n)))
          (if (fx< d 0)
            (res/Err (cat "unicode: invalid UTF-8 at byte " (str i)))
-           (let* ((cp (fxshr d 3))
-                  (j (fx+ i (fxand d 7)))
+           (let* ((cp (fxshr d 3)) (j (fx+ i (fxand d 7)))
                   (first (and (not seen) (cased? cp)))
                   (eop (cond (seen 0) (first 2) (t -1)))
                   (code (if (fx< eop 0) -1 (map-code s n eop tk cp i j))))
@@ -1056,6 +1087,10 @@
 
   ;; s titlecased per UAX #29 word: the first Cased code point of each word to titlecase, the rest to lowercase.
   (def title-case ((s str) (tk bool)) -> (res/Result str str)
-    (match (sg/word-bounds s)
-      ((res/Ok ws) (tloop s (len s) tk 0 0 ws nil (strbuf-new 0)))
-      ((res/Err e) (res/Err e)))))
+    (let* ((n (len s)) (r (if (or tk (fx= n 0)) "" (title-ascii-scan s n 0 0 0 0 (strbuf-new 0)))))
+      (cond
+        ((fx= n 0) (res/Ok s))
+        ((fx> (len r) 0) (res/Ok r))
+        (t (match (sg/word-bounds s)
+             ((res/Ok ws) (tloop s n tk 0 0 ws nil (strbuf-new 0)))
+             ((res/Err e) (res/Err e))))))))

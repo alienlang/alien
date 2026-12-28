@@ -412,7 +412,33 @@
       (width-ascii7 s n (fx+ i 7) (byte s (fx+ i 6)) (fx+ acc 7))
       (values i first acc)))
 
-  ;; One pass over s from byte i, reading each maximal ill-formed subpart as U+FFFD (no repaired copy). Enters 7-byte SWAR only on printable ASCII runs and stays self-tail-recursive for O(1) Wasm32 stack.
+  ;; Single-return 7-byte SWAR scanner for display-width: kind=0 skips 3B CJK/Kana (gcb=0, width 2), kind=1 skips
+  ;; 2B Cyrillic U+0410..U+044F (gcb=0, width amb), kind=2 skips 7B 0xF8..0xFF invalid-UTF-8 runs (7x U+FFFD).
+  (def- width-skip ((s str) (n i64) (i i64) (kind i64) (cnt i64)) -> i64
+    (if (fx> (fx+ i 7) n)
+      cnt
+      (let ((w (bytes-u56-at s i)))
+        (cond
+          ((fx= kind 0)
+           (if (and (u/w3? w)
+                    (or (fx> (fxand (fxshr 1008 (fxand w 15)) 1) 0)
+                        (and (fx= (fxand w 255) 227)
+                             (let ((cp (u/cp3 227 (fxand (fxshr w 8) 255) (fxand (fxshr w 16) 255))))
+                               (or (and (fx>= cp 12353) (fx<= cp 12438)) (and (fx>= cp 12449) (fx<= cp 12538)))))))
+             (width-skip s n (fx+ i 3) 0 (fx+ cnt 1))
+             cnt))
+          ((fx= kind 1)
+           (if (and (fx= (fxand w 49406) 32976)
+                    (let ((c (fxor (fxshl (fxand w 1) 6) (fxand (fxshr w 8) 63)))) (and (fx>= c 16) (fx< c 80))))
+             (width-skip s n (fx+ i 2) 1 (fx+ cnt 1))
+             cnt))
+          ;; Seven lanes of 0xF8, including the top lane, fit in a positive fixnum.
+          ((fx= (fxand w 70079542436886776) 70079542436886776) (width-skip s n (fx+ i 7) 2 (fx+ cnt 7)))
+          (t cnt)))))
+
+  ;; One pass over s from byte i, reading each maximal ill-formed subpart as U+FFFD (no repaired copy). Enters 7B
+  ;; SWAR on printable ASCII and CJK/Kana/Cyrillic runs, and 7B SWAR on 0xF8..0xFF invalid runs (in cold d<0 path);
+  ;; strictly self-tail-recursive for O(1) Wasm32 stack.
   (def- width-scan ((s str) (n i64) (i i64) (amb i64) (st i64) (first i64) (pos i64) (ri bool) (vs bool) (acc i64))
                     -> i64
     (if (fx>= i n)
@@ -431,10 +457,17 @@
               (let ((j (fx+ i (u/bad-len s i n))))
                 (if (fx= (fxand st 15) 7)
                   (width-scan s n j amb 0 first (fx+ pos 1) ri vs acc)
-                  (width-scan s n j amb 0 65533 1 nil nil (fx+ acc (cluster-cols first ri vs amb)))))
+                  (let ((c (if (fx>= b 248) (width-skip s n j 2 0) 0)))
+                    (width-scan s n (fx+ j c) amb 0 65533 1 nil nil
+                      (fx+ (fx+ acc (cluster-cols first ri vs amb)) (fx* c amb))))))
               (let* ((cp (fxshr d 3)) (j (fx+ i (fxand d 7))) (r (sg/grapheme-step st cp)))
                 (if (fx>= r 512)
-                  (width-scan s n j amb (fxand r 511) cp 1 nil nil (fx+ acc (cluster-cols first ri vs amb)))
+                  (let ((acc1 (fx+ acc (cluster-cols first ri vs amb))))
+                    (if (and (fx>= cp 1040) (fx<= cp 40959) (or (fx>= cp 16384) (fx<= cp 1103)))
+                      (let* ((k (if (fx>= cp 16384) 0 1)) (c (width-skip s n j k 0)))
+                        (width-scan s n (fx+ j (fx* c (fx- 3 k))) amb 0 cp 1 nil nil
+                          (fx+ acc1 (fx* c (if (fx= k 0) 2 amb)))))
+                      (width-scan s n j amb (fxand r 511) cp 1 nil nil acc1)))
                   (width-scan s n j amb r first (fx+ pos 1) (or ri (and (fx= pos 1) (ri? cp))) (or vs (fx= cp 65039)) acc)))))))))
 
   ;; Columns of x on a terminal: the sum over its grapheme clusters, each as wide as its first character, or 2 for

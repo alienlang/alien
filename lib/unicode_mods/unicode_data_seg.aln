@@ -5,7 +5,7 @@
 
 (module unicode_data_seg
   (export seg-class seg-gcb seg-wb seg-sb seg-x seg-qbits seg-qbits-idx seg-qbits-leaf g-plain-w2 g-plain-w3 g-plain-w4
-          g-plain-t2 g-plain-i3 g-plain-l3 seg-ascii)
+          g-plain-t2 g-plain-i3 g-plain-l3 seg-ascii sb-two-byte)
 
   ;; Base-91 digit of the character code c: '#'..'[' are 0..56 and ']'..'~' are 57..90.
   (defmacro digit (c)
@@ -52,6 +52,10 @@
   ;; Segmentation class of each ASCII code point, one digit each.
   (def seg-ascii () -> str
     "#########$%&&'##################()*++++,--++./0+11111111112.+++)+33333333333333333333333333-+-+4+55555555555555555555555555-+-+#")
+
+  ;; Sentence_Break=OLetter for two-byte scalars, four bits per digit starting at U+0080.
+  (def sb-two-byte () -> str
+    "##############################################################################+#2####################################################$########12#/22&######(#################################$########################################################################################################################%#############################222222*+2###########2222222222*########/1222222222222222222222222%###)#/##/,####02222222#######1222222222222222222222&##%#####/2222222*##&'#")
 
   ;; Word bit set g-plain, two-byte sequences: '$' at ((c & 63) << 5) | (b & 31) where Grapheme_Cluster_Break
   ;; Other, not Extended_Pictographic and Indic_Conjunct_Break None holds for the code point of lead b and
