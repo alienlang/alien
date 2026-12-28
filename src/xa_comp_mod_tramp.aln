@@ -2857,3 +2857,36 @@
                  (let* ((nn-ok (if (mapp nn-ok0) nn-ok0 (xa-fsc-solve-f64-graph bpm em badm dem vt fcm box-m nil-m)))
                         (ctx2 (if (mapp nn-ok0) ctx1 (list nil-m box-m bpm pm em badm dem s-ok nn-ok))))
                    (cons (has nn-ok rv) ctx2))))))))))
+
+;; AArch64 ffi-callback shared TC helper wiring (callbacks-only objects with no export-c).
+;; True when flattened AArch64 MIR list `ir` defines label `lbl` via `(lbl lbl)`.
+(def xa-obj-a64-ir-has-lbl-p (ir lbl)
+  (cond
+    ((null ir) nil)
+    ((and (pairp (car ir)) (eq (car (car ir)) 'lbl) (equal (nth 1 (car ir)) lbl)) t)
+    (t (xa-obj-a64-ir-has-lbl-p (cdr ir) lbl))))
+;; Outlined-helper mode for AArch64 ffi-callbacks, mirroring export-c (`'size` under `-Os`, else `t`).
+(def- xa-obj-a64-cb-out-p (cbs size-p td)
+  (cond ((or (null cbs) (xa-obj-leaf-short-catch-p td)) nil) (size-p 'size) (t t)))
+;; Append shared TC helpers to `cb-ir` when it calls them but `exp-ir` lacks them (callbacks-only objects).
+;; Runs BEFORE `xa-obj-a64-use-err-h` so appended helpers get error-handle poisoning too.
+(def xa-obj-a64-ensure-cb-helpers (exp-ir cb-ir lib-p td lse-p out-p)
+  (cond
+    ((eq out-p 'size)
+     (if (and (xa-obj-a64-ir-uses-bl-p cb-ir "__xa_a64_tramp_enter_os")
+              (not (xa-obj-a64-ir-has-lbl-p exp-ir "__xa_a64_tramp_enter_os"))
+              (not (xa-obj-a64-ir-has-lbl-p cb-ir "__xa_a64_tramp_enter_os")))
+       (xa-append-fast cb-ir (xa-be-a64-tramp-shared-helpers-os lib-p td lse-p)) cb-ir))
+    ((not (null out-p))
+     (if (and (xa-obj-a64-ir-uses-bl-p cb-ir "__xa_a64_tramp_entry")
+              (not (xa-obj-a64-ir-has-lbl-p exp-ir "__xa_a64_tramp_entry"))
+              (not (xa-obj-a64-ir-has-lbl-p cb-ir "__xa_a64_tramp_entry")))
+       (xa-append-fast cb-ir (xa-be-a64-tramp-shared-helpers-o2 lib-p td lse-p)) cb-ir))
+    (t cb-ir)))
+;; Emit AArch64 ffi-callback IR sharing TC helpers, appending missing helpers before
+;; error-handle poisoning so callbacks-only objects still wire rt_ffi_set_last_err_val_h.
+(def xa-obj-a64-cb-ir (cbs lib-p td fn-lbl-map lse-p size-p exp-ir htake-p)
+  (let* ((cb-out (xa-obj-a64-cb-out-p cbs size-p td))
+         (cb-ir0 (xa-be-a64-emit-callback-tramps-opts cbs lib-p td fn-lbl-map lse-p cb-out))
+         (cb-ir1 (xa-obj-a64-ensure-cb-helpers exp-ir cb-ir0 lib-p td lse-p cb-out)))
+    (xa-obj-a64-use-err-h htake-p cb-ir1)))

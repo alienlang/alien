@@ -51,6 +51,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     `ALIEN_CACHE_PORTABLE=1` lets a copied checkout with a copied cache hit.
   - `--no-cache` or `ALIEN_NO_CACHE=1` turns off this cache and the macro, module and stdlib caches. `--batch`, `--emit-air`,
     `--expand-macros`, `--verify-native` and `--pgo-emit-marks` take the flag too.
+- **`ffi-callback` under `--lib-shared-rt` plus smaller AArch64 hosted callbacks (80% smaller):** `ffi-callback` now works under `--lib-shared-rt` on x86-64 and both AArch64 targets with `--verify-ir` clean; hosted AArch64 callback trampolines fell from 1,568 B to 312 B on `aarch64-linux` (-80.1%, IR 1,612 to 324 B -79.9%; Darwin IR 1,564 to 324 B -79.3%) by sharing TC helpers, and `ffi-callback` entry/exit now emit the same cleanup marks as `export-c` so C++ exceptions and `pthread_cancel` unwinds decrement call depth cleanly. Covered by `tests/multi_target/ffi/ffi_callback_shared_rt_test.aln` (live x86-64 and AArch64 under `qemu-aarch64`).
 - The Wasm32 leaf size test also finds `wasm-ld` in Homebrew's `llvm`, `lld` and `llvm@18` directories on macOS.
 - Register `fd-fchmod`, `proc-spawn-pgrp`, and `proc-kill-pgrp` in the AIR verifier's builtin closure table (restoring Phase 0 parity after `1ac5b8c205`; the `sys` template pin already matches on `main` and passed Z3 checks against live code generation).
 - **Fixed wrong Typed Alien-S AVX2 results at `-Os`.** When `-Os` inlined a private `(attrs avx2-fma)` leaf, the leaf's

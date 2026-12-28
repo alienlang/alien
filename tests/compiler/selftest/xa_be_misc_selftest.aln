@@ -1044,7 +1044,7 @@
 ;; Emit AArch64 static internal-linkage C-ABI callback trampolines for all ffi-callback descriptors.
 (def xa-be-a64-emit-callback-tramps (cbs lib-p tgt-desc fn-lbl-map)
   (let ((lse-p (and (not (null tgt-desc)) (or (equal (xa-tgt-os tgt-desc) "darwin") (equal (xa-tgt-os tgt-desc) "ios-sim")))))
-    (xa-be-a64-emit-callback-tramps-loop cbs lib-p tgt-desc fn-lbl-map lse-p nil)))
+    (xa-be-a64-emit-callback-tramps-loop cbs lib-p tgt-desc fn-lbl-map lse-p nil nil)))
 
 ;; Hex texts of the x86-64 encodings of code-IR instructions `insts` laid out from address 0 (label alist `lbls`), one
 ;; per instruction: the encoder side of the linker length-decoder tiling self-test (tests/compiler/codegen/w13c_abi_entry_test).

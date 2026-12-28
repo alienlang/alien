@@ -2,7 +2,6 @@
 ;;; tools/xa_run_tests.aln -- Zero-libc Alien test, examples and verify runner with OS-thread parallel waves
 ;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]
 ;;; Or compile standalone: build/alien --lib-dir lib --file tools/xa_run_tests.aln --bin build/alien-runner
-
 (import str :as s)
 (import cli :as cli)
 (import sh :as sh)
@@ -1874,6 +1873,7 @@
       (xrt-cmd-job "dense-airl-parity" "" (xrt-aln-script repo "tests/multi_target/toolchain/dense_airl_parity_test.aln" nil) env wd 600)
       (xrt-cmd-job "extern-c-gt16-params" "" (xrt-aln-script repo "tests/multi_target/ffi/extern_c_gt16_params_test.aln" nil) env wd 300)
       (xrt-cmd-job "ffi-indirect-cfn-call" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_indirect_cfn_call_test.aln" nil) env wd 240)
+      (xrt-cmd-job "ffi-callback-shared-rt" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_callback_shared_rt_test.aln" nil) env wd 300)
       (xrt-cmd-job "lib-defer-cleanup" "" (xrt-aln-script repo "tests/multi_target/lib_objects/lib_defer_cleanup_test.aln" nil) env wd 180)
       (xrt-cmd-job "wave4o2-lvf-bmi2-parity" "" (xrt-aln-script repo "tests/multi_target/codegen/wave4o2_lvf_bmi2_parity_test.aln" nil) env wd 180)
       (xrt-cmd-job "w4p3-a64-neon-splat" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4p3_a64_neon_splat_test.aln" nil) env wd 180)
