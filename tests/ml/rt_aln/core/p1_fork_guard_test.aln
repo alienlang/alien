@@ -1,0 +1,967 @@
+;;; tests/ml/rt_aln/core/p1_fork_guard_test.aln -- fork() test of ext/ml/rt_aln/core/fork_guard.aln. Needs no GPU.
+;;; Run from the repository root:
+;;;
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/core/p1_fork_guard_test.aln \
+;;;     --link-exe /tmp/p1_fork_guard --link-lib dl --link-lib pthread && /tmp/p1_fork_guard
+;;;
+;;; Children come from the real fork(), and libc runs the guard's handlers through pthread_atfork. What a child must not
+;;; touch is memory shared with the parent or a pipe, so damage done in the child is visible in the parent. A failed check
+;;; in a child ends it with a nonzero status, which its parent reports.
+;;;
+;;; Alien code cannot run on a foreign thread of this executable. A thread that holds a lock is therefore a pthread whose
+;;; start routine is pthread_mutex_lock. The cases with several threads that report errors or fork at the same time swap
+;;; thread records by hand through the GuardFns.
+
+(import core.fork_guard :as fg)
+(import str :as s)
+
+(extern-c x-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c x-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
+(extern-c x-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
+(extern-c x-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c x-fork "fork" () -> i32)
+(extern-c x-getpid "getpid" () -> i32)
+(extern-c x-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c x-quit "_exit" ((code i32)) -> void)
+(extern-c x-exit "exit" ((code i32)) -> void)
+(extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c x-pipe "pipe" ((fds c-ptr)) -> i32)
+(extern-c x-read "read" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c x-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c x-close "close" ((fd i32)) -> i32)
+(extern-c x-trylock "pthread_mutex_trylock" ((m c-ptr)) -> i32)
+(extern-c x-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+(extern-c x-thread "pthread_create" ((thread c-ptr) (attr c-ptr) (start c-ptr) (arg c-ptr)) -> i32)
+(extern-c x-join "pthread_join" ((thread u64) (result c-ptr)) -> i32)
+(extern-c x-self "pthread_self" () -> u64)
+(extern-c x-getspecific "pthread_getspecific" ((key u32)) -> c-ptr)
+(extern-c x-key-create "pthread_key_create" ((key c-ptr) (destructor c-ptr)) -> i32)
+(extern-c x-key-delete "pthread_key_delete" ((key u32)) -> i32)
+(extern-c x-uname "uname" ((p c-ptr)) -> i32)
+(extern-c x-usleep "usleep" ((us u32)) -> i32)
+
+;;; ---- Test state ----
+
+;; Two pages at fixed addresses, since a callback has no closure. The page at sh is shared with all children: 0 checks,
+;; 8 buffers released, 16 last buffer released, 24 scratch. The page at pv is private to each process: 0 guard that the
+;; fork handlers serve or 0, 8 current thread, 16 malloc calls, 24 mallocs to fail, 32 setspecific calls, 40 setspecific
+;; calls to fail, and from 64 the record of each thread.
+(def- sh () -> i64 35184372088832)
+(def- pv () -> i64 35184372154368)
+(def- rd ((b i64) (o i64)) -> i64 !ffi (ffi-read-i64-fx b o))
+(def- wr! ((b i64) (o i64) (v int)) -> i64 !ffi (progn (ffi-write-i64 b o v) 0))
+(def- up! ((b i64) (o i64) (d i64)) -> i64 !ffi (wr! b o (fx+ d (rd b o))))
+
+;; Counts a check, and stops this process when it fails.
+(def- ok! ((label str) (ok bool)) -> i64 (!io !ffi)
+  (if ok (up! (sh) 0 1) (progn (print (cat "[FAIL] " label)) (error (cat "fork_guard: " label)))))
+(def- same ((label str) (got any) (want any)) -> i64 (!io !ffi)
+  (ok! (cat label ": got " (format-sexp got) ", want " (format-sexp want)) (equal got want)))
+
+;;; ---- Callbacks ----
+
+;; Handlers for pthread_atfork. When pv[128] is 1 (expect ready) or 2 (expect busy), on-prepare triggers a real nested
+;; fork() right after fork-prepare! runs, mimicking another library's prepare handler calling fork().
+(def- on-prepare () -> i64 !ffi
+  (let ((g (rd (pv) 0)))
+    (if (fx= g 0)
+      0
+      (progn
+        (fg/fork-prepare! g)
+        (let ((mode (rd (pv) 128)))
+          (if (fx= mode 0)
+            0
+            (progn
+              (wr! (pv) 128 0)
+              (up! (pv) 136 1)
+              (let ((pid (x-fork)))
+                (cond ((fx< pid 0) (wr! (pv) 144 -1))
+                      ((fx= pid 0)
+                       (let* ((st (fg/guard-state g)) (h (fg/session-create! g 5555 nil))
+                              (ok (if (fx= mode 1) (and (equal st 'ready) (fx> h 0)) (and (equal st 'busy) (fx= h 0)))))
+                         (x-quit (if ok 0 2))
+                         0))
+                      (t (let ((lk (free-locks g)) (got (x-waitpid pid (fx+ (pv) 144) 0)))
+                           (wr! (pv) 160 (if (fx= got pid) 1 0))
+                           (wr! (pv) 168 (car lk))
+                           (wr! (pv) 176 (cadr lk)))))))))))))
+(def- on-parent () -> i64 !ffi (let ((g (rd (pv) 0))) (if (fx= g 0) 0 (fg/fork-parent! g))))
+(def- on-child () -> i64 !ffi (let ((g (rd (pv) 0))) (if (fx= g 0) 0 (fg/fork-child! g))))
+;; Release function of a pin. It only leaves a trace in shared memory.
+(def- on-release ((p int)) -> i64 !ffi (progn (up! (sh) 8 1) (wr! (sh) 16 p)))
+
+;; One call to fail, taken from the counter at o.
+(def- fault! ((o i64)) -> bool !ffi (if (fx> (rd (pv) o) 0) (progn (up! (pv) o -1) t) nil))
+(def- on-malloc ((n int)) -> int !ffi (progn (up! (pv) 16 1) (if (fault! 24) 0 (x-malloc n))))
+(def- slot () -> i64 !ffi (fx+ 64 (fx* 8 (rd (pv) 8))))
+(def- on-getspecific ((_k int)) -> int !ffi (rd (pv) (slot)))
+(def- on-setspecific ((_k int) (r int)) -> i64 !ffi (progn (up! (pv) 32 1) (if (fault! 40) 12 (wr! (pv) (slot) r))))
+
+(def- release-fn () -> int !ffi (ffi-callback on-release ((p c-ptr)) -> i64))
+;; GuardFns that count. Thread records are real, or those of the threads in the private page.
+(def- counting () -> fg/GuardFns !ffi (fg/make-guardfns (ffi-callback on-malloc ((n u64)) -> c-ptr) 0 0))
+(def- by-hand () -> fg/GuardFns !ffi
+  (fg/make-guardfns (ffi-callback on-malloc ((n u64)) -> c-ptr) (ffi-callback on-getspecific ((k u32)) -> c-ptr)
+                    (ffi-callback on-setspecific ((k u32) (r c-ptr)) -> i32)))
+;; Makes thread i current.
+(def- thread! ((i i64)) -> i64 !ffi (wr! (pv) 8 i))
+;; Calls of malloc and setspecific so far.
+(def- calls () -> (list i64) !ffi (list (rd (pv) 16) (rd (pv) 32)))
+
+;; Address of a libc function, or 0.
+(def- libc ((name str)) -> int !ffi (x-dlsym (x-dlopen 0 1) name))
+;; Registers the handlers. glibc has pthread_atfork only as a static wrapper of __register_atfork, whose fourth argument
+;; is unused by the other one.
+(def- register! () -> i64 (!io !ffi)
+  (let* ((a (libc "pthread_atfork")) (f (if (= a 0) (libc "__register_atfork") a)))
+    (ok! "libc can register fork handlers" (not (= f 0)))
+    (same "register fork handlers"
+          (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) f (ffi-callback on-prepare () -> i64)
+                     (ffi-callback on-parent () -> i64) (ffi-callback on-child () -> i64) 0)
+          0)))
+
+;;; ---- Processes and a parent ----
+
+;; Forks. The child runs body and ends with leave, and the parent checks that it ended with status 0.
+(def- in-child-with ((label str) (body (fn () i64 (!io !ffi))) (leave (fn (i64) i64 !ffi))) -> i64 (!io !ffi)
+  (let ((pid (x-fork)))
+    (ok! (cat label ": fork") (fx>= pid 0))
+    (if (fx= pid 0)
+      (progn (body) (leave 0))
+      (let ((got (x-waitpid pid (fx+ (pv) 48) 0)))
+        (same (cat label ": waitpid") got pid)
+        (same (cat label ": child status") (ffi-read-i32 (pv) 48) 0)))))
+(def- in-child ((label str) (body (fn () i64 (!io !ffi)))) -> i64 (!io !ffi)
+  (in-child-with label body (lambda (c) (progn (x-quit c) 0))))
+
+;; What the parent owns: a guard, a live session for buf, a page of shared memory, a pipe that holds 4 bytes, and a pin on
+;; buf. No thread has a record by hand yet. image is the guard's memory and the buffer as they were before the first fork.
+(struct Own (g i64) (h i64) (buf i64) (in i64) (out i64) (pin i64) (stamp fg/ForkStamp) (image any))
+(def- image ((g i64) (buf i64)) -> any !ffi (list (ffi-read-bytes g 5632) (ffi-read-bytes buf 4096)))
+(def- own! ((fns fg/GuardFns) (vulkan bool)) -> Own (!io !ffi)
+  (let* ((g (fg/guard-open-with fns)) (buf (x-mmap 0 4096 3 33 -1 0)) (_f (ffi-memset buf 165 4096)) (_p (x-pipe (fx+ (pv) 48)))
+         (in (ffi-read-i32 (pv) 48)) (out (ffi-read-i32 (pv) 52)) (h (fg/session-create! g buf vulkan))
+         (pin (fg/pin-new! g buf (release-fn))))
+    (ok! "parent's guard, session and pin" (and (fx> g 0) (fx> h 0) (fx> pin 0)))
+    (same "parent's pipe" (x-write out buf 4) 4)
+    (fg/clear-error! g)
+    (wr! (pv) 0 g)
+    (wr! (sh) 8 0)
+    (ffi-memset (fx+ (pv) 64) 0 32)
+    (make-own g h buf in out pin (fg/guard-stamp g) (image g buf))))
+
+;; The parent after a child ended: nothing changed, and everything still works.
+(def- unaffected ((label str) (o Own)) -> i64 (!io !ffi)
+  (let ((g (own-g o)))
+    (same (cat label ": parent state") (fg/guard-state g) 'ready)
+    (ok! (cat label ": parent memory is unchanged") (equal (image g (own-buf o)) (own-image o)))
+    (ok! (cat label ": parent stamp") (fg/stamp-current? g (own-stamp o)))
+    (same (cat label ": parent error text") (fg/last-error-text g) "")
+    (same (cat label ": nothing released") (rd (sh) 8) 0)
+    (same (cat label ": parent enters its session") (fg/session-enter! g (own-h o)) (own-buf o))
+    (same (cat label ": parent leaves it") (fg/session-leave! g) 0)))
+
+;; Ends a parent: the pipe still has its bytes, the pin releases buf once, and the session ends once.
+(def- disown! ((label str) (o Own)) -> i64 (!io !ffi)
+  (let ((g (own-g o)))
+    (unaffected label o)
+    (same (cat label ": pipe") (list (x-read (own-in o) (fx+ (sh) 24) 8) (ffi-read-u32 (sh) 24)) (list 4 2779096485))
+    (same (cat label ": parent deletes its pin") (list (fg/pin-delete! g (own-pin o)) (rd (sh) 8) (rd (sh) 16)) (list 1 1 (own-buf o)))
+    (same (cat label ": parent ends its session") (fg/session-destroy! g (own-h o)) (own-buf o))
+    (same (cat label ": only once") (fg/session-destroy! g (own-h o)) -3)
+    (let ((h (fg/session-create! g 77 nil)))
+      (same (cat label ": parent creates another") (fg/session-destroy! g h) 77))
+    (wr! (pv) 0 0)
+    (x-close (own-in o))
+    (x-close (own-out o))
+    (x-munmap (own-buf o) 4096)
+    0))
+
+;;; ---- What a child sees ----
+
+(def- closed () -> str "ERR_CLOSED not a live in-process runtime")
+(def- init () -> str "ERR_INIT this process was forked while another thread was inside an alien_ml_ffi_* call or a concurrent fork(); create the runtime in a freshly started process")
+(def- no-rec () -> str "ERR_INIT fork guard error record unavailable")
+(def- replaced () -> str "ERR_INIT fork guard error record unavailable; another thread's error replaced this one")
+(def- exhausted () -> str "ERR_INIT in-process session ids are exhausted in this process")
+(def- vulkan () -> str "ERR_INIT Vulkan runtime inherited across fork; exec before creating a session")
+(def- full () -> str "ERR_BUSY maximum in-process contexts (64) already live")
+(def- pin-oom () -> str "ERR_OOM DLPack pin allocation failed")
+
+;; Every inherited thing is refused, and the parent's buffer and pipe stay open and unread.
+(def- refused ((label str) (o Own)) -> i64 (!io !ffi)
+  (let ((g (own-g o)))
+    (same (cat label ": enter an inherited session") (fg/session-enter! g (own-h o)) -3)
+    (same (cat label ": text") (fg/last-error-text g) (closed))
+    (same (cat label ": destroy an inherited session") (fg/session-destroy! g (own-h o)) -3)
+    (same (cat label ": finish inherited teardown") (fg/session-destroy-finish! g (own-h o)) -3)
+    (same (cat label ": finish text") (fg/last-error-text g) (closed))
+    (ok! (cat label ": inherited stamp") (not (fg/stamp-current? g (own-stamp o))))
+    (same (cat label ": delete an inherited pin") (list (fg/pin-delete! g (own-pin o)) (rd (sh) 8)) '(0 0))
+    (ok! (cat label ": buffer is mapped and unchanged") (equal (ffi-read-bytes (own-buf o) 4096) (cadr (own-image o))))
+    (same (cat label ": pipe is open") (x-write (own-out o) (own-buf o) 0) 0)))
+
+;; An idle child of generation gen: it refuses what it inherited and has a working runtime of its own.
+(def- idle ((label str) (o Own) (gen i64)) -> i64 (!io !ffi)
+  (let* ((g (own-g o)) (stamp (fg/guard-stamp g)))
+    (same (cat label ": state") (fg/guard-state g) 'ready)
+    (same (cat label ": stamp") (list (fg/forkstamp-pid stamp) (fg/forkstamp-gen stamp)) (list (x-getpid) gen))
+    (same (cat label ": starts without an error") (fg/last-error-text g) "")
+    (same (cat label ": both locks are free") (free-locks g) '(0 0))
+    (refused label o)
+    (let* ((h (fg/session-create! g 4242 nil)) (pin (fg/pin-new! g 9000 (release-fn))))
+      (ok! (cat label ": new session") (and (fx> h 0) (not (fx= h (own-h o)))))
+      (same (cat label ": create clears the text") (fg/last-error-text g) "")
+      (same (cat label ": enter it") (list (fg/session-enter! g h) (fg/session-leave! g)) '(4242 0))
+      (refused (cat label " with its own runtime") o)
+      (same (cat label ": release its own pin") (list (fg/pin-delete! g pin) (rd (sh) 8) (rd (sh) 16)) '(1 1 9000))
+      (wr! (sh) 8 0)
+      (same (cat label ": destroy it") (list (fg/session-destroy! g h) (fg/session-enter! g h)) '(4242 -3)))))
+
+;; Takes and releases both locks, and returns the status of each attempt.
+(def- free-locks ((g i64)) -> (list i64) !ffi
+  (let* ((a (x-trylock (fg/guard-init-lock g))) (b (x-trylock (fg/guard-runtime-lock g))))
+    (if (fx= a 0) (x-unlock (fg/guard-init-lock g)) 0)
+    (if (fx= b 0) (x-unlock (fg/guard-runtime-lock g)) 0)
+    (list a b)))
+
+;; A busy child: it refuses everything without an allocation, whether or not its thread has a record.
+(def- busy ((label str) (o Own)) -> i64 (!io !ffi)
+  (let ((g (own-g o)) (before (calls)))
+    (same (cat label ": state") (fg/guard-state g) 'busy)
+    (ok! (cat label ": last-error is not NULL") (> (fg/last-error g) 0))
+    (same (cat label ": create") (fg/session-create! g 4242 nil) 0)
+    (same (cat label ": create text") (fg/last-error-text g) (init))
+    (same (cat label ": begin create") (fg/session-create-begin! g t) -1)
+    (same (cat label ": begin create text") (fg/last-error-text g) (init))
+    (let ((before-table (ffi-read-bytes (fx+ g 2048) 3584)))
+      (same (cat label ": finish create") (fg/session-create-finish! g 1 5555 t) 0)
+      (same (cat label ": abort create") (fg/session-create-abort! g 1) -3)
+      (same (cat label ": finish leaves table alone") (ffi-read-bytes (fx+ g 2048) 3584) before-table))
+    (refused label o)
+    (same (cat label ": new pin") (fg/pin-new! g 9000 0) 0)
+    (same (cat label ": report") (fg/report-error! g -5 "ERR_RPC own text") -5)
+    (ok! (cat label ": current stamp is not usable") (not (fg/stamp-current? g (fg/guard-stamp g))))
+    (same (cat label ": no allocation") (calls) before)))
+
+;; Two more generations below a busy child, which has no way back.
+(def- busy-line ((label str) (o Own)) -> i64 (!io !ffi)
+  (progn
+    (busy label o)
+    (let* ((g (own-g o)) (before (calls)) (locks (free-locks g)))
+      (in-child (cat label ", second fork")
+        (lambda ()
+          (progn
+            (same (cat label ": second fork allocates nothing") (calls) before)
+            (busy (cat label ", second fork") o)
+            (in-child (cat label ", third fork") (lambda () (busy (cat label ", third fork") o))))))
+      (busy (cat label ", after its own fork") o)
+      (same (cat label ": forking allocates nothing") (calls) before)
+      (same (cat label ": forking leaves the locks alone") (free-locks g) locks))))
+
+;; Lets another thread take a lock and end while it holds it.
+(def- lock-elsewhere! ((m i64)) -> i64 (!io !ffi)
+  (progn
+    (same "start a thread" (x-thread (fx+ (pv) 48) 0 (libc "pthread_mutex_lock") m) 0)
+    (same "join it" (x-join (ffi-read-u64 (pv) 48) 0) 0)))
+
+;;; ---- Cases ----
+
+(def- fill-sessions ((g i64) (n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx= n 0) acc (fill-sessions g (fx- n 1) (cons (fg/session-create! g n nil) acc))))
+(def- all-fresh ((hs (list i64)) (seen (list i64))) -> bool
+  (or (null hs) (and (fx> (car hs) 0) (null (member (car hs) seen)) (all-fresh (cdr hs) (cons (car hs) seen)))))
+
+;; One process: handles, limits, arguments and error text.
+(def- t-single () -> i64 (!io !ffi)
+  (let* ((g (fg/guard-open)) (stamp (fg/guard-stamp g)) (e (fg/last-error g)) (h (fg/session-create! g 5 nil)))
+    (same "new guard" (list (fg/guard-state g) (fg/forkstamp-pid stamp) (fg/forkstamp-gen stamp)) (list 'ready (x-getpid) 1))
+    (ok! "no error is an empty string" (and (> e 0) (fx= (ffi-read-u8 e 0) 0)))
+    (ok! "other stamps" (not (or (fg/stamp-current? g (fg/make-forkstamp (x-getpid) 2)) (fg/stamp-current? g (fg/make-forkstamp 1 1)))))
+    (same "no such session" (list (fg/session-enter! g 0) (fg/session-enter! g -1) (fg/session-enter! g -2) (fg/session-enter! g (fx+ h 1)) (fg/session-enter! g (fx+ h 2))) '(-3 -3 -3 -3 -3))
+    (same "its text" (fg/last-error-text g) (closed))
+    (same "enter clears the text" (list (fg/session-enter! g h) (fg/last-error-text g)) (list 5 ""))
+    (same "a call holds the runtime lock" (free-locks g) '(0 16))
+    (fg/session-leave! g)
+    (same "free after the call" (free-locks g) '(0 0))
+    (same "value 0" (list (fg/session-create! g 0 nil) (fg/last-error-text g)) '(0 "ERR_INVALID_ARG session value must be positive"))
+    (let ((hs (cons h (fill-sessions g 63 nil))))
+      (same "create clears the text" (fg/last-error-text g) "")
+      (ok! "64 sessions with different handles" (all-fresh hs nil))
+      (same "one more" (list (fg/session-create! g 9 nil) (fg/last-error-text g)) (list 0 (full)))
+      (same "destroy one" (fg/session-destroy! g h) 5)
+      (let ((again (fg/session-create! g 9 nil)))
+        (ok! "a freed place gets a new handle" (all-fresh (cons again hs) nil))
+        (same "the old handle stays closed" (list (fg/session-enter! g h) (fg/session-destroy! g again)) '(-3 9))))
+    (same "report" (list (fg/report-error! g -5 "ERR_RPC x") (fg/last-error-text g)) '(-5 "ERR_RPC x"))
+    (fg/report-error! g -5 (s/repeat "y" 600))
+    (same "long text is cut" (fg/last-error-text g) (s/repeat "y" 511))
+    (fg/clear-error! g)
+    (same "clear" (fg/last-error-text g) "")
+    (same "bad pins" (list (fg/pin-new! g 0 0) (fg/last-error-text g) (fg/pin-delete! g 0)) '(0 "ERR_INVALID_ARG pinned buffer is NULL" 0))
+    (same "a pin with free as its release" (fg/pin-delete! g (fg/pin-new! g (x-malloc 64) 0)) 1)))
+
+;; An idle child, its idle child, and a second child of the same parent.
+(def- t-idle () -> i64 (!io !ffi)
+  (let ((o (own! (counting) nil)))
+    (in-child "idle child"
+      (lambda ()
+        (progn
+          (idle "idle child" o 2)
+          (let* ((g (own-g o)) (h (fg/session-create! g 6 nil)) (pin (fg/pin-new! g 9001 (release-fn))))
+            (in-child "idle grandchild"
+              (lambda ()
+                (progn
+                  (idle "idle grandchild" o 3)
+                  (same "a middle generation's session" (fg/session-enter! g h) -3)
+                  (same "a middle generation's pin" (list (fg/pin-delete! g pin) (rd (sh) 8)) '(0 0)))))
+            (same "the middle generation keeps its session" (list (fg/session-enter! g h) (fg/session-leave! g)) '(6 0))))))
+    (unaffected "after an idle child" o)
+    (in-child "idle sibling" (lambda () (idle "idle sibling" o 2)))
+    (disown! "after an idle sibling" o)))
+
+;; Another thread holds one of the locks. A child may also end through exit() then.
+(def- t-busy ((label str) (lock-of (fn (i64) i64))) -> i64 (!io !ffi)
+  (let* ((o (own! (counting) nil)) (m (lock-of (own-g o))))
+    (lock-elsewhere! m)
+    (in-child label
+      (lambda ()
+        (progn
+          (busy-line label o)
+          (wr! (own-g o) 0 (x-getpid)) ; as if the parent had exited and this process had got its id
+          (busy (cat label ", with the parent's process id") o))))
+    (in-child-with (cat label " and exit()") (lambda () (busy label o)) (lambda (c) (progn (x-exit c) 0)))
+    (same (cat label ": the parent did not release it") (fx= (x-trylock m) 0) nil)
+    (same (cat label ": release it") (x-unlock m) 0)
+    (same (cat label ": both locks are free") (free-locks (own-g o)) '(0 0))
+    (in-child (cat label ", later child") (lambda () (idle (cat label ", later child") o 2)))
+    (disown! label o)))
+
+;; This thread is inside a call when it forks.
+(def- t-in-call () -> i64 (!io !ffi)
+  (let* ((o (own! (counting) nil)) (g (own-g o)))
+    (same "enter" (fg/session-enter! g (own-h o)) (own-buf o))
+    (in-child "fork in a call" (lambda () (busy-line "fork in a call" o)))
+    (same "the call still holds its lock" (free-locks g) '(0 16))
+    (same "leave" (fg/session-leave! g) 0)
+    (disown! "after a fork in a call" o)))
+
+;; The handlers run for one fork, not for the next one, and again in that child.
+(def- t-unregistered () -> i64 (!io !ffi)
+  (let* ((o (own! (counting) nil)) (g (own-g o)))
+    (in-child "fork with handlers" (lambda () (idle "fork with handlers" o 2)))
+    (wr! (pv) 0 0)
+    (in-child "fork without handlers" (lambda () (progn (wr! (pv) 0 g) (busy-line "fork without handlers" o))))
+    (wr! (pv) 0 g)
+    (disown! "after a fork without handlers" o)))
+
+;; A child of a parent with a Vulkan session: refused like in an idle child, and it cannot create a session.
+(def- vulkan-child ((label str) (o Own)) -> i64 (!io !ffi)
+  (progn
+    (same (cat label ": state") (fg/guard-state (own-g o)) 'vulkan)
+    (refused label o)
+    (same (cat label ": create") (list (fg/session-create! (own-g o) 4 nil) (fg/last-error-text (own-g o))) (list 0 (vulkan)))))
+(def- t-vulkan () -> i64 (!io !ffi)
+  (let* ((o (own! (counting) t)) (g (own-g o)))
+    (in-child "Vulkan child"
+      (lambda () (progn (vulkan-child "Vulkan child" o) (in-child "Vulkan grandchild" (lambda () (vulkan-child "Vulkan grandchild" o))))))
+    (disown! "after a Vulkan child" o)
+    (wr! (pv) 0 g)
+    (same "end another Vulkan session" (fg/session-destroy! g (fg/session-create! g 4 t)) 4)
+    (in-child "child after the Vulkan session ended" (lambda () (ok! "create after Vulkan" (fx> (fg/session-create! g 4 nil) 0))))
+    (wr! (pv) 0 0)))
+
+;; fork() failed: libc runs prepare and parent only.
+(def- t-no-child () -> i64 (!io !ffi)
+  (let* ((o (own! (counting) nil)) (g (own-g o)))
+    (fg/fork-prepare! g)
+    (same "prepare holds both locks" (free-locks g) '(16 16))
+    (fg/fork-parent! g)
+    (same "parent releases both" (free-locks g) '(0 0))
+    (disown! "after a failed fork" o)))
+
+;; The child cannot take its record away from the thread, so the thread keeps it.
+(def- t-kept-record () -> i64 (!io !ffi)
+  (let* ((o (own! (by-hand) nil)) (g (own-g o)))
+    (fg/report-error! g 0 "")
+    (wr! (pv) 40 1)
+    (in-child "record not dropped"
+      (lambda ()
+        (progn
+          (same "the fault was used" (rd (pv) 40) 0)
+          (same "child resets kept record depth" (rd (rd (pv) 64) 8) 0)
+          (idle "record not dropped" o 2))))
+    (wr! (pv) 40 0)
+    (disown! "after a record was not dropped" o)))
+
+;; A thread that never called the runtime forks and gets no record: malloc fails (fault 24) or setspecific does (40).
+(def- t-no-record ((label str) (fault i64)) -> i64 (!io !ffi)
+  (let* ((o (own! (by-hand) nil)) (g (own-g o)))
+    (thread! 1)
+    (wr! (pv) fault 1)
+    (in-child label (lambda () (progn (same (cat label ": text before any call") (fg/last-error-text g) (init)) (busy-line label o))))
+    (same (cat label ": the parent's text is unchanged") (fg/last-error-text g) "")
+    (same (cat label ": both locks are free") (free-locks g) '(0 0))
+    (in-child (cat label ", next fork") (lambda () (idle (cat label ", next fork") o 2)))
+    (thread! 0)
+    (disown! label o)))
+
+;; Two threads fork at the same time. The second one finds the locks taken, so its child is busy, and its parent handler
+;; leaves them to the first one.
+(def- t-overlap () -> i64 (!io !ffi)
+  (let* ((o (own! (by-hand) nil)) (g (own-g o)))
+    (fg/fork-prepare! g)
+    (thread! 1)
+    (in-child "overlapping fork" (lambda () (busy-line "overlapping fork" o)))
+    (same "the first fork still holds both locks" (free-locks g) '(16 16))
+    (thread! 0)
+    (fg/fork-parent! g)
+    (same "and releases them" (free-locks g) '(0 0))
+    (disown! "after overlapping forks" o)))
+
+;; What last-error returns on threads 0 to 3.
+(def- text-of ((g i64) (i i64)) -> str !ffi (progn (thread! i) (fg/last-error-text g)))
+(def- texts ((g i64)) -> (list str) !ffi (list (text-of g 0) (text-of g 1) (text-of g 2) (text-of g 3)))
+;; Error text of threads whose records cannot be allocated (fault 24) or installed (40). Thread 0 has a record, and thread
+;; 3 never needs one.
+(def- t-texts ((label str) (fault i64)) -> i64 (!io !ffi)
+  (let* ((o (own! (by-hand) nil)) (g (own-g o)))
+    (fg/report-error! g 0 "") ; gives thread 0 a record
+    (thread! 1)
+    (wr! (pv) fault 1)
+    (fg/fork-prepare! g)
+    (fg/fork-parent! g)
+    (same (cat label ": a failure in prepare publishes nothing") (texts g) '("" "" "" ""))
+    (thread! 1)
+    (wr! (pv) fault 1)
+    (same (cat label ": status without a record") (fg/session-enter! g 3) -3)
+    (same (cat label ": threads without a record share the text") (texts g) (list "" (no-rec) (no-rec) (no-rec)))
+    (thread! 2)
+    (wr! (pv) fault 1)
+    (same (cat label ": second failing thread") (fg/report-error! g -5 "ERR_RPC lost") -5)
+    (same (cat label ": same text") (texts g) (list "" (no-rec) (no-rec) (no-rec)))
+    (thread! 1)
+    (same (cat label ": the next error gets a record") (fg/report-error! g -5 "ERR_RPC kept") -5)
+    (same (cat label ": own text again") (texts g) (list "" "ERR_RPC kept" (no-rec) (no-rec)))
+    (thread! 2)
+    (fg/fork-prepare! g)
+    (fg/fork-parent! g)
+    (same (cat label ": a record from prepare keeps the text") (texts g) (list "" "ERR_RPC kept" (no-rec) (no-rec)))
+    (thread! 2)
+    (fg/clear-error! g)
+    (same (cat label ": clear on own record leaves shared text") (texts g) (list "" "ERR_RPC kept" "" (no-rec)))
+    (thread! 3)
+    (fg/clear-error! g)
+    (same (cat label ": clear without record clears fallback word") (texts g) (list "" "ERR_RPC kept" "" ""))
+    (thread! 3)
+    (wr! (pv) fault 1)
+    (same (cat label ": fallback error before create") (fg/session-enter! g 99999) -3)
+    (same (cat label ": fallback error is accurate") (fg/last-error-text g) (no-rec))
+    (ok! (cat label ": fallback error does not claim forked") (not (s/contains (fg/last-error-text g) "forked")))
+    (let ((h (fg/session-create! g 1234 nil)))
+      (ok! (cat label ": create after fallback failure succeeds") (fx> h 0))
+      (same (cat label ": create clears fallback error") (fg/last-error-text g) "")
+      (wr! (pv) fault 1)
+      (same (cat label ": fallback error before enter") (fg/session-enter! g 99999) -3)
+      (same (cat label ": fallback error before enter text") (fg/last-error-text g) (no-rec))
+      (same (cat label ": enter clears fallback error") (list (fg/session-enter! g h) (fg/last-error-text g)) '(1234 ""))
+      (fg/session-leave! g)
+      (fg/session-destroy! g h))
+    (thread! 1)
+    (wr! (pv) 24 1)
+    (same (cat label ": no memory for a pin") (list (fg/pin-new! g 9000 0) (fg/last-error-text g)) (list 0 (pin-oom)))
+    (thread! 0)
+    (wr! (pv) 0 0)))
+
+;; Another library's prepare handler calls fork() on the same thread after our prepare handler took its locks. The inner
+;; prepare must only bump the thread's nesting depth, so outer locks stay held through the inner fork and are released by
+;; the outer parent (both uncontended and when another thread holds the runtime lock).
+(def- t-nested-fork () -> i64 (!io !ffi)
+  (let* ((o (own! (counting) nil)) (g (own-g o)))
+    (wr! (pv) 136 0) (wr! (pv) 160 0) (wr! (pv) 144 -1) (wr! (pv) 128 1)
+    (in-child "nested fork outer" (lambda () (idle "nested fork outer" o 2)))
+    (same "nested fork ran once" (rd (pv) 136) 1)
+    (same "nested fork waitpid" (rd (pv) 160) 1)
+    (same "nested fork inner child status" (ffi-read-i32 (pv) 144) 0)
+    (same "nested fork keeps outer locks held" (list (rd (pv) 168) (rd (pv) 176)) '(16 16))
+    (same "outer parent releases both locks" (free-locks g) '(0 0))
+    (unaffected "after uncontended nested fork" o)
+    (lock-elsewhere! (fg/guard-runtime-lock g))
+    (wr! (pv) 136 0) (wr! (pv) 160 0) (wr! (pv) 144 -1) (wr! (pv) 128 2)
+    (in-child "nested fork contended outer" (lambda () (busy-line "nested fork contended outer" o)))
+    (same "contended nested fork ran once" (rd (pv) 136) 1)
+    (same "contended nested fork waitpid" (rd (pv) 160) 1)
+    (same "contended nested fork inner child status" (ffi-read-i32 (pv) 144) 0)
+    (same "contended nested fork keeps init lock held" (list (rd (pv) 168) (rd (pv) 176)) '(16 16))
+    (same "contended outer parent leaves runtime lock held" (free-locks g) '(0 16))
+    (same "release other thread runtime lock" (x-unlock (fg/guard-runtime-lock g)) 0)
+    (disown! "after contended nested fork" o)))
+
+;; Releases the temporary sessions used to fill the table without an escaping effectful closure.
+(def- destroy-all ((g i64) (hs (list i64))) -> i64 !ffi
+  (if (null hs) 0 (progn (fg/session-destroy! g (car hs)) (destroy-all g (cdr hs)))))
+
+;; Forking inside Vulkan session init or teardown sees the guard held (busy child), never ready. Failed/aborted init
+;; releases the slot and lock so the next fork is ready; successful init keeps the Vulkan mark until teardown finishes.
+(def- t-vulkan-window () -> i64 (!io !ffi)
+  (let* ((o (own! (counting) nil)) (g (own-g o)) (slot (fg/session-create-begin! g t)))
+    (ok! "create-begin reserved a slot" (fx>= slot 0))
+    (same "create-begin holds runtime lock" (free-locks g) '(0 16))
+    (in-child "fork during Vulkan create" (lambda () (progn (same "child refuses sentinel" (fg/session-enter! g -2) -3) (busy-line "fork during Vulkan create" o))))
+    (same "create-finish 0 returns 0" (fg/session-create-finish! g slot 0 t) 0)
+    (same "failed init default error" (fg/last-error-text g) "ERR_INVALID_ARG session value must be positive")
+    (same "failed init releases lock" (free-locks g) '(0 0))
+    (in-child "fork after failed Vulkan create" (lambda () (idle "fork after failed Vulkan create" o 2)))
+    (let ((slot2 (fg/session-create-begin! g t)))
+      (ok! "create-begin 2 reserved a slot" (fx>= slot2 0))
+      (fg/report-error! g 0 "ERR_INIT vk fail")
+      (same "failed init keeps custom error" (list (fg/session-create-finish! g slot2 0 t) (fg/last-error-text g)) '(0 "ERR_INIT vk fail")))
+    (let ((slot3 (fg/session-create-begin! g t)))
+      (ok! "create-begin 3 reserved a slot" (fx>= slot3 0))
+      (in-child "fork during Vulkan abort window" (lambda () (busy-line "fork during Vulkan abort window" o)))
+      (same "create-abort releases slot" (fg/session-create-abort! g slot3) 0)
+      (same "create-abort releases lock" (free-locks g) '(0 0))
+      (same "cannot finish an aborted reservation"
+            (list (fg/session-create-finish! g slot3 888 t) (fg/last-error-text g) (free-locks g))
+            (list 0 (closed) '(0 0)))
+      (same "cannot abort twice" (fg/session-create-abort! g slot3) -3)
+      (in-child "fork after Vulkan create-abort" (lambda () (idle "fork after Vulkan create-abort" o 2))))
+    (let ((slot4 (fg/session-create-begin! g t)))
+      (ok! "create-begin 4 reserved a slot" (fx>= slot4 0))
+      (in-child "fork during Vulkan init 2" (lambda () (busy-line "fork during Vulkan init 2" o)))
+      (fg/report-error! g 0 "ERR_INIT recovered during init")
+      (let ((vh (fg/session-create-finish! g slot4 777 t)))
+        (ok! "Vulkan create-finish succeeded" (fx> vh 0))
+        (same "Vulkan create-finish cleared stale error" (fg/last-error-text g) "")
+        (in-child "fork after Vulkan create-finish" (lambda () (vulkan-child "fork after Vulkan create-finish" o)))
+        (same "destroy-begin returns value" (fg/session-destroy-begin! g vh) 777)
+        (same "destroy-begin holds runtime lock" (free-locks g) '(0 16))
+        (in-child "fork during Vulkan destroy" (lambda () (busy-line "fork during Vulkan destroy" o)))
+        (same "destroy-finish returns 0" (fg/session-destroy-finish! g vh) 0)
+        (same "destroy-finish releases lock" (free-locks g) '(0 0))
+        (same "cannot finish teardown twice"
+              (list (fg/session-destroy-finish! g vh) (fg/last-error-text g) (free-locks g))
+              (list -3 (closed) '(0 0)))
+        (in-child "fork after Vulkan destroy-finish" (lambda () (idle "fork after Vulkan destroy-finish" o 2)))
+        (same "destroy-begin on closed handle"
+              (list (fg/session-destroy-begin! g vh) (fg/last-error-text g) (free-locks g))
+              (list -3 (closed) '(0 0)))))
+    (let ((hs (fill-sessions g 63 nil)))
+      (ok! "filled remaining 63 slots" (all-fresh (cons (own-h o) hs) nil))
+      (same "create-begin full fails unlocked"
+            (list (fg/session-create-begin! g nil) (fg/last-error-text g) (free-locks g))
+            (list -1 (full) '(0 0)))
+      (destroy-all g hs))
+    (same "after Vulkan window: parent state" (fg/guard-state g) 'ready)
+    (ok! "after Vulkan window: parent stamp" (fg/stamp-current? g (own-stamp o)))
+    (same "after Vulkan window: parent error text" (fg/last-error-text g) "")
+    (same "after Vulkan window: parent session enter" (fg/session-enter! g (own-h o)) (own-buf o))
+    (same "after Vulkan window: parent session leave" (fg/session-leave! g) 0)
+    (same "after Vulkan window: pipe retains bytes"
+          (list (x-read (own-in o) (fx+ (sh) 24) 8) (ffi-read-u32 (sh) 24)) (list 4 2779096485))
+    (same "after Vulkan window: parent deletes pin" (list (fg/pin-delete! g (own-pin o)) (rd (sh) 8) (rd (sh) 16)) (list 1 1 (own-buf o)))
+    (same "after Vulkan window: parent ends session" (fg/session-destroy! g (own-h o)) (own-buf o))
+    (same "after Vulkan window: only once" (fg/session-destroy! g (own-h o)) -3)
+    (wr! (pv) 0 0)
+    (x-close (own-in o))
+    (x-close (own-out o))
+    (x-munmap (own-buf o) 4096)
+    0))
+
+;; M2: finish/abort verify owning thread and monotonic reservation/teardown generation without touching locks or table.
+(def- slot-addr ((g i64) (i i64)) -> i64 (fx+ g (fx+ 2048 (fx* i 56))))
+(def- t-op-identity () -> i64 (!io !ffi)
+  (let* ((o (own! (counting) nil)) (g (own-g o)) (ha (own-h o)) (hb (fg/session-create! g 2222 nil)))
+    (ok! "identity: created second session" (fx> hb 0))
+    (let ((tbl0 (ffi-read-bytes (fx+ g 2048) 3584)))
+      (same "destroy-finish without begin refused" (list (fg/session-destroy-finish! g ha) (fg/last-error-text g) (free-locks g)) (list -3 (closed) '(0 0)))
+      (same "create-finish raw slot 0 refused" (list (fg/session-create-finish! g 0 999 nil) (fg/last-error-text g) (free-locks g)) (list 0 (closed) '(0 0)))
+      (same "create-abort raw slot 0 refused" (list (fg/session-create-abort! g 0) (fg/last-error-text g) (free-locks g)) (list -3 (closed) '(0 0)))
+      (same "unbegun calls leave table untouched" (ffi-read-bytes (fx+ g 2048) 3584) tbl0))
+    (same "destroy-begin A" (fg/session-destroy-begin! g ha) (own-buf o))
+    (let ((tbl1 (ffi-read-bytes (fx+ g 2048) 3584)))
+      (same "destroy-finish B while A tearing down refused"
+            (list (fg/session-destroy-finish! g hb) (fg/last-error-text g) (free-locks g))
+            (list -3 (closed) '(0 16)))
+      (same "wrong-session finish leaves table untouched" (ffi-read-bytes (fx+ g 2048) 3584) tbl1))
+    (let* ((sa (slot-addr g (fxand (fxshr ha 1) 63))) (real-owner (ffi-read-u64 sa 40)))
+      (ffi-write-u64 sa 40 0)
+      (same "destroy-finish A from wrong thread refused"
+            (list (fg/session-destroy-finish! g ha) (fg/last-error-text g) (free-locks g))
+            (list -3 (closed) '(0 16)))
+      (ffi-write-u64 sa 40 real-owner))
+    (same "destroy-finish A succeeds" (list (fg/session-destroy-finish! g ha) (free-locks g)) '(0 (0 0)))
+    (same "B stays live after A finishes" (list (fg/session-enter! g hb) (fg/session-leave! g)) '(2222 0))
+    (let ((tok1 (fg/session-create-begin! g t)))
+      (ok! "tok1 reserved" (fx>= tok1 64))
+      (same "abort tok1" (list (fg/session-create-abort! g tok1) (free-locks g)) '(0 (0 0)))
+      (let ((tok2 (fg/session-create-begin! g t)))
+        (same "tok2 reuses same slot" (fxand tok2 63) (fxand tok1 63))
+        (ok! "tok2 has fresh generation" (not (fx= tok2 tok1)))
+        (let ((tbl2 (ffi-read-bytes (fx+ g 2048) 3584)))
+          (same "replayed abort tok1 refused" (list (fg/session-create-abort! g tok1) (fg/last-error-text g) (free-locks g)) (list -3 (closed) '(0 16)))
+          (same "replayed finish tok1 refused" (list (fg/session-create-finish! g tok1 999 t) (fg/last-error-text g) (free-locks g)) (list 0 (closed) '(0 16)))
+          (same "replayed tokens leave new reservation untouched" (ffi-read-bytes (fx+ g 2048) 3584) tbl2))
+        (let* ((s2 (slot-addr g (fxand tok2 63))) (real-owner (ffi-read-u64 s2 40)))
+          (ffi-write-u64 s2 40 0)
+          (same "create-abort tok2 wrong thread refused" (list (fg/session-create-abort! g tok2) (fg/last-error-text g) (free-locks g)) (list -3 (closed) '(0 16)))
+          (same "create-finish tok2 wrong thread refused" (list (fg/session-create-finish! g tok2 888 t) (fg/last-error-text g) (free-locks g)) (list 0 (closed) '(0 16)))
+          (ffi-write-u64 s2 40 real-owner))
+        (in-child "fork with active re-reserved Vulkan slot" (lambda () (busy-line "fork with active re-reserved Vulkan slot" o)))
+        (let ((vh (fg/session-create-finish! g tok2 888 t)))
+          (ok! "tok2 finish succeeds" (fx> vh 0))
+          (in-child "fork after re-reserved Vulkan create-finish" (lambda () (vulkan-child "fork after re-reserved Vulkan create-finish" o)))
+          (same "destroy re-reserved Vulkan session" (fg/session-destroy! g vh) 888))))
+    (same "destroy B" (fg/session-destroy! g hb) 2222)
+    (wr! (pv) 0 0)
+    (x-close (own-in o))
+    (x-close (own-out o))
+    (x-munmap (own-buf o) 4096)
+    0))
+
+;; Thread id of the calling thread, or 0. The guard keeps 2 * id, plus 1 while the thread has a fallback error.
+(def- tid-of ((g i64)) -> i64 !ffi (fxshr (x-getspecific (ffi-read-u32 g 104)) 1))
+
+;; M2: real pthread A (via spawn) begins create and exits holding the runtime lock; fresh pthread B attempts abort/finish
+;; on A's token and must get -3/0 without releasing the lock, even when glibc reuses the exact same pthread_self().
+(def- tid-warm-actor ((parent any)) -> i64 (!io !ffi !actors)
+  (send parent (x-self))
+  0)
+
+(def- tid-a-actor ((parent any) (g i64)) -> i64 (!io !ffi !actors)
+  (let* ((tok (fg/session-create-begin! g t))
+         (uid (tid-of g)))
+    (send parent (list (x-self) tok uid))
+    0))
+
+(def- tid-b-actor ((parent any) (g i64) (tok i64)) -> i64 (!io !ffi !actors)
+  (wr! (pv) 24 1)
+  (let* ((arc (fg/session-create-abort! g tok))
+         (frc (fg/session-create-finish! g tok 999 t))
+         (lk (x-trylock (fg/guard-runtime-lock g)))
+         (uid (tid-of g)))
+    (if (fx= lk 0) (x-unlock (fg/guard-runtime-lock g)) 0)
+    (send parent (list (x-self) arc frc lk uid))
+    0))
+
+(def- tid-reuse-loop ((me any) (g i64) (tok i64) (tid-a u64) (uid-a i64) (n i64) (reused bool))
+    -> bool (!io !ffi !actors)
+  (if (fx= n 0)
+    reused
+    (progn
+      (spawn tid-b-actor (list me g tok))
+      (let* ((res (recv))
+             (tid-b (nth 0 res))
+             (arc (nth 1 res))
+             (frc (nth 2 res))
+             (lk (nth 3 res))
+             (uid-b (nth 4 res))
+             (hit (or reused (= tid-b tid-a))))
+        (x-usleep 5000)
+        (same "tid-reuse: B abort refused" arc -3)
+        (same "tid-reuse: B finish refused" frc 0)
+        (same "tid-reuse: B lock still held" lk 16)
+        (ok! "tid-reuse: B got distinct monotonic tid" (and (fx> uid-b 0) (not (fx= uid-b uid-a))))
+        (if hit t (tid-reuse-loop me g tok tid-a uid-a (fx- n 1) hit))))))
+
+(def- t-tid-reuse () -> i64 (!io !ffi !actors)
+  (let ((pid (x-fork)))
+    (ok! "tid reuse across exited pthread: fork" (fx>= pid 0))
+    (if (fx= pid 0)
+      (let ((me (self)) (g (fg/guard-open-with (counting))))
+        (ok! "tid-reuse: guard opened" (fx> g 0))
+        (wr! (pv) 0 0)
+        (wr! (pv) 24 0)
+        ;; Warm one short-lived thread so glibc puts its stack on the reuse freelist before A and B run.
+        (spawn tid-warm-actor (list me))
+        (let ((_w (recv))) (x-usleep 5000))
+        (spawn tid-a-actor (list me g))
+        (let* ((ares (recv))
+               (tid-a (nth 0 ares))
+               (tok (nth 1 ares))
+               (uid-a (nth 2 ares)))
+          (x-usleep 5000)
+          (ok! "tid-reuse: A got token" (fx>= tok 64))
+          (ok! "tid-reuse: A got positive monotonic tid" (fx> uid-a 0))
+          (same "tid-reuse: lock held after A exited" (x-trylock (fg/guard-runtime-lock g)) 16)
+          (ok! "tid-reuse: hit exact pthread_self() reuse" (tid-reuse-loop me g tok tid-a uid-a 16 nil)))
+        (x-quit 0)
+        0)
+      (let ((got (x-waitpid pid (fx+ (pv) 48) 0)))
+        (same "tid reuse across exited pthread: waitpid" got pid)
+        (same "tid reuse across exited pthread: child status" (ffi-read-i32 (pv) 48) 0)))))
+
+;; M1a: real pthread A sets the fallback error word; Thread B (main, with no record) sees "" and succeeds/clears;
+;; Thread A still sees its fallback error until Thread A itself clears it.
+(def- fb-a-actor ((parent any) (g i64)) -> i64 (!io !ffi !actors)
+  (wr! (pv) 24 1)
+  (let* ((rc (fg/session-enter! g 99999))
+         (e1 (fg/last-error-text g))
+         (uid (tid-of g)))
+    (send parent (list 'ready rc e1 uid))
+    (let* ((_go (recv))
+           (e2 (fg/last-error-text g)))
+      (fg/clear-error! g)
+      (let ((e3 (fg/last-error-text g)))
+        (send parent (list 'done e2 e3))
+        0))))
+
+(def- t-fallback-owner-mt () -> i64 (!io !ffi !actors)
+  (let ((me (self))
+        (g (fg/guard-open-with (counting))))
+    (ok! "fb-mt: guard opened" (fx> g 0))
+    (wr! (pv) 0 0)
+    (wr! (pv) 24 0)
+    (let* ((a (spawn fb-a-actor (list me g)))
+           (m1 (recv))
+           (rc (nth 1 m1))
+           (e1 (nth 2 m1))
+           (uid-a (nth 3 m1)))
+      (same "fb-mt: A enter returned -3" rc -3)
+      (ok! "fb-mt: A got positive monotonic tid" (fx> uid-a 0))
+      (same "fb-mt: A saw fallback error after fail" e1 (no-rec))
+      (same "fb-mt: B does not read A fallback error" (fg/last-error-text g) "")
+      (let ((hb (fg/session-create! g 4321 nil)))
+        (ok! "fb-mt: B create succeeds" (fx> hb 0))
+        (same "fb-mt: B enter/leave succeeds" (list (fg/session-enter! g hb) (fg/session-leave! g)) '(4321 0))
+        (fg/clear-error! g)
+        (same "fb-mt: B sees empty error" (fg/last-error-text g) "")
+        (same "fb-mt: B destroy succeeds" (fg/session-destroy! g hb) 4321))
+      (send a 'go)
+      (let* ((m2 (recv))
+             (e2 (nth 1 m2))
+             (e3 (nth 2 m2)))
+        (same "fb-mt: A still sees fallback error after B succeeded" e2 (no-rec))
+        (same "fb-mt: A cleared its own fallback error" e3 "")))
+    0))
+
+;; Two real threads without a record both report an error. The first one learns that its error was replaced, never "", and
+;; clearing one thread's error leaves the other's. Thread A follows orders: fail, read, clear, or record (get a record).
+(def- lost-a-actor ((parent any) (g i64)) -> i64 (!io !ffi !actors)
+  (let ((op (recv)))
+    (cond ((equal op 'fail) (progn (wr! (pv) 24 1) (fg/session-enter! g 99999)))
+          ((equal op 'clear) (fg/clear-error! g))
+          ((equal op 'record) (progn (fg/fork-prepare! g) (fg/fork-parent! g)))
+          (t 0))
+    (send parent (fg/last-error-text g))
+    (if (equal op 'record) 0 (lost-a-actor parent g))))
+(def- ask ((a any) (op sym)) -> any (!io !ffi !actors) (progn (send a op) (recv)))
+
+(def- t-fallback-replaced () -> i64 (!io !ffi !actors)
+  (let* ((g (fg/guard-open-with (counting))) (a (spawn lost-a-actor (list (self) g))))
+    (wr! (pv) 0 0)
+    (same "replaced: A starts without an error" (ask a 'read) "")
+    (same "replaced: A fails" (ask a 'fail) (no-rec))
+    (wr! (pv) 24 1)
+    (same "replaced: B fails" (list (fg/session-enter! g 99999) (fg/last-error-text g)) (list -3 (no-rec)))
+    (same "replaced: A reads the fixed text" (ask a 'read) (replaced))
+    (same "replaced: A fails again" (ask a 'fail) (no-rec))
+    (same "replaced: now B's error is replaced" (fg/last-error-text g) (replaced))
+    (fg/clear-error! g)
+    (same "replaced: B clears only its own" (list (fg/last-error-text g) (ask a 'read)) (list "" (no-rec)))
+    (wr! (pv) 24 1)
+    (same "replaced: B fails again" (list (fg/session-enter! g 99999) (ask a 'read)) (list -3 (replaced)))
+    (same "replaced: A clears only its own" (list (ask a 'clear) (fg/last-error-text g)) (list "" (no-rec)))
+    (same "replaced: A fails a third time" (ask a 'fail) (no-rec))
+    (fg/clear-error! g)
+    (wr! (pv) 24 1)
+    (same "replaced: B replaces it" (fg/session-enter! g 99999) -3)
+    (wr! (pv) 0 g)
+    (same "replaced: a new record keeps A's text" (ask a 'record) (replaced))
+    (same "replaced: B is unaffected" (fg/last-error-text g) (no-rec))
+    (same "replaced: B's error is replaced before a fork" (progn (wr! g 96 (fx+ 1 (tid-of g))) (fg/last-error-text g)) (replaced))
+    (wr! (pv) 24 1)
+    (in-child "replaced: busy child" (lambda () (same "replaced: busy child's text" (fg/last-error-text g) (init))))
+    (in-child "replaced: ready child"
+      (lambda () (same "replaced: ready child starts clean" (list (fg/guard-state g) (fg/last-error-text g)) '(ready ""))))
+    (wr! (pv) 0 0)))
+
+;; M1b: parent sets the fallback error word and forks a ready child; child starts clean before its first call while parent
+;; retains its own fallback error.
+(def- t-fallback-fork-clean () -> i64 (!io !ffi)
+  (let* ((o (own! (counting) nil)) (g (own-g o)))
+    (wr! (pv) 24 1)
+    (same "fb-fork: parent fallback enter" (fg/session-enter! g 99999) -3)
+    (same "fb-fork: parent fallback text" (fg/last-error-text g) (no-rec))
+    (ok! "fb-fork: parent fallback owner set" (fx> (rd g 96) 0))
+    (in-child "fallback cleared across fork"
+      (lambda ()
+        (progn
+          (same "fb-fork: child state ready" (fg/guard-state g) 'ready)
+          (same "fb-fork: child word cleared" (rd g 24) 0)
+          (same "fb-fork: child owner cleared" (rd g 96) 0)
+          (same "fb-fork: child empty error before first call" (fg/last-error-text g) "")
+          (idle "fb-fork child" o 2))))
+    (same "fb-fork: parent still sees fallback error" (fg/last-error-text g) (no-rec))
+    (fg/clear-error! g)
+    (same "fb-fork: parent cleared fallback error" (fg/last-error-text g) "")
+    (same "fb-fork: parent state ready" (fg/guard-state g) 'ready)
+    (ok! "fb-fork: parent stamp current" (fg/stamp-current? g (own-stamp o)))
+    (same "fb-fork: parent deletes pin" (list (fg/pin-delete! g (own-pin o)) (rd (sh) 8) (rd (sh) 16)) (list 1 1 (own-buf o)))
+    (same "fb-fork: parent ends session" (fg/session-destroy! g (own-h o)) (own-buf o))
+    (wr! (pv) 0 0)
+    (x-close (own-in o))
+    (x-close (own-out o))
+    (x-munmap (own-buf o) 4096)
+    0))
+
+;; M3: session-id and op-seq counters refuse cleanly at their explicit upper bounds without wrapping negative or reusing.
+;; t-op-seq-reserve covers the numbers that create keeps for destroy.
+(def- t-seq-bounds () -> i64 (!io !ffi)
+  (let ((g (fg/guard-open)))
+    (wr! g 40 9007199254740990)
+    (let ((h-last (fg/session-create! g 101 nil)))
+      (ok! "create at limit succeeds with positive fixnum handle" (and (fx> h-last 0) (fx<= h-last 1152921504606846975)))
+      (same "seq reached exact limit" (rd g 40) 9007199254740991)
+      (same "create past limit refused" (list (fg/session-create! g 102 nil) (fg/last-error-text g) (rd g 40) (free-locks g)) (list 0 (exhausted) 9007199254740991 '(0 0)))
+      (same "create-begin past limit refused" (list (fg/session-create-begin! g nil) (fg/last-error-text g) (free-locks g)) (list -1 (exhausted) '(0 0)))
+      (same "destroy last handle" (fg/session-destroy! g h-last) 101)
+      (same "exhausted counter never reuses after destroy" (list (fg/session-create! g 103 nil) (fg/last-error-text g) (rd g 40)) (list 0 (exhausted) 9007199254740991)))
+    (wr! g 40 -1)
+    (same "negative seq refused" (list (fg/session-create! g 104 nil) (fg/last-error-text g) (rd g 40)) (list 0 (exhausted) -1))
+    (wr! g 40 10)
+    (let ((tok (fg/session-create-begin! g nil)))
+      (ok! "begin before mid-window exhaustion" (fx>= tok 64))
+      (wr! g 40 9007199254740991)
+      (same "finish refuses when seq hit limit mid-window" (list (fg/session-create-finish! g tok 105 nil) (fg/last-error-text g) (free-locks g)) (list 0 (exhausted) '(0 0))))
+    (wr! g 40 10)
+    (wr! g 80 18014398509481981)
+    (let ((h-max (fg/session-create! g 106 nil)))
+      (ok! "create with 2 op-seq left succeeds" (fx> h-max 0))
+      (same "op-seq advanced leaving 1 reserved for destroy" (rd g 80) 18014398509481982)
+      (same "create with 1 op-seq left refused" (list (fg/session-create! g 107 nil) (fg/last-error-text g) (rd g 80) (free-locks g)) (list 0 (exhausted) 18014398509481982 '(0 0)))
+      (same "create-begin with 1 op-seq left refused" (list (fg/session-create-begin! g nil) (fg/last-error-text g) (free-locks g)) (list -1 (exhausted) '(0 0)))
+      (same "session created at max permitted op-seq destroys cleanly" (list (fg/session-destroy! g h-max) (rd g 80) (free-locks g)) '(106 18014398509481983 (0 0))))
+    (wr! g 40 10)
+    (wr! g 80 10)
+    (let ((tok2 (fg/session-create-begin! g nil)))
+      (ok! "begin before mid-window op-seq exhaustion" (fx>= tok2 64))
+      (wr! g 80 18014398509481983)
+      (same "finish refuses when op-seq hit limit mid-window" (list (fg/session-create-finish! g tok2 108 nil) (fg/last-error-text g) (free-locks g)) (list 0 (exhausted) '(0 0))))
+    (wr! g 40 10)
+    (wr! g 80 10)
+    (let ((h (fg/session-create! g 109 nil)))
+      (ok! "session for op-seq exhausted destroy check" (fx> h 0))
+      (wr! g 80 18014398509481983)
+      (same "create-begin refuses when op-seq exhausted" (list (fg/session-create-begin! g nil) (fg/last-error-text g) (free-locks g)) (list -1 (exhausted) '(0 0)))
+      (same "destroy-begin refuses when op-seq exhausted" (list (fg/session-destroy-begin! g h) (fg/last-error-text g) (free-locks g)) (list -3 (exhausted) '(0 0))))
+    0))
+
+;; Every session that was created can be destroyed, however few operation numbers are left. left is how many there are, and
+;; made is how many of tries sessions can be created.
+(def- some-positive ((hs (list i64)) (n i64)) -> i64
+  (if (null hs) n (some-positive (cdr hs) (if (fx> (car hs) 0) (fx+ n 1) n))))
+(def- destroy-each ((g i64) (hs (list i64)) (n i64)) -> i64 !ffi
+  (cond ((null hs) n) ((fx<= (car hs) 0) (destroy-each g (cdr hs) n))
+        (t (destroy-each g (cdr hs) (if (fx> (fg/session-destroy! g (car hs)) 0) (fx+ n 1) n)))))
+(def- op-seq-left ((left i64) (tries i64) (made i64)) -> i64 (!io !ffi)
+  (let ((g (fg/guard-open)) (label (cat "op-seq with " (str left) " left")))
+    (wr! g 80 (fx- 18014398509481983 left))
+    (let ((hs (fill-sessions g tries nil)))
+      (same (cat label ": sessions created") (some-positive hs 0) made)
+      (same (cat label ": text") (fg/last-error-text g) (if (fx= made tries) "" (exhausted)))
+      (same (cat label ": locks are free") (free-locks g) '(0 0))
+      (same (cat label ": all of them can be destroyed") (destroy-each g hs 0) made)
+      (same (cat label ": numbers used") (rd g 80) (fx+ (fx- 18014398509481983 left) (fx* 2 made))))))
+(def- t-op-seq-reserve () -> i64 (!io !ffi)
+  (progn
+    (op-seq-left 1 2 0) (op-seq-left 2 2 1) (op-seq-left 3 2 1) (op-seq-left 4 2 2) (op-seq-left 5 3 2)
+    (op-seq-left 127 64 63) (op-seq-left 128 64 64)))
+
+;; Creates up to n more pthread keys and returns those that it got, last one first.
+(def- take-keys ((n i64) (acc (list i64))) -> (list i64) !ffi
+  (if (or (fx= n 0) (not (fx= (x-key-create (fx+ (pv) 192) 0) 0))) acc (take-keys (fx- n 1) (cons (ffi-read-u32 (pv) 192) acc))))
+(def- drop-keys ((n i64) (keys (list i64))) -> i64 !ffi
+  (if (fx= n 0) 0 (progn (x-key-delete (car keys)) (drop-keys (fx- n 1) (cdr keys)))))
+
+;; An open that finds only left free keys fails when that is below 2, and all of them are free again afterwards.
+(def- keys-left ((left i64)) -> i64 (!io !ffi)
+  (in-child (cat (str left) " keys left")
+    (lambda ()
+      (let ((keys (take-keys 5000 nil)))
+        (ok! "some keys were free" (fx> (len keys) 64))
+        (drop-keys left keys)
+        (same "open fails three times" (list (fg/guard-open) (fg/guard-open-with (counting)) (fg/guard-open)) '(0 0 0))
+        (same "every key is still free" (len (take-keys 5000 nil)) left)
+        (drop-keys 2 (cdr (cdr keys)))
+        (ok! "open works with 2 keys" (fx> (fg/guard-open) 0))
+        (same "and uses both" (len (take-keys 5000 nil)) 0)))))
+(def- t-key-leak () -> i64 (!io !ffi) (progn (keys-left 0) (keys-left 1)))
+
+;; Bytes in use in the C heap (uordblks of mallinfo2), or -1 when they cannot be read. mallinfo2 returns a struct through a
+;; hidden pointer, which is an ordinary first argument only on x86-64.
+(def- heap-bytes () -> i64 !ffi
+  (let ((f (libc "mallinfo2")))
+    (if (or (= f 0) (not (fx= (x-uname (fx+ (pv) 1024)) 0)) (not (equal (ffi-read-cstr (fx+ (pv) 1284) 65) "x86_64")))
+      -1
+      (progn (call-c-fn (c-fn (c-ptr) -> c-ptr) f (fx+ (pv) 1024)) (rd (pv) 1080)))))
+
+;; A thread with neither a record nor a thread id in a process with many pthread keys, where the first pthread_setspecific
+;; of a key allocates. All refusals in its busy child leave both of its keys unset and the C heap as it was.
+(def- t-many-keys ((label str) (handlers bool)) -> i64 (!io !ffi)
+  (in-child label
+    (lambda ()
+      (progn
+        (ok! (cat label ": other keys") (fx= (len (take-keys 100 nil)) 100))
+        (let ((g (fg/guard-open-with (counting))) (before (calls)))
+          (ok! (cat label ": the guard's keys come after them") (and (fx> (ffi-read-u32 g 32) 64) (fx> (ffi-read-u32 g 104) 64)))
+          (wr! (pv) 0 (if handlers g 0))
+          (lock-elsewhere! (fg/guard-runtime-lock g))
+          (wr! (pv) 24 1)
+          (in-child (cat label ", busy child")
+            (lambda ()
+              (let* ((made (calls)) (h0 (heap-bytes)) (h1 (heap-bytes)) (e0 (fg/last-error g)) (rc (fg/session-enter! g 129)) (e1 (fg/last-error g))
+                     (rcs (list (fg/session-create! g 5 nil) (fg/session-create-begin! g t) (fg/session-create-finish! g 64 5 nil)
+                                (fg/session-create-abort! g 64) (fg/session-destroy! g 129) (fg/session-destroy-finish! g 129)
+                                (fg/pin-new! g 9000 0) (fg/report-error! g -5 "ERR_RPC own text") (fg/clear-error! g)))
+                     (h2 (heap-bytes)))
+                (same "state" (fg/guard-state g) 'busy)
+                (same "enter" rc -3)
+                (same "texts" (list (ffi-read-cstr e0 512) (ffi-read-cstr e1 512)) (list (init) (closed)))
+                (same "other refusals" rcs '(0 -1 0 -3 -3 -3 0 -5 0))
+                (same "clear leaves the busy text" (fg/last-error-text g) (init))
+                (same "no record and no thread id were stored" (list (x-getspecific (ffi-read-u32 g 32)) (x-getspecific (ffi-read-u32 g 104))) '(0 0))
+                (same "no malloc by the guard" (calls) made)
+                (if (fx< h0 0) (print "[SKIP] C heap size: mallinfo2 on x86-64 not found") nil)
+                (same "C heap in use" (list h1 h2) (list h0 h0)))))
+          (same (cat label ": the parent stored no record") (cadr (calls)) (cadr before)))))))
+
+;; A parent with an error text in its record forks during a create. The busy child starts with the busy text, with and
+;; without fork handlers, and so does a child of that child after it reported another text.
+(def- own-text ((label str) (g i64)) -> i64 (!io !ffi)
+  (progn
+    (same (cat label ": first text") (list (fg/guard-state g) (fg/last-error-text g)) (list 'busy (init)))
+    (same (cat label ": enter") (list (fg/session-enter! g 129) (fg/last-error-text g)) (list -3 (closed)))))
+(def- t-parent-text ((label str) (handlers bool)) -> i64 (!io !ffi)
+  (let* ((g (fg/guard-open)) (tok (fg/session-create-begin! g nil)) (mine "ERR_RPC parent text"))
+    (fg/report-error! g 0 mine)
+    (same (cat label ": the parent has a record") (fx= (x-getspecific (ffi-read-u32 g 32)) 0) nil)
+    (wr! (pv) 0 (if handlers g 0))
+    (in-child label
+      (lambda ()
+        (progn
+          (own-text label g)
+          (if handlers
+            (same "the inherited record has the busy text too" (ffi-read-cstr (fx+ 16 (x-getspecific (ffi-read-u32 g 32))) 512) (init))
+            nil)
+          (in-child (cat label ", second fork") (lambda () (own-text (cat label ", second fork") g))))))
+    (same (cat label ": the parent keeps its text") (fg/last-error-text g) mine)
+    (same (cat label ": abort") (list (fg/session-create-abort! g tok) (fg/last-error-text g)) (list 0 mine))
+    (wr! (pv) 0 0)))
+
+(def main () -> i64 (!io !ffi !actors)
+  (progn
+    (if (and (= (x-mmap (sh) 4096 3 1048609 -1 0) (sh)) (= (x-mmap (pv) 4096 3 1048610 -1 0) (pv))) nil (error "cannot map the test state"))
+    (register!)
+    (t-single) (t-idle)
+    (t-busy "runtime lock held" fg/guard-runtime-lock) (t-busy "start lock held" fg/guard-init-lock)
+    (t-in-call) (t-unregistered) (t-vulkan) (t-no-child)
+    (t-no-record "no memory for a record" 24) (t-no-record "record not installed" 40)
+    (t-kept-record) (t-overlap) (t-texts "malloc fails" 24) (t-texts "setspecific fails" 40)
+    (t-nested-fork) (t-vulkan-window) (t-op-identity) (t-fallback-fork-clean) (t-seq-bounds)
+    (t-op-seq-reserve) (t-key-leak)
+    (t-many-keys "many keys" t) (t-many-keys "many keys, no handlers" nil)
+    (t-parent-text "parent with a text" t) (t-parent-text "parent with a text, no handlers" nil)
+    (t-tid-reuse) (t-fallback-owner-mt) (t-fallback-replaced)
+    (print (cat "P1_FORK_GUARD_TEST_PASS " (str (rd (sh) 0)) " checks"))
+    0))
