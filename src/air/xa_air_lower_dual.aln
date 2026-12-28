@@ -304,7 +304,8 @@
   (let ((o (if (stringp fname) (xa-air-lam-owner fname) nil)))
     (if (and (stringp o) (equal (xa-air-l-dual-target (xa-sb-get-val o fn-sigs)) fname)) o fname)))
 ;; True when definition `d` is a dual-entry candidate: visible outside its module, neither the entry, a main
-;; definition nor a runtime hook, with an `f64` parameter guard or a single `f64` return guard, string parameter names,
+;; definition, a runtime hook nor an ACR hook stub of a Windows ACR build, with an `f64` parameter guard or a single
+;; `f64` return guard, string parameter names,
 ;; a worker name free both as a definition and as a parameter (the wrapper's call of the worker would reach the
 ;; parameter), no local binding of an f64 builtin name (xa-air-l-dual-shadow-p), and not an -O2 inlinable struct field
 ;; accessor (7c inlines those instead).
@@ -312,7 +313,7 @@
   (let ((nm (nth 0 d)) (rg (nth 7 d)))
     (and (stringp nm) (null (nth 5 d)) (not (equal nm tfn))
          (or (not (xa-sb-get-val nm locals)) (xa-sb-has-p nm exports))
-         (not (xa-air-l-cw-hook-name-p nm))
+         (not (xa-air-l-cw-hook-name-p nm)) (not (xa-acr-hook-stub-p nm cmod))
          (or (xa-air-l-dual-f64-p (nth 6 d)) (and (equal (nth 2 d) 1) (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))
              (and (xa-cmod-o2-p cmod) (not (xa-cmod-opt-size-p cmod)) (not (xa-cmod-out-obj-p cmod))
                   (xa-air-l-dual-tvec-p (nth 6 d) 0 nil)

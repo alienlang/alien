@@ -252,6 +252,14 @@
 ;; Return the optional multi-target options record from `mod` (`cflags` slot 9), or nil for stock static ELF64.
 (def xa-cmod-mt-opts (mod) (xa-nth-safe 9 (xa-cmod-cflags mod)))
 
+;; Return `mt-opts` with slot 9 (`acr-hooks`) set: a preemptive Windows ACR build, whose hook stubs stand for runtime routines.
+(def xa-mt-opts-with-acr-hooks (mo)
+  (list (xa-nth-safe 0 mo) (xa-nth-safe 1 mo) (xa-nth-safe 2 mo) (xa-nth-safe 3 mo) (xa-nth-safe 4 mo) (xa-nth-safe 5 mo)
+        (xa-nth-safe 6 mo) (xa-nth-safe 7 mo) (xa-nth-safe 8 mo) t))
+
+;; Return non-nil when `mod` replaces ACR hook stubs by their runtime routines (`mt-opts` slot 9).
+(def xa-cmod-acr-hooks-p (mod) (not (null (xa-nth-safe 9 (xa-cmod-mt-opts mod)))))
+
 ;; Return the active target descriptor for `mod` (defaulting to x86-64-linux when unset).
 (def xa-cmod-target-desc (mod)
   (let ((mo (xa-cmod-mt-opts mod)))

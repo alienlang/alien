@@ -827,7 +827,8 @@
         (alias '((def __acr_rt_signal_wait (x) !io (+ x 1)) (def main () !io __acr_rt_signal_wait))))
     (wac-edge (wac-read (wac-build same man o2)) "xfn_2" "xfn_1" 232 nil)
     (wac-reject-opt live man (cat bad "rt_acr_signal_wait") o2)
-    (wac-reject-opt dropped man "acr-coff: hook eliminated before rewrite: __acr_rt_signal_wait" o2)
+    ;; The optimizer would inline this stub, but the call reaches the hook, which Windows does not have.
+    (wac-reject-opt dropped man (cat bad "rt_acr_signal_wait") o2)
     (wac-reject-opt alias man "acr-pass: hook stub used as a first-class value" o2)
     (wac-reject-opt '((def main () !ffi (ffi-alloc-buf 16))) man (cat bad "rt_ffi_alloc_buf") o2)
     (wac-reject-opt '((def main () !ffi (ffi-read-bytes-into! (u8-vec-make 16 0) 0 0))) man
@@ -839,6 +840,198 @@
                       (def waiter (x) !io (if (< x 1) (__acr_rt_signal_wait x) (waiter (- x 1))))
                       (def main () (!io !ffi) (list (waiter 3) (ffi-alloc-buf 16))))
       man (cat bad "rt_acr_signal_wait, rt_ffi_alloc_buf") o2)))
+
+;; Hooks with their arity and capabilities: those with a Windows routine, then those without.
+(def- wac-hook-table ()
+  '(("link" 1 !actors) ("unlink" 1 !actors) ("spawn_link" 1 !actors) ("pid_alive" 1 !actors) ("try_send" 2 !actors) ("trap_exit" 1 !actors)
+    ("exit_signal" 2 !actors) ("demonitor" 1 !actors) ("make_ref" 0 !actors) ("recv_i64_vec" 1 !actors) ("recv_f64_vec" 1 !actors)
+    ("monotonic_ns" 1 !io) ("dns_local_only" 0 !io) ("dns_udp_bind" 2 !io) ("dns_udp_close" 1 !io) ("tcp_listen" 1 !io)
+    ("tcp_listen_reuseport" 1 !io) ("tcp_accept" 2 !io) ("tcp_connect" 3 !io) ("tcp_read" 3 !io) ("tcp_write" 3 !io) ("tcp_close" 1 !io)
+    ("tcp_peer_addr" 1 !io) ("tcp_owner_cas" 4 !io) ("tcp6_listen" 1 !io) ("tcp6_listen_reuseport" 1 !io) ("tcp6_connect" 3 !io)
+    ("udp_bind" 2 !io) ("udp_send_to" 5 !io) ("udp_recv_from" 3 !io) ("udp_recv_batch" 4 !io) ("udp_send_batch" 5 !io) ("udp_set_gro" 2 !io)
+    ("udp_send_gso" 6 !io) ("udp_recv_gro" 3 !io) ("udp_close" 1 !io) ("tcp_sendfile" 3 (!io !fs-ro))))
+(def- wac-hook-absent ()
+  '(("signal_arm" 0 !io) ("signal_wait" 1 !io) ("mbox_guard_selftest" 0 !actors) ("mon_count" 1 !actors) ("lid_seed" 1 !actors)
+    ("test_mon_fail" 1 !actors)))
+
+;; A stub of each hook that every inliner would take: it returns its first argument, or nil.
+(def- wac-hook-stubs (hs acc)
+  (if (null hs) (reverse acc)
+    (let ((ps (xa-air-l-take-n '(a b c d e f) (nth 1 (car hs)) nil)))
+      (wac-hook-stubs (cdr hs)
+        (cons (list 'def- (sym (cat "__acr_rt_" (car (car hs)))) ps (nth 2 (car hs)) (if (null ps) nil (car ps))) acc)))))
+
+;; A stub of each hook with float parameters, defined by df. Lowering that does not know the stub splits a public one in two and gives a
+;; private one an unboxed convention.
+(def- wac-hook-floats (df hs acc)
+  (if (null hs) (reverse acc)
+    (let ((ps (xa-air-l-take-n '((a f64) (b f64) (c f64) (d f64) (e f64) (f f64)) (nth 1 (car hs)) nil)))
+      (wac-hook-floats df (cdr hs)
+        (cons (list df (sym (cat "__acr_rt_" (car (car hs)))) ps '-> 'any (nth 2 (car hs)) (if (null ps) 1.5 '(f64+ a 1.5))) acc)))))
+
+;; One call of each hook.
+(def- wac-hook-calls (hs acc) (wac-hook-calls-on hs '(1 2 3 4 5 6) acc))
+(def- wac-hook-calls-on (hs args acc)
+  (if (null hs) (reverse acc)
+    (wac-hook-calls-on (cdr hs) args (cons (cons (sym (cat "__acr_rt_" (car (car hs)))) (xa-air-l-take-n args (nth 1 (car hs)) nil)) acc))))
+
+;; Stubs of the hooks and a main function that computes expr.
+(def- wac-hook-prog (hs expr) (xa-append-fast (wac-hook-stubs hs nil) (list (list 'def 'main nil '(!io !fs-ro !actors !try) expr))))
+
+;; main must call the routine of each hook exactly once, whatever the stub said.
+(def- wac-hook-edges (o hs main)
+  (if (null hs) t (progn (wac-edge o main (cat "rt_acr_" (car (car hs))) 232 nil) (wac-hook-edges o (cdr hs) main))))
+
+;; No routine of hs may be in an object.
+(def- wac-hook-none (syms hs)
+  (if (null hs) t
+    (progn (wac-check (not (has syms (cat "rt_acr_" (car (car hs))))) (cat "routine of a dead hook call: " (car (car hs)))) (wac-hook-none syms (cdr hs)))))
+
+(def- wac-hook-names (hs) (if (null hs) "" (cat "rt_acr_" (car (car hs)) (if (null (cdr hs)) "" ", ") (wac-hook-names (cdr hs)))))
+
+;; Compile up to the check for removed hooks. Without seal, stage 1 optimizes the stubs as ordinary functions, and the check refuses that.
+(def- wac-user-half (forms seal o2) (!jit !io !try)
+  (xa-acr-coff-user (xa-air-m4b-stage1-user-mt-fpc-on forms "all" t t o2 (xa-mt-opts-mk (xa-tgt-lookup "win64") t nil "" nil nil) seal "off" nil)))
+
+;; Every hook, dead and alive. A dead call leaves nothing behind, also of a hook that Windows lacks, and a live one is rewritten or
+;; refused by name. A program whose stubs kept their own bodies stays an error.
+(def- wac-hook-fates (man o2) (!jit !io !try)
+  (let* ((hs (wac-hook-table)) (no (wac-hook-absent)) (all (xa-append-fast hs no)) (n (+ 1 (len hs))) (bare "acr-coff: hook stubs were not sealed")
+         (dead-if (wac-hook-prog all (list 'if '(fx= 0 1) (cons 'list (wac-hook-calls all nil)) 7)))
+         (dead-err (wac-hook-prog all (cons 'progn (cons '(error "stop") (wac-hook-calls all nil)))))
+         (live (cons 'list (wac-hook-calls hs nil))) (one '(("udp_recv_from" 3 !io))) (inl '(+ 1 (__acr_rt_udp_recv_from 1 2 3)))
+         (unused '(progn (__acr_rt_udp_recv_from 1 2 3) 7)) (cut '(if (fx= 0 1) (__acr_rt_udp_recv_from 1 2 3) 7)))
+    (wac-hook-none (at (wac-read (wac-build dead-if man o2)) 1) all)
+    (wac-hook-none (at (wac-read (wac-build dead-err man o2)) 1) all)
+    (wac-hook-shapes (xa-acr-win-full-manifest) o2)
+    (wac-hook-edges (wac-read (wac-build (wac-hook-prog hs live) (xa-acr-win-full-manifest) o2)) hs (cat "xfn_" (str n)))
+    (wac-fails (cat "acr-coff: unsupported Windows user target: " (wac-hook-names (reverse no)))
+      (xa-try (lambda () (wac-build (wac-hook-prog no (cons 'list (wac-hook-calls no nil))) man o2))))
+    (wac-user-half (wac-hook-prog one inl) t o2)
+    (wac-user-half (wac-hook-prog one cut) t o2)
+    (wac-fails bare (xa-try (lambda () (wac-user-half (wac-hook-prog one inl) nil o2))))
+    (wac-fails bare (xa-try (lambda () (wac-user-half (wac-hook-prog one unused) nil o2))))
+    (wac-hook-split 'def hs no n o2)
+    (wac-hook-split 'def- hs no n o2)
+    (wac-hook-facts '(7 "text" nil 'lie (vec 7 8) 1.5 t (cons 1 2) (list 1)) o2)
+    (wac-hook-parallel hs o2)
+    (wac-hook-malformed all man o2)
+    ;; An unused result does not make a hook call removable.
+    (wac-edge (wac-read (wac-build (wac-hook-prog one unused) (xa-acr-win-full-manifest) o2)) "xfn_2" "rt_acr_udp_recv_from" 232 nil)))
+
+;; Stubs with the bodies of a constructor, a field accessor and a predicate, which -O2 expands in the source program.
+(def- wac-hook-shapes (man o2) (!jit !io !try)
+  (let ((o (wac-read (wac-build
+             '((def- __acr_rt_udp_bind ((host str) (port i64)) -> any !io (vec 7 host port))
+               (def- __acr_rt_tcp_peer_addr ((v vec)) -> any !io (vec-ref v 1))
+               (def- __acr_rt_tcp_close ((x any)) -> bool !io (and (vecp x) (and (fx= (vec-len x) 2) (eq (vec-ref x 0) 'q))))
+               (def- __acr_rt_udp_close ((v vec)) -> any !io (vec-ref v 1))
+               (def main () !io (let ((v (vec 1 2 3))) (list (__acr_rt_udp_bind "a" 0) (__acr_rt_tcp_peer_addr v) (__acr_rt_tcp_close v)
+                                                             (__acr_rt_udp_close (vec 1 2 3))))))
+             man o2))))
+    (wac-hook-edges o '(("udp_bind") ("tcp_peer_addr") ("tcp_close") ("udp_close")) "xfn_5")))
+
+;; Stubs with float parameters: main calls the routine and nothing else, and a hook that Windows lacks is refused by name.
+(def- wac-hook-split (df hs no n o2) (!jit !io !try)
+  (let ((prog (lambda (xs) (xa-append-fast (wac-hook-floats df xs nil)
+                             (list (list 'def 'main nil '(!io !fs-ro !actors) (cons 'list (wac-hook-calls-on xs '(1.5 2.5 3.5 4.5 5.5 6.5) nil))))))))
+    (wac-hook-edges (wac-read (wac-build (funcall prog hs) (xa-acr-win-full-manifest) o2)) hs (cat "xfn_" (str n)))
+    (wac-fails (cat "acr-coff: unsupported Windows user target: " (wac-hook-names (reverse no)))
+      (xa-try (lambda () (wac-build (funcall prog no) (xa-acr-win-full-manifest) o2))))))
+
+;; Stubs with a constant body. Each of the two branches on the kind of the result calls another hook, and both must survive, or the
+;; compiler believed the constant. So must the result itself.
+(def- wac-hook-facts (bodies o2) (!jit !io !try)
+  (if (null bodies) t
+    (let ((o (wac-read (wac-build
+               (list (list 'def- '__acr_rt_monotonic_ns '(x) '!io (car bodies)) '(def- __acr_rt_make_ref () !actors nil) '(def- __acr_rt_unlink (p) !actors p)
+                     '(def- __acr_rt_pid_alive (p) !actors t) '(def- __acr_rt_udp_close (x) !io x)
+                     (list 'def 'main nil '(!io !actors)
+                       (list 'let '((v (__acr_rt_monotonic_ns 1)))
+                         (list 'list (list 'if (list 'equal 'v (car bodies)) '(__acr_rt_make_ref) '(__acr_rt_unlink 1))
+                           '(if (or (fixnump v) (stringp v) (null v) (symbolp v)) (__acr_rt_pid_alive 1) (__acr_rt_udp_close v))))))
+               (xa-acr-win-full-manifest) o2))))
+      (wac-hook-edges o '(("monotonic_ns") ("make_ref") ("unlink") ("pid_alive") ("udp_close")) "xfn_6")
+      (wac-hook-facts (cdr bodies) o2))))
+
+;; Public functions pad<i> to pad<n>, each with a call of the next. A private one with a known argument would keep -O2 sequential.
+(def- wac-pads (i n acc)
+  (if (> i n) acc
+    (wac-pads (+ i 1) n (cons (list 'def (sym (cat "pad" (str i))) '(x) (list 'if '(> x 9) 'x (if (= i n) 'x (list (sym (cat "pad" (str (+ i 1)))) 'x)))) acc))))
+
+;; A program that is large enough for the parallel front half, which lowers and seals in chunks, must be sealed as well.
+(def- wac-hook-parallel (hs o2) (!jit !io !try)
+  (let* ((live (cons 'list (wac-hook-calls-on hs '(1.5 2.5 3.5 4.5 5.5 6.5) nil)))
+         (forms (xa-append-fast (wac-hook-floats 'def hs nil) (xa-append-fast (wac-pads 0 180 nil) (list (list 'def 'main nil '(!io !fs-ro !actors) (list 'list '(pad0 1) live))))))
+         (s1 (xa-air-m4b-stage1-user-mt-fpc-on forms "all" t t o2 (xa-mt-opts-mk (xa-tgt-lookup "win64") t nil "" nil nil) t "off" nil)) (mod (nth 2 s1)))
+    (wac-check (and (>= (xa-list-len (xa-cmod-xcmfunord mod)) 160) (null (xa-air-wproof-module-proposals-p mod)) (null (xa-cmod-caps mod))) "front half not parallel")
+    (wac-hook-edges (wac-read (wac-build forms (xa-acr-win-full-manifest) o2)) hs (cat "xfn_" (str (+ (len hs) 182))))))
+
+;; For each hook, a stub without its capability and one with a parameter too many, each called alive and in dead code. All are refused
+;; before anything can inline them. A malformed stub that nothing can reach is not in the way.
+(def- wac-hook-malformed (hs man o2) (!jit !io !try)
+  (if (null hs) t
+    (let* ((h (car hs)) (f (sym (cat "__acr_rt_" (car h)))) (n (nth 1 h)) (ps (xa-air-l-take-n '(a b c d e f) n nil)) (args (xa-air-l-take-n '(1 2 3 4 5 6) n nil))
+           (pure (list 'def- f ps 7)) (wide (list 'def- f (cons 'z ps) (nth 2 h) 7)) (bad (cat "acr-pass: hook stub __acr_rt_" (car h)))
+           (main (lambda (call) (list 'def 'main nil '(!io !fs-ro !actors) call))) (dead (lambda (call) (list 'if '(fx= 0 1) call 7))))
+      (wac-reject-opt (list pure (funcall main (cons f args))) man (cat bad " must declare !") o2)
+      (wac-reject-opt (list pure (funcall main (funcall dead (cons f args)))) man (cat bad " must declare !") o2)
+      (wac-reject-opt (list wide (funcall main (cons f (cons 0 args)))) man (cat bad " takes " (str (+ n 1)) " parameter(s), expected " (str n)) o2)
+      (wac-reject-opt (list wide (funcall main (funcall dead (cons f (cons 0 args))))) man (cat bad " takes " (str (+ n 1)) " parameter(s), expected " (str n)) o2)
+      (if (null (cdr hs)) (wac-read (wac-build (list pure (list 'def- 'unused ps (cons f ps)) (funcall main 7)) man o2)) t)
+      (wac-hook-malformed (cdr hs) man o2))))
+
+;; The function of the only hook in one after stage 1, with or without the seal.
+(def- wac-hook-fn (one seal) (!jit !io !try)
+  (let ((s1 (xa-air-m4b-stage1-user-mt-fpc-on (wac-hook-prog one (cons 'list (wac-hook-calls one nil))) "all" t t nil
+              (xa-mt-opts-mk (xa-tgt-lookup "win64") t nil "" nil nil) seal "off" nil)))
+    (get (car (xa-air-v-build-fn-map (xa-air-mod-funcs (nth 4 s1)) (map) nil)) (cat "__acr_rt_" (car (car one))))))
+
+;; The names of the program that look like parts of a stub are those that are left when unused functions are gone.
+(def- wac-own-names () (!jit !io !try)
+  (let* ((s1 (xa-air-m4b-stage1-user-mt-fpc-on
+               '((def- __acr_rt_make_ref () !actors nil) (def- __air_lam___acr_rt_make_ref_8 (x) x) (def- __air_lam___acr_rt_make_ref_9 (x) x)
+                 (def main () !actors (list (__acr_rt_make_ref) (__air_lam___acr_rt_make_ref_8 1))))
+               "all" t t nil (xa-mt-opts-mk (xa-tgt-lookup "win64") t nil "" nil nil) t "off" nil))
+         (attr (cdr (xa-acr-seal-attr (nth 2 s1)))))
+    (wac-check (and (equal (map-keys (car attr)) '("__acr_rt_make_ref")) (equal (map-keys (cdr attr)) '("__air_lam___acr_rt_make_ref_8")))
+      "names of the program that look like parts of a stub")))
+
+;; Only the exact call of the right routine counts as sealed: not another routine, a second call, other operands, another result or a body
+;; of the stub. A live hook without a call needs that, and a stub that lowering split is refused.
+(def- wac-seal () (!jit !io !try)
+  (let* ((one '(("tcp_peer_addr" 1 !io))) (hk (xa-acr-p-hook-info "m/__acr_rt_tcp_peer_addr")) (fn (car (xa-acr-p-seal-hooks (list (wac-hook-fn one nil)) (put (map) "__acr_rt_tcp_peer_addr" t) (map) nil)))
+         (b (vec-ref (xa-air-fn-blocks fn) 0)) (call (vec-ref (xa-air-blk-insts b) 0))
+         (with (lambda (insts term) (xa-air-mk-fn "f" (xa-air-fn-params fn) '("val") 0 0
+                                      (vec (xa-air-mk-blk 0 "entry" (xa-air-fn-params fn) insts term nil)) nil nil nil nil)))
+         (tail (lambda (nm) (funcall with (vec) (xa-air-mkt2 "tailcall.rt" (list 'imm-sym nm) '(var "a") nil nil))))
+         (args (lambda (xs) (funcall with (vec (xa-air-mk-inst (xa-air-inst-dsts call) "call.rt" (cons (list 'imm-sym (car hk)) xs) nil nil nil)) (xa-air-blk-term b))))
+         (bare (wac-hook-fn one nil)) (nm "__acr_rt_tcp_peer_addr") (live (put (map) nm t)))
+    (wac-check (and (xa-acr-p-sealed-hook-p (wac-hook-fn one t) hk) (xa-acr-p-sealed-hook-p fn hk) (xa-acr-p-sealed-hook-p (funcall tail (car hk)) hk))
+      "sealed hook not recognized")
+    (wac-check (not (or (xa-acr-p-sealed-hook-p (wac-hook-fn one nil) hk) (xa-acr-p-sealed-hook-p (funcall tail "rt_acr_tcp_close") hk)
+                        (xa-acr-p-sealed-hook-p fn (xa-acr-p-hook-info "__acr_rt_tcp_close"))
+                        (xa-acr-p-sealed-hook-p (funcall with (vec call call) (xa-air-blk-term b)) hk)
+                        (xa-acr-p-sealed-hook-p (funcall with (vec call) (xa-air-mkt1 "trap" '(imm-sym "user") nil nil)) hk)
+                        (xa-acr-p-sealed-hook-p (funcall with (vec) (xa-air-blk-term b)) hk)
+                        (xa-acr-p-sealed-hook-p (funcall args nil) hk) (xa-acr-p-sealed-hook-p (funcall args '((var "b"))) hk)
+                        (xa-acr-p-sealed-hook-p (funcall args '((imm-i 1))) hk) (xa-acr-p-sealed-hook-p (funcall args '((var "a") (var "a"))) hk)
+                        (xa-acr-p-sealed-hook-p (funcall with (vec call) (xa-air-mkt1 "ret" '(var "a") nil nil)) hk)))
+      "stub with a body of its own taken for a sealed one")
+    (wac-check (and (xa-acr-p-sealed-hook-p (funcall args '((var "a"))) hk) (xa-acr-coff-check-dropped (list fn) (map) live)
+                    (xa-acr-coff-check-dropped (list bare) live live) (xa-acr-coff-check-dropped (list bare) (map) (map)))
+      "sealed, called or unreachable hook refused")
+    (wac-fails (cat "acr-coff: hook eliminated before rewrite: " nm) (xa-try (lambda () (xa-acr-coff-check-dropped (list bare) (map) live))))
+    ;; A part of a sealed stub is refused by its name, unless the program itself defines a function of that name.
+    (let* ((part (cat "__air_lam_" nm "_f64")) (parts (list (xa-air-mk-fn part (xa-air-fn-params fn) '("val") 0 0 (xa-air-fn-blocks fn) nil nil nil nil))))
+      (wac-fails "acr-pass: hook stub was split before sealing: " (xa-try (lambda () (xa-acr-p-seal-hooks parts live (map) nil))))
+      (wac-check (equal (xa-acr-p-seal-hooks parts live (put (map) part t) nil) parts) "function of the program taken for a part of a stub")
+      ;; A stub that was not sealed is an ordinary function, and so are its parts.
+      (wac-check (equal (xa-acr-p-seal-hooks (cons bare parts) (map) (map) nil) (cons bare parts)) "stub sealed that was not to be"))
+    (wac-own-names)
+    (wac-check (and (xa-acr-p-hook-rt-p "rt_acr_udp_close") (not (xa-acr-p-hook-rt-p "rt_acr_foo/__acr_rt_udp_close"))
+                    (not (xa-acr-p-hook-rt-p "rt_acr_/__acr_rt_udp_close")) (not (xa-acr-p-hook-rt-p "rt_acr_sleep")) (not (xa-acr-p-hook-rt-p nil)))
+      "name that is not a routine of a hook taken for one")))
 
 ;; Exercise the same disallowed hook and I/O behind an unreachable helper. Neither should prevent
 ;; compiling the live loop or leak into the resolved object. No Windows program runs in this suite.
@@ -3276,6 +3469,9 @@
     (xa-win64-acr-cfg-cases)
     (wac-object man nil)
     (wac-object man t)
+    (wac-hook-fates man nil)
+    (wac-hook-fates man t)
+    (wac-seal)
     (wac-many-quotes 128 man)
     (wac-overlay man)
     (wac-full-air)

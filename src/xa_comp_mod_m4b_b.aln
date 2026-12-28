@@ -225,7 +225,7 @@
     (if (xa-air-err-p lr)
       lr
       (let* ((hfuncs0 (car (cdr lr)))
-             (hfuncs (if (or (stringp tattr) (pairp tattr)) (xa-obj-add-fn-attr-fns hfuncs0 tattr nil) hfuncs0))
+             (hfuncs (if (null tattr) hfuncs0 (xa-obj-tag-fns hfuncs0 tattr)))
              (chunk-data (cdr (cdr lr)))
              (data-kinds (xa-air-h2l-build-data-kinds chunk-data (map)))
              (rl (xa-air-par-vhl-list-on hfuncs data-kinds nil nil on-p nil)))
@@ -238,8 +238,9 @@
   (xa-air-m4b-stage1-user-mt-fpc forms caps-str shk pure o2 mt-opts preempt-p nil))
 ;; `xa-air-m4b-stage1-user-mt-opts` threading an explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for CLI fallback).
 ;; `xa-air-m4b-stage1-user-mt-fpc` with optional inline opt-notes (`on-p`): attaches mid-end `ev` to `cmod0b`.
-(def xa-air-m4b-stage1-user-mt-fpc-on (forms caps-str shk pure o2 mt-opts preempt-p fp-contract on-p) (!jit !io !try)
-  (let* ((cmod00 (if (null mt-opts)
+(def xa-air-m4b-stage1-user-mt-fpc-on (forms caps-str shk pure o2 mt-opts0 preempt-p fp-contract on-p) (!jit !io !try)
+  (let* ((mt-opts (if (and preempt-p (pairp mt-opts0) (xa-tgt-win64-abi-p (nth 0 mt-opts0))) (xa-mt-opts-with-acr-hooks mt-opts0) mt-opts0))
+         (cmod00 (if (null mt-opts)
                    (xa-xao-cmod-fp-contract-mode (xa-air-prep-cmod-opts forms caps-str shk nil pure o2 nil nil t) fp-contract)
                    (xa-xao-cmod-fp-contract-mode
                      (xa-air-prep-cmod-core-otel forms caps-str shk nil pure o2 nil nil t (xa-air-cli-tc-mode) nil nil mt-opts (xa-cli-otel-p))
@@ -250,7 +251,7 @@
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))
-         (tattr (let ((ta (xa-tgt-air-attr (if (pairp mt-opts) (nth 0 mt-opts) nil)))) (if (and (xa-ffi-has-foreign-entry-p cmod0) (not (equal ta "tgt-wasm"))) (cons ta "ffi-lib") ta)))
+         (tattr (let ((ta (xa-tgt-air-attr (if (pairp mt-opts) (nth 0 mt-opts) nil)))) (cond ((xa-cmod-acr-hooks-p cmod0) (xa-acr-seal-attr cmod0)) ((and (xa-ffi-has-foreign-entry-p cmod0) (not (equal ta "tgt-wasm"))) (cons ta "ffi-lib")) (t ta))))
          (verify-p (or sb (not (null (xa-cmod-caps cmod0)))))
          (par-p (and (null sb) (null verify-p) (fx>= n-f0 160) (null (xa-air-wproof-module-proposals-p cmod0))))
          (res-pr

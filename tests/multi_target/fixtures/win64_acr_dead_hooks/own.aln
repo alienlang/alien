@@ -1,0 +1,36 @@
+;;; tests/multi_target/fixtures/win64_acr_dead_hooks/own.aln -- hook stubs of the program itself, which the optimizer would like to inline
+;;; Nothing here keeps a stub apart from its caller: each body is a constant, an argument or a constructor, and every result a lie. A Windows
+;;; call must reach the runtime routine all the same, or its caller would act on the lie.
+;;; Usage: compile with alien --acr --target win64; win64_parity/win64_acr_dead_hooks_parity_test.aln knows the output.
+
+(def- __acr_rt_udp_bind (host port) !io (list host port))
+(def- __acr_rt_udp_send_to (fd host port data timeout-ms) !io 'lie)
+(def- __acr_rt_udp_recv_from (fd max-bytes timeout-ms) !io nil)
+(def- __acr_rt_udp_close (fd) !io fd)
+;; Shaped like a constructor, which -O2 expands in the source program.
+(def- __acr_rt_tcp_peer_addr ((fd i64)) -> any !io (vec 7 fd))
+(def- __acr_rt_monotonic_ns (x) !io x)
+(def- __acr_rt_make_ref () !actors nil)
+;; Windows has no such routine, and this call is dead.
+(def- __acr_rt_signal_wait (x) !io x)
+
+;; The suite replaces this line by a chain of functions that is long enough for the parallel front half of the compiler.
+(def- padding (x) (+ x 1))
+
+;; The result of the close is not used, so an inliner that trusts the stub would drop the call.
+(def- close-quietly (fd) !io (progn (__acr_rt_udp_close fd) 'closed))
+
+(def xa-cli-main () (!io !actors)
+  (let* ((a (__acr_rt_udp_bind "127.0.0.1" 0)) (fd (car a)))
+    (if (fx= 0 1) (__acr_rt_signal_wait 5) nil)
+    (print "bound" (fx> (cdr a) 0))
+    (print "sent" (__acr_rt_udp_send_to fd "127.0.0.1" (cdr a) "hello" 1000))
+    ;; The stub says that nothing ever arrives, which must not remove the branch below.
+    (let ((d (__acr_rt_udp_recv_from fd 64 5000))) (if (null d) (print "nothing") (print "received" (car d))))
+    (print "peer" (__acr_rt_tcp_peer_addr fd))
+    (print "clock" (fx> (__acr_rt_monotonic_ns 0) 0))
+    (print "reference" (not (null (__acr_rt_make_ref))))
+    (print (close-quietly fd) (__acr_rt_udp_send_to fd "127.0.0.1" (cdr a) "x" 0))
+    (print "padding" (padding 1))
+    (print "complete")
+    0))

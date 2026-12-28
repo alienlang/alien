@@ -1,0 +1,368 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_acr_dead_hooks_parity_test.aln -- ACR runtime calls in dead code on Windows x64
+;;; An --acr program for Windows used to be refused when the optimizer removed the last call of a runtime hook. These programs hold
+;;; such calls of every hook and of the dirty I/O calls, dead and alive, at -O1 and -O2:
+;;;   dead   every call is dead. It compiles, links and runs as on Linux, and its object holds none of the routines.
+;;;   large  dead.aln with enough functions for the parallel front half of the compiler, which optimizes each function alone.
+;;;   live   the same calls alive, beside dead ones. It does the same work as on Linux, and its object holds the routines.
+;;;   own    hook stubs of the program itself that an optimizer would inline. Each call reaches the runtime, not the stub.
+;;;   wide   own.aln with as many functions as large, all public, in a form that reaches the parallel front half at -O2 too.
+;;;   lies   more stubs of its own, with a float parameter and with constant bodies, called by deep tail calls, actors and pmap.
+;;;   mixed  a stub in a program with generic functions and newtypes, beside functions whose names look like parts of a stub.
+;;;   parts  stubs of two modules, one of which has a name that makes its stub look like a part of the other one.
+;;; Stubs that cannot stand for their routine must be refused at both levels, also in dead code, and accepted when only functions that
+;;; nothing calls refer to them, for an object and for printed AIR alike. The printed AIR of every hook, of the
+;;; libraries and of a program, must be the call of its routine, and no call of it may carry a fact about the result.
+;;; Counting results must take time in proportion to the size of a program: 12000 functions in a chain have three seconds.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_acr_dead_hooks_parity_test.aln [--no-skip]
+;;; Env and exit code: see tests/multi_target/win64_parity_harness.aln. A WIN64_LINK wrapper has to link synchronization.lib.
+
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_acr_dead_hooks")
+
+;; Lines of dead.aln and own.aln that `large` and `wide` replace.
+(def- padding-line () -> str "(def- padding ((x i64)) -> i64 (fx+ x 1))\n")
+(def- plain-padding-line () -> str "(def- padding (x) (+ x 1))\n")
+
+;; Functions pad<i> to pad<n>, each with a call of the next one, so that all of them are used.
+(def- chain ((i i64) (n i64)) -> str
+  (if (fx= i n) (cat "(def- pad" (str n) " ((x i64)) -> i64 (if (fx> x 1000) 0 (fx+ x 1)))\n")
+    (cat "(def- pad" (str i) " ((x i64)) -> i64 (if (fx> x 1000) " (str i) " (pad" (str (fx+ i 1)) " x)))\n" (chain (fx+ i 1) n))))
+
+;; The same without types, and public: a private function with a known argument would keep -O2 sequential.
+(def- plain-chain ((i i64) (n i64)) -> str
+  (if (fx= i n) (cat "(def pad" (str n) " (x) (if (> x 1000) 0 (+ x 1)))\n")
+    (cat "(def pad" (str i) " (x) (if (> x 1000) " (str i) " (pad" (str (fx+ i 1)) " x)))\n" (plain-chain (fx+ i 1) n))))
+
+;; Text with `line` replaced by `functions` and a `padding` that enters them, or "" when the line is gone. The suite uses chains of 240
+;; functions, more than the 160 that start the parallel front half.
+(def- widened ((text str) (line str) (functions str) (padding str)) -> str
+  (if (s/contains text line) (s/replace-all text line (cat functions padding)) ""))
+
+;; Text of a program.
+(def- source ((name str)) -> str !fs-ro (read-file (cat (fixtures) "/" name ".aln")))
+
+;; Put the programs into a directory of their own. False when dead.aln or own.aln has no line for the padding.
+(def- write-programs ((dir str)) -> bool (!fs !fs-ro !exec)
+  (let ((large (widened (source "dead") (padding-line) (chain 0 240) "(def- padding ((x i64)) -> i64 (pad0 x))\n"))
+        (wide (s/replace-all (widened (source "own") (plain-padding-line) (plain-chain 0 240) "(def padding (x) (pad0 x))\n") "(def- " "(def ")))
+    (sh/mkdir-p dir)
+    (write-file (cat dir "/dead.aln") (source "dead"))
+    (write-file (cat dir "/live.aln") (source "live"))
+    (write-file (cat dir "/own.aln") (source "own"))
+    (write-file (cat dir "/lies.aln") (source "lies"))
+    (write-file (cat dir "/mixed.aln") (mixed-source))
+    (write-file (cat dir "/parts.aln") (parts-source))
+    (write-file (cat dir "/every.aln") (every-source))
+    (write-file (cat dir "/large.aln") large)
+    (write-file (cat dir "/wide.aln") wide)
+    (not (or (equal large "") (equal wide "")))))
+
+;; Output of own.aln and wide.aln. Every line but the last two would differ if a call ran its stub.
+(def- own-output () -> str
+  "bound t\nsent 5\nreceived hello\npeer nil\nclock t\nreference t\nclosed nil\npadding 2\ncomplete\n")
+
+;; Output of lies.aln. Every line but the last would differ if a call ran its stub, or if its caller believed the stub.
+(def- lies-output () -> str
+  (cat "clock t nil\npeer nil t nil no-field\nbound t nil t\nreference t nil live\nsent 5 nil t\nreceived hello t\ndeep t t t\nactor t\n"
+       "pool (1 2 3)\nclosed t nil\ncomplete\n"))
+
+;; Program mixed. A generic function makes the compiler keep the declared types in a second table, which must not bring the false result
+;; type of the clock back. The names of two functions are those that lowering would give to parts of a stub.
+(def- mixed-source () -> str
+  (cat "(newtype Ticks f64)\n(def- (same a) ((x a)) -> a x)\n(def- __acr_rt_monotonic_ns ((x Ticks)) -> str !io \"text\")\n"
+       "(def- __acr_rt_make_ref () -> str !actors \"text\")\n(def- __air_lam___acr_rt_make_ref_test () 42)\n"
+       "(def __air_lam___acr_rt_monotonic_ns_f64 ((x f64)) -> f64 (f64+ x 0.5))\n(def- next ((x i64)) -> i64 (fx+ x 1))\n"
+       "(def xa-cli-main () (!io !actors)\n  (progn\n    (print \"clock\" (fx> (next (__acr_rt_monotonic_ns (make-Ticks 0.5))) 1))\n"
+       "    (print \"reference\" (fx> (next (__acr_rt_make_ref)) 1) (same 3))\n"
+       "    (print \"names\" (__air_lam___acr_rt_make_ref_test) (__air_lam___acr_rt_monotonic_ns_f64 1.0))\n    (print \"complete\")\n    0))\n"))
+
+(def- mixed-output () -> str "clock t\nreference t 3\nnames 42 1.5\ncomplete\n")
+
+;; Program parts. The stub `__air_lam_hooks/__acr_rt_tcp_listen_reuseport` has the name of a part of `hooks/__acr_rt_tcp_listen`.
+(def- parts-source () -> str
+  (cat "(module __air_lam_hooks (export __acr_rt_tcp_listen_reuseport)\n  (def __acr_rt_tcp_listen_reuseport (port) !io \"text\"))\n"
+       "(module hooks (export __acr_rt_tcp_listen)\n  (def __acr_rt_tcp_listen (port) !io \"text\"))\n"
+       "(import __air_lam_hooks :as parts)\n(import hooks :as hooks)\n"
+       "(def xa-cli-main () !io\n  (progn\n    (print \"shared\" (pairp (parts/__acr_rt_tcp_listen_reuseport 0)))\n"
+       "    (print \"listen\" (pairp (hooks/__acr_rt_tcp_listen 0)))\n    (print \"complete\")\n    0))\n"))
+
+(def- parts-output () -> str "shared t\nlisten t\ncomplete\n")
+
+;; ---- Printed AIR ----
+
+;; Names of hooks after __acr_rt_, with their numbers of parameters.
+(type Hooks (list (pair str i64)))
+
+;; The 43 hooks of src/acr/xa_acr_pass.aln by the effects that a stub declares: those of actors, of files and all others.
+(def- actor-hooks () -> Hooks
+  '(("link" . 1) ("unlink" . 1) ("spawn_link" . 1) ("pid_alive" . 1) ("try_send" . 2) ("trap_exit" . 1) ("exit_signal" . 2) ("demonitor" . 1)
+    ("make_ref" . 0) ("recv_i64_vec" . 1) ("recv_f64_vec" . 1) ("mbox_guard_selftest" . 0) ("mon_count" . 1) ("lid_seed" . 1) ("test_mon_fail" . 1)))
+(def- file-hooks () -> Hooks '(("tcp_sendfile" . 3)))
+(def- io-hooks () -> Hooks
+  '(("monotonic_ns" . 1) ("dns_local_only" . 0) ("dns_udp_bind" . 2) ("dns_udp_close" . 1) ("tcp_listen" . 1) ("tcp_listen_reuseport" . 1)
+    ("tcp_accept" . 2) ("tcp_connect" . 3) ("tcp_read" . 3) ("tcp_write" . 3) ("tcp_close" . 1) ("tcp_peer_addr" . 1) ("signal_arm" . 0)
+    ("signal_wait" . 1) ("tcp_owner_cas" . 4) ("tcp6_listen" . 1) ("tcp6_listen_reuseport" . 1) ("tcp6_connect" . 3) ("udp_bind" . 2)
+    ("udp_send_to" . 5) ("udp_recv_from" . 3) ("udp_recv_batch" . 4) ("udp_send_batch" . 5) ("udp_set_gro" . 2) ("udp_send_gso" . 6)
+    ("udp_recv_gro" . 3) ("udp_close" . 1)))
+
+;; Hooks that only the runtime's own tests use, so no library has a stub of them.
+(def- test-hooks () -> (list str) (list "mbox_guard_selftest" "mon_count" "lid_seed" "test_mon_fail"))
+
+;; Names of hooks.
+(def- names-of ((hs Hooks)) -> (list str) (if (null hs) nil (cons (car (car hs)) (names-of (cdr hs)))))
+(def- all-names () -> (list str) (append (names-of (actor-hooks)) (names-of (file-hooks)) (names-of (io-hooks))))
+
+;; `before`, a number from i on and `after`, up to n.
+(def- numbered ((i i64) (n i64) (before str) (after str)) -> str
+  (if (fx>= i n) "" (cat before (str i) after (numbered (fx+ i 1) n before after))))
+
+;; Stubs of hooks, each with one of the two traits that once let a caller see its body: float parameters, or a constant.
+(def- stubs ((hs Hooks) (effects str)) -> str
+  (if (null hs) ""
+    (let ((n (cdr (car hs))))
+      (cat "(def __acr_rt_" (car (car hs)) " (" (numbered 0 n "(p" " f64) ") ") " (if (fx= n 0) "" "-> any ") effects
+           (if (fx= n 0) " \"placeholder\")\n" " (f64+ p0 0.5))\n") (stubs (cdr hs) effects)))))
+
+;; A call of each hook whose result is tested for the kind that the stub returns.
+(def- calls ((hs Hooks)) -> str
+  (if (null hs) ""
+    (cat "    (let ((v (__acr_rt_" (car (car hs)) (numbered 0 (cdr (car hs)) " " ".5") "))) (print (stringp v) (f64p v) v))\n" (calls (cdr hs)))))
+
+;; Program with a stub and a call of every hook. It is only printed: Windows lacks some routines.
+(def- every-source () -> str
+  (cat (stubs (actor-hooks) "!actors") (stubs (file-hooks) "(!io !fs-ro)") (stubs (io-hooks) "!io")
+       "(def xa-cli-main () (!io !fs-ro !actors)\n  (progn\n" (calls (actor-hooks)) (calls (file-hooks)) (calls (io-hooks)) "    0))\n"))
+
+;; Hook of a line that names function `<module>/__acr_rt_<hook>` after `before`, or "".
+(def- hook-in ((line str) (before str)) -> str
+  (let* ((at0 (string-find line before 0)) (name (if (fx< at0 0) "" (car (s/split-str (sub line (fx+ at0 (len before)) (len line)) " "))))
+         (path (s/replace-all name ")" "")) (base (sub path (fx+ (s/last-index-of path "/") 1) (len path))))
+    (if (s/starts-with base "__acr_rt_") (sub base 9 (len base)) "")))
+
+;; The names that are not in drop, in order.
+(def- without ((names (list str)) (drop (list str))) -> (list str)
+  (cond ((null names) nil) ((member (car names) drop) (without (cdr names) drop)) (t (cons (car names) (without (cdr names) drop)))))
+
+;; First words of the parts that go on with a value type.
+(def- typed-names ((parts (list str))) -> (list str)
+  (cond ((null parts) nil) ((s/contains (car parts) " val") (cons (car (s/split-str (car parts) " ")) (typed-names (cdr parts)))) (t (typed-names (cdr parts)))))
+
+;; Parameter names of a printed function header, `((a val) (b val)) -> (val)`, at any facts.
+(def- header-params ((line str)) -> (list str)
+  (typed-names (cdr (s/split-str (car (s/split-str line " -> ")) "("))))
+
+;; The three lines of a sealed stub after its attributes: one block that returns the runtime call on the parameters in order.
+(def- sealed-lines? ((hook str) (header str) (lines (list str))) -> bool
+  (let* ((call (nth 2 lines)) (result (car (s/split-str (sub call 10 (len call)) " "))))
+    (and (s/starts-with (nth 1 lines) "    (block entry (") (s/starts-with call "      (= (") (equal (nth 3 lines) (cat "      (ret " result ")))"))
+         (s/contains call (cat " val) (call.rt (sym rt_acr_" hook ")" (string-join (cons "" (header-params header)) " ") ")")))))
+
+;; Read printed AIR: the hooks with a sealed stub, newest first, and what is wrong. A split stub has a second function of its name.
+(def- read-air ((lines (list str)) (sealed (list str)) (wrong (list str))) -> (pair (list str) (list str))
+  (if (null lines) (cons sealed wrong)
+    (let* ((line (car lines)) (stub (hook-in line "  (func ")) (call (hook-in line "call (sym ")))
+      (cond
+        ((not (equal stub ""))
+         (if (sealed-lines? stub line (cdr lines)) (read-air (cdr lines) (cons stub sealed) wrong) (read-air (cdr lines) sealed (cons line wrong))))
+        ((or (and (s/starts-with line "  (func ") (s/contains line "__acr_rt_")) (and (not (equal call "")) (s/contains line "(facts")))
+         (read-air (cdr lines) sealed (cons line wrong)))
+        (t (read-air (cdr lines) sealed wrong))))))
+
+;; Check the printed AIR of a program at one level: its sealed stubs are exactly those of `names`, and nothing is wrong.
+(def- check-air ((st (list i64)) (env h/Env) (name str) (opt str) (names (list str))) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((r (h/run-file env nil 120 (cat (h/env-dir env) "/" name opt ".air")
+              (list "build/alien" "--lib-dir" "lib" "--emit-air" "--acr" "--target" "win64" opt "--file" (cat (h/env-dir env) "/src/" name ".aln"))))
+         (got (read-air (s/split-str (at r 1) "\n") nil nil)) (lacks (without names (car got))))
+    (if (null lacks) nil (print (cat "    not sealed: " (string-join lacks " "))))
+    (if (null (cdr got)) nil (print (cat "    wrong: " (string-join (cdr got) "\n"))))
+    (tally3-check st (cat "AIR of " name " at " opt " has " (str (len names)) " sealed hooks")
+      (and (fx= (at r 0) 0) (null lacks) (null (cdr got))))))
+
+;; ---- Malformed stubs ----
+
+;; Definitions of a stub that cannot stand for its routine, and the message for it.
+(def- malformed () -> (list (tuple str str str))
+  (list (vec "pure" "(def- __acr_rt_udp_close (fd) (+ fd 1))" "__acr_rt_udp_close must declare !io")
+        (vec "pure constructor" "(def- __acr_rt_udp_close ((fd i64)) -> any (vec 7 fd))" "__acr_rt_udp_close must declare !io")
+        (vec "pure with a lambda" "(def __acr_rt_udp_close (fd) (let ((f (lambda (x) (fx+ x 1)))) (f fd)))" "__acr_rt_udp_close must declare !io")
+        (vec "pure float" "(def __acr_rt_udp_close ((fd f64)) -> f64 (f64+ fd 1.0))" "__acr_rt_udp_close must declare !io")
+        (vec "float result" "(def __acr_rt_udp_close ((fd f64)) -> f64 !io (f64+ fd 1.0))" "__acr_rt_udp_close must return a single val")
+        (vec "other capability" "(def- __acr_rt_udp_close (fd) !actors fd)" "__acr_rt_udp_close must declare !io")
+        (vec "more parameters" "(def- __acr_rt_udp_close (fd flags mode) !io fd)" "__acr_rt_udp_close takes 3 parameter(s), expected 1")
+        (vec "rest parameter" "(def- __acr_rt_udp_close (&rest fds) !io fds)" "__acr_rt_udp_close must not take a variable number of arguments")
+        (vec "two results" "(def- __acr_rt_udp_close (fd) !io (values fd 2))" "__acr_rt_udp_close must return a single val")
+        (vec "two results of a helper" "(def- pair-val (x) (values x 2))\n(def- __acr_rt_udp_close (fd) !io (pair-val fd))"
+          "__acr_rt_udp_close must return a single val")
+        (vec "two results of a chain" (cat "(def- __acr_rt_udp_close (fd) !io (outer fd))\n(def- outer (x) (if (null x) 1 (inner x)))\n"
+                                        "(def- inner (x) (let ((y x)) (pair-val y)))\n(def- pair-val (x) (values x 2))")
+          "__acr_rt_udp_close must return a single val")
+        (vec "two results of a cycle" (cat "(def- __acr_rt_udp_close (fd) !io (even fd))\n(def- even (x) (if (null x) 1 (odd x)))\n"
+                                        "(def- odd (x) (if (fx= x 1) (even nil) (if (fx= x 2) (even 1) (values x 2))))")
+          "__acr_rt_udp_close must return a single val")
+        (vec "two declared results of a helper" "(def- pair-val (x) -> (values any any) (error \"no\"))\n(def- __acr_rt_udp_close (fd) !io (pair-val fd))"
+          "__acr_rt_udp_close must return a single val")
+        (vec "newtype result" "(newtype Handle f64)\n(def- __acr_rt_udp_close (fd) -> Handle !io (make-Handle 1.0))"
+          "__acr_rt_udp_close must return a single val")
+        (vec "chained newtype result" (cat "(newtype Outer Inner)\n(newtype Inner f64)\n"
+                                        "(def- __acr_rt_udp_close (fd) -> Outer !io (make-Outer (make-Inner 1.0)))")
+          "__acr_rt_udp_close must return a single val")
+        (vec "newtype of an alias" "(type Real f64)\n(newtype Handle Real)\n(def- __acr_rt_udp_close (fd) -> Handle !io (make-Handle 1.0))"
+          "__acr_rt_udp_close must return a single val")
+        (vec "unique result" "(def- __acr_rt_udp_close ((fd i64)) -> !i64-vec !io (i64-vec-make fd 0))" "__acr_rt_udp_close must not return a unique value")))
+
+;; Call of the stub in definitions m, with an argument for each parameter.
+(def- close-call ((m (tuple str str str))) -> str
+  (cond ((s/contains (at m 1) "f64") "(__acr_rt_udp_close 5.0)") ((s/contains (at m 1) "(fd flags mode)") "(__acr_rt_udp_close 5 6 7)")
+    (t "(__acr_rt_udp_close 5)")))
+
+;; Remove the output of an earlier case, which would pass for that of the next one.
+(def- remove ((path str)) -> bool (!fs !fs-ro) (if (null (sys-lstat path)) t (progn (sys-unlink path) (null (sys-lstat path)))))
+
+;; Compile a program with the stub at one level. The call is alive, or in a branch that never runs. No object may appear.
+(def- check-refused ((st (list i64)) (env h/Env) (m (tuple str str str)) (opt str) (dead bool)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((base (cat (h/env-dir env) "/refused")) (call (close-call m)) (clean (remove (cat base ".obj")))
+         (_f (write-file (cat base ".aln") (cat (at m 1) "\n(def xa-cli-main () (!io !actors) (progn (print " (if dead (cat "(if (fx= 0 1) " call " 0)") call) ") 0))\n")))
+         (r (h/run-file env nil 60 base (list "build/alien" "--acr" "--target" "win64" opt "--file" (cat base ".aln") "--out-obj" (cat base ".obj"))))
+         (ok (and clean (not (fx= (at r 0) 0)) (s/contains (at r 2) (cat "acr-pass: hook stub " (at m 2))) (null (sys-lstat (cat base ".obj"))))))
+    (if ok nil (print (cat "    rc=" (str (at r 0)) " " (at r 1) (at r 2))))
+    (tally3-check st (cat (at m 0) " stub, " (if dead "dead" "live") " call at " opt " is refused") ok)))
+
+;; Check every malformed stub at both levels, with a live and with a dead call.
+(def- check-malformed ((st (list i64)) (env h/Env) (ms (list (tuple str str str)))) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null ms) st
+    (let* ((m (car ms)) (st1 (check-refused (check-refused st env m "-O1" nil) env m "-O2" nil)))
+      (check-malformed (check-refused (check-refused st1 env m "-O1" t) env m "-O2" t) env (cdr ms)))))
+
+;; Compile a program to an object and to AIR at one level. Both must succeed.
+(def- check-accepted ((st (list i64)) (env h/Env) (name str) (text str) (flags (list str))) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((base (cat (h/env-dir env) "/accepted")) (_f (write-file (cat base ".aln") text)) (clean (remove (cat base ".obj")))
+         (args (append (list "build/alien" "--lib-dir" "lib" "--acr" "--target" "win64" "--file" (cat base ".aln")) flags))
+         (o (h/run-file env nil 60 base (append args (list "--out-obj" (cat base ".obj"))))) (made (not (null (sys-lstat (cat base ".obj")))))
+         (a (h/run-file env nil 60 base (append args (list "--emit-air")))) (ok (and clean (fx= (at o 0) 0) made (fx= (at a 0) 0))))
+    (if ok nil (print (cat "    object rc=" (str (at o 0)) " " (at o 2) " AIR rc=" (str (at a 0)) " " (at a 2))))
+    (tally3-check st (cat name " at " (string-join flags " ") " is accepted") ok)))
+
+;; Check that no malformed stub is in the way of a program that cannot call it. Both the stub and its only caller are public, so that they
+;; stay in the module until the object is made.
+(def- check-unused ((st (list i64)) (env h/Env) (ms (list (tuple str str str)))) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null ms) st
+    (let* ((m (car ms)) (name (cat "program with an unused " (at m 0) " stub"))
+           (text (cat (s/replace-all (at m 1) "(def- " "(def ") "\n(def main () (!io !actors) (progn (print " (close-call m) ") 0))\n"
+                   "(def xa-cli-main () !io (progn (print 7) 0))\n")))
+      (check-unused (check-accepted (check-accepted st env name text (list "-O1")) env name text (list "-O2")) env (cdr ms)))))
+
+;; Check that --strict-types still accepts the stubs of the libraries, whose result types the build drops, in a program with generics.
+(def- check-strict ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let ((text (cat "(import acr_net :as net)\n(import acr_supervisor :as sup)\n(def- (same a) ((x a)) -> a x)\n(def- child () -> i64 7)\n"
+                "(def xa-cli-main () -> i64 (!io !actors)\n"
+                "  (progn (sup/trap-exit t) (sup/spawn-link child) (print (net/acr-monotonic-ns) (same 3)) 0))\n")))
+    (check-accepted (check-accepted st env "strict program" text (list "--strict-types" "-O1")) env "strict program" text (list "--strict-types" "-O2"))))
+
+;; Names and definitions of good stubs with a generic newtype as the result. `Loop` is its own argument there, which must not make the
+;; compiler hang, and the type parameter `a` must not be taken for the newtype `A` of a float.
+(def- generics () -> (list (pair str str))
+  (list (cons "generic newtype result" "(newtype (Second a b) b)\n(def- __acr_rt_udp_close (fd) -> (Second f64 i64) !io (make-Second 1))")
+        (cons "newtype loop result" "(newtype (Id a) a)\n(newtype Loop (Id Loop))\n(def- __acr_rt_udp_close (fd) -> Loop !io (error \"placeholder\"))")
+        (cons "type parameter result" "(newtype A f64)\n(newtype (Id u) u)\n(def- (__acr_rt_udp_close a) ((fd a)) -> (Id a) !io (make-Id fd))")))
+
+;; Check that both levels accept each of these stubs. A compiler that hangs runs into the time limit and fails.
+(def- check-generic ((st (list i64)) (env h/Env) (gs (list (pair str str)))) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null gs) st
+    (let* ((name (car (car gs))) (text (cat (cdr (car gs)) "\n(def xa-cli-main () !io (progn (print (__acr_rt_udp_close 5)) 0))\n")))
+      (check-generic (check-accepted (check-accepted st env name text (list "-O1")) env name text (list "-O2")) env (cdr gs)))))
+
+;; Compile a program in at most three seconds, in the best of n tries: another process may take the time of one.
+(def- run-fast ((env h/Env) (n i64) (opt str) (base str)) -> h/Run (!io !fs-ro !exec !try)
+  (let ((r (h/run-file env nil 3 base (list "build/alien" "--acr" "--target" "win64" opt "--file" (cat base ".aln") "--out-obj" (cat base ".obj")))))
+    (if (and (fx> n 1) (not (fx= (at r 0) 0)) (not (s/contains (at r 2) "acr-pass:"))) (run-fast env (fx- n 1) opt base) r)))
+
+;; Functions that each call the one before them. The first returns two values, which was found one function at a time.
+(def- long-chain ((n i64)) -> str (cat "(def- f0 (x) (values x 2))\n" (string-join (long-chain-from 1 n nil) "")))
+(def- long-chain-from ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (long-chain-from (fx+ i 1) n (cons (cat "(def- f" (str i) " (x) (f" (str (fx- i 1)) " x))\n") acc))))
+
+;; Check the time for 12000 small functions, first with a good stub that does not need them, then with a stub that ends with them.
+(def- check-fast ((st (list i64)) (env h/Env) (chain str) (opt str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((base (cat (h/env-dir env) "/fast")) (end "\n(def xa-cli-main () !io (progn (print (__acr_rt_udp_close 5)) 0))\n")
+         (_f (write-file (cat base ".aln") (cat chain "(def- __acr_rt_udp_close (fd) !io fd)" end))) (r1 (run-fast env 3 opt base))
+         (_g (write-file (cat base ".aln") (cat chain "(def- __acr_rt_udp_close (fd) !io (f11999 fd))" end))) (r2 (run-fast env 3 opt base))
+         (ok1 (fx= (at r1 0) 0)) (ok2 (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "__acr_rt_udp_close must return a single val"))))
+    (if (and ok1 ok2) nil (print (cat "    rc=" (str (at r1 0)) " " (at r1 2) " rc=" (str (at r2 0)) " " (at r2 2))))
+    (tally3-check (tally3-check st (cat "12000 functions at " opt " compile in three seconds") ok1)
+      (cat "a stub that ends with 12000 functions at " opt " is refused in three seconds") ok2)))
+
+;; ACR builds of the named programs. Each gets the names of a file and a directory of its own, which only `live` creates.
+(def- acr-builds ((env h/Env) (names (list str)) (opt str) (win bool)) -> (list h/Build)
+  (if (null names) nil
+    (let ((scratch (h/file-of env (h/make-build (car names) opt win (h/make-more "" nil nil nil 0)) "")))
+      (cons (h/make-build (car names) opt win (h/make-more "" (list "--acr") nil (list "--" (cat scratch ".data") (cat scratch ".moved")) 0))
+        (acr-builds env (cdr names) opt win)))))
+
+;; Runtime routines behind the calls of dead.aln that nothing else in the runtime calls.
+(def- routines () -> (list str)
+  (list "rt_acr_tcp_listen" "rt_acr_tcp_accept" "rt_acr_tcp_connect" "rt_acr_tcp_read" "rt_acr_tcp_write" "rt_acr_tcp_sendfile" "rt_acr_tcp_peer_addr"
+        "rt_acr_tcp_close" "rt_acr_udp_bind" "rt_acr_udp_send_to" "rt_acr_udp_recv_from" "rt_acr_udp_recv_batch" "rt_acr_udp_send_batch"
+        "rt_acr_udp_recv_gro" "rt_acr_udp_set_gro" "rt_acr_udp_send_gso" "rt_acr_udp_close" "rt_acr_tcp_listen_reuseport" "rt_acr_tcp_owner_cas" "rt_acr_spawn_link" "rt_acr_link" "rt_acr_unlink" "rt_acr_exit_signal" "rt_acr_trap_exit" "rt_acr_make_ref" "rt_acr_recv_i64_vec" "rt_acr_monotonic_ns"
+        "rt_acr_io_read_file" "rt_acr_io_write_file" "rt_acr_io_append_file" "rt_acr_io_bytes_write_file" "rt_acr_io_sys_stat" "rt_acr_io_sys_lstat"
+        "rt_acr_io_sys_mkdir" "rt_acr_io_sys_rename" "rt_acr_io_sys_rename_noreplace" "rt_acr_io_sys_readdir_result" "rt_acr_io_sys_unlink"
+        "rt_acr_io_fd_open" "rt_acr_io_fd_size" "rt_acr_io_fd_pread" "rt_acr_io_sys_fd_read_bytes" "rt_acr_io_fd_close"))
+
+;; Routines that live.aln calls only in dead code or not at all, and one that Windows does not have.
+(def- never-live () -> (list str) (list "rt_acr_io_fd_pwrite" "rt_acr_recv_f64_vec" "rt_acr_pid_alive" "rt_acr_try_send" "rt_acr_signal_wait"))
+
+;; Add the names of the symbols from index i on that a section of the object defines.
+(def- defined ((syms (vec pe/PeCoffSym)) (i i64) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i (len syms)) acc
+    (defined syms (fx+ i 1) (if (fx> (pe/pecoffsym-section-number (at syms i)) 0) (put acc (pe/pecoffsym-name (at syms i)) t) acc))))
+
+;; The names whose membership in have is not want.
+(def- unlike ((names (list str)) (have (map str bool)) (want bool)) -> (list str)
+  (cond ((null names) nil)
+    ((eq (has have (car names)) want) (unlike (cdr names) have want))
+    (t (cons (car names) (unlike (cdr names) have want)))))
+
+;; The names that an object lacks when it should define them, or defines when it should not.
+(def- wrong-symbols ((obj str) (names (list str)) (want bool)) -> (list str)
+  (match (pe/pe-parse-coff-obj obj)
+    ((res/Err e) (list e))
+    ((res/Ok f) (unlike names (defined (pe/pefile-coff-syms f) 0 (map)) want))))
+
+;; Check the routines of each Windows object: none in a program whose calls are all dead, all in the one whose calls are alive.
+(def- check-routines ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (live (equal (h/build-name b) "live")) (obj (sh/read-file-or (h/file-of env b ".obj") ""))
+           (wrong (append (wrong-symbols obj (routines) live) (wrong-symbols obj (never-live) nil))))
+      (if (null wrong) nil (print (cat "    wrong: " (string-join wrong " "))))
+      (check-routines (tally3-check st (cat (h/label b) (if live " links the runtime routines" " links no routine for a dead call")) (null wrong))
+        env (cdr bs)))))
+
+;; Compile all programs, run the Linux ones, then link and run the Windows ones as far as the tools allow.
+(def- body ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((src (cat (h/env-dir env) "/src")) (st0 (tally3-check (list 0 0 0) "dead.aln and own.aln have the lines that large and wide replace" (write-programs src)))
+         (names (list "dead" "large" "live")) (l1 (acr-builds env names "-O1" nil)) (l2 (acr-builds env names "-O2" nil))
+         (alone (list "own" "wide" "lies" "mixed" "parts")) (own (append (acr-builds env alone "-O1" t) (acr-builds env alone "-O2" t)))
+         (library (without (all-names) (test-hooks)))
+         (sta (check-air (check-air st0 env "every" "-O1" (all-names)) env "every" "-O2" (all-names)))
+         (stb (check-air (check-air sta env "dead" "-O1" library) env "dead" "-O2" library)) (chain (long-chain 12000))
+         (stf (check-fast (check-fast stb env chain "-O1") env chain "-O2"))
+         (stm (check-generic (check-strict (check-unused (check-malformed stf env (malformed)) env (malformed)) env) env (generics)))
+         (same (append (acr-builds env names "-O1" t) (acr-builds env names "-O2" t))) (wins (append same own)) (all (append l1 l2 wins))
+         (st1 (check-routines (h/check-compiled stm env all (h/compile-all env src all)) env same))
+         (r (h/references st1 env l1 (map)))
+         (wants (put (put (put (put (put (cdr r) "own" (own-output)) "wide" (own-output)) "lies" (lies-output)) "mixed" (mixed-output)) "parts" (parts-output)))
+         (st2 (h/check-outputs (car r) env l2 nil nil wants))
+         (lacks (h/missing tools)))
+    (if (equal lacks "")
+      (h/check-outputs (h/link-all st2 env wins tools) env wins (h/wine-vars env tools) (list (h/tools-runner tools)) wants)
+      (tally3-skip st2 "linking and running the Windows programs" lacks))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_acr_dead_hooks_parity" (cdr (sys-argv)) 520 body))

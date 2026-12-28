@@ -486,6 +486,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Split the POSIX leaf and UIKit parity fixtures while preserving their import paths.
 - Restored ML Mobile Lean verification by refreshing the typed prelude and two quantization proof digests, with a negative test that a changed typed prelude is rejected.
 - Split the iOS UIKit parity fixtures into two files under 1,400 lines each, preserving all references and checks.
+- An `--acr` program for Windows compiles again when the optimizer removes every call of a runtime hook, such as a UDP receive
+  behind a constant condition. It used to stop with `acr-coff: hook eliminated before rewrite`. Live hook calls always reach the
+  runtime there now, also when the program brings its own hook stub: the compiler no longer inlines the portable body of a stub or
+  believes what it returns, and it refuses a malformed stub at `-O2` as at `-O1`. `--emit-air` accepts `--acr --target win64`.
 - Win64 ACR UDP batch receive waits for the first ready datagram before allocating a packet buffer and
   drains the ready batch under one reactor turn.
 - Win64 ACR descriptors now support positional reads and writes without moving the sequential file

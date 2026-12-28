@@ -2094,7 +2094,13 @@
 ;; Prepend function attribute `attr` onto every user function of `hmod` (preserving order).
 (def xa-obj-add-fn-attr-mod (hmod attr)
   (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod)
-    (xa-obj-add-fn-attr-fns (xa-air-mod-funcs hmod) attr nil) (xa-air-mod-attrs hmod)))
+    (xa-obj-tag-fns (xa-air-mod-funcs hmod) attr) (xa-air-mod-attrs hmod)))
+;; Attach target attribute `attr` to every AIR-H function. `xa-acr-seal-attr` stands for the preemptive Windows build: ACR hook
+;; stubs also get their runtime call here, before any optimization can see their portable bodies.
+(def xa-obj-tag-fns (fns attr)
+  (if (xa-acr-seal-attr-p attr)
+    (xa-obj-add-fn-attr-fns (xa-acr-p-seal-hooks fns (car (cdr attr)) (cdr (cdr attr)) nil) "tgt-win64" nil)
+    (xa-obj-add-fn-attr-fns fns attr nil)))
 ;; `xa-obj-add-fn-attr-mod` over a function list, preserving order (`attr` may be one string or a `(a1 . a2)` pair).
 (def xa-obj-add-fn-attr-fns (fns attr acc)
   (if (null fns)
