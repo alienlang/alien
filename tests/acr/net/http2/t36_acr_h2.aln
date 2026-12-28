@@ -1007,6 +1007,43 @@
              (fake-count-data fd (cat buf chunk) sid deadline acc))))))
     (_ acc)))
 
+;; Append one socket read to buf, waiting no later than deadline; nil means EOF, an error, or the deadline.
+;; Bounding the whole wait rather than each read keeps a short silence from ending it early.
+(def- fake-fill-before ((fd i64) (buf str) (deadline i64)) -> (? str) !io
+  (let ((rem (fx- deadline (now-ms))))
+    (if (fx<= rem 0)
+      nil
+      (let ((chunk (net/acr-tcp-read-opt fd 65536 rem)))
+        (if (or (null chunk) (fx= (len chunk) 0)) nil (cat buf chunk))))))
+
+;; Consume exactly need bytes before deadline, however the peer's writes split across packets, and
+;; return the remainder. EOF, an error, or the deadline gives nil.
+(def- fake-read-exact-before ((fd i64) (buf str) (need i64) (deadline i64)) -> (? str) !io
+  (if (fx>= (len buf) need)
+    (sub buf need (len buf))
+    (when-some (buf1 (fake-fill-before fd buf deadline))
+      (fake-read-exact-before fd buf1 need deadline))))
+
+;; Read the next client frame before deadline, keeping every byte already buffered. The result's ok
+;; is nil on EOF, an error, a malformed frame, or the deadline.
+(def- fake-next-before ((fd i64) (buf str) (deadline i64)) -> FakeRd !io
+  (match (h2/acr-h2-decode-frame buf 16777215)
+    ((h2/H2FrameOk f rest) (make-fakerd t f rest))
+    ((h2/H2FrameNeedMore)
+     (let ((buf1 (fake-fill-before fd buf deadline)))
+       (if (null buf1) (make-fakerd nil (h2/make-h2frame 0 0 0 "") "") (fake-next-before fd buf1 deadline))))
+    (_ (make-fakerd nil (h2/make-h2frame 0 0 0 "") ""))))
+
+;; Read client frames in wire order until one of ftype on sid arrives or deadline passes.
+(def- fake-wait-before ((fd i64) (buf str) (deadline i64) (ftype i64) (sid i64)) -> FakeRd !io
+  (if (fx<= (fx- deadline (now-ms)) 0)
+    (make-fakerd nil (h2/make-h2frame 0 0 0 "") "")
+    (let ((r (fake-next-before fd buf deadline)))
+      (cond
+        ((not (fakerd-ok r)) r)
+        ((and (fx= (h2/h2frame-ftype (fakerd-frame r)) ftype) (fx= (h2/h2frame-stream-id (fakerd-frame r)) sid)) r)
+        (t (fake-wait-before fd (fakerd-rest r) deadline ftype sid))))))
+
 ;; Keep a fake connection open until the client closes it or ms of silence pass.
 (def- fake-hold ((fd i64) (iters i64)) -> bool !io
   (let ((chunk (net/acr-tcp-read-opt fd 65536 2000)))
@@ -1446,6 +1483,27 @@
     (let ((chunk (net/acr-tcp-read-opt fd 65536 400)))
       (if (or (null chunk) (fx= (len chunk) 0)) buf (read-until-headers-1 fd (cat buf chunk) (fx- steps 1))))))
 
+;; Fake server for the ENABLE_PUSH=1 regression: it sends nothing until stream 1's HEADERS arrive, then reports the GOAWAY code.
+;; That ordering is the fix, since the coordinator registers the stream before it can handle any frame sent afterwards.
+(def- push-settings-server ((lfd i64) (me (pid FakeMsg))) -> bool (!io !actors)
+  (if-some (cfd (net/acr-tcp-accept-opt lfd 30000))
+    (let* ((deadline (fx+ (now-ms) 30000))
+           (rest (fake-read-exact-before cfd "" 24 deadline))
+           (hdr (if (null rest)
+                  (make-fakerd nil (h2/make-h2frame 0 0 0 "") "")
+                  (fake-wait-before cfd rest deadline 1 1)))
+           (code (if (not (fakerd-ok hdr))
+                   -1
+                   (progn
+                     (net/acr-tcp-write-opt cfd (h2/acr-h2-frame-settings (list (cons 2 1))) 10000)
+                     (let* ((g (fake-wait-before cfd (fakerd-rest hdr) (fx+ (now-ms) 30000) 7 0))
+                            (p (h2/h2frame-payload (fakerd-frame g))))
+                       (if (and (fakerd-ok g) (fx>= (len p) 8)) (raw-u32 p 4) -1))))))
+      (net/acr-tcp-close cfd)
+      (send me (FakeRep 'push-goaway code))
+      t)
+    (progn (send me (FakeRep 'push-goaway -1)) nil)))
+
 ;; Regression: RFC 9113 Section 5.3.1 self-dependency rejection, fail-closed padding/envelope
 ;; stripping, client rejection of server SETTINGS_ENABLE_PUSH=1 (Section 6.5.2), and in-order
 ;; duplicate SETTINGS_INITIAL_WINDOW_SIZE / SETTINGS_HEADER_TABLE_SIZE enforcement (Section 6.5.3).
@@ -1488,19 +1546,17 @@
       (check "dup SETTINGS_HEADER_TABLE_SIZE evicts encoder table" (fx= (h2p/hpackctx-size c1) 0))
       (check "dup SETTINGS_HEADER_TABLE_SIZE emits 0x20 size update" (fx= (byte (car enc2) 0) 32)))
     ;; 4. Live client rejects server SETTINGS_ENABLE_PUSH=1 with PROTOCOL_ERROR (RFC 9113 Section 6.5.2).
+    ;; The deadlines here only bound a hang, since push-settings-server orders the exchange itself.
     (when-some (lp (net/acr-tcp-listen-opt 0))
-      (let* ((lfd (car lp)) (port (cdr lp))
-             (_srv (spawn (lambda ()
-                     (when-some (cfd (net/acr-tcp-accept-opt lfd 3000))
-                       (net/acr-tcp-read-opt cfd 24 2000)
-                       (net/acr-tcp-write-opt cfd (h2/acr-h2-frame-settings (list (cons 2 1))) 2000)
-                       (net/acr-tcp-read-opt cfd 256 1000)
-                       (net/acr-tcp-close cfd)))
-                     nil))
+      (let* ((lfd (car lp)) (port (cdr lp)) (me (self))
+             (_srv (spawn (lambda () (push-settings-server lfd me)) nil))
              (c (must-cli (h2/acr-h2-connect "127.0.0.1" port) "enable-push=1 client connected")))
-        (match (h2/acr-h2-request-timeout c "GET" "/push-check" (map) "" 1500)
-          ((h2/H2Err msg) (check "client rejects server ENABLE_PUSH=1" (equal msg "invalid peer SETTINGS")))
-          (_ (check "client rejects server ENABLE_PUSH=1" nil)))
+        (match (h2/acr-h2-request-timeout c "GET" "/push-check" (map) "" 15000)
+          ((h2/H2Err msg)
+           (check (cat "client rejects server ENABLE_PUSH=1 (got " msg ")") (equal msg "invalid peer SETTINGS")))
+          (_ (check "client rejects server ENABLE_PUSH=1 (got a non-H2Err result)" nil)))
+        (let ((code (await-rep 'push-goaway 15000)))
+          (check (cat "client sent GOAWAY(PROTOCOL_ERROR=1) for ENABLE_PUSH=1 (got " (str code) ")") (fx= code 1)))
         (h2/acr-h2-close c)
         (net/acr-tcp-close lfd)))
     ;; 5. Live client detects intermediate duplicate SETTINGS_INITIAL_WINDOW_SIZE overflow -> GOAWAY(3).
