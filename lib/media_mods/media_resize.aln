@@ -930,11 +930,17 @@
                     (sstride (mf/plane-row-stride p0))
                     (dstride (fx* dst-w ch))
                     (nbytes (fx* dst-h dstride))
-                    ((out !u8-vec)
-                     (if (swar-fast-path? mode src-w src-h dst-w dst-h ch)
-                       (resize-swar-band! mode src-w dst-w sbuf soff sstride 0 (u8-vec-make nbytes 0) 0 dstride 0 dst-h nil)
-                       (let ((plan (resize-build-plan src-w src-h dst-w dst-h ch mode)))
-                         (resize-bands-go! plan sbuf soff sstride bands 0 (u8-vec-make nbytes 0) dstride)))))
+                    (out
+                     (cond
+                       ;; Only the source pixel has nonzero weight on either axis at equal dimensions.
+                       ((and (fx= src-w dst-w) (fx= src-h dst-h) (fx= soff 0) (fx= sstride dstride)
+                             (fx= (u8-vec-len sbuf) nbytes))
+                        sbuf)
+                       ((swar-fast-path? mode src-w src-h dst-w dst-h ch)
+                        (resize-swar-band! mode src-w dst-w sbuf soff sstride 0 (u8-vec-make nbytes 0) 0 dstride 0 dst-h nil))
+                       (t
+                        (let ((plan (resize-build-plan src-w src-h dst-w dst-h ch mode)))
+                          (resize-bands-go! plan sbuf soff sstride bands 0 (u8-vec-make nbytes 0) dstride))))))
                (mf/frame-make-packed dst-w dst-h fmt out flim))))))))
 
   ;; Resizes a straight-alpha packed Frame (rgba8, bgra8, rgb8, gray8) with serial B = 1.
