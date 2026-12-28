@@ -2297,7 +2297,14 @@ Slot names and offsets are defined by `xa-air-tc-slot-info` in `src/air/xa_air.a
   stack-overflow errors during cleanup keep retryability), ensuring `--lib` init retry never trusts user
   error text).
 
-- **stock Win64 native thread startup (raw TC offsets):** 74000 holds the Win32 thread handle, 74008
+- **killed-actor cleanups under `--acr` (raw TC offsets; Linux, Android and Apple):** 73992 counts the
+  `rt_b_unwind_protect` cleanups that run on the stack of a green actor. 74000 holds `1` plus the preemption polls
+  that a killed actor has left for all its cleanups, or `0` before the first one, and 74008 the monotonic
+  nanosecond deadline of these cleanups. Both are set once per exit, by `rt_acr_cleanup_left`, and
+  `rt_acr_actor_finish` clears all three words. Raw data, never scanned by the GC. An executable carries this code
+  only if it uses `unwind-protect` or `defer`; the shared runtime of `--xao-cache` and `alien-link --acr` always does.
+- **stock Win64 native thread startup (raw TC offsets):** these words overlap the two limits above, which only
+  `--acr` programs on other systems use, so no program has both. 74000 holds the Win32 thread handle, 74008
   the Alien entry address, and 74016 its raw argument. These three words occupy bytes 74000-74023
   in the 131072-byte TC. They are outside the GC root ranges, including the full overflow-argument
   buffer at 512-8703.

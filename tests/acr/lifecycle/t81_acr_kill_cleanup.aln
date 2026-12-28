@@ -1,0 +1,289 @@
+;;; tests/acr/lifecycle/t81_acr_kill_cleanup.aln -- a killed actor finishes its unwind-protect cleanups, within a bound
+;;; A poll that sees the kill flag raises, and the first poll of a cleanup thunk used to see it too, so no cleanup ran.
+;;; Now the cleanups of a killed actor go on for 4,096 polls and 100 ms in total (rt_acr_cleanup_left). A host that is
+;;; busy enough to stop this process for that long may cut a cleanup short, so a kill that took that long may lose its
+;;; cleanups in the checks below. t82_acr_kill_cleanup_bound covers the waits of a cleanup. Covers:
+;;;   1. 48 kills for each way to be killed: spinning, parked in recv or in a socket read, or already in the cleanup of
+;;;      a normal return. The cleanup polls, allocates, collects, nests and closes a real descriptor each time, and the
+;;;      actor still dies as an error, running nothing after its unwind-protect.
+;;;   2. Cleanups that never end by themselves (plain, xa-try, nested, allocating, file loops) use up the bound and end
+;;;      the actor, handlers and outer cleanups included. One that waits in recv ends alone, and the outer one runs. The
+;;;      next actor on the same recycled thread context has its full allowance back.
+;;;   3. The count of running cleanups stays exact when cleanups raise: were it left too high, the kill would be held
+;;;      back in the body, which would use up the bound.
+;;;   4. Actors that nobody kills see unchanged values, errors and order.
+
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+
+;; Assert that ok is truthy, aborting with a clear diagnostic otherwise.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t81 FAIL: " label))))
+
+;; Burn n iterations (n polls), returning a value that depends on every one.
+(def- spin ((n i64) (a i64)) -> i64
+  (if (fx<= n 0) a (spin (fx- n 1) (fxxor (fx+ a n) (fxshr a 3)))))
+
+;; Spin until killed.
+(def- forever ((a i64)) -> i64 (forever (spin 100 a)))
+
+;; Allocate n short-lived strings, enough to collect under a small nursery, and return their total length.
+(def- churn ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (churn (fx- n 1) (fx+ acc (len (cat "cleanup-" (str n) "-garbage"))))))
+
+;; Number of descriptors that this process has open.
+(def- open-fds () -> i64 !fs-ro
+  (let ((names (sys-readdir "/proc/self/fd"))) (if (null names) -1 (len names))))
+
+;; Wait ms milliseconds without consuming a message.
+(def- pause ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; Take every queued message that is tag and count them.
+(def- count-tag ((tag sym) (n i64)) -> i64 !actors
+  (if (recv-match (x :when (eq x tag) t) ((:after 0) nil)) (count-tag tag (fx+ n 1)) n))
+
+;; Kill p and require its error DOWN within ms milliseconds. Returns 1 if that took so long that the deadline of the
+;; cleanups may have passed, else 0.
+(def- kill-down ((label str) (p (pid sym)) (ms i64)) -> i64 (!io !actors)
+  (let ((t0 (sys-time-ns)))
+    (sup/exit-actor p 'kill)
+    (let ((why (recv-match ((list 'down q r) :when (equal q p) r) ((:after ms) 'hung))))
+      (assert-ok (cat label ": killed actor reported " (str why)) (eq why 'error))
+      (if (fx< (fx- (sys-time-ns) t0) 100000000) 0 1))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Cleanups that end by themselves
+;; ---------------------------------------------------------------------------
+
+;; Close fd after work that polls, allocates and collects, then report it.
+(def- release ((parent (pid sym)) (fd i64)) -> bool (!io !fs !actors)
+  (let ((n (churn 300 (spin 1000 1))))
+    (if (and (not (fx= n 0)) (fx= (fd-close fd) 0)) (send parent 'closed) nil)
+    t))
+
+;; Reach the state in which the actor is killed: spinning (0), parked in recv (1) or in a socket read (2).
+(def- body ((parent (pid sym)) (how i64) (ufd i64)) -> i64 (!io !net !actors)
+  (send parent 'in)
+  (cond
+    ((fx= how 0) (forever 1))
+    ((fx= how 1) (recv-match ('never 1)))
+    (t (net/acr-udp-recv-from-opt ufd 64 -1) (forever 1))))
+
+;; One cleanup.
+(def- v-single ((parent (pid sym)) (how i64) (ufd i64) (fd i64)) -> i64 (!io !fs !net !actors)
+  (unwind-protect (body parent how ufd) (release parent fd)))
+
+;; A chain of three deferred cleanups, of which one raises.
+(def- v-defers ((parent (pid sym)) (how i64) (ufd i64) (fd i64)) -> i64 (!io !fs !net !actors)
+  (defer (send parent 'first))
+  (defer (progn (spin 200 1) (error "cleanup raised")))
+  (defer (release parent fd))
+  (body parent how ufd))
+
+;; Nested on both sides: an inner cleanup, and an outer one that itself unwinds an error through two more.
+(def- v-nested ((parent (pid sym)) (how i64) (ufd i64) (fd i64)) -> i64 (!io !fs !net !actors !try)
+  (unwind-protect
+    (unwind-protect (body parent how ufd) (progn (spin 500 1) (send parent 'inner)))
+    (progn
+      (xa-try (lambda ()
+                (unwind-protect (progn (spin 200 1) (error "in cleanup"))
+                  (unwind-protect (spin 200 1) (progn (spin 200 1) (send parent 'deep))))))
+      (release parent fd))))
+
+;; Killed while the cleanup of a normal return runs, or else right after it.
+(def- v-late ((parent (pid sym)) (fd i64)) -> i64 (!io !fs !actors)
+  (let ((v (unwind-protect 7
+             (progn (send parent 'in) (release parent fd) (spin 1500 1)
+                    (send parent 'late)))))
+    (forever v)))
+
+;; Open a descriptor and run variant kind (0 single, 1 defers, 2 nested, 3 late).
+(def- victim ((parent (pid sym)) (kind i64) (how i64) (ufd i64)) -> i64 (!io !fs !net !actors !try)
+  (let ((fd (fd-open "/dev/null" 0 0)))
+    (cond
+      ((fx= kind 0) (v-single parent how ufd fd))
+      ((fx= kind 1) (v-defers parent how ufd fd))
+      ((fx= kind 2) (v-nested parent how ufd fd))
+      (t (v-late parent fd)))))
+
+;; Kill n victims of one kind, one at a time, at jittered points, or at once when only the cleanup is of interest.
+;; Returns how many of them may have met the deadline.
+(def- kill-round ((n i64) (kind i64) (how i64) (ufd i64)) -> i64 (!io !fs !net !actors !try)
+  (if (fx<= n 0)
+    0
+    (let ((p (spawn victim (list (self) kind how ufd))))
+      (monitor p)
+      (recv-match ('in t))
+      (cond
+        ((fx= kind 3) t)
+        ((fx= (fxand n 3) 0) (pause 1))
+        (t (fx> (spin (fx* 300 (fxand n 15)) 1) -1)))
+      (let ((late (kill-down (cat "kind " (str kind) " how " (str how)) p 5000)))
+        (fx+ late (kill-round (fx- n 1) kind how ufd))))))
+
+;; Require n messages of each tag, of which late may be missing.
+(def- expect-each ((label str) (n i64) (late i64) (tags (list sym))) -> bool !actors
+  (if (null tags)
+    t
+    (let ((got (count-tag (car tags) 0)))
+      (assert-ok (cat label ": " (str got) " of " (str n) " '" (str (car tags)) ", late " (str late))
+        (and (fx<= got n) (fx>= got (fx- n late))))
+      (expect-each label n late (cdr tags)))))
+
+;; Every way to be killed, for each variant: all cleanups run, no descriptor stays open.
+(def- test-kills ((n i64) (ufd i64) (how i64)) -> bool (!io !fs !net !actors !try)
+  (if (fx> how 2)
+    t
+    (let* ((label (cat "how " (str how))) (fds (open-fds))
+           (l0 (kill-round n 0 how ufd)) (_s (expect-each (cat label " single") n l0 (list 'closed)))
+           (l1 (kill-round n 1 how ufd)) (_d (expect-each (cat label " defers") n l1 (list 'closed 'first)))
+           (l2 (kill-round n 2 how ufd)) (_n (expect-each (cat label " nested") n l2 (list 'closed 'inner 'deep))))
+      (assert-ok (cat label ": leaked descriptors, " (str fds) " -> " (str (open-fds)))
+        (fx<= (open-fds) (fx+ fds (fx+ l0 (fx+ l1 l2)))))
+      (test-kills n ufd (fx+ how 1)))))
+
+;; A kill that finds the actor in a normal cleanup waits for it and then ends the actor.
+(def- test-late ((n i64)) -> bool (!io !fs !net !actors !try)
+  (expect-each "late" n (kill-round n 3 0 -1) (list 'closed 'late)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Cleanups that never end
+;; ---------------------------------------------------------------------------
+
+;; Loop forever, reporting every 256th iteration.
+(def- hog ((parent (pid sym)) (i i64)) -> i64 !actors
+  (if (fx= (fxand i 255) 255) (send parent 'tick) nil)
+  (hog parent (fx+ i 1)))
+
+;; Loop forever, catching every error.
+(def- hog-try ((parent (pid sym)) (n i64)) -> i64 (!actors !try)
+  (xa-try (lambda () (hog parent 0)))
+  (hog-try parent (fx+ n 1)))
+
+;; Loop forever over allocation.
+(def- hog-alloc ((n i64)) -> i64 (hog-alloc (churn 10 n)))
+
+;; Loop forever over file calls that park this actor.
+(def- hog-file ((n i64)) -> i64 !fs-ro
+  (hog-file (if (null (sys-stat "/dev/null")) n (fx+ n 1))))
+
+;; Never return, in way k.
+(def- never-end ((parent (pid sym)) (k i64)) -> i64 (!actors !fs-ro !try)
+  (cond
+    ((fx= k 0) (hog parent 0))
+    ((fx= k 1) (hog-try parent 0))
+    ((fx= k 2) (unwind-protect (hog parent 0) (hog parent 0)))
+    ((fx= k 3) (hog-alloc 0))
+    ((fx= k 4) (recv-match ('never 1)))
+    (t (hog-file 0))))
+
+;; Catch the kill and go on, with a hostile cleanup inside and a good one outside. Only a hostile one that waits leaves
+;; the outer one anything of the bound.
+(def- hostile ((parent (pid sym)) (k i64)) -> i64 (!actors !fs-ro !try)
+  (defer (progn (spin 500 1) (send parent 'outer)))
+  (xa-try (lambda ()
+            (unwind-protect (progn (send parent 'in) (forever 1)) (never-end parent k))))
+  (spin 100000 1)
+  (send parent 'escaped)
+  1)
+
+;; Kill n hostile actors in turn.
+(def- test-hostile ((i i64) (n i64)) -> bool (!io !actors !fs-ro !try)
+  (if (fx>= i n)
+    t
+    (let* ((k (fxmod i 6)) (label (cat "hostile " (str k))) (p (spawn hostile (list (self) k))))
+      (monitor p)
+      (recv-match ('in t))
+      (let ((late (kill-down label p 10000)))
+        (if (fx= k 4) (expect-each label 1 late (list 'outer)) (expect-each label 0 0 (list 'outer)))
+        (expect-each label 0 0 (list 'escaped))
+        ;; 4,096 polls are 16 ticks, whatever catches or nests.
+        (let ((ticks (count-tag 'tick 0)))
+          (assert-ok (cat label ": ticks " (str ticks) ", late " (str late))
+            (if (fx< k 3) (and (fx>= ticks (if (fx= late 0) 14 0)) (fx<= ticks 16)) (fx= ticks 0)))))
+      (test-hostile (fx+ i 1) n))))
+
+;; Write and remove a file in a cleanup. Each call parks this actor.
+(def- file-victim ((parent (pid sym)) (path str)) -> i64 (!io !fs !actors)
+  (write-file path "x")
+  (unwind-protect (progn (send parent 'in) (forever 1))
+    (progn (write-file path "yy") (spin 100 1) (sys-unlink path) (spin 100 1) (send parent 'removed))))
+
+;; Kill actors that touch files in their cleanup. Only a stall of 100 ms can cut one short, so most must finish even
+;; on a busy host, and none may hang. The pauses let the file workers sleep, so that the calls do park, and take over
+;; 100 ms together: a deadline left behind by the previous actor on the context would cut nearly every cleanup.
+(def- test-files ((i i64) (n i64) (path str)) -> bool (!io !fs !actors)
+  (if (fx>= i n)
+    (let ((got (count-tag 'removed 0)))
+      (sys-unlink path)
+      (assert-ok (cat "file cleanups finished: " (str got) " of " (str n)) (fx> (fx* got 2) n)))
+    (let ((p (spawn file-victim (list (self) path))))
+      (monitor p)
+      (recv-match ('in t))
+      (pause 8)
+      (kill-down "file cleanup" p 10000)
+      (test-files (fx+ i 1) n path))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Exact count of running cleanups, 4. no kill
+;; ---------------------------------------------------------------------------
+
+;; Leave n cleanups by an error, from one and from two levels, caught outside them.
+(def- noisy ((n i64)) -> i64 !try
+  (if (fx<= n 0)
+    0
+    (progn
+      (xa-try (lambda () (unwind-protect (error "body") (error "cleanup"))))
+      (xa-try (lambda () (unwind-protect 1 (unwind-protect 2 (error "inner cleanup")))))
+      (xa-try (lambda () (progn (defer (error "last")) (defer (error "first")) 3)))
+      (noisy (fx- n 1)))))
+
+;; Unwind many raising cleanups, then wait for the kill under a cleanup of 3,000 reductions.
+(def- noisy-victim ((parent (pid sym))) -> i64 (!actors !try)
+  (unwind-protect (progn (noisy 20) (send parent 'in) (forever 1))
+    (progn (noisy 20) (spin 3000 1) (send parent 'exact))))
+
+;; Kill n of them.
+(def- test-exact ((i i64) (n i64) (late i64)) -> bool (!io !actors !try)
+  (if (fx>= i n)
+    (expect-each "raising cleanups" n late (list 'exact))
+    (let ((p (spawn noisy-victim (list (self)))))
+      (monitor p)
+      (recv-match ('in t))
+      (let ((l (kill-down "raising cleanups" p 5000))) (test-exact (fx+ i 1) n (fx+ late l))))))
+
+;; Values, errors and order of cleanups that no kill touches, as one string. note collects the order.
+(def- plain ((me (pid sym))) -> str (!actors !try)
+  (let* ((a (unwind-protect (cat "v" (str (spin 0 5))) (progn (churn 50 0) (send me 'a))))
+         (b (xa-try (lambda () (unwind-protect (error "boom") (progn (spin 9000 1) (send me 'b))))))
+         (c (xa-try (lambda () (unwind-protect 1 (error "late")))))
+         (d (str (recv))) (e (str (recv))))
+    (cat a "," (str b) "," (str c) "," d e)))
+
+;; Run plain in an actor and report its result as a symbol.
+(def- plain-actor ((parent (pid sym))) -> bool (!actors !try)
+  (send parent (string-to-symbol (plain (self)))) t)
+
+;; An actor and native main agree on every value.
+(def- test-plain () -> str (!actors !try)
+  (let* ((m (plain (self))) (_p (spawn plain-actor (list (self))))
+         (g (recv-match (s (str s)) ((:after 5000) "hung"))))
+    (assert-ok (cat "no kill: " g " vs " m) (equal g m))
+    m))
+
+;; Run every group and print PASS.
+(def xa-cli-main () -> i64 (!io !net !fs !actors !try)
+  (let* ((up (net/acr-udp-bind-opt "127.0.0.1" 0)) (ufd (if (null up) -1 (car up)))
+         (path (cat "/tmp/alien-t81-" (str (sys-time-ns)))) (pl (test-plain)))
+    (assert-ok "udp socket" (fx>= ufd 0))
+    ;; The first socket wait of each worker opens the reactor's own descriptors.
+    (expect-each "warm up" 16 (kill-round 16 0 2 ufd) (list 'closed))
+    (test-kills 48 ufd 0)
+    (test-late 48)
+    (test-hostile 0 12)
+    (test-files 0 24 path)
+    (test-exact 0 24 0)
+    (test-kills 48 ufd 0)
+    (assert-ok "no kill, afterwards" (equal (test-plain) pl))
+    (print (cat "PASS t81_acr_kill_cleanup: kills=" (str (fx* 48 19)) " plain=" pl))
+    0))

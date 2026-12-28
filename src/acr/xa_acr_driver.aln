@@ -799,6 +799,15 @@
            (xa-acr-scan-a64-asm-refs (cdr insts) (if (stringp t3) (cons t3 acc) acc))))
         (t (xa-acr-scan-a64-asm-refs (cdr insts) acc))))))
 
+;; Select the acr-cleanup arms only when user code (refs) can run an unwind-protect cleanup, so that no other program
+;; carries them or the routines that only they call. target is a legacy ISA name or a target descriptor.
+(def xa-acr-cleanup-target (target refs)
+  (if (null (xa-air-rt-in-list-p "rt_b_unwind_protect" refs))
+    target
+    (let ((td (if (stringp target) (xa-tgt-lookup target) target)))
+      (list (nth 0 td) (nth 1 td) (nth 2 td) (nth 3 td) (nth 4 td) (nth 5 td) (nth 6 td)
+        (cons "acr-cleanup" (xa-air-rt-target-chain target)) (if (fx> (xa-list-len td) 8) (nth 8 td) nil)))))
+
 ;; Preserve the original ISA/PAL impl chain, adding only the disabled ACR feature arms.
 ;; stash-mode: 'open (object/--lib), 'none (closed binary with no recv-match), or 'tracked (closed binary with recv-match).
 (def- xa-acr-feature-target (target node-p reactor-p stash-mode links-p slink-p mon-p)
@@ -919,7 +928,7 @@
                        ((or (xa-acr-refs-has-p "rt_b_recv_stash_put" wl0)
                             (xa-acr-refs-has-p "rt_b_recv_stash_take" wl0)) 'tracked)
                        (t 'none)))
-         (reach (xa-acr-feature-reach wl0 alias-m body-m target node-p node-p stash-mode open-p open-p mon-p))
+         (reach (xa-acr-feature-reach wl0 alias-m body-m (xa-acr-cleanup-target target user-refs) node-p node-p stash-mode open-p open-p mon-p))
          (visited (car reach))
          (kept-rforms (xa-air-rt-raw-filter-forms opt-rforms visited nil))
          (kept-data (xa-acr-shake-data-norm data-norm visited alias-m0 nil)))

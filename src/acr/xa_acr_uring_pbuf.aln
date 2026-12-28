@@ -634,7 +634,7 @@ local(if(and(!= cw 0)(==(+($x6 cw 72)1)owner))1 0)defer_rel(if(and(!= local 0)(o
 (xchg i64(i64->ptr(+(tc-load base)122976))0(or(shl 1 62)(+($x6 w 16)1)))
 ($x11(==(load-acq i64(i64->ptr act)192)2)(if(== kind 8)(call-void
 \"rt_acr_udp_wait_cancelled\"sb($x6 w 16)))(call-void\"rt_acr_upb_unlock_wake\"sb wk)($x45(+
-(tc-load base)122976)0 0)(ret -4))($x13(call
+(tc-load base)122976)0 0)(impl(acr-cleanup($x45(+(tc-load base)122880)0 0))(portable(progn)))(ret -4))($x13(call
 \"rt_acr_tcp_fd_live_p\"(-($x6 w 64)1))(progn(if(== kind 8)(call-void\"rt_acr_udp_wait_cancelled\"sb($x6 w
 16)))(call-void\"rt_acr_upb_unlock_wake\"sb wk)($x45(+(tc-load base)122976)0 0)(ret -9)))
 ($x12 defer_rel(progn(set! dl 0)($x45 w 32 0)))(

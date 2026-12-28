@@ -53,7 +53,10 @@ ret 0)))"))
                       ($x9 (job (load-acq i64 (i64->ptr (+ tc 122984)) 0))
                         ($x12 job
                           ($x9 (child_pid (load-acq i64 (i64->ptr job) 120))
-                            (if (or (> child_pid 1) (< child_pid -1)) (sys-void kill child_pid 9))))))))
+                            (if (or (> child_pid 1) (< child_pid -1)) (sys-void kill child_pid 9))
+                            ;; A file wait in a cleanup (TC+73992) must now watch the bound of the cleanups: wake it.
+                            (impl (acr-cleanup (if (> (load i64 (i64->ptr (+ tc 73992)) 0) 0) (set! hint (shl 1 61))))
+                              (portable (progn)))))))))
                 (set! widx (load-acq i64 (i64->ptr target) 8))
                 (if (>= widx 0)
                   (while (== 1 1)
@@ -78,7 +81,7 @@ ret 0)))"))
             (call-void "rt_spin_unlock" mlk)
             ($x12 need_wake (call-void "rt_acr_signal_worker" w need_wake)
               ($x12 pushed (call-void "rt_acr_wake_sleeping_peer" w)))
-            ;; A future waiter unlinks itself from its cell once woken (rt_acr_force).
+            ;; A future waiter unlinks itself from its cell once woken (rt_acr_force). A file waiter parks again.
             (if (!= (and hint 2305843009213693952) 0) (call-void "rt_acr_wake_from_io" target))
             (if (!= (and hint 4611686018427387904) 0)
               (call-void "rt_acr_reactor_cancel_actor" target hint))))))))

@@ -1409,12 +1409,12 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   unchecked cast; parameters met only in argument positions, and every non-claiming instantiation, are
   unaffected. The one exemption is a generic ADT constructor the compiler generated: its body only stores its
   parameters behind the variant tag, so the producer keeps `(__xa_vec_lit <tag>)` as the body of its interface stub
-  ([`xa-xif-ctor-body`](../src/xa_comp_mod_iface.aln#L1029)) and an importer records the name as a proven constructor
-  ([`xa-xif-put-xctor`](../src/xa_comp_mod_iface.aln#L1435)) when that tag belongs to the ADT the stub
+  ([`xa-xif-ctor-body`](../src/xa_comp_mod_iface.aln#L1035)) and an importer records the name as a proven constructor
+  ([`xa-xif-put-xctor`](../src/xa_comp_mod_iface.aln#L1441)) when that tag belongs to the ADT the stub
   returns. The proof comes from the producer alone and is never inferred from a signature: a user function or an
   override of a constructor, whatever its name and type, publishes no proof and stays refused, and a build with
   `--check-contracts` trusts none. A constructor of an effect-parameterized ADT takes the `keep-cap` branch of
-  [`xa-xif-sig-line-pair`](../src/xa_comp_mod_iface.aln#L984) instead, because its stub has to carry the capability
+  [`xa-xif-sig-line-pair`](../src/xa_comp_mod_iface.aln#L990) instead, because its stub has to carry the capability
   spec, so it publishes no proof either and a claiming instantiation of it still fails closed. A `match` binder
   never calls the field's accessor, so it takes the field type the
   `data` declaration gives, even when a module keeps the accessor private or a definition replaces it. Whole-program builds

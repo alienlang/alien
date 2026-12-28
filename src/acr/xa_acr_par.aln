@@ -176,8 +176,11 @@ lo i)8 16)))(call-void\"rt_rem_slot\"(+(-(val->i64 out)5)(+ 16(* i 8)))(val->i64
               (progn (xadd i64 (i64->ptr act) 208 -1) ($x45 wnode 16 1))
               (call-void "rt_acr_park_wait_io" act))))
         ($x45 (+ (tc-load base) 122976) 0 0)
+        ;; In a cleanup (TC+73992) only that cleanup ends, so that the outer ones still run.
         ($x11 (== (load-acq i64 (i64->ptr act) 192) 2)
-          (tc-store sandbox 0)
+          (impl (acr-cleanup ($x45 (+ (tc-load base) 122880) 0 0)
+                  ($x13 ($x6 (+ (tc-load base) 73992) 0) (tc-store sandbox 0)))
+            (portable (tc-store sandbox 0)))
           (call-void "rt_fatal_str" (data "acr_d_msg_killed")) (ret))))))
 ;; Collect the public future creation and force routines.
 (def- xa-acr-par-future-abi ()

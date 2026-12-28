@@ -113,6 +113,48 @@
       (label "rt_acr_ctx_init_frame.fail") (mov-ri 0 231) (mov-ri 7 125) (syscall)
       (jmp "rt_acr_ctx_init_frame.fail"))))
 
+;;; Kill-safe unwind-protect for Unix green actors. A poll that sees the kill flag raises, also inside a cleanup, so
+;;; every cleanup call is counted in TC+73992 and rt_acr_poll_slow lets it go on for a bounded time (see
+;;; rt_acr_cleanup_left). The count must be exact, so a cleanup that raises has to pass through its own frame: an
+;;; actor's single cleanup therefore runs under the handler that the stock defer drain installs, as a chain of one.
+;;; Native main cannot be killed and keeps the stock single-cleanup path. Windows has its own hooks (xa-acr-win-up-*).
+
+;; Copy ir forward, inserting each edit (anchor . forward instructions) after the next instruction equal to its anchor.
+;; Edits apply in order; one whose anchor is missing fails the build.
+(def- xa-acr-splice-after (ir edits acc)
+  (cond
+    ((null ir)
+     (if (null edits) (reverse acc) (error (cat "acr-cleanup: missing trampoline anchor " (format-sexp (car (car edits)))))))
+    ((and (pairp edits) (equal (car ir) (car (car edits))))
+     (xa-acr-splice-after (cdr ir) (cdr edits) (append (reverse (cdr (car edits))) (cons (car ir) acc))))
+    (t (xa-acr-splice-after (cdr ir) edits (cons (car ir) acc)))))
+
+;; Splice edits into rt_b_unwind_protect, which starts at instruction head, or return ir unchanged without that routine.
+(def xa-acr-up-splice (ir head edits)
+  (if (null (member head ir)) ir (xa-acr-splice-after ir (cons (list head) edits) nil)))
+
+;; Leave one cleanup. Keeps rax and rdi.
+(def- xa-acr-x64-up-leave () (reverse (xa-asm nil (mov-rgs 8 73992) (sub-ri 8 1) (mov-gsr 73992 8))))
+
+;; Count the cleanups of an x86-64 rt_b_unwind_protect (forward trampoline IR), on both ways out of each call.
+(def xa-acr-x64-up-cleanup (ir)
+  (xa-acr-up-splice ir (car (xa-asm nil (label "rt_b_unwind_protect")))
+    (list
+      (list (car (xa-asm nil (label ".Lm4b_up_run_cln"))))
+      ;; The single closure is in rdi and its slot is nil. An actor joins the drain, which then ends after one call.
+      (cons (car (xa-asm nil (mov-mr 5 -48 8)))
+        (reverse (xa-asm nil (mov-rgs 0 122888) (test-rr 0 0) (jcc "ne" ".Lacr_up_one"))))
+      (list (car (xa-asm nil (label ".Lm4b_up_drain"))))
+      (cons (car (xa-asm nil (mov-rr 7 0))) (reverse (xa-asm nil (label ".Lacr_up_one"))))
+      (cons (car (xa-asm nil (label ".Lm4b_up_dlp")))
+        (reverse (xa-asm nil (mov-rgs 8 73992) (add-ri 8 1) (mov-gsr 73992 8))))
+      (cons (car (xa-asm nil (call "rt_call_clo"))) (xa-acr-x64-up-leave))
+      (cons (car (xa-asm nil (mov-rm 7 5 -48))) (reverse (xa-asm nil (cmp-ri 7 7) (jcc "e" ".Lm4b_up_ddone"))))
+      (list (car (xa-asm nil (label ".Lm4b_up_cln_err"))))
+      (cons (car (xa-asm nil (mov-mr 5 -40 0))) (xa-acr-x64-up-leave))
+      ;; Closes the list: every anchor above was found before the common exit, so inside this routine.
+      (list (car (xa-asm nil (label ".Lm4b_up_finish")))))))
+
 ;;; Windows x64 only. Keep these builders private to the assembled test harness. Do not splice them
 ;;; into the Unix switch, prefetch pass or release dispatcher. Only Windows owns the TIB and CET state.
 

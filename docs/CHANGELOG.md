@@ -183,6 +183,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Freestanding Wasm32 Alien-S `-Os` uses i32 for proven narrow comparisons and low-bit arithmetic, folds
   constant pointer displacements into memory operands where the 64-bit address cannot wrap, and reuses
   same-type locals confined to straight-line code. Bounds and configured trap behavior are preserved.
+- Fixed `--acr` actors that skipped their `unwind-protect` and `defer` cleanups when killed on Linux, Android and Apple,
+  leaking whatever the cleanup would have released. The first preemption check inside a cleanup saw the kill again and
+  aborted it. The cleanups of a killed actor now share one bound of 100 ms and 4,096 reductions that is never renewed.
+  Loops, file jobs, FIFOs and connections to other nodes all end with it, and other actors keep running meanwhile. A
+  subprocess call that is still queued by then ends its child, which is reaped as soon as no other actor uses it. Under
+  `--acr-coop`, only waits meet the bound. `--xao-cache` and `alien-link --acr` builds behave the same. Programs without
+  cleanups carry none of this code, except in those two shared-runtime builds.
 - Added a Linux shared-library test that audits all 92 ML runtime exports and checks all 79 public FFI and DLPack
   calls against the CPU contract. When a candidate is supplied, it also compares results and diagnostics with the C library.
 - Native Alien CPU tests now check fused math, HSTU, table-batched embeddings, BF16 packed logits and pack lifetime,

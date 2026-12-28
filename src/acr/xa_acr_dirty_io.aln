@@ -28,14 +28,22 @@
 ;;; 2. Static .data Globals & Builtin Closures
 ;;; ============================================================================
 
-;; Single source of truth for the 22 dirty-I/O first-class builtin closures `(stem . arity)`.
+;; Single source of truth for the 29 dirty-I/O first-class builtin closures `(stem . arity)`.
 (def- xa-acr-dio-bclo-specs ()
   '(("read_file" . 1) ("write_file" . 2) ("append_file" . 2) ("bytes_write_file" . 3)
     ("sys_stat" . 1) ("sys_mkdir" . 1) ("sys_rename" . 2) ("sys_unlink" . 1)
     ("read_line" . 0) ("sys_exec" . 2) ("proc_spawn" . 1) ("proc_spawn_pgrp" . 1) ("proc_kill_pgrp" . 1) ("proc_write" . 2)
     ("proc_read_line" . 1) ("proc_wait" . 1) ("sys_lstat" . 1) ("sys_readlink" . 1)
     ("sys_getcwd" . 0) ("sys_readdir" . 1) ("shm_ring_call" . 3)
-    ("fd_flock" . 2) ("fd_fdatasync" . 1) ("fd_fsync_dir" . 1)))
+    ("fd_flock" . 2) ("fd_fdatasync" . 1) ("fd_fsync_dir" . 1) ("fd_open" . 3) ("fd_openat" . 4)
+    ("fd_write_append" . 2) ("sys_fd_read_bytes" . 2) ("sys_fd_write_bytes" . 4)))
+
+;; True when rt_acr_io_<stem> takes the place of a builtin with that many arguments. The data of its closure names the
+;; routine, so one that does not exist fails the build.
+(def xa-acr-dio-wrapper-p (stem (arity i64)) (xa-acr-dio-spec-p (xa-acr-dio-bclo-specs) stem arity))
+(def- xa-acr-dio-spec-p (specs stem (arity i64))
+  (and (pairp specs)
+       (or (and (equal (car (car specs)) stem) (fx= (cdr (car specs)) arity)) (xa-acr-dio-spec-p (cdr specs) stem arity))))
 
 ;; Slow-lane scalar `.data` globals emitted before the 64-quad `acr_dio_proc_refs` array:
 ;; - `acr_dio_d_*` / `acr_dio_deferred` / `acr_dio_retry_owner`: deferred flock FIFOs (5 ms and 25 ms) under
@@ -133,6 +141,7 @@
 ;;;   +96..+112: sys-exec stderr buffer/len/cap; OP 22 saved cpath (+96) and openat oflags (+104)
 ;;;   +120: done    (i64) 0 while queued; the dirty worker publishes 1 with release after the last
 ;;;                       result write and never touches the job again (the submitter loops on it)
+;;; In a program with cleanups, +112 is 0 on submission, or 1 for a job in a mapping of its own (rt_acr_dio_owned_wait).
 ;;; ============================================================================
 
 ;; Return static AIR (data ...) forms for dirty I/O env key, empty string, and errors.
@@ -467,6 +476,228 @@ path)($x8(obj(-(val->i64 path)2)scratch(ptr->i64(alloca 4096)))(let-mv((buf i64)
 \"rt_acr_dio_detach_cstr\"(+ obj 16)($x6 obj 8)scratch)($x14(== buf 0)(fix-word(shl -12 3)))(let((res val(
 call\"rt_acr_dio_fd_job\"act 25 buf 0)))(call-void\"rt_acr_dio_free_buf\"buf cap)(ret res))))))"))
 
+;;; File jobs of cleanups. A dirty worker cannot be called back from a file system call, and an ordinary job lives on the
+;;; stack of the actor that waits for it. In a cleanup (TC+73992), these jobs therefore get a mapping of their own, which
+;;; an actor that is out of time leaves to the worker: job (128 bytes, +112 = 1 marks it), +128 owner (0 = the actor
+;;; waits, 1 = the worker is done, 2 = the actor left), +136 a data buffer to unmap with it and +144 its size, +4096 and
+;;; +8192 copies of the argument buffers. All other jobs notice the kill themselves, so they only leave the queue early.
+;; rt_acr_dio_owned_p names the operations concerned: files, directories, metadata and syncs.
+;; rt_acr_dio_unpin hides the job from rt_acr_otp_force_exit before its memory can go away.
+;; rt_acr_dio_owned_free releases a job that nobody waits for; ran is 0 when its operation never started. The job owns
+;; only what the worker has stored: a buffer when a read or a directory scan succeeded (0), and an open descriptor when
+;; ops 1 to 4 meant to hand it to the slow lane (7). A job that failed owns nothing, and no other operation ever does.
+(def xa-acr-dio-pool-owned-jobs ()
+  '((routine "rt_acr_dio_owned_p" ((op i64)) -> (i64)
+      (attrs noguard)
+      (ret (if (or (and (>= op 1) (<= op 8)) (and (>= op 10) (<= op 13)) (== op 24) (== op 25)) 1 0)))
+    (routine "rt_acr_dio_unpin" ((act i64)) -> ()
+      (attrs noguard)
+      (let ((mlk i64 (+ act 64)))
+        (call-void "rt_spin_lock" mlk) ($x48 (+ (tc-load base) 122984) 0 0) (call-void "rt_spin_unlock" mlk) (ret)))
+    (routine "rt_acr_dio_owned_free" (($x7 job ran)) -> ()
+      (attrs noguard)
+      ($x9 (op ($x6 job 16) act ($x6 job 8))
+        ($x12 ran
+          ($x9 (err ($x6 job 88) res ($x6 job 56))
+            (if (and (== err 0) (or (== op 1) (== op 13))) (call-void "rt_acr_dio_free_buf" res ($x6 job 72)))
+            (if (and (== err 7) (<= op 4) (>= res 0)) (sys-void close res))))
+        (call-void "rt_acr_dio_free_buf" ($x6 job 136) ($x6 job 144))
+        (sys-void munmap job 12288) (call-void "rt_acr_desc_release" act) (ret)))
+    ;; Worker side: run the job unless the actor left it in the queue, then hand it back or, if the actor is gone, free it.
+    (routine "rt_acr_dio_owned_run" ((job i64)) -> ()
+      (attrs noguard)
+      (if (== (load-acq i64 (i64->ptr job) 128) 2)
+        (progn (call-void "rt_acr_dio_owned_free" job 0) (ret)))
+      ($x9 (act ($x6 job 8))
+        ($x48 job 120 -1) (call-void "rt_acr_dio_exec_job" job)
+        (if (== (xchg i64 (i64->ptr job) 128 1) 2)
+          (progn (call-void "rt_acr_dio_owned_free" job 1) (ret)))
+        (xadd i64 (i64->ptr act) 208 1) ($x48 job 120 1)
+        (call-void "rt_acr_wake_from_io" act) (call-void "rt_acr_desc_release" act) (ret)))))
+
+;; Submit and wait for such a job. Returns 0, having done nothing, when job is not one.
+;; Buffers on this stack are copied into the mapping, and results are copied back from it. A longer path fails in the
+;; kernel at once and needs no mapping. Data of more than 4 KiB already has a mapping, whose size follows from +40.
+;; Only the inputs (+0 to +55) are copied. The rest of job is whatever the stack held, such as the buffer of an earlier
+;; read, while the result words of the new mapping are all 0 until the worker stores a result.
+(def xa-acr-dio-pool-owned-submit ()
+  '((routine "rt_acr_dio_owned_wait" (($x7 act job fast)) -> (i64)
+      (attrs noguard)
+      (if (or (== ($x6 (+ (tc-load base) 122888) 0) 0) (<= ($x6 (+ (tc-load base) 73992) 0) 0)) (ret 0))
+      ($x8 (op ($x6 job 16) a0 ($x6 job 24) a1 ($x6 job 32) lo (ptr->i64 (alloca 8)) hi (+ ($x6 act 40) ($x6 act 48))
+            fd_p (if (== op 24) 1 0)
+            s0 (if (and (== fd_p 0) (u> a0 lo) (u< a0 hi)) 1 0) s1 (if (and (u> a1 lo) (u< a1 hi)) 1 0))
+        (if (or (== (call "rt_acr_dio_owned_p" op) 0) (and (== fd_p 0) (== s0 0)) (and (== op 7) (== s1 0))) (ret 0))
+        ($x9 (r (sys mmap 0 12288 3 34 -1 0))
+          (if (or (<= r 0) (u> r -4096)) (ret 0))
+          (call-void "rt_acr_dio_memcpy" r job 56)
+          ($x12 s0 (progn (call-void "rt_acr_dio_memcpy" (+ r 4096) a0 4096) ($x45 r 24 (+ r 4096))))
+          ($x12 s1 (progn (call-void "rt_acr_dio_memcpy" (+ r 8192) a1 4096) ($x45 r 32 (+ r 8192)))
+            (if (and (>= op 2) (<= op 4)) ($x3 (i64->ptr r) 136 a1 144 (and (+ ($x6 job 40) 4095) -4096))))
+          ($x3 (i64->ptr r) 8 act 112 1)
+          (xadd i64 (i64->ptr act) 208 1) ($x48 act 216 0)
+          ($x9 (mlk (+ act 64))
+            (call-void "rt_spin_lock" mlk) ($x48 (+ (tc-load base) 122984) 0 r) (call-void "rt_spin_unlock" mlk))
+          (call-void "rt_acr_dio_enqueue" r fast)
+          (if (!= fast 0) (call-void "rt_acr_dio_fast_maybe_grow") (call-void "rt_acr_dio_maybe_grow"))
+          (while (!= (load-acq i64 (i64->ptr r) 120) 1)
+            ($x9 (dl (call "rt_acr_cleanup_left"))
+              (if (== dl 0) (call-void "rt_acr_park_wait_io" act)
+                (if (> dl 0) (call-void "rt_acr_cleanup_park" dl (+ r 120))
+                  (progn
+                    (call-void "rt_acr_dio_unpin" act)
+                    (if (== (xchg i64 (i64->ptr r) 128 2) 0) (call-void "rt_acr_cleanup_end"))
+                    ;; The worker was faster: it is about to publish the result.
+                    (while (!= (load-acq i64 (i64->ptr r) 120) 1) (spin-hint)))))))
+          (call-void "rt_acr_dio_unpin" act)
+          (call-void "rt_acr_dio_memcpy" (+ job 56) (+ r 56) 56)
+          (if (and (!= s1 0) (or (== op 1) (== op 11) (== op 13)))
+            (progn (call-void "rt_acr_dio_memcpy" a1 (+ r 8192) 4096)
+              (if (== ($x6 job 56) (+ r 8192)) ($x45 job 56 a1))))
+          (if (== op 12) (call-void "rt_acr_dio_memcpy" a0 (+ r 4096) 4096))
+          (sys-void munmap r 12288) (call-void "rt_acr_desc_release" act) (ret 1))))
+    ;; End the child of a process job (ops 17 to 19) that never started: take the handle over, SIGKILL the child or its
+    ;; group and leave the slot to rt_acr_dio_reap_left. A killed child is gone within moments, so it is mostly reaped
+    ;; here, and the scheduler worker serves other actors meanwhile. After 50 ms, or while another job still uses the
+    ;; handle, the actor ends without it. The PID is signalled only before anybody can reap it.
+    (routine "rt_acr_dio_reclaim_proc" ((job i64)) -> ()
+      (attrs noguard)
+      ($x8 (hi ($x6 job 24) slot (and hi 63) sp_i (+ (sym-addr "rt_proc_tab") (shl slot 5)) n 0)
+        (call-void "rt_w1s_proc_lock")
+        (if (!= ($x6 sp_i 0) hi) (progn (call-void "rt_w1s_proc_unlock") (ret)))
+        ($x9 (pid ($x6 sp_i 8) in_w ($x6 sp_i 16) out_r ($x6 sp_i 24))
+          (if (or (> pid 1) (< pid -1)) (sys-void kill pid 9))
+          ($x3 (i64->ptr sp_i) 0 -1 16 -2 24 -1)
+          (call-void "rt_w1s_proc_unlock")
+          (if (>= in_w 0) (sys-void close in_w))
+          (if (>= out_r 0) (sys-void close (and out_r 2147483647)))
+          (while (< n 100)
+            (if (!= (call "rt_acr_dio_reap_left" slot) 0) (break))
+            (call-void "rt_acr_cleanup_nap" 9223372036854775807 500000) (set! n (+ n 1)))
+          (ret))))
+    ;; A process slot whose owner left before its killed child was reaped has handle -1, the PID in +8 and -2 in +16. The
+    ;; last job to let go of it reaps the child, and so does the next proc-spawn, should the child outlive that job.
+    ;; Reap the child of such a slot and free it, unless a job still refers to it and may signal the PID. Returns 0 when
+    ;; the child has not ended yet, so that the caller may try again, and 1 when there is nothing left to do here.
+    (routine "rt_acr_dio_reap_left" ((slot i64)) -> (i64)
+      (attrs noguard)
+      ($x8 (sp_i (+ (sym-addr "rt_proc_tab") (shl slot 5)) refs (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))
+            wst (ptr->i64 (alloca 8)) rc 1)
+        (call-void "rt_w1s_proc_lock")
+        (if (and (and (== ($x6 sp_i 0) -1) (== ($x6 sp_i 16) -2)) (<= (load-acq i64 (i64->ptr refs) 0) 0))
+          ($x9 (pid ($x6 sp_i 8))
+            (set! rc (sys wait4 (if (< pid 0) (- 0 pid) pid) wst 1 0))
+            (if (or (== rc 0) (== rc -4)) (set! rc 0)
+              (progn ($x3 (i64->ptr sp_i) 0 0 8 0 16 -1) (set! rc 1)))))
+        (call-void "rt_w1s_proc_unlock") (ret rc)))
+    ;; Leave the child raw_pid, which has ended, to the last job that refers to its slot. This job owns the slot.
+    (routine "rt_acr_dio_leave_proc" (($x7 slot raw_pid)) -> ()
+      (attrs noguard)
+      ($x9 (sp_i (+ (sym-addr "rt_proc_tab") (shl slot 5)))
+        (call-void "rt_w1s_proc_lock") ($x3 (i64->ptr sp_i) 8 raw_pid 16 -2) (call-void "rt_w1s_proc_unlock")
+        (call "rt_acr_dio_reap_left" slot) (ret)))
+    ;; Dirty worker side: let go of a slot, and reap its child if the owner left it to the last one.
+    (routine "rt_acr_dio_proc_release" ((slot i64)) -> ()
+      (attrs noguard)
+      ($x8 (ts (ptr->i64 (alloca 16)) n 0)
+        ($x3 (i64->ptr ts) 0 0 8 1000000)
+        (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 -1)
+        (while (< n 100)
+          (if (!= (call "rt_acr_dio_reap_left" slot) 0) (break))
+          (sys-void nanosleep ts 0) (set! n (+ n 1)))
+        (ret)))
+    ;; One wait for an ordinary job. A killed cleanup out of time takes a job that is still queued back, with the result
+    ;; of a cancelled one, so that the caller frees its buffers before the next check ends the actor. A job that has
+    ;; started notices the kill at its own next check, within 100 ms, so the actor waits for it. A process job ends its
+    ;; child on this way out too, also one that would only have closed its input (op 17 with length -1).
+    (routine "rt_acr_dio_park" (($x7 act job fast)) -> ()
+      (attrs noguard)
+      ($x9 (dl (call "rt_acr_cleanup_left"))
+        (if (> dl 0) (progn (call-void "rt_acr_cleanup_park" dl (+ job 120)) (ret)))
+        (if (< dl 0)
+          (if (!= (call "rt_acr_dio_withdraw" job fast) 0)
+            ($x9 (op ($x6 job 16) a0 ($x6 job 24))
+              (if (and (or (== op 21) (== op 22)) (>= a0 0)) (sys-void close a0))
+              (if (and (>= op 17) (<= op 19)) (call-void "rt_acr_dio_reclaim_proc" job))
+              ($x3 (i64->ptr job) 56 (if (== op 23) -125 0) 64 0 72 0 80 0 88 (if (or (== op 14) (== op 20)) 0 1))
+              ($x48 job 120 1) (ret))))
+        (call-void "rt_acr_park_wait_io" act) (ret)))
+    ;; Unlink job from its lane. Returns 0 when it is no longer queued there.
+    (routine "rt_acr_dio_withdraw" (($x7 job fast)) -> (i64)
+      (attrs noguard)
+      ($x9 (qlk (if (!= fast 0) (sym-addr "acr_dio_fast_q_lock") (sym-addr "acr_dio_q_lock"))
+            qhd (if (!= fast 0) (sym-addr "acr_dio_fast_q_head") (sym-addr "acr_dio_q_head"))
+            qtl (if (!= fast 0) (sym-addr "acr_dio_fast_q_tail") (sym-addr "acr_dio_q_tail"))
+            qcnt (if (!= fast 0) (sym-addr "acr_dio_fast_queued") (sym-addr "acr_dio_queued")) cur 0 prev 0)
+        (call-void "rt_spin_lock" qlk) (set! cur ($x6 qhd 0))
+        (while (and (!= cur 0) (!= cur job)) ($x10 prev cur cur ($x6 cur 0)))
+        ($x12 cur (progn (call-void "rt_acr_dio_unlink_locked" job prev qhd qtl) ($x48 qcnt 0 (- ($x6 qcnt 0) 1))))
+        (call-void "rt_spin_unlock" qlk) (ret (if (!= cur 0) 1 0))))))
+
+;; Build rt_acr_io_<stem>, an open that runs on the scheduler worker itself. A killed cleanup must not block there: it
+;; opens with O_NONBLOCK (flag bit 128 of fd-open) and clears that again. A FIFO without a reader (-ENXIO) is retried
+;; every millisecond until the bound of the cleanups ends the actor. Reading ends open at once, without a writer.
+;; lead is the parameter list before the path, and dir the descriptor that the path is relative to.
+(def- xa-acr-dio-mk-open-routine (stem lead dir)
+  (let ((stock (cat "rt_b_" stem)))
+    `(routine ,(cat "rt_acr_io_" stem) (,@lead (path val) (flags val) (mode val)) -> (val)
+       (let ((fw i64 (val->i64 flags)) (st i64 (ptr->i64 (alloca 48))) (wait i64 0))
+         (if (or (== (call "rt_acr_cleanup_check") 0) (!= (and fw 7) 0) (!= (and fw 1024) 0))
+           (tailcall ,stock ,@(xa-acr-dio-names lead nil) path flags mode))
+         (while (== 1 1)
+           (let* ((r val (call ,stock ,@(xa-acr-dio-names lead nil) path (fix-word (or fw 1024)) mode))
+                  (fd i64 (sar (val->i64 r) 3)))
+             ;; A socket or a missing device also answers -ENXIO, but for good.
+             (set! wait 0)
+             (if (== fd -6)
+               (if (>= (call "rt_acr_dio_stat_at" ,dir (+ (- (val->i64 path) 2) 16) 2048 0 st) 0)
+                 (if (== (and (load i64 (i64->ptr st) 0) 61440) 4096) (set! wait 1))))
+             (if (== wait 0)
+               (progn
+                 (if (>= fd 0)
+                   (let ((fl i64 (sys fcntl fd 3 0))) (if (>= fl 0) (sys-void fcntl fd 4 (and fl -2049)))))
+                 (ret r))))
+           (call-void "rt_acr_cleanup_nap" (call "rt_acr_cleanup_check") 1000000))
+         (ret (nil))))))
+
+;; Names of a parameter list, in order.
+(def- xa-acr-dio-names (ps acc) (if (null ps) (reverse acc) (xa-acr-dio-names (cdr ps) (cons (car (car ps)) acc))))
+
+;; Emit the descriptor calls that a killed cleanup makes without blocking its scheduler worker. rt_acr_cleanup_fd_wait
+;; returns once fd is ready for events (poll bits), at once outside a killed cleanup or for a regular file.
+(def- xa-acr-dio-abi-cleanup-fd ()
+  (list
+    '(routine "rt_acr_cleanup_fd_wait" ((fd i64) (events i64)) -> ()
+       (attrs noguard)
+       (let ((pfd i64 (ptr->i64 (alloca 8))) (ts i64 (ptr->i64 (alloca 16))))
+         (while (== 1 1)
+           (let ((dl i64 (call "rt_acr_cleanup_check")))
+             (if (== dl 0) (ret))
+             ($x51 pfd 0 (trunc i32 fd)) (store i16 (i64->ptr pfd) 4 (trunc i16 events))
+             (store i16 (i64->ptr pfd) 6 (trunc i16 0)) ($x3 (i64->ptr ts) 0 0 8 0)
+             (if (!= (sys ppoll pfd 1 ts 0 8) 0) (ret))
+             (call-void "rt_acr_cleanup_nap" dl 1000000)))))
+    (xa-acr-dio-mk-open-routine "fd_open" nil -100)
+    (xa-acr-dio-mk-open-routine "fd_openat" '((dirfd val)) '(sar (val->i64 dirfd) 3))
+    ;; A pipe that polls writable takes 4,096 bytes without blocking.
+    '(routine "rt_acr_io_fd_write_append" ((fd_v val) (data_v val)) -> (val)
+       (if (or (== (call "rt_acr_cleanup_check") 0) (!= (and (val->i64 data_v) 7) 2) (!= (and (val->i64 fd_v) 7) 0))
+         (tailcall "rt_b_fd_write_append" fd_v data_v))
+       (call-void "rt_w1s_chk_cap" 4)
+       (let ((fd i64 (sar (val->i64 fd_v) 3)) (n i64 (load i64 (i64->ptr (- (val->i64 data_v) 2)) 8)) (off i64 0))
+         (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
+         (while (< off n)
+           (call-void "rt_acr_cleanup_fd_wait" fd 4)
+           (let ((rc i64 (sys write fd (+ (+ (- (val->i64 data_v) 2) 16) off) (if (> (- n off) 4096) 4096 (- n off)))))
+             (if (< rc 0) (if (!= rc -4) (ret (fix-word (shl rc 3)))) (set! off (+ off rc)))))
+         (ret (fix-word (shl off 3)))))
+    '(routine "rt_acr_io_sys_fd_read_bytes" ((fd_v val) (n_v val)) -> (val)
+       (if (== (and (val->i64 fd_v) 7) 0) (call-void "rt_acr_cleanup_fd_wait" (sar (val->i64 fd_v) 3) 1))
+       (tailcall "rt_b_sys_fd_read_bytes" fd_v n_v))
+    '(routine "rt_acr_io_sys_fd_write_bytes" ((fd_v val) (buf val) (off_v val) (len_v val)) -> (val)
+       (if (== (and (val->i64 fd_v) 7) 0) (call-void "rt_acr_cleanup_fd_wait" (sar (val->i64 fd_v) 3) 4))
+       (tailcall "rt_b_sys_fd_write_bytes" fd_v buf off_v len_v))))
+
 ;; Collect actor-side wrappers in declaration order for both runtime manifests.
 (def- xa-acr-dio-abi-routines ()
   (xa-air-rt-w1n-expand-list
@@ -474,7 +705,7 @@ call\"rt_acr_dio_fd_job\"act 25 buf 0)))(call-void\"rt_acr_dio_free_buf\"buf cap
       (list (xa-acr-dio-abi-read) (xa-acr-dio-abi-write) (xa-acr-dio-abi-bytes-write)
         (xa-acr-dio-abi-metadata) (xa-acr-dio-abi-paths) (xa-acr-dio-abi-directory)
         (xa-acr-dio-abi-read-line) (xa-acr-dio-abi-exec) (xa-acr-dio-abi-proc-input)
-        (xa-acr-dio-abi-proc-output) (xa-acr-dio-abi-shm) (xa-acr-dio-abi-fd)))
+        (xa-acr-dio-abi-proc-output) (xa-acr-dio-abi-shm) (xa-acr-dio-abi-fd) (xa-acr-dio-abi-cleanup-fd)))
     nil (xa-air-rt-w1n-stmpl) nil))
 
 ;; Return the complete list of trusted Alien-S v2 forms for the ACR dirty I/O module.
@@ -499,7 +730,7 @@ call\"rt_acr_dio_fd_job\"act 25 buf 0)))(call-void\"rt_acr_dio_free_buf\"buf cap
 
 ;; Return the exact signature allowlist matching every (routine ...) in xa-acr-dio-forms.
 (def xa-acr-dio-expected-sigs ()
-  (let ((s "dio_memcpy:iii: dio_detach_cstr:iii:ii dio_detach_bytes:iii:ii dio_free_buf:ii: dio_read_stream:ii:iiii dio_read_stream_slow:iii:iiii dio_stat_at:iiiii:i dio_stat_fd:ii:i dio_stat_path:ii:i dio_sb_rem::i dio_detach_argv:vi:ii dio_grow_buf:iiiii:i dio_wait_fd:iii:i dio_rl_lookahead:ii:i dio_stdin_mode::i dio_stdin_read1:ii:i dio_rl_poison:i: dio_fd_read_line:iiii: dio_exec_readdir:iii: dio_exec_fail_job:iiiiiiii: dio_exec_sys_exec:i: dio_publish_child:ii:i dio_cancelled:i:i dio_unpublish_child:i: dio_pgrp_exited_p:i:i dio_wait_fd_pgrp:iii:i dio_reap_child:iiii:i dio_write_nonblock:iii:ii dio_write_all:iiii:i dio_cancel_proc:ii: dio_exec_proc_spawn:i: dio_exec_proc_write:i: dio_exec_proc_read_line:i: dio_exec_proc_wait:i: dio_exec_write_slow:i: dio_flock_identity:iii:i dio_flock_wait:iii:i dio_sync_dir:i:i dio_exec_fd:iiii: dio_exec_job:i: dio_op_is_fast:i:i dio_spawn_worker:ii:i dio_maybe_grow:: dio_blocked_maybe_grow:: dio_fast_maybe_grow:: dio_job_blocking:i:i dio_cancel_job:i: dio_append_locked:iii: dio_unlink_locked:iiii: dio_retry_head_locked::iii dio_defer_flock:i:i dio_worker_loop:ii: dio_worker_entry:i: dio_fast_worker_entry:i: dio_ensure:: dio_fast_ensure:: dio_enqueue:ii: dio_submit_and_wait:ii: io_read_file:v:v dio_finish_write_handoff:iiiiii: io_write_file:vv:v io_append_file:vv:v io_bytes_write_file:vvv:v io_sys_stat:v:v io_sys_mkdir:v:v io_sys_rename:vv:v io_sys_unlink:v:v io_sys_lstat:v:v io_sys_readlink:v:v io_sys_getcwd::v io_sys_readdir:v:v dio_finish_read_line:i:v io_read_line::v io_sys_exec:vv:v io_proc_spawn_ex:vi:v io_proc_spawn:v:v io_proc_spawn_pgrp:v:v io_proc_kill_pgrp:v:v io_proc_write:vv:v io_proc_read_line:v:v io_proc_wait:v:v io_shm_ring_call:vvv:v dio_fd_job:iiii:v io_fd_flock:vv:v io_fd_fdatasync:v:v io_fd_fsync_dir:v:v"))
+  (let ((s "dio_memcpy:iii: dio_detach_cstr:iii:ii dio_detach_bytes:iii:ii dio_free_buf:ii: dio_read_stream:ii:iiii dio_read_stream_slow:iii:iiii dio_stat_at:iiiii:i dio_stat_fd:ii:i dio_stat_path:ii:i dio_sb_rem::i dio_detach_argv:vi:ii dio_grow_buf:iiiii:i dio_wait_fd:iii:i dio_rl_lookahead:ii:i dio_stdin_mode::i dio_stdin_read1:ii:i dio_rl_poison:i: dio_fd_read_line:iiii: dio_exec_readdir:iii: dio_exec_fail_job:iiiiiiii: dio_exec_sys_exec:i: dio_publish_child:ii:i dio_cancelled:i:i dio_unpublish_child:i: dio_pgrp_exited_p:i:i dio_wait_fd_pgrp:iii:i dio_reap_child:iiii:i dio_write_nonblock:iii:ii dio_write_all:iiii:i dio_cancel_proc:ii: dio_exec_proc_spawn:i: dio_exec_proc_write:i: dio_exec_proc_read_line:i: dio_exec_proc_wait:i: dio_exec_write_slow:i: dio_flock_identity:iii:i dio_flock_wait:iii:i dio_sync_dir:i:i dio_exec_fd:iiii: dio_exec_job:i: dio_op_is_fast:i:i dio_spawn_worker:ii:i dio_maybe_grow:: dio_blocked_maybe_grow:: dio_fast_maybe_grow:: dio_job_blocking:i:i dio_cancel_job:i: dio_append_locked:iii: dio_unlink_locked:iiii: dio_retry_head_locked::iii dio_defer_flock:i:i dio_worker_loop:ii: dio_worker_entry:i: dio_fast_worker_entry:i: dio_ensure:: dio_fast_ensure:: dio_owned_p:i:i dio_unpin:i: dio_owned_free:ii: dio_owned_run:i: dio_owned_wait:iii:i dio_reclaim_proc:i: dio_reap_left:i:i dio_leave_proc:ii: dio_proc_release:i: dio_park:iii: dio_withdraw:ii:i dio_enqueue:ii: dio_submit_and_wait:ii: io_read_file:v:v dio_finish_write_handoff:iiiiii: io_write_file:vv:v io_append_file:vv:v io_bytes_write_file:vvv:v io_sys_stat:v:v io_sys_mkdir:v:v io_sys_rename:vv:v io_sys_unlink:v:v io_sys_lstat:v:v io_sys_readlink:v:v io_sys_getcwd::v io_sys_readdir:v:v dio_finish_read_line:i:v io_read_line::v io_sys_exec:vv:v io_proc_spawn_ex:vi:v io_proc_spawn:v:v io_proc_spawn_pgrp:v:v io_proc_kill_pgrp:v:v io_proc_write:vv:v io_proc_read_line:v:v io_proc_wait:v:v io_shm_ring_call:vvv:v dio_fd_job:iiii:v io_fd_flock:vv:v io_fd_fdatasync:v:v io_fd_fsync_dir:v:v cleanup_fd_wait:ii: io_fd_open:vvv:v io_fd_openat:vvvv:v io_fd_write_append:vv:v io_sys_fd_read_bytes:vv:v io_sys_fd_write_bytes:vvvv:v"))
     (xa-acr-dio-sigs-unpack s 0 (len s) nil)))
 
 ;;; ============================================================================

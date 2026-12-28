@@ -1028,6 +1028,102 @@
       (error (cat "acr-pass: AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
       (list lmod-new bclo-new (list (nth 1 pr) (nth 2 pr) (nth 3 pr))))))
 
+;;; 4b2. Descriptor Calls of Cleanups
+
+;; Descriptor builtins that may block their scheduler worker, and so need the wrapper of a killed cleanup.
+(def- xa-acr-p-cleanup-io-names () '("fd-open" "fd-openat" "fd-write-append" "sys-fd-read-bytes" "sys-fd-write-bytes"))
+
+;; Map them to " <stock routine>:<stem> ...", where rt_acr_io_<stem> is the wrapper and __acr_b_<stem> its closure. The
+;; routines come from the builtin table that every backend resolves calls and closures with. A name that is no builtin, or
+;; whose wrapper is missing or takes other arguments, is an error, since its calls would silently stay as they are.
+(def xa-acr-cleanup-io-table (names acc)
+  (if (null names)
+    acc
+    (let* ((bi (xa-builtin-info (car names))) (stock (if (null bi) "" (str (nth 1 bi))))
+           (stem (if (and (fx> (len stock) 5) (string-eq-at stock 0 "rt_b_")) (sub stock 5 (len stock)) "")))
+      (if (and (pairp bi) (xa-acr-dio-wrapper-p stem (nth 0 bi)))
+        (xa-acr-cleanup-io-table (cdr names) (cat acc stock ":" stem " "))
+        (error (cat "acr-pass: no cleanup wrapper for descriptor builtin " (str (car names))))))))
+
+;; Those of the names above that a function of fns has. There, the bare name means that function and not the builtin.
+(def- xa-acr-p-cleanup-io-shadows (fns acc)
+  (if (null fns)
+    acc
+    (let ((nm (xa-air-fn-name (car fns))))
+      (xa-acr-p-cleanup-io-shadows (cdr fns) (if (xa-air-rt-in-list-p nm (xa-acr-p-cleanup-io-names)) (cons nm acc) acc)))))
+
+;; The closure to use for the function value h.clo.new nm, or nil to keep it. ctx is (table . shadows). A builtin comes
+;; as its bare name or, however the program shadows it, as __xa_b_<name>.
+(def- xa-acr-p-cleanup-io-clo (nm ctx)
+  (let* ((bi (if (or (not (stringp nm)) (xa-air-rt-in-list-p nm (cdr ctx))) nil (xa-builtin-info (xa-acr-p-strip-b-pfx nm))))
+         (stem (if (null bi) nil (xa-acr-p-kv (nth 1 bi) (car ctx)))))
+    (if (null stem) nil (cat "__acr_b_" stem))))
+
+;; The wrapper for the runtime call of routine nm, or nil to keep it.
+(def- xa-acr-p-cleanup-io-rt (nm ctx)
+  (let ((stem (if (stringp nm) (xa-acr-p-kv nm (car ctx)) nil))) (if (null stem) nil (cat "rt_acr_io_" stem))))
+
+;; Redirect one instruction (term-p nil) or terminator, or return it as it is.
+(def- xa-acr-p-cleanup-io-op (x term-p ctx)
+  (let* ((op (str (if term-p (xa-air-term-op x) (xa-air-inst-op x))))
+         (args (if term-p (xa-air-term-args x) (xa-air-inst-args x)))
+         (to (cond
+               ((not (pairp args)) nil)
+               ((or (equal op "call.rt") (equal op "tailcall.rt")) (xa-acr-p-cleanup-io-rt (xa-air-v-callee-name args) ctx))
+               ((equal op "h.clo.new") (xa-acr-p-cleanup-io-clo (xa-air-v-callee-name args) ctx))
+               (t nil))))
+    (cond
+      ((null to) x)
+      (term-p (xa-air-mk-term (xa-air-term-op x) (xa-cl2 'imm-sym to (cdr args)) (xa-air-term-src x) (xa-air-term-attrs x)))
+      (t (xa-air-mk-inst (xa-air-inst-dsts x) (xa-air-inst-op x) (xa-cl2 'imm-sym to (cdr args))
+           (xa-air-inst-facts x) (xa-air-inst-src x) (xa-air-inst-attrs x))))))
+
+;; Redirect insts[i..n) onto the reversed list acc.
+(def- xa-acr-p-cleanup-io-insts (insts (i i64) (n i64) ctx acc)
+  (if (fx>= i n)
+    acc
+    (xa-acr-p-cleanup-io-insts insts (fx+ i 1) n ctx (cons (xa-acr-p-cleanup-io-op (xa-air-v-inst-at insts i) nil ctx) acc))))
+
+;; Redirect blocks[b..nb) onto acc, in order.
+(def- xa-acr-p-cleanup-io-blks (blocks (b i64) (nb i64) ctx acc)
+  (if (fx>= b nb)
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (xa-air-v-blk-at blocks b)) (insts (xa-air-blk-insts blk)) (term (xa-air-blk-term blk)))
+      (xa-acr-p-cleanup-io-blks blocks (fx+ b 1) nb ctx
+        (cons (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                (xa-air-list-to-vec (reverse (xa-acr-p-cleanup-io-insts insts 0 (xa-air-v-ninsts insts) ctx nil)))
+                (if (null term) nil (xa-acr-p-cleanup-io-op term t ctx)) (xa-air-blk-attrs blk))
+              acc)))))
+
+;; True when refs names a descriptor builtin of the table above.
+(def- xa-acr-p-cleanup-io-refs-p (refs ctx)
+  (and (pairp refs)
+       (or (not (null (xa-acr-p-cleanup-io-rt (car refs) ctx))) (xa-acr-p-cleanup-io-refs-p (cdr refs) ctx))))
+
+;; Redirect every function of fns that makes such a call.
+(def- xa-acr-p-cleanup-io-loop (fns ctx acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((fn (car fns)) (blocks (xa-air-fn-blocks fn)))
+      (xa-acr-p-cleanup-io-loop (cdr fns) ctx
+        (cons (if (xa-acr-p-cleanup-io-refs-p (xa-air-rt-shake-scan-mod-fns (list fn) nil) ctx)
+                (xa-air-opt-rebuild-fn fn (xa-acr-p-cleanup-io-blks blocks 0 (xa-air-v-nblks blocks) ctx nil))
+                fn)
+              acc)))))
+
+;; Give the descriptor calls of a program with cleanups the wrappers that a killed cleanup needs, so that they cannot
+;; block its scheduler worker past the bound of the cleanups. Functions that never reach rt_b_unwind_protect stay as they
+;; are, unless always-p. visible holds every function that fns can name, also those of other units. Returns fns with their
+;; runtime references: (fns . refs).
+(def xa-acr-cleanup-io-fns (fns visible always-p)
+  (let* ((refs (xa-air-rt-shake-scan-mod-fns fns nil))
+         (ctx (if (or always-p (not (null (xa-air-rt-in-list-p "rt_b_unwind_protect" refs))))
+                (cons (xa-acr-cleanup-io-table (xa-acr-p-cleanup-io-names) " ") (xa-acr-p-cleanup-io-shadows visible nil))
+                nil)))
+    (if (or (null ctx) (not (xa-acr-p-cleanup-io-refs-p refs ctx)))
+      (cons fns refs)
+      (let ((fns1 (xa-acr-p-cleanup-io-loop fns ctx nil))) (cons fns1 (xa-air-rt-shake-scan-mod-fns fns1 nil))))))
+
 ;;; 4c. ACR Front Half: Stage 1 + JIT Check + Audit/Rewrite (Fused Parallel Fast Path)
 ;;; The canonical front half is the stock M4b stage 1 (xa-air-m4b-stage1-user), the JIT-host rejection and
 ;;; xa-acr-audit-and-rewrite-mod, run in that order. Stock stage 1 optimizes 8 equal-count def chunks on 8 pool

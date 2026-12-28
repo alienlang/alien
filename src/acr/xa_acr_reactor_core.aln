@@ -675,10 +675,12 @@ load-acq i64(i64->ptr(sym-addr\"acr_idle_sleepers\"))0)0))(call-void\"rt_acr_sig
     nil (xa-air-rt-w1n-stmpl) nil))
 ;; Return the stack-pinned reactor wait_park routine (kept under the 150 LOC function cap). Its TC+122976 wait hint is
 ;; stored before the shard lock's full barrier, and the kill flag is checked under that lock.
-;; rt_acr_reactor_wait_abort leaves a wait that never parked: it drops the fd pin and the hint and returns rc.
+;; rt_acr_reactor_wait_abort leaves a wait that never parked: it drops the fd pin and the hint and returns rc. After a
+;; kill (-4) it also drops the ordinary slice, like every other look at the kill flag.
 (def- xa-acr-reactor-wait-park-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_reactor_wait_abort\"((rc i64))->(i64)(attrs noguard)
+(impl(acr-cleanup($x11(== rc -4)($x45(+(tc-load base)122880)0 0)))(portable(progn)))
 ($x45(+(tc-load base)122976)0 0)(call-void\"rt_acr_tcp_fd_unpin_cur\")(ret rc))
 (routine\"rt_acr_reactor_wait_park\"(($x7 fd events_mask dl0 close_key key2 persist0))i64(if(==(
 load-acq i64(i64->ptr(sym-addr\"acr_reactor_inited\"))0)0)(call-void\"rt_acr_reactor_ensure\"))
@@ -773,6 +775,7 @@ load-acq i64(i64->ptr w)56)0)(call-void\"rt_acr_park_wait_io\"act))
                   (store-rel i64 (i64->ptr sb) 0 0)
                   (if (!= ps_u 0) (store-rel i64 (i64->ptr ps_u) 0 0))
                   (store i64 (i64->ptr (+ (tc-load base) 122976)) 0 0)
+                  (impl (acr-cleanup (store i64 (i64->ptr (+ (tc-load base) 122880)) 0 0)) (portable (progn)))
                   (ret -4)))
               (let ((sth i64 (load-acq i64 (i64->ptr tslot) 8))
                     (genh i64 (load-acq i64 (i64->ptr tslot) 0)))

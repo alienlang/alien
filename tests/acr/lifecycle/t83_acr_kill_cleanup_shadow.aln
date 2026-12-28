@@ -1,0 +1,42 @@
+;;; tests/acr/lifecycle/t83_acr_kill_cleanup_shadow.aln -- a program's own function is never taken for a builtin
+;;; In a program with cleanups, five descriptor builtins get wrappers that a killed cleanup can leave (t82). A program
+;;; that defines functions with these names must reach its own ones, called directly and as function values. The runner
+;;; also builds this with --xao-cache and alien-link, where the wrappers are used even without a cleanup.
+
+;; The five names, each with a result that no builtin returns.
+(def fd-open ((path str) (flags i64) (mode i64)) -> i64 (fx+ 4100 (fx+ (len path) (fx+ flags mode))))
+(def fd-openat ((dir i64) (path str) (flags i64) (mode i64)) -> i64 (fx+ 4200 (fx+ (fx+ dir (len path)) (fx+ flags mode))))
+(def fd-write-append ((fd i64) (data str)) -> i64 (fx+ 4300 (fx+ fd (len data))))
+(def sys-fd-read-bytes ((fd i64) (n i64)) -> i64 (fx+ 4400 (fx+ fd n)))
+(def sys-fd-write-bytes ((fd i64) (data str) (off i64) (n i64)) -> i64 (fx+ 4500 (fx+ (fx+ fd (len data)) (fx+ off n))))
+
+;; Return 0 if got is want. Otherwise print a diagnostic and return 1, so that one run shows every name that is wrong.
+(def- wrong ((label str) (want i64) (got i64)) -> i64 !io
+  (if (fx= got want) 0 (progn (print (cat "t83 FAIL: " label ": " (str got) " instead of " (str want))) 1)))
+
+;; Make every call with descriptor 1 and data that must not show up in the output, and return how many went wrong. i is
+;; 0, which the compiler does not know, so that it cannot tell what a call through (nth i ...) reaches.
+(def- calls ((i i64)) -> i64 (!io !fs !dyn)
+  (let ((f fd-open))
+    (+ (wrong "fd-open" 4102 (fd-open "x" 1 0))
+       (wrong "fd-openat" 4204 (fd-openat 2 "x" 1 0))
+       (wrong "fd-write-append" 4307 (fd-write-append 1 "HIJACK"))
+       (wrong "sys-fd-read-bytes" 4401 (sys-fd-read-bytes 0 1))
+       (wrong "sys-fd-write-bytes" 4513 (sys-fd-write-bytes 1 "HIJACK" 0 6))
+       (wrong "let-bound fd-open" 4102 (f "x" 1 0))
+       (wrong "fd-open value" 4102 (funcall (nth i (list fd-open)) "x" 1 0))
+       (wrong "fd-openat value" 4204 (funcall (nth i (list fd-openat)) 2 "x" 1 0))
+       (wrong "fd-write-append value" 4307 (funcall (nth i (list fd-write-append)) 1 "HIJACK"))
+       (wrong "sys-fd-write-bytes value" 4513 (funcall (nth i (list sys-fd-write-bytes)) 1 "HIJACK" 0 6))
+       (wrong "sys-fd-read-bytes value" 4401 (funcall (nth i (list sys-fd-read-bytes)) 0 1)))))
+
+;; Make the calls in the body and again in the cleanup, and report each count to parent.
+(def- actor ((parent (pid i64)) (i i64)) -> i64 (!io !fs !actors !dyn)
+  (unwind-protect (progn (send parent (calls i)) 0) (send parent (calls i))))
+
+(def xa-cli-main () -> i64 (!io !fs !actors !dyn)
+  (spawn actor (list (self) 0))
+  (let* ((body (recv-timeout 20000)) (cleanup (recv-timeout 20000)))
+    (if (and (equal body (cons 'ok 0)) (equal cleanup (cons 'ok 0)))
+      (progn (print "PASS t83_acr_kill_cleanup_shadow") 0)
+      (error (cat "t83 FAIL: wrong calls: " (str body) " in the body, " (str cleanup) " in the cleanup")))))

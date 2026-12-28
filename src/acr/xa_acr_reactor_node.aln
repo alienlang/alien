@@ -41,16 +41,20 @@
     (data "acr_d_node_lbl_c" "raw" (65 76 78 79 68 69 45 67))
     (data "acr_d_node_lbl_s" "raw" (65 76 78 79 68 69 45 83))))
 
-;; Emit node backoff, peer locking, deadline transfers and the client handshake.
+;; Emit node backoff, peer locking, deadline transfers and the client handshake. The scheduler would requeue a killed
+;; actor at once, so in a cleanup that actor sleeps on a timer of its own, never past the bound of its cleanups. Each
+;; retry loop below gives up, as on its own timeout, once that bound is spent.
 (def- xa-acr-reactor-node-hs-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_node_backoff\"((wake_ns i64))->()(attrs noguard)($x8(tc(tc-load base)act($x6(+ tc
 122888)0))(if(== act 0)(let((ts ptr(alloca 16)))($x3 ts 0 0 8 50000)(sys-void nanosleep(ptr->i64 ts)0)(ret
-)))($x8(w($x6(+ tc 122896)0)sched_rsp($x6 w 40)sched_tc($x6 w 48))($x45(+ tc 122928)0 2)($x45(+ tc 122936)
+)))(impl(acr-cleanup(let((cdl i64(call\"rt_acr_cleanup_left\")))($x12 cdl(progn(if(> cdl 0)(call-void
+\"rt_acr_cleanup_park\"(if(< wake_ns cdl)wake_ns cdl)0))(ret)))))(portable(progn)))($x8(w($x6(+ tc 122896)0)sched_rsp($x6 w 40)sched_tc($x6 w 48))($x45(+ tc 122928)0 2)($x45(+ tc 122936)
 0 wake_ns)(call-void\"rt_acr_ctx_switch\"(+ act 24)sched_rsp sched_tc)(call-void\"rt_acr_finish_handoff\")
 )))(routine\"rt_acr_node_lock_peer\"(($x7 peer dl_ns))i64($x9(lk(+ peer 16))(while(== 1 1)($x13(load-acq
 i64(i64->ptr lk)0)(let-mv((old i64)(ok b1))(cas i64(i64->ptr lk)0 0 1)($x14 ok 0)))(let((now i64(call
-\"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)(call-void\"rt_acr_node_backoff\"(+ now 50000))))(
+\"rt_acr_now_ns\")))($x14(or(< now 0)(>= now dl_ns))-1)(impl(acr-cleanup($x14(<(call
+\"rt_acr_cleanup_left\")0)-1))(portable(progn)))(call-void\"rt_acr_node_backoff\"(+ now 50000))))(
 ret -1)))(routine\"rt_acr_node_wait_dl\"(($x7 fd events dl_ns))i64(let((now i64(call\"rt_acr_now_ns\")))(
 $x14(or(< now 0)(>= now dl_ns))0)($x9(wms(sdiv(+(- dl_ns now)999999)1000000))(tailcall
 \"rt_acr_reactor_wait_fd\"fd events(if(< wms 1)1 wms)))))(routine\"rt_acr_node_xfer\"(($x7 fd buf n
@@ -94,7 +98,8 @@ ret peer)))(routine\"rt_acr_node_drop_fd_locked\"(($x7 peer fd))->()(attrs nogua
 "(routine\"rt_acr_node_write_frame\"(($x7 peer hdr enc plen))i64($x9(lk(+ peer 16)dl 0 got 0)(while(== got
 0)($x13(load-acq i64(i64->ptr lk)0)(let-mv((old i64)(ok b1))(cas i64(i64->ptr lk)0 0 1)($x15 ok got 1)))($x13
 got(let((now i64(call\"rt_acr_now_ns\")))($x14(< now 0)1)($x15(== dl 0)dl(+ now 999999999))($x14(>= now dl)1)(
-call-void\"rt_acr_node_backoff\"(+ now 50000)))))(tailcall\"rt_acr_node_write_frame_locked\"peer hdr enc plen)
+impl(acr-cleanup($x14(<(call\"rt_acr_cleanup_left\")0)1))(portable(progn)))(call-void\"rt_acr_node_backoff\"(+ now
+50000)))))(tailcall\"rt_acr_node_write_frame_locked\"peer hdr enc plen)
 ))(routine\"rt_acr_node_write_frame_locked\"(($x7 peer hdr enc plen))i64($x9(mh(ptr->i64(alloca 56))iov(
 ptr->i64(alloca 32))lk(+ peer 16)total(+ plen 12)dl 0 off 0 fd -1)(memset(i64->ptr mh)(trunc i8 0)56)($x45
 mh 16 iov)(set! fd(load-acq i64(
@@ -839,6 +844,7 @@ $x9(tid(call\"rt_clone_thread\"(sym-addr\"rt_acr_node_conn_loop\")cfd(+ stk 2097
             (if (or (< now 0) (>= now dl))
               (let-mv ((_old i64) (_ok b1)) (cas i64 (i64->ptr peer) 40 base (or base (shl 2 32)))
                 (ret 0)))
+            (impl (acr-cleanup (if (< (call "rt_acr_cleanup_left") 0) (ret 0))) (portable (progn)))
             (call-void "rt_acr_node_backoff" (+ now 1000000))))
         (ret 0)))))
 

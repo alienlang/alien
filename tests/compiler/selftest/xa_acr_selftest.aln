@@ -1696,6 +1696,21 @@
       "unknown capability denied fail-closed")
     "acr-cap-guard-selftest ok (3 known accepted, 1 unknown denied)"))
 
+;; Every descriptor builtin that a killed cleanup may block in must have a wrapper with its arguments. A name that is
+;; no builtin, or one without a wrapper, must be an error, because its calls would otherwise stay as they are.
+(def- xa-acr-selftest-cleanup-io () !try
+  (xa-acr-st-assert
+    (equal (xa-acr-cleanup-io-table '("fd-open" "sys-fd-write-bytes") " ")
+      " rt_b_fd_open:fd_open rt_b_sys_fd_write_bytes:sys_fd_write_bytes ")
+    "cleanup wrappers of two descriptor builtins")
+  (xa-acr-st-assert (pairp (xa-acr-cleanup-io-fns nil nil t)) "cleanup wrappers of all descriptor builtins")
+  (xa-acr-st-expect-msg "misspelled descriptor builtin"
+    (xa-try (lambda () (xa-acr-cleanup-io-table '("fd-open" "fd_openat") " "))) "no cleanup wrapper for descriptor builtin fd_openat")
+  (xa-acr-st-expect-msg "descriptor builtin without a wrapper"
+    (xa-try (lambda () (xa-acr-cleanup-io-table '("fd-close") " "))) "no cleanup wrapper for descriptor builtin fd-close")
+  (xa-acr-st-assert (null (xa-acr-dio-wrapper-p "fd_open" 2)) "wrapper with other arguments refused")
+  "acr-cleanup-io-selftest ok (5 wrappers, 3 refusals)")
+
 ;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
 ;; par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 (def xa-acr-selftest-all () (!jit !io !try)
@@ -1722,8 +1737,10 @@
          (r10 (xa-acr-selftest-x64-android))
          (_10 (xa-acr-c-show-selftest r10))
          (r11 (xa-acr-selftest-cap-guard))
-         (_11 (xa-acr-c-show-selftest r11)))
-    "acr-selftest-all ok (11/11)"))
+         (_11 (xa-acr-c-show-selftest r11))
+         (r12 (xa-acr-selftest-cleanup-io))
+         (_12 (xa-acr-c-show-selftest r12)))
+    "acr-selftest-all ok (12/12)"))
 
 ;; Check that an AArch64 ASM IR list contains zero raw svc instructions.
 (def- xa-acr-a64-ir-has-svc-p (ir)
