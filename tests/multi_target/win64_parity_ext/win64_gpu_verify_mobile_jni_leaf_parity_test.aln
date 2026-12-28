@@ -1,0 +1,354 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux parity for four uncovered modules: ml.gpu_mods.verify_infer,
+;;; ml.gpu_mods.verify_paged_kv, touch.am_jni_leaf_s and db_mobile.adm_jni_leaf_s.
+;;; The ml files are standalone verification modules with no (module ...) wrapper, so no
+;;; fixture can import them. The suite regenerates combined programs at run time from the
+;;; current lib sources plus the driver tails beside the fixtures, so a mutated lib always
+;;; changes the built program. The one (law ...) form in verify_infer is verifier only,
+;;; with no run-time semantics, and is stripped from the generated program; every (def ...)
+;;; is kept byte identical. The shared strict row checker (jni_rows) is imported by all
+;;; four drivers from the fixture directory.
+;;; The two *_leaf_s files are Typed Alien-S zero-GC leaves, not pure Alien. The suite
+;;; compiles each directly from lib/ with --alien-s --verify-ir and links the object
+;;; against the extern-c drivers am.aln and adm.aln (Linux with cc, Win64 with lld-link
+;;; through win64_suite_setup/link), then compares full transcripts byte for byte.
+;;; Every row prints "label = got" with the actual value, and the shared checker in
+;;; jni_rows fails loudly on a wrong value, a duplicate label, a missing label, an
+;;; unknown label and a label order mismatch. Expected values are independent
+;;; constants derived from Python models of the .aln bodies (models not in
+;;; this commit); the Win64 DLL set (kernel32.dll, ws2_32.dll) is
+;;; a library chosen runtime contract. Coverage is the rows and planted faults named
+;;; below, not a claim over every rule: each fault names the single row that breaks
+;;; first, and the Not covered list names known gaps explicitly.
+;;; Planted-fault table (temp lib copies only, git diff lib/ = 0 lines), verified
+;;; caught at both Linux -O1 and Linux -O2 (55 of 55, identical hit rows):
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:110 ceil bsz2 offset -> vp ceil 3/2
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:111 ceil bsz4 offset -> vp ceil 101/4
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:112 ceil bsz8 offset -> vp ceil 17/8
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:113 ceil bsz16 offset -> vp ceil 17/16
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:114 ceil bsz32 offset -> vp ceil 17/32
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:125 covers bsz2 offset -> vp covers 17/2
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:126 covers bsz4 offset -> vp covers 101/4
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:127 covers bsz8 offset -> vp covers 17/8
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:128 covers bsz16 offset -> vp covers 17/16
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:129 covers bsz32 offset -> vp covers 17/32
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:140 tight bsz2 offset -> vp tight 17/2
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:141 tight bsz4 offset -> vp tight 101/4
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:142 tight bsz8 offset -> vp tight 17/8
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:143 tight bsz16 offset -> vp tight 17/16
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:144 tight bsz32 offset -> vp tight 17/32
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:160 prefix bsz8 cap -> vp prefix 10/8/2
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:161 prefix bsz16 cap -> vp prefix 10/16/2
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:162 prefix bsz32 cap -> vp prefix 10/32/2
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:232 trunc bsz8 offset -> vp trunc 32/70/8
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:229 trunc bsz1 offset -> vp trunc 1/5/1
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:230 trunc bsz2 offset -> vp trunc 3/17/2
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:37 offset bsz8 modulus -> vp offset 8/8
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:38 offset bsz16 modulus -> vp offset 16/16
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:39 offset bsz32 modulus -> vp offset 32/32
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:35 offset bsz2 modulus -> vp offset 2/2
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:73 phys stride -> vp phys max
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:95 gqa bsz8 divisor -> vp gqa 8/8
+;;; - lib/ml/gpu_mods/verify_paged_kv.aln:96 gqa bsz16 divisor -> vp gqa 16/16
+;;; - lib/ml/gpu_mods/verify_infer.aln:70 clamp low guard -> vi clamp -128
+;;; - lib/ml/gpu_mods/verify_infer.aln:71 clamp high guard -> vi clamp 128
+;;; - lib/ml/gpu_mods/verify_infer.aln:56 nibble body -> vi nibble -7
+;;; - lib/ml/gpu_mods/verify_infer.aln:48 group divisor 64 -> vi q4 grp64
+;;; - lib/ml/gpu_mods/verify_infer.aln:130 mask bit test -> vi mask multi
+;;; - lib/touch/am_jni_leaf_s.aln:11 install tid guard -> am slots install-tid0
+;;; - lib/touch/am_jni_leaf_s.aln:11 install handle guard -> am slots install-handle0
+;;; - lib/touch/am_jni_leaf_s.aln:25 generation equality -> am slots stale-gen
+;;; - lib/touch/am_jni_leaf_s.aln:29 slots busy clear -> am slots retire
+;;; - lib/touch/am_jni_leaf_s.aln:92 tape commit token -> am tape commit-wrong-token
+;;; - lib/touch/am_jni_leaf_s.aln:99 tape staged bytes -> am tape staged-bytes-1
+;;; - lib/touch/am_jni_leaf_s.aln:105 tape staged len -> am tape staged-len
+;;; - lib/touch/am_jni_leaf_s.aln:183 receipts mask -> am receipts mask-words
+;;; - lib/touch/am_jni_leaf_s.aln:209 protocol kind11 gate -> am plan op11 kind11
+;;; - lib/touch/am_jni_leaf_s.aln:242 v2 word pack -> am v2 words-2
+;;; - lib/touch/am_jni_leaf_s.aln:166 staged meta word -> am meta words
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:34 surrogate hi -> adm utf8 surrogate
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:50 dot-dot gate -> adm bridge dot-no
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:61 jstr mode gate -> adm jstr sgl-mode0
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:33 E0 lo -> adm utf8 e0-159
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:37 F0 lo -> adm utf8 f0-overlong
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:38 F4 hi -> adm utf8 above-max
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:77 handle slot mask -> adm hslot 65/127
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:204 owner check -> adm slot pin-wrong-owner
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:162 loss merge max -> adm slot merge2-words
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:121 publish pin gate -> adm publish without-pin
+;;; - lib/db_mobile/adm_jni_leaf_s.aln:266 wipe after refusal -> adm bytes wipe-refuse-len
+;;; Not covered, with reasons (rows or planted-fault hits that never landed):
+;;; This list names known gaps and may not be exhaustive.
+;;; - verify_infer law q8-vnni-bias-identity: a verifier only law, no run-time row.
+;;; - verify_paged_kv slot, reconstruct and causal rows reuse the same block sizes and
+;;;   have no per-branch fault for bsz 4 and 64; evict, cow, alloc and fork have one
+;;;   shape each and no per-branch faults.
+;;; - am_jni_s_slots full 64 slot exhaustion, the 2^31 generation rollover, and the
+;;;   dead snapshot payload bytes beyond the retire return codes.
+;;; - am_jni_s_registry default fallback and the 128 byte name limit beyond the empty
+;;;   name pin; am_jni_s_key_eq names longer than 128 bytes.
+;;; - am_jni_s_tape_turn the full 65536 byte page and every status/size/action cell
+;;;   besides the staged rows above.
+;;; - am_jni_s_pack_staged_meta the measure envelope (rc 1) path and every word
+;;;   except the patched word above; am_jni_s_pack_receipts counts above 1024 and
+;;;   every missing span combination besides the mask row.
+;;; - am_jni_s_protocol ops 8, 12, 14 and 15 grid cells besides the named rows,
+;;;   am_jni_s_anim_op unpack edge beyond the named rows, am_jni_s_pack_v2 the empty
+;;;   window path (n is 0), and am_jni_s_sticky_op the push gap branch.
+;;; - adm_jni_s_slot_op multi shell tables, owner id saturation at u64 max, and the
+;;;   generation exhaustion path; adm_jni_s_bytes_post buf contents beyond the
+;;;   length pins; adm_jni_s_valid_utf8_no_nul sequences beyond the first
+;;;   continuation pairs above.
+(import mt_test_helpers :only (tally3-check which-or-empty))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+(import win64_suite_setup :as setup)
+;; Pure program names; each generated file is lib source plus its driver tail.
+(def- pure-names () -> (list str) (list "v_infer" "v_paged"))
+;; Leaf program names; each driver links one --alien-s object.
+(def- leaf-names () -> (list str) (list "am" "adm"))
+;; Committed fixture directory with driver tails and leaf drivers.
+(def- fix () -> str "tests/multi_target/fixtures/win64_gpu_verify_mobile_jni_leaf_parity")
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+;; True when image starts with the ELF64 magic bytes 7f 45 4c 46 02.
+(def- elf64? ((image str)) -> bool
+  (and (fx>= (len image) 5) (fx= (byte image 0) 127) (fx= (byte image 1) 69)
+       (fx= (byte image 2) 76) (fx= (byte image 3) 70) (fx= (byte image 4) 2)))
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+;; Build sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+;; Validate rc=0, empty stderr, exact transcript match, and five rejected tamperings.
+(def- checked ((st (list i64)) (b h/Build) (run h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b)) (got (at run 1))
+         (ok (and (fx= (at run 0) 0) (equal (at run 2) "") (h/same? want got)))
+         (s1 (h/check-run st (cat tag " runs") run))
+         (s2 (tally3-check s1 (cat tag claim) ok)))
+    (if (and (fx= (at run 0) 0) (not (equal (at run 2) ""))) (print (cat "    unexpected stderr: " (at run 2))) nil)
+    (tally3-check s2 (cat tag " refuses all transcript tampering") (and ok (h/tampering-refused? got)))))
+;; Capture validated Linux -O1 outputs as the per-program reference transcripts.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (run (car rs)) (text (at run 1))
+           (next (checked st b run text " gives complete known answers")))
+      (references next (cdr bs) (cdr rs) (if (fx= (nth 1 next) (nth 1 st)) (put out (h/title b) text) out)))))
+;; Compare each build's complete transcript byte-for-byte against the Linux -O1 reference.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (compare (checked st (car bs) (car rs) (get-or refs (h/title (car bs)) "") " gives byte-identical complete output")
+      (cdr bs) (cdr rs) refs)))
+;; Remove the single verifier only (law ...) line, which no --bin program can compile.
+(def- strip-law ((text str)) -> str
+  (let ((i (string-find text "(law " 0)))
+    (if (fx< i 0) text
+      (let ((nl (string-find text "\n" i)))
+        (if (fx< nl 0) (sub text 0 i) (cat (sub text 0 i) (sub text (fx+ nl 1) (len text))))))))
+;; Generate the two pure programs from lib sources plus committed driver tails.
+(def- generate ((env h/Env)) -> (list i64) (!io !fs !fs-ro !try)
+  (let* ((infer (strip-law (sh/read-file-or "lib/ml/gpu_mods/verify_infer.aln" "")))
+         (infer-tail (sh/read-file-or (cat (fix) "/v_infer_tail.aln") ""))
+         (paged (sh/read-file-or "lib/ml/gpu_mods/verify_paged_kv.aln" ""))
+         (paged-tail (sh/read-file-or (cat (fix) "/v_paged_tail.aln") ""))
+         (ok (and (not (equal infer "")) (not (equal infer-tail "")) (not (equal paged "")) (not (equal paged-tail "")))))
+    (if ok
+      (progn
+        (write-file (cat (h/env-dir env) "/v_infer.aln") (cat infer "\n" infer-tail))
+        (write-file (cat (h/env-dir env) "/v_paged.aln") (cat paged "\n" paged-tail))
+        (list 1 0 0))
+      (progn (print-err "generated pure programs lack a lib source or driver tail") (list 0 1 0)))))
+;; Compile jobs for generated pure programs, reading from the scratch directory.
+(def- pure-jobs ((env h/Env) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 120 (h/file-of env b ".cc")
+                (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" (h/env-dir env) "--lib-dir" (fix) (h/build-opt b)
+                          "--file" (cat (h/env-dir env) "/" (h/build-name b) ".aln"))
+                  (if (h/build-win b) (list "--target" "win64" "--out-obj" (h/file-of env b ".obj"))
+                    (list "--bin" (h/file-of env b ".exe")))))
+        (pure-jobs env (cdr bs))))))
+;; Adapt run-files results to the landed check-compiled format without masking exit codes.
+(def- compiled ((bs (list h/Build)) (rs (list h/Run))) -> (list any)
+  (if (null bs) nil
+    (let ((b (car bs)) (r (car rs)))
+      (cons (vec (h/label b) (at r 0) (at r 1) (at r 2)) (compiled (cdr bs) (cdr rs))))))
+;; Lib source of one leaf program.
+(def- leaf-src ((name str)) -> str
+  (if (equal name "am") "lib/touch/am_jni_leaf_s.aln" "lib/db_mobile/adm_jni_leaf_s.aln"))
+;; Two compile jobs for one leaf build: the --alien-s object and the driver object.
+(def- leaf-jobs-one ((env h/Env) (b h/Build)) -> (list h/Job)
+  (let ((name (h/build-name b)) (opt (h/build-opt b)) (win (h/build-win b)))
+    (list
+      (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 120 (h/file-of env b ".leafcc")
+            (append (list "build/alien" "--alien-s" "--verify-ir" "--target" (if win "x86-64-windows" "x86-64-linux") opt
+                      "--file" (leaf-src name) "--out-obj" (cat (h/file-of env b ".leaf.o"))))))))
+(def- leaf-jobs-two ((env h/Env) (b h/Build)) -> (list h/Job)
+  (let ((name (h/build-name b)) (opt (h/build-opt b)) (win (h/build-win b)))
+    (list
+      (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 120 (h/file-of env b ".drvcc")
+            (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" (fix) opt)
+              (if win (list "--target" "win64" "--file" (cat (fix) "/" name ".aln") "--out-obj" (h/file-of env b ".drv.o"))
+                  (list "--file" (cat (fix) "/" name ".aln") "--out-obj" (h/file-of env b ".drv.o"))))))))
+;; Compile jobs for leaf objects and drivers: two files per build, disjoint logs.
+(def- leaf-jobs ((env h/Env) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (append (append (leaf-jobs-one env (car bs)) (leaf-jobs-two env (car bs))) (leaf-jobs env (cdr bs)))))
+;; Link one Windows leaf exe with the setup linker, then continue.
+(def- link-one-win ((st (list i64)) (env h/Env) (b h/Build) (bs (list h/Build)) (tools h/Tools)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((r (setup/link env tools (h/file-of env b ".drv.o") (h/file-of env b ".exe") (list (h/file-of env b ".leaf.o")) 0))
+         (st1 (h/check-run st (cat (h/label b) " links") r)))
+    (link-leaves st1 env bs tools)))
+;; Link one Linux leaf exe with cc, then continue.
+(def- link-one-linux ((st (list i64)) (env h/Env) (b h/Build) (bs (list h/Build)) (tools h/Tools)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((cc (which-or-empty "cc"))
+         (st1 (tally3-check st (cat (h/label b) " cc found") (not (equal cc ""))))
+         (argv (list "cc" "-o" (h/file-of env b ".exe") (h/file-of env b ".drv.o") (h/file-of env b ".leaf.o")))
+         (r (if (equal cc "") (vec 1 "" "missing cc") (h/run-file env nil 60 (h/file-of env b ".ld") argv)))
+         (st2 (h/check-run st1 (cat (h/label b) " links") r))
+         (ok (and (fx= (at r 0) 0) (elf64? (sh/read-file-or (h/file-of env b ".exe") ""))))
+         (st3 (tally3-check st2 (cat (h/label b) " is an ELF64 program") ok)))
+    (link-leaves st3 env bs tools)))
+;; Link leaf exes in build order.
+(def- link-leaves ((st (list i64)) (env h/Env) (bs (list h/Build)) (tools h/Tools)) -> (list i64) (!io !fs-ro !exec !try)
+  (cond
+    ((null bs) st)
+    ((h/build-win (car bs)) (link-one-win st env (car bs) (cdr bs) tools))
+    (t (link-one-linux st env (car bs) (cdr bs) tools))))
+;; Probe program that calls the real shared checker (jni_rows finish) on synthetic
+;; rows. Every negative control owns its own independent defect and prints its own
+;; marker, so removing one checker rule fails the probe on that marker alone.
+;; A stubbed checker that always returns 0 makes every defect marker print failed.
+(def- checker-probe () -> str
+  (cat
+    "(import jni_rows :as w)\n"
+    "(def xa-cli-main () -> i64 (!io !exec)\n"
+    "  (let* ((good (w/finish (list \"a\" \"b\" \"c\")\n"
+    "                 (list (w/row \"a\" \"1\" \"1\") (w/row \"b\" \"2\" \"2\") (w/row \"c\" \"3\" \"3\"))))\n"
+    "         (dup (w/finish (list \"a\" \"b\")\n"
+    "                (list (w/row \"a\" \"1\" \"1\") (w/row \"b\" \"2\" \"2\") (w/row \"a\" \"1\" \"1\"))))\n"
+    "         (miss (w/finish (list \"a\" \"b\" \"c\")\n"
+    "                 (list (w/row \"a\" \"1\" \"1\") (w/row \"b\" \"2\" \"2\"))))\n"
+    "         (unk (w/finish (list \"a\" \"b\")\n"
+    "                (list (w/row \"a\" \"1\" \"1\") (w/row \"b\" \"2\" \"2\") (w/row \"z\" \"9\" \"9\"))))\n"
+    "         (bad (w/finish (list \"a\") (list (w/row \"a\" \"1\" \"2\"))))\n"
+    "         (ord (w/finish (list \"a\" \"b\" \"c\")\n"
+    "                (list (w/row \"b\" \"2\" \"2\") (w/row \"a\" \"1\" \"1\") (w/row \"c\" \"3\" \"3\")))))\n"
+    "    (print (if (fx= good 0) \"good-ok\" \"good-failed\"))\n"
+    "    (print (if (fx> dup 0) \"dup-ok\" \"dup-failed\"))\n"
+    "    (print (if (fx> miss 0) \"miss-ok\" \"miss-failed\"))\n"
+    "    (print (if (fx> unk 0) \"unk-ok\" \"unk-failed\"))\n"
+    "    (print (if (fx> bad 0) \"bad-ok\" \"bad-failed\"))\n"
+    "    (print (if (fx> ord 0) \"ord-ok\" \"ord-failed\"))\n"
+    "    (print (if (and (fx= good 0) (fx> dup 0) (fx> miss 0) (fx> unk 0) (fx> bad 0) (fx> ord 0)) \"checker-ok\" \"checker-failed\"))\n"
+    "    (if (and (fx= good 0) (fx> dup 0) (fx> miss 0) (fx> unk 0) (fx> bad 0) (fx> ord 0)) 0 1)))\n"))
+;; Strict row-checker negative control that runs the real checker probe above.
+(def- checker-selftest ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((probe-file (cat (h/env-dir env) "/checker_probe.aln"))
+         (probe-exe (cat (h/env-dir env) "/checker_probe.exe")))
+    (write-file probe-file (checker-probe))
+    (let* ((cc (h/run-file env nil 120 (cat (h/env-dir env) "/checker_probe.cc")
+                (list "build/alien" "--lib-dir" "lib" "--lib-dir" (fix) "-O1"
+                      "--file" probe-file "--bin" probe-exe)))
+           (ok-cc (fx= (at cc 0) 0)))
+      (if ok-cc nil (print (cat "    checker probe build: " (at cc 1) (at cc 2))))
+      (let* ((st-cc (tally3-check st "row checker probe compiles" ok-cc))
+             (run (if ok-cc (h/run-file env nil 30 (cat (h/env-dir env) "/checker_probe.run") (list probe-exe)) (vec 1 "" "probe not built")))
+             (out (at run 1))
+             (ok-rc (fx= (at run 0) 0))
+             (ok-good (not (fx< (string-find out "good-ok" 0) 0)))
+             (ok-all (not (fx< (string-find out "checker-ok" 0) 0)))
+             (ok-dup (not (fx< (string-find out "dup-ok" 0) 0)))
+             (ok-miss (not (fx< (string-find out "miss-ok" 0) 0)))
+             (ok-unk (not (fx< (string-find out "unk-ok" 0) 0)))
+             (ok-bad (not (fx< (string-find out "bad-ok" 0) 0)))
+             (ok-ord (not (fx< (string-find out "ord-ok" 0) 0)))
+             (st1 (tally3-check st-cc "row checker probe runs" ok-rc))
+             (st2 (tally3-check st1 "row checker notices good rows" (and ok-good ok-all)))
+             (st3 (tally3-check st2 "row checker notices duplicate" ok-dup))
+             (st4 (tally3-check st3 "row checker notices missing" ok-miss))
+             (st5 (tally3-check st4 "row checker notices unknown" ok-unk))
+             (st6 (tally3-check st5 "row checker notices wrong value" ok-bad)))
+        (tally3-check st6 "row checker notices out-of-order" ok-ord)))))
+;; Leaf compile jobs with their exact labels, two per build, for per-job reporting.
+(def- leaf-labels ((bs (list h/Build))) -> (list str)
+  (if (null bs) nil
+    (append (list (cat (h/label (car bs)) " leaf object compiles")
+                  (cat (h/label (car bs)) " driver compiles"))
+      (leaf-labels (cdr bs)))))
+;; Check every leaf compile result against its own label, naming the exact failing job.
+(def- check-leaf-compiles ((st (list i64)) (rs (list h/Run)) (labels (list str))) -> (list i64) (!io)
+  (if (null rs) st
+    (let* ((r (car rs)) (label (car labels))
+           (st1 (h/check-run st label r)))
+      (if (fx= (at r 0) 0) nil (print (cat "    failing leaf compile: " label " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))
+      (check-leaf-compiles st1 (cdr rs) (cdr labels)))))
+;; Link Linux leaf exes, run all Linux rows, then link and run Windows as tools allow.
+;; A missing linker or runner skips Windows work ONLY; Linux always compiles and runs.
+(def- leaf-linked ((st (list i64)) (env h/Env) (tools h/Tools) (ll1 (list h/Build))
+                  (ll2 (list h/Build)) (lwins (list h/Build))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((llinked (link-leaves st env (append ll1 ll2) tools))
+         (lref (references  llinked ll1 (h/run-files env 1 (jobs env ll1 nil nil)) (map)))
+         (lnative (compare (car lref) ll2 (h/run-files env 1 (jobs env ll2 nil nil)) (cdr lref))))
+    (if (or (fx> (nth 1 lnative) 0) (not (equal (h/tools-no-linker tools) ""))) lnative
+      (let* ((wlinked (link-leaves lnative env lwins tools))
+             (ldll (check-dlls wlinked env lwins)))
+        (if (or (fx> (nth 1 ldll) 0) (not (equal (h/tools-no-runner tools) ""))) ldll
+          (compare ldll lwins (h/run-files env 1 (jobs env lwins (h/wine-vars env tools) (list (h/tools-runner tools)))) (cdr lref)))))))
+;; Full suite: generate, compile, run, compare, and drive Wine only after links and DLL checks pass.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((gen (generate env))
+         (st0 (tally3-check (list 0 0 0) "pure programs generated from lib sources" (fx= (nth 1 gen) 0)))
+         (pn (pure-names))
+         (ln (leaf-names))
+         (pl1 (h/builds pn "-O1" nil))
+         (pl2 (h/builds pn "-O2" nil))
+         (pwins (append (h/builds pn "-O1" t) (h/builds pn "-O2" t)))
+         (pure-all (append pl1 pl2 pwins))
+         (ll1 (h/builds ln "-O1" nil))
+         (ll2 (h/builds ln "-O2" nil))
+         (lwins (append (h/builds ln "-O1" t) (h/builds ln "-O2" t)))
+         (leaf-all (append ll1 ll2 lwins))
+         (st1 (if (fx> (nth 1 gen) 0) (list 0 1 0)
+                  (h/check-compiled st0 env pure-all (compiled pure-all (h/run-files env (h/compilers) (pure-jobs env pure-all))))))
+         (st2
+           (if (fx> (nth 1 st1) 0)
+             st1
+             (let* ((ref (references st1 pl1 (h/run-files env 1 (jobs env pl1 nil nil)) (map)))
+                    (native (compare (car ref) pl2 (h/run-files env 1 (jobs env pl2 nil nil)) (cdr ref))))
+               (if (or (fx> (nth 1 native) 0) (not (equal (h/tools-no-linker tools) ""))) native
+                 (let ((linked (check-dlls (h/link-all native env pwins tools) env pwins)))
+                   (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+                     (compare linked pwins (h/run-files env 1 (jobs env pwins (h/wine-vars env tools) (list (h/tools-runner tools)))) (cdr ref))))))))
+         (st3
+           (if (fx> (nth 1 st2) 0)
+             st2
+             (let* ((lcm (h/run-files env (h/compilers) (leaf-jobs env leaf-all)))
+                    (lst (check-leaf-compiles st2 lcm (leaf-labels leaf-all))))
+               (if (fx> (nth 1 lst) 0) lst
+                 (leaf-linked lst env tools ll1 ll2 lwins))))))
+    (checker-selftest st3 env)))
+;; Fail closed on --no-skip and refuse caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_gpu_verify_mobile_jni_leaf_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_gpu_verify_mobile_jni_leaf_parity: unset WINEPREFIX for private Wine cleanup") 1)))

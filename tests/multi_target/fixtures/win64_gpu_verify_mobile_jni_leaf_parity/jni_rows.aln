@@ -1,0 +1,71 @@
+;;; Shared strict row checker for the four parity programs beside this file.
+;;; Every row prints "label = got". A wrong value, a duplicate label, a missing
+;;; label, an unknown label and a label order mismatch each print to stderr and
+;;; fail the program, and only a fully correct run prints "complete".
+(module jni_rows
+  (export Row row finish labels-of has-duplicate? missing-labels unknown-labels)
+  (struct Row (label str) (got str) (want str))
+  ;; A labelled value with its expected value.
+  (def row ((label str) (got str) (want str)) -> Row (make-row label got want))
+  ;; True when xs holds x.
+  (def- contains? ((xs (list str)) (x str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) x) t)
+      (t (contains? (cdr xs) x))))
+  ;; Labels of rows in order.
+  (def labels-of ((rows (list Row)) (acc (list str))) -> (list str)
+    (if (null rows) (reverse acc) (labels-of (cdr rows) (cons (row-label (car rows)) acc))))
+  ;; True when xs holds a value twice.
+  (def has-duplicate? ((xs (list str)) (seen (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((contains? seen (car xs)) t)
+      (t (has-duplicate? (cdr xs) (cons (car xs) seen)))))
+  ;; Labels in wants that gots lacks.
+  (def missing-labels ((wants (list str)) (gots (list str))) -> (list str)
+    (cond
+      ((null wants) nil)
+      ((contains? gots (car wants)) (missing-labels (cdr wants) gots))
+      (t (cons (car wants) (missing-labels (cdr wants) gots)))))
+  ;; Labels in gots that wants lacks.
+  (def unknown-labels ((gots (list str)) (wants (list str))) -> (list str)
+    (cond
+      ((null gots) nil)
+      ((contains? wants (car gots)) (unknown-labels (cdr gots) wants))
+      (t (cons (car gots) (unknown-labels (cdr gots) wants)))))
+  ;; Number of duplicate labels in xs, printing each duplicate.
+  (def- dup-count ((xs (list str)) (seen (list str)) (wrong i64)) -> i64 (!io)
+    (cond
+      ((null xs) wrong)
+      ((contains? seen (car xs))
+       (progn (print-err (cat "duplicate label " (car xs))) (dup-count (cdr xs) seen (fx+ wrong 1))))
+      (t (dup-count (cdr xs) (cons (car xs) seen) wrong))))
+  ;; Print every missing label; returns the count.
+  (def- print-missing ((xs (list str)) (wrong i64)) -> i64 (!io)
+    (if (null xs) wrong (progn (print-err (cat "missing label " (car xs))) (print-missing (cdr xs) (fx+ wrong 1)))))
+  ;; Print every unknown label; returns the count.
+  (def- print-unknown ((xs (list str)) (wrong i64)) -> i64 (!io)
+    (if (null xs) wrong (progn (print-err (cat "unknown label " (car xs))) (print-unknown (cdr xs) (fx+ wrong 1)))))
+  ;; 1 when gots and wants differ in order, else 0.
+  (def- order-wrong ((gots (list str)) (wants (list str)) (i i64)) -> i64 (!io)
+    (cond
+      ((or (null gots) (null wants)) 0)
+      ((equal (car gots) (car wants)) (order-wrong (cdr gots) (cdr wants) (fx+ i 1)))
+      (t (progn (print-err (cat "label order mismatch at " (str i) ": got " (car gots) ", expected " (car wants))) 1))))
+  ;; Print every row; returns the number of wrong values.
+  (def- show ((rows (list Row)) (wrong i64)) -> i64 (!io)
+    (if (null rows) wrong
+      (let* ((r (car rows)) (ok (equal (row-got r) (row-want r))))
+        (print (cat (row-label r) " = " (row-got r)))
+        (if ok nil (print-err (cat "wrong " (row-label r) ": got " (row-got r) ", expected " (row-want r))))
+        (show (cdr rows) (if ok wrong (fx+ wrong 1))))))
+  ;; Exit code of a parity program: 0 when every wanted row is there, in order and right.
+  (def finish ((wants (list str)) (rows (list Row))) -> i64 (!io !exec)
+    (let* ((gots (labels-of rows nil)) (wrong (show rows 0))
+           (wrong (+ wrong (dup-count gots nil 0)))
+           (wrong (+ wrong (print-missing (missing-labels wants gots) 0)))
+           (wrong (+ wrong (print-unknown (unknown-labels gots wants) 0)))
+           (wrong (+ wrong (order-wrong gots wants 0))))
+      (print (cat "rows " (str (len rows))))
+      (if (fx= wrong 0) (progn (print "complete") 0) 1))))
