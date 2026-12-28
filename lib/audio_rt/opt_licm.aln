@@ -28,25 +28,17 @@
   (import audio_rt.ir :as ir)
   (import audio_rt.eval :as ev)
 
-  ;; True when `ss` has no nested loops (`SFor`/`SLoopExit`), eligible for small constant-trip unrolling.
-  (def- flat-ok ((ss (list ir/Stmt))) -> bool
-    (if (null ss) t
-      (and (match (car ss)
-             ((ir/SFor _ _ _) nil)
-             ((ir/SLoopExit _ _ _ _) nil)
-             ((ir/SIf _ th el) (and (flat-ok th) (flat-ok el)))
-             (_ t))
-           (flat-ok (cdr ss)))))
-
-  ;; Recursive statement count of `ss` (including nested `SIf` arms) so unrolling respects an aggregate budget.
-  (def- stmt-count ((ss (list ir/Stmt)) (acc i64)) -> i64
-    (if (null ss) acc
-      (let ((n (match (car ss)
-                 ((ir/SIf _ th el) (fx+ 1 (fx+ (stmt-count th 0) (stmt-count el 0))))
-                 ((ir/SFor _ _ body) (fx+ 1 (stmt-count body 0)))
-                 ((ir/SLoopExit _ _ _ body) (fx+ 1 (stmt-count body 0)))
-                 (_ 1))))
-        (stmt-count (cdr ss) (fx+ acc n)))))
+  ;; Count at most 24 statements, refusing every nested loop. An SIf spends one
+  ;; statement itself and then each arm spends from the same remaining budget.
+  (def- flat-budget ((ss (list ir/Stmt)) (left i64)) -> i64
+    (cond
+      ((null ss) left)
+      ((fx<= left 0) -1)
+      (t (let ((rest (match (car ss)
+                       ((or (ir/SFor _ _ _) (ir/SLoopExit _ _ _ _)) -1)
+                       ((ir/SIf _ th el) (flat-budget el (flat-budget th (fx- left 1))))
+                       (_ (fx- left 1)))))
+           (if (fx< rest 0) -1 (flat-budget (cdr ss) rest))))))
 
   ;; Wrap an exact integer to signed 32-bit `i64` (matching `audio_rt.eval` i32 index wraparound).
   (def- wrap-i32 ((v int)) -> i64
@@ -71,62 +63,103 @@
       ((ir/IClamp lo hi a) (ir/IClamp lo hi (ren-ix a has-iv vn k ren)))
       (_ ix)))
 
-  ;; Apply lexical rename map `ren` and optional loop counter `vn -> k` (`has-iv`) throughout expression `e`.
-  (def- ren-expr ((e ir/Expr) (has-iv bool) (vn str) (k i64) (ren (map str str))) -> ir/Expr
+  ;; Substitute index variables without folding, so the index keeps its exact shape.
+  (def- subst-ix ((ix ir/IExpr) (bindings (map str str))) -> ir/IExpr
+    (match ix
+      ((ir/IVar nm) (if-some (r (map-get bindings nm)) (ir/IVar r) ix))
+      ((ir/IAdd a b) (ir/IAdd (subst-ix a bindings) (subst-ix b bindings)))
+      ((ir/IMulc c a) (ir/IMulc c (subst-ix a bindings)))
+      ((ir/IMask m a) (ir/IMask m (subst-ix a bindings)))
+      ((ir/IClamp lo hi a) (ir/IClamp lo hi (subst-ix a bindings)))
+      (_ ix)))
+
+  ;; Resolve a promoted load/store without constructing a key for an ineligible index.
+  (def- promoted-name ((bindings (map str str)) (vn str) (linear bool) (rn str) (idx ir/IExpr)) -> (? str)
+    (cond
+      ((fx= (len bindings) 0) nil)
+      (linear
+       (if-some (lin (match-lin-ix vn idx))
+         (map-get bindings (vg-slot-key rn (car lin) (cdr lin)))
+         nil))
+      ((iexpr-const-p idx)
+       (map-get bindings (slot-key rn (eval-const-ix idx))))
+      (t nil)))
+
+  ;; Rebuild an expression under `bindings`. Modes: 0 lexical rename, 1 rename that also replaces loop
+  ;; counter `vn` with `k`, 2 substitution without index folding, 3 constant-index and 4 affine slot promotion.
+  (def- rewrite-expr ((e ir/Expr) (mode i64) (vn str) (k i64) (bindings (map str str))) -> ir/Expr
     (match e
       ((ir/XVar nm)
-       (cond
-         ((and has-iv (equal nm vn)) (ir/XInt (ir/TI32) k))
-         (t (if-some (r (map-get ren nm)) (ir/XVar r) e))))
-      ((ir/XLoad ty rn idx) (ir/XLoad ty rn (ren-ix idx has-iv vn k ren)))
-      ((ir/XIdx idx) (ir/XIdx (ren-ix idx has-iv vn k ren)))
-      ((ir/XFBin op ty a b) (ir/XFBin op ty (ren-expr a has-iv vn k ren) (ren-expr b has-iv vn k ren)))
-      ((ir/XFUn op ty a) (ir/XFUn op ty (ren-expr a has-iv vn k ren)))
-      ((ir/XFma ty a b c) (ir/XFma ty (ren-expr a has-iv vn k ren) (ren-expr b has-iv vn k ren) (ren-expr c has-iv vn k ren)))
-      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (ren-expr a has-iv vn k ren) (ren-expr b has-iv vn k ren)))
-      ((ir/XIBin op ty a b) (ir/XIBin op ty (ren-expr a has-iv vn k ren) (ren-expr b has-iv vn k ren)))
-      ((ir/XIUn op ty a) (ir/XIUn op ty (ren-expr a has-iv vn k ren)))
-      ((ir/XICmp op ty a b) (ir/XICmp op ty (ren-expr a has-iv vn k ren) (ren-expr b has-iv vn k ren)))
-      ((ir/XSelect ty m a b) (ir/XSelect ty (ren-expr m has-iv vn k ren) (ren-expr a has-iv vn k ren) (ren-expr b has-iv vn k ren)))
-      ((ir/XGuard ty a r) (ir/XGuard ty (ren-expr a has-iv vn k ren) (ren-expr r has-iv vn k ren)))
-      ((ir/XCvt op fr to a) (ir/XCvt op fr to (ren-expr a has-iv vn k ren)))
-      ((ir/XSplat ty a) (ir/XSplat ty (ren-expr a has-iv vn k ren)))
-      ((ir/XExtract ty l a) (ir/XExtract ty l (ren-expr a has-iv vn k ren)))
-      ((ir/XInsert ty l a v) (ir/XInsert ty l (ren-expr a has-iv vn k ren) (ren-expr v has-iv vn k ren)))
-      ((ir/XHadd ty a) (ir/XHadd ty (ren-expr a has-iv vn k ren)))
-      ((ir/XDelayRead ln d) (ir/XDelayRead ln (ren-expr d has-iv vn k ren)))
-      ((ir/XBlockIn pt j) (ir/XBlockIn pt (ren-ix j has-iv vn k ren)))
+       (cond ((fx>= mode 3) e)
+             ((and (fx= mode 1) (equal nm vn)) (ir/XInt (ir/TI32) k))
+             (t (if-some (r (map-get bindings nm)) (ir/XVar r) e))))
+      ((ir/XLoad ty rn idx)
+        (if (fx< mode 3)
+          (ir/XLoad ty rn (rewrite-ix idx mode vn k bindings))
+          (if-some (nm (promoted-name bindings vn (fx= mode 4) rn idx))
+            (ir/XVar nm)
+            e)))
+      ((ir/XIdx idx) (if (fx< mode 3) (ir/XIdx (rewrite-ix idx mode vn k bindings)) e))
+      ((ir/XBlockIn pt j) (if (fx< mode 3) (ir/XBlockIn pt (rewrite-ix j mode vn k bindings)) e))
+      ((ir/XDelayRead ln d) (if (fx= mode 4) e (ir/XDelayRead ln (rewrite-expr d mode vn k bindings))))
+      ((ir/XFBin op ty a b) (ir/XFBin op ty (rewrite-expr a mode vn k bindings) (rewrite-expr b mode vn k bindings)))
+      ((ir/XFUn op ty a) (ir/XFUn op ty (rewrite-expr a mode vn k bindings)))
+      ((ir/XFma ty a b c) (ir/XFma ty (rewrite-expr a mode vn k bindings) (rewrite-expr b mode vn k bindings) (rewrite-expr c mode vn k bindings)))
+      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (rewrite-expr a mode vn k bindings) (rewrite-expr b mode vn k bindings)))
+      ((ir/XIBin op ty a b) (ir/XIBin op ty (rewrite-expr a mode vn k bindings) (rewrite-expr b mode vn k bindings)))
+      ((ir/XIUn op ty a) (ir/XIUn op ty (rewrite-expr a mode vn k bindings)))
+      ((ir/XICmp op ty a b) (ir/XICmp op ty (rewrite-expr a mode vn k bindings) (rewrite-expr b mode vn k bindings)))
+      ((ir/XSelect ty m a b) (ir/XSelect ty (rewrite-expr m mode vn k bindings) (rewrite-expr a mode vn k bindings) (rewrite-expr b mode vn k bindings)))
+      ((ir/XGuard ty a r) (ir/XGuard ty (rewrite-expr a mode vn k bindings) (rewrite-expr r mode vn k bindings)))
+      ((ir/XCvt op fr to a) (ir/XCvt op fr to (rewrite-expr a mode vn k bindings)))
+      ((ir/XSplat ty a) (ir/XSplat ty (rewrite-expr a mode vn k bindings)))
+      ((ir/XExtract ty l a) (ir/XExtract ty l (rewrite-expr a mode vn k bindings)))
+      ((ir/XInsert ty l a v) (ir/XInsert ty l (rewrite-expr a mode vn k bindings) (rewrite-expr v mode vn k bindings)))
+      ((ir/XHadd ty a) (ir/XHadd ty (rewrite-expr a mode vn k bindings)))
       (_ e)))
 
-  ;; Alpha-rename `SLet`s inside `ss` using globally unique monotonic id `nid` and prefix `bpfx` (`"%l_"`). Returns `(pair renamed-stmts (pair next-nid updated-ren))`.
-  (def- ren-stmts ((ss (list ir/Stmt)) (has-iv bool) (vn str) (k i64) (bpfx str) (nid i64)
-                   (ren (map str str)) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) (pair i64 (map str str)))
-    (if (null ss)
-      (cons (reverse acc) (cons nid ren))
-      (match (car ss)
-        ((ir/SLet nm ty e)
-         (let* ((e1 (ren-expr e has-iv vn k ren))
-                (nnm (cat bpfx (str nid)))
-                (ren1 (map-put ren nm nnm))
-                (has-iv1 (if (and has-iv (equal nm vn)) nil has-iv)))
-           (ren-stmts (cdr ss) has-iv1 vn k bpfx (fx+ nid 1) ren1 (cons (ir/SLet nnm ty e1) acc))))
-        ((ir/SSet nm e)
-         (let ((nnm (or (map-get ren nm) nm)))
-           (ren-stmts (cdr ss) has-iv vn k bpfx nid ren (cons (ir/SSet nnm (ren-expr e has-iv vn k ren)) acc))))
-        ((ir/SStore ty rn idx v)
-         (ren-stmts (cdr ss) has-iv vn k bpfx nid ren
-                    (cons (ir/SStore ty rn (ren-ix idx has-iv vn k ren) (ren-expr v has-iv vn k ren)) acc)))
-        ((ir/SIf c th el)
-         (let* ((c1 (ren-expr c has-iv vn k ren))
-                (rt (ren-stmts th has-iv vn k bpfx nid ren nil))
-                (re (ren-stmts el has-iv vn k bpfx (car (cdr rt)) ren nil)))
-           (ren-stmts (cdr ss) has-iv vn k bpfx (car (cdr re)) ren
-                      (cons (ir/SIf c1 (car rt) (car re)) acc))))
-        ((ir/SOut pt e)
-         (ren-stmts (cdr ss) has-iv vn k bpfx nid ren (cons (ir/SOut pt (ren-expr e has-iv vn k ren)) acc)))
-        ((ir/SDelayWrite ln v)
-         (ren-stmts (cdr ss) has-iv vn k bpfx nid ren (cons (ir/SDelayWrite ln (ren-expr v has-iv vn k ren)) acc)))
-        (other (ren-stmts (cdr ss) has-iv vn k bpfx nid ren (cons other acc))))))
+  ;; Index part of modes 0 to 2.
+  (def- rewrite-ix ((ix ir/IExpr) (mode i64) (vn str) (k i64) (bindings (map str str))) -> ir/IExpr
+    (if (fx= mode 2) (subst-ix ix bindings) (ren-ix ix (fx= mode 1) vn k bindings)))
+
+  ;; Walk lexical scopes once for unroll alpha-renaming (prefix supplied) or copy substitution.
+  ;; Only unrolling renames SSet destinations, substitutes the induction value, and advances the ID.
+  (def- ren-stmts ((ss (list ir/Stmt)) (has-iv bool) (vn str) (k i64) (bpfx (? str)) (nid i64)
+                   (ren (map str str)) (acc (list ir/Stmt))) -> (pair (list ir/Stmt) i64)
+    (cond
+      ((null ss) (cons (reverse acc) nid))
+      ((and (null bpfx) (fx= (len ren) 0)) (cons (append (reverse acc) ss) nid))
+      (t
+       (match (car ss)
+         ((ir/SLet nm ty e)
+          (let ((e1 (rewrite-expr e (if has-iv 1 0) vn k ren)))
+            (if (null bpfx)
+              (ren-stmts (cdr ss) has-iv vn k bpfx nid (map-del ren nm) (cons (ir/SLet nm ty e1) acc))
+              (let ((nnm (cat bpfx (str nid))))
+                (ren-stmts (cdr ss) (and has-iv (not (equal nm vn))) vn k bpfx (fx+ nid 1) (map-put ren nm nnm)
+                           (cons (ir/SLet nnm ty e1) acc))))))
+         ((ir/SIf c th el)
+          (let* ((c1 (rewrite-expr c (if has-iv 1 0) vn k ren))
+                 (rt (ren-stmts th has-iv vn k bpfx nid ren nil))
+                 (re (ren-stmts el has-iv vn k bpfx (cdr rt) ren nil)))
+            (ren-stmts (cdr ss) has-iv vn k bpfx (cdr re) ren (cons (ir/SIf c1 (car rt) (car re)) acc))))
+         (st (ren-stmts (cdr ss) has-iv vn k bpfx nid ren (cons (ren-simple st has-iv vn k bpfx ren) acc)))))))
+
+  ;; Rename one statement that neither binds a name nor advances the ID. Unrolled bodies are loop-free,
+  ;; so loops are entered only by substitution, which has no induction value.
+  (def- ren-simple ((st ir/Stmt) (has-iv bool) (vn str) (k i64) (bpfx (? str)) (ren (map str str))) -> ir/Stmt
+    (match st
+      ((ir/SSet nm e) (ir/SSet (if (null bpfx) nm (or (map-get ren nm) nm)) (rewrite-expr e (if has-iv 1 0) vn k ren)))
+      ((ir/SStore ty rn idx v) (ir/SStore ty rn (ren-ix idx has-iv vn k ren) (rewrite-expr v (if has-iv 1 0) vn k ren)))
+      ((ir/SOut pt e) (ir/SOut pt (rewrite-expr e (if has-iv 1 0) vn k ren)))
+      ((ir/SDelayWrite ln v) (ir/SDelayWrite ln (rewrite-expr v (if has-iv 1 0) vn k ren)))
+      ((ir/SFor name n body) (if (null bpfx) (ir/SFor name n (subst-ren-stmts body (map-del ren name) nil)) st))
+      ((ir/SLoopExit name n test body)
+       (if (null bpfx)
+         (let ((r1 (map-del ren name)))
+           (ir/SLoopExit name n (subst-ren-expr test r1) (subst-ren-stmts body r1 nil)))
+         st))
+      (_ st)))
 
   ;; Prepend statements of `xs` in reverse onto `acc` (O(|xs|) tail-recursive).
   (def- rev-prepend-stmts ((xs (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
@@ -138,10 +171,10 @@
     (if (fx>= k n)
       (cons (reverse acc) nid)
       (let* ((pr (ren-stmts body t vn k bpfx nid (map) nil))
-             (nid1 (car (cdr pr))))
+             (nid1 (cdr pr)))
         (unroll-iters vn (fx+ k 1) n body bpfx nid1 (rev-prepend-stmts (car pr) acc)))))
 
-  ;; Unroll top-level small constant-trip `SFor` loops (`1 <= n <= 8`, flat, recursive `n * stmt-count <= 192`,
+  ;; Unroll top-level small constant-trip `SFor` loops (`1 <= n <= 8`, flat, recursive expansion at most 192,
   ;; aggregate expansion budget `rem-budget >= 0`) so LICM sees static loads without risking local explosion.
   ;; Returns `(pair expanded-stmts remaining-budget)`.
   (def- unroll-top ((ss (list ir/Stmt)) (bpfx str) (nid i64) (rem-budget i64) (acc (list ir/Stmt)))
@@ -149,9 +182,9 @@
     (if (null ss) (cons (reverse acc) rem-budget)
       (match (car ss)
         ((ir/SFor vn n body)
-         (let* ((bc (stmt-count body 0))
-                (exp-c (fx* n bc)))
-           (if (and (fx>= n 1) (fx<= n 8) (fx<= bc 24) (fx<= exp-c 192) (fx<= exp-c rem-budget) (flat-ok body))
+         (let* ((left (if (and (fx>= n 1) (fx<= n 8)) (flat-budget body 24) -1))
+                (exp-c (fx* n (fx- 24 left))))
+           (if (and (fx>= left 0) (fx<= exp-c rem-budget))
              (let ((ur (unroll-iters vn 0 n body bpfx nid nil)))
                (unroll-top (cdr ss) bpfx (cdr ur) (fx- rem-budget exp-c) (rev-prepend-stmts (car ur) acc)))
              (unroll-top (cdr ss) bpfx nid rem-budget (cons (car ss) acc)))))
@@ -163,8 +196,6 @@
       (mutated-vars-map (cdr ss)
         (match (car ss)
           ((ir/SSet nm _) (map-put acc nm t))
-          ((ir/SFor _ _ body) (mutated-vars-map body acc))
-          ((ir/SLoopExit _ _ _ body) (mutated-vars-map body acc))
           (_ (ir/fold-stmt (car ss) acc e acc b (mutated-vars-map b acc)))))))
 
   ;; True when any binder name in `ss` starts with prefix `pfx`.
@@ -177,8 +208,7 @@
       (let ((hit (match (car ss)
                    ((ir/SLet nm _ _) (starts-p nm pfx))
                    ((ir/SIf _ th el) (or (any-binder-starts th pfx) (any-binder-starts el pfx)))
-                   ((ir/SFor vn _ body) (or (starts-p vn pfx) (any-binder-starts body pfx)))
-                   ((ir/SLoopExit vn _ _ body) (or (starts-p vn pfx) (any-binder-starts body pfx)))
+                   ((or (ir/SFor vn _ body) (ir/SLoopExit vn _ _ body)) (or (starts-p vn pfx) (any-binder-starts body pfx)))
                    (_ nil))))
         (or hit (any-binder-starts (cdr ss) pfx)))))
 
@@ -190,44 +220,55 @@
   (def- remove-str ((xs (list str)) (nm str) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (remove-str (cdr xs) nm (if (equal (car xs) nm) acc (cons (car xs) acc)))))
 
-  ;; True when index expression `ix` is a compile-time constant (no variables).
+  ;; Check all index binders, allowing one explicit binder or a list of lexical binders.
+  (def- ix-vars-p ((ix ir/IExpr) (vn (? str)) (allowed (list str))) -> bool
+    (match ix
+      ((ir/IConst _) t)
+      ((ir/IVar nm) (if (null vn) (not (null (member nm allowed))) (equal nm vn)))
+      ((ir/IAdd a b) (and (ix-vars-p a vn allowed) (ix-vars-p b vn allowed)))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (ix-vars-p a vn allowed))
+      (_ nil)))
+
+  ;; A constant index has no variable binders.
   (def- iexpr-const-p ((ix ir/IExpr)) -> bool
     (match ix
       ((ir/IConst _) t)
       ((ir/IAdd a b) (and (iexpr-const-p a) (iexpr-const-p b)))
-      ((ir/IMulc _ a) (iexpr-const-p a))
-      ((ir/IMask _ a) (iexpr-const-p a))
-      ((ir/IClamp _ _ a) (iexpr-const-p a))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (iexpr-const-p a))
       (_ nil)))
 
-  ;; Build O(1) map of segment-invariant regions (`KParam`, `KConst`, or `KBank`) in `rs`.
+  ;; These region kinds cannot change during a frame segment.
+  (def- inv-kind-p ((kd ir/RKind)) -> bool
+    (match kd ((or (ir/KParam) (ir/KConst) (ir/KBank)) t) (_ nil)))
+
+  ;; Index segment-invariant regions by name for the LICM expression walk.
   (def- inv-region-map ((rs (list ir/Region)) (acc (map str bool))) -> (map str bool)
     (if (null rs) acc
-      (let* ((r (car rs)) (kd (ir/region-kind r)))
-        (inv-region-map (cdr rs)
-          (if (or (equal kd (ir/KParam)) (equal kd (ir/KConst)) (equal kd (ir/KBank)))
-            (map-put acc (ir/region-name r) t) acc)))))
+      (let ((r (car rs)))
+        (inv-region-map (cdr rs) (if (inv-kind-p (ir/region-kind r)) (map-put acc (ir/region-name r) t) acc)))))
 
-  ;; True when region `rn` is segment-invariant (`KParam`, `KConst`, or `KBank`).
-  (def- inv-region-p ((k ir/Kernel) (rn str)) -> bool
-    (if-some (r (ir/kernel-find-region k rn))
-      (let ((kd (ir/region-kind r)))
-        (or (equal kd (ir/KParam)) (equal kd (ir/KConst)) (equal kd (ir/KBank))))
-      nil))
-
-  ;; True when expression `e` is strictly invariant across all frames of a segment given `irm` and hoisted `inv-vars`.
-  (def- expr-inv-p ((irm (map str bool)) (inv-vars (map str bool)) (e ir/Expr)) -> bool
+  ;; Invariance uses the same expression walk for segment and affine-loop scopes.
+  ;; Affine loops allow the induction variable in indices but keep their own lexical environment.
+  (def- invariant-expr-p ((e ir/Expr) (irm (? (map str bool))) (iv (? (map str bool)))
+                          (k (? ir/Kernel)) (vn (? str)) (locals (list str))) -> bool
     (match e
-      ((ir/XF32 _) t)
-      ((ir/XF64 _) t)
-      ((ir/XInt _ _) t)
-      ((ir/XVar nm) (or (map-get inv-vars nm) nil))
-      ((ir/XLoad _ rn idx) (and (or (map-get irm rn) nil) (iexpr-const-p idx)))
-      ((ir/XIdx idx) (iexpr-const-p idx))
-      ((ir/XDelayRead _ _) nil)
-      ((ir/XIn _) nil)
-      ((ir/XBlockIn _ _) nil)
-      (_ (ir/all-sub-p x e (expr-inv-p irm inv-vars x)))))
+      ((or (ir/XF32 _) (ir/XF64 _) (ir/XInt _ _)) t)
+      ((ir/XVar nm) (if (null iv) (not (null (member nm locals))) (or (map-get iv nm) nil)))
+      ((ir/XLoad _ rn idx)
+        (and
+          (if (null k)
+            (and (not (null irm)) (or (map-get irm rn) nil))
+            (if-some (r (ir/kernel-find-region k rn))
+              (inv-kind-p (ir/region-kind r))
+              nil))
+          (ix-vars-p idx vn nil)))
+      ((ir/XIdx idx) (ix-vars-p idx vn nil))
+      ((or (ir/XDelayRead _ _) (ir/XIn _) (ir/XBlockIn _ _)) nil)
+      (_ (ir/all-sub-p x e (invariant-expr-p x irm iv k vn locals)))))
+
+  ;; Check segment invariance using the already indexed regions and locals.
+  (def- expr-inv-p ((irm (map str bool)) (inv-vars (map str bool)) (e ir/Expr)) -> bool
+    (invariant-expr-p e irm inv-vars nil nil nil))
 
   ;; Push a length-prefixed string onto `sb` so arbitrary variable/region names never collide.
   (def- sb-str-key! ((sb !strbuf) (s str)) -> !strbuf
@@ -290,42 +331,20 @@
         (match (car ss)
           ((ir/SLet nm _ _) (map-put acc nm t))
           ((ir/SIf _ th el) (collect-binders el (collect-binders th acc)))
-          ((ir/SFor vn _ body) (collect-binders body (map-put acc vn t)))
-          ((ir/SLoopExit vn _ _ body) (collect-binders body (map-put acc vn t)))
+          ((or (ir/SFor vn _ body) (ir/SLoopExit vn _ _ body)) (collect-binders body (map-put acc vn t)))
           (_ acc)))))
 
   ;; Apply lexical rename map `ren` to single expression `e` (exported for O(N) single-pass copy propagation).
   (def subst-ren-expr ((e ir/Expr) (ren (map str str))) -> ir/Expr
-    (if (fx= (len ren) 0) e (ren-expr e nil "" 0 ren)))
+    (if (fx= (len ren) 0) e (rewrite-expr e 0 "" 0 ren)))
 
   ;; Apply lexical rename map `ren` to single index `ix`.
   (def subst-ren-ix ((ix ir/IExpr) (ren (map str str))) -> ir/IExpr
     (if (fx= (len ren) 0) ix (ren-ix ix nil "" 0 ren)))
 
-  ;; Apply lexical rename map `ren` to `ss` respecting source shadowing on `SLet`/`SFor`/`SLoopExit`/`SIf`. Precondition: caller guarantees no target name in `(values ren)` is bound anywhere inside `ss` (no capture).
+  ;; Substitute over lexical scopes; the caller guarantees no target name is captured by a binder.
   (def subst-ren-stmts ((ss (list ir/Stmt)) (ren (map str str)) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (or (null ss) (fx= (len ren) 0))
-      (append (reverse acc) ss)
-      (match (car ss)
-        ((ir/SLet nm ty e)
-         (subst-ren-stmts (cdr ss) (map-del ren nm) (cons (ir/SLet nm ty (ren-expr e nil "" 0 ren)) acc)))
-        ((ir/SSet nm e)
-         (subst-ren-stmts (cdr ss) ren (cons (ir/SSet nm (ren-expr e nil "" 0 ren)) acc)))
-        ((ir/SStore ty rn idx v)
-         (subst-ren-stmts (cdr ss) ren (cons (ir/SStore ty rn (ren-ix idx nil "" 0 ren) (ren-expr v nil "" 0 ren)) acc)))
-        ((ir/SIf c th el)
-         (subst-ren-stmts (cdr ss) ren
-           (cons (ir/SIf (ren-expr c nil "" 0 ren) (subst-ren-stmts th ren nil) (subst-ren-stmts el ren nil)) acc)))
-        ((ir/SFor vn n body)
-         (subst-ren-stmts (cdr ss) ren (cons (ir/SFor vn n (subst-ren-stmts body (map-del ren vn) nil)) acc)))
-        ((ir/SLoopExit vn n test body)
-         (let ((r1 (map-del ren vn)))
-           (subst-ren-stmts (cdr ss) ren
-             (cons (ir/SLoopExit vn n (ren-expr test nil "" 0 r1) (subst-ren-stmts body r1 nil)) acc))))
-        ((ir/SOut pt e)
-         (subst-ren-stmts (cdr ss) ren (cons (ir/SOut pt (ren-expr e nil "" 0 ren)) acc)))
-        ((ir/SDelayWrite ln v)
-         (subst-ren-stmts (cdr ss) ren (cons (ir/SDelayWrite ln (ren-expr v nil "" 0 ren)) acc))))))
+    (car (ren-stmts ss nil "" 0 nil 0 ren acc)))
 
   ;; Deduplicate hoisted `SLet`s with bit-identical `(ty, expr)` in O(1)/entry; never target names shadowed in `bd-b`.
   (def- dedup-hoist-loop ((hs (list ir/Stmt)) (seen (map str str)) (ren (map str str))
@@ -335,7 +354,7 @@
       (cons (reverse acc) (cons seen ren))
       (match (car hs)
         ((ir/SLet nm ty e)
-         (let* ((e1 (if (fx= (len ren) 0) e (ren-expr e nil "" 0 ren)))
+         (let* ((e1 (if (fx= (len ren) 0) e (rewrite-expr e 0 "" 0 ren)))
                 (key (ty-expr-key ty e1)))
            (if-some (hit (map-get seen key))
              (dedup-hoist-loop (cdr hs) seen (map-put ren nm hit) bd-b acc)
@@ -366,8 +385,8 @@
   (struct SubRes (expr ir/Expr) (inv bool) (has-vl bool) (st SubHState))
 
   ;; Commit an invariant compound expression in `sr` to `st` (reusing `seen` via O(1) bit-exact key or binding `hpfx`).
-  (def- commit-sub ((hpfx str) (sr SubRes)) -> (pair ir/Expr SubHState)
-    (let ((e (SubRes-expr sr)) (st (SubRes-st sr)))
+  (def- commit-sub ((hpfx str) (sr SubRes) (st SubHState)) -> (pair ir/Expr SubHState)
+    (let ((e (SubRes-expr sr)))
       (if-some (ty (if (and (SubRes-inv sr) (SubRes-has-vl sr)) (hoistable-sub-ty e) nil))
         (let ((key (ty-expr-key ty e)))
           (if-some (hit (map-get (SubHState-seen st) key))
@@ -380,106 +399,57 @@
               (cons (ir/XVar nnm) st1))))
         (cons e st))))
 
-  ;; Commit a child `SubRes` against updated state `st` when the parent is variant.
-  (def- commit-child ((hpfx str) (sr SubRes) (st SubHState)) -> (pair ir/Expr SubHState)
-    (commit-sub hpfx (make-SubRes (SubRes-expr sr) (SubRes-inv sr) (SubRes-has-vl sr) st)))
+  ;; Reconstruct only the explicitly supported LICM operators, preserving every non-child field.
+  (def- rebuild-hoist ((e ir/Expr) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
+    (match e
+      ((ir/XFUn op ty _) (ir/XFUn op ty a))
+      ((ir/XIUn op ty _) (ir/XIUn op ty a))
+      ((ir/XCvt op fr to _) (ir/XCvt op fr to a))
+      ((ir/XFBin op ty _ _) (ir/XFBin op ty a b))
+      ((ir/XFCmp op ty _ _) (ir/XFCmp op ty a b))
+      ((ir/XIBin op ty _ _) (ir/XIBin op ty a b))
+      ((ir/XICmp op ty _ _) (ir/XICmp op ty a b))
+      ((ir/XGuard ty _ _) (ir/XGuard ty a b))
+      ((ir/XFma ty _ _ _) (ir/XFma ty a b c))
+      ((ir/XSelect ty _ _ _) (ir/XSelect ty a b c))
+      (_ e)))
 
-  ;; Single-pass bottom-up subexpression LICM with O(1) invariant-var & region maps: defers hoisting while ancestors remain invariant so only maximal invariant subtrees are committed once at a variant parent.
+  ;; Visit children left to right, then commit maximal invariant children only at a variant parent.
+  ;; Every supported compound is unary, binary, or ternary; missing children need no visit or state.
+  (def- hoist-children ((irm (map str bool)) (inv (map str bool)) (hpfx str) (e ir/Expr) (st SubHState)
+                        (a ir/Expr) (b (? ir/Expr)) (c (? ir/Expr))) -> SubRes
+    (let* ((ra (hoist-sub-expr irm inv hpfx a st))
+           (rb (if (null b) ra (hoist-sub-expr irm inv hpfx b (SubRes-st ra))))
+           (rc (if (null c) rb (hoist-sub-expr irm inv hpfx c (SubRes-st rb))))
+           (next (SubRes-st rc))
+           (vl (or (SubRes-has-vl ra) (SubRes-has-vl rb) (SubRes-has-vl rc))))
+      (cond
+        ((and (SubRes-inv ra) (SubRes-inv rb) (SubRes-inv rc))
+         (make-SubRes e t vl next))
+        ((null b) (make-SubRes (rebuild-hoist e (SubRes-expr ra) e e) nil vl next))
+        (t (let* ((ca (commit-sub hpfx ra next))
+                  (cb (commit-sub hpfx rb (cdr ca))))
+             (if (null c) (make-SubRes (rebuild-hoist e (car ca) (car cb) e) nil vl (cdr cb))
+               (let ((cc (commit-sub hpfx rc (cdr cb))))
+                 (make-SubRes (rebuild-hoist e (car ca) (car cb) (car cc)) nil vl (cdr cc)))))))))
+
+  ;; Compute invariance bottom-up without traversing unsupported operators.
   (def- hoist-sub-expr ((irm (map str bool)) (inv (map str bool)) (hpfx str) (e ir/Expr) (st SubHState)) -> SubRes
     (match e
-      ((ir/XF32 _) (make-SubRes e t nil st))
-      ((ir/XF64 _) (make-SubRes e t nil st))
-      ((ir/XInt _ _) (make-SubRes e t nil st))
+      ((or (ir/XF32 _) (ir/XF64 _) (ir/XInt _ _)) (make-SubRes e t nil st))
       ((ir/XVar nm) (make-SubRes e (or (map-get inv nm) nil) t st))
       ((ir/XLoad _ rn ix) (make-SubRes e (and (or (map-get irm rn) nil) (iexpr-const-p ix)) t st))
       ((ir/XIdx ix) (make-SubRes e (iexpr-const-p ix) nil st))
-      ((ir/XFBin op ty a b)
-       (let* ((ra (hoist-sub-expr irm inv hpfx a st))
-              (rb (hoist-sub-expr irm inv hpfx b (SubRes-st ra)))
-              (vl (or (SubRes-has-vl ra) (SubRes-has-vl rb))))
-         (if (and (SubRes-inv ra) (SubRes-inv rb))
-           (make-SubRes e t vl (SubRes-st rb))
-           (let* ((ca (commit-child hpfx ra (SubRes-st rb)))
-                  (cb (commit-child hpfx rb (cdr ca))))
-             (make-SubRes (ir/XFBin op ty (car ca) (car cb)) nil vl (cdr cb))))))
-      ((ir/XFUn op ty a)
-       (let ((ra (hoist-sub-expr irm inv hpfx a st)))
-         (if (SubRes-inv ra) (make-SubRes e t (SubRes-has-vl ra) (SubRes-st ra))
-           (make-SubRes (ir/XFUn op ty (SubRes-expr ra)) nil (SubRes-has-vl ra) (SubRes-st ra)))))
-      ((ir/XFma ty a b c)
-        (let* ((ra (hoist-sub-expr irm inv hpfx a st))
-               (rb (hoist-sub-expr irm inv hpfx b (SubRes-st ra)))
-               (rc (hoist-sub-expr irm inv hpfx c (SubRes-st rb)))
-               (vl
-                 (or (SubRes-has-vl ra) (SubRes-has-vl rb) (SubRes-has-vl rc))))
-          (if (and (SubRes-inv ra) (SubRes-inv rb) (SubRes-inv rc))
-            (make-SubRes e t vl (SubRes-st rc))
-            (let* ((ca (commit-child hpfx ra (SubRes-st rc)))
-                   (cb (commit-child hpfx rb (cdr ca)))
-                   (cc (commit-child hpfx rc (cdr cb))))
-              (make-SubRes (ir/XFma ty (car ca) (car cb) (car cc)) nil vl (cdr cc))))))
-      ((ir/XFCmp op ty a b)
-       (let* ((ra (hoist-sub-expr irm inv hpfx a st))
-              (rb (hoist-sub-expr irm inv hpfx b (SubRes-st ra)))
-              (vl (or (SubRes-has-vl ra) (SubRes-has-vl rb))))
-         (if (and (SubRes-inv ra) (SubRes-inv rb))
-           (make-SubRes e t vl (SubRes-st rb))
-           (let* ((ca (commit-child hpfx ra (SubRes-st rb)))
-                  (cb (commit-child hpfx rb (cdr ca))))
-             (make-SubRes (ir/XFCmp op ty (car ca) (car cb)) nil vl (cdr cb))))))
-      ((ir/XSelect ty m a b)
-        (let* ((rm (hoist-sub-expr irm inv hpfx m st))
-               (ra (hoist-sub-expr irm inv hpfx a (SubRes-st rm)))
-               (rb (hoist-sub-expr irm inv hpfx b (SubRes-st ra)))
-               (vl
-                 (or (SubRes-has-vl rm) (SubRes-has-vl ra) (SubRes-has-vl rb))))
-          (if (and (SubRes-inv rm) (SubRes-inv ra) (SubRes-inv rb))
-            (make-SubRes e t vl (SubRes-st rb))
-            (let* ((cm (commit-child hpfx rm (SubRes-st rb)))
-                   (ca (commit-child hpfx ra (cdr cm)))
-                   (cb (commit-child hpfx rb (cdr ca))))
-              (make-SubRes (ir/XSelect ty (car cm) (car ca) (car cb)) nil vl (cdr cb))))))
-      ((ir/XGuard ty a r)
-       (let* ((ra (hoist-sub-expr irm inv hpfx a st))
-              (rr (hoist-sub-expr irm inv hpfx r (SubRes-st ra)))
-              (vl (or (SubRes-has-vl ra) (SubRes-has-vl rr))))
-         (if (and (SubRes-inv ra) (SubRes-inv rr))
-           (make-SubRes e t vl (SubRes-st rr))
-           (let* ((ca (commit-child hpfx ra (SubRes-st rr)))
-                  (cr (commit-child hpfx rr (cdr ca))))
-             (make-SubRes (ir/XGuard ty (car ca) (car cr)) nil vl (cdr cr))))))
-      ((ir/XCvt op fr to a)
-       (let ((ra (hoist-sub-expr irm inv hpfx a st)))
-         (if (SubRes-inv ra) (make-SubRes e t (SubRes-has-vl ra) (SubRes-st ra))
-           (make-SubRes (ir/XCvt op fr to (SubRes-expr ra)) nil (SubRes-has-vl ra) (SubRes-st ra)))))
-      ((ir/XIBin op ty a b)
-       (let* ((ra (hoist-sub-expr irm inv hpfx a st))
-              (rb (hoist-sub-expr irm inv hpfx b (SubRes-st ra)))
-              (vl (or (SubRes-has-vl ra) (SubRes-has-vl rb))))
-         (if (and (SubRes-inv ra) (SubRes-inv rb))
-           (make-SubRes e t vl (SubRes-st rb))
-           (let* ((ca (commit-child hpfx ra (SubRes-st rb)))
-                  (cb (commit-child hpfx rb (cdr ca))))
-             (make-SubRes (ir/XIBin op ty (car ca) (car cb)) nil vl (cdr cb))))))
-      ((ir/XIUn op ty a)
-       (let ((ra (hoist-sub-expr irm inv hpfx a st)))
-         (if (SubRes-inv ra) (make-SubRes e t (SubRes-has-vl ra) (SubRes-st ra))
-           (make-SubRes (ir/XIUn op ty (SubRes-expr ra)) nil (SubRes-has-vl ra) (SubRes-st ra)))))
-      ((ir/XICmp op ty a b)
-       (let* ((ra (hoist-sub-expr irm inv hpfx a st))
-              (rb (hoist-sub-expr irm inv hpfx b (SubRes-st ra)))
-              (vl (or (SubRes-has-vl ra) (SubRes-has-vl rb))))
-         (if (and (SubRes-inv ra) (SubRes-inv rb))
-           (make-SubRes e t vl (SubRes-st rb))
-           (let* ((ca (commit-child hpfx ra (SubRes-st rb)))
-                  (cb (commit-child hpfx rb (cdr ca))))
-             (make-SubRes (ir/XICmp op ty (car ca) (car cb)) nil vl (cdr cb))))))
+      ((or (ir/XFUn _ _ a) (ir/XIUn _ _ a) (ir/XCvt _ _ _ a)) (hoist-children irm inv hpfx e st a nil nil))
+      ((or (ir/XFBin _ _ a b) (ir/XFCmp _ _ a b) (ir/XIBin _ _ a b) (ir/XICmp _ _ a b) (ir/XGuard _ a b))
+       (hoist-children irm inv hpfx e st a b nil))
+      ((or (ir/XFma _ a b c) (ir/XSelect _ a b c)) (hoist-children irm inv hpfx e st a b c))
       (_ (make-SubRes e nil nil st))))
 
   ;; Run single-pass bottom-up subexpression LICM on root expression `e` and commit if whole root is hoistable.
   (def- hoist-sub-root ((irm (map str bool)) (inv (map str bool)) (hpfx str) (e ir/Expr) (st SubHState))
       -> (pair ir/Expr SubHState)
-    (commit-sub hpfx (hoist-sub-expr irm inv hpfx e st)))
+    (let ((sr (hoist-sub-expr irm inv hpfx e st))) (commit-sub hpfx sr (SubRes-st sr))))
 
   ;; Walk top-level statements of `body`, hoisting maximal compound invariant subexpressions into `st`.
   (def- hoist-sub-body ((irm (map str bool)) (ss (list ir/Stmt)) (inv (map str bool)) (hpfx str)
@@ -552,11 +522,9 @@
 
   ;; ---- Segment-level `KState` register promotion (scalar replacement across inner frame loop) ----
 
-  ;; True when region `rn` is a promotable `KState` region (non-EI16).
-  (def- kstate-region-p ((k ir/Kernel) (rn str)) -> bool
-    (if-some (r (ir/kernel-find-region k rn))
-      (and (equal (ir/region-kind r) (ir/KState)) (not (equal (ir/region-elem r) (ir/EI16))))
-      nil))
+  ;; Only non-EI16 `KState` regions are promotable.
+  (def- promotable-p ((r ir/Region)) -> bool
+    (and (equal (ir/region-kind r) (ir/KState)) (not (equal (ir/region-elem r) (ir/EI16)))))
 
   ;; Evaluate a compile-time constant `IExpr` matching `audio_rt.eval` i32 semantics.
   (def- eval-const-ix ((ix ir/IExpr)) -> i64
@@ -618,32 +586,21 @@
   ;; Record one `KState` access `(rn, ty, idx, is-write)` into `sc`, disqualifying `rn` on any dynamic/aliasing hazard.
   (def- scan-access ((k ir/Kernel) (excl (list str)) (sc KsScan) (rn str) (ty ir/Ty) (idx ir/IExpr) (is-wr bool))
       -> KsScan
-    (if (not (kstate-region-p k rn)) sc
-      (let* ((bad (KsScan-bad sc))
-             (tys (KsScan-tys sc))
-             (slots (KsScan-slots sc))
-             (dirty (KsScan-dirty sc)))
-        (cond
-          ((not (null (member rn bad))) sc)
-          ((not (null (member rn excl))) (make-KsScan (cons rn bad) tys slots dirty))
-          ((not (iexpr-const-p idx)) (make-KsScan (cons rn bad) tys slots dirty))
-          (t
-           (let* ((r (ir/kernel-find-region k rn))
-                  (cnt (if (null r) 0 (ir/region-count r)))
-                  (lns (ir/ty-lanes ty))
-                  (c (eval-const-ix idx))
-                  (prev-ty (map-get tys rn))
-                  (ok (and (fx>= c 0)
-                           (fx<= (fx+ c lns) cnt)
-                           (or (fx<= lns 1) (fx= (fxmod c lns) 0))
-                           (or (null prev-ty) (equal prev-ty ty)))))
-             (if (not ok)
-               (make-KsScan (cons rn bad) tys slots dirty)
-               (let* ((tys1 (if (null prev-ty) (map-put tys rn ty) tys))
-                      (slots1 (if (has-slot-p slots rn c) slots (cons (cons (cons rn c) ty) slots)))
-                      (sk (slot-key rn c))
-                      (dirty1 (if (and is-wr (null (member sk dirty))) (cons sk dirty) dirty)))
-                 (make-KsScan bad tys1 slots1 dirty1)))))))))
+    (if-some (r (ir/kernel-find-region k rn))
+      (if (or (not (promotable-p r)) (not (null (member rn (KsScan-bad sc))))) sc
+        (let* ((slots (KsScan-slots sc)) (dirty (KsScan-dirty sc)) (lns (ir/ty-lanes ty))
+               (prev-ty (map-get (KsScan-tys sc) rn))
+               (c (if (and (null (member rn excl)) (iexpr-const-p idx)) (eval-const-ix idx) -1)))
+          (if (and (fx>= c 0) (fx<= (fx+ c lns) (ir/region-count r))
+                   (or (fx<= lns 1) (fx= (fxmod c lns) 0))
+                   (or (null prev-ty) (equal prev-ty ty)))
+            (let ((sk (if is-wr (slot-key rn c) "")))
+              (make-KsScan (KsScan-bad sc)
+                           (if (null prev-ty) (map-put (KsScan-tys sc) rn ty) (KsScan-tys sc))
+                           (if (has-slot-p slots rn c) slots (cons (cons (cons rn c) ty) slots))
+                           (if (and is-wr (null (member sk dirty))) (cons sk dirty) dirty)))
+            (KsScan-with-bad sc (cons rn (KsScan-bad sc))))))
+      sc))
 
   ;; Scan expression `e` for `KState` accesses.
   (def- scan-ks-expr ((k ir/Kernel) (excl (list str)) (sc KsScan) (e ir/Expr)) -> KsScan
@@ -679,51 +636,28 @@
             (build-promos (cdr slots) bad dirty prom-ro pfx (fx+ id 1) max-slots
                           (map-put pmap sk nm) (cons ld pre) post1))))))
 
-  ;; Rewrite promoted `XLoad`s in `e` to `XVar`.
-  (def- rw-ks-expr ((pmap (map str str)) (e ir/Expr)) -> ir/Expr
-    (match e
-      ((ir/XLoad ty rn idx)
-       (if (iexpr-const-p idx)
-         (if-some (nm (map-get pmap (slot-key rn (eval-const-ix idx))))
-           (ir/XVar nm)
-           e)
-         e))
-      ((ir/XFBin op ty a b) (ir/XFBin op ty (rw-ks-expr pmap a) (rw-ks-expr pmap b)))
-      ((ir/XFUn op ty a) (ir/XFUn op ty (rw-ks-expr pmap a)))
-      ((ir/XFma ty a b c) (ir/XFma ty (rw-ks-expr pmap a) (rw-ks-expr pmap b) (rw-ks-expr pmap c)))
-      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (rw-ks-expr pmap a) (rw-ks-expr pmap b)))
-      ((ir/XIBin op ty a b) (ir/XIBin op ty (rw-ks-expr pmap a) (rw-ks-expr pmap b)))
-      ((ir/XIUn op ty a) (ir/XIUn op ty (rw-ks-expr pmap a)))
-      ((ir/XICmp op ty a b) (ir/XICmp op ty (rw-ks-expr pmap a) (rw-ks-expr pmap b)))
-      ((ir/XSelect ty m a b) (ir/XSelect ty (rw-ks-expr pmap m) (rw-ks-expr pmap a) (rw-ks-expr pmap b)))
-      ((ir/XGuard ty a r) (ir/XGuard ty (rw-ks-expr pmap a) (rw-ks-expr pmap r)))
-      ((ir/XCvt op fr to a) (ir/XCvt op fr to (rw-ks-expr pmap a)))
-      ((ir/XSplat ty a) (ir/XSplat ty (rw-ks-expr pmap a)))
-      ((ir/XExtract ty l a) (ir/XExtract ty l (rw-ks-expr pmap a)))
-      ((ir/XInsert ty l a v) (ir/XInsert ty l (rw-ks-expr pmap a) (rw-ks-expr pmap v)))
-      ((ir/XHadd ty a) (ir/XHadd ty (rw-ks-expr pmap a)))
-      ((ir/XDelayRead ln d) (ir/XDelayRead ln (rw-ks-expr pmap d)))
-      (_ e)))
+  ;; Replace eligible constant-index state loads with segment locals.
+  (def- rw-ks-expr ((pmap (map str str)) (e ir/Expr)) -> ir/Expr (rewrite-expr e 3 "" 0 pmap))
 
   ;; Rewrite promoted `XLoad`s -> `XVar` and `SStore`s -> `SSet` across `ss`.
   (def- rw-ks-stmts ((pmap (map str str)) (ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
-    (if (null ss) (reverse acc)
-      (let ((s1 (match (car ss)
-                  ((ir/SLet nm ty e) (ir/SLet nm ty (rw-ks-expr pmap e)))
-                  ((ir/SSet nm e) (ir/SSet nm (rw-ks-expr pmap e)))
-                  ((ir/SStore ty rn idx v)
-                   (let ((v1 (rw-ks-expr pmap v)))
-                     (if (iexpr-const-p idx)
-                       (if-some (nm (map-get pmap (slot-key rn (eval-const-ix idx))))
-                         (ir/SSet nm v1)
-                         (ir/SStore ty rn idx v1))
-                       (ir/SStore ty rn idx v1))))
-                  ((ir/SIf c th el) (ir/SIf (rw-ks-expr pmap c) (rw-ks-stmts pmap th nil) (rw-ks-stmts pmap el nil)))
-                  ((ir/SFor vn n body) (ir/SFor vn n (rw-ks-stmts pmap body nil)))
-                  ((ir/SLoopExit vn n test body)
-                   (ir/SLoopExit vn n (rw-ks-expr pmap test) (rw-ks-stmts pmap body nil)))
-                  ((ir/SOut pt e) (ir/SOut pt (rw-ks-expr pmap e)))
-                  ((ir/SDelayWrite ln v) (ir/SDelayWrite ln (rw-ks-expr pmap v))))))
+    (if (null ss)
+      (reverse acc)
+      (let ((s1
+              (match (car ss)
+                ((ir/SLet nm ty e) (ir/SLet nm ty (rw-ks-expr pmap e)))
+                ((ir/SSet nm e) (ir/SSet nm (rw-ks-expr pmap e)))
+                ((ir/SStore ty rn idx v)
+                  (let ((v1 (rw-ks-expr pmap v)))
+                    (if-some (nm (promoted-name pmap "" nil rn idx))
+                      (ir/SSet nm v1)
+                      (ir/SStore ty rn idx v1))))
+                ((ir/SIf c th el) (ir/SIf (rw-ks-expr pmap c) (rw-ks-stmts pmap th nil) (rw-ks-stmts pmap el nil)))
+                ((ir/SFor vn n body) (ir/SFor vn n (rw-ks-stmts pmap body nil)))
+                ((ir/SLoopExit vn n test body)
+                 (ir/SLoopExit vn n (rw-ks-expr pmap test) (rw-ks-stmts pmap body nil)))
+                ((ir/SOut pt e) (ir/SOut pt (rw-ks-expr pmap e)))
+                ((ir/SDelayWrite ln v) (ir/SDelayWrite ln (rw-ks-expr pmap v))))))
         (rw-ks-stmts pmap (cdr ss) (cons s1 acc)))))
 
   ;; Internal core of `step-promote-kstate` with optional read-only slot promotion `prom-ro`.
@@ -777,49 +711,37 @@
   (def sfi-vg-flush ((p SForInterPlan)) -> (list ir/Stmt) (SForInterPlan-vg-flush p))
   (def sfi-tail-outs ((p SForInterPlan)) -> (list (pair i64 ir/Expr)) (SForInterPlan-tail-outs p))
 
-  ;; Parse index expression strictly of the form `stride * vn + off` (`stride > 0`, `off >= 0`), else `nil`.
+  ;; Build a positive-stride, nonnegative-offset match for the selected induction variable.
+  (def- linear-index ((vn str) (nm str) (stride i64) (off i64)) -> (? (pair i64 i64))
+    (if (and (equal nm vn) (fx> stride 0) (fx>= off 0)) (cons stride off) nil))
+
+  ;; Recognize only these syntactic affine index forms, not arbitrary equivalent arithmetic.
   (def- match-lin-ix ((vn str) (ix ir/IExpr)) -> (? (pair i64 i64))
     (match ix
-      ((ir/IMulc s (ir/IVar nm))
-       (if (and (equal nm vn) (fx> s 0)) (cons s 0) nil))
-      ((ir/IAdd (ir/IMulc s (ir/IVar nm)) (ir/IConst off))
-       (if (and (equal nm vn) (fx> s 0) (fx>= off 0)) (cons s off) nil))
-      ((ir/IAdd (ir/IConst off) (ir/IMulc s (ir/IVar nm)))
-       (if (and (equal nm vn) (fx> s 0) (fx>= off 0)) (cons s off) nil))
-      ((ir/IVar nm)
-       (if (equal nm vn) (cons 1 0) nil))
-      ((ir/IAdd (ir/IVar nm) (ir/IConst off))
-       (if (and (equal nm vn) (fx>= off 0)) (cons 1 off) nil))
+      ((ir/IMulc s (ir/IVar nm)) (linear-index vn nm s 0))
+      ((or (ir/IAdd (ir/IMulc s (ir/IVar nm)) (ir/IConst off))
+           (ir/IAdd (ir/IConst off) (ir/IMulc s (ir/IVar nm)))) (linear-index vn nm s off))
+      ((ir/IVar nm) (linear-index vn nm 1 0))
+      ((ir/IAdd (ir/IVar nm) (ir/IConst off)) (linear-index vn nm 1 off))
       (_ nil)))
 
-  ;; True when `ix` depends ONLY on constants and `vn`.
-  (def- ix-only-vn-p ((vn str) (ix ir/IExpr)) -> bool
-    (match ix
-      ((ir/IConst _) t)
-      ((ir/IVar nm) (equal nm vn))
-      ((ir/IAdd a b) (and (ix-only-vn-p vn a) (ix-only-vn-p vn b)))
-      ((ir/IMulc _ a) (ix-only-vn-p vn a))
-      ((ir/IMask _ a) (ix-only-vn-p vn a))
-      ((ir/IClamp _ _ a) (ix-only-vn-p vn a))))
+  ;; Invariant affine-loop indices may depend only on the loop counter.
+  (def- ix-only-vn-p ((vn str) (ix ir/IExpr)) -> bool (ix-vars-p ix vn nil))
 
-  ;; True when index expression `ix` references any variable name in `nms`.
-  (def- ix-uses-any-p ((nms (list str)) (ix ir/IExpr)) -> bool
+  ;; True when an index names the variable being tracked by copy propagation.
+  (def- ix-reads-p ((nm str) (ix ir/IExpr)) -> bool
     (match ix
-      ((ir/IVar nm) (not (null (member nm nms))))
-      ((ir/IAdd a b) (or (ix-uses-any-p nms a) (ix-uses-any-p nms b)))
-      ((ir/IMulc _ a) (ix-uses-any-p nms a))
-      ((ir/IMask _ a) (ix-uses-any-p nms a))
-      ((ir/IClamp _ _ a) (ix-uses-any-p nms a))
+      ((ir/IVar name) (equal nm name))
+      ((ir/IAdd a b) (or (ix-reads-p nm a) (ix-reads-p nm b)))
+      ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (ix-reads-p nm a))
       (_ nil)))
 
-  ;; True when expression `e` references any variable name in `nms` (including `IExpr` index vars).
-  (def- expr-uses-any-p ((nms (list str)) (e ir/Expr)) -> bool
+  ;; Find a read in value expressions or in an embedded index expression.
+  (def- expr-reads-p ((nm str) (e ir/Expr)) -> bool
     (match e
-      ((ir/XVar nm) (not (null (member nm nms))))
-      ((ir/XIdx ix) (ix-uses-any-p nms ix))
-      ((ir/XLoad _ _ ix) (ix-uses-any-p nms ix))
-      ((ir/XBlockIn _ ix) (ix-uses-any-p nms ix))
-      (_ (ir/any-sub-p x e (expr-uses-any-p nms x)))))
+      ((ir/XVar name) (equal nm name))
+      ((or (ir/XIdx ix) (ir/XLoad _ _ ix) (ir/XBlockIn _ ix)) (ix-reads-p nm ix))
+      (_ (ir/any-sub-p x e (expr-reads-p nm x)))))
 
   ;; True when expression `e` is pure of I/O, delays, and region loads (allowed in trailing `SOut`).
   (def- tail-expr-ok-p ((allowed (list str)) (e ir/Expr)) -> bool
@@ -835,20 +757,6 @@
       ((ir/XSelect _ m a b) (and (tail-expr-ok-p allowed m) (tail-expr-ok-p allowed a) (tail-expr-ok-p allowed b)))
       ((ir/XGuard _ a r) (and (tail-expr-ok-p allowed a) (tail-expr-ok-p allowed r)))
       (_ nil)))
-
-  ;; True when expression `e` is strictly `vn`-invariant across all frames of a segment.
-  (def- expr-vg-inv-p ((k ir/Kernel) (vn str) (inv-vars (list str)) (e ir/Expr)) -> bool
-    (match e
-      ((ir/XF32 _) t)
-      ((ir/XF64 _) t)
-      ((ir/XInt _ _) t)
-      ((ir/XVar nm) (not (null (member nm inv-vars))))
-      ((ir/XLoad _ rn idx) (and (inv-region-p k rn) (ix-only-vn-p vn idx)))
-      ((ir/XIdx idx) (ix-only-vn-p vn idx))
-      ((ir/XDelayRead _ _) nil)
-      ((ir/XIn _) nil)
-      ((ir/XBlockIn _ _) nil)
-      (_ (ir/all-sub-p x e (expr-vg-inv-p k vn inv-vars x)))))
 
   ;; Collect binder names from `SLet`s in `ss`.
   (def- slet-names ((ss (list ir/Stmt)) (acc (list str))) -> (list str)
@@ -868,6 +776,9 @@
   ;; Canonical key for `(rn, stride, off)`.
   (def- vg-slot-key ((rn str) (s i64) (o i64)) -> str (cat rn ":" (str s) ":" (str o)))
 
+  ;; Exclusive upper endpoint of the last access in an affine loop slot.
+  (def- slot-end ((s i64) (o i64) (lanes i64) (n i64)) -> i64 (fx+ o (fx+ (fx* (fx- n 1) s) lanes)))
+
   ;; Verify `slot` is pairwise disjoint (or exact same slot) against every existing slot in `slots` across `0..n-1`.
   (def- vg-slot-disjoint-p ((rn str) (s i64) (o i64) (ty ir/Ty) (n i64) (slots (list VgSlot))) -> bool
     (if (null slots) t
@@ -877,8 +788,8 @@
                           (l1 (ir/ty-lanes ty)) (l2 (ir/ty-lanes ty2)))
                      (if (and (fx= s s2) (fx= o o2))
                        (equal ty ty2)
-                       (or (fx<= (fx+ o (fx+ (fx* (fx- n 1) s) l1)) o2)
-                           (fx<= (fx+ o2 (fx+ (fx* (fx- n 1) s2) l2)) o)))))))
+                       (or (fx<= (slot-end s o l1 n) o2)
+                           (fx<= (slot-end s2 o2 l2 n) o)))))))
         (and ok (vg-slot-disjoint-p rn s o ty n (cdr slots))))))
 
   ;; Record a linear `KState` slot into `slots`, marking `dirty` if written.
@@ -891,68 +802,67 @@
                (cons (make-VgSlot rn s o ty (or wr (VgSlot-dirty (car slots)))) (cdr slots))))
       (t (add-vg-slot (cdr slots) rn s o ty wr (cons (car slots) acc)))))
 
-  ;; Scan expression `e` inside `SFor vn n` verifying zero forbidden ops/regions and recording disjoint `KState[vn]` slots. Returns `(ok . slots)`.
-  (def- scan-vg-expr ((k ir/Kernel) (vn str) (n i64) (acc-nms (list str)) (e ir/Expr) (slots (list VgSlot)))
-      -> (pair bool (list VgSlot))
+  ;; Scan an affine KState access. Cascades also compare against earlier channels and allow
+  ;; disjoint lanes of a common stride; independent groups retain the stricter interval check.
+  (def- scan-linear-slot ((r ir/Region) (rn str) (ty ir/Ty) (idx ir/IExpr) (vn str) (n i64)
+                          (slots (list VgSlot)) (prev (list (pair i64 VgSlot))) (cascade bool) (wr bool))
+      -> (? (list VgSlot))
+    (if (promotable-p r)
+      (if-some (lin (match-lin-ix vn idx))
+        (let ((s (car lin)) (o (cdr lin)) (lanes (ir/ty-lanes ty)))
+          (if (and (fx>= s lanes) (fx<= (slot-end s o lanes n) (ir/region-count r))
+                   (if cascade
+                     (and (cas-slot-same-ok-p rn s o ty n slots) (cas-slot-prev-ok-p rn s o ty n prev))
+                     (vg-slot-disjoint-p rn s o ty n slots)))
+            (add-vg-slot slots rn s o ty wr nil) nil))
+        nil)
+      nil))
+
+  ;; Scan loop expressions in evaluation order. Group mode excludes accumulator names;
+  ;; cascade mode instead requires each referenced variable to be in lexical scope.
+  (def- scan-linear-expr ((k ir/Kernel) (vn str) (n i64) (names (list str)) (prev (list (pair i64 VgSlot)))
+                          (cascade bool) (e ir/Expr) (slots (list VgSlot))) -> (pair bool (list VgSlot))
     (match e
-      ((ir/XIn _) (cons nil slots))
-      ((ir/XBlockIn _ _) (cons nil slots))
-      ((ir/XDelayRead _ _) (cons nil slots))
-      ((ir/XVar nm) (cons (null (member nm acc-nms)) slots))
+      ((or (ir/XIn _) (ir/XBlockIn _ _) (ir/XDelayRead _ _)) (cons nil slots))
+      ((ir/XVar nm) (cons (equal cascade (not (null (member nm names)))) slots))
+      ((ir/XIdx idx) (cons (or (not cascade) (ix-vars-p idx nil names)) slots))
       ((ir/XLoad ty rn idx)
        (if-some (r (ir/kernel-find-region k rn))
-         (cond
-           ((inv-region-p k rn) (cons (ix-only-vn-p vn idx) slots))
-           ((and (equal (ir/region-kind r) (ir/KState)) (not (equal (ir/region-elem r) (ir/EI16))))
-            (if-some (lin (match-lin-ix vn idx))
-              (let* ((s (car lin)) (o (cdr lin)) (lns (ir/ty-lanes ty)))
-                (if (and (fx>= s lns) (fx<= (fx+ o (fx+ (fx* (fx- n 1) s) lns)) (ir/region-count r))
-                         (vg-slot-disjoint-p rn s o ty n slots))
-                  (cons t (add-vg-slot slots rn s o ty nil nil))
-                  (cons nil slots)))
-              (cons nil slots)))
-           (t (cons nil slots)))
+         (if (inv-kind-p (ir/region-kind r)) (cons (ix-only-vn-p vn idx) slots)
+           (if-some (next (scan-linear-slot r rn ty idx vn n slots prev cascade nil))
+             (cons t next) (cons nil slots)))
          (cons nil slots)))
-      (_ (let ((sc (cons t slots))) (ir/fold-sub (x sc) e (if (car sc) (scan-vg-expr k vn n acc-nms x (cdr sc)) sc))))))
+      (_ (let ((sc (cons t slots)))
+           (ir/fold-sub (x sc) e (if (car sc) (scan-linear-expr k vn n names prev cascade x (cdr sc)) sc))))))
 
-  ;; Scan top-level statements inside `SFor vn n`: enforce flat structure, disjoint `KState[vn]`, and exact once-per-group `(SSet acc (FAdd (XVar acc) delta))` left-fold updates. Returns `(ok . (slots . seen-accs))`.
+  ;; Check the store's destination only after its value expression has scanned successfully.
+  (def- scan-linear-store ((k ir/Kernel) (vn str) (n i64) (names (list str)) (prev (list (pair i64 VgSlot)))
+                           (cascade bool) (ty ir/Ty) (rn str) (idx ir/IExpr) (v ir/Expr) (slots (list VgSlot)))
+      -> (? (list VgSlot))
+    (let ((rv (scan-linear-expr k vn n names prev cascade v slots)))
+      (if (car rv)
+        (if-some (r (ir/kernel-find-region k rn))
+          (scan-linear-slot r rn ty idx vn n (cdr rv) prev cascade t) nil)
+        nil)))
+
+  ;; Check a flat group loop and its once-per-group ordered accumulator updates.
   (def- scan-vg-stmts ((k ir/Kernel) (vn str) (n i64) (acc-nms (list str)) (ss (list ir/Stmt))
-                       (slots (list VgSlot)) (seen-accs (list str))) -> (pair bool (pair (list VgSlot) (list str)))
-    (if (null ss)
-      (cons t (cons slots seen-accs))
-      (match (car ss)
-        ((ir/SLet nm _ e)
-         (if (or (not (null (member nm acc-nms))) (equal nm vn))
-           (cons nil (cons slots seen-accs))
-           (let ((re (scan-vg-expr k vn n acc-nms e slots)))
-             (if (car re) (scan-vg-stmts k vn n acc-nms (cdr ss) (cdr re) seen-accs)
-               (cons nil (cons slots seen-accs))))))
-        ((ir/SStore ty rn idx v)
-         (let ((rv (scan-vg-expr k vn n acc-nms v slots)))
-           (if (not (car rv)) (cons nil (cons slots seen-accs))
-             (if-some (r (ir/kernel-find-region k rn))
-               (if (and (equal (ir/region-kind r) (ir/KState)) (not (equal (ir/region-elem r) (ir/EI16))))
-                 (if-some (lin (match-lin-ix vn idx))
-                   (let* ((s (car lin)) (o (cdr lin)) (lns (ir/ty-lanes ty)))
-                     (if (and (fx>= s lns) (fx<= (fx+ o (fx+ (fx* (fx- n 1) s) lns)) (ir/region-count r))
-                              (vg-slot-disjoint-p rn s o ty n (cdr rv)))
-                       (scan-vg-stmts k vn n acc-nms (cdr ss) (add-vg-slot (cdr rv) rn s o ty t nil) seen-accs)
-                       (cons nil (cons slots seen-accs))))
-                   (cons nil (cons slots seen-accs)))
-                 (cons nil (cons slots seen-accs)))
-               (cons nil (cons slots seen-accs))))))
-        ((ir/SSet nm e)
-         (if (or (null (member nm acc-nms)) (not (null (member nm seen-accs))))
-           (cons nil (cons slots seen-accs))
-           (match e
-             ((ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar a1) delta)
-              (if (not (equal a1 nm))
-                (cons nil (cons slots seen-accs))
-                (let ((rd (scan-vg-expr k vn n acc-nms delta slots)))
-                  (if (car rd) (scan-vg-stmts k vn n acc-nms (cdr ss) (cdr rd) (cons nm seen-accs))
-                    (cons nil (cons slots seen-accs))))))
-             (_ (cons nil (cons slots seen-accs))))))
-        (_ (cons nil (cons slots seen-accs))))))
+                       (slots (list VgSlot)) (seen (list str))) -> (? (pair (list VgSlot) (list str)))
+    (if (null ss) (cons slots seen)
+      (let ((tail (cdr ss)))
+        (match (car ss)
+          ((ir/SLet nm _ e)
+           (if (or (member nm acc-nms) (equal nm vn)) nil
+             (let ((r (scan-linear-expr k vn n acc-nms nil nil e slots)))
+               (if (car r) (scan-vg-stmts k vn n acc-nms tail (cdr r) seen) nil))))
+          ((ir/SStore ty rn idx v)
+           (if-some (next (scan-linear-store k vn n acc-nms nil nil ty rn idx v slots))
+             (scan-vg-stmts k vn n acc-nms tail next seen) nil))
+          ((ir/SSet nm (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar a1) delta))
+           (if (and (equal a1 nm) (member nm acc-nms) (null (member nm seen)))
+             (let ((r (scan-linear-expr k vn n acc-nms nil nil delta slots)))
+               (if (car r) (scan-vg-stmts k vn n acc-nms tail (cdr r) (cons nm seen)) nil)) nil))
+          (_ nil)))))
 
   ;; Build `vg`-scoped promotion map, pre-loads, and post-stores for `VgSlot`s.
   (def- build-vg-promos ((vn str) (slots (list VgSlot)) (pfx str) (id i64)
@@ -969,30 +879,9 @@
              (post1 (if (VgSlot-dirty it) (cons (ir/SStore ty rn ix (ir/XVar nm)) post) post)))
         (build-vg-promos vn (cdr slots) pfx (fx+ id 1) (map-put pmap sk nm) (cons ld pre) post1))))
 
-  ;; Rewrite linear `KState[vn]` loads in `e` -> `XVar`.
+  ;; Replace affine-loop state loads with promoted locals.
   (def- rw-vg-expr ((vn str) (pmap (map str str)) (e ir/Expr)) -> ir/Expr
-    (match e
-      ((ir/XLoad _ rn idx)
-        (if-some (lin (match-lin-ix vn idx))
-          (if-some (nm (map-get pmap (vg-slot-key rn (car lin) (cdr lin))))
-            (ir/XVar nm)
-            e)
-          e))
-      ((ir/XFBin op ty a b) (ir/XFBin op ty (rw-vg-expr vn pmap a) (rw-vg-expr vn pmap b)))
-      ((ir/XFUn op ty a) (ir/XFUn op ty (rw-vg-expr vn pmap a)))
-      ((ir/XFma ty a b c) (ir/XFma ty (rw-vg-expr vn pmap a) (rw-vg-expr vn pmap b) (rw-vg-expr vn pmap c)))
-      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (rw-vg-expr vn pmap a) (rw-vg-expr vn pmap b)))
-      ((ir/XIBin op ty a b) (ir/XIBin op ty (rw-vg-expr vn pmap a) (rw-vg-expr vn pmap b)))
-      ((ir/XIUn op ty a) (ir/XIUn op ty (rw-vg-expr vn pmap a)))
-      ((ir/XICmp op ty a b) (ir/XICmp op ty (rw-vg-expr vn pmap a) (rw-vg-expr vn pmap b)))
-      ((ir/XSelect ty m a b) (ir/XSelect ty (rw-vg-expr vn pmap m) (rw-vg-expr vn pmap a) (rw-vg-expr vn pmap b)))
-      ((ir/XGuard ty a r) (ir/XGuard ty (rw-vg-expr vn pmap a) (rw-vg-expr vn pmap r)))
-      ((ir/XCvt op fr to a) (ir/XCvt op fr to (rw-vg-expr vn pmap a)))
-      ((ir/XSplat ty a) (ir/XSplat ty (rw-vg-expr vn pmap a)))
-      ((ir/XExtract ty l a) (ir/XExtract ty l (rw-vg-expr vn pmap a)))
-      ((ir/XInsert ty l a v) (ir/XInsert ty l (rw-vg-expr vn pmap a) (rw-vg-expr vn pmap v)))
-      ((ir/XHadd ty a) (ir/XHadd ty (rw-vg-expr vn pmap a)))
-      (_ e)))
+    (if (fx= (len pmap) 0) e (rewrite-expr e 4 vn 0 pmap)))
 
   ;; Lookup `acc-name -> out-port` in `accs`.
   (def- find-acc-port ((accs (list (pair str i64))) (nm str)) -> i64
@@ -1001,7 +890,8 @@
       ((equal (car (car accs)) nm) (cdr (car accs)))
       (t (find-acc-port (cdr accs) nm))))
 
-  ;; Partition `lbody` into `vg`-invariant hoisted `SLet`s + rewritten inner per-frame statements (tracking `seen` binders defensively so shadowed names are never hoisted out of order).
+  ;; Split affine-loop invariants from the per-frame body. Nonempty `accs` selects group deltas;
+  ;; cascades keep their `SSet` updates. A shadowed binder never moves out of order.
   (def- split-vg-body ((k ir/Kernel) (vn str) (pmap (map str str)) (accs (list (pair str i64)))
                        (inv-vars (list str)) (seen (list str)) (ss (list ir/Stmt))
                        (vgh (list ir/Stmt)) (frb (list ir/Stmt))) -> (pair (list ir/Stmt) (list ir/Stmt))
@@ -1009,21 +899,24 @@
       (cons (reverse vgh) (reverse frb))
       (match (car ss)
         ((ir/SLet nm ty e)
-         (if (and (null (member nm seen)) (expr-vg-inv-p k vn inv-vars e))
+         (if (and (null (member nm seen)) (invariant-expr-p e nil nil k vn inv-vars))
            (split-vg-body k vn pmap accs (cons nm inv-vars) (cons nm seen) (cdr ss) (cons (car ss) vgh) frb)
            (split-vg-body k vn pmap accs (remove-str inv-vars nm nil) (cons nm seen) (cdr ss) vgh
                           (cons (ir/SLet nm ty (rw-vg-expr vn pmap e)) frb))))
         ((ir/SStore ty rn idx v)
-         (let ((v1 (rw-vg-expr vn pmap v)))
-           (if-some (lin (match-lin-ix vn idx))
-             (if-some (nm (map-get pmap (vg-slot-key rn (car lin) (cdr lin))))
-               (split-vg-body k vn pmap accs inv-vars seen (cdr ss) vgh (cons (ir/SSet nm v1) frb))
-               (split-vg-body k vn pmap accs inv-vars seen (cdr ss) vgh (cons (ir/SStore ty rn idx v1) frb)))
-             (split-vg-body k vn pmap accs inv-vars seen (cdr ss) vgh (cons (ir/SStore ty rn idx v1) frb)))))
-        ((ir/SSet nm (ir/XFBin (ir/FAdd) (ir/TF32) _ delta))
-         (let ((pt (find-acc-port accs nm)))
-           (split-vg-body k vn pmap accs inv-vars seen (cdr ss) vgh
-                          (cons (ir/SOut pt (rw-vg-expr vn pmap delta)) frb))))
+          (let* ((v1 (rw-vg-expr vn pmap v))
+                 (s1
+                   (if-some (nm (promoted-name pmap vn t rn idx))
+                     (ir/SSet nm v1)
+                     (ir/SStore ty rn idx v1))))
+            (split-vg-body k vn pmap accs inv-vars seen (cdr ss) vgh (cons s1 frb))))
+        ((ir/SSet nm e)
+         (let ((s1 (if (null accs) (ir/SSet nm (rw-vg-expr vn pmap e))
+                     (match e
+                       ((ir/XFBin (ir/FAdd) (ir/TF32) _ delta)
+                        (ir/SOut (find-acc-port accs nm) (rw-vg-expr vn pmap delta)))
+                       (_ (car ss))))))
+           (split-vg-body k vn pmap accs inv-vars seen (cdr ss) vgh (cons s1 frb))))
         (other (split-vg-body k vn pmap accs inv-vars seen (cdr ss) vgh (cons other frb))))))
 
   ;; Parse leading `(SLet acc (TF32) (XF32 0))` accumulators (exact `+0.0f` seed only!), returning `(accs . rest)`.
@@ -1069,9 +962,9 @@
                     (touts (parse-tail-outs (cdr rest) 0 co (append anms hnms) nil)))
                (if (null touts) nil
                  (let ((sr (scan-vg-stmts k vn n anms lbody nil nil)))
-                   (if (or (not (car sr)) (not (fx= (len (cdr (cdr sr))) (len accs))))
+                   (if (or (null sr) (not (fx= (len (cdr sr)) (len accs))))
                      nil
-                     (let* ((slots (car (cdr sr)))
+                     (let* ((slots (car sr))
                             (pfx (fresh-prefix (append hoist body) "%vs_"))
                             (vp (build-vg-promos vn slots pfx 0 (map) nil nil))
                             (pmap (car vp))
@@ -1086,10 +979,8 @@
   ;; Bit-exact equality for float/splat/var bound expressions (distinguishes binary64 `-0.0` from `+0.0`).
   (def bit-eq-flit-p ((a ir/Expr) (b ir/Expr)) -> bool
     (match a
-      ((ir/XF32 ba) (match b ((ir/XF32 bb) (fx= (fxand ba 4294967295) (fxand bb 4294967295))) (_ nil)))
-      ((ir/XF64 va) (match b ((ir/XF64 vb) (= (f64->bits va) (f64->bits vb))) (_ nil)))
+      ((or (ir/XF32 _) (ir/XF64 _) (ir/XVar _)) (expr-bit-eq-p a b))
       ((ir/XSplat ta xa) (match b ((ir/XSplat tb xb) (and (equal ta tb) (bit-eq-flit-p xa xb))) (_ nil)))
-      ((ir/XVar na) (match b ((ir/XVar nb) (equal na nb)) (_ nil)))
       (_ nil)))
 
   ;; Exact structural equality on `ir/IExpr` with O(1) pointer-identity fast path (`eq`) at every step.
@@ -1161,30 +1052,32 @@
        (and (equal to (ir/TF32)) (or (equal op (ir/CvtS)) (equal op (ir/CvtU)))))
       (_ nil)))
 
-  ;; Walk `ss` once computing per-port non-NaN status (`1` = seen & all non-NaN, `2` = saw possibly-NaN) in O(|ss|).
-  (def- stmts-nonnan-ports ((ss (list ir/Stmt)) (mut (map str bool)) (nn (map str bool)) (pm (map i64 i64))) -> (map i64 i64)
+  ;; Select one closed expression predicate; the two analyses share statement scope and joins.
+  (def- port-fact-p ((safe bool) (known (map str bool)) (e ir/Expr)) -> bool
+    (if safe (expr-safe-f32-p known e) (expr-nonnan-f32-p known e)))
+
+  ;; Walk `ss` in O(|ss|); a port is proven only if seen and every write has the selected fact.
+  (def- stmts-port-facts ((safe bool) (ss (list ir/Stmt)) (mut (map str bool)) (nn (map str bool)) (pm (map i64 i64))) -> (map i64 i64)
     (if (null ss) pm
       (match (car ss)
         ((ir/SLet nm ty e)
-         (let ((nn1 (if (and (equal ty (ir/TF32)) (not (map-has mut nm)) (expr-nonnan-f32-p nn e))
+         (let ((nn1 (if (and (equal ty (ir/TF32)) (not (map-has mut nm)) (port-fact-p safe nn e))
                       (map-put nn nm t) (map-del nn nm))))
-           (stmts-nonnan-ports (cdr ss) mut nn1 pm)))
+           (stmts-port-facts safe (cdr ss) mut nn1 pm)))
         ((ir/SOut pt e)
          (let* ((cur (or (map-get pm pt) 0))
-                (nxt (if (and (not (fx= cur 2)) (expr-nonnan-f32-p nn e)) 1 2)))
-           (stmts-nonnan-ports (cdr ss) mut nn (map-put pm pt nxt))))
+                (nxt (if (and (not (fx= cur 2)) (port-fact-p safe nn e)) 1 2)))
+           (stmts-port-facts safe (cdr ss) mut nn (map-put pm pt nxt))))
         ((ir/SIf _ th el)
-         (stmts-nonnan-ports (cdr ss) mut nn (stmts-nonnan-ports el mut nn (stmts-nonnan-ports th mut nn pm))))
-        ((ir/SFor vn _ body)
-         (stmts-nonnan-ports (cdr ss) mut nn (stmts-nonnan-ports body mut (map-del nn vn) pm)))
-        ((ir/SLoopExit vn _ _ body)
-         (stmts-nonnan-ports (cdr ss) mut nn (stmts-nonnan-ports body mut (map-del nn vn) pm)))
-        (_ (stmts-nonnan-ports (cdr ss) mut nn pm)))))
+         (stmts-port-facts safe (cdr ss) mut nn (stmts-port-facts safe el mut nn (stmts-port-facts safe th mut nn pm))))
+        ((or (ir/SFor vn _ body) (ir/SLoopExit vn _ _ body))
+         (stmts-port-facts safe (cdr ss) mut nn (stmts-port-facts safe body mut (map-del nn vn) pm)))
+        (_ (stmts-port-facts safe (cdr ss) mut nn pm)))))
 
-  ;; Return map of output port indices of `st` statically guaranteed non-NaN (single O(|body|) pass, zero sort).
-  (def step-nonnan-out-ports ((st ir/Step)) -> (map i64 bool)
+  ;; Keep only ports for which all observed writes satisfy the requested predicate.
+  (def- step-port-facts ((safe bool) (st ir/Step)) -> (map i64 bool)
     (let* ((body (ir/step-body st))
-           (pm (stmts-nonnan-ports body (mutated-vars-map body (map)) (map) (map))))
+           (pm (stmts-port-facts safe body (mutated-vars-map body (map)) (map) (map))))
       (map-fold (lambda ((acc (map i64 bool)) (pt i64) (s i64)) -> (map i64 bool)
                   (if (fx= s 1) (map-put acc pt t) acc))
                 (map) pm)))
@@ -1196,33 +1089,11 @@
       ((ir/XFUn (ir/FFlush) (ir/TF32) (ir/XGuard (ir/TF32) _ (ir/XF32 b))) (fx= (fxand b 4294967295) 0))
       (_ nil)))
 
-  ;; Walk `ss` once computing per-port `safe32` status (`1` = seen & all safe, `2` = saw unsafe) in O(|ss|).
-  (def- stmts-safe-ports ((ss (list ir/Stmt)) (mut (map str bool)) (sf (map str bool)) (pm (map i64 i64))) -> (map i64 i64)
-    (if (null ss) pm
-      (match (car ss)
-        ((ir/SLet nm ty e)
-         (let ((sf1 (if (and (equal ty (ir/TF32)) (not (or (map-get mut nm) nil)) (expr-safe-f32-p sf e))
-                      (map-put sf nm t) (map-del sf nm))))
-           (stmts-safe-ports (cdr ss) mut sf1 pm)))
-        ((ir/SOut pt e)
-         (let* ((cur (or (map-get pm pt) 0))
-                (nxt (if (and (not (fx= cur 2)) (expr-safe-f32-p sf e)) 1 2)))
-           (stmts-safe-ports (cdr ss) mut sf (map-put pm pt nxt))))
-        ((ir/SIf _ th el)
-         (stmts-safe-ports (cdr ss) mut sf (stmts-safe-ports el mut sf (stmts-safe-ports th mut sf pm))))
-        ((ir/SFor vn _ body)
-         (stmts-safe-ports (cdr ss) mut sf (stmts-safe-ports body mut (map-del sf vn) pm)))
-        ((ir/SLoopExit vn _ _ body)
-         (stmts-safe-ports (cdr ss) mut sf (stmts-safe-ports body mut (map-del sf vn) pm)))
-        (_ (stmts-safe-ports (cdr ss) mut sf pm)))))
+  ;; Return the ports whose writes are all statically non-NaN.
+  (def step-nonnan-out-ports ((st ir/Step)) -> (map i64 bool) (step-port-facts nil st))
 
-  ;; Return map of output port indices of `st` statically guaranteed `safe32` (single O(|body|) pass, zero sort).
-  (def step-safe-out-ports ((st ir/Step)) -> (map i64 bool)
-    (let* ((body (ir/step-body st))
-           (pm (stmts-safe-ports body (mutated-vars-map body (map)) (map) (map))))
-      (map-fold (lambda ((acc (map i64 bool)) (pt i64) (s i64)) -> (map i64 bool)
-                  (if (fx= s 1) (map-put acc pt t) acc))
-                (map) pm)))
+  ;; Return the ports whose writes are all statically safe32.
+  (def step-safe-out-ports ((st ir/Step)) -> (map i64 bool) (step-port-facts t st))
 
   ;; True when every `(SOut pt e)` in step `st` is statically guaranteed `safe32` (and at least one exists).
   (def step-out-safe-p ((st ir/Step) (pt i64)) -> bool
@@ -1277,8 +1148,8 @@
 
   ;; True when two affine `KState` ranges `s1*i+o1+[0..l1)` (`0<=i<n1`) and `s2*j+o2+[0..l2)` (`0<=j<n2`) are strictly disjoint across all `(i, j)` (either non-overlapping bounding intervals or disjoint mod-stride).
   (def- cas-pair-disjoint-p ((s1 i64) (o1 i64) (l1 i64) (n1 i64) (s2 i64) (o2 i64) (l2 i64) (n2 i64)) -> bool
-    (or (fx<= (fx+ o1 (fx+ (fx* (fx- n1 1) s1) l1)) o2)
-        (fx<= (fx+ o2 (fx+ (fx* (fx- n2 1) s2) l2)) o1)
+    (or (fx<= (slot-end s1 o1 l1 n1) o2)
+        (fx<= (slot-end s2 o2 l2 n2) o1)
         (and (fx= s1 s2)
              (let ((r1 (fxmod o1 s1)) (r2 (fxmod o2 s1)))
                (and (fx<= (fx+ r1 l1) s1)
@@ -1305,42 +1176,6 @@
                                         (ir/ty-lanes (VgSlot-ty it)) n2))))
         (and ok (cas-slot-prev-ok-p rn s o ty n (cdr prev))))))
 
-  ;; True when every `IVar` in `ix` is present in `allowed`.
-  (def- ix-vars-allowed-p ((allowed (list str)) (ix ir/IExpr)) -> bool
-    (match ix
-      ((ir/IVar nm) (not (null (member nm allowed))))
-      ((ir/IAdd a b) (and (ix-vars-allowed-p allowed a) (ix-vars-allowed-p allowed b)))
-      ((ir/IMulc _ a) (ix-vars-allowed-p allowed a))
-      ((ir/IMask _ a) (ix-vars-allowed-p allowed a))
-      ((ir/IClamp _ _ a) (ix-vars-allowed-p allowed a))
-      (_ t)))
-
-  ;; Scan expression `e` inside a cascade channel's `SFor vn n` enforcing strict lexical isolation (`allowed`), zero I/O/delay ops, and disjoint affine `KState[vn]` slots. Returns `(ok . slots)`.
-  (def- scan-cas-expr ((k ir/Kernel) (vn str) (n i64) (allowed (list str)) (prev (list (pair i64 VgSlot)))
-                       (e ir/Expr) (slots (list VgSlot))) -> (pair bool (list VgSlot))
-    (match e
-      ((ir/XIn _) (cons nil slots))
-      ((ir/XBlockIn _ _) (cons nil slots))
-      ((ir/XDelayRead _ _) (cons nil slots))
-      ((ir/XVar nm) (cons (not (null (member nm allowed))) slots))
-      ((ir/XIdx idx) (cons (ix-vars-allowed-p allowed idx) slots))
-      ((ir/XLoad ty rn idx)
-       (if-some (r (ir/kernel-find-region k rn))
-         (cond
-           ((inv-region-p k rn) (cons (ix-only-vn-p vn idx) slots))
-           ((and (equal (ir/region-kind r) (ir/KState)) (not (equal (ir/region-elem r) (ir/EI16))))
-            (if-some (lin (match-lin-ix vn idx))
-              (let* ((s (car lin)) (o (cdr lin)) (lns (ir/ty-lanes ty)))
-                (if (and (fx>= s lns) (fx<= (fx+ o (fx+ (fx* (fx- n 1) s) lns)) (ir/region-count r))
-                         (cas-slot-same-ok-p rn s o ty n slots)
-                         (cas-slot-prev-ok-p rn s o ty n prev))
-                  (cons t (add-vg-slot slots rn s o ty nil nil))
-                  (cons nil slots)))
-              (cons nil slots)))
-           (t (cons nil slots)))
-         (cons nil slots)))
-      (_ (let ((sc (cons t slots))) (ir/fold-sub (x sc) e (if (car sc) (scan-cas-expr k vn n allowed prev x (cdr sc)) sc))))))
-
   ;; Scan flat statements inside a cascade channel's `SFor vn n`: only `x-var` may be `SSet`, only affine disjoint `KState[vn]` may be read/written, and zero cross-channel/delay/control hazards.
   (def- scan-cas-stmts ((k ir/Kernel) (x-var str) (vn str) (n i64) (hnms (list str)) (allowed (list str))
                         (prev (list (pair i64 VgSlot))) (ss (list ir/Stmt)) (slots (list VgSlot)))
@@ -1351,56 +1186,22 @@
         ((ir/SLet nm _ e)
          (if (or (equal nm x-var) (equal nm vn) (not (null (member nm hnms))))
            (cons nil slots)
-           (let ((re (scan-cas-expr k vn n allowed prev e slots)))
+           (let ((re (scan-linear-expr k vn n allowed prev t e slots)))
              (if (car re)
                (scan-cas-stmts k x-var vn n hnms (cons nm allowed) prev (cdr ss) (cdr re))
                (cons nil slots)))))
         ((ir/SSet nm e)
          (if (not (equal nm x-var))
            (cons nil slots)
-           (let ((re (scan-cas-expr k vn n allowed prev e slots)))
+           (let ((re (scan-linear-expr k vn n allowed prev t e slots)))
              (if (car re)
                (scan-cas-stmts k x-var vn n hnms allowed prev (cdr ss) (cdr re))
                (cons nil slots)))))
         ((ir/SStore ty rn idx v)
-         (let ((rv (scan-cas-expr k vn n allowed prev v slots)))
-           (if (not (car rv)) (cons nil slots)
-             (if-some (r (ir/kernel-find-region k rn))
-               (if (and (equal (ir/region-kind r) (ir/KState)) (not (equal (ir/region-elem r) (ir/EI16))))
-                 (if-some (lin (match-lin-ix vn idx))
-                   (let* ((s (car lin)) (o (cdr lin)) (lns (ir/ty-lanes ty)))
-                     (if (and (fx>= s lns) (fx<= (fx+ o (fx+ (fx* (fx- n 1) s) lns)) (ir/region-count r))
-                              (cas-slot-same-ok-p rn s o ty n (cdr rv))
-                              (cas-slot-prev-ok-p rn s o ty n prev))
-                       (scan-cas-stmts k x-var vn n hnms allowed prev (cdr ss) (add-vg-slot (cdr rv) rn s o ty t nil))
-                       (cons nil slots)))
-                   (cons nil slots))
-                 (cons nil slots))
-               (cons nil slots)))))
+         (if-some (next (scan-linear-store k vn n allowed prev t ty rn idx v slots))
+           (scan-cas-stmts k x-var vn n hnms allowed prev (cdr ss) next)
+           (cons nil slots)))
         (_ (cons nil slots)))))
-
-  ;; Partition cascade channel loop body `ss` into `(st-hoist . fr-body)`, rewriting promoted `KState[vn]` accesses to `XVar`/`SSet` while leaving `x-var` updates and dependent computations in `fr-body`.
-  (def- split-cas-body ((k ir/Kernel) (vn str) (pmap (map str str)) (inv-vars (list str)) (seen (list str))
-                        (ss (list ir/Stmt)) (sth (list ir/Stmt)) (frb (list ir/Stmt)))
-      -> (pair (list ir/Stmt) (list ir/Stmt))
-    (if (null ss)
-      (cons (reverse sth) (reverse frb))
-      (match (car ss)
-        ((ir/SLet nm ty e)
-         (if (and (null (member nm seen)) (expr-vg-inv-p k vn inv-vars e))
-           (split-cas-body k vn pmap (cons nm inv-vars) (cons nm seen) (cdr ss) (cons (car ss) sth) frb)
-           (split-cas-body k vn pmap (remove-str inv-vars nm nil) (cons nm seen) (cdr ss) sth
-                           (cons (ir/SLet nm ty (rw-vg-expr vn pmap e)) frb))))
-        ((ir/SStore ty rn idx v)
-         (let ((v1 (rw-vg-expr vn pmap v)))
-           (if-some (lin (match-lin-ix vn idx))
-             (if-some (nm (map-get pmap (vg-slot-key rn (car lin) (cdr lin))))
-               (split-cas-body k vn pmap inv-vars seen (cdr ss) sth (cons (ir/SSet nm v1) frb))
-               (split-cas-body k vn pmap inv-vars seen (cdr ss) sth (cons (ir/SStore ty rn idx v1) frb)))
-             (split-cas-body k vn pmap inv-vars seen (cdr ss) sth (cons (ir/SStore ty rn idx v1) frb)))))
-        ((ir/SSet nm e)
-         (split-cas-body k vn pmap inv-vars seen (cdr ss) sth (cons (ir/SSet nm (rw-vg-expr vn pmap e)) frb)))
-        (other (split-cas-body k vn pmap inv-vars seen (cdr ss) sth (cons other frb))))))
 
   ;; Tag every `VgSlot` in `slots` with trip count `n` and prepend to `acc`.
   (def- tag-prev-slots ((n i64) (slots (list VgSlot)) (acc (list (pair i64 VgSlot)))) -> (list (pair i64 VgSlot))
@@ -1417,47 +1218,13 @@
            (cons (reverse acc) ss)))
         (_ (cons (reverse acc) ss)))))
 
-  ;; Substitute `(IVar old) -> (IVar nw)` across index expression `ix`.
-  (def- subst-var-ix ((old str) (nw str) (ix ir/IExpr)) -> ir/IExpr
-    (match ix
-      ((ir/IVar nm) (if (equal nm old) (ir/IVar nw) ix))
-      ((ir/IAdd a b) (ir/IAdd (subst-var-ix old nw a) (subst-var-ix old nw b)))
-      ((ir/IMulc c a) (ir/IMulc c (subst-var-ix old nw a)))
-      ((ir/IMask m a) (ir/IMask m (subst-var-ix old nw a)))
-      ((ir/IClamp lo hi a) (ir/IClamp lo hi (subst-var-ix old nw a)))
-      (_ ix)))
-
-  ;; Substitute `(XVar old) -> (XVar new)` and `(IVar old) -> (IVar new)` across expression `e`.
-  (def- subst-var-expr ((old str) (nw str) (e ir/Expr)) -> ir/Expr
-    (match e
-      ((ir/XVar nm) (if (equal nm old) (ir/XVar nw) e))
-      ((ir/XIdx ix) (ir/XIdx (subst-var-ix old nw ix)))
-      ((ir/XLoad ty rn ix) (ir/XLoad ty rn (subst-var-ix old nw ix)))
-      ((ir/XBlockIn pt ix) (ir/XBlockIn pt (subst-var-ix old nw ix)))
-      ((ir/XDelayRead ln d) (ir/XDelayRead ln (subst-var-expr old nw d)))
-      ((ir/XFBin op ty a b) (ir/XFBin op ty (subst-var-expr old nw a) (subst-var-expr old nw b)))
-      ((ir/XFUn op ty a) (ir/XFUn op ty (subst-var-expr old nw a)))
-      ((ir/XFma ty a b c) (ir/XFma ty (subst-var-expr old nw a) (subst-var-expr old nw b) (subst-var-expr old nw c)))
-      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (subst-var-expr old nw a) (subst-var-expr old nw b)))
-      ((ir/XIBin op ty a b) (ir/XIBin op ty (subst-var-expr old nw a) (subst-var-expr old nw b)))
-      ((ir/XIUn op ty a) (ir/XIUn op ty (subst-var-expr old nw a)))
-      ((ir/XICmp op ty a b) (ir/XICmp op ty (subst-var-expr old nw a) (subst-var-expr old nw b)))
-      ((ir/XSelect ty m a b) (ir/XSelect ty (subst-var-expr old nw m) (subst-var-expr old nw a) (subst-var-expr old nw b)))
-      ((ir/XGuard ty a r) (ir/XGuard ty (subst-var-expr old nw a) (subst-var-expr old nw r)))
-      ((ir/XCvt op fr to a) (ir/XCvt op fr to (subst-var-expr old nw a)))
-      ((ir/XSplat ty a) (ir/XSplat ty (subst-var-expr old nw a)))
-      ((ir/XExtract ty l a) (ir/XExtract ty l (subst-var-expr old nw a)))
-      ((ir/XInsert ty l a v) (ir/XInsert ty l (subst-var-expr old nw a) (subst-var-expr old nw v)))
-      ((ir/XHadd ty a) (ir/XHadd ty (subst-var-expr old nw a)))
-      (_ e)))
-
   ;; True when flat statement list `ss` reads `nm` in any expression or index (stopping if shadowed by `SLet nm`).
   (def- stmts-reads-var-p ((nm str) (ss (list ir/Stmt))) -> bool
     (if (null ss) nil
       (match (car ss)
-        ((ir/SLet b _ e) (or (expr-uses-any-p (list nm) e) (if (equal b nm) nil (stmts-reads-var-p nm (cdr ss)))))
-        ((ir/SSet _ e) (or (expr-uses-any-p (list nm) e) (stmts-reads-var-p nm (cdr ss))))
-        ((ir/SStore _ _ ix v) (or (ix-uses-any-p (list nm) ix) (expr-uses-any-p (list nm) v) (stmts-reads-var-p nm (cdr ss))))
+        ((ir/SLet b _ e) (or (expr-reads-p nm e) (if (equal b nm) nil (stmts-reads-var-p nm (cdr ss)))))
+        ((ir/SSet _ e) (or (expr-reads-p nm e) (stmts-reads-var-p nm (cdr ss))))
+        ((ir/SStore _ _ ix v) (or (ix-reads-p nm ix) (expr-reads-p nm v) (stmts-reads-var-p nm (cdr ss))))
         (_ (stmts-reads-var-p nm (cdr ss))))))
 
   ;; True when flat `ss` never mutates/shadows `src` before the last read of `old` (and never mutates `old`).
@@ -1467,34 +1234,34 @@
       (match (car ss)
         ((ir/SLet b _ e)
           (cond
-            ((and src-dirty (expr-uses-any-p (list old) e)) nil)
+            ((and src-dirty (expr-reads-p old e)) nil)
             ((equal b old) t)
             (t
              (copy-prop-safe-p old src (cdr ss) (or src-dirty (equal b src))))))
         ((ir/SSet b e)
          (cond
            ((equal b old) nil)
-           ((and src-dirty (expr-uses-any-p (list old) e)) nil)
+           ((and src-dirty (expr-reads-p old e)) nil)
            (t (copy-prop-safe-p old src (cdr ss) (or src-dirty (equal b src))))))
         ((ir/SStore _ _ ix v)
-         (if (and src-dirty (or (ix-uses-any-p (list old) ix) (expr-uses-any-p (list old) v))) nil
+         (if (and src-dirty (or (ix-reads-p old ix) (expr-reads-p old v))) nil
            (copy-prop-safe-p old src (cdr ss) src-dirty)))
         (_ nil))))
 
   ;; Substitute `old -> src` across flat `ss` (including `SStore` indices) until `old` is shadowed.
-  (def- subst-var-stmts ((old str) (src str) (ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (def- subst-var-stmts ((old str) (ss (list ir/Stmt)) (acc (list ir/Stmt)) (bindings (map str str))) -> (list ir/Stmt)
     (if (null ss) (reverse acc)
       (match (car ss)
         ((ir/SLet b ty e)
-         (let ((s1 (ir/SLet b ty (subst-var-expr old src e))))
+         (let ((s1 (ir/SLet b ty (rewrite-expr e 2 "" 0 bindings))))
            (if (equal b old) (append (reverse (cons s1 acc)) (cdr ss))
-             (subst-var-stmts old src (cdr ss) (cons s1 acc)))))
+             (subst-var-stmts old (cdr ss) (cons s1 acc) bindings))))
         ((ir/SSet b e)
-         (subst-var-stmts old src (cdr ss) (cons (ir/SSet b (subst-var-expr old src e)) acc)))
+         (subst-var-stmts old (cdr ss) (cons (ir/SSet b (rewrite-expr e 2 "" 0 bindings)) acc) bindings))
         ((ir/SStore ty rn ix v)
-         (subst-var-stmts old src (cdr ss)
-                          (cons (ir/SStore ty rn (subst-var-ix old src ix) (subst-var-expr old src v)) acc)))
-        (other (subst-var-stmts old src (cdr ss) (cons other acc))))))
+         (subst-var-stmts old (cdr ss)
+                          (cons (ir/SStore ty rn (subst-ix ix bindings) (rewrite-expr v 2 "" 0 bindings)) acc) bindings))
+        (other (subst-var-stmts old (cdr ss) (cons other acc) bindings)))))
 
   ;; Try fusing `(SLet tmp ty e)` into a later `(SSet tgt (XVar tmp))` if `tmp` is unused elsewhere and `tgt` is untouched and unshadowed in between; returns updated tail or `nil`.
   (def- try-fuse-slet-sset ((tmp str) (e ir/Expr) (ss (list ir/Stmt)) (mid (list ir/Stmt))) -> (? (list ir/Stmt))
@@ -1509,14 +1276,14 @@
                          (not (or (map-get (mutated-vars-map rmid (map)) tgt) nil))
                          (null (member tgt (slet-names rmid nil))))))
              (append (cons (ir/SSet tgt e) (reverse mid)) (cdr ss)))
-            ((or (equal tgt tmp) (expr-uses-any-p (list tmp) (ir/XVar u)))
+            ((or (equal tgt tmp) (equal tmp u))
              nil)
             (t (try-fuse-slet-sset tmp e (cdr ss) (cons (car ss) mid)))))
         ((ir/SLet b _ se)
-         (if (or (equal b tmp) (expr-uses-any-p (list tmp) se)) nil
+         (if (or (equal b tmp) (expr-reads-p tmp se)) nil
            (try-fuse-slet-sset tmp e (cdr ss) (cons (car ss) mid))))
         ((ir/SSet b se)
-         (if (or (equal b tmp) (expr-uses-any-p (list tmp) se)) nil
+         (if (or (equal b tmp) (expr-reads-p tmp se)) nil
            (try-fuse-slet-sset tmp e (cdr ss) (cons (car ss) mid))))
         (_ nil))))
 
@@ -1526,7 +1293,7 @@
       (match (car ss)
         ((ir/SLet nm _ (ir/XVar src))
          (if (and (not (equal nm src)) (copy-prop-safe-p nm src (cdr ss) nil))
-           (simplify-cas-body (subst-var-stmts nm src (cdr ss) nil) acc)
+           (simplify-cas-body (subst-var-stmts nm (cdr ss) nil (map nm src)) acc)
            (simplify-cas-body (cdr ss) (cons (car ss) acc))))
         ((ir/SLet nm _ e)
          (if-some (fused (try-fuse-slet-sset nm e (cdr ss) nil))
@@ -1560,7 +1327,7 @@
                         (let* ((slots (cdr sr))
                                (vp (build-vg-promos vn slots (cat pfx-base (str cid) "_") 0 (map) nil nil))
                                (pmap (car vp)) (vpre (car (cdr vp))) (vpost (cdr (cdr vp)))
-                               (sp (split-cas-body k vn pmap hnms nil lbody nil nil))
+                               (sp (split-vg-body k vn pmap nil hnms nil lbody nil nil))
                                (invh (car sp))
                                (frb (simplify-cas-body (cdr sp) nil)))
                           (if (and (null invh) (null slots)) nil
@@ -1661,36 +1428,26 @@
       (widen-stmts-f32x4 (slet-names hoist nil) (cc-fr-body ch) nil)
       nil))
 
-  ;; Normalize stage counter `vn -> "%v"` inside `IExpr` for comparing two channels' `inv-hoist`.
-  (def- norm-vn-ix ((vn str) (ix ir/IExpr)) -> ir/IExpr
-    (match ix
-      ((ir/IVar nm) (if (equal nm vn) (ir/IVar "%v") ix))
-      ((ir/IAdd a b) (ir/IAdd (norm-vn-ix vn a) (norm-vn-ix vn b)))
-      ((ir/IMulc c a) (ir/IMulc c (norm-vn-ix vn a)))
-      ((ir/IMask m a) (ir/IMask m (norm-vn-ix vn a)))
-      ((ir/IClamp lo hi a) (ir/IClamp lo hi (norm-vn-ix vn a)))
-      (_ ix)))
-
-  ;; Normalize stage counter `vn -> "%v"` inside `Expr`.
-  (def- norm-vn-expr ((vn str) (e ir/Expr)) -> ir/Expr
+  ;; Apply `bindings` (`vn -> "%v"`) only to the forms that lockstep matching normalizes.
+  (def- norm-vn-expr ((bindings (map str str)) (e ir/Expr)) -> ir/Expr
     (match e
-      ((ir/XVar nm) (if (equal nm vn) (ir/XVar "%v") e))
-      ((ir/XLoad ty rn idx) (ir/XLoad ty rn (norm-vn-ix vn idx)))
-      ((ir/XIdx idx) (ir/XIdx (norm-vn-ix vn idx)))
-      ((ir/XFBin op ty a b) (ir/XFBin op ty (norm-vn-expr vn a) (norm-vn-expr vn b)))
-      ((ir/XFUn op ty a) (ir/XFUn op ty (norm-vn-expr vn a)))
-      ((ir/XFma ty a b c) (ir/XFma ty (norm-vn-expr vn a) (norm-vn-expr vn b) (norm-vn-expr vn c)))
-      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (norm-vn-expr vn a) (norm-vn-expr vn b)))
-      ((ir/XSelect ty m a b) (ir/XSelect ty (norm-vn-expr vn m) (norm-vn-expr vn a) (norm-vn-expr vn b)))
-      ((ir/XGuard ty a r) (ir/XGuard ty (norm-vn-expr vn a) (norm-vn-expr vn r)))
+      ((ir/XVar nm) (if-some (r (map-get bindings nm)) (ir/XVar r) e))
+      ((ir/XLoad ty rn idx) (ir/XLoad ty rn (subst-ix idx bindings)))
+      ((ir/XIdx idx) (ir/XIdx (subst-ix idx bindings)))
+      ((ir/XFBin op ty a b) (ir/XFBin op ty (norm-vn-expr bindings a) (norm-vn-expr bindings b)))
+      ((ir/XFUn op ty a) (ir/XFUn op ty (norm-vn-expr bindings a)))
+      ((ir/XFma ty a b c) (ir/XFma ty (norm-vn-expr bindings a) (norm-vn-expr bindings b) (norm-vn-expr bindings c)))
+      ((ir/XFCmp op ty a b) (ir/XFCmp op ty (norm-vn-expr bindings a) (norm-vn-expr bindings b)))
+      ((ir/XSelect ty m a b) (ir/XSelect ty (norm-vn-expr bindings m) (norm-vn-expr bindings a) (norm-vn-expr bindings b)))
+      ((ir/XGuard ty a r) (ir/XGuard ty (norm-vn-expr bindings a) (norm-vn-expr bindings r)))
       (_ e)))
 
   ;; Normalize `vn -> "%v"` across `inv-hoist` statements.
-  (def- norm-vn-stmts ((vn str) (ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
+  (def- norm-vn-stmts ((bindings (map str str)) (ss (list ir/Stmt)) (acc (list ir/Stmt))) -> (list ir/Stmt)
     (if (null ss) (reverse acc)
       (match (car ss)
-        ((ir/SLet nm ty e) (norm-vn-stmts vn (cdr ss) (cons (ir/SLet nm ty (norm-vn-expr vn e)) acc)))
-        (other (norm-vn-stmts vn (cdr ss) (cons other acc))))))
+        ((ir/SLet nm ty e) (norm-vn-stmts bindings (cdr ss) (cons (ir/SLet nm ty (norm-vn-expr bindings e)) acc)))
+        (other (norm-vn-stmts bindings (cdr ss) (cons other acc))))))
 
   ;; Bit-exact structural equality on hoisted `SLet` lists (distinguishes binary64 `-0.0` vs `+0.0`).
   (def- hoist-stmts-bit-eq-p ((a (list ir/Stmt)) (b (list ir/Stmt))) -> bool
@@ -1712,5 +1469,5 @@
          (not (equal (cc-x-var c0) (cc-x-var c1)))
          (not (null (cas-widen-f32x4 hoist c0)))
          (not (null (cas-widen-f32x4 hoist c1)))
-         (hoist-stmts-bit-eq-p (norm-vn-stmts (cc-vn c0) (cc-inv-hoist c0) nil)
-                               (norm-vn-stmts (cc-vn c1) (cc-inv-hoist c1) nil)))))
+         (hoist-stmts-bit-eq-p (norm-vn-stmts (map (cc-vn c0) "%v") (cc-inv-hoist c0) nil)
+                               (norm-vn-stmts (map (cc-vn c1) "%v") (cc-inv-hoist c1) nil)))))
