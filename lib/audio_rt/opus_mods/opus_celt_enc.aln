@@ -13,12 +13,13 @@
   (import audio_rt.opus_celt_tables :as ct)
   (import audio_rt.celt_common :as cc)
 
-  ;; Persistent CELT encoder state across frames.
+  ;; Persistent CELT encoder state across frames. `peaks` holds the fading peak energy of each channel for the attack detector.
   (struct CeltEncState
     (channels i64)
     (preemph-mem f64-vec)
     (in-mem f64-vec)
     (old-band-e f64-vec)
+    (peaks f64-vec)
     (frame-count i64)
     (tbl ct/CeltTables))
 
@@ -26,13 +27,13 @@
   (def celt-enc-new ((channels i64)) -> CeltEncState
     (let ((cc (if (fx= channels 2) 2 1)))
       (make-celtencstate cc (f64-vec-make 2 0.0) (f64-vec-make (fx* cc 120) 0.0)
-                         (f64-vec-make 42 0.0) 0 (ct/celt-tables-new))))
+                         (f64-vec-make 42 0.0) (f64-vec-make 2 0.0) 0 (ct/celt-tables-new))))
 
   ;; Reset CELT encoder state while preserving channel count and cached tables.
   (def celt-enc-reset ((st CeltEncState)) -> CeltEncState
     (let ((cc (if (fx= (celtencstate-channels st) 2) 2 1)))
       (make-celtencstate cc (f64-vec-make 2 0.0) (f64-vec-make (fx* cc 120) 0.0)
-                         (f64-vec-make 42 0.0) 0 (celtencstate-tbl st))))
+                         (f64-vec-make 42 0.0) (f64-vec-make 2 0.0) 0 (celtencstate-tbl st))))
 
   ;; True when a CeltEncState (including forged make-celtencstate) holds valid channel count and buffer lengths.
   (def- valid-celt-enc-state? ((st CeltEncState)) -> bool
@@ -40,7 +41,8 @@
       (and (or (fx= cc 1) (fx= cc 2))
            (fx>= (f64-vec-len (celtencstate-preemph-mem st)) 2)
            (fx>= (f64-vec-len (celtencstate-in-mem st)) (fx* cc 120))
-           (fx>= (f64-vec-len (celtencstate-old-band-e st)) 42))))
+           (fx>= (f64-vec-len (celtencstate-old-band-e st)) 42)
+           (fx>= (f64-vec-len (celtencstate-peaks st)) 2))))
 
   ;; Small integer/float utility helpers.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
@@ -117,7 +119,7 @@
             (let* (((im0 !f64-vec) (cc/copy-f64-slice (f64-vec-make (fx* ch 120) 0.0) 0 b0 121 0 120))
                    (im (if (fx= ch 2) (cc/copy-f64-slice im0 120 b1 121 0 120) im0)))
               (make-celtencstate ch (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 m0) 1 m1) im
-                                 (f64-vec-make 42 0.0) 0 (celtencstate-tbl st))))))))
+                                 (f64-vec-make 42 0.0) (f64-vec-make 2 0.0) 0 (celtencstate-tbl st))))))))
 
   ;; Clear the energies of bands `i..` in both channels from `end` on.
   (def- clear-bands ((obe !f64-vec) (i i64) (end i64)) -> f64-vec
@@ -130,7 +132,7 @@
     (if (valid-celt-enc-state? st)
       (make-celtencstate (celtencstate-channels st) (celtencstate-preemph-mem st) (celtencstate-in-mem st)
                          (clear-bands (clone-f64 (celtencstate-old-band-e st) (f64-vec-make 42 0.0) 0 42) 0 end)
-                         (celtencstate-frame-count st) (celtencstate-tbl st))
+                         (celtencstate-peaks st) (celtencstate-frame-count st) (celtencstate-tbl st))
       st))
 
   ;; Compute sub-block energy on `buf[base + i .. base + lim)`.
@@ -140,12 +142,28 @@
       (let ((x (f64-vec-ref buf (fx+ base i))))
         (subblk-energy buf base (fx+ i 1) lim (f64+ acc (f64* x x))))))
 
-  ;; Simple peak-to-mean transient detector across `m` 120-sample sub-blocks (`LM > 0`).
-  (def- detect-transient-loop ((buf f64-vec) (b i64) (m i64) (emax f64) (esum f64)) -> bool
-    (if (fx>= b m)
-      (and (f64> emax 1e4) (f64> (f64* emax (f64 m)) (f64* 3.2 esum)))
-      (let ((e (subblk-energy buf (fx+ 120 (fx* b 120)) 0 120 0.0)))
-        (detect-transient-loop buf (fx+ b 1) m (fmax emax e) (f64+ esum e)))))
+  ;; Follow the 2.5 ms blocks `b..m` of one channel and return `(values attack? peak)`. Block 0 is the overlap with the last frame.
+  ;; `before` is the energy of all blocks before `b`, and `peak` the loudest of the recent past, which fades by 1 dB per block. An attack
+  ;; has over 16 times (12 dB) the mean before it and over 4 times `peak`: the pulses of a low voice come back before `peak` has faded.
+  ;; In block 1 it needs no short blocks, because a long block spreads it over the overlap only. Below `floor` nothing counts.
+  (def- scan-attack ((buf f64-vec) (b i64) (m i64) (before f64) (peak f64) (floor f64) (attack bool)) -> (values bool f64)
+    (if (fx> b m)
+      (values attack peak)
+      (let* ((e (subblk-energy buf (fx* b 120) 0 120 0.0))
+             (faded (f64* 0.8 peak)))
+        (scan-attack buf (fx+ b 1) m (f64+ before e) (if (f64> e faded) e faded) floor
+                     (or attack
+                         (and (fx> b 1) (f64> e floor) (f64> (f64* e (f64 b)) (f64* 16.0 before)) (f64> e (f64* 4.0 peak))))))))
+
+  ;; True when either channel has an attack in blocks `1..m`, and the new peaks. Sound 30 dB below the louder channel of the last frame
+  ;; or below -71 dBFS is no attack.
+  (def- find-attack ((peaks f64-vec) (in0 f64-vec) (in1 f64-vec) (ch i64) (m i64)) -> (values bool f64-vec)
+    (let* ((p0 (f64-vec-ref peaks 0))
+           (p1 (f64-vec-ref peaks 1))
+           (floor (f64+ 1e4 (f64* 0.001 (fmax p0 p1)))))
+      (bind (a0 q0) (scan-attack in0 1 m (subblk-energy in0 0 0 120 0.0) p0 floor nil)
+        (bind (a1 q1) (if (fx= ch 2) (scan-attack in1 1 m (subblk-energy in1 0 0 120 0.0) p1 floor nil) (values nil 0.0))
+          (values (or a0 a1) (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 q0) 1 q1))))))
 
   ;; Run `nb` forward MDCT blocks (`1` long block or `M` short 120-sample blocks) into `freq[f-off..]`.
   (def- mdct-blocks ((tbl ct/CeltTables) (b i64) (nb i64) (blk-sz i64) (in f64-vec)
@@ -326,28 +344,29 @@
 
   ;; TF Encoding, Dynalloc, and Exact Bit Allocation (Encode Mode)
 
-  ;; Encode zero TF-change flags matching `tf_decode` bit-for-bit.
-  (def- tf-enc-loop ((i i64) (end i64) (is-tr bool) (budget i64) (logp i64) (enc rc/EcEnc)) -> rc/EcEnc
+  ;; Encode the same TF flag for all bands, matching `tf_decode` bit for bit: the first band sends it, and the others no change.
+  (def- tf-enc-loop ((i i64) (end i64) (is-tr bool) (flag i64) (budget i64) (logp i64) (enc rc/EcEnc)) -> rc/EcEnc
     (if (fx>= i end)
       enc
       (let* ((tell (rc/ec-enc-tell enc))
-             (e1 (if (fx<= (fx+ tell logp) budget) (rc/ec-enc-bit-logp enc 0 logp) enc)))
-        (tf-enc-loop (fx+ i 1) end is-tr budget (if is-tr 4 5) e1))))
+             (e1 (if (fx<= (fx+ tell logp) budget) (rc/ec-enc-bit-logp enc flag logp) enc)))
+        (tf-enc-loop (fx+ i 1) end is-tr 0 budget (if is-tr 4 5) e1))))
 
-  ;; Encode TF resolution (`tf_encode` with zero per-band change) and return `(values tf-res new-enc)`.
+  ;; Encode TF resolution (`tf_encode` with one flag for the frame) and return `(values tf-res new-enc)`. Flag 1 in a transient frame
+  ;; keeps the short blocks apart in time. With flag 0 decoders would merge them again, and an attack would spread over the frame.
   (def- tf-encode ((start i64) (end i64) (is-tr bool) (lm i64) (enc rc/EcEnc)) -> (values i64-vec rc/EcEnc)
     (let* ((budget (fxshl (rc/ecenc-storage enc) 3))
            (tell (rc/ec-enc-tell enc))
            (logp (if is-tr 2 4))
            (rsv (if (and (fx> lm 0) (fx<= (fx+ (fx+ tell logp) 1) budget)) 1 0))
-           (e1 (tf-enc-loop start end is-tr (fx- budget rsv) logp enc))
-           (tr-off (if is-tr 4 0))
+           (flag (if (and is-tr (fx<= (fx+ tell logp) (fx- budget rsv))) 1 0))
+           (e1 (tf-enc-loop start end is-tr flag (fx- budget rsv) logp enc))
+           (tf (fx+ (if is-tr 4 0) flag))
            (e2 (if (and (fx> rsv 0)
-                        (not (fx= (ct/celt-tf-select lm tr-off) (ct/celt-tf-select lm (fx+ tr-off 2)))))
+                        (not (fx= (ct/celt-tf-select lm tf) (ct/celt-tf-select lm (fx+ tf 2)))))
                  (rc/ec-enc-bit-logp e1 0 1)
-                 e1))
-           (val (ct/celt-tf-select lm tr-off)))
-      (values (i64-vec-make 21 val) e2)))
+                 e1)))
+      (values (i64-vec-make 21 (ct/celt-tf-select lm tf)) e2)))
 
   ;; Encode zero dynalloc boost bits across `[start, end)` matching `decode-dynalloc`.
   (def- encode-dynalloc-zero ((i i64) (end i64) (cap i64-vec) (tot-bits i64) (enc rc/EcEnc)) -> rc/EcEnc
@@ -717,9 +736,9 @@
             (inter-dist-loop (fx+ i 1) end ch ble obe (f64+ a1 (f64* d1 d1))))
           (inter-dist-loop (fx+ i 1) end ch ble obe a1)))))
 
-  ;; Pre-emphasize input PCM and run forward MDCT + band energy analysis.
-  (def- prepare-celt-frame ((st CeltEncState) (pcm f64-vec) (lm i64) (end i64))
-    -> (values bool f64-vec f64-vec f64-vec f64-vec f64-vec)
+  ;; Pre-emphasize input PCM and run forward MDCT + band energy analysis. Short blocks are used for attacks if `short-ok`.
+  (def- prepare-celt-frame ((st CeltEncState) (pcm f64-vec) (lm i64) (end i64) (short-ok bool))
+    -> (values bool f64-vec f64-vec f64-vec f64-vec f64-vec f64-vec)
     (let* ((ch (celtencstate-channels st))
            (tbl (celtencstate-tbl st))
            (m (fxshl 1 lm))
@@ -735,24 +754,59 @@
             (let (((buf1 !f64-vec) (cc/copy-f64-slice (f64-vec-make (fx+ n 120) 0.0) 0 im0 120 0 120)))
               (preemph-ch pcm buf1 0 n ch 1 (f64-vec-ref pm0 1)))
             (values in0 0.0))
-          (let* ((is-tr (and (fx> lm 0)
-                             (or (detect-transient-loop in0 0 m 0.0 0.0)
-                                 (and (fx= ch 2) (detect-transient-loop in1 0 m 0.0 0.0)))))
-                 (nb (if is-tr m 1))
-                 (blk-sz (if is-tr 120 n))
-                 ((fr0 !f64-vec) (mdct-blocks tbl 0 nb blk-sz in0 (f64-vec-make (fx* ch n) 0.0) 0))
-                 (freq (if (fx= ch 2) (mdct-blocks tbl 0 nb blk-sz in1 fr0 n) fr0))
-                 ((im1 !f64-vec) (cc/copy-f64-slice (f64-vec-make (fx* ch 120) 0.0) 0 in0 n 0 120))
-                 (new-im (if (fx= ch 2) (cc/copy-f64-slice im1 120 in1 n 0 120) im1))
-                 (new-pm (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 m0) 1 m1)))
-            (bind (be0 ble0 x0)
-              (analyze-bands-ch! 0 end 0 n m eb em freq (f64-vec-make 42 0.0) (f64-vec-make 42 0.0)
-                                 (f64-vec-make (fx* ch n) 0.0) ch)
-              (values is-tr be0 ble0 x0 new-im new-pm)))))))
+          (bind (attack peaks) (find-attack (celtencstate-peaks st) in0 in1 ch m)
+            (let* ((is-tr (and short-ok (fx> lm 0) attack))
+                   (nb (if is-tr m 1))
+                   (blk-sz (if is-tr 120 n))
+                   ((fr0 !f64-vec) (mdct-blocks tbl 0 nb blk-sz in0 (f64-vec-make (fx* ch n) 0.0) 0))
+                   (freq (if (fx= ch 2) (mdct-blocks tbl 0 nb blk-sz in1 fr0 n) fr0))
+                   ((im1 !f64-vec) (cc/copy-f64-slice (f64-vec-make (fx* ch 120) 0.0) 0 in0 n 0 120))
+                   (new-im (if (fx= ch 2) (cc/copy-f64-slice im1 120 in1 n 0 120) im1))
+                   (new-pm (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 m0) 1 m1)))
+              (bind (be0 ble0 x0)
+                (analyze-bands-ch! 0 end 0 n m eb em freq (f64-vec-make 42 0.0) (f64-vec-make 42 0.0)
+                                   (f64-vec-make (fx* ch n) 0.0) ch)
+                (values is-tr be0 ble0 x0 new-im new-pm peaks))))))))
 
   ;; Compute band spectral flatness ratio `sum(|X|)` over `[j0, j1)`.
   (def- spread-band-ratio ((x f64-vec) (base i64) (j i64) (lim i64) (acc f64)) -> f64
     (if (fx>= j lim) acc (spread-band-ratio x base (fx+ j 1) lim (f64+ acc (fabs (f64-vec-ref x (fx+ base j)))))))
+
+  ;; Energy of bands `i..end` in all channels.
+  (def- sum-band-energy ((be f64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end)
+      acc
+      (let ((l (f64-vec-ref be i)) (r (f64-vec-ref be (fx+ 21 i))))
+        (sum-band-energy be (fx+ i 1) end (f64+ acc (f64+ (f64* l l) (f64* r r)))))))
+
+  ;; Sum of the absolute values of `x[j]` for `j` in steps of `nb` up to `lim`, and of their squares.
+  (def- abs-and-squares ((x f64-vec) (j i64) (nb i64) (lim i64) (l1 f64) (l2 f64)) -> (values f64 f64)
+    (if (fx>= j lim)
+      (values l1 l2)
+      (let ((v (f64-vec-ref x j)))
+        (abs-and-squares x (fx+ j nb) nb lim (f64+ l1 (fabs v)) (f64+ l2 (f64* v v))))))
+
+  ;; True when the bins `[j0, j1)` of `nb` interleaved blocks hold a tone: most of the energy of each block is in a few of its bins. `peaked` sums
+  ;; the absolute values, and `even` what they would be with the same energy in all bins. Noise has about 0.8 times `even`.
+  (def- tone-shape-p ((x f64-vec) (j0 i64) (j1 i64) (nb i64) (b i64) (peaked f64) (even f64)) -> bool
+    (if (fx>= b nb)
+      (f64< peaked (f64* 0.65 even))
+      (bind (l1 l2) (abs-and-squares x (fx+ j0 b) nb j1 0.0 0.0)
+        (tone-shape-p x j0 j1 nb (fx+ b 1) (f64+ peaked l1) (f64+ even (f64sqrt (f64* l2 (f64 (fx/ (fx- j1 j0) nb)))))))))
+
+  ;; True when band `i` of a frame of `nb` blocks holds a loud tone, with over 1/8 of the energy `all` of the whole sound. The caller starts
+  ;; at band 13, so 4 kHz or higher. The tone's shape comes from the louder channel of the band. That choice has a limit worth naming:
+  ;; noise in one channel that's louder than a tone in the other one hides the tone, and the attack can then keep its short blocks.
+  (def- loud-tone-p ((be f64-vec) (x f64-vec) (eb i64-vec) (i i64) (lm i64) (nb i64) (all f64)) -> bool
+    (let* ((l (f64-vec-ref be i))
+           (r (f64-vec-ref be (fx+ 21 i)))
+           (base (if (f64> r l) (fxshl 120 lm) 0)))
+      (and (f64> (f64* 8.0 (f64+ (f64* l l) (f64* r r))) all)
+           (tone-shape-p x (fx+ base (fxshl (i64-vec-ref eb i) lm)) (fx+ base (fxshl (i64-vec-ref eb (fx+ i 1)) lm)) nb 0 0.0 0.0))))
+
+  ;; True when a band in `i..end` holds a loud tone.
+  (def- any-tone-p ((be f64-vec) (x f64-vec) (eb i64-vec) (i i64) (end i64) (lm i64) (nb i64) (all f64)) -> bool
+    (and (fx< i end) (or (loud-tone-p be x eb i lm nb all) (any-tone-p be x eb (fx+ i 1) end lm nb all))))
 
   ;; Select CELT spreading mode (`0` none for tonal, `1` light, `2` normal for broadband/noisy).
   (def- choose-spread ((i i64) (end i64) (m i64) (eb i64-vec) (be f64-vec) (x f64-vec)
@@ -776,6 +830,27 @@
         (fx< nb-bytes 2) (fx> nb-bytes 1275)
         (fx< (f64-vec-len pcm) (fx* (fxshl 120 lm) (celtencstate-channels st)))))
 
+  ;; True when the `bits` left for a frame of `m` blocks are enough for short blocks. With fewer most blocks get no pulse, and the energy
+  ;; of a whole band comes out in the others, far too loud. In CELT packets each channel needs 60 for each block. Hybrid packets code
+  ;; only the bands above the voice: 20 for each block and 120 more, of the few bits after the voice part.
+  (def- short-blocks-fit-p ((start i64) (bits i64) (ch i64) (m i64)) -> bool
+    (fx>= bits (fx* ch (if (fx> start 0) (fx+ 120 (fx* 20 m)) (fx* 60 m)))))
+
+  ;; `prepare-celt-frame` with short blocks for attacks, if the `left` bits are enough. A tone needs pulses in every block, and without
+  ;; them it comes out too loud or as noise. So an attack that is only a tone (with under 1/40 of the energy below 4 kHz (band 13)) always
+  ;; stays in a long block, which spreads it as the same tone. The tone check can't stop at twice the bit floor: just above that line,
+  ;; at 48.4 kbit/s in mono with 20 ms, short blocks still badly damaged a voice with a 12.1 kHz beep.
+  (def- analyze-celt-frame ((st CeltEncState) (pcm f64-vec) (lm i64) (start i64) (end i64) (left i64))
+    -> (values bool f64-vec f64-vec f64-vec f64-vec f64-vec f64-vec)
+    (let ((ch (celtencstate-channels st)) (m (fxshl 1 lm)))
+      (bind (is-tr be ble x im pm peaks) (prepare-celt-frame st pcm lm end (short-blocks-fit-p start left ch m))
+        (let ((all (sum-band-energy be 0 end 0.0)))
+          (if (and is-tr
+                   (f64< (f64* 40.0 (sum-band-energy be 0 (imin end 13) 0.0)) all)
+                   (any-tone-p be x (ct/celttables-ebands (celtencstate-tbl st)) (imax start 13) end lm m all))
+            (prepare-celt-frame st pcm lm end nil)
+            (values is-tr be ble x im pm peaks))))))
+
   ;; Encode one CELT frame that may hold sound (see `celt-encode-with-ec`).
   (def- encode-sound-frame ((st CeltEncState) (pcm f64-vec) (lm i64) (nb-bytes i64)
                             (start i64) (end i64) (enc rc/EcEnc)) -> (values CeltEncState rc/EcEnc)
@@ -790,7 +865,7 @@
                (cb-tab (ct/celttables-cache-bits tbl))
                (logn (ct/celttables-logn tbl))
                (tot-bits (fxshl nb-bytes 3)))
-          (bind (is-tr be ble x new-im new-pm) (prepare-celt-frame st pcm lm end)
+          (bind (is-tr be ble x new-im new-pm peaks) (analyze-celt-frame st pcm lm start end (fx- tot-bits (rc/ec-enc-tell enc)))
             (let* ((e0 (if (fx= (rc/ec-enc-tell enc) 1) (rc/ec-enc-bit-logp enc 0 15) enc))
                    (e1 (if (and (fx= start 0) (fx<= (fx+ (rc/ec-enc-tell e0) 16) tot-bits))
                          (rc/ec-enc-bit-logp e0 0 1) e0))
@@ -822,10 +897,10 @@
                         (let* ((e11 (encode-all-bands cidx cb-tab logn start start end ch lm m (if is-tr1 m 1) n eb be
                                                       pulses tf-res spread intens (fx- (fxshl tot-bits 3) ac-rsv)
                                                       cb bal x e10))
-                               (e12 (if (fx> ac-rsv 0) (rc/ec-enc-bits e11 0 1) e11)))
+                               (e12 (if (fx> ac-rsv 0) (rc/ec-enc-bits e11 1 1) e11)))
                           (bind (obe3 e13)
                             (quant-energy-finalise start end obe2 err2 fq fp (fx- tot-bits (rc/ec-enc-tell e12)) e12 ch)
-                            (values (make-celtencstate ch new-pm new-im obe3 (fx+ (celtencstate-frame-count st) 1) tbl)
+                            (values (make-celtencstate ch new-pm new-im obe3 peaks (fx+ (celtencstate-frame-count st) 1) tbl)
                                     e13))))))))))))))
 
   ;; True when `v[i..n)` holds only zeros.
@@ -850,7 +925,7 @@
     (if (and (not (bad-frame-p st pcm lm nb-bytes start end)) (silent-start-p st pcm lm start enc))
       ;; The silence flag ends the frame, and decoders set every band energy to -28. The frame count stays 0 until the first sound.
       (values (make-celtencstate (celtencstate-channels st) (celtencstate-preemph-mem st) (celtencstate-in-mem st)
-                                 (f64-vec-make 42 -28.0) 0 (celtencstate-tbl st))
+                                 (f64-vec-make 42 -28.0) (celtencstate-peaks st) 0 (celtencstate-tbl st))
               (rc/ec-enc-bit-logp enc 1 15))
       (encode-sound-frame st pcm lm nb-bytes start end enc)))
 
