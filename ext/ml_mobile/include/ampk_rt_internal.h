@@ -149,11 +149,9 @@ void ampk_view_ten(const ampk_model *m, uint32_t vid, ampk_ten_ref *out);
 static inline const float *ampk_view_ten_f32(const ampk_model *m, uint32_t vid) { ampk_ten_ref t; ampk_view_ten(m, vid, &t); return (const float *)(const void *)t.q; }
 void ampk_expdiff_row_f32(float *sc, float m_t, uint32_t tlen);
 void ampk_dot_f16_f32_mt(const uint8_t *w_f16, const float *const *x_ptrs, size_t m, size_t n, float *out);
-void ampk_dot_f16_f32_4x3(const uint8_t *w_base, size_t w_stride, const float *const x_ptrs[3], size_t n, float out[12]);
 void ampk_dot_f32_mt(const float *w, const float *const *x_ptrs, size_t m, size_t n, float *out);
 void ampk_dot_f32_4x4(const float *const w_ptrs[4], const float *const x_ptrs[4], size_t n, float out[16]);
 int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx);
-int ampk_run_par_dyn(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx);
 int ampk_store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt);
 int ampk_op_norm(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v, uint32_t dim, float eps, uint32_t n);
 int ampk_op_quant_a8(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t dim, uint32_t n);
@@ -182,7 +180,6 @@ typedef const uint8_t *(*ampk_img_row_fn)(void *ctx, uint32_t y, uint8_t *scratc
 int ampk_exec_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, int32_t h, int32_t stride, const float **out_embedding, int32_t *out_dim, ampk_err *e);
 int ampk_image_embed_rows(ampk_model *m, ampk_img_row_fn row, void *ctx, int32_t w, int32_t h, const float **out_embedding, int32_t *out_dim, ampk_err *e);
 int ampk_vis_resize(uint32_t arch, uint32_t s, uint8_t *ws, uint64_t ws_size, ampk_img_row_fn row, void *ctx, uint32_t w, uint32_t h, uint8_t *out);
-int ampk_exec_image_encode(ampk_model *m);
 static inline int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t vocab) {
     if (!s || vocab == 0u || !ampk_f64_is_finite(s->temperature)) return 0;
     if (!(s->temperature == 0.0 || (s->temperature >= 0.001 && s->temperature <= 100.0))) return 0;
@@ -206,17 +203,9 @@ void ampk_pool_destroy(void *pool);
 void ampk_pool_record_sp(void *pool, uint32_t tid, uintptr_t leaf_addr);
 uint32_t ampk_pool_max_stack_used(const void *pool);
 typedef uint64_t (*ampk_avail_hook_fn)(void *ctx, int *valid);
-void ampk_test_set_avail_hook(ampk_avail_hook_fn fn, void *ctx);
-void ampk_test_set_cgroup_hook(ampk_avail_hook_fn fn, void *ctx);
-uint32_t ampk_test_model_stack_bytes(const ampk_model *m);
-uint64_t ampk_test_model_kv_hash(const ampk_model *m);
-void ampk_test_ledger_totals(uint64_t *out_reserved, uint64_t *out_reserved_cg);
 AMPK_INTERNAL int ampk_test_find_cgroup2_mount_fd(int fd, char *mnt_out, size_t mnt_cap, char *root_out, size_t root_cap);
-/* Typed Alien-S leaves of host_e3_native.o and open_native.o (native targets only). */
+/* Typed Alien-S leaves called by the native open and pool code. */
 AMPK_INTERNAL int64_t
-    ampk_ffi_e3_hex_op(AMPK_RO, AMPK_RW, int64_t, int64_t), ampk_ffi_e3_slot_op(AMPK_RW, int64_t, int64_t),
-    ampk_ffi_e4_sampling_bits(AMPK_RO, AMPK_RW), ampk_ffi_e5_tok_slice(AMPK_RO, int64_t, int64_t, int64_t, int64_t),
-    ampk_ffi_e8_media_arg(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t),
     ampk_open_parse_u64(AMPK_RO, int64_t, int64_t, AMPK_RW), ampk_open_e4_validate_opts(AMPK_RO, int64_t, int64_t),
     ampk_open_e4_mem_is_zero(AMPK_RO), ampk_open_e4_slab_align(int64_t, int64_t, AMPK_RW),
     ampk_open_e6_scan_line(AMPK_RO, AMPK_RW, AMPK_RW), ampk_open_e7_cg_parent(AMPK_RO, int64_t, int64_t),
