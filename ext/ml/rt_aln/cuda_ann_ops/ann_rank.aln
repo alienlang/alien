@@ -1,0 +1,127 @@
+;;; Pure-Alien ANN ranking core for Phase-3 router wiring.
+;;; ext/ml/rt_ann_ops.h stays in service until the daemon switches routers.
+;;; Candidate queues keep O(log n) updates without copying a packed buffer per candidate.
+
+(module ann_rank
+  (export Hit make-hit hit-score hit-id hit-pos later? RankTree RankEmpty
+          rank-first rank-pop rank-insert TopK topk-size topk-worst topk-heap-order
+          topk-empty topk-admits? topk-offer topk-best topk-sorted allowed-id?)
+
+  ;; Candidate position survives duplicate external ids for exact re-ranking.
+  (struct Hit (score f64) (id i64) (pos i64))
+
+  ;; Leftist priority queue, with the shortest child path on the right.
+  (data RankTree (RankEmpty) (RankNode (depth i64) (key Hit) (left RankTree) (right RankTree)))
+
+  ;; C orders scores first and ids second. Equal score and id are not a strict improvement.
+  (def later? ((x Hit) (y Hit)) -> bool
+    (or (f64> (hit-score x) (hit-score y))
+        (and (f64= (hit-score x) (hit-score y)) (fx> (hit-id x) (hit-id y)))))
+
+  ;; Null-path length is the invariant used to keep priority operations logarithmic.
+  (def- depth ((h RankTree)) -> i64
+    (match h ((RankEmpty) 0) ((RankNode d _ _ _) d)))
+
+  ;; Restore the leftist property while creating a new immutable branching point.
+  (def- branch ((x Hit) (l RankTree) (r RankTree)) -> RankTree
+    (let ((ld (depth l)) (rd (depth r)))
+      (if (fx>= ld rd) (RankNode (fx+ rd 1) x l r) (RankNode (fx+ ld 1) x r l))))
+
+  ;; Merge two queues of the same orientation along their logarithmic right spines.
+  (def- merge-trees ((a RankTree) (b RankTree) (max-p bool)) -> RankTree
+    (match a
+      ((RankEmpty) b)
+      ((RankNode _ x l r)
+       (match b
+         ((RankEmpty) a)
+         ((RankNode _ y ll rr)
+          (if (if max-p (later? x y) (later? y x))
+            (branch x l (merge-trees r b max-p))
+            (branch y ll (merge-trees a rr max-p))))))))
+
+  ;; Inspect the next hit without changing queue ownership.
+  (def rank-first ((h RankTree)) -> (? Hit)
+    (match h ((RankEmpty) nil) ((RankNode _ key _ _) key)))
+
+  ;; Consume the root, keeping the two child queues in the same orientation.
+  (def rank-pop ((h RankTree) (max-p bool)) -> RankTree
+    (match h ((RankEmpty) h) ((RankNode _ _ l r) (merge-trees l r max-p))))
+
+  ;; Insert one candidate into either a min-queue or a max-queue.
+  (def rank-insert ((h RankTree) (key Hit) (max-p bool)) -> RankTree
+    (merge-trees h (RankNode 1 key (RankEmpty) (RankEmpty)) max-p))
+
+  ;; Bounded binary max heap. The C tie/eviction order matters when equal keys have distinct positions.
+  (struct TopK (limit i64) (size i64) (data (pvec Hit)))
+
+  ;; Start an empty selection with the given result capacity.
+  (def topk-empty ((k i64)) -> TopK (make-topk k 0 (pvec-empty)))
+
+  ;; Peek at the cutoff without inspecting rejected candidates.
+  (def topk-worst ((h TopK)) -> (? Hit)
+    (pvec-get-or (topk-data h) 0 nil))
+
+  ;; Strict comparison rejects a duplicate cutoff key just as the C heap does.
+  (def topk-admits? ((h TopK) (x Hit)) -> bool
+    (let ((worst (topk-worst h)))
+      (or (fx< (topk-size h) (topk-limit h)) (and worst (later? worst x)))))
+
+  ;; Move larger ancestors down into the append hole until x can be placed.
+  (def- bubble ((a (pvec Hit)) (i i64) (x Hit)) -> (pvec Hit)
+    (let* ((p (fxshr (fx- i 1) 1)))
+      (if (and (fx> i 0) (later? x (pvec-ref a p)))
+        (bubble (pvec-set a i (pvec-ref a p)) p x)
+        (pvec-set a i x))))
+
+  ;; Use the left child on exact ties, preserving the C heap's position order.
+  (def- sink ((a (pvec Hit)) (i i64) (n i64) (x Hit)) -> (pvec Hit)
+    (let* ((l (fx+ (fx* i 2) 1)) (r (fx+ l 1)))
+      (if (fx>= l n) (pvec-set a i x)
+        (let* ((w (if (and (fx< r n) (later? (pvec-ref a r) (pvec-ref a l))) r l))
+               (child (pvec-ref a w)))
+          (if (later? child x) (sink (pvec-set a i child) w n x) (pvec-set a i x))))))
+
+  ;; Keep only the best requested number of keys, avoiding growth after reaching the cap.
+  (def topk-offer ((h TopK) (x Hit)) -> TopK
+    (let ((a (topk-data h)) (k (topk-limit h)) (n (topk-size h)))
+      (cond
+        ((fx< n k) (make-topk k (fx+ n 1) (bubble (pvec-push a x) n x)))
+        ((topk-admits? h x) (make-topk k n (sink a 0 n x)))
+        (t h))))
+
+  ;; The array prefix is already a max heap. Offer its unread suffix in C heap order.
+  (def- select-tail ((a (pvec Hit)) (i i64) (n i64) (prefix TopK)) -> TopK
+    (if (fx>= i n) prefix
+      (select-tail a (fx+ i 1) n (topk-offer prefix (pvec-ref a i)))))
+
+  ;; Pop worst first and prepend so the result list is already in rank order.
+  (def- drain ((a (pvec Hit)) (n i64) (out (list Hit))) -> (list Hit)
+    (cond
+      ((fx= n 0) out)
+      ((fx= n 1) (cons (pvec-ref a 0) out))
+      (t (let ((last (fx- n 1)))
+           (drain (sink a 0 last (pvec-ref a last)) last (cons (pvec-ref a 0) out))))))
+
+  ;; Materialize scores in ascending minimized order without another sort.
+  (def topk-sorted ((h TopK)) -> (list Hit) (drain (topk-data h) (topk-size h) nil))
+
+  ;; Sort only the selected k hits. Keep the scratch heap with an unread/stale suffix private.
+  (def topk-best ((h TopK) (k i64)) -> (list Hit)
+    (let ((n (topk-size h)) (a (topk-data h)))
+      (cond ((fx<= k 0) nil)
+            ((fx>= k n) (topk-sorted h))
+            (t (topk-sorted (select-tail a k n (make-topk k k a)))))))
+
+  ;; Re-ranking visits the heap in insertion layout rather than sorting candidates first.
+  (def- heap-order ((a (pvec Hit)) (n i64) (out (list Hit))) -> (list Hit)
+    (if (fx= n 0) out
+      (let ((i (fx- n 1))) (heap-order a i (cons (pvec-ref a i) out)))))
+
+  ;; Returns precisely the live heap prefix in array order.
+  (def topk-heap-order ((h TopK)) -> (list Hit) (heap-order (topk-data h) (topk-size h) nil))
+
+  ;; Bitmap bit i selects user id i; out-of-range ids are excluded without reading the buffer.
+  (def allowed-id? ((bitmap (? u8-vec)) (id i64)) -> bool
+    (or (null bitmap)
+        (and (fx>= id 0) (fx< (fxshr id 3) (len bitmap))
+             (not (fx= 0 (fxand (u8-vec-ref bitmap (fxshr id 3)) (fxshl 1 (fxand id 7)))))))))

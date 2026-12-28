@@ -1,0 +1,150 @@
+;;; Pure-Alien CPU ANN wire contract for Phase-3 router wiring.
+;;; ext/ml/rt_ann_ops.h stays in service until the daemon switches routers.
+;;; The C CPU router accepts l2/ip; cosine is IP on normalized inputs, not a third wire metric.
+
+(module ann_cpu_contract
+  (import str :as s)
+  (export AnnCfg make-anncfg anncfg-kind anncfg-metric anncfg-d anncfg-nlist anncfg-m
+          anncfg-store anncfg-hnsw-m anncfg-efc anncfg-seed anncfg-iters
+          max-total max-handle ann-err ann-ok ann-create-cfg ann-uint ann-sint ann-kv
+          ann-count ann-search-shape ann-search-options ann-train-gate
+          ann-encode-handle ann-next-generation ann-lookup-slot)
+
+  ;; Normalized wire configuration; nonapplicable index fields are zero.
+  (struct AnnCfg (kind sym) (metric sym) (d i64) (nlist i64) (m i64) (store bool)
+                  (hnsw-m i64) (efc i64) (seed int) (iters i64))
+
+  ;; Leave headroom for rounding the final T16 block up to a multiple of 16.
+  (def max-total () -> i64 2147483583)
+
+  ;; Opaque handles round-trip through the positive Alien fixnum range.
+  (def max-handle () -> i64 1152921504606846975)
+
+  ;; A wire error carries both the stable code and the daemon's diagnostic text.
+  (def ann-err ((code str) (message str)) -> (pair sym any)
+    (cons 'err (cons code message)))
+
+  ;; A successful pure operation carries its result without interpreting it.
+  (def ann-ok ((value any)) -> (pair sym any) (cons 'ok value))
+
+  ;; Drops leading zeroes so overflow checks do not reject a long but valid zero-padded value.
+  (def- skip-zeroes ((tok str) (i i64) (n i64)) -> i64
+    (if (and (fx< (fx+ i 1) n) (fx= (byte tok i) 48)) (skip-zeroes tok (fx+ i 1) n) i))
+
+  ;; Strict unsigned decimal token, sized lexically before converting to a boxed integer.
+  (def ann-uint ((tok str)) -> (? int)
+    (let* ((n (len tok)) (start (skip-zeroes tok 0 n)))
+      (if (fx> (fx- n start) 20) nil
+        (let ((v (s/parse-uint (sub tok start n))))
+          (if (and v (<= v 18446744073709551615)) v nil)))))
+
+  ;; Strict signed int64 with no leading plus. Unlike a fixnum parser it accepts the full i64 domain.
+  (def ann-sint ((tok str)) -> (? int)
+    (let* ((neg (and (fx> (len tok) 0) (fx= (byte tok 0) 45)))
+           (mag (ann-uint (if neg (sub tok 1 (len tok)) tok))))
+      (if (and mag (<= mag (if neg 9223372036854775808 9223372036854775807)))
+        (if neg (- 0 mag) mag)
+        nil)))
+
+  ;; Splits one option at the first '='; an empty value still reaches handle validation.
+  (def ann-kv ((tok str)) -> (pair str str)
+    (let ((i (string-find tok "=" 0)))
+      (if (fx< i 0) (cons "" "") (cons (sub tok 0 i) (sub tok (fx+ i 1) (len tok))))))
+
+  ;; Numeric create options may repeat; the last value is the one applied to the index.
+  (def- create-options ((xs (list str)) (opts (map str int))) -> (? (map str int))
+    (if (null xs) opts
+      (let* ((kv (ann-kv (car xs))) (key (car kv)) (n (ann-sint (cdr kv)))
+             (range (cond
+                      ((equal key "nlist") (cons 1 1048576))
+                      ((equal key "m") (cons 1 256))
+                      ((equal key "nbits") (cons 1 16))
+                      ((equal key "store") (cons 0 1))
+                      ((equal key "hnsw_m") (cons 2 256))
+                      ((equal key "efc") (cons 1 65536))
+                      ((equal key "seed") (cons 0 9223372036854775807))
+                      ((equal key "iters") (cons 0 1000))
+                      (t nil))))
+        (if (and range n (>= n (car range)) (<= n (cdr range)))
+          (create-options (cdr xs) (put opts key n)) nil))))
+
+  ;; All options except seed have fixnum bounds in create-options.
+  (def- small-opt ((opts (map str int)) (key str) (fallback i64)) -> i64
+    (let ((v (get-or opts key fallback))) (if (fixnump v) v fallback)))
+
+  ;; Type and metric are diagnosed before dimensions, options, and cross-field checks.
+  (def ann-create-cfg ((args (list str))) -> (pair sym any)
+    (if (fx< (len args) 3) (ann-err "ERR_PARSE" "ANN_CREATE expects type metric d [k=v...]")
+      (let* ((type (car args))
+             (kind (cond ((equal type "flat") 'flat) ((equal type "ivf_flat") 'ivf-flat)
+                         ((equal type "ivf_pq") 'ivf-pq) ((equal type "hnsw") 'hnsw) (t nil)))
+             (met (cadr args))
+             (metric (cond ((equal met "l2") 'l2) ((equal met "ip") 'ip) (t nil)))
+             (d (ann-uint (nth 2 args))))
+        (cond
+          ((null kind) (ann-err "ERR_PARSE" "unknown ANN index type"))
+          ((null metric) (ann-err "ERR_PARSE" "unknown ANN metric (l2|ip)"))
+          ((not (and (fixnump d) (fx>= d 1) (fx<= d 65536))) (ann-err "ERR_INVALID_ARG" "ANN d out of range"))
+          (t (let* ((opts (create-options (cdr (cddr args)) (map)))
+                    (pq (eq kind 'ivf-pq)) (hnsw (eq kind 'hnsw)))
+               (if (null opts) (ann-err "ERR_INVALID_ARG" "bad ANN_CREATE option")
+                 (let ((m (small-opt opts "m" 8)))
+                   (if (and pq (or (not (fx= (small-opt opts "nbits" 8) 8)) (not (fx= (fxmod d m) 0))))
+                     (ann-err "ERR_INVALID_ARG" "IVF-PQ needs nbits=8 and d divisible by m")
+                     (ann-ok (make-anncfg kind metric d
+                               (cond (hnsw 0) ((eq kind 'flat) 1) (t (small-opt opts "nlist" 1)))
+                               (if pq m 0) (and pq (fx= (small-opt opts "store" 0) 1))
+                               (if hnsw (small-opt opts "hnsw_m" 16) 0) (if hnsw (small-opt opts "efc" 40) 0)
+                               (get-or opts "seed" 1234) (small-opt opts "iters" 10))))))))))))
+
+  ;; Constrains n before touching a tensor. All admitted n*d products fit a fixnum.
+  (def ann-count ((n (? int)) (lo i64) (d i64)) -> (? i64)
+    (if (and (fixnump n) (fx>= n lo) (fx<= n (max-total))) (fx* n d) nil))
+
+  ;; Shape diagnostics precede any optional tensor lookup or option parsing.
+  (def ann-search-shape ((nq (? int)) (k (? int)) (trained bool) (total i64) (d i64)) -> (pair sym any)
+    (let ((cnt (ann-count nq 1 d)))
+      (cond
+        ((or (null cnt) (null k)) (ann-err "ERR_PARSE" "ANN_SEARCH expects index q nq k [k=v...]"))
+        ((not trained) (ann-err "ERR_INVALID_ARG" "index is not trained"))
+        ((not (and (fixnump k) (fx>= k 1) (fx<= k 65536) (fx<= k total)))
+         (ann-err "ERR_INVALID_ARG" "ANN_SEARCH needs 1 <= k <= min(ntotal, 65536)"))
+        (t (ann-ok cnt)))))
+
+  ;; Cross-field checks run after resolving every option and before touching the query tensor.
+  (def ann-search-options ((cfg AnnCfg) (k i64) (nprobe i64) (rerank i64) (rr-rows (? i64)) (max-id i64)) -> (pair sym any)
+    (let* ((kind (anncfg-kind cfg)) (pq (eq kind 'ivf-pq)) (ivf (or pq (eq kind 'ivf-flat))))
+      (cond
+        ((and ivf (fx> nprobe (anncfg-nlist cfg))) (ann-err "ERR_INVALID_ARG" "nprobe must be <= nlist"))
+        ((and (fx> rerank 0) (not pq)) (ann-err "ERR_INVALID_ARG" "rerank only applies to ivf_pq"))
+        ((and (fx> rerank 0) (fx< rerank k)) (ann-err "ERR_INVALID_ARG" "rerank must be >= k"))
+        ((and (fx> rerank 0) (null rr-rows) (not (anncfg-store cfg)))
+         (ann-err "ERR_INVALID_ARG" "rerank needs store=1 or rerank_src"))
+        ((and (fx> rerank 0) rr-rows (fx>= max-id rr-rows))
+         (ann-err "ERR_RANGE" "rerank_src has fewer rows than max id + 1"))
+        ((and (fx= rerank 0) rr-rows) (ann-err "ERR_INVALID_ARG" "rerank_src requires rerank > 0"))
+        (t (ann-ok (if ivf nprobe 1))))))
+
+  ;; Distinguishes a successful no-op (flat/HNSW) from real training on an empty IVF index.
+  (def ann-train-gate ((cfg AnnCfg) (total i64) (n i64)) -> (pair sym any)
+    (let ((kind (anncfg-kind cfg)))
+      (cond
+        ((or (eq kind 'flat) (eq kind 'hnsw)) (ann-ok nil))
+        ((fx> total 0) (ann-err "ERR_INVALID_ARG" "cannot retrain a non-empty IVF index"))
+        ((fx< n (anncfg-nlist cfg)) (ann-err "ERR_INVALID_ARG" "IVF training needs n >= nlist"))
+        ((and (eq kind 'ivf-pq) (fx< n 256)) (ann-err "ERR_INVALID_ARG" "IVF-PQ training needs n >= 256"))
+        (t (ann-ok t)))))
+
+  ;; Slot 0 is reserved; the remaining bits hold the nonzero 54-bit generation.
+  (def ann-encode-handle ((slot i64) (generation i64)) -> i64
+    (fxor (fxshl generation 6) slot))
+
+  ;; Wrap the generation without emitting any handle with generation zero.
+  (def ann-next-generation ((previous i64) (seed i64)) -> i64
+    (let ((n (fxand (if (fx= previous 0) seed (fx+ previous 1)) 18014398509481983)))
+      (if (fx= n 0) 1 n)))
+
+  ;; Structural validity is separate from generation and owner checks in the registry.
+  (def ann-lookup-slot ((h int)) -> (? i64)
+    (if (and (fixnump h) (fx>= h 65) (fx<= h (max-handle)) (not (fx= (fxand h 63) 0)))
+      (fxand h 63) nil)))

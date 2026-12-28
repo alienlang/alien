@@ -1,0 +1,409 @@
+;;; Pure-Alien ANN persistence core for Phase-3 router wiring.
+;;; ext/ml/rt_ann_ops.h stays in service until the daemon switches routers.
+;;; Encode/decode ALIENANN v1 snapshots. File policy, atomic commit and mapped-byte
+;;; acquisition belong to the driver; decoding validates the immutable bytes it will use.
+;;; Re-saving a snapshot writes zeros into unused padding.
+
+(module ann_cpu_file
+  (import ann_cpu_contract :as c)
+  (import ann_cpu_index :as ix)
+  (import ann_graph :as g)
+  (export ann-save-bytes ann-load-header ann-load-index)
+
+  ;; Distinguish header validation from payload validation for slot reservation order.
+  (struct FileHeader (blob str) (kind i64) (metric i64) (flags i64) (d i64) (total i64) (iters i64))
+
+  ;; Every payload header and the trailer start at a 64-byte boundary.
+  (def- align64 ((off i64)) -> i64 (fxand (fx+ off 63) -64))
+
+  ;; The storage width of a list rounds the count up without changing its logical length.
+  (def- round16 ((n i64)) -> i64 (fxand (fx+ n 15) -16))
+
+  ;; Layout one section without reading or writing its contents.
+  (def- next-section ((off i64) (size i64)) -> i64 (fx+ (fx+ (align64 off) 64) size))
+
+  ;; Emit zero padding in words until fewer than eight bytes remain.
+  (def- zeros ((s !strbuf) (n i64)) -> !strbuf
+    (cond ((fx>= n 8) (zeros (strbuf-push-u64! s 0) (fx- n 8)))
+          ((fx> n 0) (zeros (strbuf-push-byte! s 0) (fx- n 1))) (t s)))
+
+  ;; Start a section at the next boundary, with a four-byte tag and a 64-bit extent.
+  (def- section ((s !strbuf) (tag str) (size i64)) -> !strbuf
+    (let ((pad (fxand (fx- 0 (strbuf-len s)) 63)))
+      (zeros (strbuf-push-u64! (zeros (strbuf-push-str! (zeros s pad) tag) 4) size) 48)))
+
+  ;; Store a list of header words, including the two's-complement sentinel for graph entry.
+  (def- words ((s !strbuf) (xs (list int))) -> !strbuf
+    (if (null xs) s (words (strbuf-push-u64! s (u64+ (car xs) 0)) (cdr xs))))
+
+  ;; Translate the four internal kind symbols to their permanent wire type values.
+  (def- kind-code ((kind sym)) -> i64
+    (cond ((eq kind 'flat) 0) ((eq kind 'ivf-flat) 1) ((eq kind 'ivf-pq) 2) (t 3)))
+
+  ;; Header fields live at fixed little-endian offsets, independent of host structs.
+  (def- file-header ((index ix/AnnIndex)) -> !strbuf
+    (let* ((cfg (ix/annindex-cfg index)) (graph (ix/annindex-graph index))
+           (m (c/anncfg-m cfg)) (hm (c/anncfg-hnsw-m cfg))
+           ((s !strbuf) (strbuf-push-str! (strbuf-new 128) "ALIENANN"))
+           ((s !strbuf) (strbuf-push-u32! (strbuf-push-u32! s 1) (kind-code (c/anncfg-kind cfg))))
+           ((s !strbuf) (strbuf-push-u32! (strbuf-push-u32! s (if (eq (c/anncfg-metric cfg) 'l2) 0 1))
+                           (if (c/anncfg-store cfg) 1 0))))
+      (words s (list (c/anncfg-d cfg) (ix/ann-index-size index) (c/anncfg-nlist cfg) m (if (fx> m 0) 8 0)
+                hm (fx* hm 2) (c/anncfg-efc cfg) (g/graph-max-layer graph) (g/graph-entry graph)
+                (c/anncfg-seed cfg) (c/anncfg-iters cfg) 0))))
+
+  ;; Concatenate row or table binary32 values without a temporary byte matrix.
+  (def- write-floats ((s !strbuf) (v f32-vec) (i i64) (end i64)) -> !strbuf
+    (if (fx>= i end) s
+      (write-floats (strbuf-push-u32! s (f64->f32-bits (f32-vec-ref v i))) v (fx+ i 1) end)))
+
+  ;; Raw graph rows are already ordered by position; IVF supplies each list's positions.
+  (def- write-rows ((s !strbuf) (rows (pvec g/AnnRow)) (p (? (pvec i64))) (i i64) (end i64) (d i64)) -> !strbuf
+    (if (fx>= i end) s
+      (let* ((row (pvec-ref rows (if p (pvec-ref p i) i))) (off (g/annrow-offset row)))
+        (write-rows (if (fx= d 0) (strbuf-push-u64! s (g/annrow-id row))
+                      (write-floats s (g/annrow-raw row) off (fx+ off d))) rows p (fx+ i 1) end d))))
+
+  ;; T16 payload stores lane as the low four index bits for both float rows and byte codes.
+  (def- write-t16 ((s !strbuf) (rows (pvec g/AnnRow)) (p (pvec i64)) (i i64) (end i64) (width i64) (pq bool)) -> !strbuf
+    (if (fx>= i end) s
+      (let* ((block (fx/ (fxshr i 4) width)) (row (fx+ (fxshl block 4) (fxand i 15)))
+             (dim (fxmod (fxshr i 4) width))
+             ((next !strbuf)
+              (if (fx>= row (pvec-len p)) (zeros s (if pq 1 4))
+                (let ((v (pvec-ref rows (pvec-ref p row))))
+                  (if pq (strbuf-push-byte! s (u8-vec-ref (g/annrow-codes v) dim))
+                    (strbuf-push-u32! s (f64->f32-bits (f32-vec-ref (g/annrow-raw v) (fx+ (g/annrow-offset v) dim)))))))))
+        (write-t16 next rows p (fx+ i 1) end width pq))))
+
+  ;; Serialize one list per iteration in numeric list order.
+  (def- write-cells ((s !strbuf) (index ix/AnnIndex) (l i64) (n i64) (kind sym) (width i64)) -> !strbuf
+    (if (fx>= l n) s
+      (let* ((p (ix/cell-rows (get-or (ix/annindex-cells index) l (ix/empty-cell))))
+             (len-p (pvec-len p)) (rows (ix/annindex-rows index)))
+        (write-cells
+          (cond ((eq kind 'sizes) (strbuf-push-u64! s len-p))
+                ((or (eq kind 'ids) (eq kind 'raw)) (write-rows s rows p 0 len-p width))
+                (t (write-t16 s rows p 0 (fx* (round16 len-p) width) width (eq kind 'code))))
+          index (fx+ l 1) n kind width))))
+
+  ;; Sum the padded physical lengths used by the VECT and CODE section headers.
+  (def- padded-rows ((keys (list i64)) (cells (map i64 ix/Cell)) (total i64)) -> i64
+    (if (null keys) total
+      (padded-rows (cdr keys) cells (fx+ total (round16 (pvec-len (ix/cell-rows (get-or cells (car keys) (ix/empty-cell)))))))))
+
+  ;; Write IVF sections in the C tool's order; raw PQ rows follow codes when requested.
+  (def- write-ivf ((s !strbuf) (index ix/AnnIndex) (padded i64)) -> !strbuf
+    (let* ((cfg (ix/annindex-cfg index)) (d (c/anncfg-d cfg)) (n (ix/ann-index-size index))
+           (nl (c/anncfg-nlist cfg)) (m (c/anncfg-m cfg)) (cent (ix/annindex-centers index)) (cb (ix/annindex-codebook index))
+           ((s !strbuf) (if cent (write-floats (section s "CENT" (fx* (len cent) 4)) cent 0 (len cent)) s))
+           ((s !strbuf) (write-cells (section s "LSIZ" (fx* nl 8)) index 0 nl 'sizes 0))
+           ((s !strbuf) (write-cells (section s "IDS " (fx* n 8)) index 0 nl 'ids 0)))
+      (if cb
+        (let* (((s !strbuf) (write-floats (section s "CBK " (fx* (len cb) 4)) cb 0 (len cb)))
+               ((s !strbuf) (write-cells (section s "CODE" (fx* padded m)) index 0 nl 'code m)))
+          (if (c/anncfg-store cfg) (write-cells (section s "RAW " (fx* (fx* n d) 4)) index 0 nl 'raw d) s))
+        (write-cells (section s "VECT" (fx* (fx* padded d) 4)) index 0 nl 'vect d))))
+
+  ;; Emit graph levels as signed 32-bit words.
+  (def- write-levels ((s !strbuf) (levels (pvec i64)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) s (write-levels (strbuf-push-u32! s (pvec-ref levels i)) levels (fx+ i 1) n)))
+
+  ;; Emit the live neighbors followed by zeros for every unused neighbor slot.
+  (def- link-words ((s !strbuf) (xs (list i64)) (left i64)) -> !strbuf
+    (if (null xs) (zeros s (fx* left 4))
+      (link-words (strbuf-push-u32! s (car xs)) (cdr xs) (fx- left 1))))
+
+  ;; Graph rows are grouped by node, with upper rows in level order within the node.
+  (def- write-links ((s !strbuf) (g g/Graph) (is-upper bool) (p i64) (l i64) (n i64) (width i64)) -> !strbuf
+    (cond
+      ((fx>= p n) s)
+      ((and is-upper (fx> l (pvec-ref (g/graph-levels g) p))) (write-links s g t (fx+ p 1) 1 n width))
+      (t (let* ((xs (g/graph-link-row g p l)) (cnt (len xs))
+                ((s !strbuf) (link-words (strbuf-push-u32! s cnt) xs width)))
+           (if is-upper (write-links s g t p (fx+ l 1) n width)
+             (write-links s g nil (fx+ p 1) 0 n width))))))
+
+  ;; Save all HNSW sections, including empty LNKU when every node stays at level zero.
+  (def- write-graph ((s !strbuf) (index ix/AnnIndex)) -> !strbuf
+    (let* ((cfg (ix/annindex-cfg index)) (g (ix/annindex-graph index)) (d (c/anncfg-d cfg))
+           (m (c/anncfg-hnsw-m cfg)) (n (ix/ann-index-size index)) (rows (ix/annindex-rows index))
+           ((s !strbuf) (write-rows (section s "IDS " (fx* n 8)) rows nil 0 n 0))
+           ((s !strbuf) (write-rows (section s "VECR" (fx* (fx* n d) 4)) rows nil 0 n d))
+           ((s !strbuf) (write-levels (section s "LEVL" (fx* n 4)) (g/graph-levels g) 0 n))
+           ((s !strbuf) (write-links (section s "LNK0" (fx* (fx* n (fx+ (fx* 2 m) 1)) 4)) g nil 0 0 n (fx* 2 m))))
+      (write-links (section s "LNKU" (fx* (fx* (g/graph-upper g) (fx+ m 1)) 4)) g t 0 1 n m)))
+
+  ;; Bound the single immutable snapshot string before doing any work proportional to its contents.
+  (def- wire-size ((index ix/AnnIndex) (padded i64)) -> i64
+    (let* ((cfg (ix/annindex-cfg index)) (d (fx* (c/anncfg-d cfg) 4)) (n (ix/ann-index-size index))
+           (m (c/anncfg-m cfg)) (g (ix/annindex-graph index)) (hm (c/anncfg-hnsw-m cfg)))
+      (fx+ 16 (align64
+        (if (fx> hm 0)
+          (next-section (next-section (next-section (next-section (next-section 128 (fx* n 8))
+            (fx* n d)) (fx* n 4)) (fx* (fx* n (fx+ (fx* 2 hm) 1)) 4)) (fx* (fx* (g/graph-upper g) (fx+ hm 1)) 4))
+          (let* ((nl (c/anncfg-nlist cfg)) (cent (if (ix/annindex-centers index) (next-section 128 (fx* nl d)) 128))
+                 (ids (next-section (next-section cent (fx* nl 8)) (fx* n 8))))
+            (if (fx= m 0) (next-section ids (fx* padded d))
+              (let ((code (next-section (next-section ids (fx* 256 d)) (fx* padded m))))
+                (if (c/anncfg-store cfg) (next-section code (fx* n d)) code)))))))))
+
+  ;; Produce the canonical CRC32C trailer after the final aligned section.
+  (def ann-save-bytes ((index ix/AnnIndex)) -> (pair sym any)
+    (if (not (ix/annindex-trained index)) (c/ann-err "ERR_INVALID_ARG" "cannot save an untrained index")
+      (let* ((cells (ix/annindex-cells index)) (padded (padded-rows (map-keys cells) cells 0))
+             (size (wire-size index padded)))
+        (if (fx> size 67108864) (c/ann-err "ERR_OOM" "ANN_SAVE exceeds snapshot buffer capacity")
+          (let* (((s !strbuf) (file-header index))
+                 ((s !strbuf) (if (eq (c/anncfg-kind (ix/annindex-cfg index)) 'hnsw) (write-graph s index) (write-ivf s index padded)))
+                 (pad (fxand (fx- 0 (strbuf-len s)) 63))
+                 (body (strbuf-to-str (zeros s pad)))
+                 (crc (bytes-crc32c body 0 (len body)))
+                 ((tail !strbuf) (strbuf-push-u32! (strbuf-push-u64! (strbuf-new 16) size) crc)))
+            (c/ann-ok (cat body (strbuf-to-str (strbuf-push-str! tail "AEND")))))))))
+
+  ;; Decode a signed word where the caller has checked the field extent.
+  (def- signed64 ((blob str) (off i64)) -> int (u64->i64 (bytes-u64-at blob off)))
+
+  ;; Read a small nonnegative word; -1 represents any invalid or too wide value.
+  (def- small64 ((blob str) (off i64)) -> i64
+    (let ((val (signed64 blob off))) (if (fixnump val) val -1)))
+
+  ;; Use the original I/O error class for every invalid binary field.
+  (def- bad-file ((msg str)) -> (pair sym any) (c/ann-err "ERR_IO" msg))
+
+  ;; Validate the trailer and scalar header before the router attempts to reserve an index slot.
+  (def ann-load-header ((blob str)) -> (pair sym any)
+    (let* ((n (len blob)) (tail (fx- n 16)))
+      (cond
+        ((fx< n 144) (bad-file "ANN_LOAD file too small, too large, or not regular"))
+        ((or (not (equal (sub blob (fx- n 4) n) "AEND")) (not (u64= (bytes-u64-at blob tail) n)))
+         (bad-file "bad trailer or truncated file"))
+        ((not (fx= (bytes-crc32c blob 0 tail) (bytes-u32-at blob (fx- n 8)))) (bad-file "checksum mismatch"))
+        ((or (not (equal (sub blob 0 8) "ALIENANN")) (not (fx= (bytes-u32-at blob 8) 1))) (bad-file "bad magic or version"))
+        (t (let* ((tp (bytes-u32-at blob 12)) (metric (bytes-u32-at blob 16)) (flags (bytes-u32-at blob 20))
+                  (d (small64 blob 24)) (total (small64 blob 32)) (iters (small64 blob 112)))
+             (cond
+               ((or (fx> tp 3) (fx> metric 1) (fx> flags 1)) (bad-file "bad type, metric or flags"))
+               ((or (fx< d 1) (fx> d 65536) (fx< total 0) (fx> total (c/max-total))) (bad-file "bad d or ntotal"))
+               ((or (fx< iters 0) (fx> iters 1000)) (bad-file "bad iters"))
+               (t (c/ann-ok (make-fileheader blob tp metric flags d total iters)))))))))
+
+  ;; Verify the full section extent before any contents are interpreted.
+  (def- read-section ((blob str) (prev i64) (tag str) (size i64)) -> i64
+    (let* ((off (align64 prev)) (data (fx+ off 64)) (limit (fx- (len blob) 16)))
+      (if (and (fx>= prev 0) (fx>= size 0) (fx<= data limit) (fx<= size (fx- limit data))
+               (equal tag (sub blob off (fx+ off 4))) (u64= (bytes-u64-at blob (fx+ off 8)) size)) data -1)))
+
+  ;; Inspect binary32 exponent bits, including padding lanes where the original reader checks them.
+  (def- floats-finite? ((blob str) (off i64) (left i64)) -> bool
+    (or (fx= left 0)
+        (and (not (fx= (fxand (bytes-u32-at blob off) 2139095040) 2139095040))
+             (floats-finite? blob (fx+ off 4) (fx- left 1)))))
+
+  ;; Read a dense row-major slab from either dense or T16 source layout.
+  (def- read-floats ((blob str) (off i64) (nt i64) (d i64) (packed bool) (i i64) (v !f32-vec)) -> f32-vec
+    (if (fx>= i nt) v
+      (let* ((row (if packed (fx/ i d) 0)) (dim (if packed (fxmod i d) 0))
+             (k (if packed (fx+ (fx* (fx+ (fx* (fxshr row 4) d) dim) 16) (fxand row 15)) i)))
+        (read-floats blob off nt d packed (fx+ i 1)
+          (f32-vec-set v i (f32-bits->f64 (bytes-u32-at blob (fx+ off (fx* k 4)))))))))
+
+  ;; Check all IDs before materialization; a backward step or duplicate invalidates position-based ties.
+  (def- ids-info ((blob str) (off i64) (left i64) (highest i64) (unsorted bool)) -> (? (pair i64 bool))
+    (if (fx= left 0) (cons highest unsorted)
+      (let ((id (small64 blob off)))
+        (if (fx< id 0) nil
+          (ids-info blob (fx+ off 8) (fx- left 1) (if (fx> id highest) id highest) (or unsorted (fx<= id highest)))))))
+
+  ;; Check logical list lengths and derive the count of rows including T16 padding.
+  (def- sizes-info ((blob str) (off i64) (nl i64) (left i64) (padded i64)) -> (pair sym any)
+    (if (fx= nl 0) (if (fx= left 0) (c/ann-ok padded) (bad-file "list sizes do not sum to ntotal"))
+      (let ((n (small64 blob off)))
+        (if (or (fx< n 0) (fx> n left)) (bad-file "bad list size")
+          (sizes-info blob (fx+ off 8) (fx- nl 1) (fx- left n) (fx+ padded (round16 n)))))))
+
+  ;; Immutable, validated offsets used to materialize an IVF snapshot.
+  (struct IvfSections (sizes i64) (ids i64) (max-id i64) (cent i64) (cb i64) (payload i64) (raw i64))
+
+  ;; Validate the quantizer codebook and code/raw payloads in legacy diagnostic order.
+  (def- validate-payload ((h FileHeader) (padded i64) (start i64) (m i64) (s IvfSections)) -> (pair sym any)
+    (let* ((blob (fileheader-blob h)) (d (fileheader-d h)) (limit (fx- (len blob) 16))
+           (n (fileheader-total h)))
+      (if (fx= m 0)
+        (let* ((count (fx* padded d)) (bytes (fx* count 4)) (data (read-section blob start "VECT" bytes)))
+          (cond ((fx< data 0) (bad-file "bad VECT section"))
+                ((not (floats-finite? blob data count)) (bad-file "non-finite vectors"))
+                ((not (fx= (align64 (fx+ data bytes)) limit)) (bad-file "trailing bytes after last section"))
+                (t (c/ann-ok (make-ivfsections (ivfsections-sizes s) (ivfsections-ids s) (ivfsections-max-id s) (ivfsections-cent s) -1 data -1)))))
+        (let* ((cn (fx* d 256)) (cb (read-section blob start "CBK " (fx* cn 4)))
+               (code-bytes (fx* padded m)))
+          (cond
+            ((fx< cb 0) (bad-file "bad CBK section"))
+            ((not (floats-finite? blob cb cn)) (bad-file "non-finite codebooks"))
+            (t (let* ((data (read-section blob (fx+ cb (fx* cn 4)) "CODE" code-bytes))
+                      (end (fx+ data code-bytes)) (store (fx= (fileheader-flags h) 1))
+                      (count (fx* n d)) (raw (if store (read-section blob end "RAW " (fx* count 4)) -1)))
+                 (cond
+                   ((fx< data 0) (bad-file "bad CODE section"))
+                   ((and store (fx< raw 0)) (bad-file "bad RAW section"))
+                   ((and store (not (floats-finite? blob raw count))) (bad-file "non-finite RAW vectors"))
+                   ((not (fx= limit (align64 (if store (fx+ raw (fx* count 4)) end)))) (bad-file "trailing bytes after last section"))
+                   (t (c/ann-ok (make-ivfsections (ivfsections-sizes s) (ivfsections-ids s) (ivfsections-max-id s)
+                                  (ivfsections-cent s) cb data raw)))))))))))
+
+  ;; Verify the IVF sizes/ids sections before checking vector and code payloads.
+  (def- validate-list-sections ((h FileHeader) (nl i64) (m i64) (cent i64) (off i64)) -> (pair sym any)
+    (let* ((blob (fileheader-blob h)) (n (fileheader-total h)) (sizes (read-section blob off "LSIZ" (fx* nl 8))))
+      (if (fx< sizes 0) (bad-file "bad LSIZ section")
+        (let ((info (sizes-info blob sizes nl n 0)))
+          (if (eq (car info) 'err) info
+            (let* ((ids (read-section blob (fx+ sizes (fx* nl 8)) "IDS " (fx* n 8)))
+                   (id-info (if (fx>= ids 0) (ids-info blob ids n -1 nil) nil)))
+              (cond ((fx< ids 0) (bad-file "bad IDS section")) ((null id-info) (bad-file "bad id"))
+                    (t (validate-payload h (cdr info) (fx+ ids (fx* n 8)) m
+                         (make-ivfsections sizes ids (car id-info) cent -1 -1 -1))))))))))
+
+  ;; Validate index-kind-specific header metadata and the optional centroid section.
+  (def- validate-ivf ((h FileHeader) (nl i64) (m i64)) -> (pair sym any)
+    (let* ((blob (fileheader-blob h)) (kind (fileheader-kind h)) (d (fileheader-d h))
+           (bits (small64 blob 56)) (flat (fx= kind 0)) (pq (fx= kind 2)))
+      (cond
+        ((if flat (not (fx= nl 1)) (or (fx< nl 1) (fx> nl 1048576))) (bad-file "bad nlist"))
+        ((and pq (or (fx< m 1) (fx> m 256) (not (fx= (fxmod d m) 0)) (not (fx= bits 8)))) (bad-file "bad PQ header"))
+        ((and (not pq) (or (not (fx= m 0)) (not (fx= bits 0)) (not (fx= (fileheader-flags h) 0)))) (bad-file "bad flags or PQ header"))
+        (flat (validate-list-sections h nl m -1 128))
+        (t (let* ((count (fx* nl d)) (bytes (fx* count 4)) (pos (read-section blob 128 "CENT" bytes)))
+             (cond ((fx< pos 0) (bad-file "bad CENT section"))
+                   ((not (floats-finite? blob pos count)) (bad-file "non-finite centroids"))
+                   (t (validate-list-sections h nl m pos (fx+ pos bytes)))))))))
+
+  ;; Decode code bytes for one row of a T16 list without exposing padding as live codes.
+  (def- read-code ((blob str) (start i64) (i i64) (m i64) (j i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= j m) out
+      (let ((pos (fx+ start (fx+ (fx* (fx+ (fx* (fxshr i 4) m) j) 16) (fxand i 15)))))
+        (read-code blob start i m (fx+ j 1) (u8-vec-set out j (byte blob pos))))))
+
+  ;; Build row records after the backing bytes and every list extent have been checked.
+  (def- read-rows ((blob str) (ids i64) (raw f32-vec) (code i64) (d i64) (m i64) (i i64) (n i64)
+                   (rows (pvec g/AnnRow)) (p (pvec i64)) (empty u8-vec)) -> (pair (pvec g/AnnRow) (pvec i64))
+    (if (fx>= i n) (cons rows p)
+      (let* ((id (small64 blob (fx+ ids (fx* i 8))))
+             (cs (if (fx> m 0) (read-code blob code i m 0 (u8-vec-make m 0)) empty)))
+        (read-rows blob ids raw code d m (fx+ i 1) n
+          (pvec-push rows (g/make-annrow id raw (fx* i d) cs)) (pvec-push p (pvec-len rows)) empty))))
+
+  ;; Install each decoded IVF list, retaining its physical capacity for INFO and subsequent adds.
+  (def- install-cells ((blob str) (cfg c/AnnCfg) (s IvfSections) (l i64) (row i64) (pad i64)
+                       (rows (pvec g/AnnRow)) (cells (map i64 ix/Cell))) -> (pair (pvec g/AnnRow) (map i64 ix/Cell))
+    (if (fx>= l (c/anncfg-nlist cfg)) (cons rows cells)
+      (let* ((cnt (small64 blob (fx+ (ivfsections-sizes s) (fx* l 8))))
+             (d (c/anncfg-d cfg)) (m (c/anncfg-m cfg)) (pq (fx> m 0)) (cap (round16 cnt)))
+        (if (fx= cnt 0) (install-cells blob cfg s (fx+ l 1) row pad rows cells)
+          (let* ((has-raw (or (not pq) (c/anncfg-store cfg))) (n (if has-raw (fx* cnt d) 0))
+                 (off (if pq (fx+ (ivfsections-raw s) (fx* (fx* row d) 4))
+                        (fx+ (ivfsections-payload s) (fx* (fx* pad d) 4))))
+                 (raw (read-floats blob off n d (not pq) 0 (f32-vec-make n 0.0)))
+                 (part (read-rows blob (fx+ (ivfsections-ids s) (fx* row 8)) raw
+                         (fx+ (ivfsections-payload s) (fx* pad m)) (if has-raw d 0) m 0 cnt rows (pvec-empty) (u8-vec-make 0 0))))
+            (install-cells blob cfg s (fx+ l 1) (fx+ row cnt) (fx+ pad cap) (car part)
+              (put cells l (ix/make-cell (cdr part) cap))))))))
+
+  ;; Create the runtime configuration from validated scalars without reparsing a command.
+  (def- runtime-cfg ((h FileHeader) (nl i64) (m i64) (hm i64) (efc i64)) -> c/AnnCfg
+    (let* ((code (fileheader-kind h)) (kind (cond ((fx= code 0) 'flat) ((fx= code 1) 'ivf-flat) ((fx= code 2) 'ivf-pq) (t 'hnsw))))
+      (c/make-anncfg kind (if (fx= (fileheader-metric h) 0) 'l2 'ip) (fileheader-d h) nl m (fx= (fileheader-flags h) 1)
+        hm efc (bytes-u64-at (fileheader-blob h) 104) (fileheader-iters h))))
+
+  ;; Restore the ANN index independently of the file descriptor lifetime.
+  (def- load-ivf ((h FileHeader) (readonly bool)) -> (pair sym any)
+    (let* ((blob (fileheader-blob h)) (nl (small64 blob 40)) (m (small64 blob 48)) (valid (validate-ivf h nl m)))
+      (if (eq (car valid) 'err) valid
+        (let* (((s IvfSections) (cdr valid)) (cfg (runtime-cfg h nl m 0 0)) (d (fileheader-d h))
+               (cn (fx* nl d)) (cbn (fx* 256 d))
+               (cent (if (fx< (ivfsections-cent s) 0) nil (read-floats blob (ivfsections-cent s) cn d nil 0 (f32-vec-make cn 0.0))))
+               (cb (if (fx< (ivfsections-cb s) 0) nil (read-floats blob (ivfsections-cb s) cbn d nil 0 (f32-vec-make cbn 0.0))))
+               (part (install-cells blob cfg s 0 0 0 (pvec-empty) (map))))
+          (c/ann-ok (ix/make-annindex cfg readonly t (ivfsections-max-id s) (car part) (cdr part) cent cb (g/graph-empty) 0))))))
+
+  ;; Read levels first, deriving the exact extent of LNKU from validated values.
+  (def- read-levels ((blob str) (n i64) (i i64) (off i64) (levels (pvec i64)) (upper i64) (top i64)) -> (pair sym any)
+    (if (fx>= i n) (c/ann-ok (list levels upper top))
+      (let ((v (bytes-u32-at blob (fx+ off (fx* i 4)))))
+        (if (fx> v 24) (bad-file "bad HNSW level")
+          (read-levels blob n (fx+ i 1) off (pvec-push levels v) (fx+ upper v) (if (fx> v top) v top))))))
+
+  ;; Validate link indices and, for upper rows, verify the target owns the target level.
+  (def- read-links ((blob str) (off i64) (left i64) (level i64) (levels (pvec i64)) (acc (list i64))) -> (? (list i64))
+    (if (fx= left 0) (cons -1 (reverse acc))
+      (let ((target (bytes-u32-at blob off)))
+        (if (or (fx>= target (pvec-len levels)) (fx< (pvec-ref levels target) level)) nil
+          (read-links blob (fx+ off 4) (fx- left 1) level levels (cons target acc))))))
+
+  ;; Install checked rows and skip unused tail words without letting them affect traversal.
+  (def- read-adj ((blob str) (off i64) (pos i64) (lv i64) (maxm i64) (adj g/Graph) (upper bool)) -> (pair sym any)
+    (let ((levels (g/graph-levels adj)))
+      (cond
+        ((fx>= pos (pvec-len levels)) (c/ann-ok adj))
+        ((and upper (fx> lv (pvec-ref levels pos))) (read-adj blob off (fx+ pos 1) 1 maxm adj upper))
+        (t (let* ((cnt (bytes-u32-at blob off))
+                  (links (if (fx<= cnt maxm) (read-links blob (fx+ off 4) cnt lv levels nil) nil)))
+             (cond
+               ((fx> cnt maxm) (bad-file (if upper "bad HNSW upper link count" "bad HNSW link count")))
+               ((null links) (bad-file (if upper "bad HNSW upper link" "bad HNSW link")))
+               (t (let* ((next (g/graph-put-row adj pos lv (cdr links))) (no (fx+ off (fx* (fx+ maxm 1) 4))))
+                    (if upper (read-adj blob no pos (fx+ lv 1) maxm next t)
+                      (read-adj blob no (fx+ pos 1) 0 maxm next nil))))))))))
+
+  ;; Check both graph adjacency sections before the user-id tape and the trailing alignment.
+  (def- load-links ((h FileHeader) (cfg c/AnnCfg) (info (list any)) (ol0 i64) (lu i64) (ids i64)
+                    (raw i64) (entry i64) (readonly bool)) -> (pair sym any)
+    (let* ((blob (fileheader-blob h)) (n (fileheader-total h)) (d (fileheader-d h)) (m (c/anncfg-hnsw-m cfg))
+           (upper (nth 1 info)) (levels (car info)) (ub (fx* (fx* upper (fx+ m 1)) 4))
+           (g (g/make-graph entry (nth 2 info) levels (map) upper upper nil))
+           (ground (read-adj blob ol0 0 0 (fx* 2 m) g nil)))
+      (if (eq (car ground) 'err) ground
+        (let ((up (read-adj blob lu 0 1 m (cdr ground) t)))
+          (if (eq (car up) 'err) up
+            (let ((id-info (ids-info blob ids n -1 nil)))
+              (cond
+                ((null id-info) (bad-file "bad id"))
+                ((not (fx= (align64 (fx+ lu ub)) (fx- (len blob) 16))) (bad-file "trailing bytes after last section"))
+                (t (let* ((vecs (read-floats blob raw (fx* n d) d nil 0 (f32-vec-make (fx* n d) 0.0)))
+                          (rs (read-rows blob ids vecs 0 d 0 0 n (pvec-empty) (pvec-empty) (u8-vec-make 0 0)))
+                          (adj (g/make-graph entry (nth 2 info) levels (g/graph-links (cdr up)) upper upper (cdr id-info))))
+                     (c/ann-ok (ix/make-annindex cfg readonly t (car id-info) (car rs) (map) nil nil adj n)))))))))))
+
+  ;; Validate level and entry correspondence before using level-derived upper-link lengths.
+  (def- load-upper ((h FileHeader) (cfg c/AnnCfg) (ids i64) (raw i64) (lev i64) (lo i64) (mlv i64) (ep i64) (ro bool))
+      -> (pair sym any)
+    (let* ((blob (fileheader-blob h)) (n (fileheader-total h)) (m (c/anncfg-hnsw-m cfg))
+           (r (read-levels blob n 0 lev (pvec-empty) 0 0)))
+      (if (eq (car r) 'err) r
+        (let* ((info (cdr r)) (levels (car info)) (upper (nth 1 info)))
+          (if (or (not (fx= (nth 2 info) mlv)) (and (fx> n 0) (not (fx= (pvec-ref levels ep) mlv))))
+            (bad-file "bad HNSW entry level")
+            (let ((lu (read-section blob (fx+ lo (fx* (fx* n (fx+ (fx* 2 m) 1)) 4)) "LNKU" (fx* (fx* upper (fx+ m 1)) 4))))
+              (if (fx< lu 0) (bad-file "bad LNKU section") (load-links h cfg info lo lu ids raw ep ro))))))))
+
+  ;; Validate each fixed graph extent before validating values or deriving the dynamic extent.
+  (def- load-graph ((h FileHeader) (ro bool)) -> (pair sym any)
+    (let* ((blob (fileheader-blob h)) (n (fileheader-total h)) (d (fileheader-d h))
+           (m (small64 blob 64)) (m0 (small64 blob 72)) (efc (small64 blob 80))
+           (mlv (small64 blob 88)) (ep (signed64 blob 96)))
+      (if (or (fx< m 2) (fx> m 256) (not (fx= m0 (fx* m 2))) (fx< efc 1) (fx> efc 65536)
+              (fx< mlv 0) (fx> mlv 24) (not (fx= (fileheader-flags h) 0))
+              (if (fx= n 0) (or (not (= ep -1)) (not (fx= mlv 0))) (or (< ep 0) (>= ep n))))
+        (bad-file "bad HNSW header")
+        (let* ((ids (read-section blob 128 "IDS " (fx* n 8)))
+               (raw (if (fx>= ids 0) (read-section blob (fx+ ids (fx* n 8)) "VECR" (fx* (fx* n d) 4)) -1))
+               (lev (if (fx>= raw 0) (read-section blob (fx+ raw (fx* (fx* n d) 4)) "LEVL" (fx* n 4)) -1))
+               (lo (if (fx>= lev 0) (read-section blob (fx+ lev (fx* n 4)) "LNK0" (fx* (fx* n (fx+ m0 1)) 4)) -1)))
+          (cond ((fx< ids 0) (bad-file "bad IDS section"))
+                ((fx< lo 0) (bad-file "bad HNSW vector/level/link0 section"))
+                ((not (floats-finite? blob raw (fx* n d))) (bad-file "non-finite HNSW vectors"))
+                (t (load-upper h (runtime-cfg h 0 0 m efc) ids raw lev lo mlv (if (fixnump ep) ep -1) ro)))))))
+
+  ;; Decode the validated header using the canonical graph or inverted-list layout.
+  (def ann-load-index ((h FileHeader) (readonly bool)) -> (pair sym any)
+    (if (fx= (fileheader-kind h) 3) (load-graph h readonly) (load-ivf h readonly))))

@@ -1,0 +1,257 @@
+;;; Pure-Alien CPU ANN graph core for Phase-3 router wiring.
+;;; ext/ml/rt_ann_ops.h stays in service until daemon wiring. This graph uses the
+;;; daemon's L16 order, frozen insertion batches and position-based build ties.
+
+(module ann_graph
+  (import ann_rank :as r)
+  (import ann_cpu_contract :as c)
+  (import ml.ann :as a)
+  (import ml.num :as n)
+  (import ml.math_pure :as math)
+  (export AnnRow make-annrow annrow-id annrow-raw annrow-offset annrow-codes
+          Graph make-graph graph-entry graph-max-layer graph-levels graph-links graph-up-cap graph-upper graph-unsorted
+          graph-empty graph-link-row graph-put-row graph-add graph-find graph-level l16-score)
+
+  ;; A row can borrow an immutable contiguous input slab, so add does not copy every f32 twice.
+  (struct AnnRow (id i64) (raw f32-vec) (offset i64) (codes u8-vec))
+
+  ;; Link rows are sparse by position and level; absent rows have no links.
+  (struct Graph (entry i64) (max-layer i64) (levels (pvec i64)) (links (map i64 (list i64)))
+                (up-cap i64) (upper i64) (unsorted bool))
+
+  ;; An empty graph has no entry and no allocated link rows.
+  (def graph-empty () -> Graph (make-graph -1 0 (pvec-empty) (map) 0 0 nil))
+
+  ;; Choose within the validated positive search and graph extents.
+  (def- larger ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Each node can have levels 0 through 24, yielding disjoint sparse row keys.
+  (def- row-key ((pos i64) (level i64)) -> i64 (fx+ (fx* pos 25) level))
+
+  ;; Read existing links in their original insertion or pruning order.
+  (def graph-link-row ((g Graph) (pos i64) (level i64)) -> (list i64)
+    (get-or (graph-links g) (row-key pos level) nil))
+
+  ;; Store a row without changing the entry point or level metadata.
+  (def graph-put-row ((g Graph) (pos i64) (level i64) (neighbors (list i64))) -> Graph
+    (make-graph (graph-entry g) (graph-max-layer g) (graph-levels g)
+      (put (graph-links g) (row-key pos level) neighbors) (graph-up-cap g) (graph-upper g) (graph-unsorted g)))
+
+  ;; SplitMix is defined modulo 2^64 independently of the runtime fixnum width.
+  (def- splitmix ((v int)) -> int
+    (let* ((z0 (u64+ v 11400714819323198485))
+           (z1 (u64* (u64-xor z0 (u64-shr z0 30)) 13787848793156543929))
+           (z2 (u64* (u64-xor z1 (u64-shr z1 27)) 10723151780598845931)))
+      (u64-xor z2 (u64-shr z2 31))))
+
+  ;; Assign level using precisely the seed and position mix used by the C runtime.
+  (def graph-level ((seed int) (pos i64) (m i64)) -> i64
+    (let* ((r (u64-shr (splitmix (u64-xor seed (splitmix (fx+ pos 1374496513)))) 11))
+           (u (f64* (f64 (if (> r 0) r 1)) 0.00000000000000011102230246251565))
+           (lv (f64->int (f64* (n/f64-neg (math/log u)) (f64/ 1.0 (math/log (f64 m)))))))
+      (if (fx> lv 24) 24 lv)))
+
+  ;; Accumulate one lane with the same rounding at sub, mul and add as the SSE/AVX/C paths.
+  (def- lane ((q f32-vec) (qo i64) (x f32-vec) (xo i64) (j i64) (d i64) (l2 bool) (acc f64)) -> f64
+    (if (fx>= j d) acc
+      (let* ((v (f32-vec-ref q (fx+ qo j))) (w (f32-vec-ref x (fx+ xo j)))
+             (delta (if l2 (n/f32-round (f64- v w)) 0.0))
+             (term (n/f32-round (if l2 (f64* delta delta) (f64* v w)))))
+        (lane q qo x xo (fx+ j 16) d l2 (n/f32-round (f64+ acc term))))))
+
+  ;; Apply the fixed reductions 16 -> 8 -> 4 -> 2 -> 1, rounding after every addition.
+  (def- tree-raw ((q f32-vec) (qo i64) (x f32-vec) (xo i64) (j i64) (d i64) (l2 bool) (step i64)) -> f64
+    (if (fx= step 16) (lane q qo x xo j d l2 0.0)
+      (n/f32-round (f64+ (tree-raw q qo x xo j d l2 (fx* step 2))
+                         (tree-raw q qo x xo (fx+ j step) d l2 (fx* step 2))))))
+
+  ;; Graph distances are L16 scores, never the SEQ distances used by flat and IVF.
+  (def l16-score ((q f32-vec) (qo i64) (x f32-vec) (xo i64) (d i64) (metric sym)) -> f64
+    (a/ann-raw-score (tree-raw q qo x xo 0 d (eq metric 'l2) 1) metric))
+
+  ;; Pass one immutable context for both greedy and best-first searches.
+  (struct Walk (cfg c/AnnCfg) (rows (pvec AnnRow)) (graph Graph) (q f32-vec) (qo i64) (bitmap (? u8-vec)) (by-id bool))
+
+  ;; A queued key is always a position, even when the result heap is keyed by user id.
+  (def- position-hit ((w Walk) (pos i64)) -> r/Hit
+    (let* ((row (pvec-ref (walk-rows w) pos)) (cfg (walk-cfg w)))
+      (r/make-hit (l16-score (walk-q w) (walk-qo w) (annrow-raw row) (annrow-offset row)
+                             (c/anncfg-d cfg) (c/anncfg-metric cfg)) pos pos)))
+
+  ;; User ids only enter the heap when position order does not already imply id order.
+  (def- result-hit ((w Walk) (key r/Hit) (uid i64)) -> r/Hit
+    (if (walk-by-id w) (r/make-hit (r/hit-score key) uid (r/hit-pos key)) key))
+
+  ;; Choose the best among neighbors of the node at the start of this greedy step.
+  (def- greedy-row ((w Walk) (neighbors (list i64)) (best r/Hit)) -> r/Hit
+    (if (null neighbors) best
+      (let ((hit (position-hit w (car neighbors))))
+        (greedy-row w (cdr neighbors) (if (r/later? best hit) hit best)))))
+
+  ;; Repeat until no neighbor improves the (score, position) key.
+  (def- greedy ((w Walk) (level i64) (start r/Hit)) -> r/Hit
+    (let ((best (greedy-row w (graph-link-row (walk-graph w) (r/hit-pos start) level) start)))
+      (if (r/later? start best) (greedy w level best) start)))
+
+  ;; Descend all levels above the first best-first layer.
+  (def- descend ((w Walk) (level i64) (stop i64) (start r/Hit)) -> r/Hit
+    (if (fx<= level stop) start (descend w (fx- level 1) stop (greedy w level start))))
+
+  ;; The visited set has one entry per scored position, including filter-rejected candidates.
+  (struct Frontier (queue r/RankTree) (best r/TopK) (seen (map i64 bool)))
+
+  ;; Enqueue unseen, competitive neighbors; a filter excludes results, not traversal.
+  (def- expand-row ((w Walk) (neighbors (list i64)) (fr Frontier)) -> Frontier
+    (if (null neighbors) fr
+      (let* ((pos (car neighbors)) (seen (frontier-seen fr)))
+        (if (get-or seen pos nil) (expand-row w (cdr neighbors) fr)
+          (let* ((key (position-hit w pos)) (uid (annrow-id (pvec-ref (walk-rows w) pos)))
+                 (result (result-hit w key uid)) (best (frontier-best fr))
+                 (mark (put seen pos t)))
+            (expand-row w (cdr neighbors)
+              (if (r/topk-admits? best result)
+                (make-frontier (r/rank-insert (frontier-queue fr) key nil)
+                  (if (r/allowed-id? (walk-bitmap w) uid) (r/topk-offer best result) best) mark)
+                (make-frontier (frontier-queue fr) best mark))))))))
+
+  ;; With unsorted ids, stop only on a worse score because the queue and heap use different tie keys.
+  (def- walk-layer ((w Walk) (level i64) (ef i64) (fr Frontier)) -> r/TopK
+    (let* ((queue (frontier-queue fr)) (x (r/rank-first queue)) (best (frontier-best fr)) (worst (r/topk-worst best)))
+      (if (or (null x)
+              (and worst (fx>= (r/topk-size best) ef)
+                   (if (walk-by-id w) (f64> (r/hit-score x) (r/hit-score worst)) (r/later? x worst))))
+        best
+        (walk-layer w level ef
+          (expand-row w (graph-link-row (walk-graph w) (r/hit-pos x) level)
+            (make-frontier (r/rank-pop queue nil) best (frontier-seen fr)))))))
+
+  ;; Seed the queue regardless of whether the entry point is allowed in results.
+  (def- search-layer ((w Walk) (level i64) (ef i64) (entry r/Hit)) -> r/TopK
+    (let* ((pos (r/hit-pos entry)) (uid (annrow-id (pvec-ref (walk-rows w) pos)))
+           (best (r/topk-empty ef)))
+      (walk-layer w level ef
+        (make-frontier (r/rank-insert (r/RankEmpty) entry nil)
+          (if (r/allowed-id? (walk-bitmap w) uid) (r/topk-offer best (result-hit w entry uid)) best)
+          (put (map) pos t)))))
+
+  ;; Diversity rejects candidates closer to any kept neighbor than to the center node.
+  (def- diverse? ((rows (pvec AnnRow)) (cfg c/AnnCfg) (a AnnRow) (score f64) (kept (list i64))) -> bool
+    (if (null kept) t
+      (let ((b (pvec-ref rows (car kept))))
+        (and (not (f64< (l16-score (annrow-raw a) (annrow-offset a) (annrow-raw b) (annrow-offset b)
+                                   (c/anncfg-d cfg) (c/anncfg-metric cfg)) score))
+             (diverse? rows cfg a score (cdr kept))))))
+
+  ;; Keep at most M (or 2M at level 0) diversified neighbors in best-first order.
+  (def- select-links ((rows (pvec AnnRow)) (cfg c/AnnCfg) (left i64) (xs (list r/Hit)) (kept (list i64))) -> (list i64)
+    (if (or (fx= left 0) (null xs)) (reverse kept)
+      (let* ((x (car xs)) (pos (r/hit-pos x)))
+        (if (diverse? rows cfg (pvec-ref rows pos) (r/hit-score x) kept)
+          (select-links rows cfg (fx- left 1) (cdr xs) (cons pos kept))
+          (select-links rows cfg left (cdr xs) kept)))))
+
+  ;; Ground level reserves twice the upper-layer fanout.
+  (def- degree ((cfg c/AnnCfg) (level i64)) -> i64
+    (fx* (c/anncfg-hnsw-m cfg) (if (fx= level 0) 2 1)))
+
+  ;; Search from top down on a frozen graph and write the new node's outgoing rows.
+  (def- link-out ((w Walk) (dest Graph) (pos i64) (level i64) (cur r/Hit)) -> Graph
+    (if (fx< level 0) dest
+      (let* ((cfg (walk-cfg w)) (rows (walk-rows w))
+             (hits (r/topk-sorted (search-layer w level (c/anncfg-efc cfg) cur)))
+             (next (graph-put-row dest pos level (select-links rows cfg (degree cfg level) hits nil))))
+        (link-out w next pos (fx- level 1) (if (null hits) cur (car hits))))))
+
+  ;; Score all existing neighbors when adding a reverse edge to a full row.
+  (def- score-links ((w Walk) (xs (list i64)) (best r/TopK)) -> r/TopK
+    (if (null xs) best (score-links w (cdr xs) (r/topk-offer best (position-hit w (car xs))))))
+
+  ;; Append a reverse edge, or diversify the existing row plus the new neighbor if it is full.
+  (def- reverse-link ((cfg c/AnnCfg) (rows (pvec AnnRow)) (dest Graph) (pos i64) (level i64) (target i64)) -> Graph
+    (let* ((xs (graph-link-row dest target level)) (limit (degree cfg level)))
+      (if (member pos xs) dest
+        (graph-put-row dest target level
+        (if (fx< (len xs) limit) (append xs (list pos))
+          (let* ((center (pvec-ref rows target))
+                 (w (make-walk cfg rows dest (annrow-raw center) (annrow-offset center) nil nil))
+                 (best (r/topk-offer (score-links w xs (r/topk-empty (fx+ limit 1))) (position-hit w pos))))
+            (select-links rows cfg limit (r/topk-sorted best) nil)))))))
+
+  ;; Apply all reverse links of one outgoing row before going to the next level.
+  (def- reverse-row ((cfg c/AnnCfg) (rows (pvec AnnRow)) (dest Graph) (pos i64) (level i64) (xs (list i64))) -> Graph
+    (if (null xs) dest
+      (reverse-row cfg rows (reverse-link cfg rows dest pos level (car xs)) pos level (cdr xs))))
+
+  ;; Reverse rows for distinct (target, level) are independent; visit each source in insertion order.
+  (def- link-back ((cfg c/AnnCfg) (rows (pvec AnnRow)) (dest Graph) (pos i64) (level i64)) -> Graph
+    (if (fx< level 0) dest
+      (link-back cfg rows (reverse-row cfg rows dest pos level (graph-link-row dest pos level)) pos (fx- level 1))))
+
+  ;; Start the first node without links; later nodes greedily reach their highest shared layer.
+  (def- insert-one ((cfg c/AnnCfg) (rows (pvec AnnRow)) (frozen Graph) (dest Graph) (pos i64)) -> Graph
+    (let ((entry (graph-entry frozen)))
+      (if (fx< entry 0) dest
+        (let* ((row (pvec-ref rows pos)) (lv (pvec-ref (graph-levels frozen) pos))
+               (w (make-walk cfg rows frozen (annrow-raw row) (annrow-offset row) nil nil))
+               (top (graph-max-layer frozen)) (cur (descend w top lv (position-hit w entry))))
+          (link-out w dest pos (if (fx< lv top) lv top) cur)))))
+
+  ;; Build against frozen adjacency and remember insertion order for the reverse phase.
+  (def- stage-batch ((cfg c/AnnCfg) (rows (pvec AnnRow)) (frozen Graph) (dest Graph) (todo (list i64))
+                     (left i64) (staged (list i64))) -> (vec any)
+    (if (or (fx= left 0) (null todo)) (vec dest todo (reverse staged))
+      (stage-batch cfg rows frozen (insert-one cfg rows frozen dest (car todo)) (cdr todo) (fx- left 1) (cons (car todo) staged))))
+
+  ;; Commit reverse links and advance the entry only to a strictly higher inserted node.
+  (def- commit-batch ((cfg c/AnnCfg) (rows (pvec AnnRow)) (dest Graph) (staged (list i64))) -> Graph
+    (if (null staged) dest
+      (let* ((p (car staged)) (levels (graph-levels dest)) (lv (pvec-ref levels p))
+             (next (link-back cfg rows dest p lv)))
+        (commit-batch cfg rows
+          (if (or (fx< (graph-entry next) 0) (fx> lv (graph-max-layer next)))
+            (make-graph p lv levels (graph-links next) (graph-up-cap next) (graph-upper next) (graph-unsorted next)) next)
+          (cdr staged)))))
+
+  ;; No search in a batch can see the links written for another node in that same batch.
+  (def- build-batches ((cfg c/AnnCfg) (rows (pvec AnnRow)) (g Graph) (todo (list i64)) (built i64)) -> Graph
+    (if (null todo) g
+      (let* ((batch (fxshr built 4))
+             (left (if (fx< (graph-entry g) 0) 1 (larger 1 (if (fx> batch 4096) 4096 batch))))
+             (stage (stage-batch cfg rows g g todo left nil)) (staged (at stage 2)))
+        (build-batches cfg rows (commit-batch cfg rows (at stage 0) staged) (at stage 1) (fx+ built (len staged))))))
+
+  ;; Generate levels, collecting upper row demand and marking when id ordering stops tracking positions.
+  (def- plan-levels ((cfg c/AnnCfg) (rows (pvec AnnRow)) (pos i64) (end i64) (levels (pvec i64))
+                     (buckets (map i64 (list i64))) (upper i64) (prev i64) (unsorted bool)) -> (vec any)
+    (if (fx>= pos end) (vec levels buckets upper unsorted)
+      (let ((lv (graph-level (c/anncfg-seed cfg) pos (c/anncfg-hnsw-m cfg))) (uid (annrow-id (pvec-ref rows pos))))
+        (plan-levels cfg rows (fx+ pos 1) end (pvec-push levels lv) (put buckets lv (cons pos (get-or buckets lv nil)))
+          (fx+ upper lv) uid (or unsorted (fx<= uid prev))))))
+
+  ;; Concatenate descending level buckets, retaining position order within each.
+  (def- flatten-levels ((buckets (map i64 (list i64))) (level i64) (out (list i64))) -> (list i64)
+    (if (fx>= level 25) out
+      (flatten-levels buckets (fx+ level 1) (append (reverse (get-or buckets level nil)) out))))
+
+  ;; Append positions [base, n) to the graph that already owns [0, base).
+  (def graph-add ((cfg c/AnnCfg) (g Graph) (rows (pvec AnnRow)) (base i64)) -> Graph
+    (let* ((prev (if (fx= base 0) -1 (annrow-id (pvec-ref rows (fx- base 1)))))
+           (plan (plan-levels cfg rows base (pvec-len rows) (graph-levels g) (map) (graph-upper g) prev (graph-unsorted g)))
+           (upper (at plan 2)) (cap (graph-up-cap g))
+           (staged (make-graph (graph-entry g) (graph-max-layer g) (at plan 0) (graph-links g)
+                     (if (fx> upper cap) (larger (fx* cap 2) upper) cap) upper (at plan 3))))
+      (build-batches cfg rows staged (flatten-levels (at plan 1) 0 nil) base)))
+
+  ;; Return at most k hits, resolving positions to user ids only once at output.
+  (def- limit-hits ((rows (pvec AnnRow)) (xs (list r/Hit)) (k i64) (out (list r/Hit))) -> (list r/Hit)
+    (if (or (fx= k 0) (null xs)) (reverse out)
+      (let* ((key (car xs)) (p (r/hit-pos key)) (id (annrow-id (pvec-ref rows p))))
+        (limit-hits rows (cdr xs) (fx- k 1) (cons (r/make-hit (r/hit-score key) id p) out)))))
+
+  ;; Query the graph with ef >= k and use the same optional id filter on level 0 as the C engine.
+  (def graph-find ((cfg c/AnnCfg) (g Graph) (rows (pvec AnnRow)) (q f32-vec) (qo i64) (k i64) (ef i64) (bm (? u8-vec)))
+      -> (list r/Hit)
+    (if (fx< (graph-entry g) 0) nil
+      (let* ((w (make-walk cfg rows g q qo bm (graph-unsorted g)))
+             (ep (descend w (graph-max-layer g) 0 (position-hit w (graph-entry g)))))
+        (limit-hits rows (r/topk-best (search-layer w 0 (larger ef k) ep) k) k nil)))))
