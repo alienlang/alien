@@ -28,15 +28,11 @@
         (cons "gaps-src" (list "tests/ml_mobile/w7_compiler_gaps.aln"))
         (cons "vec-gen" (list "tests/ml_mobile/test_kernels_bitexact.aln"))
         (cons "fenv" (list "tests/ml_mobile/harness/fenv_hostile.aln"))
-        (cons "hosted-srcs" (list "tests/ml_mobile/w7_bridge.c"))
-        (cons "a64-main" (list "tests/ml_mobile/w7_bridge.c"))
         (cons "harness-aln" (list "tests/ml_mobile/harness/rt_w7_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
+        (cons "clock" (list "tests/ml_mobile/harness/rt_clock.aln"))
         (cons "wasm-driver" (list "tests/ml_mobile/harness/w7_wasm_shim.mjs"))))
-
-;; Return the file list for input group g.
-(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
 
 ;; Return the single file path for input group g.
 (def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
@@ -359,6 +355,10 @@
                           (cat " rc=" (cat (str (at rb 0)) (cat " stderr=" (at rb 2)))))))
           1)))))
 
+;; Linker flags for the names under which rt_w7_harness.aln calls the library's own lifecycle entries.
+(def- lib-names () -> (list str)
+  (list "--defsym=w7_lib_init=alien_lib_init" "--defsym=w7_lib_shutdown=alien_lib_shutdown"))
+
 ;; Compile Pure-Alien rt_w7_harness.aln for target tgt into out; returns 0 on success.
 (def- compile-w7-aln ((tgt str) (out str)) -> i64 (!io !fs-ro !exec)
   (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
@@ -371,8 +371,8 @@
                   (bad-cases (list (pair str str))) (cc str) (tag str) (bench bool)) -> i64 (!io !fs-ro !exec)
   (let* ((bin (cat dir (cat "/w7_x64_" tag)))
          (flags (tc/prod-flags))
-         (c-srcs (append (inputs-of "hosted-srcs")
-                         (list "ext/ml_mobile/ampk_tiers.c"
+         (c-srcs (cons (cat "-Wl," (string-join (lib-names) ","))
+                       (list "ext/ml_mobile/ampk_tiers.c"
                                "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_fenv.c")))
          (e10r (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir))
          (c (if (fx= (at (car e10r) 0) 0)
@@ -420,7 +420,7 @@
 (def- cc-a64-obj ((cl str) (src str) (isa str) (extra (list str)) (out str)) -> i64 (!io !fs-ro !exec)
   (let* ((flags (append (tc/prod-flags) (list "--target=aarch64-linux-gnu"
                                               "-ffreestanding" "-fno-stack-protector" "-nostdlibinc"
-                                              "-DAMPK_NOLIBC" isa "-c")))
+                                              isa "-c")))
          (r (sh/exec-cmd (cons cl (append flags (append extra (list src "-o" out)))) "")))
     (if (fx= (at r 0) 0)
       0
@@ -439,12 +439,11 @@
       ((null qemu)
        (tc/skip "w7 aarch64 qemu parity+bench: qemu-aarch64 not found"))
       (t
-       (let* ((o-h (cat dir "/a64_h.o")) (o-hx (tc/fenv-obj (input-of "fenv") "aarch64-linux" dir)) (o-al (cat dir "/a64_al.o"))
+       (let* ((o-hx (tc/fenv-obj (input-of "fenv") "aarch64-linux" dir)) (o-al (cat dir "/a64_al.o"))
               (o-ne (cat dir "/a64_ne.o"))
               (o-dp (cat dir "/a64_dp.o")) (o-i8 (cat dir "/a64_i8.o"))
               (o-ti (cat dir "/a64_ti.o")) (o-cp (cat dir "/a64_cp.o")) (o-fe (cat dir "/a64_fe.o"))
-              (cf (+ (+ (cc-a64-obj cl (input-of "a64-main") "-march=armv8-a" nil o-h)
-                        (compile-w7-aln "aarch64-linux" o-al))
+              (cf (+ (compile-w7-aln "aarch64-linux" o-al)
                      (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_neon.c" "-march=armv8-a" nil o-ne)
                         (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_dotprod.c" "-march=armv8.2-a+dotprod" nil o-dp)
                            (cc-a64-obj cl "ext/ml_mobile/ampk_tier_i8mm.c" "-march=armv8.2-a+dotprod+i8mm" nil o-i8)))))
@@ -457,10 +456,11 @@
            (let* ((elf (cat dir "/w7_a64.elf"))
                   (elf-dp (cat dir "/w7_a64_dp.elf"))
                   (leaves (append (tc/nolibc-objs (input-of "mem") (input-of "io") dir)
+                                  (list (tc/leaf-obj (input-of "clock") "aarch64-linux" dir (list "--allow-syscall")))
                                   (cdr (tc/build-e10-leaves-pfx "aarch64-none" "scalar" dir "w7a64_"))))
-                  (lk (sh/exec-cmd (append (list lld "-static" "-o" elf o-h o-hx o-al o-ne o-dp
+                  (lk (sh/exec-cmd (append (list lld "-static") (lib-names) (list "-o" elf o-hx o-al o-ne o-dp
                                                  o-i8 o-ti o-cp o-fe lib-obj) leaves) ""))
-                  (lk-dp (sh/exec-cmd (append (list lld "-static" "-o" elf-dp o-h o-hx o-al o-ne o-dp
+                  (lk-dp (sh/exec-cmd (append (list lld "-static") (lib-names) (list "-o" elf-dp o-hx o-al o-ne o-dp
                                                     o-i8 o-ti o-cp o-fe dp-obj) leaves) "")))
              (if (or (not (fx= (at lk 0) 0)) (not (fx= (at lk-dp 0) 0)))
                (progn (print-err (cat "[FAIL] w7 aarch64 link: " (cat (at lk 2) (at lk-dp 2)))) 1)

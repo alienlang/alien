@@ -2,18 +2,40 @@
 ;;; for Pure-Alien CPU dispatch test (tests/ml_mobile/harness/rt_dispatch_core.aln).
 
 (import rt_dispatch_core :as dc)
-(import rt_io :only (x-buf-alloc x-buf-free))
+(import rt_io :only (x-buf-alloc x-buf-free x-read-file x-file-free))
 (import rt_out :only (x-puts))
 
-;; Native CLI entrypoint: dispatch_test EXPECTED_TIER [DOTPROD I8MM].
-(def xa-cli-main () -> i64 (!io !ffi)
-  (let* ((argv (sys-argv))
-         (n (len argv)))
-    (cond
-      ((fx= n 2) (dc/run-dispatch-test x-buf-alloc x-buf-free 8 (at argv 1) nil 0 0))
-      ((fx= n 4)
-       (let* ((a2 (at argv 2)) (a3 (at argv 3))
-              (dp (if (and (fx> (len a2) 0) (fx= (byte a2 0) 49)) 1 0))
-              (i8 (if (and (fx> (len a3) 0) (fx= (byte a3 0) 49)) 1 0)))
-         (dc/run-dispatch-test x-buf-alloc x-buf-free 8 (at argv 1) t dp i8)))
-      (t (x-puts 2 "usage: dispatch_test EXPECTED_TIER [DOTPROD I8MM]\n") 2))))
+;; ampk_cpu_features is two unsigned ints. SysV x86-64 and AAPCS64 pass and return the 8 bytes in one register, dotprod low.
+(extern-c c-detect "ampk_cpu_detect" () -> u64)
+(extern-c c-from-hwcap "ampk_cpu_from_hwcap" ((hwcap u64) (hwcap2 u64)) -> u64)
+(extern-c c-select "ampk_select_tier" ((f u64)) -> c-ptr)
+(extern-c c-supported "ampk_tier_supported" ((tier c-ptr) (f u64)) -> i32)
+
+;; The features of a mask, through the AMPK_HWCAP_ASIMDDP and AMPK_HWCAP2_I8MM bits (pinned in mlm_abi_pins.aln).
+(def- features ((mask i64)) -> int !ffi
+  (c-from-hwcap (if (fx= (fxand mask 1) 0) 0 1048576) (if (fx= (fxand mask 2) 0) 0 8192)))
+
+(def- detect-mask () -> i64 !ffi
+  (let ((f (c-detect))) (fxor (if (= (mod f 4294967296) 0) 0 1) (if (< f 4294967296) 0 2))))
+
+(def- select-mask ((mask i64)) -> int !ffi (c-select (if (fx< mask 0) (c-detect) (features mask))))
+
+(def- supported-mask ((tier int) (mask i64)) -> i64 !ffi (c-supported tier (features mask)))
+
+;; The text of file path, or "".
+(def- file-text ((path str)) -> str (!io !fs !ffi)
+  (let* ((box (x-buf-alloc 8)) (n (if (= box 0) -1 (x-read-file path box))) (p (if (fx< n 0) 0 (ffi-read-ptr box 0)))
+         (text (if (= p 0) "" (ffi-read-str p n))))
+    (if (= p 0) nil (x-file-free p n))
+    (if (= box 0) nil (x-buf-free box 8))
+    text))
+
+;; Native CLI entrypoint: dispatch_test SYMBOLS EXPECTED_TIER [DOTPROD I8MM]. test_kernel_builds.aln writes SYMBOLS from the
+;; symbol table of this very executable.
+(def xa-cli-main () -> i64 (!io !fs !ffi)
+  (let* ((argv (sys-argv)) (n (len argv)) (feats (fx= n 5)))
+    (if (or (fx= n 3) feats)
+      (dc/run-dispatch-test x-buf-alloc x-buf-free 8 (detect-mask) select-mask supported-mask
+                            (file-text (at argv 1)) (at argv 2) feats
+                            (if (and feats (equal (at argv 3) "1")) 1 0) (if (and feats (equal (at argv 4) "1")) 1 0))
+      (progn (x-puts 2 "usage: dispatch_test SYMBOLS EXPECTED_TIER [DOTPROD I8MM]\n") 2))))

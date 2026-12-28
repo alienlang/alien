@@ -1,0 +1,34 @@
+;;; Symbol addresses of a linked test executable, for a harness that checks its own function pointers by name.
+
+(module common.mlm_symbols
+  (import elf :as elf)
+  (import macho :as macho)
+  (import result :as r)
+  (import sh :as sh)
+  (import str :as s)
+  (export write-symbols)
+
+  ;; "NAME ADDRESS" lines of the ampk_ symbols of an ELF symbol table, before acc.
+  (def- elf-lines ((syms (vec elf/ElfSym)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len syms)) acc
+      (let ((y (at syms i)))
+        (elf-lines syms (fx+ i 1)
+                   (if (s/starts-with (elf/elfsym-name y) "ampk_") (cons (cat (elf/elfsym-name y) " " (str (elf/elfsym-value y)) "\n") acc) acc)))))
+
+  ;; The same for a Mach-O symbol table, whose C names start with one more underscore.
+  (def- macho-lines ((syms (vec macho/MachoSym)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len syms)) acc
+      (let* ((y (at syms i)) (n (macho/machosym-name y)))
+        (macho-lines syms (fx+ i 1)
+                     (if (s/starts-with n "_ampk_") (cons (cat (sub n 1 (len n)) " " (str (macho/machosym-n-value y)) "\n") acc) acc)))))
+
+  ;; Write the symbols of executable bin to bin.syms; returns that path. An unreadable file yields no lines, which the
+  ;; dispatch test reports.
+  (def write-symbols ((bin str)) -> str (!fs !fs-ro)
+    (let* ((image (if (sh/file-p bin) (read-file bin) "")) (out (cat bin ".syms")))
+      (write-file out
+        (bytes-concat
+          (if (macho/macho-64-p image)
+            (match (macho/macho-parse image) ((r/Ok f) (macho-lines (macho/machofile-syms f) 0 nil)) ((r/Err e) nil))
+            (match (elf/elf-parse image) ((r/Ok f) (elf-lines (elf/elffile-symtab f) 0 nil)) ((r/Err e) nil)))))
+      out)))

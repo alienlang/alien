@@ -5,15 +5,16 @@
   (import san_probe :as sp)
   (import str :as s)
   (import kernels_pack :as kp)
+  (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
-  (export run-matrix run-sanitized run-ubsan-trap run-khv1-negatives run-aarch64 run-archive-vectors run-wasm run-hostile-native fresh-run-dir run-valgrind-kernels make-inputs)
+  (export run-matrix run-sanitized run-ubsan-trap run-khv1-negatives run-aarch64 run-archive-vectors run-wasm write-nan-records run-nan-records run-hostile-native fresh-run-dir run-valgrind-kernels make-inputs)
 
   ;; Sources for the native, freestanding and Wasm harness builds.
-  (struct HarnessInputs (hosted (list str)) (mem str) (io str) (nolibc (list str)) (wasm (list str)) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str))
+  (struct HarnessInputs (facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str))
 
   ;; Supply the paths resolved by the entry point from its suite input table.
-  (def make-inputs ((hosted (list str)) (mem str) (io str) (nolibc (list str)) (wasm (list str)) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str)) -> HarnessInputs
-    (make-HarnessInputs hosted mem io nolibc wasm native-aln wasm-aln wasm-driver fenv))
+  (def make-inputs ((facts str) (mem str) (io str) (wasm-region str) (native-aln str) (wasm-aln str) (wasm-driver str) (fenv str)) -> HarnessInputs
+    (make-HarnessInputs facts mem io wasm-region native-aln wasm-aln wasm-driver fenv))
 
   ;; Strip one trailing newline.
   (def- s-trim ((x str)) -> str
@@ -24,9 +25,14 @@
     (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
           "ext/ml_mobile/ampk_cpu.c"))
 
-  ;; The C sources of the hosted harness, the FP wrapper and DotProd objects excluded.
-  (def- harness-srcs ((inputs HarnessInputs)) -> (list str)
-    (append (kernel-srcs) (HarnessInputs-hosted inputs)))
+  ;; The inputs of the hosted harness, the FP wrapper and DotProd objects excluded.
+  (def- harness-srcs ((inputs HarnessInputs) (dir str)) -> (list str) (!io !fs !exec)
+    (append (kernel-srcs) (bridge-inputs inputs (tc/host-alien-target) dir)))
+
+  ;; What every native harness links besides the executor: the typed calls for UBSan, the header-only operations of
+  ;; ampk_math.h, and the target facts of rt_tier_calls.aln.
+  (def- bridge-inputs ((inputs HarnessInputs) (tgt str) (dir str)) -> (list str) (!fs !exec)
+    (list (cp/probe "typed" dir) (cp/probe "math" dir) (tc/leaf-obj (HarnessInputs-facts inputs) tgt dir nil)))
 
   ;; Compile Pure-Alien rt_kernels_harness.aln once per target per invocation into out (out lives in this run's
   ;; fresh mktemp scratch child, so an existing file can only be this invocation's own build); returns #(rc out err).
@@ -64,8 +70,8 @@
         (car e10r))))
 
   ;; Build the hosted harness from the usual sources.
-  (def- build-harness ((inputs HarnessInputs) (cc str) (extra (list str)) (dir str) (bin str)) -> (vec any) (!io !fs-ro !exec)
-    (build-harness-srcs inputs cc extra dir bin (harness-srcs inputs)))
+  (def- build-harness ((inputs HarnessInputs) (cc str) (extra (list str)) (dir str) (bin str)) -> (vec any) (!io !fs !fs-ro !exec)
+    (build-harness-srcs inputs cc extra dir bin (harness-srcs inputs dir)))
 
   ;; Run a built harness binary (argv prefix pre, then the vector file, then post) and report it under label.
   ;; vec-path is (vector file . success marker): the run passes only with exit 0, the marker (which names
@@ -85,7 +91,7 @@
 
   ;; The native compile matrix of one compiler, or a SKIP line when it is absent (or, for gcc, when it is really
   ;; clang, as on Apple platforms).
-  (def run-matrix ((inputs HarnessInputs) (name str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
+  (def run-matrix ((inputs HarnessInputs) (name str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((cc (sh/sys-which name)))
       (cond
         ((null cc) (tc/skip (cat "bit-exact kernels " (cat name (cat ": " (cat name " not found"))))))
@@ -94,7 +100,7 @@
         (t (run-opts inputs cc name opts dir vec-path)))))
 
   ;; One native build per optimization level, run for every tier this host's CPU supports.
-  (def- run-opts ((inputs HarnessInputs) (cc str) (name str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
+  (def- run-opts ((inputs HarnessInputs) (cc str) (name str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
     (if (null opts)
       0
       (let* ((tag (cat name (car opts)))
@@ -111,7 +117,7 @@
            (run-native-tiers tag c bin vec-path (cdr tiers)))))
 
   ;; Run the harness once under ASan and UBSan with the compiler san_probe proves can run them.
-  (def run-sanitized ((inputs HarnessInputs) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
+  (def run-sanitized ((inputs HarnessInputs) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
       (if (not (eq (car san) 'ok))
         (tc/skip (cat "bit-exact kernels ASan+UBSan: " (str (cdr san))))
@@ -148,7 +154,7 @@
                                  (build-harness inputs cl (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined")
                                                 dir bin)
                                  bin vec-path (tc/native-tiers))
-               (run-ubsan-mutant inputs cl dir vec-path))))))
+               (fx+ (run-nan-records (list bin) nil "trapping UBSan harness" dir) (run-ubsan-mutant inputs cl dir vec-path)))))))
 
   ;; Run the KHV1 binary harness (argv prefix + path + tail) on each malformed KHV1 file; must exit 2
   ;; with exact expected stderr. Returns failure count.
@@ -174,6 +180,28 @@
             " malformed KHV1 canaries (rc=2, exact stderr)"))))) 0)
         f)))
 
+  ;; Records whose operand or result is a signaling NaN, 0x7F802000, and for the results the same records with the quiet NaN
+  ;; that a conversion through f64 would make of it. A build must accept every record of the first file and refuse every
+  ;; record of the second.
+  (def write-nan-records ((dir str)) -> i64 (!io !fs)
+    (fx+ (kp/pack-kernel-lines (list "H2F 7c01 7f802000" "MAX 7f802000 3f800000 7f802000" "MIN 7f802000 3f800000 7f802000"
+                                     "F2H 7f802000 7e00") (cat dir "/nan-right.bin"))
+         (kp/pack-kernel-lines (list "H2F 7c01 7fc02000" "MAX 7f802000 3f800000 7fc02000" "MIN 7f802000 3f800000 7fc02000")
+                               (cat dir "/nan-wrong.bin"))))
+
+  ;; Run both files of write-nan-records through one harness (argv prefix, then the file, then tail); 0 on success.
+  (def run-nan-records ((prefix (list str)) (tail (list str)) (tag str) (dir str)) -> i64 (!io !exec)
+    (let ((r (sh/exec-cmd (append prefix (cons (cat dir "/nan-right.bin") tail)) ""))
+          (w (sh/exec-cmd (append prefix (cons (cat dir "/nan-wrong.bin") tail)) "")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] 4 kernel records bit-exact") (equal (at r 2) "")
+               (fx= (at w 0) 1)
+               (s/contains (at w 2) (cat "[FAIL] H2F record 1: got 7f802000 want 7fc02000\n"
+                                         "[FAIL] MAX record 2: got 7f802000 want 7fc02000\n"
+                                         "[FAIL] MIN record 3: got 7f802000 want 7fc02000\n")))
+        (progn (print (cat "[PASS] " tag " keeps signaling NaN words: 4 right records accepted, 3 quieted ones rejected")) 0)
+        (progn (print-err (cat "[FAIL] " tag " signaling NaN words: right rc=" (str (at r 0)) " " (at r 1) (at r 2)
+                               " wrong rc=" (str (at w 0)) " " (at w 1) (at w 2))) 1))))
+
   ;; Compile one AArch64 unit with its own architecture flag into obj: the result #(rc out err).
   (def- a64-obj ((cl str) (march str) (extra (list str)) (flags (list str)) (src str) (obj str)) -> (vec any) (!io !fs-ro
       !exec)
@@ -183,11 +211,11 @@
 
   ;; Build the freestanding AArch64 harness at opt (static, no libc; qemu runs it): the compile result. The
   ;; FP wrapper adds -frounding-math and the DotProd unit its own -march, as in Section 7.1.
-  (def- build-a64 ((inputs HarnessInputs) (cl str) (lld str) (opt str) (bin str)) -> (vec any) (!io !fs-ro !exec)
+  (def- build-a64 ((inputs HarnessInputs) (cl str) (lld str) (opt str) (bin str)) -> (vec any) (!io !fs !fs-ro !exec)
     (build-a64-with inputs cl lld (list opt) bin))
 
   ;; build-a64 with extra compile flags (an optimization level first, then for example trapping UBSan).
-  (def- build-a64-with ((inputs HarnessInputs) (cl str) (lld str) (flags (list str)) (bin str)) -> (vec any) (!io !fs-ro !exec)
+  (def- build-a64-with ((inputs HarnessInputs) (cl str) (lld str) (flags (list str)) (bin str)) -> (vec any) (!io !fs !fs-ro !exec)
     (let* ((fenv (cat bin "-fenv.o"))
            (dp (cat bin "-dotprod.o"))
            (i8 (cat bin "-i8mm.o"))
@@ -210,7 +238,8 @@
           (sh/exec-cmd (cons cl (append (tc/base-flags)
                                         (append (append (list "--target=aarch64-linux-gnu" "-march=armv8-a"
                                                               "-ffreestanding" "-fno-stack-protector") ldfl)
-                                                (append (kernel-srcs) (append (HarnessInputs-nolibc inputs) tail)))))
+                                                (append (kernel-srcs)
+                                                        (append (bridge-inputs inputs "aarch64-linux" (sh/dirname bin)) tail)))))
                        "")))))
 
   ;; The AArch64 tiers every harness run covers.
@@ -229,7 +258,7 @@
   ;; more at -O2 with a hostile caller environment, and at -O2 on the named CPU models (scalar and NEON on
   ;; cortex-a53, DotProd on cortex-a76), where an instruction outside a tier's features traps; or SKIP lines.
   (def run-aarch64 ((inputs HarnessInputs) (opts (list str)) (dir str) (vec-path (pair str str))
-                     (bad-cases (list (pair str (pair str str))))) -> i64 (!io !fs-ro !exec)
+                     (bad-cases (list (pair str (pair str str))))) -> i64 (!io !fs !fs-ro !exec)
     (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
       (cond
         ((null cl) (tc/skip "bit-exact kernels AArch64: clang not found"))
@@ -240,7 +269,8 @@
                        (fx+ (run-a64-tiers "clang-O2, hostile caller environment" (vec 0 "" "") (list qemu "-cpu" "max"
                            bin) vec-path
                                            (a64-tiers) (list "--hostile"))
-                            (run-khv1-negatives (list qemu "-cpu" "max" bin) nil "aarch64 qemu harness" bad-cases)))
+                            (fx+ (run-khv1-negatives (list qemu "-cpu" "max" bin) nil "aarch64 qemu harness" bad-cases)
+                                 (run-nan-records (list qemu "-cpu" "max" bin) nil "aarch64 qemu harness" dir))))
                   (fx+ (fx+ (run-a64-tiers "clang-O2 on cortex-a53 (no DotProd)" (vec 0 "" "") (list qemu "-cpu"
                       "cortex-a53" bin)
                                            vec-path (list "scalar" "neon") nil)
@@ -254,7 +284,7 @@
                                       vec-path (list "dotprod") nil))))))))
 
   ;; One AArch64 build and qemu run per optimization level.
-  (def- run-a64-opts ((inputs HarnessInputs) (cl str) (lld str) (qemu str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io
+  (def- run-a64-opts ((inputs HarnessInputs) (cl str) (lld str) (qemu str) (opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs
       !fs-ro !exec)
     (if (null opts)
       0
@@ -288,15 +318,14 @@
                       bin))))
                   (c (if (fx= (at b 0) 0)
                        (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "-O2")
-                                    (append (tc/host-isa nil) (append (HarnessInputs-hosted inputs) tail))))) "")
+                                    (append (tc/host-isa nil) (append (bridge-inputs inputs (tc/host-alien-target) dir) tail))))) "")
                        b)))
              (run-native-tiers "through libampk.a" c bin vec-path (tc/native-tiers)))))))
 
   ;; The sources of the wasm32 harness: every executor unit (no -frounding-math, which wasm32 rejects).
-  (def- wasm-srcs ((inputs HarnessInputs)) -> (list str)
-    (append (kernel-srcs) (append (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c"
-        "ext/ml_mobile/ampk_fenv.c")
-                                  (HarnessInputs-wasm inputs))))
+  (def- wasm-srcs ((dir str)) -> (list str) !fs
+    (append (kernel-srcs) (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_tier_i8mm.c"
+                                "ext/ml_mobile/ampk_fenv.c" (cp/probe "typed" dir) (cp/probe "math" dir))))
 
   ;; Compile each source for wasm32 at opt with extra ISA flags into dir; returns (objects . first failing result or nil).
   (def- wasm-objs-ext ((cl str) (opt str) (tag str) (extra (list str)) (relaxed bool) (srcs (list str)) (dir str) (acc
@@ -320,9 +349,11 @@
 
   ;; Build one wasm32 harness variant (scalar, simd128, or relaxed) at opt.
   (def- build-wasm-var ((inputs HarnessInputs) (cl str) (ld str) (opt str) (tag str) (extra (list str)) (relaxed bool) (dir str) (wasm str))
-    -> (vec any) (!io !fs-ro !exec)
-    (let* ((srcs (append (wasm-srcs inputs) (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_wasm_relaxed.c")))
-           (objs (wasm-objs-ext cl opt tag extra relaxed srcs dir (list (tc/wasm-mem-obj (HarnessInputs-mem inputs) dir) (tc/fenv-obj (HarnessInputs-fenv inputs) "wasm32-none" dir))))
+    -> (vec any) (!io !fs !fs-ro !exec)
+    (let* ((srcs (append (wasm-srcs dir) (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_tier_wasm_relaxed.c")))
+           (objs (wasm-objs-ext cl opt tag extra relaxed srcs dir
+                                (cons (tc/fenv-obj (HarnessInputs-fenv inputs) "wasm32-none" dir)
+                                      (tc/wasm-mem-objs (HarnessInputs-mem inputs) (HarnessInputs-wasm-region inputs) dir))))
            (err (cdr objs))
            (e10r (if (null err) (tc/build-e10-leaves-pfx "wasm32-none" "scalar" dir "khw32_") (cons err nil)))
            (lexp
@@ -332,18 +363,21 @@
                        " -z stack-size=262144 --gc-sections"
                        " --export=hx_wasm_buffer --export=hx_wasm_capacity"
                        " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
-                       " --export=hx_stack_low"
+                       " --export=__stack_low"
                        " --export=ampk_find_tier"
                        " --export=ampk_fenv_enter --export=ampk_fenv_leave --export=ampk_fenv_read"
                        " --export=hx_arch --export=hx_fenv_set --export=hx_ptr_width"
-                       " --export=hx_dot_qa --export=hx_dot_f32 --export=kh_scalar_op --export=__indirect_function_table"
+                       " --export=hx_dot_qa --export=hx_dot_f32 --export=__indirect_function_table"
                        " --export=hx_dot_l3 --export=hx_typed_calls --export=hx_quant --export=hx_dot_l1 --export=hx_dot_mt"
-                       " --export=kh_dot_f16 --export=kh_sum_op --export=kh_arsc --export=kh_rope"
-                       " --export=kh_silu_row --export=kh_simd4_quad --export=kh_store_f16"
+                       " --export=hx_f16_to_f32 --export=hx_f32_to_f16 --export=hx_fmax --export=hx_fmin"
+                       " --export=hx_relu --export=hx_exp_f32 --export=hx_silu_f32 --export=hx_dot_f16_f32"
+                       " --export=hx_sum_f32 --export=hx_sum_sq_f32 --export=hx_sum_sq_diff_f32"
+                       " --export=hx_attn_rescale_f32 --export=ampk_rope_head_f32 --export=ampk_silu_swiglu_row_f32"
+                       " --export=ampk_store_f16_row --export=hx_quad"
                        " --export=ampk_quant_a8_32_scalar --export=ampk_dot_q8_0_a8_32_scalar"
                        " --export=ampk_dot_q4_0_a8_32_scalar --export=ampk_dot_f32_scalar"
-                       " --export=ampk_math_e10_log_f32 --export=ampk_math_e10_log10_f32"
-                       " --export=ampk_math_e10_sqrt_f32 --export=ampk_math_e10_exp_f32")))))
+                       " --export=hx_math_e10_log_f32 --export=hx_math_e10_log10_f32"
+                       " --export=hx_math_e10_sqrt_f32 --export=hx_math_e10_exp_f32")))))
       (if (not (fx= (at (car e10r) 0) 0))
         (car e10r)
         (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp (list "-o" wasm)
@@ -393,8 +427,9 @@
                       (neg-eng (if (pairp engs) (car engs) nil))
                       (f-ng (if (null neg-eng)
                               0
-                              (run-khv1-negatives (list neg-eng (HarnessInputs-wasm-driver inputs) "--dual" w-s2 aw)
-                                                  (list "wasm_simd128") "wasm32 simd128 harness" bad-cases))))
+                              (let ((pre (list neg-eng (HarnessInputs-wasm-driver inputs) "--dual" w-s2 aw)) (post (list "wasm_simd128")))
+                                (fx+ (run-khv1-negatives pre post "wasm32 simd128 harness" bad-cases)
+                                     (run-nan-records pre post "wasm32 simd128 harness" dir))))))
                  (fx+ (fx+ f-sk f-op) (fx+ f-rp f-ng)))))))))
 
   ;; One wasm32 build per level across scalar, wasm_simd128 and wasm_relaxed, run under available engines.

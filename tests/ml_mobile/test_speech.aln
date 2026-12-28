@@ -55,11 +55,9 @@
 
 ;; Suite inputs table audited statically by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "harness" (list "tests/ml_mobile/runtime/speech_harness.c"))
-        (cons "rt-speech" (list "tests/ml_mobile/runtime/rt_speech_e2e.aln"))
+  (list (cons "rt-speech" (list "tests/ml_mobile/runtime/rt_speech_e2e.aln"))
         (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.als"))
         (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
-        (cons "a64-bridge" (list "tests/ml_mobile/harness/mlm_a64_bridge.c"))
         (cons "a64-aln" (list "tests/ml_mobile/harness/rt_speech_a64.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
@@ -77,7 +75,7 @@
 
 ;; Inputs the runner module needs, resolved where hygiene audits the table.
 (def- runner-inputs () -> (list (pair str (list str)))
-  (list (cons "a64-bridge" (list (input-of "a64-bridge"))) (cons "a64-aln" (list (input-of "a64-aln"))) (cons "mem" (list (input-of "mem"))) (cons "io" (list (input-of "io"))) (cons "loader" (list (input-of "loader"))) (cons "rt-e2e" (list (input-of "rt-e2e"))) (cons "rt-mod" (list (input-of "rt-mod"))) (cons "open-native" (list (input-of "open-native")))))
+  (list (cons "a64-aln" (list (input-of "a64-aln"))) (cons "mem" (list (input-of "mem"))) (cons "io" (list (input-of "io"))) (cons "loader" (list (input-of "loader"))) (cons "rt-e2e" (list (input-of "rt-e2e"))) (cons "rt-mod" (list (input-of "rt-mod"))) (cons "open-native" (list (input-of "open-native")))))
 
 (def- run-cli () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv)))
@@ -99,7 +97,7 @@
                                          (fx+ (b/check-speech-hostile)
                                   (fx+ (a/check-whisper-stream-file dir) (b/check-pack-io-common-guards dir))))))))
              (rc-h (shost/check-speech-header-constants (input-of "rt-speech")))
-             (is-linux (equal (car (tc/host-os-arch)) "Linux"))
+             (gap (tc/audit-gap))
              (cl-opt (or (sh/sys-which "clang") (sh/sys-which "cc")))
              (gcc-raw (sh/sys-which "gcc"))
              (gcc-opt (if (and (not (null gcc-raw)) (not (s/contains (at (sh/exec-cmd (list gcc-raw "--version") "") 1)
@@ -132,22 +130,18 @@
                           (cat "[PASS-WITH-SKIPS] speech: all executed differential, Whisper, VAD,"
                                " AArch64 and Wasm checks passed (")
                                   (cat (str (tc/skips-of tot)) " skipped check(s) above are NOT verified)"))) 0))))
-                 (t (let* ((b-cl (shost/build-speech-hosted cl "-O2" nil is-linux (input-of "harness") (input-of
-                     "interpose") rt-obj dir "clang"))
+                 (t (let* ((b-cl (shost/build-speech-hosted cl "-O2" nil (if (null gap) (input-of "interpose") nil)
+                                                             rt-obj dir "clang"))
                            (b-ub (shost/build-speech-hosted cl "-O2" (list "-fsanitize=undefined"
-                               "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil (input-of "harness")
-                               (input-of "interpose") rt-obj dir "ubsan"))
-                           (b-gc (if (null gcc-opt) (cons nil "") (shost/build-speech-hosted gcc-opt "-O2" nil nil
-                               (input-of "harness") (input-of "interpose") rt-obj dir "gcc"))))
+                               "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined") nil rt-obj dir "ubsan"))
+                           (b-gc (if (null gcc-opt) (cons nil "") (shost/build-speech-hosted gcc-opt "-O2" nil nil rt-obj dir "gcc"))))
                       (if (or (not (car b-cl)) (not (car b-ub)) (and (not (null gcc-opt)) (not (car b-gc))))
                         1
                         (let* ((e-cl (cdr b-cl))
                                (e-ub (cdr b-ub))
                                (e-gc (cdr b-gc))
-                               (rc (shost/run-core-checks dir e-cl e-ub e-gc (car b-gc) is-linux cl (input-of "harness")
-                                   rt-obj (input-of "whisper-s") (input-of "ops-speech")))
-                               (rw (shost/run-whisper-matrix dir e-cl e-ub e-gc (car b-gc) full cl (input-of "harness")
-                                   rt-obj is-linux))
+                               (rc (shost/run-core-checks dir e-cl e-ub e-gc (car b-gc) gap cl rt-obj (input-of "whisper-s") (input-of "ops-speech")))
+                               (rw (shost/run-whisper-matrix dir e-cl e-ub e-gc (car b-gc) full cl rt-obj (null gap)))
                                (ws (cdr rw))
                                (s-en (at ws 0)) (f-en (at ws 1)) (s-mu (at ws 2)) (f-mu (at ws 3))
                                (v100 (car (cdr rc))) (vfnv (cdr (cdr rc)))

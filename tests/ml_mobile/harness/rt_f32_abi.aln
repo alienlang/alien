@@ -1,0 +1,13 @@
+;;; tests/ml_mobile/harness/rt_f32_abi.aln -- C float arguments and results as binary32 words, for native targets only.
+;;; Declare the C float f64 in the import. SysV x86-64 and AAPCS64 pass a float in the low half of the register that an f64
+;;; fills, so the word arrives and returns by integer moves alone. An f32 import converts between the formats, which quiets
+;;; a signaling NaN and obeys whatever rounding and flush mode a hostile test has installed.
+
+(module rt_f32_abi
+  (export arg word)
+
+  ;; The f64 whose low half is the binary32 word u.
+  (def arg ((u i64)) -> f64 (bits->f64 u))
+
+  ;; The binary32 word that a C function left in the low half of its result.
+  (def word ((r f64)) -> i64 (mod (f64->bits r) 4294967296)))

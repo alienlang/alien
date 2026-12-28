@@ -14,7 +14,7 @@
   ;; jni adds the rows that need jni.h.
   (struct Probe (target str) (lang str) (order str) (jni bool))
 
-  ;; A constant's value; a type's size; a field's offset and width; fields that share an exact C type; a function's exact C type; upper bounds on a type's size and alignment; a
+  ;; A constant's value; a type's size; a field's offset and width; fields, and functions, that share an exact C type; upper bounds on a type's size and alignment; a
   ;; nonzero constant; the byte order; the width of uintptr_t; and a section's largest size, its header plus
   ;; (entry bytes . entry count term) for each table.
   (data Row
@@ -22,7 +22,7 @@
     (Size (ty str) (bytes i64))
     (Field (ty str) (path str) (off i64) (width i64))
     (FieldTypes (ty str) (fields (list str)) (field-ty str))
-    (FnType (name str) (fn-ty str))
+    (FnTypes (fns (list str)) (fn-ty str))
     (MaxSize (ty str) (bytes i64))
     (MaxAlign (ty str) (bytes i64))
     (Nonzero (name str))
@@ -89,12 +89,12 @@
           "AMPK_OP_CROSS_KV 27 AMPK_OP_LSTM 29 AMPK_OP_IMAGE_NORM 30 AMPK_OP_PATCH_EMBED 31 AMPK_OP_CLS_PREPEND 32"
           "AMPK_OP_POOL 33 AMPK_OP_L2_NORM 34 AMPK_OPF_QUANT_A8_32 1 AMPK_OPF_BIAS 4 AMPK_OPF_CONV_PAD1 16"
           "AMPK_OPF_PAD_ZERO_R 16 AMPK_MTL_MAX_REDUCTION 1048576 AMPK_MTL_MAX_HEAD_DIM 256"
-          "AMPK_MTL_REJ_UNSUPPORTED_OP 8 AMPK_MTL_REJ_REDUCTION_LEN 10"))
+          "AMPK_MTL_REJ_UNSUPPORTED_OP 8 AMPK_MTL_REJ_REDUCTION_LEN 10 AMPK_HWCAP_ASIMDDP 1048576 AMPK_HWCAP2_I8MM 8192"))
 
   ;; Layouts with no pointer or size_t, equal on every target.
   (def- fixed-structs () -> (list (pair str str))
     (list (cons "ampk_diag" "16 check 0 4 where 8 8") (cons "ampk_section" "32 offset 8 8 size 16 8")
-          (cons "ampk_fenv_saved" "16 control 0 8 status 8 8")
+          (cons "ampk_fenv_saved" "16 control 0 8 status 8 8") (cons "ampk_cpu_features" "8 dotprod 0 4 i8mm 4 4")
           (cons "ampk_trie_node" "16 first_child 0 4 child_count 4 4 token_id 8 4 edge_byte 12 1 tok_flags 13 1")
           (cons "ampk_sampling"
                 "48 temperature 0 8 top_k 8 4 top_p 16 8 min_p 24 8 repetition_penalty 32 8 seed 40 8")
@@ -196,6 +196,11 @@
     (list (FieldTypes "ampk_fenv_saved" (list "control" "status") "uint64_t")
           (FieldTypes "ampk_tier" (list "quant_a8_32" "quant_a8_256")
                       "size_t (*)(const float *, size_t, uint8_t *)")
+          (FieldTypes "ampk_tier" (list "dot_f32") "float (*)(const float *, const float *, size_t)")
+          (FieldTypes "ampk_tier" (list "dot_q8_0" "dot_q4_0" "dot_q4_k" "dot_q6_k")
+                      "float (*)(const uint8_t *, const uint8_t *, size_t)")
+          (FieldTypes "ampk_tier" (list "dot_q4_k_l3" "dot_q6_k_l3")
+                      "float (*)(const uint8_t *, const uint8_t *, const uint8_t *, size_t)")
           (FieldTypes "ampk_tier" (list "dot_q8_0_l1" "dot_q4_0_l1")
                       "size_t (*)(const uint8_t *, const uint8_t *, const uint8_t *, size_t, float *)")
           (FieldTypes "ampk_tier" (list "dot_q8_0_l1_mt" "dot_q4_0_l1_mt" "dot_q8_0_l2" "dot_q4_0_l2")
@@ -215,15 +220,40 @@
   ;; Exact signatures of the public entry points the timing adapter declares as extern-c. The adapter
   ;; passes every struct by pointer, so a changed parameter or return type would otherwise link cleanly
   ;; and fail only where a trial happened to notice.
-  (def- fn-rows () -> (list Row)
-    (list (FnType "ampk_open_path" "int (*)(const char *, const ampk_open_opts *, ampk_model **, ampk_err *)")
-          (FnType "ampk_sample" "int (*)(ampk_model *, const ampk_sampling *, int32_t *, ampk_err *)")
-          (FnType "ampk_prefill" "int (*)(ampk_model *, const int32_t *, int32_t, ampk_err *)")
-          (FnType "ampk_append" "int (*)(ampk_model *, int32_t, ampk_err *)")
-          (FnType "ampk_reset" "int (*)(ampk_model *, int32_t, ampk_err *)")
-          (FnType "ampk_logits" "const float *(*)(const ampk_model *, int32_t *)")
-          (FnType "ampk_metal_active_profile" "uint32_t (*)(const ampk_model *)")
-          (FnType "ampk_close" "void (*)(ampk_model *)")))
+  (def- adapter-rows () -> (list Row)
+    (list (FnTypes (list "ampk_open_path") "int (*)(const char *, const ampk_open_opts *, ampk_model **, ampk_err *)")
+          (FnTypes (list "ampk_sample") "int (*)(ampk_model *, const ampk_sampling *, int32_t *, ampk_err *)")
+          (FnTypes (list "ampk_prefill") "int (*)(ampk_model *, const int32_t *, int32_t, ampk_err *)")
+          (FnTypes (list "ampk_append") "int (*)(ampk_model *, int32_t, ampk_err *)")
+          (FnTypes (list "ampk_reset") "int (*)(ampk_model *, int32_t, ampk_err *)")
+          (FnTypes (list "ampk_logits") "const float *(*)(const ampk_model *, int32_t *)")
+          (FnTypes (list "ampk_metal_active_profile") "uint32_t (*)(const ampk_model *)")
+          (FnTypes (list "ampk_close") "void (*)(ampk_model *)")))
+
+  ;; Exact types of functions with a float, a size_t or a struct among their arguments and results that Alien imports,
+  ;; spelling them by register class, or that a probe of mlm_c_probes.aln calls for it. The static functions of ampk_meta_tail.h are C only.
+  (def- fn-rows ((lang str)) -> (list Row)
+    (let ((rows (list
+            (FnTypes (list "ampk_cpu_detect") "ampk_cpu_features (*)(void)")
+            (FnTypes (list "ampk_cpu_from_hwcap") "ampk_cpu_features (*)(unsigned long, unsigned long)")
+            (FnTypes (list "ampk_select_tier") "const ampk_tier *(*)(ampk_cpu_features)")
+            (FnTypes (list "ampk_tier_supported") "int (*)(const ampk_tier *, ampk_cpu_features)")
+            (FnTypes (list "ampk_f16_to_f32") "float (*)(uint16_t)") (FnTypes (list "ampk_f32_to_f16") "uint16_t (*)(float)")
+            (FnTypes (list "ampk_fmax" "ampk_fmin" "ampk_expdiff_f32") "float (*)(float, float)")
+            (FnTypes (list "ampk_relu" "ampk_exp_f32" "ampk_silu_f32") "float (*)(float)")
+            (FnTypes (list "ampk_dot_f16_f32") "float (*)(const uint8_t *, const float *, size_t)")
+            (FnTypes (list "ampk_sum_f32" "ampk_sum_sq_f32") "float (*)(const float *, size_t)")
+            (FnTypes (list "ampk_sum_sq_diff_f32") "float (*)(const float *, float, size_t)")
+            (FnTypes (list "ampk_attn_rescale_f32") "void (*)(float *, const float *, float, float, uint32_t)")
+            (FnTypes (list "ampk_rope_head_f32")
+                     "void (*)(const float *, float *, const float *, const float *, uint32_t, uint32_t)")
+            (FnTypes (list "ampk_silu_swiglu_row_f32") "int (*)(const float *, const float *, float *, uint32_t)")
+            (FnTypes (list "ampk_store_f16_row") "int (*)(const float *, uint8_t *, uint32_t)")
+            (FnTypes (list "ampk_exec_cross_attn") "int (*)(const ampk_model *, const uint32_t *, uint32_t, float, uint32_t)"))))
+      (if (equal lang "c++") rows
+        (append (list (FnTypes (list "ampk_validate_meta_tail") "int (*)(const uint8_t *, uint64_t, uint32_t, uint32_t, ampk_err *)")
+                      (FnTypes (list "ampk_validate_loaded_sections") "int (*)(ampk_model *, uint8_t *, uint64_t, ampk_err *)"))
+                rows))))
 
   ;; Storage that Alien sizes by an upper bound, and the three largest sections.
   (def- bound-rows () -> (list Row)
@@ -265,7 +295,7 @@
     (let ((wasm (equal (probe-target p) "wasm32")) (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (if (equal (probe-order p) "ampk_numerics.h") status
         (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (runtime-consts)) " "))
-                                   (append (wire-rows) (append (type-rows) (append (fn-rows) (append (bound-rows) status))))))
+                                   (append (wire-rows) (append (type-rows) (append (adapter-rows) (append (fn-rows (probe-lang p)) (append (bound-rows) status)))))))
                (common (struct-rows (fixed-structs)
                                     (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)
                                                (cons (PointerBits (if wasm 32 64)) (cons (Size "uintptr_t" (if wasm 4 8)) consts)))))
@@ -280,15 +310,15 @@
   (def- table-terms ((ts (list (pair i64 str)))) -> str
     (if (null ts) "" (cat " + " (str (car (car ts))) " * " (cdr (car ts)) (table-terms (cdr ts)))))
 
-  ;; Exact-type terms for fields, joined so one negated row still has to fail as a whole.
-  (def- type-terms ((ty str) (fields (list str)) (field-ty str) (lang str)) -> str
-    (if (null fields)
+  ;; Exact-type terms for the C expressions pre + name, joined so one negated row still has to fail as a whole.
+  (def- type-terms ((pre str) (names (list str)) (want str) (lang str)) -> str
+    (if (null names)
       "1"
-      (let ((f (car fields)))
+      (let ((e (cat pre (car names))))
         (cat (if (equal lang "c++")
-               (cat "std::is_same<decltype(((" ty " *)0)->" f "), " field-ty ">::value")
-               (cat "__builtin_types_compatible_p(__typeof__(((" ty " *)0)->" f "), " field-ty ")"))
-             (if (null (cdr fields)) "" (cat " && " (type-terms ty (cdr fields) field-ty lang)))))))
+               (cat "std::is_same<decltype(" e "), " want ">::value")
+               (cat "__builtin_types_compatible_p(__typeof__(" e "), " want ")"))
+             (if (null (cdr names)) "" (cat " && " (type-terms pre (cdr names) want lang)))))))
 
   ;; One row as a C or C++ constant expression.
   (def- render-row ((r Row) (lang str)) -> str
@@ -297,11 +327,8 @@
       ((Size ty n) (cat "sizeof(" ty ") == " (str n)))
       ((Field ty path off w)
        (cat "offsetof(" ty ", " path ") == " (str off) " && sizeof(((" ty " *)0)->" path ") == " (str w)))
-      ((FieldTypes ty fields field-ty) (type-terms ty fields field-ty lang))
-      ((FnType name fn-ty)
-       (if (equal lang "c++")
-         (cat "std::is_same<decltype(&" name "), " fn-ty ">::value")
-         (cat "__builtin_types_compatible_p(__typeof__(&" name "), " fn-ty ")")))
+      ((FieldTypes ty fields field-ty) (type-terms (cat "((" ty " *)0)->") fields field-ty lang))
+      ((FnTypes fns fn-ty) (type-terms "&" fns fn-ty lang))
       ((MaxSize ty n) (cat "sizeof(" ty ") <= " (str n)))
       ((MaxAlign ty n) (cat (if (equal lang "c++") "alignof(" "_Alignof(") ty ") <= " (str n)))
       ((Nonzero name) (cat name " != 0"))
@@ -324,8 +351,9 @@
   ;; The headers of a probe after the C library's. C++ gives them C linkage, as the Metal bridges do.
   (def- headers ((p Probe)) -> (list str)
     (let ((hs (includes (if (equal (probe-order p) "ampk_numerics.h") (list "ampk_numerics.h")
-                          (list "ampk.h" "ampk_internal.h" "ampk_plan.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_math.h"
-                                "ampk_fenv.h" "ampk_metal.h" "ampk_metal_abi.h" "ampk_rt_internal.h")))))
+                          (append (list "ampk.h" "ampk_internal.h" "ampk_plan.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_math.h"
+                                        "ampk_fenv.h" "ampk_metal.h" "ampk_metal_abi.h" "ampk_rt_internal.h")
+                                  (if (equal (probe-lang p) "c++") nil (list "ampk_meta_tail.h")))))))
       (if (equal (probe-lang p) "c++") (append (cons "extern \"C\" {\n" hs) (list "}\n")) hs)))
 
   ;; The source text of a probe.

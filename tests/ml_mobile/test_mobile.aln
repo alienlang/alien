@@ -16,6 +16,7 @@
 (import result :as r)
 (import ml_mobile.ref_numerics :as rn)
 (import mlm_abi_check :as abi)
+(import mlm_c_probes :as cp)
 (import mlm_test_common :as tc)
 (import san_probe :as san)
 (import sh :as sh)
@@ -28,7 +29,6 @@
         (cons "jni-native" (list "ext/ml_mobile/ampk_jni_s.als"))
         (cons "jni-text" (list "examples/ml_mobile/android/ampk_jni_s.als"))
         (cons "jni-ctx" (list "tests/media/sdk_c_state.als"))
-        (cons "jni-test" (list "tests/ml_mobile/ampk_jni_test.c"))
         (cons "rt-jni" (list "tests/ml_mobile/runtime/rt_jni_test.aln"))
         (cons "mock-jni" (list "tests/ml_mobile/mock_jni/jni.h"))
         (cons "bench-ao" (list "bench/ml_mobile/ampk_adapter_only.aln"))
@@ -338,7 +338,7 @@
 (def- link-jni-bin ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs-ro !exec)
   (sh/exec-cmd (cons cc (append flags (if (host-darwin-p) nil (list "-no-pie"))
                                 (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
-                                      (input-of "jni-shim") (input-of "jni-test") rt-obj)
+                                      (input-of "jni-shim") rt-obj)
                                 (jni-leaf-objs (sh/dirname rt-obj)) (list liba)
                                 (tc/host-link-libs) (list "-lm" "-o" out-bin))) ""))
 
@@ -362,9 +362,9 @@
 (def- want-faults () -> str
   "JNI_FAULT_OK paths=7067 sha256=89af86818afd39178f4bac8343e4add7a232af3d64eaa1a32eaa51f1948236df")
 
-;; Link the bridge against the fault model and run every path. -rdynamic lets the model look up the C callbacks of
-;; ampk_jni_test.c, which it starts a thread with.
-(def- run-jni-faults ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs-ro !exec)
+;; Link the bridge against the fault model and run every path. -rdynamic lets the model look up the C functions of
+;; the "jni" probe, which it starts a thread with.
+(def- run-jni-faults ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs !fs-ro !exec)
   (let* ((bridge (cat out-bin ".o"))
          (c1 (sh/exec-cmd (cons cc (append flags (fault-defines (bridge-calls) nil)
                                            (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
@@ -372,7 +372,7 @@
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append flags (if (host-darwin-p) nil (list "-no-pie"))
                                              (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
-                                                   "-rdynamic" bridge (input-of "jni-test") rt-obj)
+                                                   "-rdynamic" bridge (cp/probe "jni" (sh/dirname rt-obj)) rt-obj)
                                              (jni-leaf-objs (sh/dirname rt-obj)) (list liba) (tc/host-link-libs)
                                              (list "-lm" "-o" out-bin))) "")
                c1)))
@@ -416,7 +416,7 @@
              (progn (print-err (cat "[FAIL] mobile jni valgrind: " (cat (at r1 2) (cat " | " (at r2 2))))) (cons 1 0))))))))
 
 ;; A probe can skip missing sanitizer runtimes, but a failed instrumented bridge is always fatal.
-(def- check-jni-sanitizers ((dir str) (rt-obj str) (liba str) (args (list str))) -> (pair i64 i64) (!io !fs-ro !exec)
+(def- check-jni-sanitizers ((dir str) (rt-obj str) (liba str) (args (list str))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let ((cc (san/san-cc-or-skip! 'asan-ubsan nil "mobile jni ASan+UBSan")))
     (if (null cc) (cons 0 1)
       (let* ((bin (cat dir "/jni_asan"))

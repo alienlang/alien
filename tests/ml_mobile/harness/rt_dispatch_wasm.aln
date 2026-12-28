@@ -4,9 +4,41 @@
 (import rt_dispatch_core :as dc)
 (import rt_wasm_alloc :as wa)
 
-;; Wasm32 entry called by wasm_harness.js --dual with NUL-terminated tier name pointer in shared memory.
+;; The Wasm32 C ABI passes ampk_cpu_features by address, and returns it through a first argument.
+(extern-c c-detect "ampk_cpu_detect" ((out c-ptr)) -> void)
+(extern-c c-from-hwcap "ampk_cpu_from_hwcap" ((out c-ptr) (hwcap u32) (hwcap2 u32)) -> void)
+(extern-c c-select "ampk_select_tier" ((f c-ptr)) -> c-ptr)
+(extern-c c-supported "ampk_tier_supported" ((tier c-ptr) (f c-ptr)) -> i32)
+(extern-c x-wasm-buf "hx_wasm_buffer" () -> c-ptr)
+
+;; Write the features of mask to f, or those that ampk_cpu_detect reports for -1. AMPK_HWCAP_ASIMDDP is 1048576 and
+;; AMPK_HWCAP2_I8MM is 8192 (pinned in mlm_abi_pins.aln).
+(def- fill-features ((f int) (mask i64)) -> i64 !ffi
+  (if (fx< mask 0)
+    (c-detect f)
+    (c-from-hwcap f (if (fx= (fxand mask 1) 0) 0 1048576) (if (fx= (fxand mask 2) 0) 0 8192)))
+  0)
+
+(def- detect-mask () -> i64 !ffi
+  (let ((f (wa/wasm-buf-alloc 8)))
+    (fill-features f -1)
+    (let ((m (fxor (if (fx= (ffi-read-u32 f 0) 0) 0 1) (if (fx= (ffi-read-u32 f 4) 0) 0 2)))) (wa/wasm-buf-free f 8) m)))
+
+(def- select-mask ((mask i64)) -> int !ffi
+  (let ((f (wa/wasm-buf-alloc 8)))
+    (fill-features f mask)
+    (let ((tier (c-select f))) (wa/wasm-buf-free f 8) tier)))
+
+(def- supported-mask ((tier int) (mask i64)) -> i64 !ffi
+  (let ((f (wa/wasm-buf-alloc 8)))
+    (fill-features f mask)
+    (let ((ok (c-supported tier f))) (wa/wasm-buf-free f 8) ok)))
+
+;; Wasm32 entry called by wasm_harness.js with the NUL-terminated tier name and flen bytes of symbols in shared memory.
 (def wasm-dispatch-run ((arg-ptr int) (flen i64)) -> i64 !ffi
-  (let ((s (ffi-read-cstr arg-ptr 255)))
-    (if (fx< flen -2) 2 (dc/run-dispatch-test wa/wasm-buf-alloc wa/wasm-buf-free 4 (if (null s) "" s) nil 0 0))))
+  (let ((want (ffi-read-cstr arg-ptr 255)))
+    (if (fx< flen 1) 2
+      (dc/run-dispatch-test wa/wasm-buf-alloc wa/wasm-buf-free 4 (detect-mask) select-mask supported-mask
+                            (ffi-read-str (x-wasm-buf) flen) (if (null want) "" want) nil 0 0))))
 
 (export-c "aln_wasm_run_arg" wasm-dispatch-run ((arg-ptr c-ptr) (flen i64)) -> i64)

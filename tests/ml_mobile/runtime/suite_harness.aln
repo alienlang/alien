@@ -6,6 +6,7 @@
   (import str :as s)
   (import ml_mobile.ampk_defs :as ad)
   (import ml_mobile.ampk_format :as af)
+  (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
   (export RtBins rtbins-aobj rtbins-main rtbins-main-ub rtbins-gcc rtbins-state rtbins-state-ub rtbins-hot
           build-runtime-bins check-runtime-constants check-tail-mirror check-state-hot-negatives
@@ -225,7 +226,8 @@
                      (check-neg-cmd "rt_kernel_unit bad arity" 2 "usage: rt_kernel_unit"
                                     (list ubin "--layout1" "extra")))))))
 
-  ;; Generate real media packages and link the measured guard against the production kernel archive.
+  ;; Generate real media packages and link the measured guard against the production kernel archive. The kill mode counts
+  ;; native blocks, so without the allocation wrappers only the default mode runs.
   (def- run-ffi-kill ((cc str) (tgt str) (dir str) (src str) (interpose str) (counts str)
                      (fixtures (list str))) -> i64 (!io !fs-ro !exec)
     (let* ((vision (cat dir "/guard-vision")) (speech (cat dir "/guard-speech"))
@@ -239,19 +241,22 @@
         ((not (fx= (at m 0) 0)) (print-err (cat "[FAIL] ffi guard archive: " (at m 1) (at m 2))) 1)
         ((not (and (car v) (car s))) 1)
         (else
-         (let* ((wrap (cons counts (ip/wrap-inputs interpose dir)))
+         (let* ((gap (tc/audit-gap))
+                (wrap (cons counts (if gap nil (ip/wrap-inputs interpose dir))))
                 (bin (build-one-alien-bin "rt_ffi_guard --acr" cc tgt (list "--acr") src
                        (cat dir "/rt_ffi_guard_acr.o") (cat dir "/rt_ffi_guard_acr")
                        (list (cat archive "/libampk.a")) wrap))
                 (pkg (cat dir "/synth_llama.ampk")))
            (if (equal bin "") 1
              (let ((normal (run-expect-marker "ffi guard --acr" "[PASS] ffi guard:" (list bin pkg)))
-                   (kills (run-expect-marker "ffi guard --acr kill" "[PASS] ffi guard kill:"
-                            (list bin "--kill" pkg (cat vision "/vis_sig_f16.ampk")
-                                  (cat speech "/whisper_en_f16kv.ampk") (cat speech "/vad_biased.ampk")))))
+                   (kills (if gap (cons t "")
+                            (run-expect-marker "ffi guard --acr kill" "[PASS] ffi guard kill:"
+                              (list bin "--kill" pkg (cat vision "/vis_sig_f16.ampk")
+                                    (cat speech "/whisper_en_f16kv.ampk") (cat speech "/vad_biased.ampk"))))))
                (if (car normal) (print (cat (cdr normal) " (--acr)")) nil)
-               (if (car kills) (print (cdr kills)) nil)
-               (count-failed-runs (list normal kills) 0))))))))
+               (if (and (null gap) (car kills)) (print (cdr kills)) nil)
+               (fx+ (count-failed-runs (list normal kills) 0)
+                    (if gap (tc/skip (cat "ffi guard kill: " gap)) 0)))))))))
 
   ;; Build both marshaling paths as shared-runtime exports on the native object target.
   (def- check-ffi-shared ((src str) (tgt str) (dir str)) -> i64 (!io !fs-ro !exec)
@@ -516,7 +521,7 @@
       (cons tot (cons sf sq))))
 
   ;; Run AArch64 freestanding E2E parity across scalar, neon, dotprod and i8mm under qemu-aarch64.
-  (def run-a64-e2e ((a64-src str) (bridge-src str) (mem-src str) (io-src str)
+  (def run-a64-e2e ((a64-src str) (mem-src str) (io-src str)
                      (open-native-src str) (metal-native-src str)
                      (llama-p str) (llama2-p str) (q8kv-p str) (kq3-p str) (g5f-p str) (g5q-p str)
                      (merge-p str) (ref-a str) (ref-b str) (ref-k str) (ref-g5f str) (ref-g5q str) (dir str))
@@ -564,7 +569,7 @@
                 (c3 (if (fx= (at (car e10r) 0) 0)
                       (let ((tail (append (cdr e10r) (tc/nolibc-objs mem-src io-src dir)
                                           (tc/runtime-leaves open-native-src "aarch64-linux" dir nil)
-                                          (list bridge-src
+                                          (list (cp/probe "meta" dir)
                                                 alno mobj m3obj dp i8 fenv "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld))
@@ -688,10 +693,10 @@
     (state-ub (pair bool str))
     (hot (pair bool str)))
 
-  ;; Build them all for `tgt`. A variant this host can't build has an empty path.
+  ;; Build them all for `tgt`. A variant this host can't build has an empty path, and so has the allocation audit unless `audits`.
   (def build-runtime-bins ((open-native-src str) (metal-native-src str) (main-src str) (state-src str) (hot-src str)
-                            (harness-src str) (pool-cb-src str) (interpose-src str) (counters-src str)
-                            (cl str) (gcc-opt (? str)) (tgt str) (is-linux bool) (dir str)) -> RtBins (!io !fs-ro !exec)
+                            (pool-cb-src str) (interpose-src str) (counters-src str)
+                            (cl str) (gcc-opt (? str)) (tgt str) (audits bool) (dir str)) -> RtBins (!io !fs !fs-ro !exec)
     (let* ((ub-extra (list "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fsanitize-trap=undefined"))
            (op-r (if (or (equal cl "") (equal tgt "")) (vec 0 "" "")
                    (tc/build-open-native-pair open-native-src metal-native-src tgt dir)))
@@ -703,10 +708,10 @@
            (sobj (if (or (equal cl "") (equal tgt "") (not op-ok)) ""
                    (compile-alien-obj "rt_runtime_state" "ffi,io,fs" state-src (cat dir
                        "/rt_runtime_state.o") tgt)))
-           (hobj (if (or (not is-linux) (equal cl "") (equal tgt "") (not op-ok)) ""
+           (hobj (if (or (not audits) (equal cl "") (equal tgt "") (not op-ok)) ""
                    (compile-alien-obj "rt_hot_alloc" "ffi,io,fs" hot-src (cat dir "/rt_hot_alloc.o")
                        tgt)))
-           (pa-srcs (if (equal sobj "") nil (list harness-src (tc/leaf-obj pool-cb-src tgt dir nil))))
+           (pa-srcs (if (equal sobj "") nil (list (cp/probe "pool" dir) (tc/leaf-obj pool-cb-src tgt dir nil))))
            (ba-cl (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" nil nil nil aobj dir
                "clang_o2")))
            (ba-ub (if (equal aobj "") (cons nil "") (build-alien-rt-harness cl "-O2" ub-extra nil nil aobj dir

@@ -24,20 +24,20 @@
   (extern-c x-logits "ampk_logits" ((m c-ptr) (out-v c-ptr)) -> c-ptr)
 
 
-  ;; Loader steps shared with ampk_open.c. The two a64_* entries forward to static functions in ampk_meta_tail.h.
+  ;; Loader steps shared with ampk_open.c. The two hx_ entries forward to static functions in ampk_meta_tail.h; they come from
+  ;; the "meta" probe of mlm_c_probes.aln.
   (extern-c x-validate-prefix "ampk_validate_prefix"
             ((pkg c-ptr) (n u64) (wasm32 i32) (pi c-ptr) (diag c-ptr)) -> i32)
   (extern-c x-compute-layout "ampk_compute_layout"
             ((pi c-ptr) (opts c-ptr) (r0 u64) (stack u64) (lay c-ptr) (binfo c-ptr) (err c-ptr)) -> i32)
-  (extern-c x-meta-tail "a64_validate_meta_tail"
+  (extern-c x-meta-tail "hx_meta_tail"
             ((tail c-ptr) (n u64) (vocab u32) (kind u32) (err c-ptr)) -> i32)
-  (extern-c x-loaded-sections "a64_validate_loaded_sections"
+  (extern-c x-loaded-sections "hx_loaded_sections"
             ((m c-ptr) (r1 c-ptr) (meta-end u64) (err c-ptr)) -> i32)
   (extern-c x-init-roles "ampk_init_roles" ((m c-ptr) (err c-ptr)) -> i32)
 
-  ;; Canonical tier symbols from mlm_a64_bridge.c, and the exported FP-environment entries. The
-  ;; saved pair is ampk_fenv_saved, whose offsets, widths and types mlm_abi_pins.aln pins.
-  (extern-c x-tier-canon "a64_tier_canon" ((kind i32)) -> c-ptr)
+  ;; The exported FP-environment entries. The saved pair is ampk_fenv_saved, whose offsets, widths and types
+  ;; mlm_abi_pins.aln pins. rt_dispatch_core.aln checks that ampk_find_tier returns each tier's own table.
   (extern-c x-fenv-read "ampk_fenv_read" ((control c-ptr) (status c-ptr)) -> void)
   (extern-c x-fenv-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
   (extern-c x-fenv-call "ampk_fenv_call" ((f (c-fn ((ctx c-ptr)) -> i32)) (ctx c-ptr)) -> i32)
@@ -110,15 +110,15 @@
         ((not (tier-slots-nonnull-p tr (list 8 16 24 40 48 56 64 72 80 96 104 112 120 128 136 144 168))) nil)
         ((equal want "scalar") t)
         (t
-         (let ((sc (x-tier-canon 0)))
+         (let ((sc (x-find-tier "scalar")))
            (cond
              ((or (= sc 0) (not (tier-slots-diff-p tr sc (list 8 16 168))) (not (tier-diff-l12-p tr sc))) nil)
              ((and (or (equal want "dotprod") (equal want "i8mm"))
-                   (let ((ne (x-tier-canon 1)))
+                   (let ((ne (x-find-tier "neon")))
                      (or (= ne 0) (= (ffi-read-ptr tr 32) 0) (not (tier-diff-l12-p tr ne)))))
               nil)
              ((equal want "i8mm")
-              (let ((dp (x-tier-canon 2)))
+              (let ((dp (x-find-tier "dotprod")))
                 (and (not (= dp 0)) (not (= tr dp))
                      (not (= (ffi-read-ptr tr 88) 0))
                      (not (= (ffi-read-ptr tr 152) 0))
@@ -134,10 +134,10 @@
 
   ;; Run name negative-path & partial-fallback self-checks on c-tier-valid (fails closed if any AArch64 tier is absent).
   (def c-tier-self-check () -> bool !ffi
-    (let ((sc (x-tier-canon 0))
-          (ne (x-tier-canon 1))
-          (dp (x-tier-canon 2))
-          (i8 (x-tier-canon 3)))
+    (let ((sc (x-find-tier "scalar"))
+          (ne (x-find-tier "neon"))
+          (dp (x-find-tier "dotprod"))
+          (i8 (x-find-tier "i8mm")))
       (if (or (= sc 0) (= ne 0) (= dp 0) (= i8 0)
               (not (c-tier-valid sc "scalar")) (not (c-tier-valid ne "neon"))
               (not (c-tier-valid dp "dotprod")) (not (c-tier-valid i8 "i8mm")))
@@ -275,7 +275,7 @@
         (progn (ffi-memcpy dst (ffi-ptr-add pkg (ffi-read-u64 s 8)) (ffi-read-u64 s 16)) dst))))
 
   ;; Bind the zeroed ampk_model m, which is also its slab base, and load its sections; returns region R1.
-  ;; Every ampk_model, ampk_prefix_info, ampk_section and ampk_layout offset is pinned in mlm_a64_bridge.c.
+  ;; Every ampk_model, ampk_prefix_info, ampk_section and ampk_layout offset is pinned in mlm_abi_pins.aln.
   (def- bind-model ((m int) (pkg int) (pi int) (lay int) (tr int)) -> int !ffi
     (let ((r1 (region m lay 24)))
       (ffi-write-i32 m 8 (ffi-read-u32 lay 288))

@@ -1,10 +1,11 @@
 ;;; Shared unit inventory, production flags and build helpers.
 (module kernel_builds.common
-  (export units base-flags mk-flags fails-of skips-of skip compile-alien-kobj host-arm-p resolve-cc host-os-arch host-isa host-dotprod native-tiers cold-unit-p file-bytes check-unit-lists)
+  (export units base-flags mk-flags fails-of skips-of skip compile-alien-kobj tier-call-inputs host-arm-p resolve-cc host-os-arch host-isa host-dotprod native-tiers cold-unit-p file-bytes check-unit-lists)
 
   (import sh :as sh)
   (import test_kernel_asm :as ka)
   (import str :as s)
+  (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
 
   ;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none).
@@ -42,8 +43,13 @@
   (def compile-alien-kobj ((tgt str) (src str) (out str)) -> (vec any) (!io !fs-ro !exec)
     (if (equal tgt "")
       (vec 1 "" "unsupported host alien target")
-      (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+      (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir" "--caps" "ffi,io,fs"
                          "--target" tgt "--file" src "--out-obj" out) "")))
+
+  ;; What a dispatch or guard test links for rt_tier_calls.aln: the typed calls, and the target facts of facts-src. Nil when
+  ;; tgt is "", so a host without an Alien target builds nothing. Every test of one target links the same inputs.
+  (def tier-call-inputs ((facts-src str) (tgt str) (dir str)) -> (list str) (!fs !exec)
+    (if (equal tgt "") nil (list (cp/probe "typed" dir) (tc/leaf-obj facts-src tgt dir nil))))
 
   ;; True on an AArch64 host (uname -m reports aarch64 or arm64).
   (def host-arm-p () -> bool (!io !fs-ro !exec)

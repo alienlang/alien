@@ -137,13 +137,13 @@
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
           "ext/ml_mobile/ampk_metal_meta.c")))
 
-;; The ml_mobile rt_runtime_state C sources (includes the pool-audit callback table and its Typed Alien-S leaves).
+;; The ml_mobile rt_runtime_state inputs, with the pool-audit callbacks and the C entries that give them a checked type.
 (def- mlm-rt-state-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime_harness.c" (sh/path-join wd "mlm_rt_pool_callbacks.o"))))
+  (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_probe_pool.c") (sh/path-join wd "mlm_rt_pool_callbacks.o"))))
 
 ;; The ml_mobile speech runtime units and Wave 5 speech harness (Section 10.2).
 (def- mlm-speech-srcs ((wd str)) -> (list str)
-  (append (mlm-rt-common-srcs wd) (list "tests/ml_mobile/runtime/speech_harness.c" (sh/path-join wd "mlm_rt_interpose.o"))))
+  (append (mlm-rt-common-srcs wd) (list (sh/path-join wd "mlm_rt_interpose.o"))))
 
 ;; The ml_mobile vision runtime units and Wave 6 vision harness (Section 10.2).
 (def- mlm-vision-srcs ((wd str)) -> (list str)
@@ -185,6 +185,11 @@
        (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-target) "-O2" "--verify-ir" "--allow-static-mut"
              "--file" "tests/ml_mobile/runtime/rt_interpose.aln" "--out-obj" (sh/path-join wd "mlm_rt_interpose.o"))
        nil nil 300))
+
+;; Job that writes mlm_probe_pool.c, the typed C entries of the pool-audit callbacks, into wd.
+(def- mlm-pool-probe-job ((wd str)) -> any
+  (vec "ml_mobile pool probe"
+       (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_runtime.aln" "--emit-pool-probe" wd) nil nil 300))
 
 ;; Compile job for the Typed Alien-S db_mobile leaf object <stem>.o built from src (shared across sanitizer tiers).
 (def- dbm-alien-s-spec ((wd str) (stem str) (src str)) -> any !exec
@@ -992,6 +997,7 @@
                                                   (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
                                                         (dbm-host-target)
                                                         (sh/path-join wd "mlm_ampk_ffi_state_s.o")) nil nil 300)
+                                             (mlm-pool-probe-job wd)
                                              (alien-s-leaf-job "ml_mobile rt_pool_callbacks.o build"
                                                "tests/ml_mobile/runtime/rt_pool_callbacks.aln"
                                                (sh/path-join wd "mlm_rt_pool_callbacks.o"))

@@ -1,4 +1,4 @@
-;;; tests/ml_mobile/runtime/rt_runtime_state.aln -- Native Alien FFI test harness retiring runtime_harness.c's
+;;; tests/ml_mobile/runtime/rt_runtime_state.aln -- Native Alien FFI test harness for
 ;;; --state (state machine transitions, NaN poisoning + partial-chunk & direct reset(0) recovery,
 ;;; ampk_verify_hash 1-bit tamper, seek/seq/FIFO framing, force_tier, backend/stub checks),
 ;;; --admission (budget, ceiling, double-subtraction, mid-flight cgroup limit, mapped B_cg, clean
@@ -6,7 +6,7 @@
 ;;; cursor near UINT32_MAX, stack/alignment/NULL-fn guards, exact seen-once & error propagation,
 ;;; idempotent destroy, and post-destroy fallback).
 ;;; Compiled natively with --strict-types --caps ffi,io,fs across x86-64-linux, aarch64-linux,
-;;; and aarch64-apple-darwin, linked against ext/ml_mobile/*.o + runtime_harness.c by
+;;; and aarch64-apple-darwin, linked against ext/ml_mobile/*.o + rt_pool_callbacks.aln by
 ;;; test_runtime.aln and tests/tooling/run_sanitizers_test.aln.
 
 (import ml_mobile.rt_native :as native)
@@ -65,7 +65,7 @@
 (extern-c c-pool-run-dyn "ampk_pool_run_dyn" ((pool c-ptr) (total u32) (fn c-ptr) (ctx c-ptr)) -> i32)
 (extern-c c-pool-destroy "ampk_pool_destroy" ((pool c-ptr)) -> void)
 (extern-c c-pool-audit-cb "mlm_pool_audit_cb" ((kind u32)) -> c-ptr)
-;; The pool-audit leaves behind those callbacks. The u64 types let a test put garbage above each uint32_t argument.
+;; The pool-audit leaves behind those callbacks, whose C entries are the "pool" probe of mlm_c_probes.aln. The u64 types let a test put garbage above each uint32_t argument.
 (extern-c x-huge "mlm_pool_huge" ((ctx c-ptr) (tid u64) (begin u64) (end u64)) -> i32)
 (extern-c x-noop "mlm_pool_noop" ((ctx c-ptr) (tid u64) (begin u64) (end u64)) -> i32)
 (extern-c x-exact "mlm_pool_exact" ((ctx c-ptr) (tid u64) (begin u64) (end u64)) -> i32)

@@ -1,6 +1,6 @@
 ;;; tests/ml_mobile/runtime/rt_pool_callbacks.aln -- Typed Alien-S worker callbacks for the pool audit in
 ;;; rt_runtime_state.aln (Section 7.4). Pool threads have no Alien thread context, so these leaves use no GC.
-;;; runtime_harness.c wraps each as an ampk_par_task_fn: int (void *ctx, uint32_t tid, uint32_t begin, uint32_t end).
+;;; The "pool" probe of mlm_c_probes.aln wraps each as an ampk_par_task_fn: int (void *ctx, uint32_t tid, uint32_t begin, uint32_t end).
 ;;; A uint32_t argument leaves the upper register half undefined, so each leaf masks begin and end first.
 
 ;; ctx is {u64 items, u64 calls, u64 total}: count calls, stop a runaway cursor and add this chunk's length.

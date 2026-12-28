@@ -1,0 +1,5 @@
+;;; Typed Alien-S target facts that rt_tier_calls.aln asks for on native targets: the pointer width, and the table base of a
+;;; kernel slot, which is 0 because a slot holds an address. On Wasm32 rt_wasm_region.aln gives the width and the host the base.
+
+(def hx_ptr_width () -> i64 (return 8))
+(def hx_fn_base () -> i64 (return 0))
