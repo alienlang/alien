@@ -1,0 +1,93 @@
+;;; Strip halo bounds and edge-dimension parallel parity checks for vision_regress.parallel.
+
+(module vision_regress.parallel_mods.strip_halos
+  (export test-strip-halo-and-choice check-edge-dim)
+  (import vision.vision :as vis)
+  (import vision.vision_core :as vc0)
+  (import vision_regress.common :only (assert! ok-g ok-cs fill-lcg cs-eq? ok-rg))
+
+  ;; Verifies shifted border-idx identity over all y in [y0-r, y1-1+r] for strip-halo-rows.
+  (def- check-halo-y ((y i64) (yend i64) (h i64) (sy0 i64) (sh i64) (border vis/BorderMode)) -> bool
+    (if (fx>= y yend) t
+      (let ((b0 (vc0/border-idx y h border))
+            (b1 (vc0/border-idx (fx- y sy0) sh border)))
+        (assert! (if (fx< b0 0) (fx< b1 0) (and (fx>= b1 0) (fx< b1 sh) (fx= (fx+ b1 sy0) b0)))
+                 "strip-halo-rows shifted border-idx bit-exact")
+        (check-halo-y (fx+ y 1) yend h sy0 sh border))))
+
+  ;; Tests strip-halo-rows across all strips of height h and radius r for one border mode.
+  (def- check-halo-strips ((ranges (vec (pair i64 i64))) (i i64) (n i64) (h i64) (r i64)
+                           (border vis/BorderMode)) -> bool
+    (if (fx>= i n) t
+      (let* ((rg (vec-ref ranges i)) (y0 (car rg)) (y1 (cdr rg))
+             (hr (vc0/strip-halo-rows y0 y1 h r border))
+             (sy0 (car hr)) (sy1 (cdr hr)) (sh (fx- sy1 sy0)))
+        (assert! (and (fx>= sy0 0) (fx< sy0 sy1) (fx<= sy1 h)) "strip-halo-rows valid bounds")
+        (check-halo-y (fx- y0 r) (fx+ y1 r) h sy0 sh border)
+        (check-halo-strips ranges (fx+ i 1) n h r border))))
+
+  ;; Unit tests for choose-par-strips (8 vs 16) and strip-halo-rows exactness across all 3 border modes and radii.
+  (def test-strip-halo-and-choice () -> bool
+    (assert! (fx= (vc0/choose-par-strips 2048 4194304 16 524288) 16) "2048x2048 -> 16 strips")
+    (assert! (fx= (vc0/choose-par-strips 1080 2073600 16 524288) 16) "1920x1080 -> 16 strips")
+    (assert! (fx= (vc0/choose-par-strips 1024 1048576 16 524288) 16) "1024x1024 -> 16 strips")
+    (assert! (fx= (vc0/choose-par-strips 512 524288 16 524288) 16) "1024x512 -> 16 strips")
+    (assert! (fx= (vc0/choose-par-strips 480 307200 16 524288) 8) "640x480 -> 8 strips")
+    (assert! (fx= (vc0/choose-par-strips 515 264195 16 524288) 8) "513x515 -> 8 strips")
+    (assert! (fx= (vc0/choose-par-strips 512 262144 16 524288) 8) "512x512 -> 8 strips")
+    (assert! (fx= (vc0/choose-par-strips 224 50176 16 524288) 8) "224x224 -> 8 strips")
+    (assert! (fx= (vc0/choose-par-strips 45 184365 16 524288) 8) "4097x45 -> 8 strips")
+    (let ((r10 (vc0/make-strip-ranges 10 4))
+          (r64 (vc0/make-strip-ranges 64 16))
+          (r1 (vc0/make-strip-ranges 1 8)))
+      (check-halo-strips r1 0 (vec-len r1) 1 5 'clamp)
+      (check-halo-strips r1 0 (vec-len r1) 1 5 'reflect)
+      (check-halo-strips r1 0 (vec-len r1) 1 5 'zero)
+      (check-halo-strips r10 0 (vec-len r10) 10 0 'reflect)
+      (check-halo-strips r10 0 (vec-len r10) 10 3 'reflect)
+      (check-halo-strips r10 0 (vec-len r10) 10 8 'reflect)
+      (check-halo-strips r10 0 (vec-len r10) 10 9 'reflect)
+      (check-halo-strips r10 0 (vec-len r10) 10 15 'reflect)
+      (check-halo-strips r64 0 (vec-len r64) 64 5 'clamp)
+      (check-halo-strips r64 0 (vec-len r64) 64 5 'reflect)
+      (check-halo-strips r64 0 (vec-len r64) 64 5 'zero)
+      (check-halo-strips r64 0 (vec-len r64) 64 35 'reflect)
+      (check-halo-strips r64 0 (vec-len r64) 64 70 'reflect))
+    t)
+
+  ;; Verifies seq == par bit-exactness on edge dimension (w x h) across all parallel vision kernels.
+  (def check-edge-dim ((w i64) (h i64) (seed i64)) -> bool
+    (let* ((px (fx* w h))
+           (g (vis/make-grayimg w h (fill-lcg (u8-vec-make px 0) 0 px seed)))
+           (rg (vis/make-rgbaimg w h (fill-lcg (u8-vec-make (fxshl px 2) 0) 0 (fxshl px 2) (fx+ seed 17))))
+           (aff (f64-vec-from-list (list 1.0 0.0 1.5 0.0 1.0 -0.5)))
+           (hom (f64-vec-from-list (list 1.02 0.01 1.0 -0.01 0.99 0.5 0.0001 0.0001 1.0)))
+           (dw (if (fx> w 1) (fx+ (fxshr w 1) 1) 1))
+           (dh (if (fx> h 1) (fx+ (fxshr h 1) 1) 1)))
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-gaussian-blur g 2.0 'reflect) "e-g-s")
+                                       (ok-g (vis/vision-gaussian-blur-par g 2.0 'reflect) "e-g-p")) "edge gauss")
+      (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-gaussian-blur-rgba rg 2.0 'reflect) "e-rg-s")
+                                       (ok-rg (vis/vision-gaussian-blur-rgba-par rg 2.0 'reflect) "e-rg-p")) "edge gauss rgba")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-box-blur g 4 'reflect) "e-b-s")
+                                       (ok-g (vis/vision-box-blur-par g 4 'reflect) "e-b-p")) "edge box reflect")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-box-blur g 4 'zero) "e-bz-s")
+                                       (ok-g (vis/vision-box-blur-par g 4 'zero) "e-bz-p")) "edge box zero")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-canny g 1.2 20.0 60.0) "e-cn-s")
+                                       (ok-g (vis/vision-canny-par g 1.2 20.0 60.0) "e-cn-p")) "edge canny")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-resize g dw dh 'lanczos3) "e-rz-s")
+                                       (ok-g (vis/vision-resize-par g dw dh 'lanczos3) "e-rz-p")) "edge resize")
+      (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-resize-rgba rg dw dh 'bicubic) "e-rr-s")
+                                       (ok-rg (vis/vision-resize-rgba-par rg dw dh 'bicubic) "e-rr-p")) "edge resize rgba")
+      (assert! (vis/vision-rgba-equal? (ok-rg (vis/vision-resize-rgba rg dw dh 'nearest) "e-rn-s")
+                                       (ok-rg (vis/vision-resize-rgba-par rg dw dh 'nearest) "e-rn-p")) "edge resize rgba nn")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-warp-affine g aff w h 'clamp) "e-wa-s")
+                                       (ok-g (vis/vision-warp-affine-par g aff w h 'clamp) "e-wa-p")) "edge warp affine")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-warp-perspective g hom w h 'zero) "e-wp-s")
+                                       (ok-g (vis/vision-warp-perspective-par g hom w h 'zero) "e-wp-p")) "edge warp persp")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-erode g 1) "e-e1-s")
+                                       (ok-g (vis/vision-erode-par g 1) "e-e1-p")) "edge erode r=1")
+      (assert! (vis/vision-gray-equal? (ok-g (vis/vision-dilate g 3) "e-d3-s")
+                                       (ok-g (vis/vision-dilate-par g 3) "e-d3-p")) "edge dilate r=3")
+      (assert! (cs-eq? (ok-cs (vis/vision-harris-corners g 1.2 0.04 1.0e-5) "e-h-s")
+                       (ok-cs (vis/vision-harris-corners-par g 1.2 0.04 1.0e-5) "e-h-p")) "edge harris")
+      t)))

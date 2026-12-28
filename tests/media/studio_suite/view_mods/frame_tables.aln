@@ -1,0 +1,106 @@
+;;; tests/media/studio_suite/view_mods/frame_tables.aln -- EXIF, label, crop, and decode-mode frame query tables.
+(module studio_suite.view_mods.frame_tables
+  (export exif-labels exif-cases each-label map-crops mode-cases)
+
+  (import studio_suite.view_mods.frame_queries :only (frame-q))
+
+  ;; Labels of EXIF orientations 0..9 (0 and 9 are not defined by EXIF).
+  (def exif-labels () -> (list str)
+    (list "0" "1 (Normal)" "2 (Flip H)" "3 (Rotate 180)" "4 (Flip V)" "5 (Transpose)" "6 (Rotate 90 CW)"
+          "7 (Transverse)" "8 (Rotate 270 CW)" "9"))
+
+  ;; Frame cases of orientations ori, ori+1, ... labelled ls: decoded and applied, decoded raw, and stored in a crop of
+  ;; a frame that decodes as orientation 1.
+  (def exif-cases ((ori i64) (ls (list str)) (acc (list (pair str (list (pair str str))))))
+      -> (list (pair str (list (pair str str))))
+    (if (null ls)
+      acc
+      (let* ((l (car ls))
+             (f (cat ",\"orientation\":" (str ori)))
+             (raw ",\"orientationApplied\":false")
+             (texts (lambda ((lbl str) (tag str) (applied str)) -> (list (pair str str))
+                      (list (cons "meta-exif" (cat lbl tag))
+                            (cons "exif-detail" (cat "Detected orientation: " lbl " | Applied: " applied))))))
+        (exif-cases (fx+ ori 1) (cdr ls)
+          (append
+            (list (cons (frame-q "" f "") (texts l " [Applied]" "Yes")) (cons (frame-q "" (cat f raw) "") (texts l " [Raw]" "No"))
+                  (cons (frame-q f (cat ",\"orientation\":1" raw) ",\"mode\":3,\"crop\":\"tl50\"")
+                        (if (fx> ori 1) (texts l " (Stored orientation)" "No (Stored orientation)")
+                            (texts "1 (Normal)" " [Raw]" "No"))))
+            acc)))))
+
+  ;; Frame cases f(i, label) for i, i+1, ... over labels ls.
+  (def each-label ((i i64) (ls (list str)) (f (fn (i64 str) (pair str (list (pair str str)))))
+                   (acc (list (pair str (list (pair str str)))))) -> (list (pair str (list (pair str str))))
+    (if (null ls) acc (each-label (fx+ i 1) (cdr ls) f (cons (f i (car ls)) acc))))
+
+  ;; Crop frame cases of (preset id as JSON string content . name) pairs ps.
+  (def map-crops ((ps (list (pair str str))) (acc (list (pair str (list (pair str str))))))
+      -> (list (pair str (list (pair str str))))
+    (if (null ps)
+      acc
+      (map-crops (cdr ps)
+        (cons (cons (frame-q "" "" (cat ",\"mode\":3,\"crop\":\"" (car (car ps)) "\""))
+                    (list (cons "meta-mode" (cat (cdr (car ps)) " (Stored orientation)")))) acc))))
+
+  ;; Frame queries of each decode mode with the texts they must contain, as (query texts).
+  (def mode-cases () -> (list (pair str (list (pair str str))))
+    (list
+      (cons (frame-q "" "" ",\"exif\":10,\"icc\":20,\"xmp\":3000,\"total\":3030")
+            (list (cons "meta-exif-bytes" "10 B") (cons "meta-icc-bytes" "20 B") (cons "meta-xmp-bytes" "2.9 KiB")
+                  (cons "meta-summary-badge" "3.0 KiB")))
+      (cons (frame-q ",\"width\":0,\"height\":0,\"channels\":0,\"format\":0,\"orientation\":0"
+                     ",\"width\":0,\"height\":0,\"orientation\":0"
+                     ",\"src\":0,\"exif\":1,\"decMs\":0")
+            (list (cons "probe-badge" "Probe: Fmt 0 0x0 0ch EXIF-0") (cons "meta-dims" "0 x 0") (cons "meta-source" " (0 B)")
+                  (cons "meta-exif" "0 [Applied]") (cons "meta-exif-bytes" "1 B")
+                  (cons "latency-badge" "Decode: 0.0 ms | Grade: 0.0 ms")))
+      (cons (frame-q ",\"format\":2147483647,\"width\":2147483647,\"height\":0,\"channels\":2147483647,\"orientation\":2147483647"
+                     ",\"width\":2147483647,\"height\":2147483647,\"orientation\":2147483647"
+                     (cat ",\"scale\":-2147483648,\"x\":2147483647,\"y\":2147483647,\"crop\":\"\",\"src\":2147483647,"
+                          "\"total\":2147483647,\"decMs\":450000000000000"))
+            (list (cons "probe-badge" "Probe: Fmt 2147483647 2147483647x0 2147483647ch EXIF-2147483647")
+                  (cons "meta-dims" "2147483647 x 2147483647") (cons "meta-source" " (2048.00 MiB)")
+                  (cons "meta-exif" "2147483647 [Applied]") (cons "meta-summary-badge" "2048.00 MiB")
+                  (cons "latency-badge" "Decode: 450000000000000.0 ms | Grade: 0.0 ms")))
+      (cons (frame-q ",\"progressive\":true,\"interlaced\":true,\"channels\":4,\"format\":5" "" ",\"mode\":1,\"scale\":4")
+            (list (cons "meta-probe" "GIF 192x128 (4ch Alpha/Anim/Prog/Interlaced)") (cons "meta-mode" "Thumb 1/4")
+                  (cons "thumb-detail" "Scale 1/4: 128x192 in 1.3 ms")
+                  (cons "latency-badge" "Thumb 1/4 (128x192): 1.3 ms | Grade: 0.0 ms")))
+      (cons (frame-q "" "" "")
+            (list (cons "probe-badge" "Probe: JPEG 192x128 3ch EXIF-6") (cons "meta-probe" "JPEG 192x128 (3ch)")
+                  (cons "meta-exif" "6 (Rotate 90 CW) [Applied]") (cons "meta-mode" "Full")
+                  (cons "exif-detail" "Detected orientation: 6 (Rotate 90 CW) | Applied: Yes")
+                  (cons "thumb-detail" "Scale: Full (1:1 native decode)") (cons "crop-detail" "Crop: Full Frame")
+                  (cons "latency-badge" "Decode: 1.3 ms | Grade: 0.0 ms") (cons "meta-source" " (1.5 KiB)")
+                  (cons "meta-dims" "128 x 192") (cons "meta-grade" "Original (0.0 ms)")
+                  (cons "meta-summary-badge" "None") (cons "meta-exif-bytes" "None") (cons "meta-icc-bytes" "None")
+                  (cons "meta-xmp-bytes" "None")))
+      (cons (frame-q ",\"format\":1,\"channels\":4,\"interlaced\":true,\"orientation\":1"
+                     ",\"orientation\":1,\"orientationApplied\":false"
+                     ",\"mode\":1,\"scale\":8,\"preset\":5,\"gradeMs\":2.5,\"total\":2060,\"exif\":26,\"xmp\":2034")
+            (list (cons "probe-badge" "Probe: PNG 192x128 4ch Alpha/Interlaced EXIF-1")
+                  (cons "meta-probe" "PNG 192x128 (4ch Alpha/Interlaced)") (cons "meta-exif" "1 (Normal) [Raw]")
+                  (cons "exif-detail" "Detected orientation: 1 (Normal) | Applied: No") (cons "meta-mode" "Thumb 1/8")
+                  (cons "thumb-detail" "Scale 1/8: 128x192 in 1.3 ms") (cons "crop-detail" "Crop: Full Frame")
+                  (cons "latency-badge" "Thumb 1/8 (128x192): 1.3 ms | Grade: 2.5 ms")
+                  (cons "meta-grade" "3D LUT Cinema (2.5 ms)") (cons "meta-summary-badge" "2.0 KiB")
+                  (cons "meta-exif-bytes" "26 B") (cons "meta-xmp-bytes" "2.0 KiB")))
+      (cons (frame-q ",\"format\":7,\"channels\":2,\"progressive\":true" "" ",\"mode\":2,\"scale\":2,\"preset\":1")
+            (list (cons "probe-badge" "Probe: WebP (Anim) 192x128 2ch Alpha/Anim/Prog EXIF-6")
+                  (cons "meta-mode" "Full (Thumb N/A)") (cons "meta-grade" "Warm Film (0.0 ms)")
+                  (cons "thumb-detail" "Thumbnail decode unsupported for this format; showing full frame")
+                  (cons "latency-badge" "Decode (Thumb N/A): 1.3 ms | Grade: 0.0 ms")))
+      (cons (frame-q "" ",\"orientation\":1,\"orientationApplied\":false"
+                     ",\"mode\":3,\"crop\":\"br50\",\"x\":96,\"y\":64,\"preset\":2")
+            (list (cons "meta-mode" "Bottom-Right 50% (Stored orientation)") (cons "meta-grade" "Crisp Mono (0.0 ms)")
+                  (cons "crop-detail" "ROI (96, 64) 128x192 (Stored orientation) in 1.3 ms")
+                  (cons "latency-badge" "Crop (96,64 128x192): 1.3 ms | Grade: 0.0 ms")
+                  (cons "meta-exif" "6 (Rotate 90 CW) (Stored orientation)")
+                  (cons "exif-detail"
+                        "Detected orientation: 6 (Rotate 90 CW) | Applied: No (Stored orientation)")))
+      (cons (frame-q ",\"format\":99,\"orientation\":1" ",\"orientation\":9" ",\"mode\":4,\"crop\":\"tl50\",\"preset\":4")
+            (list (cons "meta-probe" "Fmt 99 192x128 (3ch)") (cons "meta-mode" "Full (ROI N/A)")
+                  (cons "crop-detail" "Region decode supports JPEG/PNG/WebP; showing full frame")
+                  (cons "meta-exif" "9 [Applied]") (cons "meta-grade" "Vignette (0.0 ms)")
+                  (cons "latency-badge" "Decode: 1.3 ms | Grade: 0.0 ms"))))))

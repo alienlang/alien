@@ -1,0 +1,119 @@
+;;; tests/game/replay_mods/verify_sim.aln -- Toy simulation, deterministic replay verifier, sign-bit, and cursor parity.
+(module replay_mods.verify_sim
+  (export test-deterministic-verify test-sign-bit test-invalid test-run-matches-cursor)
+
+  (import result :as res)
+  (import game.replay :as rpl)
+
+  ;; Toy deterministic fixed-step simulation state for verifier testing.
+  (struct ToySim (x i64) (y i64) (score i64))
+
+  ;; Pure deterministic step function updating position and score from one InputFrame.
+  (def- toy-step ((st ToySim) (f rpl/InputFrame) (tick i64)) -> ToySim
+    (let* ((nx (fx+ (fx/ (fx+ (fx* (toysim-x st) 3) (rpl/inputframe-tx f)) 4) (fxand tick 3)))
+           (ny (fx/ (fx+ (fx* (toysim-y st) 3) (rpl/inputframe-ty f)) 4))
+           (fire (fxand (rpl/inputframe-buttons f) 1))
+           (dash (fxand (fxshr (rpl/inputframe-buttons f) 1) 1))
+           (dscore (fx+ (fx* fire 10) (fx* dash 25))))
+      (make-toysim nx ny (fx+ (toysim-score st) dscore))))
+
+  ;; Pure digest summarizing ToySim state for cross-ISA checksum verification.
+  (def- toy-digest ((st ToySim)) -> i64
+    (fx+ (fx* (toysim-x st) 65537) (fx+ (fx* (toysim-y st) 257) (toysim-score st))))
+
+  ;; Run simulation forward over a span list while recording checksum state hash.
+  (def- sim-and-hash ((st ToySim) (cur rpl/GhostCursor) (h i64)) -> (pair ToySim i64)
+    (match (rpl/ghost-cursor-sample cur)
+      ((res/None) (cons st h))
+      ((res/Some f)
+       (let* ((tk (rpl/ghostcursor-tick cur))
+              (st1 (toy-step st f tk))
+              (h1 (rpl/replay-state-hash-step h tk f (toy-digest st1))))
+         (sim-and-hash st1 (rpl/ghost-cursor-step cur) h1)))))
+
+  ;; Construct a self-consistent header so tests exercise playback rather than only checksum rejection.
+  (def- header ((ticks i64) (score i64) (h i64)) -> rpl/ReplayHeader
+    (rpl/make-replayheader 20261224 4369 ticks score h (rpl/replay-checksum-hex 20261224 4369 ticks score h)))
+
+  ;; Run the same fixed-step verifier for valid and malformed inputs.
+  (def- accepts? ((spans (vec rpl/RleSpan)) (hdr rpl/ReplayHeader)) -> bool
+    (res/ok-p (rpl/replay-run-deterministic (make-toysim 1800 4800 0) toy-step toy-digest toysim-score spans hdr)))
+
+  ;; Test 4: Deterministic replay verification and tamper detection on score/checksum.
+  (def test-deterministic-verify () -> bool
+    (let* ((spans (vec (rpl/make-rlespan 20 1 1000 4000)
+                       (rpl/make-rlespan 15 3 2200 3500)
+                       (rpl/make-rlespan 10 0 1800 5000)))
+           (init (make-toysim 1800 4800 0))
+           (pr (sim-and-hash init (rpl/ghost-cursor-new spans) 0))
+           (fin (car pr))
+           (fhash (cdr pr))
+           (ck (rpl/replay-checksum-hex 20261224 4369 45 (toysim-score fin) fhash))
+           (hdr (rpl/make-replayheader 20261224 4369 45 (toysim-score fin) fhash ck))
+           (bad-score (header 45 (fx+ (toysim-score fin) 1) fhash))
+           (bad-hash (rpl/make-replayheader 20261224 4369 45 (toysim-score fin) 0 ck))
+           (bad-ck (rpl/make-replayheader 20261224 4369 45 (toysim-score fin) fhash "0000000000000000"))
+           (ok-run (rpl/replay-run-deterministic init toy-step toy-digest toysim-score spans hdr))
+           (tampered-s (rpl/replay-run-deterministic init toy-step toy-digest toysim-score spans bad-score))
+           (tampered-c (rpl/replay-run-deterministic init toy-step toy-digest toysim-score spans bad-ck)))
+      (and (equal ck "0920f5995176524b")
+           (equal fin (make-toysim 1826 4914 725))
+           (fx= fhash 603628263978684413)
+           (fx= (rpl/replay-mix-u60 1152921504606846975 0) 1152921496033690002)
+           (not (accepts? spans bad-hash))
+           (not (accepts? spans (header 45 725 0)))
+           (not (accepts? spans (header 44 725 fhash)))
+           (res/ok-p (rpl/replay-verify-checksum hdr))
+           (res/err-p (rpl/replay-verify-checksum bad-ck))
+           (match ok-run
+             ((res/Ok st) (equal st fin))
+             ((res/Err _) nil))
+           (res/err-p tampered-s)
+           (res/err-p tampered-c))))
+
+  ;; Keep score and state fixed while varying only the sign bit of the state digest.
+  (def- signed-digest ((st ToySim)) -> i64
+    (fx+ -1152921504606846976 (toysim-score st)))
+
+  ;; The top bit of a signed fixnum must influence both header and per-tick checksums.
+  (def test-sign-bit () -> bool
+    (let* ((lo -1152921504606846976)
+           (f (rpl/make-inputframe 0 0 0))
+           (spans (vec (rpl/make-rlespan 1 0 0 0)))
+           (init (make-toysim 0 0 0))
+           (h (rpl/replay-state-hash-step 0 0 f 0))
+           (ck (rpl/replay-checksum-hex 0 0 1 0 h))
+           (hdr (rpl/make-replayheader 0 0 1 0 h ck)))
+      (and (res/ok-p (rpl/replay-run-deterministic init toy-step toysim-score toysim-score spans hdr))
+           (res/err-p (rpl/replay-run-deterministic init toy-step signed-digest toysim-score spans hdr))
+           (res/err-p (rpl/replay-verify-checksum (rpl/make-replayheader lo 0 1 0 h ck)))
+           (res/err-p (rpl/replay-verify-checksum (rpl/make-replayheader 0 lo 1 0 h ck)))
+           (res/err-p (rpl/replay-verify-checksum (rpl/make-replayheader 0 0 1 lo h ck))))))
+
+  ;; Invalid vectors must never alias an empty replay with a matching sentinel count.
+  (def test-invalid () -> bool
+    (let ((bad (vec (rpl/make-rlespan 0 0 0 0))))
+      (and (accepts? (vec) (header 0 0 0))
+           (not (accepts? bad (header -1 0 0)))
+           (not (accepts? bad (header 0 0 0)))
+           (rpl/ghostcursor-done (rpl/ghost-cursor-new bad))
+           (res/err-p (rpl/replay-verify-checksum (header -1 0 0)))
+           (res/err-p (rpl/replay-verify-checksum (header (fx+ (rpl/REPLAY-MAX-TICKS) 1) 0 0)))
+           (res/err-p (rpl/replay-verify-checksum (header 0 0 -1)))
+           (res/err-p (rpl/replay-encode-bytes bad))
+           (res/err-p (rpl/replay-encode-hex (vec (rpl/make-rlespan 256 0 0 0))))
+           (res/err-p (rpl/replay-encode-bytes (vec (rpl/make-rlespan 1 0 0 0) (rpl/make-rlespan 0 1 2 3))))
+           (res/err-p (rpl/replay-encode-hex (vec (rpl/make-rlespan 1 0 0 0) (rpl/make-rlespan 0 1 2 3))))
+           (not (rpl/rle-span-valid? (rpl/make-rlespan 1 -1 0 0)))
+           (not (rpl/rle-span-valid? (rpl/make-rlespan 1 256 0 0)))
+           (not (rpl/input-frame-valid? (rpl/make-inputframe 0 65536 0)))
+           (not (rpl/input-frame-valid? (rpl/make-inputframe 0 0 -1))))))
+
+  ;; The span-at-a-time verifier visits the same frames and ticks as stepping a GhostCursor, across short and full spans.
+  (def test-run-matches-cursor () -> bool
+    (let* ((spans (vec (rpl/make-rlespan 1 1 0 65535) (rpl/make-rlespan 255 3 2200 3500) (rpl/make-rlespan 1 0 1800 5000)
+                       (rpl/make-rlespan 1 2 65535 0) (rpl/make-rlespan 254 255 9 8) (rpl/make-rlespan 2 128 7 6)))
+           (pr (sim-and-hash (make-toysim 1800 4800 0) (rpl/ghost-cursor-new spans) 0)))
+      (and (accepts? spans (header 514 (toysim-score (car pr)) (cdr pr)))
+           (not (accepts? spans (header 514 (toysim-score (car pr)) (fxxor (cdr pr) 1))))
+           (not (accepts? spans (header 513 (toysim-score (car pr)) (cdr pr))))))))
