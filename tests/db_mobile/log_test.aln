@@ -87,14 +87,14 @@
 (def- lsn-list ((frs (list lg/Frame)) (acc (list i64))) -> (list i64)
   (if (null frs) (reverse acc) (lsn-list (cdr frs) (cons (lg/frame-lsn (car frs)) acc))))
 
-;; Append write frames with consecutive LSNs from lsn, one per payload.
-(def- build-loop ((salt str) (lsn i64) (payloads (list str)) (acc str)) -> str
+;; Collect write frames with consecutive LSNs from lsn, one per payload, in reverse order for bytes-concat.
+(def- build-loop ((salt str) (lsn i64) (payloads (list str)) (acc (list str))) -> (list str)
   (if (null payloads) acc
-    (build-loop salt (fx+ lsn 1) (cdr payloads) (cat acc (frame salt (lg/ADML-OP-WRITE) lsn (car payloads))))))
+    (build-loop salt (fx+ lsn 1) (cdr payloads) (cons (frame salt (lg/ADML-OP-WRITE) lsn (car payloads)) acc))))
 
-;; Build log number 1 with this salt, a first LSN and one write frame per payload.
+;; Build log number 1 with this salt, a first LSN and one write frame per payload in a single concatenation.
 (def- build-log ((salt str) (first i64) (payloads (list str))) -> str
-  (build-loop salt first payloads (header 1 salt first)))
+  (bytes-concat (cons (header 1 salt first) (reverse (build-loop salt first payloads nil)))))
 
 ;; The first LSN recorded in a log's header (1 if the header does not decode), standing in for the manifest's.
 (def- first-of ((raw str)) -> i64
@@ -311,9 +311,10 @@
     (and (equal (summary top 0 mx -1) (cons 1 mx)) (equal (summary top 0 0 mx) (cons 1 mx))
          (equal (shape (cat top "junk") 0 mx -1) (vec (len top) 1))
          (equal (shape (cat top "junk") 0 0 mx) (vec (len top) 0))
-         (let ((big (sixteen-mib-log))) (and (fx= (len big) 16777216) (equal (summary big 0 5 -1) (cons 5 5))))
-         (let ((d (dense-log 100000))) (equal (scan-x d 100000 100000 -1 nil 0) (ok-clean (len d))))
-         (equal (scan-error (cat (sixteen-mib-log) "x") 0 0 -1) "adml: log larger than 16 MiB"))))
+         (let ((big (sixteen-mib-log)))
+           (and (fx= (len big) 16777216) (equal (summary big 0 5 -1) (cons 5 5))
+                (equal (scan-error (cat big "x") 0 0 -1) "adml: log larger than 16 MiB")))
+         (let ((d (dense-log 100000))) (equal (scan-x d 100000 100000 -1 nil 0) (ok-clean (len d)))))))
 
 ;; Encoded empty write frames with LSNs lsn..n, in reverse order (for bytes-concat after a reverse).
 (def- empty-frames ((lsn i64) (n i64) (acc (list str))) -> (list str)
@@ -322,10 +323,10 @@
 ;; A dense log of n empty frames, LSNs 1..n, built in one concatenation.
 (def- dense-log ((n i64)) -> str (bytes-concat (cons (header 1 (salt-a) 1) (reverse (empty-frames 1 n nil)))))
 
-;; A log of exactly 16 MiB: four frames of the largest size and one that fills the rest.
+;; A log of exactly 16 MiB: four frames of the largest size (sharing one payload buffer) and one that fills the rest.
 (def- sixteen-mib-log () -> str
-  (let ((mp (fx- 3670016 24)))
-    (log-a 1 (list (xs mp) (xs mp) (xs mp) (xs mp) (xs (fx- (fx- 16777216 (fx+ 36 (fx* 4 3670016))) 24))))))
+  (let* ((mp (fx- 3670016 24)) (full (xs mp)))
+    (log-a 1 (list full full full full (xs (fx- (fx- 16777216 (fx+ 36 (fx* 4 3670016))) 24))))))
 
 ;; Stream raw through lg/adml-scan-chunk in fixed step-byte chunks, returning (count . last-lsn) or (-1 . 0) on error.
 (def- stream-chunk-loop

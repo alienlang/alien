@@ -33,6 +33,7 @@
          (fx> (f/wlen slim) (f/user-ceiling)) (fx= (mo/mo-pending-count slim) 5)
          (fx= (mo/mo-pending-count later) 0) (fx< (f/wlen drained) 65536) (fx= (mo/mo-acked-count (f/restart drained "ADML0004")) 5))))
 ;; User writes stop at the reserve; acknowledgements, watermarks and checkpoints still drain a full log.
-(def- reserve () -> bool (let ((full (live-full))) (and (reserve-refuses full) (reserve-acks full) (reserve-compacts full))))
+;; Build a fresh fixture per check so the 16 MiB WAL is never held live across all three checks on Wasm32.
+(def- reserve () -> bool (and (reserve-refuses (live-full)) (reserve-acks (live-full)) (reserve-compacts (live-full))))
 ;; The runner checks the printed result, not just the process exit code.
 (def main () -> i64 (if (reserve) 0 1))
