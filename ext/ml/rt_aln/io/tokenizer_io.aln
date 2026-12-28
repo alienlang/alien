@@ -1,0 +1,366 @@
+;;; Session-local byte-level tokenizer IO. Tokenizer handles are decimal IDs.
+;;; TOK_LOAD_BPE vocab.json merges.txt (GPT-2 byte alphabet, ordered merges).
+;;; TOK_LOAD_TIKTOKEN ranks.tiktoken (one standard-base64 token and rank per row).
+;;; TOK_ENCODE tokenizer dtype text [destination-handle] -> {handle, count}.
+;;; TOK_DECODE tokenizer tensor-handle [count] -> raw bytes (possibly non-UTF-8).
+;;; TOK_VOCAB_SIZE tokenizer and TOK_CLOSE tokenizer take one handle each.
+;;; The files do not contain a model's splitter or special-token policy. Encode
+;;; treats text as one ordinary byte piece; callers can supply pre-split pieces.
+(module io.tokenizer_io
+  (import cpu.rt_iface :as rt)
+  (import io.bulk_io :as io)
+  (import internal_util :as utf)
+  (import sjson :as json)
+  (import base64 :as b64)
+  (import result :as res)
+  (import str :as s)
+  (export TokenizerIo tokenizer-io-new register-tokenizer-io-verbs! run-tokenizer-io!)
+
+  ;; Merge priority is separate from the result token ID for explicit BPE files.
+  (struct Merge (rank i64) (id i64))
+
+  ;; A shared byte-to-ID table, inverse vocabulary and optional explicit pair rules.
+  (struct Tokenizer (ids (map str i64)) (bytes (map i64 str)) (pairs (map (pair i64 i64) Merge)) (ranked bool))
+
+  ;; Thread this immutable context through one session's commands. Closing an ID
+  ;; releases its tables when the prior snapshot is dropped; IDs are never reused.
+  (struct TokenizerIo (next i64) (live (map i64 Tokenizer)))
+
+  ;; A runtime session owns one context, separate from the frozen RtState layout.
+  (def tokenizer-io-new () -> TokenizerIo
+    (make-tokenizerio 1 (map)))
+
+  ;; Token bounds limit rank lookup cost, and fit both supported tensor types.
+  (def- max-token-bytes () -> i64 4096)
+
+  ;; Reserve a finite bound on parsed rows and on each session's live models.
+  (def- max-vocab () -> i64 262144)
+
+  ;; Report syntax and consistency errors without installing a partial tokenizer.
+  (def- model-error ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_TOKENIZER_FORMAT" msg))
+
+  ;; GPT-2 maps visible bytes to themselves and assigns remaining bytes U+0100 onward.
+  (def- alphabet ((b i64) (cp i64) (out (map str str))) -> (map str str)
+    (if (fx= b 256)
+      out
+      (let ((own (or (and (fx>= b 33) (fx<= b 126)) (and (fx>= b 161) (fx<= b 172)) (fx>= b 174))))
+        (alphabet (fx+ b 1) (if own cp (fx+ cp 1)) (put out (utf/utf8-cp (if own b cp)) (bytes-byte b))))))
+
+  ;; All GPT-2 byte symbols use one or two UTF-8 bytes. Reject anything outside the alphabet.
+  (def- unspell ((key str) (abc (map str str)) (at-byte i64) (out (list str))) -> (? str)
+    (if (fx= at-byte (len key))
+      (bytes-concat (reverse out))
+      (let ((end (fx+ at-byte (if (fx< (byte key at-byte) 128) 1 2))))
+        (if (fx> end (len key))
+          nil
+          (let ((raw (map-get-or abc (sub key at-byte end) nil)))
+            (if (null raw) nil (unspell key abc end (cons raw out))))))))
+
+  ;; Insert both directions together and reject duplicate token spellings or IDs.
+  (def- add-token ((raw str) (id i64) (ids (map str i64)) (inv (map i64 str))) -> (pair sym any)
+    (cond
+      ((or (fx= (len raw) 0) (fx> (len raw) (max-token-bytes))) (model-error "invalid token byte length"))
+      ((or (map-has ids raw) (map-has inv id)) (model-error "duplicate token bytes or ID"))
+      (t (rt/ok-val (cons (put ids raw id) (put inv id raw))))))
+
+  ;; Parse integer IDs exactly and translate the JSON keys back to raw byte strings.
+  (def- vocab-rows ((keys (list str)) (obj (map str any)) (abc (map str str))
+                    (ids (map str i64)) (inv (map i64 str))) -> (pair sym any)
+    (if (null keys)
+      (rt/ok-val (make-tokenizer ids inv (map) nil))
+      (let* ((key (car keys)) (id (get obj key))
+             (raw (if (fx<= (len key) (fx* 2 (max-token-bytes))) (unspell key abc 0 nil) nil)))
+        (if (or (null raw) (not (fixnump id)) (fx< id 0) (fx> id 2147483647))
+          (model-error "invalid GPT-2 byte spelling or token ID")
+          (let ((added (add-token raw id ids inv)))
+            (if (eq (car added) 'err)
+              added
+              (vocab-rows (cdr keys) obj abc (car (cdr added)) (cdr (cdr added)))))))))
+
+  ;; Parse a nonempty strict JSON string-to-ID dictionary with a bounded row count.
+  (def- parse-vocab ((wire str) (abc (map str str))) -> (pair sym any)
+    (let* ((r (json/decode wire)) (obj (cdr r)))
+      (if (and (eq (car r) 'ok) (mapp obj) (fx> (map-len obj) 0) (fx<= (map-len obj) (max-vocab)))
+        (vocab-rows (map-keys obj) obj abc (map) (map))
+        (model-error "expected a nonempty GPT-2 vocab JSON object within limits"))))
+
+  ;; Blank lines and the optional first #version header do not consume a rank.
+  (def- skip-bpe-header? ((line str) (pos i64)) -> bool
+    (and (fx= pos 0) (fx>= (len line) 9) (equal (sub line 0 9) "#version:")))
+
+  ;; Return the newline or EOF, never rescan the preceding rows.
+  (def- line-end ((wire str) (pos i64)) -> i64
+    (let ((p (bytes-find-byte wire pos 10))) (if (fx< p 0) (len wire) p)))
+
+  ;; Parse two bounded fields without expanding a malformed row into a huge list.
+  (def- row-fields ((wire str) (start i64) (end i64)) -> (list str)
+    (if (fx> (fx- end start) 16416) (list "invalid oversized row") (s/split-ws (sub wire start end))))
+
+  ;; Explicit merges are valid only when both operands and their concatenation are in vocab.
+  (def- explicit-pair ((fields (list str)) (abc (map str str)) (ids (map str i64)) (rank i64)
+                       (pairs (map (pair i64 i64) Merge))) -> (pair sym any)
+    (let ((left (unspell (car fields) abc 0 nil)) (right (unspell (nth 1 fields) abc 0 nil)))
+      (if (and (stringp left) (stringp right))
+        (let* ((a (map-get-or ids left -1)) (b (map-get-or ids right -1))
+               (key (cons a b)) (merged (map-get-or ids (cat left right) -1)))
+          (if (or (fx< a 0) (fx< b 0) (fx< merged 0) (map-has pairs key))
+            (model-error "unknown BPE token or duplicate merge pair")
+            (rt/ok-val (put pairs key (make-merge rank merged)))))
+        (model-error "invalid GPT-2 byte spelling in merge row"))))
+
+  ;; Read GPT-2 merge priorities in file order, independent of vocabulary IDs.
+  (def- merge-rows ((wire str) (pos i64) (abc (map str str)) (tok Tokenizer) (rank i64)
+                    (pairs (map (pair i64 i64) Merge))) -> (pair sym any)
+    (if (fx>= pos (len wire))
+      (rt/ok-val (make-tokenizer (tokenizer-ids tok) (tokenizer-bytes tok) pairs nil))
+      (let* ((end (line-end wire pos)) (fields (row-fields wire pos end)))
+        (cond
+          ((or (null fields) (and (fx<= (fx- end pos) 16416) (skip-bpe-header? (sub wire pos end) pos)))
+           (merge-rows wire (fx+ end 1) abc tok rank pairs))
+          ((or (not (fx= (length fields) 2)) (fx>= rank (fx* 4 (max-vocab)))) (model-error "invalid BPE merge row"))
+          (t (let ((r (explicit-pair fields abc (tokenizer-ids tok) rank pairs)))
+               (if (eq (car r) 'err) r (merge-rows wire (fx+ end 1) abc tok (fx+ rank 1) (cdr r)))))))))
+
+  ;; Strict base64 and duplicate checks are shared across all ranked rows.
+  (def- ranked-pair ((fields (list str)) (ids (map str i64)) (inv (map i64 str))) -> (pair sym any)
+    (let* ((rank (rt/arg-u64 fields 1 "token rank")) (digit (byte (nth 1 fields) 0)))
+      (if (or (eq (car rank) 'err) (fx> (cdr rank) 2147483647) (fx< digit 48) (fx> digit 57))
+        (model-error "invalid tiktoken rank")
+        (match (b64/base64-decode (car fields))
+          ((res/Ok raw) (add-token raw (cdr rank) ids inv))
+          ((res/Err _) (model-error "invalid tiktoken base64"))))))
+
+  ;; A sparse rank table is valid; only bytes actually encoded need base tokens.
+  (def- rank-rows ((wire str) (pos i64) (ids (map str i64)) (inv (map i64 str))) -> (pair sym any)
+    (if (fx>= pos (len wire))
+      (if (fx= (map-len inv) 0)
+        (model-error "empty tiktoken vocabulary")
+        (rt/ok-val (make-tokenizer ids inv (map) t)))
+      (let* ((end (line-end wire pos)) (fields (row-fields wire pos end)))
+        (cond
+          ((null fields) (rank-rows wire (fx+ end 1) ids inv))
+          ((or (not (fx= (length fields) 2)) (fx>= (map-len ids) (max-vocab))) (model-error "invalid tiktoken row"))
+          (t (let ((r (ranked-pair fields ids inv)))
+               (if (eq (car r) 'err)
+                 r
+                 (rank-rows wire (fx+ end 1) (car (cdr r)) (cdr (cdr r))))))))))
+
+  ;; Both file snapshots go through bulk_io's bounded reader and shared path guard.
+  (def- load-model ((args (list str)) (ranked bool)) -> (pair sym any) (!ffi !fs-ro !try)
+    (if (not (fx= (length args) (if ranked 1 2)))
+      (rt/err-val "ERR_INVALID_ARG" (if ranked "expected ranks.tiktoken path" "expected vocab.json and merges.txt paths"))
+      (let ((src (io/read-small-file (car args) 16777216)))
+        (cond
+          ((eq (car src) 'err) src)
+          (ranked (rank-rows (cdr src) 0 (map) (map)))
+          (t (let* ((abc (alphabet 0 256 (map))) (tok (parse-vocab (cdr src) abc)))
+               (if (eq (car tok) 'err)
+                 tok
+                 (let ((mr (io/read-small-file (nth 1 args) 16777216)))
+                   (if (eq (car mr) 'err) mr (merge-rows (cdr mr) 0 abc (cdr tok) 0 (map)))))))))))
+
+  ;; A candidate names two adjacent byte spans and the rule that merges them.
+  (struct Candidate (left i64) (mid i64) (end i64) (rank i64) (id i64))
+
+  ;; Leftist heap: only the logarithmic right spine is rebuilt on each meld.
+  (data Heap (HEmpty) (HNode (depth i64) (item Candidate) (left Heap) (right Heap)))
+
+  ;; Null-path length maintains the leftist invariant.
+  (def- heap-depth ((h Heap)) -> i64
+    (match h ((HEmpty) 0) ((HNode d _ _ _) d)))
+
+  ;; Smaller rank wins; equal ranks merge left-to-right.
+  (def- before? ((a Candidate) (b Candidate)) -> bool
+    (or (fx< (candidate-rank a) (candidate-rank b))
+        (and (fx= (candidate-rank a) (candidate-rank b)) (fx<= (candidate-left a) (candidate-left b)))))
+
+  ;; Keep the shorter subtree at the right after inserting into that spine.
+  (def- heap-node ((row Candidate) (a Heap) (b Heap)) -> Heap
+    (let ((da (heap-depth a)) (db (heap-depth b)))
+      (if (fx>= da db) (HNode (fx+ db 1) row a b) (HNode (fx+ da 1) row b a))))
+
+  ;; Meld candidate queues without rescanning unaffected token pairs.
+  (def- heap-meld ((a Heap) (b Heap)) -> Heap
+    (match a
+      ((HEmpty) b)
+      ((HNode _ x al ar)
+       (match b
+         ((HEmpty) a)
+         ((HNode _ y bl br)
+          (if (before? x y) (heap-node x al (heap-meld ar b)) (heap-node y bl (heap-meld a br))))))))
+
+  ;; Look up only the adjacent pair at byte offset left, cutting off oversize ranked keys.
+  (def- enqueue ((tok Tokenizer) (text str) (links &i32-vec) (left i64) (heap Heap)) -> Heap
+    (if (or (fx< left 0) (fx>= left (len text)))
+      heap
+      (let ((mid (at links (fx+ (fx* left 3) 1))))
+        (if (fx>= mid (len text))
+          heap
+          (let* ((end (at links (fx+ (fx* mid 3) 1)))
+                 (merge (if (tokenizer-ranked tok)
+                          (if (fx<= (fx- end left) (max-token-bytes))
+                            (let ((id (map-get-or (tokenizer-ids tok) (sub text left end) -1)))
+                              (if (fx>= id 0) (make-merge id id) nil))
+                            nil)
+                          (map-get-or (tokenizer-pairs tok) (cons (at links (fx* left 3)) (at links (fx* mid 3))) nil))))
+            (if (null merge)
+              heap
+              (heap-meld (HNode 1 (make-candidate left mid end (merge-rank merge) (merge-id merge)) (HEmpty) (HEmpty))
+                         heap)))))))
+
+  ;; Initialize [ID,next,prev] triples and keep the workspace affine through the merge.
+  (def- init-links ((tok Tokenizer) (text str) (i i64) (links !i32-vec)) -> (pair sym any)
+    (if (fx>= i (len text))
+      (let ((heap (seed-heap tok text links 0 (HEmpty))))
+        (rt/ok-val (merge-piece tok text links heap)))
+      (let* ((p (fx* 3 i)) (id (map-get-or (tokenizer-ids tok) (bytes-byte (byte text i)) -1)))
+        (if (fx< id 0)
+          (rt/err-val "ERR_TOKENIZER_OOV" "input byte is not in the tokenizer vocabulary")
+          (init-links tok text (fx+ i 1) (put (put (put links p id) (fx+ p 1) (fx+ i 1)) (fx+ p 2) (fx- i 1)))))))
+
+  ;; Seed the queue once; later only the two neighbors of a merge can change.
+  (def- seed-heap ((tok Tokenizer) (text str) (links &i32-vec) (i i64) (heap Heap)) -> Heap
+    (if (fx>= i (fx- (len text) 1)) heap (seed-heap tok text links (fx+ i 1) (enqueue tok text links i heap))))
+
+  ;; Walk only the live links after the final merge.
+  (def- collect-ids ((links &i32-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((p (fx* 3 i))) (collect-ids links (at links (fx+ p 1)) n (cons (at links p) acc)))))
+
+  ;; Pop stale entries lazily. A changed boundary or removed left node invalidates a candidate.
+  (def- merge-piece ((tok Tokenizer) (text str) (links !i32-vec) (heap Heap)) -> (list i64)
+    (match heap
+      ((HEmpty) (collect-ids links 0 (len text) nil))
+      ((HNode _ row a b)
+       (let* ((heap1 (heap-meld a b)) (l (candidate-left row)) (m (candidate-mid row)) (e (candidate-end row))
+              (p (fx* 3 l)) (q (fx* 3 m)))
+         (if (or (not (fx= (at links (fx+ p 1)) m)) (not (fx= (at links (fx+ q 1)) e)))
+           (merge-piece tok text links heap1)
+           (let* ((prev (at links (fx+ p 2)))
+                  ((changed !i32-vec) (put (put (put links p (candidate-id row)) (fx+ p 1) e) (fx+ q 1) -1))
+                  ((next !i32-vec) (if (fx< e (len text)) (put changed (fx+ (fx* 3 e) 2) l) changed))
+                  (heap2 (enqueue tok text next prev (enqueue tok text next l heap1))))
+             (merge-piece tok text next heap2)))))))
+
+  ;; Encode one bounded byte piece in O(n log n) heap work and O(n) live workspace.
+  ;; Ranked vocabularies may also contain a direct hit for the entire piece.
+  (def- encode-piece ((tok Tokenizer) (text str)) -> (pair sym any)
+    (let ((id (if (and (tokenizer-ranked tok) (fx<= (len text) (max-token-bytes)))
+                (map-get-or (tokenizer-ids tok) text -1) -1)))
+      (cond
+        ((fx= (len text) 0) (rt/ok-val nil))
+        ((fx> (len text) 1048576) (rt/err-val "ERR_INVALID_ARG" "text exceeds tokenizer byte limit"))
+        ((fx>= id 0) (rt/ok-val (list id)))
+        (t (init-links tok text 0 (i32-vec-make (fx* 3 (len text)) 0))))))
+
+  ;; Check the slot's ownership and integer dtype before any native read or write.
+  (def- int-slot ((r (pair sym any))) -> (pair sym any)
+    (if (eq (car r) 'err)
+      r
+      (let* ((slot (cdr r)) (dt (rt/tensorslot-dtype slot)))
+        (if (and (or (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-I64)))
+                 (not (rt/tensorslot-is-cuda slot)) (fx> (rt/tensorslot-host-ptr slot) 0))
+          r
+          (rt/err-val "ERR_DTYPE" "token IDs require a host i32 or i64 tensor")))))
+
+  ;; Store exactly the validated IDs and leave the unused destination tail untouched.
+  (def- store-ids! ((ptr i64) (ids (list i64)) (width i64) (off i64)) -> i64 !ffi
+    (if (null ids)
+      0
+      (progn
+        (if (fx= width 4) (ffi-write-i32 ptr off (car ids)) (ffi-write-i64 ptr off (car ids)))
+        (store-ids! ptr (cdr ids) width (fx+ off width)))))
+
+  ;; A caller can choose an existing destination or allocate a fresh exact-size tensor.
+  (def- write-encoded! ((st rt/RtState) (args (list str)) (dt i64) (ids (list i64))) -> (pair sym any) !ffi
+    (let* ((n (length ids))
+           (r (if (fx= (length args) 4) (int-slot (rt/arg-tensor st args 3 "destination handle"))
+                (rt/rt-tensor-alloc! st dt (list n) nil))))
+      (if (eq (car r) 'err)
+        r
+        (let ((slot (cdr r)))
+          (if (or (not (fx= dt (rt/tensorslot-dtype slot))) (fx> n (rt/tensorslot-numel slot)))
+            (rt/err-val "ERR_INVALID_ARG" "destination tensor dtype or capacity mismatch")
+            (progn
+              (store-ids! (rt/tensorslot-host-ptr slot) ids (rt/dtype-size dt) 0)
+              (rt/ok-val (map "handle" (rt/tensorslot-handle slot) "count" n))))))))
+
+  ;; Only write to RtState if encoding and destination validation succeed.
+  (def- encode-verb! ((st rt/RtState) (tok Tokenizer) (args (list str))) -> (pair sym any) !ffi
+    (if (not (or (fx= (length args) 3) (fx= (length args) 4)))
+      (rt/err-val "ERR_INVALID_ARG" "expected tokenizer dtype text [destination handle]")
+      (let ((dt (rt/dtype-from-str (nth 1 args))))
+        (if (not (or (fx= dt (rt/DT-I32)) (fx= dt (rt/DT-I64))))
+          (rt/err-val "ERR_DTYPE" "token IDs require i32 or i64")
+          (let ((encoded (encode-piece tok (nth 2 args))))
+            (if (eq (car encoded) 'err) encoded (write-encoded! st args dt (cdr encoded))))))))
+
+  ;; Decode directly from native lanes and bound the returned byte string before each append.
+  (def- decode-ids ((inv (map i64 str)) (ptr i64) (width i64) (off i64) (left i64) (out !strbuf)) -> (pair sym any) !ffi
+    (if (fx= left 0)
+      (rt/ok-val (strbuf-to-str out))
+      (let* ((id (if (fx= width 4) (ffi-read-i32 ptr off) (ffi-read-i64 ptr off)))
+             (raw (if (fixnump id) (map-get-or inv id nil) nil)))
+        (cond
+          ((null raw) (rt/err-val "ERR_TOKENIZER_OOV" "token ID is not in the vocabulary"))
+          ((fx> (len raw) (fx- 16777216 (strbuf-len out))) (rt/err-val "ERR_INVALID_ARG" "decoded text exceeds byte limit"))
+          (t (decode-ids inv ptr width (fx+ off width) (fx- left 1) (strbuf-push-str! out raw)))))))
+
+  ;; Decode either all token IDs or a prefix written into a larger destination tensor.
+  (def- decode-verb ((st rt/RtState) (tok Tokenizer) (args (list str))) -> (pair sym any) !ffi
+    (if (not (or (fx= (length args) 2) (fx= (length args) 3)))
+      (rt/err-val "ERR_INVALID_ARG" "expected tokenizer tensor [count]")
+      (let ((r (int-slot (rt/arg-tensor st args 1 "token tensor handle"))))
+        (if (eq (car r) 'err)
+          r
+          (let* ((slot (cdr r)) (cap (rt/tensorslot-numel slot))
+                 (count (if (fx= (length args) 3) (rt/arg-u64 args 2 "token count") (rt/ok-val cap))))
+            (cond
+              ((eq (car count) 'err) count)
+              ((or (fx> (cdr count) cap) (fx> (cdr count) 1048576))
+               (rt/err-val "ERR_INVALID_ARG" "token count exceeds slot or decoder limit"))
+              (t (decode-ids (tokenizer-bytes tok) (rt/tensorslot-host-ptr slot)
+                             (rt/dtype-size (rt/tensorslot-dtype slot)) 0 (cdr count) (strbuf-new 64)))))))))
+
+  ;; Install only complete models. An error returns the original context unchanged.
+  (def- load-verb ((ctx TokenizerIo) (args (list str)) (ranked bool)) -> (pair TokenizerIo (pair sym any)) (!ffi !fs-ro !try)
+    (let ((id (tokenizerio-next ctx)) (live (tokenizerio-live ctx)))
+      (if (or (fx>= id (io/io-max-offset)) (fx>= (map-len live) 16))
+        (cons ctx (rt/err-val "ERR_OOM" "tokenizer context is full"))
+        (let ((r (load-model args ranked)))
+          (if (eq (car r) 'err) (cons ctx r)
+            (cons (make-tokenizerio (fx+ id 1) (put live id (cdr r))) (rt/ok-val id)))))))
+
+  ;; Every non-load command resolves its ID in this context, never in a global table.
+  (def- use-tokenizer! ((ctx TokenizerIo) (st rt/RtState) (verb str) (args (list str)))
+    -> (pair TokenizerIo (pair sym any)) !ffi
+    (let* ((r (rt/arg-u64 args 0 "tokenizer handle")) (id (if (eq (car r) 'err) 0 (cdr r)))
+           (live (tokenizerio-live ctx)) (tok (map-get-or live id nil)))
+      (cond
+        ((eq (car r) 'err) (cons ctx r))
+        ((null tok) (cons ctx (rt/err-val "ERR_NOT_FOUND" "unknown tokenizer handle")))
+        ((equal verb "TOK_ENCODE") (cons ctx (encode-verb! st tok args)))
+        ((equal verb "TOK_DECODE") (cons ctx (decode-verb st tok args)))
+        ((not (fx= (length args) 1)) (cons ctx (rt/err-val "ERR_INVALID_ARG" "expected only a tokenizer handle")))
+        ((equal verb "TOK_VOCAB_SIZE") (cons ctx (rt/ok-val (map-len (tokenizer-bytes tok)))))
+        (t (cons (make-tokenizerio (tokenizerio-next ctx) (map-del live id)) (rt/ok-val t))))))
+
+  ;; Complete a registered tokenizer command and return the next session context.
+  (def run-tokenizer-io! ((ctx TokenizerIo) (st rt/RtState) (cmd io/IoCommand))
+    -> (pair TokenizerIo (pair sym any)) (!ffi !fs !fs-ro !try)
+    (let ((verb (io/iocommand-verb cmd)) (args (io/iocommand-args cmd)))
+      (cond
+        ((equal verb "TOK_LOAD_BPE") (load-verb ctx args nil))
+        ((equal verb "TOK_LOAD_TIKTOKEN") (load-verb ctx args t))
+        ((or (equal verb "TOK_ENCODE") (equal verb "TOK_DECODE") (equal verb "TOK_VOCAB_SIZE") (equal verb "TOK_CLOSE"))
+         (use-tokenizer! ctx st verb args))
+        (t (cons ctx (rt/err-val "ERR_UNKNOWN_VERB" verb))))))
+
+  ;; Install the six tokenizer planners in the frozen registry.
+  (def register-tokenizer-io-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry
+    (let* ((r1 (io/register-io-command reg "TOK_LOAD_BPE")) (r2 (io/register-io-command r1 "TOK_LOAD_TIKTOKEN"))
+           (r3 (io/register-io-command r2 "TOK_ENCODE")) (r4 (io/register-io-command r3 "TOK_DECODE"))
+           (r5 (io/register-io-command r4 "TOK_VOCAB_SIZE")))
+      (io/register-io-command r5 "TOK_CLOSE"))))

@@ -1,0 +1,844 @@
+;;; GGUF v2/v3 directory I/O and CPU tensor transport for the runtime verb registry.
+;;; File and tensor handles are distinct. Close GGUF handles on the opening thread
+;;; before destroying the owning RtState. Like RtState, dispatch is serial per state.
+
+(module io.gguf
+  (import cpu.rt_iface :as rt)
+  (import io.path_guard :as pg)
+  (import str :as s)
+  (export register-gguf-verbs! open-verb close-verb list-verb meta-verb info-verb
+          load-verb dequant-verb save-verb
+          GgufMeta ggufmeta-type ggufmeta-value
+          GgufArray ggufarray-element-type ggufarray-items
+          GgufTensor gguftensor-name gguftensor-dims gguftensor-type gguftensor-offset gguftensor-nbytes)
+
+  (extern-c gg-close "close" ((fd i32)) -> i32)
+  (extern-c gg-pread "pread" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c gg-pwrite "pwrite" ((fd i32) (p c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c gg-truncate "ftruncate" ((fd i32) (n i64)) -> i32)
+  (extern-c gg-errno "__errno_location" () -> c-ptr)
+  (extern-c gg-newlocale "newlocale" ((mask i32) (name c-str) (base c-ptr)) -> c-ptr)
+  (extern-c gg-freelocale "freelocale" ((locale c-ptr)) -> void)
+  (extern-c gg-strtof "strtof_l" ((src c-ptr) (end c-ptr) (locale c-ptr)) -> f32)
+  (extern-c gg-strtod "strtod_l" ((src c-ptr) (end c-ptr) (locale c-ptr)) -> f64)
+
+  ;; Keep the wire tag even when Alien represents several GGUF types identically.
+  (struct GgufMeta (type i64) (value any))
+  ;; Array items have the indicated wire tag; nested arrays hold GgufArray values.
+  (struct GgufArray (element-type i64) (items (list any)))
+  ;; Offset is relative to the aligned data section; dims are fastest first.
+  (struct GgufTensor (name str) (dims (list i64)) (type i64) (offset i64) (nbytes i64))
+  ;; Index the validated directory without retaining the original bytes.
+  (struct Directory (big bool) (base i64) (meta (map str GgufMeta))
+                    (tensors (map str GgufTensor)) (names (list str)))
+  ;; A GC-rooted, thread-local handle owning an open descriptor and its directory.
+  (struct GgufFile (owner int) (fd i64) (dir Directory))
+  ;; A decoded value also returns the cursor and the remaining array-item budget.
+  (struct ValueRead (value any) (next i64) (fuel i64))
+
+  ;; Bind a result, preserving the first error (including a short header prefix).
+  (defmacro with-ok (name expr &rest body)
+    `(let ((r# ,expr)) (if (eq (car r#) 'ok) (let ((,name (cdr r#))) ,@body) r#)))
+
+  ;; Structural offsets and products stay in the nonnegative fixnum domain.
+  (def- max-safe () -> i64 1152921504606846975)
+  ;; Header inspection never snapshots tensor payloads or exceeds the string limit.
+  (def- header-limit () -> i64 67108864)
+  ;; Bounded counts also constrain object amplification on malformed files.
+  (def- count-limit () -> i64 1048576)
+  ;; Transfers keep request sizes below the Linux per-call I/O limit.
+  (def- io-chunk () -> i64 1048576)
+  ;; Work and allocation limits are always expressed as nonnegative fixnums.
+  (def- minimum ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Format errors are distinct from failing a positional I/O call.
+  (def- bad-format ((msg str)) -> (pair sym any) (rt/err-val "ERR_GGUF_FORMAT" msg))
+  ;; Malformed verb arguments are distinct from malformed file bytes.
+  (def- bad-arg ((msg str)) -> (pair sym any) (rt/err-val "ERR_INVALID_ARG" msg))
+  ;; One error code covers failed filesystem operations.
+  (def- bad-io ((msg str)) -> (pair sym any) (rt/err-val "ERR_IO" msg))
+  ;; A larger prefix can repair this internal sentinel, unlike a format error.
+  (def- short-header () -> (pair sym any) (cons 'short nil))
+  ;; Reject embedded NUL before crossing a C string boundary.
+  (def- path-ok? ((path str)) -> bool
+    (and (fx> (len path) 0) (fx< (bytes-find-byte path 0 0) 0)))
+
+  ;; Use the same bounds for tensor names and metadata keys on read and write.
+  (def- name-limit () -> i64 65535)
+
+  ;; Checked subtraction avoids overflow even for lengths originating on disk.
+  (def- fits? ((size i64) (pos i64) (n i64)) -> bool
+    (and (fx>= pos 0) (fx>= n 0) (fx<= pos size) (fx<= n (fx- size pos))))
+
+  ;; Padding is computed without first adding alignment to an untrusted offset.
+  (def- aligned ((pos i64) (align i64)) -> i64
+    (let* ((pad (fxmod (fx- align (fxmod pos align)) align)))
+      (if (fx> pad (fx- (max-safe) pos)) -1 (fx+ pos pad))))
+
+  ;; GGUF alignment is a positive multiple of eight bytes.
+  (def- alignment-ok? ((n i64)) -> bool (and (fx> n 0) (fx= (fxmod n 8) 0)))
+
+  ;; Widen the endian-dependent four-byte lane into a positive fixnum.
+  (def- word32 ((buf str) (p i64) (big bool)) -> i64
+    (if big (bytes-u32be-at buf p) (bytes-u32-at buf p)))
+
+  ;; Decode all 64 bits, including values larger than native fixnums.
+  (def- word64 ((buf str) (p i64) (big bool)) -> int
+    (if big
+      (u64-or (u64-shl (bytes-u32be-at buf p) 32) (bytes-u32be-at buf (fx+ p 4)))
+      (bytes-u64-at buf p)))
+
+  ;; Structural u64 fields must fit the offset and dimension arithmetic domain.
+  (def- index64 ((buf str) (p i64) (big bool)) -> i64
+    (let ((v (word64 buf p big))) (if (fixnump v) v -1)))
+
+  ;; A GGUF string is byte counted, not NUL terminated.
+  (def- read-string ((buf str) (p i64) (big bool) (limit i64)) -> (pair sym any)
+    (if (not (fits? (len buf) p 8)) (short-header)
+      (let* ((n (index64 buf p big)) (start (fx+ p 8)))
+        (cond
+          ((or (fx< n 0) (fx> n limit)) (bad-format "invalid GGUF string length"))
+          ((not (fits? (len buf) start n)) (short-header))
+          (t (rt/ok-val (cons (sub buf start (fx+ start n)) (fx+ start n))))))))
+
+  ;; Fixed wire widths and minimum widths of the variable-size metadata types.
+  (def- value-min ((tag i64)) -> i64
+    (cond ((or (fx<= tag 1) (fx= tag 7)) 1)
+          ((fx<= tag 3) 2) ((fx<= tag 6) 4) ((fx= tag 9) 12) (t 8)))
+
+  ;; Sign extend only the small fixed widths; INT64 has its own conversion.
+  (def- signed ((n i64) (bits i64)) -> i64
+    (if (fx>= n (fxshl 1 (fx- bits 1))) (fx- n (fxshl 1 bits)) n))
+
+  ;; Decode a scalar inside a span that was already checked in read-value.
+  (def- scalar ((buf str) (p i64) (tag i64) (big bool)) -> any
+    (cond
+      ((fx= tag 0) (byte buf p))
+      ((fx= tag 1) (signed (byte buf p) 8))
+      ((fx<= tag 3)
+       (let ((v (if big (bytes-u16be-at buf p) (bytes-u16-at buf p))))
+         (if (fx= tag 2) v (signed v 16))))
+      ((fx= tag 4) (word32 buf p big))
+      ((fx= tag 5) (signed (word32 buf p big) 32))
+      ((fx= tag 6) (f32-bits->f64 (word32 buf p big)))
+      ((fx= tag 7) (fx= (byte buf p) 1))
+      ((fx= tag 10) (word64 buf p big))
+      ((fx= tag 11) (u64->i64 (word64 buf p big)))
+      (t (bits->f64 (word64 buf p big)))))
+
+  ;; Array elements share one tag. Each enclosing array consumes one depth level.
+  (def- read-items ((buf str) (p i64) (big bool) (tag i64) (depth i64)
+                    (n i64) (fuel i64) (acc (list any))) -> (pair sym any)
+    (if (fx= n 0) (rt/ok-val (make-valueread (make-ggufarray tag (reverse acc)) p fuel))
+      (with-ok item (read-value buf p big tag depth fuel)
+        (read-items buf (valueread-next item) big tag depth (fx- n 1)
+                    (valueread-fuel item) (cons (valueread-value item) acc)))))
+
+  ;; Check the tag, span, depth, and shared count before decoding or allocating.
+  (def- read-value ((buf str) (p i64) (big bool) (tag i64) (depth i64) (fuel i64)) -> (pair sym any)
+    (cond
+      ((fx> tag 12) (bad-format "unknown GGUF metadata type"))
+      ((not (fits? (len buf) p (value-min tag))) (short-header))
+      ((fx= tag 8)
+       (with-ok item (read-string buf p big (header-limit))
+         (rt/ok-val (make-valueread (car item) (cdr item) fuel))))
+      ((fx= tag 9)
+       (let* ((kind (word32 buf p big)) (n (index64 buf (fx+ p 4) big)) (start (fx+ p 12)))
+         (cond
+           ((or (fx= depth 0) (fx> kind 12) (fx< n 0) (fx> n fuel))
+            (bad-format "invalid GGUF metadata array or item limit exceeded"))
+           ((fx> n (fx/ (fx- (len buf) start) (value-min kind))) (short-header))
+           (t (read-items buf start big kind (fx- depth 1) n (fx- fuel n) nil)))))
+      ((and (fx= tag 7) (fx> (byte buf p) 1)) (bad-format "invalid GGUF boolean"))
+      (t (rt/ok-val (make-valueread (scalar buf p tag big) (fx+ p (value-min tag)) fuel)))))
+
+  ;; Parse metadata in file order but index each key once to reject duplicates.
+  (def- read-kvs ((buf str) (p i64) (big bool) (n i64) (fuel i64) (m (map str GgufMeta))) -> (pair sym any)
+    (if (fx= n 0) (rt/ok-val (cons m p))
+      (with-ok name (read-string buf p big (name-limit))
+        (let ((key (car name)) (next (cdr name)))
+          (cond
+            ((or (not (path-ok? key)) (map-has m key)) (bad-format "empty or duplicate GGUF metadata key"))
+            ((not (fits? (len buf) next 4)) (short-header))
+            (t
+             (let ((tag (word32 buf next big)))
+               (with-ok val (read-value buf (fx+ next 4) big tag 32 fuel)
+                 (read-kvs buf (valueread-next val) big (fx- n 1) (valueread-fuel val)
+                           (map-put m key (make-ggufmeta tag (valueread-value val))))))))))))
+
+  ;; Return element and byte counts of one block for the supported GGML types.
+  (def- geometry ((ty i64)) -> (pair i64 i64)
+    (cond ((or (fx= ty 0) (fx= ty 26)) (cons 1 4))
+          ((or (fx= ty 1) (fx= ty 25) (fx= ty 30)) (cons 1 2))
+          ((or (fx= ty 27) (fx= ty 28)) (cons 1 8))
+          ((fx= ty 24) (cons 1 1))
+          ((fx= ty 2) (cons 32 18)) ((fx= ty 3) (cons 32 20))
+          ((fx= ty 6) (cons 32 22)) ((fx= ty 7) (cons 32 24))
+          ((fx= ty 8) (cons 32 34)) ((fx= ty 9) (cons 32 36))
+          ((fx= ty 10) (cons 256 84)) ((fx= ty 11) (cons 256 110))
+          ((fx= ty 12) (cons 256 144)) ((fx= ty 13) (cons 256 176))
+          ((fx= ty 14) (cons 256 210)) ((fx= ty 15) (cons 256 292))
+          (t (cons 0 0))))
+
+  ;; GGUF tensors have positive dimensions and each row contains whole blocks.
+  (def- tensor-size ((ty i64) (dims (list i64))) -> i64
+    (let* ((g (geometry ty)) (elems (car g)) (width (cdr g)))
+      (if (or (fx= elems 0) (null dims) (fx> (length dims) 4)
+              (fx<= (car dims) 0) (not (fx= (fxmod (car dims) elems) 0))) -1
+        (let ((n (rt/shape-numel dims)))
+          (if (fx<= n 0) -1
+            (let ((blocks (fx/ n elems)))
+              (if (fx> blocks (fx/ (max-safe) width)) -1 (fx* blocks width))))))))
+
+  ;; Read dimensions from a previously checked directory entry span.
+  (def- read-dims ((buf str) (p i64) (big bool) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) (reverse acc)
+      (read-dims buf (fx+ p 8) big (fx- n 1) (cons (index64 buf p big) acc))))
+
+  ;; Parse one directory entry; data spans are checked after the base is known.
+  (def- read-info ((buf str) (p i64) (big bool)) -> (pair sym any)
+    (with-ok name (read-string buf p big (name-limit))
+      (let ((key (car name)) (next (cdr name)))
+        (cond
+          ((not (path-ok? key)) (bad-format "invalid GGUF tensor name"))
+          ((not (fits? (len buf) next 4)) (short-header))
+          (t
+           (let* ((rank (word32 buf next big)) (dp (fx+ next 4)))
+             (cond
+               ((or (fx< rank 1) (fx> rank 4)) (bad-format "GGUF tensor rank must be 1..4"))
+               ((not (fits? (len buf) dp (fx+ (fx* rank 8) 12))) (short-header))
+               (t (let* ((dims (read-dims buf dp big rank nil)) (tp (fx+ dp (fx* rank 8)))
+                         (ty (word32 buf tp big)) (off (index64 buf (fx+ tp 4) big))
+                         (nb (tensor-size ty dims)))
+                    (if (or (fx< off 0) (fx< nb 0)) (bad-format "invalid GGUF tensor type, dimensions, or offset")
+                      (rt/ok-val (cons (make-gguftensor key dims ty off nb) (fx+ tp 12)))))))))))))
+
+  ;; Check adjacent spans in sorted order, with no quadratic all-pairs scan.
+  (def- disjoint? ((xs (list i64)) (ends (map i64 i64)) (end i64)) -> bool
+    (or (null xs) (and (fx>= (car xs) end) (disjoint? (cdr xs) ends (map-get ends (car xs))))))
+
+  ;; Use a linear pass for in-order directories, sorting only out-of-order spans.
+  (def- validate-spans ((infos (list GgufTensor)) (align i64) (size i64) (end i64)) -> sym
+    (cond
+      ((null infos) 'ok)
+      (t (let* ((ti (car infos)) (off (gguftensor-offset ti)) (nb (gguftensor-nbytes ti)))
+           (cond ((not (and (fits? size off nb) (fx= (fxmod off align) 0))) 'bounds)
+                 ((fx< off end) 'unordered)
+                 (t (validate-spans (cdr infos) align size (fx+ off nb))))))))
+
+  ;; Out-of-order ranges remain legal; repeated starts or overlapping ends are not.
+  (def- sort-spans ((infos (list GgufTensor)) (align i64) (size i64)
+                    (starts (list i64)) (ends (map i64 i64))) -> bool
+    (if (null infos) (disjoint? (s/sort-i64s starts) ends 0)
+      (let* ((ti (car infos)) (off (gguftensor-offset ti)) (nb (gguftensor-nbytes ti)))
+        (and (fits? size off nb) (fx= (fxmod off align) 0) (not (map-has ends off))
+             (sort-spans (cdr infos) align size (cons off starts) (map-put ends off (fx+ off nb)))))))
+
+  ;; Collect names independently from the map so LIST preserves directory order.
+  (def- info-names ((xs (list GgufTensor)) (acc (list str))) -> (list str)
+    (if (null xs) acc (info-names (cdr xs) (cons (gguftensor-name (car xs)) acc))))
+
+  ;; The complete directory determines the base of all relative tensor offsets.
+  (def- finish-dir ((pos i64) (size i64) (big bool) (meta (map str GgufMeta))
+                    (tm (map str GgufTensor)) (rev (list GgufTensor))) -> (pair sym any)
+    (let* ((al (map-get-or meta "general.alignment" (make-ggufmeta 4 32)))
+           (align (if (fx= (ggufmeta-type al) 4) (ggufmeta-value al) 0)))
+      (if (not (alignment-ok? align)) (bad-format "invalid GGUF general.alignment")
+        (let* ((base (aligned pos align)) (infos (reverse rev)))
+          (if (or (fx< base 0) (and (not (null infos)) (fx> base size)))
+            (bad-format "GGUF data section is past end of file")
+            (let ((check (validate-spans infos align (fx- size base) 0)))
+              (if (or (eq check 'ok) (and (eq check 'unordered) (sort-spans infos align (fx- size base) nil (map))))
+                (rt/ok-val (make-directory big base meta tm (info-names rev nil)))
+                (bad-format "overlapping, misaligned, or out-of-bounds GGUF tensor data"))))))))
+
+  ;; Build the name index and retain file order for LIST and validation.
+  (def- read-infos ((buf str) (p i64) (big bool) (n i64) (size i64) (meta (map str GgufMeta))
+                    (tm (map str GgufTensor)) (acc (list GgufTensor))) -> (pair sym any)
+    (if (fx= n 0) (finish-dir p size big meta tm acc)
+      (with-ok info (read-info buf p big)
+        (let* ((ti (car info)) (key (gguftensor-name ti)))
+          (if (map-has tm key) (bad-format "duplicate GGUF tensor name")
+            (read-infos buf (cdr info) big (fx- n 1) size meta (map-put tm key ti) (cons ti acc)))))))
+
+  ;; The magic is a literal byte signature; only v3 also has a big-endian form.
+  (def- parse-header ((buf str) (size i64)) -> (pair sym any)
+    (cond
+      ((fx< (len buf) 24) (short-header))
+      ((not (equal (sub buf 0 4) "GGUF")) (bad-format "bad GGUF magic"))
+      (t
+       (let* ((le (bytes-u32-at buf 4)) (big (fx= le 50331648))
+              (nt (index64 buf 8 big)) (nk (index64 buf 16 big)))
+         (cond
+           ((not (or (fx= le 2) (fx= le 3) big)) (bad-format "unsupported GGUF version"))
+           ((or (fx< nt 0) (fx< nk 0) (fx> nt (count-limit)) (fx> nk (count-limit)))
+            (bad-format "invalid GGUF tensor or metadata count"))
+           (t (with-ok kv (read-kvs buf 24 big nk (fx- (count-limit) nk) (map))
+                (read-infos buf (cdr kv) big nt size (car kv) (map) nil))))))))
+
+  ;; Positional I/O retries EINTR and handles short transfers without seeking.
+  (def- transfer ((fd i64) (ptr int) (n i64) (off i64) (write? bool)) -> bool !ffi
+    (if (fx= n 0) t
+      (let* ((step (if (fx< n (io-chunk)) n (io-chunk)))
+             (got (if write? (gg-pwrite fd ptr step off) (gg-pread fd ptr step off))))
+        (cond
+          ((fx> got 0) (transfer fd (ffi-ptr-add ptr got) (fx- n got) (fx+ off got) write?))
+          ((and (fx< got 0) (fx= (ffi-read-i32 (gg-errno) 0) 4)) (transfer fd ptr n off write?))
+          (t nil)))))
+
+  ;; Read the bounded extent of the already verified regular descriptor.
+  (def- regular-size ((fd i64)) -> (pair sym any) !ffi
+    (let ((size (pg/path-guard-fd-size fd)))
+      (if (fx< size 0) (bad-format "GGUF file size is invalid or too large") (rt/ok-val size))))
+
+  ;; Read and release one bounded prefix, leaving only managed Alien bytes.
+  (def- read-prefix ((st rt/RtState) (fd i64) (n i64)) -> (pair sym any) !ffi
+    (with-ok buf (rt/rt-host-alloc! st n)
+      (let ((r (if (transfer fd buf n 0 nil) (rt/ok-val (ffi-read-str buf n))
+                 (bad-io "short read on GGUF header"))))
+        (rt/rt-host-free! st buf)
+        r)))
+
+  ;; Geometric prefix growth keeps total I/O linear in header size.
+  (def- read-dir ((st rt/RtState) (fd i64) (size i64) (n i64) (limit i64)) -> (pair sym any) !ffi
+    (with-ok prefix (read-prefix st fd n)
+      (let ((r (parse-header prefix size)))
+        (if (not (eq (car r) 'short)) r
+          (if (fx= n limit) (bad-format "truncated GGUF directory or header limit exceeded")
+            (read-dir st fd size (minimum limit (fx* n 4)) limit))))))
+
+  ;; A successful open pins the descriptor even when the path gets replaced.
+  (def- open-dir ((st rt/RtState) (fd i64)) -> (pair sym any) !ffi
+    (with-ok size (regular-size fd)
+      (let ((limit (minimum size (header-limit))))
+        (with-ok dir (read-dir st fd size (minimum limit 65536) limit)
+          (let ((id (ffi-handle-new (make-gguffile (rt/rtstate-raw st) fd dir))))
+            (if (fx> id 0) (rt/ok-val id) (rt/err-val "ERR_OOM" "GGUF handle table full")))))))
+
+  ;; GGUF_OPEN path -> GGUF handle.
+  (def open-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 1)) (bad-arg "GGUF_OPEN path")
+      (with-ok fd (pg/path-guard-open-read (car args))
+        (let ((r (open-dir st fd)))
+          (if (eq (car r) 'err) (gg-close fd) 0)
+          r))))
+
+  ;; An arbitrary runtime handle must not alias an open GGUF file in this state.
+  (def- get-file ((st rt/RtState) (id i64)) -> (pair sym any) !ffi
+    (let ((file (ffi-handle-get id)))
+      (if (and (gguffile-p file) (= (gguffile-owner file) (rt/rtstate-raw st))) (rt/ok-val file)
+        (rt/err-val "ERR_NOT_FOUND" "unknown GGUF handle"))))
+
+  ;; GGUF_CLOSE handle -> 0. Linux releases the descriptor even on EINTR.
+  (def close-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 1)) (bad-arg "GGUF_CLOSE handle")
+      (with-ok id (rt/arg-u64 args 0 "GGUF handle")
+        (with-ok file (get-file st id)
+          (ffi-handle-free id)
+          (if (fx= (gg-close (gguffile-fd file)) 0) (rt/ok-val 0) (bad-io "cannot close GGUF file"))))))
+
+  ;; GGUF_LIST handle -> tensor names in file order.
+  (def list-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 1)) (bad-arg "GGUF_LIST handle")
+      (with-ok id (rt/arg-u64 args 0 "GGUF handle")
+        (with-ok file (get-file st id) (rt/ok-val (directory-names (gguffile-dir file)))))))
+
+  ;; GGUF_META handle [key] -> metadata map or one typed GgufMeta.
+  (def meta-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((n (length args)))
+      (if (or (fx< n 1) (fx> n 2)) (bad-arg "GGUF_META handle [key]")
+        (with-ok id (rt/arg-u64 args 0 "GGUF handle")
+          (with-ok file (get-file st id)
+            (let* ((m (directory-meta (gguffile-dir file))) (x (if (fx= n 2) (map-get-or m (cadr args) nil) m)))
+              (if (null x) (rt/err-val "ERR_NOT_FOUND" "unknown GGUF metadata key") (rt/ok-val x))))))))
+
+  ;; The two load verbs and INFO share the same indexed name resolution.
+  (def- find-info ((file GgufFile) (name str)) -> (pair sym any)
+    (let ((x (map-get-or (directory-tensors (gguffile-dir file)) name nil)))
+      (if (null x) (rt/err-val "ERR_NOT_FOUND" "unknown GGUF tensor name") (rt/ok-val x))))
+
+  ;; GGUF_INFO handle name -> GgufTensor directory entry.
+  (def info-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 2)) (bad-arg "GGUF_INFO handle name")
+      (with-ok id (rt/arg-u64 args 0 "GGUF handle")
+        (with-ok file (get-file st id) (find-info file (cadr args))))))
+
+  ;; Map scalars to host dtypes, widening I8/I16 because the runtime has no narrow signed slots.
+  (def- runtime-type ((ty i64)) -> i64
+    (cond ((fx= ty 0) (rt/DT-F32)) ((fx= ty 1) (rt/DT-F16)) ((fx= ty 30) (rt/DT-BF16))
+          ((and (fx>= ty 24) (fx<= ty 26)) (rt/DT-I32))
+          ((fx= ty 27) (rt/DT-I64)) ((fx= ty 28) (rt/DT-F64))
+          (t (rt/DT-U8))))
+
+  ;; Reverse only the scalar lanes (or quantized block scales), not the quants.
+  (def- swap-lane ((p int) (lo i64) (hi i64)) -> i64 !ffi
+    (if (fx>= lo hi) 0
+      (let ((a (ffi-read-u8 p lo)) (b (ffi-read-u8 p hi)))
+        (ffi-write-u8 p lo b)
+        (ffi-write-u8 p hi a)
+        (swap-lane p (fx+ lo 1) (fx- hi 1)))))
+
+  ;; Runtime storage is little-endian; GGUF v3 can encode big-endian lanes.
+  (def- swap-lanes ((p int) (i i64) (n i64) (step i64) (width i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (swap-lane p i (fx+ i (fx- width 1)))
+        (swap-lanes p (fx+ i step) n step width))))
+
+  ;; Reverse the 16-bit group sums that end each Q8_K block.
+  (def- swap-sums ((p int) (off i64) (n i64) (step i64)) -> i64 !ffi
+    (if (fx= off 292) 0
+      (progn (swap-lanes p off n step 2) (swap-sums p (fx+ off 2) n step))))
+
+  ;; Besides the quants, big-endian blocks hold d, sometimes a second half (dmin or a sum), the 32-bit
+  ;; high-bit mask of Q5_0 and Q5_1, and in Q8_K a binary32 d with 16-bit sums.
+  (def- swap-blocks ((p int) (n i64) (ty i64) (step i64)) -> i64 !ffi
+    (if (fx= ty 15)
+      (progn (swap-lanes p 0 n step 4) (swap-sums p 260 n step))
+      (let ((d (cond ((fx= ty 10) 80) ((fx= ty 11) 108) ((fx= ty 14) 208) (t 0))))
+        (swap-lanes p d n step 2)
+        (if (or (fx= ty 3) (fx= ty 7) (fx= ty 9) (fx= ty 10) (fx= ty 12) (fx= ty 13))
+          (swap-lanes p (fx+ d 2) n step 2) 0)
+        (cond ((fx= ty 6) (swap-lanes p 2 n step 4)) ((fx= ty 7) (swap-lanes p 4 n step 4)) (t 0)))))
+
+  ;; Convert a binary16 lane after the block has been normalized to little endian.
+  (def- half-at ((src int) (off i64)) -> f64 !ffi
+    (f16-bits->f32 (ffi-read-u16 src off)))
+
+  ;; Q4 packs the first 16 values in low nibbles and the last 16 in high nibbles.
+  (def- unpack-q4 ((src int) (off i64) (dst int) (out i64) (scale f64) (i i64)) -> i64 !ffi
+    (if (fx= i 16) 0
+      (let* ((q (ffi-read-u8 src (fx+ off i))) (p (fx+ out (fx* 4 i))))
+        (ffi-write-f32 dst p (f64* scale (f64 (fx- (fxand q 15) 8))))
+        (ffi-write-f32 dst (fx+ p 64) (f64* scale (f64 (fx- (fxshr q 4) 8))))
+        (unpack-q4 src off dst out scale (fx+ i 1)))))
+
+  ;; Q4_1, Q5_0 and Q5_1 use the Q4_0 nibble order. Q5 adds one mask bit per lane at hi, and hi 0 means none.
+  (def- unpack-q45 ((src int) (off i64) (hi i64) (dst int) (out i64) (scale f64) (low f64) (bias i64) (i i64)) -> i64 !ffi
+    (if (fx= i 32) 0
+      (let* ((b (ffi-read-u8 src (fx+ off (fxand i 15)))) (q (if (fx< i 16) (fxand b 15) (fxshr b 4)))
+             (top (if (fx= hi 0) 0 (fxand (fxshr (ffi-read-u8 src (fx+ hi (fxshr i 3))) (fxand i 7)) 1)))
+             (x (f64* scale (f64 (fx- (fx+ q (fxshl top 4)) bias)))))
+        (ffi-write-f32 dst (fx+ out (fx* 4 i)) (if (fx= bias 0) (f64+ x low) x))
+        (unpack-q45 src off hi dst out scale low bias (fx+ i 1)))))
+
+  ;; Q8 blocks store n signed 8-bit values after their scale (and, in Q8_1, a sum).
+  (def- unpack-q8 ((src int) (off i64) (dst int) (out i64) (scale f64) (n i64) (i i64)) -> i64 !ffi
+    (if (fx= i n) 0
+      (progn
+        (ffi-write-f32 dst (fx+ out (fx* 4 i)) (f64* scale (f64 (signed (ffi-read-u8 src (fx+ off i)) 8))))
+        (unpack-q8 src off dst out scale n (fx+ i 1)))))
+
+  ;; Q2_K has 16 groups of 16, with scale and min in the two nibbles.
+  (def- q2k-groups ((src int) (p i64) (dst int) (out i64) (d f64) (dmin f64) (g i64)) -> i64 !ffi
+    (if (fx= g 16) 0
+      (let* ((sm (ffi-read-u8 src (fx+ p g)))
+             (q (fx+ p (fx+ 16 (fx+ (fx* 32 (fxshr g 3)) (fx* 16 (fxand g 1)))))))
+        (q2k-lanes src q dst (fx+ out (fx* g 64)) (fxand g 6)
+                   (f64* d (f64 (fxand sm 15))) (f64* dmin (f64 (fxshr sm 4))) 0)
+        (q2k-groups src p dst out d dmin (fx+ g 1)))))
+
+  ;; Each byte holds one lane from four 32-element planes.
+  (def- q2k-lanes ((src int) (q i64) (dst int) (out i64) (shift i64) (d f64) (m f64) (j i64)) -> i64 !ffi
+    (if (fx= j 16) 0
+      (let ((v (fxand (fxshr (ffi-read-u8 src (fx+ q j)) shift) 3)))
+        (ffi-write-f32 dst (fx+ out (fx* j 4)) (f64- (f64* d (f64 v)) m))
+        (q2k-lanes src q dst out shift d m (fx+ j 1)))))
+
+  ;; Q3_K packs 16 biased signed scales: eight low-nibble pairs plus four high-plane bytes.
+  (def- q3k-scale ((src int) (p i64) (g i64)) -> i64 !ffi
+    (let* ((lo (ffi-read-u8 src (fx+ p (fxand g 7))))
+           (hi (ffi-read-u8 src (fx+ p (fx+ 8 (fxand g 3))))))
+      (fx- (fx+ (fxand (fxshr lo (if (fx< g 8) 0 4)) 15)
+                 (fxshl (fxand (fxshr hi (fx* 2 (fxshr g 2))) 3) 4)) 32)))
+
+  ;; Q3_K uses Q2_K's low planes and one mask bit per lane in eight 32-element planes.
+  (def- q3k-groups ((src int) (p i64) (dst int) (out i64) (d f64) (g i64)) -> i64 !ffi
+    (if (fx= g 16) 0
+      (let* ((mask (fx+ p (fx* 16 (fxand g 1))))
+             (q (fx+ mask (fx+ 32 (fx* 32 (fxshr g 3)))))
+             (scale (f64* d (f64 (q3k-scale src (fx+ p 96) g)))))
+        (q3k-lanes src q mask dst (fx+ out (fx* g 64)) (fxand g 6) (fxshl 1 (fxshr g 1)) scale 0)
+        (q3k-groups src p dst out d (fx+ g 1)))))
+
+  ;; An unset high bit subtracts four from the unsigned low bits, yielding -4..3.
+  (def- q3k-lanes ((src int) (q i64) (mask i64) (dst int) (out i64)
+                   (shift i64) (bit i64) (d f64) (j i64)) -> i64 !ffi
+    (if (fx= j 16) 0
+      (let* ((lo (fxand (fxshr (ffi-read-u8 src (fx+ q j)) shift) 3))
+             (v (if (fx= (fxand (ffi-read-u8 src (fx+ mask j)) bit) 0) (fx- lo 4) lo)))
+        (ffi-write-f32 dst (fx+ out (fx* j 4)) (f64* d (f64 v)))
+        (q3k-lanes src q mask dst out shift bit d (fx+ j 1)))))
+
+  ;; Q4_K and Q5_K share eight 6-bit scales and mins packed into 12 bytes.
+  (def- k-scale-min ((src int) (p i64) (g i64) (min? bool)) -> i64 !ffi
+    (let* ((col (fx+ (fxand g 3) (if min? 4 0)))
+           (head (ffi-read-u8 src (fx+ p col))))
+      (if (fx< g 4) (fxand head 63)
+        (let ((tail (ffi-read-u8 src (fx+ p (fx+ g 4)))))
+          (fx+ (fxand (fxshr tail (if min? 4 0)) 15) (fxshl (fxshr head 6) 4))))))
+
+  ;; The low nibbles alternate with high nibbles in 32-lane groups; Q5_K adds a bit plane.
+  (def- q45k-groups ((src int) (p i64) (dst int) (out i64) (d f64) (dm f64) (q5? bool) (g i64)) -> i64 !ffi
+    (if (fx= g 8) 0
+      (let* ((q (fx+ p (fx+ (if q5? 48 16) (fx* 32 (fxshr g 1)))))
+             (scale (f64* d (f64 (k-scale-min src (fx+ p 4) g nil))))
+             (m (f64* dm (f64 (k-scale-min src (fx+ p 4) g t)))))
+        (q45k-lanes src q (fx+ p 16) dst (fx+ out (fx* g 128)) (fx* 4 (fxand g 1))
+                    (if q5? (fxshl 1 g) 0) scale m 0)
+        (q45k-groups src p dst out d dm q5? (fx+ g 1)))))
+
+  ;; A zero bit selector means Q4_K, whose first quant byte is not a high plane.
+  (def- q45k-lanes ((src int) (q i64) (hi i64) (dst int) (out i64)
+                    (shift i64) (bit i64) (d f64) (m f64) (j i64)) -> i64 !ffi
+    (if (fx= j 32) 0
+      (let* ((lo (fxand (fxshr (ffi-read-u8 src (fx+ q j)) shift) 15))
+             (v (if (and (not (fx= bit 0)) (not (fx= (fxand (ffi-read-u8 src (fx+ hi j)) bit) 0)))
+                  (fx+ lo 16) lo)))
+        (ffi-write-f32 dst (fx+ out (fx* j 4)) (f64- (f64* d (f64 v)) m))
+        (q45k-lanes src q hi dst out shift bit d m (fx+ j 1)))))
+
+  ;; Q6_K has two 128-element halves, each split into four 32-lane planes.
+  (def- q6k-groups ((src int) (p i64) (dst int) (out i64) (d f64) (g i64)) -> i64 !ffi
+    (if (fx= g 16) 0
+      (let* ((half (fxshr g 3)) (lane (fx* 16 (fxand g 1)))
+             (lo (fx+ p (fx+ lane (fx+ (fx* half 64) (fx* 16 (fxand g 2))))))
+             (hi (fx+ p (fx+ 128 (fx+ lane (fx* half 32)))))
+             (scale (f64* d (f64 (signed (ffi-read-u8 src (fx+ p (fx+ 192 g))) 8)))))
+        (q6k-lanes src lo hi dst (fx+ out (fx* g 64)) (fxand g 4) (fxand g 6) scale 0)
+        (q6k-groups src p dst out d (fx+ g 1)))))
+
+  ;; Join the low four and high two bits, then remove the bias of 32.
+  (def- q6k-lanes ((src int) (lo i64) (hi i64) (dst int) (out i64)
+                   (sl i64) (sh i64) (d f64) (j i64)) -> i64 !ffi
+    (if (fx= j 16) 0
+      (let* ((a (fxand (fxshr (ffi-read-u8 src (fx+ lo j)) sl) 15))
+             (b (fxand (fxshr (ffi-read-u8 src (fx+ hi j)) sh) 3))
+             (v (fx- (fx+ a (fxshl b 4)) 32)))
+        (ffi-write-f32 dst (fx+ out (fx* j 4)) (f64* d (f64 v)))
+        (q6k-lanes src lo hi dst out sl sh d (fx+ j 1)))))
+
+  ;; Convert one chunk of complete, little-endian blocks into native slot storage.
+  (def- unpack ((src int) (dst int) (blocks i64) (ty i64) (step i64) (out-step i64)
+                (i i64) (out i64)) -> i64 !ffi
+    (if (fx= blocks 0) 0
+      (progn
+        (cond
+          ((fx= ty 2) (unpack-q4 src (fx+ i 2) dst out (half-at src i) 0))
+          ((fx= ty 3) (unpack-q45 src (fx+ i 4) 0 dst out (half-at src i) (half-at src (fx+ i 2)) 0 0))
+          ((fx= ty 6) (unpack-q45 src (fx+ i 6) (fx+ i 2) dst out (half-at src i) 0.0 16 0))
+          ((fx= ty 7) (unpack-q45 src (fx+ i 8) (fx+ i 4) dst out (half-at src i) (half-at src (fx+ i 2)) 0 0))
+          ((fx= ty 8) (unpack-q8 src (fx+ i 2) dst out (half-at src i) 32 0))
+          ((fx= ty 9) (unpack-q8 src (fx+ i 4) dst out (half-at src i) 32 0))
+          ((fx= ty 15) (unpack-q8 src (fx+ i 4) dst out (ffi-read-f32 src i) 256 0))
+          ((fx= ty 10) (q2k-groups src i dst out (half-at src (fx+ i 80)) (half-at src (fx+ i 82)) 0))
+          ((fx= ty 11) (q3k-groups src i dst out (half-at src (fx+ i 108)) 0))
+          ((or (fx= ty 12) (fx= ty 13)) (q45k-groups src i dst out (half-at src i) (half-at src (fx+ i 2)) (fx= ty 13) 0))
+          ((fx= ty 14) (q6k-groups src i dst out (half-at src (fx+ i 208)) 0))
+          ((fx= ty 24) (ffi-write-i32 dst out (signed (ffi-read-u8 src i) 8)))
+          ((fx= ty 25) (ffi-write-i32 dst out (signed (ffi-read-u16 src i) 16)))
+          ((fx= ty 30) (ffi-write-i32 dst out (signed (fxshl (ffi-read-u16 src i) 16) 32)))
+          (t (ffi-write-f32 dst out (half-at src i))))
+        (unpack src dst (fx- blocks 1) ty step out-step (fx+ i step) (fx+ out out-step)))))
+
+  ;; Process bounded batches of complete blocks with pread and a reused scratch buffer.
+  (def- widen-chunks ((fd i64) (src int) (dst int) (off i64) (left i64)
+                      (ty i64) (g (pair i64 i64)) (big bool)) -> bool !ffi
+    (if (fx= left 0) t
+      (let* ((n (minimum left 4096)) (step (cdr g)) (nb (fx* n step)) (out-step (fx* 4 (car g))))
+        (if (not (transfer fd src nb off nil)) nil
+          (progn
+            (if big (normalize-endian src nb ty g) 0)
+            (unpack src dst n ty step out-step 0 0)
+            (widen-chunks fd src (ffi-ptr-add dst (fx* n out-step))
+                          (fx+ off nb) (fx- left n) ty g big))))))
+
+  ;; Raw loads and widening use identical endian conversion on wire bytes.
+  (def- normalize-endian ((p int) (n i64) (ty i64) (g (pair i64 i64))) -> i64 !ffi
+    (let ((width (cdr g)))
+      (cond ((fx> (car g) 1) (swap-blocks p n ty width))
+            ((fx> width 1) (swap-lanes p 0 n width width))
+            (t 0))))
+
+  ;; Drop a freshly allocated tensor if a later step fails; never publish partial data.
+  (def- complete-load ((st rt/RtState) (slot rt/TensorSlot) (r (pair sym any))) -> (pair sym any) !ffi
+    (let ((id (rt/tensorslot-handle slot)))
+      (if (eq (car r) 'ok) (rt/ok-val id)
+        (progn (rt/rt-tensor-free! st id) r))))
+
+  ;; Read raw bytes straight into the host slot (no payload-sized string allocations).
+  (def- load-raw ((st rt/RtState) (file GgufFile) (ti GgufTensor) (off i64)) -> (pair sym any) !ffi
+    (let* ((ty (gguftensor-type ti)) (nb (gguftensor-nbytes ti)) (g (geometry ty))
+           (shape (if (fx> (car g) 1) (list nb) (gguftensor-dims ti))))
+      (with-ok slot (rt/rt-tensor-alloc! st (runtime-type ty) shape nil)
+        (let* ((p (rt/tensorslot-host-ptr slot)) (ok (transfer (gguffile-fd file) p nb off nil)))
+          (if (and ok (directory-big (gguffile-dir file)))
+            (normalize-endian p nb ty g) 0)
+          (complete-load st slot (if ok (rt/ok-val 0) (bad-io "short read on GGUF tensor")))))))
+
+  ;; Widen narrow integers to I32 or decode quantized/half floats to F32 with bounded scratch.
+  (def- load-widen ((st rt/RtState) (file GgufFile) (ti GgufTensor) (off i64) (dt i64)) -> (pair sym any) !ffi
+    (let* ((ty (gguftensor-type ti)) (g (geometry ty)) (nb (gguftensor-nbytes ti)))
+      (with-ok slot (rt/rt-tensor-alloc! st dt (gguftensor-dims ti) nil)
+        (complete-load st slot
+          (with-ok buf (rt/rt-host-alloc! st (minimum nb (fx* 4096 (cdr g))))
+            (let ((ok (widen-chunks (gguffile-fd file) buf (rt/tensorslot-host-ptr slot) off
+                         (fx/ nb (cdr g)) ty g (directory-big (gguffile-dir file)))))
+              (rt/rt-host-free! st buf)
+              (if ok (rt/ok-val 0) (bad-io "short read on GGUF tensor"))))))))
+
+  ;; Resolve and check the tensor before allocating any host storage.
+  (def- load ((st rt/RtState) (args (list str)) (dequant bool)) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 2)) (bad-arg "GGUF_LOAD or GGUF_LOAD_DEQUANT_F32 handle name")
+      (with-ok id (rt/arg-u64 args 0 "GGUF handle")
+        (with-ok file (get-file st id)
+          (with-ok ti (find-info file (cadr args))
+            (let ((ty (gguftensor-type ti)) (off (fx+ (directory-base (gguffile-dir file)) (gguftensor-offset ti))))
+              (cond
+                ((not dequant)
+                 (if (or (fx= ty 24) (fx= ty 25)) (load-widen st file ti off (rt/DT-I32))
+                   (load-raw st file ti off)))
+                ((fx= ty 0) (load-raw st file ti off))
+                ((or (fx= ty 1) (fx= ty 30) (fx> (car (geometry ty)) 1))
+                 (load-widen st file ti off (rt/DT-F32)))
+                (t (rt/err-val "ERR_DTYPE" "GGUF tensor type cannot be dequantized to f32")))))))))
+
+  ;; GGUF_LOAD handle name -> packed quants in U8; I8/I16 are sign-extended into I32.
+  (def load-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (load st args nil))
+  ;; GGUF_LOAD_DEQUANT_F32 handle name -> F32 runtime tensor handle.
+  (def dequant-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (load st args t))
+
+  ;; The writer stages directory bytes and references existing runtime slots.
+  (struct SaveTensor (entry str) (ptr i64) (offset i64) (nbytes i64))
+  ;; Staging is complete and validated before the destination is touched.
+  (struct SavePlan (tensors (list SaveTensor)) (kv (list str)) (align i64)
+                   (header-bytes i64) (data-bytes i64))
+  ;; An encoded metadata value consumes arguments and shares the reader's item limit.
+  (struct ValueWrite (raw str) (args (list str)) (fuel i64))
+
+  ;; Strings on disk are prefixed by their byte length, not their character count.
+  (def- encode-string ((x str)) -> str (cat (bytes-u64 (len x)) x))
+
+  ;; Map the canonical writer tag names to their GGUF wire discriminants.
+  (def- meta-tag ((kind str)) -> i64
+    (cond ((equal kind "u8") 0) ((equal kind "i8") 1)
+          ((equal kind "u16") 2) ((equal kind "i16") 3)
+          ((equal kind "u32") 4) ((equal kind "i32") 5)
+          ((equal kind "f32") 6) ((equal kind "bool") 7)
+          ((equal kind "str") 8)
+          ((and (fx> (len kind) 6) (equal (sub kind 0 6) "array:")) 9)
+          ((equal kind "u64") 10) ((equal kind "i64") 11) ((equal kind "f64") 12)
+          (t -1)))
+
+  ;; Require a known leaf type even when a nested array has no elements.
+  (def- valid-meta-kind? ((kind str) (depth i64)) -> bool
+    (let ((tag (meta-tag kind)))
+      (cond ((fx< tag 0) nil) ((not (fx= tag 9)) t) ((fx= depth 0) nil)
+            (t (valid-meta-kind? (sub kind 6 (len kind)) (fx- depth 1))))))
+
+  ;; Decimal accumulation compares before multiplying, including at UINT64_MAX.
+  (def- decimal ((x str) (i i64) (acc int) (limit int)) -> (pair sym any)
+    (if (fx= i (len x)) (rt/ok-val acc)
+      (let ((d (fx- (byte x i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (u64< (u64-div (u64- limit d) 10) acc))
+          (bad-arg "invalid or overflowing GGUF integer metadata")
+          (decimal x (fx+ i 1) (u64+ (u64* acc 10) d) limit)))))
+
+  ;; Encode a validated signed or unsigned decimal into the exact wire width.
+  (def- encode-int ((x str) (tag i64)) -> (pair sym any)
+    (let* ((n (len x))
+           (neg (and (fx> n 0) (fx= (byte x 0) 45)))
+           (start (if (or neg (and (fx> n 0) (fx= (byte x 0) 43))) 1 0))
+           (signed? (or (fx= tag 1) (fx= tag 3) (fx= tag 5) (fx= tag 11)))
+           (width (value-min tag))
+           (bits (fx* width 8))
+           (limit
+             (cond
+               (signed? (u64- (u64-shl 1 (fx- bits 1)) (if neg 0 1)))
+               ((fx= bits 64) 18446744073709551615)
+               (t (u64- (u64-shl 1 bits) 1)))))
+      (if (or (fx= n start) (and neg (not signed?))) (bad-arg "invalid GGUF integer metadata")
+        (with-ok v (decimal x start 0 limit)
+          (rt/ok-val (sub (bytes-u64 (if neg (u64- 0 v) v)) 0 width))))))
+
+  ;; Require a numeric start after an optional sign, not whitespace or NaN/Inf words.
+  (def- numeric-start? ((x str)) -> bool
+    (and (path-ok? x)
+         (let* ((b (byte x 0)) (i (if (or (fx= b 43) (fx= b 45)) 1 0)))
+           (and (fx< i (len x))
+                (let ((c (byte x i))) (or (fx= c 46) (and (fx>= c 48) (fx<= c 57))))))))
+
+  ;; Parse correctly rounded floating values at the target width and reject trailing input.
+  (def- encode-float ((st rt/RtState) (x str) (tag i64)) -> (pair sym any) !ffi
+    (let ((n (len x)))
+      (if (or (not (numeric-start? x)) (fx> n 4096)) (bad-arg "invalid GGUF float metadata")
+        (with-ok p (rt/rt-host-alloc! st (fx+ n 9))
+          (let* ((loc (gg-newlocale 2 "C" 0)) ; LC_NUMERIC_MASK
+                 (src (ffi-ptr-add p 8)) (_ (ffi-write-bytes src n x)) (_nul (ffi-write-u8 src n 0))
+                 (val (if (= loc 0) 0.0 (if (fx= tag 6) (gg-strtof src p loc) (gg-strtod src p loc))))
+                 (bits (f64->bits val))
+                 (nonfinite? (u64= (u64-and bits 9218868437227405312) 9218868437227405312))
+                 (ok (and (not (= loc 0)) (= (ffi-read-ptr p 0) (ffi-ptr-add src n)))))
+            (if (not (= loc 0)) (gg-freelocale loc) 0)
+            (rt/rt-host-free! st p)
+            (cond ((or (not ok) nonfinite?) (bad-arg "invalid or overflowing GGUF float metadata"))
+                  ((fx= tag 6) (rt/ok-val (bytes-u32 (f64->f32-bits val))))
+                  (t (rt/ok-val (bytes-u64 bits)))))))))
+
+  ;; Parse one scalar argument without pretending invalid text is a numeric zero.
+  (def- encode-scalar ((st rt/RtState) (x str) (tag i64)) -> (pair sym any) !ffi
+    (cond
+      ((fx= tag 8) (if (fx<= (len x) (fx- (header-limit) 8)) (rt/ok-val (encode-string x))
+                     (bad-arg "GGUF string exceeds header limit")))
+      ((fx= tag 7) (cond ((or (equal x "true") (equal x "1")) (rt/ok-val (bytes-byte 1)))
+                        ((or (equal x "false") (equal x "0")) (rt/ok-val (bytes-byte 0)))
+                        (t (bad-arg "invalid GGUF boolean metadata"))))
+      ((or (fx= tag 6) (fx= tag 12)) (encode-float st x tag))
+      (t (encode-int x tag))))
+
+  ;; A counted array consumes exactly its items, leaving the next writer argument.
+  (def- encode-items ((st rt/RtState) (kind str) (args (list str)) (n i64) (used i64)
+                     (fuel i64) (acc (list str))) -> (pair sym any) !ffi
+    (if (fx= n 0) (rt/ok-val (make-valuewrite (bytes-concat (reverse acc)) args fuel))
+      (with-ok item (encode-value st kind args fuel)
+        (let* ((raw (valuewrite-raw item)) (nb (len raw)))
+          (if (not (fits? (header-limit) used nb)) (bad-arg "GGUF array exceeds header limit")
+            (encode-items st kind (valuewrite-args item) (fx- n 1) (fx+ used nb)
+                          (valuewrite-fuel item) (cons raw acc)))))))
+
+  ;; Scalars take one token. Arrays carry a count followed by values of their element type.
+  (def- encode-value ((st rt/RtState) (kind str) (args (list str)) (fuel i64)) -> (pair sym any) !ffi
+    (if (null args) (bad-arg "missing GGUF metadata value")
+      (let ((tag (meta-tag kind)))
+        (if (not (fx= tag 9))
+          (with-ok raw (encode-scalar st (car args) tag) (rt/ok-val (make-valuewrite raw (cdr args) fuel)))
+          (with-ok n (rt/arg-u64 args 0 "GGUF array count")
+            (if (fx> n fuel) (bad-arg "GGUF array item limit exceeded")
+              (let* ((elem (sub kind 6 (len kind))) (hdr (cat (bytes-u32 (meta-tag elem)) (bytes-u64 n))))
+                (encode-items st elem (cdr args) n 12 (fx- fuel n) (list hdr)))))))))
+
+  ;; Supported runtime scalar dtypes have direct wire representations.
+  (def- scalar-ggml ((dt i64)) -> i64
+    (cond ((fx= dt (rt/DT-F32)) 0) ((fx= dt (rt/DT-F16)) 1) ((fx= dt (rt/DT-BF16)) 30)
+          ((fx= dt (rt/DT-I32)) 26) ((fx= dt (rt/DT-I64)) 27) ((fx= dt (rt/DT-F64)) 28)
+          (t -1)))
+
+  ;; Explicit quantized descriptors supply the logical shape missing from a U8 slot.
+  (def- save-spec ((args (list str)) (slot rt/TensorSlot)) -> (pair sym any)
+    (if (equal (car args) "--quant")
+      (with-ok shape (rt/arg-shape args 4 "GGUF quantized shape")
+        (let* ((type (nth 3 args)) (ty (cond ((equal type "q4_0") 2) ((equal type "q8_0") 8) (t -1))))
+          (if (and (fx>= ty 0) (fx= (rt/tensorslot-dtype slot) (rt/DT-U8))) (rt/ok-val (cons ty shape))
+            (bad-arg "GGUF --quant requires q4_0 or q8_0 and a packed u8 tensor"))))
+      (rt/ok-val (cons (scalar-ggml (rt/tensorslot-dtype slot)) (rt/tensorslot-shape slot)))))
+
+  ;; Serialize dimensions in their on-disk order as part of a small directory entry.
+  (def- encode-dims ((dims (list i64))) -> str
+    (if (null dims) "" (cat (bytes-u64 (car dims)) (encode-dims (cdr dims)))))
+
+  ;; Construct a staging entry only when logical shape and slot extent agree.
+  (def- save-tensor ((st rt/RtState) (args (list str)) (name str) (off i64)) -> (pair sym any) !ffi
+    (let ((quant (equal (car args) "--quant")))
+      (with-ok slot (rt/arg-tensor st args (if quant 2 1) "GGUF tensor handle")
+        (with-ok spec (save-spec args slot)
+          (let* ((ty (car spec)) (dims (cdr spec)) (nb (tensor-size ty dims)))
+            (if (or (fx< nb 0) (not (fx= nb (rt/tensorslot-nbytes slot))) (rt/tensorslot-is-cuda slot)
+                    (= (rt/tensorslot-host-ptr slot) 0) (not (fits? (max-safe) off nb)))
+              (bad-arg "unsupported GGUF tensor dtype, shape, or extent")
+              (rt/ok-val (make-savetensor
+                (bytes-concat (list (encode-string name) (bytes-u32 (length dims)) (encode-dims dims)
+                               (bytes-u32 ty) (bytes-u64 off)))
+                (rt/tensorslot-host-ptr slot) off nb))))))))
+
+  ;; Stage metadata first so the final alignment is known before assigning offsets.
+  (def- collect-save ((st rt/RtState) (args (list str)) (keys (map str bool))
+                      (kv (list str)) (tensors (list (list str))) (align i64) (hsize i64)
+                      (fuel i64)) -> (pair sym any) !ffi
+    (cond
+      ((null args)
+       (if (fx> (length tensors) (count-limit)) (bad-arg "GGUF tensor count exceeds limit")
+         (plan-tensors st (reverse tensors) (map) nil (reverse kv) align hsize 0)))
+      ((equal (car args) "--meta")
+       (with-ok key (rt/arg-str args 1 "GGUF metadata key")
+         (with-ok kind (rt/arg-str args 2 "GGUF metadata type")
+           (let* ((tag (meta-tag kind)) (alignment? (equal key "general.alignment")))
+             (if (or (fx= fuel 0) (not (path-ok? key)) (fx> (len key) (name-limit)) (map-has keys key)
+                     (not (valid-meta-kind? kind 32)) (and alignment? (not (fx= tag 4))))
+               (bad-arg "invalid GGUF metadata key, type, or count")
+               (with-ok val (encode-value st kind (cdr (cddr args)) (fx- fuel 1))
+                 (let* ((raw (valuewrite-raw val)) (nb (fx+ (fx+ 12 (len key)) (len raw)))
+                        (a (if alignment? (bytes-u32-at raw 0) align)))
+                   (if (or (not (alignment-ok? a)) (not (fits? (header-limit) hsize nb)))
+                     (bad-arg "invalid GGUF alignment or header size")
+                     (collect-save st (valuewrite-args val) (map-put keys key t)
+                       (cons (bytes-concat (list (encode-string key) (bytes-u32 tag) raw)) kv)
+                       tensors a (fx+ hsize nb) (valuewrite-fuel val))))))))))
+      ((equal (car args) "--quant")
+       (with-ok shape (rt/arg-str args 4 "GGUF quantized shape")
+         (collect-save st (cdr (cddr (cddr args))) keys kv
+                       (cons (list "--quant" (cadr args) (nth 2 args) (nth 3 args) shape) tensors) align hsize fuel)))
+      ((null (cdr args)) (bad-arg "missing GGUF tensor handle"))
+      (t (collect-save st (cddr args) keys kv (cons (list (car args) (cadr args)) tensors) align hsize fuel))))
+
+  ;; Compute aligned relative offsets and header size using checked arithmetic.
+  (def- plan-tensors ((st rt/RtState) (xs (list (list str))) (seen (map str bool))
+                      (rev (list SaveTensor)) (kv (list str)) (align i64) (hsize i64) (off i64)) -> (pair sym any) !ffi
+    (if (null xs) (rt/ok-val (make-saveplan (reverse rev) kv align hsize off))
+      (let* ((args (car xs)) (name (if (equal (car args) "--quant") (cadr args) (car args))))
+        (if (or (not (path-ok? name)) (fx> (len name) (name-limit)) (map-has seen name) (fx< off 0))
+          (bad-arg "invalid or duplicate GGUF tensor name or offset")
+          (with-ok item (save-tensor st args name off)
+            (let ((nb (len (savetensor-entry item))))
+              (if (not (fits? (header-limit) hsize nb)) (bad-arg "GGUF header exceeds limit")
+                (plan-tensors st (cdr xs) (map-put seen name t) (cons item rev) kv align (fx+ hsize nb)
+                  (aligned (fx+ off (savetensor-nbytes item)) align)))))))))
+
+  ;; Join the header once, without copying any tensor payload.
+  (def- tensor-entries ((xs (list SaveTensor)) (rev (list str))) -> (list str)
+    (if (null xs) (reverse rev) (tensor-entries (cdr xs) (cons (savetensor-entry (car xs)) rev))))
+
+  ;; Stream existing host slots to their prevalidated offsets.
+  (def- write-tensors ((fd i64) (base i64) (xs (list SaveTensor))) -> bool !ffi
+    (if (null xs) t
+      (let ((x (car xs)))
+        (if (transfer fd (savetensor-ptr x) (savetensor-nbytes x) (fx+ base (savetensor-offset x)) t)
+          (write-tensors fd base (cdr xs)) nil))))
+
+  ;; Set file length first so every padding byte reads as zero, including the final pad.
+  (def- write-plan ((st rt/RtState) (fd i64) (plan SavePlan) (base i64)) -> (pair sym any) !ffi
+    (let* ((ts (saveplan-tensors plan)) (kv (saveplan-kv plan)) (n (saveplan-header-bytes plan))
+           (hdr (bytes-concat (cons "GGUF" (cons (bytes-u32 3) (cons (bytes-u64 (length ts))
+                  (cons (bytes-u64 (length kv)) (append kv (tensor-entries ts nil)))))))))
+      (with-ok buf (rt/rt-host-alloc! st n)
+        (let* ((copied (ffi-write-bytes buf n hdr))
+               (ok (and (fx= copied n) (fx= (gg-truncate fd (fx+ base (saveplan-data-bytes plan))) 0)
+                        (transfer fd buf n 0 t) (write-tensors fd base ts))))
+          (rt/rt-host-free! st buf)
+          (if ok (rt/ok-val 0) (bad-io "cannot write GGUF output"))))))
+
+  ;; Publish through the shared file and directory sync protocol.
+  (def- save-file ((st rt/RtState) (path str) (plan SavePlan) (base i64)) -> (pair sym any) !ffi
+    (with-ok tmp (pg/path-guard-open-write-tmp path)
+      (pg/path-guard-finish-write! tmp (write-plan st (pg/pathtemp-fd tmp) plan base))))
+
+  ;; GGUF_SAVE path [name handle | --quant name handle q4_0|q8_0 shape |
+  ;;                 --meta key type value ...] ... -> 0; outputs little-endian v3.
+  ;; Types: u8 i8 u16 i16 u32 i32 f32 bool str u64 i64 f64 and array:<type>.
+  ;; An array's value is its element count followed by that many element values.
+  (def save-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (or (null args) (not (pg/path-validate (car args)))) (bad-arg "GGUF_SAVE requires an output path")
+      (with-ok plan (collect-save st (cdr args) (map) nil nil 32 24 (count-limit))
+        (let ((base (aligned (saveplan-header-bytes plan) (saveplan-align plan))))
+          (if (not (fits? (max-safe) base (saveplan-data-bytes plan))) (bad-arg "GGUF output size overflow")
+            (save-file st (car args) plan base))))))
+
+  ;; Register handlers as a function so callers share the same resolved names and effects.
+  (def register-gguf-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((a (rt/verb-register! reg "GGUF_OPEN" open-verb))
+           (b (rt/verb-register! a "GGUF_CLOSE" close-verb))
+           (c (rt/verb-register! b "GGUF_LIST" list-verb))
+           (d (rt/verb-register! c "GGUF_META" meta-verb))
+           (e (rt/verb-register! d "GGUF_INFO" info-verb))
+           (f (rt/verb-register! e "GGUF_LOAD" load-verb))
+           (g (rt/verb-register! f "GGUF_LOAD_DEQUANT_F32" dequant-verb)))
+      (rt/verb-register! g "GGUF_SAVE" save-verb))))

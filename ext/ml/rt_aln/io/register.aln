@@ -1,0 +1,206 @@
+;;; ext/ml/rt_aln/io/register.aln -- Single entry point for every Pure-Alien IO verb, and their teardown
+;;;
+;;; register-io-verbs! installs all IO modules on a registry and returns the combined registry. A verb name that
+;;; is already taken stops registration with an error, just as in cpu.register.
+;;;
+;;; The verbs come in two kinds, and callers must treat their results differently:
+;;;   Direct: ST_* and SAFETENSORS_*, GGUF_*, NPY_*, NPZ_*, DLPACK_*, SHM_*, WIRE_*. The handler returns its result.
+;;;   Planned: BULK_*, CKPT_*, TOK_*. The handler is pure and returns (ok . IoCommand) without checking arguments
+;;;            or touching anything. The caller then runs the command with the capabilities it holds:
+;;;              BULK_*  io.bulk_io/run-bulk-io!          (!ffi !fs !fs-ro)
+;;;              CKPT_*  io.checkpoint/run-checkpoint!    (!ffi !fs !fs-ro !io !try)
+;;;              TOK_*   io.tokenizer_io/run-tokenizer-io! (!ffi !fs !fs-ro !try), threading a TokenizerIo context
+;;;
+;;; SAFETENSORS_X is the name lib/ml/safetensors.aln sends for ST_X. Both names share one session, so a file
+;;; opened under one can be read under the other, including both W4 load variants.
+;;;
+;;; Call io-teardown-all! before rt-state-destroy!. DLPack and SHM keep their ledgers in the RtState. Safetensors
+;;; and GGUF don't, so the opening verbs registered here note what they open in a ledger of their own. It uses
+;;; one ffi-handle per state, so all of a state's IO verbs and its teardown must run on one thread.
+
+(module io.register
+  (import cpu.rt_iface :as rt)
+  (import str :as s)
+  (import io.safetensors :as st)
+  (import io.safetensors_w4 :as w4)
+  (import io.npy :as npy)
+  (import io.wire_codec :as wire)
+  (import io.gguf :as gguf)
+  (import io.dlpack :as dlpack)
+  (import io.shm :as shm)
+  (import io.checkpoint :as ckpt)
+  (import io.tokenizer_io :as tok)
+  (import io.bulk_io :as bulk)
+  (export register-io-verbs! io-teardown-all!)
+
+  ;; A contract result, ('ok . value) or ('err . RtErr).
+  (type Res (pair sym any))
+
+  ;; A registered verb handler.
+  (type Handler (fn (rt/RtState (list str)) Res (!ffi !dyn)))
+
+  ;; What one RtState holds open: safetensors contexts with a session for it, and GGUF handles.
+  (struct IoLedger (sessions (list int)) (ggufs (list i64)))
+
+  ;; ---- Ledger ----
+
+  ;; The state's ledger handle (or 0) in the reserved IO region of the RtState header.
+  ;; DLPack and SHM use separate anchors in the same region.
+  (def- ledger-word () -> i64 336)
+
+  ;; The state's ledger, created on first use.
+  (def- ledger-get! ((state rt/RtState)) -> Res !ffi
+    (let* ((raw (rt/rtstate-raw state)) (h (ffi-read-i64-fx raw (ledger-word))))
+      (if (fx= h 0)
+        (let* ((fresh (make-ioledger nil nil)) (new (ffi-handle-new fresh)))
+          (if (fx= new 0)
+            (rt/err-val "ERR_OOM" "no free handle for the IO ledger")
+            (progn (ffi-write-i64 raw (ledger-word) new) (rt/ok-val fresh))))
+        (let ((ledger (ffi-handle-get h)))
+          (if (ioledger-p ledger)
+            (rt/ok-val ledger)
+            (rt/err-val "ERR_INTERNAL" "IO verbs of one state must run on one thread"))))))
+
+  ;; Replaces the state's ledger, which must exist.
+  (def- ledger-set! ((state rt/RtState) (ledger IoLedger)) -> i64 !ffi
+    (ffi-handle-set (ffi-read-i64-fx (rt/rtstate-raw state) (ledger-word)) ledger))
+
+  ;; Whether this safetensors context is in the list.
+  (def- has-session? ((xs (list int)) (ctx int)) -> bool
+    (cond ((null xs) nil) ((= (car xs) ctx) t) (t (has-session? (cdr xs) ctx))))
+
+  ;; Drops GGUF handles that were closed in the meantime, which keeps the ledger short.
+  (def- live-handles ((ids (list i64)) (acc (list i64))) -> (list i64) !ffi
+    (cond
+      ((null ids) acc)
+      ((fx= (ffi-handle-valid-p (car ids)) 1) (live-handles (cdr ids) (cons (car ids) acc)))
+      (t (live-handles (cdr ids) acc))))
+
+  ;; ---- Handlers ----
+
+  ;; Forwards to verb in the module's own registry.
+  (def- forward ((own rt/VerbRegistry) (verb str)) -> Handler (!ffi !dyn)
+    (lambda ((state rt/RtState) (args (list str))) -> Res (rt/verb-dispatch own state verb args)))
+
+  ;; Forwards a verb that may start a safetensors session, noting the session before anything opens.
+  (def- forward-session ((own rt/VerbRegistry) (ctx int) (verb str)) -> Handler (!ffi !dyn)
+    (lambda ((state rt/RtState) (args (list str))) -> Res
+      (let ((r (ledger-get! state)))
+        (if (eq (car r) 'err)
+          r
+          (let* (((ledger IoLedger) (cdr r)) (xs (ioledger-sessions ledger)))
+            (if (has-session? xs ctx) 0 (ledger-set! state (make-ioledger (cons ctx xs) (ioledger-ggufs ledger))))
+            (rt/verb-dispatch own state verb args))))))
+
+  ;; GGUF_OPEN that also notes the new handle. The ledger is fetched first, so an open can't go unrecorded.
+  (def- open-gguf ((state rt/RtState) (args (list str))) -> Res !ffi
+    (let ((r (ledger-get! state)))
+      (if (eq (car r) 'err)
+        r
+        (let ((opened (gguf/open-verb state args)))
+          (if (eq (car opened) 'err)
+            opened
+            (let (((ledger IoLedger) (cdr r)))
+              (ledger-set! state (make-ioledger (ioledger-sessions ledger)
+                                                (cons (cdr opened) (live-handles (ioledger-ggufs ledger) nil))))
+              opened))))))
+
+  ;; ---- Registration ----
+
+  ;; Adds a verb unless the name is taken.
+  (def- add! ((reg rt/VerbRegistry) (taken (map str bool)) (verb str) (h any)) -> rt/VerbRegistry (!ffi !dyn)
+    (if (map-has taken verb)
+      (error (cat "verb collision: IO verb " verb " is already registered"))
+      (rt/verb-register! reg verb h)))
+
+  ;; Safetensors verbs that can open a file or a writer.
+  (def- opens-session? ((verb str)) -> bool
+    (or (equal verb "ST_OPEN") (equal verb "ST_OPEN_INDEX") (equal verb "ST_SAVE_BEGIN")))
+
+  ;; The handler to install for one verb of a module's own registry. Only safetensors verbs use ctx.
+  (def- handler-for ((own rt/VerbRegistry) (ctx int) (verb str)) -> Handler (!ffi !dyn)
+    (cond
+      ((opens-session? verb) (forward-session own ctx verb))
+      ((equal verb "GGUF_OPEN") open-gguf)
+      (t (forward own verb))))
+
+  ;; Installs the named verbs of own on reg, with a SAFETENSORS_* alias for each ST_* verb.
+  (def- adopt! ((reg rt/VerbRegistry) (taken (map str bool)) (own rt/VerbRegistry) (ctx int) (verbs (list str)))
+    -> rt/VerbRegistry (!ffi !dyn)
+    (if (null verbs)
+      reg
+      (let* ((verb (car verbs)) (h (handler-for own ctx verb)) (reg1 (add! reg taken verb h)))
+        (adopt! (if (s/starts-with verb "ST_") (add! reg1 taken (cat "SAFETENSORS_" (sub verb 3 (len verb))) h) reg1)
+                taken own ctx (cdr verbs)))))
+
+  ;; A list of names as a set.
+  (def- name-set ((names (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null names) acc (name-set (cdr names) (map-put acc (car names) t))))
+
+  ;; Install dummy ST handlers to check names and aliases without allocating a registry handle.
+  (def- check-st-names! ((reg rt/VerbRegistry) (names (list str))) -> rt/VerbRegistry
+    (if (null names) reg
+      (let* ((verb (car names)) (r (rt/verb-register! reg verb nil)))
+        (check-st-names! (rt/verb-register! r (cat "SAFETENSORS_" (sub verb 3 (len verb))) nil) (cdr names)))))
+
+  ;; All collision checks run before safetensors acquires its thread-local FFI handle.
+  (def register-io-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn !try)
+    (let* ((none (rt/verb-registry-new)) (gg (gguf/register-gguf-verbs! none))
+           (r0 (adopt! reg (name-set (rt/verb-names reg) (map)) gg 0 (rt/verb-names gg)))
+           (r1 (dlpack/register-dlpack-verbs! r0))
+           (r2 (shm/register-shm-verbs! r1))
+           (r3 (ckpt/register-checkpoint-verbs! r2))
+           (r4 (tok/register-tokenizer-io-verbs! r3))
+           (r5 (bulk/register-bulk-io-verbs! r4))
+           (r6 (npy/register-npy-verbs! r5))
+           (ready (wire/register-wire-codec-verbs! r6))
+           (names (st/safetensors-verb-names)))
+      (w4/register-safetensors-w4-verbs! (check-st-names! ready names))
+      (let* ((own (st/register-safetensors-context! none))
+             (shared (adopt! ready (name-set (rt/verb-names ready) (map)) (cdr own) (car own) names)))
+        (w4/register-safetensors-w4-verbs! shared))))
+
+  ;; ---- Teardown ----
+
+  ;; Keeps the first error of a sequence of cleanup steps.
+  (def- first-err ((a Res) (b Res)) -> Res (if (eq (car a) 'err) a b))
+
+  ;; Closes the files and writers of every noted safetensors session, even on a poisoned state.
+  ;; Returns the first error with the sessions that are still open.
+  (def- close-sessions! ((state rt/RtState) (xs (list int)) (open (list int)) (acc Res)) -> (pair Res (list int)) !ffi
+    (if (null xs) (cons acc open)
+      (let ((r (st/safetensors-teardown! (car xs) state)))
+        (close-sessions! state (cdr xs) (if (eq (car r) 'err) (cons (car xs) open) open) (first-err acc r)))))
+
+  ;; Closes the given GGUF handles.
+  (def- close-ggufs! ((state rt/RtState) (ids (list i64)) (acc Res)) -> Res !ffi
+    (if (null ids) acc
+      (close-ggufs! state (cdr ids) (first-err acc (gguf/close-verb state (list (str (car ids))))))))
+
+  ;; Closes everything in the state's ledger. Whatever fails to close stays in it for a retry; an empty
+  ;; ledger is freed. A state that never opened a file has none.
+  (def- close-ledger! ((state rt/RtState)) -> Res !ffi
+    (if (fx= (ffi-read-i64-fx (rt/rtstate-raw state) (ledger-word)) 0)
+      (rt/ok-val 0)
+      (let ((r (ledger-get! state)))
+        (if (eq (car r) 'err)
+          r
+          (let* (((ledger IoLedger) (cdr r)) (raw (rt/rtstate-raw state))
+                 (sts (close-sessions! state (ioledger-sessions ledger) nil (rt/ok-val 0)))
+                 (all (close-ggufs! state (live-handles (ioledger-ggufs ledger) nil) (car sts)))
+                 (ggufs (live-handles (ioledger-ggufs ledger) nil)))
+            (if (and (null (cdr sts)) (null ggufs))
+              (progn (ffi-handle-free (ffi-read-i64-fx raw (ledger-word)))
+                     (ffi-write-i64 raw (ledger-word) 0))
+              (ledger-set! state (make-ioledger (cdr sts) ggufs)))
+            (if (eq (car all) 'err) all (rt/ok-val 0)))))))
+
+  ;; Closes every safetensors file and writer, GGUF file, SHM descriptor and DLPack export or view of a state,
+  ;; poisoned or not. All steps run even if one fails, and the first error is returned. Files that failed to
+  ;; close stay tracked, so a retry reaches them. Require success before destroying the state; after ERR_BUSY,
+  ;; retry once the native consumer releases its DLPack export. SHM names stay until SHM_UNLINK, tensors other
+  ;; than DLPack imports stay live, and tokenizers belong to the caller's TokenizerIo.
+  (def io-teardown-all! ((state rt/RtState)) -> Res !ffi
+    (let ((files (close-ledger! state)))
+      (shm/shm-close-all! state)
+      (first-err files (dlpack/dlpack-close-all! state)))))

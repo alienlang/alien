@@ -1,0 +1,268 @@
+;;; Standalone compiled tests for the strict runtime wire codec.
+(import cpu.rt_iface :as rt)
+(import io.wire_codec :as w)
+(import json :as json)
+(import str :as s)
+
+;; Consume assertion results so the optimizer cannot discard the case traversal.
+(defmacro dolist (binding &rest body)
+  `(check (passed-cases? (lambda (,(car binding)) ,@body) ,(cadr binding)) "case traversal"))
+
+;; A zero return marks a passed assertion.
+(def- (passed-cases? a) ((run (fn (a) i64 !pure)) (cases (list a))) -> bool
+  (or (null cases) (and (fx= (funcall run (car cases)) 0) (passed-cases? run (cdr cases)))))
+
+;; A failed assertion terminates the executable with a diagnostic.
+(def- check ((pass bool) (msg str)) -> i64
+  (if pass 0 (error (cat "wire_codec: " msg))))
+
+;; Require success before interpreting the result payload.
+(def- value ((r (pair sym any)) (msg str)) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "unexpected error: " msg ": " (rt/rterr-msg (cdr r))))))
+
+;; Check both the result tag and the structured error category.
+(def- check-err ((r (pair sym any)) (code str) (msg str))
+  (let ((got (if (eq (car r) 'err) (rt/rterr-code (cdr r)) "ok")))
+    (check (equal got code) (cat msg ": expected " code ", got " got))))
+
+;; Compare the raw IEEE-754 word, including sign on zeros and NaNs.
+(def- check-bits ((input str) (want int))
+  (let* ((x (value (w/parse-f64-strict input) input)) (got (f64->bits x)))
+    (check (= got want) (cat "f64 bits for " input ": wanted " (str want) ", got " (str got)))))
+
+;; Exact decimal vectors cover normal/subnormal boundaries, ties and signed underflow.
+(def- decimal-cases () -> (list (pair str int))
+  (list (cons "-3.14e-5" 13763130683728181119)
+        (cons "12" 4622945017495814144) (cons "+12." 4622945017495814144)
+        (cons ".25" 4598175219545276416) (cons "0.1" 4591870180066957722)
+        (cons "1.2345678901234567" 4608238818662570491) (cons "1e23" 4950912855330343670)
+        (cons "9007199254740993" 4845873199050653696) (cons "9007199254740995" 4845873199050653698)
+        (cons "1.00000000000000011102230246251565404236316680908203125" 4607182418800017408)
+        (cons "1.00000000000000011102230246251565404236316680908203125000000000001" 4607182418800017409)
+        (cons "1.7976931348623157e308" 9218868437227405311) (cons "1.7976931348623158e308" 9218868437227405311)
+        (cons "2.2250738585072014e-308" 4503599627370496) (cons "2.2250738585072011e-308" 4503599627370495)
+        (cons "4.9406564584124654e-324" 1) (cons "2.4703282292062327e-324" 0)
+        (cons "2.4703282292062328e-324" 1) (cons "-1e-9876543210987654321098765" 9223372036854775808)
+        (cons "-0.0" 9223372036854775808) (cons "0e9999999999999999999999999" 0)
+        (cons (cat "0." (s/repeat "0" 1600) "1E+1601") 4607182418800017408)))
+
+;; Hex rounding vectors cover the guard bit, sticky bit and carry into the next exponent.
+(def- hex-cases () -> (list (pair str int))
+  (list (cons "0x1.8p+3" 4622945017495814144) (cons "-0x1.fffffep+127" 14407015207421345792)
+        (cons "0x0p0" 0) (cons "-0X0.P+0" 9223372036854775808) (cons "0x.8P-2" 4593671619917905920)
+        (cons "0x1P-1074" 1) (cons "0x1p-1075" 0) (cons "-0x1p-1075" 9223372036854775808)
+        (cons "-0x1p-2000" 9223372036854775808) (cons "0x1.0000000000000000000001p-1075" 1)
+        (cons "0x1.8000000000001p-1074" 2) (cons "0x1.4p-1073" 2)
+        (cons "0x0.fffffffffffffp-1022" 4503599627370495)
+        (cons "0x0.fffffffffffff8p-1022" 4503599627370496) (cons "0x1p-1022" 4503599627370496)
+        (cons "0x1.00000000000008p0" 4607182418800017408)
+        (cons "0x1.00000000000008000000000001p0" 4607182418800017409)
+        (cons "0x1.00000000000018p0" 4607182418800017410) (cons "0x1.FFFFFFFFFFFFF8P0" 4611686018427387904)
+        (cons "0x1.fffffffffffff7p1023" 9218868437227405311)
+        (cons "-0x0p9999999999999999999999999" 9223372036854775808)
+        (cons "0x1p-9999999999999999999999999" 0)
+        (cons (cat "0x1" (s/repeat "0" 1024) "p-4096") 4607182418800017408)
+        (cons (cat "0x0." (s/repeat "0" 1024) "1p4100") 4607182418800017408)))
+
+;; Exercise grammar failures independent of numeric range failures.
+(def- bad-floats () -> (list str)
+  (list "" "+" "-" "." "-." "+." "abc" "12x" "1.2x" " 1" "1 " "\t1" "1\n" "1\r" "1,2"
+        "1_000" "1..2" "1.2.3" "--1" "+-1" "-+1" "1+2" "1e" "1e+" "1e-" "1e.2" "1e--2" "1e2e3"
+        "e1" ".e1" "1p3" "0x" "0x1" "0x1." "0x.p0" "0xp0" "0x1p" "0x1p-"
+        "0x1p+" "0x1p1.0" "0x1p0p1" "0x1p0x2" "0x1p2a" "0xg.p1" "0x1..fp1" "0x-1p1" "0x1 p1"
+        "nan(payload)" "nanx" "infinitude" "infinity" " inf" "nan\n" "-inf+" "12/3"
+        (cat "1" (bytes-byte 0) "2") (cat "0x1p0" (bytes-byte 255))))
+
+;; Verify decimal and hex semantics, special values, and all listed rejections.
+(def- test-f64 () -> i64 !io
+  (let ((good (append (decimal-cases) (hex-cases)
+                      (list (cons "inf" 9218868437227405312) (cons "+Inf" 9218868437227405312)
+                            (cons "-INF" 18442240474082181120) (cons "nan" 9221120237041090560)
+                            (cons "+NaN" 9221120237041090560) (cons "-nan" 18444492273895866368))))
+        (bad (bad-floats))
+        (overflow (list "1.7976931348623159e308" "-1e309" "1e9999999999999999999999999"
+                        "0x1p1024" "-0x1.fffffffffffff8p1023" "0x1.fffffffffffff8000000000001p1023"
+                        "0x1p9999999999999999999999999")))
+    (dolist (row good) (check-bits (car row) (cdr row)))
+    (dolist (text bad) (check-err (w/parse-f64-strict text) "ERR_INVALID_ARG" (cat "f64 accepted: " (json/quote-str text))))
+    (dolist (text overflow)
+      (let ((r (w/parse-f64-strict text)))
+        (check-err r "ERR_INVALID_ARG" (cat "f64 overflow accepted: " text))
+        (check (equal (rt/rterr-msg (cdr r)) "f64 overflow") (cat "wrong overflow classification: " text))))
+    (print (cat "[PASS] f64: " (str (length good)) " exact-bit cases, " (str (length bad))
+                " hostile inputs, " (str (length overflow)) " overflow cases"))
+    0))
+
+;; Verify both signs, both u64 bases, full endpoints and one-past bounds.
+(def- test-integers () -> i64 !io
+  (let ((sgood (list (cons "0" 0) (cons "-0" 0) (cons "+0009" 9) (cons "-42" -42)
+                     (cons "1152921504606846976" 1152921504606846976)
+                     (cons "-1152921504606846977" -1152921504606846977)
+                     (cons "+9223372036854775807" 9223372036854775807)
+                     (cons "-9223372036854775808" -9223372036854775808)))
+        (ugood (list (cons "0" 0) (cons "+0XfF" 255) (cons "000100" 100)
+                     (cons "9223372036854775808" 9223372036854775808)
+                     (cons "18446744073709551614" 18446744073709551614)
+                     (cons "18446744073709551615" 18446744073709551615)
+                     (cons "0xFFFFFFFFFFFFFFFF" 18446744073709551615)
+                     (cons "0x00000000000000000FfFfFfFfFfFfFfFf" 18446744073709551615))))
+    (dolist (row sgood) (check (= (value (w/parse-i64-strict (car row)) (car row)) (cdr row)) (car row)))
+    (dolist (row ugood) (check (= (value (w/parse-u64-strict (car row)) (car row)) (cdr row)) (car row))))
+  (dolist (text (list "" "+" "-" " 1" "1 " "1.0" "1e0" "12x" "abc" "1_0" "++1" "+-1" (cat "1" (bytes-byte 0))))
+    (check-err (w/parse-i64-strict text) "ERR_INVALID_ARG" (cat "invalid i64: " text))
+    (check-err (w/parse-u64-strict text) "ERR_INVALID_ARG" (cat "invalid u64: " text)))
+  (dolist (text (list "9223372036854775808" "-9223372036854775809" "0x10" "18446744073709551615"))
+    (check-err (w/parse-i64-strict text) "ERR_INVALID_ARG" (cat "invalid i64: " text)))
+  (dolist (text (list "-0" "-1" "-0x1" "0x" "0X" "0x1g" "0x+1" "18446744073709551616" "0x10000000000000000"))
+    (check-err (w/parse-u64-strict text) "ERR_INVALID_ARG" (cat "invalid u64: " text)))
+  (print "[PASS] integers: full i64/u64 endpoints and strict bounds/grammar")
+  0)
+
+;; Verify all names and aliases in the runtime dtype contract.
+(def- test-dtypes () -> i64
+  (dolist (row (list (cons (rt/DT-F32) (list "f32" "F32" "float32")) (cons (rt/DT-F64) (list "f64" "F64" "float64"))
+                    (cons (rt/DT-I32) (list "i32" "I32" "int32")) (cons (rt/DT-U32) (list "u32" "U32" "uint32"))
+                    (cons (rt/DT-I64) (list "i64" "I64" "int64")) (cons (rt/DT-U64) (list "u64" "U64" "uint64"))
+                    (cons (rt/DT-BOOL) (list "bool" "BOOL")) (cons (rt/DT-F16) (list "f16" "F16" "float16"))
+                    (cons (rt/DT-BF16) (list "bf16" "BF16" "bfloat16")) (cons (rt/DT-U8) (list "u8" "U8" "uint8"))))
+    (dolist (name (cdr row)) (check (= (value (w/parse-dtype-strict name) name) (car row)) name)))
+  (dolist (name (list "" "f128" "f32x" "float" " f32" "f32 " "Float32" "boolean"))
+    (check-err (w/parse-dtype-strict name) "ERR_DTYPE" (cat "invalid dtype: " name)))
+  0)
+
+;; Test the four bool spellings and the allocator-compatible shape policy.
+(def- test-args () -> i64 !io
+  (dolist (text (list "true" "1")) (check (value (w/parse-bool-strict text) text) text))
+  (dolist (text (list "false" "0")) (check (null (value (w/parse-bool-strict text) text)) text))
+  (dolist (text (list "TRUE" "True" "01" "2" "+1" "-0" "yes" "" " false" "0 "))
+    (check-err (w/parse-bool-strict text) "ERR_INVALID_ARG" (cat "invalid bool: " text)))
+  (dolist (row (list (cons "scalar" (list)) (cons "0" (list 0)) (cons "001,+2x3" (list 1 2 3))
+                    (cons "1,2,3,4,0,6,7,8" (list 1 2 3 4 0 6 7 8))
+                    (cons "0x1152921504606846975" (list 0 1152921504606846975))
+                    (cons "1152921504606846975x1" (list 1152921504606846975 1))
+                    (cons "1152921504606846975,2,0" (list 1152921504606846975 2 0))))
+    (check (equal (value (w/parse-shape-strict (car row)) (car row)) (cdr row)) (car row)))
+  (dolist (text (list "" "-0" "2,-1" "1," ",1" "1,,2" "1xx2" "1,x2" "1X2" "1, 2" "scalar,2" "2.5" "2e1"
+                      "1,1,1,1,1,1,1,1,1" "1152921504606846976" "9223372036854775808"
+                      "1152921504606846975,2" "0,1152921504606846976" "1073741824x1073741824"))
+    (check-err (w/parse-shape-strict text) "ERR_SHAPE" (cat "invalid shape: " text)))
+  (test-dtypes)
+  (print "[PASS] bool, shape, and all 10 dtype families")
+  0)
+
+;; Independent golden bytes: struct.pack('<IQII', 0x31545241, 0xfedcba9876543210, 4, 4),
+;; then PING, four payload bytes, and little-endian zlib.crc32 over the preceding bytes.
+(def- golden-frame () -> str
+  (s/hex-to-bytes "415254311032547698badcfe040000000400000050494e4700ff0a22e730c3d4"))
+
+;; Verify every field, including binary payload and a sequence above INT64_MAX.
+(def- check-golden-fields ((frame w/WireFrame))
+  (check (= (w/wireframe-magic frame) 827609665) "frame magic")
+  (check (= (w/wireframe-seq frame) 18364758544493064720) "frame sequence")
+  (check (equal (w/wireframe-verb frame) "PING") "frame verb")
+  (check (equal (w/wireframe-payload frame) (s/hex-to-bytes "00ff0a22")) "frame binary payload"))
+
+;; Flip one bit at the given byte offset without changing the length.
+(def- flip ((buf str) (i i64) (b i64)) -> str
+  (cat (sub buf 0 i) (bytes-byte (fxxor (byte buf i) (fxshl 1 b))) (sub buf (fx+ i 1) (len buf))))
+
+;; Every bit in header, body and trailer is covered; corrupted lengths fail before CRC.
+(def- check-flips ((buf str) (bit i64)) -> i64
+  (if (fx= bit (fx* 8 (len buf)))
+    bit
+    (let* ((i (fxshr bit 3)) (mutated (flip buf i (fxand bit 7))))
+      (check (not (equal buf mutated)) (cat "frame unchanged at bit " (str bit)))
+      (check-err (w/wire-decode-frame mutated)
+                 (if (and (fx>= i 12) (fx< i 20)) "ERR_FRAME" "ERR_CRC")
+                 (cat "single-bit corruption at bit " (str bit) ": " (s/bytes-to-hex mutated)))
+      (check-flips buf (fx+ bit 1)))))
+
+;; Reject every proper prefix of a valid frame, including all header and CRC splits.
+(def- check-prefixes ((buf str) (i i64)) -> i64
+  (if (fx= i (len buf))
+    i
+    (progn
+      (check-err (w/wire-decode-frame (sub buf 0 i)) "ERR_FRAME" "truncated frame")
+      (check-prefixes buf (fx+ i 1)))))
+
+;; Check the independent byte vector and additional empty-payload and malformed cases.
+(def- test-frames () -> i64 !io
+  (let* ((gold (golden-frame))
+         (enc (value (w/wire-encode-frame 827609665 18364758544493064720 "PING" (s/hex-to-bytes "00ff0a22")) "encode golden"))
+         (empty (value (w/wire-encode-frame 4294967295 18446744073709551615 "N" "") "encode empty"))
+         (ef (value (w/wire-decode-frame empty) "decode empty")))
+    (check (equal enc gold) (cat "frame bytes differ: " (s/bytes-to-hex enc)))
+    (check-golden-fields (value (w/wire-decode-frame gold) "decode golden"))
+    (check (and (= (w/wireframe-magic ef) 4294967295) (= (w/wireframe-seq ef) 18446744073709551615)
+                (equal (w/wireframe-verb ef) "N") (equal (w/wireframe-payload ef) "")) "empty payload and max fields")
+    (check-err (w/wire-decode-frame (cat gold (bytes-byte 0))) "ERR_FRAME" "trailing byte")
+    (check-err (w/wire-decode-frame (cat gold gold)) "ERR_FRAME" "concatenated frames")
+    (check-err (w/wire-decode-frame (cat (sub gold 0 12) (s/hex-to-bytes "ffffffffffffffff") (sub gold 20 (len gold))))
+               "ERR_FRAME" "oversized lengths")
+    (check-err (w/wire-decode-frame (cat (sub gold 0 12) (s/hex-to-bytes "0300000005000000") (sub gold 20 (len gold))))
+               "ERR_CRC" "compensating length changes" )
+    (check-err (w/wire-encode-frame -1 0 "N" "") "ERR_INVALID_ARG" "negative magic")
+    (check-err (w/wire-encode-frame 4294967296 0 "N" "") "ERR_INVALID_ARG" "large magic")
+    (check-err (w/wire-encode-frame 0 -1 "N" "") "ERR_INVALID_ARG" "negative seq")
+    (check-err (w/wire-encode-frame 0 18446744073709551616 "N" "") "ERR_INVALID_ARG" "large seq")
+    (check-err (w/wire-encode-frame 0 0 "" "P") "ERR_INVALID_ARG" "empty verb")
+    (let* ((raw (s/repeat (s/hex-to-bytes "0001ff0a") 32771))
+           (f (value (w/wire-encode-frame 1 2 "DATA" raw) "encode large payload"))
+           (decoded (value (w/wire-decode-frame f) "decode large payload")))
+      (check (equal (w/wireframe-payload decoded) raw) "131084-byte payload round trip"))
+    (print (cat "[PASS] frames: golden layout + IEEE CRC32, " (str (check-flips gold 0))
+                " bit flips, " (str (check-prefixes gold 0)) " truncated prefixes")))
+  0)
+
+;; Confirm both exact wire text and that every control byte is contained within one JSON line.
+(def- test-json () -> i64 !io
+  (let* ((text (s/hex-to-bytes "225c08090a0d0c0001"))
+         (ok (w/wire-format-ok text)) (err (w/wire-format-err "BAD\n\"" text))
+         (a (json/parse ok)) (b (json/parse err)))
+    (check (equal ok "{\"ok\":true,\"payload\":\"\\\"\\\\\\b\\t\\n\\r\\f\\u0000\\u0001\"}\n") "exact OK JSON")
+    (check (equal err "{\"ok\":false,\"code\":\"BAD\\n\\\"\",\"message\":\"\\\"\\\\\\b\\t\\n\\r\\f\\u0000\\u0001\"}\n") "exact ERR JSON")
+    (check (and (car a) (equal (json/get-str (cdr a) "payload" "") text)) "OK JSON round trip")
+    (check (and (car b) (equal (json/get-str (cdr b) "message" "") text)
+                (equal (json/get-str (cdr b) "code" "") "BAD\n\"")) "ERR JSON round trip")
+    (let* ((utf8 (s/hex-to-bytes "e282acf09f9880")) (line (json/parse (w/wire-format-ok utf8))))
+      (check (and (car line) (equal (json/get-str (cdr line) "payload" "") utf8)) "UTF-8 round trip"))
+    (check (car (json/parse (w/wire-format-ok (bytes-byte 255)))) "invalid UTF-8 escaped"))
+  (print "[PASS] JSON: exact lines, escaped controls, UTF-8 and invalid byte handling")
+  0)
+
+;; Exercise both registry installation and the argument boundary of each handler.
+(def- test-verbs () -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1)) (base (rt/verb-registry-new)) (reg (w/register-wire-codec-verbs! base))
+         (gold (golden-frame)) (raw (s/hex-to-bytes "00ff0a22"))
+         (e (rt/verb-dispatch reg st "WIRE_FRAME_ENCODE" (list "0x31545241" "0xfedcba9876543210" "PING" raw)))
+         (d (rt/verb-dispatch reg st "WIRE_FRAME_DECODE" (list gold)))
+         (f (rt/verb-dispatch reg st "WIRE_PARSE_F64" (list "0x1.8p+3"))))
+    (check (= (length (rt/verb-names reg)) 3) "registered names")
+    (check (equal (value e "encode dispatch") gold) "encode dispatch bytes")
+    (check-golden-fields (value d "decode dispatch"))
+    (check (= (f64->bits (value f "f64 dispatch")) 4622945017495814144) "f64 dispatch bits")
+    (check-err (rt/verb-dispatch base st "WIRE_PARSE_F64" (list "0")) "ERR_UNKNOWN_VERB" "original registry untouched")
+    (check-err (rt/verb-dispatch reg st "WIRE_PARSE_F64" (list)) "ERR_INVALID_ARG" "f64 missing argument")
+    (check-err (rt/verb-dispatch reg st "WIRE_PARSE_F64" (list "1" "2")) "ERR_INVALID_ARG" "f64 excess arg")
+    (check-err (rt/verb-dispatch reg st "WIRE_PARSE_F64" (list "12x")) "ERR_INVALID_ARG" "f64 malformed token")
+    (check-err (rt/verb-dispatch reg st "WIRE_FRAME_ENCODE" (list "1" "0" "PING")) "ERR_INVALID_ARG" "encode missing payload")
+    (check-err (rt/verb-dispatch reg st "WIRE_FRAME_ENCODE" (list "1" "0" "PING" "" "x")) "ERR_INVALID_ARG" "encode excess arg")
+    (check-err (rt/verb-dispatch reg st "WIRE_FRAME_ENCODE" (list "1x" "0" "PING" "")) "ERR_INVALID_ARG" "encode malformed magic")
+    (check-err (rt/verb-dispatch reg st "WIRE_FRAME_ENCODE" (list "1" "18446744073709551616" "PING" "")) "ERR_INVALID_ARG" "encode malformed seq")
+    (check-err (rt/verb-dispatch reg st "WIRE_FRAME_DECODE" (list gold "x")) "ERR_INVALID_ARG" "decode excess arg")
+    (check-err (rt/verb-dispatch reg st "WIRE_FRAME_DECODE" (list)) "ERR_INVALID_ARG" "decode missing frame")
+    (check-err (rt/verb-dispatch reg st "WIRE_FRAME_DECODE" (list (flip gold 24 0))) "ERR_CRC" "decode corrupted payload")
+    (rt/rt-state-destroy! st))
+  (print "[PASS] verb dispatch: all three verbs, arity and error propagation")
+  0)
+
+;; Run the standalone suite against the production module and registry.
+(def main () -> i64 (!ffi !dyn !io)
+  (test-f64)
+  (test-integers)
+  (test-args)
+  (test-frames)
+  (test-json)
+  (test-verbs)
+  (print "[PASS] test_io_wire_codec")
+  0)

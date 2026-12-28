@@ -1,0 +1,594 @@
+;;; tests/ml/rt_aln/test_io_safetensors.aln -- ST_* verb tests for the CPU host runtime
+;;;
+;;; Build and run:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_io_safetensors.aln \
+;;;     --link-exe /tmp/test_st --link-lib dl --link-lib pthread --link-lib m && /tmp/test_st
+;;;
+;;; Files come from the verbs under test and from the independent encoder in lib/ml/safetensors.aln, and the two
+;;; must agree byte for byte. Hostile files are framed by hand. All requests go through the verb registry.
+
+(import cpu.rt_iface :as rt)
+(import io.safetensors :as io)
+(import ml.safetensors :as stc)
+(import str :as s)
+(import sh :as sh)
+
+(extern-c x-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c x-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c x-truncate "truncate" ((path c-str) (n i64)) -> i32)
+
+;; One session under test: context, registry, runtime state and a private directory with a trailing slash.
+(struct Env (ctx int) (reg rt/VerbRegistry) (st rt/RtState) (dir str))
+
+;; Fails the suite with a message.
+(def check! ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "FAIL: " what))))
+
+(def check-eq! ((got any) (want any) (what str)) -> bool
+  (if (equal got want)
+    t
+    (error (cat "FAIL: " what ": got " (format-sexp got) ", want " (format-sexp want)))))
+
+;; Sends one verb and returns the raw outcome.
+(def call! ((e Env) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch (env-reg e) (env-st e) verb args))
+
+;; Sends one verb that must succeed and returns its reply text.
+(def ok! ((e Env) (verb str) (args (list str))) -> str (!ffi !dyn)
+  (let ((r (call! e verb args)))
+    (if (eq (car r) 'ok)
+      (cdr r)
+      (error (cat "FAIL: " verb " " (string-join args " ") ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r)))))))
+
+;; Sends one verb that must be refused with an exact code and a message fragment.
+(def err! ((e Env) (verb str) (args (list str)) (code str) (frag str)) -> bool (!ffi !dyn)
+  (let ((r (call! e verb args)) (what (cat verb " " (string-join args " "))))
+    (if (eq (car r) 'ok)
+      (error (cat "FAIL: accepted " what " -> " (cdr r)))
+      (progn
+        (check-eq! (rt/rterr-code (cdr r)) code (cat what " code (" (rt/rterr-msg (cdr r)) ")"))
+        (check! (s/contains (rt/rterr-msg (cdr r)) frag) (cat what " message: " (rt/rterr-msg (cdr r))))))))
+
+;; First token of a reply, such as a file id.
+(def head ((reply str)) -> str (car (s/split-ws reply)))
+
+(def p ((e Env) (name str)) -> str (cat (env-dir e) name))
+
+;; Deterministic bytes that differ between seeds.
+(def pattern-go ((n i64) (x i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (pattern-go (fx- n 1) (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)
+                (cons (bytes-byte (fxand (fxshr x 11) 255)) acc))))
+
+(def pattern ((n i64) (seed i64)) -> str (pattern-go n (fx+ seed 77) nil))
+
+;; Allocates a host slot holding bytes.
+(def slot! ((e Env) (dt i64) (shape (list i64)) (bytes str)) -> str !ffi
+  (let ((r (rt/rt-tensor-alloc-from-bytes! (env-st e) dt shape bytes)))
+    (check! (eq (car r) 'ok) "slot allocation")
+    (str (rt/tensorslot-handle (cdr r)))))
+
+(def slot-of ((e Env) (h str)) -> rt/TensorSlot !ffi
+  (let ((r (rt/rt-tensor-get (env-st e) (int h))))
+    (check! (eq (car r) 'ok) (cat "live slot " h))
+    (cdr r)))
+
+(def slot-bytes ((e Env) (h str)) -> str !ffi
+  (let* (((x rt/TensorSlot) (slot-of e h)))
+    (if (fx= (rt/tensorslot-nbytes x) 0) "" (ffi-read-str (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x)))))
+
+(def free! ((e Env) (h str)) -> bool !ffi
+  (eq (car (rt/rt-tensor-free! (env-st e) (int h))) 'ok))
+
+;; Live tensor count kept in the state header.
+(def live-slots ((e Env)) -> i64 !ffi (ffi-read-i64-fx (rt/rtstate-raw (env-st e)) 8))
+
+(def fd-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; Bytes of a file, independent of the code under test.
+(def slurp ((path str)) -> str !fs-ro (read-file path))
+
+(def spit! ((path str) (data str)) -> bool !fs (progn (write-file path data) t))
+
+;; Writes a valid file with the library encoder.
+(def raw-file! ((path str) (entries (list any))) -> bool !fs
+  (let ((r (stc/st-encode-raw entries)))
+    (check! (eq (car r) 'ok) "fixture encodes")
+    (spit! path (cdr r))))
+
+;; ---- Round trip ----
+
+;; The dtype table: file name, runtime code and element size.
+(def dtypes () -> (list (list any))
+  (list (list "F32" (rt/DT-F32) 4) (list "F64" (rt/DT-F64) 8) (list "BF16" (rt/DT-BF16) 2) (list "F16" (rt/DT-F16) 2)
+        (list "I64" (rt/DT-I64) 8) (list "U8" (rt/DT-U8) 1) (list "I32" (rt/DT-I32) 4) (list "U32" (rt/DT-U32) 4)
+        (list "U64" (rt/DT-U64) 8) (list "BOOL" (rt/DT-BOOL) 1)))
+
+;; Adds one 3x4 tensor per dtype to a writer; returns encoder entries newest first.
+(def add-all! ((e Env) (w str) (ds (list (list any))) (acc (list any))) -> (list any) (!ffi !dyn)
+  (if (null ds)
+    acc
+    (let* ((d (car ds)) (dn (nth 0 d)) (raw (pattern (fx* 12 (nth 2 d)) (length ds))) (h (slot! e (nth 1 d) (list 3 4) raw)))
+      (check-eq! (ok! e "ST_SAVE_ADD" (list w (cat "t." dn) h)) "" "SAVE_ADD reply")
+      (add-all! e w (cdr ds) (cons (list (cat "t." dn) dn (list 3 4) raw) acc)))))
+
+;; Checks INFO, LOAD, LOAD_INTO and LOAD_SLICE_INTO for each entry of a file.
+(def verify-all! ((e Env) (f str) (img str) (es (list any)) (i i64)) -> bool (!ffi !dyn)
+  (if (null es)
+    t
+    (let* ((x (car es)) (name (nth 0 x)) (dn (nth 1 x)) (raw (nth 3 x)) (n (len raw)) (es1 (fx/ n 12))
+           (info (s/split-ws (ok! e "ST_INFO" (list f name))))
+           (off (int (nth 5 info)))
+           (h (ok! e "ST_LOAD" (list f name "raw")))
+           (h2 (ok! e "ST_LOAD" (list f (cat "#" (str i)) (rt/dtype-to-str (rt/dtype-from-str dn)))))
+           (big (slot! e (rt/dtype-from-str dn) (list 20) (pattern (fx* 20 es1) 999)))
+           (before (slot-bytes e big))
+           (sl (slot! e (rt/dtype-from-str dn) (list 2 2) (pattern (fx* 4 es1) 5))))
+      (check-eq! (list (nth 0 info) (nth 1 info) (nth 2 info) (nth 3 info) (nth 4 info))
+                 (list (str i) dn "2" "3x4" (str n)) (cat "INFO " dn))
+      (check-eq! (sub img off (fx+ off n)) raw (cat "INFO file offset " dn))
+      (check-eq! (slot-bytes e h) raw (cat "LOAD raw " dn))
+      (check-eq! (slot-bytes e h2) raw (cat "LOAD by position " dn))
+      (check-eq! (rt/tensorslot-shape (slot-of e h)) (list 3 4) (cat "LOAD shape " dn))
+      (check-eq! (rt/tensorslot-dtype (slot-of e h)) (rt/dtype-from-str dn) (cat "LOAD dtype " dn))
+      (check-eq! (ok! e "ST_LOAD_INTO" (list f name big "5")) "" "LOAD_INTO reply")
+      (check-eq! (slot-bytes e big)
+                 (cat (sub before 0 (fx* 5 es1)) raw (sub before (fx* 17 es1) (fx* 20 es1))) (cat "LOAD_INTO " dn))
+      (ok! e "ST_LOAD_SLICE_INTO" (list f name sl "1" "2" "1" "2"))
+      (check-eq! (slot-bytes e sl)
+                 (cat (sub raw (fx* 5 es1) (fx* 7 es1)) (sub raw (fx* 9 es1) (fx* 11 es1))) (cat "SLICE " dn))
+      (free! e h) (free! e h2) (free! e big) (free! e sl)
+      (verify-all! e f img (cdr es) (fx+ i 1)))))
+
+(def test-round-trip! ((e Env)) -> bool (!io !ffi !dyn !fs !fs-ro)
+  (let* ((path (p e "all.safetensors"))
+         (w (ok! e "ST_SAVE_BEGIN" (list path)))
+         (es0 (add-all! e w (dtypes) nil))
+         (hs (slot! e (rt/DT-F32) nil (pattern 4 1)))
+         (hz (slot! e (rt/DT-I64) (list 0 3) ""))
+         (hn (slot! e (rt/DT-U8) (list 6) "abcdef"))
+         (_a (ok! e "ST_SAVE_ADD" (list w "scalar" hs)))
+         (_b (ok! e "ST_SAVE_ADD" (list w "empty" hz)))
+         ;; A name with a space, a quote, a tab, '#', '%' and a two-byte letter, saved under a new shape.
+         (odd (cat "#o d\"\t%" (bytes-byte 195) (bytes-byte 169)))
+         (_c (ok! e "ST_SAVE_ADD" (list w (cat (stc/st-pct-encode odd) ":2x3") hn)))
+         (es (reverse (cons (list odd "U8" (list 2 3) "abcdef")
+                            (cons (list "empty" "I64" (list 0 3) "") (cons (list "scalar" "F32" nil (pattern 4 1)) es0)))))
+         (n (ok! e "ST_SAVE_COMMIT" (list w)))
+         (img (slurp path)))
+    (check-eq! (int n) (len img) "COMMIT size")
+    (check-eq! (fxmod (fx+ 8 (bytes-u64-at img 0)) 8) 0 "data section alignment")
+    (err! e "ST_SAVE_COMMIT" (list w) "ERR_INVALID_ARG" "writer id")
+    ;; The library encoder writes a tab as \u0009 and this writer as \t, so compare images without the odd name.
+    (let* ((w2 (ok! e "ST_SAVE_BEGIN" (list (p e "plain.safetensors")))) (es2 (add-all! e w2 (dtypes) nil))
+           (enc (stc/st-encode-raw (reverse es2))))
+      (ok! e "ST_SAVE_COMMIT" (list w2))
+      (check-eq! (slurp (p e "plain.safetensors")) (cdr enc) "image equals the independent encoder"))
+    (let* ((rep (s/split-ws (ok! e "ST_OPEN" (list path)))) (f (car rep)))
+      (check-eq! (cdr rep) (list "13" (str (fx- (len img) (fx+ 8 (bytes-u64-at img 0)))) (str (bytes-u64-at img 0))) "OPEN reply")
+      (verify-all! e f img (reverse es0) 0)
+      (check-eq! (sub (ok! e "ST_LIST" (list f "10" "100")) 0 5) "13 13" "LIST tail counters")
+      (check-eq! (ok! e "ST_LIST" (list f "10" "2")) "13 12 10:scalar:F32:s:4 11:empty:I64:0x3:0" "LIST page")
+      (check-eq! (ok! e "ST_LIST" (list f "12" "9")) "13 13 12:%23o%20d%22%09%25%C3%A9:U8:2x3:6" "LIST escapes names")
+      (check-eq! (ok! e "ST_LIST" (list f "0" "0")) "13 0" "LIST zero limit")
+      (check-eq! (ok! e "ST_LIST" (list f "50" "9")) "13 50" "LIST past the end")
+      (let ((ho (ok! e "ST_LOAD" (list f (stc/st-pct-encode odd) "u8"))) (h0 (ok! e "ST_LOAD" (list f "empty" "raw")))
+            (h1 (ok! e "ST_LOAD" (list f "scalar" "f32"))))
+        (check-eq! (slot-bytes e ho) "abcdef" "odd name payload")
+        (check-eq! (rt/tensorslot-shape (slot-of e h0)) (list 0 3) "empty tensor shape")
+        (check-eq! (rt/tensorslot-shape (slot-of e h1)) nil "scalar shape")
+        (check-eq! (slot-bytes e h1) (pattern 4 1) "scalar payload"))
+      (test-load-errors! e f)
+      (check-eq! (ok! e "ST_CLOSE" (list f)) "" "CLOSE reply")
+      (err! e "ST_CLOSE" (list f) "ERR_INVALID_ARG" "file id")
+      (err! e "ST_INFO" (list f "t.F32") "ERR_INVALID_ARG" "file id"))
+    (print "[PASS] round trip: 10 dtypes, scalar, empty, escaped names, list, info, load, load_into, slice")
+    t))
+
+;; Refused loads must not allocate or change anything.
+(def test-load-errors! ((e Env) (f str)) -> bool (!ffi !dyn)
+  (let* ((n0 (live-slots e)) (d (slot! e (rt/DT-F32) (list 13) (pattern 52 3))) (was (slot-bytes e d))
+         (d64 (slot! e (rt/DT-F64) (list 12) (pattern 96 3))) (d3 (slot! e (rt/DT-F32) (list 3) (pattern 12 3))))
+    (err! e "ST_LOAD" (list f "nope" "raw") "ERR_NOT_FOUND" "not found")
+    (err! e "ST_LOAD" (list f "#13" "raw") "ERR_NOT_FOUND" "not found")
+    (err! e "ST_LOAD" (list f "#-1" "raw") "ERR_NOT_FOUND" "not found")
+    (err! e "ST_LOAD" (list f "t.F32%zz" "raw") "ERR_NOT_FOUND" "not found")
+    (err! e "ST_LOAD" (list f "t.F32" "f99") "ERR_PARSE" "dtype")
+    (err! e "ST_LOAD" (list f "t.F32") "ERR_PARSE" "arguments")
+    (err! e "ST_LOAD" (list f "t.BF16" "f32") "ERR_UNSUPPORTED" "conversion")
+    (err! e "ST_LOAD" (list f "t.I64" "f32") "ERR_DTYPE" "mismatch")
+    (err! e "ST_LOAD_INTO" (list f "t.F32" d "2") "ERR_INVALID_ARG" "does not fit")
+    (err! e "ST_LOAD_INTO" (list f "t.F32" d "99999999999") "ERR_INVALID_ARG" "does not fit")
+    (err! e "ST_LOAD_INTO" (list f "t.F32" d "-1") "ERR_INVALID_ARG" "negative")
+    (err! e "ST_LOAD_INTO" (list f "t.F32" d64 "0") "ERR_DTYPE" "mismatch")
+    (err! e "ST_LOAD_INTO" (list f "t.F32" "987654" "0") "ERR_STALE_HANDLE" "handle")
+    (err! e "ST_LOAD_SLICE_INTO" (list f "t.F32" d "2" "2" "0" "4") "ERR_INVALID_ARG" "geometry")
+    (err! e "ST_LOAD_SLICE_INTO" (list f "t.F32" d "0" "3" "1" "4") "ERR_INVALID_ARG" "geometry")
+    (err! e "ST_LOAD_SLICE_INTO" (list f "t.F32" d "0" "0" "0" "4") "ERR_INVALID_ARG" "geometry")
+    (err! e "ST_LOAD_SLICE_INTO" (list f "t.F64" d64 "0" "1152921504606846975" "0" "4") "ERR_INVALID_ARG" "geometry")
+    (err! e "ST_LOAD_SLICE_INTO" (list f "t.F32" d3 "0" "2" "0" "2") "ERR_INVALID_ARG" "too small")
+    (err! e "ST_LOAD_INTO" (list f "t.F32" d3 "0") "ERR_INVALID_ARG" "does not fit")
+    (err! e "ST_LOAD_SLICE_INTO" (list f "scalar" d "0" "1" "0" "1") "ERR_INVALID_ARG" "geometry")
+    (err! e "ST_LOAD_SLICE_INTO" (list f "t.F64" d "0" "1" "0" "1") "ERR_DTYPE" "mismatch")
+    (check-eq! (slot-bytes e d) was "refused loads leave the slot unchanged")
+    (free! e d) (free! e d64) (free! e d3)
+    (check-eq! (live-slots e) n0 "refused loads leave no slot behind")))
+
+;; ---- Slices ----
+
+;; Expected packed slice, built directly from the source bytes.
+(def slice-ref ((raw str) (cols i64) (r i64) (nr i64) (c0 i64) (nc i64) (acc (list str))) -> str
+  (if (fx<= nr 0)
+    (bytes-concat (reverse acc))
+    (let ((o (fx+ (fx* r cols) c0)))
+      (slice-ref raw cols (fx+ r 1) (fx- nr 1) c0 nc (cons (sub raw o (fx+ o nc)) acc)))))
+
+;; Loads one U8 slice and compares it with the reference.
+(def slice-case! ((e Env) (f str) (name str) (raw str) (cols i64) (r0 i64) (nr i64) (c0 i64) (nc i64)) -> bool (!ffi !dyn)
+  (let ((h (slot! e (rt/DT-U8) (list (fx+ (fx* nr nc) 3)) (cat (pattern (fx* nr nc) 1) "end"))))
+    (ok! e "ST_LOAD_SLICE_INTO" (list f name h (str r0) (str nr) (str c0) (str nc)))
+    (check-eq! (slot-bytes e h) (cat (slice-ref raw cols r0 nr c0 nc nil) "end")
+               (cat "slice " name " " (str r0) ":" (str nr) ":" (str c0) ":" (str nc)))
+    (free! e h)))
+
+;; Covers the contiguous, windowed (more than one window) and one-read-per-row paths.
+(def test-slices! ((e Env)) -> bool (!io !ffi !dyn !fs)
+  (let* ((unit (pattern 5000 9)) (tall (bytes-concat (rep unit 8000 nil))) (wide (pattern 700000 4)) (path (p e "slices.safetensors")))
+    (raw-file! path (list (list "tall" "U8" (list 8000 5000) tall) (list "wide" "U8" (list 7 100000) wide)))
+    (let ((f (head (ok! e "ST_OPEN" (list path)))))
+      (slice-case! e f "tall" tall 5000 0 8000 17 40)
+      (slice-case! e f "tall" tall 5000 6709 3 4990 10)
+      (slice-case! e f "tall" tall 5000 7999 1 0 5000)
+      (slice-case! e f "tall" tall 5000 10 7000 0 5000)
+      (slice-case! e f "wide" wide 100000 0 7 99990 10)
+      (slice-case! e f "wide" wide 100000 2 5 1 60000)
+      (ok! e "ST_CLOSE" (list f)))
+    (print "[PASS] slices: contiguous, two-window strided, sparse rows")
+    t))
+
+(def rep ((x str) (n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (rep x (fx- n 1) (cons x acc))))
+
+;; ---- Hostile headers ----
+
+;; Each case is (label header data-bytes message-fragment). Every one must be refused.
+(def bad-headers () -> (list (list any))
+  (let ((t4 "{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}"))
+    (list
+      (list "duplicate tensor" (cat "{\"a\":" t4 ",\"a\":" t4 "}") 4 "duplicate key in header")
+      (list "duplicate escaped tensor" (cat "{\"a\":" t4 ",\"\\u0061\":" t4 "}") 4 "duplicate key in header")
+      (list "duplicate metadata" (cat "{\"__metadata__\":{},\"__metadata__\":{},\"a\":" t4 "}") 4 "duplicate key in header")
+      (list "duplicate metadata key" (cat "{\"__metadata__\":{\"k\":\"1\",\"k\":\"2\"},\"a\":" t4 "}") 4 "duplicate key in __metadata__")
+      (list "metadata value type" (cat "{\"__metadata__\":{\"k\":1},\"a\":" t4 "}") 4 "values must be strings")
+      (list "metadata type" (cat "{\"__metadata__\":[],\"a\":" t4 "}") 4 "__metadata__ must be an object")
+      (list "duplicate field" "{\"a\":{\"dtype\":\"U8\",\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}" 4 "duplicate key in tensor entry")
+      (list "unknown field" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4],\"x\":1}}" 4 "needs exactly")
+      (list "missing field" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4]}}" 4 "needs exactly")
+      (list "trailing garbage" (cat "{\"a\":" t4 "}x") 4 "RFC 8259")
+      (list "trailing NUL" (cat "{\"a\":" t4 "}" (bytes-byte 0)) 4 "RFC 8259")
+      (list "second object" (cat "{\"a\":" t4 "}{}") 4 "RFC 8259")
+      (list "trailing comma" (cat "{\"a\":" t4 ",}") 4 "RFC 8259")
+      (list "comment" (cat "{/**/\"a\":" t4 "}") 4 "RFC 8259")
+      (list "leading space" (cat " {\"a\":" t4 "}") 4 "start with")
+      (list "array" "[]" 0 "start with")
+      (list "unterminated" "{\"a\":{\"dtype\":\"U8\"" 4 "RFC 8259")
+      (list "invalid UTF-8" (cat "{\"" (bytes-byte 255) "\":" t4 "}") 4 "RFC 8259")
+      (list "overlong UTF-8" (cat "{\"" (bytes-byte 192) (bytes-byte 175) "\":" t4 "}") 4 "RFC 8259")
+      (list "UTF-8 surrogate" (cat "{\"" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128) "\":" t4 "}") 4 "RFC 8259")
+      (list "lone surrogate" (cat "{\"\\ud800\":" t4 "}") 4 "RFC 8259")
+      (list "raw control byte" (cat "{\"a\tb\":" t4 "}") 4 "RFC 8259")
+      (list "NUL name" (cat "{\"a\\u0000\":" t4 "}") 4 "U+0000")
+      (list "long name" (cat "{\"" (bytes-concat (rep "n" 4097 nil)) "\":" t4 "}") 4 "4096")
+      (list "unknown dtype" "{\"a\":{\"dtype\":\"Q4\",\"shape\":[4],\"data_offsets\":[0,4]}}" 4 "unknown dtype")
+      (list "lowercase dtype" "{\"a\":{\"dtype\":\"u8\",\"shape\":[4],\"data_offsets\":[0,4]}}" 4 "unknown dtype")
+      (list "dtype type" "{\"a\":{\"dtype\":8,\"shape\":[4],\"data_offsets\":[0,4]}}" 4 "must be a string")
+      (list "negative dim" "{\"a\":{\"dtype\":\"U8\",\"shape\":[-4],\"data_offsets\":[0,4]}}" 4 "unsigned")
+      (list "negative zero dim" "{\"a\":{\"dtype\":\"U8\",\"shape\":[-0],\"data_offsets\":[0,0]}}" 0 "unsigned")
+      (list "float dim" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4.0],\"data_offsets\":[0,4]}}" 4 "unsigned")
+      (list "exponent dim" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4e0],\"data_offsets\":[0,4]}}" 4 "unsigned")
+      (list "leading zero" "{\"a\":{\"dtype\":\"U8\",\"shape\":[04],\"data_offsets\":[0,4]}}" 4 "RFC 8259")
+      (list "string dim" "{\"a\":{\"dtype\":\"U8\",\"shape\":[\"4\"],\"data_offsets\":[0,4]}}" 4 "unsigned")
+      (list "nested dim" "{\"a\":{\"dtype\":\"U8\",\"shape\":[[4]],\"data_offsets\":[0,4]}}" 4 "unsigned")
+      (list "shape type" "{\"a\":{\"dtype\":\"U8\",\"shape\":4,\"data_offsets\":[0,4]}}" 4 "must be an array")
+      (list "rank 9" "{\"a\":{\"dtype\":\"U8\",\"shape\":[1,1,1,1,1,1,1,1,4],\"data_offsets\":[0,4]}}" 4 "rank")
+      (list "huge dim" "{\"a\":{\"dtype\":\"U8\",\"shape\":[18446744073709551620],\"data_offsets\":[0,4]}}" 4 "overflow")
+      (list "shape product" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,0]}}" 0 "product overflows")
+      (list "byte size" "{\"a\":{\"dtype\":\"F64\",\"shape\":[1152921504606846975],\"data_offsets\":[0,4]}}" 4 "byte size overflows")
+      (list "span" "{\"a\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,4]}}" 4 "shape needs 16")
+      (list "reversed" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[4,0]}}" 4 "outside the data section")
+      (list "past the end" "{\"a\":{\"dtype\":\"U8\",\"shape\":[5],\"data_offsets\":[0,5]}}" 4 "outside the data section")
+      (list "one offset" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0]}}" 4 "exactly two")
+      (list "three offsets" "{\"a\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4,4]}}" 4 "exactly two")
+      (list "gap" (cat "{\"a\":" t4 ",\"b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[5,6]}}") 6 "at byte 4")
+      (list "gap at start" "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}" 2 "at byte 0")
+      (list "tail" (cat "{\"a\":" t4 "}") 5 "at byte 4")
+      (list "no tensors, some data" "{}" 3 "at byte 0")
+      (list "partial overlap" (cat "{\"a\":" t4 ",\"b\":{\"dtype\":\"U8\",\"shape\":[3],\"data_offsets\":[2,5]}}") 5 "at byte 4")
+      (list "nested overlap" (cat "{\"a\":" t4 ",\"b\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}") 4 "overlap")
+      (list "same extent" (cat "{\"a\":" t4 ",\"b\":" t4 "}") 4 "overlap")
+      (list "same start, longer first" (cat "{\"b\":{\"dtype\":\"U8\",\"shape\":[6],\"data_offsets\":[0,6]},\"a\":" t4 "}") 6 "at byte 4")
+      (list "empty tensor inside" (cat "{\"a\":" t4 ",\"b\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[2,2]}}") 4 "inside another"))))
+
+;; Runs one table through the pure parser and through ST_OPEN.
+(def refuse-all! ((e Env) (cs (list (list any)))) -> bool (!ffi !dyn !fs)
+  (if (null cs)
+    t
+    (let* ((c (car cs)) (h (nth 1 c)) (n (nth 2 c)) (r (io/parse-st-header h n)) (path (p e "bad.safetensors")))
+      (check! (eq (car r) 'err) (cat "parser accepted: " (nth 0 c)))
+      (check! (s/contains (rt/rterr-msg (cdr r)) (nth 3 c)) (cat (nth 0 c) " message: " (rt/rterr-msg (cdr r))))
+      (spit! path (stc/st-frame h (pattern n 1)))
+      (check-eq! (rt/rterr-code (cdr (call! e "ST_OPEN" (list path)))) "ERR_INVALID_ARG" (cat "ST_OPEN " (nth 0 c)))
+      (refuse-all! e (cdr cs)))))
+
+;; Headers that look unusual but are valid.
+(def test-valid-headers! () -> bool
+  (let* ((h (cat "{ \"b\" :{\"shape\":[ 2 , 1 ],\"data_offsets\":[4,6],\"dtype\":\"I8\"},\n\"a\\u00e9\\ud83d\\ude00\":"
+                 "{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]},\"z\":{\"dtype\":\"F8_E4M3\",\"shape\":[7,0],"
+                 "\"data_offsets\":[4,4]},\"__metadata__\":{\"x\":\"}{][\\\"\"}}  \t\r\n"))
+         (r (io/parse-st-header h 6)))
+    (check! (eq (car r) 'ok) "valid header accepted")
+    (let* (((ts (list io/StTensor)) (cdr r)) (b (nth 0 ts)) (a (nth 1 ts)) (z (nth 2 ts)))
+      (check-eq! (length ts) 3 "tensor count")
+      (check-eq! (list (io/sttensor-name b) (io/sttensor-dtype b) (io/sttensor-shape b) (io/sttensor-begin b)) (list "b" "I8" (list 2 1) 4) "offsets out of header order")
+      (check-eq! (io/sttensor-name a) (bytes-concat (map-bytes (list 97 195 169 240 159 152 128))) "unicode escapes decode to UTF-8")
+      (check-eq! (list (io/sttensor-numel a) (io/sttensor-nbytes a)) (list 1 4) "scalar size")
+      (check-eq! (io/sttensor-numel z) 0 "empty tensor on a boundary"))
+    (check-eq! (cdr (io/parse-st-header "{}" 0)) nil "no tensors")))
+
+;; File-only dtypes still have exact header widths even without a corresponding host slot dtype.
+(def- test-file-only-dtypes! ((ds (list (pair str i64)))) -> bool
+  (if (null ds) t
+    (let* ((dt (car (car ds))) (n (fx* 3 (cdr (car ds))))
+           (h (cat "{\"x\":{\"dtype\":\"" dt "\",\"shape\":[3],\"data_offsets\":[0," (str n) "]}}"))
+           (r (io/parse-st-header h n)))
+      (check! (eq (car r) 'ok) (cat "valid header for " dt))
+      (check-eq! (io/sttensor-nbytes (car (cdr r))) n (cat "file byte width for " dt))
+      (test-file-only-dtypes! (cdr ds)))))
+
+(def map-bytes ((xs (list i64))) -> (list str) (if (null xs) nil (cons (bytes-byte (car xs)) (map-bytes (cdr xs)))))
+
+;; Every proper prefix of a valid file must be refused, whatever part the cut falls in.
+(def prefixes! ((e Env) (img str) (n i64)) -> bool (!ffi !dyn !fs)
+  (if (fx>= n (len img))
+    t
+    (progn
+      (spit! (p e "cut.safetensors") (sub img 0 n))
+      (check-eq! (rt/rterr-code (cdr (call! e "ST_OPEN" (list (p e "cut.safetensors"))))) "ERR_INVALID_ARG" (cat "prefix " (str n)))
+      (prefixes! e img (fx+ n 1)))))
+
+(def test-hostile! ((e Env)) -> bool (!io !ffi !dyn !fs)
+  (let ((img (cdr (stc/st-encode-raw (list (list "a" "U8" (list 4) "wxyz"))))) (path (p e "size.safetensors")))
+    (test-valid-headers!)
+    (test-file-only-dtypes! (list (cons "I8" 1) (cons "I16" 2) (cons "U16" 2)
+                                  (cons "F8_E4M3" 1) (cons "F8_E5M2" 1)))
+    (refuse-all! e (bad-headers))
+    (prefixes! e img 0)
+    (spit! path (cat (bytes-u64 1099511627776) "{}"))
+    (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "header length invalid")
+    (spit! path (cat (bytes-concat (rep (bytes-byte 255) 8 nil)) "{}"))
+    (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "header length invalid")
+    (spit! path (cat (bytes-u64 1) "{}"))
+    (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "header length invalid")
+    ;; A sparse file large enough for the declared length, so only the header cap can refuse it.
+    (spit! path (cat (bytes-u64 67108865) "{}"))
+    (check-eq! (x-truncate path 70000000) 0 "grow sparse file")
+    (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "64 MiB")
+    (print (cat "[PASS] hostile files: " (str (length (bad-headers))) " headers, " (str (len img)) " truncations, header sizes"))
+    t))
+
+;; ---- Sharded index ----
+
+;; Writes an index document and expects ST_OPEN_INDEX to refuse it.
+(def bad-index! ((e Env) (doc str) (code str) (frag str)) -> bool (!ffi !dyn !fs)
+  (progn
+    (spit! (p e "bad.index.json") doc)
+    (err! e "ST_OPEN_INDEX" (list (p e "bad.index.json")) code frag)))
+
+(def test-index! ((e Env)) -> bool (!io !ffi !dyn !fs !fs-ro)
+  (let* ((path (p e "model.safetensors.index.json")) (q (pattern 48 21)) (r (pattern 24 22)))
+    (raw-file! (p e "m-1.safetensors") (list (list "q" "F32" (list 3 4) q) (list "extra" "U8" (list 1) "x")))
+    (raw-file! (p e "m-2.safetensors") (list (list "r" "I64" (list 3) r) (list "s" "BF16" (list 2) "1234")))
+    (spit! path (cat "{\"metadata\":{\"total_size\":76,\"nested\":[{\"weight_map\":null}]},\"weight_map\":{\"s\":\"m-2.safetensors\","
+                     "\"q\":\"m-1.safetensors\",\"r\":\"m-2.safetensors\"}}\n"))
+    (let* ((rep (s/split-ws (ok! e "ST_OPEN_INDEX" (list path)))) (f (car rep))
+           (hq (ok! e "ST_LOAD" (list f "q" "f32"))) (hr (ok! e "ST_LOAD" (list f "r" "raw"))) (hs (ok! e "ST_LOAD" (list f "#0" "bf16")))
+           (d (slot! e (rt/DT-F32) (list 2) (pattern 8 1))) (off (int (nth 5 (s/split-ws (ok! e "ST_INFO" (list f "r")))))))
+      (check-eq! (list (nth 1 rep) (nth 2 rep)) (list "3" "77") "index counts tensors and shard data")
+      (check-eq! (ok! e "ST_LIST" (list f "0" "9")) "3 3 0:s:BF16:2:4 1:q:F32:3x4:48 2:r:I64:3:24" "index order")
+      (check-eq! (list (slot-bytes e hq) (slot-bytes e hr) (slot-bytes e hs)) (list q r "1234") "sharded payloads")
+      (check-eq! (sub (slurp (p e "m-2.safetensors")) off (fx+ off 24)) r "INFO offset is relative to the shard")
+      (ok! e "ST_LOAD_SLICE_INTO" (list f "q" d "0" "2" "3" "1"))
+      (check-eq! (slot-bytes e d) (cat (sub q 12 16) (sub q 28 32)) "sharded slice")
+      (err! e "ST_INFO" (list f "extra") "ERR_NOT_FOUND" "not found")
+      (ok! e "ST_CLOSE" (list f)))
+    (bad-index! e "{\"weight_map\":{\"q\":\"m-2.safetensors\"}}" "ERR_INVALID_ARG" "not found in its shard")
+    (bad-index! e "{\"weight_map\":{\"q\":\"m-1.safetensors\",\"r\":\"gone.safetensors\"}}" "ERR_IO" "reachable")
+    (bad-index! e "{\"weight_map\":{\"q\":\"../m-1.safetensors\"}}" "ERR_INVALID_ARG" "unsafe")
+    (bad-index! e "{\"weight_map\":{\"q\":\"\\u002e\\u002e\"}}" "ERR_INVALID_ARG" "unsafe")
+    (bad-index! e "{\"weight_map\":{\"q\":\"a\\\\b\"}}" "ERR_INVALID_ARG" "unsafe")
+    (bad-index! e "{\"weight_map\":{\"q\":\"\"}}" "ERR_INVALID_ARG" "unsafe")
+    (bad-index! e "{\"weight_map\":{\"q\":1}}" "ERR_INVALID_ARG" "unsafe")
+    (bad-index! e "{\"weight_map\":{\"q\":\"m-1.safetensors\",\"q\":\"m-1.safetensors\"}}" "ERR_INVALID_ARG" "duplicate key in weight_map")
+    (bad-index! e "{\"weight_map\":{\"q\":\"m-1.safetensors\"},\"weight_map\":{}}" "ERR_INVALID_ARG" "duplicate key in index")
+    (bad-index! e "{\"weight_map\":{\"q\":\"m-1.safetensors\"},\"other\":1}" "ERR_INVALID_ARG" "unknown top-level")
+    (bad-index! e "{\"metadata\":{}}" "ERR_INVALID_ARG" "must contain")
+    (bad-index! e "{\"weight_map\":{}}" "ERR_INVALID_ARG" "empty")
+    (bad-index! e "{\"weight_map\":[]}" "ERR_INVALID_ARG" "must be an object")
+    (bad-index! e "[1,2]" "ERR_INVALID_ARG" "must be an object")
+    (bad-index! e "{\"weight_map\":{\"q\":\"m-1.safetensors\"}} x" "ERR_INVALID_ARG" "RFC 8259")
+    (print "[PASS] sharded index: three tensors over two shards, 15 refusals")
+    t))
+
+;; ---- Paths, writers and sessions ----
+
+(def test-paths! ((e Env)) -> bool (!io !ffi !dyn !fs !fs-ro)
+  (let* ((img (cdr (stc/st-encode-raw (list (list "a" "U8" (list 4) "wxyz"))))) (real (p e "real.safetensors")) (h (slot! e (rt/DT-U8) (list 2) "hi")))
+    (spit! real img)
+    (sys-mkdir (p e "sub"))
+    (spit! (p e "sub/in.safetensors") img)
+    (check-eq! (list (x-symlink real (p e "link.safetensors")) (x-symlink (p e "sub") (p e "dlink")) (x-mkfifo (p e "fifo") 384)) (list 0 0 0) "fixtures")
+    (ok! e "ST_CLOSE" (list (head (ok! e "ST_OPEN" (list (cat (env-dir e) "./sub//in.safetensors"))))))
+    (err! e "ST_OPEN" (list (p e "link.safetensors")) "ERR_IO" "reachable")
+    (err! e "ST_OPEN" (list (p e "dlink/in.safetensors")) "ERR_IO" "reachable")
+    (err! e "ST_OPEN" (list (p e "fifo")) "ERR_IO" "reachable")
+    (err! e "ST_OPEN" (list (p e "sub")) "ERR_IO" "reachable")
+    (err! e "ST_OPEN" (list (p e "missing")) "ERR_IO" "reachable")
+    (err! e "ST_OPEN" (list (p e "sub/../real.safetensors")) "ERR_INVALID_ARG" "without '..'")
+    (err! e "ST_OPEN" (list "/etc/passwd") "ERR_INVALID_ARG" "allowed root")
+    (err! e "ST_OPEN" (list "/tmpfoo/x") "ERR_INVALID_ARG" "allowed root")
+    (err! e "ST_OPEN" (list "/dev/zero") "ERR_INVALID_ARG" "allowed root")
+    (err! e "ST_OPEN" (list "/tmp") "ERR_INVALID_ARG" "allowed root")
+    (err! e "ST_OPEN" (list (p e "sub/")) "ERR_INVALID_ARG" "directory")
+    (err! e "ST_OPEN" (list "a%00b") "ERR_INVALID_ARG" "token")
+    (err! e "ST_OPEN" (list "") "ERR_INVALID_ARG" "token")
+    (err! e "ST_OPEN" nil "ERR_PARSE" "arguments")
+    (err! e "ST_SAVE_BEGIN" (list (p e ".hidden")) "ERR_INVALID_ARG" "dot-file")
+    (err! e "ST_SAVE_BEGIN" (list (p e "nodir/x")) "ERR_IO" "reachable")
+    (err! e "ST_SAVE_BEGIN" (list "/etc/x") "ERR_INVALID_ARG" "allowed root")
+    ;; A commit rechecks the path after SAVE_BEGIN, and never writes through or over a symlink.
+    (err! e "ST_SAVE_BEGIN" (list (p e "link.safetensors")) "ERR_IO" "reachable")
+    (let* ((swapped (p e "swapped.safetensors")) (w (ok! e "ST_SAVE_BEGIN" (list swapped))))
+      (ok! e "ST_SAVE_ADD" (list w "x" h))
+      (check-eq! (x-symlink real swapped) 0 "replace staged target with a symlink")
+      (err! e "ST_SAVE_COMMIT" (list w) "ERR_IO" "reachable"))
+    (check-eq! (slurp real) img "symlink target unchanged")
+    (check-eq! (temps (sys-readdir (env-dir e)) 0) 0 "no temporary files left")
+    (free! e h)
+    (print "[PASS] paths: symlinks, FIFO, directories, traversal, roots, dot-files")
+    t))
+
+;; Counts leftover hidden entries.
+(def temps ((xs (list str)) (n i64)) -> i64
+  (cond ((null xs) n) ((s/starts-with (car xs) ".") (temps (cdr xs) (fx+ n 1))) (t (temps (cdr xs) n))))
+
+(def test-writers! ((e Env)) -> bool (!io !ffi !dyn !fs !fs-ro)
+  (let* ((path (p e "w.safetensors")) (h (slot! e (rt/DT-U8) (list 6) "abcdef")) (w (ok! e "ST_SAVE_BEGIN" (list path))))
+    (ok! e "ST_SAVE_ADD" (list w "a:3x2" h))
+    (err! e "ST_SAVE_ADD" (list w "a" h) "ERR_INVALID_ARG" "duplicate")
+    (err! e "ST_SAVE_ADD" (list w "%61" h) "ERR_INVALID_ARG" "duplicate")
+    (err! e "ST_SAVE_ADD" (list w "" h) "ERR_INVALID_ARG" "bad name")
+    (err! e "ST_SAVE_ADD" (list w "__metadata__" h) "ERR_INVALID_ARG" "bad name")
+    (err! e "ST_SAVE_ADD" (list w "%FF" h) "ERR_INVALID_ARG" "bad name")
+    (err! e "ST_SAVE_ADD" (list w "b:" h) "ERR_INVALID_ARG" "shape")
+    (err! e "ST_SAVE_ADD" (list w "b:2x" h) "ERR_INVALID_ARG" "shape")
+    (err! e "ST_SAVE_ADD" (list w "b:-6" h) "ERR_INVALID_ARG" "shape")
+    (err! e "ST_SAVE_ADD" (list w "b:1x1x1x1x1x1x1x1x6" h) "ERR_INVALID_ARG" "rank")
+    (err! e "ST_SAVE_ADD" (list w "b" "999999") "ERR_STALE_HANDLE" "handle")
+    (err! e "ST_SAVE_ADD" (list "424242" "b" h) "ERR_INVALID_ARG" "writer id")
+    (check-eq! (sys-stat path) nil "nothing is written before commit")
+    (ok! e "ST_SAVE_COMMIT" (list w))
+    (check-eq! (slurp path) (cdr (stc/st-encode-raw (list (list "a" "U8" (list 3 2) "abcdef")))) "refused adds leave no trace")
+    ;; Failed commits keep the previous file.
+    (let ((w1 (ok! e "ST_SAVE_BEGIN" (list path))) (w2 (ok! e "ST_SAVE_BEGIN" (list path))) (w3 (ok! e "ST_SAVE_BEGIN" (list path)))
+          (tmp (slot! e (rt/DT-U8) (list 1) "z")) (was (slurp path)))
+      (ok! e "ST_SAVE_ADD" (list w1 "b:7" h))
+      (ok! e "ST_SAVE_ADD" (list w2 "b" tmp))
+      (free! e tmp)
+      (ok! e "ST_SAVE_ADD" (list w3 "new" h))
+      (ok! e "ST_SAVE_BEGIN" (list path))
+      (err! e "ST_SAVE_BEGIN" (list path) "ERR_OOM" "writers")
+      (err! e "ST_SAVE_COMMIT" (list w1) "ERR_INVALID_ARG" "elements")
+      (err! e "ST_SAVE_COMMIT" (list w2) "ERR_STALE_HANDLE" "freed slot")
+      (check-eq! (slurp path) was "failed commits keep the old file")
+      (check-eq! (ok! e "ST_SAVE_ABORT" (list w3)) "" "ABORT reply")
+      (err! e "ST_SAVE_COMMIT" (list w3) "ERR_INVALID_ARG" "writer id")
+      (check-eq! (slurp path) was "abort keeps the old file"))
+    ;; Replacing an open file is safe: the open descriptor keeps the old contents.
+    (let ((f (head (ok! e "ST_OPEN" (list path)))) (w4 (ok! e "ST_SAVE_BEGIN" (list path))) (h2 (slot! e (rt/DT-U8) (list 1) "Q")))
+      (ok! e "ST_SAVE_ADD" (list w4 "a" h2))
+      (ok! e "ST_SAVE_COMMIT" (list w4))
+      (check-eq! (slot-bytes e (ok! e "ST_LOAD" (list f "a" "raw"))) "abcdef" "open file survives replacement")
+      (ok! e "ST_CLOSE" (list f)))
+    (check-eq! (temps (sys-readdir (env-dir e)) 0) 0 "no temporary files left")
+    (print "[PASS] writers: specs, duplicates, failed commits, abort, atomic replacement")
+    t))
+
+;; A file that shrinks after ST_OPEN fails cleanly in every load verb.
+(def test-truncation! ((e Env)) -> bool (!io !ffi !dyn !fs)
+  (let* ((path (p e "shrink.safetensors")) (raw (pattern 64 8)) (d (slot! e (rt/DT-U8) (list 64) (pattern 64 9))) (was (slot-bytes e d)))
+    (raw-file! path (list (list "m" "U8" (list 8 8) raw)))
+    (let* ((f (head (ok! e "ST_OPEN" (list path)))) (n0 (live-slots e)))
+      (check-eq! (x-truncate path (fx- (len (slurp path)) 1)) 0 "truncate")
+      (err! e "ST_LOAD" (list f "m" "raw") "ERR_IO" "truncated")
+      (err! e "ST_LOAD_INTO" (list f "m" d "0") "ERR_IO" "truncated")
+      (err! e "ST_LOAD_SLICE_INTO" (list f "m" d "0" "8" "0" "4") "ERR_IO" "truncated")
+      (check-eq! (slot-bytes e d) was "destination unchanged after a truncated load")
+      (check-eq! (live-slots e) n0 "no slot leaked by a truncated load")
+      (ok! e "ST_CLOSE" (list f)))
+    ;; Losing only another tensor's bytes also condemns the file.
+    (raw-file! path (list (list "m" "U8" (list 8 8) raw) (list "last" "U8" (list 8) "12345678")))
+    (let ((f (head (ok! e "ST_OPEN" (list path)))))
+      (check-eq! (x-truncate path (fx- (len (slurp path)) 1)) 0 "truncate tail")
+      (err! e "ST_LOAD" (list f "m" "raw") "ERR_IO" "truncated")
+      (err! e "ST_LOAD_INTO" (list f "m" d "0") "ERR_IO" "truncated")
+      (check-eq! (slot-bytes e d) was "destination unchanged after a tail truncation")
+      (ok! e "ST_CLOSE" (list f)))
+    (print "[PASS] truncation after open")
+    t))
+
+(def open-n! ((e Env) (path str) (n i64)) -> bool (!ffi !dyn)
+  (if (fx<= n 0) t (progn (ok! e "ST_OPEN" (list path)) (open-n! e path (fx- n 1)))))
+
+;; Ids belong to one RtState, limits are per state and teardown closes everything.
+(def test-sessions! ((e Env)) -> bool (!io !ffi !dyn !fs !fs-ro)
+  (let* ((path (p e "sess.safetensors")) (st2 (rt/rt-state-new 1)) (e2 (make-env (env-ctx e) (env-reg e) st2 (env-dir e))) (n0 (fd-count)))
+    (raw-file! path (list (list "a" "U8" (list 4) "wxyz")))
+    (io/safetensors-teardown! (env-ctx e) (env-st e))
+    (let ((f (head (ok! e "ST_OPEN" (list path)))))
+      (err! e2 "ST_LOAD" (list f "a" "raw") "ERR_INVALID_ARG" "file id")
+      (err! e2 "ST_CLOSE" (list f) "ERR_INVALID_ARG" "file id")
+      (open-n! e path 15)
+      (err! e "ST_OPEN" (list path) "ERR_OOM" "open files")
+      (ok! e "ST_LOAD" (list f "a" "raw"))
+      (check! (s/starts-with (ok! e "ST_STAT" nil) "open_files=16 open_writers=0 tensors_loaded=1 bytes_loaded=4 load_ms=") "STAT counts")
+      (check! (s/starts-with (ok! e2 "ST_STAT" nil) "open_files=0 open_writers=0 tensors_loaded=0 bytes_loaded=0 load_ms=0.000") "STAT is per state")
+      (io/safetensors-teardown! (env-ctx e) (env-st e))
+      (err! e "ST_LOAD" (list f "a" "raw") "ERR_INVALID_ARG" "file id")
+      (check! (not (equal (head (ok! e "ST_OPEN" (list path))) f)) "ids are never reused")
+      (io/safetensors-teardown! (env-ctx e) (env-st e)))
+    (check-eq! (fd-count) n0 "teardown closes every descriptor")
+    ;; Dispatch refuses a poisoned state, but teardown must still release its files and writers.
+    (ok! e2 "ST_OPEN" (list path))
+    (ok! e2 "ST_SAVE_BEGIN" (list (p e "never.safetensors")))
+    (rt/rt-set-poisoned! st2)
+    (err! e2 "ST_TEARDOWN" nil "ERR_SESSION_POISONED" "ST_TEARDOWN")
+    (check-eq! (fd-count) (fx+ n0 1) "poisoned state still holds its file")
+    (check-eq! (car (io/safetensors-teardown! (env-ctx e2) st2)) 'ok "teardown of a poisoned state")
+    (check-eq! (fd-count) n0 "poisoned teardown closes every descriptor")
+    (rt/rt-state-destroy! st2)
+    (print "[PASS] sessions: isolation, limits, statistics, teardown (also when poisoned)")
+    t))
+
+;; statx and the header reader must reject values outside the fixnum domain without trapping.
+(def test-full-width! ((e Env)) -> bool (!io !ffi !dyn !fs)
+  (let ((path (p e "wide.safetensors")))
+    (spit! path (cat (bytes-u64 1152921504606846976) "{}"))
+    (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "header length invalid")
+    (check-eq! (x-truncate path 1152921504606846976) 0 "create sparse 2^60-byte fixture")
+    (err! e "ST_OPEN" (list path) "ERR_INVALID_ARG" "file size")
+    (print "[PASS] full-width bounds: 2^60-byte sparse file and header rejected")
+    t))
+
+;; Run the file tests in a private directory under /tmp, which the guard allows.
+(def- suite! ((dir str)) -> i64 (!io !ffi !dyn !fs !fs-ro)
+  (let* ((cr (io/register-safetensors-context! (rt/verb-registry-new)))
+         (e (make-env (car cr) (cdr cr) (rt/rt-state-new 2) (cat dir "/")))
+         (fd0 (fd-count)))
+    (check-eq! (length (rt/verb-names (env-reg e))) 14 "registered verbs")
+    (test-round-trip! e)
+    (test-slices! e)
+    (test-hostile! e)
+    (test-index! e)
+    (test-paths! e)
+    (test-full-width! e)
+    (test-writers! e)
+    (test-truncation! e)
+    (test-sessions! e)
+    (check-eq! (fd-count) fd0 "no descriptor leaked by the suite")
+    (rt/rt-state-destroy! (env-st e))
+    (print "[PASS] test_io_safetensors: all checks passed")
+    0))
+
+;; Remove fixtures even if a check fails.
+(def xa-cli-main () -> i64 (!io !ffi !dyn !fs !fs-ro !exec !try)
+  (sh/with-temp-dir-in "/tmp" "alien_ml_st" suite!))

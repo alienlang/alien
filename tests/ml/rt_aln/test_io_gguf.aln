@@ -1,0 +1,512 @@
+;;; Compile with --lib-dir lib --lib-dir ext/ml/rt_aln and execute the linked test.
+;;; Exercise the exact !ffi handlers directly: the frozen base's untyped dispatcher
+;;; cannot receive effectful callbacks until it declares !dyn.
+
+(import cpu.rt_iface :as rt)
+(import io.gguf :as gg)
+(import sh :as sh)
+
+(extern-c test-truncate "truncate" ((path c-str) (size i64)) -> i32)
+
+;; An unexpected value gets a named failure and a nonzero process exit.
+(def- check ((yes bool) (label str)) -> i64
+  (if yes 0 (error (cat "GGUF test failed: " label))))
+
+;; Extract a successful runtime result and retain the error in failure logs.
+(def- need ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Check the real RtErr class, not just a falsy return value.
+(def- expect-error ((r (pair sym any)) (code str) (label str)) -> i64
+  (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)) label))
+
+;; Create a tensor with exact hand-authored wire bytes in host storage.
+(def- tensor ((st rt/RtState) (dt i64) (shape (list i64)) (raw str)) -> str !ffi
+  (let ((slot (need (rt/rt-tensor-alloc-from-bytes! st dt shape raw) "fixture tensor")))
+    (str (rt/tensorslot-handle slot))))
+
+;; Encode tiny fixture lanes without using the production GGUF writer.
+(def- le16 ((x i64)) -> str (cat (bytes-byte (fxand x 255)) (bytes-byte (fxshr x 8))))
+
+;; Produce the little-endian F32 bytes for independently known values.
+(def- reals ((xs (list f64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (reals (cdr xs) (strbuf-push-u32! sb (f64->f32-bits (car xs))))))
+
+;; Make one Q8_0 block from explicit signed byte values.
+(def- q8-fixture () -> str
+  (bytes-concat (list (le16 14336) (bytes-byte 128) (bytes-byte 255) (bytes-byte 0)
+                     (bytes-byte 3) (sub (bytes-u64 0) 0 4)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0))))
+
+;; Make a Q4_0 block with distinct low and high nibbles; scale is 2.0.
+(def- q4-fixture () -> str
+  (cat (le16 16384) (bytes-u64 17361641481138401520) (bytes-u64 17361641481138401520)))
+
+;; Compare shape, dtype and every byte in a loaded slot, then release it.
+(def- slot-bytes ((st rt/RtState) (id i64) (dt i64) (shape (list i64)) (want str) (name str)) -> i64 !ffi
+  (let ((x (need (rt/rt-tensor-get st id) name)))
+    (check (and (fx= (rt/tensorslot-dtype x) dt) (equal (rt/tensorslot-shape x) shape)
+                (fx= (rt/tensorslot-nbytes x) (len want))
+                (equal (ffi-read-str (rt/tensorslot-host-ptr x) (len want)) want)) name)
+    (need (rt/rt-tensor-free! st id) "free loaded tensor")
+    0))
+
+;; Check both packed/original storage and the independently expected F32 result.
+(def- check-load ((st rt/RtState) (file str) (name str) (dt i64) (dims (list i64))
+                  (raw str) (widened (? str))) -> i64 !ffi
+  (let* ((args (list file name)) (src-shape (if (fx= dt (rt/DT-U8)) (list (len raw)) dims)))
+    (slot-bytes st (need (gg/load-verb st args) name) dt src-shape raw name)
+    (if (null widened) (expect-error (gg/dequant-verb st args) "ERR_DTYPE" name)
+      (slot-bytes st (need (gg/dequant-verb st args) name) (rt/DT-F32) dims widened name))))
+
+;; Check the tag and use numeric equality for full-width integers and floats.
+(def- check-meta ((st rt/RtState) (file str) (key str) (tag i64) (want any)) -> i64 !ffi
+  (let* ((entry (need (gg/meta-verb st (list file key)) key)) (v (gg/ggufmeta-value entry)))
+    (check (and (fx= (gg/ggufmeta-type entry) tag)
+                (cond ((or (fx= tag 6) (fx= tag 12)) (f64= v want))
+                      ((or (fx= tag 10) (fx= tag 11)) (= v want))
+                      (t (equal v want)))) key)))
+
+;; Cover all scalar tags, counted strings and nested, numeric, and empty arrays.
+(def- metadata ((st rt/RtState) (id str)) -> i64 !ffi
+  (check-meta st id "test.u8" 0 255)
+  (check-meta st id "test.i8" 1 -128)
+  (check-meta st id "test.u16" 2 65535)
+  (check-meta st id "test.i16" 3 -32768)
+  (check-meta st id "test.u32" 4 4294967295)
+  (check-meta st id "test.i32" 5 -2147483648)
+  (check-meta st id "test.f32" 6 1.25)
+  (check-meta st id "test.bool" 7 nil)
+  (check-meta st id "test.str" 8 (cat "a" (bytes-byte 0) (bytes-byte 195) (bytes-byte 169)))
+  (check-meta st id "test.u64" 10 18446744073709551615)
+  (check-meta st id "test.i64" 11 -9223372036854775808)
+  (check-meta st id "test.f64" 12 -0.125)
+  (check-meta st id "general.alignment" 4 64)
+  (let* ((m (need (gg/meta-verb st (list id)) "all metadata"))
+         (arr (gg/ggufmeta-value (map-get m "test.tokens")))
+         (nums (gg/ggufmeta-value (map-get m "test.nums")))
+         (nested (gg/ggufmeta-value (map-get m "test.nested")))
+         (items (gg/ggufarray-items nested)))
+    (check (fx= (map-len m) 16) "metadata count")
+    (check (and (fx= (gg/ggufmeta-type (map-get m "test.tokens")) 9)
+                (fx= (gg/ggufarray-element-type arr) 8)
+                (equal (gg/ggufarray-items arr) (list "" "two words" "--meta"))) "string array")
+    (check (and (fx= (gg/ggufarray-element-type nums) 3)
+                (equal (gg/ggufarray-items nums) (list -32768 0 32767))) "integer array")
+    (check (and (fx= (gg/ggufarray-element-type nested) 9) (fx= (length items) 2)
+                (equal (gg/ggufarray-items (car items)) (list t nil))
+                (fx= (gg/ggufarray-element-type (cadr items)) 7)
+                (null (gg/ggufarray-items (cadr items)))) "nested and empty arrays"))
+  (expect-error (gg/meta-verb st (list id "missing")) "ERR_NOT_FOUND" "missing metadata"))
+
+;; Write a v3 model, then check metadata, directory entries and all eight dtypes.
+(def- roundtrip ((st rt/RtState) (path str)) -> i64 (!ffi !fs-ro)
+  (let* ((f32 (reals (list 1.0 -2.5) (strbuf-new 8)))
+         (f16 (cat (le16 15360) (le16 32768) (le16 1) (le16 31744)))
+         (bf16 (cat (le16 49024) (le16 32768) (le16 1) (le16 32640)))
+         (zero (bytes-u64 0))
+         (q4 (q4-fixture)) (q8 (q8-fixture))
+         (i32 (bytes-u32 4294967295)) (i64 (bytes-u64 9223372036854775808))
+         (f64 (bytes-u64 (f64->bits 0.125)))
+         (save-args (list path "a" (tensor st (rt/DT-F32) (list 1 2) f32)
+                         "b" (tensor st (rt/DT-F16) (list 4) f16)
+                         "c" (tensor st (rt/DT-BF16) (list 2 1 1 2) bf16)
+                         "--quant" "d" (tensor st (rt/DT-U8) (list 18) q4) "q4_0" "32"
+                         "--quant" "e" (tensor st (rt/DT-U8) (list 34) q8) "q8_0" "32,1"
+                         "f" (tensor st (rt/DT-I32) (list 1) i32)
+                         "g" (tensor st (rt/DT-I64) (list 1) i64)
+                         "h" (tensor st (rt/DT-F64) (list 1) f64)
+                         "--meta" "test.u8" "u8" "255" "--meta" "test.i8" "i8" "-128"
+                         "--meta" "test.u16" "u16" "65535" "--meta" "test.i16" "i16" "-32768"
+                         "--meta" "test.u32" "u32" "4294967295" "--meta" "test.i32" "i32" "-2147483648"
+                         "--meta" "test.f32" "f32" "1.25" "--meta" "test.bool" "bool" "false"
+                         "--meta" "test.str" "str" (cat "a" (bytes-byte 0) (bytes-byte 195) (bytes-byte 169))
+                         "--meta" "test.u64" "u64" "18446744073709551615"
+                         "--meta" "test.i64" "i64" "-9223372036854775808"
+                         "--meta" "test.f64" "f64" "-0.125" "--meta" "general.alignment" "u32" "64"
+                         "--meta" "test.tokens" "array:str" "3" "" "two words" "--meta"
+                         "--meta" "test.nums" "array:i16" "3" "-32768" "0" "32767"
+                         "--meta" "test.nested" "array:array:bool" "2" "2" "true" "false" "0"))
+         (_ (need (gg/save-verb st save-args) "save v3"))
+         (disk (read-file path))
+         (id (str (need (gg/open-verb st (list path)) "open saved v3")))
+         (info (need (gg/info-verb st (list id "e")) "Q8 info")))
+    (check (and (equal (sub disk 0 4) "GGUF") (fx= (bytes-u32-at disk 4) 3)
+                (= (bytes-u64-at disk 8) 8) (= (bytes-u64-at disk 16) 16)) "v3 wire header")
+    (metadata st id)
+    (check (equal (need (gg/list-verb st (list id)) "GGUF_LIST") (list "a" "b" "c" "d" "e" "f" "g" "h")) "list order")
+    (check (and (equal (gg/gguftensor-name info) "e") (equal (gg/gguftensor-dims info) (list 32 1))
+                (fx= (gg/gguftensor-type info) 8) (fx= (gg/gguftensor-nbytes info) 34)
+                (fx= (gg/gguftensor-offset info) 256)) "Q8 info and alignment")
+    (check-load st id "a" (rt/DT-F32) (list 1 2) f32 f32)
+    (check-load st id "b" (rt/DT-F16) (list 4) f16
+      (bytes-concat (list (bytes-u32 1065353216) (bytes-u32 2147483648) (bytes-u32 864026624) (bytes-u32 2139095040))))
+    (check-load st id "c" (rt/DT-BF16) (list 2 1 1 2) bf16
+      (bytes-concat (list (bytes-u32 3212836864) (bytes-u32 2147483648) (bytes-u32 65536) (bytes-u32 2139095040))))
+    (check-load st id "d" (rt/DT-U8) (list 32) q4
+      (bytes-concat (append (repeat-word (bytes-u32 (f64->f32-bits -16.0)) 16 nil)
+                            (repeat-word (bytes-u32 (f64->f32-bits 14.0)) 16 nil))))
+    (check-load st id "e" (rt/DT-U8) (list 32 1) q8
+      (bytes-concat (cons (reals (list -64.0 -0.5 0.0 1.5) (strbuf-new 16)) (repeat-word zero 14 nil))))
+    (check-load st id "f" (rt/DT-I32) (list 1) i32 nil)
+    (check-load st id "g" (rt/DT-I64) (list 1) i64 nil)
+    (check-load st id "h" (rt/DT-F64) (list 1) f64 nil)
+    (expect-error (gg/info-verb st (list id "missing")) "ERR_NOT_FOUND" "missing tensor")
+    (let ((other (rt/rt-state-new 1)))
+      (expect-error (gg/close-verb other (list id)) "ERR_NOT_FOUND" "foreign state cannot close GGUF handle")
+      (rt/rt-state-destroy! other))
+    (need (gg/save-verb st (list path)) "replace open path")
+    (check-load st id "a" (rt/DT-F32) (list 1 2) f32 f32)
+    (need (gg/close-verb st (list id)) "close saved v3")
+    (expect-error (gg/close-verb st (list id)) "ERR_NOT_FOUND" "stale handle")
+    (let ((empty (str (need (gg/open-verb st (list path)) "open replacement"))))
+      (check (null (need (gg/list-verb st (list empty)) "empty file")) "empty list")
+      (expect-error (gg/list-verb st (list id)) "ERR_NOT_FOUND" "stale handle after reopen")
+      (need (gg/close-verb st (list empty)) "close replacement"))
+    0))
+
+;; Small test-only byte generator for padding and repeated oracle values.
+(def- repeat-word ((word str) (n i64) (xs (list str))) -> (list str)
+  (if (fx= n 0) xs (repeat-word word (fx- n 1) (cons word xs))))
+
+;; Construct independent v2/v3 fixtures using only primitive wire writes.
+(def- hdr ((version i64) (nt i64) (nk i64)) -> str
+  (bytes-concat (list "GGUF" (bytes-u32 version) (bytes-u64 nt) (bytes-u64 nk))))
+
+;; Prefix an externally specified tensor name and append its directory fields.
+(def- entry ((name str) (rank i64) (dims str) (ty i64) (off int)) -> str
+  (bytes-concat (list (bytes-u64 (len name)) name (bytes-u32 rank) dims (bytes-u32 ty) (bytes-u64 off))))
+
+;; Pad the directory to a 32-byte boundary for the independent fixtures.
+(def- file-data ((h str) (body str)) -> str
+  (cat h (bytes-concat (repeat-word (bytes-byte 0) (fxmod (fx- 32 (fxmod (len h) 32)) 32) nil)) body))
+
+;; Emit a big-endian word independently from production by reversing low bytes.
+(def- be ((v int) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc
+    (be (u64-shr v 8) (fx- n 1) (cat (bytes-byte (byte (bytes-u64 v) 0)) acc))))
+
+;; Verify v2 LE and v3 BE using independent headers, including an unsorted v2 directory.
+(def- fixtures ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
+  (let* ((a (entry "last" 1 (bytes-u64 1) 0 32)) (b (entry "first" 1 (bytes-u64 1) 0 0))
+         (raw (bytes-u32 1073741824)) (raw2 (bytes-u32 3221225472))
+         (v2 (file-data (cat (hdr 2 2 0) a b) (cat raw2 (sub (bytes-u64 0) 0 4)
+                 (bytes-u64 0) (bytes-u64 0) (bytes-u64 0) raw))))
+    (bytes-write-file v2 path 384)
+    (let ((id (str (need (gg/open-verb st (list path)) "independent v2"))))
+      (check (equal (need (gg/list-verb st (list id)) "v2 names") (list "last" "first")) "v2 order")
+      (check-load st id "last" (rt/DT-F32) (list 1) raw raw)
+      (check-load st id "first" (rt/DT-F32) (list 1) raw2 raw2)
+      (need (gg/close-verb st (list id)) "close v2")))
+  (let* ((q (q8-fixture))
+         (h (bytes-concat (list "GGUF" (be 3 4 "") (be 1 8 "") (be 1 8 "")
+                                 (be 3 8 "") "max" (be 10 4 "") (be 18446744073709551615 8 "")
+                                 (be 1 8 "") "q" (be 1 4 "") (be 32 8 "") (be 8 4 "") (be 0 8 ""))))
+         (v3 (file-data h (cat (be 14336 2 "") (sub q 2 34)))))
+    (bytes-write-file v3 path 384)
+    (let ((id (str (need (gg/open-verb st (list path)) "independent big-endian v3"))))
+      (check-meta st id "max" 10 18446744073709551615)
+      (check-load st id "q" (rt/DT-U8) (list 32) q
+        (bytes-concat (cons (reals (list -64.0 -0.5 0.0 1.5) (strbuf-new 16)) (repeat-word (bytes-u64 0) 14 nil))))
+      (need (gg/close-verb st (list id)) "close BE v3")))
+  0)
+
+;; Generate lane codes from logical coordinates, independently of their physical packing.
+(def- k-code ((block i64) (i i64) (radix i64)) -> i64
+  (fxmod (fx+ (fx* 13 i) (fx+ (fx/ i 16) (fx* 23 block))) radix))
+
+;; Vary all scale bits and make the minima different from the scales.
+(def- k-scale ((block i64) (g i64) (radix i64)) -> i64
+  (fxmod (fx+ (fx* 29 g) (fx+ 11 (fx* 19 block))) radix))
+
+;; Emit a byte from logical lanes in little bit order, not from a decoded wire block.
+(def- pack-plane ((block i64) (i i64) (delta i64) (n i64) (radix i64)
+                  (drop i64) (place i64) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (let ((digit (fxmod (fx/ (k-code block i (fx* drop radix)) drop) radix)))
+      (pack-plane block (fx+ i delta) delta (fx- n 1) radix drop (fx* place radix) (fx+ acc (fx* digit place))))))
+
+;; Encode the K4/K5 scale/min stream from eight logical pairs, including split top bits.
+(def- pack-k45-scale ((block i64) (i i64)) -> i64
+  (let ((g (fxmod i 4)))
+    (cond
+      ((fx< i 4) (fx+ (k-scale block g 64) (fx* 64 (fx/ (k-scale block (fx+ g 4) 64) 16))))
+      ((fx< i 8) (fx+ (k-scale block (fx+ g 8) 64) (fx* 64 (fx/ (k-scale block (fx+ g 12) 64) 16))))
+      (t (fx+ (k-scale block (fx+ g 4) 16) (fx* 16 (k-scale block (fx+ g 12) 16)))))))
+
+;; Fill fields in physical order from the logical test patterns.
+(def- k-field ((field i64) (block i64) (i i64)) -> i64
+  (cond
+    ((fx= field 0) (fx+ (k-scale block i 16) (fx* 16 (k-scale block (fx+ i 7) 16))))
+    ((fx= field 1) (pack-plane block (fx+ (fx* 128 (fx/ i 32)) (fxmod i 32)) 32 4 4 1 1 0))
+    ((fx= field 2) (pack-plane block i 32 8 2 4 1 0))
+    ((fx= field 3)
+     (if (fx< i 8) (fx+ (k-scale block i 16) (fx* 16 (k-scale block (fx+ i 8) 16)))
+       (let ((g (fx- i 8)))
+         (fx+ (fx/ (k-scale block g 64) 16)
+              (fx+ (fx* 4 (fx/ (k-scale block (fx+ g 4) 64) 16))
+                   (fx+ (fx* 16 (fx/ (k-scale block (fx+ g 8) 64) 16))
+                        (fx* 64 (fx/ (k-scale block (fx+ g 12) 64) 16))))))))
+    ((fx= field 4) (pack-k45-scale block i))
+    ((fx= field 5) (pack-plane block (fx+ (fx* 64 (fx/ i 32)) (fxmod i 32)) 32 2 16 1 1 0))
+    ((fx= field 6) (pack-plane block i 32 8 2 16 1 0))
+    ((fx= field 7) (pack-plane block (fx+ (fx* 128 (fx/ i 64)) (fxmod i 64)) 64 2 16 1 1 0))
+    ((fx= field 8) (pack-plane block (fx+ (fx* 128 (fx/ i 32)) (fxmod i 32)) 32 4 4 16 1 0))
+    (t (fxmod (fx- (k-scale block i 256) 128) 256))))
+
+;; Produce one field without calling any production emitter or dequantizer.
+(def- k-field-bytes ((field i64) (block i64) (n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str sb)
+    (k-field-bytes field block n (fx+ i 1) (strbuf-push-byte! sb (k-field field block i)))))
+
+;; Write one fixture word in the selected v3 byte order.
+(def- fixture-word ((v int) (n i64) (big bool)) -> str
+  (if big (be v n "") (sub (bytes-u64 v) 0 n)))
+
+;; Construct complete standard blocks with different, exactly representable d and dmin per block.
+(def- k-block ((ty i64) (b i64) (big bool)) -> str
+  (let* ((d (fixture-word (if (fx= b 0) 14336 16384) 2 big))
+         (m (fixture-word (if (fx= b 0) 15360 13312) 2 big)))
+    (cond
+      ((fx= ty 10) (cat (k-field-bytes 0 b 16 0 (strbuf-new 16)) (k-field-bytes 1 b 64 0 (strbuf-new 64)) d m))
+      ((fx= ty 11) (cat (k-field-bytes 2 b 32 0 (strbuf-new 32)) (k-field-bytes 1 b 64 0 (strbuf-new 64))
+                        (k-field-bytes 3 b 12 0 (strbuf-new 12)) d))
+      ((or (fx= ty 12) (fx= ty 13))
+       (cat d m (k-field-bytes 4 b 12 0 (strbuf-new 12))
+            (if (fx= ty 13) (k-field-bytes 6 b 32 0 (strbuf-new 32)) "")
+            (k-field-bytes 5 b 128 0 (strbuf-new 128))))
+      (t (cat (k-field-bytes 7 b 128 0 (strbuf-new 128)) (k-field-bytes 8 b 64 0 (strbuf-new 64))
+              (k-field-bytes 9 b 16 0 (strbuf-new 16)) d)))))
+
+;; Compute each F32 from logical codes and scales, without reading packed fixture bytes.
+(def- k-oracle ((ty i64) (b i64) (i i64) (sb !strbuf)) -> str
+  (if (fx= i 256) (strbuf-to-str sb)
+    (let* ((d (if (fx= b 0) 0.5 2.0)) (m (if (fx= b 0) 1.0 0.25))
+           (g (fx/ i (if (or (fx= ty 12) (fx= ty 13)) 32 16)))
+           (v (cond
+                ((fx= ty 10) (f64- (f64* d (f64 (fx* (k-scale b g 16) (k-code b i 4))))
+                                    (f64* m (f64 (k-scale b (fx+ g 7) 16)))))
+                ((fx= ty 11) (f64* (f64* d (f64 (fx- (k-scale b g 64) 32))) (f64 (fx- (k-code b i 8) 4))))
+                ((or (fx= ty 12) (fx= ty 13))
+                 (f64- (f64* d (f64 (fx* (k-scale b g 64) (k-code b i (if (fx= ty 12) 16 32)))))
+                       (f64* m (f64 (k-scale b (fx+ g 8) 64)))))
+                (t (f64* (f64* d (f64 (fx- (k-scale b g 256) 128))) (f64 (fx- (k-code b i 64) 32)))))))
+      (k-oracle ty b (fx+ i 1) (strbuf-push-u32! sb (f64->f32-bits v))))))
+
+;; Logical lane codes of the block types with 32 lanes, and of Q8_K with 256.
+(def- lane-code ((b i64) (i i64) (radix i64)) -> i64
+  (fxmod (fx+ (fx* 13 i) (fx+ (fx/ i 8) (fx* 23 b))) radix))
+
+;; Lane i shares a byte with lane i+16; anything above four bits belongs to the mask word.
+(def- nibble-bytes ((b i64) (radix i64) (i i64) (sb !strbuf)) -> str
+  (if (fx= i 16) (strbuf-to-str sb)
+    (nibble-bytes b radix (fx+ i 1)
+      (strbuf-push-byte! sb (fx+ (fxmod (lane-code b i radix) 16) (fx* 16 (fxmod (lane-code b (fx+ i 16) radix) 16)))))))
+
+;; Q5 mask word: bit i is the fifth bit of lane i.
+(def- lane-mask ((b i64) (i i64) (acc i64)) -> i64
+  (if (fx< i 0) acc (lane-mask b (fx- i 1) (fx+ (fx* 2 acc) (fx/ (lane-code b i 32) 16)))))
+
+;; Signed Q8 lanes as raw bytes, covering both signs.
+(def- lane-bytes ((b i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str sb) (lane-bytes b (fx+ i 1) n (strbuf-push-byte! sb (lane-code b i 256)))))
+
+;; Sixteen distinct 16-bit words that a dequantizer must skip but endian conversion must not.
+(def- sum-words ((b i64) (k i64) (big bool) (acc str)) -> str
+  (if (fx= k 16) acc (sum-words b (fx+ k 1) big (cat acc (fixture-word (fx+ 4660 (fx+ b (fx* 257 k))) 2 big)))))
+
+;; Assemble Q4_1, Q5_0, Q5_1, Q8_1 or Q8_K. Scales are 0.5 and 2.0, minima 1.0 and -0.25.
+(def- plain-block ((ty i64) (b i64) (big bool)) -> str
+  (let ((d (fixture-word (if (fx= b 0) 14336 16384) 2 big)) (m (fixture-word (if (fx= b 0) 15360 46080) 2 big)))
+    (cond
+      ((fx= ty 3) (cat d m (nibble-bytes b 16 0 (strbuf-new 16))))
+      ((fx= ty 6) (cat d (fixture-word (lane-mask b 31 0) 4 big) (nibble-bytes b 32 0 (strbuf-new 16))))
+      ((fx= ty 7) (cat d m (fixture-word (lane-mask b 31 0) 4 big) (nibble-bytes b 32 0 (strbuf-new 16))))
+      ((fx= ty 9) (cat d m (lane-bytes b 0 32 (strbuf-new 32))))
+      (t (cat (fixture-word (f64->f32-bits (if (fx= b 0) 0.5 2.0)) 4 big) (lane-bytes b 0 256 (strbuf-new 256))
+              (sum-words b 0 big ""))))))
+
+;; Expected F32 lanes from the logical codes alone.
+(def- plain-oracle ((ty i64) (b i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str sb)
+    (let* ((d (if (fx= b 0) 0.5 2.0)) (m (if (fx= b 0) 1.0 -0.25)) (byte8 (lane-code b i 256))
+           (v (cond
+                ((fx= ty 3) (f64+ (f64* d (f64 (lane-code b i 16))) m))
+                ((fx= ty 6) (f64* d (f64 (fx- (lane-code b i 32) 16))))
+                ((fx= ty 7) (f64+ (f64* d (f64 (lane-code b i 32))) m))
+                (t (f64* d (f64 (if (fx> byte8 127) (fx- byte8 256) byte8)))))))
+      (plain-oracle ty b (fx+ i 1) n (strbuf-push-u32! sb (f64->f32-bits v))))))
+
+;; Write a one-tensor v3 file independent of GGUF_SAVE and verify its directory.
+(def- open-v3-fixture ((st rt/RtState) (path str) (ty i64) (fast i64) (slow i64)
+                       (wire str) (big bool)) -> str (!ffi !fs)
+  (let ((header (cat "GGUF" (fixture-word 3 4 big) (fixture-word 1 8 big) (fixture-word 0 8 big)
+                     (fixture-word 1 8 big) "x" (fixture-word 2 4 big) (fixture-word fast 8 big)
+                     (fixture-word slow 8 big) (fixture-word ty 4 big) (fixture-word 0 8 big))))
+    (bytes-write-file (file-data header wire) path 384)
+    (let* ((id (str (need (gg/open-verb st (list path)) "v3 typed fixture")))
+           (info (need (gg/info-verb st (list id "x")) "typed fixture info")))
+      (check (and (fx= (gg/gguftensor-type info) ty) (fx= (gg/gguftensor-nbytes info) (len wire))
+                  (equal (gg/gguftensor-dims info) (list fast slow))) "original wire type and extent")
+      id)))
+
+;; Build two blocks of a K-quant, then check them.
+(def- check-k-case ((st rt/RtState) (path str) (ty i64) (width i64) (big bool)) -> i64 (!ffi !fs)
+  (let ((raw (cat (k-block ty 0 nil) (k-block ty 1 nil))))
+    (check-blocks st path ty 256 width big raw (if big (cat (k-block ty 0 t) (k-block ty 1 t)) raw)
+      (cat (k-oracle ty 0 0 (strbuf-new 1024)) (k-oracle ty 1 0 (strbuf-new 1024))))))
+
+;; The same check for the block types that are not K-quants with packed scales.
+(def- check-plain-case ((st rt/RtState) (path str) (ty i64) (n i64) (width i64) (big bool)) -> i64 (!ffi !fs)
+  (let ((raw (cat (plain-block ty 0 nil) (plain-block ty 1 nil))))
+    (check-blocks st path ty n width big raw (if big (cat (plain-block ty 0 t) (plain-block ty 1 t)) raw)
+      (cat (plain-oracle ty 0 0 n (strbuf-new 1024)) (plain-oracle ty 1 0 n (strbuf-new 1024))))))
+
+;; Verify every value and raw byte of two n-lane blocks, in either file byte order.
+(def- check-blocks ((st rt/RtState) (path str) (ty i64) (n i64) (width i64) (big bool) (raw str) (wire str) (want str))
+  -> i64 (!ffi !fs)
+  (let* ((label (cat "quant type " (str ty) (if big " BE" " LE")))
+         (_ (check (fx= (len wire) (fx* 2 width)) label))
+         (id (open-v3-fixture st path ty n 2 wire big)) (args (list id "x")))
+    (slot-bytes st (need (gg/load-verb st args) label) (rt/DT-U8) (list (len raw)) raw label)
+    (slot-bytes st (need (gg/dequant-verb st args) label) (rt/DT-F32) (list n 2) want label)
+    (need (gg/close-verb st (list id)) label)
+    0))
+
+;; Check each integer lane at both signed extrema and near zero, including exact I64 bits.
+(def- check-int-case ((st rt/RtState) (path str) (ty i64) (width i64) (big bool)) -> i64 (!ffi !fs)
+  (let* ((edge (u64-shl 1 (fx- (fx* width 8) 1)))
+         (wire (cat (fixture-word edge width big) (fixture-word 18446744073709551615 width big)
+                    (fixture-word 0 width big) (fixture-word (u64- edge 1) width big)))
+         (out (if (fx= width 8) 8 4))
+         (want (cat (fixture-word (u64- 0 edge) out nil) (fixture-word 18446744073709551615 out nil)
+                    (fixture-word 0 out nil) (fixture-word (u64- edge 1) out nil)))
+         (label (cat "integer type " (str ty) (if big " BE" " LE")))
+         (id (open-v3-fixture st path ty 2 2 wire big)))
+    (slot-bytes st (need (gg/load-verb st (list id "x")) label)
+                (if (fx= width 8) (rt/DT-I64) (rt/DT-I32)) (list 2 2) want label)
+    (need (gg/close-verb st (list id)) label)
+    0))
+
+;; Exercise all new v3 wire types with synthetic fixtures, independent of GGUF_SAVE.
+(def- typed-fixtures ((st rt/RtState) (path str) (big bool)) -> i64 (!ffi !fs)
+  (check-k-case st path 10 84 big)
+  (check-k-case st path 11 110 big)
+  (check-k-case st path 12 144 big)
+  (check-k-case st path 13 176 big)
+  (check-k-case st path 14 210 big)
+  (check-plain-case st path 3 32 20 big)
+  (check-plain-case st path 6 32 22 big)
+  (check-plain-case st path 7 32 24 big)
+  (check-plain-case st path 9 32 36 big)
+  (check-plain-case st path 15 256 292 big)
+  (check-int-case st path 24 1 big)
+  (check-int-case st path 25 2 big)
+  (check-int-case st path 26 4 big)
+  (check-int-case st path 27 8 big))
+
+;; Make a one-key fixture with an explicit wire type and payload.
+(def- kv ((key str) (tag i64) (payload str)) -> str
+  (bytes-concat (list (bytes-u64 (len key)) key (bytes-u32 tag) payload)))
+
+;; All malformed files must fail open without issuing a GGUF handle.
+(def- reject-files ((st rt/RtState) (path str) (cases (list (pair str str)))) -> i64 (!ffi !fs)
+  (if (null cases) 0
+    (let ((case (car cases)))
+      (bytes-write-file (cdr case) path 384)
+      (expect-error (gg/open-verb st (list path)) "ERR_GGUF_FORMAT" (car case))
+      (reject-files st path (cdr cases)))))
+
+;; Probe short reads, invalid tags, overflow, collisions and bad spans.
+(def- malformed ((st rt/RtState) (path str)) -> i64 (!ffi !fs)
+  (let* ((e0 (entry "x" 1 (bytes-u64 1) 0 0)) (two (hdr 3 2 0)) (one (hdr 3 1 0)) (meta (hdr 3 0 1))
+         (z (bytes-u64 0)) (data (bytes-concat (repeat-word z 16 nil))))
+    (reject-files st path
+      (list (cons "bad magic" (cat "NOPE" (sub (hdr 3 0 0) 4 24)))
+            (cons "bad version" (hdr 4 0 0)) (cons "short header" (sub one 0 23))
+            (cons "short metadata key" (cat meta (bytes-u64 10) "no"))
+            (cons "short metadata value" (cat meta (kv "x" 12 (bytes-u32 0))))
+            (cons "short metadata array" (cat meta (kv "x" 9 (cat (bytes-u32 4) (bytes-u64 2) (bytes-u32 1)))))
+            (cons "metadata item budget" (cat meta (kv "x" 9 (cat (bytes-u32 7) (bytes-u64 1048576)))))
+            (cons "overflowing tensor count" (cat "GGUF" (bytes-u32 3) (bytes-u64 18446744073709551615) z))
+            (cons "oversized metadata string" (cat meta (kv "x" 8 (bytes-u64 18446744073709551615))))
+            (cons "unknown metadata type" (cat meta (kv "x" 13 z)))
+            (cons "invalid boolean" (cat meta (kv "x" 7 (bytes-byte 2))))
+            (cons "duplicate metadata" (cat (hdr 3 0 2) (kv "x" 0 (bytes-byte 0)) (kv "x" 0 (bytes-byte 1))))
+            (cons "wrong alignment type" (cat meta (kv "general.alignment" 5 (bytes-u32 32))))
+            (cons "invalid alignment" (cat meta (kv "general.alignment" 4 (bytes-u32 7))))
+            (cons "truncated tensor table" (cat one (sub e0 0 (fx- (len e0) 1))))
+            (cons "duplicate tensor name" (file-data (cat two e0 (entry "x" 1 (bytes-u64 1) 0 32)) data))
+            (cons "overlap" (file-data (cat two (entry "a" 1 (bytes-u64 16) 0 0) (entry "b" 1 (bytes-u64 1) 0 32)) data))
+            (cons "reverse overlap" (file-data (cat two (entry "a" 1 (bytes-u64 1) 0 32) (entry "b" 1 (bytes-u64 16) 0 0)) data))
+            (cons "out of bounds" (file-data (cat one (entry "x" 1 (bytes-u64 1) 0 128)) data))
+            (cons "misaligned offset" (file-data (cat one (entry "x" 1 (bytes-u64 1) 0 1)) data))
+            (cons "overflowing offset" (file-data (cat one (entry "x" 1 (bytes-u64 1) 0 18446744073709551615)) data))
+            (cons "invalid rank" (file-data (cat one (entry "x" 5 z 0 0)) data))
+            (cons "overflowing dimensions" (file-data (cat one (entry "x" 2 (cat (bytes-u64 1152921504606846975) (bytes-u64 2)) 0 0)) data))
+            (cons "partial quantized row" (file-data (cat one (entry "x" 2 (cat (bytes-u64 16) (bytes-u64 2)) 2 0)) data))
+            (cons "unknown tensor dtype" (file-data (cat one (entry "x" 1 (bytes-u64 1) 99 0)) data))))))
+
+;; Writer validation must fail before replacing a previously valid file.
+(def- save-errors ((st rt/RtState) (path str)) -> i64 !ffi
+  (need (gg/save-verb st (list path)) "empty save")
+  (expect-error (gg/save-verb st (list path "--meta" "bad" "u64" "18446744073709551616")) "ERR_INVALID_ARG" "u64 overflow")
+  (expect-error (gg/save-verb st (list path "--meta" "bad" "i8" "-129")) "ERR_INVALID_ARG" "i8 overflow")
+  (expect-error (gg/save-verb st (list path "--meta" "bad" "f32" "1.0junk")) "ERR_INVALID_ARG" "malformed float")
+  (expect-error (gg/save-verb st (list path "--meta" "bad" "f32" " 1.0")) "ERR_INVALID_ARG" "leading whitespace")
+  (expect-error (gg/save-verb st (list path "--meta" "bad" "f64" "-nan(payload)")) "ERR_INVALID_ARG" "disallow text NaN")
+  (expect-error (gg/save-verb st (list path "--meta" "bad" "f64" "+inf")) "ERR_INVALID_ARG" "disallow text infinity")
+  (expect-error (gg/save-verb st (list path "--meta" "bad" "f32" "1e100")) "ERR_INVALID_ARG" "float overflow")
+  (expect-error (gg/save-verb st (list path "--meta" "bad" "array:u8" "2" "1")) "ERR_INVALID_ARG" "short array")
+  (let ((id (str (need (gg/open-verb st (list path)) "unmodified destination"))))
+    (check (not (map-has (need (gg/meta-verb st (list id)) "unmodified metadata") "bad")) "no partial save")
+    (need (gg/close-verb st (list id)) "close unmodified destination")
+    0))
+
+;; A >1 MiB slot exercises multiple raw transfers and many dequant chunks.
+(def- streaming ((st rt/RtState) (path str)) -> i64 !ffi
+  (let* ((n 524290) (src (need (rt/rt-tensor-alloc! st (rt/DT-F16) (list n) nil) "allocate streaming source"))
+         (p (rt/tensorslot-host-ptr src)) (last (fx- (fx* n 2) 2))
+         (big-meta (bytes-concat (repeat-word "abcdefgh" 12288 nil)))
+         (name (bytes-concat (repeat-word "stream-name-" 22 nil)))
+         (key (bytes-concat (repeat-word "metadata-key-" 19 nil))))
+    (ffi-write-u8 p 1 60)
+    (ffi-write-u8 p (fx+ last 1) 192)
+    (need (gg/save-verb st (list path name (str (rt/tensorslot-handle src))
+                               "--meta" key "str" big-meta)) "save streaming tensor with long names")
+    (let* ((id (str (need (gg/open-verb st (list path)) "open streaming tensor")))
+           (args (list id name))
+           (raw (need (rt/rt-tensor-get st (need (gg/load-verb st args) "raw stream")) "raw slot"))
+           (wide (need (rt/rt-tensor-get st (need (gg/dequant-verb st args) "widened stream")) "widened slot")))
+      (check (and (fx= (ffi-read-u16 (rt/tensorslot-host-ptr raw) last) 49152)
+                  (f64= (ffi-read-f32 (rt/tensorslot-host-ptr wide) 0) 1.0)
+                  (f64= (ffi-read-f32 (rt/tensorslot-host-ptr wide) (fx* (fx- n 1) 4)) -2.0)) "multi-chunk endpoints")
+      (check (equal (need (gg/list-verb st (list id)) "list long name") (list name)) "tensor name above 245 bytes")
+      (check-meta st id key 8 big-meta)
+      (check (fx= (test-truncate path 1048576) 0) "truncate already open GGUF")
+      (expect-error (gg/load-verb st args) "ERR_IO" "raw short read after open")
+      (expect-error (gg/dequant-verb st args) "ERR_IO" "dequant short read after open")
+      (need (gg/close-verb st (list id)) "close truncated stream")
+      0)))
+
+;; Keep temporary artifacts in one fresh directory and run the same binary in CI.
+(def- run-gguf-tests ((dir str)) -> i64 (!ffi !fs !fs-ro)
+  (let ((st (rt/rt-state-new 1)) (path (cat dir "/fixture.gguf")))
+    (roundtrip st path)
+    (fixtures st path)
+    (typed-fixtures st path nil)
+    (typed-fixtures st path t)
+    (malformed st path)
+    (save-errors st path)
+    (streaming st path)
+    (rt/rt-state-destroy! st)
+    0))
+
+;; A standalone native suite, with explicit filesystem and runtime effects.
+(def main () -> i64 (!ffi !fs !fs-ro !exec !try !io)
+  (sh/with-temp-dir-in "/tmp" "alien_ml_gguf" run-gguf-tests)
+  (print "PASS: Q4_1/Q5_0/Q5_1/Q8_1/Q8_K and Q2_K/Q3_K/Q4_K/Q5_K/Q6_K packed and F32 loads; I8/I16/I32/I64 loads; all lanes in v3 LE and BE")
+  (print "PASS: GGUF v3 round-trip, v2/v3 endian fixtures, 25 malformed files, strict numeric text and long-name streaming")
+  0)

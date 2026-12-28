@@ -1,0 +1,274 @@
+;;; Descriptor-relative path confinement for Linux CPU runtime IO.
+(module io.path_guard
+  (import cpu.rt_iface :as rt)
+  (import str :as s)
+  (export PathTemp path-validate path-confine path-is-regular-file path-open-regular path-close!
+          path-guard-open-read path-guard-open-write-tmp path-guard-publish-tmp! path-guard-finish-write!
+          path-guard-check-write path-guard-open-original path-guard-fd-size path-guard-close-fd!
+          path-discard-temp! pathref-leaf pathtemp-fd pathtemp-leaf)
+
+  (extern-c pg-openat "openat" ((fd i32) (name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c pg-statx "statx" ((fd i32) (name c-str) (flags i32) (mask u32) (out c-ptr)) -> i32)
+  (extern-c pg-errno "__errno_location" () -> c-ptr)
+  (extern-c pg-close "close" ((fd i32)) -> i32)
+  (extern-c pg-unlinkat "unlinkat" ((fd i32) (name c-str) (flags i32)) -> i32)
+  (extern-c pg-platform "getauxval" ((tag u64)) -> u64)
+  (extern-c pg-getenv "getenv" ((name c-str)) -> c-ptr)
+  (extern-c pg-geteuid "geteuid" () -> u32)
+  (extern-c pg-mkostemp "mkostemp" ((name c-ptr) (flags i32)) -> i32)
+  (extern-c pg-renameat "renameat" ((od i32) (old c-str) (nd i32) (new c-str)) -> i32)
+  (extern-c pg-fsync "fsync" ((fd i32)) -> i32)
+
+  ;; Path references own the parent fd; use it instead of reopening a validated path string.
+  (struct PathRef (parent i64) (leaf str) (nofollow i64))
+  ;; A stage owns both descriptors until publication or discard, either of which consumes it.
+  (struct PathTemp (ref PathRef) (fd i64) (leaf str))
+
+  ;; Check every byte before splitting components or converting to a libc string.
+  (def- clean-bytes? ((path str) (i i64)) -> bool
+    (or (fx= i (len path))
+        (let ((b (byte path i)))
+          (and (fx>= b 32) (not (fx= b 127)) (clean-bytes? path (fx+ i 1))))))
+
+  ;; Reject dangerous components before any libc string conversion.
+  (def- components-ok? ((parts (list str))) -> bool
+    (or (null parts)
+        (let ((p (car parts)))
+          (and (not (equal p "..")) (fx<= (len p) 255) (components-ok? (cdr parts))))))
+
+  ;; Both root and candidate paths use the same byte and component limits.
+  (def- lexical? ((path str)) -> bool
+    (and (fx> (len path) 0) (fx< (len path) 4096)
+         (clean-bytes? path 0)
+         (components-ok? (s/split-char path 47))))
+
+  ;; Unlike a root, a candidate must end with an unambiguous file name.
+  (def path-validate ((path str)) -> bool
+    (and (lexical? path)
+         (not (or (s/ends-with path "/") (s/ends-with path "/.") (equal path ".")))))
+
+  ;; Normalize harmless separators and dot components without inspecting the filesystem.
+  (def- components ((parts (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null parts) (reverse acc))
+      ((or (equal (car parts) "") (equal (car parts) ".")) (components (cdr parts) acc))
+      (t (components (cdr parts) (cons (car parts) acc)))))
+
+  ;; An allowed root must be explicit, absolute, and narrower than the whole filesystem.
+  (def- root-prefix ((root str)) -> str
+    (if (and (s/starts-with root "/") (lexical? root))
+      (let ((parts (components (s/split-char root 47) nil)))
+        (if (null parts) "" (cat "/" (string-join parts "/") "/")))
+      ""))
+
+  ;; Match at a component boundary and select the most specific configured root.
+  (def- best-prefix ((path str) (roots (list str)) (best i64)) -> i64
+    (if (null roots)
+      best
+      (let ((p (root-prefix (car roots))))
+        (best-prefix path (cdr roots) (if (and (fx> (len p) best) (s/starts-with path p)) (len p) best)))))
+
+  ;; Every bulk-*.bin name belongs to the daemon: blobs, arenas and per-client upload buffers.
+  (def- reserved-leaf? ((p str)) -> bool
+    (or (equal p "rt.sock") (equal p "rpc.shm")
+        (and (or (s/starts-with p "b_") (s/starts-with p "bulk-")) (s/ends-with p ".bin"))))
+
+  ;; Refuse dot-files, session and cache directories, and reserved leaves below the trusted root.
+  (def- file-components-ok? ((xs (list str))) -> bool
+    (and (not (null xs))
+         (let ((p (car xs)))
+           (and (not (or (s/starts-with p ".") (s/starts-with p "alien-ml-")))
+                (if (null (cdr xs)) (not (reserved-leaf? p)) (file-components-ok? (cdr xs)))))))
+
+  ;; Query Linux's stable statx layout. Mode is 0 for missing, -1 on unexpected errors.
+  (def- mode-owner ((fd i64) (leaf str) (flags i64)) -> (pair i64 i64) !ffi
+    (let ((buf (ffi-alloc-buf 256)))
+      (if (= buf 0)
+        (cons -1 -1)
+        (let* ((rc (pg-statx fd leaf flags 11 buf))
+               (info (cond
+                       ((fx= rc 0)
+                        (if (fx= (fxand (ffi-read-u32 buf 0) 11) 11)
+                          (cons (ffi-read-u16 buf 28) (ffi-read-u32 buf 20)) (cons -1 -1)))
+                       ((fx= (ffi-read-u32 (pg-errno) 0) 2) (cons 0 -1))
+                       (t (cons -1 -1)))))
+          (ffi-free-buf buf 256)
+          info))))
+
+  ;; Keep failures distinct from the absent leaf case.
+  (def- file-kind ((fd i64) (leaf str) (flags i64)) -> i64 !ffi
+    (let ((mode (car (mode-owner fd leaf flags))))
+      (if (fx< mode 0) -1 (fxand mode 61440))))
+
+  ;; Trust a representable size only when statx reports type, mode and size for a regular fd.
+  (def path-guard-fd-size ((fd i64)) -> i64 !ffi
+    (let ((buf (ffi-alloc-buf 256)) (fields 515)) ; STATX_TYPE | STATX_MODE | STATX_SIZE
+      (if (= buf 0) -1
+        (let ((n (if (and (fx= (pg-statx fd "" 4096 fields buf) 0)
+                          (fx= (fxand (ffi-read-u32 buf 0) fields) fields)
+                          (fx= (fxand (ffi-read-u16 buf 28) 61440) 32768)
+                          (fx< (ffi-read-u32 buf 44) 268435456))
+                   (fx+ (ffi-read-u32 buf 40) (fxshl (ffi-read-u32 buf 44) 32)) -1)))
+          (ffi-free-buf buf 256)
+          n))))
+
+  ;; Collapse missing parents, permissions and symlinks to one confinement error.
+  (def- path-io-error () -> (pair sym any)
+    (rt/err-val "ERR_IO" "path is not reachable as a regular file under its root"))
+
+  ;; O_DIRECTORY and O_NOFOLLOW differ between x86-64 and AArch64 Linux.
+  ;; Read AT_PLATFORM from the kernel's aux vector instead of using uname personality.
+  (def- native-dir-flags () -> (pair i64 i64) !ffi
+    (let* ((p (pg-platform 15)) (arch (if (and (fixnump p) (> p 0)) (ffi-read-cstr p 32) "")))
+      (cond ((equal arch "x86_64") (cons 65536 131072))
+            ((equal arch "aarch64") (cons 16384 32768))
+            (t (cons 0 0)))))
+
+  ;; Walk from / without following symlinks on any parent, including the configured root.
+  (def- walk-confined ((fd i64) (parts (list str)) (dir-flags i64) (nofollow i64)) -> (pair sym any) !ffi
+    (cond
+      ((fx< fd 0) (path-io-error))
+      ((null (cdr parts))
+       (let* ((leaf (car parts)) (kind (file-kind fd leaf 256)))
+         (if (or (fx= kind 0) (fx= kind 32768))
+           (rt/ok-val (make-pathref fd leaf nofollow))
+           (progn (pg-close fd) (path-io-error)))))
+      (t (let ((next (pg-openat fd (car parts) dir-flags 0)))
+           (pg-close fd)
+           (walk-confined next (cdr parts) dir-flags nofollow)))))
+
+  ;; Resolve relative paths under session-root or absolute paths under an allowed root.
+  ;; An empty session-root refuses every relative path. A missing leaf is allowed for a writer.
+  (def path-confine ((path str) (session-root str) (roots (list str))) -> (pair sym any) !ffi
+    (if (not (path-validate path))
+      (rt/err-val "ERR_INVALID_ARG" "invalid confined path: use a file name without '..', control bytes or a directory suffix")
+      (let* ((parts (components (s/split-char path 47) nil))
+             (rel (string-join parts "/"))
+             (absolute? (s/starts-with path "/"))
+             (session (root-prefix session-root))
+             (full (if absolute? (cat "/" rel) (cat session rel)))
+             (prefix (if absolute? (best-prefix full (cons session-root roots) 0) (len session))))
+        (if (or (fx= prefix 0) (fx>= (len full) 4096) (fx>= prefix (len full))
+                (not (file-components-ok? (s/split-char (sub full prefix (len full)) 47))))
+          (rt/err-val "ERR_INVALID_ARG" "path is outside allowed roots or names a reserved location or dot-file")
+          (let* ((flags (native-dir-flags)) (nofollow (cdr flags))
+                 (dir-flags (fx+ 2621440 (fx+ (car flags) nofollow))))
+            (if (fx= nofollow 0) (path-io-error)
+              (walk-confined (pg-openat -100 "/" dir-flags 0) (s/split-char (sub full 1 (len full)) 47)
+                             dir-flags nofollow)))))))
+
+  ;; Read trusted process configuration, ignoring root lists of 4096 bytes or more.
+  (def- env-str ((name str)) -> str !ffi
+    (let* ((p (pg-getenv name)) (value (if (= p 0) nil (ffi-read-cstr p 16777216))))
+      (if (or (null value) (fx>= (len value) 4096)) "" value)))
+
+  ;; ALIEN_ML_IO_ROOT names the session directory. Without it only absolute paths under /tmp, $TMPDIR or
+  ;; $ALIEN_ML_PATH_ROOTS resolve; the working directory is never an implicit root.
+  (def- configured-ref ((path str)) -> (pair sym any) !ffi
+    (path-confine path (env-str "ALIEN_ML_IO_ROOT")
+                  (cons "/tmp" (cons (env-str "TMPDIR") (s/split-char (env-str "ALIEN_ML_PATH_ROOTS") 58)))))
+
+  ;; This is a query only; use path-open-regular to obtain a checked reader fd.
+  (def path-is-regular-file ((ref PathRef)) -> bool !ffi
+    (fx= (file-kind (pathref-parent ref) (pathref-leaf ref) 256) 32768))
+
+  ;; Pin a candidate with O_PATH | O_NOFOLLOW | O_CLOEXEC. Only open it for reading
+  ;; after verifying the pinned inode; never activate a replacement special file.
+  (def path-open-regular ((ref PathRef)) -> (pair sym any) !ffi
+    (let ((check-fd (pg-openat (pathref-parent ref) (pathref-leaf ref) (fx+ 2621440 (pathref-nofollow ref)) 0)))
+      (if (fx< check-fd 0) (path-io-error)
+        (let ((reader (if (fx= (file-kind check-fd "" 4096) 32768)
+                        (pg-openat -100 (cat "/proc/self/fd/" (str check-fd)) 524288 0)
+                        -1)))
+          (pg-close check-fd)
+          (if (fx< reader 0) (path-io-error) (rt/ok-val reader))))))
+
+  ;; Release a confined parent fd exactly once.
+  (def path-close! ((ref PathRef)) -> i64 !ffi
+    (pg-close (pathref-parent ref)))
+
+  ;; Open a guarded regular file. The returned fd belongs to the caller.
+  (def path-guard-open-read ((path str)) -> (pair sym any) !ffi
+    (let ((r (configured-ref path)))
+      (if (eq (car r) 'err) r
+        (let* ((ref (cdr r)) (opened (path-open-regular ref)))
+          (path-close! ref)
+          opened))))
+
+  ;; Close a reader fd returned by this module.
+  (def path-guard-close-fd! ((fd i64)) -> i64 !ffi (pg-close fd))
+
+  ;; Replace only an absent or euid-owned regular leaf. The parent may be shared, as /tmp is.
+  (def- replaceable? ((ref PathRef)) -> bool !ffi
+    (let ((leaf (mode-owner (pathref-parent ref) (pathref-leaf ref) 256)))
+      (or (fx= (car leaf) 0)
+          (and (fx= (fxand (car leaf) 61440) 32768) (fx= (cdr leaf) (pg-geteuid))))))
+
+  ;; Early check for multi-verb writers; opening and publishing check the policy again.
+  (def path-guard-check-write ((path str)) -> (pair sym any) !ffi
+    (let ((r (configured-ref path)))
+      (if (eq (car r) 'err) r
+        (let* ((ref (cdr r)) (ok (replaceable? ref)))
+          (path-close! ref)
+          (if ok (rt/ok-val 0) (path-io-error))))))
+
+  ;; mkostemp creates an unpredictable 0600 sibling exclusively, through the pinned directory.
+  (def- stage ((ref PathRef)) -> (pair sym any) !ffi
+    (let* ((dir (pg-openat (pathref-parent ref) "." 524288 0))
+           (suffix ".alien-ml-tmp-XXXXXX")
+           (tmpl (cat "/proc/self/fd/" (str dir) "/" suffix))
+           (n (len tmpl)) (p (if (fx< dir 0) 0 (ffi-alloc-buf (fx+ n 1)))))
+      (path-close! ref)
+      (if (= p 0)
+        (progn (if (fx>= dir 0) (pg-close dir) 0) (path-io-error))
+        (progn
+          (ffi-write-bytes p n tmpl)
+          (ffi-write-u8 p n 0)
+          (let* ((fd (pg-mkostemp p 524288))
+                 (leaf (if (fx< fd 0) "" (ffi-read-str (fx+ p (fx- n (len suffix))) (len suffix)))))
+            (ffi-free-buf p (fx+ n 1))
+            (if (fx< fd 0) (progn (pg-close dir) (path-io-error))
+              (rt/ok-val (make-pathtemp (make-pathref dir (pathref-leaf ref) (pathref-nofollow ref)) fd leaf))))))))
+
+  ;; Check the destination and stage a replacement in its own directory.
+  (def path-guard-open-write-tmp ((path str)) -> (pair sym any) !ffi
+    (let ((r (configured-ref path)))
+      (if (eq (car r) 'err) r
+        (let ((ref (cdr r)))
+          (if (replaceable? ref) (stage ref) (progn (path-close! ref) (path-io-error)))))))
+
+  ;; Read the stage's original file for a range update. The sentinel -1 means absence.
+  (def path-guard-open-original ((temp PathTemp)) -> (pair sym any) !ffi
+    (let* ((ref (pathtemp-ref temp)) (kind (file-kind (pathref-parent ref) (pathref-leaf ref) 256)))
+      (if (fx= kind 0) (rt/ok-val -1) (path-open-regular ref))))
+
+  ;; Close and unlink an unpublished stage, then release its parent fd.
+  (def path-discard-temp! ((temp PathTemp)) -> i64 !ffi
+    (let ((ref (pathtemp-ref temp)))
+      (pg-close (pathtemp-fd temp))
+      (let ((rc (pg-unlinkat (pathref-parent ref) (pathtemp-leaf temp) 0)))
+        (path-close! ref)
+        rc)))
+
+  ;; EINTR does not establish durability; retry only that failure.
+  (def- sync! ((fd i64)) -> bool !ffi
+    (or (fx= (pg-fsync fd) 0)
+        (and (fx= (ffi-read-u32 (pg-errno) 0) 4) (sync! fd))))
+
+  ;; Sync bytes, rename via the pinned parent, then sync that directory. Always consumes temp.
+  (def path-guard-publish-tmp! ((temp PathTemp)) -> (pair sym any) !ffi
+    (let* ((ref (pathtemp-ref temp)) (dir (pathref-parent ref)) (fd (pathtemp-fd temp))
+           (synced (sync! fd)) (closed (pg-close fd))
+           (published (and synced (fx= closed 0) (replaceable? ref)
+                           (fx= (pg-renameat dir (pathtemp-leaf temp) dir (pathref-leaf ref)) 0)))
+           (r (cond
+                ((not published) (pg-unlinkat dir (pathtemp-leaf temp) 0) (path-io-error))
+                ((not (sync! dir)) (rt/err-val "ERR_DURABILITY" "file published but directory sync failed"))
+                (t (rt/ok-val 0)))))
+      (path-close! ref)
+      r))
+
+  ;; Preserve the writer's success value or its original error while consuming the stage.
+  (def path-guard-finish-write! ((temp PathTemp) (result (pair sym any))) -> (pair sym any) !ffi
+    (if (eq (car result) 'err) (progn (path-discard-temp! temp) result)
+      (let ((r (path-guard-publish-tmp! temp))) (if (eq (car r) 'err) r result)))))

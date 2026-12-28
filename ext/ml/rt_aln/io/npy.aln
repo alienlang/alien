@@ -1,0 +1,743 @@
+;;; CPU tensor interchange for NumPy arrays and single-disk, stored ZIP archives.
+;;; NPY_LOAD path -> row-major handle; NPY_INFO path -> runtime dtype, shape, wire
+;;; byte count, version and disk order. Narrow integers load as I32/U32.
+;;; NPY_SAVE path handle [1.0|2.0|3.0] -> payload bytes (default 1.0).
+;;; NPZ_SAVE path [key handle ...] -> entry count;
+;;; NPZ_LIST path -> keys in directory order; NPZ_LOAD path key -> handle.
+;;; Archive keys are flat UTF-8 names; '.npy' is appended to each key on disk.
+;;; Read ZIP64 sizes, offsets and directories; writes use ZIP32.
+;;; Limit the NPY header to 1 MiB and the ZIP central directory to 64 MiB.
+
+(module io.npy
+  (export register-npy-verbs!)
+  (import cpu.rt_iface :as rt)
+  (import io.path_guard :as pg)
+  (import str :as s)
+  (import unicode_utf8 :as u)
+
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-errno "__errno_location" () -> c-ptr)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+
+  ;; A reader owns an open regular file and one reusable metadata buffer.
+  (struct Reader (fd i64) (size i64) (buf i64))
+
+  ;; A writer owns a same-directory temporary file until publication or cleanup.
+  (struct Writer (fd i64) (buf i64) (temp pg/PathTemp))
+
+  ;; Wire widths can be narrower than the matching runtime integer slot.
+  (struct NpyDescr (dtype i64) (width i64) (big bool))
+
+  ;; The data offset and byte count describe the original wire span, even when widening.
+  (struct Npy (major i64) (descr NpyDescr) (shape (list i64)) (offset i64) (nbytes i64) (fortran bool) (crc i64))
+
+  ;; Encode one little-endian ZIP or NPY 16-bit header field.
+  (def- bytes-u16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+  ;; Bound metadata allocation independently of the tensor payload size.
+  (def- header-limit () -> i64 1048576)
+
+  ;; Stay within the runtime's signed fixnum/slot size domain.
+  (def- max-fix () -> i64 1152921504606846975)
+
+  ;; Route malformed files separately from invalid arguments and OS errors.
+  (def- bad-format ((msg str)) -> (pair sym any) (rt/err-val "ERR_FORMAT" msg))
+
+  ;; Report short transfers and operating-system failures.
+  (def- bad-io ((msg str)) -> (pair sym any) (rt/err-val "ERR_IO" msg))
+
+  ;; Check status without interpreting the type of the result payload.
+  (def- failed? ((r (pair sym any))) -> bool (eq (car r) 'err))
+
+  ;; Compare against the remaining extent rather than adding untrusted offsets.
+  (def- fits? ((off i64) (n i64) (end i64)) -> bool
+    (and (fx>= off 0) (fx>= n 0) (fx<= off end) (fx<= n (fx- end off))))
+
+  ;; Guard the file before allocating scratch, and close on size or allocation errors.
+  (def- open-reader ((st rt/RtState) (path str)) -> (pair sym any) !ffi
+    (let ((opened (pg/path-guard-open-read path)))
+      (if (failed? opened) opened
+        (let* ((fd (cdr opened)) (size (pg/path-guard-fd-size fd))
+               (mem (if (fx< size 0) (bad-io "invalid input file size") (rt/rt-host-alloc! st (header-limit)))))
+          (if (failed? mem) (progn (c-close fd) mem)
+            (rt/ok-val (make-reader fd size (cdr mem))))))))
+
+  ;; Close only once: on Linux EINTR from close does not leave the descriptor open.
+  (def- close-reader ((st rt/RtState) (r Reader)) -> i64 !ffi
+    (progn (c-close (reader-fd r)) (rt/rt-host-free! st (reader-buf r)) 0))
+
+  ;; Retry EINTR on transfers, advance on short I/O, and never spin on EOF.
+  (def- transfer! ((fd i64) (ptr i64) (off i64) (n i64) (writing bool)) -> bool !ffi
+    (if (fx= n 0) t
+      (let* ((take (if (fx> n 1048576) 1048576 n))
+             (got (if writing (c-pwrite fd ptr take off) (c-pread fd ptr take off))))
+        (cond
+          ((and (fx> got 0) (fx<= got take))
+           (transfer! fd (fx+ ptr got) (fx+ off got) (fx- n got) writing))
+          ((and (fx= got -1) (fx= (ffi-read-i32 (c-errno) 0) 4))
+           (transfer! fd ptr off n writing))
+          (t nil)))))
+
+  ;; Only bounded metadata is copied into Alien strings; payloads use transfer! directly.
+  (def- read-meta ((r Reader) (off i64) (n i64)) -> str !ffi
+    (if (and (fx> n 0) (fx<= n (header-limit)) (fits? off n (reader-size r))
+             (transfer! (reader-fd r) (reader-buf r) off n nil))
+      (ffi-read-str (reader-buf r) n)
+      ""))
+
+  ;; Write a bounded metadata record through the reusable native buffer.
+  (def- write-meta! ((w Writer) (off i64) (raw str)) -> bool !ffi
+    (let ((n (len raw)))
+      (and (fx<= n (header-limit))
+           (progn
+             (ffi-write-bytes (writer-buf w) n raw)
+             (transfer! (writer-fd w) (writer-buf w) off n t)))))
+
+  ;; Stage under the confined parent and release it if scratch allocation fails.
+  (def- open-writer ((st rt/RtState) (path str)) -> (pair sym any) !ffi
+    (let ((opened (pg/path-guard-open-write-tmp path)))
+      (if (failed? opened) opened
+        (let* ((tmp (cdr opened)) (mem (rt/rt-host-alloc! st (header-limit))))
+          (if (failed? mem) (progn (pg/path-discard-temp! tmp) mem)
+            (rt/ok-val (make-writer (pg/pathtemp-fd tmp) (cdr mem) tmp)))))))
+
+  ;; Release scratch and consume the stage through the shared durability protocol.
+  (def- finish-write! ((st rt/RtState) (w Writer) (result (pair sym any))) -> (pair sym any) !ffi
+    (rt/rt-host-free! st (writer-buf w))
+    (pg/path-guard-finish-write! (writer-temp w) result))
+
+  ;; Emit the canonical little-endian or single-byte descriptor of the runtime slot.
+  (def- descr ((dt i64)) -> str
+    (cond
+      ((fx= dt (rt/DT-F32)) "<f4") ((fx= dt (rt/DT-F64)) "<f8")
+      ((fx= dt (rt/DT-I32)) "<i4") ((fx= dt (rt/DT-U32)) "<u4")
+      ((fx= dt (rt/DT-I64)) "<i8") ((fx= dt (rt/DT-U64)) "<u8")
+      ((fx= dt (rt/DT-F16)) "<f2") ((fx= dt (rt/DT-U8)) "|u1")
+      ((fx= dt (rt/DT-BOOL)) "|b1") (t "")))
+
+  ;; Parse a numeric scalar descriptor. '=' means native little endian on supported hosts.
+  (def- parse-descr ((raw str)) -> (? NpyDescr)
+    (if (not (fx= (len raw) 3)) nil
+      (let* ((order (byte raw 0)) (kind (byte raw 1)) (width (fx- (byte raw 2) 48))
+             (dt (cond
+                   ((fx= kind 102) (cond ((fx= width 2) (rt/DT-F16)) ((fx= width 4) (rt/DT-F32))
+                                         ((fx= width 8) (rt/DT-F64)) (t -1)))
+                   ((fx= kind 105) (cond ((or (fx= width 1) (fx= width 2) (fx= width 4)) (rt/DT-I32))
+                                         ((fx= width 8) (rt/DT-I64)) (t -1)))
+                   ((fx= kind 117) (cond ((fx= width 1) (rt/DT-U8)) ((or (fx= width 2) (fx= width 4)) (rt/DT-U32))
+                                         ((fx= width 8) (rt/DT-U64)) (t -1)))
+                   ((and (fx= kind 98) (fx= width 1)) (rt/DT-BOOL))
+                   (t -1))))
+        (if (and (fx>= dt 0) (or (fx= order 60) (fx= order 62) (fx= order 61)
+                                  (and (fx= order 124) (fx= width 1))))
+          (make-npydescr dt width (and (fx= order 62) (fx> width 1)))
+          nil))))
+
+  ;; A sentinel makes token reads at the header boundary safe.
+  (def- peek ((raw str) (p i64)) -> i64
+    (if (and (fx>= p 0) (fx< p (len raw))) (byte raw p) -1))
+
+  ;; A NumPy header is a single Python literal line; allow horizontal token whitespace.
+  (def- skip-ws ((raw str) (p i64)) -> i64
+    (let ((ch (peek raw p)))
+      (if (or (fx= ch 32) (fx= ch 9)) (skip-ws raw (fx+ p 1)) p)))
+
+  ;; Only ASCII literal keys and descriptors are needed; do not interpret escapes.
+  (def- end-quote ((raw str) (p i64) (quote-byte i64)) -> i64
+    (let ((ch (peek raw p)))
+      (cond ((fx= ch quote-byte) p)
+            ((or (fx< ch 32) (fx> ch 126) (fx= ch 92)) -1)
+            (t (end-quote raw (fx+ p 1) quote-byte)))))
+
+  ;; Return the closing quote or an invalid-token sentinel.
+  (def- quoted-end ((raw str) (p i64)) -> i64
+    (let ((ch (peek raw p)))
+      (if (or (fx= ch 39) (fx= ch 34)) (end-quote raw (fx+ p 1) ch) -1)))
+
+  ;; Python tuple dimensions are nonnegative decimal integers in the slot range.
+  (def- digit? ((ch i64)) -> bool (and (fx>= ch 48) (fx<= ch 57)))
+
+  ;; Accumulate without signed overflow and return (next offset . dimension).
+  (def- read-dim ((raw str) (p i64) (acc i64)) -> (pair i64 i64)
+    (let ((ch (peek raw p)))
+      (if (not (digit? ch)) (cons p acc)
+        (let ((d (fx- ch 48)))
+          (if (fx> acc (fx/ (fx- (max-fix) d) 10)) (cons -1 0)
+            (read-dim raw (fx+ p 1) (fx+ (fx* acc 10) d)))))))
+
+  ;; Parse a rank-bounded tuple, requiring the comma in the one-element case.
+  (def- tuple-items ((raw str) (p i64) (rank i64) (rev (list i64))) -> (pair i64 (list i64))
+    (let* ((i (skip-ws raw p)) (ch (peek raw i)))
+      (cond
+        ((fx= ch 41) (cons (fx+ i 1) (reverse rev)))
+        ((or (fx>= rank 8) (not (digit? ch)) (and (fx= ch 48) (digit? (peek raw (fx+ i 1)))))
+         (cons -1 (list)))
+        (t
+         (let* ((dim (read-dim raw i 0)) (j (skip-ws raw (car dim))) (sep (peek raw j))
+                (dims (cons (cdr dim) rev)))
+           (cond ((fx= sep 44) (tuple-items raw (fx+ j 1) (fx+ rank 1) dims))
+                 ((and (fx= sep 41) (fx> rank 0)) (cons (fx+ j 1) (reverse dims)))
+                 (t (cons -1 (list)))))))))
+
+  ;; Only space padding followed by the final newline is permitted after the dictionary.
+  (def- padded-end? ((raw str) (p i64)) -> bool
+    (let ((ch (peek raw p)))
+      (if (fx= ch 32) (padded-end? raw (fx+ p 1))
+        (and (fx= ch 10) (fx= (fx+ p 1) (len raw))))))
+
+  ;; Validate both wire and slot extents; the wire width is no larger than the slot width.
+  (def- finish-header ((major i64) (desc NpyDescr) (shape (list i64)) (fortran bool)
+                       (off i64) (size i64) (crc i64)) -> (pair sym any)
+    (let ((ne (rt/shape-numel shape)) (es (rt/dtype-size (npydescr-dtype desc))))
+      (cond
+        ((or (fx< ne 0) (fx> ne (fx/ (max-fix) es))) (rt/err-val "ERR_SHAPE" "invalid NPY tensor size"))
+        ((not (fx= (fx* ne (npydescr-width desc)) (fx- size off))) (bad-format "NPY payload size mismatch"))
+        (t (rt/ok-val (make-npy major desc shape off (fx- size off) fortran crc))))))
+
+  ;; Accept exactly the three required fields in any order, rejecting duplicates.
+  (def- dict-fields ((raw str) (p i64) (seen i64) (desc (? NpyDescr)) (shape (list i64)) (fortran bool)
+                    (major i64) (off i64) (size i64) (crc i64)) -> (pair sym any)
+    (let ((i (skip-ws raw p)))
+      (if (fx= (peek raw i) 125)
+        (if (and desc (fx= seen 7) (padded-end? raw (fx+ i 1))) (finish-header major desc shape fortran off size crc)
+          (bad-format "missing NPY fields or invalid padding"))
+        (let* ((q (quoted-end raw i)) (colon (skip-ws raw (fx+ q 1))))
+          (if (or (fx< q 0) (not (fx= (peek raw colon) 58))) (bad-format "invalid NPY dictionary key")
+            (let ((key (sub raw (fx+ i 1) q)) (v (skip-ws raw (fx+ colon 1))))
+              (cond
+                ((and (equal key "descr") (fx= (fxand seen 1) 0))
+                 (let* ((end (quoted-end raw v))
+                        (new-desc (if (fx< end 0) nil (parse-descr (sub raw (fx+ v 1) end)))))
+                   (if new-desc (dict-next raw (fx+ end 1) (fxor seen 1) new-desc shape fortran major off size crc)
+                     (rt/err-val "ERR_DTYPE" "unsupported NPY descriptor or byte order"))))
+                ((and (equal key "fortran_order") (fx= (fxand seen 2) 0))
+                 (cond ((string-eq-at raw v "False") (dict-next raw (fx+ v 5) (fxor seen 2) desc shape nil major off size crc))
+                       ((string-eq-at raw v "True") (dict-next raw (fx+ v 4) (fxor seen 2) desc shape t major off size crc))
+                       (t (bad-format "invalid NPY fortran_order"))))
+                ((and (equal key "shape") (fx= (fxand seen 4) 0) (fx= (peek raw v) 40))
+                 (let ((tuple (tuple-items raw (fx+ v 1) 0 (list))))
+                   (if (fx< (car tuple) 0) (rt/err-val "ERR_SHAPE" "invalid NPY shape tuple")
+                     (dict-next raw (car tuple) (fxor seen 4) desc (cdr tuple) fortran major off size crc))))
+                (t (bad-format "unknown, malformed or duplicate NPY field")))))))))
+
+  ;; A value may end the dictionary directly or be followed by a comma.
+  (def- dict-next ((raw str) (p i64) (seen i64) (desc (? NpyDescr)) (shape (list i64)) (fortran bool)
+                  (major i64) (off i64) (size i64) (crc i64)) -> (pair sym any)
+    (let* ((i (skip-ws raw p)) (ch (peek raw i)))
+      (cond ((fx= ch 44) (dict-fields raw (fx+ i 1) seen desc shape fortran major off size crc))
+            ((fx= ch 125) (dict-fields raw i seen desc shape fortran major off size crc))
+            (t (bad-format "invalid NPY dictionary separator")))))
+
+  ;; NPY magic begins with a raw byte, not a UTF-8 encoding of U+0093.
+  (def- magic () -> str (cat (bytes-byte 147) "NUMPY"))
+
+  ;; Parse a bounded NPY span, not the surrounding ZIP file. Header padding need
+  ;; not align the payload because positional reads operate on bytes.
+  (def- read-npy ((r Reader) (start i64) (size i64)) -> (pair sym any) !ffi
+    (let* ((prefix (if (fx>= size 10) (read-meta r start (if (fx>= size 12) 12 10)) ""))
+           (major (peek prefix 6)) (minor (peek prefix 7))
+           (base (if (fx= major 1) 10 12)))
+      (cond
+        ((not (string-eq-at prefix 0 (magic))) (bad-format "bad or truncated NPY magic"))
+        ((or (fx< major 1) (fx> major 3) (not (fx= minor 0))) (bad-format "unsupported NPY version"))
+        ((fx< (len prefix) base) (bad-format "truncated NPY prefix"))
+        (t
+         (let* ((n (if (fx= base 10) (bytes-u16-at prefix 8) (bytes-u32-at prefix 8)))
+                (off (fx+ base n)))
+           (if (or (fx= n 0) (fx> n (header-limit)) (fx> off size))
+             (bad-format "invalid NPY header length")
+             (let* ((raw (read-meta r (fx+ start base) n)) (i (skip-ws raw 0)))
+               (if (not (fx= (peek raw i) 123)) (bad-format "invalid or truncated NPY header")
+                 (let ((crc (crc32-ieee-str (crc32-ieee-str 0 prefix 0 base) raw 0 n)))
+                   (dict-fields raw (fx+ i 1) 0 nil nil nil major off size crc))))))))))
+
+  ;; Rank is at most eight, so building the tuple string has a small fixed bound.
+  (def- shape-text ((dims (list i64)) (acc str)) -> str
+    (if (null dims) acc
+      (shape-text (cdr dims) (cat acc (str (car dims)) (if (null (cdr dims)) "" ", ")))))
+
+  ;; Write a canonical NumPy Python literal padded to a 64-byte payload boundary.
+  (def- encode-npy ((slot rt/TensorSlot) (major i64)) -> str
+    (let* ((shape (rt/tensorslot-shape slot))
+           (one (and (not (null shape)) (null (cdr shape))))
+           (dict (cat "{'descr': '" (descr (rt/tensorslot-dtype slot)) "', 'fortran_order': False, 'shape': ("
+                      (shape-text shape "") (if one "," "") "), }"))
+           (base (if (fx= major 1) 10 12))
+           (pad (fxand (fx- 0 (fx+ base (fx+ (len dict) 1))) 63))
+           (n (fx+ 1 (fx+ (len dict) pad))))
+      (cat (magic) (bytes-byte major) (bytes-byte 0)
+           (if (fx= major 1) (bytes-u16 n) (bytes-u32 n))
+           dict (s/repeat " " pad) "\n")))
+
+  ;; The slot may only be written from a supported CPU buffer.
+  (def- save-slot ((st rt/RtState) (args (list str)) (index i64)) -> (pair sym any) !ffi
+    (let ((res (rt/arg-tensor st args index "handle")))
+      (if (failed? res) res
+        (let ((slot (cdr res)))
+          (cond
+            ((or (rt/tensorslot-is-cuda slot) (and (fx= (rt/tensorslot-host-ptr slot) 0) (fx> (rt/tensorslot-nbytes slot) 0)))
+             (rt/err-val "ERR_NO_CUDA" "NumPy I/O requires a host tensor"))
+            ((equal (descr (rt/tensorslot-dtype slot)) "") (rt/err-val "ERR_DTYPE" "dtype has no supported NPY descriptor"))
+            (t res))))))
+
+  ;; Stream header and payload independently; no whole-array staging copy is made.
+  (def- write-npy! ((w Writer) (off i64) (header str) (slot rt/TensorSlot)) -> bool !ffi
+    (and (write-meta! w off header)
+         (transfer! (writer-fd w) (rt/tensorslot-host-ptr slot) (fx+ off (len header)) (rt/tensorslot-nbytes slot) t)))
+
+  ;; Calculate ZIP CRC over bounded views of native buffers, never a whole tensor string.
+  (def- crc-native ((ptr i64) (n i64) (crc i64)) -> i64 !ffi
+    (if (fx= n 0) crc
+      (let* ((take (if (fx> n 65536) 65536 n))
+             (raw (ffi-read-str ptr take)))
+        (crc-native (fx+ ptr take) (fx- n take) (crc32-ieee-str crc raw 0 take)))))
+
+  ;; Pair each nontrivial axis with its C-order byte stride in Fortran traversal order.
+  ;; Only call for a nonempty tensor whose total slot extent has been checked.
+  (def- c-axes ((rev (list i64)) (stride i64) (axes (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rev) axes
+      (let ((d (car rev)))
+        (if (fx= d 1) (c-axes (cdr rev) stride axes)
+          (c-axes (cdr rev) (fx* d stride) (cons (cons d stride) axes))))))
+
+  ;; Fortran's first axis varies fastest; accumulate each coordinate's C byte offset.
+  (def- c-offset ((i i64) (axes (list (pair i64 i64))) (off i64)) -> i64
+    (let* ((a (car axes)) (d (car a)) (stride (cdr a)))
+      (if (null (cdr axes)) (fx+ off (fx* i stride))
+        (c-offset (fx/ i d) (cdr axes) (fx+ off (fx* (fxmod i d) stride))))))
+
+  ;; Reverse one lane without interpreting it as a number or relying on alignment.
+  (def- copy-reversed! ((src i64) (at i64) (dst i64) (to i64) (left i64)) -> i64 !ffi
+    (if (fx= left 0) 0
+      (progn
+        (ffi-write-u8 dst to (ffi-read-u8 src (fx+ at (fx- left 1))))
+        (copy-reversed! src at dst (fx+ to 1) (fx- left 1)))))
+
+  ;; I8/I16/U16 have no matching slot dtype; widen without changing the integer value.
+  (def- widen-int! ((src i64) (at i64) (dst i64) (to i64) (desc NpyDescr)) -> i64 !ffi
+    (let* ((w (npydescr-width desc)) (b (ffi-read-u8 src at))
+           (v (if (fx= w 1) b
+                (let ((second (ffi-read-u8 src (fx+ at 1))))
+                  (if (npydescr-big desc) (fx+ (fxshl b 8) second) (fx+ (fxshl second 8) b)))))
+           (half (if (fx= w 1) 128 32768)))
+      (ffi-write-i32 dst to (if (and (fx= (npydescr-dtype desc) (rt/DT-I32)) (fx>= v half))
+                             (fx- v (fx* half 2)) v))
+      0))
+
+  ;; Scatter complete scratch lanes into the final row-major slot, preserving all float bits.
+  (def- copy-lanes! ((src i64) (dst i64) (i i64) (at i64) (n i64) (desc NpyDescr)
+                     (es i64) (axes (list (pair i64 i64)))) -> i64 !ffi
+    (if (fx= at n) 0
+      (let* ((w (npydescr-width desc)) (to (if (null axes) (fx* i es) (c-offset i axes 0))))
+        (cond ((fx< w es) (widen-int! src at dst to desc))
+              ((npydescr-big desc) (copy-reversed! src at dst to w))
+              (t (rt/rt-memcpy (fx+ dst to) (fx+ src at) w)))
+        (copy-lanes! src dst (fx+ i 1) (fx+ at w) n desc es axes))))
+
+  ;; Read transformed data in lane-aligned chunks from any file offset; hash the wire bytes.
+  (def- transform! ((r Reader) (dst i64) (off i64) (left i64) (i i64) (desc NpyDescr) (es i64)
+                    (axes (list (pair i64 i64))) (crc i64)) -> i64 !ffi
+    (if (fx= left 0) crc
+      (let* ((n (if (fx> left (header-limit)) (header-limit) left)) (src (reader-buf r)))
+        (if (not (transfer! (reader-fd r) src off n nil)) -2
+          (progn
+            (copy-lanes! src dst i 0 n desc es axes)
+            (transform! r dst (fx+ off n) (fx- left n) (fx+ i (fx/ n (npydescr-width desc))) desc es axes
+                        (if (fx>= crc 0) (crc-native src n crc) crc)))))))
+
+  ;; Return a wire CRC when requested, -1 for success without CRC, or -2 for a short read.
+  (def- read-payload! ((r Reader) (ptr i64) (off i64) (meta Npy) (expected i64)) -> i64 !ffi
+    (let* ((n (npy-nbytes meta))
+           (desc (npy-descr meta))
+           (es (rt/dtype-size (npydescr-dtype desc)))
+           (all (if (and (npy-fortran meta) (fx> n 0)) (c-axes (reverse (npy-shape meta)) es nil) nil))
+           (axes (if (or (null all) (null (cdr all))) nil all))
+           (crc (if (fx>= expected 0) (npy-crc meta) -1)))
+      (cond
+        ((and (not (fx= n 0)) (or axes (npydescr-big desc) (fx< (npydescr-width desc) es)))
+         (transform! r ptr off n 0 desc es axes crc))
+        ((transfer! (reader-fd r) ptr off n nil)
+         (if (fx>= crc 0) (crc-native ptr n crc) crc))
+        (t -2))))
+
+  ;; Allocate only after metadata is valid. Reclaim the slot on short reads or CRC failure.
+  (def- load-slot! ((st rt/RtState) (r Reader) (start i64) (meta Npy) (crc i64)) -> (pair sym any) !ffi
+    (let ((a (rt/rt-tensor-alloc! st (npydescr-dtype (npy-descr meta)) (npy-shape meta) nil)))
+      (if (failed? a) a
+        (let* ((slot (cdr a)) (handle (rt/tensorslot-handle slot))
+               (actual (read-payload! r (rt/tensorslot-host-ptr slot) (fx+ start (npy-offset meta)) meta crc)))
+          (cond
+            ((fx= actual -2) (rt/rt-tensor-free! st handle) (bad-io "short NPY read"))
+            ((not (fx= actual crc)) (rt/rt-tensor-free! st handle) (bad-format "ZIP CRC mismatch"))
+            (t (rt/ok-val handle)))))))
+
+  ;; Inspect or load one whole NPY file through the same size-checked parser.
+  (def- npy-input ((st rt/RtState) (args (list str)) (inspect bool)) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 1)) (rt/err-val "ERR_INVALID_ARG" "expected path")
+      (let ((input (open-reader st (car args))))
+        (if (failed? input) input
+          (let* ((r (cdr input)) (parsed (read-npy r 0 (reader-size r)))
+                 (res (if (failed? parsed) parsed
+                        (let ((meta (cdr parsed)))
+                          (if inspect
+                            (rt/ok-val (map "dtype" (rt/dtype-to-str (npydescr-dtype (npy-descr meta)))
+                                            "shape" (npy-shape meta) "nbytes" (npy-nbytes meta)
+                                            "version" (cat (str (npy-major meta)) ".0") "fortran_order" (npy-fortran meta)))
+                            (load-slot! st r 0 meta -1))))))
+            (close-reader st r)
+            res)))))
+
+  ;; Read a tensor into a new runtime slot and return its handle.
+  (def- npy-load ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (npy-input st args nil))
+
+  ;; Inspect the format without allocating a tensor or reading its payload.
+  (def- npy-info ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (npy-input st args t))
+
+  ;; Version is optional because the supported scalar descriptors need only v1 by default.
+  (def- major-for ((version str)) -> i64
+    (cond ((equal version "1.0") 1) ((equal version "2.0") 2) ((equal version "3.0") 3) (t -1)))
+
+  ;; Write a checked host slot to a new file and replace the destination atomically.
+  (def- npy-save ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((argc (length args))
+           (major (if (fx= argc 3) (major-for (car (cdr (cdr args)))) 1)))
+      (if (or (fx< argc 2) (fx> argc 3) (fx< major 0))
+        (rt/err-val "ERR_INVALID_ARG" "expected path handle [1.0|2.0|3.0]")
+        (let ((tensor (save-slot st args 1)))
+          (if (failed? tensor) tensor
+            (let* ((path (car args)) (out (open-writer st path)))
+              (if (failed? out) out
+                (let ((w (cdr out)) (slot (cdr tensor)))
+                  (finish-write! st w
+                    (if (write-npy! w 0 (encode-npy slot major) slot)
+                      (rt/ok-val (rt/tensorslot-nbytes slot)) (bad-io "cannot write NPY")))))))))))
+
+  ;; A central entry records the wire values that the local record must match.
+  (struct ZipEntry (key str) (flags i64) (size i64) (crc i64) (wide bool))
+
+  ;; Resolved directory span and member count, with the end before any ZIP64 trailer.
+  (struct ZipDirectory (start i64) (end i64) (count i64))
+
+  ;; An indexed member has a verified NPY span and the expected payload CRC.
+  (struct ZipMember (off i64) (size i64) (crc i64))
+
+  ;; Preserve the central-directory order independently of physical entry order.
+  (struct ZipIndex (keys (list str)) (members (map str ZipMember)))
+
+  ;; Prepared output retains source slots and headers, not copies of tensor data.
+  (struct ZipOutput (slot rt/TensorSlot) (name str) (header str) (off i64) (size i64))
+
+  ;; ASCII controls, path separators and drive prefixes are never valid archive keys.
+  (def- flat-bytes? ((key str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((ch (byte key i)))
+        (and (fx>= ch 32) (not (or (fx= ch 127) (fx= ch 47) (fx= ch 92) (fx= ch 58)))
+             (flat-bytes? key (fx+ i 1) n)))))
+
+  ;; Use exactly one safe UTF-8 filename component, with room for the .npy suffix.
+  (def- zip-key? ((key str)) -> bool
+    (let ((n (len key)))
+      (and (fx> n 0) (fx<= n 65531) (not (or (equal key ".") (equal key "..")))
+           (flat-bytes? key 0 n) (fx= (u/valid-to key 0 n) n))))
+
+  ;; ZIP32 reserves the all-ones value as the ZIP64 sentinel.
+  (def- zip-sentinel () -> i64 4294967295)
+
+  ;; Bound worst-case indexing memory even when each member has a very long name.
+  (def- zip-directory-limit () -> i64 67108864)
+
+  ;; Only the optional data-descriptor and UTF-8 flags are allowed for stored arrays.
+  (def- zip-flags? ((flags i64)) -> bool (fx= (fxand flags 63479) 0))
+
+  ;; Locate a single-disk EOCD anchored at EOF, including any archive comment.
+  (def- find-eocd ((tail str) (base i64) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((and (fx= (bytes-u32-at tail i) 101010256)
+            (fx= (fx+ i (fx+ 22 (bytes-u16-at tail (fx+ i 20)))) (len tail))
+            (fx= (bytes-u32-at tail (fx+ i 4)) 0)
+            (fx= (bytes-u16-at tail (fx+ i 8)) (bytes-u16-at tail (fx+ i 10)))
+            (or (fx= (fx+ (bytes-u32-at tail (fx+ i 12)) (bytes-u32-at tail (fx+ i 16))) (fx+ base i))
+                (and (fx>= i 20) (fx= (bytes-u32-at tail (fx- i 20)) 117853008)))) i)
+      (t (find-eocd tail base (fx- i 1)))))
+
+  ;; A data descriptor permits zero as a local header placeholder, not a mismatch.
+  (def- zip-expected? ((actual i64) (expected i64) (descriptor bool)) -> bool
+    (or (fx= actual expected) (and descriptor (fx= actual 0))))
+
+  ;; Read an unsigned ZIP64 word only if it fits in the runtime's file-offset domain.
+  (def- zip-word ((raw str) (p i64)) -> i64
+    (let ((hi (bytes-u32-at raw (fx+ p 4))))
+      (if (fx>= hi 268435456) -1 (fx+ (bytes-u32-at raw p) (fxshl hi 32)))))
+
+  ;; Find the structured ZIP64 extra field without interpreting unrelated extra bytes.
+  (def- zip64-extra ((extra str) (i i64) (need i64)) -> str
+    (if (not (fits? i 4 (len extra))) ""
+      (let* ((tag (bytes-u16-at extra i)) (n (bytes-u16-at extra (fx+ i 2))) (p (fx+ i 4)))
+        (cond ((not (fits? p n (len extra))) "")
+              ((not (fx= tag 1)) (zip64-extra extra (fx+ p n) need))
+              ((fx>= n need) (sub extra p (fx+ p n)))
+              (t "")))))
+
+  ;; A streamed local record announces 64-bit descriptor words with this field, even for a small member
+  ;; whose size words are zero placeholders rather than sentinels.
+  (def- zip64-extra? ((extra str) (i i64)) -> bool
+    (and (fits? i 4 (len extra))
+         (let ((n (bytes-u16-at extra (fx+ i 2))) (p (fx+ i 4)))
+           (and (fits? p n (len extra))
+                (or (fx= (bytes-u16-at extra i) 1) (zip64-extra? extra (fx+ p n)))))))
+
+  ;; Local extras supply only the size words marked by a sentinel (including NumPy's force_zip64).
+  (def- zip64-local? ((extra str) (usize64 bool) (csize64 bool) (size i64) (descriptor bool)) -> bool
+    (let* ((c (if usize64 8 0)) (wire (zip64-extra extra 0 (fx+ c (if csize64 8 0)))))
+      (and (fx> (len wire) 0)
+           (or (not usize64) (zip-expected? (zip-word wire 0) size descriptor))
+           (or (not csize64) (zip-expected? (zip-word wire c) size descriptor)))))
+
+  ;; Test descriptor sizes with the width advertised by the local record.
+  (def- descriptor-at? ((raw str) (p i64) (wide bool) (entry ZipEntry)) -> bool
+    (let ((step (if wide 8 4)) (n (zipentry-size entry)))
+      (and (fits? p (fx+ 4 (fx* 2 step)) (len raw))
+           (fx= (bytes-u32-at raw p) (zipentry-crc entry))
+           (fx= (if wide (zip-word raw (fx+ p 4)) (bytes-u32-at raw (fx+ p 4))) n)
+           (let ((q (fx+ p (fx+ 4 step))))
+             (fx= (if wide (zip-word raw q) (bytes-u32-at raw q)) n)))))
+
+  ;; Descriptors may omit the signature. Require the candidate end to be a known boundary.
+  (def- descriptor-end ((r Reader) (data-end i64) (stop i64) (wide bool) (entry ZipEntry)
+                        (offsets (map i64 ZipEntry))) -> i64 !ffi
+    (let* ((n (if wide 20 12))
+           (signed-end (if (fits? data-end (fx+ n 4) stop) (fx+ data-end (fx+ n 4)) -1))
+           (bare-end (if (fits? data-end n stop) (fx+ data-end n) -1))
+           (want (if (fx>= signed-end 0) (fx+ n 4) n))
+           (raw (if (fits? data-end want stop) (read-meta r data-end want) "")))
+      (cond
+        ((and (fx>= (len raw) 4) (fx= (bytes-u32-at raw 0) 134695760)
+              (or (fx= signed-end stop) (map-has offsets signed-end))
+              (descriptor-at? raw 4 wide entry)) signed-end)
+        ((and (or (fx= bare-end stop) (map-has offsets bare-end)) (descriptor-at? raw 0 wide entry)) bare-end)
+        (t -1))))
+
+  ;; Validate local header values and resolve the data offset without reading the array.
+  (def- zip-local ((r Reader) (p i64) (stop i64) (entry ZipEntry)
+                   (offsets (map i64 ZipEntry))) -> (pair i64 i64) !ffi
+    (let ((raw (if (fits? p 30 stop) (read-meta r p 30) "")))
+      (if (or (not (fx= (len raw) 30)) (not (fx= (bytes-u32-at raw 0) 67324752))
+              (not (fx= (bytes-u16-at raw 6) (zipentry-flags entry))) (not (fx= (bytes-u16-at raw 8) 0)))
+        (cons -1 -1)
+        (let* ((desc (not (fx= (fxand (zipentry-flags entry) 8) 0)))
+               (n (zipentry-size entry)) (crc (bytes-u32-at raw 14))
+               (cs (bytes-u32-at raw 18)) (us (bytes-u32-at raw 22))
+               (cs64 (fx= cs (zip-sentinel))) (us64 (fx= us (zip-sentinel)))
+               (nl (bytes-u16-at raw 26)) (xl (bytes-u16-at raw 28))
+               (name (cat (zipentry-key entry) ".npy")) (head (fx+ p 30))
+               (valid-extra? (fits? head (fx+ nl xl) stop))
+               (xoff (if valid-extra? (fx+ head nl) 0)) (data (if valid-extra? (fx+ xoff xl) 0))
+               (extra (if (and valid-extra? (fx> xl 0)) (read-meta r xoff xl) "")))
+          (if (not (and valid-extra? (fx= nl (len name)) (fits? data n stop)
+                        (equal name (read-meta r head nl))
+                        (zip-expected? crc (zipentry-crc entry) desc)
+                        (or cs64 (zip-expected? cs n desc)) (or us64 (zip-expected? us n desc))
+                        (or (not (or cs64 us64)) (zip64-local? extra us64 cs64 n desc))))
+            (cons -1 -1)
+            (let ((data-end (fx+ data n)))
+              (cons data (if desc
+                           (descriptor-end r data-end stop
+                             (or cs64 us64 (zipentry-wide entry) (zip64-extra? extra 0)) entry offsets)
+                           data-end))))))))
+
+  ;; Walk physical records to reject overlap, aliased offsets, gaps and hidden entries.
+  (def- zip-locals ((r Reader) (p i64) (stop i64) (remain i64) (offsets (map i64 ZipEntry))
+                    (members (map str ZipMember)) (keys (list str))) -> (pair sym any) !ffi
+    (cond
+      ((fx= remain 0)
+       (if (fx= p stop) (rt/ok-val (make-zipindex (reverse keys) members)) (bad-format "ZIP local extent mismatch")))
+      ((not (map-has offsets p))
+       (bad-format "missing or overlapping ZIP local record"))
+      (t
+       (let* ((entry (map-get offsets p)) (span (zip-local r p stop entry offsets)) (end (cdr span)))
+         (if (fx<= end p) (bad-format "invalid or mismatched ZIP local record")
+           (zip-locals r end stop (fx- remain 1) offsets
+                       (map-put members (zipentry-key entry) (make-zipmember (car span) (zipentry-size entry) (zipentry-crc entry)))
+                       keys))))))
+
+  ;; ZIP64 extras are positional: only fields whose legacy words are sentinels are present.
+  (def- central-fields ((r Reader) (raw str) (off i64) (n i64)) -> (list i64) !ffi
+    (let* ((us (bytes-u32-at raw 24)) (cs (bytes-u32-at raw 20)) (pos (bytes-u32-at raw 42))
+           (disk (bytes-u16-at raw 34)) (us? (fx= us (zip-sentinel))) (cs? (fx= cs (zip-sentinel)))
+           (pos? (fx= pos (zip-sentinel))) (disk? (fx= disk 65535))
+           (p1 (if us? 8 0)) (p2 (fx+ p1 (if cs? 8 0))) (p3 (fx+ p2 (if pos? 8 0)))
+           (need (fx+ p3 (if disk? 4 0)))
+           (extra (if (fx= need 0) "" (zip64-extra (read-meta r off n) 0 need))))
+      (if (fx< (len extra) need) nil
+        (list (if us? (zip-word extra 0) us) (if cs? (zip-word extra p1) cs)
+              (if pos? (zip-word extra p2) pos) (if disk? (bytes-u32-at extra p3) disk)
+              (if (or us? cs?) 1 0)))))
+
+  ;; Index the central directory once; validate stored lengths, unique names and unique offsets.
+  (def- zip-directory ((r Reader) (p i64) (end i64) (start i64) (count i64) (left i64)
+                       (offsets (map i64 ZipEntry)) (names (map str bool)) (keys (list str))) -> (pair sym any) !ffi
+    (if (fx= left 0)
+      (if (fx= p end) (zip-locals r 0 start count offsets (map) keys) (bad-format "ZIP directory extent mismatch"))
+      (let ((raw (if (fits? p 46 end) (read-meta r p 46) "")))
+        (if (or (not (fx= (len raw) 46)) (not (fx= (bytes-u32-at raw 0) 33639248)))
+          (bad-format "invalid ZIP directory entry")
+          (let* ((flags (bytes-u16-at raw 8)) (method (bytes-u16-at raw 10)) (crc (bytes-u32-at raw 16))
+                 (nl (bytes-u16-at raw 28)) (xl (bytes-u16-at raw 30)) (head (fx+ p 46))
+                 (width (fx+ nl (fx+ xl (bytes-u16-at raw 32))))
+                 (fields (if (fits? head width end) (central-fields r raw (fx+ head nl) xl) nil)))
+            (if (or (null fields) (not (zip-flags? flags)) (not (fx= method 0)))
+              (bad-format "unsupported or invalid ZIP directory entry")
+              (let* ((us (car fields)) (local (nth 2 fields)) (name (read-meta r head nl))
+                     (klen (fx- (len name) 4))
+                     (key (if (and (fx> klen 0) (string-eq-at name klen ".npy")) (sub name 0 klen) "")))
+                (if (not (and (fx>= us 0) (fx= us (nth 1 fields)) (fits? local us start)
+                              (fx< local start) (fx= (nth 3 fields) 0) (not (map-has offsets local))
+                              (zip-key? key) (not (map-has names key))))
+                  (bad-format "invalid, duplicate or out-of-bounds NPZ entry")
+                  (zip-directory r (fx+ head width) end start count (fx- left 1)
+                                 (map-put offsets local (make-zipentry key flags us crc (fx= (nth 4 fields) 1)))
+                                 (map-put names key t) (cons key keys))))))))))
+
+  ;; Trailers cannot claim entries that cannot fit in the bounded directory.
+  (def- directory-span ((start i64) (size i64) (end i64) (count i64)) -> (pair sym any)
+    (cond
+      ((fx> size (zip-directory-limit)) (rt/err-val "ERR_LIMIT" "NPZ directory exceeds metadata limit"))
+      ((not (and (fits? start size end) (fx= size (fx- end start)) (fx>= count 0) (fx<= count (fx/ size 46))))
+       (bad-format "invalid ZIP directory extent or count"))
+      (t (rt/ok-val (make-zipdirectory start end count)))))
+
+  ;; The ZIP64 locator immediately precedes EOCD and points to one single-disk ZIP64 record.
+  (def- zip64-end ((r Reader) (tail str) (i i64) (end i64)) -> (pair sym any) !ffi
+    (let* ((loc (fx- i 20)) (stop (fx- end 20)) (p (zip-word tail (fx+ loc 8)))
+           (wire (if (fits? p 56 stop) (read-meta r p 56) "")))
+      (if (not (and (fx= (len wire) 56) (fx= (bytes-u32-at tail (fx+ loc 4)) 0)
+                    (fx= (bytes-u32-at tail (fx+ loc 16)) 1) (fx= (bytes-u32-at wire 0) 101075792)
+                    (fx= (zip-word wire 4) (fx- (fx- stop p) 12))
+                    (fx= (bytes-u32-at wire 16) 0) (fx= (bytes-u32-at wire 20) 0)))
+        (bad-format "invalid ZIP64 end record or locator")
+        (let* ((count (zip-word wire 32)) (size (zip-word wire 40)) (start (zip-word wire 48))
+               (nc (bytes-u16-at tail (fx+ i 10))) (sz (bytes-u32-at tail (fx+ i 12)))
+               (off (bytes-u32-at tail (fx+ i 16))))
+          (if (and (fx= count (zip-word wire 24)) (or (fx= nc 65535) (fx= nc count))
+                   (or (fx= sz (zip-sentinel)) (fx= sz size))
+                   (or (fx= off (zip-sentinel)) (fx= off start)))
+            (directory-span start size p count)
+            (bad-format "ZIP64 and ZIP32 end records disagree"))))))
+
+  ;; Read at most one bounded tail window plus a fixed ZIP64 record.
+  (def- zip-end ((r Reader)) -> (pair sym any) !ffi
+    (let* ((size (reader-size r)) (n (if (fx> size 65577) 65577 size)) (base (fx- size n))
+           (tail (read-meta r base n)) (i (find-eocd tail base (fx- (len tail) 22))))
+      (if (fx< i 0) (bad-format "missing or unsupported ZIP end of directory")
+        (let* ((end (fx+ base i)) (start (bytes-u32-at tail (fx+ i 16)))
+               (span (bytes-u32-at tail (fx+ i 12))) (count (bytes-u16-at tail (fx+ i 10))))
+          (cond
+            ((and (fx< count 65535) (fx< start (zip-sentinel)) (fx< span (zip-sentinel)) (fx= (fx+ start span) end))
+             (directory-span start span end count))
+            ((and (fx>= i 20) (fx= (bytes-u32-at tail (fx- i 20)) 117853008)) (zip64-end r tail i end))
+            (t (bad-format "missing ZIP64 end locator")))))))
+
+  ;; Use the same directory and local validation for ZIP32 and ZIP64.
+  (def- read-zip ((r Reader)) -> (pair sym any) !ffi
+    (let ((parsed (zip-end r)))
+      (if (failed? parsed) parsed
+        (let* ((d (cdr parsed)) (start (zipdirectory-start d)) (count (zipdirectory-count d)))
+          (zip-directory r start (zipdirectory-end d) start count count (map) (map) nil)))))
+
+  ;; Listing checks archive structure, while loading also validates the target NPY and CRC.
+  (def- inspect-zip ((st rt/RtState) (r Reader) (key str)) -> (pair sym any) !ffi
+    (let ((parsed (read-zip r)))
+      (if (failed? parsed) parsed
+        (let* ((index (cdr parsed)) (members (zipindex-members index)))
+          (cond
+            ((equal key "") (rt/ok-val (zipindex-keys index)))
+            ((not (map-has members key)) (rt/err-val "ERR_NOT_FOUND" "NPZ key not found"))
+            (t (let* ((m (map-get members key)) (off (zipmember-off m)) (npy (read-npy r off (zipmember-size m))))
+                 (if (failed? npy) npy (load-slot! st r off (cdr npy) (zipmember-crc m))))))))))
+
+  ;; Scope archive operations to a single reader and release it on every result path.
+  (def- zip-input ((st rt/RtState) (path str) (key str)) -> (pair sym any) !ffi
+    (let ((input (open-reader st path)))
+      (if (failed? input) input
+        (let* ((r (cdr input)) (res (inspect-zip st r key)))
+          (close-reader st r)
+          res))))
+
+  ;; Return logical keys in central-directory order without loading tensor payloads.
+  (def- npz-list ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (fx= (length args) 1) (zip-input st (car args) "") (rt/err-val "ERR_INVALID_ARG" "expected path")))
+
+  ;; Load and verify the selected stored NPY member, never extracting any path.
+  (def- npz-load ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (and (fx= (length args) 2) (zip-key? (car (cdr args))))
+      (zip-input st (car args) (car (cdr args)))
+      (rt/err-val "ERR_INVALID_ARG" "expected path and a flat NPZ key")))
+
+  ;; Validate all outputs and ZIP32 offsets before opening a temporary file.
+  (def- zip-plan ((st rt/RtState) (args (list str)) (off i64) (central i64)
+                  (names (map str bool)) (rev (list ZipOutput))) -> (pair sym any) !ffi
+    (if (null args) (rt/ok-val (cons off (reverse rev)))
+      (let ((key (car args)))
+        (if (or (not (zip-key? key)) (map-has names key))
+          (rt/err-val "ERR_INVALID_ARG" "invalid or duplicate NPZ key")
+          (let ((tensor (save-slot st args 1)))
+            (if (failed? tensor) tensor
+              (let* ((slot (cdr tensor)) (name (cat key ".npy")) (header (encode-npy slot 1))
+                     (n (rt/tensorslot-nbytes slot)) (overhead (fx+ 30 (fx+ (len name) (len header))))
+                     (cd (fx+ central (fx+ 46 (len name))))
+                     (limit (fx- (zip-sentinel) (fx+ 22 (fx+ off (fx+ overhead cd))))))
+                (if (or (fx>= n limit) (fx> cd (zip-directory-limit)))
+                  (rt/err-val "ERR_LIMIT" "NPZ exceeds ZIP32 or directory size limit")
+                  (zip-plan st (cdr (cdr args)) (fx+ off (fx+ overhead n)) cd (map-put names key t)
+                            (cons (make-zipoutput slot name header off (fx+ (len header) n)) rev))))))))))
+
+  ;; Emit shared fields in local and central headers: UTF-8, STORE and DOS epoch.
+  (def- zip-fields ((z ZipOutput) (crc i64)) -> str
+    (cat (bytes-u16 20) (bytes-u16 2048) (bytes-u16 0) (bytes-u16 0) (bytes-u16 33)
+         (bytes-u32 crc) (bytes-u32 (zipoutput-size z)) (bytes-u32 (zipoutput-size z))
+         (bytes-u16 (len (zipoutput-name z))) (bytes-u16 0)))
+
+  ;; Write one local record and its NPY payload directly from the source slot.
+  (def- write-zip-local! ((w Writer) (z ZipOutput) (fields str)) -> bool !ffi
+    (let* ((off (zipoutput-off z)) (local (cat (bytes-u32 67324752) fields (zipoutput-name z))))
+      (and (write-meta! w off local)
+           (write-npy! w (fx+ off (len local)) (zipoutput-header z) (zipoutput-slot z)))))
+
+  ;; Write local and central records at precomputed disjoint offsets in one pass.
+  (def- write-zip! ((w Writer) (entries (list ZipOutput)) (start i64) (dir i64) (count i64)) -> (pair sym any) !ffi
+    (if (null entries)
+      (let ((end (cat (bytes-u32 101010256) (bytes-u32 0) (bytes-u16 count) (bytes-u16 count)
+                      (bytes-u32 (fx- dir start)) (bytes-u32 start) (bytes-u16 0))))
+        (if (write-meta! w dir end) (rt/ok-val count) (bad-io "cannot write ZIP end record")))
+      (let* ((z (car entries)) (slot (zipoutput-slot z)) (header (zipoutput-header z))
+             (crc (crc-native (rt/tensorslot-host-ptr slot) (rt/tensorslot-nbytes slot)
+                              (crc32-ieee-str 0 header 0 (len header))))
+             (fields (zip-fields z crc))
+             (central (cat (bytes-u32 33639248) (bytes-u16 20) fields (bytes-u32 0) (bytes-u16 0)
+                           (bytes-u32 0) (bytes-u32 (zipoutput-off z)) (zipoutput-name z))))
+        (if (and (write-zip-local! w z fields) (write-meta! w dir central))
+          (write-zip! w (cdr entries) start (fx+ dir (len central)) (fx+ count 1))
+          (bad-io "cannot write ZIP member")))))
+
+  ;; Save named host slots as a stored archive and atomically replace the destination.
+  (def- npz-save ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((argc (length args)))
+      (if (or (fx>= argc 131071) (fx= (fxand argc 1) 0))
+        (rt/err-val "ERR_INVALID_ARG" "expected path [key handle ...]")
+        (let ((planned (zip-plan st (cdr args) 0 0 (map) (list))))
+          (if (failed? planned) planned
+            (let* ((plan (cdr planned)) (start (car plan)) (path (car args)) (out (open-writer st path)))
+              (if (failed? out) out
+                (let ((w (cdr out)))
+                  (finish-write! st w (write-zip! w (cdr plan) start start 0))))))))))
+
+  ;; Install exact verbs without taking ownership of the caller's registry.
+  (def register-npy-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((r1 (rt/verb-register! reg "NPY_LOAD" npy-load))
+           (r2 (rt/verb-register! r1 "NPY_SAVE" npy-save))
+           (r3 (rt/verb-register! r2 "NPY_INFO" npy-info))
+           (r4 (rt/verb-register! r3 "NPZ_SAVE" npz-save))
+           (r5 (rt/verb-register! r4 "NPZ_LOAD" npz-load)))
+      (rt/verb-register! r5 "NPZ_LIST" npz-list))))

@@ -1,0 +1,377 @@
+;;; Native integration suite for the six frozen NumPy I/O verbs.
+(import cpu.rt_iface :as rt)
+(import io.npy :as npy)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
+
+;; Compare both values and error codes, not just success status.
+(def- check ((want any) (got any) (label str)) -> i64
+  (if (equal want got) 0 (error (cat label ": expected " (str want) ", got " (str got)))))
+
+;; Decode a result or fail with the runtime's own error diagnostic.
+(def- need ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Verify an operation failed for the intended reason.
+(def- reject ((r (pair sym any)) (code str) (label str)) -> i64
+  (if (eq (car r) 'err) (check code (rt/rterr-code (cdr r)) label) (error (cat label ": unexpectedly accepted"))))
+
+;; Build a source slot whose raw bits (including NULs) are known independently.
+(def- source ((st rt/RtState) (dtype i64) (shape (list i64)) (raw str)) -> rt/TensorSlot !ffi
+  (let ((slot (need (rt/rt-tensor-alloc! st dtype shape nil) "allocate fixture")))
+    (check (len raw) (rt/tensorslot-nbytes slot) "fixture byte count")
+    (if (fx> (len raw) 0) (ffi-write-bytes (rt/tensorslot-host-ptr slot) (len raw) raw) 0)
+    slot))
+
+;; Verify bytes and tensor metadata, then free the loaded slot.
+(def- check-tensor! ((st rt/RtState) (handle i64) (dtype i64) (shape (list i64)) (raw str)) -> i64 !ffi
+  (let* ((slot (need (rt/rt-tensor-get st handle) "tensor lookup")) (n (rt/tensorslot-nbytes slot)))
+    (check dtype (rt/tensorslot-dtype slot) "dtype")
+    (check shape (rt/tensorslot-shape slot) "shape")
+    (check (rt/shape-numel shape) (rt/tensorslot-numel slot) "element count")
+    (check (len raw) n "payload byte count")
+    (check t (equal raw (if (fx= n 0) "" (ffi-read-str (rt/tensorslot-host-ptr slot) n))) "payload bits")
+    (need (rt/rt-tensor-free! st handle) "free loaded tensor")
+    handle))
+
+;; Check the saved wire header independently of our reader, then use all three NPY verbs.
+(def- npy-roundtrip ((reg rt/VerbRegistry) (st rt/RtState) (path str) (dtype i64) (shape (list i64))
+                     (descriptor str) (raw str) (major i64)) -> i64 (!ffi !dyn !fs-ro)
+  (let* ((slot (source st dtype shape raw)) (handle (rt/tensorslot-handle slot))
+         (version (cat (str major) ".0"))
+         (args (if (fx= major 1) (list path (str handle)) (list path (str handle) version))))
+    (check (len raw) (need (rt/verb-dispatch reg st "NPY_SAVE" args) "NPY_SAVE") "saved byte count")
+    (let* ((wire (read-file path)) (base (if (fx= major 1) 10 12))
+           (off (fx+ base (if (fx= major 1) (bytes-u16-at wire 8) (bytes-u32-at wire 8))))
+           (info (need (rt/verb-dispatch reg st "NPY_INFO" (list path)) "NPY_INFO")))
+      (check (cat (bytes-byte 147) "NUMPY" (bytes-byte major) (bytes-byte 0)) (sub wire 0 8) "magic and version")
+      (check 0 (fxand off 63) "64-byte alignment")
+      (check 10 (byte wire (fx- off 1)) "terminal LF")
+      (check t (fx>= (string-find (sub wire base off) (cat "'descr': '" descriptor "'") 0) 0) "wire descriptor")
+      (check t (equal raw (sub wire off (len wire))) "wire payload")
+      (check (rt/dtype-to-str dtype) (map-get info "dtype") "info dtype")
+      (check shape (map-get info "shape") "info shape")
+      (check (len raw) (map-get info "nbytes") "info size")
+      (check version (map-get info "version") "info version")
+      (check nil (map-get info "fortran_order") "info order"))
+    (let ((loaded (need (rt/verb-dispatch reg st "NPY_LOAD" (list path)) "NPY_LOAD")))
+      (check (fx+ handle 1) loaded "info did not allocate a slot")
+      (check-tensor! st loaded dtype shape raw))
+    (need (rt/rt-tensor-free! st handle) "free source tensor")
+    0))
+
+;; Exercise all bit widths and dtypes, scalar through rank three, and an empty array.
+(def- test-dtypes ((reg rt/VerbRegistry) (st rt/RtState) (path str)) -> i64 (!ffi !dyn !fs-ro)
+  (let ((word (cat (bytes-byte 0) (bytes-byte 255))))
+    (npy-roundtrip reg st path (rt/DT-F32) (list) "<f4" (s/repeat word 2) 1)
+    (npy-roundtrip reg st path (rt/DT-F64) (list 5) "<f8" (s/repeat word 20) 2)
+    (npy-roundtrip reg st path (rt/DT-I32) (list 2 1 3) "<i4" (s/repeat word 12) 3)
+    (npy-roundtrip reg st path (rt/DT-U32) (list 0 4) "<u4" "" 1)
+    (npy-roundtrip reg st path (rt/DT-U32) (list 1) "<u4" (s/repeat word 2) 2)
+    (npy-roundtrip reg st path (rt/DT-I64) (list 1 2) "<i8" (s/repeat word 8) 2)
+    (npy-roundtrip reg st path (rt/DT-U64) (list) "<u8" (s/repeat word 4) 3)
+    (npy-roundtrip reg st path (rt/DT-F16) (list 1 2 2) "<f2" (s/repeat word 4) 1)
+    (npy-roundtrip reg st path (rt/DT-BOOL) (list 2) "|b1" (cat (bytes-byte 0) (bytes-byte 1)) 2)
+    (npy-roundtrip reg st path (rt/DT-U8) (list 1048580) "|u1" (s/repeat word 524290) 3)))
+
+;; Assemble an independent array fixture with an exact header byte count.
+(def- npy-header-size ((dict str) (raw str) (major i64) (size i64)) -> str
+  (let* ((hdr (cat dict (s/repeat " " (fx- size (fx+ 1 (len dict)))) "\n"))
+         (n (bytes-u32 (len hdr))))
+    (cat (bytes-byte 147) "NUMPY" (bytes-byte major) (bytes-byte 0)
+         (if (fx= major 1) (sub n 0 2) n) hdr raw)))
+
+;; Select conventional padding for cases that do not need an exact wire offset.
+(def- npy-fixture ((dict str) (raw str) (major i64) (align i64)) -> str
+  (let* ((base (if (fx= major 1) 10 12)) (n (fx+ 1 (len dict)))
+         (pad (fxand (fx- 0 (fx+ base n)) (fx- align 1))))
+    (npy-header-size dict raw major (fx+ n pad))))
+
+;; Assemble a conventional NumPy dictionary while varying one hostile field at a time.
+(def- dict-text ((desc str) (order str) (shape str)) -> str
+  (cat "{'descr': '" desc "', 'fortran_order': " order ", 'shape': " shape "}"))
+
+;; Test rejection using caller-visible status from both NPY reader verbs.
+(def- bad-npy ((reg rt/VerbRegistry) (st rt/RtState) (path str) (wire str) (code str) (label str)) -> i64 (!ffi !dyn !fs)
+  (write-file path wire)
+  (reject (rt/verb-dispatch reg st "NPY_INFO" (list path)) code (cat label " (info)"))
+  (reject (rt/verb-dispatch reg st "NPY_LOAD" (list path)) code (cat label " (load)")))
+
+;; Verify independent legacy headers and malformed metadata/payload boundaries.
+(def- test-headers ((reg rt/VerbRegistry) (st rt/RtState) (path str)) -> i64 (!ffi !dyn !fs)
+  (let* ((good (npy-fixture "{\"shape\": (1,), \"descr\": '|u1', \"fortran_order\": False}" "a" 1 16))
+         (n (len good)))
+    (write-file path good)
+    (check-tensor! st (need (rt/verb-dispatch reg st "NPY_LOAD" (list path)) "legacy NPY") (rt/DT-U8) (list 1) "a")
+    (bad-npy reg st path (cat "X" (sub good 1 n)) "ERR_FORMAT" "bad magic")
+    (bad-npy reg st path (cat (sub good 0 7) (bytes-byte 1) (sub good 8 n)) "ERR_FORMAT" "unknown minor version")
+    (bad-npy reg st path (sub good 0 20) "ERR_FORMAT" "truncated header")
+    (bad-npy reg st path (sub good 0 (fx- n 1)) "ERR_FORMAT" "truncated data")
+    (bad-npy reg st path (cat good "b") "ERR_FORMAT" "trailing data")
+    (bad-npy reg st path (npy-fixture (dict-text "|f4" "False" "()") "abcd" 2 64) "ERR_DTYPE" "multibyte descriptor without byte order")
+    (bad-npy reg st path (npy-fixture (dict-text "|O" "False" "()") "" 1 64) "ERR_DTYPE" "object dtype")
+    (bad-npy reg st path (npy-fixture (dict-text "|u1" "true" "(2, 2)") "abcd" 3 64) "ERR_FORMAT" "invalid order flag")
+    (bad-npy reg st path (npy-fixture (dict-text "|u1" "False" "(1)") "a" 1 64) "ERR_SHAPE" "not a 1-tuple")
+    (bad-npy reg st path (npy-fixture (dict-text "|u1" "False" "(-1,)") "" 1 64) "ERR_SHAPE" "negative dimension")
+    (bad-npy reg st path (npy-fixture (dict-text "|u1" "False" "(1,1,1,1,1,1,1,1,1)") "a" 1 64) "ERR_SHAPE" "rank above eight")
+    (bad-npy reg st path (npy-fixture (dict-text "|u1" "False" "(1152921504606846976,)") "" 2 64) "ERR_SHAPE" "dimension overflow")
+    (bad-npy reg st path (npy-fixture (dict-text "<f8" "False" "(1152921504606846975,)") "" 2 64) "ERR_SHAPE" "byte size overflow")
+    (bad-npy reg st path (npy-fixture "{'descr':'|u1','descr':'|u1','fortran_order':False,'shape':()}" "a" 1 64)
+             "ERR_FORMAT" "duplicate descr")
+    (bad-npy reg st path (cat (sub good 0 (fx- n 2)) " a") "ERR_FORMAT" "missing header newline")))
+
+;; Load an independent wire fixture, checking the reported disk layout and canonical slot.
+(def- check-fixture ((reg rt/VerbRegistry) (st rt/RtState) (path str) (wire str) (disk-n i64) (fortran bool)
+                      (dt i64) (shape (list i64)) (want str)) -> i64 (!ffi !dyn !fs)
+  (write-file path wire)
+  (let* ((args (list path)) (info (need (rt/verb-dispatch reg st "NPY_INFO" args) "fixture info"))
+         (id (need (rt/verb-dispatch reg st "NPY_LOAD" args) "fixture load")))
+    (check fortran (map-get info "fortran_order") "disk order")
+    (check disk-n (map-get info "nbytes") "wire byte count")
+    (check (rt/dtype-to-str dt) (map-get info "dtype") "runtime dtype in info")
+    (check shape (map-get info "shape") "shape in info")
+    (check-tensor! st id dt shape want)))
+
+;; Serialize float32 fixture integers; the Fortran and C sequences are explicit below.
+(def- f32-sequence ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (f32-sequence (cdr xs) (strbuf-push-u32! sb (f64->f32-bits (f64 (car xs)))))))
+
+;; Re-save independently transposed files and inspect their exact C-order wire payload.
+(def- fortran-roundtrip ((reg rt/VerbRegistry) (st rt/RtState) (path str) (dict str) (shape (list i64))
+                          (wire-order (list i64)) (row-order (list i64)) (major i64)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (let* ((raw (f32-sequence wire-order (strbuf-new 96))) (want (f32-sequence row-order (strbuf-new 96)))
+         (wire (npy-fixture dict raw major 64)) (args (list path)))
+    (check-fixture reg st path wire (len raw) t (rt/DT-F32) shape want)
+    (let* ((id (need (rt/verb-dispatch reg st "NPY_LOAD" args) "reload Fortran"))
+           (_ (check (len raw) (need (rt/verb-dispatch reg st "NPY_SAVE" (list path (str id))) "save C order") "saved size"))
+           (saved (read-file path)) (off (fx+ 10 (bytes-u16-at saved 8))))
+      (check t (fx>= (string-find (sub saved 10 off) "'fortran_order': False" 0) 0) "saved order flag")
+      (check want (sub saved off (len saved)) "saved C-order payload")
+      (need (rt/rt-tensor-free! st id) "free Fortran source")
+      (check-fixture reg st path saved (len raw) nil (rt/DT-F32) shape want))))
+
+;; Test 2D and 3D permutations, singleton/empty axes, and crossing a scratch chunk.
+(def- test-fortran ((reg rt/VerbRegistry) (st rt/RtState) (path str)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (fortran-roundtrip reg st path (dict-text "<f4" "True" "(2, 3)") (list 2 3)
+                     (list 1 11 2 12 3 13) (list 1 2 3 11 12 13) 1)
+  (fortran-roundtrip reg st path (dict-text "<f4" "True" "(2, 3, 4)") (list 2 3 4)
+    (list 0 100 10 110 20 120 1 101 11 111 21 121 2 102 12 112 22 122 3 103 13 113 23 123)
+    (list 0 1 2 3 10 11 12 13 20 21 22 23 100 101 102 103 110 111 112 113 120 121 122 123) 3)
+  (check-fixture reg st path (npy-fixture (dict-text "|u1" "True" "(1,2,1,3,1,1,1,1)") "aDbEcF" 2 64)
+                 6 t (rt/DT-U8) (list 1 2 1 3 1 1 1 1) "abcDEF")
+  (check-fixture reg st path (npy-fixture (dict-text ">f2" "True" "(2,0,3)") "" 1 64)
+                 0 t (rt/DT-F16) (list 2 0 3) "")
+  (let* ((rows 524289) (wire (s/repeat "aB" rows)) (want (cat (s/repeat "a" rows) (s/repeat "B" rows))))
+    (check-fixture reg st path (npy-fixture (dict-text "|u1" "True" "(2,524289)") wire 2 64)
+                   (len wire) t (rt/DT-U8) (list 2 rows) want)))
+
+;; The same byte patterns exercise float and integer lanes without losing NaN or sign bits.
+(def- endian-case ((reg rt/VerbRegistry) (st rt/RtState) (path str) (desc str) (dt i64)
+                   (disk str) (want str) (major i64)) -> i64 (!ffi !dyn !fs)
+  (let* ((hdr (if (fx= major 1) 65 81))
+         (wire (npy-header-size (dict-text desc "False" "(2,)") disk major hdr)))
+    (check hdr (if (fx= major 1) (bytes-u16-at wire 8) (bytes-u32-at wire 8)) "exact unaligned header length")
+    (check-fixture reg st path wire (len disk) nil dt (list 2) want)))
+
+;; All supported big-endian widths, native descriptors and byte-order-independent lanes.
+(def- test-endian ((reg rt/VerbRegistry) (st rt/RtState) (path str)) -> i64 (!ffi !dyn !fs)
+  (let* ((two "abCD") (rtwo "baDC") (four "abcdEFGH") (rfour "dcbaHGFE")
+         (eight "abcdefghIJKLMNOP") (reight "hgfedcbaPONMLKJI")
+         (neg (bytes-byte 128)) (octets (cat neg (bytes-byte 127))))
+    (endian-case reg st path ">f2" (rt/DT-F16) two rtwo 1)
+    (endian-case reg st path ">f4" (rt/DT-F32) four rfour 2)
+    (endian-case reg st path ">f8" (rt/DT-F64) eight reight 3)
+    (endian-case reg st path ">i2" (rt/DT-I32) (cat neg "abc") (cat (bytes-u32 4294934625) (bytes-u32 25187)) 1)
+    (endian-case reg st path ">i4" (rt/DT-I32) four rfour 2)
+    (endian-case reg st path ">i8" (rt/DT-I64) eight reight 3)
+    (endian-case reg st path ">u2" (rt/DT-U32) (cat neg "abc") (cat (bytes-u32 32865) (bytes-u32 25187)) 1)
+    (endian-case reg st path ">u4" (rt/DT-U32) four rfour 2)
+    (endian-case reg st path ">u8" (rt/DT-U64) eight reight 3)
+    (endian-case reg st path "=f4" (rt/DT-F32) four four 1)
+    (endian-case reg st path "=i8" (rt/DT-I64) eight eight 2)
+    (endian-case reg st path "|i1" (rt/DT-I32) octets (cat (bytes-u32 4294967168) (bytes-u32 127)) 3)
+    (endian-case reg st path "|u1" (rt/DT-U8) octets octets 1)
+    (endian-case reg st path "|b1" (rt/DT-BOOL) (cat (bytes-byte 0) (bytes-byte 1)) (cat (bytes-byte 0) (bytes-byte 1)) 2)))
+
+;; Patch byte-level ZIP fixtures without changing the member layout.
+(def- patch ((raw str) (p i64) (piece str)) -> str
+  (cat (sub raw 0 p) piece (sub raw (fx+ p (len piece)) (len raw))))
+
+;; Check that hostile structures are rejected even by the metadata-only verb.
+(def- bad-zip ((reg rt/VerbRegistry) (st rt/RtState) (path str) (wire str) (label str)) -> i64 (!ffi !dyn !fs)
+  (write-file path wire)
+  (reject (rt/verb-dispatch reg st "NPZ_LIST" (list path)) "ERR_FORMAT" (cat label " (list)"))
+  (reject (rt/verb-dispatch reg st "NPZ_LOAD" (list path "alpha")) "ERR_FORMAT" (cat label " (load)")))
+
+;; Independent one-entry ZIP fixture using a local ZIP64 extra and optional ZIP64 descriptor.
+;; Descriptor: 0 none, 1 signed, 2 bare; 3 and 4 are streamed likewise but with zero 32-bit local sizes.
+(def- zip64-fixture ((descriptor i64) (npy str)) -> str
+  (let* ((name "x.npy") (size (len npy)) (crc (crc32-ieee-str 0 npy 0 size))
+         (flags (if (fx= descriptor 0) 0 8))
+         (sized (bytes-u64 (if (fx= descriptor 0) size 0)))
+         (extra (cat (bytes-u32 1048577) sized sized))
+         (legacy (bytes-u32 (if (fx>= descriptor 3) 0 4294967295)))
+         (local (cat "PK" (bytes-byte 3) (bytes-byte 4) (bytes-u32 (fx+ 45 (fxshl flags 16)))
+                     (bytes-u32 0) (sub (bytes-u32 0) 0 2) (bytes-u32 (if (fx= flags 0) crc 0))
+                     legacy legacy (bytes-u32 1310725) name extra npy
+                     (if (fx= flags 0) ""
+                       (cat (if (fx= (fxand descriptor 1) 1) (bytes-u32 134695760) "")
+                            (bytes-u32 crc) (bytes-u64 size) (bytes-u64 size)))))
+         (central (cat "PK" (bytes-byte 1) (bytes-byte 2) (bytes-u32 2949165) (bytes-u32 flags) (bytes-u32 0)
+                       (bytes-u32 crc) (bytes-u32 size) (bytes-u32 size) (bytes-u32 5)
+                       (bytes-u32 0) (bytes-u32 0) (bytes-u32 0) (sub (bytes-u32 0) 0 2) name)))
+    (cat local central "PK" (bytes-byte 5) (bytes-byte 6) (bytes-u32 0) (bytes-u32 65537)
+         (bytes-u32 (len central)) (bytes-u32 (len local)) (sub (bytes-u32 4) 0 2) "test")))
+
+;; Ensure a NumPy-style local ZIP64 extra and both descriptor variants are accepted.
+(def- test-zip64 ((reg rt/VerbRegistry) (st rt/RtState) (path str) (variant i64)) -> i64 (!ffi !dyn !fs)
+  (write-file path (zip64-fixture variant (npy-fixture (dict-text "|u1" "False" "()") "x" 2 64)))
+  (check (list "x") (need (rt/verb-dispatch reg st "NPZ_LIST" (list path)) "ZIP64 local list") "ZIP64 names")
+  (check-tensor! st (need (rt/verb-dispatch reg st "NPZ_LOAD" (list path "x")) "ZIP64 local load") (rt/DT-U8) (list) "x"))
+
+;; A streamed member below 4 GiB keeps 32-bit central sizes, so only its local extra announces the wide descriptor.
+(def- test-zip64-streamed ((reg rt/VerbRegistry) (st rt/RtState) (path str)) -> i64 (!ffi !dyn !fs)
+  (test-zip64 reg st path 3)
+  (test-zip64 reg st path 4)
+  (let* ((npy (npy-fixture (dict-text "|u1" "False" "()") "x" 2 64)) (wire (zip64-fixture 3 npy))
+         (data-end (fx+ 55 (len npy))))
+    (check 0 (bytes-u32-at wire 22) "streamed local size placeholder")
+    (check 134695760 (bytes-u32-at wire data-end) "streamed descriptor signature")
+    (bad-zip reg st path (patch wire (fx+ data-end 12) (bytes-byte 1)) "high word of a wide descriptor")
+    (bad-zip reg st path (patch wire 35 (bytes-byte 2)) "wide descriptor without a ZIP64 extra")))
+
+;; CRC must cover the original bytes even when both swapping and transposing a ZIP member.
+(def- test-zip-transform ((reg rt/VerbRegistry) (st rt/RtState) (path str)) -> i64 (!ffi !dyn !fs)
+  (let* ((npy (npy-header-size (dict-text ">f2" "True" "(2,3)") "a1D4b2E5c3F6" 2 81))
+         (wire (zip64-fixture 1 npy)) (args (list path "x")))
+    (write-file path wire)
+    (check-tensor! st (need (rt/verb-dispatch reg st "NPZ_LOAD" args) "transformed NPZ")
+                  (rt/DT-F16) (list 2 3) "1a2b3c4D5E6F")
+    ;; Local header is 30 bytes, plus the 5-byte filename and the 20-byte ZIP64 extra.
+    (write-file path (patch wire (fx+ 55 (fx+ 12 81)) "z"))
+    (let ((r (rt/verb-dispatch reg st "NPZ_LOAD" args)))
+      (reject r "ERR_FORMAT" "transformed ZIP CRC mismatch")
+      (check "ZIP CRC mismatch" (rt/rterr-msg (cdr r)) "transformed ZIP CRC diagnostic"))))
+
+;; Encode one little-endian word for independently constructed archives.
+(def- bytes-u16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+;; Emit a ZIP64 central member and a ZIP64 EOCD independently of the production reader.
+(def- zip64-directory-fixture ((bad-field bool) (bad-locator bool)) -> str
+  (let* ((classic (zip64-fixture 1 (npy-fixture (dict-text "|u1" "False" "()") "x" 2 64)))
+         (end (fx- (len classic) 26))
+         (pos (bytes-u32-at classic (fx+ end 16))) (row (sub classic pos end))
+         (size (bytes-u32-at row 24)) (sentinel (bytes-u32 4294967295))
+         (central (cat (sub row 0 20) sentinel sentinel (sub row 28 30) (bytes-u16 32)
+                       (sub row 32 34) (bytes-u16 65535) (sub row 36 42) sentinel (sub row 46 (len row))
+                       (bytes-u16 1) (bytes-u16 28)
+                       (bytes-u64 (if bad-field 1152921504606846976 size)) (bytes-u64 size) (bytes-u64 0) (bytes-u32 0)))
+         (archive-end (fx+ pos (len central)))
+         (record (cat (bytes-u32 101075792) (bytes-u64 44) (bytes-u16 45) (bytes-u16 45)
+                       (bytes-u32 0) (bytes-u32 0) (bytes-u64 1) (bytes-u64 1)
+                       (bytes-u64 (len central)) (bytes-u64 pos)))
+         (locator (cat (bytes-u32 117853008) (bytes-u32 0) (bytes-u64 (if bad-locator (fx+ archive-end 1) archive-end))
+                        (bytes-u32 1))))
+    (cat (sub classic 0 pos) central record locator (bytes-u32 101010256) (bytes-u32 0)
+         sentinel sentinel sentinel (bytes-u16 0))))
+
+;; Cover central sentinel resolution, the actual 64-bit trailer, and failed bounds checks.
+(def- test-zip64-directory ((reg rt/VerbRegistry) (st rt/RtState) (path str)) -> i64 (!ffi !dyn !fs)
+  (write-file path (zip64-directory-fixture nil nil))
+  (check (list "x") (need (rt/verb-dispatch reg st "NPZ_LIST" (list path)) "ZIP64 directory list") "ZIP64 directory names")
+  (check-tensor! st (need (rt/verb-dispatch reg st "NPZ_LOAD" (list path "x")) "ZIP64 directory load") (rt/DT-U8) nil "x")
+  (bad-zip reg st path (zip64-directory-fixture t nil) "oversized ZIP64 central size")
+  (bad-zip reg st path (zip64-directory-fixture nil t) "misplaced ZIP64 end record"))
+
+;; Build a stored archive, verify order/contents and then mutate interior and directory fields.
+(def- test-archive ((reg rt/VerbRegistry) (st rt/RtState) (path str)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (let* ((raw (s/repeat (cat "npz" (bytes-byte 0) "!") 210000))
+         (a (rt/tensorslot-handle (source st (rt/DT-U8) (list (len raw)) raw)))
+         (z (rt/tensorslot-handle (source st (rt/DT-F16) (list 0 4) "")))
+         (second (cat "z" (bytes-byte 195) (bytes-byte 169))))
+    (check 0 (need (rt/verb-dispatch reg st "NPZ_SAVE" (list path)) "empty NPZ save") "saved empty archive")
+    (check (list) (need (rt/verb-dispatch reg st "NPZ_LIST" (list path)) "empty NPZ list") "no keys")
+    (check 2 (need (rt/verb-dispatch reg st "NPZ_SAVE" (list path "alpha" (str a) second (str z))) "NPZ_SAVE") "saved entries")
+    (check (list "alpha" second) (need (rt/verb-dispatch reg st "NPZ_LIST" (list path)) "NPZ_LIST") "key order")
+    (check-tensor! st (need (rt/verb-dispatch reg st "NPZ_LOAD" (list path second)) "load empty archive tensor") (rt/DT-F16) (list 0 4) "")
+    (let* ((before (check-tensor! st (need (rt/verb-dispatch reg st "NPZ_LOAD" (list path "alpha")) "load array from archive")
+                                 (rt/DT-U8) (list (len raw)) raw))
+           (wire (read-file path)) (n (len wire)) (dir (bytes-u32-at wire (fx- n 6)))
+           (second-dir (fx+ dir 55)) (first-data (fx+ 39 (fx+ 10 (bytes-u16-at wire 47)))))
+      (check 33639248 (bytes-u32-at wire dir) "central signature")
+      (check 67324752 (bytes-u32-at wire 0) "local signature")
+      (check (crc32-ieee-str 0 wire 39 (fx+ (fx- first-data 39) (len raw))) (bytes-u32-at wire 14) "stored IEEE CRC32")
+      (reject (rt/verb-dispatch reg st "NPZ_LOAD" (list path "missing")) "ERR_NOT_FOUND" "missing key")
+      (reject (rt/verb-dispatch reg st "NPZ_SAVE" (list path "alpha" (str a) "alpha" (str z))) "ERR_INVALID_ARG" "duplicate key save")
+      (reject (rt/verb-dispatch reg st "NPZ_SAVE" (list path "../a" (str a))) "ERR_INVALID_ARG" "unsafe key save")
+      (check t (equal wire (read-file path)) "failed ZIP save preserved existing file")
+      (write-file path (patch wire first-data "x"))
+      (let ((bad (rt/verb-dispatch reg st "NPZ_LOAD" (list path "alpha"))))
+        (reject bad "ERR_FORMAT" "CRC mismatch")
+        (check "ZIP CRC mismatch" (rt/rterr-msg (cdr bad)) "CRC error detail"))
+      (reject (rt/rt-tensor-get st (fx+ before 1)) "ERR_NOT_FOUND" "CRC failure reclaimed slot")
+      (bad-zip reg st path (patch (patch wire 30 "../ab.npy") (fx+ dir 46) "../ab.npy") "ZIP traversal")
+      (bad-zip reg st path (patch wire 30 "wrong.npy") "ZIP local/central name mismatch")
+      (bad-zip reg st path (patch wire (fx+ dir 10) (bytes-byte 8)) "compressed ZIP")
+      (bad-zip reg st path (patch wire (fx+ second-dir 42) (bytes-u32 0)) "aliased ZIP offsets")
+      (bad-zip reg st path (sub wire 0 (fx- n 1)) "truncated ZIP EOCD")
+      (let ((eocd (fx- n 22)))
+        (write-file path (cat (sub wire 0 dir) (sub wire second-dir eocd) (sub wire dir second-dir) (sub wire eocd n)))
+        (check (list second "alpha") (need (rt/verb-dispatch reg st "NPZ_LIST" (list path)) "reordered central directory")
+               "central order distinct from physical order")))
+    (need (rt/rt-tensor-free! st a) "free archive array")
+    (need (rt/rt-tensor-free! st z) "free archive empty")
+    0))
+
+;; Check the path/slot guards and prove that an invalid save leaves the old file intact.
+(def- test-io-errors ((reg rt/VerbRegistry) (st rt/RtState) (dir str) (path str)) -> i64 (!ffi !dyn !fs !fs-ro)
+  (let* ((slot (source st (rt/DT-BF16) (list) "xx")) (handle (rt/tensorslot-handle slot))
+         (fifo (cat dir "/fifo")))
+    (write-file path "keep me")
+    (reject (rt/verb-dispatch reg st "NPY_SAVE" (list path (str handle))) "ERR_DTYPE" "unsupported save dtype")
+    (reject (rt/verb-dispatch reg st "NPY_SAVE" (list path "99999")) "ERR_NOT_FOUND" "invalid handle")
+    (reject (rt/verb-dispatch reg st "NPY_SAVE" (list path (str handle) "4.0")) "ERR_INVALID_ARG" "invalid save version")
+    (reject (rt/verb-dispatch reg st "NPY_INFO" (list (cat path (bytes-byte 0) "tail"))) "ERR_INVALID_ARG" "embedded NUL")
+    (check "keep me" (read-file path) "failed NPY save preserved existing file")
+    (check 0 (c-mkfifo fifo 384) "create FIFO")
+    (reject (rt/verb-dispatch reg st "NPY_LOAD" (list fifo)) "ERR_IO" "reject FIFO without blocking")
+    (let* ((src (rt/tensorslot-handle (source st (rt/DT-U8) (list) "x")))
+           (target (cat dir "/target")))
+      (check 0 (c-mkdir target 448) "create destination directory")
+      (let ((files (s/sort-strings (sys-readdir dir))))
+        (reject (rt/verb-dispatch reg st "NPY_SAVE" (list target (str src))) "ERR_IO" "rename cannot replace a directory")
+        (reject (rt/verb-dispatch reg st "NPZ_SAVE" (list target "x" (str src))) "ERR_IO" "ZIP rename cannot replace a directory")
+        (check files (s/sort-strings (sys-readdir dir)) "publish failure cleaned temporary files"))
+      (need (rt/rt-tensor-free! st src) "free publish fixture"))
+    (need (rt/rt-tensor-free! st handle) "free unsupported dtype")
+    0))
+
+;; Run registry, round-trip, legacy/interchange and hostile-input cases in an owned directory.
+(def- suite ((dir str)) -> i64 (!ffi !dyn !io !fs !fs-ro)
+  (let* ((reg (npy/register-npy-verbs! (rt/verb-registry-new))) (st (rt/rt-state-new 1))
+         (npy-path (cat dir "/array.npy")) (zip-path (cat dir "/archive.npz")))
+    (check 6 (length (rt/verb-names reg)) "registered verb count")
+    (test-dtypes reg st npy-path)
+    (test-headers reg st npy-path)
+    (test-fortran reg st npy-path)
+    (test-endian reg st npy-path)
+    (test-archive reg st zip-path)
+    (test-zip-transform reg st zip-path)
+    (test-zip64 reg st zip-path 0)
+    (test-zip64 reg st zip-path 1)
+    (test-zip64 reg st zip-path 2)
+    (test-zip64-streamed reg st zip-path)
+    (test-zip64-directory reg st zip-path)
+    (test-io-errors reg st dir npy-path)
+    (rt/rt-state-destroy! st)
+    (print "PASS: NPY Fortran 2D/3D/8D, big-endian/native/byte-order-neutral dtypes, unaligned headers and transformed NPZ CRC")
+    (print "NPY/NPZ PASS: 10 NPY round trips, 14 malformed NPY cases, stored NPZ, 5 ZIP64 local variants and full ZIP64 directory")
+    0))
+
+;; Build and run as a native executable; errors are rethrown after fixture cleanup.
+(def main () -> i64 (!ffi !dyn !io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir-in "/tmp" "alien_ml_numpy" suite))

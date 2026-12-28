@@ -1,0 +1,242 @@
+;;; Build and run:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_io_safetensors_w4.aln \
+;;;     --link-exe /tmp/test_st_w4 --link-lib dl --link-lib pthread --link-lib m && /tmp/test_st_w4
+
+(import cpu.rt_iface :as rt)
+(import io.safetensors :as st)
+(import io.safetensors_w4 :as w4)
+(import ml.safetensors :as wire)
+(import sh :as sh)
+(import str :as s)
+
+;; One open-file registry and its host tensor state.
+(struct Env (reg rt/VerbRegistry) (state rt/RtState))
+
+;; Abort the native suite, not just the current assertion.
+(def- check! ((p bool) (label str)) -> bool
+  (if p t (error (cat "FAIL: " label))))
+
+;; Drive every request through the frozen dispatch API.
+(def- call! ((e Env) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch (env-reg e) (env-state e) verb args))
+
+;; Unwrap a runtime reply or surface its wire error.
+(def- want! ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat "FAIL: " label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Require the empty acknowledgement of a successful quantizing verb.
+(def- ack! ((e Env) (verb str) (args (list str))) -> bool (!ffi !dyn)
+  (check! (equal (want! (call! e verb args) verb) "") (cat verb " reply")))
+
+;; Check the code and a diagnostic fragment, without relying on a type trap.
+(def- refuse! ((e Env) (verb str) (args (list str)) (code str) (msg str)) -> bool (!ffi !dyn)
+  (let ((r (call! e verb args)) (label (cat verb " " (string-join args " "))))
+    (check! (eq (car r) 'err) (cat "accepted " label))
+    (check! (and (equal (rt/rterr-code (cdr r)) code) (s/contains (rt/rterr-msg (cdr r)) msg))
+            (cat label ": got " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Allocate a destination initialized with a marker that is not a normal quantized byte.
+(def- slot! ((e Env) (dt i64) (n i64)) -> str !ffi
+  (let ((x (want! (rt/rt-tensor-alloc! (env-state e) dt (list n) nil) "allocate slot")))
+    (rt/rt-memset (rt/tensorslot-host-ptr x) 205 (rt/tensorslot-nbytes x))
+    (str (rt/tensorslot-handle x))))
+
+;; Copy the small test destination for exact comparisons.
+(def- bytes-of ((e Env) (h str)) -> str !ffi
+  (let ((x (want! (rt/rt-tensor-get (env-state e) (int h)) "get slot")))
+    (ffi-read-str (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x))))
+
+;; The existing file verbs establish ownership of every fixture.
+(def- open! ((e Env) (verb str) (path str)) -> str (!ffi !dyn)
+  (car (s/split-ws (want! (call! e verb (list (wire/st-pct-encode path))) verb))))
+
+;; The synthetic row has a zero row and changes amplitude every 32 columns.
+(def- amp ((row i64) (col i64)) -> i64
+  (if (fx= row 1) 0 (fx* (fx+ row 1) (fx+ 1 (fx/ col 32)))))
+
+;; Values are binary fractions; the extrema fix the scale and the middle values exercise ties.
+(def- weight-ref ((row i64) (col i64)) -> f64
+  (let ((x (nth (fxand col 7) '(-7.0 7.0 -2.5 -1.5 -0.5 0.5 1.5 2.5))))
+    (f64* (f64 (amp row col)) x)))
+
+;; Encode exact source values in little-endian safetensors order.
+(def- raw-loop ((out !strbuf) (dt str) (i i64) (n i64)) -> str
+  (if (fx= i n)
+    (strbuf-to-str out)
+    (let (((x f64) (weight-ref (fx/ i 256) (fxmod i 256))))
+      (cond
+        ((equal dt "F32") (raw-loop (strbuf-push-u32! out (f64->f32-bits x)) dt (fx+ i 1) n))
+        ((equal dt "BF16") (raw-loop (strbuf-push-u16! out (fxshr (f64->f32-bits x) 16)) dt (fx+ i 1) n))
+        (t (raw-loop (strbuf-push-u16! out (f32->f16-bits x)) dt (fx+ i 1) n))))))
+
+;; Write via the client library's independent safetensors encoder.
+(def- fixture! ((path str) (entries (list any))) -> i64 (!fs !try)
+  (let ((r (wire/st-write-raw! path entries)))
+    (check! (eq (car r) 'ok) (cat "write " path))
+    (cdr r)))
+
+;; Extract the biased code from the row-major byte stream.
+(def- nibble ((bs str) (i i64)) -> i64
+  (fxand (fxshr (byte bs (fx/ i 2)) (fx* (fxand i 1) 4)) 15))
+
+;; Decode one W4T nibble by inverting the row/column-to-word permutation.
+(def- w4t-nibble ((bs str) (nc i64) (r i64) (c i64)) -> i64
+  (let* ((row-tile (fx/ r 8)) (col-tile (fx/ c 128)) (col-local (fxmod c 128))
+         (tile (fx+ (fx* row-tile (fx/ (fx+ nc 127) 128)) col-tile))
+         (lane (fx+ (fx* (fxmod r 8) 4) (fx/ (fxmod col-local 8) 2)))
+         (word (fx+ (fx* tile 128) (fx+ (fx* lane 4) (fx/ col-local 32))))
+         (shift (fx+ (fx* (fxand c 1) 16) (fx* (fx/ (fxmod c 32) 8) 4))))
+    (fxand (fxshr (bytes-u32-at bs (fx* word 4)) shift) 15)))
+
+;; Verify every real nibble and every physical pad nibble of the tiled output.
+(def- check-w4t! ((pk str) (cd str) (nr i64) (nc i64) (i i64) (pad-cols i64)) -> bool
+  (if (fx= i (fx* 2 (len pk)))
+    t
+    (let* ((r (fx/ i pad-cols)) (c (fxmod i pad-cols))
+           (want (if (and (fx< r nr) (fx< c nc)) (nibble cd (fx+ (fx* r nc) c)) 0)))
+      (check! (fx= (w4t-nibble pk nc r c) want) (cat "W4T code at " (str r) "," (str c)))
+      (check-w4t! pk cd nr nc (fx+ i 1) pad-cols))))
+
+;; Require exact analytical scales and dequantization within half a step for every element.
+(def- check-dequant! ((cd str) (sc str) (half bool) (g i64) (i i64)) -> bool
+  (if (fx= i (fx* 2 (len cd)))
+    t
+    (let* ((r (fx/ i 256)) (c (fxmod i 256)) (idx (fx/ i g))
+           ((scale f64) (if half (f16-bits->f32 (bytes-u16-at sc (fx* idx 2)))
+                          (f32-bits->f64 (bytes-u32-at sc (fx* idx 4)))))
+           ((value f64) (f64* (f64 (fx- (nibble cd i) 8)) scale))
+           ((want f64) (weight-ref r c)) ((bound f64) (f64* 0.5 scale)))
+      (check! (f64= scale (f64 (amp r (fx- (fx* (fx+ 1 (fx/ c g)) g) 1)))) "scale per group")
+      (check! (and (not (f64< value (f64- want bound))) (not (f64> value (f64+ want bound)))) "dequantization bound")
+      (if (fx= r 1) (check! (fx= (nibble cd i) 8) "zero row code") t)
+      (check-dequant! cd sc half g (fx+ i 1)))))
+
+;; Extract an independently concatenated row/column range in the output's element units.
+(def- crop ((bs str) (r i64) (nr i64) (stride i64) (c i64) (nc i64) (acc (list str))) -> str
+  (if (fx= nr 0)
+    (bytes-concat (reverse acc))
+    (let ((i (fx+ (fx* r stride) c)))
+      (crop bs (fx+ r 1) (fx- nr 1) stride c nc (cons (sub bs i (fx+ i nc)) acc)))))
+
+;; Full/slice parity, including the zero row, across all input dtypes, group sizes and scale widths.
+(def- quant-case! ((e Env) (f str) (name str) (g i64) (half bool)) -> bool (!ffi !dyn)
+  (let* ((dt (if half (rt/DT-F16) (rt/DT-F32))) (sz (rt/dtype-size dt)) (srow (fx* (fx/ 256 g) sz))
+         (pk (slot! e (rt/DT-U32) 512)) (sc (slot! e dt (fx/ 1024 g))) (cd (slot! e (rt/DT-U8) 512))
+         (ss (slot! e dt (fx/ 384 g))) (cs (slot! e (rt/DT-U32) 48)))
+    (ack! e "SAFETENSORS_LOAD_QUANT_W4" (list f pk sc cd (str g) name))
+    (ack! e "SAFETENSORS_LOAD_QUANT_W4_SLICE" (list f cs ss (str g) "1" "3" "128" "128" name))
+    (let ((coded (bytes-of e cd)) (scales (bytes-of e sc)))
+      (check-dequant! coded scales half g 0)
+      (if (fx= g 32) (check! (equal (sub coded 0 4) (bytes-u32 2861065969)) "ties to even and nibble order") t)
+      (check-w4t! (bytes-of e pk) coded 4 256 0 256)
+      (check! (equal (bytes-of e cs) (crop coded 1 3 128 64 64 nil)) "slice codes equal full crop")
+      (check! (equal (bytes-of e ss) (crop scales 1 3 srow (fx/ srow 2) (fx/ srow 2) nil)) "slice scales equal full crop"))))
+
+;; Exercise both scale dtypes for every group and input dtype.
+(def- matrix! ((e Env) (f str) (names (list str)) (groups (list i64))) -> bool (!ffi !dyn)
+  (cond
+    ((null names) t)
+    ((null groups) (matrix! e f (cdr names) (list 32 64 128)))
+    (t (quant-case! e f (car names) (car groups) nil)
+       (quant-case! e f (car names) (car groups) t)
+       (matrix! e f names (cdr groups)))))
+
+;; Exercise a fused request over an index, both window syntaxes, and optional row-major output.
+(def- fused! ((e Env) (f str)) -> bool (!ffi !dyn)
+  (let* ((pk (slot! e (rt/DT-U32) 256)) (sc (slot! e (rt/DT-F32) 10)) (cd (slot! e (rt/DT-U32) 40))
+         (ref (slot! e (rt/DT-U8) 128)) (rs (slot! e (rt/DT-F32) 8))
+         (name "b%20%40%20weight"))
+    (ack! e "ST_LOAD_QUANT_W4" (list f pk sc cd "32" "f@0:2:1:64" (cat name "@1:3:1:64")))
+    (ack! e "ST_LOAD_QUANT_W4_SLICE" (list f ref rs "32" "0" "4" "1" "64" "f"))
+    (let* ((full-cd (bytes-of e cd)) (full-sc (bytes-of e sc)) (full-pk (bytes-of e pk))
+           (ref-cd (bytes-of e ref)) (ref-sc (bytes-of e rs)))
+      (check! (equal full-cd (cat (sub ref-cd 0 64) (sub ref-cd 32 128))) "fused row order and non-aligned window")
+      (check! (equal full-sc (cat (sub ref-sc 0 16) (sub ref-sc 8 32))) "fused scale order")
+      (check-w4t! full-pk full-cd 5 64 0 128)
+      (ack! e "ST_LOAD_QUANT_W4" (list f pk sc "0" "32" "f@0:2:1:64" (cat name "@1:3:1:64")))
+      (check! (and (equal (bytes-of e pk) full-pk) (equal (bytes-of e sc) full-sc)) "optional codes parity"))))
+
+;; A wide slice crosses more than one column tile. Distinct last groups expose row/column offset mistakes.
+(def- wide! ((e Env) (path str)) -> bool (!ffi !dyn !fs !try)
+  (let* ((z (bytes-u32 0)) (zeros (strbuf-to-str (zero-words (strbuf-new 262144) 65536)))
+         (r1 (cat zeros (bytes-u32 1088421888) (sub zeros 0 120) z))
+         (r2 (cat zeros (bytes-u32 1096810496) (sub zeros 0 120) z))
+         (cd (slot! e (rt/DT-U8) 65568)) (sc (slot! e (rt/DT-F32) 4098)))
+    (fixture! path (list (list "wide" "F32" (list 3 65568) (cat r2 r1 r2))))
+    (let* ((f (open! e "ST_OPEN" path)))
+      (ack! e "ST_LOAD_QUANT_W4_SLICE" (list f cd sc "32" "1" "2" "0" "65568" "wide"))
+      (let ((codes (bytes-of e cd)) (scales (bytes-of e sc)))
+        (check! (and (fx= (byte codes 32767) 136) (fx= (byte codes 32768) 143)
+                     (fx= (byte codes 65551) 136) (fx= (byte codes 65552) 143)) "codes at both tile boundaries")
+        (check! (and (fx= (bytes-u32-at scales 8192) 1065353216) (fx= (bytes-u32-at scales 16388) 1073741824))
+                "scales at both tile boundaries"))
+      (ack! e "ST_CLOSE" (list f)))))
+
+;; Create zero-filled source blocks without repeated string concatenation.
+(def- zero-words ((out !strbuf) (n i64)) -> !strbuf
+  (if (fx= n 0) out (zero-words (strbuf-push-u32! out 0) (fx- n 1))))
+
+;; Validate refusals and show that a late failure never commits any destination bytes.
+(def- errors! ((e Env) (f str) (path str)) -> bool (!ffi !dyn !fs !fs-ro !try)
+  (let* ((verb "ST_LOAD_QUANT_W4") (sv "ST_LOAD_QUANT_W4_SLICE")
+         (pk (slot! e (rt/DT-U32) 512)) (sc (slot! e (rt/DT-F32) 32)) (cd (slot! e (rt/DT-U8) 512))
+         (p0 (bytes-of e pk)) (s0 (bytes-of e sc)) (c0 (bytes-of e cd)))
+    (refuse! e verb nil "ERR_PARSE" "expects a file id")
+    (refuse! e verb (list "999999") "ERR_INVALID_ARG" "file id")
+    (refuse! e verb (list f pk sc cd "32") "ERR_PARSE" "invalid arguments")
+    (refuse! e verb (list f pk sc cd "bogus" "f") "ERR_PARSE" "invalid arguments")
+    (refuse! e verb (list f pk sc cd "128" "missing") "ERR_NOT_FOUND" "not found")
+    (refuse! e verb (list f pk sc cd "128" "not-float") "ERR_INVALID_ARG" "2-D f32/bf16/f16")
+    (refuse! e verb (list f pk sc cd "128" "empty") "ERR_INVALID_ARG" "have rows")
+    (refuse! e verb (list f pk sc cd "128" "f" "f@0:1:0:128") "ERR_INVALID_ARG" "share K")
+    (refuse! e verb (list f pk sc cd "128" "f@0:1:0:96") "ERR_INVALID_ARG" "multiple")
+    (refuse! e verb (list f pk sc cd "16" "f") "ERR_INVALID_ARG" "invalid group")
+    (refuse! e verb (list f "0" sc cd "32" "f") "ERR_STALE_HANDLE" "invalid handle")
+    (refuse! e verb (list f pk sc "999999" "32" "f") "ERR_STALE_HANDLE" "invalid handle")
+    (refuse! e verb (list f pk cd "0" "32" "f") "ERR_INVALID_ARG" "dtype/size")
+    (let ((sc16 (slot! e (rt/DT-F16) 128)))
+      (refuse! e verb (list f pk sc16 pk "32" "f" "f" "f" "f") "ERR_INVALID_ARG" "overlap"))
+    (refuse! e sv (list f cd sc "32" "1" "0" "0" "256" "f") "ERR_INVALID_ARG" "geometry")
+    (refuse! e sv (list f cd sc "32" "3" "2" "0" "256" "f") "ERR_INVALID_ARG" "geometry")
+    (refuse! e sv (list f cd sc "32" "0" "4" "1" "256" "f") "ERR_INVALID_ARG" "geometry")
+    (refuse! e sv (list f cd sc "64" "0" "4" "0" "256" "f") "ERR_INVALID_ARG" "invalid codes/scales")
+    (refuse! e sv (list "999999" cd sc "32" "0" "4" "0" "256" "f") "ERR_INVALID_ARG" "file id")
+    (refuse! e verb (list f pk sc cd "32" "f@0:3:0:256" "nan") "ERR_INVALID_ARG" "non-finite")
+    ;; Leave the header and all bytes of the first tensor intact, but shrink the same open inode.
+    (write-file path (sub (read-file path) 0 5120))
+    (refuse! e sv (list f cd sc "32" "0" "4" "0" "256" "f") "ERR_IO" "truncated")
+    (check! (and (equal (bytes-of e pk) p0) (equal (bytes-of e sc) s0) (equal (bytes-of e cd) c0)) "error outputs unchanged")))
+
+;; Standalone compiled runner; register W4 on top of the existing safetensors registry.
+(def- suite! ((dir str)) -> i64 (!io !ffi !dyn !fs !fs-ro !try)
+  (let* ((cr (st/register-safetensors-context! (rt/verb-registry-new))) (base (cdr cr))
+         (e (make-env (w4/register-safetensors-w4-verbs! base) (rt/rt-state-new 1)))
+         (path (cat dir "/model.safetensors")) (other (cat dir "/other.safetensors"))
+         (index (cat dir "/index.json")) (bad (strbuf-to-str (zero-words (strbuf-push-u32! (strbuf-new 1024) 2143289344) 255))))
+    (check! (fx= (length (rt/verb-names (env-reg e))) (fx+ 4 (length (rt/verb-names base)))) "four new verbs")
+    (fixture! path (list (list "f" "F32" (list 4 256) (raw-loop (strbuf-new 4096) "F32" 0 1024))
+                        (list "h" "F16" (list 4 256) (raw-loop (strbuf-new 2048) "F16" 0 1024))
+                        (list "not-float" "U8" (list 1 1) "a") (list "empty" "F32" (list 0 256) "")
+                        (list "nan" "F32" (list 1 256) bad)))
+    (fixture! other (list (list "b @ weight" "BF16" (list 4 256) (raw-loop (strbuf-new 2048) "BF16" 0 1024))))
+    (write-file index "{\"weight_map\":{\"f\":\"model.safetensors\",\"h\":\"model.safetensors\",\"b @ weight\":\"other.safetensors\"}}")
+    (let ((f (open! e "ST_OPEN_INDEX" index)))
+      (matrix! e f (list "f" "h" "b%20%40%20weight") (list 32 64 128))
+      (print "[PASS] F32/BF16/F16, groups 32/64/128, F16/F32 scales, zero row, dequantization and slice parity")
+      (fused! e f)
+      (ack! e "ST_CLOSE" (list f)))
+    (wide! e (cat dir "/wide.safetensors"))
+    (print "[PASS] fused W4T, padding, optional codes, sharded index and bounded wide slices")
+    (let ((f (open! e "ST_OPEN" path)))
+      (errors! e f path)
+      (ack! e "ST_CLOSE" (list f)))
+    (st/safetensors-teardown! (car cr) (env-state e))
+    (rt/rt-state-destroy! (env-state e))
+    (print "[PASS] parse, geometry, handles, dtype/size, NaN, truncation and unchanged outputs")
+    (print "[PASS] test_io_safetensors_w4: all checks passed")
+    0))
+
+;; Always remove fixtures, including after an assertion aborts the suite.
+(def xa-cli-main () -> i64 (!io !ffi !dyn !fs !fs-ro !try !exec)
+  (sh/with-temp-dir-in "/tmp" "alien_ml_st_w4" suite!))

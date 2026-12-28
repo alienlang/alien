@@ -1,0 +1,337 @@
+;;; Host safetensors W4 loading. Register after the ST_* verbs, on the same registry.
+;;; Full:  fid packed scales codes|0 group name [name ...] -> ""
+;;; Slice: fid codes scales group r0 nr c0 nc name         -> ""
+;;; Full concatenates rows at a common width, optionally taking name@r0:nr:c0:nc windows.
+;;; The W4T destination is U32; row-major nibble codes can be U8 or legacy U32.
+;;; F16 scales round the same F32 scale used to choose codes; F32 scales store it directly.
+;;; The shared ST_LOAD_SLICE_INTO owns file I/O and counts each raw read tile in ST_STAT.
+
+(module io.safetensors_w4
+  (import cpu.rt_iface :as rt)
+  (import io.safetensors :as st)
+  (import common_util :as cu)
+  (import macros :as m)
+  (import str :as s)
+  (export register-safetensors-w4-verbs!)
+
+  ;; Runtime result, including errors forwarded from the open-file registry.
+  (type Res (pair sym any))
+
+  ;; A rectangle in source element coordinates.
+  (struct Window (r0 i64) (nr i64) (c0 i64) (nc i64))
+
+  ;; A validated rectangle, addressed by the original registry's file id and tensor index.
+  (struct Source (name str) (dtype i64) (win Window))
+
+  ;; A checked request with row-major codes/scales and optional W4T output.
+  (struct Plan (sources (list Source)) (rows i64) (cols i64) (group i64))
+
+  ;; Slots may be omitted only for the outputs optional in the particular wire verb.
+  (struct Target (packed (? rt/TensorSlot)) (scales rt/TensorSlot) (codes (? rt/TensorSlot)))
+
+  ;; Compressed staging addresses; scale width is the destination element size.
+  (struct Stage (codes i64) (scales i64) (scale-size i64))
+
+  ;; Dispatch to the same session that opened the file; do not reopen it by path.
+  (def- call-st ((reg rt/VerbRegistry) (state rt/RtState) (verb str) (args (list str))) -> Res (!ffi !dyn)
+    (rt/verb-dispatch reg state verb args))
+
+  ;; Return the wire code shared by geometry, dtype and destination validation errors.
+  (def- bad ((msg str)) -> Res (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; Accept the three group widths supported by the wire format.
+  (def- group-p ((g i64)) -> bool (or (fx= g 32) (fx= g 64) (fx= g 128)))
+
+  ;; Parse the first n unsigned arguments; the caller handles trailing tensor names.
+  (def- uints ((args (list str)) (n i64) (acc (list i64)) (verb str)) -> Res
+    (if (fx= n 0)
+      (rt/ok-val (reverse acc))
+      (let ((r (rt/arg-u64 args 0 "W4 argument")))
+        (if (eq (car r) 'err)
+          (rt/err-val "ERR_PARSE" (cat verb ": invalid arguments"))
+          (uints (cdr args) (fx- n 1) (cons (cdr r) acc) verb)))))
+
+  ;; Recognize a numeric suffix, not literal or percent-encoded '@' in a name.
+  (def- source-token ((tok str)) -> (pair str (? Window))
+    (let* ((p (bytes-find-byte tok 0 64))
+           (parts (if (fx> p 0) (s/split-char (sub tok (fx+ p 1) (len tok)) ":") nil))
+           (r (if (fx= (length parts) 4) (uints parts 4 nil "W4 window") nil)))
+      (if (and r (eq (car r) 'ok))
+        (let ((xs (cdr r)))
+          (cons (sub tok 0 p) (make-window (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs))))
+        (cons tok nil))))
+
+  ;; Check a positive rectangular extent without adding possibly oversized wire coordinates.
+  (def- fits-p ((w Window) (rows i64) (cols i64)) -> bool
+    (and (fx> (window-nr w) 0) (fx> (window-nc w) 0)
+         (fx<= (window-r0 w) rows) (fx<= (window-nr w) (fx- rows (window-r0 w)))
+         (fx<= (window-c0 w) cols) (fx<= (window-nc w) (fx- cols (window-c0 w)))))
+
+  ;; Validate dtype, rank and bounds against the registry's trusted metadata.
+  (def- source ((reg rt/VerbRegistry) (state rt/RtState) (fid str) (name str) (win (? Window))) -> Res (!ffi !dyn)
+    (m/let-ok ((info (call-st reg state "ST_INFO" (list fid name))))
+      (let* ((xs (s/split-ws info)) (dt (rt/dtype-from-str (nth 1 xs))))
+        (if (not (and (equal (nth 2 xs) "2") (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-BF16)) (fx= dt (rt/DT-F16)))))
+          (bad "tensor must be a 2-D f32/bf16/f16 matrix")
+          (m/let-ok ((dims (rt/arg-shape xs 3 "source shape")))
+            (let* ((rows (car dims)) (cols (nth 1 dims))
+                   (w (if (null win) (make-window 0 rows 0 cols) win)))
+              (cond
+                ((and (null win) (fx= rows 0)) (bad "tensors must share K and have rows"))
+                ((not (fits-p w rows cols)) (bad "invalid W4 slice geometry"))
+                (t (rt/ok-val (make-source (cat "#" (car xs)) dt w))))))))))
+
+  ;; Check shared K and total N before multiplying dimensions or allocating output storage.
+  (def- full-plan ((reg rt/VerbRegistry) (state rt/RtState) (fid str) (names (list str))
+                   (g i64) (rows i64) (cols i64) (acc (list Source))) -> Res (!ffi !dyn)
+    (if (null names)
+      (rt/ok-val (make-plan (reverse acc) rows cols g))
+      (let ((tok (source-token (car names))))
+        (m/let-ok ((x (source reg state fid (car tok) (cdr tok))))
+          (let* ((w (source-win x)) (nc (window-nc w)) (nr (window-nr w)))
+            (cond
+              ((and (fx> cols 0) (not (fx= cols nc))) (bad "tensors must share K and have rows"))
+              ((fx>= nr (fx- 2147483648 rows)) (bad "total rows N must stay below 2^31"))
+              ((or (fx>= nc 2147483648) (not (fx= (fxmod nc g) 0)))
+               (bad "K must be a positive multiple of the group size and below 2^31"))
+              (t (full-plan reg state fid (cdr names) g (fx+ rows nr) nc (cons x acc)))))))))
+
+  ;; Unlike a fused request, a slice writes one rectangle starting at output row and column zero.
+  (def- slice-plan ((reg rt/VerbRegistry) (state rt/RtState) (fid str) (name str) (w Window) (g i64)) -> Res (!ffi !dyn)
+    (m/let-ok ((x (source reg state fid name w)))
+      (let ((nr (window-nr w)) (nc (window-nc w)))
+        (if (or (fx>= nr 2147483648) (fx>= nc 2147483648) (not (fx= (fxmod nc g) 0)))
+          (bad "invalid W4 slice geometry")
+          (rt/ok-val (make-plan (list x) nr nc g))))))
+
+  ;; Resolve an output only if it is a live writable host allocation.
+  (def- slot ((state rt/RtState) (h i64) (optional bool)) -> Res !ffi
+    (if (and optional (fx= h 0))
+      (rt/ok-val nil)
+      (let ((r (rt/rt-tensor-get state h)))
+        (cond
+          ((eq (car r) 'err) (rt/err-val "ERR_STALE_HANDLE" "invalid handle"))
+          ((rt/tensorslot-is-cuda (cdr r)) (rt/err-val "ERR_UNSUPPORTED" "device tensors need the CUDA runtime"))
+          ((fx= (rt/tensorslot-host-ptr (cdr r)) 0) (bad "invalid quant target"))
+          (t r)))))
+
+  ;; Output counts below use division before multiplication, even for very large fused shapes.
+  (def- code-bytes ((p Plan)) -> i64 (fx* (plan-rows p) (fx/ (plan-cols p) 2)))
+
+  ;; W4T pads to 16 rows and 128 columns and stores four bytes per word.
+  (def- packed-words ((p Plan)) -> i64
+    (fx* 256 (fx* (fx/ (fx+ (plan-rows p) 15) 16) (fx/ (fx+ (plan-cols p) 127) 128))))
+
+  ;; Scale elements are row-major, one per group.
+  (def- scale-count ((p Plan)) -> i64 (fx* (plan-rows p) (fx/ (plan-cols p) (plan-group p))))
+
+  ;; Refuse overlapping destinations, including slots that alias the same native mapping.
+  (def- overlap-p ((a (? rt/TensorSlot)) (b (? rt/TensorSlot))) -> bool
+    (and (not (null a)) (not (null b))
+         (let ((ap (rt/tensorslot-host-ptr a)) (bp (rt/tensorslot-host-ptr b)))
+           (if (fx<= ap bp) (fx< (fx- bp ap) (rt/tensorslot-nbytes a))
+             (fx< (fx- ap bp) (rt/tensorslot-nbytes b))))))
+
+  ;; Both codes dtypes are the same little-endian nibble stream, with exact byte length.
+  (def- codes-fit-p ((x rt/TensorSlot) (n i64)) -> bool
+    (let ((dt (rt/tensorslot-dtype x)))
+      (and (or (fx= dt (rt/DT-U8)) (fx= dt (rt/DT-U32))) (fx= (rt/tensorslot-nbytes x) n))))
+
+  ;; Validate all sizes and types before touching a destination or reading any weights.
+  (def- check-target ((dst Target) (p Plan)) -> Res
+    (let* ((pk (target-packed dst)) (sc (target-scales dst)) (cd (target-codes dst))
+           (dt (rt/tensorslot-dtype sc)))
+      (cond
+        ((or (and pk (or (not (fx= (rt/tensorslot-dtype pk) (rt/DT-U32)))
+                         (not (fx= (rt/tensorslot-numel pk) (packed-words p)))))
+             (and cd (not (codes-fit-p cd (code-bytes p))))
+             (not (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F16))))
+             (not (fx= (rt/tensorslot-numel sc) (scale-count p))))
+         (bad (if pk "invalid quant target: packed, codes or scales dtype/size" "invalid codes/scales dtype or size")))
+        ((or (overlap-p pk sc) (overlap-p pk cd) (overlap-p cd sc)) (bad "quantization destinations overlap"))
+        (t (rt/ok-val dst)))))
+
+  ;; Widen a raw IEEE value directly from the input chunk, without building an F32 tensor.
+  (def- weight ((ptr i64) (i i64) (dt i64)) -> f64 !ffi
+    (cond
+      ((fx= dt (rt/DT-F32)) (ffi-read-f32 ptr (fx* i 4)))
+      ((fx= dt (rt/DT-BF16)) (f32-bits->f64 (fxshl (ffi-read-u16 ptr (fx* i 2)) 16)))
+      (t (f16-bits->f32 (ffi-read-u16 ptr (fx* i 2))))))
+
+  ;; Reduce a finite group's absolute maximum; return a negative sentinel on NaN or infinity.
+  (def- amax ((ptr i64) (dt i64) (i i64) (end i64) (best f64)) -> f64 !ffi
+    (if (fx= i end)
+      best
+      (let* (((w f64) (weight ptr i dt)) ((a f64) (if (f64< w 0.0) (f64- 0.0 w) w)))
+        (if (f64= (f64- w w) 0.0)
+          (amax ptr dt (fx+ i 1) end (if (f64> a best) a best))
+          -1.0))))
+
+  ;; Divide in binary32, round to nearest even, clamp to signed INT4 and bias by 8.
+  (def- code ((w f64) (scale f64)) -> i64
+    (if (f64= scale 0.0)
+      8
+      (let (((q f64) (f32-round (f64/ w scale))))
+        (cond
+          ((not (f64> q -8.0)) 0)
+          ((not (f64< q 7.0)) 15)
+          (t (let* ((floor (f64->int (f64-floor q))) ((frac f64) (f64- q (f64 floor))))
+               (fx+ (fx+ 8 floor) (if (or (f64> frac 0.5) (and (f64= frac 0.5) (fx= (fxand floor 1) 1))) 1 0))))))))
+
+  ;; Emit pairs of codes with the even element in the low nibble.
+  (def- encode-group! ((src i64) (dt i64) (i i64) (end i64) (sc f64) (dst i64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (let ((lo (code (weight src i dt) sc)) (hi (code (weight src (fx+ i 1) dt) sc)))
+        (ffi-write-u8 dst 0 (fxor lo (fxshl hi 4)))
+        (encode-group! src dt (fx+ i 2) end sc (fx+ dst 1)))))
+
+  ;; Encode the tile one group at a time, scattering rows to their final row-major staging offsets.
+  (def- quant-tile! ((src i64) (dt i64) (width i64) (n i64) (p Plan) (out Stage)
+                     (base i64) (i i64) (j i64)) -> Res !ffi
+    (if (fx= i n)
+      (rt/ok-val "")
+      (let* ((g (plan-group p)) (end (fx+ i g)) ((mx f64) (amax src dt i end 0.0)))
+        (if (f64< mx 0.0)
+          (bad "non-finite weights found while quantizing")
+          (let* (((sc f64) (f32-round (f64/ mx 7.0))) (sz (stage-scale-size out))
+                 (half (if (fx= sz 2) (f32->f16-bits sc) 0)) (o (fx+ base j)))
+            (if (fx= half 31744)
+              (bad "group scale overflows f16; use f32 scales")
+              (progn
+                (if (fx= sz 2)
+                  (ffi-write-u16 (stage-scales out) (fx* (fx/ o g) 2) half)
+                  (ffi-write-f32 (stage-scales out) (fx* (fx/ o g) 4) sc))
+                (encode-group! src dt i end sc (fx+ (stage-codes out) (fx/ o 2)))
+                (if (fx= (fx+ j g) width)
+                  (quant-tile! src dt width n p out (fx+ base (plan-cols p)) end 0)
+                  (quant-tile! src dt width n p out base end (fx+ j g))))))))))
+
+  ;; Read a rectangle using the existing confined loader. Each raw tile has at most 65536 elements.
+  ;; If a row is wider, cut it on a group boundary; for narrower rows read several at once.
+  (def- load-tiles! ((reg rt/VerbRegistry) (state rt/RtState) (fid str) (x Source)
+                     (p Plan) (out Stage) (raw rt/TensorSlot) (out-row i64)
+                     (r i64) (c i64) (wide i64) (tall i64)) -> Res (!ffi !dyn)
+    (let ((w (source-win x)))
+      (if (fx= r (window-nr w))
+        (rt/ok-val "")
+        (let* ((nr (cu/imin tall (fx- (window-nr w) r))) (nc (cu/imin wide (fx- (window-nc w) c)))
+               (r0 (fx+ (window-r0 w) r)) (c0 (fx+ (window-c0 w) c))
+               (base (fx+ (fx* (fx+ out-row r) (plan-cols p)) c)))
+          (m/let-ok ((_read (call-st reg state "ST_LOAD_SLICE_INTO"
+                              (list fid (source-name x) (str (rt/tensorslot-handle raw))
+                                    (str r0) (str nr) (str c0) (str nc))))
+                     (_quant (quant-tile! (rt/tensorslot-host-ptr raw) (source-dtype x) nc (fx* nr nc) p out base 0 0)))
+            (if (fx= (fx+ c nc) (window-nc w))
+              (load-tiles! reg state fid x p out raw out-row (fx+ r nr) 0 wide tall)
+              (load-tiles! reg state fid x p out raw out-row r (fx+ c nc) wide tall)))))))
+
+  ;; Scope the raw tile slot to this source, releasing it on success or error.
+  (def- load-source! ((reg rt/VerbRegistry) (state rt/RtState) (fid str) (x Source)
+                      (p Plan) (out Stage) (row i64)) -> Res (!ffi !dyn)
+    (let* ((wide (cu/imin 65536 (plan-cols p))) (tall (cu/imin (window-nr (source-win x)) (fx/ 65536 wide))))
+      (m/let-ok ((raw (rt/rt-tensor-alloc! state (source-dtype x) (list (fx* tall wide)) nil)))
+        (let ((r (load-tiles! reg state fid x p out raw row 0 0 wide tall)))
+          (rt/rt-tensor-free! state (rt/tensorslot-handle raw))
+          r))))
+
+  ;; Stream each source in token order into the concatenated compressed staging buffers.
+  (def- load-sources! ((reg rt/VerbRegistry) (state rt/RtState) (fid str) (p Plan) (out Stage)
+                       (xs (list Source)) (row i64)) -> Res (!ffi !dyn)
+    (if (null xs)
+      (rt/ok-val "")
+      (m/let-ok ((_load (load-source! reg state fid (car xs) p out row)))
+        (load-sources! reg state fid p out (cdr xs) (fx+ row (window-nr (source-win (car xs))))))))
+
+  ;; W4T interleaves four column pairs eight columns apart. Bits 0..15 hold the even columns,
+  ;; bits 16..31 the odd columns. Out-of-range columns and rows are padded with code 0.
+  (def- w4t-word ((src i64) (off i64) (stop i64) (i i64) (acc i64)) -> i64 !ffi
+    (if (or (fx= i 4) (fx>= off stop))
+      acc
+      (let* ((b (ffi-read-u8 src off)) (sh (fx* i 4))
+             (pair (fxor (fxand b 15) (fxshl (fxshr b 4) 16))))
+        (w4t-word src (fx+ off 4) stop (fx+ i 1) (fxor acc (fxshl pair sh))))))
+
+  ;; Write W4T words in [row/8, column/128, lane, word] order, including the padded area.
+  (def- pack-w4t! ((src i64) (dst i64) (rows i64) (cols i64) (tiles i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (let* ((tile (fxshr i 7)) (lane (fxand (fxshr i 2) 31))
+             (row (fx+ (fx* (fx/ tile tiles) 8) (fxshr lane 2)))
+             (col (fx+ (fx* (fxmod tile tiles) 64) (fx+ (fx* (fxand i 3) 16) (fxand lane 3))))
+             (start (fx* row cols))
+             (word (if (fx< row rows) (w4t-word src (fx+ start col) (fx+ start cols) 0 0) 0)))
+        (ffi-write-i32 dst (fx* i 4) word)
+        (pack-w4t! src dst rows cols tiles (fx+ i 1) end))))
+
+  ;; Commit only after every source has been read and checked; staging never holds expanded weights.
+  (def- publish! ((dst Target) (p Plan) (out Stage)) -> Res !ffi
+    (let ((pk (target-packed dst)) (cd (target-codes dst)) (sc (target-scales dst)))
+      (if pk (pack-w4t! (stage-codes out) (rt/tensorslot-host-ptr pk) (plan-rows p) (fx/ (plan-cols p) 2)
+                        (fx/ (fx+ (plan-cols p) 127) 128) 0 (packed-words p)) 0)
+      (if cd (rt/rt-memcpy (rt/tensorslot-host-ptr cd) (stage-codes out) (code-bytes p)) 0)
+      (rt/rt-memcpy (rt/tensorslot-host-ptr sc) (stage-scales out) (rt/tensorslot-nbytes sc))
+      (rt/ok-val "")))
+
+  ;; Stage just the two compressed outputs, preserving live destinations on a late read/numeric failure.
+  (def- run! ((reg rt/VerbRegistry) (state rt/RtState) (fid str) (p Plan) (dst Target)) -> Res (!ffi !dyn)
+    (if (fx> (plan-rows p) (fx/ 1152921504606846975 (plan-cols p)))
+      (bad "quantized shape overflows runtime indexing")
+      (run-checked! reg state fid p dst)))
+
+  ;; The flat element count now fits every accumulation and output-offset calculation.
+  (def- run-checked! ((reg rt/VerbRegistry) (state rt/RtState) (fid str) (p Plan) (dst Target)) -> Res (!ffi !dyn)
+    (m/let-ok ((_valid (check-target dst p)) (codes (rt/rt-host-alloc! state (code-bytes p))))
+      (let ((r (m/let-ok ((scales (rt/rt-host-alloc! state (rt/tensorslot-nbytes (target-scales dst)))))
+                 (let* ((out (make-stage codes scales (rt/dtype-size (rt/tensorslot-dtype (target-scales dst)))))
+                        (res (m/let-ok ((_loaded (load-sources! reg state fid p out (plan-sources p) 0)))
+                               (publish! dst p out))))
+                   (rt/rt-host-free! state scales)
+                   res))))
+        (rt/rt-host-free! state codes)
+        r)))
+
+  ;; Match the wire dispatcher's file ID check before parsing the rest of a request.
+  (def- check-file ((reg rt/VerbRegistry) (state rt/RtState) (args (list str)) (verb str)) -> Res (!ffi !dyn)
+    (if (null args)
+      (rt/err-val "ERR_PARSE" (cat verb " expects a file id"))
+      (call-st reg state "ST_LIST" (list (car args) "0" "0"))))
+
+  ;; Parse and execute the full W4 request, including optional row-major codes.
+  (def- full! ((reg rt/VerbRegistry) (state rt/RtState) (args (list str))) -> Res (!ffi !dyn)
+    (let ((n (length args)) (verb "SAFETENSORS_LOAD_QUANT_W4"))
+      (m/let-ok ((_file (check-file reg state args verb)))
+        (if (fx< n 6)
+          (rt/err-val "ERR_PARSE" (cat verb ": invalid arguments"))
+          (m/let-ok ((xs (uints (cdr args) 4 nil verb))
+                     (pk (slot state (nth 0 xs) nil)) (sc (slot state (nth 1 xs) nil))
+                     (cd (slot state (nth 2 xs) t)))
+            (let ((g (nth 3 xs)) (fid (car args)))
+              (if (or (fx> n 69) (not (group-p g)))
+                (bad "invalid group or tensor count for SAFETENSORS_LOAD_QUANT_W4")
+                (m/let-ok ((p (full-plan reg state fid (cdr (cdr (cdr (cdr (cdr args))))) g 0 0 nil)))
+                  (run! reg state fid p (make-target pk sc cd))))))))))
+
+  ;; Parse and execute the sliced W4 request; its codes and scales slots are both mandatory.
+  (def- slice! ((reg rt/VerbRegistry) (state rt/RtState) (args (list str))) -> Res (!ffi !dyn)
+    (let ((verb "SAFETENSORS_LOAD_QUANT_W4_SLICE"))
+      (m/let-ok ((_file (check-file reg state args verb)))
+        (if (not (fx= (length args) 9))
+          (rt/err-val "ERR_PARSE" (cat verb ": invalid arguments"))
+          (m/let-ok ((xs (uints (cdr args) 7 nil verb))
+                     (cd (slot state (nth 0 xs) nil)) (sc (slot state (nth 1 xs) nil)))
+            (let ((g (nth 2 xs)) (fid (car args)) (w (make-window (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs))))
+              (if (not (group-p g))
+                (bad "group must be 32, 64 or 128")
+                (m/let-ok ((p (slice-plan reg state fid (nth 8 args) w g)))
+                  (run! reg state fid p (make-target nil sc cd))))))))))
+
+  ;; Both aliases capture the existing ST_* registry, so file IDs, shards and teardown are shared.
+  (def register-safetensors-w4-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let ((full (lambda ((state rt/RtState) (args (list str))) (full! reg state args)))
+          (slice (lambda ((state rt/RtState) (args (list str))) (slice! reg state args))))
+      (m/-> reg
+          (rt/verb-register! "ST_LOAD_QUANT_W4" full)
+          (rt/verb-register! "SAFETENSORS_LOAD_QUANT_W4" full)
+          (rt/verb-register! "ST_LOAD_QUANT_W4_SLICE" slice)
+          (rt/verb-register! "SAFETENSORS_LOAD_QUANT_W4_SLICE" slice)))))

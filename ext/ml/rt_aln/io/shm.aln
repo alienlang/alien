@@ -1,0 +1,243 @@
+;;; Linux POSIX tensor segments, not the daemon's shared-memory RPC ring.
+;;; SHM_CREATE name capacity and SHM_ATTACH name return session-local segment IDs.
+;;; SHM_EXPORT id tensor copies into a segment; SHM_IMPORT id returns an owning tensor slot.
+;;; SHM_CLOSE id drops a mapping; SHM_UNLINK name removes the name, not existing mappings.
+;;; Serialize operations on each RtState and call shm-close-all! before destroying it.
+(module io.shm
+  (import cpu.rt_iface :as rt)
+  (import io.bulk_io :as bulk)
+  (import str :as s)
+  (export register-shm-verbs! shm-name-valid? shm-close-all!)
+
+  (extern-c sh-open "shm_open" ((name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c sh-unlink "shm_unlink" ((name c-str)) -> i32)
+  (extern-c sh-truncate "ftruncate" ((fd i32) (size i64)) -> i32)
+  (extern-c sh-seek "lseek" ((fd i32) (offset i64) (whence i32)) -> i64)
+  (extern-c sh-close "close" ((fd i32)) -> i32)
+  (extern-c sh-lock "flock" ((fd i32) (op i32)) -> i32)
+  (extern-c sh-errno "__errno_location" () -> c-ptr)
+
+  ;; SHM segment ledger anchor in the reserved IO region of the RtState header.
+  (def- list-anchor () -> i64 200)
+  ;; Entries contain next, ID, fd and length. No memory mapping is needed for fd I/O.
+  (def- entry-size () -> i64 32)
+  ;; Header: magic, dtype, rank, nbytes, shape[8], reserved padding, then payload.
+  (def- header-size () -> i64 128)
+  ;; Limit sparse segments and allocations even when a peer controls the header.
+  (def- max-payload () -> i64 1073741824)
+  ;; ASHM1, encoded as a native little-endian word on the Linux CPU targets.
+  (def- tensor-magic () -> i64 211749983041)
+
+  ;; The suffix is deliberately narrower than POSIX: ASCII letters, digits, '_' and '-'.
+  (def- name-suffix? ((name str) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+        (let ((b (byte name i)))
+          (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                   (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 45))
+               (name-suffix? name (fx+ i 1) n)))))
+
+  ;; Reject embedded separators, NULs, ambiguous names, and names outside our namespace.
+  (def shm-name-valid? ((name str)) -> bool
+    (let ((n (len name)))
+      (and (fx> n 10) (fx<= n 255) (s/starts-with name "/alien_ml_") (name-suffix? name 10 n))))
+
+  ;; Only tracked mappings may be addressed by a verb; IDs are never file descriptors or pointers.
+  (def- locate ((link int) (id i64)) -> int !ffi
+    (let ((p (ffi-read-ptr link 0)))
+      (cond ((= p 0) 0) ((fx= (ffi-read-i64-fx p 8) id) link) (t (locate p id)))))
+
+  ;; Resolve a session-owned mapping ID without exposing the native entry.
+  (def- find-entry ((st rt/RtState) (id i64)) -> int !ffi
+    (let ((link (locate (ffi-ptr-add (rt/rtstate-raw st) (list-anchor)) id)))
+      (if (= link 0) 0 (ffi-read-ptr link 0))))
+
+  ;; Cap the count and aggregate payload budget, including attached segments.
+  (def- room? ((entry int) (left i64) (budget i64)) -> bool !ffi
+    (and (fx>= budget 0) (fx> left 0)
+         (or (= entry 0)
+             (room? (ffi-read-ptr entry 0) (fx- left 1)
+                    (fx- budget (fx- (ffi-read-i64-fx entry 24) (header-size)))))))
+
+  ;; Track the fd alone. On failure it still belongs to the caller.
+  (def- track-fd! ((st rt/RtState) (fd i64) (size i64)) -> (pair sym any) (!ffi !try)
+    (let* ((raw (rt/rtstate-raw st)) (head (ffi-read-ptr raw (list-anchor))))
+      (if (not (room? head 64 (fx- (max-payload) (fx- size (header-size)))))
+        (rt/err-val "ERR_LIMIT" "shared memory segment or aggregate capacity limit reached")
+        (let ((r (xa-try (lambda () (rt/rt-next-handle! st)))))
+          (if (not (eq (at r 0) 'ok)) (rt/err-val "ERR_LIMIT" "shared memory handle allocation failed")
+            (let ((id (at r 1)) (entry (ffi-alloc-buf (entry-size))))
+              (if (= entry 0) (rt/err-val "ERR_OOM" "shared memory entry allocation failed")
+                (progn
+                  (ffi-write-ptr entry 0 head)
+                  (ffi-write-i64 entry 8 id)
+                  (ffi-write-i64 entry 16 fd)
+                  (ffi-write-i64 entry 24 size)
+                  (ffi-write-ptr raw (list-anchor) entry)
+                  (rt/ok-val id)))))))))
+
+  ;; Create exclusively with mode 0600 and remove a partially created name on any failure.
+  (def- create! ((st rt/RtState) (name str) (capacity i64)) -> (pair sym any) (!ffi !try)
+    (if (fx> capacity (max-payload))
+      (rt/err-val "ERR_INVALID_ARG" "shared memory capacity exceeds limit")
+      (let ((fd (sh-open name 524482 384)) (size (fx+ (header-size) capacity)))
+        (if (fx< fd 0)
+          (rt/err-val "ERR_IO" "cannot create shared memory")
+          (let ((r (if (fx= (sh-truncate fd size) 0) (track-fd! st fd size)
+                     (rt/err-val "ERR_IO" "cannot size shared memory"))))
+            (if (eq (car r) 'err) (progn (sh-close fd) (sh-unlink name)) 0)
+            r)))))
+
+  ;; Attach independently by name. A legitimately sized segment may not yet contain a tensor.
+  (def- attach! ((st rt/RtState) (name str)) -> (pair sym any) (!ffi !try)
+    (let ((fd (sh-open name 524290 0)))
+      (if (fx< fd 0)
+        (rt/err-val "ERR_IO" "cannot attach shared memory")
+        (let* ((size (sh-seek fd 0 2))
+               (r (if (and (>= size (header-size)) (<= size (fx+ (header-size) (max-payload))))
+                    (track-fd! st fd size) (rt/err-val "ERR_IO" "invalid shared memory size"))))
+          (if (eq (car r) 'err) (sh-close fd) 0)
+          r))))
+
+  ;; Close one tracked fd. The POSIX name has an independent lifetime.
+  (def- close-entry! ((link int)) -> (pair sym any) !ffi
+    (let* ((p (ffi-read-ptr link 0)) (closed (sh-close (ffi-read-i64-fx p 16))))
+      (ffi-write-ptr link 0 (ffi-read-ptr p 0))
+      (ffi-free-buf p (entry-size))
+      (if (fx= closed 0) (rt/ok-val 0) (rt/err-val "ERR_IO" "cannot close shared memory"))))
+
+  ;; Run before destroying RtState to close outstanding mappings. Names are explicitly unlinked.
+  (def shm-close-all! ((st rt/RtState)) -> i64 !ffi
+    (let ((link (ffi-ptr-add (rt/rtstate-raw st) (list-anchor))))
+      (if (= (ffi-read-ptr link 0) 0)
+        0
+        (progn (close-entry! link) (shm-close-all! st)))))
+
+  ;; Copy shape words into a private header before publishing it under the segment lock.
+  (def- write-shape! ((p int) (off i64) (xs (list i64))) -> i64 !ffi
+    (if (null xs) 0
+      (progn (ffi-write-i64 p off (car xs)) (write-shape! p (fx+ off 8) (cdr xs)))))
+
+  ;; Read signed words without truncating corrupted dimensions into valid fixnums.
+  (def- read-shape ((p int) (rank i64) (acc (list i64))) -> (pair sym any) !ffi
+    (if (fx= rank 0) (rt/ok-val acc)
+      (let ((d (ffi-read-i64 p (fx+ 24 (fx* rank 8)))))
+        (if (and (fixnump d) (>= d 0)) (read-shape p (fx- rank 1) (cons d acc))
+          (rt/err-val "ERR_SHAPE" "invalid shared tensor dimension")))))
+
+  ;; Use bounded pread/pwrite for verb data: a peer truncating its POSIX object cannot SIGBUS us.
+  ;; Publish the header last and leave the segment unpublished if the data write is short.
+  (def- write-tensor! ((fd i64) (header i64) (slot rt/TensorSlot)) -> (pair sym any) !ffi
+    (let* ((nb (rt/tensorslot-nbytes slot)) (shape (rt/tensorslot-shape slot)))
+      (ffi-memset header 0 (header-size))
+      (if (and (bulk/pwrite-native-exact! fd header 0 8)
+               (bulk/pwrite-native-exact! fd (rt/tensorslot-host-ptr slot) (header-size) nb))
+        (progn
+          (ffi-write-i64 header 8 (rt/tensorslot-dtype slot))
+          (ffi-write-i64 header 16 (length shape))
+          (ffi-write-i64 header 24 nb)
+          (write-shape! header 32 shape)
+          (if (bulk/pwrite-native-exact! fd (fx+ header 8) 8 (fx- (header-size) 8))
+            (progn
+              (ffi-write-i64 header 0 (tensor-magic))
+              (if (bulk/pwrite-native-exact! fd header 0 8) (rt/ok-val nb)
+                (progn (ffi-write-i64 header 0 0) (bulk/pwrite-native-exact! fd header 0 8)
+                       (rt/err-val "ERR_IO" "cannot publish shared tensor magic"))))
+            (rt/err-val "ERR_IO" "cannot publish shared tensor header")))
+        (rt/err-val "ERR_IO" "cannot write shared tensor payload"))))
+
+  ;; Allocate only after the metadata is bounded and its shape agrees with its byte count.
+  (def- read-tensor! ((st rt/RtState) (fd i64) (header i64) (capacity i64)) -> (pair sym any) !ffi
+    (if (or (not (bulk/pread-native-exact! fd header 0 (header-size)))
+            (not (= (ffi-read-i64 header 0) (tensor-magic))))
+      (rt/err-val "ERR_IO" "shared segment has no published tensor")
+      (let* ((dt (ffi-read-i64 header 8)) (rank (ffi-read-i64 header 16)) (nb (ffi-read-i64 header 24)))
+        (cond
+          ((or (< dt 0) (> dt 9)) (rt/err-val "ERR_DTYPE" "invalid shared tensor dtype"))
+          ((or (< rank 0) (> rank 8) (< nb 0) (> nb capacity)) (rt/err-val "ERR_SHAPE" "invalid shared tensor span"))
+          (t
+           (let ((shape (read-shape header rank nil)))
+             (if (eq (car shape) 'err) shape
+               (let* ((dims (cdr shape)) (numel (rt/shape-numel dims)) (width (rt/dtype-size dt)))
+                 (if (or (fx< numel 0) (fx> numel (fx/ capacity width)) (not (fx= (fx* numel width) nb)))
+                   (rt/err-val "ERR_SHAPE" "shared tensor shape does not match its byte count")
+                   (let ((r (rt/rt-tensor-alloc! st dt dims nil)))
+                     (if (eq (car r) 'err) r
+                       (let ((slot (cdr r)))
+                         (if (or (fx= nb 0) (bulk/pread-native-exact! fd (rt/tensorslot-host-ptr slot) (header-size) nb)) r
+                           (progn (rt/rt-tensor-free! st (rt/tensorslot-handle slot))
+                                  (rt/err-val "ERR_IO" "cannot read shared tensor payload")))))))))))))))
+
+  ;; A signal can interrupt flock before it takes or drops the lock; retry only EINTR.
+  (def- flock-retry! ((fd i64) (op i64)) -> bool !ffi
+    (or (fx= (sh-lock fd op) 0)
+        (and (fx= (ffi-read-i32 (sh-errno) 0) 4) (flock-retry! fd op))))
+
+  ;; Cooperating peers lock around each transfer. Bounded fd I/O also tolerates
+  ;; a peer that ignores the advisory lock and truncates.
+  (def- transfer! ((st rt/RtState) (entry int) (slot any) (publish? bool)) -> (pair sym any) !ffi
+    (if (= entry 0) (rt/err-val "ERR_NOT_FOUND" "unknown shared memory mapping")
+      (let* ((fd (ffi-read-i64-fx entry 16)) (size (ffi-read-i64-fx entry 24))
+             (capacity (fx- size (header-size))))
+        (if (not (flock-retry! fd (if publish? 2 1)))
+          (rt/err-val "ERR_IO" "cannot lock shared memory")
+          (let* ((header (ffi-alloc-buf (header-size)))
+                 (r (cond
+                      ((= header 0) (rt/err-val "ERR_OOM" "shared tensor header allocation failed"))
+                      ((not (= (sh-seek fd 0 2) size)) (rt/err-val "ERR_IO" "shared memory size changed"))
+                      ((not publish?) (read-tensor! st fd header capacity))
+                      ((rt/tensorslot-is-cuda slot) (rt/err-val "ERR_NO_CUDA" "shared tensor must be on CPU"))
+                      ((fx> (rt/tensorslot-nbytes slot) capacity) (rt/err-val "ERR_TOO_LARGE" "tensor exceeds shared memory capacity"))
+                      (t (write-tensor! fd header slot)))))
+            (if (not (= header 0)) (ffi-free-buf header (header-size)) nil)
+            (flock-retry! fd 8)
+            r)))))
+
+  ;; Check arity and the full name before it crosses the libc boundary.
+  (def- name-arg ((args (list str)) (arity i64)) -> (pair sym any)
+    (if (and (fx= (length args) arity) (shm-name-valid? (car args))) (rt/ok-val (car args))
+      (rt/err-val "ERR_INVALID_ARG" "expected a valid /alien_ml_ name")))
+
+  ;; Parse a mapping ID without treating user input as a native address.
+  (def- id-arg ((args (list str)) (arity i64)) -> (pair sym any)
+    (if (fx= (length args) arity) (rt/arg-u64 args 0 "mapping") (rt/err-val "ERR_INVALID_ARG" "invalid shared memory arguments")))
+
+  ;; Validate name and requested payload capacity before creating a named object.
+  (def- create-verb ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (let ((name (name-arg args 2)) (size (rt/arg-u64 args 1 "capacity")))
+      (cond ((eq (car name) 'err) name) ((eq (car size) 'err) size) (t (create! st (cdr name) (cdr size))))))
+
+  ;; Attach to an existing segment by its validated POSIX name.
+  (def- attach-verb ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (let ((name (name-arg args 1))) (if (eq (car name) 'err) name (attach! st (cdr name)))))
+
+  ;; Write a live tensor into a session-owned segment.
+  (def- export-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((id (id-arg args 2)) (slot (rt/arg-tensor st args 1 "tensor")))
+      (cond ((eq (car id) 'err) id) ((eq (car slot) 'err) slot)
+            (t (transfer! st (find-entry st (cdr id)) (cdr slot) t)))))
+
+  ;; Read the published tensor from a session-owned segment.
+  (def- import-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((id (id-arg args 1))) (if (eq (car id) 'err) id (transfer! st (find-entry st (cdr id)) nil nil))))
+
+  ;; Close the tracked mapping, never a numeric fd supplied by the caller.
+  (def- close-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((id (id-arg args 1)))
+      (if (eq (car id) 'err) id
+        (let ((link (locate (ffi-ptr-add (rt/rtstate-raw st) (list-anchor)) (cdr id))))
+          (if (= link 0) (rt/err-val "ERR_NOT_FOUND" "unknown shared memory mapping") (close-entry! link))))))
+
+  ;; Remove only a validated name; open mappings retain their independent lifetime.
+  (def- unlink-verb ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((name (name-arg args 1)))
+      (cond ((eq (car name) 'err) name) ((fx= (sh-unlink (cdr name)) 0) (rt/ok-val 0))
+            (t (rt/err-val "ERR_IO" "cannot unlink shared memory")))))
+
+  ;; Register all six POSIX tensor transport verbs on the functional registry.
+  (def register-shm-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn !try)
+    (let* ((r1 (rt/verb-register! reg "SHM_CREATE" create-verb))
+           (r2 (rt/verb-register! r1 "SHM_ATTACH" attach-verb))
+           (r3 (rt/verb-register! r2 "SHM_EXPORT" export-verb))
+           (r4 (rt/verb-register! r3 "SHM_IMPORT" import-verb))
+           (r5 (rt/verb-register! r4 "SHM_CLOSE" close-verb)))
+      (rt/verb-register! r5 "SHM_UNLINK" unlink-verb))))
