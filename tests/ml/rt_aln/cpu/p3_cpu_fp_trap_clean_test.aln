@@ -1,0 +1,652 @@
+;;; tests/ml/rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln -- FP trap regression for divide by zero infinities
+;;;
+;;; The -O1 builds of simd-softmax-f32 and every other ext/ml/rt_aln/cpu/ inf or NaN construct
+;;; used (f64/ 1.0 0.0), (f64/ -1.0 0.0) or (f64/ 0.0 0.0) (and (f32/ -1.0 0.0) in Typed
+;;; Alien-S), which -O2 folds but -O1 executes as divsd or divss and raises FE_DIVBYZERO or
+;;; FE_INVALID under armed traps. Every site now uses bit constructed constants with zero
+;;; runtime trap. This suite calls the REAL fixed functions of all six files (all 11 sites)
+;;; below with traps armed or flags fetched, at whatever -O level the suite binary is built:
+;;;   - cpu.simd_kernels  simd-softmax-f32       (1 site, direct call, bit exact goldens)
+;;;   - cpu.mt_accel_ml   mt-softmax-f32         (NEG-INF, direct call with masked -inf row)
+;;;                       mt-sdpa-f32            (refit (+inf hi), via the repair path)
+;;;   - cpu.linalg_fft    TRIANGULAR_SOLVE       (amax and the comparison +inf, NaN matrix,
+;;;                                               must return ERR_INVALID_ARG trap clean)
+;;;                       CHOLESKY               (load-finite!, NaN matrix, ERR_INVALID_ARG)
+;;;                       DET                    (ldexp k > 2097 branch, huge diagonal)
+;;;                       TRIANGULAR_SOLVE       (finite solve, trap clean)
+;;;   - cpu.optim_sched   OPTIM_MUON_STEP        (muon-pack!, inf grad, ERR_NONFINITE)
+;;;                       LOSS_COSINE_SIM_FWD  (cosine-row, NaN input, NaN output)
+;;;   - cpu.rl_grpo     RL_GRPO_ADV            (group-max, NaN reward, NaN outputs)
+;;;   - .als              swf32_softmax          (padded -inf, compiled at -O1, trap clean)
+;;; Verb entry points go through the frozen registry, so this file has to declare !dyn at those
+;;; boundaries only, exactly like every other test_cpu_* suite; production files stay !dyn free.
+;;; A dynamic positive control (a runtime zero loaded from heap memory, never a folded literal)
+;;; proves the flags are live. FP masks are per arch (glibc): x86-64 FE_INVALID 1, FE_DIVBYZERO 4,
+;;; FE_OVERFLOW 8 (trap mask 13, FE_ALL_EXCEPT 61); AArch64 1, 2, 4 (trap mask 7, ALL_EXCEPT 31).
+;;; macOS (Darwin) has no feenableexcept, so the whole suite prints [SKIP] there via testkit.
+;;; And because run_ml_tests compiles every rt_aln suite at -O2 (where the old literals fold to
+;;; constants and cannot trap), the -O2 parent ALSO compiles this very file at -O1 into a temp
+;;; binary and runs it with FP_TRAP_IN_O1_CHILD=1, asserting exit 0. The child does not recurse.
+;;;
+;;; Build and run from the repository root at each optimization level, for example:
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln --link-exe /tmp/fptrap_o2 --link-lib m --link-lib dl --link-lib pthread
+;;;   /tmp/fptrap_o2
+;;;   build/alien -O1 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln --link-exe /tmp/fptrap_o1 --link-lib m --link-lib dl --link-lib pthread
+;;;   /tmp/fptrap_o1
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln --link-exe /tmp/fptrap_gc --link-lib m --link-lib dl --link-lib pthread
+;;;   /tmp/fptrap_gc
+
+(import cpu.simd_kernels :as sk)
+(import cpu.rt_iface :as rt)
+(import cpu.thread_pool :as tp)
+(import cpu.mt_accel_ml :as mt)
+(import cpu.linalg_fft :as lf)
+(import cpu.optim_sched :as op)
+(import cpu.rl_grpo :as rl)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fe-clear "feclearexcept" ((e i32)) -> i32)
+(extern-c c-fe-test "fetestexcept" ((e i32)) -> i32)
+(extern-c c-fe-enable "feenableexcept" ((e i32)) -> i32)
+(extern-c c-fe-disable "fedisableexcept" ((e i32)) -> i32)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+
+;; FP exception masks for one host. trap = INVALID | DIVBYZERO | OVERFLOW (the three under
+;; test); allex = FE_ALL_EXCEPT (clear mask); inv/div/ovf = the single bits for the controls.
+(struct Masks (trap i64) (allex i64) (inv i64) (div i64) (ovf i64))
+
+;; Returns the masks for arch, or nil for an unsupported host (macOS is skipped before this).
+(def- masks-for ((arch str)) -> any
+  (cond
+    ((equal arch "x86_64") (make-masks 13 61 1 4 8))
+    ((or (equal arch "aarch64") (equal arch "arm64")) (make-masks 7 31 1 2 4))
+    (t nil)))
+
+;; Runs uname with one argument and returns its trimmed stdout ("" when uname is missing).
+(def- uname-arg ((a str)) -> str !exec
+  (let ((u (sh/which "uname")))
+    (if (null u) "" (s/trim (at (sh/exec-cmd (list (str u) a) "") 1)))))
+
+;; 0 when ok, else 1 after printing the label.
+(def- chk ((label str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL " label)) 1)))
+
+;; Allocates n bytes or aborts.
+(def- heap ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc n)))
+    (if (fx= p 0) (error "malloc failed") p)))
+
+;; Writes v to f32 element i of p.
+(def- wf ((p i64) (i i64) (v f64)) -> i64 !ffi
+  (progn (ffi-write-f32 p (fx* i 4) v) 0))
+
+;; Writes raw 32 bit pattern v to element i of p.
+(def- wb ((p i64) (i i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* i 4) (if (fx> v 2147483647) (fx- v 4294967296) v)) 0))
+
+;; Reads unsigned bits of element i of p.
+(def- rb ((p i64) (i i64)) -> i64 !ffi
+  (fxand (ffi-read-i32 p (fx* i 4)) 4294967295))
+
+;; Reads f32 element i of p as f64.
+(def- rf ((p i64) (i i64)) -> f64 !ffi
+  (ffi-read-f32 p (fx* i 4)))
+
+;; True for NaN (quiet or signaling).
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+
+;; True only when v is neither NaN nor infinite.
+(def- finite-v? ((v f64)) -> bool (f64= (f64- v v) 0.0))
+
+;; Clears every exception flag. Must run with no other FP op between it and the test.
+(def- clear-flags! ((m Masks)) -> i64 !ffi
+  (progn (c-fe-clear (masks-allex m)) 0))
+
+;; Renders which of the trap bits fired, for an exact diagnostic.
+(def- flag-note ((m Masks) (flags i64)) -> str
+  (cat "INVALID=" (str (fxand flags (masks-inv m))) " DIVBYZERO=" (str (fxand flags (masks-div m)))
+       " OVERFLOW=" (str (fxand flags (masks-ovf m)))))
+
+;; Raises unless the trap mask is clean. Call this with no other FP op between the kernel
+;; and here, so the flags reflect only the kernel.
+(def- expect-clean ((m Masks) (label str)) -> i64 (!io !ffi)
+  (let ((flags (c-fe-test (masks-trap m))))
+    (if (fx= flags 0) 0
+      (progn (print (cat "FAIL " label " trap flags=" (str flags) " (" (flag-note m flags)
+                          ") mask=" (str (masks-trap m))))
+             1))))
+
+;; Initializes n f32 from values, without using the tested kernel.
+(def- fill-vals! ((p i64) (i i64) (vs (list f64))) -> i64 !ffi
+  (if (null vs) 0 (progn (wf p i (car vs)) (fill-vals! p (fx+ i 1) (cdr vs)))))
+
+;; Initializes n f32 from raw bits, without using the tested kernel.
+(def- fill-bits! ((p i64) (i i64) (vs (list i64))) -> i64 !ffi
+  (if (null vs) 0 (progn (wb p i (car vs)) (fill-bits! p (fx+ i 1) (cdr vs)))))
+
+;; One softmax row described by raw input bits and raw expected bits, run trap checked.
+(def- soft-bits ((m Masks) (label str) (n i64) (in-bits (list i64)) (want-bits (list i64))) -> i64 (!io !ffi)
+  (let* ((x (heap (fx* n 4)))
+         (d (heap (fx* n 4))))
+    (fill-bits! x 0 in-bits)
+    (clear-flags! m)
+    (sk/simd-softmax-f32 d x n)
+    (let* ((bad (expect-clean m label))
+           (mismatch (bad-bits label d want-bits 0)))
+      (c-free x)
+      (c-free d)
+      (fx+ bad mismatch))))
+
+;; Counts elements of d below len(want) whose bits differ, printing the first.
+(def- bad-bits ((label str) (d i64) (want (list i64)) (i i64)) -> i64 (!io !ffi)
+  (cond
+    ((null want) 0)
+    ((fx= (rb d i) (car want)) (bad-bits label d (cdr want) (fx+ i 1)))
+    (t (progn (print (cat "FAIL " label " lane " (str i) " bits " (str (rb d i)) " want " (str (car want)))) 1))))
+
+;; One softmax row described by f64 values, run trap checked and compared bit for bit.
+(def- soft-vals ((m Masks) (label str) (n i64) (xs (list f64)) (want-bits (list i64))) -> i64 (!io !ffi)
+  (let* ((x (heap (fx* n 4)))
+         (d (heap (fx* n 4))))
+    (fill-vals! x 0 xs)
+    (clear-flags! m)
+    (sk/simd-softmax-f32 d x n)
+    (let* ((bad (expect-clean m label))
+           (mismatch (bad-bits label d want-bits 0)))
+      (c-free x)
+      (c-free d)
+      (fx+ bad mismatch))))
+
+;; Positive control: a runtime 1.0 / 0.0 must set FE_DIVBYZERO. The zero comes from heap
+;; memory so both -O1 and -O2 execute a real divsd instead of folding a literal.
+(def- control-div-zero! ((m Masks)) -> i64 (!io !ffi)
+  (let ((buf (heap 8)))
+    (ffi-write-f64 buf 0 0.0)
+    (clear-flags! m)
+    (let* ((zero (ffi-read-f64 buf 0))
+           (got (f64/ 1.0 zero))
+           (flags (c-fe-test (masks-trap m)))
+           (ok (and (f64= got (bits->f64 9218868437227405312)) (fx= flags (masks-div m)))))
+      (c-free buf)
+      (chk "control: runtime 1.0 / 0.0 sets FE_DIVBYZERO" ok))))
+
+;; Positive control: a runtime 0.0 / 0.0 must set FE_INVALID. Both zeros come from heap.
+(def- control-zero-zero! ((m Masks)) -> i64 (!io !ffi)
+  (let ((buf (heap 16)))
+    (ffi-write-f64 buf 0 0.0)
+    (ffi-write-f64 buf 8 0.0)
+    (clear-flags! m)
+    (let* ((a (ffi-read-f64 buf 0))
+           (b (ffi-read-f64 buf 8))
+           (got (f64/ a b))
+           (flags (c-fe-test (masks-trap m)))
+           (ok (and (nan? got) (fx= flags (masks-inv m)))))
+      (c-free buf)
+      (chk "control: runtime 0.0 / 0.0 sets FE_INVALID" ok))))
+
+;; Positive control: a runtime overflow must set FE_OVERFLOW. The factor comes from heap
+;; so both -O1 and -O2 execute a real mulsd.
+(def- control-overflow! ((m Masks)) -> i64 (!io !ffi)
+  (let ((buf (heap 8)))
+    (ffi-write-f64 buf 0 1.0e308)
+    (clear-flags! m)
+    (let* ((big (ffi-read-f64 buf 0))
+           (got (f64* big big))
+           (flags (c-fe-test (masks-trap m)))
+           (ok (and (f64= got (bits->f64 9218868437227405312)) (fx= flags (masks-ovf m)))))
+      (c-free buf)
+      (chk "control: runtime 1e308 * 1e308 sets FE_OVERFLOW" ok))))
+
+;; Bit constructed constants for every fixed site, each checked trap clean. POS-INF covers the
+;; linalg_fft and optim and mt refit infinities; NEG-INF covers simd-softmax-f32 and mt, and the
+;; mt softmax row max; QNAN covers the two 0.0/0.0 NaN sites, which on x86 -O2 folding used to
+;; yield the negative (real indefinite) NaN and now yield the standard positive quiet NaN with
+;; identical semantics (both are NaN, and the code only tests NaN-ness); the f32 -inf covers
+;; simd_wide_f32 swf32-softmax-exp.
+(def- constants-clean! ((m Masks)) -> i64 (!io !ffi)
+  (clear-flags! m)
+  (let* ((pos (bits->f64 9218868437227405312))
+         (neg (bits->f64 18442240474082181120))
+         (nan (bits->f64 9221120237041090560))
+         (n32 (f32-bits->f64 4286578688))
+         (scaled (f64* 2.0 pos))
+         (flags (c-fe-test (masks-trap m))))
+    (fx+ (chk "bits constants construct without trap" (fx= flags 0))
+         (fx+ (chk "POS-INF is +inf" (f64= pos (bits->f64 9218868437227405312)))
+              (fx+ (chk "NEG-INF is -inf" (f64= neg (bits->f64 18442240474082181120)))
+                   (fx+ (chk "QNAN is NaN" (nan? nan))
+                        (fx+ (chk "f32 -inf widens without trap" (f64= n32 (bits->f64 18442240474082181120)))
+                             (chk "ldexp-style scale by POS-INF stays trap clean" (f64= scaled pos)))))))))
+
+;; Unordered finite rows whose equal entries give exactly one half each. The subnormal
+;; case uses the two smallest subnormal patterns directly so no rounding is involved.
+(def- equal-half-cases! ((m Masks)) -> i64 (!io !ffi)
+  (fx+ (soft-vals m "finite equal halves" 2 '(0.0 0.0) '(1056964608 1056964608))
+       (fx+ (soft-vals m "negative equal halves" 2 '(-1.0 -1.0) '(1056964608 1056964608))
+            (fx+ (soft-vals m "large equal halves" 2 '(1.0e30 1.0e30) '(1056964608 1056964608))
+                 (fx+ (soft-vals m "tiny equal halves" 2 '(1.0e-30 1.0e-30) '(1056964608 1056964608))
+                      (soft-bits m "subnormal equal halves" 2 '(1 1) '(1056964608 1056964608)))))))
+
+;; Rows where the max and the exp differences are exact: a masked -inf, a far below max,
+;; and a row of only -inf which must become NaN rather than a trap.
+(def- inf-cases! ((m Masks)) -> i64 (!io !ffi)
+  (let* ((x (heap 12))
+         (d (heap 12)))
+    (fill-bits! x 0 '(1065353216 4286578688 1065353216))
+    (clear-flags! m)
+    (sk/simd-softmax-f32 d x 3)
+    (let* ((bad (expect-clean m "masked -inf row stays trap clean"))
+           (mismatch (bad-bits "masked -inf row" d '(1056964608 0 1056964608) 0)))
+      (c-free x)
+      (c-free d)
+      (fx+ bad mismatch))))
+
+;; One two lane row that must become NaN with no divide trap. Inf minus inf legitimately
+;; sets FE_INVALID here, so only FE_DIVBYZERO is required clean; FE_INVALID is expected.
+(def- nan-row! ((m Masks) (label str) (in0 i64) (in1 i64)) -> i64 (!io !ffi)
+  (let* ((x (heap 8)) (d (heap 8)))
+    (wb x 0 in0)
+    (wb x 1 in1)
+    (clear-flags! m)
+    (sk/simd-softmax-f32 d x 2)
+    (let* ((div-flags (c-fe-test (masks-div m)))
+           (ok (and (nan? (rf d 0)) (nan? (rf d 1)))))
+      (c-free x)
+      (c-free d)
+      (fx+ (chk (cat label " divides without FE_DIVBYZERO") (fx= div-flags 0)) (chk label ok)))))
+
+;; All -inf, +inf and NaN rows become NaN without raising any trap flag.
+(def- all-nan-rows! ((m Masks)) -> i64 (!io !ffi)
+  (fx+ (nan-row! m "all -inf row gives NaN" 4286578688 4286578688)
+       (fx+ (nan-row! m "+inf row gives NaN" 2139095040 1065353216)
+            (nan-row! m "NaN row gives NaN" 2143289344 1065353216))))
+
+;; A general finite row must sum to one within f32 rounding and stay trap clean. The exact
+;; lane bits are printed as a digest so the -O2, -O1 and -O1 --gc-size runs can be compared.
+(def- general-finite! ((m Masks)) -> i64 (!io !ffi)
+  (let* ((x (heap 12))
+         (d (heap 12)))
+    (fill-vals! x 0 '(1.0 2.0 3.0))
+    (clear-flags! m)
+    (sk/simd-softmax-f32 d x 3)
+    (let* ((bad (expect-clean m "general finite row stays trap clean"))
+           (sum (f64+ (f64+ (rf d 0) (rf d 1)) (rf d 2))))
+      (print (cat "digest general bits " (str (rb d 0)) "," (str (rb d 1)) "," (str (rb d 2))))
+      (c-free x)
+      (c-free d)
+      (fx+ bad (chk "general finite row sums to one" (and (f64> sum 0.999999) (f64< sum 1.000001)))))))
+
+;; Proves the trap enables are live and then disarms them. Before arming, a cleared fetestexcept
+;; must be clean; any dirty state prints an exact diagnostic here instead of being attributed
+;; to the armed kernel. The label is printed before arming so a SIGFPE death is attributable.
+(def- armed-check! ((m Masks) (x i64) (d i64)) -> i64 (!io !ffi)
+  (clear-flags! m)
+  (let ((before (c-fe-test (masks-trap m))))
+    (if (not (fx= before 0))
+      (progn (print (cat "FAIL armed softmax: flags already dirty before arming ("
+                          (flag-note m before) " mask=" (str (masks-trap m)) ")"))
+             1)
+      (progn (print "arming traps for armed softmax (trap clean if this survives)")
+             (armed-run! m x d)))))
+
+;; Arms the trap mask, runs the kernel, fetches the flags again, and disarms: a live trap that
+;; never fired keeps every flag clean, and the disable return must show the armed mask.
+(def- armed-run! ((m Masks) (x i64) (d i64)) -> i64 (!io !ffi)
+  (let ((prev (c-fe-enable (masks-trap m))))
+    (if (fx< prev 0)
+      (progn (print "[SKIP] armed softmax: feenableexcept unsupported on this host") 0)
+      (progn (clear-flags! m)
+             (sk/simd-softmax-f32 d x 2)
+             (let* ((bad (expect-clean m "armed softmax stays trap clean"))
+                    (prev2 (c-fe-disable (masks-trap m))))
+               (fx+ bad (chk "armed traps were live (disable returned the trap mask)"
+                           (fx= prev2 (masks-trap m)))))))))
+
+;; Runs the armed check around a clean two lane softmax and frees the fixtures.
+(def- armed-survives! ((m Masks)) -> i64 (!io !ffi)
+  (let* ((x (heap 8))
+         (d (heap 8)))
+    (fill-vals! x 0 '(1.0 2.0))
+    (let ((n (armed-check! m x d)))
+      (c-free x)
+      (c-free d)
+      n)))
+
+;; Restores the FP environment after all checks: disarm the trap mask and clear the flags.
+(def- restore-fp! ((m Masks)) -> i64 !ffi
+  (progn (c-fe-disable (masks-trap m)) (c-fe-clear (masks-allex m)) 0))
+
+;; Decimal handle of a slot, as it travels in verb arguments.
+(def- handle ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+
+;; Unwraps a runtime response, preserving the handler's diagnostic on failure.
+(def- unwrap ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Dispatches a verb that must succeed and returns its payload.
+(def- call-ok ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (unwrap (rt/verb-dispatch reg st verb args) verb))
+
+;; Allocates a zeroed host tensor through the runtime table.
+(def- alloc ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (unwrap (rt/rt-tensor-alloc! st dt shape nil) "allocate"))
+
+;; Stores element i of a float tensor in its dtype.
+(def- set-elt! ((x rt/TensorSlot) (i i64) (v f64)) -> i64 !ffi
+  (progn
+    (if (fx= (rt/tensorslot-dtype x) (rt/DT-F32))
+      (ffi-write-f32 (rt/tensorslot-host-ptr x) (fx* i 4) v)
+      (ffi-write-f64 (rt/tensorslot-host-ptr x) (fx* i 8) v))
+    0))
+
+;; Reads element i of a float tensor in its dtype.
+(def- elt ((x rt/TensorSlot) (i i64)) -> f64 !ffi
+  (if (fx= (rt/tensorslot-dtype x) (rt/DT-F32))
+    (ffi-read-f32 (rt/tensorslot-host-ptr x) (fx* i 4))
+    (ffi-read-f64 (rt/tensorslot-host-ptr x) (fx* i 8))))
+
+;; Writes a list of values from element i on.
+(def- t-fill! ((x rt/TensorSlot) (i i64) (vs (list f64))) -> rt/TensorSlot !ffi
+  (if (null vs) x (progn (set-elt! x i (car vs)) (t-fill! x (fx+ i 1) (cdr vs)))))
+
+;; Allocates a tensor holding the given values.
+(def- mk ((st rt/RtState) (dt i64) (shape (list i64)) (vs (list f64))) -> rt/TensorSlot !ffi
+  (t-fill! (alloc st dt shape) 0 vs))
+
+;; Looks up a returned handle.
+(def- slot-of ((st rt/RtState) (hnd i64)) -> rt/TensorSlot !ffi
+  (unwrap (rt/rt-tensor-get st hnd) "lookup"))
+
+;; One check of a verb error: it must fail with exactly this code (and no trap).
+(def- expect-err! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState) (label str) (verb str) (args (list str))
+                   (code str)) -> i64 (!io !ffi !dyn)
+  (clear-flags! m)
+  (let* ((r (rt/verb-dispatch reg st verb args))
+         (bad (expect-clean m label)))
+    (fx+ bad (chk (cat label ": returns " code)
+                  (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))))
+
+;; linalg_fft amax + comparison: a triangular solve with a NaN matrix entry must be rejected
+;; with ERR_INVALID_ARG and no trap. The NaN sits on the diagonal, which mask-triangle! never
+;; clears; the old (f64/ 1.0 0.0) lines trapped even on finite input.
+(def- linalg-nan-triangle! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn)
+  (let ((a (mk st (rt/DT-F64) '(2 2) (list (bits->f64 9221120237041090560) 0.0 1.0 1.0)))
+        (b (mk st (rt/DT-F64) '(2) (list 1.0 0.0))))
+    (expect-err! m reg st "linalg: triangular solve with NaN rejects" "LINALG_TRIANGULAR_SOLVE"
+                 (list (handle a) (handle b)) "ERR_INVALID_ARG")))
+
+;; linalg_fft load-finite!: a Cholesky with a NaN matrix entry must be rejected trap clean.
+(def- linalg-nan-cholesky! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn)
+  (let ((a (mk st (rt/DT-F64) '(2 2) (list (bits->f64 9221120237041090560) 0.0 0.0 1.0))))
+    (expect-err! m reg st "linalg: Cholesky with NaN rejects" "LINALG_CHOLESKY"
+                 (list (handle a)) "ERR_INVALID_ARG")))
+
+;; linalg_fft ldexp: DET of a huge diagonal matrix must overflow to +inf trap clean, proving the
+;; (ldexp acc 4092) branch through the bit constructed +inf; a small DET pins the route too.
+(def- linalg-det! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn)
+  (let* ((huge (mk st (rt/DT-F64) '(4 4)
+                   (list 1.0e308 0.0 0.0 0.0 0.0 1.0e308 0.0 0.0 0.0 0.0 1.0e308 0.0 0.0 0.0 0.0 1.0e308)))
+         (small (mk st (rt/DT-F64) '(2 2) (list 2.0 0.0 0.0 3.0))))
+    (clear-flags! m)
+    (let* ((h (call-ok reg st "LINALG_DET" (list (handle huge))))
+           (s (call-ok reg st "LINALG_DET" (list (handle small))))
+           (bad (expect-clean m "linalg: DET with huge diagonal stays trap clean")))
+      (fx+ bad (fx+ (chk "linalg: huge diagonal DET gives +inf"
+                         (f64= (elt (slot-of st h) 0) (bits->f64 9218868437227405312)))
+                    (chk "linalg: small DET gives 6" (f64= (elt (slot-of st s) 0) 6.0)))))))
+
+;; linalg_fft triangular check on finite input: a finite solve must succeed trap clean and the
+;; off-triangle 99 must be ignored (the old comparison constant trapped on every finite input).
+(def- linalg-finite-triangle! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn)
+  (let* ((a (mk st (rt/DT-F64) '(2 2) (list 2.0 99.0 1.0 3.0)))
+         (b (mk st (rt/DT-F64) '(2) (list 4.0 9.0))))
+    (clear-flags! m)
+    (let* ((h (call-ok reg st "LINALG_TRIANGULAR_SOLVE" (list (handle a) (handle b))))
+           (x (slot-of st h))
+           (bad (expect-clean m "linalg: finite triangular solve stays trap clean")))
+      (fx+ bad (fx+ (chk "linalg: finite triangular x0 is 2" (f64= (elt x 0) 2.0))
+                    (chk "linalg: finite triangular x1 is 7/3"
+                         (and (f64> (elt x 1) 2.333333) (f64< (elt x 1) 2.333334))))))))
+
+;; optim_sched muon-pack!: a Muon step with an infinite gradient must return ERR_NONFINITE
+;; without touching the parameter and without a trap.
+(def- muon-inf! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn)
+  (let* ((p (mk st (rt/DT-F64) '(2 2) '(0.0 0.0 0.0 0.0)))
+         (g (mk st (rt/DT-F64) '(2 2) (list (bits->f64 9218868437227405312) 1.0 1.0 1.0)))
+         (bad (expect-err! m reg st "optim: Muon with inf grad rejects" "OPTIM_MUON_STEP"
+                          (list (handle p) (handle g) "0" "0.1" "0.0" "0" "0") "ERR_NONFINITE")))
+    (fx+ bad (chk "optim: Muon with inf grad leaves p alone" (f64= (elt p 0) 0.0)))))
+
+;; optim_sched cosine-row: a NaN input row must give a NaN output row (the QNAN site), trap
+;; clean, while the finite row is still computed.
+(def- cosine-nan! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn)
+  (let* ((x (mk st (rt/DT-F64) '(2 3) (list 1.0 2.0 (bits->f64 9221120237041090560) 3.0 4.0 5.0)))
+         (y (mk st (rt/DT-F64) '(2 3) '(1.0 1.0 1.0 1.0 1.0 1.0))))
+    (clear-flags! m)
+    (let* ((h (call-ok reg st "LOSS_COSINE_SIM_FWD" (list (handle x) (handle y))))
+           (o (slot-of st h))
+           (bad (expect-clean m "optim: cosine with NaN input stays trap clean")))
+      (fx+ bad (fx+ (chk "optim: cosine NaN row gives NaN" (nan? (elt o 0)))
+                    (chk "optim: cosine finite row stays finite" (finite-v? (elt o 1))))))))
+
+;; rl_grpo group-max: a NaN reward must poison its group to NaN outputs without a trap.
+(def- grpo-nan! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!io !ffi !dyn)
+  (let* ((r (mk st (rt/DT-F64) '(3) (list 1.0 (bits->f64 9221120237041090560) 3.0)))
+         (out (alloc st (rt/DT-F64) '(4))))
+    (clear-flags! m)
+    (let* ((r2 (rt/verb-dispatch reg st "RL_GRPO_ADV" (list (handle r) (cat (handle out) "+1") "1" "3" "0")))
+           (bad (expect-clean m "rl: GRPO with NaN stays trap clean")))
+      (fx+ bad (fx+ (chk "rl: GRPO with NaN succeeds" (eq (car r2) 'ok))
+                    (chk "rl: GRPO NaN outputs are all NaN"
+                         (and (nan? (elt out 1)) (nan? (elt out 2)) (nan? (elt out 3)))))))))
+
+;; mt_accel_ml NEG-INF: masked -inf rows and a general row through mt-softmax-f32 must be exact
+;; and trap clean. The old (f64/ -1.0 0.0) row max trapped at -O1 on every call.
+(def- mt-softmax! ((m Masks) (pool tp/CpuPool)) -> i64 (!io !ffi !try !dyn !actors)
+  (let* ((x (heap 24))
+         (d (heap 24)))
+    (fill-bits! x 0 '(1065353216 4286578688 1065353216 1065353216 1073741824 1084227584))
+    (clear-flags! m)
+    (let* ((r (mt/mt-softmax-f32 pool d x 2 3))
+           (bad (expect-clean m "mt: softmax stays trap clean"))
+           (row1 (f64+ (f64+ (rf d 3) (rf d 4)) (rf d 5)))
+           (r0 (rb d 0)) (r1 (rb d 1)) (r2 (rb d 2)))
+      (c-free x)
+      (c-free d)
+      (fx+ bad (fx+ (fx+ (chk "mt: softmax ok" (eq (car r) 'ok))
+                         (chk "mt: masked -inf row gives halves"
+                              (and (fx= r0 1056964608) (fx= r1 0) (fx= r2 1056964608))))
+                    (chk "mt: general row sums to one" (and (f64> row1 0.999999) (f64< row1 1.000001))))))))
+
+;; mt_accel_ml refit (+inf hi): an SDPA whose values contain +inf must repair the row through
+;; refit-row (the +inf hi constant). The invariant under test is no DIVBYZERO (or OVERFLOW)
+;; trap from that construction, so FE_INVALID is tolerated here: the weighted GEMM multiplies
+;; finite weights by +inf values and its 0 * inf lanes legitimately set FE_INVALID.
+(def- mt-sdpa-refit! ((m Masks) (pool tp/CpuPool)) -> i64 (!io !ffi !try !dyn !actors)
+  (let* ((q (heap 16))
+         (k (heap 16))
+         (v (heap 16))
+         (out (heap 16)))
+    (fill-bits! q 0 '(1065353216 0 1065353216 0))
+    (fill-bits! k 0 '(1065353216 0 1065353216 0))
+    (fill-bits! v 0 '(1065353216 1065353216 2139095040 1065353216))
+    (fill-vals! out 0 '(0.0 0.0 0.0 0.0))
+    (clear-flags! m)
+    (let* ((r (mt/mt-sdpa-f32 pool q k v out 1 2 2 2 nil 1.0))
+           (flags (c-fe-test (masks-trap m)))
+           (lane1 (rf out 1))
+           (o0 (rb out 0))
+           (o2 (rb out 2)))
+      (c-free q)
+      (c-free k)
+      (c-free v)
+      (c-free out)
+      (let ((bad
+              (cond
+                ((fx= (fxand flags (masks-trap m)) 0) 0)
+                ((fx= (fxand flags (fx- (masks-trap m) (masks-inv m))) 0) 0)
+                (t
+                 (progn (print (cat "FAIL mt: sdpa refit sets a trap flag ("
+                                     (flag-note m flags) ")"))
+                        1)))))
+        (fx+ bad (fx+ (chk "mt: sdpa ok" (eq (car r) 'ok))
+                      (fx+ (chk "mt: sdpa refit leaves +inf lane"
+                                (and (fx= o0 2139095040) (fx= o2 2139095040)))
+                           (chk "mt: sdpa refit keeps finite lane near 1"
+                                (and (f64> (f64- lane1 1.0) -0.000001) (f64< (f64- lane1 1.0) 0.000001))))))))))
+
+;; Resolves one exported kernel of the loaded library.
+(def- als-entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name)))
+    (if (fx= f 0) (error (cat "missing symbol " name)) f)))
+
+;; Softmax of contiguous rows through the loaded kernel.
+(def- als-softmax! ((f i64) (rows i64) (n i64) (dst i64) (x i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr i64 c-ptr i64) -> i64) f rows n dst (fx* rows n) x (fx* rows n)))
+
+;; One padded softmax row (n=3) must be trap clean and sum to one; the -inf must be masked.
+(def- als-masked! ((m Masks) (f i64)) -> i64 (!io !ffi)
+  (let* ((x (heap 12))
+         (d (heap 12)))
+    (fill-bits! x 0 '(1065353216 4286578688 1065353216))
+    (clear-flags! m)
+    (let* ((rc (als-softmax! f 1 3 d x))
+           (bad (expect-clean m "als: masked -inf softmax stays trap clean"))
+           (sum (f64+ (f64+ (rf d 0) (rf d 1)) (rf d 2))))
+      (c-free x)
+      (c-free d)
+      (fx+ bad (fx+ (chk "als: masked softmax returns 0" (fx= rc 0))
+                    (chk "als: masked softmax sums to one" (and (f64> sum 0.999999) (f64< sum 1.000001))))))))
+
+;; An all -inf row through the wide softmax must become NaN with no divide trap.
+(def- als-nan! ((m Masks) (f i64)) -> i64 (!io !ffi)
+  (let* ((x (heap 12))
+         (d (heap 12)))
+    (fill-bits! x 0 '(4286578688 4286578688 4286578688))
+    (clear-flags! m)
+    (let* ((rc (als-softmax! f 1 3 d x))
+           (div-flags (c-fe-test (masks-div m)))
+           (n0 (nan? (rf d 0))) (n1 (nan? (rf d 1))) (n2 (nan? (rf d 2))))
+      (c-free x)
+      (c-free d)
+      (fx+ (chk "als: all -inf softmax returns 0" (fx= rc 0))
+           (fx+ (chk "als: all -inf row gives NaN without FE_DIVBYZERO" (fx= div-flags 0))
+                (chk "als: all -inf lanes are NaN" (and n0 n1 n2)))))))
+
+;; Repository root forwarded from the parent to the -O1 child (""/unset outside it).
+(def- repo-path () -> str !exec (or (sh/getenv "FP_TRAP_REPO_DIR") ""))
+
+;; Compiles simd_wide_f32.als at -O1, links it into a shared library, and calls swf32_softmax
+;; on the masked and all -inf rows. At -O1 the old (f32/ -1.0 0.0) would set FE_DIVBYZERO here.
+(def- als-run! ((m Masks) (ap str) (cc (list str)) (dir str)) -> i64 (!io !exec !ffi !try !fs-ro)
+  (let* ((obj (cat dir "/swf32.o"))
+         (so (cat dir "/libswf32.so"))
+         (compile (sh/exec-cmd (list ap "--file" (let ((repo (repo-path))) (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln/cpu/simd_wide_f32.als") "ext/ml/rt_aln/cpu/simd_wide_f32.als")) "--target" (ch/host-target)
+                                     "-O1" "--allow-fp-simd" "--verify-ir" "--out-obj" obj) ""))
+         (link (if (fx= (at compile 0) 0) (sh/exec-cmd (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)) "") nil)))
+    (if (not (and (fx= (at compile 0) 0) (not (null link)) (fx= (at link 0) 0)))
+      (progn (print (cat "FAIL als: -O1 wide-kernel build failed: "
+                         (at compile 1) (at compile 2)
+                         (if (null link) "" (at link 2))))
+             1)
+      (let* ((lib (c-dlopen so 2))
+             (bad (chk "als: wide-kernel library loads" (not (fx= lib 0)))))
+        (if (not (fx= bad 0))
+          bad
+          (let* ((f (als-entry lib "swf32_softmax"))
+                 (n (fx+ (als-masked! m f) (als-nan! m f))))
+            (c-dlclose lib)
+            n))))))
+
+;; Runs build steps of the -O1 child in dir and checks the child exit and pass marker.
+(def- child-in! ((ap str) (dir str)) -> i64 (!io !exec !fs-ro !try)
+  (let* ((bin (cat dir "/fptrap_o1"))
+         (repo (repo-path))
+         (lib1 (if (fx> (len repo) 0) (sh/path-join repo "lib") "lib"))
+         (lib2 (if (fx> (len repo) 0) (sh/path-join repo "ext/ml/rt_aln") "ext/ml/rt_aln"))
+         (src (if (fx> (len repo) 0) (sh/path-join repo "tests/ml/rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln") "tests/ml/rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln"))
+         (build (sh/exec-cmd (list ap "-O1" "--lib-dir" lib1 "--lib-dir" lib2
+                                   "--file" src
+                                   "--link-exe" bin "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m") "")))
+    (if (not (fx= (at build 0) 0))
+      (progn (print (cat "FAIL -O1 child build: " (at build 1) (at build 2))) 1)
+      (let ((run (sh/exec-in-dir dir (list (cons "FP_TRAP_IN_O1_CHILD" "1") (cons "FP_TRAP_REPO_DIR" (or (sh/cwd) "."))) (list bin) "")))
+        (if (fx> (len (at run 1)) 0) (print (s/rstrip-nl (at run 1))) nil)
+        (if (fx> (len (at run 2)) 0) (print (s/rstrip-nl (at run 2))) nil)
+        (fx+ (chk "-O1 child exited 0" (fx= (at run 0) 0))
+             (fx+ (chk "-O1 child printed its pass marker" (s/contains (at run 1) "[PASS]"))
+                  (chk "-O1 child printed no failure" (not (s/contains (cat (at run 1) (at run 2)) "[FAIL]")))))))))
+
+;; Compiles this file at -O1 into a temp binary and runs it once, unless already in that child.
+(def- child-spawn! ((ap str)) -> i64 (!io !exec !fs-ro !try)
+  (if (equal (or (sh/getenv "FP_TRAP_IN_O1_CHILD") "") "1")
+    0
+    (sh/with-temp-dir "fptrap-o1" (lambda ((dir str)) -> i64 (child-in! ap dir)))))
+
+;; Finds the alien CLI binary: build/alien from the repo root, else alien on PATH.
+(def- probe-alien () -> str (!fs-ro !exec)
+  (let* ((repo (repo-path))
+         (cand (if (fx> (len repo) 0) (sh/path-join repo "build/alien") ""))
+         (w (sh/which "alien")))
+    (cond
+      ((and (fx> (len cand) 0) (sh/exec-p cand)) cand)
+      ((sh/exec-p "build/alien") "build/alien")
+      ((stringp w) w)
+      (t ""))))
+
+;; One in-process run of every check, plus the -O1 child unless already inside it.
+;; Sums a list of failure counts (0 when every check passed).
+(def- sum-fails ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-fails (cdr xs) (fx+ acc (car xs)))))
+
+;; One in-process run of every check, plus the -O1 child unless already inside it.
+(def- run-all! ((m Masks) (reg rt/VerbRegistry) (st rt/RtState) (pool tp/CpuPool) (ap str) (cc (list str)))
+    -> i64 (!io !ffi !exec !fs-ro !try !dyn !actors)
+  (let ((als (sh/with-temp-dir "swf32-trap" (lambda ((dir str)) -> i64 (als-run! m ap cc dir)))))
+    (fx+ (sum-fails (list (control-div-zero! m) (control-zero-zero! m) (control-overflow! m)
+                          (constants-clean! m) (equal-half-cases! m) (inf-cases! m) (all-nan-rows! m)
+                          (general-finite! m) (armed-survives! m) (linalg-nan-triangle! m reg st)
+                          (linalg-nan-cholesky! m reg st) (linalg-det! m reg st)
+                          (linalg-finite-triangle! m reg st) (muon-inf! m reg st)
+                          (cosine-nan! m reg st) (grpo-nan! m reg st) (mt-softmax! m pool)
+                          (mt-sdpa-refit! m pool) als)
+                         0)
+         (child-spawn! ap))))
+
+(def main () -> i64 (!io !ffi !exec !fs-ro !try !dyn !actors)
+  (let ((os (uname-arg "-s"))
+        (arch (uname-arg "-m")))
+    (if (equal os "Darwin")
+      (progn (tk/skip-suite! "rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln"
+                             "macOS: feenableexcept has no equivalent (fp traps are not armable on Darwin)")
+             0)
+      (let ((masks (masks-for arch)))
+        (if (null masks)
+          (progn (tk/skip-suite! "rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln"
+                                 (cat "unsupported host arch: " arch " (need x86_64 or aarch64)"))
+                 0)
+          (let* ((ap (probe-alien))
+                 (cc (ch/cc-command)))
+            (if (or (equal ap "") (null cc))
+              (progn (tk/skip-suite! "rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln"
+                                     (if (equal ap "") "build/alien not found" "no C linker found"))
+                     0)
+              (let* ((reg (lf/register-linalg-fft-verbs!
+                           (op/register-optim-sched-verbs! (rl/register-rl-grpo-verbs! (rt/verb-registry-new)))))
+                     (st (rt/rt-state-new 1))
+                     (pool (tp/cpu-pool-create 1))
+                     (bad (run-all! masks reg st pool ap cc)))
+                (restore-fp! masks)
+                (tp/cpu-pool-destroy! pool)
+                (rt/rt-state-destroy! st)
+                (if (fx= bad 0)
+                  (progn (print "[PASS] rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln") 0)
+                  (progn (print (cat "[FAIL] rt_aln/cpu/p3_cpu_fp_trap_clean_test.aln failures " (str bad))) 1))))))))))

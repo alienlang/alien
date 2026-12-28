@@ -450,7 +450,7 @@
             (ffi-write-f64 x (fx* 8 i) u)
             (if (fx= v 0) 0 (progn (ffi-write-f64 vel (fx* 8 i) m) 0))
             (muon-pack! g v x vel (fx+ i 1) n width cols wide transposed mu gain nest))
-          (f64/ 1.0 0.0)))))
+          (bits->f64 9218868437227405312)))))
 
   ;; Commit the validated velocity and normalize X, avoiding a large or tiny divisor.
   (def- muon-normalize! ((x i64) (v i64) (vel i64) (i i64) (n i64) (width i64)
@@ -781,7 +781,7 @@
   (def- cosine-row ((x i64) (y i64) (start i64) (end i64) (width i64) (eps f64)) -> f64 !ffi
     (let ((sx (max-mag x start end width 0.0)) (sy (max-mag y start end width 0.0)))
       (cond
-        ((not (and (finite? sx) (finite? sy))) (f64/ 0.0 0.0))
+        ((not (and (finite? sx) (finite? sy))) (bits->f64 9221120237041090560))
         ((or (f64= sx 0.0) (f64= sy 0.0)) 0.0)
         (t
          (let* ((nx (f64sqrt (scaled-squares x start end width sx 0.0)))

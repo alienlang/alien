@@ -186,7 +186,7 @@
       (let* ((x (load-float r i)) (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
         (if (f64= (f64- x x) 0.0)
           (group-max r (fx+ i 1) end (if (f64> ax mx) ax mx))
-          (f64/ 0.0 0.0)))))
+          (bits->f64 9221120237041090560)))))
 
   ;; Power-of-two scaling keeps squared deviations in range without rounding normal inputs.
   (def- group-scale ((mx f64)) -> f64

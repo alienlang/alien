@@ -283,7 +283,7 @@
     (rmsnorm-on (tp/cpu-pool-threads pool) pool dst x w rows cols eps))
 
   ;; Negative infinity.
-  (def- NEG-INF () -> f64 (f64/ -1.0 0.0))
+  (def- NEG-INF () -> f64 (bits->f64 18442240474082181120))
   ;; Rounds to the nearest f32.
   (def- to-f32 ((v f64)) -> f64 (f32-bits->f64 (f64->f32-bits v)))
 
@@ -389,7 +389,7 @@
   (def- refit-row ((o i64) (p i64) (v i64) (c i64) (d i64) (n i64)) -> i64 !ffi
     (if (fx>= c d) 0
       (let ((at (fx* c 4)))
-        (if (finite? (ffi-read-f32 o at)) 0 (refit-value (fx+ o at) p (fx+ v at) d 0 n (f64/ 1.0 0.0) (NEG-INF)))
+        (if (finite? (ffi-read-f32 o at)) 0 (refit-value (fx+ o at) p (fx+ v at) d 0 n (bits->f64 9218868437227405312) (NEG-INF)))
         (refit-row o p v (fx+ c 1) d n))))
 
   ;; Repairs one output row that is not finite, given its weights over n visible keys. Without a weight above 0 the row
