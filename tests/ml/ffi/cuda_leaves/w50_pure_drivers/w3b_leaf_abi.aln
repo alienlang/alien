@@ -1,0 +1,229 @@
+;;; Direct calls of the cuBLAS, FP4, FP8 and cuBLASLt leaves with fixed inputs. No runtime is linked, so this also runs where
+;;; there is no debug information to read. m18_w3b_cublaslt_fs_test.aln pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w50_leaves :as l)
+
+;; A record of 64-bit words followed by 32-bit ones.
+(def- record ((ws (list int)) (us (list i64))) -> int !ffi
+  (let ((p (k/buf (fx+ (fx* 8 (len ws)) (fx* 4 (len us))))))
+    (put-words p ws 0)
+    (put-u32s p us (fx* 8 (len ws)))
+    p))
+
+;; Stores ws at p from byte at on.
+(def- put-words ((p int) (ws (list int)) (at i64)) -> nil !ffi
+  (if (null ws) nil (progn (ffi-write-i64 p at (car ws)) (put-words p (cdr ws) (fx+ at 8)))))
+
+;; Stores us at p from byte at on.
+(def- put-u32s ((p int) (us (list i64)) (at i64)) -> nil !ffi
+  (if (null us) nil (progn (ffi-write-i32 p at (car us)) (put-u32s p (cdr us) (fx+ at 4)))))
+
+;; n zero words.
+(def- zeros ((n i64)) -> (list i64) (if (fx<= n 0) nil (cons 0 (zeros (fx- n 1)))))
+
+;; ws followed by zeros up to n words.
+(def- padded ((ws (list int)) (n i64)) -> (list int) (append ws (zeros (fx- n (len ws)))))
+
+;; An output block that does not hold any expected value yet.
+(def- out ((n i64)) -> int !ffi (k/dirty n 90))
+
+;; Whether p holds vs from 64-bit word i on. A negative value is read signed.
+(def- words? ((p int) (i i64) (vs (list int))) -> bool !ffi
+  (or (null vs)
+      (and (= (if (< (car vs) 0) (ffi-read-i64 p (fx* 8 i)) (ffi-read-u64 p (fx* 8 i))) (car vs)) (words? p (fx+ i 1) (cdr vs)))))
+
+;; Checks that got is want.
+(def- is! ((msg str) (got int) (want int)) -> bool !ffi (k/chk! (cat msg ": " (str got)) (= got want)))
+
+;; Checks a result and the words of p from word i on.
+(def- gives! ((msg str) (got int) (want int) (p int) (i i64) (vs (list int))) -> bool !ffi
+  (is! msg got want)
+  (k/chk! (cat msg " output") (words? p i vs)))
+
+;; The three cuBLAS leaves.
+(def- check-cublas () -> bool !ffi
+  (let ((ws (k/i64s (list 111 4096 222 8192 0 0 0 0))) (a (list 4096 64 256 0 1 1)) (b (list 4200 64 256 0 1 2))
+        (d (list 8192 64 256 0 1 3)) (plan (out 120)))
+    (is! "workspace hit" (l/cb_as_stream_ws_find ws 2 222) 8192)
+    (is! "workspace miss" (l/cb_as_stream_ws_find ws 2 333) 0)
+    (is! "slots overlap" (l/cb_as_slots_overlap (k/i64s a) (k/i64s b)) 1)
+    (is! "slots apart" (l/cb_as_slots_overlap (k/i64s a) (k/i64s d)) 0)
+    (gives! "gemm plan" (l/cb_as_plan_op (k/i64s (padded (list 1 0 8 8 8) 12)) (k/i64s (append a (append b d))) plan) 0 plan 1
+            (list 2))))
+
+;; FP4 verbs, modes, the swizzle overlap, the cache and the tuning tables.
+(def- check-fp4-tables () -> bool !ffi
+  (let ((verb (k/bytes-of "FP4_LT_GEMM")) (swizzle (k/i64s (padded (list 2 1 1 1 32) 10))) (cache (k/zbuf 512)) (ht (k/zbuf 512))
+        (tune (out 48)) (top (k/zbuf 32))
+        (meta (lambda () -> int (record (list 64 0 8 8 -1 -1) (list 64 128 256 0 0 0))))
+        (slots (lambda ((second i64)) -> int (k/i64s (list 4096 128 128 0 9 3 1 second 512 512 0 9 3 2)))))
+    (is! "gemm verb" (l/fp4_as_verb_id verb 15) 2)
+    (is! "gemm verb with too few tokens" (l/fp4_as_verb_id verb 9) -2)
+    (is! "nvfp4 mode" (l/fp4_as_parse_mode (k/bytes-of "nvfp4")) 1)
+    (is! "mxfp4 mode" (l/fp4_as_parse_mode (k/bytes-of "mxfp4")) 2)
+    (is! "swizzle of touching slots" (l/fp4_as_plan_op swizzle (slots 4224) (out 88)) 0)
+    (is! "swizzle one byte over" (l/fp4_as_plan_op swizzle (slots 4223) (out 88)) -5)
+    (let ((m (meta))) (gives! "cache miss" (l/fp4_as_cache_lookup cache ht m) 0 m 5 (list 0)))
+    (k/copy! cache (record (list 1) (list 64 128 256)) 20)
+    (let ((m (meta))) (gives! "cache hit" (l/fp4_as_cache_lookup cache ht m) 0 m 5 (list 1)))
+    (gives! "tuning table" (l/fp4_as_tune_cfg 64 128 256 14 tune) 1 tune 2 (list 3))
+    (is! "top four insert" (l/fp4_as_top4_insert top 0 5 100) 1)
+    (is! "top four ensure" (l/fp4_as_top4_ensure top 1 0) 2)
+    (is! "median of three" (l/fp4_as_median3_u32 30 10 20) 20)))
+
+;; FP4 plans, kernel arguments and launches: tokens [in out rows K shift], then kernel 1 + fn_idx with 6 + fn_idx cells.
+(def- check-fp4-launch () -> bool !ffi
+  (let* ((plan (out 88)) (args (out 80)) (toks (k/i64s (list 0 0 7 96 -3 0 0 0)))
+         (slots (k/i64s (padded (list 4096 0 0 0 0 0 0 8192) 14)))
+         (launch-plan (k/i64s (padded (list 0 1 5 6 128 8) 11))) (launch (out 104)))
+    (gives! "gemv plan" (l/fp4_as_plan_op (k/i64s (padded (list 6 0 64 128 4096 8192 16) 10)) (k/zbuf 56) plan) 0 plan 2 (list 16))
+    (is! "swizzle size overflow" (l/fp4_as_plan_op (k/i64s (padded (list 2 0 1 5000000000 64) 10)) (k/zbuf 56) (out 88)) -2)
+    (is! "argument count of another op" (l/fp4_as_kernel_args 6 1 toks (out 80)) -1)
+    (gives! "op without dimensions" (l/fp4_as_kernel_args 3 0 toks args) 0 args 2 (list 0 0))
+    (gives! "swizzle arguments" (l/fp4_as_kernel_args 2 2 toks args) 0 args 2 (list 2 7 96 -3))
+    (gives! "swizzle launch" (l/fp4_as_kernel_launch args slots launch-plan 0 launch) 0 launch 0
+            (list (fx+ 2 (fxshl 5 32)) 7 4096 8192 7 6))
+    (k/chk! "swizzle launch tail" (words? launch 7 (list 8 -3)))
+    (is! "launch with short slots" (l/raw_fp4_as_kernel_launch args 80 slots 111 launch-plan 88 0 launch 104) -1)))
+
+;; FP8 types, sizes, the cache, the auxiliary grid and the post-processing arguments.
+(def- check-fp8-tables () -> bool !ffi
+  (let ((find (k/i64s (padded (list 11 0 22) 8))) (cache (k/zbuf 512)) (ht (k/zbuf 256)) (grid (out 24)) (args (out 120))
+        (sorted (k/u32s (list 40 10 30 20)))
+        (desc (k/zbuf 160)) (top (k/zbuf 32)) (meta (lambda () -> int (record (list 64 0 8 8 -1 -1) (cons 64 (zeros 13))))))
+    (is! "E4M3 type" (l/fp8_as_dtype_info 0) 65820)
+    (is! "SiLU with bias" (l/fp8_as_epi_info 7) 196612)
+    (is! "valid product" (l/fp8_as_qgemm_valid 64 128 256) 1)
+    (is! "scratch size" (l/fp8_as_scratch_cap 70000) 131072)
+    (is! "find a word" (l/fp8_as_find_u64 find 16 4 22) 1)
+    (is! "find in a short slice" (l/raw_fp8_as_find_u64 find 4 16 4 22) -1)
+    (let ((m (meta))) (gives! "FP8 cache miss" (l/fp8_as_cache_lookup cache ht m) 0 m 5 (list 0)))
+    (k/copy! cache (record (list 5) (list 64)) 12)
+    (let ((m (meta))) (gives! "FP8 cache hit" (l/fp8_as_cache_lookup cache ht m) 0 m 5 (list 1)))
+    (gives! "vector grid" (l/fp8_as_aux_grid (k/i64s (list 3 4096 0 0 4096 8192 0 1)) grid) 0 grid 0 (list 2))
+    (k/chk! "vector grid flag" (words? grid 2 (list 1)))
+    (gives! "clamped grid" (l/fp8_as_aux_grid (k/i64s (list 2 1152921504606846975 0 0 4096 8192 0 1)) grid) 0 grid 0 (list 65535))
+    (ffi-write-i64 desc 0 17) (ffi-write-i64 desc 8 29) (ffi-write-i32 desc 40 2) (ffi-write-i64 desc 88 81)
+    (is! "post flags" (l/fp8_as_post_desc_flags desc 4 0 4) 8388628)
+    (gives! "post arguments" (l/fp8_as_post_args desc 71 8388628 args) 1 args 0 (list 71 81))
+    (k/chk! "post argument sizes" (words? args 10 (list 17 29 8388628)))
+    (is! "top k insert" (l/fp8_as_topk_insert top 1024 7 50) 1)
+    (is! "top k ensure" (l/fp8_as_top4_ensure top 1 0) 2)
+    (is! "FP8 median of three" (l/fp8_as_median3_u32 9 3 6) 6)
+    (is! "sort of four" (l/fp8_as_sort4_u32 sorted) 0)
+    (k/chk! "sorted order" (and (fx= (k/w32 sorted 0) 10) (fx= (k/w32 sorted 3) 40)))))
+
+;; FP8 plans and the tuning plan at each size limit. A row holds M, N, K, the output type, the result, and the words is_large,
+;; lim_cnt, prewarm, probe_rep, final_rep and n_rep_h2h, where nil is not compared.
+(def- check-fp8-plans () -> bool !ffi
+  (let ((plan (out 368)))
+    (is! "FP8 plan" (l/fp8_as_plan_gemm (k/i64s (padded (list 64 128 256 0 1 0 0 2 0 0 0 0 1065353216 0 4096 8192 0 16384 0 0 0 0 0
+                                                              0 0 1) 26)) plan) 0)
+    (k/chk! "FP8 plan path" (fx= (fxand (ffi-read-u8 plan 120) 1) 1))
+    (k/each (r '((1024 1024 1024 14 1 nil 64) (1 1 124999999 14 0) (1 1 125000000 14 1 0) (4096 4096 4096 14 1 0 64 10 8 24 6)
+                 (1 1 250000000000 14 1 0 64) (1 1 250000000001 14 1 1 48 4 3 0 6) (8192 8192 8192 14 1 1 48 4 3 nil 6)
+                 (1 1 750000000000 14 1 nil nil nil nil nil 6) (1 1 750000000001 14 1 nil nil nil nil nil 4)
+                 (8192 28672 8192 14 1 1 48 4 3 nil 4) (16384 16384 1024 0 0) (0 4096 4096 14 0)))
+      (let ((tp (out 64)))
+        (is! (cat "tuning plan " (str r)) (l/fp8_as_tune_plan (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) tp) (nth 4 r))
+        (check-plan-words r tp 2 (cdr (cdr (cdr (cdr (cdr r))))))))))
+
+;; Checks the words of tp from word i on that are not nil in vs.
+(def- check-plan-words ((r any) (tp int) (i i64) (vs (list any))) -> bool !ffi
+  (if (null vs) t
+    (progn
+      (if (null (car vs)) t (k/chk! (cat "tuning plan word " (str i) " of " (str r)) (words? tp i (list (car vs)))))
+      (check-plan-words r tp (fx+ i 1) (cdr vs)))))
+
+;; cuBLASLt option and handle parsing, and ranges of slots.
+(def- check-lt-parsers () -> bool !ffi
+  (let ((text (lambda ((s str)) -> int (k/bytes-of s))) (off (out 24)) (view (out 32)) (row (list 4096 256 1024 0 3 1)))
+    (is! "epilogue info" (fxand (l/lt_as_ep_info 65540) 65535) 4)
+    (is! "epilogue name" (l/lt_as_parse_epilogue (text "silu_bias_tf32")) 16842756)
+    (is! "minimum hits" (l/lt_as_parse_tune_min_hits (text "5")) 5)
+    (is! "budget" (l/lt_as_parse_budget_ns (text "250")) 250000000)
+    (is! "scratch cap" (l/lt_as_parse_scratch_cap (text "4096")) 2147483648)
+    (is! "cold buckets off" (l/lt_as_cold_buckets_off (text "OFF")) 1)
+    (is! "sm_100a" (l/lt_as_sm_ge_100 (text "sm_100a")) 1)
+    (is! "confirmation reserve" (l/lt_as_confirm_reserve_ns 60000000) 10000000)
+    (gives! "handle with offset" (l/lt_as_parse_handle_off (text "42+128") off) 1 off 0 (list 42 128))
+    (gives! "view with offset" (l/lt_as_resolve_view_off (k/i64s row) 64 view) 0 view 1 (list 4352))
+    (is! "ranges overlap" (l/lt_as_dev_overlap 4096 256 4200 64) 1)
+    (is! "ranges touch" (l/lt_as_dev_overlap 4096 256 4352 64) 0)
+    (is! "valid operands"
+      (l/lt_as_exec_validate (record (list 0 0 0) (list 8 8 8 0 0 0 0 0 0 1 0 0))
+        (k/i64s (append row (append (list 8192 256 1024 0 3 2) (append (zeros 6) (append (list 16384 256 1024 0 3 3) (zeros 12))))))
+        (out 64)) 0)))
+
+;; cuBLASLt plans and the plain tuning configuration at each size limit: M, N, K, architecture, result, then the words
+;; batch_reps, n_samples and skip_classic that are compared.
+(def- check-lt-plans () -> bool !ffi
+  (let ((key (lambda () -> int (k/u32s (list 64 64 64 0 0 64 64 64 8 65540 0 0)))) (md (k/u32s (list 50 10 30 0 0 0))))
+    (is! "descriptor geometry" (l/lt_as_desc_geom (key) (out 128)) 0)
+    (is! "graph scratch" (l/lt_as_cgraph_scratch_layout (key) 134217728 (out 64)) 1)
+    (is! "SiLU plan" (l/lt_as_silu_plan (key) 0 (out 48)) 1)
+    (is! "selection plan"
+      (l/lt_as_select_plan (record (list 2 0 4 134217728 200000000 0) (list 512 512 512 0 0 0 0 512 8 1 0 0)) 1048576 (out 64)) 1)
+    (is! "plain budget" (l/lt_as_plain_budget_ns 10000000) 320000000)
+    (is! "reduction splits" (l/lt_as_fp32_reduce_splits 512 512 8) 7)
+    (k/each (r '((512 512 512 0 1) (4096 4096 4096 1 1 4 3 1) (8192 8192 8192 1 1 1 1) (1 1 134217727 0 0) (1 1 134217728 0 1 nil 3)
+                 (1 1 250000000000 0 1 nil 3) (1 1 250000000001 0 1 nil 1) (1 1 4398046511104 0 1) (1 1 4398046511105 0 0)))
+      (let ((cfg (out 32)))
+        (is! (cat "plain tuning " (str r)) (l/lt_as_plain_tune_cfg (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r) cfg) (nth 4 r))
+        (check-plan-words r cfg 1 (cdr (cdr (cdr (cdr (cdr r))))))))
+    (is! "median" (l/lt_as_median_u32 md 3) 30)
+    (is! "median of too many" (l/lt_as_median_u32 md 1152921504606846975) 0)
+    (is! "bucket" (l/lt_as_m_bucket 65) 7)
+    (is! "equal keys" (l/lt_as_key_eq (key) (key)) 1)))
+
+;; The cuBLASLt caches, families, graph buckets and spare buffers.
+(def- check-lt-caches () -> bool !ffi
+  (let ((cache (k/zbuf 512)) (family (lambda () -> int (record (list 80 0 8 56 64 4 0 0) (zeros 12)))) (tb (k/zbuf 4272))
+        (spare (k/i64s (list 8192 4096 0 0))))
+    (is! "cache lookup" (l/lt_as_cache_lookup cache (k/zbuf 256) (record (list 64 0 8 4 8 127 0 0) (cons 64 (zeros 11)))) 4)
+    (is! "merge" (l/lt_as_merge_heuristics (k/i64s (padded (list 77) 16)) (k/i64s (padded (list 77 0 0 0 0 0 0 0 88) 16))
+                                           (k/i64s (padded (list 64 1 8 2) 100))) 1)
+    (is! "bucket sibling" (l/lt_as_bucket_sibling cache (family)) -1)
+    (is! "family in no table" (l/raw_lt_as_family_find cache 0 (family) 112) -1)
+    (is! "family in an empty table" (l/lt_as_family_find cache (family)) 0)
+    (is! "family warm size" (l/lt_as_family_warm_m 4096 4096 4096) 512)
+    (is! "size bucket" (l/lt_as_tbkt_of 4096) 12)
+    (is! "bucket push" (l/lt_as_tbkt_push tb 5 4096 1) 1)
+    (is! "bucket pick" (l/lt_as_tbkt_pick_gid tb (k/zbuf 1032) 4096 4) 5)
+    (is! "bucket remove" (l/lt_as_tbkt_remove tb 5) 0)
+    (is! "scratch growth" (l/lt_as_scratch_grow_cap 1024 3000) 4096)
+    (is! "spare buffer" (l/lt_as_spare_target spare 2 16384) 1)
+    (is! "spare of too many" (l/lt_as_spare_target spare 1152921504606846975 16384) -1)))
+
+;; The accumulation plan runs only where its tiles fill every SM. Rows: M, N, K, type, SMs, result, then pairs of an output
+;; word and its value.
+(def- check-lt-accumulate () -> bool !ffi
+  (k/each (r '((128 4096 4096 8 132 0) (512 4096 4096 8 132 0) (512 4096 4096 8 114 0) (1024 4096 4096 8 132 0)
+               (1024 4096 4096 8 114 4294967410)
+               (16768 256 512 8 132 0) (16896 256 512 8 132 4294967428) (16896 256 512 8 0 4294967428)
+               (4096 4096 1024 8 132 4294967428 0 1024 1 4096) (2048 8192 2048 7 132 132 0 2048 5 8192)))
+    (let* ((o (k/zbuf 128)) (n (nth 1 r)) (kk (nth 2 r)) (key (k/u32s (list (nth 0 r) n kk 0 1 kk kk n (nth 3 r) 1 0 1))))
+      (is! (cat "accumulation plan " (str r)) (l/lt_as_f16_acc_plan key (k/i64s (list 4096 8192 12288 16384)) (nth 4 r) o)
+           (nth 5 r))
+      (if (fx> (len r) 6)
+        (k/chk! "accumulation extents" (and (words? o (k/low8 (nth 6 r)) (list (nth 7 r)))
+                                            (words? o (k/low8 (nth 8 r)) (list (nth 9 r))))) t))))
+
+;; Every group.
+(def main () -> i64 (!io !ffi)
+  (k/scope (check-cublas))
+  (print "[OK] Direct C-ABI cuBLAS leaves (3 cb_as_* functions)")
+  (k/scope (check-fp4-tables))
+  (k/scope (check-fp4-launch))
+  (print "[OK] Direct C-ABI FP4 leaves (10 fp4_as_* functions)")
+  (k/scope (check-fp8-tables))
+  (k/scope (check-fp8-plans))
+  (print "[OK] Direct C-ABI FP8 leaves (15 fp8_as_* functions)")
+  (k/scope (check-lt-parsers))
+  (k/scope (check-lt-plans))
+  (k/scope (check-lt-caches))
+  (k/scope (check-lt-accumulate))
+  (print "[OK] Direct C-ABI cuBLASLt leaves (34 lt_as_* functions)")
+  (print (cat "W3B_DIRECT_CABI_OK checks=" (str (k/checks))))
+  0)

@@ -1,0 +1,57 @@
+;;; Hostile calls of all 84 leaves: random words with edge values, and lengths that are negative, short or full. Each slice is
+;;; a block of exactly the length it claims, so under Valgrind an access past it fails. Without Valgrind a trap or a hang
+;;; ends the driver.
+
+(module cuda_leaves.w50_pure_drivers.leaf_fuzz
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w50_leaves :as l)
+  (export check-fuzz)
+
+  (extern-c c-alarm "alarm" ((seconds u32)) -> u32)
+  (extern-c c-seed "fuzz_seed" ((v i64)) -> i64)
+  (extern-c c-next "fuzz_next" () -> i64)
+  (extern-c c-pick "fuzz_pick" () -> i64)
+  (extern-c c-fill "fuzz_fill" ((p c-ptr) (n i64)) -> i64)
+
+  ;; A random one of the hostile lengths.
+  (def- some-length () -> int !ffi
+    (nth (k/low32 (mod (let ((v (c-next))) (if (< v 0) (+ v 18446744073709551616) v)) 15))
+         '(-1 -9223372036854775808 0 1 7 32 48 56 64 72 96 112 256 512 2048)))
+
+  ;; A block that claims n bytes, with a copy of the first ones of from.
+  (def- claimed ((from int) (n int)) -> int !ffi (k/copy! (k/claiming n) from (k/size-of n)))
+
+  ;; A random block of n bytes.
+  (def- random-block ((n i64)) -> int !ffi (let ((p (k/buf n))) (c-fill p n) p))
+
+  ;; One call of every leaf. Slice i starts with the bytes of source i, and the first three integers of each call are the same.
+  (def- fuzz-round () -> bool !ffi
+    (let* ((from (k/listing (lambda ((_i i64)) -> any (random-block 2048)) 3))
+           (lens (k/listing (lambda ((_i i64)) -> any (some-length)) 3)) (words (k/listing (lambda ((_i i64)) -> any (c-pick)) 3)))
+      (l/fuzz-leaves (lambda ((i i64)) -> int (claimed (nth (fxmod i 3) from) (nth (fxmod i 3) lens)))
+                     (lambda ((i i64)) -> int (if (fx< i 3) (nth i words) (c-pick))))
+      (l/fp4_as_kernel_args (k/low32 (mod (nth 0 words) 8)) (nth 1 words) (claimed (nth 0 from) (nth 0 lens))
+                            (claimed (nth 1 from) (nth 1 lens)))
+      t))
+
+  ;; Random blocks of these sizes, but a null pointer in place i.
+  (def- without ((i i64) (sizes (list i64))) -> (list int) !ffi
+    (if (null sizes) nil (cons (if (fx= i 0) 0 (random-block (car sizes))) (without (fx- i 1) (cdr sizes)))))
+
+  ;; FP4 argument and launch leaves with each slice missing in turn.
+  (def- check-missing () -> bool !ffi
+    (k/chk! "arguments without tokens" (= (l/raw_fp4_as_kernel_args 3 1 0 64 (random-block 80) 80) -1))
+    (k/chk! "arguments without output" (= (l/raw_fp4_as_kernel_args 3 1 (random-block 64) 64 0 80) -1))
+    (k/times (i 0 4)
+      (let ((p (without i '(80 336 88 104))))
+        (k/chk! "launch without a slice" (= (l/raw_fp4_as_kernel_launch (nth 0 p) 80 (nth 1 p) 336 (nth 2 p) 88 0 (nth 3 p) 104)
+                                            -1)))))
+
+  ;; 256 rounds, with a watchdog for leaves that never return.
+  (def check-fuzz () -> bool !ffi
+    (c-alarm 60)
+    (c-seed 16711396165554722)
+    (k/times (_i 0 256) (k/scope (fuzz-round)))
+    (k/scope (check-missing))
+    (c-alarm 0)
+    t))

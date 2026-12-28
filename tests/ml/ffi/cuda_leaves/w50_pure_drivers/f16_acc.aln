@@ -1,0 +1,129 @@
+;;; Order of the CUDA calls of the Hopper accumulation path, rt_lt_f16_acc_try: when it asks for the SM count, loads its
+;;; module and launches, for six orders of three shapes. The mock gives out handles with the ARM64 tag 0xb4 and follows
+;;; void **params to each value.
+
+(module cuda_leaves.w50_pure_drivers.f16_acc
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w50_pure_drivers.lt_mock :only (tag stream))
+  (import cuda_leaves.w50_pure_drivers.lt_leaves :only (acc-key!))
+  (import w50_c :as rt)
+  (export check-f16-acc)
+
+  ;; Device number of the session.
+  (def- device () -> i64 3)
+  ;; The module that the mock loads.
+  (def- module-handle () -> int (tag 769))
+  ;; The kernel for F16, or for BF16.
+  (def- kernel ((bf16 bool)) -> int (tag (if bf16 802 801)))
+  ;; The dimensions of the three shapes.
+  (def- shape ((m i64)) -> (list i64) (if (fx= m 4096) '(4096 4096 1024) (list m 4096 4096)))
+
+  ;; Counters of this mock, in the tallies that lt_mock.aln leaves free: SM count, attribute queries, loads, launches, the
+  ;; grid of the last launch, encoded tensor maps and the M of the current product.
+  (defmacro n (name) `(k/tally ,(fx+ 40 (place name))))
+  ;; Stores v in one of them.
+  (defmacro n! (name v) `(k/tally! ,(fx+ 40 (place name)) ,v))
+  ;; Number of a counter.
+  (def- place ((name any)) -> i64
+    (cond ((eq name 'sms) 0) ((eq name 'attrs) 1) ((eq name 'loads) 2) ((eq name 'launches) 3) ((eq name 'grid) 4)
+          ((eq name 'maps) 5) (t 6)))
+
+  ;; Version 9.0 and the SM count.
+  (def- on-attribute ((v int) (id i64) (dev i64)) -> i64 !ffi
+    (k/hook-chk! "device" (fx= dev (device)))
+    (n! attrs (+ (n attrs) 1))
+    (ffi-write-i32 v 0 (cond ((fx= id 75) 9) ((fx= id 16) (k/low32 (n sms))) (t 0)))
+    0)
+
+  ;; Loads PTX text, which must be the accumulation module.
+  (def- on-load ((out int) (image int) (_count i64) (_options int) (_values int)) -> i64 !ffi
+    (k/hook-chk! "module image" (fx>= (string-find (k/cstr-at image 1048576) "alien_sm90a_gemm_acc_bf16" 0) 0))
+    (n! loads (+ (n loads) 1))
+    (ffi-write-u64 out 0 (module-handle))
+    0)
+
+  ;; Finds a kernel by its exact name.
+  (def- on-function ((out int) (mod int) (name int)) -> i64 !ffi
+    (let* ((nm (k/cstr-at name 64)) (bf (equal nm "alien_sm90a_gemm_acc_bf16")))
+      (k/hook-chk! "kernel lookup" (and (= mod (module-handle)) (or bf (equal nm "alien_sm90a_gemm_acc_f16"))))
+      (ffi-write-u64 out 0 (kernel bf))
+      0))
+
+  ;; Raises the shared memory limit of a kernel.
+  (def- on-function-attribute ((f int) (id i64) (v i64)) -> i64 !ffi
+    (k/hook-chk! "kernel attribute" (and (or (= f (kernel nil)) (= f (kernel t))) (fx= id 8) (fx= v 230400)))
+    0)
+
+  ;; Encodes a tensor map of operand i, whose device address it must get, by writing that address into the map.
+  (def- on-encode ((map int) (dtype i64) (rank i64) (p int) (_gd int) (_gs int) (_bd int) (_es int) (_i i64) (_sw i64) (_l2 i64)
+                   (_oob i64)) -> i64 !ffi
+    (let ((i (fxmod (k/low32 (n maps)) 4)))
+      (k/hook-chk! "tensor map operand" (and (= p (tag (fx* 4096 (fx+ i 1)))) (fx= dtype 9) (fx= rank 2)))
+      (n! maps (+ (n maps) 1))
+      (k/fill-byte! map 0 128)
+      (ffi-write-u64 map 0 p)
+      0))
+  (export-c "cuTensorMapEncodeTiled" on-encode
+    ((map c-ptr) (dtype i32) (rank u32) (p c-ptr) (gd c-ptr) (gs c-ptr) (bd c-ptr) (es c-ptr) (i i32) (sw i32) (l2 i32) (oob i32))
+    -> i32)
+
+  ;; Address of launch parameter i.
+  (def- cell ((params int) (i i64)) -> int !ffi (ffi-read-ptr params (fx* 8 i)))
+
+  ;; A launch passes four tensor maps and M, N and K, each through its own cell.
+  (def- on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (shared i64) (s int) (params int) (extra int)) ->
+        i64 !ffi
+    (let ((want (shape (k/low32 (n m)))))
+      (k/hook-chk! "launch handles" (and (= f (kernel t)) (= s (stream)) (= extra 0) (fx= shared 230400)))
+      (k/hook-chk! "launch block" (and (fx= gy 1) (fx= gz 1) (fx= bx 384) (fx= by 1) (fx= bz 1)))
+      (k/times (i 0 4) (k/hook-chk! "launch operand" (= (ffi-read-ptr (cell params i) 0) (tag (fx* 4096 (fx+ i 1))))))
+      (k/times (i 0 3) (k/hook-chk! "launch dimension" (fx= (ffi-read-u32 (cell params (fx+ 4 i)) 0) (nth i want))))
+      (n! launches (+ (n launches) 1))
+      (n! grid gx)
+      0))
+
+  ;; A session with this many SMs and fresh counters.
+  (def- session! ((sms i64)) -> int !ffi
+    (n! sms sms) (n! attrs 0) (n! loads 0) (n! launches 0) (n! grid 0) (n! maps 0)
+    (c/hooks! (c/new "RtState" "cublaslt" (c/new "struct RtCublasLt") "cu.stream" (stream) "cu.dev" (device)) "RtState"
+              "cu.cuDeviceGetAttribute" on-attribute "cu.cuModuleLoadDataEx" on-load "cu.cuModuleGetFunction" on-function
+              "cu.cuFuncSetAttribute" on-function-attribute "cu.cuLaunchKernel" on-launch))
+
+  ;; Tries M by N by K for this M, only prepared or run, and checks the result, the loads and the launches so far.
+  (def- try! ((st int) (m i64) (prepare bool) (rc i64) (loads i64) (launches i64)) -> bool !ffi
+    (let* ((s (shape m)) (slot (lambda ((i i64)) -> int (c/new "RtSlot" "dev_ptr" (tag (fx* 4096 i))))) (launched (k/zbuf 1)))
+      (n! m m)
+      (n! maps 0)
+      (let ((got (rt/rt_lt_f16_acc_try st (acc-key! m (nth 1 s) (nth 2 s) (c/enum "DT_BF16")) prepare (slot 1) (slot 2) (slot 3)
+                                       (slot 4) launched
+                                       (k/zbuf 32) (k/zbuf 64) 64)))
+        (k/chk! (cat "accumulation of M = " (str m)) (and (fx= got rc) (= (n loads) loads) (= (n launches) launches)))
+        (k/chk! "launch reported" (fx= (ffi-read-u8 launched 0) (if (and (fx= rc 1) (not prepare)) 1 0))))))
+
+  ;; Checks the grid of the last launch.
+  (def- grid! ((want i64)) -> bool !ffi (k/chk! "grid is the SM count" (= (n grid) want)))
+  ;; Checks the SM count that the session keeps.
+  (def- sms! ((st int) (want i64)) -> bool !ffi
+    (k/chk! "stored SM count" (= (c/get (c/get st "RtState.cublaslt") "struct RtCublasLt.f16_acc_sms") want)))
+
+  ;; A refused shape does not load the module, a load happens once, preparing does not launch, and capture never loads.
+  (def check-f16-acc () -> bool !ffi
+    (k/scope (let ((st (session! 114))) (try! st 512 nil 0 0 0) (sms! st 114) (try! st 1024 nil 1 1 1) (grid! 114)))
+    (k/scope (let ((st (session! 114))) (try! st 1024 nil 1 1 1) (grid! 114)))
+    (k/scope (let ((st (session! 114))) (try! st 4096 nil 1 1 1) (try! st 1024 nil 1 1 2) (grid! 114)))
+    (k/scope
+      (let ((st (session! 114)))
+        (try! st 1024 t 1 1 0)
+        (let ((before (n attrs)))
+          (c/put! st "RtState.cu.is_capturing" 1)
+          (try! st 1024 nil 1 1 1)
+          (grid! 114)
+          (k/chk! "no query during capture" (= (n attrs) before)))))
+    (k/scope
+      (let ((st (session! 114)))
+        (c/put! st "RtState.cu.is_capturing" 1)
+        (try! st 1024 nil 0 0 0)
+        (k/chk! "capture starts nothing" (= (n attrs) 0))))
+    (k/scope (let ((st (session! 132))) (try! st 1024 nil 0 0 0) (sms! st 132) (try! st 4096 nil 1 1 1) (grid! 132)
+                  (try! st 1024 nil 0 1 1)))))

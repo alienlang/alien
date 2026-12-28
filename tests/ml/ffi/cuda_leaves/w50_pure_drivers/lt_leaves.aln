@@ -1,0 +1,182 @@
+;;; Leaves of the four cuBLAS modules against plain references and at the edges of 64-bit addresses, table sizes and tile
+;;; counts, with the runtime's own wrappers around them.
+
+(module cuda_leaves.w50_pure_drivers.lt_leaves
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w50_pure_drivers.lt_mock :only (tag))
+  (import cuda_leaves.w50_pure_drivers.lt_tables :only (key!))
+  (import w50_leaves :as l)
+  (import w50_c :as rt)
+  (export check-leaves acc-key!)
+
+  ;; Smallest b up to 31 with 2^b >= m.
+  (def- bucket-ref ((m i64) (b i64)) -> i64 (if (or (fx= b 31) (fx>= (fxshl 1 b) m)) b (bucket-ref m (fx+ b 1))))
+
+  ;; Size buckets against a shift loop.
+  (def- check-size-buckets () -> bool !ffi
+    (k/times (m 0 10001) (k/chk! "size bucket" (fx= (rt/rt_lt_m_bucket m) (bucket-ref m 0))))
+    (k/chk! "largest size bucket" (fx= (rt/rt_lt_m_bucket 2147483647) 31)))
+
+  ;; Heuristics with algorithms 3v + 1 and v, for each v of vs, in a block for n.
+  (def- numbered ((vs (list i64)) (n i64)) -> int !ffi
+    (let ((p (k/zbuf (fx* n (c/size "RtLtHeuristic"))))) (number! p vs) p))
+
+  ;; Stores them at p.
+  (def- number! ((p int) (vs (list i64))) -> i64 !ffi
+    (if (null vs) 0
+      (progn (c/fill! p "RtLtHeuristic" "algo.data[0]" (fx+ (fx* 3 (car vs)) 1) "algo.data[7]" (car vs))
+             (number! (+ p (c/size "RtLtHeuristic")) (cdr vs)))))
+
+  ;; out with the elements of xs that it does not hold yet at its end, by comparing all pairs.
+  (def- merged-ref ((out (list i64)) (xs (list i64))) -> (list i64)
+    (cond ((null xs) out) ((null (member (car xs) out)) (merged-ref (append out (list (car xs))) (cdr xs)))
+          (t (merged-ref out (cdr xs)))))
+
+  ;; Merging 48 heuristics with repeats into 20.
+  (def- check-merge () -> bool !ffi
+    (let* ((first (k/listing (lambda ((i i64)) -> any i) 20)) (extra (k/listing (lambda ((i i64)) -> any (fxmod i 25)) 48))
+           (want (merged-ref first extra))
+           (out (numbered first 64)) (count (k/i32s '(20))))
+      (rt/rt_lt_merge_heuristics out count 64 (numbered extra 64) 48)
+      (k/chk! "merged heuristics"
+        (and (fx= (k/i32-at count 0) (len want)) (k/same-bytes? out (numbered want 64)
+                                                                (fx* (len want) (c/size "RtLtHeuristic")))))))
+
+  ;; 300 keys through a cache of 256, then the graph buckets of the same state: a graph in use is skipped.
+  (def- check-cache-and-graphs () -> bool !ffi
+    (let* ((lt (c/new "struct RtCublasLt")) (st (c/new "RtState" "cublaslt" lt)) (victim (k/zbuf 8))
+           (tb (c/at lt "struct RtCublasLt.tbkt")) (n (c/size "RtLtTbktState"))
+           (geometry (fxor (c/size "RtCudaGraph") (fxshl (c/off "RtCudaGraph.in_use") 32)))
+           (pick (lambda ((need i64)) -> int (l/raw_lt_as_tbkt_pick_gid tb n (c/at st "RtState.cgraphs") (c/size "RtState.cgraphs")
+                                                                        need geometry))))
+      (k/times (i 0 300)
+        (k/scope
+          (let* ((key (c/fill! (key! (fx+ 16 i) 64 128 (c/enum "DT_BF16")) "RtLtKey" "lda" 128 "ldb" 64 "ldc" 64 "ep"
+                               (c/enum "RT_LT_BIAS")))
+                 (hit (progn (ffi-write-ptr victim 0 0) (rt/rt_lt_cache_lookup lt key victim))) (old (ffi-read-ptr victim 0)))
+            (k/chk! "new key misses" (and (= hit 0) (not (= old 0))))
+            (k/chk! "free entries go first" (or (fx>= i 256) (= (c/get old "RtLtEntry.used") 0)))
+            (k/copy! (c/at old "RtLtEntry.key") key 48)
+            (c/put! old "RtLtEntry.used" (fx+ i 1))
+            (k/chk! "stored key hits" (= (rt/rt_lt_cache_lookup lt key victim) old)))))
+      (rt/rt_lt_tbkt_push lt 3 4096 1)
+      (rt/rt_lt_tbkt_push lt 7 12288 1)
+      (c/put! (c/at st "RtState.cgraphs" 7) "RtCudaGraph.in_use" 1)
+      (k/chk! "graph in use skipped" (= (pick 8192) 0))
+      (k/chk! "free graph picked" (= (pick 4096) 3))
+      (k/chk! "buckets empty" (and (= (c/get tb "RtLtTbktState.tbkt_mask") 0)
+                                   (= (c/get tb "RtLtTbktState.reclaimable_graph_scratch") 0)))
+      (k/fill-byte! tb 0 n)
+      (c/fill! tb "RtLtTbktState" "tbkt_mask" 4096 "tbkt_head[12]" 5 "tbkt_next[5]" 5 "tbkt_prev[5]" 300 "tbkt_of_gid[5]" 12)
+      (k/chk! "bucket loop ends" (= (pick 4096) 0))
+      (c/fill! tb "RtLtTbktState" "tbkt_queued[5]" 1 "tbkt_next[5]" 300 "tbkt_prev[5]" 300)
+      (k/chk! "bucket links out of range" (= (l/raw_lt_as_tbkt_remove tb n 5) 1))))
+
+  ;; A U8 tensor of n elements that ends bytes after dev, as the FP4 planner sees it.
+  (def- packed ((dev int) (n i64) (bytes i64)) -> int !ffi
+    (let ((d (c/new "RtFp4SlotDesc")))
+      (rt/rt_fp4_pack_slot (c/new "RtSlot" "in_use" 1 "is_cuda" 1 "dtype" (c/enum "DT_U8") "dev_ptr" dev "numel" n "nbytes" bytes)
+                           d)
+      d))
+
+  ;; Result of planning a swizzle of 1 x 32 from address a to address b.
+  (def- swizzle ((a int) (b int)) -> int !ffi
+    (let* ((n (c/size "RtFp4SlotDesc")) (both (k/buf (fx* 2 n))))
+      (k/copy! both (packed a 64 64) n)
+      (k/copy! (+ both n) (packed b 512 32) n)
+      (l/fp4_as_plan_op (c/new "RtFp4ArgsDesc" "op" 2 "phase" 1 "d[0]" 1 "d[1]" 1 "d[2]" 32) both (c/new "RtFp4PlanDesc"))))
+
+  ;; The six words of slot number id at dev with 2^63 - 1 elements and bytes, or of no slot.
+  (def- huge-slot ((dev int) (id int)) -> (list int) (if (= id 0) (list 0 0 0 0 0 0) (list dev (k/imax) (k/imax) 0 3 id)))
+
+  ;; Epilogue names, and operand ranges that end past the last address.
+  (def- check-operands () -> bool !ffi
+    (let* ((tf32 (k/i32s '(7))))
+      (k/chk! "gradient epilogue with TF32"
+        (and (= (rt/rt_lt_parse_epilogue_ex (k/cstr "dgelu_bgrad_tf32") tf32) (c/enum "RT_LT_DGELU_BGRAD"))
+             (fx= (k/i32-at tf32 0) 1)))
+      (k/chk! "epilogue with a SiLU" (= (rt/rt_lt_parse_epilogue_ex (k/cstr "silu_bias") tf32) (c/enum "RT_LT_SILU_BIAS")))
+      (k/chk! "unknown epilogue" (= (rt/rt_lt_parse_epilogue_ex (k/cstr "bad_ep") tf32) 0))
+      (k/chk! "both ranges end past the last address" (= (swizzle (- (k/u64max) 16) (- (k/u64max) 4)) -5))
+      (k/chk! "one range does" (= (swizzle 4096 (- (k/u64max) 4)) 0))
+      (k/chk! "tagged ranges" (and (= (swizzle (tag 4096) (tag 4160)) 0) (= (swizzle (tag 4096) (tag 4159)) -5)))
+      (k/chk! "product with a NaN factor"
+        (= (l/cb_as_plan_op (c/new "RtCbArgsDesc" "op" 3 "batch" 1 "m" 4 "n" 4 "k" 4 "has_ex" 1 "alpha_u32" 2143289344)
+             (k/i64s (list 4096 64 256 0 1 1 8192 64 256 0 1 2 16384 64 256 0 1 3)) (c/new "RtCbPlanDesc")) -7))
+      (let ((req (c/new "RtLtExecReq" "key.m" 2147483647 "key.n" 2147483647 "key.k" 1 "key.dtype" (c/enum "DT_F32") "key.ep"
+                        (c/enum "RT_LT_NONE"))))
+        (k/chk! "operands of 2^62 elements"
+          (= (l/lt_as_exec_validate req (k/i64s (append (huge-slot 4096 1)
+                                                        (append (huge-slot 8192 2) (append (huge-slot 0 0)
+                                                                                           (append (huge-slot 16384 3) (append (huge-slot 0 0) (huge-slot 0 0)))))))
+               (c/new "RtLtExecOut")) -2)))))
+
+  ;; A lookup work area of size bytes for 64-byte entries, with the given words 3 and 4.
+  (def- cache-meta ((size i64) (w3 i64) (w4 i64)) -> int !ffi
+    (let ((p (k/zbuf size))) (k/w! p 0 64) (k/w! p 2 8) (k/w! p 3 w3) (k/w! p 4 w4) p))
+
+  ;; The three caches hash at most 65,535 entries. The block holds one more, so only that limit can refuse 65,536. Scratch
+  ;; sizes near 2^64 do not fit, and a median has 1, 2, 3 or 5 values.
+  (def- check-capacities () -> bool !ffi
+    (let* ((n 65535) (entries (k/zbuf (fx* 64 (fx+ n 1)))) (key (key! 16 16 16 (c/enum "DT_F32"))) (md (k/u32s '(5 4 3 2 1 6 7 8))))
+      (k/each (r (list (list n 0) (list (fx+ n 1) -1)))
+        (let ((cap (nth 0 r)) (want (nth 1 r)) (bytes (k/size entries)))
+          (k/chk! "cuBLASLt cache size" (let ((p (cache-meta 112 0 cap)))
+                                             (= (l/raw_lt_as_cache_lookup entries bytes (k/zbuf 512) 512 p 112) want)))
+          (k/chk! "FP8 cache size" (let ((p (cache-meta 104 cap (fx+ n 1))))
+                                        (= (l/raw_fp8_as_cache_lookup entries bytes (k/zbuf 512) 512 p 104) want)))
+          (k/chk! "FP4 cache size" (let ((p (cache-meta 72 cap (fx+ n 1))))
+                                        (= (l/raw_fp4_as_cache_lookup entries bytes (k/zbuf 512) 512 p 72) want)))))
+      (c/fill! key "RtLtKey" "lda" 16 "ldb" 16 "ldc" 16)
+      (k/each ((cap i64) '(-1 -11)) (k/chk! "scratch cap near 2^64" (= (l/lt_as_cgraph_scratch_layout key cap (k/zbuf 64)) 0)))
+      (k/each ((count i64) '(4 6 1000000)) (k/chk! "median of another count" (= (l/lt_as_median_u32 md count) 0)))))
+
+  ;; Bytes that a gradient epilogue transposes, up to the cap of 64 GiB. Rows: M, N, K, ta, tb, type, epilogue, bytes.
+  (def- check-transposes () -> bool !ffi
+    (let ((bf16 (c/enum "DT_BF16")) (f32 (c/enum "DT_F32")) (ga (c/enum "RT_LT_BGRADA")) (gb (c/enum "RT_LT_BGRADB"))
+          (top 2147483647))
+      (k/each (r (list (list 16 8 24 0 0 bf16 ga 768) (list 16 8 24 1 0 bf16 ga 0) (list 16 8 24 1 1 f32 gb 768)
+                       (list top 8 top 0 1 f32 ga -1)
+                       (list 1048576 8 32768 0 1 f32 ga -1)))
+        (k/chk! (cat "transpose bytes " (str r))
+          (= (l/lt_as_transpose_bytes (c/new "RtLtKey" "m" (nth 0 r) "n" (nth 1 r) "k" (nth 2 r) "ta" (nth 3 r) "tb" (nth 4 r)
+                                             "dtype" (nth 5 r) "ep" (nth 6 r)))
+             (nth 7 r))))
+      (k/each (r '((64 256) (-1 -1) (34359738368 -1)))
+              (k/chk! "temporary bytes" (= (l/lt_as_tmp_bytes_checked f32 (nth 0 r)) (nth 1 r))))))
+
+  ;; The key of an accumulating product with a transposed B.
+  (def acc-key! ((m i64) (n i64) (kk i64) (dtype i64)) -> int !ffi
+    (c/fill! (key! m n kk dtype) "RtLtKey" "tb" 1 "lda" kk "ldb" kk "ldc" n "acc" 1))
+
+  ;; The accumulation plan needs a tile for each SM. A refusal writes nothing. Rows: M, N, K, type, SMs, result, and words 0,
+  ;; 1, 5, 8 and 9 of the plan.
+  (def- check-accumulate () -> bool !ffi
+    (let ((bf (c/enum "DT_BF16")) (hf (c/enum "DT_F16")) (at (k/i64s '(4096 8192 12288 16384))) (bf132 (fx+ 132 (fxshl 1 32))))
+      (k/each (r (list (list 128 2048 2048 bf 132 0) (list 128 3072 3072 bf 132 0) (list 128 4096 4096 bf 132 0)
+                       (list 512 2048 2048 bf 132 0)
+                       (list 512 3072 3072 bf 132 0) (list 512 4096 4096 bf 132 0) (list 16768 256 512 bf 132 0)
+                       (list 512 4096 4096 bf 114 0)
+                       (list 16896 256 512 bf 132 bf132) (list 16896 256 512 bf 0 bf132)
+                       (list 4096 4096 1024 bf 132 bf132 1024 4096 4096 4096 4096)
+                       (list 2048 8192 2048 hf 132 132 2048 2048 8192 8192 2048)
+                       (list 1024 4096 4096 bf 114 (fx+ 114 (fxshl 1 32)))))
+        (let ((cfg (k/dirty 128 165)) (key (acc-key! (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r))) (want (nth 5 r)))
+          (k/chk! (cat "accumulation plan " (str r)) (= (l/lt_as_f16_acc_plan key at (nth 4 r) cfg) want))
+          (if (= want 0) (k/chk! "refusal writes nothing" (k/filled? cfg 165 0 128)) nil)
+          (if (fx> (len r) 6)
+            (k/chk! "accumulation extents"
+              (equal (list (ffi-read-u64 cfg 0) (ffi-read-u64 cfg 8) (ffi-read-u64 cfg 40) (ffi-read-u64 cfg 64)
+                           (ffi-read-u64 cfg 72))
+                     (list (nth 6 r) (nth 7 r) (nth 8 r) (nth 9 r) (nth 10 r)))) nil)))))
+
+  ;; Every group.
+  (def check-leaves () -> bool !ffi
+    (check-size-buckets)
+    (k/scope (check-merge))
+    (k/scope (check-cache-and-graphs))
+    (k/scope (check-operands))
+    (k/scope (check-capacities))
+    (k/scope (check-transposes))
+    (k/scope (check-accumulate))))

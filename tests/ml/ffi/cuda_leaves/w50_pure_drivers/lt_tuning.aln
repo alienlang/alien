@@ -1,0 +1,194 @@
+;;; The plain tuner of rt_cublaslt.h against planned times: which candidates duel the heuristic's first choice, the gain they
+;;; need, and what stays when time or the driver fails.
+
+(module cuda_leaves.w50_pure_drivers.lt_tuning
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w50_pure_drivers.lt_mock :as m)
+  (import w50_c :as rt)
+  (export check-lt-tuning)
+
+  ;; The session, its buffers, the entry to tune, the operands, the first choice and the best time so far.
+  (struct Plain (st int) (bufs int) (entry int) (a int) (b int) (d int) (top int) (best int))
+
+  ;; A BF16 tensor at a tagged device address.
+  (def- slot ((n i64)) -> int !ffi (c/new "RtSlot" "in_use" 1 "is_cuda" 1 "dtype" (c/enum "DT_BF16") "dev_ptr" (m/tag n)))
+
+  ;; A session on sm_100. The runtime hands cuBLASLt operand B first.
+  (def- setup () -> Plain !ffi
+    (let ((st (car (m/session!))))
+      (m/expect-operands! 4096 6144 16384)
+      (k/copy! (c/at st "RtState.sm_arch") (k/cstr "sm_100") 7)
+      (make-plain st (c/new "RtLtStreamBufs" "plain_start" (m/event-start) "plain_stop" (m/event-stop) "workspace" (m/workspace)
+                            "stream" (m/stream))
+                  (c/new "RtLtEntry") (slot 6144) (slot 4096) (slot 16384) (c/new "RtLtHeuristic") (k/zbuf 4))))
+
+  ;; A deadline that a real clock does not reach here.
+  (def- far () -> int !ffi (+ (rt/rt_lt_monotonic_ns) 60000000000))
+  ;; ns after the start of the simulated clock.
+  (def- after ((ns i64)) -> i64 (fx+ (m/t0) ns))
+
+  ;; Heuristics 0 to n - 1 with step more bytes of workspace each.
+  (def- ranked! ((n i64) (step i64)) -> i64 !ffi (m/heuristics! (k/listing (lambda ((i i64)) -> any (cons i (fx* i step))) n)))
+
+  ;; Searches with reps launches in each of samples samples, from algorithm 0 with the given best time.
+  (def- search! ((p Plain) (reps i64) (samples i64) (best f64) (cost int) (deadline int)) -> i64 !ffi
+    (c/fill! (plain-entry p) "RtLtEntry" "algo.data[0]" 0 "workspace_size" 0)
+    (k/f32! (plain-best p) 0 best)
+    (rt/rt_lt_search_plain (plain-st p) (plain-bufs p) (plain-entry p) (plain-a p) (plain-b p) (plain-d p) (plain-top p)
+      (c/new "RtLtPlainCfg" "eligible" 1 "batch_reps" reps "n_samples" samples "skip_classic" 1) (plain-best p) cost deadline)
+    0)
+
+  ;; The best time after a search.
+  (def- best ((p Plain)) -> f64 !ffi (ffi-read-f32 (plain-best p) 0))
+
+  ;; Checks the algorithm of the entry.
+  (def- adopts! ((msg str) (p Plain) (want i64)) -> bool !ffi
+    (let ((got (c/get (plain-entry p) "RtLtEntry.algo.data[0]"))) (k/chk! (cat msg ": " (str got)) (= got want))))
+
+  ;; Checks that algorithm 0 and its time of 10 ms stay.
+  (def- keeps! ((msg str) (p Plain)) -> bool !ffi (progn (adopts! msg p 0) (k/chk! (cat msg ", best time") (f64= (best p) 10.0))))
+
+  ;; Checks the number of timed samples.
+  (def- samples! ((msg str) (n i64)) -> bool !ffi (k/chk! (cat msg ": " (str (m/ref timed)) " samples") (= (m/ref timed) n)))
+
+  ;; The two fastest candidates within 1.003 of the best duel algorithm 0 in the order A-B-B-A and need a ratio below 0.998.
+  (def- check-duels ((p Plain)) -> bool !ffi
+    (m/times! '(10.0 10.0))
+    (m/duel! 1 '(10.0 10.0))
+    (m/set! drift (f64->f32-bits 1.5))
+    (ranked! 2 64)
+    (search! p 1 1 10.0 1000000 (far))
+    (keeps! "equal kernels under drift" p)
+    (samples! "equal kernels" 5)
+    (k/chk! "A-B-B-A order" (equal (m/sample-ids 1 5) '(0 1 1 0)))
+    (m/times! '(10.0 10.04 10.01 9.99 10.02))
+    (m/duel! 20 '(10.0 0.0 9.97 9.985))
+    (ranked! 5 128)
+    (search! p 4 5 10.0 1000000 (far))
+    (adopts! "second finalist wins" p 2)
+    (k/chk! "its workspace and time" (and (= (c/get (plain-entry p) "RtLtEntry.workspace_size") 256)
+                                          (m/near? (best p) 9.97 1.0e-4)))
+    (samples! "medians of five" 60)
+    (k/chk! "launches in a sample" (equal (m/sample-reps 0 1) '(4)))
+    (m/times! '(10.0 9.985))
+    (ranked! 2 0)
+    (search! p 1 1 10.0 1000000 (far))
+    (keeps! "gain of 0.9985" p)
+    (m/times! '(10.0 9.5 9.6))
+    (m/duel! 2 '(10.0 9.5 9.5))
+    (ranked! 3 0)
+    (search! p 1 1 10.0 1000000 (far))
+    (adopts! "tie of the finalists" p 1))
+
+  ;; A duel with a failed sample never counts, and the other finalist still gets its turn. A lost device changes nothing.
+  (def- check-failures ((p Plain)) -> bool !ffi
+    (k/times (i 0 4)
+      (m/times! '(10.0 8.0))
+      (m/set! fail-seq (fx+ 1 i))
+      (ranked! 2 0)
+      (search! p 1 1 10.0 1000000 (far))
+      (k/chk! "session survives" (= (c/get (plain-st p) "RtState.poisoned") 0))
+      (keeps! "partial duel" p)
+      (m/times! '(10.0 9.0 9.5))
+      (m/set! fail-seq (fx+ 2 i))
+      (ranked! 3 0)
+      (search! p 1 1 10.0 1000000 (far))
+      (k/chk! "session survives" (= (c/get (plain-st p) "RtState.poisoned") 0))
+      (adopts! "other finalist" p 2))
+    (m/times! '(10.0 9.0 9.5))
+    (m/set! poison-seq 7)
+    (ranked! 3 0)
+    (search! p 1 1 10.0 1000000 (far))
+    (k/chk! "lost device poisons the session" (= (c/get (plain-st p) "RtState.poisoned") 1))
+    (keeps! "lost device" p)
+    (c/put! (plain-st p) "RtState.poisoned" 0))
+
+  ;; Nothing runs with a cost past the budget, a best time that is no positive number or missing, or an old deadline.
+  (def- check-refusals ((p Plain)) -> bool !ffi
+    (let ((big (f32-bits->f64 2139095039)))
+      (m/times! '(0.0 5.0))
+      (ranked! 2 0)
+      (k/each (r (list (list 10.0 (k/u64max) (far)) (list 0.0 1000 (far)) (list (k/nan) 1000 (far)) (list (k/inf) 1000 (far))
+                       (list 10.0 1000 1)))
+        (search! p 1 1 (nth 0 r) (nth 1 r) (nth 2 r))
+        (adopts! "refused search" p 0)
+        (samples! "refused search" 0))
+      (rt/rt_lt_search_plain (plain-st p) (plain-bufs p) (plain-entry p) (plain-a p) (plain-b p) (plain-d p) (plain-top p)
+        (c/new "RtLtPlainCfg" "eligible" 1 "batch_reps" 1 "n_samples" 1 "skip_classic" 1) 0 1000 (far))
+      (samples! "search without a best time" 0)
+      (m/times! (list big (f64* 0.5 big)))
+      (ranked! 2 0)
+      (search! p 1 1 big 1000 (far))
+      (adopts! "largest float" p 1)
+      (k/chk! "finite best time" (k/finite? (best p)))))
+
+  ;; One tuning run on the simulated clock, which must settle on the faster algorithm 1 within the 800 ms budget. r has a
+  ;; label, the size, the time of algorithm 0, the factor of algorithm 1, the type and whether TF32 is on. Returns a report.
+  (def- tuning-run ((p Plain) (r any)) -> str !ffi
+    (let* ((n (nth 1 r)) (ms (m/single (nth 2 r))) (dt (nth 4 r))
+           (e (c/new "RtLtEntry" "key.m" n "key.n" n "key.k" n "key.dtype" dt "key.ep" (c/enum "RT_LT_NONE") "key.tf32" (nth 5 r))))
+      (m/times! (k/listing (lambda ((i i64)) -> any
+                                   (m/single (f64* ms (m/single (cond ((fx= i 0) 1.0) ((fx= i 1) (nth 3 r)) (t 1.05)))))) 16))
+      (m/simulate!)
+      (m/set! clock-per-launch 1)
+      (ranked! 16 64)
+      (k/each (s (list (plain-a p) (plain-b p) (plain-d p))) (c/put! s "RtSlot.dtype" dt))
+      (k/chk! "tuning settles"
+        (and (= (rt/rt_lt_tune_plain (plain-st p) (plain-bufs p) e (plain-a p) (plain-b p) (plain-d p))
+                (c/enum "RT_LT_TUNE_SETTLED"))
+             (= (c/get (plain-st p) "RtState.poisoned") 0)))
+      (k/chk! "faster algorithm adopted" (= (c/get e "RtLtEntry.algo.data[0]") 1))
+      (let ((ns (- (m/ref clock) (m/t0))))
+        (k/chk! "tuning budget kept" (< ns (c/enum "RT_LT_PLAIN_MAX_BUDGET_NS")))
+        (cat "[SIMCLK] " (nth 0 r) ": adopted=cand1 elapsed=" (str (/ ns 1000)) "us timed=" (str (m/ref timed))))))
+
+  ;; Products from 0.5 to 30 ms. The fast one gets medians of five.
+  (def- check-tuning-runs ((p Plain)) -> (list str) !ffi
+    (let* ((bf16 (c/enum "DT_BF16")) (f32 (c/enum "DT_F32"))
+           (runs (list (list "3.5ms-small-bf16" 4096 3.5 0.93 bf16 0) (list "5.5ms-small-f32" 4096 5.5 0.93 f32 1)
+                       (list "7.0ms-small-f32" 4096 7.0 0.93 f32 1)
+                       (list "30ms-large-bf16" 8192 30.0 0.93 bf16 0) (list "0.5ms-fast-bf16" 4096 0.5 0.997 bf16 0)))
+           (reports (k/listing (lambda ((i i64)) -> any (tuning-run p (nth i runs))) 5)))
+      (samples! "fast product" 98)
+      reports))
+
+  ;; Restarts the simulated clock with these times and as many heuristics.
+  (def- simulate! ((ms (list f64))) -> i64 !ffi (progn (m/times! ms) (ranked! (len ms) 0) (m/simulate!)))
+
+  ;; The time kept back for the duel, late samples, exact ties, sums past the float range and the edge of admission.
+  (def- check-limits ((p Plain)) -> bool !ffi
+    (simulate! '(10.0 5.0))
+    (k/each (r (list (list 150000000 500000000) (list 4611686018427388003 800000000) (list (- (k/u64max) 10) 800000000)))
+      (search! p 1 1 10.0 (nth 0 r) (+ (m/t0) (nth 1 r)))
+      (adopts! "no time for a duel" p 0)
+      (samples! "no time for a duel" 0))
+    (simulate! '(10.0 8.0))
+    (m/set! jump-seq 4 jump-ns (after 100000000))
+    (search! p 1 1 10.0 10000000 (after 100000000))
+    (keeps! "late last sample" p)
+    (samples! "late last sample" 5)
+    (k/each (r '((25.0 7.0 7.5) (35.0 29.0 29.5)))
+      (simulate! r)
+      (m/duel! 2 (list (nth 0 r) (nth 1 r) (nth 1 r)))
+      (search! p 1 1 (nth 0 r) 1000000 (after 60000000000))
+      (adopts! "exact tie" p 1))
+    (simulate! '(2.5e38 2.0e38))
+    (search! p 1 1 2.5e38 1000000 (after 60000000000))
+    (adopts! "sums past the float range" p 1)
+    (k/chk! "its best time" (and (k/finite? (best p)) (m/near? (best p) 2.0e38 1.0e33)))
+    (k/each (r '((10.05 0 1) (10.025 1 5)))
+      (simulate! (list 10.0 (nth 0 r)))
+      (m/duel! 1 '(10.0 9.0))
+      (search! p 1 1 10.0 1000000 (after 60000000000))
+      (adopts! (cat "admission of " (str (nth 0 r))) p (nth 1 r))
+      (samples! "admission" (nth 2 r))))
+
+  ;; Every group. Returns the reports of the tuning runs.
+  (def check-lt-tuning () -> (list str) !ffi
+    (k/scope
+      (let ((p (setup)))
+        (check-duels p)
+        (check-failures p)
+        (check-refusals p)
+        (let ((reports (check-tuning-runs p))) (check-limits p) reports)))))

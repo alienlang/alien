@@ -1,0 +1,162 @@
+;;; Builds and runs the Alien drivers that call ML leaves and static functions of the ML runtime.
+;;;
+;;; The runtime source is compiled as it is. objcopy then makes the static functions a driver needs global under a new name,
+;;; and bind_runtime.aln writes their bindings from the debug information, so no C is written for them.
+
+(module cuda_leaves.w50_pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (import ml.cabi_harness :as ch)
+  (import cuda_leaves.w50_pure_drivers.leaf_bindings :as b)
+  (export alien-bin target! bind-leaves! runtime-argv whole-functions compile-all! missing-tool check-bindings! bind-runtime!
+          expose! link-flags build-driver! run-driver! memcheck-driver!)
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def- must-run! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; The compiler: ALIEN_BIN, or the one of this checkout.
+  (def alien-bin () -> str !exec (let ((e (sh/getenv "ALIEN_BIN"))) (if (and (stringp e) (fx> (len e) 0)) (str e) "build/alien")))
+
+  ;; The compile target of this host. A host without one is an error, not another host's target.
+  (def target! () -> str !exec
+    (let ((u (s/trim (must-run! "uname" (list "uname" "-sm")))))
+      (cond
+        ((equal u "Linux x86_64") "x86-64-linux")
+        ((equal u "Linux aarch64") "aarch64-linux")
+        ((equal u "Darwin arm64") "aarch64-apple-darwin")
+        (t (error (cat "no Alien driver target for host " u))))))
+
+  ;; Writes module w50_leaves for the leaves (name sig) to dir.
+  (def bind-leaves! ((dir str) (leaves (list any))) -> nil !fs
+    (write-file (sh/path-join dir "w50_leaves.aln") (b/leaves-source leaves)) nil)
+
+  ;; Compiler command for the whole runtime source src: flags first, then those of its leaves. step tells what to do with it:
+  ;; -c, or -E and -dM to list the macros.
+  (def runtime-argv ((src str) (cc (list str)) (flags (list str)) (leaf-flags (list str)) (step (list str)) (out str)) -> (list str)
+    (append cc (append (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                             "-I." "-Iext/ml" "-Dmain=rt_daemon_main")
+                       (append flags (append leaf-flags (append step (list src "-o" out)))))))
+
+  ;; -O2 for compiler cc, but static functions keep the C calling convention and every argument, so a driver can call them.
+  ;; Clang has no option to spare them from its interprocedural passes, which drop constant arguments, so it runs no passes on
+  ;; its intermediate code. For GCC there are options. Without inlining, it no longer sees that two of its warnings are false in
+  ;; parts of the runtime that are not tested here. Nothing here needs the place of each variable, which takes it long to find.
+  (def whole-functions ((cc (list str))) -> (list str) !exec
+    (if (s/contains (must-run! "compiler version" (append cc (list "--version"))) "clang")
+      (list "-O2" "-Xclang" "-disable-llvm-passes")
+      (list "-O2" "-fno-inline" "-fno-ipa-sra" "-fno-ipa-cp" "-fno-ipa-icf" "-fkeep-static-functions" "-fno-var-tracking"
+            "-Wno-error=nonnull" "-Wno-error=maybe-uninitialized")))
+
+  ;; Runs the compiler commands, whose last word is the output, at the same time.
+  (def compile-all! ((cmds (list any))) -> bool (!io !exec !fs !fs-ro !actors !try)
+    (check-jobs (sh/run-parallel (len cmds) (jobs cmds))))
+
+  ;; One job for each command.
+  (def- jobs ((cmds (list any))) -> (list any)
+    (if (null cmds) nil (cons (vec (car (reverse (car cmds))) (car cmds) nil nil 900) (jobs (cdr cmds)))))
+
+  ;; Fails on the first job that did not end with status 0.
+  (def- check-jobs ((rs (list any))) -> bool
+    (cond
+      ((null rs) t)
+      ((fx= (at (car rs) 1) 0) (check-jobs (cdr rs)))
+      (t (error (cat "compile " (str (at (car rs) 0)) " failed: " (str (at (car rs) 2)) (str (at (car rs) 3)))))))
+
+  ;; The objcopy command: OBJCOPY, or the first one on PATH, or nil.
+  (def- objcopy () -> (list str) (!fs-ro !exec !try) (ch/compiler-command "OBJCOPY" (list "objcopy" "llvm-objcopy")))
+
+  ;; Why this host cannot reach static functions of the runtime, or nil.
+  (def missing-tool () -> (? str) (!fs-ro !exec !try)
+    (cond ((s/contains (target!) "darwin") "Mach-O objects are not supported") ((null (objcopy)) "objcopy not found") (t nil)))
+
+  ;; Runs script file of this directory, which reads debug information, with alien-run tool ar.
+  (def- run-script! ((ar str) (file str) (args (list str))) -> str !exec
+    (must-run! file
+      (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers"
+                    (sh/path-join "tests/ml/ffi/cuda_leaves/w50_pure_drivers" file)) args)))
+
+  ;; Checks that the generator of the bindings refuses what it cannot bind.
+  (def check-bindings! ((ar str)) -> bool !exec
+    (if (s/contains (run-script! ar "c_bindings_selftest.aln" nil) "C_BINDINGS_SELFTEST_OK") t
+      (error "c_bindings_selftest.aln did not finish")))
+
+  ;; Writes module w50_c for runtime object obj to dir. dwarf_reader.aln needs final offsets, so obj is linked with its leaves
+  ;; link first; that program never runs, so what the driver defines may be missing. listing is the runtime-argv command that
+  ;; lists the macros into file macros. ar is the alien-run tool.
+  (def bind-runtime! ((dir str) (ar str) (cc (list str)) (obj str) (link (list str)) (listing (list str)) (macros str)) -> str !exec
+    (let ((image (cat obj ".linked")))
+      (must-run! "link for debug information"
+        (append cc (cons obj (append link (list "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image)))))
+      (must-run! "preprocessor" listing)
+      (run-script! ar "bind_runtime.aln" (list image macros (target!) (sh/path-join dir "w50_c.aln")))))
+
+  ;; Makes the static functions fns of obj global as w50_name. A name that is missing fails the link of the driver. These are two
+  ;; runs, because llvm-objcopy looks up --globalize-symbol under the old name and GNU objcopy under the new one.
+  (def expose! ((obj str) (fns (list str))) -> str (!fs-ro !exec !try)
+    (let ((tool (objcopy)) (renamed (cat obj ".renamed.o")) (out (cat obj ".exposed.o")))
+      (must-run! "rename static functions" (append tool (append (each-fn "--redefine-sym=" fns "=w50_") (list obj renamed))))
+      (must-run! "make static functions global" (append tool (append (each-fn "--globalize-symbol=w50_" fns nil) (list renamed out))))
+      out))
+
+  ;; Option pre for each of fns, followed by mid and the name again unless mid is nil.
+  (def- each-fn ((pre str) (fns (list str)) (mid (? str))) -> (list str)
+    (if (null fns) nil (cons (cat pre (car fns) (if (null mid) "" (cat mid (car fns)))) (each-fn pre (cdr fns) mid))))
+
+  ;; Compiles a Typed Alien-S file with its machine code verified.
+  (def- build-leaf! ((dir str) (src str)) -> str !exec
+    (let ((obj (sh/path-join dir (cat (sh/basename src) ".o"))))
+      (must-run! (cat "compile " src)
+        (list (alien-bin) "--target" (target!) "--allow-static-mut" "--allow-fp-simd" "-O2" "--verify-ir" "--file" src "--out-obj"
+              obj))
+      obj))
+
+  ;; Builds each of srcs.
+  (def- build-leaves! ((dir str) (srcs (list str))) -> (list str) !exec
+    (if (null srcs) nil (cons (build-leaf! dir (car srcs)) (build-leaves! dir (cdr srcs)))))
+
+  ;; Compiles driver src against the modules in dir and links it with the objects link, once for each (tag . objects) of
+  ;; variants. Returns the programs in order.
+  (def build-driver! ((dir str) (cc (list str)) (src str) (leaves (list str)) (link (list str)) (variants (list any))) -> (list str)
+       !exec
+    (let* ((stem (sh/path-join dir (sh/basename src))) (obj (cat stem ".o")))
+      (must-run! (cat "compile " src)
+        (list (alien-bin) "--target" (target!) "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir"
+              "tests/ml/ffi"
+              "--lib-dir" dir "--file" src "--out-obj" obj))
+      (link-all! cc stem (cons obj (build-leaves! dir (cons "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" leaves)))
+                 link variants)))
+
+  ;; Linker flags of a driver for target: C code looks up callbacks by name in the program itself. On macOS libSystem has
+  ;; what libdl and libm have elsewhere.
+  (def link-flags ((target str)) -> (list str)
+    (if (s/contains target "darwin") (list "-Wl,-export_dynamic" "-pthread") (list "-rdynamic" "-pthread" "-ldl" "-lm")))
+
+  ;; Links one program for each variant.
+  (def- link-all! ((cc (list str)) (stem str) (objs (list str)) (link (list str)) (variants (list any))) -> (list str) !exec
+    (if (null variants) nil
+      (let ((exe (cat stem "." (car (car variants)))))
+        (must-run! (cat "link " exe)
+          (append (append cc objs) (append (cdr (car variants)) (append link (append (list "-o" exe) (link-flags (target!)))))))
+        (cons exe (link-all! cc stem objs link (cdr variants))))))
+
+  ;; Fails unless the run r ended with status 0 and printed exactly want as its last line. Returns the output.
+  (def- expect-line ((what str) (r (vec any)) (want str)) -> str
+    (let ((out (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (equal (car (reverse (s/split-lines out))) want)) out
+        (error (cat what " failed (rc=" (str (at r 0)) "), want " want ": " (at r 1) (at r 2))))))
+
+  ;; Runs a driver. Its last line must be want.
+  (def run-driver! ((exe str) (want str)) -> str !exec (expect-line exe (sh/exec-cmd (list exe) "") want))
+
+  ;; Runs a driver under Memcheck: no error, and no block of any kind left. False when this host has no Valgrind.
+  (def memcheck-driver! ((dir str) (exe str) (want str)) -> bool (!fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) nil
+        (stringp (expect-line (cat "Valgrind " exe)
+                   (sh/exec-cmd (vgs/valgrind-argv (str vg) dir
+                                  (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all"
+                                        "--errors-for-leak-kinds=all" exe)) "")
+                   want))))))

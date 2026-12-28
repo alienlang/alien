@@ -1,0 +1,22 @@
+;;; Checks of ext/ml/alien_ml_rt.c around the cuBLAS, cuBLASLt, FP8 and FP4 leaves, linked with the unmodified runtime.
+;;; m18_w3b_cublaslt_fs_test.aln builds it with trapping UBSan and with GCC's stack protector, runs both programs, the second
+;;; under Valgrind too, and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.lt_tables :as tables)
+(import cuda_leaves.w50_pure_drivers.fp8_tuning :as fp8)
+(import cuda_leaves.w50_pure_drivers.lt_tuning :as lt)
+(import cuda_leaves.w50_pure_drivers.lt_leaves :as leaves)
+(import cuda_leaves.w50_pure_drivers.f16_acc :as acc)
+(import cuda_leaves.w50_pure_drivers.leaf_fuzz :as fuzz)
+
+;; Every group in turn. The suite pins the count in the last line.
+(def main () -> i64 (!io !ffi)
+  (tables/check-tables)
+  (fp8/check-fp8-tuning)
+  (print (string-join (lt/check-lt-tuning) "\n"))
+  (leaves/check-leaves)
+  (acc/check-f16-acc)
+  (fuzz/check-fuzz)
+  (print (cat "W3B_RUNTIME_OK checks=" (str (k/checks))))
+  0)

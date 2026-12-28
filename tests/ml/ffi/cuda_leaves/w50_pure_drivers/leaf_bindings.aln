@@ -1,0 +1,56 @@
+;;; Writes the module w50_leaves, which binds Typed Alien-S leaves by name and signature.
+
+(module cuda_leaves.w50_pure_drivers.leaf_bindings
+  (export leaves-source bound param-names)
+
+  ;; Names p0, p1 and so on for the elements of ks.
+  (def param-names ((ks (list any)) (i i64)) -> (list str)
+    (if (null ks) nil (cons (cat "p" (str i)) (param-names (cdr ks) (fx+ i 1)))))
+
+  ;; An extern declaration of symbol sym and a function name of params that passes it args. A module cannot export an extern.
+  (def bound ((name str) (sym str) (params (list str)) (types (list str)) (ret str) (args (list str))) -> str
+    (cat "(extern-c c_" name " \"" sym "\" (" (string-join types " ") ") -> " ret ")\n"
+         "(def " name " (" (string-join params " ") ") !ffi (c_" name " " (string-join args " ") "))\n"))
+
+  ;; The two bindings of a leaf: raw_name takes each slice as an address and a length, and name takes whole blocks of
+  ;; driver_kit.aln. In sig, b is a slice and i an int64_t. The three lists grow in reverse.
+  (def- leaf-source ((nm str) (sig str) (i i64) (raw (list str)) (types (list str)) (args (list str))) -> str
+    (if (fx= i (len sig))
+      (cat (bound (cat "raw_" nm) nm (reverse raw) (reverse types) "i64" (reverse raw))
+           "(def " nm " (" (string-join (param-names (chars sig 0) 0) " ") ") !ffi (c_raw_" nm " " (string-join (reverse args) " ")
+           "))\n")
+      (let ((p (cat "p" (str i))))
+        (if (fx= (byte sig i) 98)
+          (leaf-source nm sig (fx+ i 1) (cons (cat p "n") (cons p raw))
+                       (cons (cat "(" p "n i64)") (cons (cat "(" p " c-ptr)") types))
+                       (cons (cat "(k/size " p ")") (cons p args)))
+          (leaf-source nm sig (fx+ i 1) (cons p raw) (cons (cat "(" p " i64)") types) (cons p args))))))
+
+  ;; The bytes of s from i on.
+  (def- chars ((s str) (i i64)) -> (list any) (if (fx= i (len s)) nil (cons (byte s i) (chars s (fx+ i 1)))))
+
+  ;; The bindings of each leaf (name sig).
+  (def- each-leaf ((xs (list any))) -> str
+    (if (null xs) "" (cat (leaf-source (nth 0 (car xs)) (nth 1 (car xs)) 0 nil nil nil) (each-leaf (cdr xs)))))
+
+  ;; Calls of each leaf with fuzz arguments: (slice i) for its slice i and (word i) for its integer i.
+  (def- fuzz-calls ((xs (list any))) -> str
+    (if (null xs) "" (cat " (" (nth 0 (car xs)) (fuzz-args (chars (nth 1 (car xs)) 0) 0 0) ")\n" (fuzz-calls (cdr xs)))))
+
+  ;; The arguments of one of them, after nb slices and ni integers.
+  (def- fuzz-args ((cs (list any)) (nb i64) (ni i64)) -> str
+    (cond
+      ((null cs) "")
+      ((fx= (car cs) 98) (cat " (slice " (str nb) ")" (fuzz-args (cdr cs) (fx+ nb 1) ni)))
+      (t (cat " (word " (str ni) ")" (fuzz-args (cdr cs) nb (fx+ ni 1))))))
+
+  ;; Exported names of the leaves.
+  (def- leaf-names ((xs (list any))) -> (list str)
+    (if (null xs) nil (cons (nth 0 (car xs)) (cons (cat "raw_" (nth 0 (car xs))) (leaf-names (cdr xs))))))
+
+  ;; Text of module w50_leaves: the bindings of the leaves (name sig), and fuzz-leaves, which calls each of them once.
+  (def leaves-source ((leaves (list any))) -> str
+    (cat "(module w50_leaves\n(import w18_pure_drivers.driver_kit :as k)\n(export fuzz-leaves "
+         (string-join (leaf-names leaves) " ") ")\n"
+         (each-leaf leaves) "(def fuzz-leaves ((slice (fn (i64) int !ffi)) (word (fn (i64) int !ffi))) !ffi\n" (fuzz-calls leaves)
+         " nil))\n")))

@@ -1,0 +1,128 @@
+;;; Macros that read and write C structs by member name. A path is "type.member.member[2]". It is looked up in the rows of
+;;; the generated module w50_c while the driver compiles, so an unknown name is a compile error and a known one costs
+;;; nothing at run time. Pointers, addresses, sizes and other unsigned members are read unsigned.
+
+(module cuda_leaves.w50_pure_drivers.c_struct
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w50_c :only (struct-rows constant-rows))
+  (export size off enum at get put! put-at! fill! new hooks!)
+
+  ;; Bytes of a scalar kind.
+  (def- scalar-size ((kind any)) -> i64
+    (cond
+      ((not (null (member kind '(u8 i8 bool)))) 1) ((not (null (member kind '(u16 i16)))) 2)
+      ((not (null (member kind '(u32 i32 f32)))) 4) (t 8)))
+
+  ;; The row of struct key.
+  (def- struct-row ((key str)) -> any
+    (let ((r (assoc key (struct-rows)))) (if (null r) (error (cat "c_struct: no struct " key)) (cdr r))))
+
+  ;; Bytes of a kind.
+  (def- kind-size ((kind any)) -> i64
+    (cond
+      ((not (pairp kind)) (scalar-size kind))
+      ((eq (car kind) 'struct) (car (struct-row (nth 1 kind))))
+      ((eq (car kind) 'array) (fx* (kind-size (nth 1 kind)) (nth 2 kind)))
+      (t 8)))
+
+  ;; The decimal number in s from byte i to the next "]".
+  (def- index-in ((s str) (i i64) (acc i64)) -> i64
+    (if (fx= (byte s i) 93) acc (index-in s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; The first of a and b that is not negative, or n.
+  (def- first-of ((a i64) (b i64) (n i64)) -> i64
+    (cond ((and (fx< a 0) (fx< b 0)) n) ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
+
+  ;; Offset and kind of the rest of a path, from byte i on, inside a value of this kind at offset off.
+  (def- walk ((path str) (i i64) (off i64) (kind any)) -> any
+    (cond
+      ((fx>= i (len path)) (cons off kind))
+      ((fx= (byte path i) 91)
+       (walk path (fx+ (string-find path "]" i) 1) (fx+ off (fx* (index-in path (fx+ i 1) 0) (kind-size (nth 1 kind))))
+             (nth 1 kind)))
+      (t (let* ((e (first-of (string-find path "." (fx+ i 1)) (string-find path "[" (fx+ i 1)) (len path)))
+                (m (if (and (pairp kind) (eq (car kind) 'struct)) (assoc (sub path (fx+ i 1) e) (cdr (struct-row (nth 1 kind))))
+                       nil)))
+           (if (null m) (error (cat "c_struct: no member " path)) (walk path e (fx+ off (nth 1 m)) (nth 2 m)))))))
+
+  ;; Offset and kind of a path.
+  (def- place ((path str)) -> any
+    (let ((e (first-of (string-find path "." 0) -1 (len path)))) (walk path e 0 (list 'struct (sub path 0 e)))))
+
+  ;; (size "path"): bytes of a struct or member.
+  (defmacro size (path) (kind-size (cdr (place path))))
+
+  ;; (off "path"): the offset of a member.
+  (defmacro off (path) (car (place path)))
+
+  ;; (enum "NAME"): the value of an enumerator or macro.
+  (defmacro enum (name) (let ((r (assoc name (constant-rows)))) (if (null r) (error (cat "c_struct: no constant " name)) (cdr r))))
+
+  ;; (at p "path") or (at p "array path" i): the address of a member or element.
+  (defmacro at (p path &rest i)
+    (let ((o (place path))) (if (null i) (list '+ p (car o))
+                                (list '+ p (list 'fx+ (car o) (list 'fx* (car i) (kind-size (nth 1 (cdr o)))))))))
+
+  ;; Code that loads a scalar of this kind.
+  (def- load-form ((p any) (off any) (kind any)) -> any
+    (list (cond
+            ((not (null (member kind '(u8 bool)))) 'ffi-read-u8) ((eq kind 'u16) 'ffi-read-u16) ((eq kind 'i32) 'ffi-read-i32)
+            ((eq kind 'u32) 'ffi-read-u32)
+            ((eq kind 'i64) 'ffi-read-i64) ((eq kind 'f32) 'ffi-read-f32) ((eq kind 'f64) 'ffi-read-f64)
+            ((or (eq kind 'u64) (eq kind 'ptr) (and (pairp kind) (eq (car kind) 'fn))) 'ffi-read-u64)
+            (t (error (cat "c_struct: cannot load " (str kind)))))
+          p off))
+
+  ;; Code that stores v in a scalar of this kind. A 32-bit store takes signed and unsigned values.
+  (def- store-form ((p any) (off any) (kind any) (v any)) -> any
+    (list (cond
+            ((not (null (member kind '(u8 i8 bool)))) 'ffi-write-u8) ((not (null (member kind '(u16 i16)))) 'ffi-write-u16)
+            ((not (null (member kind '(u32 i32)))) 'ffi-write-i32) ((eq kind 'i64) 'ffi-write-i64)
+            ((eq kind 'f32) 'ffi-write-f32) ((eq kind 'f64) 'ffi-write-f64)
+            ((or (eq kind 'u64) (eq kind 'ptr) (and (pairp kind) (eq (car kind) 'fn))) 'ffi-write-u64)
+            (t (error (cat "c_struct: cannot store " (str kind)))))
+          p off v))
+
+  ;; Offset code for element i of the array with this place.
+  (def- element ((o any) (i any)) -> any (list 'fx+ (car o) (list 'fx* i (kind-size (nth 1 (cdr o))))))
+
+  ;; (get p "path") or (get p "array path" i): the value of a member or element.
+  (defmacro get (p path &rest i)
+    (let ((o (place path))) (if (null i) (load-form p (car o) (cdr o)) (load-form p (element o (car i)) (nth 1 (cdr o))))))
+
+  ;; (put! p "path" v): stores v in a member.
+  (defmacro put! (p path v) (let ((o (place path))) (store-form p (car o) (cdr o) v)))
+
+  ;; (put-at! p "array path" i v): stores v in an element.
+  (defmacro put-at! (p path i v) (let ((o (place path))) (store-form p (element o i) (nth 1 (cdr o)) v)))
+
+  ;; The stores of the values that follow each member name in xs.
+  (def- fill-forms ((p any) (type str) (xs (list any))) -> (list any)
+    (if (null xs) nil
+      (let ((o (place (cat type "." (car xs))))) (cons (store-form p (car o) (cdr o) (nth 1 xs))
+                                                       (fill-forms p type (cdr (cdr xs)))))))
+
+  ;; (fill! p "type" "member" value ...): stores each value in the struct at p and returns p.
+  (defmacro fill! (p type &rest xs) (append (list 'let (list (list 'c-struct-at p)))
+                                            (append (fill-forms 'c-struct-at type xs) (list 'c-struct-at))))
+
+  ;; (new "type" "member" value ...): a zeroed struct with those members, in a block of its own.
+  (defmacro new (type &rest xs) `(fill! (k/zbuf (size ,type)) ,type ,@xs))
+
+  ;; Callback parameters for the kinds ks.
+  (def- hook-params ((ks (list any)) (names (list any))) -> (list any)
+    (if (null ks) nil
+      (cons (list (car names) (if (or (eq (car ks) 'ptr) (pairp (car ks))) 'c-ptr (car ks))) (hook-params (cdr ks) (cdr names)))))
+
+  ;; Code for a C function pointer to f with the type of the member at path.
+  (def- hook-form ((path str) (f any)) -> any
+    (let ((sig (nth 1 (cdr (place path)))))
+      (list 'ffi-callback f (hook-params (cdr sig) '(a b c d e f g h i j k l m n o p)) '->
+            (if (eq (car sig) 'ptr) 'c-ptr (car sig)))))
+
+  ;; The members and functions of xs with each function as a callback.
+  (def- hook-pairs ((type str) (xs (list any))) -> (list any)
+    (if (null xs) nil (cons (car xs) (cons (hook-form (cat type "." (car xs)) (nth 1 xs)) (hook-pairs type (cdr (cdr xs)))))))
+
+  ;; (hooks! p "type" "member" function ...): makes each function the callback of its member and returns p.
+  (defmacro hooks! (p type &rest xs) `(fill! ,p ,type ,@(hook-pairs type xs))))
