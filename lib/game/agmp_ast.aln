@@ -521,7 +521,8 @@
                    ((r/None) (r/None)))
                  (r/Some (make-agmpparseres (AgmpVar (sub src p p1)) p1))))))))))
 
-  ;; Prepend reversed expression list onto worklist in O(1) stack.
+  ;; Push rev onto the worklist last-first in O(1) stack. Node counting and bounds checks visit every node whatever the
+  ;; order, so a sequence needs no reverse copy first.
   (def- rev-append-exprs ((rev (list AgmpExpr)) (tail (list AgmpExpr))) -> (list AgmpExpr)
     (if (null rev) tail (rev-append-exprs (cdr rev) (cons (car rev) tail))))
 
@@ -535,7 +536,7 @@
           ((AgmpVar _) (expr-nodes-loop rest a1))
           ((AgmpLet _ v b) (expr-nodes-loop (cons v (cons b rest)) a1))
           ((AgmpIf c t0 f0) (expr-nodes-loop (cons c (cons t0 (cons f0 rest))) a1))
-          ((AgmpSeq es) (expr-nodes-loop (rev-append-exprs (reverse es) rest) a1))
+          ((AgmpSeq es) (expr-nodes-loop (rev-append-exprs es rest) a1))
           ((AgmpUnOp _ a) (expr-nodes-loop (cons a rest) a1))
           ((AgmpBinOp _ a b) (expr-nodes-loop (cons a (cons b rest)) a1))
           ((AgmpClamp x lo hi) (expr-nodes-loop (cons x (cons lo (cons hi rest))) a1))
@@ -590,7 +591,7 @@
           ((AgmpVar _) (expr-bounds-loop rest))
           ((AgmpLet _ v b) (expr-bounds-loop (cons v (cons b rest))))
           ((AgmpIf c t0 f0) (expr-bounds-loop (cons c (cons t0 (cons f0 rest)))))
-          ((AgmpSeq es) (expr-bounds-loop (rev-append-exprs (reverse es) rest)))
+          ((AgmpSeq es) (expr-bounds-loop (rev-append-exprs es rest)))
           ((AgmpUnOp _ a) (expr-bounds-loop (cons a rest)))
           ((AgmpBinOp _ a b) (expr-bounds-loop (cons a (cons b rest))))
           ((AgmpClamp x lo hi) (expr-bounds-loop (cons x (cons lo (cons hi rest)))))
