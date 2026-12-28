@@ -11,7 +11,7 @@
   (import result :as res)
   (import crypto :as crypto)
   (import ct :as ct)
-  (import base64 :as b64)
+  (import base64_ct :as b64)
   (import mvc.core :as core)
   (import mvc.types :as mvc)
   (import json :as json)
@@ -58,7 +58,7 @@
     (if (mw/cookiecfg-tls cfg) (cat "__Host-" (mw/cookiecfg-name cfg)) (mw/cookiecfg-name cfg)))
 
   ;; True when sid is the unpadded Base64url text of 16 bytes. The ID is a login credential, so this uses the codec for
-  ;; secrets (see base64 for its design intent and what was checked; this call itself is not checked).
+  ;; secrets (see base64_ct for its design intent and what was checked; this call itself is not checked).
   (def- sid-valid-p ((sid str)) -> bool (b64/base64url-id16-ct? sid))
 
   ;; True iff n fits the 1..18 digit decimal fields parse-dec-until accepts.

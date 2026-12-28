@@ -114,7 +114,7 @@
   (cat (bundle (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
                      "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"
                      "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
-                     "lib/crypto_aes_ct.aln" "lib/algorithms_mods/base64.aln"))
+                     "lib/crypto_aes_ct.aln" "lib/algorithms_mods/base64_ct.aln" "lib/algorithms_mods/base64.aln"))
        (inject (sh/read-file-or "lib/crypto_hpke.aln" "")
                (cat "aes-gcm-verify-tag aes-gcm-open-ctr ct-hpke-extract ct-hpke-expand ct-compute-nonce "
                     "ct-xwing-combine ct-dhkem-eae ct-ghash ct-tag16 ct-tag16-off ct-aes128-gcm-open-verify "
@@ -399,9 +399,9 @@
   (cat "(fx< (fx- (len (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) (fxand bad 65535))"
        " (fxand (fxshr bad 16) 65535)))) 8) 0)"))
 
-;; lib/algorithms_mods/base64.aln with its two public facts replaced.
+;; lib/algorithms_mods/base64_ct.aln with its two public facts replaced.
 (def- open-base64 () -> str (!fs-ro !try)
-  (swap-once (swap-once (sh/read-file-or "lib/algorithms_mods/base64.aln" "")
+  (swap-once (swap-once (sh/read-file-or "lib/algorithms_mods/base64_ct.aln" "")
                         "(def- ct-bad? ((bad i64)) -> bool (fx< bad 0))" (cat "(def- ct-bad? ((bad i64)) -> bool " (public-verdict) ")"))
              "(if (fx= (byte s (fx- n 1)) 61) (if (fx= (byte s (fx- n 2)) 61) 2 1) 0))" "(fxmod n 3))"))
 
@@ -410,11 +410,11 @@
 (def- leaky-base64 ((mask str)) -> str (!fs-ro !try)
   (cat (sh/read-file-or "lib/result.aln" "") "\n"
        (swap-once (open-base64) (cat "(fxor bad (fx- 0 (fxand w " mask ")))")
-                  (cat "(fxor bad (fx- 0 (fxor (fxand w " mask ") (byte (std-dec128) (fxand w 63)))))"))
-       "\n(import base64 :as b)\n(def xa-cli-main () -> i64 !io (progn (print (b/base64-decode-ct \"0123456789abcdef\")) 0))\n"))
+                  (cat "(fxor bad (fx- 0 (fxor (fxand w " mask ") (byte \"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/\" (fxand w 63)))))"))
+       "\n(import base64_ct :as b)\n(def xa-cli-main () -> i64 !io (progn (print (b/base64-decode-ct \"0123456789abcdef\")) 0))\n"))
 
 ;; What fixtures 4 and 5 must be reported for.
-(def- leaky-findings () -> (list (list str)) (list (list "base64/base64-decode-ct:0s" "secret")))
+(def- leaky-findings () -> (list (list str)) (list (list "base64_ct/base64-decode-ct:0s" "secret")))
 
 ;; Fixture 3: the hex and Base64 codecs that carry keys. A decoder makes two facts public, its verdict and the number of
 ;; padding characters; here both are replaced by values that do not depend on the text, so every other use of a character
@@ -426,7 +426,7 @@
                           "(def- hex-bad? ((bad i64)) -> bool (fx< bad 0))" (cat "(def- hex-bad? ((bad i64)) -> bool " (public-verdict) ")"))
                "neg-hex-digit" "  (def neg-hex-digit ((v i64)) -> i64 (byte \"0123456789abcdef\" (fxand v 15)))\n")
        "\n"
-       (open-base64) "\n"
+       (open-base64) "\n" (sh/read-file-or "lib/algorithms_mods/base64.aln" "") "\n"
        "\n(import crypto :as c)\n(import base64 :as b)\n"
        "(def xa-cli-main () -> i64 !io\n"
        "  (let ((k \"0123456789abcdef\"))\n"
@@ -436,8 +436,8 @@
 ;; Positive specs for fixture 3: both directions of both codecs, and their digit arithmetic.
 (def- f3-pass-specs () -> (list str)
   (list "crypto/hex-encode:0s" "crypto/hex-decode:0s" "crypto/hex-enc4:0x" "crypto/hex-dec4:0x"
-        "base64/base64-encode-ct:0s" "base64/base64-decode-ct:0s" "base64/ct-val:0x" "base64/ct-ch:0x"
-        "base64/base64-ct-blank:0x"))
+        "base64_ct/base64-encode-ct:0s" "base64_ct/base64-decode-ct:0s" "base64_ct/ct-val:0x" "base64_ct/ct-ch:0x"
+        "base64_ct/base64-ct-blank:0x" "base64/base64-encode-ct:0s" "base64/base64-decode-ct:0s" "base64/base64-ct-blank:0x"))
 
 ;; Negative controls for fixture 3: a digit from a table, and the table codec for public data.
 (def- f3-findings () -> (list (list str))

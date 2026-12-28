@@ -28,7 +28,7 @@
   (import result :as res)
   (import macros :only (let-result))
   (import crypto :as crypto)
-  (import base64 :as b64)
+  (import base64_ct :as b64)
   (import json :as json)
   (import json_scan :as scan)
   (import webauth :as webauth)
@@ -514,7 +514,7 @@
                  (res/Ok (cat cname "=" val "; Path=/; HttpOnly" (if (cookiecfg-tls cfg) "; Secure" "")
                               "; SameSite=" ss "; Max-Age=" (str ma)))))))))))
 
-  ;; Decode a sealed cookie value, which is a login credential, with the codec for secrets (see base64 for its design
+  ;; Decode a sealed cookie value, which is a login credential, with the codec for secrets (see base64_ct for its design
   ;; intent and what was checked). The error texts are those of crypto/base64url-nopad-decode, which looks characters up in
   ;; a table and so never gets the value, not even a refused one.
   (def- cookie-frame ((text str)) -> (res/Result str str)
@@ -593,7 +593,7 @@
   (struct SessionPayload (sid str) (uid i64) (epoch i64) (abs-exp i64))
 
   ;; True when sid is the unpadded Base64url text of 16 bytes. The ID is a login credential, so this uses the codec for
-  ;; secrets (see base64 for its design intent and what was checked; this call itself is not checked).
+  ;; secrets (see base64_ct for its design intent and what was checked; this call itself is not checked).
   (def session-sid-valid-p ((sid str)) -> bool (b64/base64url-id16-ct? sid))
 
   ;; True iff n fits a canonical 1..18 digit non-negative decimal field.
