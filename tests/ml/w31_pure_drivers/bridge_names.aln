@@ -360,6 +360,92 @@
       (list "g_nccl_p2p"
             "tried" "cu_tried" "ncclCommAbort" "cuStreamQuery" "cuEventQuery")))
 
+  ;; Constants, globals, types and functions of the NCCL, one-shot and 8-GPU host driver.
+  (def- nccl-host-keys () -> (list str)
+    (append (list "DT_F32" "DT_I64" "DT_BF16" "DT_U8" "RT_OS_T_MULTIMEM" "RT_MOE_MAX_EXPERTS" "RT_MOE_EP_FIELDS" "ncclFloat32" "ncclInt32"
+                  "ncclUint8" "ncclBfloat16" "&g_dist_groups" "&g_nccl" "&g_nccl_p2p" "tls:g_rt_reg_owner")
+            (wrap "sizeof(" (list "g_nccl" "g_nccl_p2p" "RtState" "RtDistGroup" "DistPreflight" "RtP2pShard" "RtP2pGather" "RtP2pA2avIn" "RtP2pWire"
+                                  "RtP2pTransfers" "RtP2pSplitBuf" "RtP2pCommIn" "RtP2pSlotDesc" "RtP2pCommOut" "RtS8MoePlanMeta" "RtS8MoeSpanArgs"
+                                  "RtS8MoeReorderIn" "RtS8MoeReorderBuf" "RtS8MoeOp" "RtMoeLayerShape" "RtCudaMoe" "RtScale8Mod") ")")
+            (wrap "fn:" (append (nccl-host-fns) (w3c-leaves)) "")))
+
+  ;; Runtime functions the host driver calls, most of them static.
+  (def- nccl-host-fns () -> (list str)
+    (list
+      "rt_hr_f2bf" "rt_fx_fnv" "rt_hr_chunk" "rt_os_parse_mask" "rt_os_blocks" "rt_ts_blocks" "rt_nccl_slot_track_stream"
+      "rt_nccl_slot_waited_by_stream" "rt_nccl_split" "rt_p2p_xfers" "rt_host_pool_drain" "rt_moe_epn_exec" "rt_moe_drop" "rt_cu_pool_drain"
+      "rt_lookup_handle" "rt_alloc_slot" "rt_cuda_streams_shutdown" "rt_scale8_shutdown" "rt_moe_shutdown" "w8d_s8_epn_pipe_schedule"
+      "w8d_p2p_build_a2a_ops"))
+
+  ;; Leaves of rt_dist_hostred_8gpu_leaves.aln, rt_dist_oneshot_leaves.aln and rt_nccl_p2p_leaves.aln.
+  (def- w3c-leaves () -> (list str)
+    (append
+      (wrap "hr_as_" (list "all_ok" "cfg_bytes" "chunk" "eligible" "offset" "parse_cpulist" "parse_i64_bound" "parse_u64_bound" "part" "pf_match"
+                           "pipe_chunk" "shm_name_ok" "thread_want") "")
+      (wrap "s8_as_" (list "moe_pack_spans" "moe_padded_numel" "moe_plan_counts" "moe_plan_exec" "moe_plan_prep" "moe_reorder_spans"
+                           "moe_validate" "plan_op") "")
+      (wrap "os_as_" (list "after_exchange_needed" "align_sz" "blocks" "build_cands" "cfg_bytes" "chan_geom" "eligible" "engine_default"
+                           "fallback_bytes" "fnv1a" "mm_match_peer_pid" "mm_nonce_pack" "mm_nonce_unpack" "mm_probe_caps" "parse_i64_bound"
+                           "parse_mask" "pg_info_why" "rec_init" "rec_verify" "req_mask" "req_two" "shm_name_ok" "tmo_ns" "ts_blocks" "twoshot") "")
+      (wrap "p2p_as_" (list "ag_validate_counts" "align_up_256" "ar_agree_check" "ar_all_ok" "ar_clamp_geom" "ar_eligible" "ar_launch_plan"
+                            "ar_rmsnorm_plan" "ar_topo_decide" "async_plan" "cast_grid" "comm_plan" "dev_ranges_overlap" "find_not_ready"
+                            "gather_geometry" "grace" "info" "parse_redop" "parse_timeout_ms" "parse_wire_prec" "resize" "route"
+                            "sendrecv_validate" "shards" "split_local_validate" "split_plan" "split_uid" "topo_vote" "track" "uid_is_zero"
+                            "wait_decision" "wait_slot_add" "wait_slot_has") "")))
+
+  ;; Fields of the host driver.
+  (def- nccl-host-fields () -> (list (list str))
+    (list
+      (list "RtState"
+            "is_cuda" "handle_seed" "active_handles" "poisoned" "scale8_state" "cu.loaded" "cu.is_mock" "cu.ctx" "cu.stream" "cu.moe"
+            "cu.cuMemAlloc_v2" "cu.cuMemFree_v2" "cu.cuMemsetD8Async" "cu.cuMemsetD32Async" "cu.cuMemcpyHtoD_v2" "cu.cuMemcpyHtoDAsync_v2"
+            "cu.cuMemcpyDtoH_v2" "cu.cuMemcpyDtoHAsync_v2" "cu.cuMemcpyDtoDAsync_v2" "cu.cuStreamSynchronize" "cu.cuEventCreate"
+            "cu.cuEventDestroy_v2" "cu.cuEventRecord" "cu.cuEventSynchronize" "cu.cuStreamWaitEvent" "cu.cuStreamCreate"
+            "cu.cuStreamDestroy_v2" "cu.cuModuleUnload" "cu.cuLaunchKernel" "cublas.loaded" "cublas.handle" "cublas.cublasGemmEx"
+            "cublas.cublasSetMathMode" "cublas.cublasSetStream_v2")
+      (list "RtSlot"
+            "dev_ptr")
+      (list "RtCudaMoe"
+            "module" "fn")
+      (list "RtScale8Mod"
+            "mod" "ctx" "fns")
+      (list "RtDistGroup"
+            "active" "is_nccl" "owner" "world_size" "rank" "timeout_ms" "nccl_comm" "aborted" "fx_graph_ok")
+      (list "DistPreflight"
+            "seq_num")
+      (list "RtMoeLayerShape"
+            "tokens" "experts" "topk" "dim" "hidden")
+      (list "g_nccl"
+            "loaded" "ncclAllGather" "ncclCommGetAsyncError" "ncclGroupStart" "ncclGroupEnd" "ncclSend" "ncclRecv")
+      (list "g_nccl_p2p"
+            "tried" "p2p_ok" "ncclGroupStart" "ncclGroupEnd" "ncclSend" "ncclRecv")
+      (list "RtP2pShard"
+            "root" "offset" "count")
+      (list "RtP2pGather"
+            "numel" "offset" "chunk" "bytes")
+      (list "RtP2pA2avIn"
+            "in" "in.kind" "in.world" "in.rank" "slots[0]" "slots[0].nbytes" "slots[1]")
+      (list "RtP2pWire"
+            "out.ndt" "meta" "meta[0]" "meta[7]" "splits")
+      (list "RtP2pTransfers"
+            "bytes" "src" "dst" "n" "ops")
+      (list "RtP2pSplitBuf"
+            "nm" "sub_rank" "leader_rank" "members")
+      (list "RtP2pCommIn"
+            "kind" "world" "rank" "arg_world" "ev_slot" "wire_bf16" "p2p_ok" "has_d2d_async" "st_is_cuda" "in_h" "out_h")
+      (list "RtP2pSlotDesc"
+            "ptr" "numel" "nbytes" "dtype" "is_cuda" "flags" "present" "slot_id")
+      (list "RtS8MoePlanMeta"
+            "h0" "h1" "h2" "h3" "h4" "w" "rank" "experts")
+      (list "RtS8MoeSpanArgs"
+            "w" "peer_buf" "exp_buf" "first" "experts" "capacity" "row_bytes" "reverse")
+      (list "RtS8MoeReorderIn"
+            "a" "local_offsets")
+      (list "RtS8MoeReorderBuf"
+            "spans[134].src" "spans[134].bytes")
+      (list "RtS8MoeOp"
+            "op" "c" "a" "b" "d" "e" "f" "g")))
+
   ;; Prefixes and suffixes every name.
   (def- wrap ((pre str) (xs (list str)) (post str)) -> (list str)
     (if (null xs) nil (cons (cat pre (car xs) post) (wrap pre (cdr xs) post))))
@@ -377,4 +463,5 @@
                (paths (m21-fields-a)) (paths (m21-fields-b)) (paths (m21-fields-rt))
                (list "tls:g_rt_reg_owner" "tls:g_wire_st" "tls:g_rt_sigbus_tls_depth")))
       ((equal nm "fx-lifetime") (append (fx-keys) (paths (fx-fields))))
+      ((equal nm "nccl-host") (append (nccl-host-keys) (paths (nccl-host-fields))))
       (t (error (cat "no bridge table is named " nm))))))

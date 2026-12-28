@@ -4,10 +4,11 @@
 ;;; that an address keeps its tag bits; 2^64 - 1 alone means that the table lacks a name. bridge_access_selftest.aln checks this.
 
 (module bridge_access
-  (export bridge-load! k k-small addr rd wr! fld fld! tls-addr state state!)
+  (export bridge-load! bridge-unload! k k-small addr rd wr! fld fld! tls-addr state state!)
 
   (extern-c x-k "bridge_k" ((nm c-str)) -> u64)
   (extern-c x-open "bridge_open" ((p c-ptr)) -> i64)
+  (extern-c x-close "bridge_close" () -> c-ptr)
   (extern-c x-slot "bridge_slot" () -> c-ptr)
   (extern-c x-slot-set "bridge_slot_set" ((p c-ptr)) -> i64)
   (extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
@@ -15,11 +16,14 @@
   (extern-c x-dlsym "dlsym" ((h c-ptr) (nm c-str)) -> c-ptr)
   (extern-c x-exit "_exit" ((code i32)) -> void)
 
-  ;; Loads the table at path; it lives until the process ends. Returns its number of entries.
+  ;; Loads the table at path; it lives until bridge-unload! or the end of the process. Returns its number of entries.
   (def bridge-load! ((path str)) -> i64 (!ffi !fs-ro)
     (let* ((tab (read-file path)) (p (x-malloc (len tab))))
       (ffi-write-bytes p (len tab) tab)
       (x-open p)))
+
+  ;; Frees the table; no name can be looked up afterwards.
+  (def bridge-unload! () -> bool !ffi (x-free (x-close)) t)
 
   ;; Value of entry nm, unsigned.
   (def k ((nm str)) -> int (!io !ffi)

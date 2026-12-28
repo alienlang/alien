@@ -1,0 +1,327 @@
+;;; tests/ml/ffi/cuda_leaves/nccl_host_drivers/moe_exec_checks.aln
+;;; Runs the MoE expert-parallel layer of ext/ml/rt_cuda_8gpu_scale.h over CUDA, cuBLAS and NCCL entry points that exist only here:
+;;; the order of its kernels and collectives, the gradients it combines from two chunks, and that failing any one allocation returns
+;;; an error, no output, and every handle and block. Device memory is host memory behind tagged addresses.
+
+(module moe_exec_checks
+  (import bridge_access)
+  (import exact_blocks :only (raw zeros i64s fill! drop!))
+  (import nccl_host_kit)
+  (import leaf_checks :only (op-row-is? schedule!))
+  (export check-moe-exec!)
+
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memmove "memmove" ((d c-ptr) (s c-ptr) (n u64)) -> c-ptr)
+
+  ;; State cells: live blocks, then what one layer run did, which clear-run! zeroes.
+  (def- live () -> i64 16)
+  (def- handles () -> i64 17)
+  ;; Allocations so far, the first one to fail (0 for none), and inplace additions.
+  (def- allocs () -> i64 20)
+  (def- fail-from () -> i64 21)
+  (def- adds () -> i64 22)
+  ;; Combine launches and whether each had weights (8); input gradients combined; unpermute launches and the first byte each saw (8);
+  ;; whether the routing gradient saw both chunks.
+  (def- combines () -> i64 23)
+  (def- weighted () -> i64 24)
+  (def- dx-parts () -> i64 32)
+  (def- unpacks () -> i64 33)
+  (def- first-dy () -> i64 34)
+  (def- both-chunks () -> i64 42)
+  ;; Preflight all-gathers and their sequence numbers (16).
+  (def- gathers () -> i64 43)
+  (def- seqs () -> i64 44)
+  ;; Zeroes cells [i, 60).
+  (def- clear-from! ((i i64)) -> bool !ffi (if (= i 60) t (progn (g! i 0) (clear-from! (+ i 1)))))
+  (def- clear-run! () -> bool !ffi (clear-from! (allocs)))
+  ;; Appends v to the list of at most cap cells after counter c, and counts it either way.
+  (def- note! ((c i64) (cap i64) (v i64)) -> bool !ffi (if (< (g c) cap) (g! (+ c 1 (g c)) v) nil) (inc! c))
+  ;; True when counter c is the length of vs and its list holds vs.
+  (def- noted? ((c i64) (vs (list i64))) -> bool !ffi (and (= (g c) (length vs)) (cells-are? (+ c 1) vs)))
+  (def- cells-are? ((c i64) (vs (list i64))) -> bool !ffi (or (null vs) (and (= (g c) (car vs)) (cells-are? (+ c 1) (cdr vs)))))
+
+  ;; ---- Memory entry points ----
+
+  ;; cuMemAlloc_v2: fails with OUT_OF_MEMORY from allocation fail-from on.
+  (def- mem-alloc ((p int) (n int)) -> i64 (!io !ffi)
+    (inc! (allocs))
+    (if (and (> (g (fail-from)) 0) (>= (g (allocs)) (g (fail-from)))) (progn (ffi-write-u64 p 0 0) 2)
+      (progn (ffi-write-u64 p 0 (tagged (x-calloc 1 (if (= n 0) 1 n)))) (inc! (live)) 0)))
+  (def- mem-free ((p int)) -> i64 (!io !ffi) (if (= p 0) nil (progn (x-free (dev p)) (g! (live) (- (g (live)) 1)))) 0)
+  ;; cuMemsetD8Async and cuMemsetD32Async.
+  (def- memset8 ((p int) (v i64) (n i64) (s int)) -> i64 (!io !ffi) (if (or (= p 0) (= n 0)) nil (fill! (dev p) (fxand v 255) n)) 0)
+  (def- memset32 ((p int) (v i64) (n i64) (s int)) -> i64 (!io !ffi) (if (= p 0) nil (words! (dev p) 0 n v)) 0)
+  (def- words! ((p int) (i i64) (n i64) (v i64)) -> bool !ffi (if (>= i n) t (progn (wr! (+ p (* 4 i)) 4 v) (words! p (+ i 1) n v))))
+  ;; Copies n bytes when there are any.
+  (def- copy! ((d int) (s int) (n int)) -> i64 !ffi (x-memmove d s n) 0)
+  (def- some? ((d int) (s int) (n int)) -> bool (not (or (= d 0) (= s 0) (= n 0))))
+  ;; cuMemcpyHtoD_v2, cuMemcpyDtoH_v2 and cuMemcpyDtoDAsync_v2; the asynchronous host copies pass a stream more, which is ignored.
+  (def- to-device ((d int) (s int) (n int)) -> i64 (!io !ffi) (if (some? d s n) (copy! (dev d) s n) 0))
+  (def- to-host ((d int) (s int) (n int)) -> i64 (!io !ffi) (if (some? d s n) (copy! d (dev s) n) 0))
+  (def- on-device ((d int) (s int) (n int)) -> i64 (!io !ffi) (if (some? d s n) (copy! (dev d) (dev s) n) 0))
+  ;; cuEventCreate and cuStreamCreate hand out new tagged handles.
+  (def- new-handle ((out-p int) (fl i64)) -> i64 !ffi (inc! (handles)) (ffi-write-u64 out-p 0 (tagged (+ 65536 (g (handles))))) 0)
+
+  ;; ---- Kernels ----
+
+  ;; Kernel numbers: the MoE module's 24 functions and the additions of the 8-GPU module.
+  (def- moe-fn () -> i64 69632)
+  (def- add-fn () -> i64 73728)
+
+  ;; Counting-sort kernel: rows spread evenly over the experts, and their running offsets.
+  (def- spread! ((cnt int) (off int) (n i64) (rows i64) (e i64) (acc i64)) -> bool !ffi
+    (if (= e n) (if (= off 0) t (progn (ffi-write-i32 off (* 4 e) acc) t))
+      (let ((c (+ (/ rows n) (if (< e (mod rows n)) 1 0))))
+        (ffi-write-i32 cnt (* 4 e) c)
+        (ffi-write-i32 off (* 4 e) acc)
+        (spread! cnt off n rows (+ e 1) (+ acc c)))))
+  ;; True when the n bytes at p equal v.
+  (def- all-bytes? ((p int) (n i64) (v i64)) -> bool !ffi (or (= n 0) (and (= (ffi-read-u8 p (- n 1)) v) (all-bytes? p (- n 1) v))))
+
+  ;; Argument i of a launch as 64 or 32 bits, and as the host address of a device pointer (0 for NULL). ps holds the address of each
+  ;; argument's own cell.
+  (def- arg ((ps int) (i i64)) -> int !ffi (ffi-read-u64 (ffi-read-ptr ps (* 8 i)) 0))
+  (def- arg32 ((ps int) (i i64)) -> i64 !ffi (ffi-read-u32 (ffi-read-ptr ps (* 8 i)) 0))
+  (def- arg-dev ((ps int) (i i64)) -> int (!io !ffi) (let ((p (arg ps i))) (if (= p 0) 0 (dev p))))
+
+  ;; Combine: without weights it forms the input gradient of one chunk.
+  (def- combine! ((ps int)) -> bool (!io !ffi)
+    (note! (combines) 8 (if (= (arg ps 2) 0) 0 1))
+    (if (not (= (arg ps 2) 0)) t
+      (progn (fill! (arg-dev ps 3) (+ 81 (g (dx-parts))) (small (* (arg ps 4) (arg ps 6) 2))) (inc! (dx-parts)))))
+  ;; Unpermute: reads the output gradient, and writes 0xA1 or 0xB2 as the weight gradient of the first or a later chunk.
+  (def- unpermute! ((ps int)) -> bool (!io !ffi)
+    (let ((v (if (= (g (unpacks)) 0) 161 178)))
+      (note! (unpacks) 8 (if (= (arg ps 0) 0) -1 (ffi-read-u8 (arg-dev ps 0) 0)))
+      (if (or (= (arg ps 5) 0) (= (arg ps 6) 0)) t (progn (fill! (arg-dev ps 5) v (small (* (arg ps 6) 4))) t))))
+  ;; Routing gradient of 5 tokens and 2 choices: 2 tokens came with the first chunk and 3 with the second.
+  (def- route-back! ((ps int)) -> bool (!io !ffi)
+    (if (not (and (not (= (arg ps 4) 0)) (= (arg ps 6) 5) (= (arg ps 8) 2) (= (g (unpacks)) 2))) t
+      (g! (both-chunks) (if (and (all-bytes? (arg-dev ps 4) 16 161) (all-bytes? (+ (arg-dev ps 4) 16) 24 178)) 1 0))))
+
+  ;; cuLaunchKernel; the combine and unpermute kernels exist in 4 widths each.
+  (def- launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (ps int) (ex int)) -> i64 (!io !ffi)
+    (let* ((id (small (- f (tagged 0)))) (kn (- id (moe-fn))))
+      (cond ((= kn 3) (spread! (arg-dev ps 0) (arg-dev ps 2) (arg32 ps 5) (arg32 ps 6) 0 0))
+            ((and (>= kn 10) (<= kn 13)) (combine! ps))
+            ((and (>= kn 14) (<= kn 17)) (unpermute! ps))
+            ((= kn 18) (route-back! ps))
+            ((and (>= id (add-fn)) (< id (+ (add-fn) 8))) (inc! (adds)))
+            (t nil))
+      0))
+  (def- small ((v int)) -> i64 (if (and (fixnump v) (>= v 0)) v 0))
+
+  ;; ---- NCCL entry points ----
+
+  ;; ncclAllGather of two ranks whose peer sends the same bytes. It lists the sequence number of every preflight record.
+  (def- all-gather ((sb int) (rb int) (n int) (dt i64) (c int) (s int)) -> i64 (!io !ffi)
+    (if (and (= dt (k "ncclUint8")) (= n (k "sizeof(DistPreflight)")) (not (= sb 0))) (note! (gathers) 15 (small (fld (dev sb) "DistPreflight.seq_num"))) nil)
+    (let ((nb (* n (cond ((or (= dt (k "ncclInt32")) (= dt (k "ncclFloat32"))) 4) ((= dt (k "ncclBfloat16")) 2) (t 1)))))
+      (if (some? sb rb nb) (progn (copy! (dev rb) (dev sb) nb) (copy! (+ (dev rb) nb) (dev sb) nb)) nil)
+      0))
+  ;; ncclCommGetAsyncError.
+  (def- no-async-error ((c int) (e int)) -> i64 !ffi (ffi-write-i32 e 0 0) 0)
+
+  ;; Sets "<root>.<name>" of the object at p for each (name . value), and the same value for each of names.
+  (def- set-all! ((p int) (root str) (vs (list (pair str int)))) -> bool (!io !ffi)
+    (if (null vs) t (progn (fld! p (cat root "." (car (car vs))) (cdr (car vs))) (set-all! p root (cdr vs)))))
+  (def- set-each! ((p int) (root str) (names (list str)) (v int)) -> bool (!io !ffi)
+    (if (null names) t (progn (fld! p (cat root "." (car names)) v) (set-each! p root (cdr names) v))))
+  ;; Writes n kernel handles from number id on at p.
+  (def- kernels! ((p int) (id i64) (n i64)) -> bool !ffi (if (= n 0) t (progn (ffi-write-u64 p 0 (tagged id)) (kernels! (+ p 8) (+ id 1) (- n 1)))))
+
+  ;; A session over the mock driver with both kernel modules loaded.
+  (def- session! () -> int (!io !ffi)
+    (let ((st (object! "RtState")) (moe (object! "RtCudaMoe")) (s8 (object! "RtScale8Mod")) (h (tagged 65536)))
+      (set-each! st "RtState" (list "is_cuda" "handle_seed" "cu.loaded" "cu.is_mock" "cublas.loaded") 1)
+      (set-each! st "RtState" (list "cu.ctx" "cu.stream" "cublas.handle") h)
+      (set-each! st "RtState" (list "cu.cuStreamSynchronize" "cu.cuEventDestroy_v2" "cu.cuEventRecord" "cu.cuEventSynchronize" "cu.cuStreamWaitEvent"
+                                    "cu.cuStreamDestroy_v2" "cu.cuModuleUnload" "cublas.cublasGemmEx" "cublas.cublasSetMathMode"
+                                    "cublas.cublasSetStream_v2") (callback0))
+      (set-each! st "RtState" (list "cu.cuEventCreate" "cu.cuStreamCreate") (ffi-callback new-handle ((o c-ptr) (fl u32)) -> i32))
+      (set-each! st "RtState" (list "cu.cuMemcpyHtoD_v2" "cu.cuMemcpyHtoDAsync_v2") (ffi-callback to-device ((d c-ptr) (s c-ptr) (n u64)) -> i32))
+      (set-each! st "RtState" (list "cu.cuMemcpyDtoH_v2" "cu.cuMemcpyDtoHAsync_v2") (ffi-callback to-host ((d c-ptr) (s c-ptr) (n u64)) -> i32))
+      (set-all! st "RtState"
+                (list (cons "cu.cuMemAlloc_v2" (ffi-callback mem-alloc ((p c-ptr) (n u64)) -> i32))
+                      (cons "cu.cuMemFree_v2" (ffi-callback mem-free ((p c-ptr)) -> i32))
+                      (cons "cu.cuMemsetD8Async" (ffi-callback memset8 ((p c-ptr) (v u32) (n i64) (s c-ptr)) -> i32))
+                      (cons "cu.cuMemsetD32Async" (ffi-callback memset32 ((p c-ptr) (v u32) (n i64) (s c-ptr)) -> i32))
+                      (cons "cu.cuMemcpyDtoDAsync_v2" (ffi-callback on-device ((d c-ptr) (s c-ptr) (n u64)) -> i32))
+                      (cons "cu.cuLaunchKernel"
+                            (ffi-callback launch ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (s c-ptr) (ps c-ptr) (ex c-ptr))
+                                          -> i32))
+                      (cons "cu.moe" moe) (cons "scale8_state" s8)))
+      (fld! moe "RtCudaMoe.module" h)
+      (kernels! (+ moe (k "RtCudaMoe.fn")) (moe-fn) 24)
+      (set-each! s8 "RtScale8Mod" (list "mod" "ctx") h)
+      (kernels! (+ s8 (k "RtScale8Mod.fns")) (add-fn) 8)
+      st))
+
+  ;; Clears the runtime's NCCL tables and group 0, and opens a group of two ranks over the mock library.
+  (def- open-group! ((st int)) -> bool (!io !ffi)
+    (let ((n (addr "g_nccl")) (p (addr "g_nccl_p2p")) (pg (addr "g_dist_groups")))
+      (fill! n 0 (k-small "sizeof(g_nccl)")) (fill! p 0 (k-small "sizeof(g_nccl_p2p)")) (fill! pg 0 (k-small "sizeof(RtDistGroup)"))
+      (fld! n "g_nccl.loaded" 1)
+      (fld! n "g_nccl.ncclAllGather" (ffi-callback all-gather ((sb c-ptr) (rb c-ptr) (n u64) (dt i32) (c c-ptr) (s c-ptr)) -> i32))
+      (fld! n "g_nccl.ncclCommGetAsyncError" (ffi-callback no-async-error ((c c-ptr) (e c-ptr)) -> i32))
+      (set-each! n "g_nccl" (list "ncclGroupStart" "ncclGroupEnd" "ncclSend" "ncclRecv") (callback0))
+      (set-each! p "g_nccl_p2p" (list "tried" "p2p_ok") 1)
+      (set-each! p "g_nccl_p2p" (list "ncclGroupStart" "ncclGroupEnd" "ncclSend" "ncclRecv") (callback0))
+      (set-all! pg "RtDistGroup" (list (cons "active" 1) (cons "is_nccl" 1) (cons "owner" st) (cons "world_size" 2) (cons "rank" 0) (cons "timeout_ms" 5000)
+                                       (cons "nccl_comm" (tagged 65536))))))
+
+  ;; ---- One layer ----
+
+  ;; rt_moe_epn_exec on group pg (0 for none) with inputs ins: 5 tokens, 4 experts, 2 choices, width 16 and hidden width 32. The
+  ;; 20-byte shape is passed by value: AAPCS64 passes a pointer to a copy, and the System V x86-64 ABI three stack words.
+  (def- exec! ((st int) (pg int) (seq i64) (ins int) (overlap i64) (backward i64) (outs int) (ec int) (eb int)) -> i64 (!io !ffi)
+    (let* ((shape (rec-new "RtMoeLayerShape" (list 5 4 2 16 32))) (f (fn-ptr "rt_moe_epn_exec")) (id (if (= pg 0) -1 0))
+           (r (if (= (k "HOST_AARCH64") 1)
+                (call-c-fn (c-fn (c-ptr c-ptr i32 i64 c-ptr c-ptr f32 i32 u8 c-ptr c-ptr c-ptr u64) -> u8) f st pg id seq ins shape 0.01 overlap backward
+                           outs ec eb 256)
+                (call-c-fn (c-fn (c-ptr c-ptr i32 i64 c-ptr f32 i32 u64 u64 u64 u8 c-ptr c-ptr c-ptr u64) -> u8) f st pg id seq ins 0.01 overlap
+                           (ffi-read-u64 shape 0) (ffi-read-u64 shape 8) (ffi-read-u32 shape 16) backward outs ec eb 256))))
+      (drop! (list shape))
+      r))
+
+  ;; Handle i of an array, and the host address of a handle's memory.
+  (def- handle-at ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (* 8 i)))
+  (def- memory ((st int) (h int)) -> int (!io !ffi)
+    (dev (fld (call-c-fn (c-fn (c-ptr u64) -> c-ptr) (fn-ptr "rt_lookup_handle") st h) "RtSlot.dev_ptr")))
+  (def- release! ((st int) (h int)) -> bool (!io !ffi) (call-c-fn (c-fn (c-ptr u64) -> void) (fn-ptr "rt_moe_drop") st h) t)
+  (def- drain! ((st int)) -> bool (!io !ffi) (call-c-fn (c-fn (c-ptr u8 i64 u8) -> u64) (fn-ptr "rt_cu_pool_drain") st 0 1 1) t)
+  (def- active ((st int)) -> int (!io !ffi) (fld st "RtState.active_handles"))
+
+  ;; Checks what a run without overlap did on a group: its two combines, one chunk and five collectives.
+  (def- check-serial-run! () -> bool (!io !ffi)
+    (want! "one chunk: combines" (noted? (combines) (list 1 0)))
+    (want! "one chunk: output gradient" (noted? (unpacks) (list 208)))
+    (want! "one chunk: collectives in order" (noted? (gathers) (list 10 12 13 14 15))))
+  ;; Checks a run of two overlapping chunks, whose input gradients end up in token order at dx.
+  (def- check-overlap-run! ((dx int)) -> bool (!io !ffi)
+    (want! "two chunks: combines" (noted? (combines) (list 1 1 0 0)))
+    (want! "two chunks: output gradients" (noted? (unpacks) (list 208 210)))
+    (want! "two chunks: routing gradient and collectives" (and (= (g (both-chunks)) 1) (noted? (gathers) (list 10 11))))
+    (check-bytes! dx 0 64 81)
+    (check-bytes! dx 64 160 82))
+  (def- check-bytes! ((p int) (i i64) (n i64) (v i64)) -> bool (!io !ffi)
+    (if (= i n) t (progn (want! "input gradient byte" (= (ffi-read-u8 p i) v)) (check-bytes! p (+ i 1) n v))))
+
+  ;; Releases outputs i to 4, all of which must exist.
+  (def- take-outputs! ((st int) (outs int) (i i64)) -> bool (!io !ffi)
+    (if (= i 5) t (progn (want! "output exists" (not (= (handle-at outs i) 0))) (release! st (handle-at outs i)) (take-outputs! st outs (+ i 1)))))
+  (def- no-outputs! ((outs int) (i i64)) -> bool (!io !ffi)
+    (if (= i 5) t (progn (want! "failed run leaves no output" (= (handle-at outs i) 0)) (no-outputs! outs (+ i 1)))))
+
+  ;; Fails allocation n and every later one of the run, for n to total: the run must fail and give everything back.
+  (def- check-failures! ((st int) (pg int) (ins int) (overlap i64) (outs int) (ec int) (eb int) (base-h int) (base-p i64) (total i64) (n i64)) -> bool (!io !ffi)
+    (if (> n total) t
+      (progn
+        (inc! (failures)) (g! (allocs) 0) (g! (fail-from) n)
+        (fill! outs 90 40) (fill! ec 90 64) (fill! eb 90 256)
+        (want! "run without memory fails" (= (exec! st pg (+ 100 (* n 8)) ins overlap 1 outs ec eb) 0))
+        (more! "error texts end" (and (ended? ec 64) (ended? eb 256)))
+        (no-outputs! outs 0)
+        (drain! st)
+        (want! "failed run gives everything back" (and (= (active st) base-h) (= (g (live)) base-p)))
+        (fld! st "RtState.poisoned" 0)
+        (if (= pg 0) nil (set-all! pg "RtDistGroup" (list (cons "aborted" 0) (cons "nccl_comm" (tagged 65536)))))
+        (check-failures! st pg ins overlap outs ec eb base-h base-p total (+ n 1)))))
+
+  ;; One successful run, then one with each allocation failing. additions is the number of inplace additions a run must make, 0 for any.
+  (def- check-layer! ((st int) (pg int) (ins int) (overlap i64) (additions i64)) -> bool (!io !ffi)
+    (let ((outs (out 40)) (ec (out 64)) (eb (out 256)) (base-h (active st)) (base-p (g (live))))
+      (clear-run!)
+      (if (= (exec! st pg 10 ins overlap 1 outs ec eb) 1) nil
+        (want! (cat "layer runs: " (or (ffi-read-cstr ec 64) "?") " " (or (ffi-read-cstr eb 256) "?")) nil))
+      (let ((total (g (allocs))))
+        (want! "a run allocates at least 16 blocks" (>= total 16))
+        (if (> additions 0) (want! "inplace additions" (= (g (adds)) additions)) nil)
+        (cond ((= pg 0) nil) ((= overlap 0) (check-serial-run!)) (t (check-overlap-run! (memory st (handle-at outs 1)))))
+        (take-outputs! st outs 0)
+        (drain! st)
+        (want! "run gives everything back" (and (= (active st) base-h) (= (g (live)) base-p)))
+        (check-failures! st pg ins overlap outs ec eb base-h base-p total 1)
+        (g! (fail-from) 0)
+        (drop! (list outs ec eb)))))
+
+  ;; ---- Plans and the forward pass ----
+
+  ;; Exact operations of the 5-token plans: one chunk forward, and stage 6 and the last operation of two chunks.
+  (def- check-plans! () -> bool (!io !ffi)
+    (let* ((sz (* 48 (k-small "sizeof(RtS8MoeOp)"))) (ops (out sz)) (pst (out 576)) (fwd (i64s (list 1 1 5 5 4 2 0 0 32 8 0 0)))
+           (n (leaf "s8_as_moe_plan_exec" (list fwd 96 0 0 ops sz))) (row? (lambda ((i i64) (want (map str int))) -> bool (op-row-is? ops i want))))
+      (want! "forward plan: 8 operations, first" (and (= n 8) (row? 0 (map "op" 5 "a" 128 "b" 88 "d" 0))))
+      (want! "forward plan: operation 1" (row? 1 (map "op" 6 "a" 128 "b" 136 "f" 1)))
+      (want! "forward plan: operation 5" (row? 5 (map "op" 6 "a" 128 "b" 160 "f" 2)))
+      (want! "forward plan: operation 6" (row? 6 (map "op" 5 "a" 160 "b" 88 "d" 1)))
+      (want! "forward plan: operation 7" (row? 7 (map "op" 9 "a" 88 "b" 1 "d" 0)))
+      (let ((rows (schedule! pst 2)))
+        (want! "schedule of the backward plan" (> rows 0))
+        (let ((bwd (i64s (list 2 2 5 2 4 2 6 3 32 8 rows 0))))
+          (want! "backward plan: stage 6 twice, one last operation"
+                 (equal (pinned-ops! ops 0 (leaf "s8_as_moe_plan_exec" (list bwd 96 pst 576 ops sz)) 0 0) (cons 2 1)))
+          (drop! (list bwd))))
+      (drop! (list ops pst fwd))))
+  ;; Numbers of stage 6 sorts and of last operations among [i, n), each checked.
+  (def- pinned-ops! ((ops int) (i i64) (n int) (sorts i64) (lasts i64)) -> (pair i64 i64) (!io !ffi)
+    (if (>= i n) (cons sorts lasts)
+      (let ((s6 (op-row-is? ops i (map "op" 5 "b" 120))) (last (op-row-is? ops i (map "op" 13))))
+        (if s6 (want! "backward plan: stage 6" (op-row-is? ops i (map "a" 200 "d" 1))) nil)
+        (if last (want! "backward plan: last operation" (op-row-is? ops i (map "a" 64 "b" 96))) nil)
+        (pinned-ops! ops (+ i 1) n (+ sorts (if s6 1 0)) (+ lasts (if last 1 0))))))
+
+  ;; A forward pass uses three collectives and returns its output only.
+  (def- check-forward! ((st int) (pg int) (ins int)) -> bool (!io !ffi)
+    (let ((outs (out 40)) (ec (out 64)) (eb (out 256)))
+      (clear-run!)
+      (want! "forward pass runs" (= (exec! st pg 10 ins 0 0 outs ec eb) 1))
+      (want! "forward pass: collectives in order" (noted? (gathers) (list 10 11 12)))
+      (want! "forward pass: output exists" (not (= (handle-at outs 0) 0)))
+      (release! st (handle-at outs 0))
+      (drain! st)
+      (drop! (list outs ec eb))))
+
+  ;; ---- Setup and teardown ----
+
+  ;; A tensor of n elements; its handle goes to p.
+  (def- tensor! ((st int) (dt str) (n i64) (p int)) -> bool (!io !ffi)
+    (let ((eb (out 256)))
+      (want! "input tensor" (>= (call-c-fn (c-fn (c-ptr i32 i64 c-ptr c-ptr u64) -> i32) (fn-ptr "rt_alloc_slot") st (k-small dt) n p eb 256) 0))
+      (drop! (list eb))))
+  ;; Fills row i to 4 of x with 0xC0 + i and of the output gradient dy with 0xD0 + i.
+  (def- mark-rows! ((x int) (dy int) (i i64)) -> bool !ffi
+    (if (= i 5) t (progn (fill! (+ x (* 32 i)) (+ 192 i) 32) (fill! (+ dy (* 32 i)) (+ 208 i) 32) (mark-rows! x dy (+ i 1)))))
+
+  ;; A copy of the n bytes at p, and its way back.
+  (def- saved ((p int) (n i64)) -> int !ffi (let ((c (raw n))) (ffi-memcpy c p n) c))
+  (def- restore! ((p int) (c int) (n i64)) -> bool !ffi (ffi-memcpy p c n) (drop! (list c)))
+  (def- release-all! ((st int) (hs (list int))) -> bool (!io !ffi) (if (null hs) t (progn (release! st (car hs)) (release-all! st (cdr hs)))))
+
+  ;; Runs every check of this module: a rank by itself, then a rank of two with and without overlap, whose expert weights are halves.
+  (def check-moe-exec! () -> bool (!io !ffi)
+    (let* ((n (addr "g_nccl")) (p (addr "g_nccl_p2p")) (pg (addr "g_dist_groups")) (owner (tls-addr "g_rt_reg_owner"))
+           (nn (k-small "sizeof(g_nccl)")) (np (k-small "sizeof(g_nccl_p2p)")) (ng (k-small "sizeof(RtDistGroup)"))
+           (old-n (saved n nn)) (old-p (saved p np)) (old-g (saved pg ng)) (old-owner (ffi-read-ptr owner 0)) (st (session!)) (one (zeros 40)) (two (zeros 40)))
+      (ffi-write-u64 owner 0 st)
+      (open-group! st)
+      (tensor! st "DT_BF16" 80 one) (tensor! st "DT_F32" 20 (+ one 8)) (tensor! st "DT_BF16" 4096 (+ one 16)) (tensor! st "DT_BF16" 2048 (+ one 24))
+      (tensor! st "DT_BF16" 80 (+ one 32))
+      (mark-rows! (memory st (handle-at one 0)) (memory st (handle-at one 4)) 0)
+      (check-layer! st 0 one 0 0)
+      (ffi-memcpy two one 40)
+      (tensor! st "DT_BF16" 2048 (+ two 16)) (tensor! st "DT_BF16" 1024 (+ two 24))
+      (check-layer! st pg two 0 0)
+      (check-layer! st pg two 1 2)
+      (check-plans!)
+      (check-forward! st pg two)
+      (release-all! st (list (handle-at one 0) (handle-at one 1) (handle-at one 2) (handle-at one 3) (handle-at one 4) (handle-at two 2) (handle-at two 3)))
+      (drain! st)
+      (call-c-fn (c-fn (c-ptr) -> void) (fn-ptr "rt_cuda_streams_shutdown") st)
+      (call-c-fn (c-fn (c-ptr) -> void) (fn-ptr "rt_scale8_shutdown") st)
+      (call-c-fn (c-fn (c-ptr) -> void) (fn-ptr "rt_moe_shutdown") st)
+      (want! "session holds nothing" (and (= (active st) 0) (= (g (live)) 0)))
+      (restore! pg old-g ng) (restore! n old-n nn) (restore! p old-p np)
+      (ffi-write-u64 owner 0 old-owner)
+      (drop! (list st one two)))))

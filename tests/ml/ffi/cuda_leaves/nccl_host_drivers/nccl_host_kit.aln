@@ -1,0 +1,102 @@
+;;; tests/ml/ffi/cuda_leaves/nccl_host_drivers/nccl_host_kit.aln
+;;; What the host driver's modules share: checks that end the process, state cells for callbacks, C records by field name, and
+;;; calls of the freestanding leaves. An error raised inside a callback would only make the callback return 0 to C, so a failed
+;;; check prints its name and exits instead.
+
+(module nccl_host_kit
+  (import bridge_access)
+  (import exact_blocks :only (raw zeros fill! text drop!))
+  (import str :as s)
+  (export cells-open! cells-close! g g! inc! want! more! failures wants out object! ended? leaf leaf-text i32s put32! rec! rec-new idx sfld fn-ptr callback0
+          tagged dev int64-max int64-min)
+
+  (extern-c x-exit "_exit" ((code i32)) -> void)
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-memchr "memchr" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+
+  ;; ---- State cells ----
+
+  ;; Number of 64-bit cells. Cell 0 counts want!, cell 1 more! and cell 2 runs with a failing allocation; each module numbers its own
+  ;; cells from 8 on.
+  (def- cell-count () -> i64 256)
+  (def cells-open! () -> bool !ffi (state! (zeros (* 8 (cell-count)))))
+  (def cells-close! () -> bool !ffi (drop! (list (state))) (state! 0))
+  ;; Reads, writes and increments cell c.
+  (def g ((c i64)) -> i64 !ffi (ffi-read-i64-fx (state) (* 8 c)))
+  (def g! ((c i64) (v i64)) -> bool !ffi (ffi-write-i64 (state) (* 8 c) v) t)
+  (def inc! ((c i64)) -> bool !ffi (g! c (+ (g c) 1)))
+
+  ;; ---- Checks ----
+
+  ;; Ends the process unless ok holds. want! stands for one assertion of the C harness this driver replaced, so that the suite can
+  ;; require the number of assertions C executed; more! is a check C did not have.
+  (def want! ((what str) (ok bool)) -> bool (!io !ffi) (check-in! 0 what ok))
+  (def more! ((what str) (ok bool)) -> bool (!io !ffi) (check-in! 1 what ok))
+  (def- check-in! ((cell i64) (what str) (ok bool)) -> bool (!io !ffi)
+    (if ok (inc! cell) (progn (print-err (cat "[FAIL] " what)) (x-exit 1) nil)))
+  (def failures () -> i64 2)
+  ;; Checks done so far, as "asserts=<want!> failures=<runs with a failing allocation>".
+  (def wants () -> str !ffi (cat "asserts=" (str (g 0)) " failures=" (str (g (failures)))))
+
+  ;; ---- Buffers and records ----
+
+  (def int64-max () -> int 9223372036854775807)
+  (def int64-min () -> int -9223372036854775808)
+  ;; An output block of n bytes, filled so that a byte the callee never wrote is neither zero nor a terminator.
+  (def out ((n i64)) -> int !ffi (fill! (raw n) 90 n))
+  ;; A zeroed object of C type root.
+  (def object! ((root str)) -> int (!io !ffi) (let ((p (x-calloc 1 (k (cat "sizeof(" root ")"))))) (want! (cat root " allocated") (not (= p 0))) p))
+  ;; True when the n bytes at p hold a terminated string.
+  (def ended? ((p int) (n i64)) -> bool !ffi (not (= (x-memchr p 0 n) 0)))
+  ;; A block of 32-bit words.
+  (def i32s ((vs (list int))) -> int !ffi (let ((p (raw (* 4 (length vs))))) (put32! p 0 vs) p))
+  ;; Writes vs from 32-bit word i of p on.
+  (def put32! ((p int) (i i64) (vs (list int))) -> bool !ffi (if (null vs) t (progn (wr! (+ p (* 4 i)) 4 (car vs)) (put32! p (+ i 1) (cdr vs)))))
+
+  ;; Fields of the C records that the driver fills whole, in the order of its value lists.
+  (def- fields-of ((root str)) -> (list str)
+    (s/split-ws
+      (cond ((equal root "RtP2pCommIn") "kind world rank arg_world ev_slot wire_bf16 p2p_ok has_d2d_async st_is_cuda in_h out_h")
+            ((equal root "RtP2pSlotDesc") "ptr numel nbytes dtype is_cuda flags present slot_id")
+            ((equal root "RtS8MoePlanMeta") "h0 h1 h2 h3 h4 w rank experts")
+            ((equal root "RtS8MoeSpanArgs") "w peer_buf exp_buf first experts capacity row_bytes reverse")
+            ((equal root "RtS8MoeOp") "op c a b d e f g")
+            ((equal root "RtMoeLayerShape") "tokens experts topk dim hidden")
+            (t (error (cat "no field list for " root))))))
+  ;; Sets every field of record root at p, by name.
+  (def rec! ((p int) (root str) (vs (list int))) -> bool (!io !ffi) (put-fields! p root (fields-of root) vs))
+  (def- put-fields! ((p int) (root str) (fs (list str)) (vs (list int))) -> bool (!io !ffi)
+    (cond ((and (null fs) (null vs)) t)
+          ((or (null fs) (null vs)) (more! (cat "values for the fields of " root) nil))
+          (t (fld! p (cat root "." (car fs)) (car vs)) (put-fields! p root (cdr fs) (cdr vs)))))
+  ;; A new record root holding vs.
+  (def rec-new ((root str) (vs (list int))) -> int (!io !ffi) (let ((p (raw (k-small (cat "sizeof(" root ")"))))) (rec! p root vs) p))
+  ;; Address of element i of the array of root at p.
+  (def idx ((p int) (root str) (i i64)) -> int (!io !ffi) (+ p (* i (k-small (cat "sizeof(" root ")")))))
+  ;; A 64-bit field as a signed number.
+  (def sfld ((p int) (nm str)) -> int (!io !ffi) (let ((v (fld p nm))) (if (> v (int64-max)) (- v 18446744073709551616) v)))
+
+  ;; ---- Calls ----
+
+  ;; Address of C function nm.
+  (def fn-ptr ((nm str)) -> int (!io !ffi) (k (cat "fn:" nm)))
+  ;; Calls leaf nm. Every leaf parameter is a pointer or an int64_t, so each takes one 64-bit integer argument, and both C ABIs let a
+  ;; callee ignore further ones; there are at most 8.
+  (def leaf ((nm str) (vs (list int))) -> int (!io !ffi)
+    (let ((a (lambda ((i i64)) -> int (if (>= i (length vs)) 0 (let ((v (nth i vs))) (if (< v 0) (+ v 18446744073709551616) v))))))
+      (if (<= (length vs) 8) nil (more! (cat nm " takes at most 8 arguments") nil))
+      (call-c-fn (c-fn (u64 u64 u64 u64 u64 u64 u64 u64) -> i64) (fn-ptr nm) (a 0) (a 1) (a 2) (a 3) (a 4) (a 5) (a 6) (a 7))))
+  ;; Calls leaf nm on exactly the bytes of txt, its length, and vs.
+  (def leaf-text ((nm str) (txt str) (vs (list int))) -> int (!io !ffi)
+    (let* ((p (text txt)) (r (leaf nm (cons p (cons (len txt) vs))))) (drop! (list p)) r))
+
+  ;; A C function that returns 0 and ignores its arguments, however many there are.
+  (def- return0 ((a int)) -> i64 0)
+  (def callback0 () -> int !ffi (ffi-callback return0 ((a c-ptr)) -> i32))
+
+  ;; ---- Tagged device addresses ----
+
+  ;; Handle number n of the mock driver: its top byte is an ARM64 address tag, so every run checks that handles keep all 64 bits.
+  (def tagged ((n int)) -> int (+ 12970366926827028480 n))
+  ;; Host address behind mock device address p, whose top byte must be exactly the tag.
+  (def dev ((p int)) -> int (!io !ffi) (more! "device address keeps its tag" (= (u64-shr p 56) 180)) (u64-and p 72057594037927935)))

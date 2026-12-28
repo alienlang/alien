@@ -1,0 +1,205 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/dlrm_probe_drivers/dlrm_probe_parity.aln
+;;; Runs the DLRM training kernels (lib/ml/cuda_rank_mods/cuda_dlrm_train_kernels.aln, cuda_dlrm_train_fused.aln, cuda_dlrm_fused.aln)
+;;; in f32, bf16 and f16 on arrays that are aligned to their element only, and compares every output with a reference computed here in
+;;; double precision.
+
+(module dlrm_probe_parity
+  (import dlrm_probe_cuda)
+  (export main-parity! extra-parity!)
+
+  (extern-c x-sqrt "sqrt" ((x f64)) -> f64)
+
+  ;; Element type numbers and names.
+  (def- f32 () -> i64 0)
+  (def- bf16 () -> i64 1)
+  (def- type-name ((ty i64)) -> str (at (vec "f32" "bf16" "f16") ty))
+  (def- width ((ty i64)) -> i64 (if (= ty (f32)) 4 2))
+
+  ;; ---- Elements ----
+
+  ;; Bits of x as an f32, then as a 16-bit float. BF16 rounds ties to even and binary16 rounds them up, which either way is within the
+  ;; error that a conversion may make; below the normal range binary16 becomes a signed zero, and above it infinity.
+  (def- bits-of ((ty i64) (x f64)) -> i64
+    (let* ((u (f64->f32-bits x)) (s (fxand (fxshr u 16) 32768)) (e (- (fxand (fxshr u 23) 255) 112)))
+      (cond ((= ty (bf16)) (fxshr (+ u 32767 (fxand (fxshr u 16) 1)) 16))
+            ((<= e 0) s)
+            ((>= e 31) (+ s 31744))
+            (t (+ s (fxshl e 10) (fxshr (+ (fxand u 8388607) 4096) 13))))))
+  ;; Value of the 16-bit float with bits h.
+  (def- value-of ((ty i64) (h i64)) -> f64
+    (let ((s (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)) (m (fxand h 1023)))
+      (cond ((= ty (bf16)) (f32-bits->f64 (fxshl h 16)))
+            ((= e 0) (f64* (f64 (if (= s 0) m (- 0 m))) 5.9604644775390625e-08))
+            (t (f32-bits->f64 (+ s (fxshl (if (= e 31) 255 (+ e 112)) 23) (fxshl m 13)))))))
+  ;; Writes elements [i, n) of v at p, and reads n elements.
+  (def- encode! ((p int) (ty i64) (v f64-vec) (i i64)) -> bool !ffi
+    (if (= i (len v)) t
+      (progn (if (= ty (f32)) (ffi-write-f32 p (* 4 i) (at v i)) (ffi-write-u16 p (* 2 i) (bits-of ty (at v i)))) (encode! p ty v (+ i 1)))))
+  (def- decode ((p int) (ty i64) (v !f64-vec) (i i64)) -> !f64-vec !ffi
+    (if (= i (len v)) v
+      (let (((w !f64-vec) (put v i (if (= ty (f32)) (ffi-read-f32 p (* 4 i)) (value-of ty (ffi-read-u16 p (* 2 i))))))) (decode p ty w (+ i 1)))))
+
+  ;; ---- Inputs and references ----
+
+  ;; The vector of f(0) to f(n - 1), and x0 plus the sum of f(0) to f(n - 1), added in this order.
+  (def- tabulate ((n i64) (f (fn (i64) f64))) -> f64-vec (fill-from (f64-vec-make n 0.0) 0 f))
+  (def- fill-from ((v !f64-vec) (i i64) (f (fn (i64) f64))) -> f64-vec
+    (if (= i (len v)) v (let (((w !f64-vec) (put v i (f i)))) (fill-from w (+ i 1) f))))
+  (def- sum ((x0 f64) (i i64) (n i64) (f (fn (i64) f64))) -> f64 (if (>= i n) x0 (sum (f64+ x0 (f i)) (+ i 1) n f)))
+
+  ;; n numbers in [-scale, scale] from a 31-bit linear congruential generator.
+  (def- random ((n i64) (seed i64) (scale f64)) -> f64-vec (random-from (f64-vec-make n 0.0) 0 seed scale))
+  (def- random-from ((v !f64-vec) (i i64) (x0 i64) (scale f64)) -> f64-vec
+    (if (= i (len v)) v
+      (let* ((x (next x0)) ((w !f64-vec) (put v i (f64* scale (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0))))) (random-from w (+ i 1) x scale))))
+  (def- next ((x i64)) -> i64
+    (let ((v (u64-and (+ (* x 1103515245) 12345) 2147483647))) (if (fixnump v) v 0)))
+  ;; x, or 0 when gate is not positive.
+  (def- gated ((gate f64) (x f64)) -> f64 (if (f64> gate 0.0) x 0.0))
+
+  ;; Sum over the 16 rows of split e / n of f(row, e mod n), for each of the 2 n sums.
+  (def- split-sums ((n i64) (f (fn (i64 i64) f64))) -> f64-vec
+    (tabulate (* 2 n) (lambda ((e i64)) -> f64 (sum 0.0 0 16 (lambda ((r i64)) -> f64 (f (+ (* 16 (/ e n)) r) (mod e n)))))))
+
+  ;; Gradient of the products of all pairs of nt + 1 vectors of d elements: element j of vector u of row b, starting from x0. The pair's
+  ;; own gradients follow d others in each row of top, which is wide elements long; vector-elt(b, v, j) is element j of vector v.
+  (def- pair-grad ((top f64-vec) (vector-elt (fn (i64 i64 i64) f64)) (x0 f64) (b i64) (u i64) (j i64) (nt i64) (d i64) (wide i64)) -> f64
+    (sum x0 0 (+ nt 1)
+         (lambda ((v i64)) -> f64 (if (= v u) 0.0 (f64* (at top (+ (* b wide) d (pair-no (min2 u v) (max2 u v) nt))) (vector-elt b v j))))))
+  (def- min2 ((a i64) (b i64)) -> i64 (if (< a b) a b))
+  (def- max2 ((a i64) (b i64)) -> i64 (if (< a b) b a))
+  ;; Position of pair (r, q), r < q, among the pairs of vectors 0 to nt in ascending order.
+  (def- pair-no ((r i64) (q i64) (nt i64)) -> i64 (+ (- (* r nt) (/ (* r (- r 1)) 2)) (- q r 1)))
+  ;; The pair (r . q) with number p, counting from vector r on.
+  (def- pair-at ((p i64) (r i64) (nt i64)) -> (pair i64 i64) (if (< p (- nt r)) (cons r (+ r p 1)) (pair-at (- p (- nt r)) (+ r 1) nt)))
+  ;; Element j of vector v of row b: the row of dense, or one of the nt rows of sparse.
+  (def- vector-of ((dense f64-vec) (sparse f64-vec) (nt i64) (d i64)) -> (fn (i64 i64 i64) f64)
+    (lambda ((b i64) (v i64) (j i64)) -> f64 (if (= v 0) (at dense (+ (* b d) j)) (at sparse (+ (* (+ (* b nt) (- v 1)) d) j)))))
+
+  ;; ---- Runs ----
+
+  ;; One output: label, element type, and reference.
+  (struct Out (label str) (ty i64) (want f64-vec))
+  ;; An array on the device: its block, and the address and number of its elements.
+  (struct Dev (block int) (start int) (n i64))
+
+  ;; Uploads v off bytes into a new block with room for 32 bytes more.
+  (def- upload! ((c Cu) (ty i64) (off i64) (v f64-vec)) -> Dev (!io !ffi)
+    (let* ((nb (* (len v) (width ty))) (d (cu-alloc! c (+ nb 32))) (h (raw nb)))
+      (encode! h ty v 0)
+      (cu-upload! c (+ d off) h nb)
+      (drop! (list h))
+      (make-dev d (+ d off) (len v))))
+  (def- uploads! ((c Cu) (ty i64) (off i64) (vs (list f64-vec))) -> (list Dev) (!io !ffi)
+    (if (null vs) nil (let ((d (upload! c ty off (car vs)))) (cons d (uploads! c ty off (cdr vs))))))
+  ;; Blocks for outputs. The partial sums of a 16-bit kernel are f32, so those start 4 bytes in unless off is 0.
+  (def- outputs! ((c Cu) (off i64) (os (list Out))) -> (list Dev) (!io !ffi)
+    (if (null os) nil
+      (let* ((n (len (out-want (car os)))) (d (cu-alloc! c (+ (* 4 n) 32))) (at-off (if (and (> off 0) (= (out-ty (car os)) (f32))) 4 off)))
+        (cons (make-dev d (+ d at-off) n) (outputs! c off (cdr os))))))
+  ;; Address and length of each array, and the blocks.
+  (def- arrays ((ds (list Dev))) -> (list int) (if (null ds) nil (cons (dev-start (car ds)) (cons (dev-n (car ds)) (arrays (cdr ds))))))
+  (def- blocks ((ds (list Dev))) -> (list int) (if (null ds) nil (cons (dev-block (car ds)) (blocks (cdr ds)))))
+
+  ;; The outputs' elements.
+  (def- downloads! ((c Cu) (os (list Out)) (ds (list Dev))) -> (list f64-vec) (!io !ffi)
+    (if (null os) nil
+      (let* ((ty (out-ty (car os))) (n (dev-n (car ds))) (nb (* n (width ty))) (h (raw nb)))
+        (cu-download! c h (dev-start (car ds)) nb)
+        (let ((v (decode h ty (f64-vec-make n 0.0) 0))) (drop! (list h)) (cons v (downloads! c (cdr os) (cdr ds)))))))
+
+  ;; Ends the process unless each output is within the relative L2 error that the kernel's type ty allows; a NaN is never within it.
+  (def- compare! ((ty i64) (os (list Out)) (gots (list f64-vec))) -> bool (!io !ffi)
+    (if (null os) t
+      (let* ((got (car gots)) (want (out-want (car os))) (n (len want)) (sq (lambda ((x f64)) -> f64 (f64* x x)))
+             (d2 (sum 0.0 0 n (lambda ((i i64)) -> f64 (sq (f64- (at got i) (at want i)))))) (r2 (sum 0.0 0 n (lambda ((i i64)) -> f64 (sq (at want i)))))
+             (err (x-sqrt (f64/ d2 (if (f64> r2 1e-24) r2 1e-24)))) (tol (at (vec 1e-5 6e-2 2e-2) ty)))
+        (if (or (f64< err tol) (f64= err tol)) nil (stop! 4 (cat (out-label (car os)) " err=" (str err) " > tol=" (str tol))))
+        (print (cat "[ok] " (out-label (car os)) " " (type-name ty) " err=" (str err)))
+        (compare! ty (cdr os) (cdr gots)))))
+
+  ;; Launches f, or kernel nm when f is 0, over new arrays for ins and os, which start off bytes into their blocks, and checks the
+  ;; outputs. prefill, unless it is 0, is the byte that fills the first output beforehand. Returns the outputs' elements.
+  (def- run! ((c Cu) (dir str) (f int) (nm str) (ty i64) (off i64) (grid (vec i64)) (ins (list f64-vec)) (os (list Out)) (dims (list int)) (prefill i64))
+      -> (list f64-vec) (!io !ffi !fs-ro !try)
+    (let* ((ds (uploads! c ty off ins)) (rs (outputs! c off os)) (_p (if (= prefill 0) t (prefill! c (car rs) ty prefill)))
+           (fn1 (if (= f 0) (cu-kernel! c dir nm) f)) (rc (cu-launch c fn1 grid 256 (arrays (append ds rs)) dims)) (src (if (= rc 0) (cu-wait c) 0)))
+      (if (and (= rc 0) (= src 0)) nil (stop! 5 (cat "launch of " nm ": status " (str rc) ", then " (str src))))
+      (let ((gots (downloads! c os rs))) (compare! ty os gots) (cu-free! c (blocks (append ds rs))) gots)))
+  (def- prefill! ((c Cu) (d Dev) (ty i64) (v i64)) -> bool (!io !ffi)
+    (let* ((nb (* (dev-n d) (width ty))) (h (raw nb))) (ffi-memset h v nb) (cu-upload! c (dev-start d) h nb) (drop! (list h))))
+
+  ;; ---- Kernels, on arrays off by one 16-bit element or one f32 ----
+
+  ;; y = max(0, x w^T + bias) for 32 rows, 32 columns and 13 terms.
+  (def- smallk! ((c Cu) (dir str) (ty i64) (off i64)) -> any (!io !ffi !fs-ro !try)
+    (let* ((x (random 416 101 0.4)) (w (random 416 203 0.3)) (bias (random 32 307 0.1)) (nm (cat "dlrm_smallk_bias_relu_" (type-name ty)))
+           (y (tabulate 1024 (lambda ((e i64)) -> f64
+                (let ((v (sum (at bias (mod e 32)) 0 13 (lambda ((k i64)) -> f64 (f64* (at x (+ (* (/ e 32) 13) k)) (at w (+ (* (mod e 32) 13) k)))))))
+                  (gated v v))))))
+      (run! c dir 0 nm ty off (vec 1 1 1) (list x w bias) (list (make-out nm ty y)) (list 32 32 13) 0)))
+
+  ;; dz = (h > 0) dl w for 32 rows and columns, and per split of 16 rows the column sums of dl h and of dz.
+  (def- out-bwd! ((c Cu) (dir str) (ty i64) (off i64)) -> any (!io !ffi !fs-ro !try)
+    (let* ((dl (random 32 401 0.5)) (h (random 1024 503 0.5)) (w (random 32 607 0.4)) (nm (cat "dlrm_out_bwd_relu_colsum_" (type-name ty)))
+           (dz (tabulate 1024 (lambda ((e i64)) -> f64 (gated (at h e) (f64* (at dl (/ e 32)) (at w (mod e 32)))))))
+           (dw (split-sums 32 (lambda ((r i64) (j i64)) -> f64 (f64* (at dl r) (at h (+ (* r 32) j)))))) (db (split-sums 32 (lambda ((r i64) (j i64)) -> f64 (at dz (+ (* r 32) j))))))
+      (run! c dir 0 nm ty off (vec 1 2 1) (list dl h w) (list (make-out nm ty dz) (make-out nm (f32) dw) (make-out nm (f32) db)) (list 32 32 2) 0)))
+
+  ;; dz = (h > 0) dx, and the column sums of dz per split.
+  (def- relu-bwd! ((c Cu) (dir str) (ty i64) (off i64)) -> any (!io !ffi !fs-ro !try)
+    (let* ((dx (random 1024 701 0.5)) (h (random 1024 709 0.5)) (nm (cat "dlrm_relu_bwd_colsum_" (type-name ty)))
+           (dz (tabulate 1024 (lambda ((e i64)) -> f64 (gated (at h e) (at dx e))))) (db (split-sums 32 (lambda ((r i64) (j i64)) -> f64 (at dz (+ (* r 32) j))))))
+      (run! c dir 0 nm ty off (vec 1 2 1) (list dx h) (list (make-out nm ty dz) (make-out nm (f32) db)) (list 32 32 2) 0)))
+
+  ;; The dense vector of each of 8 rows, the products of all pairs of its 9 vectors of 32 elements, and zeros up to 72 columns.
+  (def- interact! ((c Cu) (dir str) (ty i64) (off i64)) -> any (!io !ffi !fs-ro !try)
+    (let* ((dense (random 256 801 0.4)) (sparse (random 2048 809 0.4)) (v (vector-of dense sparse 8 32)) (tn (type-name ty)) (nm (cat "dlrm_dot_interact_concat_" tn "_" tn "_" tn))
+           (out (tabulate 576 (lambda ((e i64)) -> f64
+                  (let ((b (/ e 72)) (j (mod e 72)))
+                    (cond ((< j 32) (v b 0 j))
+                          ((>= j 68) 0.0)
+                          (t (let ((p (pair-at (- j 32) 0 8))) (sum 0.0 0 32 (lambda ((i i64)) -> f64 (f64* (v b (car p) i) (v b (cdr p) i))))))))))))
+      (run! c dir 0 nm ty off (vec 8 1 1) (list dense sparse) (list (make-out nm ty out)) (list 8 8 32 72) 0)))
+
+  ;; The gradient of the interaction of b rows of nt + 1 vectors of 32 elements, whose rows are wide columns long: for the dense vectors,
+  ;; labelled l1, and for the sparse ones, labelled l2. Seeds and scale are those of the three inputs.
+  (def- interact-bwd! ((c Cu) (dir str) (ty i64) (off i64) (b i64) (nt i64) (wide i64) (seeds (vec i64)) (scale f64) (l1 str) (l2 str)) -> any
+      (!io !ffi !fs-ro !try)
+    (let* ((top (random (* b wide) (at seeds 0) scale)) (dense (random (* b 32) (at seeds 1) scale)) (sparse (random (* b nt 32) (at seeds 2) scale))
+           (v (vector-of dense sparse nt 32))
+           (gd (tabulate (* b 32) (lambda ((e i64)) -> f64 (pair-grad top v (at top (+ (* (/ e 32) wide) (mod e 32))) (/ e 32) 0 (mod e 32) nt 32 wide))))
+           (gs (tabulate (* b nt 32) (lambda ((e i64)) -> f64 (pair-grad top v 0.0 (/ e (* nt 32)) (+ (mod (/ e 32) nt) 1) (mod e 32) nt 32 wide)))))
+      (run! c dir 0 (cat "dlrm_dot_interact_bwd_" (type-name ty)) ty off (vec b 1 1) (list top dense sparse) (list (make-out l1 ty gd) (make-out l2 ty gs))
+            (list b nt 32 wide) 0)))
+
+  ;; The five kernels in type ty and the types after it.
+  (def main-parity! ((c Cu) (dir str) (ty i64)) -> bool (!io !ffi !fs-ro !try)
+    (if (= ty 3) t
+      (let ((off (width ty)) (nm (cat "dlrm_dot_interact_bwd_" (type-name ty))))
+        (smallk! c dir ty off)
+        (out-bwd! c dir ty off)
+        (relu-bwd! c dir ty off)
+        (interact! c dir ty off)
+        (interact-bwd! c dir ty off 8 8 72 (vec 901 907 911) 0.4 nm nm)
+        (main-parity! c dir (+ ty 1)))))
+
+  ;; Copies m rows of sn columns into rows of dn columns, which start out as bytes prefill; returns the copied rows. Columns past sn
+  ;; become 0.
+  (def- copy-cols! ((c Cu) (dir str) (f int) (ty i64) (m i64) (sn i64) (dn i64) (seed i64) (prefill i64) (label str)) -> f64-vec (!io !ffi !fs-ro !try)
+    (let* ((s (random (* m sn) seed 0.5)) (want (tabulate (* m dn) (lambda ((e i64)) -> f64 (if (< (mod e dn) sn) (at s (+ (* (/ e dn) sn) (mod e dn))) 0.0)))))
+      (car (run! c dir f label ty (width ty) (vec 1 1 1) (list s) (list (make-out label ty want)) (list m sn dn) prefill))))
+
+  ;; True when columns sn and up of v, from element i on, are 0.
+  (def- padding-zero? ((v f64-vec) (sn i64) (dn i64) (i i64)) -> bool
+    (or (= i (len v)) (and (or (< (mod i dn) sn) (f64= (at v i) 0.0)) (padding-zero? v sn dn (+ i 1)))))
+
+  ;; Column copies that pad and that drop columns, the second in more than one step per thread, and the gradient of 37 vectors, which
+  ;; takes the kernel's path for more than 32, in type ty and the types after it.
+  (def extra-parity! ((c Cu) (dir str) (ty i64)) -> bool (!io !ffi !fs-ro !try)
+    (if (= ty 3) t
+      (let* ((f (cu-kernel! c dir (cat "dlrm_copy_cols_" (type-name ty)))) (padded (copy-cols! c dir f ty 17 13 20 (+ 1001 ty) 85 "copy_cols_pad")))
+        (if (padding-zero? padded 13 20 0) (print (cat "[ok] copy_cols_pad " (type-name ty) " padding is exactly 0")) (stop! 4 "copy_cols_pad: padding is not 0"))
+        (copy-cols! c dir f ty 27 20 13 (+ 1103 ty) 0 "copy_cols_unpad")
+        (interact-bwd! c dir ty 0 4 36 700 (vec (+ 1201 ty) (+ 1213 ty) (+ 1223 ty)) 0.2 "dib_m37_bot" "dib_m37_emb")
+        (extra-parity! c dir (+ ty 1))))))

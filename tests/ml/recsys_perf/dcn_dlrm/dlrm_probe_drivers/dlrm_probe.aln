@@ -1,0 +1,19 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/dlrm_probe_drivers/dlrm_probe.aln
+;;; Runs the DLRM training kernels on GPU 0 through the CUDA Driver API, on arrays that are not aligned to more than an element.
+;;; Usage: dlrm_probe --parity <dir of .ptx files>         results against double-precision references
+;;;        dlrm_probe --trap <dir of .ptx files> <case>    one bad launch, which must trap
+;;; Exit status: 0 pass, else as stop! in dlrm_probe_cuda.aln.
+
+(import dlrm_probe_cuda)
+(import dlrm_probe_parity)
+(import dlrm_probe_traps)
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro !try)
+  (let* ((av (sys-argv)) (n (length av)) (mode (if (>= n 3) (nth 1 av) "")) (parity (equal mode "--parity")))
+    (if (not (or parity (and (equal mode "--trap") (>= n 4))))
+      (progn (print-err "usage: dlrm_probe --parity <dir> | --trap <dir> <case>") 2)
+      (let ((c (cu-open!)) (dir (nth 2 av)))
+        (if parity (progn (main-parity! c dir 0) (extra-parity! c dir 0) (print "DLRM_PROBE_PARITY_OK")) (trap! c dir (nth 3 av)))
+        (cu-close! c)
+        0))))

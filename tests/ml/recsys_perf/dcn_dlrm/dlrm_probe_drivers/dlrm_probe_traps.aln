@@ -1,0 +1,52 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/dlrm_probe_drivers/dlrm_probe_traps.aln
+;;; Launches one DLRM kernel first with good arguments, which must succeed, and then with one bad one, which the driver must accept
+;;; and the kernel must answer with a trap: status 719 at the next wait. The trap ends the CUDA context, so each case has a process
+;;; of its own.
+
+(module dlrm_probe_traps
+  (import dlrm_probe_cuda)
+  (import str :as s)
+  (export trap!)
+
+  ;; One case: kernel, number of arrays, dimensions, grid of a good launch, and what is wrong: "bx", "grid", "len i" sets the length of
+  ;; array i to 1, and "at i" moves array i by the given bytes.
+  (struct Case (kernel str) (n i64) (dims (list int)) (good (vec i64)) (wrong str) (value any))
+
+  ;; The case called nm, or nil.
+  (def- case-of ((nm str)) -> (? Case)
+    (let* ((sk (lambda ((ty str) (wrong str) (v any)) -> Case (make-case (cat "dlrm_smallk_bias_relu_" ty) 4 (list 64 128 13) (vec 2 2 1) wrong v)))
+           (ob (lambda ((wrong str) (v any)) -> Case (make-case "dlrm_out_bwd_relu_colsum_bf16" 6 (list 32 32 2) (vec 1 2 1) wrong v)))
+           (rb (lambda ((wrong str) (v any)) -> Case (make-case "dlrm_relu_bwd_colsum_f32" 4 (list 32 32 2) (vec 1 2 1) wrong v)))
+           (dib (lambda ((wrong str) (v any)) -> Case (make-case "dlrm_dot_interact_bwd_f16" 5 (list 4 4 16 32) (vec 4 1 1) wrong v)))
+           (dic (lambda ((wrong str) (v any)) -> Case (make-case "dlrm_dot_interact_concat_bf16_bf16_bf16" 3 (list 4 4 16 32) (vec 4 1 1) wrong v)))
+           (cc (lambda ((ty str) (wrong str) (v any)) -> Case (make-case (cat "dlrm_copy_cols_" ty) 2 (list 16 13 16) (vec 1 1 1) wrong v))))
+      (map-get-or
+        (map "sk_blockdim" (sk "f32" "bx" 128) "sk_gridx" (sk "f32" "grid" (vec 1 2 1)) "sk_gridy" (sk "f32" "grid" (vec 2 1 1))
+             "sk_gridz" (sk "f32" "grid" (vec 2 2 2)) "sk_short" (sk "f32" "len 3" 1) "sk_align_f32" (sk "f32" "at 0" 2) "sk_align_bf16" (sk "bf16" "at 0" 1)
+             "ob_gridz" (ob "grid" (vec 1 2 2)) "ob_gridy" (ob "grid" (vec 1 1 1)) "ob_align_bf16" (ob "at 1" 1)
+             "rb_gridz" (rb "grid" (vec 1 2 2)) "rb_align_f32" (rb "at 0" 2)
+             "dib_gridy" (dib "grid" (vec 4 2 1)) "dib_gridz" (dib "grid" (vec 4 1 2)) "dib_align_f16" (dib "at 0" 1)
+             "dic_gridx" (dic "grid" (vec 3 1 1)) "dic_gridy" (dic "grid" (vec 4 2 1)) "dic_gridz" (dic "grid" (vec 4 1 2)) "dic_align_bf16" (dic "at 0" 1)
+             "cc_ntid" (cc "f32" "bx" 128) "cc_gridx_ovf" (cc "f32" "grid" (vec 16777217 1 1)) "cc_gridy" (cc "f32" "grid" (vec 1 2 1))
+             "cc_gridz" (cc "f32" "grid" (vec 1 1 2)) "cc_short_src" (cc "f32" "len 0" 1) "cc_short_dst" (cc "f32" "len 1" 1)
+             "cc_align_f32" (cc "f32" "at 0" 2) "cc_align_bf16" (cc "bf16" "at 0" 1) "cc_align_f16" (cc "f16" "at 1" 1))
+        nm nil)))
+
+  ;; n device blocks of 64 KiB.
+  (def- blocks! ((c Cu) (n i64)) -> (list int) (!io !ffi) (if (= n 0) nil (let ((b (cu-alloc! c 65536))) (cons b (blocks! c (- n 1))))))
+  ;; Address and length of the first n of bs from number i on, with the case's fault.
+  (def- arrays ((bs (list int)) (i i64) (n i64) (wrong str) (v int)) -> (list int)
+    (if (= i n) nil
+      (cons (+ (car bs) (if (equal wrong (cat "at " (str i))) v 0))
+            (cons (if (equal wrong (cat "len " (str i))) v 16384) (arrays (cdr bs) (+ i 1) n wrong v)))))
+
+  ;; Runs case nm.
+  (def trap! ((c Cu) (dir str) (nm str)) -> bool (!io !ffi !fs-ro !try)
+    (let* ((bs (blocks! c 6)) (x (case-of nm)))
+      (if (null x) (stop! 8 (cat "unknown trap case " nm))
+        (let* ((f (cu-kernel! c dir (case-kernel x))) (n (case-n x)) (dims (case-dims x)) (good (case-good x)) (wrong (case-wrong x)) (v (case-value x))
+               (r0 (cu-launch c f good 256 (arrays bs 0 n "" 0) dims)) (s0 (if (= r0 0) (cu-wait c) 0))
+               (_g (if (and (= r0 0) (= s0 0)) t (stop! 7 (cat "good launch for " nm ": status " (str r0) ", then " (str s0)))))
+               (r (cu-launch c f (if (equal wrong "grid") v good) (if (equal wrong "bx") v 256) (arrays bs 0 n wrong (if (numberp v) v 0)) dims))
+               (src (if (= r 0) (cu-wait c) r)))
+          (if (and (= r 0) (= src 719)) t (stop! 6 (cat "trap " nm ": expected status 0, then 719, got " (str r) ", then " (str src)))))))))
