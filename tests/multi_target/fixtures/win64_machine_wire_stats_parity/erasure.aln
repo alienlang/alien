@@ -1,0 +1,264 @@
+;;; GF(2^8) and Reed-Solomon cases for win64_machine_wire_stats_parity_test.aln.
+;;; The oracle here is deliberately slow and table-free: it multiplies field elements by
+;;; shift and xor against the reduction polynomial, builds each generator from its roots,
+;;; and divides the padded message by that generator. The library instead uses log tables,
+;;; nibble tables and Berlekamp-Massey, so the two paths share no code worth the name.
+
+(import gf256 :as g)
+(import mws_show :as w)
+(import reed_solomon :as rs)
+(import result :as res)
+
+;; Value of a call that must succeed, naming its error when it does not.
+(def- (must a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; A decoded message, or the error that stopped the decoder. Keeping the error as a value
+;; lets the named check below be the one that fails, rather than a bare death in a helper.
+(def- decoded ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) v) ((res/Err e) e)))
+
+;; Byte string of a list of byte values.
+(def- bstr ((bs (list i64))) -> str
+  (if (null bs) "" (cat (bytes-byte (car bs)) (bstr (cdr bs)))))
+
+;; Field product by shift and xor, reducing by p whenever a term reaches x^8.
+(def- pmul-from ((a i64) (b i64) (p i64) (r i64)) -> i64
+  (if (fx= b 0) r
+    (let ((a2 (fxshl a 1)))
+      (pmul-from (if (fx>= a2 256) (fxxor a2 p) a2) (fxshr b 1) p
+        (if (fx= (fxand b 1) 0) r (fxxor r a))))))
+
+;; Oracle field product in the field whose reduction polynomial is p.
+(def- pmul ((a i64) (b i64) (p i64)) -> i64 (pmul-from a b p 0))
+
+;; Oracle power of x, multiplied out one factor at a time.
+(def- ppow ((n i64) (p i64) (x i64)) -> i64
+  (if (fx<= n 0) x (ppow (fx- n 1) p (pmul x 2 p))))
+
+;; Fold one root into generator gen, whose current degree is d. Coefficients are high
+;; first and the update walks downward, so every term it reads is still the old one.
+(def- gen-root ((gen !u8-vec) (j i64) (root i64) (p i64)) -> !u8-vec
+  (if (fx<= j 0) gen
+    (gen-root (u8-vec-set gen j (fxxor (u8-vec-ref gen j) (pmul (u8-vec-ref gen (fx- j 1)) root p)))
+      (fx- j 1) root p)))
+
+;; Add the roots alpha^(fcr+i) for i from k to the generator.
+(def- gen-from ((gen !u8-vec) (k i64) (nsym i64) (fcr i64) (p i64)) -> !u8-vec
+  (if (fx>= k nsym) gen
+    (gen-from (gen-root gen (fx+ k 1) (ppow (fxmod (fx+ fcr k) 255) p 1) p) (fx+ k 1) nsym fcr p)))
+
+;; Add c times the generator into out starting at i, from coefficient j on.
+(def- div-row ((out !u8-vec) (gen &u8-vec) (i i64) (j i64) (nsym i64) (c i64) (p i64)) -> !u8-vec
+  (if (fx> j nsym) out
+    (div-row (u8-vec-set out (fx+ i j) (fxxor (u8-vec-ref out (fx+ i j)) (pmul (u8-vec-ref gen j) c p)))
+      gen i (fx+ j 1) nsym c p)))
+
+;; Divide the padded message in out by the generator, one message byte at a time.
+(def- div-from ((out !u8-vec) (gen &u8-vec) (i i64) (n i64) (nsym i64) (p i64)) -> !u8-vec
+  (if (fx>= i n) out
+    (let ((c (u8-vec-ref out i)))
+      (div-from (if (fx= c 0) out (div-row out gen i 0 nsym c p)) gen (fx+ i 1) n nsym p))))
+
+;; Oracle systematic codeword: the message, then the remainder of msg(x) * x^nsym.
+(def- oracle-encode ((msg str) (nsym i64) (fcr i64) (p i64)) -> str
+  (let* ((n (len msg)) (gen (gen-from (u8-vec-set (u8-vec-make (fx+ nsym 1) 0) 0 1) 0 nsym fcr p))
+         (out (div-from (u8-vec-copy-str (u8-vec-make (fx+ n nsym) 0) 0 msg) gen 0 n nsym p)))
+    (cat msg (bytes-from-tvec out n nsym))))
+
+;; A message of n bytes that visits zero and high bytes without repeating a short period.
+(def- pattern-from ((b !strbuf) (i i64) (n i64) (seed i64)) -> !strbuf
+  (if (fx>= i n) b
+    (pattern-from (strbuf-push-byte! b (fxand (fx+ (fx* i 37) (fx+ seed (fxshr i 2))) 255)) (fx+ i 1) n seed)))
+
+;; The pattern message of exactly n bytes.
+(def- pattern ((n i64) (seed i64)) -> str (strbuf-to-str (pattern-from (strbuf-new n) 0 n seed)))
+
+;; Library and oracle products of every element with b, as two lists the caller compares.
+(def- mul-row ((f g/GfField) (b i64) (p i64) (a i64) (got (list i64)) (want (list i64))) -> (pair (list i64) (list i64))
+  (if (fx>= a 256) (cons (reverse got) (reverse want))
+    (mul-row f b p (fx+ a 1) (cons (g/gf-mul f a b) got) (cons (pmul a b p) want))))
+
+;; The element x with x * b = a, found by trying every x. Division gets no shortcut here.
+(def- pdiv-from ((a i64) (b i64) (p i64) (x i64)) -> i64
+  (if (fx= (pmul x b p) a) x (pdiv-from a b p (fx+ x 1))))
+
+;; Library quotients by b beside the searched ones, for the elements in xs.
+(def- div-row-list ((f g/GfField) (b i64) (xs (list i64))) -> (pair (list i64) (list i64))
+  (if (null xs) (cons nil nil)
+    (let ((rest (div-row-list f b (cdr xs))))
+      (cons (cons (g/gf-div f (car xs) b) (car rest)) (cons (pdiv-from (car xs) b 285 0) (cdr rest))))))
+
+;; One polynomial division in words, because the struct itself has no plain text form.
+(def- divmod-words ((r (res/Result g/GfDivmod str))) -> any
+  (match r
+    ((res/Ok d) (list (g/gfdivmod-quotient d) (g/gfdivmod-remainder d)))
+    ((res/Err e) e)))
+
+;; Field arithmetic against the table-free oracle, plus polynomials worked out by hand.
+(def- field-cases () -> str
+  (let* ((f (g/gf-default)) (alt (must (g/gf-field 299)))
+         (r83 (mul-row f 83 285 0 nil nil)) (r255 (mul-row f 255 285 0 nil nil))
+         (r1 (mul-row f 1 285 0 nil nil)) (d87 (div-row-list f 87 (list 0 1 2 83 128 254 255)))
+         (a (bstr (list 3 0 17 250 1 99))) (b (bstr (list 7 2 0 200))))
+    (cat
+      (w/check "R1 alpha powers"
+        (list (g/gf-alpha f 0) (g/gf-alpha f 1) (g/gf-alpha f 7) (g/gf-alpha f 8) (g/gf-alpha f 9)
+          (g/gf-alpha f 15) (g/gf-alpha f 254) (g/gf-alpha f 255) (g/gf-alpha f 256) (g/gf-alpha f -1)
+          (g/gf-alpha f -255))
+        (list 1 2 128 29 58 38 142 1 2 142 1))
+      (w/check "R1 every product with 83" (car r83) (cdr r83))
+      (w/check "R1 every product with 255" (car r255) (cdr r255))
+      (w/check "R1 every product with 1" (car r1) (cdr r1))
+      (w/check "R1 quotients by 87" (car d87) (cdr d87))
+      (w/check "R1 zero and invalid operands"
+        (list (g/gf-mul f 0 255) (g/gf-mul f 255 0) (g/gf-mul f 256 1) (g/gf-mul f 1 -1)
+          (g/gf-div f 0 9) (g/gf-div f 9 0) (g/gf-div f 256 9) (g/gf-poly-eval f a 256))
+        (list 0 0 -1 -1 0 -1 -1 -1))
+      (w/check "R1 another primitive polynomial"
+        (list (g/gf-alpha alt 0) (g/gf-alpha alt 8) (g/gf-alpha alt 9) (g/gf-alpha alt 20)
+          (g/gf-alpha alt 254) (g/gf-mul alt 83 202) (pmul 83 202 299))
+        (list 1 43 86 25 149 221 221))
+      (w/check "R1 polynomial product" (must (g/gf-poly-mul f a b))
+        (bstr (list 9 6 119 187 238 226 241 200 13)))
+      (w/check "R1 empty polynomial product" (list (must (g/gf-poly-mul f a "")) (must (g/gf-poly-mul f "" b)))
+        (list "" ""))
+      (w/check "R1 polynomial values"
+        (list (g/gf-poly-eval f a 0) (g/gf-poly-eval f a 1) (g/gf-poly-eval f a 2)
+          (g/gf-poly-eval f a 29) (g/gf-poly-eval f a 255) (g/gf-poly-eval f "" 5)
+          (g/gf-poly-eval f (bstr (list 42)) 0))
+        (list 3 138 40 1 244 0 42))
+      (w/check "R1 exact polynomial division"
+        (divmod-words (g/gf-poly-divmod f (bstr (list 9 6 119 187 238 226 241 200 13)) b))
+        (list a (bstr (list 0 0 0))))
+      (w/check "R1 division with a remainder and trailing zeros"
+        (divmod-words (g/gf-poly-divmod f (bstr (list 1 2 3 4 5)) (bstr (list 7 2 0 200 0 0))))
+        (list (bstr (list 111 189)) (bstr (list 17 200 100))))
+      (w/check "R1 division shorter than the divisor"
+        (divmod-words (g/gf-poly-divmod f (bstr (list 5)) (bstr (list 1 1))))
+        (list "" (bstr (list 5)))))))
+
+;; Encodings at the shape boundaries, each compared whole with the slow oracle.
+(def- encode-cases () -> str
+  (let* ((alt (must (rs/rs-codec (must (g/gf-field 299)) 17 37)))
+         (fcr1 (must (rs/rs-codec (g/gf-default) 10 1)))
+         (m1 (pattern 1 9)) (m254 (pattern 254 3)) (m223 (pattern 223 200))
+         (m100 (pattern 100 55)) (m60 (pattern 60 1)) (mz (cat (bstr (list 0 0 0 0)) (pattern 20 7))))
+    (cat
+      (w/check "R2 one parity byte" (must (rs/rs-encode m1 1)) (oracle-encode m1 1 0 285))
+      (w/check "R2 a full 255 byte word" (must (rs/rs-encode m254 1)) (oracle-encode m254 1 0 285))
+      (w/check "R2 254 parity bytes" (must (rs/rs-encode m1 254)) (oracle-encode m1 254 0 285))
+      (w/check "R2 32 parity bytes at full length" (must (rs/rs-encode m223 32)) (oracle-encode m223 32 0 285))
+      (w/check "R2 33 parity bytes past one group" (must (rs/rs-encode m100 33)) (oracle-encode m100 33 0 285))
+      (w/check "R2 leading zero message" (must (rs/rs-encode mz 10)) (oracle-encode mz 10 0 285))
+      (w/check "R2 all zero message" (must (rs/rs-encode (bytes-from-tvec (u8-vec-make 20 0) 0 20) 10)) (bytes-from-tvec (u8-vec-make 30 0) 0 30))
+      (w/check "R2 first root alpha" (must (rs/rs-encode-with fcr1 m60)) (oracle-encode m60 10 1 285))
+      (w/check "R2 another field and first root" (must (rs/rs-encode-with alt m100)) (oracle-encode m100 17 37 299))
+      (w/check "R2 qr codec agrees with the oracle"
+        (must (rs/rs-encode-with (must (rs/rs-qr-codec 10 4)) "HELLO WORLD, ALIEN!"))
+        (oracle-encode "HELLO WORLD, ALIEN!" 10 0 285)))))
+
+;; Copy of s with each listed position flipped by a different nonzero mask. Using one mask
+;; everywhere would let a decoder that only handles a single error value slip through.
+(def- damage ((s str) (ps (list i64)) (k i64)) -> str
+  (if (null ps) s
+    (let ((i (car ps)))
+      (damage (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) (fx+ 1 (fxand (fx* (fx+ k 3) 67) 254))))
+                  (sub s (fx+ i 1) (len s)))
+        (cdr ps) (fx+ k 1)))))
+
+;; Every k-th position from start, count of them.
+(def- spread ((start i64) (step i64) (count i64)) -> (list i64)
+  (if (fx<= count 0) nil (cons start (spread (fx+ start step) step (fx- count 1)))))
+
+;; Correction at and inside the radius. The expected answer is always the message the
+;; program built, never a second trip through the decoder.
+(def- correct-cases () -> str
+  (let* ((m (pattern 60 11)) (c10 (must (rs/rs-encode m 10)))
+         (m100 (pattern 100 55)) (c33 (must (rs/rs-encode m100 33)))
+         (m223 (pattern 223 200)) (c32 (must (rs/rs-encode m223 32)))
+         (m1 (pattern 40 5)) (c1 (must (rs/rs-encode m1 1)))
+         (alt (must (rs/rs-codec (must (g/gf-field 299)) 17 37)))
+         (ca (must (rs/rs-encode-with alt m100)))
+         (none (i64-vec-from-list nil)))
+    (cat
+      (w/check "R3 clean word" (decoded (rs/rs-decode c10 10 none)) m)
+      (w/check "R3 five errors, the whole radius"
+        (decoded (rs/rs-decode (damage c10 (list 0 17 59 60 69) 0) 10 none)) m)
+      (w/check "R3 ten erasures, the whole radius"
+        (decoded (rs/rs-decode (damage c10 (spread 0 7 10) 1) 10 (i64-vec-from-list (spread 0 7 10)))) m)
+      (w/check "R3 three errors and four erasures"
+        (decoded (rs/rs-decode (damage c10 (list 2 20 41 5 30 55 68) 2) 10 (i64-vec-from-list (list 5 30 55 68)))) m)
+      (w/check "R3 damage only in the parity"
+        (decoded (rs/rs-decode (damage c10 (list 60 62 64 66 69) 3) 10 none)) m)
+      (w/check "R3 sixteen errors with 33 parity bytes"
+        (decoded (rs/rs-decode (damage c33 (spread 0 8 16) 4) 33 none)) m100)
+      (w/check "R3 sixteen errors and one erasure with 33 parity bytes"
+        (decoded (rs/rs-decode (damage c33 (cons 132 (spread 0 8 16)) 5) 33 (i64-vec-from-list (list 132)))) m100)
+      (w/check "R3 a full word with sixteen errors"
+        (decoded (rs/rs-decode (damage c32 (spread 0 16 16) 6) 32 none)) m223)
+      (w/check "R3 one erasure and one parity byte"
+        (decoded (rs/rs-decode (damage c1 (list 39) 7) 1 (i64-vec-from-list (list 39)))) m1)
+      (w/check "R3 another field corrects eight errors"
+        (decoded (rs/rs-decode-with alt (damage ca (spread 3 13 8) 8) none)) m100)
+      (w/check "R3 exact length accepted"
+        (decoded (rs/rs-decode-exact-with (must (rs/rs-default-codec 10)) (damage c10 (list 1 69) 9) 70 none)) m))))
+
+;; One refusal with its exact error text. Each input below breaks one stated rule
+;; while everything else about it stays valid, and most of them start from a real
+;; codeword, so deleting that rule either accepts the case or earns a different
+;; error. "Some error" would let that second failure pass for the first.
+(def- (refusal a) ((name str) (r (res/Result a str)) (want str)) -> str
+  (w/check name r (res/Err want)))
+
+;; Limits at the edge and one past it, for the field, the codec and the decoder.
+(def- limit-cases () -> str
+  (let* ((f (g/gf-default)) (wide (pattern 256 0)) (m (pattern 60 11))
+         (c10 (must (rs/rs-encode m 10))) (codec (must (rs/rs-default-codec 10)))
+         (full (must (rs/rs-encode (pattern 245 4) 10)))
+         (c69 (must (rs/rs-encode (pattern 59 6) 10)))
+         (c71 (must (rs/rs-encode (pattern 61 6) 10)))
+         (none (i64-vec-from-list nil)))
+    (cat
+      (w/check "R4 a 256 coefficient product" (must (g/gf-poly-mul f wide (bstr (list 1)))) wide)
+      (refusal "R4 a 257 coefficient product" (g/gf-poly-mul f (pattern 257 0) (bstr (list 1))) "gf256: polynomial product limit")
+      (refusal "R4 a zero polynomial divisor" (g/gf-poly-divmod f m (bstr (list 0 0 0))) "gf256: zero polynomial divisor")
+      (refusal "R4 an even field polynomial" (g/gf-field 284) "gf256: expected an odd degree-eight polynomial")
+      (refusal "R4 a field polynomial past degree eight" (g/gf-field 513) "gf256: expected an odd degree-eight polynomial")
+      (refusal "R4 x is not primitive there" (g/gf-field 283) "gf256: x is not primitive")
+      (refusal "R4 no parity bytes" (rs/rs-encode m 0) "reed-solomon: expected 1..254 parity symbols and first root in 0..254")
+      (refusal "R4 255 parity bytes" (rs/rs-encode m 255) "reed-solomon: expected 1..254 parity symbols and first root in 0..254")
+      (refusal "R4 first root 255" (rs/rs-codec f 10 255) "reed-solomon: expected 1..254 parity symbols and first root in 0..254")
+      (refusal "R4 first root below zero" (rs/rs-codec f 10 -1) "reed-solomon: expected 1..254 parity symbols and first root in 0..254")
+      (refusal "R4 an empty message" (rs/rs-encode "" 10) "reed-solomon: invalid message length")
+      (w/check "R4 the longest message for ten parity bytes"
+        (must (rs/rs-encode (pattern 245 4) 10)) (oracle-encode (pattern 245 4) 10 0 285))
+      (refusal "R4 one byte past the longest message" (rs/rs-encode (pattern 246 4) 10) "reed-solomon: invalid message length")
+      (refusal "R4 a word no longer than its parity" (rs/rs-decode (sub c10 0 10) 10 none) "reed-solomon: invalid codeword length")
+      ;; A real 255-byte codeword with one byte after it, rather than 256 bytes
+      ;; of pattern that no decoder would have accepted anyway.
+      (refusal "R4 a 256 byte word" (rs/rs-decode (cat full "x") 10 none) "reed-solomon: invalid codeword length")
+      (refusal "R4 eleven erasures for ten parity bytes"
+        (rs/rs-decode (damage c10 (spread 0 6 11) 0) 10 (i64-vec-from-list (spread 0 6 11))) "reed-solomon: invalid erasures")
+      (refusal "R4 a repeated erasure"
+        (rs/rs-decode (damage c10 (list 4 9) 0) 10 (i64-vec-from-list (list 4 4 9))) "reed-solomon: invalid erasures")
+      (refusal "R4 an erasure at the end of the word"
+        (rs/rs-decode (damage c10 (list 4) 0) 10 (i64-vec-from-list (list 70))) "reed-solomon: invalid erasures")
+      (refusal "R4 an erasure below zero"
+        (rs/rs-decode (damage c10 (list 4) 0) 10 (i64-vec-from-list (list -1))) "reed-solomon: invalid erasures")
+      ;; Both of these are whole, valid codewords. A 59-byte message with ten
+      ;; parity bytes decodes cleanly on its own, so the expected length is
+      ;; the only thing standing between it and an answer.
+      (refusal "R4 one byte short of the expected length"
+        (rs/rs-decode-exact-with codec c69 70 none) "reed-solomon: unexpected codeword length")
+      (refusal "R4 one byte past the expected length"
+        (rs/rs-decode-exact-with codec c71 70 none) "reed-solomon: unexpected codeword length")
+      ;; Six damaged bytes where five is the whole radius. The decoder has to
+      ;; say so, because answering with a nearby codeword would be worse than
+      ;; refusing, and this is the first count where that temptation exists.
+      (refusal "R4 one error too many"
+        (rs/rs-decode (damage c10 (list 0 11 23 37 52 69) 3) 10 none) "reed-solomon: locator does not split in word"))))
+
+;; Print every case and the completion line the harness requires.
+(def xa-cli-main () -> i64 (!io !exec)
+  (progn (write-stdout (cat (field-cases) (encode-cases) (correct-cases) (limit-cases) "complete\n")) 0))

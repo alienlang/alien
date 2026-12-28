@@ -1,0 +1,598 @@
+;;; ELF and Mach-O inspector cases for win64_machine_wire_stats_parity_test.aln.
+;;; The images here are assembled field by field from the System V gABI and the Mach-O
+;;; load-command layouts, in both byte orders from one builder each. That matters: a
+;;; reader that quietly assumed the host's byte order would still parse the little-endian
+;;; image, and only the big-endian twin catches it. Damaged images start from a valid one
+;;; and break one table, span or count at a time.
+
+(import elf :as e)
+(import macho :as m)
+(import mws_show :as w)
+(import result :as res)
+
+;; Byte string of a list of byte values.
+(def- bstr ((bs (list i64))) -> str
+  (if (null bs) "" (cat (bytes-byte (car bs)) (bstr (cdr bs)))))
+
+;; Value of a call that must succeed, naming its error when it does not.
+(def- (must a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err x) (error x))))
+
+;; n copies of one byte.
+(def- rep ((k i64) (c i64)) -> str (bytes-from-tvec (u8-vec-make k c) 0 k))
+
+;; s spelled backward, for turning a little-endian field into a big-endian one.
+(def- reversed ((s str) (i i64)) -> str
+  (if (fx< i 0) "" (cat (bytes-byte (byte s i)) (reversed s (fx- i 1)))))
+
+;; A 16-bit field in the chosen byte order.
+(def- u16 ((v i64) (be bool)) -> str
+  (if be (bstr (list (fxand (fxshr v 8) 255) (fxand v 255)))
+    (bstr (list (fxand v 255) (fxand (fxshr v 8) 255)))))
+
+;; A 32-bit field in the chosen byte order.
+(def- u32 ((v i64) (be bool)) -> str
+  (if be (cat (u16 (fxshr v 16) t) (u16 (fxand v 65535) t))
+    (cat (u16 (fxand v 65535) nil) (u16 (fxshr v 16) nil))))
+
+;; A 64-bit field, including values past the fixnum range that kernel addresses need.
+(def- u64 ((v int) (be bool)) -> str
+  (let ((le (bytes-u64 v))) (if be (reversed le 7) le)))
+
+;; Copy of s with new written over the bytes from i.
+(def- patch ((s str) (i i64) (new str)) -> str
+  (cat (sub s 0 i) new (sub s (fx+ i (len new)) (len s))))
+
+;; A string table: a leading NUL, then each name with its own.
+(def- strtab ((names (list str))) -> str
+  (if (null names) (bytes-byte 0)
+    (let ((rest (strtab (cdr names))))
+      (cat (bytes-byte 0) (car names) (sub rest 0 (len rest))))))
+
+;; The text of the ELF image, a byte pattern no table in it resembles.
+(def- elf-text-from ((b !strbuf) (i i64)) -> !strbuf
+  (if (fx>= i 80) b
+    (elf-text-from (strbuf-push-byte! b (fxand (fx+ (fx* i 3) 1) 255)) (fx+ i 1))))
+
+;; Eighty bytes of text.
+(def- elf-text () -> str (strbuf-to-str (elf-text-from (strbuf-new 80) 0)))
+
+;; Section names of the ELF image, in section order after the null section.
+(def- sh-names () -> str
+  (strtab (list ".text" ".rodata" ".bss" ".symtab" ".strtab" ".rela.text" ".dynamic" ".dynstr"
+            ".note.gnu.build-id" ".shstrtab")))
+
+;; Symbol names. Their offsets are 1, 7, 12, 22 and 30.
+(def- elf-strs () -> str (strtab (list "alpha" "beta" "kernel_fn" "abs_val" "zero_fn")))
+
+;; Dynamic strings. Their offsets are 1, 13, 25 and 38.
+(def- elf-dynstrs () -> str (strtab (list "libone.so.1" "libtwo.so.2" "libdemo.so.3" "/opt/demo/lib")))
+
+;; One ELF64 symbol.
+(def- sym64 ((be bool) (name i64) (info i64) (other i64) (shndx i64) (value int) (size int)) -> str
+  (cat (u32 name be) (bstr (list info other)) (u16 shndx be) (u64 value be) (u64 size be)))
+
+;; The symbol table: two functions, one at a kernel address past the fixnum range, an
+;; absolute value, and a zero-size function that only the nearest lookup may answer with.
+(def- elf-syms ((be bool)) -> str
+  (cat (sym64 be 0 0 0 0 0 0)
+    (sym64 be 1 18 0 1 4198400 32)
+    (sym64 be 7 34 2 1 4198464 16)
+    (sym64 be 12 18 0 1 18446744071578845184 64)
+    (sym64 be 22 17 0 65521 12345 8)
+    (sym64 be 30 18 0 1 4198528 0)))
+
+;; Two relocations against alpha and beta, one with a negative addend.
+(def- elf-relas ((be bool)) -> str
+  (cat (u64 4198416 be) (u64 (fx+ 4294967296 2) be) (u64 -4 be)
+    (u64 4198472 be) (u64 (fx+ 8589934592 1) be) (u64 16 be)))
+
+;; The dynamic table: two needed libraries, a soname, a runpath and flags.
+(def- elf-dyns ((be bool)) -> str
+  (cat (u64 1 be) (u64 1 be) (u64 1 be) (u64 13 be) (u64 14 be) (u64 25 be)
+    (u64 29 be) (u64 38 be) (u64 30 be) (u64 8 be) (u64 0 be) (u64 0 be)))
+
+;; A build-id note and a second note whose name needs padding to a word.
+(def- elf-notes ((be bool)) -> str
+  (cat (u32 4 be) (u32 8 be) (u32 3 be) "GNU" (bytes-byte 0)
+    (bstr (list 222 173 190 239 1 35 69 103))
+    (u32 5 be) (u32 4 be) (u32 7 be) "Demo" (rep 4 0) (bstr (list 10 20 30 40))))
+
+;; Where each payload starts. The text sits at file offset 4096 and virtual address
+;; 0x401000, the way a linker leaves it, so address translation has something to check.
+(def- off-sym () -> i64 4192)
+(def- off-str () -> i64 (fx+ (off-sym) 144))
+(def- off-rela () -> i64 (fx+ (off-str) (len (elf-strs))))
+(def- off-dyn () -> i64 (fx+ (off-rela) 48))
+(def- off-dstr () -> i64 (fx+ (off-dyn) 96))
+(def- off-note () -> i64 (fx+ (off-dstr) (len (elf-dynstrs))))
+(def- off-shstr () -> i64 (fx+ (off-note) 48))
+(def- off-shdrs () -> i64 (fx+ (off-shstr) (len (sh-names))))
+(def- elf-size () -> i64 (fx+ (off-shdrs) (fx* 11 64)))
+
+;; One ELF64 section header.
+(def- shdr64 ((be bool) (name i64) (kind i64) (flags i64) (addr int) (off i64) (size int)
+               (link i64) (info i64) (align i64) (entsize i64)) -> str
+  (cat (u32 name be) (u32 kind be) (u64 flags be) (u64 addr be) (u64 off be) (u64 size be)
+    (u32 link be) (u32 info be) (u64 align be) (u64 entsize be)))
+
+;; One ELF64 program header.
+(def- phdr64 ((be bool) (kind i64) (flags i64) (off i64) (va int) (filesz i64) (memsz int) (align i64)) -> str
+  (cat (u32 kind be) (u32 flags be) (u64 off be) (u64 va be) (u64 va be)
+    (u64 filesz be) (u64 memsz be) (u64 align be)))
+
+;; A complete ELF64 shared object in the chosen byte order.
+(def- elf64 ((be bool)) -> str
+  (let* ((interp (cat "/lib/ld.so.1" (bytes-byte 0)))
+         (phdrs (cat (phdr64 be 1 5 0 4194304 (elf-size) (elf-size) 4096)
+                  (phdr64 be 3 4 344 (fx+ 4194304 344) (len interp) (len interp) 1)
+                  (phdr64 be 4 4 (off-note) (fx+ 4194304 (off-note)) 48 48 4)
+                  (phdr64 be 2 6 (off-dyn) (fx+ 4194304 (off-dyn)) 96 96 8)
+                  (phdr64 be 1685382481 6 0 0 0 0 16)))
+         (shdrs (cat (shdr64 be 0 0 0 0 0 0 0 0 0 0)
+                  (shdr64 be 1 1 6 4198400 4096 80 0 0 16 0)
+                  (shdr64 be 7 1 2 4198480 4176 16 0 0 8 0)
+                  (shdr64 be 15 8 3 4206592 8192 4096 0 0 16 0)
+                  (shdr64 be 20 2 0 0 (off-sym) 144 5 1 8 24)
+                  (shdr64 be 28 3 0 0 (off-str) (len (elf-strs)) 0 0 1 0)
+                  (shdr64 be 36 4 0 0 (off-rela) 48 4 1 8 24)
+                  (shdr64 be 47 6 3 0 (off-dyn) 96 8 0 8 16)
+                  (shdr64 be 56 3 2 0 (off-dstr) (len (elf-dynstrs)) 0 0 1 0)
+                  (shdr64 be 64 7 2 0 (off-note) 48 0 0 4 0)
+                  (shdr64 be 83 3 0 0 (off-shstr) (len (sh-names)) 0 0 1 0)))
+         (ehdr (cat (bytes-byte 127) "ELF" (bstr (list 2 (if be 2 1) 1 3 0)) (rep 7 0)
+                 (u16 3 be) (u16 (if be 21 62) be) (u32 1 be) (u64 4198400 be) (u64 64 be)
+                 (u64 (off-shdrs) be) (u32 0 be) (u16 64 be) (u16 56 be) (u16 5 be)
+                 (u16 64 be) (u16 11 be) (u16 10 be))))
+    (cat ehdr phdrs interp (rep (fx- 4096 (fx+ 344 (len interp))) 0)
+      (elf-text) (cat "hello, binary" (rep 3 0)) (elf-syms be) (elf-strs) (elf-relas be)
+      (elf-dyns be) (elf-dynstrs) (elf-notes be) (sh-names) shdrs)))
+
+;; A section header in words, with its names resolved.
+(def- sh-words ((sh e/ElfShdr)) -> any
+  (list (e/elfshdr-index sh) (e/elfshdr-name sh) (e/elf-shtype-name (e/elfshdr-type sh))
+    (e/elfshdr-flags sh) (e/elfshdr-addr sh) (e/elfshdr-offset sh) (e/elfshdr-size sh)
+    (e/elfshdr-link sh) (e/elfshdr-info sh) (e/elfshdr-entsize sh)))
+
+;; Sections from i on.
+(def- shs ((v (vec e/ElfShdr)) (i i64)) -> (list any)
+  (if (fx>= i (len v)) nil (cons (sh-words (at v i)) (shs v (fx+ i 1)))))
+
+;; A symbol in words.
+(def- sym-words ((s e/ElfSym)) -> any
+  (list (e/elfsym-index s) (e/elfsym-name s) (e/elf-sym-bind-name (e/elfsym-bind s))
+    (e/elf-sym-type-name (e/elfsym-type s)) (e/elf-sym-vis-name (e/elfsym-other s))
+    (e/elfsym-shndx s) (e/elfsym-special-shndx s) (e/elfsym-value s) (e/elfsym-size s)))
+
+;; Symbols from i on.
+(def- syms ((v (vec e/ElfSym)) (i i64)) -> (list any)
+  (if (fx>= i (len v)) nil (cons (sym-words (at v i)) (syms v (fx+ i 1)))))
+
+;; What an address lookup answered, as a name and an offset or nothing.
+(def- elf-at ((o (res/Option (pair e/ElfSym int)))) -> any
+  (match o ((res/None) nil) ((res/Some p) (list (e/elfsym-name (car p)) (cdr p)))))
+
+;; The little-endian image, table by table.
+(def- elf-le-cases () -> str
+  (let* ((image (elf64 nil)) (f (must (e/elf-parse image))) (eh (e/elffile-ehdr f))
+         (idx (e/elf-build-addr-index f)))
+    (cat
+      (w/check "B1 the header"
+        (list (e/elfehdr-class eh) (e/elfehdr-data eh) (e/elfehdr-osabi eh)
+          (e/elf-type-name (e/elfehdr-type eh)) (e/elf-machine-name (e/elfehdr-machine eh))
+          (e/elfehdr-entry eh) (e/elfehdr-phoff eh) (e/elfehdr-shoff eh) (e/elfehdr-phnum eh)
+          (e/elfehdr-shnum eh) (e/elfehdr-shstrndx eh) (len image))
+        (list 2 1 3 "DYN" "x86-64" 4198400 64 (off-shdrs) 5 11 10 (elf-size)))
+      (w/check "B1 program headers"
+        (list (e/elf-ptype-name (e/elfphdr-type (at (e/elffile-phdrs f) 0)))
+          (e/elf-pflags-str (e/elfphdr-flags (at (e/elffile-phdrs f) 0)))
+          (e/elf-ptype-name (e/elfphdr-type (at (e/elffile-phdrs f) 4)))
+          (e/elf-pflags-str (e/elfphdr-flags (at (e/elffile-phdrs f) 4)))
+          (e/elfphdr-vaddr (at (e/elffile-phdrs f) 0)) (e/elffile-interp f)
+          (e/elf-vaddr-to-offset (e/elffile-phdrs f) 4198400)
+          (e/elf-vaddr-to-offset (e/elffile-phdrs f) 4194304)
+          (e/elf-vaddr-to-offset (e/elffile-phdrs f) 999))
+        (list "LOAD" "R E" "GNU_STACK" "RW " 4194304 (res/Some "/lib/ld.so.1") 4096 0 -1))
+      (w/check "B1 sections" (shs (e/elffile-shdrs f) 0)
+        (list (list 0 "" "NULL" 0 0 0 0 0 0 0)
+          (list 1 ".text" "PROGBITS" 6 4198400 4096 80 0 0 0)
+          (list 2 ".rodata" "PROGBITS" 2 4198480 4176 16 0 0 0)
+          (list 3 ".bss" "NOBITS" 3 4206592 8192 4096 0 0 0)
+          (list 4 ".symtab" "SYMTAB" 0 0 (off-sym) 144 5 1 24)
+          (list 5 ".strtab" "STRTAB" 0 0 (off-str) 38 0 0 0)
+          (list 6 ".rela.text" "RELA" 0 0 (off-rela) 48 4 1 24)
+          (list 7 ".dynamic" "DYNAMIC" 3 0 (off-dyn) 96 8 0 16)
+          (list 8 ".dynstr" "STRTAB" 2 0 (off-dstr) 52 0 0 0)
+          (list 9 ".note.gnu.build-id" "NOTE" 2 0 (off-note) 48 0 0 0)
+          (list 10 ".shstrtab" "STRTAB" 0 0 (off-shstr) 93 0 0 0)))
+      (w/check "B1 section bytes and absences"
+        (list (e/elf-section-bytes image f ".text") (e/elf-section-bytes image f ".rodata")
+          (e/elf-section-bytes image f ".bss") (e/elf-section-bytes image f ".missing"))
+        (list (res/Some (elf-text)) (res/Some (cat "hello, binary" (rep 3 0))) (res/None) (res/None)))
+      (w/check "B1 symbols" (syms (e/elffile-symtab f) 0)
+        (list (list 0 "" "LOCAL" "NOTYPE" "DEFAULT" 0 t 0 0)
+          (list 1 "alpha" "GLOBAL" "FUNC" "DEFAULT" 1 nil 4198400 32)
+          (list 2 "beta" "WEAK" "FUNC" "HIDDEN" 1 nil 4198464 16)
+          (list 3 "kernel_fn" "GLOBAL" "FUNC" "DEFAULT" 1 nil 18446744071578845184 64)
+          (list 4 "abs_val" "GLOBAL" "OBJECT" "DEFAULT" 65521 t 12345 8)
+          (list 5 "zero_fn" "GLOBAL" "FUNC" "DEFAULT" 1 nil 4198528 0)))
+      (w/check "B1 relocations"
+        (list (let ((r (at (e/elffile-relas f) 0)))
+                (list (e/elfrela-section r) (e/elfrela-offset r) (e/elfrela-sym-index r)
+                  (e/elfrela-type r) (e/elfrela-addend r) (e/elfrela-sym-name r)))
+          (let ((r (at (e/elffile-relas f) 1)))
+                (list (e/elfrela-section r) (e/elfrela-offset r) (e/elfrela-sym-index r)
+                  (e/elfrela-type r) (e/elfrela-addend r) (e/elfrela-sym-name r)))
+          (len (e/elffile-relas f)))
+        (list (list ".rela.text" 4198416 1 2 -4 "alpha") (list ".rela.text" 4198472 2 1 16 "beta") 2))
+      (w/check "B1 the dynamic table and notes"
+        (list (e/elf-needed f) (e/elf-soname f) (e/elf-runpath f) (e/elf-rpath f)
+          (e/elf-dyn-tag-name (e/elfdyn-tag (at (e/elffile-dynamic f) 4)))
+          (e/elfdyn-val (at (e/elffile-dynamic f) 4)) (e/elf-build-id f) (len (e/elffile-notes f))
+          (e/elfnote-name (at (e/elffile-notes f) 1)) (e/elfnote-type (at (e/elffile-notes f) 1))
+          (e/elfnote-desc-hex (at (e/elffile-notes f) 1)))
+        (list (list "libone.so.1" "libtwo.so.2") (res/Some "libdemo.so.3")
+          (res/Some "/opt/demo/lib") (res/None) "FLAGS" 8 (res/Some "deadbeef01234567") 2
+          "Demo" 7 "0a141e28"))
+      ;; Both ends of a function, the gap after it, a kernel address, and the zero-size
+      ;; symbol that only the nearest lookup may name.
+      (w/check "B1 address lookup at the edges"
+        (list (elf-at (e/elf-addr-index-lookup idx 4198399))
+          (elf-at (e/elf-addr-index-lookup idx 4198400))
+          (elf-at (e/elf-addr-index-lookup idx 4198431))
+          (elf-at (e/elf-addr-index-lookup idx 4198432))
+          (elf-at (e/elf-addr-index-lookup idx 4198479))
+          (elf-at (e/elf-addr-index-lookup idx 18446744071578845247))
+          (elf-at (e/elf-addr-index-lookup idx 18446744071578845248))
+          (elf-at (e/elf-lookup-addr-nearest f 4198600)))
+        (list nil (list "alpha" 0) (list "alpha" 31) nil (list "beta" 15)
+          (list "kernel_fn" 63) nil (list "zero_fn" 72))))))
+
+;; A small ELF32 image, whose tables have different shapes and field orders.
+(def- elf32 () -> str
+  (let* ((names (strtab (list ".text" ".shstrtab")))
+         (text (rep 24 144))
+         ;; Header 52, one program header 32, text at 84, names, then three section headers.
+         (shoff (fx+ 108 (len names)))
+         (sh (lambda ((name i64) (kind i64) (flags i64) (addr i64) (off i64) (size i64)) -> str
+               (cat (u32 name nil) (u32 kind nil) (u32 flags nil) (u32 addr nil) (u32 off nil)
+                 (u32 size nil) (u32 0 nil) (u32 0 nil) (u32 4 nil) (u32 0 nil)))))
+    (cat (bytes-byte 127) "ELF" (bstr (list 1 1 1 0 0)) (rep 7 0)
+      (u16 2 nil) (u16 3 nil) (u32 1 nil) (u32 134512640 nil) (u32 52 nil) (u32 shoff nil)
+      (u32 0 nil) (u16 52 nil) (u16 32 nil) (u16 1 nil) (u16 40 nil) (u16 3 nil) (u16 2 nil)
+      (u32 1 nil) (u32 0 nil) (u32 134512640 nil) (u32 134512640 nil)
+      (u32 (fx+ shoff 120) nil) (u32 (fx+ shoff 120) nil) (u32 5 nil) (u32 4096 nil)
+      text names
+      (funcall sh 0 0 0 0 0 0) (funcall sh 1 1 6 134512724 84 24)
+      (funcall sh 7 3 0 0 108 (len names)))))
+
+;; One ELF refusal with its exact error text. Every image below starts from a valid
+;; object and breaks one rule, and naming the text is what keeps a library that
+;; dropped that rule from passing on whatever it trips over next.
+(def- elf-refusal ((name str) (image str) (want str)) -> str
+  (w/check name (e/elf-parse image) (res/Err want)))
+
+;; The big-endian twin, a 32-bit image, extended numbering, and damaged tables.
+(def- elf-other-cases () -> str
+  (let* ((le (elf64 nil)) (be (must (e/elf-parse (elf64 t)))) (f32 (must (e/elf-parse (elf32))))
+         (ext (patch (patch (patch (patch le 60 (u16 0 nil)) 62 (u16 65535 nil))
+                       (fx+ (off-shdrs) 32) (u64 11 nil)) (fx+ (off-shdrs) 40) (u32 10 nil)))
+         (ef (must (e/elf-parse ext)))
+         (bad-rela (patch le (fx+ (fx+ (off-shdrs) (fx* 6 64)) 56) (u64 16 nil)))
+         (lenient (must (e/elf-parse-lenient bad-rela))))
+    (cat
+      (w/check "B2 the same image in the other byte order"
+        (list (e/elfehdr-data (e/elffile-ehdr be))
+          (e/elf-machine-name (e/elfehdr-machine (e/elffile-ehdr be)))
+          (e/elfehdr-entry (e/elffile-ehdr be)) (shs (e/elffile-shdrs be) 1)
+          (syms (e/elffile-symtab be) 3) (e/elf-needed be) (e/elf-build-id be)
+          ;; The relocation info word too, since its two halves would trade places
+          ;; under a reader that guessed the byte order.
+          (list (e/elfrela-offset (at (e/elffile-relas be) 0))
+            (e/elfrela-sym-index (at (e/elffile-relas be) 0)) (e/elfrela-type (at (e/elffile-relas be) 0))
+            (e/elfrela-sym-index (at (e/elffile-relas be) 1)) (e/elfrela-type (at (e/elffile-relas be) 1))
+            (e/elfrela-addend (at (e/elffile-relas be) 1)))
+          (e/elfrela-addend (at (e/elffile-relas be) 0)) (e/elffile-interp be))
+        (list 2 "PPC64" 4198400
+          (list (list 1 ".text" "PROGBITS" 6 4198400 4096 80 0 0 0)
+            (list 2 ".rodata" "PROGBITS" 2 4198480 4176 16 0 0 0)
+            (list 3 ".bss" "NOBITS" 3 4206592 8192 4096 0 0 0)
+            (list 4 ".symtab" "SYMTAB" 0 0 (off-sym) 144 5 1 24)
+            (list 5 ".strtab" "STRTAB" 0 0 (off-str) 38 0 0 0)
+            (list 6 ".rela.text" "RELA" 0 0 (off-rela) 48 4 1 24)
+            (list 7 ".dynamic" "DYNAMIC" 3 0 (off-dyn) 96 8 0 16)
+            (list 8 ".dynstr" "STRTAB" 2 0 (off-dstr) 52 0 0 0)
+            (list 9 ".note.gnu.build-id" "NOTE" 2 0 (off-note) 48 0 0 0)
+            (list 10 ".shstrtab" "STRTAB" 0 0 (off-shstr) 93 0 0 0))
+          (list (list 3 "kernel_fn" "GLOBAL" "FUNC" "DEFAULT" 1 nil 18446744071578845184 64)
+            (list 4 "abs_val" "GLOBAL" "OBJECT" "DEFAULT" 65521 t 12345 8)
+            (list 5 "zero_fn" "GLOBAL" "FUNC" "DEFAULT" 1 nil 4198528 0))
+          (list "libone.so.1" "libtwo.so.2") (res/Some "deadbeef01234567")
+          (list 4198416 1 2 2 1 16) -4
+          (res/Some "/lib/ld.so.1")))
+      ;; Counts too wide for the header live in the null section instead.
+      (w/check "B2 extended section numbering"
+        (list (e/elfehdr-shnum (e/elffile-ehdr ef)) (e/elfehdr-shstrndx (e/elffile-ehdr ef))
+          (len (e/elffile-shdrs ef)) (e/elfshdr-name (at (e/elffile-shdrs ef) 1)))
+        (list 11 10 11 ".text"))
+      (w/check "B2 a 32-bit image"
+        (list (e/elfehdr-class (e/elffile-ehdr f32))
+          (e/elf-machine-name (e/elfehdr-machine (e/elffile-ehdr f32)))
+          (e/elfehdr-entry (e/elffile-ehdr f32)) (shs (e/elffile-shdrs f32) 0)
+          (e/elfphdr-flags (at (e/elffile-phdrs f32) 0)) (e/elf-section-bytes (elf32) f32 ".text")
+          (len (e/elffile-symtab f32)))
+        (list 1 "x86" 134512640
+          (list (list 0 "" "NULL" 0 0 0 0 0 0 0)
+            (list 1 ".text" "PROGBITS" 6 134512724 84 24 0 0 0)
+            (list 2 ".shstrtab" "STRTAB" 0 0 108 17 0 0 0))
+          5 (res/Some (rep 24 144)) 0))
+      ;; Sixteen still divides both damaged tables below, so their sizes stay
+      ;; honest and only the entry size itself can be what the reader refuses.
+      ;; The lenient reader keeps the symbols and warns about the one table it dropped,
+      ;; where the strict one below refuses the same image outright.
+      (w/holds "B2 a lenient read of a damaged relocation table"
+        (and (fx= (len (cdr lenient)) 1) (fx= (len (e/elffile-symtab (car lenient))) 6)
+          (fx= (len (e/elffile-relas (car lenient))) 0))
+        (list (cdr lenient) (len (e/elffile-symtab (car lenient)))))
+      (elf-refusal "B2 that relocation table strictly" bad-rela "elf: invalid relocation section entsize or size")
+      (elf-refusal "B2 a damaged magic" (patch le 1 "X") "elf: invalid magic")
+      (elf-refusal "B2 a class that isn't 32 or 64" (patch le 4 (bytes-byte 3)) "elf: unsupported ELF class")
+      (elf-refusal "B2 a byte order that isn't either" (patch le 5 (bytes-byte 3)) "elf: unsupported ELF endianness")
+      (elf-refusal "B2 an identification version from the future" (patch le 6 (bytes-byte 2)) "elf: unsupported ELF ident version")
+      (elf-refusal "B2 a header one byte short" (sub le 0 63) "elf: truncated ELF64 header")
+      ;; Exactly a whole header, which is a different question: the header itself
+      ;; is complete, and it's the table it points at that isn't there.
+      (elf-refusal "B2 nothing but a whole header" (sub le 0 64) "elf: program header table out of bounds")
+      (elf-refusal "B2 more program headers than the file holds" (patch le 56 (u16 100 nil)) "elf: program header table out of bounds")
+      (elf-refusal "B2 a section reaching past the file"
+        (patch le (fx+ (fx+ (off-shdrs) 64) 32) (u64 999999 nil)) "elf: section file span out of bounds")
+      (elf-refusal "B2 a section name table that doesn't exist" (patch le 62 (u16 11 nil)) "elf: e_shstrndx out of range")
+      (elf-refusal "B2 a symbol size that isn't a symbol"
+        (patch le (fx+ (fx+ (off-shdrs) (fx* 4 64)) 56) (u64 16 nil)) "elf: invalid symbol table entsize or size")
+      (elf-refusal "B2 symbols linked to a missing string table"
+        (patch le (fx+ (fx+ (off-shdrs) (fx* 4 64)) 40) (u32 99 nil)) "elf: symbol table sh_link out of range")
+      (elf-refusal "B2 a dynamic string past its table"
+        (patch le (fx+ (off-dyn) 8) (u64 9999 nil)) "binfmt: string table offset out of bounds")
+      (elf-refusal "B2 a note descriptor past its section"
+        (patch le (fx+ (off-note) 4) (u32 9999 nil)) "elf: note descriptor out of bounds")
+      (elf-refusal "B2 an interpreter segment with no bytes"
+        (patch le (fx+ 64 (fx+ 56 32)) (u64 0 nil)) "elf: PT_INTERP out of bounds"))))
+
+;; A sixteen-byte Mach-O name, padded with NULs.
+(def- name16 ((s str)) -> str (cat s (rep (fx- 16 (len s)) 0)))
+
+;; One section_64 inside a segment command.
+(def- sect64 ((be bool) (sect str) (seg str) (addr int) (size int) (off i64) (flags i64)) -> str
+  (cat (name16 sect) (name16 seg) (u64 addr be) (u64 size be) (u32 off be) (u32 4 be)
+    (u32 0 be) (u32 0 be) (u32 flags be) (u32 0 be) (u32 0 be) (u32 0 be)))
+
+;; One LC_SEGMENT_64 with its sections.
+(def- segment ((be bool) (name str) (va int) (vsize int) (off i64) (fsize i64)
+                (maxprot i64) (initprot i64) (sects (list str))) -> str
+  (cat (u32 25 be) (u32 (fx+ 72 (fx* 80 (length sects))) be) (name16 name)
+    (u64 va be) (u64 vsize be) (u64 off be) (u64 fsize be)
+    (u32 maxprot be) (u32 initprot be) (u32 (length sects) be) (u32 0 be)
+    (join-strs sects)))
+
+;; Join strings in order.
+(def- join-strs ((xs (list str))) -> str (if (null xs) "" (cat (car xs) (join-strs (cdr xs)))))
+
+;; One dylib command, padded to a whole number of words as the loader expects.
+(def- dylib ((be bool) (cmd i64) (name str)) -> str
+  (let* ((named (cat name (bytes-byte 0))) (k (fx+ 24 (fxand (fx+ (len named) 7) -8))))
+    (cat (u32 cmd be) (u32 k be) (u32 24 be) (u32 2 be) (u32 131072 be) (u32 65536 be)
+      named (rep (fx- k (fx+ 24 (len named))) 0))))
+
+;; Symbol names of the Mach-O image. Their offsets are 1, 8, 14 and 21.
+(def- macho-strs () -> str (strtab (list "_alpha" "_beta" "_undef" "_stab")))
+
+;; One nlist_64 symbol.
+(def- nlist ((be bool) (strx i64) (kind i64) (sect i64) (desc i64) (value int)) -> str
+  (cat (u32 strx be) (bstr (list kind sect)) (u16 desc be) (u64 value be)))
+
+;; Where the Mach-O payload starts: header, then every load command.
+(def- macho-data () -> i64 768)
+
+;; A complete Mach-O 64 executable in the chosen byte order. The commands end before the
+;; payload, with the gap a real linker leaves for page alignment.
+(def- macho64 ((be bool) (cpu i64)) -> str
+  (let* ((text (elf-text)) (data (macho-data))
+         (sym-off (fx+ data 112)) (str-off (fx+ sym-off 64))
+         (csig-off (fx+ str-off (len (macho-strs))))
+         (cmds (cat
+                 (segment be "__TEXT" 4294967296 16384 0 (fx+ data 80) 7 5
+                   (list (sect64 be "__text" "__TEXT" 4294968064 80 data 2147484672)
+                     (sect64 be "__cstring" "__TEXT" 4294968144 16 (fx+ data 80) 2)))
+                 (segment be "__DATA" 4294983680 16384 (fx+ data 96) 16 7 3
+                   (list (sect64 be "__data" "__DATA" 4294983680 16 (fx+ data 96) 0)
+                     (sect64 be "__bss" "__DATA" 4294983696 4096 0 1)))
+                 (cat (u32 2 be) (u32 24 be) (u32 sym-off be) (u32 4 be)
+                   (u32 str-off be) (u32 (len (macho-strs)) be))
+                 (cat (u32 2147483688 be) (u32 24 be) (u64 data be) (u64 8388608 be))
+                 (dylib be 12 "/usr/lib/libSystem.B.dylib")
+                 (dylib be 2147483672 "/usr/lib/libWeak.dylib")
+                 (cat (u32 27 be) (u32 24 be)
+                   (bstr (list 1 35 69 103 137 171 205 239 18 52 86 120 154 188 222 240)))
+                 (cat (u32 50 be) (u32 32 be) (u32 1 be) (u32 917760 be) (u32 983040 be)
+                   (u32 1 be) (u32 3 be) (u32 123456 be))
+                 (cat (u32 29 be) (u32 16 be) (u32 csig-off be) (u32 16 be))
+                 (cat (u32 4660 be) (u32 8 be))))
+         (hdr (cat (u32 4277009103 be) (u32 cpu be) (u32 3 be) (u32 2 be) (u32 10 be)
+                (u32 (len cmds) be) (u32 2097152 be) (u32 0 be)))
+         (syms (cat (nlist be 1 15 1 0 4294968064) (nlist be 8 15 1 16 4294968128)
+                 (nlist be 14 1 0 256 0) (nlist be 21 46 1 0 4294968064))))
+    (cat hdr cmds (rep (fx- data (fx+ 32 (len cmds))) 0)
+      text (cat "hello, binary" (rep 3 0)) (rep 16 77) syms (macho-strs) (rep 16 250))))
+
+;; A segment and its sections in words.
+(def- seg-words ((s m/MachoSegment64)) -> any
+  (list (m/machosegment64-segname s) (m/machosegment64-vmaddr s) (m/machosegment64-vmsize s)
+    (m/machosegment64-fileoff s) (m/machosegment64-filesize s) (m/machosegment64-maxprot s)
+    (m/machosegment64-initprot s) (sects (m/machosegment64-sections s) 0)))
+
+;; Sections from i on.
+(def- sects ((v (vec m/MachoSection64)) (i i64)) -> (list any)
+  (if (fx>= i (len v)) nil
+    (let ((s (at v i)))
+      (cons (list (m/machosection64-sectname s) (m/machosection64-segname s)
+              (m/machosection64-addr s) (m/machosection64-size s) (m/machosection64-offset s)
+              (m/machosection64-flags s))
+        (sects v (fx+ i 1))))))
+
+;; Load commands in words.
+(def- cmds ((v (vec m/MachoLoadCmd)) (i i64)) -> (list any)
+  (if (fx>= i (len v)) nil
+    (cons (list (m/macho-cmd-name (m/macholoadcmd-cmd (at v i)))
+            (m/macholoadcmd-cmdsize (at v i)) (m/macholoadcmd-offset (at v i)))
+      (cmds v (fx+ i 1)))))
+
+;; What a Mach-O address lookup answered.
+(def- macho-at ((o (res/Option (pair m/MachoSym int)))) -> any
+  (match o ((res/None) nil) ((res/Some p) (list (m/machosym-name (car p)) (cdr p)))))
+
+;; The Mach-O image in both byte orders, with its commands and symbols.
+(def- macho-cases () -> str
+  (let* ((image (macho64 nil 16777228)) (f (must (m/macho-parse image))) (h (m/machofile-header f))
+         (be (must (m/macho-parse (macho64 t 16777234)))))
+    (cat
+      (w/check "B3 the header"
+        (list (m/machoheader-be h) (m/macho-cputype-name (m/machoheader-cputype h))
+          (m/machoheader-cpusubtype h) (m/macho-filetype-name (m/machoheader-filetype h))
+          (m/machoheader-ncmds h) (m/machoheader-sizeofcmds h) (m/machoheader-flags h)
+          (m/macho-64-p image) (m/macho-fat-p image))
+        (list nil "arm64" 3 "EXECUTE" 10 696 2097152 t nil))
+      (w/check "B3 segments and sections"
+        (list (seg-words (at (m/machofile-segments f) 0)) (seg-words (at (m/machofile-segments f) 1)))
+        (list (list "__TEXT" 4294967296 16384 0 848 7 5
+                (list (list "__text" "__TEXT" 4294968064 80 768 2147484672)
+                  (list "__cstring" "__TEXT" 4294968144 16 848 2)))
+          (list "__DATA" 4294983680 16384 864 16 7 3
+            (list (list "__data" "__DATA" 4294983680 16 864 0)
+              (list "__bss" "__DATA" 4294983696 4096 0 1)))))
+      (w/check "B3 section bytes and absences"
+        (list (m/macho-section-bytes image f "__TEXT" "__text")
+          (m/macho-section-bytes image f "" "__cstring")
+          (m/macho-section-bytes image f "__DATA" "__bss")
+          (m/macho-section-bytes image f "__TEXT" "__missing"))
+        (list (res/Some (elf-text)) (res/Some (cat "hello, binary" (rep 3 0))) (res/None) (res/None)))
+      (w/check "B3 the remaining commands"
+        (list (m/machofile-main f) (m/machofile-uuid f) (m/machofile-code-sig f)
+          (let ((b (match (m/machofile-build-version f) ((res/Some x) x) ((res/None) (error "no build version")))))
+            (list (m/macho-platform-name (m/machobuildversion-platform b))
+              (m/macho-version-str (m/machobuildversion-minos b))
+              (m/macho-version-str (m/machobuildversion-sdk b)) (m/machobuildversion-ntools b)))
+          (let ((d (at (m/machofile-dylibs f) 0)))
+            (list (m/macho-cmd-name (m/machodylib-cmd d)) (m/machodylib-name d)
+              (m/machodylib-current-version d) (m/machodylib-compat-version d)))
+          (let ((d (at (m/machofile-dylibs f) 1)))
+            (list (m/macho-cmd-name (m/machodylib-cmd d)) (m/machodylib-name d)))
+          (cmds (m/machofile-load-cmds f) 8))
+        (list (res/Some (m/make-machomain 768 8388608))
+          (res/Some "01234567-89ab-cdef-1234-56789abcdef0")
+          (res/Some (m/make-machocodesig 971 16))
+          (list "macOS" "14.1.0" "15.0.0" 1)
+          (list "LC_LOAD_DYLIB" "/usr/lib/libSystem.B.dylib" 131072 65536)
+          (list "LC_LOAD_WEAK_DYLIB" "/usr/lib/libWeak.dylib")
+          (list (list "LC_CODE_SIGNATURE" 16 704) (list "0x00001234" 8 720))))
+      ;; The STAB symbol is a defined section symbol in every other respect, and it
+      ;; sits at alpha's address with a later index, so a lookup that forgot the STAB
+      ;; bits would answer with it instead. The undefined one has no address at all.
+      (w/check "B3 symbols and address lookup"
+        (list (len (m/machofile-syms f))
+          (let ((s (at (m/machofile-syms f) 1)))
+            (list (m/machosym-index s) (m/machosym-name s) (m/machosym-n-type s)
+              (m/machosym-n-sect s) (m/machosym-n-desc s) (m/machosym-n-value s)))
+          (macho-at (m/macho-lookup-addr f 4294968063))
+          (macho-at (m/macho-lookup-addr f 4294968064))
+          (macho-at (m/macho-lookup-addr f 4294968127))
+          (macho-at (m/macho-lookup-addr f 4294968128))
+          (macho-at (m/macho-lookup-addr f 4294999999)))
+        (list 4 (list 1 "_beta" 15 1 16 4294968128) nil (list "_alpha" 0)
+          (list "_alpha" 63) (list "_beta" 0) (list "_beta" 31871)))
+      (w/check "B3 the same image in the other byte order"
+        (list (m/machoheader-be (m/machofile-header be))
+          (m/macho-cputype-name (m/machoheader-cputype (m/machofile-header be)))
+          (seg-words (at (m/machofile-segments be) 0)) (m/machofile-main be)
+          (m/machofile-uuid be) (macho-at (m/macho-lookup-addr be 4294968130))
+          ;; The description words as well. One of them is 256, which is exactly
+          ;; what a reader in the wrong byte order would read as one.
+          (list (m/machosym-n-desc (at (m/machofile-syms be) 1))
+            (m/machosym-n-desc (at (m/machofile-syms be) 2))
+            (m/machosym-n-type (at (m/machofile-syms be) 3))
+            (m/machosym-n-value (at (m/machofile-syms be) 3)))
+          (m/machodylib-name (at (m/machofile-dylibs be) 1)))
+        (list t "ppc64"
+          (list "__TEXT" 4294967296 16384 0 848 7 5
+            (list (list "__text" "__TEXT" 4294968064 80 768 2147484672)
+              (list "__cstring" "__TEXT" 4294968144 16 848 2)))
+          (res/Some (m/make-machomain 768 8388608))
+          (res/Some "01234567-89ab-cdef-1234-56789abcdef0") (list "_beta" 2)
+          (list 16 256 46 4294968064)
+          "/usr/lib/libWeak.dylib")))))
+
+;; Two slices in a universal binary, whose own header is always big-endian.
+(def- fat ((a str) (b str) (off2 i64)) -> str
+  (let ((off1 48))
+    (cat (u32 3405691582 t) (u32 2 t)
+      (u32 16777223 t) (u32 3 t) (u32 off1 t) (u32 (len a) t) (u32 12 t)
+      (u32 16777228 t) (u32 0 t) (u32 off2 t) (u32 (len b) t) (u32 14 t)
+      a (rep (if (fx> off2 (fx+ off1 (len a))) (fx- off2 (fx+ off1 (len a))) 0) 0) b)))
+
+;; One Mach-O refusal with its exact error text, for the same reason as the ELF ones.
+(def- macho-refusal ((name str) (r (res/Result m/MachoFile str)) (want str)) -> str
+  (w/check name r (res/Err want)))
+
+;; Universal binaries, and one refusal for each command rule.
+(def- macho-limit-cases () -> str
+  (let* ((x64 (macho64 nil 16777223)) (arm (macho64 nil 16777228))
+         (both (fat x64 arm (fx+ 48 (len x64)))) (archs (must (m/macho-parse-fat both))))
+    (cat
+      (w/check "B4 a universal binary"
+        (list (m/macho-fat-p both) (len archs)
+          (let ((a (at archs 0)))
+            (list (m/macho-cputype-name (m/machofatarch-cputype a)) (m/machofatarch-cpusubtype a)
+              (m/machofatarch-offset a) (m/machofatarch-size a) (m/machofatarch-align a)))
+          (let ((a (at archs 1)))
+            (list (m/macho-cputype-name (m/machofatarch-cputype a)) (m/machofatarch-offset a)
+              (m/machofatarch-align a)))
+          (m/macho-cputype-name
+            (m/machoheader-cputype
+              (m/machofile-header (must (m/macho-parse-fat-slice both (at archs 1) (m/macho-default-limits))))))
+          (m/machofile-uuid (must (m/macho-parse-fat-slice both (at archs 0) (m/macho-default-limits)))))
+        (list t 2 (list "x86-64" 3 48 (len x64) 12)
+          (list "arm64" (fx+ 48 (len x64)) 14) "arm64"
+          (res/Some "01234567-89ab-cdef-1234-56789abcdef0")))
+      (w/check "B4 slices that overlap"
+        (m/macho-parse-fat (fat x64 arm (fx+ 40 (len x64))))
+        (res/Err "macho: overlapping or duplicate fat slices"))
+      (w/check "B4 slices overlapping by one byte"
+        (m/macho-parse-fat (fat x64 arm (fx+ 47 (len x64))))
+        (res/Err "macho: overlapping or duplicate fat slices"))
+      (w/check "B4 a fat header one byte short" (m/macho-parse-fat (sub both 0 7))
+        (res/Err "macho: truncated fat header"))
+      ;; And exactly a fat header, whose slice table is entirely missing.
+      (w/check "B4 nothing but a whole fat header" (m/macho-parse-fat (sub both 0 8))
+        (res/Err "macho: fat architecture table truncated"))
+      (macho-refusal "B4 a damaged magic" (m/macho-parse (patch arm 0 (bstr (list 1 2 3 4)))) "macho: invalid 64-bit magic")
+      (macho-refusal "B4 a header one byte short" (m/macho-parse (sub arm 0 31)) "macho: truncated 64-bit header")
+      (macho-refusal "B4 nothing but a whole header" (m/macho-parse (sub arm 0 32)) "macho: sizeofcmds out of bounds")
+      (macho-refusal "B4 commands reaching past the file"
+        (m/macho-parse (patch arm 20 (u32 999999 nil))) "macho: sizeofcmds out of bounds")
+      (macho-refusal "B4 a command smaller than its own header"
+        (m/macho-parse (patch arm 36 (u32 7 nil))) "macho: invalid or out-of-bounds load command cmdsize")
+      (macho-refusal "B4 a segment reaching past the file"
+        (m/macho-parse (patch arm (fx+ 32 48) (u64 999999 nil))) "macho: LC_SEGMENT_64 file span out of bounds")
+      (macho-refusal "B4 more sections than the command holds"
+        (m/macho-parse (patch arm (fx+ 32 64) (u32 9 nil))) "macho: LC_SEGMENT_64 sections exceed cmdsize")
+      (macho-refusal "B4 a symbol table reaching past the file"
+        (m/macho-parse (patch arm (fx+ 496 12) (u32 9999 nil))) "macho: LC_SYMTAB nlist_64 table out of bounds")
+      (macho-refusal "B4 a dylib name outside its command"
+        (m/macho-parse (patch arm (fx+ 544 8) (u32 9999 nil))) "macho: dylib name offset out of bounds")
+      (macho-refusal "B4 build tools past their command"
+        (m/macho-parse (patch arm (fx+ 672 20) (u32 9 nil))) "macho: LC_BUILD_VERSION tools exceed cmdsize")
+      (macho-refusal "B4 a code signature past the file"
+        (m/macho-parse (patch arm (fx+ 704 12) (u32 9999 nil))) "macho: LC_CODE_SIGNATURE span out of bounds"))))
+
+;; Print every case and the completion line the harness requires.
+(def xa-cli-main () -> i64 (!io !exec)
+  (progn (write-stdout (cat (elf-le-cases) (elf-other-cases) (macho-cases) (macho-limit-cases) "complete\n")) 0))
