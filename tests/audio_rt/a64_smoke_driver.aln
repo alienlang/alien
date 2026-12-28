@@ -1,6 +1,11 @@
 ;;; Hosted driver for the Apple and Android audio certification lanes.
-;;; The SDK binding provides typed kernel addresses, register capture and platform structs.
-;;; This driver schedules all calls, judges the return codes and writes all 28 parity blocks.
+;;; bridges/a64_smoke_abi.aln builds the machine boundary: kernel addresses, register capture and the
+;;; signal handler. This driver schedules all calls, judges the return codes, writes all 28 parity
+;;; blocks, and calls the platform's audio adapter and SDK. Every record offset comes from
+;;; bridges/a64_smoke_layout.aln, whose tables platform_cert_test.aln checks against the real headers.
+
+(import bridges.a64_smoke_abi :only (kernel-symbols))
+(import bridges.a64_smoke_layout :only (offset-of))
 
 (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -11,15 +16,15 @@
 
 (extern-c slab-alloc "adsp_slab_alloc" ((size u32) (align u32) (locked c-ptr)) -> c-ptr)
 (extern-c slab-free "adsp_slab_free" ((slab c-ptr) (size u32) (locked i32)) -> void)
-(extern-c kernel "smoke_kernel" ((k i32)) -> c-ptr)
-(extern-c smoke-slab-bytes "smoke_slab_bytes" ((vt c-ptr)) -> u32)
-(extern-c smoke-slab-align "smoke_slab_align" ((vt c-ptr)) -> u32)
-(extern-c kernel-init "smoke_init" ((vt c-ptr) (slab c-ptr) (rate u32)) -> i32)
-(extern-c kernel-call "smoke_call" ((vt c-ptr) (kind i64) (slab c-ptr) (ins c-ptr) (outs c-ptr) (n u32) (regs c-ptr)) -> i32)
-(extern-c native-mode "smoke_native" () -> i32)
-(extern-c fpcr "smoke_fpcr" () -> u64)
-(extern-c fpsr "smoke_fpsr" () -> u64)
-(extern-c fp-write "smoke_fp_write" ((fpcr u64) (fpsr u64)) -> void)
+
+;; Exports of a64_smoke_abi.aln, on every AArch64 lane.
+(extern-c a64-links "adsp_a64_smoke_links" ((out c-ptr)) -> void)
+(extern-c a64-call "adsp_a64_smoke_call" ((entry c-ptr) (a0 c-ptr) (a1 c-ptr) (a2 c-ptr) (a3 u64) (regs c-ptr)) -> i32)
+(extern-c a64-bt-run "adsp_a64_smoke_bt_run" ((process c-ptr) (slab c-ptr) (outs c-ptr) (reps u32) (state c-ptr)) -> i32)
+(extern-c a64-fpcr "adsp_a64_smoke_read_fpcr" () -> u64)
+(extern-c a64-fpsr "adsp_a64_smoke_read_fpsr" () -> u64)
+(extern-c a64-fp-write "adsp_a64_smoke_write_fp" ((fpcr u64) (fpsr u64)) -> void)
+(extern-c c-dlsym "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
 
 (extern-c smoke-fill "adsp_s_smoke_fill" ((p c-ptr) (n i64)) -> i64)
 (extern-c regs-arm "adsp_s_smoke_regs_arm" ((p c-ptr) (n i64)) -> i64)
@@ -32,24 +37,95 @@
 (extern-c energy2 "adsp_s_smoke_energy2" ((a c-ptr) (na i64) (b c-ptr) (nb i64) (frames i64)) -> f32)
 (extern-c w3-arg "adsp_s_smoke_w3_arg" ((flag c-ptr) (nf i64) (value c-ptr) (nv i64)) -> i64)
 
-(extern-c bt-state "smoke_bt_state" () -> c-ptr)
-(extern-c bt-addr "smoke_bt_process_addr" () -> c-ptr)
-(extern-c bt-install "smoke_bt_install" () -> i32)
-(extern-c bt-timer "smoke_bt_timer" ((on i32)) -> i32)
-(extern-c bt-reset "smoke_bt_reset" () -> void)
-(extern-c bt-run "smoke_bt_run" ((slab c-ptr) (outs c-ptr) (reps u32)) -> i32)
 (extern-c bt-arm "adsp_s_smoke_bt_arm" ((p c-ptr) (n i64) (lo i64) (size i64)) -> i64)
 (extern-c bt-more "adsp_s_smoke_bt_more" ((p c-ptr) (n i64) (tries i64)) -> i64)
 (extern-c bt-ok "adsp_s_smoke_bt_ok" ((p c-ptr) (n i64)) -> i64)
+(extern-c bt-word "smoke_bt_word" ((i i64)) -> i64)
+(extern-c c-sigaction "sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+(extern-c stub-sigaction "stub_sigaction" ((sig i32) (act c-ptr) (old c-ptr)) -> i32)
+(extern-c c-setitimer "setitimer" ((which i32) (new c-ptr) (old c-ptr)) -> i32)
 
-(extern-c sdk-descriptor "smoke_sdk" () -> c-ptr)
-(extern-c ctx-create "smoke_ctx_create" ((vt c-ptr) (slab c-ptr) (stats c-ptr)) -> c-ptr)
-(extern-c ctx-destroy "smoke_ctx_destroy" ((ctx c-ptr)) -> void)
-(extern-c ctx-render "smoke_ctx_render" ((ctx c-ptr) (flags c-ptr) (l c-ptr) (r c-ptr)) -> i32)
-(extern-c mac-render "smoke_mac_render" ((unit c-ptr) (l c-ptr) (r c-ptr)) -> i32)
+(extern-c stats-init "adsp_shim_stats_init" ((stats c-ptr)) -> void)
+(extern-c ca-ops-init "adsp_ca_apple_ops_init" ((ops c-ptr) (state c-ptr) (manual i32)) -> i32)
+(extern-c ca-ops-destroy "adsp_ca_apple_ops_destroy" ((state c-ptr)) -> void)
+(extern-c ca-mgr-init "adsp_ca_manager_init"
+  ((mgr c-ptr) (ops c-ptr) (hmax u32) (chans u32) (validity u32) (quiesce u64)) -> void)
+(extern-c ca-mgr-start "adsp_ca_manager_start_or_restart"
+  ((mgr c-ptr) (vt c-ptr) (rate u32) (replay c-ptr) (user c-ptr)) -> i32)
+(extern-c ca-mgr-stop "adsp_ca_manager_stop" ((mgr c-ptr)) -> i32)
+(extern-c ca-mgr-destroy "adsp_ca_manager_destroy" ((mgr c-ptr)) -> void)
+(extern-c ca-ctx-create "adsp_ca_ctx_create"
+  ((vt c-ptr) (slab c-ptr) (rate u32) (hmax u32) (chans u32) (validity u32) (stats c-ptr)) -> c-ptr)
+(extern-c ca-ctx-destroy "adsp_ca_ctx_destroy" ((ctx c-ptr)) -> void)
+(extern-c ca-callback "adsp_ca_render_callback"
+  ((ctx c-ptr) (flags c-ptr) (stamp c-ptr) (frames u32) (ins c-ptr) (outs c-ptr)) -> i32)
+(extern-c unit-render "AudioUnitRender"
+  ((unit c-ptr) (flags c-ptr) (stamp c-ptr) (bus u32) (frames u32) (buffers c-ptr)) -> i32)
+
+(extern-c aa-ops-init "adsp_aa_android_ops_init" ((ops c-ptr) (state c-ptr)) -> i32)
+(extern-c aa-ops-destroy "adsp_aa_android_ops_destroy" ((state c-ptr)) -> void)
+(extern-c aa-mgr-init "adsp_aa_manager_init"
+  ((mgr c-ptr) (ops c-ptr) (hmax u32) (chans u32) (validity u32) (quiesce u64) (stop-wait u64)) -> void)
+(extern-c aa-mgr-start "adsp_aa_manager_start_or_restart"
+  ((mgr c-ptr) (vt c-ptr) (rate u32) (select c-ptr) (select-user c-ptr) (replay c-ptr) (user c-ptr)) -> i32)
+(extern-c aa-mgr-stop "adsp_aa_manager_stop" ((mgr c-ptr)) -> i32)
+(extern-c aa-mgr-destroy "adsp_aa_manager_destroy" ((mgr c-ptr)) -> void)
+(extern-c aa-ctx-create "adsp_aa_ctx_create"
+  ((vt c-ptr) (slab c-ptr) (rate u32) (hmax u32) (chans u32) (validity u32) (stats c-ptr)) -> c-ptr)
+(extern-c aa-ctx-destroy "adsp_aa_ctx_destroy" ((ctx c-ptr)) -> void)
+(extern-c aa-callback "adsp_aa_data_callback" ((ctx c-ptr) (audio c-ptr) (frames i32)) -> i32)
 
 (struct Slab (vt int) (p int) (bytes i64) (locked i64))
-(struct Smoke (plan int) (regs int) (rcs int) (dumps int) (ins int) (outs int) (spare int) (line int))
+(struct Smoke (plan int) (regs int) (rcs int) (dumps int) (ins int) (outs int) (spare int) (line int)
+              (links int))
+
+;; platform_cert_test.aln specializes this value before each compile, and the unused platforms' calls
+;; fold away: 0 portable C11 kernels, 1 macOS, 2 iOS, 3 Android SDK, 4 Android core on emulated
+;; AArch64, 5 macOS on emulated AArch64 with the stand-in SDK.
+(def- platform-kind () -> i64 0)
+
+;; Kinds that call the direct NEON kernels through the machine boundary.
+(def- native-p () -> bool (not (fx= (platform-kind) 0)))
+
+;; Kinds that run the macOS manager, GenericOutput and backtrace checks.
+(def- mac-p () -> bool (or (fx= (platform-kind) 1) (fx= (platform-kind) 5)))
+
+;; Kinds that use the CoreAudio adapter. The others use the AAudio one.
+(def- apple-p () -> bool (or (mac-p) (fx= (platform-kind) 2)))
+
+;; Vtable of plan kernel `k`: 18 function pointers in the field order of adsp_kernel_vtable.
+(def- vtable ((links int) (k i64)) -> int !ffi (ffi-ptr-add links (fx* (offset-of "kernel_vtable" "SIZEOF") k)))
+
+;; Look up the C11 kernels by name. Only the portable lane exports them.
+(def- resolve ((links int) (names (list str)) (off i64)) -> bool !ffi
+  (if (null names) t
+    (let ((p (c-dlsym 0 (car names))))
+      (ffi-write-ptr links off p)
+      (and (not (= p 0)) (resolve links (cdr names) (fx+ off 8))))))
+
+;; Kernel function at byte `off` of a vtable.
+(def- entry ((vt int) (off i64)) -> int !ffi (ffi-read-ptr vt off))
+
+;; Fill the four vtables, then on AArch64 the addresses of the sampler record and its signal handler.
+(def- load-links ((links int)) -> bool !ffi
+  (if (native-p) (progn (a64-links links) t) (resolve links (kernel-symbols) 0)))
+
+;; Initialize a slab through its vtable.
+(def- kernel-init ((vt int) (slab int) (rate i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u32) -> i32) (entry vt (offset-of "kernel_vtable" "init")) slab rate))
+
+;; Make one plan call: init when `kind` is 0, else process. AArch64 lanes capture its registers.
+(def- kernel-call ((vt int) (kind i64) (slab int) (ins int) (outs int) (n i64) (regs int)) -> i64 !ffi
+  (cond
+    ((and (native-p) (fx= kind 0)) (a64-call (entry vt (offset-of "kernel_vtable" "init")) slab n 0 0 regs))
+    ((native-p) (a64-call (entry vt (offset-of "kernel_vtable" "process")) slab ins outs n regs))
+    ((fx= kind 0) (kernel-init vt slab n))
+    (t (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32) -> i32) (entry vt (offset-of "kernel_vtable" "process")) slab ins outs n))))
+
+;; Floating-point control and status registers. The portable lane reports 0 and ignores writes.
+(def- fpcr () -> int !ffi (if (native-p) (a64-fpcr) 0))
+(def- fpsr () -> int !ffi (if (native-p) (a64-fpsr) 0))
+(def- fp-write ((cr int) (sr int)) -> i64 !ffi (if (native-p) (progn (a64-fp-write cr sr) 0) 0))
 
 ;; Count a failure and give the stable diagnostic used by the planted faults.
 (def- check ((pass bool) (message str)) -> i64 !io
@@ -64,9 +140,10 @@
         (if (= p 0) 0 (progn (ffi-memset p 0 n) p))))))
 
 ;; Allocate through the production slab allocator and retain the matching free metadata.
-(def- new-slab ((k i64) (slot int)) -> Slab !ffi
-  (let* ((vt (kernel k)) (n (smoke-slab-bytes vt))
-         (p (slab-alloc n (smoke-slab-align vt) slot)))
+(def- new-slab ((links int) (k i64) (slot int)) -> Slab !ffi
+  (let* ((vt (vtable links k))
+         (n (call-c-fn (c-fn () -> u32) (entry vt (offset-of "kernel_vtable" "slab_bytes"))))
+         (p (slab-alloc n (call-c-fn (c-fn () -> u32) (entry vt (offset-of "kernel_vtable" "slab_align"))) slot)))
     (make-Slab vt p n (ffi-read-i32 slot 0))))
 
 ;; Release a slab after the plan or callback has stopped using it.
@@ -77,30 +154,39 @@
 (def- output-slot ((s Smoke) (slot i64)) -> int !ffi
   (if (fx< slot 0) (Smoke-spare s) (ffi-ptr-add (Smoke-dumps s) (fx* 512 slot))))
 
-;; Run the 21 plan entries. This loop only sets pointers, captures calls and saves their statuses.
+;; Calls in the parity plan.
+(def- plan-calls () -> i64 21)
+
+;; Bytes of the plan's entries.
+(def- plan-bytes () -> i64 (fx* (plan-calls) (offset-of "smokecall" "SIZEOF")))
+
+;; Bytes of the register records, one per plan call.
+(def- regs-bytes () -> i64 (fx* (plan-calls) (offset-of "smokeregs" "SIZEOF")))
+
+;; Run the plan entries. This loop only sets pointers, captures calls and saves their statuses.
 (def- capture ((s Smoke) (slabs (vec Slab)) (e i64)) -> i64 !ffi
-  (if (fx= e 21) 0
-    (let* ((p (Smoke-plan s)) (off (fx* e 64))
-           (kind (ffi-read-i64 p off))
-           (slab (at slabs (ffi-read-i64 p (fx+ off 8))))
+  (if (fx= e (plan-calls)) 0
+    (let* ((p (ffi-ptr-add (Smoke-plan s) (fx* e (offset-of "smokecall" "SIZEOF"))))
+           (kind (ffi-read-i64 p (offset-of "smokecall" "kind")))
+           (slab (at slabs (ffi-read-i64 p (offset-of "smokecall" "kernel"))))
            (outs (Smoke-outs s)))
-      (ffi-write-ptr outs 0 (output-slot s (ffi-read-i64 p (fx+ off 40))))
-      (ffi-write-ptr outs 8 (output-slot s (ffi-read-i64 p (fx+ off 48))))
+      (ffi-write-ptr outs 0 (output-slot s (ffi-read-i64 p (offset-of "smokecall" "dump0"))))
+      (ffi-write-ptr outs 8 (output-slot s (ffi-read-i64 p (offset-of "smokecall" "dump1"))))
       (ffi-write-i32 (Smoke-rcs s) (fx* e 4)
                      (kernel-call (Slab-vt slab) kind (Slab-p slab)
                                   (if (fx= kind 1) (Smoke-ins s) 0)
                                   (if (or (fx= kind 1) (fx= kind 2)) outs 0)
-                                  (ffi-read-i64 p (fx+ off 16))
-                                  (ffi-ptr-add (Smoke-regs s) (fx* e 320))))
+                                  (ffi-read-i64 p (offset-of "smokecall" "arg"))
+                                  (ffi-ptr-add (Smoke-regs s) (fx* e (offset-of "smokeregs" "SIZEOF")))))
       (capture s slabs (fx+ e 1)))))
 
 ;; Judge register and exit status records only after the hostile FP state is restored.
 (def- judge ((s Smoke) (e i64) (native i64) (fails i64)) -> i64 (!io !ffi)
-  (if (fx= e 21) fails
+  (if (fx= e (plan-calls)) fails
     (let* ((msg (at (vec "kernel init ABI" "W1 err ABI" "direct NEON process + ABI")
-                    (ffi-read-i64 (Smoke-plan s) (fx+ (fx* e 64) 32))))
+                    (ffi-read-i64 (Smoke-plan s) (fx+ (fx* e (offset-of "smokecall" "SIZEOF")) (offset-of "smokecall" "msg")))))
            (rc (ffi-read-i32 (Smoke-rcs s) (fx* e 4)))
-           (ok (fx= (verdict (Smoke-plan s) 1344 (Smoke-regs s) 6720 e rc native) 0)))
+           (ok (fx= (verdict (Smoke-plan s) (plan-bytes) (Smoke-regs s) (regs-bytes) e rc native) 0)))
       (judge s (fx+ e 1) native (fx+ fails (check ok msg))))))
 
 ;; Write each full block line as emitted by the existing exact binary32 formatter.
@@ -110,36 +196,84 @@
            (ok (and (fx= n 1159) (fx= (c-write 1 line n) n))))
       (write-blocks s (fx+ i 1) (fx+ fails (check ok "smoke dump line"))))))
 
+;; Sampler counter at byte `off` of its record.
+(def- bt-count ((off i64)) -> i64 !ffi (bt-word (fxshr off 3)))
+
 ;; Keep sampling the W3 leaf while the timer runs, checking every trampoline status.
-(def- sample-backtrace ((state int) (slab int) (outs int) (tries i64) (fails i64)) -> i64 (!io !ffi)
-  (if (fx= (bt-more state 48 tries) 0) fails
-    (sample-backtrace state slab outs (fx+ tries 1)
-                      (fx+ fails (check (fx= (bt-run slab outs 64) 0) "fp_bt_trampoline process")))))
+(def- sample-backtrace ((state int) (process int) (slab int) (outs int) (tries i64) (fails i64)) -> i64 (!io !ffi)
+  (if (fx= (bt-more state (offset-of "smokebt" "SIZEOF") tries) 0) fails
+    (sample-backtrace state process slab outs (fx+ tries 1)
+                      (fx+ fails (check (fx= (a64-bt-run process slab outs 64 state) 0) "fp_bt_trampoline process")))))
+
+;; Set the SIGPROF (27) action, saving the old one when `old` is nonzero. The stand-in SDK shim passes
+;; the handler its own small ucontext, which a64_smoke_abi.aln's `stub-context` describes.
+(def- set-action ((act int) (old int)) -> bool !ffi
+  (fx= (if (fx= (platform-kind) 5) (stub-sigaction 27 act old) (c-sigaction 27 act old)) 0))
+
+;; Address that the boundary stored at byte `off` of `links`.
+(def- link-at ((links int) (off i64)) -> int !ffi (ffi-read-ptr links off))
+
+;; Process entry of the W3 kernel.
+(def- w3-process ((links int)) -> int !ffi (entry (vtable links 2) (offset-of "kernel_vtable" "process")))
+
+;; Install `handler` with SA_SIGINFO. Darwin and glibc have both the flags and SA_SIGINFO in
+;; different places.
+(def- install-handler ((act int) (old int) (handler int)) -> bool !ffi
+  (ffi-write-ptr act (offset-of "darwin_sigaction" "sa_sigaction") handler)
+  (if (fx= (platform-kind) 5) (ffi-write-i32 act (offset-of "glibc_sigaction" "sa_flags") 4)
+    (ffi-write-i32 act (offset-of "darwin_sigaction" "sa_flags") 64))
+  (set-action act old))
+
+;; Arm ITIMER_PROF (2) every `usec` microseconds of CPU time, or stop it with 0.
+(def- set-timer ((itv int) (usec i64)) -> bool !ffi
+  (ffi-memset itv 0 (offset-of "itimerval" "SIZEOF"))
+  (ffi-write-i32 itv (offset-of "itimerval" "it_interval.tv_usec") usec)
+  (ffi-write-i32 itv (offset-of "itimerval" "it_value.tv_usec") usec)
+  (fx= (c-setitimer 2 itv 0) 0))
 
 ;; Arm the macOS frame-chain probe and restore the signal handler and timer before judging it.
+;; `Smoke-links` is followed by two 160-byte sigaction buffers and one itimerval.
 (def- backtrace-test ((s Smoke) (slab int) (size i64)) -> i64 (!io !ffi)
-  (let ((state (bt-state)))
+  (let* ((links (Smoke-links s)) (state (link-at links (offset-of "links" "bt_state"))) (process (w3-process links))
+         (act (ffi-ptr-add links (offset-of "links" "SIZEOF"))) (old (ffi-ptr-add act 160)) (itv (ffi-ptr-add old 160)))
     (cond
-      ((= state 0) 0)
-      ((not (fx= (bt-arm state 48 (bt-addr) size) 1))
+      ((not (fx= (bt-arm state (offset-of "smokebt" "SIZEOF") process size) 1))
        (print-err "[WARN] skipping FP backtrace: --w3-size not provided") 0)
       (t
        (ffi-write-ptr (Smoke-outs s) 0 (Smoke-spare s))
        (ffi-write-ptr (Smoke-outs s) 8 (Smoke-dumps s))
-       (let ((install (check (fx= (bt-install) 0) "install SIGPROF handler")))
+       (let ((install (check (install-handler act old (link-at links (offset-of "links" "handler"))) "install SIGPROF handler")))
          (if (fx> install 0) install
-           (let* ((arm (check (fx= (bt-timer 1) 0) "arm ITIMER_PROF"))
-                  (rc (if (fx= arm 0) (sample-backtrace state slab (Smoke-outs s) 0 0) arm)))
-             (bt-timer 0)
-             (bt-reset)
+           (let* ((arm (check (set-timer itv 100) "arm ITIMER_PROF"))
+                  (rc (if (fx= arm 0) (sample-backtrace state process slab (Smoke-outs s) 0 0) arm)))
+             (set-timer itv 0)
+             (set-action old 0)
              (print (cat "[INFO] macOS FP backtrace inside direct NEON adsp_w3_synth64_process: hits="
-                         (str (ffi-read-i64 state 24)) " ok=" (str (ffi-read-i64 state 32)) " bad=" (str (ffi-read-i64 state 40))))
-             (fx+ rc (check (fx= (bt-ok state 48) 1)
+                         (str (bt-count (offset-of "smokebt" "hits"))) " ok=" (str (bt-count (offset-of "smokebt" "ok")))
+                         " bad=" (str (bt-count (offset-of "smokebt" "bad")))))
+             (fx+ rc (check (fx= (bt-ok state (offset-of "smokebt" "SIZEOF")) 1)
                             "section 7.4 macOS frame-pointer backtrace chain unbroken inside direct NEON leaf kernel")))))))))
+
+;; Hand the SIGPROF handler a Darwin ucontext built here, and require one sample whose frame record
+;; chains. Emulated Linux delivers no such ucontext, so nothing else runs those offsets without a Mac.
+(def- darwin-context-test ((s Smoke) (frame int)) -> i64 (!io !ffi)
+  (let* ((links (Smoke-links s)) (state (link-at links (offset-of "links" "bt_state"))) (process (w3-process links))
+         (uc (ffi-ptr-add links (offset-of "links" "SIZEOF"))) (mc (ffi-ptr-add uc 64)) (caller (ffi-ptr-add frame 64)))
+    (bt-arm state (offset-of "smokebt" "SIZEOF") process 4096)
+    (ffi-write-ptr state (offset-of "smokebt" "caller") caller)
+    (ffi-write-ptr frame 0 caller)
+    (ffi-write-ptr frame 8 process)
+    (ffi-write-ptr uc (offset-of "darwin_ucontext" "uc_mcontext") mc)
+    (ffi-write-ptr mc (offset-of "darwin_mcontext" "__ss.__fp") frame)
+    (ffi-write-ptr mc (offset-of "darwin_mcontext" "__ss.__pc") (ffi-ptr-add process 128))
+    (call-c-fn (c-fn (i32 c-ptr c-ptr) -> void) (link-at links (offset-of "links" "handler")) 27 0 uc)
+    (check (and (fx= (bt-count (offset-of "smokebt" "hits")) 1) (fx= (bt-count (offset-of "smokebt" "ok")) 1)
+                (fx= (bt-count (offset-of "smokebt" "bad")) 0))
+           "SIGPROF handler on a Darwin ucontext")))
 
 ;; Run the native calls in one hostile FP window, then check the complete set of results.
 (def- certify-plan ((s Smoke) (slabs (vec Slab)) (size i64)) -> i64 (!io !ffi)
-  (let* ((native (native-mode)) (original-cr (fpcr)) (original-sr (fpsr)))
+  (let* ((native (if (native-p) 1 0)) (original-cr (fpcr)) (original-sr (fpsr)))
     (fp-write (hostile-fpcr original-cr) (hostile-fpsr original-sr))
     (let ((armed-cr (fpcr)) (armed-sr (fpsr)))
       (capture s slabs 0)
@@ -147,13 +281,17 @@
         (fp-write original-cr original-sr)
         (fx+ (check (and (= end-cr armed-cr) (= end-sr armed-sr)) "hostile FPCR/FPSR preserved across NEON calls")
              (fx+ (judge s 0 native 0)
-                  (fx+ (write-blocks s 0 0) (backtrace-test s (Slab-p (at slabs 2)) size))))))))
+                  (fx+ (write-blocks s 0 0)
+                       (cond ((mac-p) (backtrace-test s (Slab-p (at slabs 2)) size))
+                             ((fx= (platform-kind) 4) (darwin-context-test s (Smoke-spare s)))
+                             (t 0)))))))))
 
 ;; Allocate the plan's slabs, execute the plan, and free them even when a check fails.
 (def- execute-plan ((s Smoke) (inbuf int) (slot int) (size i64)) -> i64 (!io !ffi)
-  (let* ((signal (check (and (fx= (smoke-fill inbuf 1024) 0) (fx= (regs-arm (Smoke-regs s) 6720) 0)) "smoke signal"))
-         (plan (check (fx= (plan-fill (Smoke-plan s) 1344) 21) "smoke parity plan"))
-         (slabs (vec (new-slab 0 slot) (new-slab 1 slot) (new-slab 2 slot) (new-slab 3 slot)))
+  (let* ((signal (check (and (fx= (smoke-fill inbuf 1024) 0) (fx= (regs-arm (Smoke-regs s) (regs-bytes)) 0)) "smoke signal"))
+         (plan (check (fx= (plan-fill (Smoke-plan s) (plan-bytes)) (plan-calls)) "smoke parity plan"))
+         (links (Smoke-links s))
+         (slabs (vec (new-slab links 0 slot) (new-slab links 1 slot) (new-slab links 2 slot) (new-slab links 3 slot)))
          (have (check (and (not (= (Slab-p (at slabs 0)) 0)) (not (= (Slab-p (at slabs 1)) 0))
                            (not (= (Slab-p (at slabs 2)) 0)) (not (= (Slab-p (at slabs 3)) 0))) "slab allocations")))
     (ffi-write-ptr (Smoke-ins s) 0 inbuf)
@@ -166,143 +304,183 @@
       (drop-slab (at slabs 3))
       total)))
 
+;; Create the adapter's context and open its gate, whose words are state (GAP is 4), ready and
+;; ever-opened. Both contexts start with the gate. No callback runs yet, so plain stores are enough.
+(def- ctx-create ((vt int) (slab int) (stats int)) -> int !ffi
+  (stats-init stats)
+  (let ((ctx (if (apple-p) (ca-ctx-create vt slab 48000 512 2 0 stats)
+               (aa-ctx-create vt slab 48000 4096 2 0 stats))))
+    (if (= ctx 0) 0
+      (let ((gate (ffi-ptr-add ctx (if (apple-p) (offset-of "ca_ctx" "gate") (offset-of "aa_ctx" "gate")))))
+        (ffi-write-i32 gate (offset-of "gate" "ready") 1)
+        (ffi-write-i32 gate (offset-of "gate" "ever_opened") 1)
+        (ffi-write-i32 gate (offset-of "gate" "word") 4)
+        ctx))))
+
+;; One mono buffer of 512 bytes. AudioBuffer and adsp_ca_buffer have the same layout.
+(def- set-buffer ((p int) (data int)) -> void !ffi
+  (ffi-write-i32 p (offset-of "ca_buffer" "num_channels") 1)
+  (ffi-write-i32 p (offset-of "ca_buffer" "data_byte_size") 512)
+  (ffi-write-ptr p (offset-of "ca_buffer" "data") data))
+
+;; Call the adapter's render callback with 128 frames. The Apple one takes an adsp_ca_buffer_list,
+;; which is built in the scratch space behind the audio.
+(def- ctx-render ((ctx int) (flags int) (left int) (right int)) -> i64 !ffi
+  (if (not (apple-p)) (aa-callback ctx left 128)
+    (let* ((buffers (ffi-ptr-add left 1024)) (blist (ffi-ptr-add buffers (fx* 2 (offset-of "ca_buffer" "SIZEOF")))))
+      (set-buffer buffers left)
+      (set-buffer (ffi-ptr-add buffers (offset-of "ca_buffer" "SIZEOF")) right)
+      (ffi-write-i32 blist (offset-of "ca_buffer_list" "num_buffers") 2)
+      (ffi-write-ptr blist (offset-of "ca_buffer_list" "buffers") buffers)
+      (ca-callback ctx flags 0 128 0 blist))))
+
 ;; The direct render uses the real callback with the platform's native buffer representation.
-(def- direct-render ((slab Slab) (buf int) (slot int) (sdk int) (apple bool)) -> i64 (!io !ffi)
-  (let ((stats (c-calloc 1 (ffi-read-i32 sdk 4))))
+(def- direct-render ((slab Slab) (buf int) (slot int)) -> i64 (!io !ffi)
+  (let ((stats (c-calloc 1 (offset-of "shim_stats" "SIZEOF"))))
     (if (= stats 0) (check nil "callback stats allocation")
       (let* ((ctx (ctx-create (Slab-vt slab) (Slab-p slab) stats))
              (right (ffi-ptr-add buf 512))
-             (silence (if apple 16 0))
-             (msg (if apple "iOS/Sim CA callback" "AA direct NEON callback"))
+             (silence (if (apple-p) 16 0))
+             (msg (if (apple-p) "iOS/Sim CA callback" "AA direct NEON callback"))
              (result
                (if (= ctx 0) (check nil msg)
                  (progn
                    (ffi-memset buf 0 1024)
                    (ffi-write-i32 slot 0 silence)
                    (let* ((rc (check (fx= (ctx-render ctx slot buf right) 0) msg))
-                          (energy (if apple (energy2 buf 512 right 512 128) (energy1 buf 1024 256)))
+                          (energy (if (apple-p) (energy2 buf 512 right 512 128) (energy1 buf 1024 256)))
                           (ok (and (> energy 0.01) (fx= (fxand (ffi-read-i32 slot 0) silence) 0))))
-                     (ctx-destroy ctx)
-                     (fx+ rc (check ok (if apple "iOS/Sim nonzero NEON render" "AA direct NEON nonzero render"))))))))
+                     (if (apple-p) (ca-ctx-destroy ctx) (aa-ctx-destroy ctx))
+                     (fx+ rc (check ok (if (apple-p) "iOS/Sim nonzero NEON render" "AA direct NEON nonzero render"))))))))
         (c-free stats)
         result))))
 
 ;; Initialize the direct callback slab separately from the parity plan.
-(def- direct-test ((buf int) (slot int) (sdk int) (kind i64)) -> i64 (!io !ffi)
-  (if (fx= kind 1) 0
-    (let* ((apple (fx= kind 2))
-           (slab (new-slab 2 slot))
-           (init (and (not (= (Slab-p slab) 0))
-                      (fx= (kernel-init (Slab-vt slab) (Slab-p slab) 48000) 0)))
-           (rc (check init (if apple "iOS/Sim slab init" "AA direct NEON slab init")))
-           (total (if init (direct-render slab buf slot sdk apple) rc)))
-      (drop-slab slab)
-      total)))
+(def- direct-test ((links int) (buf int) (slot int)) -> i64 (!io !ffi)
+  (let* ((slab (new-slab links 2 slot))
+         (init (and (not (= (Slab-p slab) 0))
+                    (fx= (kernel-init (Slab-vt slab) (Slab-p slab) 48000) 0)))
+         (rc (check init (if (apple-p) "iOS/Sim slab init" "AA direct NEON slab init")))
+         (total (if init (direct-render slab buf slot) rc)))
+    (drop-slab slab)
+    total))
 
-;; Observe the SDK's manager fields at the offsets declared by its real C types.
-(def- mgr-stats ((sdk int) (mgr int)) -> int !ffi
-  (ffi-ptr-add mgr (ffi-read-i32 sdk 16)))
+;; Shim counters inside adsp_ca_manager or adsp_aa_manager.
+(def- mgr-stats ((mgr int)) -> int !ffi
+  (ffi-ptr-add mgr (if (apple-p) (offset-of "ca_manager" "stats") (offset-of "aa_manager" "stats"))))
 
-;; The macOS audio unit and Android active stream occupy the same slot in the descriptor.
-(def- mgr-stream ((sdk int) (mgr int)) -> int !ffi
-  (ffi-read-ptr mgr (ffi-read-i32 sdk 24)))
+;; The macOS audio unit or the Android stream, one word after the active context.
+(def- mgr-stream ((mgr int)) -> int !ffi
+  (ffi-read-ptr mgr (if (apple-p) (offset-of "ca_manager" "active_unit") (offset-of "aa_manager" "active_stream"))))
+
+;; Pull 128 stereo frames from the unit. The flags word, AudioTimeStamp and AudioBufferList are built
+;; in the scratch space behind the audio, with only the timestamp's sample-time-valid flag set.
+(def- mac-render ((unit int) (left int) (right int)) -> i64 !ffi
+  (let* ((flags (ffi-ptr-add left 1024)) (stamp (ffi-ptr-add flags 8))
+         (abl (ffi-ptr-add stamp (offset-of "AudioTimeStamp" "SIZEOF")))
+         (first (ffi-ptr-add abl (offset-of "AudioBufferList" "mBuffers"))))
+    (ffi-memset flags 0 112)
+    (ffi-write-i32 stamp (offset-of "AudioTimeStamp" "mFlags") 1)
+    (ffi-write-i32 abl (offset-of "AudioBufferList" "mNumberBuffers") 2)
+    (set-buffer first left)
+    (set-buffer (ffi-ptr-add first (offset-of "ca_buffer" "SIZEOF")) right)
+    (unit-render unit flags stamp 0 128 abl)))
 
 ;; Render one stereo GenericOutput callback and check its status, energy and admission count.
-(def- check-mac-render ((sdk int) (mgr int) (unit int) (buf int)) -> i64 (!io !ffi)
+(def- check-mac-render ((mgr int) (unit int) (buf int)) -> i64 (!io !ffi)
   (let* ((right (ffi-ptr-add buf 512))
          (_ (ffi-memset buf 0 1024))
          (st (mac-render unit buf right))
          (energy (energy2 buf 512 right 512 128))
-         (calls (ffi-read-i64 (mgr-stats sdk mgr) 0)))
+         (calls (ffi-read-i64 (mgr-stats mgr) (offset-of "shim_stats" "callbacks_admitted"))))
     (print (cat "[INFO] CoreAudio GenericOutput AudioUnitRender: status=" (str st)
                 " energy=" (str energy) " calls=" (str calls)))
     (check (and (fx= st 0) (> energy 0.01) (fx= calls 1))
            "CoreAudio GenericOutput rendered nonzero direct NEON audio")))
 
-;; Use the platform's C-ABI manager-stop function after a successful start.
-(def- manager-stop ((sdk int) (mgr int)) -> i64 !ffi
-  (call-c-fn (c-fn (c-ptr) -> i32) (ffi-read-ptr sdk 104) mgr))
-
 ;; Exercise the macOS start/render/stop sequence through the Apple SDK adapter.
-(def- mac-test ((sdk int) (mgr int) (rc i64) (buf int)) -> i64 (!io !ffi)
-  (let* ((unit (mgr-stream sdk mgr))
-         (active (and (not (= unit 0)) (not (= (ffi-read-ptr mgr (ffi-read-i32 sdk 20)) 0))))
+(def- mac-test ((mgr int) (rc i64) (buf int)) -> i64 (!io !ffi)
+  (let* ((unit (mgr-stream mgr))
+         (active (and (not (= unit 0)) (not (= (ffi-read-ptr mgr (offset-of "ca_manager" "active_ctx")) 0))))
          (start (check (and (fx= rc 0) active) "CoreAudio GenericOutput start_or_restart")))
     (if (not (fx= rc 0))
       (progn (print-err (cat "[INFO] CoreAudio GenericOutput start_or_restart rc=" (str rc))) start)
-      (fx+ start (fx+ (if active (check-mac-render sdk mgr unit buf) 0)
-                      (check (fx= (manager-stop sdk mgr) 0) "CoreAudio GenericOutput stop + dispose"))))))
+      (fx+ start (fx+ (if active (check-mac-render mgr unit buf) 0)
+                      (check (fx= (ca-mgr-stop mgr) 0) "CoreAudio GenericOutput stop + dispose"))))))
 
-;; Log each platform-negotiated Android field using its offset from the descriptor.
-(def- stream-info ((sdk int) (mgr int) (off i64)) -> str !ffi
-  (str (ffi-read-i32 mgr (ffi-read-i32 sdk off))))
+;; Field `off` of the stream parameters that the platform negotiated.
+(def- stream-info ((mgr int) (off i64)) -> str !ffi (str (ffi-read-i32 mgr (fx+ (offset-of "aa_manager" "last_info") off))))
 
 ;; Log real device negotiation and callback information, accepting a declined HAL stream.
-(def- aaudio-test ((sdk int) (mgr int) (ops int) (rc i64) (slot int)) -> i64 (!io !ffi)
+(def- aaudio-test ((mgr int) (ops int) (rc i64) (slot int)) -> i64 (!io !ffi)
   (print (cat "[INFO] Android live AAudio start rc=" (str rc)
-              " sr=" (stream-info sdk mgr 44) " ch=" (stream-info sdk mgr 48)
-              " cap=" (stream-info sdk mgr 52) " burst=" (stream-info sdk mgr 56)
-              " perf=" (stream-info sdk mgr 60) " share=" (stream-info sdk mgr 64)
-              " xrun_probe=" (stream-info sdk mgr 68)))
+              " sr=" (stream-info mgr (offset-of "aa_stream_info" "sample_rate"))
+              " ch=" (stream-info mgr (offset-of "aa_stream_info" "channel_count"))
+              " cap=" (stream-info mgr (offset-of "aa_stream_info" "buffer_capacity"))
+              " burst=" (stream-info mgr (offset-of "aa_stream_info" "frames_per_burst"))
+              " perf=" (stream-info mgr (offset-of "aa_stream_info" "performance_mode"))
+              " share=" (stream-info mgr (offset-of "aa_stream_info" "sharing_mode"))
+              " xrun_probe=" (stream-info mgr (offset-of "aa_stream_info" "xrun_probe_result"))))
   (if (fx= rc 0)
     (progn
-      (ffi-write-i64 slot 0 0)
-      (ffi-write-i64 slot 8 150000000)
+      (ffi-write-i64 slot (offset-of "timespec" "tv_sec") 0)
+      (ffi-write-i64 slot (offset-of "timespec" "tv_nsec") 150000000)
       (c-sleep slot 0)
-      (let* ((stats (mgr-stats sdk mgr))
-             (get-xruns (ffi-read-ptr ops (ffi-read-i32 sdk 40)))
+      (let* ((stats (mgr-stats mgr))
+             (get-xruns (ffi-read-ptr ops (offset-of "aa_platform_ops" "get_xrun_count")))
              (xruns (if (= get-xruns 0) -1
                       (call-c-fn (c-fn (c-ptr c-ptr) -> i32) get-xruns
-                                 (ffi-read-ptr ops (ffi-read-i32 sdk 36)) (mgr-stream sdk mgr)))))
-        (print (cat "[INFO] Android live AAudio callbacks=" (str (ffi-read-i64 stats 0))
-                    " min_nf=" (str (ffi-read-i32 stats (ffi-read-i32 sdk 28)))
-                    " max_nf=" (str (ffi-read-i32 stats (ffi-read-i32 sdk 32))) " xruns=" (str xruns))))
-      (check (fx= (manager-stop sdk mgr) 0) "Android live AAudio clean stop & close"))
+                                 (ffi-read-ptr ops (offset-of "aa_platform_ops" "user")) (mgr-stream mgr)))))
+        (print (cat "[INFO] Android live AAudio callbacks=" (str (ffi-read-i64 stats (offset-of "shim_stats" "callbacks_admitted")))
+                    " min_nf=" (str (ffi-read-i32 stats (offset-of "shim_stats" "min_callback_frames")))
+                    " max_nf=" (str (ffi-read-i32 stats (offset-of "shim_stats" "max_callback_frames"))) " xruns=" (str xruns))))
+      (check (fx= (aa-mgr-stop mgr) 0) "Android live AAudio clean stop & close"))
     (progn
       (print (cat "[INFO] Android emulator AAudio HAL declined stream (rc=" (str rc)
                   ", expected on headless/non-48k HALs); NDK link + negotiation path exercised cleanly"))
       0)))
 
-;; Initialize and start the two real platform managers with their respective signatures.
-(def- manager-start ((sdk int) (mgr int) (ops int) (kind i64)) -> i64 !ffi
-  (let ((init (ffi-read-ptr sdk 88)) (start (ffi-read-ptr sdk 96)) (vt (kernel 2)))
-    (if (fx= kind 1)
-      (progn
-        (call-c-fn (c-fn (c-ptr c-ptr u32 u32 u32 u64) -> void) init mgr ops 512 2 0 500000000)
-        (call-c-fn (c-fn (c-ptr c-ptr u32 c-ptr c-ptr) -> i32) start mgr vt 48000 0 0))
-      (progn
-        (call-c-fn (c-fn (c-ptr c-ptr u32 u32 u32 u64 u64) -> void) init mgr ops 4096 2 0 500000000 1000000000)
-        (call-c-fn (c-fn (c-ptr c-ptr u32 c-ptr c-ptr c-ptr c-ptr) -> i32) start mgr vt 48000 0 0 0 0)))))
+;; Start the platform's manager on W3, run its checks, and destroy it.
+(def- manager-test ((links int) (ops int) (buf int) (slot int)) -> i64 (!io !ffi)
+  (let ((mgr (c-calloc 1 (if (apple-p) (offset-of "ca_manager" "SIZEOF") (offset-of "aa_manager" "SIZEOF"))))
+        (vt (vtable links 2)))
+    (if (= mgr 0) (check nil "SDK manager allocation")
+      (let ((result
+              (if (apple-p)
+                (progn
+                  (ca-mgr-init mgr ops 512 2 0 500000000)
+                  (let ((n (mac-test mgr (ca-mgr-start mgr vt 48000 0 0) buf)))
+                    (ca-mgr-destroy mgr)
+                    n))
+                (progn
+                  (aa-mgr-init mgr ops 4096 2 0 500000000 1000000000)
+                  (let ((n (aaudio-test mgr ops (aa-mgr-start mgr vt 48000 0 0 0 0) slot)))
+                    (aa-mgr-destroy mgr)
+                    n)))))
+        (c-free mgr)
+        result))))
 
-;; Own the manager's allocation and lifecycle. The iOS smoke only needs SDK initialization.
-(def- manager-test ((sdk int) (ops int) (kind i64) (buf int) (slot int)) -> i64 (!io !ffi)
-  (if (fx= kind 2) 0
-    (let ((mgr (c-calloc 1 (ffi-read-i32 sdk 12))))
-      (if (= mgr 0) (check nil "SDK manager allocation")
-        (let* ((rc (manager-start sdk mgr ops kind))
-               (result (if (fx= kind 1) (mac-test sdk mgr rc buf) (aaudio-test sdk mgr ops rc slot))))
-          (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr sdk 112) mgr)
-          (c-free mgr)
-          result)))))
-
-;; Run the SDK lane's ops init, optional manager, then ops destroy.
-(def- host-test ((sdk int) (kind i64) (buf int) (slot int)) -> i64 (!io !ffi)
-  (if (fx= kind 0) 0
-    (let ((ops (c-calloc 1 (ffi-read-i32 sdk 8))))
-      (if (= ops 0) (check nil "SDK ops allocation")
-        (let* ((_ (ffi-write-ptr slot 0 0))
-               (init (ffi-read-ptr sdk 72))
-               (rc (if (fx= kind 3) (call-c-fn (c-fn (c-ptr c-ptr) -> i32) init ops slot)
-                       (call-c-fn (c-fn (c-ptr c-ptr i32) -> i32) init ops slot 1)))
-               (state (ffi-read-ptr slot 0))
-               (ok (and (fx= rc 0) (or (fx= kind 3) (not (= state 0)))))
-               (result (if ok (manager-test sdk ops kind buf slot)
-                         (check nil (at (vec "" "adsp_ca_apple_ops_init(manual_render=1)"
-                                             "iOS/Sim adsp_ca_apple_ops_init linked" "adsp_aa_android_ops_init") kind)))))
-          (if (or ok (and (not (fx= kind 3)) (not (= state 0))))
-            (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr sdk 80) state) nil)
-          (c-free ops)
-          result)))))
+;; Run the SDK lane's ops init, its manager, then ops destroy. The iOS lane has no output device to
+;; start, so it only initializes the adapter.
+(def- host-test ((links int) (buf int) (slot int)) -> i64 (!io !ffi)
+  (let ((ops (c-calloc 1 (if (apple-p) (offset-of "ca_platform_ops" "SIZEOF") (offset-of "aa_platform_ops" "SIZEOF")))))
+    (if (= ops 0) (check nil "SDK ops allocation")
+      (let* ((_ (ffi-write-ptr slot 0 0))
+             (rc (if (apple-p) (ca-ops-init ops slot 1) (aa-ops-init ops slot)))
+             (state (ffi-read-ptr slot 0))
+             (ok (and (fx= rc 0) (or (not (apple-p)) (not (= state 0)))))
+             (result (cond
+                       ((not ok)
+                        (check nil (cond ((mac-p) "adsp_ca_apple_ops_init(manual_render=1)")
+                                         ((apple-p) "iOS/Sim adsp_ca_apple_ops_init linked")
+                                         (t "adsp_aa_android_ops_init"))))
+                       ((fx= (platform-kind) 2) 0)
+                       (t (manager-test links ops buf slot)))))
+        (cond ((not (apple-p)) (if ok (aa-ops-destroy state) nil))
+              ((= state 0) nil)
+              (t (ca-ops-destroy state)))
+        (c-free ops)
+        result))))
 
 ;; Copy a CLI word for diagnostics only. The parser consumes the original bytes and length.
 (def- bad-arg ((p int)) -> i64 (!io !ffi)
@@ -317,34 +495,44 @@
            (n (if apple (w3-arg flag (c-strlen flag) val (if have (c-strlen val) 0)) -1)))
       (if (fx< n 0) (bad-arg flag) (parse-size av argc (fx+ i 2) n apple)))))
 
-;; Allocate buffers once before entering any FP or callback scope, and release them on return.
-(def- run-smoke ((size i64) (sdk int) (kind i64)) -> i64 (!io !ffi)
+;; Run the platform's callback and SDK checks in the order of its original harness.
+(def- platform-test ((links int) (buf int) (slot int)) -> i64 (!io !ffi)
+  (cond ((mac-p) (host-test links buf slot))
+        ((fx= (platform-kind) 2) (let ((n (host-test links buf slot))) (fx+ n (direct-test links buf slot))))
+        ((fx= (platform-kind) 3) (let ((n (direct-test links buf slot))) (fx+ n (host-test links buf slot))))
+        (t (direct-test links buf slot))))
+
+;; Allocate buffers once before entering any FP or callback scope, and release them on return. The
+;; scratch block holds the plan, the register records, and from `rcs` the return codes, the pointer
+;; pairs, a dump line, 64 bytes for the platform checks, and `Smoke-links` with its signal buffers.
+(def- run-smoke ((size i64)) -> i64 (!io !ffi)
   (let* ((arena (aligned-zero 18432))
-         (scratch (c-calloc 1 9408))
+         (rcs (fx+ (plan-bytes) (regs-bytes)))
+         (scratch (c-calloc 1 (fx+ rcs (fx+ 1696 (offset-of "links" "SIZEOF")))))
+         (links (if (= scratch 0) 0 (ffi-ptr-add scratch (fx+ rcs 1344))))
          (rc (if (or (= arena 0) (= scratch 0)) (check nil "smoke allocation")
-               (let* ((buf (ffi-ptr-add arena 15872))
-                      (s (make-Smoke scratch (ffi-ptr-add scratch 1344) (ffi-ptr-add scratch 8064)
-                                     arena (ffi-ptr-add scratch 8152) (ffi-ptr-add scratch 8168)
-                                     (ffi-ptr-add arena 15360) (ffi-ptr-add scratch 8184)))
-                      (info (ffi-ptr-add scratch 9344))
-                      (plan (execute-plan s (ffi-ptr-add arena 14336) info size))
-                      (ios-host (if (fx= kind 2) (host-test sdk kind buf info) 0))
-                      (direct (direct-test buf info sdk kind)))
-                 (fx+ plan (fx+ ios-host (fx+ direct (if (fx= kind 2) 0 (host-test sdk kind buf info)))))))))
+               (check (load-links links) "kernel entry lookup")))
+         (total (if (not (fx= rc 0)) rc
+                  (let* ((buf (ffi-ptr-add arena 15872))
+                         (s (make-Smoke scratch (ffi-ptr-add scratch (plan-bytes)) (ffi-ptr-add scratch rcs)
+                                        arena (ffi-ptr-add scratch (fx+ rcs 88)) (ffi-ptr-add scratch (fx+ rcs 104))
+                                        (ffi-ptr-add arena 15360) (ffi-ptr-add scratch (fx+ rcs 120)) links))
+                         (info (ffi-ptr-add scratch (fx+ rcs 1280)))
+                         (plan (execute-plan s (ffi-ptr-add arena 14336) info size)))
+                    (fx+ plan (platform-test links buf info))))))
     (c-free arena)
     (c-free scratch)
-    rc))
+    total))
 
-;; Return the original CLI status contract to the SDK's C entry point.
+;; Return the original CLI status contract. The linker makes this the program's entry point.
 (def- smoke-main ((argc i64) (av int)) -> i64 (!io !ffi)
-  (let* ((sdk (sdk-descriptor)) (kind (ffi-read-i32 sdk 0))
-         (apple (or (fx= kind 1) (fx= kind 2))) (size (parse-size av argc 1 0 apple)))
+  (let ((size (parse-size av argc 1 0 (apple-p))))
     (if (fx< size 0) 2
-      (let ((n (run-smoke size sdk kind)))
+      (let ((n (run-smoke size)))
         (if (fx= n 0)
           (progn
-            (print (cond (apple "[OK] a64_mac_smoke: all Apple arm64 direct NEON & CoreAudio checks passed")
-                         ((fx= (native-mode) 1) "[OK] a64_android_smoke: all Android AArch64 direct NEON & AAudio checks passed")
+            (print (cond ((apple-p) "[OK] a64_mac_smoke: all Apple arm64 direct NEON & CoreAudio checks passed")
+                         ((native-p) "[OK] a64_android_smoke: all Android AArch64 direct NEON & AAudio checks passed")
                          (t "[OK] a64_android_smoke: portable C11 block dump + AAudio core callback checks passed")))
             0)
           (progn (print-err (cat "[FAIL] smoke driver: " (str n) " failures")) 1))))))

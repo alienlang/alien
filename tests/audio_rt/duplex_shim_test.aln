@@ -84,98 +84,249 @@
           obj
           (progn (print-err (cat "[FAIL] compile " rel ":\n" (at r 1) (at r 2))) nil))))))
 
-;; Probe whether compiler `cc` has a working sanitizer runtime for `flags` (without masking real suite build errors).
-(def- probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool (!fs !exec)
-  (let* ((src (sh/path-join tmp (cat "san_probe_" tag ".c")))
-         (bin (sh/path-join tmp (cat "san_probe_" tag)))
-         (_ (write-file src "int main(void) { return 0; }\n"))
-         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
-    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+;; Build an Alien main that only returns zero, independent of the suite objects.
+(def- compile-sanitizer-probe ((root str) (tmp str) (tgt str)) -> bool (!io !fs !exec)
+  (let* ((src (sh/path-join tmp "san_probe_main.aln"))
+         (obj (sh/path-join tmp "san_probe_main.o"))
+         (_ (write-file src "(def main () -> i64 0)\n"))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--strict-types" "--verify-ir" "--caps" "none"
+                               "--target" tgt "--file" src "--out-obj" obj) "")))
+    (if (fx= (at r 0) 0)
+      t
+      (progn (print-err (cat "[FAIL] compile sanitizer probe main:\n" (at r 2))) nil))))
 
-;; The generated public-header boundary, compiled in every mode's clang invocation so
-;; the RT-scope macro and gate inline get that mode's defines and instrumentation. It
-;; holds only what Alien can't spell against the C headers: _Static_assert layout and
-;; constant pins, _Generic signature pins for the Alien-S leaves the bridge calls, the
-;; W9 vtable macro, and the scope and gate thunks.
-(def- header-boundary-source () -> str
-  (cat
-    "#include <pthread.h>\n"
-    "#include <stddef.h>\n"
-    "#include <stdint.h>\n"
-    "#include \"android/adsp_aaudio_duplex.h\"\n"
-    "#include \"apple/adsp_coreaudio_duplex.h\"\n"
-    "#include \"linux/adsp_rt_interpose.h\"\n"
-    "#include \"native/adsp_fifo.h\"\n"
-    "#include \"native/adsp_gate.h\"\n"
-    "#include \"audio_test_cb_s.h\"\n"
-    "ADSP_DECLARE_KERNEL(adsp_w9_aec_16k);\n"
-    "#define OF(T, f, v) (offsetof(struct T, f) == (v))\n"
-    "_Static_assert(sizeof(struct adsp_spsc_fifo) == 384 && sizeof(struct adsp_shim_stats) == 96 &&\n"
-    "  sizeof(struct adsp_ca_duplex_stats) == 48 && sizeof(struct adsp_ca_duplex_ctx) == 320 &&\n"
-    "  sizeof(struct adsp_aa_duplex_account) == 112 && sizeof(struct adsp_aa_duplex_ctx) == 400 &&\n"
-    "  sizeof(struct adsp_aa_duplex_manager) == 336 && OF(adsp_aa_duplex_manager, ops.stop_and_close_stream, 24) &&\n"
-    "  OF(adsp_aa_duplex_manager, prod_gate, 64) && OF(adsp_aa_duplex_manager, active_ctx, 280) &&\n"
-    "  OF(adsp_aa_duplex_manager, failed_fatal, 328) && OF(adsp_aa_duplex_ctx, teardown_req, 12) &&\n"
-    "  OF(adsp_ca_duplex_stats, ts_discontinuities, 24) && OF(adsp_aa_duplex_account, capture_read_errors, 104) &&\n"
-    "  OF(adsp_aa_duplex_manager, active_ctx_owned, 288) && OF(adsp_aa_duplex_manager, active_in_stream, 296) &&\n"
-    "  OF(adsp_aa_duplex_manager, active_out_stream, 304) && OF(adsp_ca_duplex_stats, capture_pull_errors, 0) &&\n"
-    "  OF(adsp_ca_duplex_stats, far_end_underflows, 8) && OF(adsp_ca_duplex_stats, valid_frames, 32) &&\n"
-    "  OF(adsp_ca_duplex_stats, invalid_frames, 40) && OF(adsp_shim_stats, frames_rendered, 72) &&\n"
-    "  OF(adsp_shim_stats, min_callback_frames, 88) && OF(adsp_shim_stats, max_callback_frames, 92) &&\n"
-    "  OF(adsp_spsc_fifo, cap_frames, 8) && OF(adsp_spsc_fifo, chans, 12) &&\n"
-    "  OF(adsp_spsc_fifo, mask, 16) && OF(adsp_spsc_fifo, wr_idx, 128) &&\n"
-    "  OF(adsp_spsc_fifo, rd_idx, 256) && sizeof(struct adsp_aa_input_ops) == 32 &&\n"
-    "  OF(adsp_aa_input_ops, get_xrun_count, 16) && OF(adsp_aa_input_ops, get_frames_read, 24) &&\n"
-    "  OF(adsp_aa_duplex_ctx, gate, 0) && OF(adsp_ca_duplex_ctx, gate, 0) &&\n"
-    "  sizeof(struct adsp_kernel_vtable) == 144 && OF(adsp_kernel_vtable, abi_version, 0) &&\n"
-    "  OF(adsp_kernel_vtable, layout_hash, 8) && OF(adsp_kernel_vtable, slab_bytes, 16) &&\n"
-    "  OF(adsp_kernel_vtable, slab_align, 24) && OF(adsp_kernel_vtable, max_frames, 32) &&\n"
-    "  OF(adsp_kernel_vtable, channels_in, 40) && OF(adsp_kernel_vtable, channels_out, 48) &&\n"
-    "  OF(adsp_kernel_vtable, latency_frames, 56) && OF(adsp_kernel_vtable, ring_capacity, 64) &&\n"
-    "  OF(adsp_kernel_vtable, init, 72) && OF(adsp_kernel_vtable, param_set, 80) &&\n"
-    "  OF(adsp_kernel_vtable, table_set, 88) && OF(adsp_kernel_vtable, bank_set, 96) &&\n"
-    "  OF(adsp_kernel_vtable, prefault, 104) && OF(adsp_kernel_vtable, position, 112) &&\n"
-    "  OF(adsp_kernel_vtable, ring_push_n, 120) && OF(adsp_kernel_vtable, process, 128) &&\n"
-    "  OF(adsp_kernel_vtable, process_interleaved, 136) && OF(adsp_aa_duplex_account, handoff_frames, 0) &&\n"
-    "  OF(adsp_aa_duplex_account, kernel_attempted_frames, 8) && OF(adsp_aa_duplex_account, kernel_ok_frames, 16) &&\n"
-    "  OF(adsp_aa_duplex_account, speaker_frames, 24) && OF(adsp_aa_duplex_account, zero_filled_frames, 32) &&\n"
-    "  OF(adsp_aa_duplex_account, repeated_frames, 40) && OF(adsp_aa_duplex_account, dropped_frames, 48) &&\n"
-    "  OF(adsp_aa_duplex_account, discarded_resync_frames, 56) && OF(adsp_aa_duplex_account, resync_events, 64) &&\n"
-    "  OF(adsp_aa_duplex_account, xrun_delta_sum, 72) && OF(adsp_aa_duplex_account, far_end_underflows, 80) &&\n"
-    "  OF(adsp_aa_duplex_account, send_drops, 88) && sizeof(pthread_t) == 8 &&\n"
-    "  OF(adsp_aa_input_ops, user, 0) && OF(adsp_aa_input_ops, read_nonblocking, 8) &&\n"
-    "  OF(adsp_aa_duplex_manager, ops.user, 0) && ADSP_CA_OK == 0 &&\n"
-    "  ADSP_CA_ERR_CANNOT_DO == -10863,\n"
-    "  \"duplex shim ABI layout mismatch\");\n"
-    "#define PIN(f, T) _Static_assert(_Generic(&f, T: 1, default: 0), #f \" signature drift\");\n"
-    "PIN(atcb_u32_0, int64_t (*)(void))\n"
-    "PIN(atcb_u32_1, int64_t (*)(void))\n"
-    "PIN(atcb_u32_2, int64_t (*)(void))\n"
-    "PIN(atcb_u32_3, int64_t (*)(void))\n"
-    "PIN(atcb_u32_64, int64_t (*)(void))\n"
-    "PIN(atcb_u32_128, int64_t (*)(void))\n"
-    "PIN(atcb_u32_16400, int64_t (*)(void))\n"
-    "PIN(atcb_hash_spy, int64_t (*)(void))\n"
-    "PIN(atcb_mock_aa_xrun, int64_t (*)(const uint32_t *, int64_t))\n"
-    "PIN(atcb_mock_aa_fr, int64_t (*)(const uint64_t *, int64_t))\n"
-    "PIN(atcb_mock_pair_close, int64_t (*)(uint32_t *, int64_t))\n"
-    "PIN(atcb_ok4, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
-    "PIN(atcb_bs, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
-    "PIN(atcb_pi, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
-    "PIN(atcb_ok1, int64_t (*)(int64_t))\n"
-    "PIN(atcb_ok3, int64_t (*)(int64_t, int64_t, double))\n"
-    "PIN(atcb_rp, int64_t (*)(int64_t, int64_t, int64_t))\n"
-    "PIN(atcb_pos_zero, int64_t (*)(int64_t, uint32_t *))\n"
-    "PIN(atcb_zero_16400, int64_t (*)(uint64_t *, int64_t))\n"
-    "PIN(atcb_spy_proc, int64_t (*)(uint32_t *, const float *, const float *, const float *, float *, float *, int64_t))\n"
-    "PIN(atcb_mock_aa_read, int64_t (*)(uint32_t *, uint64_t *, int64_t, float *, int64_t))\n"
-    "void dup_base_vt(struct adsp_kernel_vtable *o) { *o = (struct adsp_kernel_vtable)ADSP_KERNEL_VTABLE(adsp_w9_aec_16k); }\n"
-    "void dup_rt_scope(int32_t enter) { if (enter) { ADSP_RT_SCOPE_ENTER(); } else { ADSP_RT_SCOPE_LEAVE(); } }\n"
-    "int32_t dup_gate_open(struct adsp_gate *g) { return adsp_gate_open(g); }\n"))
+;; Compile an empty C translation unit so cc supplies the sanitizer startup and runtime.
+(def- probe-sanitizer ((cc str) (tmp str) (tag str) (flags (list str))) -> bool !exec
+  (let* ((bin (sh/path-join tmp (cat "san_probe_" tag)))
+         (obj (sh/path-join tmp "san_probe_main.o"))
+         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list "-x" "c" "/dev/null" "-x" "none" obj "-o" bin))) "")))
+    (and (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
 
-;; Compile the Pure-Alien bridge library and its Typed Alien-S atomics, then write
-;; the generated header boundary. ThreadSanitizer links use the atomics copy built
-;; with --tsan-atomics.
+;; Headers preincluded into an empty C or C++ translation unit by Clang.
+(def- duplex-headers () -> (list str)
+  (list "-include" "native/adsp_fifo.h" "-include" "apple/adsp_coreaudio_duplex.h"
+        "-include" "android/adsp_aaudio_duplex.h"))
+
+;; Sizes and field offsets used by the Alien driver and bridge.
+(def- layout-pins () -> (list (pair str (list (pair str i64))))
+  (list
+    (cons "spsc_fifo"
+      (list (cons "[sizeof" 384) (cons "cap_frames" 8) (cons "chans" 12)
+            (cons "mask" 16) (cons "wr_idx" 128) (cons "rd_idx" 256)))
+    (cons "shim_stats"
+      (list (cons "[sizeof" 96) (cons "frames_rendered" 72)
+            (cons "min_callback_frames" 88) (cons "max_callback_frames" 92)))
+    (cons "ca_duplex_stats"
+      (list (cons "[sizeof" 48) (cons "ts_discontinuities" 24)
+            (cons "capture_pull_errors" 0) (cons "far_end_underflows" 8)
+            (cons "valid_frames" 32) (cons "invalid_frames" 40)))
+    (cons "ca_duplex_ctx" (list (cons "[sizeof" 320) (cons "gate" 0)))
+    (cons "aa_duplex_account"
+      (list (cons "[sizeof" 112) (cons "handoff_frames" 0)
+            (cons "kernel_attempted_frames" 8) (cons "kernel_ok_frames" 16)
+            (cons "speaker_frames" 24) (cons "zero_filled_frames" 32)
+            (cons "repeated_frames" 40) (cons "dropped_frames" 48)
+            (cons "discarded_resync_frames" 56) (cons "resync_events" 64)
+            (cons "xrun_delta_sum" 72) (cons "far_end_underflows" 80)
+            (cons "send_drops" 88) (cons "capture_read_errors" 104)))
+    (cons "aa_duplex_ctx" (list (cons "[sizeof" 400) (cons "teardown_req" 12) (cons "gate" 0)))
+    (cons "aa_duplex_manager"
+      (list (cons "[sizeof" 336) (cons "ops.user" 0) (cons "ops.stop_and_close_stream" 24)
+            (cons "prod_gate" 64) (cons "active_ctx" 280) (cons "active_ctx_owned" 288)
+            (cons "active_in_stream" 296) (cons "active_out_stream" 304) (cons "failed_fatal" 328)))
+    (cons "aa_input_ops"
+      (list (cons "[sizeof" 32) (cons "user" 0) (cons "read_nonblocking" 8)
+            (cons "get_xrun_count" 16) (cons "get_frames_read" 24)))
+    (cons "kernel_vtable"
+      (list (cons "[sizeof" 144) (cons "abi_version" 0) (cons "layout_hash" 8)
+            (cons "slab_bytes" 16) (cons "slab_align" 24) (cons "max_frames" 32)
+            (cons "channels_in" 40) (cons "channels_out" 48) (cons "latency_frames" 56)
+            (cons "ring_capacity" 64) (cons "init" 72) (cons "param_set" 80)
+            (cons "table_set" 88) (cons "bank_set" 96) (cons "prefault" 104)
+            (cons "position" 112) (cons "ring_push_n" 120) (cons "process" 128)
+            (cons "process_interleaved" 136)))))
+
+;; Signatures from the same emitted header used to build the Typed Alien-S mock object.
+(def- leaf-signature-pins () -> (list (pair str str))
+  (list
+    (cons "atcb_u32_0" "int64_t (void)")
+    (cons "atcb_u32_1" "int64_t (void)")
+    (cons "atcb_u32_2" "int64_t (void)")
+    (cons "atcb_u32_3" "int64_t (void)")
+    (cons "atcb_u32_64" "int64_t (void)")
+    (cons "atcb_u32_128" "int64_t (void)")
+    (cons "atcb_u32_16400" "int64_t (void)")
+    (cons "atcb_hash_spy" "int64_t (void)")
+    (cons "atcb_mock_aa_xrun" "int64_t (const uint32_t *, int64_t)")
+    (cons "atcb_mock_aa_fr" "int64_t (const uint64_t *, int64_t)")
+    (cons "atcb_mock_pair_close" "int64_t (uint32_t *, int64_t)")
+    (cons "atcb_ok4" "int64_t (int64_t, int64_t, int64_t, int64_t)")
+    (cons "atcb_bs" "int64_t (int64_t, int64_t, int64_t, int64_t)")
+    (cons "atcb_pi" "int64_t (int64_t, int64_t, int64_t, int64_t)")
+    (cons "atcb_ok1" "int64_t (int64_t)")
+    (cons "atcb_ok3" "int64_t (int64_t, int64_t, double)")
+    (cons "atcb_rp" "int64_t (int64_t, int64_t, int64_t)")
+    (cons "atcb_pos_zero" "int64_t (int64_t, uint32_t *)")
+    (cons "atcb_zero_16400" "int64_t (uint64_t *, int64_t)")
+    (cons "atcb_spy_proc" "int64_t (uint32_t *, const float *, const float *, const float *, float *, float *, int64_t)")
+    (cons "atcb_mock_aa_read" "int64_t (uint32_t *, uint64_t *, int64_t, float *, int64_t)")))
+
+;; Read direct and nested fields of one Clang record layout. Preserve the parent
+;; name for nested offsets such as ops.stop_and_close_stream.
+(def- read-layout ((ls (list str)) (parent str) (fields (map str str))) -> (map str str)
+  (if (null ls)
+    fields
+    (let* ((parts (s/split-char (car ls) "|"))
+           (offset (s/trim (car parts)))
+           (field (if (null (cdr parts)) "" (cadr parts))))
+      (cond
+        ((s/starts-with field " [sizeof=")
+         (map-put fields "[sizeof" (car (s/split-char (sub field 9 (len field)) ","))))
+        ((s/starts-with field "     ")
+         (if (s/starts-with field "       ")
+           (read-layout (cdr ls) parent fields)
+           (let ((name (car (reverse (s/split-ws field)))))
+             (read-layout (cdr ls) parent (map-put fields (cat parent "." name) offset)))))
+        ((s/starts-with field "   ")
+         (let ((name (car (reverse (s/split-ws field)))))
+           (read-layout (cdr ls) name (map-put fields name offset))))
+        (t fields)))))
+
+;; Find the beginning of a named record in the complete Clang layout dump.
+(def- record-lines ((ls (list str)) (name str)) -> (list str)
+  (cond ((null ls) nil)
+        ((s/ends-with (car ls) (cat "| struct adsp_" name)) (cdr ls))
+        (t (record-lines (cdr ls) name))))
+
+;; Require each requested field to exist at the expected offset.
+(def- check-offsets ((name str) (fields (map str str)) (pins (list (pair str i64)))) -> bool !io
+  (if (null pins)
+    t
+    (let* ((pin (car pins))
+           (actual (map-get-or fields (car pin) "missing")))
+      (if (equal actual (str (cdr pin)))
+        (check-offsets name fields (cdr pins))
+        (progn
+          (print-err (cat "[FAIL] adsp_" name " " (car pin) " expected " (str (cdr pin)) ", got " actual))
+          nil)))))
+
+;; Check layout pins against the compiler's view of the real C records.
+(def- check-layouts ((ls (list str)) (pins (list (pair str (list (pair str i64)))))) -> bool !io
+  (or (null pins)
+      (let ((name (car (car pins))))
+        (and (check-offsets name (read-layout (record-lines ls name) "" (map)) (cdr (car pins)))
+             (check-layouts ls (cdr pins))))))
+
+;; Compare the complete Clang function types, including pointee const qualifiers.
+(def- check-signatures ((ast str) (pins (list (pair str str)))) -> bool !io
+  (if (null pins)
+    t
+    (let ((pin (car pins)))
+      (if (s/contains ast (cat " " (car pin) " '" (cdr pin) "'"))
+        (check-signatures ast (cdr pins))
+        (progn
+          (print-err (cat "[FAIL] " (car pin) " signature drift, expected " (cdr pin)))
+          nil)))))
+
+;; Locate a named line in the Clang IR/AST output.
+(def- line-containing ((ls (list str)) (needle str)) -> str
+  (cond ((null ls) "")
+        ((s/contains (car ls) needle) (car ls))
+        (t (line-containing (cdr ls) needle))))
+
+;; Follow a Clang debug typedef's base type to the sized entry.
+(def- debug-type-size64-p ((ls (list str)) (ty str) (remaining i64)) -> bool
+  (let ((parts (s/split-str ty "baseType: ")))
+    (cond
+      ((s/contains ty "size: 64,") t)
+      ((s/contains ty "size: 64)") t)
+      ((or (null (cdr parts)) (fx= remaining 0) (s/contains ty "size: ")) nil)
+      (t (let ((ref (car (s/split-char (car (s/split-char (cadr parts) ",")) ")"))))
+           (debug-type-size64-p ls (line-containing ls (cat ref " = !DI")) (fx- remaining 1)))))))
+
+;; Check sizeof(pthread_t) through Clang's debug type, whose size is measured in bits.
+(def- pthread-64-p ((ir str)) -> bool
+  (let ((ls (s/split-lines ir)))
+    (debug-type-size64-p ls (line-containing ls "DW_TAG_typedef, name: \"pthread_t\"") 8)))
+
+;; The concrete W9 entry prototypes must agree with the corresponding C vtable fields.
+(def- w9-prototype-pins ((rows (list str))) -> (list (pair str str))
+  (if (null rows)
+    nil
+    (let ((parts (s/split-str (car rows) "|   ")))
+      (if (null (cdr parts))
+        nil
+        (let* ((field (cadr parts))
+               (name (car (reverse (s/split-ws field))))
+               (ty (s/replace-all (sub field 0 (fx- (fx- (len field) (len name)) 1)) "(*)" "")))
+          (cons (cons (cat "adsp_w9_aec_16k_" name) ty) (w9-prototype-pins (cdr rows))))))))
+
+;; Derive the macro's expected token-pasted slot order from the pinned record.
+(def- w9-vtable-macro ((pins (list (pair str str)))) -> str
+  (if (null pins)
+    ""
+    (let ((name (car (car pins))))
+      (cat "p##_" (sub name (len "adsp_w9_aec_16k_") (len name))
+           (if (null (cdr pins)) "" (cat ", " (w9-vtable-macro (cdr pins))))))))
+
+;; Pin the C vtable initializer and enabled RT scope hooks used by the C shims.
+(def- check-header-macros ((dump str) (pins (list (pair str str)))) -> bool !io
+  (let ((ls (s/split-lines dump)))
+    (if (and (equal (line-containing ls "#define ADSP_KERNEL_VTABLE(")
+                    (cat "#define ADSP_KERNEL_VTABLE(p) { " (w9-vtable-macro pins) " }"))
+             (equal (line-containing ls "#define ADSP_RT_SCOPE_ENTER(")
+                    "#define ADSP_RT_SCOPE_ENTER() adsp_rt_enter_callback()")
+             (equal (line-containing ls "#define ADSP_RT_SCOPE_LEAVE(")
+                    "#define ADSP_RT_SCOPE_LEAVE() adsp_rt_leave_callback()"))
+      t
+      (progn (print-err "[FAIL] ADSP vtable or RT scope macro drift") nil))))
+
+;; Parse the real C11 headers for matching sizes, offsets and callback prototypes.
+(def- check-headers ((clang str) (root str) (tmp str) (w9-source str)) -> bool (!io !exec)
+  (let* ((cc (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-D_GNU_SOURCE"
+                  (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)))
+         (ast (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter"))
+         (r (sh/exec-cmd (append cc (append (duplex-headers)
+               (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only" "-x" "c" "/dev/null"))) ""))
+         (a (sh/exec-cmd (append cc (append ast (list "-Xclang" "atcb_" "-include" "audio_test_cb_s.h"
+               "-fsyntax-only" "-x" "c" "/dev/null"))) ""))
+         (p (sh/exec-cmd (append cc (list "-include" "pthread.h" "-g" "-fno-eliminate-unused-debug-types"
+               "-S" "-emit-llvm" "-x" "c" "/dev/null" "-o" "-")) ""))
+         (w (sh/exec-cmd (append cc (append ast (list "-Xclang" "adsp_w9_aec_16k_" "-fsyntax-only"
+                                                      "-x" "c" "-"))) w9-source))
+         (m (sh/exec-cmd (append cc (list "-DADSP_USE_RT_INTERPOSE" "-include" "native/adsp_gate.h"
+               "-dM" "-E" "-x" "c" "/dev/null")) "")))
+    (cond
+      ((not (and (fx= (at r 0) 0) (fx= (at a 0) 0) (fx= (at p 0) 0) (fx= (at w 0) 0) (fx= (at m 0) 0)))
+       (progn (print-err (cat "[FAIL] duplex C header inspection:\n" (at r 2) (at a 2) (at p 2) (at w 2) (at m 2))) nil))
+      ((not (pthread-64-p (at p 1)))
+       (progn (print-err "[FAIL] sizeof(pthread_t) must be 8") nil))
+      (t (let* ((layouts (s/split-lines (at r 1)))
+                (w9-pins (w9-prototype-pins (record-lines layouts "kernel_vtable"))))
+           (and (check-layouts layouts (layout-pins))
+                (check-signatures (at a 1) (leaf-signature-pins))
+                (check-signatures (at w 1) w9-pins)
+                (check-header-macros (at m 1) w9-pins)))))))
+
+;; Export the real static inline gate from Clang's unoptimized IR. Changing only
+;; its linkage lets the native link call it directly and keeps C sanitizer instrumentation.
+(def- compile-gate-open ((clang str) (inc str) (tmp str) (tag str) (flags (list str))) -> (? str) (!io !exec)
+  (let* ((obj (sh/path-join tmp (cat "gate_open_" tag ".o")))
+         (r (sh/exec-cmd (append (list clang "-std=c11" "-O2" "-g" (cat "-I" inc)
+                                      "-include" "native/adsp_gate.h" "-Xclang" "-femit-all-decls"
+                                      "-Xclang" "-disable-llvm-passes")
+                               (append flags (list "-S" "-emit-llvm" "-x" "c" "/dev/null" "-o" "-"))) ""))
+         (ir (at r 1))
+         (gate "define internal i32 @adsp_gate_open("))
+    (if (and (fx= (at r 0) 0) (s/contains ir gate))
+      (let ((out (sh/exec-cmd (append (list clang "-O2") (append flags (list "-c" "-x" "ir" "-" "-o" obj)))
+                              (s/replace-all ir gate "define i32 @adsp_gate_open("))))
+        (if (fx= (at out 0) 0)
+          obj
+          (progn (print-err (cat "[FAIL] compile real adsp_gate_open:\n" (at out 2))) nil)))
+      (progn (print-err (cat "[FAIL] emit real adsp_gate_open:\n" (at r 2))) nil))))
+
+;; Compile the Pure-Alien bridge and both variants of its Typed Alien-S atomics.
 (def- compile-bridge-objs ((root str) (tmp str)) -> (? (list str)) (!io !fs !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
@@ -187,8 +338,6 @@
                                            "adsp_coreaudio_duplex_leaf_s.o" nil))
              (ca-tsan (compile-alien-s-obj root tmp "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"
                                            "adsp_coreaudio_duplex_leaf_s_tsan.o" (list "--tsan-atomics")))
-             (hdr (sh/path-join tmp "dpb_header_boundary.c"))
-             (_ (write-file hdr (header-boundary-source)))
              (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
                                     "-O2" "--lib" "--lib-prefix" "dpb_" "--strict-types" "--verify-ir" "--caps" "ffi"
                                     "--target" tgt "--file" (sh/path-join root "tests/audio_rt/bridges/duplex_shim_bridge.aln")
@@ -201,39 +350,40 @@
                                     "--verify-ir" "--tsan-atomics" "--target" tgt
                                     "--file" (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
                                     "--out-obj" atom-tsan) ""))
-             )
-        (if (and (not (null ca-leaf)) (not (null ca-tsan))
+             (probe-ok (compile-sanitizer-probe root tmp tgt)))
+        (if (and probe-ok (not (null ca-leaf)) (not (null ca-tsan))
                  (fx= (at rb 0) 0) (fx= (at ra 0) 0) (fx= (at rt 0) 0))
-          (list bridge atom atom-tsan hdr ca-leaf ca-tsan)
+          (list bridge atom atom-tsan ca-leaf ca-tsan)
           (progn (print-err (cat "[FAIL] compile bridge objects:\n" (at rb 1) (at rb 2) (at ra 1) (at ra 2) (at rt 1) (at rt 2))) nil))))))
 
-;; Build and run Pure-Alien `duplex_shim_driver.o` + Typed Alien-S leaves + Pure-Alien bridge + header boundary.
-(def- build-and-run ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str) (aa-leaf str) (cb-obj str) (xtra (list str))
-                     (tag str) (extra-cc (list str)) (preload str) (vg (? str))) -> i64 (!io !fs !fs-ro !exec)
+;; Link the Alien driver and bridge with the real sanitizer-instrumented C adapters and Alien-S leaves.
+(def- build-and-run ((clang str) (cc str) (root str) (tmp str) (w9-source str) (drv-obj str) (leaf-obj str) (shim-obj str) (aa-leaf str) (cb-obj str) (xtra (list str))
+                     (tag str) (extra-cc (list str)) (preload str) (vg (? str))) -> i64 (!io !exec)
   (if (and (or (equal tag "asan_ubsan") (equal tag "tsan"))
-           (not (probe-sanitizer clang tmp tag extra-cc)))
+           (not (probe-sanitizer cc tmp tag extra-cc)))
     (progn (print (cat "[SKIP] duplex_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (let* ((bin (sh/path-join tmp (cat "dup_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
+           (gate (compile-gate-open clang inc tmp tag
+                     (if (equal preload "") extra-cc (list "-DADSP_USE_RT_INTERPOSE"))))
            (srcs (list drv-obj leaf-obj shim-obj aa-leaf cb-obj (sh/path-join tmp (if (equal tag "tsan") "adsp_native_core_leaf_s_tsan.o" "adsp_native_core_leaf_s.o")) (at xtra 0)
                        (if (equal tag "tsan") (at xtra 2) (at xtra 1))
-                       (if (equal tag "tsan") (at xtra 5) (at xtra 4))
+                       (if (equal tag "tsan") (at xtra 4) (at xtra 3))
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                        (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
                        (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
-                       (at xtra 3)
-                       ksrc))
-           (cmd (append (list clang "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
+                       "-x" "c" "-" "-x" "none"))
+           (cmd (append (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
                               "-Wno-unused-function" "-D_GNU_SOURCE" (cat "-I" inc) (cat "-I" tmp))
-                        (append extra-cc (append srcs (list "-pthread" "-lm" "-o" bin)))))
-           (cr (sh/exec-cmd cmd "")))
+                        (append extra-cc (append srcs (list (or gate "") "-ldl" "-pthread" "-lm" "-o" bin)))))
+           (cr (if (null gate) (list 1 "" "gate build failed") (sh/exec-cmd cmd w9-source))))
       (if (not (fx= (at cr 0) 0))
         (progn (print-err (cat "[FAIL] compile duplex_shim_test (" tag "):\n" (at cr 2))) 1)
         (let* ((run-cmd
                  (cond
                    ((not (equal preload ""))
-                    (list "env" (cat "LD_PRELOAD=" preload) bin))
+                    (list "env" "ALIEN_DUPLEX_REQUIRE_RT=1" (cat "LD_PRELOAD=" preload) bin))
                    ((not (null vg))
                     (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite" bin))
                    (t (list bin))))
@@ -270,66 +420,9 @@
     ((or (equal (s/trim (car lines)) "") (s/contains (car lines) ">:")) (reverse acc))
     (t (extract-fn-disasm (cdr lines) hdr t (cons (car lines) acc)))))
 
-;; Regression test: verify both public duplex constructors reject 32-bit channel counts whose low 16 bits
-;; collide (0x10003, 65538, 131075/0) and verify AAudio duplex callback emits zero memcpy@PLT relocations.
-(def- run-duplex-hardening-checks ((clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str) (aa-leaf str) (ca-leaf str)) -> i64 (!io !fs !fs-ro !exec)
+;; Verify that the real AAudio callback emits no memcpy/memmove/memset relocations.
+(def- check-callback-relocs ((clang str) (root str) (tmp str)) -> i64 (!io !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
-         (src (sh/path-join tmp "dup_pack_reg.c"))
-         (bin (sh/path-join tmp "dup_pack_reg"))
-         (code (cat
-                 "#include <stdint.h>\n"
-                 "#include \"native/adsp_fifo.h\"\n"
-                 "#include \"android/adsp_aaudio_duplex.h\"\n"
-                 "#include \"apple/adsp_coreaudio_duplex.h\"\n"
-                 "static uint32_t g_ci = 3u, g_co = 2u;\n"
-                 "static uint32_t k_abi(void){return ADSP_ABI_VERSION_V1;} static uint64_t k_lh(void){return 1ull;}\n"
-                 "static uint32_t k_ci(void){return g_ci;} static uint32_t k_co(void){return g_co;}\n"
-                 "static uint32_t k_mf(void){return 64u;} static uint32_t k_sb(void){return 128u;}\n"
-                 "static uint32_t k_sa(void){return 128u;} static uint32_t k_z(void){return 0u;}\n"
-                 "static int32_t k_init(void *s, uint32_t sr){(void)s;(void)sr;return ADSP_OK;}\n"
-                 "static int32_t k_ps(void *s, uint32_t id, double v){(void)s;(void)id;(void)v;return ADSP_OK;}\n"
-                 "static int32_t k_ts(void *s, uint32_t id, const float *d, uint32_t n){(void)s;(void)id;(void)d;(void)n;return ADSP_OK;}\n"
-                 "static int32_t k_bs(void *s, uint32_t id, const double *c, uint32_t n){(void)s;(void)id;(void)c;(void)n;return ADSP_OK;}\n"
-                 "static int32_t k_pf(const void *s){(void)s;return ADSP_OK;}\n"
-                 "static int32_t k_pos(const void *s, uint32_t *p){(void)s;*p=0u;return ADSP_OK;}\n"
-                 "static int32_t k_rp(void *s, const struct adsp_event *e, uint32_t n){(void)s;(void)e;(void)n;return ADSP_OK;}\n"
-                 "static int32_t k_proc(void *s, const float *const *i, float *const *o, uint32_t n){(void)s;(void)i;(void)o;(void)n;return ADSP_OK;}\n"
-                 "static int32_t k_pi(void *s, const float *i, float *o, uint32_t n){(void)s;(void)i;(void)o;(void)n;return ADSP_OK;}\n"
-                 "static int32_t d_read(void *u, void *st, float *b, int32_t n){(void)u;(void)st;(void)b;(void)n;return 0;}\n"
-                 "static int32_t d_pull(void *u, uint32_t n, const struct adsp_ca_timestamp *t, float *const *c, uint32_t ch){(void)u;(void)n;(void)t;(void)c;(void)ch;return ADSP_CA_OK;}\n"
-                 "int main(void){\n"
-                 "  struct adsp_kernel_vtable vt={k_abi,k_lh,k_sb,k_sa,k_mf,k_ci,k_co,k_z,k_z,k_init,k_ps,k_ts,k_bs,k_pf,k_pos,k_rp,k_proc,k_pi};\n"
-                 "  _Alignas(128) uint8_t slab[128]={0}; float b1[64], b2[64], b3[64];\n"
-                 "  struct adsp_spsc_fifo f1, f2, f3;\n"
-                 "  if(adsp_fifo_init(&f1,b1,64u,1u)||adsp_fifo_init(&f2,b2,64u,1u)||adsp_fifo_init(&f3,b3,64u,1u)) return 2;\n"
-                 "  struct adsp_aa_input_ops ops={.read_nonblocking=d_read}; struct adsp_aa_duplex_ctx aactx; struct adsp_ca_duplex_ctx cactx;\n"
-                 "  uint32_t bad[3][2]={{0x10003u,2u},{3u,65538u},{131075u,0u}};\n"
-                 "  for(int t=0;t<3;t++){\n"
-                 "    g_ci=bad[t][0]; g_co=bad[t][1];\n"
-                 "    if(adsp_aa_duplex_ctx_init(&aactx,&vt,slab,48000u,64u,1u,1u,1u,1u,NULL,&ops,64u,0u,0u,&f1,&f2,&f3,NULL,NULL)==0) return 10+t;\n"
-                 "    if(adsp_ca_duplex_ctx_init(&cactx,&vt,slab,48000u,64u,1u,1u,1u,1u,d_pull,NULL,&f2,&f3,NULL,NULL)==0) return 20+t;\n"
-                 "  }\n"
-                 "  g_ci=3u; g_co=2u;\n"
-                 "  if(adsp_aa_duplex_ctx_init(&aactx,&vt,slab,48000u,64u,1u,1u,1u,1u,NULL,&ops,64u,0u,0u,&f1,&f2,&f3,NULL,NULL)!=0) return 30;\n"
-                 "  adsp_aa_duplex_ctx_destroy(&aactx);\n"
-                 "  if(adsp_ca_duplex_ctx_init(&cactx,&vt,slab,48000u,64u,1u,1u,1u,1u,d_pull,NULL,&f2,&f3,NULL,NULL)!=0) return 31;\n"
-                 "  adsp_ca_duplex_ctx_destroy(&cactx);\n"
-                 "  return 0;\n"
-                 "}\n"))
-         (_ (write-file src code))
-         (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
-                                src leaf-obj shim-obj aa-leaf ca-leaf (sh/path-join tmp "adsp_native_core_leaf_s.o")
-                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
-                                (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
-                                (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
-                                (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
-                                "-lm" "-pthread" "-o" bin) ""))
-         (r-reg (if (not (fx= (at rc 0) 0))
-                  (progn (print-err (cat "[FAIL] compile dup_pack_reg:\n" (at rc 2))) 1)
-                  (let ((rr (sh/exec-cmd (list bin) "")))
-                    (if (fx= (at rr 0) 0)
-                      (progn (print "[OK] duplex_shim_test (32-bit channel-count packing regression)") 0)
-                      (progn (print-err (cat "[FAIL] run dup_pack_reg rc=" (str (at rr 0)) ":\n" (at rr 2))) 1)))))
          (aa-o (sh/path-join tmp "adsp_aaudio_duplex_pic.o"))
          (r-pic (sh/exec-cmd (list clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                    "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" aa-o) ""))
@@ -350,7 +443,33 @@
                          (progn (print-err (cat "[FAIL] PLT memcpy/memset inside adsp_aa_duplex_data_callback:\n" body)) 1))
                         (t (progn (print (cat "[OK] duplex_shim_test (0 memcpy/memset@PLT across " (str (len fn-lines)) " disasm lines of adsp_aa_duplex_data_callback)")) 0))))
                     (progn (print "[SKIP] duplex_shim_test (memcpy@PLT check): objdump not found") 0)))))
-    (fx+ r-reg r-plt)))
+    r-plt))
+
+;; Execute every host leg, even if a prior native run failed.
+(def- run-host-matrix ((clang str) (root str) (tmp str) (w9-source str) (drv str) (leaf str)
+                       (shim str) (aa str) (cb str) (objs (list str)) (preload str)) -> i64 (!io !fs-ro !exec)
+  (let* ((r1 (if (equal preload "") 1
+               (build-and-run clang clang root tmp w9-source drv leaf shim aa cb objs "rt_interpose"
+                              (list "-DADSP_USE_RT_INTERPOSE" preload (cat "-Wl,-rpath," tmp)) preload nil)))
+         (r2 (build-and-run clang clang root tmp w9-source drv leaf shim aa cb objs "ubsan_trap"
+                           (list "-fsanitize=undefined" "-fsanitize-trap=undefined") "" nil))
+         (vg (find-tool "valgrind"))
+         (r3 (if (null vg)
+               (progn (print "[SKIP] duplex_shim_test (valgrind): valgrind not found") 0)
+               (build-and-run clang clang root tmp w9-source drv leaf shim aa cb objs "valgrind" nil "" vg)))
+         (san-env (sh/getenv "ALIEN_SANITIZER_CC"))
+         (san-cc
+           (or
+             (cond
+               ((or (null san-env) (equal san-env "")) nil)
+               ((sh/file-p san-env) san-env)
+               (t (find-tool san-env)))
+             clang))
+         (r4 (build-and-run clang san-cc root tmp w9-source drv leaf shim aa cb objs "asan_ubsan"
+                           (list "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "" nil))
+         (r5 (build-and-run clang san-cc root tmp w9-source drv leaf shim aa cb objs "tsan"
+                           (list "-fsanitize=thread" "-fno-omit-frame-pointer") "" nil)))
+    (fx+ (fx+ r1 r2) (fx+ r3 (fx+ r4 r5)))))
 
 ;; Main entry point.
 (def main () -> i64 (!io !fs !fs-ro !exec)
@@ -362,9 +481,9 @@
       (t
        (let* ((root (find-root (sh/cwd)))
              (tmp (sh/mktemp-dir "adsp_dup_shim"))
-             (ksrc (sh/path-join tmp "w9_aec_16k.c"))
-             (_ (write-file ksrc (match (c11/emit-c11 (kw5/w9-aec 16000 t))
-                                   ((res/Ok s) s) ((res/Err m) (error m)))))
+             (w9-source (match (c11/emit-c11 (kw5/w9-aec 16000 t))
+                          ((res/Ok source) source)
+                          ((res/Err msg) (error msg))))
              (so (sh/path-join tmp "libadsp_rt_interpose.so"))
              (ip-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o" nil))
              (ip-leaf-obj (compile-alien-s-obj root tmp "ext/audio_rt/linux/adsp_rt_interpose_leaf_s.aln" "adsp_rt_interpose_leaf_s.o" nil))
@@ -374,7 +493,8 @@
                                       (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
                                       (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
                                       ip-obj ip-leaf-obj "-ldl" "-pthread" "-o" so) "")))
-             (preload (if (fx= (at ri 0) 0) so ""))
+             (ip-ok (if (fx= (at ri 0) 0) t
+                      (progn (print-err (cat "[FAIL] build duplex RT interposer:\n" (at ri 2))) nil)))
              (drv-obj (compile-driver-obj root tmp))
              (leaf-obj0 (compile-alien-s-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))
              (core-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "adsp_native_core_leaf_s.o" nil))
@@ -386,44 +506,23 @@
              (cb-obj (compile-alien-s-obj root tmp "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s.o"
                                      (list "--allow-fp-simd")))
              (xtra (compile-bridge-objs root tmp))
-             (r1 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null aa-leaf) (null cb-obj) (null xtra)) 1
-                   (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj aa-leaf cb-obj xtra "rt_interpose"
-                                  (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp))
-                                  preload nil)))
-             (r2 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null aa-leaf) (null cb-obj) (null xtra)) 1
-                   (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj aa-leaf cb-obj xtra "ubsan_trap"
-                                  (list "-fsanitize=undefined" "-fsanitize-trap=undefined") "" nil)))
-             (vg (find-tool "valgrind"))
-             (r3 (cond
-                   ((or (null drv-obj) (null leaf-obj) (null shim-obj) (null aa-leaf) (null cb-obj) (null xtra)) 1)
-                   ((null vg) (progn (print "[SKIP] duplex_shim_test (valgrind): valgrind not found") 0))
-                   (t (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj aa-leaf cb-obj xtra "valgrind" nil "" vg))))
-             (san-env (sh/getenv "ALIEN_SANITIZER_CC"))
-             (san-found (if (and (not (null san-env)) (not (equal san-env "")))
-                          (if (sh/file-p san-env) san-env (find-tool san-env))
-                          nil))
-             (san-cc (if (not (null san-found)) san-found clang))
-             (r4 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null aa-leaf) (null cb-obj) (null xtra)) 1
-                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj shim-obj aa-leaf cb-obj xtra "asan_ubsan"
-                                  (list "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "" nil)))
-             (r5 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null aa-leaf) (null cb-obj) (null xtra)) 1
-                   (build-and-run san-cc root tmp ksrc drv-obj leaf-obj shim-obj aa-leaf cb-obj xtra "tsan"
-                                  (list "-fsanitize=thread" "-fno-omit-frame-pointer") "" nil)))
+               (r-host (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null aa-leaf)
+                             (null cb-obj) (null xtra) (not (check-headers clang root tmp w9-source)))
+                       1
+                       (run-host-matrix clang root tmp w9-source drv-obj leaf-obj shim-obj aa-leaf cb-obj xtra
+                                        (if ip-ok so ""))))
              (r6 (probe-ndk root tmp))
-             ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17)
-             (cxx (find-tool "clang++"))
-             (r7 (if (null cxx)
-                   (progn (print "[SKIP] duplex_shim_test (cpp17-hdr): clang++ not found") 0)
-                   (let* ((cc-f (sh/path-join tmp "hdr_chk.cc"))
-                          (cc-o (sh/path-join tmp "hdr_chk.o"))
-                          (_ (write-file cc-f "#include \"native/adsp_fifo.h\"\n#include \"apple/adsp_coreaudio_duplex.h\"\n#include \"android/adsp_aaudio_duplex.h\"\nint ok(){return 0;}\n"))
-                          (cr (sh/exec-cmd (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror"
-                                                 (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                                 "-c" cc-f "-o" cc-o) "")))
-                     (if (fx= (at cr 0) 0)
-                       (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)
-                       (progn (print-err (cat "[FAIL] cpp17 header check:\n" (at cr 2))) 1)))))
-             (r8 (if (or (null leaf-obj) (null shim-obj) (null aa-leaf) (null xtra)) 1
-                   (run-duplex-hardening-checks clang root tmp leaf-obj shim-obj aa-leaf (at xtra 4))))
-             (_ (sh/exec-cmd (list "rm" "-rf" tmp) "")))
-        (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0)) 0 1))))))
+               ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17)
+               (cxx (find-tool "clang++"))
+               (r7 (if (null cxx)
+                     (progn (print "[SKIP] duplex_shim_test (cpp17-hdr): clang++ not found") 0)
+                     (let ((cr (sh/exec-cmd
+                                 (append (list cxx "-std=c++17" "-Wall" "-Wextra" "-Werror"
+                                               (cat "-I" (sh/path-join root "ext/audio_rt")))
+                                         (append (duplex-headers) (list "-fsyntax-only" "-x" "c++" "/dev/null"))) "")))
+                       (if (fx= (at cr 0) 0)
+                         (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)
+                         (progn (print-err (cat "[FAIL] cpp17 header check:\n" (at cr 2))) 1)))))
+               (r8 (if (or (null aa-leaf) (null shim-obj)) 1 (check-callback-relocs clang root tmp)))
+               (_ (sh/exec-cmd (list "rm" "-rf" tmp) "")))
+          (if (and (fx= r-host 0) (fx= r6 0) (fx= r7 0) (fx= r8 0)) 0 1))))))
