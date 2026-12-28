@@ -1,0 +1,939 @@
+;;; ext/ml/rt_aln/engines/engine_rocm.aln -- ROCm/HIP session and checked launch engine for Pure Alien.
+;;;
+;;; This is the runtime that rocm_drv.aln and rocm_c_abi.aln spread across a process singleton, a pre-mapped
+;;; parameter scratch area and a checked C ABI: version and architecture admission, per-device module caches
+;;; with a zero-local-memory rule, capture awareness, memory and stream resources, graphs, hipBLASLt handles,
+;;; and every checked FSM, embedding and serving kernel launch in the C ABI. The interval loan registry and
+;;; the hipBLASLt cache in rocm_loans.aln and rocm_lt_cache.aln stay pure policy producers for callers that
+;;; need them, and this session enforces the part that protects the device directly, which is that tracked
+;;; allocations never overlap and outputs never alias their inputs.
+;;;
+;;; The device sits behind one effect-polymorphic RocmDriver trait. A call carries its operation name, exact
+;;; full-width handles and pointers, small integers, text such as a kernel symbol, a grid, and kernel
+;;; arguments. That keeps effectful closures out of the session and keeps kernel source with the driver, which
+;;; owns its emitter; the engine sends a module id and an architecture and never sees source text. A driver may
+;;; update its own world on each call, but the engine restores the session fields it owns afterward, so a
+;;; driver cannot clear taint or invent a device.
+;;;
+;;; Error handling follows the old code closely. Validation happens before any driver call and preserves its
+;;; order, because callers distinguish invalid dimensions from capacity, alignment and overlap. A non-sticky
+;;; HIP failure is -2 and the session stays usable, while a sticky fatal result taints it, after which every
+;;; operation answers -12 locally and makes no further driver calls. Fork detection does the same with -11.
+;;; Freeing and destroying drain first, and a failed drain releases nothing, because the work that may still
+;;; be touching a buffer is exactly the work whose completion we couldn't confirm.
+;;;
+;;; Two changes are deliberate. Handles and pointers stay exact integers, so addresses at or past 2^62 and
+;;; 2^63 work when their spans fit in 64 bits, where the C ABI refused every non-fixnum pointer. Tracked
+;;; resources also refuse unknown and double-freed handles instead of forwarding them to HIP. The 96-verb
+;;; manifest in engine_rocm_abi registers no wire verbs, since those verbs belong to other modules.
+
+(module engine_rocm
+  (import engine_rocm_abi :as a)
+  (export RocmCall make-rocmcall rocmcall-op rocmcall-x rocmcall-y rocmcall-z rocmcall-n rocmcall-m
+          rocmcall-text rocmcall-grid rocmcall-args rocmcall-widths rocmcall-with-op rocmcall-with-x rocmcall-with-y
+          rocmcall-with-z rocmcall-with-n rocmcall-with-m rocmcall-with-text rocmcall-with-grid
+          rocmcall-with-args RocmRet make-rocmret rocmret-rc rocmret-handle rocmret-n rocmret-m
+          rocmret-text rocm-ret RocmDev rocmdev-dev rocmdev-arch rocmdev-warp rocmdev-mods rocmdev-fns
+          RocmAlloc rocmalloc-ptr rocmalloc-nbytes RocmRes rocmres-kind rocmres-handle RocmSession
+          rocmsession-world rocmsession-pid rocmsession-id rocmsession-forked rocmsession-tainted rocmsession-versions
+          rocmsession-inited rocmsession-devices rocmsession-allocs rocmsession-resources
+          rocmsession-with-world RocmAns rocmans-rc rocmans-handle rocmans-n rocmans-session
+          rocm-session-new rocm-session-next rocm-enter RocmDriver rocm-drv-call rocm-init-device rocm-dev-arch
+          rocm-dev-warp rocm-ensure-module rocm-cached-fn rocm-thread-is-capturing rocm-malloc
+          rocm-free rocm-memcpy rocm-memset rocm-device-sync rocm-stream-create rocm-stream-destroy
+          rocm-stream-sync rocm-event-create rocm-event-record rocm-event-sync rocm-event-elapsed
+          rocm-event-destroy rocm-capture-begin rocm-capture-end rocm-graph-instantiate
+          rocm-graph-launch rocm-graph-exec-destroy rocm-graph-destroy rocm-hlt-create
+          rocm-hlt-version rocm-hlt-destroy rocm-close rocm-fsm-mask-fp32 rocm-fsm-mask-fp16
+          rocm-fsm-mask-bf16 rocm-fsm-argmax-fp16 rocm-embed-rmsnorm rocm-embed-flash rocm-embed-pool
+          rocm-serve-embed-lookup rocm-serve-rmsnorm rocm-serve-gemv rocm-serve-decode-attn
+          rocm-verb-names rocm-registry-owner)
+
+  ;; One driver operation. x, y and z carry handles or pointers, n and m carry small integers, and args are
+  ;; kernel parameters in ABI order, with widths in bytes and the original pointer bits intact.
+  (struct RocmCall (op str) (x int) (y int) (z int) (n i64) (m i64) (text str) (grid (list i64))
+          (args (list int)) (widths (list i64)))
+  ;; Driver answer: raw HIP result, an optional handle, two small integers and optional text.
+  (struct RocmRet (rc i64) (handle int) (n i64) (m i64) (text str))
+  ;; A driver answer with only a result.
+  (def rocm-ret ((rc i64)) -> RocmRet (make-rocmret rc 0 0 0 ""))
+  ;; A device owns loaded modules and failed-load modules awaiting safe cleanup, not launchable functions.
+  (struct RocmDev (dev i64) (arch str) (warp i64) (mods (list int)) (fns (list int)) (pending (list int)))
+  ;; Tracked device allocation.
+  (struct RocmAlloc (ptr int) (nbytes int))
+  ;; Public capability and its exact driver-side handle. Kind is checked before unwrapping it.
+  (struct RocmRes (kind str) (handle int) (raw int))
+  ;; The session owner supplies monotonically increasing IDs; the engine never recycles a resource serial.
+  (struct (RocmSession w)
+    (world w) (pid i64) (id int) (next i64) (closed bool) (forked bool) (tainted bool)
+    (versions bool) (inited bool) (devices (list RocmDev)) (allocs (list RocmAlloc)) (resources (list RocmRes))
+    (images (list int)))
+  ;; Uniform operation answer.
+  (struct (RocmAns w) (rc i64) (handle int) (n i64) (session (RocmSession w)))
+  ;; IDs occupy the high 30 bits of the opaque capability. Invalid IDs produce locally refused sessions.
+  (def (rocm-session-new w) ((world w) (pid i64) (id int)) -> (RocmSession w)
+    (make-rocmsession world pid id 1 (or (<= id 0) (>= id 1073741824)) nil nil nil nil nil nil nil nil))
+  ;; Rotate only a valid closed session, never recycling its generation or accepting wraparound.
+  (def (rocm-session-next w) ((x (RocmSession w)) (pid i64)) -> (RocmSession w)
+    (let ((id (rocmsession-id x)))
+      (if (and (rocmsession-closed x) (> id 0) (< id 1073741823))
+        (rocm-session-new (rocmsession-world x) pid (+ id 1))
+        (rocm-session-new (rocmsession-world x) pid 0))))
+  ;; Answer constructor.
+  (def- (ans w) ((rc i64) (x (RocmSession w))) -> (RocmAns w) (make-rocmans rc 0 0 x))
+  ;; Answer with a handle.
+  (def- (ans-h w) ((rc i64) (h int) (x (RocmSession w))) -> (RocmAns w) (make-rocmans rc h 0 x))
+  ;; Answer with a small integer.
+  (def- (ans-n w) ((rc i64) (n i64) (x (RocmSession w))) -> (RocmAns w) (make-rocmans rc 0 n x))
+
+  ;; The device boundary. Implementations dispatch on the operation name and return raw HIP results, except
+  ;; compile, whose result is already a ROCm status because compiler and allocation failures aren't HIP codes.
+  (trait (RocmDriver w !e)
+    (rocm-drv-call ((world w) (x (RocmSession w)) (c RocmCall))
+                   -> (pair RocmRet (RocmSession w)) !e))
+
+  ;; Empty call for an operation, ready for field updates.
+  (def- mk ((op str)) -> RocmCall (make-rocmcall op 0 0 0 0 0 "" nil nil nil))
+  ;; Session with taint set.
+  (def- (taint w) ((x (RocmSession w))) -> (RocmSession w) (rocmsession-with-tainted x t))
+  ;; One driver call with session identity restored and sticky taint latched. Only the world may change.
+  (def- (drv w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (c RocmCall)) -> (pair RocmRet (RocmSession w)) !e
+    (if (rocmsession-tainted x) (cons (rocm-ret 700) x)
+      (let* ((r (rocm-drv-call (rocmsession-world x) x c)) (ret (car r))
+             (x1 (rocmsession-with-world x (rocmsession-world (cdr r))))
+             (op (rocmcall-op c)) (rc (rocmret-rc ret))
+             (fatal (cond ((equal op "compile") (fx= rc -12))
+                          ((or (equal op "hiprtc-version") (equal op "free-image")) nil)
+                          (t (a/rocm-sticky-fatal rc)))))
+        (cons ret (if fatal (taint x1) x1)))))
+  ;; A driver call that a condition may make unnecessary, typed so the compiler doesn't have to infer the
+  ;; session through a branch.
+  (def- (drv-unless w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (skip bool) (c RocmCall)) -> (pair RocmRet (RocmSession w)) !e
+    (if skip (cons (rocm-ret 0) x) (drv x c)))
+  ;; Entry refusal, or nil when work may proceed. Fork wins over taint, as it did in rocm-check-entry.
+  (def- (blocked w) ((x (RocmSession w))) -> (? i64)
+    (cond ((rocmsession-forked x) -11) ((rocmsession-tainted x) -12) ((rocmsession-closed x) -1) (t nil)))
+  ;; Records the current process id at an API boundary. A changed id forks the session permanently.
+  (def (rocm-enter w) ((x (RocmSession w)) (pid i64)) -> (RocmAns w)
+    (if (fx= pid (rocmsession-pid x))
+      (let ((b (blocked x))) (ans (if (null b) 0 b) x))
+      (ans -11 (rocmsession-with-forked x t))))
+
+  ;; ---- session bookkeeping ----
+
+  ;; n zero handles.
+  (def- zeros ((n i64)) -> (list int) (if (fx<= n 0) nil (cons 0 (zeros (fx- n 1)))))
+  ;; Handles with index i replaced.
+  (def- replace-at ((xs (list int)) (i i64) (v int)) -> (list int)
+    (cond ((null xs) nil) ((fx<= i 0) (cons v (cdr xs)))
+          (t (cons (car xs) (replace-at (cdr xs) (fx- i 1) v)))))
+  ;; Several slots replaced from a base index.
+  (def- replace-many ((xs (list int)) (i i64) (vs (list int))) -> (list int)
+    (if (null vs) xs (replace-many (replace-at xs i (car vs)) (fx+ i 1) (cdr vs))))
+  ;; Handle at an index, or 0 outside the list.
+  (def- at-int ((xs (list int)) (i i64)) -> int
+    (cond ((null xs) 0) ((fx<= i 0) (car xs)) (t (at-int (cdr xs) (fx- i 1)))))
+  ;; Initialized device by id.
+  (def- dev-of ((xs (list RocmDev)) (dev i64)) -> (? RocmDev)
+    (cond ((null xs) nil) ((fx= (rocmdev-dev (car xs)) dev) (car xs)) (t (dev-of (cdr xs) dev))))
+  ;; Devices with one entry replaced or appended.
+  (def- put-dev ((xs (list RocmDev)) (d RocmDev)) -> (list RocmDev)
+    (cond ((null xs) (list d)) ((fx= (rocmdev-dev (car xs)) (rocmdev-dev d)) (cons d (cdr xs)))
+          (t (cons (car xs) (put-dev (cdr xs) d)))))
+  ;; Session with device d stored.
+  (def- (with-dev w) ((x (RocmSession w)) (d RocmDev)) -> (RocmSession w)
+    (rocmsession-with-devices x (put-dev (rocmsession-devices x) d)))
+  ;; Cached architecture, or empty for a device this session never initialized.
+  (def (rocm-dev-arch w) ((x (RocmSession w)) (dev i64)) -> str
+    (let ((d (dev-of (rocmsession-devices x) dev))) (if (null d) "" (rocmdev-arch d))))
+  ;; Cached wavefront width, or 0.
+  (def (rocm-dev-warp w) ((x (RocmSession w)) (dev i64)) -> i64
+    (let ((d (dev-of (rocmsession-devices x) dev))) (if (null d) 0 (rocmdev-warp d))))
+  ;; Cached function handle for a slot, or 0.
+  (def (rocm-cached-fn w) ((x (RocmSession w)) (dev i64) (slot i64)) -> int
+    (let ((d (dev-of (rocmsession-devices x) dev)))
+      (if (or (null d) (fx< slot 0) (fx>= slot 20)) 0 (at-int (rocmdev-fns d) slot))))
+
+  ;; ---- initialization ----
+
+  ;; Version admission once per session. A HIP version failure is unsupported unless it's sticky, and the
+  ;; hipRTC check follows the old order.
+  (def- (check-versions w !e :where (RocmDriver w !e)) ((x (RocmSession w))) -> (RocmAns w) !e
+    (if (rocmsession-versions x)
+      (ans 0 x)
+      (let* ((r (drv x (mk "hip-version"))) (ret (car r)) (x1 (cdr r)))
+        (cond
+          ((not (fx= (rocmret-rc ret) 0))
+           (ans (if (a/rocm-sticky-fatal (rocmret-rc ret)) -12 -6) x1))
+          ((not (a/rocm-hip-ver-ok (rocmret-n ret))) (ans -6 x1))
+          (t (let* ((r2 (drv x1 (mk "hiprtc-version"))) (ret2 (car r2)))
+               (if (or (not (fx= (rocmret-rc ret2) 0))
+                       (not (a/rocm-hiprtc-ver-ok (rocmret-n ret2) (rocmret-m ret2))))
+                 (ans -6 (cdr r2))
+                 (ans 0 (rocmsession-with-versions (cdr r2) t)))))))))
+  ;; hipInit once, then device count and properties for dev.
+  (def- (init-probe w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (dev i64)) -> (RocmAns w) !e
+    (let ((r (drv-unless x (rocmsession-inited x) (mk "hip-init"))))
+      (if (not (fx= (rocmret-rc (car r)) 0))
+        (ans (if (rocmsession-tainted (cdr r)) -12 -7) (cdr r))
+        (let* ((c (drv (rocmsession-with-inited (cdr r) t) (mk "device-count"))) (cret (car c)) (x2 (cdr c)))
+          (cond
+            ((not (fx= (rocmret-rc cret) 0)) (ans (a/rocm-hip-status (rocmret-rc cret)) x2))
+            ((fx>= dev (rocmret-n cret)) (ans -1 x2))
+            (t (let* ((p (drv x2 (rocmcall-with-n (mk "device-props") dev))) (pret (car p))
+                      (arch (a/rocm-arch-base (rocmret-text pret))))
+                 (cond
+                   ((not (fx= (rocmret-rc pret) 0)) (ans (a/rocm-hip-status (rocmret-rc pret)) (cdr p)))
+                   ((or (not (a/rocm-arch-admitted (rocmret-text pret) (rocmret-n pret)))
+                        (fx= (len arch) 0) (fx>= (len arch) 64))
+                    (ans -6 (cdr p)))
+                   (t (ans 0 (with-dev (cdr p)
+                                       (make-rocmdev dev arch (rocmret-n pret) (zeros 4) (zeros 20) nil))))))))))))
+  ;; Initializes a device. An initialized device answers locally, with no driver traffic at all.
+  (def (rocm-init-device w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (dev i64)) -> (RocmAns w) !e
+    (let ((b (blocked x)))
+      (cond
+        ((not (null b)) (ans b x))
+        ((or (fx< dev 0) (fx>= dev 8)) (ans -1 x))
+        ((not (null (dev-of (rocmsession-devices x) dev))) (ans 0 x))
+        (t (let ((v (check-versions x)))
+             (if (fx= (rocmans-rc v) 0) (init-probe (rocmans-session v) dev) v))))))
+
+  ;; Look up a capability under its kind and return the exact driver identity, never a truncated fixnum.
+  (def- raw-res ((xs (list RocmRes)) (kind str) (h int)) -> (? int)
+    (cond ((null xs) nil)
+          ((and (= (rocmres-handle (car xs)) h) (equal (rocmres-kind (car xs)) kind)) (rocmres-raw (car xs)))
+          (t (raw-res (cdr xs) kind h))))
+  ;; The default stream is only accepted by operations whose HIP ABI defines it.
+  (def- (raw-stream w) ((x (RocmSession w)) (s int)) -> (? int)
+    (if (= s 0) 0 (raw-res (rocmsession-resources x) "stream" s)))
+  ;; Capture status of a raw stream as (status-or-error . session), using the HIP capture tags.
+  (def- (capture-status w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (stream int)) -> (pair i64 (RocmSession w)) !e
+    (let* ((r (drv x (rocmcall-with-x (mk "stream-capturing") stream))) (ret (car r)))
+      (cons (cond ((not (fx= (rocmret-rc ret) 0)) (a/rocm-hip-status (rocmret-rc ret)))
+                  ((or (fx= (rocmret-n ret) 0) (fx= (rocmret-n ret) 1)) (rocmret-n ret))
+                  (t -14)) (cdr r))))
+  ;; 1 while a stream captures, 0 when it doesn't, and -14 once capture was invalidated.
+  (def (rocm-thread-is-capturing w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (stream int)) -> (RocmAns w) !e
+    (let ((b (blocked x)) (raw (raw-stream x stream)))
+      (cond
+        ((not (null b)) (ans b x))
+        ((null raw) (ans -1 x))
+        (t (let ((r (capture-status x raw)))
+             (cond ((fx< (car r) 0) (ans (car r) (cdr r)))
+                   ((fx= (car r) 0) (ans-n 0 0 (cdr r)))
+                   ((fx= (car r) 1) (ans-n 0 1 (cdr r)))
+                   (t (ans -14 (cdr r)))))))))
+
+  ;; ---- modules ----
+
+  ;; Kernels of a loaded module, checked one by one. A missing symbol, a zero handle or any local memory
+  ;; fails the whole module, so a cache entry always means every kernel was verified.
+  (def- (verify-kernels w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (mod int) (names (list str)) (acc (list int)))
+      -> (pair i64 (pair (list int) (RocmSession w))) !e
+    (if (null names)
+      (cons 0 (cons (reverse acc) x))
+      (let* ((r (drv x (rocmcall-with-text (rocmcall-with-x (mk "module-function") mod) (car names))))
+             (ret (car r)) (x1 (cdr r)))
+        (cond
+          ((not (fx= (rocmret-rc ret) 0)) (cons (a/rocm-hip-status (rocmret-rc ret)) (cons nil x1)))
+          ((not (a/rocm-handle-ok (rocmret-handle ret))) (cons -2 (cons nil x1)))
+          (t (let* ((s (drv x1 (rocmcall-with-x (mk "func-local-size") (rocmret-handle ret))))
+                    (sret (car s)))
+               (cond
+                 ((not (fx= (rocmret-rc sret) 0))
+                  (cons (a/rocm-hip-status (rocmret-rc sret)) (cons nil (cdr s))))
+                 ((not (fx= (rocmret-n sret) 0)) (cons -13 (cons nil (cdr s))))
+                 (t (verify-kernels (cdr s) mod (cdr names)
+                                    (cons (rocmret-handle ret) acc))))))))))
+  ;; Keep failed cleanup out of the function cache without abandoning a native module on ordinary errors.
+  (def- (keep-pending w) ((x (RocmSession w)) (dev i64) (mod int)) -> (RocmSession w)
+    (let ((d (dev-of (rocmsession-devices x) dev)))
+      (if (or (= mod 0) (null d)) x
+        (with-dev x (rocmdev-with-pending d (cons mod (rocmdev-pending d)))))))
+  ;; Cleanup may latch poison but may neither replace the causal error nor call HIP after poisoning.
+  (def- (unload-after w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (dev i64) (mod int) (rc i64)) -> (pair i64 (RocmSession w)) !e
+    (if (rocmsession-tainted x) (cons rc (keep-pending x dev mod))
+      (let* ((d (drain-live x)) (x1 (rocmans-session d)))
+        (if (not (fx= (rocmans-rc d) 0)) (cons rc (keep-pending x1 dev mod))
+          (let ((r (simple x1 (rocmcall-with-x (mk "module-unload") mod))))
+            (cons rc (if (fx= (rocmans-rc r) 0) (rocmans-session r)
+                       (keep-pending (rocmans-session r) dev mod))))))))
+  ;; A failed or blocked release leaves the host image owned by the session for teardown.
+  (def- (free-image w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (image int)) -> (pair i64 (RocmSession w)) !e
+    (let* ((r (drv x (rocmcall-with-x (mk "free-image") image))) (x1 (cdr r)))
+      (if (fx= (rocmret-rc (car r)) 0) (cons 0 x1)
+        (cons (if (rocmsession-tainted x1) -12 -2)
+              (rocmsession-with-images x1 (cons image (rocmsession-images x1)))))))
+  ;; Restores the previously bound device. Failure taints the session, because later calls would silently
+  ;; run on the wrong device.
+  (def- (restore-dev w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (prev i64) (dev i64)) -> (pair i64 (RocmSession w)) !e
+    (cond
+      ((rocmsession-tainted x) (cons -12 x))
+      ((or (fx< prev 0) (fx= prev dev)) (cons 0 x))
+      (t
+      (let ((r (drv x (rocmcall-with-n (mk "set-device") prev))))
+        (if (fx= (rocmret-rc (car r)) 0) (cons 0 (cdr r)) (cons -12 (taint (cdr r))))))))
+  ;; Loads and verifies image on dev, then restores prev and frees the image on every path.
+  (def- (load-module w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (dev i64) (mod-id i64) (image int) (prev i64)) -> (RocmAns w) !e
+    (let* ((r (drv x (rocmcall-with-x (mk "module-load") image))) (ret (car r)) (x1 (cdr r))
+           (mod (rocmret-handle ret)))
+      (if (or (not (fx= (rocmret-rc ret) 0)) (not (a/rocm-handle-ok mod)))
+        (finish-load x1 dev image prev (if (fx= (rocmret-rc ret) 0) -2 (a/rocm-hip-status (rocmret-rc ret))) 0 nil mod-id)
+        (let ((v (verify-kernels x1 mod (a/rocm-kernel-names mod-id) nil)))
+          (if (fx= (car v) 0)
+            (finish-load (cdr (cdr v)) dev image prev 0 mod (car (cdr v)) mod-id)
+            (let ((u (unload-after (cdr (cdr v)) dev mod (car v))))
+              (finish-load (cdr u) dev image prev (car u) 0 nil mod-id)))))))
+  ;; Publish a module only after verification, image release and device restoration all succeed.
+  (def- (finish-load w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (dev i64) (image int) (prev i64) (rc i64) (mod int) (fns (list int))
+       (mod-id i64)) -> (RocmAns w) !e
+    (let* ((r (restore-dev x prev dev)) (f (free-image (cdr r) image)) (x1 (cdr f))
+           (status (cond ((not (fx= rc 0)) rc) ((not (fx= (car r) 0)) (car r)) (t (car f)))))
+      (if (not (fx= status 0)) (ans status (keep-pending x1 dev mod))
+        (let ((d (dev-of (rocmsession-devices x1) dev)))
+          (if (null d) (ans -12 (taint x1))
+            (ans 0 (with-dev x1 (rocmdev-with-fns
+                                  (rocmdev-with-mods d (replace-at (rocmdev-mods d) mod-id mod))
+                                  (replace-many (rocmdev-fns d) (a/rocm-mod-fn-base mod-id) fns)))))))))
+  ;; Compiles a module through the driver and binds its device. The compiler result is already a ROCm status.
+  (def- (compile-module w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (dev i64) (mod-id i64)) -> (RocmAns w) !e
+    (let* ((d (or (dev-of (rocmsession-devices x) dev) (make-rocmdev dev "" 0 (zeros 4) (zeros 20) nil)))
+           (r (drv x (rocmcall-with-text (rocmcall-with-n (mk "compile") mod-id) (rocmdev-arch d))))
+           (ret (car r)) (x1 (cdr r)))
+      (cond
+        ((not (fx= (rocmret-rc ret) 0)) (ans (if (rocmsession-tainted x1) -12 (rocmret-rc ret)) x1))
+        ((not (a/rocm-handle-ok (rocmret-handle ret))) (ans -2 x1))
+        (t (let* ((g (drv x1 (mk "get-device"))) (prev (rocmret-n (car g))) (x2 (cdr g)))
+             (if (not (fx= (rocmret-rc (car g)) 0))
+               (let ((f (free-image x2 (rocmret-handle ret))))
+                 (ans (a/rocm-hip-status (rocmret-rc (car g))) (cdr f)))
+               (let* ((s (drv-unless x2 (fx= prev dev) (rocmcall-with-n (mk "set-device") dev))))
+                 (if (not (fx= (rocmret-rc (car s)) 0))
+                   (let ((f (free-image (cdr s) (rocmret-handle ret))))
+                     (ans (a/rocm-hip-status (rocmret-rc (car s))) (cdr f)))
+                   (load-module (cdr s) dev mod-id (rocmret-handle ret) prev)))))))))
+
+  ;; Ensures a module is cached for a device. Capture may use a prepared module, but compiling or even
+  ;; initializing inside capture is -10, and an invalidated capture is -14.
+  (def- (ensure-module-raw w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (dev i64) (mod-id i64) (stream int)) -> (RocmAns w) !e
+    (let ((b (blocked x)))
+      (cond
+        ((not (null b)) (ans b x))
+        ((or (fx< dev 0) (fx>= dev 8) (fx< mod-id 0) (fx>= mod-id 4) (not (a/rocm-stream-ok stream)))
+         (ans -1 x))
+        (t (let* ((c (capture-status x stream)) (x1 (cdr c))
+                  (d (dev-of (rocmsession-devices x1) dev))
+                  (ready (and (not (null d)) (> (at-int (rocmdev-mods d) mod-id) 0))))
+             (cond
+               ((fx< (car c) 0) (ans (car c) x1))
+               (ready (ans 0 x1))
+               ((not (fx= (car c) 0)) (ans -10 x1))
+               (t (let ((i (rocm-init-device x1 dev)))
+                    (if (fx= (rocmans-rc i) 0)
+                      (compile-module (rocmans-session i) dev mod-id)
+                      i)))))))))
+
+  ;; Resolve the opaque stream before querying live HIP capture state.
+  (def (rocm-ensure-module w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (dev i64) (mod-id i64) (stream int)) -> (RocmAns w) !e
+    (let ((b (blocked x)) (raw (raw-stream x stream)))
+      (cond ((not (null b)) (ans b x)) ((null raw) (ans -1 x)) (t (ensure-module-raw x dev mod-id raw)))))
+
+  ;; ---- memory ----
+
+  ;; Allocation for a pointer.
+  (def- alloc-of ((xs (list RocmAlloc)) (p int)) -> (? RocmAlloc)
+    (cond ((null xs) nil) ((= (rocmalloc-ptr (car xs)) p) (car xs)) (t (alloc-of (cdr xs) p))))
+  ;; True when a span overlaps a tracked allocation.
+  (def- alloc-overlap ((xs (list RocmAlloc)) (p int) (n int)) -> bool
+    (and (not (null xs))
+         (or (a/rocm-spans-overlap p n (rocmalloc-ptr (car xs)) (rocmalloc-nbytes (car xs)))
+             (alloc-overlap (cdr xs) p n))))
+  ;; Session with allocation and resource lists replaced.
+  (def- (with-lists w) ((x (RocmSession w)) (allocs (list RocmAlloc)) (res (list RocmRes)))
+      -> (RocmSession w)
+    (rocmsession-with-resources (rocmsession-with-allocs x allocs) res))
+  ;; Allocates device memory and tracks it. A zero, wrapping or overlapping result from the driver taints
+  ;; the session, since the allocator's account of the device can't be trusted after that.
+  (def (rocm-malloc w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (nbytes int)) -> (RocmAns w) !e
+    (let ((b (blocked x)))
+      (cond
+        ((not (null b)) (ans b x))
+        ((or (<= nbytes 0) (>= nbytes 18446744073709551616)) (ans -1 x))
+        (t (let* ((r (drv x (rocmcall-with-x (mk "malloc") nbytes))) (ret (car r)) (x1 (cdr r))
+                  (p (rocmret-handle ret)))
+             (cond
+               ((not (fx= (rocmret-rc ret) 0)) (ans (a/rocm-hip-status (rocmret-rc ret)) x1))
+               ((or (not (fx= (a/rocm-span-check p nbytes 1) 0))
+                    (alloc-overlap (rocmsession-allocs x1) p nbytes))
+                (ans -12 (taint x1)))
+               (t (ans-h 0 p (with-lists x1 (cons (make-rocmalloc p nbytes) (rocmsession-allocs x1))
+                                         (rocmsession-resources x1))))))))))
+  ;; Simple driver operation with a mapped result.
+  (def- (simple w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (c RocmCall)) -> (RocmAns w) !e
+    (let ((r (drv x c))) (ans (a/rocm-hip-status (rocmret-rc (car r))) (cdr r))))
+  ;; Drains the device.
+  (def (rocm-device-sync w !e :where (RocmDriver w !e)) ((x (RocmSession w))) -> (RocmAns w) !e
+    (let ((b (blocked x))) (if (null b) (simple x (mk "device-sync")) (ans b x))))
+  ;; Do not synchronize a stream while HIP reports an active or invalidated capture.
+  (def- (drain-one w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (raw int) (op str)) -> (RocmAns w) !e
+    (let ((c (capture-status x raw)))
+      (cond ((fx< (car c) 0) (ans (car c) (cdr c)))
+            ((not (fx= (car c) 0)) (ans -14 (cdr c)))
+            (t (simple (cdr c) (rocmcall-with-x (mk op) raw))))))
+  ;; Synchronize every owned stream, including nonblocking streams HIP may not cover with a default drain.
+  (def- (drain-streams w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (xs (list RocmRes))) -> (RocmAns w) !e
+    (cond ((null xs) (ans 0 x))
+          ((not (equal (rocmres-kind (car xs)) "stream")) (drain-streams x (cdr xs)))
+          (t (let ((r (drain-one x (rocmres-raw (car xs)) "stream-sync")))
+               (if (fx= (rocmans-rc r) 0) (drain-streams (rocmans-session r) (cdr xs)) r)))))
+  ;; Bind an initialized device without losing the prior HIP device or the first HIP error.
+  (def- (bind-device w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (dev i64) (bound i64)) -> (RocmAns w) !e
+    (if (fx= dev bound) (ans 0 x) (simple x (rocmcall-with-n (mk "set-device") dev))))
+  ;; Drain defaults on every initialized device, restoring the prior device even on an ordinary failure.
+  (def- (drain-defaults w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (xs (list RocmDev)) (prev i64) (bound i64)) -> (RocmAns w) !e
+    (if (null xs) (let ((r (restore-dev x prev bound))) (ans (car r) (cdr r)))
+      (let* ((dev (rocmdev-dev (car xs))) (b (bind-device x dev bound)))
+        (if (not (fx= (rocmans-rc b) 0))
+          (ans (rocmans-rc b) (cdr (restore-dev (rocmans-session b) prev bound)))
+          (let ((r (drain-one (rocmans-session b) 0 "device-sync")))
+            (if (fx= (rocmans-rc r) 0)
+              (drain-defaults (rocmans-session r) (cdr xs) prev dev)
+              (ans (rocmans-rc r) (cdr (restore-dev (rocmans-session r) prev dev)))))))))
+  ;; Drain owned streams, then the default on the caller's device and each other initialized device.
+  (def- (drain-live w !e :where (RocmDriver w !e)) ((x (RocmSession w))) -> (RocmAns w) !e
+    (let* ((s (drain-streams x (rocmsession-resources x))) (x1 (rocmans-session s)))
+      (if (not (fx= (rocmans-rc s) 0)) s
+        (let ((r (drain-one x1 0 "device-sync")) (xs (rocmsession-devices x1)))
+          (if (or (not (fx= (rocmans-rc r) 0)) (null xs)) r
+            (let* ((g (drv (rocmans-session r) (mk "get-device"))) (prev (rocmret-n (car g)))
+                   (rc (a/rocm-hip-status (rocmret-rc (car g)))))
+              (if (not (fx= rc 0)) (ans rc (cdr g))
+                (drain-defaults (cdr g) (other-devices xs prev) prev prev))))))))
+  ;; Skip the device already drained without editing the session's inventory.
+  (def- other-devices ((xs (list RocmDev)) (dev i64)) -> (list RocmDev)
+    (cond ((null xs) nil) ((fx= (rocmdev-dev (car xs)) dev) (cdr xs))
+          (t (cons (car xs) (other-devices (cdr xs) dev)))))
+  ;; Allocations without one pointer.
+  (def- drop-alloc ((xs (list RocmAlloc)) (p int)) -> (list RocmAlloc)
+    (cond ((null xs) nil) ((= (rocmalloc-ptr (car xs)) p) (cdr xs))
+          (t (cons (car xs) (drop-alloc (cdr xs) p)))))
+  ;; Frees a tracked allocation after a successful device drain. Unknown, null and double frees are local
+  ;; refusals, and a failed drain keeps the allocation tracked for a later retry.
+  (def (rocm-free w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (p int)) -> (RocmAns w) !e
+    (let ((b (blocked x)))
+      (cond
+        ((not (null b)) (ans b x))
+        ((null (alloc-of (rocmsession-allocs x) p)) (ans -1 x))
+        (t (let ((s (drain-live x)))
+             (if (not (fx= (rocmans-rc s) 0))
+               s
+               (let ((r (simple (rocmans-session s) (rocmcall-with-x (mk "free") p))))
+                 (if (fx= (rocmans-rc r) 0)
+                   (ans 0 (with-lists (rocmans-session r)
+                                      (drop-alloc (rocmsession-allocs x) p)
+                                      (rocmsession-resources x)))
+                   r))))))))
+  ;; Checked synchronous copy. Overlapping spans are refused rather than handed to undefined behavior.
+  (def (rocm-memcpy w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (dst int) (src int) (nbytes int) (kind i64)) -> (RocmAns w) !e
+    (let ((b (blocked x)))
+      (cond
+        ((not (null b)) (ans b x))
+        ((or (fx< kind 0) (fx> kind 4)) (ans -1 x))
+        ((not (fx= (a/rocm-span-check dst nbytes 1) 0)) (ans (a/rocm-span-check dst nbytes 1) x))
+        ((not (fx= (a/rocm-span-check src nbytes 1) 0)) (ans (a/rocm-span-check src nbytes 1) x))
+        ((a/rocm-spans-overlap dst nbytes src nbytes) (ans -5 x))
+        (t (simple x (rocmcall-with-n (rocmcall-with-z (rocmcall-with-y
+                                        (rocmcall-with-x (mk "memcpy") dst) src) nbytes) kind))))))
+  ;; Checked synchronous memset with a byte value.
+  (def (rocm-memset w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (dst int) (val i64) (nbytes int)) -> (RocmAns w) !e
+    (let ((b (blocked x)))
+      (cond
+        ((not (null b)) (ans b x))
+        ((or (fx< val 0) (fx> val 255)) (ans -1 x))
+        ((not (fx= (a/rocm-span-check dst nbytes 1) 0)) (ans (a/rocm-span-check dst nbytes 1) x))
+        (t (simple x (rocmcall-with-z (rocmcall-with-y (rocmcall-with-x (mk "memset") dst) val)
+                                      nbytes))))))
+
+  ;; ---- tracked resources ----
+
+  ;; Detect a driver reusing a still-live native handle for the same kind of resource.
+  (def- raw-in-use ((xs (list RocmRes)) (kind str) (h int)) -> bool
+    (and (not (null xs))
+         (or (and (equal (rocmres-kind (car xs)) kind) (= (rocmres-raw (car xs)) h))
+             (raw-in-use (cdr xs) kind h))))
+  ;; Resources without one handle.
+  (def- drop-res ((xs (list RocmRes)) (kind str) (h int)) -> (list RocmRes)
+    (cond ((null xs) nil)
+          ((and (equal (rocmres-kind (car xs)) kind) (= (rocmres-handle (car xs)) h)) (cdr xs))
+          (t (cons (car xs) (drop-res (cdr xs) kind h)))))
+  ;; Creates and tracks a resource. A successful zero or duplicate handle taints the session.
+  (def- (create-res w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (kind str) (c RocmCall)) -> (RocmAns w) !e
+    (let ((b (blocked x)))
+      (cond ((not (null b)) (ans b x))
+            ((fx>= (rocmsession-next x) 1073741824) (ans -3 x))
+            (t (let* ((r (drv x c)) (ret (car r)) (x1 (cdr r)) (h (rocmret-handle ret))
+                      (xs (rocmsession-resources x1)))
+                 (cond
+                   ((not (fx= (rocmret-rc ret) 0)) (ans (a/rocm-hip-status (rocmret-rc ret)) x1))
+                   ((or (not (a/rocm-handle-ok h)) (raw-in-use xs kind h)) (ans -12 (taint x1)))
+                   (t (let ((id (+ (* (rocmsession-id x1) 1073741824) (rocmsession-next x1))))
+                        (ans-h 0 id (rocmsession-with-next
+                                      (rocmsession-with-resources x1 (cons (make-rocmres kind id h) xs))
+                                      (fx+ (rocmsession-next x1) 1)))))))))))
+  ;; Destroys a tracked resource after its drain succeeds.
+  (def- (destroy-res w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (kind str) (h int) (op str)) -> (RocmAns w) !e
+    (let ((b (blocked x)) (raw (raw-res (rocmsession-resources x) kind h)))
+      (cond
+        ((not (null b)) (ans b x))
+        ((null raw) (ans -1 x))
+        (t (let ((s (cond ((equal kind "stream") (drain-one x raw "stream-sync"))
+                          ((equal kind "event") (simple x (rocmcall-with-x (mk "event-sync") raw)))
+                          (t (drain-live x)))))
+             (if (not (fx= (rocmans-rc s) 0)) s
+               (let ((r (simple (rocmans-session s) (rocmcall-with-x (mk op) raw))))
+                 (if (fx= (rocmans-rc r) 0)
+                   (ans 0 (rocmsession-with-resources (rocmans-session r)
+                                                      (drop-res (rocmsession-resources x) kind h)))
+                   r))))))))
+  ;; Operation on tracked handles, checked by the caller.
+  (def- (guarded w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (ok bool) (c RocmCall))
+      -> (RocmAns w) !e
+    (let ((b (blocked x)))
+      (cond ((not (null b)) (ans b x)) ((not ok) (ans -1 x)) (t (simple x c)))))
+  ;; Run a status-only operation on one tracked resource.
+  (def- (res-op w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (kind str) (h int) (op str)) -> (RocmAns w) !e
+    (let ((raw (raw-res (rocmsession-resources x) kind h)))
+      (guarded x (not (null raw)) (rocmcall-with-x (mk op) (if (null raw) 0 raw)))))
+  ;; Run a status-only operation on a resource and stream in HIP ABI order.
+  (def- (res-stream-op w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (kind str) (h int) (s int) (op str)) -> (RocmAns w) !e
+    (let ((b (blocked x)) (raw (raw-res (rocmsession-resources x) kind h)) (stream (raw-stream x s)))
+      (cond ((not (null b)) (ans b x)) ((or (null raw) (null stream)) (ans -1 x))
+            (t (simple x (rocmcall-with-y (rocmcall-with-x (mk op) raw) stream))))))
+
+  ;; Creates a non-blocking stream.
+  (def (rocm-stream-create w !e :where (RocmDriver w !e)) ((x (RocmSession w))) -> (RocmAns w) !e
+    (create-res x "stream" (rocmcall-with-n (mk "stream-create") 1)))
+  ;; Drains and destroys a tracked stream.
+  (def (rocm-stream-destroy w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (s int)) -> (RocmAns w) !e
+    (destroy-res x "stream" s "stream-destroy"))
+  ;; Drains a stream.
+  (def (rocm-stream-sync w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (s int)) -> (RocmAns w) !e
+    (let ((b (blocked x)) (raw (raw-stream x s)))
+      (cond ((not (null b)) (ans b x)) ((null raw) (ans -1 x)) (t (drain-one x raw "stream-sync")))))
+  ;; Creates an event with HIP flags.
+  (def (rocm-event-create w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (flags i64)) -> (RocmAns w) !e
+    (let ((b (blocked x)))
+      (cond ((not (null b)) (ans b x))
+            ((or (fx< flags 0) (fx> flags 4294967295)) (ans -1 x))
+            (t (create-res x "event" (rocmcall-with-n (mk "event-create") flags))))))
+  ;; Records a tracked event on a known stream.
+  (def (rocm-event-record w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (e int) (s int)) -> (RocmAns w) !e
+    (res-stream-op x "event" e s "event-record"))
+  ;; Waits for a tracked event.
+  (def (rocm-event-sync w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (e int)) -> (RocmAns w) !e
+    (res-op x "event" e "event-sync"))
+  ;; Elapsed milliseconds as fp32 bits in the answer's n field.
+  (def (rocm-event-elapsed w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (start int) (stop int)) -> (RocmAns w) !e
+    (let* ((b (blocked x)) (xs (rocmsession-resources x))
+           (a (raw-res xs "event" start)) (z (raw-res xs "event" stop)))
+      (cond
+        ((not (null b)) (ans b x))
+        ((or (null a) (null z)) (ans -1 x))
+        (t (let* ((r (drv x (rocmcall-with-y (rocmcall-with-x (mk "event-elapsed") a) z)))
+                  (rc (a/rocm-hip-status (rocmret-rc (car r)))))
+             (ans-n rc (if (fx= rc 0) (rocmret-n (car r)) 0) (cdr r)))))))
+  ;; Waits for and destroys an event.
+  (def (rocm-event-destroy w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (e int)) -> (RocmAns w) !e
+    (destroy-res x "event" e "event-destroy"))
+  ;; Begins capture on a tracked stream. The default stream can't be captured here.
+  (def (rocm-capture-begin w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (s int) (mode i64)) -> (RocmAns w) !e
+    (let ((b (blocked x)) (raw (raw-res (rocmsession-resources x) "stream" s)))
+      (cond ((not (null b)) (ans b x))
+            ((or (null raw) (fx< mode 0) (fx> mode 2)) (ans -1 x))
+            (t (let ((c (capture-status x raw)))
+                 (cond ((fx< (car c) 0) (ans (car c) (cdr c)))
+                       ((not (fx= (car c) 0)) (ans -14 (cdr c)))
+                       (t (simple (cdr c) (rocmcall-with-n (rocmcall-with-x (mk "capture-begin") raw) mode)))))))))
+  ;; Ends capture and tracks the graph it produced.
+  (def (rocm-capture-end w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (s int)) -> (RocmAns w) !e
+    (let ((b (blocked x)) (raw (raw-res (rocmsession-resources x) "stream" s)))
+      (cond ((not (null b)) (ans b x)) ((null raw) (ans -1 x))
+            (t (create-res x "graph" (rocmcall-with-x (mk "capture-end") raw))))))
+  ;; Instantiates a tracked graph.
+  (def (rocm-graph-instantiate w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (g int)) -> (RocmAns w) !e
+    (let ((b (blocked x)) (raw (raw-res (rocmsession-resources x) "graph" g)))
+      (cond ((not (null b)) (ans b x)) ((null raw) (ans -1 x))
+            (t (create-res x "graph-exec" (rocmcall-with-x (mk "graph-instantiate") raw))))))
+  ;; Launches a tracked graph executor.
+  (def (rocm-graph-launch w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (e int) (s int)) -> (RocmAns w) !e
+    (res-stream-op x "graph-exec" e s "graph-launch"))
+  ;; Drains the device and destroys a graph executor.
+  (def (rocm-graph-exec-destroy w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (e int)) -> (RocmAns w) !e
+    (destroy-res x "graph-exec" e "graph-exec-destroy"))
+  ;; Drains the device and destroys a graph.
+  (def (rocm-graph-destroy w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (g int)) -> (RocmAns w) !e
+    (destroy-res x "graph" g "graph-destroy"))
+  ;; Creates a hipBLASLt handle.
+  (def (rocm-hlt-create w !e :where (RocmDriver w !e)) ((x (RocmSession w))) -> (RocmAns w) !e
+    (create-res x "hlt" (mk "hlt-create")))
+  ;; hipBLASLt version in n, with -6 outside the ROCm 7.0 window.
+  (def (rocm-hlt-version w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (h int)) -> (RocmAns w) !e
+    (let ((b (blocked x)) (raw (raw-res (rocmsession-resources x) "hlt" h)))
+      (cond
+        ((not (null b)) (ans b x))
+        ((null raw) (ans -1 x))
+        (t (let* ((r (drv x (rocmcall-with-x (mk "hlt-version") raw)))
+                  (rc (a/rocm-hip-status (rocmret-rc (car r)))))
+             (cond ((not (fx= rc 0)) (ans rc (cdr r)))
+                   ((a/rocm-hipblaslt-ver-ok (rocmret-n (car r)))
+                    (ans-n 0 (rocmret-n (car r)) (cdr r)))
+                   (t (ans -6 (cdr r)))))))))
+  ;; Drains and destroys a hipBLASLt handle.
+  (def (rocm-hlt-destroy w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (h int)) -> (RocmAns w) !e
+    (destroy-res x "hlt" h "hlt-destroy"))
+
+  ;; Driver destroy operation for a resource kind.
+  (def- destroy-op ((kind str)) -> str
+    (cond ((equal kind "stream") "stream-destroy") ((equal kind "event") "event-destroy")
+          ((equal kind "graph") "graph-destroy") ((equal kind "graph-exec") "graph-exec-destroy")
+          (t "hlt-destroy")))
+  ;; Releases allocations after a drain the caller already confirmed.
+  (def- (release-allocs w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (xs (list RocmAlloc))) -> (RocmAns w) !e
+    (if (null xs)
+      (ans 0 x)
+      (let ((r (simple x (rocmcall-with-x (mk "free") (rocmalloc-ptr (car xs))))))
+        (if (fx= (rocmans-rc r) 0)
+          (release-allocs (rocmsession-with-allocs (rocmans-session r) (cdr xs)) (cdr xs)) r))))
+  ;; Releases resources in tracked order.
+  (def- (release-res w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (xs (list RocmRes))) -> (RocmAns w) !e
+    (if (null xs)
+      (ans 0 x)
+      (let ((r (simple x (rocmcall-with-x (mk (destroy-op (rocmres-kind (car xs))))
+                                          (rocmres-raw (car xs))))))
+        (if (fx= (rocmans-rc r) 0)
+          (release-res (rocmsession-with-resources (rocmans-session r) (cdr xs)) (cdr xs)) r))))
+  ;; Clear each unloaded module and its function slots before any later operation can fail.
+  (def- (release-slots w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (d RocmDev) (slot i64)) -> (RocmAns w) !e
+    (if (fx>= slot 4) (ans 0 x)
+      (let ((h (at-int (rocmdev-mods d) slot)))
+        (if (= h 0) (release-slots x d (fx+ slot 1))
+          (let ((r (simple x (rocmcall-with-x (mk "module-unload") h))))
+            (if (not (fx= (rocmans-rc r) 0)) r
+              (let ((d1 (rocmdev-with-fns
+                          (rocmdev-with-mods d (replace-at (rocmdev-mods d) slot 0))
+                          (replace-many (rocmdev-fns d) (a/rocm-mod-fn-base slot)
+                                        (zeros (if (fx= slot 0) 8 4))))))
+                (release-slots (with-dev (rocmans-session r) d1) d1 (fx+ slot 1)))))))))
+  ;; Retry unloading modules whose initial cleanup did not complete, after the close drain.
+  (def- (release-pending w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (d RocmDev)) -> (RocmAns w) !e
+    (let ((xs (rocmdev-pending d)))
+      (if (null xs) (release-slots x d 0)
+        (let ((r (simple x (rocmcall-with-x (mk "module-unload") (car xs)))))
+          (if (not (fx= (rocmans-rc r) 0)) r
+            (let ((d1 (rocmdev-with-pending d (cdr xs))))
+              (release-pending (with-dev (rocmans-session r) d1) d1)))))))
+  ;; Unload under the owning device, restore binding without overriding an earlier error.
+  (def- (release-devices w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (xs (list RocmDev)) (prev i64)) -> (RocmAns w) !e
+    (if (null xs) (ans 0 x)
+      (let* ((d (car xs)) (dev (rocmdev-dev d)) (b (bind-device x dev prev)))
+        (if (not (fx= (rocmans-rc b) 0)) b
+          (let* ((r (release-pending (rocmans-session b) d)) (s (restore-dev (rocmans-session r) prev dev)))
+            (cond ((not (fx= (rocmans-rc r) 0)) (ans (rocmans-rc r) (cdr s)))
+                  ((not (fx= (car s) 0)) (ans (car s) (cdr s)))
+                  (t (release-devices (cdr s) (cdr xs) prev))))))))
+  ;; Release inventory only after all drains are confirmed; record partial cleanup for an ordinary retry.
+  (def- (close-drained w !e :where (RocmDriver w !e)) ((x (RocmSession w))) -> (RocmAns w) !e
+    (let* ((a (release-allocs x (rocmsession-allocs x))) (x1 (rocmans-session a)))
+      (if (not (fx= (rocmans-rc a) 0)) a
+        (let* ((r (release-res x1 (rocmsession-resources x1))) (x2 (rocmans-session r)))
+          (cond ((not (fx= (rocmans-rc r) 0)) r)
+                ((null (rocmsession-devices x2)) (ans 0 x2))
+                (t (let* ((g (drv x2 (mk "get-device"))) (rc (a/rocm-hip-status (rocmret-rc (car g)))))
+                     (if (not (fx= rc 0)) (ans rc (cdr g))
+                       (release-devices (cdr g) (rocmsession-devices x2) (rocmret-n (car g)))))))))))
+  ;; Retry host releases without losing the failed image or replaying a successful release.
+  (def- (release-images w !e :where (RocmDriver w !e)) ((x (RocmSession w))) -> (RocmAns w) !e
+    (let ((xs (rocmsession-images x)))
+      (if (null xs) (ans 0 x)
+        (let ((r (free-image (rocmsession-with-images x (cdr xs)) (car xs))))
+          (if (fx= (car r) 0) (release-images (cdr r)) (ans (car r) (cdr r)))))))
+  ;; A failed drain releases nothing. A fully closed session never admits new work under the old ID.
+  (def (rocm-close w !e :where (RocmDriver w !e)) ((x (RocmSession w))) -> (RocmAns w) !e
+    (let ((b (blocked x)))
+      (cond
+        ((and (rocmsession-closed x) (not (rocmsession-forked x))) (ans 0 x))
+        ((not (null b)) (ans b x))
+        ((and (null (rocmsession-allocs x)) (null (rocmsession-resources x))
+              (null (rocmsession-devices x)) (null (rocmsession-images x)))
+         (ans 0 (rocmsession-with-closed x t)))
+        (t (let ((s (drain-live x)))
+             (if (not (fx= (rocmans-rc s) 0)) s
+               (let* ((i (release-images (rocmans-session s)))
+                      (r (if (fx= (rocmans-rc i) 0) (close-drained (rocmans-session i)) i)))
+                 (if (not (fx= (rocmans-rc r) 0)) r
+                   (ans 0 (rocmsession-with-closed (rocmsession-with-devices (rocmans-session r) nil) t))))))))))
+
+  ;; ---- checked launches ----
+
+  ;; Span to validate: pointer, bytes and alignment.
+  (struct Span (ptr int) (nbytes int) (align i64))
+  ;; First span error in the old C order.
+  (def- spans-check ((xs (list Span))) -> i64
+    (if (null xs)
+      0
+      (let ((rc (a/rocm-span-check (span-ptr (car xs)) (span-nbytes (car xs)) (span-align (car xs)))))
+        (if (fx= rc 0) (spans-check (cdr xs)) rc))))
+  ;; True when an output overlaps any of its inputs.
+  (def- out-overlaps ((out Span) (xs (list Span))) -> bool
+    (and (not (null xs))
+         (or (a/rocm-spans-overlap (span-ptr out) (span-nbytes out) (span-ptr (car xs))
+                                   (span-nbytes (car xs)))
+             (out-overlaps out (cdr xs)))))
+  ;; Span and alias validation shared by the kernels, with outputs named explicitly.
+  (def- checked ((spans (list Span)) (outs (list Span)) (ins (list Span))) -> i64
+    (let ((rc (spans-check spans)))
+      (cond ((not (fx= rc 0)) rc)
+            ((outs-overlap outs ins) -5)
+            (t 0))))
+  ;; True when any output overlaps any input.
+  (def- outs-overlap ((outs (list Span)) (ins (list Span))) -> bool
+    (and (not (null outs)) (or (out-overlaps (car outs) ins) (outs-overlap (cdr outs) ins))))
+  ;; Product of dimensions, or -1 as soon as one step leaves the cap.
+  (def- mul3 ((x i64) (y i64) (z i64)) -> i64 (a/rocm-safe-mul (a/rocm-safe-mul x y) z))
+  ;; True when every capacity covers its need, in (need cap) pairs.
+  (def- caps-ok ((needs (list i64)) (caps (list int))) -> bool
+    (or (null needs) (and (fx> (car needs) 0) (a/rocm-cap-ok (car needs) (car caps))
+                          (caps-ok (cdr needs) (cdr caps)))))
+
+  ;; Launch on the device HIP currently has bound, preparing it first unless capture forbids preparation.
+  ;; Grid bounds were checked by the kernel wrapper, as they were in the C ABI.
+  (def- (launch w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (mod-id i64) (slot i64) (stream int) (grid (list i64)) (block i64)
+       (args (list int))) -> (RocmAns w) !e
+    (let* ((g (drv x (mk "get-device"))) (dev (rocmret-n (car g))) (x1 (cdr g)))
+      (cond
+        ((not (fx= (rocmret-rc (car g)) 0)) (ans (a/rocm-hip-status (rocmret-rc (car g))) x1))
+        ((or (fx< dev 0) (fx>= dev 8)) (ans -1 x1))
+        (t (let ((e (ensure-module-raw x1 dev mod-id stream)))
+             (if (not (fx= (rocmans-rc e) 0))
+               e
+               (let* ((x2 (rocmans-session e)) (fn (rocm-cached-fn x2 dev slot)))
+                 (if (= fn 0)
+                   (ans -2 x2)
+                   (simple x2 (rocmcall-with-widths
+                                (rocmcall-with-args (rocmcall-with-grid
+                                  (rocmcall-with-m (rocmcall-with-n
+                                                     (rocmcall-with-y
+                                                       (rocmcall-with-x (mk "launch") fn) stream)
+                                                     slot) block) grid) args) (a/rocm-kernel-widths slot)))))))))))
+  ;; Launch only when validation passed.
+  (def- (launch-if w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (rc i64) (mod-id i64) (slot i64) (stream int) (grid (list i64))
+       (block i64) (args (list int))) -> (RocmAns w) !e
+    (let ((b (blocked x)) (raw (raw-stream x stream)))
+      (cond ((not (null b)) (ans b x)) ((null raw) (ans -1 x))
+            ((not (fx= rc 0)) (ans rc x))
+            (t (launch x mod-id slot raw grid block args)))))
+
+  ;; FSM mask validation and launch for one dtype. The mask uses u32 words here, unlike the CUDA module's
+  ;; u64 words, and callers may supply a wider row stride than the vocabulary strictly needs.
+  (def- (fsm-mask w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (slot i64) (elem i64) (vec-w i64) (logits int) (lcap int) (mask int)
+       (mcap int) (batch i64) (vocab i64) (words i64) (stream int)) -> (RocmAns w) !e
+    (cond
+      ((or (fx<= batch 0) (fx> batch 65535) (fx<= vocab 0) (fx> vocab 262144)
+           (fx< words (fxshr (fx+ vocab 31) 5)) (fx> words 8192))
+       (launch-if x -1 1 slot stream nil 256 nil))
+      (t (let* ((tot (a/rocm-safe-mul batch vocab)) (mtot (a/rocm-safe-mul batch words))
+                (lb (a/rocm-safe-mul tot elem)) (mb (a/rocm-safe-mul mtot 4))
+                (ls (make-span logits lb elem)) (ms (make-span mask mb 4))
+                (rc (cond ((or (fx<= lb 0) (fx<= mb 0)
+                               (not (caps-ok (list tot mtot) (list lcap mcap)))) -15)
+                          ((or (= logits 0) (= mask 0)) -1)
+                          ((or (not (= (mod logits elem) 0)) (not (= (mod mask 4) 0))) -16)
+                          (t (checked (list ls ms) (list ls) (list ms))))))
+           (launch-if x rc 1 slot stream
+                      (list (fx/ (fx+ (fx/ (fx+ vocab (fx- vec-w 1)) vec-w) 255) 256) batch 1) 256
+                      (list logits mask batch vocab words))))))
+  ;; Applies a u32 bitmask to fp32 logits.
+  (def (rocm-fsm-mask-fp32 w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (logits int) (lcap int) (mask int) (mcap int) (batch i64) (vocab i64)
+       (words i64) (stream int)) -> (RocmAns w) !e
+    (fsm-mask x 8 4 4 logits lcap mask mcap batch vocab words stream))
+  ;; Applies a u32 bitmask to fp16 logits.
+  (def (rocm-fsm-mask-fp16 w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (logits int) (lcap int) (mask int) (mcap int) (batch i64) (vocab i64)
+       (words i64) (stream int)) -> (RocmAns w) !e
+    (fsm-mask x 9 2 8 logits lcap mask mcap batch vocab words stream))
+  ;; Applies a u32 bitmask to bf16 logits.
+  (def (rocm-fsm-mask-bf16 w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (logits int) (lcap int) (mask int) (mcap int) (batch i64) (vocab i64)
+       (words i64) (stream int)) -> (RocmAns w) !e
+    (fsm-mask x 10 2 8 logits lcap mask mcap batch vocab words stream))
+  ;; Batched fp16 argmax with lowest-index tie breaking in the kernel.
+  (def (rocm-fsm-argmax-fp16 w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (logits int) (lcap int) (out int) (ocap int) (batch i64) (vocab i64)
+       (stream int)) -> (RocmAns w) !e
+    (if (or (fx<= batch 0) (fx> batch 65535) (fx<= vocab 0) (fx> vocab 262144))
+      (launch-if x -1 1 11 stream nil 256 nil)
+      (let* ((tot (a/rocm-safe-mul batch vocab)) (lb (a/rocm-safe-mul tot 2))
+             (ob (a/rocm-safe-mul batch 4)) (ls (make-span logits lb 2)) (os (make-span out ob 4))
+             (rc (if (or (fx<= lb 0) (fx<= ob 0) (not (caps-ok (list tot batch) (list lcap ocap))))
+                   -15 (checked (list ls os) (list os) (list ls)))))
+        (launch-if x rc 1 11 stream (list batch 1 1) 256 (list logits batch vocab out)))))
+
+  ;; RMSNorm shape shared by embedding and serving, differing only in module and slot.
+  (def- (rmsnorm w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (mod-id i64) (slot i64) (in int) (icap int) (gamma int) (gcap int)
+       (out int) (ocap int) (rows i64) (cols i64) (eps f64) (stream int)) -> (RocmAns w) !e
+    (if (or (fx<= rows 0) (fx> rows 16777215) (fx<= cols 0) (fx> cols 16384))
+      (launch-if x -1 mod-id slot stream nil 256 nil)
+      (let* ((tot (a/rocm-safe-mul rows cols)) (xb (a/rocm-safe-mul tot 2))
+             (wb (a/rocm-safe-mul cols 2)) (xs (make-span in xb 2)) (ws (make-span gamma wb 2))
+             (os (make-span out xb 2))
+             (rc (if (or (fx<= xb 0) (fx<= wb 0)
+                         (not (caps-ok (list tot cols tot) (list icap gcap ocap))))
+                   -15 (checked (list xs ws os) (list os) (list xs ws)))))
+        (launch-if x rc mod-id slot stream (list rows 1 1) 256
+                   (list in gamma out rows cols (f64->f32-bits eps))))))
+  ;; Embedding bf16 RMSNorm.
+  (def (rocm-embed-rmsnorm w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (in int) (icap int) (gamma int) (gcap int) (out int) (ocap int)
+       (rows i64) (cols i64) (eps f64) (stream int)) -> (RocmAns w) !e
+    (rmsnorm x 2 12 in icap gamma gcap out ocap rows cols eps stream))
+  ;; Serving bf16 RMSNorm.
+  (def (rocm-serve-rmsnorm w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (in int) (icap int) (gamma int) (gcap int) (out int) (ocap int)
+       (rows i64) (cols i64) (eps f64) (stream int)) -> (RocmAns w) !e
+    (rmsnorm x 3 17 in icap gamma gcap out ocap rows cols eps stream))
+
+  ;; Varlen flash attention. A one-block cu_seqlens validator runs first on the same stream and writes the
+  ;; caller's error flag, so a bad sequence table can't make the attention kernel read out of range. If the
+  ;; validator launch fails, the attention kernel doesn't run.
+  (def (rocm-embed-flash w !e :where (RocmDriver w !e)) ((x (RocmSession w)) (q int) (k int) (v int) (qkv-cap int) (o int) (ocap int) (cu int)
+                                                         (cu-cap int) (err int) (b i64) (h i64) (max-seqlen i64) (total i64) (d i64) (scale f64)
+                                                         (causal i64) (stream int)) -> (RocmAns w) !e
+    (if (or (fx<= b 0) (fx> b 65535) (fx<= h 0) (fx> h 65535) (fx<= d 0) (fx> d 128)
+            (fx<= max-seqlen 0) (fx> max-seqlen 268435440) (fx<= total 0)
+            (fx> total 2147483647) (fx< causal 0) (fx> causal 1))
+      (launch-if x -1 2 13 stream nil 256 nil)
+      (let* ((elems (mul3 total h d))
+             (qb (a/rocm-safe-mul elems 2))
+             (cu-elems (fx+ b 1))
+             (cub (a/rocm-safe-mul cu-elems 4))
+             (qs (make-span q qb 2))
+             (ks (make-span k qb 2))
+             (vs (make-span v qb 2))
+             (os (make-span o qb 2))
+             (cs (make-span cu cub 4))
+             (es (make-span err 4 4))
+             (rc (if (or (fx<= qb 0) (fx<= cub 0)
+                         (not (caps-ok (list elems cu-elems elems) (list qkv-cap cu-cap ocap))))
+                   -15
+                   (let ((c1 (checked (list qs ks vs os cs es) (list os) (list qs ks vs cs))))
+                     (if (and (fx= c1 0) (out-overlaps es (list qs ks vs os cs))) -5 c1))))
+             (first (launch-if x rc 2 15 stream (list 1 1 1) 64 (list cu b total max-seqlen err))))
+        (if (not (fx= (rocmans-rc first) 0))
+          first
+          (launch-if (rocmans-session first) 0 2 13 stream (list (fx/ (fx+ max-seqlen 15) 16) h b) 256
+                  (list q k v o cu b h max-seqlen total d (f64->f32-bits scale) causal err))))))
+  ;; Mean, last or cls pooling with optional L2 normalization.
+  (def (rocm-embed-pool w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (hidden int) (hcap int) (cu int) (cu-cap int) (out int) (ocap int)
+       (total i64) (b i64) (d i64) (mode i64) (l2 i64) (stream int)) -> (RocmAns w) !e
+    (if (or (fx<= total 0) (fx> total 2147483647) (fx<= b 0) (fx> b 16777215)
+            (fx<= d 0) (fx> d 16384) (fx< mode 0) (fx> mode 2) (fx< l2 0) (fx> l2 1))
+      (launch-if x -1 2 14 stream nil 256 nil)
+      (let* ((he (a/rocm-safe-mul total d)) (hb (a/rocm-safe-mul he 2))
+             (cub (a/rocm-safe-mul (fx+ b 1) 4)) (oe (a/rocm-safe-mul b d))
+             (ob (a/rocm-safe-mul oe 4)) (hs (make-span hidden hb 2)) (cs (make-span cu cub 4))
+             (os (make-span out ob 4))
+             (rc (if (or (fx<= hb 0) (fx<= cub 0) (fx<= ob 0)
+                         (not (caps-ok (list he (fx+ b 1) oe) (list hcap cu-cap ocap))))
+                   -15 (checked (list hs cs os) (list os) (list hs cs)))))
+        (launch-if x rc 2 14 stream (list b 1 1) 256 (list hidden cu out total b d mode l2)))))
+
+  ;; Bounds-checked embedding lookup.
+  (def (rocm-serve-embed-lookup w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (ids int) (icap int) (table int) (tcap int) (out int) (ocap int)
+       (n i64) (hidden i64) (vocab i64) (stream int)) -> (RocmAns w) !e
+    (if (or (fx<= n 0) (fx> n 16777215) (fx<= vocab 0) (fx> vocab 2147483647)
+            (fx<= hidden 0) (fx> hidden 16384))
+      (launch-if x -1 3 16 stream nil 256 nil)
+      (let* ((te (a/rocm-safe-mul vocab hidden)) (tb (a/rocm-safe-mul te 2))
+             (ib (a/rocm-safe-mul n 4)) (oe (a/rocm-safe-mul n hidden)) (ob (a/rocm-safe-mul oe 2))
+             (is (make-span ids ib 4)) (ts (make-span table tb 2)) (os (make-span out ob 2))
+             (rc (if (or (fx<= tb 0) (fx<= ib 0) (fx<= ob 0)
+                         (not (caps-ok (list te n oe) (list tcap icap ocap))))
+                   -15 (checked (list is ts os) (list os) (list ts is)))))
+        (launch-if x rc 3 16 stream (list n 1 1) 256 (list ids table out n hidden vocab)))))
+  ;; Vectorized bf16 GEMV, four output rows per block.
+  (def (rocm-serve-gemv w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (in int) (icap int) (wgt int) (wcap int) (out int) (ocap int)
+       (n i64) (k i64) (stream int)) -> (RocmAns w) !e
+    (if (or (fx<= n 0) (fx> n 67108860) (fx<= k 0) (fx> k 2147483647))
+      (launch-if x -1 3 18 stream nil 256 nil)
+      (let* ((we (a/rocm-safe-mul n k)) (wb (a/rocm-safe-mul we 2)) (xb (a/rocm-safe-mul k 2))
+             (yb (a/rocm-safe-mul n 2)) (xs (make-span in xb 2)) (ws (make-span wgt wb 2))
+             (os (make-span out yb 2))
+             (rc (if (or (fx<= wb 0) (fx<= xb 0) (fx<= yb 0)
+                         (not (caps-ok (list we k n) (list wcap icap ocap))))
+                   -15 (checked (list xs ws os) (list os) (list ws xs)))))
+        (launch-if x rc 3 18 stream (list (fx/ (fx+ n 3) 4) 1 1) 256 (list in wgt out n k)))))
+  ;; Grouped-query decode attention. Head divisibility and the grid bound come before capacity, as in C.
+  (def (rocm-serve-decode-attn w !e :where (RocmDriver w !e))
+      ((x (RocmSession w)) (q int) (qcap int) (k int) (v int) (kv-cap int) (o int) (ocap int)
+       (b i64) (hq i64) (hkv i64) (sk i64) (d i64) (scale f64) (stream int)) -> (RocmAns w) !e
+    (if (or (fx<= b 0) (fx<= hq 0) (fx<= hkv 0) (not (fx= (fxmod hq hkv) 0))
+            (fx<= sk 0) (fx> sk 2147483647) (fx<= d 0) (fx> d 128))
+      (launch-if x -1 3 19 stream nil 256 nil)
+      (let ((gx (a/rocm-safe-mul b hq)))
+        (if (or (fx<= gx 0) (fx> gx 16777215))
+          (launch-if x -1 3 19 stream nil 256 nil)
+          (let* ((qe (a/rocm-safe-mul gx d)) (qb (a/rocm-safe-mul qe 2))
+                 (kve (a/rocm-safe-mul (mul3 b hkv sk) d)) (kvb (a/rocm-safe-mul kve 2))
+                 (qs (make-span q qb 2)) (ks (make-span k kvb 2)) (vs (make-span v kvb 2))
+                 (os (make-span o qb 2))
+                 (rc (if (or (fx<= qb 0) (fx<= kvb 0)
+                             (not (caps-ok (list qe kve qe) (list qcap kv-cap ocap))))
+                       -15 (checked (list qs ks vs os) (list os) (list qs ks vs)))))
+            (launch-if x rc 3 19 stream (list gx 1 1) 256
+                       (list q k v o b hq hkv sk d (f64->f32-bits scale))))))))
+
+  ;; Wire verbs this engine registers. The manifest classifies other modules' verbs, so the answer is none.
+  (def rocm-verb-names () -> (list str) nil)
+  ;; Owner of a verb in this engine, which is always nobody.
+  (def rocm-registry-owner ((verb str)) -> (? str) (if (fx< (len verb) 0) "engine_rocm" nil)))

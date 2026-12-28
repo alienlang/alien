@@ -1,0 +1,852 @@
+;;; ext/ml/rt_aln/engines/engine_fsm.aln -- Constrained-decoding FSM engine of the Pure-Alien ML runtime.
+;;;
+;;; This module owns the runtime half of ext/ml/fsm: vocabulary admission, compiled-grammar validation, the
+;;; deterministic pushdown matcher behind the checked C ABI in fsm_matcher.aln, token bitmasks, rollback, the
+;;; speculative draft tree, atomic path commit, and the checked GPU mask and argmax launches in fsm_cuda.aln.
+;;; The JSON Schema, regex and EBNF compilers stay pure grammar producers. They hand this engine the same
+;;; byte-class table, rule partition, accepting states, packed actions and FOLLOW table that
+;;; fsm_dpda.aln validates, so no compiler has to know about sessions or devices.
+;;;
+;;; Matcher state is an ordinary immutable value. A failed token therefore cannot leave a half-mutated stack
+;;; behind, and a draft tree cannot disturb the caller's matcher at all. Those two properties replace a large
+;;; amount of staging and restore logic in the arena implementation without changing any answer. The engine
+;;; keeps the old limits and codes exactly, including fill returning 1 with a zero mask after EOS and 2 when
+;;; no token is legal.
+;;;
+;;; Device work goes through the FsmDriver trait. A trait keeps effectful closures out of structs, and it also
+;;; keeps kernel source out of this module: the driver owns its emitter and only answers whether its module is
+;;; already pinned. Pointers and module tokens stay exact full-width int values throughout. The old CUDA entry
+;;; points accepted a default stream of 0, so this engine does too. Null, misaligned, wrapped or overlapping
+;;; buffers never reach the driver. A driver failure poisons the GPU session; every later operation answers
+;;; locally. Closing drains every stream that used the module, and a failed drain releases nothing.
+;;;
+;;; The engine registers no wire verbs. Constrained decoding is an in-process function API, while the grammar
+;;; wire family belongs to its CUDA module, so the verb list here is empty by design rather than by omission.
+
+(module engine_fsm
+  (export fsm-err-invalid fsm-err-illegal fsm-err-terminated fsm-err-syntax fsm-err-buffer fsm-err-limit
+          fsm-err-topology fsm-max-vocab fsm-max-eos fsm-max-rules fsm-max-states fsm-max-classes
+          fsm-max-stack-depth fsm-max-undo fsm-max-tree-nodes fsm-act-dead fsm-act-shift fsm-act-push
+          fsm-act-shift-push fsm-act-pop fsm-pack-shift fsm-pack-push fsm-pack-shift-push fsm-pack-pop
+          fsm-mask-words-u64 fsm-mask-words-u32 fsm-vocab-size-bytes fsm-matcher-size-bytes fsm-utf8-valid
+          fsm-byte-class-bits FsmVocab fsmvocab-tokens fsmvocab-eos fsmvocab-special fsmvocab-total-bytes
+          fsm-vocab-new fsm-vocab-size FsmGrammar fsmgrammar-b2c fsmgrammar-starts fsmgrammar-bases
+          fsmgrammar-counts fsmgrammar-accept fsmgrammar-trans fsmgrammar-follow fsmgrammar-pmax
+          fsmgrammar-vocab-size fsm-grammar-new fsm-grammar-states fsm-grammar-classes FsmSnap
+          make-fsmsnap fsmsnap-rule fsmsnap-local fsmsnap-stack fsmsnap-terminated FsmMatcher
+          fsmmatcher-vocab fsmmatcher-grammar fsmmatcher-max-depth fsmmatcher-rule fsmmatcher-local
+          fsmmatcher-stack fsmmatcher-terminated fsmmatcher-hits fsmmatcher-misses
+          fsm-matcher-new fsm-matcher-reset fsm-is-terminated fsm-cache-hits fsm-cache-misses
+          fsm-undo-count fsm-global-state fsm-can-eos fsm-accept-token fsm-rollback FsmFill
+          fsmfill-rc fsmfill-words fsmfill-matcher fsm-fill-bitmask fsm-fill-bitmask-u32 fsm-legal-tokens
+          FsmTree fsmtree-rc fsmtree-legal fsmtree-masks fsm-verify-draft-tree fsm-commit-tree-path
+          FsmLaunch make-fsmlaunch fsmlaunch-kernel fsmlaunch-token fsmlaunch-stream fsmlaunch-grid
+          fsmlaunch-block fsmlaunch-args fsmlaunch-widths FsmDevSession fsmdevsession-world fsmdevsession-token
+          fsmdevsession-poisoned fsmdevsession-closed fsmdevsession-with-world
+          fsmdevsession-with-token fsmdevsession-with-poisoned fsmdevsession-with-closed
+          fsm-gpu-session FsmDriver fsm-drv-pin-cached fsm-drv-pin-load fsm-drv-launch fsm-drv-sync
+          fsm-drv-unpin fsm-gpu-apply-mask-fp32 fsm-gpu-apply-mask-fp16 fsm-gpu-apply-mask-bf16
+          fsm-gpu-argmax-fp16 fsm-gpu-sync fsm-gpu-close fsm-span-ok fsm-spans-overlap
+          fsm-verb-names fsm-registry-owner)
+
+  ;; ---- codes and limits, from fsm_layout.aln ----
+
+  ;; Malformed argument, token id, vocabulary or matcher.
+  (def fsm-err-invalid () -> i64 -1)
+  ;; Well-formed token that the grammar does not allow here.
+  (def fsm-err-illegal () -> i64 -2)
+  ;; Matcher already accepted EOS.
+  (def fsm-err-terminated () -> i64 -3)
+  ;; Compiled grammar failed structural validation.
+  (def fsm-err-syntax () -> i64 -4)
+  ;; Output does not have room for the mask.
+  (def fsm-err-buffer () -> i64 -5)
+  ;; Architectural size limit exceeded.
+  (def fsm-err-limit () -> i64 -6)
+  ;; Rollback or draft-tree shape is impossible.
+  (def fsm-err-topology () -> i64 -7)
+  ;; Tokens one vocabulary may hold.
+  (def fsm-max-vocab () -> i64 262144)
+  ;; EOS ids one vocabulary may name.
+  (def fsm-max-eos () -> i64 16)
+  ;; Rules one grammar may hold, synthetic rule 0 included.
+  (def fsm-max-rules () -> i64 8191)
+  ;; Global states one grammar may hold.
+  (def fsm-max-states () -> i64 65535)
+  ;; Byte classes one grammar may use.
+  (def fsm-max-classes () -> i64 256)
+  ;; Pushdown depth a matcher may request.
+  (def fsm-max-stack-depth () -> i64 512)
+  ;; Accepted tokens the undo ring retains.
+  (def fsm-max-undo () -> i64 4096)
+  ;; Nodes one draft tree may hold.
+  (def fsm-max-tree-nodes () -> i64 256)
+  ;; Action opcode for a dead transition.
+  (def fsm-act-dead () -> i64 0)
+  ;; Action opcode for consuming a byte.
+  (def fsm-act-shift () -> i64 1)
+  ;; Action opcode for entering a rule without consuming a byte.
+  (def fsm-act-push () -> i64 2)
+  ;; Action opcode for consuming a byte and entering a rule.
+  (def fsm-act-shift-push () -> i64 3)
+  ;; Action opcode for leaving an accepting rule.
+  (def fsm-act-pop () -> i64 4)
+
+  ;; Packs a SHIFT action the way fsm_layout.aln packs it into a u32.
+  (def fsm-pack-shift ((state i64)) -> i64 (fxor (fxshl 1 29) (fxand state 65535)))
+  ;; Packs a PUSH action for target rule and its return state.
+  (def fsm-pack-push ((target i64) (ret i64)) -> i64
+    (fxor (fxshl 2 29) (fxor (fxshl (fxand target 8191) 16) (fxand ret 65535))))
+  ;; Packs a SHIFT_PUSH action for target rule and its return state.
+  (def fsm-pack-shift-push ((target i64) (ret i64)) -> i64
+    (fxor (fxshl 3 29) (fxor (fxshl (fxand target 8191) 16) (fxand ret 65535))))
+  ;; Packs a POP action.
+  (def fsm-pack-pop () -> i64 (fxshl 4 29))
+  ;; Opcode of a packed action.
+  (def- act-op ((a i64)) -> i64 (fxand (fxshr a 29) 7))
+  ;; State field of a packed action.
+  (def- act-state ((a i64)) -> i64 (fxand a 65535))
+  ;; Rule field of a packed action.
+  (def- act-rule ((a i64)) -> i64 (fxand (fxshr a 16) 8191))
+  ;; Stack frame for a rule and the local state to resume.
+  (def- pack-frame ((r i64) (state i64)) -> i64 (fxor (fxshl (fxand r 8191) 16) (fxand state 65535)))
+  ;; Rule of a stack frame.
+  (def- frame-rule ((f i64)) -> i64 (fxand (fxshr f 16) 8191))
+  ;; Local state of a stack frame.
+  (def- frame-state ((f i64)) -> i64 (fxand f 65535))
+
+  ;; u64 words a mask over v tokens needs.
+  (def fsm-mask-words-u64 ((v i64)) -> i64 (fxshr (fx+ v 63) 6))
+  ;; u32 words a mask over v tokens needs.
+  (def fsm-mask-words-u32 ((v i64)) -> i64 (fxshr (fx+ v 31) 5))
+  ;; n rounded up to eight bytes.
+  (def- align8 ((n i64)) -> i64 (fxand (fx+ n 7) -8))
+  ;; n rounded up to sixty-four bytes.
+  (def- align64 ((n i64)) -> i64 (fxand (fx+ n 63) -64))
+
+  ;; Exact arena size the C caller allocates for a vocabulary, or -1 outside the old bounds. The offsets are
+  ;; fsm_layout.aln's, because a caller that sizes its buffer from this answer must get the old number.
+  (def fsm-vocab-size-bytes ((v int) (total int)) -> i64
+    (if (or (not (fixnump v)) (not (fixnump total)) (fx< v 1) (fx> v 262144) (fx< total 0) (fx> total 268435455))
+      -1
+      (let* ((nodes (fx+ total 2)) (edges (fx+ total 1))
+             (o1 (align8 (fx+ 192 (fxshl (fx+ v 1) 2)))) (o2 (align8 (fx+ o1 total)))
+             (o3 (align8 (fx+ o2 64))) (o4 (align8 (fx+ o3 v))) (o5 (align8 (fx+ o4 v)))
+             (o6 (align8 (fx+ o5 (fxshl nodes 2)))) (o7 (align8 (fx+ o6 (fxshl nodes 2))))
+             (o8 (align8 (fx+ o7 edges))) (o9 (align8 (fx+ o8 (fxshl edges 2))))
+             (o10 (align8 (fx+ o9 (fxshl nodes 2)))) (o11 (align8 (fx+ o10 (fxshl nodes 2))))
+             (o12 (align8 (fx+ o11 nodes))))
+        (align64 (fx+ o12 (fxshl v 2))))))
+  ;; Exact arena size the C caller allocates for a matcher of depth d, or -1 outside 1..512.
+  (def fsm-matcher-size-bytes ((d int)) -> i64
+    (if (or (not (fixnump d)) (fx< d 1) (fx> d 512))
+      -1
+      (let* ((o1 (align64 (fx+ 512 (fxshl d 2)))) (o2 (align64 (fx+ o1 (fx+ d 1))))
+             (o3 (align64 (fx+ o2 (fxshl d 2)))) (o4 (align64 (fx+ o3 (fx* 4096 16))))
+             (o5 (align64 (fx+ o4 (fxshl 32768 2)))) (o6 (align64 (fx+ o5 (fx* 256 16))))
+             (o7 (align64 (fx+ o6 (fxshl (fx* 256 d) 2)))) (o8 (align64 (fx+ o7 8192)))
+             (o9 (align64 (fx+ o8 (fx* 256 64)))) (o10 (align64 (fx+ o9 (fxshl 16384 2))))
+             (o11 (align64 (fx+ o10 (fxshl 4096 3)))))
+        (align64 (fx+ o11 (fxshl 4096 3))))))
+
+  ;; Four universal byte-class certificates: JSON whitespace, JSON string-safe, ASCII digit, ASCII word byte.
+  (def fsm-byte-class-bits ((b i64)) -> i64
+    (fxor (fxor (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) 1 0)
+                (if (and (fx>= b 32) (fx<= b 126) (not (fx= b 34)) (not (fx= b 92))) 2 0))
+          (fxor (if (and (fx>= b 48) (fx<= b 57)) 4 0)
+                (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
+                        (and (fx>= b 97) (fx<= b 122)) (fx= b 95)) 8 0))))
+
+  ;; True when bytes from i form strict UTF-8: no overlong forms, surrogates or values past U+10FFFF.
+  (def- utf8-from ((x str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte x i)))
+        (cond
+          ((fx< b 128) (utf8-from x (fx+ i 1) n))
+          ((and (fx>= b 194) (fx<= b 223) (fx< (fx+ i 1) n) (cont (byte x (fx+ i 1))))
+           (utf8-from x (fx+ i 2) n))
+          ((and (fx>= b 224) (fx<= b 239) (fx< (fx+ i 2) n)
+                (let ((c (byte x (fx+ i 1))))
+                  (and (cont c) (cont (byte x (fx+ i 2)))
+                       (or (not (fx= b 224)) (fx>= c 160)) (or (not (fx= b 237)) (fx<= c 159)))))
+           (utf8-from x (fx+ i 3) n))
+          ((and (fx>= b 240) (fx<= b 244) (fx< (fx+ i 3) n)
+                (let ((c (byte x (fx+ i 1))))
+                  (and (cont c) (cont (byte x (fx+ i 2))) (cont (byte x (fx+ i 3)))
+                       (or (not (fx= b 240)) (fx>= c 144)) (or (not (fx= b 244)) (fx<= c 143)))))
+           (utf8-from x (fx+ i 4) n))
+          (t nil)))))
+  ;; True when b is a UTF-8 continuation byte.
+  (def- cont ((b i64)) -> bool (and (fx>= b 128) (fx<= b 191)))
+  ;; True when x is strict UTF-8. Vocabulary admission does not require it, because byte-level tokenizers
+  ;; legitimately split a character across tokens, but grammar compilers need exactly this check.
+  (def fsm-utf8-valid ((x str)) -> bool (utf8-from x 0 (len x)))
+
+  ;; ---- vocabulary ----
+
+  ;; Admitted vocabulary: raw token bytes by id, deduplicated EOS ids, one special flag per token, and the
+  ;; total token byte count the arena sizing used.
+  (struct FsmVocab (tokens (vec str)) (eos (list i64)) (special (vec i64)) (total-bytes i64))
+  ;; Number of tokens in a vocabulary.
+  (def fsm-vocab-size ((v FsmVocab)) -> i64 (len (fsmvocab-tokens v)))
+  ;; True when x occurs in xs.
+  (def- in-list ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= x (car xs)) t) (t (in-list x (cdr xs)))))
+  ;; Total token bytes, or -1 when a token passes 256 bytes. Empty tokens stay legal, as they were in the
+  ;; offset check; the matcher simply never allows one.
+  (def- tokens-total ((xs (list str)) (acc i64)) -> i64
+    (cond ((null xs) acc)
+          ((fx> (len (car xs)) 256) -1)
+          (t (tokens-total (cdr xs) (fx+ acc (len (car xs)))))))
+  ;; EOS ids without repeats in first-seen order, or nil with a -1 tail marker when an id is out of range.
+  (def- eos-clean ((xs (list i64)) (v i64) (acc (list i64))) -> (? (list i64))
+    (cond ((null xs) (reverse acc))
+          ((or (fx< (car xs) 0) (fx>= (car xs) v)) nil)
+          ((in-list (car xs) acc) (eos-clean (cdr xs) v acc))
+          (t (eos-clean (cdr xs) v (cons (car xs) acc)))))
+  ;; True when every special flag is a byte.
+  (def- flags-ok ((xs (list i64))) -> bool
+    (or (null xs) (and (fx>= (car xs) 0) (fx<= (car xs) 255) (flags-ok (cdr xs)))))
+
+  ;; Fill a uniquely owned table without a variadic call proportional to table size.
+  (def- (fill-table a) ((xs (list a)) (i i64) (out (!vec a))) -> (vec a)
+    (if (null xs) out (fill-table (cdr xs) (fx+ i 1) (vec-set out i (car xs)))))
+  ;; Reserve once; each caller has validated the length before allocation.
+  (def- (table a) ((xs (list a))) -> (vec a)
+    (if (null xs) (vec) (fill-table (cdr xs) 1 (vec-make (len xs) (car xs)))))
+
+  ;; Admits a vocabulary under fsm_vocab.aln's checks: 1..262144 tokens, at most 16 EOS ids before
+  ;; deduplication, tokens of at most 256 bytes, total bytes within the dense-pool bound, and one special
+  ;; flag per token. The result is (code . vocabulary), with the vocabulary absent on failure.
+  (def fsm-vocab-new ((tokens (list str)) (eos (list i64)) (special (list i64)))
+      -> (pair i64 (? FsmVocab))
+    (let ((v (len tokens)))
+      (if (or (fx< v 1) (fx> v 262144) (fx> (len eos) 16) (not (fx= (len special) v)))
+        (cons -1 nil)
+        (let ((total (tokens-total tokens 0)) (clean (eos-clean eos v nil)))
+          (if (or (fx< total 0) (fx> total 268435455) (not (flags-ok special))
+                  (and (not (null eos)) (null clean)))
+            (cons -1 nil)
+            (cons 0 (make-fsmvocab (table tokens) clean (table special) total)))))))
+
+  ;; ---- grammar ----
+
+  ;; Compiled DPDA: 256 byte classes, each rule's start, base and state count, one accepting flag per global
+  ;; state, packed actions by (state, class), FOLLOW, and the vocabulary this grammar was compiled for.
+  (struct FsmGrammar
+    (b2c (vec i64)) (starts (vec i64)) (bases (vec i64)) (counts (vec i64)) (accept (vec i64))
+    (trans (vec i64)) (follow (vec i64)) (pmax i64) (vocab FsmVocab))
+  ;; Number of vocabulary entries admitted when the grammar was compiled.
+  (def fsmgrammar-vocab-size ((g FsmGrammar)) -> i64 (fsm-vocab-size (fsmgrammar-vocab g)))
+  ;; Global states in a grammar.
+  (def fsm-grammar-states ((g FsmGrammar)) -> i64 (len (fsmgrammar-accept g)))
+  ;; Byte classes in a grammar.
+  (def fsm-grammar-classes ((g FsmGrammar)) -> i64
+    (if (fx= (len (fsmgrammar-accept g)) 0) 0 (fx/ (len (fsmgrammar-trans g)) (len (fsmgrammar-accept g)))))
+  ;; True when every element of xs from i lies in [lo, hi).
+  (def- vec-in ((xs (vec i64)) (i i64) (lo i64) (hi i64)) -> bool
+    (or (fx>= i (len xs))
+        (and (fx>= (at xs i) lo) (fx< (at xs i) hi) (vec-in xs (fx+ i 1) lo hi))))
+  ;; True when bases and counts partition the states in order and each start lies inside its rule. A callable
+  ;; rule also needs a non-accepting start, or the matcher could pop it without consuming anything forever.
+  (def- rules-ok ((starts (vec i64)) (bases (vec i64)) (counts (vec i64)) (accept (vec i64))
+                  (r i64) (expected i64)) -> bool
+    (if (fx>= r (len bases))
+      (fx= expected (len accept))
+      (and (fx= (at bases r) expected) (fx> (at counts r) 0)
+           (fx<= (at counts r) (fx- (len accept) expected))
+           (fx>= (at starts r) 0) (fx< (at starts r) (at counts r))
+           (or (fx= r 0) (fx= (at accept (fx+ expected (at starts r))) 0))
+           (rules-ok starts bases counts accept (fx+ r 1) (fx+ expected (at counts r))))))
+  ;; True when one packed action names only states and rules that exist, and POP appears only in an accepting
+  ;; callable rule whose FOLLOW set contains the class. This mirrors check-dpda-trans.
+  (def- action-ok ((g FsmGrammar) (r i64) (state i64) (cls i64) (a i64)) -> bool
+    (let ((op (act-op a)) (rc (at (fsmgrammar-counts g) r)) (k (fsm-grammar-classes g)))
+      (cond
+        ((or (fx< a 0) (fx> a 4294967295)) nil)
+        ((fx= op 0) t)
+        ((fx= op 1) (fx< (act-state a) rc))
+        ((or (fx= op 2) (fx= op 3))
+         (and (fx>= (act-rule a) 1) (fx< (act-rule a) (len (fsmgrammar-bases g))) (fx< (act-state a) rc)))
+        ((fx= op 4)
+         (and (fx>= r 1) (fx= (at (fsmgrammar-accept g) state) 1)
+              (fx= (at (fsmgrammar-follow g) (fx+ (fx* r k) cls)) 1)))
+        (t nil))))
+  ;; Validate one rule's contiguous transition range.
+  (def- actions-ok ((g FsmGrammar) (r i64) (i i64) (end i64) (k i64)) -> bool
+    (or (fx>= i end)
+        (and (action-ok g r (fx/ i k) (fxmod i k) (at (fsmgrammar-trans g) i))
+             (actions-ok g r (fx+ i 1) end k))))
+  ;; Walk the partition once rather than searching for the owning rule at every transition.
+  (def- trans-ok ((g FsmGrammar) (r i64) (k i64)) -> bool
+    (or (fx>= r (len (fsmgrammar-bases g)))
+        (let ((base (at (fsmgrammar-bases g) r)) (count (at (fsmgrammar-counts g) r)))
+          (and (actions-ok g r (fx* base k) (fx* (fx+ base count) k) k)
+               (trans-ok g (fx+ r 1) k)))))
+  ;; Larger of two bounded state or depth values.
+  (def- max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; Smaller of two bounded depth values.
+  (def- min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Memoize the longest non-consuming push chain. A negative depth denotes a cycle or an underclaimed bound.
+  (def- push-depth ((g FsmGrammar) (s i64) (left i64) (path (list i64)) (memo (map i64 i64)))
+      -> (pair i64 (map i64 i64))
+    (let ((known (map-get memo s)))
+      (cond
+        ((or (fx< left 0) (in-list s path)) (cons -1 memo))
+        ((not (null known)) (cons (if (fx> known left) -1 known) memo))
+        (t (push-edges g s 0 left (cons s path) memo 0)))))
+  ;; Only PUSH adds a DAG edge; SHIFT_PUSH already consumes a byte.
+  (def- push-edges ((g FsmGrammar) (s i64) (c i64) (left i64) (path (list i64))
+                    (memo (map i64 i64)) (peak i64)) -> (pair i64 (map i64 i64))
+    (let ((k (fsm-grammar-classes g)))
+      (if (fx>= c k)
+        (cons peak (map-put memo s peak))
+        (let ((a (at (fsmgrammar-trans g) (fx+ (fx* s k) c))))
+          (if (fx= (act-op a) 2)
+            (let* ((r (act-rule a)) (target (fx+ (at (fsmgrammar-bases g) r) (at (fsmgrammar-starts g) r)))
+                   (d (push-depth g target (fx- left 1) path memo)))
+              (if (fx< (car d) 0) d (push-edges g s (fx+ c 1) left path (cdr d) (max peak (fx+ (car d) 1)))))
+            (push-edges g s (fx+ c 1) left path memo peak))))))
+  ;; Check even unreachable rules, matching the compiled-table admission check.
+  (def- push-dag-ok ((g FsmGrammar) (s i64) (memo (map i64 i64))) -> bool
+    (or (fx>= s (fsm-grammar-states g))
+        (let ((d (push-depth g s (fsmgrammar-pmax g) nil memo)))
+          (and (fx>= (car d) 0) (push-dag-ok g (fx+ s 1) (cdr d))))))
+
+  ;; Validates a compiled grammar and returns (code . grammar). Shape errors are -1 and structural errors
+  ;; are -4, following the arena validator, which reported bounds on the header differently from a grammar
+  ;; whose tables contradicted each other.
+  (def fsm-grammar-new ((b2c (list i64)) (starts (list i64)) (bases (list i64)) (counts (list i64))
+                        (accept (list i64)) (trans (list i64)) (follow (list i64))
+                        (pmax i64) (vocab FsmVocab))
+      -> (pair i64 (? FsmGrammar))
+    (let* ((nr (len bases)) (ns (len accept)) (nt (len trans)) (k (if (fx= ns 0) 0 (fx/ nt ns))))
+      (if (or (fx< nr 1) (fx> nr 8191) (fx< ns 1) (fx> ns 65535) (not (fx= (len b2c) 256))
+              (not (fx= (len starts) nr)) (not (fx= (len counts) nr)) (fx< pmax 0) (fx> pmax 32)
+              (fx< k 1) (fx> k 256) (not (fx= nt (fx* ns k))) (not (fx= (len follow) (fx* nr k))))
+        (cons -1 nil)
+        (let ((g (make-fsmgrammar (table b2c) (table starts) (table bases) (table counts) (table accept) (table trans)
+                                   (table follow) pmax vocab)))
+          (if (and (vec-in (fsmgrammar-b2c g) 0 0 k) (vec-in (fsmgrammar-accept g) 0 0 2)
+                   (vec-in (fsmgrammar-follow g) 0 0 2)
+                   (rules-ok (fsmgrammar-starts g) (fsmgrammar-bases g) (fsmgrammar-counts g)
+                             (fsmgrammar-accept g) 0 0)
+                   (trans-ok g 0 k) (push-dag-ok g 0 (make-map)))
+            (cons 0 g) (cons -4 nil))))))
+
+  ;; ---- matcher ----
+
+  ;; Cursor snapshot: current rule, local state, stack with the top frame first, and whether EOS ended it.
+  (struct FsmSnap (rule i64) (local i64) (stack (list i64)) (terminated bool))
+  ;; One state's mask row.
+  (struct FsmRow (base (list int)) (unc (list i64)) (peak i64) (has bool))
+  ;; Uncertain-token cache entry with the original frames read, required empty-stack boundary and peak.
+  (struct FsmEnt (state i64) (frames (list i64)) (empty bool) (peak i64) (ids (list i64)))
+  ;; Frame cost counts original stack frames consumed during the successful token.
+  (struct FsmUndo (cursor FsmSnap) (frames i64))
+  ;; Indexed undo ring; insertion and eviction never walk the entire history.
+  (struct FsmHistory (entries (map i64 FsmUndo)) (next i64) (count i64) (frames i64))
+  ;; Matcher owns lazy base rows and the bounded, failure-inclusive delta cache.
+  (struct FsmMatcher
+    (vocab FsmVocab) (grammar FsmGrammar) (max-depth i64) (rule i64) (local i64) (stack (list i64))
+    (terminated bool) (undo FsmHistory) (hits i64) (misses i64) (rows (map i64 FsmRow))
+    (wcache (map i64 FsmEnt)) (pool-used i64))
+  ;; Cursor of a matcher.
+  (def- snap-of ((m FsmMatcher)) -> FsmSnap
+    (make-fsmsnap (fsmmatcher-rule m) (fsmmatcher-local m) (fsmmatcher-stack m) (fsmmatcher-terminated m)))
+  ;; Matcher moved to a cursor, with undo and telemetry untouched.
+  (def- at-snap ((m FsmMatcher) (s FsmSnap)) -> FsmMatcher
+    (make-fsmmatcher (fsmmatcher-vocab m) (fsmmatcher-grammar m) (fsmmatcher-max-depth m)
+                     (fsmsnap-rule s) (fsmsnap-local s) (fsmsnap-stack s) (fsmsnap-terminated s)
+                     (fsmmatcher-undo m) (fsmmatcher-hits m) (fsmmatcher-misses m)
+                     (fsmmatcher-rows m) (fsmmatcher-wcache m) (fsmmatcher-pool-used m)))
+
+  ;; Creates a matcher at rule 0's start, or (code . nil) for a bad depth or a grammar compiled elsewhere.
+  (def fsm-matcher-new ((v FsmVocab) (g FsmGrammar) (max-depth i64)) -> (pair i64 (? FsmMatcher))
+    (if (or (fx< max-depth 1) (fx> max-depth 512) (not (equal (fsmgrammar-vocab g) v)))
+      (cons -1 nil)
+      (cons 0 (make-fsmmatcher v g max-depth 0 (at (fsmgrammar-starts g) 0) nil nil
+                               (make-fsmhistory (make-map) 0 0 0) 0 0 (make-map) (make-map) 0))))
+  ;; Reset clears undo and the delta cache, but preserves base rows and accumulated telemetry.
+  (def fsm-matcher-reset ((m FsmMatcher)) -> FsmMatcher
+    (make-fsmmatcher (fsmmatcher-vocab m) (fsmmatcher-grammar m) (fsmmatcher-max-depth m) 0
+                     (at (fsmgrammar-starts (fsmmatcher-grammar m)) 0) nil nil (make-fsmhistory (make-map) 0 0 0)
+                     (fsmmatcher-hits m) (fsmmatcher-misses m) (fsmmatcher-rows m) (make-map) 0))
+  ;; 1 after EOS, otherwise 0.
+  (def fsm-is-terminated ((m FsmMatcher)) -> i64 (if (fsmmatcher-terminated m) 1 0))
+  ;; Mask cache hits since creation or reset.
+  (def fsm-cache-hits ((m FsmMatcher)) -> i64 (fsmmatcher-hits m))
+  ;; Mask cache misses since creation or reset.
+  (def fsm-cache-misses ((m FsmMatcher)) -> i64 (fsmmatcher-misses m))
+  ;; Tokens rollback can still undo.
+  (def fsm-undo-count ((m FsmMatcher)) -> i64 (fsmhistory-count (fsmmatcher-undo m)))
+  ;; Global state of the cursor.
+  (def fsm-global-state ((m FsmMatcher)) -> i64
+    (fx+ (at (fsmgrammar-bases (fsmmatcher-grammar m)) (fsmmatcher-rule m)) (fsmmatcher-local m)))
+  ;; True when every stack frame resumes in an accepting state. Together with the current state that is the
+  ;; eof_ok chain, which is why EOS deep inside a rule usually stays illegal.
+  (def- frames-accept ((g FsmGrammar) (stack (list i64))) -> bool
+    (or (null stack)
+        (and (fx= (at (fsmgrammar-accept g)
+                      (fx+ (at (fsmgrammar-bases g) (frame-rule (car stack))) (frame-state (car stack)))) 1)
+             (frames-accept g (cdr stack)))))
+  ;; True when EOS may end generation here.
+  (def fsm-can-eos ((m FsmMatcher)) -> bool
+    (and (not (fsmmatcher-terminated m))
+         (fx= (at (fsmgrammar-accept (fsmmatcher-grammar m)) (fsm-global-state m)) 1)
+         (frames-accept (fsmmatcher-grammar m) (fsmmatcher-stack m))))
+
+  ;; One DPDA walk, including the deepest push and lowest pop even when a token is rejected.
+  (struct FsmStep (snap (? FsmSnap)) (low i64) (peak i64) (empty bool) (cap bool) (fuel bool))
+  ;; Advance one token, resetting fuel only after consuming a byte.
+  (def- step-bytes ((g FsmGrammar) (x str) (pos i64) (r i64) (local i64) (stack (list i64))
+                    (fuel i64) (max-d i64) (fuel-lim i64) (depth i64) (low i64) (peak i64)) -> FsmStep
+    (cond
+      ((fx>= pos (len x)) (make-fsmstep (make-fsmsnap r local stack nil) low peak nil nil nil))
+      ((fx<= fuel 0) (make-fsmstep nil low peak nil nil t))
+      (t (let* ((cls (at (fsmgrammar-b2c g) (byte x pos)))
+                (state (fx+ (at (fsmgrammar-bases g) r) local))
+                (a (at (fsmgrammar-trans g) (fx+ (fx* state (fsm-grammar-classes g)) cls)))
+                (op (act-op a)))
+           (cond
+             ((fx= op 1) (step-bytes g x (fx+ pos 1) r (act-state a) stack fuel-lim max-d fuel-lim depth low peak))
+             ((or (fx= op 2) (fx= op 3))
+              (if (fx>= depth max-d)
+                (make-fsmstep nil low peak nil t nil)
+                (let ((target (act-rule a)) (d (fx+ depth 1)))
+                  (step-bytes g x (if (fx= op 3) (fx+ pos 1) pos) target
+                              (at (fsmgrammar-starts g) target)
+                              (cons (pack-frame r (act-state a)) stack)
+                              (if (fx= op 3) fuel-lim (fx- fuel 1)) max-d fuel-lim d low (max peak d)))))
+             ((fx= op 4)
+              (if (null stack)
+                (make-fsmstep nil low peak t nil nil)
+                (let ((d (fx- depth 1)))
+                  (step-bytes g x pos (frame-rule (car stack)) (frame-state (car stack)) (cdr stack)
+                              (fx- fuel 1) max-d fuel-lim d (min low d) peak))))
+             (t (make-fsmstep nil low peak nil nil nil)))))))
+  ;; Test a token with the live stack and the matcher fuel bound.
+  (def- step-token ((m FsmMatcher) (x str) (depth i64)) -> FsmStep
+    (let ((lim (fx+ (fsmmatcher-max-depth m) (fx+ (fsmgrammar-pmax (fsmmatcher-grammar m)) 1))))
+      (step-bytes (fsmmatcher-grammar m) x 0 (fsmmatcher-rule m) (fsmmatcher-local m)
+                  (fsmmatcher-stack m) lim (fsmmatcher-max-depth m) lim depth depth depth)))
+  ;; Make space for both one token and its saved original frames, evicting oldest entries first.
+  (def- undo-room ((h FsmHistory) (need i64)) -> FsmHistory
+    (let ((count (fsmhistory-count h)) (used (fsmhistory-frames h)) (xs (fsmhistory-entries h)))
+      (if (and (fx< count 4096) (fx<= (fx+ used need) 32768)) h
+        (let* ((i (fxand (fx- (fsmhistory-next h) count) 4095)) (u (map-get xs i)))
+          (undo-room (make-fsmhistory (map-del xs i) (fsmhistory-next h) (fx- count 1)
+                                      (fx- used (fsmundo-frames u))) need)))))
+  ;; Commit only a successful transition and charge the saved frames it actually overwrote.
+  (def- commit ((m FsmMatcher) (s FsmSnap) (saved i64)) -> FsmMatcher
+    (let* ((h (undo-room (fsmmatcher-undo m) saved)) (i (fsmhistory-next h))
+           (xs (map-put (fsmhistory-entries h) i (make-fsmundo (snap-of m) saved))))
+      (fsmmatcher-with-undo (at-snap m s) (make-fsmhistory xs (fxand (fx+ i 1) 4095)
+                                                          (fx+ (fsmhistory-count h) 1)
+                                                          (fx+ (fsmhistory-frames h) saved)))))
+
+  ;; Accepts one token and returns (code . matcher). Termination is checked before the token id, as in C, and
+  ;; special or empty tokens are illegal rather than invalid. A failure returns the matcher unchanged.
+  (def fsm-accept-token ((m FsmMatcher) (tok i64)) -> (pair i64 FsmMatcher)
+    (cond
+      ((fsmmatcher-terminated m) (cons -3 m))
+      ((or (fx< tok 0) (fx>= tok (fsm-vocab-size (fsmmatcher-vocab m)))) (cons -1 m))
+      ((in-list tok (fsmvocab-eos (fsmmatcher-vocab m)))
+       (if (fsm-can-eos m)
+         (cons 0 (commit m (make-fsmsnap (fsmmatcher-rule m) (fsmmatcher-local m)
+                                          (fsmmatcher-stack m) t) 0))
+         (cons -2 m)))
+      ((or (not (fx= (at (fsmvocab-special (fsmmatcher-vocab m)) tok) 0))
+           (fx= (len (at (fsmvocab-tokens (fsmmatcher-vocab m)) tok)) 0))
+       (cons -2 m))
+      (t (let* ((depth (len (fsmmatcher-stack m)))
+                (r (step-token m (at (fsmvocab-tokens (fsmmatcher-vocab m)) tok) depth)) (s (fsmstep-snap r)))
+           (if (null s) (cons -2 m) (cons 0 (commit m s (fx- depth (fsmstep-low r)))))))))
+
+  ;; Pop validated undo entries from newest to oldest, releasing each frame charge.
+  (def- undo-from ((m FsmMatcher) (h FsmHistory) (n i64)) -> FsmMatcher
+    (if (fx= n 0) (fsmmatcher-with-undo m h)
+      (let* ((i (fxand (fx- (fsmhistory-next h) 1) 4095)) (xs (fsmhistory-entries h)) (u (map-get xs i)))
+        (undo-from (at-snap m (fsmundo-cursor u))
+                   (make-fsmhistory (map-del xs i) i (fx- (fsmhistory-count h) 1)
+                                    (fx- (fsmhistory-frames h) (fsmundo-frames u))) (fx- n 1)))))
+  ;; Asking for more than the retained history is -7 and changes nothing.
+  (def fsm-rollback ((m FsmMatcher) (n int)) -> (pair i64 FsmMatcher)
+    (if (and (fixnump n) (fx>= n 0) (fx<= n (fsm-undo-count m)))
+      (cons 0 (undo-from m (fsmmatcher-undo m) n)) (cons -7 m)))
+
+  ;; ---- bitmasks ----
+
+  ;; Byte tokens eligible for DPDA stepping. EOS is tested separately even if marked special.
+  (def- byte-token ((v FsmVocab) (tok i64)) -> bool
+    (and (not (in-list tok (fsmvocab-eos v))) (fx= (at (fsmvocab-special v) tok) 0)
+         (fx> (len (at (fsmvocab-tokens v) tok)) 0)))
+  ;; True when token tok may be sampled at the current cursor.
+  (def- token-legal ((m FsmMatcher) (tok i64) (depth i64) (eos bool)) -> bool
+    (let ((v (fsmmatcher-vocab m)))
+      (cond ((in-list tok (fsmvocab-eos v)) eos)
+            ((not (byte-token v tok)) nil)
+            (t (not (null (fsmstep-snap (step-token m (at (fsmvocab-tokens v) tok) depth))))))))
+  ;; Legal token ids in increasing order.
+  (def- legal-from ((m FsmMatcher) (i i64) (depth i64) (eos bool) (acc (list i64))) -> (list i64)
+    (if (fx>= i (fsm-vocab-size (fsmmatcher-vocab m)))
+      (reverse acc)
+      (legal-from m (fx+ i 1) depth eos (if (token-legal m i depth eos) (cons i acc) acc))))
+  ;; Every token the grammar allows here.
+  (def fsm-legal-tokens ((m FsmMatcher)) -> (list i64)
+    (if (fsmmatcher-terminated m) nil
+      (legal-from m 0 (len (fsmmatcher-stack m)) (fsm-can-eos m) nil)))
+  ;; Exact u64 bit, splitting off the high nibble so no fixnum shift can truncate it.
+  (def- pow2 ((i i64)) -> int (if (fx< i 56) (fxshl 1 i) (* 72057594037927936 (fxshl 1 (fx- i 56)))))
+  ;; The abstract walk names base tokens and exits as uncertain if it needs an external frame or push room.
+  (def- classify ((m FsmMatcher) (tok i64)) -> FsmStep
+    (let* ((g (fsmmatcher-grammar m)) (lim (fx+ 9 (fsmgrammar-pmax g))))
+      (step-bytes g (at (fsmvocab-tokens (fsmmatcher-vocab m)) tok) 0
+                  (fsmmatcher-rule m) (fsmmatcher-local m) nil lim 8 lim 0 0 0)))
+  ;; Pack a base row, or build the full answer when live depth makes the base row unsafe to reuse.
+  (def- build-row ((m FsmMatcher) (i i64) (depth i64) (eos bool) (word int)
+                   (has bool) (acc (list int)) (unc (list i64)) (peak i64)) -> FsmRow
+    (let ((v (fsmmatcher-vocab m)))
+      (if (fx>= i (fsm-vocab-size v))
+        (make-fsmrow (reverse (if (fx= (fxand i 63) 0) acc (cons word acc))) (reverse unc) peak has)
+        (let* ((r (if (and (fx< depth 0) (byte-token v i)) (classify m i) nil))
+               (legal (if (fx< depth 0) (and (not (null r)) (not (null (fsmstep-snap r))))
+                        (token-legal m i depth eos)))
+               (hard (and (not (null r)) (or (fsmstep-cap r) (fsmstep-empty r) (fsmstep-fuel r))))
+               (w (if legal (+ word (pow2 (fxand i 63))) word))
+               (end (fx= (fxand i 63) 63)))
+          (build-row m (fx+ i 1) depth eos (if end 0 w) (or has legal) (if end (cons w acc) acc)
+                     (if hard (cons i unc) unc) (if (and legal (not (null r))) (max peak (fsmstep-peak r)) peak))))))
+  ;; Fill answer: the C code, exact mask words, and the matcher with its cache and telemetry updated.
+  (struct FsmFill (rc i64) (words (list int)) (matcher FsmMatcher))
+  ;; n zero words.
+  (def- zeros ((n i64)) -> (list int) (if (fx<= n 0) nil (cons 0 (zeros (fx- n 1)))))
+  ;; The delta cache uses the same 256 hash slots as the arena matcher.
+  (def- mix56 ((a i64) (b i64)) -> i64
+    (let* ((h0 (fxxor a b))
+           (h1 (fxand (fx* (fxxor h0 (fxshr h0 27)) 2654435761) 72057594037927935))
+           (h2 (fxand (fx* (fxxor h1 (fxshr h1 23)) 2246822519) 72057594037927935)))
+      (fxxor h2 (fxshr h2 25))))
+  ;; Choose a slot by global state and the top two frames, distinguishing the empty stack.
+  (def- cache-slot ((state i64) (stack (list i64))) -> i64
+    (fxand (mix56 state (mix56 (list-head-or stack 0)
+                               (if (null stack) 1 (list-head-or (cdr stack) 0)))) 255))
+  ;; Verify only the frames read by the cached walk.
+  (def- prefix-ok ((key (list i64)) (stack (list i64)) (empty bool)) -> bool
+    (if (null key) (or (not empty) (null stack))
+      (and (not (null stack)) (fx= (car key) (car stack)) (prefix-ok (cdr key) (cdr stack) empty))))
+  ;; Copy at most eight read frames into a cache key.
+  (def- take-frames ((xs (list i64)) (n i64)) -> (list i64)
+    (if (fx= n 0) nil (cons (car xs) (take-frames (cdr xs) (fx- n 1)))))
+  ;; Aggregate uncertain-token results, including both successful and unsuccessful stack observations.
+  (struct FsmDelta (low i64) (peak i64) (empty bool) (cap bool) (ids (list i64)) (count i64))
+  ;; Walk only uncertain tokens and record what can invalidate their result on another stack.
+  (def- scan-delta ((m FsmMatcher) (xs (list i64)) (depth i64) (d FsmDelta)) -> FsmDelta
+    (if (null xs) d
+      (let* ((tok (car xs)) (r (step-token m (at (fsmvocab-tokens (fsmmatcher-vocab m)) tok) depth))
+             (ok (not (null (fsmstep-snap r)))))
+        (scan-delta m (cdr xs) depth
+                    (make-fsmdelta (min (fsmdelta-low d) (fsmstep-low r))
+                                  (max (fsmdelta-peak d) (fsmstep-peak r))
+                                  (or (fsmdelta-empty d) (fsmstep-empty r))
+                                  (or (fsmdelta-cap d) (fsmstep-cap r))
+                                  (if ok (cons tok (fsmdelta-ids d)) (fsmdelta-ids d))
+                                  (if ok (fx+ (fsmdelta-count d) 1) (fsmdelta-count d)))))))
+  ;; Publish only safe, small delta entries. Recycling the pool invalidates all old slots at once.
+  (def- save-delta ((m FsmMatcher) (state i64) (slot i64) (depth i64) (d FsmDelta)) -> FsmMatcher
+    (let* ((m1 (fsmmatcher-with-misses m (fx+ (fsmmatcher-misses m) 1)))
+           (k (fx- depth (fsmdelta-low d))) (count (fsmdelta-count d)))
+      (if (or (fx> k 8) (fsmdelta-cap d) (fx> count 512)) m1
+        (let* ((used (fx+ (fsmmatcher-pool-used m) count)) (wrap (fx> used 16384))
+               (ent (make-fsment state (take-frames (fsmmatcher-stack m) k) (fsmdelta-empty d)
+                                (fx- (fsmdelta-peak d) depth) (fsmdelta-ids d))))
+          (fsmmatcher-with-pool-used
+            (fsmmatcher-with-wcache m1 (map-put (if wrap (make-map) (fsmmatcher-wcache m)) slot ent))
+            (if wrap count used))))))
+  ;; Return the delta IDs and updated cache. An empty uncertain row does not involve the cache at all.
+  (def- row-delta ((m FsmMatcher) (state i64) (row FsmRow) (depth i64)) -> (pair (list i64) FsmMatcher)
+    (if (null (fsmrow-unc row)) (cons nil m)
+      (let* ((stack (fsmmatcher-stack m)) (slot (cache-slot state stack))
+             (ent (map-get (fsmmatcher-wcache m) slot)))
+        (if (and (not (null ent)) (fx= (fsment-state ent) state)
+                 (fx<= (fx+ depth (fsment-peak ent)) (fsmmatcher-max-depth m))
+                 (prefix-ok (fsment-frames ent) stack (fsment-empty ent)))
+          (cons (fsment-ids ent) (fsmmatcher-with-hits m (fx+ (fsmmatcher-hits m) 1)))
+          (let ((d (scan-delta m (fsmrow-unc row) depth (make-fsmdelta depth depth nil nil nil 0))))
+            (cons (fsmdelta-ids d) (save-delta m state slot depth d)))))))
+  ;; Scatter disjoint bits into sparse words. Neither EOS nor uncertain IDs are in the base words.
+  (def- scatter ((ids (list i64)) (acc (map i64 int))) -> (map i64 int)
+    (if (null ids) acc
+      (let* ((tok (car ids)) (i (fxshr tok 6)))
+        (scatter (cdr ids) (map-put acc i (+ (map-get-or acc i 0) (pow2 (fxand tok 63))))))))
+  ;; Merge an immutable base row with sparse deltas without a linear lookup per bit.
+  (def- merge-words ((base (list int)) (delta (map i64 int)) (i i64) (acc (list int))) -> (list int)
+    (if (null base) (reverse acc)
+      (merge-words (cdr base) delta (fx+ i 1) (cons (+ (car base) (map-get-or delta i 0)) acc))))
+  ;; Fill from a state row, falling back to the complete live walk at the stack depth boundary.
+  (def- fill-live ((m FsmMatcher)) -> FsmFill
+    (let* ((state (fsm-global-state m)) (depth (len (fsmmatcher-stack m))) (eos (fsm-can-eos m))
+           (cached (map-get (fsmmatcher-rows m) state))
+           (row (if (null cached) (build-row m 0 -1 nil 0 nil nil nil 0) cached))
+           (m1 (if (null cached) (fsmmatcher-with-rows m (map-put (fsmmatcher-rows m) state row)) m)))
+      (if (fx> (fx+ depth (fsmrow-peak row)) (fsmmatcher-max-depth m))
+        (let ((full (build-row m 0 depth eos 0 nil nil nil 0)))
+          (make-fsmfill (if (fsmrow-has full) 0 2) (fsmrow-base full) m1))
+        (let* ((d (row-delta m1 state row depth))
+               (eos-ids (if eos (fsmvocab-eos (fsmmatcher-vocab m)) nil))
+               (words (if (and (null (car d)) (null eos-ids)) (fsmrow-base row)
+                        (merge-words (fsmrow-base row) (scatter eos-ids (scatter (car d) (make-map))) 0 nil))))
+          (make-fsmfill (if (or (fsmrow-has row) (not (null (car d))) (not (null eos-ids))) 0 2) words (cdr d))))))
+  ;; A terminated matcher emits an empty mask without touching the cache or its counters.
+  (def fsm-fill-bitmask ((m FsmMatcher) (out-words int)) -> FsmFill
+    (let ((need (fsm-mask-words-u64 (fsm-vocab-size (fsmmatcher-vocab m)))))
+      (cond ((< out-words need) (make-fsmfill -5 nil m))
+            ((fsmmatcher-terminated m) (make-fsmfill 1 (zeros need) m))
+            (t (fill-live m)))))
+  ;; u32 words of exact u64 words, little-endian within each pair and trimmed to need.
+  (def- u32-from ((xs (list int)) (need i64) (acc (list int))) -> (list int)
+    (cond
+      ((or (fx<= need 0) (null xs)) (reverse acc))
+      ((fx= need 1) (reverse (cons (mod (car xs) 4294967296) acc)))
+      (t (u32-from (cdr xs) (fx- need 2)
+                   (cons (/ (car xs) 4294967296) (cons (mod (car xs) 4294967296) acc))))))
+  ;; Fills a u32 mask, including vocabularies whose u32 word count is odd.
+  (def fsm-fill-bitmask-u32 ((m FsmMatcher) (out-words int)) -> FsmFill
+    (let ((need (fsm-mask-words-u32 (fsm-vocab-size (fsmmatcher-vocab m)))))
+      (if (< out-words need)
+        (make-fsmfill -5 nil m)
+        (let ((r (fsm-fill-bitmask m (fsm-mask-words-u64 (fsm-vocab-size (fsmmatcher-vocab m))))))
+          (make-fsmfill (fsmfill-rc r) (u32-from (fsmfill-words r) need nil) (fsmfill-matcher r))))))
+
+  ;; ---- draft tree ----
+
+  ;; Tree answer: code, one legality byte per node, and one u64 mask per node when masks were requested.
+  ;; Illegal nodes carry a zero mask, and descendants of an illegal node are illegal themselves.
+  (struct FsmTree (rc i64) (legal (list i64)) (masks (list (list int))))
+  ;; True when every parent is -1 or an earlier node, which also rules out cycles.
+  (def- parents-ok ((xs (list i64)) (i i64)) -> bool
+    (or (null xs) (and (fx>= (car xs) -1) (fx< (car xs) i) (parents-ok (cdr xs) (fx+ i 1)))))
+  ;; Walk nodes in topological order. Index parent cursors directly and never fill unrequested masks.
+  (def- tree-from ((m FsmMatcher) (root FsmSnap) (parents (list i64)) (toks (list i64)) (need i64)
+                   (i i64) (snaps (map i64 FsmSnap)) (legal (list i64)) (masks (list (list int)))) -> FsmTree
+    (if (null parents)
+      (make-fsmtree 0 (reverse legal) (reverse masks))
+      (let* ((p (car parents)) (base (if (fx< p 0) root (map-get snaps p)))
+             (r (if (null base) (cons -2 m) (fsm-accept-token (at-snap m base) (car toks))))
+             (ok (fx= (car r) 0))
+             (f (if (and ok (fx> need 0)) (fsm-fill-bitmask (cdr r) need) nil))
+             (m1 (if (null f) m (fsmmatcher-with-undo (fsmfill-matcher f) (fsmmatcher-undo m)))))
+        (tree-from m1 root (cdr parents) (cdr toks) need (fx+ i 1)
+                   (if ok (map-put snaps i (snap-of (cdr r))) snaps) (cons (if ok 1 0) legal)
+                   (if (fx= need 0) masks (cons (if (null f) (zeros need) (fsmfill-words f)) masks))))))
+
+  ;; Verifies a speculative draft tree without moving the caller's matcher. Capacity for emitted masks is
+  ;; checked in u64 words across the whole tree, exactly as the C ABI checked out_masks_words.
+  (def fsm-verify-draft-tree ((m FsmMatcher) (parents (list i64)) (toks (list i64))
+                              (emit bool) (out-mask-words int)) -> FsmTree
+    (let ((n (len parents)))
+      (cond
+        ((not (fx= n (len toks))) (make-fsmtree -1 nil nil))
+        ((fx> n 256) (make-fsmtree -7 nil nil))
+        ((fx= n 0) (make-fsmtree 0 nil nil))
+        ((and emit (< out-mask-words (fx* n (fsm-mask-words-u64 (fsm-vocab-size (fsmmatcher-vocab m))))))
+         (make-fsmtree -5 nil nil))
+        ((not (parents-ok parents 0)) (make-fsmtree -7 nil nil))
+        (t (tree-from m (snap-of m) parents toks
+                      (if emit (fsm-mask-words-u64 (fsm-vocab-size (fsmmatcher-vocab m))) 0)
+                      0 (make-map) nil nil)))))
+
+  ;; Path tokens applied to a trial matcher, or the first failure with the trial discarded.
+  (def- path-from ((m FsmMatcher) (xs (list i64))) -> (pair i64 FsmMatcher)
+    (if (null xs)
+      (cons 0 m)
+      (let ((r (fsm-accept-token m (car xs))))
+        (if (fx= (car r) 0) (path-from (cdr r) (cdr xs)) r))))
+  ;; Commits a tree path atomically. A failure anywhere returns the original matcher, including its undo
+  ;; history, rather than the prefix that happened to work.
+  (def fsm-commit-tree-path ((m FsmMatcher) (path (list i64))) -> (pair i64 FsmMatcher)
+    (cond
+      ((fx> (len path) 256) (cons -7 m))
+      ((null path) (cons 0 m))
+      (t (let ((r (path-from m path))) (if (fx= (car r) 0) r (cons (car r) m))))))
+
+  ;; ---- device spans and driver ----
+
+  ;; True when ptr is a non-null exact address whose nbytes span fits in 64 bits and meets its alignment.
+  ;; Addresses at or past 2^62 and 2^63 are ordinary here; only zero, negatives and wrapping spans fail.
+  (def fsm-span-ok ((ptr int) (nbytes int) (align i64)) -> bool
+    (and (> ptr 0) (> nbytes 0) (fx> align 0) (< (+ ptr nbytes) 18446744073709551616)
+         (= (mod ptr align) 0)))
+  ;; True when two byte spans share at least one byte. Touching spans do not overlap.
+  (def fsm-spans-overlap ((a int) (al int) (b int) (bl int)) -> bool
+    (and (> al 0) (> bl 0) (< a (+ b bl)) (< b (+ a al))))
+  ;; True when a stream handle is representable. Zero is the default stream, as it was for the C exports.
+  (def- stream-ok ((s int)) -> bool (and (>= s 0) (< s 18446744073709551616)))
+
+  ;; One checked kernel launch. Grid and block are (x y z), and args keep pointers at full width beside the
+  ;; small integers the kernel ABI declares.
+  (struct FsmLaunch (kernel str) (token int) (stream int) (grid (list i64)) (block (list i64))
+          (args (list int)) (widths (list i64)))
+  ;; GPU session remembers every stream on which its pinned module may still be running.
+  (struct (FsmDevSession w) (world w) (token int) (poisoned bool) (closed bool) (streams (list int)))
+  ;; Fresh GPU session over a driver world, with no module pinned yet.
+  (def (fsm-gpu-session w) ((world w)) -> (FsmDevSession w) (make-fsmdevsession world 0 nil nil nil))
+
+  ;; The device boundary. Pin-cached answers a token, 0 on a cold miss, or a negated driver result; pin-load
+  ;; emits and loads through the driver's own emitter, so kernel source never enters this module. Launch,
+  ;; sync and unpin answer the shim convention from fsm_cuda.aln: 0 or a negated driver result.
+  (trait (FsmDriver w !e)
+    (fsm-drv-pin-cached ((world w) (x (FsmDevSession w)) (stream int)) -> (pair int (FsmDevSession w)) !e)
+    (fsm-drv-pin-load ((world w) (x (FsmDevSession w)) (stream int)) -> (pair int (FsmDevSession w)) !e)
+    (fsm-drv-launch ((world w) (x (FsmDevSession w)) (launch FsmLaunch)) -> (pair i64 (FsmDevSession w)) !e)
+    (fsm-drv-sync ((world w) (x (FsmDevSession w)) (stream int)) -> (pair i64 (FsmDevSession w)) !e)
+    (fsm-drv-unpin ((world w) (x (FsmDevSession w)) (token int)) -> (pair i64 (FsmDevSession w)) !e))
+
+  ;; Shim result as a CUDA-style status: success stays 0 and a negated driver result becomes positive.
+  (def- map-rc ((rc i64)) -> i64 (if (fx>= rc 0) 0 (fx- 0 rc)))
+  ;; Session with its identity fields restored after a driver call. A driver may update its world, but it
+  ;; cannot clear poison, reopen a closed session or swap the module token underneath the engine.
+  (def- (pin-session w) ((before (FsmDevSession w)) (x (FsmDevSession w))) -> (FsmDevSession w)
+    (fsmdevsession-with-world before (fsmdevsession-world x)))
+  ;; Remove a drained stream; insertion uses the same identity comparison for full-width handles.
+  (def- drop-stream ((xs (list int)) (s int)) -> (list int)
+    (cond ((null xs) nil) ((= (car xs) s) (cdr xs))
+          (t (cons (car xs) (drop-stream (cdr xs) s)))))
+  ;; Remember a stream once, with the most recently submitted work first.
+  (def- (track-stream w) ((x (FsmDevSession w)) (s int)) -> (FsmDevSession w)
+    (fsmdevsession-with-streams x (cons s (drop-stream (fsmdevsession-streams x) s))))
+  ;; Poisoned form of a session.
+  (def- (poison w) ((x (FsmDevSession w))) -> (FsmDevSession w) (fsmdevsession-with-poisoned x t))
+  ;; Local refusal for a session that must not touch the driver again, or nil when work may proceed.
+  (def- (blocked w) ((x (FsmDevSession w))) -> (? i64)
+    (cond ((fsmdevsession-poisoned x) 999) ((fsmdevsession-closed x) 1) (t nil)))
+
+  ;; Module token for a launch, loading once on a cold miss. The answer is (status . session), and a failure
+  ;; poisons the session because the driver state behind it is no longer known.
+  (def- (ensure-module w !e :where (FsmDriver w !e))
+      ((x (FsmDevSession w)) (stream int)) -> (pair i64 (FsmDevSession w)) !e
+    (if (> (fsmdevsession-token x) 0)
+      (cons 0 x)
+      (let* ((r (fsm-drv-pin-cached (fsmdevsession-world x) x stream))
+             (tok (car r)) (x1 (pin-session x (cdr r))))
+        (cond
+          ((> tok 0) (if (< tok 18446744073709551616)
+                       (cons 0 (fsmdevsession-with-token x1 tok))
+                       (cons 999 (poison x1))))
+          ((< tok 0) (cons (if (fixnump tok) (map-rc tok) 999) (poison x1)))
+          (t (let* ((r2 (fsm-drv-pin-load (fsmdevsession-world x1) x1 stream))
+                    (tok2 (car r2)) (x2 (pin-session x1 (cdr r2))))
+               (cond
+                 ((and (> tok2 0) (< tok2 18446744073709551616))
+                  (cons 0 (fsmdevsession-with-token x2 tok2)))
+                 ((< tok2 0) (cons (if (fixnump tok2) (map-rc tok2) 999) (poison x2)))
+                 (t (cons 999 (poison x2))))))))))
+  ;; Checked launch after validation. Any driver failure poisons the session.
+  (def- (launch w !e :where (FsmDriver w !e))
+      ((x (FsmDevSession w)) (kernel str) (stream int) (grid (list i64)) (args (list int)) (widths (list i64)))
+      -> (pair i64 (FsmDevSession w)) !e
+    (let ((bad (blocked x)))
+      (if (not (null bad))
+        (cons bad x)
+        (let ((e (ensure-module x stream)))
+          (if (not (fx= (car e) 0))
+            e
+            (let* ((x1 (cdr e))
+                   (r (fsm-drv-launch (fsmdevsession-world x1) x1
+                                      (make-fsmlaunch kernel (fsmdevsession-token x1) stream grid
+                                                      (list 256 1 1) args widths)))
+                   (x2 (pin-session x1 (cdr r))) (rc (map-rc (car r))))
+              (cons rc (if (fx= rc 0) (track-stream x2 stream) (poison x2)))))))))
+
+  ;; Mask launch shared by the three dtypes. Bounds and alignment are fsm_cuda.aln's; span wrapping and
+  ;; logits/bitmask overlap are checked in exact arithmetic before the driver sees anything.
+  (def- (apply-mask w !e :where (FsmDriver w !e))
+      ((x (FsmDevSession w)) (kernel str) (vec-w i64) (elem i64) (logits int) (bitmasks int)
+       (batch i64) (vocab i64) (stream int)) -> (pair i64 (FsmDevSession w)) !e
+    (let ((bad (blocked x)))
+      (cond
+        ((not (null bad)) (cons bad x))
+        ((or (fx<= batch 0) (fx> batch 65535) (fx<= vocab 0) (fx> vocab 262144)
+             (not (stream-ok stream)))
+         (cons 1 x))
+        (t (let* ((mw (fx/ (fx+ vocab 63) 64))
+                  (logits-bytes (* (* batch vocab) elem)) (mask-bytes (* (* batch mw) 8)))
+             (if (or (not (fsm-span-ok logits logits-bytes elem))
+                     (not (fsm-span-ok bitmasks mask-bytes 8))
+                     (fsm-spans-overlap logits logits-bytes bitmasks mask-bytes))
+               (cons 1 x)
+               (launch x kernel stream
+                       (list (fx/ (fx+ (fx/ (fx+ vocab (fx- vec-w 1)) vec-w) 255) 256) batch 1)
+                       (list logits bitmasks batch vocab mw) '(8 8 4 4 4))))))))
+  ;; Applies packed u64 token bitmasks to fp32 logits in place.
+  (def (fsm-gpu-apply-mask-fp32 w !e :where (FsmDriver w !e))
+      ((x (FsmDevSession w)) (logits int) (bitmasks int) (batch i64) (vocab i64) (stream int))
+      -> (pair i64 (FsmDevSession w)) !e
+    (apply-mask x "alien_fsm_apply_mask_fp32_kernel" 4 4 logits bitmasks batch vocab stream))
+  ;; Applies packed u64 token bitmasks to fp16 logits in place, using the kernel's -Inf pattern.
+  (def (fsm-gpu-apply-mask-fp16 w !e :where (FsmDriver w !e))
+      ((x (FsmDevSession w)) (logits int) (bitmasks int) (batch i64) (vocab i64) (stream int))
+      -> (pair i64 (FsmDevSession w)) !e
+    (apply-mask x "alien_fsm_apply_mask_fp16_kernel" 8 2 logits bitmasks batch vocab stream))
+  ;; Applies packed u64 token bitmasks to bf16 logits in place.
+  (def (fsm-gpu-apply-mask-bf16 w !e :where (FsmDriver w !e))
+      ((x (FsmDevSession w)) (logits int) (bitmasks int) (batch i64) (vocab i64) (stream int))
+      -> (pair i64 (FsmDevSession w)) !e
+    (apply-mask x "alien_fsm_apply_mask_bf16_kernel" 8 2 logits bitmasks batch vocab stream))
+
+  ;; Single-block fp16 argmax over one logits row into a four-byte output.
+  (def (fsm-gpu-argmax-fp16 w !e :where (FsmDriver w !e))
+      ((x (FsmDevSession w)) (logits int) (vocab i64) (out int) (stream int))
+      -> (pair i64 (FsmDevSession w)) !e
+    (let ((bad (blocked x)))
+      (cond
+        ((not (null bad)) (cons bad x))
+        ((or (fx<= vocab 0) (fx> vocab 262144) (not (stream-ok stream))
+             (not (fsm-span-ok logits (* vocab 2) 2)) (not (fsm-span-ok out 4 4))
+             (fsm-spans-overlap logits (* vocab 2) out 4))
+         (cons 1 x))
+        (t (launch x "alien_fsm_argmax_fp16_kernel" stream (list 1 1 1) (list logits vocab out) '(8 4 8))))))
+
+  ;; Drains a stream. A failed drain poisons the session, because work may have been lost silently.
+  (def (fsm-gpu-sync w !e :where (FsmDriver w !e))
+      ((x (FsmDevSession w)) (stream int)) -> (pair i64 (FsmDevSession w)) !e
+    (let ((bad (blocked x)))
+      (cond
+        ((not (null bad)) (cons bad x))
+        ((not (stream-ok stream)) (cons 1 x))
+        (t (let* ((r (fsm-drv-sync (fsmdevsession-world x) x stream))
+                  (x1 (pin-session x (cdr r))) (rc (map-rc (car r))))
+             (cons rc (if (fx= rc 0) (fsmdevsession-with-streams x1 (drop-stream (fsmdevsession-streams x1) stream))
+                        (poison x1))))))))
+  ;; Stop at the first failed drain; a failed sync poisons the session before unpin can run.
+  (def- (drain-streams w !e :where (FsmDriver w !e))
+      ((x (FsmDevSession w)) (xs (list int))) -> (pair i64 (FsmDevSession w)) !e
+    (if (null xs) (cons 0 x)
+      (let ((r (fsm-gpu-sync x (car xs))))
+        (if (fx= (car r) 0) (drain-streams (cdr r) (cdr xs)) r))))
+  ;; Drain the caller's stream and every other outstanding stream before unpinning the module.
+  (def (fsm-gpu-close w !e :where (FsmDriver w !e))
+      ((x (FsmDevSession w)) (stream int)) -> (pair i64 (FsmDevSession w)) !e
+    (cond
+      ((fsmdevsession-poisoned x) (cons 999 x))
+      ((fsmdevsession-closed x) (cons 0 x))
+      ((not (stream-ok stream)) (cons 1 x))
+      ((= (fsmdevsession-token x) 0) (cons 0 (fsmdevsession-with-closed x t)))
+      (t (let ((r (drain-streams x (cons stream (drop-stream (fsmdevsession-streams x) stream)))))
+           (if (not (fx= (car r) 0))
+             r
+             (let* ((x1 (cdr r))
+                    (u (fsm-drv-unpin (fsmdevsession-world x1) x1 (fsmdevsession-token x1)))
+                    (x2 (pin-session x1 (cdr u))) (rc (map-rc (car u))))
+               (if (fx= rc 0)
+                 (cons 0 (fsmdevsession-with-closed (fsmdevsession-with-token x2 0) t))
+                 (cons rc (poison x2)))))))))
+
+  ;; ---- registration ----
+
+  ;; Wire verbs this engine owns. There are none, and the empty list is the registry answer an integration
+  ;; check can compare against every other module.
+  (def fsm-verb-names () -> (list str) nil)
+  ;; Owner of a verb in this engine, which is always nobody.
+  (def fsm-registry-owner ((verb str)) -> (? str) (if (fx< (len verb) 0) "engine_fsm" nil)))
