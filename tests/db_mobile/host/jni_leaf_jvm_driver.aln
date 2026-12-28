@@ -1,0 +1,673 @@
+;;; Run the JNI smoke, rescue and handle-churn checks with a live HotSpot JNI table.
+;;; JNI_CreateJavaVM enables -Xcheck:jni before any of the tested calls. Every native method is found by its Java
+;;; descriptor in the AlienDBNative class and called through the JVM, which loads the library and binds the symbol.
+
+(import sh :as sh)
+(import str :as s)
+
+(extern-c create-vm "JNI_CreateJavaVM" ((vm c-ptr) (env c-ptr) (args c-ptr)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-exit "_Exit" ((status i32)) -> void)
+
+;; A JavaVM or JNIEnv pointer, then the global reference to the AlienDBNative class that every thread shares.
+(type Jni (vec int))
+
+;; Look up a function in the standard JNI or JavaVM table. Slots are native
+;; pointer words on the LP64 targets exercised by the JNI suite.
+(def- table-slot ((handle Jni) (slot i64)) -> int !ffi
+  (ffi-read-ptr (ffi-read-ptr (at handle 0) 0) (fx* slot 8)))
+
+;; Require a JNI assertion and preserve its original check ID.
+(def- check ((ok bool) (id i64)) -> bool
+  (if ok t (error (cat "JNI_FAIL_" (str id)))))
+
+;; Fail on a pending Java exception before the next JNI call can hide it.
+(def- no-exception ((env Jni) (call str)) -> bool !ffi
+  (if (= (call-c-fn (c-fn (c-ptr) -> u8) (table-slot env 228) (at env 0)) 0)
+    t
+    (error (cat "JNI_PENDING_EXCEPTION after " call))))
+
+;; Allocate a zeroed native frame. Every caller frees after its final JNI call.
+(def- frame ((bytes i64)) -> int !ffi
+  (let ((p (c-calloc 1 bytes)))
+    (if (= p 0) (error "JNI scratch allocation failed") p)))
+
+;; Write each JNI argument as one 8-byte jvalue. The JVM reads the low bytes of a narrower one.
+(def- write-jvalues ((p int) (i i64) (args (list int))) -> i64 !ffi
+  (if (null args)
+    i
+    (progn (ffi-write-i64 p (fx* i 8) (car args)) (write-jvalues p (fx+ i 1) (cdr args)))))
+
+;; Call a static native method through the JVM and require no pending exception. A name or descriptor that the class
+;; doesn't declare raises NoSuchMethodError, and one that the library doesn't export raises UnsatisfiedLinkError.
+(def- call-native ((env Jni) (name str) (desc str) (args (list int))) -> int !ffi
+  (let* ((e (at env 0)) (clazz (at env 1))
+         (id (call-c-fn (c-fn (c-ptr c-ptr c-str c-str) -> c-ptr) (table-slot env 113) e clazz name desc))
+         (_ (no-exception env (cat "GetStaticMethodID " name desc)))
+         (p (frame (fx* 8 (fx+ (len args) 1)))))
+    (defer (c-free p))
+    (write-jvalues p 0 args)
+    (let ((result
+            (cond
+              ((s/ends-with desc ")J") (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i64) (table-slot env 134) e clazz id p))
+              ((s/ends-with desc ")I") (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> i32) (table-slot env 131) e clazz id p))
+              ((s/ends-with desc ")Z") (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> u8) (table-slot env 119) e clazz id p))
+              ((s/ends-with desc ")[B") (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> c-ptr) (table-slot env 116) e clazz id p))
+              (t (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr) -> void) (table-slot env 143) e clazz id p) 0))))
+      (no-exception env name)
+      result)))
+
+;; Declare every parameter of a native method as an int.
+(def- int-params (params)
+  (if (null params) nil (cons (list (car params) 'int) (int-params (cdr params)))))
+
+;; Define a caller for one native method, so the compiler checks the number of arguments at each use.
+(defmacro define-native (fn name desc &rest params)
+  `(def- ,fn ((env Jni) ,@(int-params params)) -> int !ffi
+     (call-native env ,name ,desc (list ,@params))))
+
+(define-native shell-create "nativeShellCreate" "(Ljava/lang/String;Ljava/lang/String;JI[I)J" root cont budget slots st)
+(define-native shell-destroy "nativeShellDestroy" "(J)I" sh)
+(define-native create-db "nativeDbCreate" "(JLjava/lang/String;IJ[B[I)[B" sh name dur budget req st)
+(define-native open-db "nativeDbOpen" "(JLjava/lang/String;Z[I)J" sh name wr fl)
+(define-native open-db-options "nativeOpenWithOpts2" "(JLjava/lang/String;ZIII[B[I)J" sh name wr mm ver fmt defs fl)
+(define-native set-format "nativeSetSegFormat" "(JI)I" db fmt)
+(define-native mapped-count "nativeMappedSegmentCount" "(J)I" db)
+(define-native cancel-checkpoint "nativeRequestCheckpointCancel" "(J)V" db)
+(define-native close-db "nativeDbClose" "(J)I" db)
+(define-native close-db-loss "nativeDbCloseWithLoss" "(J[J)I" db loss)
+(define-native destroy-db "nativeDbDestroy" "(JLjava/lang/String;)I" sh name)
+(define-native poll-loss "nativePollDurabilityLoss" "(J[J)I" db range)
+(define-native set-loss-callback "nativeSetDurabilityLostCallback" "(JZ)I" db en)
+(define-native profile-level "nativeProfileLevel" "(J)I" sh)
+(define-native validate-store-id "nativeValidateBridgeStoreId" "(Ljava/lang/String;)I" id)
+(define-native emit-hint "nativeEmitLiveHint" "(Ljava/lang/String;Ljava/lang/String;J)I" id tag gen)
+(define-native durability-class "nativeDetectDurabilityClass" "(J[I)I" sh out-class)
+(define-native free-space "nativeFreeSpaceBytes" "(J[J)I" sh bytes)
+(define-native random-bytes "nativeRandomBytes" "(I)[B" len)
+(define-native mmap-set "nativeSetMmapEnabled" "(JZ)I" sh en)
+(define-native mmap-enabled "nativeMmapEnabled" "(J)Z" sh)
+(define-native create-db-sealed "nativeDbCreateSealed" "(JLjava/lang/String;IJ[B[BJ[B[B[I)[B" sh name dur bud did ar gid sy req st)
+(define-native open-db-sealed "nativeDbOpenSealed" "(JLjava/lang/String;Z[B[BJ[BJ[I)J" sh name wr did ar gid sy minGen fl)
+(define-native flush-db "nativeDbFlush" "(J[J)I" db lsn)
+(define-native manifest-gen "nativeDbManifestGeneration" "(J[J)I" db gen)
+(define-native exec-raw "nativeDbExecRaw" "(J[B[I)[B" db req st)
+(define-native write-raw "nativeDbWriteRaw" "(J[BZ[I)[B" db req flush st)
+(define-native sync-seal "nativeDbSyncSeal" "(JI[B[I)[B" db dir raw st)
+(define-native sync-pass "nativeDbSyncPassSealed" "(JLjava/lang/String;JJ[I)[B" db peer pass budget meta)
+(define-native sync-step "nativeDbSyncStepSealed" "(JILjava/lang/String;[BJJ[I)[B" db role peer envelope pt maxRows meta)
+
+;; Write one JavaVMOption and its text, in a slot of `size` bytes. A longer text fails instead of being cut.
+(def- write-option ((option int) (text int) (size i64) (value str)) -> any !ffi
+  (check (fx< (len value) size) 104)
+  (ffi-write-bytes text size value)
+  (ffi-write-ptr option 0 text))
+
+;; Start the VM with checked JNI. Both the class file and the library are under dir.
+(def- start-vm ((out int) (dir str)) -> i64 !ffi
+  (let* ((p (frame 12360)) (options (ffi-ptr-add p 24)) (text (ffi-ptr-add p 72)))
+    (defer (c-free p))
+    (write-option options text 4096 "-Xcheck:jni")
+    (write-option (ffi-ptr-add options 16) (ffi-ptr-add text 4096) 4096 (cat "-Djava.class.path=" dir))
+    (write-option (ffi-ptr-add options 32) (ffi-ptr-add text 8192) 4096 (cat "-Djava.library.path=" dir))
+    (ffi-write-i32 p 0 65544)  ;; JNI_VERSION_1_8
+    (ffi-write-i32 p 4 3)      ;; nOptions
+    (ffi-write-ptr p 8 options)
+    (create-vm out (ffi-ptr-add out 8) p)))
+
+;; Load AlienDBNative, whose initializer loads the library, and keep a reference that is valid on every thread.
+(def- find-class ((env Jni)) -> int !ffi
+  (let ((found (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) (table-slot env 6) (at env 0) "com/alien/dbmobile/AlienDBNative")))
+    (no-exception env "FindClass")
+    (let ((clazz (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) (table-slot env 21) (at env 0) found)))
+      (check (not (= clazz 0)) 105)
+      clazz)))
+
+;; Attach an Alien worker to the Java VM and return its thread-local environment.
+(def- attach ((vm Jni)) -> Jni !ffi
+  (let ((p (frame 8)))
+    (defer (c-free p))
+    (check (= (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (table-slot vm 4) (at vm 0) p 0) 0) 100)
+    (vec (ffi-read-ptr p 0) (at vm 1))))
+
+;; Release the worker's JNI environment before it reports completion.
+(def- detach ((vm Jni)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr) -> i32) (table-slot vm 5) (at vm 0)))
+
+;; Construct a JVM string from modified UTF-8, including test-only NUL/surrogates.
+(def- jstr ((env Jni) (text str)) -> int !ffi
+  (let ((string (call-c-fn (c-fn (c-ptr c-str) -> c-ptr) (table-slot env 167) (at env 0) text)))
+    (no-exception env "NewStringUTF")
+    string))
+
+;; Allocate the primitive array type at the specified JNI allocation slot.
+(def- array ((env Jni) (slot i64) (n i64)) -> int !ffi
+  (let ((arr (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (table-slot env slot) (at env 0) n)))
+    (no-exception env "New<Type>Array")
+    arr))
+
+;; A jintArray of the requested length, initialized by the JVM to zero.
+(def- ints ((env Jni) (n i64)) -> int !ffi (array env 179 n))
+
+;; A jlongArray of the requested length, initialized by the JVM to zero.
+(def- longs ((env Jni) (n i64)) -> int !ffi (array env 180 n))
+
+;; Copy arbitrary test input bytes into a fresh jbyteArray.
+(def- bytes-array ((env Jni) (data str)) -> int !ffi
+  (let* ((n (len data)) (arr (array env 176 n)) (p (frame (fx+ n 1))))
+    (defer (c-free p))
+    (ffi-write-bytes p n data)
+    (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (table-slot env 208) (at env 0) arr 0 n p)
+    (no-exception env "SetByteArrayRegion")
+    arr))
+
+;; Read a returned array's length, or -1 for null. -Xcheck:jni aborts here if the bridge deleted the local reference.
+(def- array-length ((env Jni) (arr int)) -> i64 !ffi
+  (if (= arr 0)
+    -1
+    (let ((n (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (table-slot env 171) (at env 0) arr)))
+      (no-exception env "GetArrayLength")
+      n)))
+
+;; Copy exactly one JNI array element into or out of native scratch.
+(def- array-element ((env Jni) (slot i64) (arr int) (i i64) (p int)) -> any !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (table-slot env slot) (at env 0) arr i 1 p)
+  (no-exception env "<Get|Set><Type>ArrayRegion"))
+
+;; Read the status or flags written to a jintArray by the JNI bridge.
+(def- int-at ((env Jni) (arr int) (i i64)) -> i64 !ffi
+  (let ((p (frame 4)))
+    (defer (c-free p))
+    (array-element env 203 arr i p)
+    (ffi-read-i32 p 0)))
+
+;; Read a loss-range, free-space or LSN output from a jlongArray.
+(def- long-at ((env Jni) (arr int) (i i64)) -> int !ffi
+  (let ((p (frame 8)))
+    (defer (c-free p))
+    (array-element env 204 arr i p)
+    (ffi-read-i64 p 0)))
+
+;; Set a sentinel to detect omitted or out-of-range jintArray writes.
+(def- int-set ((env Jni) (arr int) (i i64) (val i64)) -> any !ffi
+  (let ((p (frame 4)))
+    (defer (c-free p))
+    (ffi-write-i32 p 0 val)
+    (array-element env 211 arr i p)))
+
+;; Set a sentinel to detect omitted or out-of-range jlongArray writes.
+(def- long-set ((env Jni) (arr int) (i i64) (val int)) -> any !ffi
+  (let ((p (frame 8)))
+    (defer (c-free p))
+    (ffi-write-i64 p 0 val)
+    (array-element env 212 arr i p)))
+
+;; Attach this worker to the JVM, run body with its environment and send the outcome once it has detached. A failed
+;; check is sent as #(err message), so its ID reaches the parent instead of a timeout.
+(def- run-attached ((vm Jni) (parent pid) (body (fn (Jni) any (!ffi !fs)))) -> i64 (!ffi !fs !actors !try)
+  (send parent
+    (xa-try
+      (lambda () -> any
+        (let ((env (attach vm)))
+          (defer (check (= (detach vm) 0) 101))
+          (let ((result (funcall body env)))
+            (no-exception env "the worker body")
+            result)))))
+  0)
+
+;; Report a failed or silent worker and exit at once, since other workers may still use shared native memory.
+(def- worker-failed ((message str)) -> any (!ffi !io)
+  (print-err message)
+  (c-exit 1))
+
+;; Wait for one worker's result, or end the process with its failed check.
+(def- await-worker () -> any (!ffi !io !actors)
+  (if-some (reply (recv-timeout 10000))
+    (let ((outcome (cdr reply)))
+      (if (equal (at outcome 0) 'ok) (at outcome 1) (worker-failed (str (at outcome 1)))))
+    (worker-failed "JNI worker timed out")))
+
+;; Try a database from a thread that doesn't own it. Return its profile, close and loss-poll results.
+(def- foreign-probe ((vm Jni) (sh int) (db int) (parent pid) (smoke bool)) -> i64 (!ffi !fs !actors !try)
+  (run-attached vm parent
+    (lambda ((env Jni)) -> any
+      (let ((closed (close-db env db)))
+        (if smoke
+          (let ((profile (profile-level env sh))
+                (loss (poll-loss env db (longs env 2))))
+            (cancel-checkpoint env db)
+            (vec profile closed loss))
+          (vec 0 closed 0))))))
+
+;; Use a separate JVM-attached owner and wait for its bounded reply.
+(def- probe-owner ((vm Jni) (sh int) (db int) (smoke bool)) -> (vec int) (!ffi !fs !io !actors !try)
+  (spawn foreign-probe (list vm sh db (self) smoke))
+  (await-worker))
+
+;; Validation before a shell exists, including modified UTF-8 edge cases.
+(def- validate-strings ((env Jni)) -> bool !ffi
+  (let* ((store (jstr env "notes_v1"))
+         (dotted (jstr env "notes.v1"))
+         (embedded (jstr env (cat "a" (bytes-byte 192) (bytes-byte 128) "b")))
+         (isolated (jstr env (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))))
+         (empty (jstr env "")))
+    (check (= (validate-store-id env store) 0) 1)
+    (check (= (validate-store-id env dotted) -1) 2)
+    (check (= (validate-store-id env embedded) -1) 3)
+    (check (= (validate-store-id env isolated) -1) 4)
+    (check (= (validate-store-id env empty) -1) 5)
+    (check (= (validate-store-id env
+                   (jstr env "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) -1) 6)
+    (check (= (emit-hint env store (jstr env "items.list:v1") 7) 0) 7)
+    (check (= (emit-hint env store (jstr env "a..b") 7) -1) 8)
+    (check (= (emit-hint env store (jstr env "items") -1) -1) 9)
+    (check (= (emit-hint env store empty 1) -1) 71)
+    (check (= (emit-hint env store embedded 1) -1) 71)
+    (check (= (emit-hint env (jstr env "n-1") (jstr env "a:b.c") 0) 0) 71)
+    (check (= (emit-hint env dotted (jstr env "items") 1) -1) 55)))
+
+;; Reject invalid budgets, slot counts, and NUL-containing paths. Return the live shell.
+(def- smoke-shell ((env Jni) (base str) (st int)) -> int (!ffi !fs)
+  (let* ((root (cat base "/root"))
+         (root-name (jstr env root))
+         (cont (jstr env base))
+         (bad-root (jstr env (cat root (bytes-byte 192) (bytes-byte 128) "x"))))
+    (sh/mkdir-p root)
+    (check (and (= (shell-create env root-name cont -1 4 st) 0) (= (int-at env st 0) -1)) 12)
+    (check (and (= (shell-create env root-name cont 67108864 0 st) 0) (= (int-at env st 0) -1)) 13)
+    (check (and (= (shell-create env bad-root cont 67108864 4 st) 0) (= (int-at env st 0) -1)) 14)
+    (let ((sh (shell-create env root-name cont 67108864 4 st))
+          (cls (ints env 1))
+          (space (longs env 1)))
+      (check (and (> sh 0) (= (int-at env st 0) 0)) 15)
+      (check (>= (profile-level env sh) 1) 16)
+      (check (= (durability-class env sh cls) 0) 17)
+      (check (and (= (free-space env sh space) 0) (>= (long-at env space 0) 0)) 18)
+      (check (and (= (mmap-set env sh 1) 0) (= (mmap-enabled env sh) 1)) 19)
+      sh)))
+
+;; Check open flags, malformed names and requests, and required and optional key lengths.
+(def- smoke-rejected-open ((env Jni) (sh int) (st int) (fl int) (req int)) -> bool !ffi
+  (let* ((name (jstr env "db1"))
+         (sealed (jstr env "s1"))
+         (bad-name (jstr env (cat "caf" (bytes-byte 195) (bytes-byte 169)
+                                 (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))))
+         (full-key (array env 176 32))
+         (short-key (array env 176 31))
+         (u60-overflow 1152921504606846976))
+    (check (and (= (open-db-options env sh name 1 3 0 0 0 fl) 0) (= (int-at env fl 0) -1)) 20)
+    (check (and (= (open-db-options env sh name 1 0 4 0 0 fl) 0) (= (int-at env fl 0) -1)) 21)
+    (check (and (= (open-db-options env sh name 1 0 0 3 0 fl) 0) (= (int-at env fl 0) -1)) 22)
+    (check (and (= (create-db env sh name 1 1048576 (array env 176 0) st) 0) (= (int-at env st 0) -1)) 23)
+    (check (and (= (create-db env sh bad-name 1 1048576 req st) 0) (= (int-at env st 0) -1)) 24)
+    (check (and (= (create-db-sealed env sh sealed 1 1048576 short-key full-key 1 0 req st) 0)
+                (= (int-at env st 0) -19)) 25)
+    (check (and (= (create-db-sealed env sh sealed 1 1048576 full-key full-key -1 0 req st) 0)
+                (= (int-at env st 0) -1)) 26)
+    (check (and (= (create-db-sealed env sh sealed 1 1048576 full-key full-key u60-overflow 0 req st) 0)
+                (= (int-at env st 0) -1)) 27)
+    (check (and (= (open-db-sealed env sh sealed 1 full-key short-key 0 0 0 fl) 0)
+                (= (int-at env fl 0) -19)) 28)
+    (check (and (= (open-db-sealed env sh sealed 1 full-key full-key 0 0 u60-overflow fl) 0)
+                (= (int-at env fl 0) -1)) 29)
+    (check (and (= (create-db-sealed env sh sealed 1 1048576 full-key full-key 1 short-key req st) 0)
+                (= (int-at env st 0) -19)) 52)
+    (check (and (= (create-db-sealed env sh sealed 1 1048576 0 full-key 1 0 req st) 0)
+                (= (int-at env st 0) -19)) 53)
+    (check (and (= (open-db-sealed env sh sealed 1 full-key 0 -1 full-key 0 fl) 0)
+                (= (int-at env fl 0) -1)) 54)
+    (check (= (durability-class env sh (ints env 0)) -1) 56)))
+
+;; Check short status/meta arrays and invalid arguments across byte operations.
+(def- smoke-bytes ((env Jni) (sh int) (db int) (st int) (req int) (live-name int)) -> bool !ffi
+  (let* ((s0 (ints env 0))
+         (m1 (ints env 1))
+         (m3 (ints env 3))
+         (peer (jstr env "p"))
+         (name (jstr env "db1"))
+         (sealed (jstr env "s1"))
+         (key (array env 176 32)))
+    (int-set env m1 0 77)
+    (int-set env m3 0 77)
+    (int-set env m3 1 78)
+    (int-set env m3 2 79)
+    (check (= (sync-seal env db 0 req s0) 0) 41)
+    (check (= (sync-seal env db 0 req 0) 0) 41)
+    (check (and (= (sync-step env db 0 peer req 0 0 m1) 0) (= (int-at env m1 0) -1)) 42)
+    (int-set env m1 0 77)
+    (check (and (= (sync-pass env db peer 1 1 m1) 0) (= (int-at env m1 0) -1)) 43)
+    (check (and (= (sync-step env db 2 peer req 0 0 m3) 0)
+                (= (int-at env m3 0) -1) (= (int-at env m3 1) 0)) 44)
+    (int-set env m3 0 77)
+    (check (and (= (sync-step env db 1 peer req -1 0 m3) 0) (= (int-at env m3 0) -1)) 45)
+    (int-set env m3 0 77)
+    (check (and (= (sync-step env db 0 peer req 0 -1 m3) 0) (= (int-at env m3 0) -1)) 46)
+    (check (and (= (exec-raw env db (array env 176 0) st) 0) (= (int-at env st 0) -1)) 47)
+    (int-set env st 0 77)
+    (check (and (= (create-db env sh name 1 -1 req st) 0) (= (int-at env st 0) -1)) 67)
+    (int-set env st 0 77)
+    (check (and (= (create-db env sh name 1 1 0 st) 0) (= (int-at env st 0) -1)) 70)
+    (int-set env st 0 77)
+    (check (and (= (create-db env 0 name 1 1 req st) 0) (= (int-at env st 0) -1)) 68)
+    (check (= (create-db-sealed env sh sealed 1 1 key key 1 0 req s0) 0) 69)
+    (int-set env m1 0 77)
+    (check (and (= (open-db-options env sh live-name 1 0 0 0 0 m1) 0)
+                (= (int-at env m1 0) 77)) 48)
+    (check (= (open-db-options env sh live-name 1 0 0 0 0 0) 0) 49)
+    (check (and (= (open-db-sealed env sh sealed 1 key key 0 0 0 m1) 0)
+                (= (int-at env m1 0) -1)) 50)))
+
+;; Check scalar calls, optional/required outputs and stale handles.
+(def- smoke-scalars ((env Jni) (sh int) (db int)) -> bool !ffi
+  (let ((one (longs env 1)) (empty (longs env 0)))
+    (long-set env one 0 -5)
+    (check (and (>= (mapped-count env db) 0) (= (poll-loss env db (longs env 2)) 0)) 34)
+    (check (and (= (flush-db env db 0) 0) (= (flush-db env db empty) 0)) 57)
+    (check (and (= (flush-db env db one) 0) (>= (long-at env one 0) 0)) 58)
+    (check (and (= (manifest-gen env db 0) -1) (= (manifest-gen env db empty) -1)) 59)
+    (check (and (= (free-space env sh 0) -1) (= (free-space env sh empty) -1)) 60)
+    (check (and (= (set-format env db 3) -1) (= (set-format env db 1) 0)) 61)
+    (check (and (= (durability-class env sh 0) -1) (= (destroy-db env sh (jstr env "")) -1)) 62)
+    (check (and (= (profile-level env 0) -1) (= (mmap-enabled env 0) 0)) 63)
+    (check (and (= (mapped-count env 0) -1) (= (set-loss-callback env 0 1) -1)) 64)))
+
+;; Distinct, valid keys must pass JNI validation and reach the core profile gate.
+(def- smoke-sealed-profile ((env Jni) (sh int) (req int) (st int) (fl int)) -> bool !ffi
+  (let* ((name (jstr env "sealed_db"))
+         (kd (bytes-array env "11111111111111111111111111111111"))
+         (ka (bytes-array env "22222222222222222222222222222222"))
+         (ks (bytes-array env "33333333333333333333333333333333")))
+    (check (and (= (create-db-sealed env sh name 0 8388608 kd ka 7 ks req st) 0)
+                (= (int-at env st 0) -17)) 65)
+    (check (and (= (open-db-sealed env sh name 1 kd ka 7 ks 0 fl) 0)
+                (= (int-at env fl 0) -17)) 66)))
+
+;; Exercise the live database before and after close, with a distinct foreign owner.
+(def- smoke ((vm Jni) (env Jni) (base str) (creq str)) -> i64 (!ffi !io !fs !actors !try)
+  (validate-strings env)
+  (check (and (= (random-bytes env 0) 0) (= (random-bytes env 4097) 0)) 10)
+  (let ((rnd (random-bytes env 32)))
+    (check (= (array-length env rnd) 32) 11))
+  (let* ((st (ints env 1)) (fl (ints env 3))
+         (req (bytes-array env (bytes-byte 1)))
+         (sh (smoke-shell env base st))
+         (create-req (bytes-array env creq))
+         (name (jstr env "live_db")))
+    (smoke-rejected-open env sh st fl req)
+    (check (and (> (array-length env (create-db env sh name 0 8388608 create-req st)) 0)
+                (= (int-at env st 0) 0)) 30)
+    (let ((db (open-db env sh name 1 fl)) (loss (longs env 3)))
+      (check (and (> db 0) (= (int-at env fl 0) 0) (= (int-at env fl 1) 1)) 31)
+      (check (= (shell-destroy env sh) -5) 32)
+      (check (and (= (set-format env db 0) -1) (= (set-format env db 2) 0)) 33)
+      (smoke-bytes env sh db st req name)
+      (smoke-scalars env sh db)
+      (let ((foreign (probe-owner vm sh db t)))
+        (check (and (>= (at foreign 0) 1) (= (at foreign 1) -1) (= (at foreign 2) -1)) 35))
+      (check (and (= (close-db-loss env db loss) 0) (= (long-at env loss 0) 0)) 36)
+      (check (= (close-db env db) -1) 37)
+      (let ((db2 (open-db-options env sh name 1 1 1 2 0 fl)))
+        (check (and (> db2 0) (not (= db2 db)) (= (int-at env fl 0) 0) (= (close-db env db2) 0)) 38))
+      (let ((db3 (open-db env sh name 1 0)))
+        (check (and (> db3 0) (= (close-db env db3) 0)) 51))
+      (check (= (destroy-db env sh name) 0) 39))
+    (smoke-sealed-profile env sh create-req st fl)
+    (check (and (= (shell-destroy env sh) 0) (= (shell-destroy env sh) -1)) 40))
+  0)
+
+;; Keep the rescue assertions distinct from the smoke and churn assertions.
+(def- rescue-check ((ok bool) (id i64)) -> bool
+  (if ok t (error (cat "RESCUE_FAIL_" (str id)))))
+
+;; Copy a successful raw GET reply out of its jbyteArray for byte-for-byte comparison.
+(def- rescue-get ((env Jni) (db int) (req int) (st int)) -> str !ffi
+  (let* ((reply (exec-raw env db req st)) (n (array-length env reply)))
+    (rescue-check (and (fx>= n 0) (= (int-at env st 0) 0)) 1)
+    (let ((p (frame (fx+ n 1))))
+      (defer (c-free p))
+      (call-c-fn (c-fn (c-ptr c-ptr i32 i32 c-ptr) -> void) (table-slot env 200) (at env 0) reply 0 n p)
+      (no-exception env "GetByteArrayRegion")
+      (ffi-read-str p n))))
+
+;; Push a directory's children onto the pending path stack.
+(def- queue-rescue-files ((dir str) (names (list str)) (pending (list str))) -> (list str)
+  (if (null names) pending
+    (queue-rescue-files dir (cdr names) (cons (sh/path-join dir (car names)) pending))))
+
+;; List regular files under the private rescue directory without recursing through symlinked directories.
+(def- rescue-files ((pending (list str)) (files (list str))) -> (list str) !fs-ro
+  (if (null pending) (s/sort-strings files)
+    (let ((p (car pending)) (rest (cdr pending)))
+      (cond ((and (sh/dir-p p) (not (sh/symlink-p p))) (rescue-files (queue-rescue-files p (sys-readdir p) rest) files))
+            ((sh/file-p p) (rescue-files rest (cons p files)))
+            (t (rescue-files rest files))))))
+
+;; Read the files in the stable order from rescue-files.
+(def- read-rescue-files ((paths (list str)) (acc (list (pair str str)))) -> (list (pair str str)) !fs-ro
+  (if (null paths) acc
+    (let ((p (car paths)))
+      (read-rescue-files (cdr paths) (cons (cons p (read-file p)) acc)))))
+
+;; Record both names and contents so a read-only rescue cannot change or add a file unnoticed.
+(def- rescue-snapshot ((root str)) -> (list (pair str str)) !fs-ro
+  (read-rescue-files (rescue-files (list root) nil) nil))
+
+;; Find the largest log; after the two writes it holds the rows under test.
+(def- rescue-log ((files (list (pair str str))) (best (pair str str))) -> (pair str str)
+  (if (null files) best
+    (let ((f (car files)))
+      (rescue-log (cdr files)
+        (if (and (s/ends-with (car f) ".adml") (fx> (len (cdr f)) (len (cdr best)))) f best)))))
+
+;; Load one encoded request from the suite's fixtures into the JVM.
+(def- rescue-req ((env Jni) (wd str) (name str)) -> int (!ffi !fs-ro)
+  (bytes-array env (read-file (sh/path-join wd name))))
+
+;; Healthy rescue must read both rows and never open for writing. A normal writable reopen makes both rows durable.
+(def- rescue-healthy ((env Jni) (sh int) (name int) (fl int) (st int) (get2 int) (two str)) -> bool !ffi
+  (rescue-check (and (= (open-db-options env sh name 1 0 3 0 0 fl) 0) (= (int-at env fl 0) -1)) 6)
+  (let ((db (open-db-options env sh name 0 0 3 0 0 fl)))
+    (rescue-check (and (> db 0) (= (int-at env fl 0) 0) (= (int-at env fl 1) 0)
+                       (equal (rescue-get env db get2 st) two)) 7)
+    (rescue-check (= (close-db env db) 0) 8))
+  (let ((db (open-db-options env sh name 1 0 0 0 0 fl)))
+    (rescue-check (and (> db 0) (= (close-db env db) 0)) 9)))
+
+;; Every non-rescue verify mode must report a damaged database.
+(def- rescue-rejected-modes ((env Jni) (sh int) (name int) (fl int) (ver i64)) -> bool !ffi
+  (if (fx= ver 3) t
+    (progn
+      (rescue-check (and (= (open-db-options env sh name 0 0 ver 0 0 fl) 0) (= (int-at env fl 0) -6)) (fx+ 10 ver))
+      (rescue-rejected-modes env sh name fl (fx+ ver 1)))))
+
+;; Tear the last log byte, then verify that only rescue opens the database and exposes the prefix without writing.
+(def- rescue-damaged ((env Jni) (sh int) (name int) (fl int) (st int) (root str)
+                      (get1 int) (get2 int) (put2 int) (one str) (none str)) -> bool (!ffi !fs !fs-ro)
+  (let* ((log (rescue-log (rescue-snapshot root) (cons "" "")))
+         (data (cdr log)))
+    (rescue-check (fx> (len data) 0) 9)
+    (write-file (car log) (sub data 0 (fx- (len data) 1))))
+  (let ((was (rescue-snapshot root)))
+    (rescue-rejected-modes env sh name fl 0)
+    (let ((db (open-db-options env sh name 0 0 3 0 0 fl)))
+      (rescue-check (and (> db 0) (= (int-at env fl 0) 0) (= (int-at env fl 1) 0)) 13)
+      (rescue-check (and (equal (rescue-get env db get1 st) one) (equal (rescue-get env db get2 st) none)) 14)
+      (write-raw env db put2 1 st)
+      (rescue-check (equal (rescue-get env db get2 st) none) 15)
+      (rescue-check (and (= (close-db env db) 0) (equal (rescue-snapshot root) was)) 16))))
+
+;; Exercise real JNI rescue on both a healthy database and the same database with a torn final log entry.
+(def- rescue ((env Jni) (base str) (creq str) (wd str)) -> bool (!ffi !fs !fs-ro)
+  (let* ((root (sh/path-join base "rescue"))
+         (st (ints env 1)) (fl (ints env 3)) (name (jstr env "hurt"))
+         (put1 (rescue-req env wd "write1.admq")) (put2 (rescue-req env wd "write2.admq"))
+         (get1 (rescue-req env wd "get1.admq")) (get2 (rescue-req env wd "get2.admq"))
+         (get3 (rescue-req env wd "get3.admq")))
+    (sh/mkdir-p root)
+    (let ((sh (shell-create env (jstr env root) (jstr env base) 67108864 4 st)))
+      (rescue-check (and (> sh 0) (not (= (create-db env sh name 0 8388608 (bytes-array env creq) st) 0))) 2)
+      (let ((db (open-db-options env sh name 1 0 0 0 0 fl)))
+        (rescue-check (and (> db 0) (not (= (write-raw env db put1 1 st) 0)) (= (int-at env st 0) 0)) 3)
+        (rescue-check (and (not (= (write-raw env db put2 1 st) 0)) (= (int-at env st 0) 0)) 4)
+        (let* ((one (rescue-get env db get1 st)) (two (rescue-get env db get2 st)) (none (rescue-get env db get3 st)))
+          (rescue-check (and (not (equal one none)) (not (equal two none)) (= (close-db env db) 0)) 5)
+          (rescue-healthy env sh name fl st get2 two)
+          (rescue-damaged env sh name fl st root get1 get2 put2 one none)))
+      (rescue-check (= (shell-destroy env sh) 0) 17))))
+
+;; Create a shell with its own root while sharing the suite's container directory.
+(def- churn-shell ((env Jni) (base str) (i i64) (st int)) -> int (!ffi !fs)
+  (let ((root (cat base "/churn" (str i))))
+    (sh/mkdir-p root)
+    (shell-create env (jstr env root) (jstr env base) 67108864 8 st)))
+
+;; Create every shell slot and check the handle, status and global uniqueness.
+(def- churn-shells ((env Jni) (base str) (st int) (i i64) (acc (list int))) -> (list int) (!ffi !fs)
+  (if (fx= i 16)
+    (reverse acc)
+    (let ((sh (churn-shell env base i st)))
+      (check (and (> sh 0) (= (int-at env st 0) 0)) 10)
+      (churn-shells env base st (fx+ i 1) (cons sh acc)))))
+
+;; Set up each worker's distinct database before opening it on the owner thread.
+(def- churn-databases ((env Jni) (sh int) (req int) (st int) (k i64)) -> i64 !ffi
+  (if (fx= k 4)
+    0
+    (progn
+      (check (> (array-length env (create-db env sh (jstr env (cat "churn" (str k))) 0 8388608 req st)) 0) 12)
+      (churn-databases env sh req st (fx+ k 1)))))
+
+;; Exercise cross-owner close while adjacent owners churn. Shared words use
+;; release/acquire so workers may observe either a live handle or a stale one.
+(def- churn-rounds ((env Jni) (sh int) (k i64) (live int) (name int) (fl int)
+                    (loss int) (range int) (round i64) (seen (list int))) -> (list int) !ffi
+  (if (fx= round 40)
+    seen
+    (let* ((db (open-db env sh name 1 fl))
+           (other (ffi-atomic-load-acq-i64 live (fx* (fxmod (fx+ k 1) 4) 8))))
+      (check (and (> db 0) (= (int-at env fl 0) 0)) 1)
+      (ffi-atomic-store-rel-i64! live (fx* k 8) db)
+      (if (= other 0) nil
+        (let ((rc (close-db env other)))
+          (check (or (= rc -1) (= rc -5)) 2)))
+      (check (= (shell-destroy env sh) -5) 3)
+      (check (= (set-loss-callback env db (fxxor (fxand round 1) 1)) 0) 4)
+      (check (= (flush-db env db 0) 0) 5)
+      (long-set env range 0 77)
+      (check (and (= (poll-loss env db range) 0) (= (long-at env range 0) 77)) 6)
+      (long-set env loss 0 77)
+      (check (and (= (close-db-loss env db loss) 0)
+                  (= (long-at env loss 0) 0) (= (long-at env loss 1) 0) (= (long-at env loss 2) 0)) 7)
+      (check (= (close-db env db) -1) 8)
+      (check (= (poll-loss env db range) -1) 8)
+      (check (= (set-loss-callback env db 1) -1) 8)
+      (cancel-checkpoint env db)
+      (churn-rounds env sh k live name fl loss range (fx+ round 1) (cons db seen)))))
+
+;; Run one database owner attached to the same JVM as the main thread.
+(def- churn-worker ((vm Jni) (sh int) (k i64) (live int) (parent pid)) -> i64 (!ffi !fs !actors !try)
+  (run-attached vm parent
+    (lambda ((env Jni)) -> any
+      (churn-rounds env sh k live (jstr env (cat "churn" (str k))) (ints env 3) (longs env 3) (longs env 2) 0 nil))))
+
+;; Start the four owners before waiting for any of their replies.
+(def- start-owners ((vm Jni) (sh int) (live int) (k i64)) -> i64 (!ffi !fs !actors !try)
+  (if (fx= k 4)
+    0
+    (progn
+      (spawn churn-worker (list vm sh k live (self)))
+      (start-owners vm sh live (fx+ k 1)))))
+
+;; Verify exact handle uniqueness across all shells and database owners.
+(def- add-handles ((handles (list int)) (seen (map int bool)) (id i64)) -> (map int bool)
+  (if (null handles)
+    seen
+    (let ((handle (car handles)))
+      (check (not (has seen handle)) id)
+      (add-handles (cdr handles) (put seen handle t) id))))
+
+;; Wait for all owners to detach before checking assertions or freeing scratch.
+(def- join-owners ((remaining i64) (handles (list int))) -> (list int) (!ffi !io !actors)
+  (if (fx= remaining 0) handles (join-owners (fx- remaining 1) (append (await-worker) handles))))
+
+;; Releasing all shells must allow the core engine to start again.
+(def- shell-life ((env Jni) (base str)) -> bool (!ffi !fs)
+  (let* ((sh (churn-shell env base 0 (ints env 1)))
+         (db (if (> sh 0) (open-db env sh (jstr env "churn0") 1 (ints env 3)) 0)))
+    (and (> db 0) (= (flush-db env db 0) 0) (= (close-db env db) 0)
+         (= (shell-destroy env sh) 0))))
+
+;; Repeat the restart on a worker that fully detaches from the JVM on exit.
+(def- life-worker ((vm Jni) (base str) (parent pid)) -> i64 (!ffi !fs !actors !try)
+  (run-attached vm parent (lambda ((env Jni)) -> any (shell-life env base))))
+
+;; Alternate short-lived workers and the original JVM thread.
+(def- restart-shells ((vm Jni) (env Jni) (base str) (i i64)) -> i64 (!ffi !io !fs !actors !try)
+  (if (fx= i 40)
+    0
+    (let ((ok
+            (if (fx= (fxand i 1) 0)
+              (progn
+                (spawn life-worker (list vm base (self)))
+                (await-worker))
+              (shell-life env base))))
+      (check ok 17)
+      (restart-shells vm env base (fx+ i 1)))))
+
+;; Destroy every shell and refuse the corresponding stale handle.
+(def- destroy-shells ((env Jni) (shells (list int))) -> i64 !ffi
+  (if (null shells)
+    0
+    (let ((sh (car shells)))
+      (check (and (= (shell-destroy env sh) 0) (= (shell-destroy env sh) -1)) 14)
+      (destroy-shells env (cdr shells)))))
+
+;; Stress the live handle table with four JVM-attached owners and 16 shells.
+(def- churn ((vm Jni) (env Jni) (base str) (creq str)) -> i64 (!ffi !io !fs !actors !try)
+  (let* ((st (ints env 1))
+         (shells (churn-shells env base st 0 nil))
+         (sh (car shells))
+         (live (frame 32)))
+    (defer (c-free live))
+    (churn-databases env sh (bytes-array env creq) st 0)
+    (start-owners vm sh live 0)
+    (let* ((handles (join-owners 4 nil))
+           (shell-set (add-handles shells (make-map) 10)))
+      (check (fx= (len (add-handles handles shell-set 1)) 176) 13))
+    (let* ((flags (ints env 3))
+           (idle (open-db env sh (jstr env "churn0") 1 flags)))
+      (check (and (> idle 0) (= (int-at env flags 0) 0)) 15)
+      (check (and (= (at (probe-owner vm sh idle nil) 1) -1)
+                  (= (close-db env idle) 0)) 16))
+    (check (and (= (churn-shell env base 16 st) 0) (= (int-at env st 0) -11)) 11)
+    (destroy-shells env shells)
+    (restart-shells vm env base 0)))
+
+;; Create one JVM for this process. A local-reference frame covers the test
+;; body, so the cases may keep JNI strings and arrays alive across native calls.
+(def main () -> i64 (!ffi !io !fs !fs-ro !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (mode (at args 0))
+         (base (at args 1))
+         (creq (read-file (at args 2)))
+         (out (frame 16)))
+    (defer (c-free out))
+    (check (= (start-vm out (at args 3)) 0) 102)
+    (let* ((clazz (find-class (vec (ffi-read-ptr out 8) 0)))
+           (vm (vec (ffi-read-ptr out 0) clazz))
+           (env (vec (ffi-read-ptr out 8) clazz)))
+      (defer (call-c-fn (c-fn (c-ptr) -> i32) (table-slot vm 3) (at vm 0)))
+      (check (= (call-c-fn (c-fn (c-ptr i32) -> i32) (table-slot env 19) (at env 0) 128) 0) 103)
+      (defer (call-c-fn (c-fn (c-ptr c-ptr) -> c-ptr) (table-slot env 20) (at env 0) 0))
+      (let ((verdict
+              (cond ((equal mode "smoke") (smoke vm env base creq)
+                     "[OK] jni_leaf_s_test (live -Xcheck:jni JVM E2E against real libaliendb_mobile.so)")
+                    ((equal mode "rescue") (rescue env base creq (at args 3))
+                     "[OK] jni_leaf_s_test (live -Xcheck:jni JVM rescue of a damaged database)")
+                    ((equal mode "churn") (churn vm env base creq)
+                     "[OK] jni_leaf_s_test (live -Xcheck:jni JVM churn: 4 owner threads, shell cap)")
+                    (t (error "expected smoke, rescue or churn")))))
+        (no-exception env "the test body")
+        (print verdict))
+      0)))

@@ -1029,6 +1029,7 @@
       "tests/ml_mobile/kernel_builds/runtime.aln"
       "tests/ml_mobile/kernel_builds/wasm.aln"
       "tests/touch/leaf_s/helpers/jvm_startup.aln"
+      "tests/db_mobile/host/jni_leaf_jvm_driver.aln"
       "tests/db_mobile/host/jni_leaf_unit_driver.aln"
       "tests/db_mobile/host/packaged_consumer_jni_abi.aln"
       "tests/db_mobile/host/packaged_consumer_jni_check.aln"

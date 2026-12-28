@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/jni_leaf_s_suite.aln -- 4-target ELF64 binary audit, AArch64 x18/x28 disassembly
 ;;; check, C99/C11 --emit-header parity, real shared -fPIC .so 0 JUMP_SLOT + 0 dynsym export check,
-;;; live -Xcheck:jni JVM smoke/regression test, ASan/UBSan + Valgrind unit suite, and exact-exit leaf
+;;; live -Xcheck:jni JVM smoke, rescue and churn tests, sanitizer-runtime + Valgrind unit suite, and exact-exit leaf
 ;;; mutant kills for `lib/db_mobile/adm_jni_leaf_s.aln` and `adm_jni_shell_leaf_s.aln` (Waves 3F, 10O, 12G, 12N, 12P,
 ;;; 12X, 13G, 13M, 13O, 13V, 18AA).
 ;;;
@@ -11,11 +11,12 @@
 
 (import android_so_image :as asi)
 (import android_so_link :as asl)
+(import elf :as elf)
 (import linker_args :as la)
+(import result :as res)
 (import sh :as sh)
 (import str :as s)
 (import jni_leaf_s_fixtures :as jf)
-(import host.jni_leaf_unit_driver :as unit)
 (import jni_mutants :as mutants)
 
 ;; Which shard this process is, as (k . n). Shard 0 of 1 means the whole suite, which is what
@@ -153,7 +154,7 @@
 
 ;; Probe a host binary on PATH.
 (def- find-tool ((name str)) -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v -- \"$1\"" "_" name) "")))
     (if (fx= (at r 0) 0)
       (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
       nil)))
@@ -246,33 +247,52 @@
           ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
           (t ""))))
 
-;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
-(def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
-  (let* ((src (sh/path-join wd "san_probe.c"))
-         (bin (sh/path-join wd "san_probe"))
-         (_ (write-file src "int main(void) { return 0; }\n"))
-         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
-    (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+;; Home of the JDK whose launcher is javac, following symlinks. A path that readlink can't follow stays as it is.
+(def- launcher-home ((javac str)) -> str !exec
+  (let ((real (sh/exec-cmd (list "readlink" "-f" javac) "")))
+    (sh/dirname (sh/dirname (if (fx= (at real 0) 0) (s/trim (at real 1)) javac)))))
 
-;; Resolve JDK home from $JAVA_HOME or realpath(javac); returns nil if jni.h or java/javac absent.
-(def- find-jdk () -> (? (vec str)) (!fs-ro !exec)
-  (let* ((jh-env (sh/getenv "JAVA_HOME"))
-         (javac (or (if (and (not (null jh-env)) (sh/exec-p (sh/path-join jh-env "bin/javac")))
-                      (sh/path-join jh-env "bin/javac") nil)
-                    (find-tool "javac")))
-         (java (or (if (and (not (null jh-env)) (sh/exec-p (sh/path-join jh-env "bin/java")))
-                     (sh/path-join jh-env "bin/java") nil)
-                   (find-tool "java"))))
-    (if (or (null javac) (null java))
-      nil
-      (let* ((rp (sh/exec-cmd (list "readlink" "-f" javac) ""))
-             (real-jc (if (fx= (at rp 0) 0) (s/trim (at rp 1)) javac))
-             (jh (sh/dirname (sh/dirname real-jc)))
-             (inc1 (sh/path-join jh "include"))
-             (inc2 (sh/path-join inc1 "linux")))
-        (if (and (sh/file-p (sh/path-join inc1 "jni.h")) (sh/file-p (sh/path-join inc2 "jni_md.h")))
-          (vec java javac inc1 inc2)
-          nil)))))
+;; Homes that may hold a whole JDK, best first: JAVA_HOME when it has javac, the real home of that javac, which may be
+;; a symlink into another folder, and the home of javac on PATH.
+(def- jdk-candidates () -> (list str) (!fs-ro !exec)
+  (let* ((home (or (sh/getenv "JAVA_HOME") ""))
+         (javac (sh/path-join home "bin/javac"))
+         (named (if (and (not (equal home "")) (sh/exec-p javac)) (list home (launcher-home javac)) nil))
+         (found (find-tool "javac")))
+    (append named (if (null found) nil (list (launcher-home found))))))
+
+;; True when home has every file.
+(def- has-files ((home str) (files (list str))) -> bool !fs-ro
+  (or (null files) (and (sh/file-p (sh/path-join home (car files))) (has-files home (cdr files)))))
+
+;; First of the homes that has every file, or nil.
+(def- home-with ((homes (list str)) (files (list str))) -> (? str) !fs-ro
+  (cond ((null homes) nil)
+        ((has-files (car homes) files) (car homes))
+        (t (home-with (cdr homes) files))))
+
+;; The two JNI headers of a JDK home.
+(def- jni-headers () -> (list str) (list "include/jni.h" "include/linux/jni_md.h"))
+
+;; The first home with the JNI headers and libjvm.so, or nil. The bridge and the VM then come from one JDK.
+(def- jvm-home () -> (? str) (!fs-ro !exec)
+  (home-with (jdk-candidates) (cons "lib/server/libjvm.so" (jni-headers))))
+
+;; Include flags of the JDK that can run the bridge, or else of one with only the headers. Nil without either.
+(def- find-jni-headers () -> (? (list str)) (!fs-ro !exec)
+  (if-some (home (or (jvm-home) (home-with (jdk-candidates) (jni-headers))))
+    (list (cat "-I" (sh/path-join home "include")) (cat "-I" (sh/path-join home "include/linux")))
+    nil))
+
+;; Include flags for adm_jni.c. Without a JDK, link the tracked Android shim in as jni.h, since its mock JNI table
+;; declares every call the bridge makes. That library is only built and audited, never loaded into a JVM.
+(def- jni-cflags ((root str) (wd str)) -> (list str) (!io !fs !fs-ro !exec)
+  (or (find-jni-headers)
+      (let ((shim (sh/path-join wd "shim_jni")))
+        (sh/mkdir-p shim)
+        (sh/exec-cmd (list "ln" "-sf" (sh/path-join root "ext/touch/android/am_jni_leaf_s.h") (sh/path-join shim "jni.h")) "")
+        (print "[INFO] jni_leaf_s_test (real .so): no JDK headers, building against the tracked Android JNI shim")
+        (list (cat "-I" shim) "-DALIEN_TOUCH_ANDROID_SHIM"))))
 
 ;; All 34 JNI methods must survive hidden-by-default linking; the Alien-S leaves stay local with no PLT calls.
 (def- verify-so-visibility ((re str) (so str) (label str)) -> i64 (!io !exec)
@@ -289,65 +309,36 @@
        (progn (print-err (cat "[FAIL] " label " expected 34 JNI exports:\n" (at sr 1))) -1))
       (t 0))))
 
-;; Run each live -Xcheck:jni JVM class of `classes` against a freshly linked libaliendb_mobile.so; returns 0 or -1.
-(def- run-jvm-classes ((wd str) (java str) (jdir str) (args (list str)) (classes (list str))) -> i64 (!io !exec)
-  (if (null classes)
-    0
-    (let ((jr (sh/exec-cmd (append (list java "-Xcheck:jni" (cat "-Djava.library.path=" wd) "-cp" jdir
-                                         (cat "com.alien.dbmobile." (car classes)))
-                                   args)
-                           "")))
-      (if (not (fx= (at jr 0) 0))
-        (progn (print-err (cat "[FAIL] JVM -Xcheck:jni " (car classes) ":\n" (at jr 1) (at jr 2))) -1)
-        (progn
-          (print (s/trim (at jr 1)))
-          (run-jvm-classes wd java jdir args (cdr classes)))))))
-
-;; Write each named request into wd and return the paths in order.
-(def- write-reqs ((wd str) (xs (list (pair str str)))) -> (list str) !fs
-  (if (null xs) nil
-    (let* ((p (sh/path-join wd (car (car xs)))) (_ (write-file p (cdr (car xs))))) (cons p (write-reqs wd (cdr xs))))))
-
-;; Compile and run the live -Xcheck:jni JVM E2E, rescue and handle-churn suites.
-(def- run-jvm-e2e ((wd str) (java str) (javac str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((jdir (sh/path-join wd "java"))
-         (cdir (sh/path-join jdir "com/alien/dbmobile"))
-         (dbdir (sh/path-join wd "jvmdb"))
-         (creq (sh/path-join wd "create.admq"))
-         (_ (sh/mkdir-p cdir)) (_ (sh/mkdir-p dbdir))
-         (_ (write-file creq (jf/build-create-admq)))
-         (reqs (write-reqs wd (jf/build-row-admqs)))
-         (fn1 (sh/path-join cdir "AlienDBNative.java"))
-         (fn2 (sh/path-join cdir "JniLeafSmoke.java"))
-         (fn3 (sh/path-join cdir "JniHandleChurn.java"))
-         (_ (write-file fn1 (jf/java-native-src)))
-         (_ (write-file fn2 (jf/java-smoke-src)))
-         (fn4 (sh/path-join cdir "JniRescue.java"))
-         (_ (write-file fn3 (jf/java-churn-src)))
-         (_ (write-file fn4 (jf/java-rescue-src)))
-         (jc (sh/exec-cmd (list javac "-d" jdir fn1 fn2 fn3 fn4) "")))
-    (if (not (fx= (at jc 0) 0))
-      (progn (print-err (cat "[FAIL] JVM javac:\n" (at jc 1) (at jc 2))) -1)
-      (run-jvm-classes wd java jdir (cons dbdir (cons creq reqs)) (list "JniLeafSmoke" "JniRescue" "JniHandleChurn")))))
-
-;; One run of build_android_so.aln with the stand-in NDK under wd, whose linker's result is a copy of so.
-(def- stand-in-build ((root str) (wd str) (so str) (map-p str) (log-p str) (objs str)) -> (tuple i64 str str) !exec
+;; One run of tree's build_android_so.aln with the stand-in NDK under wd, whose linker's result is a copy of so.
+(def- stand-in-build ((root str) (tree str) (wd str) (so str) (map-p str) (log-p str) (objs str)) -> (tuple i64 str str) !exec
   (sh/exec-env (list (cons "ANDROID_NDK_HOME" (sh/path-join wd "stub-ndk")) (cons "ADM_MAP_CAPTURE" map-p)
                      (cons "ADM_LOG_CAPTURE" log-p) (cons "ADM_OBJ_CAPTURE" objs) (cons "ADM_SO" so))
                (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                     (sh/path-join root "ext/db_mobile/android/build_android_so.aln")
+                     (sh/path-join tree "ext/db_mobile/android/build_android_so.aln")
                      "--api" "99" "--out" (sh/path-join wd "stub/libaliendb_mobile.so")) ""))
+
+;; A source tree for the refused builds, whose Alien compiler only creates each object. The stand-in linker ignores the objects,
+;; and the capture run has compiled the real ones, so compiling the engine twice more would check nothing.
+(def- quick-tree ((root str) (wd str)) -> str (!io !fs !exec)
+  (let* ((tree (sh/path-join wd "quick-tree")) (bin (sh/path-join tree "build")) (cc (sh/path-join bin "alien")))
+    (sh/mkdir-p bin)
+    ;; alien-run and the packager refuse symlinked folders, so the sources are copies.
+    (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && cp -R --parents ext/db_mobile lib/db_mobile \"$2\"" "_" root tree) "")
+    (sh/exec-cmd (list "ln" "-s" (sh/path-join root "build/alien-ir-verify") bin) "")
+    (write-file cc "#!/bin/sh\nprev=\nfor a in \"$@\"; do\n  if [ \"$prev\" = --out-obj ]; then : > \"$a\" || exit 1; fi\n  prev=$a\ndone\n")
+    (sh/exec-cmd (list "chmod" "+x" cc) "")
+    tree))
 
 ;; The packager must refuse a library that also exports a name of another package, name it, and keep the library that the
 ;; capture run published, with the refused one beside it and no staging file. The name differs from ours in one letter,
 ;; so a check for "Java_", or for our prefix without its last character, would let it pass.
-(def- refuses-extra-export ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+(def- refuses-extra-export ((root str) (tree str) (wd str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((bad (sh/path-join wd "stand-in-bad.so")) (dir (sh/path-join wd "stub")) (out (sh/path-join dir "libaliendb_mobile.so"))
          (old (if (sh/file-p out) (read-file out) ""))
          (objs (sh/path-join wd "refused_objs"))
          (_ (sh/mkdir-p objs))
          (_ (write-file bad (asi/so-with (list "Java_com_alien_dbmobile_AlienDBNative_nativeOpen" "Java_com_alien_dbmobiles_x"))))
-         (r (stand-in-build root wd bad (sh/path-join wd "refused.map") (sh/path-join wd "refused.log") objs))
+         (r (stand-in-build root tree wd bad (sh/path-join wd "refused.map") (sh/path-join wd "refused.log") objs))
          (names (s/split-ws (at (sh/exec-cmd (list "env" "LC_ALL=C" "ls" "-A" dir) "") 1))))
     (or (and (fx= (at r 0) 1) (s/contains (at r 2) "the linked library exports Java_com_alien_dbmobiles_x, which is not a Java_com_alien_dbmobile_* name; it is kept as ")
              (not (equal old "")) (equal old (read-file out)) (equal names (list "libaliendb_mobile.so" "libaliendb_mobile.so.refused"))
@@ -358,10 +349,10 @@
 
 ;; A library that nobody can read must be refused like any other, without an exception, and the published one stays. It holds
 ;; an extra export, so root, who can read it, sees it refused too.
-(def- refuses-unreadable ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+(def- refuses-unreadable ((root str) (tree str) (wd str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((bad (sh/path-join wd "stand-in-bad.locked")) (dir (sh/path-join wd "stub")) (out (sh/path-join dir "libaliendb_mobile.so")) (old (if (sh/file-p out) (read-file out) ""))
          (_ (write-file bad (asi/so-with (list "Java_com_alien_dbmobiles_x"))))
-         (r (stand-in-build root wd bad (sh/path-join wd "refused.map") (sh/path-join wd "refused.log") (sh/path-join wd "refused_objs")))
+         (r (stand-in-build root tree wd bad (sh/path-join wd "refused.map") (sh/path-join wd "refused.log") (sh/path-join wd "refused_objs")))
          (names (s/split-ws (at (sh/exec-cmd (list "env" "LC_ALL=C" "ls" "-A" dir) "") 1))))
     (or (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] build_android_so: the linked library ") (s/contains (at r 2) "; it is kept as ")
              (not (equal old "")) (equal old (read-file out)) (equal names (list "libaliendb_mobile.so" "libaliendb_mobile.so.refused")))
@@ -400,7 +391,7 @@
                                 "  if [ \"$prev\" = -o ]; then case $a in *.so|*.so.tmp.*) cp \"$ADM_SO\" \"$a\" && case $ADM_SO in *.locked) chmod 0 \"$a\" ;; esac ;; *) : > \"$a\" ;; esac || exit 1; fi\n"
                                 "  prev=$a\ndone\n")))
          (cm (sh/exec-cmd (list "chmod" "+x" cc) ""))
-         (r (stand-in-build root wd so map-p log-p objs)))
+         (r (stand-in-build root root wd so map-p log-p objs)))
     (if (and (fx= (at cm 0) 0) (fx= (at r 0) 0) (sh/file-p map-p))
       map-p
       (progn (print-err (cat "[FAIL] build_android_so.aln version-script capture:\n" (at r 1) (at r 2))) nil))))
@@ -447,44 +438,46 @@
                             (list "max-page-size=16384" "noexecstack" "relro" "now")))))))
 
 ;; Link the real objects with the generated version script under ld.lld --no-undefined-version (the NDK r27c
-;; default): only the 34 JNI methods export, and an undefined literal must fail. The checks of the packager itself come
-;; first, because they need neither tool. Returns 0 ok, 1 skip, -1 fail.
-(def- check-version-script-link ((root str) (wd str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let ((map-p (capture-version-script root wd)) (ld (find-tool "ld.lld")) (re (find-tool "readelf")))
+;; default): only the 34 JNI methods export, and an undefined literal must fail. Returns 0 ok, 1 skip, -1 fail.
+(def- link-version-script ((wd str) (map-p str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((ld (find-tool "ld.lld"))
+        (re (find-tool "readelf")))
+    (if (or (null ld) (null re))
+      (progn (print "[SKIP] jni_leaf_s_test (version script link): ld.lld or readelf not found") 1)
+      (let* ((so (sh/path-join wd "libaliendb_mobile_vs.so"))
+             (link (append (list ld "-shared" "--no-undefined-version" "-o" so) objs))
+             (rl (sh/exec-cmd (append link (list (cat "--version-script=" map-p))) ""))
+             (rs (if (fx= (at rl 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") rl))
+             (n (count-exports (s/split-lines (at rs 1)) 0 0))
+             (bad-p (sh/path-join wd "undefined_adm_jni.map"))
+             (_ (write-file bad-p (s/replace-all (read-file map-p) "global:" "global:\n    JNI_OnLoad;")))
+             (rb (sh/exec-cmd (append link (list (cat "--version-script=" bad-p))) "")))
+        (cond
+          ((not (and (fx= (at rl 0) 0) (fx= (at rs 0) 0)))
+           (progn (print-err (cat "[FAIL] version-script link:\n" (at rs 2))) -1))
+          ((not (and (fx= (car n) 34) (fx= (cdr n) 0)))
+           (progn (print-err (cat "[FAIL] version-script exports beyond 34 JNI methods:\n" (at rs 1))) -1))
+          ((not (and (not (fx= (at rb 0) 0)) (s/contains (at rb 2) "JNI_OnLoad")))
+           (progn (print-err "[FAIL] ld.lld accepted an undefined JNI_OnLoad version-script entry") -1))
+          (t (progn (print "[OK] jni_leaf_s_test (ld.lld --no-undefined-version: 34 JNI exports only)")
+                    (real-link wd ld map-p))))))))
+
+;; Audit the captured Android build, which needs neither a JDK nor lld, then link its version script.
+(def- check-version-script ((root str) (wd str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((map-p (capture-version-script root wd)))
     (cond
       ((null map-p) -1)
       ((not (check-captured-build wd))
-       (print-err "[FAIL] build_android_so.aln captured objects or link line lost section collection") -1)
-      ((not (and (refuses-extra-export root wd) (refuses-unreadable root wd))) -1)
-      ((or (null ld) (null re)) (print "[SKIP] jni_leaf_s_test (version script): ld.lld or readelf not found") 1)
+       (progn (print-err "[FAIL] build_android_so.aln captured objects or link line lost section collection") -1))
+      ((not (let ((tree (quick-tree root wd))) (and (refuses-extra-export root tree wd) (refuses-unreadable root tree wd)))) -1)
       (t
-       (let* ((so (sh/path-join wd "libaliendb_mobile_vs.so"))
-              (link (append (list ld "-shared" "--no-undefined-version" "-o" so) objs))
-              (rl (sh/exec-cmd (append link (list (cat "--version-script=" map-p))) ""))
-              (rs (if (fx= (at rl 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") rl))
-              (n (count-exports (s/split-lines (at rs 1)) 0 0))
-              (bad-p (sh/path-join wd "undefined_adm_jni.map"))
-              (_ (write-file bad-p (s/replace-all (read-file map-p) "global:" "global:\n    JNI_OnLoad;")))
-              (rb (sh/exec-cmd (append link (list (cat "--version-script=" bad-p))) "")))
-         (cond
-           ((not (and (fx= (at rl 0) 0) (fx= (at rs 0) 0)))
-            (progn (print-err (cat "[FAIL] version-script link:\n" (at rs 2))) -1))
-           ((not (and (fx= (car n) 34) (fx= (cdr n) 0)))
-            (progn (print-err (cat "[FAIL] version-script exports beyond 34 JNI methods:\n" (at rs 1))) -1))
-           ((not (and (not (fx= (at rb 0) 0)) (s/contains (at rb 2) "JNI_OnLoad")))
-            (progn (print-err "[FAIL] ld.lld accepted an undefined JNI_OnLoad version-script entry") -1))
-           (t (progn (print "[OK] jni_leaf_s_test (ld.lld --no-undefined-version: 34 JNI exports only; packager refuses an extra one)")
-                     (real-link wd ld map-p)))))))))
+       (print "[OK] jni_leaf_s_test (captured Android build: sections, one runtime, collected link line; bad exports refused)")
+       (link-version-script wd map-p objs)))))
 
 ;; Build real libaliendb_mobile.so without --version-script and audit 0 JUMP_SLOT & 0 dynsym.
 (def- build-real-so ((root str) (wd str) (cc str) (htgt str) (jleaf-o str) (shleaf-o str)) -> i64
   (!io !fs !fs-ro !exec)
-  (let* ((jdk (find-jdk))
-         (sinc (sh/path-join wd "scratch_jni"))
-         (_ (if (null jdk)
-              (progn (sh/mkdir-p sinc) (write-file (sh/path-join sinc "jni.h") (jf/scratch-jni-header)))
-              0))
-         (jni-inc (if (null jdk) (list (cat "-I" sinc)) (list (cat "-I" (at jdk 2)) (cat "-I" (at jdk 3)))))
+  (let* ((jni-inc (jni-cflags root wd))
          (alien (sh/path-join root "build/alien"))
          (lib-dir (sh/path-join root "lib"))
          (core-dir (sh/path-join root "ext/db_mobile/core"))
@@ -566,12 +559,88 @@
         (sh/path-join wd "sleaf.o") (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "core_s.o")
         jleaf-o shleaf-o (sh/path-join wd "sp.o") (sh/path-join wd "core.o") (sh/path-join wd "jni.o")))
 
-;; Run the live -Xcheck:jni JVM classes, or skip them when there's no JDK.
-(def- run-jvm-leg ((wd str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((jdk (find-jdk)))
-    (if (null jdk)
-      (progn (print "[SKIP] jni_leaf_s_test (live -Xcheck:jni JVM E2E): javac/java/jni.h not found") 1)
-      (run-jvm-e2e wd (at jdk 0) (at jdk 1)))))
+;; True when -Xcheck:jni reported a misuse that the VM itself let pass.
+(def- jni-misuse-p ((text str)) -> bool
+  (or (s/contains text "WARNING in native method") (s/contains text "FATAL ERROR in native method")))
+
+;; Run the live JVM cases in distinct processes, since a process owns one VM.
+(def- run-jvm-modes ((wd str) (bin str) (req str) (modes (list str))) -> i64 (!io !fs !exec)
+  (if (null modes)
+    0
+    (let* ((mode (car modes))
+           (db (sh/path-join wd mode))
+           (_ (sh/mkdir-p db))
+           (run (sh/exec-cmd (list bin mode db req wd) "")))
+      (if (and (fx= (at run 0) 0) (not (jni-misuse-p (at run 1))) (not (jni-misuse-p (at run 2))))
+        (progn (print (s/trim (at run 1)))
+               (run-jvm-modes wd bin req (cdr modes)))
+        (progn (print-err (cat "[FAIL] JVM -Xcheck:jni " mode ":\n" (at run 1) (at run 2))) -1)))))
+
+;; Collect the defined AlienDBNative JNI exports from the host library's dynamic symbol table.
+(def- jni-export-names ((syms (vec elf/ElfSym)) (i i64) (names (map str bool))) -> (map str bool)
+  (if (fx>= i (len syms)) names
+    (let* ((sym (at syms i)) (name (elf/elfsym-name sym))
+           (prefix "Java_com_alien_dbmobile_AlienDBNative_"))
+      (jni-export-names syms (fx+ i 1)
+        (if (and (fx> (elf/elfsym-shndx sym) 0) (fx> (elf/elfsym-bind sym) 0) (s/starts-with name prefix))
+          (put names (sub name (len prefix) (len name)) t)
+          names)))))
+
+;; Match each declared name to one export and reject unsupported descriptors and duplicate declarations.
+(def- matching-methods-p ((methods (list (pair str str))) (names (map str bool)) (seen (map str bool))) -> bool
+  (if (null methods) t
+    (let* ((method (car methods)) (name (car method)))
+      (and (has names name) (not (has seen name)) (not (s/contains (cdr method) "?"))
+           (matching-methods-p (cdr methods) names (put seen name t))))))
+
+;; Write the AlienDBNative class only when it declares each of the library's 34 JNI methods once.
+(def- write-native-class ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((methods (jf/jni-methods (read-file (sh/path-join root "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt"))))
+         (dir (sh/path-join wd "com/alien/dbmobile"))
+         (so (read-file (sh/path-join wd "libaliendb_mobile.so"))))
+    (match (elf/elf-parse so)
+      ((res/Err e) (print-err (cat "[FAIL] JNI library ELF: " e)) nil)
+      ((res/Ok image)
+       (let ((names (jni-export-names (elf/elffile-dynsym image) 0 (map))))
+         (if (and (fx= (len methods) 34) (fx= (len names) 34) (matching-methods-p methods names (map)))
+           (progn
+             (sh/mkdir-p dir)
+             (write-file (sh/path-join dir "AlienDBNative.class") (jf/jni-class-file methods))
+             t)
+           (progn
+             (print-err "[FAIL] AlienDB.kt and the native-only methods must match all 34 JNI exports with supported types")
+             nil)))))))
+
+;; Write the rescue requests beside the create request for the JVM driver.
+(def- write-reqs ((wd str) (xs (list (pair str str)))) -> i64 !fs
+  (if (null xs) 0
+    (progn
+      (write-file (sh/path-join wd (car (car xs))) (cdr (car xs)))
+      (write-reqs wd (cdr xs)))))
+
+;; Link the native driver with libjvm, then run the JVM cases. The JVM itself loads the bridge from wd, which must have
+;; been built against the JDK's own headers, since the shim's function table has another layout.
+(def- run-jvm-leg ((ctx (map str str))) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (home (jvm-home))
+    (let* ((root (get ctx "root")) (wd (get ctx "wd"))
+           (server (sh/path-join home "lib/server"))
+           (obj (sh/path-join wd "jvm_driver.o"))
+           (bin (sh/path-join wd "jvm_driver"))
+           (req (sh/path-join wd "create.admq"))
+           (r (sh/exec-cmd (list (get ctx "alien") "--target" (get ctx "htgt")
+                                 "--strict-c-abi" "-O2" "--lib-dir" (sh/path-join root "lib")
+                                 "--file" (sh/path-join root "tests/db_mobile/host/jni_leaf_jvm_driver.aln")
+                                 "--out-obj" obj) ""))
+           (link (if (fx= (at r 0) 0)
+                   (sh/exec-cmd (list (get ctx "cc") obj "-o" bin "-L" server "-ljvm" "-lm" "-pthread"
+                                      "-Xlinker" "-rpath" "-Xlinker" server) "")
+                   r)))
+      (cond ((not (fx= (at link 0) 0)) (print-err (cat "[FAIL] JVM FFI build:\n" (at link 1) (at link 2))) -1)
+            ((not (write-native-class root wd)) -1)
+            (t (write-file req (jf/build-create-admq))
+               (write-reqs wd (jf/build-row-admqs))
+               (run-jvm-modes wd bin req (list "smoke" "rescue" "churn")))))
+    (progn (print "[SKIP] jni_leaf_s_test (live -Xcheck:jni JVM E2E): no JDK with JNI headers and libjvm.so") 1)))
 
 ;; True iff some complete untrimmed `\n`-delimited line in `lines` equals `want`, or with `digits` is exactly `want`
 ;; followed by one or more ASCII digits (the `UNIT FAIL <id> line <n>` form).
@@ -603,7 +672,7 @@
                (sh/exec-cmd (list (get ctx "alien") "--alien-s" "--hidden" "--target" htgt "-O2" "--file" msrc
                                   "--out-obj" mobj) "")))
          (rl (if (fx= (at rc 0) 0)
-               (sh/exec-cmd (list cc (get ctx "unit-o") (at objs (if lib 1 0)) mobj "-o" mbin) "")
+               (sh/exec-cmd (list cc (get ctx "unit-o") (at objs (if lib 1 0)) mobj "-lm" "-o" mbin) "")
                rc))
          (rr (if (fx= (at rl 0) 0) (sys-exec (list mbin) "") (list -1 "" (at rl 2))))
          (lines (s/split-char (at rr 2) "\n")))
@@ -646,17 +715,13 @@
     (cons 0 state)
     (let ((rc (setup-host-leaves ctx))) (cons rc (if (fx< rc 0) state (put state "leaves" 1))))))
 
-;; Write the unit driver and compile its -O2 object once. The clean run and every mutant relink it.
+;; Compile the Alien FFI driver once. The clean run and every mutant relink it.
 (def- ensure-unit-o ((ctx (map str str)) (state (map str i64))) -> (pair i64 (map str i64))
-    (!io !fs !exec)
+    (!io !exec)
   (if (fx= (get-or state "unit-o" 0) 1)
     (cons 0 state)
-    (let* ((hdr (get ctx "hdr")) (hdr2 (get ctx "hdr2"))
-           (_ (write-file (get ctx "unit-src")
-                          (unit/unit-driver-src hdr hdr2)))
-           (r (sh/exec-cmd (list (get ctx "cc") "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                 (get ctx "inc-core") (get ctx "inc-and") "-c" (get ctx "unit-src")
-                                 "-o" (get ctx "unit-o")) "")))
+    (let ((r (sh/exec-cmd (list (get ctx "alien") "--target" (get ctx "htgt") "--strict-c-abi" "-O2"
+                                "--file" (get ctx "unit-src") "--out-obj" (get ctx "unit-o")) "")))
       (if (fx= (at r 0) 0)
         (cons 0 (put state "unit-o" 1))
         (progn (print-err (cat "[FAIL] unit O2:\n" (at r 1) (at r 2))) (cons -1 state))))))
@@ -667,7 +732,7 @@
   (let ((ready (ensure-unit-o ctx state)))
     (cond ((fx< (car ready) 0) ready)
           ((fx= (get-or (cdr ready) "unit-bin" 0) 1) ready)
-          (t (let ((r (sh/exec-cmd (list (get ctx "cc") (get ctx "unit-o") (get ctx "obj") (get ctx "obj2")
+          (t (let ((r (sh/exec-cmd (list (get ctx "cc") (get ctx "unit-o") (get ctx "obj") (get ctx "obj2") "-lm"
                                          "-o" (get ctx "unit-bin")) "")))
                (if (fx= (at r 0) 0)
                  (cons 0 (put (cdr ready) "unit-bin" 1))
@@ -692,17 +757,24 @@
 (def- leg-result ((code i64) (state (map str i64)) (unit-out str)) -> (vec any)
   (item-result (if (fx< code 0) -1 0) (fx= code 1) (if (fx> code 0) code 0) state unit-out))
 
-;; Check both emitted headers as C99.
+;; Check each compiler header as C99 and both together against the tracked C11 ABI.
 (def- run-c99-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any) (!io !exec)
-  (let* ((one (sh/exec-cmd (list (get ctx "cc") "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                 "-fsyntax-only" "-x" "c" (get ctx "hdr")) ""))
-         (r (if (fx= (at one 0) 0)
-              (sh/exec-cmd (list (get ctx "cc") "-std=c99" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                 "-fsyntax-only" "-x" "c" (get ctx "hdr2")) "")
-              one)))
+  (let* ((cc (get ctx "cc"))
+         (flags (list cc "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c"))
+         (one (sh/exec-cmd (append flags (list "-std=c99" (get ctx "hdr"))) ""))
+         (two (if (fx= (at one 0) 0)
+                (sh/exec-cmd (append flags (list "-std=c99" (get ctx "hdr2"))) "")
+                one))
+         (r (if (fx= (at two 0) 0)
+              (sh/exec-cmd
+                (append flags (list "-std=c11" (get ctx "inc-core") "-include" (get ctx "abi-hdr")
+                                    "-include" (get ctx "hdr") (get ctx "hdr2"))) "")
+              two)))
     (if (fx= (at r 0) 0)
-      (item-result 0 nil 0 state unit-out)
-      (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at r 2))) (item-result -1 nil 0 state unit-out)))))
+      (progn
+        (print "[OK] jni_leaf_s_test (C99 headers and C11 ABI parity)")
+        (item-result 0 nil 0 state unit-out))
+      (progn (print-err (cat "[FAIL] --emit-header ABI:\n" (at r 2))) (item-result -1 nil 0 state unit-out)))))
 
 ;; Run the clean unit driver, keeping its verdict line for the end of the suite.
 (def- run-unit-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any)
@@ -716,33 +788,70 @@
           (progn (print-err (cat "[FAIL] unit O2:\n" (at r 1) (at r 2)))
                  (item-result -1 nil 0 (cdr ready) unit-out)))))))
 
-;; Build and run the sanitizer driver, or skip it when the runtime isn't usable.
+;; Canonicalize the compiler's directory without changing its invocation name.
+(def- canonical-cc-path ((path (? str))) -> (? str) !exec
+  (if (null path) nil
+    (if-some (dir (sh/realpath-existing (sh/dirname path)))
+      (sh/path-join dir (sh/basename path))
+      nil)))
+
+;; Safety-check an explicit sanitizer pin without substituting a different compiler.
+(def- pinned-san-cc ((pin str)) -> (? str) (!fs-ro !exec)
+  (let ((path (if (s/contains pin "/")
+                (if (s/starts-with pin "/") pin (sh/path-join (or (sh/cwd) "") pin))
+                (find-tool pin))))
+    (if (sh/safe-exe-p path) (canonical-cc-path path) nil)))
+
+;; Use exactly these flags for the capability probe and the unit driver.
+(def- asan-link-run ((cc str) (objs (list str)) (bin str)) -> (tuple i64 str str) !exec
+  (let ((link (sh/exec-cmd (append (list cc "-fsanitize=address" "-no-pie") objs (list "-lm" "-o" bin)) "")))
+    (if (fx= (at link 0) 0) (sh/exec-cmd (list bin) "") link)))
+
+;; Probe with a small Alien object so an unavailable runtime and a unit-driver failure have distinct verdicts.
+(def- probe-asan ((ctx (map str str)) (cc str)) -> (tuple i64 str str) (!fs !exec)
+  (let* ((stem (sh/path-join (get ctx "wd") "asan_probe"))
+         (src (cat stem ".aln")) (obj (cat stem ".o"))
+         (_ (write-file src "(def main () -> i64 0)\n"))
+         (r (sh/exec-cmd (list (get ctx "alien") "--target" (get ctx "htgt") "--strict-c-abi" "-O2"
+                              "--file" src "--out-obj" obj) "")))
+    (if (fx= (at r 0) 0)
+      (asan-link-run cc (list obj) stem)
+      (vec -1 (at r 1) (at r 2)))))
+
+;; Run the native driver under the AddressSanitizer runtime, which checks its heap use, leaks and libc calls. No Alien
+;; object carries compiler-inserted ASan or UBSan checks, so leaf loads and stores are Valgrind's job. ALIEN_ML_SAN_CC
+;; names the only compiler to use, and one that is missing or can't run ASan fails the leg. With no pin, probe the
+;; selected build compiler even when ALIEN_ML_SAN_CC_ONLY is set.
 (def- run-asan-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any)
-    (!io !fs !exec)
+    (!io !fs !fs-ro !exec)
   (let ((ready (ensure-unit-o ctx state)))
     (if (fx< (car ready) 0)
       (item-result -1 nil 0 (cdr ready) unit-out)
-      (let* ((st (cdr ready)) (wd (get ctx "wd"))
-             (flags (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
-             (pin (sh/getenv "ALIEN_ML_SAN_CC"))
-             (san-cc (if (or (null pin) (equal pin "")) (get ctx "cc") (or (sh/which pin) pin))))
+      (let* ((st (cdr ready))
+             (pin (or (sh/getenv "ALIEN_ML_SAN_CC") ""))
+             (cc (if (equal pin "") (get ctx "cc") (pinned-san-cc pin))))
         (cond
-          ((and (sh/exec-p san-cc) (probe-san san-cc wd flags))
-           (let* ((bin (sh/path-join wd "adm_jni_leaf_unit_asan"))
-                  (cs (sh/exec-cmd (append (list san-cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                                 (get ctx "inc-core") (get ctx "inc-and"))
-                                           (append flags (list (get ctx "unit-src") (get ctx "obj") (get ctx "obj2") "-o" bin))) "")))
-             (cond ((not (fx= (at cs 0) 0))
-                    (progn (print-err (cat "[FAIL] ASan/UBSan build:\n" (at cs 2))) (item-result -1 nil 0 st unit-out)))
-                   (t (let ((es (sh/exec-cmd (list bin) "")))
-                        (if (fx= (at es 0) 0)
-                          (progn (print "[OK] jni_leaf_s_test (ASan + UBSan)") (item-result 0 nil 0 st unit-out))
-                          (progn (print-err (cat "[FAIL] ASan/UBSan run:\n" (at es 1) (at es 2)))
-                                 (item-result -1 nil 0 st unit-out))))))))
-          ((and pin (not (equal pin "")))
-           (progn (print-err (cat "[FAIL] ASan+UBSan probe: ALIEN_ML_SAN_CC=" pin)) (item-result -1 nil 0 st unit-out)))
-          (t (progn (print "[SKIP] jni_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable")
-                    (item-result 0 t 1 st unit-out))))))))
+          ((null cc)
+           (print-err (cat "[FAIL] ASan runtime: ALIEN_ML_SAN_CC=" pin ": not found or not a safe executable"))
+           (item-result -1 nil 0 st unit-out))
+          (t
+           (let ((probe (probe-asan ctx cc)))
+             (cond
+               ((and (not (fx= (at probe 0) 0)) (or (fx= (at probe 0) -1) (not (equal pin ""))))
+                (print-err (cat "[FAIL] ASan probe with " cc ":\n" (at probe 1) (at probe 2)))
+                (item-result -1 nil 0 st unit-out))
+               ((not (fx= (at probe 0) 0))
+                (print (cat "[SKIP] jni_leaf_s_test (ASan runtime): probe failed with " cc ": "
+                            (list-head-or (s/split-lines (s/trim (cat (at probe 2) "\n" (at probe 1)))) "(no output)")))
+                (item-result 0 t 1 st unit-out))
+               (t
+                (let* ((bin (sh/path-join (get ctx "wd") "adm_jni_leaf_unit_asan"))
+                       (run (asan-link-run cc (list (get ctx "unit-o") (get ctx "obj") (get ctx "obj2")) bin)))
+                  (if (fx= (at run 0) 0)
+                    (progn (print "[OK] jni_leaf_s_test (ASan runtime: heap, leaks and libc calls; Alien code uninstrumented)")
+                           (item-result 0 nil 0 st unit-out))
+                    (progn (print-err (cat "[FAIL] ASan runtime with " cc ":\n" (at run 1) (at run 2)))
+                           (item-result -1 nil 0 st unit-out)))))))))))))
 
 ;; Run Valgrind without an inherited debuginfod server, or skip it when Valgrind is missing.
 (def- run-valgrind-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any)
@@ -779,9 +888,9 @@
                 (leg-result (build-real-so (get ctx "root") (get ctx "wd") (get ctx "cc") (get ctx "htgt")
                                            (get ctx "obj") (get ctx "obj2")) st unit-out))
                ((equal name "version-script")
-                (leg-result (check-version-script-link (get ctx "root") (get ctx "wd")
-                                                       (so-objects (get ctx "wd") (get ctx "obj") (get ctx "obj2"))) st unit-out))
-               ((equal name "jvm") (leg-result (run-jvm-leg (get ctx "wd")) st unit-out))
+                (leg-result (check-version-script (get ctx "root") (get ctx "wd")
+                                                  (so-objects (get ctx "wd") (get ctx "obj") (get ctx "obj2"))) st unit-out))
+               ((equal name "jvm") (leg-result (run-jvm-leg ctx) st unit-out))
                ((equal name "unit") (run-unit-leg ctx st unit-out))
                ((equal name "asan") (run-asan-leg ctx st unit-out))
                ((equal name "valgrind") (run-valgrind-leg ctx st unit-out))
@@ -841,7 +950,19 @@
 
 ;; Paths and tools every item shares, by name.
 (def- suite-ctx ((root str) (wd str) (htgt str) (cc str)) -> (map str str)
-  (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (make-map) "root" root) "wd" wd) "htgt" htgt) "cc" cc) "alien" (sh/path-join root "build/alien")) "src" (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")) "src2" (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln")) "hdr" (sh/path-join wd "adm_jni_leaf_s_emit.h")) "hdr2" (sh/path-join wd "adm_jni_shell_leaf_s_emit.h")) "obj" (sh/path-join wd (cat "adm_jni_leaf_s_" htgt ".o"))) "obj2" (sh/path-join wd (cat "adm_jni_shell_leaf_s_" htgt ".o"))) "unit-src" (sh/path-join wd "adm_jni_leaf_unit.c")) "unit-o" (sh/path-join wd "adm_jni_leaf_unit.o")) "unit-bin" (sh/path-join wd "adm_jni_leaf_unit_o2")) "inc-core" (cat "-I" (sh/path-join root "ext/db_mobile/core"))) "inc-and" (cat "-I" (sh/path-join root "ext/db_mobile/android"))))
+  (map "root" root "wd" wd "htgt" htgt "cc" cc
+       "alien" (sh/path-join root "build/alien")
+       "src" (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")
+       "src2" (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln")
+       "hdr" (sh/path-join wd "adm_jni_leaf_s_emit.h")
+       "hdr2" (sh/path-join wd "adm_jni_shell_leaf_s_emit.h")
+       "obj" (sh/path-join wd (cat "adm_jni_leaf_s_" htgt ".o"))
+       "obj2" (sh/path-join wd (cat "adm_jni_shell_leaf_s_" htgt ".o"))
+       "unit-src" (sh/path-join root "tests/db_mobile/host/jni_leaf_unit_driver.aln")
+       "unit-o" (sh/path-join wd "adm_jni_leaf_unit.o")
+       "unit-bin" (sh/path-join wd "adm_jni_leaf_unit_o2")
+       "inc-core" (cat "-I" (sh/path-join root "ext/db_mobile/core"))
+       "abi-hdr" (sh/path-join root "ext/db_mobile/android/adm_jni_leaf_s.h")))
 
 ;; Entry point: run this shard's work list and compare what ran with that list.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -863,7 +984,7 @@
          (lambda ((tmp str)) -> i64
            (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
                   (htgt (host-target))
-                  (cc (or (find-tool "clang") (find-tool "gcc")))
+                  (cc (or (canonical-cc-path (find-tool "clang")) (canonical-cc-path (find-tool "gcc"))))
                   (ctx (suite-ctx root wd htgt (or cc "")))
                   (items (work-items (car sh) (cdr sh)))
                   (r (execute-items ctx items (make-map) 0 nil "" (mutants/leaf-cases) 0))
@@ -876,7 +997,7 @@
                (t
                 (if (not (equal (at r 3) "")) (print (at r 3)) 0)
                 (print (cond ((and (equal kind "all") (fx= (at r 1) 0))
-                              "[PASS] jni_leaf_s_test (4 ELF64 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, -Xcheck:jni JVM, ASan/UBSan + Valgrind)")
+                              "[PASS] jni_leaf_s_test (4 ELF64 targets, 0 UND, 0 x18/x28, 0 JUMP_SLOT, -Xcheck:jni JVM, ASan runtime + Valgrind)")
                              ((equal kind "all")
                               "[PASS-WITH-SKIPS] jni_leaf_s_test (4 ELF64 targets verified; see [SKIP] lines above)")
                              ((fx= (at r 1) 0) (cat "[PASS] jni_leaf_s_test" label " (" kind ")"))
