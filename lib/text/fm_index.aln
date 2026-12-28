@@ -69,9 +69,9 @@
           ((fx= i end) freq)
           (t (let ((c (byte s i))) (i32-vec-set freq c (fx+ (i32-vec-ref freq c) 1))))))
 
-  ;; Converts histogram counts to bucket starts in the stable occurrence permutation.
+  ;; Converts histogram counts to bucket starts in the stable occurrence permutation, followed by the text length.
   (def- bases ((freq i32-vec) (i i64) (sum i64) (out !i32-vec)) -> !i32-vec
-    (if (fx= i 256) out
+    (if (fx= i 256) (i32-vec-set out 256 sum)
       (bases freq (fx+ i 1) (fx+ sum (i32-vec-ref freq i)) (i32-vec-set out i sum))))
 
   ;; Checkpoint rows need lanes only for bytes that are actually present.
@@ -91,15 +91,20 @@
     (if (fx= i width) check
       (next-check (i32-vec-set check (fx+ dst i) (i32-vec-ref check (fx+ (fx- dst width) i))) dst width (fx+ i 1))))
 
-  ;; Stable scatter keeps the occurrence offsets of each (byte, block) sorted.
-  (def- index-occ ((s str) (base i32-vec) (code i32-vec) (c8 u8-vec) (w i64) (i i64)
-                    (check !i32-vec) (ofs !u8-vec)) -> Occ
-    (if (fx= i (len s)) (make-occ base code c8 w check ofs (i64-vec-make 0 0) "")
-      (let* ((c (byte s i)) (row (fx* (fx+ 1 (fxshr i 8)) w)) (k (fxand i 255))
+  ;; Stable scatter keeps the occurrence offsets of each (byte, block) sorted. A checkpoint holds the index in ofs where
+  ;; the offsets of its byte and block start.
+  (def- index-occ ((s str) (base i32-vec) (code i32-vec) (c8 u8-vec) (w i64) (i i64) (check !i32-vec) (ofs !u8-vec)) -> Occ
+    (if (fx= i (string-length s)) (make-occ base code c8 w check ofs (i64-vec-make 0 0) "")
+      (let* ((row (fx* (fx+ 1 (fxshr i 8)) w)) (k (fxand i 255))
              ((next !i32-vec) (if (fx= k 0) (next-check check row w 0) check))
-             (slot (fx+ row (i32-vec-ref code c))) (prev (i32-vec-ref next slot)))
-        (index-occ s base code c8 w (fx+ i 1) (i32-vec-set next slot (fx+ prev 1))
-          (u8-vec-set ofs (fx+ (i32-vec-ref base c) prev) k)))))
+             (slot (fx+ row (i32-vec-ref code (byte s i)))) (pos (i32-vec-ref next slot)))
+        (index-occ s base code c8 w (fx+ i 1) (i32-vec-set next slot (fx+ pos 1)) (u8-vec-set ofs pos k)))))
+
+  ;; Starts the first checkpoint row at the bucket of each present byte.
+  (def- first-check ((base i32-vec) (code i32-vec) (b i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= b 256) out
+      (let ((d (i32-vec-ref code b)))
+        (first-check base code (fx+ b 1) (if (fx< d 0) out (i32-vec-set out d (i32-vec-ref base b)))))))
 
   ;; Seeds dense starting ranks with C(c)+1, shifted into the high half for mask rows.
   (def- first-masks ((base i32-vec) (code i32-vec) (b i64) (sh i64) (out !i64-vec)) -> !i64-vec
@@ -188,7 +193,7 @@
   ;; Selects branchless 96B/64-symbol bit-sliced blocks for w<=16, 32B masks for w<=32, else 256B checkpoints.
   (def- make-rank ((s str) (base i32-vec) (code i32-vec) (c8 u8-vec) (w i64) (limits lim/AutomataLimits)) -> Occ
     (let* ((n (len s))
-           (nblocks (fx+ 1 (fxshr n 6))) (bs-bytes (fx+ (fxshl nblocks 6) (fxshl nblocks 5)))
+           (nblocks (fx+ 1 (fxshr n 6))) (bs-bytes (fx* nblocks 96))
            (bs-lanes (fx* nblocks 12)) (ei32 (i32-vec-make 0 0)) (eu8 (u8-vec-make 0 0)))
       (cond
         ((and (fx> w 0) (fx<= w 16)
@@ -202,7 +207,8 @@
                       (fx<= (fx* lanes 8) (lim/automatalimits-bytes limits)))
                (make-occ base code c8 w ei32 eu8
                  (index-masks (first-masks base code 0 32 (i64-vec-make lanes 0)) s code w 0 0) "")
-               (index-occ s base code c8 w 0 (i32-vec-make (fx* w (fx+ 1 (fxshr (fx+ n 255) 8))) 0) (u8-vec-make n 0))))))))
+               (index-occ s base code c8 w 0 (first-check base code 0 (i32-vec-make (fx* w (fx+ 1 (fxshr (fx+ n 255) 8))) 0))
+                 (u8-vec-make (fx+ n 8) 0))))))))
 
   ;; Branchless 4-bitplane match mask for dense symbol d in [0..15] over a 64-symbol block at boff.
   (defmacro bs-mask-m (bs boff d)
@@ -230,12 +236,24 @@
   (def- bs-rank ((bs str) (d i64) (b i64)) -> i64
     (bs64-rank-m bs d b))
 
-  ;; Rank in a single block is a lower bound over at most 256 packed byte offsets.
+  ;; Steps lo past the offsets below key. For at most two of them, a predicted branch lets the search go on before they load.
+  (def- step-rank ((v u8-vec) (lo i64) (hi i64) (key i64)) -> i64
+    (if (or (fx= lo hi) (fx>= (u8-vec-ref v lo) key)) lo (step-rank v (fx+ lo 1) hi key)))
+
+  ;; Rank in a single block is a lower bound over n <= 256 packed byte offsets from lo. Halving steps leave at most eight
+  ;; candidates, and one word comparison counts those below key in all lanes at once, so few branches depend on the data.
+  ;; In lane bit 7, t says whether the low seven bits reach those of key, and the majority of that, the offset's own
+  ;; bit 7 and the inverse of the key's says whether the offset does. The vector ends with eight spare lanes.
   ;; @opt-hot
-  (def- local-rank ((v u8-vec) (lo i64) (hi i64) (key i64)) -> i64
-    (if (fx= lo hi) lo
-      (let ((m (fxshr (fx+ lo hi) 1)))
-        (if (fx< (u8-vec-ref v m) key) (local-rank v (fx+ m 1) hi key) (local-rank v lo m key)))))
+  (def- local-rank ((v u8-vec) (lo i64) (n i64) (key i64)) -> i64
+    (if (fx> n 8)
+      (let ((h (fxshr n 1)))
+        (local-rank v (if (fx< (u8-vec-ref v (fx+ lo h)) key) (fx+ lo h) lo) (fx- n h) key))
+      (let* ((y (u8-vec-u64-at v lo)) (ks (u64* (u64 key) (u64 72340172838076673)))
+             (t (u64- (u64-or y (u64 9259542123273814144)) (u64-and ks (u64 9187201950435737471))))
+             (ge (u64-or (u64-and y t) (u64-and (u64-or y t) (u64-not ks))))
+             (below (fxshr (i64-ctz (u64-and ge (u64 9259542123273814144))) 3)))
+        (fx+ lo (if (fx< below n) below n)))))
 
   ;; Rank within a 32-byte dense mask block strictly before physical boundary b using hardware popcnt.
   (def- masked-rank ((masks i64-vec) (w i64) (code i64) (b i64)) -> i64
@@ -243,20 +261,19 @@
       (fx+ (fxshr lane 32) (i64-popcnt (fxand lane (fx- (fxshl 1 (fxand b 31)) 1))))))
 
   ;; Checkpoint rank for a physical boundary b, shared by the fallback search and the general boundary.
-  (def- check-rank ((occ Occ) (c i64) (dense i64) (b i64)) -> i64
-    (let* ((w (occ-width occ)) (k (fxand b 255)) (slot (fx+ (fx* (fxshr b 8) w) dense)) (cp (occ-check occ))
-           (base (i32-vec-ref (occ-base occ) c)) (lo (fx+ base (i32-vec-ref cp slot))))
+  (def- check-rank ((cp i32-vec) (ofs u8-vec) (w i64) (dense i64) (b i64)) -> i64
+    (let* ((slot (fx+ (fx* (fxshr b 8) w) dense)) (lo (i32-vec-ref cp slot)) (k (fxand b 255)))
       (fx+ 1 (if (fx= k 0) lo
-               (local-rank (occ-offsets occ) lo (fx+ base (i32-vec-ref cp (fx+ slot w))) k)))))
+               (let* ((hi (i32-vec-ref cp (fx+ slot w))) (n (fx- hi lo)))
+                 (if (fx< n 3) (step-rank ofs lo hi k) (local-rank ofs lo n k)))))))
 
-  ;; Returns C(c)+Occ(c,p), i.e. the LF target boundary for a real byte.
-  (def- rank-boundary ((occ Occ) (primary i64) (c i64) (dense i64) (p i64)) -> i64
-    (let* ((b (if (fx> p primary) (fx- p 1) p)) (bs (occ-bs occ)))
-      (if (fx> (len bs) 0)
-        (bs-rank bs dense b)
-        (let ((masks (occ-masks occ)))
-          (if (fx= (len masks) 0) (check-rank occ c dense b)
-            (masked-rank masks (occ-width occ) dense b))))))
+  ;; Returns C(c)+1+Occ(c,b), i.e. the LF target of a real byte with dense code dense at physical boundary b.
+  (def- rank-boundary ((occ Occ) (dense i64) (b i64)) -> i64
+    (let ((bs (occ-bs occ)) (masks (occ-masks occ)))
+      (cond
+        ((fx> (string-length bs) 0) (bs-rank bs dense b))
+        ((fx= (i64-vec-len masks) 0) (check-rank (occ-check occ) (occ-offsets occ) (occ-width occ) dense b))
+        (t (masked-rank masks (occ-width occ) dense b)))))
 
   ;; Packs rank and the low 32 sampled-row bits into each mark word.
   ;; @opt-hot
@@ -458,13 +475,9 @@
     (let* ((n (len bwt)) (w (i32-vec-ref code 256))
            (c8 (build-codes8 code 0 (u8-vec-make 256 255)))
            (bbase (contiguous-base16 code w 0 -1))
-           (nblocks (fx+ 1 (fxshr n 6))) (bs-bytes (fx+ (fxshl nblocks 6) (fxshl nblocks 5)))
-           (sb (if (and (fx<= (fx* nblocks 12) (lim/automatalimits-lanes limits))
-                        (fx<= bs-bytes (lim/automatalimits-bytes limits)))
-                 (make-seeds5 text order c8 w bs-bytes n limits)
-                 (make-s5bundle (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0))))
+           (sb (make-seeds5 text order c8 w (fx* 96 (fx+ 1 (fxshr n 6))) n limits))
            (s5-raw (s5bundle-s5 sb)) (c5-raw (s5bundle-c5 sb)) (ovf-raw (s5bundle-ovf sb))
-           (occ (make-rank bwt (bases freq 0 0 (i32-vec-make 256 0)) code c8 w limits)))
+           (occ (make-rank bwt (bases freq 0 0 (i32-vec-make 257 0)) code c8 w limits)))
       (bind ((marks i64-vec) (samples i32-vec))
         (sample-rows order 0 0 0 0 (i64-vec-make (fxshr (fx+ n 32) 5) 0) (i32-vec-make (fx+ (fxshr n 5) 1) 0))
         (let* ((s5n (len s5-raw)) (c5n (len c5-raw)) (ovn (len ovf-raw))
@@ -524,17 +537,15 @@
     (fm-build-with-limits text (lim/default-automata-limits)))
 
   ;; Checkpoint backward search over pat[start..end); a single row checks its BWT byte before ranking once.
-  (def- interval ((occ Occ) (bwt str) (primary i64) (pat str) (start i64) (i i64) (lo i64) (hi i64)) -> i64
+  (def- interval ((cp i32-vec) (ofs u8-vec) (codes i32-vec) (w i64) (bwt str) (primary i64) (pat str) (start i64) (i i64)
+                  (lo i64) (hi i64)) -> i64
     (cond ((fx= lo hi) 0)
           ((fx< i start) (fxor (fxshl hi 26) lo))
-          (t (let* ((c (byte pat i)) (d (i32-vec-ref (occ-codes occ) c)) (blo (if (fx> lo primary) (fx- lo 1) lo)))
-               (cond ((fx< d 0) 0)
-                     ((fx= hi (fx+ lo 1))
-                      (if (or (fx= lo primary) (not (fx= (byte bwt blo) c))) 0
-                        (let ((row (check-rank occ c d blo)))
-                          (interval occ bwt primary pat start (fx- i 1) row (fx+ row 1)))))
-                     (t (interval occ bwt primary pat start (fx- i 1) (check-rank occ c d blo)
-                          (check-rank occ c d (if (fx> hi primary) (fx- hi 1) hi)))))))))
+          (t (let* ((c (byte pat i)) (d (i32-vec-ref codes c)) (blo (if (fx> lo primary) (fx- lo 1) lo)) (one (fx= hi (fx+ lo 1))))
+               (if (or (fx< d 0) (and one (or (fx= lo primary) (not (fx= (byte bwt blo) c))))) 0
+                 (let ((row (check-rank cp ofs w d blo)))
+                   (interval cp ofs codes w bwt primary pat start (fx- i 1) row
+                     (if one (fx+ row 1) (check-rank cp ofs w d (if (fx> hi primary) (fx- hi 1) hi))))))))))
 
   ;; 5-arg 100% LEAF single-row count over pre-packed 4-bit codes pcs (rem in 1..14).
   ;; Skips base_rank and popcnt completely on the final byte (rem == 1) and on any mismatch.
@@ -576,7 +587,7 @@
                  (fx+ base (i64-popcnt (u64-and m (u64- (u64-shl 1 (fxand blo 63)) 1))))
                  (fx+ base (i64-popcnt (u64-and m (u64- (u64-shl 1 (fxand bhi 63)) 1))))
                  (fxshr pcs 4) (fx- rem 1)))
-             (bs64-range-count bs p (bs64-rank-m bs d blo) (bs64-rank-m bs d bhi)
+             (bs64-range-count bs p (bs-rank bs d blo) (bs-rank bs d bhi)
                (fxshr pcs 4) (fx- rem 1)))))))
 
   ;; General 100% LEAF branchless 64-symbol backward search (returns packed (hi<<26)|lo for locate & long queries).
@@ -608,27 +619,22 @@
                      (bs64-interval bs c8 pat (fx- i 1) (fx- prem 1)
                        (bs64-rank-m bs d blo) (bs64-rank-m bs d bhi)))))))))))
 
-  ;; 32-byte dense mask backward search for medium alphabets (17 <= w <= 32).
+  ;; 32-byte dense mask backward search for medium alphabets (17 <= w <= 32). A single row almost
+  ;; always has both boundaries in one block, where one lane gives both ranks, so it needs no case of its own.
   (def- masked-interval ((masks i64-vec) (codes i32-vec) (w i64) (p i64) (pat str) (start i64) (i i64) (lo i64) (hi i64)) -> i64
     (cond ((fx= lo hi) 0)
           ((fx< i start) (fxor (fxshl hi 26) lo))
-          (t (let* ((c (byte pat i)) (d (i32-vec-ref codes c)) (blo (if (fx> lo p) (fx- lo 1) lo)))
-               (cond ((fx< d 0) 0)
-                     ((fx= hi (fx+ lo 1))
-                      (if (fx= lo p) 0
-                        (let* ((lane (i64-vec-ref masks (fx+ (fx* (fxshr blo 5) w) d)))
-                               (bit (fxshl 1 (fxand blo 31))))
-                          (if (fx= (fxand lane bit) 0) 0
-                            (let ((row (fx+ (fxshr lane 32) (i64-popcnt (fxand lane (fx- bit 1))))))
-                              (masked-interval masks codes w p pat start (fx- i 1) row (fx+ row 1)))))))
-                     (t (let* ((bhi (if (fx> hi p) (fx- hi 1) hi)) (qlo (fxshr blo 5)) (qhi (fxshr bhi 5)))
-                          (if (fx= qlo qhi)
-                            (let* ((lane (i64-vec-ref masks (fx+ (fx* qlo w) d))) (base (fxshr lane 32)))
-                              (masked-interval masks codes w p pat start (fx- i 1)
-                                (fx+ base (i64-popcnt (fxand lane (fx- (fxshl 1 (fxand blo 31)) 1))))
-                                (fx+ base (i64-popcnt (fxand lane (fx- (fxshl 1 (fxand bhi 31)) 1))))))
-                            (masked-interval masks codes w p pat start (fx- i 1)
-                              (masked-rank masks w d blo) (masked-rank masks w d bhi))))))))))
+          (t (let ((d (i32-vec-ref codes (byte pat i))))
+               (if (fx< d 0) 0
+                 (let* ((blo (if (fx> lo p) (fx- lo 1) lo)) (bhi (if (fx> hi p) (fx- hi 1) hi))
+                        (qlo (fxshr blo 5)) (qhi (fxshr bhi 5)))
+                   (if (fx= qlo qhi)
+                     (let* ((lane (i64-vec-ref masks (fx+ (fx* qlo w) d))) (base (fxshr lane 32)))
+                       (masked-interval masks codes w p pat start (fx- i 1)
+                         (fx+ base (i64-popcnt (fxand lane (fx- (fxshl 1 (fxand blo 31)) 1))))
+                         (fx+ base (i64-popcnt (fxand lane (fx- (fxshl 1 (fxand bhi 31)) 1))))))
+                     (masked-interval masks codes w p pat start (fx- i 1)
+                       (masked-rank masks w d blo) (masked-rank masks w d bhi)))))))))
 
   ;; Looks up the exact interval for the last four bytes of pat[start..i] before entering bs64-interval.
   (def- seeded4-bs ((pat str) (start i64) (p i64) (occ Occ) (bs str) (seeds i64-vec) (i i64)) -> i64
@@ -648,7 +654,7 @@
   ;; Looks up the exact interval for the last five bytes of pat[start..i] (used by fm-locate & general lengths).
   ;; Rejects absent 6B+ queries for cnt==1 (plen==0 or low nibble mismatch), cnt==2 (q0 & q1 non-zero & neither low nibble matches),
   ;; and cnt>2 (16-bit predecessor mask miss), preserving the bs64-interval slow path whenever q0==0 or q1==0.
-  (def- seeded5-bs ((pat str) (start i64) (p i64) (n i64) (occ Occ) (bs str) (s5 i64-vec) (i i64)) -> i64
+  (def- seeded5-bs ((pat str) (start i64) (p i64) (occ Occ) (bs str) (s5 i64-vec) (i i64)) -> i64
     (let* ((c8 (occ-codes8 occ)) (w (occ-width occ))
            (w4 (bytes-u32-at pat (fx- i 4)))
            (a (u8-vec-ref c8 (fxand w4 255)))
@@ -681,7 +687,7 @@
                          ((and (fx> cnt 2) (fx= (fxand (fxshr v 31) (fxshl 1 cp)) 0)) 0)
                          (t (bs64-interval bs c8 pat (fx- i 5) (fxor (fxshl p 26) rem) lo (fx+ lo cnt))))))))
                 (t (let* ((ch (byte pat i)) (base (occ-base occ)) (lo (fx+ 1 (i32-vec-ref base ch)))
-                          (hi (if (fx= ch 255) (fx+ n 1) (fx+ 1 (i32-vec-ref base (fx+ ch 1))))))
+                          (hi (fx+ 1 (i32-vec-ref base (fx+ ch 1)))))
                      (bs64-interval bs c8 pat (fx- i 1) (fxor (fxshl p 26) (fx- i start)) lo hi))))))))
 
   ;; Branchless 5-op SWAR exact match count across four packed 13-bit lanes in 52-bit word w (zero branches!).
@@ -776,15 +782,15 @@
               ((fx= m 0) (fxshl (fx+ n 1) 26))
               (t (let* ((occ (fmindex-rank idx)) (bs (occ-bs occ)) (p (fmindex-primary idx))
                         (i (fx- end 1)) (s5 (fmindex-seeds5 idx)) (seeds (fmindex-seeds idx)))
-                   (cond ((and (fx>= m 5) (fx> (len s5) 0)) (seeded5-bs pat start p n occ bs s5 i))
+                   (cond ((and (fx>= m 5) (fx> (len s5) 0)) (seeded5-bs pat start p occ bs s5 i))
                          ((and (fx>= m 4) (fx> (len seeds) 0)) (seeded4-bs pat start p occ bs seeds i))
                          (t (let* ((c (byte pat i)) (base (occ-base occ)) (lo (fx+ 1 (i32-vec-ref base c)))
-                                   (hi (if (fx= c 255) (fx+ n 1) (fx+ 1 (i32-vec-ref base (fx+ c 1))))))
+                                   (hi (fx+ 1 (i32-vec-ref base (fx+ c 1)))))
                               (cond ((fx> (len bs) 0)
                                      (bs64-interval bs (occ-codes8 occ) pat (fx- i 1) (fxor (fxshl p 26) (fx- m 1)) lo hi))
                                     ((fx> (len (occ-masks occ)) 0)
                                      (masked-interval (occ-masks occ) (occ-codes occ) (occ-width occ) p pat start (fx- i 1) lo hi))
-                                    (t (interval occ bwt p pat start (fx- i 1) lo hi))))))))))))
+                                    (t (interval (occ-check occ) (occ-offsets occ) (occ-codes occ) (occ-width occ) bwt p pat start (fx- i 1) lo hi))))))))))))
 
   ;; Tail-callable count wrapper around search-slice so fm-count-slice stays a zero-frame leaf on the 97.5% hot path.
   (def- search-count-slice ((idx FmIndex) (pat str) (start i64) (end i64)) -> i64
@@ -821,22 +827,27 @@
   (def fm-count ((idx FmIndex) (pat str)) -> i64
     (fm-count-slice idx pat 0 (len pat)))
 
-  ;; At most 31 LF steps reach a sample; sr packs row with the step count above it.
-  (def- resolve-row ((occ Occ) (bwt str) (marks i64-vec) (samples i32-vec) (p i64) (sr i64)) -> i64
-    (let* ((row (fxand sr 67108863)) (m (i64-vec-ref marks (fxshr row 5))) (bit (fxshl 1 (fxand row 31))))
-      (if (not (fx= (fxand m bit) 0))
-        (fx+ (fxshr sr 26) (i32-vec-ref samples (fx+ (fxshr m 32) (i64-popcnt (fxand m (fx- bit 1))))))
-        (let ((c (byte bwt (if (fx> row p) (fx- row 1) row))))
-          (resolve-row occ bwt marks samples p
-            (fxor (fx+ (fxand sr -67108864) 67108864)
-              (rank-boundary occ p c (i32-vec-ref (occ-codes occ) c) row)))))))
+  ;; Fills out with the rows from lo on.
+  (def- rows-from ((lo i64) (i i64) (out !i32-vec)) -> !i32-vec
+    (if (fx= i (i32-vec-len out)) out (rows-from lo (fx+ i 1) (i32-vec-set out i (fx+ lo i)))))
 
-  ;; Materializes only the suffix rows in the matched interval.
+  ;; Resolves the suffix rows in out, in any order. Each pass moves all unresolved rows, out[done..], one LF step towards
+  ;; a sample, at most 31 steps away, so their cache misses overlap.
   (def- locate-rows ((occ Occ) (bwt str) (marks i64-vec) (samples i32-vec) (p i64)
-                      (lo i64) (i i64) (out !i32-vec)) -> i32-vec
-    (if (fx= i (len out)) out
-      (locate-rows occ bwt marks samples p lo (fx+ i 1)
-        (i32-vec-set out i (resolve-row occ bwt marks samples p (fx+ lo i))))))
+                      (steps i64) (done i64) (i i64) (out !i32-vec)) -> i32-vec
+    (cond
+      ((fx= done (i32-vec-len out)) out)
+      ((fx= i (i32-vec-len out)) (locate-rows occ bwt marks samples p (fx+ steps 1) done done out))
+      (t (let* ((row (i32-vec-ref out i))
+                (m (i64-vec-ref marks (fxshr row 5))) (bit (fxshl 1 (fxand row 31))))
+           (if (fx= (fxand m bit) 0)
+             (let ((b (if (fx> row p) (fx- row 1) row)))
+               (locate-rows occ bwt marks samples p steps done (fx+ i 1)
+                 (i32-vec-set out i (rank-boundary occ (i32-vec-ref (occ-codes occ) (byte bwt b)) b))))
+             (let* ((val (i32-vec-ref samples (fx+ (fxshr m 32) (i64-popcnt (fxand m (fx- bit 1))))))
+                    ((o1 !i32-vec) (i32-vec-set out i (i32-vec-ref out done))))
+               (locate-rows occ bwt marks samples p steps (fx+ done 1) (fx+ i 1)
+                 (i32-vec-set o1 done (fx+ val steps)))))))))
 
   ;; Returns ascending byte offsets, or an error if the index is forged or would exceed the result cap.
   (def fm-locate ((idx FmIndex) (pat str)) -> (res/Result i32-vec str)
@@ -846,7 +857,7 @@
         (if (fx> count (lim/automatalimits-results (fmindex-limits idx))) (res/Err "fm: result limit")
           (res/Ok (lim/sort-offsets
 (locate-rows (fmindex-rank idx) (fmindex-bwt idx) (fmindex-mark idx) (fmindex-sample idx)
-                          (fmindex-primary idx) lo 0 (i32-vec-make count 0))
+                          (fmindex-primary idx) 0 0 0 (rows-from lo 0 (i32-vec-make count 0)))
                     (len (fmindex-bwt idx))))))))
 
   ;; The canonical v1 snapshot is a 16-byte little-endian header and the sentinel-free BWT.
@@ -877,7 +888,7 @@
       (if (fx> (fx* (i32-vec-ref code 256) (fx+ 1 (fxshr (fx+ n 255) 8))) (lim/automatalimits-lanes limits))
         (res/Err "fm: checkpoint limit")
         (let* ((bwt (sub blob 16 (len blob)))
-               (lf (make-lf bwt p 0 (bases freq 0 0 (i32-vec-make 256 0)) (i32-vec-make (fx+ n 1) 0))))
+               (lf (make-lf bwt p 0 (bases freq 0 0 (i32-vec-make 257 0)) (i32-vec-make (fx+ n 1) 0))))
           (match (cycle lf 0 n (i32-vec-make (fx+ n 1) 0))
             ((res/Err e) (res/Err e))
             ((res/Ok order) (res/Ok (assemble "" bwt p order freq code limits))))))))
@@ -903,13 +914,8 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Splits [0..total) into nc balanced contiguous (lo . hi) ranges.
-  (def- fm-chunk-ranges ((total i64) (nc i64) (ci i64) (lo i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
-    (if (or (fx>= ci nc) (fx>= lo total))
-      (apply vec (reverse acc))
-      (let* ((rem (fx- total lo)) (left (fx- nc ci))
-             (step (fx/ (fx+ rem (fx- left 1)) left))
-             (hi (let ((h (fx+ lo step))) (if (fx< h total) h total))))
-        (fm-chunk-ranges total nc (fx+ ci 1) hi (cons (cons lo hi) acc)))))
+  (def- fm-chunk-ranges ((total i64) (nc i64)) -> (vec (pair i64 i64))
+    (apply vec (reverse (fm-split-range 0 total nc 0 nil))))
 
   ;; Concatenates flat i64-vec chunks into out[0..n).
   (def- fm-concat-i64 ((parts (vec i64-vec)) (w i64) (nw i64) (j i64) (off i64) (out !i64-vec)) -> i64-vec
@@ -939,7 +945,7 @@
            (t
             (let* ((nc0 (if (fx> threads 16) 16 threads))
                    (nc (if (fx< nc0 n) nc0 n))
-                   (ranges (fm-chunk-ranges n nc 0 0 nil))
+                   (ranges (fm-chunk-ranges n nc))
                    (active (vec-len ranges))
                    (parts (pmap-vec
                             (lambda ((rg (pair i64 i64))) -> i64-vec
@@ -978,7 +984,7 @@
         (t
          (let* ((nc0 (if (fx> threads 16) 16 threads))
                 (nc (if (fx< nc0 n) nc0 n))
-                (ranges (fm-chunk-ranges n nc 0 0 nil))
+                (ranges (fm-chunk-ranges n nc))
                 (active (vec-len ranges))
                 (parts (pmap-vec
                          (lambda ((rg (pair i64 i64))) -> i64-vec
@@ -1136,5 +1142,5 @@
            (t
             (let* ((nc0 (if (fx> threads 16) 16 threads))
                    (nc (if (fx< nc0 n) nc0 n))
-                   (ranges (fm-chunk-ranges n nc 0 0 nil)))
+                   (ranges (fm-chunk-ranges n nc)))
               (fm-locate-run-waves idx pats nc ranges (vec-make n (i32-vec-make 0 0)))))))))))

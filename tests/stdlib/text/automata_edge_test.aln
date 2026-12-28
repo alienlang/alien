@@ -719,11 +719,98 @@
          (hits (ok (fst/fst-fuzzy-search d "XYabcdefghijklmnopqrstuvwxyz" 2))))
     (check (equal (distances hits nil) (list 2)) "FST fifth band position")))
 
+;; Deterministic text of n bytes over w values from 255 down. One value makes up half of it and fills bytes 600..909, so
+;; its blocks hold up to 256 occurrences while most others hold a few.
+(def- skew-text ((w i64) (n i64) (i i64) (x i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let* ((y (rng x)) (step (fx/ 255 (fx- w 1)))
+           (k (if (or (fx>= y 2147483648) (and (fx>= i 600) (fx< i 910))) 7 (fxmod (fxshr y 8) w))))
+      (skew-text w n (fx+ i 1) y (strbuf-push-byte! out (fx- 255 (fx* k step)))))))
+
+;; Checks located offsets v[j..] against a scan of s for p from byte i on.
+(def- offsets-ok ((s str) (p str) (v i32-vec) (i i64) (j i64)) -> bool
+  (cond ((fx> i (fx- (len s) (len p))) (fx= j (len v)))
+        ((not (string-eq-at s i p)) (offsets-ok s p v (fx+ i 1) j))
+        (t (and (fx< j (len v)) (fx= (i32-vec-ref v j) i) (offsets-ok s p v (fx+ i 1) (fx+ j 1))))))
+
+;; Counts the occurrences of p in s from byte i on.
+(def- scan-count ((s str) (p str) (i i64) (acc i64)) -> i64
+  (if (fx> i (fx- (len s) (len p))) acc (scan-count s p (fx+ i 1) (if (string-eq-at s i p) (fx+ acc 1) acc))))
+
+;; Counts the nine bytes at every position. This ranks nearly every row, and has to run before any locate, which a wrong
+;; rank can keep from ever reaching a sampled row.
+(def- skew-counts ((s str) (f fm/FmIndex) (i i64)) -> bool
+  (or (fx< (fx- (len s) i) 9)
+      (let ((p (sub s i (fx+ i 9)))) (and (fx= (fm/fm-count f p) (scan-count s p 0 0)) (skew-counts s f (fx+ i 1))))))
+
+;; Looks up the 1 to 5 bytes at every third position, and the same bytes with another first one, in built index f and
+;; decoded index g.
+(def- skew-queries ((s str) (f fm/FmIndex) (g fm/FmIndex) (i i64)) -> bool
+  (if (fx>= i (len s)) t
+    (let* ((e (fx+ i (fx+ 1 (fxmod i 5)))) (p (sub s i (if (fx< e (len s)) e (len s))))
+           (q (cat (bytes-byte (byte s (fxmod (fx* i 7) (len s)))) (sub p 1 (len p))))
+           (cp (scan-count s p 0 0)) (cq (scan-count s q 0 0)))
+      (and (fx= (fm/fm-count f p) cp) (fx= (fm/fm-count g p) cp) (fx= (fm/fm-count f q) cq)
+           (offsets-ok s p (ok (fm/fm-locate f p)) 0 0) (offsets-ok s q (ok (fm/fm-locate g q)) 0 0)
+           (skew-queries s f g (fx+ i 3))))))
+
+;; Looks up p after each possible byte b.., many of them absent. No byte precedes the start of the text.
+(def- byte-before ((s str) (f fm/FmIndex) (p str) (b i64)) -> bool
+  (or (fx= b 256) (let ((q (cat (bytes-byte b) p))) (and (offsets-ok s q (ok (fm/fm-locate f q)) 0 0) (byte-before s f p (fx+ b 1))))))
+
+;; Five-byte seeds with 1,023 or more occurrences fall back to the bucket of their last byte a, which ends the index if it
+;; is 255 and is followed by the bucket of b otherwise.
+(def- fm-frequent-seed ((a i64) (b i64)) -> bool
+  (let ((f (ok (fm/fm-build (th/rep (cat (th/rep (bytes-byte a) 63) (bytes-byte b)) 4200)))) (p (th/rep (bytes-byte a) 6)))
+    (check (and (fx= (fm/fm-count f p) 243600) (fx= (fm/fm-count f (cat (bytes-byte b) p)) 4199)) "FM frequent seed")))
+
+;; Every rank layout (bit planes, masks and checkpoints) must agree with a scan, on texts that end inside a block, at its
+;; end and just after it, and for byte 255, whose bucket ends the index.
+(def- fm-skewed-ranks ((ws (list i64)) (n i64)) -> bool
+  (if (null ws) t
+    (let* ((s (skew-text (car ws) n 0 (fx+ n (car ws)) (strbuf-new n))) (f (ok (fm/fm-build s)))
+           (g (ok (fm/fm-decode (ok (fm/fm-encode f))))) (top (bytes-byte 255)))
+      (and (check (and (skew-counts s f 0) (skew-counts s g 0) (skew-queries s f g 0)) (cat "FM skewed ranks " (str (car ws)) "x" (str n)))
+           (check (and (offsets-ok s top (ok (fm/fm-locate f top)) 0 0) (offsets-ok s "" (ok (fm/fm-locate f "")) 0 0)
+                       (byte-before s f (sub s 0 5) 0) (byte-before s f top 0))
+                  "FM last bucket, absent bytes and text start")
+           (fm-skewed-ranks (cdr ws) n)))))
+
+;; Random bytes below 250, three quarters of them below 12, so that patterns share prefixes and suffixes.
+(def- mixed-bytes ((x i64) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (let ((y (rng x)))
+      (mixed-bytes y (fx- n 1) (strbuf-push-byte! out (fxmod (fxshr y 8) (if (fx< y 3221225472) 12 250)))))))
+
+;; Collects n such patterns of 2 to 6 bytes.
+(def- mixed-pats ((x i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc
+    (let* ((y (rng x)) (m (fx+ 2 (fxmod (fxshr y 9) 5)))) (mixed-pats y (fx- n 1) (cons (mixed-bytes y m (strbuf-new m)) acc)))))
+
+;; The dense table derives its failure links from completed rows, and the sparse automaton walks them. A lane limit that
+;; only the table exceeds selects the latter, and both must report the same matches over 250 byte values and 4,000 states.
+(def- ac-dense-sparse () -> bool
+  (let* ((ps (mixed-pats 77 1700 nil)) (s (mixed-bytes 5 12000 (strbuf-new 12000)))
+         (d (ok (ac/ac-compile ps))) (p (ok (ac/ac-compile-with-limits ps (ok (l/automata-limits 65536 65536 65536 1048576)))))
+         (hits (ok (ac/ac-find-all d s))) (left (ok (ac/ac-find-leftmost-longest d s))))
+    (and (check (and (fx> (len hits) 9000) (equal hits (ok (ac/ac-find-all p s))) (fx= (len hits) (ok (ac/ac-count p s)))
+                     (fx= (len hits) (ok (ac/ac-count d s)))) "AC dense and sparse matches")
+         (check (equal left (ok (ac/ac-find-leftmost-longest p s))) "AC dense and sparse leftmost"))))
+
+;; Each admission limit accepts its exact value and rejects one more, and ignored empty patterns count as patterns.
+(def- ac-admission () -> bool
+  (let ((go (lambda ((ps (list str)) (text i64) (bytes i64)) -> bool
+              (match (ac/ac-compile-with-limits ps (ok (l/automata-limits text 257 1 bytes)))
+                ((r/Ok _) t) ((r/Err e) (if (equal e "ac: pattern limit") nil (error e)))))))
+    (check (and (funcall go (list "abc" "de") 3 5) (not (funcall go (list "abc" "de") 2 5)) (not (funcall go (list "abc" "de") 3 4))
+                (funcall go (th/rep-list "" 257 nil) 3 5) (not (funcall go (th/rep-list "" 258 nil) 3 5))) "AC admission limits")))
+
 ;; The marker is emitted only after the entire suite terminates without a raise.
 (def main () -> str
-  (if (and (caps) (sparse) (empties) (invalid-wire) (oversized) (radix-bounds) (fst-reach-edges) (ac-wasm-stack)
+  (if (and (fm-skewed-ranks (list 4 16 17 32 33 64 256) 2048) (fm-skewed-ranks (list 32 33 90) 1535) (fm-skewed-ranks (list 33) 1537)
+           (caps) (sparse) (empties) (invalid-wire) (oversized) (radix-bounds) (fst-reach-edges) (ac-wasm-stack)
            (ac-quadratic-handoff) (ac-count-flat) (ac-leftmost-prefilter) (ac-handoff-boundary) (ac-right-child)
-           (fst-reach-lengths) (fst-fifth-position)
+           (fst-reach-lengths) (fst-fifth-position) (ac-dense-sparse) (ac-admission) (fm-frequent-seed 255 254) (fm-frequent-seed 254 255)
            (fst-zero-bytes "abcdefghij") (fst-zero-bytes "abcdefghijklmnopqrstuvwxyz0123456789")
            (sa-fm-regress) (sa-plcp2-regress) (fm-wasm-stack) (fm-slice-wrap) (fm-low-entropy-route)
            (trie-hardening) (sa-fm-hardening) (ac-hardening)

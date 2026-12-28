@@ -215,16 +215,11 @@
         ((null xs) (rev-onto acc (term-scored-list pdocs ptfs dnorms p p1 ik1 nil)))
         (t
          (let ((da (car (car xs))) (d (i32-vec-ref pdocs p)))
-           (cond
-             ((fx< da d) (merge-or-post (cdr xs) pdocs ptfs dnorms pp ik1 (cons (car xs) acc)))
-             ((fx> da d)
-              (merge-or-post xs pdocs ptfs dnorms (fx+ pp 1) ik1
-                             (cons (cons d (core/bm25-term-score-raw ik1 (i32-vec-ref ptfs p) (f64-vec-ref dnorms d))) acc)))
-             (t
-              (merge-or-post (cdr xs) pdocs ptfs dnorms (fx+ pp 1) ik1
-                             (cons (cons d (f64+ (cdr (car xs))
-                                                  (core/bm25-term-score-raw ik1 (i32-vec-ref ptfs p) (f64-vec-ref dnorms d))))
-                                   acc)))))))))
+           (if (fx< da d)
+             (merge-or-post (cdr xs) pdocs ptfs dnorms pp ik1 (cons (car xs) acc))
+             (let ((sc (core/bm25-term-score-raw ik1 (i32-vec-ref ptfs p) (f64-vec-ref dnorms d))) (both (fx= da d)))
+               (merge-or-post (if both (cdr xs) xs) pdocs ptfs dnorms (fx+ pp 1) ik1
+                              (cons (cons d (if both (f64+ (cdr (car xs)) sc) sc)) acc)))))))))
 
   ;; First posting index after p whose doc-id is at least d. Checks the neighbour, then gallops over long gaps.
   (def- next-post-ge ((pdocs i32-vec) (p i64) (p1 i64) (d i64)) -> i64
@@ -243,12 +238,12 @@
             ((fx< da d) (merge-and-post (cdr xs) pdocs ptfs dnorms pp ik1 not? (if not? (cons (car xs) acc) acc)))
             ((fx> da d)
              (merge-and-post xs pdocs ptfs dnorms (fx+ pp (fx- (next-post-ge pdocs p p1 da) p)) ik1 not? acc))
-            (not? (merge-and-post (cdr xs) pdocs ptfs dnorms (fx+ pp 1) ik1 not? acc))
             (t
              (merge-and-post (cdr xs) pdocs ptfs dnorms (fx+ pp 1) ik1 not?
-                             (cons (cons d (f64+ (cdr (car xs))
-                                                  (core/bm25-term-score-raw ik1 (i32-vec-ref ptfs p) (f64-vec-ref dnorms d))))
-                                   acc))))))))
+                             (if not? acc
+                               (cons (cons d (f64+ (cdr (car xs))
+                                                   (core/bm25-term-score-raw ik1 (i32-vec-ref ptfs p) (f64-vec-ref dnorms d))))
+                                     acc)))))))))
 
   ;; Merges one term's postings into xs. Mode 0 intersects, 1 unites and 2 subtracts. An invalid tid has no postings.
   (def- merge-tid ((idx Bm25Index) (tid i64) (qtf i64) (mode i64) (xs (list (pair i64 f64)))) -> (list (pair i64 f64))
@@ -446,7 +441,7 @@
            (plen (len pref))
            (nt (core/bm25index-num-terms idx))
            (cap (lim/clamp-i64 max-expansions 0 (lim/searchlimits-max-query-terms (core/bm25config-limits (core/bm25index-cfg idx))))))
-      (if (or (fx= plen 0) (fx= nt 0) (fx<= cap 0))
+      (if (fx= plen 0)
         nil
         (let* ((tb (core/bm25index-term-bytes idx))
                (to (core/bm25index-term-offs idx))
@@ -535,18 +530,26 @@
                   (z (if (fx< d k1) (near-dist a i b (fx+ j 1) je k1) k)))
              (fx+ 1 (lim/min-i64 x (lim/min-i64 y z))))))))
 
-  ;; Scans vocabulary collecting (tid . dist) pairs with edit distance <= max-d (length-pruned).
-  (def- fuzzy-scan-vocab ((to i32-vec) (tb str) (q str) (max-d i64) (tid i64) (nt i64)
+  ;; Adds the bytes of s[i..e) to the set m, one bit for each value of their low five bits.
+  (def- byte-set ((s str) (i i64) (e i64) (m i64)) -> i64
+    (if (fx>= i e) m (byte-set s (fx+ i 1) e (fxor m (fxshl 1 (fxand (byte s i) 31))))))
+
+  ;; Scans vocabulary collecting (tid . dist) pairs with edit distance <= max-d. One edit removes at most one member from
+  ;; the byte set qs of q and adds at most one, so lengths and byte sets rule out most terms.
+  (def- fuzzy-scan-vocab ((to i32-vec) (tb str) (q str) (qs i64) (max-d i64) (tid i64) (nt i64)
                           (cap i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (or (fx>= tid nt) (fx<= cap 0))
       (reverse acc)
       (let* ((t0 (i32-vec-ref to tid))
              (t1 (i32-vec-ref to (fx+ tid 1)))
-             (diff (fx- (fx- t1 t0) (len q)))
-             (d (if (or (fx> diff max-d) (fx< diff (fx- 0 max-d))) 3 (near-dist q 0 tb t0 t1 max-d))))
+             (diff (fx- (fx- t1 t0) (string-length q)))
+             (d (if (or (fx> diff max-d) (fx< diff (fx- 0 max-d))) 3
+                  (let* ((ts (byte-set tb t0 t1 0)) (x (fxxor qs ts)))
+                    (if (or (fx> (i64-popcnt (fxand x qs)) max-d) (fx> (i64-popcnt (fxand x ts)) max-d)) 3
+                      (near-dist q 0 tb t0 t1 max-d))))))
         (if (fx<= d max-d)
-          (fuzzy-scan-vocab to tb q max-d (fx+ tid 1) nt (fx- cap 1) (cons (cons tid d) acc))
-          (fuzzy-scan-vocab to tb q max-d (fx+ tid 1) nt cap acc)))))
+          (fuzzy-scan-vocab to tb q qs max-d (fx+ tid 1) nt (fx- cap 1) (cons (cons tid d) acc))
+          (fuzzy-scan-vocab to tb q qs max-d (fx+ tid 1) nt cap acc)))))
 
   ;; Finds vocabulary term ids within edit distance max-dist (0..2) of term, returning (tid . edit-dist) pairs.
   (def bm25-fuzzy-terms ((idx Bm25Index) (term str) (max-dist i64) (max-expansions i64)) -> (list (pair i64 i64))
@@ -554,10 +557,11 @@
            (toks (tok/tokenize-opts term (core/bm25config-tok-opts cfg)))
            (md (lim/clamp-i64 max-dist 0 2))
            (cap (lim/clamp-i64 max-expansions 0 (lim/searchlimits-max-query-terms (core/bm25config-limits cfg)))))
-      (if (or (null toks) (fx<= cap 0) (fx= (core/bm25index-num-terms idx) 0))
+      (if (null toks)
         nil
-        (fuzzy-scan-vocab (core/bm25index-term-offs idx) (core/bm25index-term-bytes idx) (car toks) md
-                          0 (core/bm25index-num-terms idx) cap nil))))
+        (let ((q (car toks)))
+          (fuzzy-scan-vocab (core/bm25index-term-offs idx) (core/bm25index-term-bytes idx) q (byte-set q 0 (string-length q) 0) md
+                            0 (core/bm25index-num-terms idx) cap nil)))))
 
   ;; Converts (tid . edit-dist) list into weighted (tid . weight) pairs favoring exact matches.
   (def- fuzzy-to-qts ((ms (list (pair i64 i64))) (max-d i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
@@ -770,9 +774,9 @@
     (TPhrase (text str))
     (TWord (text str)))
 
-  ;; Skips ASCII whitespace in query text.
+  ;; Skips tabs, newlines, CRs and spaces, the bits of the mask, in query text.
   (def- skip-qws ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (let ((b (byte s i))) (not (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))))
+    (if (or (fx>= i n) (let ((b (byte s i))) (or (fx> b 32) (fx= (fxand (fxshr 4294977024 b) 1) 0))))
       i
       (skip-qws s (fx+ i 1) n)))
 
