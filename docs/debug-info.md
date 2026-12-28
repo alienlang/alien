@@ -233,11 +233,16 @@ pc=004240cc...004241a4
 `x19`..`x28` or makes a call) for `stp`/`stur`/`str` saves of callee-saved GPRs (`x19`..`x28`) into `[x29, #off]` or
 `[sp, #off]` slots. The shared dataflow carries the saved state from the completing store until frame teardown
 (`mov sp, x29` or `ldp x29, x30, [sp], #N`), emitting `DW_CFA_offset` for each saved register (`r19`..`r28`),
-`DW_CFA_restore` at teardown, and re-establishing the rules inside cold error blocks. For AArch64 `export-c` and
-`ffi-callback` wrappers, the C-ABI trampoline prologue (`sub sp, sp, #N` followed by `stp`/`str` saves of `x29`, `x30`,
-`x19`..`x28`, and `d8`..`d15`) and epilogue (`ldp`/`ldr` restores and `add sp, sp, #N`) emit exact `DW_CFA_def_cfa_offset`,
-`DW_CFA_offset` / `DW_CFA_restore` (`x19`..`x30`), and `DW_CFA_offset_extended` / `DW_CFA_restore_extended`
-(DWARF registers `72`..`79` for `d8`..`d15`).
+`DW_CFA_restore` at teardown, and re-establishing the rules inside cold error blocks. Call-free SP-framed AArch64
+leaves that keep `x29` and `x30` untouched and save a subset of `x19`..`x28` or `d8`..`d15` at fixed `[sp, #off]` slots
+(`xa-dwa-sp-cs-rows` in [`src/dwarf/xa_dwarf_cfi.aln`](../src/dwarf/xa_dwarf_cfi.aln)) are tracked by a forward CFG
+dataflow across `sub`/`add sp, sp, #imm` adjustments, branches, and post-`ret` blocks, emitting `DW_CFA_def_cfa`,
+`DW_CFA_offset` / `DW_CFA_restore` (`r19`..`r28`), and `DW_CFA_offset_extended` / `DW_CFA_restore_extended` (`r72`..`r79`
+for `d8`..`d15`), and failing closed to CFA-only rows on any unallowlisted instruction, `sp` escape, or potentially
+aliasing store. For AArch64 `export-c` and `ffi-callback` wrappers, the C-ABI trampoline prologue (`sub sp, sp, #N`
+followed by `stp`/`str` saves of `x29`, `x30`, `x19`..`x28`, and `d8`..`d15`) and epilogue (`ldp`/`ldr` restores and
+`add sp, sp, #N`) emit exact `DW_CFA_def_cfa_offset`, `DW_CFA_offset` / `DW_CFA_restore` (`x19`..`x30`), and
+`DW_CFA_offset_extended` / `DW_CFA_restore_extended` (DWARF registers `72`..`79` for `d8`..`d15`).
 
 ## 5. Formal Parameters
 

@@ -1326,6 +1326,74 @@
                (and (fx= (car rr) 0) (equal (cdr rr) "(t t t t t t t t t)\n"))
                (cdr rr))))))
 
+;; Verify AArch64 SP-framed leaf CFI (`xa-dwa-sp-cs-rows`) emits `x19..x28` + `d8..d15` rules on valid leaves (with
+;; `nop`, `dmb ish`, and `fcmp`) and bails out cleanly (`nil`) on unsaved `fmul d8,d0,d0`, `add sp,sp,x0`, `mov x29,x0`,
+;; `stnp`/`sttr`/`[sp,xN]`, `mov x0,sp; str x1,[x0]`, and `paciasp`.
+(def check-cfi-a64-sp-leaf-bails ((cli str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (sh/path-join work "cfi_a64_sp_bails.aln"))
+         (bin-p (sh/path-join work "cfi_a64_sp_bails"))
+         (stubs (join-lines
+                  (list "(def xa-dwa-decode (s i end)"
+                        "  (if (fx> (fx+ i 4) end) 0"
+                        "    (let ((w (xa-dwa-spcs-word s i)))"
+                        "      (cond"
+                        "        ((fx= w 3506471935) (xa-dwc-pk 4 3 32))"
+                        "        ((fx= w 2432730111) (xa-dwc-pk 4 4 32))"
+                        "        ((fx= w 3596551104) (xa-dwc-pk 4 8 0))"
+                        "        ((fx= w 2852127741) (xa-dwc-pk 4 14 0))"
+                        "        (t (xa-dwc-pk 4 0 0))))))"
+                        "(def xa-dwa-mark-call-brackets (a b c d) a)"
+                        "(def xa-dwa-cs-scan (a b c d e) nil)"
+                        "(def xa-dwa-cs-mark (a b c) a)")
+                  nil))
+         (tail (join-lines
+                 (list "(def- w-bytes (w acc)"
+                       "  (cons (bytes-byte (fxand (fxshr w 24) 255))"
+                       "    (cons (bytes-byte (fxand (fxshr w 16) 255))"
+                       "      (cons (bytes-byte (fxand (fxshr w 8) 255))"
+                       "        (cons (bytes-byte (fxand w 255)) acc)))))"
+                       "(def- mk-a64 (ws acc) (if (null ws) (bytes-concat (reverse acc)) (mk-a64 (cdr ws) (w-bytes (car ws) acc))))"
+                       "(def- has-b (xs b) (cond ((null xs) nil) ((fx= (car xs) b) t) (t (has-b (cdr xs) b))))"
+                       "(def- sp-ops (ws)"
+                       "  (let* ((s (mk-a64 ws nil))"
+                       "         (n (len s))"
+                       "         (evs (reverse (cdr (xa-dwc-fn-decode s 0 n 0 nil t)))))"
+                       "    (xa-dwa-sp-cs-rows s 0 n evs nil nil)))"
+                       "(def main () !io"
+                       "  (let* ((sub32 3506471935) (add32 2432730111) (retw 3596551104)"
+                       "         (stp-x 2835370995) (stp-d 1828792296) (ldp-x 2839565299) (ldp-d 1832986600)"
+                       "         (nopw 3573751839) (dmbw 3573758911) (fcmp0 509616136)"
+                       "         (wrap (lambda (pre mid)"
+                       "                 (sp-ops (append (cons sub32 pre)"
+                       "                           (append (list stp-x stp-d) (append mid (list ldp-x ldp-d add32 retw)))))))"
+                       "         (ok0 (funcall wrap nil (list nopw dmbw fcmp0)))"
+                       "         (b-fmul (funcall wrap (list 509609992) nil))"
+                       "         (b-fadd (funcall wrap (list 509618184) nil))"
+                       "         (b-addsp (funcall wrap nil (list 2334155775)))"
+                       "         (b-x29-mov (sp-ops (list sub32 stp-x stp-d 2852127741 ldp-x ldp-d add32 retw)))"
+                       "         (b-x29-mrs (funcall wrap nil (list 3577430557)))"
+                       "         (b-stnp (funcall wrap nil (list 2818574304)))"
+                       "         (b-sttr (funcall wrap nil (list 4160752608)))"
+                       "         (b-str-rx (funcall wrap nil (list 4162939872)))"
+                       "         (b-movsp (funcall wrap nil (list 2432697312 4177526785)))"
+                       "         (b-movsp-pre (funcall wrap (list 2432697312) (list 4177526785)))"
+                       "         (b-pac (funcall wrap nil (list 3573752639))))"
+                       "    (print (list (and (pairp ok0) (has-b ok0 147) (has-b ok0 5) (has-b ok0 211) (has-b ok0 6))"
+                       "                 (null b-fmul) (null b-fadd) (null b-addsp)"
+                       "                 (null b-x29-mov) (null b-x29-mrs)"
+                       "                 (null b-stnp) (null b-sttr) (null b-str-rx)"
+                       "                 (null b-movsp) (null b-movsp-pre) (null b-pac)))))"
+                       "(main)")
+                 nil))
+         (_w (write-file src-p (cat stubs "\n" (read-file "src/dwarf/xa_dwarf_cfi.aln") "\n" tail "\n")))
+         (cr (run (list cli "--file" src-p "--bin" bin-p))))
+    (if (not (fx= (car cr) 0))
+      (check "CFI unit: compile xa_dwarf_cfi AArch64 SP-leaf bail-outs test" nil (cdr cr))
+      (let ((rr (run (list bin-p))))
+        (check "CFI unit: AArch64 SP-leaf CFI emits x19..x20/d8..d9 and bails out on fmul/add-sp-reg/x29/stnp/sttr/[sp,xN]/mov-sp/paciasp"
+               (and (fx= (car rr) 0) (equal (cdr rr) "(t t t t t t t t t t t t)\n"))
+               (cdr rr))))))
+
 ;; Compile `src-path` with and without -g, run both and check the -g image and the unsupported modes.
 (def run-checks ((cli str) (work str) (src-path str) (src str)) -> i64 (!io !fs !exec)
   (let* ((plain-p (sh/path-join work "plain"))
@@ -1354,7 +1422,8 @@
                                                 (fx+ (check-lam cli work)
                                                      (fx+ (check-eq-dir cli work src)
                                                           (fx+ (check-cfi-neg-add-rsp cli work)
-                                                               (check-cfi-raw-frame-saves cli work))))))))))))))))
+                                                               (fx+ (check-cfi-raw-frame-saves cli work)
+                                                                    (check-cfi-a64-sp-leaf-bails cli work)))))))))))))))))
 
 ;; Entry point: write the program to the work directory and run every check; exit status 1 on any failure.
 (def xa-cli-main () (!io !fs !exec)
