@@ -1,0 +1,63 @@
+;;; tests/stdlib/media/audio_hostile_mods/harness_runs.aln -- Run statistics and the timed runners of crafted cases and prefixes.
+
+(module audio_hostile_mods.harness_runs
+  (export Stats make-stats stats-ok stats-err stats-raised stats-worst stats-worst-name stats-fails outcome
+          run-cases run-prefixes)
+  (import result :as res)
+  (import audio_pcm :as pcm)
+  (import audio :as audio)
+  (import audio_hostile_mods.cases :only (Case case-name case-ok case-bytes))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Harness
+  ;; ---------------------------------------------------------------------------
+
+  ;; Run statistics: ok, err, raised, worst nanoseconds, worst case name.
+  (struct Stats (ok i64) (err i64) (raised i64) (worst i64) (worst-name str) (fails (list str)))
+
+  ;; Decodes s through the facade (FLAC MD5 checked) under xa-try; 0 Ok, 1 Err, 2 raised.
+  (def outcome ((s str) (lim pcm/AudioLimits)) -> i64 !try
+    (let ((r (xa-try (lambda () (match (audio/audio-decode-limits s lim) ((res/Ok _) 0) ((res/Err _) 1))))))
+      (if (eq (at r 0) 'ok) (at r 1) 2)))
+
+  ;; Fastest of three timed decodes: (outcome . ns).
+  (def- timed ((s str) (lim pcm/AudioLimits)) -> (pair i64 i64) (!io !try)
+    (let* ((t0 (sys-time-ns))
+           (o (outcome s lim))
+           (t1 (sys-time-ns))
+           (o2 (outcome s lim))
+           (t2 (sys-time-ns))
+           (o3 (outcome s lim))
+           (t3 (sys-time-ns)))
+      (cons
+        (cond
+          ((fx= o 2) 2)
+          ((fx= o2 2) 2)
+          (t o3))
+        (let ((a (fx- t1 t0))
+              (b (fx- t2 t1))
+              (c (fx- t3 t2)))
+          (cond
+            ((fx< a b) (if (fx< a c) a c))
+            ((fx< b c) b)
+            (t c))))))
+
+  ;; Records one result.
+  (def- note ((st Stats) (name str) (o i64) (ns i64) (want-ok bool)) -> Stats
+    (let* ((bad (or (fx= o 2) (and want-ok (not (fx= o 0))) (and (not want-ok) (fx= o 0)) (fx> ns 2000000)))
+           (fails (if bad (cons (cat name " outcome=" (str o) " ns=" (str ns)) (stats-fails st)) (stats-fails st))))
+      (make-stats (fx+ (stats-ok st) (if (fx= o 0) 1 0)) (fx+ (stats-err st) (if (fx= o 1) 1 0)) (fx+ (stats-raised st) (if (fx= o 2) 1 0))
+                  (if (fx> ns (stats-worst st)) ns (stats-worst st)) (if (fx> ns (stats-worst st)) name (stats-worst-name st)) fails)))
+
+  ;; Runs the crafted cases.
+  (def run-cases ((cs (list Case)) (lim pcm/AudioLimits) (st Stats)) -> Stats (!io !try)
+    (if (null cs) st
+      (let* ((c (car cs)) (r (timed (case-bytes c) lim)))
+        (run-cases (cdr cs) lim (note st (case-name c) (car r) (cdr r) (case-ok c))))))
+
+  ;; Decodes every proper prefix of s (all must be clean, none may raise or take 2 ms).
+  (def run-prefixes ((s str) (i i64) (step i64) (lim pcm/AudioLimits) (label str) (st Stats)) -> Stats (!io !try)
+    (if (fx>= i (len s)) st
+      (let ((r (timed (sub s 0 i) lim)))
+        (run-prefixes s (fx+ i step) step lim label
+                      (note st (cat label "-prefix-" (str i)) (car r) (cdr r) (if (fx= (car r) 0) t nil)))))))

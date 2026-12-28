@@ -1,0 +1,68 @@
+;;; tests/stdlib/media/vision_regress/boundaries_mods/fast9_caps.aln -- FAST-9 corner caps against a brute-force score and order reference.
+
+(module vision_regress.boundaries_mods.fast9_caps
+  (export check-fast9-caps)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ok-cs))
+  (import vision_regress.boundaries_mods.fast9_rings :only (ref-run9?))
+
+  ;; Clockwise offsets of the 16 ring pixels from the top one, in an image w pixels wide.
+  (def- ref-ring ((w i64)) -> i64-vec
+    (i64-vec-from-list
+      (list (fx* -3 w) (fx+ (fx* -3 w) 1) (fx+ (fx* -2 w) 2) (fx- 3 w) 3 (fx+ w 3) (fx+ (fx* 2 w) 2) (fx+ (fx* 3 w) 1)
+            (fx* 3 w) (fx- (fx* 3 w) 1) (fx- (fx* 2 w) 2) (fx- w 3) -3 (fx- -3 w) (fx- (fx* -2 w) 2) (fx- (fx* -3 w) 1))))
+
+  ;; Reference FAST-9 score of pixel c, straight from the definition: nine consecutive ring pixels all brighter or all
+  ;; darker than c by more than thr score the sum of absolute differences around the ring, and anything else scores 0.
+  (def- ref-corner ((d u8-vec) (c i64) (thr i64) (ring i64-vec) (i i64) (bright i64) (dark i64) (sad i64)) -> i64
+    (if (fx>= i 16)
+      (if (or (ref-run9? (fx+ bright (fxshl bright 16)) 0) (ref-run9? (fx+ dark (fxshl dark 16)) 0)) sad 0)
+      (let ((e (fx- (u8-vec-ref d (fx+ c (i64-vec-ref ring i))) (u8-vec-ref d c))))
+        (ref-corner d c thr ring (fx+ i 1) (fx+ (fx* 2 bright) (if (fx> e thr) 1 0))
+                    (fx+ (fx* 2 dark) (if (fx< e (fx- 0 thr)) 1 0)) (fx+ sad (if (fx< e 0) (fx- 0 e) e))))))
+
+  ;; True iff score s at pixel c comes strictly before score s2 at pixel c2: higher scores first, then raster order.
+  (def- ref-before? ((s i64) (c i64) (s2 i64) (c2 i64)) -> bool (or (fx> s s2) (and (fx= s s2) (fx< c c2))))
+
+  ;; Counts interior corners from pixel c on that come before score ls at pixel lc.
+  (def- ref-count ((d u8-vec) (w i64) (h i64) (thr i64) (ring i64-vec) (c i64) (ls i64) (lc i64) (acc i64)) -> i64
+    (cond
+      ((fx>= c (fx* w (fx- h 3))) acc)
+      ((or (fx< (fxmod c w) 3) (fx>= (fxmod c w) (fx- w 3))) (ref-count d w h thr ring (fx+ c 1) ls lc acc))
+      (t (let ((s (ref-corner d c thr ring 0 0 0 0)))
+           (ref-count d w h thr ring (fx+ c 1) ls lc
+                      (if (and (fx> s 0) (ref-before? s c ls lc)) (fx+ acc 1) acc))))))
+
+  ;; True iff corners i and on carry their reference scores, each strictly after the previous one at (ps, pc).
+  (def- ref-order? ((cs (vec vis/Corner)) (d u8-vec) (w i64) (thr i64) (ring i64-vec) (i i64) (ps i64) (pc i64)) -> bool
+    (if (fx>= i (vec-len cs))
+      t
+      (let* ((k (vec-ref cs i)) (c (fx+ (fx* (vis/corner-y k) w) (vis/corner-x k))) (s (ref-corner d c thr ring 0 0 0 0)))
+        (and (f64= (vis/corner-response k) (f64 s)) (ref-before? ps pc s c) (ref-order? cs d w thr ring (fx+ i 1) s c)))))
+
+  ;; Checks suppression-free detection at one cap: the right number of corners, all in order with the right scores, and
+  ;; no more corners before the last one than were returned, so none that belongs was left out.
+  (def- check-fast9-cap ((g vis/GrayImg) (thr i64) (cap i64) (total i64)) -> bool
+    (let* ((w (vis/grayimg-w g)) (h (vis/grayimg-h g)) (d (vis/grayimg-data g)) (ring (ref-ring w))
+           (cs (ok-cs (vis/vision-fast9-corners-opts g thr nil cap (vis/vision-default-limits)) "fast9-cap"))
+           (n (vec-len cs)))
+      (assert! (and (fx= n (if (fx< cap total) cap total))
+                    (ref-order? cs d w thr ring 0 1000000 0)
+                    (or (fx= n 0)
+                        (let* ((k (vec-ref cs (fx- n 1))) (c (fx+ (fx* (vis/corner-y k) w) (vis/corner-x k))))
+                          (fx= (ref-count d w h thr ring (fx* 3 w) (ref-corner d c thr ring 0 0 0 0) c 0) (fx- n 1)))))
+               (cat "fast9 " (cat (str w) (cat "x" (cat (str h) (cat " threshold " (cat (str thr) (cat " cap " (str cap)))))))))))
+
+  ;; Checks one image and threshold at small caps, around the heap's first growth and around its number of corners.
+  (def check-fast9-caps ((g vis/GrayImg) (thr i64)) -> bool
+    (let* ((w (vis/grayimg-w g)) (h (vis/grayimg-h g))
+           (total (ref-count (vis/grayimg-data g) w h thr (ref-ring w) (fx* 3 w) 0 0 0)))
+      (assert! (fx> total 2) "fast9 cap image has corners")
+      (check-fast9-cap g thr 0 total)
+      (check-fast9-cap g thr 1 total)
+      (check-fast9-cap g thr 2 total)
+      (check-fast9-cap g thr 32 total)
+      (check-fast9-cap g thr 33 total)
+      (check-fast9-cap g thr (fx- total 1) total)
+      (check-fast9-cap g thr total total)
+      (check-fast9-cap g thr (fx+ total 1) total))))

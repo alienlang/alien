@@ -1,0 +1,80 @@
+;;; tests/stdlib/media/png/decode_val_mods/w2_scan_args.aln -- Fail-closed argument checks of the png_scan row and flat decoders.
+
+(module png.decode_val_mods.w2_scan_args
+  (export test-flat-args test-unpack-negative-start)
+  (import result :as res)
+  (import png_scan :as ps)
+  (import png.common :only (err-eq?))
+
+  ;; True iff decode-flat-u8 rejects these arguments with its size-mismatch error.
+  (def- flat-err? ((w i64) (h i64) (ct i64) (bd i64) (plte u8-vec) (pn i64) (has-a bool) (trns u8-vec) (raw u8-vec)
+                   (raw-len i64) (tot i64)) -> bool
+    (err-eq? (ps/decode-flat-u8 w h ct bd plte pn has-a trns raw raw-len tot) "png: raw scanline length mismatch"))
+
+  ;; True iff decode-flat-u8 accepts these arguments and returns exactly tot bytes.
+  (def- flat-ok? ((w i64) (h i64) (ct i64) (bd i64) (plte u8-vec) (pn i64) (has-a bool) (trns u8-vec) (raw u8-vec)
+                  (raw-len i64) (tot i64)) -> bool
+    (match (ps/decode-flat-u8 w h ct bd plte pn has-a trns raw raw-len tot)
+      ((res/Ok out) (fx= (u8-vec-len out) tot))
+      ((res/Err _) nil)))
+
+  ;; decode-flat-u8 called directly fails closed when a length, count or format disagrees; each group starts from a valid call.
+  (def test-flat-args () -> bool
+    (let* ((e (u8-vec-make 0 0))
+           (r2 (u8-vec-make 2 0))
+           (r4 (u8-vec-make 4 0))
+           (p2 (u8-vec-make 6 9))
+           (a2 (u8-vec-make 2 7))
+           (p5 (u8-vec-make 15 9))
+           (a5 (u8-vec-make 5 7)))
+      (and ;; Gray1, 1x1: 2 scanline bytes, 1 output byte.
+           (flat-ok? 1 1 0 1 e 0 nil e r2 2 1)
+           (flat-err? 1 1 0 1 e 0 nil e r2 1 1)
+           (flat-err? 1 1 0 1 e 0 nil e r4 3 1)
+           (flat-err? 1 1 0 1 e 0 nil e (u8-vec-make 1 0) 2 1)
+           (flat-err? 1 1 0 1 e 0 nil e r2 2 0)
+           (flat-err? 1 1 0 1 e 0 nil e r2 2 2)
+           (flat-err? 1 1 0 1 e 0 t a2 r2 2 1)
+           (flat-err? 1 1 0 1 e 0 t a2 r2 2 2)
+           ;; Invalid geometry, where the expected size is -1 or a product would overflow.
+           (flat-err? 0 1 0 1 e 0 nil e r2 -1 0)
+           (flat-err? 1 0 0 1 e 0 nil e r2 0 0)
+           (flat-err? -1 1 0 1 e 0 nil e r2 1 -1)
+           (flat-err? 1 1 0 3 e 0 nil e r2 2 1)
+           (flat-err? 1152921504606846975 1 0 1 e 0 nil e r2 2 0)
+           (flat-err? 1152921504606846975 2 3 8 p5 5 t a5 r2 2 -8)
+           ;; Consistent sizes whose output is over the 256 MiB vector cap.
+           (flat-err? 16384 16385 0 1 e 0 nil e (u8-vec-make 33572865 0) 33572865 268451840)
+           ;; Gray8 and RGB8, which use the direct 8/16-bit kernels.
+           (flat-ok? 1 1 0 8 e 0 nil e r2 2 1)
+           (flat-err? 1 1 0 8 e 0 nil e r2 2 2)
+           (flat-ok? 1 1 2 8 e 0 nil e r4 4 3)
+           (flat-err? 1 1 2 8 e 0 nil e r4 4 4)
+           (flat-err? 1 1 2 8 e 0 t e r4 4 3)
+           (flat-err? 1 1 2 8 e 0 t e r4 4 4)
+           ;; Palette, 8-bit and 2-bit.
+           (flat-ok? 1 1 3 8 p2 2 nil e r2 2 3)
+           (flat-ok? 1 1 3 8 p5 5 t a5 r2 2 4)
+           (flat-ok? 1 1 3 2 p5 5 t a5 r2 2 4)
+           (flat-err? 1 1 3 8 p2 5 t a5 r2 2 4)
+           (flat-err? 1 1 3 2 p2 5 t a5 r2 2 4)
+           (flat-err? 1 1 3 8 p5 5 t a2 r2 2 4)
+           (flat-err? 1 1 3 8 p5 5 t a5 r2 1 4)
+           (flat-err? 1 1 3 8 p5 5 t a5 r2 2 3)
+           (flat-err? 1 1 3 8 p5 5 nil e r2 2 4)
+           (flat-err? 1 1 3 8 p2 0 nil e r2 2 3)
+           (flat-err? 1 1 3 8 (u8-vec-make 771 0) 257 nil e r2 2 3)
+           (flat-err? 1 1 3 16 p2 2 nil e (u8-vec-make 3 0) 3 3))))
+
+  ;; Unpacks one pixel of the given format into a 4-byte buffer at start and returns the result length (0 = rejected).
+  (def- unpack-len ((ct i64) (bd i64) (has-a bool) (bpp i64) (start i64)) -> i64
+    (u8-vec-len (ps/unpack-row-into (u8-vec-make 4 0) ct bd has-a 0 0 0 bpp (i64-vec-make 256 0) (u8-vec-make 6 0) 0
+                                    start 1 bpp)))
+
+  ;; unpack-row-into signals a negative start with an empty vector for every row format, and accepts start 0.
+  (def test-unpack-negative-start () -> bool
+    (and (fx= (unpack-len 0 1 nil 1 0) 4) (fx= (unpack-len 0 1 nil 1 -1) 0)
+         (fx= (unpack-len 0 4 t 2 0) 4) (fx= (unpack-len 0 4 t 2 -1) 0)
+         (fx= (unpack-len 3 2 nil 3 0) 4) (fx= (unpack-len 3 2 nil 3 -1) 0)
+         (fx= (unpack-len 2 8 nil 3 0) 4) (fx= (unpack-len 2 8 nil 3 -1) 0)
+         (fx= (unpack-len 2 8 t 4 0) 4) (fx= (unpack-len 2 8 t 4 -1) 0))))

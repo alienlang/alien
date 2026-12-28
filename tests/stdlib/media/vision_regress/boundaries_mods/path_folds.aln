@@ -1,0 +1,43 @@
+;;; tests/stdlib/media/vision_regress/boundaries_mods/path_folds.aln -- Hash folds of corners, resizes and edge warps at the path boundaries.
+
+(module vision_regress.boundaries_mods.path_folds
+  (export hash-corners hash-resizes hash-edges)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (ok-g ok-cs fp-hu8 fp-hcs ncc-img))
+
+  ;; Folds the corners of g into h, with and without suppression, for each (threshold cap) case.
+  (def hash-corners ((g vis/GrayImg) (cases (list (pair i64 i64))) (h i64)) -> i64
+    (if (null cases)
+      h
+      (let ((thr (car (car cases))) (cap (cdr (car cases))) (lim (vis/vision-default-limits)))
+        (hash-corners g (cdr cases)
+          (fp-hcs (ok-cs (vis/vision-fast9-corners-opts g thr t cap lim) "cap-nms") 0
+            (fp-hcs (ok-cs (vis/vision-fast9-corners-opts g thr nil cap lim) "cap-all") 0 h))))))
+
+  ;; Folds four resize modes of each (sw sh dw dh) case into h.
+  (def hash-resizes ((cases (list (list i64))) (h i64)) -> i64
+    (if (null cases)
+      h
+      (let* ((p (car cases)) (dw (nth 2 p)) (dh (nth 3 p))
+             (g (ncc-img 0 (nth 0 p) (nth 1 p) (fx+ (nth 0 p) dw)))
+             (h1 (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-resize g dw dh 'bilinear) "rp-bl")) 0 h))
+             (h2 (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-resize g dw dh 'bicubic) "rp-bc")) 0 h1))
+             (h3 (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-resize-par g dw dh 'mitchell) "rp-mi")) 0 h2)))
+        (hash-resizes (cdr cases) (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-resize g dw dh 'lanczos3) "rp-lz")) 0 h3)))))
+
+  ;; Folds one affine, one identity and one perspective warp of g into h under border mode b.
+  (def- hash-warps ((g vis/GrayImg) (b vis/BorderMode) (h i64)) -> i64
+    (let ((aff (f64-vec-from-list (list 0.8 0.3 -0.5 -0.25 1.1 0.75)))
+          (id6 (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0)))
+          (hom (f64-vec-from-list (list 0.9 0.2 -0.5 -0.1 1.05 0.25 0.02 -0.01 1.0))))
+      (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-warp-affine g aff 9 8 b) "we-aff")) 0
+        (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-warp-affine g id6 9 8 b) "we-id")) 0
+          (fp-hu8 (vis/grayimg-data (ok-g (vis/vision-warp-perspective g hom 9 8 b) "we-hom")) 0 h)))))
+
+  ;; Hashes warps of w x h images from w x h up to 6 x 5. Most of their samples touch an edge, and one-pixel axes always do.
+  (def hash-edges ((w i64) (h i64) (acc i64)) -> i64
+    (cond
+      ((fx> h 5) acc)
+      ((fx> w 6) (hash-edges 1 (fx+ h 1) acc))
+      (t (let ((g (ncc-img 0 w h (fx+ (fx* 100 w) h))))
+           (hash-edges (fx+ w 1) h (hash-warps g 'clamp (hash-warps g 'zero (hash-warps g 'reflect acc)))))))))

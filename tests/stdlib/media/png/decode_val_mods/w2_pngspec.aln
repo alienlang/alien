@@ -1,0 +1,17 @@
+;;; tests/stdlib/media/png/decode_val_mods/w2_pngspec.aln -- PngSpec record matching through the png_filter facade.
+
+(module png.decode_val_mods.w2_pngspec
+  (export test-pngspec-match)
+  (import png_filter :as pf)
+
+  ;; A caller can match on the PngSpec record through png_filter, and the bound fields agree with the accessors.
+  (def test-pngspec-match () -> bool
+    (let* ((plte (u8-vec-make 6 9))
+           (alpha (u8-vec-make 2 7))
+           (sp (pf/make-pngspec 3 4 8 3 1 4 8 'rgba plte 2 t alpha 11 12 13)))
+      (match sp
+        ((pf/PngSpec w h bd ct im och od cs pl pn trns ta r g b)
+         (and (fx= w 3) (fx= h 4) (fx= bd 8) (fx= ct 3) (fx= im 1) (fx= och 4) (fx= od 8) (eq cs 'rgba)
+              (fx= pn 2) trns (fx= r 11) (fx= g 12) (fx= b 13)
+              (equal pl (pf/pngspec-plte sp)) (equal ta (pf/pngspec-trns-alpha sp))
+              (fx= w (pf/pngspec-w sp)) (fx= ct (pf/pngspec-color-type sp)) (fx= b (pf/pngspec-trns-b sp))))))))

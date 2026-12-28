@@ -1,0 +1,54 @@
+;;; tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_multitile.aln -- Column-tiled Harris seams and the multi-tile r=512 ring.
+
+(module vision_regress.gaussian_harris_mods.harris_multitile
+  (export test-harris-column-tiling test-harris-nonflat-r512-multitile)
+  (import vision.vision :as vis)
+  (import vision_regress.common :only (assert! ok-cs draw-rect))
+  (import vision_regress.gaussian_harris_mods.harris_oracle :only (has-corner-x? test-harris-boundary-oracle))
+  (import vision_regress.gaussian_harris_mods.harris_tiling :only (crop-u8 fill-rich-band cs-prefix-eq?
+          check-harris-tiled-nms test-harris-tiled-resp-and-heap))
+
+  ;; Verifies column-tiled Harris (slots*w > 2M) matches untiled crops bit-for-bit across response, nms=0/1/2 seams, checkerboard, and cap merge.
+  (def test-harris-column-tiling () -> bool
+    (test-harris-boundary-oracle)
+    (test-harris-tiled-resp-and-heap)
+    (let* (;; Part 2: Corners differential on 32768x40 (sigma=11.0 -> r=33 < h=40, slots=67, slots*w=2,195,456 > 2M; step=15650 -> seams near 15650 & 31300).
+           (w 32768) (h 40) (px (fx* w h))
+           (lim (vis/vision-limits 32768 32768 33554432 1024))
+           ((b0 !u8-vec) (u8-vec-make px 128))
+           ;; Left edge + interior tile-0 band (moderate contrast), Seam 0|1 + exact 3x3 peak on x=15650, Seam 1|2 + exact 3x3 peak on x=31301, Right edge.
+           ((b1 !u8-vec) (fill-rich-band b0 w h 0 180 2 200 0 0 111))
+           ((b2 !u8-vec) (fill-rich-band b1 w h 4000 4360 2 180 0 4000 155))
+           ((b3 !u8-vec) (fill-rich-band b2 w h 15520 15610 2 230 0 15520 222))
+           ((b3d !u8-vec) (draw-rect b3 w 15649 19 15652 22 255 19 15649))
+           ((b4 !u8-vec) (fill-rich-band b3d w h 31340 31430 2 245 0 31340 333))
+           ((b4d !u8-vec) (draw-rect b4 w 31300 19 31303 22 255 19 31300))
+           (b5 (fill-rich-band b4d w h 32588 32768 2 255 0 32588 444))
+           (g (vis/make-grayimg w h b5))
+           (c0 (vis/make-grayimg 512 h (crop-u8 b5 w h 0 512 0 0 (u8-vec-make (fx* 512 h) 0))))
+           (c1 (vis/make-grayimg 512 h (crop-u8 b5 w h 15400 512 0 0 (u8-vec-make (fx* 512 h) 0))))
+           (c2 (vis/make-grayimg 512 h (crop-u8 b5 w h 31050 512 0 0 (u8-vec-make (fx* 512 h) 0))))
+           (c3 (vis/make-grayimg 512 h (crop-u8 b5 w h 32256 512 0 0 (u8-vec-make (fx* 512 h) 0)))))
+      (let* ((full0 (check-harris-tiled-nms g c0 c1 c2 c3 0 lim "harris-nms0"))
+             (full1 (check-harris-tiled-nms g c0 c1 c2 c3 1 lim "harris-nms1"))
+             (cap20 (ok-cs (vis/vision-harris-corners-opts g 11.0 0.04 0.0 1 20 lim) "harris-nms1-cap20"))
+             (full2 (check-harris-tiled-nms g c0 c1 c2 c3 2 lim "harris-nms2")))
+        (assert! (and (fx> (vec-len full0) 100) (fx< (vec-len full0) 100000)) "harris-nms0 uncapped (100..100000)")
+        (assert! (and (fx> (vec-len full1) 20) (fx= (vec-len cap20) 20)) "column-tiled Harris nms1 cap20 has 20 corners out of >20")
+        (assert! (cs-prefix-eq? cap20 full1 0 20) "column-tiled Harris nms1 cap=20 exact prefix of cap=100000")
+        (assert! (fx> (vec-len full2) 10) "column-tiled Harris nms2 has >10 corners")
+        (assert! (has-corner-x? full1 0 (vec-len full1) 15650) "seam 0|1 exact peak at x=15650 present at nms=1")
+        (assert! (has-corner-x? full2 0 (vec-len full2) 15650) "seam 0|1 exact peak at x=15650 present at nms=2"))
+      t))
+
+  ;; Non-flat 1152x513 at sigma 170.66 (r=512, slots=1025, nms=32, multi-tile): two impulses exercise the 1025-slot ring,
+  ;; multi-tile border sizing and clamping, response modulo wrap, and 1154-wide row buffers that the flat 33.59M check skips.
+  (def test-harris-nonflat-r512-multitile () -> bool
+    (let* ((w 1152) (h 513) (px (fx* w h))
+           (lim (vis/vision-limits 32768 32768 33554432 1024))
+           ((b1 !u8-vec) (u8-vec-set (u8-vec-make px 128) (fx+ (fx* 256 w) 576) 255))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ (fx* 256 w) 1104) 255))
+           (g (vis/make-grayimg w h b2))
+           (c-seq (ok-cs (vis/vision-harris-corners-opts g 170.66 0.04 0.0 32 100000 lim) "r512-mt-seq")))
+      (assert! (fx> (vec-len c-seq) 0) "non-flat r512 multitile has >0 corners")
+      t)))

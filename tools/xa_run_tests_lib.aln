@@ -1668,6 +1668,21 @@
       "tests/media/sdk_c_driver/support_mods/abi_fixtures_objects.aln"
       "tests/media/wasm_parity/probes_mods/inventory_partition.aln"
       "tests/media/wasm_parity/probes_mods/inventory_probes.aln"
+      "tests/stdlib/media/audio_hostile_mods/harness_env.aln"
+      "tests/stdlib/media/audio_hostile_mods/harness_fuzz.aln"
+      "tests/stdlib/media/audio_hostile_mods/harness_runs.aln"
+      "tests/stdlib/media/audio_hostile_mods/harness_seeds.aln"
+      "tests/stdlib/media/png/decode_val_mods/w2_kernels.aln"
+      "tests/stdlib/media/png/decode_val_mods/w2_pngspec.aln"
+      "tests/stdlib/media/png/decode_val_mods/w2_scan_args.aln"
+      "tests/stdlib/media/png/decode_val_mods/w2_validation.aln"
+      "tests/stdlib/media/vision_regress/boundaries_mods/equality.aln"
+      "tests/stdlib/media/vision_regress/boundaries_mods/fast9_caps.aln"
+      "tests/stdlib/media/vision_regress/boundaries_mods/fast9_rings.aln"
+      "tests/stdlib/media/vision_regress/boundaries_mods/path_folds.aln"
+      "tests/stdlib/media/vision_regress/gaussian_harris_mods/f64_blur_extremes.aln"
+      "tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_flat_path.aln"
+      "tests/stdlib/media/vision_regress/gaussian_harris_mods/harris_multitile.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).
