@@ -1,0 +1,62 @@
+;;; tests/media/r4_simd_mods/resample_nv12_passes.aln -- Horizontal and vertical resample passes.
+
+(module r4_simd_mods.resample_nv12_passes
+  (import media_simd_helpers :as simd)
+  (import r4_simd_mods.support :only (chk chk-err))
+  (export test-resample)
+
+  ;; Verify resample-h pixel 0 channels 0..3 for both bilinear and area modes.
+  (def- chk-resample-h-px0 ((c i64) (src u8-vec) (h-bilin i32-vec) (h-area i32-vec)) -> i64
+    (if (fx>= c 4)
+      0
+      (let* ((s (fx+ (fx* 12000 (u8-vec-ref src c)) (fx* 4384 (u8-vec-ref src (fx+ 4 c)))))
+             (eb (fxshr (fx+ s 32) 6))
+             (ea (fx/ (fx+ (fxshl s 8) 10) 20)))
+        (chk (fx= (i32-vec-ref h-bilin (fx+ 4 c)) eb) "resample-h bilin")
+        (chk (fx= (i32-vec-ref h-area c) ea) "resample-h area")
+        (chk-resample-h-px0 (fx+ c 1) src h-bilin h-area))))
+
+  ;; Test 7 & 8: u8-vec-resample-h and u8-vec-resample-v16 (full i32 hbuf, negative S+bias, banded y0, errors).
+  (def test-resample () -> str (!try)
+    (let* ((src (simd/make-rand-u8 160 1301))
+           (tidx (i64-vec-from-list (list 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10)))
+           (tw (i64-vec-from-list (list 12000 4384 8192 8192 4096 12288 16384 0 1000 15384
+                                        2000 14384 3000 13384 4000 12384 5000 11384 6000 10384)))
+           (toff (i64-vec-from-list (list 0 2 4 6 8 10 12 14 16 18 20)))
+           (p-bilin (i64-vec-from-list (list 10 4 0 32 6)))
+           (p-area (i64-vec-from-list (list 10 4 1 10 20)))
+           (h-bilin (u8-vec-resample-h (i32-vec-make 44 0) 4 src 0 tidx tw toff p-bilin))
+           (h-area (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 tidx tw toff p-area))
+           (hbuf (i32-vec-from-list (list 200000 -200000 2147483647 -2147483648 65280 32768 100000 -50000
+                                          300000 400000 -1000000 1000000 50000 60000 70000 80000
+                                          123456 -654321 999999 -999999 4096 8192 16384 32768)))
+           (vtidx (i64-vec-from-list (list 10 11 11 12)))
+           (vtw (i64-vec-from-list (list 500000 -300000 100000 200000)))
+           (vtoff (i64-vec-from-list (list 0 0 2 4)))
+           (vp0 (i64-vec-from-list (list 2 2 4 10 1 10 0 0 28)))
+           (vp1 (i64-vec-from-list (list 2 2 4 10 1 10 1 1000 1000000)))
+           (vo0 (u8-vec-resample-v16 (u8-vec-make 24 0) 2 hbuf 8 vtidx vtw vtoff vp0))
+           (vo1 (u8-vec-resample-v16 (u8-vec-make 24 0) 2 hbuf 8 vtidx vtw vtoff vp1))
+           (vp-empty (i64-vec-from-list (list 0 2 4 10 1 0 0 0 0)))
+           (vo-empty (u8-vec-resample-v16 (u8-vec-make 8 77) 0 hbuf 0 vtidx vtw vtoff vp-empty))
+           (s2 (fx+ (fx* 500000 2147483647) (fx* -300000 -1000000)))
+           (e2
+             (let ((v (fxshr s2 28)))
+               (cond
+                 ((fx< v 0) 0)
+                 ((fx> v 255) 255)
+                 (t v)))))
+      (chk-resample-h-px0 0 src h-bilin h-area)
+      (chk (fx= (u8-vec-ref vo-empty 0) 77) "resample-v16 empty dst-w=0")
+      (chk (fx= (u8-vec-ref vo0 4) e2) "resample-v16 64-bit i32 overflow parity")
+      (chk-err (lambda () (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 (i64-vec-from-list (list -1 0)) tw toff
+                            (i64-vec-from-list (list 1 4 0 0 0)))) "resample-h negative tidx")
+      (chk-err (lambda () (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 tidx tw (i64-vec-from-list (list 2 1))
+                            (i64-vec-from-list (list 1 4 0 0 0)))) "resample-h non-monotonic toff")
+      (chk-err (lambda () (u8-vec-resample-h (i32-vec-make 40 0) 0 src 0 tidx (i64-vec-from-list (list 1048577 0)) toff
+                            (i64-vec-from-list (list 1 4 0 0 0)))) "resample-h weight > 2^20")
+      (chk-err (lambda () (u8-vec-resample-v16 (u8-vec-make 24 0) 0 hbuf 8 (i64-vec-from-list (list 9 10)) vtw
+                            (i64-vec-from-list (list 0 2)) (i64-vec-from-list (list 2 1 4 10 0 8 0 0 0)))) "resample-v16 tidx < sy0")
+      (sha256 (cat (sha256 (simd/u8->str vo0)) (sha256 (simd/u8->str vo1))
+                   (str (i32-vec-ref h-bilin 4)) ":" (str (i32-vec-ref h-area 0))))))
+)

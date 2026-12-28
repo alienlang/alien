@@ -1,159 +1,16 @@
 ;;; tests/game/bench_runner/bridge.aln -- Checks of games_v8_bridge.mjs, and of number text against Node, for
 ;;; test_games_bench_runner.aln.
+;;;
+;;; The checks live by topic under tests/game/bench_runner/bridge_mods/; this facade keeps the original exports.
 
 (module bench_runner.bridge
-  (import sh :as sh)
-  (import bench_runner.support :only (chk count-lines Ctx ctx-dir ctx-node has-text pass src))
+  (import bench_runner.support :only (Ctx))
+  (import bench_runner.bridge_mods.javascript :as javascript)
+  (import bench_runner.bridge_mods.numbers :as numbers)
   (export check-bridge check-numbers)
 
-  ;; ---- JavaScript bridge ----
+  ;; Source rules, refusals and replies of the V8 bridge; see bridge_mods/javascript.
+  (def check-bridge ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec) (javascript/check-bridge ctx))
 
-  ;; True when every line of text from pos is at most 120 columns and packs at most one statement.
-  (def- lines-ok ((text str) (pos i64)) -> bool !io
-    (let ((end (string-find text "\n" pos)))
-      (if (fx< end 0)
-        (chk (fx= pos (len text)) "bridge must end with a newline")
-        (let* ((line (sub text pos end)) (semi (string-find line ";" 0)))
-          (if (and (fx<= (len line) 120)
-                   (or (fx< semi 0) (has-text line "for (") (fx< (string-find line ";" (fx+ semi 1)) 0)))
-            (lines-ok text (fx+ end 1))
-            (chk nil (cat "bridge line is over 120 columns or packs statements: " line)))))))
-
-  ;; True when text has none of the words.
-  (def- lacks-all ((text str) (words (list str))) -> bool !io
-    (or (null words)
-        (and (chk (not (has-text text (car words))) (cat "bridge must leave '" (car words) "' to Alien"))
-             (lacks-all text (cdr words)))))
-
-  ;; Requests without an operation of the bridge, some of which every JavaScript object inherits a member for.
-  (def- unknown-requests () -> (list (list str))
-    (list nil (list "") (list "median") (list "constructor" "x") (list "toString") (list "hasOwnProperty" "sizes")
-          (list "__proto__")))
-
-  ;; The bridge must refuse each request and print nothing.
-  (def- refuses-all ((ctx Ctx) (requests (list (list str)))) -> bool (!io !fs-ro !exec)
-    (or (null requests)
-        (let ((r (sh/exec-timeout 60 nil (append (list (ctx-node ctx) (src ctx "bench/games/games_v8_bridge.mjs"))
-                                                 (car requests)) "")))
-          (and (chk (and (not (fx= (at r 0) 0)) (equal (at r 1) "") (has-text (at r 2) "unknown operation"))
-                    (cat "bridge accepted '" (string-join (car requests) " ") "': " (at r 1) (at r 2)))
-               (refuses-all ctx (cdr requests))))))
-
-  ;; Stand-in for wasm_exec.js. Its clock advances 5 ms per kernel call and 1 s per array push, so a sample is 5 only when
-  ;; the clock was read before the push. A kernel returns its number, 100 or 200, plus the count of calls so far, and
-  ;; throws unless the first call of each kernel is the 20-tick warmup and all others have 300 ticks.
-  (def- fake-go () -> str
-    (string-join
-      (list "let clock = 0;"
-            "let calls = 0;"
-            "Object.defineProperty(globalThis, 'performance', { value: { now: () => clock } });"
-            "const push = Array.prototype.push;"
-            "Array.prototype.push = function (...items) { clock += 1000; return push.apply(this, items); };"
-            "const kernel = (base) => (ticks) => {"
-            "  calls++;"
-            "  if (ticks !== (calls <= 2 ? 20 : 300)) throw new Error(`call ${calls} got ${ticks} ticks`);"
-            "  clock += 5;"
-            "  return base + calls;"
-            "};"
-            "globalThis.Go = class {"
-            "  run() { globalThis.goBenchG1 = kernel(100); globalThis.goBenchG2 = kernel(200); }"
-            "};")
-      "\n"))
-
-  ;; Node program that prints the raw and gzip-9 size of a file, and fails when the default level gives the same size.
-  (def- gzip-source () -> str
-    (cat "const file = require('fs').readFileSync(process.argv[1]);"
-         "const size = (level) => require('zlib').gzipSync(file, { level }).byteLength;"
-         "if (size(9) === size(-1)) process.exit(1);"
-         "console.log(JSON.stringify([[file.byteLength, size(9)]]));"))
-
-  ;; The bridge warms up, times and reports the Go kernels in order, and packs files at gzip level 9.
-  (def- check-bridge-replies ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
-    (let* ((path (src ctx "bench/games/games_v8_bridge.mjs"))
-           (go-js (sh/path-join (ctx-dir ctx) "fake_go.js"))
-           (wasm (sh/path-join (ctx-dir ctx) "empty.wasm"))
-           (sample (src ctx "lib/sjson.aln"))
-           (_js (write-file go-js (fake-go)))
-           (made (sh/exec-timeout 60 nil (list "sh" "-c" "printf '\\000asm\\001\\000\\000\\000' >\"$1\"" "_" wasm) ""))
-           (go (sh/exec-timeout 60 nil (list (ctx-node ctx) path "go-wasm" go-js wasm "20" "300" "7") ""))
-           (sizes (sh/exec-timeout 60 nil (list (ctx-node ctx) path "sizes" sample) ""))
-           (want (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (gzip-source) sample) "")))
-      (and (chk (fx= (at made 0) 0) "write empty.wasm")
-           (chk (equal (at go 1)
-                       (cat "{\"g1\":{\"samples\":[5,5,5,5,5,5,5],\"checksums\":[103,104,105,106,107,108,109]},"
-                            "\"g2\":{\"samples\":[5,5,5,5,5,5,5],\"checksums\":[210,211,212,213,214,215,216]}}\n"))
-                (cat "bridge go-wasm: " (at go 1) (at go 2)))
-           (chk (and (fx= (at want 0) 0) (equal (at sizes 1) (at want 1)))
-                (cat "bridge sizes: " (at sizes 1) (at sizes 2) "want gzip-9: " (at want 1))))))
-
-  ;; The bridge stays small and readable, parses, holds no statistics or reports, and answers only its two operations.
-  (def check-bridge ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
-    (let* ((path (src ctx "bench/games/games_v8_bridge.mjs"))
-           (text (read-file path))
-           (parsed (sh/exec-timeout 60 nil (list (ctx-node ctx) "--check" path) "")))
-      (and (chk (fx<= (count-lines text 0 0) 60) "bridge exceeds 60 lines")
-           (lines-ok text 0)
-           (lacks-all text (list ".sort" "toFixed" "median" "checksum_raw" "writeFile" "console." "process.env" "SKIP"))
-           (chk (fx= (at parsed 0) 0) (cat "node --check: " (at parsed 2)))
-           (refuses-all ctx (unknown-requests))
-           (check-bridge-replies ctx)
-           (pass "V8 bridge is small, warms up, times only the kernels, packs at level 9 and refuses other operations"))))
-
-  ;; ---- Number text against Node ----
-
-  ;; Program that prints bits, num-text and fixed-text for random bit patterns, decimal ties and edge values.
-  (def- probe-source () -> str
-    (string-join
-      (list "(import games_bench_json :as js)"
-            ";; One line: bits, JSON text and toFixed text of x."
-            "(def- show ((x f64)) -> bool !io"
-            "  (progn (print (cat (str (f64->bits x)) \" \" (js/num-text x) \" \" (js/fixed-text x 2) \" \""
-            "                     (js/fixed-text x 4) \" \" (js/num-text (js/fixed x 3)))) t))"
-            ";; Random patterns, each with a tie or near-tie such as 12.345 or -0.0005."
-            "(def- run ((n i64) (seed int)) -> i64 !io"
-            "  (if (fx= n 0) 0"
-            "    (let* ((next (mod (+ (* seed 6364136223846793005) 1442695040888963407) 18446744073709551616))"
-            "           (x (bits->f64 next)) (k (f64 (- (mod (/ next 4294967296) 2000001) 1000000))))"
-            "      (show x)"
-            "      (show (f64/ k 2000.0))"
-            "      (show (f64/ k 1024.0))"
-            "      (show (f64* k 1.0e15))"
-            "      (run (fx- n 1) next))))"
-            ";; Edge values, then n random rounds."
-            "(def- edges ((xs (list f64))) -> i64 !io"
-            "  (if (null xs) (run 1500 20260102) (progn (show (car xs)) (edges (cdr xs)))))"
-            "(def xa-cli-main () -> i64 !io"
-            "  (edges (list 0.0 -0.0 5.0e-324 -5.0e-324 1.7976931348623157e308 1.0e21 -1.0e21 999999999999999900000.0"
-            "               1.0e20 1.0e-6 9.999999e-7 1.0e-7 -1.5e-7 0.005 1.005 -1.005 2.675 0.125 -0.125"
-            "               1125899906842624.5 4503599627370497.5 9007199254740993.0 123456789012345680000.0"
-            "               6801931.069121755 0.00005"
-            "               450.0 (bits->f64 9218868437227405312) (bits->f64 18442240474082181120)"
-            "               (bits->f64 9221120237041090560))))")
-      "\n"))
-
-  ;; Node program that recomputes each line and prints the first difference, or the line count.
-  (def- oracle-source () -> str
-    (string-join
-      (list "const lines = require('fs').readFileSync(0, 'utf8').trim().split('\\n');"
-            "for (const line of lines) {"
-            "  const bits = line.split(' ')[0];"
-            "  const x = new Float64Array(new BigUint64Array([BigInt.asUintN(64, BigInt(bits))]).buffer)[0];"
-            "  const want = [bits, JSON.stringify(x), x.toFixed(2), x.toFixed(4),"
-            "    JSON.stringify(Number(x.toFixed(3)))].join(' ');"
-            "  if (line !== want) { console.log(`got ${line}, want ${want}`); process.exit(1); }"
-            "}"
-            "console.log(lines.length);")
-      "\n"))
-
-  ;; Number text equals JSON.stringify and toFixed on thousands of values.
-  (def check-numbers ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
-    (let* ((dir (sh/path-join (ctx-dir ctx) "probe")) (probe (sh/path-join dir "probe.aln")))
-      (sh/mkdir-p dir)
-      (write-file probe (cat (probe-source) "\n"))
-      (write-file (sh/path-join dir "games_bench_json.aln") (read-file (src ctx "bench/games/games_bench_json.aln")))
-      (let* ((r (sh/exec-timeout 300 nil (list (src ctx "build/alien-run") "--lib-dir" (src ctx "lib") probe) ""))
-             (o (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (oracle-source)) (at r 1))))
-        (and (chk (fx= (at r 0) 0) (cat "number probe: " (at r 2)))
-             (chk (fx= (at o 0) 0) (cat "number text differs from JavaScript: " (at o 1) (at o 2)))
-             (chk (fx> (string-to-number (sub (at o 1) 0 (fx- (len (at o 1)) 1))) 5000) "number probe printed too little")
-             (pass (cat (sub (at o 1) 0 (fx- (len (at o 1)) 1)) " values print like JSON.stringify and toFixed")))))))
+  ;; Number text against JSON.stringify and toFixed; see bridge_mods/numbers.
+  (def check-numbers ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec) (numbers/check-numbers ctx)))

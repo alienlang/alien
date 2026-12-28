@@ -1,0 +1,38 @@
+;;; tests/media/tile_suite/fixtures_mods/roi_oracle.aln -- Region decode against the full frame.
+
+(module tile_suite.fixtures_mods.roi_oracle
+  (export verify-roi-vs-image)
+  (import image :as img)
+  (import media_frame :as mf)
+  (import media_image :as mimg)
+  (import media_tile :as mt)
+  (import tile.helpers :only (check unwrap-ok))
+
+  ;; Copies ROI rows 0..rh-1 from full frame buffer buf into dst.
+  (def- oracle-slice-rows ((buf u8-vec) (rs i64) (bpp i64) (rx i64) (ry i64) (rw i64) (rh i64)
+                           (y i64) (d !u8-vec)) -> u8-vec
+    (if (fx>= y rh)
+      d
+      (let ((soff (fx+ (fx* (fx+ ry y) rs) (fx* rx bpp)))
+            (doff (fx* y (fx* rw bpp))))
+        (oracle-slice-rows buf rs bpp rx ry rw rh (fx+ y 1) (u8-vec-copy d doff buf soff (fx* rw bpp))))))
+
+  ;; Chunk-aware ROI slice from full-frame img/Image converted to mf/Frame (oracle for bit-exactness).
+  (def- oracle-slice-image ((im img/Image) (rx i64) (ry i64) (rw i64) (rh i64)) -> mf/Frame (!io)
+    (let* ((full-fr (unwrap-ok (mimg/image-to-frame im (mf/frame-default-limits)) "oracle image-to-frame"))
+           (pl (mf/frame-plane full-fr 0))
+           (buf (mf/frame-buffer full-fr 0))
+           (bpp (mf/plane-pixel-stride pl))
+           (rs (mf/plane-row-stride pl))
+           (out-nb (fx* (fx* rw rh) bpp))
+           (dst (oracle-slice-rows buf rs bpp rx ry rw rh 0 (u8-vec-make out-nb 0))))
+      (unwrap-ok (mf/frame-make-packed rw rh (mf/frame-format full-fr) dst
+                                       (mf/frame-limits rw rh (fx* rw rh) out-nb))
+                 "oracle frame-make-packed")))
+
+  ;; Verifies media-decode-region matches full-frame oracle byte-for-byte.
+  (def verify-roi-vs-image ((data str) (im img/Image) (rx i64) (ry i64) (rw i64) (rh i64)
+                             (lim mt/TileLimits) (label str)) -> i64 (!io)
+    (let ((got (unwrap-ok (mt/media-decode-region data rx ry rw rh lim) (cat label " region")))
+          (want (oracle-slice-image im rx ry rw rh)))
+      (check (mf/frame-equal? got want) (cat label " pixel mismatch")))))

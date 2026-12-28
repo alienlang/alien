@@ -1,0 +1,46 @@
+;;; tests/media/r4_simd_mods/resample_nv12_rgba32.aln -- RGBA and BGRA to gray across widths.
+
+(module r4_simd_mods.resample_nv12_rgba32
+  (import media_simd_helpers :as simd)
+  (import r4_simd_mods.macc :only (chk-macc-rgb))
+  (export chk-rgba32-widths)
+
+  ;; Check 32 px/iter RGBA/BGRA narrow non-negative blend across widths and edge coeffs (both exact-end and padded input).
+  (def chk-rgba32-widths ((ws (list i64)) (acc str)) -> str
+    (if (null ws)
+      acc
+      (let* ((w (car ws))
+             (s0 (simd/make-rand-u8 (fxshl w 2) (fx+ 2100 w)))
+             (src (if (fx>= w 2) (u8-vec-set-u32 (u8-vec-set-u32 s0 0 4278190080) 4 4294967295) s0))
+             (sp0 (simd/make-rand-u8 (fx+ (fxshl w 2) 4) (fx+ 2300 w)))
+             (srcp (if (fx>= w 2) (u8-vec-set-u32 (u8-vec-set-u32 sp0 0 4278190080) 4 4294967295) sp0))
+             (o-rgb (i64-vec-from-list (list 0 1 2 0)))
+             (o-bgr (i64-vec-from-list (list 2 1 0 0)))
+             (g601 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                   (i64-vec-from-list (list 3 w 77 150 29 0 4 4 4 1 128 8))))
+             (g601p (u8-vec-macc-u8 (u8-vec-make w 0) 0 srcp srcp srcp srcp o-rgb
+                                    (i64-vec-from-list (list 3 w 77 150 29 0 4 4 4 1 128 8))))
+             (g709 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                   (i64-vec-from-list (list 3 w 54 183 19 0 4 4 4 1 128 8))))
+             (g2020 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-bgr
+                                    (i64-vec-from-list (list 3 w 67 174 15 0 4 4 4 1 128 8))))
+             (g2020p (u8-vec-macc-u8 (u8-vec-make w 0) 0 srcp srcp srcp srcp o-bgr
+                                     (i64-vec-from-list (list 3 w 67 174 15 0 4 4 4 1 128 8))))
+             (gmax (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                   (i64-vec-from-list (list 3 w 128 127 0 0 4 4 4 1 255 1))))
+             (gfb1 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                   (i64-vec-from-list (list 3 w 130 130 0 0 4 4 4 1 0 8))))
+             (gfb2 (u8-vec-macc-u8 (u8-vec-make w 0) 0 src src src src o-rgb
+                                   (i64-vec-from-list (list 3 w 77 150 29 0 4 4 4 1 0 0)))))
+        (chk-macc-rgb 0 w 4 0 1 2 77 150 29 128 8 src g601)
+        (chk-macc-rgb 0 w 4 0 1 2 77 150 29 128 8 srcp g601p)
+        (chk-macc-rgb 0 w 4 0 1 2 54 183 19 128 8 src g709)
+        (chk-macc-rgb 0 w 4 2 1 0 67 174 15 128 8 src g2020)
+        (chk-macc-rgb 0 w 4 2 1 0 67 174 15 128 8 srcp g2020p)
+        (chk-macc-rgb 0 w 4 0 1 2 128 127 0 255 1 src gmax)
+        (chk-macc-rgb 0 w 4 0 1 2 130 130 0 0 8 src gfb1)
+        (chk-macc-rgb 0 w 4 0 1 2 77 150 29 0 0 src gfb2)
+        (chk-rgba32-widths (cdr ws)
+          (sha256 (cat acc (simd/u8->str g601) (simd/u8->str g601p) (simd/u8->str g709) (simd/u8->str g2020) (simd/u8->str g2020p)
+                       (simd/u8->str gmax) (simd/u8->str gfb1) (simd/u8->str gfb2)))))))
+)

@@ -1,0 +1,17 @@
+;;; tests/media/tile_suite/fixtures_mods/bytes.aln -- Big-endian and little-endian bytes and JPEG segments.
+
+(module tile_suite.fixtures_mods.bytes
+  (export u16be u24le jpg-seg)
+
+  ;; Big-endian 16-bit string.
+  (def u16be ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+
+  ;; Little-endian 24-bit string.
+  (def u24le ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+                        (bytes-byte (fxand (fxshr v 16) 255)))))
+
+  ;; Builds a JPEG marker segment FF mk + length + payload.
+  (def jpg-seg ((mk i64) (payload str)) -> str
+    (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ (len payload) 2)) payload)))

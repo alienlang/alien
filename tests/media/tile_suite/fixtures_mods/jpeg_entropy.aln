@@ -1,0 +1,62 @@
+;;; tests/media/tile_suite/fixtures_mods/jpeg_entropy.aln -- JPEG entropy with a DC step between MCU rows.
+
+(module tile_suite.fixtures_mods.jpeg_entropy
+  (export make-sharp-boundary-entropy)
+
+  ;; Tail-recursive bit packer for stuffed JPEG entropy bytes.
+  (def- pack-jpeg-bits-go ((bs (list i64)) (cur i64) (cnt i64) (sb !strbuf)) -> str
+    (if (null bs)
+      (if (fx> cnt 0)
+        (let* ((b (fxor (fxshl cur (fx- 8 cnt)) (fx- (fxshl 1 (fx- 8 cnt)) 1)))
+               ((sb1 !strbuf) (strbuf-push-byte! sb b))
+               ((sb2 !strbuf) (if (fx= b 255) (strbuf-push-byte! sb1 0) sb1)))
+          (strbuf-to-str sb2))
+        (strbuf-to-str sb))
+      (let ((cur1 (fxor (fxshl cur 1) (car bs))) (cnt1 (fx+ cnt 1)))
+        (if (fx= cnt1 8)
+          (let* (((sb1 !strbuf) (strbuf-push-byte! sb cur1))
+                 ((sb2 !strbuf) (if (fx= cur1 255) (strbuf-push-byte! sb1 0) sb1)))
+            (pack-jpeg-bits-go (cdr bs) 0 0 sb2))
+          (pack-jpeg-bits-go (cdr bs) cur1 cnt1 sb)))))
+
+  ;; Encodes a sequence of bits (MSB-first) into stuffed JPEG entropy bytes (padding trailing bits with 1s).
+  (def- pack-jpeg-bits ((bits (list i64))) -> str
+    (pack-jpeg-bits-go bits 0 0 (strbuf-new 256)))
+
+  ;; Emits bits for a DC-only block with diff in {-3, -2, -1, 0, 1, 2, 3} under tiny-dht-payload.
+  (def- dc-only-bits ((diff i64)) -> (list i64)
+    (cond
+      ((fx= diff 0) (list 0 0))
+      ((fx= diff 1) (list 1 0 1 0))
+      ((fx= diff -1) (list 1 0 0 0))
+      ((fx= diff 2) (list 1 1 0 1 0 0))
+      ((fx= diff 3) (list 1 1 0 1 1 0))
+      ((fx= diff -2) (list 1 1 0 0 1 0))
+      (t (list 1 1 0 0 0 0))))
+
+  ;; Appends blks-per-mcu DC-only blocks to reversed bit list acc (first block gets diff, rest 0).
+  (def- append-mcu-bits ((b i64) (blks i64) (diff i64) (acc (list i64))) -> (list i64)
+    (if (fx>= b blks)
+      acc
+      (append-mcu-bits (fx+ b 1) blks diff (append (reverse (dc-only-bits (if (fx= b 0) diff 0))) acc))))
+
+  ;; Tail-recursive entropy builder for sharp MCU-row-0 vs MCU-row-1 boundary test.
+  (def- sharp-ent-go ((m i64) (tot i64) (mcu-cols i64) (blks i64) (dri i64) (rleft i64) (ridx i64)
+                      (bits (list i64)) (segs (list str))) -> str
+    (if (fx>= m tot)
+      (bytes-concat (reverse (cons (pack-jpeg-bits (reverse bits)) segs)))
+      (let* ((my (fx/ m mcu-cols))
+             (mx (fxmod m mcu-cols))
+             (diff (cond ((and (fx= my 0) (fx= mx 0)) 3)
+                         ((and (fx= my 1) (fx= mx 0)) -3)
+                         (t 0)))
+             (mbits (append-mcu-bits 0 blks diff bits))
+             (nm (fx+ m 1)))
+        (if (and (fx> dri 0) (fx= rleft 1) (fx< nm tot))
+          (let ((chunk (cat (pack-jpeg-bits (reverse mbits)) (bytes-byte 255) (bytes-byte (fx+ 208 (fxand ridx 7))))))
+            (sharp-ent-go nm tot mcu-cols blks dri dri (fxand (fx+ ridx 1) 7) nil (cons chunk segs)))
+          (sharp-ent-go nm tot mcu-cols blks dri (if (fx> dri 0) (fx- rleft 1) 0) ridx mbits segs)))))
+
+  ;; Generates entropy bytes for a custom JPEG where MCU row 0 has DC +3 and MCU row 1 has DC -3 (sharp boundary!).
+  (def make-sharp-boundary-entropy ((mcu-cols i64) (mcu-rows i64) (blks-per-mcu i64) (dri i64)) -> str
+    (sharp-ent-go 0 (fx* mcu-cols mcu-rows) mcu-cols blks-per-mcu dri dri 0 nil nil)))
