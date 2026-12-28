@@ -368,7 +368,8 @@
          (uq (xa-uq-utbl-get nm (xa-cmod-utbl mod)))
          (own (if (and (pairp uq) (pairp (cdr uq))) (cdr (cdr uq)) nil)))
     (cond
-      ((not (xa-air-cap-allowed-p (xa-acr-p-hook-cap-mask (nth 1 hk)) (xa-acr-p-hook-cap-mask (if (pairp ce) (car ce) nil))))
+      ((not (let ((req (xa-acr-p-hook-cap-mask (nth 1 hk))) (held (xa-acr-p-hook-cap-mask (if (pairp ce) (car ce) nil))))
+             (and (fx> req 0) (xa-air-cap-allowed-p req held))))
        (xa-cat4 "acr-pass: hook stub " nm " must declare !" (xa-acr-p-hook-cap-str (nth 1 hk))))
       ((not (fx= np (nth 2 hk)))
        (cat "acr-pass: hook stub " nm " takes " (str np) " parameter(s), expected " (str (nth 2 hk))))

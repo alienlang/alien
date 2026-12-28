@@ -1668,6 +1668,34 @@
     (if x64 (xa-emit-elf-packed code data 0)
       (xa-be-a64-emit-elf code (xa-be-a64-x86data-to-a64-loop data nil) 0))))
 
+;; Fail-closed guard for unknown hook capabilities in xa-acr-src-stub-bad: the required mask is checked
+;; with (fx> req 0) like xa-acr-p-fn-declares-cap-p, so a capability whose bit is unknown (mask 0, e.g.
+;; "bogus-cap" via xa-air-cap-bit) is denied instead of passing because xa-air-cap-allowed-p allows 0.
+;; Known caps are identical before and after: "actors", "io" and ("io" "fs-ro") are accepted when the
+;; stub declares them. This calls xa-acr-src-stub-bad directly, so reverting the guard makes the unknown
+;; case return nil (wrongly accepted) and fail below.
+(def xa-acr-selftest-cap-guard () (!jit !io !try)
+  (let* ((s1 (xa-air-m4b-stage1-user '((def- __acr_rt_link (p) !actors (eq p p))) "all" t nil nil))
+         (mod1 (nth 2 s1))
+         (c1 (xa-sb-put "__acr_rt_link" 1 (map)))
+         (s2 (xa-air-m4b-stage1-user '((def- __acr_rt_tcp_close (fd) !io (eq fd fd))) "all" t nil nil))
+         (mod2 (nth 2 s2))
+         (c2 (xa-sb-put "__acr_rt_tcp_close" 1 (map)))
+         (s3 (xa-air-m4b-stage1-user '((def- __acr_rt_tcp_sendfile (fd spec tmo) (!io !fs-ro) (eq fd fd))) "all" t nil nil))
+         (mod3 (nth 2 s3))
+         (c3 (xa-sb-put "__acr_rt_tcp_sendfile" 1 (map))))
+    (xa-acr-st-assert (null (xa-acr-src-stub-bad "__acr_rt_link" (xa-acr-p-hook-info "__acr_rt_link") mod1 c1))
+      "actors hook with !actors accepted")
+    (xa-acr-st-assert (null (xa-acr-src-stub-bad "__acr_rt_tcp_close" (xa-acr-p-hook-info "__acr_rt_tcp_close") mod2 c2))
+      "io hook with !io accepted")
+    (xa-acr-st-assert (null (xa-acr-src-stub-bad "__acr_rt_tcp_sendfile" (xa-acr-p-hook-info "__acr_rt_tcp_sendfile") mod3 c3))
+      "io+fs-ro hook accepted")
+    (xa-acr-st-assert
+      (let ((bad (xa-acr-src-stub-bad "__acr_rt_link" (list "rt_acr_link" "bogus-cap" 1) mod1 c1)))
+        (and bad (fx>= (string-find bad "must declare !bogus-cap" 0) 0)))
+      "unknown capability denied fail-closed")
+    "acr-cap-guard-selftest ok (3 known accepted, 1 unknown denied)"))
+
 ;; Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
 ;; par, green-stack frame-guard accounting, opt-in soft-real-time QoS, and the x86-64 Android tc-r15 manifest).
 (def xa-acr-selftest-all () (!jit !io !try)
@@ -1692,8 +1720,10 @@
          (r9 (xa-acr-selftest-rt-qos))
          (_9 (xa-acr-c-show-selftest r9))
          (r10 (xa-acr-selftest-x64-android))
-         (_10 (xa-acr-c-show-selftest r10)))
-    "acr-selftest-all ok (10/10)"))
+         (_10 (xa-acr-c-show-selftest r10))
+         (r11 (xa-acr-selftest-cap-guard))
+         (_11 (xa-acr-c-show-selftest r11)))
+    "acr-selftest-all ok (11/11)"))
 
 ;; Check that an AArch64 ASM IR list contains zero raw svc instructions.
 (def- xa-acr-a64-ir-has-svc-p (ir)
