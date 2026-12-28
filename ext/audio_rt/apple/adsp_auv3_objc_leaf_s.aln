@@ -1,14 +1,29 @@
 ;;; Zero-GC decisions and portable-buffer marshalling for the Apple AUv3 wrapper.
-;;; The Objective-C adapter owns SDK objects, blocks, the gate, and the AURenderEvent
-;;; union walk. Buffers here use the 16-byte layout asserted in adsp_auv3.m
-;;; (channels at 0, byte size at 4, data pointer at 8), and event nodes use the
-;;; 40-byte portable layout from adsp_auv3.h (next at 0, sample time at 8, type at 16).
+;;; The Objective-C adapter owns SDK objects, blocks, the gate, and the AURenderEvent union walk.
+
+;; AudioBuffer and its portable mirror share the descriptor layout.
+(struct-layout AdspAuBuffer (num_channels u32) (data_byte_size u32) (data c-ptr))
+
+;; One entry in the adapter's array of planar input scratch pointers.
+(struct-layout AdspAuScratch (data c-ptr))
+
+;; Portable event passed to the render helper after reading the SDK union.
+(struct-layout AdspAuEvent (next c-ptr) (event_sample_time i64) (event_type u8)
+  (cable u8) (length u16) (param_address u64) (param_value f32)
+  (midi_data (array u8 3)) (reserved u8))
+
+;; An empty channel group has no bus. A present bus starts at the default rate.
+(def adsp_s_auv3o_bus_rate ((channels i64)) -> f64
+  (return (if (= channels 0) 0.0 48000.0)))
+
+;; Interpret the SDK's unsigned 64-bit address bits before narrowing to a uint32 ID.
+(def adsp_s_auv3o_param_id ((address i64)) -> i64
+  (return (if (u> address 4294967295) -1 address)))
 
 ;; Clamp a uint32 count to the 32 channels the adapter preallocates.
 (def- auv3o-count ((count i64)) -> i64
   (let ((n i64 (bit-and count 4294967295)))
     (return (if (> n 32) 32 n))))
-
 
 ;; Publish the frame cap first, defaulting a zero request, then round a sample
 ;; rate in [1, 384000] half up. A NaN, infinity, or out-of-range rate returns 0.
@@ -28,12 +43,15 @@
 ;; Copy up to 32 output descriptors into portable scratch and return the count.
 ;; A short or null span copies nothing, because the caller always passes both extents.
 (def- auv3o-copy-buffers ((dst (slice u8 mut)) (src (slice u8)) (count i64)) -> i64
-  (let* ((n i64 (call-leaf auv3o-count count)) (i i64 0))
-    (if (and (> n 0) (or (slice-null? dst) (slice-null? src) (< (len dst) (shl n 4)) (< (len src) (shl n 4))))
+  (let* ((n i64 (call-leaf auv3o-count count)) (span i64 (* n (sizeof AdspAuBuffer))) (i i64 0))
+    (if (and (> n 0) (or (slice-null? dst) (slice-null? src) (< (len dst) span) (< (len src) span)))
       (return 0))
     (while (< i n)
-      (put-u64! dst (shl i 4) (load-u64 src (shl i 4)))
-      (put-u64! dst (+ (shl i 4) 8) (load-u64 src (+ (shl i 4) 8)))
+      (let ((off i64 (* i (sizeof AdspAuBuffer))))
+        ;; Keep the two adjacent u32 fields together in one transfer.
+        (let ((header i64 (+ off (offsetof AdspAuBuffer num_channels))))
+          (put-u64! dst header (load-u64 src header)))
+        (field-put! AdspAuBuffer data dst off (field-get AdspAuBuffer data src off)))
       (set! i (+ i 1)))
     (return n)))
 
@@ -43,12 +61,14 @@
   (let* ((n i64 (call-leaf auv3o-count channels))
          (bytes i64 (bit-and (shl (bit-and frames 4294967295) 2) 4294967295))
          (i i64 0))
-    (if (and (> n 0) (or (slice-null? dst) (slice-null? ptrs) (< (len dst) (shl n 4)) (< (len ptrs) (shl n 3))))
+    (if (and (> n 0) (or (slice-null? dst) (slice-null? ptrs)
+                         (< (len dst) (* n (sizeof AdspAuBuffer))) (< (len ptrs) (* n (sizeof AdspAuScratch)))))
       (return 0))
     (while (< i n)
-      (put-u32! dst (shl i 4) 1)
-      (put-u32! dst (+ (shl i 4) 4) bytes)
-      (put-u64! dst (+ (shl i 4) 8) (load-u64 ptrs (shl i 3)))
+      (let ((off i64 (* i (sizeof AdspAuBuffer))))
+        (field-put! AdspAuBuffer num_channels dst off 1)
+        (field-put! AdspAuBuffer data_byte_size dst off bytes)
+        (field-put! AdspAuBuffer data dst off (field-get AdspAuScratch data ptrs (* i (sizeof AdspAuScratch)))))
       (set! i (+ i 1)))
     (return n)))
 
@@ -73,32 +93,53 @@
                                (pulled i64) (want i64) (frames i64)) -> i64
   (if (!= (bit-and (bit-and flags 4294967295) (bit-and silence 4294967295)) 0) (return 0))
   (let* ((n i64 (call-leaf auv3o-count want))
+         (span i64 (* n (sizeof AdspAuBuffer)))
          (bytes i64 (bit-and (shl (bit-and frames 4294967295) 2) 4294967295))
          (i i64 0))
     (if (< (bit-and pulled 4294967295) n) (return -50))
-    (if (and (> n 0) (or (slice-null? dst) (slice-null? src) (< (len dst) (shl n 4)) (< (len src) (shl n 4))))
+    (if (and (> n 0) (or (slice-null? dst) (slice-null? src) (< (len dst) span) (< (len src) span)))
       (return -50))
     (while (< i n)
-      (if (or (= (load-u64 src (+ (shl i 4) 8)) 0) (< (load-u32 src (+ (shl i 4) 4)) bytes)) (return -50))
-      (put-u64! dst (shl i 4) (load-u64 src (shl i 4)))
-      (put-u64! dst (+ (shl i 4) 8) (load-u64 src (+ (shl i 4) 8)))
+      (let ((off i64 (* i (sizeof AdspAuBuffer))))
+        (if (or (= (field-get AdspAuBuffer data src off) 0) (< (field-get AdspAuBuffer data_byte_size src off) bytes))
+          (return -50))
+        (let ((header i64 (+ off (offsetof AdspAuBuffer num_channels))))
+          (put-u64! dst header (load-u64 src header)))
+        (field-put! AdspAuBuffer data dst off (field-get AdspAuBuffer data src off)))
       (set! i (+ i 1)))
     (return n)))
 
 ;; Zero one portable event node, stamp its header, link the previous node to it,
 ;; and classify the payload the SDK walk must read: 1 parameter, 2 MIDI, 0 other.
 (def adsp_s_auv3o_event_head ((nodes (slice u8 mut)) (index i64) (node c-ptr) (sample_time i64) (kind i64)) -> i64
-  (if (or (slice-null? nodes) (< index 0) (> index 2048) (< (len nodes) (* (+ index 1) 40))) (return -1))
-  (let* ((off i64 (* index 40)) (i i64 0) (type i64 (bit-and kind 255)))
-    (while (< i 40)
-      (put-u64! nodes (+ off i) 0)
-      (set! i (+ i 8)))
-    (put-u64! nodes (+ off 8) sample_time)
-    (put! nodes (+ off 16) type)
-    (if (> index 0) (put-u64! nodes (- off 40) node))
+  (if (or (slice-null? nodes) (< index 0) (> index 2048) (< (len nodes) (* (+ index 1) (sizeof AdspAuEvent))))
+    (return -1))
+  (let ((off i64 (* index (sizeof AdspAuEvent))) (type i64 (bit-and kind 255)))
+    (slice-memset! nodes off 0 (sizeof AdspAuEvent))
+    (field-put! AdspAuEvent event_sample_time nodes off sample_time)
+    (field-put! AdspAuEvent event_type nodes off type)
+    (if (> index 0) (field-put! AdspAuEvent next nodes (- off (sizeof AdspAuEvent)) node))
     (cond ((or (= type 1) (= type 2)) (return 1))
           ((= type 8) (return 2))
           (t (return 0)))))
+
+;; Store the full SDK parameter address and value for the downstream renderer.
+(def adsp_s_auv3o_event_param ((dst (slice u8 mut)) (address i64) (value f32)) -> i64
+  (if (or (slice-null? dst) (< (len dst) (sizeof AdspAuEvent))) (return -50))
+  (field-put! AdspAuEvent param_address dst 0 address)
+  (put-f32! dst (offsetof AdspAuEvent param_value) value)
+  (return 0))
+
+;; Preserve the SDK message length, copying only the inline MIDI 1.0 prefix.
+(def adsp_s_auv3o_event_midi ((dst (slice u8 mut)) (midi (slice u8)) (cable i64)) -> i64
+  (let* ((length i64 (len midi)) (cap i64 (countof AdspAuEvent midi_data))
+         (n i64 (if (> length cap) cap length)))
+    (if (or (slice-null? dst) (< (len dst) (sizeof AdspAuEvent)) (u> length 65535)
+            (u> cable 255) (and (> n 0) (slice-null? midi))) (return -50))
+    (field-put! AdspAuEvent cable dst 0 cable)
+    (field-put! AdspAuEvent length dst 0 length)
+    (if (> n 0) (slice-memmove! dst (offsetof AdspAuEvent midi_data) midi 0 n))
+    (return 0)))
 
 ;; Convert a valid host sample time, clamping at the int64 edges before the
 ;; truncating conversion. Missing validity and NaN both give a zero base.
@@ -113,11 +154,12 @@
 ;; each host channel count, and return the render status unchanged.
 (def adsp_s_auv3o_commit_output ((dst (slice u8 mut)) (src (slice u8)) (count i64) (status i64)) -> i64
   (if (!= status 0) (return status))
-  (let* ((n i64 (call-leaf auv3o-count count)) (i i64 0))
-    (if (and (> n 0) (or (slice-null? dst) (slice-null? src) (< (len dst) (shl n 4)) (< (len src) (shl n 4))))
+  (let* ((n i64 (call-leaf auv3o-count count)) (span i64 (* n (sizeof AdspAuBuffer))) (i i64 0))
+    (if (and (> n 0) (or (slice-null? dst) (slice-null? src) (< (len dst) span) (< (len src) span)))
       (return -50))
     (while (< i n)
-      (put-u32! dst (+ (shl i 4) 4) (load-u32 src (+ (shl i 4) 4)))
-      (put-u64! dst (+ (shl i 4) 8) (load-u64 src (+ (shl i 4) 8)))
+      (let ((off i64 (* i (sizeof AdspAuBuffer))))
+        (field-put! AdspAuBuffer data_byte_size dst off (field-get AdspAuBuffer data_byte_size src off))
+        (field-put! AdspAuBuffer data dst off (field-get AdspAuBuffer data src off)))
       (set! i (+ i 1)))
     (return 0)))
