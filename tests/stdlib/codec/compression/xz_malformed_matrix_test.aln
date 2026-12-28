@@ -720,8 +720,6 @@
     (and two-ok
          (fx= (wire/skip-padding s 4 4) 16)
          (fx= (wire/skip-padding s 16 -4) 4)
-         (fx= (wire/skip-padding (cat z8 "EFGH") 0 4) 8)
-         (fx= (wire/skip-padding (cat "ABCD" z8) 12 -4) 4)
          (fx= (wire/skip-padding (cat "ABCD" z8 "EFGH") 4 4) 12)
          (fx= (wire/skip-padding (cat "ABCD" z8 "EFGH") 12 -4) 4)
          (fx= (wire/skip-padding (cat "ABCD" z16 "EFGH") 4 4) 20)
@@ -738,10 +736,24 @@
          (not (wire/footer? s 0 -1 4))
          (not (wire/footer? s 0 9 4)))))
 
+;; Nonadjacent strides must check the next four-byte word at the actual stride.
+(def- check-padding-strides () -> bool
+  (let* ((after (cat (bytes-u64 0) "EFGH"))
+         (before (cat "ABCD" (bytes-u64 0)))
+         (forward (wire/skip-padding after 0 5))
+         (backward (wire/skip-padding before 12 -5)))
+    (cond ((not (and (fx= forward 5) (fx= backward 7)))
+           (error (cat "xz skip-padding strides 5 and -5 returned " (str forward) " and " (str backward)
+                       ", expected 5 and 7")))
+          ((not (and (fx= (wire/skip-padding after 0 4) 8)
+                     (fx= (wire/skip-padding before 12 -4) 4)))
+           (error "xz skip-padding adjacent strides missed the padding boundary"))
+          (t t))))
+
 ;; Entry point. The exact count matters, because a group that quietly
 ;; stopped contributing cases would otherwise still print a pass.
 (def main () -> str
   (let ((n (run-cases (cases) 0)))
     (cond ((not (fx= n 211)) (error (cat "xz malformed matrix ran " (str n) " cases, want 211")))
           ((not (wire-boundaries?)) (error "xz wire framing and padding bounds"))
-          (t "XZ_MALFORMED_MATRIX_OK 211 cases ALL_TESTS_PASSED"))))
+          (t (progn (check-padding-strides) "XZ_MALFORMED_MATRIX_OK 211 cases ALL_TESTS_PASSED")))))

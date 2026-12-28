@@ -182,7 +182,7 @@
   ;; Walks concatenated members back from end to 0, checking every footer, index, padding and stream header.
   ;; Returns the decoded total and ascending jobs, or a total of -1 for the sequential decoder to judge.
   (def- walk-back ((s str) (lim lim/CodecLimits) (end i64) (count i64) (tot i64) (jobs (list Job))) -> (values i64 (list Job))
-    (let* ((fp (fx- (w/skip-padding s end -4) 12)))
+    (let* ((fp (fx- (w/skip-adjacent-padding s end -4) 12)))
       (cond
         ((fx= end 0) (values tot jobs))
         ((fx< fp 12) (values -1 nil))
