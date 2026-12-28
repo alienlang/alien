@@ -47,6 +47,18 @@
     (check-quorum bool)
     (limits rl/RaftLimits))
 
+  ;; Reverse onto an existing suffix in place of calls to reverse.
+  (def- (reverse-items a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (null xs) acc (reverse-items (cdr xs) (cons (car xs) acc))))
+
+  ;; Join ordered batches, with direct paths for empty and singleton prefixes.
+  (def- (append-items a) ((xs (list a)) (ys (list a))) -> (list a)
+    (cond
+      ((null xs) ys)
+      ((null ys) xs)
+      ((null (cdr xs)) (cons (car xs) ys))
+      (t (reverse-items (reverse-items xs nil) ys))))
+
   ;; Sensible default configuration: election [10, 20], heartbeat 3, batch 64, Pre-Vote + CheckQuorum on.
   (def raft-default-config () -> RaftConfig
     (make-raftconfig 10 20 3 64 t t (rl/raft-default-limits)))
@@ -154,7 +166,7 @@
     (let* ((tm (raftnode-timers n))
            (f (rafttimers-reads-front tm))
            (b (rafttimers-reads-back tm)))
-      (if (null b) f (append f (reverse b)))))
+      (if (null b) f (append-items f (reverse-items b nil)))))
   ;; Return O(1) count of queued linearizable ReadIndex requests.
   (def raftnode-pending-read-count ((n RaftNode)) -> i64 (rafttimers-reads-count (raftnode-timers n)))
   ;; Materialize a leader's flat per-peer i64-vec into an exported (map i64 i64) omitting self.
@@ -544,7 +556,7 @@
   ;; Reject every pending ReadIndex with reason, preserving FIFO order.
   (def- reject-pending-reads ((prs (list PendingRead)) (reason str) (acc (list ReadyItem))) -> (list ReadyItem)
     (if (null prs)
-      (reverse acc)
+      (reverse-items acc nil)
       (reject-pending-reads (cdr prs) reason (cons (ReadyReadRejected (pendingread-read-id (car prs)) reason) acc))))
 
   ;; Reject every queued ReadIndex in tm with reason in FIFO order.
@@ -553,7 +565,7 @@
       nil
       (let ((f (rafttimers-reads-front tm))
             (b (rafttimers-reads-back tm)))
-        (reject-pending-reads (if (null b) f (append f (reverse b))) reason nil))))
+        (reject-pending-reads (if (null b) f (append-items f (reverse-items b nil))) reason nil))))
 
   ;; Prepend resolved chunk entries in descending slot order, yielding ascending Ready items.
   (def- collect-commit-chunk ((ch rl/LogChunk) (base i64) (lo i64) (i i64) (acc (list ReadyItem))) -> (list ReadyItem)
@@ -760,10 +772,10 @@
       (if (fx>= noop-idx (rl/raft-max-index))
         (bind ((nf RaftNode) (rejs (list ReadyItem)) (pers (list PersistAction)))
           (become-follower n term 0 "log index limit reached")
-          (values nf nil rejs (if (null prior-pers) pers (append prior-pers pers))))
+          (values nf nil rejs (if (null prior-pers) pers (append-items prior-pers pers))))
         (let* ((noop (rl/make-logentry term noop-idx (rl/EntryNoop) ""))
                (lg2 (rl/raft-log-append-one (raftnode-log n) noop))
-               (pers (append prior-pers (list (PersistAppend (list noop)))))
+               (pers (append-items prior-pers (list (PersistAppend (list noop)))))
                (pa (raftmeta-peer-a m))
                (fast3? (fx> pa 0))
                (empty-v (i64-vec-make 0 0))
@@ -777,7 +789,7 @@
                                (if fast3? noop-idx 0) (if fast3? noop-idx 0) 0 0)))
           (bind ((n2 RaftNode) (rpcs (list rl/RaftRpc)) (_seq i64)) (broadcast-append n1)
             (bind ((n3 RaftNode) (ready (list ReadyItem)) (extra-rpcs (list rl/RaftRpc))) (leader-advance-commit n2)
-              (values n3 (if (null extra-rpcs) rpcs (append rpcs extra-rpcs)) ready pers)))))))
+              (values n3 (if (null extra-rpcs) rpcs (append-items rpcs extra-rpcs)) ready pers)))))))
 
   ;; Start a Pre-Vote or real election; only the real form advances term, records a self-vote, and persists it.
   (def- start-campaign ((n RaftNode) (pre? bool)) -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
@@ -801,7 +813,7 @@
                   (start-election n1)
                   (bind ((nl RaftNode) (lrpcs (list rl/RaftRpc)) (lready (list ReadyItem)) (lpers (list PersistAction)))
                     (become-leader n1 pers)
-                    (values nl lrpcs (append rejs lready) lpers)))
+                    (values nl lrpcs (append-items rejs lready) lpers)))
                 (values n1 (broadcast-vote n1 next-term pre?) rejs pers))))))))
 
   ;; Start a real election: increment current-term (refusing past raft-max-term), vote for self, broadcast RequestVote.
@@ -922,15 +934,15 @@
     (cond
       ((null front)
        (if (null back)
-         (values nil nil 0 (reverse done))
-         (drain-reads-loop (reverse back) nil cnt q-seq ci done)))
+         (values nil nil 0 (reverse-items done nil))
+         (drain-reads-loop (reverse-items back nil) nil cnt q-seq ci done)))
       (t
        (let ((pr (car front)))
          (if (fx<= (pendingread-req-seq pr) q-seq)
            (let ((ridx (let ((i (pendingread-index pr))) (if (fx> i ci) i ci))))
              (drain-reads-loop (cdr front) back (fx- cnt 1) q-seq ci
                                (cons (ReadyReadIndex (pendingread-read-id pr) ridx) done)))
-           (values front back cnt (reverse done)))))))
+           (values front back cnt (reverse-items done nil)))))))
 
   ;; Resolve pending ReadIndex entries via per-peer acknowledged-sequence vector in O(1) amortized per read.
   (def- flush-ready-reads ((tm RaftTimers) (ss i64) (k i64) (next-seq i64) (q i64) (ci i64) (can-read? bool))
@@ -975,12 +987,12 @@
             (let* ((n2 (if (and (fx= new-ci old-ci) (null read-ready))
                          n
                          (node-update n m tm2 lg new-ci (raftnode-next-rpc-seq n))))
-                   (all-ready (if (null read-ready) commits (append commits read-ready))))
+                   (all-ready (if (null read-ready) commits (append-items commits read-ready))))
               (if (and (fx< ss 0) (fx>= new-ci (rl/raft-log-last-conf-index lg)))
                 (bind ((n3 RaftNode) (final-rpcs (list rl/RaftRpc)) (_seq i64)) (broadcast-append n2)
                   (bind ((nf RaftNode) (rejs (list ReadyItem)) (_p (list PersistAction)))
                     (become-follower n3 term 0 "removed from cluster")
-                    (values nf (append all-ready rejs) final-rpcs)))
+                    (values nf (append-items all-ready rejs) final-rpcs)))
                 (values n2 all-ready nil))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1158,13 +1170,13 @@
            (commits (follower-commits lg2 old-ci new-ci))
            (p-trunc (if (fx> trunc-from 0) (list (PersistTruncate trunc-from)) nil))
            (p-app (if (pairp appended) (list (PersistAppend appended)) nil))
-           (pers2 (if (and (null pers1) (null p-trunc)) p-app (append pers1 (append p-trunc p-app))))
+           (pers2 (if (and (null pers1) (null p-trunc)) p-app (append-items pers1 (append-items p-trunc p-app))))
            (n2 (if (and (eq m2 m0) (eq tm1 tm0) (eq lg2 lg0) (fx= new-ci old-ci))
                  n0
                  (node-update n0 m2 tm1 lg2 new-ci (raftnode-next-rpc-seq n0))))
            (resp (rl/make-appendresp (raftmeta-current-term m2) t last-new 0 0 rseq)))
       (values n2 (list (rl/make-raftrpc (raftmeta-id m2) from (rl/BodyAppendResp resp)))
-              (if (null rejs) commits (append rejs commits)) pers2)))
+              (if (null rejs) commits (append-items rejs commits)) pers2)))
 
   ;; Shared cold AppendEntries rejection reply builder (deduplicates 5 identical conflict/reject blocks across follower paths).
   (def- append-reject ((n0 RaftNode) (lid i64) (from i64) (rterm i64) (ct i64) (ci i64) (seq i64)
@@ -1427,7 +1439,7 @@
        (bind ((n3 RaftNode) (final-rpcs (list rl/RaftRpc)) (_seq i64)) (broadcast-append n2)
          (bind ((nf RaftNode) (rejs (list ReadyItem)) (_p (list PersistAction)))
            (become-follower n3 (raftmeta-current-term m) 0 "removed from cluster")
-           (values nf final-rpcs (append all-ready rejs) nil))))
+           (values nf final-rpcs (append-items all-ready rejs) nil))))
       ((and (fx= (raftmeta-transfer-target m) from) (fx>= new-m last-i))
        (let ((self (raftmeta-id m)))
          (values (node-set-meta n2 (raftmeta-with-transfer-target m 0))
@@ -1490,7 +1502,7 @@
               (flush-ready-reads tm1 ss plen (raftnode-next-rpc-seq n) q new-ci t)
               (let ((n2 (build-node m tm2 lg new-ci ni2 mi2 (raftnode-next-rpc-seq n) na2 nb2 ma2 mb2)))
                 (finish-append-resp-ok n m tm2 lg from last-i new-m new-n n2 new-ci
-                                       (if (null read-ready) commits (append commits read-ready))))))))))
+                                       (if (null read-ready) commits (append-items commits read-ready))))))))))
 
   ;; Handle inbound InstallSnapshot RPC (Figure 13): atomically install snapshot and retain matching suffix.
   (def- handle-install-snap-req ((n RaftNode) (from i64) (req rl/InstallSnapReq))
@@ -1540,8 +1552,8 @@
                       (m2 (meta-set-peers m1 peers2))
                       (n2 (node-update n0 m2 tm1 lg2 lii (raftnode-next-rpc-seq n0)))
                       (p-snap (PersistSnapshot lii lit sdata sps))
-                      (pers2 (append pers1 (if (r/ok-p pr2) (list p-snap) (list p-snap (PersistTruncate (fx+ lii 1))))))
-                      (ready2 (append rejs (list (ReadySnapshot lii lit sdata sps))))
+                      (pers2 (append-items pers1 (if (r/ok-p pr2) (list p-snap) (list p-snap (PersistTruncate (fx+ lii 1))))))
+                      (ready2 (append-items rejs (list (ReadySnapshot lii lit sdata sps))))
                       (resp (rl/make-raftrpc (raftmeta-id m2) from
                               (rl/BodyInstallSnapResp (rl/make-installsnapresp rterm lii)))))
                  (values n2 (list resp) ready2 pers2)))))))))
@@ -1582,7 +1594,7 @@
            (become-follower n rterm 0 "timeout-now higher term")
            (bind ((n2 RaftNode) (rpcs (list rl/RaftRpc)) (r2 (list ReadyItem)) (p2 (list PersistAction)))
              (start-election n1)
-             (values n2 rpcs (append rejs r2) (if (null p2) p1 p2)))))
+             (values n2 rpcs (append-items rejs r2) (if (null p2) p1 p2)))))
         (t (start-election n)))))
 
   ;; Cold dispatch for non-AppendEntries RPCs (PreVote, Vote, InstallSnapshot, TimeoutNow).
@@ -1699,7 +1711,7 @@
                (broadcast-append-core n lg2 old-last old-term (fx+ idx 1) idx entry-list)
                (if (fx= (raftmeta-peers-len m) 1)
                  (bind ((n3 RaftNode) (ready (list ReadyItem)) (extra (list rl/RaftRpc))) (leader-advance-commit n2)
-                   (values n3 (if (null extra) rpcs (append rpcs extra)) ready (list (PersistAppend entry-list))))
+                   (values n3 (if (null extra) rpcs (append-items rpcs extra)) ready (list (PersistAppend entry-list))))
                  (values n2 rpcs nil (list (PersistAppend entry-list)))))))))))
 
   ;; Cold 1-in-32 flush / post-flush / ARFull leader propose helper (keeps hot handle-propose branch-free & coalesced).
@@ -1797,7 +1809,7 @@
                       (n1 (build-node m2 tm2 lg2 (raftnode-commit-index n) ni2 mi2 (raftnode-next-rpc-seq n) na2 nb2 ma2 mb2)))
                  (bind ((n2 RaftNode) (rpcs (list rl/RaftRpc)) (_seq i64)) (broadcast-append n1)
                    (bind ((n3 RaftNode) (ready (list ReadyItem)) (extra (list rl/RaftRpc))) (leader-advance-commit n2)
-                     (values n3 (if (null extra) rpcs (append rpcs extra)) ready (list (PersistAppend (list entry)))))))))))))))
+                     (values n3 (if (null extra) rpcs (append-items rpcs extra)) ready (list (PersistAppend (list entry)))))))))))))))
 
   ;; Initiate a linearizable ReadIndex request (section 6.4) in O(1), coalescing onto heartbeats under max-pending-reads.
   (def- handle-read-index ((n RaftNode) (read-id i64)) -> (values RaftNode (list rl/RaftRpc) (list ReadyItem) (list PersistAction))
