@@ -43,6 +43,61 @@
 (import audio_rt.a64_obj_dec :as od)
 (import audio_rt.obj_common :as oc)
 
+;; A pooled subprocess job and its outcome, as handed to sh/run-parallel.
+(type EnvPairs (list (pair str (? str))))
+(type SubJob (tuple str (list str) (? EnvPairs) (? str) (? i64)))
+(type SubRes (tuple str i64 str str i64))
+
+;; The decimal value of s from i, or -1 when s is empty, longer than 9 digits, or holds a non-digit.
+(def- decimal-value ((s str) (i i64) (acc i64)) -> i64
+  (cond ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
+        ((fx>= i (len s)) acc)
+        ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+         (decimal-value s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+        (t -1)))
+
+;; Env `name` parsed as an integer in 1..16; 0 means unset, empty, out of range, or not one to two ASCII digits.
+(def- env-int ((name str)) -> i64 (!fs-ro !exec)
+  (let ((v (sh/getenv name)))
+    (cond
+      ((not (stringp v)) 0)
+      ((fx< (len v) 1) 0)
+      ((fx> (len v) 2) 0)
+      ((not (and (fx>= (byte v 0) 48) (fx<= (byte v 0) 57))) 0)
+      ((and (fx> (len v) 1) (not (and (fx>= (byte v 1) 48) (fx<= (byte v 1) 57)))) 0)
+      (t
+       (let ((n (decimal-value v 0 0)))
+         (cond
+           ((fx< n 1) 0)
+           ((fx> n 16) 16)
+           (t n)))))))
+
+;; Parallel width of this suite's subprocess pools: AUDIO_RT_SUB_JOBS in 1..16, else 2 when the package runner
+;; already runs this suite beside others (ALIEN_AUDIO_RT_JOBS above 1, so several pooled suites on a 16 GiB runner
+;; never oversubscribe RAM), else min(4, nproc). OMP_NUM_THREADS never widens the pool, since every job is already
+;; a process and the width must not multiply.
+(def- sub-jobs () -> i64 (!fs-ro !exec)
+  (let ((n (env-int "AUDIO_RT_SUB_JOBS")))
+    (if (fx> n 0)
+      n
+      (let ((c (sh/nproc)))
+        (cond
+          ((fx> (env-int "ALIEN_AUDIO_RT_JOBS") 1) (if (fx< c 2) c 2))
+          ((fx< c 1) 1)
+          ((fx> c 4) 4)
+          (t c))))))
+
+;; Run every spec in one bounded pool and return the results in submission order, or nil when the pool did not
+;; return exactly one result per spec. A job list that is empty returns the empty result at once and never starts
+;; the pool, so absent audit tools are a success path, not a pool failure. The pool timeout stays nil, as every
+;; serial check had no budget beyond the one inside its own argv, so a slow job fails its own check instead of a
+;; budget nobody chose. A failed pool never decides pass or fail by itself; the caller reports the first real
+;; failure, or this pool failure when there is none.
+(def- pool-run ((specs (list SubJob))) -> (? (list SubRes)) (!io !fs-ro !exec !actors !try)
+  (if (null specs) nil
+    (let (((rs (list SubRes)) (sh/run-parallel (sub-jobs) specs)))
+      (if (fx= (len rs) (len specs)) rs nil))))
+
 ;; Deterministic rational signal matching the benchmark and the platform smoke plan.
 (def- make-sig ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
   (if (fx>= i 128) (reverse acc)
@@ -178,12 +233,44 @@
     (if (fx= (at r 0) 0) 0
       (progn (print-err (cat "[FAIL] " src " (" tgt "):\n" (at r 1) (at r 2))) 1))))
 
-;; Compile each of `srcs` to `<dir>/<module>_<tag>.o` and return the number of failures.
-(def- emit-leaves ((root str) (dir str) (tgt str) (options (list str)) (tag str) (srcs (list str))) -> i64 (!io !exec)
-  (if (null srcs) 0
+;; Argv of one Typed Alien-S leaf compile (exact serial argv), naming its output and generated header.
+(def- leaf-argv ((root str) (tgt str) (options (list str)) (src str) (out str)) -> (list str)
+  (let* ((name (sh/basename src))
+         (header (sh/path-join (sh/dirname out) (cat (sub name 0 (fx- (len name) 3)) "h")))
+         (flags (cond ((equal name "a64_smoke_s.aln") (list "--allow-fp-simd" "--emit-struct-defs"))
+                      ((equal name "a64_smoke_state.als") (list "--allow-static-mut"))
+                      ((member name (list "adsp_shim_leaf_s.aln" "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.aln"))
+                       (list "--allow-fp-simd"))
+                      (t nil))))
+    (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
+            flags options (list "--file" (sh/path-join root src) "--out-obj" out "--emit-header" header))))
+
+;; One pooled spec for one leaf compile (exact serial argv), id is the source path.
+(def- leaf-spec ((root str) (tgt str) (options (list str)) (src str) (out str)) -> SubJob !exec
+  (vec src (leaf-argv root tgt options src out) nil nil nil))
+
+;; Pool specs for every `srcs` to `<dir>/<module>_<tag>.o`, ids in order. One pool per target batch keeps the
+;; generated headers distinct per module, so pooled compiles never race on a header file.
+(def- leaf-specs ((root str) (dir str) (tgt str) (options (list str)) (tag str) (srcs (list str))) -> (list SubJob) !exec
+  (if (null srcs) nil
     (let ((name (sh/basename (car srcs))))
-      (fx+ (compile-leaf root tgt options (car srcs) (sh/path-join dir (cat (sub name 0 (fx- (len name) 4)) "_" tag ".o")))
-           (emit-leaves root dir tgt options tag (cdr srcs))))))
+      (cons (leaf-spec root tgt options (car srcs) (sh/path-join dir (cat (sub name 0 (fx- (len name) 4)) "_" tag ".o")))
+            (leaf-specs root dir tgt options tag (cdr srcs))))))
+
+;; Number of failing leaf compiles in pooled results, printing each with the serial message, in order.
+(def- leaf-failures ((tgt str) (srcs (list str)) (rs (list SubRes)) (n i64)) -> i64 !io
+  (cond ((null srcs) n)
+        ((fx= (at (car rs) 1) 0) (leaf-failures tgt (cdr srcs) (cdr rs) n))
+        (t (progn (print-err (cat "[FAIL] " (car srcs) " (" tgt "):\n" (at (car rs) 2) (at (car rs) 3)))
+                  (leaf-failures tgt (cdr srcs) (cdr rs) (fx+ n 1))))))
+
+;; Compile each of `srcs` to `<dir>/<module>_<tag>.o` in one pool and return the number of failures.
+(def- emit-leaves ((root str) (dir str) (tgt str) (options (list str)) (tag str) (srcs (list str))) -> i64 (!io !exec !actors !try)
+  (if (null srcs) 0
+    (let ((rs (pool-run (leaf-specs root dir tgt options tag srcs))))
+      (if (null rs)
+        (progn (print-err "[FAIL] leaf build pool failed") 1)
+        (leaf-failures tgt srcs rs 0)))))
 
 ;; Leaf modules of the native gate.
 (def- gate-leaves () -> (list str)
@@ -198,7 +285,7 @@
 (def- coreaudio-host-leaf () -> str "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln")
 
 ;; Compile the Typed Alien-S leaf modules for the Android API-29 and Apple platform checks.
-(def- emit-native-leaf-objs ((root str) (dir str)) -> i64 (!io !exec)
+(def- emit-native-leaf-objs ((root str) (dir str)) -> i64 (!io !exec !actors !try)
   (let ((apple (lambda ((tgt str) (minos str) (tag str)) -> i64
                  (fx+ (emit-leaves root dir tgt (list "--minos" minos) tag
                                    (append (gate-leaves) (list (smoke-leaf) (smoke-state) (coreaudio-core-leaf))))
@@ -493,7 +580,7 @@
           (t (check-macho-boundaries elf (cdr paths))))))
 
 ;; Emit all 5 certification kernels, Typed Alien-S native leaf objects, and write `refs_fused.txt` + `w3_proc_size.txt`.
-(def- emit-all-kernels ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- emit-all-kernels ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((w3 (kw2/w3-synth64 t))
          (ks (list (kw1/w1-gain-mix t) (kw1/w1-biquad8 t) (kw1/w2-svf16 t) w3 (kw2/w6-comp-lim t)))
          (errs (total (list (emit-kernel-list dir ks 0) (emit-native-leaf-objs root dir) (emit-smoke-abi dir) (check-shim-layouts root))))
@@ -805,7 +892,7 @@
 ;; Build + run the smoke driver on a Linux host over the emitted C11 kernels and host Typed Alien-S
 ;; leaves, then compare its blocks 0-ULP against refs. The driver calls the kernels directly here, and
 ;; the native ABI/FPCR checks stay on the AArch64 lanes.
-(def- check-host-android-smoke ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-host-android-smoke ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((tgt (host-linux-target)) (cc (find-tool "clang")))
     (cond
       ((equal tgt "") (progn (print "[SKIP] platform_cert_test (host a64_android_smoke run): non-Linux host") 0))
@@ -1054,7 +1141,7 @@
     (if (equal missed "") 0 (progn (print-err (cat "[FAIL] emulated build checks, planted " missed)) 1))))
 
 ;; Run the smoke harnesses live on AArch64 where a cross compiler with a static C library and qemu exist.
-(def- check-qemu-smoke ((root str) (dir str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-qemu-smoke ((root str) (dir str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((cc (or (find-tool "aarch64-linux-gnu-gcc") "")) (qemu (or (find-qemu) ""))
          (probe (list cc "-static" "-nostartfiles" "-x" "c" "/dev/null" "-Wl,-e,0" "-o" (sh/path-join tmp "probe")))
          (gate (qemu-gate cc qemu (lambda () -> i64 (check-fixed-x18 dir cc))
@@ -1123,15 +1210,62 @@
   (list (vec "macos" "aarch64-apple-darwin" "14.0" 1) (vec "ios" "aarch64-apple-ios" "17.0" 2)
         (vec "iossim" "aarch64-apple-ios-sim" "17.0" 2)))
 
-;; Compile the driver to Mach-O for each lane, resolve every undefined symbol of its link inputs against
-;; the kernels and leaves emitted for that platform, and require the imports of that platform and not
-;; of the other one.
-(def- check-macho-driver ((root str) (dir str) (tmp str) (rows (list (vec any)))) -> i64 (!io !fs !fs-ro !exec)
+;; Bake lane rows into (tag target minos kind driver) with the driver object path.
+(def- lane-list ((tmp str) (rows (list (vec any)))) -> (list (vec any))
+  (if (null rows) nil
+    (let ((row (car rows)))
+      (cons (vec (at row 0) (at row 1) (at row 2) (at row 3)
+                 (sh/path-join tmp (cat "a64_mac_smoke_" (at row 0) ".o")))
+            (lane-list tmp (cdr rows))))))
+
+;; Patch the checked-in driver source to one lane's platform kind, exactly as the serial compile did.
+(def- write-lane-src ((root str) (lane (vec any))) -> bool (!fs !fs-ro)
+  (patch-once (smoke-source root) (cat (at lane 4) ".aln") "(def- platform-kind () -> i64 0)"
+              (cat "(def- platform-kind () -> i64 " (str (at lane 3)) ")")))
+
+;; Patch every lane source in order, stopping at the first failure.
+(def- write-lane-srcs ((root str) (lanes (list (vec any)))) -> bool (!fs !fs-ro)
+  (if (null lanes) t (and (write-lane-src root (car lanes)) (write-lane-srcs root (cdr lanes)))))
+
+;; One pooled spec for one lane driver compile (exact serial argv), id is the driver object path.
+(def- lane-spec ((root str) (lane (vec any))) -> SubJob !exec
+  (vec (at lane 4)
+       (append (list (sh/path-join root "build/alien") "--lib" "--target" (at lane 1)
+                     "--strict-types" "--verify-ir" "-O2" "--caps" "ffi,io"
+                     "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/audio_rt")
+                     "--file" (cat (at lane 4) ".aln") "--out-obj" (at lane 4))
+               (list "--minos" (at lane 2)))
+       nil nil nil))
+
+;; Pool specs for every lane.
+(def- lane-specs ((root str) (lanes (list (vec any)))) -> (list SubJob) !exec
+  (if (null lanes) nil (cons (lane-spec root (car lanes)) (lane-specs root (cdr lanes)))))
+
+;; Remove every patched lane source, as the serial compiles removed theirs.
+(def- rm-lane-srcs ((lanes (list (vec any)))) -> bool (!fs !fs-ro !exec)
+  (if (null lanes) t (progn (sh/rm-rf (cat (at (car lanes) 4) ".aln")) (rm-lane-srcs (cdr lanes)))))
+
+;; Compile the driver to Mach-O for each lane in one pool, resolve every undefined symbol of its link inputs
+;; against the kernels and leaves, and require the imports of that platform and not the other one.
+(def- check-macho-driver ((root str) (dir str) (tmp str) (rows (list (vec any)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (if (null rows) (check-macho-wrong-side root tmp)
-    (let* ((row (car rows)) (tag (at row 0)) (osx (if (fx= (at row 3) 1) 1 0))
-           (driver (sh/path-join tmp (cat "a64_mac_smoke_" tag ".o")))
+    (let* ((lanes (lane-list tmp rows)))
+      (if (not (write-lane-srcs root lanes))
+        (progn (print-err "[FAIL] missing or ambiguous platform-kind in the audio smoke driver") 1)
+        (let ((rs (pool-run (lane-specs root lanes))))
+          (rm-lane-srcs lanes)
+          (if (null rs)
+            (progn (print-err "[FAIL] lane driver build pool failed") 1)
+            (check-macho-lanes root dir tmp lanes rs)))))))
+
+;; Resolve every undefined symbol of each pooled lane driver in order, then run the wrong-side check.
+(def- check-macho-lanes ((root str) (dir str) (tmp str) (lanes (list (vec any))) (rs (list SubRes))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null lanes) (check-macho-wrong-side root tmp)
+    (let* ((lane (car lanes)) (tag (at lane 0)) (osx (if (fx= (at lane 3) 1) 1 0))
+           (driver (at lane 4))
            (inputs (smoke-inputs dir tag (boundary-path dir tag) driver)))
-      (if (not (fx= (compile-smoke-driver root (at row 1) (list "--minos" (at row 2)) (at row 3) driver) 0)) 1
+      (if (not (fx= (at (car rs) 1) 0))
+        (progn (print-err (cat "[FAIL] hosted audio smoke driver (" (at lane 1) "):\n" (at (car rs) 3))) 1)
         (let* ((und (macho-names inputs nil))
                (defs (macho-names (append inputs (suffixed dir (kernel-names) (cat "_" tag ".o"))) t))
                (miss (first-unresolved und defs))
@@ -1141,7 +1275,7 @@
             ((not (equal bad "")) (progn (print-err (cat "[FAIL] Apple audio smoke driver for " tag " " bad)) 1))
             ((equal (platform-imports-fault und (fx- 1 osx)) "")
              (progn (print-err (cat "[FAIL] Apple audio smoke driver for " tag " also passes the other platform's import check")) 1))
-            (t (check-macho-driver root dir tmp (cdr rows)))))))))
+            (t (check-macho-lanes root dir tmp (cdr lanes) (cdr rs)))))))))
 
 ;; External names that the Mach-O objects at `paths` define, or the ones they leave undefined.
 (def- macho-names ((paths (list str)) (defined bool)) -> (list str) !fs-ro
@@ -1161,14 +1295,14 @@
 
 ;; Without Xcode, check the Apple driver's Mach-O symbols, then run it on emulated AArch64 with the
 ;; stand-in SDK. `dir` holds the emitted objects and is only read. Everything built here goes to `tmp`.
-(def- check-apple-stub ((root str) (dir str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-apple-stub ((root str) (dir str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (if (not (fx= (write-apple-stub tmp) 0)) (progn (print-err "[FAIL] cannot write the stand-in Apple SDK") 1)
     (fx+ (check-macho-driver root dir tmp (apple-lanes))
          (total (list (check-x18-contract tmp) (check-qemu-gate) (check-qemu-smoke root dir tmp))))))
 
 ;; Run the stand-in checks in their own directory and require that `dir`, which may be an exported
 ;; bundle, lists the same files afterwards.
-(def- check-apple-stub-apart ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- check-apple-stub-apart ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (sh/with-temp-dir "adsp_stub"
     (lambda ((tmp str)) -> i64
       (let* ((listing (lambda () -> str (at (sh/exec-cmd (list "ls" "-AR" dir) "") 1)))
@@ -1253,7 +1387,7 @@
       0)))
 
 ;; Entry point: emit & audit 20 direct NEON platform objects, check ELF64 sections, run SDK checks, and clean temp dir.
-(def main () -> i64 (!io !fs !exec !try)
+(def main () -> i64 (!io !fs !exec !actors !try)
   (let* ((root (repo-root))
          (export-dir (sh/getenv "ALIEN_ADSP_CERT_BUNDLE"))
          (is-export (and (not (null export-dir)) (not (equal export-dir ""))))

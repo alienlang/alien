@@ -36,6 +36,61 @@
 (import audio_rt_oracle_programs :only (r1-sound-program xf-safe-program))
 (import bridges.oracle_elf_table :as elftab)
 
+;; A pooled subprocess job and its outcome, as handed to sh/run-parallel.
+(type EnvPairs (list (pair str (? str))))
+(type SubJob (tuple str (list str) (? EnvPairs) (? str) (? i64)))
+(type SubRes (tuple str i64 str str i64))
+
+;; The decimal value of s from i, or -1 when s is empty, longer than 9 digits, or holds a non-digit.
+(def- decimal-value ((s str) (i i64) (acc i64)) -> i64
+  (cond ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
+        ((fx>= i (len s)) acc)
+        ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+         (decimal-value s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+        (t -1)))
+
+;; Env `name` parsed as an integer in 1..16; 0 means unset, empty, out of range, or not one to two ASCII digits.
+(def- env-int ((name str)) -> i64 (!fs-ro !exec)
+  (let ((v (sh/getenv name)))
+    (cond
+      ((not (stringp v)) 0)
+      ((fx< (len v) 1) 0)
+      ((fx> (len v) 2) 0)
+      ((not (and (fx>= (byte v 0) 48) (fx<= (byte v 0) 57))) 0)
+      ((and (fx> (len v) 1) (not (and (fx>= (byte v 1) 48) (fx<= (byte v 1) 57)))) 0)
+      (t
+       (let ((n (decimal-value v 0 0)))
+         (cond
+           ((fx< n 1) 0)
+           ((fx> n 16) 16)
+           (t n)))))))
+
+;; Parallel width of this suite's subprocess pools: AUDIO_RT_SUB_JOBS in 1..16, else 2 when the package runner
+;; already runs this suite beside others (ALIEN_AUDIO_RT_JOBS above 1, so several pooled suites on a 16 GiB runner
+;; never oversubscribe RAM), else min(4, nproc). OMP_NUM_THREADS never widens the pool, since every job is already
+;; a process and the width must not multiply.
+(def- sub-jobs () -> i64 (!fs-ro !exec)
+  (let ((n (env-int "AUDIO_RT_SUB_JOBS")))
+    (if (fx> n 0)
+      n
+      (let ((c (sh/nproc)))
+        (cond
+          ((fx> (env-int "ALIEN_AUDIO_RT_JOBS") 1) (if (fx< c 2) c 2))
+          ((fx< c 1) 1)
+          ((fx> c 4) 4)
+          (t c))))))
+
+;; Run every spec in one bounded pool and return the results in submission order, or nil when the pool did not
+;; return exactly one result per spec. A job list that is empty returns the empty result at once and never starts
+;; the pool, so absent audit tools are a success path, not a pool failure. The pool timeout stays nil, as every
+;; serial check had no budget beyond the one inside its own argv, so a slow job fails its own check instead of a
+;; budget nobody chose. A failed pool never decides pass or fail by itself; the caller reports the first real
+;; failure, or this pool failure when there is none.
+(def- pool-run ((specs (list SubJob))) -> (? (list SubRes)) (!io !fs-ro !exec !actors !try)
+  (if (null specs) nil
+    (let (((rs (list SubRes)) (sh/run-parallel (sub-jobs) specs)))
+      (if (fx= (len rs) (len specs)) rs nil))))
+
 ;; Deterministic rational signal matching `xv-fill-sig-at` in the Alien driver.
 (def- gen-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
   (if (fx>= i n) (reverse acc)
@@ -813,22 +868,40 @@
     (if (not (fx= (len syms) 558)) (error "x86-64 kernel table doesn't hold 31 kernels of 18 slots")
       (elftab/kernel-table-object syms 32 (list (drv-checked-code) (drv-worker-code))))))
 
+;; One pooled spec for the Alien driver compile (exact serial argv), id is "driver".
+(def- driver-spec ((root str) (dir str) (drv-o str)) -> SubJob !exec
+  (vec "driver"
+       (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--lib-dir" dir
+             "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io" "--target" "x86-64-linux"
+             "--file" (sh/path-join root "tests/audio_rt/oracle_x64_driver.aln") "--out-obj" drv-o)
+       nil nil nil))
+
+;; One pooled spec for the MXCSR wrapper compile (exact serial argv), id is "wrapper".
+(def- wrapper-spec ((cc str) (root str) (fp-o str)) -> SubJob !exec
+  (vec "wrapper"
+       (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
+                     "-fno-fast-math" "-fno-math-errno" "-Dstatic=" "-Dinline="
+                     (cat "-I" (sh/path-join root "ext/audio_rt")))
+               (list "-include" "adsp_abi.h" "-include" "adsp_oracle_x64.h" "-x" "c" "-c" "/dev/null" "-o" fp-o))
+       nil nil nil))
+
 ;; Build the driver, relocated table and actual MXCSR wrapper, including adsp_abi.h assertions.
 (def- build-x64-driver ((p-bq sc/Program) (p-ops sc/Program) (p-go sc/Program)
-                        (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec)
+                        (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec !actors !try)
   (let* ((vals (append (list (lay/layout-hash (sc/program-layout p-bq)))
                        (oh/region-offsets p-ops (append '("o32" "o64") (ops-observations)))
                        (oh/region-offsets p-go (gpr-observations))))
          (drv-o (cat dir "/driver.o")) (vt-o (cat dir "/driver_vt.o")) (fp-o (cat dir "/driver_fp.o"))
          (_m (write-file (cat dir "/oracle_x64_offsets.aln") (oh/offsets-module vals 0 1)))
          (_t (write-file vt-o (drv-table-object)))
-         (r-drv (oh/compile-x64-driver root dir drv-o))
-         (r-fp (oh/compile-x64-wrapper cc root fp-o (list "-include" "adsp_abi.h"))))
+         (rs (pool-run (list (driver-spec root dir drv-o) (wrapper-spec cc root fp-o)))))
     (cond
-      ((not (fx= (at r-drv 0) 0))
-       (progn (print (cat "DRIVER_COMPILE_FAIL: " (at r-drv 1) (at r-drv 2))) nil))
-      ((not (fx= (at r-fp 0) 0))
-       (progn (print (cat "WRAPPER_COMPILE_FAIL: " (at r-fp 2))) nil))
+      ((null rs)
+       (progn (print "DRIVER_COMPILE_FAIL: build pool failed") nil))
+      ((not (fx= (at (car rs) 1) 0))
+       (progn (print (cat "DRIVER_COMPILE_FAIL: " (at (car rs) 2) (at (car rs) 3))) nil))
+      ((not (fx= (at (nth 1 rs) 1) 0))
+       (progn (print (cat "WRAPPER_COMPILE_FAIL: " (at (nth 1 rs) 3))) nil))
       (t (list drv-o vt-o fp-o)))))
 
 ;; Rename kernel name of `p` (for emitting `adsp_w1_gain_mix_c11` / `adsp_c11_biquad8` C11 comparators).
@@ -1170,26 +1243,40 @@
                   o-wrap))
               o-wrap)))))))
 
-;; Compile a renamed C11 reference as PIE-compatible input for the live driver.
-(def- emit-rnn-c11-obj ((p sc/Program) (cnm str) (tag str) (dir str) (cc str) (root str)) -> (? str) (!io !fs !exec)
-  (let* ((pc (rename-prog p cnm))
-         (cp (cat dir "/" tag ".c"))
-         (op (cat dir "/" tag ".o"))
-         (_ (write-file cp (match (c11/emit-c11 pc) ((res/Ok s) s) ((res/Err m) (error m)))))
-         (r (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2" "-fPIE"
-                               "-fno-fast-math" "-fno-math-errno" "-ffp-contract=off"
-                               (cat "-I" root "/ext/audio_rt") cp "-o" op) "")))
-    (if (fx= (at r 0) 0) op (progn (print (cat "RNN_C11_FAIL " tag ": " (at r 2))) nil))))
+;; Emit the renamed C11 source for `p` as `tag` into `dir`, as PIE-compatible input for the live driver.
+(def- emit-rnn-c11-src ((p sc/Program) (cnm str) (tag str) (dir str)) -> str !fs
+  (let ((cp (cat dir "/" tag ".c")))
+    (progn (write-file cp (match (c11/emit-c11 (rename-prog p cnm)) ((res/Ok s) s) ((res/Err m) (error m)))) cp)))
 
-;; Emit direct x86-64 `.o` for `features-trace` + C11 fused reference `.o`s for W7 RNN-VAD 16k, W10b full-voice 16k, and features-trace.
-(def- build-rnn-c11-objs ((p-rv7 sc/Program) (p-w10 sc/Program) (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec)
+;; One pooled spec for one renamed C11 compile (exact serial argv), id is `tag`.
+(def- rnn-spec ((cc str) (root str) (tag str) (dir str)) -> SubJob !exec
+  (vec tag
+       (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2" "-fPIE"
+             "-fno-fast-math" "-fno-math-errno" "-ffp-contract=off"
+             (cat "-I" root "/ext/audio_rt") (cat dir "/" tag ".c") "-o" (cat dir "/" tag ".o"))
+       nil nil nil))
+
+;; Report every pooled RNN compile failure with the serial message, or "" when every compile passed.
+(def- rnn-pool-error ((tags (list str)) (rs (list SubRes))) -> str
+  (cond ((null tags) "")
+        ((fx= (at (car rs) 1) 0) (rnn-pool-error (cdr tags) (cdr rs)))
+        (t (let ((rest (rnn-pool-error (cdr tags) (cdr rs)))
+                 (msg (cat "RNN_C11_FAIL " (car tags) ": " (at (car rs) 3))))
+             (if (equal rest "") msg (cat msg "\n" rest))))))
+
+;; Emit direct x86-64 `.o` for `features-trace`, emit the C11 fused reference sources in order, then compile them in one pool.
+(def- build-rnn-c11-objs ((p-rv7 sc/Program) (p-w10 sc/Program) (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec !actors !try)
   (let* ((p-tr (nrnn/features-trace-program t))
          (o-tr (write-x64-obj p-tr dir))
-         (c-rv7 (emit-rnn-c11-obj p-rv7 "adsp_c11_w7_rnn_vad_16k" "c_rv7" dir cc root))
-         (c-w10 (emit-rnn-c11-obj p-w10 "adsp_c11_w10b_full_16k" "c_w10" dir cc root))
-         (c-tr (emit-rnn-c11-obj p-tr "adsp_c11_rv_trace_f" "c_tr" dir cc root)))
-    (if (or (null c-rv7) (null c-w10) (null c-tr)) nil
-      (list o-tr c-rv7 c-w10 c-tr))))
+         (_a (emit-rnn-c11-src p-rv7 "adsp_c11_w7_rnn_vad_16k" "c_rv7" dir))
+         (_b (emit-rnn-c11-src p-w10 "adsp_c11_w10b_full_16k" "c_w10" dir))
+         (_c (emit-rnn-c11-src p-tr "adsp_c11_rv_trace_f" "c_tr" dir))
+         (rs (pool-run (list (rnn-spec cc root "c_rv7" dir) (rnn-spec cc root "c_w10" dir) (rnn-spec cc root "c_tr" dir)))))
+    (cond
+      ((null rs) (progn (print "RNN_C11_FAIL build pool failed") nil))
+      (t (let ((e (rnn-pool-error (list "c_rv7" "c_w10" "c_tr") rs)))
+           (if (equal e "") (list o-tr (cat dir "/c_rv7.o") (cat dir "/c_w10.o") (cat dir "/c_tr.o"))
+             (progn (print e) nil)))))))
 
 ;; Check each vectorization decision for the indexed step, including all five LUT guard negatives.
 (def- widen-matches ((p sc/Program) (i i64) (want (list bool))) -> bool
@@ -1202,7 +1289,7 @@
   (if (null ps) nil (cons (write-x64-obj (car ps) dir) (write-x64-objs (cdr ps) dir))))
 
 ;; Run full live x86-64 oracle suite inside an isolated temp directory.
-(def- run-oracle ((dir str)) -> i64 (!io !fs !exec)
+(def- run-oracle ((dir str)) -> i64 (!io !fs !exec !actors !try)
   (let ((cc (or (sh/which "gcc") (sh/which "clang")))
         (root (repo-root)))
     (cond
@@ -1300,5 +1387,5 @@
                      (t 7)))))))))))))
 
 ;; Entry point: runs full live x86-64 AVX2/FMA differential oracle suite; prints 0 on pass.
-(def main () -> i64 (!io !fs !exec !try)
+(def main () -> i64 (!io !fs !exec !actors !try)
   (sh/with-temp-dir "adsp_x64_oracle_" (lambda ((dir str)) -> i64 (run-oracle dir))))
