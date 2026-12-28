@@ -1,0 +1,208 @@
+;;; JSON-RPC 2.0 for win64_formats_parsers_parity_test.aln.
+;;; The examples come from the specification, with the answers it gives for them.
+;;; Duplicate object names matter most here, because a frame that two parsers read
+;;; differently is exactly what a parity suite should catch.
+
+(import jtools.jsonrpc :as rpc)
+(import json :as j)
+(import fp_show :as w)
+
+;; Frame as plain values: kind, id, method, params and their presence.
+(def- frame ((s str)) -> (list any)
+  (let* ((r (rpc/parse-frame s)) (f (cdr r)))
+    (list (car r) (get f "kind") (get f "id") (get f "method") (get f "params") (get f "has-params"))))
+
+;; Protocol error as (code message safe-id), or a marker when the frame passed.
+(def- perr ((s str)) -> (list any)
+  (let ((r (rpc/parse-frame s)))
+    (if (car r) (list 'ok (get (cdr r) "kind"))
+      (list (get (cdr r) "code") (get (cdr r) "message") (get (cdr r) "id")))))
+
+;; Protocol error of each input.
+(def- perrs ((xs (list str))) -> (list any)
+  (if (null xs) nil (cons (perr (car xs)) (perrs (cdr xs)))))
+
+;; Positional and named parameters from the specification, a notification, and
+;; ids of each allowed kind, including a present null and empty parameters.
+;; The 4,300-digit cap on integer ids and error codes is the JSON library's own
+;; limit, not a JSON-RPC one: 4,300 digits is accepted and 4,301 is refused.
+(def- requests () -> str
+  (w/check "jsonrpc requests"
+    (list (frame "{\"jsonrpc\": \"2.0\", \"method\": \"subtract\", \"params\": [42, 23], \"id\": 1}")
+      (frame "{\"jsonrpc\":\"2.0\",\"method\":\"update\",\"params\":[1,2,3,4,5]}")
+      (frame "{\"jsonrpc\":\"2.0\",\"method\":\"foobar\"}")
+      (frame "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")
+      (frame "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"noop\",\"params\":[]}")
+      (let ((f (cdr (rpc/parse-frame "{\"jsonrpc\":\"2.0\",\"method\":\"subtract\",\"params\":{\"subtrahend\":23,\"minuend\":42},\"id\":3}"))))
+        (list (get f "kind") (get f "id") (get (get f "params") "minuend") (get (get f "params") "subtrahend")))
+      (list (rpc/valid-id-p 0) (rpc/valid-id-p "") (rpc/valid-id-p 1.5) (rpc/valid-id-p nil)
+        (rpc/valid-id-p t) (rpc/valid-id-p #(1)) (rpc/valid-id-p (f64 "nan")))
+      (list (rpc/valid-id-p (int (w/rep "9" 4300))) (rpc/valid-id-p (int (w/rep "9" 4301)))
+        (rpc/valid-error-code-p (int (w/rep "9" 4300))) (rpc/valid-error-code-p (int (w/rep "9" 4301))))
+      (list (rpc/err-parse) (rpc/err-invalid-request) (rpc/err-method-not-found)
+        (rpc/err-invalid-params) (rpc/err-internal)))
+    (list (list t 'request 1 "subtract" #(42 23) t)
+      (list t 'notification nil "update" #(1 2 3 4 5) t)
+      (list t 'notification nil "foobar" 'json-null nil)
+      (list t 'request 'json-null "ping" 'json-null nil)
+      (list t 'request "abc" "noop" #() t) (list 'request 3 42 23)
+      (list t t t t nil nil nil) (list t nil t nil) (list -32700 -32600 -32601 -32602 -32603))))
+
+;; Result and error responses, including a false result, which a truthiness
+;; check would lose, and error data.
+(def- responses () -> str
+  (let ((show (lambda ((s str)) -> (list any)
+                (let* ((r (rpc/parse-frame s)) (f (cdr r)) (e (get f "error")))
+                  (list (car r) (get f "kind") (get f "id") (get f "is-error") (get f "result")
+                    (if (mapp e) (list (get e "code") (get e "message") (get e "data")) e))))))
+    (w/check "jsonrpc responses"
+      (list (show "{\"jsonrpc\": \"2.0\", \"result\": 19, \"id\": 1}")
+        (show "{\"jsonrpc\":\"2.0\",\"result\":false,\"id\":\"x\"}")
+        (show "{\"jsonrpc\":\"2.0\",\"result\":null,\"id\":null}")
+        (show "{\"jsonrpc\": \"2.0\", \"error\": {\"code\": -32601, \"message\": \"Method not found\"}, \"id\": \"1\"}")
+        (show "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"Invalid params\",\"data\":[1]},\"id\":1}"))
+      (list (list t 'response 1 nil 19 'json-null)
+        (list t 'response "x" nil 'json-false 'json-null)
+        (list t 'response 'json-null nil 'json-null 'json-null)
+        (list t 'response "1" t 'json-null (list -32601 "Method not found" nil))
+        (list t 'response 1 t 'json-null (list -32602 "Invalid params" #(1)))))))
+
+;; Item kinds and errors in wire order, since a batch answers each item on its own.
+(def- items ((xs (list any))) -> (list any)
+  (if (null xs) nil
+    (let ((it (car xs)))
+      (cons (if (car it) (list (get (cdr it) "kind") (get (cdr it) "id") (get (cdr it) "method"))
+              (list (get (cdr it) "code") (get (cdr it) "id"))) (items (cdr xs))))))
+
+;; A mixed batch, a batch of one invalid number, and single-frame parsing, which
+;; refuses an array outright.
+(def- batches () -> str
+  (let* ((r (rpc/parse-frame (cat "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sum\",\"params\":[1,2]},"
+                               "{\"jsonrpc\":\"2.0\",\"method\":\"notify_hello\",\"params\":[7]},1,"
+                               "{\"jsonrpc\":\"2.0\",\"id\":\"9\",\"method\":\"get_data\"}]")))
+         (one (rpc/parse-frame "[1]")) (single (rpc/parse-single-frame "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a\"}]")))
+    (w/check "jsonrpc batches"
+      (list (car r) (get (cdr r) "kind") (items (get (cdr r) "items"))
+        (list (car one) (items (get (cdr one) "items")))
+        (list (car single) (get (cdr single) "code") (get (cdr single) "message")))
+      (list t 'batch (list (list 'request 1 "sum") (list 'notification nil "notify_hello")
+                        (list -32600 'json-null) (list 'request "9" "get_data"))
+        (list t (list (list -32600 'json-null)))
+        (list nil -32600 "JSON-RPC frame must be a JSON object")))))
+
+;; Encoded frames as exact single lines, with sorted object parameters, escaped
+;; control characters and UTF-8 that stays UTF-8.
+(def- encoding () -> str
+  (let ((face (w/raw (list 240 159 153 130))))
+    (w/check "jsonrpc encoding"
+      (list (rpc/encode-request 1 "subtract" #(42 23))
+        (rpc/encode-request "abc" "sum" (map "b" 2 "a" 1))
+        (rpc/encode-notification "update" #(1 2 3)) (rpc/encode-result 1 19)
+        (rpc/encode-error 1 -32601 "Method not found")
+        (rpc/encode-error-data 1 -32602 "Invalid params" #(1))
+        (rpc/encode-request nil "ping" nil)
+        (rpc/encode-notification "log" (map "msg" (cat "a\nb\t\"c\"\\" face)))
+        (rpc/encode-batch (list (rpc/encode-request 1 "a" nil) (rpc/encode-notification "b" nil)))
+        (list (rpc/try-encode-request t "m" nil) (rpc/try-encode-request 1 2 nil)
+          (rpc/try-encode-request 1 "m" "bad")))
+      (list "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"subtract\",\"params\":[42,23]}"
+        "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"sum\",\"params\":{\"a\":1,\"b\":2}}"
+        "{\"jsonrpc\":\"2.0\",\"method\":\"update\",\"params\":[1,2,3]}"
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":19}"
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\",\"data\":[1]}}"
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}"
+        (cat "{\"jsonrpc\":\"2.0\",\"method\":\"log\",\"params\":{\"msg\":\"a\\nb\\t\\\"c\\\"\\\\" face "\"}}")
+        "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a\"},{\"jsonrpc\":\"2.0\",\"method\":\"b\"}]"
+        (list (cons nil "invalid JSON-RPC request id (expected number within 4300 digits, valid UTF-8 string, or null)")
+          (cons nil "JSON-RPC request method must be a string")
+          (cons nil "JSON-RPC request params must be nil, 'json-null, map, or vec"))))))
+
+;; Handler that would answer a notification if dispatch let it.
+(def- handler (frame)
+  (cond
+    ((eq (get frame "kind") 'notification) (rpc/encode-result 999 "suppressed"))
+    ((eq (get frame "kind") 'response) nil)
+    ((equal (get frame "method") "subtract")
+     (let ((p (get frame "params"))) (rpc/encode-result (get frame "id") (fx- (at p 0) (at p 1)))))
+    (t (rpc/encode-error (get frame "id") (rpc/err-method-not-found) "Method not found"))))
+
+;; Handler that throws when dispatch calls it on a notification, so a skipped
+;; notification shows up as a missing error rather than a missing reply.
+(def- handler-probe (frame)
+  (cond
+    ((eq (get frame "kind") 'notification) (error "nt-reached"))
+    ((equal (get frame "method") "subtract")
+     (let ((p (get frame "params"))) (rpc/encode-result (get frame "id") (fx- (at p 0) (at p 1)))))
+    (t (rpc/encode-error (get frame "id") (rpc/err-method-not-found) "Method not found"))))
+
+;; Dispatch answers requests, suppresses notifications even in a batch, and
+;; returns nothing for a notifications-only batch. A bad item inside a dispatched
+;; batch still owes the caller its error reply beside the success next to it, and
+;; the reply keeps the id the item carried. Duplicate names are refused on the
+;; dispatch path too, not only while parsing. The throwing handler proves the
+;; notification inside the batch was actually handled: with the handler skipped,
+;; no error is raised at all.
+(def- dispatch () -> str (!try)
+  (w/check "jsonrpc dispatch"
+    (list (rpc/dispatch-frame "{\"jsonrpc\":\"2.0\",\"method\":\"subtract\",\"params\":[42,23],\"id\":1}" handler)
+      (rpc/dispatch-frame "{\"jsonrpc\":\"2.0\",\"method\":\"update\",\"params\":[1]}" handler)
+      (rpc/dispatch-frame "{\"jsonrpc\":\"2.0\",\"method\":\"foobar\",\"id\":\"1\"}" handler)
+      (rpc/dispatch-frame (cat "[{\"jsonrpc\":\"2.0\",\"method\":\"subtract\",\"params\":[42,23],\"id\":1},"
+                            "{\"jsonrpc\":\"2.0\",\"method\":\"notify\",\"params\":[7]},{\"jsonrpc\":\"2.0\",\"method\":\"foobar\",\"id\":2}]") handler)
+      (rpc/dispatch-frame "[1,{\"jsonrpc\":\"2.0\",\"method\":\"subtract\",\"params\":[42,23],\"id\":2}]" handler)
+      (rpc/dispatch-frame "[{\"jsonrpc\":\"2.0\",\"method\":\"a\"},{\"jsonrpc\":\"2.0\",\"method\":\"b\"}]" handler)
+      (rpc/dispatch-frame "[]" handler) (rpc/dispatch-frame "42" handler)
+      (rpc/dispatch-frame "[{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":1},{\"jsonrpc\":\"2.0\",\"method\":\"subtract\",\"params\":[42,23],\"id\":2}]" handler)
+      (rpc/dispatch-frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"m\"}" handler)
+      (let ((r (xa-try (lambda () (rpc/dispatch-frame
+               "[{\"jsonrpc\":\"2.0\",\"method\":\"subtract\",\"params\":[42,23],\"id\":1},{\"jsonrpc\":\"2.0\",\"method\":\"notify\",\"params\":[7]},{\"jsonrpc\":\"2.0\",\"method\":\"foobar\",\"id\":2}]" handler-probe)))))
+        (if (vecp r) (at r 1) "not-reached")))
+    (list "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":19}" nil
+      "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+      (cat "[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":19},"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}]")
+      (cat "[{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"JSON-RPC frame must be a JSON object\"}},"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":19}]") nil
+      "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"JSON-RPC batch must not be empty\"}}"
+      "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"JSON-RPC frame must be a JSON object or non-empty batch array\"}}"
+      (cat "[{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32600,\"message\":\"method must be a string\"}},"
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":19}]")
+      "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"JSON parse error: duplicate JSON object key at offset 24\"}}"
+      "nt-reached")))
+
+;; Protocol errors with the id the parser could still trust, and duplicate names
+;; at the top and nested inside parameters.
+(def- malformed () -> str
+  (let ((frame-err "JSON-RPC frame must be a JSON object or non-empty batch array")
+        (version "invalid or missing jsonrpc version (expected \"2.0\")")
+        (bad-id "invalid id type (expected number, string, or null)"))
+    (w/check "jsonrpc malformed refusals"
+      (perrs (list "{broken" "[]" "42" "\"x\""
+               "{\"jsonrpc\":\"1.0\",\"id\":12,\"method\":\"ping\"}" "{\"id\":\"k1\",\"method\":\"ping\"}"
+               "{\"jsonrpc\":\"2.0\",\"id\":3}" "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":123}"
+               "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}"
+               "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"ping\"}"
+               "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"x\",\"params\":\"bad\"}"
+               "{\"jsonrpc\":\"2.0\",\"result\":1}"
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":{\"code\":-1,\"message\":\"x\"}}"
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"no\",\"message\":\"x\"}}"
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"m\"}"
+               "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"params\":{\"a\":1,\"a\":2}}"
+               (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\",\"params\":{\"a\":\"" (w/raw (list 255)) "\"}}")))
+      (list (list -32700 "JSON parse error: expected string key in JSON object" 'json-null)
+        (list -32600 "JSON-RPC batch must not be empty" 'json-null) (list -32600 frame-err 'json-null)
+        (list -32600 frame-err 'json-null) (list -32600 version 12) (list -32600 version "k1")
+        (list -32600 "frame must contain method, result, or error" 3)
+        (list -32600 "method must be a string" 4) (list -32600 bad-id 'json-null)
+        (list -32600 bad-id 'json-null) (list -32600 "params must be a JSON object or array" 9)
+        (list -32600 "response frame must include id" 'json-null)
+        (list -32600 "response frame cannot contain both result and error" 1)
+        (list -32600 "response error must be an object with integer code and string message" 1)
+        (list -32700 "JSON parse error: duplicate JSON object key at offset 24" 'json-null)
+        (list -32700 "JSON parse error: duplicate JSON object key at offset 53" 'json-null)
+        (list -32700 "JSON parse error: invalid UTF-8 in JSON string" 'json-null)))))
+
+;; Every JSON-RPC claim, in order.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish (cat (requests) (responses) (batches) (encoding) (dispatch) (malformed))))

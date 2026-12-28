@@ -1,0 +1,88 @@
+;;; Shared known-answer checks for win64_formats_parsers_parity_test.aln.
+;;; Every case goes through `check` or `holds`, so a wrong answer stops the program on
+;;; either target instead of merely printing the same wrong bytes twice. The text form
+;;; keeps every byte and every float bit, because several answers below turn on one
+;;; byte of UTF-8 or one spelling of a number.
+
+(module fp_show
+  (export must err check holds hex unhex raw rep finish)
+  (import result :as res)
+  (import str :as s)
+
+  ;; Value of a call that must succeed, naming the library error when it does not.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Error of a call that must be refused. An accepted call gets a marker that no
+  ;; expected error can equal, so `check` reports the acceptance instead of hiding it.
+  (def (err a) ((r (res/Result a str))) -> str (match r ((res/Ok _) "accepted") ((res/Err e) e)))
+
+  ;; Append bytes i to n, escaping every byte that is not plain printable ASCII.
+  (def- put-bytes! ((b !strbuf) (x str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (let ((c (byte x i)))
+        (put-bytes! (strbuf-push-str! b (if (and (fx>= c 32) (fx< c 127) (not (fx= c 92))) (bytes-byte c) (cat "\\" (s/bytes-to-hex (bytes-byte c))))) x (fx+ i 1) n))))
+
+  ;; Append every element of an indexable value, separated by spaces.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append x, naming Ok, Err, Some and None so a failure stays readable in a diff.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (put! (strbuf-push-str! b "Err ") e))
+      ((res/Some v) (put! (strbuf-push-str! b "Some ") v))
+      ((res/None) (strbuf-push-str! b "None"))
+      (_ (put-plain! b x))))
+
+  ;; Append a plain value: strings carry their byte length, floats their IEEE bits.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (put-bytes! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x 0 (len x)))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str x)) "/") (str (f64->bits x))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (f64-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Lossless text form of any answer in this suite.
+  (def- show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; Record a claim whose whole answer is known independently, and stop when it is wrong.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (cat name " = " (show got) "\n")
+      (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Record a claim that must hold exactly, printing the value it was judged on.
+  (def holds ((name str) (ok-p bool) (x any)) -> str
+    (if ok-p (cat name " = " (show x) "\n") (error (cat "wrong " name ": " (show x)))))
+
+  ;; Lowercase hex of wire bytes.
+  (def hex ((x str)) -> str (s/bytes-to-hex x))
+
+  ;; Wire bytes of a hex literal that a fixture lays out by hand, so a bad literal stops it.
+  (def unhex ((x str)) -> str
+    (let ((v (s/hex-to-bytes x)))
+      (if (and (stringp v) (fx= (len v) (fx/ (len x) 2))) v (error (cat "bad hex " x)))))
+
+  ;; Append the named bytes, which may be NUL or a lone continuation byte.
+  (def- put-raw! ((b !strbuf) (bs (list i64))) -> !strbuf
+    (if (null bs) b (put-raw! (strbuf-push-byte! b (car bs)) (cdr bs))))
+
+  ;; Byte string of the named bytes.
+  (def raw ((bs (list i64))) -> str (strbuf-to-str (put-raw! (strbuf-new 16) bs)))
+
+  ;; Text repeated n times by doubling.
+  (def rep ((x str) (n i64)) -> str
+    (cond ((fx<= n 0) "") ((fx= n 1) x) ((fx= (fxmod n 2) 0) (rep (cat x x) (fx/ n 2))) (t (cat x (rep (cat x x) (fx/ n 2))))))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec) (progn (write-stdout cases) (write-stdout "complete\n") 0)))
