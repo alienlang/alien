@@ -1,0 +1,67 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_ml_mobile_bpe_parity_test.aln -- mobile and BPE
+;;; pure cores print the same bytes on Linux and Windows x64
+;;; The four programs below fixtures/win64_ml_mobile_bpe_parity cover the pure-Alien
+;;; core of lib/ml_mobile and lib/bpe_mods with small deterministic inputs. BPE
+;;; carries encode, decode, batch, specials policy, merges, pretoken spans, wire
+;;; roundtrips and UTF-8 boundaries. Tensor layout carries block geometry, strides
+;;; and every interleaved pack shape. Quantization carries binary32 rounding, scales
+;;; and every dot kernel. Planner carries static-slab placement, rope, role sizes,
+;;; verdicts, Metal emission, sampling and vision geometry.
+;;; Each named claim carries an independently known answer: a tiny vocabulary is
+;;; spelled whole, layout bytes are checked by hand, and rounding cases pin exact
+;;; bits. A shared fault would otherwise print the same wrong bytes twice, so
+;;; nothing prints without w/check or w/holds judging it first. Every byte limit sits at its
+;;; exact edge and one past it, with single-rule refusals naming exact error text.
+;;; Objects must be whole AMD64 COFF and linked programs PE32+ with no C runtime
+;;; in the import table (the harness allowlist). Each program checks known answers,
+;;; then Linux -O1 output is compared byte for byte with Linux -O2 and Windows -O1
+;;; and -O2. No program reads a clock or a file and all float prints carry bits.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_ml_mobile_bpe_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares,
+;;; stops Wine and cleans up, also after a signal. Its header has the variables,
+;;; the exit codes and when a missing tool is a skip. Linux always runs, and the
+;;; Windows objects are always compiled and checked.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "mobile_planner" "mobile_quant" "mobile_layout" "bpe_core"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_ml_mobile_bpe_parity")
+
+;; Negative control: the comparison must refuse damaged copies of each output.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed") (h/tampered-ok out)) env (cdr bs)))))
+
+;; The same control through same? itself, which is the comparison the suite
+;; trusts. tampered-ok only reaches same-bytes?, so a same? that swallowed a
+;; difference would otherwise go unseen.
+(def- check-same-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      (check-same-damage
+        (tally3-check st (cat (h/label b) " same? refuses a changed and a cut output") (h/tampering-refused? out))
+        env (cdr bs)))))
+
+;; Compile everything, run Linux programs, then link and run Windows programs
+;; as far as tools allow. Missing tools count as an explicit skip, and fail
+;; closed with --no-skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map)))
+         (st2 (check-same-damage (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2)) env l1)))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
+
+;; Exit code for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_ml_mobile_bpe_parity" (cdr (sys-argv)) 520 suite))
