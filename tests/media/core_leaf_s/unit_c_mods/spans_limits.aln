@@ -1,0 +1,49 @@
+;;; Generated C headers, helpers, and core leaf span and limit tests.
+
+(module core_leaf_s.unit_c_mods.spans_limits
+  (export unit-c-part1)
+
+  ;; Unit test C source part 1: headers, helpers, overlap/zero/copy/limits/span tests.
+  (def unit-c-part1 ((emit-hdr str)) -> str
+    (cat
+      "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+      "#include \"amm_core.h\"\n#include \"" emit-hdr "\"\n\n"
+      "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"UNIT FAIL %d line %d\\n\", (k), __LINE__); return (k); } } while (0)\n"
+      "static uint32_t ru32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24); }\n"
+      "static uint64_t ru64(const uint8_t *p) { return (uint64_t)ru32(p) | ((uint64_t)ru32(p+4)<<32); }\n"
+      "static void wu32(uint8_t *p, uint32_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24); }\n\n"
+      "static int test_overlap_and_limits(void) {\n"
+      "  /* Overlap: NULL, zero-len, exact, adjacent, partial, high-bit unsigned wraparound */\n"
+      "  CHK(amm_s_spans_overlap(0, 10, 100, 10) == 0 && amm_s_spans_overlap(100, 0, 100, 10) == 0, 1);\n"
+      "  CHK(amm_s_spans_overlap(100, 10, 100, 10) == 1 && amm_s_spans_overlap(100, 10, 110, 10) == 0, 2);\n"
+      "  CHK(amm_s_spans_overlap(100, 10, 109, 1) == 1 && amm_s_spans_overlap(109, 1, 100, 10) == 1, 3);\n"
+      "  CHK(amm_s_spans_overlap((int64_t)UINT64_C(0xFFFFFFFFFFFFFFF0), 8, (int64_t)UINT64_C(0xFFFFFFFFFFFFFFF8), 8) == 0, 4);\n"
+      "  CHK(amm_s_spans_overlap((int64_t)UINT64_C(0xFFFFFFFFFFFFFFF0), 9, (int64_t)UINT64_C(0xFFFFFFFFFFFFFFF8), 8) == 1, 5);\n"
+      "  CHK(amm_s_spans_overlap(100, (int64_t)UINT64_MAX, 200, 1) == 1, 6);\n"
+      "  /* zero_struct & copy_cstr */\n"
+      "  AmmImage im; memset(&im, 0xAA, sizeof(im));\n"
+      "  CHK(amm_s_zero_struct((uint8_t *)&im, sizeof(im)) == 1 && im.struct_size == sizeof(im) && im.data == NULL && im.width == 0u, 7);\n"
+      "  CHK(amm_s_zero_struct((uint8_t *)&im, 3) == 0, 8);\n"
+      "  uint8_t cb[6]; memset(cb, 0x55, sizeof(cb));\n"
+      "  CHK(amm_s_copy_cstr(cb, 6, NULL) == 0 && cb[0] == 0, 9);\n"
+      "  CHK(amm_s_copy_cstr(cb, 6, (const uint8_t *)\"abcdefghi\") == 5 && strcmp((char *)cb, \"abcde\") == 0, 10);\n"
+      "  /* lim_span (ASan-checked 4-byte allocation!) & load_pack_limits */\n"
+      "  uint32_t *short_lim = (uint32_t *)malloc(sizeof(uint32_t)); *short_lim = 4u;\n"
+      "  CHK(amm_s_lim_span(NULL, 48) == 0 && amm_s_lim_span((const uint8_t *)short_lim, 48) == 4, 11);\n"
+      "  uint8_t wire[56];\n"
+      "  CHK(amm_s_load_pack_limits((const uint8_t *)short_lim, 4, wire, 56) == 0, 12);\n"
+      "  free(short_lim);\n"
+      "  CHK(amm_s_load_pack_limits(NULL, 0, wire, 56) == 67108864, 13);\n"
+      "  CHK(ru64(wire+0)==16384u && ru64(wire+16)==16777216u && ru64(wire+24)==67108864u && ru32(wire+48)==1u && ru32(wire+52)==67108864u, 14);\n"
+      "  AmmLimits lim; CHK(amm_s_limits_default((uint8_t *)&lim, sizeof(lim)) == 1 && lim.struct_size == 48u && lim.auto_orient == 1u, 15);\n"
+      "  CHK(amm_s_lim_span((const uint8_t *)&lim, 48) == 48, 16);\n"
+      "  lim.max_input_bytes = 1234u; CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 1234, 17);\n"
+      "  lim.max_input_bytes = 134217728u; CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 67108864, 18);\n"
+      "  lim.max_pixels = (UINT64_C(1) << 60); CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 0, 19);\n"
+      "  lim.max_pixels = (UINT64_C(1) << 60) - 1u; lim.max_bytes = UINT64_MAX; CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 0, 20);\n"
+      "  lim.max_bytes = 1024u; lim.auto_orient = 2u; CHK(amm_s_load_pack_limits((const uint8_t *)&lim, 48, wire, 56) == 0, 21);\n"
+      "  /* check_in_span */\n"
+      "  CHK(amm_s_check_in_span(0, 10, 100) == 1 && amm_s_check_in_span(1, 0, 100) == 1, 22);\n"
+      "  CHK(amm_s_check_in_span(1, 268435457, 67108864) == 1 && amm_s_check_in_span(1, (int64_t)UINT64_MAX, 67108864) == 1, 23);\n"
+      "  CHK(amm_s_check_in_span(1, 67108865, 67108864) == 3 && amm_s_check_in_span(1, 67108864, 67108864) == 0, 24);\n"
+      "  return 0;\n}\n\n")))
