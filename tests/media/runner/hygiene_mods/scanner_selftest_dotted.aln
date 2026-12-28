@@ -1,0 +1,46 @@
+;;; tests/media/runner/hygiene_mods/scanner_selftest_dotted.aln -- Dotted-impl fixtures for longest-def-src.
+
+(module runner.hygiene_mods.scanner_selftest_dotted
+  (export scanner-selftest-dotted)
+  (import runner.hygiene_mods.scanner_edges :only (longest-def-src))
+
+  ;; Dotted-impl fixtures for longest-def-src.
+  (def scanner-selftest-dotted ((pad str) (pad148 str)) -> str
+    (let* (
+           (s-dimpl (cat "(module m\n  (impl (T X) . ((def big ()\n" pad "\n))))"))
+           (s-dtab2 (cat "(module m\n  (impl (T X)\t. ((def big ()\n" pad "\n))))"))
+           (s-dlf2 (cat "(module m\n  (impl (T X)\n. ((def big ()\n" pad "\n))))"))
+           (s-dcr2 (cat "(module m\n  (impl (T X)\r. ((def big ()\n" pad "\n))))"))
+           (s-drp (cat "(module m\n  (impl (T X).((def big ()\n" pad "\n))))"))
+           (s-dle (cat "(module m\n  (impl \"t\".((def big ()\n" pad "\n))))"))
+           (s-dcmt (cat "(module m\n  (impl (T X) . ; cmt\n ((def big ()\n" pad "\n))))"))
+           (s-dchn (cat "(module m\n  (impl (T X) . ((def ok () 1) . ((def big ()\n" pad "\n)))))"))
+           (s-din (cat "(def big ()\n  (a . (b))\n" pad "\n)"))
+           (s-dexp (cat "(module m\n  (export . (a b))\n  (impl (T X)\n    (def big ()\n" pad "\n)))"))
+           (s-dat (cat "(module m\n  (impl (T X) .\t((def big ()\n" pad "\n))))"))
+           (s-dacr (cat "(module m\n  (impl (T X) .\r((def big ()\n" pad "\n))))"))
+           (s-dnod (cat "(module m\n  (impl (T X) . (def not-a-def ()\n" pad "\n)))"))
+           (s-dq (cat "(module m\n  (impl (T X) . '((def not-a-def ()\n" pad "\n))))"))
+           (s-dbar (cat "(module m\n  (impl (T X) |.| ((def not-a-def ()\n" pad "\n))))"))
+           (s-dmid (cat "(module m\n  (impl (T X) a. ((def not-a-def ()\n" pad "\n))))"))
+           (s-dpfx (cat "(module m\n  (impl (T X) .a ((def not-a-def ()\n" pad "\n))))"))
+           (s-drpc (cat "(module m\n  (impl (T X) (y .) ((def not-a-def ()\n" pad "\n))))"))
+           (s-dlp (cat "(module m\n  (. ((def not-a-def ()\n" pad "\n))))"))
+           (s-dqt (cat "(module m\n  (impl (T X) '. ((def not-a-def ()\n" pad "\n))))"))
+           (s-ok (cat "(def ok1 () '|(|)\n(def ok2 () \"\\\"\")\n")))
+      (cond
+        ((or (fx= (len (longest-def-src s-dimpl)) 0) (fx= (len (longest-def-src s-dtab2)) 0)
+             (fx= (len (longest-def-src s-dlf2)) 0) (fx= (len (longest-def-src s-dcr2)) 0)
+             (fx= (len (longest-def-src s-drp)) 0) (fx= (len (longest-def-src s-dle)) 0)
+             (fx= (len (longest-def-src s-dcmt)) 0) (fx= (len (longest-def-src s-dchn)) 0)
+             (fx= (len (longest-def-src s-din)) 0) (fx= (len (longest-def-src s-dexp)) 0)
+             (fx= (len (longest-def-src s-dat)) 0) (fx= (len (longest-def-src s-dacr)) 0))
+         "scanner self-test failed: dotted impl body hid >150-line def")
+        ((or (fx> (len (longest-def-src s-dnod)) 0) (fx> (len (longest-def-src s-dq)) 0)
+             (fx> (len (longest-def-src s-dbar)) 0) (fx> (len (longest-def-src s-dmid)) 0)
+             (fx> (len (longest-def-src s-dpfx)) 0) (fx> (len (longest-def-src s-drpc)) 0)
+             (fx> (len (longest-def-src s-dlp)) 0) (fx> (len (longest-def-src s-dqt)) 0))
+         "scanner self-test failed: false positive on non-def dotted or dot-like form")
+        ((fx> (len (longest-def-src s-ok)) 0) "scanner self-test failed: false positive on |(| / escaped quote")
+        (t ""))))
+)

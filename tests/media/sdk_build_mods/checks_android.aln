@@ -1,0 +1,67 @@
+;;; tests/media/sdk_build_test.aln sdk_build_mods.checks_android -- topic module for sdk_build_test.aln.
+
+(module sdk_build_mods.checks_android
+  (export media-link-ok jni-exports jni-want check-android-exports check-android-link)
+  (import android_so_link :as asl)
+  (import linker_args :as la)
+  (import sh :as sh)
+  (import str :as s)
+  (import sdk_build_mods.support :only (report))
+
+  ;; True when the recorded link call carries exactly what the Android library needs. linker_args expands
+  ;; -Wl lists and -Xlinker pairs first, so a cancellation hiding in either one still shows up.
+  (def media-link-ok ((args (list str))) -> bool
+    (and (la/sections-ok args)
+         (la/link-ok args "ext/media_mobile/android/build/obj/arm64-v8a/alien_media_jni.map"
+                     (list "-shared" "L:--build-id=sha1" "L:--as-needed" "L:--soname=libalien_media_jni.so" "-DAMM_KEEP_RUNTIME=1")
+                     (list "max-page-size=16384" "noexecstack" "relro" "now" "nodelete"))))
+
+  ;; Sorted names of the symbols starting with Java_ that a readelf listing defines with global binding and default
+  ;; visibility. The prefix that every AlienMedia method has is dropped.
+  (def jni-exports ((lines (list str)) (acc (map str bool))) -> (list str)
+    (if (null lines) (map-keys acc)
+      (let* ((w (s/split-ws (car lines))) (name (if (fx= (len w) 8) (nth 7 w) "")))
+        (jni-exports (cdr lines)
+                     (if (and (s/starts-with name "Java_") (equal (nth 4 w) "GLOBAL") (equal (nth 5 w) "DEFAULT") (not (equal (nth 6 w) "UND")))
+                       (put acc (s/replace-all name "Java_dev_alien_media_AlienMedia_native" "") t)
+                       acc)))))
+
+  ;; The native methods that AlienMedia.kt declares, sorted.
+  (def jni-want () -> str "AbiVersion Decode DecodeRegion DecodeThumbnail DecodeThumbnailEx Encode ExifOrientation ExtractMeta Probe Shutdown")
+
+  ;; The Android packager must export only JNI names and give the engine per-function sections. Nothing really
+  ;; links here, so the map beside the objects proves little on its own: the stand-in compiler records each
+  ;; argument it was given on its own line and refuses a version script that doesn't exist, and this compares
+  ;; that call's arguments whole. A typo like --gc-sections-typo, or a later --no-gc-sections, fails. The real
+  ;; aarch64 engine object the job compiled must also name .text.<fn> sections, and define exactly the 10 JNI functions of
+  ;; AlienMedia.kt with default visibility, because the version script cannot export a hidden, missing or renamed one.
+  (def check-android-exports ((d str)) -> i64 (!io !fs-ro !exec)
+    (let* ((obj (cat d "/ext/media_mobile/android/build/obj/arm64-v8a"))
+           (mp (cat obj "/alien_media_jni.map")) (eng (cat obj "/amm_alien.o"))
+           (log-p (cat d "/tools.log"))
+           (map-t (if (sh/file-p mp) (read-file mp) ""))
+           (eng-t (if (sh/file-p eng) (read-file eng) ""))
+           (log-t (if (sh/file-p log-p) (read-file log-p) ""))
+           (jni (string-join (jni-exports (s/split-lines (at (sh/exec-cmd (list "readelf" "-sW" eng) "") 1)) (make-map)) " "))
+           (args (la/call-with (la/arg-calls (s/split-lines log-t) nil nil)
+                            "ext/media_mobile/android/build/jniLibs/arm64-v8a/libalien_media_jni.so")))
+      (report (and (equal map-t "{\n  global:\n    Java_dev_alien_media_*;\n  local:\n    *;\n};\n")
+                   (s/contains eng-t ".text.")
+                   (equal jni (jni-want))
+                   (not (null args)) (media-link-ok args)
+                   (la/selfcheck) (asl/options-selfcheck))
+              "android packager links the 10 JNI names only, with section collection, and splits the engine"
+              (cat "map=" map-t " log=" log-t " engine bytes=" (str (len eng-t)) " JNI exports=" jni))))
+
+  ;; The recorded link options, run by the real clang and ld.lld on a stub, must make a library that the packager's check
+  ;; accepts, and must stop doing so when one of the settings is undone.
+  (def check-android-link ((tmp str) (d str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((clang (or (sh/which "clang") "")) (lld (or (sh/which "ld.lld") "")) (log-p (cat d "/tools.log"))
+          (so "ext/media_mobile/android/build/jniLibs/arm64-v8a/libalien_media_jni.so"))
+      (if (or (equal clang "") (equal lld ""))
+        (progn (print "[SKIP] sdk_build_test android link options: clang or ld.lld not found") 0)
+        (let* ((args (la/call-with (la/arg-calls (s/split-lines (if (sh/file-p log-p) (read-file log-p) "")) nil nil) so))
+               (bad (if (null args) "no link call" (asl/link-check (cons clang lld) tmp args
+                      (cat d "/ext/media_mobile/android/build/obj/arm64-v8a/alien_media_jni.map") "Java_dev_alien_media_" nil "libalien_media_jni.so"))))
+          (report (equal bad "") "android link options give a 16 KiB library with JNI names only under the real linker" bad)))))
+)

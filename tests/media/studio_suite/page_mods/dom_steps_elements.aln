@@ -1,0 +1,29 @@
+;;; tests/media/studio_suite/page_mods/dom_steps_elements.aln -- Fake element construction for the studio page suite.
+
+(module studio_suite.page_mods.dom_steps_elements
+  (export new-el id-steps btn-group)
+  (import web_bridge :as b)
+
+  ;; Step creating fake element v whose classList records each class as a boolean property.
+  (def new-el ((v str)) -> any
+    (b/s-sync
+      (list (b/s-mk v "fake_el" (b/jmap nil))
+            (b/s-set (list v) "classList"
+              (b/jmap (list (cons "toggle" (b/jfn (list "c" "on") (list (b/s-set (list "$this") (b/r "c") (b/r "on"))) 0))
+                            (cons "remove" (b/jfn (list "c") (list (b/s-set (list "$this") (b/r "c") (b/jf))) 0))))))))
+
+  ;; Steps creating the elements ids in map els.
+  (def id-steps ((ids (list str)) (acc (list any))) -> (list any)
+    (if (null ids)
+      (reverse acc)
+      (id-steps (cdr ids) (cons (b/s-sync (list (new-el "n") (b/s-set (list "els") (car ids) (b/r "n")))) acc))))
+
+  ;; Step creating button group cls (selector ".<cls>-btn") with dataset key k over values vs, each also in map btn.
+  (def btn-group ((cls str) (k str) (vs (list any))) -> any
+    (b/s-sync
+      (list (b/s-let "g" (b/jvec))
+            (b/s-each "v" (b/jlist vs)
+              (list (new-el "n") (b/s-set (list "n" "dataset") k (b/r "v")) (b/s-push "g" (b/r "n"))
+                    (b/s-set (list "btn") (b/jcat (list k (b/r "v"))) (b/r "n"))))
+            (b/s-set (list "sels") (cat "." cls "-btn") (b/r "g")))))
+)

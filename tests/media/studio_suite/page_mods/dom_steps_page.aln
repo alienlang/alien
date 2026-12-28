@@ -1,0 +1,72 @@
+;;; tests/media/studio_suite/page_mods/dom_steps_page.aln -- Fake page installation for the studio page suite.
+
+(module studio_suite.page_mods.dom_steps_page
+  (export page-steps)
+  (import sh :as sh)
+  (import web_bridge :as b)
+  (import studio_suite.support :only (io ref))
+  (import studio_suite.core :only (hook-steps))
+  (import studio_suite.page_mods.dom_steps_ids :only (page-ids readout-ids))
+  (import studio_suite.page_mods.dom_steps_elements :only (new-el id-steps btn-group))
+
+  ;; Steps installing the fake page, a clock that advances 1 ms per read, and a fetch that serves dist but fails for the
+  ;; path io.fail. io keeps the core faults of hook-steps, counts drawn frames (puts), records the last drawn image (img) and
+  ;; its hash (px), created blobs, clicked download links, revoked URLs, codec disposals, and the codec that probed last
+  ;; (media), and win holds the window listeners.
+  (def page-steps ((dist str)) -> (list any)
+    (append
+      (hook-steps)
+      (list (b/s-imp "sdk" (sh/path-join dist "index.mjs")) (b/s-let "els" (b/jmap nil)) (b/s-let "sels" (b/jmap nil))
+            (b/s-let "btn" (b/jmap nil))
+            (b/s-let "win" (b/jmap nil))
+            (b/s-let "io" (b/jmap (list (cons "insts" (b/jvec)) (cons "trap" (b/jf)) (cons "force" (b/jn))
+                                        (cons "t" 0) (cons "puts" 0) (cons "img" (b/jn)) (cons "fail" "./alien_media_full.wasm")
+                                        (cons "disposed" 0)
+                                        (cons "blobs" (b/jvec)) (cons "links" (b/jvec)) (cons "revoked" (b/jvec))))))
+      (id-steps (page-ids) nil)
+      (list (btn-group "sample" "sample" (list "exif6" "sticker" "webp"))
+            (btn-group "preset" "preset" (list "0" "1" "2" "3" "4" "5"))
+            (btn-group "thumb" "scale" (list "1" "2" "4" "8")) (btn-group "crop" "crop" (list "full" "center50" "tl50" "br50"))
+            (b/s-set (list "els" "encode-format") "value" "4") (b/s-set (list "els" "quality-slider") "value" "80")
+            (b/s-set (list "els" "auto-orient-toggle") "checked" (b/jt))
+            (b/s-each "k" (b/jlist (cons "enc-bytes" (readout-ids)))
+              (list (b/s-set (list "els" (b/r "k") "dataset") "reset" (b/jcat (list "reset " (b/r "k"))))))
+            (b/s-set (list "sels") "[data-reset]" (b/jmap-arr (b/jlist (cons "enc-bytes" (readout-ids))) "k"
+                                                              (ref (list "els" (b/r "k")))))
+            (b/s-set (list "els" "preview-canvas") "getContext"
+              (b/jfn nil nil (b/jmap (list (cons "clearRect" (b/jfn nil nil 0))
+                                           (cons "putImageData"
+                                                 (b/jfn (list "d" "x" "y") (list (b/s-ignore (b/jprop-inc (b/r "io") "puts" 1))
+                                                                                 (b/s-set (list "io") "at"
+                                                                                          (b/jlist (list (b/r "x") (b/r "y")))))
+                                                        0))))))
+            (b/s-set "global" "ImageData" (b/jfn (list "d" "w" "h")
+                                            (list (b/s-set (list "io") "img"
+                                                           (b/jlist (list (b/jlen (b/r "d")) (b/r "w") (b/r "h"))))
+                                                  (b/s-set (list "io") "px" (b/sha256-of (b/r "d")))) (b/jundef)))
+            (b/s-set "global" "window"
+              (b/jmap (list (cons "addEventListener" (b/jfn (list "ty" "fn") (list (b/s-set "win" (b/r "ty") (b/r "fn"))) 0)))))
+            (b/s-set (list "URL") "createObjectURL" (b/jfn (list "x") (list (b/s-push (list "io" "blobs") (b/r "x")))
+                                                           (b/jcat (list "blob:" (b/jlen (io "blobs"))))))
+            (b/s-set (list "URL") "revokeObjectURL" (b/jfn (list "x") (list (b/s-push (list "io" "revoked") (b/r "x"))) 0))
+            (b/s-let "proto" (ref (list "sdk" "AlienMediaWasm" "prototype"))) (b/s-let "dispose" (ref (list "proto" "dispose")))
+            (b/s-let "probe" (ref (list "proto" "probe")))
+            (b/s-set "proto" "probe" (b/jfn (list "x") (list (b/s-set (list "io") "media" (b/r "$this")))
+                                            (b/jinvoke (b/r "probe") "call" (b/jlist (list (b/r "$this") (b/r "x"))))))
+            (b/s-set "proto" "dispose" (b/jfn nil (list (b/s-ignore (b/jprop-inc (b/r "io") "disposed" 1)))
+                                              (b/jinvoke (b/r "dispose") "call" (b/jlist (list (b/r "$this"))))))
+            (new-el "body")
+            (b/s-set "global" "document"
+              (b/jmap (list (cons "getElementById" (b/jfn (list "id") nil (ref (list "els" (b/r "id")))))
+                            (cons "body" (b/r "body"))
+                            (cons "createElement" (b/jfn (list "tag")
+                                                         (list (b/s-mk "a" "fake_el" (b/jmap (list (cons "tag" (b/r "tag")))))
+                                                                            (b/s-push (list "io" "links") (b/r "a"))) (b/r "a")))
+                            (cons "querySelectorAll" (b/jfn (list "q") nil
+                                                            (b/jnullish (b/ropt (list "sels" (b/r "q"))) (b/jvec)))))))
+            (b/s-def-prop (list "performance") "now" (b/jfn nil nil (b/jprop-inc (b/r "io") "t" 1)))
+            (b/s-set "global" "fetch"
+              (b/jafn (list "u") (list (b/s-read "raw" (b/jcat (list dist "/" (b/r "u"))) "bin"))
+                (b/jmap (list (cons "ok" (b/jne (b/r "u") (io "fail"))) (cons "status" 503)
+                              (cons "arrayBuffer" (b/jafn nil nil (ref (list "raw" "buffer")))))))))))
+)

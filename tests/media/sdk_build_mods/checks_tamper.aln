@@ -1,0 +1,33 @@
+;;; tests/media/sdk_build_test.aln sdk_build_mods.checks_tamper -- topic module for sdk_build_test.aln.
+
+(module sdk_build_mods.checks_tamper
+  (export tamper-js tamper-want)
+
+  ;; Decodes records that stand-in exports leave in memory, first as is and then after each change a page could make to the
+  ;; built-in arrays. Every result must stay the same and must hold 4 pixel bytes, not the rest of linear memory.
+  (def tamper-js () -> str
+    (cat "const fs = await import('node:fs'), M = await import(process.argv[2]), out = [];\n"
+         "const wasm = fs.readFileSync(process.argv[3]), P = Array.prototype, I = Symbol.iterator, from = Array.from, iter = P[I];\n"
+         "const text = (r) => JSON.stringify(r, (k, v) => ArrayBuffer.isView(v) ? v.length : v);\n"
+         "const observe = (on, off) => {\n"
+         "  const s = new M.AlienMediaWasm(wasm, { inCap: 64, outCap: 64 }), x = s._exports, m = x.memory, d = new Uint8Array(8);\n"
+         "  const rec = (...w) => () => { const v = new DataView(m.buffer, s._metaPtr, 32); for (let i = 0; i < w.length; i++) v.setUint32(i * 4, w[i], true); return 1n; };\n"
+         "  s._exports = { memory: m, amm_wasm_decode: rec(1, 1, 4, 3, 262, 4), amm_wasm_decode_region: rec(1, 1, 4, 3, 1, 0, 4),\n"
+         "    amm_wasm_probe: rec(1, 2, 3, 4, 8, 1, 0, 6), amm_wasm_extract_meta: rec(0, 3, 1, 4) };\n"
+         "  return '[' + [() => s.decode(d), () => s.decodeRegion(d, 0, 0, 1, 1), () => s.probe(d), () => s.extractMeta(d)].map((op) => {\n"
+         "    let r; on(); try { r = op(); } catch (e) { r = String(e); } off(); return text(r); }).join() + ']';\n"
+         "};\n"
+         "const want = observe(() => {}, () => {});\n"
+         "const tamper = { iterator: [() => { Object.prototype[I] = function* () { yield 999; }; }, () => { delete Object.prototype[I]; }],\n"
+         "  from: [() => { Array.from = () => []; }, () => { Array.from = from; }],\n"
+         "  spread: [() => { P[I] = function* () {}; }, () => { P[I] = iter; }] };\n"
+         "for (const k in tamper) { const got = observe(...tamper[k]); if (got !== want) out.push(k + ' ' + got); }\n"
+         "console.log(out.length ? out.join('\\n') : want);\n"))
+
+  ;; What the untampered records decode to.
+  (def tamper-want () -> str
+    (cat "[{\"pixels\":4,\"width\":1,\"height\":1,\"channels\":4,\"pixelFormat\":3,\"orientation\":6,\"orientationApplied\":true},"
+         "{\"pixels\":4,\"width\":1,\"height\":1,\"channels\":4,\"pixelFormat\":3,\"orientation\":1,\"orientationApplied\":false},"
+         "{\"format\":1,\"width\":2,\"height\":3,\"channels\":4,\"bitDepth\":8,\"interlaced\":true,\"progressive\":false,\"orientation\":6},"
+         "{\"icc\":null,\"exif\":3,\"xmp\":1,\"hasIcc\":false,\"hasExif\":true,\"hasXmp\":true,\"totalBytes\":4,\"xmpText\":\"\\u0000\"}]"))
+)
