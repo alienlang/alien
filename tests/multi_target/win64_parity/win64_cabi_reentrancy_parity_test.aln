@@ -1,0 +1,174 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare an independent C bridge on Linux and Win64 at both optimizer levels.
+;;; A host C compiler builds the Linux bridge. x86_64-w64-mingw32-gcc builds the Windows
+;;; bridge when the parity harness finds a Windows linker and runner.
+
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+(import win64_abi_calling_conv.stress_asm :only (register-guard-source))
+(import fixtures.win64_cabi_reentrancy_parity.bridge_source :only (bridge-source probe-source))
+(import mt_test_helpers :only (count-substr find-host-cc native-target tally3-check tally3-skip which-or-empty))
+
+;; Sources compiled independently for each target's ABI.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_cabi_reentrancy_parity")
+
+;; Compute the mathematical lane value in integer units, without any ABI calls
+;; or float conversions. Only the three integer lanes use the full raw value.
+(def- lane ((seed i64) (slot i64)) -> i64
+  (cond
+    ((fx= slot 1) (fx- seed 4294967296))
+    ((fx= slot 3) (fx+ 3221225472 (fx* seed 3)))
+    ((fx= slot 9) (fx+ 8589934592 (fx* seed 9)))
+    (t (fx* (if (fx= (fxand slot 1) 0) 1 -1) (fx* slot (fx+ slot seed))))))
+
+;; Prefix dot products give the exact answer at each arity from 5 to 12.
+(def- expected-mixed ((seed i64) (slot i64) (sum i64)) -> (list i64)
+  (if (fx> slot 12) nil
+    (let* ((next (fx+ sum (fx* slot (lane seed slot))))
+           (rest (expected-mixed seed (fx+ slot 1) next)))
+      (if (fx< slot 5) rest (cons next rest)))))
+
+;; The inner list has 8192 entries and the outer list has two. The C leaf adds 5*seed+7.
+(def- expected-nested ((seed i64)) -> i64
+  (let ((n 8192))
+    (fx+ (fx* (fx+ n 7) seed) (fx+ (fx/ (fx* n (fx+ n 1)) 2) 10))))
+
+;; Exact output for one seed, including all eight mixed ABI calls.
+(def- expected-row ((seed i64)) -> str
+  (cat (str (expected-mixed seed 1 0)) "\n" (str (expected-nested seed)) "\n"))
+
+;; One parity build descriptor, also used to select argv on reruns of the same binary.
+(def- build ((opt str) (windows bool) (objects (list str)) (args (list str))) -> h/Build
+  (h/make-build "reentrancy" opt windows (h/make-more "" nil objects args 0)))
+
+;; Compile one independent C or assembly object without any CRT dependency.
+(def- bridge-object ((st (list i64)) (env h/Env) (cc (list str)) (src str) (obj str)) -> (list i64)
+  (!io !fs-ro !exec !try)
+  (let ((out (cat (h/env-dir env) "/" obj)))
+    (h/check-run st (cat obj " compiles")
+      (h/run-file env nil 60 (cat out ".cc")
+        (append cc (list "-O2" "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-fno-stack-protector" "-c" src "-o" out))))))
+
+;; The COFF checker expects capitalized imports. These aliases add no stack frame.
+(def- win-bridge ((st (list i64)) (env h/Env) (cc (list str))) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let ((dir (h/env-dir env)))
+    (write-file (cat dir "/guard.S")
+      (cat (register-guard-source)
+           ".globl BridgeGuard\n.set BridgeGuard, stress_guard\n"
+           ".globl BridgeDirty\n.set BridgeDirty, stress_dirty\n"))
+    (let* ((st1 (bridge-object st env cc (cat dir "/bridge.c") "win-bridge.o"))
+           (st2 (bridge-object st1 env cc (cat dir "/probe.S") "win-probe.obj")))
+      (bridge-object st2 env cc (cat dir "/guard.S") "guard.obj"))))
+
+;; Select the target-specific probes before compiling either optimizer level.
+(def- write-program ((env h/Env) (stem str) (branch str) (x64 bool) (program str)) -> any !fs
+  (write-file (cat (h/env-dir env) "/" stem ".aln")
+    (cat "(defmacro on-win64 (windows native) " branch ")\n"
+         "(defmacro on-x64 (x64 other) " (if x64 "x64" "other") ")\n" program)))
+
+;; Link the same independently built ABI objects at -O1 and -O2.
+(def- compile-case ((env h/Env) (b h/Build) (target str)) -> h/Run (!fs-ro !exec !try)
+  (h/run-file env (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 120 (h/file-of env b ".cc")
+    (list "build/alien" "--lib-dir" "lib" (h/build-opt b) "--gc-size" "65536" "--target" target
+          "--file" (cat (h/env-dir env) (if (h/build-win b) "/windows.aln" "/native.aln")) "--out-obj" (h/file-of env b ".obj"))))
+
+;; A mutant must return its precise wrong result, so a crash or unrelated failure does not count.
+(def- fault ((st (list i64)) (env h/Env) (b h/Build) (vars h/Vars) (runner (list str))
+             (mode str) (good i64) (bad i64)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((got (h/output env (build (h/build-opt b) (h/build-win b) nil (list mode)) vars runner))
+         (ok (and (not (h/same-bytes? (cat (str good) "\ncomplete\n") got))
+                  (h/same? (cat (str bad) "\ncomplete\n") got))))
+    (tally3-check st (cat (h/label b) " rejects planted " mode " fault") ok)))
+
+;; Match the complete output of the focused ABI checks on the same executable.
+(def- check-mode ((st (list i64)) (env h/Env) (b h/Build) (vars h/Vars) (runner (list str))
+                  (mode str) (desc str) (want str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let ((got (h/output env (build (h/build-opt b) (h/build-win b) nil (list mode)) vars runner)))
+    (tally3-check st (cat (h/label b) " " desc) (h/same? (cat want "complete\n") got))))
+
+;; Check the integer oracle and exercise the stack and no-collection controls.
+(def- check-case ((st (list i64)) (env h/Env) (b h/Build) (vars h/Vars) (runner (list str))
+                  (got str) (want str) (x64 bool)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((st1 (tally3-check st (cat (h/label b) " exact mixed and re-entrant results") (h/same? want got)))
+         (stack (nth 7 (expected-mixed 3 1 0)))
+         (nested (expected-nested 3))
+         (st2 (fault st1 env b vars runner "stack" stack (fx+ stack (fx* 12 (fx- (lane 3 10) (lane 3 12))))))
+         (st3 (fault st2 env b vars runner "gc" nested -201))
+         (st4 (if x64
+                (check-mode st3 env b vars runner "alignment" "misaligned BridgeInvoke and BridgeLeaf return -203" "-203\n-203\n")
+                st3)))
+    (if (h/build-win b)
+      (let* ((gpr (fault st4 env b vars runner "gpr" nested -101))
+             (xmm (fault gpr env b vars runner "xmm" nested -102)))
+        (check-mode xmm env b vars runner "dirty" "inner stress_dirty returns 123" "123\n"))
+      st4)))
+
+;; Both live programs use the oracle and their outputs match when both can run.
+(def- at-opt ((st (list i64)) (env h/Env) (tools h/Tools) (opt str) (cc (list str)) (target str) (win bool)) -> (list i64)
+  (!io !fs-ro !exec !try)
+  (let* ((dir (h/env-dir env)) (linux (build opt nil nil nil))
+         (windows (build opt t (list (cat dir "/win-bridge.o") (cat dir "/win-probe.obj") (cat dir "/guard.obj")) nil))
+         (st1 (h/check-run st (cat (h/label windows) " compiles") (compile-case env windows "win64")))
+         (st2 (tally3-check st1 (cat (h/label windows) " is an AMD64 COFF object")
+                (h/amd64-coff? (sh/read-file-or (h/file-of env windows ".obj") ""))))
+         (host (not (null cc)))
+         (st3 (if host (h/check-run st2 (cat (h/label linux) " compiles") (compile-case env linux target)) st2))
+         (st4 (if host
+                (h/check-run st3 (cat (h/label linux) " links")
+                  (h/run-file env nil 60 (h/file-of env linux ".ld")
+                    (append cc (list "-no-pie" "-pthread" (h/file-of env linux ".obj") (cat dir "/linux-bridge.o") (cat dir "/linux-probe.o") "-o" (h/file-of env linux ".exe")))))
+                st3))
+         (want (cat (expected-row 3) (expected-row 17) "complete\n"))
+         (native (if host (h/output env linux nil nil) ""))
+         (st5 (if host (check-case st4 env linux nil nil native want (equal target "x86-64-linux")) st4)))
+    (if win
+      (let* ((st6 (h/link-all st5 env (list windows) tools))
+             (vars (h/wine-vars env tools)) (runner (list (h/tools-runner tools)))
+             (got (h/output env windows vars runner))
+             (st7 (check-case st6 env windows vars runner got want t)))
+        (if host (tally3-check st7 (cat "Win64 and Linux " opt " agree byte for byte") (h/same? native got)) st7))
+      st5)))
+
+;; Keep CC flags and the executable's symlink name. A blank CC uses host discovery.
+(def- host-cc ((override (list str))) -> (list str) (!fs-ro !exec)
+  (if (null override)
+    (let ((cc (find-host-cc))) (if (equal cc "") nil (list cc)))
+    (let* ((name (car override))
+           (cc (if (s/contains name "/")
+                 (let ((path (sh/path-join (or (sh/cwd) (error "working directory is gone")) name)))
+                   (if (sh/exec-p path) path ""))
+                 (which-or-empty name))))
+      (if (equal cc "") nil (cons cc (cdr override))))))
+
+;; The landed harness owns scratch space, deadlines, Wine cleanup and hosted skip policy.
+(def- cases ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((override (s/split-ws (sh/getenv-or "CC" ""))) (cc (host-cc override)) (target (native-target))
+         (cross (which-or-empty "x86_64-w64-mingw32-gcc"))
+         (available (equal (h/missing tools) ""))
+         (src (cat (h/env-dir env) "/bridge.c"))
+         (probe (cat (h/env-dir env) "/probe.S"))
+         (source (bridge-source))
+         (program (read-file (cat (fixtures) "/reentrancy.aln")))
+         (_ (write-program env "native" "native" (equal target "x86-64-linux") program))
+         (_ (write-program env "windows" "windows" t program))
+         (_ (write-file src source))
+         (_ (write-file probe (probe-source)))
+         (lines (count-substr source "\n"))
+         (counted (tally3-check (list 0 0 0) (cat "C bridge has " (str lines) " lines (limit 30)")
+                    (and (fx<= lines 30) (string-eq-at source (fx- (len source) 1) "\n"))))
+         (st (cond
+               ((not (null cc))
+                (bridge-object (bridge-object counted env cc src "linux-bridge.o") env cc probe "linux-probe.o"))
+               ((not (null override)) (tally3-check counted "CC must name an executable host compiler" nil))
+               (t (tally3-skip counted "Linux C-caller checks" "cc, gcc, or clang"))))
+         (win (and available (not (equal cross ""))))
+         (st1 (cond
+                (win (win-bridge st env (list cross)))
+                (available (tally3-skip st "Win64 C bridge" "x86_64-w64-mingw32-gcc"))
+                (t st))))
+    (at-opt (at-opt st1 env tools "-O1" cc target win) env tools "-O2" cc target win)))
+
+;; Hand off option parsing, supervision and result reporting to the shared harness.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_cabi_reentrancy_parity" (cdr (sys-argv)) 520 cases))

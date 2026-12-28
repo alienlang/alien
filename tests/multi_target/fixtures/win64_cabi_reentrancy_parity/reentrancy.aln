@@ -1,0 +1,124 @@
+;;; Native C calls at arities 5 through 12 and guarded reentrant callbacks.
+
+(extern-c mix5 "Bridge5" ((b f32) (a i64) (d f64) (c u32) (e f32)) -> i64)
+(extern-c mix6 "Bridge6" ((a i64) (b f32) (c u32) (d f64) (e f32) (f f64)) -> i64)
+(extern-c mix7 "Bridge7" ((a i64) (b f32) (c u32) (d f64) (e f32) (f f64) (g f32)) -> i64)
+(extern-c mix8 "Bridge8" ((a i64) (b f32) (c u32) (d f64) (e f32) (f f64) (g f32) (h f64)) -> i64)
+(extern-c mix9 "Bridge9" ((a i64) (b f32) (c u32) (d f64) (e f32) (f f64) (g f32) (h f64) (i i64)) -> i64)
+(extern-c mix10 "Bridge10" ((a i64) (b f32) (c u32) (d f64) (e f32) (f f64) (g f32) (h f64) (i i64) (j f32)) -> i64)
+(extern-c mix11 "Bridge11" ((a i64) (b f32) (c u32) (d f64) (e f32) (f f64) (g f32) (h f64) (i i64) (j f32) (k f64)) -> i64)
+(extern-c mix12 "Bridge12" ((a i64) (b f32) (c u32) (d f64) (e f32) (f f64) (g f32) (h f64) (i i64) (j f32) (k f64) (l f32)) -> i64)
+(extern-c bridge-invoke "BridgeInvoke" ((seed i64) (fault i64)) -> i64)
+(extern-c misaligned-invoke "BridgeMisalignedInvoke" ((seed i64) (fault i64)) -> i64)
+(extern-c misaligned-leaf "BridgeMisalignedLeaf" ((seed f64) (bias f32)) -> f64)
+(extern-c outer-addr "BridgeOuterAddr" () -> c-ptr)
+(extern-c inner-addr "BridgeInnerAddr" () -> c-ptr)
+(extern-c clobber-addr "ClobberAfterInnerAddr" () -> c-ptr)
+(extern-c register-guard "BridgeGuard" ((entry c-ptr) (args c-ptr) (float-mask i64) (expected i64) (pattern i64) (nargs i64)) -> i32)
+(extern-c stress-dirty "BridgeDirty" () -> i64)
+(extern-c leaf "BridgeLeaf" ((seed f64) (bias f32)) -> f64)
+(extern-c thread-context "BridgeThreadContext" () -> c-ptr)
+
+;; Sum the thread's minor and major collection counts (see docs/air.md).
+(def- collections () -> i64 !ffi
+  (let ((tc (thread-context)))
+    (fx+ (ffi-read-i64 tc 144) (ffi-read-i64 tc 152))))
+
+;; Distinct, exactly representable quarters expose slot swaps and f32 vs f64 marshalling.
+(def- quarter ((seed i64) (slot i64)) -> f64
+  (let ((mag (f64* 0.25 (f64 (fx* slot (fx+ seed slot))))))
+    (if (fx= (fxand slot 1) 0) mag (f64- 0.0 mag))))
+
+;; The Win64 calls use XMM0 and XMM2 at arity 5, then XMM1 and XMM3. SysV uses XMM0 through
+;; XMM7 and spills the ninth FP argument (slot 12). Windows spills every slot after 4.
+(def- mixed ((seed i64) (fault bool)) -> (list i64) !ffi
+  (let ((a (fx+ -4294967296 seed)) (b (quarter seed 2)) (c (fx+ 3221225472 (fx* seed 3)))
+        (d (quarter seed 4)) (e (quarter seed 5)) (f (quarter seed 6)) (g (quarter seed 7))
+        (h (quarter seed 8)) (i (fx+ 8589934592 (fx* seed 9))) (j (quarter seed 10))
+        (k (quarter seed 11)) (l (quarter seed 12)))
+    (list (mix5 b a d c e) (mix6 a b c d e f) (mix7 a b c d e f g) (mix8 a b c d e f g h)
+          (mix9 a b c d e f g h i) (mix10 a b c d e f g h i j) (mix11 a b c d e f g h i j k)
+          (mix12 a b c d e f g h i j k (if fault j l)))))
+
+;; Every cons survives until after the C leaf call. At 8192 cells this exceeds
+;; the 64 KiB nursery even if each cell takes only 16 bytes.
+(def- retain ((seed i64) (n i64) (xs (list i64))) -> (list i64)
+  (if (fx= n 0) xs (retain seed (fx- n 1) (cons (fx+ seed n) xs))))
+
+;; Consume the entire retained chain after returning from C.
+(def- sum ((xs (list i64)) (n i64)) -> i64
+  (if (null xs) n (sum (cdr xs) (fx+ n (car xs)))))
+
+;; Watch collection counters around the allocations and keep the list live across both host calls.
+(def- inner ((seed i64) (fault i64)) -> i64 !ffi
+  (let* ((before (collections))
+         (xs (retain seed (if (fx= fault 2) 1 8192) nil))
+         (after (collections))
+         (dirty (on-win64 (stress-dirty) 123))
+         (answer (leaf (f64 seed) 7.0)))
+    (cond
+      ((fx<= after before) -201)
+      ((not (f64= answer (f64 (fx+ (fx* 5 seed) 7)))) -203)
+      ((not (fx= dirty 123)) -204)
+      ((fx= fault 5) dirty)
+      (t (sum xs (f64->int answer))))))
+
+;; Exercise the actual export address. The Win64 guard seeds every nonvolatile
+;; register and checks both the callback result and the incoming Alien frame.
+(def- invoke ((entry int) (seed i64) (fault i64) (expected i64) (pattern i64)) -> i64 !ffi
+  (on-win64
+    ;; The guard reads all 12 slots even when the callee takes only two arguments.
+    (let* ((args (ffi-alloc-buf 96))
+           (_ (ffi-memset args 0 96))
+           (_ (ffi-write-i64 args 0 seed))
+           (_ (ffi-write-i64 args 8 fault))
+           (mask (register-guard entry args 0 expected pattern 2)))
+      (ffi-free-buf args 96)
+      (if (fx= mask 0) expected (fx- -100 mask)))
+    (call-c-fn (c-fn (i64 i64) -> i64) entry seed fault)))
+
+;; The retained inner list sums 8192 successive integers; the C leaf adds 5*seed+7.
+(def- inner-sum ((seed i64)) -> i64
+  (fx+ (fx* 8197 seed) (fx+ (fx* 4096 8193) 7)))
+
+;; Re-enter through the real C caller while the outer callback has a live root.
+(def- nested ((seed i64) (fault i64)) -> i64 !ffi
+  (let ((entry (on-win64 (if (or (fx= fault 3) (fx= fault 4)) (clobber-addr) (inner-addr))
+                         (inner-addr)))
+        (expected (cond ((fx= fault 2) -201) ((fx= fault 5) 123) (t (inner-sum seed)))))
+    (invoke entry seed fault expected (fx+ (fx* 17 seed) 1))))
+
+;; Retain a separate root across the nested Alien-to-C-to-Alien call.
+(def- outer ((seed i64) (fault i64)) -> i64 !ffi
+  (let* ((anchor (retain seed 2 nil)) (answer (bridge-invoke seed fault)))
+    (if (or (fx< answer 0) (fx= fault 5)) answer (sum anchor answer))))
+
+;; The outer callback adds its two retained cells, or passes through the fault.
+(def- reenter ((seed i64) (fault i64)) -> i64 !ffi
+  (let ((expected (cond ((fx= fault 2) -201) ((fx= fault 3) -101) ((fx= fault 4) -102) ((fx= fault 5) 123)
+                    (t (fx+ (inner-sum seed) (fx+ (fx* 2 seed) 3))))))
+    (invoke (outer-addr) seed fault expected (fx* 17 seed))))
+
+(export-c "BridgeOuter" outer ((seed i64) (fault i64)) -> i64)
+(export-c "BridgeNested" nested ((seed i64) (fault i64)) -> i64)
+(export-c "BridgeInner" inner ((seed i64) (fault i64)) -> i64)
+
+;; Print the measured vector and nested result for each seed. The shipped
+;; negative controls use the same calls and the runner checks their exact bytes.
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((equal args (list "stack")) (print (nth 7 (mixed 3 t))))
+      ((equal args (list "gc")) (print (reenter 3 2)))
+      ((equal args (list "gpr")) (print (reenter 3 3)))
+      ((equal args (list "xmm")) (print (reenter 3 4)))
+      ((equal args (list "dirty")) (print (reenter 3 5)))
+      ((equal args (list "alignment"))
+       (on-x64 (progn (print (misaligned-invoke 3 0))
+                      (print (if (f64= (misaligned-leaf 3.0 7.0) -203.0) -203 -204)))
+         nil))
+      (t
+       (print (mixed 3 nil)) (print (reenter 3 0))
+       (print (mixed 17 nil)) (print (reenter 17 0))))
+    (print "complete")
+    0))
