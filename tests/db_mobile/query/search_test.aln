@@ -18,10 +18,73 @@
 (import search_cases_b :as b)
 (import search_cases_c :as c)
 (import search_cases_d :as d)
+(import db_mobile.search_util :as su)
+
+;; Check 0..20 elements, including both final run directions and an unpaired run of each width.
+(def- sort-str-counts-p ((ordered (vec str)) (n i64) (xs (list str))) -> bool
+  (and (equal (su/sort-strs xs) (reverse xs))
+       (or (fx= n (vec-len ordered))
+           (sort-str-counts-p ordered (fx+ n 1) (cons (vec-ref ordered n) xs)))))
+
+;; Check byte ordering in the fused first pass and in the subsequent packed merge.
+(def- term-boundary-p ((lo str) (hi str)) -> bool
+  (let ((a (cons lo 1)) (b (cons hi 2)) (z (cons "z" 3)))
+    (and (equal (su/sort-term-pairs (list b a)) (list a b))
+         (equal (su/sort-term-pairs (list b z a)) (list a b z)))))
+
+;; Fill the large sort input without allocating a separate pair for every repeated term.
+(def- repeat-term-pair ((p (pair str i64)) (n i64) (xs (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx= n 0) xs (repeat-term-pair p (fx- n 1) (cons p xs))))
+
+;; Index 2^20 is not representable in a packed key. Keep its distinct term and ties, and reclaim the fixture in one scope.
+(def- g-term-pack-limit () -> bool
+  (with-arena
+    (let* ((first (cons "abcddz" 1)) (tie (cons "abcddz" 2)) (last (cons "abcdea" 3))
+           (input (cons first (repeat-term-pair tie 1048575 (list last)))))
+      (equal (su/sort-term-pairs input) input))))
+
+;; Exercise comparison overlap, truncated UTF-8, and stable term ties across pairs and merge passes.
+(def search-util-regressions () -> bool
+  (let* ((zero (bytes-byte 0)) (hi (bytes-byte 255)) (z (cat "a" zero))
+         (wide (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 166) (bytes-byte 138)))
+         (cut (sub wide 0 3)) (long-a "abcde00000000000x") (long-b "abcde00000000000y")
+         (p1 (cons "abcdefx" 1)) (p2 (cons "abcdey" 2)) (p3 (cons "abcdefx" 3))
+         (p4 (cons long-b 4)) (p5 (cons long-a 5)) (p6 (cons long-a 6))
+         (p7 (cons long-b 7)) (p8 (cons z 8)) (p9 (cons "a" 9))
+         (mid-a (cons "abcde000a" 11)) (mid-b (cons "abcde000b" 10))
+         (ts (vec "" "a" z "abcde" long-a long-b "abcdefx" "abcdey" hi)))
+    (and (fx= (su/str-cmp (cat "a" hi "bc") "azbc") 1)
+         (fx= (su/str-cmp "abcdbx" "abcday") 1)
+         (fx= (su/str-cmp "abcdefgh" "abcdefgh0") -1)
+         (fx= (su/str-cmp long-a long-b) -1)
+         (fx= (su/str-cmp long-b long-b) 0)
+         (su/str-has-prefix-p z "a")
+         (not (su/str-has-prefix-p "a" z))
+         (su/str-has-prefix-p hi "")
+         (equal (su/prefix-cps (cat wide "a") 1) wide)
+         (equal (su/prefix-cps (cat wide "a") 2) (cat wide "a"))
+         (equal (su/prefix-cps wide -1) "")
+         (null (su/prefix-cps cut 1))
+         (null (su/prefix-cps (cat "a" cut) 2))
+         (equal (su/find-prefix-range ts "a" 2 8) (cons 2 8))
+         (equal (su/find-prefix-range ts "abcdex" 0 9) (cons 7 7))
+         (equal (su/find-prefix-range ts "abcde0" 0 9) (cons 4 6))
+         (fx= (su/find-exact-term ts "abcdefx") 6)
+         (equal (su/sort-strs (list hi "abcdey" long-b "a" long-a z long-a))
+                (list "a" z long-a long-a long-b "abcdey" hi))
+         (equal (su/sort-i64 (list 7 -3 6 0 -3 -8 4)) (list -8 -3 -3 0 4 6 7))
+         (equal (su/sort-term-pairs (list mid-b mid-a)) (list mid-a mid-b))
+         (equal (su/sort-term-pairs (list p1 p2 p3 p4 p5 p6 p7 p8 p9))
+                (list p9 p8 p5 p6 p4 p7 p1 p3 p2)))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
+    ((not (g-term-pack-limit)) 28)
+    ;; A 25-byte term can differ outside both the first and the last comparison word.
+    ((not (term-boundary-p "abcde0000000a000000000000" "abcde0000000b000000000000")) 30)
+    ;; Byte 5 decides the order even when the final word suggests the reverse.
+    ((not (term-boundary-p "abcde0zzzzzzzzz" "abcde1aaaaaaaaa")) 29)
     ((not (a/g-validation-bm25-unicode)) 1)
     ((not (a/g-prefixes-and-matches)) 2)
     ((not (a/g-lifecycle-segments-merge)) 3)
@@ -45,4 +108,12 @@
     ((not (d/g-torn-entries)) 21)
     ((not (d/g-dead-overlong-rewrite)) 22)
     ((not (d/g-rank-cap)) 23)
+    ((not (search-util-regressions)) 24)
+    ((not (sort-str-counts-p (vec "" "a" "aa" "ab" "abc" "abd" "b" "ba" "c" "ca"
+                                 "d" "da" "e" "f" "g" "h" "i" "j" "k" "l") 0 nil)) 25)
+    ((not (and (fx= (su/str-cmp "abcddz" "abcdea") -1)
+               (term-boundary-p "abcddz" "abcdea"))) 26)
+    ((not (and (term-boundary-p "abcde000000a" "abcde000000b")
+               (term-boundary-p "abcde0000000a" "abcde0000000b"))) 27)
+    ((not (fx= (su/str-cmp "abcdefgha0123456789ABCDEF" "abcdefghb0123456789ABCDEF") -1)) 28)
     (t 0)))

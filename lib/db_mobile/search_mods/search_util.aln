@@ -20,42 +20,32 @@
     merge-sort-by sort-term-pairs gallop-i32-lb select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!
     ensure-tvec-cap! ensure-i64-cap!)
 
-  ;; Byte-lexicographic string comparison tail over `[i..m)` where `m = min(na, nb)` (single bound check per byte).
-  (def- str-cmp-tail ((a str) (b str) (i i64) (m i64) (na i64) (nb i64)) -> i64
+  ;; Compare bytes over `[i..m)`, using the length difference only if all shared bytes match.
+  (def- str-cmp-tail ((a str) (b str) (i i64) (m i64) (d i64)) -> i64
     (if (fx>= i m)
-      (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0))
+      (cond ((fx< d 0) -1) ((fx> d 0) 1) (t 0))
       (let ((ba (char-code-at a i)) (bb (char-code-at b i)))
-        (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (str-cmp-tail a b (fx+ i 1) m na nb))))))
+        (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (str-cmp-tail a b (fx+ i 1) m d))))))
 
-  ;; 8-byte SWAR string comparison loop using `bytes-u64-at` + `u64-bswap` for exact unsigned byte-lexicographic order.
-  (def- str-cmp-u64 ((a str) (b str) (i i64) (m8 i64) (m i64) (na i64) (nb i64)) -> i64
-    (if (fx> i m8)
-      (let ((wa (bytes-u64-at a m8)) (wb (bytes-u64-at b m8)))
-        (cond
-          ((u64= wa wb) (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0)))
-          ((u64< (u64-bswap wa) (u64-bswap wb)) -1)
-          (t 1)))
-      (let ((wa (bytes-u64-at a i)) (wb (bytes-u64-at b i)))
-        (cond
-          ((u64= wa wb) (str-cmp-u64 a b (fx+ i 8) m8 m na nb))
-          ((u64< (u64-bswap wa) (u64-bswap wb)) -1)
-          (t 1)))))
+  ;; Compare 8-byte words in byte order, clamping the last load so it can overlap but never overread.
+  (def- str-cmp-u64 ((a str) (b str) (i i64) (m8 i64) (d i64)) -> i64
+    (let ((wa (bytes-u64-at a i)) (wb (bytes-u64-at b i)))
+      (cond
+        ((not (u64= wa wb)) (if (u64< (u64-bswap wa) (u64-bswap wb)) -1 1))
+        ((fx= i m8) (cond ((fx< d 0) -1) ((fx> d 0) 1) (t 0)))
+        (t (let ((next (fx+ i 8))) (str-cmp-u64 a b (if (fx< next m8) next m8) m8 d))))))
 
-  ;; Byte-lexicographic string comparison (-1, 0, +1) with zero-loop overlapping u32 (4..7 B) & u64 (>= 8 B) SWAR paths.
+  ;; Byte-lexicographic comparison, returning -1, 0 or 1.
   (def str-cmp ((a str) (b str)) -> i64
     (let* ((na (string-length a)) (nb (string-length b)) (m (if (fx< na nb) na nb)))
       (cond
-        ((fx>= m 8) (str-cmp-u64 a b 0 (fx- m 8) m na nb))
+        ((fx>= m 8) (str-cmp-u64 a b 0 (fx- m 8) (fx- na nb)))
         ((fx>= m 4)
-         (let ((wa (bytes-u32-at a 0)) (wb (bytes-u32-at b 0)))
+         (let ((wa (bytes-u32be-at a 0)) (wb (bytes-u32be-at b 0)))
            (if (not (fx= wa wb))
-             (if (u64< (u64-bswap (u64-shl wa 32)) (u64-bswap (u64-shl wb 32))) -1 1)
-             (let* ((o (fx- m 4)) (wa2 (bytes-u32-at a o)) (wb2 (bytes-u32-at b o)))
-               (cond
-                 ((fx= wa2 wb2) (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0)))
-                 ((u64< (u64-bswap (u64-shl wa2 32)) (u64-bswap (u64-shl wb2 32))) -1)
-                 (t 1))))))
-        (t (str-cmp-tail a b 0 m na nb)))))
+             (if (fx< wa wb) -1 1)
+             (str-cmp-tail a b 4 m (fx- na nb)))))
+        (t (str-cmp-tail a b 0 m (fx- na nb))))))
 
   ;; True iff string s starts with byte prefix pref (100% tail-recursive).
   (def- str-prefix-loop ((s str) (pref str) (i i64) (np i64)) -> bool
@@ -66,8 +56,8 @@
 
   ;; True iff string s starts with prefix pref.
   (def str-has-prefix-p ((s str) (pref str)) -> bool
-    (let ((np (len pref)))
-      (if (fx< (len s) np) nil (str-prefix-loop s pref 0 np))))
+    (let ((np (string-length pref)))
+      (if (fx< (string-length s) np) nil (str-prefix-loop s pref 0 np))))
 
   ;; Binary search lower bound: smallest idx in [lo, hi) with terms[idx] >= key (100% tail-recursive).
   (def binsearch-lower ((terms (vec str)) (key str) (lo i64) (hi i64)) -> i64
@@ -110,63 +100,70 @@
   ;; Return byte end offset after skipping `want-cps` UTF-8 code points in s (or -1 if s has fewer than want-cps).
   (def- utf8-cp-end ((s str) (pos i64) (slen i64) (want-cps i64)) -> i64
     (cond
-      ((fx<= want-cps 0) pos)
+      ((fx<= want-cps 0) (if (fx<= pos slen) pos -1))
       ((fx>= pos slen) -1)
-      (t (let ((nxt (fx+ pos (utf8-cp-bytes (char-code-at s pos)))))
-           (if (fx> nxt slen) -1 (utf8-cp-end s nxt slen (fx- want-cps 1)))))))
+      (t (utf8-cp-end s (fx+ pos (utf8-cp-bytes (char-code-at s pos))) slen (fx- want-cps 1)))))
 
   ;; Extract exact n-code-point prefix of valid UTF-8 string s, or nil if s has fewer than n code points.
   (def prefix-cps ((s str) (ncps i64)) -> (? str)
-    (let ((e (utf8-cp-end s 0 (len s) ncps)))
+    (let ((e (utf8-cp-end s 0 (string-length s) ncps)))
       (if (fx< e 0) nil (sub s 0 e))))
 
-  ;; Merge two sorted str lists (100% tail-recursive).
-  (def- merge-str ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  ;; Merge in the current order (ties go to the first run), producing the opposite order by prepending.
+  (def- merge-str ((a (list str)) (b (list str)) (asc? bool) (acc (list str))) -> (list str)
     (cond
-      ((null a) (_cu/rev-prepend acc b))
-      ((null b) (_cu/rev-prepend acc a))
-      ((fx<= (str-cmp (car a) (car b)) 0) (merge-str (cdr a) b (cons (car a) acc)))
-      (t (merge-str a (cdr b) (cons (car b) acc)))))
+      ((null a) (_cu/rev-prepend b acc))
+      ((null b) (_cu/rev-prepend a acc))
+      (t
+       (let* ((x (car a)) (y (car b)) (c (str-cmp x y)))
+         (if (if asc? (fx<= c 0) (fx>= c 0))
+           (merge-str (cdr a) b asc? (cons x acc))
+           (merge-str a (cdr b) asc? (cons y acc)))))))
 
-  ;; Convert str list into singleton runs (100% tail-recursive).
-  (def- str-to-runs ((xs (list str)) (acc (list (list str)))) -> (list (list str))
-    (if (null xs) (reverse acc) (str-to-runs (cdr xs) (cons (list (car xs)) acc))))
+  ;; Seed singleton runs in reverse input order so the first pass treats them as descending.
+  (def- (rev-runs a) ((xs (list a)) (acc (list (list a)))) -> (list (list a))
+    (if (null xs) acc (rev-runs (cdr xs) (cons (list (car xs)) acc))))
 
-  ;; Merge adjacent str runs pairwise (100% tail-recursive).
-  (def- str-merge-pairs ((runs (list (list str))) (acc (list (list str)))) -> (list (list str))
+  ;; Reverse the order of runs and the order within each run together, preserving stable string ties.
+  (def- str-merge-pairs ((runs (list (list str))) (asc? bool) (acc (list (list str)))) -> (list (list str))
     (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (str-merge-pairs (cdr (cdr runs)) (cons (merge-str (car runs) (car (cdr runs)) nil) acc)))))
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (reverse (car runs)) acc))
+      (t (str-merge-pairs (cdr (cdr runs)) asc? (cons (merge-str (car runs) (car (cdr runs)) asc? nil) acc)))))
 
-  ;; Bottom-up merge sort for str lists (O(n log n), 100% tail-recursive).
-  (def- str-sort-runs ((runs (list (list str)))) -> (list str)
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (str-sort-runs (str-merge-pairs runs nil)))))
+  ;; Bottom-up merge sort for str lists, alternating ascending and descending passes.
+  (def- str-sort-runs ((runs (list (list str))) (asc? bool)) -> (list str)
+    (cond ((null runs) nil) ((null (cdr runs)) (if asc? (car runs) (reverse (car runs))))
+          (t (str-sort-runs (str-merge-pairs runs asc? nil) (not asc?)))))
 
   ;; Sort str list ascending (O(n log n), 100% tail-recursive).
-  (def sort-strs ((xs (list str))) -> (list str) (str-sort-runs (str-to-runs xs nil)))
+  (def sort-strs ((xs (list str))) -> (list str) (str-sort-runs (rev-runs xs nil) nil))
 
-  ;; Merge two ascending i64 lists (100% tail-recursive).
-  (def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+  ;; Merge i64 runs in the current order, producing the opposite order by prepending.
+  (def- merge-i64 ((a (list i64)) (b (list i64)) (asc? bool) (acc (list i64))) -> (list i64)
     (cond
-      ((null a) (_cu/rev-onto acc b))
-      ((null b) (_cu/rev-onto acc a))
-      ((fx<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
-      (t (merge-i64 a (cdr b) (cons (car b) acc)))))
+      ((null a) (_cu/rev-onto b acc))
+      ((null b) (_cu/rev-onto a acc))
+      (t
+       (let ((x (car a)) (y (car b)))
+         (if (if asc? (fx<= x y) (fx>= x y))
+           (merge-i64 (cdr a) b asc? (cons x acc))
+           (merge-i64 a (cdr b) asc? (cons y acc)))))))
 
-  ;; Merge adjacent i64 runs pairwise (100% tail-recursive).
-  (def- i64-merge-pairs ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+  ;; Reverse the order of runs and the order within each run in one pass.
+  (def- i64-merge-pairs ((runs (list (list i64))) (asc? bool) (acc (list (list i64)))) -> (list (list i64))
     (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (i64-merge-pairs (cdr (cdr runs)) (cons (merge-i64 (car runs) (car (cdr runs)) nil) acc)))))
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (reverse (car runs)) acc))
+      (t (i64-merge-pairs (cdr (cdr runs)) asc? (cons (merge-i64 (car runs) (car (cdr runs)) asc? nil) acc)))))
 
-  ;; Bottom-up merge sort for i64 lists (O(n log n), 100% tail-recursive).
-  (def- i64-sort-runs ((runs (list (list i64)))) -> (list i64)
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (i64-sort-runs (i64-merge-pairs runs nil)))))
+  ;; Bottom-up merge sort for i64 lists, alternating ascending and descending passes.
+  (def- i64-sort-runs ((runs (list (list i64))) (asc? bool)) -> (list i64)
+    (cond ((null runs) nil) ((null (cdr runs)) (if asc? (car runs) (reverse (car runs))))
+          (t (i64-sort-runs (i64-merge-pairs runs asc? nil) (not asc?)))))
 
   ;; Sort i64 list ascending (O(n log n), 100% tail-recursive).
-  (def sort-i64 ((xs (list i64))) -> (list i64) (i64-sort-runs (_cu/i64-to-runs xs nil)))
+  (def sort-i64 ((xs (list i64))) -> (list i64) (i64-sort-runs (rev-runs xs nil) nil))
 
   ;; Deduplicate an ascending i64 list (100% tail-recursive).
   (def dedup-i64 ((xs (list i64)) (has-p bool) (prev i64) (acc (list i64))) -> (list i64)
@@ -869,59 +866,45 @@
   (def (merge-sort-by a) ((xs (list a)) (cmp (fn (a a) i64))) -> (list a)
     (sort-runs-gen (to-runs-gen xs nil) cmp))
 
-  ;; Pack 40-bit big-endian byte prefix of string s (zero-padded if len < 5) + 20-bit original index into 60-bit i64 key.
-  (def- tp-pack-key ((s str) (idx i64)) -> i64
-    (let* ((ns (string-length s))
-           (p40 (cond
-                  ((fx>= ns 5)
-                   (let ((w (bytes-u32-at s 0)))
-                     (fxor (fxshl (fxand w 255) 32)
-                           (fxor (fxshl (fxand w 65280) 16)
-                                 (fxor (fxand w 16711680)
-                                       (fxor (fxand (fxshr w 16) 65280) (char-code-at s 4)))))))
-                  ((fx= ns 4)
-                   (let ((w (bytes-u32-at s 0)))
-                     (fxor (fxshl (fxand w 255) 32)
-                           (fxor (fxshl (fxand w 65280) 16)
-                                 (fxor (fxand w 16711680) (fxand (fxshr w 16) 65280))))))
-                  ((fx= ns 3)
-                   (fxor (fxshl (char-code-at s 0) 32)
-                         (fxor (fxshl (char-code-at s 1) 24) (fxshl (char-code-at s 2) 16))))
-                  ((fx= ns 2)
-                   (fxor (fxshl (char-code-at s 0) 32) (fxshl (char-code-at s 1) 24)))
-                  ((fx= ns 1) (fxshl (char-code-at s 0) 32))
-                  (t 0))))
-      (fxor (fxshl p40 20) idx)))
+  ;; Read up to five bytes in order. Shift the remaining zero padding and append the original index.
+  (def- tp-pack-prefix ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) (fxshl acc (fxshl (fx- 5 i) 3))
+      (tp-pack-prefix s (fx+ i 1) n (fxor (fxshl acc 8) (char-code-at s i)))))
 
-  ;; Stable exact lexicographic `<=` on packed 40-bit-prefix+20-bit-index keys (98% resolved in 1 integer compare!).
-  (def- tp-key-le? ((ka i64) (kb i64) (arr (vec (pair str i64)))) -> bool
-    (let ((pa (fxshr ka 20)) (pb (fxshr kb 20)))
-      (cond
-        ((fx< pa pb) t)
-        ((fx> pa pb) nil)
-        (t
-         (let* ((ia (fxand ka 1048575)) (ib (fxand kb 1048575))
-                (c (str-cmp (car (vec-ref arr ia)) (car (vec-ref arr ib)))))
-           (or (fx< c 0) (and (fx= c 0) (fx<= ia ib))))))))
+  ;; Keep a 40-bit prefix and a 20-bit original index in one fixnum.
+  (def- tp-pack-key ((s str) (idx i64)) -> i64
+    (let ((n (string-length s)))
+      (fxor (fxshl (tp-pack-prefix s 0 (if (fx< n 5) n 5) 0) 20) idx)))
+
+  ;; Matching keys cover the first five bytes. Overlap them when the remaining bytes fit in one word.
+  (def- tp-tail-le? ((a str) (b str)) -> bool
+    (let* ((na (string-length a)) (nb (string-length b)) (m (if (fx< na nb) na nb)))
+      (fx<= (if (fx>= m 8)
+              (let ((m8 (fx- m 8))) (str-cmp-u64 a b (if (fx< m8 5) m8 5) m8 (fx- na nb)))
+              (str-cmp-tail a b 5 m (fx- na nb))) 0)))
+
+  ;; Keep flat keys unboxed; every index in the left run precedes every index in the right run.
+  (def- tp-key-le? ((ka int) (kb int) (arr (vec (pair str i64)))) -> bool
+    (if (u64>= (u64-xor ka kb) 1048576)
+      (u64< ka kb)
+      (let ((ia (u64->i64 (u64-and ka 1048575))) (ib (u64->i64 (u64-and kb 1048575))))
+        (and (fixnump ia) (fixnump ib) (tp-tail-le? (car (vec-ref arr ia)) (car (vec-ref arr ib)))))))
 
   ;; Copy tail slice `src[i..hi)` into `dst[k..)` (6-param PWF leaf).
   (def- tp-copy-tail! ((dst !i64-vec) (src &i64-vec) (i i64) (hi i64) (k i64)) -> !i64-vec
     (if (fx>= i hi) dst (tp-copy-tail! (i64-vec-set dst k (i64-vec-ref src i)) src (fx+ i 1) hi (fx+ k 1))))
 
-  ;; Merge two sorted flat key runs `src[i..mid)` and `src[j..hi)` into `dst[k..)` (6-param zero-spill PWF leaf!).
-  ;; Packs lims = mid | (hi << 20) | (k << 40) so all 6 params stay in GPRs with zero cons allocations.
+  ;; Derive the output index from the two read cursors. Advance only the cursor whose key was written.
   (def- tp-merge-run! ((dst !i64-vec) (src &i64-vec) (arr (vec (pair str i64))) (i i64) (j i64) (lims i64)) -> !i64-vec
-    (let ((mid (fxand lims 1048575))
-          (hi (fxand (fxshr lims 20) 1048575))
-          (k (fxshr lims 40)))
+    (let* ((mid (fxand lims 1048575)) (hi (fxshr lims 20)) (k (fx- (fx+ i j) mid)))
       (cond
         ((fx>= i mid) (tp-copy-tail! dst src j hi k))
         ((fx>= j hi) (tp-copy-tail! dst src i mid k))
         (t
-         (let ((ka (i64-vec-ref src i)) (kb (i64-vec-ref src j)))
-           (if (tp-key-le? ka kb arr)
-             (tp-merge-run! (i64-vec-set dst k ka) src arr (fx+ i 1) j (fx+ lims 1099511627776))
-             (tp-merge-run! (i64-vec-set dst k kb) src arr i (fx+ j 1) (fx+ lims 1099511627776))))))))
+         (let* (((ka int) (i64-vec-ref src i)) ((kb int) (i64-vec-ref src j)) (left? (tp-key-le? ka kb arr)))
+           (if left?
+             (tp-merge-run! (i64-vec-set dst k (u64->i64 ka)) src arr (fx+ i 1) j lims)
+             (tp-merge-run! (i64-vec-set dst k (u64->i64 kb)) src arr i (fx+ j 1) lims)))))))
 
   ;; One bottom-up merge pass of run width `w` from `src[0..n)` into `dst[0..n)`.
   (def- tp-merge-pass! ((dst !i64-vec) (src &i64-vec) (arr (vec (pair str i64))) (lo i64) (w i64) (n i64)) -> !i64-vec
@@ -932,7 +915,7 @@
           (tp-copy-tail! dst src lo n lo)
           (let* ((hi0 (fx+ mid w))
                  (hi (if (fx< hi0 n) hi0 n))
-                 ((d1 !i64-vec) (tp-merge-run! dst src arr lo mid (fxor mid (fxor (fxshl hi 20) (fxshl lo 40))))))
+                 ((d1 !i64-vec) (tp-merge-run! dst src arr lo mid (fxor mid (fxshl hi 20)))))
             (tp-merge-pass! d1 src arr hi w n))))))
 
   ;; Ping-pong bottom-up merge sort over flat key buffers `a` and `b`, returning sorted key vector.
@@ -942,18 +925,24 @@
       (let (((b1 !i64-vec) (tp-merge-pass! b a arr 0 w n)))
         (tp-sort-pingpong! b1 a arr (fxshl w 1) n))))
 
-  ;; Freeze `arr` once filled and run ping-pong sort + reverse list materialization.
+  ;; The first merge pass is fused into packing, so begin the ping-pong sort with width two.
   (def- tp-finish-sort ((arr (vec (pair str i64))) (keys !i64-vec) (n i64)) -> (list (pair str i64))
-    (let ((ks (tp-sort-pingpong! keys (i64-vec-make n 0) arr 1 n)))
+    (let ((ks (tp-sort-pingpong! keys (i64-vec-make n 0) arr 2 n)))
       (tp-keys-to-list ks arr (fx- n 1) nil)))
 
-  ;; Populate flat `(arr, keys)` from list `xs` in one pass and hand `!i64-vec keys` directly into ping-pong sort.
-  (def- tp-fill-and-sort! ((xs (list (pair str i64))) (i i64) (n i64) (arr (!vec (pair str i64))) (keys !i64-vec))
-      -> (list (pair str i64))
-    (if (null xs)
-      (tp-finish-sort arr keys n)
-      (let ((p (car xs)))
-        (tp-fill-and-sort! (cdr xs) (fx+ i 1) n (vec-set arr i p) (i64-vec-set keys i (tp-pack-key (car p) i))))))
+  ;; Pack sorted adjacent pairs directly while the original terms stay in index order.
+  (def- tp-pack-runs! ((arr (vec (pair str i64))) (keys !i64-vec) (i i64) (n i64)) -> (list (pair str i64))
+    (if (fx>= i n) (tp-finish-sort arr keys n)
+      (let* ((j (fx+ i 1)) (a (car (vec-ref arr i))) (ka (tp-pack-key a i))
+             (b (if (fx< j n) (car (vec-ref arr j)) a)) (kb (if (fx< j n) (tp-pack-key b j) ka))
+             (left? (if (fx>= (fxxor ka kb) 1048576) (fx< ka kb) (tp-tail-le? a b)))
+             ((out !i64-vec) (i64-vec-set keys i (if left? ka kb))))
+        (tp-pack-runs! arr (if (fx< j n) (i64-vec-set out j (if left? kb ka)) out) (fx+ j 1) n))))
+
+  ;; Record every input pair exactly once; the packed pass retains only the original index.
+  (def- tp-fill-and-sort! ((xs (list (pair str i64))) (i i64) (arr (!vec (pair str i64)))) -> (list (pair str i64))
+    (if (null xs) (tp-pack-runs! arr (i64-vec-make i 0) 0 i)
+      (tp-fill-and-sort! (cdr xs) (fx+ i 1) (vec-set arr i (car xs)))))
 
   ;; Materialize sorted list directly in reverse index order `[i..0]` (zero `reverse` pass!).
   (def- tp-keys-to-list ((keys &i64-vec) (arr (vec (pair str i64))) (i i64) (acc (list (pair str i64))))
@@ -967,11 +956,19 @@
       ((null ys) (rev-app-gen acc xs))
       ((fx<= (str-cmp (car (car xs)) (car (car ys))) 0) (merge-tp (cdr xs) ys (cons (car xs) acc)))
       (t (merge-tp xs (cdr ys) (cons (car ys) acc)))))
+  ;; Large inputs that are already sorted can keep their original cells, including stable ties.
+  (def- term-pairs-ordered? ((xs (list (pair str i64))) (prev str)) -> bool
+    (or (null xs)
+        (let ((next (car (car xs))))
+          (and (fx<= (str-cmp prev next) 0) (term-pairs-ordered? (cdr xs) next)))))
+
+  ;; Pair adjacent runs for the next merge pass.
   (def- merge-pairs-tp ((runs (list (list (pair str i64)))) (acc (list (list (pair str i64))))) -> (list (list (pair str i64)))
     (cond
       ((null runs) (reverse acc))
       ((null (cdr runs)) (reverse (cons (car runs) acc)))
       (t (merge-pairs-tp (cdr (cdr runs)) (cons (merge-tp (car runs) (car (cdr runs)) nil) acc)))))
+  ;; Merge until a single run remains.
   (def- sort-runs-tp ((runs (list (list (pair str i64))))) -> (list (pair str i64))
     (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-runs-tp (merge-pairs-tp runs nil)))))
 
@@ -982,8 +979,8 @@
       (t
        (let ((n (len xs)))
          (if (fx>= n 1048576)
-           (sort-runs-tp (to-runs-gen xs nil))
-           (tp-fill-and-sort! xs 0 n (vec-make n (car xs)) (i64-vec-make n 0)))))))
+           (if (term-pairs-ordered? (cdr xs) (car (car xs))) xs (sort-runs-tp (to-runs-gen xs nil)))
+           (tp-fill-and-sort! xs 0 (vec-make n (car xs))))))))
 
   ;; Bounded binary search lower bound on ascending `i32-vec` slice `v[lo..hi)` for `key`.
   (def- bsearch-i32-lb ((v i32-vec) (key i64) (lo i64) (hi i64)) -> i64

@@ -1,12 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; Budgeted search merges next to the 64 MiB limit of the stored segment format: segments that encode must still encode
 ;;; after every merge call. The segments need more memory than the 256 MiB of a wasm32 program, so this is a host script;
-;;; search_test.aln checks the same prices on small segments, natively and as wasm32. Prints 0 when it passes, else 1 or 2.
+;;; search_test.aln checks the same prices on small segments, natively and as wasm32. The large term sort is also native-only.
 
 (import result :as res)
 (import macros :as m)
 (import db.types :as dbt)
 (import db_mobile.search :as sr)
+(import db_mobile.search_util :as su)
 (import db_mobile.search_merge :as smg)
 (import db_mobile.search_seg :as sseg)
 (import db_mobile.search_attach :as sa)
@@ -216,8 +217,21 @@
              (not (has (sstep/searchstate-caches (car m2)) 1)) (not (null m3)) (answer-p (cdr m3) 2 2 t)
              (not (null q3)) (equal (vec-ref (cdr q3) 2) (vec-ref (cdr q2) 2)))))))
 
-;; 0 when the index survives every merge call and the maintenance step goes on, else 1 or 2.
-(def main () -> i64 (cond ((not (shifted-blocks-ok-p)) 1) ((not (step-goes-on-p)) 2) (t 0)))
+;; Prepend n ties, sharing the term pair across list cells.
+(def- prepend-ties ((p (pair str i64)) (n i64) (xs (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx= n 0) xs (prepend-ties p (fx- n 1) (cons p xs))))
+
+;; At 2^20 pairs an inversion must take the fallback sort, which must also preserve tie order.
+(def- large-term-sort-p () -> bool
+  (with-arena
+    (let* ((hi (cons "abcdea" 3)) (first (cons "abcddz" 1)) (tie (cons "abcddz" 2))
+           (input (cons hi (cons first (prepend-ties tie 1048574 nil))))
+           (expected (cons first (prepend-ties tie 1048574 (list hi)))))
+      (equal (su/sort-term-pairs input) expected))))
+
+;; Return 0 when all groups pass, else the failing group index.
+(def main () -> i64
+  (cond ((not (large-term-sort-p)) 3) ((not (shifted-blocks-ok-p)) 1) ((not (step-goes-on-p)) 2) (t 0)))
 
 ;; Entry point of the script: print and return the outcome.
 (def xa-cli-main () -> i64 !io
