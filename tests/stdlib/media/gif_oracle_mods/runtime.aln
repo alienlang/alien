@@ -3,8 +3,25 @@
 (module gif_oracle_mods.runtime
   (export run-oracle)
   (import sh :as sh)
+  (import str :as s)
   (import gif_oracle_mods.go_source :only (go-oracle-src))
   (import gif_oracle_mods.checks :only (run-checks))
+
+  ;; Builds src into bin with the given Go build cache; the rest of the environment is the same for every attempt.
+  (def- go-build ((go str) (tmp str) (cache str) (src str) (bin str)) -> (tuple i64 str str) !exec
+    (sh/exec-in-dir tmp (list (cons "GOCACHE" cache) (cons "GOPATH" (sh/path-join tmp "gopath"))) (list go "build" "-o" bin src) ""))
+
+  ;; Go's own build cache directory, or "" when it is off or unknown. Go keys each entry by a hash of the toolchain, flags
+  ;; and sources, so the standard library is compiled once per machine instead of once for each mode of this test.
+  (def- go-cache-dir ((go str) (tmp str)) -> str !exec
+    (let* ((r (sh/exec-in-dir tmp nil (list go "env" "GOCACHE") "")) (dir (s/trim (at r 1))))
+      (if (and (fx= (at r 0) 0) (s/starts-with dir "/")) dir "")))
+
+  ;; Builds with Go's own cache, and with an empty private one when there is none or that build fails.
+  (def- go-build-cached ((go str) (tmp str) (src str) (bin str)) -> (tuple i64 str str) !exec
+    (let* ((dir (go-cache-dir go tmp))
+           (r (if (equal dir "") (vec 1 "" "") (go-build go tmp dir src bin))))
+      (if (fx= (at r 0) 0) r (go-build go tmp (sh/path-join tmp "gocache") src bin))))
 
   ;; Builds the temporary Go oracle once and runs the requested check scope.
   (def run-oracle ((full bool)) -> str (!io !fs !exec)
@@ -19,9 +36,7 @@
             (let* ((src (sh/path-join tmp "main.go"))
                    (bin (sh/path-join tmp "gif_oracle"))
                    (_w (write-file src (go-oracle-src)))
-                   (env (list (cons "GOCACHE" (sh/path-join tmp "gocache"))
-                              (cons "GOPATH" (sh/path-join tmp "gopath"))))
-                   (br (sh/exec-in-dir tmp env (list go "build" "-o" bin src) "")))
+                   (br (go-build-cached go tmp src bin)))
               (if (not (fx= (at br 0) 0))
                 (progn (sh/rm-rf tmp) (print (cat "[FAIL] go build failed: " (at br 2))) "FAIL: go build")
                 (let ((passed (run-checks bin tmp full)))
