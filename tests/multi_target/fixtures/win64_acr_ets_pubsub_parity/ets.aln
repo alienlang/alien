@@ -1,0 +1,343 @@
+;;; tests/multi_target/fixtures/win64_acr_ets_pubsub_parity/ets.aln -- the ETS tables of lib/acr_ets under many actors at once
+;;; Alien's ETS is a sharded unique-key table in two forms, strings and packed i64, and this program covers both. It has no
+;;; Erlang set, ordered-set, bag or duplicate-bag types, no owner and no heir, so there is nothing of that kind to compare
+;;; here. What it does have is checked hard: counters that many actors move together must hand back every value exactly once,
+;;; writers and readers share shards, a scan must give the whole key set and never part of it, batches cross shards, values
+;;; grow past the inline slab, and a table keeps working after the actor that made it crashes. Both forms have to expire
+;;; their entries on the lifetime that was asked for and stop every shard when the table is deleted, which the program
+;;; shows by asking for every key the table held and not for one of them.
+;;; The digests were worked out outside this program from the key and value formulas below.
+
+(import acr_ets :as ets)
+(import str :as s)
+(import stress_out :only (chk digest-step workers collect leftover pause poll-deadline check-deadline await-tag await-down ints sum-ints))
+
+;; Reports are lists, and the boss takes one field out of each of them.
+(def- fields ((rs (list any)) (i i64) acc) (if (null rs) (reverse acc) (fields (cdr rs) i (cons (nth i (car rs)) acc))))
+
+;; One list made of a list of lists, in order.
+(def- join-lists ((xss (list any)) acc) (if (null xss) acc (join-lists (cdr xss) (append acc (car xss)))))
+
+;; Key and value of writer w at position i.
+(def- key-of ((w i64) (i i64)) -> str (cat "k" (str w) "/" (str i)))
+(def- value-of ((w i64) (i i64)) -> i64 (fx+ (fx+ (fx* w 1000003) (fx* i 9176)) 17))
+
+;;; Counters -----------------------------------------------------------------------------------------
+
+;; Add one to key n times, keep every answer, and send them all to the boss. Together the actors must see each value once.
+(def- counter-actor ((boss pid) tab (key str) (n i64) acc) (!io !actors)
+  (if (fx= n 0) (send boss (list 'counted acc))
+    (let ((v (ets/ets-update-counter tab key 1)))
+      (counter-actor boss tab key (fx- n 1) (cons (if (null v) -1 v) acc)))))
+
+;; Start k counter actors of n increments each.
+(def- start-counters ((boss pid) tab (key str) (k i64) (n i64)) (!io !actors)
+  (if (fx= k 0) t (progn (spawn (lambda () (counter-actor boss tab key n nil)) nil) (start-counters boss tab key (fx- k 1) n))))
+
+;; Take three off key n times and report how many answers came back.
+(def- drain-actor ((boss pid) tab (key str) (n i64) (ok i64)) (!io !actors)
+  (if (fx= n 0) (send boss (list 'drained ok))
+    (drain-actor boss tab key (fx- n 1) (if (null (ets/ets-update-counter tab key -3)) ok (fx+ ok 1)))))
+
+;; Start k draining actors of n decrements each.
+(def- start-drains ((boss pid) tab (key str) (k i64) (n i64)) (!io !actors)
+  (if (fx= k 0) t (progn (spawn (lambda () (drain-actor boss tab key n 0)) nil) (start-drains boss tab key (fx- k 1) n))))
+
+;;; String writers, readers and scans ----------------------------------------------------------------
+
+;; Writer w puts its 320 keys, reads each one back, and deletes every third. It reports the good reads.
+(def- writer ((boss pid) tab (w i64) (i i64) (ok i64)) (!io !actors)
+  (if (fx< i 0) (send boss (list 'wrote ok))
+    (let ((k (key-of w i)) (v (str (value-of w i))))
+      (ets/ets-put tab k v)
+      (let ((good (equal (ets/ets-get tab k) v)))
+        (if (fx= (mod i 3) 0) (ets/ets-del tab k) t)
+        (writer boss tab w (fx- i 1) (if good (fx+ ok 1) ok))))))
+
+;; Start writers 0 to k-1.
+(def- start-writers ((boss pid) tab (k i64)) (!io !actors)
+  (if (fx= k 0) t (progn (spawn (lambda () (writer boss tab (fx- k 1) 319 0)) nil) (start-writers boss tab (fx- k 1)))))
+
+;; Read writer t's keys in order, digesting the values that are there and counting the deletions that stayed deleted.
+(def- read-writer (tab (t i64) (i i64) (h i64) (c i64) (gone i64)) (!io !actors)
+  (cond ((fx= i 320) (list t c h gone))
+    ((fx= (mod i 3) 0) (read-writer tab t (fx+ i 1) h c (if (ets/ets-has tab (key-of t i)) gone (fx+ gone 1))))
+    (t (let ((v (ets/ets-get tab (key-of t i))))
+         (read-writer tab t (fx+ i 1) (digest-step h (if (null v) -1 (int v))) (fx+ c 1) gone)))))
+
+;; Start k readers, each on another writer's keys, so no reader only sees what it wrote itself.
+(def- start-readers ((boss pid) tab (k i64)) (!io !actors)
+  (if (fx= k 0) t
+    (let ((r (fx- k 1)))
+      (spawn (lambda () (send boss (list 'read (read-writer tab (mod (fx+ r 5) 16) 0 0 0 0)))) nil)
+      (start-readers boss tab (fx- k 1)))))
+
+;; The keys of writer w that survive, on the front of acc.
+(def- model-writer-keys ((w i64) (i i64) acc) -> (list str)
+  (cond ((fx< i 0) acc) ((fx= (mod i 3) 0) (model-writer-keys w (fx- i 1) acc))
+    (t (model-writer-keys w (fx- i 1) (cons (key-of w i) acc)))))
+
+;; The surviving keys of writers below k.
+(def- model-keys ((k i64) acc) -> (list str) (if (fx= k 0) acc (model-keys (fx- k 1) (model-writer-keys (fx- k 1) 319 acc))))
+
+;; Scan the table from several actors at once. Each reports the size it saw and how many keys came back.
+(def- scanner ((boss pid) tab) (!io !actors)
+  (send boss (list 'scanned (list (ets/ets-size tab) (len (ets/ets-keys tab))))))
+
+;; Start k scanners.
+(def- start-scanners ((boss pid) tab (k i64)) (!io !actors)
+  (if (fx= k 0) t (progn (spawn (lambda () (scanner boss tab)) nil) (start-scanners boss tab (fx- k 1)))))
+
+;;; Batches, big values and expiry -------------------------------------------------------------------
+
+;; Batch entries below j, and duplicates of the first twenty, which a put-many has to resolve in favour of the last one.
+(def- batch-entries ((j i64) acc)
+  (if (fx< j 0) acc (batch-entries (fx- j 1) (cons (cons (cat "b" (str j)) (str (fx+ (fx* (fx* j j) 31) 7))) acc))))
+(def- batch-dups ((j i64) acc)
+  (if (fx< j 0) acc (batch-dups (fx- j 1) (cons (cons (cat "b" (str j)) (str (fx+ 900000 j))) acc))))
+
+;; Keys of the batch below j, then keys that were never put.
+(def- batch-keys ((prefix str) (j i64) acc) -> (list str)
+  (if (fx< j 0) acc (batch-keys prefix (fx- j 1) (cons (cat prefix (str j)) acc))))
+
+;; Digest of the batch values in key order, read out of the map a get-many returned.
+(def- batch-digest (m (j i64) (h i64)) -> i64
+  (if (fx= j 480) h (let ((v (get m (cat "b" (str j))))) (batch-digest m (fx+ j 1) (digest-step h (if (null v) -1 (int v)))))))
+
+;; Text made of n copies of a pattern, and a digest of its bytes.
+(def- repeat-text ((pattern str) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc (repeat-text pattern (fx- n 1) (cat acc pattern))))
+(def- byte-digest ((text str) (i i64) (h i64)) -> i64 (if (fx= i (len text)) h (byte-digest text (fx+ i 1) (digest-step h (byte text i)))))
+
+;; True when a lifetime read back just after its put is the ms milliseconds that were asked for, less the little that
+;; has passed since. Half of it may be gone, which no loaded schedule reaches here, while a lifetime scaled down by
+;; ten, or one longer than was asked for, falls outside.
+(def- lifetime-ok? ((rem i64) (ms i64)) -> bool (and (fx> rem (fx/ ms 2)) (fx<= rem ms)))
+
+;; Put k entries that live for ms milliseconds, beside entries that stay.
+(def- put-brief (tab (k i64) (ms i64)) (!io !actors)
+  (if (fx= k 0) t (progn (ets/ets-put-ttl tab (cat "brief" (str (fx- k 1))) "x" ms) (put-brief tab (fx- k 1) ms))))
+
+;; Wait until the table holds n entries again, but not beyond the deadline.
+(def- await-size (tab (n i64) (deadline i64)) (!io !actors)
+  (if (equal (ets/ets-size tab) n) 'settled
+    (progn (check-deadline deadline "the entries to expire") (pause 2) (await-size tab n deadline))))
+
+;; Wait until a deleted table answers nothing, because stopping its shards is asynchronous.
+(def- await-dead (tab (deadline i64)) (!io !actors)
+  (if (null (ets/ets-size tab)) 'dead (progn (check-deadline deadline "the table to stop") (pause 2) (await-dead tab deadline))))
+
+;; How many of these keys the table no longer answers for. Asking for every key a scan just returned reaches every
+;; shard that held one, where the size alone goes nil as soon as any single shard is gone.
+(def- gone-keys (tab (keys (list str)) (acc i64)) -> i64 (!io !actors)
+  (if (null keys) acc (gone-keys tab (cdr keys) (if (null (ets/ets-get tab (car keys))) (fx+ acc 1) acc))))
+
+;;; A crashed creator ----------------------------------------------------------------------------------
+
+;; Make a table, seed it, hand it over, and crash when told to.
+(def- creator ((boss pid)) (!io !actors)
+  (let ((tab (ets/ets-new 4)))
+    (ets/ets-put tab "seed" "kept")
+    (send boss (list 'made (list tab (self))))
+    (recv-match ('crash (error "deliberate creator crash")))))
+
+;;; Packed i64 tables ----------------------------------------------------------------------------------
+
+;; Key of i64 writer w at position i. The keys run through zero, so negative lanes get their share.
+(def- i64-key ((w i64) (i i64)) -> i64 (fx- (fx- (fx* w 100000) (fx* i 37)) 5000))
+
+;; Writer w puts its 256 lanes, reads each back, and deletes every fourth.
+(def- i64-writer ((boss pid) tab (w i64) (i i64) (ok i64)) (!io !actors)
+  (if (fx< i 0) (send boss (list 'wrote ok))
+    (let* ((k (i64-key w i)) (v (fx+ (fx* k 3) i)))
+      (ets/ets-i64-put tab k v)
+      (let ((good (equal (ets/ets-i64-get tab k) v)))
+        (if (fx= (mod i 4) 0) (ets/ets-i64-del tab k) t)
+        (i64-writer boss tab w (fx- i 1) (if good (fx+ ok 1) ok))))))
+
+;; Start i64 writers 0 to k-1.
+(def- start-i64-writers ((boss pid) tab (k i64)) (!io !actors)
+  (if (fx= k 0) t (progn (spawn (lambda () (i64-writer boss tab (fx- k 1) 255 0)) nil) (start-i64-writers boss tab (fx- k 1)))))
+
+;; Read i64 writer t's lanes in order, digesting what is there and counting the deletions.
+(def- read-i64-writer (tab (t i64) (i i64) (h i64) (c i64) (gone i64)) (!io !actors)
+  (cond ((fx= i 256) (list t c h gone))
+    ((fx= (mod i 4) 0) (read-i64-writer tab t (fx+ i 1) h c (if (ets/ets-i64-has tab (i64-key t i)) gone (fx+ gone 1))))
+    (t (let ((v (ets/ets-i64-get tab (i64-key t i)))) (read-i64-writer tab t (fx+ i 1) (digest-step h (if (null v) -1 v)) (fx+ c 1) gone)))))
+
+;; Start k i64 readers, each on another writer's lanes.
+(def- start-i64-readers ((boss pid) tab (k i64)) (!io !actors)
+  (if (fx= k 0) t
+    (let ((r (fx- k 1)))
+      (spawn (lambda () (send boss (list 'read (read-i64-writer tab (mod (fx+ r 5) 12) 0 0 0 0)))) nil)
+      (start-i64-readers boss tab (fx- k 1)))))
+
+;; Add one to an i64 counter n times and send every answer to the boss.
+(def- i64-counter ((boss pid) tab (n i64) acc) (!io !actors)
+  (if (fx= n 0) (send boss (list 'counted acc))
+    (let ((v (ets/ets-i64-incr tab 999999999 1))) (i64-counter boss tab (fx- n 1) (cons (if (null v) -1 v) acc)))))
+
+;; Start k i64 counter actors.
+(def- start-i64-counters ((boss pid) tab (k i64)) (!io !actors)
+  (if (fx= k 0) t (progn (spawn (lambda () (i64-counter boss tab 64 nil)) nil) (start-i64-counters boss tab (fx- k 1)))))
+
+;; Fill a key or value lane of the i64 batch. Positions past 199 in the key lane are keys that were never put.
+(def- lane ((v !i64-vec) (j i64) (n i64) (vals bool)) -> !i64-vec
+  (if (fx= j n) v (lane (i64-vec-set v j (if vals (fx+ (fx* j j) 5) (fx+ 5000000 (fx* j 13)))) (fx+ j 1) n vals)))
+
+;; Check a get-many answer lane by lane: each value must belong to the key beside it. The order across shards is the
+;; table's own, so the digest adds one term per lane and does not care which shard answered first.
+(def- lane-check (ks vs (j i64) (h i64) (bad i64))
+  (if (fx= j (i64-vec-len ks)) (list bad h)
+    (let* ((k (i64-vec-ref ks j)) (v (i64-vec-ref vs j)) (n (fx/ (fx- k 5000000) 13)))
+      (lane-check ks vs (fx+ j 1) (+ h (digest-step 0 (fx+ (fx* k 7) v)))
+        (if (and (fx= k (fx+ 5000000 (fx* n 13))) (fx>= n 0) (fx< n 200) (fx= v (fx+ (fx* n n) 5))) bad (fx+ bad 1))))))
+
+;; Put k packed entries that live for ms milliseconds, beside entries that stay.
+(def- put-i64-brief (tab (k i64) (ms i64)) (!io !actors)
+  (if (fx= k 0) t (progn (ets/ets-i64-put-ttl tab (fx+ 777000 (fx- k 1)) (fx- k 1) ms) (put-i64-brief tab (fx- k 1) ms))))
+
+;; Wait until the packed table holds n entries again, but not beyond the deadline.
+(def- await-i64-size (tab (n i64) (deadline i64)) (!io !actors)
+  (if (equal (ets/ets-i64-size tab) n) 'settled
+    (progn (check-deadline deadline "the packed entries to expire") (pause 2) (await-i64-size tab n deadline))))
+
+;; Wait until a deleted packed table answers nothing, because stopping its shards is asynchronous.
+(def- await-i64-dead (tab (deadline i64)) (!io !actors)
+  (if (null (ets/ets-i64-size tab)) 'dead
+    (progn (check-deadline deadline "the packed table to stop") (pause 2) (await-i64-dead tab deadline))))
+
+;; How many of writer t's surviving lanes the table no longer answers for, from lane i on.
+(def- gone-i64-writer (tab (t i64) (i i64) (acc i64)) -> i64 (!io !actors)
+  (cond ((fx= i 256) acc) ((fx= (mod i 4) 0) (gone-i64-writer tab t (fx+ i 1) acc))
+    (t (gone-i64-writer tab t (fx+ i 1) (if (null (ets/ets-i64-get tab (i64-key t i))) (fx+ acc 1) acc)))))
+
+;; The same count over the writers below k, and over the keys of the batch from position j on. Together with the
+;; counter and the long-lived key these are every key the table held, so they reach every shard that held one.
+(def- gone-i64-writers (tab (k i64) (acc i64)) -> i64 (!io !actors)
+  (if (fx= k 0) acc (gone-i64-writers tab (fx- k 1) (gone-i64-writer tab (fx- k 1) 0 acc))))
+(def- gone-i64-batch (tab (j i64) (acc i64)) -> i64 (!io !actors)
+  (if (fx= j 200) acc (gone-i64-batch tab (fx+ j 1) (if (null (ets/ets-i64-get tab (fx+ 5000000 (fx* j 13)))) (fx+ acc 1) acc))))
+
+;;; The program ----------------------------------------------------------------------------------------
+
+;; Counters, writers, readers and scans on one string table of 16 shards.
+(def- test-strings () (!io !actors)
+  (let ((tab (ets/ets-new 16)) (me (self)))
+    (chk "ets empty" "(0 nil nil -2)" (list (ets/ets-size tab) (ets/ets-keys tab) (ets/ets-get tab "none") (ets/ets-ttl tab "none")))
+    (start-counters me tab "hits" 16 128)
+    (chk "ets counter hands out 1 to 2048 once each" "t" (equal (s/sort-i64s (join-lists (collect 'counted 16 nil) nil)) (ints 1 2048 nil)))
+    (start-drains me tab "hits" 16 32)
+    (chk "ets counter drains" "(512 \"512\")" (list (sum-ints (collect 'drained 16 nil) 0) (ets/ets-get tab "hits")))
+    (ets/ets-del tab "hits")
+    (ets/ets-put tab "word" "abc")
+    (chk "ets counter refusals and a fresh key" "(nil 5 -3)" (list (ets/ets-update-counter tab "word" 1) (ets/ets-update-counter tab "fresh" 5) (ets/ets-update-counter tab "fresh" -8)))
+    (start-writers me tab 16)
+    (chk "ets 16 writers read their own puts" "5120" (sum-ints (collect 'wrote 16 nil) 0))
+    (start-readers me tab 16)
+    (let ((rs (collect 'read 16 nil)))
+      (chk "ets readers cover every writer" "t" (equal (s/sort-i64s (fields rs 0 nil)) (ints 0 15 nil)))
+      (chk "ets reader counts" "(3408 1712)" (list (sum-ints (fields rs 1 nil) 0) (sum-ints (fields rs 3 nil) 0)))
+      (chk "ets reader digest sum" "8056019327" (sum-ints (fields rs 2 nil) 0)))
+    (chk "ets size with the two extra keys" "3410" (ets/ets-size tab))
+    (chk "ets scan is the whole key set" "t" (equal (s/sort-strings (ets/ets-keys tab)) (s/sort-strings (append (list "fresh" "word") (model-keys 16 nil)))))
+    (start-scanners me tab 8)
+    (let ((rs (collect 'scanned 8 nil)))
+      (chk "ets concurrent scans agree" "(27280 27280)" (list (sum-ints (fields rs 0 nil) 0) (sum-ints (fields rs 1 nil) 0))))
+    (ets/ets-delete-table tab)
+    (chk "ets deleted table stops answering" "dead" (await-dead tab (poll-deadline)))
+    (chk "ets deleted table lost every key of its 16 shards" "3410" (gone-keys tab (append (list "fresh" "word") (model-keys 16 nil)) 0))
+    (chk "ets deleted table refuses work" "(nil nil nil -2 nil)" (list (ets/ets-put tab "a" "1") (ets/ets-get tab "a") (ets/ets-keys tab) (ets/ets-ttl tab "a") (ets/ets-update-counter tab "a" 1)))))
+
+;; Batches across shards, a one-shard table, values past the inline slab, and expiry.
+(def- test-batches () (!io !actors)
+  (let ((tab (ets/ets-new 8)))
+    (chk "ets put-many with duplicates" "t" (ets/ets-put-many tab (append (batch-entries 479 nil) (batch-dups 19 nil))))
+    (let* ((found (ets/ets-get-many tab (append (batch-keys "b" 479 nil) (batch-keys "missing" 19 nil)))) (m (or found (map))))
+      (chk "ets get-many omits the missing" "(480 nil)" (list (len m) (get m "missing3")))
+      (chk "ets batch digest, last duplicate wins" "47823144" (batch-digest m 0 0)))
+    (chk "ets empty batches" "(t 0)" (list (ets/ets-put-many tab nil) (let ((e (ets/ets-get-many tab nil))) (if (null e) -1 (len e)))))
+    (let ((big (repeat-text "0123456789abcdef" 200 "")) (other (repeat-text "fedcba9876543210" 200 "")))
+      (ets/ets-put tab "big" big)
+      (chk "ets big value round trip" "(3200 988441913)" (let ((v (or (ets/ets-get tab "big") ""))) (list (len v) (byte-digest v 0 0))))
+      (ets/ets-put tab "big" other)
+      (chk "ets big value overwritten by another big value" "(3200 338286706)"
+        (let ((v (or (ets/ets-get tab "big") ""))) (list (len v) (byte-digest v 0 0))))
+      (ets/ets-put tab "big" "small")
+      (chk "ets big value shrinks" "\"small\"" (ets/ets-get tab "big"))
+      (ets/ets-put tab "big" big)
+      (chk "ets big value grows again" "(3200 988441913)" (let ((v (or (ets/ets-get tab "big") ""))) (list (len v) (byte-digest v 0 0)))))
+    (ets/ets-put tab "kept" "v")
+    (put-brief tab 40 1500)
+    (ets/ets-put-ttl tab "revived" "old" 1500)
+    (chk "ets brief entries land" "523" (ets/ets-size tab))
+    (chk "ets a plain put cancels the lifetime it overwrites" "(t -1)" (list (ets/ets-put tab "revived" "kept") (ets/ets-ttl tab "revived")))
+    (chk "ets brief entries expire" "settled" (await-size tab 483 (poll-deadline)))
+    (chk "ets the revived entry outlives the brief ones" "\"kept\"" (ets/ets-get tab "revived"))
+    (chk "ets lifetimes, the long one as asked for" "(-1 t -2)"
+      (list (ets/ets-ttl tab "kept") (progn (ets/ets-put-ttl tab "long" "v" 600000) (lifetime-ok? (ets/ets-ttl tab "long") 600000)) (ets/ets-ttl tab "brief0")))
+    (chk "ets a lifetime of zero deletes" "(t nil)" (list (ets/ets-put-ttl tab "long" "v" 0) (ets/ets-get tab "long")))
+    (ets/ets-delete-table tab))
+  (let ((one (ets/ets-new 1)))
+    (chk "ets one shard batch" "(t 3 \"2\")" (list (ets/ets-put-many one (list (cons "a" "1") (cons "b" "2") (cons "c" "3"))) (ets/ets-size one) (let ((e (ets/ets-get-many one (list "b" "z")))) (if (null e) nil (get e "b")))))
+    (chk "ets one shard counter and scan" "(7 (\"a\" \"b\" \"c\" \"n\"))" (list (ets/ets-update-counter one "n" 7) (s/sort-strings (ets/ets-keys one))))
+    (ets/ets-delete-table one)))
+
+;; A table has no owner to lose. Its creator crashes and the shards go on serving everyone else.
+(def- test-creator () (!io !actors)
+  (let* ((me (self)) (_ (spawn (lambda () (creator me)) nil)) (made (await-tag 'made)) (tab (car made)) (who (nth 1 made)))
+    (monitor who)
+    (send who 'crash)
+    (chk "ets creator crashes" "error" (await-down who))
+    (start-counters me tab "hits" 8 32)
+    (chk "ets table survives its creator" "(t \"kept\")" (list (equal (s/sort-i64s (join-lists (collect 'counted 8 nil) nil)) (ints 1 256 nil)) (ets/ets-get tab "seed")))
+    (ets/ets-delete-table tab)))
+
+;; Packed i64 lanes under writers, readers, a shared counter and a scattered batch. Key 0 gets its own checks because it
+;; cannot share storage with the rest, and the table then has to expire its brief entries and stop every shard, just as
+;; the string table does.
+(def- test-i64 () (!io !actors)
+  (let ((tab (ets/ets-i64-new 8)) (me (self)))
+    (start-i64-writers me tab 12)
+    (chk "ets i64 12 writers read their own puts" "3072" (sum-ints (collect 'wrote 12 nil) 0))
+    (start-i64-readers me tab 12)
+    (let ((rs (collect 'read 12 nil)))
+      (chk "ets i64 readers cover every writer" "t" (equal (s/sort-i64s (fields rs 0 nil)) (ints 0 11 nil)))
+      (chk "ets i64 reader counts" "(2304 768)" (list (sum-ints (fields rs 1 nil) 0) (sum-ints (fields rs 3 nil) 0)))
+      (chk "ets i64 reader digest sum" "4603957602" (sum-ints (fields rs 2 nil) 0)))
+    (chk "ets i64 size" "2304" (ets/ets-i64-size tab))
+    (start-i64-counters me tab 12)
+    (chk "ets i64 counter hands out 1 to 768 once each" "t" (equal (s/sort-i64s (join-lists (collect 'counted 12 nil) nil)) (ints 1 768 nil)))
+    (chk "ets i64 lifetimes, the long one as asked for" "(-1 -2 t)"
+      (list (ets/ets-i64-ttl tab (i64-key 3 5)) (ets/ets-i64-ttl tab 42424242)
+        (progn (ets/ets-i64-put-ttl tab 42424242 9 600000) (lifetime-ok? (ets/ets-i64-ttl tab 42424242) 600000))))
+    (chk "ets i64 batch put" "t" (ets/ets-i64-put-many tab (lane (i64-vec-make 200 0) 0 200 nil) (lane (i64-vec-make 200 0) 0 200 t)))
+    (let ((got (or (ets/ets-i64-get-many tab (lane (i64-vec-make 220 0) 0 220 nil)) (cons (i64-vec-make 0 0) (i64-vec-make 0 0)))))
+      (chk "ets i64 batch lanes" "(200 0 7204459200)" (cons (i64-vec-len (car got)) (lane-check (car got) (cdr got) 0 0 0))))
+    (chk "ets i64 mismatched batch" "nil" (ets/ets-i64-put-many tab (i64-vec-make 3 0) (i64-vec-make 2 0)))
+    (chk "ets i64 key zero has its own storage" "(t 41 42 -1 t nil -2)"
+      (list (ets/ets-i64-put tab 0 41) (ets/ets-i64-get tab 0) (ets/ets-i64-incr tab 0 1) (ets/ets-i64-ttl tab 0)
+        (ets/ets-i64-del tab 0) (ets/ets-i64-get tab 0) (ets/ets-i64-ttl tab 0)))
+    (put-i64-brief tab 39 1500)
+    (ets/ets-i64-put-ttl tab 0 7 1500)
+    (chk "ets i64 brief entries land" "2546" (ets/ets-i64-size tab))
+    (chk "ets i64 brief entries expire" "settled" (await-i64-size tab 2506 (poll-deadline)))
+    (chk "ets i64 brief keys and key zero are gone" "(nil nil nil -2)"
+      (list (ets/ets-i64-get tab 777000) (ets/ets-i64-get tab 777038) (ets/ets-i64-get tab 0) (ets/ets-i64-ttl tab 0)))
+    (ets/ets-i64-delete-table tab)
+    (chk "ets i64 deleted table stops answering" "dead" (await-i64-dead tab (poll-deadline)))
+    (chk "ets i64 deleted table lost every key of its shards" "(2304 200 nil nil)"
+      (list (gone-i64-writers tab 12 0) (gone-i64-batch tab 0 0) (ets/ets-i64-get tab 999999999) (ets/ets-i64-get tab 42424242)))
+    (chk "ets i64 deleted table refuses work" "(nil nil nil -2 nil)"
+      (list (ets/ets-i64-size tab) (ets/ets-i64-put tab 1 1) (ets/ets-i64-get tab 1) (ets/ets-i64-ttl tab 1) (ets/ets-i64-incr tab 1 1)))))
+
+;; Every ETS phase on this schedule. The suite runs the same binary on one worker and on four.
+(def xa-cli-main () -> i64 (!io !actors !exec)
+  (print (cat "ets workers " (workers)))
+  (test-strings)
+  (test-batches)
+  (test-creator)
+  (test-i64)
+  (chk "ets leaves no mail" "none" (leftover))
+  (print "complete")
+  0)

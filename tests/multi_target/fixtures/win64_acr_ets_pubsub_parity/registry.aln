@@ -1,0 +1,118 @@
+;;; tests/multi_target/fixtures/win64_acr_ets_pubsub_parity/registry.aln -- the cluster name registry under races and crashes
+;;; The registry lives in lib/acr_cluster and needs a node listener, which the Win64 actor runtime does not have yet. This
+;;; program therefore runs on Linux at both levels and on both schedules, while the suite pins the Win64 refusal to the
+;;; known missing runtime calls. Nothing here claims a Windows registry that does not exist.
+;;; Registration is last-writer-wins, so a race for one name cannot name its winner in advance. What it can show is that
+;;; every racer was answered, the name points at one of them, and exactly one of many unregistrations takes the name away.
+;;; Sequential overwrites of a name whose owner is still alive then pin down which writer wins, which no race can.
+
+(import acr_cluster :as cluster)
+(import stress_out :only (chk workers collect leftover pause poll-deadline check-deadline await-tag await-down sum-ints))
+
+;; A service that says which one it is, and crashes when told to.
+(def- service ((id i64)) !actors
+  (recv-match
+    ((list 'who from) (progn (send from (list 'iam id)) (service id)))
+    ('crash (error "deliberate service crash"))))
+
+;; Start services k-1 down to 0 and return their pids in id order.
+(def- start-services ((k i64) acc) !actors
+  (if (fx= k 0) acc (let ((i (fx- k 1))) (start-services (fx- k 1) (cons (spawn (lambda () (service i)) nil) acc)))))
+
+;; The main name of service i and one of its aliases.
+(def- name-of ((i i64)) -> str (cat "svc-" (str i)))
+(def- alias-of ((i i64) (j i64)) -> str (cat "a" (str i) "/" (str j)))
+
+;; Which service a name points at, or -1 when the name is free.
+(def- whois (c (name str)) !actors
+  (let ((p (cluster/cluster-whereis c name)))
+    (if (null p) -1 (progn (send p (list 'who (self))) (await-tag 'iam)))))
+
+;; The service behind each name in names, in order.
+(def- who-all (c (names (list str)) acc) !actors
+  (if (null names) (reverse acc) (who-all c (cdr names) (cons (whois c (car names)) acc))))
+
+;; Main names of services lo to hi-1.
+(def- names-to ((lo i64) (hi i64) acc) -> (list str)
+  (if (fx= lo hi) (reverse acc) (names-to (fx+ lo 1) hi (cons (name-of lo) acc))))
+
+;; Every name of service i, on the front of acc.
+(def- names-of ((i i64) acc) -> (list str)
+  (append (list (name-of i) (alias-of i 0) (alias-of i 1) (alias-of i 2) (alias-of i 3)) acc))
+
+;; Register all five names of service i and report how many took.
+(def- registrar ((boss pid) c pids (i i64) (names (list str)) (ok i64)) !actors
+  (if (null names) (send boss (list 'registered ok))
+    (registrar boss c pids i (cdr names) (if (cluster/cluster-register c (car names) (nth i pids)) (fx+ ok 1) ok))))
+
+;; Start k registrars at once, one per service.
+(def- start-registrars ((boss pid) c pids (k i64)) !actors
+  (if (fx= k 0) t
+    (let ((i (fx- k 1))) (spawn (lambda () (registrar boss c pids i (names-of i nil) 0)) nil) (start-registrars boss c pids (fx- k 1)))))
+
+;; Race for one name, either claiming it for service i or taking it away, and report whether this actor did it.
+(def- racer ((boss pid) c pids (i i64) (claim bool)) !actors
+  (send boss (list 'raced (if (if claim (cluster/cluster-register c "hot" (nth i pids)) (cluster/cluster-unregister c "hot")) 1 0))))
+
+;; Start k racers on the same name at once.
+(def- start-racers ((boss pid) c pids (k i64) (claim bool)) !actors
+  (if (fx= k 0) t
+    (let ((i (fx- k 1))) (spawn (lambda () (racer boss c pids i claim)) nil) (start-racers boss c pids (fx- k 1) claim))))
+
+;; Crash the given services and wait for each death.
+(def- crash-services (pids (ids (list i64)) acc) !actors
+  (if (null ids) (reverse acc)
+    (let ((p (nth (car ids) pids))) (monitor p) (send p 'crash) (crash-services pids (cdr ids) (cons (await-down p) acc)))))
+
+;; True when every name is free.
+(def- all-free (c (names (list str))) !actors
+  (or (null names) (and (null (cluster/cluster-whereis c (car names))) (all-free c (cdr names)))))
+
+;; Wait until the registry has forgotten every name of the crashed services, but not beyond the deadline. The registry
+;; watches the pids itself, so this is its own eviction and not the boss tidying up.
+(def- await-free (c (names (list str)) (deadline i64)) (!io !actors)
+  (if (all-free c names) 'free (progn (check-deadline deadline "the crashed names to go") (pause 2) (await-free c names deadline))))
+
+;; Try ports until one is free.
+(def- start ((port i64) (tries i64)) (!net !actors !try)
+  (let ((r (xa-try (lambda () (cluster/cluster-start 7 port)))))
+    (cond ((eq (at r 0) 'ok) (at r 1)) ((fx= tries 0) (error (at r 1))) (t (start (fx+ port 13) (fx- tries 1))))))
+
+;; Concurrent registration, a race for one name, eviction after crashes, and reuse of the freed names.
+(def- run-all (c) (!io !actors)
+  (let* ((me (self)) (pids (start-services 16 nil)))
+    (start-registrars me c pids 16)
+    (chk "registry 16 registrars, 80 names" "80" (sum-ints (collect 'registered 16 nil) 0))
+    (chk "registry names point at their services" "(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)" (who-all c (names-to 0 16 nil) nil))
+    (chk "registry aliases follow the same pid" "(5 5 5 5)" (who-all c (list (alias-of 5 0) (alias-of 5 1) (alias-of 5 2) (alias-of 5 3)) nil))
+    (chk "registry a missing name" "(nil nil)" (list (cluster/cluster-whereis c "never") (cluster/cluster-unregister c "never")))
+    (start-racers me c pids 16 t)
+    (chk "registry every racer is answered" "16" (sum-ints (collect 'raced 16 nil) 0))
+    (chk "registry the raced name is one of the racers" "t" (let ((w (whois c "hot"))) (and (fx>= w 0) (fx< w 16))))
+    (start-racers me c pids 16 nil)
+    (chk "registry exactly one unregister wins" "1" (sum-ints (collect 'raced 16 nil) 0))
+    (chk "registry the raced name is free" "nil" (cluster/cluster-whereis c "hot"))
+    (chk "registry name claimed again" "(t 9)" (list (cluster/cluster-register c "hot" (nth 9 pids)) (whois c "hot")))
+    (chk "registry overwriting a live name, last writer wins" "(t 10 t 4 t 9)"
+      (list (cluster/cluster-register c "hot" (nth 10 pids)) (whois c "hot")
+        (cluster/cluster-register c "hot" (nth 4 pids)) (whois c "hot")
+        (cluster/cluster-register c "hot" (nth 9 pids)) (whois c "hot")))
+    (chk "registry services crash" "(error error error)" (crash-services pids (list 3 7 11) nil))
+    (chk "registry crashed names are evicted" "free" (await-free c (names-of 3 (names-of 7 (names-of 11 nil))) (poll-deadline)))
+    (chk "registry survivors keep their names" "(0 1 2 -1 4 5 6 -1 8 9 10 -1 12 13 14 15)" (who-all c (names-to 0 16 nil) nil))
+    (chk "registry the raced name survived" "9" (whois c "hot"))
+    (cluster/cluster-register c (name-of 3) (nth 1 pids))
+    (cluster/cluster-register c (name-of 7) (nth 2 pids))
+    (cluster/cluster-register c (name-of 11) (nth 1 pids))
+    (chk "registry freed names point at live services" "(1 2 1)" (who-all c (list (name-of 3) (name-of 7) (name-of 11)) nil))
+    (chk "registry unregister leaves the others" "(t -1 2)" (list (cluster/cluster-unregister c (name-of 3)) (whois c (name-of 3)) (whois c (name-of 7))))
+    (chk "registry nodes" "(7)" (cluster/cluster-nodes c))
+    (chk "registry stop" "t" (cluster/cluster-stop c))))
+
+;; The registry on this schedule, on a port nobody else is using.
+(def xa-cli-main () -> i64 (!io !net !actors !exec !try)
+  (print (cat "registry workers " (workers)))
+  (run-all (start (fx+ 20000 (mod (fx/ (sys-time-ns) 1000) 30000)) 80))
+  (chk "registry leaves no mail" "none" (leftover))
+  (print "complete")
+  0)

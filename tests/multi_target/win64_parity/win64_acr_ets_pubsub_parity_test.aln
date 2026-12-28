@@ -1,0 +1,143 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_acr_ets_pubsub_parity_test.aln -- ETS, pub/sub and gen-server stress prints the
+;;; same bytes on Linux and Windows x64
+;;; The actor programs in fixtures/win64_acr_ets_pubsub_parity put the sharded ETS tables, the pub/sub broker and the
+;;; gen-server under far more actors than there are workers, then check answers that were worked out outside the programs:
+;;; a shared counter has to hand out every value exactly once, forty subscribers have to get their exact event lists while
+;;; membership changes in the middle of the burst, and a queue behind a held call has to drain to a known state. Here each
+;;; program runs on one scheduler worker and on four, and the Linux -O1 transcript of a schedule is compared byte for byte
+;;; with Linux -O2 and with Windows -O1 and -O2. Each run sets ALIEN_ACR_WORKERS and repeats the same value as an
+;;; argument, which puts the schedule in the transcript.
+;;;
+;;; The name registry is the honest exception. It needs a node listener that the Win64 actor runtime does not have yet, so
+;;; its race and crash program runs on Linux at both levels and on both schedules, while both Win64 builds must refuse it
+;;; by the known missing runtime calls and write no object. The day the runtime grows a listener, that check fails and
+;;; whoever lands it moves the program into the shared list.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_acr_ets_pubsub_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a
+;;; signal. Its header has the variables, the exit codes and when a missing tool is a skip. The Linux programs and the
+;;; Win64 refusal always run, and the Windows objects are always compiled and checked.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Everything one schedule needs: the harness environment and tools, the builds of each side, and whether Windows runs.
+(struct Rig (env h/Env) (tools h/Tools) (l1 (list h/Build)) (l2 (list h/Build)) (w1 (list h/Build)) (w2 (list h/Build)) (live bool))
+
+;; Programs that run on both targets, and the Linux-only registry program beside them.
+(def- shared () -> (list str) (list "ets" "otp"))
+(def- all-names () -> (list str) (append (shared) (list "registry")))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_acr_ets_pubsub_parity")
+
+;; Actor builds of the named programs at one level and target. Win64 actor code needs CET compatibility at link time,
+;; whether the linker is lld-link itself or a wrapper that takes options after the object and the program.
+(def- actor-builds ((names (list str)) (opt str) (win bool)) -> (list h/Build)
+  (h/with-more (h/builds names opt win) (h/make-more "" (list "--acr") (list "/cetcompat") nil 0)))
+
+;; The build of name in bs. A missing one is a bug in this suite, not a skip.
+(def- build-of ((bs (list h/Build)) (name str)) -> h/Build
+  (cond ((null bs) (error (cat "no build of " name))) ((equal (h/build-name (car bs)) name) (car bs)) (t (build-of (cdr bs) name))))
+
+;; The first n of xs, and the rest.
+(def- (first-n a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+  (if (fx= n 0) (reverse acc) (first-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+(def- (rest-n a) ((xs (list a)) (n i64)) -> (list a) (if (fx= n 0) xs (rest-n (cdr xs) (fx- n 1))))
+
+;; Scheduler settings that a caller's environment must not smuggle into a run, because several of them change how much
+;; a mailbox holds or when an actor yields, and the transcripts assume the defaults.
+(def- cleared () -> (list str)
+  (list "ALIEN_ACR_BUDGET" "ALIEN_ACR_NURSERY_KB" "ALIEN_ACR_NURSERY_MAX" "ALIEN_ACR_MAX_MBOX" "ALIEN_ACR_MAX_LIVE" "ALIEN_ACR_SIM_SEED"
+        "ALIEN_ACR_DIRTY_WORKERS" "ALIEN_ACR_WORK_STEAL" "ALIEN_ACR_PIN_WORKERS" "ALIEN_ACR_RT_QOS" "ALIEN_ACR_HEAP_QUOTA_KB"
+        "ALIEN_ACR_MBOX_WATERMARK" "ALIEN_ACR_STACK_KB" "ALIEN_ACR_GUARD_PAGES" "ALIEN_ACR_TEST_HOOKS" "ALIEN_NODE_BIND"))
+
+;; Variables that unset each named setting.
+(def- cleared-vars ((names (list str))) -> h/Vars (if (null names) nil (cons (cons (car names) nil) (cleared-vars (cdr names)))))
+
+;; Variables of one run: the schedule, the cookie the registry's node needs, and the cleared settings.
+(def- run-vars ((workers str)) -> h/Vars
+  (cons (cons "ALIEN_ACR_WORKERS" workers)
+    (cons (cons "ALIEN_NODE_COOKIE" "win64-acr-ets-pubsub-parity") (cleared-vars (cleared)))))
+
+;;; The Win64 registry refusal ---------------------------------------------------------------------------
+
+;; Runtime calls of the cluster registry that the Win64 build may refuse, and no others.
+(def- node-calls () -> (list str) (list "rt_acr_node_listen" "rt_acr_node_connect"))
+
+;; True when every name is a known missing call.
+(def- known-calls? ((names (list str))) -> bool
+  (or (null names) (and (not (null (member (car names) (node-calls)))) (known-calls? (cdr names)))))
+
+;; The runtime calls a build error refuses, as the compiler lists them, or nil when the error is anything else. The list
+;; runs to the end of its line and each name has to be known, so a new missing call cannot hide behind the old ones.
+(def- refused-calls ((text str)) -> (? (list str))
+  (let* ((lead "acr-coff: unsupported Windows user target: ") (found (string-find text lead 0)))
+    (if (fx< found 0) nil
+      (let* ((start (fx+ found (len lead))) (eol (string-find text "\n" start))
+             (names (s/split-str (sub text start (if (fx< eol 0) (len text) eol)) ", ")))
+        (if (and (pairp names) (known-calls? names)) names nil)))))
+
+;; Check that each Win64 registry build failed for the missing node calls alone and wrote no object. A timeout is not a
+;; refusal, and neither is a compiler crash that happens to leave nothing behind.
+(def- check-refused ((st (list i64)) (env h/Env) (bs (list h/Build)) (rs (list any))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (rc (at (car rs) 1))
+           (text (cat (sh/read-file-or (h/file-of env b ".cc.out") "") (at (car rs) 3) (sh/read-file-or (h/file-of env b ".cc.err") "")))
+           (calls (refused-calls text))
+           (ok (and (not (fx= rc 0)) (not (fx= rc 124)) (not (fx= rc 137)) (not (null calls)) (null (sys-lstat (h/file-of env b ".obj"))))))
+      (if ok nil (print (cat "    rc=" (str rc) " " text)))
+      (check-refused (tally3-check st (cat (h/label b) " is refused for the missing node calls and writes no object") ok) env (cdr bs) (cdr rs)))))
+
+;;; Running one schedule ---------------------------------------------------------------------------------
+
+;; The same built program with the schedule as its argument. The tag stays empty, so the harness names the same files
+;; and nothing is compiled twice for the second schedule.
+(def- run-build ((b h/Build) (workers str)) -> h/Build
+  (h/make-build (h/build-name b) (h/build-opt b) (h/build-win b) (h/make-more "" (list "--acr") (list "/cetcompat") (list "--" workers) 0)))
+
+;; Compare one build's transcript with the Linux -O1 reference of the same schedule.
+(def- check-same ((st (list i64)) (env h/Env) (b h/Build) (workers str) (vars h/Vars) (runner (list str)) (want str)) -> (list i64) (!io !fs-ro !exec !try)
+  (tally3-check st (cat (h/label b) " with ALIEN_ACR_WORKERS=" workers " prints the same bytes") (h/same? want (h/output env (run-build b workers) vars runner))))
+
+;; The Windows runs of one program, when there is a linker and a runner for them.
+(def- run-windows ((st (list i64)) (rig Rig) (name str) (workers str) (want str)) -> (list i64) (!io !fs-ro !exec !try)
+  (if (or (not (rig-live rig)) (equal name "registry")) st
+    (let ((vars (append (run-vars workers) (h/wine-vars (rig-env rig) (rig-tools rig)))) (runner (list (h/tools-runner (rig-tools rig)))))
+      (check-same (check-same st (rig-env rig) (build-of (rig-w1 rig) name) workers vars runner want)
+        (rig-env rig) (build-of (rig-w2 rig) name) workers vars runner want))))
+
+;; One program on one schedule: Linux -O1 gives the known answers, Linux -O2 must match it, and so must Windows.
+;; The negative control runs on the reference, because the other transcripts have to be those same bytes. A reference that
+;; fails ends the program there, because there is nothing worth comparing the other builds with and a reference that ran
+;; out of time would otherwise cost the same wait again for every build behind it.
+(def- run-program ((st (list i64)) (rig Rig) (name str) (workers str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((env (rig-env rig)) (b (build-of (rig-l1 rig) name)) (want (h/output env (run-build b workers) (run-vars workers) nil))
+         (ok (and (h/same? want want) (h/tampered-ok want) (s/starts-with want (cat name " workers " workers "\n"))))
+         (st1 (tally3-check st (cat (h/label b) " with ALIEN_ACR_WORKERS=" workers " gives the known answers") ok)))
+    (if ok (run-windows (check-same st1 env (build-of (rig-l2 rig) name) workers (run-vars workers) nil want) rig name workers want) st1)))
+
+;; Every program on each schedule in turn, so a schedule that only one level survives still shows up.
+(def- run-schedules ((st (list i64)) (rig Rig) (workers (list str))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null workers) st
+    (run-schedules (run-program (run-program (run-program st rig "ets" (car workers)) rig "otp" (car workers)) rig "registry" (car workers))
+      rig (cdr workers))))
+
+;; Compile everything in one parallel batch, the refusal builds included, then link what can be linked and run the
+;; schedules. When a tool is missing the harness counts the skip, and the Linux and refusal checks still stand.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((l1 (actor-builds (all-names) "-O1" nil)) (l2 (actor-builds (all-names) "-O2" nil))
+         (w1 (actor-builds (shared) "-O1" t)) (w2 (actor-builds (shared) "-O2" t))
+         (refused (append (actor-builds (list "registry") "-O1" t) (actor-builds (list "registry") "-O2" t)))
+         (good (append w2 l2 w1 l1)) (all (append good refused)) (rs (h/compile-all env (fixtures) all))
+         (st1 (h/check-compiled (list 0 0 0) env good (first-n rs (len good) nil)))
+         (st2 (check-refused st1 env refused (rest-n rs (len good))))
+         (live (and (equal (h/tools-no-linker tools) "") (equal (h/tools-no-runner tools) "")))
+         (st3 (if (equal (h/tools-no-linker tools) "") (h/link-all st2 env (append w1 w2) tools) st2)))
+    (run-schedules st3 (make-rig env tools l1 l2 w1 w2 live) (list "1" "4"))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_acr_ets_pubsub_parity" (cdr (sys-argv)) 520 suite))

@@ -1,0 +1,60 @@
+;;; tests/multi_target/fixtures/win64_acr_ets_pubsub_parity/stress_out.aln -- transcript helpers for the actor stress programs
+;;; Every line names a value that was worked out outside the program, and a different value ends it. The two targets
+;;; therefore cannot pass this suite by agreeing on the same mistake.
+
+(module stress_out
+  (export chk digest-step workers await-tag await-tag-within await-down collect leftover pause poll-deadline check-deadline ints sum-ints)
+
+  ;; Print label and value, or fail when the value is not written as want. A pid never goes in, because its number varies.
+  (def (chk a) ((label str) (want str) (got a)) -> bool !io
+    (let ((g (format-sexp got)))
+      (if (equal g want) (progn (print (cat label " " g)) t)
+        (progn (print (cat "MISMATCH " label ": got " g ", want " want)) (error (cat "stress mismatch: " label))))))
+
+  ;; One step of the transcript digest. The order of the values matters, which is the point for a fanout or a cast queue.
+  (def digest-step ((h i64) (x i64)) -> i64 (mod (fx+ (fx+ (fx* h 131) x) 1000003) 1000000007))
+
+  ;; The worker count the suite asked for, repeated as an argument. An actor program cannot read its own environment on
+  ;; Windows, so the suite sets ALIEN_ACR_WORKERS and this argument from the same value and the transcript names the schedule.
+  (def workers () -> str !io
+    (let ((args (cli-args)))
+      (if (and (pairp args) (or (equal (car args) "1") (equal (car args) "4"))) (car args) (error "expected -- <workers>"))))
+
+  ;; Payload x of the next (tag x) message, or lost once ms milliseconds pass without one. A short wait can tell a
+  ;; prompt answer from an operation that only gives up at its own far longer timeout.
+  (def await-tag-within ((tag sym) (ms i64)) !actors
+    (recv-match ((list tg x) :when (eq tg tag) x) ((:after ms) 'lost)))
+
+  ;; Payload x of the next (tag x) message, or lost after 30 seconds, which then shows up in the mismatch.
+  (def await-tag ((tag sym)) !actors (await-tag-within tag 30000))
+
+  ;; Reason in the next DOWN of p, or lost after 30 seconds.
+  (def await-down ((p pid)) -> sym !actors
+    (recv-match ((list 'down q why) :when (equal q p) why) ((:after 30000) 'lost)))
+
+  ;; Payloads of the next k (tag x) messages, in the order they arrived. Callers sort them when the schedule may move them.
+  ;; The first lost report ends the program at once, because waiting for the rest would only repeat the same 30 seconds
+  ;; for every report still owed. No caller sends lost as a payload.
+  (def collect ((tag sym) (k i64) acc) !actors
+    (if (fx= k 0) (reverse acc)
+      (let ((x (await-tag tag)))
+        (if (eq x 'lost) (error (cat "timed out collecting " (str tag))) (collect tag (fx- k 1) (cons x acc))))))
+
+  ;; none when the mailbox is empty, else its first message.
+  (def leftover () !actors (recv-match (m m) ((:after 0) 'none)))
+
+  ;; Let ms milliseconds pass without taking any message.
+  (def pause ((ms i64)) -> bool !actors (recv-match ('stress-never nil) ((:after ms) t)))
+
+  ;; Time at which a poll loop that starts now has to give up: 30 seconds from now.
+  (def poll-deadline () -> i64 !io (fx+ (sys-time-ns) 30000000000))
+
+  ;; Fail once deadline has passed. what names the thing that the poll loop waits for.
+  (def check-deadline ((deadline i64) (what str)) -> bool !io
+    (if (fx> (sys-time-ns) deadline) (error (cat "timed out waiting for " what)) t))
+
+  ;; The integers from lo to hi, both included.
+  (def ints ((lo i64) (hi i64) acc) -> (list i64) (if (fx< hi lo) acc (ints lo (fx- hi 1) (cons hi acc))))
+
+  ;; Sum of a list of integers.
+  (def sum-ints ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (sum-ints (cdr xs) (+ acc (car xs))))))
