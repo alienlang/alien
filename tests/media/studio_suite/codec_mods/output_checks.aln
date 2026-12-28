@@ -1,0 +1,73 @@
+;;; tests/media/studio_suite/codec_mods/output_checks.aln -- Expected outputs of the codec end-to-end run.
+
+(module studio_suite.codec_mods.output_checks
+  (export check-paths check-codecs)
+  (import sjson :as j)
+  (import str :as s)
+  (import studio_suite.support :only (eq-outs copies native-bytes))
+  (import studio_suite.codec_mods.checks :only (check-crops check-sized check-encoders))
+
+  ;; Check the samples, metadata, thumbnails, and crops of the end-to-end run.
+  (def check-paths ((o any)) -> bool
+    (eq-outs o
+      (list
+        (cons "names" "[\"portrait-exif6.jpg\",\"alpha-sticker.png\",\"gradient-photo.webp\"]")
+        (cons "exif-raw" "[192,128,6,false]") (cons "exif-ori" "[128,192,6,true]") (cons "exif-ori-tag" "6")
+        (cons "webp" "[192,144,1,false]") (cons "sticker" "[[160,160,1,false],0,255,true]")
+        (cons "meta-none-bytes" "[0,0]")
+        (cons "meta-none" "[false,false,false,0,0,null]") (cons "imports" "[0,0]") (cons "sizes" "[true,true,true]")
+        (cons "sample-px" (cat "[\"eafe04b47b2d5f648d3f8bc2f7bfddcca48ede107be80dfe5444205850764044\","
+                               "\"0fdb82ebe1e695b9d0cba2d1714a15727e26264eb9e80ba060affa33add4069a\","
+                               "\"a2d90e20974015a93432f9e4bd6cb6175cf4ce759b95fe65bc7eb0e749907af1\"]"))
+        (cons "limits" (j/encode (cat "{\"maxWidth\":4096,\"maxHeight\":4096,\"maxPixels\":16777216,\"maxBytes\":67108864,"
+                                      "\"maxInputBytes\":16777216,\"maxOutputBytes\":67108864,\"autoOrient\":true}")))
+        (cons "thumb-default" "[[80,80,1,false],[40,40,1,false],[20,20,1,false],[64,96,6,true]]")
+        (cons "pr-exif" "[4,192,128,3,6]") (cons "pr-png" "[1,160,160,4,1]") (cons "pr-webp" "[3,192,144,3,1]")
+        (cons "meta" (cat "[true,true,false,94,94,\"<x:xmpmeta xmlns:x=\\\"adobe:ns:meta/\\\">Alien Mobile Media Studio v2 "
+                          "(EXIF-6 Portrait)</x:xmpmeta>\"]"))
+        (cons "gif" "[2,2,1,false,true,16,128,240,\"GIF 2x2 (4ch Alpha/Anim)\",\"None\",\"src (36 B)\",\"None\",\"None\",\"None\"]")
+        (cons "gif-th" (cat "[2,2,1,false,true,16,128,240,\"Full (Thumb N/A)\","
+                            "\"Thumbnail decode unsupported for this format; showing full frame\"]"))
+        (cons "gif-cr" (cat "[2,2,1,false,true,16,128,240,\"Full (ROI N/A)\","
+                            "\"Region decode supports JPEG/PNG/WebP; showing full frame\"]"))
+        (cons "bmp" "[4,4,1,false,true,40,120,200,\"BMP 4x4 (3ch)\",\"None\",\"src (102 B)\"]")
+        (cons "bmp-th" (cat "[4,4,1,false,true,40,120,200,\"Full (Thumb N/A)\","
+                            "\"Thumbnail decode unsupported for this format; showing full frame\"]"))
+        (cons "bmp-cr" (cat "[4,4,1,false,true,40,120,200,\"Full (ROI N/A)\","
+                            "\"Region decode supports JPEG/PNG/WebP; showing full frame\"]"))
+        (cons "opts" (cat "[[192,128,0],[192,128,0],[128,192,0],[128,192,0],[192,128,0],[192,128,0],[192,128,0],[192,128,0],[192,128,0],"
+                          "[192,128,0],[192,128,0],[192,128,0],[96,64,1],[96,64,1],[64,96,1],[96,64,3],[64,96,1]]"))
+        (cons "opts-bad" (copies 14 "\"RangeError\"" nil)) (cons "opts-null" "[\"TypeError\"]")
+        (cons "fb-thumb" "[2,1,[[\"thumb\",2,4,true],[\"full\",true]]]")
+        (cons "fb-thumb-raw" "[2,1,[[\"thumb\",4,2,false],[\"full\",false]]]")
+        (cons "fb-crop" "[4,1,[[\"region\",4,2,4,2],[\"full\",true]]]") (cons "fb-full" "[0,1,[[\"full\",false]]]")
+        (cons "fb-full-ao" "[0,1,[[\"full\",true]]]") (cons "fb-corrupt" "[3,[[\"thumb\",2,4,true]]]")
+        (cons "fb-corrupt-crop" "[3,[[\"region\",4,2,4,2]]]") (cons "fb-no-code" "[null,[[\"thumb\",4,2,false]]]")
+        (cons "sdk-args" (cat "[[73728,192,128,2,4,88,false],[102400,160,160,3,1,90,false],[82944,192,144,2,3,84,false],"
+                              "[3,5,3,4,3,5,2,42],27]"))
+        (cons "sdk-ids" "[1,2,3,4,1,2,3,2]")
+        (cons "icc-texts" (cat "[\"10 B\",\"20 B\",\"30 B\",\"60 B\",\"hi\",\"n (2.0 KiB)\",\"Vivid (7.3 ms)\","
+                               "\"Decode: 1.0 ms | Grade: 7.3 ms\"]"))))
+    (let ((raw "\"1 (Normal) [Raw]\",\"Detected orientation: 1 (Normal) | Applied: No\""))
+      (check-crops o "crop-jpg-" 192 128
+        (cat "\"6 (Rotate 90 CW) (Stored orientation)\","
+             "\"Detected orientation: 6 (Rotate 90 CW) | Applied: No (Stored orientation)\""))
+      (check-crops o "crop-png-" 160 160 raw) (check-crops o "crop-webp-" 192 144 raw)))
+
+  ;; Check thumbnails, crops, presets, encoders, and 5 MP frames; returns the encoder size report.
+  (def check-codecs ((o any) (xmp-len i64)) -> str
+    (check-sized o
+      (list (vec "th2" "[64,96,6,true,false]" "[\"Thumb 1/2\",\"6 (Rotate 90 CW) [Applied]\"]")
+            (vec "th4" "[32,48,6,true,false]" "[\"Thumb 1/4\"]") (vec "th8" "[16,24,6,true,false]" "[\"Thumb 1/8\"]")
+            (vec "raw-th2" "[96,64,6,false,false]" "[\"Thumb 1/2\",\"6 (Rotate 90 CW) [Raw]\"]")
+            (vec "raw-full" "[192,128,6,false,false]" "[\"Full\",\"6 (Rotate 90 CW) [Raw]\"]")
+            (vec "pth2" "[80,80,1,false,false]" "[]") (vec "pth4" "[40,40,1,false,false]" "[]")
+            (vec "pth8" "[20,20,1,false,false]" "[]")
+            (vec "wth2" "[96,72,1,false,false]" "[\"Thumb 1/2\"]")
+            (vec "big-xmp" "[8,8,1,false,false]"
+                 (cat "[\"" (s/repeat "x" 512) "...\",\"" (native-bytes xmp-len) "\",\"" (native-bytes xmp-len) "\"]"))))
+    (eq-outs o (list (cons "presets" "[6,[98304,98304,98304,98304,98304,98304]]") (cons "graded-alpha" "[0,255,false,60]")
+                     (cons "quality" "[true,true]") (cons "big-xmp-meta" (cat "[true," (str xmp-len) "]"))
+                     (cons "big-jpg" "[2560,1920,1,false]") (cons "big-png" "[[2560,1920,1,false],true]")
+                     (cons "big-grade" "19660800")))
+    (check-encoders (get o "enc") 0 (list "[137,80,78,71" "[82,73,70,70" "[82,73,70,70" "[255,216,255") nil)))

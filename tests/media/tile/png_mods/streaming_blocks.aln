@@ -1,0 +1,58 @@
+;;; tests/media/tile/png_mods/streaming_blocks.aln -- PNG streams made of many small dynamic blocks, or of fixed, dynamic and stored blocks.
+
+(module tile.png_mods.streaming_blocks
+  (export test-png-small-blocks test-png-fixed-reuse)
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_tile :as mt)
+  (import tile.helpers :only (check empty-dyn-block-bits err-text make-raw-png pack-lsb-bits png-chunk repeat-bits
+          repeat-byte repeat-str u16le u32be unwrap-ok work-lim))
+  (import tile.png_mods.common :only (fill-noise! full-frame flood-png check-charge small-block dyn-data-bits))
+
+  ;; Encoders with a small symbol buffer write a dynamic block per 1 to 2 KB (zlib memLevel 4 and 5 on noise). Region and strips read a
+  ;; picture of 21,760 such blocks at the default limits.
+  (def test-png-small-blocks () -> i64 (!io)
+    (let* ((blk (small-block (empty-dyn-block-bits) 1030))
+           (p (flood-png 0 (pack-lsb-bits (repeat-bits blk 8 nil) 0 0 (strbuf-new 2048)) 2720 8240 5599 4004 0)) (lim (mt/tile-default-limits))
+           (rg (unwrap-ok (mt/media-decode-region p 5 3990 40 14 lim) "small blocks region"))
+           (n (unwrap-ok (mt/media-decode-strips p 64 lim 0 (lambda ((a i64) (_y i64) (s mf/Frame)) -> i64 (fx+ a (u8-vec-len (mf/frame-buffer s 0))))) "small blocks strips")))
+      (check (equal (bytes-from-tvec (mf/frame-buffer rg 0) 0 560) (repeat-byte 0 560)) "small blocks region bytes")
+      (check (fx= n (fx* 5599 4004)) "small blocks strips size")
+      ;; 2,048 per block, one unit per byte in, out and unfiltered: well under a third of the limit.
+      (check (res/ok-p (mt/media-decode-region p 5 3990 40 14 (work-lim 95000000 nil))) "small blocks charge")
+      (check (equal (err-text (mt/media-decode-region p 5 3990 40 14 (work-lim 90000000 nil))) "tile: work budget exceeded") "small blocks charge, too little")))
+
+  ;; Bits of one fixed Huffman block with the literals raw[i..n), each below 144, then a length-3 match at distance 1.
+  (def- fixed-lits ((raw str) (i i64) (n i64)) -> (list i64)
+    (append '(0 1 0) (append (lit-bits raw i n nil) '(0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0))))
+
+  ;; The 8-bit fixed codes of raw[i..n) after the reversed bits acc.
+  (def- lit-bits ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc)
+      (let ((c (fx+ 48 (byte raw i))))
+        (lit-bits raw (fx+ i 1) n
+                  (append (list (fxand c 1) (fxand (fxshr c 1) 1) (fxand (fxshr c 2) 1) (fxand (fxshr c 3) 1)
+                                (fxand (fxshr c 4) 1) (fxand (fxshr c 5) 1) (fxand (fxshr c 6) 1) (fxshr c 7)) acc)))))
+
+  ;; Fixed blocks keep the loaded tables until a dynamic block replaces them. Rows made of fixed, dynamic and stored blocks
+  ;; decode to the known bytes through the direct (small), streaming (large) and standard (strips) decoders, at exact charges.
+  (def test-png-fixed-reuse () -> i64 (!io)
+    (let* ((raw (bytes-from-tvec (fill-noise! (u8-vec-make 72 0) 0 72 127 5) 0 72))
+           (r1 (cat (bytes-byte 0) (sub raw 0 23))) (r2 (sub raw 24 48)) (r3 (sub raw 48 72))
+           (with3 (lambda ((r str)) -> str (cat r (repeat-str (sub r 23 24) 3))))
+           (bits (append (fixed-lits r1 0 24) (append (fixed-lits r2 0 24)
+                         (append (dyn-data-bits (empty-dyn-block-bits)) (fixed-lits r3 0 24)))))
+           ;; Eight copies of the four blocks end on a byte boundary; with the stored block they fill one 680-byte row.
+           (row-z (cat (pack-lsb-bits (repeat-bits bits 8 nil) 0 0 (strbuf-new 1024)) (cat (bytes-byte 0) (u16le 24) (u16le 65511) r1)))
+           (row (cat (repeat-str (cat (funcall with3 r1) (funcall with3 r2) (cat (bytes-byte 0) (funcall with3 r3))) 8) r1))
+           (run (lambda ((h i64) (plain-c i64) (strips i64) (tag str)) -> i64
+                  (let* ((plain (repeat-str row h)) (n (len plain))
+                         (z (cat (bytes-byte 120) (bytes-byte 156) (repeat-str row-z h)
+                                 (cat (bytes-byte 3) (bytes-byte 0) (u32be (adler32-update 1 plain 0 n)))))
+                         (p (make-raw-png 679 h 8 0 0 (list (png-chunk "IDAT" z)))) (f (full-frame p tag)))
+                    (check (equal (bytes-from-tvec (mf/frame-buffer f 0) 0 (fx* 679 h)) (repeat-str (sub row 1 680) h)) (cat tag " bytes"))
+                    ;; Per four blocks 512 + 512 + 20,864 + 2,048; the very first builds; the last dynamic one needs 60,928.
+                    (check-charge tag p (fx+ (fx* (fx* 8 h) 23936) (fx+ 20480 (fx- 60928 23424))) plain-c strips)))))
+      (check (fx= (len row) 680) "fixed reuse row length")
+      (run 100 20965376 3209017 "fixed reuse, direct")
+      (run 800 167550976 25657317 "fixed reuse, streaming"))))

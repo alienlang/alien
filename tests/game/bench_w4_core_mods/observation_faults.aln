@@ -1,0 +1,86 @@
+;;; tests/game/bench_w4_core_mods/observation_faults.aln -- Malformed, mismatched and out-of-range worker observations.
+
+(module bench_w4_core_mods.observation_faults
+  (import result :as res)
+  (import bench_w4_core_mods.common :only (err-has? expect))
+  (import bench_w4_core_mods.observation_fixtures :only (arm-json worker-json parse-and-build))
+  (export check-faults)
+
+  ;; Checks the error of every planted worker fault, then a finite speedup too large for fixed notation.
+  (def check-faults () -> bool
+    (let* ((a1 (arm-json "8.0" "100.0"))
+           (a1-fast (arm-json "0.001" "100.0"))
+           (a1-huge (arm-json "1e308" "100.0"))
+           (a2-nd (arm-json "8.0,8.0" "100.0,100.0000001"))
+           (a2-zsign (arm-json "8.0,8.0" "0.0,-0.0"))
+           (a2-ok (arm-json "8.0,8.0" "100.0,100.0")))
+      (and
+        ;; Planted fault mutant killers on parse-observation & build-report.
+        (expect (err-has? (parse-and-build 0 10 1 "{bad") "malformed JSON") "malformed JSON")
+        (expect (err-has? (parse-and-build 0 10 1 "[]") "not a JSON object") "non-object JSON")
+        (expect (err-has? (parse-and-build 0 10 1 "{\"runtime\":\"Node v1\",\"runtime\":\"Node v1\"}") "malformed JSON")
+          "duplicate JSON key")
+        (expect (err-has? (parse-and-build 0 10 1 (cat "{\"extra\":1,\"runtime\":\"Node v24.0.0\",\"warmup\":0,"
+                                                       "\"ticks\":10,\"runs\":1,\"alien_g1\":" a1 ",\"js_g1\":" a1
+                                                       ",\"alien_g2\":" a1 ",\"js_g2\":" a1 "}"))
+                          "unknown member")
+          "unknown top-level key")
+        (expect (err-has? (parse-and-build 0 10 1
+                            (worker-json "\"Node v24.0.0\"" "0" "10" "1"
+                              "{\"samples\":[8.0],\"checksums\":[100.0],\"extra\":1}" a1 a1 a1))
+                          "unknown member")
+          "unknown arm key")
+        (expect (err-has? (parse-and-build 0 10 1 (worker-json "\"Node v24.0.0\"" "0" "10" "1" "123" a1 a1 a1))
+                          "not an object")
+          "non-object arm")
+        (expect (err-has? (parse-and-build 0 10 1 (worker-json "\"Python 3.12\"" "0" "10" "1" a1 a1 a1 a1))
+                          "invalid runtime")
+          "foreign runtime")
+        (expect (err-has? (parse-and-build 0 10 1 (worker-json "\"Node foo\"" "0" "10" "1" a1 a1 a1 a1))
+                          "invalid runtime")
+          "Node non-version runtime")
+        (expect (err-has? (parse-and-build 0 10 1 (worker-json "\"Bun \"" "0" "10" "1" a1 a1 a1 a1))
+                          "invalid runtime")
+          "Bun empty version")
+        (expect (err-has? (parse-and-build 0 10 1 (worker-json "\"Node v24\\n\"" "0" "10" "1" a1 a1 a1 a1))
+                          "invalid runtime")
+          "runtime control byte")
+        (expect (err-has? (parse-and-build 20 10 1 (worker-json "\"Node v24.0.0\"" "0" "10" "1" a1 a1 a1 a1))
+                          "invalid warmup")
+          "mismatched warmup")
+        (expect (err-has? (parse-and-build 0 300 1 (worker-json "\"Node v24.0.0\"" "0" "10" "1" a1 a1 a1 a1))
+                          "invalid ticks")
+          "mismatched ticks")
+        (expect (err-has? (parse-and-build 0 10 2 (worker-json "\"Node v24.0.0\"" "0" "10" "1" a1 a1 a1 a1))
+                          "invalid runs")
+          "mismatched runs")
+        (expect (err-has? (parse-and-build 0 10 2 (worker-json "\"Node v24.0.0\"" "0" "10" "2" a1 a2-ok a2-ok a2-ok))
+                          "expected 2 samples")
+          "wrong sample count")
+        (expect (err-has? (parse-and-build 0 10 2 (worker-json "\"Node v24.0.0\"" "0" "10" "2"
+                                                    (arm-json "8.0,8.0" "100.0") a2-ok a2-ok a2-ok))
+                          "expected 2 checksums")
+          "wrong checksum count")
+        (expect (err-has? (parse-and-build 0 10 1 (worker-json "\"Node v24.0.0\"" "0" "10" "1"
+                                                    (arm-json "-1.5" "100.0") a1 a1 a1))
+                          "samples[0]")
+          "negative sample")
+        (expect (err-has? (parse-and-build 0 10 1 (worker-json "\"Node v24.0.0\"" "0" "10" "1"
+                                                    (arm-json "-0.0001" "100.0") a1 a1 a1))
+                          "samples[0]")
+          "small negative sample")
+        (expect (err-has? (parse-and-build 0 10 2 (worker-json "\"Node v24.0.0\"" "0" "10" "2" a2-nd a2-ok a2-ok a2-ok))
+                          "non-deterministic")
+          "non-deterministic checksum")
+        (expect (err-has? (parse-and-build 0 10 2 (worker-json "\"Node v24.0.0\"" "0" "10" "2" a2-zsign a2-ok a2-ok a2-ok))
+                          "non-deterministic")
+          "0.0 vs -0.0 bit-identity checksum killer")
+        (expect (err-has? (parse-and-build 0 1 1 (worker-json "\"Node v24.0.0\"" "0" "1" "1" a1-huge a1 a1 a1))
+                          "invalid us_per_tick")
+          "overflow us_per_tick")
+        (match (parse-and-build 0 10 1 (worker-json "\"Node v24.0.0\"" "0" "10" "1" a1-fast
+                                         (arm-json "1e20" "100.0") a1 a1))
+          ((res/Err e) (expect nil (cat "large finite speedup should succeed: " e)))
+          ((res/Ok txt)
+           (expect (fx>= (string-find txt "\"speedup_alien_vs_js\": 1e+23" 0) 0)
+             (cat "large finite speedup scientific formatting:\n" txt))))))))

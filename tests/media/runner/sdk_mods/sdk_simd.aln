@@ -1,0 +1,92 @@
+;;; tests/media/runner/sdk_mods/sdk_simd.aln -- R4 and R5 dispatch and sandbox matrices, the pool-cap matrix, and codec dispatch parity.
+
+(module runner.sdk_mods.sdk_simd
+  (import codec_parity_driver :as dispatch)
+  (import sh :as sh)
+  (import runner.support :only (timeout-path terminal-record show build build-quiet))
+  (import runner.sdk_mods.dispatch :only (r4-env-run r4-sandbox-probe-src r5-env-run r5-sandbox-probe-src r5-cap-step))
+  (export r4-env-and-sandbox-check r5-env-and-sandbox-check r5-pool-cap-matrix-check codec-dispatch-check)
+
+  ;; Runs R4 dispatch parity across AVX2 (default), SSSE3 (ALIEN_NO_HW_MEDIA=2), and scalar (ALIEN_NO_HW_MEDIA=1),
+  ;; plus --sandbox mode-2 immutability and metered tap-descriptor fuel checks. Returns (failures skips).
+  (def r4-env-and-sandbox-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((wdir (sh/path-join tmp "r4env"))
+           (_ (sh/mkdir-p wdir))
+           (bin (sh/path-join wdir "r4_simd_env"))
+           (sb-src (sh/path-join wdir "r4_sb_probe.aln"))
+           (_ (write-file sb-src (r4-sandbox-probe-src)))
+           (b (build-quiet alien (list "-O2") "tests/media/r4_simd_test.aln" bin "180")))
+      (if (fx> (len (nth 0 b)) 0)
+        (progn (print (cat "[FAIL] r4 env/sandbox build: " (nth 0 b))) (show (nth 1 b) (nth 2 b)) (list 1 0))
+        (let* ((d0 (r4-env-run bin ""))
+               (d2 (r4-env-run bin "2"))
+               (d1 (r4-env-run bin "1"))
+               (sb-ok (sh/exec-cmd (list (timeout-path) "120" alien "--jit-aln" sb-src "--sandbox"
+                                         "--max-steps" "500000" "--max-bytes" "16777216" "--run" "main-sb-ok") ""))
+               (sb-fuel (sh/exec-cmd (list (timeout-path) "120" alien "--jit-aln" sb-src "--sandbox"
+                                           "--max-steps" "50" "--max-bytes" "16777216" "--run" "main-sb-fuel") "")))
+          (cond
+            ((or (fx= (len d0) 0) (fx= (len d2) 0) (fx= (len d1) 0)) (list 1 0))
+            ((or (not (equal d0 d2)) (not (equal d0 d1)))
+             (progn (print (cat "[FAIL] r4_simd_test dispatch digest mismatch: avx2=" d0 " ssse3=" d2 " scalar=" d1)) (list 1 0)))
+            ((not (and (= (at sb-ok 0) 0) (equal (terminal-record (at sb-ok 1)) "R4_SB_OK")))
+             (progn (print (cat "[FAIL] r4_simd_test --sandbox main-sb-ok (rc=" (str (at sb-ok 0)) ")"))
+                    (show (at sb-ok 1) (at sb-ok 2)) (list 1 0)))
+            ((= (at sb-fuel 0) 0)
+             (progn (print "[FAIL] r4_simd_test --sandbox main-sb-fuel unexpectedly succeeded under --max-steps 50")
+                    (show (at sb-fuel 1) (at sb-fuel 2)) (list 1 0)))
+            (t (progn (print (cat "[PASS] r4_simd_test dispatch + sandbox: avx2==ssse3==scalar " d0 " + mode-2 immutability & fuel"))
+                      (list 0 0))))))))
+
+  ;; Runs R5 dispatch parity across AVX2 (default), SSSE3 (ALIEN_NO_HW_MEDIA=2), and scalar (ALIEN_NO_HW_MEDIA=1),
+  ;; plus --sandbox mode-2 immutability and 1080p fuel exhaustion checks. Returns (failures skips).
+  (def r5-env-and-sandbox-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((wdir (sh/path-join tmp "r5simdenv"))
+           (_ (sh/mkdir-p wdir))
+           (bin (sh/path-join wdir "r5_simd_env"))
+           (sb-src (sh/path-join wdir "r5_sb_probe.aln"))
+           (_ (write-file sb-src (r5-sandbox-probe-src)))
+           (b (build-quiet alien (list "-O2") "tests/media/r5_simd_test.aln" bin "180")))
+      (if (fx> (len (nth 0 b)) 0)
+        (progn (print (cat "[FAIL] r5 env/sandbox build: " (nth 0 b))) (show (nth 1 b) (nth 2 b)) (list 1 0))
+        (let* ((d0 (r5-env-run bin ""))
+               (d2 (r5-env-run bin "2"))
+               (d1 (r5-env-run bin "1"))
+               (sb-ok (sh/exec-cmd (list (timeout-path) "120" alien "--jit-aln" sb-src "--sandbox"
+                                         "--max-steps" "500000" "--max-bytes" "16777216" "--run" "main-sb-ok") ""))
+               (sb-fuel (sh/exec-cmd (list (timeout-path) "120" alien "--jit-aln" sb-src "--sandbox"
+                                           "--max-steps" "50" "--max-bytes" "16777216" "--run" "main-sb-fuel") "")))
+          (cond
+            ((or (fx= (len d0) 0) (fx= (len d2) 0) (fx= (len d1) 0)) (list 1 0))
+            ((or (not (equal d0 d2)) (not (equal d0 d1)))
+             (progn (print (cat "[FAIL] r5_simd_test dispatch digest mismatch: avx2=" d0 " ssse3=" d2 " scalar=" d1)) (list 1 0)))
+            ((not (and (= (at sb-ok 0) 0) (equal (terminal-record (at sb-ok 1)) "R5_SB_OK")))
+             (progn (print (cat "[FAIL] r5_simd_test --sandbox main-sb-ok (rc=" (str (at sb-ok 0)) ")"))
+                    (show (at sb-ok 1) (at sb-ok 2)) (list 1 0)))
+            ((= (at sb-fuel 0) 0)
+             (progn (print "[FAIL] r5_simd_test --sandbox main-sb-fuel unexpectedly succeeded under --max-steps 50")
+                    (show (at sb-fuel 1) (at sb-fuel 2)) (list 1 0)))
+            (t (progn (print (cat "[PASS] r5_simd_test dispatch + sandbox: avx2==ssse3==scalar " d0 " + mode-2 immutability & fuel"))
+                      (list 0 0))))))))
+
+  ;; Runs R5 ALIEN_POOL_MAX_WORKERS matrix across 7 settings in isolated child processes. Returns (failures skips).
+  (def r5-pool-cap-matrix-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((wdir (sh/path-join tmp "r5env"))
+           (_ (sh/mkdir-p wdir))
+           (bin (sh/path-join wdir "r5_pool_cap_env"))
+           (b (build-quiet alien (list "-O2") "tests/media/r5_pool_cap_test.aln" bin "180")))
+      (if (fx> (len (nth 0 b)) 0)
+        (progn (print (cat "[FAIL] r5 env matrix build: " (nth 0 b))) (show (nth 1 b) (nth 2 b)) (list 1 0))
+        (let* ((cases (list (list "1" "1") (list "2" "2") (list "4" "4")
+                            (list "0" "1") (list "-1" "1") (list "abc" "1") (list "999999999999999999999" "1")))
+               (res (r5-cap-step bin cases "" "" 0 0)))
+          (if (= (nth 0 res) 0)
+            (progn (print "[PASS] r5_pool_cap_test env matrix: 7 settings verified (fail-closed=1, cap<=2, cap<=4, identical sum/fut)") res)
+            res)))))
+
+  ;; Build the strict codec probe once and reuse it for all dispatch masks.
+  (def codec-dispatch-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let ((bin (sh/path-join tmp "codec-parity")))
+      (if (fx= (build alien "codec dispatch parity" (list "-O2" "--verify-ir") "tests/media/codec_parity_test.aln" bin "240") 0)
+        (dispatch/check (timeout-path) bin)
+        (list 1 0)))))
