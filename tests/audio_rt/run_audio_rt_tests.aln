@@ -137,16 +137,30 @@
       (last-nonempty-line (cdr lines) (if (equal tline "") last tline)))))
 
 ;; Why a suite failed (exit status, [FAIL] lines, or a `main` result other than 0), or "" when it passed.
+;; A pure suite fails on [FAIL] anywhere in either stream, even inside a detail line at exit 0, because
+;; run_pkg_test.aln judged the same suites that way and testkit's fail-lines only sees a line that opens
+;; with it. Effect suites keep the fail-lines rule, since they print captured tool output of their own.
 (def- check-output ((name str) (rc i64) (out str) (err str)) -> str
   (let* ((fail-lines (tk/fail-lines (cat out "\n" err)))
          (cli (not (null (member name (cli-suites)))))
+         (pure (null (member name (effect-suites))))
          (last (last-nonempty-line (s/split-lines out) "")))
     (cond
       ((or (fx= rc 124) (fx= rc 137)) (cat "timeout or killed (exit " (str rc) ")"))
       ((not (fx= rc 0)) (cat "exit " (str rc)))
       ((not (null fail-lines)) (cat "reported failure: " (car fail-lines)))
+      ((and pure (s/contains (cat out "\n" err) "[FAIL]")) "reported failure: [FAIL] in pure suite output")
       ((and (not cli) (not (equal last "0"))) (cat "main returned " (if (equal last "") "nothing" last)))
       (t ""))))
+
+;; True when check-output still rejects a pure suite that buries [FAIL] in a detail line at exit 0, in
+;; either stream, while passing a clean pure suite. The runner checks this before it runs anything, so
+;; the strict rule can't quietly go back to the fail-lines-only one.
+(def- check-output-selftest () -> bool
+  (let ((pure (car (pure-suites))))
+    (and (fx> (len (check-output pure 0 "case detail [FAIL] unexpected\n0\n" "")) 0)
+         (fx> (len (check-output pure 0 "0\n" "case detail [FAIL] unexpected\n")) 0)
+         (equal (check-output pure 0 "0\n" "") ""))))
 
 ;; Print every child skip line (each starts with its [SKIP] tag) with the suite it came from.
 (def- print-skips ((name str) (skips (list str))) -> i64 !io
@@ -640,6 +654,8 @@
          (orphans (unlisted (car listing) nil))
          (gone (missing root (append (suites) (plugin-shim-support-files)) nil)))
     (cond
+      ((not (check-output-selftest))
+       (progn (print-err "[FAIL] audio_rt: a pure suite printing [FAIL] at exit 0 must fail") 1))
       ((fx> (tt/report "audio_rt: tests/audio_rt" (cdr listing)) 0) 1)
       ((not (null orphans)) (progn (print-err (cat "[FAIL] audio_rt: suite not in the manifest: " (car orphans))) 1))
       ((not (null gone)) (progn (print-err (cat "[FAIL] audio_rt: manifest file is missing: " (car gone))) 1))
