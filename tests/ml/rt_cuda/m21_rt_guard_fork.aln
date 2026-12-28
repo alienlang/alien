@@ -15,13 +15,12 @@
   (extern-c x-readdir "readdir" ((d c-ptr)) -> c-ptr)
   (extern-c x-closedir "closedir" ((d c-ptr)) -> i32)
   (extern-c x-recv "recv" ((fd i32) (buf c-ptr) (n u64) (fl i32)) -> i64)
-  (extern-c x-was-reset "c6b_lock_was_reset" ((m c-ptr)) -> void)
-  (extern-c x-wire "c6b_wire_cell" () -> c-ptr)
+  (extern-c x-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
 
   ;; Child body: 0 when mutex m, which the parent held when held, is free again and the runtime refuses a new session because a
   ;; call may have been cut off.
   (def- refused! ((m int) (held bool)) -> i64 (!io !ffi)
-    (if held (x-was-reset m) nil)
+    (if held (lock-was-reset! m) nil)
     (if (not (= (x-mutex-trylock m) 0))
       2
       (progn
@@ -130,7 +129,7 @@
   ;; The child forgets every table and flag that pointed into the inherited sessions, and this thread's registry owner.
   (def guard-fork-forget! () -> any (!io !ffi)
     (let* ((st (ffi-create "cpu" 1)) (nms (forgotten)) (b (scratch! (* 64 (length nms)) "saved globals"))
-           (own (owner-get)) (wire (x-wire)) (was (ffi-read-u64 wire 0)))
+           (own (owner-get)) (wire (tls-addr "g_wire_st")) (was (ffi-read-u64 wire 0)))
       (check! (not (= st 0)) "fork-state: create for the inherited tables")
       (swap-each! nms b nil)
       (owner-set! 1)
@@ -177,7 +176,7 @@
 
   ;; Device and inode of descriptor fd, or nil when it is not open. b holds a struct stat.
   (def- fd-id ((fd i64) (b int)) -> (? (pair int int)) (!io !ffi)
-    (if (= (call-c-fn (c-fn (i32 c-ptr) -> i32) (cfn "fstat") fd b) 0)
+    (if (= (x-fstat fd b) 0)
       (cons (fget b "struct stat.st_dev") (fget b "struct stat.st_ino"))
       nil))
 

@@ -1,0 +1,49 @@
+;;; tests/ml/w31_pure_drivers/bridge_access_selftest.aln
+;;; Checks bridge_access.aln against the linked c_bridge.als with a table of its own: values of 2^60 and more, such as ARM64
+;;; addresses with a tag in the top byte, are read whole, and only a name that the table lacks counts as missing.
+;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln links and runs it.
+;;; Usage: bridge_access_selftest <table file> [<name>], where the second form looks up name, which must end the process with 97.
+
+(import bridge_access :as ba)
+
+(extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+
+;; Raises unless got is want.
+(def- same! ((label str) (got int) (want int)) -> bool
+  (if (= got want) t (error (cat "bridge access selftest: " label " is " (str got) ", expected " (str want)))))
+
+;; A heap address as Android hands it out, and the largest value that is no sentinel.
+(def- tagged () -> int 12970367056329244672)
+(def- last-value () -> int 18446744073709551614)
+
+;; Table entries, sorted by name. "R.p" is a field at offset 8 of 8 bytes.
+(def- entries () -> (list (pair str int))
+  (list (cons "&tagged" (tagged)) (cons "R.p" 8) (cons "R.p#" 8) (cons "edge" 1152921504606846976) (cons "last" (last-value)) (cons "small" 42)))
+
+;; Entries as bridge_table.aln writes them: value, offset of the name and kind 0 each, then the names, which start at off.
+(def- encode ((es (list (pair str int))) (off i64) (rows str) (names str)) -> str
+  (if (null es) (cat rows names)
+    (let ((nm (car (car es))))
+      (encode (cdr es) (fx+ off (fx+ (len nm) 1)) (cat rows (bytes-u64 (cdr (car es))) (bytes-u32 off) (bytes-u32 0)) (cat names nm (bytes-byte 0))))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !ffi !fs !fs-ro)
+  (let* ((path (nth 1 (sys-argv))) (n (length (entries))))
+    (write-file path (cat (bytes-u64 n) (bytes-u64 0) (encode (entries) (fx+ 16 (fx* 16 n)) "" "")))
+    (same! "the number of entries" (ba/bridge-load! path) n)
+    (if (fx> (length (sys-argv)) 2)
+      (progn (print (str (ba/k-small (nth 2 (sys-argv))))) 0)
+      (let ((obj (x-calloc 2 8)))
+        (same! "a tagged address" (ba/addr "tagged") (tagged))
+        (same! "2^60" (ba/k "edge") 1152921504606846976)
+        (same! "2^64 - 2" (ba/k "last") (last-value))
+        (same! "a small constant" (ba/k-small "small") 42)
+        (ba/fld! obj "R.p" (tagged))
+        (same! "a tagged pointer in a field" (ba/fld obj "R.p") (tagged))
+        (ba/fld! obj "R.p" -1)
+        (same! "a field of ones" (ba/fld obj "R.p") 18446744073709551615)
+        (same! "the bytes before the field" (ba/rd obj 8) 0)
+        (x-free obj)
+        (print "BRIDGE_ACCESS_SELFTEST_OK")
+        0))))

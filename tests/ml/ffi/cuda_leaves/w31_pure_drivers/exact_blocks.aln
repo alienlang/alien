@@ -1,0 +1,44 @@
+;;; tests/ml/ffi/cuda_leaves/w31_pure_drivers/exact_blocks.aln
+;;; Native buffers and check lines of a leaf driver. Each buffer is a heap block of its own, exactly as long as the length the leaf is told, so Memcheck reports the first byte
+;;; read or written past it. An output block stays undefined until the leaf writes it.
+
+(module exact_blocks
+  (export chk! raw zeros text i64s patch! wd wd! rd32 wr32! fill! same? drop!)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+  ;; Fails closed when an allocation failed.
+  (def- got ((p int)) -> int (if (= p 0) (error "W9D CABI FAIL: out of memory") p))
+  ;; An undefined block of n bytes.
+  (def raw ((n i64)) -> int !ffi (got (c-malloc n)))
+  ;; A zeroed block of n bytes.
+  (def zeros ((n i64)) -> int !ffi (got (c-calloc 1 n)))
+  ;; A block holding exactly the bytes of s, without a terminator.
+  (def text ((s str)) -> int !ffi (let ((p (raw (len s)))) (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) nil) p))
+  ;; Frees blocks.
+  (def drop! ((ps (list int))) -> bool !ffi (if (null ps) t (progn (c-free (car ps)) (drop! (cdr ps)))))
+
+  ;; Reads signed word i of p.
+  (def wd ((p int) (i i64)) -> int !ffi (ffi-read-i64 p (fx* i 8)))
+  ;; Writes word i of p; v may be written as signed or unsigned.
+  (def wd! ((p int) (i i64) (v int)) -> bool !ffi (ffi-write-u64 p (fx* i 8) (if (< v 0) (+ v 18446744073709551616) v)) t)
+  ;; Writes vs from word i of p.
+  (def patch! ((p int) (i i64) (vs (list int))) -> bool !ffi (if (null vs) t (progn (wd! p i (car vs)) (patch! p (fx+ i 1) (cdr vs)))))
+  ;; A block of 64-bit words.
+  (def i64s ((vs (list int))) -> int !ffi (let ((p (raw (fx* 8 (len vs))))) (patch! p 0 vs) p))
+  ;; Reads signed 32-bit element i of p.
+  (def rd32 ((p int) (i i64)) -> i64 !ffi (ffi-read-i32 p (fx* i 4)))
+  ;; Writes 32-bit element i of p.
+  (def wr32! ((p int) (i i64) (v i64)) -> bool !ffi (ffi-write-i32 p (fx* i 4) v) t)
+  ;; Fills n bytes with v.
+  (def fill! ((p int) (v i64) (n i64)) -> int !ffi (c-memset p v n))
+  ;; True when n bytes are equal.
+  (def same? ((a int) (b int) (n i64)) -> bool !ffi (= (c-memcmp a b n) 0))
+
+  ;; One check: aborts the driver when ok is false. The runner counts the printed lines.
+  (def chk! ((what str) (ok bool)) -> bool !io
+    (if ok (progn (print (cat "[ok] " what)) t) (error (cat "W9D CABI FAIL: " what)))))

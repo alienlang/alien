@@ -1,0 +1,105 @@
+;;; tests/ml/recsys_perf/dcn_dlrm/w31_pure_drivers/dcn_wide_driver.aln
+;;; Runs the wide DCN kernels (lib/ml/cuda_rank_mods/cuda_dcn_tc_wide.aln, cuda_dcn_tc_dw.aln) on GPU 0 through the CUDA Driver API:
+;;; parity with double-precision references, guard elements, misaligned fallbacks, and one process per trap case.
+;;; Usage: dcn_wide_driver <dir of .ptx files> [--sanitize]   exit 0 pass, 1 failure, 77 no usable GPU
+;;;        dcn_wide_driver --trap <dir> <kind> <kernel> <mode>
+
+(import cuda_driver_api)
+(import dcn_parity)
+(import dcn_traps)
+(import sh :as sh)
+
+;; True when every test returned true; all of them run.
+(def- all-true? ((rs (list bool))) -> bool (if (null rs) t (and (car rs) (all-true? (cdr rs)))))
+
+;; Forward kernels over tile-aligned, odd and tiny shapes, both layouts, both types, the training variant, and 2-byte misalignment.
+(def- forward-tests! ((c Cu) (dir str)) -> bool (!io !ffi !fs-ro)
+  (let ((bf (lambda ((m i64) (n i64) (k i64) (mis bool)) -> bool (forward-ok? c dir "alien_dcn_tc_wide_fwd_bf16_nk_bf32" 0 t nil nil m n k mis))))
+    (all-true?
+      (list
+        (bf 1 128 128 nil) (bf 7 13 19 nil) (bf 64 128 32 nil) (bf 64 128 64 nil) (bf 129 136 40 nil) (bf 128 128 128 nil) (bf 128 128 128 t)
+        (forward-ok? c dir "alien_dcn_tc_wide_fwd_bf16_kn_bbf16" 0 nil t nil 130 136 40 nil)
+        (forward-ok? c dir "alien_dcn_tc_wide_fwd_f16_nk_bf16" 1 t t nil 256 256 256 nil)
+        (forward-ok? c dir "alien_dcn_tc_wide_fwd_train_bf16_nk_bf32" 0 t nil t 129 136 40 nil)
+        (forward-ok? c dir "alien_dcn_tc_wide_fwd_train_bf16_nk_bf32" 0 t nil t 128 128 128 t)
+        (forward-ok? c dir "alien_dcn_tc_wide_fwd_train_f16_kn_bf32" 1 nil nil t 130 128 128 nil)))))
+
+;; Gradient kernels.
+(def- backward-tests! ((c Cu) (dir str)) -> bool (!io !ffi !fs-ro)
+  (let ((run (lambda ((suffix str) (half i64) (nk bool) (wg bool) (m i64) (n i64) (k i64) (mis bool)) -> bool
+               (backward-ok? c dir (cat "alien_dcn_tc_wide_bwd_dx_prep_" suffix) half nk wg m n k mis))))
+    (all-true?
+      (list
+        (run "bf16_nk" 0 t t 100 160 128 nil) (run "bf16_nk" 0 t t 128 128 128 nil) (run "bf16_nk" 0 t t 128 128 128 t)
+        (run "bf16_nk_nog" 0 t nil 72 520 128 nil) (run "bf16_kn" 0 nil t 100 160 128 nil) (run "bf16_kn_nog" 0 nil nil 129 136 40 nil)
+        (run "f16_nk" 1 t t 100 160 128 nil) (run "f16_nk" 1 t t 128 128 128 t) (run "f16_nk_nog" 1 t nil 72 520 128 nil)
+        (run "f16_kn" 1 nil t 128 128 128 nil) (run "f16_kn_nog" 1 nil nil 100 160 128 nil)))))
+
+;; Clearing and fused f32 kernels.
+(def- aux-tests! ((c Cu) (dir str)) -> bool (!io !ffi !fs-ro)
+  (all-true?
+    (list
+      (zero-ok? c dir 4 512 nil) (zero-ok? c dir 4 131 nil) (zero-ok? c dir 4 512 t) (zero-ok? c dir 4 1300 nil) (zero-ok? c dir 4 1300 t)
+      (zero-ok? c dir 1 512 nil) (zero-ok? c dir 1 131 t) (zero-ok? c dir 1 1300 nil)
+      (f32-forward-ok? c dir 128 128 128 nil) (f32-forward-ok? c dir 131 136 40 nil) (f32-forward-ok? c dir 128 128 64 t))))
+
+;; Weight-gradient kernels; the largest four-layer case is left out under a sanitizer.
+(def- weight-tests! ((c Cu) (dir str) (san bool)) -> bool (!io !ffi !fs-ro)
+  (all-true?
+    (list
+      (weight-ok? c dir 0 128 128 256 1 nil) (weight-ok? c dir 0 128 128 512 4 nil) (weight-ok? c dir 1 128 128 512 4 nil)
+      (weight-ok? c dir 1 128 128 256 4 t) (weight-ok? c dir 0 131 135 133 3 nil) (weight-ok? c dir 0 512 512 4096 3 nil)
+      (weight-ok? c dir 1 512 512 4096 3 nil) (weight-ok? c dir 0 512 512 2000 2 nil) (weight-ok? c dir 1 512 512 2000 2 nil)
+      (weight4-ok? c dir 0 128 128 512 4) (weight4-ok? c dir 1 128 128 512 4) (weight4-ok? c dir 0 128 128 640 2) (weight4-ok? c dir 1 128 128 640 2)
+      (or san (weight4-ok? c dir 0 512 512 1024 2)) (or san (weight4-ok? c dir 1 512 512 1024 2)))))
+
+;; Trap cases (kind kernel modes...): 89 bad launches and 12 good ones.
+(def- trap-cases () -> (list (list any))
+  (list
+    (list "forward" "alien_dcn_tc_wide_fwd_bf16_nk_bf32" 0 1 2 3 4 5 6 7 8 9 10 12 13 14)
+    (list "train" "alien_dcn_tc_wide_fwd_train_bf16_nk_bf32" 0 11)
+    (list "forward" "alien_dcn_tc_wide_fwd_bf16_nk_bf32" 0)
+    (list "gradient" "alien_dcn_tc_wide_bwd_dx_prep_bf16_nk" 0 1 2 3 4 5 6 7 8)
+    (list "gradient-nog" "alien_dcn_tc_wide_bwd_dx_prep_bf16_nk_nog" 0 1 2 3 4 6)
+    (list "f32" "alien_dcn_f32_fused_fwd_nk" 0 1 2 3 4 5 6 7 8 9 10 11 12)
+    (list "zero4" "alien_dcn_tc_wide_zero_db4" 0 1 2 3 4 5 6 7 8 9 10)
+    (list "zero1" "alien_dcn_tc_wide_zero_db1" 0 1 2 3 5 6 7)
+    (list "weight" "alien_dcn_tc_wide_bwd_dw_bf16" 0 1 2 3 4 5 6 7 8 9 10 11 12)
+    (list "reduce" "alien_dcn_tc_wide_bwd_dw_red_bf16" 0 1 2 3 4 5 6 7)
+    (list "weight4" "alien_dcn_tc_wide_bwd_dw4_bf16" 0 1 2 3 4 5 6 7 8 9)
+    (list "reduce4" "alien_dcn_tc_wide_bwd_dw_red4_bf16" 0 1 2 3 4 5 6)))
+
+;; Runs each mode in a process of its own; every one must exit 0.
+(def- modes-ok? ((self str) (dir str) (kind str) (nm str) (modes (list any))) -> bool (!io !fs-ro !exec)
+  (if (null modes) t
+    (let* ((r (sh/exec-cmd (list self "--trap" dir kind nm (str (car modes))) "")) (good (= (at r 0) 0)))
+      (if good nil (say-err (cat "FAIL trap " kind " mode=" (str (car modes)) " rc=" (str (at r 0)) ": " (at r 1) (at r 2))))
+      (let ((rest (modes-ok? self dir kind nm (cdr modes)))) (and good rest)))))
+
+;; Runs every trap case.
+(def- traps-ok? ((self str) (dir str) (cases (list (list any)))) -> bool (!io !fs-ro !exec)
+  (if (null cases) t
+    (let* ((x (car cases)) (a (modes-ok? self dir (str (at x 0)) (str (at x 1)) (cdr (cdr x)))) (b (traps-ok? self dir (cdr cases)))) (and a b))))
+
+;; Every test on the GPU of context ctx, then the trap cases unless a sanitizer watches or a test failed.
+(def- run-all! ((c Cu) (ctx int) (self str) (dir str) (san bool)) -> i64 (!io !ffi !fs-ro !exec)
+  (let* ((rs (list (forward-tests! c dir) (backward-tests! c dir) (aux-tests! c dir) (weight-tests! c dir san))) (good (all-true? rs)))
+    (cu-close! c ctx)
+    (if (and good (or san (traps-ok? self dir (trap-cases))))
+      (progn
+        (print (cat "[OK] driver (fwd + bwd_dx_prep + bwd_dw/dw4 + zero_db + f32_fwd parity + guard bands + fallback + "
+                    (if san "sanitize" "89x 719 traps + 12x OK controls") ")"))
+        0)
+      1)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro !exec)
+  (let* ((av (sys-argv)) (n (length av)) (trap (and (>= n 6) (equal (nth 1 av) "--trap"))) (c (if (< n 2) nil (cu-load))))
+    (cond
+      ((< n 2) (print-err "usage: dcn_wide_driver <dir> [--sanitize]") 2)
+      ((null c) (if trap (progn (print-err "libcuda.so.1 not available") 3) (progn (print "[SKIP] gpu_cr19_dcn_wide: libcuda.so.1 not available") 77)))
+      (t (let ((ctx (cu-context! c)))
+           (cond
+             ((= ctx 0) (if trap (progn (print-err "no CUDA GPU available") 4) (progn (print "[SKIP] gpu_cr19_dcn_wide: no CUDA GPU available") 77)))
+             (trap (if (trap-ok? c (nth 2 av) (nth 3 av) (nth 4 av) (int (nth 5 av))) 0 1))
+             (t (run-all! c ctx (car av) (nth 1 av) (and (>= n 3) (equal (nth 2 av) "--sanitize"))))))))))

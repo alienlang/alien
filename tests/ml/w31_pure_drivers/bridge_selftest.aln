@@ -1,0 +1,259 @@
+;;; tests/ml/w31_pure_drivers/bridge_selftest.aln
+;;; Checks that dwarf_reader.aln and c_macros.aln report bad input instead of guessing. The images are small ELF64 files assembled
+;;; here byte by byte, so no compiler decides what they hold. Covered: names that two units define differently, array indexes outside
+;;; the array, truncated and corrupted files, values of 2^60 and more, macro cycles, conflicting macros, and tabs after a macro name.
+;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln runs this file before it builds a bridge table.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers tests/ml/w31_pure_drivers/bridge_selftest.aln
+
+(import sh :as sh)
+(import str :as s)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+
+;; Raises unless got contains want.
+(def- expect! ((label str) (got str) (want str)) -> bool
+  (if (s/contains got want) t (error (cat "bridge selftest: " label ": got '" got "', expected '" want "'"))))
+
+;; ---- DWARF 4 pieces ----
+
+;; Two little-endian bytes, and a NUL-terminated string.
+(def- b16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+(def- zstr ((x str)) -> str (cat x (bytes-byte 0)))
+;; The bytes of ns.
+(def- raw ((ns (list i64))) -> str (if (null ns) "" (cat (bytes-byte (car ns)) (raw (cdr ns)))))
+
+;; Abbreviations: 1 unit, 2 struct, 3 member, 4 base type, 5 enumeration, 6 to 8 enumerators in data8, sdata and udata form,
+;; 9 variable, 10 array, 11 array bound, 12 typedef, 13 struct declaration, 14 enumerator in block form.
+(def- abbrevs () -> str
+  (raw (list 1 17 1 3 8 0 0  2 19 1 3 8 11 11 0 0  3 13 0 3 8 73 19 56 11 0 0  4 36 0 3 8 11 11 62 11 0 0  5 4 1 11 11 0 0
+             6 40 0 3 8 28 7 0 0  7 40 0 3 8 28 13 0 0  8 40 0 3 8 28 15 0 0  9 52 0 3 8 73 19 2 24 0 0  10 1 1 73 19 0 0
+             11 33 0 47 11 0 0  12 22 0 3 8 73 19 0 0  13 19 0 3 8 60 25 0 0  14 40 0 3 8 28 10 0 0  0)))
+
+;; A unit compiled from the three-letter file nm. Its types int, long, int[3][2] and long[4] start at 16, 23, 31 and 41, and body,
+;; which holds more entries, starts at 49.
+(def- unit ((nm str) (body str)) -> str
+  (let ((rest (cat (b16 4) (bytes-u32 0) (raw (list 8 1)) (zstr nm) (raw (list 4)) (zstr "int") (raw (list 4 5 4)) (zstr "long") (raw (list 8 5))
+                   (raw (list 10)) (bytes-u32 16) (raw (list 11 2 11 1 0 10)) (bytes-u32 23) (raw (list 11 3 0)) body (raw (list 0)))))
+    (cat (bytes-u32 (len rest)) rest)))
+;; Member nm of the type at ty, off bytes into its struct.
+(def- member-of ((nm str) (ty i64) (off i64)) -> str (cat (raw (list 3)) (zstr nm) (bytes-u32 ty) (raw (list off))))
+;; Struct S of sz bytes.
+(def- struct-s ((sz i64) (members str)) -> str (cat (raw (list 2)) (zstr "S") (raw (list sz)) members (raw (list 0))))
+;; Struct S as most units here define it: int n; int grid[3][2]; long z[4].
+(def- usual-s () -> str (struct-s 64 (cat (member-of "n" 16 0) (member-of "grid" 31 4) (member-of "z" 41 32))))
+;; Variable nm of the type at ty at address addr.
+(def- variable ((nm str) (ty i64) (addr int)) -> str (cat (raw (list 9)) (zstr nm) (bytes-u32 ty) (raw (list 9 3)) (bytes-u64 addr)))
+;; Enumeration of the enumerators in body, and enumerator nm with abbreviation form and value bytes v.
+(def- enumeration ((body str)) -> str (cat (raw (list 5 8)) body (raw (list 0))))
+(def- enumerator ((nm str) (form i64) (v str)) -> str (cat (raw (list form)) (zstr nm) v))
+
+;; ---- ELF64 ----
+
+;; Contents, headers and name table of sections, each (name . contents); the null section comes first.
+(struct Parts (body str) (heads str) (names str))
+;; Section header of sz bytes at off.
+(def- header ((name i64) (off i64) (sz i64)) -> str
+  (cat (bytes-u32 name) (bytes-u32 1) (bytes-u64 0) (bytes-u64 0) (bytes-u64 off) (bytes-u64 sz) (bytes-u64 0) (bytes-u64 1) (bytes-u64 0)))
+;; Lays out ss after p.
+(def- lay ((ss (list (pair str str))) (p Parts)) -> Parts
+  (if (null ss) p
+    (let ((x (cdr (car ss))))
+      (lay (cdr ss) (make-parts (cat (parts-body p) x)
+                                (cat (parts-heads p) (header (len (parts-names p)) (fx+ 64 (len (parts-body p))) (len x)))
+                                (cat (parts-names p) (zstr (car (car ss)))))))))
+;; An ELF64 file of type ty with sections ss.
+(def- elf ((ty i64) (ss (list (pair str str)))) -> str
+  (let* ((nul (bytes-byte 0)) (p (lay ss (make-parts "" (s/repeat nul 64) nul))) (n (fx+ (length ss) 2)) (names (cat (parts-names p) (zstr ".shstrtab"))))
+    (cat (raw (list 127 69 76 70 2 1 1)) (s/repeat nul 9) (b16 ty) (b16 62) (bytes-u32 1) (bytes-u64 0) (bytes-u64 0)
+         (bytes-u64 (fx+ 64 (fx+ (len (parts-body p)) (len names)))) (bytes-u32 0) (b16 64) (b16 0) (b16 0) (b16 64) (b16 n) (b16 (fx- n 1))
+         (parts-body p) names (parts-heads p) (header (len (parts-names p)) (fx+ 64 (len (parts-body p))) (len names)))))
+
+;; Symbol whose name is at nm in the string table, private or visible to other objects, with value v.
+(def- sym ((nm i64) (public bool) (v int)) -> str
+  (cat (bytes-u32 nm) (raw (list (if public 17 1) 0)) (b16 1) (bytes-u64 v) (bytes-u64 8)))
+;; Symbols: "far" at 0xb400000000000010; "two", private at 16 and 32; "pub", private at 16 and visible at 32.
+(def- syms () -> str
+  (cat (sym 1 t 12970366926827028496) (sym 5 nil 16) (sym 5 nil 32) (sym 9 nil 16) (sym 9 t 32)))
+;; An executable with debug sections info and abb and the symbols above.
+(def- exe ((info str) (abb str)) -> str
+  (elf 2 (list (cons ".debug_info" info) (cons ".debug_abbrev" abb) (cons ".debug_str" (zstr "")) (cons ".symtab" (syms))
+               (cons ".strtab" (cat (zstr "") (zstr "far") (zstr "two") (zstr "pub"))))))
+
+;; ---- Checks of dwarf_reader ----
+
+;; Loads file, indexes it and applies ask: its answer, or "error: " and the message.
+(def- answer! ((path str) (file str) (ask (fn (d/Image d/Dwarf) str))) -> str (!fs !fs-ro !try)
+  (write-file path file)
+  (let ((r (xa-try (lambda () -> str (let* ((im (d/load-image path)) (x (d/dwarf-new im))) (ask im x))))))
+    (if (eq (at r 0) 'ok) (str (at r 1)) (cat "error: " (str (at r 1))))))
+
+;; Answer for the executable of units info.
+(def- ask! ((path str) (info str) (ask (fn (d/Image d/Dwarf) str))) -> str (!fs !fs-ro !try) (answer! path (exe info (abbrevs)) ask))
+
+;; Everything the sweeps look up in the usual unit.
+(def- usual ((im d/Image) (x d/Dwarf)) -> str
+  (cat (str (d/size-of x "struct S")) " " (str (d/field-of x "struct S" "grid[2][1]")) " " (str (d/field-of x "struct S" "z")) " "
+       (str (d/addrs-of x "v")) " " (str (d/const-of x "E"))))
+;; The unit that usual asks about.
+(def- usual-unit () -> str (unit "a.c" (cat (usual-s) (variable "v" 16 4096) (enumeration (enumerator "E" 6 (bytes-u64 7))))))
+
+;; Two units that define a name alike give one answer, and two that differ are an error that names it.
+(def- check-conflicts! ((p str)) -> bool (!fs !fs-ro !try)
+  (let ((two (lambda ((a str) (b str)) -> str (cat (unit "a.c" a) (unit "b.c" b))))
+        (size-s (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/size-of x "struct S"))))
+        (addr-v (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/addrs-of x "v"))))
+        (type-v (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/size-of x "v"))))
+        (value-e (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/const-of x "E"))))
+        (enum-e (lambda ((v int)) -> str (enumeration (enumerator "E" 6 (bytes-u64 v))))))
+    (expect! "one struct in two units" (ask! p (two (usual-s) (usual-s)) size-s) "64")
+    (expect! "structs of two sizes" (ask! p (two (usual-s) (struct-s 4 (member-of "n" 16 0))) size-s)
+             "conflicting definitions of type struct S in a.c and b.c")
+    (expect! "structs of one size and two layouts" (ask! p (two (struct-s 8 (member-of "n" 16 0)) (struct-s 8 (member-of "n" 16 4))) size-s)
+             "conflicting definitions of type struct S in a.c and b.c")
+    (expect! "structs whose members differ in type" (ask! p (two (struct-s 8 (member-of "n" 16 0)) (struct-s 8 (member-of "n" 23 0))) size-s)
+             "conflicting definitions of type struct S in a.c and b.c")
+    (expect! "a declaration beside a definition" (ask! p (two (cat (raw (list 13)) (zstr "S")) (usual-s)) size-s) "64")
+    (expect! "one variable in two units" (ask! p (two (variable "v" 16 4096) (variable "v" 16 4096)) addr-v) "4096")
+    (expect! "variables at two addresses" (ask! p (two (variable "v" 16 4096) (variable "v" 16 8192)) addr-v)
+             "conflicting definitions of variable v in a.c and b.c")
+    (expect! "variables of two types" (ask! p (two (variable "v" 16 4096) (variable "v" 23 4096)) type-v)
+             "conflicting definitions of variable v in a.c and b.c")
+    (expect! "one enumerator in two units" (ask! p (two (enum-e 7) (enum-e 7)) value-e) "7")
+    (expect! "enumerators of two values" (ask! p (two (enum-e 7) (enum-e 8)) value-e) "conflicting definitions of enumerator E: 7 and 8")
+    (expect! "a conflict that nobody asks about" (ask! p (two (cat (usual-s) (enum-e 7)) (cat (usual-s) (enum-e 8))) size-s) "64")
+    (expect! "two private symbols of one name" (ask! p (usual-unit) (lambda ((im d/Image) (x d/Dwarf)) -> str (str (has (d/image-syms im) "two")))) "nil")
+    (expect! "a public symbol beside a private one"
+             (ask! p (usual-unit) (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/mark-value (get (d/image-syms im) "pub"))))) "32")))
+
+;; An index must lie inside its array: a negative one never reads before it.
+(def- check-indexes! ((p str)) -> bool (!fs !fs-ro !try)
+  (let ((at-path (lambda ((path str)) -> str (ask! p (usual-unit) (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/field-of x "struct S" path)))))))
+    (expect! "a valid index" (at-path "grid[2][1]") "(24 . 4)")
+    (expect! "a row" (at-path "grid[1]") "(12 . 8)")
+    (expect! "index -1" (at-path "z[-1]") "array index [-1] in struct S.z[-1] is outside its 4 elements")
+    (expect! "inner index -1" (at-path "grid[0][-1]") "array index [-1] in struct S.grid[0][-1] is outside its 2 elements")
+    (expect! "an index past the end" (at-path "z[4]") "array index [4] in struct S.z[4] is outside its 4 elements")
+    (expect! "an index into an int" (at-path "n[0]") "array index [0] into something that is no array in struct S.n[0]")
+    (expect! "an index that is no number" (at-path "z[x]") "bad array index [x] in struct S.z[x]")
+    (expect! "a missing member" (at-path "gone") "nil")))
+
+;; Values of 2^60 and more come back exactly, or as an error that states them; none turns into -1.
+(def- check-large! ((p str)) -> bool (!fs !fs-ro !try)
+  (let* ((leb-top (raw (list 128 128 128 128 128 128 128 128 128 1))) (leb-over (raw (list 128 128 128 128 128 128 128 128 128 2)))
+         (minus-one (s/repeat (bytes-byte 255) 16))
+         (one (lambda ((form i64) (v str)) -> str
+                (ask! p (unit "a.c" (enumeration (enumerator "E" form v))) (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/const-of x "E")))))))
+    (expect! "2^60 as data8" (one 6 (bytes-u64 1152921504606846976)) "1152921504606846976")
+    (expect! "a tagged address as data8" (one 6 (bytes-u64 12970366926827028480)) "12970366926827028480")
+    (expect! "2^64 - 1 as data8" (one 6 (bytes-u64 18446744073709551615)) "18446744073709551615")
+    (expect! "2^63 as udata" (one 8 leb-top) "9223372036854775808")
+    (expect! "-2^63 as sdata" (one 7 (raw (list 128 128 128 128 128 128 128 128 128 127))) "-9223372036854775808")
+    (expect! "-1 as sdata" (one 7 (raw (list 127))) "-1")
+    (expect! "-1 in 16 bytes" (one 14 (cat (raw (list 16)) minus-one)) "-1")
+    (expect! "2^64 in udata" (one 8 leb-over) "number of more than 64 bits")
+    (expect! "a tagged variable address"
+             (ask! p (unit "a.c" (variable "v" 16 12970366926827028480)) (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/addrs-of x "v"))))
+             "the address of v is 12970366926827028480, which is not below 2^60")
+    (expect! "a tagged symbol address"
+             (ask! p (usual-unit) (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/mark-value (get (d/image-syms im) "far")))))
+             "the address of a symbol is 12970366926827028496, which is not below 2^60")))
+
+;; Raises when got is an error of the Alien runtime, which would mean that the reader missed the damage.
+(def- expect-described! ((label str) (got str)) -> bool
+  (if (or (not (s/starts-with got "error: ")) (s/contains got "damaged image: ") (s/contains got "not a little-endian ELF64") (s/contains got "DWARF")
+          (s/contains got "the image has no ") (s/contains got "conflicting definitions of ") (s/contains got "array index ")
+          (s/contains got "which is not below 2^60") (s/contains got "is compressed or has no contents") (s/contains got "relocatable"))
+    t (error (cat "bridge selftest: " label ": undescribed " got))))
+
+;; Cuts the file to each length below its own from n on: every cut is an error.
+(def- sweep-file! ((p str) (file str) (n i64)) -> bool (!fs !fs-ro !try)
+  (if (fx>= n (len file)) t
+    (let ((got (answer! p (sub file 0 n) usual)))
+      (expect! (cat "file cut to " (str n) " bytes") got "error: ")
+      (expect-described! (cat "file cut to " (str n) " bytes") got)
+      (sweep-file! p file (fx+ n 1)))))
+
+;; Cuts .debug_info and then .debug_abbrev to each length from n on, in a file that is otherwise whole: every cut is an error.
+(def- sweep-sections! ((p str) (n i64)) -> bool (!fs !fs-ro !try)
+  (let* ((info (usual-unit)) (abb (abbrevs)) (cut (lambda ((x str)) -> str (sub x 0 (if (fx< n (len x)) n (len x)))))
+         (a (if (fx< n (len info)) (answer! p (exe (cut info) abb) usual) "error: damaged image: "))
+         (b (if (fx< n (len abb)) (answer! p (exe info (cut abb)) usual) "error: damaged image: ")))
+    (if (and (fx>= n (len info)) (fx>= n (len abb))) t
+      (progn
+        (expect! (cat ".debug_info cut to " (str n) " bytes") a "error: ")
+        (expect-described! (cat ".debug_info cut to " (str n) " bytes") a)
+        (expect! (cat ".debug_abbrev cut to " (str n) " bytes") b "error: ")
+        (expect-described! (cat ".debug_abbrev cut to " (str n) " bytes") b)
+        (sweep-sections! p (fx+ n 1))))))
+
+;; Overwrites byte n of the file with each of vs in turn: the reader answers or describes the damage, and always ends.
+(def- sweep-bytes! ((p str) (file str) (n i64) (vs (list i64))) -> bool (!fs !fs-ro !try)
+  (cond ((fx>= n (len file)) t)
+        ((null vs) (sweep-bytes! p file (fx+ n 1) (list 0 127 255)))
+        (t (expect-described! (cat "byte " (str n) " set to " (str (car vs)))
+                              (answer! p (cat (sub file 0 n) (bytes-byte (car vs)) (sub file (fx+ n 1) (len file))) usual))
+           (sweep-bytes! p file n (cdr vs)))))
+
+;; Damaged files.
+(def- check-damage! ((p str)) -> bool (!fs !fs-ro !try)
+  (let ((file (exe (usual-unit) (abbrevs))) (info (usual-unit)))
+    (expect! "the undamaged file" (answer! p file usual) "64 (24 . 4) (32 . 32) (4096) 7")
+    (expect! "an entry with an unknown abbreviation" (ask! p (unit "a.c" (raw (list 99))) usual) "entry with unknown abbreviation 99")
+    (expect! "a unit longer than its section" (ask! p (cat (bytes-u32 (fx+ (len info) 1)) (sub info 4 (len info))) usual) "unit that does not fit .debug_info")
+    (expect! "a typedef of itself"
+             (ask! p (unit "a.c" (cat (raw (list 12)) (zstr "T") (bytes-u32 49))) (lambda ((im d/Image) (x d/Dwarf)) -> str (str (d/size-of x "T"))))
+             "endless chain of types")
+    (expect! "a relocatable object" (answer! p (elf 1 (list (cons ".debug_info" info) (cons ".debug_abbrev" (abbrevs)))) usual) "relocatable")
+    (expect! "a repeated section" (answer! p (elf 2 (list (cons ".debug_info" info) (cons ".debug_info" info))) usual) "several sections are called .debug_info")
+    (sweep-file! p file 0)
+    (sweep-sections! p 0)
+    (sweep-bytes! p file 0 (list 0 127 255))))
+
+;; ---- Checks of c_macros ----
+
+;; Value of macro nm in the lines ls, where the enumerators A, B and C are 101, 102 and 103, or "error: " and the message.
+(def- macro! ((ls (list str)) (nm str)) -> str !try
+  (let ((r (xa-try (lambda () -> str
+                     (str (m/macro-int (m/read-macros ls (map))
+                                       (lambda ((e str)) -> (? int) (cond ((equal e "A") 101) ((equal e "B") 102) ((equal e "C") 103) (t nil))) nm))))))
+    (if (eq (at r 0) 'ok) (str (at r 1)) (cat "error: " (str (at r 1))))))
+
+;; "#define M<i> (M<i+1> + 1)" for i from i to n - 1, then M<n> as 0.
+(def- chain ((i i64) (n i64)) -> (list str)
+  (if (fx>= i n) (list (cat "#define M" (str n) " 0")) (cons (cat "#define M" (str i) " (M" (str (fx+ i 1)) " + 1)") (chain (fx+ i 1) n))))
+
+;; Cycles, conflicts and whitespace.
+(def- check-macros! () -> bool !try
+  (expect! "a cycle of two" (macro! (list "#define A B" "#define B A") "A") "error: macro expansion cycle: A -> B -> A")
+  (expect! "a cycle of three entered from outside" (macro! (list "#define X (A + 1)" "#define A B" "#define B C" "#define C A") "X")
+           "error: macro expansion cycle: X -> A -> B -> C -> A")
+  (expect! "a macro inside its own expression" (macro! (list "#define A (A + 1)") "A") "error: macro expansion cycle: A -> A")
+  (expect! "a macro that names its enumerator" (macro! (list "#define A A" "#define X (A + 1)") "X") "102")
+  (expect! "a long chain without a cycle" (macro! (chain 0 100) "M0") "100")
+  (expect! "two values" (macro! (list "#define N 1" "#define N 2") "N") "error: conflicting definitions of macro N: '1' and '2'")
+  (expect! "a value and none" (macro! (list "#define N 1" "#define N") "N") "error: conflicting definitions of macro N: '1' and ''")
+  (expect! "an object-like and a function-like macro" (macro! (list "#define N 1" "#define N(x) 1") "N") "error: conflicting definitions of macro N: ")
+  (expect! "a parenthesis after a space or none" (macro! (list "#define N (1)" "#define N(1)") "N") "error: conflicting definitions of macro N: ")
+  (expect! "one value twice" (macro! (list "#define N (1 + 2)" "#define N\t(1  +\t2) ") "N") "3")
+  (expect! "a tab after the name" (macro! (list "#define N\t7") "N") "7")
+  (expect! "tabs and spaces around a value" (macro! (list "#define \tN \t (1\t<< 4)\t") "N") "16")
+  (expect! "a tab after a name that A starts with" (macro! (list "#define AB\t5" "#define A\t6") "A") "6")
+  (expect! "a function-like macro alone" (macro! (list "#define N(x) 7") "N") "nil"))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien_bridge_selftest_"
+    (lambda (tmp)
+      (let ((p (sh/path-join tmp "image")))
+        (check-conflicts! p)
+        (print "[ok] conflicting structs, variables, enumerators and symbols")
+        (check-indexes! p)
+        (print "[ok] array indexes outside the array")
+        (check-large! p)
+        (print "[ok] values of 2^60 and more")
+        (check-damage! p)
+        (print "[ok] truncated and corrupted images")
+        (check-macros!)
+        (print "[ok] macro cycles, conflicts and whitespace"))))
+  (print "BRIDGE_SELFTEST_OK")
+  0)

@@ -1,0 +1,69 @@
+;;; tests/ml/w31_pure_drivers/bridge_access.aln
+;;; Reads and writes private C state by name through the bridge table (bridge_table.aln, c_bridge.als). A missing name ends the
+;;; process, because an error raised inside a callback would only make that callback return 0 to C. Values are unsigned 64-bit, so
+;;; that an address keeps its tag bits; 2^64 - 1 alone means that the table lacks a name. bridge_access_selftest.aln checks this.
+
+(module bridge_access
+  (export bridge-load! k k-small addr rd wr! fld fld! tls-addr state state!)
+
+  (extern-c x-k "bridge_k" ((nm c-str)) -> u64)
+  (extern-c x-open "bridge_open" ((p c-ptr)) -> i64)
+  (extern-c x-slot "bridge_slot" () -> c-ptr)
+  (extern-c x-slot-set "bridge_slot_set" ((p c-ptr)) -> i64)
+  (extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-dlsym "dlsym" ((h c-ptr) (nm c-str)) -> c-ptr)
+  (extern-c x-exit "_exit" ((code i32)) -> void)
+
+  ;; Loads the table at path; it lives until the process ends. Returns its number of entries.
+  (def bridge-load! ((path str)) -> i64 (!ffi !fs-ro)
+    (let* ((tab (read-file path)) (p (x-malloc (len tab))))
+      (ffi-write-bytes p (len tab) tab)
+      (x-open p)))
+
+  ;; Value of entry nm, unsigned.
+  (def k ((nm str)) -> int (!io !ffi)
+    (let ((v (x-k nm)))
+      (if (= v 18446744073709551615) (progn (print-err (cat "[FAIL] bridge table entry missing: " nm)) (x-exit 97) 0) v)))
+
+  ;; Value of entry nm that is a constant, offset or size below 2^60; a larger one ends the process too.
+  (def k-small ((nm str)) -> i64 (!io !ffi)
+    (let ((v (k nm)))
+      (if (fixnump v) v (progn (print-err (cat "[FAIL] bridge table entry " nm " is not below 2^60: " (str v))) (x-exit 97) 0))))
+
+  ;; Address of global nm.
+  (def addr ((nm str)) -> int (!io !ffi) (k (cat "&" nm)))
+
+  ;; Reads w unsigned bytes at p.
+  (def rd ((p int) (w int)) -> int !ffi
+    (cond ((= w 1) (ffi-read-u8 p 0)) ((= w 4) (ffi-read-u32 p 0)) ((= w 2) (ffi-read-u16 p 0)) (t (ffi-read-u64 p 0))))
+
+  ;; Writes the low w bytes of v at p.
+  (def wr! ((p int) (w int) (v int)) -> bool !ffi
+    (let ((u (if (< v 0) (+ v 18446744073709551616) v)))
+      (cond ((= w 1) (ffi-write-u8 p 0 (u64-and u 255)))
+            ((= w 4) (ffi-write-u16 p 0 (u64-and u 65535)) (ffi-write-u16 p 2 (u64-and (u64-shr u 16) 65535)))
+            ((= w 2) (ffi-write-u16 p 0 (u64-and u 65535)))
+            (t (ffi-write-u64 p 0 u))))
+    t)
+
+  ;; Reads field "root.path" of the object at p.
+  (def fld ((p int) (nm str)) -> int (!io !ffi) (rd (+ p (k nm)) (k (cat nm "#"))))
+  ;; Writes field "root.path" of the object at p.
+  (def fld! ((p int) (nm str) (v int)) -> bool (!io !ffi) (wr! (+ p (k nm)) (k (cat nm "#")) v))
+
+  ;; Address of the calling thread's copy of thread-local nm of the executable: ELF keeps it in TLS module 1, and Darwin's
+  ;; descriptor starts with the function that maps it to the address.
+  (def tls-addr ((nm str)) -> int (!io !ffi)
+    (let ((v (k (cat "tls:" nm))))
+      (if (= (k "HOST_DARWIN") 1)
+        (call-c-fn (c-fn (c-ptr) -> c-ptr) (ffi-read-u64 v 0) v)
+        (let ((c (x-malloc 16)))
+          (ffi-write-u64 c 0 1)
+          (ffi-write-u64 c 8 v)
+          (let ((p (call-c-fn (c-fn (c-ptr) -> c-ptr) (x-dlsym 0 "__tls_get_addr") c))) (x-free c) p)))))
+
+  ;; The driver's own state block, for callbacks.
+  (def state () -> int !ffi (x-slot))
+  ;; Sets the state block.
+  (def state! ((p int)) -> bool !ffi (x-slot-set p) t))

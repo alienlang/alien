@@ -1,0 +1,110 @@
+;;; tests/ml/w31_pure_drivers/bridge_table.aln
+;;; Writes the name -> value table that c_bridge.als serves inside a whitebox suite: struct offsets and field sizes, constants,
+;;; and link-time addresses of private C functions and globals. Everything comes from the linked executable itself (DWARF 4 and the
+;;; symbol table) and from `cc -E -dM`, so no C source describes the runtime's private state.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers bridge_table.aln <names> <exe> <debug image> <macros> <out>
+;;; The debug image is the executable itself, or on Darwin, whose linker leaves DWARF behind, the runtime's object file. An object
+;;; has layouts but no final addresses, so those then come from the executable's symbols alone.
+
+(import str :as s)
+(import dwarf_reader :as d)
+(import c_macros :as m)
+(import bridge_names :as nm)
+
+;; Everything a lookup reads: symbols of the executable, DWARF index, macros, and whether the DWARF has final addresses.
+(struct Src (syms (map str d/Mark)) (dw d/Dwarf) (macros (map str str)) (linked bool))
+
+;; Constants that a host may lack, with the value a suite reads as "not available here".
+(def- optional ((k str)) -> (? int)
+  (cond ((or (equal k "SYS_rt_tgsigqueueinfo") (equal k "SYS_gettid")) 0) ((equal k "BUS_MCEERR_AO") 5) (t nil)))
+
+;; Text between a prefix of a and a suffix of z bytes.
+(def- inner ((k str) (a i64) (z i64)) -> str (sub k a (fx- (len k) z)))
+
+;; Offset and size of field key "root.path"; every member may be spelled by a libc macro.
+(def- field ((x Src) (k str)) -> (? (pair i64 i64))
+  (let* ((dot (s/index-of k ".")) (root (sub k 0 dot)) (path (sub k (fx+ dot 1) (len k)))
+         (hit (or (d/field-of (src-dw x) root path) (d/field-of (src-dw x) (cat "struct " root) path))))
+    (or hit (let ((spelled (m/member-spelling (src-macros x) path))) (if (equal spelled path) nil (d/field-of (src-dw x) root spelled))))))
+
+;; Rows of key k: (name value kind) with kind 1 for a link-time address. A thread-local is an offset in the executable's TLS block,
+;; or on Darwin the address of its descriptor; a field yields its offset and, under "k#", its size.
+(def- rows-of ((x Src) (k str)) -> (list (vec any))
+  (let ((one (lambda ((v (? int)) (kind i64)) -> (list (vec any)) (if (null v) nil (list (vec k v kind))))))
+    (cond
+      ((s/starts-with k "&") (one (address x (inner k 1 0)) 1))
+      ((s/starts-with k "fn:") (one (address x (inner k 3 0)) 1))
+      ((s/starts-with k "tls:") (if (src-linked x) (one (d/tls-of (src-dw x) (inner k 4 0)) 0) (one (address x (inner k 4 0)) 1)))
+      ((s/starts-with k "sizeof(") (one (size x (inner k 7 1)) 0))
+      ((s/contains k ".") (let ((f (field x k))) (if (null f) nil (list (vec k (car f) 0) (vec (cat k "#") (cdr f) 0)))))
+      (t (one (or (m/macro-int (src-macros x) (lambda ((n str)) -> (? int) (d/const-of (src-dw x) n)) k) (optional k)) 0)))))
+
+;; Symbol n. The m21 runner renames the rt_ functions that a leaf calls to guard_, because a leaf cannot import an rt_ name.
+(def- mark-of ((x Src) (n str)) -> (? d/Mark)
+  (or (map-get-or (src-syms x) n nil) (if (s/starts-with n "rt_") (map-get-or (src-syms x) (cat "guard_" (inner n 3 0)) nil) nil)))
+
+;; Link-time address of C entity n, or of a symbol of an Alien object. The symbol decides between the parts of a split function.
+(def- address ((x Src) (n str)) -> (? i64)
+  (let* ((as (if (src-linked x) (d/addrs-of (src-dw x) n) nil)) (m (mark-of x n)) (v (if (null m) nil (d/mark-value m))))
+    (cond ((null as) v) ((and (not (null v)) (not (null (member v as)))) v) ((null (cdr as)) (car as)) (t nil))))
+
+;; Size of C type or variable n, or of a symbol of an Alien object.
+(def- size ((x Src) (n str)) -> (? i64)
+  (or (d/size-of (src-dw x) n) (d/size-of (src-dw x) (cat "struct " n))
+      (let ((m (mark-of x n))) (if (null m) nil (d/mark-size m)))))
+
+;; Collects the rows of keys by name; a missing or repeated name is an error.
+(def- collect ((x Src) (ks (list str)) (acc (map str (vec any)))) -> (map str (vec any))
+  (if (null ks) acc
+    (let ((rs (rows-of x (car ks))))
+      (cond ((null rs) (error (cat "bridge table: the image does not define " (car ks))))
+            ((has acc (car ks)) (error (cat "bridge table: duplicate entry " (car ks))))
+            (t (collect x (cdr ks) (add-rows rs acc)))))))
+
+;; Adds rows to acc.
+(def- add-rows ((rs (list (vec any))) (acc (map str (vec any)))) -> (map str (vec any))
+  (if (null rs) acc (add-rows (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; ABI facts that the suites and their call signatures assume.
+(def- check-abi! ((x Src)) -> bool
+  (let ((want (lambda ((what str) (got (? int)) (v int)) -> bool
+                (if (and (not (null got)) (= got v)) t (error (cat "bridge table: " what " is " (str got) ", expected " (str v))))))
+        (const (lambda ((n str)) -> (? int) (m/macro-int (src-macros x) (lambda ((e str)) -> (? int) (d/const-of (src-dw x) e)) n))))
+    (want "sizeof(_Bool)" (let ((f (field x "RtState.is_cuda"))) (if (null f) nil (cdr f))) 1)
+    (want "sizeof(void *)" (let ((f (field x "RtState.streams_state"))) (if (null f) nil (cdr f))) 8)
+    (want "sizeof(size_t)" (size x "size_t") 8)
+    (want "sizeof(CUdeviceptr)" (size x "CUdeviceptr") 8)
+    (want "sizeof(RtDlPtrArg)" (size x "RtDlPtrArg") 24)
+    (want "RT_FFI_OK" (const "RT_FFI_OK") 0)
+    (want "RT_FFI_E_POISONED" (const "RT_FFI_E_POISONED") -10)
+    (want "RT_FFI_E_UNSUPPORTED" (const "RT_FFI_E_UNSUPPORTED") -9)))
+
+;; Entries of the sorted names: value (8 bytes), string offset (4) and kind (4) each, and the string pool.
+(def- encode ((ks (list str)) (rows (map str (vec any))) (at-s i64) (ents (list str)) (pool (list str))) -> str
+  (if (null ks) (cat (string-join (reverse ents) "") (string-join (reverse pool) ""))
+    (let ((r (get rows (car ks))))
+      (encode (cdr ks) rows (fx+ at-s (fx+ (len (car ks)) 1))
+              (cons (cat (bytes-u64 (at r 1)) (bytes-u32 at-s) (bytes-u32 (at r 2))) ents)
+              (cons (cat (car ks) (bytes-byte 0)) pool)))))
+
+;; Facts that no single C name states: sanitizers, architecture, system, and the hooks' own allocation record.
+(def- flags ((x Src)) -> (list (vec any))
+  (let ((flag (lambda ((nm str) (a str) (b str)) -> (vec any)
+                (vec nm (if (or (has (src-macros x) a) (has (src-macros x) b)) 1 0) 0))))
+    (list (flag "C6B_SANITIZED" "RT_HAS_ASAN" "RT_HAS_TSAN") (flag "C6B_TSAN" "RT_HAS_TSAN" "RT_HAS_TSAN")
+          (flag "HOST_AARCH64" "__aarch64__" "__aarch64__") (flag "HOST_DARWIN" "__APPLE__" "__APPLE__")
+          ;; One record of the tracked allocator: {u64 ptr; u8 live; int free_calls}.
+          (vec "sizeof(C6bAllocRec)" 16 0) (vec "C6bAllocRec.ptr" 0 0) (vec "C6bAllocRec.ptr#" 8 0) (vec "C6bAllocRec.live" 8 0)
+          (vec "C6bAllocRec.live#" 1 0) (vec "C6bAllocRec.free_calls" 12 0) (vec "C6bAllocRec.free_calls#" 4 0))))
+
+;; Writes the table: entry count, link-time address of bridge_k (which gives the load bias), then the entries and their strings.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((av (cdr (sys-argv))) (im (d/load-image (nth 1 av))) (whole (equal (nth 2 av) (nth 1 av)))
+         (x (make-src (d/image-syms im) (d/dwarf-new (if whole im (d/load-image (nth 2 av))))
+                      (m/read-macros (s/split-lines (read-file (nth 3 av))) (map)) whole))
+         (rows (collect x (nm/names-of (nth 0 av)) (add-rows (flags x) (map))))
+         (ks (map-keys rows)) (self (address x "bridge_k")))
+    (check-abi! x)
+    (if (null self) (error "bridge table: the image does not define bridge_k") nil)
+    (write-file (nth 4 av) (cat (bytes-u64 (len ks)) (bytes-u64 self) (encode ks rows (fx+ 16 (fx* 16 (len ks))) nil nil)))
+    0))

@@ -1,0 +1,515 @@
+;;; tests/ml/ffi/cuda_leaves/w31_pure_drivers/fx_lifetime_probe.aln
+;;; Runs staging-lifetime scenarios of rt_fx_exchange inside the production library (ext/ml/alien_ml_rt_lib.c) against a driver
+;;; that exists only here: every CUDA and NCCL entry point is a callback over FIFO stream queues on a virtual clock, which the
+;;; library reads because it is compiled with clock_gettime and nanosleep renamed to fx_vclock and fx_vsleep. Each stdin line
+;;; "<name> <fault-exch> <fault-kind> <stage-dur> <stage-mode> <query> <abort> <sync-fault> <inline> <kpath> <cgraph> <two-ctx>
+;;; <direct>" is one scenario, and one line of raw telemetry answers it. Expected values and verdicts are in the suite.
+;;; Usage: fx_lifetime_probe <bridge table>
+
+(import bridge_access)
+(import str :as s)
+
+(extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
+(extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c x-memcpy "memcpy" ((d c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c x-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+(extern-c x-clock "clock_gettime" ((id i32) (ts c-ptr)) -> i32)
+(extern-c x-sleep "nanosleep" ((ts c-ptr) (rem c-ptr)) -> i32)
+(extern-c x-rpc "alien_ml_ffi_rpc" ((h c-ptr) (cmd c-ptr) (n u64) (out c-ptr) (cap u64) (on c-ptr)) -> i32)
+(extern-c x-destroy "alien_ml_ffi_destroy" ((h c-ptr)) -> i32)
+(extern-c x-hdr "dllm_as_fx_build_hdr" ((d c-ptr) (dl i64) (pf c-ptr) (pl i64) (cfg c-ptr) (cl i64)) -> i64)
+
+;; ---- State: 64-bit cells, then three exchange headers, then the stream queues ----
+
+;; Virtual time in milliseconds, 0 between scenarios.
+(def- vms () -> i64 0)
+;; Exchanges started, and the one to fault.
+(def- exch () -> i64 1)
+(def- fexch () -> i64 2)
+;; The scenario's fault kind, staging duration and mode, abort mode and sync fault.
+(def- fkind () -> i64 3)
+(def- sdur () -> i64 4)
+(def- smode () -> i64 5)
+(def- amode () -> i64 6)
+(def- sfault () -> i64 7)
+;; Stream and queue length of the faulted staging copy, and of the faulted gather.
+(def- ss0 () -> i64 8)
+(def- sl0 () -> i64 9)
+(def- ags () -> i64 10)
+(def- agl () -> i64 11)
+;; Gathers, aborted communicators (one bit each), stream syncs, and syncs of a stream that never finishes.
+(def- ag-calls () -> i64 12)
+(def- amask () -> i64 13)
+(def- syncs () -> i64 14)
+(def- sync-unb () -> i64 15)
+;; Uploads into blocks in use, staged blocks changed while in use, and device and host blocks freed while in use.
+(def- ovlp () -> i64 16)
+(def- stale () -> i64 17)
+(def- udev () -> i64 18)
+(def- uhost () -> i64 19)
+;; Pinned host blocks handed out.
+(def- npin () -> i64 20)
+;; Host and device block of the faulted exchange, and of the next one, as unsigned addresses (see ga).
+(def- h1 () -> i64 21)
+(def- h2 () -> i64 22)
+(def- d1 () -> i64 23)
+(def- d2 () -> i64 24)
+;; Next device address to hand out, unsigned; every other cell is cleared before each scenario.
+(def- next-dev () -> i64 25)
+;; Reads cell c.
+(def- g ((c i64)) -> i64 !ffi (ffi-read-i64-fx (state) (* 8 c)))
+;; Writes cell c.
+(def- g! ((c i64) (v i64)) -> bool !ffi (ffi-write-i64 (state) (* 8 c) v) t)
+;; Reads and writes cell c as an unsigned address, which may use all 64 bits (an ARM64 heap address carries a tag on top).
+(def- ga ((c i64)) -> int !ffi (ffi-read-u64 (state) (* 8 c)))
+(def- ga! ((c i64) (v int)) -> bool !ffi (ffi-write-u64 (state) (* 8 c) v) t)
+;; Adds 1 to cell c.
+(def- inc! ((c i64)) -> bool !ffi (g! c (+ (g c) 1)))
+
+;; Address of 64-bit element i of the array at byte off of the state.
+(def- arr ((off i64) (i i64)) -> int !ffi (+ (state) off (* i 8)))
+;; Abort time of communicator i, or 0 (8 of them).
+(def- cabort ((i i64)) -> int !ffi (arr 256 i))
+;; Pinned block i and whether it was freed (16 each).
+(def- pin ((i i64)) -> int !ffi (arr 320 i))
+(def- pin-freed ((i i64)) -> int !ffi (arr 448 i))
+;; Number of operations queued on stream i (32 of them).
+(def- qlen ((i i64)) -> int !ffi (arr 576 i))
+;; Exchange header i: this rank's as uploaded, this rank's and the peer's as gathered.
+(def- hdr ((i i64)) -> int !ffi (+ (state) 1024 (* i 128)))
+;; Operation i of stream s: words dur, mode, comm, verified, hbuf, dbuf and start time, then the 128 staged bytes.
+(def- op-at ((st i64) (i i64)) -> int !ffi (+ (state) 2048 (* (+ (* st 64) i) 184)))
+;; Bytes of the whole state.
+(def- state-bytes () -> i64 (+ 2048 (* 32 64 184)))
+
+;; First device address handed out. Its top byte is an ARM64 tag, so every scenario checks that addresses keep all 64 bits.
+(def- first-dev () -> int 12970366926836465664)
+
+;; A time that never comes.
+(def- never () -> i64 1000000000000000)
+
+;; ---- Virtual clock ----
+
+;; clock_gettime as the library sees it: the virtual clock while a scenario runs.
+(def vclock ((id i64) (ts int)) -> i64 !ffi
+  (if (or (= (state) 0) (= (g (vms)) 0) (not (= id (ffi-read-i64-fx (state) 1016)))) (x-clock id ts)
+    (progn (ffi-write-i64 ts 0 (/ (g (vms)) 1000)) (ffi-write-i64 ts 8 (* (mod (g (vms)) 1000) 1000000)) 0)))
+(export-c "fx_vclock" vclock ((id i32) (ts c-ptr)) -> i32)
+
+;; nanosleep as the library sees it: moves the virtual clock by whole milliseconds, rounded up.
+(def vsleep ((ts int) (rem int)) -> i64 !ffi
+  (if (or (= (state) 0) (= (g (vms)) 0)) (x-sleep ts rem)
+    (progn (g! (vms) (+ (g (vms)) (* (ffi-read-i64-fx ts 0) 1000) (/ (+ (ffi-read-i64-fx ts 8) 999999) 1000000))) 0)))
+(export-c "fx_vsleep" vsleep ((ts c-ptr) (rem c-ptr)) -> i32)
+
+;; ---- Stream queues ----
+
+;; Finish time of the first n operations of stream st, given that those before operation i finish at now. Mode 0 runs for its
+;; duration, mode 1 waits for its communicator's abort, mode 2 never finishes.
+(def- end-from ((st i64) (i i64) (n i64) (now i64)) -> i64 !ffi
+  (if (>= i n) now
+    (let* ((o (op-at st i)) (at-t (ffi-read-i64-fx o 48)) (b (if (> now at-t) now at-t)) (mode (ffi-read-i64-fx o 8)) (comm (ffi-read-i64-fx o 16))
+           (a (if (= comm 0) 0 (ffi-read-i64-fx (cabort comm) 0))))
+      (end-from st (+ i 1) n
+                (cond ((or (>= b (never)) (= mode 2)) (never))
+                      ((= mode 0) (+ b (ffi-read-i64-fx o 0)))
+                      ((= a 0) (never))
+                      (t (+ (if (> a b) a b) 2)))))))
+;; Finish time of the first n operations of stream st.
+(def- end-of ((st i64) (n i64)) -> i64 !ffi (end-from st 0 n 0))
+
+;; Applies f to every queued operation (stream, index) from (st, i); true when f is true for one of them.
+(def- any-op? ((f (fn (i64 i64) bool !ffi)) (st i64) (i i64)) -> bool !ffi
+  (cond ((= st 32) nil)
+        ((>= i (ffi-read-i64-fx (qlen st) 0)) (any-op? f (+ st 1) 0))
+        (t (or (f st i) (any-op? f st (+ i 1))))))
+
+;; True while an unfinished operation uses host block h or device block d.
+(def- live? ((h int) (d int)) -> bool !ffi
+  (any-op? (lambda ((st i64) (i i64)) -> bool
+             (let ((o (op-at st i)))
+               (and (or (and (not (= h 0)) (= (ffi-read-u64 o 32) h)) (and (not (= d 0)) (= (ffi-read-u64 o 40) d)))
+                    (> (end-of st (+ i 1)) (g (vms))))))
+           0 0))
+
+;; Counts staged host blocks that changed while a copy still reads them, checking each finished copy once.
+(def- check-stage! () -> bool !ffi
+  (any-op? (lambda ((st i64) (i i64)) -> bool
+             (let* ((o (op-at st i)) (h (ffi-read-u64 o 32)) (running (> (end-of st (+ i 1)) (g (vms)))))
+               (if (or (= h 0) (and (not running) (= (ffi-read-i64-fx o 24) 1))) nil
+                 (progn
+                   (if (= (x-memcmp h (+ o 56) 128) 0) nil (inc! (stale)))
+                   (if running nil (ffi-write-i64 o 24 1))
+                   nil))))
+           0 0)
+  t)
+
+;; Queues one operation, with a snapshot of the 128 bytes at h when it stages them.
+(def- enqueue! ((cs int) (dur i64) (mode i64) (comm i64) (h int) (d int)) -> bool !ffi
+  (let* ((st (queue-no cs)) (n (ffi-read-i64-fx (qlen st) 0)) (o (op-at st n)))
+    (ffi-write-i64 (qlen st) 0 (+ n 1))
+    (ffi-write-i64 o 0 dur) (ffi-write-i64 o 8 mode) (ffi-write-i64 o 16 comm) (ffi-write-i64 o 24 0)
+    (ffi-write-u64 o 32 h) (ffi-write-u64 o 40 d) (ffi-write-i64 o 48 (g (vms)))
+    (if (= h 0) (x-memset (+ o 56) 0 128) (x-memcpy (+ o 56) h 128))
+    t))
+
+;; A header number as an index.
+(def- word ((p int)) -> i64 (if (fixnump p) p (error (cat "header number out of range: " (str p)))))
+
+;; Queue number of a stream handle, or number of a communicator handle.
+(def- queue-no ((v int)) -> i64 (if (and (>= v 0) (< v 32)) (if (fixnump v) v 0) (error (cat "stream out of range: " (str v)))))
+
+;; True during the exchange that the scenario faults, and true when it faults it in kind n.
+(def- faulted? () -> bool !ffi (= (g (exch)) (g (fexch))))
+(def- fault? ((n i64)) -> bool !ffi (and (faulted?) (= (g (fkind)) n)))
+
+;; ---- CUDA entry points ----
+
+;; cuStreamQuery.
+(def cu-query ((s int)) -> i64 (!io !ffi)
+  (check-stage!)
+  (let ((st (queue-no s))) (if (<= (end-of st (ffi-read-i64-fx (qlen st) 0)) (g (vms))) 0 (k-small "RT_CUDA_ERROR_NOT_READY"))))
+;; cuStreamIsCapturing: sync-fault 2 reports a capture, and 3 fails.
+(def cu-capture ((s int) (out int)) -> i64 !ffi
+  (ffi-write-i32 out 0 (if (and (= (g (sfault)) 2) (faulted?)) 1 0))
+  (if (and (= (g (sfault)) 3) (faulted?)) 906 0))
+;; cuStreamSynchronize: any sync-fault fails it, and so does a stream that would never finish.
+(def cu-sync ((s int)) -> i64 !ffi
+  (check-stage!)
+  (inc! (syncs))
+  (if (not (= (g (sfault)) 0)) 999
+    (let* ((st (queue-no s)) (e (end-of st (ffi-read-i64-fx (qlen st) 0))))
+      (if (>= e (never)) (progn (inc! (sync-unb)) 999)
+        (progn (if (> e (g (vms))) (g! (vms) e) nil) (check-stage!) 0)))))
+;; cuMemAlloc_v2 and cuMemFree_v2; freeing a device block in use is counted.
+(def cu-alloc ((p int) (n int)) -> i64 !ffi (ffi-write-u64 p 0 (ga (next-dev))) (ga! (next-dev) (+ (ga (next-dev)) 65536)) 0)
+(def cu-free ((p int)) -> i64 !ffi (if (and (not (= p 0)) (live? 0 p)) (inc! (udev)) nil) 0)
+;; cuMemHostAlloc and cuMemFreeHost; freeing a host block in use is counted, and the block stays mapped.
+(def cu-host-alloc ((pp int) (n int) (fl i64)) -> i64 !ffi
+  (let ((p (x-calloc 1 n)) (i (g (npin))))
+    (ffi-write-u64 pp 0 p)
+    (ffi-write-u64 (pin i) 0 p)
+    (ffi-write-i64 (pin-freed i) 0 0)
+    (inc! (npin))
+    0))
+(def cu-host-free ((p int)) -> i64 !ffi (if (and (not (= p 0)) (live? p 0)) (inc! (uhost)) (free-pin! p 0)) 0)
+;; Frees the first pinned block from i on that is p and still allocated.
+(def- free-pin! ((p int) (i i64)) -> bool !ffi
+  (cond ((>= i (g (npin))) nil)
+        ((and (= (ffi-read-u64 (pin i) 0) p) (= (ffi-read-i64-fx (pin-freed i) 0) 0)) (x-free p) (ffi-write-i64 (pin-freed i) 0 1) t)
+        (t (free-pin! p (+ i 1)))))
+;; cuMemHostGetDevicePointer.
+(def cu-devptr ((d int) (h int) (fl i64)) -> i64 !ffi (ffi-write-u64 d 0 7340032) 0)
+;; cuMemsetD32Async.
+(def cu-memset32 ((p int) (v i64) (n int) (s int)) -> i64 0)
+;; cuEventCreate, and event calls of one, two and three arguments.
+(def cu-ev-create ((e int) (fl i64)) -> i64 !ffi (ffi-write-u64 e 0 100) 0)
+(def cu-ok1 ((a int)) -> i64 0)
+(def cu-ok2 ((a int) (b int)) -> i64 0)
+(def cu-ok3 ((a int) (b int) (fl i64)) -> i64 0)
+;; Graph capture, instantiation and replay; a replay is one 3 ms operation of communicator 1.
+(def cu-g-begin ((s int) (mode i64)) -> i64 0)
+(def cu-g-end ((s int) (out int)) -> i64 !ffi (ffi-write-u64 out 0 1) 0)
+(def cu-g-inst ((e int) (graph int) (fl int)) -> i64 !ffi (ffi-write-u64 e 0 2) 0)
+(def cu-g-launch ((e int) (s int)) -> i64 !ffi (enqueue! s 3 0 1 0 0) 0)
+
+;; Field nm of the library's exchange state.
+(def- fx-of ((nm str)) -> int (!io !ffi) (fld (addr "g_fx") nm))
+
+;; cuMemcpyHtoDAsync_v2: an upload of the header block starts the next exchange. It records the blocks of the faulted exchange and
+;; of the next one, and counts an upload into blocks that another copy still uses.
+(def cu-h2d ((d int) (p int) (n int) (s int)) -> i64 (!io !ffi)
+  (check-stage!)
+  (if (or (not (= d (fx-of "g_fx.dbuf"))) (not (= n (k "RT_FX_HDR")))) 0
+    (progn
+      (inc! (exch))
+      (if (live? p d) (inc! (ovlp)) nil)
+      (cond ((faulted?) (ga! (h1) p) (ga! (d1) d)) ((> (g (exch)) (g (fexch))) (ga! (h2) p) (ga! (d2) d)) (t nil))
+      (x-memcpy (hdr 0) p 128)
+      (enqueue! s (if (faulted?) (g (sdur)) 1) (if (faulted?) (g (smode)) 0) 0 p d)
+      (if (faulted?) (progn (g! (ss0) (queue-no s)) (g! (sl0) (ffi-read-i64-fx (qlen (queue-no s)) 0))) nil)
+      0)))
+;; cuMemcpyDtoDAsync_v2.
+(def cu-d2d ((d int) (src int) (n int) (s int)) -> i64 !ffi (if (fault? 3) 999 0))
+;; cuMemcpyDtoHAsync_v2: reads back the gathered headers.
+(def cu-d2h ((d int) (src int) (n int) (s int)) -> i64 (!io !ffi)
+  (if (fault? 5) 999
+    (let ((off (- src (fx-of "g_fx.dbuf"))))
+      (if (and (> off 0) (<= off 256)) (x-memcpy d (hdr (word (/ off 128))) n) nil)
+      0)))
+;; cuLaunchKernel: the staging kernel starts the next exchange.
+(def cu-kernel ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (sm i64) (s int) (ps int) (ex int)) -> i64 (!io !ffi)
+  (if (not (= f (fx-of "g_fx.fn_stage"))) 0
+    (progn (inc! (exch)) (if (fault? 4) 999 (progn (enqueue! s 1 0 0 0 (fx-of "g_fx.dbuf")) 0)))))
+
+;; ---- NCCL entry points ----
+
+;; The peer's header: this rank's record and settings, as rank 1.
+(def- peer-header! () -> bool (!io !ffi)
+  (let* ((h (hdr 0)) (cfg (x-calloc 14 8))
+         (put-cfg! (lambda ((i i64) (nm str)) -> any (ffi-write-u64 cfg (* i 8) (fld h (cat "RtFxHdr." nm))))))
+    (ffi-write-i64 cfg 0 1)
+    (put-cfg! 1 "block_cap") (put-cfg! 2 "flags") (put-cfg! 3 "trust_hash") (put-cfg! 4 "trust_n") (put-cfg! 5 "inline_req")
+    (put-cfg! 6 "trust_req") (put-cfg! 7 "audit_n") (put-cfg! 8 "audit_hash") (put-cfg! 9 "audit_req") (put-cfg! 10 "graph_req")
+    (put-cfg! 12 "os_host")
+    (x-hdr (hdr 2) 128 (+ h (k "RtFxHdr.pf")) (k "RtFxHdr.pf#") cfg 112)
+    (x-free cfg)
+    t))
+
+;; ncclAllGather of the headers: fault 1 fails before anything is queued, and fault 2 fails after queueing a gather that only an
+;; abort ends.
+(def nccl-allgather ((sb int) (rb int) (n int) (dt i64) (comm int) (s int)) -> i64 (!io !ffi)
+  (check-stage!)
+  (inc! (ag-calls))
+  (cond
+    ((not (= sb (fx-of "g_fx.dbuf"))) 0)
+    ((fault? 1) 1)
+    (t (x-memcpy (hdr 1) (hdr 0) 128)
+       (peer-header!)
+       (let ((partial (fault? 2)))
+         (enqueue! s 1 (if partial 1 0) (queue-no comm) 0 (fx-of "g_fx.dbuf"))
+         (if partial (progn (g! (ags) (queue-no s)) (g! (agl) (ffi-read-i64-fx (qlen (queue-no s)) 0)) 1) 0)))))
+;; ncclAllReduce.
+(def nccl-allreduce ((sb int) (rb int) (n int) (dt i64) (op i64) (comm int) (s int)) -> i64 0)
+;; ncclCommAbort: records the first abort of each communicator, unless aborts are stalled.
+(def nccl-abort ((comm int)) -> i64 !ffi
+  (let ((id (queue-no comm)))
+    (g! (amask) (fxor (g (amask)) (fxshl 1 (- id 1))))
+    (cond ((= (g (amode)) 2) 1)
+          ((= (ffi-read-i64-fx (cabort id) 0) 0) (ffi-write-i64 (cabort id) 0 (g (vms))) 0)
+          (t 0))))
+
+;; ---- Library state of one scenario ----
+
+;; Sets "<root>.<name>" of the object at p for each (name . value).
+(def- set-all! ((p int) (root str) (vs (list (pair str int)))) -> bool (!io !ffi)
+  (if (null vs) t (progn (fld! p (cat root "." (car (car vs))) (cdr (car vs))) (set-all! p root (cdr vs)))))
+
+;; The driver table of a session.
+(def- cuda-table () -> (list (pair str int)) !ffi
+  (let ((ok1 (ffi-callback cu-ok1 ((a c-ptr)) -> i32)) (ok2 (ffi-callback cu-ok2 ((a c-ptr) (b c-ptr)) -> i32)))
+    (list
+      (cons "cu.cuStreamSynchronize" (ffi-callback cu-sync ((s c-ptr)) -> i32)) (cons "cu.cuStreamDestroy_v2" ok1)
+      (cons "cu.cuMemAlloc_v2" (ffi-callback cu-alloc ((p c-ptr) (n u64)) -> i32))
+      (cons "cu.cuMemFree_v2" (ffi-callback cu-free ((p c-ptr)) -> i32))
+      (cons "cu.cuMemsetD32Async" (ffi-callback cu-memset32 ((p c-ptr) (v u32) (n u64) (s c-ptr)) -> i32))
+      (cons "cu.cuMemcpyHtoDAsync_v2" (ffi-callback cu-h2d ((d c-ptr) (p c-ptr) (n u64) (s c-ptr)) -> i32))
+      (cons "cu.cuMemcpyDtoHAsync_v2" (ffi-callback cu-d2h ((d c-ptr) (src c-ptr) (n u64) (s c-ptr)) -> i32))
+      (cons "cu.cuMemcpyDtoDAsync_v2" (ffi-callback cu-d2d ((d c-ptr) (src c-ptr) (n u64) (s c-ptr)) -> i32))
+      (cons "cu.cuLaunchKernel"
+            (ffi-callback cu-kernel ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (s c-ptr) (ps c-ptr) (ex c-ptr))
+                          -> i32))
+      (cons "cu.cuEventCreate" (ffi-callback cu-ev-create ((e c-ptr) (fl u32)) -> i32)) (cons "cu.cuEventRecord" ok2)
+      (cons "cu.cuEventSynchronize" ok1) (cons "cu.cuEventDestroy_v2" ok1) (cons "cu.cuStreamWaitEvent" (ok3-ptr))
+      (cons "cu.cuStreamBeginCapture_v2" (ffi-callback cu-g-begin ((s c-ptr) (mode i32)) -> i32))
+      (cons "cu.cuStreamEndCapture" (ffi-callback cu-g-end ((s c-ptr) (out c-ptr)) -> i32))
+      (cons "cu.cuGraphInstantiateWithFlags" (ffi-callback cu-g-inst ((e c-ptr) (graph c-ptr) (fl u64)) -> i32))
+      (cons "cu.cuGraphLaunch" (ffi-callback cu-g-launch ((e c-ptr) (s c-ptr)) -> i32))
+      (cons "cu.cuGraphDestroy" ok1) (cons "cu.cuGraphExecDestroy" ok1) (cons "cu.cuModuleUnload" ok1))))
+;; A driver call of three arguments that does nothing.
+(def- ok3-ptr () -> int !ffi (ffi-callback cu-ok3 ((a c-ptr) (b c-ptr) (fl u32)) -> i32))
+
+;; Marks user streams 1 to 3 as created, with queue numbers sb + i.
+(def- fill-streams! ((ss int) (sb i64) (i i64)) -> bool (!io !ffi)
+  (if (> i 3) t
+    (progn (ffi-write-u8 (+ ss (k "RtCudaStreamsState.stream_used")) i 1)
+           (ffi-write-u64 (+ ss (k "RtCudaStreamsState.streams")) (* i 8) (+ sb i))
+           (fill-streams! ss sb (+ i 1)))))
+
+;; Fills tensor slots 1 and 2 with live 16-element f32 device tensors.
+(def- fill-tensors! ((st int) (i i64)) -> bool (!io !ffi)
+  (if (> i 2) t
+    (progn
+      (set-all! (+ st (k "RtState.slots") (* i (k "sizeof(RtSlot)"))) "RtSlot"
+                (list (cons "in_use" 1) (cons "gen" 1) (cons "is_cuda" 1) (cons "dtype" (k "DT_F32")) (cons "numel" 16) (cons "nbytes" 64)
+                      (cons "alloc_bytes" 64) (cons "dev_ptr" (* i 65536))))
+      (fill-tensors! st (+ i 1)))))
+
+;; Registers session idx, whose default stream is queue sb; returns its handle.
+(def- session! ((idx i64) (sb i64)) -> i64 (!io !ffi)
+  (let ((st (x-calloc 1 (k "sizeof(RtState)"))) (ss (x-calloc 1 (k "sizeof(RtCudaStreamsState)"))) (h (+ 4097 idx)))
+    (set-all! st "RtState" (list (cons "streams_state" ss) (cons "is_cuda" 1) (cons "cu.loaded" 1) (cons "cu.stream" sb)
+                                 (cons "has_user_streams" 1) (cons "active_handles" 2) (cons "last_new_slot" 2)))
+    (set-all! st "RtState" (cuda-table))
+    (set-all! ss "RtCudaStreamsState" (list (cons "cuStreamWaitEvent" (ok3-ptr)) (cons "default_stream" sb)))
+    (fill-streams! ss sb 1)
+    (fill-tensors! st 1)
+    (set-all! (+ (addr "g_ffi_ctxs") (* idx (k "sizeof(FfiCtxSlot)"))) "FfiCtxSlot"
+              (list (cons "in_use" 1) (cons "session_id" (+ idx 1)) (cons "handle" h) (cons "st" st)))
+    h))
+
+;; Session idx's state.
+(def- session-state ((idx i64)) -> int (!io !ffi) (fld (+ (addr "g_ffi_ctxs") (* idx (k "sizeof(FfiCtxSlot)"))) "FfiCtxSlot.st"))
+;; Process group i.
+(def- group ((i i64)) -> int (!io !ffi) (+ (addr "g_dist_groups") (* i (k "sizeof(RtDistGroup)"))))
+
+;; Zeroes each global.
+(def- clear-globals! ((nms (list str))) -> bool (!io !ffi)
+  (if (null nms) t (progn (x-memset (addr (car nms)) 0 (k (cat "sizeof(" (car nms) ")"))) (clear-globals! (cdr nms)))))
+
+;; Marks two-rank group i of session owner live on communicator i + 1.
+(def- open-group! ((i i64) (owner int)) -> bool (!io !ffi)
+  (set-all! (group i) "RtDistGroup"
+            (list (cons "active" 1) (cons "is_nccl" 1) (cons "pg_id" i) (cons "world_size" 2) (cons "owner" owner) (cons "send_fd" -1)
+                  (cons "recv_fd" -1) (cons "timeout_ms" 200) (cons "fx_graph_ok" 1) (cons "nccl_comm" (+ i 1)))))
+
+;; Points the library's NCCL and exchange tables at this driver, as the scenario asks.
+(def- open-tables! ((wq i64) (am i64) (inl i64) (kp i64)) -> bool (!io !ffi)
+  (let ((abort (if (= am 0) 0 (ffi-callback nccl-abort ((c c-ptr)) -> i32))))
+    (set-all! (addr "g_fx") "g_fx"
+              (list (cons "syms" 1) (cons "enabled" 1) (cons "inline_env" 0)
+                    (cons "cuMemHostAlloc" (ffi-callback cu-host-alloc ((pp c-ptr) (n u64) (fl u32)) -> i32))
+                    (cons "cuMemFreeHost" (ffi-callback cu-host-free ((p c-ptr)) -> i32))))
+    (set-all! (addr "g_dg") "g_dg" (list (cons "tried" 1) (cons "env" 1) (cons "cuEventRecordWithFlags" (ok3-ptr))))
+    (set-all! (addr "g_nccl") "g_nccl"
+              (list (cons "loaded" 1) (cons "ncclCommAbort" abort)
+                    (cons "ncclAllGather"
+                          (ffi-callback nccl-allgather ((sb c-ptr) (rb c-ptr) (n u64) (dt i32) (c c-ptr) (s c-ptr)) -> i32))
+                    (cons "ncclAllReduce"
+                          (ffi-callback nccl-allreduce ((sb c-ptr) (rb c-ptr) (n u64) (dt i32) (op i32) (c c-ptr) (s c-ptr)) -> i32))))
+    (set-all! (addr "g_nccl_p2p") "g_nccl_p2p"
+              (list (cons "tried" 1) (cons "cu_tried" 1) (cons "ncclCommAbort" abort)
+                    (cons "cuStreamQuery" (if (= wq 0) 0 (ffi-callback cu-query ((s c-ptr)) -> i32)))
+                    (cons "cuEventQuery" (ffi-callback cu-ok1 ((a c-ptr)) -> i32))))
+    (if (= inl 1)
+      (progn (fld! (addr "g_fx") "g_fx.mod" 1) (set-all! (group 0) "RtDistGroup" (list (cons "fx_inline_max" 256) (cons "fx_mode_cap" 256))))
+      nil)
+    (if (= kp 1)
+      (set-all! (addr "g_fx") "g_fx"
+                (list (cons "cuMemHostGetDevicePointer" (ffi-callback cu-devptr ((d c-ptr) (h c-ptr) (fl u32)) -> i32)) (cons "mod" 1)
+                      (cons "fn_stage" 1)))
+      nil)
+    t))
+
+;; ---- Scenarios ----
+
+;; First line of a reply, up to a carriage return, newline or tab.
+(def- first-line ((r str) (i i64)) -> str
+  (if (or (fx>= i (len r)) (fx= (byte r i) 13) (fx= (byte r i) 10) (fx= (byte r i) 9)) (sub r 0 i) (first-line r (fx+ i 1))))
+
+;; Runs one command of request 7 in session h and returns the first line of the reply.
+(def- rpc! ((h i64) (cmd str)) -> str !ffi
+  (let* ((line (cat "V1 7 " cmd)) (n (len line)) (in (x-malloc (+ n 1))) (out (x-malloc 256)) (got (x-calloc 1 8)))
+    (ffi-write-bytes in n line)
+    (ffi-write-u8 in n 0)
+    (x-rpc h in n out 256 got)
+    (let* ((m (ffi-read-i64-fx got 0)) (r (first-line (ffi-read-str out (if (< m 256) m 255)) 0)))
+      (x-free in)
+      (x-free out)
+      (x-free got)
+      r)))
+
+;; Graph id of an "OK 7 <gid>" reply, or 0.
+(def- gid-of ((r str)) -> i64
+  (let ((ts (s/split-ws r)))
+    (if (and (fx>= (length ts) 3) (equal (nth 0 ts) "OK") (equal (nth 1 ts) "7")) (or (s/parse-int-strict (nth 2 ts)) 0) 0)))
+
+;; Captures an all-reduce of group 0 into a graph and returns its id.
+(def- capture-graph! ((h i64) (io str)) -> i64 !ffi
+  (rpc! h "CGRAPH_BEGIN")
+  (rpc! h (cat "DIST_ALLREDUCE 0 1 sum " io))
+  (gid-of (rpc! h "CGRAPH_END")))
+
+;; Calls rt_fx_exchange itself on group 0 of session st; returns "<code> <message>".
+(def- direct-exchange! ((st int)) -> str (!io !ffi)
+  (let ((pf (x-calloc 1 (k "sizeof(DistPreflight)"))) (ec (x-calloc 1 64)) (eb (x-calloc 1 180)))
+    (set-all! pf "DistPreflight" (list (cons "op_code" 1) (cons "seq_num" 1)))
+    (ffi-write-u64 (tls-addr "g_wire_st") 0 st)
+    (ffi-write-u64 (tls-addr "g_rt_reg_owner") 0 st)
+    (call-c-fn (c-fn (c-ptr c-ptr c-ptr u8 c-ptr c-ptr c-ptr c-ptr c-ptr u64) -> u8) (k "fn:rt_fx_exchange") st (group 0) pf 0 0 0 0 ec eb 180)
+    (let ((r (cat (or (ffi-read-cstr ec 64) "") " " (or (ffi-read-cstr eb 180) ""))))
+      (x-free pf)
+      (x-free ec)
+      (x-free eb)
+      r)))
+
+;; 1 for true.
+(def- b01 ((ok bool)) -> i64 (if ok 1 0))
+
+;; Frees the pinned blocks from i on that the library left allocated.
+(def- free-pins! ((i i64)) -> bool !ffi
+  (if (>= i (g (npin))) t
+    (progn (if (= (ffi-read-i64-fx (pin-freed i) 0) 0) (free-pin! (ffi-read-u64 (pin i) 0) i) nil) (free-pins! (+ i 1)))))
+
+;; Clears the driver's state, keeping its device allocator, and loads the scenario's faults.
+(def- arm! ((fe i64) (fk i64) (sd i64) (sm i64) (am i64) (sf i64)) -> bool (!io !ffi)
+  (let ((dev (ga (next-dev))))
+    (x-memset (state) 0 (state-bytes))
+    (ffi-write-i64 (state) 1016 (k "CLOCK_MONOTONIC"))
+    (ga! (next-dev) dev)
+    (g! (fexch) fe) (g! (fkind) fk) (g! (sdur) sd) (g! (smode) sm) (g! (amode) am) (g! (sfault) sf)
+    t))
+
+;; Telemetry after the faulted call, before the next one: the fields from dt to detached.
+(def- after-fault ((t0 i64) (s0 i64) (u0 i64) (sta int)) -> (vec str) (!io !ffi)
+  (let ((pg (group 0)))
+    (vec (cat "\tdt=" (str (- (g (vms)) t0)) "\tabort_mask=" (str (g (amask))) "\taborted=" (str (b01 (not (= (fld pg "RtDistGroup.aborted") 0))))
+              "\tcomm_null=" (str (b01 (= (fld pg "RtDistGroup.nccl_comm") 0))) "\tpois_a=" (str (b01 (not (= (fld sta "RtState.poisoned") 0)))))
+         (cat "\tsync_r1=" (str (- (g (syncs)) s0)) "\tsync_unb=" (str (- (g (sync-unb)) u0)) "\tag_calls=" (str (g (ag-calls)))
+              "\tstage_done=" (str (b01 (or (= (g (sl0)) 0) (<= (end-of (g (ss0)) (g (sl0))) (g (vms))))))
+              "\tag_done=" (str (b01 (and (not (= (g (agl)) 0)) (<= (end-of (g (ags)) (g (agl))) (g (vms))))))
+              "\tdetached=" (str (b01 (and (= (fx-of "g_fx.dbuf") 0) (= (fx-of "g_fx.hbuf") 0))))))))
+
+;; Runs scenario nm and prints its telemetry line.
+(def- run-one! ((nm str) (v (list i64))) -> bool (!io !ffi)
+  (let* ((wq (at v 4)) (am (at v 5)) (sf (at v 6)) (inl (at v 7)) (kp (at v 8)) (cg (= (at v 9) 1)) (two (= (at v 10) 1)) (dir (= (at v 11) 1)))
+    (arm! (at v 0) (at v 1) (at v 2) (at v 3) am sf)
+    (clear-globals! (list "g_fx" "g_dg" "g_dgraph" "g_ffi_ctxs" "g_dist_groups"))
+    (let* ((ha (session! 0 8)) (hb (if two (session! 1 16) 0)) (sta (session-state 0)) (stb (if two (session-state 1) sta))
+           (_l (wr! (addr "g_ffi_live_count") (k "sizeof(g_ffi_live_count)") (if two 2 1)))
+           (_g (progn (open-group! 0 sta) (open-group! 1 stb) (open-tables! wq am inl kp)))
+           (handle (lambda ((i i64)) -> str (str (call-c-fn (c-fn (i32 u64) -> u64) (k "fn:rt_make_handle") i 1))))
+           (io (cat (handle 1) " " (handle 2)))
+           (_q (if (>= sf 2) (fld! sta "RtState.cu.cuStreamIsCapturing" (ffi-callback cu-capture ((s c-ptr) (out c-ptr)) -> i32)) nil))
+           (_v (g! (vms) 1000))
+           (gid (if cg (capture-graph! ha io) 0))
+           (_s (rpc! ha "STREAM_SET 2"))
+           (t0 (g (vms))) (s0 (g (syncs))) (u0 (g (sync-unb)))
+           (r1 (cond (dir (direct-exchange! sta))
+                     (cg (rpc! ha (cat "CGRAPH_RUN " (str gid) " 1 1")))
+                     ((= inl 1) (rpc! ha (cat "DIST_ALLREDUCE 0 1 sum " io)))
+                     (t (rpc! ha "DIST_BARRIER 0 1"))))
+           (mid (after-fault t0 s0 u0 sta))
+           (_k (if (= kp 1) (set-all! (addr "g_fx") "g_fx" (list (cons "fn_stage" 0) (cons "hbuf_mapped" 0))) nil))
+           (_f (g! (sfault) 0))
+           (next (if two hb ha)) (r2s (rpc! next "STREAM_SET 3")) (r2 (rpc! next "DIST_BARRIER 1 1"))
+           (pb (b01 (and two (not (= (fld stb "RtState.poisoned") 0)))))
+           (same (lambda ((a int) (b int)) -> str (str (b01 (and (not (= a 0)) (= a b))))))
+           (pairs (cat "\tsame_h=" (same (ga (h1)) (ga (h2))) "\tsame_d=" (same (ga (d1)) (ga (d2))))))
+      (if (and cg (> gid 0)) (rpc! ha (cat "CGRAPH_FREE " (str gid))) nil)
+      (x-destroy ha)
+      (if two (x-destroy hb) nil)
+      (let ((ends (cat "\thbuf_end=" (str (b01 (= (fx-of "g_fx.hbuf") 0))) "\tdbuf_end=" (str (b01 (= (fx-of "g_fx.dbuf") 0))))))
+        (free-pins! 0)
+        (g! (vms) 0)
+        (print (cat "name=" nm "\tr1=" r1 "\tr2_s3=" r2s "\tr2=" r2 (at mid 0) "\tpois_b=" (str pb) (at mid 1) pairs "\tovlp=" (str (g (ovlp)))
+                    "\tstale_w=" (str (g (stale))) "\tudev=" (str (g (udev))) "\tuhost=" (str (g (uhost))) ends))
+        t))))
+
+;; Every line of stdin. They are read before the first scenario, because destroying a session of zeroed state closes descriptor 0.
+(def- all-lines ((acc (list str))) -> (list str) !io (let ((ln (read-line))) (if (null ln) (reverse acc) (all-lines (cons ln acc)))))
+
+;; Runs the scenario of each line.
+(def- run-lines! ((ls (list str))) -> bool (!io !ffi)
+  (if (null ls) t
+    (let ((ts (s/split-ws (car ls))))
+      (cond ((null ts) nil)
+            ((fx= (length ts) 13) (run-one! (car ts) (map-ints (cdr ts))))
+            (t (error (cat "bad scenario line: " (car ls)))))
+      (run-lines! (cdr ls)))))
+;; Parses decimal tokens.
+(def- map-ints ((ts (list str))) -> (list i64) (if (null ts) nil (cons (int (car ts)) (map-ints (cdr ts)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (bridge-load! (nth 1 (sys-argv)))
+  (let ((st (x-calloc 1 (state-bytes))))
+    (state! st)
+    (ga! (next-dev) (first-dev))
+    (run-lines! (all-lines nil))
+    (state! 0)
+    (x-free st)
+    (print "W9D_FX_LIFETIME_OK")
+    0))

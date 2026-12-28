@@ -3,14 +3,14 @@
 ;;; C ABI: a clean unload, five mock-CUDA capture + replay cycles without a leak, the stuck-capture pin, SIGBUS chaining across
 ;;; destroy and dlclose, and repeated safetensors cycles. Each unload check runs in its own fork() child, before this process
 ;;; pins the library. Under Valgrind everything runs in this one process, so that its exit reports every leak, except the
-;;; exported tensor check, which keeps its child, and the two checks that keep a session live on purpose, which are skipped. Linked by tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 shim, for the SIGBUS handlers and
-;;; the bridge table.
+;;; exported tensor check, which keeps its child, and the two checks that keep a session live on purpose, which are skipped. Linked by tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 bridge, for the SIGBUS handlers and
+;;; the names of C constants.
 
 (import str :as s)
 (import m21_rt_cuda_kit)
+(import m21_driver_hooks)
 (import m21_rt_guard_kit)
 
-(extern-c wb-heap-used "c6b_heap_used" () -> u64)
 (extern-c x-fcntl "fcntl" ((fd i32) (cmd i32)) -> i32)
 
 ;; Path of the library under test.
@@ -150,17 +150,17 @@
 
 ;; Runs plan cycles [cyc, 5); returns the C heap in use after the first one.
 (def- plan-cycles! ((cyc i64) (base int)) -> int (!io !ffi)
-  (if (>= cyc 5) base (progn (plan-cycle! cyc) (plan-cycles! (+ cyc 1) (if (= cyc 0) (wb-heap-used) base)))))
+  (if (>= cyc 5) base (progn (plan-cycle! cyc) (plan-cycles! (+ cyc 1) (if (= cyc 0) (heap-used) base)))))
 
 ;; Five capture + replay + destroy + dlclose cycles unload every time, leave no descriptor open, and keep heap growth under 64 KiB.
 ;; Under Valgrind (vg), which owns malloc, the leak report at exit stands in for the heap counter.
 (def- plan-clean! ((vg bool)) -> any (!io !ffi)
   (bus-dfl!)
   (setenv! "ALIEN_ML_PLAN_CGRAPH" "1")
-  (let* ((fds (open-fds 0 0)) (base (plan-cycles! 0 0)) (grown (- (wb-heap-used) base)))
+  (let* ((fds (open-fds 0 0)) (base (plan-cycles! 0 0)) (grown (- (heap-used) base)))
     (check! (= (open-fds 0 0) fds) "dlopen host: plan cycles leave no descriptor open")
     (cond (vg nil)
-          ((= base 0) (print "[SKIP] m21_rt_cuda_dlopen: heap growth over the plan cycles: mallinfo2 not found"))
+          ((= base 0) (print "[SKIP] m21_rt_cuda_dlopen: heap growth over the plan cycles: malloc_info not found"))
           (t (check! (< grown 65536) (cat "dlopen host: plan cycles heap growth " (str grown) " B"))))))
 
 ;; With graph A live, a capture whose end fails with 908 poisons the session and keeps the library mapped after dlclose.

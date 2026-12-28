@@ -1,0 +1,546 @@
+;;; tests/ml/w31_pure_drivers/dwarf_reader.aln
+;;; Reads C layouts, enumerators and symbol locations straight from the DWARF 4 sections of a linked ELF64 executable, or layouts
+;;; and enumerators from a Mach-O64 object, so that Alien drivers can reach private state of the production C runtime. Units of other DWARF versions in the same image are skipped, and a name they define stays missing.
+;;; Damaged or truncated data, a name that two units define differently, and an array index outside its array are errors. Values are
+;;; exact up to 64 bits; an address, offset or size of 2^60 or more, which no fixnum holds, is an error when it is looked up.
+;;; bridge_selftest.aln checks each of these.
+
+(module dwarf_reader
+  (import str :as s)
+  (export Image load-image image-syms Mark mark-value mark-size dwarf-new Dwarf const-of addrs-of tls-of size-of field-of)
+
+  ;; Named byte ranges of one image and its symbol table, without the names that several private symbols share.
+  (struct Image (bytes str) (sects (map str (pair i64 i64))) (syms (map str Mark)))
+  ;; One defined symbol. Mach-O has no sizes, so there the distance to the next symbol stands in.
+  (struct Mark (start int) (extent int))
+  ;; Best symbol of a name so far, whether it is visible to other objects, and whether an equally visible one differs from it.
+  (struct Cand (mark Mark) (strong bool) (clash bool))
+
+  ;; ---- Checked loads from an immutable byte string: an offset outside it is an error, never a byte from its other end ----
+
+  ;; Message for n bytes at i that b does not have.
+  (def- outside ((b str) (i i64) (n i64)) -> str
+    (cat "damaged image: " (str n) " bytes at offset " (str i) " are outside its " (str (len b)) " bytes"))
+  ;; Message for a contradiction at offset i.
+  (def- damaged ((what str) (i i64)) -> str (cat "damaged image: " what " at offset " (str i)))
+  ;; Reads one byte.
+  (def- u8 ((b str) (i i64)) -> i64 (if (and (fx>= i 0) (fx< i (len b))) (byte b i) (error (outside b i 1))))
+  ;; Reads two little-endian bytes.
+  (def- u16 ((b str) (i i64)) -> i64
+    (if (and (fx>= i 0) (fx<= i (fx- (len b) 2))) (fx+ (byte b i) (fxshl (byte b (fx+ i 1)) 8)) (error (outside b i 2))))
+  ;; Reads four bytes.
+  (def- u32 ((b str) (i i64)) -> i64 (fx+ (u16 b i) (fxshl (u16 b (fx+ i 2)) 16)))
+  ;; Reads eight bytes as an unsigned value.
+  (def- u64 ((b str) (i i64)) -> int (+ (u32 b i) (* (u32 b (fx+ i 4)) 4294967296)))
+  ;; v as a file offset, count or size, which is far below 2^60 unless the image is damaged.
+  (def- small ((v int) (what str)) -> i64 (if (fixnump v) v (error (cat "damaged image: " what " is " (str v)))))
+  ;; v as an address, offset or size for the bridge table.
+  (def- below-2^60 ((v int) (what str)) -> i64 (if (fixnump v) v (error (cat what " is " (str v) ", which is not below 2^60"))))
+  ;; Address of m.
+  (def mark-value ((m Mark)) -> i64 (below-2^60 (mark-start m) "the address of a symbol"))
+  ;; Size of m.
+  (def mark-size ((m Mark)) -> i64 (below-2^60 (mark-extent m) "the size of a symbol"))
+  ;; Reads an eight-byte file offset or size.
+  (def- off64 ((b str) (i i64)) -> i64 (small (u64 b i) "a file offset or size"))
+  ;; Reads a NUL-terminated string.
+  (def- cstr ((b str) (i i64)) -> str
+    (let ((z (if (and (fx>= i 0) (fx< i (len b))) (string-find b (bytes-byte 0) i) -1)))
+      (if (fx< z 0) (error (damaged "string without an end" i)) (sub b i z))))
+
+  ;; ---- Containers ----
+
+  ;; True for the sections this reader decodes; a second one or one without plain contents is an error.
+  (def- needed? ((nm str)) -> bool (not (null (member nm (list ".debug_info" ".debug_abbrev" ".debug_str" ".symtab" ".strtab")))))
+
+  ;; Adds section nm, sz bytes at off, which must lie in b when it is one this reader needs.
+  (def- put-sect ((b str) (nm str) (off i64) (sz i64) (plain bool) (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (cond ((not (needed? nm)) acc)
+          ((has acc nm) (error (cat "damaged image: several sections are called " nm)))
+          ((not plain) (error (cat "section " nm " is compressed or has no contents")))
+          ((or (fx< off 0) (fx< sz 0) (fx> sz (fx- (len b) off))) (error (cat "damaged image: section " nm " is truncated")))
+          (t (put acc nm (cons off sz)))))
+
+  ;; ELF64 section headers [i, n) into name -> (offset . size).
+  (def- elf-sects ((b str) (sh i64) (names i64) (i i64) (n i64) (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (if (fx>= i n) acc
+      (let* ((h (fx+ sh (fx* i 64))) (nm (cstr b (fx+ names (u32 b h)))) (plain (and (not (fx= (u32 b (fx+ h 4)) 8)) (fx= (fxand (u32 b (fx+ h 8)) 2048) 0))))
+        (elf-sects b sh names (fx+ i 1) n (put-sect b nm (off64 b (fx+ h 24)) (off64 b (fx+ h 32)) plain acc)))))
+
+  ;; Adds symbol nm. A symbol visible to other objects beats private ones; private ones that differ clash.
+  (def- add-sym ((nm str) (m Mark) (strong bool) (acc (map str Cand))) -> (map str Cand)
+    (let ((c (map-get-or acc nm nil)))
+      (cond ((or (null c) (and strong (not (cand-strong c)))) (put acc nm (make-cand m strong nil)))
+            ((or (and (cand-strong c) (not strong)) (equal (cand-mark c) m)) acc)
+            (t (put acc nm (make-cand (cand-mark c) strong t))))))
+
+  ;; Symbols of cs without the clashing names, so that looking one up fails instead of finding an arbitrary one.
+  (def- settle ((nms (list str)) (cs (map str Cand)) (acc (map str Mark))) -> (map str Mark)
+    (if (null nms) acc
+      (let ((c (get cs (car nms)))) (settle (cdr nms) cs (if (cand-clash c) acc (put acc (car nms) (cand-mark c)))))))
+
+  ;; ELF64 symbols [i, end): keeps defined data, function and TLS symbols.
+  (def- elf-syms ((b str) (i i64) (end i64) (strs i64) (acc (map str Cand))) -> (map str Cand)
+    (if (fx>= i end) acc
+      (let* ((info (u8 b (fx+ i 4))) (kind (fxand info 15)) (nm (cstr b (fx+ strs (u32 b i)))))
+        (elf-syms b (fx+ i 24) end strs
+                  (if (or (fx= (u16 b (fx+ i 6)) 0) (fx= kind 3) (fx= kind 4) (equal nm "")) acc
+                    (add-sym nm (make-mark (u64 b (fx+ i 8)) (u64 b (fx+ i 16))) (fx>= info 16) acc))))))
+
+  ;; Loads an ELF64 image. A relocatable object is refused, because its DWARF offsets are still unresolved.
+  (def- load-elf ((b str)) -> Image
+    (let* ((sh (off64 b 40)) (n (u16 b 60)))
+      (cond ((fx= (u16 b 16) 1) (error "a relocatable ELF object has no final DWARF; link it first"))
+            ((or (fx= n 0) (not (fx= (u16 b 58) 64)) (fx>= (u16 b 62) n)) (error (damaged "no usable section headers" sh)))
+            ((fx> (fx* n 64) (fx- (len b) sh)) (error (damaged "truncated section headers" sh))))
+      (let* ((names (off64 b (fx+ sh (fx+ (fx* (u16 b 62) 64) 24)))) (ss (elf-sects b sh names 0 n (map)))
+             (st (map-get-or ss ".symtab" (cons 0 0))) (tab (map-get-or ss ".strtab" (cons 0 0))))
+        (if (fx= (mod (cdr st) 24) 0) nil (error (damaged "part of a symbol record" (fx+ (car st) (cdr st)))))
+        (let ((cs (elf-syms b (car st) (fx+ (car st) (cdr st)) (car tab) (map)))) (make-image b ss (settle (map-keys cs) cs (map)))))))
+
+  ;; Mach-O64 section records [i, n) of one LC_SEGMENT_64; DWARF section names lose their "__" prefix.
+  (def- macho-sects ((b str) (h i64) (i i64) (n i64) (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (if (fx>= i n) acc
+      (let* ((e (fx+ h (fx* i 80))) (sz (off64 b (fx+ e 40))) (off (u32 b (fx+ e 48))) (raw (sub b e (fx+ e 16)))
+             (z (string-find raw (bytes-byte 0) 0)) (nm (if (fx< z 0) raw (sub raw 0 z)))
+             (key (if (s/starts-with nm "__debug") (cat "." (sub nm 2 (len nm))) nm)))
+        (macho-sects b h (fx+ i 1) n (put-sect b key off sz t acc)))))
+
+  ;; Mach-O64 nlist records [i, n) as address -> (name . external), without the leading underscore of C names.
+  (def- macho-syms ((b str) (tab i64) (strs i64) (i i64) (n i64) (acc (map i64 (list (pair str bool))))) -> (map i64 (list (pair str bool)))
+    (if (fx>= i n) acc
+      (let* ((e (fx+ tab (fx* i 16))) (ty (u8 b (fx+ e 4))) (nm (cstr b (fx+ strs (u32 b e)))) (keep (and (fx= (fxand ty 238) 14) (s/starts-with nm "_")))
+             (v (if keep (small (u64 b (fx+ e 8)) (cat "the address of " nm)) 0)))
+        (macho-syms b tab strs (fx+ i 1) n
+                    (if keep (put acc v (cons (cons (sub nm 1 (len nm)) (fx= (fxand ty 1) 1)) (map-get-or acc v nil))) acc)))))
+
+  ;; Records names at address v, each sz bytes long.
+  (def- mark-all ((nms (list (pair str bool))) (v i64) (sz i64) (acc (map str Cand))) -> (map str Cand)
+    (if (null nms) acc (mark-all (cdr nms) v sz (add-sym (car (car nms)) (make-mark v sz) (cdr (car nms)) acc))))
+
+  ;; Sizes the symbols at each address of vs, which ascends, by the distance to the next one.
+  (def- size-rows ((vs (list i64)) (rows (map i64 (list (pair str bool)))) (acc (map str Cand))) -> (map str Cand)
+    (if (null vs) acc
+      (let ((v (car vs)))
+        (size-rows (cdr vs) rows (mark-all (get rows v) v (if (null (cdr vs)) 0 (fx- (car (cdr vs)) v)) acc)))))
+
+  ;; Walks Mach-O64 load commands [i, n).
+  (def- macho-cmds ((b str) (off i64) (i i64) (n i64) (acc Image)) -> Image
+    (if (fx>= i n) acc
+      (let ((cmd (u32 b off)) (sz (u32 b (fx+ off 4))))
+        (if (or (fx< sz 8) (fx> sz (fx- (len b) off))) (error (damaged "load command that does not fit" off)) nil)
+        (macho-cmds b (fx+ off sz) (fx+ i 1) n
+                    (cond
+                      ((fx= cmd 25) (make-image b (macho-sects b (fx+ off 72) 0 (u32 b (fx+ off 64)) (image-sects acc)) (image-syms acc)))
+                      ((fx= cmd 2)
+                       (let* ((rows (macho-syms b (u32 b (fx+ off 8)) (u32 b (fx+ off 16)) 0 (u32 b (fx+ off 12)) (map)))
+                              (cs (size-rows (map-keys rows) rows (map))))
+                         (make-image b (image-sects acc) (settle (map-keys cs) cs (map)))))
+                      (t acc))))))
+
+  ;; Loads the ELF64 or Mach-O64 file at path.
+  (def load-image ((path str)) -> Image !fs-ro
+    (let ((b (read-file path)))
+      (cond
+        ((and (fx= (u32 b 0) 1179403647) (fx= (u16 b 4) 258)) (load-elf b))
+        ((fx= (u32 b 0) 4277009103) (macho-cmds b 32 0 (u32 b 16) (make-image b (map) (map))))
+        (t (error (cat "not a little-endian ELF64 or Mach-O64 file: " path))))))
+
+  ;; ---- DWARF entries ----
+
+  ;; One abbreviation: tag, whether children follow, and its attribute and form codes in pairs.
+  (struct Abbrev (tag i64) (kids bool) (specs (list i64)))
+  ;; One decoded entry: file offset of the next one, and the attributes that this reader uses by DWARF code. Numbers, names as file
+  ;; offsets of strings, and references as file offsets of entries are in nums. A form that states no number is in blocks as
+  ;; (form . file offset).
+  (struct Die (tag i64) (kids bool) (next i64) (nums (map i64 int)) (blocks (map i64 (pair i64 i64))))
+  ;; Unit in hand: image bytes, range of .debug_str, file offsets of this unit and of its end, and its abbreviations.
+  (struct Unit (b str) (strs (pair i64 i64)) (base i64) (end i64) (abbrevs (map i64 Abbrev)))
+  ;; Indexes over every unit: each definition of a record or typedef and of a file-scope variable, entry points, and the distinct
+  ;; values of an enumerator, by name. A function that the compiler split has several entry points: its own and those of its
+  ;; outlined parts.
+  (struct Dwarf (types (map str (list (pair Unit i64)))) (vars (map str (list (pair Unit i64)))) (fns (map str (list int))) (enums (map str (list int))))
+
+  ;; Unsigned LEB128 at i as (value . next), for codes and lengths, which stay below 2^56.
+  (def- uleb ((b str) (i i64) (sh i64) (acc i64)) -> (pair i64 i64)
+    (let* ((x (u8 b i)) (d (fxand x 127)) (v (if (fx< sh 56) (fxor acc (fxshl d sh)) acc)))
+      (cond ((and (fx>= sh 56) (not (fx= d 0))) (error (damaged "oversized LEB128 number" i)))
+            ((fx< x 128) (cons v (fx+ i 1)))
+            (t (uleb b (fx+ i 1) (fx+ sh 7) v)))))
+
+  ;; File offset after the LEB128 number at i.
+  (def- leb-end ((b str) (i i64)) -> i64 (if (fx< (u8 b i) 128) (fx+ i 1) (leb-end b (fx+ i 1))))
+
+  ;; Exact LEB128 value at i, whose first byte counts scale; anything outside -2^63 .. 2^64 - 1 is an error.
+  (def- leb ((b str) (i i64) (scale int) (acc int) (signed bool)) -> int
+    (let* ((x (u8 b i)) (v (+ acc (* (fxand x 127) scale))) (r (if (and signed (fx>= x 64) (fx< x 128)) (- v (* scale 128)) v)))
+      (cond ((> scale 9223372036854775808) (error (damaged "oversized LEB128 number" i)))
+            ((fx>= x 128) (leb b (fx+ i 1) (* scale 128) v signed))
+            (t (in-64 r i)))))
+
+  ;; v, which the image states at i, when it fits 64 bits.
+  (def- in-64 ((v int) (i i64)) -> int
+    (if (or (< v -9223372036854775808) (> v 18446744073709551615)) (error (damaged "number of more than 64 bits" i)) v))
+
+  ;; Attribute and form pairs from i as (codes . next).
+  (def- specs-at ((b str) (i i64) (end i64) (acc (list i64))) -> (pair (list i64) i64)
+    (let* ((a (uleb b i 0 0)) (f (uleb b (cdr a) 0 0)))
+      (cond ((fx> (cdr f) end) (error (damaged "truncated abbreviation" i)))
+            ((and (fx= (car a) 0) (fx= (car f) 0)) (cons (reverse acc) (cdr f)))
+            (t (specs-at b (cdr f) end (cons (car f) (cons (car a) acc)))))))
+
+  ;; Abbreviation table at i, inside a section that ends at end.
+  (def- abbrevs-at ((b str) (i i64) (end i64) (acc (map i64 Abbrev))) -> (map i64 Abbrev)
+    (let ((code (if (fx< i end) (uleb b i 0 0) (error (damaged "abbreviation table without an end" i)))))
+      (if (fx= (car code) 0) acc
+        (let* ((tag (uleb b (cdr code) 0 0)) (sp (specs-at b (fx+ (cdr tag) 1) end nil)))
+          (if (has acc (car code)) (error (damaged "repeated abbreviation" i)) nil)
+          (abbrevs-at b (cdr sp) end (put acc (car code) (make-abbrev (car tag) (fx= (u8 b (cdr tag)) 1) (car sp))))))))
+
+  ;; File offset after the value of form f at i.
+  (def- form-end ((b str) (f i64) (i i64)) -> i64
+    (cond
+      ((or (fx= f 14) (fx= f 19) (fx= f 23) (fx= f 6) (fx= f 16)) (fx+ i 4))
+      ((or (fx= f 11) (fx= f 12) (fx= f 17)) (fx+ i 1))
+      ((or (fx= f 5) (fx= f 18)) (fx+ i 2))
+      ((fx= f 25) i)
+      ((or (fx= f 24) (fx= f 9)) (let ((n (uleb b i 0 0))) (fx+ (cdr n) (car n))))
+      ((or (fx= f 13) (fx= f 15) (fx= f 21)) (leb-end b i))
+      ((or (fx= f 1) (fx= f 7) (fx= f 20) (fx= f 32)) (fx+ i 8))
+      ((fx= f 8) (fx+ (fx+ i (len (cstr b i))) 1))
+      ((fx= f 10) (fx+ (fx+ i 1) (u8 b i)))
+      ((fx= f 3) (fx+ (fx+ i 2) (u16 b i)))
+      ((fx= f 4) (fx+ (fx+ i 4) (u32 b i)))
+      (t (error (cat "unsupported DWARF 4 form " (str f))))))
+
+  ;; Value of form f at i (see Die), or nil for a form that states no number: a block, a location list, or a reference into
+  ;; another unit.
+  (def- form-value ((u Unit) (f i64) (i i64)) -> (? int)
+    (let ((b (unit-b u)))
+      (cond
+        ((fx= f 14) (if (fx< (u32 b i) (cdr (unit-strs u))) (fx+ (car (unit-strs u)) (u32 b i)) (error (damaged "string outside .debug_str" i))))
+        ((fx= f 8) i)
+        ((or (fx= f 11) (fx= f 12)) (u8 b i))
+        ((fx= f 5) (u16 b i))
+        ((fx= f 6) (u32 b i))
+        ((or (fx= f 1) (fx= f 7)) (u64 b i))
+        ((fx= f 13) (leb b i 1 0 t))
+        ((fx= f 15) (leb b i 1 0 nil))
+        ((fx= f 25) 1)
+        ((fx= f 17) (fx+ (unit-base u) (u8 b i)))
+        ((fx= f 18) (fx+ (unit-base u) (u16 b i)))
+        ((fx= f 19) (fx+ (unit-base u) (u32 b i)))
+        ((fx= f 20) (+ (unit-base u) (u64 b i)))
+        ((fx= f 21) (+ (unit-base u) (leb b i 1 0 nil)))
+        (t nil))))
+
+  ;; True for the attributes that Die keeps: sibling, location, name, byte_size, bit_offset, bit_size, low_pc, const_value,
+  ;; upper_bound, abstract_origin, count, data_member_location, encoding, specification, type and data_bit_offset.
+  (def- kept? ((a i64)) -> bool
+    (or (fx= a 1) (fx= a 2) (fx= a 3) (fx= a 11) (fx= a 12) (fx= a 13) (fx= a 17) (fx= a 28) (fx= a 47) (fx= a 49) (fx= a 55) (fx= a 56) (fx= a 62)
+        (fx= a 71) (fx= a 73) (fx= a 107)))
+
+  ;; Decodes the attribute values from i.
+  (def- attrs-at ((u Unit) (ab Abbrev) (sp (list i64)) (i i64) (nums (map i64 int)) (blocks (map i64 (pair i64 i64)))) -> Die
+    (if (null sp) (make-die (abbrev-tag ab) (abbrev-kids ab) i nums blocks)
+      (let* ((a (car sp)) (f (car (cdr sp))) (v (if (kept? a) (form-value u f i) nil)) (next (form-end (unit-b u) f i)))
+        (attrs-at u ab (cdr (cdr sp)) next (if (null v) nums (put nums a v)) (if (and (null v) (kept? a)) (put blocks a (cons f i)) blocks)))))
+
+  ;; Entry at i, which must lie inside the unit; the null entry has tag 0.
+  (def- die-at ((u Unit) (i i64)) -> Die
+    (let* ((code (if (and (fx> i (unit-base u)) (fx< i (unit-end u))) (uleb (unit-b u) i 0 0) (error (damaged "entry outside its unit" i))))
+           (ab (map-get-or (unit-abbrevs u) (car code) nil))
+           (d (cond ((fx= (car code) 0) (make-die 0 nil (cdr code) (map) (map)))
+                    ((null ab) (error (damaged (cat "entry with unknown abbreviation " (str (car code))) i)))
+                    (t (attrs-at u ab (abbrev-specs ab) (cdr code) (map) (map))))))
+      (if (fx> (die-next d) (unit-end u)) (error (damaged "entry that runs past its unit" i)) d)))
+
+  ;; Number in attribute a of d, or nil when d lacks it.
+  (def- num ((d Die) (a i64)) -> (? int)
+    (let ((v (map-get-or (die-nums d) a nil)) (f (map-get-or (die-blocks d) a nil)))
+      (if (null f) v (error (cat "DWARF attribute " (str a) " has form " (str (car f)) ", which states no number")))))
+
+  ;; True when d has attribute a in any form.
+  (def- with? ((d Die) (a i64)) -> bool (or (has (die-nums d) a) (has (die-blocks d) a)))
+
+  ;; Entry that attribute a of d refers to, or 0 when d lacks it; die-at checks that it lies in the unit.
+  (def- ref ((d Die) (a i64)) -> i64 (small (or (num d a) 0) "an entry offset"))
+
+  ;; Name of d, following the entry it completes; "" when it has none.
+  (def- die-name ((u Unit) (d Die)) -> str (name-at u d 16))
+  ;; die-name through at most fuel entries.
+  (def- name-at ((u Unit) (d Die) (fuel i64)) -> str
+    (let ((up (if (with? d 49) (ref d 49) (ref d 71))))
+      (cond ((with? d 3) (cstr (unit-b u) (small (or (num d 3) 0) "a name offset")))
+            ((fx= up 0) "")
+            ((fx= fuel 0) (error (damaged "endless chain of entries" up)))
+            (t (name-at u (die-at u up) (fx- fuel 1))))))
+
+  ;; Type of variable d, or of the declaration that it completes through at most fuel entries; 0 when neither states one.
+  (def- type-of ((u Unit) (d Die) (fuel i64)) -> i64
+    (cond ((with? d 73) (ref d 73))
+          ((not (with? d 71)) 0)
+          ((fx= fuel 0) (error (damaged "endless chain of entries" (ref d 71))))
+          (t (type-of u (die-at u (ref d 71)) (fx- fuel 1)))))
+
+  ;; File offset after the children that follow d.
+  (def- past-kids ((u Unit) (d Die)) -> i64
+    (cond ((not (die-kids d)) (die-next d))
+          ((not (with? d 1)) (past-level u (die-next d)))
+          ((fx> (ref d 1) (die-next d)) (ref d 1))
+          (t (error (damaged "sibling that does not follow" (die-next d))))))
+
+  ;; File offset after the null entry that ends the level starting at i.
+  (def- past-level ((u Unit) (i i64)) -> i64
+    (let ((d (die-at u i))) (if (fx= (die-tag d) 0) (die-next d) (past-level u (past-kids u d)))))
+
+  ;; ---- Indexes ----
+
+  ;; Little-endian two's-complement number in the bytes [i, j) of b, last first.
+  (def- wide-int ((b str) (i i64) (j i64) (acc int)) -> int
+    (if (fx<= j i) acc
+      (let ((x (u8 b (fx- j 1)))) (wide-int b i (fx- j 1) (+ (* acc 256) x)))))
+
+  ;; Value of enumerator d. GCC writes the values of an enumeration that needs more than 64 bits, such as one with -1 and 2^63, as
+  ;; blocks of 16 bytes.
+  (def- enum-value ((u Unit) (d Die) (nm str)) -> int
+    (let ((f (map-get-or (die-blocks d) 28 nil)) (b (unit-b u)))
+      (cond ((not (with? d 28)) (error (cat "damaged image: enumerator " nm " has no value")))
+            ((and f (fx= (car f) 10) (fx= (u8 b (cdr f)) 16))
+             (let* ((i (fx+ (cdr f) 1)) (v (wide-int b i (fx+ i 16) 0)))
+               (in-64 (if (fx>= (u8 b (fx+ i 15)) 128) (- v 340282366920938463463374607431768211456) v) i)))
+            (t (or (num d 28) 0)))))
+
+  ;; Adds the enumerators from i to acc, keeping each distinct value of a name.
+  (def- enums-at ((u Unit) (i i64) (acc (map str (list int)))) -> (map str (list int))
+    (let ((d (die-at u i)))
+      (cond ((fx= (die-tag d) 0) acc)
+            ((fx= (die-tag d) 40)
+             (let* ((nm (die-name u d)) (v (enum-value u d nm)) (vs (map-get-or acc nm nil)))
+               (enums-at u (die-next d) (if (null (member v vs)) (put acc nm (cons v vs)) acc))))
+            (t (enums-at u (past-kids u d) acc)))))
+
+  ;; Adds definition (u . i) of nm to m.
+  (def- define ((m (map str (list (pair Unit i64)))) (nm str) (u Unit) (i i64)) -> (map str (list (pair Unit i64)))
+    (put m nm (cons (cons u i) (map-get-or m nm nil))))
+
+  ;; Indexes the file-scope entries from i. A declaration never counts.
+  (def- index-unit ((u Unit) (i i64) (x Dwarf)) -> Dwarf
+    (let* ((d (die-at u i)) (tag (die-tag d)))
+      (if (fx= tag 0) x
+        (index-unit u (past-kids u d)
+          (cond
+            ((or (fx= tag 19) (fx= tag 23) (fx= tag 22))
+             (let ((nm (die-name u d)))
+               (if (or (equal nm "") (and (not (with? d 11)) (not (fx= tag 22)))) x
+                 (make-dwarf (define (dwarf-types x) (cat (if (fx= tag 22) "" "struct ") nm) u i) (dwarf-vars x) (dwarf-fns x) (dwarf-enums x)))))
+            ((and (fx= tag 52) (with? d 2))
+             (make-dwarf (dwarf-types x) (define (dwarf-vars x) (die-name u d) u i) (dwarf-fns x) (dwarf-enums x)))
+            ((and (fx= tag 46) (with? d 17))
+             (let ((nm (die-name u d)))
+               (make-dwarf (dwarf-types x) (dwarf-vars x) (put (dwarf-fns x) nm (cons (or (num d 17) 0) (map-get-or (dwarf-fns x) nm nil)))
+                           (dwarf-enums x))))
+            ((and (fx= tag 4) (die-kids d))
+             (make-dwarf (dwarf-types x) (dwarf-vars x) (dwarf-fns x) (enums-at u (die-next d) (dwarf-enums x))))
+            (t x))))))
+
+  ;; Indexes the units of .debug_info from i. abb and strs are the ranges of .debug_abbrev and .debug_str.
+  (def- units ((b str) (i i64) (end i64) (abb (pair i64 i64)) (strs (pair i64 i64)) (x Dwarf)) -> Dwarf
+    (if (fx>= i end) x
+      (let* ((n (if (fx<= i (fx- end 11)) (u32 b i) (error (damaged "truncated unit header" i)))) (next (fx+ (fx+ i 4) n)) (version (u16 b (fx+ i 4))))
+        (cond ((or (fx< n 7) (fx> next end)) (error (damaged "unit that does not fit .debug_info" i)))
+              ((or (fx< version 2) (fx> version 5)) (error (damaged (cat "unit of DWARF version " (str version)) i))))
+        (units b next end abb strs
+          (if (not (fx= version 4)) x
+            (let* ((_a (if (fx= (u8 b (fx+ i 10)) 8) nil (error (damaged "unit without 8-byte addresses" i)))) (stop (fx+ (car abb) (cdr abb)))
+                   (u (make-unit b strs i next (abbrevs-at b (fx+ (car abb) (u32 b (fx+ i 6))) stop (map)))) (cu (die-at u (fx+ i 11))))
+              (if (die-kids cu) (index-unit u (die-next cu) x) x)))))))
+
+  ;; Indexes the DWARF 4 units of im.
+  (def dwarf-new ((im Image)) -> Dwarf
+    (let* ((ss (image-sects im)) (none (cons 0 0)) (info (map-get-or ss ".debug_info" none)) (abb (map-get-or ss ".debug_abbrev" none)))
+      (cond ((fx= (cdr info) 0) (error "the image has no .debug_info section"))
+            ((fx= (cdr abb) 0) (error "the image has no .debug_abbrev section"))
+            (t (units (image-bytes im) (car info) (fx+ (car info) (cdr info)) abb (map-get-or ss ".debug_str" none)
+                      (make-dwarf (map) (map) (map) (map)))))))
+
+  ;; ---- One definition per name ----
+
+  ;; Source file of unit u as its compiler named it.
+  (def- unit-name ((u Unit)) -> str (die-name u (die-at u (fx+ (unit-base u) 11))))
+
+  ;; The definition that all of ds amount to, or nil for none; definitions that differ are an error that names both units.
+  (def- agreed ((what str) (ds (list (pair Unit i64))) (same? (fn (Unit i64 Unit i64) bool))) -> (? (pair Unit i64))
+    (cond ((null ds) nil)
+          ((null (cdr ds)) (car ds))
+          (t (let ((a (car ds)) (b (car (cdr ds))))
+               (if (same? (car a) (cdr a) (car b) (cdr b)) (agreed what (cdr ds) same?)
+                 (error (cat "conflicting definitions of " what " in " (unit-name (car b)) " and " (unit-name (car a)))))))))
+
+  ;; Definition of record or typedef nm, or nil. A typedef of a record that its unit only declares yields to a complete one.
+  (def- type-def ((x Dwarf) (nm str)) -> (? (pair Unit i64))
+    (let* ((all (map-get-or (dwarf-types x) nm nil)) (full (complete all)))
+      (agreed (cat "type " nm) (if (null full) all full) (lambda ((a Unit) (i i64) (b Unit) (j i64)) -> bool (same-type? a i b j 64)))))
+
+  ;; The definitions of ds that do not stand for a mere declaration.
+  (def- complete ((ds (list (pair Unit i64)))) -> (list (pair Unit i64))
+    (if (null ds) nil
+      (let* ((u (car (car ds))) (i (bare u (cdr (car ds)))) (d (if (fx= i 0) nil (die-at u i))))
+        (if (and d (record? d) (not (with? d 11))) (complete (cdr ds)) (cons (car ds) (complete (cdr ds)))))))
+
+  ;; Definition of file-scope variable nm, or nil.
+  (def- var-def ((x Dwarf) (nm str)) -> (? (pair Unit i64))
+    (agreed (cat "variable " nm) (map-get-or (dwarf-vars x) nm nil)
+            (lambda ((a Unit) (i i64) (b Unit) (j i64)) -> bool
+              (and (equal (place a i) (place b j)) (same-type? a (type-of a (die-at a i) 16) b (type-of b (die-at b j) 16) 64)))))
+
+  ;; True for a struct or union.
+  (def- record? ((d Die)) -> bool (or (fx= (die-tag d) 19) (fx= (die-tag d) 23)))
+
+  ;; True when attribute a has the same value, or is absent, in d and e.
+  (def- same-num? ((d Die) (e Die) (a i64)) -> bool (equal (num d a) (num e a)))
+
+  ;; True when the types at i of a and at j of b have one layout. Pointers agree whatever they point to.
+  (def- same-type? ((a Unit) (i i64) (b Unit) (j i64) (fuel i64)) -> bool
+    (let ((p (bare a i)) (q (bare b j)))
+      (cond ((fx= fuel 0) (error (damaged "endless nesting of types" i)))
+            ((or (fx= p q) (fx= p 0) (fx= q 0)) (fx= p q))
+            (t (let ((d (die-at a p)) (e (die-at b q)))
+                 (and (fx= (die-tag d) (die-tag e)) (same-num? d e 11) (same-num? d e 62) (equal (die-kids d) (die-kids e))
+                      (cond ((fx= (die-tag d) 1) (and (equal (dims a d) (dims b e)) (same-type? a (ref d 73) b (ref e 73) (fx- fuel 1))))
+                            ((and (record? d) (die-kids d)) (same-members? a (die-next d) b (die-next e) fuel))
+                            (t t))))))))
+
+  ;; First member entry from i, or the null entry that ends the level.
+  (def- member-from ((u Unit) (i i64)) -> Die
+    (let ((d (die-at u i))) (if (or (fx= (die-tag d) 0) (fx= (die-tag d) 13)) d (member-from u (past-kids u d)))))
+
+  ;; True when the members from i of a and from j of b agree in name, place and layout.
+  (def- same-members? ((a Unit) (i i64) (b Unit) (j i64) (fuel i64)) -> bool
+    (let ((d (member-from a i)) (e (member-from b j)))
+      (if (or (fx= (die-tag d) 0) (fx= (die-tag e) 0)) (fx= (die-tag d) (die-tag e))
+        (and (equal (die-name a d) (die-name b e)) (same-num? d e 56) (same-num? d e 12) (same-num? d e 13) (same-num? d e 107)
+             (same-type? a (ref d 73) b (ref e 73) (fx- fuel 1))
+             (same-members? a (past-kids a d) b (past-kids b e) fuel)))))
+
+  ;; ---- Lookups ----
+
+  ;; Value of enumerator nm, or nil; enumerators of that name with different values are an error.
+  (def const-of ((x Dwarf) (nm str)) -> (? int)
+    (let ((vs (map-get-or (dwarf-enums x) nm nil)))
+      (cond ((null vs) nil) ((null (cdr vs)) (car vs))
+            (t (error (cat "conflicting definitions of enumerator " nm ": " (str (car (cdr vs))) " and " (str (car vs))))))))
+
+  ;; Location of the variable at i as (kind . value), where kind is 3 for an address and 14 for an offset in the TLS block; nil for
+  ;; any other location.
+  (def- place ((u Unit) (i i64)) -> (? (pair i64 int))
+    (let ((f (map-get-or (die-blocks (die-at u i)) 2 nil)) (b (unit-b u)))
+      (if (or (null f) (not (fx= (car f) 24))) nil
+        (let* ((n (uleb b (cdr f) 0 0)) (j (cdr n)) (op (u8 b j)) (last (u8 b (fx+ j (fx- (car n) 1)))) (tls (or (fx= last 224) (fx= last 155))))
+          (cond ((and (fx= op 3) (fx= (car n) 9)) (cons 3 (u64 b (fx+ j 1))))
+                ((and (fx= op 14) (fx= (car n) 10) tls) (cons 14 (u64 b (fx+ j 1))))
+                ((and (fx= op 12) (fx= (car n) 6) tls) (cons 14 (u32 b (fx+ j 1))))
+                (t nil))))))
+
+  ;; Location of variable nm, or nil.
+  (def- location ((x Dwarf) (nm str)) -> (? (pair i64 int)) (let ((v (var-def x nm))) (if (null v) nil (place (car v) (cdr v)))))
+
+  ;; Link-time address of file-scope variable nm, or the entry points of function nm; nil when there is neither.
+  (def addrs-of ((x Dwarf) (nm str)) -> (list i64)
+    (let ((fns (map-get-or (dwarf-fns x) nm nil)) (loc (location x nm)))
+      (cond ((and fns loc) (error (cat "conflicting definitions of " nm " as a function and a variable")))
+            (fns (addresses fns nm))
+            ((or (null loc) (not (fx= (car loc) 3))) nil)
+            (t (addresses (list (cdr loc)) nm)))))
+  ;; vs as addresses of nm.
+  (def- addresses ((vs (list int)) (nm str)) -> (list i64)
+    (if (null vs) nil (cons (below-2^60 (car vs) (cat "the address of " nm)) (addresses (cdr vs) nm))))
+
+  ;; Offset of thread-local nm in the executable's TLS block, or nil.
+  (def tls-of ((x Dwarf) (nm str)) -> (? i64)
+    (let ((loc (location x nm))) (if (or (null loc) (not (fx= (car loc) 14))) nil (below-2^60 (cdr loc) (cat "the TLS offset of " nm)))))
+
+  ;; Strips typedefs and qualifiers from the type at i; 0 is void.
+  (def- bare ((u Unit) (i i64)) -> i64 (bare-at u i 64))
+  ;; bare through at most fuel entries.
+  (def- bare-at ((u Unit) (i i64) (fuel i64)) -> i64
+    (if (fx= i 0) 0
+      (let* ((d (die-at u i)) (tag (die-tag d)))
+        (cond ((not (or (fx= tag 22) (fx= tag 38) (fx= tag 53) (fx= tag 55) (fx= tag 71))) i)
+              ((fx= fuel 0) (error (damaged "endless chain of types" i)))
+              (t (bare-at u (ref d 73) (fx- fuel 1)))))))
+
+  ;; Dimensions of array d, outermost first.
+  (def- dims ((u Unit) (d Die)) -> (list int) (if (die-kids d) (dims-at u (die-next d)) nil))
+  ;; Dimensions from entry i. A flexible array states neither count nor bound and has no elements.
+  (def- dims-at ((u Unit) (i i64)) -> (list int)
+    (let ((d (die-at u i)))
+      (cond ((fx= (die-tag d) 0) nil)
+            ((not (fx= (die-tag d) 33)) (dims-at u (past-kids u d)))
+            (t (let* ((up (num d 47)) (n (cond ((with? d 55) (or (num d 55) 0)) ((null up) 0) ((= up 18446744073709551615) 0) (t (+ up 1)))))
+                 (if (< n 0) (error (damaged (cat "array of " (str n) " elements") i)) (cons n (dims-at u (past-kids u d)))))))))
+
+  ;; Product of ns.
+  (def- product ((ns (list int))) -> int (if (null ns) 1 (* (car ns) (product (cdr ns)))))
+
+  ;; Byte size of the type at i.
+  (def- type-size ((u Unit) (i i64)) -> int (size-at u i 64))
+  ;; type-size through at most fuel nested arrays.
+  (def- size-at ((u Unit) (i i64) (fuel i64)) -> int
+    (let* ((j (bare u i)) (d (if (or (fx= j 0) (fx= fuel 0)) (error (damaged "type without a size" i)) (die-at u j))))
+      (cond ((with? d 11) (or (num d 11) 0))
+            ((fx= (die-tag d) 15) 8)
+            ((fx= (die-tag d) 1) (* (product (dims u d)) (size-at u (ref d 73) (fx- fuel 1))))
+            (t (error (cat "DWARF type without a size, tag " (str (die-tag d))))))))
+
+  ;; Finds member nm of the record at i, looking through anonymous records: (offset . type), or nil when there is none.
+  (def- member-of ((u Unit) (i i64) (nm str)) -> (? (pair int i64))
+    (let* ((j (bare u i)) (d (if (fx= j 0) nil (die-at u j)))) (if (and d (record? d) (die-kids d)) (member-at u (die-next d) nm) nil)))
+  ;; member-of among the members from i.
+  (def- member-at ((u Unit) (i i64) (nm str)) -> (? (pair int i64))
+    (let* ((d (member-from u i)) (off (or (num d 56) 0)) (inner (if (or (fx= (die-tag d) 0) (with? d 3)) nil (member-of u (ref d 73) nm))))
+      (cond ((fx= (die-tag d) 0) nil)
+            (inner (cons (+ off (car inner)) (cdr inner)))
+            ((and (with? d 3) (equal (die-name u d) nm)) (cons off (ref d 73)))
+            (t (member-at u (past-kids u d) nm)))))
+
+  ;; Splits a path such as "layer[0].norm[1]" into field names and "[n]" steps.
+  (def- steps ((p str)) -> (list str) (drop-empty (s/split-str (s/replace-all p "[" ".[") ".")))
+  ;; Removes empty strings.
+  (def- drop-empty ((xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((equal (car xs) "") (drop-empty (cdr xs))) (t (cons (car xs) (drop-empty (cdr xs))))))
+
+  ;; Index of step "[n]" into an array whose dimensions left are ds; an index outside the array is an error.
+  (def- index ((p str) (ds (list int)) (what str)) -> int
+    (let ((n (if (s/ends-with p "]") (s/parse-int-strict (sub p 1 (fx- (len p) 1))) nil)))
+      (cond ((null n) (error (cat "bad array index " p " in " what)))
+            ((null ds) (error (cat "array index " p " into something that is no array in " what)))
+            ((or (< n 0) (>= n (car ds))) (error (cat "array index " p " in " what " is outside its " (str (car ds)) " elements")))
+            (t n))))
+
+  ;; Follows steps from the type at i: (offset . size), or nil when a step names no member. ds holds the dimensions still to
+  ;; index when the last step was an "[n]" of an array with several, and what names the whole path in errors.
+  (def- walk ((u Unit) (i i64) (ps (list str)) (off int) (ds (list int)) (what str)) -> (? (pair i64 i64))
+    (cond
+      ((null ps) (cons (below-2^60 off (cat "the offset of " what)) (below-2^60 (* (product ds) (type-size u i)) (cat "the size of " what))))
+      ((s/starts-with (car ps) "[")
+       (let* ((j (bare u i)) (arr (if (or ds (fx= j 0)) nil (die-at u j))) (new (and arr (fx= (die-tag arr) 1))) (all (if new (dims u arr) ds))
+              (elt (if new (ref arr 73) i)) (n (index (car ps) all what)))
+         (walk u elt (cdr ps) (+ off (* n (* (product (cdr all)) (type-size u elt)))) (cdr all) what)))
+      (t (let ((m (if (null ds) (member-of u i (car ps)) nil)))
+           (if (null m) nil (walk u (cdr m) (cdr ps) (+ off (car m)) nil what))))))
+
+  ;; Unit and type of root: "struct tag", a typedef, or a file-scope variable.
+  (def- root-type ((x Dwarf) (root str)) -> (? (pair Unit i64))
+    (let ((ty (type-def x root)) (v (var-def x root)))
+      (cond ((and ty v) (error (cat "conflicting definitions of " root " as a type and a variable")))
+            ((null v) ty)
+            (t (cons (car v) (type-of (car v) (die-at (car v) (cdr v)) 16))))))
+
+  ;; Offset and size of path inside root, or nil.
+  (def field-of ((x Dwarf) (root str) (path str)) -> (? (pair i64 i64))
+    (let ((r (root-type x root))) (if (null r) nil (walk (car r) (cdr r) (steps path) 0 nil (cat root "." path)))))
+
+  ;; Size of root or of an indexed variable such as "g_rows[0]", or nil.
+  (def size-of ((x Dwarf) (root str)) -> (? i64)
+    (let* ((k (s/index-of root "[")) (f (if (fx< k 0) (field-of x root "") (field-of x (sub root 0 k) (sub root k (len root))))))
+      (if (null f) nil (cdr f)))))
