@@ -21,7 +21,6 @@ enum { AMPK_ARCH_LLAMA = 1, AMPK_ARCH_CLIP = 8 };
 enum { AMPK_ROPE_NORMAL = 1 };
 enum { AMPK_DT_F32 = 0, AMPK_DT_F16 = 1, AMPK_DT_Q4_0 = 2, AMPK_DT_Q8_0 = 8, AMPK_DT_Q4_K = 12, AMPK_DT_Q6_K = 14 };
 enum { AMPK_LAYOUT_GGUF = 0, AMPK_LAYOUT_I4 = 1, AMPK_LAYOUT_I8 = 2, AMPK_LAYOUT_SPLIT = 3 };
-static inline uint16_t ampk_le16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
 static inline uint32_t ampk_le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
 static inline uint64_t ampk_le64(const uint8_t *p) { return (uint64_t)ampk_le32(p) | ((uint64_t)ampk_le32(p + 4) << 32); }
 typedef struct { uint32_t kind, flags; uint64_t offset, size; uint32_t align; } ampk_section;
