@@ -1,0 +1,95 @@
+;;; decode_mods/parallel.aln -- Topic module for audio_regress.decode_regressions.
+
+(module audio_regress.decode_mods.parallel
+  (export check-flac-par-dos-and-mutants)
+  (import result :as res)
+  (import flac_crc :as fc)
+  (import audio_pcm :as pcm)
+  (import flac_frame :as ff)
+  (import flac :as flac)
+  (import flac_enc :as fe)
+  (import media_stdlib_helpers :only (bits bytes-of))
+  (import audio_regress.fixtures :only (with-crc8 frame hdr stream ipcm fails be16s trap-frame rep-int))
+
+  ;; Converts two unsigned bytes into a signed 16-bit integer.
+  (def- s16-be ((hi i64) (lo i64)) -> i64
+    (let ((u (fxor (fxshl hi 8) lo))) (if (fx>= u 32768) (fx- u 65536) u)))
+
+  ;; Fills v with repeated 3-sample (6-byte) valid FLAC frame header words per interleaved 8-ch channel.
+  (def- fill-hdr6-pcm ((v !i64-vec) (i i64) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64-vec
+    (if (fx>= i n) v
+      (let ((r (fxmod (fx/ i 8) 3)))
+        (fill-hdr6-pcm (i64-vec-set v i (cond ((fx= r 0) w0) ((fx= r 1) w1) (t w2)))
+                       (fx+ i 1) n w0 w1 w2))))
+
+  ;; Builds n-frames consecutive 192-sample constant frames starting at frame index idx0 (with optional skipped frame gap).
+  (def- mk-const-frames ((idx i64) (end i64) (skip i64) (acc (list str))) -> (list str)
+    (if (fx>= idx end)
+      (reverse acc)
+      (let* ((fnum (if (and (fx>= skip 0) (fx>= idx skip)) (fx+ idx 1) idx))
+             (enc-num (if (fx< fnum 128) (bytes-of (list fnum))
+                        (bytes-of (list (fxor 192 (fxshr fnum 6)) (fxor 128 (fxand fnum 63))))))
+             (h (with-crc8 (cat (bytes-of (list 255 248 (fxor (fxshl 1 4) 9) (fxor (fxshl 0 4) (fxshl 4 1)))) enc-num)))
+             (body (bits (list (cons 0 8) (cons (fxmod (fx* idx 37) 1000) 16)))))
+        (mk-const-frames (fx+ idx 1) end skip (cons (frame h body) acc)))))
+
+  ;; Builds n-frames verbatim frames with blocksize code bsc (e.g. 1=192, 8=256) and an optional skipped frame number.
+  (def- mk-big-ver-frames ((idx i64) (end i64) (skip i64) (bsc i64) (body str) (acc (list str))) -> (list str)
+    (if (fx>= idx end)
+      (reverse acc)
+      (let* ((fnum (if (and (fx>= skip 0) (fx>= idx skip)) (fx+ idx 1) idx))
+             (enc-num (if (fx< fnum 128) (bytes-of (list fnum))
+                        (bytes-of (list (fxor 192 (fxshr fnum 6)) (fxor 128 (fxand fnum 63))))))
+             (h (with-crc8 (cat (bytes-of (list 255 248 (fxor (fxshl bsc 4) 9) (fxor (fxshl 0 4) (fxshl 4 1)))) enc-num))))
+        (mk-big-ver-frames (fx+ idx 1) end skip bsc body (cons (frame h body) acc)))))
+
+  ;; R2/R3 Opus H1 + M-A: 2 MiB false-header verbatim DoS timing (< 2000 ms across all modes), >64 KiB scan-seq
+  ;; false-sync fallback in flac-decode-par, and exact cut-boundary want-next gap rejection on total=0 stream.
+  (def check-flac-par-dos-and-mutants () -> str !io
+    (let* ((h5 (bytes-of (list 255 248 249 120 1)))
+           (h6 (cat h5 (bytes-byte (fc/crc8 h5 0 5))))
+           (w0 (s16-be (byte h6 0) (byte h6 1)))
+           (w1 (s16-be (byte h6 2) (byte h6 3)))
+           (w2 (s16-be (byte h6 4) (byte h6 5)))
+           (lanes (fx* 131072 8))
+           (v (fill-hdr6-pcm (i64-vec-make lanes 0) 0 lanes w0 w1 w2))
+           (p2 (match (pcm/pcm-int 44100 8 16 v) ((res/Ok x) x) ((res/Err _) (ipcm 44100 1 16 (list 0)))))
+           (o (fe/with-metadata-md5 (fe/with-subframes (fe/with-blocksize (fe/enc-level 0) 32768) 1) nil))
+           (s2 (match (fe/flac-encode-opts-par p2 o 4) ((res/Ok s) s) ((res/Err _) "")))
+           (dopts (flac/flac-opts (pcm/default-limits) nil 1))
+           (t0 (sys-time-ns)) (r1 (flac/flac-decode-opts-par s2 dopts 1)) (ms1 (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (t1 (sys-time-ns)) (r2 (flac/flac-decode-opts-par s2 dopts 2)) (ms2 (fx/ (fx- (sys-time-ns) t1) 1000000))
+           (t2 (sys-time-ns)) (r16 (flac/flac-decode-opts-par s2 dopts 16)) (ms16 (fx/ (fx- (sys-time-ns) t2) 1000000))
+           (dos-ok (and (fx> (len s2) 2000000)
+                        (match r1 ((res/Ok x) (pcm/pcm-equal x p2)) ((res/Err _) nil))
+                        (match r2 ((res/Ok x) (pcm/pcm-equal x p2)) ((res/Err _) nil))
+                        (match r16 ((res/Ok x) (pcm/pcm-equal x p2)) ((res/Err _) nil))))
+           ;; >64 KiB stream starting with trap-frame (valid CRC-16 + fake header inside payload) -> forces scan-seq fallback.
+           (t0f (trap-frame nil t))
+           (vbody (cat (bytes-of (list 2)) (be16s (rep-int 7 192 nil) (strbuf-new 384))))
+           (tail-fs (mk-big-ver-frames 1 180 -1 1 vbody nil))
+           (big-trap (stream 192 192 44100 1 16 (fx* 180 192) "" (cons (car t0f) tail-fs)))
+           (trap-seq (match (flac/flac-decode-opts big-trap dopts) ((res/Ok p) p) ((res/Err _) (ipcm 44100 1 16 (list 0)))))
+           (trap-ok (and (fx> (len big-trap) 65536)
+                         (fx= (pcm/pcm-frames trap-seq) (fx* 180 192))
+                         (match (flac/flac-decode-opts-par big-trap dopts 2) ((res/Ok p) (pcm/pcm-equal p trap-seq)) ((res/Err _) nil))
+                         (match (flac/flac-decode-opts-par big-trap dopts 4) ((res/Ok p) (pcm/pcm-equal p trap-seq)) ((res/Err _) nil))
+                         (match (flac/flac-decode-opts-par big-trap dopts 8) ((res/Ok p) (pcm/pcm-equal p trap-seq)) ((res/Err _) nil))))
+           ;; 126x 256-sample verbatim frames (65,646 B, all fnum < 128 -> uniform 521 B/frame, total=0 unknown length)
+           ;; with skipped fnum 63 landing exactly at Cut 1 (bytes/2 = 32,823) -> kills scan-seg-loop want-next mutant!
+           (vbody256 (cat (bytes-of (list 2)) (be16s (rep-int 7 256 nil) (strbuf-new 512))))
+           (gap-stream (stream 256 256 44100 1 16 0 "" (mk-big-ver-frames 0 126 63 8 vbody256 nil)))
+           (gap-e0 (match (flac/flac-decode-opts gap-stream dopts) ((res/Err e) e) ((res/Ok _) "")))
+           (gap-ok (and (fx> (len gap-stream) 65536) (fx> (len gap-e0) 0)
+                        (match (ff/scan-frames-par gap-stream 42 (len gap-stream) 44100 1 16 256 256 1000000 "lim" 2)
+                          ((res/Ok rs) (fx= (len rs) 63)) ((res/Err _) nil))
+                        (match (flac/flac-decode-opts-par gap-stream dopts 2) ((res/Err e) (equal e gap-e0)) ((res/Ok _) nil))
+                        (match (flac/flac-decode-opts-par gap-stream dopts 4) ((res/Err e) (equal e gap-e0)) ((res/Ok _) nil))
+                        (match (flac/flac-decode-opts-par gap-stream dopts 8) ((res/Err e) (equal e gap-e0)) ((res/Ok _) nil)))))
+      (fails (list (cons dos-ok "2 MiB false-header verbatim FLAC failed bit-exact decode across T=1/2/16")
+                   (cons (fx< ms1 2000) (cat "DoS 2 MiB T=1 too slow: " (str ms1) " ms"))
+                   (cons (fx< ms2 2000) (cat "DoS 2 MiB T=2 too slow: " (str ms2) " ms"))
+                   (cons (fx< ms16 2000) (cat "DoS 2 MiB T=16 too slow: " (str ms16) " ms"))
+                   (cons trap-ok ">64 KiB false-sync stream failed scan-seq fallback in flac-decode-opts-par")
+                   (cons gap-ok ">64 KiB frame-gap stream did not match scalar error (want-next mutant)")))))
+)
