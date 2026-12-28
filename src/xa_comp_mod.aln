@@ -1595,11 +1595,9 @@
             (xa-build-xen-set-lam-owners (cdr items) mod objpfx ord-fids funs-fids m)))
         (xa-build-xen-set-lam-owners (cdr items) mod objpfx ord-fids funs-fids m)))))
 
-;; Emit user data directly onto its forward static-quote suffix. Reversing and then appending
-;; would copy the entire data spine twice, including both symbol and backtrace tables.
-(def xa-build-user-data-onto (mod pool-p btbl-p live-m suffix)
-  (let* ((exps (xa-host-export-names-for mod))
-         (host-p (xa-comp-rt-host-crp-enabled-p mod))
+;; Emit user data onto its forward static-quote suffix, retaining the supplied export rows and all backtrace names.
+(def xa-build-user-data-exports-onto (mod pool-p btbl-p live-m suffix exps)
+  (let* ((host-p (xa-comp-rt-host-crp-enabled-p mod))
          (exp-m (cond ((null live-m) nil) (host-p (map)) (t (xa-str-list-to-sb exps (map)))))
          (d8b (xa-emit-user-data-prefix-live mod pool-p live-m))
          (d9a (xa-emit-data-fnclos-sel (xa-cmod-xcmfunord mod) mod exp-m live-m d8b))
@@ -1609,6 +1607,10 @@
                     (btbl-p (xa-emit-data-btbl mod d11))
                     (t (xa-emit-exports-term-onto d11)))))
     (xa-rev-prepend (xa-emit-user-data-globals mod (xa-emit-data-prof-table mod d12)) suffix)))
+
+;; Emit user data with the full set of exports unless the caller can prove a narrower set.
+(def xa-build-user-data-onto (mod pool-p btbl-p live-m suffix)
+  (xa-build-user-data-exports-onto mod pool-p btbl-p live-m suffix (xa-host-export-names-for mod)))
 
 ;; Build user `.data` with optional constant pooling, `BTBL2`/`BTBL3` (`'btbl3`), and closure shaking (`live-m`).
 (def xa-build-user-data-opts-live (mod pool-p btbl-p live-m)

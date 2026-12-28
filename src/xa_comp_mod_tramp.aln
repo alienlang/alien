@@ -70,6 +70,22 @@
     (call "rt_find_export")
     (cmp-ri 0 0))))
 
+;; Keep closures referenced directly in code or user data, even if not needed at startup.
+(def- xa-air-m4b-export-live (mod sst)
+  (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata mod) (xa-air-m4b-collect-codeacc-lbls (nth 2 sst) (map))))
+
+;; Non-fused emission: leave the full verified layout alone and use the same proof for small executables.
+(def xa-air-m4b-user-data-stage3 (mod sst rt uses-jit-p verify-ir)
+  (cond
+    ((xa-comp-rt-host-crp-enabled-p mod)
+     (xa-build-user-data-opts-live mod t 'btbl3 (xa-air-m4b-export-live mod sst)))
+    ((and (null verify-ir) (xa-air-m4b-implicit-cli-p mod uses-jit-p rt)
+          (not (xa-air-m4b-export-code-ref-p (nth 2 sst) (nth 2 rt))))
+     (let* ((live-m (xa-air-m4b-export-live mod sst))
+            (exps (xa-air-m4b-cli-export-rows (xa-host-export-names-for mod) mod live-m nil)))
+       (xa-build-user-data-exports-onto mod t 'btbl3 live-m nil exps)))
+    (t (xa-build-user-data-pooled mod))))
+
 ;; Shared profile + GC-stats epilogue for custom CLI and generic startup paths.
 (def- xa-air-m4b-tramp-prof-gc-epi (gc-lbl exit-lbl acc)
   (xa-asm acc

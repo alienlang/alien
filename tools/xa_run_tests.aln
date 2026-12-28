@@ -2088,7 +2088,7 @@
       #("p2f-batch-frontend" "p2fbat" "tests/multi_target/toolchain/p2f_batch_frontend_test.aln")
       #("p7-headroom-warn-unreach" "p7t4" "tests/compiler/driver/p7_headroom_warn_unreach_test.aln")
       #("m8-opt-diff-fuzz" "m8t2" "tests/compiler/codegen/m8_opt_diff_fuzz_test.aln") #("m8-irv-parity-wasm" "m8t1" "tests/compiler/codegen/m8_irv_parity_wasm_test.aln")
-      #("bigint-imm-backend-scans" "bigimm" "tests/compiler/codegen/bigint_imm_backend_scans_test.aln")
+      #("bigint-imm-backend-scans" "bigimm" "tests/compiler/codegen/bigint_imm_backend_scans_test.aln") #("standalone-export-rows" "standaloneexp" "tests/compiler/codegen/standalone_export_rows_test.aln")
       #("m8-xao-wasm-stack-warn" "m8t3" "tests/multi_target/lib_objects/m8_xao_wasm_stack_warn_test.aln")
       #("cache-conc-elf-parity" "ccelf" "tests/multi_target/lib_objects/cache_concurrency_elf_parity_test.aln")
       #("p9-a64-lib-simd-ffi" "p9a64lib" "tests/multi_target/aarch64/p9_a64_lib_simd_ffi_test.aln")

@@ -1096,7 +1096,7 @@
          (bclo-refs-f (if uses-jit-p bclo-refs (xa-air-m4b-merge-bclos bclo-refs (xa-air-m4b-cmod-bclos-tbl modf bclo-tbl))))
          (code-live (xa-air-m4b-collect-codeacc-lbls (nth 2 sstf) (map)))
          (xclo-live (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata modf) code-live))
-         (udata (xa-air-m4b-user-data-qs-live modf (nth 2 iq) xclo-live))
+         (udata (xa-air-m4b-user-data-standalone modf (nth 2 iq) xclo-live uses-jit-p (nth 2 sst3) sst2 top-cres1))
          (rtdata (xa-air-m4b-rt-data-from-code-live bclo-refs-f jit-syms uses-jit-p code-live udata bclo-tbl)))
     (xa-dwarf-finish-elf modf sstf rtdata udata (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil))))
 ;; AIR-H instruction count of `fn`, the thin budget's size measure (blocks cost nothing there: the straight-line blocks
@@ -1674,10 +1674,7 @@
          (bclo-refs-f (if uses-jit-p
                         bclo-refs
                         (xa-air-m4b-merge-bclos bclo-refs (xa-air-m4b-cmod-bclos-tbl modf bclo-tbl))))
-         (udata (if (xa-comp-rt-host-crp-enabled-p modf)
-                  (xa-build-user-data-opts-live modf t 'btbl3
-                    (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata modf) (xa-air-m4b-collect-codeacc-lbls (nth 2 sstf) (map))))
-                  (xa-build-user-data-pooled modf)))
+         (udata (xa-air-m4b-user-data-stage3 modf sstf sst2 uses-jit-p verify-ir))
          (rtdata (xa-air-m4b-rt-data-for-live-tbl bclo-refs-f jit-syms uses-jit-p sstf udata bclo-tbl))
          (note-desc (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))
     (if (and tv-p (null (xa-cmod-xcmdbg modf)))

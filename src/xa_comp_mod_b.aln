@@ -39,13 +39,15 @@
     (t
      (xa-par-unpack-pvec pvec (fx+ idx 1) plen last rels chunk-vbase (cons (i64-vec-ref pvec idx) acc)))))
 
-;; Pack forward `rels` (keyed by byte offset below 2^28) as fixnum records `offset | field-size << 28 | label-index << 36` over
-;; the distinct labels, returning `#(code records labels)` and the static-quote relocations (label index 2^24 - 1), which
+;; Pack forward `rels` as `offset | biased-delta << 28 | label-index << 36` over the distinct labels. The delta
+;; is the adjusted next PC minus the field offset; a positive symbol addend can put it before the field.
+;; Return `#(code records labels)` and the static-quote relocations (label index 2^24 - 1), which
 ;; finishing rewrites and so stay a list.
 (def- xa-par-pack-rels (code rels (ids !map) (n i64) lbls quos recs)
   (if (null rels)
     (cons (vec code (i64-vec-from-list (reverse recs)) (xa-air-list-to-vec (reverse lbls))) (reverse quos))
-    (let* ((r (car rels)) (lbl (car (cdr r))) (off (car r)) (rec (fx+ off (fxshl (fx- (cdr (cdr r)) off) 28))) (k (get ids lbl)))
+    (let* ((r (car rels)) (lbl (car (cdr r))) (off (car r)) (delta (fx- (cdr (cdr r)) off))
+           (rec (fx+ off (fxshl (fx+ delta 128) 28))) (k (get ids lbl)))
       (cond
         ((not (null k)) (xa-par-pack-rels code (cdr rels) ids n lbls quos (cons (fx+ rec (fxshl k 36)) recs)))
         ((and (stringp lbl) (or (string-eq-at lbl 0 "xq_") (equal lbl "xa_qs_chk")))

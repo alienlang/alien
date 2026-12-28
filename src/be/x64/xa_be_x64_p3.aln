@@ -266,17 +266,30 @@
       (34 (if (and (fx= (nth 1 o0) r) (equal (nth 2 o0) 1)) (list 148 r s s 0 0) nil))
       (else nil))))
 
+;; Fold an immediate adjustment even when the address uses RSP/RBP, but never rewrite a frame-register definition.
+;; Compare the actual encodings: crossing from no displacement to disp32 can consume the entire saving.
+(def- xa-be-x64-p3-fold-lea-imm ((r i64) (base i64) (disp i64) adj (op i64) (live i64))
+  (let ((imm (nth 2 adj)))
+    (if (and (fx= (fxand live 65536) 0) (fx= (nth 1 adj) r) (not (fx= r 4)) (not (fx= r 5))
+             (numberp imm) (not (f64p imm)) (xa-be-x64-i32-fits imm))
+      (let ((sum (if (fx= op 11) (fx+ disp imm) (fx- disp imm))))
+        (cond
+          ((fx= sum 0) (list 1 r base))
+          ((and (xa-be-x64-i32-fits sum)
+                (fx< (xa-mem-tail-len base sum) (fx+ (xa-mem-tail-len base disp) (xa-inst-size adj 0))))
+           (list 14 r base sum))
+          (t nil)))
+      nil)))
+
 ;; Fold `(14 r base disp)` into a following `add/sub imm`, `lea`, `add reg`, or `cmp-rm` (`388`) instruction.
 (def xa-be-x64-p3-fold-lea-extra ((r i64) (base i64) disp o0 (o0-op i64) (l0 i64))
-  (if (or (fx= base 4) (fx= base 5) (not (numberp disp)) (f64p disp) (not (xa-be-x64-i32-fits disp)))
-    nil
-    (let ((r-dead (fx= (fxand l0 (fxshl 1 r)) 0)) (fl-dead (fx= (fxand l0 65536) 0)))
+  (cond
+    ((or (not (numberp disp)) (f64p disp) (not (xa-be-x64-i32-fits disp))) nil)
+    ((or (fx= o0-op 11) (fx= o0-op 12)) (xa-be-x64-p3-fold-lea-imm r base disp o0 o0-op l0))
+    ((or (fx= base 4) (fx= base 5)) nil)
+    (t
+     (let ((r-dead (fx= (fxand l0 (fxshl 1 r)) 0)) (fl-dead (fx= (fxand l0 65536) 0)))
       (case o0-op
-        ((11 12)
-         (if (and fl-dead (fx= (nth 1 o0) r) (numberp (nth 2 o0)) (not (f64p (nth 2 o0))))
-           (let ((sum (+ disp (if (fx= o0-op 11) (nth 2 o0) (- 0 (nth 2 o0))))))
-             (if (xa-be-x64-i32-fits sum) (if (equal sum 0) (list 1 r base) (list 14 r base sum)) nil))
-           nil))
         (14
          (let ((dst (nth 1 o0)))
            (if (and (fx= (nth 2 o0) r) (not (fx= dst 4)) (not (fx= dst 5)) (or (fx= dst r) r-dead)
@@ -298,7 +311,7 @@
          (if (and r-dead (fx= (nth 2 o0) r) (not (fx= (nth 1 o0) r)) (numberp (nth 3 o0)) (not (f64p (nth 3 o0))))
            (let ((sum (+ disp (nth 3 o0)))) (if (xa-be-x64-i32-fits sum) (list 388 (nth 1 o0) base sum) nil))
            nil))
-        (else nil)))))
+        (else nil))))))
 
 ;; Fold `(11|12 d imm)` into a directly following `(23 d s)`, `(14 dst d disp)`, or `(148 dst ...)` when RFLAGS is dead.
 (def xa-be-x64-p3-fold-addi-lea ((d i64) dp o0 (o0-op i64) (l0 i64))
